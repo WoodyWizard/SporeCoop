@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.8.2.6] - 2026-11-28
+
+Stability and gameplay hotfix addressing two engine crashes and diplomacy/economy bugs found during a 6.5-hour 4-player Civilization Rivals AI playtest, plus three community Discord reports (Creature Rivals starter-zone spawns, visible guest social meter arc fill, and Civilization city spawn sync).
+
+### Fixed
+- **Worker-Thread Crash in `BVH_PackNodes` on Imported Buildings** (`game.bvh_pack_guard`): hooked `SporeCoop::BVH_PackNodes` (`0x007299D0`) in `mods/coop/gamefixes.cpp` with a thread-safe iterative tree validator that checks `rootNode` and all internal node children (`+0x2C`/`+0x30`, axis `+0x28 <= 2`) before packing, zeroing `outTable->count` instead of crashing the worker thread with `0xC0000005` at `0x00729A5A` when an imported partner building produces a degenerate/leaf BVH root. (BUG-1609)
+- **Civilization Reconnect Faults (`117x`) & Black-Screen `04BF38A7` Softlock in `cSpatialObject::SetBoundingBox`** (`game.spatial_bbox_null_model`): hooked `cSpatialObject::SetBoundingBox` (`0x00C892F0`) in `mods/coop/gamefixes.cpp` to temporarily clear flag `0x40` (`+0x50`) when `mpModel` (`+0x9C`) is null or unreadable so execution takes the safe bbox-radius fallback at `0x00C894AC`, eliminating the `0xC0000005` (`0x00C8949C`, data `0x0000006C`) faults that aborted Civilization stage-entry frames and left guests stranded on a black screen with leaked pause `04BF38A7=1`. (BUG-1610)
+- **Creature Stage Guest Social Meter Arc Stayed Visually Empty** (`social.guest_meter_arc`): updated `mods/coop/social.cpp` to push real segments onto both social meter bars via `SocialMeter_AddSegment` (`0x00E33A70`) + `SocialMeter_SetBar(1.0f)` + `SocialMeter_EndStep` (`0x00E324B0`) and trigger the bar window redraw (`0x0562BD40->vt+0x90`), and opened the guest meter automatically on incoming `K_PROMPT`/`K_PROGRESS` even if local `social_mode` lags in Creature Rivals, so guests see the green social arc visibly fill to completion during befriending. (BUG-1611)
+- **Civ Rivals Guest Free Diplomacy Spends & Missing City Spawn Broadcasts** (`rivals.civ_diplo_spend`): relayed unmatched guest `cCivilization::SpendMoney` calls (such as `$4,800` mercenary hires at `0x00CFF0F2`, tribute demands, peace treaties, and NPC diplomatic gifts) to the host via `kSkDiploSpend` (`19`) so the host deducts wealth and broadcasts updated balances cleanly; routed Civ Rivals guest-nation city spawns through `civ::host_spawn_next_city_instant()` (`h_SpawnNextCity`) so `kNextCitySite | kFoundInstant` replicates immediately to all guests; added a 15-second stall recovery (`city_catchup_stalled`) in `mods/coop/civ_guest.cpp`; and added per-city income (`inc=`) and `diplo_spends=` telemetry to `coop.civ rivals`. (BUG-1612)
+- **Creature Rivals Default Spawn Placed Guests Among High-Tier Inland Creatures** (`rivals.creature_starter_nest`): updated `select_nest_for_guest` in `mods/coop/creature_rivals_logic.h` and `mods/coop/creature_rivals.cpp` to sample each wild herd's live average max HP and prefer neighboring starter-zone low-tier nests (`<= 220 m` from host, `avg_max_hp <= host_max_hp * 2 + 15`) for `Near` and default `Middle` base distances while still honoring explicit `Far`. (BUG-1613)
+
 ## [0.8.2.5] - 2026-11-27
 
 Galactic Adventures Quick Play auto-matching and 1-click Join Adventure invite for guests (community Discord report), plus Tribe Rivals personal notice isolation and chieftain knockout banner deduplication from a 4.5-hour 4-player Tribe Rivals AI playtest.
