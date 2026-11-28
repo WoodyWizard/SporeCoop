@@ -930,6 +930,38 @@ static void test_star_gen_sync()
     CHECK((flags & 0x1000u) != 0 && use_tpl && out_tpl[0] == 0x11u);
 }
 
+static void test_spice_and_name_seed()
+{
+    using namespace spacelogic;
+    // BUG-1615 (GitHub #224): spice_seed and planet_name_seed are deterministic, odd (non-zero LCG state),
+    // and distinct across planets, name call indices, and name kinds.
+    uint32_t s1 = spice_seed(0x0139D018u);
+    uint32_t s2 = spice_seed(0x0239D018u);
+    CHECK(s1 == spice_seed(0x0139D018u));
+    CHECK((s1 & 1u) == 1u && (s2 & 1u) == 1u);
+    CHECK(s1 != s2);
+    CHECK((spice_seed(0) & 1u) == 1u);
+
+    uint32_t n1 = planet_name_seed(0x441B3FAFu, 1, 0x07E1310Au);
+    uint32_t n2 = planet_name_seed(0x441B3FAFu, 2, 0x07E1310Au);
+    uint32_t n3 = planet_name_seed(0x441B3FAFu, 1, 0x055EA490u);
+    uint32_t n4 = planet_name_seed(0xD26D14C5u, 1, 0x07E1310Au);
+    CHECK(n1 == planet_name_seed(0x441B3FAFu, 1, 0x07E1310Au));
+    CHECK((n1 & 1u) == 1u && (n2 & 1u) == 1u && (n3 & 1u) == 1u && (n4 & 1u) == 1u);
+    CHECK(n1 != n2 && n1 != n3 && n1 != n4);
+
+    // sort_spice_keys canonicalizes any FillNPCStore-shuffled spice vector identically.
+    SpiceKey a[4] = {{0x1CA01565u, 1u, 2u}, {0x1CA01560u, 1u, 2u}, {0x1CA01566u, 1u, 2u}, {0x1CA01560u, 0u, 2u}};
+    SpiceKey b[4] = {{0x1CA01566u, 1u, 2u}, {0x1CA01560u, 0u, 2u}, {0x1CA01565u, 1u, 2u}, {0x1CA01560u, 1u, 2u}};
+    sort_spice_keys(a, a + 4);
+    sort_spice_keys(b, b + 4);
+    for (int i = 0; i < 4; i++)
+        CHECK(a[i].i == b[i].i && a[i].t == b[i].t && a[i].g == b[i].g);
+    CHECK(a[0].i == 0x1CA01560u && a[0].t == 0u);
+    CHECK(a[1].i == 0x1CA01560u && a[1].t == 1u);
+    CHECK(a[2].i == 0x1CA01565u && a[3].i == 0x1CA01566u);
+}
+
 int main()
 {
     test_jump_target();
@@ -951,6 +983,7 @@ int main()
     test_kept_reload_in_session();
     test_contracts_rivals_world_and_puppet_pol();
     test_star_gen_sync();
+    test_spice_and_name_seed();
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

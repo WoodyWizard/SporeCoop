@@ -595,4 +595,38 @@ struct StarGenCache {
     }
 };
 
+// ---------------- deterministic planet spice & name seeding (BUG-1615, GitHub #224) ----------------
+// AssignPlanetSpice (0x103CA50) runs lazily on system entry (cPlanet::SetRecord 0xC718F0),
+// outside RequirePlanetsForStar, drawing RandomFloat from the global RNG over trading->mSpices
+// (+0x20), which FillNPCStore (0x103CD10) shuffles in place. Seeding from PlanetID and sorting
+// mSpices before the roll gives every player the same spice color on the same planet.
+struct SpiceKey {
+    uint32_t i, t, g;
+};
+
+inline void sort_spice_keys(SpiceKey* b, SpiceKey* e)
+{
+    if (!b || !e || e <= b)
+        return;
+    std::sort(b, e, [](const SpiceKey& a, const SpiceKey& c) {
+        return a.i != c.i ? a.i < c.i : a.t != c.t ? a.t < c.t : a.g < c.g;
+    });
+}
+
+inline uint32_t spice_seed(uint32_t planet_id)
+{
+    return (planet_id * 0x9E3779B1u ^ 0x53504943u) | 1u;
+}
+
+// GenerateRandomName (0x5ED000) inside GeneratePlanetsForStar checks a per-session used-names
+// set and retries on collisions, so its draw count varies. Routing its draws to a dedicated
+// per-call generator seeded from (star_seed, name_seq, kind) keeps planet geometry/count
+// untouched while giving players with the same locale identical planet names.
+inline uint32_t planet_name_seed(uint32_t star_seed, uint32_t seq, uint32_t kind)
+{
+    uint32_t h = star_seed ^ (seq * 0x9E3779B1u) ^ (kind * 0x85EBCA6Bu);
+    h = (h ^ (h >> 16)) * 0x27D4EB2Du;
+    return (h ^ (h >> 15)) | 1u;
+}
+
 } // namespace spacelogic

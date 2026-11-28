@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **Space Stage Planet Spice Type & Planet Name Desynchronization** (`space.spice_seed`, `space.name_seed`): hooked `Simulator::cSpaceTrading::AssignPlanetSpice` (`0x0103CA50`) in `mods/coop/spacecoop.cpp` to populate (`0x0103C950`) and sort `trading->mSpices` (`+0x20`) by key and seed its lazy `RandomFloat` roll from `PlanetID` (`+0x184`) during co-op sessions, so Host and Guest assign the exact same spice color to every planet even after visiting different NPC stores; also routed `Simulator::cSpaceNames::GenerateRandomName` (`0x005ED000`) inside `RequirePlanetsForStar` to an isolated per-planet `name_rng` seeded from `(star_seed, ++name_seq, kind)` so players using the same locale generate identical planet names without letting used-name retries shift planet geometry or counts. (BUG-1615, GitHub #224)
+
 ## [0.8.2.6] - 2026-11-28
 
 Stability and gameplay hotfix addressing two engine crashes and diplomacy/economy bugs found during a 6.5-hour 4-player Civilization Rivals AI playtest, plus four community Discord reports (Creature Rivals starter-zone spawns, visible guest social meter arc fill, Civilization city spawn sync, and Space stage planet generation desynchronization).
