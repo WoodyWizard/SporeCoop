@@ -549,6 +549,7 @@ constexpr uint8_t kRoadList = 0xFE; // MSG_CIV_BUILD city index: the host's trad
 constexpr double kVehAhead = 0.15;
 constexpr double kVehLead = 0.3; // BUG-0425
 extern SpawnNextCity_t o_SpawnNextCity;
+bool host_spawn_next_city_instant();
 bool planner_holds(void* city);
 bool planner_moves(void* v);
 void prune_gone();

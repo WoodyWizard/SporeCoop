@@ -97,6 +97,12 @@ static bool g_fix_civ_guest_camera = true;
 COOP_FIX("rivals.civ_guest_camera", "BUG-1592", g_fix_civ_guest_camera,
          "civ: center guest camera on their own capital city after perspective swap in Civ Rivals");
 
+// BUG-1612: relay guest vanilla diplomacy SpendMoney calls (mercenary hires, tribute demands, peace treaties, NPC gifts)
+// to host so guests cannot hire mercenaries or bribe NPCs for free while SK_ASSIGN restores their pre-spend wealth.
+static bool g_fix_civ_diplo_spend = true;
+COOP_FIX("rivals.civ_diplo_spend", "BUG-1612", g_fix_civ_diplo_spend,
+         "civ: relay guest vanilla diplomacy Sporebucks spends (mercenaries, tribute, peace, NPC gifts) to host in Civ Rivals");
+
 // ---- Game addresses ----
 static uintptr_t a_GetPlayerCiv = 0;
 static uintptr_t a_GetPlayerPol = 0;
@@ -211,13 +217,17 @@ struct IsolatedSwTimers {
 static std::unordered_map<void*, std::unique_ptr<IsolatedSwTimers>> g_isolated_sw_timers;
 static std::vector<std::pair<SwToolsBorrow*, void*>> g_active_sw_borrows; // (guard, source_civ)
 
-// Recent SpendMoney observation for pairing with vanilla diplomacy gift ApplyRelationship (0x0526E4FB, BUG-1581).
+// Recent SpendMoney observation for pairing with vanilla diplomacy gift ApplyRelationship (0x0526E4FB, BUG-1581)
+// and relaying unmatched vanilla diplomacy spends (mercenary hires, tribute, peace, NPC gifts) to host (BUG-1612).
 struct LocalSpend {
     void* civ = nullptr;
     float amount = 0.0f;
     double at = -100.0;
 };
 static LocalSpend g_last_local_spend;
+static LocalSpend g_pending_diplo_spend;
+static double g_suppress_spend_until = -100.0;
+static double g_diplo_spend_hold_until = -100.0;
 
 // Host-side guest design sync tracking (BUG-1581: keep guest's custom vehicle/building designs in guest civ's culture map).
 struct AppliedDesign {
@@ -246,6 +256,7 @@ static struct {
     uint32_t gifts_rejected = 0;
     uint32_t spice_gifts = 0;
     uint32_t diplo_gifts = 0;
+    uint32_t diplo_spends = 0;
     uint32_t inf_bought = 0;
     uint32_t inf_turned = 0;
     uint32_t inf_protected = 0;
@@ -815,11 +826,39 @@ void on_city_specialty_changed(void* city, void* civ, int new_spec)
         g_assign_dirty = true;
 }
 
+void suppress_local_spend()
+{
+    g_suppress_spend_until = now_s() + 0.08;
+}
+
 void note_local_spend(void* civ, float amount)
 {
     if (!active() || !civ || civ != my_civ() || !std::isfinite(amount) || amount <= 0.0f)
         return;
-    g_last_local_spend = {civ, amount, now_s()};
+    double now = now_s();
+    g_last_local_spend = {civ, amount, now};
+    if (g_fix_civ_diplo_spend && is_guest() && civ::planner_city() == nullptr && now > g_suppress_spend_until &&
+        amount <= kMaxGiftAmount) {
+        g_pending_diplo_spend = {civ, amount, now};
+        g_diplo_spend_hold_until = now + 0.6;
+    }
+}
+
+static void guest_flush_diplo_spend(double now)
+{
+    if (!g_fix_civ_diplo_spend || !is_guest() || !active())
+        return;
+    if (g_pending_diplo_spend.amount <= 0.0f || now - g_pending_diplo_spend.at < 0.02)
+        return;
+    float amt = g_pending_diplo_spend.amount;
+    g_pending_diplo_spend = LocalSpend{};
+    net::Writer w;
+    write_diplo_spend(w, {amt});
+    if (rivals::send_faction_to(0, rivals::Stage::Civ, kSkDiploSpend, w)) {
+        g_diplo_spend_hold_until = now + 0.8;
+        if (H && M)
+            H->log(M, SK_INFO, "civ_rivals: relayed guest diplomacy spend %.0f Sporebucks to host (BUG-1612)", amt);
+    }
 }
 
 bool is_player_capital(void* city, uint8_t* owner_out)
@@ -914,7 +953,8 @@ static void apply_guest_perspective()
     // Sync authoritative wealth for guest's nation (zero NPC budgets so GetMoney == mWealth).
     // BUG-1581: NEVER overwrite mWealth while the city planner is open or a planner spend is in flight,
     // otherwise every frame snaps mWealth back to pre-spend value ("money didn't spend" in planner!).
-    bool hold_wealth = civ::planner_city() != nullptr;
+    bool hold_wealth = civ::planner_city() != nullptr || g_pending_diplo_spend.amount > 0.0f ||
+                       now_s() < g_diplo_spend_hold_until;
     if (!hold_wealth) {
         for (void* mc : civ::vec_of((uint8_t*)my_civ + civ::kCivCities))
             if (civ::planner_send_holds(mc)) {
@@ -1059,6 +1099,9 @@ static void reset_state()
     g_applied_designs.clear();
     g_designs_dirty = true;
     g_last_local_spend = LocalSpend{};
+    g_pending_diplo_spend = LocalSpend{};
+    g_suppress_spend_until = -100.0;
+    g_diplo_spend_hold_until = -100.0;
     g_isolated_sw_timers.clear();
 }
 
@@ -1260,7 +1303,8 @@ void on_rel_apply(uint32_t polA, uint32_t polB, uint32_t event_id, float /*value
         return;
     float amt = g_last_local_spend.amount;
     int target_pid = pa;
-    g_last_local_spend = LocalSpend{}; // consume so it cannot double-credit
+    g_last_local_spend = LocalSpend{};    // consume so it cannot double-credit
+    g_pending_diplo_spend = LocalSpend{}; // player-to-player gift handled via kSkDiploGift (BUG-1612)
     if (is_host()) {
         host_credit_player((uint8_t)target_pid, amt);
         g_st.diplo_gifts++;
@@ -1564,13 +1608,13 @@ static void host_ensure_assignments(double now)
         }
     }
 
-    // If a guest needs a nation and no free NPC nation exists yet, spawn one instantly
-    if (need_npc_spawn && now - g_last_spawn_req >= 3.0 && civ::a_ExpansionGet && civ::o_SpawnNextCity) {
+    // If a guest needs a nation and no free NPC nation exists yet, spawn one instantly through civ::h_SpawnNextCity
+    // so kNextCitySite | kFoundInstant is broadcast immediately to all guests (BUG-1612).
+    if (need_npc_spawn && now - g_last_spawn_req >= 3.0) {
         g_last_spawn_req = now;
-        if (void* ex = skg::cdecl_call<void*>(civ::a_ExpansionGet)) {
-            civ::o_SpawnNextCity(ex, 1, nullptr);
+        if (civ::host_spawn_next_city_instant()) {
             if (H && M)
-                H->log(M, SK_INFO, "civ_rivals: spawned next NPC city site for unassigned guest");
+                H->log(M, SK_INFO, "civ_rivals: spawned next NPC city site for unassigned guest (broadcasted, BUG-1612)");
         }
     }
 }
@@ -2351,6 +2395,24 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         host_apply_spec_pick(from, (int)sp.specialty);
         return;
     }
+    if (subkind == kSkDiploSpend) {
+        if (!g_fix_civ_diplo_spend || !is_host() || from == 0 || from >= kMaxPlayers)
+            return;
+        DiploSpendMsg ds;
+        if (!read_diplo_spend(r, ds))
+            return;
+        void* src = civ_of_player(from);
+        if (!src || !can_apply_diplo_spend(from, ds.amount, civ_money(src)))
+            return;
+        if (host_charge_player(from, ds.amount)) {
+            g_st.diplo_spends++;
+            host_broadcast_assign(now_s());
+            if (H && M)
+                H->log(M, SK_INFO, "civ_rivals: charged player %u %.0f Sporebucks for vanilla diplomacy spend (BUG-1612)",
+                       (unsigned)from, ds.amount);
+        }
+        return;
+    }
     if (subkind == SK_DRAFT_APPLY) {
         if (!is_guest() || from != 0)
             return;
@@ -2666,6 +2728,7 @@ void tick(double now)
         if (g_npcrel_dirty || now - g_last_npcrel_tx >= 3.0)
             host_send_npc_rels(now);
     } else if (is_guest()) {
+        guest_flush_diplo_spend(now);
         apply_guest_perspective();
     }
 }
@@ -2835,7 +2898,7 @@ std::string debug(const std::vector<std::string>& a)
     snprintf(b, sizeof b,
              "civ_rivals: fix=%d active=%d assigned=%d saved=%u swap=%d player_pol=0x%08X api_pol=0x%08X player_money=%.0f "
              "takeovers=%u reclaimed=%u ai_blocked=%u swap_hits=%u cap_blocked=%u conv_blocked=%u sw_blocked=%u sw_borrow=%u "
-             "pvp_allowed=%u pvp_blocked=%u war_captures=%u gifts=%u/%u spice=%u diplo_gifts=%u "
+             "pvp_allowed=%u pvp_blocked=%u war_captures=%u gifts=%u/%u spice=%u diplo_gifts=%u diplo_spends=%u "
              "inf_buy=%u inf_turn=%u inf_prot=%u inf_smooth=%u inf_trade=%u inf_diplo=%u rel_readbacks=%u "
              "assign_tx=%u assign_rx=%u npcrel_tx=%u npcrel_rx=%u "
              "race_ended=%d draft_started=%d draft_applied=%u draft_payouts=%u transition_ready=%d "
@@ -2844,7 +2907,7 @@ std::string debug(const std::vector<std::string>& a)
              (unsigned)cur_pol, (unsigned)api_pol, cur_money, g_st.takeovers, g_st.reclaimed, g_st.ai_blocked,
              g_st.swap_hits, g_st.cap_blocked, g_st.conv_blocked, g_st.sw_blocked, g_st.sw_guest_borrows,
              g_st.pvp_allowed, g_st.pvp_blocked, g_st.war_captures, g_st.gifts_done, g_st.gifts_rejected,
-             g_st.spice_gifts, g_st.diplo_gifts, g_st.inf_bought, g_st.inf_turned, g_st.inf_protected, g_st.inf_smoothed,
+             g_st.spice_gifts, g_st.diplo_gifts, g_st.diplo_spends, g_st.inf_bought, g_st.inf_turned, g_st.inf_protected, g_st.inf_smoothed,
              g_st.inf_trade, g_st.inf_diplomacy, g_st.rel_readbacks, g_st.assign_tx, g_st.assign_rx, g_st.npcrel_tx,
              g_st.npcrel_rx, (int)g_race_ended, (int)g_draft_started, g_st.draft_applied, g_st.draft_payouts,
              (int)g_transition_ready, g_st.spec_converted, g_st.spec_picked, g_st.sw_spent, g_st.sw_refused_funds,
@@ -2861,8 +2924,9 @@ std::string debug(const std::vector<std::string>& a)
         float mw = (c && skg::readable(c, kCivWealth + 4)) ? F<float>(c, kCivWealth) : g_nations[i].wealth;
         int cap_sp = (!cs.empty() && skg::readable(cs[0], civ::kCitySpecialty + 4)) ? F<int>(cs[0], civ::kCitySpecialty)
                                                                                    : (int)g_nations[i].cap_specialty;
-        snprintf(b, sizeof b, "  nation p=%d pol=0x%08X cities=%d vehs=%d wealth=%.0f cap=(%.1f %.1f %.1f) spec=%d\n", i,
-                 (unsigned)g_nations[i].pol_id, nc, nv, mw, g_nations[i].cap_pos.x, g_nations[i].cap_pos.y,
+        int cap_inc = (!cs.empty() && skg::readable(cs[0], 0x67C)) ? F<int>(cs[0], 0x678) : -1;
+        snprintf(b, sizeof b, "  nation p=%d pol=0x%08X cities=%d vehs=%d wealth=%.0f inc=%d cap=(%.1f %.1f %.1f) spec=%d\n", i,
+                 (unsigned)g_nations[i].pol_id, nc, nv, mw, cap_inc, g_nations[i].cap_pos.x, g_nations[i].cap_pos.y,
                  g_nations[i].cap_pos.z, cap_sp);
         out += b;
     }

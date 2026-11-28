@@ -284,6 +284,18 @@ def test_mcp_protocol_and_tools():
         finally:
             sys.stdin, sys.stdout = orig_in, orig_out
 
+        # 7. _parse_uifind rejects collapsed zero-size ancestors (ghost Civ 'Decline' stub at (68, 9))
+        ghost_raw = (
+            '- 0x1000 id=0x1111 cmd=0x0 fl=0x1 [0 0 136 18]\n'
+            '  Window 0x2000 id=0x2222 cmd=0x0 fl=0x1 [0 0 0 0]\n'
+            '- 0x3000 id=0x3333 cmd=0x0 fl=0x1 [600 500 720 540]\n'
+            '  Window 0x4000 id=0x4444 cmd=0x0 fl=0x1 [0 0 1440 1080]\n'
+        )
+        parsed_ui = spore_mcp._parse_uifind(ghost_raw)
+        assert len(parsed_ui) == 2
+        assert parsed_ui[0][2] is False  # collapsed parent -> not visible
+        assert parsed_ui[1] == (660, 520, True)
+
         print('mcp_selftest: ALL OK (stdio, HTTP, 4-agent concurrent mock playtest, Oracle, bug bundles)')
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

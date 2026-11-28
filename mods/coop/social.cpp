@@ -684,11 +684,19 @@ static void SK_CDECL h_BarUse(int idx)
 // the same around its game with a mirror: open at the engagement, the bar at each round the host
 // counts (K_PROGRESS), closed at the result, and the win's message posted on its own game.
 static uintptr_t a_StrategyGet, a_ExecuteAction, a_MeterReset, a_MeterVisible, a_MeterRounds, a_MeterFace, a_MeterBar,
-    a_MeterFinish;
+    a_MeterFinish, a_MeterAddSeg, a_MeterEndStep, a_LayoutFindWin;
 static int g_meter_npc = -1;   // proxy id the meter is open for
-static uint32_t g_meter_opened = 0, g_meter_bars = 0, g_meter_closed = 0, g_win_msgs = 0;
-static float g_meter_frac = 0;
+static uint32_t g_meter_opened = 0, g_meter_bars = 0, g_meter_closed = 0, g_win_msgs = 0, g_meter_segs = 0;
+static float g_meter_frac = 0, g_meter_drawn_frac = 0;
 static int g_meter_vis_at_win = -1; // the meter layout's own visible byte when the win arrived (tests)
+
+// BUG-1611: SocialMeter_SetBar alone only lerps bar.pos between bar.lo and bar.hi (both 0 on a guest with no native
+// social session) and never appends entries to the segment vectors (+0xA4/+0xA8) that 0xE332FF draws or redraws window
+// 0x562BD40 (docs/re/creature.md#creature-lineages-social-meter). Push real segments via SocialMeter_AddSegment +
+// SetBar(1.0) + EndStep on both bars (0 and 1) and invoke 0x562BD40->vt+0x90 so the guest's social arc visibly fills.
+static bool g_meter_arc_fix = true;
+COOP_FIX("social.guest_meter_arc", "BUG-1611", g_meter_arc_fix,
+         "creature: guest social meter pushes real arc segments onto both bars and redraws window 0x562BD40 so the arc visibly fills");
 
 // BUG-1515 (CR-13): the win (op 2) runs Finish, but K_RESULT also ends the engagement, so the next frame meter_tick
 // queued the close (op 3) and the finish of the guest's meter was hidden one frame after it began. The game's own
@@ -762,6 +770,41 @@ COOP_FIX("social.meter_retry", "BUG-1058", g_meter_retry_fix, "creature: a guest
 constexpr double kMeterRetry = 0.25;
 static double g_meter_missed_at;
 static unsigned g_meter_missed, g_meter_test_null; // (tests: meter tasks that find no meter window)
+static void meter_redraw_bars(void* m)
+{
+    if (!m || !a_LayoutFindWin || !skg::readable((uint8_t*)m + 0xC, 0x18))
+        return;
+    void* bar_win = thiscall<void*>(a_LayoutFindWin, (uint8_t*)m + 0xC, 0x0562BD40u, true);
+    if (!bar_win || !skg::readable(bar_win, 4))
+        return;
+    void** vt = *(void***)bar_win;
+    if (vt && skg::readable(vt, 0x94) && vt[0x90 / 4])
+        vcall<void>(bar_win, 0x90 / 4);
+}
+
+static void meter_push_arc(void* m, float target_frac)
+{
+    float clamped = std::clamp(target_frac, 0.0f, 1.0f);
+    if (g_meter_arc_fix && a_MeterAddSeg) {
+        float delta = clamped - g_meter_drawn_frac;
+        if (delta > 0.005f) {
+            for (int bar = 0; bar < 2; bar++) {
+                thiscall<void>(a_MeterAddSeg, m, bar, 1, 0.0f, 0.0f, delta, 0xFF7BCC76u, 1);
+                if (a_MeterBar)
+                    thiscall<void>(a_MeterBar, m, bar, 1.0f);
+                if (a_MeterEndStep)
+                    thiscall<void>(a_MeterEndStep, m, bar);
+            }
+            g_meter_drawn_frac = clamped;
+            g_meter_segs++;
+            meter_redraw_bars(m);
+        }
+        return;
+    }
+    if (a_MeterBar)
+        thiscall<void>(a_MeterBar, m, 0, clamped);
+}
+
 static void meter_run(void*) // outside the frame: the meter is UI
 {
     auto v = std::move(g_meter_tasks);
@@ -787,23 +830,24 @@ static void meter_run(void*) // outside the frame: the meter is UI
             thiscall<void>(a_MeterVisible, m, 1);
             g_meter_npc = t.npc;
             g_meter_frac = 0;
+            g_meter_drawn_frac = 0;
             g_meter_won_at = -1;
             g_meter_opened++;
-        } else if (t.op == 1 && t.npc == g_meter_npc && a_MeterBar) {
-            thiscall<void>(a_MeterBar, m, 0, t.frac);
+        } else if (t.op == 1 && t.npc == g_meter_npc && (a_MeterBar || a_MeterAddSeg)) {
+            meter_push_arc(m, t.frac);
             g_meter_frac = t.frac;
             g_meter_bars++;
         } else if (t.op == 2 && t.npc == g_meter_npc) {
             g_meter_vis_at_win = meter_visible(m);
             g_meter_won_at = g_meter_sample_at = H->time_seconds();
             g_meter_vis_after_win = -1;
-            if (a_MeterBar)
-                thiscall<void>(a_MeterBar, m, 0, 1.0f);
+            meter_push_arc(m, 1.0f);
             g_meter_frac = 1;
             if (a_MeterFinish)
                 thiscall<void>(a_MeterFinish, m);
             if (px && a_MeterFace)
                 thiscall<void>(a_MeterFace, m, relation_to(px));
+            meter_redraw_bars(m);
             // the win's message, as CreatureSocialSuccess posts it ({avatar, the creature, 0}): the
             // handler rolls the species' part reward (coop.cpp h_StageMsg gives a proxy a blank +0xE84)
             void* av = game::avatar();
@@ -817,6 +861,7 @@ static void meter_run(void*) // outside the frame: the meter is UI
             thiscall<void>(a_MeterVisible, m, 0);
             if (g_meter_npc == t.npc)
                 g_meter_npc = -1;
+            g_meter_drawn_frac = 0;
             g_meter_won_at = -1;
             g_meter_closed++;
         }
@@ -872,13 +917,17 @@ std::string meter_dump() // tests: the game's meter object as the guest's screen
     if (!m)
         return "meter: none\n";
     uint8_t* u = (uint8_t*)m;
-    // bar i: lo +0x90+(i+1)*0xA4, pos +0x94+.., hi +0x98+.. (SetBar 0xE31990)
+    // bar i: lo +0x90+(i+1)*0xA4, pos +0x94+.., hi +0x98+.. (SetBar 0xE31990); segments vector at +0xA4/+0xA8 (stride 0x14)
     float lo = *(float*)(u + 0x134), pos = *(float*)(u + 0x138), hi = *(float*)(u + 0x13C);
     float frac = hi != lo ? (pos - lo) / (hi - lo) : 0;
+    uintptr_t s0b = *(uintptr_t*)(u + 0xA4), s0e = *(uintptr_t*)(u + 0xA8);
+    uintptr_t s1b = *(uintptr_t*)(u + 0x148), s1e = *(uintptr_t*)(u + 0x14C);
+    int seg0 = (s0e >= s0b && (s0e - s0b) <= 64 * 0x14) ? (int)((s0e - s0b) / 0x14) : -1;
+    int seg1 = (s1e >= s1b && (s1e - s1b) <= 64 * 0x14) ? (int)((s1e - s1b) / 0x14) : -1;
     snprintf(b, sizeof b,
-             "meter: ui=%p visible=%d visible_at_win=%d raw=%.3f/%.3f/%.3f full=%d rounds=%d bar0=%.2f open_for=%d opened=%u bars=%u closed=%u win_msgs=%u stage_win_msgs=%u "
+             "meter: ui=%p visible=%d visible_at_win=%d raw=%.3f/%.3f/%.3f full=%d rounds=%d bar0=%.2f open_for=%d opened=%u bars=%u segs=%u seg_cnt=%d/%d drawn=%.2f closed=%u win_msgs=%u stage_win_msgs=%u "
              "frac_set=%.2f missed=%u visible_after_win=%d\n",
-             m, meter_visible(m), g_meter_vis_at_win, lo, pos, hi, (int)u[0x26], *(int*)(u + 0x44), frac, g_meter_npc, g_meter_opened, g_meter_bars, g_meter_closed, g_win_msgs,
+             m, meter_visible(m), g_meter_vis_at_win, lo, pos, hi, (int)u[0x26], *(int*)(u + 0x44), frac, g_meter_npc, g_meter_opened, g_meter_bars, g_meter_segs, seg0, seg1, g_meter_drawn_frac, g_meter_closed, g_win_msgs,
              g_stage_msg_win, g_meter_frac, g_meter_missed, g_meter_vis_after_win);
     return b;
 }
@@ -1504,6 +1553,9 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
     a_MeterFace = H->sym("SporeCoop::SocialMeter_SetRelation");
     a_MeterBar = H->sym("SporeCoop::SocialMeter_SetBar");
     a_MeterFinish = H->sym("SporeCoop::SocialMeter_Finish");
+    a_MeterAddSeg = H->sym("SporeCoop::SocialMeter_AddSegment");   // BUG-1611
+    a_MeterEndStep = H->sym("SporeCoop::SocialMeter_EndStep");     // BUG-1611
+    a_LayoutFindWin = H->sym("UTFWin::UILayout::FindWindowByID");  // BUG-1611
     if (uintptr_t a = H->sym("SporeCoop::AbilityBar_Use")) // BUG-0179
         H->hook_create(M, (void*)a, (void*)h_BarUse, (void**)&o_BarUse);
     if (uintptr_t a = H->sym("SporeCoop::BT_PostStimulus"))
@@ -1818,8 +1870,11 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         g_prompt_anim = anim;
         g_prompt_npc = id;
         g_prompt_at = H->time_seconds();
-        if (id == g_engaged)
+        if (id == g_engaged) {
             g_engaged_at = g_prompt_at;
+            if (g_meter_arc_fix && g_meter_npc != id && g_meter_tasks.empty())
+                meter_task(0, id, 0, std::clamp(n, 1, 6)); // BUG-1611: open meter even if local social_mode() lagged in Rivals
+        }
         if (C.feed && id == g_engaged && n > 1)
             C.feed("Answer it: " + std::to_string(i + 1) + "/" + std::to_string(n));
         return;
@@ -1847,8 +1902,13 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     }
     if (kind == K_PROGRESS && is_guest()) {
         int done = r.u8(), needed = r.u8();
-        if (r.ok() && needed > 0 && id == g_engaged)
+        if (r.ok() && needed > 0 && id == g_engaged) {
+            if (g_meter_arc_fix && g_meter_npc != id && g_meter_tasks.empty()) {
+                void* px = npc::proxy(id);
+                meter_task(0, id, 0, px ? rounds_needed(px) : 3);
+            }
             meter_task(1, id, std::min(1.f, (float)done / needed));
+        }
         if (r.ok() && done < needed && C.feed)
             C.feed("Impressing: " + std::to_string(100 * done / needed) + "%");
         return;

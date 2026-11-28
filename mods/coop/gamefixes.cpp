@@ -2591,6 +2591,144 @@ static int c_uilayoutguard(void*, int argc, const char* const* argv, SkOut* out)
     return 0;
 }
 
+// BUG-1609: BVH mesh node packer (0x007299D0, cdecl void(void* rootNode, void* outTable)) runs on worker threads
+// during creation/building mesh import. It assumes rootNode and every internal node have non-null left (+0x2C) and
+// right (+0x30) children, crashing at 0x00729A5A (fld [ebp+ebx*4+0x14], read 0x00000014) when an imported building
+// yields a leaf/degenerate root with null children (bypasses main-loop SEH and kills the client process).
+static bool g_bvh_pack_guard_fix = true;
+COOP_FIX("game.bvh_pack_guard", "BUG-1609", g_bvh_pack_guard_fix,
+         "game: guard worker-thread BVH node packer (0x007299D0) against null left/right children on imported building meshes");
+using BvhPackFn = void(__cdecl*)(void*, void*);
+static BvhPackFn g_bvh_pack_orig = nullptr;
+static uintptr_t g_bvh_pack_addr = 0;
+static std::atomic<unsigned> g_bvh_pack_guarded{0};
+
+static bool bvh_tree_valid(const void* root)
+{
+    if (!root)
+        return false;
+    const void* stack[256];
+    size_t sp = 0;
+    stack[sp++] = root;
+    unsigned visited = 0;
+    while (sp > 0) {
+        if (++visited > 65536)
+            return false;
+        const void* n = stack[--sp];
+        if (!readable(n, 0x34))
+            return false;
+        uint32_t axis = at<uint32_t>(n, 0x28);
+        const void* left = at<const void*>(n, 0x2C);
+        const void* right = at<const void*>(n, 0x30);
+        if (axis > 2u || !left || !right || !readable(left, 0x34) || !readable(right, 0x34))
+            return false;
+        if (at<const void*>(right, 0x2C) != nullptr) {
+            if (sp >= 256)
+                return false;
+            stack[sp++] = right;
+        }
+        if (at<const void*>(left, 0x2C) != nullptr) {
+            if (sp >= 256)
+                return false;
+            stack[sp++] = left;
+        }
+    }
+    return true;
+}
+
+static void __cdecl bvh_pack_guard(void* root, void* out)
+{
+    if (g_bvh_pack_guard_fix) {
+        if (!out || !readable(out, 8)) {
+            ++g_bvh_pack_guarded;
+            return;
+        }
+        uint32_t count = at<uint32_t>(out, 4);
+        if (count > 0 && !bvh_tree_valid(root)) {
+            *(uint32_t*)((uint8_t*)out + 4) = 0;
+            unsigned n = ++g_bvh_pack_guarded;
+            if (n <= 8 || (n & 0x3Fu) == 0)
+                H->log(M, SK_WARN,
+                       "game fixes: guarded degenerate BVH tree in BVH_PackNodes (root=%p count=%u tid=%lu, BUG-1609, #%u)",
+                       root, (unsigned)count, (unsigned long)GetCurrentThreadId(), n);
+            return;
+        }
+    }
+    g_bvh_pack_orig(root, out);
+}
+
+static int c_bvhguard(void*, int argc, const char* const* argv, SkOut* out)
+{
+    if (argc > 1 && !strcmp(argv[1], "probe")) {
+        if (!g_bvh_pack_addr) {
+            H->out_printf(out, "bvhguard: SporeCoop::BVH_PackNodes missing\n");
+            return 1;
+        }
+        uint32_t fake_node[16] = {};
+        uint32_t fake_out[4] = {0, 1, 0, 0};
+        skg::cdecl_call<void>(g_bvh_pack_addr, (void*)fake_node, (void*)fake_out);
+        H->out_printf(out, "bvhguard probe: out_count=%u fix=%d guarded=%u\n", (unsigned)fake_out[1],
+                      (int)g_bvh_pack_guard_fix, g_bvh_pack_guarded.load());
+        return 0;
+    }
+    H->out_printf(out, "bvhguard: hooked=%d fix=%d guarded=%u\n", (int)(g_bvh_pack_orig != nullptr),
+                  (int)g_bvh_pack_guard_fix, g_bvh_pack_guarded.load());
+    return 0;
+}
+
+// BUG-1610: cSpatialObject::SetBoundingBox (0x00C892F0, thiscall void(void*, const float bbox[6], float scale) ret 8)
+// checks mpModel (+0x9C) at 0x00C8947A and jumps to 0x00C89496 when null, where bit 0x40 of +0x50 still dereferences
+// [eax+0x6C] at 0x00C8949C (0xC0000005). During Civ guest reload/reconnect, vehicles without loaded models faulted 3x
+// per load, aborting stage-entry frames and stranding the client on a black screen with leaked pause 04BF38A7=1.
+static bool g_spatial_bbox_null_fix = true;
+COOP_FIX("game.spatial_bbox_null_model", "BUG-1610", g_spatial_bbox_null_fix,
+         "game: guard cSpatialObject::SetBoundingBox against null mpModel (+0x9C) when flag 0x40 (+0x50) is set");
+using SpatialBboxFn = void(__thiscall*)(void*, const float*, float);
+static SpatialBboxFn g_spatial_bbox_orig = nullptr;
+static uintptr_t g_spatial_bbox_addr = 0;
+static std::atomic<unsigned> g_spatial_bbox_guarded{0};
+
+static void __fastcall spatial_bbox_guard(void* self, void*, const float* bbox, float scale)
+{
+    if (g_spatial_bbox_null_fix && self && readable(self, 0xA4)) {
+        auto* bytes = (uint8_t*)self;
+        void* model = *(void**)(bytes + 0x9C);
+        uint8_t flags = bytes[0x50];
+        if ((flags & 0x40u) && (!model || !readable(model, 0x70))) {
+            bytes[0x50] = (uint8_t)(flags & ~0x40u);
+            g_spatial_bbox_orig(self, bbox, scale);
+            bytes[0x50] |= 0x40u;
+            unsigned n = ++g_spatial_bbox_guarded;
+            if (n <= 8 || (n & 0xFFu) == 0)
+                H->log(M, SK_WARN,
+                       "game fixes: guarded null mpModel (+0x9C) with flag 0x40 in cSpatialObject::SetBoundingBox (self=%p mode=%08X, BUG-1610, #%u)",
+                       self, game::mode_id(), n);
+            return;
+        }
+    }
+    g_spatial_bbox_orig(self, bbox, scale);
+}
+
+static int c_bboxguard(void*, int argc, const char* const* argv, SkOut* out)
+{
+    if (argc > 1 && !strcmp(argv[1], "probe")) {
+        if (!g_spatial_bbox_addr) {
+            H->out_printf(out, "bboxguard: SporeCoop::SpatialObject_SetBoundingBox missing\n");
+            return 1;
+        }
+        alignas(16) uint8_t fake_spatial[0xB0] = {};
+        fake_spatial[0x50] = 0x40;
+        const float bbox[6] = {-1.f, -1.f, -1.f, 1.f, 1.f, 1.f};
+        skg::thiscall<void>(g_spatial_bbox_addr, (void*)fake_spatial, bbox, 1.0f);
+        H->out_printf(out, "bboxguard probe: flags=0x%02X fix=%d guarded=%u\n", (unsigned)fake_spatial[0x50],
+                      (int)g_spatial_bbox_null_fix, g_spatial_bbox_guarded.load());
+        return 0;
+    }
+    H->out_printf(out, "bboxguard: hooked=%d fix=%d guarded=%u\n", (int)(g_spatial_bbox_orig != nullptr),
+                  (int)g_spatial_bbox_null_fix, g_spatial_bbox_guarded.load());
+    return 0;
+}
+
 void frame()
 {
     fxcut_frame();
@@ -2895,6 +3033,26 @@ void init(const SkHost* host, SkMod* mod)
     H->command_add(M, "coop.uilayoutguard",
                    "coop.uilayoutguard [probe] - UTFWin::UILayout::FindWindowByID null layout guard (BUG-1602)",
                    c_uilayoutguard, nullptr, SK_CMD_MAIN_THREAD);
+    uintptr_t bvh = H->sym("SporeCoop::BVH_PackNodes");
+    g_bvh_pack_addr = bvh;
+    bool bvh_ok = bvh && H->hook_create(M, (void*)bvh, (void*)&bvh_pack_guard, (void**)&g_bvh_pack_orig) == 0;
+    if (!bvh_ok)
+        g_bvh_pack_orig = nullptr;
+    H->log(M, SK_INFO, "game fixes: BVH_PackNodes worker-thread null child guard %s (BUG-1609)",
+           bvh_ok ? "on" : "off");
+    H->command_add(M, "coop.bvhguard",
+                   "coop.bvhguard [probe] - BVH_PackNodes worker-thread degenerate tree guard (BUG-1609)",
+                   c_bvhguard, nullptr, SK_CMD_MAIN_THREAD);
+    uintptr_t sbb = H->sym("SporeCoop::SpatialObject_SetBoundingBox");
+    g_spatial_bbox_addr = sbb;
+    bool sbb_ok = sbb && H->hook_create(M, (void*)sbb, (void*)&spatial_bbox_guard, (void**)&g_spatial_bbox_orig) == 0;
+    if (!sbb_ok)
+        g_spatial_bbox_orig = nullptr;
+    H->log(M, SK_INFO, "game fixes: cSpatialObject::SetBoundingBox null mpModel guard %s (BUG-1610)",
+           sbb_ok ? "on" : "off");
+    H->command_add(M, "coop.bboxguard",
+                   "coop.bboxguard [probe] - cSpatialObject::SetBoundingBox null mpModel (+0x9C) guard (BUG-1610)",
+                   c_bboxguard, nullptr, SK_CMD_MAIN_THREAD);
 }
 
 void shutdown()
@@ -2939,7 +3097,9 @@ std::string status()
            std::to_string(g_planet_ui_guarded.load()) + "), creature bone nulls guarded " +
            std::to_string(g_bone_xf_guarded.load()) + "/" + std::to_string(g_bone_attach_guarded.load()) +
            ", city walls nulls guarded " + std::to_string(g_city_radius_guarded.load()) +
-           ", null UILayouts guarded " + std::to_string(g_uilayout_find_guarded.load()) + ", " +
+           ", null UILayouts guarded " + std::to_string(g_uilayout_find_guarded.load()) +
+           ", degenerate BVH packs guarded " + std::to_string(g_bvh_pack_guarded.load()) +
+           ", spatial bbox null models guarded " + std::to_string(g_spatial_bbox_guarded.load()) + ", " +
            reset_status() + "\n";
 }
 

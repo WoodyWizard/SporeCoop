@@ -750,6 +750,32 @@ static void test_rivals_editor_no_reload_policy()
     }
 }
 
+static void test_starter_zone_low_tier_nest_selection()
+{
+    // BUG-1613: Host starts on beach at (500, 0, 0) with 20 HP. Nearby starter-zone nests have low HP (15..35),
+    // while deep inland nests (300..500 m) have high-tier 100..140 HP creatures.
+    NestCandidate host{1, 500.f, 0.f, 0.f, 0xAAAA, true, true, false, false, 4, false, 20.f};
+    std::vector<NestCandidate> cands = {
+        {1, 500.f, 0.f, 0.f, 0xAAAA, true, true, false, false, 4, false, 20.f},
+        {10, 440.f, 40.f, 0.f, 0x1010, false, true, false, false, 3, false, 20.f},   // d ~ 72 m, low tier
+        {11, 410.f, 90.f, 0.f, 0x1011, false, true, false, false, 3, false, 28.f},   // d ~ 127 m, low tier
+        {12, 390.f, -80.f, 0.f, 0x1012, false, true, false, false, 3, false, 95.f},  // d ~ 136 m, high HP -> skipped!
+        {13, 350.f, 120.f, 0.f, 0x1013, false, true, false, false, 3, false, 32.f},  // d ~ 192 m, low tier
+        {20, 220.f, 150.f, 0.f, 0x1020, false, true, false, false, 3, false, 110.f}, // d ~ 318 m, inland high tier
+        {21, 120.f, 220.f, 0.f, 0x1021, false, true, false, false, 3, false, 130.f}, // d ~ 439 m, inland high tier
+        {22, 40.f, 260.f, 0.f, 0x1022, false, true, false, false, 3, false, 150.f},  // d ~ 528 m, far inland
+    };
+
+    // Near -> closest starter-safe nest (10)
+    assert(select_nest_for_guest(host, cands, {}, rivals::BaseDistance::Near, true, 20.f) == 10);
+    // Middle (default) -> 2nd-closest starter-safe nest (11), NOT inland high-tier 20/21 and NOT high-HP 12!
+    assert(select_nest_for_guest(host, cands, {}, rivals::BaseDistance::Middle, true, 20.f) == 11);
+    // Second guest on Middle with {11} taken -> picks neighboring starter-safe nest (13), still avoiding high-HP 12!
+    assert(select_nest_for_guest(host, cands, {11}, rivals::BaseDistance::Middle, true, 20.f) == 13);
+    // Far still honors explicit Far preference (22)
+    assert(select_nest_for_guest(host, cands, {}, rivals::BaseDistance::Far, true, 20.f) == 22);
+}
+
 int main()
 {
     test_nest_selection_distances();
@@ -763,6 +789,7 @@ int main()
     test_wire_codecs();
     test_rivals_drama_isolation_policy();
     test_rivals_editor_no_reload_policy();
+    test_starter_zone_low_tier_nest_selection();
     std::printf("creature_rivals_tests: all passed\n");
     return 0;
 }

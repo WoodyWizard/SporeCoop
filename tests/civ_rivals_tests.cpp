@@ -667,6 +667,39 @@ static void test_guest_starting_specialty_pick()
     assert(!read_spec_pick(rbad, out_bad));
 }
 
+static void test_diplo_spend_and_city_catchup_stall()
+{
+    // BUG-1612: kSkDiploSpend wire round-trip and validation
+    net::Writer w;
+    write_diplo_spend(w, {4800.0f});
+    net::Reader r(w.data.data(), w.data.size());
+    DiploSpendMsg ds;
+    assert(read_diplo_spend(r, ds));
+    assert(std::fabs(ds.amount - 4800.0f) < 1e-3f);
+
+    // Reject zero, negative, NaN, oversized amounts
+    for (float bad : {0.0f, -100.0f, kMaxGiftAmount + 1.0f}) {
+        net::Writer wb;
+        wb.f32(bad);
+        net::Reader rb(wb.data.data(), wb.data.size());
+        DiploSpendMsg out;
+        assert(!read_diplo_spend(rb, out));
+    }
+
+    assert(!can_apply_diplo_spend(0, 4800.0f, 10000.0f)); // host not relayed
+    assert(!can_apply_diplo_spend(4, 4800.0f, 10000.0f)); // invalid player id
+    assert(!can_apply_diplo_spend(1, 0.0f, 10000.0f));
+    assert(can_apply_diplo_spend(1, 4800.0f, 10000.0f));
+    assert(can_apply_diplo_spend(3, 4800.0f, 0.0f)); // clamps to 0 on host_charge_player
+
+    // BUG-1612: Civ guest city catch-up stall detector
+    assert(!city_catchup_stalled(4, 4, 4, 20.0));  // caught up
+    assert(!city_catchup_stalled(3, 2, 4, 20.0));  // founded < host_total (normal catch-up handles it)
+    assert(!city_catchup_stalled(4, 2, 4, 14.9));  // still within timed spawn grace window
+    assert(city_catchup_stalled(4, 2, 4, 15.0));   // stalled >= 15 s -> trigger recovery instant spawn
+    assert(!city_catchup_stalled(-1, 2, 4, 30.0)); // unknown founded count
+}
+
 int main()
 {
     test_base_distance_selection();
@@ -684,6 +717,7 @@ int main()
     test_planner_sync_codec_and_wealth_clamp();
     test_diplo_gift_capital_softlock_and_clean_notice();
     test_guest_starting_specialty_pick();
+    test_diplo_spend_and_city_catchup_stall();
     printf("civ_rivals_tests: all passed\n");
     return 0;
 }

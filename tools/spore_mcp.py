@@ -264,7 +264,7 @@ def _parse_targets(raw, limit=25, screen_wh=None):
 
 def _parse_uifind(raw):
     """Parse `coop.ui find "<caption>"` -> [(cx, cy, visible)]."""
-    line_re = re.compile(r'(?:- |Window )\S+ id=\S+ cmd=\S+ fl=0x([0-9A-Fa-f]+) \[(-?\d+) (-?\d+) (-?\d+) (-?\d+)\]')
+    line_re = re.compile(r'^\s*(?:- |Window )\S+ id=\S+ cmd=\S+ fl=0x([0-9A-Fa-f]+) \[(-?\d+) (-?\d+) (-?\d+) (-?\d+)\]')
     groups = []
     cur = []
     for line in (raw or '').splitlines() + ['']:
@@ -281,7 +281,11 @@ def _parse_uifind(raw):
         ox = sum(w[1] for w in g[1:])
         oy = sum(w[2] for w in g[1:])
         f, x0, y0, x1, y1 = g[0]
-        vis = all(w[0] & 1 for w in g)
+        # Reject collapsed / zero-area widgets or ancestors (e.g. persistent hidden Civ diplomacy stubs)
+        non_empty = (x1 - x0) >= 4 and (y1 - y0) >= 4 and all(
+            (w[3] - w[1]) > 0 and (w[4] - w[2]) > 0 for w in g[1:]
+        )
+        vis = all(w[0] & 1 for w in g) and non_empty
         res.append((ox + (x0 + x1) // 2, oy + (y0 + y1) // 2, vis))
     return res
 
@@ -606,7 +610,8 @@ class SporeMcpEngine:
         for cap in captions_to_scan:
             found = _parse_uifind(sl.out(f'coop.ui find "{cap}"'))
             for cx, cy, vis in found:
-                if vis:
+                # Filter out Spore's persistent unshown Civ diplomacy corner stub at ~(68, 9) when no modal is open
+                if vis and not (uistate.get('modal') != '1' and not pause_menu_open and cx < 140 and cy < 24):
                     visible_dialogs.append({'caption': cap, 'x': cx, 'y': cy})
                     break
 

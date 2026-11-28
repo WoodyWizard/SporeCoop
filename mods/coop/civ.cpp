@@ -1199,6 +1199,16 @@ static bool SK_THISCALL h_SpawnNextCity(void* ex, int instant, void* who)
     return r;
 }
 
+bool host_spawn_next_city_instant()
+{
+    if (!is_host() || !a_ExpansionGet || !o_SpawnNextCity)
+        return false;
+    void* ex = skg::cdecl_call<void*>(a_ExpansionGet);
+    if (!ex)
+        return false;
+    return h_SpawnNextCity(ex, 1, nullptr);
+}
+
 // BUG-0494: roads between cities (noun 0x2B8A4E7 "inter_city_road") are the ground objects of trade
 // routes: cCity::AddTradeRoute (thiscall(city, other, type) ret 8) pushes {partner, route object, type}
 // (stride 0xC) on the vector +0x55C of both cities and, for type 0, makes the road. The host's game makes
@@ -1414,7 +1424,7 @@ static SpendMoney_t o_SpendMoney;
 static void SK_THISCALL h_SpendMoney(void* civ, float amount)
 {
     o_SpendMoney(civ, amount);
-    if (civ && amount > 0.0f && civ_rivals::active() && civ == civ_rivals::my_civ())
+    if (!g_applying && civ && amount > 0.0f && civ_rivals::active() && civ == civ_rivals::my_civ())
         civ_rivals::note_local_spend(civ, amount);
 }
 
@@ -1514,6 +1524,8 @@ static void* SK_THISCALL h_SpawnVehicle(void* city, int purpose, int loco, uint3
                     return nullptr;
                 }
     }
+    if (!g_applying && is_guest() && civ_rivals::active())
+        civ_rivals::suppress_local_spend();
     return o_SpawnVehicle(city, purpose, loco, k0, k1, k2, space);
 }
 

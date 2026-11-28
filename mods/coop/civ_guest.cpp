@@ -2,6 +2,7 @@
 // the snapshot they come in (guest_state, guest_tick, prune_gone), the reuse hunt of the tests; moved out of civ.cpp
 // (C8 of 0.7.15, BUG-1164).
 #include "civ_internal.h"
+#include "civ_rivals_logic.h"
 
 namespace civ {
 
@@ -367,6 +368,22 @@ static void city_catch_up(size_t host_total)
     if (founded >= 0 && now - g_city_short_since < 2.0)
         return;
     if (founded >= 0 && (size_t)founded >= host_total) { // founded here: they appear by themselves
+        if (civ_rivals_logic::city_catchup_stalled(founded, have, host_total, now - g_city_short_since) &&
+            now - g_last_city_spawn >= 15.0) {
+            bool recovered = false;
+            {
+                callguard::Hold applying(g_applying);
+                recovered = o_SpawnNextCity(ex, 1, nullptr);
+            }
+            g_last_city_spawn = now;
+            g_city_short_since = -1;
+            if (recovered)
+                g_n.cities_caught_up++;
+            H->log(M, SK_WARN,
+                   "civ: catch-up stalled (host=%u have=%u founded=%d for >=15s): recovery instant spawn=%d (BUG-1612)",
+                   (unsigned)host_total, (unsigned)have, founded, (int)recovered);
+            return;
+        }
         if (g_cities_waiting_told != host_total)
             H->log(M, SK_INFO, "civ: the host has %u cities, this game %u and %d founded (on their way)",
                    (unsigned)host_total, (unsigned)have, founded);

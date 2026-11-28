@@ -300,6 +300,7 @@ constexpr uint8_t kCmdPlannerSync = 9;
 constexpr uint8_t kCmdSellVehicle = 11;
 constexpr uint8_t kSkDiploGift = 17; // MSG_RIVALS_FACTION subkind: vanilla diplomacy Sporebucks gift
 constexpr uint8_t kSkSpecPick = 18;  // MSG_RIVALS_FACTION subkind: guest starting specialty choice (BUG-1590)
+constexpr uint8_t kSkDiploSpend = 19; // MSG_RIVALS_FACTION subkind: vanilla diplomacy spend (mercenary/tribute/peace/NPC gift, BUG-1612)
 constexpr float kDefaultTurretCost = 500.0f;
 
 struct PlannerBuildingItem {
@@ -1332,6 +1333,38 @@ inline bool read_spec_pick(net::Reader& r, SpecPickMsg& out)
         return false;
     out = {sp};
     return true;
+}
+
+// kSkDiploSpend (19): f32 amount (BUG-1612: vanilla diplomacy SpendMoney relay for mercenary hires, tribute, peace, NPC gifts)
+struct DiploSpendMsg {
+    float amount = 0.0f;
+};
+
+inline void write_diplo_spend(net::Writer& w, const DiploSpendMsg& m) { w.f32(m.amount); }
+
+inline bool read_diplo_spend(net::Reader& r, DiploSpendMsg& out)
+{
+    float amt = r.f32();
+    if (!r.ok() || !std::isfinite(amt) || amt <= 0.0f || amt > kMaxGiftAmount)
+        return false;
+    out = {amt};
+    return true;
+}
+
+inline bool can_apply_diplo_spend(uint8_t from, float amount, float sender_wealth)
+{
+    if (from == 0 || from >= kMaxPlayers)
+        return false;
+    if (!std::isfinite(amount) || amount <= 0.0f || amount > kMaxGiftAmount)
+        return false;
+    return std::isfinite(sender_wealth) && sender_wealth >= 0.0f;
+}
+
+// Pure helper for Civ guest city catch-up stall detection (BUG-1612): if expansion claims founded >= host_total
+// while live city count stays strictly below host_total for >= 15 s (lost timed spawn callback), allow recovery.
+inline bool city_catchup_stalled(int founded, size_t have, size_t host_total, double short_elapsed_s)
+{
+    return founded >= 0 && (size_t)founded >= host_total && have < host_total && short_elapsed_s >= 15.0;
 }
 
 // Persisted store codec for NationMemory (world record "civ.rivals_nations" v1, BUG-1581)

@@ -74,6 +74,7 @@ inline bool finite3(float x, float y, float z)
 constexpr float kWildNeighborRadius = 300.0f; // m: radius to count nearby wild nests for habitability (BUG-1583)
 constexpr int kMinHabitableNeighbors = 2;     // minimum other non-epic wild nests nearby for a habitable continent
 constexpr float kLandClusterRadius = 300.0f;  // m: proximity link radius for connected wild-nest landmass graph
+constexpr float kStarterZoneRadius = 220.0f;  // m: neighboring low-tier nests near host's starting beach (BUG-1613)
 
 struct NestCandidate {
     uint32_t id = 0; // unique local handle / serial
@@ -85,6 +86,7 @@ struct NestCandidate {
     bool is_extinct = false;
     int members = 0;
     bool water_between_host = false; // true if terrain samples between host and candidate drop below water_radius (BUG-1583)
+    float avg_max_hp = 0.0f;         // average member max HP of this nest (0 = unknown; BUG-1613 starter-tier filtering)
 };
 
 // Pure helper for terrain water-crossing check along host -> candidate great-circle samples (BUG-1583).
@@ -108,7 +110,8 @@ inline bool has_water_on_samples(float water_r, const std::vector<float>& ground
 // and on Near/Middle strongly prefers the host's connected landmass (no ocean crossing / connected wild-nest cluster).
 // Returns candidate.id, or 0 if none eligible.
 inline uint32_t select_nest_for_guest(const NestCandidate& host_nest, const std::vector<NestCandidate>& candidates,
-                                      const std::vector<uint32_t>& already_taken_ids, rivals::BaseDistance pref)
+                                      const std::vector<uint32_t>& already_taken_ids, rivals::BaseDistance pref,
+                                      bool prefer_starter_zone = false, float host_max_hp = 0.0f)
 {
     std::set<uint32_t> taken(already_taken_ids.begin(), already_taken_ids.end());
 
@@ -159,6 +162,7 @@ inline uint32_t select_nest_for_guest(const NestCandidate& host_nest, const std:
         uint32_t id;
         float d;
         int tier;
+        float avg_max_hp;
     };
     std::vector<Entry> scored;
     scored.reserve(wild_indices.size());
@@ -210,7 +214,7 @@ inline uint32_t select_nest_for_guest(const NestCandidate& host_nest, const std:
             else
                 tier = 6;
         }
-        scored.push_back({c.id, d, tier});
+        scored.push_back({c.id, d, tier, c.avg_max_hp});
     }
     if (scored.empty())
         return 0;
@@ -230,6 +234,42 @@ inline uint32_t select_nest_for_guest(const NestCandidate& host_nest, const std:
             return a.d < b.d;
         return a.id < b.id;
     });
+
+    // BUG-1613: On Creature stage start, high-tier creatures live deep inland while low-tier creatures live
+    // near the host's starting beach. Unless players explicitly asked for Far, prefer neighboring starter-zone
+    // nests with matching low HP so guests are not dropped straight into high-level predator zones.
+    if (prefer_starter_zone && pref != rivals::BaseDistance::Far) {
+        float hp_cap = (std::isfinite(host_max_hp) && host_max_hp > 0.0f) ? (host_max_hp * 2.0f + 15.0f) : 0.0f;
+        std::vector<Entry> starter_pool;
+        for (const auto& e : pool) {
+            bool hp_ok = (hp_cap <= 0.0f || e.avg_max_hp <= 0.0f || e.avg_max_hp <= hp_cap);
+            if (e.d <= kStarterZoneRadius && hp_ok)
+                starter_pool.push_back(e);
+        }
+        if (starter_pool.empty()) {
+            for (const auto& e : pool) {
+                if (e.d <= kStarterZoneRadius)
+                    starter_pool.push_back(e);
+            }
+        }
+        if (starter_pool.empty() && hp_cap > 0.0f) {
+            for (const auto& e : pool) {
+                if (e.avg_max_hp > 0.0f && e.avg_max_hp <= hp_cap)
+                    starter_pool.push_back(e);
+            }
+        }
+        if (!starter_pool.empty()) {
+            pool = std::move(starter_pool);
+            if (pref == rivals::BaseDistance::Near)
+                return pool[0].id;
+            // Middle in starter zone: pick 2nd-nearest neighboring nest (or nearest if only 1 available)
+            return pool[std::min<size_t>(1, pool.size() - 1)].id;
+        }
+        // Fallback if no nest sits within kStarterZoneRadius: stay in the closest quarter of the landmass
+        if (pref == rivals::BaseDistance::Middle)
+            return pool[std::min<size_t>(pool.size() - 1, std::max<size_t>(1, pool.size() / 4))].id;
+    }
+
     size_t n = pool.size();
     size_t pick_idx = 0;
     if (pref == rivals::BaseDistance::Near) {

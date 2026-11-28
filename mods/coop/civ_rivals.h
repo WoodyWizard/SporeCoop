@@ -55,6 +55,7 @@ void host_finalize_sw_spend(uint8_t from, void* civ, float before_wealth, float 
 void record_sw_refused_funds();
 void on_city_specialty_changed(void* city, void* civ, int new_spec);
 void note_local_spend(void* civ, float amount);
+void suppress_local_spend();
 
 // RAII guard: temporarily lends host player civ's superweapon tool (+0x470) vector and a per-civ isolated
 // timer (+0x490) buffer to an NPC-origin guest civ (NPC civs have mIsPlayer==0 so 0x00BF7020 never populates

@@ -51,6 +51,10 @@ static bool g_habitable_nest_fix = true;
 COOP_FIX("rivals.creature_habitable_nest", "BUG-1583", g_habitable_nest_fix,
          "rivals: Creature Rivals places guests at populated same-landmass nests with nearby wild species and ensures family members spawn");
 
+static bool g_starter_nest_fix = true;
+COOP_FIX("rivals.creature_starter_nest", "BUG-1613", g_starter_nest_fix,
+         "rivals: Creature Rivals places guests in neighboring low-tier nests near the host's starter zone unless Base Distance is Far");
+
 static bool g_pvp_symmetry_fix = true;
 COOP_FIX("rivals.creature_pvp_symmetry", "BUG-1583", g_pvp_symmetry_fix,
          "rivals: symmetric Creature PvP hostility, cursor targeting, and War / Friendly Fire damage rules for both host and guest");
@@ -850,6 +854,22 @@ static void host_assign_nests(bool force_reassign = false)
                 nc.is_extinct = field<uint8_t>(o, 0x190) != 0;
                 nc.members = mcnt;
                 nc.water_between_host = ctx->check_water ? arc_crosses_water(ctx->hpos, np) : false;
+                if (mcnt > 0 && readable(mb, (size_t)mcnt * sizeof(void*))) {
+                    float hp_sum = 0.0f;
+                    int hp_n = 0;
+                    for (int mi = 0; mi < mcnt; mi++) {
+                        void* m = mb[mi];
+                        if (m && !game::is_dead(m)) {
+                            float mh = game::max_health(m);
+                            if (std::isfinite(mh) && mh > 0.0f) {
+                                hp_sum += mh;
+                                hp_n++;
+                            }
+                        }
+                    }
+                    if (hp_n > 0)
+                        nc.avg_max_hp = hp_sum / (float)hp_n;
+                }
                 ctx->wraps->push_back({nc, o});
                 return true;
             },
@@ -877,13 +897,19 @@ static void host_assign_nests(bool force_reassign = false)
             }
         }
 
+        float host_hp = 0.0f;
+        if (void* hav = game::avatar()) {
+            float mh = game::max_health(hav);
+            if (std::isfinite(mh) && mh > 0.0f)
+                host_hp = mh;
+        }
         for (const auto& p : C.sess->players()) {
             uint8_t pid = p.id;
             if (pid == 0 || !rivals::valid_player(pid))
                 continue;
             bool need_pick = force_reassign || !g_nests[pid].assigned || !game::live(g_nests[pid].herd);
             if (need_pick) {
-                uint32_t chosen_id = select_nest_for_guest(host_nc, cands, taken, pref);
+                uint32_t chosen_id = select_nest_for_guest(host_nc, cands, taken, pref, g_starter_nest_fix, host_hp);
                 if (chosen_id != 0) {
                     for (const auto& w : wraps) {
                         if (w.nc.id == chosen_id) {
@@ -897,10 +923,10 @@ static void host_assign_nests(bool force_reassign = false)
                             changed = true;
                             if (H && M)
                                 H->log(M, SK_INFO,
-                                       "creature_rivals: assigned nest herd %p at (%.1f %.1f %.1f, dist=%.1f, members=%d, water=%d, pref=%s) to player %u",
+                                       "creature_rivals: assigned nest herd %p at (%.1f %.1f %.1f, dist=%.1f, members=%d, avg_hp=%.1f, water=%d, pref=%s, starter=%d) to player %u",
                                        w.ptr, w.nc.x, w.nc.y, w.nc.z, net::dist(g_nests[pid].nest_pos, hpos),
-                                       w.nc.members, (int)w.nc.water_between_host, rivals::distance_name(pref),
-                                       (unsigned)pid);
+                                       w.nc.members, w.nc.avg_max_hp, (int)w.nc.water_between_host,
+                                       rivals::distance_name(pref), (int)g_starter_nest_fix, (unsigned)pid);
                             break;
                         }
                     }
