@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.8.2.7] - 2026-11-28
+
+Space stage hotfix fixing planet spice color and planet name desynchronization between Host and Guest (GitHub #224).
+
 ### Fixed
 - **Space Stage Planet Spice Type & Planet Name Desynchronization** (`space.spice_seed`, `space.name_seed`): hooked `Simulator::cSpaceTrading::AssignPlanetSpice` (`0x0103CA50`) in `mods/coop/spacecoop.cpp` to populate (`0x0103C950`) and sort `trading->mSpices` (`+0x20`) by key and seed its lazy `RandomFloat` roll from `PlanetID` (`+0x184`) during co-op sessions, so Host and Guest assign the exact same spice color to every planet even after visiting different NPC stores; also routed `Simulator::cSpaceNames::GenerateRandomName` (`0x005ED000`) inside `RequirePlanetsForStar` to an isolated per-planet `name_rng` seeded from `(star_seed, ++name_seq, kind)` so players using the same locale generate identical planet names without letting used-name retries shift planet geometry or counts. (BUG-1615, GitHub #224)
 
