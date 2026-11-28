@@ -69,4 +69,27 @@ struct SpiceTaken {
     }
 };
 
+// K_STAR_GEN 82 (any, BUG-1614): u32 StarID, u8 flags (bit 0: has_tpl, bit 1: star +0x5C bit 0x1000),
+// 3 x u32 RequirePlanetsForStar planet template (always 12 bytes for fixed 17-byte payload).
+struct StarGen {
+    uint32_t star = 0;
+    uint8_t flags = 0;
+    uint32_t tpl[3] = {};
+    void write(net::Writer& w) const
+    {
+        w.u32(star);
+        w.u8(flags);
+        for (uint32_t x : tpl)
+            w.u32(x);
+    }
+    bool read(net::Reader& r)
+    {
+        star = r.u32();
+        flags = r.u8();
+        for (uint32_t& x : tpl)
+            x = r.u32();
+        return r.ok();
+    }
+};
+
 } // namespace wire::space_planets

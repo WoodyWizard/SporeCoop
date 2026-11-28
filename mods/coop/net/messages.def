@@ -87,6 +87,8 @@
 // 16 bytes; older hosts ignore unknown kind 3).
 // 0.8.2.5 (BUG-1607): creature 1.6 adds MSG_ADVENTURE kind 9 K_HOST_ADV (host -> guests Quick Play adventure invite,
 // raw resource key, stable mission key, and UTF-8 title; older 1.5 peers ignore unknown kind 9).
+// 0.8.2.6 (BUG-1614): space 1.7 adds MSG_SPACE kind 82 K_STAR_GEN (any -> peers RequirePlanetsForStar mission template
+// and 0x1000 flag sync, 17 bytes; older 1.6 peers ignore unknown kind 82).
 FAMILY(session,   1, 1, 5, STAGE_ALWAYS, "session", "net/protocol.h wire/history.h wire/rivals.h")
 FAMILY(world,     2, 1, 2, STAGE_ALWAYS, "world transfer", "world_resume.h")
 FAMILY(creature,  3, 1, 6, STAGE_CREATURE, "Creature", "wire/adventure.h wire/adv_editor.h")
@@ -94,7 +96,7 @@ FAMILY(npc,       4, 1, 3, STAGE_CREATURE | STAGE_TRIBE | STAGE_CIV, "mirrored c
 FAMILY(cell,      5, 1, 4, STAGE_CELL, "Cell", "")
 FAMILY(tribe,     6, 1, 3, STAGE_TRIBE, "Tribe", "wire/tribe_anim.h")
 FAMILY(civ,       7, 1, 4, STAGE_CIV | STAGE_SPACE, "Civilization", "")
-FAMILY(space,     8, 1, 6, STAGE_SPACE, "Space", "wire/common.h wire/space_core.h wire/space_map.h wire/space_contracts.h wire/space_diplomacy.h wire/space_finale.h wire/space_rivalry.h wire/space_allies.h wire/space_trade.h wire/space_planets.h wire/space_badges.h wire/space_eco.h wire/space_ufo.h")
+FAMILY(space,     8, 1, 7, STAGE_SPACE, "Space", "wire/common.h wire/space_core.h wire/space_map.h wire/space_contracts.h wire/space_diplomacy.h wire/space_finale.h wire/space_rivalry.h wire/space_allies.h wire/space_trade.h wire/space_planets.h wire/space_badges.h wire/space_eco.h wire/space_ufo.h")
 FAMILY(shared,    9, 1, 0, STAGE_TRIBE | STAGE_CIV | STAGE_SPACE, "shared resources", "wire/common.h wire/shared_res.h")
 FAMILY(creations, 10, 1, 3, STAGE_ALWAYS, "creations", "species_line_core.h library_core.h")
 

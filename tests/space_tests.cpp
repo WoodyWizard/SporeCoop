@@ -899,6 +899,37 @@ static void test_contracts_rivals_world_and_puppet_pol()
     CHECK(rival_puppet_pol(false, true, true, kMine, kMirror) == 0xFFFFFFFFu);    // fix off -> legacy pirate pol
 }
 
+static void test_star_gen_sync()
+{
+    printf("space star gen template & flag 0x1000 sync (BUG-1614)\n");
+    using namespace spacelogic;
+    StarGenCache c;
+    StarGenParams sg{0x008AC027u, 1u, {0x38u, 0x02u, 0x3Fu}}; // has_tpl=1, flag_1000=0
+    CHECK(c.note(1, sg));
+    CHECK(!c.note(1, sg)); // duplicate is a no-op
+
+    // Normal travel caller (p3 == nullptr, star +0x5C still has 0x1000 set): synced template & cleared 0x1000 applied
+    uint32_t flags = 0x00003000u;
+    uint32_t out_tpl[3] = {0, 0, 0};
+    bool use_tpl = false;
+    CHECK(c.apply_to_call(1, 0x008AC027u, false, flags, out_tpl, use_tpl));
+    CHECK((flags & 0x1000u) == 0 && (flags & 0x2000u) != 0);
+    CHECK(use_tpl && out_tpl[0] == 0x38u && out_tpl[1] == 0x02u && out_tpl[2] == 0x3Fu);
+
+    // Caller with its own p3 template is left untouched
+    flags = 0x00003000u;
+    CHECK(!c.apply_to_call(1, 0x008AC027u, true, flags, out_tpl, use_tpl));
+    CHECK(flags == 0x00003000u);
+
+    // Epoch change clears stale star-gen entries from previous Space world
+    CHECK(!c.apply_to_call(2, 0x008AC027u, false, flags, out_tpl, use_tpl));
+    StarGenParams sg2{0x008AB005u, 3u, {0x11u, 0x22u, 0x33u}}; // has_tpl=1, flag_1000=1
+    CHECK(c.note(2, sg2));
+    flags = 0x00002000u;
+    CHECK(c.apply_to_call(2, 0x008AB005u, false, flags, out_tpl, use_tpl));
+    CHECK((flags & 0x1000u) != 0 && use_tpl && out_tpl[0] == 0x11u);
+}
+
 int main()
 {
     test_jump_target();
@@ -919,6 +950,7 @@ int main()
     test_tutorial_drive_sync();
     test_kept_reload_in_session();
     test_contracts_rivals_world_and_puppet_pol();
+    test_star_gen_sync();
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

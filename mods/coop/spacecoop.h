@@ -75,5 +75,7 @@ std::string debug(const std::vector<std::string>& args);
 // 6 lost; place = PlanetID | 0x40000000 (space_contracts.cpp: the armada's waves are raids); the
 // mission tells the raids on one planet apart (BUG-0046)
 void set_raid_listener(std::function<void(void* mission, uint32_t place, int state)> fn);
+// BUG-1614: peer synced RequirePlanetsForStar mission template & 0x1000 flag (K_STAR_GEN 82)
+void on_star_gen(uint8_t origin, uint32_t star, uint8_t flags, const uint32_t tpl[3]);
 
 } // namespace spacecoop

@@ -770,6 +770,11 @@ static void test_space_planets()
         golden("planets K_SPICE_TAKEN", t, "77000000 05000001 01 0000003f", &w);
         rejects<p::SpiceTaken>("planets K_SPICE_TAKEN cut", cut(w.data, 1));
     }
+    {
+        p::StarGen sg{0x008AC027u, 1u, {0x38u, 0x02u, 0x3Fu}};
+        golden("planets K_STAR_GEN", sg, "27c08a00 01 38000000 02000000 3f000000", nullptr);
+        rejects<p::StarGen>("planets K_STAR_GEN cut", cut(enc(sg), 1));
+    }
 }
 
 // space_eco.cpp: K_ECO 90 (new in 0.7.15, BUG-1148: no older writer)

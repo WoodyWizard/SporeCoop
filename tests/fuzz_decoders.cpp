@@ -1116,7 +1116,7 @@ static const WireDec kWireDecoders[] = {
     // wire/space_allies.h
     wire_dec<wire::space_allies::Raids>, wire_dec<wire::space_allies::Defended>,
     // wire/space_planets.h
-    wire_dec<wire::space_planets::Spice>, wire_dec<wire::space_planets::SpiceTaken>,
+    wire_dec<wire::space_planets::Spice>, wire_dec<wire::space_planets::SpiceTaken>, wire_dec<wire::space_planets::StarGen>,
     // wire/space_eco.h
     wire_dec<wire::space_eco::Eco>,
     // wire/space_ufo.h (BUG-1288)
@@ -1273,6 +1273,9 @@ static void fuzz_wire_modules(Rng& R, int iters)
         p::SpiceTaken t{R.u32(), R.u32(), {}};
         for (int m = (int)R.below(17), j = 0; j < m; j++) t.left.push_back(R.f32());
         return t;
+    });
+    fuzz_struct<p::StarGen>("planets StarGen", R, iters, [](Rng& R) {
+        return p::StarGen{R.u32(), R.u8(), {R.u32(), R.u32(), R.u32()}};
     });
 
     namespace e = wire::space_eco;

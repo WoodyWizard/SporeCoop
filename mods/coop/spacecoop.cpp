@@ -24,6 +24,7 @@
 #include "fixes.h"
 #include "settings.h"
 #include "wire/space_core.h"
+#include "wire/space_planets.h"
 
 using skg::cdecl_call;
 using skg::thiscall;
@@ -764,8 +765,9 @@ struct GenState {
     bool generating;
     int in_names;
     int in_profile; // BUG-0185: inside cStarRecord_GetSpeciesProfile (a species load draws too)
-    // BUG-1074: the frame addresses of the outermost hooks that set generating / in_names / in_profile
-    uintptr_t gen_sp, names_sp, profile_sp;
+    int in_eco;     // BUG-1614: inside PickPlantSpecies / PickAnimalSpecies (local Sporepedia picks)
+    // BUG-1074: the frame addresses of the outermost hooks that set generating / in_names / in_profile / in_eco
+    uintptr_t gen_sp, names_sp, profile_sp, eco_sp;
     uint32_t draws, hash, other; // BUG-0185 diagnosis: private draws, their results, global draws
     uint32_t trace[48][2];       // the first private draws: caller, result
 };
@@ -805,6 +807,10 @@ static void gen_unwind(GenState& g, uintptr_t sp)
         g.in_profile = 0;
         any = true;
     }
+    if (g.in_eco > 0 && sp >= g.eco_sp) {
+        g.in_eco = 0;
+        any = true;
+    }
     if (any && !g_gen_unwound++)
         H->log(M, SK_WARN, "space: planet seeding flags left by a cut-off generation on thread %lu were cleared (BUG-1074)",
                (unsigned long)GetCurrentThreadId());
@@ -819,13 +825,27 @@ static void gen_unwind(GenState& g, uintptr_t sp)
 static bool g_seed_profile_fix = true;
 COOP_FIX("space.seed_profile", "BUG-0185", g_seed_profile_fix,
          "space: a species profile load inside the planet generation does not draw from the seeded generator");
+// BUG-1614: inside GeneratePlanetsForStar's planet loop (0xBB4724 -> 0xBADEA0 -> 0xBAD5D0), habitable
+// planets call PickPlantSpecies (0xBAC9C0) and PickAnimalSpecies (0xBACE60), which query the local
+// Sporepedia (0x50F800) and call cSpeciesManager::GetSpeciesProfile (0x4DF5C0) directly (bypassing
+// cStarRecord_GetSpeciesProfile). Routing their draws onto the global RNG keeps local Sporepedia and
+// species cache differences from shifting the seeded RNG for subsequent planets of the same star.
+static bool g_seed_eco_fix = true;
+COOP_FIX("space.seed_eco", "BUG-1614", g_seed_eco_fix,
+         "space: local Sporepedia plant/animal picks and uncached species profile loads inside planet generation stay on the global RNG");
+// BUG-1614: when a mission/tutorial caller invokes RequirePlanetsForStar with a non-null template (p3)
+// and/or clears star +0x5C bit 0x1000 (e.g. 0xC5FBA2 -> 0xC5FBB1), broadcast those inputs (K_STAR_GEN 82)
+// so other players who later visit the same unvisited star with p3 == nullptr generate the same planets.
+static bool g_star_gen_sync_fix = true;
+COOP_FIX("space.star_gen_sync", "BUG-1614", g_star_gen_sync_fix,
+         "space: mission planet templates and 0x1000 flag changes in RequirePlanetsForStar are synced across players");
 
-// every draw of the generating thread while it generates, except the names' (and the profile's)
+// every draw of the generating thread while it generates, except the names', profiles', and local eco picks'
 static bool generator_draw(void* rng)
 {
     GenState& g = gen();
-    return g.generating && !g.in_names && !(g.in_profile && g_seed_profile_fix) && rng == (void*)a_Rng &&
-           (g_seed_fix || GetCurrentThreadId() == g_gen_thread_shared);
+    return g.generating && !g.in_names && !(g.in_profile && g_seed_profile_fix) && !(g.in_eco && g_seed_eco_fix) &&
+           rng == (void*)a_Rng && (g_seed_fix || GetCurrentThreadId() == g_gen_thread_shared);
 }
 
 static void note_draw(bool mine, uint32_t v, void* from)
@@ -904,6 +924,83 @@ static void* SK_THISCALL h_SpeciesProfile(void* star)
     void* r = o_SpeciesProfile(star);
     g.in_profile--;
     return r;
+}
+
+// BUG-1614: direct Editors::cSpeciesManager::GetSpeciesProfile (0x4DF5C0, ret 4) and local Sporepedia
+// PickPlantSpecies (0xBAC9C0, ret 0x18) / PickAnimalSpecies (0xBACE60, ret 0x18) inside GeneratePlanetsForStar
+using MgrSpeciesProfile_t = void*(SK_THISCALL*)(void*, const void*);
+using PickSpecies_t = uint32_t(SK_THISCALL*)(void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+static MgrSpeciesProfile_t o_MgrSpeciesProfile;
+static PickSpecies_t o_PickPlantSpecies, o_PickAnimalSpecies;
+
+static void* SK_THISCALL h_MgrSpeciesProfile(void* mgr, const void* key)
+{
+    GenState& g = gen();
+    if (!g_seed_eco_fix || !g.generating)
+        return o_MgrSpeciesProfile(mgr, key);
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+    gen_unwind(g, sp);
+    if (!g.in_profile++)
+        g.profile_sp = sp;
+    void* r = o_MgrSpeciesProfile(mgr, key);
+    g.in_profile--;
+    return r;
+}
+
+static uint32_t SK_THISCALL h_PickPlantSpecies(void* sm, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4,
+                                               uint32_t a5, uint32_t a6)
+{
+    GenState& g = gen();
+    if (!g_seed_eco_fix || !g.generating)
+        return o_PickPlantSpecies(sm, a1, a2, a3, a4, a5, a6);
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+    gen_unwind(g, sp);
+    if (!g.in_eco++)
+        g.eco_sp = sp;
+    uint32_t r = o_PickPlantSpecies(sm, a1, a2, a3, a4, a5, a6);
+    g.in_eco--;
+    return r;
+}
+
+static uint32_t SK_THISCALL h_PickAnimalSpecies(void* sm, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4,
+                                                uint32_t a5, uint32_t a6)
+{
+    GenState& g = gen();
+    if (!g_seed_eco_fix || !g.generating)
+        return o_PickAnimalSpecies(sm, a1, a2, a3, a4, a5, a6);
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+    gen_unwind(g, sp);
+    if (!g.in_eco++)
+        g.eco_sp = sp;
+    uint32_t r = o_PickAnimalSpecies(sm, a1, a2, a3, a4, a5, a6);
+    g.in_eco--;
+    return r;
+}
+
+static spacelogic::StarGenCache g_star_gen;
+static uint32_t g_star_gen_tx, g_star_gen_rx, g_star_gen_applied;
+static constexpr uint8_t kKindStarGen = 82; // space_planets.cpp K_STAR_GEN (BUG-1614)
+
+static void send_star_gen(const spacelogic::StarGenParams& sg)
+{
+    if (!connected() || !g_star_gen_sync_fix)
+        return;
+    net::Writer w;
+    wire::space_planets::StarGen msg{sg.star, sg.flags, {sg.tpl[0], sg.tpl[1], sg.tpl[2]}};
+    msg.write(w);
+    send(kKindStarGen, w);
+    g_star_gen_tx++;
+}
+
+void on_star_gen(uint8_t origin, uint32_t star, uint8_t flags, const uint32_t tpl[3])
+{
+    if (!g_star_gen_sync_fix || !star)
+        return;
+    spacelogic::StarGenParams sg{star, (uint8_t)(flags & 3u), {tpl[0], tpl[1], tpl[2]}};
+    g_star_gen_rx++;
+    if (g_star_gen.note(spaceext::world_epoch(), sg))
+        H->log(M, SK_INFO, "space: cached peer %u star gen params for %08X (flags=0x%X tpl=[%08X %08X %08X], BUG-1614)",
+               origin, star, sg.flags, sg.tpl[0], sg.tpl[1], sg.tpl[2]);
 }
 
 // BUG-0747: an NPC empire's store (cNPCStore, made by GenerateNPCStore 0x103E8F0 the first time a game needs it, one
@@ -1000,22 +1097,51 @@ static void SK_THISCALL h_RequirePlanets(void* sm, void* star, void* p3)
     int home0 = emp0 ? (int)(F<uint32_t>(emp0, 0xB0) == F<uint32_t>(star, 0x70)) : -1;
     // the second argument goes to GeneratePlanetsForStar as a planet template (a forced kind for
     // one planet of the star's tech level: +0 kind, +4 tech level mask, +8 flags); the caller
+    uint32_t star_id = F<uint32_t>(star, 0x70);
     uint32_t tpl[3] = {0, 0, 0};
-    if (p3 && !IsBadReadPtr(p3, 12))
+    void* eff_p3 = p3;
+    bool applied_from_peer = false;
+    if (p3 && !IsBadReadPtr(p3, 12)) {
         memcpy(tpl, p3, 12);
+    } else if (g_star_gen_sync_fix && connected() && in_space()) {
+        uint32_t synced_flags = flags0;
+        uint32_t synced_tpl[3] = {0, 0, 0};
+        bool use_tpl = false;
+        if (g_star_gen.apply_to_call(spaceext::world_epoch(), star_id, false, synced_flags, synced_tpl, use_tpl)) {
+            if (!IsBadWritePtr((uint8_t*)star + 0x5C, 4))
+                F<uint32_t>(star, 0x5C) = synced_flags;
+            flags0 = synced_flags;
+            if (use_tpl) {
+                memcpy(tpl, synced_tpl, 12);
+                eff_p3 = tpl;
+            }
+            applied_from_peer = true;
+            g_star_gen_applied++;
+            H->log(M, SK_INFO,
+                   "space: star %08X generation synced from peer (f1000=%d tpl=[%08X %08X %08X], BUG-1614)",
+                   star_id, (int)((synced_flags & 0x1000u) != 0), tpl[0], tpl[1], tpl[2]);
+        }
+    }
     void* caller = __builtin_return_address(0);
     g.draws = g.hash = g.other = 0;
     g.gen_sp = sp;
     g.generating = true;
-    o_RequirePlanets(sm, star, p3);
+    o_RequirePlanets(sm, star, eff_p3);
     g.generating = false;
     g_planets_seeded++;
+    if (g_star_gen_sync_fix && connected() && in_space() && !applied_from_peer && p3 && !IsBadReadPtr(p3, 12) &&
+        F<uint8_t>(star, 0xAC) > 0) {
+        spacelogic::StarGenParams sg{star_id, (uint8_t)(1u | ((flags0 & 0x1000u) ? 2u : 0u)),
+                                     {tpl[0], tpl[1], tpl[2]}};
+        if (g_star_gen.note(spaceext::world_epoch(), sg))
+            send_star_gen(sg);
+    }
     H->log(M, SK_INFO,
            "space: planets of star %08X generated (seeded %08X): %d (tech %u->%u flags %08X->%08X pending=%d "
            "empire=%08X %s home=%d draws=%u hash=%08X other=%u template=%p [%08X %08X %08X] from=%p)",
-           F<uint32_t>(star, 0x70), seed, (int)F<uint8_t>(star, 0xAC), tech0, F<uint32_t>(star, 0x4C), flags0,
+           star_id, seed, (int)F<uint8_t>(star, 0xAC), tech0, F<uint32_t>(star, 0x4C), flags0,
            F<uint32_t>(star, 0x5C), (int)pending, pol0, emp0 ? "made" : "not made", home0, g.draws, g.hash, g.other,
-           p3, tpl[0], tpl[1], tpl[2], caller);
+           eff_p3, tpl[0], tpl[1], tpl[2], caller);
     // each planet record: kind +0x28, flags +0x2C, the terrain scores +0xB0/+0xB4, tech +0x194
     std::string recs;
     void** rb = F<void**>(star, 0x84);
@@ -1708,6 +1834,11 @@ static void terra_late_tick(double now)
         for (auto& [id, t] : g_terra_kept)
             if (joined || (s && (id & 0xFFFFFFu) == s))
                 send_terra_rec(id, t);
+        if (joined && g_star_gen_sync_fix) {
+            g_star_gen.sync_epoch(ep);
+            for (auto& [sid, sg] : g_star_gen.entries)
+                send_star_gen(sg);
+        }
     }
     g_terra_partner_star.swap(seen);
 }
@@ -2415,6 +2546,7 @@ void on_session_end()
     g_terra_kept.clear();  // BUG-1155
     g_terra_pending.clear();
     g_terra_partner_star.clear();
+    g_star_gen.clear();    // BUG-1614
     g_gifts_out.clear(); // unanswered gifts most likely arrived (only a failure is answered); g_gifts_owed stays
     g_gifts_held.clear();
     g_gift_hold = g_gift_noroom = false;
@@ -2488,6 +2620,12 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
         H->hook_create(M, (void*)sf, (void*)h_StoreFill, (void**)&o_StoreFill);
     if (uintptr_t prof = S("cStarRecord_GetSpeciesProfile"))
         H->hook_create(M, (void*)prof, (void*)h_SpeciesProfile, (void**)&o_SpeciesProfile);
+    if (uintptr_t mprof = S("Editors::cSpeciesManager::GetSpeciesProfile")) // BUG-1614
+        H->hook_create(M, (void*)mprof, (void*)h_MgrSpeciesProfile, (void**)&o_MgrSpeciesProfile);
+    if (uintptr_t pp = S("Simulator::cStarManager::PickPlantSpecies")) // BUG-1614
+        H->hook_create(M, (void*)pp, (void*)h_PickPlantSpecies, (void**)&o_PickPlantSpecies);
+    if (uintptr_t pa = S("Simulator::cStarManager::PickAnimalSpecies")) // BUG-1614
+        H->hook_create(M, (void*)pa, (void*)h_PickAnimalSpecies, (void**)&o_PickAnimalSpecies);
     if (a_TerraA && a_TerraW && a_TerraT) {
         H->hook_create(M, (void*)a_TerraA, (void*)h_TerraA, (void**)&o_Terra[0]);
         H->hook_create(M, (void*)a_TerraW, (void*)h_TerraW, (void**)&o_Terra[1]);
@@ -2602,12 +2740,13 @@ std::string status()
              "space co-op: down=%d rescues=%u lost=%u raids=%u raids_told=%u raid_bonus=%u missions_sent=%u "
              "tools_got=%u terra_sent=%u terra_got=%u terra_enabled=%u terra_rec_sent=%u terra_rec_got=%u terra_rec_set=%u terra_rec_skipped=%u terra_pending=%u terra_pended=%u terra_pend_applied=%u terra_kept=%u terra_resent=%u gifts_sent=%u gifts_got=%u jumps=%u jump_rivals_blocked=%u planets_seeded=%u stores_seeded=%u galaxy_msgs_skipped=%u respawns_forced=%u "
              "partners_here=%u partners_down=%u bad_origin=%u disable_off=%u own_mirror_raids=%u terra_refused=%u "
-             "down_jumps_refused=%u tut_sync_tx=%u tut_sync_rx=%u tut_flags_applied=%u tut_drive_granted=%u tut_starter_granted=%u\n",
+             "down_jumps_refused=%u tut_sync_tx=%u tut_sync_rx=%u tut_flags_applied=%u tut_drive_granted=%u tut_starter_granted=%u "
+             "star_gen_tx=%u star_gen_rx=%u star_gen_applied=%u\n",
              (int)g_down, g_rescues, g_lost, g_raids_seen, g_raids_told, g_raid_bonus, g_missions_sent, g_tools_got,
              g_terra_sent, g_terra_got, g_terra_enabled, g_terra_rec_sent, g_terra_rec_got, g_terra_rec_set, g_terra_rec_skipped, (unsigned)g_terra_pending.size(), g_terra_pended, g_terra_pend_applied, (unsigned)g_terra_kept.size(), g_terra_resent, g_gifts_sent, g_gifts_got, g_jumps, g_jump_rivals_blocked, g_planets_seeded, g_stores_seeded, g_galaxy_msgs_skipped, g_respawns_forced,
              (unsigned)partners_here().size(), (unsigned)g_partner_down.size(), g_bad_origin, g_disable_off, g_own_mirror_raids,
              g_terra_refused, g_down_jumps_refused, g_tut_sync_tx, g_tut_sync_rx, g_tut_flags_applied,
-             g_tut_drive_granted, g_tut_starter_granted);
+             g_tut_drive_granted, g_tut_starter_granted, g_star_gen_tx, g_star_gen_rx, g_star_gen_applied);
     return b + spaceext::status_all();
 }
 
