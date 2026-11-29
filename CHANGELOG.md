@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.8.2.8] - 2026-11-29
+
+Crash and stability hotfix resolving a Creature Editor exit crash on missing parts (Discord report), Space Rivals rival-planet landing/respawn crashes and guest starting-star teleport bug (GitHub #225), and two Space Rivals engine null-dereference faults uncovered by a 6-hour 4-player AI playtest.
+
+### Fixed
+- **Crash in `EditorRigblock::Load` (`0x00441F3B`) on Missing Parts When Exiting Creature Editor** (`content.rigblock_part_guard`): hooked `SporeCoop::EditorRigblock_Load` (`0x00441910`) in `mods/coop/gamefixes.cpp` to check `IBakeManager::vt+0x58(partInstance, partGroup)` and transparently substitute missing parts via `creations::runtime_part_substitute()` (session lookalike -> Creepy & Cute table -> base-game fallback) instead of dereferencing a null `mpPropList` (`+0xC`) at `0x00441F3B`; also fixed `model_part_refs()` in `mods/coop/creations.cpp` to decode `.bem` RLE byte runs inside 4-byte part IDs (such as Creepy & Cute parts `0x3E3A3A37` and `0x78BBEE40`) so senders include their lookalike metadata. (BUG-1616)
+- **Space Rivals Crash at `0x00BBD808` (`Planet_MarkPlacementMask`) on Rival Planets & Respawn** (`space.planet_mask_guard`): exported `spacerivals::sanitize_planet_cities()` and called it after all three `FillPlanetDataForTechLevel(rec, 5)` calls and `cities_apply()` in `mods/coop/space_allies.cpp` so mirrored rival/ally planets never retain `cCityData::pos = (0, 0, 0)`; also hooked `SporeCoop::Planet_MarkPlacementMask` (`0x00BBD410`) in `mods/coop/gamefixes.cpp` to return `false` on zero or non-finite positions instead of dividing by zero into `buffer + 0x80000000`. (BUG-1617, GitHub #225)
+- **Space Rivals Guest Stranded at Host Star & Dead Ship Without Cinematic** (`rivals.space_emig_teleport_verify`, `space.dead_no_cinematic_respawn`): reordered `apply_guest_emigration_task()` in `mods/coop/space_rivals.cpp` to unlock the guest's starter interstellar drive (`apply_emig_unlocks()`) before `teleport_to_new_home_now()`, verified `travel_to_star()`/`teleport_in_galaxy()` return error and actual `active_star_id()` arrival before setting `teleported = true` (retrying every 0.5 s on refusal), and widened `respawn_tick()` in `mods/coop/spacecoop.cpp` to force native respawn (`0x67B2A95`) even if `kCinematic` was already cleared to `0` while `hp <= 0` or `state == 2`. (BUG-1618, GitHub #225)
+- **Space Rivals Null Active-Planet Fault Storm (`0x00FEF1A2`) & Null Star Crash (`0x00FEB3C1`)** (`space.mission_and_growth_guards`): hooked `SporeCoop::MissionCtrl_CheckHomeworldMission` (`0x00FEEFD0`) in `mods/coop/gamefixes.cpp` to return cleanly when `Simulator::GetActivePlanet()` (`0x01021110`) is null (preventing 772k caught-fault storms and aborted landings reading `[0x13C]`), and hooked `SporeCoop::EmpireGrowth_ExpandStar` (`0x00FEB3A0`) to return cleanly on null `cStarRecord*` instead of reading `[0x8C]`. (BUG-1619)
+
 ## [0.8.2.7] - 2026-11-28
 
 Space stage hotfix fixing planet spice color and planet name desynchronization between Host and Guest (GitHub #224).
