@@ -418,11 +418,26 @@ static void down_tick(double now)
 // Respawn). If that cinematic is gone but the ship is still dead (the end message was lost, e.g. a
 // fault in another listener of it), post the handler's own retry message 0x67B2A95: the game
 // respawns the ship the native way (docs/re/space.md 7.2).
+// BUG-1618: also catch a ship stuck at hp <= 0 (or state == 2) when kCinematic was already cleared to 0
+// (seen in Space Rivals playtest PLAYTEST-026 where guest3 stayed dead forever at hp=0/1500).
+static bool g_dead_respawn_fix = true;
+COOP_FIX("space.dead_no_cinematic_respawn", "BUG-1618", g_dead_respawn_fix,
+         "space: force native respawn (0x67B2A95) if the ship stays dead (hp<=0 or state=2) with no cinematic playing");
 static void respawn_tick(double now)
 {
     static double stuck_since;
     void* u = my_ufo();
-    if (!u || F<int>(u, kState) != 2 || !F<uint32_t>(u, kCinematic) || cinematic_playing() || !a_MessageMgr) {
+    if (!u || cinematic_playing() || !a_MessageMgr) {
+        stuck_since = 0;
+        return;
+    }
+    int st = F<int>(u, kState);
+    uint32_t cin = F<uint32_t>(u, kCinematic);
+    float hp = F<float>(u, kHp);
+    float max_hp = F<float>(u, kMaxHp);
+    bool dead_stuck = (st == 2 && cin != 0) ||
+                      (g_dead_respawn_fix && !g_down && (st == 2 || (max_hp > 0.f && hp <= 0.f)));
+    if (!dead_stuck) {
         stuck_since = 0;
         return;
     }
@@ -431,7 +446,10 @@ static void respawn_tick(double now)
     if (now - stuck_since < 5)
         return;
     stuck_since = now; // once per 5 s until the ship is back
-    H->log(M, SK_WARN, "space: the ship is destroyed but no death cinematic runs: respawn (msg 0x67B2A95)");
+    if (g_dead_respawn_fix && st != 2)
+        F<int>(u, kState) = 2;
+    H->log(M, SK_WARN, "space: the ship is destroyed (state=%d hp=%.0f/%.0f cin=%08X) with no death cinematic: respawn (msg 0x67B2A95)",
+           st, hp, max_hp, cin);
     if (void* mm = cdecl_call<void*>(a_MessageMgr))
         vcall<void>(mm, 0x18 / 4, 0x67B2A95u, (void*)nullptr, (void*)nullptr, 0); // MessagePost
     g_respawns_forced++;

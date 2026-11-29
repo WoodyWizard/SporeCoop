@@ -985,6 +985,11 @@ static void sanitize_planet_city_poses(void* rec)
     }
 }
 
+void sanitize_planet_cities(void* planet_record)
+{
+    sanitize_planet_city_poses(planet_record);
+}
+
 static void ensure_city_count(void* rec, uint32_t pol, uint16_t want)
 {
     if (!readable(rec, 0x188) || active_planet_id() == F<uint32_t>(rec, 0x184))
@@ -1385,6 +1390,14 @@ static bool relinquish_host_home_now()
     return true;
 }
 
+// BUG-1618 (GitHub #225): unlock guest starter drive before teleporting away from host star, verify
+// travel_to_star/teleport_in_galaxy succeeded (and actually moved off orig_home_star), and retry on refusal.
+static bool g_emig_teleport_verify_fix = true;
+COOP_FIX("rivals.space_emig_teleport_verify", "BUG-1618", g_emig_teleport_verify_fix,
+         "space rivals: unlock starter drive before guest emigration jump and retry if the jump is refused");
+static double g_emig_teleport_retry_at = 0.0;
+static unsigned g_emig_teleport_retries = 0;
+
 static void teleport_to_new_home_now()
 {
     if (!g_my_emig.valid() || !g_emig_sm.home_created || !g_emig_sm.host_relinquished || g_emig_sm.teleported)
@@ -1394,16 +1407,33 @@ static void teleport_to_new_home_now()
     if (act_sid == g_my_emig.orig_home_star) {
         if (ctx == 0)
             return; // still landed; retry after liftoff
-        if (ctx == 2)
-            spacecoop::teleport_in_galaxy(g_my_emig.new_home_star);
-        else
-            spacecoop::travel_to_star(g_my_emig.new_home_star);
+        if (g_emig_teleport_verify_fix && world::cinematic_playing()) {
+            g_emig_teleport_retry_at = now_s() + 0.5;
+            return;
+        }
+        std::string err = (ctx == 2) ? spacecoop::teleport_in_galaxy(g_my_emig.new_home_star)
+                                     : spacecoop::travel_to_star(g_my_emig.new_home_star);
+        uint32_t after_sid = active_star_id();
+        bool arrived = err.empty() && (after_sid == g_my_emig.new_home_star ||
+                                       (ctx == 2 && after_sid != g_my_emig.orig_home_star));
+        if (g_emig_teleport_verify_fix && !arrived) {
+            g_emig_teleport_retries++;
+            g_emig_teleport_retry_at = now_s() + 0.5;
+            if (H && M && (g_emig_teleport_retries <= 5 || (g_emig_teleport_retries % 10) == 0))
+                H->log(M, SK_WARN,
+                       "space_rivals: guest jump from host star %u to emigrated home star %u deferred (%s, after=%u ctx=%d, retry #%u, BUG-1618)",
+                       g_my_emig.orig_home_star, g_my_emig.new_home_star,
+                       err.empty() ? "star unchanged" : err.c_str(), after_sid, ctx, g_emig_teleport_retries);
+            return;
+        }
         g_emig_sm.teleported = true;
+        g_emig_teleport_retry_at = 0.0;
         if (H && M)
-            H->log(M, SK_INFO, "space_rivals: guest jumped from host star %u to emigrated home star %u (ctx=%d)",
-                   g_my_emig.orig_home_star, g_my_emig.new_home_star, ctx);
+            H->log(M, SK_INFO, "space_rivals: guest jumped from host star %u to emigrated home star %u (ctx=%d, after=%u)",
+                   g_my_emig.orig_home_star, g_my_emig.new_home_star, ctx, after_sid);
     } else if (act_sid != 0) {
         g_emig_sm.teleported = true;
+        g_emig_teleport_retry_at = 0.0;
     }
 }
 
@@ -1480,13 +1510,14 @@ static void apply_guest_emigration_task(void*)
             return; // still on host planet surface; tick() will retry after liftoff
     }
 
-    // Phase 3: Jump away from host's star to our new homeworld once relinquished and lifted off (BUG-1555).
-    if (g_emig_sm.home_created && g_emig_sm.host_relinquished && !g_emig_sm.teleported)
-        teleport_to_new_home_now();
-
-    // BUG-1582: unlock tutorial travel gates, starter drives/tools, and starter Colony Pack for emigrated guest.
+    // BUG-1582 / BUG-1618: unlock tutorial travel gates, starter interstellar drive/tools, and Colony Pack
+    // BEFORE teleporting so travel_to_star() is never refused for lacking an interstellar drive.
     if (g_emig_sm.home_created)
         apply_emig_unlocks();
+
+    // Phase 3: Jump away from host's star to our new homeworld once relinquished, unlocked, and lifted off (BUG-1555, BUG-1618).
+    if (g_emig_sm.home_created && g_emig_sm.host_relinquished && !g_emig_sm.teleported)
+        teleport_to_new_home_now();
 }
 
 // ---- Space NPC Empire Influence (TurnAgainst / Protect / SmoothOver) ----
@@ -2087,7 +2118,8 @@ static void tick(double now)
         uint32_t epoch = spaceext::world_epoch();
         void* emp = player_empire();
         uint32_t cur_hp = readable(emp, 0xB8) ? F<uint32_t>(emp, 0xB4) : 0;
-        if (g_emig_sm.needs_task(epoch, g_my_emig, cur_hp, context(), active_planet_id(), active_star_id())) {
+        if (g_emig_sm.needs_task(epoch, g_my_emig, cur_hp, context(), active_planet_id(), active_star_id()) &&
+            (!g_emig_sm.host_relinquished || now >= g_emig_teleport_retry_at)) {
             g_my_emig_pending = true;
             H->run_outside_frame(apply_guest_emigration_task, nullptr);
         } else if (g_emig_unlock_fix && g_emig_sm.home_created && g_emig_unlock_epoch != epoch &&
@@ -2132,6 +2164,8 @@ static void reset_world_state()
     g_emig_unlock_epoch = 0;
     g_emig_colony_pack_epoch = 0;
     g_emig_unlock_pending = false;
+    g_emig_teleport_retry_at = 0.0;
+    g_emig_teleport_retries = 0;
 }
 
 LIFECYCLE_HOOK("space_rivals.world", lifecycle::kWorldChange, -35, [](const lifecycle::Ctx&) { reset_world_state(); },

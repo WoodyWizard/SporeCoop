@@ -120,6 +120,8 @@ bool content_all_kinds(); // the switch content.all_kinds (off: 0.7.3.5 for the 
 bool have_creepy_cute();
 std::string world_missing_parts();
 std::vector<uint32_t> model_parts(const std::vector<uint8_t>& bem); // part ids a creature model names
+// BUG-1616: best known base-game substitute for a missing part (id, group) encountered at bake time (0: none)
+uint32_t runtime_part_substitute(uint32_t id, uint32_t group);
 
 // My Creations of this kind, newest first (BUG-1476: a guest without an own cell gets the three premade diet cells)
 std::vector<Option> options(Kind k);

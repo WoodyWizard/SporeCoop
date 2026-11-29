@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -2729,6 +2730,217 @@ static int c_bboxguard(void*, int argc, const char* const* argv, SkOut* out)
     return 0;
 }
 
+// BUG-1616 (Discord report by Alexeimon): EditorRigblock::Load (0x00441910, thiscall bool(..., partInstance,
+// partGroup, ...), ret 0x20) fetches the part's property list via IBakeManager::vt+0x58(partInstance, partGroup)
+// (0x00415650 -> PropManager::GetPropertyList). When the client lacks the part (e.g. RLE-compressed C&C part IDs
+// 0x3E3A3A37 / 0x78BBEE40, SharedLibrary PNGs, Pollination downloads, Bot Parts, or modded parts), this+0xC
+// stays null; 0x00441F1D sets local ok=0 but forgets to return and crashes at 0x00441F3B reading [eax].
+// Substituting missing parts on the fly with creations::runtime_part_substitute eliminates 0x00441F3B from every
+// code path.
+static bool g_rigblock_part_guard_fix = true;
+COOP_FIX("content.rigblock_part_guard", "BUG-1616", g_rigblock_part_guard_fix,
+         "creations: substitute missing part property lists in EditorRigblock::Load (0x00441910) to prevent 0x00441F3B");
+using EditorRigblockLoadFn = bool(__thiscall*)(void*, uint32_t, uint32_t, void*, void*, float, uint32_t, uint32_t,
+                                               uint32_t);
+static EditorRigblockLoadFn g_rigblock_load_orig = nullptr;
+static uintptr_t g_bake_mgr_get_addr = 0;
+static std::atomic<unsigned> g_rigblock_part_guarded{0};
+
+bool rigblock_part_guard_active() { return g_rigblock_part_guard_fix && g_rigblock_load_orig != nullptr; }
+
+static void* bake_mgr_part_prop(uint32_t id, uint32_t group)
+{
+    if (!g_bake_mgr_get_addr || !id)
+        return (void*)1;
+    void* bm = skg::cdecl_call<void*>(g_bake_mgr_get_addr);
+    if (!bm || !readable(bm, 4))
+        return (void*)1;
+    return skg::vcall<void*>(bm, 0x58 / 4, id, group);
+}
+
+static bool __fastcall rigblock_load_guard(void* self, void*, uint32_t partInstance, uint32_t partGroup, void* a3,
+                                           void* a4, float scale, uint32_t a6, uint32_t a7, uint32_t a8)
+{
+    if (g_rigblock_part_guard_fix && partInstance != 0 && !bake_mgr_part_prop(partInstance, partGroup)) {
+        uint32_t sub = creations::runtime_part_substitute(partInstance, partGroup);
+        uint32_t effGroup = partGroup;
+        if (!sub || !bake_mgr_part_prop(sub, effGroup)) {
+            constexpr uint32_t kCreatureDetailFallback = 0x0330D834u;
+            constexpr uint32_t kCreaturePartGroup = 0x40626000u;
+            if (bake_mgr_part_prop(kCreatureDetailFallback, kCreaturePartGroup)) {
+                sub = kCreatureDetailFallback;
+                effGroup = kCreaturePartGroup;
+            } else {
+                sub = 0;
+            }
+        }
+        unsigned n = ++g_rigblock_part_guarded;
+        if (n <= 16 || (n & 0x3Fu) == 0)
+            H->log(M, SK_WARN,
+                   "game fixes: EditorRigblock::Load missing part %08X (group %08X) -> %s %08X (group %08X, BUG-1616, #%u)",
+                   partInstance, partGroup, sub ? "substituted with" : "aborted, no fallback", sub, effGroup, n);
+        if (!sub)
+            return false;
+        if (self && readable(self, 0x24)) {
+            if (*(uint32_t*)((uint8_t*)self + 0x1C) == partInstance)
+                *(uint32_t*)((uint8_t*)self + 0x1C) = sub;
+            if (*(uint32_t*)((uint8_t*)self + 0x20) == partGroup)
+                *(uint32_t*)((uint8_t*)self + 0x20) = effGroup;
+        }
+        return g_rigblock_load_orig(self, sub, effGroup, a3, a4, scale, a6, a7, a8);
+    }
+    return g_rigblock_load_orig(self, partInstance, partGroup, a3, a4, scale, a6, a7, a8);
+}
+
+static int c_rigblockguard(void*, int argc, const char* const* argv, SkOut* out)
+{
+    if (argc > 1 && !strcmp(argv[1], "probe")) {
+        uint32_t id = argc > 2 ? (uint32_t)strtoul(argv[2], nullptr, 16) : 0xDEADBEEFu;
+        uint32_t grp = argc > 3 ? (uint32_t)strtoul(argv[3], nullptr, 16) : 0x40626000u;
+        void* has = bake_mgr_part_prop(id, grp);
+        uint32_t sub = creations::runtime_part_substitute(id, grp);
+        void* sub_ok = sub ? bake_mgr_part_prop(sub, grp) : nullptr;
+        H->out_printf(out, "rigblockguard probe: id=%08X grp=%08X has=%d sub=%08X sub_ok=%d hooked=%d fix=%d guarded=%u\n",
+                      id, grp, (int)(has != nullptr), sub, (int)(sub_ok != nullptr),
+                      (int)(g_rigblock_load_orig != nullptr), (int)g_rigblock_part_guard_fix,
+                      g_rigblock_part_guarded.load());
+        return 0;
+    }
+    H->out_printf(out, "rigblockguard: hooked=%d fix=%d guarded=%u\n", (int)(g_rigblock_load_orig != nullptr),
+                  (int)g_rigblock_part_guard_fix, g_rigblock_part_guarded.load());
+    return 0;
+}
+
+// BUG-1617 (GitHub #225, Space Rivals playtest): Planet_MarkPlacementMask (0x00BBD410, cdecl bool(const float pos[3],
+// float radius, void* grid)) normalizes pos onto a 128x128 cubemap occupancy grid without checking for |pos| == 0.
+// When a rival-mirrored planet created by FillPlanetDataForTechLevel has cCityData::pos == (0,0,0), 0/0 produces NaN,
+// cvttss2si yields 0x80000000, and 0x00BBD808 crashes reading buffer+0x80000000. Returning false on degenerate poses
+// prevents the crash unconditionally.
+static bool g_planet_mask_guard_fix = true;
+COOP_FIX("space.planet_mask_guard", "BUG-1617", g_planet_mask_guard_fix,
+         "space: guard Planet_MarkPlacementMask (0x00BBD410) against zero/NaN city positions (0x00BBD808)");
+using PlanetMaskFn = bool(__cdecl*)(const float*, float, void*);
+static PlanetMaskFn g_planet_mask_orig = nullptr;
+static uintptr_t g_planet_mask_addr = 0;
+static std::atomic<unsigned> g_planet_mask_guarded{0};
+
+static bool __cdecl planet_mask_guard(const float* pos, float radius, void* grid)
+{
+    if (g_planet_mask_guard_fix) {
+        bool bad = !pos || !readable(pos, 12) || !grid || !readable(grid, 0x14) || !std::isfinite(radius);
+        float x = 0.f, y = 0.f, z = 0.f;
+        if (!bad) {
+            x = pos[0];
+            y = pos[1];
+            z = pos[2];
+            float len2 = x * x + y * y + z * z;
+            bad = !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(len2) || len2 < 1e-4f;
+        }
+        if (bad) {
+            unsigned n = ++g_planet_mask_guarded;
+            if (n <= 8 || (n & 0xFFu) == 0)
+                H->log(M, SK_WARN,
+                       "game fixes: skipped degenerate Planet_MarkPlacementMask pos=(%.2f,%.2f,%.2f) r=%.2f grid=%p (BUG-1617, #%u)",
+                       x, y, z, radius, grid, n);
+            return false;
+        }
+    }
+    return g_planet_mask_orig(pos, radius, grid);
+}
+
+static int c_planetmaskguard(void*, int argc, const char* const* argv, SkOut* out)
+{
+    if (argc > 1 && !strcmp(argv[1], "probe")) {
+        if (!g_planet_mask_addr) {
+            H->out_printf(out, "planetmaskguard: SporeCoop::Planet_MarkPlacementMask missing\n");
+            return 1;
+        }
+        const float zero_pos[3] = {0.f, 0.f, 0.f};
+        uint32_t fake_grid[8] = {};
+        fake_grid[2] = 128;
+        bool r = skg::cdecl_call<bool>(g_planet_mask_addr, zero_pos, 10.f, (void*)fake_grid);
+        H->out_printf(out, "planetmaskguard probe: ret=%d fix=%d guarded=%u\n", (int)r,
+                      (int)g_planet_mask_guard_fix, g_planet_mask_guarded.load());
+        return 0;
+    }
+    H->out_printf(out, "planetmaskguard: hooked=%d fix=%d guarded=%u\n", (int)(g_planet_mask_orig != nullptr),
+                  (int)g_planet_mask_guard_fix, g_planet_mask_guarded.load());
+    return 0;
+}
+
+// BUG-1619 (Space Rivals playtest):
+//  1) MissionCtrl_CheckHomeworldMission (0x00FEEFD0, thiscall void(void*, void*) ret 4) calls
+//     Simulator::GetActivePlanet() (0x01021110) at 0x00FEF19D and immediately reads [eax+0x13C] at 0x00FEF1A2
+//     without a null check, causing a 772k caught-fault storm and aborted landings when no planet is active.
+//  2) EmpireGrowth_ExpandStar (0x00FEB3A0, thiscall void(void*, void* star, void*) ret 8) passes a null
+//     cStarRecord* to 0x00C30A30 (lea eax,[ecx+0x88]) and crashes reading [0x8C] at 0x00FEB3C1.
+static bool g_space_null_guard_fix = true;
+COOP_FIX("space.mission_and_growth_guards", "BUG-1619", g_space_null_guard_fix,
+         "space: guard MissionCtrl_CheckHomeworldMission (0x00FEEFD0) on null active planet and EmpireGrowth_ExpandStar (0x00FEB3A0) on null star");
+using MissionHomeCheckFn = void(__thiscall*)(void*, void*);
+using EmpireExpandStarFn = void(__thiscall*)(void*, void*, void*);
+static MissionHomeCheckFn g_mission_home_orig = nullptr;
+static EmpireExpandStarFn g_empire_expand_orig = nullptr;
+static uintptr_t g_mission_home_addr = 0;
+static uintptr_t g_empire_expand_addr = 0;
+static uintptr_t g_space_active_planet_addr = 0;
+static std::atomic<unsigned> g_mission_home_guarded{0};
+static std::atomic<unsigned> g_empire_expand_guarded{0};
+static bool g_mission_probe_null_planet = false;
+
+static void __fastcall mission_home_check_guard(void* self, void*, void* arg1)
+{
+    if (g_space_null_guard_fix && g_space_active_planet_addr) {
+        void* planet = g_mission_probe_null_planet ? nullptr : skg::cdecl_call<void*>(g_space_active_planet_addr);
+        if (!planet || !readable(planet, 0x140)) {
+            unsigned n = ++g_mission_home_guarded;
+            if (n <= 8 || (n & 0xFFu) == 0)
+                H->log(M, SK_WARN,
+                       "game fixes: skipped MissionCtrl_CheckHomeworldMission with null active planet (BUG-1619, #%u)",
+                       n);
+            return;
+        }
+    }
+    g_mission_home_orig(self, arg1);
+}
+
+static void __fastcall empire_expand_star_guard(void* self, void*, void* star, void* arg2)
+{
+    if (g_space_null_guard_fix && (!star || !readable(star, 0x90))) {
+        unsigned n = ++g_empire_expand_guarded;
+        if (n <= 8 || (n & 0x3Fu) == 0)
+            H->log(M, SK_WARN,
+                   "game fixes: skipped EmpireGrowth_ExpandStar with null/unreadable star %p (BUG-1619, #%u)",
+                   star, n);
+        return;
+    }
+    g_empire_expand_orig(self, star, arg2);
+}
+
+static int c_spacenullguard(void*, int argc, const char* const* argv, SkOut* out)
+{
+    if (argc > 1 && !strcmp(argv[1], "probe")) {
+        if (g_empire_expand_addr) {
+            uint8_t dummy[0x20] = {};
+            skg::thiscall<void>(g_empire_expand_addr, (void*)dummy, (void*)nullptr, (void*)nullptr);
+        }
+        if (g_mission_home_addr && g_space_active_planet_addr) {
+            uint8_t dummy[0x20] = {};
+            g_mission_probe_null_planet = true;
+            skg::thiscall<void>(g_mission_home_addr, (void*)dummy, (void*)nullptr);
+            g_mission_probe_null_planet = false;
+        }
+        H->out_printf(out, "spacenullguard probe: mission_hook=%d expand_hook=%d fix=%d mission_guarded=%u expand_guarded=%u\n",
+                      (int)(g_mission_home_orig != nullptr), (int)(g_empire_expand_orig != nullptr),
+                      (int)g_space_null_guard_fix, g_mission_home_guarded.load(), g_empire_expand_guarded.load());
+        return 0;
+    }
+    H->out_printf(out, "spacenullguard: mission_hook=%d expand_hook=%d fix=%d mission_guarded=%u expand_guarded=%u\n",
+                  (int)(g_mission_home_orig != nullptr), (int)(g_empire_expand_orig != nullptr),
+                  (int)g_space_null_guard_fix, g_mission_home_guarded.load(), g_empire_expand_guarded.load());
+    return 0;
+}
+
 void frame()
 {
     fxcut_frame();
@@ -3053,6 +3265,43 @@ void init(const SkHost* host, SkMod* mod)
     H->command_add(M, "coop.bboxguard",
                    "coop.bboxguard [probe] - cSpatialObject::SetBoundingBox null mpModel (+0x9C) guard (BUG-1610)",
                    c_bboxguard, nullptr, SK_CMD_MAIN_THREAD);
+    uintptr_t rbl = H->sym("SporeCoop::EditorRigblock_Load");
+    g_bake_mgr_get_addr = H->sym("Editors::IBakeManager::Get");
+    bool rbl_ok = rbl && g_bake_mgr_get_addr &&
+                  H->hook_create(M, (void*)rbl, (void*)&rigblock_load_guard, (void**)&g_rigblock_load_orig) == 0;
+    if (!rbl_ok)
+        g_rigblock_load_orig = nullptr;
+    H->log(M, SK_INFO, "game fixes: EditorRigblock::Load missing-part guard %s (BUG-1616)", rbl_ok ? "on" : "off");
+    H->command_add(M, "coop.rigblockguard",
+                   "coop.rigblockguard [probe <part_hex> [group_hex]] - EditorRigblock::Load missing-part guard (BUG-1616)",
+                   c_rigblockguard, nullptr, SK_CMD_MAIN_THREAD);
+    uintptr_t pmk = H->sym("SporeCoop::Planet_MarkPlacementMask");
+    g_planet_mask_addr = pmk;
+    bool pmk_ok = pmk && H->hook_create(M, (void*)pmk, (void*)&planet_mask_guard, (void**)&g_planet_mask_orig) == 0;
+    if (!pmk_ok)
+        g_planet_mask_orig = nullptr;
+    H->log(M, SK_INFO, "game fixes: Planet_MarkPlacementMask zero/NaN guard %s (BUG-1617)", pmk_ok ? "on" : "off");
+    H->command_add(M, "coop.planetmaskguard",
+                   "coop.planetmaskguard [probe] - Planet_MarkPlacementMask zero/NaN pos guard (BUG-1617)",
+                   c_planetmaskguard, nullptr, SK_CMD_MAIN_THREAD);
+    uintptr_t mhc = H->sym("SporeCoop::MissionCtrl_CheckHomeworldMission");
+    uintptr_t egs = H->sym("SporeCoop::EmpireGrowth_ExpandStar");
+    g_mission_home_addr = mhc;
+    g_empire_expand_addr = egs;
+    g_space_active_planet_addr = H->sym("SporeCoop::Space_GetActivePlanet");
+    bool mhc_ok = mhc && g_space_active_planet_addr &&
+                  H->hook_create(M, (void*)mhc, (void*)&mission_home_check_guard, (void**)&g_mission_home_orig) == 0;
+    if (!mhc_ok)
+        g_mission_home_orig = nullptr;
+    bool egs_ok = egs &&
+                  H->hook_create(M, (void*)egs, (void*)&empire_expand_star_guard, (void**)&g_empire_expand_orig) == 0;
+    if (!egs_ok)
+        g_empire_expand_orig = nullptr;
+    H->log(M, SK_INFO, "game fixes: Space null guards %s (mission_home=%d empire_expand=%d, BUG-1619)",
+           (mhc_ok && egs_ok) ? "on" : "off", (int)mhc_ok, (int)egs_ok);
+    H->command_add(M, "coop.spacenullguard",
+                   "coop.spacenullguard [probe] - Space MissionCtrl / EmpireGrowth null guards (BUG-1619)",
+                   c_spacenullguard, nullptr, SK_CMD_MAIN_THREAD);
 }
 
 void shutdown()
@@ -3099,7 +3348,11 @@ std::string status()
            ", city walls nulls guarded " + std::to_string(g_city_radius_guarded.load()) +
            ", null UILayouts guarded " + std::to_string(g_uilayout_find_guarded.load()) +
            ", degenerate BVH packs guarded " + std::to_string(g_bvh_pack_guarded.load()) +
-           ", spatial bbox null models guarded " + std::to_string(g_spatial_bbox_guarded.load()) + ", " +
+           ", spatial bbox null models guarded " + std::to_string(g_spatial_bbox_guarded.load()) +
+           ", missing rigblock parts guarded " + std::to_string(g_rigblock_part_guarded.load()) +
+           ", degenerate planet masks guarded " + std::to_string(g_planet_mask_guarded.load()) +
+           ", space null mission/expand guarded " + std::to_string(g_mission_home_guarded.load()) + "/" +
+           std::to_string(g_empire_expand_guarded.load()) + ", " +
            reset_status() + "\n";
 }
 

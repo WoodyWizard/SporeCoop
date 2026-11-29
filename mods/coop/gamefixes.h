@@ -49,5 +49,7 @@ bool count_destroys(void* obj);
 unsigned destroys_counted();
 unsigned destroy_nulls(uintptr_t* from); // BUG-1325: destroys of a null object skipped (game.destroy_null), last caller
 bool destroy_hooked(); // the DestroyInstance hook is in (game::listed keeps its frame's list exact through it)
+// BUG-1616: whether EditorRigblock::Load missing-part runtime substitution guard is active
+bool rigblock_part_guard_active();
 
 } // namespace gamefixes

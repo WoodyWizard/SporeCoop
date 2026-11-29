@@ -32,4 +32,8 @@ void on_core_entered(uint8_t player_id);
 void set_guest_civ_cities(uint8_t player_id, uint16_t cities);
 uint16_t guest_civ_cities(uint8_t player_id);
 
+// BUG-1617: sanitize zero/NaN cCityData poses on any planet record populated via FillPlanetDataForTechLevel
+// (prevents 0x00BBD808 Planet_MarkPlacementMask crash on landing/respawn across host and guest).
+void sanitize_planet_cities(void* planet_record);
+
 } // namespace spacerivals

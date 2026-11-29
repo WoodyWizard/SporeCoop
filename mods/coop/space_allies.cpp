@@ -622,8 +622,10 @@ static void add_planet(Mirror& m, void* rec)
         for (void* c : s.civ)
             thiscall<void>(a_AddCivData, rec, c);
         F<uint32_t>(rec, 0x2C) |= 0x40;
-    } else
+    } else {
         cdecl_call<void>(a_FillPlanet, rec, 5); // cCivData of the star's empire + its cCityData
+        spacerivals::sanitize_planet_cities(rec); // BUG-1617: FillPlanetDataForTechLevel leaves pos=(0,0,0) -> 0x00BBD808
+    }
     auto civ = ptr_vec((uint8_t*)rec + 0x15C, 64);
     for (size_t i = keep_host_home ? 0 : s.civ_before; i < civ.size(); i++)
         if (readable(civ[i], 0x18))
@@ -661,8 +663,10 @@ static void add_planet_own(Mirror& m, void* rec)
         for (void* c : s.civ)
             thiscall<void>(a_AddCivData, rec, c);
         F<uint32_t>(rec, 0x2C) |= 0x40;
-    } else
+    } else {
         cdecl_call<void>(a_FillPlanet, rec, 5); // cCivData of the star's empire (mine) + its cCityData
+        spacerivals::sanitize_planet_cities(rec); // BUG-1617: FillPlanetDataForTechLevel leaves pos=(0,0,0) -> 0x00BBD808
+    }
     uint32_t pol = my_pol();
     auto civ = ptr_vec((uint8_t*)rec + 0x15C, 64);
     for (size_t i = s.civ_before; i < civ.size(); i++)
@@ -1400,6 +1404,7 @@ static std::string colonize(uint32_t id, bool restore)
     thiscall<void>(a_AddStar, me, star);
     cdecl_call<void>(a_PlanetTech, rec, 5);
     cdecl_call<void>(a_FillPlanet, rec, 5);
+    spacerivals::sanitize_planet_cities(rec); // BUG-1617: FillPlanetDataForTechLevel leaves pos=(0,0,0) -> 0x00BBD808
     thiscall<void>(a_AddPlanet, me, rec);
     planet_set_pol(rec, pol);
     return "";
@@ -1539,6 +1544,7 @@ static std::string cities_apply(uint32_t id, const std::vector<uint8_t>& blob)
         if (fresh)
             thiscall<void>(a_AddCityData, civ, c);
     }
+    spacerivals::sanitize_planet_cities(rec); // BUG-1617: guard against zero/NaN city poses from wire blobs
     // the civilization's counts as AddCityData keeps them: turrets, and the size without the turrets
     int turrets = 0, buildings = 0;
     for (void* c : ptr_vec((uint8_t*)civ + 0x3C, 64))
