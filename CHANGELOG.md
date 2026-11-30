@@ -2,6 +2,32 @@
 
 ## [Unreleased]
 
+## [0.8.2.10] - 2026-11-30
+
+Comprehensive stability, crash, Rivals integrity, 3-4 player, Shared Adventure Editor, and wire-safety release resolving 67 verified bugs uncovered by our static, fuzzing, and live Wine lab QA audit.
+
+### Fixed
+- **Core, Creations, World-Share, UI & Wire Safety (9 fixes):**
+  - Restricted the `BUG-1616` `ensure_content()` RLE-part bypass in `mods/coop/creations.cpp` strictly to `kMkCreature`, preventing a `0xC0000005` crash at `0x0046C82A` (`SporeCoop::ModelBake_PartProp_Null`) when receiving UFOs, vehicles, or buildings with unpatchable unknown RLE part IDs.
+  - Fixed `rivals.editor_no_reload` (`mods/coop/world.cpp`, `mods/coop/session_glue.cpp`) permanently stranding Cell/Tribe/Civ Rivals guests in Galaxy Menu after a host editor visit and suppressing retries after a failed world share.
+  - Cleared departing players' slot state in `mods/coop/rivals.cpp` (`on_player_leave`) after persisting under their stable key so a new player joining a reused slot never hijacks another player's War/Alliance, Chronicle, Influence, or save-store record; also reset per-world race state on genuine save switches and gated `buy_influence` on `stage_is_rivals`.
+  - Guarded `game::air_culled_apply()` and `air_reassert()` (`mods/coop/game.cpp`) with `creature_listed` + `skg::readable` + dead-entry pruning and immediate cleanup in `note_destroyed()`.
+  - Fixed 3-4 player Shared Library forwarding (`mods/coop/creations_library.cpp`), masked raw IP addresses in Streamer Mode (`ui.hide_ip`) across the Address field, Recent clicks, and `"Connecting to ..."` status (`mods/coop/coop_ui.cpp`), fixed 32-bit `pos_ + n` wrap-around in `mods/coop/net/buffer.h`, and hardened `store adopt` (`mods/coop/store.cpp`) and `editor_depth` (`mods/coop/editor_depth.cpp`). (BUG-1621)
+- **Cell, Creature, Adventures & Shared Adventure Editor (20 fixes):**
+  - Fixed Shared Adventure Editor `UndoRouter` native fallback wiping remote players' markers (`mods/coop/adv_editor.cpp`, `mods/coop/adv_editor_logic.h`) and preserved `last_synced_draft_key` across Play-Test -> Save As.
+  - Added per-world `kWorldChange` resets in `cell_rivals.cpp` and `creature_rivals.cpp` so progress and wins never leak onto a new planet, persisted Cell->Creature draft DNA payouts across disconnect/rejoin via `DraftPayoutLedger` + ACK, and guarded Cell mate copies and poison clouds against `wscale` divergence and non-finite rotations.
+  - Fixed Creature Rivals recruited wild pack ownership and PvP/defend rules (`mods/coop/npc.cpp`, `mods/coop/creature_hp.cpp`), fixed the `BUG-1606` regression in `h_SocialMode` (returning `4` so players can recruit own-family members from their nest), preserved disconnected players' nests by `player_key` for R7 protection, routed `K_SOLO` with `actor::Scope(from)`, gated `nest::on_eat` by proximity and Rivals diplomacy, tracked in-flight DNA charges for `on_buy_influence`, fixed `g_auto_transition_sent` early-exit latches, and hardened Adventures `MSG_DAMAGE`, `K_HIT`, `MSG_NPC_MEAT`, and `K_GOAL`. (BUG-1621)
+- **Tribe & Civilization Together/Rivals, 3-4 Player Balance & NaN Fuzzing (20 fixes):**
+  - Routed `tribe_rivals::host_try_auto_form_npc()` through `tribe::form_npc_tribe()` (`form_species_recheck()` + `form_last_species()` + `form_species_formed()`), eliminating a `0x406EFF` OOB crash risk and a 4-player Tribe Rivals softlock on 4-species planets.
+  - Blocked guest `kHutBuyFx` relay/double-baby spawns in Tribe Rivals, added `kPlayerLeave` tribe reservation to prevent slot-reuse tribe theft, fixed save/reload overwriting guest food with host food (`!reclaimed`), fixed unreachable Creature->Tribe pack-pet transfer (`tick_any_stage`), fixed `guest_matching_performers()` instrument buttons, and gated `CMD_CONQUER` / `CMD_GIVE` in Rivals.
+  - Extended Civ Rivals R7 protection, diplomacy, and stage progress checks to `g_saved_nations` so disconnected guests' capitals remain protected and excluded from NPC diplomacy; blocked `refund_build()` in Civ Rivals, preferred authoritative `cBuilding::GetCost()` in planner sync, fixed `civ_rivals::hook_buy_influence` returning `true` when inactive, fixed Civ Outfitter species updates (`g_species_applied`), synced guest superweapon cooldowns (`kSkSwAck`), and localized `block_superweapon` notices.
+  - Fixed 3-player Tribe Rivals guest local `pol` mismatch / own-tribe NPC leak, normalized initial guest hut tier (`tier=0`, cap 6) and Civ Rivals starting wealth on fresh takeovers, and added `std::isfinite` checks in `wire/tribe_anim.h` and `tribe_rivals_logic.h`. (BUG-1621)
+- **Space Stage Together/Rivals, Trade, Allies, Finale & Squadron (18 fixes):**
+  - Fixed Space Rivals activation wiping guests to `$0` by saving `g_split_share` for all roster guests in `g_store` / `g_budget` (`mods/coop/space_rivalry.cpp`) and showing pending `rivals::` Ally/Peace proposals in F9 Space.
+  - Gated all four non-ally rival jump/fly paths (`space_map.cpp`, `space_allies.cpp`, `space_finale.cpp`) and `partners_here` / `K_DOWN` / `K_RAID` (`spacecoop.cpp`) through `spacerivals::can_jump_to_partner()`.
+  - Fixed `sanitize_planet_city_poses()` / `ensure_city_count()` skipping Solar System view (`ctx == 1`), `h_Save` unapplying a landed mirror planet, guest NPC influence and host-in-editor influence buys, relinquishing all inherited host colonies on emigration, delaying emigration jump while `hold_grants()` or missing Interstellar Drive, preserving guest home defenders in `squadron.cpp`, sanitizing `squadron::apply_damage()`, and replaying `K_STAR_GEN` on join.
+  - Registered `space_trade::tick_off`, fixed `make_cargo()` checking `skg::readable` before dereferencing (and guarded all three `inventory()` helpers), keyed kept cargo holds by campaign home star, shrank `civ+0x3C` in `cities_apply()`, rejected `K_SELL` in Space Rivals, cleared host campaign home state on genuine save switches, and guarded `score_emigration_planet()` against non-finite `HomeRef`. (BUG-1621)
+
 ## [0.8.2.9] - 2026-11-29
 
 Tribe Rivals hotfix resolving guest tribes being stuck at the NPC archetype population cap (4 members) and never upgrading their hut tier (6 -> 9 -> 12) as NPC tribes are allied or conquered.

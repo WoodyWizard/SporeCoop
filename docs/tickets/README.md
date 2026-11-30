@@ -1624,3 +1624,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-1618](BUG-1618-space-rivals-emigration-jump-verify-and-respawn.md) | fixed | bug | Space | 2026-11-29 | 0.8.2.8 | Space Rivals guest stranded at host star after emigration jump refusal and stuck dead ship without cinematic |
 | [BUG-1619](BUG-1619-space-mission-and-empire-growth-null-guards.md) | fixed | crash | Space | 2026-11-29 | 0.8.2.8 | Space Rivals null GetActivePlanet fault storm at 0x00FEF1A2 and null star crash at 0x00FEB3C1 |
 | [BUG-1620](BUG-1620-tribe-rivals-guest-pop-cap-and-hut-tier.md) | fixed | bug | Tribe | 2026-11-28 | 0.8.2.9 | Tribe Rivals guest population cap stuck at NPC archetype limit (4) and missing hut tier progression |
+| [BUG-1621](BUG-1621-overnight-qa-audit-67-fixes.md) | fixed | bug | All | 2026-11-30 | 0.8.2.10 | Overnight QA audit (67 bugs across Core, Creations, Cell, Creature, Adventures, Tribe, Civ, and Space) |
