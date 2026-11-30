@@ -474,6 +474,7 @@ void* make_tool_in(void* t, int type, const net::Vec3& pos);
 extern uint32_t g_tools_bought;
 std::string ai_line(void* c);
 void* SK_THISCALL h_Form(void* self, int arg);
+void* form_npc_tribe(void* ctrl, int arg); // RTS-01: safe host-side NPC tribe formation (fresh check + form_last_species)
 using Form_t = void*(SK_THISCALL*)(void*, int);
 extern Form_t o_Form;
 extern uintptr_t a_NpcCtrl;

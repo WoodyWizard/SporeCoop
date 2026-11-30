@@ -191,7 +191,7 @@ static bool g_draft_started = false;
 static bool g_transition_ready = false;
 static uint8_t g_draft_winner = 255;
 static std::map<uint8_t, std::vector<uint32_t>> g_draft_applied_ids; // pid -> applied design_ids
-static std::set<uint8_t> g_species_applied;
+static creations::Key g_species_applied[kMaxPlayers]; // RTS-12: last applied Civ species key per player
 static std::set<std::pair<uint8_t, uint32_t>> g_war_captured_from; // (winner, loser)
 static uint16_t g_last_city_counts[kMaxPlayers] = {};
 
@@ -865,7 +865,16 @@ bool is_player_capital(void* city, uint8_t* owner_out)
 {
     if (!city || !active())
         return false;
-    return is_capital_city_pos(to_vec3(civ::city_pos(city)), g_nations, owner_out);
+    Vec3 pos = to_vec3(civ::city_pos(city));
+    if (is_capital_city_pos(pos, g_nations, owner_out))
+        return true;
+    // RTS-06: protect disconnected players' frozen capitals stored in g_saved_nations.
+    if (is_host() && g_fix_civ_rejoin_nation && g_saved_nations.is_reserved_capital_pos(pos)) {
+        if (owner_out)
+            *owner_out = 255;
+        return true;
+    }
+    return false;
 }
 
 int my_capital_specialty()
@@ -1094,7 +1103,8 @@ static void reset_state()
     g_transition_ready = false;
     g_draft_winner = 255;
     g_draft_applied_ids.clear();
-    g_species_applied.clear();
+    for (int i = 0; i < kMaxPlayers; i++)
+        g_species_applied[i] = creations::Key{};
     g_war_captured_from.clear();
     g_applied_designs.clear();
     g_designs_dirty = true;
@@ -1127,7 +1137,7 @@ static void on_lifecycle_event(const lifecycle::Ctx& c)
             }
             g_nations[c.player] = PlayerNation{c.player, 0, {}, 0.0f, false};
             g_slot_key[c.player].clear();
-            g_species_applied.erase(c.player);
+            g_species_applied[c.player] = creations::Key{};
             for (auto it = g_applied_designs.begin(); it != g_applied_designs.end();)
                 it = (it->first.first == c.player) ? g_applied_designs.erase(it) : std::next(it);
             g_assign_dirty = true;
@@ -1190,7 +1200,11 @@ static bool g_rivals_store_reg = store::add(
      },
      [] { load_saved_nations_from_store(); }});
 
-static bool g_rivals_designs_reg = species::on_change("civ_rivals.designs", [](uint8_t) { g_designs_dirty = true; });
+static bool g_rivals_designs_reg = species::on_change("civ_rivals.designs", [](uint8_t pid) {
+    g_designs_dirty = true;
+    if (pid < kMaxPlayers)
+        g_species_applied[pid] = creations::Key{};
+});
 
 static void on_save_start()
 {
@@ -1414,14 +1428,18 @@ static void host_send_npc_rels(double now, int only_peer = -1)
 
 static void host_apply_guest_species(uint8_t pid, void* gc)
 {
-    if (!gc || !a_CivSetSpeciesKey || g_species_applied.count(pid))
+    if (!gc || !a_CivSetSpeciesKey || pid >= kMaxPlayers)
         return;
     creations::Key sk = species::key(pid, species::Stage::Civ);
     if (!sk.instance)
         return;
+    // RTS-12: compare full creations::Key so Civ Outfitter edits always reapply Civ_SetSpeciesKey.
+    if (g_species_applied[pid].instance == sk.instance && g_species_applied[pid].type == sk.type &&
+        g_species_applied[pid].group == sk.group)
+        return;
     skg::ResourceKey rk{sk.instance, sk.type, sk.group};
     thiscall<void>(a_CivSetSpeciesKey, gc, &rk);
-    g_species_applied.insert(pid);
+    g_species_applied[pid] = sk;
     if (H && M)
         H->log(M, SK_INFO, "civ_rivals: assigned player %u species %08X to nation pol=0x%08X", (unsigned)pid, sk.instance,
                (unsigned)civ::pol_of(gc));
@@ -1567,13 +1585,12 @@ static void host_ensure_assignments(double now)
         if (hist_spec != history::kCivSpecNone)
             history::set_civ_start_specialty(pl.id, hist_spec);
 
-        // R2 takeover: fold NPC domestic/expansion budgets back into mWealth and enforce baseline floor on fresh takeover
-        // (preserve exact mWealth on rejoin reclaim!). Keep +0x89 (mIsPlayer) == 0 on host to avoid recursive diplomacy crash.
-        float w = F<float>(gc, kCivWealth) + F<float>(gc, kCivDomesticBudget) + F<float>(gc, kCivExpansionBudget);
-        if (!std::isfinite(w) || (!reclaimed && w < kStartingWealthFloor))
-            w = kStartingWealthFloor;
-        else if (w < 0.0f)
-            w = 0.0f;
+        // R2 takeover / EXP-03: fold NPC domestic/expansion budgets back into mWealth and normalize fresh takeover
+        // budget to match host's starting budget (preserving exact saved mWealth on rejoin reclaim).
+        // Keep +0x89 (mIsPlayer) == 0 on host to avoid recursive diplomacy crash.
+        float npc_w = F<float>(gc, kCivWealth) + F<float>(gc, kCivDomesticBudget) + F<float>(gc, kCivExpansionBudget);
+        float host_w = F<float>(host_civ, kCivWealth);
+        float w = starting_rival_wealth(npc_w, host_w, reclaimed);
         F<float>(gc, kCivWealth) = w;
         F<float>(gc, kCivDomesticBudget) = 0.0f;
         F<float>(gc, kCivExpansionBudget) = 0.0f;
@@ -1647,7 +1664,7 @@ static void host_sync_native_diplomacy(double now)
         if (!c)
             continue;
         uint32_t pol = civ::pol_of(c);
-        if (!pol || pol == 0xFFFFFFFFu || player_of_pol(pol) >= 0)
+        if (!pol || pol == 0xFFFFFFFFu || player_of_pol(pol) >= 0 || is_reserved_nation(c))
             continue;
         auto cs = civ::vec_of((uint8_t*)c + civ::kCivCities);
         if (cs.empty())
@@ -1769,6 +1786,8 @@ static void host_eval_stage_progress(double now)
                 cc.non_cap_cities[owner]++;
                 cc.total_contestable++;
             }
+        } else if (is_reserved_city(city)) {
+            // RTS-06: disconnected player's frozen nation stays out of free NPC / contestable counts while reserved.
         } else {
             cc.free_npc_cities++;
             cc.total_contestable++;
@@ -1901,6 +1920,43 @@ void host_finalize_sw_spend(uint8_t from, void* civ, float before_wealth, float 
                (unsigned)from, before_wealth, target, cost, g_st.sw_spent);
 }
 
+void host_notify_sw_fired(uint8_t pid, int sw_type)
+{
+    if (!active() || !is_host() || pid == 0 || pid >= kMaxPlayers || sw_type < 0 || sw_type > 11)
+        return;
+    net::Writer w;
+    write_sw_ack(w, {(uint8_t)sw_type});
+    rivals::send_faction_to(pid, rivals::Stage::Civ, kSkSwAck, w);
+}
+
+static void guest_start_sw_cooldown(int sw_type)
+{
+    if (!active() || !is_guest() || sw_type < 0 || sw_type > 11)
+        return;
+    void* mc = my_civ();
+    if (!mc)
+        return;
+    ensure_guest_sw_tools(mc);
+    if (skg::readable(mc, kCivSwTimers + 8)) {
+        uint32_t tb = F<uint32_t>(mc, kCivSwTimers);
+        uint32_t te = F<uint32_t>(mc, kCivSwTimers + 4);
+        if (sw_vec_valid(tb, te, kSwTimersMinBytes)) {
+            void* tp = (void*)(uintptr_t)(tb + (uint32_t)sw_type * 32u);
+            if (skg::readable(tp, 32)) {
+                uint32_t clock_fn = F<uint32_t>(tp, 0x1C);
+                if (clock_fn) {
+                    uint64_t now_ticks = skg::cdecl_call<uint64_t>((uintptr_t)clock_fn);
+                    F<uint64_t>(tp, 0x08) = 0;
+                    F<uint64_t>(tp, 0x10) = now_ticks;
+                    F<uint8_t>(tp, 0x18) = 1;
+                }
+            }
+        }
+    }
+    if (is_global_superweapon(sw_type) && skg::readable(mc, 0x4CD))
+        F<uint8_t>(mc, 0x4CC) = 1;
+}
+
 void record_sw_refused_funds() { g_st.sw_refused_funds++; }
 
 SwToolsBorrow::SwToolsBorrow(void* target_civ)
@@ -1985,10 +2041,22 @@ SwToolsBorrow::~SwToolsBorrow()
 }
 
 // ---- R7 & War/Neutral/Ally enforcement ----
-CombatGate damage_gate(uint8_t attacker_pid, uint8_t victim_pid, bool is_capital, int dmg_type)
+CombatGate damage_gate(uint8_t attacker_pid, uint8_t victim_pid, bool is_capital, int dmg_type, bool victim_reserved)
 {
     if (!active())
         return CombatGate::Pass;
+    // RTS-06: protect disconnected players' frozen cities in g_saved_nations from player damage and capital superweapons.
+    if (victim_reserved && victim_pid >= kMaxPlayers) {
+        if (attacker_pid < kMaxPlayers) {
+            g_st.pvp_blocked++;
+            return CombatGate::Block;
+        }
+        if (is_capital && (dmg_type == 0xC || dmg_type == 0xD)) {
+            g_st.pvp_blocked++;
+            g_st.sw_blocked++;
+            return CombatGate::Block;
+        }
+    }
     bool war = (attacker_pid < kMaxPlayers && victim_pid < kMaxPlayers) ? rivals::at_war(attacker_pid, victim_pid) : false;
     CombatGate g = pvp_damage_gate(attacker_pid, victim_pid, war, is_capital, dmg_type);
     if (g == CombatGate::Allow)
@@ -2005,8 +2073,17 @@ bool block_attack_order(uint8_t actor_pid, void* target)
 {
     if (!active() || !target || actor_pid >= kMaxPlayers)
         return false;
-    int vic_pid = player_of_pol(civ::pol_of(target));
-    if (vic_pid < 0 || vic_pid >= kMaxPlayers || vic_pid == (int)actor_pid)
+    uint32_t tpol = civ::pol_of(target);
+    int vic_pid = player_of_pol(tpol);
+    if (vic_pid < 0) {
+        // RTS-06: block attack orders against disconnected players' frozen nations.
+        if (is_host() && g_fix_civ_rejoin_nation && tpol && tpol != 0xFFFFFFFFu && g_saved_nations.is_reserved_pol(tpol)) {
+            g_st.pvp_blocked++;
+            return true;
+        }
+        return false;
+    }
+    if (vic_pid >= kMaxPlayers || vic_pid == (int)actor_pid)
         return false;
     if (!rivals::at_war(actor_pid, (uint8_t)vic_pid)) {
         g_st.pvp_blocked++;
@@ -2031,15 +2108,17 @@ bool block_capture(void* city, uint32_t new_pol)
     int att_pid = player_of_pol(new_pol);
     int def_pid = player_of_pol(civ::pol_of(city));
     bool is_cap = is_player_capital(city);
+    bool reserved_offline = (def_pid < 0) && is_reserved_city(city);
     bool war = (att_pid >= 0 && def_pid >= 0) ? rivals::at_war((uint8_t)att_pid, (uint8_t)def_pid) : false;
     uint8_t a = att_pid >= 0 ? (uint8_t)att_pid : 0xFF;
     uint8_t d = def_pid >= 0 ? (uint8_t)def_pid : 0xFF;
-    if (city_capture_blocked(a, d, war, is_cap)) {
+    if (reserved_offline || city_capture_blocked(a, d, war, is_cap)) {
         clear_pending_capture_flags(city);
         g_st.cap_blocked++;
         if (H && M)
-            H->log(M, SK_INFO, "civ_rivals: blocked capture of city %p (capital=%d att=%d def=%d war=%d, BUG-1549)",
-                   city, (int)is_cap, att_pid, def_pid, (int)war);
+            H->log(M, SK_INFO,
+                   "civ_rivals: blocked capture of city %p (capital=%d reserved=%d att=%d def=%d war=%d, BUG-1549/RTS-06)",
+                   city, (int)is_cap, (int)reserved_offline, att_pid, def_pid, (int)war);
         return true;
     }
     return false;
@@ -2052,9 +2131,10 @@ bool block_capture_damage(void* city, uint8_t attacker_pid, uint32_t attacker_po
     int ap = attacker_pid < kMaxPlayers ? (int)attacker_pid : player_of_pol(attacker_pol);
     int dp = player_of_pol(civ::pol_of(city));
     bool is_cap = is_player_capital(city);
+    bool reserved_offline = (dp < 0) && is_reserved_city(city);
     bool war = (ap >= 0 && dp >= 0) ? rivals::at_war((uint8_t)ap, (uint8_t)dp) : false;
-    if (city_capture_blocked(ap >= 0 ? (uint8_t)ap : 0xFF, dp >= 0 ? (uint8_t)dp : 0xFF, war, is_cap)) {
-        if (is_cap && civ::a_SetCapture)
+    if (reserved_offline || city_capture_blocked(ap >= 0 ? (uint8_t)ap : 0xFF, dp >= 0 ? (uint8_t)dp : 0xFF, war, is_cap)) {
+        if ((is_cap || reserved_offline) && civ::a_SetCapture)
             thiscall<void>(civ::a_SetCapture, city, 0xFFFFFFFFu, 0.0f);
         g_st.cap_blocked++;
         return true;
@@ -2069,8 +2149,9 @@ bool block_convert(void* city, uint32_t converter_pol)
     int ap = player_of_pol(converter_pol);
     int dp = player_of_pol(civ::pol_of(city));
     bool is_cap = is_player_capital(city);
+    bool reserved_offline = (dp < 0) && is_reserved_city(city);
     bool war = (ap >= 0 && dp >= 0) ? rivals::at_war((uint8_t)ap, (uint8_t)dp) : false;
-    if (city_capture_blocked(ap >= 0 ? (uint8_t)ap : 0xFF, dp >= 0 ? (uint8_t)dp : 0xFF, war, is_cap)) {
+    if (reserved_offline || city_capture_blocked(ap >= 0 ? (uint8_t)ap : 0xFF, dp >= 0 ? (uint8_t)dp : 0xFF, war, is_cap)) {
         g_st.conv_blocked++;
         return true;
     }
@@ -2084,12 +2165,19 @@ bool block_superweapon(uint8_t attacker_pid, int sw_type, const float* target)
     bool has_t = target != nullptr;
     Vec3 pt = has_t ? Vec3{target[0], target[1], target[2]} : Vec3{};
     uint8_t prot_owner = 255;
-    if (superweapon_blocked_by_capital(attacker_pid, sw_type, has_t, pt, g_nations, &prot_owner)) {
+    uint32_t attacker_pol = (attacker_pid < kMaxPlayers && g_nations[attacker_pid].assigned) ? g_nations[attacker_pid].pol_id : 0u;
+    bool blocked = superweapon_blocked_by_capital(attacker_pid, sw_type, has_t, pt, g_nations, &prot_owner);
+    if (!blocked && is_host() && g_fix_civ_rejoin_nation)
+        blocked = superweapon_blocked_by_reserved_capital(attacker_pol, sw_type, has_t, pt, g_saved_nations);
+    if (blocked) {
         g_st.sw_blocked++;
-        if (C.notice)
-            C.notice("Superweapons cannot target a rival's capital!");
+        // RTS-14: local feed notice only (never global C.notice broadcast to all players);
+        // host_superweapon_request sends targeted MSG_NOTICE to remote guest callers separately.
+        if (attacker_pid == my_id() && C.feed)
+            C.feed("Superweapons cannot target a rival's capital!");
         if (H && M)
-            H->log(M, SK_INFO, "civ_rivals: blocked superweapon type=%d by player %u targeting player %u's capital (BUG-1549)",
+            H->log(M, SK_INFO,
+                   "civ_rivals: blocked superweapon type=%d by player %u targeting player %u's capital (BUG-1549/RTS-06)",
                    sw_type, (unsigned)attacker_pid, (unsigned)prot_owner);
         return true;
     }
@@ -2413,6 +2501,15 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         }
         return;
     }
+    if (subkind == kSkSwAck) {
+        if (!is_guest() || from != 0)
+            return;
+        SwAckMsg ack;
+        if (!read_sw_ack(r, ack))
+            return;
+        guest_start_sw_cooldown((int)ack.sw_type);
+        return;
+    }
     if (subkind == SK_DRAFT_APPLY) {
         if (!is_guest() || from != 0)
             return;
@@ -2475,7 +2572,7 @@ static bool on_npc_influence(rivals::Stage stage, rivals::InfluenceAction action
 static bool hook_buy_influence(uint8_t actor, int32_t price, int32_t /*gain*/)
 {
     if (!active() || !is_host())
-        return true; // fall back to core when Civ Rivals is not active
+        return false; // RTS-11 / BUG-1580: never return true when inactive (would allow free influence in Civ Together)
     float cost = influence_buy_civ_cost(price);
     if (!host_charge_player(actor, cost))
         return false;
@@ -2708,6 +2805,13 @@ void init()
            (int)g_fix_rivals_civ, (int)(o_GetPlayerCiv != nullptr), (int)(o_GetPlayerPol != nullptr),
            (int)(o_CityIsPlayer != nullptr), (int)(o_CivAI != nullptr), (int)(o_CanTargetSW != nullptr),
            (int)(o_LaunchGlobalSW != nullptr), (int)(o_TradeDelivery != nullptr));
+}
+
+void tick_any_stage(double /*now*/)
+{
+    // RTS-13: mode-exit perspective cleanup must run before civ::active() early return in civ::tick.
+    if (!active() && g_swap_applied)
+        restore_perspective();
 }
 
 void tick(double now)

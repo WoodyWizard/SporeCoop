@@ -13,6 +13,7 @@
 // Rules of the wire structs: wire/common.h.
 #pragma once
 
+#include <cmath>
 #include <utility>
 #include <vector>
 
@@ -100,8 +101,9 @@ struct Air {
         for (int i = 0; i < n && r.ok(); i++) {
             uint16_t id = r.u16();
             float agl = r.f32();
-            if (r.ok())
-                v.push_back({id, agl});
+            if (!r.ok() || !std::isfinite(agl))
+                return false;
+            v.push_back({id, agl});
         }
         return r.ok() && kind_ok;
     }

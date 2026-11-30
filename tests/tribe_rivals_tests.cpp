@@ -2,10 +2,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "tribe_logic.h"
 #include "tribe_rivals_logic.h"
+#include "wire/tribe_anim.h"
 
 using namespace tribe_rivals;
 
@@ -804,6 +806,99 @@ static void test_bug1620_guest_pop_cap_and_hut_tier()
     CHECK(!count_pop_member(false, 0.0f, false));
 }
 
+static void test_wp3_rts_exp_and_fuzz_fixes()
+{
+    printf("WP-3: RTS-03 reservation, EXP-01/02, FUZZ-01/02/03 NaN/Inf guards\n");
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+
+    // FUZZ-01: wire::tribe_anim::Air::read rejects NaN/Inf agl and accepts finite agl
+    {
+        wire::tribe_anim::Air good;
+        good.v.push_back({42, 3.25f});
+        net::Writer w;
+        good.write(w);
+        net::Reader r(w.data.data(), w.data.size());
+        wire::tribe_anim::Air out;
+        CHECK(out.read(r));
+        CHECK(out.v.size() == 1 && out.v[0].first == 42 && std::fabs(out.v[0].second - 3.25f) < 1e-4f);
+    }
+    for (float bad : {qnan, pinf, -pinf}) {
+        wire::tribe_anim::Air msg;
+        msg.v.push_back({7, bad});
+        net::Writer w;
+        msg.write(w);
+        net::Reader r(w.data.data(), w.data.size());
+        wire::tribe_anim::Air out;
+        CHECK(!out.read(r));
+    }
+
+    // FUZZ-02: read_assign and read_npc_rels reject NaN/Inf coordinates
+    for (int axis = 0; axis < 3; axis++) {
+        for (float bad : {qnan, pinf, -pinf}) {
+            AssignEntry e{1, 0x21CBu, 10.f, 20.f, 30.f, 0, 0, 0};
+            if (axis == 0) e.x = bad;
+            else if (axis == 1) e.y = bad;
+            else e.z = bad;
+            net::Writer w;
+            write_assign(w, 1u, {e});
+            net::Reader r(w.data.data(), w.data.size());
+            uint32_t rev = 0;
+            std::vector<AssignEntry> out;
+            CHECK(!read_assign(r, rev, out));
+
+            NpcRelEntry ne{0x21CCu, 10.f, 20.f, 30.f, NpcRel::Neutral, false};
+            if (axis == 0) ne.x = bad;
+            else if (axis == 1) ne.y = bad;
+            else ne.z = bad;
+            net::Writer wn;
+            write_npc_rels(wn, 1, {ne});
+            net::Reader rn(wn.data.data(), wn.data.size());
+            uint8_t tpid = 0;
+            std::vector<NpcRelEntry> nout;
+            CHECK(!read_npc_rels(rn, tpid, nout));
+        }
+    }
+
+    // FUZZ-03: clamp_main_hut_damage guards NaN/Inf dmg, cur_hp, max_hp, floor_ratio
+    CHECK(clamp_main_hut_damage(qnan, 100.f, 100.f) == 0.0f);
+    CHECK(clamp_main_hut_damage(pinf, 100.f, 100.f) == 0.0f);
+    CHECK(clamp_main_hut_damage(25.f, qnan, 100.f) == 0.0f);
+    CHECK(clamp_main_hut_damage(25.f, pinf, 100.f) == 0.0f);
+    CHECK(std::isfinite(clamp_main_hut_damage(25.f, 50.f, qnan)));
+    CHECK(std::isfinite(clamp_main_hut_damage(25.f, 50.f, 100.f, qnan)));
+
+    // RTS-03: stored tribe reservations prevent newcomers from stealing offline player's tribe
+    std::vector<StoredTribeClaim> claims = {
+        {"key_bob", 0x21CBu, 100.f, 0.f, 0.f},
+    };
+    TribeSite bob_site{0x21CBu, 100.f, 0.f, 0.f, false, false, false, true, 100.f};
+    TribeSite free_site{0x21CEu, 300.f, 0.f, 0.f, false, false, false, true, 100.f};
+    CHECK(is_tribe_reserved_for_other(bob_site, claims, "key_carol"));
+    CHECK(!is_tribe_reserved_for_other(bob_site, claims, "key_bob"));
+    CHECK(!is_tribe_reserved_for_other(free_site, claims, "key_carol"));
+    CHECK(is_tribe_reserved_any(0x21CBu, 100.f, 0.f, 0.f, claims));
+    CHECK(is_tribe_reserved_any(0u, 102.f, 1.f, 0.f, claims)); // pos match even if pol changed
+    CHECK(!is_tribe_reserved_any(0x21CEu, 300.f, 0.f, 0.f, claims));
+
+    // EXP-01: guest assigned tribe match detects own tribe by pol OR position even if local mirror pol differs
+    std::vector<AssignEntry> assigns = {
+        {0, 0x21CAu, 0.f, 0.f, 0.f, 0, 0, 0},
+        {1, 0x21CBu, 100.f, 0.f, 0.f, 0, 0, 0},
+        {2, 0x21CEu, 250.f, 10.f, 0.f, 0, 0, 0},
+    };
+    CHECK(is_assigned_tribe_match(0x21CEu, 250.f, 10.f, 0.f, assigns));
+    CHECK(is_assigned_tribe_match(0x21D0u, 252.f, 10.f, 0.f, assigns)); // shifted local pol, same position
+    CHECK(!is_assigned_tribe_match(0x21CFu, -200.f, 0.f, 0.f, assigns));
+
+    // EXP-02: normalize_tribe_hut_tier downgrades inflated NPC tier on fresh takeover when allow_downgrade=true
+    CHECK(normalize_tribe_hut_tier(1u, 0, true) == 0u);
+    CHECK(normalize_tribe_hut_tier(2u, 0, true) == 0u);
+    CHECK(normalize_tribe_hut_tier(1u, 0, false) == 1u);
+    CHECK(normalize_tribe_hut_tier(0u, 1, false) == 1u);
+    CHECK(normalize_tribe_hut_tier(0u, 2, true) == 2u);
+}
+
 int main()
 {
     test_pick_rival_tribe();
@@ -828,6 +923,7 @@ int main()
     test_bug1585_npc_hut_conquest_goal_listener();
     test_bug1608_local_notices_and_chief_ko_debounce();
     test_bug1620_guest_pop_cap_and_hut_tier();
+    test_wp3_rts_exp_and_fuzz_fixes();
     if (g_fail) {
         printf("tribe_rivals_tests: %d FAILED\n", g_fail);
         return 1;

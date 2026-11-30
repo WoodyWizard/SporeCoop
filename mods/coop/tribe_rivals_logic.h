@@ -105,6 +105,51 @@ inline int pick_rival_tribe(const std::vector<TribeSite>& sites, float host_x, f
     return cands[cands.size() / 2].idx;
 }
 
+// RTS-03: Persisted player_key -> tribe reservation so a newcomer reusing a freed player_id
+// cannot steal an offline player's tribe and disconnected tribes stay excluded from NPC lists.
+struct StoredTribeClaim {
+    std::string key;
+    uint32_t pol = 0;
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+};
+
+inline bool stored_claim_matches_tribe(const StoredTribeClaim& sa, uint32_t pol, float x, float y, float z,
+                                       float max_dist = 45.0f)
+{
+    if (sa.pol != 0 && pol != 0 && sa.pol == pol)
+        return true;
+    if (std::isfinite(sa.x) && std::isfinite(sa.y) && std::isfinite(sa.z) &&
+        std::isfinite(x) && std::isfinite(y) && std::isfinite(z) &&
+        (sa.x != 0.0f || sa.y != 0.0f || sa.z != 0.0f) &&
+        dist3(sa.x, sa.y, sa.z, x, y, z) < max_dist)
+        return true;
+    return false;
+}
+
+inline bool is_tribe_reserved_for_other(const TribeSite& s, const std::vector<StoredTribeClaim>& claims,
+                                        const std::string& requester_key, float max_dist = 45.0f)
+{
+    for (const auto& sa : claims) {
+        if (sa.key.empty() || sa.key == requester_key)
+            continue;
+        if (stored_claim_matches_tribe(sa, s.pol, s.x, s.y, s.z, max_dist))
+            return true;
+    }
+    return false;
+}
+
+inline bool is_tribe_reserved_any(uint32_t pol, float x, float y, float z,
+                                  const std::vector<StoredTribeClaim>& claims, float max_dist = 45.0f)
+{
+    for (const auto& sa : claims) {
+        if (sa.key.empty())
+            continue;
+        if (stored_claim_matches_tribe(sa, pol, x, y, z, max_dist))
+            return true;
+    }
+    return false;
+}
+
 // ---------------- R4: Per-player NPC tribe relations ----------------
 enum class NpcRel : uint8_t {
     Hostile = 0,
@@ -422,9 +467,12 @@ inline DamageDecision decide_damage(bool rivals_active, uint8_t att_owner, uint8
 
 inline float clamp_main_hut_damage(float dmg, float cur_hp, float max_hp, float floor_ratio = kMainHutFloorRatio)
 {
-    if (dmg <= 0.0f)
+    if (!std::isfinite(dmg) || !std::isfinite(cur_hp) || dmg <= 0.0f)
         return 0.0f;
-    float floor_hp = std::max(kMainHutMinHp, max_hp > 0.0f ? max_hp * floor_ratio : kMainHutMinHp);
+    float floor_hp = std::max(kMainHutMinHp,
+                              (std::isfinite(max_hp) && max_hp > 0.0f && std::isfinite(floor_ratio))
+                                  ? max_hp * floor_ratio
+                                  : kMainHutMinHp);
     if (cur_hp <= floor_hp)
         return 0.0f;
     if (cur_hp - dmg < floor_hp)
@@ -628,6 +676,16 @@ inline uint32_t tribe_hut_tier_for_progress(int subjugated)
     if (subjugated == 1)
         return 1u;
     return 2u;
+}
+
+// EXP-02: Normalize hut tier (+0x38) for a player-owned tribe; when `allow_downgrade` is true
+// (e.g. fresh !reclaimed NPC takeover or authoritative NPC rels sync), lowers higher-tier NPC huts too.
+inline uint32_t normalize_tribe_hut_tier(uint32_t cur_tier, int subjugated, bool allow_downgrade)
+{
+    uint32_t want = tribe_hut_tier_for_progress(subjugated);
+    if (allow_downgrade)
+        return want;
+    return want > cur_tier ? want : cur_tier;
 }
 
 // cTribe::MaxPopulation (0x00C8EC70) checks cTribe+0x550 (mTribeArchetype 1..31) BEFORE IsPlayerOwned,
@@ -912,11 +970,29 @@ inline bool read_assign(net::Reader& r, uint32_t& rev_out, std::vector<AssignEnt
         e.sp_inst = r.u32();
         e.sp_type = r.u32();
         e.sp_group = r.u32();
-        if (!r.ok() || !rivals::valid_player(e.player_id))
+        if (!r.ok() || !rivals::valid_player(e.player_id) ||
+            !std::isfinite(e.x) || !std::isfinite(e.y) || !std::isfinite(e.z))
             return false;
         out.push_back(e);
     }
     return true;
+}
+
+// EXP-01: Check whether an NPC relation entry refers to a player-assigned tribe (by host pol OR village position,
+// since locally spawned guest mirror tribes can receive a different local political ID than the host's).
+inline bool is_assigned_tribe_match(uint32_t pol, float x, float y, float z,
+                                    const std::vector<AssignEntry>& assigns, float pos_radius = 45.0f)
+{
+    bool has_pos = std::isfinite(x) && std::isfinite(y) && std::isfinite(z) &&
+                   (x != 0.0f || y != 0.0f || z != 0.0f);
+    for (const auto& a : assigns) {
+        if (pol != 0 && a.tribe_pol == pol)
+            return true;
+        if (has_pos && std::isfinite(a.x) && std::isfinite(a.y) && std::isfinite(a.z) &&
+            (a.x != 0.0f || a.y != 0.0f || a.z != 0.0f) && dist3(x, y, z, a.x, a.y, a.z) < pos_radius)
+            return true;
+    }
+    return false;
 }
 
 struct NpcRelEntry {
@@ -958,7 +1034,8 @@ inline bool read_npc_rels(net::Reader& r, uint8_t& target_pid_out, std::vector<N
         e.z = r.f32();
         uint8_t rv = r.u8();
         uint8_t pr = r.u8();
-        if (!r.ok() || rv > (uint8_t)NpcRel::Conquered)
+        if (!r.ok() || rv > (uint8_t)NpcRel::Conquered ||
+            !std::isfinite(e.x) || !std::isfinite(e.y) || !std::isfinite(e.z))
             return false;
         e.rel = (NpcRel)rv;
         e.is_protected = pr != 0;

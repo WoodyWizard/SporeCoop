@@ -359,9 +359,11 @@ struct GuestSpeciesState {
 };
 
 static OwnedTribe g_owned[rivals::kMaxPlayers];
+static std::string g_slot_key[rivals::kMaxPlayers];
 static GuestSpeciesState g_guest_sp[rivals::kMaxPlayers];
 static uint32_t g_assign_rev = 0;
 static bool g_was_active = false;
+static bool g_guest_npc_rels_rx = false;
 
 // Guest perspective swap state (R1)
 static std::vector<AssignEntry> g_guest_assign;
@@ -403,13 +405,22 @@ struct SavedSlot {
 static std::vector<SavedSlot> g_saved_slots;
 
 // Persistence (store.cpp "tribe.rivals" v2): player stable key -> political ID + village position
-struct StoredAssign {
-    std::string key;
-    uint32_t pol = 0;
-    float x = 0.f, y = 0.f, z = 0.f;
-};
+using StoredAssign = StoredTribeClaim;
 static std::vector<StoredAssign> g_stored_assign;
 static uint32_t g_store_serial = 0;
+
+static std::string player_stable_key(uint8_t pid)
+{
+    std::string k = store::key_of(pid);
+    if (!k.empty())
+        return k;
+    if (S) {
+        std::string nm = S->name_of(pid);
+        if (!nm.empty())
+            return "name:" + nm;
+    }
+    return "";
+}
 
 // Diagnostics counters
 static uint32_t g_planner_skipped = 0;
@@ -511,22 +522,33 @@ static bool tribe_alive(void* t, uint32_t serial)
 static void* find_tribe_by_pol_or_pos(uint32_t pol, float x, float y, float z)
 {
     auto ts = tribe::all_tribes();
+    bool has_pos = std::isfinite(x) && std::isfinite(y) && std::isfinite(z) &&
+                   (x != 0.0f || y != 0.0f || z != 0.0f);
+    // EXP-01: On guests, locally spawned auto-formed mirror tribes can receive a different local political ID
+    // than the host's pol. When a village position is present, match (pol + pos) first, then nearest position
+    // within 45 m (positions are invariant across host/guest), falling back to pol-only only when no pos match exists.
+    if (has_pos) {
+        net::Vec3 want{x, y, z};
+        void* best = nullptr;
+        float bd = 45.0f;
+        for (void* t : ts) {
+            float d = net::dist(tribe::tribe_pos(t), want);
+            if (pol && tribe_pol(t) == pol && d < 45.0f)
+                return t;
+            if (d < bd) {
+                bd = d;
+                best = t;
+            }
+        }
+        if (best)
+            return best;
+    }
     if (pol) {
         for (void* t : ts)
             if (tribe_pol(t) == pol)
                 return t;
     }
-    void* best = nullptr;
-    float bd = 45.0f;
-    net::Vec3 want{x, y, z};
-    for (void* t : ts) {
-        float d = net::dist(tribe::tribe_pos(t), want);
-        if (d < bd) {
-            bd = d;
-            best = t;
-        }
-    }
-    return best;
+    return nullptr;
 }
 
 static void* orig_pt_live()
@@ -557,10 +579,15 @@ uint8_t owner_of_tribe(void* t)
             return my_id();
         if (g_swapped && t == orig_pt_live())
             return 0;
-        uint32_t tp = tribe_pol(t);
         net::Vec3 pos = tribe::tribe_pos(t);
+        // EXP-01: check invariant village position before local pol (guest mirrors can have shifted local pols).
         for (const auto& e : g_guest_assign) {
-            if ((e.tribe_pol && tp == e.tribe_pol) || net::dist(pos, {e.x, e.y, e.z}) < 25.0f)
+            if (net::dist(pos, {e.x, e.y, e.z}) < 25.0f)
+                return e.player_id;
+        }
+        uint32_t tp = tribe_pol(t);
+        for (const auto& e : g_guest_assign) {
+            if (e.tribe_pol && tp == e.tribe_pol)
                 return e.player_id;
         }
     }
@@ -590,6 +617,33 @@ void* tribe_of_player(uint8_t pid)
 }
 
 bool is_player_owned_tribe(void* t) { return rivals::valid_player(owner_of_tribe(t)); }
+
+// RTS-03: True on host when `t` is reserved in g_stored_assign for a currently disconnected player.
+static bool is_reserved_tribe(void* t)
+{
+    if (!t || !active() || !is_host() || is_player_owned_tribe(t))
+        return false;
+    if (t == tribe::player_tribe())
+        return false;
+    net::Vec3 pos = tribe::tribe_pos(t);
+    return is_tribe_reserved_any(tribe_pol(t), pos.x, pos.y, pos.z, g_stored_assign);
+}
+
+// EXP-01: True on guest when a host NPC relation entry actually refers to an assigned player tribe
+// (checked by host pol, village position, AND resolved local cTribe* pointer).
+static bool is_guest_assigned_tribe(uint32_t host_pol, float x, float y, float z)
+{
+    if (is_assigned_tribe_match(host_pol, x, y, z, g_guest_assign))
+        return true;
+    void* lt = find_tribe_by_pol_or_pos(host_pol, x, y, z);
+    if (!lt)
+        return false;
+    if (g_swapped && lt == g_my_tribe && tribe_alive(g_my_tribe, g_my_tribe_serial))
+        return true;
+    if (g_swapped && lt == orig_pt_live())
+        return true;
+    return is_player_owned_tribe(lt);
+}
 
 static uint8_t owner_of_pol(uint32_t pol)
 {
@@ -632,18 +686,19 @@ static void sync_hud_pop_cap(void* t)
     }
 }
 
-static void sync_tribe_hut_tier(void* t, uint8_t pid, int subjugated, bool update_hud)
+static void sync_tribe_hut_tier(void* t, uint8_t pid, int subjugated, bool update_hud, bool allow_downgrade = false)
 {
     if (!g_tribe_guest_pop_cap_fix || !t || !skg::readable(t, 0x3C))
         return;
     uint32_t cur = tribe_hut_tier(t);
-    uint32_t want = tribe_hut_tier_for_progress(subjugated);
-    if (want > cur) {
+    uint32_t want = normalize_tribe_hut_tier(cur, subjugated, allow_downgrade);
+    if (want != cur) {
         F<uint32_t>(t, 0x38) = want;
-        g_hut_upgrades++;
+        if (want > cur)
+            g_hut_upgrades++;
         if (H && M)
             H->log(M, SK_INFO,
-                   "tribe_rivals: upgraded player %u tribe %p hut tier %u -> %u (pop cap %d, subjugated=%d, BUG-1620)",
+                   "tribe_rivals: synced player %u tribe %p hut tier %u -> %u (pop cap %d, subjugated=%d, BUG-1620/EXP-02)",
                    (unsigned)pid, t, cur, want, tribe_pop_cap(want), subjugated);
     }
     if (update_hud)
@@ -656,9 +711,9 @@ static void SK_THISCALL h_PlannerUpdate(void* planner, uint32_t dt_lo, uint32_t 
 {
     if (active() && planner && skg::readable(planner, 0x78)) {
         void* t = F<void*>(planner, 0x74);
-        if (t && is_player_owned_tribe(t)) {
+        if (t && (is_player_owned_tribe(t) || is_reserved_tribe(t))) {
             g_planner_skipped++;
-            return; // R2: disable NPC planner AI for player-owned tribes without mutating +0x290
+            return; // R2 / RTS-03: disable NPC planner AI for player-owned and reserved offline tribes
         }
     }
     o_PlannerUpdate(planner, dt_lo, dt_hi);
@@ -694,6 +749,10 @@ static int SK_THISCALL h_HutTD(void* comb, float dmg, uint32_t pol, int type, co
     if (active() && is_host() && comb && skg::readable(comb, 0x114)) {
         void* vt = F<void*>(comb, 0x110); // hut+0x230 = mpTribe
         uint8_t vo = owner_of_tribe(vt);
+        if (vo == kNoOwner && is_reserved_tribe(vt)) {
+            g_pvp_blocked++;
+            return 0; // RTS-03: protect disconnected player's reserved main hut
+        }
         uint8_t ao = attacker_owner_of(att, pol);
         bool war = rivals::valid_player(ao) && rivals::valid_player(vo) && rivals::at_war(ao, vo);
         bool vic_imm = is_immune(vo);
@@ -742,6 +801,10 @@ static int SK_THISCALL h_ToolTD(void* comb, float dmg, uint32_t pol, int type, c
     if (active() && is_host() && comb && skg::readable(comb, 0xE0)) {
         void* vt = F<void*>(comb, 0xD8); // tool+0x1F8 = mpTribe
         uint8_t vo = owner_of_tribe(vt);
+        if (vo == kNoOwner && is_reserved_tribe(vt)) {
+            g_pvp_blocked++;
+            return 0; // RTS-03: protect disconnected player's reserved tool huts
+        }
         uint8_t ao = attacker_owner_of(att, pol);
         bool war = rivals::valid_player(ao) && rivals::valid_player(vo) && rivals::at_war(ao, vo);
         bool vic_imm = is_immune(vo);
@@ -772,7 +835,8 @@ static bool SK_THISCALL h_TribeGoalListener(void* self, uint32_t msg_id, void* d
 {
     if (wipe_recovery_active() && (msg_id == kMsgPopDestroyed || msg_id == kMsgHutDestroyed)) {
         void* victim = (msg_id == kMsgHutDestroyed && data && skg::readable(data, 0x0C)) ? F<void*>(data, 0x08) : nullptr;
-        bool victim_is_player = victim && (victim == tribe::player_tribe() || is_player_owned_tribe(victim));
+        bool victim_is_player =
+            victim && (victim == tribe::player_tribe() || is_player_owned_tribe(victim) || is_reserved_tribe(victim));
         if (should_block_tribe_goal_msg(true, msg_id, victim_is_player, g_npc_hut_conquest_fix)) {
             g_pop_gameover_blocked++;
             if (H && M)
@@ -924,10 +988,11 @@ static void SK_THISCALL h_SetConquered(void* t, bool conquered)
 {
     if (conquered && active()) {
         uint8_t o = owner_of_tribe(t);
-        if (!can_conquer_tribe(true, o)) {
+        if (!can_conquer_tribe(true, o) || (o == kNoOwner && is_reserved_tribe(t))) {
             g_conquer_blocked++;
             if (H && M)
-                H->log(M, SK_INFO, "tribe_rivals: blocked conquest of player %u main village %p (R7)", (unsigned)o, t);
+                H->log(M, SK_INFO, "tribe_rivals: blocked conquest of player/reserved main village %p (owner=%u, R7)",
+                       t, (unsigned)o);
             return;
         }
         if (is_host() && o == kNoOwner && t) {
@@ -1380,8 +1445,8 @@ static void apply_guest_perspective()
     }
     // BUG-1580: Sync species slot & diet on Guest for own tribe and all rival tribes immediately after perspective swap.
     guest_sync_species();
-    // BUG-1620: Sync guest own tribe hut tier (+0x38) and Tribe HUD cap (+0x10) right after swap.
-    sync_tribe_hut_tier(target, me, g_guest_subjugated, true);
+    // BUG-1620 / EXP-02: Sync guest own tribe hut tier (+0x38) and Tribe HUD cap (+0x10) right after swap.
+    sync_tribe_hut_tier(target, me, g_guest_subjugated, true, g_guest_npc_rels_rx);
 }
 
 // ---- Wire send helpers (MSG_RIVALS_FACTION = 81, Stage::Tribe) ----
@@ -1439,7 +1504,7 @@ static void host_sync_npc_rels_to_guests()
         return;
     std::vector<void*> npcs;
     for (void* t : tribe::all_tribes())
-        if (!is_player_owned_tribe(t))
+        if (!is_player_owned_tribe(t) && !is_reserved_tribe(t))
             npcs.push_back(t);
     for (const auto& pl : S->players()) {
         if (pl.id == 0 || !rivals::valid_player(pl.id))
@@ -1708,7 +1773,7 @@ static std::vector<rivals::NpcUiEntry> on_npc_ui_list(uint8_t viewer)
     std::vector<NpcUiSource> src;
     if (is_host()) {
         for (void* t : tribe::all_tribes()) {
-            if (is_player_owned_tribe(t))
+            if (is_player_owned_tribe(t) || is_reserved_tribe(t))
                 continue;
             uint32_t np = tribe_pol(t);
             if (!np)
@@ -1717,7 +1782,7 @@ static std::vector<rivals::NpcUiEntry> on_npc_ui_list(uint8_t viewer)
         }
     } else if (is_guest()) {
         for (const auto& e : g_guest_npc_rels) {
-            if (!e.npc_pol)
+            if (!e.npc_pol || is_guest_assigned_tribe(e.npc_pol, e.x, e.y, e.z))
                 continue;
             src.push_back({e.npc_pol, e.rel, e.rel == NpcRel::Conquered, ""});
         }
@@ -1751,6 +1816,13 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         g_assign_rev = rev;
         g_guest_assign = std::move(list);
         apply_guest_perspective();
+        // EXP-01: prune any stale NPC relation entry that now matches an assigned player tribe (by pol, pos, or ptr).
+        g_guest_npc_rels.erase(
+            std::remove_if(g_guest_npc_rels.begin(), g_guest_npc_rels.end(),
+                           [](const NpcRelEntry& e) { return is_guest_assigned_tribe(e.npc_pol, e.x, e.y, e.z); }),
+            g_guest_npc_rels.end());
+        g_last_npc_count = (uint32_t)g_guest_npc_rels.size();
+        g_last_win_needed = g_last_npc_count > 0 ? (int)g_last_npc_count / 2 + 1 : 1;
         return;
     }
     if (subkind == SK_NPC_RELS && is_guest() && from == 0) {
@@ -1758,7 +1830,12 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         std::vector<NpcRelEntry> list;
         if (!read_npc_rels(r, target_pid, list) || target_pid != my_id())
             return;
+        // EXP-01: filter out any entry matching own or rival assigned tribe (even when local mirror pol differs).
+        list.erase(std::remove_if(list.begin(), list.end(),
+                                  [](const NpcRelEntry& e) { return is_guest_assigned_tribe(e.npc_pol, e.x, e.y, e.z); }),
+                   list.end());
         g_guest_npc_rels = std::move(list);
+        g_guest_npc_rels_rx = true;
         g_last_npc_count = (uint32_t)g_guest_npc_rels.size();
         g_last_win_needed = g_last_npc_count > 0 ? (int)g_last_npc_count / 2 + 1 : 1;
         int my_subjugated = 0;
@@ -1787,9 +1864,9 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                 *(float*)((uint8_t*)cp + 0x10F4) = (float)std::max(1, g_last_win_needed);
             }
         }
-        // BUG-1620: Upgrade guest's own tribe hut tier (+0x38) and HUD pop cap (+0x10) from subjugated NPC count.
+        // BUG-1620 / EXP-02: Sync guest's own tribe hut tier (+0x38) and HUD pop cap (+0x10) from authoritative count.
         if (my_t)
-            sync_tribe_hut_tier(my_t, my_id(), my_subjugated, true);
+            sync_tribe_hut_tier(my_t, my_id(), my_subjugated, true, true);
         return;
     }
     if (subkind == SK_GIFT && is_host() && from != 0) {
@@ -2255,14 +2332,12 @@ static void host_try_auto_form_npc(double now, const char* reason)
     void* ctrl = skg::cdecl_call<void*>(tribe::a_NpcCtrl);
     if (!ctrl)
         return;
-    tribe::FormSpecies fs;
-    if (tribe::form_species_state(ctrl, fs) && fs.past)
-        return;
     g_last_auto_form = now;
-    // BUG-1580: tribe::o_Form returns bool in AL (upper EAX bits can hold stale non-zero values);
-    // verify actual tribe list growth instead of trusting raw pointer truthiness.
+    // RTS-01 / BUG-1580: route through tribe::form_npc_tribe so species_holds is freshly checked,
+    // form_last_species() handles exhausted 4-species planets (4p Tribe Rivals), and the cache is
+    // dropped after forming (preventing 0x406EFF OOB crash). Verify real tribe list growth.
     size_t before = tribe::all_tribes().size();
-    void* made = tribe::o_Form(ctrl, 0);
+    void* made = tribe::form_npc_tribe(ctrl, 0);
     size_t after = tribe::all_tribes().size();
     bool al = ((uintptr_t)made & 0xFFu) != 0;
     if (npc_tribe_formed(before, after)) {
@@ -2299,10 +2374,25 @@ static void host_ensure_assignments(double now)
             continue;
         has_guest = true;
         auto& ot = g_owned[pid];
+        std::string pkey = player_stable_key(pid);
+        // RTS-03: verify slot key ownership so a newcomer reusing a freed pid never steals a leaving player's tribe.
+        if (ot.ptr && !g_slot_key[pid].empty() && !pkey.empty() && g_slot_key[pid] != pkey) {
+            if (tribe_alive(ot.ptr, ot.serial))
+                record_stored_assign(g_slot_key[pid], tribe_pol(ot.ptr), tribe::tribe_pos(ot.ptr));
+            ot = OwnedTribe{};
+            g_slot_key[pid].clear();
+            g_wipe[pid] = PlayerWipeState{};
+            g_chief_ko_active[pid] = false;
+            g_chief_ko_until[pid] = 0.0;
+            g_last_raid_at[pid] = 0.0;
+            changed = true;
+        }
         if (ot.ptr && tribe_alive(ot.ptr, ot.serial) && !tribe_conquered(ot.ptr) && tribe_has_live_hut(ot.ptr)) {
             ot.pol = tribe_pol(ot.ptr);
             ot.pos = tribe::tribe_pos(ot.ptr);
-            record_stored_assign(store::key_of(pid), ot.pol, ot.pos);
+            if (g_slot_key[pid].empty() && !pkey.empty())
+                g_slot_key[pid] = pkey;
+            record_stored_assign(pkey, ot.pol, ot.pos);
             // BUG-1580: Always check species sync: retries post-cinematic member swaps AND re-swaps on species change.
             creations::Key lk = species::key(pid, species::Stage::Tribe);
             if (void* prof = species_profile_of(lk)) {
@@ -2323,20 +2413,29 @@ static void host_ensure_assignments(double now)
         }
         // Try persisted assignment by stable player key first (matches pol first, then pos; rejects dead-hut/conquered).
         void* picked = nullptr;
-        std::string pkey = store::key_of(pid);
+        bool reclaimed = false;
         if (!pkey.empty()) {
             for (const auto& sa : g_stored_assign) {
                 if (sa.key == pkey) {
                     int midx = match_persisted_tribe(sites, sa.pol, sa.x, sa.y, sa.z);
                     if (midx >= 0 && midx < (int)ts.size()) {
                         picked = ts[midx];
+                        reclaimed = true;
                         break;
                     }
                 }
             }
         }
         if (!picked) {
-            int idx = pick_rival_tribe(sites, hp.x, hp.y, hp.z, rivals::base_distance());
+            // RTS-03: exclude tribes reserved in g_stored_assign for other disconnected keys when picking a fresh tribe.
+            std::vector<TribeSite> unreserved = sites;
+            for (auto& s : unreserved) {
+                if (is_tribe_reserved_for_other(s, g_stored_assign, pkey))
+                    s.taken = true;
+            }
+            int idx = pick_rival_tribe(unreserved, hp.x, hp.y, hp.z, rivals::base_distance());
+            if (idx < 0 && g_auto_form_count >= 6)
+                idx = pick_rival_tribe(sites, hp.x, hp.y, hp.z, rivals::base_distance());
             if (idx >= 0 && idx < (int)ts.size())
                 picked = ts[idx];
         }
@@ -2349,10 +2448,17 @@ static void host_ensure_assignments(double now)
         ot.serial = game::object_serial(picked);
         ot.pol = tribe_pol(picked);
         ot.pos = tribe::tribe_pos(picked);
+        g_slot_key[pid] = pkey;
         record_stored_assign(pkey, ot.pol, ot.pos); // BUG-1580: persist immediately on assignment
-        int32_t target_food = starting_rival_food(tribe_food(picked), tribe_food(pt), g_tribe_polish_fix);
-        if (target_food != tribe_food(picked))
-            tribe_set_food(picked, target_food);
+        // RTS-04: preserve reclaimed tribe's saved food; only normalize food and hut tier on fresh takeover.
+        if (!reclaimed) {
+            int32_t target_food = starting_rival_food(tribe_food(picked), tribe_food(pt), g_tribe_polish_fix);
+            if (target_food != tribe_food(picked))
+                tribe_set_food(picked, target_food);
+            // EXP-02: normalize fresh NPC takeover hut tier (+0x38) down to initial tier 0 (pop cap 6) so
+            // 3rd/4th players do not start at tier 1 / cap 9.
+            sync_tribe_hut_tier(picked, pid, 0, false, true);
+        }
         creations::Key lk = species::key(pid, species::Stage::Tribe);
         if (void* prof = species_profile_of(lk))
             swap_tribe_species(ot, prof);
@@ -2361,14 +2467,16 @@ static void host_ensure_assignments(double now)
         sync_pvp_native_relations();
         changed = true;
         if (H && M)
-            H->log(M, SK_INFO, "tribe_rivals: assigned NPC tribe %p (pol %08X) to player %u (dist=%s)", picked, ot.pol,
-                   (unsigned)pid, rivals::distance_name(rivals::base_distance()));
+            H->log(M, SK_INFO, "tribe_rivals: %s NPC tribe %p (pol %08X) to player %u (dist=%s)",
+                   reclaimed ? "reclaimed" : "assigned", picked, ot.pol, (unsigned)pid,
+                   rivals::distance_name(rivals::base_distance()));
     }
     // Fresh Tribe planets start with only 1 NPC tribe; once guests take it over (R7 inviolable), spawn extra tribes
     // so 3-4 players each get a village AND at least 2 non-player NPC tribes exist for stage progression.
     int total_npcs = 0;
     for (void* t : ts) {
-        if (t && t != pt && !is_player_owned_tribe(t) && !tribe_conquered(t) && tribe_has_live_hut(t))
+        if (t && t != pt && !is_player_owned_tribe(t) && !is_reserved_tribe(t) && !tribe_conquered(t) &&
+            tribe_has_live_hut(t))
             total_npcs++;
     }
     if (should_auto_form_npc(has_guest, g_auto_form_count, now, g_last_auto_form, need_guest_tribe, total_npcs,
@@ -2378,6 +2486,8 @@ static void host_ensure_assignments(double now)
     if (changed || now - g_last_assign_tx >= 3.0) {
         g_last_assign_tx = now;
         host_broadcast_assign();
+        if (changed)
+            host_sync_npc_rels_to_guests(); // EXP-01: immediately refresh guest NPC lists after assignment change
     }
 }
 
@@ -2394,7 +2504,7 @@ static void host_eval_tick(double now)
     std::vector<uint32_t> npc_pols;
     bool rels_changed = false;
     for (void* t : ts) {
-        if (is_player_owned_tribe(t))
+        if (is_player_owned_tribe(t) || is_reserved_tribe(t))
             continue;
         uint32_t np = tribe_pol(t);
         if (!np)
@@ -2526,6 +2636,9 @@ static void store_adopt(const std::string& from, const std::string& to)
     for (auto& sa : g_stored_assign)
         if (sa.key == from)
             sa.key = to;
+    for (int i = 0; i < rivals::kMaxPlayers; i++)
+        if (g_slot_key[i] == from)
+            g_slot_key[i] = to;
 }
 
 static bool g_tr_store_reg = store::add({"tribe.rivals", store_save, store_adopt, nullptr});
@@ -2867,12 +2980,14 @@ static void reset_runtime(bool restore_game)
     g_camera_centered = false;
     for (int i = 0; i < rivals::kMaxPlayers; i++) {
         g_owned[i] = OwnedTribe{};
+        g_slot_key[i].clear();
         g_guest_sp[i] = GuestSpeciesState{};
         g_last_raid_at[i] = 0.0;
         g_wipe[i] = PlayerWipeState{};
         g_chief_ko_until[i] = 0.0;
         g_chief_ko_active[i] = false;
     }
+    g_guest_npc_rels_rx = false;
     g_chief_ko_notice = ChiefKoNoticeState{};
     g_last_wipe_tick = 0.0;
     g_last_immune_tx = 0.0;
@@ -2911,10 +3026,37 @@ LIFECYCLE_HOOK("tribe_rivals.world", lifecycle::kWorldChange, -5,
                    reset_runtime(false);
                },
                false);
+LIFECYCLE_HOOK("tribe_rivals.leave", lifecycle::kPlayerLeave, -5,
+               [](const lifecycle::Ctx& c) {
+                   if (c.player < 1 || c.player >= rivals::kMaxPlayers)
+                       return;
+                   // RTS-03: preserve leaving player's tribe under their stable key so newcomers reusing this slot
+                   // never steal it and the original player reclaims it on reconnect.
+                   auto& ot = g_owned[c.player];
+                   if (is_host() && ot.ptr && tribe_alive(ot.ptr, ot.serial)) {
+                       std::string pkey = !g_slot_key[c.player].empty() ? g_slot_key[c.player] : player_stable_key(c.player);
+                       if (!pkey.empty()) {
+                           record_stored_assign(pkey, tribe_pol(ot.ptr), tribe::tribe_pos(ot.ptr));
+                           if (H && M)
+                               H->log(M, SK_INFO,
+                                      "tribe_rivals: preserved tribe pol=%08X for disconnected player %u (key=%s, RTS-03)",
+                                      tribe_pol(ot.ptr), (unsigned)c.player, pkey.c_str());
+                       }
+                   }
+                   ot = OwnedTribe{};
+                   g_slot_key[c.player].clear();
+                   g_wipe[c.player] = PlayerWipeState{};
+                   g_chief_ko_active[c.player] = false;
+                   g_chief_ko_until[c.player] = 0.0;
+                   g_last_raid_at[c.player] = 0.0;
+                   g_last_assign_tx = 0.0;
+               },
+               false);
 
-void tick(double now)
+void tick_any_stage(double now)
 {
-    // BUG-1564: capture each player's living Creature-stage pack species before transitioning to Tribe.
+    // RTS-05 / BUG-1564: capture each player's living Creature-stage pack species before transitioning to Tribe
+    // (must run before tribe::active() early return in tribe::tick).
     if (g_pack_pets_fix && is_host() && game::in_creature_stage() && S && now - g_last_pack_snap >= 0.5) {
         g_last_pack_snap = now;
         for (const auto& pl : S->players()) {
@@ -2924,6 +3066,12 @@ void tick(double now)
             record_pack_pets(g_pack_pets, pl.id, sps);
         }
     }
+    if (!active() && g_was_active)
+        reset_runtime(true);
+}
+
+void tick(double now)
+{
     bool act = active();
     if (!act) {
         if (g_was_active)
@@ -3103,13 +3251,16 @@ std::string status_summary()
             out += b;
         }
         for (void* t : tribe::all_tribes()) {
-            if (is_player_owned_tribe(t))
+            if (is_player_owned_tribe(t) || is_reserved_tribe(t))
                 continue;
             uint32_t np = tribe_pol(t);
             net::Vec3 p = tribe::tribe_pos(t);
-            snprintf(b, sizeof b, "  npc pol=%08X pos=(%.1f,%.1f,%.1f) rels=[p0=%s,p1=%s] prot=[p0=%d,p1=%d]\n", np,
-                     p.x, p.y, p.z, npc_rel_name(g_npc_rels.get(0, np)), npc_rel_name(g_npc_rels.get(1, np)),
-                     (int)rivals::is_npc_protected(0, np), (int)rivals::is_npc_protected(1, np));
+            snprintf(b, sizeof b,
+                     "  npc pol=%08X pos=(%.1f,%.1f,%.1f) rels=[p0=%s,p1=%s,p2=%s,p3=%s] prot=[p0=%d,p1=%d,p2=%d,p3=%d]\n",
+                     np, p.x, p.y, p.z, npc_rel_name(g_npc_rels.get(0, np)), npc_rel_name(g_npc_rels.get(1, np)),
+                     npc_rel_name(g_npc_rels.get(2, np)), npc_rel_name(g_npc_rels.get(3, np)),
+                     (int)rivals::is_npc_protected(0, np), (int)rivals::is_npc_protected(1, np),
+                     (int)rivals::is_npc_protected(2, np), (int)rivals::is_npc_protected(3, np));
             out += b;
         }
     } else if (is_guest() && active()) {
@@ -3123,6 +3274,8 @@ std::string status_summary()
             out += b;
         }
         for (const auto& e : g_guest_npc_rels) {
+            if (is_guest_assigned_tribe(e.npc_pol, e.x, e.y, e.z))
+                continue;
             snprintf(b, sizeof b, "  npc pol=%08X pos=(%.1f,%.1f,%.1f) rel=%s prot=%d\n", e.npc_pol, e.x, e.y, e.z,
                      npc_rel_name(e.rel), (int)e.is_protected);
             out += b;
@@ -3169,11 +3322,8 @@ std::string debug_cmd(const std::vector<std::string>& a)
         void* ctrl = skg::cdecl_call<void*>(tribe::a_NpcCtrl);
         if (!ctrl)
             return "error: no controller\n";
-        tribe::FormSpecies fs;
-        if (tribe::form_species_state(ctrl, fs) && fs.past)
-            return "error: species list exhausted\n";
         size_t before = tribe::all_tribes().size();
-        void* made = tribe::o_Form(ctrl, 0);
+        void* made = tribe::form_npc_tribe(ctrl, 0);
         size_t after = tribe::all_tribes().size();
         char b[120];
         snprintf(b, sizeof b, "%s: formed npc tribe raw=%p al=%d (count=%u->%u)\n",

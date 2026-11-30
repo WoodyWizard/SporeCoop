@@ -24,6 +24,7 @@ bool sw_spend_enabled();
 
 // Lifecycle wired from civ.cpp
 void init();
+void tick_any_stage(double now);
 void tick(double now);
 
 // R1/R2 nation & capital lookups
@@ -52,6 +53,7 @@ void host_credit_player(uint8_t pid, float amount);
 void host_mark_assign_dirty();
 void host_broadcast_assign_now();
 void host_finalize_sw_spend(uint8_t from, void* civ, float before_wealth, float cost);
+void host_notify_sw_fired(uint8_t pid, int sw_type);
 void record_sw_refused_funds();
 void on_city_specialty_changed(void* city, void* civ, int new_spec);
 void note_local_spend(void* civ, float amount);
@@ -75,7 +77,8 @@ struct SwToolsBorrow {
 };
 
 // R7 & War/Neutral/Ally enforcement hooks called from civ.cpp / civ_shots.cpp / civ_host.cpp
-civ_rivals_logic::CombatGate damage_gate(uint8_t attacker_pid, uint8_t victim_pid, bool is_capital, int dmg_type);
+civ_rivals_logic::CombatGate damage_gate(uint8_t attacker_pid, uint8_t victim_pid, bool is_capital, int dmg_type,
+                                         bool victim_reserved = false);
 bool block_attack_order(uint8_t actor_pid, void* target);
 bool block_capture(void* city, uint32_t new_pol);
 bool block_capture_damage(void* city, uint8_t attacker_pid, uint32_t attacker_pol);

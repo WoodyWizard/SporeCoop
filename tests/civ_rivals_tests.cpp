@@ -2,6 +2,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 
 #include "civ_rivals_logic.h"
 
@@ -700,6 +701,69 @@ static void test_diplo_spend_and_city_catchup_stall()
     assert(!city_catchup_stalled(-1, 2, 4, 30.0)); // unknown founded count
 }
 
+static void test_wp3_rts_and_exp_fixes()
+{
+    // RTS-06: reserved disconnected capitals in NationMemory are protected from capture & superweapons
+    NationMemory mem;
+    mem.remember("bob", 0x21CDu, {200.f, 0.f, 0.f}, kCitySpecMilitary);
+    assert(mem.is_reserved_capital_pos({205.f, 0.f, 0.f}));
+    assert(!mem.is_reserved_capital_pos({400.f, 0.f, 0.f}));
+    // Global superweapon (type 2/5/8) blocked by another player's reserved capital, not by own pol
+    assert(superweapon_blocked_by_reserved_capital(0x21CAu, 2, false, {}, mem));
+    assert(!superweapon_blocked_by_reserved_capital(0x21CDu, 2, false, {}, mem));
+    // Targeted superweapon blocked within kCapitalSwProtectRadius of reserved capital
+    assert(superweapon_blocked_by_reserved_capital(0x21CAu, 0, true, {250.f, 0.f, 0.f}, mem));
+    assert(!superweapon_blocked_by_reserved_capital(0x21CAu, 0, true, {500.f, 0.f, 0.f}, mem));
+
+    // RTS-10: read_planner_sync rejects out-of-range removed[i].price
+    for (float bad_price : {-1.0f, 100001.0f, std::nanf(""), std::numeric_limits<float>::infinity()}) {
+        PlannerSyncMsg m;
+        m.ci = 0;
+        m.removed.push_back({0x1234u, {1.f, 2.f, 3.f}, bad_price});
+        m.net_spend = 0.0f;
+        net::Writer w;
+        write_planner_sync(w, m);
+        net::Reader r(w.data.data(), w.data.size());
+        PlannerSyncMsg out;
+        assert(!read_planner_sync(r, out));
+    }
+    // RTS-10: authoritative_building_price always prefers native > 0 over spoofed wire price
+    assert(std::fabs(authoritative_building_price(1000.f, 1.f) - 1000.f) < 1e-3f);
+    assert(std::fabs(authoritative_building_price(500.f, 99999.f) - 500.f) < 1e-3f);
+    assert(std::fabs(authoritative_building_price(0.f, 500.f) - 500.f) < 1e-3f);
+    assert(authoritative_building_price(std::nanf(""), std::nanf("")) == 0.0f);
+    // RTS-10: authoritative_planner_net_spend prevents $1 factory spoofing while allowing partial sell refunds
+    assert(std::fabs(authoritative_planner_net_spend(1.0f, 1000.0f, 0.0f) - 1000.0f) < 1e-3f);
+    assert(std::fabs(authoritative_planner_net_spend(750.0f, 1000.0f, 500.0f) - 750.0f) < 1e-3f);
+    assert(std::fabs(authoritative_planner_net_spend(1.0f, 1000.0f, 500.0f) - 500.0f) < 1e-3f);
+    assert(std::fabs(authoritative_planner_net_spend(-250.0f, 0.0f, 500.0f) - (-250.0f)) < 1e-3f);
+    assert(std::fabs(authoritative_planner_net_spend(-9999.0f, 0.0f, 500.0f) - (-500.0f)) < 1e-3f);
+
+    // RTS-13: kSkSwAck codec roundtrip + out-of-range rejection
+    for (uint8_t t = 0; t <= 11; t++) {
+        net::Writer w;
+        write_sw_ack(w, {t});
+        net::Reader r(w.data.data(), w.data.size());
+        SwAckMsg out;
+        assert(read_sw_ack(r, out) && out.sw_type == t);
+    }
+    {
+        net::Writer wb;
+        wb.u8(12);
+        net::Reader rb(wb.data.data(), wb.data.size());
+        SwAckMsg out;
+        assert(!read_sw_ack(rb, out));
+    }
+
+    // EXP-03: starting_rival_wealth normalizes fresh takeovers to host budget, preserves reclaimed wealth
+    assert(std::fabs(starting_rival_wealth(20000.0f, 3000.0f, false) - 3000.0f) < 1e-3f);
+    assert(std::fabs(starting_rival_wealth(4000.0f, 3000.0f, false) - 3000.0f) < 1e-3f);
+    assert(std::fabs(starting_rival_wealth(20000.0f, 1500.0f, false) - kStartingWealthFloor) < 1e-3f);
+    assert(std::fabs(starting_rival_wealth(500.0f, 8000.0f, false) - 8000.0f) < 1e-3f);
+    assert(std::fabs(starting_rival_wealth(12345.0f, 3000.0f, true) - 12345.0f) < 1e-3f);
+    assert(starting_rival_wealth(-50.0f, 3000.0f, true) == 0.0f);
+}
+
 int main()
 {
     test_base_distance_selection();
@@ -718,6 +782,7 @@ int main()
     test_diplo_gift_capital_softlock_and_clean_notice();
     test_guest_starting_specialty_pick();
     test_diplo_spend_and_city_catchup_stall();
+    test_wp3_rts_and_exp_fixes();
     printf("civ_rivals_tests: all passed\n");
     return 0;
 }

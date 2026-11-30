@@ -1990,7 +1990,7 @@ static int b_damage(BTakeDamage_t orig, void* self, float dmg, uint32_t pol, int
                         att_p = (uint8_t)pp;
                 }
                 bool is_cap = civ_rivals::is_player_capital(city);
-                auto rg = civ_rivals::damage_gate(att_p, co, is_cap, type);
+                auto rg = civ_rivals::damage_gate(att_p, co, is_cap, type, civ_rivals::is_reserved_city(city));
                 if (rg == civ_rivals_logic::CombatGate::Block) {
                     g_n.ff_blocked++;
                     return 0;
@@ -2485,13 +2485,18 @@ void host_superweapon_request(uint8_t from, net::Reader& r)
             }
             g_sw_fired = type;
             civ_rivals::host_finalize_sw_spend(from, pc, before, cost);
+            civ_rivals::host_notify_sw_fired(from, type); // RTS-13: start guest's local cooldown in g_isolated_sw_timers
             return;
         }
+        bool fired = false;
         {
             callguard::Hold sw_bypass(g_sw_bypass);
             civ_rivals::SwToolsBorrow tools_borrow(pc);
+            fired = fire_sw_checked(pc, type, pos);
+        }
+        if (fired) {
             g_sw_fired = type;
-            o_FireSW(pc, type, pos);
+            civ_rivals::host_notify_sw_fired(from, type);
         }
         civ_rivals::host_broadcast_assign_now();
         return;
@@ -2835,6 +2840,7 @@ void tick(double now)
         g_spec_answer_data = nullptr;
     if (g_ok && C.sess && C.sess->connected())
         space_tick(now); // BUG-0766 / BUG-0884
+    civ_rivals::tick_any_stage(now); // RTS-13: restore perspective on stage/mode exit before active() early return
     if (!active())
         return;
     civ_rivals::tick(now); // WP-R5 (BUG-1549): nation takeover, perspective swap, NPC rels & stage end
@@ -3212,7 +3218,8 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
         callguard::Hold applying(g_applying);
         for (const auto& rb : msg.removed) {
             if (void* b = find_bld(rb.noun, rb.pos)) {
-                float pr = rb.price > 0.0f ? rb.price : vcall<float>(b, 0x5C / 4);
+                float native_pr = vcall<float>(b, 0x5C / 4);
+                float pr = civ_rivals_logic::authoritative_building_price(native_pr, rb.price);
                 if (std::isfinite(pr) && pr > 0.0f)
                     applied_rem_refund += pr;
                 thiscall<void>(a_DestroyBuilding, city, b);
@@ -3301,7 +3308,8 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
         g_build_from = from;
         for (const auto& ab : msg.added) {
             if (void* b = build_in_city(city, ab.noun, {ab.pos.x, ab.pos.y, ab.pos.z}, false)) {
-                float pr = ab.price > 0.0f ? ab.price : vcall<float>(b, 0x5C / 4);
+                float native_pr = vcall<float>(b, 0x5C / 4);
+                float pr = civ_rivals_logic::authoritative_building_price(native_pr, ab.price);
                 if (std::isfinite(pr) && pr > 0.0f)
                     applied_add_cost += pr;
                 blds_added_ok++;
@@ -3338,7 +3346,8 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
         float max_spend = applied_add_cost + (float)turrets_added_ok * civ_rivals_logic::kDefaultTurretCost;
         float failed_add = std::max(0.0f, planned_max_spend - max_spend);
         float effective_spend = msg.net_spend - failed_add;
-        float delta = civ_rivals_logic::clamp_planner_net_spend(effective_spend, max_spend, max_refund);
+        // RTS-10: enforce authoritative [max_spend - max_refund, max_spend] bounds so spoofed wire net_spend cannot underpay.
+        float delta = civ_rivals_logic::authoritative_planner_net_spend(effective_spend, max_spend, max_refund);
         if (delta > 0.5f) {
             if (!civ_rivals::host_charge_player(from, delta)) {
                 callguard::Hold applying(g_applying);

@@ -2692,6 +2692,8 @@ static void on_world_effect_start(uint8_t from, uint32_t id, void* fx, const net
 {
     if (id != kHutBuyFx || !g_ok || game::mode_id() != modes::kTribe)
         return;
+    if (tribe_rivals::active() && C.sess && from != C.sess->my_id())
+        return; // RTS-02: never track a foreign relayed hut buy effect in Tribe Rivals
     double now = H->time_seconds();
     g_buys.erase(std::remove_if(g_buys.begin(), g_buys.end(), [&](const Buy& b) { return now - b.t > kBuyKeep; }), g_buys.end());
     for (auto& b : g_buys)
@@ -2789,6 +2791,8 @@ static void SK_THISCALL h_BabyBorn(void* stage, float x, float y, float z)
         return;
     }
     if (bought) { // BUG-0824: the relayed effect of guest `buyer`: its member; its ask (before or after) pairs with it
+        if (tribe_rivals::active())
+            return; // RTS-02: guest babies in Tribe Rivals come strictly via CMD_BABY -> tribe_rivals::handle_guest_baby
         g_buys_other++;
         for (void* c : baby_call(stage, p, buyer)) {
             baby_give(c, buyer);
@@ -3474,6 +3478,24 @@ void* SK_THISCALL h_Form(void* self, int arg)
     form_species_formed(); // BUG-1392: the tribes may have changed
     return r;
 }
+void* form_npc_tribe(void* ctrl, int arg)
+{
+    if (!ctrl || !o_Form || is_guest())
+        return nullptr;
+    // RTS-01: always drop cached species_holds, reuse form_last_species when species list is exhausted
+    // (unblocks 4p Tribe Rivals on 4-species planets), and drop cache again after forming (prevents 0x406EFF OOB).
+    form_species_recheck();
+    FormSpecies s;
+    if (g_form_species_fix && form_species_state(ctrl, s) && s.past) {
+        if (g_last_species_fix && s.species > 0)
+            return form_last_species(ctrl, arg, s.species, s.tribes);
+        return nullptr;
+    }
+    g_forms_run++;
+    void* r = o_Form(ctrl, arg);
+    form_species_formed(); // BUG-1392
+    return r;
+}
 void unmapped_tick(const std::vector<void*>& locals, void* pt, double now)
 {
     if (!g_guest_tribes_fix)
@@ -3594,7 +3616,7 @@ static std::unordered_map<void*, uint8_t> g_conq_seen;
 static void away_conquest_tick(double now)
 {
     static double next;
-    if (now < next || !is_guest())
+    if (now < next || !is_guest() || tribe_rivals::active())
         return;
     next = now + 0.5;
     void* pt = player_tribe();
@@ -3678,6 +3700,8 @@ static std::vector<AwayConquest> g_away_pending;
 static uint32_t g_away_goals, g_away_retries;
 void conquer_on_host(uint8_t from, const net::Vec3& p)
 {
+    if (tribe_rivals::active())
+        return; // RTS-08: away conquest belongs to Together mode only
     if (!g_away_goal_fix) {
         conquer_now(from, p, true);
         return;
@@ -3694,6 +3718,10 @@ void conquer_on_host(uint8_t from, const net::Vec3& p)
 // host, every tick in Tribe: the conquests whose mission had its time
 static void away_goal_tick(double now)
 {
+    if (tribe_rivals::active()) {
+        g_away_pending.clear();
+        return;
+    }
     for (size_t i = 0; i < g_away_pending.size();) {
         AwayConquest& a = g_away_pending[i];
         if (now < a.at) {
@@ -4921,13 +4949,17 @@ static void guest_matching_performers(int want_tool, std::vector<uint16_t>& out_
             out_ids.push_back(p.id);
         }
     }
-    if (out_ids.empty() && has_match && any_sel_own) {
-        // Fallback: if selected performer didn't match this instrument, check all of guest's performers
-        for (auto& p : g_gsoc.perfs)
-            if (p.owner == my && (int)p.tool == want_tool && p.ready) {
+    if (out_ids.empty() && any_sel_own) {
+        // Fallback: if selected performer didn't match this instrument, check all of guest's performers (RTS-07)
+        for (auto& p : g_gsoc.perfs) {
+            if (p.owner != my || (int)p.tool != want_tool)
+                continue;
+            has_match = true;
+            if (p.ready) {
                 any_ready = true;
                 out_ids.push_back(p.id);
             }
+        }
     }
 }
 
@@ -5917,6 +5949,7 @@ void tick(double now)
         if (g_ok)
             theme_tick(); // BUG-1496
     }
+    tribe_rivals::tick_any_stage(now); // RTS-05 / BUG-1564: Creature-stage pack snapshot & mode-exit cleanup
     if (!active())
         return;
     g_cmd_world = modes::current_world();

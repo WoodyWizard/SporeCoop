@@ -698,7 +698,7 @@ static void host_send_building_hp(size_t ci, void* city, double now)
 
 static void refund_build(uint8_t from, float paid, const char* why)
 {
-    if (!g_fix_build_refund || !C.sess || from == C.sess->my_id())
+    if (!g_fix_build_refund || !C.sess || from == C.sess->my_id() || civ_rivals::active())
         return;
     void* pc = player_civ();
     float back = civlogic::refund_amount(paid, kRefundMax);
@@ -1356,7 +1356,7 @@ void host_command(uint8_t from, net::Reader& r)
     }
     if (kind == CMD_GIVE) {
         uint8_t what = r.u8(), to = r.u8(), n = r.u8();
-        if (!r.ok() || !net::is_player(*C.sess, to))
+        if (!r.ok() || civ_rivals::active() || !net::is_player(*C.sess, to))
             return reject();
         int given = 0;
         for (int i = 0; i < n && r.ok(); i++) {
@@ -1468,30 +1468,54 @@ void host_command(uint8_t from, net::Reader& r)
         void* city = host_city(ci); // (BUG-1053)
         uint8_t co = city ? owner_of_city(city) : 0xFF;
         float paid = r.ok() && r.left() >= 4 ? r.f32() : 0.f; // BUG-0807 (an older guest: nothing)
-        if (!r.ok())
+        if (!r.ok() || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) || !std::isfinite(paid) ||
+            paid < 0.0f)
             return reject();
         if (!city || (co != from && co != kShared)) {
-            refund_build(from, paid, !city ? "the city is not in the host's game" : "the city belongs to another player now");
-            return reject();
-        }
-        if (planner_holds(city)) {
-            g_held_builds.push_back({from, city, noun, p, paid});
-            g_n.planner_held++;
-            g_n.cmds_done++;
-            return;
-        }
-        g_build_from = from; // the guest already has it
-        void* b = build_in_city(city, noun, p, false); // the guest paid in its planner (shared money)
-        g_build_from = -1;
-        if (!b) {
             if (civ_rivals::active())
-                civ_rivals::host_mark_assign_dirty(); // resync guest's uncharged wealth
+                civ_rivals::host_mark_assign_dirty();
             else
-                refund_build(from, paid, g_build_fail);
+                refund_build(from, paid, !city ? "the city is not in the host's game" : "the city belongs to another player now");
             return reject();
         }
-        if (civ_rivals::active() && paid > 0.0f)
-            civ_rivals::host_charge_player(from, paid);
+        if (civ_rivals::active()) {
+            // RTS-09: never enqueue into g_held_builds (which skips charging), always charge authoritative
+            // cBuilding::GetCost(), and roll back the building if host_charge_player fails.
+            if (planner_holds(city) || !a_DestroyBuilding) {
+                civ_rivals::host_mark_assign_dirty();
+                return reject();
+            }
+            g_build_from = from;
+            void* b = build_in_city(city, noun, p, false);
+            g_build_from = -1;
+            if (!b) {
+                civ_rivals::host_mark_assign_dirty();
+                return reject();
+            }
+            float native_pr = vcall<float>(b, 0x5C / 4);
+            float charge = civ_rivals_logic::authoritative_building_price(native_pr, paid);
+            if (charge > 0.0f && !civ_rivals::host_charge_player(from, charge)) {
+                callguard::Hold applying(g_applying);
+                thiscall<void>(a_DestroyBuilding, city, b);
+                civ_rivals::host_mark_assign_dirty();
+                return reject();
+            }
+            civ_rivals::host_broadcast_assign_now();
+        } else {
+            if (planner_holds(city)) {
+                g_held_builds.push_back({from, city, noun, p, paid});
+                g_n.planner_held++;
+                g_n.cmds_done++;
+                return;
+            }
+            g_build_from = from; // the guest already has it
+            void* b = build_in_city(city, noun, p, false); // the guest paid in its planner (shared money)
+            g_build_from = -1;
+            if (!b) {
+                refund_build(from, paid, g_build_fail);
+                return reject();
+            }
+        }
     } else if (kind == kCmdSpecialty) { // BUG-0982: a guest's answer to the specialty question of its city
         host_specialty_answer(from, r);
         return;

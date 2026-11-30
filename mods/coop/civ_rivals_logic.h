@@ -218,6 +218,20 @@ struct NationMemory {
         return false;
     }
 
+    // RTS-06: True if `city_pos` matches any remembered player's capital position (protects disconnected players'
+    // frozen capitals from capture/conversion/superweapons/sieges).
+    bool is_reserved_capital_pos(const Vec3& city_pos) const
+    {
+        for (const auto& [k, sv] : by_key) {
+            (void)k;
+            if (!sv.pol_id)
+                continue;
+            if (dist3(city_pos, sv.cap_pos) <= kCapitalMatchRadius)
+                return true;
+        }
+        return false;
+    }
+
     void adopt(const std::string& from, const std::string& to)
     {
         if (from.empty() || to.empty() || from == to)
@@ -301,7 +315,9 @@ constexpr uint8_t kCmdSellVehicle = 11;
 constexpr uint8_t kSkDiploGift = 17; // MSG_RIVALS_FACTION subkind: vanilla diplomacy Sporebucks gift
 constexpr uint8_t kSkSpecPick = 18;  // MSG_RIVALS_FACTION subkind: guest starting specialty choice (BUG-1590)
 constexpr uint8_t kSkDiploSpend = 19; // MSG_RIVALS_FACTION subkind: vanilla diplomacy spend (mercenary/tribute/peace/NPC gift, BUG-1612)
+constexpr uint8_t kSkSwAck = 20;      // MSG_RIVALS_FACTION subkind: host -> guest ACK that CMD_SUPER fired (RTS-13)
 constexpr float kDefaultTurretCost = 500.0f;
+constexpr float kMaxBuildingPrice = 100000.0f;
 
 struct PlannerBuildingItem {
     uint32_t noun = 0;
@@ -383,7 +399,8 @@ inline bool read_planner_sync(net::Reader& r, PlannerSyncMsg& out)
         out.removed[i].noun = r.u32();
         out.removed[i].pos = {r.f32(), r.f32(), r.f32()};
         out.removed[i].price = r.f32();
-        if (!r.ok() || !finite_vec3(out.removed[i].pos) || !std::isfinite(out.removed[i].price))
+        if (!r.ok() || !finite_vec3(out.removed[i].pos) || !std::isfinite(out.removed[i].price) ||
+            out.removed[i].price < 0.0f || out.removed[i].price > kMaxBuildingPrice)
             return false;
     }
     uint8_t nm = r.u8();
@@ -432,6 +449,42 @@ inline float clamp_planner_net_spend(float reported_spend, float max_charge, flo
     float hi = (std::isfinite(max_charge) && max_charge > 0.0f) ? max_charge : 0.0f;
     float lo = (std::isfinite(max_refund) && max_refund > 0.0f) ? -max_refund : 0.0f;
     return std::max(lo, std::min(hi, reported_spend));
+}
+
+// RTS-10: Prefer authoritative native cBuilding::GetCost() over client-reported wire price whenever native_price > 0.
+inline float authoritative_building_price(float native_price, float wire_price)
+{
+    if (std::isfinite(native_price) && native_price > 0.0f)
+        return std::min(native_price, kMaxBuildingPrice);
+    if (std::isfinite(wire_price) && wire_price > 0.0f)
+        return std::min(wire_price, kMaxBuildingPrice);
+    return 0.0f;
+}
+
+// RTS-10: Authoritative planner settlement bounds: player must pay at least (applied_add - applied_rem_refund)
+// (even if every removed building refunded 100%) and at most applied_add (if removals refunded 0%).
+inline float authoritative_planner_net_spend(float reported_spend, float applied_add, float applied_rem_refund)
+{
+    float hi = (std::isfinite(applied_add) && applied_add > 0.0f) ? applied_add : 0.0f;
+    float ref = (std::isfinite(applied_rem_refund) && applied_rem_refund > 0.0f) ? applied_rem_refund : 0.0f;
+    float lo = hi - ref;
+    if (!std::isfinite(reported_spend))
+        return lo;
+    return std::max(lo, std::min(hi, reported_spend));
+}
+
+// EXP-03: Normalize a freshly taken-over NPC nation's starting Sporebucks to match the host's budget
+// (clamped to [kStartingWealthFloor, 999999]). Preserve exact saved wealth on reclaim.
+inline float starting_rival_wealth(float npc_wealth, float host_wealth, bool reclaimed)
+{
+    if (reclaimed) {
+        if (!std::isfinite(npc_wealth) || npc_wealth < 0.0f)
+            return 0.0f;
+        return npc_wealth;
+    }
+    if (std::isfinite(host_wealth) && host_wealth >= kStartingWealthFloor)
+        return std::min(host_wealth, 999999.0f);
+    return kStartingWealthFloor;
 }
 
 inline std::string format_rival_takeover_notice(const std::string& player_name, const char* color_name,
@@ -601,6 +654,22 @@ inline bool superweapon_blocked_by_capital(uint8_t attacker_pid, int sw_type, bo
                 *protected_owner = nations[i].player_id;
             return true;
         }
+    }
+    return false;
+}
+
+// RTS-06: Protect disconnected players' reserved capitals in NationMemory against both global and targeted superweapons.
+inline bool superweapon_blocked_by_reserved_capital(uint32_t attacker_pol, int sw_type, bool has_target,
+                                                    const Vec3& target, const NationMemory& saved)
+{
+    for (const auto& [k, sv] : saved.by_key) {
+        (void)k;
+        if (!sv.pol_id || (attacker_pol != 0 && sv.pol_id == attacker_pol))
+            continue;
+        if (is_global_superweapon(sw_type))
+            return true;
+        if (has_target && dist3(target, sv.cap_pos) <= kCapitalSwProtectRadius)
+            return true;
     }
     return false;
 }
@@ -1348,6 +1417,22 @@ inline bool read_diplo_spend(net::Reader& r, DiploSpendMsg& out)
     if (!r.ok() || !std::isfinite(amt) || amt <= 0.0f || amt > kMaxGiftAmount)
         return false;
     out = {amt};
+    return true;
+}
+
+// kSkSwAck (20): u8 sw_type (0..11; RTS-13: host -> guest ACK that CMD_SUPER fired so guest starts cooldown)
+struct SwAckMsg {
+    uint8_t sw_type = 0;
+};
+
+inline void write_sw_ack(net::Writer& w, const SwAckMsg& m) { w.u8(m.sw_type); }
+
+inline bool read_sw_ack(net::Reader& r, SwAckMsg& out)
+{
+    uint8_t t = r.u8();
+    if (!r.ok() || t > 11)
+        return false;
+    out = {t};
     return true;
 }
 

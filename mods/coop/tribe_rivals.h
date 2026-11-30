@@ -11,6 +11,7 @@
 namespace tribe_rivals {
 
 void init(const SkHost* host, SkMod* mod, net::Session* sess);
+void tick_any_stage(double now);
 void tick(double now);
 
 // True when COOP_FIX("rivals.tribe") and rivals.core are enabled, session is connected,

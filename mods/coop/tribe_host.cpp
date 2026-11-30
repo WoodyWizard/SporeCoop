@@ -685,15 +685,15 @@ void host_command(uint8_t from, net::Reader& r)
             g_cmds_rejected++;
         return;
     }
-    if (kind == CMD_CONQUER) { // BUG-0879
-        if (g_away_conquest_fix && from != 0 && game::mode_id() == modes::kTribe)
+    if (kind == CMD_CONQUER) { // BUG-0879, RTS-08
+        if (g_away_conquest_fix && from != 0 && game::mode_id() == modes::kTribe && !tribe_rivals::active())
             conquer_on_host(from, pos);
         else
             g_cmds_rejected++;
         return;
     }
-    if (kind == CMD_GIVE) {
-        if (action >= 0 && action <= 0xFF && net::is_player(*C.sess, (uint8_t)action))
+    if (kind == CMD_GIVE) { // RTS-14: no unit transfers in Tribe Rivals
+        if (!tribe_rivals::active() && action >= 0 && action <= 0xFF && net::is_player(*C.sess, (uint8_t)action))
             give_on_host(from, (uint8_t)action, ids);
         else
             g_cmds_rejected++;

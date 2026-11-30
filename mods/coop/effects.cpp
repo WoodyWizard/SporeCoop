@@ -17,6 +17,7 @@
 #include "net/protocol.h"
 #include "net/validate.h"
 #include "sporekit_game.hpp"
+#include "tribe_rivals.h"
 
 namespace effects {
 
@@ -697,6 +698,11 @@ static void process_world(void* fx, uint32_t id)
     }
     if (g_world_start)
         g_world_start(C.sess->my_id(), id, fx, p);
+    // RTS-02: in Tribe Rivals, guest Add Baby uses CMD_BABY -> tribe_rivals::handle_guest_baby;
+    // do not relay kHutBuyFx (0xDB6F2233) over the network or host spawns a second free baby in its own tribe.
+    constexpr uint32_t kTribeHutBuyFx = 0xDB6F2233u;
+    if (id == kTribeHutBuyFx && tribe_rivals::active())
+        return;
     if (!C.near_local || !C.near_local(p)) {
         g_w_far++;
         if (g_log)
@@ -1079,6 +1085,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         g_own_only_held_rx++;
         return;
     }
+    if (!stop && pool == 5 && id == 0xDB6F2233u && tribe_rivals::active())
+        return; // RTS-02: never play relayed foreign kHutBuyFx in Tribe Rivals
     if (!stop && pool == 5 && g_held_fix && held_id(id) && game::mode_id() == modes::kCell) { // BUG-1266: an older partner's
         g_held_rx++;
         return;
