@@ -45,6 +45,7 @@
 #include "space_ext.h"
 #include "space_map.h"
 #include "space_rivals.h"
+#include "space_rivals_logic.h"
 #include "spacecoop.h"
 #include "sporekit_game.hpp"
 #include "space_kept.h"
@@ -81,6 +82,7 @@ static std::map<uint8_t, int> g_budget;     // player -> its own budget (rivals 
 static bool g_have_state;                   // a K_STATE arrived in this session
 static uint16_t g_split_seen, g_merge_seen; // the last split / merge applied
 static bool g_split_pending, g_merge_pending;
+static uint32_t g_split_epoch; // SP-03: Space world_epoch when g_split_pending was armed
 static int g_split_delta, g_merge_credit;
 static double g_last_report;
 static int g_last_reported = -1;
@@ -443,6 +445,22 @@ static std::string host_apply(uint8_t action, uint8_t origin, uint8_t target, bo
         g_budget.clear();
         budget_clear();
         g_last_reported = -1;
+        if (action == A_RIVALS) {
+            // SP-03: persist each roster guest's split share so guests who load Space after the
+            // split (or rejoin) receive g_split_share via K_SET instead of 0 from the newcomer branch.
+            for (auto& [id, nm] : roster()) {
+                if (id == 0)
+                    continue;
+                g_budget[id] = g_split_share;
+                std::string k = spaceext::kept_key(id);
+                if (!k.empty()) {
+                    budget_put(k, g_split_share);
+                    if (g_adopt_fix)
+                        if (auto& e = g_store.entries()[k]; e.name.empty())
+                            e.name = nm;
+                }
+            }
+        }
         if (!defer_broadcast)
             host_broadcast();
         host_event(action == A_RIVALS ? E_RIVALS : E_ALLIES, origin, 0);
@@ -577,11 +595,19 @@ static void apply_pending_money()
     }
     if (g_split_pending) {
         g_split_pending = false;
-        add_money(g_split_delta);
-        g_splits++;
-        g_win.known = true;
-        g_win.applied = spaceext::world_epoch();
-        spaceext::notice(spaceext::tr("Your own budget: ", "Ваш бюджет: ") + std::to_string(*m));
+        uint32_t ep = spaceext::world_epoch();
+        if (g_split_epoch && ep == g_split_epoch) {
+            g_split_epoch = 0;
+            add_money(g_split_delta);
+            g_splits++;
+            g_win.known = true;
+            g_win.applied = ep;
+            spaceext::notice(spaceext::tr("Your own budget: ", "Ваш бюджет: ") + std::to_string(*m));
+        } else {
+            // SP-03: this Space world was loaded after the split (e.g. host's already-split save);
+            // skip g_split_delta to avoid double-subtracting and let K_ASK/K_SET apply g_split_share.
+            g_split_epoch = 0;
+        }
     }
     if (g_merge_pending) {
         g_merge_pending = false;
@@ -645,8 +671,17 @@ static void on_state(net::Reader& r)
     if (split != g_split_seen) {
         g_split_seen = split;
         if (riv) { // keep what we earned or spent that the host had not counted yet
-            g_split_pending = true;
-            g_split_delta = share - total;
+            uint32_t ep = spaceext::world_epoch();
+            // SP-03: only arm g_split_delta if we already had the host's Space world open;
+            // guests in Galaxy Menu or on their own save will receive g_split_share via K_ASK/K_SET.
+            if (ep != 0 && !own_save()) {
+                g_split_pending = true;
+                g_split_epoch = ep;
+                g_split_delta = share - total;
+            } else {
+                g_split_pending = false;
+                g_split_epoch = 0;
+            }
         }
     }
     if (merge != g_merge_seen) {
@@ -1134,6 +1169,7 @@ static void session_end()
     g_budget.clear();
     g_have_state = false;
     g_split_pending = g_merge_pending = false;
+    g_split_epoch = 0;
     g_win.known = g_was_in_space = false;
     g_win.applied = 0;
     if (keep)
@@ -1185,13 +1221,21 @@ static std::vector<spaceext::Row> rows()
                 spaceext::notice(e);
         };
     };
+    // SP-10: when unified Space Rivals is active, proposals are tracked in rivals:: rather than g_props.
+    std::vector<Prop> rivals_props;
+    const std::vector<Prop>* active_props = &g_props;
+    if (spacerivals::active()) {
+        for (const auto& rp : spacerivals::parse_rivals_proposals(rivals::status_summary()))
+            rivals_props.push_back({rp.from, rp.to, (uint8_t)(rp.peace ? P_PEACE : P_ALLY)});
+        active_props = &rivals_props;
+    }
     for (auto& [id, nm] : roster()) {
         if (id == me())
             continue;
         Relation rel = spaceext::relation(me(), id);
         const Prop* in = nullptr;
         bool out = false;
-        for (auto& p : g_props) {
+        for (auto& p : *active_props) {
             if (p.from == id && p.to == me())
                 in = &p;
             if (p.from == me() && p.to == id)

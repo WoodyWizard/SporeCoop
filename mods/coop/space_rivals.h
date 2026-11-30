@@ -36,4 +36,11 @@ uint16_t guest_civ_cities(uint8_t player_id);
 // (prevents 0x00BBD808 Planet_MarkPlacementMask crash on landing/respawn across host and guest).
 void sanitize_planet_cities(void* planet_record);
 
+// SP-04: true when jumping/flying to partner `pid` (or viewing pre-core finale alerts) is allowed
+// (always true outside Space Rivals; requires Relation::Ally when Space Rivals is active).
+bool can_jump_to_partner(uint8_t pid);
+
+// SP-15: host's campaign home star ID if known by Space Rivals (invariant across guest emigration).
+uint32_t host_home_star();
+
 } // namespace spacerivals

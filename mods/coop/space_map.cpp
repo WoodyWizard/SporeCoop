@@ -1234,10 +1234,33 @@ static void cover_tick(double now)
 // a trip to a star: free to a partner (as the 0.6 jump), the normal galaxy flight cost to one of a
 // partner's colonies (the game's own price for the distance, cheaper to own / allied stars:
 // 0xFFC390), without the drive's range limit (a partner's colony is a friendly port)
-static std::string fly_to(uint32_t star, bool pay)
+static std::string fly_to(uint32_t star, bool pay, uint8_t owner = 0xFF)
 {
     if (!star)
         return "no star";
+    // SP-04: in Space Rivals only allow flying directly to allied partners' colonies.
+    if (owner != 0xFF) {
+        if (!spacerivals::can_jump_to_partner(owner))
+            return spaceext::tr("cannot fly to a rival (allies only in Rivals mode)",
+                                "нельзя лететь к сопернику (в режиме соперников только к союзникам)");
+    } else if (spaceext::rivals() || spacerivals::active()) {
+        uint8_t me = spaceext::my_id();
+        bool rival_star = false;
+        bool allowed_star = false;
+        for (auto& [pid, r] : g_rosters) {
+            for (auto& c : r.colonies) {
+                if (c.star != star)
+                    continue;
+                if (pid == me || spacerivals::can_jump_to_partner(pid))
+                    allowed_star = true;
+                else
+                    rival_star = true;
+            }
+        }
+        if (rival_star && !allowed_star)
+            return spaceext::tr("cannot fly to a rival (allies only in Rivals mode)",
+                                "нельзя лететь к сопернику (в режиме соперников только к союзникам)");
+    }
     int cost = 0;
     void* emp = player_empire();
     if (pay && a_TravelCost && a_ActiveStarRecord && a_PlayerUFOGet && emp) {
@@ -1273,6 +1296,10 @@ COOP_FIX("map.teleport", "BUG-0063", g_teleport_fix, "space: flying to a partner
 // next to its ship (SpaceTeleportTo: instant and free in the galaxy view, docs/re/space.md 7.3)
 static std::string go_to_partner(uint8_t id)
 {
+    // SP-04: enforce Space Rivals ally-only jump/teleport check even when the partner is in galaxy view (w.star == 0).
+    if (!spacerivals::can_jump_to_partner(id))
+        return spaceext::tr("cannot jump to a rival (allies only in Rivals mode)",
+                            "нельзя прыгать к сопернику (в режиме соперников только к союзникам)");
     Where w;
     if (!where_is(id, w))
         return "the partner's place is not known";
@@ -1307,7 +1334,7 @@ static std::string go_to_partner(uint8_t id)
 static void click_task(void* p)
 {
     Tag* t = (Tag*)p;
-    std::string e = t->colony ? fly_to(t->star, true) : go_to_partner(t->id);
+    std::string e = t->colony ? fly_to(t->star, true, t->id) : go_to_partner(t->id);
     if (!e.empty())
         spaceext::notice(spaceext::tr("can't fly there: ", "не долететь: ") + e);
     delete t;
@@ -1422,7 +1449,7 @@ static std::vector<spaceext::Row> rows()
         spaceext::Row a;
         a.text = nm + ": " + place_text(id);
         a.color = col;
-        if (known && (!w.star || w.star != here)) {
+        if (known && (!w.star || w.star != here) && spacerivals::can_jump_to_partner(id)) {
             a.button = spaceext::tr("Fly there", "Лететь туда");
             a.on_click = [id] {
                 std::string e = go_to_partner(id);
@@ -1463,11 +1490,12 @@ static std::vector<spaceext::Row> rows()
                   (c.name.empty() ? spaceext::tr("a planet", "планета") : c.name) + (sn.empty() ? "" : " (" + sn + ")") +
                   ": " + spice_text(c) + ", " + cities;
         cr.color = col;
-        if (c.star != here) {
+        if (c.star != here && spacerivals::can_jump_to_partner(id)) {
             cr.button = spaceext::tr("Fly there", "Лететь туда");
             uint32_t star = c.star;
-            cr.on_click = [star] {
-                std::string e = fly_to(star, true);
+            uint8_t owner = id;
+            cr.on_click = [star, owner] {
+                std::string e = fly_to(star, true, owner);
                 if (!e.empty())
                     spaceext::notice(spaceext::tr("can't fly there: ", "не долететь: ") + e);
             };

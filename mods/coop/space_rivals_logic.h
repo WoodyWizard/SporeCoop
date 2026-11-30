@@ -152,9 +152,9 @@ inline float score_emigration_planet(const CandidatePlanet& c, const HomeRef& re
     score += std::fabs((float)(ct - rt)) * 60.0f;
     score -= (float)ct * 10.0f;
     // Climate similarity (atmosphere, temperature, water).
-    float da = std::isfinite(c.atmo) ? std::fabs(c.atmo - ref.atmo) : 1.0f;
-    float dt = std::isfinite(c.temp) ? std::fabs(c.temp - ref.temp) : 1.0f;
-    float dw = std::isfinite(c.water) ? std::fabs(c.water - ref.water) : 1.0f;
+    float da = (std::isfinite(c.atmo) && std::isfinite(ref.atmo)) ? std::fabs(c.atmo - ref.atmo) : 1.0f;
+    float dt = (std::isfinite(c.temp) && std::isfinite(ref.temp)) ? std::fabs(c.temp - ref.temp) : 1.0f;
+    float dw = (std::isfinite(c.water) && std::isfinite(ref.water)) ? std::fabs(c.water - ref.water) : 1.0f;
     score += (da + dt + 0.5f * dw) * 30.0f;
     // Distance relative to the lobby's BaseDistance setting (Near / Middle / Far).
     float target_d = preferred_emigration_distance(dist_pref);
@@ -694,6 +694,69 @@ inline EmigUnlockPlan emigration_unlock_plan(bool fix, bool active, bool is_host
         p.grant_place_colony = !has_place_colony && !colony_pack_already_granted;
     }
     return p;
+}
+
+// Defer emigrated guest jump while intro cinematics play, cargo restore holds grants,
+// or the Interstellar Drive has not yet been confirmed in inventory (SP-08).
+inline bool should_defer_emig_teleport(bool verify_fix, bool cinematic_playing, bool hold_grants,
+                                       bool has_interstellar_drive)
+{
+    return verify_fix && (cinematic_playing || hold_grants || !has_interstellar_drive);
+}
+
+// Basic validity check for a Space NPC political ID (high bit set, not 0xFFFFFFFF) when the host
+// has not yet visited a guest's emigrated region (SP-05).
+inline bool is_valid_space_npc_pol_id(uint32_t pol)
+{
+    return (pol & 0x80000000u) != 0 && pol != 0xFFFFFFFFu;
+}
+
+// Unified Space Rivals jump/fly/ally permission check (SP-04, SP-12).
+// space_rel_val matches spaceext::Relation (0=Ally, 1=Neutral, 2=War).
+inline bool can_jump_to_partner_rel(bool space_rivals_on, bool unified_rivals_on, ::rivals::Relation unified_rel,
+                                    uint8_t space_rel_val)
+{
+    if (!space_rivals_on && !unified_rivals_on)
+        return true;
+    if (unified_rivals_on)
+        return unified_rel == ::rivals::Relation::Ally;
+    return space_rel_val == 0;
+}
+
+// Parse pending proposals from rivals::status_summary() ("props=[from->to:ally,from->to:peace]")
+// so space_rivalry::rows() reflects unified Space Rivals proposals in F9 (SP-10).
+struct RivalsProp {
+    uint8_t from = 0;
+    uint8_t to = 0;
+    bool peace = false;
+};
+
+inline std::vector<RivalsProp> parse_rivals_proposals(const std::string& summary)
+{
+    std::vector<RivalsProp> out;
+    size_t p = summary.find("props=[");
+    if (p == std::string::npos)
+        return out;
+    p += 7;
+    size_t end = summary.find(']', p);
+    if (end == std::string::npos)
+        return out;
+    while (p < end) {
+        size_t comma = summary.find(',', p);
+        size_t stop = (comma == std::string::npos || comma > end) ? end : comma;
+        std::string tok = summary.substr(p, stop - p);
+        unsigned a = 0, b = 0;
+        char kind[16] = {};
+        if (sscanf(tok.c_str(), "%u->%u:%15s", &a, &b, kind) == 3 &&
+            a < (unsigned)::rivals::kMaxPlayers && b < (unsigned)::rivals::kMaxPlayers && a != b) {
+            if (std::string(kind) == "ally")
+                out.push_back({(uint8_t)a, (uint8_t)b, false});
+            else if (std::string(kind) == "peace")
+                out.push_back({(uint8_t)a, (uint8_t)b, true});
+        }
+        p = (stop < end) ? (stop + 1) : end;
+    }
+    return out;
 }
 
 // ---------------- Space NPC Empire Influence Helpers ----------------

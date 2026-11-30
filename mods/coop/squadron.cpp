@@ -1155,6 +1155,7 @@ static void guest_state(net::Reader& r, bool guest_led_body = false)
     }
     // our own NPC ships in the host's place: the host's are the real ones
     void* me = player_ufo();
+    uint32_t mine = (spaceext::rivals() && a_PlayerEmpireID) ? skg::cdecl_call<uint32_t>(a_PlayerEmpireID) : 0xFFFFFFFFu;
     for (void* u : all_ufos()) {
         if (u == me || F<int>(u, kType) == 0 || g_mirror_of.count(u))
             continue;
@@ -1171,6 +1172,8 @@ static void guest_state(net::Reader& r, bool guest_led_body = false)
             g_posse_kept++;
             continue;
         }
+        if (mine != 0xFFFFFFFFu && F<uint32_t>(u, kPol) == mine)
+            continue; // SP-07: in Space Rivals never destroy the guest's own empire defender/patrol ships
         destroy_mirror(u, false);
         g_local_removed++;
     }
@@ -1420,6 +1423,12 @@ static void apply_damage(uint8_t leader, float dmg, int t, float dir[3], uint16_
     void* me = player_ufo();
     if (!me)
         return;
+    // SP-13: sanitize wire damage and direction vector before calling into TakeDamage.
+    dmg = net::sane_damage(dmg, 100000.f);
+    if (dmg <= 0.f)
+        return;
+    if (!net::finite3(dir))
+        dir[0] = dir[1] = dir[2] = 0;
     auto it = g_mirrors.find(att);
     void* a = hit_attacker(it != g_mirrors.end() ? it->second.u : nullptr);
     g_hold_mirror = 0xFFFF;

@@ -257,10 +257,13 @@ void add_money(int n)
 
 void* inventory()
 {
-    if (spaceext::away())
-        return nullptr; // the `away` test hook (space_ext.h): outside Space there is no inventory, as in spacecoop.cpp
-    void* sg = a_SpaceGame ? *(void**)a_SpaceGame : nullptr;
-    return sg ? F<void*>(sg, 0x40) : nullptr;
+    if (!spaceext::in_space() || spaceext::away())
+        return nullptr; // outside Space (or away test hook) there is no live inventory (SP-11)
+    void* sg = (a_SpaceGame && skg::readable((void*)a_SpaceGame, 4)) ? *(void**)a_SpaceGame : nullptr;
+    if (!skg::readable(sg, 0x44))
+        return nullptr;
+    void* inv = F<void*>(sg, 0x40);
+    return skg::readable(inv, 0x10) ? inv : nullptr;
 }
 
 // a tool key {FNV-1 of the tool file name, type, group}: type and group copied from a tool in the

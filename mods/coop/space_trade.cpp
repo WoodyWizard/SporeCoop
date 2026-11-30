@@ -35,6 +35,7 @@
 #include "net/validate.h"
 #include "space_ext.h"
 #include "space_map.h"
+#include "space_rivals.h"
 #include "sporekit_game.hpp"
 #include "space_kept.h"
 #include "wire/space_trade.h"
@@ -207,10 +208,13 @@ static int64_t g_earned, g_paid;
 // ---------------- the game ----------------
 static void* inventory()
 {
-    if (g_away)
+    if (g_away || spaceext::away() || !spaceext::in_space())
         return nullptr;
-    void* sg = a_SpaceGame ? *(void**)a_SpaceGame : nullptr;
-    return sg ? F<void*>(sg, 0x40) : nullptr;
+    void* sg = (a_SpaceGame && skg::readable((void*)a_SpaceGame, 4)) ? *(void**)a_SpaceGame : nullptr;
+    if (!skg::readable(sg, 0x44))
+        return nullptr;
+    void* inv = F<void*>(sg, 0x40);
+    return skg::readable(inv, 0x10) ? inv : nullptr;
 }
 
 static void* empire() { return a_PlayerEmpire ? cdecl_call<void*>(a_PlayerEmpire) : nullptr; }
@@ -973,6 +977,17 @@ static void handle(uint8_t kind, uint8_t origin, net::Reader& r)
         tw::Sell m;
         if (!m.read(r))
             return;
+        if (spaceext::rivals()) {
+            // SP-17: in Space Rivals players have separate budgets (K_OFFER is used instead of K_SELL).
+            tw::SellAck a;
+            a.to = origin;
+            a.id = m.id;
+            a.got = 0;
+            net::Writer w;
+            a.write(w);
+            spaceext::send(K_SELL_ACK, w);
+            break;
+        }
         int n = m.n, price = m.price;
         const std::string& nm = m.name;
         int got = spaceext::in_space() && add_spice(m.key, n) ? n : 0;
@@ -1210,13 +1225,21 @@ static void* make_cargo(uint8_t type, const Key& k, int n)
             vcall<void>(tpl, 0x24 / 4, &out); // Clone
     } else if (type == 5 && a_ArtifactCargo)
         cdecl_call<void>(a_ArtifactCargo, &out, k.v[0], k.v[1], k.v[2]);
-    if (out && (F<int>(out, 0x14) != type || IsBadReadPtr(out, 0x7C))) {
-        H->log(M, SK_WARN, "trade: own hold: the factory made type %d for a type %d cargo", F<int>(out, 0x14), type);
-        vcall<void>(out, 0x08 / 4);
+    if (!out)
+        return nullptr;
+    // SP-11: validate pointer readability BEFORE dereferencing type or calling Release.
+    if (!skg::readable(out, 0x7C)) {
+        H->log(M, SK_WARN, "trade: own hold: factory returned unreadable pointer %p for type %d cargo", out, type);
         return nullptr;
     }
-    if (out)
-        F<int>(out, 0x10) = n;
+    if (F<int>(out, 0x14) != type) {
+        H->log(M, SK_WARN, "trade: own hold: the factory made type %d for a type %d cargo", F<int>(out, 0x14), type);
+        void* vt = F<void*>(out, 0);
+        if (skg::readable(vt, 0x0C))
+            vcall<void>(out, 0x08 / 4);
+        return nullptr;
+    }
+    F<int>(out, 0x10) = n;
     return out;
 }
 
@@ -1390,16 +1413,38 @@ static std::wstring rec_dir()
     return d;
 }
 
-// the host world this guest plays now: the host's name and the planet file (the same on every machine: the share
-// keeps the file name, slotfs.cpp's marker); "" when unknown
+static uint32_t campaign_home_star()
+{
+    if (const spacemap::Roster* r = spacemap::roster_of(0); r && r->home_star && r->home_star != 0xFFFFFFFFu)
+        return r->home_star;
+    if (uint32_t hs = spacerivals::host_home_star())
+        return hs;
+    if (!spacerivals::active()) {
+        void* e = empire();
+        if (skg::readable(e, 0xB4)) {
+            uint32_t hs = F<uint32_t>(e, 0xB0);
+            if (hs && hs != 0xFFFFFFFFu)
+                return hs;
+        }
+    }
+    return 0;
+}
+
+// the host world this guest plays now: the host's name, planet file, and campaign home star ID
+// (prevents a new campaign in the same slot from loading an old endgame hold, SP-15); "" when unknown
 static std::string rec_key_now()
 {
     std::string host = spaceext::name_of(0), planet = modes::current_world_name();
     if (host.empty() || host == "?" || planet.size() < 5 || planet.compare(planet.size() - 4, 4, ".spo") != 0)
         return "";
+    uint32_t hs = campaign_home_star();
+    if (!hs)
+        return "";
     for (auto& c : planet)
         c = (char)tolower((unsigned char)c);
-    return host + "|" + planet;
+    char tail[24];
+    snprintf(tail, sizeof tail, "|%08X", hs);
+    return host + "|" + planet + tail;
 }
 
 static std::wstring rec_file(const std::string& key)
@@ -1784,9 +1829,8 @@ static void pay_owed_sales()
     }
 }
 
-static void tick(double now)
+static void tick_pending(double now)
 {
-    inv_tick(now);
     if (g_refund_fix)
         pay_owed(); // also after the session ended
     pay_owed_sales(); // BUG-0832
@@ -1815,6 +1859,14 @@ static void tick(double now)
         g_out.erase(g_out.begin() + i);
         refund(o, o.n, spaceext::name_of(o.to) + spaceext::tr(" left", " вышел(а)"));
     }
+}
+
+static void tick(double now)
+{
+    inv_tick(now);
+    tick_pending(now);
+    if (!spaceext::connected())
+        return;
     for (size_t i = 0; i < g_offers.size();) {
         if (!partner_here(g_offers[i].from)) {
             g_offers.erase(g_offers.begin() + i);
@@ -1823,6 +1875,21 @@ static void tick(double now)
         // unanswered for too long, or the host ended rivals mode (one budget again: nothing to pay)
         if (now - g_offers[i].t > g_offer_life || !spaceext::rivals()) {
             answer_offer(g_offers[i].id, false); // erases it
+            continue;
+        }
+        i++;
+    }
+}
+
+// SP-09: when space.trade is toggled off in F3, keep draining owed refunds, owed sale payments,
+// waiting gift deliveries, and outgoing trade timeouts (mirrors space_contracts.cpp BUG-1037).
+static void tick_off(double now)
+{
+    tick_pending(now);
+    for (size_t i = 0; i < g_offers.size();) {
+        if (!spaceext::connected() || !partner_here(g_offers[i].from) || now - g_offers[i].t > g_offer_life ||
+            !spaceext::rivals()) {
+            g_offers.erase(g_offers.begin() + i);
             continue;
         }
         i++;
@@ -2216,6 +2283,7 @@ static bool reg = spaceext::add({.name = "trade",
                                  .kind_hi = 79,
                                  .init = init,
                                  .tick = tick,
+                                 .tick_off = tick_off,
                                  .on_message = on_message,
                                  .on_session_end = on_session_end,
                                  .rows = rows,

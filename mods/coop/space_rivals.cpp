@@ -29,6 +29,7 @@
 #include "space_rivals_logic.h"
 #include "spacecoop.h"
 #include "sporekit_game.hpp"
+#include "stage_epoch.h"
 #include "store.h"
 #include "wire/rivals_faction.h"
 #include "world.h"
@@ -119,6 +120,8 @@ static bool g_my_emig_pending = false;
 static GuestEmigMachine g_emig_sm;                       // guest: CreateHome -> RelinquishHost -> TeleportHome
 static uint32_t g_relinquished_host_home_planet = 0;
 static uint32_t g_relinquished_host_home_star = 0;
+static std::string g_active_space_world;                 // SP-17: lowercased current Space save filename
+static uint32_t g_active_world_host_planet = 0;          // SP-17: host home planet ID of current campaign
 static std::string g_last_emig_notice;
 
 // R7 Protection state
@@ -198,6 +201,30 @@ bool is_relinquished_host_home(uint32_t planet_id)
 {
     return active() && !spaceext::is_host() && g_relinquished_host_home_planet != 0 &&
            planet_id == g_relinquished_host_home_planet;
+}
+
+bool can_jump_to_partner(uint8_t pid)
+{
+    uint8_t me = spaceext::my_id();
+    if (pid == me)
+        return true;
+    bool u_riv = active();
+    bool s_riv = spaceext::rivals();
+    rivals::Relation u_rel = u_riv ? rivals::relation(me, pid) : rivals::Relation::Ally;
+    uint8_t s_rel = (uint8_t)spaceext::relation(me, pid);
+    return can_jump_to_partner_rel(s_riv, u_riv, u_rel, s_rel);
+}
+
+uint32_t host_home_star()
+{
+    auto it = g_homes.homes.find(0);
+    if (it != g_homes.homes.end() && it->second.star_id)
+        return it->second.star_id;
+    if (g_relinquished_host_home_star)
+        return g_relinquished_host_home_star;
+    if (g_my_emig.orig_home_star)
+        return g_my_emig.orig_home_star;
+    return 0;
 }
 
 void set_guest_civ_cities(uint8_t player_id, uint16_t cities)
@@ -974,7 +1001,8 @@ static void sanitize_city_pose(void* c, size_t idx)
 
 static void sanitize_planet_city_poses(void* rec)
 {
-    if (!g_city_orient_fix || !readable(rec, 0x188) || active_planet_id() == F<uint32_t>(rec, 0x184))
+    if (!g_city_orient_fix || !readable(rec, 0x188) ||
+        (context() == 0 && active_planet_id() == F<uint32_t>(rec, 0x184)))
         return;
     for (void* civ : ptr_vec((uint8_t*)rec + 0x15C, 32)) {
         if (!readable(civ, 0x48))
@@ -992,7 +1020,7 @@ void sanitize_planet_cities(void* planet_record)
 
 static void ensure_city_count(void* rec, uint32_t pol, uint16_t want)
 {
-    if (!readable(rec, 0x188) || active_planet_id() == F<uint32_t>(rec, 0x184))
+    if (!readable(rec, 0x188) || (context() == 0 && active_planet_id() == F<uint32_t>(rec, 0x184)))
         return; // never mutate cCivData while live cCity objects point to its cCityData entries
     void* civ = my_civ_on(rec, pol);
     if (!civ)
@@ -1352,41 +1380,72 @@ static bool relinquish_host_home_now()
     void* orig_rec = planet_record(g_my_emig.orig_home_planet);
     if (!emp || !orig_star || !orig_rec)
         return false;
-    if (context() == 0 && active_planet_id() == g_my_emig.orig_home_planet)
-        return false; // deferred until liftoff off host's planet surface
+    auto owned_stars = ptr_vec((uint8_t*)emp + 0x88, 1024);
+    uint32_t act_pl = (context() == 0) ? active_planet_id() : 0;
+    uint32_t act_st = act_pl ? (act_pl & 0xFFFFFFu) : 0;
+    if (act_pl && act_st != g_my_emig.new_home_star) {
+        if (act_pl == g_my_emig.orig_home_planet)
+            return false; // deferred until liftoff off host's planet surface
+        for (void* st : owned_stars)
+            if (readable(st, 0x74) && F<uint32_t>(st, 0x70) == act_st)
+                return false; // deferred until liftoff off host's colony surface
+    }
     callguard::Hold emig_guard(g_emigrating_guard);
-    erase_from_vec((uint8_t*)emp + 0x88, orig_star);
-    remove_colony_from_spd(orig_rec);
-    F<uint32_t>(orig_star, 0x54) = 0xFFFFFFFFu;
-    F<uint32_t>(orig_star, 0x5C) &= ~0x7u;
-    if (g_relinquish_clean_fix) {
-        // BUG-1567: lower tech 5 -> 1 on orig_star and its tech-5 planets directly (without calling
-        // cPlanetRecord_SetTechLevel(1), which would destroy cCivData needed by space_allies::add_planet's
-        // keep_host_home path when space.allies is enabled), clear loaded cPlanet pol, and rebuild near-stars.
-        for (void* pr : planets_of(orig_star)) {
+    // SP-06: relinquish all inherited host stars/colonies in emp+0x88 except g_my_emig.new_home_star
+    // (not just orig_home_star) so late-joining/reconnecting guests never keep free copies of host colonies.
+    std::vector<void*> to_relinquish;
+    bool have_orig = false;
+    for (void* st : owned_stars) {
+        if (!readable(st, 0x74))
+            continue;
+        if (F<uint32_t>(st, 0x70) == g_my_emig.new_home_star)
+            continue;
+        if (st == orig_star)
+            have_orig = true;
+        to_relinquish.push_back(st);
+    }
+    if (!have_orig)
+        to_relinquish.push_back(orig_star);
+
+    uint32_t extra_relinquished = 0;
+    for (void* st : to_relinquish) {
+        if (!readable(st, 0x74))
+            continue;
+        erase_from_vec((uint8_t*)emp + 0x88, st);
+        F<uint32_t>(st, 0x54) = 0xFFFFFFFFu;
+        F<uint32_t>(st, 0x5C) &= ~0x7u;
+        for (void* pr : planets_of(st)) {
             if (!readable(pr, 0x198))
                 continue;
-            if (F<uint32_t>(pr, 0x194) == 5u) {
-                if (pr != orig_rec)
-                    remove_colony_from_spd(pr);
+            bool is_tech5 = F<uint32_t>(pr, 0x194) == 5u;
+            if (pr == orig_rec || is_tech5)
+                remove_colony_from_spd(pr);
+            if (g_relinquish_clean_fix && is_tech5) {
+                // BUG-1567: lower tech 5 -> 1 directly without calling cPlanetRecord_SetTechLevel(1),
+                // preserving cCivData needed by space_allies' keep_host_home path, and clear loaded cPlanet pol.
                 F<uint32_t>(pr, 0x194) = kRelinquishedTechLevel;
                 clear_loaded_planet_pol(pr);
             }
+            if (pr == orig_rec || is_tech5)
+                sanitize_planet_city_poses(pr);
         }
-        if (F<uint32_t>(orig_star, 0x4C) == 5u)
-            F<uint32_t>(orig_star, 0x4C) = kRelinquishedTechLevel;
-        rebuild_near_stars();
+        if (g_relinquish_clean_fix && F<uint32_t>(st, 0x4C) == 5u)
+            F<uint32_t>(st, 0x4C) = kRelinquishedTechLevel;
+        if (st != orig_star)
+            extra_relinquished++;
     }
-    sanitize_planet_city_poses(orig_rec);
+    if (g_relinquish_clean_fix)
+        rebuild_near_stars();
     g_relinquished_host_home_star = g_my_emig.orig_home_star;
     g_relinquished_host_home_planet = g_my_emig.orig_home_planet;
     g_homes.set(0, g_my_emig.orig_home_star, g_my_emig.orig_home_planet);
     g_emig_sm.host_relinquished = true;
     if (H && M)
         H->log(M, SK_INFO,
-               "space_rivals: guest relinquished host home star %u planet %08X for rival mirror (clean=%d star_tech=%u planet_tech=%u)",
-               g_my_emig.orig_home_star, g_my_emig.orig_home_planet, (int)g_relinquish_clean_fix,
-               F<uint32_t>(orig_star, 0x4C), F<uint32_t>(orig_rec, 0x194));
+               "space_rivals: guest relinquished host home star %u planet %08X (+%u extra stars) for rival mirror (clean=%d star_tech=%u planet_tech=%u)",
+               g_my_emig.orig_home_star, g_my_emig.orig_home_planet, extra_relinquished, (int)g_relinquish_clean_fix,
+               readable(orig_star, 0x50) ? F<uint32_t>(orig_star, 0x4C) : 0u,
+               readable(orig_rec, 0x198) ? F<uint32_t>(orig_rec, 0x194) : 0u);
     return true;
 }
 
@@ -1398,6 +1457,13 @@ COOP_FIX("rivals.space_emig_teleport_verify", "BUG-1618", g_emig_teleport_verify
 static double g_emig_teleport_retry_at = 0.0;
 static unsigned g_emig_teleport_retries = 0;
 
+static bool sr_has_interstellar_drive()
+{
+    void* sg = a_SpaceGame ? cdecl_call<void*>(a_SpaceGame) : nullptr;
+    void* inv = readable(sg, 0x44) ? F<void*>(sg, 0x40) : nullptr;
+    return readable(inv, 0x10) && sr_has_tool_matching(inv, spacelogic::is_interstellar_tool);
+}
+
 static void teleport_to_new_home_now()
 {
     if (!g_my_emig.valid() || !g_emig_sm.home_created || !g_emig_sm.host_relinquished || g_emig_sm.teleported)
@@ -1407,7 +1473,9 @@ static void teleport_to_new_home_now()
     if (act_sid == g_my_emig.orig_home_star) {
         if (ctx == 0)
             return; // still landed; retry after liftoff
-        if (g_emig_teleport_verify_fix && world::cinematic_playing()) {
+        // SP-08: defer jump while cinematics play, cargo restore holds grants, or Interstellar Drive is not yet present.
+        if (should_defer_emig_teleport(g_emig_teleport_verify_fix, world::cinematic_playing(),
+                                       spaceext::hold_grants(), sr_has_interstellar_drive())) {
             g_emig_teleport_retry_at = now_s() + 0.5;
             return;
         }
@@ -1556,11 +1624,34 @@ static bool on_npc_influence(rivals::Stage stage, rivals::InfluenceAction action
 {
     if (!g_space_rivals_fix || stage != rivals::Stage::Space)
         return false;
-    if (!is_npc_empire_pol(npc_id))
-        return false;
-    std::string ename = str16((uint8_t*)empire_of(npc_id) + 0x3C);
-    if (ename.empty())
-        ename = "NPC";
+    bool host_local = (action == rivals::InfluenceAction::TurnAgainst && rival_id == 0) ||
+                      (action == rivals::InfluenceAction::SmoothOver && actor == 0) ||
+                      (action == rivals::InfluenceAction::Protect && actor == 0);
+    std::string ename;
+    if (host_local) {
+        if (!is_npc_empire_pol(npc_id))
+            return false;
+        void* emp = empire_of(npc_id);
+        if (emp && readable((uint8_t*)emp + 0x3C, 12))
+            ename = str16((uint8_t*)emp + 0x3C);
+        if (ename.empty())
+            ename = "NPC";
+    } else {
+        // SP-05: guest actions may target NPC empires in the guest's emigrated region that the host
+        // has not visited (or while the host is in an editor); validate the ID shape here and let
+        // the target guest verify is_npc_empire_pol() locally on apply.
+        if (!is_valid_space_npc_pol_id(npc_id))
+            return false;
+        if (spaceext::in_space()) {
+            if (npc_id == my_pol())
+                return false;
+            if (is_npc_empire_pol(npc_id)) {
+                void* emp = empire_of(npc_id);
+                if (emp && readable((uint8_t*)emp + 0x3C, 12))
+                    ename = str16((uint8_t*)emp + 0x3C);
+            }
+        }
+    }
 
     if (action == rivals::InfluenceAction::Protect)
         return true; // tracked & enforced by rivals.cpp
@@ -1601,12 +1692,16 @@ static bool on_npc_influence(rivals::Stage stage, rivals::InfluenceAction action
 
 static bool on_buy_influence_space(uint8_t actor, int32_t price, int32_t /*gain*/)
 {
-    if (!g_space_rivals_fix || !active())
+    // SP-05: guests may buy influence even while the host is in an editor (!spaceext::in_space());
+    // require host in_space() only when the host itself (actor == 0) is buying.
+    if (!g_space_rivals_fix || !stage_rivals_wanted())
         return false;
     int32_t cost = influence_buy_space_cost(price);
     if (cost <= 0)
         return true;
     if (actor == 0) {
+        if (!spaceext::in_space())
+            return false;
         void* emp = player_empire();
         if (!readable(emp, 0xD4) || !a_AddMoney)
             return false;
@@ -1780,6 +1875,14 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
             return;
 
         if (kind == EMIG_ASSIGN && from == 0 && !spaceext::is_host()) {
+            // SP-17: if host sent an emigration for a different campaign homeworld, drop stale home/relinquish state.
+            if (rec.orig_home_planet && g_relinquished_host_home_planet &&
+                rec.orig_home_planet != g_relinquished_host_home_planet) {
+                g_homes.clear();
+                g_relinquished_host_home_planet = 0;
+                g_relinquished_host_home_star = 0;
+                g_emig_sm.reset();
+            }
             if (rec.orig_home_star && rec.orig_home_planet)
                 g_homes.set(0, rec.orig_home_star, rec.orig_home_planet);
             if (rec.valid())
@@ -1813,20 +1916,32 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
             return;
         if ((op == NPCREL_TURN_AGAINST || op == NPCREL_SMOOTH_OVER) && from == 0 && !spaceext::is_host()) {
             bool hostile = (op == NPCREL_TURN_AGAINST);
-            std::string ename = txt.empty() ? "NPC" : txt;
-            std::string notice = hostile ? (spaceext::name_of(actor) + spaceext::tr(" turned ", " настроил(а) ") +
-                                            ename + spaceext::tr(" against you!", " против вас!"))
-                                         : (spaceext::tr("Smoothed over relations with ", "Отношения улучшены: ") + ename);
             struct ShiftTask {
                 uint32_t pol;
+                uint8_t actor;
                 bool hostile;
-                std::string notice;
+                std::string ename;
             };
-            auto* t = new ShiftTask{npc_pol, hostile, std::move(notice)};
+            auto* t = new ShiftTask{npc_pol, actor, hostile, txt};
             H->run_outside_frame(
                 [](void* u) {
                     auto* st = (ShiftTask*)u;
-                    apply_local_npc_shift(st->pol, st->hostile, st->notice);
+                    std::string ename = st->ename;
+                    void* emp = empire_of(st->pol);
+                    if (emp && readable((uint8_t*)emp + 0x3C, 12)) {
+                        std::string loc = str16((uint8_t*)emp + 0x3C);
+                        if (!loc.empty())
+                            ename = std::move(loc);
+                    }
+                    if (ename.empty())
+                        ename = "NPC";
+                    std::string notice = st->hostile
+                                             ? (spaceext::name_of(st->actor) +
+                                                spaceext::tr(" turned ", " настроил(а) ") + ename +
+                                                spaceext::tr(" against you!", " против вас!"))
+                                             : (spaceext::tr("Smoothed over relations with ", "Отношения улучшены: ") +
+                                                ename);
+                    apply_local_npc_shift(st->pol, st->hostile, notice);
                     delete st;
                 },
                 t);
@@ -2055,6 +2170,26 @@ static void host_deliver_civ_draft_payouts()
     }
 }
 
+static std::string current_world_key_lower()
+{
+    std::string w = modes::current_world_name();
+    for (auto& c : w)
+        c = (char)std::tolower((unsigned char)c);
+    return w;
+}
+
+static void clear_campaign_home_state()
+{
+    g_homes.clear();
+    g_relinquished_host_home_planet = 0;
+    g_relinquished_host_home_star = 0;
+    g_emig_by_id.clear();
+    g_my_emig = EmigrationRecord{};
+    g_my_emig_pending = false;
+    g_emig_sm.reset();
+    g_active_world_host_planet = 0;
+}
+
 // ---- Tick & Session Lifecycle ----
 static void tick(double now)
 {
@@ -2064,6 +2199,28 @@ static void tick(double now)
         disk_load_if_opened();
     if (!active())
         return;
+
+    // SP-17: on the host, detect genuine save/campaign changes in the same session and clear stale
+    // homeworld/relinquish state. Guests never use save filename for this because Spore renames an
+    // emigrated guest's local save to '<new_home>.spo' when quitting to reload the host's '<orig_home>.spo'.
+    if (spaceext::is_host()) {
+        std::string wk = current_world_key_lower();
+        if (!wk.empty()) {
+            if (!g_active_space_world.empty() && wk != g_active_space_world)
+                clear_campaign_home_state();
+            g_active_space_world = wk;
+        }
+        void* emp = player_empire();
+        uint32_t hp = readable(emp, 0xB8) ? F<uint32_t>(emp, 0xB4) : 0;
+        if (hp && hp != 0xFFFFFFFFu) {
+            if (g_active_world_host_planet && hp != g_active_world_host_planet) {
+                clear_campaign_home_state();
+                g_finale.reset();
+                g_finale_summary.clear();
+            }
+            g_active_world_host_planet = hp;
+        }
+    }
 
     refresh_homes_from_rosters();
 
@@ -2154,7 +2311,7 @@ static void tick(double now)
     update_race_progress(now);
 }
 
-static void reset_world_state()
+static void reset_world_state(const lifecycle::Ctx* ctx = nullptr)
 {
     g_home_cleanup_epoch = 0;
     g_home_cleanup_start = 0.0;
@@ -2166,10 +2323,24 @@ static void reset_world_state()
     g_emig_unlock_pending = false;
     g_emig_teleport_retry_at = 0.0;
     g_emig_teleport_retries = 0;
+
+    // SP-17: clear g_homes and g_relinquished_* on a genuine stage change (both roles) or save switch
+    // (host only; an emigrated guest's local save filename legitimately flips between host and new home).
+    if (ctx) {
+        bool switched_to_other_stage =
+            ctx->to_stage >= 0 && ctx->to_stage != stage_epoch::index_of(modes::kSpace);
+        std::string wk = spaceext::is_host() ? current_world_key_lower() : std::string{};
+        bool switched_save =
+            spaceext::is_host() && !wk.empty() && !g_active_space_world.empty() && wk != g_active_space_world;
+        if (switched_to_other_stage || switched_save) {
+            clear_campaign_home_state();
+            g_active_space_world = switched_to_other_stage ? "" : wk;
+        }
+    }
 }
 
-LIFECYCLE_HOOK("space_rivals.world", lifecycle::kWorldChange, -35, [](const lifecycle::Ctx&) { reset_world_state(); },
-               false);
+LIFECYCLE_HOOK("space_rivals.world", lifecycle::kWorldChange, -35,
+               [](const lifecycle::Ctx& c) { reset_world_state(&c); }, false);
 
 // lifecycle-exempt: a Space feature (space_ext.h), run by spaceext::session_end_all from the spacecoop.session hook
 static void on_session_end()
@@ -2181,6 +2352,8 @@ static void on_session_end()
     g_emig_sm.reset();
     g_relinquished_host_home_planet = 0;
     g_relinquished_host_home_star = 0;
+    g_active_space_world.clear();
+    g_active_world_host_planet = 0;
     g_last_emig_notice.clear();
     g_homes.clear();
     g_inf_earn_cd.clear();

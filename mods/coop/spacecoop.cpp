@@ -176,8 +176,9 @@ static uint32_t star_of(uint32_t place)
     return 0;
 }
 
-// the partners in our place; `friends`: not those at war with us (rivals mode, space_rivalry.cpp):
-// an enemy does not rescue our ship, terraform with us or earn us a "together" bonus
+// the partners in our place; `friends`: in Space Rivals only allied partners (Relation::Ally, SP-12),
+// outside Rivals all partners (an enemy or neutral rival does not rescue our ship, terraform with us,
+// or earn us a "together" bonus)
 static std::vector<Partner> partners_here(bool friends = true)
 {
     std::vector<Partner> r;
@@ -185,8 +186,7 @@ static std::vector<Partner> partners_here(bool friends = true)
     if (!mine || !C.partners)
         return r;
     for (auto& p : C.partners())
-        if (p.place == mine &&
-            (!friends || spaceext::relation(C.sess->my_id(), p.id) != spaceext::Relation::War))
+        if (p.place == mine && (!friends || spacerivals::can_jump_to_partner(p.id)))
             r.push_back(p);
     return r;
 }
@@ -747,10 +747,13 @@ static void add_money(int n)
 
 static void* inventory()
 {
-    if (spaceext::away()) // tests: as in the galaxy menu (no cargo hold)
+    if (!in_space() || spaceext::away()) // tests: as in the galaxy menu (no cargo hold, SP-11)
         return nullptr;
-    void* sg = a_SpaceGame ? *(void**)a_SpaceGame : nullptr;
-    return sg ? F<void*>(sg, 0x40) : nullptr;
+    void* sg = (a_SpaceGame && skg::readable((void*)a_SpaceGame, 4)) ? *(void**)a_SpaceGame : nullptr;
+    if (!skg::readable(sg, 0x44))
+        return nullptr;
+    void* inv = F<void*>(sg, 0x40);
+    return skg::readable(inv, 0x10) ? inv : nullptr;
 }
 
 static std::function<void(void*, uint32_t, int)> g_raid_listener;
@@ -1041,6 +1044,31 @@ static void send_star_gen(const spacelogic::StarGenParams& sg)
     g_star_gen_tx++;
 }
 
+static void send_star_gen_to(uint8_t peer, const spacelogic::StarGenParams& sg)
+{
+    if (!connected() || !g_star_gen_sync_fix || C.sess->role() != net::Role::Host || peer == 0)
+        return;
+    net::Writer body;
+    wire::space_planets::StarGen msg{sg.star, sg.flags, {sg.tpl[0], sg.tpl[1], sg.tpl[2]}};
+    msg.write(body);
+    net::Writer w;
+    w.u8(kKindStarGen);
+    w.u8(C.sess->my_id());
+    w.raw(body.data.data(), body.data.size());
+    C.sess->send_reliable_to(peer, net::MSG_SPACE, w);
+    g_star_gen_tx++;
+}
+
+static void replay_star_gen_to(uint8_t peer)
+{
+    if (!connected() || !g_star_gen_sync_fix || C.sess->role() != net::Role::Host || peer == 0)
+        return;
+    uint32_t ep = spaceext::world_epoch();
+    g_star_gen.sync_epoch(ep);
+    for (const auto& [sid, sg] : g_star_gen.entries)
+        send_star_gen_to(peer, sg);
+}
+
 void on_star_gen(uint8_t origin, uint32_t star, uint8_t flags, const uint32_t tpl[3])
 {
     if (!g_star_gen_sync_fix || !star)
@@ -1206,10 +1234,14 @@ static void SK_THISCALL h_RequirePlanets(void* sm, void* star, void* p3)
     if (p3 && !IsBadReadPtr(p3, 12)) {
         memcpy(tpl, p3, 12);
     } else if (g_star_gen_sync_fix && connected() && in_space()) {
+        uint32_t ep = spaceext::world_epoch();
+        // SP-14: promote pre-Space-entry K_STAR_GEN replay (received while epoch == 0) onto the new Space epoch.
+        if (g_star_gen.epoch == 0 && ep > 0 && !g_star_gen.entries.empty())
+            g_star_gen.epoch = ep;
         uint32_t synced_flags = flags0;
         uint32_t synced_tpl[3] = {0, 0, 0};
         bool use_tpl = false;
-        if (g_star_gen.apply_to_call(spaceext::world_epoch(), star_id, false, synced_flags, synced_tpl, use_tpl)) {
+        if (g_star_gen.apply_to_call(ep, star_id, false, synced_flags, synced_tpl, use_tpl)) {
             if (!IsBadWritePtr((uint8_t*)star + 0x5C, 4))
                 F<uint32_t>(star, 0x5C) = synced_flags;
             flags0 = synced_flags;
@@ -1233,10 +1265,14 @@ static void SK_THISCALL h_RequirePlanets(void* sm, void* star, void* p3)
     o_RequirePlanets(sm, star, eff_p3);
     g.generating = false;
     g_planets_seeded++;
-    if (g_star_gen_sync_fix && connected() && in_space() && !applied_from_peer && p3 && !IsBadReadPtr(p3, 12) &&
+    bool has_p3 = (p3 && !IsBadReadPtr(p3, 12));
+    bool cleared_1000 = ((flags0 & 0x1000u) == 0);
+    // SP-14: send K_STAR_GEN whenever p3 is supplied OR bit 0x1000 was cleared without p3.
+    if (g_star_gen_sync_fix && connected() && in_space() && !applied_from_peer && (has_p3 || cleared_1000) &&
         F<uint8_t>(star, 0xAC) > 0) {
-        spacelogic::StarGenParams sg{star_id, (uint8_t)(1u | ((flags0 & 0x1000u) ? 2u : 0u)),
-                                     {tpl[0], tpl[1], tpl[2]}};
+        uint8_t sg_flags = (uint8_t)((has_p3 ? 1u : 0u) | ((flags0 & 0x1000u) ? 2u : 0u));
+        spacelogic::StarGenParams sg{star_id, sg_flags,
+                                     {has_p3 ? tpl[0] : 0u, has_p3 ? tpl[1] : 0u, has_p3 ? tpl[2] : 0u}};
         if (g_star_gen.note(spaceext::world_epoch(), sg))
             send_star_gen(sg);
     }
@@ -1938,11 +1974,8 @@ static void terra_late_tick(double now)
         for (auto& [id, t] : g_terra_kept)
             if (joined || (s && (id & 0xFFFFFFu) == s))
                 send_terra_rec(id, t);
-        if (joined && g_star_gen_sync_fix) {
-            g_star_gen.sync_epoch(ep);
-            for (auto& [sid, sg] : g_star_gen.entries)
-                send_star_gen(sg);
-        }
+        if (joined && g_star_gen_sync_fix)
+            replay_star_gen_to(p.id);
     }
     g_terra_partner_star.swap(seen);
 }
@@ -2359,14 +2392,17 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         wire::space_core::Down msg;
         if (!msg.read(r))
             break;
+        bool ally = spacerivals::can_jump_to_partner(origin);
         uint8_t st = msg.state, secs = msg.secs;
         if (st == 1) {
+            if (!ally)
+                break; // SP-12: do not alert non-ally rivals in Space Rivals
             g_partner_down[origin] = now + secs;
             if (C.notice)
                 C.notice(name(origin) + "'s ship is disabled: fly close to repair it");
         } else {
-            g_partner_down.erase(origin);
-            if (C.notice)
+            bool was = g_partner_down.erase(origin) > 0;
+            if ((ally || was) && C.notice)
                 C.notice(st == 2 ? name(origin) + "'s ship is repaired" : name(origin) + "'s ship was destroyed");
         }
         break;
@@ -2375,6 +2411,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         wire::space_core::Raid msg;
         if (!msg.read(r))
             break;
+        if (!spacerivals::can_jump_to_partner(origin))
+            break; // SP-12: never leak raid alerts or colony star coordinates to non-ally rivals
         uint32_t place = msg.place;
         uint8_t st = msg.state;
         if (st == 3) {
@@ -2665,6 +2703,8 @@ void on_session_end()
     spaceext::session_end_all();
 }
 LIFECYCLE_HOOK("spacecoop.session", lifecycle::kSessionEnd, -40, [](const lifecycle::Ctx&) { on_session_end(); }, true); // C2 (BUG-1141): end_session (the Space features: spaceext::session_end_all)
+LIFECYCLE_HOOK("spacecoop.star_gen_join", lifecycle::kPlayerJoin, 10,
+               [](const lifecycle::Ctx& c) { replay_star_gen_to(c.player); }, false); // SP-14: replay cached K_STAR_GEN on guest join
 
 bool init(const SkHost* host, SkMod* mod, Ctx ctx)
 {

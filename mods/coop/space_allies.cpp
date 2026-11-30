@@ -825,6 +825,8 @@ static void unapply_all()
 }
 
 // ---------------- the save: never with the mirror in it ----------------
+static Mirror* mirror_of_planet(uint32_t planet);
+static bool on_mirror_planet();
 using Save_t = void(SK_THISCALL*)(void*, const char16_t*, int);
 static Save_t o_Save;
 static void SK_THISCALL h_Save(void* mgr, const char16_t* name, int flag)
@@ -833,9 +835,28 @@ static void SK_THISCALL h_Save(void* mgr, const char16_t* name, int flag)
     for (auto& [n, m] : g_m)
         any |= m.applied;
     if (any) {
-        unapply_all();
-        g_hold = true;
-        g_reapply_at = H->time_seconds() + 3.0; // the game may finish writing after the call
+        if (spaceext::in_space() && on_mirror_planet()) {
+            // SP-02: never unapply the currently landed mirror planet while live cCity objects
+            // reference its cCivData/cCityData (unapply other mirrors only).
+            void* ap = active_planet_record();
+            uint32_t ap_id = readable(ap, 0x188) ? F<uint32_t>(ap, 0x184) : 0;
+            Mirror* landed = ap_id ? mirror_of_planet(ap_id) : nullptr;
+            bool unapplied_any = false;
+            for (auto& [n, m] : g_m) {
+                if (&m == landed || !m.applied)
+                    continue;
+                unapply(m);
+                unapplied_any = true;
+            }
+            if (unapplied_any) {
+                g_hold = true;
+                g_reapply_at = H->time_seconds() + 3.0;
+            }
+        } else {
+            unapply_all();
+            g_hold = true;
+            g_reapply_at = H->time_seconds() + 3.0; // the game may finish writing after the call
+        }
     }
     g_saves++;
     spaceext::note_save();
@@ -1274,33 +1295,47 @@ static std::vector<spaceext::Row> rows()
                  empire_name(m).c_str(), mirrored(m), rel,
                  m.online ? "" : spaceext::tr(", away", ", не в игре"));
         r.text = b;
-        if (!m.planets.empty()) {
+        bool can_fly = spacerivals::can_jump_to_partner(m.id);
+        if (!m.planets.empty() && can_fly) {
             uint32_t star = m.planets.begin()->first & 0xFFFFFFu;
             for (auto& [p, s] : m.planets)
                 if (m.raids.count(p))
                     star = p & 0xFFFFFFu;
+            uint8_t pid = m.id;
             r.button = spaceext::tr("Fly there", "Лететь");
-            r.on_click = [star] {
+            r.on_click = [star, pid] {
+                if (!spacerivals::can_jump_to_partner(pid)) {
+                    spaceext::notice(spaceext::tr("can't fly: allies only in Rivals mode",
+                                                  "нельзя лететь: в режиме соперников только к союзникам"));
+                    return;
+                }
                 std::string e = spacecoop::travel(star);
                 if (!e.empty())
                     spaceext::notice("can't fly: " + e);
             };
         }
         v.push_back(std::move(r));
-        for (auto& [p, b2] : m.raids)
-            if (m.planets.count(p)) {
-                spaceext::Row q;
-                q.text = m.name + spaceext::tr(": colony raided! Defend it on the planet", ": налёт на колонию! Защитите её");
-                q.color = 0xFFFF6040;
-                uint32_t star = p & 0xFFFFFFu;
-                q.button = spaceext::tr("Jump there", "Прыгнуть");
-                q.on_click = [star] {
-                    std::string e = spacecoop::travel(star);
-                    if (!e.empty())
-                        spaceext::notice("can't fly: " + e);
-                };
-                v.push_back(std::move(q));
-            }
+        if (can_fly)
+            for (auto& [p, b2] : m.raids)
+                if (m.planets.count(p)) {
+                    spaceext::Row q;
+                    q.text = m.name + spaceext::tr(": colony raided! Defend it on the planet", ": налёт на колонию! Защитите её");
+                    q.color = 0xFFFF6040;
+                    uint32_t star = p & 0xFFFFFFu;
+                    uint8_t pid = m.id;
+                    q.button = spaceext::tr("Jump there", "Прыгнуть");
+                    q.on_click = [star, pid] {
+                        if (!spacerivals::can_jump_to_partner(pid)) {
+                            spaceext::notice(spaceext::tr("can't fly: allies only in Rivals mode",
+                                                          "нельзя лететь: в режиме соперников только к союзникам"));
+                            return;
+                        }
+                        std::string e = spacecoop::travel(star);
+                        if (!e.empty())
+                            spaceext::notice("can't fly: " + e);
+                    };
+                    v.push_back(std::move(q));
+                }
     }
     return v;
 }
@@ -1496,6 +1531,18 @@ static std::string cities_apply(uint32_t id, const std::vector<uint8_t>& blob)
     if (!a_GameAlloc || !a_CityName || !a_CityCtor || !a_AddCityData || !a_BuildingReserve || !a_StrAssign)
         return "symbols missing";
     auto cities = ptr_vec((uint8_t*)civ + 0x3C, 64);
+    if (v.size() < cities.size()) {
+        // SP-16: shrink civ+0x3C vector when fewer cities are restored than currently exist
+        // (cCityData is a plain struct with no vtable, so never vcall Release on tail entries).
+        void** b = F<void**>(civ, 0x3C);
+        void** e = F<void**>(civ, 0x40);
+        if (b && e > b && (size_t)(e - b) == cities.size()) {
+            for (size_t i = v.size(); i < cities.size(); i++)
+                b[i] = nullptr;
+            F<void**>(civ, 0x40) = b + v.size();
+            cities.resize(v.size());
+        }
+    }
     for (size_t i = 0; i < v.size(); i++) {
         const auto& x = v[i];
         void* c = i < cities.size() ? cities[i] : nullptr;

@@ -567,6 +567,66 @@ static void test_emigration_starter_and_colony_unlock()
     CHECK(held_p.any_flag() && !held_p.any_tool(), "hold_grants defers tool grants but allows flags");
 }
 
+static void test_wp4_space_fixes()
+{
+    printf("space_rivals: WP-4 Space fixes (FUZZ-04, SP-04/12, SP-05, SP-08, SP-10)\n");
+    using namespace spacerivals;
+
+    // FUZZ-04: NaN/Inf in HomeRef climate fields must never produce NaN emigration scores
+    HomeRef bad_ref;
+    bad_ref.star_id = 100;
+    bad_ref.planet_id = 0x01000064u;
+    bad_ref.atmo = std::numeric_limits<float>::quiet_NaN();
+    bad_ref.temp = std::numeric_limits<float>::infinity();
+    bad_ref.water = -std::numeric_limits<float>::infinity();
+    CandidatePlanet c1;
+    c1.star_id = 200;
+    c1.planet_id = 0x010000C8u;
+    c1.star_type = 3;
+    c1.planet_type = 5;
+    c1.dist_from_host = 28.0f;
+    c1.atmo = 0.5f;
+    c1.temp = 0.5f;
+    c1.water = 0.5f;
+    float sc = score_emigration_planet(c1, bad_ref, rivals::BaseDistance::Middle);
+    CHECK(std::isfinite(sc), "NaN/Inf HomeRef produces finite emigration score");
+    std::vector<CandidatePlanet> cands = {c1};
+    CHECK(pick_emigration_planet(cands, bad_ref, rivals::BaseDistance::Middle, {}) == 0,
+          "pick_emigration_planet succeeds even with NaN/Inf HomeRef");
+
+    // SP-04 / SP-12: jump/fly/ally permission check across Together, legacy Space Rivals, and unified Space Rivals
+    CHECK(can_jump_to_partner_rel(false, false, rivals::Relation::War, 2), "Together mode always allows jump");
+    CHECK(can_jump_to_partner_rel(true, false, rivals::Relation::Neutral, 0), "legacy Space Rivals Ally allows jump");
+    CHECK(!can_jump_to_partner_rel(true, false, rivals::Relation::Ally, 1), "legacy Space Rivals Neutral blocks jump");
+    CHECK(!can_jump_to_partner_rel(true, false, rivals::Relation::Ally, 2), "legacy Space Rivals War blocks jump");
+    CHECK(can_jump_to_partner_rel(true, true, rivals::Relation::Ally, 1), "unified Space Rivals Ally allows jump");
+    CHECK(!can_jump_to_partner_rel(true, true, rivals::Relation::Neutral, 0), "unified Space Rivals Neutral blocks jump");
+    CHECK(!can_jump_to_partner_rel(true, true, rivals::Relation::War, 0), "unified Space Rivals War blocks jump");
+
+    // SP-05: Space NPC political ID shape validation for guest-region NPC influence
+    CHECK(!is_valid_space_npc_pol_id(0u), "zero pol rejected");
+    CHECK(!is_valid_space_npc_pol_id(0xFFFFFFFFu), "unowned sentinel rejected");
+    CHECK(!is_valid_space_npc_pol_id(0x00001234u), "non-empire low-bit pol rejected");
+    CHECK(is_valid_space_npc_pol_id(0x80001234u), "high-bit Space NPC empire pol accepted");
+
+    // SP-08: defer emigration teleport during cinematic, hold_grants, or missing Interstellar Drive
+    CHECK(should_defer_emig_teleport(true, true, false, true), "defer during cinematic");
+    CHECK(should_defer_emig_teleport(true, false, true, true), "defer during hold_grants");
+    CHECK(should_defer_emig_teleport(true, false, false, false), "defer without Interstellar Drive");
+    CHECK(!should_defer_emig_teleport(true, false, false, true), "proceed once unlocked and drive present");
+    CHECK(!should_defer_emig_teleport(false, true, true, false), "switch off never defers");
+
+    // SP-10: parse pending proposals from rivals::status_summary()
+    CHECK(parse_rivals_proposals("relations: 0-1=Neutral\n").empty(), "no props returns empty");
+    auto p1 = parse_rivals_proposals("relations: 0-1=Neutral props=[1->0:ally,0->2:peace]\ninfluence: ...");
+    CHECK(p1.size() == 2, "parsed 2 proposals");
+    CHECK(p1[0].from == 1 && p1[0].to == 0 && !p1[0].peace, "parsed incoming ally proposal");
+    CHECK(p1[1].from == 0 && p1[1].to == 2 && p1[1].peace, "parsed outgoing peace proposal");
+    auto p2 = parse_rivals_proposals("props=[1->1:ally,9->0:ally,2->3:bad,2->0:peace]");
+    CHECK(p2.size() == 1 && p2[0].from == 2 && p2[0].to == 0 && p2[0].peace,
+          "malformed/self/out-of-range proposals ignored");
+}
+
 int main()
 {
     test_r5_emigration_filtering_and_scoring();
@@ -580,6 +640,7 @@ int main()
     test_r7_hp_floor_and_cinematic_guards();
     test_city_surface_orientation_and_civ_cleanup();
     test_emigration_starter_and_colony_unlock();
+    test_wp4_space_fixes();
     printf("space_rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
