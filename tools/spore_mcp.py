@@ -358,6 +358,8 @@ class SporeMcpEngine:
         self.bugs = []
         self._anomaly_keys = set()
         self._shot_seq = 0
+        self._player_shots = {}  # player -> deque of recent ephemeral PNG paths in shots/
+        self._max_shots_per_player = max(4, int(os.environ.get('SPORE_MCP_MAX_SHOTS', '24')))
         self.session_locked = False
         self.external_pause_active = False
 
@@ -991,6 +993,19 @@ class SporeMcpEngine:
         path = os.path.join(run_dir, 'shots', fname)
         r = sl.call(f'shot {path}')
         if r.get('ok') and os.path.exists(path):
+            # Prune older ephemeral shots per player so 6-hour playtests stay under ~100 MB instead of 20 GB
+            # (bug evidence screenshots live separately under bugs/ and are never pruned).
+            stale = []
+            with self.lock:
+                q = self._player_shots.setdefault(player, collections.deque())
+                q.append(path)
+                while len(q) > self._max_shots_per_player:
+                    stale.append(q.popleft())
+            for old_path in stale:
+                try:
+                    os.remove(old_path)
+                except OSError:
+                    pass
             # Keep 1:1 native screen coordinates (scale=1.0) so multimodal agents reading the PNG
             # can pass exact pixel coordinates directly to click_screen / drag_screen without 2x offset errors.
             ui = _parse_uistate(sl.out('coop.uistate'))
