@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.8.2.9] - 2026-11-29
+
+Tribe Rivals hotfix resolving guest tribes being stuck at the NPC archetype population cap (4 members) and never upgrading their hut tier (6 -> 9 -> 12) as NPC tribes are allied or conquered.
+
+### Fixed
+- **Tribe Rivals Guest Population Cap Stuck at 4 & Missing Hut Tier Progression** (`rivals.tribe_guest_pop_cap`): hooked `SporeCoop::cTribe_MaxPopulation` (`0x00C8EC70`) in `mods/coop/tribe_rivals.cpp` to return the player tribe hut-tier cap (`6 / 9 / 12`) for all player-owned tribes in Tribe Rivals instead of letting Spore read the taken-over NPC tribe's smaller archetype cap (`cTribe +0x550`, table `0x1695460`, typically 4); added monotonic hut tier (`cTribe +0x38`) and Tribe HUD cap (`[TribeHud_ptr] +0x10`) upgrades (`0 -> 1 -> 2` for `0 / 1 / 2+` subjugated NPC tribes) synchronously on both Host (before sending `SK_NPC_RELS`) and Guest; fixed `can_local_buy_baby()` on guests so `h_BabyBorn` (which fires 5-8 s after `0x00CDC871` already deducted 10 food locally) no longer double-checks `food >= 10` and drops babies bought with 10-19 food; and excluded dead non-chieftain corpses from member cap counting. (BUG-1620)
+
 ## [0.8.2.8] - 2026-11-29
 
 Crash and stability hotfix resolving a Creature Editor exit crash on missing parts (Discord report), Space Rivals rival-planet landing/respawn crashes and guest starting-star teleport bug (GitHub #225), and two Space Rivals engine null-dereference faults uncovered by a 6-hour 4-player AI playtest.
