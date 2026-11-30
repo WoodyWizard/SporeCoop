@@ -44,6 +44,9 @@
 namespace creature_rivals {
 bool peer_recently_active(uint8_t peer, double max_age_s);
 }
+namespace coop_core {
+bool peer_needs_world_recovery(uint8_t peer, uint32_t cur_mode, uint32_t cur_world);
+}
 
 namespace world {
 
@@ -907,6 +910,8 @@ bool share_in_flight(uint8_t peer)
     return false;
 }
 
+void clear_peer_last_share(uint8_t peer) { g_peer_last_share.erase(peer); }
+
 bool share_with(uint8_t peer, std::string& err, bool save_first, uint32_t tag)
 {
     update_rivals_editor_tracker();
@@ -927,7 +932,10 @@ bool share_with(uint8_t peer, std::string& err, bool save_first, uint32_t tag)
         auto it = g_peer_last_share.find(peer);
         q.peer_already_in_world = (it != g_peer_last_share.end() && it->second.tag == tag &&
                                    it->second.mode == cur_mode && it->second.world == cur_world);
-        q.peer_needs_recovery = cr ? !creature_rivals::peer_recently_active(peer, 4.5) : false;
+        // CORE-02: check peer mode/world across all Rivals stages (not only Creature) so peers in Galaxy Menu
+        // or another stage/world are always recovered during the post-editor window.
+        q.peer_needs_recovery = coop_core::peer_needs_world_recovery(peer, cur_mode, cur_world) ||
+                                (cr && !creature_rivals::peer_recently_active(peer, 4.5));
         if (creature_rivals_logic::should_skip_editor_world_share(q)) {
             g_editor_share_skipped++;
             H->log(M, SK_INFO,
@@ -936,8 +944,6 @@ bool share_with(uint8_t peer, std::string& err, bool save_first, uint32_t tag)
             return true;
         }
     }
-    if (tag != 0 && is_stage_mode(cur_mode) && cur_world != 0)
-        g_peer_last_share[peer] = {tag, cur_mode, cur_world};
     g_share_asked[peer] = H->time_seconds(); // BUG-0754
     g_share_serial[peer]++;                  // BUG-1435
     if (save_first) {
@@ -952,10 +958,15 @@ bool share_with(uint8_t peer, std::string& err, bool save_first, uint32_t tag)
         g_pending.push_back(ps);
         return true;
     }
-    if (share_now(peer, err))
+    if (share_now(peer, err)) {
+        if (tag != 0 && is_stage_mode(cur_mode) && cur_world != 0)
+            g_peer_last_share[peer] = {tag, cur_mode, cur_world};
         return true;
-    if (!g_planet_missing)
+    }
+    if (!g_planet_missing) {
+        g_peer_last_share.erase(peer);
         return false;
+    }
     // a new game that was never saved (coop.share, save_before_share=0): save it first; sending
     // the slot without its file sent an older planet of the host
     err.clear();
@@ -2425,8 +2436,15 @@ void tick(net::Session& s)
         uint32_t ftag = p.tag;
         bool failed = !err.empty(), missing = g_planet_missing;
         g_pending.erase(g_pending.begin() + i); // p is invalid from here
-        if (failed && g_share_failed)
-            g_share_failed(fpeer, ftag, missing); // BUG-0231: coop.cpp retries
+        if (failed) {
+            g_peer_last_share.erase(fpeer); // CORE-02: never suppress retries after a failed share
+            if (g_share_failed)
+                g_share_failed(fpeer, ftag, missing); // BUG-0231: coop.cpp retries
+        } else {
+            uint32_t m = game::mode_id(), w = modes::current_world();
+            if (ftag != 0 && is_stage_mode(m) && w != 0)
+                g_peer_last_share[fpeer] = {ftag, m, w};
+        }
         if (g_reload_due && !failed)
             g_reload_shared = true; // BUG-1505
         if (g_reload_due && !failed && g_pending.empty()) // BUG-0332: the save has gone out to every guest

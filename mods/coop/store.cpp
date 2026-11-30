@@ -500,6 +500,10 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
             return 1;
         }
         std::string to = key_of((uint8_t)id);
+        if (to.empty()) {
+            H->out_printf(out, "store: player key for '%s' is unavailable (salt unreadable?): nothing moved\n", argv[2]);
+            return 1;
+        }
         auto cand = g_cur.by_name(argc > 3 ? argv[3] : argv[2], to);
         for (auto& p : C.sess->players())
             if (p.id != id)
@@ -509,7 +513,10 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
                           argc > 3 ? argv[3] : argv[2], cand.size() > 1 ? " (more than one: the store keeps them apart)" : "");
             return 1;
         }
-        g_cur.adopt(cand[0], to, argv[2], now_unix());
+        if (!g_cur.adopt(cand[0], to, argv[2], now_unix())) {
+            H->out_printf(out, "store: adopt failed for '%s': nothing moved\n", argv[2]);
+            return 1;
+        }
         for (auto& f : features())
             if (f.adopt)
                 f.adopt(cand[0], to);

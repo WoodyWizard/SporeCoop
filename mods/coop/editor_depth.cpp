@@ -220,7 +220,7 @@ static void write_rigblock_pos(void* rb, Vec3 pos)
 static bool apply_depth_offset(void* editor, void* editor_model, void* rb, void* twin, float target_offset,
                                Vec3 normal, DepthLimits lim, bool commit)
 {
-    if (!editor || !editor_model || !rb)
+    if (!editor || !editor_model || !rb || !skg::readable(rb, 0xDD0) || !skg::readable(editor_model, 0x60))
         return false;
     Vec3 old_pos = read_rigblock_pos(rb);
     Vec3 new_pos{};
@@ -402,15 +402,18 @@ static bool SK_THISCALL h_OnMouseUp(void* ed, int button, float mx, float my, in
 {
     if (g_dragging && button == kMouseButtonLeft) {
         bool moved = g_drag_moved;
+        void* drag_rb = g_drag_rigblock;
+        float final_off = g_tracker.offset;
+        Vec3 norm = g_drag_normal;
+        DepthLimits lim = g_drag_limits;
+        refresh_handle();
+        bool still_valid = g_dragging && g_cur.visible && g_cur.editor == ed && g_cur.model && g_cur.rigblock == drag_rb;
         void* commit_ed = g_cur.editor;
         void* commit_em = g_cur.model;
         void* commit_rb = g_cur.rigblock;
         void* commit_twin = g_cur.twin;
-        float final_off = g_tracker.offset;
-        Vec3 norm = g_drag_normal;
-        DepthLimits lim = g_drag_limits;
         cancel_drag();
-        if (g_depth_fix && moved && commit_ed == ed && commit_em && commit_rb) {
+        if (g_depth_fix && moved && still_valid) {
             apply_depth_offset(commit_ed, commit_em, commit_rb, commit_twin, final_off, norm, lim, true);
         }
         return true;

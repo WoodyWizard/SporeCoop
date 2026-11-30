@@ -73,6 +73,9 @@ static StageHooks* active_stage_hooks(Stage s)
 static PersistedWorld g_persisted;
 static std::string g_persisted_world;
 static uint32_t g_store_serial = 0;
+static std::string g_slot_keys[kMaxPlayers]; // CORE-03: last stable store key per slot (survives peer erase before kPlayerLeave)
+static uint32_t g_race_world = 0;            // EARLY-04: last active planet/world id for race reset on world switch
+static std::string g_race_store_world;       // EARLY-04: last opened store world name (persists across Galaxy Menu)
 
 static constexpr const char* kStoreFeature = "rivals.state";
 static constexpr uint16_t kStoreVer = 1;
@@ -232,6 +235,7 @@ static void sync_persisted_from_state()
             uint8_t id_a = ps[i].id;
             std::string ka = store::key_of(id_a);
             if (!ka.empty() && valid_player(id_a)) {
+                g_slot_keys[id_a] = ka;
                 if (g_state.chronicle.totals[id_a] != 0 || g_persisted.chronicle_by_key.count(ka))
                     g_persisted.chronicle_by_key[ka] = g_state.chronicle.totals[id_a];
             }
@@ -252,6 +256,40 @@ static void sync_persisted_from_state()
     g_persisted.history = g_state.chronicle.history;
 }
 
+static void persist_slot_before_leave(uint8_t id)
+{
+    if (!is_host() || !valid_player(id))
+        return;
+    std::string ka = g_slot_keys[id];
+    if (ka.empty())
+        ka = store::key_of(id);
+    if (!ka.empty()) {
+        for (auto& e : g_state.chronicle.history) {
+            if (e.player_key.empty() && e.player_id == id)
+                e.player_key = ka;
+        }
+        if (g_state.chronicle.totals[id] != 0 || g_persisted.chronicle_by_key.count(ka))
+            g_persisted.chronicle_by_key[ka] = g_state.chronicle.totals[id];
+        if (C.sess) {
+            for (const auto& p : C.sess->players()) {
+                uint8_t id_b = p.id;
+                if (id_b == id || !valid_player(id_b))
+                    continue;
+                std::string kb = store::key_of(id_b);
+                if (kb.empty() || kb == ka)
+                    continue;
+                Relation r = g_state.rel.get(id, id_b);
+                auto kp = PersistedWorld::norm_pair(ka, kb);
+                if (r == Relation::Neutral)
+                    g_persisted.rel_by_key.erase(kp);
+                else
+                    g_persisted.rel_by_key[kp] = r;
+            }
+        }
+    }
+    g_slot_keys[id].clear();
+}
+
 static void apply_persisted_for_present_players()
 {
     if (!is_host() || !C.sess)
@@ -263,8 +301,11 @@ static void apply_persisted_for_present_players()
         std::string ka = store::key_of(id_a);
         if (!ka.empty() && valid_player(id_a)) {
             key_to_id[ka] = id_a;
+            g_slot_keys[id_a] = ka;
             if (auto it = g_persisted.chronicle_by_key.find(ka); it != g_persisted.chronicle_by_key.end())
                 g_state.chronicle.totals[id_a] = it->second;
+            else
+                g_state.chronicle.totals[id_a] = 0; // CORE-03: reset newcomers absent from g_persisted
         }
         for (size_t j = i + 1; j < ps.size(); j++) {
             uint8_t id_b = ps[j].id;
@@ -272,8 +313,11 @@ static void apply_persisted_for_present_players()
             if (ka.empty() || kb.empty() || ka == kb || !valid_player(id_a) || !valid_player(id_b))
                 continue;
             auto kp = PersistedWorld::norm_pair(ka, kb);
+            Relation want = Relation::Neutral;
             if (auto it = g_persisted.rel_by_key.find(kp); it != g_persisted.rel_by_key.end())
-                g_state.rel.set(id_a, id_b, it->second);
+                want = it->second;
+            if (g_state.rel.get(id_a, id_b) != want)
+                g_state.rel.set(id_a, id_b, want);
         }
     }
     PersistedWorld::remap_history_ids(g_state.chronicle.history, key_to_id);
@@ -343,9 +387,14 @@ static void disk_load_if_opened()
         g_together_save_suppressed = true;
         g_persisted = PersistedWorld{};
         g_persisted_world = w->world;
+        g_race_store_world = w->world;
+        g_race_world = modes::current_world();
         g_state.config = Config{};
         g_state.rel.reset();
         g_state.chronicle.reset();
+        g_state.race.reset(current_stage());
+        g_state.inf.reset_stage();
+        g_state.draft.reset_active();
         if (H && M && had_rivals)
             H->log(M, SK_INFO,
                    "rivals: existing Together save '%s' (%u records, no rivals.state): suppressing lobby Rivals preset (%s) so save is not contaminated (BUG-1579)",
@@ -359,14 +408,32 @@ static void disk_load_if_opened()
     if (act == WorldOpenAction::ApplyLobbyConfig) {
         g_together_save_suppressed = false;
         if (g_persisted_world != w->world) {
+            bool switched_world = !g_race_store_world.empty() && g_race_store_world != w->world;
             g_persisted = PersistedWorld{};
             g_persisted_world = w->world;
+            g_race_store_world = w->world;
+            bool changed = false;
+            if (switched_world) {
+                // EARLY-04: switching to a genuinely different world/save must reset race/stage state.
+                bool pres[kMaxPlayers];
+                fill_present(pres);
+                g_state.race.reset(current_stage());
+                for (int i = 0; i < kMaxPlayers; i++)
+                    g_state.race.players[i].present = pres[i];
+                g_state.inf.reset_stage();
+                g_state.draft.reset_active();
+                g_state.rel.reset();
+                g_state.chronicle.reset();
+                g_race_world = modes::current_world();
+                changed = true;
+            }
             if (g_protect_together_fix && g_state.config != g_lobby_config) {
                 g_state.config = g_lobby_config;
-                if (is_host()) {
-                    host_broadcast(true);
-                    sync_space_rivalry();
-                }
+                changed = true;
+            }
+            if (changed && is_host()) {
+                host_broadcast(true);
+                sync_space_rivalry();
             }
         }
         return;
@@ -374,8 +441,20 @@ static void disk_load_if_opened()
     g_together_save_suppressed = false;
     PersistedWorld loaded;
     if (loaded.decode(rec->data)) {
+        bool switched_world = !g_race_store_world.empty() && g_race_store_world != w->world;
         g_persisted = std::move(loaded);
         g_persisted_world = w->world;
+        g_race_store_world = w->world;
+        if (switched_world) {
+            bool pres[kMaxPlayers];
+            fill_present(pres);
+            g_state.race.reset(current_stage());
+            for (int i = 0; i < kMaxPlayers; i++)
+                g_state.race.players[i].present = pres[i];
+            g_state.inf.reset_stage();
+            g_state.draft.reset_active();
+            g_race_world = modes::current_world();
+        }
         g_store_reads++;
         g_state.config = g_persisted.config;
         g_state.chronicle.history = g_persisted.history;
@@ -456,6 +535,10 @@ SESSION_STATE(
         g_persisted = PersistedWorld{};
         g_persisted_world.clear();
         g_store_serial = 0;
+        for (int i = 0; i < kMaxPlayers; i++)
+            g_slot_keys[i].clear();
+        g_race_world = 0;
+        g_race_store_world.clear();
         g_have_snapshot = false;
         g_fast_timers = false;
         g_fast_catchup_secs = 0.0;
@@ -555,8 +638,8 @@ static std::string host_apply_influence(uint8_t actor, InfluenceAction action, u
     case InfluenceAction::Buy: {
         Stage st = current_stage();
         auto* hk = active_stage_hooks(st);
-        // BUG-1579: require an active non-Cell stage with a registered resource-charging hook (prevents free buys in Galaxy menu).
-        if (!can_buy_influence_in_stage(st, hk && hk->on_buy_influence))
+        // BUG-1579 / RTS-11: require an active Rivals non-Cell stage with a registered resource-charging hook.
+        if (!can_buy_influence_in_stage(st, hk && hk->on_buy_influence, stage_is_rivals(st)))
             return "Influence can only be bought during an active stage";
         int32_t next_price = g_state.inf.buy_cost(actor);
         if (!hk->on_buy_influence(actor, next_price, kInfluenceBuyGain))
@@ -694,6 +777,10 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     g_fast_catchup_secs = 0.0;
     g_state.rel.ally_break_grace_secs = kDefaultAllyBreakGraceSecs;
     g_store_serial = 0;
+    for (int i = 0; i < kMaxPlayers; i++)
+        g_slot_keys[i].clear();
+    g_race_world = 0;
+    g_race_store_world.clear();
     if (H && M)
         H->log(M, SK_INFO, "rivals: initialized (rivals.core=%d)", (int)g_rivals_core_fix);
 }
@@ -850,25 +937,31 @@ void on_player_leave(uint8_t id)
         return;
     bool race_ended = false;
     bool draft_ended = false;
+    uint8_t race_winner = g_state.race.winner;
     if (valid_player(id)) {
+        // CORE-03: persist departing player's state under their stable key before clearing their slot.
+        persist_slot_before_leave(id);
+        sync_persisted_from_state();
         bool pres[kMaxPlayers];
         fill_present(pres);
         for (int i = 0; i < kMaxPlayers; i++)
             g_state.race.players[i].present = pres[i];
         race_ended = g_state.race.on_player_leave(id, active_player_count());
+        race_winner = g_state.race.winner;
         if (g_state.draft.active) {
             bool was_active = g_state.draft.active;
             g_state.draft.skip(id);
             draft_ended = was_active && !g_state.draft.active;
         }
+        g_state.clear_player_slot(id);
     }
     host_broadcast(true);
     if (race_ended) {
         std::string msg = "All remaining players finished! Ready to advance to the next stage.";
         emit_notice(msg);
-        send_event_to_guests(wire::rivals::E_RACE, g_state.race.winner, 0, 0, msg);
+        send_event_to_guests(wire::rivals::E_RACE, race_winner, 0, 0, msg);
         if (auto* hk = active_stage_hooks(g_state.race.stage); hk && hk->on_stage_race_end)
-            hk->on_stage_race_end(g_state.race.winner);
+            hk->on_stage_race_end(race_winner);
     }
     if (draft_ended) {
         std::string msg = "Draft finished!";
@@ -888,16 +981,21 @@ LIFECYCLE_HOOK("rivals.player", lifecycle::kPlayerJoin | lifecycle::kPlayerLeave
 
 void on_stage_change(uint32_t from_mode, uint32_t to_mode)
 {
-    (void)from_mode;
     if (!g_rivals_core_fix)
         return;
     Stage to_s = stage_from_mode(to_mode);
     if (valid_stage(to_s)) {
-        // BUG-1551: compare against g_state.race.stage (not from_mode) so Stage -> Editor -> Stage never wipes race/inf.
+        uint32_t cur_world = modes::current_world();
+        bool from_editor = (from_mode == modes::kEditor || from_mode == modes::kEdit);
+        bool world_changed = !from_editor && cur_world != 0 && g_race_world != 0 && cur_world != g_race_world;
+        if (cur_world != 0)
+            g_race_world = cur_world;
+        // BUG-1551 / EARLY-04: compare against g_state.race.stage so Stage -> Editor -> Stage never wipes race/inf,
+        // while switching to a genuinely different world/save resets race and stage-scoped influence.
         if (is_host()) {
             bool pres[kMaxPlayers];
             fill_present(pres);
-            if (g_state.on_stage_enter(to_s, pres))
+            if (g_state.on_stage_enter(to_s, pres, world_changed))
                 host_broadcast(true);
         }
         if (to_s == Stage::Space)

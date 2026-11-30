@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "creature_rivals_logic.h"
 #include "i18n.h"
 #include "rivals_logic.h"
 #include "wire/rivals.h"
@@ -797,6 +798,108 @@ static void test_bug1579_rivals_fixes()
     CHECK(utf8_codepoints(ru_cont) <= 48, "RU Space Rivals continue toast <= 48 chars");
 }
 
+static void test_core02_core03_early04_rts11()
+{
+    printf("rivals: CORE-02 editor share recovery, CORE-03 slot reuse clear, EARLY-04 world reset, RTS-11 custom buy gate\n");
+
+    // 1. CORE-02: post-editor world share skip vs recovery and failed-share retry
+    {
+        creature_rivals_logic::EditorShareQuery q{};
+        q.fix_enabled = true;
+        q.rivals_active = true;
+        q.is_manual_share = false;
+        q.same_stage_editor = true;
+        q.is_stage_transition = false;
+        q.world_changed = false;
+        q.peer_already_in_world = true;
+        q.peer_needs_recovery = false;
+        CHECK(creature_rivals_logic::should_skip_editor_world_share(q),
+              "CORE-02: active peer in same stage/world skips post-editor reload");
+
+        auto q_menu = q;
+        q_menu.peer_needs_recovery = true; // peer went to Galaxy Menu or other stage/world (Cell/Tribe/Civ/Creature)
+        CHECK(!creature_rivals_logic::should_skip_editor_world_share(q_menu),
+              "CORE-02: peer needing recovery (Galaxy Menu / other world) is never skipped");
+
+        auto q_retry = q;
+        q_retry.peer_already_in_world = false; // cleared on share failure before retry
+        CHECK(!creature_rivals_logic::should_skip_editor_world_share(q_retry),
+              "CORE-02: retry after failed share (last-share cleared) is never skipped");
+    }
+
+    // 2. CORE-03: clearing a departed player's slot wipes all slot-scoped state without affecting others
+    {
+        rivals::State st;
+        st.config.apply_preset(rivals::Preset::AllRivals);
+        bool pres[4] = {true, true, true, false};
+        st.on_stage_enter(rivals::Stage::Cell, pres);
+
+        CHECK(st.rel.apply_action(0, 1, rivals::RelAction::DeclareWar, 10.0).empty(), "0-1 war");
+        CHECK(st.rel.apply_action(0, 2, rivals::RelAction::ProposeAlly, 10.0).empty(), "0-2 ally prop");
+        CHECK(st.rel.apply_action(2, 0, rivals::RelAction::AcceptAlly, 11.0).empty(), "0-2 ally accept");
+        CHECK(st.rel.apply_action(1, 2, rivals::RelAction::ProposeAlly, 12.0).empty(), "1-2 ally prop");
+        CHECK(st.rel.apply_action(2, 1, rivals::RelAction::AcceptAlly, 13.0).empty(), "1-2 ally accept");
+        CHECK(st.rel.apply_action(1, 2, rivals::RelAction::BreakAlly, 20.0).empty(), "1-2 break notice");
+        CHECK(st.rel.apply_action(1, 0, rivals::RelAction::ProposePeace, 21.0).empty(), "1-0 peace prop");
+
+        st.chronicle.add_points(0, rivals::Stage::Cell, 60, "2nd place");
+        st.chronicle.add_points(1, rivals::Stage::Cell, 100, "stage win");
+        st.inf.earn(0, 50);
+        st.inf.earn(1, 75);
+        int32_t cost = 0;
+        st.inf.buy(1, cost);
+        CHECK(st.inf.spend_protect(0, 0xAAAu, 20.0).empty(), "P0 protects 0xAAA");
+        CHECK(st.inf.spend_protect(1, 0xBBBu, 20.0).empty(), "P1 protects 0xBBB");
+        st.race.report_complete(1, 3, 300.0, 25.0);
+        CHECK(st.race.winner == 1 && st.race.players[1].finish_rank == 1, "P1 won before leaving");
+
+        st.clear_player_slot(1);
+
+        CHECK(st.rel.get(0, 1) == rivals::Relation::Neutral && st.rel.get(1, 2) == rivals::Relation::Neutral,
+              "CORE-03: departed slot 1 relations reset to Neutral");
+        CHECK(st.rel.get(0, 2) == rivals::Relation::Ally, "CORE-03: unrelated 0-2 relation preserved");
+        CHECK(st.rel.proposals.empty(), "CORE-03: proposals involving slot 1 cleared");
+        CHECK(st.rel.break_notices.empty(), "CORE-03: break notices involving slot 1 cleared");
+        CHECK(st.chronicle.totals[1] == 0 && st.chronicle.totals[0] == 60,
+              "CORE-03: slot 1 chronicle total cleared, slot 0 preserved");
+        CHECK(st.inf.balance[1] == 0 && st.inf.buys[1] == 0 && !st.inf.is_protected(1, 0xBBBu, 25.0),
+              "CORE-03: slot 1 influence balance, buys, and protections cleared");
+        CHECK(st.inf.balance[0] == 30 && st.inf.is_protected(0, 0xAAAu, 25.0),
+              "CORE-03: slot 0 influence and protection preserved");
+        CHECK(st.race.winner == 255 && st.race.players[1].finish_rank == 0 && !st.race.players[1].present,
+              "CORE-03: slot 1 race progress, rank, and winner cleared");
+    }
+
+    // 3. EARLY-04: switching to a different world/save in the same stage resets race & draft while editor return keeps them
+    {
+        rivals::State st;
+        bool pres[4] = {true, true, false, false};
+        st.on_stage_enter(rivals::Stage::Cell, pres);
+        st.race.report_complete(1, 2, 300.0, 10.0);
+        int32_t c = 0;
+        st.inf.buy(0, c);
+        CHECK(!st.on_stage_enter(rivals::Stage::Cell, pres, false),
+              "EARLY-04: same-world editor return does not reset race");
+        CHECK(st.race.winner == 1 && st.inf.buys[0] == 1, "EARLY-04: winner & buys preserved on editor return");
+
+        CHECK(st.on_stage_enter(rivals::Stage::Cell, pres, true),
+              "EARLY-04: force_reset on world switch resets same-stage race");
+        CHECK(st.race.stage == rivals::Stage::Cell && st.race.winner == 255 && !st.race.stage_finished &&
+                  st.race.players[1].finish_rank == 0 && st.inf.buys[0] == 0,
+              "EARLY-04: race winner, ranks, and stage buys cleared on new world");
+    }
+
+    // 4. RTS-11: Buy Influence rejected when active stage is Together in Custom Rivals even with hook registered
+    {
+        CHECK(!rivals::can_buy_influence_in_stage(rivals::Stage::Civ, true, false),
+              "RTS-11: Civ Together rejects Buy Influence even with hook");
+        CHECK(!rivals::can_buy_influence_in_stage(rivals::Stage::Tribe, true, false),
+              "RTS-11: Tribe Together rejects Buy Influence even with hook");
+        CHECK(rivals::can_buy_influence_in_stage(rivals::Stage::Civ, true, true),
+              "RTS-11: Civ Rivals with hook allows Buy Influence");
+    }
+}
+
 int main()
 {
     test_stage_modes_and_config();
@@ -812,6 +915,7 @@ int main()
     test_3p_4p_disconnect_race_completion();
     test_draft_payout_stage_isolation();
     test_bug1579_rivals_fixes();
+    test_core02_core03_early04_rts11();
     printf("rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

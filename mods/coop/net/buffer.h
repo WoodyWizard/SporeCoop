@@ -79,7 +79,7 @@ public:
     }
     bool raw(void* out, size_t n)
     {
-        if (!ok_ || pos_ + n > n_) {
+        if (!ok_ || n > n_ - pos_) {
             ok_ = false;
             return false;
         }
@@ -90,7 +90,7 @@ public:
     }
     bool skip(size_t n)
     {
-        if (!ok_ || pos_ + n > n_) {
+        if (!ok_ || n > n_ - pos_) {
             ok_ = false;
             return false;
         }
@@ -101,7 +101,7 @@ public:
     {
         size_t n = u8();
         std::string s;
-        if (n && ok_ && pos_ + n <= n_) {
+        if (n && ok_ && n <= n_ - pos_) {
             s.assign(reinterpret_cast<const char*>(p_ + pos_), n);
             pos_ += n;
         } else if (n)
@@ -112,7 +112,7 @@ public:
     {
         size_t n = u16();
         std::string s;
-        if (n && ok_ && pos_ + n <= n_) {
+        if (n && ok_ && n <= n_ - pos_) {
             s.assign(reinterpret_cast<const char*>(p_ + pos_), n);
             pos_ += n;
         } else if (n)

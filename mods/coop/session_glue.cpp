@@ -27,6 +27,10 @@
 #include "net/manifest.h"
 #include "recent_servers.h"
 
+namespace world {
+void clear_peer_last_share(uint8_t peer);
+}
+
 namespace coop_core {
 
 // BUG-0019: the world sent after an evolution was saved while the host's game played the
@@ -284,8 +288,30 @@ uint32_t g_share_retries = 0; // tests
 constexpr int kShareRetries = 3;
 constexpr double kShareRetryGap = 30.0;
 
+// CORE-02: host-side recovery probe for rivals.editor_no_reload across all Rivals stages.
+// Returns true when the peer is not confirmed active in the host's current stage and world.
+bool peer_needs_world_recovery(uint8_t peer, uint32_t cur_mode, uint32_t cur_world)
+{
+    auto it = g_remotes.find(peer);
+    if (it == g_remotes.end())
+        return true;
+    const Remote& r = it->second;
+    if (r.buf.empty())
+        return true;
+    const auto& ls = r.buf.latest();
+    bool editor = (ls.mode == modes::kEditor || ls.mode == modes::kEdit);
+    if (editor)
+        return cur_world != 0 && ls.world != 0 && ls.world != cur_world;
+    if (ls.mode != cur_mode)
+        return true;
+    if (cur_world != 0 && ls.world != 0 && ls.world != cur_world)
+        return true;
+    return false;
+}
+
 void share_failed(uint8_t peer, uint32_t tag, bool planet_missing)
 {
+    world::clear_peer_last_share(peer); // CORE-02: allow retries during post-editor window
     if (planet_missing || !tag || g_sess.role() != net::Role::Host)
         return;
     auto it = g_remotes.find(peer);

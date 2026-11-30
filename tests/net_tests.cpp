@@ -94,6 +94,20 @@ static void test_buffer()
     Reader r7(w6.data.data(), w6.size() - 8);
     PlayerState t7;
     CHECK(t7.read(r7) && t7.scale == 1.5f && !agl_known(t7.agl));
+    // CORE-07: Reader::raw and Reader::skip must reject wrapping sizes (pos_ + n overflow)
+    {
+        uint8_t buf[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+        uint8_t out[8] = {};
+        Reader ro(buf, sizeof buf);
+        CHECK(ro.u32() != 0 && ro.ok() && ro.left() == 4);
+        CHECK(!ro.raw(out, (size_t)-2) && !ro.ok() && ro.left() == 0 && ro.cur() == buf + 4);
+        Reader rs(buf, sizeof buf);
+        CHECK(rs.u32() != 0 && rs.ok() && rs.left() == 4);
+        CHECK(!rs.skip((size_t)-2) && !rs.ok() && rs.left() == 0 && rs.cur() == buf + 4);
+        Reader rm(buf, sizeof buf);
+        CHECK(rm.u8() == 1 && rm.ok() && rm.left() == 7);
+        CHECK(!rm.skip((size_t)-1) && !rm.ok() && rm.left() == 0 && rm.cur() == buf + 1);
+    }
     // BUG-0733: the sender's creature size after the agl; an older sender's state reads as 0
     s.body = 1.21f;
     Writer w8;

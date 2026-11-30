@@ -1324,9 +1324,11 @@ unsigned ensure_content(std::vector<dbpf::Record>& recs, ModelKind k, const std:
     if (n)
         told_substituted(n, g_parts_fallback - fb0, whose);
     // what is still unknown after substitution is refused unless EditorRigblock::Load runtime substitution
-    // can safely handle it at bake time (BUG-1616: RLE-packed part ids that cannot be patched in place)
+    // can safely handle it at bake time (BUG-1616: RLE-packed part ids that cannot be patched in place).
+    // CORE-01: rigblock_load_guard hooks EditorRigblock::Load (creatures only); UFO/vehicle/building bakes
+    // dereference PropManager directly at 0x0046C82A without calling EditorRigblock::Load.
     std::vector<uint32_t> remaining = unknown_part_ids(recs, k);
-    if (!remaining.empty() && gamefixes::rigblock_part_guard_active()) {
+    if (!remaining.empty() && k == kMkCreature && gamefixes::rigblock_part_guard_active()) {
         uint32_t group = part_group(k);
         std::vector<uint32_t> unguarded;
         for (uint32_t id : remaining) {

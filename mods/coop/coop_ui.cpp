@@ -739,6 +739,11 @@ static void do_name_ok()
 
 static std::string g_join_line; // tests: the status line of the last join (a failed name lookup replaces it at once)
 
+static std::string mask_addr_text(const std::string& raw)
+{
+    return (g_hide_ip_fix && g_hide_ip) ? i18n::mask_ip_address(raw) : raw;
+}
+
 static void do_join(const std::string& address)
 {
     std::string addr = address;
@@ -762,7 +767,7 @@ static void do_join(const std::string& address)
     save_str("ui", "last_address", addr);
     // a name or an address without a port: the session uses the default port (net::kDefaultPort)
     bool port = addr.find(':') != std::string::npos;
-    g_join_line = std::string(T("Connecting to ", "Подключение к ")) + addr +
+    g_join_line = std::string(T("Connecting to ", "Подключение к ")) + mask_addr_text(addr) +
                   (port ? "" : ":" + std::to_string(net::kDefaultPort)) + "...";
     set_status(g_join_line, kYellow);
 }
@@ -1143,6 +1148,8 @@ static void build_dialog()
     add_label(J, {40, 286, 720, 310}, T("Or type the host's address", "Или введите адрес хоста"), kGold);
     add_label(J, {40, 320, 225, 348}, T("Address", "Адрес"), kWhite);
     D.addr_edit = add_edit(J, "address", {230, 316, 520, 348}, load_str("ui", "last_address", ""), 64);
+    if (D.addr_edit)
+        sui::set_edit_password(D.addr_edit, g_hide_ip_fix && g_hide_ip); // CORE-06: mask visible IP in streamer mode
     D.join_btn = add_button(J, "join", {540, 314, 720, 350}, T("Join", "Подключиться"),
                             [] { do_join(sui::edit_text(D.addr_edit)); });
     D.join_pw_lbl = add_label(J, {40, 360, 225, 388}, T("Password", "Пароль"), kWhite);
@@ -1171,7 +1178,7 @@ static void build_dialog()
         D.rec_rows[i] = add_button(J, nm, {40, 454.f + i * 30, 720, 482.f + i * 30}, "", [i] {
             if (!D.rec_addr[i].empty()) {
                 sui::set_edit_text(D.addr_edit, D.rec_addr[i]);
-                set_status(std::string(T("Selected ", "Выбран ")) + D.rec_addr[i], kYellow, 8);
+                set_status(std::string(T("Selected ", "Выбран ")) + mask_addr_text(D.rec_addr[i]), kYellow, 8);
                 g_dirty = true;
             }
         });
@@ -1546,6 +1553,8 @@ static void refresh_connect()
     show(D.join_pw_edit, scanning && pw_on);
     show(D.join_pw_eye, scanning && pw_on);
     text(D.join_pw_eye, g_join_pw_show ? T("Hide", "Скрыть") : T("Show", "Показать"));
+    if (D.addr_edit)
+        sui::set_edit_password(D.addr_edit, g_hide_ip_fix && g_hide_ip);
     text(D.me_line, std::string(T("Your name: ", "Ваше имя: ")) + A.name());
     auto games = A.lan_games ? A.lan_games() : std::vector<LanGame>{};
     // BUG-0183: only the first three answers were listed; with more hosts on the network (lab lanes,
@@ -3056,6 +3065,8 @@ void set_hide_ip(bool on)
 {
     g_hide_ip = on;
     save_str("ui", "hide_ip", on ? "1" : "0");
+    if (D.addr_edit)
+        sui::set_edit_password(D.addr_edit, g_hide_ip_fix && g_hide_ip);
     g_dirty = true;
 }
 
@@ -3277,7 +3288,9 @@ std::string debug_state()
         std::string cap;
         if (name == "hostpw" || name == "joinpw")
             cap.assign(sui::edit_text(w).size(), '*'); // BUG-0867: never leak raw password in uistate / logs
-        else if (name == "name" || name == "address" || name == "port" || name == "chatedit")
+        else if (name == "address")
+            cap = mask_addr_text(sui::edit_text(w)); // CORE-06: never leak raw IP when streamer mode is on
+        else if (name == "name" || name == "port" || name == "chatedit")
             cap = sui::edit_text(w);
         else
             cap = sui::caption(w);
@@ -3297,7 +3310,7 @@ std::string debug_state()
     if (A.recent_servers) {
         auto recs = A.recent_servers();
         for (size_t i = 0; i < recs.size(); i++)
-            s += "recent " + std::to_string(i) + " '" + recs[i] + "'\n";
+            s += "recent " + std::to_string(i) + " '" + mask_addr_text(recs[i]) + "'\n";
     }
     for (int i = 0; i < 4; i++)
         if (D.row_name[i] && sui::visible(D.row_name[i]))

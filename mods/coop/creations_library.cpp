@@ -92,9 +92,24 @@ struct PeerWant {
     uint8_t peer = 0;
     uint64_t hash = 0;
 };
+constexpr size_t kMaxSendQueue = kMaxListItems * 3u; // CORE-05: hold up to 3 guests x kMaxListItems without dropping
+constexpr size_t kMaxPendingWants = 512u;
 static std::deque<PeerWant> g_send_queue;
 static std::map<uint8_t, std::set<uint64_t>> g_peer_have;
 static std::set<uint8_t> g_have_sent_to;
+static std::map<uint64_t, std::set<uint8_t>> g_pending_wants; // CORE-05: wants held until host receives the PNG from another guest
+static std::map<uint64_t, uint8_t> g_session_origin_own;      // CORE-05: hashes owned by an active participant in this session
+
+static bool enqueue_send(uint8_t peer, uint64_t hash)
+{
+    for (const auto& q : g_send_queue)
+        if (q.peer == peer && q.hash == hash)
+            return true;
+    if (g_send_queue.size() >= kMaxSendQueue)
+        return false;
+    g_send_queue.push_back({peer, hash});
+    return true;
+}
 static unsigned g_sent_pngs = 0;
 static unsigned g_recv_pngs = 0;
 static unsigned g_import_ok = 0;
@@ -695,7 +710,9 @@ static ListMsg build_my_have()
             continue;
         if (g_own_pngs.count(h))
             continue;
-        m.have.push_back({h, e.source_group, 0u}); // origin_own = 0 (foreign)
+        // CORE-05: preserve origin_own=1 when offering active session participants' own creations from host cache.
+        uint8_t flags = (is_host() && g_session_origin_own.count(h)) ? 1u : 0u;
+        m.have.push_back({h, e.source_group, flags});
     }
     return m;
 }
@@ -735,7 +752,8 @@ static bool load_png_to_send(uint64_t hash, PngMsg& out)
             return false;
         out.hash = hash;
         out.group = it->second.source_group;
-        out.flags = 0u; // foreign
+        // CORE-05: preserve origin_own=1 when host forwards an active session participant's own creation.
+        out.flags = (is_host() && g_session_origin_own.count(hash)) ? 1u : 0u;
         out.sender = it->second.sender;
         out.name = it->second.name;
         out.png = std::move(png);
@@ -795,6 +813,8 @@ void library_shutdown()
     g_send_queue.clear();
     g_peer_have.clear();
     g_have_sent_to.clear();
+    g_pending_wants.clear();
+    g_session_origin_own.clear();
 }
 
 bool library_kind_on(uint8_t kind)
@@ -868,6 +888,8 @@ void library_message(uint8_t kind, uint8_t from, uint8_t owner, const std::vecto
             for (const auto& it : m.have) {
                 g_peer_have[from].insert(it.hash);
                 bool origin_own = (it.flags & 1u) != 0;
+                if (is_host() && from != 0 && origin_own)
+                    g_session_origin_own[it.hash] = from;
                 if (g_state.should_want(it.hash, origin_own, g_allow_foreign) && want.want.size() < kMaxListItems)
                     want.want.push_back(it.hash);
             }
@@ -887,17 +909,22 @@ void library_message(uint8_t kind, uint8_t from, uint8_t owner, const std::vecto
         }
         if (m.subkind == kListWant) {
             for (uint64_t h : m.want) {
-                if (g_send_queue.size() >= 64)
-                    break;
                 if (g_own_pngs.count(h) || g_state.entries.count(h)) {
-                    bool dup = false;
-                    for (const auto& q : g_send_queue)
-                        if (q.peer == from && q.hash == h) {
-                            dup = true;
-                            break;
-                        }
-                    if (!dup)
-                        g_send_queue.push_back({from, h});
+                    if (!enqueue_send(from, h))
+                        break;
+                } else if (is_host()) {
+                    // CORE-05: host relayed Guest A's Have before Guest A's PNG arrived; retain Guest B's Want
+                    // and fulfill it as soon as the PNG reaches the host.
+                    bool another_has = g_session_origin_own.count(h) > 0;
+                    if (!another_has) {
+                        for (const auto& [pid, hs] : g_peer_have)
+                            if (pid != from && hs.count(h)) {
+                                another_has = true;
+                                break;
+                            }
+                    }
+                    if (another_has && (g_pending_wants.count(h) || g_pending_wants.size() < kMaxPendingWants))
+                        g_pending_wants[h].insert(from);
                 }
             }
             return;
@@ -910,6 +937,8 @@ void library_message(uint8_t kind, uint8_t from, uint8_t owner, const std::vecto
         if (!decode_png_msg(data.data(), data.size(), pm))
             return;
         bool origin_own = (pm.flags & 1u) != 0;
+        if (is_host() && from != 0 && origin_own)
+            g_session_origin_own[pm.hash] = from;
         if (!g_state.should_want(pm.hash, origin_own, g_allow_foreign))
             return;
         std::string sender = pm.sender.empty() && C.name_of ? C.name_of(owner) : pm.sender;
@@ -918,6 +947,34 @@ void library_message(uint8_t kind, uint8_t from, uint8_t owner, const std::vecto
             g_recv_pngs++;
             H->log(M, SK_INFO, "library: received PNG %016llx '%s' from %s (%u bytes)", (unsigned long long)pm.hash,
                    disp_name.c_str(), sender.c_str(), (unsigned)pm.png.size());
+            // CORE-05: fulfill any pending wants from other guests and re-announce origin_own PNGs to guests
+            // that did not already request or hold this hash.
+            if (is_host() && C.sess) {
+                std::set<uint8_t> queued;
+                if (auto pw = g_pending_wants.find(pm.hash); pw != g_pending_wants.end()) {
+                    for (uint8_t peer : pw->second) {
+                        if (peer != 0 && peer != from && peer_reads_lib(peer)) {
+                            enqueue_send(peer, pm.hash);
+                            queued.insert(peer);
+                        }
+                    }
+                    g_pending_wants.erase(pw);
+                }
+                if (origin_own) {
+                    ListMsg announce;
+                    announce.subkind = kListHave;
+                    announce.have.push_back({pm.hash, pm.group, 1u});
+                    std::vector<uint8_t> wire = encode_list(announce);
+                    uint32_t wid = fnv(wire.data(), wire.size());
+                    for (const auto& p : C.sess->players()) {
+                        if (p.id == 0 || p.id == from || !peer_reads_lib(p.id) || queued.count(p.id))
+                            continue;
+                        if (auto ph = g_peer_have.find(p.id); ph != g_peer_have.end() && ph->second.count(pm.hash))
+                            continue;
+                        send_lib_payload(p.id, library::kKindLibList, wid, wire);
+                    }
+                }
+            }
         }
     }
 }
@@ -933,6 +990,19 @@ void library_leave(uint8_t id)
     g_have_sent_to.erase(id);
     g_peer_have.erase(id);
     std::erase_if(g_send_queue, [id](const PeerWant& pw) { return pw.peer == id; });
+    for (auto it = g_pending_wants.begin(); it != g_pending_wants.end();) {
+        it->second.erase(id);
+        if (it->second.empty())
+            it = g_pending_wants.erase(it);
+        else
+            ++it;
+    }
+    for (auto it = g_session_origin_own.begin(); it != g_session_origin_own.end();) {
+        if (it->second == id)
+            it = g_session_origin_own.erase(it);
+        else
+            ++it;
+    }
 }
 
 void library_end()
@@ -941,6 +1011,8 @@ void library_end()
     g_send_queue.clear();
     g_peer_have.clear();
     g_have_sent_to.clear();
+    g_pending_wants.clear();
+    g_session_origin_own.clear();
 }
 
 void library_on_partner_records(const std::string& sender, const std::string& creation_name, uint32_t group,

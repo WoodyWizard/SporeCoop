@@ -122,11 +122,11 @@ enum class InfluenceAction : uint8_t {
 inline bool valid_stage(Stage s) { return (uint8_t)s < kStages; }
 inline bool valid_player(uint8_t id) { return id < kMaxPlayers; }
 
-// BUG-1579: Influence purchase gate and per-stage display price scaling (Creature DNA 1x, Tribe food 1x,
+// BUG-1579 / RTS-11: Influence purchase gate and per-stage display price scaling (Creature DNA 1x, Tribe food 1x,
 // Civ Sporebucks 10x, Space Sporebucks 200x).
-inline bool can_buy_influence_in_stage(Stage st, bool has_hook)
+inline bool can_buy_influence_in_stage(Stage st, bool has_hook, bool is_rivals = true)
 {
-    return valid_stage(st) && st != Stage::Cell && has_hook;
+    return valid_stage(st) && st != Stage::Cell && has_hook && is_rivals;
 }
 
 inline int32_t stage_influence_buy_price(Stage st, int32_t base_price)
@@ -380,6 +380,28 @@ struct Relations {
         break_notices.clear();
     }
 
+    // CORE-03: clear all pair relations, proposals, and break notices referencing a departed slot.
+    void clear_player(uint8_t id)
+    {
+        if (!valid_player(id))
+            return;
+        for (int j = 0; j < kMaxPlayers; j++) {
+            matrix[id][j] = Relation::Neutral;
+            matrix[j][id] = Relation::Neutral;
+            allied_since[id][j] = 0.0;
+            allied_since[j][id] = 0.0;
+            has_allied_since[id][j] = false;
+            has_allied_since[j][id] = false;
+        }
+        proposals.erase(std::remove_if(proposals.begin(), proposals.end(),
+                                       [id](const Proposal& p) { return p.from == id || p.to == id; }),
+                        proposals.end());
+        break_notices.erase(
+            std::remove_if(break_notices.begin(), break_notices.end(),
+                           [id](const BreakNotice& n) { return n.a == id || n.b == id || n.initiator == id; }),
+            break_notices.end());
+    }
+
     Relation get(uint8_t a, uint8_t b) const
     {
         if (!valid_player(a) || !valid_player(b) || a == b)
@@ -610,6 +632,18 @@ struct Influence {
         protections.clear();
     }
 
+    // CORE-03: clear balance, buy counter, and NPC protections for a departed slot.
+    void clear_player(uint8_t id)
+    {
+        if (!valid_player(id))
+            return;
+        balance[id] = 0;
+        buys[id] = 0;
+        protections.erase(std::remove_if(protections.begin(), protections.end(),
+                                         [id](const Protection& p) { return p.owner == id; }),
+                          protections.end());
+    }
+
     int32_t buy_cost(uint8_t player, int32_t base = kDefaultInfluenceBuyBase) const
     {
         if (!valid_player(player) || base <= 0)
@@ -826,6 +860,17 @@ struct Race {
         if (!catchup_active)
             return false;
         return check_all_finished(remaining_active_players);
+    }
+
+    // CORE-03: clear a departed slot's progress/rank so a newcomer reusing that slot never inherits them.
+    void clear_player(uint8_t id)
+    {
+        if (!valid_player(id))
+            return;
+        players[id] = PlayerProgress{};
+        players[id].player_id = id;
+        if (winner == id)
+            winner = 255;
     }
 
     // Returns assigned rank (1..4), or 0 if invalid.
@@ -1169,14 +1214,28 @@ struct State {
         rev = 0;
     }
 
-    // Resets stage-scoped Race and Influence only when entering a different real gameplay stage.
-    // Editor round-trips (Stage -> Editor(None) -> same Stage) never reset Race or Influence (BUG-1551).
-    bool on_stage_enter(Stage to_s, const bool present[kMaxPlayers] = nullptr)
+    // CORE-03: wipe all slot-scoped state for a departed player so slot reuse never leaks state.
+    void clear_player_slot(uint8_t id)
     {
-        if (!valid_stage(to_s) || to_s == race.stage)
+        if (!valid_player(id))
+            return;
+        rel.clear_player(id);
+        chronicle.totals[id] = 0;
+        inf.clear_player(id);
+        race.clear_player(id);
+    }
+
+    // Resets stage-scoped Race and Influence when entering a different real gameplay stage,
+    // or when force_reset is set (EARLY-04: switching to a genuinely different world/save in the same stage).
+    // Editor round-trips (Stage -> Editor(None) -> same Stage, same world) never reset Race or Influence (BUG-1551).
+    bool on_stage_enter(Stage to_s, const bool present[kMaxPlayers] = nullptr, bool force_reset = false)
+    {
+        if (!valid_stage(to_s) || (!force_reset && to_s == race.stage))
             return false;
         race.reset(to_s);
         inf.reset_stage();
+        if (force_reset)
+            draft.reset_active();
         if (present) {
             for (int i = 0; i < kMaxPlayers; i++)
                 race.players[i].present = present[i];

@@ -2177,11 +2177,30 @@ COOP_FIX("game.air_culled", "BUG-1082", g_air_culled_fix,
          "a creature the mod holds in the air (a partner's, a mirror, a proxy) stays there off the screen too");
 static uint32_t g_air_culled_lifts = 0;
 uint32_t air_culled_lifts() { return g_air_culled_lifts; }
+// CORE-04: validate live creature listing, readability, mIsDestroyed and serial before touching an AirHold.
+static bool air_hold_live(const AirHold& h)
+{
+    if (!creature_listed(h.c) || !skg::readable(h.c, 0x28) || !object_alive(h.c))
+        return false;
+    if (g_air_live_fix && h.serial && object_serial(h.c) != h.serial)
+        return false;
+    return true;
+}
+
 static void air_culled_apply()
 {
-    for (auto& h : g_air) {
-        if (!object_alive(h.c) || (h.serial && object_serial(h.c) != h.serial))
+    for (size_t i = 0; i < g_air.size();) {
+        AirHold& h = g_air[i];
+        if (!air_hold_live(h)) {
+            if (g_air_live_fix) {
+                g_air_stale++;
+                g_air.erase(g_air.begin() + i);
+                continue;
+            }
+            i++;
             continue;
+        }
+        i++;
         net::Vec3 p = position(h.c);
         float r = std::sqrt(p.x * p.x + p.y * p.y + p.z * p.z), rh = std::sqrt(h.pos.x * h.pos.x + h.pos.y * h.pos.y + h.pos.z * h.pos.z);
         if (r < 1.f || rh - r < 0.5f)
@@ -2336,9 +2355,12 @@ static void air_reassert(void* c, int where)
 {
     for (size_t i = 0; i < g_air.size(); i++)
         if (AirHold& h = g_air[i]; h.c == c) {
-            if (g_air_live_fix && h.serial && object_serial(c) != h.serial) { // BUG-0995: another creature there now
-                g_air_stale++;
-                g_air.erase(g_air.begin() + i);
+            // CORE-04: h_AcPlay can pass a stale h.c when AnimatedCreature* is reused after creature destroy.
+            if (!air_hold_live(h)) { // BUG-0995: dead or another creature there now
+                if (g_air_live_fix) {
+                    g_air_stale++;
+                    g_air.erase(g_air.begin() + i);
+                }
                 return;
             }
             if (!grounded(c))
@@ -2887,6 +2909,8 @@ void note_destroyed(void* obj)
 {
     if (g_live.erase(obj))
         g_live_destroys++;
+    if (g_air_live_fix && !g_air.empty())
+        air_hold(obj, false); // CORE-04: drop air hold immediately on DestroyInstance
 }
 void note_created() { g_live_dirty = true; }
 LiveScope::LiveScope()
