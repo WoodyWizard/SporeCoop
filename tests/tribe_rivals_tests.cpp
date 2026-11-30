@@ -763,6 +763,47 @@ static void test_bug1608_local_notices_and_chief_ko_debounce()
     CHECK(!host_chief_ko_state(false, false, 0, true, true));
 }
 
+static void test_bug1620_guest_pop_cap_and_hut_tier()
+{
+    printf("BUG-1620: guest Tribe Rivals MaxPopulation override, hut tier progression & post-deduction baby forward\n");
+    // Hut tier progression from subjugated NPC tribes: 0->0 (cap 6), 1->1 (cap 9), >=2->2 (cap 12)
+    CHECK(tribe_hut_tier_for_progress(-1) == 0u);
+    CHECK(tribe_hut_tier_for_progress(0) == 0u);
+    CHECK(tribe_hut_tier_for_progress(1) == 1u);
+    CHECK(tribe_hut_tier_for_progress(2) == 2u);
+    CHECK(tribe_hut_tier_for_progress(5) == 2u);
+    CHECK(tribe_pop_cap(tribe_hut_tier_for_progress(0)) == 6);
+    CHECK(tribe_pop_cap(tribe_hut_tier_for_progress(1)) == 9);
+    CHECK(tribe_pop_cap(tribe_hut_tier_for_progress(2)) == 12);
+
+    // cTribe_MaxPopulation override replaces NPC archetype cap (e.g. 4) on player-owned tribes only
+    CHECK(override_tribe_max_population(true, true, true, 0u, 4) == 6);
+    CHECK(override_tribe_max_population(true, true, true, 1u, 4) == 9);
+    CHECK(override_tribe_max_population(true, true, true, 2u, 4) == 12);
+    // Unowned NPC tribes keep native cap (4)
+    CHECK(override_tribe_max_population(true, true, false, 0u, 4) == 4);
+    // Inactive Rivals or fix OFF keeps native cap (4) for A/B testing
+    CHECK(override_tribe_max_population(false, true, true, 0u, 4) == 4);
+    CHECK(override_tribe_max_population(true, false, true, 0u, 4) == 4);
+
+    // Guest forward in h_BabyBorn gates on pop cap only (NOT post-deduction food balance)
+    CHECK(can_guest_forward_baby(4, 0u).allowed);
+    CHECK(can_guest_forward_baby(5, 0u).allowed);
+    CHECK(!can_guest_forward_baby(6, 0u).allowed);
+    CHECK(can_guest_forward_baby(6, 1u).allowed);
+    CHECK(can_guest_forward_baby(8, 1u).allowed);
+    CHECK(!can_guest_forward_baby(9, 1u).allowed);
+    CHECK(can_guest_forward_baby(11, 2u).allowed);
+    CHECK(!can_guest_forward_baby(12, 2u).allowed);
+
+    // Member counting excludes dead non-chieftain corpses, includes live citizens and KO chieftain
+    CHECK(count_pop_member(false, 50.0f, false));
+    CHECK(count_pop_member(false, 10.0f, true));
+    CHECK(count_pop_member(true, 0.0f, true));   // knocked-out chieftain still occupies a slot
+    CHECK(!count_pop_member(true, 0.0f, false)); // dead regular villager corpse does not
+    CHECK(!count_pop_member(false, 0.0f, false));
+}
+
 int main()
 {
     test_pick_rival_tribe();
@@ -786,6 +827,7 @@ int main()
     test_bug1580_alliance_buy_influence_sell_and_ko();
     test_bug1585_npc_hut_conquest_goal_listener();
     test_bug1608_local_notices_and_chief_ko_debounce();
+    test_bug1620_guest_pop_cap_and_hut_tier();
     if (g_fail) {
         printf("tribe_rivals_tests: %d FAILED\n", g_fail);
         return 1;

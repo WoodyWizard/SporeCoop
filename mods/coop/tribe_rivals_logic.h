@@ -616,6 +616,50 @@ inline BabySpawnCheck can_spawn_tribe_baby(int cur_members, uint32_t hut_tier, i
     return {true, cap, ""};
 }
 
+// ---------------- BUG-1620: Guest Tribe Rivals pop cap, hut tier progression, and baby forward ----------------
+// Maps a player's subjugated (allied or conquered) NPC tribe count to Tribe hut tier (cTribe +0x38):
+//   0 -> tier 0 (pop cap 6)
+//   1 -> tier 1 (pop cap 9)
+// >=2 -> tier 2 (pop cap 12)
+inline uint32_t tribe_hut_tier_for_progress(int subjugated)
+{
+    if (subjugated <= 0)
+        return 0u;
+    if (subjugated == 1)
+        return 1u;
+    return 2u;
+}
+
+// cTribe::MaxPopulation (0x00C8EC70) checks cTribe+0x550 (mTribeArchetype 1..31) BEFORE IsPlayerOwned,
+// returning the NPC archetype's smaller cap (e.g. 4) on taken-over guest tribes. In Tribe Rivals,
+// override MaxPopulation for every player-owned tribe to its hut-tier 6/9/12 cap.
+inline int override_tribe_max_population(bool fix_on, bool rivals_active, bool player_owned, uint32_t hut_tier,
+                                         int native_cap)
+{
+    if (fix_on && rivals_active && player_owned)
+        return tribe_pop_cap(hut_tier);
+    return native_cap;
+}
+
+// Guest-side check inside h_BabyBorn (which fires 5-8s AFTER Spore's Add Baby click at 0x00CDC871 already
+// deducted 10 food locally): gate ONLY on pop cap, never re-check food >= 10 on the post-deduction guest
+// balance (the host authoritatively verifies & deducts food in handle_guest_baby).
+inline BabySpawnCheck can_guest_forward_baby(int cur_members, uint32_t hut_tier)
+{
+    int cap = tribe_pop_cap(hut_tier);
+    if (cur_members >= cap)
+        return {false, cap, "pop_cap"};
+    return {true, cap, ""};
+}
+
+// Count living citizens (adults + babies) plus a recovering knocked-out chieftain; exclude dead non-chieftain corpses.
+inline bool count_pop_member(bool dead, float hp, bool is_chieftain)
+{
+    if (is_chieftain)
+        return true;
+    return !dead && hp > 0.0f;
+}
+
 // tribe::o_Form returns bool in AL (upper EAX bits may be stale non-zero garbage): confirm real tribe-list growth.
 inline bool npc_tribe_formed(size_t tribes_before, size_t tribes_after)
 {

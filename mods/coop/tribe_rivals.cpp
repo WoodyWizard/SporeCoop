@@ -86,6 +86,10 @@ static bool g_tribe_local_notices_fix = true;
 COOP_FIX("rivals.tribe_local_notices", "BUG-1608", g_tribe_local_notices_fix,
          "tribe: route personal Tribe Rivals notices (chieftain KO/recovery, PvP shield, draft payouts, hints) to local feed instead of global broadcast and debounce KO notices");
 
+static bool g_tribe_guest_pop_cap_fix = true;
+COOP_FIX("rivals.tribe_guest_pop_cap", "BUG-1620", g_tribe_guest_pop_cap_fix,
+         "tribe: override cTribe_MaxPopulation on player-owned rival tribes to 6/9/12 hut-tier cap, upgrade hut tier & HUD cap from subjugated NPCs, and avoid post-deduction guest food double-check in BabyBorn");
+
 static void local_notice(const std::string& msg)
 {
     if (should_use_local_feed_for_personal_notice(g_tribe_local_notices_fix)) {
@@ -135,6 +139,8 @@ static uintptr_t a_CreatureCreate = 0;
 static uintptr_t a_GetDomHerd = 0;
 static uintptr_t a_SimCamGet = 0;
 static uintptr_t a_SimCamGoTo = 0;
+static uintptr_t a_MaxPop = 0;
+static uintptr_t a_TribeHudPtr = 0;
 
 constexpr uint32_t kTribeNoun = 0x18C6D19u;
 constexpr uint32_t kCitizenNoun = 0x18EB4B7u;
@@ -424,6 +430,9 @@ static uint32_t g_rival_mission_blocked = 0;
 static uint32_t g_tools_sold = 0;
 static uint32_t g_peace_aggro_cleared = 0;
 static uint32_t g_sleep_suppressed = 0;
+static uint32_t g_pop_cap_overrides = 0; // BUG-1620
+static uint32_t g_hut_upgrades = 0;      // BUG-1620
+static int g_guest_subjugated = 0;       // BUG-1620
 static uint32_t g_last_npc_count = 0;
 static int g_last_win_needed = 1;
 
@@ -544,16 +553,16 @@ uint8_t owner_of_tribe(void* t)
         return kNoOwner;
     }
     if (is_guest()) {
+        if (g_swapped && t == g_my_tribe && tribe_alive(g_my_tribe, g_my_tribe_serial))
+            return my_id();
+        if (g_swapped && t == orig_pt_live())
+            return 0;
         uint32_t tp = tribe_pol(t);
         net::Vec3 pos = tribe::tribe_pos(t);
         for (const auto& e : g_guest_assign) {
             if ((e.tribe_pol && tp == e.tribe_pol) || net::dist(pos, {e.x, e.y, e.z}) < 25.0f)
                 return e.player_id;
         }
-        if (g_swapped && t == g_my_tribe && tribe_alive(g_my_tribe, g_my_tribe_serial))
-            return my_id();
-        if (g_swapped && t == orig_pt_live())
-            return 0;
     }
     return kNoOwner;
 }
@@ -597,6 +606,50 @@ static uint8_t owner_of_pol(uint32_t pol)
 }
 
 // ---- Hooks ----
+using MaxPop_t = int(SK_THISCALL*)(void*);
+static MaxPop_t o_MaxPop = nullptr;
+static int SK_THISCALL h_MaxPop(void* t)
+{
+    int native = o_MaxPop ? o_MaxPop(t) : 6;
+    if (!g_tribe_guest_pop_cap_fix || !t || !active())
+        return native;
+    bool owned = is_player_owned_tribe(t);
+    int cap = override_tribe_max_population(true, true, owned, tribe_hut_tier(t), native);
+    if (owned && cap != native)
+        g_pop_cap_overrides++;
+    return cap;
+}
+
+static void sync_hud_pop_cap(void* t)
+{
+    if (!g_tribe_guest_pop_cap_fix || !t || !a_TribeHudPtr || !skg::readable((void*)a_TribeHudPtr, 4))
+        return;
+    void* hud = *(void**)a_TribeHudPtr;
+    if (hud && skg::readable(hud, 0x14)) {
+        int cap = tribe_pop_cap(tribe_hut_tier(t));
+        if (F<int>(hud, 0x10) != cap)
+            F<int>(hud, 0x10) = cap;
+    }
+}
+
+static void sync_tribe_hut_tier(void* t, uint8_t pid, int subjugated, bool update_hud)
+{
+    if (!g_tribe_guest_pop_cap_fix || !t || !skg::readable(t, 0x3C))
+        return;
+    uint32_t cur = tribe_hut_tier(t);
+    uint32_t want = tribe_hut_tier_for_progress(subjugated);
+    if (want > cur) {
+        F<uint32_t>(t, 0x38) = want;
+        g_hut_upgrades++;
+        if (H && M)
+            H->log(M, SK_INFO,
+                   "tribe_rivals: upgraded player %u tribe %p hut tier %u -> %u (pop cap %d, subjugated=%d, BUG-1620)",
+                   (unsigned)pid, t, cur, want, tribe_pop_cap(want), subjugated);
+    }
+    if (update_hud)
+        sync_hud_pop_cap(t);
+}
+
 using PlannerUpdate_t = void(SK_THISCALL*)(void*, uint32_t, uint32_t);
 static PlannerUpdate_t o_PlannerUpdate = nullptr;
 static void SK_THISCALL h_PlannerUpdate(void* planner, uint32_t dt_lo, uint32_t dt_hi)
@@ -1327,6 +1380,8 @@ static void apply_guest_perspective()
     }
     // BUG-1580: Sync species slot & diet on Guest for own tribe and all rival tribes immediately after perspective swap.
     guest_sync_species();
+    // BUG-1620: Sync guest own tribe hut tier (+0x38) and Tribe HUD cap (+0x10) right after swap.
+    sync_tribe_hut_tier(target, me, g_guest_subjugated, true);
 }
 
 // ---- Wire send helpers (MSG_RIVALS_FACTION = 81, Stage::Tribe) ----
@@ -1390,15 +1445,21 @@ static void host_sync_npc_rels_to_guests()
         if (pl.id == 0 || !rivals::valid_player(pl.id))
             continue;
         std::vector<NpcRelEntry> list;
+        int sub = 0;
         for (void* t : npcs) {
             uint32_t np = tribe_pol(t);
             if (!np)
                 continue;
             net::Vec3 p = tribe::tribe_pos(t);
             NpcRel r = g_npc_rels.get(pl.id, np);
+            if (r == NpcRel::Allied || r == NpcRel::Conquered)
+                sub++;
             bool prot = rivals::is_npc_protected(pl.id, np);
             list.push_back({np, p.x, p.y, p.z, r, prot});
         }
+        // BUG-1620: Upgrade host-side guest tribe tier BEFORE sending SK_NPC_RELS so host is never behind guest.
+        if (void* gt = tribe_of_player(pl.id))
+            sync_tribe_hut_tier(gt, pl.id, sub, false);
         net::Writer w;
         write_npc_rels(w, pl.id, list);
         rivals::send_faction_to(pl.id, rivals::Stage::Tribe, wire::rivals_faction::SK_NPC_RELS, w);
@@ -1717,6 +1778,7 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             }
         }
         // BUG-1587: Reflect guest's own allied/conquered NPC count on the native Tribe progress bar (+0x10F0/+0x10F4).
+        g_guest_subjugated = my_subjugated;
         if (g_tribe_alliance_sync_fix) {
             void* nm = game::noun_manager();
             void* cp = (nm && skg::readable((uint8_t*)nm + 0x74, 4)) ? F<void*>(nm, 0x74) : nullptr;
@@ -1725,6 +1787,9 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                 *(float*)((uint8_t*)cp + 0x10F4) = (float)std::max(1, g_last_win_needed);
             }
         }
+        // BUG-1620: Upgrade guest's own tribe hut tier (+0x38) and HUD pop cap (+0x10) from subjugated NPC count.
+        if (my_t)
+            sync_tribe_hut_tier(my_t, my_id(), my_subjugated, true);
         return;
     }
     if (subkind == SK_GIFT && is_host() && from != 0) {
@@ -1829,7 +1894,22 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
 
 static int live_tribe_members(void* t);
 
-// ---- Host guest baby purchase in own tribe (BUG-1580: strict 6/9/12 pop cap enforcement) ----
+static int counted_tribe_members(void* t)
+{
+    if (!t)
+        return 0;
+    void* ch = skg::readable(t, 0x120) ? F<void*>(t, 0x11C) : nullptr;
+    int n = 0;
+    for (void* c : tribe::members(t)) {
+        if (!c)
+            continue;
+        if (count_pop_member(game::is_dead(c), game::health(c), c == ch))
+            n++;
+    }
+    return n;
+}
+
+// ---- Host guest baby purchase in own tribe (BUG-1580 / BUG-1620: 6/9/12 pop cap without guest food double-check) ----
 bool can_local_buy_baby()
 {
     if (!active())
@@ -1837,6 +1917,11 @@ bool can_local_buy_baby()
     void* mt = tribe_of_player(my_id());
     if (!mt)
         return false;
+    if (g_tribe_guest_pop_cap_fix) {
+        // BUG-1620: h_BabyBorn runs 5-8s AFTER Spore's Add Baby click (0x00CDC871) already deducted 10 food
+        // locally; only gate on pop cap here and let host handle_guest_baby authoritatively check & deduct food.
+        return can_guest_forward_baby(counted_tribe_members(mt), tribe_hut_tier(mt)).allowed;
+    }
     int cur = std::max(live_tribe_members(mt), (int)tribe::members(mt).size());
     return can_spawn_tribe_baby(cur, tribe_hut_tier(mt), tribe_food(mt), 10).allowed;
 }
@@ -1849,7 +1934,8 @@ bool handle_guest_baby(uint8_t from, float /*x*/, float /*y*/, float /*z*/)
     if (!gt)
         return true; // swallow in rivals mode if guest tribe not assigned yet
     constexpr int32_t cost = 10;
-    int cur_pop = std::max(live_tribe_members(gt), (int)tribe::members(gt).size());
+    int cur_pop = g_tribe_guest_pop_cap_fix ? counted_tribe_members(gt)
+                                            : std::max(live_tribe_members(gt), (int)tribe::members(gt).size());
     uint32_t tier = tribe_hut_tier(gt);
     auto chk = can_spawn_tribe_baby(cur_pop, tier, tribe_food(gt), cost);
     if (!chk.allowed) {
@@ -2355,6 +2441,8 @@ static void host_eval_tick(double now)
         if (!present[p])
             continue;
         void* pt = tribe_of_player((uint8_t)p);
+        if (pt)
+            sync_tribe_hut_tier(pt, (uint8_t)p, ev.subjugated[p], p == 0);
         rivals::PlayerProgress prog;
         prog.player_id = (uint8_t)p;
         prog.present = true;
@@ -2806,6 +2894,7 @@ static void reset_runtime(bool restore_game)
     g_last_guest_pvp_rel = 0.0;
     g_last_auto_form = 0.0;
     g_auto_form_count = 0;
+    g_guest_subjugated = 0;
     g_last_npc_count = 0;
     g_last_win_needed = 1;
 }
@@ -2871,6 +2960,8 @@ void tick(double now)
         if (g_swapped && now - g_last_guest_pvp_rel >= 1.0) {
             g_last_guest_pvp_rel = now;
             sync_pvp_native_relations();
+            if (void* mt = tribe_of_player(my_id()))
+                sync_tribe_hut_tier(mt, my_id(), g_guest_subjugated, true);
         }
     }
 }
@@ -2919,7 +3010,11 @@ void init(const SkHost* host, SkMod* mod, net::Session* sess)
     a_TribeGoalListener = H->sym("SporeCoop::TribeGame_GoalListener");
     a_SimCamGet = H->sym("SporeCoop::SimCamera_Get");
     a_SimCamGoTo = H->sym("SporeCoop::SimCamera_GoToPoint");
+    a_MaxPop = H->sym("SporeCoop::cTribe_MaxPopulation");
+    a_TribeHudPtr = H->sym("SporeCoop::TribeHud_ptr");
 
+    if (a_MaxPop)
+        H->hook_create(M, (void*)a_MaxPop, (void*)h_MaxPop, (void**)&o_MaxPop);
     if (a_PlannerUpdate)
         H->hook_create(M, (void*)a_PlannerUpdate, (void*)h_PlannerUpdate, (void**)&o_PlannerUpdate);
     if (a_HutTD)
@@ -2961,22 +3056,32 @@ void init(const SkHost* host, SkMod* mod, net::Session* sess)
 
 std::string status_summary()
 {
-    char b[560];
+    char b[700];
     void* mt = tribe_of_player(my_id());
+    int my_max_pop = (mt && a_MaxPop) ? thiscall<int>(a_MaxPop, mt) : 0;
+    int hud_cap = -1;
+    if (a_TribeHudPtr && skg::readable((void*)a_TribeHudPtr, 4)) {
+        void* hud = *(void**)a_TribeHudPtr;
+        if (hud && skg::readable(hud, 0x14))
+            hud_cap = F<int>(hud, 0x10);
+    }
     snprintf(b, sizeof b,
              "tribe_rivals: fix=%d active=%d swapped=%d orig_pt=%p my_tribe=%p my_pol=%08X my_food=%d "
+             "my_tier=%u my_max_pop=%d hud_cap=%d pop_cap_fix=%d pop_overrides=%u hut_upgrades=%u "
              "planner_skipped=%u pvp_hits=%u pvp_blocked=%u hut_clamped=%u tool_pvp=%u conquer_blocked=%u "
              "gifts=%u raids=%u inf_earned=%u draft_unlocked=%u draft_payouts=%u species_swaps=%u "
              "pack_pets_spawned=%u pop_go_blocked=%u wipes=%u recovered=%u immune_blocked=%u immune_broken=%u "
              "polish=%d local_notices=%d foodmat_blocked=%u babies_capped=%u mission_blocked=%u tools_sold=%u peace_cleared=%u "
              "sleep_suppressed=%u npcs=%u win_needed=%d\n",
              (int)g_rivals_tribe_fix, (int)active(), (int)g_swapped, g_orig_pt, mt, tribe_pol(mt),
-             mt ? tribe_food(mt) : 0, g_planner_skipped, g_pvp_hits, g_pvp_blocked, g_hut_clamped, g_tool_pvp_hits,
-             g_conquer_blocked, g_gifts_done, g_raids_done, g_inf_earned, g_draft_unlocked, g_draft_payouts_applied,
-             g_species_swaps, g_pack_pets_spawned, g_pop_gameover_blocked, g_wipes_detected, g_wipes_recovered,
-             g_immune_blocked, g_immune_broken, (int)g_tribe_polish_fix, (int)g_tribe_local_notices_fix,
-             g_foodmat_blocked, g_babies_capped, g_rival_mission_blocked, g_tools_sold, g_peace_aggro_cleared,
-             g_sleep_suppressed, g_last_npc_count, g_last_win_needed);
+             mt ? tribe_food(mt) : 0, mt ? tribe_hut_tier(mt) : 0u, my_max_pop, hud_cap,
+             (int)g_tribe_guest_pop_cap_fix, g_pop_cap_overrides, g_hut_upgrades, g_planner_skipped, g_pvp_hits,
+             g_pvp_blocked, g_hut_clamped, g_tool_pvp_hits, g_conquer_blocked, g_gifts_done, g_raids_done,
+             g_inf_earned, g_draft_unlocked, g_draft_payouts_applied, g_species_swaps, g_pack_pets_spawned,
+             g_pop_gameover_blocked, g_wipes_detected, g_wipes_recovered, g_immune_blocked, g_immune_broken,
+             (int)g_tribe_polish_fix, (int)g_tribe_local_notices_fix, g_foodmat_blocked, g_babies_capped,
+             g_rival_mission_blocked, g_tools_sold, g_peace_aggro_cleared, g_sleep_suppressed, g_last_npc_count,
+             g_last_win_needed);
     std::string out = b;
     double now = H ? H->time_seconds() : 0.0;
     if (is_host() && active()) {
