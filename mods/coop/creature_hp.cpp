@@ -11,9 +11,12 @@
 #include <unordered_map>
 #include <vector>
 
+#include "creature_rivals.h"
 #include "fixes.h"
 #include "game.h"
 #include "max_hp_rule.h"
+#include "npc.h"
+#include "rivals.h"
 #include "view_centres.h"
 #include "net/interp.h"
 #include "sporekit_game.hpp"
@@ -258,7 +261,8 @@ void tick()
             g_party_species[n++] = sp;
         };
         add(game::avatar());
-        if (C.puppet_of)
+        // EARLY-12: in Creature Rivals, never treat rival players' species as our own player species.
+        if (!creature_rivals::active() && C.puppet_of)
             for (uint8_t id = 0; id < 8; id++)
                 if (void* p = C.puppet_of(id))
                     if (game::is_puppet(p))
@@ -310,20 +314,67 @@ COOP_FIX("npc.pack_defends_partner", "BUG-0735", g_pack_defends, "creature: the 
 static uintptr_t a_CmdStim, a_CanDefend;
 static constexpr float kDefendRange = 80.f; // (the game's relay has no range; PosseMemberCanDefend decides)
 static uint32_t g_defends, g_defend_posts;
-static std::unordered_map<void*, double> g_defend_at; // attacker -> the last time the pack was sent at it
+static std::unordered_map<uint64_t, double> g_defend_at; // (attacker, victim_pid) -> last defend stimulus time
 
-void pack_defend(void* puppet, void* attacker)
+static uint8_t rivals_pack_member_owner(void* c)
 {
-    if (!g_pack_defends || !a_CmdStim || !a_CanDefend || !puppet || !attacker || attacker == game::avatar() ||
-        game::is_puppet(attacker) || host_party(attacker) || !game::in_creature_stage())
+    int hid = npc::host_id(c);
+    if (hid >= 0) {
+        uint8_t po = npc::pack_owner_of((uint16_t)hid);
+        if (po >= 1 && po < rivals::kMaxPlayers)
+            return po;
+    }
+    return 0; // In host cPosseSimulator and not in guest pack owners -> host's own pack
+}
+
+static uint8_t rivals_attacker_owner(void* attacker)
+{
+    if (!attacker)
+        return 255;
+    if (attacker == game::avatar())
+        return 0;
+    if (game::is_puppet(attacker)) {
+        if (C.puppet_of) {
+            for (uint8_t id = 1; id < rivals::kMaxPlayers; id++)
+                if (C.puppet_of(id) == attacker)
+                    return id;
+        }
+        return 255;
+    }
+    int hid = npc::host_id(attacker);
+    if (hid >= 0) {
+        uint8_t po = npc::pack_owner_of((uint16_t)hid);
+        if (po >= 1 && po < rivals::kMaxPlayers)
+            return po;
+    }
+    if (skg::readable(attacker, game::kFlagsOff + 4) && (skg::field<uint32_t>(attacker, game::kFlagsOff) & kPackBit))
+        return 0;
+    return creature_rivals::creature_family_owner(attacker);
+}
+
+void pack_defend(void* puppet, void* attacker, uint8_t victim_pid)
+{
+    if (!g_pack_defends || !a_CmdStim || !a_CanDefend || !puppet || !attacker || !game::in_creature_stage())
+        return;
+    bool crivals = creature_rivals::active();
+    if (crivals) {
+        if (!rivals::valid_player(victim_pid))
+            return;
+    } else {
+        if (attacker == game::avatar() || game::is_puppet(attacker) || host_party(attacker))
+            return;
+    }
+    uint8_t att_owner = crivals ? rivals_attacker_owner(attacker) : 255;
+    if (crivals && att_owner == victim_pid)
         return;
     double now = H->time_seconds();
-    auto it = g_defend_at.find(attacker);
+    uint64_t key = ((uint64_t)(uintptr_t)attacker << 3) | (uint64_t)(crivals ? (victim_pid & 7u) : 0u);
+    auto it = g_defend_at.find(key);
     if (it != g_defend_at.end() && now - it->second < 1.5)
         return;
     if (g_defend_at.size() > 64)
         g_defend_at.clear();
-    g_defend_at[attacker] = now;
+    g_defend_at[key] = now;
     void* nm = game::noun_manager();
     net::Vec3 at = game::position(puppet);
     unsigned n = 0;
@@ -332,6 +383,17 @@ void pack_defend(void* puppet, void* attacker)
         void* c = *m;
         if (!c || c == attacker || IsBadReadPtr(c, 0x1680) || game::is_dead(c) || net::dist(game::position(c), at) > kDefendRange)
             continue;
+        if (crivals) {
+            // EARLY-05: only victim_pid's own pack (or an allied player's pack) defends victim_pid,
+            // and never against the pack member's own owner or a non-hostile rival.
+            uint8_t c_owner = rivals_pack_member_owner(c);
+            if (c_owner != victim_pid && !rivals::allied(c_owner, victim_pid))
+                continue;
+            if (att_owner != 255 &&
+                (att_owner == c_owner || rivals::allied(c_owner, att_owner) ||
+                 !creature_rivals::allow_pvp_damage(c_owner, att_owner, true)))
+                continue;
+        }
         uint8_t* ai = skg::field<uint8_t*>(c, 0xB4C);
         if (!ai || IsBadReadPtr(ai, 0x200) || !skg::cdecl_call<bool>(a_CanDefend, c))
             continue;

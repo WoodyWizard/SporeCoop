@@ -26,6 +26,7 @@ constexpr float kMeatDropSpeed = 2.5f;
 constexpr uint8_t kSubPvpKill = 16;          // victim guest -> host: rival cell killed at War, drop physical meat
 constexpr uint8_t kSubFoodRollback = 17;     // host -> guest: chunk already eaten first by someone else, refund food
 constexpr uint8_t kSubRestoreProgress = 18;  // host -> guest: restore persisted Cell Rivals food & unlocked parts after rejoin (BUG-1603)
+constexpr uint8_t kSubPayoutAck = 19;        // guest -> host: ACK after applying Cell draft Creature DNA payout (EARLY-03)
 
 // Operations carried by wire::rivals_faction::SK_DRAFT_APPLY (7) for Stage::Cell.
 constexpr uint8_t kDraftOpUnlockPart = 1; // u32 part_idx (0..12)
@@ -690,6 +691,83 @@ inline bool read_restore_progress(net::Reader& r, RestoreProgressMsg& out)
         return false;
     out.food = food;
     out.parts_mask = (uint16_t)(mask & ((1u << kCellParts) - 1u));
+    return true;
+}
+
+// ---- EARLY-03: Stable-keyed Creature DNA draft payout ledger (survives disconnect/rejoin until ACKed) ----
+struct DraftPayoutLedger {
+    std::map<std::string, int32_t> by_key;
+    bool sent_this_conn[rivals::kMaxPlayers] = {};
+
+    void clear()
+    {
+        by_key.clear();
+        for (int i = 0; i < rivals::kMaxPlayers; i++)
+            sent_this_conn[i] = false;
+    }
+
+    void add(const std::string& key, int32_t amount)
+    {
+        if (key.empty() || amount <= 0)
+            return;
+        int64_t next = (int64_t)by_key[key] + (int64_t)amount;
+        by_key[key] = (int32_t)std::clamp<int64_t>(next, 0, kMaxDna);
+    }
+
+    int32_t pending_for(const std::string& key) const
+    {
+        if (key.empty())
+            return 0;
+        auto it = by_key.find(key);
+        return it == by_key.end() ? 0 : it->second;
+    }
+
+    // Amount owed to connected guest slot `pid` that has not yet been sent on this connection.
+    int32_t peek_delivery(uint8_t pid, const std::string& key) const
+    {
+        if (!rivals::valid_player(pid) || pid == 0 || sent_this_conn[pid])
+            return 0;
+        return pending_for(key);
+    }
+
+    void mark_sent(uint8_t pid)
+    {
+        if (rivals::valid_player(pid))
+            sent_this_conn[pid] = true;
+    }
+
+    void on_slot_disconnect(uint8_t pid)
+    {
+        if (rivals::valid_player(pid))
+            sent_this_conn[pid] = false;
+    }
+
+    bool ack(const std::string& key, int32_t applied_amount)
+    {
+        if (key.empty() || applied_amount <= 0)
+            return false;
+        auto it = by_key.find(key);
+        if (it == by_key.end())
+            return false;
+        if (applied_amount >= it->second)
+            by_key.erase(it);
+        else
+            it->second -= applied_amount;
+        return true;
+    }
+};
+
+inline void write_payout_ack(net::Writer& w, uint32_t applied_dna)
+{
+    w.u32(std::min<uint32_t>(applied_dna, (uint32_t)kMaxDna));
+}
+
+inline bool read_payout_ack(net::Reader& r, uint32_t& out_applied_dna)
+{
+    uint32_t v = r.u32();
+    if (!r.ok() || v == 0 || v > (uint32_t)kMaxDna)
+        return false;
+    out_applied_dna = v;
     return true;
 }
 

@@ -30,6 +30,7 @@
 #include "social.h"
 #include "species_line_core.h"
 #include "sporekit_game.hpp"
+#include "store.h"
 #include "wire/rivals_faction.h"
 
 namespace creature_rivals {
@@ -125,11 +126,19 @@ struct GuestProgress {
     std::vector<PartKey> parts;
 };
 
+struct SavedPlayerState {
+    PlayerNest nest;
+    std::map<uint32_t, SpeciesEntry> rels;
+};
+
 static PlayerNest g_nests[rivals::kMaxPlayers];
 static PerPlayerSpeciesTables g_tables;
 static std::map<uint32_t, std::array<uint32_t, 3>> g_known_wild_keys; // species_inst -> full ResourceKey
 static std::map<uint16_t, uint8_t> g_proxy_family_owner;              // guest: proxy_id -> owner player (0..3)
 static GuestProgress g_guest_prog[rivals::kMaxPlayers];
+static PendingDnaCharges g_dna_charges[rivals::kMaxPlayers];
+static std::string g_slot_key[rivals::kMaxPlayers];
+static std::map<std::string, SavedPlayerState> g_saved_players; // EARLY-10: preserved by player_key within world
 static std::vector<PartKey> g_draft_keys; // index (item_id - 1) -> parts::Key
 static uint32_t g_last_world_epoch = 0;
 static rivals::BaseDistance g_last_assigned_dist = rivals::BaseDistance::Middle;
@@ -193,13 +202,29 @@ bool peer_recently_active(uint8_t peer, double max_age_s)
     return false;
 }
 
+static std::string player_stable_key(uint8_t pid)
+{
+    std::string k = store::key_of(pid);
+    if (!k.empty())
+        return k;
+    if (C.sess) {
+        std::string nm = C.sess->name_of(pid);
+        if (!nm.empty())
+            return "name:" + nm;
+    }
+    return "";
+}
+
 static void reset_state()
 {
     for (int i = 0; i < rivals::kMaxPlayers; i++) {
         g_nests[i] = PlayerNest{};
         g_guest_prog[i] = GuestProgress{};
+        g_dna_charges[i].clear();
+        g_slot_key[i].clear();
         g_map_has[i] = false;
     }
+    g_saved_players.clear();
     g_tables.reset();
     g_known_wild_keys.clear();
     g_proxy_family_owner.clear();
@@ -219,23 +244,50 @@ SESSION_STATE(
     "creature_rivals.session", nullptr, [] { reset_state(); },
     []() -> size_t {
         size_t n = g_known_wild_keys.size() + g_proxy_family_owner.size() + g_draft_keys.size() +
-                   g_guest_last_table.size();
+                   g_guest_last_table.size() + g_saved_players.size();
         for (int i = 0; i < rivals::kMaxPlayers; i++)
-            n += g_nests[i].assigned ? 1 : 0;
+            n += (g_nests[i].assigned ? 1 : 0) + g_dna_charges[i].size();
         return n;
     });
+
+// EARLY-04: clear per-world Creature Rivals progress, tables, and nests on genuine world/save change
+// (world_id never fires on same-stage editor visits, so editor return preserves all state).
+LIFECYCLE_HOOK("creature_rivals.world", lifecycle::kWorldChange, 0,
+               [](const lifecycle::Ctx&) { reset_state(); }, false);
 
 PLAYER_STATE(
     "creature_rivals.player",
     [](uint8_t id) {
         if (rivals::valid_player(id) && id != 0) {
+            // EARLY-10: preserve leaving player's nest/home_species/species-rels by stable player_key
+            // so R7 nest protection stays active and rejoins reclaim their nest, while clearing slot `id`
+            // cleanly so a different player reusing slot `id` never inherits stale state.
+            if (is_host() && (g_nests[id].assigned || !g_tables.by_player[id].empty())) {
+                std::string pkey = !g_slot_key[id].empty() ? g_slot_key[id] : player_stable_key(id);
+                if (!pkey.empty()) {
+                    auto& sp = g_saved_players[pkey];
+                    if (g_nests[id].assigned)
+                        sp.nest = g_nests[id];
+                    if (!g_tables.by_player[id].empty())
+                        sp.rels = g_tables.by_player[id];
+                    if (H && M)
+                        H->log(M, SK_INFO,
+                               "creature_rivals: preserved nest/species state for leaving player %u (%s, EARLY-10)",
+                               (unsigned)id, pkey.c_str());
+                }
+            }
             g_nests[id] = PlayerNest{};
             g_guest_prog[id] = GuestProgress{};
+            g_dna_charges[id].clear();
+            g_slot_key[id].clear();
+            g_tables.by_player[id].clear();
             g_tables.set_home_species(id, 0);
         }
     },
     [](uint8_t id) -> size_t {
-        return (rivals::valid_player(id) && g_nests[id].assigned) ? 1 : 0;
+        if (!rivals::valid_player(id))
+            return 0;
+        return (g_nests[id].assigned ? 1 : 0) + g_tables.by_player[id].size() + g_dna_charges[id].size();
     });
 
 // ---------------- Helpers: Herds, Species, Ownership ----------------
@@ -535,6 +587,11 @@ bool is_player_home_species(uint32_t species_inst)
         if (g_nests[i].assigned && g_nests[i].species_key[0] == species_inst)
             return true;
     }
+    // EARLY-10: preserve R7 home-species protection for players who disconnected from this world
+    for (const auto& [pkey, sp] : g_saved_players) {
+        if (sp.nest.assigned && sp.nest.species_key[0] == species_inst)
+            return true;
+    }
     void* av = game::avatar();
     if (av && game::species_instance(av) == species_inst)
         return true;
@@ -785,11 +842,35 @@ static void host_assign_nests(bool force_reassign = false)
         changed = true;
     }
 
-    // 1b. Re-attach already-assigned guest herds by nest position before scanning, so host editor/migration never moves a guest's nest
+    // 1b. Reclaim saved nests/relations for rejoining guests and re-attach live herds by nest position
     if (!force_reassign) {
         for (const auto& p : C.sess->players()) {
             uint8_t pid = p.id;
-            if (pid == 0 || !rivals::valid_player(pid) || !g_nests[pid].assigned || game::live(g_nests[pid].herd))
+            if (pid == 0 || !rivals::valid_player(pid))
+                continue;
+            std::string pkey = player_stable_key(pid);
+            if (!pkey.empty())
+                g_slot_key[pid] = pkey;
+            if (!g_nests[pid].assigned && !pkey.empty()) {
+                auto it = g_saved_players.find(pkey);
+                if (it != g_saved_players.end()) {
+                    if (it->second.nest.assigned) {
+                        g_nests[pid] = it->second.nest;
+                        g_nests[pid].perspective_applied = false;
+                        if (g_nests[pid].species_key[0] != 0)
+                            g_tables.set_home_species(pid, g_nests[pid].species_key[0]);
+                    }
+                    if (!it->second.rels.empty())
+                        g_tables.by_player[pid] = std::move(it->second.rels);
+                    g_saved_players.erase(it);
+                    changed = true;
+                    if (H && M)
+                        H->log(M, SK_INFO,
+                               "creature_rivals: reclaimed preserved nest/relations for rejoined player %u (%s, EARLY-10)",
+                               (unsigned)pid, pkey.c_str());
+                }
+            }
+            if (!g_nests[pid].assigned || game::live(g_nests[pid].herd))
                 continue;
             if (void* existing = find_herd_near(g_nests[pid].nest_pos, 10.0f); existing && existing != ah)
                 g_nests[pid].herd = game::live_ref(existing, game::kHerdNoun);
@@ -895,6 +976,18 @@ static void host_assign_nests(bool force_reassign = false)
                         taken.push_back(game::object_serial(h));
                 }
             }
+            // EARLY-10: reserve disconnected players' nests so newly joining guests do not steal them
+            for (auto& [pkey, sp] : g_saved_players) {
+                if (!sp.nest.assigned)
+                    continue;
+                void* h = game::live(sp.nest.herd);
+                if (!h)
+                    h = find_herd_near(sp.nest.nest_pos, 10.0f);
+                if (h) {
+                    uint32_t ser = game::object_serial(h);
+                    taken.push_back(ser ? ser : (uint32_t)(uintptr_t)h);
+                }
+            }
         }
 
         float host_hp = 0.0f;
@@ -967,6 +1060,24 @@ static void host_assign_nests(bool force_reassign = false)
             void* eff_sp = gsp ? gsp : game::herd_species(herd);
             if (eff_sp)
                 ensure_herd_populated(herd, eff_sp, pid);
+        }
+    }
+
+    // EARLY-10: maintain R7 home-nest non-extinction for disconnected players' preserved nests
+    for (auto& [pkey, sp] : g_saved_players) {
+        if (!sp.nest.assigned)
+            continue;
+        void* herd = game::live(sp.nest.herd);
+        if (!herd)
+            herd = find_herd_near(sp.nest.nest_pos, 10.0f);
+        if (herd && readable(herd, 0x220)) {
+            sp.nest.herd = game::live_ref(herd, game::kHerdNoun);
+            if (field<uint8_t>(herd, 0x190) != 0)
+                field<uint8_t>(herd, 0x190) = 0;
+            if (void* ns = game::herd_nest(herd); ns && readable(ns, 0x124) && field<uint8_t>(ns, 0x120) != 0)
+                field<uint8_t>(ns, 0x120) = 0;
+            if (field<int32_t>(herd, 0xF4) < 3)
+                field<int32_t>(herd, 0xF4) = 3;
         }
     }
 
@@ -1204,23 +1315,33 @@ bool handle_host_rel_event(int event, const uint32_t key[3], void* creature, uin
                 if (p.id != 0)
                     host_send_rels_to(p.id);
             host_write_player0_entry(key[0]);
-            return false;
+            return creature == nullptr;
         }
         return true; // do NOT pollute host's own table with guest's non-extinct kill
     }
-    if (event == 2) {
-        // Guest attacked wild creature: lower guest's own per-player wild relation without polluting host's table
+    if (event == 2 || event == 7) {
+        if (is_player_home_species(key[0])) {
+            g_home_extinct_blocked++;
+            return true;
+        }
+        // Guest attacked wild creature or ate wild egg: lower guest's own per-player wild relation without polluting host's table
         if (g_tables.record_attack(actor, key))
             host_send_rels_to(actor);
         return true;
     }
-    return false;
+    if (event == 3) {
+        on_guest_impress(actor, key, creature, 0.0f);
+        return true;
+    }
+    return creature == nullptr;
 }
 
 bool on_guest_impress(uint8_t player, const uint32_t key[3], void* npc, float dna)
 {
     if (!is_host() || !active() || !rivals::valid_player(player) || !key || key[0] == 0)
         return false;
+    if (is_player_home_species(key[0]))
+        return true; // R7: never treat a player's home family species as a wild impress target
     uint32_t ally_need = 3, friendly_need = 2;
     if (npc && readable(npc, 0xE88)) {
         void* tun = field<void*>(npc, 0xE84);
@@ -1533,8 +1654,13 @@ static int SK_THISCALL h_SocialMode(void* c)
     if (g_pvp_symmetry_fix && active() && game::in_creature_stage() && game::on_main() && c && c != game::avatar()) {
         uint8_t me = my_id();
         uint8_t owner = creature_player_owner(c);
-        if (owner == me)
-            return 0; // Own family in Creature Rivals never starts a wild-species Impress/Hunt session (BUG-1606)
+        if (owner == me) {
+            // EARLY-08 (fix BUG-1606 regression): SporeApp 0x00C0E917 returns 4 (pack recruit mode)
+            // for own-family creatures when alive, not already in pack, and pack has room; otherwise 0.
+            bool alive = !game::is_dead(c);
+            bool in_pack = readable(c, game::kFlagsOff + 4) && game::pack_member(c);
+            return own_family_social_mode(alive, in_pack, npc::local_posse_count(), npc::local_posse_max());
+        }
         if (owner != 255 && owner != me) {
             if (rivals::at_war(me, owner) || settings::on(settings::kFriendlyFire))
                 return 0; // No social game with a hostile rival or rival's family
@@ -1679,11 +1805,13 @@ static bool on_buy_influence(uint8_t actor, int32_t price, int32_t /*gain*/)
     }
     if (!rivals::valid_player(actor) || !g_guest_prog[actor].known)
         return false;
-    if (g_guest_prog[actor].dna + 0.01f < (float)price)
+    double now = H ? H->time_seconds() : 0.0;
+    float avail = g_dna_charges[actor].effective_dna(g_guest_prog[actor].dna, now);
+    if (avail + 0.01f < (float)price)
         return false;
-    g_guest_prog[actor].dna -= (float)price;
+    uint32_t seq = g_dna_charges[actor].record_charge((float)price, now);
     net::Writer w;
-    w.f32((float)price);
+    write_charge_dna(w, (float)price, seq);
     rivals::send_faction_to(actor, rivals::Stage::Creature, kSkChargeDna, w);
     g_inf_buys++;
     return true;
@@ -1913,10 +2041,27 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         return;
     }
     if (subkind == kSkChargeDna && is_guest() && from == 0) {
-        float cost = r.f32();
-        if (r.ok() && std::isfinite(cost) && cost > 0.0f && cost <= 100000.0f) {
+        float cost = 0.0f;
+        uint32_t seq = 0;
+        if (read_charge_dna(r, cost, seq)) {
             game::dna_add_raw(-cost);
             g_inf_buys++;
+            if (seq != 0) {
+                net::Writer aw;
+                write_charge_dna_ack(aw, seq, game::dna());
+                rivals::send_faction_to(0, rivals::Stage::Creature, kSkChargeDnaAck, aw);
+            }
+        }
+        return;
+    }
+    if (subkind == kSkChargeDnaAck && is_host() && from != 0 && rivals::valid_player(from)) {
+        uint32_t seq = 0;
+        float post_dna = 0.0f;
+        if (read_charge_dna_ack(r, seq, post_dna)) {
+            g_dna_charges[from].ack(seq);
+            g_guest_prog[from].dna = post_dna;
+            g_guest_prog[from].known = true;
+            g_guest_prog[from].last_at = H ? H->time_seconds() : 0.0;
         }
         return;
     }
@@ -1925,11 +2070,15 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
 // ---------------- R3 Native Creature -> Tribe Transition ----------------
 static void native_transition_task(void*)
 {
-    if (!game::in_creature_stage() || !game::avatar())
+    if (!game::in_creature_stage() || !game::avatar()) {
+        g_auto_transition_sent = false; // EARLY-14: allow retry once host returns from editor / has avatar
         return;
+    }
     void* st = a_StrategyGet ? cdecl_call<void*>(a_StrategyGet) : nullptr;
-    if (!st || !readable((uint8_t*)st + 0xE0, 4))
+    if (!st || !readable((uint8_t*)st + 0xE0, 4)) {
+        g_auto_transition_sent = false;
         return;
+    }
     // Verified sequence from Timeline Advance button (0x00D2C703, button 0x06455B55)
     field<uint8_t>(st, 0xDE) = 1;
     void* av = game::avatar();
@@ -1947,14 +2096,21 @@ static void native_transition_task(void*)
     }
     if (a_StageEndAdvance)
         cdecl_call<void>(a_StageEndAdvance);
+    bool msg_sent = false;
     if (a_MsgMgrGet) {
         if (void* mm = cdecl_call<void*>(a_MsgMgrGet)) {
             struct {
                 uint32_t a, b, c, d, e;
             } msg{0, 1, 0, 0, 0};
             vcall<void>(mm, 0x14 / 4, 0x05120262u, (void*)&msg, (void*)nullptr);
+            msg_sent = true;
         }
     }
+    if (!msg_sent) {
+        g_auto_transition_sent = false;
+        return;
+    }
+    g_auto_transition_sent = true;
     g_transitions_triggered++;
     if (H && M)
         H->log(M, SK_INFO, "creature_rivals: triggered native Creature -> Tribe stage-end transition (R3)");
@@ -2057,7 +2213,7 @@ void tick(double now)
                 pp.player_id = p.id;
                 pp.present = true;
                 pp.primary = (float)gp.brain_level;
-                pp.secondary = gp.dna;
+                pp.secondary = g_dna_charges[p.id].effective_dna(gp.dna, now);
                 g_tables.count_stats(p.id, pp.stat_a, pp.stat_b);
                 pp.extra = (float)kMaxBrainLevel;
                 rivals::set_player_progress(p.id, pp);

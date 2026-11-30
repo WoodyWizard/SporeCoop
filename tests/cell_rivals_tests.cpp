@@ -535,6 +535,48 @@ static void test_rejoin_progress_persistence()
     CHECK(!read_restore_progress(bad_r, out), "out-of-range restore food rejected");
 }
 
+static void test_draft_payout_ledger_and_ack()
+{
+    printf("cell_rivals: draft payout ledger across disconnect/rejoin & ACK codec (EARLY-03)\n");
+    using namespace cell_rivals_logic;
+    DraftPayoutLedger ledger;
+    ledger.add("key:bob", 75);
+    CHECK(ledger.pending_for("key:bob") == 75, "payout stored by stable player_key");
+    CHECK(ledger.peek_delivery(1, "key:bob") == 75, "first delivery to slot 1 returns 75");
+    ledger.mark_sent(1);
+    CHECK(ledger.peek_delivery(1, "key:bob") == 0, "does not spam on same connection before disconnect");
+
+    // Bob disconnects before applying in Creature stage, then rejoins in slot 2
+    ledger.on_slot_disconnect(1);
+    CHECK(ledger.pending_for("key:bob") == 75, "payout preserved across disconnect without ACK");
+    CHECK(ledger.peek_delivery(1, "key:carol") == 0, "new player Carol in slot 1 does not steal Bob's payout");
+    CHECK(ledger.peek_delivery(2, "key:bob") == 75, "Bob rejoining in slot 2 receives full payout");
+    ledger.mark_sent(2);
+
+    // Bob applies in Creature stage and sends ACK
+    CHECK(ledger.ack("key:bob", 75), "ACK accepted");
+    CHECK(ledger.pending_for("key:bob") == 0, "ledger cleared after ACK");
+    ledger.on_slot_disconnect(2);
+    CHECK(ledger.peek_delivery(2, "key:bob") == 0, "no duplicate payout on subsequent rejoin");
+
+    // Payout ACK wire codec round-trip & bounds
+    net::Writer w;
+    write_payout_ack(w, 75);
+    net::Reader r(w.data.data(), w.data.size());
+    uint32_t out = 0;
+    CHECK(read_payout_ack(r, out) && out == 75, "payout_ack round-trips cleanly");
+
+    net::Writer bad_zero;
+    bad_zero.u32(0);
+    net::Reader rz(bad_zero.data.data(), bad_zero.data.size());
+    CHECK(!read_payout_ack(rz, out), "zero payout_ack rejected");
+
+    net::Writer bad_hi;
+    bad_hi.u32((uint32_t)kMaxDna + 1);
+    net::Reader rh(bad_hi.data.data(), bad_hi.data.size());
+    CHECK(!read_payout_ack(rh, out), "oversized payout_ack rejected");
+}
+
 int main()
 {
     test_progress_and_parts();
@@ -550,6 +592,7 @@ int main()
     test_catchup_wscale_policy();
     test_wscale_solo_safety_and_fluid_viewbox();
     test_rejoin_progress_persistence();
+    test_draft_payout_ledger_and_ack();
     printf("cell_rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

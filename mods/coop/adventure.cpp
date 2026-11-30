@@ -1367,25 +1367,32 @@ void on_message(uint8_t from, net::Reader& r)
             msg.hdr.run_id != g_host_journal.run_id || state != 3)
             return;
 
-        // Locate target creature on host by host_key (serial +0x24)
+        // Locate target scenario creature on host by host_key (serial +0x24) and verify scenario identity (EARLY-17)
+        void* av = game::avatar();
+        void* av_herd = av ? game::herd_of(av) : nullptr;
         struct Find {
             uint32_t host_key;
+            int32_t class_id;
+            void* av;
+            void* av_herd;
             void* target;
-        } find{msg.host_key, nullptr};
+        } find{msg.host_key, msg.class_id, av, av_herd, nullptr};
         game::for_each_object(
             [](void* obj, uint32_t noun, void* u) {
                 auto* f = static_cast<Find*>(u);
-                if (noun == kCreatureNoun && game::object_serial(obj) == f->host_key) {
-                    f->target = obj;
-                    return false;
-                }
-                return true;
+                if (noun != kCreatureNoun || game::object_serial(obj) != f->host_key)
+                    return true;
+                uint32_t mh = 0;
+                int32_t cls = -1;
+                if (!is_scenario_creature(obj, f->av, f->av_herd, mh, cls) || cls != f->class_id)
+                    return true;
+                f->target = obj;
+                return false;
             },
             &find);
         if (!find.target || game::is_dead(find.target))
             return;
 
-        void* av = game::avatar();
         void* pup = C.puppet_of ? C.puppet_of(from) : nullptr;
         if (pup && !game::creature_listed(pup))
             pup = nullptr;

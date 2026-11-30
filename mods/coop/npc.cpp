@@ -2287,6 +2287,28 @@ static uint8_t partner_puppet_peer(const void* pup)
     return 255;
 }
 
+// EARLY-06 / EARLY-07: resolve true owner (0..3, or 255 for wild) of a creature on host in Creature Rivals,
+// checking recruited pack membership (g_pack_owners / host kPackBit) before home family herd ownership.
+static uint8_t rivals_creature_owner_host(void* c, uint16_t net_id_hint = 0xFFFF)
+{
+    if (!c)
+        return 255;
+    uint16_t nid = net_id_hint;
+    if (nid == 0xFFFF) {
+        int hid = host_id(c);
+        if (hid >= 0)
+            nid = (uint16_t)hid;
+    }
+    if (nid != 0xFFFF) {
+        uint8_t po = g_pack_owners.owner_of(nid);
+        if (po >= 1 && po < rivals::kMaxPlayers)
+            return po;
+    }
+    if (skg::readable(c, game::kFlagsOff + 4) && game::pack_member(c))
+        return 0;
+    return creature_rivals::creature_family_owner(c);
+}
+
 static void pack_spares_partners(const std::vector<void*>& creatures)
 {
     if (!game::in_creature_stage() || game::puppets().empty())
@@ -2306,17 +2328,17 @@ static void pack_spares_partners(const std::vector<void*>& creatures)
             game::is_dead(c))
             continue;
         uint8_t c_owner = 0;
-        if (crivals && game::pack_member(c)) {
-            int hid = host_id(c);
-            uint8_t po = hid >= 0 ? g_pack_owners.owner_of((uint16_t)hid) : social_logic::kNoOwner;
-            if (po >= 1 && po < rivals::kMaxPlayers)
-                c_owner = po;
+        if (crivals) {
+            uint8_t ow = rivals_creature_owner_host(c);
+            if (ow != 255)
+                c_owner = ow;
         }
         auto at_war_with = [&](void* pup) -> bool {
             if (!crivals)
                 return false;
             uint8_t peer_id = partner_puppet_peer(pup);
-            return peer_id != 255 && rivals::at_war(c_owner, peer_id);
+            return peer_id != 255 && peer_id != c_owner &&
+                   creature_rivals::allow_pvp_damage(c_owner, peer_id, true);
         };
         if (void* pup = partner_puppet_at(skg::field<void*>(c, kTargetOff)); pup && !at_war_with(pup)) {
             skg::vcall<void>(c, 0x84 / 4, (void*)nullptr, 1, 0);
@@ -3969,6 +3991,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             float v = r.f32();
             if (!r.ok())
                 break;
+            if (!std::isfinite(v) || v < 0.f || v > 10000.f)
+                continue; // EARLY-19: reject non-finite or out-of-range meat value
             if (kind == 0 && is_guest()) { // the host's meat of the body: the proxy shows it when it is less
                 g_meat_rx++;
                 auto f = px_find(id);
@@ -4083,9 +4107,9 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         }
         void* npc = it;
         if (creature_rivals::active()) {
-            uint8_t fam = creature_rivals::creature_family_owner(npc);
-            if (fam != 255 && !creature_rivals::allow_pvp_damage(from, fam, true))
-                break; // WP-R3 (BUG-1547): Neutral/Allied players cannot damage a rival's family
+            uint8_t owner = rivals_creature_owner_host(npc, q.net_id);
+            if (owner != 255 && (owner == from || !creature_rivals::allow_pvp_damage(from, owner, true)))
+                break; // EARLY-07 / WP-R3: block self-pack and non-hostile rival pack/family damage
         } else if (creature_hp::drop_partner_hit(npc)) // BUG-0374: the host's pack / family (npc.party_peace)
             break;
         // BUG-0805: the guest's puppet as the attacker only while it is a live creature here (TakeDamage relays it)
@@ -4119,8 +4143,9 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             d.attacker = 0xFFFF;
             if (d.player == 0) {
                 void* av = game::avatar();
-                if (!av || game::mode_id() != modes::kCreature)
-                    return;
+                uint32_t m = game::mode_id();
+                if (!av || (m != modes::kCreature && m != modes::kScenario))
+                    return; // EARLY-16: allow Guest->Host PvP in Adventures (kScenario) alongside kCreature
                 float dmg = teamplay::on_own_damage(av, d.damage);
                 void* by = g_handler_live_fix && C.puppet_live ? C.puppet_live(from) : C.puppet_of ? C.puppet_of(from) : nullptr;
                 log_hit(0, by, dmg, "friendly fire from a guest", true);
@@ -4170,9 +4195,13 @@ bool damage_filter(void* c, float& damage, int type, void* attacker)
             if (attacker == av && social::drop_social_hit(pid))
                 return false; // BUG-0021: the social stance does not attack
             if (attacker == av && creature_rivals::active()) {
-                uint8_t fam = creature_rivals::creature_family_owner(c);
-                if (fam != 255 && !creature_rivals::allow_pvp_damage(C.sess->my_id(), fam, true))
-                    return false; // WP-R3 (BUG-1547): Neutral/Allied cannot hit rival family (or own family)
+                uint8_t me = C.sess->my_id();
+                uint8_t po = pack_owner_of(pid);
+                uint8_t owner = (po != social_logic::kNoOwner && po < rivals::kMaxPlayers)
+                                    ? po
+                                    : creature_rivals::creature_family_owner(c);
+                if (owner != 255 && (owner == me || !creature_rivals::allow_pvp_damage(me, owner, true)))
+                    return false; // EARLY-07 / WP-R3: block self-pack and non-hostile rival pack/family damage
             }
             if (attacker == av) {
                 net::DamageReq q;
@@ -4215,6 +4244,14 @@ bool damage_filter(void* c, float& damage, int type, void* attacker)
         // WP-D1 (BUG-1473): all.party_difficulty: an NPC's hit on a player, the host's hit on an NPC (party_difficulty.h)
         bool npc_attacker = attacker && attacker != av && !game::is_puppet(attacker);
         if (c == av) {
+            if (npc_attacker && creature_rivals::active()) {
+                void* att_c = !game::attacker_owner_fix() || game::creature_listed(attacker) ? attacker : nullptr;
+                uint8_t att_owner = att_c ? rivals_creature_owner_host(att_c) : 255;
+                if (att_owner != 255 && (att_owner == 0 || !creature_rivals::allow_pvp_damage(att_owner, 0, true))) {
+                    log_hit(0, attacker, 0, "dropped (rivals pack/family peace)");
+                    return false;
+                }
+            }
             if (npc_attacker)
                 damage = party::npc_hits_player(damage); // (before the pack rescue and the revive: they see the real hit)
             damage = teamplay::on_own_damage(av, damage);
@@ -4224,9 +4261,9 @@ bool damage_filter(void* c, float& damage, int type, void* attacker)
         if (!game::is_puppet(c)) {
             if (attacker == av) {
                 if (creature_rivals::active()) {
-                    uint8_t fam = creature_rivals::creature_family_owner(c);
-                    if (fam != 255 && !creature_rivals::allow_pvp_damage(0, fam, true))
-                        return false; // WP-R3 (BUG-1547): Neutral/Allied cannot hit rival family (or own family)
+                    uint8_t owner = rivals_creature_owner_host(c);
+                    if (owner != 255 && (owner == 0 || !creature_rivals::allow_pvp_damage(0, owner, true)))
+                        return false; // EARLY-07 / WP-R3: block self-pack and non-hostile rival pack/family damage
                 }
                 damage = party::player_hits_npc(teamplay::on_player_hit(c, 0, damage));
             }
@@ -4246,10 +4283,20 @@ bool damage_filter(void* c, float& damage, int type, void* attacker)
             if (p.id == 0 || C.puppet_of(p.id) != c)
                 continue;
             bool pvp = attacker && attacker == av && pvp_allowed(0, p.id); // F3 (BUG-0768) / WP-R3 (BUG-1547)
-            bool war_host_family = creature_rivals::active() && rivals::at_war(0, p.id);
-            if (!pvp && !war_host_family && creature_hp::drop_party_hit(att_creature)) { // BUG-0374: never from the host's pack / family
-                log_hit(p.id, attacker, 0, "dropped (npc.party_peace)");
-                return false;
+            if (!pvp && att_creature) {
+                if (creature_rivals::active()) {
+                    // EARLY-06: resolve true pack/family owner so 3p G1-pack vs G2 and Neutral+FF work accurately,
+                    // while self-owner pack hits and Neutral/Allied pack hits (FF OFF) are always dropped.
+                    uint8_t att_owner = rivals_creature_owner_host(att_creature);
+                    if (att_owner != 255 &&
+                        (att_owner == p.id || !creature_rivals::allow_pvp_damage(att_owner, p.id, true))) {
+                        log_hit(p.id, attacker, 0, "dropped (rivals pack/family peace)");
+                        return false;
+                    }
+                } else if (creature_hp::drop_party_hit(att_creature)) { // BUG-0374: never from the host's pack / family
+                    log_hit(p.id, attacker, 0, "dropped (npc.party_peace)");
+                    return false;
+                }
             }
             if (pvp)
                 g_pvp_out++;
@@ -4265,8 +4312,8 @@ bool damage_filter(void* c, float& damage, int type, void* attacker)
                 d.write(w);
                 C.sess->send_reliable_to(p.id, net::MSG_DAMAGE, w);
                 log_hit(p.id, attacker, damage, "forwarded");
-                if (!pvp && att_creature)
-                    creature_hp::pack_defend(c, att_creature); // BUG-0735: the host's pack goes for the attacker
+                if (att_creature && (!pvp || creature_rivals::active()))
+                    creature_hp::pack_defend(c, att_creature, p.id); // EARLY-05 / BUG-0735: only victim's (or allied) pack defends in Rivals
             }
         }
         return false; // puppets mirror the guest's own health

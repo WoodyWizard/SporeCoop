@@ -588,6 +588,56 @@ static void test_undo_router_mixed_synced_and_native()
     CHECK(ur.peek_undo(0, true) == UndoRoute::Native);
     ur.consume_undo(UndoRoute::Native);
     CHECK(ur.undo_stack.empty() && ur.redo_stack.size() == 1 && ur.redo_stack.back() == UndoRoute::Native);
+
+    // EARLY-01: After synced-only edits, exhausted undo/redo must NOT fall back to Native even if native_can_undo is true
+    ur.clear();
+    ur.mark_synced_gesture();
+    CHECK(ur.on_commit_history() == UndoRoute::Synced);
+    CHECK(ur.peek_undo(1, true) == UndoRoute::Synced);
+    ur.consume_undo(UndoRoute::Synced);
+    CHECK(ur.peek_undo(0, true) == UndoRoute::None);
+    CHECK(ur.peek_redo(1, true) == UndoRoute::Synced);
+    ur.consume_redo(UndoRoute::Synced);
+    CHECK(ur.peek_redo(0, true) == UndoRoute::None);
+
+    // EARLY-01: In-flight pending synced gesture with shared_undo_depth == 0 does not fall back to Native
+    ur.clear();
+    ur.mark_synced_gesture();
+    CHECK(ur.peek_undo(0, true) == UndoRoute::None);
+}
+
+static void test_playtest_then_save_as_accepts_new_draft_key()
+{
+    // EARLY-18: Both host and guest synced on saved draft A; host enters Play-Test (sid=0),
+    // then Save As -> draft B. Guest with local_dk == A must still accept B.
+    wire::Key3 draft_a = mk_key(0xAAAA1111u, 0x030BDEE3u, 0x408A0000u);
+    wire::Key3 draft_b = mk_key(0xBBBB2222u, 0x030BDEE3u, 0x408A0000u);
+    wire::Key3 unrelated_c = mk_key(0xCCCC3333u, 0x030BDEE3u, 0x408A0000u);
+
+    HostEditor host;
+    GuestEditor guest;
+    guest.my_id = 1;
+
+    host.start_session(draft_a, 0x10101010u, 1, 0, mk_key(0x100u), {mk_marker(1, 0, 1.f, 2.f, 3.f)});
+    for (const auto& c : host.build_snapshot_chunks())
+        CHECK(guest.on_snapshot_chunk(c));
+    CHECK(guest.synced && !guest.has_adopted_draft_key);
+
+    // Host enters Play-Test -> session_id == 0 with same draft_key A
+    CHECK(guest.on_session_reset(DraftHeader{draft_a, 0u}, draft_a));
+    CHECK(!guest.synced && !guest.has_adopted_draft_key && guest.has_last_synced_draft_key);
+
+    // If guest switched to a completely different local adventure C while unsynced, isolation holds
+    CHECK(!guest.accepts_draft_key(draft_b, unrelated_c));
+
+    // Host returns from Play-Test and immediately does Save As -> draft_b
+    host.start_session(draft_b, 0x20202020u, 1, 0, mk_key(0x100u), {mk_marker(1, 0, 1.f, 2.f, 3.f)});
+    CHECK(guest.accepts_draft_key(draft_b, draft_a));
+    CHECK(guest.on_session_reset(DraftHeader{draft_b, 0x20202020u}, draft_a));
+    CHECK(guest.has_adopted_draft_key && guest.effective_draft_key(draft_a) == draft_b);
+    for (const auto& c : host.build_snapshot_chunks())
+        CHECK(guest.on_snapshot_chunk(c));
+    CHECK(guest.synced && guest.state.draft_key == draft_b && guest.state.session_id == 0x20202020u);
 }
 
 int main()
@@ -601,6 +651,7 @@ int main()
     test_drag_lease_release_on_commit_and_settle();
     test_lease_deny_and_op_reject_snapback();
     test_undo_router_mixed_synced_and_native();
+    test_playtest_then_save_as_accepts_new_draft_key();
     printf("adv_editor_tests: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

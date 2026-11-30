@@ -776,6 +776,76 @@ static void test_starter_zone_low_tier_nest_selection()
     assert(select_nest_for_guest(host, cands, {}, rivals::BaseDistance::Far, true, 20.f) == 22);
 }
 
+static void test_own_family_social_mode_and_dna_charges()
+{
+    // EARLY-08: own-family creature returns mode 4 (pack recruit) when alive, not in pack, and pack has room
+    assert(own_family_social_mode(true, false, 0, 1) == 4);
+    assert(own_family_social_mode(true, false, 2, 3) == 4);
+    // Dead, already in pack, or pack full -> 0
+    assert(own_family_social_mode(false, false, 0, 3) == 0);
+    assert(own_family_social_mode(true, true, 1, 3) == 0);
+    assert(own_family_social_mode(true, false, 3, 3) == 0);
+    assert(own_family_social_mode(true, false, 0, 0) == 0);
+
+    // EARLY-13: PendingDnaCharges prevents in-flight kSkProgress from overwriting host-deducted DNA
+    PendingDnaCharges ch;
+    float raw_dna = 100.0f;
+    assert(std::fabs(ch.effective_dna(raw_dna, 10.0) - 100.0f) < 1e-4f);
+
+    uint32_t s1 = ch.record_charge(50.0f, 10.0);
+    assert(s1 == 1);
+    // Stale kSkProgress still reports raw_dna = 100.0 -> effective stays 50.0
+    assert(std::fabs(ch.effective_dna(100.0f, 10.1) - 50.0f) < 1e-4f);
+
+    // Second rapid buy of 30.0 -> effective drops to 20.0
+    uint32_t s2 = ch.record_charge(30.0f, 10.2);
+    assert(s2 == 2);
+    assert(std::fabs(ch.effective_dna(100.0f, 10.3) - 20.0f) < 1e-4f);
+    // Cannot afford another 30.0 buy
+    assert(ch.effective_dna(100.0f, 10.3) < 30.0f);
+
+    // Guest ACKs s1 with post_dna = 50.0 -> s2 (30.0) still inflight -> effective stays 20.0
+    ch.ack(s1);
+    assert(std::fabs(ch.effective_dna(50.0f, 10.4) - 20.0f) < 1e-4f);
+
+    // Guest ACKs s2 with post_dna = 20.0 -> inflight empty -> effective = 20.0
+    ch.ack(s2);
+    assert(ch.size() == 0);
+    assert(std::fabs(ch.effective_dna(20.0f, 10.5) - 20.0f) < 1e-4f);
+
+    // Stale unacked charge expires after TTL (older guest fallback)
+    uint32_t s3 = ch.record_charge(25.0f, 20.0);
+    assert(s3 == 3 && std::fabs(ch.effective_dna(100.0f, 25.0) - 75.0f) < 1e-4f);
+    assert(std::fabs(ch.effective_dna(100.0f, 31.0) - 100.0f) < 1e-4f);
+    assert(ch.size() == 0);
+
+    // Charge & ACK wire codecs (including legacy 4-byte ChargeDna without seq)
+    {
+        net::Writer w;
+        write_charge_dna(w, 45.0f, 7u);
+        net::Reader r(w.data.data(), w.data.size());
+        float c = 0.0f;
+        uint32_t sq = 0;
+        assert(read_charge_dna(r, c, sq) && std::fabs(c - 45.0f) < 1e-4f && sq == 7u);
+    }
+    {
+        net::Writer legacy;
+        legacy.f32(45.0f);
+        net::Reader r(legacy.data.data(), legacy.data.size());
+        float c = 0.0f;
+        uint32_t sq = 99;
+        assert(read_charge_dna(r, c, sq) && std::fabs(c - 45.0f) < 1e-4f && sq == 0u);
+    }
+    {
+        net::Writer w;
+        write_charge_dna_ack(w, 7u, 55.0f);
+        net::Reader r(w.data.data(), w.data.size());
+        uint32_t sq = 0;
+        float dna = 0.0f;
+        assert(read_charge_dna_ack(r, sq, dna) && sq == 7u && std::fabs(dna - 55.0f) < 1e-4f);
+    }
+}
+
 int main()
 {
     test_nest_selection_distances();
@@ -790,6 +860,7 @@ int main()
     test_rivals_drama_isolation_policy();
     test_rivals_editor_no_reload_policy();
     test_starter_zone_low_tier_nest_selection();
+    test_own_family_social_mode_and_dna_charges();
     std::printf("creature_rivals_tests: all passed\n");
     return 0;
 }

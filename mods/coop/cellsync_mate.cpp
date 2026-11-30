@@ -8,6 +8,7 @@
 // host's own mate) at that pose, and sends it to the other guests as one of its cells, never back to its owner. The
 // meeting and the editor stay the owner's (its own game). Off: the mate is the caller's game's only (0.7.15).
 #include "cellsync_internal.h"
+#include "cell_rivals_logic.h"
 
 namespace cellsync {
 
@@ -125,8 +126,19 @@ void mate_in(int from, net::Reader& r)
     n.vel.x = r.f32(); n.vel.y = r.f32();
     n.rot.x = r.f32(); n.rot.y = r.f32(); n.rot.z = r.f32(); n.rot.w = r.f32();
     n.scale = r.f32();
-    if (!r.ok() || !pose_finite(n.pos, n.vel.x, n.vel.y, n.size) || !std::isfinite(n.rot.w) || !std::isfinite(n.scale))
+    if (!r.ok() || !pose_finite(n.pos, n.vel.x, n.vel.y, n.size) || !std::isfinite(n.rot.x) || !std::isfinite(n.rot.y) ||
+        !std::isfinite(n.rot.z) || !std::isfinite(n.rot.w) || !std::isfinite(n.scale) || n.scale < 0.f)
         return;
+    // EARLY-02: skip spawning/relaying mate copies when the guest's Cell world_scale has diverged
+    // wildly from the host's (prevents 15000m soft-body mate copies in 3-4p Cell Rivals).
+    float own_sc = world_scale();
+    if (cell_rivals_logic::scale_diverged(n.scale, own_sc)) {
+        if (auto it = g_copies.find(from); it != g_copies.end()) {
+            drop_copy(it->second, "world scale diverged", from);
+            g_copies.erase(it);
+        }
+        return;
+    }
     g_poses_in++;
     MateCopy& m = g_copies[from];
     uint32_t keep = m.local;
@@ -136,7 +148,7 @@ void mate_in(int from, net::Reader& r)
     if (m.local && !modes::cell_at(m.local))
         m.local = 0; // a level rebuild freed it: made again
     if (!m.local) {
-        float own = world_scale(), k = m.scale > 0 && own > 0 ? m.scale / own : 1.f;
+        float own = own_sc, k = m.scale > 0 && own > 0 ? m.scale / own : 1.f;
         uint32_t idx = modes::cell_create({m.pos.x * k, m.pos.y * k, m.pos.z * k}, ref_for_inst(m.inst), m.level, m.key, &m.rot);
         if (uint8_t* c = modes::cell_at(idx)) {
             m.local = idx;
@@ -205,7 +217,13 @@ void mate_tick(double now)
             continue;
         }
         double age = std::min(now - m.seen, 0.5);
-        float own = m.scale > 0 ? world_scale() : 0.f, k = own > 0 ? m.scale / own : 1.f;
+        float own = m.scale > 0 ? world_scale() : 0.f;
+        if (cell_rivals_logic::scale_diverged(m.scale, own)) {
+            drop_copy(m, "world scale diverged", it->first);
+            it = g_copies.erase(it);
+            continue;
+        }
+        float k = own > 0 ? m.scale / own : 1.f;
         net::Vec3 want{(m.pos.x + m.vel.x * (float)age) * k, (m.pos.y + m.vel.y * (float)age) * k, m.pos.z * k};
         net::Vec3 cur = pos_of(c);
         if (F<uint32_t>(c, 0x248) && F<int>(c, 0x250) > 1) { // a soft body: moved with its particles (as a mirror)

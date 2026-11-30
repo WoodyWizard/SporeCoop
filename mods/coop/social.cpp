@@ -461,7 +461,9 @@ static void SK_THISCALL h_RelEvent(void* mgr, int event, void* key, void* creatu
     }
     o_RelEvent(mgr, event, key, creature);
     // BUG-1527: the guest's own game's event while the host is away (a mirror's was dropped above)
-    if (key && social_logic::keep_own(g_solo_fix, is_guest(), host_away(), false) && g_solo.add((const uint32_t*)key, event))
+    if (key && social_logic::keep_own(g_solo_fix, is_guest(), host_away(), false) &&
+        !(creature_rivals::active() && creature_rivals::is_player_home_species(*(const uint32_t*)key)) &&
+        g_solo.add((const uint32_t*)key, event))
         g_solo_kept++;
     rec = (a_RelRecord && key && mgr) ? thiscall<uint32_t*>(a_RelRecord, (uint8_t*)mgr + 0x20, key) : nullptr;
     if (is_host() && key && event == 3 && rec && rec[2] != i0 &&
@@ -1762,8 +1764,9 @@ static void host_solo(uint8_t from, net::Reader& r)
         e.count = r.u16();
         v.push_back(e);
     }
+    bool crivals = creature_rivals::active();
     void* mgr = rel_mgr();
-    if (!r.ok() || n > social_logic::kSoloMax || !mgr || !a_RelEvent || !game::in_creature_stage()) {
+    if (!r.ok() || n > social_logic::kSoloMax || !game::in_creature_stage() || (!crivals && (!mgr || !a_RelEvent))) {
         g_solo_refused++;
         return;
     }
@@ -1772,9 +1775,23 @@ static void host_solo(uint8_t from, net::Reader& r)
             g_solo_refused++;
             continue;
         }
+        if (crivals) {
+            // EARLY-09: in Creature Rivals, route K_SOLO through creature_rivals for player `from`
+            // (respecting R7 home-species protection) without mutating the host's native table.
+            uint32_t karr[3] = {e.key[0], e.key[1], e.key[2]};
+            for (uint16_t i = 0; i < e.count; i++)
+                creature_rivals::handle_host_rel_event((int)e.event, karr, nullptr, from);
+            g_solo_applied += e.count;
+            H->log(M, SK_INFO, "social: player %u's own rivals event %u x%u on species %08X while host was away (EARLY-09)",
+                   from, e.event, e.count, e.key[0]);
+            continue;
+        }
         ResourceKey k{e.key[0], e.key[1], e.key[2]};
-        for (uint16_t i = 0; i < e.count; i++)
-            apply_species_event(mgr, (int)e.event, k);
+        {
+            actor::Scope act(from);
+            for (uint16_t i = 0; i < e.count; i++)
+                apply_species_event(mgr, (int)e.event, k);
+        }
         g_solo_applied += e.count;
         H->log(M, SK_INFO, "social: player %u's own event %u x%u on species %08X while this host was away (BUG-1527)", from,
                e.event, e.count, e.key[0]);
@@ -1884,6 +1901,9 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         k.instance = r.u32(); k.type = r.u32(); k.group = r.u32();
         int outcome = r.u8();
         float dna = r.f32();
+        // EARLY-20: defense-in-depth gate: shared goal DNA pool is Together + shared-progress only.
+        if (own_progress::active() || creature_rivals::active())
+            return;
         // a card pays when its species became allied (6) or extinct (5): the host's own table (the
         // one every guest follows) must say so too
         bool sane = r.ok() && std::isfinite(dna) && dna > 0 && dna < 10000 && (outcome == 5 || outcome == 6);

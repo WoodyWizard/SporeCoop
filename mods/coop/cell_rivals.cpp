@@ -80,9 +80,10 @@ static uint32_t g_unlock_queue = 0;
 static bool g_unlock_scheduled = false;
 static int32_t g_queued_creature_dna = 0;
 static int32_t g_paid_creature_dna = 0;
+static cell_rivals_logic::DraftPayoutLedger g_payout_ledger;
 static double g_war_pvp_last_hit[rivals::kMaxPlayers] = {};
 
-static void rivals_reset_session()
+static void rivals_reset_world(bool clear_payouts)
 {
     for (int i = 0; i < rivals::kMaxPlayers; i++) {
         g_rp[i] = RivalPlayer{};
@@ -104,9 +105,17 @@ static void rivals_reset_session()
     g_meat_model_key[0] = g_meat_model_key[1] = g_meat_model_key[2] = 0;
     g_unlock_queue = 0;
     g_unlock_scheduled = false;
-    g_queued_creature_dna = 0;
-    g_paid_creature_dna = 0;
     g_overscaled_puppets_mask = 0;
+    if (clear_payouts) {
+        g_queued_creature_dna = 0;
+        g_paid_creature_dna = 0;
+        g_payout_ledger.clear();
+    }
+}
+
+static void rivals_reset_session()
+{
+    rivals_reset_world(true);
 }
 
 SESSION_STATE(
@@ -114,12 +123,17 @@ SESSION_STATE(
     []() -> size_t {
         size_t n = (g_draft_started_for_race ? 1 : 0) + (g_race_end_handled ? 1 : 0) +
                    (g_host_stage_end_unlocked ? 1 : 0) + (g_unlock_queue ? 1 : 0) + (g_queued_creature_dna > 0 ? 1 : 0) +
-                   g_saved_prog.by_key.size();
+                   g_saved_prog.by_key.size() + g_payout_ledger.by_key.size();
         for (int i = 0; i < rivals::kMaxPlayers; i++)
             if (g_rp[i].reported)
                 n++;
         return n;
     });
+
+// EARLY-04: clear per-world Cell Rivals progress on genuine world/save change (world_id never fires on editor visits),
+// while preserving earned Creature DNA draft payouts across the Cell -> Creature transition.
+LIFECYCLE_HOOK("cell.rivals.world", lifecycle::kWorldChange, 0,
+               [](const lifecycle::Ctx& c) { rivals_reset_world(c.to_stage == 0); }, false);
 
 bool rivals_active()
 {
@@ -462,29 +476,6 @@ void rivals_on_late_food(uint8_t from, int food)
         g_rv.rollbacks_out++;
 }
 
-// ---- Draft payout delivery (next-stage Creature DNA via stage-tagged take_pending_draft_payout_for) ----
-static int32_t deliver_payout_host(uint8_t pid)
-{
-    if (!is_host() || !rivals::valid_player(pid))
-        return 0;
-    // BUG-1552: claim only Stage::Cell draft payouts so Cell Rivals never steals Creature Rivals payouts
-    int32_t pay = rivals::take_pending_draft_payout_for(rivals::Stage::Cell, pid);
-    if (pay <= 0)
-        return 0;
-    if (pid == 0) {
-        g_queued_creature_dna += pay;
-        H->log(M, SK_INFO, "cell_rivals: queued +%d Creature DNA draft payout for host", (int)pay);
-    } else {
-        net::Writer w;
-        cell_rivals_logic::write_draft_apply(w, {cell_rivals_logic::kDraftOpPayout, (uint32_t)pay});
-        if (rivals::send_faction_to(pid, rivals::Stage::Cell, wire::rivals_faction::SK_DRAFT_APPLY, w)) {
-            g_rv.payouts_sent++;
-            H->log(M, SK_INFO, "cell_rivals: sent +%d Creature DNA draft payout to player %u", (int)pay, (unsigned)pid);
-        }
-    }
-    return pay;
-}
-
 static std::string cell_player_key(uint8_t pid)
 {
     std::string k = store::key_of(pid);
@@ -496,6 +487,60 @@ static std::string cell_player_key(uint8_t pid)
             return "name:" + nm;
     }
     return "";
+}
+
+// ---- Draft payout delivery (EARLY-03: key payouts by stable player_key and keep until ACKed) ----
+static void capture_pending_payout_host(uint8_t pid)
+{
+    if (!is_host() || !rivals::valid_player(pid))
+        return;
+    const auto& ds = rivals::draft_state();
+    if (ds.active || ds.pending_payout[pid] <= 0)
+        return;
+    if (ds.pending_payout_stage[pid] != rivals::Stage::Cell && ds.pending_payout_stage[pid] != rivals::Stage::None)
+        return;
+    if (pid == 0) {
+        int32_t pay = rivals::take_pending_draft_payout_for(rivals::Stage::Cell, 0);
+        if (pay > 0) {
+            g_queued_creature_dna += pay;
+            H->log(M, SK_INFO, "cell_rivals: queued +%d Creature DNA draft payout for host", (int)pay);
+        }
+        return;
+    }
+    std::string pkey = !g_slot_key[pid].empty() ? g_slot_key[pid] : cell_player_key(pid);
+    if (pkey.empty())
+        return;
+    int32_t pay = rivals::take_pending_draft_payout_for(rivals::Stage::Cell, pid);
+    if (pay > 0) {
+        g_payout_ledger.add(pkey, pay);
+        H->log(M, SK_INFO, "cell_rivals: recorded +%d Creature DNA draft payout for player %u (%s)", (int)pay,
+               (unsigned)pid, pkey.c_str());
+    }
+}
+
+static int32_t deliver_payout_host(uint8_t pid)
+{
+    if (!is_host() || !rivals::valid_player(pid))
+        return 0;
+    capture_pending_payout_host(pid);
+    if (pid == 0)
+        return g_queued_creature_dna;
+    if (!C.sess || !net::is_player(*C.sess, pid))
+        return 0;
+    std::string pkey = cell_player_key(pid);
+    int32_t owed = g_payout_ledger.peek_delivery(pid, pkey);
+    if (owed <= 0)
+        return 0;
+    net::Writer w;
+    cell_rivals_logic::write_draft_apply(w, {cell_rivals_logic::kDraftOpPayout, (uint32_t)owed});
+    if (rivals::send_faction_to(pid, rivals::Stage::Cell, wire::rivals_faction::SK_DRAFT_APPLY, w)) {
+        g_payout_ledger.mark_sent(pid);
+        g_rv.payouts_sent++;
+        H->log(M, SK_INFO, "cell_rivals: sent +%d Creature DNA draft payout to player %u (%s)", (int)owed, (unsigned)pid,
+               pkey.c_str());
+        return owed;
+    }
+    return 0;
 }
 
 // ---- MSG_RIVALS_FACTION (81) Stage::Cell message handler ----
@@ -641,11 +686,32 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         if (dm.op == kDraftOpUnlockPart) {
             queue_local_part_unlock((int)dm.value);
         } else if (dm.op == kDraftOpPayout) {
-            g_queued_creature_dna += (int32_t)dm.value;
-            H->log(M, SK_INFO, "cell_rivals: received +%u Creature DNA draft payout (queued=%d)", (unsigned)dm.value,
-                   (int)g_queued_creature_dna);
-            if (C.notice)
-                C.notice("Draft payout: +" + std::to_string(dm.value) + " Creature DNA at Creature stage start");
+            int32_t already = g_queued_creature_dna + g_paid_creature_dna;
+            if ((int32_t)dm.value > already) {
+                int32_t add = (int32_t)dm.value - already;
+                g_queued_creature_dna += add;
+                H->log(M, SK_INFO, "cell_rivals: received +%d Creature DNA draft payout (queued=%d)", (int)add,
+                       (int)g_queued_creature_dna);
+                if (C.notice)
+                    C.notice("Draft payout: +" + std::to_string(add) + " Creature DNA at Creature stage start");
+            } else if (g_paid_creature_dna >= (int32_t)dm.value && dm.value > 0) {
+                net::Writer aw;
+                write_payout_ack(aw, dm.value);
+                rivals::send_faction_to(0, rivals::Stage::Cell, kSubPayoutAck, aw);
+            }
+        }
+        return;
+    }
+    if (subkind == kSubPayoutAck) {
+        if (!is_host() || from == 0 || !rivals::valid_player(from))
+            return;
+        uint32_t applied = 0;
+        if (!read_payout_ack(r, applied))
+            return;
+        std::string pkey = !g_slot_key[from].empty() ? g_slot_key[from] : cell_player_key(from);
+        if (!pkey.empty() && g_payout_ledger.ack(pkey, (int32_t)applied)) {
+            H->log(M, SK_INFO, "cell_rivals: player %u (%s) ACKed +%u Creature DNA draft payout (EARLY-03)",
+                   (unsigned)from, pkey.c_str(), (unsigned)applied);
         }
         return;
     }
@@ -842,6 +908,10 @@ void rivals_init()
 void rivals_on_player_leave(int id)
 {
     if (id >= 0 && id < rivals::kMaxPlayers) {
+        if (is_host()) {
+            capture_pending_payout_host((uint8_t)id);
+            g_payout_ledger.on_slot_disconnect((uint8_t)id);
+        }
         if (g_fix_cell_rejoin_progress && g_rp[id].reported) {
             std::string pkey = !g_slot_key[id].empty() ? g_slot_key[id] : cell_player_key((uint8_t)id);
             if (!pkey.empty()) {
@@ -866,16 +936,17 @@ void rivals_tick(double now)
     if (!H || !g_fix_cell_rivals || !C.sess || !C.sess->connected())
         return;
 
+    // Capture any completed Cell draft payouts into stable-keyed ledger even before leaving Cell
+    if (is_host() && !rivals::draft_state().active) {
+        for (uint8_t pid = 0; pid < rivals::kMaxPlayers; pid++)
+            capture_pending_payout_host(pid);
+    }
+
     // Deliver / apply escalating next-stage Creature DNA payout upon entering Creature stage
     if (game::mode_id() == modes::kCreature && game::avatar() && !game::cinematic_playing()) {
-        const auto& ds = rivals::draft_state();
-        if (is_host() && !ds.active) {
-            for (uint8_t pid = 0; pid < rivals::kMaxPlayers; pid++) {
-                if (ds.pending_payout[pid] > 0 &&
-                    (ds.pending_payout_stage[pid] == rivals::Stage::Cell ||
-                     ds.pending_payout_stage[pid] == rivals::Stage::None))
-                    deliver_payout_host(pid);
-            }
+        if (is_host() && !rivals::draft_state().active) {
+            for (uint8_t pid = 0; pid < rivals::kMaxPlayers; pid++)
+                deliver_payout_host(pid);
         }
         if (g_queued_creature_dna > 0) {
             int32_t amt = g_queued_creature_dna;
@@ -884,6 +955,11 @@ void rivals_tick(double now)
             g_paid_creature_dna += amt;
             g_rv.payouts_applied++;
             H->log(M, SK_INFO, "cell_rivals: applied +%d Creature DNA draft payout (now %.0f)", (int)amt, game::dna());
+            if (is_guest()) {
+                net::Writer aw;
+                cell_rivals_logic::write_payout_ack(aw, (uint32_t)amt);
+                rivals::send_faction_to(0, rivals::Stage::Cell, cell_rivals_logic::kSubPayoutAck, aw);
+            }
             if (C.notice)
                 C.notice("Cell draft payout: +" + std::to_string(amt) + " Creature DNA!");
         }

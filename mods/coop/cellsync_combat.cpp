@@ -147,6 +147,7 @@ static void poison_step(uint8_t* cell, float dt) // custom convention: ESI = cel
 static bool g_fix_ko_no_poison = true;
 COOP_FIX("cell.ko_no_poison", "BUG-0799", g_fix_ko_no_poison, "cell: a knocked-out cell makes no poison clouds (they hurt and killed creatures for its owner while it was down)");
 bool guest_knocked_out(uint32_t from);
+extern bool rivals_wscale_puppet_unsafe(uint8_t* pup);
 void puppet_poison(float dt)
 {
     uint8_t* g = G();
@@ -156,6 +157,8 @@ void puppet_poison(float dt)
         uint8_t* pc = puppet_cell(id);
         if (!pc || F<uint8_t>(pc, kDead) || F<uint8_t>(pc, kDying) || !F<uint32_t>(pc, kModelKey))
             continue;
+        if (rivals_wscale_puppet_unsafe(pc))
+            continue; // EARLY-15: skip poison clouds from a rival whose world_scale diverged into local pool
         if (g_fix_ko_no_poison && guest_knocked_out((uint32_t)id)) {
             g_n.ko_clouds_blocked++; // BUG-0799: a knocked-out partner's cell makes no clouds
             continue;

@@ -611,9 +611,13 @@ static void apply_op_native_now(void* data, const wire::adv_editor::OpApplied& a
 
 static void reconcile_snapshot_native_now(void* data)
 {
-    if (!g_guest.synced)
+    if (!data)
         return;
-    const DraftState& st = g_guest.state;
+    const DraftState* stp = is_host() ? (g_host.active() ? &g_host.state : nullptr)
+                                      : (g_guest.synced ? &g_guest.state : nullptr);
+    if (!stp)
+        return;
+    const DraftState& st = *stp;
 
     // 1. Reconcile act count
     int have_acts = native_num_acts(data);
@@ -1283,13 +1287,18 @@ static void SK_THISCALL h_SetCaptainAsset(void* data, const uint32_t* key)
 
 static void SK_THISCALL h_CommitHistory(void* data)
 {
-    o_CommitHistory(data);
-    if (hooks_active()) {
-        if (!g_dirty_xforms.empty())
-            flush_dirty_transforms(true);
-        release_all_drag_leases();
-        g_undo_router.on_commit_history();
+    if (!hooks_active()) {
+        o_CommitHistory(data);
+        return;
     }
+    if (!g_dirty_xforms.empty())
+        flush_dirty_transforms(true);
+    release_all_drag_leases();
+    UndoRoute route = g_undo_router.on_commit_history();
+    // Do not push synced edits into Spore's native ScenarioEditHistory; otherwise a later
+    // native undo can roll back the whole cScenarioResource and wipe remote players' markers.
+    if (route == UndoRoute::Native)
+        o_CommitHistory(data);
 }
 
 static bool SK_THISCALL h_CanUndo(void* hist)
@@ -1328,6 +1337,8 @@ static void SK_THISCALL h_Undo(void* hist)
         g_undo_router.consume_undo(UndoRoute::Native);
         g_applying = true;
         o_Undo(hist);
+        if (void* data = scenario_data())
+            reconcile_snapshot_native_now(data);
         g_applying = false;
         return;
     }
@@ -1361,6 +1372,8 @@ static void SK_THISCALL h_Redo(void* hist)
         g_undo_router.consume_redo(UndoRoute::Native);
         g_applying = true;
         o_Redo(hist);
+        if (void* data = scenario_data())
+            reconcile_snapshot_native_now(data);
         g_applying = false;
         return;
     }

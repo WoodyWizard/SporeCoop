@@ -52,8 +52,9 @@ constexpr uint8_t kSkAssign = 1;      // wire::rivals_faction::SK_ASSIGN
 constexpr uint8_t kSkNpcRels = 2;     // wire::rivals_faction::SK_NPC_RELS
 constexpr uint8_t kSkPvpHit = 4;      // wire::rivals_faction::SK_PVP_HIT
 constexpr uint8_t kSkProgress = 6;    // wire::rivals_faction::SK_PROGRESS
-constexpr uint8_t kSkDraftApply = 7;  // wire::rivals_faction::SK_DRAFT_APPLY
-constexpr uint8_t kSkChargeDna = 16;  // wire::rivals_faction::SK_STAGE_CUSTOM
+constexpr uint8_t kSkDraftApply = 7;     // wire::rivals_faction::SK_DRAFT_APPLY
+constexpr uint8_t kSkChargeDna = 16;     // wire::rivals_faction::SK_STAGE_CUSTOM
+constexpr uint8_t kSkChargeDnaAck = 17;  // guest -> host ACK after applying kSkChargeDna (EARLY-13)
 
 // Draft apply operations
 constexpr uint8_t kDraftOpUnlockPart = 1;
@@ -649,6 +650,123 @@ inline int evaluate_pvp_cursor_override(bool rivals_active, bool friendly_fire_s
     if (native_cursor == 7)
         return 0x1C; // Block asymmetric Attack cursor when FF OFF and not at War
     return -1;
+}
+
+// EARLY-08 (fix BUG-1606 regression): SporeApp CreatureSocialMode (0x00C0E917) returns 4 (recruit into pack)
+// for own/allied family members when alive, not already in pack, and pack has room; otherwise 0.
+inline int own_family_social_mode(bool alive, bool in_pack, int pack_count, int pack_max)
+{
+    return (alive && !in_pack && pack_count < pack_max) ? 4 : 0;
+}
+
+// EARLY-13: Tracks unacknowledged host -> guest DNA charges so an in-flight kSkProgress packet cannot
+// overwrite a host-deducted Influence purchase before kSkChargeDna applies on the guest.
+struct PendingDnaCharges {
+    struct Entry {
+        uint32_t seq = 0;
+        float cost = 0.0f;
+        double at = 0.0;
+    };
+    static constexpr double kChargeAckTtlSec = 10.0;
+
+    uint32_t next_seq = 1;
+    std::vector<Entry> inflight;
+
+    void clear()
+    {
+        next_seq = 1;
+        inflight.clear();
+    }
+
+    size_t size() const { return inflight.size(); }
+
+    void prune_stale(double now)
+    {
+        for (auto it = inflight.begin(); it != inflight.end();) {
+            if (now - it->at > kChargeAckTtlSec)
+                it = inflight.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    float total_inflight(double now)
+    {
+        prune_stale(now);
+        float sum = 0.0f;
+        for (const auto& e : inflight)
+            sum += e.cost;
+        return sum;
+    }
+
+    float effective_dna(float raw_reported_dna, double now)
+    {
+        if (!std::isfinite(raw_reported_dna) || raw_reported_dna <= 0.0f)
+            return 0.0f;
+        float rem = raw_reported_dna - total_inflight(now);
+        return rem > 0.0f ? rem : 0.0f;
+    }
+
+    uint32_t record_charge(float cost, double now)
+    {
+        prune_stale(now);
+        uint32_t seq = next_seq++;
+        if (seq == 0)
+            seq = next_seq++;
+        if (std::isfinite(cost) && cost > 0.0f)
+            inflight.push_back({seq, cost, now});
+        return seq;
+    }
+
+    void ack(uint32_t seq)
+    {
+        if (seq == 0)
+            return;
+        for (auto it = inflight.begin(); it != inflight.end();) {
+            if (it->seq <= seq)
+                it = inflight.erase(it);
+            else
+                ++it;
+        }
+    }
+};
+
+inline void write_charge_dna(net::Writer& w, float cost, uint32_t seq)
+{
+    w.f32(std::isfinite(cost) && cost > 0.0f ? cost : 0.0f);
+    w.u32(seq);
+}
+
+inline bool read_charge_dna(net::Reader& r, float& out_cost, uint32_t& out_seq)
+{
+    float cost = r.f32();
+    if (!r.ok() || !std::isfinite(cost) || cost <= 0.0f || cost > 100000.0f)
+        return false;
+    uint32_t seq = 0;
+    if (r.left() >= 4)
+        seq = r.u32();
+    if (!r.ok())
+        return false;
+    out_cost = cost;
+    out_seq = seq;
+    return true;
+}
+
+inline void write_charge_dna_ack(net::Writer& w, uint32_t seq, float post_dna)
+{
+    w.u32(seq);
+    w.f32(std::isfinite(post_dna) && post_dna >= 0.0f ? std::min(post_dna, 1000000.0f) : 0.0f);
+}
+
+inline bool read_charge_dna_ack(net::Reader& r, uint32_t& out_seq, float& out_post_dna)
+{
+    uint32_t seq = r.u32();
+    float dna = r.f32();
+    if (!r.ok() || seq == 0 || !std::isfinite(dna) || dna < 0.0f || dna > 1000000.0f)
+        return false;
+    out_seq = seq;
+    out_post_dna = dna;
+    return true;
 }
 
 // Guest pack recruitment policy in Creature Rivals (BUG-1553):

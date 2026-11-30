@@ -577,8 +577,37 @@ static void on_eat(uint8_t from, net::Reader& r)
     uint32_t id = r.u32();
     if (!r.ok() || !g_eggs_fix || !egg_stage())
         return;
+    net::Vec3 ppos{};
+    bool have_pos = C.player_pos && C.player_pos(from, ppos) && !(ppos.x == 0 && ppos.y == 0 && ppos.z == 0);
     for (auto& [o, e] : host_eggs())
         if (e.id == id && (e.state == 5 || e.state == 6)) {
+            // EARLY-11: verify proximity to eating player (generous tolerance for network latency)
+            if (have_pos && net::dist(ppos, e.pos) > 25.f) {
+                H->log(M, SK_INFO, "nest: player %u ate egg %u too far away (%.1f m): refused (EARLY-11)", from, id,
+                       net::dist(ppos, e.pos));
+                if (g_hatch_now_fix)
+                    g_last_snap_tx = 0;
+                return;
+            }
+            void* herd = skg::readable(o, kEggHerd + 4) ? field<void*>(o, kEggHerd) : nullptr;
+            if (creature_rivals::active()) {
+                uint8_t owner = herd ? creature_rivals::herd_owner(herd) : 255;
+                if (owner == 255 && e.family)
+                    owner = 0; // Host avatar's home nest egg
+                if (owner != 255 && (owner == from || !creature_rivals::allow_pvp_damage(from, owner, true))) {
+                    H->log(M, SK_INFO,
+                           "nest: player %u cannot eat player %u's home nest egg %u (not hostile in Rivals, EARLY-11)",
+                           from, (unsigned)owner, id);
+                    if (g_hatch_now_fix)
+                        g_last_snap_tx = 0;
+                    return;
+                }
+            } else if (e.family) {
+                H->log(M, SK_INFO, "nest: player %u cannot eat family egg %u: refused (EARLY-11)", from, id);
+                if (g_hatch_now_fix)
+                    g_last_snap_tx = 0;
+                return;
+            }
             thiscall<void>(a_SetState, o, 4); // what the game's eat node does to the egg
             g_eats_applied++;
             H->log(M, SK_INFO, "nest: player %u ate egg %u", from, id);

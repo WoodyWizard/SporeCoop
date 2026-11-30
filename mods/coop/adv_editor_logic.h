@@ -309,12 +309,14 @@ struct UndoRouter {
     std::vector<UndoRoute> undo_stack;
     std::vector<UndoRoute> redo_stack;
     bool pending_synced_gesture = false;
+    bool had_synced_commit = false;
 
     void clear()
     {
         undo_stack.clear();
         redo_stack.clear();
         pending_synced_gesture = false;
+        had_synced_commit = false;
     }
 
     // Called when any synced edit hook fires (Create/Clone/Delete/Transform marker, Add/Delete Act, SetCaptain).
@@ -326,6 +328,8 @@ struct UndoRouter {
     {
         UndoRoute kind = pending_synced_gesture ? UndoRoute::Synced : UndoRoute::Native;
         pending_synced_gesture = false;
+        if (kind == UndoRoute::Synced)
+            had_synced_commit = true;
         push_undo(kind);
         return kind;
     }
@@ -334,6 +338,7 @@ struct UndoRouter {
     // so top-of-stack reflects the synced op without misclassifying a subsequent native CommitHistory.
     void on_synced_op_committed_directly()
     {
+        had_synced_commit = true;
         if (pending_synced_gesture)
             return;
         push_undo(UndoRoute::Synced);
@@ -342,19 +347,23 @@ struct UndoRouter {
     // Decides which backend should handle CanUndo / Undo without mutating the stacks.
     UndoRoute peek_undo(uint8_t shared_undo_depth, bool native_can_undo) const
     {
-        if (pending_synced_gesture)
-            return shared_undo_depth > 0 ? UndoRoute::Synced : (native_can_undo ? UndoRoute::Native : UndoRoute::None);
+        if (pending_synced_gesture && shared_undo_depth > 0)
+            return UndoRoute::Synced;
         for (auto it = undo_stack.rbegin(); it != undo_stack.rend(); ++it) {
             if (*it == UndoRoute::Synced) {
                 if (shared_undo_depth > 0)
                     return UndoRoute::Synced;
-                continue; // synced op already consumed (e.g. console undo or rejected); fall through
+                continue; // synced op already consumed (e.g. console undo or rejected); check underneath
             }
             if (*it == UndoRoute::Native)
                 return native_can_undo ? UndoRoute::Native : UndoRoute::None;
         }
         if (shared_undo_depth > 0)
             return UndoRoute::Synced;
+        // Never fall back to native undo after synced edits when no native entry exists on our stack:
+        // Spore's native undo restores a full cScenarioResource snapshot and would wipe remote markers.
+        if (had_synced_commit || pending_synced_gesture)
+            return UndoRoute::None;
         return native_can_undo ? UndoRoute::Native : UndoRoute::None;
     }
 
@@ -372,6 +381,8 @@ struct UndoRouter {
         }
         if (shared_redo_depth > 0)
             return UndoRoute::Synced;
+        if (had_synced_commit || pending_synced_gesture)
+            return UndoRoute::None;
         return native_can_redo ? UndoRoute::Native : UndoRoute::None;
     }
 
@@ -773,6 +784,11 @@ struct GuestEditor {
     wire::Key3 adopted_draft_key;
     bool has_adopted_draft_key = false;
 
+    // Last draft key synced while in Edit Mode, preserved across Play-Test resets (session_id == 0)
+    // so a subsequent Save As by the host is still accepted on the guest.
+    wire::Key3 last_synced_draft_key;
+    bool has_last_synced_draft_key = false;
+
     // Chunked snapshot assembly buffer
     uint32_t snap_session_id = 0;
     uint32_t snap_rev = 0;
@@ -794,6 +810,9 @@ struct GuestEditor {
     bool accepts_draft_key(const wire::Key3& host_dk, const wire::Key3& local_dk) const
     {
         if (host_dk == effective_draft_key(local_dk))
+            return true;
+        if (has_last_synced_draft_key &&
+            (local_dk == last_synced_draft_key || effective_draft_key(local_dk) == last_synced_draft_key))
             return true;
         return is_empty_key(local_dk) || synced || has_adopted_draft_key;
     }
@@ -830,6 +849,8 @@ struct GuestEditor {
         pending_ops.clear();
         adopted_draft_key = {};
         has_adopted_draft_key = false;
+        last_synced_draft_key = {};
+        has_last_synced_draft_key = false;
         clear_snap();
     }
 
@@ -842,7 +863,13 @@ struct GuestEditor {
             return false;
         bool had_adopted = has_adopted_draft_key;
         wire::Key3 prev_adopted = adopted_draft_key;
+        bool had_last_synced = has_last_synced_draft_key || synced;
+        wire::Key3 prev_last_synced = synced ? state.draft_key : last_synced_draft_key;
         reset();
+        if (had_last_synced) {
+            last_synced_draft_key = prev_last_synced;
+            has_last_synced_draft_key = true;
+        }
         if (!is_empty_key(hdr.draft_key) && hdr.draft_key != local_dk) {
             adopted_draft_key = hdr.draft_key;
             has_adopted_draft_key = true;
@@ -904,6 +931,8 @@ struct GuestEditor {
                 state.markers[m.uid] = m;
         clear_snap();
         synced = true;
+        last_synced_draft_key = state.draft_key;
+        has_last_synced_draft_key = true;
         // Drop any pending ops already covered by the snapshot or from a different session
         for (auto it = pending_ops.begin(); it != pending_ops.end();) {
             if (it->first <= state.rev || it->second.hdr.session_id != state.session_id)
