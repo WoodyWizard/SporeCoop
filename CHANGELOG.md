@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.7.14.1-lineages73-dev] - 2026-12-01
+
+Spore's Settings page has the Lineages layout again and no longer breaks after Accept. Everyone in a session needs
+the same build.
+
 - Settings: Spore's Graphic Settings page has the Lineages layout again (the Interface box with the Interface Size
   slider, Frame Rate in the Screen Size box, Borderless Mode under Full Screen Mode). It was switched off in 54
   because the page broke after Accept: the quality buttons, Defaults and Full Screen Mode vanished and the

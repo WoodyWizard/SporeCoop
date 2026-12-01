@@ -8,7 +8,7 @@ reported: 2026-12-01
 source: owner report 2026-12-01 (72-dev)
 role: local
 versions: 0.7.8-lineages54-dev to 0.7.14.1-lineages72-dev
-fixed_in: unreleased
+fixed_in: 0.7.14.1-lineages73-dev
 branch: feat/lineages-alpha
 commits: 1effb9e8
 tests: tools/qa_win/settings_page.py (Windows QA, 2026-12-01): galaxy menu 1280 x 960 at 100 % and 125 %, pause menu in Creature, 800 x 600; coop.fix ui.resolution_fresh off = FAIL
@@ -77,3 +77,4 @@ no-fail-run: Windows QA by hand and by tools/qa_win/settings_page.py (no lab on 
 
 ## History
 - 2026-12-01: reported by the owner; root cause found in the UI tree; fixed on feat/lineages-alpha.
+- 2026-12-01: released in 0.7.14.1-lineages73-dev.
