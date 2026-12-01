@@ -10,7 +10,7 @@ role: local
 versions: 0.7.8-lineages54-dev to 0.7.14.1-lineages72-dev
 fixed_in: unreleased
 branch: feat/lineages-alpha
-commits:
+commits: 1effb9e8
 tests: tools/qa_win/settings_page.py (Windows QA, 2026-12-01): galaxy menu 1280 x 960 at 100 % and 125 %, pause menu in Creature, 800 x 600; coop.fix ui.resolution_fresh off = FAIL
 signature: Settings reopened: the quality table without its buttons, Defaults drawn as a list row at [0 220 217 240], the Screen Size list open
 docs: docs/06-testing.md#test-settings-page docs/re/graphics.md#graphics-settings-dialog-lifetime

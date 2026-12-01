@@ -8,6 +8,8 @@
   resolution list hung open. The cause is fixed (the list kept windows of the dialog before) (BUG-9380, BUG-9211).
 - Settings: the Screen Size list stays on the screen, so every resolution can be picked from any current
   resolution (BUG-9380).
+- Space: the captain screen no longer crashes on a captain this game has no item list or species profile of
+  (from upstream SporeCoop, BUG-0304, BUG-1278).
 
 ## [0.7.14.1-lineages72-dev] - 2026-11-24
 
