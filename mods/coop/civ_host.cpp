@@ -1133,13 +1133,19 @@ void* build_in_city(void* city, uint32_t noun, const net::Vec3& pos, bool pay)
     uint32_t type = type_for_noun(noun);
     if (!type || !city)
         return nullptr;
-    if (!building_model_ok(city, type, noun)) // BUG-0469: the building's design model is not in this game
+    uint32_t remapped[3] = {}, orig_key[3] = {};
+    if (!building_model_ok(city, type, noun, remapped, orig_key)) // BUG-0469: the building's design model is not in this game
         return nullptr;
     void* o = thiscall<void*>(a_CreateInstance, nm(), noun);
     void* b = o ? game::cast(o, kBuildingType) : nullptr;
     if (!b)
         return nullptr;
-    thiscall<void>(a_SetBuildingModel, city, b, type);
+    if (remapped[0]) {
+        vcall<void>((uint8_t*)b + 0x34, 0x94 / 4, (const uint32_t*)remapped);
+        g_bld_rekeyed[b] = {{orig_key[0], orig_key[1], orig_key[2]}, remapped[0]};
+        g_n.bld_rekeys++;
+    } else
+        thiscall<void>(a_SetBuildingModel, city, b, type);
     if (pay && g_fix_build_money) { // BUG-0613
         bool riv = civ_rivals::active();
         void* civ = riv ? F<void*>(city, kCityCiv) : player_civ();

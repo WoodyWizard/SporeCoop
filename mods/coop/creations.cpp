@@ -3769,6 +3769,36 @@ std::string trace_line(Kind k)
 // names it by the same key, and no game's own creation of the same id answers for it (ids are per profile).
 static unsigned g_line_packed, g_line_registered, g_line_refused;
 static std::map<uint32_t, void*> g_line_pkgs; // shared instance -> our package
+static std::unordered_map<uint64_t, uint32_t> g_line_orig_to_shared; // (group<<32)|orig -> shared (BUG-1622)
+
+uint32_t local_preview_instance(uint32_t inst, uint32_t group)
+{
+    if (!inst)
+        return 0;
+    // 1. Host's own Civ/Space designs received under our collision-free 0x7D...... key (BUG-0647 / BUG-0670)
+    if (g_host_designs_fix && C.sess && C.sess->role() == net::Role::Client && C.sess->connected()) {
+        for (const auto& mi : kModelInfo) {
+            if (mi.group != group)
+                continue;
+            auto it = g_designs.find({(uint8_t)mi.kind, inst});
+            if (it != g_designs.end() && it->second.ours)
+                return it->second.ours;
+        }
+        // 2. Host's own creature/cell species remapped under 0x7D......
+        for (const auto& mi : kModelInfo) {
+            if (mi.group == group && (mi.kind == kMkCreature || mi.kind == kMkCell)) {
+                Key lk = local_species({inst, mi.type, group});
+                if (lk.instance && lk.instance != inst)
+                    return lk.instance;
+            }
+        }
+    }
+    // 3. Species-line creation registered under its shared 0x7B...... key (BUG-1270 / BUG-1622)
+    auto lit = g_line_orig_to_shared.find(((uint64_t)group << 32) | inst);
+    if (lit != g_line_orig_to_shared.end() && g_line_pkgs.count(lit->second))
+        return lit->second;
+    return inst;
+}
 
 // the hash of a bundle's creation: its own records (model, metadata, pictures, the species data), not the part
 // descriptions pack() adds; the sender and every receiver compute it from the same bytes
@@ -3882,6 +3912,7 @@ Key line_register(const std::vector<uint8_t>& bundle, uint32_t shared, const std
         return {};
     }
     g_line_pkgs[shared] = db;
+    g_line_orig_to_shared[((uint64_t)b.key.group << 32) | b.key.instance] = shared;
     g_line_registered++;
     {
         std::string lname, lauthor;

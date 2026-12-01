@@ -110,6 +110,9 @@ std::string content_status();
 // BUG-0647: guest: the key a mirror of the host's design `k` is built from (a key of ours for a design of
 // the host's own My Creations, else k); *pending: asked the host, no answer yet (do not build it yet)
 Key host_design(const Key& k, ModelKind kind, bool* pending);
+// BUG-1622: read-only local remapped instance for a raw host/line creation key (for UI preview / tiles);
+// returns `inst` unchanged if no remapped local copy is registered for `(inst, group)`.
+uint32_t local_preview_instance(uint32_t inst, uint32_t group);
 std::string design_status();
 std::string model_hash(const Key& k); // tests: the hash of the bem record this game answers for k // the counters of ensure_model, for the tests and the support trace
 bool content_all_kinds(); // the switch content.all_kinds (off: 0.7.3.5 for the new call sites)

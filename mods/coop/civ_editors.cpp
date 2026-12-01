@@ -209,9 +209,20 @@ static bool SK_THISCALL h_Tile(void* planner, uint32_t id, const uint32_t* key, 
     if (active() && id != kUfoDesign) {
         species::Key mine = species::own_design(id);
         if (mine.instance && R(key, 12) && key[0] != mine.instance) {
-            uint32_t k[3] = {mine.instance, mine.type, mine.group};
+            uint32_t loc = creations::local_preview_instance(mine.instance, mine.group);
+            uint32_t k[3] = {loc ? loc : mine.instance, mine.type, mine.group};
             g_tiles++;
             return o_Tile(planner, id, k, nullptr); // (the picture from our creation's key)
+        }
+    }
+    // BUG-1622: remap a raw host building/vehicle design key (e.g. from BUG-1157 culture sync) to our
+    // registered local copy (0x7D......) so the city planner tile renders the host's design instead of
+    // passing a missing raw host instance ID to AdvancedItemViewer.
+    if (R(key, 12) && key[0]) {
+        uint32_t loc = creations::local_preview_instance(key[0], key[2]);
+        if (loc && loc != key[0]) {
+            uint32_t k[3] = {loc, key[1], key[2]};
+            return o_Tile(planner, id, k, nullptr);
         }
     }
     return o_Tile(planner, id, key, png);

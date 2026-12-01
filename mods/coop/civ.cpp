@@ -738,8 +738,12 @@ uint32_t building_design_id(uint32_t type)
 // guest: logged once per design, see docs/re/civ.md#civ-content-all-kinds). The host builds from its
 // own designs, which are its own game's content (the game has them, it bakes them itself).
 static std::unordered_set<uint32_t> g_build_skipped_logged;
-bool building_model_ok(void* city, uint32_t type, uint32_t noun)
+bool building_model_ok(void* city, uint32_t type, uint32_t noun, uint32_t out_key[3], uint32_t out_orig[3])
 {
+    if (out_key)
+        out_key[0] = out_key[1] = out_key[2] = 0;
+    if (out_orig)
+        out_orig[0] = out_orig[1] = out_orig[2] = 0;
     if (!is_guest())
         return true;
     void* civ = city ? F<void*>(city, kCityCiv) : nullptr;
@@ -749,9 +753,18 @@ bool building_model_ok(void* city, uint32_t type, uint32_t noun)
     uint32_t* k = thiscall<uint32_t*>(a_DesignKey, civ, (int)did);
     if (!k || !k[0])
         return true; // the game generates the design itself (FUN_00bf98c0)
-    creations::Model m = creations::ensure_model({k[0], k[1], k[2]}, creations::kMkBuilding, false);
-    if (m.key.instance)
+    // BUG-1622: resolve a host's own building design (registered locally as 0x7D...... via BUG-0670) before
+    // checking ensure_model, so the guest builds the host's remapped building instead of skipping it as missing.
+    bool wait = false;
+    creations::Key hk = creations::host_design({k[0], k[1], k[2]}, creations::kMkBuilding, &wait);
+    creations::Model m = creations::ensure_model(hk, creations::kMkBuilding, false);
+    if (m.key.instance) {
+        if (hk.instance != k[0] && out_key && out_orig) {
+            out_key[0] = m.key.instance, out_key[1] = m.key.type, out_key[2] = m.key.group;
+            out_orig[0] = k[0], out_orig[1] = k[1], out_orig[2] = k[2];
+        }
         return true;
+    }
     g_n.build_skipped++;
     if (g_build_skipped_logged.insert(k[0]).second)
         H->log(M, SK_INFO, "civ: the model of the building design %08X (noun %08X) cannot be built here: the building "

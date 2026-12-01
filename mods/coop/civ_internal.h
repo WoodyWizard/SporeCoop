@@ -577,7 +577,8 @@ extern uintptr_t a_SetBuildingModel;
 extern uintptr_t a_SnapToSlot;
 extern uintptr_t a_SpendMoney;
 extern uintptr_t a_VehicleCost;
-bool building_model_ok(void* city, uint32_t type, uint32_t noun);
+bool building_model_ok(void* city, uint32_t type, uint32_t noun, uint32_t out_key[3] = nullptr,
+                       uint32_t out_orig[3] = nullptr);
 void caption_disarm();
 extern int g_build_from;
 extern float g_build_refunded;
