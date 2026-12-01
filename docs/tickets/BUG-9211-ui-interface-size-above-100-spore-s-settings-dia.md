@@ -36,3 +36,4 @@ no-fail-run: Windows QA by hand (no lab on this PC).
 - 2026-11-15: opened.
 - 2026-11-15 (night): opened from the owner's play test (build 87d69a05 on both PCs).
 - 2026-11-15 (overnight): 3I layout off by default for 54, Borderless caption fixed (84936988), checked on the MSI.
+- 2026-12-01: CORRECTION (feat/lineages-alpha): the page breaking after Accept was not the layout: the Screen Size list kept windows of the freed dialog (BUG-9380, docs/re/graphics.md#graphics-settings-dialog-lifetime). Fixed there; the 3I layout is on by default again.

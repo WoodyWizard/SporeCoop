@@ -9553,3 +9553,19 @@ docs/12-server-and-players.md#server-alpha-goes-live). Host: instance 9, `coop.h
   written). The check has no inner quotes now and one run builds the setup. The make still needs
   SHELL=C:/PROGRA~1/Git/usr/bin/bash.exe.
 
+
+## Windows QA: Spore's Settings dialog opened again and again (2026-12-01, feat/lineages-alpha)
+<a id="test-settings-page"></a>
+
+* `py tools/qa_win/settings_page.py <instance> [--rounds N] [--shots <folder>] [--scale 1.25]` with the menu that
+  holds the Settings button on screen (the galaxy menu's Spore button, or the pause menu in a game: `click` on the
+  Spore button at the lower left; a posted Escape did not open it). It opens Settings, then per round: Accept and
+  open, Cancel and open, every tab and back; each time the Graphic page is compared with its first opening.
+* The FAIL twin is `coop.fix ui.resolution_fresh off` (BUG-9380): the first opening after any earlier dialog is
+  already broken.
+* Pitfalls: `coop.ui tree <depth> all` is cut at 60 000 characters (the Settings dialog's hidden pages alone fill
+  it: the Options menu behind was missing from the answer); without `all` only shown windows are listed and it fits.
+  The tree's and `coop.ui where`'s places are those of the layout: at an Interface Size other than 100 % a `click`
+  needs them times the size (`--scale`). The size goes no higher than the window allows (1280 x 960: 125 %).
+* A test creature left alone at 10 FPS dies: the death screen's tick (lower right) has to be clicked before the menu
+  opens.

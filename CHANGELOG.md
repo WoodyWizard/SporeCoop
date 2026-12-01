@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+- Settings: Spore's Graphic Settings page has the Lineages layout again (the Interface box with the Interface Size
+  slider, Frame Rate in the Screen Size box, Borderless Mode under Full Screen Mode). It was switched off in 54
+  because the page broke after Accept: the quality buttons, Defaults and Full Screen Mode vanished and the
+  resolution list hung open. The cause is fixed (the list kept windows of the dialog before) (BUG-9380, BUG-9211).
+- Settings: the Screen Size list stays on the screen, so every resolution can be picked from any current
+  resolution (BUG-9380).
+
 ## [0.7.14.1-lineages72-dev] - 2026-11-24
 
 The game plays as 70-dev and 71-dev do; the change is in the galaxy server. Everyone in a session needs the same

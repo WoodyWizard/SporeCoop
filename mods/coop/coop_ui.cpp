@@ -2823,7 +2823,9 @@ COOP_FIX("ui.settings_tabs", "BUG-9120", g_settings_tabs_fix,
 // 54 (2026-11-15, BUG-9211): off by default: after Accept the new page drew Spore's Options menu over the Settings
 // (its buttons as pills, the quality table's buttons and Defaults hidden); the original controls stay well. On again
 // once that is understood.
-static bool g_settings_layout = false;
+// 73 (2026-12-01, BUG-9380): understood: the Screen Size list kept windows of the dialog before (ui.resolution_fresh).
+// On by default again.
+static bool g_settings_layout = true;
 COOP_FIX("ui.settings_layout", "BUG-9191", g_settings_layout,
          "ui: Interface Size slider, Frame Rate and Borderless Mode on Spore's Graphic Settings page (the dialog grows)");
 static bool g_settings_visible;
@@ -3034,6 +3036,27 @@ struct ResMove {
 };
 static std::vector<ResMove> g_res_moves; // the kept buttons while the list is open
 
+// BUG-9380: the list's buttons were remembered for as long as the combo's address stayed the same. After Accept the
+// game frees the Settings dialog and makes a new one, and the new combo often gets the old one's address: the
+// remembered buttons were then other windows of the new dialog (or of the Options menu), which were hidden or moved
+// into the list's rows (the quality table's buttons and Full Screen Mode gone, Defaults and one quality button drawn
+// as list rows, the list "open"; seen 2026-12-01 in the UI tree). This was the real cause of BUG-9211's second half.
+// Now the buttons are read again for every dialog our controls are built in, and whenever one of the remembered
+// ones is no longer a child of the combo. Old (`coop.fix ui.resolution_fresh off`): remembered by the combo's address.
+static bool g_resolution_fresh = true;
+COOP_FIX("ui.resolution_fresh", "BUG-9380", g_resolution_fresh,
+         "ui: the Screen Size list's buttons are read again for every Settings dialog (not kept by the combo's address)");
+static bool g_res_new_dialog = true; // our controls were just built: the dialog and its list are new ones
+// BUG-9380: the short list was placed like Spore's own, the current resolution beside the combo, but without Spore's
+// scrolling: from a small current resolution it ran down past the screen's lower edge and the larger resolutions
+// could not be picked (seen at 1176 x 664 in a 1280 x 960 window: 1920 x 1200 and 2560 x 1440 below the screen).
+// Now the list is moved up (or down) until all of it is on the screen; when it is taller than the screen its lower
+// end (the larger resolutions) stays reachable. Old (`coop.fix ui.resolution_on_screen off`): where it fell.
+static bool g_resolution_on_screen = true;
+COOP_FIX("ui.resolution_on_screen", "BUG-9380", g_resolution_on_screen,
+         "ui: the Screen Size list is placed so that all of it is on the screen");
+static float ns_factor_now(); // Interface Size (below): Spore's UI is laid out for the screen divided by it
+
 static void tidy_resolution_list(Win panel, Win combo, Win screen_box, const std::vector<Win>& ours)
 {
     struct Item {
@@ -3047,20 +3070,43 @@ static void tidy_resolution_list(Win panel, Win combo, Win screen_box, const std
         g_res_moves.clear();
         return;
     }
-    if (combo != s_combo) { // a new dialog: its buttons and their modes, read while the captions are Spore's
+    bool fresh = combo != s_combo;
+    if (g_resolution_fresh && !fresh) {
+        fresh = g_res_new_dialog;
+        if (!fresh) { // (no pointer of ours is used before it is found in the game's own list of the combo's windows)
+            const auto kids = sui::children(combo);
+            for (const Item& it : s_items)
+                if (std::find(kids.begin(), kids.end(), it.w) == kids.end()) {
+                    fresh = true;
+                    break;
+                }
+        }
+    }
+    g_res_new_dialog = false;
+    if (fresh) { // a new dialog: its buttons and their modes, read while the captions are Spore's
         s_combo = combo;
         s_items.clear();
         s_open = false;
         g_res_moves.clear();
         for (Win c : sui::children(combo)) {
             int w = 0, h = 0, hz = 0;
-            if (sui::as_button(c) && sscanf(sui::caption(c).c_str(), " %d x %d @ %d", &w, &h, &hz) == 3)
-                s_items.push_back({c, w, h, hz});
+            if (!sui::as_button(c)) continue;
+            const int n = sscanf(sui::caption(c).c_str(), " %d x %d @ %d", &w, &h, &hz);
+            // (a caption without the Hz is an entry we kept and renamed in this dialog: it stays the kept one)
+            if (n == 3 || (n == 2 && g_resolution_fresh)) s_items.push_back({c, w, h, n == 3 ? hz : 100000});
         }
     }
     if (s_items.empty()) return;
     bool open = false;
     for (const Item& it : s_items) open = open || sui::visible(it.w);
+    // Spore's own scroll arrows (small buttons without a caption) belong to its long list: on our short one they sat
+    // over an entry (BUG-9380), and a click on one scrolled the list under our layout
+    auto hide_scroll_arrows = [&] {
+        if (!g_resolution_on_screen) return;
+        for (Win c : sui::children(combo))
+            if (sui::as_button(c) && sui::visible(c) && sui::caption(c).empty() && sui::area(c).h() <= 20)
+                sui::set_visible(c, false);
+    };
     if (open && !s_open) {
         // just opened (Spore laid the buttons out): the selected one sits beside the combo (place 0)
         const Item* sel = nullptr;
@@ -3087,7 +3133,14 @@ static void tidy_resolution_list(Win panel, Win combo, Win screen_box, const std
         for (size_t i = 0; i < keep.size(); i++)
             if (keep[i] == sel) cur = (int)i;
         constexpr float kStep = 20;
-        const float top = -cur * kStep;
+        float top = -cur * kStep;
+        int sw = 0, sh = 0;
+        H->screen_size(&sw, &sh);
+        if (g_resolution_on_screen && sh > 0) {
+            const float at = sui::screen_rect(combo).y1, screen_h = (float)sh / ns_factor_now();
+            top = std::max(top, 4 - at);                                             // not above the screen
+            top = std::min(top, screen_h - 4 - (float)keep.size() * kStep - at);     // not below it (this one wins)
+        }
         g_res_moves.clear();
         sui::Rect row{0, 0, sui::area(combo).w(), kStep}; // a laid-out button's columns (Spore's own)
         if (sel) row = sui::area(sel->w);
@@ -3108,7 +3161,9 @@ static void tidy_resolution_list(Win panel, Win combo, Win screen_box, const std
                 sui::set_area(c, {a.x1, top, a.x2, top + (float)keep.size() * kStep});
             }
         sui::bring_to_front(panel, screen_box);
+        hide_scroll_arrows();
     } else if (open) { // Spore may show the hidden ones again (and hide a kept one it scrolled out)
+        hide_scroll_arrows();
         for (const Item& it : s_items) {
             bool kept = false;
             for (const ResMove& m : g_res_moves) kept = kept || m.w == it.w;
@@ -3178,6 +3233,7 @@ static void refresh_graphics_options()
         if (!defaults || !accept) return;
         const uint32_t font = sui::font(sui::find(panel, 0x0695B438));
         if (!font) return;
+        g_res_new_dialog = true; // BUG-9380: no window remembered from the dialog before
         const bool laid_out = g_settings_layout && build_graphic_page(settings, panel, kControls, fps, borderless, ui_scale);
         if (!laid_out) {
             Win label = sui::label(settings, {77, 395, 211, 418}, "Frame Rate Cap", font, kWhite, sui::kAlignLeft);

@@ -13,6 +13,7 @@ Background and pitfalls: docs/06-testing.md#testing-two-pc-msi.
 | `respawn_fade.py <dier> <watcher>...` | Cell: a respawn must not darken the other screens (BUG-9122). |
 | `dis.py <instance or msi> dis <address> [bytes]` / `calls <crash base> <addr>...` | Game code read from a running game and disassembled (no Ghidra here); a crash's stack scan reduced to real call sites. |
 | `hover.ps1 -Instance N -Pattern <regex> -Out <png> [-MatingCall] [-Up px]` | Hovers the REAL mouse pointer over a creature (its line in `coop.evolve mates`) and saves the window with the cursor drawn in (the console's `move` is a virtual cursor; the game's `shot` has no cursor). Owner's OK needed: it moves their mouse. |
+| `settings_page.py <instance> [--rounds N] [--shots dir] [--scale f]` | Spore's Settings opened again and again (Accept, Cancel, every tab): the Graphic page must stay as at its first opening (BUG-9380). |
 | `social_hits.py msi <host> <npc>...` | Creature: befriending by real input on the MSI never hurts the creature on the host (BUG-9136). |
 
 Rules (owner, 2026-11-11 / 2026-11-12):

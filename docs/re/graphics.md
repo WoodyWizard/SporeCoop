@@ -433,3 +433,21 @@ BUG-9327, BUG-9324, BUG-9325 (the party rings, BUG-9321). TITAN QA copy (Steam c
   hundreds, not tens of thousands. The mod's own prof lines do not count work done in the D3D hooks (the rings at the
   depth clear): "filled by the mod's own work 0" does not clear the rings.
 
+
+## The Settings dialog is freed when it closes; window addresses come back (2026-12-01, feat/lineages-alpha)
+<a id="graphics-settings-dialog-lifetime"></a>
+
+* ✔ Spore's Settings dialog (window 0x043DE590 under a small root with Accept 0x043B7A18 and Cancel 0x043C8FD8) is
+  built at every opening and freed when it closes, by Accept and by Cancel alike (QA game 2026-12-01: after each
+  closing none of our controls is found in the new dialog, the log has one "Graphic page laid out" per opening, and
+  the UI tree holds one window with that id).
+* ✔ The new dialog's windows often get the addresses of the old one's: the Screen Size combo 0x046170A1 was at
+  19BCDCE8 in two dialogs in a row, while its list's buttons had become the quality table's radio buttons, Defaults
+  and Full Screen Mode (all buttons, one size class of the game's heap).
+* Rule: a window's address says nothing about which dialog it belongs to. Nothing of a game dialog is remembered
+  between two refreshes unless it is found again in the game's own tree first (a child list, a control id), or the
+  memory is dropped when our controls are built for a new dialog. BUG-9380 was a static keyed by the combo's address.
+* CORRECTION (2026-12-01, feat/lineages-alpha) to BUG-9211's notes above and in coop_ui.cpp ("after Accept the game
+  drops our controls but keeps the dialog"; "the game makes a new Settings dialog and keeps the old one hidden"):
+  not seen in this run. One dialog at a time, freed at closing. Both guards (ui.settings_once) stay; they did not
+  trigger.
