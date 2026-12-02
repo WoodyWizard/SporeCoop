@@ -11,7 +11,7 @@ versions: 0.7.14.1-lineages73-dev and before
 fixed_in: unreleased
 branch: feat/lineages-alpha
 commits: fa082199
-tests: Windows QA 2026-12-01 (Tribe, Jiff Peanutbutter, host and guest): coop.save twice in a row, coop.creationprops, coop.tribe form_species
+tests: tools/qa_win (manual, 2026-12-01, Tribe, Jiff Peanutbutter, host and guest): coop.save twice in a row, coop.creationprops, coop.tribe form_species
 signature:
 docs: docs/re/creature.md (upstream BUG-1365 section)
 related: BUG-9381 BUG-1111
