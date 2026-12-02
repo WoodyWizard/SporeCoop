@@ -435,3 +435,28 @@ SporeCoop::GGE_CameraToGalaxy ; BUG-9356: the galaxy menu's planet pages (alpha,
 SporeCoop::Creature_CalmFrom ; BUG-9361: a partner's Siren Song on the host's animals is off on GOG 2016
 SporeCoop::SummonEvent_ctor ; BUG-9362: a Summon Flock per party (extra summon events) is off on GOG 2016
 SporeCoop::Creature_AttachToSocket ; BUG-9360: the held object guard is off on GOG 2016
+SporeCoop::CaptainPanel_Stats1 ; BUG-1278: the captain panel's stats guard (upstream) is off on GOG 2016
+SporeCoop::CaptainPanel_Stats2 ; BUG-1278: the captain panel's stats guard (upstream) is off on GOG 2016
+SporeCoop::CaptainPanel_Stats3 ; BUG-1278: the captain panel's stats guard (upstream) is off on GOG 2016
+SporeCoop::CollectableItems_5970D0 ; BUG-0304: the captain item list guard (upstream) is off on GOG 2016
+SporeCoop::BVH_PackNodes ; BUG-9381: upstream BUG-1609's BVH pack guard is off on GOG 2016
+SporeCoop::CellFluidPool_Alloc ; BUG-9381: upstream BUG-1536's Cell fluid guards are off on GOG 2016
+SporeCoop::CellFluid_Apply ; BUG-9381: upstream BUG-1536's Cell fluid guards are off on GOG 2016
+SporeCoop::CellFluid_Contains ; BUG-9381: upstream BUG-1536's Cell fluid guards are off on GOG 2016
+SporeCoop::CellFluid_Sample ; BUG-9381: upstream BUG-1536's Cell fluid guards are off on GOG 2016
+SporeCoop::CellFluid_bounds ; BUG-9381: upstream BUG-1536's Cell fluid guards are off on GOG 2016
+SporeCoop::CellFluid_obj ; BUG-9381: upstream BUG-1536's Cell fluid guards are off on GOG 2016
+SporeCoop::CellWorld_Shutdown ; BUG-9381: upstream BUG-1536's Cell fluid guards are off on GOG 2016
+SporeCoop::cCellGame_dtor ; BUG-9381: upstream BUG-1536's Cell fluid guards are off on GOG 2016
+SporeCoop::Creature_GetBoneTransform ; BUG-9381: upstream BUG-1576's bone transform guard is off on GOG 2016
+SporeCoop::EditorRigblock_Load ; BUG-9381: upstream BUG-1616's missing part guard is off on GOG 2016
+SporeCoop::EmpireGrowth_ExpandStar ; BUG-9381: upstream BUG-1619's Space mission and growth guards are off on GOG 2016
+SporeCoop::MissionCtrl_CheckHomeworldMission ; BUG-9381: upstream BUG-1619's Space mission and growth guards are off on GOG 2016
+SporeCoop::GalaxyMenu_SimReset ; BUG-9381: upstream BUG-1427's world reset guard is off on GOG 2016
+SporeCoop::Planet_MarkPlacementMask ; BUG-9381: upstream BUG-1617's planet mask guard is off on GOG 2016
+SporeCoop::SpaceGameUI_Update ; BUG-9381: upstream BUG-1544's null empire guards are off on GOG 2016
+SporeCoop::cEmpire_IsContactedByPlayer ; BUG-9381: upstream BUG-1544's null empire guards are off on GOG 2016
+SporeCoop::cPlanet_GetEmpire ; BUG-9381: upstream BUG-1544's null empire guards are off on GOG 2016
+SporeCoop::cPlanet_IsPlayerOwned ; BUG-9381: upstream BUG-1544's null empire guards are off on GOG 2016
+SporeCoop::SpatialObject_SetBoundingBox ; BUG-9381: upstream BUG-1610's bounding box guard is off on GOG 2016
+SporeCoop::cCity_GetBoundingRadius ; BUG-9381: upstream BUG-1589's city walls guard is off on GOG 2016

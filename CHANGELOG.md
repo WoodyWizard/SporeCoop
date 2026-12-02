@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- Stability: crash guards from upstream SporeCoop 0.8.2.10 for the base game: Cell shutting down, a planet or star
+  without an empire in Space, Civ cities without walls, the City Planner anthem, models without a body or bounding
+  box, a creature part this game does not have (a stand-in part is used), Space missions and empire growth, and the
+  galaxy menu's world reset (BUG-9381).
+
 ## [0.7.14.1-lineages73-dev] - 2026-12-01
 
 Spore's Settings page has the Lineages layout again and no longer breaks after Accept. Everyone in a session needs

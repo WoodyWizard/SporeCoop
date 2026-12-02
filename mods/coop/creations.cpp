@@ -1497,6 +1497,34 @@ static unsigned ensure_content(std::vector<dbpf::Record>& recs, ModelKind k, con
     return (unsigned)remaining.size();
 }
 
+uint32_t runtime_part_substitute(uint32_t id, uint32_t group)
+{
+    if (!id)
+        return 0;
+    if (auto d = g_rx_descs.find(id); d != g_rx_descs.end()) {
+        uint32_t s = lookalike_of(id, group, d->second);
+        if (s && part_known(s, group))
+            return s;
+    }
+    if (group == kPartGroup) {
+        if (uint32_t s = substitute_of(id); s && part_known(s, kPartGroup))
+            return s;
+    }
+    ModelKind mk = kMkCreature;
+    if (group == kCellPartGroup)
+        mk = kMkCell;
+    else if (group == kUfoPartGroup)
+        mk = kMkUfo;
+    else if (group == 0x40636000u)
+        mk = kMkBuilding;
+    else if (group != kPartGroup)
+        return 0;
+    for (auto& f : kBasePartFallbacks)
+        if (f.kind == (uint8_t)mk && part_known(f.base, group))
+            return f.base;
+    return 0;
+}
+
 std::string world_missing_parts()
 {
     if (!g_parts_fix || g_world_missing.empty())

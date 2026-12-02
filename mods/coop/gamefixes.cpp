@@ -1034,8 +1034,94 @@ static int c_staleref(void*, int argc, const char* const* argv, SkOut* out)
     return 0;
 }
 
+// BUG-1325: cGameNounManager::DestroyInstance (thiscall(mgr, obj) ret 4) writes obj +0x20 first, with no null check: a
+// null object faults at DestroyInstance+0x6 (data 0x20) and the caller never gets past it (TribeStage_Graduate destroys
+// the player tribe's food mat without a check; when the end of Tribe ran a second time the mat was already gone: a
+// fault storm, lab 20261119-120449). Destroying nothing is skipped (the caller goes on as after a destroy). Off: the
+// game's own call (it faults).
+static bool g_destroy_null_fix = true;
+COOP_FIX("game.destroy_null", "BUG-1325", g_destroy_null_fix,
+         "game: a destroy of nothing (a null object) is skipped instead of faulting in the game's DestroyInstance");
+static std::atomic<unsigned> g_destroy_nulls{0};
+static uintptr_t g_destroy_null_from;
+unsigned destroy_nulls(uintptr_t* from)
+{
+    if (from)
+        *from = g_destroy_null_from;
+    return g_destroy_nulls;
+}
+
+// upstream BUG-1427 (numbered BUG-9312 upstream before 2026-11-22; the analogue of upstream BUG-9272, found and fixed by IltonBJSilva in their fork, PR #212 commit 6d94b4ae6: a
+// guest's game stood 12-31 s, once past the 30 s watchdog, while it tore down its Tribe world at a rejoin). The destroy
+// hook's stale-reference fixes walk the world for every creature or citizen destroyed: forget_sender (BUG-0456) every
+// object of the world (IsBadReadPtr, its noun's virtual call) and, for each live animal or citizen, two readable()
+// (VirtualQuery each, a system call on Windows, BUG-0791); forget_last_attacker (BUG-0930) one more readable() per animal
+// or citizen. A world reset destroys D creatures out of A, so it costs about 1.5 * D * A readable() calls and D walks of
+// the whole object list: O(n^2) (their measurement: 283-314 creatures, 13.2 and 16.5 s off, 0.9-2.2 s on). The game's
+// simulator reset of the galaxy menu (SporeCoop::GalaxyMenu_SimReset, which a guest leaving its world for the host's
+// passes, as every quit to the menu) leaves no NPC whose stimuli or last attacker could name the dying creature (they
+// all go, no AI runs inside the call, and the references they hold are counted), so the walks are skipped while it
+// runs. The reset's time, its creatures and the walks are logged and counted (coop.status gamefixes line; tests).
+// Off (`coop.fix game.reset_no_walks off`): a walk for every destroy, as 0.7.16.
+static bool g_reset_walk_fix = true;
+COOP_FIX("game.reset_no_walks", "upstream BUG-1427", g_reset_walk_fix,
+         "game: the galaxy menu's world reset does not walk every object for each creature it destroys (seconds of stall leaving a world)");
+struct ResetStat {
+    double secs = -1, walk_secs = 0; // the reset's time; the time inside the walks of the destroy hook
+    unsigned creatures = 0, walks = 0, skipped = 0; // animals and citizens destroyed; destroys walked / not walked
+    long readable = 0;                              // skg::readable calls of this module during the reset
+};
+static ResetStat g_reset_cur, g_reset_last;
+static unsigned g_resets;
+static bool g_in_sim_reset;
+using SimReset_t = void(SK_CDECL*)();
+static SimReset_t g_sim_reset_orig;
+static double qpc_now()
+{
+    LARGE_INTEGER q, f;
+    QueryPerformanceCounter(&q);
+    QueryPerformanceFrequency(&f);
+    return (double)q.QuadPart / (double)f.QuadPart;
+}
+static void SK_CDECL sim_reset_guard()
+{
+    if (g_in_sim_reset || !game::on_main()) { // (a nested or another thread's call: as it is)
+        g_sim_reset_orig();
+        return;
+    }
+    g_in_sim_reset = true;
+    g_reset_cur = {};
+    LONG rc0 = skg::readable_calls;
+    double t0 = qpc_now();
+    g_sim_reset_orig();
+    g_reset_cur.secs = qpc_now() - t0;
+    g_reset_cur.readable = skg::readable_calls - rc0;
+    g_in_sim_reset = false;
+    g_reset_last = g_reset_cur;
+    g_resets++;
+    H->log(M, SK_INFO, "game fixes: the world reset took %.2f s: %u creature(s) destroyed, %u walked (%.2f s), %u not "
+                       "walked, %ld readable calls (upstream BUG-1427, %s)",
+           g_reset_last.secs, g_reset_last.creatures, g_reset_last.walks, g_reset_last.walk_secs, g_reset_last.skipped,
+           g_reset_last.readable, g_reset_walk_fix ? "on" : "off");
+}
+std::string reset_status()
+{
+    char b[200];
+    snprintf(b, sizeof b, "world resets %u (hooked %d), the last: secs=%.2f creatures=%u walked=%u walk_secs=%.2f skipped=%u readable=%ld",
+             g_resets, g_sim_reset_orig ? 1 : 0, g_reset_last.secs, g_reset_last.creatures, g_reset_last.walks,
+             g_reset_last.walk_secs, g_reset_last.skipped, g_reset_last.readable);
+    return b;
+}
+
 static void __fastcall destroy_guard(void* nm, void*, void* obj)
 {
+    if (!obj && g_destroy_null_fix) {
+        g_destroy_null_from = (uintptr_t)__builtin_return_address(0);
+        if (g_destroy_nulls++ < 10)
+            H->log(M, SK_WARN, "game fixes: DestroyInstance of nothing (a null object) from 0x%08X: skipped (BUG-1325)",
+                   (unsigned)g_destroy_null_from);
+        return;
+    }
     if (g_staleref_on && obj && readable(obj, 0x30) && game::noun_id(obj) == kAnimalNoun)
         g_destroyed[g_destroyed_n++ % 8] = {(uint8_t*)obj, H->time_seconds(), game::is_puppet(obj), game::object_serial(obj)};
     if (obj && obj == g_count_obj)
@@ -1043,24 +1129,34 @@ static void __fastcall destroy_guard(void* nm, void*, void* obj)
     game::note_destroyed(obj); // (BUG-0426: the object list of this frame, game::listed)
     if (g_destroy_listener && obj)
         g_destroy_listener(obj, (uintptr_t)__builtin_return_address(0));
-    if (g_stale_sender_fix && obj && readable(obj, 0x30)) {
+    bool creature = false;
+    if (obj && readable(obj, 0x30)) {
         uint32_t noun = game::noun_id(obj);
-        if (noun == kAnimalNoun || noun == kCitizenNoun)
-            forget_sender(obj);
+        creature = noun == kAnimalNoun || noun == kCitizenNoun;
     }
+    bool walk = creature && !(g_reset_walk_fix && g_in_sim_reset); // upstream BUG-1427
+    double w0 = g_in_sim_reset && walk ? qpc_now() : 0;
+    if (g_in_sim_reset && creature) {
+        g_reset_cur.creatures++;
+        (walk ? g_reset_cur.walks : g_reset_cur.skipped)++;
+    }
+    if (walk && g_stale_sender_fix) // (Lineages keeps the switch: coop.fix npc.stale_sender off)
+        forget_sender(obj);
     if (g_avatar_target_fix && obj && readable(obj, 0x30) && game::noun_id(obj) == kAnimalNoun)
         forget_avatar_target(obj);
-    bool la = false;
-    if (g_last_attacker_fix && obj && readable(obj, 0x30)) {
-        uint32_t noun = game::noun_id(obj);
-        la = noun == kAnimalNoun || noun == kCitizenNoun;
-    }
+    bool la = g_last_attacker_fix && walk;
+    if (w0)
+        g_reset_cur.walk_secs += qpc_now() - w0;
     g_destroy_orig(nm, obj);
     // after the destroy: a reference released before it may be the creature's last one (the game's destroy then ran on
     // a freed block: a fault at 0xC0439F, lab 20261112-134349); afterwards it frees the block as the game's own
     // replacement of the last attacker does
-    if (la)
+    if (la) {
+        double l0 = g_in_sim_reset ? qpc_now() : 0;
         forget_last_attacker(obj);
+        if (l0)
+            g_reset_cur.walk_secs += qpc_now() - l0;
+    }
 }
 
 // BUG-0454 (BUG-0371): the host's creature editor crashed three times at RenderWare::Raster::Fill+0x7
@@ -1119,8 +1215,26 @@ static bool ufo_key_known(const uint32_t* key)
     return creations::key_known(k);
 }
 
+// BUG-1363 (tests, `coop.ufoplant <n>`): the next n ship models asked for get a key no game has, as a ship picked from a
+// Sporepedia cache that holds its summary but not its model (BUG-0546 / BUG-0686); the game's own pick of a ship is
+// random and the lab saw no such ship for 3 runs in a row. The key goes through the guard as the game's would (the
+// guard decides on it, the game's SetModel gets the guard's answer), so the case is the game's own null-model path
+static std::atomic<unsigned> g_ufo_plant{0}, g_ufo_planted{0};
+static const uint32_t kPlantedUfo[3] = {0x0BAD0546, kUfoModelType, 0x40656200};
+
 static void __fastcall ufo_set_model_guard(void* gfx, void*, const uint32_t* key, uint32_t bake)
 {
+    if (key && readable(key, 12) && (key[0] || key[2]) && g_ufo_plant.load() > 0) {
+        unsigned left = g_ufo_plant.load();
+        while (left && !g_ufo_plant.compare_exchange_weak(left, left - 1)) {
+        }
+        if (left) {
+            unsigned n = ++g_ufo_planted;
+            H->log(M, SK_INFO, "game fixes: tests: ship model %08X/%08X/%08X replaced by the planted unknown %08X (BUG-1363, %u)",
+                   key[0], key[1], key[2], kPlantedUfo[0], n);
+            key = kPlantedUfo;
+        }
+    }
     if (g_ufo_model_fix && key && readable(key, 12) && (key[0] || key[2])) {
         if (ufo_key_known(key)) {
             memcpy(g_ufo_good, key, sizeof g_ufo_good);
@@ -1398,6 +1512,15 @@ static uint8_t __fastcall ufo_gfx_msg_guard(void* listener, void*, uint32_t id, 
         return 1;
     }
     return g_ufo_msg_orig(listener, id, data);
+}
+
+std::string ufo_plant(unsigned n)
+{
+    g_ufo_plant = n;
+    char b[128];
+    snprintf(b, sizeof b, "the next %u ship model(s) get the planted unknown key %08X/%08X/%08X (planted so far %u)\n", n,
+             kPlantedUfo[0], kPlantedUfo[1], kPlantedUfo[2], g_ufo_planted.load());
+    return b;
 }
 
 std::string ufo_forget()
@@ -2057,6 +2180,886 @@ static int c_cine(void*, int argc, const char* const* argv, SkOut* out)
     return 0;
 }
 
+// BUG-1536: on Cell shutdown (0xE82060..0xE82079) the game unregisters static Cell fluid-field object 0x15A839C
+// (surface id 0x01010003) and frees cCellGame (+0x4108 fluid/particle pool) WITHOUT clearing [0x16B3C04] (cCellGame::_ptr)
+// BUG-1536: Cell fluid-field lifetime guard. CellWorld_Shutdown (0xE7F9B0, called by cCellGameMode::OnModeExit
+// 0xE81BA0 on leaving Cell) frees the 0x30580-byte soft-body particle pool and fluid velocity grid [cCellGame+0x4108]
+// (allocated by CellFluidPool_Alloc 0xE4ECA0 at 0xE80F57) via 0xE4DC60 without clearing [cCellGame+0x4108] or
+// static bounds 0x16B3C88..0x16B3C9C; cCellGameMode::Shutdown (0xE8206E) also runs cCellGame_dtor (0xE63F90) without
+// clearing [0x16B3C04] (because Cell_GetConsequenceTrait 0xE5C9D0 reads +0x5190 after Cell). Any Swarm particle effect
+// created in Cell keeps its cached pointer [esi+0x1b0] = 0x15A839C; on the next Swarm update after Cell exit,
+// vtable+0x18 (CellFluid_Contains 0xE5CA60) checks the stale static bounds and returns 1, and vtable+0x24/+0x28
+// (CellFluid_Sample 0xE51850) dereferences freed [0x16B3C04]+0x4108 and faults at 0xE4E454 (host crash 146 ms after
+// Cell -> Creature). Track the fluid pool's exact allocation/shutdown lifetime and guard the three vtable methods
+// that read the bounds or [0x16B3C04]+0x4108. Off (`coop.fix game.cell_fluid_dtor off`): the unguarded game methods.
+using CellFluidAllocFn = void*(__cdecl*)();
+using CellWorldShutFn = void(__cdecl*)();
+using CellGameDtorFn = void(__thiscall*)(void*);
+using CellFluidContainsFn = int(__thiscall*)(void*, const float*);
+using CellFluidApplyFn = void(__thiscall*)(void*, const float*);
+using CellFluidSampleFn = float*(__thiscall*)(void*, float*, const float*);
+static CellFluidAllocFn g_cell_fluid_alloc_orig;
+static CellWorldShutFn g_cell_world_shut_orig;
+static CellGameDtorFn g_cell_dtor_orig;
+static CellFluidContainsFn g_cell_fluid_contains_orig;
+static CellFluidApplyFn g_cell_fluid_apply_orig;
+static CellFluidSampleFn g_cell_fluid_sample_orig;
+static uintptr_t g_cell_fluid_obj, g_cell_fluid_bounds;
+static std::atomic<bool> g_cell_fluid_alive{false};
+static std::atomic<unsigned> g_cell_fluid_guarded{0};
+static bool g_cell_fluid_fix = true;
+COOP_FIX_UNSAFE("game.cell_fluid_dtor", "BUG-1536", g_cell_fluid_fix,
+                "cell: Swarm effects lingering past Cell shutdown no longer sample the freed Cell fluid/particle pool (crash at 0x00E4E454)");
+
+static void* __cdecl cell_fluid_alloc_guard()
+{
+    void* r = g_cell_fluid_alloc_orig();
+    if (r)
+        g_cell_fluid_alive.store(true, std::memory_order_release);
+    return r;
+}
+
+static void __cdecl cell_world_shut_guard()
+{
+    g_cell_fluid_alive.store(false, std::memory_order_release);
+    g_cell_world_shut_orig();
+}
+
+static void __fastcall cell_game_dtor_guard(void* self, void*)
+{
+    g_cell_fluid_alive.store(false, std::memory_order_release);
+    g_cell_dtor_orig(self);
+}
+
+static int __fastcall cell_fluid_contains_guard(void* self, void*, const float* pos)
+{
+    if (g_cell_fluid_fix && !g_cell_fluid_alive.load(std::memory_order_acquire)) {
+        unsigned n = ++g_cell_fluid_guarded;
+        if (n <= 4)
+            H->log(M, SK_INFO, "game fixes: skipped Swarm CellFluid_Contains after Cell shutdown (BUG-1536, #%u)", n);
+        return 0;
+    }
+    return g_cell_fluid_contains_orig(self, pos);
+}
+
+static void __fastcall cell_fluid_apply_guard(void* self, void*, const float* pos)
+{
+    if (g_cell_fluid_fix && !g_cell_fluid_alive.load(std::memory_order_acquire)) {
+        unsigned n = ++g_cell_fluid_guarded;
+        if (n <= 4)
+            H->log(M, SK_INFO, "game fixes: skipped Swarm CellFluid_Apply after Cell shutdown (BUG-1536, #%u)", n);
+        return;
+    }
+    g_cell_fluid_apply_orig(self, pos);
+}
+
+static float* __fastcall cell_fluid_sample_guard(void* self, void*, float* out, const float* pos)
+{
+    if (g_cell_fluid_fix && !g_cell_fluid_alive.load(std::memory_order_acquire)) {
+        unsigned n = ++g_cell_fluid_guarded;
+        if (n <= 4)
+            H->log(M, SK_INFO, "game fixes: skipped Swarm CellFluid_Sample after Cell shutdown (BUG-1536, #%u)", n);
+        if (out)
+            out[0] = out[1] = out[2] = 0.f;
+        return out;
+    }
+    return g_cell_fluid_sample_orig(self, out, pos);
+}
+
+// tests (BUG-1536): `coop.cellfluid` status; `coop.cellfluid probe` exercises the exact Swarm call sequence
+// (vtable+0x18 CellFluid_Contains -> vtable+0x24 CellFluid_Sample) on the static fluid-field object at its bounds centre
+static int c_cellfluid(void*, int argc, const char* const* argv, SkOut* out)
+{
+    bool hooked = g_cell_fluid_alloc_orig && g_cell_world_shut_orig && g_cell_dtor_orig &&
+                  g_cell_fluid_contains_orig && g_cell_fluid_apply_orig && g_cell_fluid_sample_orig;
+    if (argc > 1 && !strcmp(argv[1], "probe")) {
+        if (!hooked || !g_cell_fluid_obj || !g_cell_fluid_bounds || !readable((void*)g_cell_fluid_obj, 4) ||
+            !readable((void*)g_cell_fluid_bounds, 24)) {
+            H->out_printf(out, "cellfluid: symbols unavailable\n");
+            return 1;
+        }
+        const float* b = (const float*)g_cell_fluid_bounds;
+        float pos[3] = {0.5f * (b[0] + b[3]), 0.5f * (b[1] + b[4]), 0.f};
+        float vel[3] = {1.f, 2.f, 3.f};
+        void* obj = (void*)g_cell_fluid_obj;
+        int contains = skg::vcall<int>(obj, 0x18 / 4, pos);
+        float* res = skg::vcall<float*>(obj, 0x24 / 4, vel, pos);
+        H->out_printf(out, "cellfluid probe: alive=%d fix=%d contains=%d vel=(%.3f %.3f %.3f) res=%d guarded=%u\n",
+                      (int)g_cell_fluid_alive.load(), (int)g_cell_fluid_fix, contains, vel[0], vel[1], vel[2],
+                      res == vel ? 1 : 0, g_cell_fluid_guarded.load());
+        return 0;
+    }
+    H->out_printf(out, "cellfluid: hooked=%d alive=%d fix=%d guarded=%u\n", (int)hooked, (int)g_cell_fluid_alive.load(),
+                  (int)g_cell_fluid_fix, g_cell_fluid_guarded.load());
+    return 0;
+}
+
+// BUG-1544 (GitHub #222): Simulator::GetMainSpeciesImageKey (0x1065F10, called by SpaceGameUI::FillStarTooltipPlanetInfo
+// when entering a star system) resolves star->GetEmpireID() -> StarManager::GetEmpire(id) for tech-5 planets and passes
+// the result straight to cEmpire::IsContactedByPlayer (0xC30A70) with no null check (0xAE98E1 does the same), even though
+// SpaceGameUI itself checks empireID != -1 and GetEmpire != nullptr eight instructions later (0x106D171..0x106D185). A
+// save with a tech-5 planet on a star whose empire is missing or 0xFFFFFFFF crashes reading [ecx+0x84] at 0xC30A70.
+// Guard cEmpire::IsContactedByPlayer so null this returns false (the caller then yields the standard unknown-species icon).
+// `coop.fix space.null_empire_contact off`: calls the game's original with null this (reproduces #222 in tests).
+using EmpireContactFn = bool(__thiscall*)(void*);
+using PlanetOwnedFn = bool(__thiscall*)(void*);
+using PlanetEmpireFn = void*(__thiscall*)(void*);
+static EmpireContactFn g_empire_contact_orig;
+static PlanetOwnedFn g_planet_owned_orig;
+static PlanetEmpireFn g_planet_empire_fn;
+static uintptr_t g_space_ui_update;
+static std::atomic<unsigned> g_empire_contact_guarded{0};
+static std::atomic<unsigned> g_planet_ui_guarded{0};
+static bool g_empire_contact_fix = true;
+COOP_FIX_UNSAFE("space.null_empire_contact", "BUG-1544", g_empire_contact_fix,
+                "gamefixes: cEmpire::IsContactedByPlayer (0xC30A70) and SpaceGameUI empire badge (0x107453A) handle a null empire");
+
+static bool __fastcall empire_contact_guard(void* emp, void*)
+{
+    if (!emp && g_empire_contact_fix) {
+        unsigned n = ++g_empire_contact_guarded;
+        if (n <= 8)
+            H->log(M, SK_WARN,
+                   "game fixes: skipped cEmpire::IsContactedByPlayer on null empire (BUG-1544, mode %08X, #%u)",
+                   game::mode_id(), n);
+        return false;
+    }
+    return g_empire_contact_orig(emp);
+}
+
+static bool __fastcall planet_owned_guard(void* planet, void*)
+{
+    bool owned = g_planet_owned_orig(planet);
+    if (!owned && g_empire_contact_fix && g_space_ui_update && g_planet_empire_fn) {
+        uintptr_t ra = (uintptr_t)__builtin_return_address(0);
+        if (ra >= g_space_ui_update && ra < g_space_ui_update + 0x200 && g_planet_empire_fn(planet) == nullptr) {
+            unsigned n = ++g_planet_ui_guarded;
+            if (n <= 8)
+                H->log(M, SK_WARN,
+                       "game fixes: hid SpaceGameUI empire badge for tech-5 planet with null empire (BUG-1544, #%u)", n);
+            return true; // 0x1074531 jne 0x107454E -> hides badge 0x3FEA475 instead of reading [NULL+0x84]
+        }
+    }
+    return owned;
+}
+
+// BUG-1567: two Space null-empire / unset-homestar engine faults observed in Space Rivals (and possible in any save
+// with an orphaned tech-5 star or an empire colored before SetHomeStar):
+// 1. SpaceGameUI cursor updater (0x0106C960, called by SpaceGameUI_Update+0xA9) and cAppModeSpace Galaxy click handler
+//    (0x00FDC5F3, cAppModeSpace_OnGalaxyEntered+0x1A13) both call cStarManager::GetEmpire(star->mEmpireID) when
+//    ctx == 2 and star->mTechLevel == 5, then dereference [emp + 0x84] (0x0106CA9F / 0x00FDC5FD) with no null check
+//    before calling MissionManager::HasMissionFor(pol, starID) (0x00AE9B90). Returning a sentinel whose +0x84 holds
+//    0xFFFFFFFE (non-wildcard, unlike 0xFFFFFFFF which 0x00AE9480 treats as wildcard) makes 0x00AE9B90 return false
+//    and avoids the 65 Hz fault storm while still letting Galaxy clicks work normally.
+// 2. cStarManager::GetEmpireForStar (0x00BB14D0) calls cEmpire::AddStarOwnership (0x00C34300) BEFORE
+//    cEmpire::SetHomeStar (0x00C30D70). When the star already has a tech-5 planet with cCivData, AddStarOwnership
+//    calls 0x00C73940 -> cEmpire::UpdateAndGetColor (0x00C32E30) while emp->mHomeStarID (+0xB0) is still 0xFFFFFFFF.
+//    UpdateAndGetColor skips GetStarRecord, passes NULL to cStarRecord::GetPosition() -> 0x0000003C, and crashes in
+//    cStarManager::FindStars -> 0x00BB0F22. Guard UpdateAndGetColor by temporarily supplying an owned star from
+//    emp->mStars (+0x88) (or assigning a valid palette ID if mStars is empty) before calling the original.
+using SmGetFn = void*(__cdecl*)();
+using SmGetEmpireFn = void*(__thiscall*)(void*, uint32_t);
+using SmGetStarFn = void*(__thiscall*)(void*, uint32_t);
+using EmpireUpdateColorFn = void*(__thiscall*)(void*, void*);
+
+static SmGetFn g_sm_get_fn;
+static SmGetEmpireFn g_sm_get_empire_orig;
+static SmGetStarFn g_sm_get_star_fn;
+static EmpireUpdateColorFn g_update_color_orig;
+static uintptr_t g_galaxy_cursor_ra;
+static uintptr_t g_galaxy_click_ra;
+static std::atomic<unsigned> g_galaxy_null_empire_guarded{0};
+static std::atomic<unsigned> g_empire_color_guarded{0};
+
+static bool g_galaxy_null_empire_fix = true;
+COOP_FIX_UNSAFE("space.null_empire_galaxy", "BUG-1567", g_galaxy_null_empire_fix,
+                "gamefixes: SpaceGameUI Galaxy cursor (0x106CA9F) and cAppModeSpace click (0xFDC5FD) handle null GetEmpire on tech-5 stars");
+static bool g_empire_color_homestar_fix = true;
+COOP_FIX_UNSAFE("space.empire_color_homestar", "BUG-1567", g_empire_color_homestar_fix,
+                "gamefixes: cEmpire::UpdateAndGetColor (0xC32E30) handles unset or missing mHomeStarID instead of crashing at 0xBB0F22");
+
+// Sentinel read only at +0x84 by 0x0106CA9F / 0x00FDC5FD; 0xFFFFFFFE never matches any political ID or 0xFFFFFFFF wildcard.
+alignas(16) static uint32_t g_null_empire_sentinel[0x90 / 4];
+
+static bool verify_rel32_call(uintptr_t call_site, uintptr_t expected_target)
+{
+    if (!readable((const void*)call_site, 5))
+        return false;
+    const uint8_t* p = (const uint8_t*)call_site;
+    if (p[0] != 0xE8)
+        return false;
+    int32_t rel = 0;
+    memcpy(&rel, p + 1, 4);
+    return (uintptr_t)(call_site + 5 + rel) == expected_target;
+}
+
+static uintptr_t follow_rel32_call(uintptr_t call_site)
+{
+    if (!readable((const void*)call_site, 5))
+        return 0;
+    const uint8_t* p = (const uint8_t*)call_site;
+    if (p[0] != 0xE8)
+        return 0;
+    int32_t rel = 0;
+    memcpy(&rel, p + 1, 4);
+    return (uintptr_t)(call_site + 5 + rel);
+}
+
+static void* __fastcall sm_get_empire_guard(void* sm, void*, uint32_t eid)
+{
+    void* emp = g_sm_get_empire_orig(sm, eid);
+    if (!emp && g_galaxy_null_empire_fix) {
+        uintptr_t ra = (uintptr_t)__builtin_return_address(0);
+        if ((g_galaxy_cursor_ra && ra == g_galaxy_cursor_ra) || (g_galaxy_click_ra && ra == g_galaxy_click_ra)) {
+            unsigned n = ++g_galaxy_null_empire_guarded;
+            if (n <= 8)
+                H->log(M, SK_WARN,
+                       "game fixes: guarded null cStarManager::GetEmpire(0x%08X) in Galaxy view (ra=%08X, BUG-1567, #%u)",
+                       eid, (unsigned)ra, n);
+            return g_null_empire_sentinel;
+        }
+    }
+    return emp;
+}
+
+static void* __fastcall empire_update_color_guard(void* emp, void*, void* out_color)
+{
+    if (g_empire_color_homestar_fix && readable(emp, 0xB4)) {
+        uint32_t color_id = *(uint32_t*)((uint8_t*)emp + 0x10);
+        if (color_id - 0x53DBCF3u > 0xBu) {
+            uint32_t home_sid = *(uint32_t*)((uint8_t*)emp + 0xB0);
+            void* sm = g_sm_get_fn ? g_sm_get_fn() : nullptr;
+            void* home_star = (sm && g_sm_get_star_fn && home_sid != 0xFFFFFFFFu)
+                                  ? g_sm_get_star_fn(sm, home_sid)
+                                  : nullptr;
+            if (!home_star) {
+                uint32_t fallback_sid = 0xFFFFFFFFu;
+                void** sb = *(void***)((uint8_t*)emp + 0x88);
+                void** se = *(void***)((uint8_t*)emp + 0x8C);
+                if (sb && se > sb && (size_t)(se - sb) <= 4096 && readable(sb, (size_t)(se - sb) * 4)) {
+                    for (void** it = sb; it < se; ++it) {
+                        if (readable(*it, 0x74)) {
+                            uint32_t sid = *(uint32_t*)((uint8_t*)(*it) + 0x70);
+                            if (sid && sid != 0xFFFFFFFFu && sm && g_sm_get_star_fn && g_sm_get_star_fn(sm, sid)) {
+                                fallback_sid = sid;
+                                break;
+                            }
+                        }
+                    }
+                }
+                unsigned n = ++g_empire_color_guarded;
+                if (fallback_sid != 0xFFFFFFFFu) {
+                    if (n <= 8)
+                        H->log(M, SK_WARN,
+                               "game fixes: cEmpire::UpdateAndGetColor had unset mHomeStarID=%08X; using owned star %u (BUG-1567, #%u)",
+                               home_sid, fallback_sid, n);
+                    *(uint32_t*)((uint8_t*)emp + 0xB0) = fallback_sid;
+                    void* ret = g_update_color_orig(emp, out_color);
+                    *(uint32_t*)((uint8_t*)emp + 0xB0) = home_sid;
+                    return ret;
+                }
+                uint32_t pol = *(uint32_t*)((uint8_t*)emp + 0x84);
+                uint32_t pal = 0x53DBCF3u + (pol % 12u);
+                if (n <= 8)
+                    H->log(M, SK_WARN,
+                           "game fixes: cEmpire::UpdateAndGetColor had unset mHomeStarID=%08X and no owned stars; using palette %08X (BUG-1567, #%u)",
+                           home_sid, pal, n);
+                *(uint32_t*)((uint8_t*)emp + 0x10) = pal;
+            }
+        }
+    }
+    return g_update_color_orig(emp, out_color);
+}
+
+// tests (BUG-1544): `coop.empirecontact` status; `coop.empirecontact orphan <planet_hex>` marks a planet on an unowned
+// star as tech 5 (reproducing GitHub #222's save state); `coop.empirecontact probe <planet_hex>` calls
+// Simulator::GetMainSpeciesImageKey on that planet record.
+static int c_empirecontact(void*, int argc, const char* const* argv, SkOut* out)
+{
+    bool hooked = g_empire_contact_orig != nullptr && g_planet_owned_orig != nullptr;
+    if (argc > 2 && (!strcmp(argv[1], "orphan") || !strcmp(argv[1], "probe"))) {
+        uintptr_t sm_get = H->sym("Simulator::cStarManager::Get");
+        uintptr_t get_pr = H->sym("Simulator::cStarManager::GetPlanetRecord");
+        uintptr_t get_sr = H->sym("Simulator::cStarManager::GetStarRecord");
+        void* sm = sm_get ? skg::cdecl_call<void*>(sm_get) : nullptr;
+        uint32_t pid = (uint32_t)strtoul(argv[2], nullptr, 16);
+        void* rec = (sm && get_pr) ? skg::thiscall<void*>(get_pr, sm, pid) : nullptr;
+        void* star = (sm && get_sr) ? skg::thiscall<void*>(get_sr, sm, pid & 0xFFFFFFu) : nullptr;
+        if (!rec || !star || !readable(rec, 0x198) || !readable(star, 0x58)) {
+            H->out_printf(out, "empirecontact: planet %08X unavailable\n", pid);
+            return 1;
+        }
+        if (!strcmp(argv[1], "orphan")) {
+            uint32_t old_tech = *(uint32_t*)((uint8_t*)rec + 0x194);
+            uint32_t eid = *(uint32_t*)((uint8_t*)star + 0x54);
+            *(uint32_t*)((uint8_t*)rec + 0x194) = 5;
+            H->out_printf(out, "empirecontact orphan %08X: tech %u -> 5, star_empire=%08X\n", pid, old_tech, eid);
+            return 0;
+        }
+        uintptr_t get_key = H->sym("Simulator::GetMainSpeciesImageKey");
+        if (!get_key) {
+            H->out_printf(out, "empirecontact: GetMainSpeciesImageKey missing\n");
+            return 1;
+        }
+        uint32_t key[3] = {0, 0, 0};
+        skg::cdecl_call<void*>(get_key, key, rec);
+        H->out_printf(out, "empirecontact probe %08X: key=%08X/%08X/%08X fix=%d guarded=%u ui_guarded=%u\n", pid,
+                      key[0], key[1], key[2], (int)g_empire_contact_fix, g_empire_contact_guarded.load(),
+                      g_planet_ui_guarded.load());
+        return 0;
+    }
+    bool galaxy_hooked = g_sm_get_empire_orig != nullptr && (g_galaxy_cursor_ra != 0 || g_galaxy_click_ra != 0);
+    bool color_hooked = g_update_color_orig != nullptr;
+    H->out_printf(out,
+                  "empirecontact: hooked=%d fix=%d guarded=%u ui_guarded=%u galaxy_hooked=%d galaxy_fix=%d "
+                  "galaxy_guarded=%u color_hooked=%d color_fix=%d color_guarded=%u\n",
+                  (int)hooked, (int)g_empire_contact_fix, g_empire_contact_guarded.load(), g_planet_ui_guarded.load(),
+                  (int)galaxy_hooked, (int)g_galaxy_null_empire_fix, g_galaxy_null_empire_guarded.load(),
+                  (int)color_hooked, (int)g_empire_color_homestar_fix, g_empire_color_guarded.load());
+    return 0;
+}
+
+// BUG-1576: cCreatureBase::GetBoneTransform (0x00C11CB0, thiscall(creature, outPos, outQuat, boneIdx, worldSpace)
+// ret 0x10) and cCreatureBase::AttachToBone (0x00C120B0, thiscall(creature, boneIdx, obj, a3, a4) ret 0x10) only check
+// boneIdx == -1 before dereferencing [creature+0xB54] (mpAnimatedCreature), [ac+0x17C] (mpModel), and [mdl+0x2E4] +
+// boneIdx*0x2BC. Caller cCreatureBase::cCombatant::GetHitPosition (0x00C199D0) skips its own +0xB54 null check when
+// boneIdx != -1 (e.g. bone 25 on a cleaned-up/unbaked creature in Civ stage), crashing at 0x00C11CEF reading 0x17C
+// (3 player crash reports in Civ Together & Civ Rivals). Return false cleanly when any pointer or bone slot is null.
+using BoneXfFn = bool(__thiscall*)(void*, void*, void*, int, uint8_t);
+using BoneAttachFn = bool(__thiscall*)(void*, int, void*, void*, void*);
+static BoneXfFn g_bone_xf_orig;
+static BoneAttachFn g_bone_attach_orig;
+static uintptr_t g_bone_xf_addr;
+static std::atomic<unsigned> g_bone_xf_guarded{0};
+static std::atomic<unsigned> g_bone_attach_guarded{0};
+static bool g_creature_bone_fix = true;
+COOP_FIX_UNSAFE("game.creature_bone_null", "BUG-1576", g_creature_bone_fix,
+                "gamefixes: cCreatureBase::GetBoneTransform (0xC11CB0) and AttachToBone (0xC120B0) return false when mpAnimatedCreature (+0xB54), mpModel (+0x17C), or bone entry is null");
+
+static bool creature_bone_slot_ok(const void* creature, int bone_idx, bool check_entry_ptr)
+{
+    if (bone_idx == -1)
+        return true; // original returns false cleanly without reading +0xB54
+    if (bone_idx < 0 || bone_idx > 4096 || !readable(creature, 0xB58))
+        return false;
+    const void* ac = *(const void* const*)((const uint8_t*)creature + 0xB54);
+    if (!ac || !readable(ac, 0x180))
+        return false;
+    const void* mdl = *(const void* const*)((const uint8_t*)ac + 0x17C);
+    if (!mdl || !readable(mdl, 0x2EC))
+        return false;
+    const uint8_t* bones = *(const uint8_t* const*)((const uint8_t*)mdl + 0x2E4);
+    if (!bones)
+        return false;
+    const uint8_t* slot = bones + (size_t)bone_idx * 0x2BCu;
+    if (!readable(slot, 0x20))
+        return false;
+    if (check_entry_ptr) {
+        const void* bone_obj = *(const void* const*)slot;
+        if (!bone_obj || !readable(bone_obj, 0x144))
+            return false;
+    }
+    return true;
+}
+
+static bool __fastcall bone_xf_guard(void* creature, void*, void* out_pos, void* out_quat, int bone_idx,
+                                     uint8_t world_space)
+{
+    if (g_creature_bone_fix && !creature_bone_slot_ok(creature, bone_idx, false)) {
+        unsigned n = ++g_bone_xf_guarded;
+        if (n <= 8)
+            H->log(M, SK_WARN,
+                   "game fixes: guarded null animated creature/model in GetBoneTransform (creature=%p bone=%d world=%u mode=%08X, BUG-1576, #%u)",
+                   creature, bone_idx, (unsigned)world_space, game::mode_id(), n);
+        return false;
+    }
+    return g_bone_xf_orig(creature, out_pos, out_quat, bone_idx, world_space);
+}
+
+static bool __fastcall bone_attach_guard(void* creature, void*, int bone_idx, void* obj, void* a3, void* a4)
+{
+    if (g_creature_bone_fix && (obj || a3) && !creature_bone_slot_ok(creature, bone_idx, true)) {
+        unsigned n = ++g_bone_attach_guarded;
+        if (n <= 8)
+            H->log(M, SK_WARN,
+                   "game fixes: guarded null animated creature/model in AttachToBone (creature=%p bone=%d mode=%08X, BUG-1576, #%u)",
+                   creature, bone_idx, game::mode_id(), n);
+        return false;
+    }
+    return g_bone_attach_orig(creature, bone_idx, obj, a3, a4);
+}
+
+// tests (BUG-1576): `coop.boneguard` status; `coop.boneguard probe` invokes the hooked Creature_GetBoneTransform on a
+// synthetic zeroed creature (+0xB54 == nullptr) with bone_idx = 25, world_space = 1 (reproduces 0x00C11CEF read of 0x17C).
+static int c_boneguard(void*, int argc, const char* const* argv, SkOut* out)
+{
+    bool hooked = g_bone_xf_orig != nullptr; // (Lineages: AttachToBone is guarded by game.attach_no_model, BUG-9360)
+    if (argc > 1 && !strcmp(argv[1], "probe")) {
+        if (!g_bone_xf_addr) {
+            H->out_printf(out, "boneguard: Creature_GetBoneTransform missing\n");
+            return 1;
+        }
+        std::vector<uint8_t> fake_creature(0xC00, 0); // +0xB54 == nullptr
+        float pos[3] = {1.0f, 2.0f, 3.0f};
+        float quat[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        bool ok = skg::thiscall<bool>(g_bone_xf_addr, fake_creature.data(), pos, quat, 25, (uint8_t)1);
+        H->out_printf(out, "boneguard probe: ret=%d fix=%d xf_guarded=%u attach_guarded=%u\n", (int)ok,
+                      (int)g_creature_bone_fix, g_bone_xf_guarded.load(), g_bone_attach_guarded.load());
+        return 0;
+    }
+    H->out_printf(out, "boneguard: hooked=%d fix=%d xf_hook=%d attach_hook=%d xf_guarded=%u attach_guarded=%u\n",
+                  (int)hooked, (int)g_creature_bone_fix, (int)(g_bone_xf_orig != nullptr),
+                  (int)(g_bone_attach_orig != nullptr), g_bone_xf_guarded.load(), g_bone_attach_guarded.load());
+    return 0;
+}
+
+// BUG-1589 (Discord SporeCoop-report-20261127-061420.zip): Guest in Civilization stage crashed during
+// world reset / leaving to galaxy menu to load host's Civ world at cCity::GetBoundingRadius+6 (GOG 0x00BD95C6,
+// Steam 0x00E395C6, read of 0x0000025C with eax=0). cCity::GetBoundingRadius (cCity spatial vtable +0x70)
+// unconditionally reads [city_spatial + 0x204] (cCity::mpCityWalls = city + 0x324) and loads [walls + 0x25C]
+// without a null check; when UTFWin rollover/modal teardown (0x00B7CC70 -> 0x00B7CCC3) queries a city after
+// GalaxyMenu_SimReset nulled mpCityWalls, it faults. Return 0.0f when mpCityWalls is null or unreadable.
+static bool g_city_walls_null_fix = true;
+COOP_FIX("game.city_walls_null", "BUG-1589", g_city_walls_null_fix,
+         "game: guard cCity::GetBoundingRadius against null mpCityWalls (+0x324) during Civ world reset / teardown");
+using CityRadiusFn = float(__thiscall*)(void*);
+static CityRadiusFn g_city_radius_orig = nullptr;
+static uintptr_t g_city_radius_addr = 0;
+static std::atomic<unsigned> g_city_radius_guarded{0};
+
+static float __fastcall city_radius_guard(void* city_spatial, void*)
+{
+    if (g_city_walls_null_fix) {
+        if (!city_spatial || !readable((uint8_t*)city_spatial + 0x204, 4)) {
+            unsigned n = ++g_city_radius_guarded;
+            if (n <= 8)
+                H->log(M, SK_WARN,
+                       "game fixes: guarded unreadable city spatial in cCity::GetBoundingRadius (spatial=%p, BUG-1589, #%u)",
+                       city_spatial, n);
+            return 0.0f;
+        }
+        void* walls = *(void**)((uint8_t*)city_spatial + 0x204);
+        if (!walls || !readable((uint8_t*)walls + 0x25C, 4)) {
+            unsigned n = ++g_city_radius_guarded;
+            if (n <= 8)
+                H->log(M, SK_WARN,
+                       "game fixes: guarded null/unreadable mpCityWalls in cCity::GetBoundingRadius (spatial=%p walls=%p mode=%08X, BUG-1589, #%u)",
+                       city_spatial, walls, game::mode_id(), n);
+            return 0.0f;
+        }
+    }
+    return g_city_radius_orig(city_spatial);
+}
+
+static int c_cityradius(void*, int argc, const char* const* argv, SkOut* out)
+{
+    if (argc > 1 && !strcmp(argv[1], "probe")) {
+        if (!g_city_radius_addr) {
+            H->out_printf(out, "cityradius: cCity_GetBoundingRadius missing\n");
+            return 1;
+        }
+        std::vector<uint8_t> fake_spatial(0x220, 0); // +0x204 mpCityWalls == nullptr
+        float r = skg::thiscall<float>(g_city_radius_addr, fake_spatial.data());
+        H->out_printf(out, "cityradius probe: r=%.2f fix=%d guarded=%u\n", r, (int)g_city_walls_null_fix,
+                      g_city_radius_guarded.load());
+        return 0;
+    }
+    H->out_printf(out, "cityradius: hooked=%d fix=%d guarded=%u\n", (int)(g_city_radius_orig != nullptr),
+                  (int)g_city_walls_null_fix, g_city_radius_guarded.load());
+    return 0;
+}
+
+// BUG-1602: UTFWin::UILayout::FindWindowByID (0x00810650, thiscall void*(UILayout*, uint32_t id, bool recursive)
+// ret 8) dereferences [ecx+0x14] without checking ecx != nullptr. When a Civ Rivals guest clicks the City Planner's
+// Anthem (music) tab on an NPC-origin city, 0x00EA304B passes [esi+0x14]==nullptr into FindWindowByID and faults
+// (0xC0000005, data=0x14). The caller at 0x00EA305A already checks `test eax, eax; je` and exits cleanly on nullptr.
+static bool g_uilayout_find_null_fix = true;
+COOP_FIX("game.uilayout_find_null", "BUG-1602", g_uilayout_find_null_fix,
+         "game: guard UTFWin::UILayout::FindWindowByID against null this pointer (Civ Rivals City Planner Anthem tab crash)");
+using UILayoutFindFn = void*(__thiscall*)(void*, uint32_t, bool);
+static UILayoutFindFn g_uilayout_find_orig = nullptr;
+static uintptr_t g_uilayout_find_addr = 0;
+static std::atomic<unsigned> g_uilayout_find_guarded{0};
+
+static void* __fastcall uilayout_find_guard(void* layout, void*, uint32_t id, bool recursive)
+{
+    if (g_uilayout_find_null_fix && (!layout || !readable(layout, 0x18))) {
+        unsigned n = ++g_uilayout_find_guarded;
+        if (n <= 8 || (n & 0xFFu) == 0)
+            H->log(M, SK_WARN,
+                   "game fixes: guarded null/unreadable UILayout in UTFWin::UILayout::FindWindowByID (layout=%p id=0x%08X mode=%08X, BUG-1602, #%u)",
+                   layout, (unsigned)id, game::mode_id(), n);
+        return nullptr;
+    }
+    return g_uilayout_find_orig(layout, id, recursive);
+}
+
+static int c_uilayoutguard(void*, int argc, const char* const* argv, SkOut* out)
+{
+    if (argc > 1 && !strcmp(argv[1], "probe")) {
+        if (!g_uilayout_find_addr) {
+            H->out_printf(out, "uilayoutguard: UTFWin::UILayout::FindWindowByID missing\n");
+            return 1;
+        }
+        void* r = skg::thiscall<void*>(g_uilayout_find_addr, (void*)nullptr, 0x04EFC540u, true);
+        H->out_printf(out, "uilayoutguard probe: r=%p fix=%d guarded=%u\n", r, (int)g_uilayout_find_null_fix,
+                      g_uilayout_find_guarded.load());
+        return 0;
+    }
+    H->out_printf(out, "uilayoutguard: hooked=%d fix=%d guarded=%u\n", (int)(g_uilayout_find_orig != nullptr),
+                  (int)g_uilayout_find_null_fix, g_uilayout_find_guarded.load());
+    return 0;
+}
+
+// BUG-1609: BVH mesh node packer (0x007299D0, cdecl void(void* rootNode, void* outTable)) runs on worker threads
+// during creation/building mesh import. It assumes rootNode and every internal node have non-null left (+0x2C) and
+// right (+0x30) children, crashing at 0x00729A5A (fld [ebp+ebx*4+0x14], read 0x00000014) when an imported building
+// yields a leaf/degenerate root with null children (bypasses main-loop SEH and kills the client process).
+static bool g_bvh_pack_guard_fix = true;
+COOP_FIX("game.bvh_pack_guard", "BUG-1609", g_bvh_pack_guard_fix,
+         "game: guard worker-thread BVH node packer (0x007299D0) against null left/right children on imported building meshes");
+using BvhPackFn = void(__cdecl*)(void*, void*);
+static BvhPackFn g_bvh_pack_orig = nullptr;
+static uintptr_t g_bvh_pack_addr = 0;
+static std::atomic<unsigned> g_bvh_pack_guarded{0};
+
+static bool bvh_tree_valid(const void* root)
+{
+    if (!root)
+        return false;
+    const void* stack[256];
+    size_t sp = 0;
+    stack[sp++] = root;
+    unsigned visited = 0;
+    while (sp > 0) {
+        if (++visited > 65536)
+            return false;
+        const void* n = stack[--sp];
+        if (!readable(n, 0x34))
+            return false;
+        uint32_t axis = at<uint32_t>(n, 0x28);
+        const void* left = at<const void*>(n, 0x2C);
+        const void* right = at<const void*>(n, 0x30);
+        if (axis > 2u || !left || !right || !readable(left, 0x34) || !readable(right, 0x34))
+            return false;
+        if (at<const void*>(right, 0x2C) != nullptr) {
+            if (sp >= 256)
+                return false;
+            stack[sp++] = right;
+        }
+        if (at<const void*>(left, 0x2C) != nullptr) {
+            if (sp >= 256)
+                return false;
+            stack[sp++] = left;
+        }
+    }
+    return true;
+}
+
+static void __cdecl bvh_pack_guard(void* root, void* out)
+{
+    if (g_bvh_pack_guard_fix) {
+        if (!out || !readable(out, 8)) {
+            ++g_bvh_pack_guarded;
+            return;
+        }
+        uint32_t count = at<uint32_t>(out, 4);
+        if (count > 0 && !bvh_tree_valid(root)) {
+            *(uint32_t*)((uint8_t*)out + 4) = 0;
+            unsigned n = ++g_bvh_pack_guarded;
+            if (n <= 8 || (n & 0x3Fu) == 0)
+                H->log(M, SK_WARN,
+                       "game fixes: guarded degenerate BVH tree in BVH_PackNodes (root=%p count=%u tid=%lu, BUG-1609, #%u)",
+                       root, (unsigned)count, (unsigned long)GetCurrentThreadId(), n);
+            return;
+        }
+    }
+    g_bvh_pack_orig(root, out);
+}
+
+static int c_bvhguard(void*, int argc, const char* const* argv, SkOut* out)
+{
+    if (argc > 1 && !strcmp(argv[1], "probe")) {
+        if (!g_bvh_pack_addr) {
+            H->out_printf(out, "bvhguard: SporeCoop::BVH_PackNodes missing\n");
+            return 1;
+        }
+        uint32_t fake_node[16] = {};
+        uint32_t fake_out[4] = {0, 1, 0, 0};
+        skg::cdecl_call<void>(g_bvh_pack_addr, (void*)fake_node, (void*)fake_out);
+        H->out_printf(out, "bvhguard probe: out_count=%u fix=%d guarded=%u\n", (unsigned)fake_out[1],
+                      (int)g_bvh_pack_guard_fix, g_bvh_pack_guarded.load());
+        return 0;
+    }
+    H->out_printf(out, "bvhguard: hooked=%d fix=%d guarded=%u\n", (int)(g_bvh_pack_orig != nullptr),
+                  (int)g_bvh_pack_guard_fix, g_bvh_pack_guarded.load());
+    return 0;
+}
+
+// BUG-1610: cSpatialObject::SetBoundingBox (0x00C892F0, thiscall void(void*, const float bbox[6], float scale) ret 8)
+// checks mpModel (+0x9C) at 0x00C8947A and jumps to 0x00C89496 when null, where bit 0x40 of +0x50 still dereferences
+// [eax+0x6C] at 0x00C8949C (0xC0000005). During Civ guest reload/reconnect, vehicles without loaded models faulted 3x
+// per load, aborting stage-entry frames and stranding the client on a black screen with leaked pause 04BF38A7=1.
+static bool g_spatial_bbox_null_fix = true;
+COOP_FIX("game.spatial_bbox_null_model", "BUG-1610", g_spatial_bbox_null_fix,
+         "game: guard cSpatialObject::SetBoundingBox against null mpModel (+0x9C) when flag 0x40 (+0x50) is set");
+using SpatialBboxFn = void(__thiscall*)(void*, const float*, float);
+static SpatialBboxFn g_spatial_bbox_orig = nullptr;
+static uintptr_t g_spatial_bbox_addr = 0;
+static std::atomic<unsigned> g_spatial_bbox_guarded{0};
+
+static void __fastcall spatial_bbox_guard(void* self, void*, const float* bbox, float scale)
+{
+    if (g_spatial_bbox_null_fix && self && readable(self, 0xA4)) {
+        auto* bytes = (uint8_t*)self;
+        void* model = *(void**)(bytes + 0x9C);
+        uint8_t flags = bytes[0x50];
+        if ((flags & 0x40u) && (!model || !readable(model, 0x70))) {
+            bytes[0x50] = (uint8_t)(flags & ~0x40u);
+            g_spatial_bbox_orig(self, bbox, scale);
+            bytes[0x50] |= 0x40u;
+            unsigned n = ++g_spatial_bbox_guarded;
+            if (n <= 8 || (n & 0xFFu) == 0)
+                H->log(M, SK_WARN,
+                       "game fixes: guarded null mpModel (+0x9C) with flag 0x40 in cSpatialObject::SetBoundingBox (self=%p mode=%08X, BUG-1610, #%u)",
+                       self, game::mode_id(), n);
+            return;
+        }
+    }
+    g_spatial_bbox_orig(self, bbox, scale);
+}
+
+static int c_bboxguard(void*, int argc, const char* const* argv, SkOut* out)
+{
+    if (argc > 1 && !strcmp(argv[1], "probe")) {
+        if (!g_spatial_bbox_addr) {
+            H->out_printf(out, "bboxguard: SporeCoop::SpatialObject_SetBoundingBox missing\n");
+            return 1;
+        }
+        alignas(16) uint8_t fake_spatial[0xB0] = {};
+        fake_spatial[0x50] = 0x40;
+        const float bbox[6] = {-1.f, -1.f, -1.f, 1.f, 1.f, 1.f};
+        skg::thiscall<void>(g_spatial_bbox_addr, (void*)fake_spatial, bbox, 1.0f);
+        H->out_printf(out, "bboxguard probe: flags=0x%02X fix=%d guarded=%u\n", (unsigned)fake_spatial[0x50],
+                      (int)g_spatial_bbox_null_fix, g_spatial_bbox_guarded.load());
+        return 0;
+    }
+    H->out_printf(out, "bboxguard: hooked=%d fix=%d guarded=%u\n", (int)(g_spatial_bbox_orig != nullptr),
+                  (int)g_spatial_bbox_null_fix, g_spatial_bbox_guarded.load());
+    return 0;
+}
+
+// BUG-1616 (Discord report by Alexeimon): EditorRigblock::Load (0x00441910, thiscall bool(..., partInstance,
+// partGroup, ...), ret 0x20) fetches the part's property list via IBakeManager::vt+0x58(partInstance, partGroup)
+// (0x00415650 -> PropManager::GetPropertyList). When the client lacks the part (e.g. RLE-compressed C&C part IDs
+// 0x3E3A3A37 / 0x78BBEE40, SharedLibrary PNGs, Pollination downloads, Bot Parts, or modded parts), this+0xC
+// stays null; 0x00441F1D sets local ok=0 but forgets to return and crashes at 0x00441F3B reading [eax].
+// Substituting missing parts on the fly with creations::runtime_part_substitute eliminates 0x00441F3B from every
+// code path.
+static bool g_rigblock_part_guard_fix = true;
+COOP_FIX("content.rigblock_part_guard", "BUG-1616", g_rigblock_part_guard_fix,
+         "creations: substitute missing part property lists in EditorRigblock::Load (0x00441910) to prevent 0x00441F3B");
+using EditorRigblockLoadFn = bool(__thiscall*)(void*, uint32_t, uint32_t, void*, void*, float, uint32_t, uint32_t,
+                                               uint32_t);
+static EditorRigblockLoadFn g_rigblock_load_orig = nullptr;
+static uintptr_t g_bake_mgr_get_addr = 0;
+static std::atomic<unsigned> g_rigblock_part_guarded{0};
+
+bool rigblock_part_guard_active() { return g_rigblock_part_guard_fix && g_rigblock_load_orig != nullptr; }
+
+static void* bake_mgr_part_prop(uint32_t id, uint32_t group)
+{
+    if (!g_bake_mgr_get_addr || !id)
+        return (void*)1;
+    void* bm = skg::cdecl_call<void*>(g_bake_mgr_get_addr);
+    if (!bm || !readable(bm, 4))
+        return (void*)1;
+    return skg::vcall<void*>(bm, 0x58 / 4, id, group);
+}
+
+static bool __fastcall rigblock_load_guard(void* self, void*, uint32_t partInstance, uint32_t partGroup, void* a3,
+                                           void* a4, float scale, uint32_t a6, uint32_t a7, uint32_t a8)
+{
+    if (g_rigblock_part_guard_fix && partInstance != 0 && !bake_mgr_part_prop(partInstance, partGroup)) {
+        uint32_t sub = creations::runtime_part_substitute(partInstance, partGroup);
+        uint32_t effGroup = partGroup;
+        if (!sub || !bake_mgr_part_prop(sub, effGroup)) {
+            constexpr uint32_t kCreatureDetailFallback = 0x0330D834u;
+            constexpr uint32_t kCreaturePartGroup = 0x40626000u;
+            if (bake_mgr_part_prop(kCreatureDetailFallback, kCreaturePartGroup)) {
+                sub = kCreatureDetailFallback;
+                effGroup = kCreaturePartGroup;
+            } else {
+                sub = 0;
+            }
+        }
+        unsigned n = ++g_rigblock_part_guarded;
+        if (n <= 16 || (n & 0x3Fu) == 0)
+            H->log(M, SK_WARN,
+                   "game fixes: EditorRigblock::Load missing part %08X (group %08X) -> %s %08X (group %08X, BUG-1616, #%u)",
+                   partInstance, partGroup, sub ? "substituted with" : "aborted, no fallback", sub, effGroup, n);
+        if (!sub)
+            return false;
+        if (self && readable(self, 0x24)) {
+            if (*(uint32_t*)((uint8_t*)self + 0x1C) == partInstance)
+                *(uint32_t*)((uint8_t*)self + 0x1C) = sub;
+            if (*(uint32_t*)((uint8_t*)self + 0x20) == partGroup)
+                *(uint32_t*)((uint8_t*)self + 0x20) = effGroup;
+        }
+        return g_rigblock_load_orig(self, sub, effGroup, a3, a4, scale, a6, a7, a8);
+    }
+    return g_rigblock_load_orig(self, partInstance, partGroup, a3, a4, scale, a6, a7, a8);
+}
+
+static int c_rigblockguard(void*, int argc, const char* const* argv, SkOut* out)
+{
+    if (argc > 1 && !strcmp(argv[1], "probe")) {
+        uint32_t id = argc > 2 ? (uint32_t)strtoul(argv[2], nullptr, 16) : 0xDEADBEEFu;
+        uint32_t grp = argc > 3 ? (uint32_t)strtoul(argv[3], nullptr, 16) : 0x40626000u;
+        void* has = bake_mgr_part_prop(id, grp);
+        uint32_t sub = creations::runtime_part_substitute(id, grp);
+        void* sub_ok = sub ? bake_mgr_part_prop(sub, grp) : nullptr;
+        H->out_printf(out, "rigblockguard probe: id=%08X grp=%08X has=%d sub=%08X sub_ok=%d hooked=%d fix=%d guarded=%u\n",
+                      id, grp, (int)(has != nullptr), sub, (int)(sub_ok != nullptr),
+                      (int)(g_rigblock_load_orig != nullptr), (int)g_rigblock_part_guard_fix,
+                      g_rigblock_part_guarded.load());
+        return 0;
+    }
+    H->out_printf(out, "rigblockguard: hooked=%d fix=%d guarded=%u\n", (int)(g_rigblock_load_orig != nullptr),
+                  (int)g_rigblock_part_guard_fix, g_rigblock_part_guarded.load());
+    return 0;
+}
+
+// BUG-1617 (GitHub #225, Space Rivals playtest): Planet_MarkPlacementMask (0x00BBD410, cdecl bool(const float pos[3],
+// float radius, void* grid)) normalizes pos onto a 128x128 cubemap occupancy grid without checking for |pos| == 0.
+// When a rival-mirrored planet created by FillPlanetDataForTechLevel has cCityData::pos == (0,0,0), 0/0 produces NaN,
+// cvttss2si yields 0x80000000, and 0x00BBD808 crashes reading buffer+0x80000000. Returning false on degenerate poses
+// prevents the crash unconditionally.
+static bool g_planet_mask_guard_fix = true;
+COOP_FIX("space.planet_mask_guard", "BUG-1617", g_planet_mask_guard_fix,
+         "space: guard Planet_MarkPlacementMask (0x00BBD410) against zero/NaN city positions (0x00BBD808)");
+using PlanetMaskFn = bool(__cdecl*)(const float*, float, void*);
+static PlanetMaskFn g_planet_mask_orig = nullptr;
+static uintptr_t g_planet_mask_addr = 0;
+static std::atomic<unsigned> g_planet_mask_guarded{0};
+
+static bool __cdecl planet_mask_guard(const float* pos, float radius, void* grid)
+{
+    if (g_planet_mask_guard_fix) {
+        bool bad = !pos || !readable(pos, 12) || !grid || !readable(grid, 0x14) || !std::isfinite(radius);
+        float x = 0.f, y = 0.f, z = 0.f;
+        if (!bad) {
+            x = pos[0];
+            y = pos[1];
+            z = pos[2];
+            float len2 = x * x + y * y + z * z;
+            bad = !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(len2) || len2 < 1e-4f;
+        }
+        if (bad) {
+            unsigned n = ++g_planet_mask_guarded;
+            if (n <= 8 || (n & 0xFFu) == 0)
+                H->log(M, SK_WARN,
+                       "game fixes: skipped degenerate Planet_MarkPlacementMask pos=(%.2f,%.2f,%.2f) r=%.2f grid=%p (BUG-1617, #%u)",
+                       x, y, z, radius, grid, n);
+            return false;
+        }
+    }
+    return g_planet_mask_orig(pos, radius, grid);
+}
+
+static int c_planetmaskguard(void*, int argc, const char* const* argv, SkOut* out)
+{
+    if (argc > 1 && !strcmp(argv[1], "probe")) {
+        if (!g_planet_mask_addr) {
+            H->out_printf(out, "planetmaskguard: SporeCoop::Planet_MarkPlacementMask missing\n");
+            return 1;
+        }
+        const float zero_pos[3] = {0.f, 0.f, 0.f};
+        uint32_t fake_grid[8] = {};
+        fake_grid[2] = 128;
+        bool r = skg::cdecl_call<bool>(g_planet_mask_addr, zero_pos, 10.f, (void*)fake_grid);
+        H->out_printf(out, "planetmaskguard probe: ret=%d fix=%d guarded=%u\n", (int)r,
+                      (int)g_planet_mask_guard_fix, g_planet_mask_guarded.load());
+        return 0;
+    }
+    H->out_printf(out, "planetmaskguard: hooked=%d fix=%d guarded=%u\n", (int)(g_planet_mask_orig != nullptr),
+                  (int)g_planet_mask_guard_fix, g_planet_mask_guarded.load());
+    return 0;
+}
+
+// BUG-1619 (Space Rivals playtest):
+//  1) MissionCtrl_CheckHomeworldMission (0x00FEEFD0, thiscall void(void*, void*) ret 4) calls
+//     Simulator::GetActivePlanet() (0x01021110) at 0x00FEF19D and immediately reads [eax+0x13C] at 0x00FEF1A2
+//     without a null check, causing a 772k caught-fault storm and aborted landings when no planet is active.
+//  2) EmpireGrowth_ExpandStar (0x00FEB3A0, thiscall void(void*, void* star, void*) ret 8) passes a null
+//     cStarRecord* to 0x00C30A30 (lea eax,[ecx+0x88]) and crashes reading [0x8C] at 0x00FEB3C1.
+static bool g_space_null_guard_fix = true;
+COOP_FIX("space.mission_and_growth_guards", "BUG-1619", g_space_null_guard_fix,
+         "space: guard MissionCtrl_CheckHomeworldMission (0x00FEEFD0) on null active planet and EmpireGrowth_ExpandStar (0x00FEB3A0) on null star");
+using MissionHomeCheckFn = void(__thiscall*)(void*, void*);
+using EmpireExpandStarFn = void(__thiscall*)(void*, void*, void*);
+static MissionHomeCheckFn g_mission_home_orig = nullptr;
+static EmpireExpandStarFn g_empire_expand_orig = nullptr;
+static uintptr_t g_mission_home_addr = 0;
+static uintptr_t g_empire_expand_addr = 0;
+static uintptr_t g_space_active_planet_addr = 0;
+static std::atomic<unsigned> g_mission_home_guarded{0};
+static std::atomic<unsigned> g_empire_expand_guarded{0};
+static bool g_mission_probe_null_planet = false;
+
+static void __fastcall mission_home_check_guard(void* self, void*, void* arg1)
+{
+    if (g_space_null_guard_fix && g_space_active_planet_addr) {
+        void* planet = g_mission_probe_null_planet ? nullptr : skg::cdecl_call<void*>(g_space_active_planet_addr);
+        if (!planet || !readable(planet, 0x140)) {
+            unsigned n = ++g_mission_home_guarded;
+            if (n <= 8 || (n & 0xFFu) == 0)
+                H->log(M, SK_WARN,
+                       "game fixes: skipped MissionCtrl_CheckHomeworldMission with null active planet (BUG-1619, #%u)",
+                       n);
+            return;
+        }
+    }
+    g_mission_home_orig(self, arg1);
+}
+
+static void __fastcall empire_expand_star_guard(void* self, void*, void* star, void* arg2)
+{
+    if (g_space_null_guard_fix && (!star || !readable(star, 0x90))) {
+        unsigned n = ++g_empire_expand_guarded;
+        if (n <= 8 || (n & 0x3Fu) == 0)
+            H->log(M, SK_WARN,
+                   "game fixes: skipped EmpireGrowth_ExpandStar with null/unreadable star %p (BUG-1619, #%u)",
+                   star, n);
+        return;
+    }
+    g_empire_expand_orig(self, star, arg2);
+}
+
+static int c_spacenullguard(void*, int argc, const char* const* argv, SkOut* out)
+{
+    if (argc > 1 && !strcmp(argv[1], "probe")) {
+        if (g_empire_expand_addr) {
+            uint8_t dummy[0x20] = {};
+            skg::thiscall<void>(g_empire_expand_addr, (void*)dummy, (void*)nullptr, (void*)nullptr);
+        }
+        if (g_mission_home_addr && g_space_active_planet_addr) {
+            uint8_t dummy[0x20] = {};
+            g_mission_probe_null_planet = true;
+            skg::thiscall<void>(g_mission_home_addr, (void*)dummy, (void*)nullptr);
+            g_mission_probe_null_planet = false;
+        }
+        H->out_printf(out, "spacenullguard probe: mission_hook=%d expand_hook=%d fix=%d mission_guarded=%u expand_guarded=%u\n",
+                      (int)(g_mission_home_orig != nullptr), (int)(g_empire_expand_orig != nullptr),
+                      (int)g_space_null_guard_fix, g_mission_home_guarded.load(), g_empire_expand_guarded.load());
+        return 0;
+    }
+    H->out_printf(out, "spacenullguard: mission_hook=%d expand_hook=%d fix=%d mission_guarded=%u expand_guarded=%u\n",
+                  (int)(g_mission_home_orig != nullptr), (int)(g_empire_expand_orig != nullptr),
+                  (int)g_space_null_guard_fix, g_mission_home_guarded.load(), g_empire_expand_guarded.load());
+    return 0;
+}
+
 void frame()
 {
     fxcut_frame();
@@ -2178,6 +3181,9 @@ void init(const SkHost* host, SkMod* mod)
     if (!dest)
         g_destroy_orig = nullptr;
     H->log(M, SK_INFO, "game fixes: stale stimulus sender guard %s", dest ? "on" : "off");
+    if (uintptr_t sr = H->sym("SporeCoop::GalaxyMenu_SimReset")) // upstream BUG-1427
+        if (H->hook_create(M, (void*)sr, (void*)&sim_reset_guard, (void**)&g_sim_reset_orig) != 0)
+            g_sim_reset_orig = nullptr;
     uintptr_t ts = H->sym("SporeCoop::TribeAttack_TakeSpot");
     bool spot = ts && H->hook_create(M, (void*)ts, (void*)&take_spot_guard, (void**)&g_spot_orig) == 0;
     if (!spot)
@@ -2276,6 +3282,186 @@ void init(const SkHost* host, SkMod* mod)
                    c_fxcut, nullptr, SK_CMD_MAIN_THREAD);
     H->command_add(M, "coop.fruitpool", "coop.fruitpool - the plants' free and loose fruit: references, flags, state (BUG-0584)",
                    c_fruitpool, nullptr, SK_CMD_MAIN_THREAD);
+    uintptr_t ca = H->sym("SporeCoop::CellFluidPool_Alloc"), cw = H->sym("SporeCoop::CellWorld_Shutdown"),
+              cd = H->sym("SporeCoop::cCellGame_dtor"), fc = H->sym("SporeCoop::CellFluid_Contains"),
+              fa = H->sym("SporeCoop::CellFluid_Apply"), fs_ = H->sym("SporeCoop::CellFluid_Sample");
+    g_cell_fluid_obj = H->sym("SporeCoop::CellFluid_obj");
+    g_cell_fluid_bounds = H->sym("SporeCoop::CellFluid_bounds");
+    g_cell_fluid_alive.store(game::mode_id() == modes::kCell, std::memory_order_release);
+    bool cell_fluid = ca && cw && cd && fc && fa && fs_ &&
+                      H->hook_create(M, (void*)ca, (void*)&cell_fluid_alloc_guard, (void**)&g_cell_fluid_alloc_orig) == 0 &&
+                      H->hook_create(M, (void*)cw, (void*)&cell_world_shut_guard, (void**)&g_cell_world_shut_orig) == 0 &&
+                      H->hook_create(M, (void*)cd, (void*)&cell_game_dtor_guard, (void**)&g_cell_dtor_orig) == 0 &&
+                      H->hook_create(M, (void*)fc, (void*)&cell_fluid_contains_guard, (void**)&g_cell_fluid_contains_orig) == 0 &&
+                      H->hook_create(M, (void*)fa, (void*)&cell_fluid_apply_guard, (void**)&g_cell_fluid_apply_orig) == 0 &&
+                      H->hook_create(M, (void*)fs_, (void*)&cell_fluid_sample_guard, (void**)&g_cell_fluid_sample_orig) == 0;
+    if (!cell_fluid) {
+        g_cell_fluid_alloc_orig = nullptr;
+        g_cell_world_shut_orig = nullptr;
+        g_cell_dtor_orig = nullptr;
+        g_cell_fluid_contains_orig = nullptr;
+        g_cell_fluid_apply_orig = nullptr;
+        g_cell_fluid_sample_orig = nullptr;
+    }
+    H->log(M, SK_INFO, "game fixes: Cell fluid-field lifetime guard %s (BUG-1536)", cell_fluid ? "on" : "off");
+    H->command_add(M, "coop.cellfluid", "coop.cellfluid [probe] - Cell fluid-field lifetime guard status / probe (BUG-1536)",
+                   c_cellfluid, nullptr, SK_CMD_MAIN_THREAD);
+    uintptr_t ec = H->sym("SporeCoop::cEmpire_IsContactedByPlayer");
+    uintptr_t po = H->sym("SporeCoop::cPlanet_IsPlayerOwned");
+    g_planet_empire_fn = (PlanetEmpireFn)H->sym("SporeCoop::cPlanet_GetEmpire");
+    g_space_ui_update = H->sym("SporeCoop::SpaceGameUI_Update");
+    bool emp_contact = ec && H->hook_create(M, (void*)ec, (void*)&empire_contact_guard, (void**)&g_empire_contact_orig) == 0;
+    if (!emp_contact)
+        g_empire_contact_orig = nullptr;
+    bool planet_ui = po && g_planet_empire_fn && g_space_ui_update &&
+                     H->hook_create(M, (void*)po, (void*)&planet_owned_guard, (void**)&g_planet_owned_orig) == 0;
+    if (!planet_ui)
+        g_planet_owned_orig = nullptr;
+    H->log(M, SK_INFO, "game fixes: null empire contact guard %s, SpaceGameUI badge guard %s (BUG-1544)",
+           emp_contact ? "on" : "off", planet_ui ? "on" : "off");
+    // BUG-1567: Galaxy-view null cStarManager::GetEmpire guard (0x0106CA9F / 0x00FDC5FD) and
+    // cEmpire::UpdateAndGetColor unset-mHomeStarID guard (0x00BB0F22).
+    memset(g_null_empire_sentinel, 0, sizeof g_null_empire_sentinel);
+    g_null_empire_sentinel[0x84 / 4] = 0xFFFFFFFEu;
+    g_sm_get_fn = (SmGetFn)H->sym("Simulator::cStarManager::Get");
+    g_sm_get_star_fn = (SmGetStarFn)H->sym("Simulator::cStarManager::GetStarRecord");
+    uintptr_t sm_get_emp = H->sym("Simulator::cStarManager::GetEmpire");
+    uintptr_t on_gal_enter = H->sym("SporeCoop::cAppModeSpace_OnGalaxyEntered");
+    if (sm_get_emp && g_space_ui_update) {
+        uintptr_t cur_fn = follow_rel32_call(g_space_ui_update + 0xA9); // 0x01074479 -> 0x0106C960
+        if (cur_fn && verify_rel32_call(cur_fn + 0x137, sm_get_emp) &&
+            readable((const void*)(cur_fn + 0x13F), 6) &&
+            memcmp((const void*)(cur_fn + 0x13F), "\x8B\x80\x84\x00\x00\x00", 6) == 0)
+            g_galaxy_cursor_ra = cur_fn + 0x13C; // 0x0106CA9C
+    }
+    if (sm_get_emp && on_gal_enter) {
+        uintptr_t call_site = on_gal_enter + 0x1A13; // 0x00FDC5F3
+        if (verify_rel32_call(call_site, sm_get_emp) &&
+            readable((const void*)(call_site + 0xA), 6) &&
+            memcmp((const void*)(call_site + 0xA), "\x8B\x8F\x84\x00\x00\x00", 6) == 0)
+            g_galaxy_click_ra = call_site + 5; // 0x00FDC5F8
+    }
+    bool gal_null_emp = sm_get_emp && (g_galaxy_cursor_ra || g_galaxy_click_ra) &&
+                        H->hook_create(M, (void*)sm_get_emp, (void*)&sm_get_empire_guard,
+                                       (void**)&g_sm_get_empire_orig) == 0;
+    if (!gal_null_emp)
+        g_sm_get_empire_orig = nullptr;
+    uintptr_t upd_col = 0;
+    if (uintptr_t add_star = H->sym("Simulator::cEmpire::AddStarOwnership")) {
+        // Verified call chain: AddStarOwnership+0x11F (0xC3441F) -> ConvertPlanetOwner (0xC73940) -> +0x9E (0xC739DE) -> UpdateAndGetColor (0xC32E30).
+        uintptr_t conv_fn = follow_rel32_call(add_star + 0x11F);
+        uintptr_t cand = conv_fn ? follow_rel32_call(conv_fn + 0x9E) : 0;
+        if (cand && readable((const void*)cand, 0x14) &&
+            memcmp((const void*)cand, "\x81\xEC\x84\x00\x00\x00", 6) == 0 &&
+            memcmp((const void*)(cand + 0x0A), "\x8B\x45\x10\x8D\x88\x0D\x43\xC2\xFA", 9) == 0)
+            upd_col = cand;
+    }
+    bool emp_col_home = upd_col && g_sm_get_fn && g_sm_get_star_fn &&
+                        H->hook_create(M, (void*)upd_col, (void*)&empire_update_color_guard,
+                                       (void**)&g_update_color_orig) == 0;
+    if (!emp_col_home)
+        g_update_color_orig = nullptr;
+    H->log(M, SK_INFO,
+           "game fixes: Galaxy null-empire guard %s (cursor_ra=%08X click_ra=%08X), UpdateAndGetColor homestar guard %s (BUG-1567)",
+           gal_null_emp ? "on" : "off", (unsigned)g_galaxy_cursor_ra, (unsigned)g_galaxy_click_ra,
+           emp_col_home ? "on" : "off");
+    H->command_add(M, "coop.empirecontact",
+                   "coop.empirecontact [orphan <planet_hex> | probe <planet_hex>] - null empire IsContactedByPlayer / Galaxy / UpdateAndGetColor guards (BUG-1544, BUG-1567)",
+                   c_empirecontact, nullptr, SK_CMD_MAIN_THREAD);
+    uintptr_t bxf = H->sym("SporeCoop::Creature_GetBoneTransform");
+    // Lineages: AttachToBone is the function our BUG-9360 guard already hooks (SporeCoop::Creature_AttachToSocket, the
+    // same address and the same null check, found on both sides independently); a second hook on it would fail or
+    // chain two guards. Ours stays (game.attach_no_model); upstream's GetBoneTransform guard is the new part.
+    uintptr_t batt = 0;
+    g_bone_xf_addr = bxf;
+    bool bone_xf = bxf && H->hook_create(M, (void*)bxf, (void*)&bone_xf_guard, (void**)&g_bone_xf_orig) == 0;
+    if (!bone_xf)
+        g_bone_xf_orig = nullptr;
+    bool bone_att = batt && H->hook_create(M, (void*)batt, (void*)&bone_attach_guard, (void**)&g_bone_attach_orig) == 0;
+    if (!bone_att)
+        g_bone_attach_orig = nullptr;
+    H->log(M, SK_INFO, "game fixes: creature bone null guard %s (GetBoneTransform=%d AttachToBone=%d, BUG-1576)",
+           bone_xf ? "on" : "off", (int)bone_xf, (int)bone_att);
+    H->command_add(M, "coop.boneguard",
+                   "coop.boneguard [probe] - cCreatureBase::GetBoneTransform / AttachToBone null +0xB54/+0x17C guard (BUG-1576)",
+                   c_boneguard, nullptr, SK_CMD_MAIN_THREAD);
+    uintptr_t cr = H->sym("SporeCoop::cCity_GetBoundingRadius");
+    g_city_radius_addr = cr;
+    bool city_r = cr && H->hook_create(M, (void*)cr, (void*)&city_radius_guard, (void**)&g_city_radius_orig) == 0;
+    if (!city_r)
+        g_city_radius_orig = nullptr;
+    H->log(M, SK_INFO, "game fixes: cCity::GetBoundingRadius null mpCityWalls guard %s (BUG-1589)",
+           city_r ? "on" : "off");
+    H->command_add(M, "coop.cityradius",
+                   "coop.cityradius [probe] - cCity::GetBoundingRadius null mpCityWalls (+0x324) guard (BUG-1589)",
+                   c_cityradius, nullptr, SK_CMD_MAIN_THREAD);
+    uintptr_t uif = H->sym("UTFWin::UILayout::FindWindowByID");
+    g_uilayout_find_addr = uif;
+    bool uif_ok = uif && H->hook_create(M, (void*)uif, (void*)&uilayout_find_guard, (void**)&g_uilayout_find_orig) == 0;
+    if (!uif_ok)
+        g_uilayout_find_orig = nullptr;
+    H->log(M, SK_INFO, "game fixes: UTFWin::UILayout::FindWindowByID null layout guard %s (BUG-1602)",
+           uif_ok ? "on" : "off");
+    H->command_add(M, "coop.uilayoutguard",
+                   "coop.uilayoutguard [probe] - UTFWin::UILayout::FindWindowByID null layout guard (BUG-1602)",
+                   c_uilayoutguard, nullptr, SK_CMD_MAIN_THREAD);
+    uintptr_t bvh = H->sym("SporeCoop::BVH_PackNodes");
+    g_bvh_pack_addr = bvh;
+    bool bvh_ok = bvh && H->hook_create(M, (void*)bvh, (void*)&bvh_pack_guard, (void**)&g_bvh_pack_orig) == 0;
+    if (!bvh_ok)
+        g_bvh_pack_orig = nullptr;
+    H->log(M, SK_INFO, "game fixes: BVH_PackNodes worker-thread null child guard %s (BUG-1609)",
+           bvh_ok ? "on" : "off");
+    H->command_add(M, "coop.bvhguard",
+                   "coop.bvhguard [probe] - BVH_PackNodes worker-thread degenerate tree guard (BUG-1609)",
+                   c_bvhguard, nullptr, SK_CMD_MAIN_THREAD);
+    uintptr_t sbb = H->sym("SporeCoop::SpatialObject_SetBoundingBox");
+    g_spatial_bbox_addr = sbb;
+    bool sbb_ok = sbb && H->hook_create(M, (void*)sbb, (void*)&spatial_bbox_guard, (void**)&g_spatial_bbox_orig) == 0;
+    if (!sbb_ok)
+        g_spatial_bbox_orig = nullptr;
+    H->log(M, SK_INFO, "game fixes: cSpatialObject::SetBoundingBox null mpModel guard %s (BUG-1610)",
+           sbb_ok ? "on" : "off");
+    H->command_add(M, "coop.bboxguard",
+                   "coop.bboxguard [probe] - cSpatialObject::SetBoundingBox null mpModel (+0x9C) guard (BUG-1610)",
+                   c_bboxguard, nullptr, SK_CMD_MAIN_THREAD);
+    uintptr_t rbl = H->sym("SporeCoop::EditorRigblock_Load");
+    g_bake_mgr_get_addr = H->sym("Editors::IBakeManager::Get");
+    bool rbl_ok = rbl && g_bake_mgr_get_addr &&
+                  H->hook_create(M, (void*)rbl, (void*)&rigblock_load_guard, (void**)&g_rigblock_load_orig) == 0;
+    if (!rbl_ok)
+        g_rigblock_load_orig = nullptr;
+    H->log(M, SK_INFO, "game fixes: EditorRigblock::Load missing-part guard %s (BUG-1616)", rbl_ok ? "on" : "off");
+    H->command_add(M, "coop.rigblockguard",
+                   "coop.rigblockguard [probe <part_hex> [group_hex]] - EditorRigblock::Load missing-part guard (BUG-1616)",
+                   c_rigblockguard, nullptr, SK_CMD_MAIN_THREAD);
+    uintptr_t pmk = H->sym("SporeCoop::Planet_MarkPlacementMask");
+    g_planet_mask_addr = pmk;
+    bool pmk_ok = pmk && H->hook_create(M, (void*)pmk, (void*)&planet_mask_guard, (void**)&g_planet_mask_orig) == 0;
+    if (!pmk_ok)
+        g_planet_mask_orig = nullptr;
+    H->log(M, SK_INFO, "game fixes: Planet_MarkPlacementMask zero/NaN guard %s (BUG-1617)", pmk_ok ? "on" : "off");
+    H->command_add(M, "coop.planetmaskguard",
+                   "coop.planetmaskguard [probe] - Planet_MarkPlacementMask zero/NaN pos guard (BUG-1617)",
+                   c_planetmaskguard, nullptr, SK_CMD_MAIN_THREAD);
+    uintptr_t mhc = H->sym("SporeCoop::MissionCtrl_CheckHomeworldMission");
+    uintptr_t egs = H->sym("SporeCoop::EmpireGrowth_ExpandStar");
+    g_mission_home_addr = mhc;
+    g_empire_expand_addr = egs;
+    g_space_active_planet_addr = H->sym("SporeCoop::Space_GetActivePlanet");
+    bool mhc_ok = mhc && g_space_active_planet_addr &&
+                  H->hook_create(M, (void*)mhc, (void*)&mission_home_check_guard, (void**)&g_mission_home_orig) == 0;
+    if (!mhc_ok)
+        g_mission_home_orig = nullptr;
+    bool egs_ok = egs &&
+                  H->hook_create(M, (void*)egs, (void*)&empire_expand_star_guard, (void**)&g_empire_expand_orig) == 0;
+    if (!egs_ok)
+        g_empire_expand_orig = nullptr;
+    H->log(M, SK_INFO, "game fixes: Space null guards %s (mission_home=%d empire_expand=%d, BUG-1619)",
+           (mhc_ok && egs_ok) ? "on" : "off", (int)mhc_ok, (int)egs_ok);
+    H->command_add(M, "coop.spacenullguard",
+                   "coop.spacenullguard [probe] - Space MissionCtrl / EmpireGrowth null guards (BUG-1619)",
+                   c_spacenullguard, nullptr, SK_CMD_MAIN_THREAD);
 }
 
 void shutdown()
@@ -2309,12 +3495,26 @@ std::string status()
            ", ship models defaulted " + std::to_string(g_ufo_defaulted.load()) + " (SetVisible without a model skipped " +
            std::to_string(g_ufo_invisible_skipped.load()) + "), ship gfx made without a model " +
            std::to_string(g_ufo_gfx_null.load()) + " (their messages skipped " + std::to_string(g_ufo_msg_skipped.load()) +
-           ")" + ", creature portraits that cannot load: the world's species " + std::to_string(g_portrait_species.load()) +
+           ")" + ", ship model keys planted " + std::to_string(g_ufo_planted.load()) + " (armed " +
+           std::to_string(g_ufo_plant.load()) + ")" + ", creature portraits that cannot load: the world's species " + std::to_string(g_portrait_species.load()) +
            ", skipped " + std::to_string(g_portrait_skipped.load()) + ", broken model effects dropped " +
            std::to_string(g_model_fx_dropped.load()) + " (tests: planted " + std::to_string(g_fxcut_planted) + ", dropped " + std::to_string(g_fxcut_done) + ")" +
            ", freed fruit taken out of the pool " + std::to_string(g_fruit_dropped.load()) +
            ", galaxy menu rollovers rolled out before a rebuild " + std::to_string(g_menu_rollouts.load()) + " (stale dropped " +
-           std::to_string(g_menu_dropped.load()) + ")\n";
+           std::to_string(g_menu_dropped.load()) + "), Cell fluid calls guarded " +
+           std::to_string(g_cell_fluid_guarded.load()) + ", null empire contacts guarded " +
+           std::to_string(g_empire_contact_guarded.load()) + " (SpaceGameUI badges " +
+           std::to_string(g_planet_ui_guarded.load()) + "), creature bone nulls guarded " +
+           std::to_string(g_bone_xf_guarded.load()) + "/" + std::to_string(g_bone_attach_guarded.load()) +
+           ", city walls nulls guarded " + std::to_string(g_city_radius_guarded.load()) +
+           ", null UILayouts guarded " + std::to_string(g_uilayout_find_guarded.load()) +
+           ", degenerate BVH packs guarded " + std::to_string(g_bvh_pack_guarded.load()) +
+           ", spatial bbox null models guarded " + std::to_string(g_spatial_bbox_guarded.load()) +
+           ", missing rigblock parts guarded " + std::to_string(g_rigblock_part_guarded.load()) +
+           ", degenerate planet masks guarded " + std::to_string(g_planet_mask_guarded.load()) +
+           ", space null mission/expand guarded " + std::to_string(g_mission_home_guarded.load()) + "/" +
+           std::to_string(g_empire_expand_guarded.load()) + ", " +
+           reset_status() + "\n";
 }
 
 } // namespace gamefixes

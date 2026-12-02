@@ -175,6 +175,9 @@ bool have_creepy_cute();
 // Checks the game's live resource manager when a session is opened.
 bool campaign_content(const char* version, std::string& profile, std::string& error);
 std::string world_missing_parts();
+// upstream BUG-1616 (gamefixes content.rigblock_part_guard): the best part of this game for a missing part (id, group)
+// met while a model is baked, as the received creations' substitution picks it; 0: none
+uint32_t runtime_part_substitute(uint32_t id, uint32_t group);
 std::vector<uint32_t> model_parts(const std::vector<uint8_t>& bem); // part ids a creature model names
 
 // My Creations of this kind, newest first

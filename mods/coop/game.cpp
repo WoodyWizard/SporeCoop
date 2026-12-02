@@ -713,6 +713,12 @@ static FxFrom fx_from()
 // hook body calls the original and returns. The id is set from the frame callback (main thread).
 static std::atomic<unsigned long> g_main_tid{0};
 static inline bool fx_main_thread() { return GetCurrentThreadId() == g_main_tid.load(std::memory_order_relaxed); }
+// upstream's game::on_main (its gamefixes guards ask it): the game's main thread, false while it is not known yet
+bool on_main()
+{
+    const unsigned long t = g_main_tid.load(std::memory_order_relaxed);
+    return t && t == GetCurrentThreadId();
+}
 static std::atomic<bool> g_fx_relay_on{false}; // effects.cpp's switch, read by the hooks
 void set_effect_relay_enabled(bool on)
 {

@@ -35,6 +35,8 @@ std::string arm_spot_cut();
 // tests (BUG-0686): game.ufo_model forgets the last known ship model (a session whose first ship is unknown: a
 // Creature game has no own ship); also with no known default
 std::string ufo_forget();
+// tests (BUG-1363): the next n ship models asked for get a key no game has (a cache ship without its model)
+std::string ufo_plant(unsigned n);
 // BUG-0512: clears the stimuli of creature c whose sender is `sender` (or a sub-object of it), as the game's
 // clear 0xBC9A60 does (masks, value, the sender released); returns how many
 unsigned clear_stimuli_from(void* c, void* sender);
@@ -49,6 +51,9 @@ void set_destroy_listener(DestroyListener fn);
 // tests (BUG-0850): count the game's DestroyInstance calls of one object from now on (nullptr: stop); false: no hook
 bool count_destroys(void* obj);
 unsigned destroys_counted();
+unsigned destroy_nulls(uintptr_t* from); // BUG-1325: destroys of a null object skipped (game.destroy_null), last caller
 bool destroy_hooked(); // the DestroyInstance hook is in (game::listed keeps its frame's list exact through it)
+// BUG-1616: whether EditorRigblock::Load missing-part runtime substitution guard is active
+bool rigblock_part_guard_active();
 
 } // namespace gamefixes

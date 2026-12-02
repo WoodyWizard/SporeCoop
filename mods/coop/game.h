@@ -9,6 +9,7 @@
 #include "sporekit.h"
 
 namespace game {
+bool on_main(); // the game's main thread (known from the first frame on; false before)
 
 // cCreatureAnimal layout (GOG 2016 build, matches ModAPI March2017 headers)
 constexpr uintptr_t kSpatialOff = 0xC0;     // cLocomotiveObject/cSpatialObject subobject
