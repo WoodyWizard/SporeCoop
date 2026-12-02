@@ -7142,6 +7142,160 @@ static bool pace_holds(double now)
     return g_pace_hold;
 }
 
+// ---- upstream SporeCoop BUG-1233, BUG-1238, BUG-1392 (0.7.15 .. 0.7.16), ported 2026-12-01 (BUG-9382, decision 9A A).
+// More players mean more NPC villages: a 3-4 player Tribe campaign reaches the end of the controller's species list
+// (upstream saw 454 caught faults and a host crash in a 4-player campaign).
+struct FormSpecies {
+    int tribes = -1, slots = -1, species = -1; // tribe nouns, its property list's count, the species list's size
+    bool past = false;                         // the next species would be read past the list's end
+};
+// BUG-1233: NpcTribeController_FormTribe 0xCC6440 takes the next tribe's species from the controller's list
+// (+0xD0..+0xD4) at index min(size, tribes - 1) (0xCC6521: `cmp size, tribes - 1; jl` keeps the size), not
+// min(size - 1, tribes - 1): with as many tribes as species or more, it reads the dword after the list's end and
+// passes it + 0x504 to IBakeManager vt 0x1C (0x406EF0 reads [key + 8]). Its only guard before is the property list
+// (TribeProps_ptr, key at +0xFC): tribes x 2 <= its count. The list is built per pair of that property list, only for
+// the archetypes the species manager has a species for (0xCC6160), or from the saved keys (+0x7C, 0xCC7140), so it can
+// hold fewer than count / 2. The game's update (0xCC6A90) calls FormTribe once a second with 3-4 tribes (5 after three
+// goals): from then on every call read garbage. Seen in a 4-player campaign (final check 20261117-154911): 454 faults
+// the game's handler caught (one a second from the fourth village's fall on), the frame cut off on three test
+// commands, and the fourth crashed the host. `coop.fix tribe.form_species off`: the game's own read (0.7.14).
+static bool g_form_species_fix = true;
+COOP_FIX("tribe.form_species", "BUG-1233", g_form_species_fix,
+         "tribe: the NPC tribe controller forms no village once its list of species for new villages is used up (it "
+         "read past the list and the game could crash)");
+static uint32_t g_forms_past;
+static std::string g_form_species_last;
+
+static bool form_species_state(void* ctrl, FormSpecies& s)
+{
+    s = FormSpecies{};
+    static uintptr_t a_Props = H->sym("SporeCoop::TribeProps_ptr"), a_Arr = H->sym("App::Property::GetArrayUInt32"),
+                     a_Mgr = H->sym("Simulator::cGameNounManager::Get"),
+                     a_Data = H->sym("Simulator::cGameNounManager::GetData"),
+                     a_Cb1 = H->sym("SporeCoop::MissionNouns_Cb1"), a_Cb2 = H->sym("SporeCoop::MissionNouns_Cb2"),
+                     a_Cb3 = H->sym("SporeCoop::TribeNouns_Cb3"), a_Cb4 = H->sym("SporeCoop::TribeNouns_Cb4");
+    if (!ctrl || !skg::readable((uint8_t*)ctrl + 0xD0, 0x30) || !a_Props || !a_Arr || !a_Mgr || !a_Data || !a_Cb1 ||
+        !a_Cb2 || !a_Cb3 || !a_Cb4)
+        return false;
+    // the tribe nouns as FormTribe counts them (0xCC6478: GetData with the same callbacks, (+8 - +4) / 4)
+    void* nm = skg::cdecl_call<void*>(a_Mgr);
+    void* list = nm ? skg::thiscall<void*>(a_Data, nm, a_Cb1, a_Cb2, a_Cb3, a_Cb4, kTribeNoun) : nullptr;
+    if (!skg::readable(list, 12))
+        return false;
+    s.tribes = (int)((F<uintptr_t>(list, 8) - F<uintptr_t>(list, 4)) / 4);
+    void* props = *(void**)a_Props;
+    int n = 0;
+    void* data = nullptr;
+    if (!props || !skg::cdecl_call<char>(a_Arr, props, F<uint32_t>(ctrl, 0xFC), &n, &data))
+        return false;
+    s.slots = n;
+    void** lb = F<void**>(ctrl, 0xD0);
+    void** le = F<void**>(ctrl, 0xD4);
+    s.species = le >= lb ? (int)(le - lb) : -1;
+    // FormTribe reads the list only past its property-list guard and with a non-empty list (0xCC650C)
+    s.past = s.species > 0 && s.tribes * 2 <= s.slots && s.tribes - 1 >= s.species;
+    char b[160];
+    snprintf(b, sizeof b, "tribes %d, property list %d (x2 needed %d), species list %d: %s", s.tribes, s.slots,
+             s.tribes * 2, s.species, s.past ? "the next species would be read past the list" : "in the list");
+    g_form_species_last = b;
+    return true;
+}
+
+static double g_species_checked = -10;
+static bool g_species_hold;
+static bool species_holds(void* ctrl, double now)
+{
+    if (!g_form_species_fix || !a_NpcCtrl)
+        return false;
+    // the update calls again every frame while it is held (its timer is reset only inside FormTribe): decided once a
+    // second; a test command (coop.tribe form) decides now
+    if (now - g_species_checked < 1.0 && now >= g_species_checked)
+        return g_species_hold;
+    g_species_checked = now;
+    FormSpecies s;
+    g_species_hold = form_species_state(ctrl, s) && s.past;
+    // BUG-1238: a list shorter than the villages the property list allows, said once per list (triage)
+    static int logged_species = -1, logged_slots = -1;
+    if (s.species >= 0 && s.slots > 0 && s.species * 2 < s.slots &&
+        (s.species != logged_species || s.slots != logged_slots)) {
+        logged_species = s.species;
+        logged_slots = s.slots;
+        H->log(M, SK_INFO, "tribe: the NPC tribe controller has %d species for %d NPC villages (property list %d)",
+               s.species, s.slots / 2, s.slots);
+    }
+    return g_species_hold;
+}
+static void form_species_recheck() { g_species_checked = -10; }
+
+// BUG-1392 (lab 20261121-003202 tribe_form_species): the decision above is kept for a second, and the game's own update
+// calls FormTribe one second (of game time: the timer 0x157E940 FormTribe sets to 1.0, counted down by the frames' dt)
+// after the last call. A call that formed a village kept its "in the list" answer, made with one tribe fewer: when the
+// next call came 0.998 s of our clock later, it took that answer and the game read past the list once (the host's fault
+// at 0x406EFF, FormTribe+0x119, the same signature as BUG-1233). Now a call that reached the game's FormTribe drops the
+// answer: the next call decides with the tribes it has (a held call does not reach it: the update's every-frame calls
+// still use the second's answer). `coop.fix tribe.form_species_fresh off`: the answer kept for its second (0.7.14).
+static bool g_form_species_fresh_fix = true;
+COOP_FIX("tribe.form_species_fresh", "BUG-1392", g_form_species_fresh_fix,
+         "tribe: the check that stops the NPC tribe controller reading past its list of species is made again after each "
+         "village it forms (the next call less than a second later could still read past it and the game could crash)");
+static uint32_t g_forms_fresh; // tests: answers dropped after a call that reached FormTribe
+static void form_species_formed()
+{
+    if (g_form_species_fresh_fix) {
+        g_forms_fresh++;
+        form_species_recheck();
+    }
+}
+
+// BUG-1238: with the list used up (BUG-1233) no village formed any more, and on a planet whose list is shorter than its
+// property list allows (the final check's campaign planet: 4 species, 5 NPC villages) the stage's fifth goal never
+// came: the campaign stood at "no village left to raid (goal bar 4 of 5)". The index min(size, tribes - 1) is one past
+// what the code obviously means (min(size - 1, tribes - 1): the last species for every tribe after the list; the game's
+// own list repeats a species now and then: two archetypes picked the same one, lab 20261118-004440), so the
+// call now sees the list as long as the tribes, its last species repeated: the next village takes the list's last species,
+// with the archetype of its own pair of the property list, as many villages as the property list allows. Only for the
+// call: the game's list (and the keys it saves, +0x7C) stays as the game built it. Room for the pointers: the list's
+// capacity, else the game's own EASTL insert (0xB96750, as 0xCC7140 grows it). Not on a guest
+// (tribe.guest_tribes: the host's villages come as copies). `coop.fix tribe.form_last_species off`: no village (BUG-1233).
+static bool g_last_species_fix = true;
+COOP_FIX("tribe.form_last_species", "BUG-1238", g_last_species_fix,
+         "tribe: once the list of species for new villages is used up, the next village takes its last species (the "
+         "stage's last villages never came and the goal bar could not be filled)");
+static uint32_t g_forms_last;
+static void* form_last_species(void* ctrl, int arg, int size, int tribes)
+{
+    static uintptr_t a_Insert = H->sym("SporeCoop::EASTL_VectorPtr_InsertValue");
+    auto* vec = (uint8_t*)ctrl + 0xD0;
+    void** lb = F<void**>(ctrl, 0xD0);
+    if (size <= 0 || tribes <= size || tribes > 64 || !lb || F<void**>(ctrl, 0xD4) != lb + size || !skg::readable(lb, size * 4u))
+        return nullptr;
+    void* last = lb[size - 1];
+    // the list as long as the tribes, its last species repeated: FormTribe's index tribes - 1 is then that last one
+    for (int n = size; n < tribes; n++) {
+        void** le = F<void**>(ctrl, 0xD4);
+        if (le < F<void**>(ctrl, 0xD8)) {
+            *le = last;
+            F<void**>(ctrl, 0xD4) = le + 1;
+        } else if (a_Insert) {
+            skg::thiscall<void>(a_Insert, vec, (void*)le, (void*)&last); // the game's own grow (new storage, the old freed)
+        }
+        if (F<void**>(ctrl, 0xD4) != F<void**>(ctrl, 0xD0) + n + 1) { // (no room and no insert: as BUG-1233, nothing)
+            F<void**>(ctrl, 0xD4) = F<void**>(ctrl, 0xD0) + size;
+            return nullptr;
+        }
+    }
+    g_forms_last++;
+    g_forms_run++;
+    void* r = o_Form(ctrl, arg);
+    form_species_formed(); // BUG-1392
+    // back to the game's size (FormTribe neither grows nor moves the list; the slots past it keep the repeated species)
+    F<void**>(ctrl, 0xD4) = F<void**>(ctrl, 0xD0) + size;
+    if (g_forms_last <= 5)
+        H->log(M, SK_INFO, "tribe: the NPC tribe controller's list of species is used up (%s): the village took its last "
+                           "species (tribe.form_last_species)", g_form_species_last.c_str());
+    return r;
+}
+
 static void* SK_THISCALL h_Form(void* self, int arg)
 {
     if (is_host())
@@ -7156,13 +7310,26 @@ static void* SK_THISCALL h_Form(void* self, int arg)
             H->log(M, SK_INFO, "tribe: this game's NPC tribe controller would form a tribe: not on a guest (tribe.guest_tribes)");
         return nullptr;
     }
+    if (species_holds(self, H->time_seconds())) { // upstream BUG-1233 / BUG-1238
+        FormSpecies s;
+        if (g_last_species_fix && form_species_state(self, s) && s.past && s.species > 0) {
+            form_species_recheck(); // the next call decides again (this one forms: the update waits a second now)
+            return form_last_species(self, arg, s.species, s.tribes);
+        }
+        if (g_forms_past++ % 600 == 0)
+            H->log(M, SK_INFO, "tribe: the NPC tribe controller would read its next species past its list: no village "
+                               "formed (%s) (tribe.form_species)", g_form_species_last.c_str());
+        return nullptr;
+    }
     if (pace_holds(H->time_seconds())) {
         if (g_forms_paced++ % 600 == 0)
             H->log(M, SK_INFO, "tribe: the NPC tribe controller would form the third tribe: %s (tribe.form_pace)", g_pace_last.c_str());
         return nullptr;
     }
     g_forms_run++;
-    return o_Form(self, arg);
+    void* r = o_Form(self, arg);
+    form_species_formed(); // upstream BUG-1392: the tribes may have changed
+    return r;
 }
 static void unmapped_tick(const std::vector<void*>& locals, void* pt, double now)
 {
@@ -14833,6 +15000,17 @@ std::string debug(const std::vector<std::string>& a)
                "\nbaby_pair fix=" + std::to_string((int)g_baby_pair_fix) + " seen=" + std::to_string(g_buys_seen) + " own=" +
                std::to_string(g_buys_own) + " other=" + std::to_string(g_buys_other) + " none=" + std::to_string(g_buys_none) +
                " waiting=" + std::to_string(g_buys.size()) + " last " + g_baby_last;
+    }
+    // form_species: tests (upstream BUG-1233 / 1238 / 1392, BUG-9382): the species list guard's switches, counts and its
+    // reading of the NPC tribe controller now
+    if (!a.empty() && a[0] == "form_species") {
+        void* ctrl = a_NpcCtrl ? skg::cdecl_call<void*>(a_NpcCtrl) : nullptr;
+        FormSpecies s;
+        const bool read = ctrl && form_species_state(ctrl, s);
+        return "form_species fix=" + std::to_string((int)g_form_species_fix) + " held=" + std::to_string(g_forms_past) +
+               " last_fix=" + std::to_string((int)g_last_species_fix) + " last=" + std::to_string(g_forms_last) +
+               " fresh_fix=" + std::to_string((int)g_form_species_fresh_fix) + " fresh=" + std::to_string(g_forms_fresh) +
+               " run=" + std::to_string(g_forms_run) + " now: " + (read ? g_form_species_last : std::string("no controller"));
     }
     if (!a.empty() && a[0] == "form_pace") // tests (BUG-0571): the last decision of tribe.form_pace
         return "form_pace fix=" + std::to_string((int)g_form_pace_fix) + " held=" + std::to_string(g_forms_paced) + " last: " +

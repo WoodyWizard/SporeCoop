@@ -431,7 +431,7 @@ SporeCoop::GGE_IsStageUnlocked ; BUG-9335: the galaxy menu's stage choice (alpha
 SporeCoop::AchievementsManager_HasEarned ; BUG-9335: the galaxy menu's stage choice (alpha, decision 5R A) is off on GOG 2016
 SporeCoop::GGE_PlayState_ptr ; BUG-9337: Spore's own Choose A Stage screen for server planets (alpha, decision 8L A) is off on GOG 2016
 SporeCoop::GGE_DeleteState_ptr ; BUG-9357: the bin's Delete my creature here on server planets (alpha, 5Z B) is off on GOG 2016
-SporeCoop::GGE_CameraToGalaxy ; BUG-9356: the galaxy menu's planet pages (alpha, 5Z B) are off on GOG 2016
+SporeCoop::GGE_CameraToGalaxy ; BUG-9356: the galaxy menu's planet pages (alpha, 5Z B) are off on GOG 2016
 SporeCoop::Creature_CalmFrom ; BUG-9361: a partner's Siren Song on the host's animals is off on GOG 2016
 SporeCoop::SummonEvent_ctor ; BUG-9362: a Summon Flock per party (extra summon events) is off on GOG 2016
 SporeCoop::Creature_AttachToSocket ; BUG-9360: the held object guard is off on GOG 2016
@@ -460,3 +460,12 @@ SporeCoop::cPlanet_GetEmpire ; BUG-9381: upstream BUG-1544's null empire guards 
 SporeCoop::cPlanet_IsPlayerOwned ; BUG-9381: upstream BUG-1544's null empire guards are off on GOG 2016
 SporeCoop::SpatialObject_SetBoundingBox ; BUG-9381: upstream BUG-1610's bounding box guard is off on GOG 2016
 SporeCoop::cCity_GetBoundingRadius ; BUG-9381: upstream BUG-1589's city walls guard is off on GOG 2016
+SporeCoop::CaptainProps_Copy ; BUG-1328: the key-0 creation props guard (upstream) is off on GOG 2016
+SporeCoop::CaptainProps_Get ; BUG-1328: the key-0 creation props guard (upstream) is off on GOG 2016
+SporeCoop::CaptainProps_SetName ; BUG-1328: the key-0 creation props guard (upstream) is off on GOG 2016
+SporeCoop::NameCaptain_PropsTemplate ; BUG-1328: the key-0 creation props guard (upstream) is off on GOG 2016
+SporeCoop::EASTL_VectorPtr_InsertValue ; BUG-9382: upstream BUG-1233's species list guard is off on GOG 2016
+SporeCoop::SaveGame_Allowed ; BUG-9382: upstream BUG-1365's save timing check is off on GOG 2016 (saves posted as before)
+SporeCoop::SaveGame_Clock ; BUG-9382: upstream BUG-1365's save timing check is off on GOG 2016 (saves posted as before)
+SporeCoop::TribeNouns_Cb3 ; BUG-9382: upstream BUG-1233's species list guard is off on GOG 2016
+SporeCoop::TribeNouns_Cb4 ; BUG-9382: upstream BUG-1233's species list guard is off on GOG 2016

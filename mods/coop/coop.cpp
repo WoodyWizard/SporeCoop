@@ -96,6 +96,7 @@
 #include "net/lobby.h"
 #include "net/session.h"
 #include "net/utf8.h"
+#include "creation_props.h"
 #include "creations.h"
 #include "lineage_cells.h"
 #include "library.h"
@@ -13555,6 +13556,7 @@ extern "C" SK_EXPORT const SkModInfo* sporekit_mod_main(const SkHost* host, SkMo
     spacecoop::init(H, M, std::move(spc));
     apply_startup_off(); // tests: switches that must be off before the game starts (fixes_off.txt)
     gamefixes::init(H, M);
+    creationprops::init(H, M); // BUG-1328
     autoupdate::set_feed(feed);
     autoupdate::init(H, M, COOP_VERSION);
     H->command_add(M, "coop.update", "coop.update [check | apply | url <u> | testdelay <ms> | applydelay <ms>] - SporeCoop updates from GitHub releases",

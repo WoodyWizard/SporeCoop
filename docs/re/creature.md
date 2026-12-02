@@ -5657,3 +5657,29 @@ BUG-9360. Ghidra on the GOG 2024 addresses (the Steam game of the report ran 0x1
   crash-20261123-221524; `coop.attachtest` with the switch off on a stand-in: the same fault).
 * ? Why that creature had no model yet: inferred, the host's own creations installed just before the load. Not seen.
 
+BUG-1341, builds on #creature-own-dna. ✔ (lab rel/0.7.16 20261120-041304, dna_notice / dna_away logs) the host's
+on_frame runs frame_send_totals (MSG_DNA per guest, with the causes g_dna_out) before frame_stage_ticks, whose
+own_dna_tick credits the host's bar step to the own wallets: a party gain went out with its causes and the old
+wallet (guest: `dna: own 0 -> 0, bar 0.0 -> party 3.5 cause=hunt:1+4`), the wallet's step one total later with
+`cause=unknown`. `creature.own_dna_cause` (on): the totals phase runs the same observer first (only in continuous
+Creature play: this frame and the last, the store already read). ~ Not run in the lab yet.
+* ✔ (same run) a guest's own wallet outlives the lab's warm reset: the reset loads a fresh slot of the same planet
+  (world 68AC222A, a store without a file), book_load keeps the wallets it has no record of, the host's DNA goes back to
+  the save's. A guest then starts the next test with its earlier own DNA (dna_away: guest 3.5, host 0.0). Designed
+  (a guest seen since the last save keeps its wallet); lab tests compare gains, not totals (BUG-1340,
+  docs/06-testing.md#testing-dna-gain).
+
+## The Save message is dropped while the last save finishes (2026-11-20, fix/w61-creature-a)
+<a id="creature-save-dropped"></a>
+
+Checks #creature-lineages-save-steps against the GOG 2024 exe (objdump, BUG-1365).
+
+* ✔ (disassembly) `SporeCoop::SaveGame_MessageHandler` 0xB29960, message 0x1CD20F0: it returns at once, with no box,
+  no busy cursor and no trace, when `SporeCoop::SaveGame_Clock` +0|+4 is not 0 (0xB2999F, the last save's clock still
+  runs), when `SporeCoop::SaveGame_Allowed` (byte 0x15689AC) is 0 (0xB299B0; cleared at 0xB299E3 by every taken save,
+  set again 1500 ms after its "game saved" box's OK), or when the handler's +0x45 is not 0 (0xB299BC, not known yet).
+  In Space it also needs a non-planet context (0xB299CA..0xB299D8). Only then the clock starts (0xB299EA, 0x571E80).
+* ✔ (runtime, lab 20261120-133703 own_editor_drop) a MessagePost of 0x1CD20F0 1-2 s after the rejoin's world-share
+  save (its box confirmed by the mod 1.5 s earlier at most) wrote nothing: no "Tribe, saving" hitch, no box, no file
+  newer than the request in 90 s, while `coop.save` had answered "saved". `world::save_game` now reads both bytes
+  (`world::save_may_start`) and refuses such a save with its reason (`world.save_allowed`).

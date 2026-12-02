@@ -6,6 +6,12 @@
   without an empire in Space, Civ cities without walls, the City Planner anthem, models without a body or bounding
   box, a creature part this game does not have (a stand-in part is used), Space missions and empire growth, and the
   galaxy menu's world reset (BUG-9381).
+- Saves: a save asked for right after another one is no longer reported as saved and then lost; it waits and is
+  tried again (from upstream SporeCoop, BUG-9382).
+- Tribe: a profile whose captain was once named without a species no longer gets stuck in the City Hall editor at
+  the end of Tribe (the name field and dice come back) (from upstream SporeCoop, BUG-9382).
+- Tribe: with 3 or 4 players the NPC villages could use up the planet's list of species and the host's game read
+  past it (faults, a crash); the next villages now take the list's last species (from upstream SporeCoop, BUG-9382).
 
 ## [0.7.14.1-lineages73-dev] - 2026-12-01
 
