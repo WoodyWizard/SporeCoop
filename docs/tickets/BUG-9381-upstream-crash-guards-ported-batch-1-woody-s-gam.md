@@ -10,7 +10,7 @@ role: local
 versions: 0.7.14.1-lineages73-dev and before
 fixed_in: unreleased
 branch: feat/lineages-alpha
-commits:
+commits: 526e8ed1
 tests: Windows QA 2026-12-01 (two games each: Cell Diplomavil, Creature Samuth, Space Jiff Peanutbutter; every guard installed, no fault); upstream lab tests not ported
 signature:
 docs:
