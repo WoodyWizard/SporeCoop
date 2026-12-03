@@ -10,7 +10,7 @@ role: both
 versions: 0.7.14.1-lineages73-dev and before
 fixed_in: unreleased
 branch: feat/lineages-alpha
-commits:
+commits: 1bbb7e20
 tests: tools/qa_win (manual, 2026-12-03, Space, Jiff Peanutbutter, host and guest): coop.space planets detail with space.name_seed / space.spice_seed on and off, coop.save asplayer, the pause menu during a join
 signature:
 docs:
