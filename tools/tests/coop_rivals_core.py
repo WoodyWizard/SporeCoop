@@ -49,6 +49,13 @@ def main():
 
         # 1. Host toggles stage modes & lobby config; guest receives snapshot and sees it in coop.rivals + UI
         host.call('coop.rivals preset all_together')
+        # BUG-1623: in All together mode, Declare war and Buy influence are refused with accurate messages
+        war_tog = host.call('coop.rivals war 1').get('out') or ''
+        ck('error:' in war_tog and 'Rivals' in war_tog,
+           f'BUG-1623: war rejected in All together ({war_tog.strip()})')
+        buy_tog = host.call('coop.rivals influence buy').get('out') or ''
+        ck('error:' in buy_tog and 'Rivals' in buy_tog,
+           f'BUG-1623: influence buy rejected in Together stage ({buy_tog.strip()})')
         host.call('coop.rivals mode cell rivals')
         host.call('coop.rivals mode tribe rivals')
         host.call('coop.rivals catchup 240')
@@ -120,7 +127,7 @@ def main():
         wait_for(lambda: 'bal=[100,100,' in rivals_out(guest), 8.0)
 
         # Ensure >= 2 remaining NPC tribes exist on host for Protect + TurnAgainst (fixture starts with 1 NPC tribe, taken over for guest)
-        npc_re = r'npc pol=([0-9A-Fa-f]+) pos=\([^)]+\) rels=\[p0=(\w+),p1=(\w+)\]'
+        npc_re = r'npc pol=([0-9A-Fa-f]+) pos=\([^)]+\) rels=\[p0=(\w+),p1=(\w+)'
         for _ in range(4):
             tr_stat = host.call('coop.tribe rivals').get('out') or ''
             if len(re.findall(npc_re, tr_stat)) >= 2:
