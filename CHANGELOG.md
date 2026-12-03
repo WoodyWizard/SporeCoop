@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-02
+
+Native Windows FPS & hitch fix for Creature/All stages, Civilization City Planner guest crash fix, Together-mode war/relations guard, and F9 UI polish.
+
+### Fixed
+- **Native Windows 1-Second Hitch Storm & Frame-Rate Drop from `VirtualQuery` (`skg::readable` & `parts::census`)** (`core.readable_cache`, `parts.census_fast`): added a stack-scoped 64-region `MEM_COMMIT` cache (`skg::ReadRegionScope` in `sdk/include/readable_cache.hpp` and `sdk/include/sporekit_game.hpp`) around `on_frame` (invalidated on mode changes, `DestroyInstance`, and `GalaxyMenu_SimReset`), eliminated the ~2,300 per-bucket `VirtualQuery` syscalls inside `parts::census()` (`mods/coop/parts.cpp`) via whole-array bucket checks, and collapsed `parts::guest_tick()`'s back-to-back double census into a single pass. Eliminates the ~420 ms/sec guest stutters and ~215 ms/sec host stutters reported on native Windows while cutting per-frame `VirtualQuery` syscalls by 61-73%. (BUG-0791)
+- **Guest Crash in `Palettes::AdvancedItemViewer::RotateModel+0x3FD` (`0x005F5A6D`) in Civilization City Planner** (`game.item_viewer_null_model`): hooked `SporeCoop::ItemViewer_CreateModel` (`0x005F5A40`) in `mods/coop/gamefixes.cpp` to remap raw host/species-line design keys to local registered copies via `creations::local_preview_instance()` and return `nullptr` cleanly if `IModelWorld::CreateModel` fails; also remapped host building keys in `mods/coop/civ_editors.cpp`, `mods/coop/civ.cpp`, and `mods/coop/civ_host.cpp` so host custom buildings render and build properly for guests. (BUG-1622)
+- **Together-Mode `Declare war` / Rivals Controls Leak & F9 UI Fixes** (`rivals.together_guard`):
+  - Blocked `Declare war` and player relation changes in `All together` sessions and active `Together` stages, cleared stale War/proposals when switching back to `Together`, distinguished `"Influence is only available in Rivals stages"` from inactive stages, and hid Rivals-only Race progress, Relations, Buy Influence, and NPC Diplomacy rows during `Together` stages (with full 5-language localization in `mods/coop/i18n.h`).
+  - Fixed F9 UI issues found by blind UX testing (`mods/coop/coop_ui.cpp`): registered the `X` close button (`0xFFFFFFF2u`) for locked-input fallback so it always closes the window; prevented orphaned empty group headers (such as `"Tribe"`) at the bottom of Settings pages and disabled `<` / `>` at page boundaries; switched F9 chat wrapping to pixel-measured glyph widths so long lines no longer clip mid-word; placed creation-row hover tooltips below the button so they never cover the chat log; and kept the lobby button labelled `"Rivals >"` instead of `"Race >"` in `Together` stages. (BUG-1623)
+
 ## [0.8.2.10] - 2026-11-30
 
 Comprehensive stability, crash, Rivals integrity, 3-4 player, Shared Adventure Editor, and wire-safety release resolving 67 verified bugs uncovered by our static, fuzzing, and live Wine lab QA audit.

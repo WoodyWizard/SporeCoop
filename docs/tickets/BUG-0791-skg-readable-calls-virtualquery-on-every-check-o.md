@@ -8,7 +8,7 @@ reported: 2026-11-10
 source: fork jwhans0n/SporeCoopGA sync/upstream-0.7.8-main 589ca98d (docs/re/build-dc04.md large adventure frame cost); Discord player report ashh.vynn 2026-12-03 (Screen tearing thread, host Ash + guest staRik logs)
 role: both
 versions: 0.8.2.10
-fixed_in: unreleased
+fixed_in: 0.8.3
 branch: main
 commits: 3a3c5d3b, b8a1041e
 tests: readable_cache_tests, perf_readable, perf_readable_civ_npc, parts_shared, reset_stall
