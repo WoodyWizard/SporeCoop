@@ -296,7 +296,57 @@ def test_mcp_protocol_and_tools():
         assert parsed_ui[0][2] is False  # collapsed parent -> not visible
         assert parsed_ui[1] == (660, 520, True)
 
-        print('mcp_selftest: ALL OK (stdio, HTTP, 4-agent concurrent mock playtest, Oracle, bug bundles)')
+        # 8. Targeted stress scenarios (editors / transitions / ux_blind) + paired-log post-mortem auditor
+        import log_audit
+        for sc in ('editors', 'transitions', 'ux_blind'):
+            pm = ai_playtest.select_personas('gameplay', sc)
+            assert set(('host', 'guest1', 'guest2', 'guest3')) <= set(pm.keys())
+            pr = ai_playtest.build_system_prompt('host', pm['host'], 'civ_npc', 'rivals', focus='gameplay', scenario=sc)
+            assert f'scenario={sc}' in pr
+            if sc == 'ux_blind':
+                assert 'CIVILIZATION STAGE PLAYBOOK' not in pr  # blind newcomer gets no internal cheat-sheet
+                assert '[UX]' in pr
+            else:
+                assert 'SCENARIO FOCUS' in pr
+
+        log_dir = os.path.join(tmp, 'audit_sample', 'game_logs')
+        os.makedirs(log_dir, exist_ok=True)
+        with open(os.path.join(log_dir, 'host.log'), 'w', encoding='utf-8') as f:
+            f.write(
+                '12:00:01.000 [INF] coop: loaded coop v0.8.2.10 (gen 1)\n'
+                '12:00:10.000 [INF] coop: perf: fps avg 55 min 40 | address space 1200 of 2047 MB free, largest free block 800 MB | Civilization\n'
+                '12:01:10.000 [INF] coop: perf: fps avg 50 min 35 | address space 700 of 2047 MB free, largest free block 400 MB | Civilization\n'
+                '12:02:10.000 [INF] coop: perf: fps avg 45 min 30 | address space 350 of 2047 MB free, largest free block 120 MB | Civilization\n'
+                '12:02:20.000 [INF] coop: trace: host id=0 players=2 Civilization world=86EDC77E \'Test.spo\' busy=paused\n'
+                '12:02:30.000 [INF] coop: trace: host id=0 players=2 Civilization world=86EDC77E \'Test.spo\' busy=paused\n'
+                '12:02:40.000 [INF] coop: trace: host id=0 players=2 Civilization world=86EDC77E \'Test.spo\' busy=paused\n'
+                '12:02:50.000 [INF] coop: trace: host id=0 players=2 Civilization world=86EDC77E \'Test.spo\' busy=paused\n'
+            )
+        with open(os.path.join(log_dir, 'guest1.log'), 'w', encoding='utf-8') as f:
+            f.write(
+                '12:00:01.000 [INF] coop: loaded coop v0.8.2.9 (gen 1)\n'
+                '12:00:15.000 [INF] coop: creations: content: building model 255B0374 is not in this game\n'
+                '12:00:15.001 [INF] coop: civ: the model of the building design 255B0374 (noun 01A56ABA) cannot be built here: the building is left out on this guest (BUG-0469)\n'
+                '12:00:20.000 [WRN] coop: game fixes: guarded null CreateModel in ItemViewer (inst=255B0374 use=7D48BB19 group=40636200 branch=A mode=01654C04, BUG-1622, #1)\n'
+                '12:00:30.000 [INF] coop: sync-check: MISMATCH with the host (Civilization 86EDC77E)\n'
+                '12:00:40.000 [INF] coop: trace: guest id=1 players=2 Civilization world=86EDC77E \'Test.spo\'\n'
+                '12:00:50.000 [ERR] sporekit: exception 0xC0000005 at 0x01195A6D Palettes::AdvancedItemViewer::RotateModel+0x3FD\n'
+            )
+        audit_dir = os.path.join(tmp, 'audit_sample')
+        audit, md = log_audit.audit_directory(audit_dir, scenario='editors', run_llm=True, mock=True)
+        assert audit['total_flags'] >= 5
+        assert any('Version mismatch' in cf for cf in audit['cross_flags'])
+        assert audit['per_player']['host']['paused_streaks_over_30s'] == 1
+        assert audit['per_player']['host']['mem_summary']['min_free_mb'] == 350
+        assert len(audit['per_player']['guest1']['skipped_models']) == 2
+        assert sum(audit['per_player']['guest1']['guard_hits'].values()) == 1
+        assert len(audit['per_player']['guest1']['sync_bad']) == 1
+        assert len(audit['per_player']['guest1']['exceptions']) == 1
+        assert 'DeepSeek Post-Mortem Review (mock)' in md
+        assert ai_playtest.main(['--audit-logs', audit_dir, '--mock']) == 0
+        assert os.path.isfile(os.path.join(audit_dir, 'log_audit.md'))
+
+        print('mcp_selftest: ALL OK (stdio, HTTP, 4-agent concurrent mock playtest, scenarios, log_audit, Oracle, bug bundles)')
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

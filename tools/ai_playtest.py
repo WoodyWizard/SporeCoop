@@ -31,6 +31,7 @@ import datetime
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -43,6 +44,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import log_audit  # noqa: E402
 import spore_mcp  # noqa: E402
 
 # Default OpenCode Go DeepSeek models per role:
@@ -127,6 +129,153 @@ GAMEPLAY_PERSONAS = {
     },
 }
 
+# Targeted stress scenarios (--scenario editors|transitions|ux_blind) aimed at real player bug classes:
+# - editors: custom host/guest designs, City/Tribe Planner palettes, Sporepedia, save/cancel + reconnect (BUG-1622/1616/0469)
+# - transitions: stage advance, evolution votes, Space emigration, mid-action reconnects & pause recovery (BUG-1618/1142)
+# - ux_blind: first-time player without internal cheat-sheets; detects confusing buttons, misleading labels, dead flows
+SCENARIO_PERSONAS = {
+    'editors': {
+        'host': {
+            'title': 'Host / Custom Designer & Builder',
+            'goal': (
+                'Repeatedly exercise creation editors and planners so guests receive custom host designs: open '
+                'City/Tribe Planner, place and modify buildings, open Vehicle/Building/Creature/Outfitter editors '
+                'to add a part and save cleanly, buy vehicles/buildings using the updated designs, and verify nothing '
+                'breaks or stalls.'
+            ),
+        },
+        'guest1': {
+            'title': 'Guest 1 / City Planner & Palette Preview Tester',
+            'goal': (
+                'Stress-test guest planners and previews after host design updates: open City/Tribe Planner repeatedly, '
+                'take screenshots to check that building/vehicle palette tiles render cleanly (not blank/broken), '
+                'place/move/sell buildings, open your own building/vehicle editor and save, and report any missing '
+                'host building or preview glitch.'
+            ),
+        },
+        'guest2': {
+            'title': 'Guest 2 / Editor Save, Cancel & Sporepedia Tester',
+            'goal': (
+                'Test alternating editor saves and cancellations: enter Creature/Cell/Vehicle/Building/Outfitter '
+                'editors, test both saving a modified creation (`editor_done`) and cancelling (`editor_cancel`), '
+                'browse Sporepedia / Shared Creations if reachable, and verify returning to the live stage unpauses cleanly.'
+            ),
+        },
+        'guest3': {
+            'title': 'Guest 3 / Design Persistence & Reconnect Stress QA',
+            'goal': (
+                'Save a custom building/vehicle/creature design, then run `reconnect_player` every 3-4 rounds right '
+                'after design changes or planner edits; after rejoining, immediately reopen City/Tribe Planner and '
+                'verify no crash, no blank palette tiles, and no stuck pause.'
+            ),
+        },
+    },
+    'transitions': {
+        'host': {
+            'title': 'Host / Stage Progression & Evolution Driver',
+            'goal': (
+                'Push relentlessly toward stage completion and transitions: fill the progress bar as fast as possible, '
+                'trigger stage advance / evolution votes, move through editors into the next stage, and in Space zoom '
+                'out to Galaxy View to jump between star systems and land on planets.'
+            ),
+        },
+        'guest1': {
+            'title': 'Guest 1 / Vote, Timeline & Emigration Verifier',
+            'goal': (
+                'Respond promptly to evolution votes and stage transitions via F9 (`Ready`), verify your own '
+                'consequence cards/timeline, check that stage entry cleanly hands control back without stuck pause '
+                'or lingering intro videos, and in Space verify homeworld/ship travel works.'
+            ),
+        },
+        'guest2': {
+            'title': 'Guest 2 / Mid-Transition Reconnect Chaos Tester',
+            'goal': (
+                'Trigger `reconnect_player` at awkward boundary moments every 3-4 rounds: while the host is in an '
+                'editor, right after a city/tribe action, during or right after a stage transition, or after a Space '
+                'star jump. Verify rejoin restores your world, cities/colonies/ship, and live controls cleanly.'
+            ),
+        },
+        'guest3': {
+            'title': 'Guest 3 / Continuous Gameplay & Stuck-State Watchdog',
+            'goal': (
+                'Play actively through every transition and partner reconnect (move, gather, build, fight) and watch '
+                'for stuck `busy=paused`, frozen input locks, missing partner puppets after rejoin, or stage desyncs.'
+            ),
+        },
+    },
+    'ux_blind': {
+        'host': {
+            'title': 'Host / First-Time Player (Blind UX)',
+            'goal': (
+                'Act like a brand-new SporeCoop player seeing the mod for the first time. Try to: (1) figure out from '
+                'the F9 window how Together vs Rivals works and switch settings, (2) try declaring war or proposing '
+                'an alliance and see if the UI clearly explains what happens, (3) play the current stage and try '
+                'progressing. Whenever ANY label, button, tooltip, or state is confusing, misleading, clipped, or '
+                'leaves you unsure whether an action worked, immediately call `report_bug` with `[UX]` in the title!'
+            ),
+        },
+        'guest1': {
+            'title': 'Guest 1 / First-Time Guest (Blind UX)',
+            'goal': (
+                'Play as a first-time guest who has never read the docs. Try to figure out from the screen and F9 UI '
+                'alone: do you share money/cities/tribes/progress with the host? How do you customize your own '
+                'creature/building/vehicle? Report every ambiguous message, confusing refusal, or unclear UI state '
+                'using `report_bug` with `[UX]` in the title.'
+            ),
+        },
+        'guest2': {
+            'title': 'Guest 2 / First-Time Rivals & Diplomacy Tester (Blind UX)',
+            'goal': (
+                'As a first-time player, try interacting with another player (war, alliance, gifts, influence, combat). '
+                'Test clicking buttons in different orders and report any button that looks active when it has no '
+                'effect, any unclear refusal notice, or any confusing diplomacy feedback using `report_bug` (`[UX]`).'
+            ),
+        },
+        'guest3': {
+            'title': 'Guest 3 / Settings, Navigation & Recovery Tester (Blind UX)',
+            'goal': (
+                'Explore the F9 tabs, settings, chat, and recovery after `reconnect_player` as a newcomer. Take '
+                'screenshots to check for overlapping text, truncated labels, unclear status indicators, or dialogs '
+                'that are hard to dismiss, and file every UX friction point with `report_bug` (`[UX]`).'
+            ),
+        },
+    },
+}
+
+SCENARIO_RULES = {
+    'editors': (
+        'SCENARIO FOCUS - EDITORS, CUSTOM DESIGNS & CITY PLANNER STRESS:\n'
+        '- Prioritize exercising native Spore editors (City Hall, Building, Vehicle, Outfitter, Creature, Cell) '
+        'and the City/Tribe Planner at least once every 2-3 rounds.\n'
+        '- Take a `screenshot` whenever a planner palette or editor opens and visually inspect tile thumbnails '
+        'for blank icons, broken meshes, or missing buildings.\n'
+        '- Verify after exiting any editor/planner that the game unpauses cleanly and newly placed/edited designs '
+        'appear in the live 3D world.\n'
+    ),
+    'transitions': (
+        'SCENARIO FOCUS - STAGE TRANSITIONS, VOTES & MID-ACTION RECONNECT STRESS:\n'
+        '- Drive stage progress aggressively and test stage-boundary transitions, ready votes, and Space star jumps.\n'
+        '- After EVERY `reconnect_player`, editor exit, or stage load, explicitly check `observe()` for stuck '
+        'pause (`pause_menu_open` / frozen world), missing cities/tribes/colonies, or disappeared partner puppets.\n'
+        '- If any transition or reconnect leaves you stuck for >15s, file a P1 `report_bug` immediately.\n'
+    ),
+    'ux_blind': (
+        'SCENARIO FOCUS - BLIND FIRST-TIME PLAYER UX AUDIT:\n'
+        '- Pretend you have NEVER read SporeCoop documentation. Rely ONLY on what you see in `observe()` and '
+        'on `screenshot` images!\n'
+        '- Do NOT assume a confusing button works "because of internal rules" - if a real player would be misled '
+        '(for example, a War button clickable in Together mode, an unexplained refusal, truncated text, or unclear '
+        'ownership of a city/wallet), file `report_bug` with `[UX]` in the title and severity `P2` (or `P1` if it '
+        'blocks understanding/play) explaining WHY a newcomer gets confused.\n'
+    ),
+}
+
+
+def select_personas(focus='gameplay', scenario='default'):
+    if scenario and scenario in SCENARIO_PERSONAS:
+        return SCENARIO_PERSONAS[scenario]
+    return GAMEPLAY_PERSONAS if focus == 'gameplay' else PERSONAS
+
 # Stage-specific real-gameplay playbooks (100% real mouse/keyboard/UI inputs, zero cheats).
 # Injected dynamically based on each player's LIVE stage so overnight multi-stage runs adapt automatically.
 STAGE_PLAYBOOKS = {
@@ -207,11 +356,13 @@ PLAYER_TOOL_NAMES = {
 }
 
 
-def build_system_prompt(player, persona, fixture, mode, focus='gameplay', live_stage=''):
+def build_system_prompt(player, persona, fixture, mode, focus='gameplay', live_stage='', scenario='default'):
     st = (live_stage or _stage_from_fixture(fixture)).lower()
-    playbook = STAGE_PLAYBOOKS.get(st, '')
+    # Blind UX scenario intentionally omits internal stage cheat-sheets so the agent evaluates real discoverability.
+    playbook = '' if scenario == 'ux_blind' else STAGE_PLAYBOOKS.get(st, '')
+    scenario_rules = SCENARIO_RULES.get(scenario, '')
     focus_rules = ''
-    if focus == 'gameplay':
+    if focus == 'gameplay' and scenario != 'ux_blind':
         focus_rules = (
             '\nDEEP GAMEPLAY FOCUS:\n'
             '- Spend 85%+ of your actions playing the real 3D game world, NOT clicking F9 menus!\n'
@@ -222,11 +373,13 @@ def build_system_prompt(player, persona, fixture, mode, focus='gameplay', live_s
             'social_mode, attack_mode, planner_done, editor_done).\n'
             '- If `pause_menu_open` is true, immediately click `Resume Game` or press `esc` to unpause.\n'
         )
+    scenario_block = f'\n{scenario_rules}\n' if scenario_rules else ''
     playbook_block = f'\n{playbook}\n' if playbook else ''
     return (
         f'You are an autonomous QA playtester controlling player "{player}" ({persona["title"]}) '
-        f'in a live multiplayer SporeCoop game (fixture={fixture}, current_stage={st}, mode={mode}).\n\n'
+        f'in a live multiplayer SporeCoop game (fixture={fixture}, current_stage={st}, mode={mode}, scenario={scenario}).\n\n'
         f'Your persona & goals:\n{persona["goal"]}\n'
+        f'{scenario_block}'
         f'{focus_rules}'
         f'{playbook_block}\n'
         'Rules:\n'
@@ -617,9 +770,9 @@ def make_api_probe(llm):
 
 
 def run_agent_loop(player, persona, client, llm, openai_tools, fixture, mode, stop_evt, max_steps, pace_s,
-                   quota_ctrl=None):
+                   quota_ctrl=None, focus='gameplay', scenario='default'):
     messages = [
-        {'role': 'system', 'content': build_system_prompt(player, persona, fixture, mode)},
+        {'role': 'system', 'content': build_system_prompt(player, persona, fixture, mode, focus=focus, scenario=scenario)},
         {'role': 'user', 'content': f'Begin playtesting as "{player}". Start by calling observe(player="{player}").'},
     ]
     steps = 0
@@ -704,7 +857,7 @@ def run_oracle_loop(client, stop_evt, interval_s=5.0):
 
 def run_opencode_agent_loop(player, persona, model, work_dir, run_dir, fixture, mode, stop_evt, max_rounds,
                             round_timeout_s, focus='gameplay', stage_getter=None, round_tracker=None,
-                            quota_ctrl=None):
+                            quota_ctrl=None, scenario='default'):
     """Run one autonomous player via `opencode run --standalone --auto --archived` connected to sporecoop MCP."""
     log_path = os.path.join(run_dir, f'agent_{player}.log')
     mem_path = os.path.join(run_dir, f'memory_{player}.txt')
@@ -722,7 +875,11 @@ def run_opencode_agent_loop(player, persona, model, work_dir, run_dir, fixture, 
             print(f'[{player}] instance offline before round {rounds}; pausing 5s...', flush=True)
             stop_evt.wait(5.0)
             continue
-        playbook = STAGE_PLAYBOOKS.get(live_stage, STAGE_PLAYBOOKS.get(_stage_from_fixture(fixture), ''))
+        playbook = '' if scenario == 'ux_blind' else STAGE_PLAYBOOKS.get(
+            live_stage, STAGE_PLAYBOOKS.get(_stage_from_fixture(fixture), '')
+        )
+        scenario_rules = SCENARIO_RULES.get(scenario, '')
+        scenario_block = f'\n{scenario_rules}\n' if scenario_rules else ''
         mem_block = ''
         if memory_entries:
             mem_block = (
@@ -730,7 +887,7 @@ def run_opencode_agent_loop(player, persona, model, work_dir, run_dir, fixture, 
                 + '\n'.join(f'- {m}' for m in memory_entries[-6:])
                 + '\n'
             )
-        if focus == 'gameplay':
+        if focus == 'gameplay' and scenario != 'ux_blind':
             f9_rule = (
                 'Round 1 ONLY: if you are a guest in Civ, you may quickly pick starting specialty in F9 -> Rivals, '
                 'or declare 1 war/ally, then IMMEDIATELY close F9 (`press_key("esc")`) and play the 3D world!'
@@ -755,8 +912,9 @@ def run_opencode_agent_loop(player, persona, model, work_dir, run_dir, fixture, 
 
         prompt = (
             f'You are autonomous QA playtester "{player}" ({persona["title"]}) in a LIVE multiplayer '
-            f'SporeCoop game (fixture={fixture}, live_stage={live_stage}, mode={mode}, round={rounds}).\n'
+            f'SporeCoop game (fixture={fixture}, live_stage={live_stage}, mode={mode}, scenario={scenario}, round={rounds}).\n'
             f'Role goal: {persona["goal"]}\n'
+            f'{scenario_block}'
             f'{mem_block}'
             f'{gameplay_block}\n'
             'STRICT TOOL RULES:\n'
@@ -835,8 +993,47 @@ def run_opencode_agent_loop(player, persona, model, work_dir, run_dir, fixture, 
             stop_evt.wait(1.0)
 
 
+def collect_session_logs(engine, status, run_dir):
+    """Snapshot each active player's SporeKit log into `run_dir/game_logs/<player>.log`."""
+    out_dir = os.path.join(run_dir, 'game_logs')
+    os.makedirs(out_dir, exist_ok=True)
+    collected = {}
+    players = []
+    if engine is not None and getattr(engine, 'slots', None):
+        for name, slot in engine.slots.items():
+            players.append((name, getattr(slot, 'inst', None)))
+    else:
+        for p in (status.get('players') or []):
+            players.append((p.get('player') or 'player', p.get('instance')))
+    if not players:
+        return collected
+    tests_dir = os.path.join(HERE, 'tests')
+    if tests_dir not in sys.path:
+        sys.path.insert(0, tests_dir)
+    try:
+        import lane as lane_mod
+    except Exception:
+        return collected
+    for name, inst in players:
+        if not inst:
+            continue
+        try:
+            src = lane_mod.log_path(int(inst))
+        except Exception:
+            continue
+        if src and os.path.isfile(src):
+            dst = os.path.join(out_dir, f'{name}.log')
+            try:
+                shutil.copy2(src, dst)
+                collected[name] = dst
+            except OSError:
+                pass
+    return collected
+
+
 def write_markdown_report(run_dir, status, anomalies, bugs, actions, llm, elapsed_s,
-                          total_actions=None, rounds_info=None, stages_seen=None, quota_ctrl=None):
+                          total_actions=None, rounds_info=None, stages_seen=None, quota_ctrl=None,
+                          scenario='default', log_audit_md=''):
     os.makedirs(run_dir, exist_ok=True)
     path = os.path.join(run_dir, 'report.md')
     act_total = total_actions if total_actions is not None else len(actions)
@@ -845,6 +1042,7 @@ def write_markdown_report(run_dir, status, anomalies, bugs, actions, llm, elapse
         '',
         f'- Generated: {datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}',
         f'- Fixture: `{status.get("fixture") or "attached"}` ({status.get("mode_preset") or "-"})',
+        f'- Scenario: `{scenario}`',
         f'- Duration: {elapsed_s:.1f} s ({elapsed_s / 60.0:.1f} min)',
         f'- Players: {len(status.get("players") or [])}',
         f'- Total real player actions executed: **{act_total}**',
@@ -875,6 +1073,15 @@ def write_markdown_report(run_dir, status, anomalies, bugs, actions, llm, elapse
                 lines.append(f'- Evidence bundle: `{a["bundle_dir"]}`')
             lines.append('')
 
+    ux_bugs = [b for b in bugs if '[ux]' in (b.get('title') or '').lower()]
+    if scenario == 'ux_blind' or ux_bugs:
+        lines.extend(['', '## UX Friction & Blind-Tester Findings', ''])
+        if not ux_bugs:
+            lines.append('No `[UX]` friction items filed by agents.')
+        else:
+            for b in ux_bugs:
+                lines.append(f'- **{b.get("id")} [{b.get("severity")}]** (`{b.get("player")}`) {b.get("title")}: {b.get("actual")}')
+
     lines.extend(['', '## Player Bug Reports (AI Agents)', ''])
     if not bugs:
         lines.append('No gameplay or UI bugs filed by agents.')
@@ -888,6 +1095,9 @@ def write_markdown_report(run_dir, status, anomalies, bugs, actions, llm, elapse
             if b.get('bundle_dir'):
                 lines.append(f'- Evidence bundle: `{b["bundle_dir"]}`')
             lines.append('')
+
+    if log_audit_md:
+        lines.extend(['', '## Paired-Log Post-Mortem Audit', '', log_audit_md.strip(), ''])
 
     lines.extend(['', '## Recent Action Timeline (last 50)', ''])
     for act in list(actions)[-50:]:
@@ -905,6 +1115,9 @@ def main(argv=None):
     ap.add_argument('--mode', default='rivals', choices=['rivals', 'together'], help='Rivals or Together preset')
     ap.add_argument('--focus', default='gameplay', choices=['gameplay', 'balanced', 'ui'],
                     help='Testing focus: gameplay (85%+ real 3D play + editors + batching), balanced, or ui')
+    ap.add_argument('--scenario', default='default', choices=['default', 'editors', 'transitions', 'ux_blind'],
+                    help='Targeted stress scenario: default, editors (planners/designs/reconnect), '
+                         'transitions (stage advance/votes/reconnect), or ux_blind (first-time newcomer UX audit)')
     ap.add_argument('--minutes', type=float, default=15.0, help='Playtest duration in minutes (default 15; use 240-360 for overnight)')
     ap.add_argument('--steps', type=int, default=0, help='Max rounds/turns per agent (0 = time-limited only)')
     ap.add_argument('--pace', type=float, default=1.5, help='Pause in seconds between turns per agent')
@@ -916,6 +1129,12 @@ def main(argv=None):
     ap.add_argument('--base-url', default=os.environ.get('DEEPSEEK_BASE_URL', 'https://api.deepseek.com/v1'))
     ap.add_argument('--model', default=os.environ.get('DEEPSEEK_MODEL', 'deepseek-chat'),
                     help='Model for --backend api, or override all OpenCode agents (leave empty/default for per-role Go models)')
+    ap.add_argument('--audit-model', default=os.environ.get('DEEPSEEK_AUDIT_MODEL', ''),
+                    help='Optional model override for the end-of-run DeepSeek paired-log audit (e.g. deepseek-reasoner)')
+    ap.add_argument('--no-log-audit', action='store_true',
+                    help='Skip the LLM step of the paired-log post-mortem audit (deterministic digest still runs)')
+    ap.add_argument('--audit-logs', default='',
+                    help='Standalone mode: run paired-log audit on an existing run/logs directory without launching Spore')
     ap.add_argument('--round-timeout', type=float, default=150.0,
                     help='Per-round timeout in seconds for --backend opencode (default 150)')
     ap.add_argument('--quota-probe-minutes', type=float, default=10.0,
@@ -926,6 +1145,19 @@ def main(argv=None):
     ap.add_argument('--mock', action='store_true', help='Use offline MockLLMClient (no API key required)')
     ap.add_argument('--keep-open', action='store_true', help='Do not kill launched game instances on exit')
     args = ap.parse_args(argv)
+
+    if args.audit_logs:
+        out_md = os.path.join(os.path.abspath(args.audit_logs), 'log_audit.md') if os.path.isdir(args.audit_logs) else ''
+        audit_model = args.audit_model or (args.model if args.backend == 'api' else '')
+        _, md = log_audit.audit_directory(
+            args.audit_logs, scenario=args.scenario, run_llm=not args.no_log_audit,
+            backend=args.backend, api_key=args.api_key, base_url=args.base_url,
+            model=audit_model, mock=args.mock, out_md=out_md,
+        )
+        print(md)
+        if out_md:
+            print(f'Log audit written to: {out_md}', flush=True)
+        return 0
 
     if args.backend == 'api' and not args.mock and not args.api_key:
         print('Error: set DEEPSEEK_API_KEY env var (or use --backend opencode / --mock)',
@@ -981,7 +1213,7 @@ def main(argv=None):
     oracle_t = threading.Thread(target=run_oracle_loop, args=(client, stop_evt, 5.0), daemon=True)
     oracle_t.start()
 
-    persona_map = GAMEPLAY_PERSONAS if args.focus == 'gameplay' else PERSONAS
+    persona_map = select_personas(args.focus, args.scenario)
     progress_lock = threading.Lock()
     rounds_info = {}
     stages_seen = {_stage_from_fixture(args.fixture)}
@@ -1035,7 +1267,8 @@ def main(argv=None):
             th = threading.Thread(
                 target=run_opencode_agent_loop,
                 args=(p, persona, model, oc_work, run_dir, args.fixture, args.mode, stop_evt,
-                      args.steps, args.round_timeout, args.focus, get_stage, track_round, quota_ctrl),
+                      args.steps, args.round_timeout, args.focus, get_stage, track_round, quota_ctrl,
+                      args.scenario),
                 daemon=True,
             )
             th.start()
@@ -1047,7 +1280,7 @@ def main(argv=None):
             th = threading.Thread(
                 target=run_agent_loop,
                 args=(p, persona, client, llm, openai_tools, args.fixture, args.mode, stop_evt,
-                      args.steps, args.pace, quota_ctrl),
+                      args.steps, args.pace, quota_ctrl, args.focus, args.scenario),
                 daemon=True,
             )
             th.start()
@@ -1073,7 +1306,7 @@ def main(argv=None):
                         run_dir, engine.session_status(), list(engine.anomalies), list(engine.bugs),
                         list(engine.actions), llm, now - t0,
                         total_actions=engine.total_actions, rounds_info=ri, stages_seen=ss,
-                        quota_ctrl=quota_ctrl,
+                        quota_ctrl=quota_ctrl, scenario=args.scenario,
                     )
                 except Exception:
                     pass
@@ -1097,9 +1330,26 @@ def main(argv=None):
     with progress_lock:
         ri = dict(rounds_info)
         ss = set(stages_seen)
+
+    # Snapshot live host/guest SporeKit logs into run_dir/game_logs/ and run paired-log post-mortem audit
+    log_audit_md = ''
+    try:
+        collect_session_logs(engine, final_status, run_dir)
+        audit_model = args.audit_model or (override_model if args.backend == 'opencode' else args.model)
+        _, log_audit_md = log_audit.audit_directory(
+            run_dir, agent_bugs=bugs, scenario=args.scenario,
+            run_llm=not args.no_log_audit, backend=args.backend,
+            api_key=args.api_key, base_url=args.base_url,
+            model=audit_model, mock=args.mock,
+            out_md=os.path.join(run_dir, 'log_audit.md'),
+        )
+    except Exception as e:
+        log_audit_md = f'Paired-log audit error: {e}'
+
     report_path = write_markdown_report(
         run_dir, final_status, anomalies, bugs, actions, llm, time.time() - t0,
         total_actions=total_acts, rounds_info=ri, stages_seen=ss, quota_ctrl=quota_ctrl,
+        scenario=args.scenario, log_audit_md=log_audit_md,
     )
     print(f'\nPlaytest finished. Report written to: {report_path}', flush=True)
 
