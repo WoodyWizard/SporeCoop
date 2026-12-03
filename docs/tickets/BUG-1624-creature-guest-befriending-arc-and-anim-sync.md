@@ -8,7 +8,7 @@ reported: 2026-12-03
 source: Discord #bug-reports (hyhy7853, Creature stage befriending bug coop, v0.8.3 screenshot)
 role: guest
 versions: 0.8.3
-fixed_in: unreleased
+fixed_in: 0.8.3.1
 branch: main
 commits: 1701a0e7
 tests: npc_tests, creature_social_prompts, creature_social_meter, guest_befriend_creature

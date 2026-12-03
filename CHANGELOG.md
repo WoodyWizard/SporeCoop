@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.8.3.1] - 2026-12-03
+
+Creature stage guest befriending hotfix resolving the double-filling social progress arc and interrupted/desynced prompt animations.
+
+### Fixed
+- **Creature Stage Guest Befriending Progress Arc & Prompt Animation Sync** (`social.guest_sync_polish`): halved the per-bar segment delta (`delta * 0.5f`) passed to `SocialMeter_AddSegment` (`0x00E33A70`) in `mods/coop/social.cpp` so both converging arc halves accurately reach 100% together instead of filling the entire arc at 50%; suppressed host `MSG_NPC_ANIM` events and snapshots in `mods/coop/npc.cpp` for the guest's currently engaged social target so host BT idle/wander animations and duplicate `BUG-0464` relays do not overwrite or restart `K_PROMPT` animations; played `K_PROMPT` via `cCreatureBase::PlayAbility` (with `CreaturePlayAnim` fallback) for full social VFX/sound cues, named the requested move (`Sing` / `Charm` / `Dance` / `Pose`) in the `"Answer it:"` toast, tightened prompt pacing (`1.4 s` greet / `0.9 s` between rounds), and avoided calling `game::stop()` on stationary engaged NPCs. (BUG-1624)
+
 ## [0.8.3] - 2026-12-02
 
 Native Windows FPS & hitch fix for Creature/All stages, Civilization City Planner guest crash fix, Together-mode war/relations guard, and F9 UI polish.
