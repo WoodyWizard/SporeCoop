@@ -1026,7 +1026,7 @@ def collect_session_logs(engine, status, run_dir):
         if not inst:
             continue
         try:
-            src = lane_mod.log_path(int(inst))
+            src = lane_mod.game_log(int(inst))
         except Exception:
             continue
         if src and os.path.isfile(src):

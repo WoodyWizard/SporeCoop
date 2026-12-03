@@ -268,21 +268,26 @@ def analyze_single_log(label, path):
         blocks = [s[2] for s in samples if s[2] >= 0]
         min_block = min(blocks) if blocks else -1
         drop_mb = start_free - end_free
+        # Skip sample[0] (pre-planet boot baseline ~4000 MB) when checking steady-state leaks.
+        steady_base = samples[1][0] if len(samples) >= 4 else start_free
+        steady_drop_mb = steady_base - end_free
         info['mem_summary'] = {
             'start_free_mb': start_free,
+            'steady_base_mb': steady_base,
             'end_free_mb': end_free,
             'min_free_mb': min_free,
             'min_block_mb': min_block,
             'drop_mb': drop_mb,
+            'steady_drop_mb': steady_drop_mb,
             'samples': len(samples),
         }
         if min_free < 400 or (0 <= min_block < 150):
             info['flags'].append(
                 f'CRITICAL 32-bit address space pressure: min_free={min_free} MB, min_block={min_block} MB'
             )
-        elif len(samples) >= 3 and drop_mb >= 300:
+        elif len(samples) >= 4 and steady_drop_mb >= 300:
             info['flags'].append(
-                f'Possible memory leak: address space free dropped {drop_mb} MB ({start_free} -> {end_free} MB)'
+                f'Possible memory leak: steady-state address space free dropped {steady_drop_mb} MB ({steady_base} -> {end_free} MB)'
             )
     else:
         info['mem_summary'] = None
