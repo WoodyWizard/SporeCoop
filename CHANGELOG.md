@@ -12,6 +12,10 @@
   the end of Tribe (the name field and dice come back) (from upstream SporeCoop, BUG-9382).
 - Tribe: with 3 or 4 players the NPC villages could use up the planet's list of species and the host's game read
   past it (faults, a crash); the next villages now take the list's last species (from upstream SporeCoop, BUG-9382).
+- Performance (Windows): far fewer memory checks a frame (a quarter or less), which made some Windows PCs stutter
+  (from upstream SporeCoop 0.8.3, BUG-9383).
+- Civ: a guest no longer crashes in the City Planner when a design has no preview model (from upstream SporeCoop
+  0.8.3, BUG-9383).
 
 ## [0.7.14.1-lineages73-dev] - 2026-12-01
 

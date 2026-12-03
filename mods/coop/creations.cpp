@@ -3314,6 +3314,32 @@ Key local_species(const Key& k)
     return it == g_remap.end() ? k : Key{it->second, k.type, k.group};
 }
 
+// upstream BUG-1622 (gamefixes game.item_viewer_null_model): on a guest, the instance its game has a host design or a host
+// species under (our 0x7D...... keys, BUG-0647 / BUG-0670 / local_species); else the instance as it is. (Upstream's
+// third step, its species-line packages, is not in Lineages.)
+uint32_t local_preview_instance(uint32_t inst, uint32_t group)
+{
+    if (!inst)
+        return 0;
+    if (g_host_designs_fix && C.sess && C.sess->role() == net::Role::Client && C.sess->connected()) {
+        for (const auto& mi : kModelInfo) {
+            if (mi.group != group)
+                continue;
+            auto it = g_designs.find({(uint8_t)mi.kind, inst});
+            if (it != g_designs.end() && it->second.ours)
+                return it->second.ours;
+        }
+        for (const auto& mi : kModelInfo) {
+            if (mi.group == group && (mi.kind == kMkCreature || mi.kind == kMkCell)) {
+                Key lk = local_species({inst, mi.type, group});
+                if (lk.instance && lk.instance != inst)
+                    return lk.instance;
+            }
+        }
+    }
+    return inst;
+}
+
 Key host_species(const Key& k)
 {
     auto it = is_crt(k) || is_cll(k) ? g_unmap.find(k.instance) : g_unmap.end();

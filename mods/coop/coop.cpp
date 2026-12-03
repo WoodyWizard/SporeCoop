@@ -5741,8 +5741,17 @@ static void end_frame()
 }
 } // namespace fprof
 
+// upstream BUG-0791 (0.8.3, reopened on native Windows player logs 2026-12-03): skg::readable() calls VirtualQuery on every
+// check (~93 us a call on native Windows: ~16 ms a frame in Creature and 215-430 ms hitches from the 1 Hz parts census).
+// The committed regions it found are cached for the duration of on_frame; the cache is dropped on DestroyInstance, the
+// galaxy menu's SimReset and a mode change (gamefixes.cpp, below). `coop.fix core.readable_cache off`: a query every check.
+static bool g_readable_cache_fix = true;
+COOP_FIX("core.readable_cache", "BUG-0791", g_readable_cache_fix,
+         "core: cache committed memory regions for skg::readable within on_frame (native Windows VirtualQuery overhead)");
+
 void on_frame(void*, int, void*)
 {
+    skg::ReadRegionScope read_scope(g_readable_cache_fix); // upstream BUG-0791: this frame's committed region cache
     fprof::begin(); // (the frame profiler: what of this frame took long, prof lines in the log)
     modes::CellScope cell_scope; // BUG-0271: no game code runs in here, the pool check holds for it
     fprof::mark("modes::CellScope cell_scope");
@@ -5963,8 +5972,10 @@ void on_frame(void*, int, void*)
     // stages (a hook removed at a stage change faulted the UI skinner's render thread, BUG-0451 review)
     game::set_world_relay(g_mode == modes::kCell || g_mode == modes::kCreature || g_mode == modes::kTribe
                           || g_mode == modes::kCiv || g_mode == modes::kSpace);
-    if (g_mode != prev_mode)
+    if (g_mode != prev_mode) {
         on_mode_change(prev_mode, g_mode);
+        skg::invalidate_readable_cache(); // upstream BUG-0791: the stage's teardown or load may release memory regions
+    }
     g_adapter = modes::for_mode(g_mode);
     fprof::mark("g_adapter = modes::for_mode(g_mode)");
     g_world = modes::current_place(g_adapter);
@@ -12577,11 +12588,13 @@ extern "C" SK_EXPORT const SkModInfo* sporekit_mod_main(const SkHost* host, SkMo
     H->command_add(M, "coop.perf", "coop.perf readable [extra <n>] - tests (BUG-0791): readable() calls per frame since the last ask, their cost (us per call); extra: n more VirtualQuery per call",
                    [](void*, int argc, const char* const* argv, SkOut* out) {
                        static LONG s_calls;
+                       static LONG s_hits;
                        static uint64_t s_frame;
                        static double s_t;
                        if (argc > 3 && !strcmp(argv[2], "extra"))
                            skg::readable_extra = atoi(argv[3]);
                        LONG c = skg::readable_calls;
+                       LONG h = skg::readable_cache_hits;
                        uint64_t f = H->frame_index();
                        double t = H->time_seconds();
                        double frames = (double)(f - s_frame), secs = t - s_t;
@@ -12595,10 +12608,11 @@ extern "C" SK_EXPORT const SkModInfo* sporekit_mod_main(const SkHost* host, SkMo
                            ok += skg::readable(&s_heap[i & 15], 4);
                        QueryPerformanceCounter(&q1);
                        double us = (double)(q1.QuadPart - q0.QuadPart) * 1e6 / (double)qf.QuadPart / 2000.0;
-                       SAY("readable calls=%ld since=%ld frames=%.0f secs=%.1f per_frame=%.1f fps=%.1f us_per_call=%.3f extra=%d ok=%d\n",
+                       SAY("readable calls=%ld since=%ld frames=%.0f secs=%.1f per_frame=%.1f fps=%.1f us_per_call=%.3f extra=%d ok=%d hits=%ld since_hits=%ld\n",
                            (long)c, (long)(c - s_calls), frames, secs, frames > 0 ? (c - s_calls) / frames : 0.0,
-                           secs > 0 ? frames / secs : 0.0, us, skg::readable_extra, ok);
+                           secs > 0 ? frames / secs : 0.0, us, skg::readable_extra, ok, (long)h, (long)(h - s_hits));
                        s_calls = skg::readable_calls; // (the 2000 calls of the benchmark not counted for the next ask)
+                       s_hits = skg::readable_cache_hits;
                        s_frame = f;
                        s_t = t;
                        return 0;

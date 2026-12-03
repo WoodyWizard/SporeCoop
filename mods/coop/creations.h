@@ -178,6 +178,8 @@ std::string world_missing_parts();
 // upstream BUG-1616 (gamefixes content.rigblock_part_guard): the best part of this game for a missing part (id, group)
 // met while a model is baked, as the received creations' substitution picks it; 0: none
 uint32_t runtime_part_substitute(uint32_t id, uint32_t group);
+// upstream BUG-1622: a guest's own instance of a host design or species for a preview model (else inst)
+uint32_t local_preview_instance(uint32_t inst, uint32_t group);
 std::vector<uint32_t> model_parts(const std::vector<uint8_t>& bem); // part ids a creature model names
 
 // My Creations of this kind, newest first

@@ -1087,6 +1087,7 @@ static void SK_CDECL sim_reset_guard()
 {
     if (g_in_sim_reset || !game::on_main()) { // (a nested or another thread's call: as it is)
         g_sim_reset_orig();
+        skg::invalidate_readable_cache(); // BUG-0791: world teardown may free memory regions
         return;
     }
     g_in_sim_reset = true;
@@ -1094,6 +1095,7 @@ static void SK_CDECL sim_reset_guard()
     LONG rc0 = skg::readable_calls;
     double t0 = qpc_now();
     g_sim_reset_orig();
+    skg::invalidate_readable_cache(); // BUG-0791: world teardown may free memory regions
     g_reset_cur.secs = qpc_now() - t0;
     g_reset_cur.readable = skg::readable_calls - rc0;
     g_in_sim_reset = false;
@@ -1148,6 +1150,7 @@ static void __fastcall destroy_guard(void* nm, void*, void* obj)
     if (w0)
         g_reset_cur.walk_secs += qpc_now() - w0;
     g_destroy_orig(nm, obj);
+    skg::invalidate_readable_cache(); // BUG-0791: object destruction may free memory regions
     // after the destroy: a reference released before it may be the creature's last one (the game's destroy then ran on
     // a freed block: a fault at 0xC0439F, lab 20261112-134349); afterwards it frees the block as the game's own
     // replacement of the last attacker does
@@ -3060,6 +3063,100 @@ static int c_spacenullguard(void*, int argc, const char* const* argv, SkOut* out
     return 0;
 }
 
+// BUG-1622 (Discord report by M0ng0r / Zadla): Palettes::AdvancedItemViewer preview model creator
+// (SporeCoop::ItemViewer_CreateModel, 0x005F5A40, thiscall void*(void* self, uint32_t inst, uint32_t group) ret 8)
+// calls IModelWorld::vt[3](inst, group, 0x26 or 0x22) and immediately executes `or dword ptr [esi+4], 0x2000`
+// at 0x005F5A6D / 0x005F5AB7 without checking esi != nullptr. When a guest opens the Civilization City Planner
+// (CommunityEditor) and a tile carries a raw host design key (BUG-1157, stored locally under 0x7D......) or a
+// missing/unbaked creation key, CreateModel returns nullptr and crashes writing 0x00000004.
+// The caller (0x005F5E5D -> 0x005F5E62) already handles a nullptr return via intrusive_ptr assign.
+static bool g_item_viewer_null_fix = true;
+COOP_FIX("game.item_viewer_null_model", "BUG-1622", g_item_viewer_null_fix,
+         "game: remap host/line keys and guard null IModelWorld::CreateModel in AdvancedItemViewer (0x005F5A40)");
+using ItemViewerModelFn = void*(__thiscall*)(void*, uint32_t, uint32_t);
+static ItemViewerModelFn g_item_viewer_orig = nullptr;
+static uintptr_t g_item_viewer_addr = 0;
+static uintptr_t g_iv_mgr_fn = 0, g_iv_world_a_fn = 0, g_iv_add_a_fn = 0, g_iv_flag_a_fn = 0, g_iv_world_b_fn = 0;
+static std::atomic<unsigned> g_item_viewer_remapped{0}, g_item_viewer_guarded{0};
+
+static void* __fastcall item_viewer_model_guard(void* self, void*, uint32_t inst, uint32_t group)
+{
+    if (!g_item_viewer_null_fix || !self || !readable(self, 0x30))
+        return g_item_viewer_orig(self, inst, group);
+    uint32_t use_inst = creations::local_preview_instance(inst, group);
+    if (use_inst && use_inst != inst)
+        ++g_item_viewer_remapped;
+    else
+        use_inst = inst;
+
+    void* sub_a = *(void**)((uint8_t*)self + 4);
+    if (sub_a) {
+        void* mgr = g_iv_mgr_fn ? skg::cdecl_call<void*>(g_iv_mgr_fn) : nullptr;
+        void* world = (mgr && g_iv_world_a_fn && readable(mgr, 4)) ? skg::thiscall<void*>(g_iv_world_a_fn, mgr) : nullptr;
+        void* model = (world && readable(world, 4)) ? skg::vcall<void*>(world, 3, use_inst, group, 0x26u) : nullptr;
+        if (!model && use_inst != inst && world && readable(world, 4))
+            model = skg::vcall<void*>(world, 3, inst, group, 0x26u);
+        if (!model || !readable(model, 8)) {
+            unsigned n = ++g_item_viewer_guarded;
+            if (n <= 8 || (n & 0x3Fu) == 0)
+                H->log(M, SK_WARN,
+                       "game fixes: guarded null CreateModel in ItemViewer (inst=%08X use=%08X group=%08X branch=A mode=%08X, BUG-1622, #%u)",
+                       inst, use_inst, group, game::mode_id(), n);
+            return nullptr;
+        }
+        *(uint32_t*)((uint8_t*)model + 4) |= 0x2000u;
+        skg::thiscall<void>(g_iv_add_a_fn, sub_a, model);
+        skg::thiscall<void>(g_iv_flag_a_fn, sub_a, (uint32_t)*(uint8_t*)self);
+        return model;
+    }
+
+    void* sub_b = *(void**)((uint8_t*)self + 0x2C);
+    if (!sub_b)
+        return nullptr;
+    void* world = (g_iv_world_b_fn && readable(sub_b, 4)) ? skg::thiscall<void*>(g_iv_world_b_fn, sub_b) : nullptr;
+    void* probe = (world && readable(world, 4)) ? skg::vcall<void*>(world, 3, use_inst, group, 0x22u) : nullptr;
+    uint32_t chosen = use_inst;
+    if (!probe && use_inst != inst && world && readable(world, 4)) {
+        probe = skg::vcall<void*>(world, 3, inst, group, 0x22u);
+        chosen = inst;
+    }
+    if (!probe || !readable(probe, 8)) {
+        unsigned n = ++g_item_viewer_guarded;
+        if (n <= 8 || (n & 0x3Fu) == 0)
+            H->log(M, SK_WARN,
+                   "game fixes: guarded null CreateModel in ItemViewer (inst=%08X use=%08X group=%08X branch=B mode=%08X, BUG-1622, #%u)",
+                   inst, use_inst, group, game::mode_id(), n);
+        return nullptr;
+    }
+    // Release the probe model using the exact IModelWorld destructor call at 0x005F5B09..0x005F5B20
+    uint32_t fl = (*(uint32_t*)((uint8_t*)probe + 4) >> 31) & 1u;
+    void* mw = *(void**)probe;
+    if (mw && readable(mw, 4))
+        skg::vcall<void>(mw, 0x170 / 4, probe, fl);
+    return g_item_viewer_orig(self, chosen, group);
+}
+
+static int c_itemviewerguard(void*, int argc, const char* const* argv, SkOut* out)
+{
+    if (argc > 1 && !strcmp(argv[1], "probe")) {
+        if (!g_item_viewer_addr) {
+            H->out_printf(out, "itemviewerguard: SporeCoop::ItemViewer_CreateModel missing\n");
+            return 1;
+        }
+        alignas(16) uint8_t fake_viewer[0x34] = {};
+        *(uintptr_t*)(fake_viewer + 4) = 0x12345678u; // non-null sub_a; never touched when CreateModel returns null
+        void* r = skg::thiscall<void*>(g_item_viewer_addr, (void*)fake_viewer, 0xDEADBEEFu, 0x40636200u);
+        H->out_printf(out, "itemviewerguard probe: ret=%p hooked=%d fix=%d remapped=%u guarded=%u\n", r,
+                      (int)(g_item_viewer_orig != nullptr), (int)g_item_viewer_null_fix,
+                      g_item_viewer_remapped.load(), g_item_viewer_guarded.load());
+        return 0;
+    }
+    H->out_printf(out, "itemviewerguard: hooked=%d fix=%d remapped=%u guarded=%u\n",
+                  (int)(g_item_viewer_orig != nullptr), (int)g_item_viewer_null_fix,
+                  g_item_viewer_remapped.load(), g_item_viewer_guarded.load());
+    return 0;
+}
+
 void frame()
 {
     fxcut_frame();
@@ -3462,6 +3559,26 @@ void init(const SkHost* host, SkMod* mod)
     H->command_add(M, "coop.spacenullguard",
                    "coop.spacenullguard [probe] - Space MissionCtrl / EmpireGrowth null guards (BUG-1619)",
                    c_spacenullguard, nullptr, SK_CMD_MAIN_THREAD);
+    uintptr_t ivm = H->sym("SporeCoop::ItemViewer_CreateModel");
+    g_item_viewer_addr = ivm;
+    bool ivm_sig = ivm && readable((const void*)ivm, 0x80) &&
+                   memcmp((const void*)(ivm + 0x2D), "\x81\x4E\x04\x00\x20\x00\x00", 7) == 0 &&
+                   memcmp((const void*)(ivm + 0x77), "\x81\x4E\x04\x00\x20\x00\x00", 7) == 0;
+    if (ivm_sig) {
+        g_iv_mgr_fn = follow_rel32_call(ivm + 0x0A);
+        g_iv_world_a_fn = follow_rel32_call(ivm + 0x11);
+        g_iv_add_a_fn = follow_rel32_call(ivm + 0x38);
+        g_iv_flag_a_fn = follow_rel32_call(ivm + 0x44);
+        g_iv_world_b_fn = follow_rel32_call(ivm + 0x5B);
+    }
+    bool ivm_ok = ivm_sig && g_iv_mgr_fn && g_iv_world_a_fn && g_iv_add_a_fn && g_iv_flag_a_fn && g_iv_world_b_fn &&
+                  H->hook_create(M, (void*)ivm, (void*)&item_viewer_model_guard, (void**)&g_item_viewer_orig) == 0;
+    if (!ivm_ok)
+        g_item_viewer_orig = nullptr;
+    H->log(M, SK_INFO, "game fixes: AdvancedItemViewer null CreateModel guard %s (BUG-1622)", ivm_ok ? "on" : "off");
+    H->command_add(M, "coop.itemviewerguard",
+                   "coop.itemviewerguard [probe] - Palettes::AdvancedItemViewer null CreateModel guard (BUG-1622)",
+                   c_itemviewerguard, nullptr, SK_CMD_MAIN_THREAD);
 }
 
 void shutdown()
@@ -3513,7 +3630,9 @@ std::string status()
            ", missing rigblock parts guarded " + std::to_string(g_rigblock_part_guarded.load()) +
            ", degenerate planet masks guarded " + std::to_string(g_planet_mask_guarded.load()) +
            ", space null mission/expand guarded " + std::to_string(g_mission_home_guarded.load()) + "/" +
-           std::to_string(g_empire_expand_guarded.load()) + ", " +
+           std::to_string(g_empire_expand_guarded.load()) + ", item viewer null models guarded " +
+           std::to_string(g_item_viewer_guarded.load()) + " (remapped " +
+           std::to_string(g_item_viewer_remapped.load()) + "), " +
            reset_status() + "\n";
 }
 

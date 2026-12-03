@@ -16,6 +16,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "readable_cache.hpp"
+
 #define SK_THISCALL __attribute__((thiscall))
 #define SK_STDCALL __attribute__((stdcall))
 #define SK_CDECL __attribute__((cdecl))
@@ -75,29 +77,79 @@ struct ResourceKey {
     uint32_t instance, type, group;
 };
 
-// BUG-0791 (measurement): readable() calls of this module (one VirtualQuery each, a syscall), and for a cost check
-// readable_extra more VirtualQuery per call (tests compare the frame time with 1 and with 1 + extra queries).
+// BUG-0791 (measurement & scoped cache): readable_calls counts actual VirtualQuery syscalls of this module;
+// readable_cache_hits counts checks answered from an active thread-local ReadRegionScope without a syscall;
+// readable_extra adds N extra VirtualQuery calls per real query for slow-Windows cost simulation.
 inline volatile LONG readable_calls = 0;
+inline volatile LONG readable_cache_hits = 0;
 inline int readable_extra = 0;
+
+inline ReadRegionCache*& active_readable_cache()
+{
+    static thread_local ReadRegionCache* ptr = nullptr;
+    return ptr;
+}
+
+// Clear the current thread's active region cache (must be called whenever memory may be freed or reprotected).
+inline void invalidate_readable_cache()
+{
+    if (ReadRegionCache* c = active_readable_cache())
+        c->clear();
+}
+
+// RAII scope enabling a stack-allocated 64-region MEM_COMMIT cache for skg::readable() on the current thread.
+// Nested scopes reuse the outer cache; unscoped calls always invoke VirtualQuery directly.
+struct ReadRegionScope {
+    ReadRegionCache local_cache;
+    ReadRegionCache* prev = nullptr;
+    bool owned = false;
+
+    explicit ReadRegionScope(bool enabled = true)
+    {
+        if (!enabled)
+            return;
+        prev = active_readable_cache();
+        if (!prev) {
+            active_readable_cache() = &local_cache;
+            owned = true;
+        }
+    }
+    ~ReadRegionScope()
+    {
+        if (owned)
+            active_readable_cache() = prev;
+    }
+    ReadRegionScope(const ReadRegionScope&) = delete;
+    ReadRegionScope& operator=(const ReadRegionScope&) = delete;
+};
 
 // Basic memory sanity check before dereferencing game pointers from tools.
 inline bool readable(const void* p, size_t n)
 {
-    MEMORY_BASIC_INFORMATION mbi;
-    InterlockedIncrement(&readable_calls);
-    for (int i = 0; i < readable_extra; i++)
-        VirtualQuery(p, &mbi, sizeof mbi);
-    const uint8_t* a = static_cast<const uint8_t*>(p);
-    const uint8_t* end = a + n;
-    while (a < end) {
-        if (!VirtualQuery(a, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT)
-            return false;
-        DWORD pr = mbi.Protect & 0xFF;
-        if (pr == PAGE_NOACCESS || pr == PAGE_EXECUTE || (mbi.Protect & PAGE_GUARD))
-            return false;
-        a = static_cast<const uint8_t*>(mbi.BaseAddress) + mbi.RegionSize;
-    }
-    return true;
+    if (n == 0)
+        return true;
+    ReadRegionCache* cache = active_readable_cache();
+    bool from_cache = false;
+    bool ok = check_readable_span(
+        reinterpret_cast<uintptr_t>(p), n, cache,
+        [&](uintptr_t a, uintptr_t& out_base, uintptr_t& out_end) -> bool {
+            MEMORY_BASIC_INFORMATION mbi;
+            InterlockedIncrement(&readable_calls);
+            for (int i = 0; i < readable_extra; i++)
+                VirtualQuery(reinterpret_cast<const void*>(a), &mbi, sizeof mbi);
+            if (!VirtualQuery(reinterpret_cast<const void*>(a), &mbi, sizeof mbi) || mbi.State != MEM_COMMIT)
+                return false;
+            DWORD pr = mbi.Protect & 0xFF;
+            if (pr == PAGE_NOACCESS || pr == PAGE_EXECUTE || (mbi.Protect & PAGE_GUARD))
+                return false;
+            out_base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+            out_end = out_base + mbi.RegionSize;
+            return true;
+        },
+        &from_cache);
+    if (from_cache)
+        InterlockedIncrement(&readable_cache_hits);
+    return ok;
 }
 
 } // namespace skg

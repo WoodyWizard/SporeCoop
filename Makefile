@@ -195,6 +195,9 @@ unit-cpp: sanitizer-probe
 	python3 tools/tests/jpeg_check.py $(B)/host/jpeg
 	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/fixes_tests tests/fixes_tests.cpp mods/coop/fixes.cpp
 	$(B)/host/fixes_tests $(wildcard mods/coop/*.cpp mods/coop/*.h mods/coop/net/*.cpp mods/coop/net/*.h updater/*.cpp updater/*.h)
+	@# BUG-0791: scoped committed region cache for skg::readable() (native Windows VirtualQuery overhead)
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Isdk/include -o $(B)/host/readable_cache_tests tests/readable_cache_tests.cpp
+	$(B)/host/readable_cache_tests
 
 unit-lint:
 	python3 tools/re_lint.py
