@@ -10,7 +10,7 @@ role: local
 versions: 0.7.14.1-lineages73-dev and before
 fixed_in: unreleased
 branch: feat/lineages-alpha
-commits:
+commits: 95e4109f
 tests: tests/readable_cache_tests.cpp (upstream, built with llvm-mingw and run on TITAN: ALL OK); tools/qa_win (manual, 2026-12-03, Creature, host and guest): coop.perf readable with core.readable_cache on / off
 signature:
 docs:
