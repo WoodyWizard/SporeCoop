@@ -82,17 +82,26 @@ def discover_logs(target_dir):
         ('crashes', 'crash-*.txt'),
         ('', 'crash-*.txt'),
         ('', 'report-*.txt'),
+        ('*', os.path.join('logs', 'sporekit*.log')),
+        ('*', 'report-*.txt'),
+        ('*', 'crash-*.txt'),
     ]
+    if os.path.basename(target_dir) == 'game_logs':
+        search_patterns.insert(0, ('', '*.log'))
     for sub, pat in search_patterns:
-        base = os.path.join(target_dir, sub) if sub else target_dir
-        if not os.path.isdir(base):
-            continue
-        for p in sorted(glob.glob(os.path.join(base, pat))):
+        if sub == '*':
+            matches = sorted(glob.glob(os.path.join(target_dir, '*', pat)))
+        else:
+            base = os.path.join(target_dir, sub) if sub else target_dir
+            if not os.path.isdir(base):
+                continue
+            matches = sorted(glob.glob(os.path.join(base, pat)))
+        for p in matches:
             if not os.path.isfile(p) or os.path.getsize(p) == 0:
                 continue
             rel = os.path.relpath(p, target_dir)
             label = os.path.splitext(os.path.basename(p))[0]
-            if sub == 'game_logs':
+            if sub == 'game_logs' or (sub == '' and os.path.basename(target_dir) == 'game_logs'):
                 key = label
             elif sub == 'crashes':
                 key = f'crash:{label}'

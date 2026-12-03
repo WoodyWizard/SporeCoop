@@ -999,12 +999,20 @@ def collect_session_logs(engine, status, run_dir):
     os.makedirs(out_dir, exist_ok=True)
     collected = {}
     players = []
-    if engine is not None and getattr(engine, 'slots', None):
-        for name, slot in engine.slots.items():
+    engine_players = (getattr(engine, 'players', None) or getattr(engine, 'slots', None)) if engine is not None else None
+    if isinstance(engine_players, dict) and engine_players:
+        for name, slot in engine_players.items():
             players.append((name, getattr(slot, 'inst', None)))
     else:
-        for p in (status.get('players') or []):
-            players.append((p.get('player') or 'player', p.get('instance')))
+        st_players = (status or {}).get('players')
+        if isinstance(st_players, dict):
+            for name, p in st_players.items():
+                if isinstance(p, dict):
+                    players.append((name, p.get('inst') or p.get('instance')))
+        elif isinstance(st_players, list):
+            for p in st_players:
+                if isinstance(p, dict):
+                    players.append((p.get('player') or 'player', p.get('inst') or p.get('instance')))
     if not players:
         return collected
     tests_dir = os.path.join(HERE, 'tests')
