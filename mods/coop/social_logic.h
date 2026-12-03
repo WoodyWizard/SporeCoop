@@ -214,4 +214,37 @@ inline bool should_strip_pack_on_save(bool fix, bool is_host, bool creature_stag
     return fix && is_host && creature_stage && has_guest_members;
 }
 
+// ---------------- BUG-1624: guest social arc scaling, proxy anim isolation, and prompt clarity ----------------
+// SocialMeter_AddSegment (0xE33A70) multiplies its frac argument by the FULL arc span ([+0x40] - [+0x3C]),
+// not half; each of the two converging bars (bar 0 left, bar 1 right) therefore takes half of the progress delta.
+inline float meter_bar_delta(bool fix, float drawn_frac, float target_frac)
+{
+    float clamped = std::clamp(target_frac, 0.0f, 1.0f);
+    float delta = clamped - std::clamp(drawn_frac, 0.0f, 1.0f);
+    if (delta <= 0.005f)
+        return 0.0f;
+    return fix ? (delta * 0.5f) : delta;
+}
+
+// Suppress host MSG_NPC_ANIM events/snapshots on the guest's currently engaged social proxy so host BT idle/wander
+// animations and duplicate BUG-0464 relays do not overwrite or double-trigger the K_PROMPT animation.
+inline bool should_suppress_proxy_anim(bool fix, bool guest, int engaged_id, uint16_t proxy_id, double now,
+                                       double engaged_at, double prompt_at, double engage_ttl = 60.0)
+{
+    if (!fix || !guest || engaged_id < 0 || proxy_id != (uint16_t)engaged_id)
+        return false;
+    return (now - engaged_at <= engage_ttl) || (now - prompt_at <= 15.0);
+}
+
+inline const char* social_kind_name(uint32_t key)
+{
+    switch (key) {
+    case 1: return "Sing";
+    case 2: return "Charm";
+    case 3: return "Dance";
+    case 4: return "Pose";
+    default: return "";
+    }
+}
+
 } // namespace social_logic

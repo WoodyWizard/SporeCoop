@@ -43,6 +43,8 @@ std::string status();
 // guest (BUG-0021): true when a hit of the own avatar on an NPC proxy must not be sent because the avatar is in the
 // social stance (it plays a social game: a hit then killed the Kook it was impressing)
 bool drop_social_hit(uint16_t proxy_id);
+// guest (BUG-1624): true when MSG_NPC_ANIM should not overwrite the prompt animation on the engaged social proxy
+bool suppress_proxy_anim(uint16_t proxy_id, double now);
 std::string species_dump(); // coop.social species (tests)
 std::string solo_dump();    // coop.social solo (tests, BUG-1527): the guest's own species events kept while the host is away
 extern unsigned g_stage_msg_win; // 0x60B4123 (a social win) seen by the creature-stage handler (tests)

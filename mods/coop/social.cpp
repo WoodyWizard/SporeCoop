@@ -55,6 +55,15 @@ COOP_FIX("social.guest_recruit", "BUG-1256", g_guest_recruit_fix,
 static bool g_guest_befriend_fix = true;
 COOP_FIX("social.guest_befriend", "BUG-1561", g_guest_befriend_fix,
          "creature: guest befriending holds the engaged NPC in range, keeps host species allied for own-species guests, allows re-engage, and uses guest ability points + pack bonus");
+// BUG-1624: Guest Creature-stage befriending reliability & visual sync (Discord report hyhy7853 on v0.8.3):
+// 1. SocialMeter_AddSegment multiplies frac by the FULL arc span, so each side (bar 0 and bar 1) takes delta * 0.5f.
+// 2. Suppress host MSG_NPC_ANIM relays on the guest's engaged social proxy so host BT idles / duplicate BUG-0464
+//    relays do not overwrite or double-trigger the K_PROMPT animation.
+// 3. Play prompt via PlayAbility (for full VFX/sound) with CreaturePlayAnim fallback, name the prompt ability in the
+//    toast, tighten greet/next prompt pauses (1.0 s / 0.9 s), and only call game::stop() when the NPC actually moves.
+static bool g_social_sync_fix = true;
+COOP_FIX("social.guest_sync_polish", "BUG-1624", g_social_sync_fix,
+         "creature: halve guest social arc per-bar delta, isolate engaged proxy from host BT anims, play prompt ability VFX/sound, and tighten prompt pacing");
 static uint32_t g_reengages = 0, g_npc_holds = 0, g_guest_pts_used = 0, g_host_sp_added = 0, g_expired_told = 0;
 static double g_engage_sent_at = -100;
 static bool (*g_tribe_bar_use)(int) = nullptr;
@@ -788,10 +797,10 @@ static void meter_push_arc(void* m, float target_frac)
 {
     float clamped = std::clamp(target_frac, 0.0f, 1.0f);
     if (g_meter_arc_fix && a_MeterAddSeg) {
-        float delta = clamped - g_meter_drawn_frac;
-        if (delta > 0.005f) {
+        float bar_delta = social_logic::meter_bar_delta(g_social_sync_fix, g_meter_drawn_frac, clamped);
+        if (bar_delta > 0.0f) {
             for (int bar = 0; bar < 2; bar++) {
-                thiscall<void>(a_MeterAddSeg, m, bar, 1, 0.0f, 0.0f, delta, 0xFF7BCC76u, 1);
+                thiscall<void>(a_MeterAddSeg, m, bar, 1, 0.0f, 0.0f, bar_delta, 0xFF7BCC76u, 1);
                 if (a_MeterBar)
                     thiscall<void>(a_MeterBar, m, bar, 1.0f);
                 if (a_MeterEndStep)
@@ -951,6 +960,12 @@ bool drop_social_hit(uint16_t proxy_id)
         H->log(M, SK_INFO, "social: a hit of the avatar on npc %u in the social stance is not sent (engaged %d)", proxy_id,
                g_engaged);
     return true;
+}
+
+bool suppress_proxy_anim(uint16_t proxy_id, double now)
+{
+    return social_logic::should_suppress_proxy_anim(g_social_sync_fix, is_guest(), g_engaged, proxy_id, now,
+                                                    g_engaged_at, g_prompt_at, kEngageTime);
 }
 
 static void guest_tick(double now)
@@ -1381,7 +1396,7 @@ static void host_engage(uint8_t from, uint16_t id, int pack_limit)
     g.recruit = recruit;
     g.prompts = pick_prompts(c);
     g.last = now;
-    g.next_at = now + kPromptGreet;
+    g.next_at = now + (g_social_sync_fix ? 1.4 : kPromptGreet); // BUG-1624: snappier 1.4 s greet while keeping early-click guard
     g.anchor = game::position(c);
     g.has_anchor = true;
     for (auto& p : g.prompts)
@@ -1419,10 +1434,13 @@ static void host_prompt_tick(double now)
             continue;
         }
         if (g_guest_befriend_fix && g.has_anchor) {
-            // BUG-1561: hold the engaged NPC still and facing the guest's puppet so its idle/wander BT
-            // cannot walk it out of kActRange (12m/16m) during the guest's social game.
+            // BUG-1561 / BUG-1624: hold the engaged NPC in range and facing the guest's puppet; only call game::stop()
+            // when the NPC actually drifts or starts moving so stationary prompt animations are not disturbed.
             net::Vec3 cur = game::position(c);
-            game::stop(c);
+            net::Vec3 vel = game::velocity(c);
+            bool moving = (vel.x * vel.x + vel.y * vel.y + vel.z * vel.z) > 0.0625f;
+            if (!g_social_sync_fix || moving || net::dist(cur, g.anchor) > 0.25f)
+                game::stop(c);
             if (net::dist(cur, g.anchor) > 1.5f) {
                 game::set_position(c, g.anchor);
                 cur = g.anchor;
@@ -1497,7 +1515,7 @@ static void host_act(uint8_t from, uint16_t id, uint32_t type, uint32_t guest_ke
             pts += guest_pack_bonus(from, key);
         g.score += match ? pts : 0.1f * pts; // 0xD9B070: another ability gives 0.1 (0x1582F1C) of its points
         g.answered = true;
-        g.next_at = now + kPromptNext;
+        g.next_at = now + (g_social_sync_fix ? 0.9 : kPromptNext); // BUG-1624: snappier next-prompt transition
         g_answers++;
         if (!match)
             g_answers_wrong++;
@@ -1882,8 +1900,18 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         g_prompt_kind = key;
         g_prompts_in++;
         void* px = npc::proxy(id);
-        if (px && a_PlayReaction && !game::is_dead(px))
-            thiscall<int>(a_PlayReaction, px, anim, 1, -1);
+        if (px && !game::is_dead(px)) {
+            // BUG-1624: play the full social ability on the proxy (VFX + sound + animation) when present on the
+            // creature, falling back to raw CreaturePlayAnim(anim) if unavailable or cooling down.
+            bool played_ab = false;
+            if (g_social_sync_fix && a_PlayAbility) {
+                int pi = ability_by_type(px, type);
+                if (pi >= 0)
+                    played_ab = play_ability(px, pi);
+            }
+            if (!played_ab && a_PlayReaction)
+                thiscall<int>(a_PlayReaction, px, anim, 1, -1);
+        }
         g_prompt_anim = anim;
         g_prompt_npc = id;
         g_prompt_at = H->time_seconds();
@@ -1892,8 +1920,17 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             if (g_meter_arc_fix && g_meter_npc != id && g_meter_tasks.empty())
                 meter_task(0, id, 0, std::clamp(n, 1, 6)); // BUG-1611: open meter even if local social_mode() lagged in Rivals
         }
-        if (C.feed && id == g_engaged && n > 1)
-            C.feed("Answer it: " + std::to_string(i + 1) + "/" + std::to_string(n));
+        if (C.feed && id == g_engaged) {
+            const char* kname = g_social_sync_fix ? social_logic::social_kind_name(key) : "";
+            if (g_social_sync_fix && *kname) {
+                std::string msg = std::string("Answer it: ") + kname;
+                if (n > 1)
+                    msg += " (" + std::to_string(i + 1) + "/" + std::to_string(n) + ")";
+                C.feed(msg);
+            } else if (n > 1) {
+                C.feed("Answer it: " + std::to_string(i + 1) + "/" + std::to_string(n));
+            }
+        }
         return;
     }
     if (kind == K_GOAL && is_host()) {

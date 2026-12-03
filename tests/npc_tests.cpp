@@ -1047,6 +1047,31 @@ static void test_social_logic()
         CHECK(!should_strip_pack_on_save(true, true, false, true));
         CHECK(!should_strip_pack_on_save(true, true, true, false));
     }
+
+    // BUG-1624: guest social arc half-span per bar, engaged proxy anim suppression, and kind names
+    {
+        // Half of delta per bar so bar 0 (0.25) + bar 1 (0.25) = 0.50 at 50% progress, and 0.50 + 0.50 = 1.00 at win
+        CHECK(std::fabs(meter_bar_delta(true, 0.0f, 0.5f) - 0.25f) < 1e-5f);
+        CHECK(std::fabs(meter_bar_delta(true, 0.5f, 1.0f) - 0.25f) < 1e-5f);
+        CHECK(std::fabs(meter_bar_delta(false, 0.0f, 0.5f) - 0.50f) < 1e-5f); // fix off = legacy full delta
+        CHECK(meter_bar_delta(true, 0.5f, 0.5f) == 0.0f);
+        CHECK(meter_bar_delta(true, 0.5f, 0.4f) == 0.0f);
+        CHECK(std::fabs(meter_bar_delta(true, 0.0f, 1.5f) - 0.50f) < 1e-5f); // clamped to 1.0
+
+        // Proxy anim suppression only for guest's actively engaged target within TTL
+        CHECK(should_suppress_proxy_anim(true, true, 42, 42, 100.0, 95.0, 98.0));
+        CHECK(!should_suppress_proxy_anim(false, true, 42, 42, 100.0, 95.0, 98.0)); // fix off
+        CHECK(!should_suppress_proxy_anim(true, false, 42, 42, 100.0, 95.0, 98.0)); // host
+        CHECK(!should_suppress_proxy_anim(true, true, 42, 43, 100.0, 95.0, 98.0));  // other proxy
+        CHECK(!should_suppress_proxy_anim(true, true, -1, 42, 100.0, 95.0, 98.0));  // not engaged
+        CHECK(!should_suppress_proxy_anim(true, true, 42, 42, 200.0, 100.0, 100.0)); // expired
+
+        CHECK(std::string(social_kind_name(1)) == "Sing");
+        CHECK(std::string(social_kind_name(2)) == "Charm");
+        CHECK(std::string(social_kind_name(3)) == "Dance");
+        CHECK(std::string(social_kind_name(4)) == "Pose");
+        CHECK(std::string(social_kind_name(0)).empty());
+    }
 }
 
 int main(int argc, char** argv)

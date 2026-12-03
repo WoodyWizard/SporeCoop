@@ -4041,7 +4041,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 Proxy& px = pe.data;
                 uint32_t cur = 0;
                 if (!px_live(pe) || game::is_destroyed(pe.ref.p) || now - px.anim_fix_at < 2.0 || now - px.anim_rx_at < g_anim_snap_quiet ||
-                    !game::drawn_state(pe.ref.p, nullptr, &cur) || cur == anim)
+                    social::suppress_proxy_anim(id, now) || !game::drawn_state(pe.ref.p, nullptr, &cur) || cur == anim)
                     continue;
                 px.anim_fix_at = now; // (at most every 2 s: never restarts an animation that will not take)
                 if (game::play_behaviour_anim(pe.ref.p, anim, 0, 1, -1))
@@ -4066,6 +4066,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 g_anims_noproxy++;
                 continue;
             }
+            if (social::suppress_proxy_anim(id, now))
+                continue; // BUG-1624: keep guest's K_PROMPT social animation free of host BT idle/duplicate stomps
             it->data.anim_rx_at = now;
             if (game::play_behaviour_anim(c, anim, how, a, b))
                 g_anims_played++;
