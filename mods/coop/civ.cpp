@@ -905,6 +905,51 @@ static bool sw_show_cosmetic(uint32_t pol)
     return true;
 }
 
+// upstream BUG-1322 (0.7.15.4, ported 2026-12-03, BUG-9384): FireTool's owner and target are spatials; fire_observed took
+// the object at spatial - 0x34 and, when its first dword lay in SporeApp.exe's image (vtable_in_game), called its vtable.
+// A spatial that is not at +0x34 of a listed object passed that check by chance: the host jumped into a vehicle's memory
+// and then to 0xCCCCCCCC (upstream lab 20261119-114030). Now an object that is not one of our vehicles is used only when
+// it is in the game's object list (game::listed: pointers compared, nothing called), once per object and frame.
+// `coop.fix civ.shot_target_listed off`: the image check only.
+static bool g_fix_shot_listed = true;
+COOP_FIX("civ.shot_target_listed", "BUG-9384", g_fix_shot_listed,
+         "civ: the host's shot observer calls nothing on a shooter or target that is not in the game's object list (upstream BUG-1322)");
+static uint32_t g_unlisted_shot_objs;
+static std::string g_unlisted_last;
+static bool shot_obj_ok(void* o, void* spatial)
+{
+    if (!g_fix_shot_listed)
+        return vtable_in_game(o) && game::object_alive(o);
+    static uint64_t frame = ~0ull;
+    static std::unordered_map<void*, bool> seen;
+    uint64_t f = H->frame_index();
+    if (f != frame) {
+        frame = f;
+        seen.clear();
+    }
+    auto it = seen.find(o);
+    if (it != seen.end())
+        return it->second;
+    bool ok = game::listed(o);
+    seen[o] = ok;
+    if (!ok) {
+        char b[160];
+        snprintf(b, sizeof b, "spatial %p (vtable %08X), object at -0x34 %p (first dword %08X, %s)", spatial,
+                 *(const uint32_t*)spatial, o, *(const uint32_t*)o, vtable_in_game(o) ? "in the image" : "not in the image");
+        g_unlisted_last = b;
+        if (g_unlisted_shot_objs++ < 8)
+            H->log(M, SK_INFO, "civ: a shot's shooter or target is no listed object: %s: nothing called (upstream BUG-1322)", b);
+    }
+    return ok;
+}
+std::string shot_listed_status()
+{
+    char b[400];
+    snprintf(b, sizeof b, "shot objects not listed %u (last: %s) fix=%d\n", g_unlisted_shot_objs,
+             g_unlisted_last.empty() ? "-" : g_unlisted_last.c_str(), (int)g_fix_shot_listed);
+    return b;
+}
+
 void fire_observed(void* tool, void* owner, const float* aim, void* target, bool fired)
 {
     if (g_sw_capture && aim && g_sw_aims.size() < 64 && std::isfinite(aim[0]) && std::isfinite(aim[1]) && std::isfinite(aim[2]))
@@ -923,7 +968,8 @@ void fire_observed(void* tool, void* owner, const float* aim, void* target, bool
     if (it != g_hv.end()) {
         s.kind = 1;
         s.id = it->second.id;
-    } else if (!IsBadReadPtr(o, 0x40) && vtable_in_game(o) && game::noun_id(o) == kTurretNoun && game::object_position(o, s.at)) {
+    } else if (!IsBadReadPtr(o, 0x40) && (g_fix_shot_listed ? shot_obj_ok(o, owner) : vtable_in_game(o)) &&
+               game::noun_id(o) == kTurretNoun && game::object_position(o, s.at)) {
         s.kind = 3;
         g_turret_shots_seen++;
     } else
@@ -937,7 +983,7 @@ void fire_observed(void* tool, void* owner, const float* aim, void* target, bool
         if (tv != g_hv.end()) {
             s.tkind = 1;
             s.tid = tv->second.id;
-        } else if (vtable_in_game(t) && game::object_alive(t) && game::object_position(t, s.tpos)) {
+        } else if (shot_obj_ok(t, target) && game::object_position(t, s.tpos)) {
             s.tkind = 3;
             s.tnoun = game::noun_id(t);
         } else

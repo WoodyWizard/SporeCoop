@@ -17,7 +17,7 @@
 //   50..59  space_rivalry  rivals mode (own budgets, PvP)
 //   60..69  space_allies   partner colonies as an allied empire
 //   70..79  space_trade    tool gifts and trade between players
-//   80..84  space_planets  a shared colony's stored spice (BUG-0537)
+//   80..84  space_planets  a shared colony's stored spice (BUG-0537); 82: a star's mission planet template (BUG-9384)
 //   85..99  free
 #pragma once
 

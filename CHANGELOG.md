@@ -16,6 +16,19 @@
   (from upstream SporeCoop 0.8.3, BUG-9383).
 - Civ: a guest no longer crashes in the City Planner when a design has no preview model (from upstream SporeCoop
   0.8.3, BUG-9383).
+- Space: every player gets the same planets, planet names and spice at a star nobody visited yet, also after a
+  mission changed that star in one game (from upstream SporeCoop, BUG-9384).
+- Civ: the host no longer crashes when a shot's shooter or target is not a real game object (from upstream
+  SporeCoop, BUG-9384).
+- Tribe: the end of Tribe no longer gets stuck (and then crashes) when another cinematic plays as the City Hall
+  cinematic starts (from upstream SporeCoop, BUG-9384).
+- Saves: a world share no longer saves while the host has the pause menu or the Save and Exit question open (a
+  broken save slot), and your own save right after an automatic one is made again instead of lost (from upstream
+  SporeCoop, BUG-9384).
+- Loading: a world load waits while the game window is minimized or the graphics device is lost, so the terrain
+  matches the host's (from upstream SporeCoop, BUG-9384).
+- Creations: shared creatures with some Creepy & Cute parts are no longer refused (from upstream SporeCoop,
+  BUG-9384).
 
 ## [0.7.14.1-lineages73-dev] - 2026-12-01
 

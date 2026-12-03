@@ -38,6 +38,7 @@ namespace spaceplanets {
 enum Kind : uint8_t {
     K_SPICE = 80,       // host -> all: u32 empire pol, u8 n, n x {u32 PlanetID, u8 cities, cities x f32 stored spice}
     K_SPICE_TAKEN = 81, // guest -> host: u32 empire pol, u32 PlanetID, u8 cities, cities x f32 what is left in this game
+    K_STAR_GEN = 82,    // any -> peers (upstream BUG-1614, BUG-9384): u32 StarID, u8 flags, 3 x u32 mission planet template
 };
 
 static const SkHost* H;
@@ -362,6 +363,17 @@ static void tick(double now)
 
 static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
 {
+    // upstream BUG-1614 (BUG-9384): a mission's planet template / 0x1000 flag of an unvisited star (spacecoop.cpp)
+    if (kind == K_STAR_GEN) {
+        uint32_t star = r.u32();
+        uint8_t flags = r.u8();
+        uint32_t tpl[3];
+        for (uint32_t& x : tpl)
+            x = r.u32();
+        if (spaceext::connected() && r.ok())
+            spacecoop::on_star_gen(origin, star, flags, tpl);
+        return;
+    }
     // BUG-0822: the host out of Space in a session (an editor, an adventure) keeps a guest's collection for later
     if (kind == K_SPICE_TAKEN && spaceext::is_host() && !active() && g_away_fix && g_fix && spaceext::connected() &&
         !spaceext::rivals() && spaceext::world_epoch()) {

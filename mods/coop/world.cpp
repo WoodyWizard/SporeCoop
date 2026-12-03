@@ -222,6 +222,8 @@ static void save_write_watch()
 }
 
 static void install_intro_hook();
+static void install_save_hook(); // upstream BUG-1413
+static void on_device_event(void*, int ev, void*); // upstream BUG-1537
 // coop.menuslot <GameN> (tests, BUG-0676): the galaxy menu shows the planets of another save slot, as when the player
 // picks that slot: the save database moves there and the star manager reads its stars (the menu rebuilds its planets
 // on the message 0x625D27D that sends). Outside the frame (it rebuilds UI).
@@ -264,6 +266,9 @@ void init(const SkHost* host, SkMod* mod, std::function<void(const std::string&)
     H->command_add(M, "coop.menuslot", "coop.menuslot <GameN> - tests: the galaxy menu shows that save slot's planets (BUG-0676)",
                    c_menuslot, nullptr, SK_CMD_OUTSIDE_FRAME);
     install_intro_hook(); // BUG-0626
+    install_save_hook();  // upstream BUG-1413 (BUG-9384)
+    H->subscribe(M, SK_EV_DEVICE_LOST, on_device_event, nullptr);  // upstream BUG-1537 (BUG-9384)
+    H->subscribe(M, SK_EV_DEVICE_RESET, on_device_event, nullptr); // upstream BUG-1537 (BUG-9384)
 }
 
 static std::wstring current_db_dir(bool lower = true);
@@ -541,12 +546,103 @@ COOP_FIX("world.adventure_saves", "BUG-0854", g_adventure_fix, "world: no campai
 static bool g_save_allowed_fix = true;
 COOP_FIX("world.save_allowed", "BUG-1365", g_save_allowed_fix, "world: a save is not posted while the game's previous save is still finishing (the game would drop it silently)");
 unsigned g_saves_too_early; // tests
+static bool g_save_allowed_fix_on() { return g_save_allowed_fix; }
 bool save_may_start()
 {
     static uintptr_t allowed = H->sym("SporeCoop::SaveGame_Allowed"), clock = H->sym("SporeCoop::SaveGame_Clock");
     if (!allowed || !clock || !skg::readable((void*)allowed, 1) || !skg::readable((void*)clock, 8))
         return true;
     return *(volatile uint8_t*)allowed != 0 && *(volatile uint32_t*)clock == 0 && *(volatile uint32_t*)(clock + 4) == 0;
+}
+
+// upstream BUG-1413 (0.7.16.1, ported 2026-12-03, BUG-9384): a Save the game drops is posted again once it takes one. Since BUG-1365 the mod's own saves wait for the
+// game's Save handler to take them; a save the player asks for itself (the pause menu's Save, 0x1CD20F0 posted by the
+// game's UI as save_game does) within ~1.5 s after one of the mod's (a world share for a joining guest, an autosave)
+// was still dropped without a word (lab 20261121-003202, twoinst.session_restart: store writes 2 -> 2). The handler
+// (SporeCoop::SaveGame_MessageHandler, hooked: it only looks) sees the message the game will drop now (its save clock
+// runs or SaveGame_Allowed is 0, as save_may_start) and remembers it; resave_tick posts the save again through
+// save_game (its blockers and the box watch as for every save of the mod) as soon as the game takes one, for up to 30 s
+// and 5 times per dropped request. Off: dropped (0.7.16).
+static bool g_resave_fix = true;
+COOP_FIX("world.save_retry", "BUG-9384", g_resave_fix,
+         "world: a save the game drops (the player's own save right after one of the mod's, its last save still finishing) is posted again once the game takes one");
+constexpr uint32_t kSaveMsg = 0x1CD20F0;
+using SaveHandler_t = bool(SK_THISCALL*)(void*, uint32_t, void*);
+static SaveHandler_t o_SaveHandler;
+static uint64_t g_resave_since, g_resave_next; // a dropped save waits since (tick count; 0 none), the next try
+static int g_resave_tries;
+static uint32_t g_resave_mode; // the game mode the dropped save was asked in (a quit after it: not made in the menu)
+unsigned g_saves_dropped, g_saves_reposted, g_saves_lost; // tests (coop.save box)
+// the mod's own posts not handled yet (a dropped one of them is BUG-1365's, left alone while world.save_allowed is
+// off so that its twin still shows it); forgotten 2 s after the last post (a queue the game threw away)
+static unsigned g_own_unhandled;
+static uint64_t g_own_posted_at;
+static bool g_save_allowed_fix_on();
+static bool SK_THISCALL h_SaveHandler(void* self, uint32_t msg, void* data)
+{
+    if (msg == kSaveMsg) {
+        if (g_own_unhandled && GetTickCount64() - g_own_posted_at > 2000)
+            g_own_unhandled = 0;
+        bool ours = g_own_unhandled > 0;
+        if (ours)
+            g_own_unhandled--;
+        bool drops = !save_may_start(); // (the game's own +0x45 condition is left to it)
+        if (drops) {
+            g_saves_dropped++;
+            if (g_resave_fix && !(ours && !g_save_allowed_fix_on()) && !g_resave_since && g_resave_tries < 5) {
+                g_resave_since = GetTickCount64();
+                g_resave_next = g_resave_since + 100;
+                g_resave_mode = game::mode_id();
+                H->log(M, SK_INFO, "world: the game drops a Save now (its last save is still finishing): it is made again "
+                                   "as soon as the game takes one (BUG-1413)");
+            }
+        } else
+            g_resave_tries = 0;
+    }
+    return o_SaveHandler(self, msg, data);
+}
+
+static void resave_tick()
+{
+    if (!g_resave_since)
+        return;
+    uint64_t now = GetTickCount64();
+    bool left = game::mode_id() != g_resave_mode;
+    if (!g_resave_fix || left || now - g_resave_since > 30000) {
+        g_saves_lost++;
+        g_resave_since = 0;
+        H->log(M, SK_WARN, "world: a save the game dropped could not be made again (%s, BUG-1413)",
+               left ? "the game left that mode first: a quit right after the save" : "30 s");
+        return;
+    }
+    if (now < g_resave_next || !save_may_start())
+        return;
+    g_resave_next = now + 250;
+    std::string err;
+    if (save_game(err)) {
+        g_saves_reposted++;
+        g_resave_tries++;
+        H->log(M, SK_INFO, "world: the dropped save is made now, %.1f s later (BUG-1413)", (now - g_resave_since) / 1000.0);
+        g_resave_since = 0;
+    } // else (an editor opens, the last box is still up, a planet in Space): later
+}
+
+static void install_save_hook()
+{
+    if (uintptr_t a = H->sym("SporeCoop::SaveGame_MessageHandler"))
+        if (H->hook_create(M, (void*)a, (void*)h_SaveHandler, (void**)&o_SaveHandler) != 0)
+            o_SaveHandler = nullptr;
+}
+
+// tests (BUG-1413): the Save message posted as the pause menu's Save button does (no check of the mod's)
+bool post_player_save()
+{
+    uintptr_t get = H->sym("App::IMessageManager::Get");
+    void* mm = get ? skg::cdecl_call<void*>(get) : nullptr;
+    if (!mm)
+        return false;
+    skg::vcall<void>(mm, 0x18 / 4, kSaveMsg, (void*)nullptr, (void*)nullptr, 0);
+    return true;
 }
 
 bool save_game(std::string& err)
@@ -599,8 +695,10 @@ bool save_game(std::string& err)
     // MessagePost like the pause menu button (4 arguments, as pushed at 0xE03149): the save then runs
     // in the game's own message processing. A synchronous MessageSend from our frame hook (inside
     // Present) deadlocked DXVK threads.
-    vcall<void>(mm, 0x18 / 4, 0x1CD20F0u, (void*)nullptr, (void*)nullptr, 0);
+    vcall<void>(mm, 0x18 / 4, kSaveMsg, (void*)nullptr, (void*)nullptr, 0);
     g_saves_posted++;
+    g_own_unhandled++; // upstream BUG-1413
+    g_own_posted_at = GetTickCount64();
     GetSystemTimeAsFileTime(&g_saved_ft);
     g_saved_base = 0;
     if (g_settle_reset_fix) {
@@ -676,6 +774,41 @@ bool silent_save(std::string& err)
 
 static bool g_planet_missing; // the last share_now failed because the played planet has no file yet
 
+// upstream BUG-1577 (0.8.2.x, ported 2026-12-03, BUG-9384): a world-share save posted while the host had the pause
+// menu, the Sporepedia or a game dialog open ("Do you want to save your game?" of Save & Exit) raced with the player's
+// own Save & Exit and broke the save slot (a LoadGame crash at 0x00BA7FA7 later). A share's save now waits until they
+// close. Only the explicit pauses count (the pause menu's reason 0x4BF38A4, a modal window with its reason 0x4BF38A7,
+// the Sporepedia's 0x4BF38A6 outside an editor), not the game's own short pauses (busy.h kShareGate).
+// `coop.fix world.share_not_paused off`: the save goes out at once.
+static bool g_share_not_paused_fix = true;
+COOP_FIX("world.share_not_paused", "BUG-9384", g_share_not_paused_fix,
+         "world: a world share's save waits while the host has the pause menu, the Sporepedia or a game dialog open (upstream BUG-1577)");
+static unsigned g_pause_share_waits = 0;
+static const char* share_pause_block_reason()
+{
+    if (!g_share_not_paused_fix || !time_paused())
+        return nullptr;
+    int menu = 0, modal = 0, pedia = 0;
+    for (auto& [id, n] : pause_reasons()) {
+        if (n <= 0)
+            continue;
+        if (id == 0x4BF38A4u)
+            menu += n;
+        else if (id == 0x4BF38A7u)
+            modal += n;
+        else if (id == 0x4BF38A6u)
+            pedia += n;
+    }
+    uint32_t mode = game::mode_id();
+    if (modal && coop_ui::game_modal_up() && !cinematic_playing() && !saved_box_up())
+        return "a game dialog is open";
+    if (menu)
+        return "the pause menu is open";
+    if (pedia && mode != modes::kEditor && mode != modes::kEdit)
+        return "the Sporepedia is open";
+    return nullptr;
+}
+
 struct PendingShare {
     uint8_t peer;
     uint64_t at;   // share from this tick count (files are written asynchronously after a save)
@@ -690,6 +823,7 @@ struct PendingShare {
     uint64_t asked = 0;     // BUG-9166: when the share was asked for (a save posted before it lacks what changed since)
     uint64_t posted = 0;    // when its save was posted
     bool waited = false;    // BUG-9166: logged once
+    bool pause_said = false; // upstream BUG-1577: logged once while the pause menu / a game dialog is open
     bool held = false;      // BUG-9210: logged once
     bool entry_held = false; // BUG-9304: held this tick for the partners' villages of a live Tribe entry
 };
@@ -761,6 +895,51 @@ static bool g_world_reset_fix = true;  // BUG-0074: the session end drops the gu
 static bool g_drop_peer_fix = true;    // BUG-0166: shares for a player who left are dropped
 static bool g_one_save_fix = true;     // BUG-0112: one save for every share that waits at the same time
 static bool g_editor_load_fix = true;  // BUG-0157: a queued load never starts inside an editor
+// upstream BUG-1537 (0.8.0, ported 2026-12-03, BUG-9384): Terrain::cTerrainSphere builds planet heightmaps and nest
+// stamps on D3D9 render targets. A guest load started while the window was minimized (Present stopped, then 3 device
+// Resets mid-load) dropped nest-stamped terrain 1.3-3.0 m below the host's (flooded lowlands, sea-monster kills on the
+// host's dry land). A queued load now waits in the galaxy menu while the window is minimized or the D3D9 device is lost
+// or settling after a Reset. `coop.fix world.load_active_device off`: loads at once whatever the device does.
+static bool g_active_device_fix = true;
+COOP_FIX("world.load_active_device", "BUG-9384", g_active_device_fix,
+         "world: a queued world load waits while the game window is minimized or the D3D9 device is lost or resetting (upstream BUG-1537)");
+static bool g_device_lost = false;
+static double g_device_reset_at = -100.0;
+static bool g_test_device_busy = false; // tests (`coop.worldfix devbusy 1|0`)
+static unsigned g_device_load_waits = 0;
+constexpr double kDeviceResetSettle = 1.5;
+static void on_device_event(void*, int ev, void*)
+{
+    if (ev == SK_EV_DEVICE_LOST) {
+        g_device_lost = true;
+    } else if (ev == SK_EV_DEVICE_RESET) {
+        g_device_lost = false;
+        g_device_reset_at = H ? H->time_seconds() : 0.0;
+    }
+}
+static const char* device_load_blocker(double now)
+{
+    if (!g_active_device_fix)
+        return nullptr;
+    if (g_test_device_busy)
+        return "D3D9 device held (test)";
+    HWND w = H ? (HWND)H->game_window() : nullptr;
+    if (w && IsIconic(w))
+        return "game window is minimized";
+    if (g_device_lost)
+        return "D3D9 device is lost";
+    if (void* dev = H ? H->d3d_device() : nullptr; dev && skg::readable(dev, 4)) {
+        void** vt = *(void***)dev;
+        if (vt && skg::readable(vt + 3, 4) && vt[3]) {
+            typedef HRESULT(WINAPI* TestCoopFn)(void*);
+            if (((TestCoopFn)vt[3])(dev) != S_OK) // IDirect3DDevice9::TestCooperativeLevel
+                return "D3D9 device is not cooperative";
+        }
+    }
+    if (g_device_reset_at > 0.0 && now >= g_device_reset_at && now - g_device_reset_at < kDeviceResetSettle)
+        return "D3D9 device settling after Reset";
+    return nullptr;
+}
 static bool g_load_start_fix = true;
 COOP_FIX("world.load_starting", "BUG-9240", g_load_start_fix,
          "world: a load started from the galaxy menu counts as coming until the game is in it (nothing else starts meanwhile)");
@@ -1053,6 +1232,7 @@ struct ViaMenu {
     double since = 0, posted = 0;
     bool share = false; // a received world (not the player's own coop.load)
     std::string host;
+    bool dev_wait_told = false; // upstream BUG-1537: logged once per queued load while the device is inactive
 };
 static ViaMenu g_via_menu;
 static bool g_intro_offer_checked;
@@ -1441,6 +1621,17 @@ static void via_menu_tick()
             return;
         if (!other && galaxy_menu::stage_screen_holds_load(now)) // BUG-9350: Choose A Stage closed first
             return;
+        // upstream BUG-1537 (BUG-9384): wait while the window is minimized or the D3D9 device is lost / settling
+        if (const char* why = device_load_blocker(now)) {
+            g_via_menu.since = now; // keep the load alive while waiting for the player to restore the window
+            if (!g_via_menu.dev_wait_told) {
+                g_via_menu.dev_wait_told = true;
+                g_device_load_waits++;
+                H->log(M, SK_INFO, "world: delaying the load of %s: %s (upstream BUG-1537)", g_via_menu.planet.c_str(), why);
+                g_feed("Waiting for the game window and graphics before loading the world.");
+            }
+            return;
+        }
         // switching the save folder and starting the load reads files and builds UI: outside the
         // frame (this tick runs inside Present)
         static ViaMenu v;
@@ -1601,6 +1792,7 @@ void guest_tick(net::Session& s)
     menu_splash_tick();
     deferred_tick();
     box_tick();
+    resave_tick(); // upstream BUG-1413
 }
 
 static uint64_t checkpoint_planet_write(const CheckpointReload& request)
@@ -2330,6 +2522,7 @@ void tick(net::Session& s)
     menu_splash_tick();
     deferred_tick();
     box_tick();
+    resave_tick(); // upstream BUG-1413
     checkpoint_reload_tick(s);
     retain_launch_tick(s);
     campaign_setup_tick(s);
@@ -2424,6 +2617,19 @@ void tick(net::Session& s)
                 i++;
                 continue;
             }
+        }
+        if (p.need_save) { // upstream BUG-1577 (BUG-9384): no share save while the pause menu / a dialog is up
+            if (const char* pwhy = share_pause_block_reason()) {
+                if (!p.pause_said) {
+                    p.pause_said = true;
+                    g_pause_share_waits++;
+                    H->log(M, SK_INFO, "world: the share save for player %u waits while %s (upstream BUG-1577)", p.peer, pwhy);
+                }
+                p.next_try = std::max(p.next_try, now + 500);
+                i++;
+                continue;
+            }
+            p.pause_said = false;
         }
         if (p.need_save) {
             // a stage that just began (loading screen, setup) is saved once the player controls
@@ -3074,6 +3280,13 @@ std::string status()
         snprintf(b, sizeof b, "menu intro ended %u (not started %u), menu splash hidden %u\n", g_intros_ended, g_intros_at_once, g_splash_hidden);
         s += b;
     }
+    if (g_pause_share_waits) // tests (upstream BUG-1577)
+        s += "shares that waited for the pause menu or a dialog " + std::to_string(g_pause_share_waits) +
+             " (share_not_paused=" + std::to_string((int)g_share_not_paused_fix) + ")\n";
+    if (g_device_load_waits || g_test_device_busy || g_device_lost) // tests (upstream BUG-1537)
+        s += "loads delayed for the graphics device " + std::to_string(g_device_load_waits) + " (active_device=" +
+             std::to_string((int)g_active_device_fix) + ", device_lost=" + std::to_string((int)g_device_lost) +
+             ", test_busy=" + std::to_string((int)g_test_device_busy) + ")\n";
     return s;
 }
 
@@ -3239,6 +3452,11 @@ static int c_worldfix(void*, int argc, const char* const* argv, SkOut* out)
         g_land_after_ms = atoi(argv[2]);
         g_land_at = 0;
         H->out_printf(out, "land %d ms after the next share save\n", g_land_after_ms);
+        return 0;
+    }
+    if (argc > 2 && !strcmp(argv[1], "devbusy")) { // tests (upstream BUG-1537): as a minimized window / lost device
+        g_test_device_busy = atoi(argv[2]) != 0;
+        H->out_printf(out, "device busy test %d\n", g_test_device_busy ? 1 : 0);
         return 0;
     }
     if (argc > 2 && !strcmp(argv[1], "autoload")) { // tests: auto_load_world of coop.ini

@@ -4,6 +4,7 @@
 #include "call_guard.h"
 #include "player_life.h"
 
+#include <set>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -742,8 +743,12 @@ struct GenState {
     bool generating;
     int in_names;
     int in_profile; // BUG-0185: inside cStarRecord_GetSpeciesProfile (a species load draws too)
-    // BUG-1074: the frame addresses of the outermost hooks that set generating / in_names / in_profile
-    uintptr_t gen_sp, names_sp, profile_sp;
+    int in_eco;     // upstream BUG-1614: inside PickPlantSpecies / PickAnimalSpecies (local Sporepedia picks)
+    uint32_t name_rng;  // upstream BUG-1615: a generator of its own for GenerateRandomName inside a generation
+    uint32_t star_seed; // upstream BUG-1615: the seed of the RequirePlanetsForStar call under way
+    uint32_t name_seq;  // upstream BUG-1615: GenerateRandomName calls inside this star
+    // BUG-1074: the frame addresses of the outermost hooks that set generating / in_names / in_profile / in_eco
+    uintptr_t gen_sp, names_sp, profile_sp, eco_sp;
     uint32_t draws, hash, other; // BUG-0185 diagnosis: private draws, their results, global draws
     uint32_t trace[48][2];       // the first private draws: caller, result
 };
@@ -784,6 +789,10 @@ static void gen_unwind(GenState& g, uintptr_t sp)
         g.in_profile = 0;
         any = true;
     }
+    if (g.in_eco > 0 && sp >= g.eco_sp) {
+        g.in_eco = 0;
+        any = true;
+    }
     if (any && !g_gen_unwound++)
         H->log(M, SK_WARN, "space: planet seeding flags left by a cut-off generation on thread %lu were cleared (BUG-1074)",
                (unsigned long)GetCurrentThreadId());
@@ -799,11 +808,41 @@ static bool g_seed_profile_fix = true;
 COOP_FIX("space.seed_profile", "BUG-0185", g_seed_profile_fix,
          "space: a species profile load inside the planet generation does not draw from the seeded generator");
 
-// every draw of the generating thread while it generates, except the names' (and the profile's)
+// upstream BUG-1614 (0.8.2.6, ported 2026-12-03, BUG-9384): inside GeneratePlanetsForStar's planet loop habitable
+// planets call PickPlantSpecies (0xBAC9C0) and PickAnimalSpecies (0xBACE60), which query the local Sporepedia and call
+// cSpeciesManager::GetSpeciesProfile directly: their draws stay on the global generator, so a different Sporepedia or
+// species cache does not shift the seeded generator for the star's next planets (two players got different planets).
+static bool g_seed_eco_fix = true;
+COOP_FIX("space.seed_eco", "BUG-9384", g_seed_eco_fix,
+         "space: local Sporepedia plant / animal picks inside the planet generation stay on the global generator (upstream BUG-1614)");
+// upstream BUG-1614: a mission or tutorial caller of RequirePlanetsForStar with a template (p3) and / or the star's
+// +0x5C bit 0x1000 cleared is sent to the others (K_STAR_GEN 82), so a player who flies to that unvisited star later
+// without the mission gets the same planets.
+static bool g_star_gen_sync_fix = true;
+COOP_FIX("space.star_gen_sync", "BUG-9384", g_star_gen_sync_fix,
+         "space: mission planet templates and the 0x1000 flag of RequirePlanetsForStar are sent to the other players (upstream BUG-1614)");
+// upstream BUG-1615 (GitHub #224 there): GenerateRandomName inside GeneratePlanetsForStar retries on names already
+// used, so its draws stayed on the global generator (the planets unchanged) and the names differed between players.
+// Now each name call draws from a generator of its own seeded from (star seed, call number, kind).
+static bool g_name_seed_fix = true;
+COOP_FIX("space.name_seed", "BUG-9384", g_name_seed_fix,
+         "space: planet names inside the planet generation come from a generator seeded from the star (upstream BUG-1615)");
+static uint32_t g_names_seeded;
+
+// every draw of the generating thread while it generates, except the names', the profiles' and the local eco picks'
 static bool generator_draw(void* rng)
 {
     GenState& g = gen();
-    return g.generating && !g.in_names && !(g.in_profile && g_seed_profile_fix) && rng == (void*)a_Rng &&
+    return g.generating && !g.in_names && !(g.in_profile && g_seed_profile_fix) && !(g.in_eco && g_seed_eco_fix) &&
+           rng == (void*)a_Rng && (g_seed_fix || GetCurrentThreadId() == g_gen_thread_shared);
+}
+
+// a name's draw inside a generation (upstream BUG-1615)
+static bool name_draw(void* rng)
+{
+    GenState& g = gen();
+    return g_name_seed_fix && g.generating && g.in_names > 0 && !(g.in_profile && g_seed_profile_fix) &&
+           !(g.in_eco && g_seed_eco_fix) && rng == (void*)a_Rng &&
            (g_seed_fix || GetCurrentThreadId() == g_gen_thread_shared);
 }
 
@@ -827,7 +866,9 @@ static void note_draw(bool mine, uint32_t v, void* from)
 static uint32_t SK_THISCALL h_RandomInt(void* rng, uint32_t n)
 {
     bool mine = generator_draw(rng);
-    uint32_t v = o_RandomInt(mine ? &gen().rng : rng, n);
+    bool nname = !mine && name_draw(rng);
+    void* src = mine ? (void*)&gen().rng : nname ? (void*)&gen().name_rng : rng;
+    uint32_t v = o_RandomInt(src, n);
     note_draw(mine, v, __builtin_return_address(0));
     return v;
 }
@@ -835,7 +876,9 @@ static uint32_t SK_THISCALL h_RandomInt(void* rng, uint32_t n)
 static float SK_THISCALL h_RandomFloat(void* rng)
 {
     bool mine = generator_draw(rng);
-    float f = o_RandomFloat(mine ? &gen().rng : rng);
+    bool nname = !mine && name_draw(rng);
+    void* src = mine ? (void*)&gen().rng : nname ? (void*)&gen().name_rng : rng;
+    float f = o_RandomFloat(src);
     uint32_t v;
     memcpy(&v, &f, 4);
     note_draw(mine, v, __builtin_return_address(0));
@@ -851,12 +894,17 @@ static void off_main(uint32_t& n, const char* what)
                (unsigned long)GetCurrentThreadId());
 }
 
-static void names_enter(uintptr_t sp)
+static void names_enter(uintptr_t sp, uint32_t kind = 0)
 {
     GenState& g = gen();
     gen_unwind(g, sp);
-    if (!g.in_names++)
+    if (!g.in_names++) {
         g.names_sp = sp;
+        if (g_name_seed_fix && g.generating && !(g.in_profile && g_seed_profile_fix) && !(g.in_eco && g_seed_eco_fix)) {
+            g.name_rng = spacelogic::planet_name_seed(g.star_seed, ++g.name_seq, kind); // upstream BUG-1615
+            g_names_seeded++;
+        }
+    }
 }
 static void names_leave() { gen().in_names--; }
 
@@ -865,7 +913,7 @@ static RandomName_t o_RandomName;
 static void* SK_THISCALL h_RandomName(void* names, void* out, uint32_t kind)
 {
     off_main(g_names_off_main, "GenerateRandomName");
-    names_enter((uintptr_t)__builtin_frame_address(0));
+    names_enter((uintptr_t)__builtin_frame_address(0), kind);
     void* r = o_RandomName(names, out, kind);
     names_leave();
     return r;
@@ -885,6 +933,83 @@ static void* SK_THISCALL h_SpeciesProfile(void* star)
     return r;
 }
 
+// upstream BUG-1614: Editors::cSpeciesManager::GetSpeciesProfile (0x4DF5C0, ret 4) called directly and the local
+// Sporepedia's PickPlantSpecies (0xBAC9C0, ret 0x18) / PickAnimalSpecies (0xBACE60, ret 0x18) inside a generation
+using MgrSpeciesProfile_t = void*(SK_THISCALL*)(void*, const void*);
+using PickSpecies_t = uint32_t(SK_THISCALL*)(void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+static MgrSpeciesProfile_t o_MgrSpeciesProfile;
+static PickSpecies_t o_PickPlantSpecies, o_PickAnimalSpecies;
+
+static void* SK_THISCALL h_MgrSpeciesProfile(void* mgr, const void* key)
+{
+    GenState& g = gen();
+    if (!g_seed_eco_fix || !g.generating)
+        return o_MgrSpeciesProfile(mgr, key);
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+    gen_unwind(g, sp);
+    if (!g.in_profile++)
+        g.profile_sp = sp;
+    void* r = o_MgrSpeciesProfile(mgr, key);
+    g.in_profile--;
+    return r;
+}
+
+static uint32_t pick_species(PickSpecies_t o, void* sm, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5,
+                             uint32_t a6, uintptr_t sp)
+{
+    GenState& g = gen();
+    if (!g_seed_eco_fix || !g.generating)
+        return o(sm, a1, a2, a3, a4, a5, a6);
+    gen_unwind(g, sp);
+    if (!g.in_eco++)
+        g.eco_sp = sp;
+    uint32_t r = o(sm, a1, a2, a3, a4, a5, a6);
+    g.in_eco--;
+    return r;
+}
+static uint32_t SK_THISCALL h_PickPlantSpecies(void* sm, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5,
+                                               uint32_t a6)
+{
+    return pick_species(o_PickPlantSpecies, sm, a1, a2, a3, a4, a5, a6, (uintptr_t)__builtin_frame_address(0));
+}
+static uint32_t SK_THISCALL h_PickAnimalSpecies(void* sm, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5,
+                                                uint32_t a6)
+{
+    return pick_species(o_PickAnimalSpecies, sm, a1, a2, a3, a4, a5, a6, (uintptr_t)__builtin_frame_address(0));
+}
+
+static spacelogic::StarGenCache g_star_gen;
+static std::set<uint8_t> g_gen_told; // the players the kept star inputs went to (this session)
+static uint32_t g_star_gen_tx, g_star_gen_rx, g_star_gen_applied;
+static constexpr uint8_t kKindStarGen = 82; // space_planets.cpp K_STAR_GEN (upstream BUG-1614)
+
+static void send_star_gen(const spacelogic::StarGenParams& sg)
+{
+    if (!connected() || !g_star_gen_sync_fix)
+        return;
+    net::Writer w;
+    w.u32(sg.star);
+    w.u8(sg.flags);
+    for (uint32_t x : sg.tpl)
+        w.u32(x);
+    send(kKindStarGen, w);
+    g_star_gen_tx++;
+}
+
+void on_star_gen(uint8_t origin, uint32_t star, uint8_t flags, const uint32_t tpl[3])
+{
+    if (!g_star_gen_sync_fix || !star)
+        return;
+    spacelogic::StarGenParams sg{star, (uint8_t)(flags & 3u), {tpl[0], tpl[1], tpl[2]}};
+    g_star_gen_rx++;
+    if (g_star_gen.note(spaceext::world_epoch(), sg)) {
+        H->log(M, SK_INFO, "space: player %u's planet generation inputs of star %08X kept (flags=0x%X tpl=[%08X %08X %08X], "
+                           "upstream BUG-1614)", origin, star, sg.flags, sg.tpl[0], sg.tpl[1], sg.tpl[2]);
+        if (C.sess && C.sess->role() == net::Role::Host)
+            send_star_gen(sg); // the host passes a guest's on to the other guests
+    }
+}
+
 // BUG-0747: an NPC empire's store (cNPCStore, made by GenerateNPCStore 0x103E8F0 the first time a game needs it, one
 // per planet, +0xC its PlanetID) picks the 3 spices it wants and their price factors in 0x103CD10: a shuffle of the
 // trading manager's spice list (+0x20, in place: its order is what the shuffles before left) and RandomInt(10) per
@@ -898,6 +1023,63 @@ static bool g_store_seed_fix = true;
 COOP_FIX("space.store_seed", "BUG-0747", g_store_seed_fix,
          "space: an NPC store's wanted spices and prices are drawn from a generator seeded from its planet in a session");
 static uint32_t g_stores_seeded;
+
+// upstream BUG-1615 (0.8.2.6, GitHub #224 there; ported 2026-12-03, BUG-9384): GeneratePlanetsForStar leaves
+// cPlanetRecord::mSpiceGen (+0x198) zero. The spice is picked when a player first enters the system (cPlanet::SetRecord
+// 0xC718F0 -> AssignPlanetSpice 0x103CA50) with RandomFloat of the global generator over trading->mSpices (+0x20) in
+// its current order (FillNPCStore shuffles it in place): two players got different spice on the same planet. In a
+// session the list is built and sorted first and the draw is seeded from the PlanetID (+0x184).
+using AssignPlanetSpice_t = void(SK_THISCALL*)(void*, void*, uint8_t);
+static AssignPlanetSpice_t o_AssignPlanetSpice;
+static uintptr_t a_BuildSpiceCommodities;
+static bool g_spice_seed_fix = true;
+COOP_FIX("space.spice_seed", "BUG-9384", g_spice_seed_fix,
+         "space: a planet's spice is picked from a generator seeded from its PlanetID, over a sorted spice list (upstream BUG-1615)");
+static uint32_t g_spices_seeded;
+
+static void sort_trading_spices(void* trading)
+{
+    if (!trading || IsBadReadPtr(trading, 0x30))
+        return;
+    auto* kb = F<spacelogic::SpiceKey*>(trading, 0x20);
+    auto* ke = F<spacelogic::SpiceKey*>(trading, 0x24);
+    if (kb == ke && a_BuildSpiceCommodities) {
+        thiscall<void>(a_BuildSpiceCommodities, trading);
+        kb = F<spacelogic::SpiceKey*>(trading, 0x20);
+        ke = F<spacelogic::SpiceKey*>(trading, 0x24);
+    }
+    if (kb && ke > kb && ke - kb <= 64 && !IsBadWritePtr(kb, (ke - kb) * sizeof(spacelogic::SpiceKey)))
+        spacelogic::sort_spice_keys(kb, ke);
+}
+
+static void SK_THISCALL h_AssignPlanetSpice(void* trading, void* rec, uint8_t force)
+{
+    GenState& g = gen();
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+    gen_unwind(g, sp); // BUG-1074
+    if (!g_spice_seed_fix || !connected() || g.generating || !trading || !rec || IsBadReadPtr(rec, 0x1A4)) {
+        o_AssignPlanetSpice(trading, rec, force);
+        return;
+    }
+    uint32_t s0 = F<uint32_t>(rec, 0x198), s1 = F<uint32_t>(rec, 0x19C), s2 = F<uint32_t>(rec, 0x1A0);
+    uint32_t planet = F<uint32_t>(rec, 0x184);
+    if (((s0 || s1 || s2) && !force) || !planet) {
+        o_AssignPlanetSpice(trading, rec, force);
+        return;
+    }
+    sort_trading_spices(trading);
+    g.rng = spacelogic::spice_seed(planet);
+    uint32_t seed = g.rng;
+    g_gen_thread_shared = GetCurrentThreadId();
+    g.draws = g.hash = g.other = 0;
+    g.gen_sp = sp;
+    g.generating = true;
+    o_AssignPlanetSpice(trading, rec, force);
+    g.generating = false;
+    g_spices_seeded++;
+    H->log(M, SK_INFO, "space: spice of planet %08X seeded (%08X, %u draws, force=%u): %08X (upstream BUG-1615)", planet,
+           seed, g.draws, (unsigned)force, F<uint32_t>(rec, 0x198));
+}
 
 static void SK_THISCALL h_StoreFill(void* trading, void* own_spice)
 {
@@ -917,15 +1099,7 @@ static void SK_THISCALL h_StoreFill(void* trading, void* own_spice)
         o_StoreFill(trading, own_spice);
         return;
     }
-    struct Key {
-        uint32_t i, t, g;
-    };
-    Key* kb = F<Key*>(trading, 0x20);
-    Key* ke = F<Key*>(trading, 0x24);
-    if (kb && ke > kb && ke - kb <= 64 && !IsBadWritePtr(kb, (ke - kb) * sizeof(Key)))
-        std::sort(kb, ke, [](const Key& a, const Key& b) {
-            return a.i != b.i ? a.i < b.i : a.t != b.t ? a.t < b.t : a.g < b.g;
-        });
+    sort_trading_spices(trading); // (upstream BUG-1615: also builds the list when it is empty)
     uint32_t planet = F<uint32_t>(store, 0xC);
     g.rng = (planet * 0x9E3779B1u ^ 0x570AE5EDu) | 1u;
     uint32_t seed = g.rng;
@@ -937,9 +1111,9 @@ static void SK_THISCALL h_StoreFill(void* trading, void* own_spice)
     g.generating = false;
     g_stores_seeded++;
     char wants[160] = "";
-    Key* wk = F<Key*>(store, 0x60);
+    auto* wk = F<spacelogic::SpiceKey*>(store, 0x60);
     float* wp = F<float*>(store, 0x9C);
-    if (wk && wp && !IsBadReadPtr(wk, 3 * sizeof(Key)) && !IsBadReadPtr(wp, 12))
+    if (wk && wp && !IsBadReadPtr(wk, 3 * sizeof(spacelogic::SpiceKey)) && !IsBadReadPtr(wp, 12))
         snprintf(wants, sizeof wants, "%08X %.0f, %08X %.0f, %08X %.0f", wk[0].i, wp[0], wk[1].i, wp[1], wk[2].i, wp[2]);
     H->log(M, SK_INFO, "space: the NPC store of planet %08X seeded (%08X, %u draws): wants %s (BUG-0747)", planet, seed,
            g.draws, wants);
@@ -979,22 +1153,51 @@ static void SK_THISCALL h_RequirePlanets(void* sm, void* star, void* p3)
     int home0 = emp0 ? (int)(F<uint32_t>(emp0, 0xB0) == F<uint32_t>(star, 0x70)) : -1;
     // the second argument goes to GeneratePlanetsForStar as a planet template (a forced kind for
     // one planet of the star's tech level: +0 kind, +4 tech level mask, +8 flags); the caller
+    uint32_t star_id = F<uint32_t>(star, 0x70);
     uint32_t tpl[3] = {0, 0, 0};
-    if (p3 && !IsBadReadPtr(p3, 12))
+    void* eff_p3 = p3;
+    bool applied_from_peer = false;
+    if (p3 && !IsBadReadPtr(p3, 12)) {
         memcpy(tpl, p3, 12);
+    } else if (g_star_gen_sync_fix && connected() && in_space()) { // upstream BUG-1614: a peer's mission inputs
+        uint32_t synced_flags = flags0;
+        uint32_t synced_tpl[3] = {0, 0, 0};
+        bool use_tpl = false;
+        if (g_star_gen.apply_to_call(spaceext::world_epoch(), star_id, false, synced_flags, synced_tpl, use_tpl)) {
+            if (!IsBadWritePtr((uint8_t*)star + 0x5C, 4))
+                F<uint32_t>(star, 0x5C) = synced_flags;
+            flags0 = synced_flags;
+            if (use_tpl) {
+                memcpy(tpl, synced_tpl, 12);
+                eff_p3 = tpl;
+            }
+            applied_from_peer = true;
+            g_star_gen_applied++;
+            H->log(M, SK_INFO, "space: star %08X generated with another player's inputs (f1000=%d tpl=[%08X %08X %08X], "
+                               "upstream BUG-1614)", star_id, (int)((synced_flags & 0x1000u) != 0), tpl[0], tpl[1], tpl[2]);
+        }
+    }
     void* caller = __builtin_return_address(0);
+    g.star_seed = g.rng; // upstream BUG-1615: the names' seeds
+    g.name_seq = 0;
     g.draws = g.hash = g.other = 0;
     g.gen_sp = sp;
     g.generating = true;
-    o_RequirePlanets(sm, star, p3);
+    o_RequirePlanets(sm, star, eff_p3);
     g.generating = false;
     g_planets_seeded++;
+    if (g_star_gen_sync_fix && connected() && in_space() && !applied_from_peer && p3 && !IsBadReadPtr(p3, 12) &&
+        F<uint8_t>(star, 0xAC) > 0) {
+        spacelogic::StarGenParams sg{star_id, (uint8_t)(1u | ((flags0 & 0x1000u) ? 2u : 0u)), {tpl[0], tpl[1], tpl[2]}};
+        if (g_star_gen.note(spaceext::world_epoch(), sg))
+            send_star_gen(sg);
+    }
     H->log(M, SK_INFO,
            "space: planets of star %08X generated (seeded %08X): %d (tech %u->%u flags %08X->%08X pending=%d "
            "empire=%08X %s home=%d draws=%u hash=%08X other=%u template=%p [%08X %08X %08X] from=%p)",
            F<uint32_t>(star, 0x70), seed, (int)F<uint8_t>(star, 0xAC), tech0, F<uint32_t>(star, 0x4C), flags0,
            F<uint32_t>(star, 0x5C), (int)pending, pol0, emp0 ? "made" : "not made", home0, g.draws, g.hash, g.other,
-           p3, tpl[0], tpl[1], tpl[2], caller);
+           eff_p3, tpl[0], tpl[1], tpl[2], caller);
     // each planet record: kind +0x28, flags +0x2C, the terrain scores +0xB0/+0xB4, tech +0x194
     std::string recs;
     void** rb = F<void**>(star, 0x84);
@@ -1907,10 +2110,18 @@ void tick(double now)
     gift_owed_tick();        // BUG-0226
     if (!in_space() || !connected())
         return;
+    bool new_partner = false;
     if (C.partners)
-        for (auto& p : C.partners())
+        for (auto& p : C.partners()) {
+            new_partner |= g_gen_told.insert(p.id).second;
             if (uint32_t s = star_of(p.place))
                 g_last_star[p.id] = s;
+        }
+    if (new_partner && g_star_gen_sync_fix) { // upstream BUG-1614: a player who joins gets the kept inputs
+        g_star_gen.sync_epoch(spaceext::world_epoch());
+        for (auto& [sid, sg] : g_star_gen.entries)
+            send_star_gen(sg);
+    }
     down_tick(now);
     respawn_tick(now);
     terra_tick(now);
@@ -1974,6 +2185,8 @@ void draw_overlay()
 
 void on_session_end()
 {
+    g_star_gen.clear(); // upstream BUG-1614
+    g_gen_told.clear();
     if (g_down) {
         g_down = false;
         clear_down_invincible();
@@ -2037,10 +2250,21 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
         H->hook_create(M, (void*)rf, (void*)h_RandomFloat, (void**)&o_RandomFloat) == 0 &&
         H->hook_create(M, (void*)rn, (void*)h_RandomName, (void**)&o_RandomName) == 0)
         H->hook_create(M, (void*)rp, (void*)h_RequirePlanets, (void**)&o_RequirePlanets);
+    a_BuildSpiceCommodities = S("SporeCoop::cSpaceTrading_BuildSpiceCommodities"); // upstream BUG-1615
     if (uintptr_t sf = S("SporeCoop::cSpaceTrading_FillNPCStore"); sf && o_RandomInt) // BUG-0747
         H->hook_create(M, (void*)sf, (void*)h_StoreFill, (void**)&o_StoreFill);
+    if (uintptr_t as = S("Simulator::cSpaceTrading::AssignPlanetSpice"); as && o_RandomFloat) // upstream BUG-1615
+        H->hook_create(M, (void*)as, (void*)h_AssignPlanetSpice, (void**)&o_AssignPlanetSpice);
     if (uintptr_t prof = S("cStarRecord_GetSpeciesProfile"))
         H->hook_create(M, (void*)prof, (void*)h_SpeciesProfile, (void**)&o_SpeciesProfile);
+    if (o_RandomInt) { // upstream BUG-1614 (only with the seeded generation in)
+        if (uintptr_t mprof = S("Editors::cSpeciesManager::GetSpeciesProfile"))
+            H->hook_create(M, (void*)mprof, (void*)h_MgrSpeciesProfile, (void**)&o_MgrSpeciesProfile);
+        if (uintptr_t pp = S("Simulator::cStarManager::PickPlantSpecies"))
+            H->hook_create(M, (void*)pp, (void*)h_PickPlantSpecies, (void**)&o_PickPlantSpecies);
+        if (uintptr_t pa = S("Simulator::cStarManager::PickAnimalSpecies"))
+            H->hook_create(M, (void*)pa, (void*)h_PickAnimalSpecies, (void**)&o_PickAnimalSpecies);
+    }
     if (a_TerraA && a_TerraW && a_TerraT) {
         H->hook_create(M, (void*)a_TerraA, (void*)h_TerraA, (void**)&o_Terra[0]);
         H->hook_create(M, (void*)a_TerraW, (void*)h_TerraW, (void**)&o_Terra[1]);
@@ -2154,10 +2378,12 @@ std::string status()
     snprintf(b, sizeof b,
              "space co-op: down=%d rescues=%u lost=%u raids=%u raids_told=%u raid_bonus=%u missions_sent=%u "
              "tools_got=%u terra_sent=%u terra_got=%u terra_enabled=%u terra_rec_sent=%u terra_rec_got=%u terra_rec_set=%u terra_rec_skipped=%u gifts_sent=%u gifts_got=%u jumps=%u planets_seeded=%u stores_seeded=%u galaxy_msgs_skipped=%u respawns_forced=%u "
-             "partners_here=%u partners_down=%u bad_origin=%u disable_off=%u\n",
+             "partners_here=%u partners_down=%u bad_origin=%u disable_off=%u star_gen_tx=%u star_gen_rx=%u "
+             "star_gen_applied=%u spices_seeded=%u names_seeded=%u\n",
              (int)g_down, g_rescues, g_lost, g_raids_seen, g_raids_told, g_raid_bonus, g_missions_sent, g_tools_got,
              g_terra_sent, g_terra_got, g_terra_enabled, g_terra_rec_sent, g_terra_rec_got, g_terra_rec_set, g_terra_rec_skipped, g_gifts_sent, g_gifts_got, g_jumps, g_planets_seeded, g_stores_seeded, g_galaxy_msgs_skipped, g_respawns_forced,
-             (unsigned)partners_here().size(), (unsigned)g_partner_down.size(), g_bad_origin, g_disable_off);
+             (unsigned)partners_here().size(), (unsigned)g_partner_down.size(), g_bad_origin, g_disable_off, g_star_gen_tx,
+             g_star_gen_rx, g_star_gen_applied, g_spices_seeded, g_names_seeded);
     return b + spaceext::status_all();
 }
 
@@ -2402,6 +2628,36 @@ std::string debug(const std::vector<std::string>& a)
         return b;
     }
     if (a[0] == "planets") { // tests: the loaded planets of the system (cStarManager +0x50, on screen or not)
+        if (a.size() > 1) {  // upstream BUG-1615 (BUG-9384): `coop.space planets detail` or `coop.space planets <StarID>`: id, kind, spice, name
+            uint32_t sid = a[1] == "detail" ? star_of(C.my_place ? C.my_place() : 0)
+                                            : (uint32_t)strtoul(a[1].c_str(), nullptr, 16);
+            void* star = sid ? star_record(sid) : nullptr;
+            if (!star || IsBadReadPtr(star, 0xB0))
+                return "no such star";
+            void** rb = F<void**>(star, 0x84);
+            void** re = F<void**>(star, 0x88);
+            std::string out;
+            for (void** q = rb; q && q < re && q - rb < 16; q++) {
+                void* r = *q;
+                if (!r || IsBadReadPtr(r, 0x1A4))
+                    continue;
+                std::string pname = "-";
+                const wchar_t* nb = F<const wchar_t*>(r, 0x18);
+                const wchar_t* ne = F<const wchar_t*>(r, 0x1C);
+                if (nb && ne > nb && ne - nb <= 64 && !IsBadReadPtr(nb, (size_t)(ne - nb) * 2)) {
+                    int n = WideCharToMultiByte(CP_UTF8, 0, nb, (int)(ne - nb), nullptr, 0, nullptr, nullptr);
+                    if (n > 0 && n < 256) {
+                        pname.resize((size_t)n);
+                        WideCharToMultiByte(CP_UTF8, 0, nb, (int)(ne - nb), &pname[0], n, nullptr, nullptr);
+                    }
+                }
+                char one[320];
+                snprintf(one, sizeof one, "%08X:k%d:sp%08X:%s ", F<uint32_t>(r, 0x184), F<int>(r, 0x28),
+                         F<uint32_t>(r, 0x198), pname.c_str());
+                out += one;
+            }
+            return out.empty() ? "none" : out;
+        }
         std::string out;
         for (auto& e : nav_entries())
             if (e.key.size() == 9 && (e.key[0] == 'P' || e.key[0] == 'C'))

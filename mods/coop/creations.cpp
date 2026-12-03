@@ -1,3 +1,4 @@
+#include "gamefixes.h"
 #include "creations.h"
 #include "cellsync.h"
 #include "creature_hp.h"
@@ -685,8 +686,10 @@ static bool decode_run(const std::vector<uint8_t>& m, size_t& j, uint8_t& last, 
 
 // the model's part references of `group`. A part key is written as its group (little endian) and
 // the instance right after it; byte runs are packed (0xFE n = the byte before, n more times; a 0xFE
-// byte is written 0xFE 0x00) and an id with a run inside it is skipped. Only entries whose slot and
-// parent are plausible count: docs/re/creations.md#creations-unknown-parts
+// byte is written 0xFE 0x00). Upstream BUG-1616 (0.8.2.8, ported 2026-12-03, BUG-9384): decode byte runs inside the id too (e.g. C&C parts 0x3E3A3A37
+// and 0x78BBEE40 have repeated adjacent bytes / leading 0x40), marking them safe=false for in-place
+// bem patching while exposing them to add_part_descs, unknown_part_ids, and runtime substitution.
+// Only entries whose slot and parent are plausible count: docs/re/creations.md#creations-unknown-parts
 // The group's least significant byte (0x00 for the part groups) is often encoded as a run (the byte
 // before, repeated), so the scan matches the group's last three bytes and reads the id after them:
 // a model has 33 parts, and looking for the literal 4 bytes finds only the one whose 0x00 is literal.
@@ -694,23 +697,61 @@ static std::vector<PartRef> model_part_refs(const std::vector<uint8_t>& m, uint3
 {
     std::vector<PartRef> out;
     uint8_t g[3] = {(uint8_t)(group >> 8), (uint8_t)(group >> 16), (uint8_t)(group >> 24)};
-    for (size_t i = 0; i + 15 <= m.size(); i++) {
+    for (size_t i = 0; i + 12 <= m.size(); i++) {
         if (m[i] != g[0] || m[i + 1] != g[1] || m[i + 2] != g[2])
             continue;
         uint8_t id[4];
         int got = 0;
         size_t j = i + 3;
+        uint8_t last = g[2];
         bool ok = true;
+        bool had_run = false;
         while (got < 4 && j < m.size()) {
             if (m[j] == 0xFE) {
-                if (j + 1 >= m.size() || m[j + 1] != 0) { // a run inside the id: not a part id we can read
+                if (j + 1 >= m.size()) {
                     ok = false;
                     break;
                 }
-                id[got++] = 0xFE;
-                j += 2;
-            } else
-                id[got++] = m[j++];
+                unsigned run = m[j + 1];
+                if (run == 0) {
+                    id[got++] = 0xFE;
+                    last = 0xFE;
+                    j += 2;
+                } else {
+                    // BUG-1616: decode RLE byte run inside the part id (e.g. 0x40 leading or repeated bytes).
+                    // If the run spills past byte 3 of the id into the slot field, reject this scan match
+                    // only if we cannot continue decoding slot+parent cleanly.
+                    had_run = true;
+                    j += 2;
+                    unsigned used = 0;
+                    while (used < run && got < 4) {
+                        id[got++] = last;
+                        used++;
+                    }
+                    if (used < run) {
+                        // Remainder of the run feeds directly into the following slot/parent bytes.
+                        uint8_t f[8];
+                        int fgot = 0;
+                        while (used < run && fgot < 8) {
+                            f[fgot++] = last;
+                            used++;
+                        }
+                        uint32_t v = id[0] | (id[1] << 8) | (id[2] << 16) | ((uint32_t)id[3] << 24);
+                        if (v && (fgot == 8 || decode_run(m, j, last, f + fgot, 8 - fgot))) {
+                            uint32_t slot = f[0] | (f[1] << 8) | (f[2] << 16) | ((uint32_t)f[3] << 24);
+                            uint32_t parent = f[4] | (f[5] << 8) | (f[6] << 16) | ((uint32_t)f[7] << 24);
+                            if ((slot == 0xFFFFFFFFu || slot < kMaxPartSlot) &&
+                                (parent == 0xFFFFFFFFu || parent < kMaxPartSlot))
+                                out.push_back({v, i + 3, j - (i + 3), false});
+                        }
+                        ok = false;
+                        break;
+                    }
+                }
+            } else {
+                last = m[j++];
+                id[got++] = last;
+            }
         }
         if (!ok || got != 4)
             continue;
@@ -718,8 +759,7 @@ static std::vector<PartRef> model_part_refs(const std::vector<uint8_t>& m, uint3
         size_t at = i + 3, len = j - at;
         // the slot and parent follow the id in the same byte-run stream
         uint8_t f[8];
-        uint8_t last = id[3];
-        bool safe = !(j + 1 < m.size() && m[j] == 0xFE && m[j + 1] != 0); // a run repeats the id's last byte
+        bool safe = !had_run && !(j + 1 < m.size() && m[j] == 0xFE && m[j + 1] != 0); // a run repeats the id's last byte
         if (!v || !decode_run(m, j, last, f, 8))
             continue;
         uint32_t slot = f[0] | f[1] << 8 | f[2] << 16 | (uint32_t)f[3] << 24;
@@ -1488,8 +1528,21 @@ static unsigned ensure_content(std::vector<dbpf::Record>& recs, ModelKind k, con
     align_species_data(recs, k, before, unknown, whose); // BUG-0559: its creaturedata the same
     if (n)
         told_substituted(n, g_parts_fallback - fb0, whose);
-    // what is still unknown after substitution is refused
+    // what is still unknown after substitution is refused unless the EditorRigblock::Load guard (gamefixes, BUG-9381)
+    // substitutes it when the model is built (upstream BUG-1616: run-packed part ids that cannot be patched in place)
     std::vector<uint32_t> remaining = unknown_part_ids(recs, k);
+    if (!remaining.empty() && gamefixes::rigblock_part_guard_active()) {
+        uint32_t group = part_group(k);
+        std::vector<uint32_t> unguarded;
+        for (uint32_t id : remaining) {
+            if (runtime_part_substitute(id, group) != 0)
+                H->log(M, SK_INFO, "creations: %s: part %08X (group %08X) cannot be patched in place: it is substituted "
+                                   "when the model is built (upstream BUG-1616)", whose.c_str(), id, group);
+            else
+                unguarded.push_back(id);
+        }
+        remaining = std::move(unguarded);
+    }
     if (kind_paints(k)) {
         std::vector<uint32_t> paints = unknown_paint_ids(recs);
         remaining.insert(remaining.end(), paints.begin(), paints.end());

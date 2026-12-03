@@ -470,3 +470,6 @@ SporeCoop::SaveGame_Clock ; BUG-9382: upstream BUG-1365's save timing check is o
 SporeCoop::TribeNouns_Cb3 ; BUG-9382: upstream BUG-1233's species list guard is off on GOG 2016
 SporeCoop::TribeNouns_Cb4 ; BUG-9382: upstream BUG-1233's species list guard is off on GOG 2016
 SporeCoop::ItemViewer_CreateModel ; BUG-9383: upstream BUG-1622's City Planner preview guard is off on GOG 2016
+SporeCoop::TribeStage_Graduate ; the end of Tribe's City Hall cinematic guard (tribe.city_hall_cinematic) is off (BUG-9384)
+SporeCoop::cSpaceTrading_BuildSpiceCommodities ; BUG-9384: upstream BUG-1614 / BUG-1615's Space planet seeding additions are off on GOG 2016
+SporeCoop::SaveGame_MessageHandler ; BUG-9384: upstream BUG-1413's retry of a dropped save is off on GOG 2016

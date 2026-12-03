@@ -3127,6 +3127,75 @@ static void SK_THISCALL h_AddSegment(void* totem, int kind, const void* color)
     }
 }
 
+// ---- upstream SporeCoop BUG-1325 (0.7.15.4), ported 2026-12-03 (BUG-9384, decision 9A A): the end of Tribe's graduation.
+// After the City Hall editor TribeStage_EnterUpdate (state 7) calls TribeStage_Graduate 0xCDD0F0 once: it destroys the
+// player tribe's food mat (+0x260), takes the village down for Civ and plays TRG2CVG_ShowCityHall with no queue flag, so
+// while another cinematic plays the manager drops it. Its end message submits the vehicle editor; without it the stage
+// stays in Tribe with the advance button up, and the next advance runs Graduate again, which faulted in DestroyInstance
+// on the null mat (upstream lab 20261119-120449: the first NPC tribe's TRG_PRE_FirstTribeAppears was playing).
+// tribe.city_hall_cinematic: a cinematic playing when Graduate starts is ended first (the game's EndCinematic, as its OK
+// does). The second layer (a graduation that runs again) is gamefixes' game.destroy_null (BUG-9381).
+static bool g_city_hall_cine_fix = true;
+COOP_FIX("tribe.city_hall_cinematic", "BUG-9384", g_city_hall_cine_fix,
+         "tribe: the end of Tribe's City Hall cinematic plays even when another cinematic plays at that moment (upstream BUG-1325)");
+constexpr uint32_t kShowCityHallId = 0x10792A72u; // registry id (FNV of the lower-case name) of TRG2CVG_ShowCityHall
+using Graduate_t = void(__fastcall*)(void*);
+static Graduate_t o_Graduate;
+static uint32_t g_graduations, g_graduations_no_mat, g_cines_ended, g_city_hall_played, g_city_hall_missed;
+static uint32_t g_grad_ended_id, g_grad_after_id;
+static std::string g_grad_plant; // tests: a cinematic the next graduation starts first (as FirstTribeAppears did)
+
+static void __fastcall h_Graduate(void* stage)
+{
+    g_graduations++;
+    void* pt = native_player_tribe();
+    bool mat = pt && skg::readable((uint8_t*)pt + 0x260, 4) && F<void*>(pt, 0x260);
+    if (!mat && g_graduations_no_mat++ < 5)
+        H->log(M, SK_WARN, "tribe: the end of Tribe runs again (graduation %u) and the player tribe has no food mat any "
+                           "more: the City Hall editor came twice (upstream BUG-1325)", g_graduations);
+    if (!g_grad_plant.empty()) { // tests (coop.tribe gradcine <name>): the race on demand
+        uintptr_t get = H->sym("Simulator::cCinematicManager::Get"), play = H->sym("Simulator::cCinematicManager::PlayCinematic");
+        void* cm = get ? skg::cdecl_call<void*>(get) : nullptr;
+        if (cm && play)
+            thiscall<int>(play, cm, g_grad_plant.c_str(), 1, 0, 0, 0, 0);
+        H->log(M, SK_INFO, "tribe: tests: %s started right before the graduation (now %08X)", g_grad_plant.c_str(), world::cinematic_id());
+        g_grad_plant.clear();
+    }
+    if (g_city_hall_cine_fix && world::cinematic_playing()) {
+        g_grad_ended_id = world::cinematic_id();
+        if (world::end_cinematic("when the end of Tribe starts (its City Hall cinematic would not play, upstream BUG-1325)"))
+            g_cines_ended++;
+    }
+    o_Graduate(stage);
+    g_grad_after_id = world::cinematic_id();
+    if (g_grad_after_id == kShowCityHallId)
+        g_city_hall_played++;
+    else
+        g_city_hall_missed++;
+    if (g_graduations <= 10)
+        H->log(M, g_grad_after_id == kShowCityHallId ? SK_INFO : SK_WARN,
+               "tribe: the end of Tribe (graduation %u): the City Hall's cinematic %s (playing %08X)", g_graduations,
+               g_grad_after_id == kShowCityHallId ? "plays" : "did not start: no vehicle editor will follow", g_grad_after_id);
+}
+
+static std::string graduation_cmd(const std::vector<std::string>& a)
+{
+    if (a.size() >= 2 && a[0] == "gradcine") {
+        g_grad_plant = a[1];
+        return "armed: the next graduation starts " + g_grad_plant + " first";
+    }
+    uintptr_t null_from = 0;
+    unsigned nulls = gamefixes::destroy_nulls(&null_from);
+    char b[400];
+    snprintf(b, sizeof b,
+             "graduation: hooked=%d runs=%u without_mat=%u other_cinematics_ended=%u (last %08X) city_hall_played=%u "
+             "city_hall_missed=%u last_after=%08X planted=%s fix=%d null_destroys_skipped=%u (last from %08X)",
+             (int)(o_Graduate != nullptr), g_graduations, g_graduations_no_mat, g_cines_ended, g_grad_ended_id,
+             g_city_hall_played, g_city_hall_missed, g_grad_after_id, g_grad_plant.empty() ? "-" : g_grad_plant.c_str(),
+             (int)g_city_hall_cine_fix, nulls, (unsigned)null_from);
+    return b;
+}
+
 bool init(const SkHost* host, SkMod* mod, Ctx ctx)
 {
     H = host;
@@ -3244,6 +3313,8 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     coop_init();
     savestrip::add_filter(save_filter); // BUG-0495
     savestrip::add_save_hooks(save_start, save_end);
+    if (uintptr_t a = H->sym("SporeCoop::TribeStage_Graduate")) // upstream BUG-1325 (optional)
+        H->hook_create(M, (void*)a, (void*)h_Graduate, (void**)&o_Graduate);
     return true;
 }
 
@@ -15003,6 +15074,8 @@ std::string debug(const std::vector<std::string>& a)
     }
     // form_species: tests (upstream BUG-1233 / 1238 / 1392, BUG-9382): the species list guard's switches, counts and its
     // reading of the NPC tribe controller now
+    if (!a.empty() && (a[0] == "graduation" || a[0] == "gradcine")) // upstream BUG-1325 (BUG-9384)
+        return graduation_cmd(a);
     if (!a.empty() && a[0] == "form_species") {
         void* ctrl = a_NpcCtrl ? skg::cdecl_call<void*>(a_NpcCtrl) : nullptr;
         FormSpecies s;

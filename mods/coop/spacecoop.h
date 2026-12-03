@@ -82,4 +82,7 @@ std::string debug(const std::vector<std::string>& args);
 void set_raid_listener(std::function<void(void* mission, uint32_t place, int state)> fn);
 
 void give_up_now(); // BUG-9118: the own downed founder / disabled ship gives up (tests: coop.giveup)
+// upstream BUG-1614 (BUG-9384): a peer's RequirePlanetsForStar mission template and 0x1000 flag (K_STAR_GEN 82)
+void on_star_gen(uint8_t origin, uint32_t star, uint8_t flags, const uint32_t tpl[3]);
+
 } // namespace spacecoop

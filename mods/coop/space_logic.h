@@ -155,4 +155,130 @@ inline OwedAction owed_action(const WorldLedger& l, const WorldTag& t, uint32_t 
 }
 constexpr size_t kOwedKeepMax = 32; // owed items kept for another game: the oldest go beyond this
 
+// ---- upstream SporeCoop BUG-1614 / BUG-1615 (0.8.2.6), ported 2026-12-03 (BUG-9384)
+// BUG-1614: Space star generation inputs that a mission/tutorial caller of RequirePlanetsForStar
+// (such as 0x00C5FBB1) can alter on one player's copy (a non-null p3 template and/or clearing
+// star +0x5C bit 0x1000). Cached per Space world epoch so another player who later flies to the
+// same unvisited star with p3 == nullptr applies the exact same template and 0x1000 flag.
+struct StarGenParams {
+    uint32_t star = 0;
+    uint8_t flags = 0; // bit 0: has_tpl, bit 1: star +0x5C bit 0x1000
+    uint32_t tpl[3] = {0, 0, 0};
+
+    bool has_tpl() const { return (flags & 1u) != 0; }
+    bool flag_1000() const { return (flags & 2u) != 0; }
+    bool operator==(const StarGenParams& o) const
+    {
+        return star == o.star && flags == o.flags && tpl[0] == o.tpl[0] && tpl[1] == o.tpl[1] && tpl[2] == o.tpl[2];
+    }
+};
+
+struct StarGenCache {
+    static constexpr size_t kMax = 512;
+    uint32_t epoch = 0;
+    std::map<uint32_t, StarGenParams> entries;
+
+    void clear()
+    {
+        epoch = 0;
+        entries.clear();
+    }
+
+    void sync_epoch(uint32_t ep)
+    {
+        if (ep != epoch) {
+            entries.clear();
+            epoch = ep;
+        }
+    }
+
+    // Record star generation parameters for `ep`. Returns true if new or changed.
+    bool note(uint32_t ep, const StarGenParams& p)
+    {
+        if (!p.star || (!p.has_tpl() && p.flag_1000()))
+            return false;
+        sync_epoch(ep);
+        auto it = entries.find(p.star);
+        if (it != entries.end()) {
+            if (it->second == p)
+                return false;
+            it->second = p;
+            return true;
+        }
+        if (entries.size() >= kMax)
+            entries.erase(entries.begin());
+        entries[p.star] = p;
+        return true;
+    }
+
+    bool lookup(uint32_t ep, uint32_t star, StarGenParams& out) const
+    {
+        if (!star || ep != epoch)
+            return false;
+        auto it = entries.find(star);
+        if (it == entries.end())
+            return false;
+        out = it->second;
+        return true;
+    }
+
+    // Apply cached peer generation inputs before a local RequirePlanetsForStar call whose caller
+    // passed p3 == nullptr. Updates bit 0x1000 of star_flags and sets out_use_tpl / out_tpl.
+    bool apply_to_call(uint32_t ep, uint32_t star, bool caller_has_tpl, uint32_t& star_flags, uint32_t out_tpl[3],
+                       bool& out_use_tpl) const
+    {
+        out_use_tpl = false;
+        if (caller_has_tpl)
+            return false;
+        StarGenParams rec;
+        if (!lookup(ep, star, rec))
+            return false;
+        if (rec.flag_1000())
+            star_flags |= 0x1000u;
+        else
+            star_flags &= ~0x1000u;
+        if (rec.has_tpl()) {
+            out_tpl[0] = rec.tpl[0];
+            out_tpl[1] = rec.tpl[1];
+            out_tpl[2] = rec.tpl[2];
+            out_use_tpl = true;
+        }
+        return true;
+    }
+};
+
+// ---------------- deterministic planet spice & name seeding (BUG-1615, GitHub #224) ----------------
+// AssignPlanetSpice (0x103CA50) runs lazily on system entry (cPlanet::SetRecord 0xC718F0),
+// outside RequirePlanetsForStar, drawing RandomFloat from the global RNG over trading->mSpices
+// (+0x20), which FillNPCStore (0x103CD10) shuffles in place. Seeding from PlanetID and sorting
+// mSpices before the roll gives every player the same spice color on the same planet.
+struct SpiceKey {
+    uint32_t i, t, g;
+};
+
+inline void sort_spice_keys(SpiceKey* b, SpiceKey* e)
+{
+    if (!b || !e || e <= b)
+        return;
+    std::sort(b, e, [](const SpiceKey& a, const SpiceKey& c) {
+        return a.i != c.i ? a.i < c.i : a.t != c.t ? a.t < c.t : a.g < c.g;
+    });
+}
+
+inline uint32_t spice_seed(uint32_t planet_id)
+{
+    return (planet_id * 0x9E3779B1u ^ 0x53504943u) | 1u;
+}
+
+// GenerateRandomName (0x5ED000) inside GeneratePlanetsForStar checks a per-session used-names
+// set and retries on collisions, so its draw count varies. Routing its draws to a dedicated
+// per-call generator seeded from (star_seed, name_seq, kind) keeps planet geometry/count
+// untouched while giving players with the same locale identical planet names.
+inline uint32_t planet_name_seed(uint32_t star_seed, uint32_t seq, uint32_t kind)
+{
+    uint32_t h = star_seed ^ (seq * 0x9E3779B1u) ^ (kind * 0x85EBCA6Bu);
+    h = (h ^ (h >> 16)) * 0x27D4EB2Du;
+    return (h ^ (h >> 15)) | 1u;
+}
+
 } // namespace spacelogic
