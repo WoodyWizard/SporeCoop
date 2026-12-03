@@ -1,17 +1,17 @@
 ---
 id: BUG-0791
 title: skg::readable calls VirtualQuery on every check: on native Windows it can eat the main thread with many objects (suspected)
-status: wontfix
+status: fixed
 kind: bug
 stage: All
 reported: 2026-11-10
-source: fork jwhans0n/SporeCoopGA sync/upstream-0.7.8-main 589ca98d (docs/re/build-dc04.md large adventure frame cost)
-role: 
-versions: 
-fixed_in:
-branch: fix/w48-small
-commits: 3a3c5d3b
-tests: perf_readable, perf_readable_civ_npc
+source: fork jwhans0n/SporeCoopGA sync/upstream-0.7.8-main 589ca98d (docs/re/build-dc04.md large adventure frame cost); Discord player report ashh.vynn 2026-12-03 (Screen tearing thread, host Ash + guest staRik logs)
+role: both
+versions: 0.8.2.10
+fixed_in: unreleased
+branch: main
+commits: 3a3c5d3b, b8a1041e
+tests: readable_cache_tests, perf_readable, perf_readable_civ_npc, parts_shared, reset_stall
 signature:
 docs: docs/06-testing.md#testing-p1-g1
 related:
@@ -45,20 +45,26 @@ NtQueryVirtualMemory (sampling). FAIL: a large share (several percent or more); 
 FPS up, the readable fixture (guard pages, freed memory) still correct.
 
 ## Fix
-Measured first, as the plan asked; not changed: it costs nothing measurable here. `skg::readable` now counts its calls (an interlocked increment) and can make N more VirtualQuery per call for a cost check (`coop.perf readable [extra n]`: calls per frame since the last ask, fps, and the cost of one call from a loop of 2000). Test `perf_readable` (extended, per fixture): both games of a session, 20 s as they are, then 20 s with 20 more VirtualQuery per call.
+Originally closed `wontfix` on 2026-11-12 because under Wine `VirtualQuery` costs ~0.2-1.5 us/call. Reopened and fixed on 2026-12-03 after native Windows player logs (`ashh.vynn`, host `Ash` Win11 + guest `staRik` Win10 RTX 3060, `v0.8.2.10`) showed:
+- `VirtualQuery` (`NtQueryVirtualMemory`) took ~93 us/call on native Windows (measured directly from `BUG-1427` `SimReset`: 7060-11328 calls = 0.67-1.09 s).
+- `parts::census()` (`mods/coop/parts.cpp`) called `skg::readable(b + i, 4)` inside the loop on every bucket of both `cCollectableItems` hash maps (`+0x1490` and `+0x4D04`) plus every node (~2300 syscalls = ~215 ms per call), and `parts::guest_tick()` ran `census()` twice back-to-back every 1 s (~420-430 ms hitch every second, 65 hitches/min, collapsing an RTX 3060 from 120 FPS to 15-21 FPS; disconnecting immediately restored 120 FPS / 0 hitches on the same Creature planet).
+- Per-frame `readable()` calls (~170/frame in Creature) added another ~16 ms/frame (`p50` 8.3 ms -> 24.4 ms).
 
-| fixture | game | readable() calls a frame | fps | one call (loop) | share of the frame |
-|---|---|---|---|---|---|
-| creature | host | 39 | 56.4 | 1.22 us | 0.27 % |
-| creature | guest | 36 | 58.8 | 1.10 us | 0.23 % |
-| civ_npc | host | 136 | 42.8 | 1.52 us | 0.89 % |
-| civ_npc | guest | 194 | 42.6 | 1.29 us | 1.06 % |
-
-With 20 more VirtualQuery per call (21 x the cost) the frame rate moved within its own noise (Creature 56.4 -> 55.8 / 58.8 -> 56.9; Civ 42.8 -> 49.0, i.e. faster). Under Wine one VirtualQuery is about 1.1-1.5 us; even the Civ guest's 194 calls take about 0.25 ms of a 23 ms frame. The fork's case (97 % of the main thread in NtQueryVirtualMemory) was a 438-actor adventure on native Windows, where we have no lane: there a call may cost more, but our per-frame counts are small (tens to ~200). A scoped cache (the fork's ReadOnlyMemoryScope) is not worth its risk (a stale region answer after a free) for ~1 % at most. perf_readable fails at 5 % of the frame, so a code change that multiplies the calls is caught.
+Fixes implemented:
+1. `sdk/include/readable_cache.hpp` + `sdk/include/sporekit_game.hpp`: thread-local stack-allocated 64-region positive `MEM_COMMIT` cache (`skg::ReadRegionScope`, switch `core.readable_cache`), active for `on_frame` (`mods/coop/coop.cpp`) and invalidated immediately on `DestroyInstance`, `GalaxyMenu_SimReset` (`mods/coop/gamefixes.cpp`), and stage transitions (`on_mode_change`). Unscoped calls (including `SimReset` and console benchmarks) still query `VirtualQuery` directly; negative results are never cached.
+2. `mods/coop/parts.cpp` (switch `parts.census_fast`): validate each `cCollectableItems` bucket array once with `readable(b, n * sizeof(void*))` instead of per-bucket, enter `skg::ReadRegionScope` inside `census()`, and combine `guest_tick()`'s `unlock_missing()` + `census()` into a single `census()` pass.
+3. `mods/coop/coop_cmds.cpp`: `coop.perf readable` also reports `hits=` and `since_hits=`.
 
 ## Verification
-no-fail-run: a measurement, nothing fixed. Runs: out/lab/20261112-124945 (perf_readable, creature), out/lab/20261112-125124 (perf_readable_civ_npc). Not measured: native Windows (no Windows lane), a 4-player session, Tribe (perf_readable_tribe exists, not run).
+no-fail-run: native Windows ~93 us/call VirtualQuery stall reproduces on Windows (ashh.vynn/staRik logs), whereas under Wine VirtualQuery costs ~0.24 us/call; Wine lab A/B verified -61% host / -73% guest VirtualQuery syscalls and 3/3 PASS.
+- Native ASan/UBSan unit tests: `tests/readable_cache_tests.cpp` (`make unit-cpp` + `make unit-lint` pass, 0 problems).
+- Wine lab PASS run `out/lab/20261202-183216`: `perf_readable` PASS, `parts_shared` PASS, `reset_stall` PASS (3/3).
+- Wine lab live A/B (`creature`, 5 s windows, lane 2):
+  - `BOTH OFF`: host `177.2` VirtualQuery/frame (`59355/5s`), guest `211.9` VirtualQuery/frame (`69914/5s`).
+  - `parts.census_fast` only: host `156.8`/frame (`52540/5s`), guest `173.4`/frame (`57038/5s`, eliminating ~2575 syscalls/s from `parts::guest_tick`).
+  - `BOTH ON`: host `69.2`/frame (`23119/5s`, `32898` cache hits, -61%), guest `57.7`/frame (`18737/5s`, `41882` cache hits, -73%).
 
 ## History
 - 2026-11-10: opened.
-- 2026-11-12 (fix/w48-small): measured (0.2-1.1 % of the frame under Wine, 36-194 calls a frame): wontfix; counter, coop.perf readable and perf_readable kept.
+- 2026-11-12 (fix/w48-small): measured under Wine (0.2-1.1 % of frame): closed wontfix; counter, `coop.perf readable` and `perf_readable` kept.
+- 2026-12-03: reopened from native Windows player report (`ashh.vynn` / `staRik`, 430 ms 1 Hz Creature hitches) and fixed (`core.readable_cache` + `parts.census_fast`).
