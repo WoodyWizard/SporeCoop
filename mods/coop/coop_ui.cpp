@@ -1038,13 +1038,17 @@ static void build_dialog()
             sui::set_visible(w, false);
     if (Win x = sui::find(root, 0xFFFFFFF2u)) {
         g_named["close"] = x;
-        sui::add_handler(x, [](Win, const sui::Msg& m) {
+        auto close_fn = [] { open(false); };
+        sui::add_handler(x, [x, close_fn](Win, const sui::Msg& m) {
             if (sui::is_click(m)) {
-                open(false);
+                trace::line("ui", "click close");
+                g_btn_native[x] = H->time_seconds();
+                close_fn();
                 return true;
             }
             return false;
         });
+        g_btn_fn[x] = close_fn; // BUG-1623: ensure X close works under input lock / modal boxes too
     }
     place_window(root);
 
@@ -1860,17 +1864,20 @@ static void refresh_lobby()
     g_row_creation = !cl.empty() && !giving && !roles && ck != 2 && cown > 0; // BUG-1289: the arrows pick a creature
     show(D.creation_prev, can);
     show(D.creation_next, can);
-    // the chat history (50 lines kept): long lines wrapped, scrolled with the arrows (BUG-0129)
+    // the chat history (50 lines kept): long lines wrapped by measured glyph width, scrolled with the arrows (BUG-0129, BUG-1623)
     std::vector<std::string> chat;
     std::vector<uint32_t> chat_col; // F2: the writer's colour of each wrapped line
     {
         std::vector<std::string> lines = A.chat ? A.chat() : std::vector<std::string>{};
         std::vector<uint32_t> cols = A.chat_colors ? A.chat_colors() : std::vector<uint32_t>{};
-        for (size_t i = 0; i < lines.size(); i++)
-            for (auto& w : notify_text::wrap(lines[i], kChatCols)) {
-                chat.push_back(w);
+        for (size_t i = 0; i < lines.size(); i++) {
+            auto wrapped = g_layout_fix ? tooltip_wrap::wrap(lines[i], 630.f, 16)
+                                        : notify_text::wrap(lines[i], kChatCols);
+            for (auto& w : wrapped) {
+                chat.push_back(std::move(w));
                 chat_col.push_back(i < cols.size() && cols[i] ? cols[i] : kWhite);
             }
+        }
     }
     const int nchat = two_rows ? 3 : 4; // BUG-1403: the creature row above the role row takes the 4th line
     g_chat_scroll = std::max(0, std::min(g_chat_scroll, (int)chat.size() - nchat));
@@ -1969,6 +1976,7 @@ static bool g_display_settings_fix = true;
 COOP_FIX("ui.display_settings", "BUG-0865", g_display_settings_fix,
          "ui: Display local settings (frame rate cap, borderless window, third-person FOV) in Settings");
 
+constexpr int kEmptyRow = -20000; // BUG-1623: page-break pad so a group header never sits orphaned on a page's last row
 constexpr int kLocalHdr = -10000;
 constexpr int kLocalFps = 10000;
 constexpr int kLocalBorderless = 10001;
@@ -1993,18 +2001,23 @@ static std::vector<int> settings_entries()
     }
     std::stable_partition(groups.begin(), groups.end(), [](const char* g) { return !strcmp(g, "All stages"); });
     std::vector<int> e;
+    auto push_hdr = [&](int hdr_id) {
+        if ((int)(e.size() % kSetRows) == kSetRows - 1)
+            e.push_back(kEmptyRow); // BUG-1623: start group on next page instead of an empty orphan header
+        e.push_back(hdr_id);
+    };
     for (const char* g : groups) {
         bool head = false;
         for (int i = 0; i < settings::kCount; i++)
             if (!strcmp(settings::kDefs[i].group, g)) {
                 if (!head)
-                    e.push_back(-i - 1);
+                    push_hdr(-i - 1);
                 head = true;
                 e.push_back(i);
             }
     }
     if (g_display_settings_fix) {
-        e.push_back(kLocalHdr);
+        push_hdr(kLocalHdr);
         e.push_back(kLocalFps);
         e.push_back(kLocalBorderless);
         e.push_back(kLocalFov);
@@ -2124,7 +2137,7 @@ static void refresh_settings()
                                    "Нажмите, чтобы изменить. Настройки «на лету» меняются и в игре."));
     for (int i = 0; i < kSetRows; i++) {
         int k = g_set_first + i;
-        bool have = k < n;
+        bool have = k < n && e[k] != kEmptyRow;
         int id = have ? e[k] : -1;
         D.set_id[i] = id;
         show(D.set_label[i], have);
@@ -2200,6 +2213,8 @@ static void refresh_settings()
     color(D.set_line, !g_set_line.empty() ? g_set_line_color : kDim);
     show(D.set_prev, pages > 1);
     show(D.set_next, pages > 1);
+    enable(D.set_prev, g_set_first > 0);
+    enable(D.set_next, g_set_first + kSetRows < n);
     show(D.set_pageno, pages > 1);
     text(D.set_pageno, std::to_string(g_set_first / kSetRows + 1) + "/" + std::to_string(pages));
 }
@@ -2756,7 +2771,11 @@ static void refresh_tooltip()
         float th = 32.f;
         float tx = std::max(12.f, std::min(kW - 12.f - tw, (br.x1 + br.x2 - tw) * 0.5f));
         float ty = br.y1 - th - 6.f;
-        if (ty < 40.f)
+        // BUG-1623: for lobby creation/give row buttons directly below the chat log (y=338..429), place the tooltip
+        // below the button so it does not cover chat lines.
+        bool lobby_below_chat = !g_settings_page && !g_space_page && !g_rivals_page && A.role() != 0 &&
+                                br.y1 >= 400.f && br.y1 <= 470.f && (br.y2 + th + 6.f <= kH - 12.f);
+        if (ty < 40.f || lobby_below_chat)
             ty = br.y2 + 6.f;
         sui::set_area(D.tip_win, {tx, ty, tx + tw, ty + th});
         sui::set_caption(D.tip_win, g_tip_shown_text);
@@ -2951,8 +2970,8 @@ static void refresh()
             } else {
                 sui::set_area(D.rivals_btn, {580, 66, 720, 98});
             }
-            bool in_stage = rivals::valid_stage(rivals::current_stage());
-            text(D.rivals_btn, in_stage ? T("Race >", "Гонка >") : T("Rivals >", "Соперники >"));
+            bool in_rivals_stage = rivals::valid_stage(rivals::current_stage()) && rivals::active_in_stage();
+            text(D.rivals_btn, in_rivals_stage ? T("Race >", "Гонка >") : T("Rivals >", "Соперники >"));
         } else if (show_sbtn) {
             sui::set_area(D.space_btn, {580, 66, 720, 98});
         }

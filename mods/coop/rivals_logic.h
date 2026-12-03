@@ -129,6 +129,17 @@ inline bool can_buy_influence_in_stage(Stage st, bool has_hook, bool is_rivals =
     return valid_stage(st) && st != Stage::Cell && has_hook && is_rivals;
 }
 
+// BUG-1623: Player relations (Declare war, Propose ally/peace) are only active when Rivals mode is enabled
+// and, during an active stage, when that stage itself runs in Rivals mode (never in Together stages).
+inline bool can_change_relations(bool any_rivals, Stage cur_stage, bool cur_stage_is_rivals)
+{
+    if (!any_rivals)
+        return false;
+    if (valid_stage(cur_stage) && !cur_stage_is_rivals)
+        return false;
+    return true;
+}
+
 inline int32_t stage_influence_buy_price(Stage st, int32_t base_price)
 {
     if (base_price <= 0)

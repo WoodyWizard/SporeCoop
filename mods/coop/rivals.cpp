@@ -40,6 +40,11 @@ COOP_FIX("rivals.core", "BUG-0794", g_rivals_core_fix,
 static bool g_protect_together_fix = true;
 COOP_FIX("rivals.protect_together_save", "BUG-1579", g_protect_together_fix,
          "rivals: suppress lobby Rivals preset when loading an existing Together save so it is never hijacked or contaminated");
+// BUG-1623: block Declare war / player relations and hide Rivals-only Race/Influence/NPC diplomacy controls in Together
+// stages; clear stale War relations when switching back to Together; give accurate Influence refusal text in Together.
+static bool g_together_relations_guard = true;
+COOP_FIX("rivals.together_guard", "BUG-1623", g_together_relations_guard,
+         "rivals: block player war/relations and hide Rivals-only race/influence/NPC diplomacy rows in Together stages");
 
 static State g_state;
 static Config g_lobby_config;            // BUG-1579: lobby's configured preset preserved across loaded Together saves
@@ -586,6 +591,9 @@ static std::string host_apply_relation(uint8_t actor, uint8_t target, RelAction 
         return "rivals.core is off";
     if (!is_host())
         return "not host";
+    if (g_together_relations_guard &&
+        !can_change_relations(g_state.config.any_rivals(), current_stage(), active_in_stage()))
+        return "Player relations are only active in Rivals stages";
     std::string ev;
     double now = now_s();
     std::string err = g_state.rel.apply_action(actor, target, action, now, &ev);
@@ -638,6 +646,9 @@ static std::string host_apply_influence(uint8_t actor, InfluenceAction action, u
     case InfluenceAction::Buy: {
         Stage st = current_stage();
         auto* hk = active_stage_hooks(st);
+        // BUG-1623: distinguish Together stage from inactive/Cell stage so players do not see "only during an active stage" while playing.
+        if (g_together_relations_guard && valid_stage(st) && st != Stage::Cell && !stage_is_rivals(st))
+            return "Influence is only available in Rivals stages";
         // BUG-1579 / RTS-11: require an active Rivals non-Cell stage with a registered resource-charging hook.
         if (!can_buy_influence_in_stage(st, hk && hk->on_buy_influence, stage_is_rivals(st)))
             return "Influence can only be bought during an active stage";
@@ -1026,6 +1037,9 @@ bool set_stage_mode(Stage s, StageMode m)
     g_together_save_suppressed = false;
     g_state.config.set_stage_mode(s, m);
     g_lobby_config.set_stage_mode(s, m);
+    if (g_together_relations_guard &&
+        (!g_state.config.any_rivals() || (s == current_stage() && m == StageMode::Together)))
+        g_state.rel.reset(); // BUG-1623: switching to Together clears stale War/proposals
     if (is_host()) {
         host_broadcast(true);
         std::string msg = std::string("Stage ") + stage_name(s) + " set to " + mode_name(m);
@@ -1043,6 +1057,8 @@ bool set_preset(Preset p)
     g_together_save_suppressed = false;
     g_state.config.apply_preset(p);
     g_lobby_config.apply_preset(p);
+    if (g_together_relations_guard && !g_state.config.any_rivals())
+        g_state.rel.reset(); // BUG-1623: switching preset to All together clears stale War/proposals
     // BUG-1558: automatically apply matching default Settings preset for All rivals / All together (never Custom)
     if (p == Preset::AllRivals || p == Preset::AllTogether)
         settings::apply_mode_preset(p == Preset::AllRivals);
@@ -1508,41 +1524,48 @@ std::vector<UiRow> ui_rows()
     // Section 2: Race Progress & Catch-up Timer (11.5)
     if (connected()) {
         Stage cur_st = current_stage();
-        if (g_state.race.catchup_active) {
-            snprintf(buf, sizeof buf, "%s: %s %s (%.0f s)", tr("RACE", "ГОНКА"),
-                     name_of(g_state.race.winner).c_str(), tr("won! Catch-up", "победил! Догон"),
-                     g_state.race.catchup_remaining_secs);
-            rows.push_back({buf, "", nullptr, kYellow});
+        bool show_race = !g_together_relations_guard ||
+                         (!valid_stage(cur_st) ? g_state.config.any_rivals() : stage_is_rivals(cur_st));
+        if (!show_race) {
+            rows.push_back({tr("Current stage: Together (no race)", "Текущий этап: Вместе (без гонки)"), "", nullptr,
+                            kDim});
         } else {
-            snprintf(buf, sizeof buf, "%s (%s)", tr("Race progress", "Прогресс гонки"),
-                     tr_stage(cur_st));
-            rows.push_back({buf, "", nullptr, kGold});
-        }
-        // BUG-1575: human-readable per-stage race progress instead of raw "(a=X b=Y)" debug counters
-        for (const auto& p : C.sess->players()) {
-            if (!valid_player(p.id))
-                continue;
-            const auto& pr = g_state.race.players[p.id];
-            char rnk[24] = "";
-            if (pr.finish_rank > 0)
-                snprintf(rnk, sizeof rnk, " [#%u]", (unsigned)pr.finish_rank);
-            if (cur_st == Stage::Tribe) {
-                int need = pr.extra >= 1.0f ? (int)pr.extra : std::max(1, (int)pr.stat_b / 2 + 1);
-                snprintf(buf, sizeof buf, "  %s: %.0f/%d (>50%% NPC) | %s %.0f | %u%s", p.name.c_str(), pr.primary, need,
-                         tr("Food", "Еда"), pr.secondary, (unsigned)pr.stat_a, rnk);
-            } else if (cur_st == Stage::Civ) {
-                int need = pr.extra >= 1.0f ? (int)pr.extra : std::max(1, (int)pr.stat_b);
-                snprintf(buf, sizeof buf, "  %s: %.0f/%d | $%.0f%s", p.name.c_str(), pr.primary, need, pr.secondary,
-                         rnk);
-            } else if (cur_st == Stage::Space) {
-                snprintf(buf, sizeof buf, "  %s: %.0f | $%.0f%s", p.name.c_str(), pr.primary, pr.secondary, rnk);
-            } else if (cur_st == Stage::Cell || cur_st == Stage::Creature) {
-                snprintf(buf, sizeof buf, "  %s: %.0f%% | DNA %.0f%s", p.name.c_str(), pr.primary * 100.0f,
-                         pr.secondary, rnk);
+            if (g_state.race.catchup_active) {
+                snprintf(buf, sizeof buf, "%s: %s %s (%.0f s)", tr("RACE", "ГОНКА"),
+                         name_of(g_state.race.winner).c_str(), tr("won! Catch-up", "победил! Догон"),
+                         g_state.race.catchup_remaining_secs);
+                rows.push_back({buf, "", nullptr, kYellow});
             } else {
-                snprintf(buf, sizeof buf, "  %s: %.0f%s", p.name.c_str(), pr.primary, rnk);
+                snprintf(buf, sizeof buf, "%s (%s)", tr("Race progress", "Прогресс гонки"),
+                         tr_stage(cur_st));
+                rows.push_back({buf, "", nullptr, kGold});
             }
-            rows.push_back({buf, "", nullptr, pr.finish_rank == 1 ? kGreen : 0});
+            // BUG-1575: human-readable per-stage race progress instead of raw "(a=X b=Y)" debug counters
+            for (const auto& p : C.sess->players()) {
+                if (!valid_player(p.id))
+                    continue;
+                const auto& pr = g_state.race.players[p.id];
+                char rnk[24] = "";
+                if (pr.finish_rank > 0)
+                    snprintf(rnk, sizeof rnk, " [#%u]", (unsigned)pr.finish_rank);
+                if (cur_st == Stage::Tribe) {
+                    int need = pr.extra >= 1.0f ? (int)pr.extra : std::max(1, (int)pr.stat_b / 2 + 1);
+                    snprintf(buf, sizeof buf, "  %s: %.0f/%d (>50%% NPC) | %s %.0f | %u%s", p.name.c_str(), pr.primary, need,
+                             tr("Food", "Еда"), pr.secondary, (unsigned)pr.stat_a, rnk);
+                } else if (cur_st == Stage::Civ) {
+                    int need = pr.extra >= 1.0f ? (int)pr.extra : std::max(1, (int)pr.stat_b);
+                    snprintf(buf, sizeof buf, "  %s: %.0f/%d | $%.0f%s", p.name.c_str(), pr.primary, need, pr.secondary,
+                             rnk);
+                } else if (cur_st == Stage::Space) {
+                    snprintf(buf, sizeof buf, "  %s: %.0f | $%.0f%s", p.name.c_str(), pr.primary, pr.secondary, rnk);
+                } else if (cur_st == Stage::Cell || cur_st == Stage::Creature) {
+                    snprintf(buf, sizeof buf, "  %s: %.0f%% | DNA %.0f%s", p.name.c_str(), pr.primary * 100.0f,
+                             pr.secondary, rnk);
+                } else {
+                    snprintf(buf, sizeof buf, "  %s: %.0f%s", p.name.c_str(), pr.primary, rnk);
+                }
+                rows.push_back({buf, "", nullptr, pr.finish_rank == 1 ? kGreen : 0});
+            }
         }
 
         auto report_ui_err = [](const std::string& err) {
@@ -1550,82 +1573,89 @@ std::vector<UiRow> ui_rows()
                 emit_notice(std::string(tr("Rivals: ", "Соперники: ")) + localize_error_text(err));
         };
 
-        // Section 3: Relations (11.4)
-        rows.push_back({tr("Player relations", "Отношения игроков"), "", nullptr, kGold});
+        // Section 3: Relations (11.4, BUG-1623: hidden in Together stages)
         uint8_t me = my_id();
-        if (valid_player(me)) {
-            for (const auto& p : C.sess->players()) {
-                if (!valid_player(p.id) || p.id == me)
-                    continue;
-                Relation rel = g_state.rel.get(me, p.id);
-                const BreakNotice* bn = g_state.rel.find_break_notice(me, p.id);
-                bool in_ally = g_state.rel.has_proposal(p.id, me, ProposalKind::Ally);
-                bool in_peace = g_state.rel.has_proposal(p.id, me, ProposalKind::Peace);
-                bool out_ally = g_state.rel.has_proposal(me, p.id, ProposalKind::Ally);
-                bool out_peace = g_state.rel.has_proposal(me, p.id, ProposalKind::Peace);
-                std::string btn;
-                RelAction act = RelAction::ProposeAlly;
-                if (bn) {
-                    snprintf(buf, sizeof buf, "  %s: %s (war in %.0f s)", p.name.c_str(), tr_rel(rel),
-                             bn->remaining_secs);
-                } else if (in_ally) {
-                    snprintf(buf, sizeof buf, "  %s: %s (%s)", p.name.c_str(), tr_rel(rel),
-                             tr("ally offered", "предложен союз"));
-                    btn = tr("Accept ally", "Принять союз");
-                    act = RelAction::AcceptAlly;
-                } else if (in_peace) {
-                    snprintf(buf, sizeof buf, "  %s: %s (%s)", p.name.c_str(), tr_rel(rel),
-                             tr("peace offered", "предложен мир"));
-                    btn = tr("Accept peace", "Принять мир");
-                    act = RelAction::AcceptPeace;
-                } else if (out_ally) {
-                    // BUG-1598: show clear pending confirmation to the sender of an outgoing alliance proposal.
-                    snprintf(buf, sizeof buf, "  %s: %s (%s)", p.name.c_str(), tr_rel(rel),
-                             tr("ally sent", "союз предложен"));
-                } else if (out_peace) {
-                    // BUG-1598: show clear pending confirmation to the sender of an outgoing peace proposal.
-                    snprintf(buf, sizeof buf, "  %s: %s (%s)", p.name.c_str(), tr_rel(rel),
-                             tr("peace sent", "мир предложен"));
-                } else if (rel == Relation::Neutral) {
-                    snprintf(buf, sizeof buf, "  %s: %s", p.name.c_str(), tr_rel(rel));
-                    btn = tr("Propose ally", "Союз");
-                    act = RelAction::ProposeAlly;
-                } else if (rel == Relation::Ally) {
-                    snprintf(buf, sizeof buf, "  %s: %s", p.name.c_str(), tr_rel(rel));
-                    btn = tr("Break ally", "Разорвать");
-                    act = RelAction::BreakAlly;
-                } else {
-                    snprintf(buf, sizeof buf, "  %s: %s", p.name.c_str(), tr_rel(rel));
-                    btn = tr("Propose peace", "Мир");
-                    act = RelAction::ProposePeace;
-                }
-                uint8_t tid = p.id;
-                rows.push_back({buf, btn,
-                                btn.empty() ? nullptr : std::function<void()>([tid, act, report_ui_err] {
-                                    report_ui_err(request_relation(tid, act));
-                                }),
-                                rel == Relation::War ? kRed : (rel == Relation::Ally ? kGreen : 0)});
-                if (in_ally && !bn) {
-                    snprintf(buf, sizeof buf, "    %s %s", tr("Ally offer from", "Предложение союза:"), p.name.c_str());
-                    rows.push_back({buf, tr("Decline", "Отклонить"),
-                                    [tid, report_ui_err] { report_ui_err(request_relation(tid, RelAction::DeclineAlly)); },
-                                    kDim});
-                } else if (in_peace && !bn) {
-                    snprintf(buf, sizeof buf, "    %s %s", tr("Peace offer from", "Предложение мира:"), p.name.c_str());
-                    rows.push_back({buf, tr("Decline", "Отклонить"),
-                                    [tid, report_ui_err] { report_ui_err(request_relation(tid, RelAction::DeclinePeace)); },
-                                    kDim});
-                }
-                if (rel == Relation::Neutral && !bn) {
-                    snprintf(buf, sizeof buf, "    %s %s", tr("Hostility:", "Вражда:"), p.name.c_str());
-                    rows.push_back({buf, tr("Declare war", "Война"),
-                                    [tid, report_ui_err] { report_ui_err(request_relation(tid, RelAction::DeclareWar)); },
-                                    kRed});
+        bool rel_active = !g_together_relations_guard ||
+                          can_change_relations(g_state.config.any_rivals(), cur_st, stage_is_rivals(cur_st));
+        if (!rel_active) {
+            rows.push_back({tr("Player relations: Together (allies)", "Отношения игроков: Вместе (союзники)"), "",
+                            nullptr, kDim});
+        } else {
+            rows.push_back({tr("Player relations", "Отношения игроков"), "", nullptr, kGold});
+            if (valid_player(me)) {
+                for (const auto& p : C.sess->players()) {
+                    if (!valid_player(p.id) || p.id == me)
+                        continue;
+                    Relation rel = g_state.rel.get(me, p.id);
+                    const BreakNotice* bn = g_state.rel.find_break_notice(me, p.id);
+                    bool in_ally = g_state.rel.has_proposal(p.id, me, ProposalKind::Ally);
+                    bool in_peace = g_state.rel.has_proposal(p.id, me, ProposalKind::Peace);
+                    bool out_ally = g_state.rel.has_proposal(me, p.id, ProposalKind::Ally);
+                    bool out_peace = g_state.rel.has_proposal(me, p.id, ProposalKind::Peace);
+                    std::string btn;
+                    RelAction act = RelAction::ProposeAlly;
+                    if (bn) {
+                        snprintf(buf, sizeof buf, "  %s: %s (war in %.0f s)", p.name.c_str(), tr_rel(rel),
+                                 bn->remaining_secs);
+                    } else if (in_ally) {
+                        snprintf(buf, sizeof buf, "  %s: %s (%s)", p.name.c_str(), tr_rel(rel),
+                                 tr("ally offered", "предложен союз"));
+                        btn = tr("Accept ally", "Принять союз");
+                        act = RelAction::AcceptAlly;
+                    } else if (in_peace) {
+                        snprintf(buf, sizeof buf, "  %s: %s (%s)", p.name.c_str(), tr_rel(rel),
+                                 tr("peace offered", "предложен мир"));
+                        btn = tr("Accept peace", "Принять мир");
+                        act = RelAction::AcceptPeace;
+                    } else if (out_ally) {
+                        // BUG-1598: show clear pending confirmation to the sender of an outgoing alliance proposal.
+                        snprintf(buf, sizeof buf, "  %s: %s (%s)", p.name.c_str(), tr_rel(rel),
+                                 tr("ally sent", "союз предложен"));
+                    } else if (out_peace) {
+                        // BUG-1598: show clear pending confirmation to the sender of an outgoing peace proposal.
+                        snprintf(buf, sizeof buf, "  %s: %s (%s)", p.name.c_str(), tr_rel(rel),
+                                 tr("peace sent", "мир предложен"));
+                    } else if (rel == Relation::Neutral) {
+                        snprintf(buf, sizeof buf, "  %s: %s", p.name.c_str(), tr_rel(rel));
+                        btn = tr("Propose ally", "Союз");
+                        act = RelAction::ProposeAlly;
+                    } else if (rel == Relation::Ally) {
+                        snprintf(buf, sizeof buf, "  %s: %s", p.name.c_str(), tr_rel(rel));
+                        btn = tr("Break ally", "Разорвать");
+                        act = RelAction::BreakAlly;
+                    } else {
+                        snprintf(buf, sizeof buf, "  %s: %s", p.name.c_str(), tr_rel(rel));
+                        btn = tr("Propose peace", "Мир");
+                        act = RelAction::ProposePeace;
+                    }
+                    uint8_t tid = p.id;
+                    rows.push_back({buf, btn,
+                                    btn.empty() ? nullptr : std::function<void()>([tid, act, report_ui_err] {
+                                        report_ui_err(request_relation(tid, act));
+                                    }),
+                                    rel == Relation::War ? kRed : (rel == Relation::Ally ? kGreen : 0)});
+                    if (in_ally && !bn) {
+                        snprintf(buf, sizeof buf, "    %s %s", tr("Ally offer from", "Предложение союза:"), p.name.c_str());
+                        rows.push_back({buf, tr("Decline", "Отклонить"),
+                                        [tid, report_ui_err] { report_ui_err(request_relation(tid, RelAction::DeclineAlly)); },
+                                        kDim});
+                    } else if (in_peace && !bn) {
+                        snprintf(buf, sizeof buf, "    %s %s", tr("Peace offer from", "Предложение мира:"), p.name.c_str());
+                        rows.push_back({buf, tr("Decline", "Отклонить"),
+                                        [tid, report_ui_err] { report_ui_err(request_relation(tid, RelAction::DeclinePeace)); },
+                                        kDim});
+                    }
+                    if (rel == Relation::Neutral && !bn) {
+                        snprintf(buf, sizeof buf, "    %s %s", tr("Hostility:", "Вражда:"), p.name.c_str());
+                        rows.push_back({buf, tr("Declare war", "Война"),
+                                        [tid, report_ui_err] { report_ui_err(request_relation(tid, RelAction::DeclareWar)); },
+                                        kRed});
+                    }
                 }
             }
         }
 
-        // Section 4: Influence & NPC Diplomacy (11.4, BUG-1551, BUG-1579)
+        // Section 4: Influence & NPC Diplomacy (11.4, BUG-1551, BUG-1579, BUG-1623)
         Stage st = current_stage();
         if (st == Stage::Cell) {
             rows.push_back({tr("Influence: not used in Cell stage", "Влияние: не используется на этапе Клетки"),
@@ -1637,6 +1667,10 @@ std::vector<UiRow> ui_rows()
                          tr("available in active stage", "доступно на активном этапе"));
                 rows.push_back({buf, "", nullptr, kDim});
             }
+        } else if (g_together_relations_guard && !stage_is_rivals(st)) {
+            rows.push_back({tr("Influence: available in Rivals stages only",
+                               "Влияние: доступно только в режиме Соперников"),
+                            "", nullptr, kDim});
         } else if (valid_player(me)) {
             int32_t my_inf = influence_balance(me);
             int32_t next_cost = stage_influence_buy_price(st, g_state.inf.buy_cost(me));
@@ -1695,8 +1729,9 @@ std::vector<UiRow> ui_rows()
                 rows.push_back(std::move(er));
         }
 
-        // Section 8: Live NPC Influence targets (Turn / Protect / SmoothOver)
-        if (st != Stage::Cell && st != Stage::None && valid_player(me)) {
+        // Section 8: Live NPC Influence targets (Turn / Protect / SmoothOver; BUG-1623: Rivals stages only)
+        if (st != Stage::Cell && valid_stage(st) && (!g_together_relations_guard || stage_is_rivals(st)) &&
+            valid_player(me)) {
             if (auto* hk = active_stage_hooks(st); hk && hk->on_npc_ui_list) {
                 auto npcs = hk->on_npc_ui_list(me);
                 std::vector<uint8_t> rivals_list;
