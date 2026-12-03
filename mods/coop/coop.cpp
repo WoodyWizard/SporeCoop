@@ -1187,8 +1187,10 @@ static void frame_local_update(double now)
     // stages (a hook removed at a stage change faulted the UI skinner's render thread, BUG-0451 review)
     game::set_world_relay(g_mode == modes::kCell || g_mode == modes::kCreature || g_mode == modes::kTribe
                           || g_mode == modes::kCiv || g_mode == modes::kSpace);
-    if (g_mode != prev_mode)
+    if (g_mode != prev_mode) {
         on_mode_change(prev_mode, g_mode);
+        skg::invalidate_readable_cache(); // BUG-0791: stage teardown/load may release memory regions
+    }
     g_adapter = modes::for_mode(g_mode);
     g_world = modes::current_place(g_adapter);
     g_local = g_adapter ? g_adapter->local() : nullptr;
@@ -1299,8 +1301,16 @@ static void frame_drive(double now)
     trace_tick(now);
 }
 
+// BUG-0791 (reopened on native Windows report ashh.vynn 2026-12-03): skg::readable() calls VirtualQuery on every
+// check (~93 us/call on native Windows, adding ~16 ms/frame in Creature and 215-430 ms hitches on 1 Hz parts census).
+// Cache committed readable memory regions for the duration of on_frame; invalidated on DestroyInstance / SimReset / mode change.
+static bool g_readable_cache_fix = true;
+COOP_FIX("core.readable_cache", "BUG-0791", g_readable_cache_fix,
+         "core: cache committed memory regions for skg::readable within on_frame (native Windows VirtualQuery overhead)");
+
 void on_frame(void*, int, void*)
 {
+    skg::ReadRegionScope read_scope(g_readable_cache_fix); // BUG-0791: per-frame committed region cache (invalidated on destroy/reset/mode change)
     modes::CellScope cell_scope; // BUG-0271: no game code runs in here, the pool check holds for it
     game::LiveScope live_scope;  // BUG-0426: the object list of this frame (game::listed) holds in here
     double now = H->time_seconds();

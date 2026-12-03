@@ -953,6 +953,7 @@ static void SK_CDECL sim_reset_guard()
 {
     if (g_in_sim_reset || !game::on_main()) { // (a nested or another thread's call: as it is)
         g_sim_reset_orig();
+        skg::invalidate_readable_cache(); // BUG-0791: world teardown may free memory regions
         return;
     }
     g_in_sim_reset = true;
@@ -960,6 +961,7 @@ static void SK_CDECL sim_reset_guard()
     LONG rc0 = skg::readable_calls;
     double t0 = qpc_now();
     g_sim_reset_orig();
+    skg::invalidate_readable_cache(); // BUG-0791: world teardown may free memory regions
     g_reset_cur.secs = qpc_now() - t0;
     g_reset_cur.readable = skg::readable_calls - rc0;
     g_in_sim_reset = false;
@@ -1014,6 +1016,7 @@ static void __fastcall destroy_guard(void* nm, void*, void* obj)
     if (w0)
         g_reset_cur.walk_secs += qpc_now() - w0;
     g_destroy_orig(nm, obj);
+    skg::invalidate_readable_cache(); // BUG-0791: object destruction may free memory regions
     // after the destroy: a reference released before it may be the creature's last one (the game's destroy then ran on
     // a freed block: a fault at 0xC0439F, lab 20261112-134349); afterwards it frees the block as the game's own
     // replacement of the last attacker does

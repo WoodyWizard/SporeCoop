@@ -1,0 +1,116 @@
+// Portable bounded cache of readable committed memory regions [base, end) (BUG-0791).
+// Used by skg::readable() on Windows inside synchronous read-only passes / on_frame to avoid
+// thousands of redundant NtQueryVirtualMemory (VirtualQuery) syscalls per second on native Windows.
+// Header-only, no Windows dependencies so native Linux unit tests exercise the exact same logic.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace skg {
+
+struct ReadRegionCache {
+    static constexpr size_t kCap = 64;
+    struct Entry {
+        uintptr_t base = 0;
+        uintptr_t end = 0; // exclusive; 0 means wraps to end of address space (when base != 0)
+    };
+
+    Entry entries[kCap]{};
+    uint8_t count = 0;
+    uint8_t next = 0;
+    uint8_t last = 0;
+
+    void clear()
+    {
+        count = 0;
+        next = 0;
+        last = 0;
+    }
+
+    // Look up address `a` in cached positive (readable MEM_COMMIT) regions.
+    // On hit, writes region exclusive end to `region_end` and returns true.
+    bool find(uintptr_t a, uintptr_t& region_end)
+    {
+        if (count == 0)
+            return false;
+        const Entry& e0 = entries[last];
+        if (a >= e0.base && (e0.end == 0 || a < e0.end)) {
+            region_end = e0.end;
+            return true;
+        }
+        for (uint8_t i = 0; i < count; i++) {
+            const Entry& e = entries[i];
+            if (a >= e.base && (e.end == 0 || a < e.end)) {
+                last = i;
+                region_end = e.end;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void insert(uintptr_t base, uintptr_t end)
+    {
+        if (end != 0 && end <= base)
+            return;
+        for (uint8_t i = 0; i < count; i++) {
+            if (entries[i].base == base) {
+                entries[i].end = end;
+                last = i;
+                return;
+            }
+        }
+        uint8_t idx = count < kCap ? count++ : (next++ & (kCap - 1));
+        entries[idx] = {base, end};
+        last = idx;
+    }
+};
+
+// Verify every byte in [addr, addr + n) lies in readable committed memory.
+// `query(uintptr_t a, uintptr_t& out_base, uintptr_t& out_end)` queries the OS for the region
+// containing `a` and returns true iff that region is committed and readable (non-guard, non-NOACCESS).
+// Only positive results are cached so newly allocated memory in the same scope is never falsely rejected.
+template <typename QueryFn>
+inline bool check_readable_span(uintptr_t addr, size_t n, ReadRegionCache* cache, QueryFn&& query,
+                                bool* all_from_cache = nullptr)
+{
+    if (all_from_cache)
+        *all_from_cache = false;
+    if (n == 0)
+        return true;
+    uintptr_t end = addr + n;
+    if (end < addr && end != 0) // address arithmetic overflow past top of address space
+        return false;
+    uintptr_t a = addr;
+    bool queried = false;
+    bool hit = false;
+    for (;;) {
+        uintptr_t r_end = 0;
+        if (cache && cache->find(a, r_end)) {
+            hit = true;
+        } else {
+            uintptr_t r_base = 0;
+            queried = true;
+            if (!query(a, r_base, r_end))
+                return false;
+            if (r_end != 0 && r_end <= a)
+                return false; // defensive: avoid infinite loop if OS returns empty/misaligned region
+            if (cache)
+                cache->insert(r_base, r_end);
+        }
+        if (r_end == 0) {
+            if (all_from_cache)
+                *all_from_cache = hit && !queried;
+            return true;
+        }
+        if (end != 0 && r_end >= end) {
+            if (all_from_cache)
+                *all_from_cache = hit && !queried;
+            return true;
+        }
+        a = r_end;
+    }
+}
+
+} // namespace skg

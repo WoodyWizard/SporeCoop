@@ -1692,11 +1692,13 @@ void register_commands_core()
     H->command_add(M, "coop.perf", "coop.perf readable [extra <n>] - tests (BUG-0791): readable() calls per frame since the last ask, their cost (us per call); extra: n more VirtualQuery per call",
                    [](void*, int argc, const char* const* argv, SkOut* out) {
                        static LONG s_calls;
+                       static LONG s_hits;
                        static uint64_t s_frame;
                        static double s_t;
                        if (argc > 3 && !strcmp(argv[2], "extra"))
                            skg::readable_extra = atoi(argv[3]);
                        LONG c = skg::readable_calls;
+                       LONG h = skg::readable_cache_hits;
                        uint64_t f = H->frame_index();
                        double t = H->time_seconds();
                        double frames = (double)(f - s_frame), secs = t - s_t;
@@ -1710,10 +1712,11 @@ void register_commands_core()
                            ok += skg::readable(&s_heap[i & 15], 4);
                        QueryPerformanceCounter(&q1);
                        double us = (double)(q1.QuadPart - q0.QuadPart) * 1e6 / (double)qf.QuadPart / 2000.0;
-                       SAY("readable calls=%ld since=%ld frames=%.0f secs=%.1f per_frame=%.1f fps=%.1f us_per_call=%.3f extra=%d ok=%d\n",
+                       SAY("readable calls=%ld since=%ld frames=%.0f secs=%.1f per_frame=%.1f fps=%.1f us_per_call=%.3f extra=%d ok=%d hits=%ld since_hits=%ld\n",
                            (long)c, (long)(c - s_calls), frames, secs, frames > 0 ? (c - s_calls) / frames : 0.0,
-                           secs > 0 ? frames / secs : 0.0, us, skg::readable_extra, ok);
+                           secs > 0 ? frames / secs : 0.0, us, skg::readable_extra, ok, (long)h, (long)(h - s_hits));
                        s_calls = skg::readable_calls; // (the 2000 calls of the benchmark not counted for the next ask)
+                       s_hits = skg::readable_cache_hits;
                        s_frame = f;
                        s_t = t;
                        return 0;

@@ -41,6 +41,12 @@ static Ctx C;
 // `coop.fix parts.shared off`: every game keeps its own parts (0.7.3.3).
 static bool g_fix = true;
 COOP_FIX("parts.shared", "BUG-0401", g_fix, "creature: the parts a player finds are unlocked for the whole party (host-held union)");
+// BUG-0791 (player report ashh.vynn 2026-12-03): parts::census() called skg::readable() (VirtualQuery syscall)
+// per bucket inside both cCollectableItems hash-map loops (~2300 syscalls per call, ~215 ms on native Windows),
+// and guest_tick() ran census() twice back-to-back every 1 s (~430 ms hitch every second). On: validate each
+// bucket array once, reuse a scoped region cache across nodes, and run a single census pass in guest_tick().
+static bool g_census_fast_fix = true;
+COOP_FIX("parts.census_fast", "BUG-0791", g_census_fast_fix, "creature: validate parts bucket arrays once, cache regions in census, and run a single census per guest poll");
 
 // MSG_PARTS: u8 kind, u8 origin player, u32 world (the sender's save CRC), u16 n, n x {u32 lo, u32 hi}
 constexpr uint8_t kKindSet = 0;  // host -> guests: (a chunk of) the host's whole set, silent
@@ -91,6 +97,17 @@ static bool states(void* items, std::vector<std::pair<Key, uint8_t>>& out)
         return false;
     void** b = field<void**>(items, 0x4D04);
     uint32_t n = field<uint32_t>(items, 0x4D08);
+    if (g_census_fast_fix) {
+        if (!b || n == 0 || n >= 100000 || !readable(b, (size_t)n * sizeof(void*)))
+            return true;
+        for (uint32_t i = 0; i < n; i++)
+            for (uint32_t* nd = (uint32_t*)b[i]; nd && out.size() < 100000; nd = (uint32_t*)nd[4]) {
+                if (!readable(nd, 0x14))
+                    break;
+                out.push_back({{nd[0], nd[1]}, (uint8_t)nd[2]});
+            }
+        return true;
+    }
     for (uint32_t i = 0; b && n < 100000 && i < n && readable(b + i, 4); i++)
         for (uint32_t* nd = (uint32_t*)b[i]; nd && out.size() < 100000; nd = (uint32_t*)nd[4]) {
             if (!readable(nd, 0x14))
@@ -103,6 +120,7 @@ static bool states(void* items, std::vector<std::pair<Key, uint8_t>>& out)
 bool census(int& unlocked, uint32_t& hash, int& unlockable, std::vector<Key>* locked, std::vector<Key>* unlocked_keys,
             void* items)
 {
+    skg::ReadRegionScope region_scope(g_census_fast_fix);
     unlocked = unlockable = 0;
     hash = 0;
     if (!items)
@@ -123,13 +141,25 @@ bool census(int& unlocked, uint32_t& hash, int& unlockable, std::vector<Key>* lo
     };
     void** b = field<void**>(items, 0x1490);
     uint32_t n = field<uint32_t>(items, 0x1494);
-    for (uint32_t i = 0; b && n < 100000 && i < n && readable(b + i, 4); i++)
-        for (uint32_t* nd = (uint32_t*)b[i]; nd && unlockable < 100000; nd = (uint32_t*)nd[10]) {
-            if (!readable(nd, 0x2C))
-                break;
-            seen.insert({nd[0], nd[1]});
-            count(nd[0], nd[1]);
+    if (g_census_fast_fix) {
+        if (b && n > 0 && n < 100000 && readable(b, (size_t)n * sizeof(void*))) {
+            for (uint32_t i = 0; i < n; i++)
+                for (uint32_t* nd = (uint32_t*)b[i]; nd && unlockable < 100000; nd = (uint32_t*)nd[10]) {
+                    if (!readable(nd, 0x2C))
+                        break;
+                    seen.insert({nd[0], nd[1]});
+                    count(nd[0], nd[1]);
+                }
         }
+    } else {
+        for (uint32_t i = 0; b && n < 100000 && i < n && readable(b + i, 4); i++)
+            for (uint32_t* nd = (uint32_t*)b[i]; nd && unlockable < 100000; nd = (uint32_t*)nd[10]) {
+                if (!readable(nd, 0x2C))
+                    break;
+                seen.insert({nd[0], nd[1]});
+                count(nd[0], nd[1]);
+            }
+    }
     // the items a live Cell -> Creature start added: in the states, not in the map (BUG-0441)
     std::vector<std::pair<Key, uint8_t>> st;
     if (states(items, st))
@@ -237,14 +267,34 @@ static void guest_tick(double now)
     uint32_t world = C.world ? C.world() : 0;
     if (!g_have_set || !world || world != g_host_world || !C.guest_in_host_world || !C.guest_in_host_world())
         return;
-    auto done = unlock_missing(g_host_set); // what the host's world has (also after our own reload)
-    if (!done.empty())
-        H->log(M, SK_INFO, "parts: %zu part(s) of the party's set unlocked here", done.size());
     std::vector<Key> mine;
-    int n, all;
-    uint32_t h;
-    if (!census(n, h, all, nullptr, &mine))
-        return;
+    if (g_census_fast_fix) {
+        // BUG-0791: collect locked and unlocked parts in a single census pass (avoids two back-to-back walks).
+        void* items = C.items ? C.items() : nullptr;
+        if (!items || !a_UnlockPart)
+            return;
+        std::vector<Key> locked;
+        int n, all;
+        uint32_t h;
+        if (!census(n, h, all, &locked, &mine, items))
+            return;
+        size_t unlocked_now = 0;
+        for (auto& k : locked)
+            if (g_host_set.count(k) && thiscall<bool>(a_UnlockPart, items, k.first, k.second, 0)) {
+                unlocked_now++;
+                g_applied++;
+            }
+        if (unlocked_now > 0)
+            H->log(M, SK_INFO, "parts: %zu part(s) of the party's set unlocked here", unlocked_now);
+    } else {
+        auto done = unlock_missing(g_host_set); // what the host's world has (also after our own reload)
+        if (!done.empty())
+            H->log(M, SK_INFO, "parts: %zu part(s) of the party's set unlocked here", done.size());
+        int n, all;
+        uint32_t h;
+        if (!census(n, h, all, nullptr, &mine))
+            return;
+    }
     std::vector<Key> extra; // found here, not in the host's set yet: sent until the host's set has them
     if (now - g_last_found_tx < kResend)
         return;
