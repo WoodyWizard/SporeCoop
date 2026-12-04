@@ -282,12 +282,14 @@ static void unlock_tool_local(int kind, void* t)
         thiscall<void>(a_SetToolPurchased, t, kind);
     void* ui = a_TribeUiGet ? skg::cdecl_call<void*>(a_TribeUiGet) : nullptr;
     if (ui && a_ToolSetAt && skg::readable((uint8_t*)ui + 0xA8, 0x18)) {
+        // BUG-1625: call Tribe_UnlockToolNotify (0x00CD7280) BEFORE inserting into cTribeUI+0xA8,
+        // matching native Tribe_GrantEarnedTools (0x00CD989B); 0x00CD7070 early-returns if already present.
+        if (a_UnlockToolNotify)
+            skg::cdecl_call<void>(a_UnlockToolNotify, kind);
         int k = kind;
         int* slot = thiscall<int*>(a_ToolSetAt, (uint8_t*)ui + 0xA8, &k);
         if (slot)
             *slot = 1;
-        if (a_UnlockToolNotify)
-            skg::cdecl_call<void>(a_UnlockToolNotify, kind);
     }
 }
 

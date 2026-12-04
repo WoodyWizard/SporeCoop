@@ -960,10 +960,11 @@ static void apply_guest_perspective()
     ensure_guest_sw_tools(my_civ);
 
     // Sync authoritative wealth for guest's nation (zero NPC budgets so GetMoney == mWealth).
-    // BUG-1581: NEVER overwrite mWealth while the city planner is open or a planner spend is in flight,
-    // otherwise every frame snaps mWealth back to pre-spend value ("money didn't spend" in planner!).
-    bool hold_wealth = civ::planner_city() != nullptr || g_pending_diplo_spend.amount > 0.0f ||
-                       now_s() < g_diplo_spend_hold_until;
+    // BUG-1581 / BUG-1625: NEVER overwrite mWealth while the city planner is open, while a planner
+    // close-frame diff is still pending (civ::planner_snap_pending()), or while a planner spend is
+    // in flight; otherwise mWealth snaps back before planner_out_tick reads net_spend (losing refunds).
+    bool hold_wealth = civ::planner_city() != nullptr || civ::planner_snap_pending() ||
+                       g_pending_diplo_spend.amount > 0.0f || now_s() < g_diplo_spend_hold_until;
     if (!hold_wealth) {
         for (void* mc : civ::vec_of((uint8_t*)my_civ + civ::kCivCities))
             if (civ::planner_send_holds(mc)) {

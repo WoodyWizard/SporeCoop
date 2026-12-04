@@ -584,8 +584,17 @@ bool is_player_home_species(uint32_t species_inst)
     if (g_tables.is_home_species(species_inst))
         return true;
     for (int i = 0; i < rivals::kMaxPlayers; i++) {
-        if (g_nests[i].assigned && g_nests[i].species_key[0] == species_inst)
+        if (!g_nests[i].assigned || g_nests[i].species_key[0] == 0)
+            continue;
+        if (g_nests[i].species_key[0] == species_inst)
             return true;
+        if (is_guest()) {
+            uint32_t rk1 = g_nests[i].species_key[1] ? g_nests[i].species_key[1] : 0x2B978C46u;
+            uint32_t rk2 = g_nests[i].species_key[2] ? g_nests[i].species_key[2] : 0x40626200u;
+            creations::Key lk = creations::local_species({g_nests[i].species_key[0], rk1, rk2});
+            if (lk.instance != 0 && lk.instance == species_inst)
+                return true;
+        }
     }
     // EARLY-10: preserve R7 home-species protection for players who disconnected from this world
     for (const auto& [pkey, sp] : g_saved_players) {

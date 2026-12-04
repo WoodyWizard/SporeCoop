@@ -2613,9 +2613,14 @@ static void host_tick(double now, const std::vector<void*>& creatures)
             net::Vec3 p = hn.pos_hist[hn.hist_at];
             bool centre = p.x * p.x + p.y * p.y + p.z * p.z < 2500.f;
             if (centre && !hn.centre_said) {
-                net::Vec3 q = hn.pos_hist[(hn.hist_at + 63) & 63];
-                H->log(M, SK_WARN, "npc %u (species %08X) is updated at the planet's centre: herd %p, %.0f m from where it "
-                       "was a frame before, dead=%d", hn.id, hn.species, game::herd_of(c), net::dist(p, q), (int)hn.dead);
+                void* hd = game::herd_of(c);
+                // BUG-1625: dead unherded corpses are parked at (0,0,0) for one tick while Spore recycles them;
+                // only warn when a live or still-herded NPC is updated at the planet's centre (BUG-0339).
+                if (!hn.dead || hd) {
+                    net::Vec3 q = hn.pos_hist[(hn.hist_at + 63) & 63];
+                    H->log(M, SK_WARN, "npc %u (species %08X) is updated at the planet's centre: herd %p, %.0f m from where it "
+                           "was a frame before, dead=%d", hn.id, hn.species, hd, net::dist(p, q), (int)hn.dead);
+                }
                 hn.centre_said = true;
             } else if (!centre)
                 hn.centre_said = false;

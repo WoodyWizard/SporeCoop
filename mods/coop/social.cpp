@@ -268,6 +268,8 @@ static void enforce_table()
     for (auto& r : read_table()) {
         if (!r.relation && !r.x && !r.impressed && !r.killed)
             continue;
+        if (creature_rivals::active() && creature_rivals::is_player_home_species(r.key[0]))
+            continue; // BUG-1625: rival home-species relations are owned by creature_rivals::sync_rival_hostility
         bool host_has = false;
         for (auto& h : g_host_table)
             host_has |= !memcmp(h.key, r.key, sizeof r.key);

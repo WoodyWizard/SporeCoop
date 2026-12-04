@@ -29,6 +29,10 @@ bool at_war(uint8_t id);
 // (false on the host and with `coop.fix space.merge_hold_totals off`; each true answer is counted as a held total)
 bool merge_pending();
 
+// BUG-1625: true once Space Rivals initial budget split / K_SET sync has settled for the local player
+// (gates guest Civ -> Space draft cash payouts so K_SET cannot overwrite them back to the pre-payout split).
+bool budget_known();
+
 // WP-R1 (BUG-0794): synchronize Space rivals mode and player relations from the unified rivals module when in Space.
 void sync_from_rivals(bool space_rivals, const std::vector<std::tuple<uint8_t, uint8_t, spaceext::Relation>>& rels);
 

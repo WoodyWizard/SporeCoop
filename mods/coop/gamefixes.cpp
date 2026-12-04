@@ -2897,8 +2897,8 @@ static void __fastcall mission_home_check_guard(void* self, void*, void* arg1)
         void* planet = g_mission_probe_null_planet ? nullptr : skg::cdecl_call<void*>(g_space_active_planet_addr);
         if (!planet || !readable(planet, 0x140)) {
             unsigned n = ++g_mission_home_guarded;
-            if (n <= 8 || (n & 0xFFu) == 0)
-                H->log(M, SK_WARN,
+            if (n == 1 || (n & 0xFFFu) == 0)
+                H->log(M, n == 1 ? SK_WARN : SK_INFO,
                        "game fixes: skipped MissionCtrl_CheckHomeworldMission with null active planet (BUG-1619, #%u)",
                        n);
             return;

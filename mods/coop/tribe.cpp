@@ -2988,9 +2988,12 @@ static void save_start()
     g_strip_now.clear();
     if (!is_guest() || game::mode_id() != modes::kTribe)
         return;
+    // BUG-1625: tribe::save_start runs before tribe_rivals::save_start restores perspective, so check the
+    // real world player tribe rather than the guest's swapped g_my_tribe (otherwise g_my_tribe leaks half-stripped).
+    void* world_pt = tribe_rivals::perspective_swapped() ? tribe_rivals::orig_player_tribe() : player_tribe();
     std::vector<void*> made;
     for (void* t : all_tribes()) {
-        bool whole = t != player_tribe() && ours_in(g_ours_t, t);
+        bool whole = t != world_pt && ours_in(g_ours_t, t);
         if (whole) {
             made.push_back(t);
             g_strip_now.insert(t);

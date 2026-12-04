@@ -70,7 +70,7 @@ def parse_assign(text, pid):
 
 def parse_npcs(text):
     out = []
-    for m in re.finditer(r'npc pol=([0-9A-Fa-f]+) pos=\([^)]+\) rels=\[p0=(\w+),p1=(\w+)\]', text):
+    for m in re.finditer(r'npc pol=([0-9A-Fa-f]+) pos=\([^)]+\) rels=\[p0=(\w+),p1=(\w+)', text):
         out.append({'pol': m.group(1).upper(), 'p0': m.group(2), 'p1': m.group(3)})
     return out
 
@@ -163,7 +163,7 @@ def main():
         host.call(f'coop.tribe rivals setrel 1 {npc_a} 4')
         time.sleep(0.5)
         guest.call(f'coop.rivals influence protect {npc_a}')
-        prot_ok = wait_for(lambda: f'npc pol={npcs[0]["pol"]}' in tr_out(host) and 'prot=[p0=0,p1=1]' in tr_out(host), 8.0)
+        prot_ok = wait_for(lambda: f'npc pol={npcs[0]["pol"]}' in tr_out(host) and 'prot=[p0=0,p1=1' in tr_out(host), 8.0)
         ck(bool(prot_ok), 'R4 guest Protect on npcA synced on host')
 
         turn_blk = host.call(f'coop.rivals influence turn {npc_a} 1').get('out') or ''

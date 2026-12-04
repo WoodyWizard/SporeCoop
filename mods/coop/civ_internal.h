@@ -565,6 +565,7 @@ void took_clear();          // BUG-1416: the world or session ended between a sa
 std::string took_status();  // BUG-1416 (coop.civ tables)
 void took_debug_kill(bool on); // BUG-1416 tests (coop.civ savekill)
 bool planner_send_holds(void* city); // BUG-1417: its planner building went to the host a moment ago
+bool planner_snap_pending();         // BUG-1625: guest planner close diff pending on this frame (hold mWealth until diff runs)
 void planner_out_clear();
 std::string planner_out_status();   // BUG-1417 (coop.civ tables)
 std::string solo_status();          // BUG-1418 (coop.civ tables)

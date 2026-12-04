@@ -26,6 +26,7 @@
 #include "space_ext.h"
 #include "space_logic.h"
 #include "space_map.h"
+#include "space_rivalry.h"
 #include "space_rivals_logic.h"
 #include "spacecoop.h"
 #include "sporekit_game.hpp"
@@ -120,6 +121,7 @@ static bool g_my_emig_pending = false;
 static GuestEmigMachine g_emig_sm;                       // guest: CreateHome -> RelinquishHost -> TeleportHome
 static uint32_t g_relinquished_host_home_planet = 0;
 static uint32_t g_relinquished_host_home_star = 0;
+static std::set<uint32_t> g_relinquished_host_planets;   // BUG-1625: all relinquished tech-5 host planets (home + extra colonies)
 static std::string g_active_space_world;                 // SP-17: lowercased current Space save filename
 static uint32_t g_active_world_host_planet = 0;          // SP-17: host home planet ID of current campaign
 static std::string g_last_emig_notice;
@@ -199,8 +201,8 @@ bool emigration_in_progress()
 
 bool is_relinquished_host_home(uint32_t planet_id)
 {
-    return active() && !spaceext::is_host() && g_relinquished_host_home_planet != 0 &&
-           planet_id == g_relinquished_host_home_planet;
+    return active() && !spaceext::is_host() && planet_id != 0 &&
+           (planet_id == g_relinquished_host_home_planet || g_relinquished_host_planets.count(planet_id) != 0);
 }
 
 bool can_jump_to_partner(uint8_t pid)
@@ -1421,10 +1423,14 @@ static bool relinquish_host_home_now()
             if (pr == orig_rec || is_tech5)
                 remove_colony_from_spd(pr);
             if (g_relinquish_clean_fix && is_tech5) {
-                // BUG-1567: lower tech 5 -> 1 directly without calling cPlanetRecord_SetTechLevel(1),
-                // preserving cCivData needed by space_allies' keep_host_home path, and clear loaded cPlanet pol.
+                // BUG-1567 / BUG-1625: lower tech 5 -> 1 directly without calling cPlanetRecord_SetTechLevel(1),
+                // preserving cCivData needed by space_allies' keep_host_home path, clear loaded cPlanet pol,
+                // and record every relinquished host colony planet ID so space_allies re-stamps civ[0] on all of them.
                 F<uint32_t>(pr, 0x194) = kRelinquishedTechLevel;
                 clear_loaded_planet_pol(pr);
+                uint32_t pid_rel = F<uint32_t>(pr, 0x184);
+                if (pid_rel != 0)
+                    g_relinquished_host_planets.insert(pid_rel);
             }
             if (pr == orig_rec || is_tech5)
                 sanitize_planet_city_poses(pr);
@@ -1438,6 +1444,8 @@ static bool relinquish_host_home_now()
         rebuild_near_stars();
     g_relinquished_host_home_star = g_my_emig.orig_home_star;
     g_relinquished_host_home_planet = g_my_emig.orig_home_planet;
+    if (g_relinquished_host_home_planet != 0)
+        g_relinquished_host_planets.insert(g_relinquished_host_home_planet);
     g_homes.set(0, g_my_emig.orig_home_star, g_my_emig.orig_home_planet);
     g_emig_sm.host_relinquished = true;
     if (H && M)
@@ -1881,6 +1889,7 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
                 g_homes.clear();
                 g_relinquished_host_home_planet = 0;
                 g_relinquished_host_home_star = 0;
+                g_relinquished_host_planets.clear();
                 g_emig_sm.reset();
             }
             if (rec.orig_home_star && rec.orig_home_planet)
@@ -2183,6 +2192,7 @@ static void clear_campaign_home_state()
     g_homes.clear();
     g_relinquished_host_home_planet = 0;
     g_relinquished_host_home_star = 0;
+    g_relinquished_host_planets.clear();
     g_emig_by_id.clear();
     g_my_emig = EmigrationRecord{};
     g_my_emig_pending = false;
@@ -2229,10 +2239,11 @@ static void tick(double now)
         rivals::sync_space_rivalry();
 
     // Deliver pending Civ -> Space draft payouts once Space Rivals is active.
+    // BUG-1625: wait until rivalry::budget_known() on guest so K_SET initial budget sync never wipes the draft payout.
     if (spaceext::is_host()) {
         host_deliver_civ_draft_payouts();
     } else if (g_queued_draft_money > 0 && !g_draft_money_pending && spaceext::rivals() && player_empire() &&
-               (!g_my_emig.valid() || g_emig_sm.home_created)) {
+               rivalry::budget_known() && (!g_my_emig.valid() || g_emig_sm.home_created)) {
         g_draft_money_pending = true;
         H->run_outside_frame(apply_queued_draft_money_task, nullptr);
     }
@@ -2352,6 +2363,7 @@ static void on_session_end()
     g_emig_sm.reset();
     g_relinquished_host_home_planet = 0;
     g_relinquished_host_home_star = 0;
+    g_relinquished_host_planets.clear();
     g_active_space_world.clear();
     g_active_world_host_planet = 0;
     g_last_emig_notice.clear();

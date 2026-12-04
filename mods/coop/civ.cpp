@@ -924,6 +924,10 @@ bool planner_send_holds(void* city)
     auto it = g_planner_sent_at.find(city);
     return it != g_planner_sent_at.end() && H->time_seconds() - it->second < 6.0;
 }
+bool planner_snap_pending()
+{
+    return g_planner_snap.city != nullptr;
+}
 static bool turret_send_holds(void* city)
 {
     auto it = g_turret_sent_at.find(city);

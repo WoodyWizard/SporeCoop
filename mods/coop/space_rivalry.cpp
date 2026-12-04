@@ -584,6 +584,11 @@ bool merge_pending()
     return true;
 }
 
+bool budget_known()
+{
+    return spaceext::is_host() || (g_win.known && !g_split_pending);
+}
+
 static void apply_pending_money()
 {
     int* m = money_ptr();

@@ -165,10 +165,13 @@ static std::string name_of_pol(uint32_t pol) { return empire_name(empire_of(pol)
 // the name for a notice about a partner's action: ours, and theirs when their copy calls it otherwise
 static std::string shown_name(uint32_t pol, const std::string& who, const std::string& theirs)
 {
+    auto is_unknown = [](const std::string& s) { return s.empty() || s == "?" || s == "unknown"; };
     std::string mine = name_of_pol(pol);
-    if (theirs.empty() || theirs == "?" || theirs == "unknown" || theirs == mine)
+    if (is_unknown(mine) && is_unknown(theirs))
+        return spaceext::russian() ? "незнакомую империю" : "an unknown empire";
+    if (is_unknown(theirs) || theirs == mine)
         return mine;
-    if (mine == "?" || mine == "unknown")
+    if (is_unknown(mine))
         return theirs;
     return mine + " (" + who + ": " + theirs + ")";
 }
@@ -467,7 +470,10 @@ static void apply_event(uint8_t from, const Out& m)
     snprintf(buf, sizeof buf, "got event %08X x%.2f from %s for %08X '%s' -> %.2f", m.ev, m.scale,
              spaceext::name_of(from).c_str(), m.npc, name_of_pol(m.npc).c_str(), relation(m.npc));
     log_line(buf);
-    tell(spaceext::name_of(from), m.npc, m.ev, m.name);
+    // BUG-1625: negative scale is Spore's automatic time-decay of an existing modifier (e.g. 0x05B6CF09 x-0.50),
+    // not a new player compliment/action; only announce positive player diplomatic actions.
+    if (m.scale > 0.f)
+        tell(spaceext::name_of(from), m.npc, m.ev, m.name);
 }
 
 static void apply_state(uint8_t from, const Out& m)
