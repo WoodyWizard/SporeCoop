@@ -158,21 +158,22 @@ static Resolved resolve(uint8_t pid)
     const Row& row = it->second;
     Key creature = creation_here(pid, creations::kCreature);
     // BUG-1583: do not resolve a Tribe/Civ outfit creation as the Creature-stage base species
-    if (g_starter_filter_fix && is_row_outfit_instance(row, row.creature))
-        creature = {};
-    auto have = [&](Source s) {
-        return s == Source::Creature ? creature.instance != 0
-               : s == Source::Tribe  ? registered(row.tribe.shared).instance != 0
-                                     : registered(row.civ.shared).instance != 0;
-    };
-    auto key_for = [&](Source s) {
-        return s == Source::Creature ? creature
-               : s == Source::Tribe  ? registered(row.tribe.shared)
-               : s == Source::Civ    ? registered(row.civ.shared)
-                                     : Key{};
-    };
-    for (Stage s : {Stage::Creature, Stage::Tribe, Stage::Civ})
+    Key creature_base = (g_starter_filter_fix && is_row_outfit_instance(row, row.creature)) ? Key{} : creature;
+    for (Stage s : {Stage::Creature, Stage::Tribe, Stage::Civ}) {
+        Key cr = (s == Stage::Creature) ? creature_base : creature;
+        auto have = [&](Source src) {
+            return src == Source::Creature ? cr.instance != 0
+                   : src == Source::Tribe  ? registered(row.tribe.shared).instance != 0
+                                           : registered(row.civ.shared).instance != 0;
+        };
+        auto key_for = [&](Source src) {
+            return src == Source::Creature ? cr
+                   : src == Source::Tribe  ? registered(row.tribe.shared)
+                   : src == Source::Civ    ? registered(row.civ.shared)
+                                           : Key{};
+        };
         r.k[(int)s] = key_for(pick(row, s, have));
+    }
     for (auto& [id, f] : row.designs)
         if (Key d = f.shared ? registered(f.shared) : Key{}; d.instance)
             r.designs[id] = d;
@@ -285,9 +286,11 @@ bool on_change(const char* name, ChangeFn fn)
 static uint32_t own_creature()
 {
     creations::Option o = creations::mine(creations::kCreature);
-    if (!o.key.instance)
+    if (!o.key.instance || o.from_host)
         return 0;
-    if (g_starter_filter_fix && is_row_outfit_instance(g_own, o.key.instance))
+    // BUG-1583: only filter out a Tribe/Civ outfit creation when auto-selected, not when explicitly chosen in F9.
+    if (g_starter_filter_fix && !creations::explicitly_chosen(creations::kCreature) &&
+        is_row_outfit_instance(g_own, o.key.instance))
         return 0;
     for (auto& c : creations::options(creations::kCreature))
         if (c.key == o.key)

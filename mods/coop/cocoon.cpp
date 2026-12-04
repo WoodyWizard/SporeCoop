@@ -215,7 +215,14 @@ void wrap(uint8_t id, void* p, Cocoon& c, double now, bool fresh)
         game::teleport(p, c.spot, c.rot); // (a new body is made where the partner is now: into the same cocoon)
     }
     c.puppet = p;
-    c.size = 0;
+    if (fresh) {
+        c.size = 0; // captured from the unshrunk body in shrink()
+    } else {
+        // Re-wrap: only adopt the new puppet's scale if it is clearly unshrunk; never capture an already-shrunk scale.
+        float sc = game::scale(p);
+        if (!(c.size > 0) || (std::isfinite(sc) && sc > c.size * (kShrunk * 2.f)))
+            c.size = (std::isfinite(sc) && sc > 0) ? sc : (c.size > 0 ? c.size : 1.f);
+    }
     game::hold_pose(p, true);
     play(p, fresh ? kAnimEnter : kAnimHold);
     c.played = now;
@@ -370,7 +377,17 @@ bool back(uint8_t id, void* p, uint32_t reported, double now)
     }
     if (c.phase == kWait) {
         const uint32_t key = creations::player_key(id, creations::kCreature).instance;
-        const uint32_t target = key ? key : reported;
+        const uint32_t host_k = creations::player_key(0, creations::kCreature).instance;
+        const uint32_t host_orig = creations::player_orig(0, creations::kCreature).instance;
+        const uint32_t av_k = game::avatar() ? game::species_instance(game::avatar()) : 0u;
+        auto is_host_species = [&](uint32_t inst) {
+            return id != 0 && inst != 0 && (inst == host_k || inst == host_orig || (!host_k && inst == av_k));
+        };
+        // A guest returning from its own editor transiently wears the host/world species until EditorSaves flushes
+        // and its new bundle arrives; never unwrap prematurely on that transient host species.
+        uint32_t target = key ? key : (is_host_species(reported) ? 0u : reported);
+        if (is_host_species(target) && !is_host_species(c.body0))
+            target = 0;
         const uint32_t wears = game::species_instance(p);
         const bool designed = target && target != c.body0;
         const bool worn = designed && wears == target;

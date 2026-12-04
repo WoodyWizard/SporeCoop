@@ -36,6 +36,7 @@ using Key = dbpf::Key;
 struct Option {
     Key key;
     std::string name;
+    bool from_host = false; // guest resolved to host/world species, not own My Creations
 };
 
 struct Ctx {
@@ -130,6 +131,7 @@ uint32_t runtime_part_substitute(uint32_t id, uint32_t group);
 std::vector<Option> options(Kind k);
 bool premades_listed(Kind k); // BUG-1476: options(k) are the premades (the co-op window says "game cells")
 Option mine(Kind k);
+bool explicitly_chosen(Kind k); // true when player explicitly chose an own creation of kind k in this world
 bool one_creature(); // F5: creature.mode host (every guest plays the host's cell and creature)
 void choose(Kind k, const Key& key); // {} = keep the world's own
 // UI: the next / previous own creation

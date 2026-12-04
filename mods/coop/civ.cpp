@@ -44,7 +44,12 @@ bool active() { return g_ok && C.sess && C.sess->connected() && game::mode_id() 
 bool g_local_play_gate_fix = true;
 COOP_FIX("civ.local_play_gate", "BUG-1478", g_local_play_gate_fix,
          "civ: a guest playing another Civ world of its own keeps its own income, growth, captures and superweapons");
-bool guest_holds() { return civlogic::guest_holds(g_local_play_gate_fix, is_guest(), game::mode_id() == modes::kCiv, own_world::elsewhere()); }
+bool guest_holds()
+{
+    return !local_play() &&
+           civlogic::guest_holds(g_local_play_gate_fix, is_guest(), game::mode_id() == modes::kCiv,
+                                 own_world::elsewhere());
+}
 
 void* nm() { return game::noun_manager(); }
 std::vector<void*> vec_of(void* v)
@@ -700,7 +705,7 @@ static int SK_THISCALL h_UIMessage(void* self, void* win, const uint8_t* msg)
                     C.feed("this city belongs to " + C.sess->name_of(owner));
                 return 1;
             }
-            if (loco >= 0 && is_guest() && host_index_of_city(city) >= 0) {
+            if (loco >= 0 && is_guest() && !local_play() && host_index_of_city(city) >= 0) {
                 request_buy(city, loco); // the host builds it and pays from the shared treasury
                 return 1;
             }
@@ -757,6 +762,8 @@ bool building_model_ok(void* city, uint32_t type, uint32_t noun, uint32_t out_ke
     // checking ensure_model, so the guest builds the host's remapped building instead of skipping it as missing.
     bool wait = false;
     creations::Key hk = creations::host_design({k[0], k[1], k[2]}, creations::kMkBuilding, &wait);
+    if (wait)
+        return true; // design is still on its way from the host: do not poison ensure_model; host_buildings_tick will rekey it
     creations::Model m = creations::ensure_model(hk, creations::kMkBuilding, false);
     if (m.key.instance) {
         if (hk.instance != k[0] && out_key && out_orig) {
@@ -834,11 +841,38 @@ static bool g_fix_space_city_data = true;
 COOP_FIX("civ.space_city_data", "BUG-0901", g_fix_space_city_data,
          "civ: a Space colony building the mod builds is written into the city's data (kept when the planet is left)");
 static uintptr_t a_WriteCityData;
+void host_buildings_tick(double now);
+void host_buildings_strip_city(void* city, std::vector<std::pair<void*, uint32_t>>& saved);
+void host_buildings_unstrip_city(const std::vector<std::pair<void*, uint32_t>>& saved);
+void own_designs_strip_city(void* city, std::vector<std::pair<void*, std::array<uint32_t, 3>>>& saved);
+void own_designs_unstrip_city(const std::vector<std::pair<void*, std::array<uint32_t, 3>>>& saved);
+using WriteCityData_t = void(SK_THISCALL*)(void*);
+static WriteCityData_t o_WriteCityData;
+static void SK_THISCALL h_WriteCityData(void* city)
+{
+    std::vector<std::pair<void*, uint32_t>> hb_saved;
+    std::vector<std::pair<void*, std::array<uint32_t, 3>>> od_saved;
+    host_buildings_strip_city(city, hb_saved);
+    own_designs_strip_city(city, od_saved);
+    o_WriteCityData(city);
+    own_designs_unstrip_city(od_saved);
+    host_buildings_unstrip_city(hb_saved);
+}
 void space_write_city(void* city)
 {
     if (!g_fix_space_city_data || !a_WriteCityData || !city || !F<void*>(city, 0x2F0))
         return;
-    thiscall<void>(a_WriteCityData, city); // fastcall(ecx = city), plain ret: as thiscall with no stack arguments
+    if (o_WriteCityData) {
+        h_WriteCityData(city);
+    } else {
+        std::vector<std::pair<void*, uint32_t>> hb_saved;
+        std::vector<std::pair<void*, std::array<uint32_t, 3>>> od_saved;
+        host_buildings_strip_city(city, hb_saved);
+        own_designs_strip_city(city, od_saved);
+        thiscall<void>(a_WriteCityData, city); // fastcall(ecx = city), plain ret: as thiscall with no stack arguments
+        own_designs_unstrip_city(od_saved);
+        host_buildings_unstrip_city(hb_saved);
+    }
     g_n.space_city_written++;
 }
 static void space_note_host_build(void* city, void* b, int except, bool planner = false);
@@ -1568,23 +1602,29 @@ static std::unordered_set<void*> g_away_capture_sent; // guest: cities sent this
 static double g_last_rivals_autosave = -1e9;          // BUG-1581: throttle Civ Rivals capture autosaves
 int SK_THISCALL h_Capture(void* city, uint32_t pol, int type, int a3, int a4, int a5)
 {
-    if (guest_holds() && !g_applying) { // (BUG-1478: a guest in its own world captures there)
+    if (!g_applying && civlogic::guest_holds(g_local_play_gate_fix, is_guest(), game::mode_id() == modes::kCiv,
+                                             own_world::elsewhere())) {
         void* pc = player_civ();
-        if (g_fix_away_capture && local_play() && pc && pol == pol_of(pc) && !g_away_capture_sent.count(city)) {
-            int ci = host_index_of_city(city);
-            if (ci >= 0) {
-                g_away_capture_sent.insert(city);
-                g_n.away_captures_sent++;
-                net::Writer w;
-                w.u8(7 /* CMD_CAPTURE */);
-                w.u8((uint8_t)ci);
-                w.u8((uint8_t)type);
-                H->log(M, SK_INFO, "civ: this game captured city %d while the host is away: sent to the host (BUG-0878)", ci);
-                send_cmd(w);
+        if (local_play()) {
+            // While host is away/in editor: send CMD_CAPTURE so host replays it on return (BUG-0878), AND fall
+            // through to o_Capture so the city flips immediately on guest during local play.
+            if (g_fix_away_capture && pc && pol == pol_of(pc) && !g_away_capture_sent.count(city)) {
+                int ci = host_index_of_city(city);
+                if (ci >= 0) {
+                    g_away_capture_sent.insert(city);
+                    g_n.away_captures_sent++;
+                    net::Writer w;
+                    w.u8(7 /* CMD_CAPTURE */);
+                    w.u8((uint8_t)ci);
+                    w.u8((uint8_t)type);
+                    H->log(M, SK_INFO, "civ: this game captured city %d while the host is away: sent to the host (BUG-0878)", ci);
+                    send_cmd(w);
+                }
             }
-        } else if (!local_play())
+        } else {
             g_away_capture_sent.clear();
-        return 0; // captures happen on the host and come back with the snapshot
+            return 0; // captures happen on the host and come back with the snapshot
+        }
     }
     if (is_host() && game::mode_id() == modes::kCiv && civ_rivals::block_capture(city, pol))
         return 0; // BUG-1549 R7: capital inviolable & non-war rival cities protected
@@ -2749,6 +2789,8 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
         return false;
     H->hook_create(M, (void*)a_BTTick, (void*)h_BT, (void**)&o_BT);
     a_WriteCityData = H->sym("SporeCoop::City_WriteCityData"); // optional (BUG-0901, GOG 2024)
+    if (a_WriteCityData)
+        H->hook_create(M, (void*)a_WriteCityData, (void*)h_WriteCityData, (void**)&o_WriteCityData);
     a_PlannerMoneyAddRet = H->sym("SporeCoop::CommunityEditor_Money_AddRet"); // optional (BUG-1532, GOG 2024)
     if (uintptr_t kg = H->sym("SporeCoop::Vehicle_KeepOnValidGround")) // optional (BUG-0186, GOG 2024)
         H->hook_create(M, (void*)kg, (void*)h_KeepGround, (void**)&o_KeepGround);
@@ -3041,6 +3083,12 @@ static void space_tick(double now)
     if (place != g_n.space_place_seen) {
         g_n.space_place_seen = place;
         g_space_place_since = now;
+    }
+    // Remap host's custom colony building designs on Space planet surfaces too (BUG-0670 / BUG-1274).
+    if (game::mode_id() == modes::kSpace && (place & 0x40000000u)) {
+        if (is_guest())
+            host_buildings_tick(now);
+        own_designs_tick(now);
     }
     if (!g_space_out.empty()) {
         std::vector<void*> cities = place ? all_cities() : std::vector<void*>{};

@@ -154,18 +154,23 @@ static void reconcile(void* o, uint8_t owner, uint32_t did, bool building)
            building ? "building" : "vehicle", o, did, w.instance, r.orig[0]);
 }
 
-// every vehicle of the player civilization and every building of a player's city
+// every vehicle of the player civilization and every building of a player's city (Civ and Space planet surfaces)
 static void sweep()
 {
-    if (!g_ok || g_in_save || game::mode_id() != modes::kCiv || !nm() || !(is_host() || is_guest()))
+    uint32_t m = game::mode_id();
+    bool in_civ = m == modes::kCiv;
+    bool in_space_planet = m == modes::kSpace && C.space_place && (C.space_place() & 0x40000000u);
+    if (!g_ok || g_in_save || (!in_civ && !in_space_planet) || !nm() || !(is_host() || is_guest()))
         return;
     std::unordered_set<void*> seen; // the live objects (a record of one left alone now stays: its save strip)
-    for (void* v : player_vehicles()) {
-        seen.insert(v);
-        uint8_t o = owner_of_vehicle(v);
-        if (planner_moves(v) || (o == 0xFF && !g_own.count(v)))
-            continue; // moved by the planner, or not in the tables (yet)
-        reconcile(v, o, vehicle_did(v), false);
+    if (in_civ) {
+        for (void* v : player_vehicles()) {
+            seen.insert(v);
+            uint8_t o = owner_of_vehicle(v);
+            if (planner_moves(v) || (o == 0xFF && !g_own.count(v)))
+                continue; // moved by the planner, or not in the tables (yet)
+            reconcile(v, o, vehicle_did(v), false);
+        }
     }
     for (void* city : all_cities()) {
         uint8_t o = owner_of_city(city);
@@ -207,12 +212,44 @@ static void SK_THISCALL h_SetDesign(void* civ, uint32_t id, const uint32_t* key)
     g_after_set += g_rekeys - before;
 }
 
+// Temporarily strip own-design building keys on a single city around City_WriteCityData so cCityData
+// never persists temporary 0x7B...... keys (re-entrancy safe with own_designs_save).
+void own_designs_strip_city(void* city, std::vector<std::pair<void*, std::array<uint32_t, 3>>>& saved)
+{
+    if (g_own.empty() || !city)
+        return;
+    for (void* b : vec_of((uint8_t*)city + kCityBuildings)) {
+        if (!b)
+            continue;
+        auto it = g_own.find(b);
+        if (it == g_own.end() || game::object_serial(b) != it->second.serial)
+            continue;
+        uint32_t* mk = model_key(b);
+        if (mk[0] == it->second.ours) {
+            saved.push_back({b, {mk[0], mk[1], mk[2]}});
+            memcpy(mk, it->second.orig, 12);
+        }
+    }
+}
+void own_designs_unstrip_city(const std::vector<std::pair<void*, std::array<uint32_t, 3>>>& saved)
+{
+    for (const auto& [b, prev] : saved) {
+        auto it = g_own.find(b);
+        if (it != g_own.end() && game::object_serial(b) == it->second.serial) {
+            uint32_t* mk = model_key(b);
+            if (mk[0] == it->second.orig[0] && mk[1] == it->second.orig[1])
+                memcpy(mk, prev.data(), 12);
+        }
+    }
+}
+
 // the culture's keys while a save is written (raw: the save writes the key, no model is rebuilt) / ours again
 void own_designs_save(bool start)
 {
     g_in_save = start; // (no sweep while the game writes)
+    uint32_t m = game::mode_id();
     bool any = !g_own.empty() || !g_save_kept.empty() ||
-               (start && game::mode_id() == modes::kCiv && !species::players().empty());
+               (start && (m == modes::kCiv || m == modes::kSpace) && !species::players().empty());
     if (!any || !nm()) {
         g_save_kept.clear();
         return;
@@ -243,8 +280,9 @@ void own_designs_save(bool start)
             memcpy(mk, it->second.ours_key, 12); // (a zero culture key: the type and group too)
         }
     };
-    for (void* v : player_vehicles())
-        each(v, vehicle_did(v));
+    if (m == modes::kCiv)
+        for (void* v : player_vehicles())
+            each(v, vehicle_did(v));
     for (void* city : all_cities())
         for (void* b : vec_of((uint8_t*)city + kCityBuildings))
             if (b)

@@ -93,6 +93,23 @@ static int host_avatar_age()
     void* av = game::mode_id() == modes::kCreature ? game::avatar() : nullptr;
     return av && skg::readable((uint8_t*)av + 0xB34, 4) ? *(int*)((uint8_t*)av + 0xB34) : -1;
 }
+// Live avatar species key: prefer the species profile key (+0x504), which the game updates immediately on editor
+// return even before av+0xB28 is synced (BUG-0517).
+static uint32_t host_avatar_species_live()
+{
+    void* av = game::mode_id() == modes::kCreature ? game::avatar() : nullptr;
+    if (!av)
+        return 0;
+    if (skg::readable((uint8_t*)av + 0xB20, 4)) {
+        uint8_t* prof = *(uint8_t**)((uint8_t*)av + 0xB20);
+        if (prof && skg::readable(prof + 0x504, 12)) {
+            uint32_t pk = *(uint32_t*)(prof + 0x504);
+            if (pk)
+                return pk;
+        }
+    }
+    return game::species_instance(av);
+}
 // NET-1 (BUG-1497): returned a pointer into the vector players() returns by value (freed when it returned); the
 // answer is a bool now. No switch: the old side reads freed heap (undefined behaviour, not observable in a test)
 static bool peer_has_version(uint8_t id)
@@ -476,7 +493,7 @@ void follow_phase(double now)
     uint64_t key = ((uint64_t)g_mode << 32) | modes::current_world();
     if (g_mode == modes::kCreature && g_local && now - g_evo_seen_at > 0.5) { // BUG-0508
         g_evo_seen_at = now;
-        g_evo_seen_key = game::species_instance(g_local);
+        g_evo_seen_key = host_avatar_species_live();
         g_evo_seen_age = host_avatar_age();
         g_evo_seen_mig = host_migration();
     }
@@ -521,6 +538,13 @@ void follow_phase(double now)
                     // the share's save it stayed the pre-editor species for minutes while the world's player
                     // species (cSpeciesManager +0xA4) was the new one (lab 20261103-173652). The save is made,
                     // only not sent (once per evolution, docs/re/creations.md#creations-evolve-in-place).
+                    uint32_t host_now = g_mode == modes::kCreature ? host_avatar_species_live() : 0;
+                    bool species_changed = g_mode == modes::kCreature && g_evo_key_before && host_now &&
+                                           host_now != g_evo_key_before;
+                    if (g_mode == modes::kCreature && g_evo_save_due && !species_changed) {
+                        g_evo_save_due = false; // host exited editor without changing species (Cancel)
+                        LOG("evolved in place: host kept species %08X (Cancel): no save or fallback needed", host_now);
+                    }
                     if (g_mode == modes::kCreature && g_evo_save_due && g_evo_key_done) {
                         g_evo_save_due = false; // BUG-0517: the avatar has its new species already
                         LOG("evolved in place: no save needed (the avatar's species key was set, BUG-0517)");
@@ -540,13 +564,13 @@ void follow_phase(double now)
                     r.needs_world = false;
                     r.world_sent = key;
                     r.joined_phase = true;
-                    r.evo_check_until = g_mode == modes::kCreature && g_evo_key_before ? now + 30.0 : 0;
+                    r.evo_check_until = species_changed ? now + 30.0 : 0;
                     g_evo_inplace++;
                     LOG("evolved in place: %s keeps its world (host species %08X -> %08X, age %d -> %d, migration %d -> %d, cinematic %d)",
-                        r.name.c_str(), g_evo_key_before,
-                        g_mode == modes::kCreature && game::avatar() ? game::species_instance(game::avatar()) : 0,
+                        r.name.c_str(), g_evo_key_before, host_now,
                         g_evo_age_before, age, g_evo_migration_before, mig, (int)g_evo_cine);
-                    feed(r.name + " gets your new body in place (no reload)");
+                    if (species_changed || g_mode != modes::kCreature)
+                        feed(r.name + " gets your new body in place (no reload)");
                     continue;
                 }
                 LOG("evolved: %s gets the world (%s)", r.name.c_str(), why);
@@ -575,7 +599,10 @@ void follow_phase(double now)
         // BUG-0508: a guest kept in place whose avatar still plays the host's pre-editor species: the
         // apply failed there (or its switch is off): it gets the world after all
         if (r.evo_check_until) {
-            if (ls.mode == modes::kCreature && ls.species && ls.species != g_evo_key_before)
+            uint32_t host_now = host_avatar_species_live();
+            if (host_now && host_now == g_evo_key_before) {
+                r.evo_check_until = 0; // host exited editor with the same species (Cancel): never trigger fallback reload
+            } else if (ls.mode == modes::kCreature && ls.species && ls.species != g_evo_key_before)
                 r.evo_check_until = 0; // it follows (or plays a creature of its own)
             else if (now > r.evo_check_until && ls.mode == modes::kCreature) {
                 r.evo_check_until = 0;

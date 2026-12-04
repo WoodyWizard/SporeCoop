@@ -25,8 +25,126 @@ bool creature_puppet(const modes::Adapter* a)
     return a && (a == modes::for_mode(modes::kCreature) || a == modes::for_mode(modes::kScenario));
 }
 
+struct PuppetModel {
+    void* puppet = nullptr;
+    uint32_t mode = 0;
+    creations::Key key;       // creation/captain key matched on the spawned puppet ({} = fallback)
+    creations::Key attempted; // creation/captain key that was ready at spawn time
+    bool fallback = false;
+};
+static std::map<uint8_t, PuppetModel> g_puppet_models;
+static std::map<uint8_t, double> g_puppet_reconcile_at;
+
+static void clear_puppet_models()
+{
+    g_puppet_models.clear();
+    g_puppet_reconcile_at.clear();
+}
+static size_t held_puppet_models() { return g_puppet_models.size() + g_puppet_reconcile_at.size(); }
+LIFECYCLE_STATE("puppets.models", lifecycle::kSession | lifecycle::kWorld, nullptr, clear_puppet_models,
+                held_puppet_models);
+PLAYER_STATE("puppets.models",
+             [](uint8_t id) {
+                 g_puppet_models.erase(id);
+                 g_puppet_reconcile_at.erase(id);
+             },
+             [](uint8_t id) -> size_t { return g_puppet_models.count(id) + g_puppet_reconcile_at.count(id); });
+
+static bool desired_puppet_model(uint8_t id, uint32_t mode, creations::Key& out)
+{
+    out = {};
+    if (mode == modes::kCreature) {
+        creations::Key k = creations::player_key(id, creations::kCreature);
+        if (k.instance && creations::player_species(id)) {
+            out = k;
+            return true;
+        }
+        return false;
+    }
+    if (mode == modes::kScenario) {
+        creations::Key k = creations::player_captain_key(id);
+        if (k.instance && creations::player_captain_species(id)) {
+            out = k;
+            return true;
+        }
+        return false;
+    }
+    if (mode == modes::kCell) {
+        creations::Key k = creations::player_key(id, creations::kCell);
+        if (k.instance && creations::key_known(k)) {
+            out = k;
+            return true;
+        }
+        return false;
+    }
+    if (mode == modes::kSpace) {
+        creations::Key k = creations::player_key(id, creations::kUfo);
+        if (k.instance && creations::key_known(k)) {
+            out = k;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+static void record_puppet_model(const Remote& r)
+{
+    PuppetModel pm;
+    pm.puppet = r.puppet;
+    pm.mode = g_mode;
+    creations::Key want;
+    bool ready = !r.echo && desired_puppet_model(r.id, g_mode, want);
+    if (ready) {
+        pm.attempted = want;
+        bool matched = true;
+        if (g_mode == modes::kCreature || g_mode == modes::kScenario)
+            matched = game::species_instance(r.puppet) == want.instance;
+        else if (g_mode == modes::kCell)
+            matched = *(uint32_t*)((uint8_t*)r.puppet + 0xFC) == want.instance;
+        pm.key = matched ? want : creations::Key{};
+        pm.fallback = !matched;
+    } else {
+        pm.fallback = true;
+    }
+    g_puppet_models[r.id] = pm;
+}
+
+static bool puppet_needs_reconcile(const Remote& r, double now)
+{
+    if (!r.puppet || r.echo)
+        return false;
+    creations::Key want;
+    if (!desired_puppet_model(r.id, g_mode, want))
+        return false;
+    auto it = g_puppet_models.find(r.id);
+    bool mismatch = false;
+    if (it == g_puppet_models.end() || it->second.puppet != r.puppet || it->second.mode != g_mode) {
+        mismatch = true;
+    } else if (!(it->second.attempted == want)) {
+        // Partner's real creation/captain just became ready or changed since this puppet was spawned.
+        mismatch = true;
+    } else if (!it->second.fallback) {
+        // Same puppet & attempted key: detect live drift (e.g. GA Act rebuild reverting puppet model).
+        if (g_mode == modes::kCreature || g_mode == modes::kScenario)
+            mismatch = game::species_instance(r.puppet) != want.instance;
+        else if (g_mode == modes::kCell)
+            mismatch = *(uint32_t*)((uint8_t*)r.puppet + 0xFC) != want.instance;
+    }
+    if (!mismatch)
+        return false;
+    auto rt = g_puppet_reconcile_at.find(r.id);
+    if (rt != g_puppet_reconcile_at.end() && now - rt->second < 1.5)
+        return false;
+    g_puppet_reconcile_at[r.id] = now;
+    LOG("puppet of %s reconciled in mode %08X (want %08X, fallback=%d): respawning", r.name.c_str(), g_mode,
+        want.instance, it != g_puppet_models.end() ? (int)it->second.fallback : 1);
+    return true;
+}
+
 void despawn(Remote& r)
 {
+    g_puppet_models.erase(r.id);
     cocoon::puppet_gone(r.id, r.puppet, r.relook); // WP-K: its cocoon ends with it (a new look: the new body goes in)
     if (r.puppet && r.puppet_adapter) {
         if (creature_puppet(r.puppet_adapter) && !game::creature_listed(r.puppet)) {
@@ -75,6 +193,7 @@ void forget_puppets() // world changed or the local player left it (editor, load
         r.puppet = nullptr;
         r.puppet_adapter = nullptr;
     }
+    clear_puppet_models();
 }
 
 // C2 (BUG-1141): the puppets belong to the world that was open (world_id.h); first of the world-change hooks
@@ -719,6 +838,7 @@ void drive_puppet(Remote& r, double now)
     if (r.puppet && r.puppet_adapter && r.puppet_adapter->alive && !r.puppet_adapter->alive(r.puppet)) {
         LOG("puppet of %s removed by the game itself (mode %08X, place %08X): shown again", r.name.c_str(), g_mode,
             g_world);
+        g_puppet_models.erase(r.id);
         r.puppet = nullptr; // removed by the game itself: show it again
         r.puppet_adapter = nullptr;
     }
@@ -730,6 +850,10 @@ void drive_puppet(Remote& r, double now)
             return;
         }
     }
+    if (r.puppet && visible && puppet_needs_reconcile(r, now)) {
+        r.relook = true; // BUG-0923: silent rebuild with partner's ready creation/captain
+        despawn(r);
+    }
     if (!r.puppet) {
         r.puppet = g_adapter->spawn(s, g_local);
         if (!r.puppet) {
@@ -738,6 +862,7 @@ void drive_puppet(Remote& r, double now)
         }
         r.puppet_adapter = g_adapter;
         r.puppet_world = g_world;
+        record_puppet_model(r);
         r.drv = drive::State{};
         bool again = g_appeared_once_fix && r.relook; // BUG-0923: the same partner, rebuilt with its new look
         r.relook = false;

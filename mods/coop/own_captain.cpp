@@ -27,6 +27,8 @@
 #include "lifecycle.h"
 #include "modes.h"
 #include "savestrip.h"
+#include "space_ext.h"
+#include "space_rivals.h"
 #include "sporekit_game.hpp"
 
 namespace own_captain {
@@ -67,6 +69,7 @@ static void write(uint8_t* e, const K3& k) { memcpy(e + 0xC4, &k, 12); }
 static bool same(const K3& a, const K3& b) { return a.i == b.i && a.t == b.t && a.g == b.g; }
 
 static bool guest() { return S && S->role() == net::Role::Client && S->connected(); }
+static bool space_rivals() { return spacerivals::active() || spaceext::rivals(); }
 
 // the creation this game would take as its captain now ({} with g_why: none)
 static K3 wanted()
@@ -79,7 +82,9 @@ static K3 wanted()
         g_why = "no own creature in play";
         return {};
     }
-    creations::Key k = creations::mine(creations::kCreature).key;
+    // Use own_here() so a guest creature whose raw key is shadowed by the host's world (BUG-0278)
+    // resolves to its unshadowed remapped key instead of giving up.
+    creations::Key k = creations::own_here(creations::kCreature);
     if (uint32_t note = creations::world_note("captain", g_world)) { // the player's own captain of this world
         creations::Key n{note, captain::kCreatureType, captain::kCreatureGroup};
         if (creations::key_known(n) && !creations::host_shadows(creations::kCreature, n) &&
@@ -117,6 +122,9 @@ static void put_back()
 
 void tick(double now)
 {
+    // Never race ahead of savestrip::tick() -> save_end() while a save is temporarily holding g_orig.
+    if (g_saving)
+        return;
     if (now < g_next)
         return;
     g_next = now + 0.5;
@@ -132,6 +140,13 @@ void tick(double now)
     uint8_t* e = space ? empire() : nullptr;
     if (!e)
         return;
+    // In Space Rivals the guest owns its own empire and captain: never overwrite or revert mCaptainKey.
+    if (space_rivals()) {
+        g_mine = g_orig = {};
+        g_adopted = g_orig_read = false;
+        g_why = "space rivals";
+        return;
+    }
     if (!g_fix || !guest()) {
         if (g_mine.i)
             put_back();
@@ -182,6 +197,8 @@ void tick(double now)
 // savestrip's save hooks (main thread): the world's captain for the save, ours after it
 static void save_start()
 {
+    if (space_rivals())
+        return;
     uint8_t* e = g_mine.i && g_orig.i ? empire() : nullptr;
     if (e && same(at(e), g_mine)) {
         write(e, g_orig);

@@ -685,8 +685,8 @@ void host_away_tick(double now)
         g_solo_mode = 0;
         return;
     }
-    // an editor or a load counts after 4 s: a host passing through the loading screen between two
-    // places, or the shared editor of a vote opening a moment later here, is not away
+    // an editor or the main menu counts after 1.5 s; a loading screen stays at 4 s so a brief
+    // load between two places does not flap away
     char why = g_host_away ? 0 : host_out_of_stage();
     // BUG-1422: the guest's own editor is no end of the away state (its DNA would be dropped)
     bool own_editor = g_away_editor_fix && (g_mode == modes::kEditor || g_mode == modes::kEdit);
@@ -698,7 +698,7 @@ void host_away_tick(double now)
         g_host_away_since = -1;
     else if (g_host_away_since < 0)
         g_host_away_since = now;
-    double wait = g_host_away ? 1.0 : why == 'm' ? 1.5 : 4.0;
+    double wait = g_host_away ? 1.0 : (why == 'm' || why == 'e') ? 1.5 : 4.0;
     bool away = change && now - g_host_away_since > wait ? !g_host_away : g_host_away;
     if (away == g_host_away)
         return;

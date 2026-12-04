@@ -685,8 +685,8 @@ void host_command(uint8_t from, net::Reader& r)
             g_cmds_rejected++;
         return;
     }
-    if (kind == CMD_CONQUER) { // BUG-0879, RTS-08
-        if (g_away_conquest_fix && from != 0 && game::mode_id() == modes::kTribe && !tribe_rivals::active())
+    if (kind == CMD_CONQUER) { // BUG-0879: allow NPC village away conquest in both Together and Tribe Rivals
+        if (g_away_conquest_fix && from != 0 && game::mode_id() == modes::kTribe)
             conquer_on_host(from, pos);
         else
             g_cmds_rejected++;

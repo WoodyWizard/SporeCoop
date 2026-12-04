@@ -562,6 +562,10 @@ static bool tool_own(const Item& l, double now)
     ToolBuy& b = g_tool_buys[{l.p, l.id}];
     if (b.first == 0)
         b.first = now;
+    if (C.host_away && C.host_away()) {
+        b.first = now; // pause 20 s timeout while host is away (e.g. in an editor)
+        return true;
+    }
     if (now - b.first > 20.0)
         return false; // the host never placed it (refused): this game drops it as any own copy
     if (now - b.sent >= 2.0) {
@@ -1873,6 +1877,11 @@ static void guest_tick(double now)
     g_last_guest = now;
     uint8_t sb = stage_bit();
     bool away = C.host_away && C.host_away();
+    if (away) {
+        // Keep pending guest tool-buy timers paused while host is away (e.g. editing >20 s) so tool racks are not deleted on return.
+        for (auto& [k, b] : g_tool_buys)
+            b.first = now;
+    }
     for (int k = 0; k < kKinds; k++) {
         GuestKind& G = g_g[k];
         if (!kind_on(g_kinds[k]) || !kind_in_stage(g_kinds[k], sb) || away || now - G.snap.at > kStale) {

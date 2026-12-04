@@ -1259,4 +1259,17 @@ inline bool should_skip_editor_world_share(const EditorShareQuery& q)
     return true;
 }
 
+// ---------------- Starter Species Guard Policy (BUG-1583 / BUG-1630) ----------------
+// Never overwrite an explicitly chosen creation (F9 / coop.creations choose), and never overwrite a normal
+// low-HP starting creature (total_hp <= 16, bonus_hp <= 6) solely for a high combat ability level.
+inline bool should_replace_rivals_starter(bool explicit_choice, float total_hp, float bonus_hp,
+                                          bool is_known_outfit, bool has_outfitter_parts, bool core_flagged)
+{
+    if (explicit_choice || !core_flagged)
+        return false;
+    if (!is_known_outfit && !has_outfitter_parts && total_hp <= 16.0f && bonus_hp <= 6.0f)
+        return false;
+    return true;
+}
+
 } // namespace creature_rivals_logic

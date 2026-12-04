@@ -1535,6 +1535,7 @@ static std::string f_outfit(const Entry& e)
     memcpy(x.v, e.v, sizeof x.v);
     return designs::outfit_fmt(x);
 }
+static bool civ_design_mode(uint32_t m) { return m == modes::kCiv || m == modes::kSpace; }
 static bool r_design(Table& out)
 {
     std::vector<designs::Val> v;
@@ -1569,7 +1570,7 @@ static const Row kRows[] = {
     {14, "herd_evo", 6, &g_herd_evo_fix, creature_mode, r_herd_evo, s_herd_evo, false, f_herd_evo},
     {15, "tribe_marker", 6, &g_marker_fix, tribe_mode, r_marker, s_marker, false, f_marker},
     {16, "tribe_outfit", 6, &designs::g_outfit_fix, tribe_mode, r_outfit, s_outfit, false, f_outfit}, // BUG-1156
-    {17, "civ_design", 3, &designs::g_civ_fix, civ_mode, r_design, s_design, false, f_design},       // BUG-1157
+    {17, "civ_design", 3, &designs::g_civ_fix, civ_design_mode, r_design, s_design, false, f_design}, // BUG-1157 (Civ + Space colonies)
     {18, "cell_spend_ack", 1, &kRowOn, cell_mode, r_spend_ack, s_spend_ack, false, f_spend_ack},     // BUG-1249
     {19, "cell_spent_own", 1, &kRowOn, cell_mode, r_spent_own, s_spent_own, false, f_spent_own},     // WP-D, BUG-1291
 };

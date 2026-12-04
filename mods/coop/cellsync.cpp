@@ -1627,7 +1627,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                   from, type == net::MSG_CELL_EAT ? e.meal : f.meal);
         return;
     }
-    if (!cell && !(type == net::MSG_CELL_KO && g_fix_kostale))
+    if (!cell && !(type == net::MSG_CELL_KO && g_fix_kostale) && !(type == net::MSG_CELL_HIT && is_host()))
         return;
     if (type == net::MSG_CELL_HIT && is_guest()) {
         uint32_t idx = r.u32();
@@ -1655,23 +1655,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             on_ko(id, state, left / 10.f, hold / 255.f);
         return;
     }
-    if (!cell)
-        return;
-    if (type == net::MSG_CELL_MATE) { // BUG-1246: a guest's mate
-        mate_in(from, r);
-        return;
-    }
-    if (g_solo && is_guest() && (type == net::MSG_CELL_STATE || type == net::MSG_CELL_FOOD))
-        return; // BUG-0205: our own pool until the host's away state ends (a state of the host's pool comes then)
-    if (g_solo_owed && is_guest() && (type == net::MSG_CELL_STATE || type == net::MSG_CELL_FOOD))
-        solo_send(); // before the host's first total is applied: it then counts them as on the way (no dip)
-    if (type == net::MSG_CELL_STATE && is_guest()) {
-        if (g_statehold_until > 0 && H->time_seconds() < g_statehold_until) {
-            g_n.statehold_dropped++;
-            return; // tests: the host's state lost on the way (coop.pool statehold)
-        }
-        guest_state(r);
-    } else if (type == net::MSG_CELL_HIT && is_host()) {
+    if (type == net::MSG_CELL_HIT && is_host()) {
         uint32_t idx = r.u32();
         int dmg = r.u8(), t = r.u8();
         uint8_t pvp_target = 0;
@@ -1690,10 +1674,13 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             }
             int d = cell_logic::pvp_damage(dmg);
             if (route == cell_logic::PvpRoute::HurtHost) {
+                if (!cell)
+                    return; // Host in Cell Editor: skip hurting host avatar
                 g_n.pvp_in++;
                 hurt_avatar(d, t);
                 trace::ev("pvp", "applied", "from %u -> host dmg=%d type=%d", from, d, t);
             } else {
+                // Relay 3-4p Guest-to-Guest PvP even while Host is in Cell Editor
                 net::Writer w;
                 w.u32(0xFFFFFFFFu);
                 w.u8((uint8_t)d);
@@ -1704,6 +1691,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             }
             return;
         }
+        if (!cell)
+            return; // Host in Cell Editor: skip Host-world NPC damage
         uint8_t* c = modes::cell_at(idx);
         // a bite lands on an NPC of our pool: never on a player's cell (ours or a puppet); BUG-1008: nor on a dead one
         bool dead = c && g_fix_chunk_killer && F<uint8_t>(c, kDead);
@@ -1768,6 +1757,24 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             } else
                 h_KillCell(c, avatar_idx(), F<void*>(avatar(), kRes), true, t, 0.f); // counts as a player kill
         }
+        return;
+    }
+    if (!cell)
+        return;
+    if (type == net::MSG_CELL_MATE) { // BUG-1246: a guest's mate
+        mate_in(from, r);
+        return;
+    }
+    if (g_solo && is_guest() && (type == net::MSG_CELL_STATE || type == net::MSG_CELL_FOOD))
+        return; // BUG-0205: our own pool until the host's away state ends (a state of the host's pool comes then)
+    if (g_solo_owed && is_guest() && (type == net::MSG_CELL_STATE || type == net::MSG_CELL_FOOD))
+        solo_send(); // before the host's first total is applied: it then counts them as on the way (no dip)
+    if (type == net::MSG_CELL_STATE && is_guest()) {
+        if (g_statehold_until > 0 && H->time_seconds() < g_statehold_until) {
+            g_n.statehold_dropped++;
+            return; // tests: the host's state lost on the way (coop.pool statehold)
+        }
+        guest_state(r);
     } else if (type == net::MSG_CELL_BITTEN && is_host()) {
         // our NPC bit a guest on the guest's machine: what DamageCell does for the attacker after a
         // bite on our own cell (0xE57930: AI type 0x1006 rests, its chase ends) - otherwise it

@@ -144,6 +144,21 @@ static uint32_t g_out_wait_key;
 static uint8_t g_save_keep[12];
 static bool g_save_swapped;
 
+// the tribe whose outfit sync targets on a guest: in Tribe Rivals, Host's original tribe (never Guest's swapped rival tribe)
+static void* outfit_target_tribe()
+{
+    if (tribe_rivals_on()) {
+        void* orig = tribe_rivals::orig_player_tribe();
+        if (orig && R(orig, kTribeProfile + 4))
+            return orig;
+        if (tribe_rivals::perspective_swapped())
+            return nullptr;
+        void* ht = tribe_rivals::tribe_of_player(0);
+        return R(ht, kTribeProfile + 4) ? ht : nullptr;
+    }
+    return player_tribe();
+}
+
 bool outfit_read(std::vector<Val>& out)
 {
     uint8_t* p = tribe_profile(player_tribe());
@@ -156,7 +171,7 @@ bool outfit_read(std::vector<Val>& out)
     }
     out.push_back(e);
     // the creation itself, for a key of the host's own My Creations (once per guest and key; nothing for others)
-    if (g_outfit_fix && is_host() && !tribe_rivals_on())
+    if (g_outfit_fix && is_host())
         for (auto& pl : S->players())
             if (pl.id != 0)
                 creations::host_species_out(pl.id, {e.v[0], e.v[1], e.v[2]});
@@ -219,11 +234,7 @@ static void apply_outfit(void*)
     g_out_queued = false;
     if (!g_outfit_fix || !is_guest() || game::mode_id() != modes::kTribe || !g_out.host.instance)
         return;
-    if (tribe_rivals_on()) {
-        g_rivals_skipped++;
-        return;
-    }
-    void* t = player_tribe();
+    void* t = outfit_target_tribe();
     uint8_t* prof = tribe_profile(t);
     uintptr_t load = sym("SporeCoop::SpeciesProfile_Load"), size = sym("SporeCoop::cTribe_SpeciesSize");
     if (!prof || !load || !size)
@@ -253,20 +264,19 @@ static void apply_outfit(void*)
     g_out_applied++;
     H->log(M, SK_INFO, "designs: the tribe wears the host's outfit %08X (here %08X), %u members rebuilt (BUG-1156)",
            g_out.host.instance, k.instance, n);
-    coop_core::feed("your tribe wears " + host_name() + "'s new outfit");
+    coop_core::feed(tribe_rivals_on() ? (host_name() + "'s tribe wears a new outfit")
+                                      : ("your tribe wears " + host_name() + "'s new outfit"));
 }
 
 int outfit_sync(const std::vector<Val>& want, bool apply)
 {
     if (want.empty() || !want[0].v[0])
         return 0;
-    if (tribe_rivals_on()) {
-        g_rivals_skipped++;
-        return 0;
-    }
+    if (tribe_rivals_on())
+        g_rivals_skipped++; // guest's own rival player_tribe() stays isolated; redirect host's outfit to orig_player_tribe()
     const Val& w = want[0];
     creations::Key hk{w.v[0], w.v[1], w.v[2]}, hm{w.v[3], w.v[4], w.v[5]};
-    uint8_t* prof = tribe_profile(player_tribe());
+    uint8_t* prof = tribe_profile(outfit_target_tribe());
     if (!prof)
         return 0;
     creations::Key cur = key_at(prof + kProfKey), model = key_at(prof + kProfModel);
@@ -454,17 +464,29 @@ static double g_own_told_at = -100;
 
 int civ_sync(const std::vector<Val>& want, bool apply)
 {
-    if (civ_rivals_on() || space_rivals_on()) {
+    if (space_rivals_on()) {
         if (!want.empty())
             g_rivals_skipped++;
         return 0;
     }
-    void* civ = player_civ();
+    const bool riv = civ_rivals_on();
+    void* civ = nullptr;
+    if (riv) {
+        if (!want.empty())
+            g_rivals_skipped++;
+        // In Civ Rivals, guest's player_civ() is swapped to guest's rival nation; apply Host's designs only to Host's
+        // original cCivilization (orig_player_civ_ptr()).
+        civ = const_cast<void*>(civ_rivals::orig_player_civ_ptr());
+        if (!R(civ, 0xB8) || (civ_rivals::my_civ() && civ == civ_rivals::my_civ()))
+            return 0;
+    } else {
+        civ = player_civ();
+    }
     uintptr_t set = sym("SporeCoop::Civ_SetDesign");
     if (!civ || !set)
         return 0;
     int n = 0;
-    bool own = false, veh = false, line = false;
+    bool applied_any = false, own = false, veh = false, line = false;
     for (auto& w : want) {
         const uint32_t* cur = find_design(civ, w.key);
         if (cur && cur[0] == w.v[0] && cur[1] == w.v[1] && cur[2] == w.v[2]) {
@@ -474,37 +496,52 @@ int civ_sync(const std::vector<Val>& want, bool apply)
         n++;
         if (!apply)
             continue;
-        auto it = g_civ_seen.find(w.key);
-        bool own_pick = it != g_civ_seen.end() && it->second == w.v[0] && cur && cur[0] != w.v[0];
-        // BUG-1275: in own mode (civ.guest_editors) a guest's own pick that no hook of civ_editors.cpp saw is its own
-        // design (its species line); the shared entry goes back to the host's without the BUG-1158 line
-        if (own_pick && civedit::active()) {
-            uint32_t mine[3] = {cur[0], cur[1], cur[2]};
-            if (civedit::take_pick(w.key, mine)) {
-                line = true;
-                g_civ_own_line++;
-                own_pick = false;
+        // Wait for host_design to resolve before calling Civ_SetDesign so a raw colliding Host key does not flash
+        // Guest's own creation of the same sequential ID.
+        creations::ModelKind mk = vehicle_design(w.key) ? creations::kMkVehicle : creations::kMkBuilding;
+        bool wait = false;
+        (void)creations::host_design({w.v[0], w.v[1], w.v[2]}, mk, &wait);
+        if (wait)
+            continue;
+        bool own_pick = false;
+        if (!riv) {
+            auto it = g_civ_seen.find(w.key);
+            own_pick = it != g_civ_seen.end() && it->second == w.v[0] && cur && cur[0] != w.v[0];
+            // BUG-1275: in own mode (civ.guest_editors) a guest's own pick that no hook of civ_editors.cpp saw is its own
+            // design (its species line); the shared entry goes back to the host's without the BUG-1158 line
+            if (own_pick && civedit::active()) {
+                uint32_t mine[3] = {cur[0], cur[1], cur[2]};
+                if (civedit::take_pick(w.key, mine)) {
+                    line = true;
+                    g_civ_own_line++;
+                    own_pick = false;
+                }
             }
+            own |= own_pick; // this game had the host's design and its own pick changed it (the host's did not change)
         }
-        own |= own_pick; // this game had the host's design and its own pick changed it (the host's did not change)
         uint32_t k[3] = {w.v[0], w.v[1], w.v[2]}, was = cur ? cur[0] : 0;
         thiscall<void>(set, civ, w.key, (const uint32_t*)k); // the culture set entry, then its buildings / vehicles
         g_civ_seen[w.key] = w.v[0];
         g_civ_set++;
+        applied_any = true;
         veh |= vehicle_design(w.key);
         H->log(M, SK_INFO, "designs: the civilization's design %08X is the host's %08X (was %08X)%s (BUG-1157)", w.key,
                w.v[0], was, own ? ", this game's own pick went back" : line ? ", this game's own pick went to its line" : "");
     }
     double now = H->time_seconds();
-    if (veh)
+    if (veh) {
         g_veh_until = now + 30.0; // the re-modelled vehicles: the host's own designs under keys of ours (BUG-0647)
-    if (g_veh_until > now && now - g_veh_at >= 1.0) {
+        g_veh_at = now;
+        g_veh_pending = civ::redesign_vehicles();
+        if (!g_veh_pending)
+            g_veh_until = 0;
+    } else if (g_veh_until > now && now - g_veh_at >= 1.0) {
         g_veh_at = now;
         g_veh_pending = civ::redesign_vehicles();
         if (!g_veh_pending)
             g_veh_until = 0;
     }
-    if (n && apply) {
+    if (applied_any && apply) {
         if (own && g_own_fix) { // BUG-1158: the guest's own pick (the planner's Sporepedia) went back
             g_civ_own_back++;
             if (now - g_own_told_at > 10.0) {
@@ -513,7 +550,8 @@ int civ_sync(const std::vector<Val>& want, bool apply)
             }
         } else if (!own && !line && now - g_told_at > 20.0) {
             g_told_at = now;
-            coop_core::feed("your civilization has " + host_name() + "'s new designs");
+            coop_core::feed(riv ? (host_name() + "'s nation has new designs")
+                                : ("your civilization has " + host_name() + "'s new designs"));
         }
     }
     return n;
@@ -554,7 +592,10 @@ COOP_FIX("tribe.own_outfit_result", "BUG-1316", g_oo_result_fix,
 static uint32_t g_oo_rtype; // the last taken result's +0x14 (status)
 
 // (without the return hook the slot would be reloaded with our outfit: then the refusal, as in host mode)
-static bool own_outfitter_on() { return g_guest_outfitter_fix && species::own_mode() && o_EditorReturn; }
+static bool own_outfitter_on()
+{
+    return g_guest_outfitter_fix && (species::own_mode() || tribe_rivals_on()) && o_EditorReturn;
+}
 
 bool own_outfitter(void* req, uint32_t mode, uint32_t editor, bool own_world)
 {

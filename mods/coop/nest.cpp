@@ -415,8 +415,8 @@ static void guest_tick(double now)
         g_own.clear();
         g_epoch = game::world_epoch();
     }
-    if (!g_mirrors.empty() && (now - g_last_snap_rx > kStale || !egg_stage())) {
-        clear_mirrors(); // the host stopped sending (left the stage, its own world, gone)
+    if (!g_mirrors.empty() && (now - g_last_snap_rx > kStale || !egg_stage() || (C.host_away && C.host_away()))) {
+        clear_mirrors(); // the host stopped sending (left the stage, in editor, its own world, gone)
         return;
     }
     for (auto it = g_mirrors.begin(); it != g_mirrors.end();) {
@@ -575,7 +575,7 @@ static void on_snapshot(net::Reader& r, double now)
 static void on_eat(uint8_t from, net::Reader& r)
 {
     uint32_t id = r.u32();
-    if (!r.ok() || !g_eggs_fix || !egg_stage())
+    if (!r.ok() || !g_eggs_fix || !egg_stage() || (game::in_creature_stage() && !game::avatar()))
         return;
     net::Vec3 ppos{};
     bool have_pos = C.player_pos && C.player_pos(from, ppos) && !(ppos.x == 0 && ppos.y == 0 && ppos.z == 0);

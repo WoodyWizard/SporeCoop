@@ -81,6 +81,7 @@ static uint32_t g_store_serial = 0;
 static std::string g_slot_keys[kMaxPlayers]; // CORE-03: last stable store key per slot (survives peer erase before kPlayerLeave)
 static uint32_t g_race_world = 0;            // EARLY-04: last active planet/world id for race reset on world switch
 static std::string g_race_store_world;       // EARLY-04: last opened store world name (persists across Galaxy Menu)
+static Stage g_last_active_stage = Stage::None; // Remember stage while host is temporarily in kEdit/kEditor (SP-05)
 
 static constexpr const char* kStoreFeature = "rivals.state";
 static constexpr uint16_t kStoreVer = 1;
@@ -544,6 +545,7 @@ SESSION_STATE(
             g_slot_keys[i].clear();
         g_race_world = 0;
         g_race_store_world.clear();
+        g_last_active_stage = Stage::None;
         g_have_snapshot = false;
         g_fast_timers = false;
         g_fast_catchup_secs = 0.0;
@@ -666,10 +668,13 @@ static std::string host_apply_influence(uint8_t actor, InfluenceAction action, u
     }
     case InfluenceAction::TurnAgainst: {
         Stage st = current_stage();
+        auto* cb = active_npc_cb(st);
+        if (!cb || !stage_is_rivals(st))
+            return "influence actions require an active rivals stage";
         err = g_state.inf.spend_turn_against(actor, npc_id, rival_id, now);
         if (!err.empty())
             return err;
-        if (auto* cb = active_npc_cb(st); cb && !(*cb)(st, action, actor, npc_id, rival_id)) {
+        if (!(*cb)(st, action, actor, npc_id, rival_id)) {
             g_state.inf.earn(actor, kCostTurnAgainst);
             return "npc rejected turn against";
         }
@@ -682,6 +687,9 @@ static std::string host_apply_influence(uint8_t actor, InfluenceAction action, u
     }
     case InfluenceAction::Protect: {
         Stage st = current_stage();
+        auto* cb = active_npc_cb(st);
+        if (!cb || !stage_is_rivals(st))
+            return "influence actions require an active rivals stage";
         err = g_state.inf.can_spend_protect(actor);
         if (!err.empty())
             return err;
@@ -700,9 +708,8 @@ static std::string host_apply_influence(uint8_t actor, InfluenceAction action, u
             if (found && !ok_protect)
                 return "must be allied with faction to protect";
         }
-        auto* cb = active_npc_cb(st);
         err = g_state.inf.try_spend_protect(actor, npc_id, now, [&] {
-            return !cb || (*cb)(st, action, actor, npc_id, 255);
+            return (*cb)(st, action, actor, npc_id, 255);
         });
         if (!err.empty())
             return err;
@@ -715,10 +722,13 @@ static std::string host_apply_influence(uint8_t actor, InfluenceAction action, u
     }
     case InfluenceAction::SmoothOver: {
         Stage st = current_stage();
+        auto* cb = active_npc_cb(st);
+        if (!cb || !stage_is_rivals(st))
+            return "influence actions require an active rivals stage";
         err = g_state.inf.spend_smooth_over(actor, npc_id, now);
         if (!err.empty())
             return err;
-        if (auto* cb = active_npc_cb(st); cb && !(*cb)(st, action, actor, npc_id, 255)) {
+        if (!(*cb)(st, action, actor, npc_id, 255)) {
             g_state.inf.earn(actor, kCostSmoothOver);
             return "npc rejected smooth over";
         }
@@ -792,6 +802,7 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
         g_slot_keys[i].clear();
     g_race_world = 0;
     g_race_store_world.clear();
+    g_last_active_stage = Stage::None;
     if (H && M)
         H->log(M, SK_INFO, "rivals: initialized (rivals.core=%d)", (int)g_rivals_core_fix);
 }
@@ -996,6 +1007,7 @@ void on_stage_change(uint32_t from_mode, uint32_t to_mode)
         return;
     Stage to_s = stage_from_mode(to_mode);
     if (valid_stage(to_s)) {
+        g_last_active_stage = to_s;
         uint32_t cur_world = modes::current_world();
         bool from_editor = (from_mode == modes::kEditor || from_mode == modes::kEdit);
         bool world_changed = !from_editor && cur_world != 0 && g_race_world != 0 && cur_world != g_race_world;
@@ -1011,12 +1023,28 @@ void on_stage_change(uint32_t from_mode, uint32_t to_mode)
         }
         if (to_s == Stage::Space)
             sync_space_rivalry();
+    } else if (to_mode != modes::kEditor && to_mode != modes::kEdit) {
+        g_last_active_stage = Stage::None;
     }
 }
 
 // ---- Public API ----
 bool enabled() { return g_rivals_core_fix; }
-Stage current_stage() { return C.mode ? stage_from_mode(C.mode()) : Stage::None; }
+Stage current_stage()
+{
+    if (!C.mode)
+        return Stage::None;
+    uint32_t m = C.mode();
+    Stage s = stage_from_mode(m);
+    if (valid_stage(s)) {
+        g_last_active_stage = s;
+        return s;
+    }
+    if (m == modes::kEditor || m == modes::kEdit)
+        return g_last_active_stage;
+    g_last_active_stage = Stage::None;
+    return Stage::None;
+}
 bool stage_is_rivals(Stage s)
 {
     return g_rivals_core_fix && !(g_protect_together_fix && g_together_save_suppressed) && g_state.config.stage_is_rivals(s);

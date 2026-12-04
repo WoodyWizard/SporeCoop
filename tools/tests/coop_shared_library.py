@@ -79,11 +79,12 @@ def parse_entries(con):
 
 
 def main():
+    lib_dir = os.path.join(lane.GUEST_DIR, 'SporeCoop', 'SharedLibrary')
+    shutil.rmtree(lib_dir, ignore_errors=True)
     host, guest = start('creature')
     ck = Checks()
     # The creature fixture populates host's My Creations with PNGs (own_pngs=7) while guest starts empty;
     # verify guest receives, imports, isolates, persists offline, deduplicates, and retries host's creations.
-    lib_dir = os.path.join(lane.GUEST_DIR, 'SporeCoop', 'SharedLibrary')
     retry_copy = os.path.join(lane.GUEST_DIR, 'SporeCoop', 'retry_test.png')
 
     try:

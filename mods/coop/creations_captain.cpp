@@ -10,6 +10,8 @@
 
 #include "captain_logic.h"
 #include "net/compat.h"
+#include "space_ext.h"
+#include "space_rivals.h"
 
 namespace creations {
 
@@ -108,6 +110,43 @@ static void prop_evict(const Key& pk)
     vcall<void>(pm, 0x3C / 4, 1, (const uint32_t*)rk);
 }
 
+static bool has_model(const Bundle& b)
+{
+    for (auto& r : b.recs)
+        if (r.key.instance == b.key.instance && (r.key.type == kBem || r.key.type == b.key.type) && !r.data.empty())
+            return true;
+    return false;
+}
+
+// Pack a captain's current .bem/metadata, creaturedata, and .prop records from disk and compute its content hash.
+static bool build_captain_bundle(const Key& ck, std::vector<uint8_t>& out_data, uint32_t& out_id,
+                                 unsigned* out_recs = nullptr)
+{
+    Bundle b;
+    b.key = ck;
+    std::vector<dbpf::Record> cd;
+    std::vector<uint8_t> list;
+    if (!records_from_game(ck, b.recs) || !has_model(b))
+        return false;
+    if (records_from_game({ck.instance, kCreatureData, ck.group}, cd))
+        for (auto& r : cd)
+            if (r.key.type == kCreatureData)
+                b.recs.push_back(std::move(r));
+    Key pk{ck.instance, captain::kPropType, captain::prop_group(ck.group)};
+    if (prop_from_game(pk, list))
+        b.recs.push_back({pk, std::move(list)});
+    if (out_recs)
+        *out_recs = (unsigned)b.recs.size();
+    out_data = pack(b);
+    uint32_t id = fnv(out_data.data(), out_data.size());
+    out_id = id ? id : 1;
+    return true;
+}
+
+static void space_captain_broadcast(const Key& cap, const std::vector<uint8_t>& data, uint32_t hash);
+static void note_host_space_captain(const Key& cap);
+static void apply_host_space_captain();
+
 // =============================================================== BUG-1279: the host captain's property list
 // A guest in the host's Space world plays the host's empire: its captain (cEmpire +0xC4) is the host's creation, whose
 // property list {captain, 0x00B1B104, group | 0xE500} (item config 0xC339D5C7, the unlocked item arrays) the guest's
@@ -131,9 +170,18 @@ static Key g_list_captain;
 static std::vector<uint8_t> g_list_bundle;
 static uint32_t g_list_hash, g_list_mode;
 static double g_list_next;
+static Key g_space_cap_key;
+static std::vector<uint8_t> g_space_cap_bundle;
+static uint32_t g_space_cap_hash;
+static bool g_space_cap_changed;
+static std::map<uint8_t, uint32_t> g_space_cap_sent; // host: guest -> Space captain content hash sent
 static unsigned g_list_out, g_list_in, g_list_own, g_list_refused, g_list_none, g_save_refused;
-PLAYER_STATE("creations.captain_lists", [](uint8_t id) { g_list_sent.erase(id); },
-             [](uint8_t id) -> size_t { return g_list_sent.count(id); });
+PLAYER_STATE("creations.captain_lists",
+             [](uint8_t id) {
+                 g_list_sent.erase(id);
+                 g_space_cap_sent.erase(id);
+             },
+             [](uint8_t id) -> size_t { return g_list_sent.count(id) + g_space_cap_sent.count(id); });
 
 // host: the captain's list as it goes out (bundle key = the creature, its one record = the list); false: none to send
 static bool list_bundle(const Key& cap, std::vector<uint8_t>& out, uint32_t& hash)
@@ -167,6 +215,11 @@ static void lists_tick(double now)
         g_list_captain = {};
         g_list_bundle.clear();
         g_list_hash = 0;
+        g_space_cap_key = {};
+        g_space_cap_bundle.clear();
+        g_space_cap_hash = 0;
+        g_space_cap_changed = false;
+        g_space_cap_sent.clear();
         return;
     }
     if (!is_host())
@@ -180,7 +233,8 @@ static void lists_tick(double now)
     if (!cap.instance || !captain::is_creature(cap.type, cap.group))
         return;
     if (back || !(cap == g_list_captain) || now >= g_list_next) {
-        g_list_next = now + 30.0;
+        // Re-check quickly once after returning from an editor so freshly flushed EditorSaves writes are caught.
+        g_list_next = now + (back ? 3.0 : 30.0);
         g_list_captain = cap;
         g_list_bundle.clear();
         g_list_hash = 0;
@@ -188,7 +242,32 @@ static void lists_tick(double now)
             g_list_none++;
             g_list_bundle.clear();
         }
+        // Also track the host's Space captain full creation bundle (.bem + .prop): when the key or
+        // content hash changes (e.g. after Space Captain Outfitter, where BUG-1578 skips world reload),
+        // push the updated creation records and captain bundle to guests live.
+        std::vector<uint8_t> cap_data;
+        uint32_t cap_hash = 0;
+        if (build_captain_bundle(cap, cap_data, cap_hash)) {
+            if (!g_space_cap_key.instance) {
+                g_space_cap_key = cap;
+                g_space_cap_hash = cap_hash;
+                g_space_cap_bundle = std::move(cap_data);
+            } else if (!(cap == g_space_cap_key) || cap_hash != g_space_cap_hash) {
+                g_space_cap_key = cap;
+                g_space_cap_hash = cap_hash;
+                g_space_cap_bundle = std::move(cap_data);
+                g_space_cap_changed = true;
+                g_space_cap_sent.clear();
+                for (auto& p : C.sess->players())
+                    if (p.id != 0) {
+                        g_own_sent[p.id].erase(cap.instance);
+                        host_species_out(p.id, cap);
+                    }
+            }
+        }
     }
+    if (g_space_cap_changed && !g_space_cap_bundle.empty())
+        space_captain_broadcast(g_space_cap_key, g_space_cap_bundle, g_space_cap_hash);
     if (g_list_bundle.empty())
         return;
     for (auto& p : C.sess->players()) {
@@ -213,6 +292,7 @@ static void take_list(const std::vector<uint8_t>& data)
         g_list_refused++;
         return;
     }
+    note_host_space_captain(b.key);
     Key pk{b.key.instance, captain::kPropType, captain::prop_group(b.key.group)};
     dbpf::Record& r = b.recs[0];
     std::vector<uint8_t> clean;
@@ -304,8 +384,9 @@ struct Copy {
 static std::map<uint8_t, Copy> g_copies;                        // the partners' captains here
 static std::map<uint8_t, std::vector<uint8_t>> g_cap_store;     // host: owner -> its captain's bundle
 static Key g_cap_sent;
-static uint32_t g_cap_sent_id;
+static uint32_t g_cap_sent_id, g_cap_mode;
 static double g_cap_next, g_bake_at;
+static Key g_host_cap_last, g_host_cap_want; // guest: host's Space captain key tracking (post-outfitter live update)
 static unsigned g_cap_tries, g_cap_out, g_cap_in, g_cap_waits, g_cap_baked, g_cap_shown;
 static bool g_bake_queued;
 static uint32_t g_look_due; // owners (bits) whose puppet is rebuilt in the next tick
@@ -318,12 +399,66 @@ PLAYER_STATE("creations.captains",
              },
              [](uint8_t id) -> size_t { return id ? g_cap_store.count(id) + g_copies.count(id) : 0; });
 
-static bool has_model(const Bundle& b)
+static void space_captain_broadcast(const Key& cap, const std::vector<uint8_t>& data, uint32_t hash)
 {
-    for (auto& r : b.recs)
-        if (r.key.instance == b.key.instance && (r.key.type == kBem || r.key.type == b.key.type) && !r.data.empty())
-            return true;
-    return false;
+    if (!g_partner_captain_fix || !is_host() || data.empty() || !hash)
+        return;
+    g_cap_store[0] = data;
+    for (auto& p : C.sess->players()) {
+        if (p.id == 0 || !peer_reads(p.id))
+            continue;
+        auto it = g_space_cap_sent.find(p.id);
+        if (it != g_space_cap_sent.end() && it->second == hash)
+            continue;
+        g_space_cap_sent[p.id] = hash;
+        send_bundle(p.id, 0, (Kind)kKindCaptain, hash, data);
+        g_cap_out++;
+        H->log(M, SK_INFO, "creations: updated host Space captain %08X (%u bytes, hash %08X) to player %u (BUG-1262)",
+               cap.instance, (unsigned)data.size(), hash, p.id);
+    }
+}
+
+static void note_host_space_captain(const Key& cap)
+{
+    if (is_host() || !cap.instance || !captain::is_creature(cap.type, cap.group))
+        return;
+    if (!g_host_cap_last.instance) {
+        g_host_cap_last = cap;
+        return;
+    }
+    if (!(cap == g_host_cap_last))
+        g_host_cap_want = cap;
+}
+
+static void apply_host_space_captain()
+{
+    if (is_host() || !g_host_cap_want.instance || game::mode_id() != modes::kSpace)
+        return;
+    if (spaceext::rivals() || spacerivals::active()) {
+        g_host_cap_last = g_host_cap_want;
+        g_host_cap_want = {};
+        return;
+    }
+    void* e = a_Empire ? skg::cdecl_call<void*>(a_Empire) : nullptr;
+    if (!e || !skg::readable((uint8_t*)e + 0xC4, 12))
+        return;
+    auto* k = (uint32_t*)((uint8_t*)e + 0xC4);
+    Key cur{k[0], k[1], k[2]};
+    if (cur == g_host_cap_want || !(cur == g_host_cap_last)) {
+        // Already updated, or guest is displaying its own captain (own_captain): do not overwrite.
+        g_host_cap_last = g_host_cap_want;
+        g_host_cap_want = {};
+        return;
+    }
+    if (!key_known(g_host_cap_want))
+        return; // wait until host_species_out registers the new captain key
+    k[0] = g_host_cap_want.instance;
+    k[1] = g_host_cap_want.type;
+    k[2] = g_host_cap_want.group;
+    H->log(M, SK_INFO, "creations: guest empire captain key updated %08X -> %08X after host Space outfitter",
+           g_host_cap_last.instance, g_host_cap_want.instance);
+    g_host_cap_last = g_host_cap_want;
+    g_host_cap_want = {};
 }
 
 static void forget_copy(uint8_t owner)
@@ -345,6 +480,8 @@ static void take_captain(uint8_t owner, uint32_t id, const std::vector<uint8_t>&
         H->log(M, SK_WARN, "creations: player %u's captain bundle is not usable (BUG-1262)", owner);
         return;
     }
+    if (owner == 0 && game::mode_id() == modes::kSpace)
+        note_host_space_captain(b.key);
     auto& cp = g_copies[owner];
     if (cp.id == id && (cp.key.instance || cp.unusable))
         return;
@@ -418,7 +555,15 @@ static void bake_task(void*)
 
 static void send_captain(double now)
 {
-    if (!g_partner_captain_fix || game::mode_id() != modes::kScenario || now < g_cap_next)
+    uint32_t m = game::mode_id();
+    if (m != modes::kScenario) {
+        if (g_cap_mode == modes::kScenario)
+            g_cap_next = 0; // re-check immediately on return to Scenario (e.g. after Captain Outfitter)
+        g_cap_mode = m;
+        return;
+    }
+    g_cap_mode = m;
+    if (!g_partner_captain_fix || now < g_cap_next)
         return;
     bool host = is_host();
     if (!host && !host_reads())
@@ -426,29 +571,28 @@ static void send_captain(double now)
     void* av = game::avatar();
     game::Key gk = av ? game::species_key(av) : game::Key{0, 0, 0};
     Key ck{gk.instance, gk.type, gk.group};
-    if (!ck.instance || !is_crt(ck) || (ck == g_cap_sent && g_cap_sent_id))
+    if (!ck.instance || !is_crt(ck))
         return;
-    Bundle b;
-    b.key = ck;
-    std::vector<dbpf::Record> cd;
-    std::vector<uint8_t> list;
-    if (!records_from_game(ck, b.recs) || !has_model(b)) { // (a new captain: its package is written a moment later)
+    // Re-read and hash current .bem / .prop records even for the same instance key so same-instance
+    // Captain Outfitter edits propagate to partners immediately when the content hash changes.
+    std::vector<uint8_t> data;
+    uint32_t id = 0;
+    unsigned nrecs = 0;
+    bool already_sent_key = (ck == g_cap_sent && g_cap_sent_id != 0);
+    if (!build_captain_bundle(ck, data, id, &nrecs)) { // (a new captain: its package is written a moment later)
+        if (already_sent_key) {
+            g_cap_next = now + 5.0;
+            return;
+        }
         g_cap_waits++;
         g_cap_next = now + captain::captain_retry(g_cap_tries++);
-        b.recs.clear();
         return;
     }
-    if (records_from_game({ck.instance, kCreatureData, ck.group}, cd))
-        for (auto& r : cd)
-            if (r.key.type == kCreatureData)
-                b.recs.push_back(std::move(r));
-    Key pk{ck.instance, captain::kPropType, captain::prop_group(ck.group)};
-    if (prop_from_game(pk, list))
-        b.recs.push_back({pk, std::move(list)});
-    std::vector<uint8_t> data = pack(b);
-    uint32_t id = fnv(data.data(), data.size());
-    id = id ? id : 1;
-    g_cap_sent = ck, g_cap_sent_id = id, g_cap_tries = 0;
+    if (already_sent_key && id == g_cap_sent_id) {
+        g_cap_next = now + 5.0;
+        return;
+    }
+    g_cap_sent = ck, g_cap_sent_id = id, g_cap_tries = 0, g_cap_next = now + 5.0;
     uint8_t me = C.sess->my_id();
     if (host) {
         g_cap_store[me] = data;
@@ -458,8 +602,8 @@ static void send_captain(double now)
     } else
         send_bundle(0, me, (Kind)kKindCaptain, id, data);
     g_cap_out++;
-    H->log(M, SK_INFO, "creations: our captain %08X goes to the partners (%u records, %u bytes, BUG-1262)", ck.instance,
-           (unsigned)b.recs.size(), (unsigned)data.size());
+    H->log(M, SK_INFO, "creations: our captain %08X goes to the partners (%u records, %u bytes, hash %08X, BUG-1262)",
+           ck.instance, nrecs, (unsigned)data.size(), id);
 }
 
 // ---- the module's entry points (creations.cpp) ----
@@ -487,6 +631,7 @@ bool captain_kind_on(uint8_t kind)
 void captain_tick(double now)
 {
     lists_tick(now);
+    apply_host_space_captain();
     send_captain(now);
     if (game::mode_id() != modes::kScenario || !g_partner_captain_fix)
         return;
@@ -515,6 +660,7 @@ void captain_list_recheck() { g_list_next = 0; }
 void captain_join(uint8_t id)
 {
     g_list_sent.erase(id);
+    g_space_cap_sent.erase(id);
     if (!g_partner_captain_fix || !peer_reads(id))
         return;
     for (auto& [owner, data] : g_cap_store)
@@ -526,6 +672,7 @@ void captain_join(uint8_t id)
 void captain_leave(uint8_t id)
 {
     g_list_sent.erase(id);
+    g_space_cap_sent.erase(id);
     g_cap_store.erase(id);
     forget_copy(id);
 }
@@ -543,13 +690,20 @@ void captain_end()
     g_list_bundle.clear();
     g_list_hash = g_list_mode = 0;
     g_list_next = 0;
+    g_space_cap_key = {};
+    g_space_cap_bundle.clear();
+    g_space_cap_hash = 0;
+    g_space_cap_changed = false;
+    g_space_cap_sent.clear();
+    g_host_cap_last = {};
+    g_host_cap_want = {};
     for (auto& [owner, cp] : g_copies)
         if (cp.db)
             drop_package(cp.db);
     g_copies.clear();
     g_cap_store.clear();
     g_cap_sent = {};
-    g_cap_sent_id = 0;
+    g_cap_sent_id = g_cap_mode = 0;
     g_cap_next = g_bake_at = 0;
     g_cap_tries = 0;
     g_look_due = 0;

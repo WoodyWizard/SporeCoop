@@ -35,6 +35,8 @@ using skg::vcall;
 namespace squadron {
 
 static_assert(squadron_logic::kSpaceMode == modes::kSpace, "squadron_logic.h: the Space mode id");
+static_assert(squadron_logic::kEditMode == modes::kEdit, "squadron_logic.h: the Edit mode id");
+static_assert(squadron_logic::kEditorMode == modes::kEditor, "squadron_logic.h: the Editor mode id");
 
 static const SkHost* H;
 static SkMod* M;
@@ -584,6 +586,7 @@ static bool g_save_strip_fix = true;
 COOP_FIX("space.save_strip", "BUG-0522", g_save_strip_fix, "saves: the partners' ships and the host's ship mirrors are kept out of Space saves");
 constexpr uint32_t kUfoNoun = 0x018EBADCu;
 static std::unordered_set<void*> g_strip_ufos;
+static std::unordered_set<void*> g_released_ufos; // mirrors released to local AI when leader entered an editor
 static uint32_t g_ufo_stripped, g_ufo_strip_saves;
 
 static std::vector<void*> listed_ufos() // every listed UFO, the dying ones too (they are written as well)
@@ -606,9 +609,12 @@ static void ufo_save_start()
     g_strip_ufos.clear();
     if (!g_save_strip_fix || !in_space())
         return;
+    for (auto it = g_released_ufos.begin(); it != g_released_ufos.end();)
+        it = game::object_alive(*it) ? std::next(it) : g_released_ufos.erase(it);
     void* me = player_ufo();
     for (void* u : listed_ufos())
-        if (u != me && (g_mirror_of.count(u) || (C.puppet_owner && C.puppet_owner(u) >= 0) || modes::space_retired(u)))
+        if (u != me && (g_mirror_of.count(u) || g_released_ufos.count(u) ||
+                        (C.puppet_owner && C.puppet_owner(u) >= 0) || modes::space_retired(u)))
             g_strip_ufos.insert(u);
     if (g_strip_ufos.empty())
         return;
@@ -1193,6 +1199,17 @@ static bool mirror_here()
     return false;
 }
 
+static bool leader_in_editor()
+{
+    if (!C.peer_places)
+        return false;
+    uint8_t ld = (g_role == squadron_logic::FleetRole::Mirror && guest_led()) ? g_leader : squadron_logic::kHostId;
+    for (const auto& p : C.peer_places())
+        if (p.id == ld)
+            return p.has_state && squadron_logic::is_editor_mode(p.mode);
+    return false;
+}
+
 static void guest_tick(double now)
 {
     bool here = mirror_here();
@@ -1228,13 +1245,33 @@ static void guest_tick(double now)
         F<uint8_t>(m.u, kAtDest) = 1;
         F<float>(m.u, kHp) = m.hp > 0 ? m.hp : 1;
     }
-    if (!here && !g_mirrors.empty()) { // we left the host's place: drop the mirrors
-        for (auto& [id, m] : g_mirrors)
-            if (m.u) {
-                g_mirror_of.erase(m.u);
-                destroy_mirror(m.u, false);
-            }
-        g_mirrors.clear();
+    if (!here && !g_mirrors.empty()) {
+        if (leader_in_editor()) {
+            // Leader entered a Space editor mid-combat: release mirrored ships cleanly to local AI
+            // instead of abruptly deleting the sky (save_strip still keeps released mirrors out of saves).
+            unsigned released = 0;
+            for (auto& [id, m] : g_mirrors)
+                if (m.u) {
+                    g_mirror_of.erase(m.u);
+                    if (live(m.u)) {
+                        F<uint8_t>(m.u, kInvincible) = 0;
+                        F<uint8_t>(m.u, kAtDest) = 0;
+                        g_released_ufos.insert(m.u);
+                        released++;
+                    }
+                }
+            g_mirrors.clear();
+            g_ship_shots_in.clear();
+            if (released)
+                H->log(M, SK_INFO, "space: leader entered an editor: released %u mirrored ship(s) to local AI", released);
+        } else { // we left the leader's place: drop the mirrors
+            for (auto& [id, m] : g_mirrors)
+                if (m.u) {
+                    g_mirror_of.erase(m.u);
+                    destroy_mirror(m.u, false);
+                }
+            g_mirrors.clear();
+        }
     }
 }
 
@@ -1370,8 +1407,11 @@ void tick(double now)
     modes::space_retired_tick(); // BUG-0218 (reads the UFO list only, before it touches a ship)
     if (C.sess && C.sess->connected())
         host_leads_tick(now); // BUG-1288 (the host: in any mode)
-    if (!in_space() || !C.sess || !C.sess->connected() || !player_ufo())
+    if (!in_space() || !C.sess || !C.sess->connected() || !player_ufo()) {
+        if (!in_space())
+            g_released_ufos.clear();
         return; // (0.7.16: the mirrors and ids stay across an editor; the role changes when this game is back)
+    }
     g_loco_vt = *(void**)((uint8_t*)player_ufo() + kLoco); // BUG-0479 (h_SetScale)
     sync_role();
     if (leads_fleet()) {

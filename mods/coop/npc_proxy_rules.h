@@ -83,6 +83,14 @@ inline bool editor_hold(bool away, bool host_editor, bool held, bool host_menu_o
     return away && !host_menu_or_load && (host_editor || held);
 }
 
+// Guest local play while the host is in an editor (BUG-1630): when `editor_away_play` is true,
+// do not freeze proxies on the guest during the host's editor visit; hand NPCs over to local AI
+// via away_locals() so combat, hunting, and solo social play stay live while the host edits.
+inline bool guest_editor_hold(bool away, bool host_editor, bool held, bool host_menu_or_load, bool editor_away_play)
+{
+    return !editor_away_play && editor_hold(away, host_editor, held, host_menu_or_load);
+}
+
 // BUG-0562: a standing proxy's target at radius `r` under this game's surface radius `sr` (the nest mound) by more
 // than kMoundMin and less than kMoundMax, where that surface is over the plain terrain `g`, is put kMoundSink under
 // the surface: the factor its position is scaled by (1: left where it is)

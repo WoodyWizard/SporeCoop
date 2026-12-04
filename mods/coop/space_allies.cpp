@@ -1107,6 +1107,30 @@ static void watch_raids()
         spacelogic::prune_aborted(g_aborted, g_watch);
 }
 
+// Queued K_DEFENDED completions that arrived while this game was temporarily outside Space
+// (e.g. in an editor) or before active_raids() exposed the raid mission; flushed once in Space.
+static std::map<uint32_t, double> g_pending_defended;
+static void flush_pending_defended()
+{
+    if (g_pending_defended.empty() || !spaceext::in_space() || !a_SetState)
+        return;
+    double now = H->time_seconds();
+    auto raids = active_raids();
+    for (auto it = g_pending_defended.begin(); it != g_pending_defended.end();) {
+        bool matched = false;
+        for (auto& [rec, mi] : raids)
+            if (F<uint32_t>(rec, 0x184) == it->first) {
+                thiscall<void>(a_SetState, mi, 5); // completed: the native "defended" path
+                g_raids_completed++;
+                matched = true;
+            }
+        if (matched || now - it->second > 300.0)
+            it = g_pending_defended.erase(it);
+        else
+            ++it;
+    }
+}
+
 // ---------------- sync with the rosters ----------------
 static void sync_from_rosters()
 {
@@ -1186,7 +1210,7 @@ static void tick(double now)
     if (spaceext::connected() && now >= g_next_raid_scan) {
         g_next_raid_scan = now + 1.0;
         raids_tick(now);
-        H->run_outside_frame([](void*) { watch_raids(); helper_raids(); }, nullptr);
+        H->run_outside_frame([](void*) { watch_raids(); helper_raids(); flush_pending_defended(); }, nullptr);
     }
     uint32_t ch = spacemap::roster_changes();
     if (ch == g_roster_seen && now < g_next_sync)
@@ -1221,16 +1245,26 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         if (!msg.read(r) || msg.owner != spaceext::my_id())
             return;
         uint32_t planet = msg.planet;
-        H->run_outside_frame(
-            [](void* u) {
-                uint32_t planet = (uint32_t)(uintptr_t)u;
-                for (auto& [rec, mi] : active_raids())
-                    if (F<uint32_t>(rec, 0x184) == planet && a_SetState) {
-                        thiscall<void>(a_SetState, mi, 5); // completed: the native "defended" path
-                        g_raids_completed++;
-                    }
-            },
-            (void*)(uintptr_t)planet);
+        // Queue if we are temporarily outside Space (e.g. in an editor) or the raid is not yet visible,
+        // and flush once back in Space so a partner's raid defense is never silently dropped.
+        if (!spaceext::in_space()) {
+            g_pending_defended[planet] = H->time_seconds();
+        } else {
+            H->run_outside_frame(
+                [](void* u) {
+                    uint32_t planet = (uint32_t)(uintptr_t)u;
+                    bool matched = false;
+                    for (auto& [rec, mi] : active_raids())
+                        if (F<uint32_t>(rec, 0x184) == planet && a_SetState) {
+                            thiscall<void>(a_SetState, mi, 5); // completed: the native "defended" path
+                            g_raids_completed++;
+                            matched = true;
+                        }
+                    if (!matched)
+                        g_pending_defended[planet] = H->time_seconds();
+                },
+                (void*)(uintptr_t)planet);
+        }
         spaceext::notice(spaceext::name_of(origin) +
                          spaceext::tr(" beat the raid on your colony", " отбил налёт на вашу колонию"));
     }
@@ -1262,6 +1296,7 @@ static void forget_all()
     if (g_aborted_fix)
         g_aborted.clear();
     g_raid_quiet.clear();
+    g_pending_defended.clear();
 }
 
 // lifecycle-exempt: a Space feature (space_ext.h), run by spaceext::session_end_all from the spacecoop.session hook
@@ -1269,6 +1304,7 @@ static void on_session_end()
 {
     H->run_outside_frame([](void*) { end_all(); }, nullptr);
     g_my_raids_sent.clear();
+    g_pending_defended.clear();
 }
 
 // ---------------- the Space page ----------------

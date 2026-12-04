@@ -129,16 +129,22 @@ static bool creature_alive(void* p)
 static void* creature_spawn(const net::PlayerState& s, void* av)
 {
     void* own = g_species_for_player ? g_species_for_player(s.id) : nullptr;
+    void* prof = own ? own : (av ? game::species_profile(av) : nullptr);
+    if (!prof)
+        return nullptr;
     // one herd per species, reused (also one a save brought back): a new herd per spawn stayed in
-    // the world after the puppet was gone
-    void* herd = own ? game::own_herd_for(own) : nullptr;
+    // the world after the puppet was gone. Always place even fallback puppets in a dedicated puppet
+    // herd (never game::avatar_herd()) so savestrip always strips them cleanly.
+    void* herd = game::own_herd_for(prof);
+    if (herd == game::avatar_herd())
+        herd = nullptr;
     if (herd) {
         game::herd_home(herd, s.pos); // (a reused herd's home may be anywhere)
         game::herd_quiet(herd);
-    } else if (own)
-        herd = game::create_herd(s.pos, own);
-    void* p = own && herd ? game::spawn_creature(s.pos, own, herd)
-                          : game::spawn_creature(s.pos, game::species_profile(av), game::avatar_herd());
+    } else
+        herd = game::create_herd(s.pos, prof);
+    void* p = herd ? game::spawn_creature(s.pos, prof, herd)
+                   : game::spawn_creature(s.pos, prof, game::avatar_herd());
     if (!p)
         return nullptr;
     game::puppet_register(p);

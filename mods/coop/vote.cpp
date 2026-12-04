@@ -1639,7 +1639,9 @@ void vote_tick(double now)
             onway++; // BUG-1245: on its way, it opens its own editor when it arrives (BUG-1240): not waited for
             continue;
         }
-        if (p.id != 0 && g_vote_editor_fix && !(g_vote_editor_evo_fix && g_vote_action) &&
+        bool civ_superweapon = g_vote_action && g_vote.mode == modes::kCiv &&
+                               g_vote.text.find("superweapon") != std::string::npos;
+        if (p.id != 0 && g_vote_editor_fix && (!(g_vote_editor_evo_fix && g_vote_action) || civ_superweapon) &&
             !(g_ready.count(p.id) && g_ready[p.id]) && peer_in_editor((uint8_t)p.id)) {
             editing++; // BUG-1239: in its own editor, it cannot answer: not waited for
             continue;

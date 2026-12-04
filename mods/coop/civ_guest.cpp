@@ -2,6 +2,7 @@
 // the snapshot they come in (guest_state, guest_tick, prune_gone), the reuse hunt of the tests; moved out of civ.cpp
 // (C8 of 0.7.15, BUG-1164).
 #include "civ_internal.h"
+#include "civ_rivals.h"
 #include "civ_rivals_logic.h"
 
 namespace civ {
@@ -610,7 +611,9 @@ static bool bound_design(void* v)
 // vehicles still waiting for the host's answer.
 unsigned redesign_vehicles()
 {
-    void* civ = is_guest() && nm() ? player_civ() : nullptr;
+    void* civ = is_guest() && nm()
+                    ? (civ_rivals::active() ? const_cast<void*>(civ_rivals::orig_player_civ_ptr()) : player_civ())
+                    : nullptr;
     unsigned pending = 0;
     for (void* v : civ ? vec_of((uint8_t*)civ + 0xB0) : std::vector<void*>{})
         if (v && !bound_design(v))
@@ -649,9 +652,16 @@ static void set_building_key(void* b, const uint32_t* k)
 {
     vcall<void>((uint8_t*)b + 0x34, 0x94 / 4, k);
 }
-static void host_buildings_tick(double now)
+static bool buildings_mode_ok()
 {
-    if (!g_host_buildings_fix || !is_guest() || game::mode_id() != modes::kCiv || now - g_bld_sweep_at < 1.0)
+    uint32_t m = game::mode_id();
+    if (m == modes::kCiv)
+        return true;
+    return m == modes::kSpace && C.space_place && (C.space_place() & 0x40000000u);
+}
+void host_buildings_tick(double now)
+{
+    if (!g_host_buildings_fix || !is_guest() || !buildings_mode_ok() || now - g_bld_sweep_at < 1.0)
         return;
     g_bld_sweep_at = now;
     unsigned pending = 0;
@@ -683,6 +693,33 @@ static void host_buildings_tick(double now)
         H->log(M, SK_INFO, "civ: a building's model %08X is the host's own design: %08X here (BUG-0670)", r.orig[0], k[0]);
     }
     g_n.bld_pending = pending;
+}
+// Temporarily strip 0x7D...... remapped building keys on a single city around City_WriteCityData so
+// cCityData never persists temporary remapped keys (re-entrancy safe with savestrip::save_start/end).
+void host_buildings_strip_city(void* city, std::vector<std::pair<void*, uint32_t>>& saved)
+{
+    if (g_bld_rekeyed.empty() || !city)
+        return;
+    for (void* b : vec_of((uint8_t*)city + kCityBuildings)) {
+        if (!b)
+            continue;
+        auto it = g_bld_rekeyed.find(b);
+        if (it == g_bld_rekeyed.end())
+            continue;
+        uint32_t* mk = &F<uint32_t>(b, kBModelKey);
+        if (mk[0] == it->second.ours) {
+            saved.push_back({b, mk[0]});
+            mk[0] = it->second.orig[0];
+        }
+    }
+}
+void host_buildings_unstrip_city(const std::vector<std::pair<void*, uint32_t>>& saved)
+{
+    for (const auto& [b, ours] : saved) {
+        auto it = g_bld_rekeyed.find(b);
+        if (it != g_bld_rekeyed.end() && F<uint32_t>(b, kBModelKey) == it->second.orig[0])
+            F<uint32_t>(b, kBModelKey) = ours;
+    }
 }
 // the buildings of ours get their own keys back (raw: the save writes the key, no model is rebuilt) / ours again
 static void host_buildings_keys(bool own)

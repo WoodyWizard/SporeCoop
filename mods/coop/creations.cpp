@@ -65,6 +65,9 @@ static uint32_t choice_epoch_now(int k)
     return game::stage_epoch(k == 1 ? modes::kCell : modes::kCreature);
 }
 bool g_chosen[kKinds]; // the player chose (even "none")
+static uint32_t g_replace_gen[kKinds];  // bumped on editor "Save & Replace" (same instanceId, new content)
+static uint32_t g_replace_inst[kKinds]; // original instanceId that was replaced in-place
+static bool g_replace_pending[kKinds];  // force apply_own_avatar / apply_own_cell to re-apply after Replace
 // BUG-0345: a guest without an explicit choice played the newest creation of its My Creations in any
 // world, also in a new world of the host's ("the guest spawns with its previous cell creature"). Now a
 // guest's default is its own creation only in a world it already played it in (SporeCoop\worlds.ini:
@@ -239,6 +242,8 @@ struct Applied {
     void* db = nullptr;
     std::string name;
     bool unusable = false; // no records and an unknown key: not used here
+    bool retry = false;    // failed transiently (e.g. IEffectsManager null or host world package not arrived yet)
+    std::vector<uint8_t> pending_data; // saved bundle bytes for retry when retry == true
 };
 static std::map<std::pair<uint8_t, uint8_t>, Applied> g_applied; // (owner, kind)
 static unsigned g_bundles_in, g_bundles_out, g_registered, g_swaps;
@@ -254,6 +259,18 @@ static unsigned g_species_asked, g_species_got, g_species_sent, g_species_missin
 std::map<uint8_t, std::set<uint32_t>> g_own_sent; // host: guest -> crt instances checked / sent
 static std::map<uint32_t, uint32_t> g_remap, g_unmap;   // guest: host instance -> ours, and back
 static unsigned g_own_out, g_own_in;
+static std::unordered_map<uint64_t, uint32_t> g_line_orig_to_shared; // (group<<32)|orig -> shared (BUG-1622)
+
+// Patch big-endian self-instance ID at +0x14..+0x17 of pollen_metadata (0x030BDEE3) when remapping an instance.
+static void patch_meta_instance(dbpf::Record& r, uint32_t from_inst, uint32_t to_inst)
+{
+    uint8_t* d = r.data.data();
+    if (r.key.type == kMeta && r.data.size() >= 0x18 &&
+        ((uint32_t)d[0x14] << 24 | d[0x15] << 16 | d[0x16] << 8 | d[0x17]) == from_inst) {
+        for (int i = 0; i < 4; i++)
+            d[0x14 + i] = (uint8_t)(to_inst >> (24 - 8 * i));
+    }
+}
 
 // ---- helpers ----
 uint32_t fnv(const void* p, size_t n, uint32_t h)
@@ -478,7 +495,6 @@ std::string creation_name(const Key& k)
 static bool g_all_kinds_fix = true;
 COOP_FIX("content.all_kinds", "BUG-0469", g_all_kinds_fix, "civ, space: every model the mod makes the game build (a mirror vehicle, a building, a host ship) is checked with its parts and paints, not only its key");
 constexpr uint32_t kCellPartGroup = 0x40616000, kUfoPartGroup = 0x40646000; // parts of a cell / UFO model
-constexpr uint32_t kEffectProp = 0x497767B9, kEffectGroup = 0xEA5118B1; // a base game skin effect
 // a part entry's slot and parent are small indexes (-1: none); an entry whose fields are not is not
 // a part reference (the group bytes occur in other data too: a base game model has such entries, and
 // the fixture Kirgle names 05D58995 that no package holds and builds fine, docs/re/creations.md)
@@ -488,7 +504,6 @@ unsigned g_parts_refused, g_parts_fallback, g_paints_fallback, g_unknown_logged;
 static std::map<uint32_t, std::string> g_world_missing; // the host's world creatures this game cannot build
 // key_exists is an RM lookup: the packs are mounted for the session, so an id's answer does not change
 std::map<std::pair<uint32_t, uint32_t>, bool> g_key_cache; // part id + group -> this game has it
-static std::map<uint32_t, bool> g_effect_cache;                  // paint effect id -> this game has it
 
 const ModelInfo kModelInfo[kMkKinds] = {
     {kMkCreature, "creature", 0x2B978C46, 0x40626200, kPartGroup, true},
@@ -774,6 +789,35 @@ bool file_location(void* db, std::wstring& out)
     return true;
 }
 
+static bool record_db_location(const Key& k, std::wstring& out)
+{
+    void* rm = a_RmPtr ? *(void**)a_RmPtr : nullptr;
+    uint32_t key[3] = {k.instance, k.type, k.group}, real[3] = {};
+    void* db = rm ? vcall<void*>(rm, 0x30 / 4, (const uint32_t*)key, real, (void*)nullptr) : nullptr;
+    return file_location(db, out);
+}
+
+static bool path_has_ci(const std::wstring& path, const wchar_t* sub)
+{
+    std::wstring low = path;
+    for (wchar_t& c : low)
+        if (c >= L'A' && c <= L'Z')
+            c = (wchar_t)(c - L'A' + L'a');
+    std::wstring needle = sub;
+    for (wchar_t& c : needle)
+        if (c >= L'A' && c <= L'Z')
+            c = (wchar_t)(c - L'A' + L'a');
+    return low.find(needle) != std::wstring::npos;
+}
+
+static bool is_base_game_package(const std::wstring& path)
+{
+    size_t sl = path.find_last_of(L"\\/");
+    std::wstring base = sl == std::wstring::npos ? path : path.substr(sl + 1);
+    return path_has_ci(base, L"spore_content") || path_has_ci(base, L"spore_ep1_content") ||
+           path_has_ci(base, L"spore_game") || path_has_ci(base, L"bp1_data") || path_has_ci(base, L"bp2_data");
+}
+
 // this game's property list of a part (the package that answers for it, as the game reads it)
 bool part_prop_bytes(uint32_t id, uint32_t group, std::vector<uint8_t>& out)
 {
@@ -969,6 +1013,15 @@ static uint32_t substitute_of(uint32_t id)
     return it != std::end(kCreepyCuteSubstitutes) && it->pack == id ? it->base : 0;
 }
 
+// the 0xFE bytes of an id as a model writes it (FE 00 each): the encoded length is 4 + this
+static int fe_count(uint32_t id)
+{
+    int n = 0;
+    for (int i = 0; i < 4; i++)
+        n += (((id >> (8 * i)) & 0xFF) == 0xFE) ? 1 : 0;
+    return n;
+}
+
 // the encoded bytes of an id in a model: 0xFE is written FE 00
 static void encode_id(uint32_t id, std::vector<uint8_t>& out)
 {
@@ -999,12 +1052,21 @@ static unsigned substitute_parts(std::vector<dbpf::Record>& recs, ModelKind k, c
             bool unknown = !part_known(ref.id, group);
             if (!unknown)
                 continue;
+            int fe = fe_count(ref.id);
+            auto enc_fits = [&](uint32_t cand, std::vector<uint8_t>& out) {
+                if (!cand)
+                    return false;
+                out.clear();
+                encode_id(cand, out);
+                return out.size() == ref.len;
+            };
             uint32_t sub = 0;
+            std::vector<uint8_t> enc;
             if (descs) { // BUG-0559: the sender's description of the part
                 auto d = descs->find(ref.id);
                 if (d != descs->end()) {
                     uint32_t s = lookalike_of(ref.id, group, d->second);
-                    if (s && part_known(s, group)) {
+                    if (s && part_known(s, group) && enc_fits(s, enc)) {
                         sub = s;
                         g_lookalikes++;
                     }
@@ -1012,22 +1074,17 @@ static unsigned substitute_parts(std::vector<dbpf::Record>& recs, ModelKind k, c
             }
             if (!sub && k == kMkCreature) { // the Creepy & Cute table first (creature parts)
                 uint32_t s = substitute_of(ref.id);
-                if (s && part_known(s, kPartGroup))
+                if (s && part_known(s, kPartGroup) && enc_fits(s, enc))
                     sub = s;
             }
-            int fe = 0;
-            for (int i = 0; i < 4; i++)
-                fe += (((ref.id >> (8 * i)) & 0xFF) == 0xFE) ? 1 : 0;
             if (!sub) {
-                sub = part_fallback(k, fe);
-                if (sub)
+                uint32_t s = part_fallback(k, fe);
+                if (s && enc_fits(s, enc)) {
+                    sub = s;
                     fb++;
+                }
             }
             if (!sub)
-                continue;
-            std::vector<uint8_t> enc;
-            encode_id(sub, enc);
-            if (enc.size() != ref.len) // not the same length: left as it is (refused below)
                 continue;
             std::copy(enc.begin(), enc.end(), m.begin() + (long)ref.at);
             n++;
@@ -1073,15 +1130,6 @@ bool model_effects(const std::vector<uint8_t>& m, uint32_t eff[3], size_t at[3],
 
 bool is_cc_paint(uint32_t id) { return paint_substitute_of(id) != 0; }
 
-// the 0xFE bytes of an id as a model writes it (FE 00 each): the encoded length is 4 + this
-static int fe_count(uint32_t id)
-{
-    int n = 0;
-    for (int i = 0; i < 4; i++)
-        n += (((id >> (8 * i)) & 0xFF) == 0xFE) ? 1 : 0;
-    return n;
-}
-
 // BUG-0452: an effect this game has. key_exists finds the base game's effect records; 14 of the base
 // game's 111 skin paints have no record (the game defines them itself), so the generated list counts
 // too. Creepy & Cute's effects are only present with that pack (its table names them).
@@ -1090,7 +1138,7 @@ static int fe_count(uint32_t id)
 // A skin paint is a compiled effect of an effect directory (type 0xEA5118B0), not always a record of its
 // own: the base game's cell paints (skinpaint_cell_stripes 0xE4C02CCE, from the Cell stage) have none, the
 // lists below did not know them and a creature that kept its cell paint was painted another colour on
-// every other machine. -1: no effect manager (the lists decide).
+// every other machine. -1: no effect manager (leave paints intact; never corrupt them).
 static int effect_in_directories(uint32_t id)
 {
     static uintptr_t get = H->sym("Swarm::IEffectsManager::Get"),
@@ -1099,6 +1147,13 @@ static int effect_in_directories(uint32_t id)
     if (!mgr)
         return -1;
     return (int)thiscall<uint32_t>(find, mgr, id, (uint32_t)0) >= 0 ? 1 : 0;
+}
+
+static bool effects_manager_ready()
+{
+    static uintptr_t get = H->sym("Swarm::IEffectsManager::Get"),
+                     find = H->sym("Swarm::cEffectsManager::GetDirectoryAndEffectIndex");
+    return get && find && cdecl_call<void*>(get) != nullptr;
 }
 
 static std::map<uint32_t, bool> g_effect_cache_dir; // BUG-0559: id -> this game has it
@@ -1112,14 +1167,8 @@ bool paint_known(uint32_t id)
         g_effect_cache_dir[id] = dir == 1;
         return dir == 1;
     }
-    auto it = g_effect_cache.find(id);
-    if (it != g_effect_cache.end())
-        return it->second;
-    bool known = key_exists({id, kEffectProp, kEffectGroup}) ||
-                 std::binary_search(std::begin(kBasePaintEffects), std::end(kBasePaintEffects), id) ||
-                 (is_cc_paint(id) && have_creepy_cute());
-    g_effect_cache[id] = known;
-    return known;
+    // IEffectsManager is not initialized yet: leave paints intact instead of guessing unknown and corrupting them.
+    return true;
 }
 
 // the base game effect written in place of an unknown paint (content_packs.h kBasePaintFallbacks)
@@ -1136,6 +1185,8 @@ static uint32_t paint_fallback(int layer, int fe)
 // length; an effect with neither stays (the game leaves that layer unpainted, no crash).
 static unsigned substitute_paints(std::vector<dbpf::Record>& recs, const std::string& whose)
 {
+    if (!effects_manager_ready())
+        return 0; // IEffectsManager == nullptr: leave paints intact
     unsigned n = 0, fb = 0;
     for (auto& r : recs) {
         uint32_t eff[3];
@@ -1149,25 +1200,32 @@ static unsigned substitute_paints(std::vector<dbpf::Record>& recs, const std::st
             bool unknown = !paint_known(eff[k]);
             if (!unknown)
                 continue;
-            if (!patch[k]) { // BUG-0852: inside a run: no byte to rewrite (unknown_paint_ids refuses the creation)
+            if (!patch[k]) { // BUG-0852: inside a run: no byte to rewrite (leave layer unpainted, do not refuse creation)
                 g_paints_in_run++;
                 H->log(M, SK_INFO, "creations: %s: paint layer %d (%08X) is run-packed: not substituted in place", whose.c_str(), k,
                        eff[k]);
                 continue;
             }
-            uint32_t sub = paint_substitute_of(eff[k]);
-            if (sub && !paint_known(sub))
-                sub = 0;
+            int fe = fe_count(eff[k]);
+            auto enc_fits = [&](uint32_t cand, std::vector<uint8_t>& out) {
+                if (!cand)
+                    return false;
+                out.clear();
+                encode_id(cand, out);
+                return out.size() == len[k];
+            };
+            uint32_t sub = 0;
+            std::vector<uint8_t> enc;
+            if (uint32_t s = paint_substitute_of(eff[k]); s && paint_known(s) && enc_fits(s, enc))
+                sub = s;
             if (!sub) {
-                sub = paint_fallback(k, fe_count(eff[k]));
-                if (sub)
+                uint32_t s = paint_fallback(k, fe);
+                if (s && enc_fits(s, enc)) {
+                    sub = s;
                     fb++;
+                }
             }
             if (!sub)
-                continue; // unknown_paint_ids refuses the creation
-            std::vector<uint8_t> enc;
-            encode_id(sub, enc);
-            if (enc.size() != len[k])
                 continue;
             std::copy(enc.begin(), enc.end(), r.data.begin() + (long)at[k]);
             n++;
@@ -1342,8 +1400,12 @@ unsigned ensure_content(std::vector<dbpf::Record>& recs, ModelKind k, const std:
         remaining = std::move(unguarded);
     }
     if (kind_paints(k)) {
-        std::vector<uint32_t> paints = unknown_paint_ids(recs);
-        remaining.insert(remaining.end(), paints.begin(), paints.end());
+        // Never refuse an entire creature solely on an unpatchable unknown paint: Spore safely leaves
+        // unknown skin paint layers unpainted without crashing.
+        for (uint32_t id : unknown_paint_ids(recs))
+            H->log(M, SK_INFO,
+                   "creations: %s: paint %08X could not be substituted; leaving unpainted instead of refusing creation",
+                   whose.c_str(), id);
     }
     return (unsigned)remaining.size();
 }
@@ -1391,6 +1453,15 @@ static Key avatar_species_key()
     void* av = game::mode_id() == modes::kCreature ? game::avatar() : nullptr;
     if (!av)
         return {};
+    // Prefer the live species profile key (+0x504), which updates immediately on editor return even before av+0xB28 syncs.
+    if (skg::readable((uint8_t*)av + 0xB20, 4)) {
+        uint8_t* prof = *(uint8_t**)((uint8_t*)av + 0xB20);
+        if (prof && skg::readable(prof + 0x504, 12)) {
+            auto* pk = (uint32_t*)(prof + 0x504);
+            if (pk[0])
+                return {pk[0], pk[1], pk[2]};
+        }
+    }
     auto* k = (uint32_t*)((uint8_t*)av + 0xB28);
     return {k[0], k[1], k[2]};
 }
@@ -1470,9 +1541,38 @@ static bool own_option(Kind k, const Key& key)
     return false;
 }
 
+// True when `key` collides with a creation stored in this machine's local EditorSaves.package.
+static bool collides_local(Kind k, const Key& key)
+{
+    if (!key.instance)
+        return false;
+    if (own_option(k, key))
+        return true;
+    if (g_es_ok && (g_es.find({key.instance, kBem, kInfo[k].group}) ||
+                    g_es.find({key.instance, kInfo[k].type, kInfo[k].group})))
+        return true;
+    return false;
+}
+
 // F5 (BUG-0769): creature.mode host (the host's session setting): every guest plays the host's cell and creature
 bool one_creature() { return settings::get(settings::kCreatureMode) == 1; }
 static unsigned g_one_mine; // mine() answered with the host's creation for that reason (coop.creations)
+
+bool explicitly_chosen(Kind k)
+{
+    if (k >= kKinds || !g_chosen[k] || !g_choice[k].instance)
+        return false;
+    bool guest = C.sess && C.sess->role() == net::Role::Client;
+    if (guest && k != kUfo && one_creature())
+        return false;
+    if (!guest && k != kUfo && g_choice_epoch[k] != choice_epoch_now(k))
+        return false;
+    if (guest && k != kUfo && host_world_key(k, g_choice[k].instance) && !own_option(k, g_choice[k]))
+        return false;
+    if (g_choice_world_fix && guest && k != kUfo && !choice_here(k))
+        return false;
+    return true;
+}
 
 Option mine(Kind k)
 {
@@ -1483,10 +1583,8 @@ Option mine(Kind k)
         Key a = h != g_applied.end() && h->second.orig.instance ? h->second.orig
                 : k == kCreature                                ? avatar_species_key()
                                                                 : cell_key();
-        for (auto& o : g_opts[k])
-            if (o.key.instance == a.instance)
-                return o;
-        return {a, ""};
+        // Never match host/world species against guest's g_opts[k] (sequential IDs collide across profiles).
+        return {a, "", true};
     }
     // BUG-0278: a choice of a creation of the host's world that is not one of ours (taken over from
     // an editor by 0.7.3.0) is not a choice; "the world's own" follows the host's creature
@@ -1503,7 +1601,7 @@ Option mine(Kind k)
         Key a = h != g_applied.end() && h->second.orig.instance ? h->second.orig
                 : k == kCreature                                ? avatar_species_key()
                                                                 : cell_key();
-        return {a, ""}; // shown as "the world's own"
+        return {a, "", true}; // shown as "the world's own"
     }
     if (chosen && k != kUfo) { // the ship is always the own empire's
         for (auto& o : g_opts[k])
@@ -1531,23 +1629,23 @@ Option mine(Kind k)
                 if (o.key.instance == rec)
                     return o;
         if (g_follow_fix && g_follow[k].instance && g_follow_epoch[k] == choice_epoch_now(k))
-            return named(g_follow[k]); // BUG-0508: the host's evolved species, in place
+            return {g_follow[k], "", true}; // BUG-0508: the host's evolved species, in place
         auto h = g_applied.find({0, (uint8_t)k});
         if (h != g_applied.end() && h->second.orig.instance)
-            return named(h->second.orig); // the host's creation: the world's species
+            return {h->second.orig, "", true}; // the host's creation: the world's species
         Key a = k == kCreature ? avatar_species_key() : cell_key();
-        if (a.instance && !own_option(k, a))
-            return named(a);
+        if (a.instance && (!own_option(k, a) || host_world_key(k, a.instance)))
+            return {a, "", true};
         return {};
     }
     // default: a guest plays its newest creation; the host keeps the one of its world
     if (guest && !g_opts[k].empty())
         return g_opts[k].front();
     if (guest && g_follow_fix && g_follow[k].instance && g_follow_epoch[k] == choice_epoch_now(k))
-        return named(g_follow[k]); // BUG-0508: the host's evolved species, in place
+        return {g_follow[k], "", true}; // BUG-0508: the host's evolved species, in place
     Key a = k == kCreature ? avatar_species_key() : cell_key();
     if (a.instance)
-        return named(a);
+        return guest ? Option{a, "", true} : named(a);
     return {};
 }
 
@@ -1613,24 +1711,52 @@ static const std::vector<dbpf::Record>* old_records(uint32_t inst);
 bool make_bundle(Kind k, const Key& key, Bundle& b)
 {
     b.key = key;
-    if (!key.instance || !g_es_ok)
-        return key.instance != 0; // a premade: no records (everybody has it)
-    const dbpf::Package& pk = g_es;
-    for (auto& e : pk.entries()) {
-        bool png = g_bundle_png_fix && e.key.type == kPng && e.size <= (1u << 20) &&
-                   (e.key.group == kInfo[k].group || e.key.group == kInfo[k].group + 1);
-        if (e.key.instance != key.instance || (e.key.type != kBem && e.key.type != kMeta && !png))
-            continue;
-        if (e.key.group != kInfo[k].group && !png)
-            continue;
-        dbpf::Record r;
-        r.key = e.key;
-        if (pk.read(e, r.data))
-            b.recs.push_back(std::move(r));
+    if (!key.instance)
+        return false;
+    auto has_bem = [&] {
+        for (auto& r : b.recs)
+            if (r.key.type == kBem && r.key.instance == key.instance && !r.data.empty())
+                return true;
+        return false;
+    };
+    auto has_xml_model = [&] {
+        for (auto& r : b.recs)
+            if (r.key.type == kInfo[k].type && r.key.instance == key.instance && !r.data.empty())
+                return true;
+        return false;
+    };
+    if (g_es_ok) {
+        const dbpf::Package& pk = g_es;
+        for (auto& e : pk.entries()) {
+            bool png = g_bundle_png_fix && e.key.type == kPng && e.size <= (1u << 20) &&
+                       (e.key.group == kInfo[k].group || e.key.group == kInfo[k].group + 1);
+            if (e.key.instance != key.instance || (e.key.type != kBem && e.key.type != kMeta && !png))
+                continue;
+            if (e.key.group != kInfo[k].group && !png)
+                continue;
+            dbpf::Record r;
+            r.key = e.key;
+            if (pk.read(e, r.data))
+                b.recs.push_back(std::move(r));
+        }
+        // Allow non-empty XML model records (.crt/.cll/.ufo) from EditorSaves when no kBem exists.
+        if (!has_bem()) {
+            if (const dbpf::Entry* xe = pk.find({key.instance, kInfo[k].type, kInfo[k].group})) {
+                dbpf::Record r;
+                r.key = xe->key;
+                if (pk.read(*xe, r.data) && !r.data.empty())
+                    b.recs.push_back(std::move(r));
+            }
+        }
     }
-    bool model = false; // pictures alone are no creation (callers take "no records" as "not on disk yet")
-    for (auto& r : b.recs)
-        model |= r.key.type == kBem;
+    // If EditorSaves yielded no records (e.g. Pollination.package Sporepedia download or Shared Library
+    // ImportPNG), fall back to records_from_game unless this is a base-game premade every install has.
+    if (b.recs.empty() && !diet_premade_name(key)) {
+        std::wstring loc;
+        if (!record_db_location(key, loc) || !is_base_game_package(loc))
+            records_from_game(key, b.recs);
+    }
+    bool model = has_bem() || has_xml_model(); // pictures alone are no creation
     if (!model && g_meta_only_fix && !b.recs.empty()) { // BUG-0802: metadata without its model
         std::vector<dbpf::Record> found;
         if (records_from_game({key.instance, kBem, kInfo[k].group}, found))
@@ -1639,10 +1765,20 @@ bool make_bundle(Kind k, const Key& key, Bundle& b)
                     b.recs.push_back(std::move(r));
                     model = true;
                 }
+        if (!model) {
+            found.clear();
+            if (records_from_game(key, found))
+                for (auto& r : found)
+                    if ((r.key.type == kBem || r.key.type == kInfo[k].type) && r.key.instance == key.instance &&
+                        !r.data.empty()) {
+                        b.recs.push_back(std::move(r));
+                        model = true;
+                    }
+        }
         if (!model)
             if (auto* old = old_records(key.instance))
                 for (auto& r : *old)
-                    if (r.key.type == kBem && !r.data.empty()) {
+                    if ((r.key.type == kBem || r.key.type == kInfo[k].type) && !r.data.empty()) {
                         b.recs.push_back(r);
                         model = true;
                     }
@@ -1971,14 +2107,16 @@ Model ensure_model(const Key& model, ModelKind kind, bool allow_copy)
     if (kind_paints(kind))
         n += substitute_paints(recs, whose);
     std::vector<uint32_t> left = unknown_part_ids(recs, kind);
-    if (kind_paints(kind)) {
-        std::vector<uint32_t> paints = unknown_paint_ids(recs);
-        left.insert(left.end(), paints.begin(), paints.end());
-    }
     if (!left.empty() || !find_paths()) {
         H->log(M, SK_WARN, "creations: content: %s model %08X: %u id(s) this game does not have cannot be shown here"
                ": not built here", name, model.instance, (unsigned)left.size());
         return refuse();
+    }
+    if (n == 0) {
+        // Only unpatchable unknown paint(s) remained; keep the original model rather than refusing it.
+        Model m{Model::kSame, model};
+        g_models_same++;
+        return remember(m);
     }
     // our copy of the model records, under the model's own key: the game builds our copy instead of
     // the record it finds for that key (BUG-0469 review: a key of our own, 0x7D......, would reach the
@@ -2065,11 +2203,12 @@ static void apply(uint8_t owner, Kind k, uint32_t id, const std::vector<uint8_t>
         return;
     }
     auto& ap = g_applied[{owner, (uint8_t)k}];
-    if (ap.id == id && (ap.key.instance || ap.unusable))
+    if (ap.id == id && (ap.key.instance || (ap.unusable && !ap.retry)))
         return;
     if (g_meta_only_fix && !b.recs.empty() &&
         std::none_of(b.recs.begin(), b.recs.end(), [&](const dbpf::Record& r) {
-            return r.key.type == kBem && r.key.instance == b.key.instance && !r.data.empty();
+            return (r.key.type == kBem || r.key.type == kInfo[k].type) && r.key.instance == b.key.instance &&
+                   !r.data.empty();
         })) { // BUG-0802: records without the model: nothing the game can build (0xE83EC8); the old look stays
         g_meta_refused++;
         g_last_error = "received a creation without its model";
@@ -2097,6 +2236,7 @@ static void apply(uint8_t owner, Kind k, uint32_t id, const std::vector<uint8_t>
     void* old = ap.db;
     void* db = nullptr;
     bool unusable = false;
+    bool transient = false;
     const char* noun = k == kCreature ? "creature" : k == kCell ? "cell" : "UFO";
     unsigned miss = ensure_content(b.recs, mk_of(k), "player " + std::to_string(owner) + "'s " + noun + " '" + name + "'");
     if (!miss && !b.recs.empty() && (!C.sess || owner != C.sess->my_id()))
@@ -2104,55 +2244,85 @@ static void apply(uint8_t owner, Kind k, uint32_t id, const std::vector<uint8_t>
     if (miss) { // BUG-0452: its puppet falls back as for an unknown creation
         use = {};
         unusable = true;
-        g_unusable++;
-        g_parts_refused += miss;
-        H->log(M, SK_WARN, "creations: player %u's %s '%s' has %u part(s) this game does not have: "
-               "not built here (BUG-0452)", owner, noun, name.c_str(), miss);
-        if (C.feed)
-            C.feed((C.name_of ? C.name_of(owner) : "a player") + std::string("'s ") + noun + " uses parts this game does "
-                   "not have: shown as another " + noun + " here");
-    } else if (!b.recs.empty() && find_paths()) {
-        // the same id everywhere: owner + content hash (a new version after an editor = a new key)
-        uint8_t seed[5] = {owner, (uint8_t)id, (uint8_t)(id >> 8), (uint8_t)(id >> 16), (uint8_t)(id >> 24)};
-        uint32_t inst = 0x7C000000u | (fnv(seed, 5) & 0x00FFFFFFu);
-        std::vector<dbpf::Record> recs = b.recs;
-        for (auto& r : recs)
-            if (r.key.instance == b.key.instance)
-                r.key.instance = inst;
-        keep_records(inst, recs); // BUG-0370
-        // the host's own creation is also its world's species: register it under the original
-        // key too, above everybody's own My Creations (a guest may own another creation there).
-        // A newer version under the same key replaces the older package (both at the same
-        // priority, the older one could keep answering for the key).
-        if (owner == 0 && C.sess && C.sess->role() == net::Role::Client && ufo_own_shadowed(k, b.key)) {
-            ufo_unshadow(b.key.instance); // BUG-1301: our own ship of that id stays ours here
-        } else if (owner == 0 && C.sess && C.sess->role() == net::Role::Client) {
-            WorldPkg& wp = g_world_pkgs[{(uint8_t)k, b.key.instance}];
-            if (wp.id != id) {
-                std::wstring path = g_dir + L"\\world_" + std::to_wstring(k) + L"_" + std::to_wstring(id) + L".package";
-                if (void* wdb = package_for(path, b.recs, kPrioWorld)) {
-                    if (wp.db && wp.db != wdb) {
-                        drop_package(wp.db);
-                        g_world_swaps++;
+        transient = !effects_manager_ready();
+        if (!ap.retry) {
+            g_unusable++;
+            g_parts_refused += miss;
+            H->log(M, SK_WARN, "creations: player %u's %s '%s' has %u part(s) this game does not have: "
+                   "not built here (BUG-0452)", owner, noun, name.c_str(), miss);
+            if (C.feed)
+                C.feed((C.name_of ? C.name_of(owner) : "a player") + std::string("'s ") + noun + " uses parts this game does "
+                       "not have: shown as another " + noun + " here");
+        }
+    } else if (!b.recs.empty()) {
+        if (!find_paths()) {
+            // ResourceManager / EditorSaves path not initialized yet: retry later rather than latching unusable.
+            use = {};
+            unusable = true;
+            transient = true;
+        } else {
+            // the same id everywhere: owner + content hash (a new version after an editor = a new key)
+            uint8_t seed[5] = {owner, (uint8_t)id, (uint8_t)(id >> 8), (uint8_t)(id >> 16), (uint8_t)(id >> 24)};
+            uint32_t inst = 0x7C000000u | (fnv(seed, 5) & 0x00FFFFFFu);
+            std::vector<dbpf::Record> recs = b.recs;
+            for (auto& r : recs)
+                if (r.key.instance == b.key.instance) {
+                    r.key.instance = inst;
+                    patch_meta_instance(r, b.key.instance, inst);
+                }
+            keep_records(inst, recs); // BUG-0370
+            // the host's own creation is also its world's species: register it under the original
+            // key too, above everybody's own My Creations (a guest may own another creation there).
+            // A newer version under the same key replaces the older package (both at the same
+            // priority, the older one could keep answering for the key).
+            if (owner == 0 && C.sess && C.sess->role() == net::Role::Client && ufo_own_shadowed(k, b.key)) {
+                ufo_unshadow(b.key.instance); // BUG-1301: our own ship of that id stays ours here
+            } else if (owner == 0 && C.sess && C.sess->role() == net::Role::Client) {
+                WorldPkg& wp = g_world_pkgs[{(uint8_t)k, b.key.instance}];
+                if (wp.id != id) {
+                    std::wstring path = g_dir + L"\\world_" + std::to_wstring(k) + L"_" + std::to_wstring(id) + L".package";
+                    if (void* wdb = package_for(path, b.recs, kPrioWorld)) {
+                        if (wp.db && wp.db != wdb) {
+                            drop_package(wp.db);
+                            g_world_swaps++;
+                        }
+                        wp = {id, wdb};
                     }
-                    wp = {id, wdb};
+                }
+            }
+            std::wstring p = g_dir + L"\\p" + std::to_wstring(owner) + L"_" + std::to_wstring(k) + L"_" +
+                             std::to_wstring(id) + L".package";
+            db = package_for(p, recs, kPrioPlayer);
+            if (!db) {
+                g_last_error = "cannot write the package";
+                return;
+            }
+            use.instance = inst;
+        }
+    } else if (b.key.instance) {
+        // Empty-records bundle (premade or guest playing host's world species).
+        // On a guest, if another guest plays the host's species, resolve to the host's remapped 0x7C key so a
+        // colliding local EditorSaves creation on this guest never hijacks that guest's puppet.
+        if (!is_host() && owner != 0) {
+            auto host = g_applied.find({0, (uint8_t)k});
+            if (host != g_applied.end() && host->second.orig == b.key) {
+                if (host->second.key.instance)
+                    use = host->second.key;
+                else if (host->second.unusable) {
+                    use = {};
+                    unusable = true;
+                    transient = host->second.retry;
                 }
             }
         }
-        std::wstring p = g_dir + L"\\p" + std::to_wstring(owner) + L"_" + std::to_wstring(k) + L"_" +
-                         std::to_wstring(id) + L".package";
-        db = package_for(p, recs, kPrioPlayer);
-        if (!db) {
-            g_last_error = "cannot write the package";
-            return;
+        if (!unusable && !key_exists(use)) {
+            // Host's world package or creation bundle may not have arrived yet: allow retry once ready.
+            use = {};
+            unusable = true;
+            transient = !is_host();
+            if (!ap.retry)
+                g_unusable++;
         }
-        use.instance = inst;
-    } else if (b.key.instance && !key_exists(b.key)) {
-        // no records and this game does not know the key (an own creation sent before it was on
-        // disk, or by an older version): nothing to build from; puppets keep a body of their own
-        use = {};
-        unusable = true;
-        g_unusable++;
     }
     if (old && old != db)
         drop_package(old);
@@ -2162,10 +2332,33 @@ static void apply(uint8_t owner, Kind k, uint32_t id, const std::vector<uint8_t>
     ap.db = db;
     ap.name = name;
     ap.unusable = unusable;
+    ap.retry = transient;
+    if (transient)
+        ap.pending_data = data;
+    else
+        ap.pending_data.clear();
     g_bundles_in++;
     H->log(M, SK_INFO, "creations: player %u %s = %08X/%08X/%08X '%s' (%u records)%s", owner, kInfo[k].name,
            use.instance, use.type, use.group, name.c_str(), (unsigned)b.recs.size(),
-           unusable ? ": unknown here, not used" : "");
+           unusable ? (transient ? ": not ready yet, will retry" : ": unknown here, not used") : "");
+    // If the host's bundle just became ready on a guest, resolve any peer playing the host's species to host's 0x7C key.
+    if (owner == 0 && !unusable && use.instance && !is_host()) {
+        std::vector<uint8_t> resolved_peers;
+        for (auto& [ok, other] : g_applied) {
+            if (ok.first == 0 || ok.second != (uint8_t)k || other.db || !(other.orig == b.key))
+                continue;
+            if (!(other.key == use) || other.unusable || other.retry) {
+                other.key = use;
+                other.unusable = false;
+                other.retry = false;
+                other.pending_data.clear();
+                resolved_peers.push_back(ok.first);
+            }
+        }
+        if (C.appearance_changed)
+            for (uint8_t pid : resolved_peers)
+                C.appearance_changed(pid);
+    }
     if (g_follow_fix && owner == 0 && k == kCreature && !unusable && orig_before && b.key.instance &&
         C.sess && C.sess->role() == net::Role::Client && orig_before != b.key.instance) {
         g_ps_from = {orig_before, b.key.type, b.key.group};
@@ -2334,18 +2527,22 @@ void host_species_out(uint8_t peer, const Key& k)
     if (!is_host() || peer == 0 || !k.instance || !is_crt(k))
         return;
     auto& sent = g_own_sent[peer];
-    if (!sent.insert(k.instance).second)
+    if (sent.count(k.instance))
         return; // checked (and sent if ours) already
     // a premade or a Sporepedia download: the same creation wherever a game has that key (BUG-0724: not in every game,
     // a Sporepedia cache is per profile; a guest without it asks for it, want_species / serve_species)
-    if (!in_my_creations(k))
-        return;
-    Bundle b;
-    b.key = k;
-    if (!records_from_game(k, b.recs)) {
-        g_species_missing++;
+    if (!in_my_creations(k)) {
+        if (key_exists(k))
+            sent.insert(k.instance);
         return;
     }
+    Bundle b;
+    b.key = k;
+    if (!records_from_game(k, b.recs) || b.recs.empty()) {
+        g_species_missing++;
+        return; // disk flush race: retry on next call instead of poisoning g_own_sent
+    }
+    sent.insert(k.instance);
     // and its creaturedata (the game's cache of the species' abilities and stats, in Pollination):
     // a guest that has none computes it on first use, and a key first used while a world loaded
     // left the pack member of it without a species (0xD2C361: coop_creature_desync.py 2026-10-25)
@@ -2521,12 +2718,7 @@ static void apply_own_species(const std::vector<uint8_t>& data)
         if (r.key.instance != b.key.instance)
             continue;
         r.key.instance = ours;
-        // the metadata names its own key (big-endian type, group, instance at +0x0C): ours too
-        uint8_t* d = r.data.data();
-        if (r.key.type == kMeta && r.data.size() >= 0x18 &&
-            ((uint32_t)d[0x14] << 24 | d[0x15] << 16 | d[0x16] << 8 | d[0x17]) == b.key.instance)
-            for (int i = 0; i < 4; i++)
-                d[0x14 + i] = (uint8_t)(ours >> (24 - 8 * i));
+        patch_meta_instance(r, b.key.instance, ours);
     }
     std::wstring path = g_dir + L"\\own_species_" + std::to_wstring(ours) + L".package";
     if (!package_for(path, recs, kPrioWorld)) {
@@ -2566,10 +2758,12 @@ static void apply_own_species(const std::vector<uint8_t>& data)
 static bool g_host_designs_fix = true;
 COOP_FIX("creations.host_designs", "BUG-0647", g_host_designs_fix, "civ: a guest's mirror vehicles are built from the host's own vehicle designs (sent by the host), not from the guest's creation of the same id");
 struct DesignState {
-    double asked = -100;    // the last request
-    double first = -1;      // the first request (an old host never answers: the key as it is)
-    bool not_own = false;   // the host said: not its own (a premade)
-    uint32_t ours = 0;      // the key of ours its records are registered under
+    double asked = -100;      // the last request
+    double first = -1;        // the first request (an old host never answers: the key as it is)
+    double not_own_until = 0; // transient kDesignNotOwn cooldown (retries if not a local base premade)
+    uint8_t not_own_tries = 0;
+    bool not_own = false;     // the host said: not its own (a premade)
+    uint32_t ours = 0;        // the key of ours its records are registered under
 };
 static std::map<std::pair<uint8_t, uint32_t>, DesignState> g_designs; // guest: (model kind, instance)
 static std::map<uint8_t, std::set<std::pair<uint8_t, uint32_t>>> g_design_sent; // host: guest -> answered
@@ -2591,6 +2785,13 @@ Key host_design(const Key& k, ModelKind kind, bool* pending)
     if (d.not_own)
         return k;
     double now = H->time_seconds();
+    if (d.not_own_until > 0) {
+        if (now < d.not_own_until)
+            return k;
+        d.not_own_until = 0;
+        d.first = now;
+        d.asked = -100;
+    }
     if (d.first < 0)
         d.first = now;
     if (now - d.first > 20.0) { // no answer (a host of an older version): as before
@@ -2624,10 +2825,14 @@ static void serve_design(uint8_t guest, uint32_t inst, uint32_t kind)
     if (kind >= kMkKinds || !inst)
         return;
     Key k{inst, kModelInfo[kind].type, kModelInfo[kind].group};
-    g_design_sent[guest].insert({(uint8_t)kind, inst});
-    Bundle b;
-    b.key = k;
-    if (!in_my_creations(k) || !records_from_game(k, b.recs) || b.recs.empty()) {
+    std::wstring loc;
+    bool have_loc = record_db_location(k, loc);
+    bool mine = in_my_creations(k);
+    // Allow EditorSaves AND non-base packages (e.g. Pollination.package Sporepedia / Shared Library imports);
+    // skip base-game premades (Spore_Content, Spore_EP1_Content, etc.) every install already has.
+    bool sendable = mine || (have_loc && !is_base_game_package(loc));
+    if (!sendable) {
+        g_design_sent[guest].insert({(uint8_t)kind, inst});
         net::Writer w;
         w.u8(0);
         w.u8(kDesignNotOwn);
@@ -2638,6 +2843,16 @@ static void serve_design(uint8_t guest, uint32_t inst, uint32_t kind)
         C.sess->send_reliable_to(guest, net::MSG_CREATION, w);
         return;
     }
+    Bundle b;
+    b.key = k;
+    if (!records_from_game(k, b.recs) || b.recs.empty()) {
+        // Disk flush race: in_my_creations / Pollination not flushed to disk yet. Do not send permanent kDesignNotOwn;
+        // the guest's 5 s retry in host_design() will ask again cleanly.
+        H->log(M, SK_INFO, "creations: %s design %08X is not on disk yet: will retry on next ask",
+               kModelInfo[kind].name, inst);
+        return;
+    }
+    g_design_sent[guest].insert({(uint8_t)kind, inst});
     std::vector<uint8_t> data = pack(b);
     send_bundle(guest, (uint8_t)kind, (Kind)kOwnDesign, inst, data);
     g_design_out++;
@@ -2665,6 +2880,7 @@ static void apply_own_design(uint8_t kind, const std::vector<uint8_t>& data)
             continue; // (the part descriptions of a bundle are never registered)
         recs.push_back(r);
         recs.back().key.instance = ours;
+        patch_meta_instance(recs.back(), b.key.instance, ours);
     }
     std::wstring path = g_dir + L"\\own_design_" + std::to_wstring(ours) + L".package";
     if (!package_for(path, recs, kPrioWorld)) {
@@ -2673,6 +2889,8 @@ static void apply_own_design(uint8_t kind, const std::vector<uint8_t>& data)
         return;
     }
     d.ours = ours;
+    d.not_own = false;
+    d.not_own_until = 0;
     g_design_in++;
     {
         std::string dname, dauthor;
@@ -2783,9 +3001,9 @@ static void share_own(double now)
         g_seen_own[k] = o.key; // BUG-0508
         Bundle b;
         Key hk = host_species(o.key);
-        bool world_own = !is_host() && k != kUfo && g_chosen[k] && !g_choice[k].instance;
-        if (world_own) // "the world's own": the host's creature, by its key (BUG-0278)
-            b.key = o.key;
+        bool world_own = !is_host() && k != kUfo && (o.from_host || (g_chosen[k] && !g_choice[k].instance));
+        if (world_own) // "the world's own": the host's creature, by its key (BUG-0278; never pack guest's colliding ID)
+            b.key = hk;
         else if (!(hk == o.key)) // a guest that plays the host world's species, a creation of the host: the
             b.key = hk;     // host knows it under its own key (our records of that key are another one)
         else if (!make_bundle((Kind)k, o.key, b))
@@ -2811,7 +3029,7 @@ static void share_own(double now)
         {
             unsigned models = 0;
             for (auto& r : b.recs)
-                models += r.key.type == kBem;
+                models += (r.key.type == kBem || r.key.type == kInfo[k].type);
             H->log(M, SK_INFO, "creations: sending our %s %08X: %u record(s), %u model(s)", kInfo[k].name, b.key.instance,
                    (unsigned)b.recs.size(), models); // tests (BUG-0802)
         }
@@ -2843,16 +3061,37 @@ static Key own_key_here(Kind kind)
     // a guest whose own key is also the host's (another creation with the same id: ids are per
     // profile) uses the shared remapped one: the host's world package shadows the own one
     uint8_t me = C.sess->my_id();
-    Key k = mine(kind).key;
+    Option o = mine(kind);
+    Key k = o.key;
+    if (!k.instance)
+        return {};
     auto host = g_applied.find({0, (uint8_t)kind});
-    if (me != 0 && host != g_applied.end() && host->second.orig == k)
-        k = player_key(me, kind);
-    // BUG-0278: an own creation under a key of the host's world (the own editor's "Save New" keeps
-    // the key of the host's creation it edited): the host's package answers for that key here, ours
-    // is registered under the shared remapped key
-    else if (me != 0 && host_world_key(kind, k.instance) && own_option(kind, k))
-        if (Key r = player_key(me, kind); r.instance)
-            k = r;
+    if (me != 0 && o.from_host) {
+        // Guest playing host/world species: never return stale player_key(me, kind) of a previously equipped own creation.
+        // If host's raw ID collides with a local EditorSaves creation, use host's remapped 0x7C key instead of raw host_orig.
+        if (host != g_applied.end() && host->second.orig == k) {
+            if (host->second.unusable)
+                return {};
+            if (host->second.key.instance && collides_local(kind, k))
+                return host->second.key;
+        }
+        if (kind == kCreature && collides_local(kind, k)) {
+            Key lk = local_species(k);
+            if (lk.instance && lk.instance != k.instance && key_exists(lk))
+                return lk;
+        }
+        return k;
+    }
+    bool replaced = me != 0 && g_replace_gen[kind] > 0 && g_replace_inst[kind] == k.instance;
+    bool shadowed = me != 0 && ((host != g_applied.end() && host->second.orig == k) ||
+                                (host_world_key(kind, k.instance) && own_option(kind, k)));
+    if (replaced || shadowed) {
+        auto me_ap = g_applied.find({me, (uint8_t)kind});
+        if (me_ap != g_applied.end() && me_ap->second.orig == k && me_ap->second.key.instance &&
+            me_ap->second.key.instance != k.instance)
+            return me_ap->second.key;
+        return {}; // wait for share_own() to register our collision-free 0x7C copy before swapping
+    }
     return k;
 }
 
@@ -2870,6 +3109,7 @@ bool host_shadows(Kind kind, const Key& k)
 // the own cell: the player's cell model, then the level is rebuilt (the cell hatches again)
 static Key g_cell_set;
 static bool g_cell_rebuilding;
+static double g_cell_rebuild_at, g_cell_last_rebuild;
 // BUG-0349: the own cell is applied again after every load of a Cell world: g_cell_set (the key
 // already applied) lived until the session end, so after a reload the guest kept the world's cell
 // while the others drew its own one (and its next cell editor edited the host's species)
@@ -2886,9 +3126,10 @@ static void apply_own_cell()
     uint8_t* g = modes::cell_game();
     if (!s || !g)
         return;
+    double now = H->time_seconds();
     if (uint32_t e = game::stage_epoch(modes::kCell); e != g_cell_epoch_seen) {
         g_cell_epoch_seen = e;
-        g_cell_since = H->time_seconds();
+        g_cell_since = now;
         g_cell_since_frame = H->frame_index();
         // BUG-0349: a new Cell world: its avatar has the world's model again
         g_cell_set = {};
@@ -2900,21 +3141,35 @@ static void apply_own_cell()
             g_cell_rebuilding = false;
             if (C.cell_rebuilt)
                 C.cell_rebuilt();
+        } else if (now - g_cell_rebuild_at > 10.0) {
+            g_cell_rebuilding = false; // safety timeout so a canceled/interrupted rebuild never wedges
         }
         return;
     }
-    if (!g_cell_rebuilding && (H->time_seconds() - g_cell_since < 5.0 || H->frame_index() - g_cell_since_frame < 150))
+    if (now - g_cell_since < 5.0 || H->frame_index() - g_cell_since_frame < 150)
         return;
     Key k = own_key_here(kCell);
-    if (!k.instance || k == cell_key() || k == g_cell_set || !key_exists(k))
+    Key cur = cell_key();
+    uint8_t* av = modes::cell_at(*(uint32_t*)(g + 0x411C));
+    uint32_t live_av = av ? *(uint32_t*)(av + 0xFC) : 0u;
+    bool force_replace = g_replace_pending[kCell];
+    // Check live cell_key() and live avatar model against k: never skip just because k == g_cell_set
+    // (after vanilla Cell death/respawn or Editor Cancel the game reverts cell_key() back to the host's cell).
+    bool already_applied = !force_replace && k == cur && (!live_av || live_av == k.instance);
+    if (!k.instance || already_applied || !key_exists(k))
+        return;
+    if (!force_replace && k == g_cell_set && now - g_cell_last_rebuild < 2.0)
         return;
     g_cell_set = k;
+    g_replace_pending[kCell] = false;
     auto* d = (uint32_t*)(s + 0x10);
     d[0] = k.instance; d[1] = k.type; d[2] = k.group;
     if (a_CellPreload)
         cdecl_call<void>(a_CellPreload, k.instance, k.type, k.group); // preload set (as the editor does)
     *(uint8_t*)(g + 0x51D8) = 1; // RebuildLevel on the next cell frame
     g_cell_rebuilding = true;
+    g_cell_rebuild_at = now;
+    g_cell_last_rebuild = now;
     g_swaps++;
     H->log(M, SK_INFO, "creations: own cell is now %08X (level rebuilt)", k.instance);
 }
@@ -3035,14 +3290,17 @@ static void apply_own_avatar()
         g_new_avatar_at = now; // BUG-0318: a new avatar's body is still being built
         g_new_avatar_frame = H->frame_index();
     }
-    if (!(avatar_species_key() == k)) // BUG-1237: the bake asked during the settle wait (and on a change)
+    if (!(avatar_species_key() == k) || g_replace_pending[kCreature]) // BUG-1237: the bake asked during the settle wait (and on a change)
         prebake_tick(k, now, now - g_seen_since);
     if (now - g_seen_since < 3.0)
         return;
-    if (av == g_swapped_avatar && epoch == g_swapped_epoch && k == g_swapped_key)
+    if (game::is_dead(av))
         return;
     Key cur = avatar_species_key();
-    if (!(cur == k) && g_swap_cine_fix && world::cinematic_playing()) {
+    bool force_replace = g_replace_pending[kCreature];
+    if (!force_replace && av == g_swapped_avatar && epoch == g_swapped_epoch && k == g_swapped_key && cur == k)
+        return;
+    if ((!(cur == k) || force_replace) && g_swap_cine_fix && world::cinematic_playing()) {
         if (!g_swap_cine_waiting)
             H->log(M, SK_INFO, "creations: own avatar %08X waits: cinematic %08X plays (BUG-1173)", k.instance,
                    world::cinematic_id());
@@ -3051,7 +3309,7 @@ static void apply_own_avatar()
         return;
     }
     g_swap_cine_waiting = false;
-    if (!(cur == k)) {
+    if (!(cur == k) || force_replace) {
         void* prof = game::species_by_key({k.instance, k.type, k.group});
         if (!prof) {
             trace::ev("body", "own unresolved", "own creature %08X is not resolvable here (yet): the avatar stays %08X",
@@ -3068,6 +3326,7 @@ static void apply_own_avatar()
         float hp0 = game::health(av), max0 = game::max_health(av);
         thiscall<bool>(a_SetSpecies, av, prof, age, true);
         swap_health(av, hp0, max0);
+        g_replace_pending[kCreature] = false;
         g_swap_at = now;
         g_swap_frame = H->frame_index();
         g_swaps++;
@@ -3201,30 +3460,87 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
 // (the avatar appears a moment after the mode changes: wait for it). The same for a cell: until
 // 2026-10-24 only creatures were taken over, and a guest with other cells in My Creations got its
 // newest older cell back (and a level rebuild) right after its own cell editor.
-static uint32_t g_prev_mode;
+static bool g_was_in_editor;
 static double g_adopt_until, g_adopt_read;
 static Kind g_adopt_kind;
-static std::set<uint32_t> g_before_editor[kKinds]; // own creations when the editor opened (BUG-0278)
+static std::set<uint32_t> g_before_editor[kKinds];              // own creations when the editor opened (BUG-0278)
+static std::map<uint32_t, uint32_t> g_before_editor_hash[kKinds]; // BEM/XML content hashes on editor entry (Save & Replace)
+static Key g_live_stage_key[kKinds];                            // last live stage key seen before editor entry
+static Key g_editor_entry_key[kKinds], g_host_entry_key[kKinds];
+static uint32_t g_editor_entry_hash[kKinds], g_host_entry_hash[kKinds];
 static unsigned g_adopt_skipped; // tests: returns from an editor that took over nothing of the world's
+
+static uint32_t bem_content_hash(Kind k, const Key& key)
+{
+    if (!key.instance)
+        return 0;
+    if (g_es_ok) {
+        if (const dbpf::Entry* e = g_es.find({key.instance, kBem, kInfo[k].group})) {
+            std::vector<uint8_t> d;
+            if (g_es.read(*e, d) && !d.empty())
+                return fnv(d.data(), d.size());
+        }
+        if (const dbpf::Entry* e = g_es.find({key.instance, kInfo[k].type, kInfo[k].group})) {
+            std::vector<uint8_t> d;
+            if (g_es.read(*e, d) && !d.empty())
+                return fnv(d.data(), d.size());
+        }
+    }
+    std::vector<dbpf::Record> recs;
+    if (records_from_game(key, recs)) {
+        for (auto& r : recs)
+            if (r.key.type == kBem && r.key.instance == key.instance && !r.data.empty())
+                return fnv(r.data.data(), r.data.size());
+        for (auto& r : recs)
+            if (r.key.type == kInfo[k].type && r.key.instance == key.instance && !r.data.empty())
+                return fnv(r.data.data(), r.data.size());
+    }
+    return 0;
+}
+
 static bool adopt_after_editor(double now)
 {
     uint32_t m = game::mode_id();
     bool editor = m == modes::kEdit || m == modes::kEditor;
-    if (editor && !(g_prev_mode == modes::kEdit || g_prev_mode == modes::kEditor)) {
-        g_opts_read = -100; // what was there before: a new creation after it is the editor's
+    if (!g_was_in_editor && now > g_adopt_until) {
+        if (m == modes::kCreature) {
+            if (Key ak = avatar_species_key(); ak.instance)
+                g_live_stage_key[kCreature] = ak;
+        } else if (m == modes::kCell) {
+            if (Key ck = cell_key(); ck.instance)
+                g_live_stage_key[kCell] = ck;
+        }
+    }
+    if (editor && !g_was_in_editor) {
+        g_was_in_editor = true;
+        g_opts_read = -100; // what was there before: a new creation or changed hash after it is the editor's
         refresh_options(now);
         for (int k = 0; k < kKinds; k++) {
             g_before_editor[k].clear();
-            for (auto& o : g_opts[k])
+            g_before_editor_hash[k].clear();
+            size_t hashed = 0;
+            for (auto& o : g_opts[k]) {
                 g_before_editor[k].insert(o.key.instance);
+                if (hashed < 64) {
+                    if (uint32_t h = bem_content_hash((Kind)k, o.key))
+                        g_before_editor_hash[k][o.key.instance] = h;
+                    hashed++;
+                }
+            }
+            g_editor_entry_key[k] = mine((Kind)k).key;
+            g_editor_entry_hash[k] = bem_content_hash((Kind)k, g_editor_entry_key[k]);
+            g_host_entry_key[k] = g_live_stage_key[k];
+            g_host_entry_hash[k] = bem_content_hash((Kind)k, g_host_entry_key[k]);
         }
     }
-    if ((g_prev_mode == modes::kEdit || g_prev_mode == modes::kEditor) && (m == modes::kCreature || m == modes::kCell)) {
-        g_adopt_until = now + 30;
+    if (g_was_in_editor && (m == modes::kCreature || m == modes::kCell)) {
+        g_was_in_editor = false;
+        g_adopt_until = now + 15.0;
         g_adopt_kind = m == modes::kCell ? kCell : kCreature;
         g_adopt_read = 0;
+    } else if (g_was_in_editor && m == modes::kMenu) {
+        g_was_in_editor = false;
     }
-    g_prev_mode = m;
     if (now > g_adopt_until)
         return false;
     Key a = g_adopt_kind == kCell ? cell_key() : avatar_species_key();
@@ -3232,31 +3548,56 @@ static bool adopt_after_editor(double now)
         return true; // not yet: do not apply the old one meanwhile
     if (C.sess->role() == net::Role::Client) {
         // BUG-0278: a guest takes over only what the editor saved: the newest own creation that was
-        // not in My Creations when the editor opened (a guest's own editor leaves the avatar on the
-        // world's species, and right after the host's evolution editor the avatar still has the
-        // old key). The file lags the editor by seconds: read it again every 2 s for 30 s. The
-        // host keeps the old way (its default is the avatar's key anyway).
-        if (now - g_adopt_read < 2.0)
-            return false;
+        // not in My Creations when the editor opened (or an existing own creation whose BEM content
+        // hash changed on "Save & Replace"). Hold apply_own_avatar() while waiting for EditorSaves flush.
+        if (now - g_adopt_read < 1.0)
+            return true;
         g_adopt_read = now;
         g_opts_read = -100;
         refresh_options(now);
         Key pick;
+        bool replaced = false;
         for (auto& o : g_opts[g_adopt_kind]) // newest first
             if (!g_before_editor[g_adopt_kind].count(o.key.instance)) {
                 pick = o.key;
                 break;
             }
         if (!pick.instance) {
-            if (now + 2.0 > g_adopt_until) {
+            // Check for "Save & Replace" (same instanceId, changed BEM/XML content hash).
+            Key ek = g_editor_entry_key[g_adopt_kind];
+            if (ek.instance && g_editor_entry_hash[g_adopt_kind]) {
+                uint32_t h = bem_content_hash(g_adopt_kind, ek);
+                if (h && h != g_editor_entry_hash[g_adopt_kind]) {
+                    pick = ek;
+                    replaced = true;
+                }
+            }
+        }
+        if (!pick.instance) {
+            for (auto& o : g_opts[g_adopt_kind]) {
+                auto it = g_before_editor_hash[g_adopt_kind].find(o.key.instance);
+                if (it == g_before_editor_hash[g_adopt_kind].end())
+                    continue;
+                uint32_t h = bem_content_hash(g_adopt_kind, o.key);
+                if (h && h != it->second) {
+                    pick = o.key;
+                    replaced = true;
+                    break;
+                }
+            }
+        }
+        if (!pick.instance) {
+            if (now + 1.0 > g_adopt_until) {
+                g_adopt_until = 0;
                 g_adopt_skipped++;
                 H->log(M, SK_INFO, "creations: back from the editor, no new own %s (the avatar keeps %08X)",
                        kInfo[g_adopt_kind].name, a.instance);
+                return false;
             }
-            return false;
+            return true; // still waiting for EditorSaves.package flush: do not prematurely swap back to old creature
         }
         g_adopt_until = 0;
-        if (g_guest_world_fix && !(g_chosen[g_adopt_kind] && g_choice[g_adopt_kind].instance)) {
+        if (!replaced && g_guest_world_fix && !(g_chosen[g_adopt_kind] && g_choice[g_adopt_kind].instance)) {
             // BUG-0345: the editor's result is the own one in this world (not a choice for every world)
             uint32_t world = modes::current_world();
             if (world && !g_chosen[g_adopt_kind]) {
@@ -3266,15 +3607,40 @@ static bool adopt_after_editor(double now)
                 return false;
             }
         }
-        if (!(pick == mine(g_adopt_kind).key) || !g_chosen[g_adopt_kind]) {
+        Option cur_opt = mine(g_adopt_kind);
+        if (!(pick == cur_opt.key) || cur_opt.from_host || !g_chosen[g_adopt_kind]) {
             choose(g_adopt_kind, pick);
             H->log(M, SK_INFO, "creations: back from the editor, own %s %08X", kInfo[g_adopt_kind].name, pick.instance);
+        }
+        if (replaced) {
+            g_replace_gen[g_adopt_kind]++;
+            g_replace_inst[g_adopt_kind] = pick.instance;
+            g_replace_pending[g_adopt_kind] = true;
+            g_sent_id[g_adopt_kind] = 0;
+            g_last_check = 0;
+            H->log(M, SK_INFO, "creations: back from the editor, replaced own %s %08X (gen %u)",
+                   kInfo[g_adopt_kind].name, pick.instance, g_replace_gen[g_adopt_kind]);
         }
         return false;
     }
     g_adopt_until = 0;
-    if (is_host()) { // BUG-0344: the editor's result (the avatar's species) is the own one
-        g_choice_epoch[g_adopt_kind] = kNoEpoch;
+    if (is_host()) { // BUG-0344: only clear custom choice if the avatar species actually changed (not on Cancel)
+        g_opts_read = -100;
+        refresh_options(now);
+        uint32_t new_hash = bem_content_hash(g_adopt_kind, a);
+        bool hash_changed = new_hash && g_host_entry_hash[g_adopt_kind] && new_hash != g_host_entry_hash[g_adopt_kind];
+        bool key_changed = g_host_entry_key[g_adopt_kind].instance && !(a == g_host_entry_key[g_adopt_kind]);
+        bool new_saved = !g_before_editor[g_adopt_kind].count(a.instance);
+        bool had_custom = g_chosen[g_adopt_kind] && g_choice[g_adopt_kind] == g_host_entry_key[g_adopt_kind];
+        if ((key_changed && (new_saved || !had_custom)) || hash_changed) {
+            g_choice_epoch[g_adopt_kind] = kNoEpoch;
+            if (hash_changed) {
+                g_sent_id[g_adopt_kind] = 0;
+                g_last_check = 0;
+                H->log(M, SK_INFO, "creations: host replaced %s %08X in editor: re-sharing",
+                       kInfo[g_adopt_kind].name, a.instance);
+            }
+        }
         return false;
     }
     if (!(a == mine(g_adopt_kind).key)) {
@@ -3297,7 +3663,8 @@ static void own_world_tick()
         return;
     Option o = mine(k);
     uint32_t world = modes::current_world();
-    if (!o.key.instance || !world || !own_option(k, o.key))
+    // Never persist a host/world species fallback into worlds.ini even if its ID collides with g_opts[k].
+    if (!o.key.instance || o.from_host || !world || !own_option(k, o.key))
         return;
     Key here = own_key_here(k), now = k == kCreature ? avatar_species_key() : cell_key();
     if (!here.instance || !(here == now))
@@ -3316,10 +3683,14 @@ static bool late_pick()
         return false;
     if (g_chosen[kCreature] && !g_choice[kCreature].instance)
         return false; // the player's own choice: the world's species
-    return !own_option(kCreature, mine(kCreature).key);
+    return !plays_own(kCreature);
 }
 
-bool plays_own(Kind k) { return own_option(k, mine(k).key); }
+bool plays_own(Kind k)
+{
+    Option o = mine(k);
+    return !o.from_host && own_option(k, o.key);
+}
 
 bool late_row(double now)
 {
@@ -3375,25 +3746,53 @@ static void late_tick(double now)
         C.feed("you play the host's species here: pick your own creature with < > in the co-op window");
 }
 
+static void retry_transient_applied()
+{
+    std::vector<std::tuple<uint8_t, Kind, uint32_t, std::vector<uint8_t>>> todo;
+    for (auto& [ok, ap] : g_applied) {
+        if (!ap.retry || ap.pending_data.empty())
+            continue;
+        Kind kk = (Kind)ok.second;
+        bool ready = key_exists(ap.orig);
+        if (!ready && ok.first != 0 && !is_host()) {
+            auto h = g_applied.find({0, ok.second});
+            if (h != g_applied.end() && h->second.orig == ap.orig && h->second.key.instance)
+                ready = true;
+        }
+        if (!ready && effects_manager_ready() && find_paths()) {
+            Bundle b;
+            if (unpack(ap.pending_data, b) && !b.recs.empty())
+                ready = true;
+        }
+        if (ready)
+            todo.emplace_back(ok.first, kk, ap.id, ap.pending_data);
+    }
+    for (auto& [owner, kk, id, data] : todo)
+        apply(owner, kk, id, data);
+}
+
 void tick(double now)
 {
     close_tick(now); // BUG-0996 (also after the session: its end drops the world packages)
     library_tick(now); // BUG-0873: persistent shared creations library (disk load, tab sync, and retries also run offline)
     if (!C.sess || !C.sess->connected())
         return;
-    if (adopt_after_editor(now))
-        return;
+    bool adopting = adopt_after_editor(now);
     late_tick(now); // BUG-1289
-    own_world_tick();
+    if (!adopting)
+        own_world_tick();
     lineage_cells::tick(now); // BUG-1477
     if (now - g_last_check > 2.0) {
         g_last_check = now;
-        share_own(now);
+        if (!adopting)
+            share_own(now);
+        retry_transient_applied();
         if (C.sess->role() == net::Role::Client)
             ufo_shadow_check(); // BUG-1301 (My Creations are read again every 10 s)
     }
     alias_tick(); // BUG-0200 (first: a key the avatar is about to play loses its alias before SetSpecies)
-    apply_own_avatar();
+    if (!adopting)
+        apply_own_avatar();
     player_species_tick(); // BUG-0508
     bar_tick(); // BUG-0358
     captain_tick(now); // BUG-1279, BUG-1262
@@ -3418,7 +3817,14 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     }
     if (r.ok() && kind == kDesignNotOwn) {
         if (!is_host() && from == 0 && total < kMkKinds) {
-            g_designs[{(uint8_t)total, id}].not_own = true;
+            auto& d = g_designs[{(uint8_t)total, id}];
+            Key dk{id, kModelInfo[total].type, kModelInfo[total].group};
+            std::wstring loc;
+            bool base_premade = record_db_location(dk, loc) && is_base_game_package(loc);
+            if (base_premade || ++d.not_own_tries >= 3)
+                d.not_own = true;
+            else
+                d.not_own_until = H->time_seconds() + 15.0; // allow retry after cooldown if not a base premade
             g_design_not_own++;
         }
         return;
@@ -3549,7 +3955,14 @@ void on_session_end()
             }
         g_world_pkgs.clear();
     }
-    g_asked.clear(); // (registered species packages stay: the same world may come back)
+    for (auto& [inst, db] : g_species_db)
+        if (db)
+            drop_package(db);
+    g_species_db.clear();
+    g_model_use.clear();
+    g_model_logged.clear();
+    g_line_orig_to_shared.clear();
+    g_asked.clear();
     g_world_missing.clear();
     g_own_sent.clear();
     alias_restore(); // BUG-0200 (before the remap goes)
@@ -3559,8 +3972,11 @@ void on_session_end()
     g_unmap.clear();
     g_store.clear();
     g_rx.clear();
-    for (int k = 0; k < kKinds; k++) // BUG-0508: the session's host and its species
+    for (int k = 0; k < kKinds; k++) { // BUG-0508: the session's host and its species
         g_follow[k] = g_seen_own[k] = Key{};
+        g_replace_inst[k] = 0;
+        g_replace_pending[k] = false;
+    }
     g_ps_from = g_ps_to = Key{};
     for (auto& s : g_sent_id)
         s = 0;
@@ -3571,6 +3987,9 @@ void on_session_end()
     g_pre_key = {}; // BUG-1237
     g_pre_bake = -2;
     g_cell_set = {};
+    g_cell_rebuilding = false;
+    g_was_in_editor = false;
+    g_adopt_until = 0;
 }
 // BUG-1289: a choice made outside a world waits for the world of this session only
 static void late_reset()
@@ -3616,6 +4035,10 @@ void choose(Kind k, const Key& key)
     // BUG-1289: the profile's paths first: their first read loads choices.ini into g_choice, which overwrote a choice
     // made before anything else read them (a fresh game's galaxy menu: the old choice won after the join)
     find_paths();
+    if (g_replace_inst[k] != key.instance) {
+        g_replace_inst[k] = 0;
+        g_replace_pending[k] = false;
+    }
     g_chosen[k] = true;
     g_choice[k] = key;
     g_choice_epoch[k] = choice_epoch_now(k);
@@ -3652,10 +4075,10 @@ void cycle(Kind k, int dir)
         for (auto& o : opts)
             ring.push_back(o.key);
         int i = 0;
-        bool world = g_chosen[k] && !g_choice[k].instance;
-        Key cur = mine(k).key;
+        Option cur = mine(k);
+        bool world = cur.from_host || (g_chosen[k] && !g_choice[k].instance);
         for (int j = 1; j < (int)ring.size(); j++)
-            if (!world && ring[j] == cur)
+            if (!world && ring[j] == cur.key)
                 i = j;
         i = ((i + dir) % (int)ring.size() + (int)ring.size()) % (int)ring.size();
         choose(k, ring[i]);
@@ -3769,7 +4192,6 @@ std::string trace_line(Kind k)
 // names it by the same key, and no game's own creation of the same id answers for it (ids are per profile).
 static unsigned g_line_packed, g_line_registered, g_line_refused;
 static std::map<uint32_t, void*> g_line_pkgs; // shared instance -> our package
-static std::unordered_map<uint64_t, uint32_t> g_line_orig_to_shared; // (group<<32)|orig -> shared (BUG-1622)
 
 uint32_t local_preview_instance(uint32_t inst, uint32_t group)
 {
@@ -3844,7 +4266,7 @@ bool line_pack(const Key& own, std::vector<uint8_t>& out, uint32_t& content)
         }
     auto has_model = [&] {
         for (auto& r : b.recs)
-            if (r.key.type == kBem && r.key.instance == own.instance && !r.data.empty())
+            if ((r.key.type == kBem || r.key.type == own.type) && r.key.instance == own.instance && !r.data.empty())
                 return true;
         return false;
     };
@@ -3897,12 +4319,7 @@ Key line_register(const std::vector<uint8_t>& bundle, uint32_t shared, const std
         recs.push_back(r);
         dbpf::Record& n = recs.back();
         n.key.instance = shared;
-        // the metadata names its own key (big-endian type, group, instance at +0x0C): ours too
-        uint8_t* d = n.data.data();
-        if (n.key.type == kMeta && n.data.size() >= 0x18 &&
-            ((uint32_t)d[0x14] << 24 | d[0x15] << 16 | d[0x16] << 8 | d[0x17]) == b.key.instance)
-            for (int i = 0; i < 4; i++)
-                d[0x14 + i] = (uint8_t)(shared >> (24 - 8 * i));
+        patch_meta_instance(n, b.key.instance, shared);
     }
     std::wstring path = g_dir + L"\\line_" + std::to_wstring(shared) + L".package";
     void* db = package_for(path, recs, kPrioPlayer);

@@ -569,7 +569,10 @@ static bool g_host_away = false; // guest: the host is in the main menu, our own
 // time without a pass as unseen. `coop.fix npc.editor_hold off`: destroyed and made again (0.7.14).
 static bool g_editor_hold_fix = true;
 COOP_FIX("npc.editor_hold", "BUG-1174", g_editor_hold_fix,
-         "creature: the animals on a guest's screen stay (the same, standing) while the host is in its editor");
+         "creature: keep host NPC ids stable across host editor visits (and hold guest proxies when npc.editor_away_play is off)");
+static bool g_editor_away_play_fix = true;
+COOP_FIX("npc.editor_away_play", "BUG-1630", g_editor_away_play_fix,
+         "creature, tribe, civ: hand NPCs to local AI on the guest while the host is in an editor instead of freezing proxies");
 static bool g_editor_held = false; // guest: holding the proxies now
 static uint32_t g_editor_holds = 0, g_host_gaps = 0;
 static double g_host_pass_at = 0; // host: when host_tick last passed its avatar check
@@ -610,9 +613,11 @@ static bool update_filter(void* c)
     if (game::is_puppet(c) || c == game::avatar())
         return true;
     // BUG-1604: keep the guest's active Mate (picked or spawned locally by cDramaManager at the guest's rival nest,
-    // +0xB58 & 0x10) alive so Mating Call works natively in Creature Rivals.
-    if (c == drama::mate() ||
-        (skg::readable((const uint8_t*)c + 0xB58, 4) && ((*(const uint32_t*)((const uint8_t*)c + 0xB58) & 0x10u) != 0)))
+    // +0xB58 & 0x10) alive ONLY in Creature Rivals where the guest owns its own nest. In Creature Together, letting
+    // local cDramaManager clones survive creates translucent ghost clones at the host's nest.
+    if (creature_rivals::active() &&
+        (c == drama::mate() ||
+         (skg::readable((const uint8_t*)c + 0xB58, 4) && ((*(const uint32_t*)((const uint8_t*)c + 0xB58) & 0x10u) != 0))))
         return true;
     // the host left the world: the guest plays on alone with its own NPCs; BUG-0412: the host is not here yet
     // (D3: npc_proxy_rules.h; host_here is asked only when the host is not away and nothing is mirrored)
@@ -2379,10 +2384,28 @@ static std::unordered_set<void*> g_console_npcs;
 static bool g_console_npc_fix = true;
 COOP_FIX("tools.console_npc", "BUG-0673", g_console_npc_fix,
          "tests: an NPC made by coop.npc spawn is an NPC of the host's world, not a saved partner's puppet");
+// Identify a creature in an own-kind herd that is a saved/leaked puppet stray:
+// either untuned (+0xE84 == nullptr), or in Creature stage carrying the player archetype tuning set by
+// puppet_tuning_tick (BUG-0722) or a mod-registered shared/line species key (0x7B.. / 0x7C.. / 0x7D..).
+static bool stray_tuning_or_species(void* c)
+{
+    void* tun = *(void**)((uint8_t*)c + 0xE84);
+    if (!tun)
+        return true;
+    if (!game::in_creature_stage())
+        return false;
+    void* av = game::avatar();
+    void* av_tun = av && skg::readable((uint8_t*)av + 0xE84, 4) ? *(void**)((uint8_t*)av + 0xE84) : nullptr;
+    if (av_tun && tun == av_tun)
+        return true;
+    uint32_t hi = game::species_instance(c) & 0xFF000000u;
+    return hi == 0x7B000000u || hi == 0x7C000000u || hi == 0x7D000000u;
+}
 static bool saved_stray(void* c)
 {
-    return c && !g_console_npcs.count(c) && !IsBadReadPtr(c, 0x1680) && !*(void**)((uint8_t*)c + 0xE84) && game::species_profile(c) &&
-           !game::destroy_pending(c) && own_kind_herd(game::herd_of(c));
+    return c && !g_console_npcs.count(c) && !IsBadReadPtr(c, 0x1680) && !game::pack_member(c) &&
+           stray_tuning_or_species(c) && game::species_profile(c) && !game::destroy_pending(c) &&
+           own_kind_herd(game::herd_of(c));
 }
 static uint32_t g_frozen_spawns = 0, g_frozen_despawns = 0, g_frozen_retired = 0;
 // BUG-1089: the same retirement in the Tribe and Civ stages. host_tick returned at once there while the simulation stood
@@ -3520,10 +3543,13 @@ static void remove_saved_strays(double now)
     game::for_each_object(
         [](void* o, uint32_t noun, void* u) {
             auto* a = (Acc*)u;
-            if (noun != 0x18EB45Eu || o == a->av || o == drama::mate() || g_console_npcs.count(o) ||
-                !game::object_alive(o) || IsBadReadPtr(o, 0x1680) ||
-                (*(const uint32_t*)((const uint8_t*)o + 0xB58) & 0x10u) != 0 || *(void**)((uint8_t*)o + 0xE84) ||
-                !game::species_profile(o) || game::is_puppet(o) || is_proxy(o) || game::destroy_pending(o))
+            if (noun != 0x18EB45Eu || o == a->av || g_console_npcs.count(o) ||
+                !game::object_alive(o) || IsBadReadPtr(o, 0x1680) || game::pack_member(o) ||
+                !stray_tuning_or_species(o) || !game::species_profile(o) || game::is_puppet(o) ||
+                is_proxy(o) || game::destroy_pending(o))
+                return true;
+            if (creature_rivals::active() &&
+                (o == drama::mate() || (*(const uint32_t*)((const uint8_t*)o + 0xB58) & 0x10u) != 0))
                 return true;
             if (own_kind_herd(game::herd_of(o)))
                 a->v.push_back(o);
@@ -3697,11 +3723,14 @@ static void tick_frame(double now)
             n += !game::is_puppet(c) && c != game::avatar();
         g_local_alive = n;
         bool away = C.host_away && C.host_away();
-        // BUG-1174 (owner decision 2): the host in its editor is not a world change: the proxies are held (D3:
-        // npc_rules::editor_hold), the guest's game does not take the planet over
+        // BUG-1174 / BUG-1630: with npc.editor_away_play enabled (default), hand NPCs over to local AI on the
+        // guest while the host is in an editor so combat, hunting, and solo social play stay live; the host keeps
+        // its own npc.editor_hold gap protection so its NPC ids stay stable when it returns.
         const uint32_t hm = C.host_mode ? C.host_mode() : 0u;
-        const bool hold = g_editor_hold_fix && npc_rules::editor_hold(away, hm == modes::kEdit || hm == modes::kEditor,
-                                                                      g_editor_held, hm == modes::kMenu || hm == modes::kLoad);
+        const bool hold = g_editor_hold_fix &&
+                          npc_rules::guest_editor_hold(away, hm == modes::kEdit || hm == modes::kEditor,
+                                                       g_editor_held, hm == modes::kMenu || hm == modes::kLoad,
+                                                       g_editor_away_play_fix);
         if (hold && !g_editor_held) {
             g_editor_holds++;
             H->log(M, SK_INFO, "npc: the host is in its editor: %u proxies held (npc.editor_hold)", (unsigned)px_count());
@@ -4105,6 +4134,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         net::DamageReq q;
         if (!is_host() || !q.read(r))
             return;
+        if (!game::in_creature_stage() || !game::avatar())
+            return; // Host in editor or without live avatar: never mutate suspended creatures
         void* it = hn_obj(q.net_id);
         if (!it || !g_seen_now.count(it))
             return;
@@ -4368,9 +4399,9 @@ static std::string meat_status() // BUG-0557
 // C1 (BUG-1140): the two id tables (mirror::Registry counters)
 static std::string registry_status()
 {
-    char b[96];
-    snprintf(b, sizeof b, " rebound=%u editor_holds=%u held=%d host_gaps=%u\n", g_px_rebound, g_editor_holds, (int)g_editor_held,
-             g_host_gaps);
+    char b[128];
+    snprintf(b, sizeof b, " rebound=%u editor_holds=%u held=%d host_gaps=%u editor_away_play=%d\n", g_px_rebound,
+             g_editor_holds, (int)g_editor_held, g_host_gaps, (int)g_editor_away_play_fix);
     return "npc registry: " + g_hreg.status() + "\nnpc registry: " + g_px.status() + b;
 }
 

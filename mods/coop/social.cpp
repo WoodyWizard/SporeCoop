@@ -1376,6 +1376,8 @@ static float guest_pack_bonus(uint8_t from, uint32_t key)
 // host: the guest engaged NPC #id (K_ENGAGE): a new game with its prompt list
 static void host_engage(uint8_t from, uint16_t id, int pack_limit)
 {
+    if (!game::in_creature_stage() || !game::avatar())
+        return; // Host in editor: never accept K_ENGAGE while host_prompt_tick is stopped
     if (pack_limit >= 0)
         g_guest_pack_cap[from] = std::clamp(pack_limit, 0, social_logic::kMaxPackSize);
     void* c = npc::host_npc(id);
@@ -1477,6 +1479,8 @@ static void host_prompt_tick(double now)
 
 static void host_act(uint8_t from, uint16_t id, uint32_t type, uint32_t guest_key = 0xFFFFFFFFu, float guest_pts = 0.f)
 {
+    if (!game::in_creature_stage() || !game::avatar())
+        return; // Host in editor: do not mutate suspended creatures
     g_acts_in++;
     void* c = npc::host_npc(id);
     void* pup = C.puppet_of ? C.puppet_of(from) : nullptr;

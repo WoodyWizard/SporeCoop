@@ -21,6 +21,10 @@
 #include "tribe_logic.h"
 #include "sporekit_game.hpp"
 
+namespace coop_core {
+extern bool g_host_away;
+}
+
 namespace player_rules {
 
 static const SkHost* H;
@@ -45,6 +49,7 @@ static unsigned g_flock_sent, g_flock_got;
 
 static bool is_host() { return C.sess && C.sess->role() == net::Role::Host && C.sess->connected(); }
 static bool is_guest() { return C.sess && C.sess->role() == net::Role::Client && C.sess->connected(); }
+static bool host_away() { return coop_core::g_host_away; }
 
 // ---------------------------------------------------------------- BUG-0554
 // The stun of a charge is not a hit: the ability hit 0xC20390 applies the damage through TakeDamage (which the
@@ -415,7 +420,7 @@ static int ability_index(void* c, uint32_t type)
 
 static int __cdecl h_AbilityTick(void* c, int a2, int a3, int a4, int a5, uint32_t* st)
 {
-    if (c && st && st[1] == 0 && is_guest() && c == game::avatar() && game::in_creature_stage()) {
+    if (c && st && st[1] == 0 && is_guest() && !host_away() && c == game::avatar() && game::in_creature_stage()) {
         uint8_t* ab = ability_ptr(c, (int)st[0]);
         if (ab && *(uint32_t*)(ab + 8) == 0x33 && drama::g_flock_relay) { // BUG-0736: the own Summon Flock
             net::Writer w;
@@ -474,6 +479,8 @@ static bool roar_one(void* o, uint32_t noun, void* u)
 
 static void roar_on_host(uint8_t from, float range, float secs)
 {
+    if (!game::in_creature_stage() || !game::avatar())
+        return;
     void* p = relay_puppet(from); // BUG-1501
     if (!p || !a_PostStim || !a_GoalStart || !a_StimClear || !a_GoalFind || !a_GoalEnd || !a_IsEpic ||
         !game::in_creature_stage() || game::is_dead(p))
@@ -1164,7 +1171,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         if (r.ok() && from == 0 && is_guest() && game::in_creature_stage())
             drama::from_host(k);
     } else if (kind == K_FLOCK) { // BUG-0736
-        if (from == 0 || !is_host() || !drama::g_flock_relay || !game::in_creature_stage())
+        if (from == 0 || !is_host() || !drama::g_flock_relay || !game::in_creature_stage() || !game::avatar())
             return;
         g_flock_got++;
         void* p = relay_puppet(from); // BUG-1501

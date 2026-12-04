@@ -26,6 +26,7 @@
 #include "parts.h"
 #include "player_life.h"
 #include "rivals.h"
+#include "savestrip.h"
 #include "settings.h"
 #include "social.h"
 #include "species_line_core.h"
@@ -113,7 +114,20 @@ struct PlayerNest {
     net::Vec3 nest_pos{};
     uint32_t species_key[3] = {0, 0, 0};
     uint32_t orig_species_inst = 0;
+    uint32_t orig_species_key[3] = {0, 0, 0};
+    void* orig_species_profile = nullptr;
     double last_spawn_at = -1e9;
+};
+
+struct SavedRivalHerd {
+    game::LiveRef herd;
+    void* prev_profile = nullptr;
+};
+
+struct SavedRivalMember {
+    game::LiveRef creature;
+    void* prev_profile = nullptr;
+    uint32_t prev_key[3] = {0, 0, 0};
 };
 
 struct GuestProgress {
@@ -151,6 +165,10 @@ static double g_next_prog_tx = 0.0;
 static double g_next_map_sync = 0.0;
 static double g_next_hostility_sync = 0.0;
 static uint32_t g_starter_checked_epoch = 0;
+static double g_world_epoch_entered_at = 0.0;
+static std::vector<SavedRivalHerd> g_save_herds;
+static std::vector<SavedRivalMember> g_save_members;
+static uint32_t g_save_strips = 0;
 static std::map<uint32_t, std::string> g_species_names;
 static bool g_race_end_handled = false;
 static bool g_auto_transition_sent = false;
@@ -232,6 +250,9 @@ static void reset_state()
     g_guest_last_table.clear();
     g_last_world_epoch = 0;
     g_starter_checked_epoch = 0;
+    g_world_epoch_entered_at = 0.0;
+    g_save_herds.clear();
+    g_save_members.clear();
     g_species_names.clear();
     g_next_assign_scan = g_next_assign_tx = g_next_rel_sync = g_next_prog_tx = g_next_map_sync = g_next_hostility_sync = 0.0;
     g_race_end_handled = false;
@@ -734,6 +755,19 @@ static void swap_herd_species(void* herd, void* sp, uint8_t pid)
 {
     if (!herd || !sp || !readable(herd, 0x220))
         return;
+    // Preserve the original wild herd species before overwriting +0xA4 (needed by host save hooks)
+    if (rivals::valid_player(pid) && !g_nests[pid].orig_species_profile) {
+        if (void* cur_sp = game::herd_species(herd); cur_sp && cur_sp != sp) {
+            g_nests[pid].orig_species_profile = cur_sp;
+            uint32_t osk[3] = {};
+            if (species_key_of_profile(cur_sp, osk) && osk[0] != 0) {
+                g_nests[pid].orig_species_inst = osk[0];
+                g_nests[pid].orig_species_key[0] = osk[0];
+                g_nests[pid].orig_species_key[1] = osk[1];
+                g_nests[pid].orig_species_key[2] = osk[2];
+            }
+        }
+    }
     // Set herd's species profile (raw non-owning pointer verified in CreateHerd 0xB2395C)
     field<void*>(herd, 0xA4) = sp;
     // Keep herd alive, non-extinct, enabled, with preserved family size >= 3 (R7)
@@ -757,10 +791,12 @@ static void swap_herd_species(void* herd, void* sp, uint8_t pid)
             continue;
         if (game::species_profile(m) == sp)
             continue;
-        if (a_CreatureSetSpecies)
-            thiscall<bool>(a_CreatureSetSpecies, m, sp, 0, true);
-        else if (a_CreatureSetSpeciesProfile)
+        if (a_CreatureSetSpecies) {
+            int age = readable((const uint8_t*)m + 0xB34, 4) ? *(const int*)((const uint8_t*)m + 0xB34) : 1;
+            thiscall<bool>(a_CreatureSetSpecies, m, sp, age, true);
+        } else if (a_CreatureSetSpeciesProfile) {
             thiscall<void>(a_CreatureSetSpeciesProfile, m, sp);
+        }
     }
     ensure_herd_populated(herd, sp, pid);
     uint32_t sk[3] = {};
@@ -905,6 +941,8 @@ static void host_assign_nests(bool force_reassign = false)
         struct CandWrap {
             NestCandidate nc;
             void* ptr;
+            void* orig_sp;
+            uint32_t orig_key[3];
         };
         struct ScanCtx {
             std::vector<CandWrap>* wraps;
@@ -960,7 +998,7 @@ static void host_assign_nests(bool force_reassign = false)
                     if (hp_n > 0)
                         nc.avg_max_hp = hp_sum / (float)hp_n;
                 }
-                ctx->wraps->push_back({nc, o});
+                ctx->wraps->push_back({nc, o, sp, {sk[0], sk[1], sk[2]}});
                 return true;
             },
             &sctx);
@@ -1020,6 +1058,10 @@ static void host_assign_nests(bool force_reassign = false)
                             g_nests[pid].herd = game::live_ref(w.ptr, game::kHerdNoun);
                             g_nests[pid].nest_pos = {w.nc.x, w.nc.y, w.nc.z};
                             g_nests[pid].orig_species_inst = w.nc.species_inst;
+                            g_nests[pid].orig_species_profile = w.orig_sp;
+                            g_nests[pid].orig_species_key[0] = w.orig_key[0];
+                            g_nests[pid].orig_species_key[1] = w.orig_key[1];
+                            g_nests[pid].orig_species_key[2] = w.orig_key[2];
                             g_nests[pid].species_key[0] = w.nc.species_inst;
                             taken.push_back(chosen_id);
                             changed = true;
@@ -1125,6 +1167,11 @@ static void guest_apply_perspective()
     if (void* sp = game::species_profile(av); sp && game::herd_species(target_herd) != sp)
         field<void*>(target_herd, 0xA4) = sp;
 
+    creations::Key want = creations::own_here(creations::kCreature);
+    bool av_swapped = (want.instance == 0) || (game::species_key(av).instance == want.instance);
+    double now = H ? H->time_seconds() : 0.0;
+    bool settled = av_swapped || (g_world_epoch_entered_at > 0.0 && now - g_world_epoch_entered_at >= 8.0);
+
     void* cur_herd = game::avatar_herd();
     if (cur_herd != target_herd || game::herd_of(av) != target_herd) {
         cdecl_call<bool>(a_JoinNestHerd, target_nest);
@@ -1147,15 +1194,44 @@ static void guest_apply_perspective()
                 game::teleport(av, dst, game::orientation(av));
             }
         }
-        g_nests[me].perspective_applied = true;
+        g_nests[me].perspective_applied = settled;
         g_persp_swaps++;
         if (H && M)
-            H->log(M, SK_INFO, "creature_rivals: guest perspective swapped to own nest herd %p at (%.1f %.1f %.1f)",
-                   target_herd, np.x, np.y, np.z);
+            H->log(M, SK_INFO, "creature_rivals: guest perspective swapped to own nest herd %p at (%.1f %.1f %.1f) (av_swapped=%d)",
+                   target_herd, np.x, np.y, np.z, (int)av_swapped);
         if (C.notice)
             C.notice(ru() ? "Ваше гнездо и стая готовы на новом месте!" : "Your rival nest and family are ready!");
-    } else {
+    } else if (settled) {
         g_nests[me].perspective_applied = true;
+    }
+}
+
+// Keep guest's own rival nest herd species profile (+0xA4) synchronized whenever the avatar's species changes
+// (after apply_own_avatar() settles, F9 choice change, or guest Creature Editor evolution).
+static void guest_sync_own_herd_species()
+{
+    if (!is_guest() || !active())
+        return;
+    uint8_t me = my_id();
+    if (!rivals::valid_player(me) || !g_nests[me].assigned)
+        return;
+    void* av = game::avatar();
+    if (!av)
+        return;
+    void* sp = game::species_profile(av);
+    if (!sp)
+        return;
+    void* target_herd = game::live(g_nests[me].herd);
+    if (!target_herd) {
+        target_herd = find_herd_near(g_nests[me].nest_pos, 10.0f);
+        if (target_herd)
+            g_nests[me].herd = game::live_ref(target_herd, game::kHerdNoun);
+    }
+    if (target_herd && readable(target_herd, 0x220) && game::herd_species(target_herd) != sp) {
+        field<void*>(target_herd, 0xA4) = sp;
+        if (H && M)
+            H->log(M, SK_INFO, "creature_rivals: synced guest nest herd %p species profile to avatar %08X",
+                   target_herd, game::species_instance(av));
     }
 }
 
@@ -1443,7 +1519,7 @@ static bool inspect_species_profile_stats(void* sp, uint32_t inst, species::Crea
     return true;
 }
 
-static void guest_guard_starter_species()
+static void guest_guard_starter_species(double now)
 {
     if (!g_starter_guard_fix || !is_guest() || !active())
         return;
@@ -1458,28 +1534,37 @@ static void guest_guard_starter_species()
         return;
     }
 
-    float host_hp = 10.0f;
-    if (C.puppet_of) {
-        if (void* hp = C.puppet_of(0)) {
-            float m = game::max_health(hp);
-            if (std::isfinite(m) && m >= 10.0f && m <= 200.0f)
-                host_hp = m;
-        }
+    // Wait for apply_own_avatar() (3 s settle) and host puppet HP to load; never run on frame 1
+    double elapsed = g_world_epoch_entered_at > 0.0 ? (now - g_world_epoch_entered_at) : 0.0;
+    if (elapsed < 4.0 || creations::avatar_swap_settling(now))
+        return;
+    creations::Key want = creations::own_here(creations::kCreature);
+    if (want.instance != 0 && game::species_key(av).instance != want.instance && elapsed < 10.0)
+        return;
+    void* host_pup = C.puppet_of ? C.puppet_of(0) : nullptr;
+    if (!host_pup && elapsed < 10.0)
+        return;
+
+    // Never overwrite a creature the player explicitly chose in F9 / coop.creations choose,
+    // nor a guest already playing the host/world species.
+    creations::Option cur_opt = creations::mine(creations::kCreature);
+    if (creations::explicitly_chosen(creations::kCreature) || cur_opt.from_host) {
+        g_starter_checked_epoch = epoch;
+        return;
     }
 
-    creations::Option cur_opt = creations::mine(creations::kCreature);
+    float host_hp = 10.0f;
+    if (host_pup) {
+        float m = game::max_health(host_pup);
+        if (std::isfinite(m) && m >= 10.0f && m <= 200.0f)
+            host_hp = m;
+    }
+
+    // Inspect ONLY the live avatar's already-loaded cSpeciesProfile* (never call species_by_key on EditorSaves)
     void* av_sp = game::species_profile(av);
     uint32_t av_inst = game::species_instance(av);
-
     species::CreatureStageStats cur_stats{};
-    bool have_stats = false;
-    if (cur_opt.key.instance != 0) {
-        if (void* sp = game::species_by_key({cur_opt.key.instance, cur_opt.key.type, cur_opt.key.group}))
-            have_stats = inspect_species_profile_stats(sp, cur_opt.key.instance, cur_stats);
-    }
-    if (!have_stats && av_sp) {
-        have_stats = inspect_species_profile_stats(av_sp, av_inst, cur_stats);
-    }
+    bool have_stats = av_sp && inspect_species_profile_stats(av_sp, av_inst, cur_stats);
     if (have_stats) {
         float live_max = game::max_health(av);
         if (std::isfinite(live_max) && live_max > cur_stats.total_hp && live_max <= 500.0f)
@@ -1487,42 +1572,119 @@ static void guest_guard_starter_species()
     }
 
     g_starter_checked_epoch = epoch;
-    if (!have_stats || !species::is_overpowered_or_outfitted_starter(cur_stats, host_hp))
+    bool core_flagged = have_stats && species::is_overpowered_or_outfitted_starter(cur_stats, host_hp);
+    if (!should_replace_rivals_starter(false, cur_stats.total_hp, cur_stats.bonus_hp, cur_stats.is_known_outfit,
+                                       cur_stats.has_outfitter_parts, core_flagged))
         return;
 
-    // Auto-selected creation exceeds starting Creature-stage tier (e.g. Civ-armored creature with 20-26 HP / Strike 5).
-    // Prefer a clean starting Creature-stage creation from My Creations if one is available, else use Host's starter.
-    std::vector<species::CreatureStageStats> cands;
-    std::map<uint32_t, creations::Key> key_by_inst;
-    for (const auto& o : creations::options(creations::kCreature)) {
-        if (o.key.instance == 0 || o.key.instance == cur_stats.instance)
-            continue;
-        if (!creations::key_known(o.key))
-            continue;
-        void* sp = game::species_by_key({o.key.instance, o.key.type, o.key.group});
-        if (!sp)
-            continue;
-        species::CreatureStageStats cs{};
-        if (inspect_species_profile_stats(sp, o.key.instance, cs)) {
-            cands.push_back(cs);
-            key_by_inst[o.key.instance] = o.key;
-        }
-    }
-    uint32_t clean_inst = species::select_clean_creature_starter(cands, host_hp);
-    if (clean_inst != 0 && key_by_inst.count(clean_inst)) {
-        creations::choose(creations::kCreature, key_by_inst[clean_inst]);
-    } else {
-        creations::choose(creations::kCreature, creations::Key{});
-    }
+    // Auto-inherited creation exceeds starting Creature-stage tier (e.g. Civ-armored 20-26 HP outfit).
+    // Fall back to the world's starting species without calling species_by_key() on EditorSaves.package.
+    creations::choose(creations::kCreature, creations::Key{});
     g_starter_guards++;
     if (H && M)
         H->log(M, SK_INFO,
-               "creature_rivals: filtered high-tier starter creature %08X (hp=%.1f bonus=%.1f combat=%.1f, host_hp=%.1f) -> %08X (BUG-1583)",
-               cur_stats.instance, cur_stats.total_hp, cur_stats.bonus_hp, cur_stats.max_combat_level, host_hp,
-               clean_inst);
+               "creature_rivals: filtered unchosen high-tier starter creature %08X (hp=%.1f bonus=%.1f combat=%.1f, host_hp=%.1f) -> world starter (BUG-1583)",
+               cur_stats.instance, cur_stats.total_hp, cur_stats.bonus_hp, cur_stats.max_combat_level, host_hp);
     if (C.notice)
         C.notice(ru() ? "Высокоуровневое существо заменено на стартовый вид этапа Существо."
                       : "High-tier outfitted creature replaced with a starting Creature-stage species.");
+}
+
+// ---------------- Host Save Hooks: Restore Original Wild Species During Save ----------------
+static void save_end();
+static void save_start()
+{
+    if (!g_save_herds.empty() || !g_save_members.empty())
+        save_end();
+    if (!g_creature_rivals_fix || !is_host())
+        return;
+
+    void* av = game::avatar_field();
+    auto strip_nest = [&](const PlayerNest& nest) {
+        if (!nest.assigned || !nest.species_swapped || nest.orig_species_inst == 0)
+            return;
+        void* herd = game::live(nest.herd);
+        if (!herd && finite3(nest.nest_pos.x, nest.nest_pos.y, nest.nest_pos.z))
+            herd = find_herd_near(nest.nest_pos, 10.0f);
+        if (!herd || !readable(herd, 0x220))
+            return;
+        uint32_t okey[3] = {
+            nest.orig_species_key[0] ? nest.orig_species_key[0] : nest.orig_species_inst,
+            nest.orig_species_key[1] ? nest.orig_species_key[1] : 0x2B978C46u,
+            nest.orig_species_key[2] ? nest.orig_species_key[2] : 0x40626200u,
+        };
+        void* orig_sp = nest.orig_species_profile;
+        if (!orig_sp)
+            orig_sp = game::species_by_key({okey[0], okey[1], okey[2]});
+        if (orig_sp) {
+            void* cur_hsp = game::herd_species(herd);
+            if (cur_hsp != orig_sp) {
+                g_save_herds.push_back({game::live_ref(herd, game::kHerdNoun), cur_hsp});
+                field<void*>(herd, 0xA4) = orig_sp;
+            }
+        }
+        void** mb = field<void**>(herd, 0x40);
+        void** me = field<void**>(herd, 0x44);
+        int cnt = (mb && me > mb && (me - mb) <= 64 && readable(mb, (size_t)(me - mb) * sizeof(void*)))
+                      ? (int)(me - mb)
+                      : 0;
+        for (int i = 0; i < cnt; i++) {
+            void* m = mb[i];
+            if (!m || m == av || game::is_puppet(m) || !game::listed(m, 0x18EB45Eu) ||
+                !readable(m, game::kSpeciesKeyOff + 12))
+                continue;
+            void* cur_msp = field<void*>(m, game::kSpeciesOff);
+            uint32_t* mk = &field<uint32_t>(m, game::kSpeciesKeyOff);
+            if (mk[0] == okey[0] && mk[1] == okey[1] && mk[2] == okey[2] && (!orig_sp || cur_msp == orig_sp))
+                continue;
+            SavedRivalMember sm{};
+            sm.creature = game::live_ref(m, 0x18EB45Eu);
+            sm.prev_profile = cur_msp;
+            sm.prev_key[0] = mk[0];
+            sm.prev_key[1] = mk[1];
+            sm.prev_key[2] = mk[2];
+            g_save_members.push_back(sm);
+            mk[0] = okey[0];
+            mk[1] = okey[1];
+            mk[2] = okey[2];
+            if (orig_sp)
+                field<void*>(m, game::kSpeciesOff) = orig_sp;
+        }
+    };
+
+    for (uint8_t p = 1; p < rivals::kMaxPlayers; p++)
+        strip_nest(g_nests[p]);
+    for (const auto& [pkey, sp] : g_saved_players) {
+        (void)pkey;
+        strip_nest(sp.nest);
+    }
+    if (!g_save_herds.empty() || !g_save_members.empty()) {
+        g_save_strips++;
+        if (H && M)
+            H->log(M, SK_INFO,
+                   "creature_rivals: temporarily restored %u rival herd(s) and %u member(s) to orig wild species for save",
+                   (unsigned)g_save_herds.size(), (unsigned)g_save_members.size());
+    }
+}
+
+static void save_end()
+{
+    for (const auto& sh : g_save_herds) {
+        if (void* herd = game::live(sh.herd); herd && readable(herd, 0x220) && sh.prev_profile)
+            field<void*>(herd, 0xA4) = sh.prev_profile;
+    }
+    for (const auto& sm : g_save_members) {
+        if (void* m = game::live(sm.creature); m && readable(m, game::kSpeciesKeyOff + 12)) {
+            uint32_t* mk = &field<uint32_t>(m, game::kSpeciesKeyOff);
+            mk[0] = sm.prev_key[0];
+            mk[1] = sm.prev_key[1];
+            mk[2] = sm.prev_key[2];
+            if (sm.prev_profile)
+                field<void*>(m, game::kSpeciesOff) = sm.prev_profile;
+        }
+    }
+    g_save_herds.clear();
+    g_save_members.clear();
 }
 
 // ---------------- Bug #3 (BUG-1583): Symmetric PvP Hostility, Herd Attitude & Cursor Hooks ----------------
@@ -2150,6 +2312,7 @@ void tick(double now)
     uint32_t epoch = game::world_epoch();
     if (epoch != g_last_world_epoch) {
         g_last_world_epoch = epoch;
+        g_world_epoch_entered_at = now;
         g_next_assign_scan = 0.0;
         for (int i = 0; i < rivals::kMaxPlayers; i++) {
             g_nests[i].herd = {};
@@ -2255,11 +2418,13 @@ void tick(double now)
         }
     } else if (is_guest()) {
         // Guard against auto-spawning as a Civ-armored / outfitted creature at brain level 0 (BUG-1583)
-        guest_guard_starter_species();
+        guest_guard_starter_species(now);
 
         // R1: Ensure guest perspective is applied once avatar & assignment exist
         if (!g_nests[my_id()].perspective_applied && g_nests[my_id()].assigned)
             guest_apply_perspective();
+        else if (g_nests[my_id()].assigned)
+            guest_sync_own_herd_species();
 
         // Discover wild species on guest planet for F9 Influence UI (1 Hz)
         if (now >= g_next_rel_sync) {
@@ -2295,7 +2460,7 @@ void tick(double now)
 // ---------------- Diagnostics & Console Command: coop.crivals ----------------
 std::string status_summary()
 {
-    char b[512];
+    char b[600];
     uint8_t me = my_id();
     void* av = game::avatar();
     void* ah = game::avatar_herd();
@@ -2304,7 +2469,7 @@ std::string status_summary()
     snprintf(b, sizeof b,
              "crivals: fix=%d active=%d role=%s me=%u dist=%s assign_tx=%u assign_rx=%u rel_tx=%u rel_rx=%u "
              "persp_swaps=%u herd_swaps=%u fam_spawns=%u starter_guards=%u cursor_ov=%u mate_nest_ov=%u inf_earned=%u inf_acts=%u inf_buys=%u pvp_allow=%u pvp_block=%u "
-             "home_ext_block=%u wins=%u draft_unlock=%u draft_pay=%u trans=%u\n"
+             "home_ext_block=%u wins=%u draft_unlock=%u draft_pay=%u trans=%u save_strips=%u\n"
              "own_nest: assigned=%d swapped=%d persp=%d target=(%.1f %.1f %.1f) avatar_herd=%p avatar_nest=(%.1f %.1f %.1f) "
              "brain=%d dna=%.0f\n",
              (int)g_creature_rivals_fix, (int)active(), is_host() ? "host" : (is_guest() ? "guest" : "none"),
@@ -2312,7 +2477,8 @@ std::string status_summary()
              g_rels_rx, g_persp_swaps, g_herd_swaps, g_family_spawns, g_starter_guards, g_cursor_overrides,
              g_nest_herd_overrides, g_inf_earned, g_inf_actions, g_inf_buys, g_pvp_allowed, g_pvp_blocked,
              g_home_extinct_blocked,
-             g_wins_detected, g_draft_unlocked, g_draft_payouts, g_transitions_triggered, (int)g_nests[me].assigned,
+             g_wins_detected, g_draft_unlocked, g_draft_payouts, g_transitions_triggered, g_save_strips,
+             (int)g_nests[me].assigned,
              (int)g_nests[me].species_swapped, (int)g_nests[me].perspective_applied, g_nests[me].nest_pos.x,
              g_nests[me].nest_pos.y, g_nests[me].nest_pos.z, ah, has_ah ? ah_pos.x : 0.f, has_ah ? ah_pos.y : 0.f,
              has_ah ? ah_pos.z : 0.f, av ? game::brain_level() : -1, av ? game::dna() : 0.f);
@@ -2537,6 +2703,7 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     hk.on_extra_ui_rows = on_extra_ui_rows;
     hk.on_npc_ui_list = on_npc_ui_list;
     rivals::register_stage_hooks(rivals::Stage::Creature, std::move(hk));
+    savestrip::add_save_hooks(save_start, save_end);
 
     H->command_add(M, "coop.crivals",
                    "coop.crivals [status | nests | rels [pid] | reassign | impress <pid> <hex> | kill <pid> <hex> | "

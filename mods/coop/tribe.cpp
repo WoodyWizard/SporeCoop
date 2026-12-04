@@ -3574,13 +3574,14 @@ static int fell_hut_by(void* hut, int owner) // owner >= 0: the attacker a membe
         return 0;
     if (game::cinematic_playing())
         return -1;
-    void* pt = player_tribe();
+    void* pt = (tribe_rivals::active() && owner >= 0) ? tribe_rivals::tribe_of_player((uint8_t)owner) : player_tribe();
     void* att = nullptr;
     if (pt)
         for (void* c : members(pt))
-            if (is_citizen(c) && !game::is_dead(c) && (!att || (owner >= 0 && owner_of(c) == owner))) {
+            if (is_citizen(c) && !game::is_dead(c) &&
+                (!att || tribe_rivals::active() || (owner >= 0 && owner_of(c) == owner))) {
                 att = c;
-                if (owner < 0 || owner_of(c) == owner)
+                if (owner < 0 || tribe_rivals::active() || owner_of(c) == owner)
                     break;
             }
     static const float zero[3] = {0, 0, 0}; // the hit direction must not be null
@@ -3619,13 +3620,14 @@ static std::unordered_map<void*, uint8_t> g_conq_seen;
 static void away_conquest_tick(double now)
 {
     static double next;
-    if (now < next || !is_guest() || tribe_rivals::active())
+    if (now < next || !is_guest())
         return;
     next = now + 0.5;
     void* pt = player_tribe();
+    bool riv = tribe_rivals::active();
     std::unordered_map<void*, uint8_t> seen;
     for (void* t : all_tribes()) {
-        if (t == pt || !skg::readable(t, 0x557))
+        if (t == pt || (riv && tribe_rivals::is_player_owned_tribe(t)) || !skg::readable(t, 0x557))
             continue;
         uint8_t f = F<uint8_t>(t, 0x556);
         auto it = g_conq_seen.find(t);
@@ -3668,6 +3670,10 @@ static void* village_near(const net::Vec3& p)
 static int conquer_now(uint8_t from, const net::Vec3& p, bool last)
 {
     void* best = village_near(p);
+    if (tribe_rivals::active() && best && tribe_rivals::is_player_owned_tribe(best)) {
+        g_conquests_refused++;
+        return 0; // never conquer a player-owned rival tribe via away conquest
+    }
     void* hut = best && skg::readable(best, 0x36C) ? F<void*>(best, 0x368) : nullptr;
     int r = best && !F<uint8_t>(best, 0x556) ? fell_hut_by(hut, from) : 0;
     if (r < 0 && !last)
@@ -3703,28 +3709,27 @@ static std::vector<AwayConquest> g_away_pending;
 static uint32_t g_away_goals, g_away_retries;
 void conquer_on_host(uint8_t from, const net::Vec3& p)
 {
-    if (tribe_rivals::active())
-        return; // RTS-08: away conquest belongs to Together mode only
+    bool riv = tribe_rivals::active();
+    void* best = village_near(p);
+    if (riv && (!best || tribe_rivals::is_player_owned_tribe(best))) {
+        g_conquests_refused++;
+        return; // in Tribe Rivals only NPC villages may be conquered on host return
+    }
     if (!g_away_goal_fix) {
         conquer_now(from, p, true);
         return;
     }
-    void* best = village_near(p);
-    if (best && !F<uint8_t>(best, 0x556) && wsync::goal_target(best)) {
+    if (!riv && best && !F<uint8_t>(best, 0x556) && wsync::goal_target(best)) {
         g_away_goals++;
         H->log(M, SK_INFO, "tribe: the village at (%.0f %.0f %.0f) player %u conquered while this game was away gets its goal mission first (BUG-1492)",
                p.x, p.y, p.z, (unsigned)from);
     }
     double now = H->time_seconds();
-    g_away_pending.push_back({from, p, now + 0.5, now + 30.0});
+    g_away_pending.push_back({from, p, now + (riv ? 0.1 : 0.5), now + 30.0});
 }
 // host, every tick in Tribe: the conquests whose mission had its time
 static void away_goal_tick(double now)
 {
-    if (tribe_rivals::active()) {
-        g_away_pending.clear();
-        return;
-    }
     for (size_t i = 0; i < g_away_pending.size();) {
         AwayConquest& a = g_away_pending[i];
         if (now < a.at) {
@@ -4968,6 +4973,8 @@ static void guest_matching_performers(int want_tool, std::vector<uint16_t>& out_
 
 static int SK_CDECL h_BarStatus(int idx)
 {
+    if (local_play())
+        return o_BarStatus(idx);
     if (g_guest_cons_fix && is_guest() && active()) {
         int cons_type = tribe_consequence_ability_type(idx);
         if (cons_type) {
@@ -5003,6 +5010,8 @@ static int SK_CDECL h_BarStatus(int idx)
 
 static bool on_tribe_bar_use(int idx)
 {
+    if (local_play())
+        return false; // while host is away/in editor, execute Consequence abilities and instruments locally
     if (g_guest_cons_fix && is_guest() && active()) {
         int cons_type = tribe_consequence_ability_type(idx);
         if (cons_type) {

@@ -19,7 +19,10 @@ namespace squadron_logic {
 constexpr uint8_t kHostId = 0;
 constexpr uint8_t kNoLeader = 0xFF;
 constexpr uint32_t kSpaceMode = 0x1654C05u; // modes::kSpace (static_assert in squadron.cpp)
-// a leader that is in no place (galaxy view: world 0, an editor, no state for a moment) keeps its place this long
+constexpr uint32_t kEditMode = 0x1654C06u;  // modes::kEdit (static_assert in squadron.cpp)
+constexpr uint32_t kEditorMode = 0x00DBDBA1u; // modes::kEditor (static_assert in squadron.cpp)
+inline bool is_editor_mode(uint32_t mode) { return mode == kEditorMode || mode == kEditMode; }
+// a leader that is in no place (galaxy view: world 0, no state for a moment) keeps its place this long
 constexpr double kLeaderGrace = 6.0;
 constexpr size_t kMaxLeads = 16; // rows of one K_LEADS (4 players: at most 2 guest-led places)
 
@@ -110,7 +113,8 @@ inline std::vector<Lead> step_leads(const std::vector<Lead>& prev, const std::ve
                 l.leader = old->leader;
                 continue;
             }
-            if (ld && ld->capable && !ld->place().valid()) {
+            // Hand over immediately when the current leader enters a Space editor (no kLeaderGrace freeze).
+            if (ld && ld->capable && !ld->place().valid() && !is_editor_mode(ld->mode)) {
                 double since = old->away_since >= 0 ? old->away_since : now;
                 if (now - since < kLeaderGrace) {
                     l.leader = old->leader;

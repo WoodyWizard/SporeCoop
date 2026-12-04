@@ -192,6 +192,13 @@ static bool g_transition_ready = false;
 static uint8_t g_draft_winner = 255;
 static std::map<uint8_t, std::vector<uint32_t>> g_draft_applied_ids; // pid -> applied design_ids
 static creations::Key g_species_applied[kMaxPlayers]; // RTS-12: last applied Civ species key per player
+static constexpr uint8_t kSkHostSpecies = 21;         // host -> guests: Host's Civ Outfitter species key (mSpeciesKey +0x268)
+static constexpr uintptr_t kCivSpeciesKey = 0x268;
+static creations::Key g_host_species_sent;            // host: last broadcast Host Civ species key
+static double g_last_host_sp_tx = -100.0;
+static creations::Key g_host_species_want;            // guest: Host's raw Civ species key received via kSkHostSpecies
+static uint32_t g_host_sp_wait_key = 0;
+static double g_host_sp_wait_since = -1.0;
 static std::set<std::pair<uint8_t, uint32_t>> g_war_captured_from; // (winner, loser)
 static uint16_t g_last_city_counts[kMaxPlayers] = {};
 
@@ -526,16 +533,31 @@ static void ensure_civ_vehicle_designs(void* civ, uint8_t pid, int specialty)
             pick[2] = sk.group;
         }
         // 2. Fallback: copy a valid design of the same VehicleDesignId from host/other live civs on the planet
+        bool wait_host = false;
+        bool copied_remapped_host = false;
         if (!pick[0]) {
             if (void* orig = orig_player_civ(); orig && orig != civ) {
                 uint32_t* hk = thiscall<uint32_t*>(civ::a_DesignKey, orig, (int)did);
                 if (hk && hk[0] && hk[0] != 0xFFFFFFFFu) {
-                    pick[0] = hk[0];
-                    pick[1] = hk[1];
-                    pick[2] = hk[2];
+                    if (is_guest()) {
+                        creations::Key resolved =
+                            creations::host_design({hk[0], hk[1], hk[2]}, creations::kMkVehicle, &wait_host);
+                        if (!wait_host && resolved.instance) {
+                            pick[0] = resolved.instance;
+                            pick[1] = resolved.type;
+                            pick[2] = resolved.group;
+                            copied_remapped_host = (resolved.instance != hk[0]);
+                        }
+                    } else {
+                        pick[0] = hk[0];
+                        pick[1] = hk[1];
+                        pick[2] = hk[2];
+                    }
                 }
             }
         }
+        if (wait_host)
+            continue; // wait for host_design to resolve before populating Guest's rival civ with a raw colliding Host key
         if (!pick[0]) {
             for (void* other : all_civs()) {
                 if (!other || other == civ)
@@ -551,6 +573,13 @@ static void ensure_civ_vehicle_designs(void* civ, uint8_t pid, int specialty)
         }
         if (pick[0]) {
             thiscall<void>(a_CivSetDesign, civ, did, pick);
+            if (is_guest() && copied_remapped_host) {
+                AppliedDesign rec;
+                rec.applied[0] = pick[0];
+                rec.applied[1] = pick[1];
+                rec.applied[2] = pick[2];
+                g_applied_designs[{pid, did}] = rec;
+            }
             if (H && M)
                 H->log(M, SK_INFO,
                        "civ_rivals: populated missing vehicle design 0x%08X -> %08X for player %u (spec=%d loco=%d, BUG-1581)",
@@ -608,7 +637,25 @@ static void host_sync_guest_designs(double now)
 
 static void save_guest_designs_strip(bool start)
 {
-    if (!is_host() || g_applied_designs.empty() || !civ::nm() || !civ::a_DesignKey)
+    if (!civ::nm())
+        return;
+    // Strip temporary 0x7D...... Host Civ species key on Guest's orig_player_civ() during save.
+    if (is_guest() && g_host_species_want.instance && g_species_applied[0].instance &&
+        g_species_applied[0].instance != g_host_species_want.instance) {
+        if (void* hc = orig_player_civ(); hc && skg::readable(hc, kCivSpeciesKey + 12)) {
+            uint32_t* sk = &F<uint32_t>(hc, kCivSpeciesKey);
+            if (start && sk[0] == g_species_applied[0].instance) {
+                sk[0] = g_host_species_want.instance;
+                sk[1] = g_host_species_want.type;
+                sk[2] = g_host_species_want.group;
+            } else if (!start && sk[0] == g_host_species_want.instance) {
+                sk[0] = g_species_applied[0].instance;
+                sk[1] = g_species_applied[0].type;
+                sk[2] = g_species_applied[0].group;
+            }
+        }
+    }
+    if (g_applied_designs.empty() || !civ::a_DesignKey)
         return;
     for (const auto& [k, rec] : g_applied_designs) {
         uint8_t pid = k.first;
@@ -1106,6 +1153,11 @@ static void reset_state()
     g_draft_applied_ids.clear();
     for (int i = 0; i < kMaxPlayers; i++)
         g_species_applied[i] = creations::Key{};
+    g_host_species_sent = creations::Key{};
+    g_last_host_sp_tx = -100.0;
+    g_host_species_want = creations::Key{};
+    g_host_sp_wait_key = 0;
+    g_host_sp_wait_since = -1.0;
     g_war_captured_from.clear();
     g_applied_designs.clear();
     g_designs_dirty = true;
@@ -1444,6 +1496,71 @@ static void host_apply_guest_species(uint8_t pid, void* gc)
     if (H && M)
         H->log(M, SK_INFO, "civ_rivals: assigned player %u species %08X to nation pol=0x%08X", (unsigned)pid, sk.instance,
                (unsigned)civ::pol_of(gc));
+}
+
+// Sync Host's (pid == 0) Civ Outfitter species key (orig_player_civ() +0x268) to Guests in Civ Rivals.
+static void host_sync_host_species(double now, int only_peer = -1)
+{
+    if (!is_host() || !active() || g_in_save || !C.sess)
+        return;
+    void* hc = orig_player_civ();
+    if (!hc || !skg::readable(hc, kCivSpeciesKey + 12))
+        return;
+    const uint32_t* sk = &F<uint32_t>(hc, kCivSpeciesKey);
+    if (!sk[0])
+        return;
+    creations::Key cur{sk[0], sk[1], sk[2]};
+    for (const auto& pl : C.sess->players())
+        if (pl.id != 0)
+            creations::host_species_out(pl.id, cur);
+    bool changed = cur.instance != g_host_species_sent.instance || cur.type != g_host_species_sent.type ||
+                   cur.group != g_host_species_sent.group;
+    if (only_peer < 1 && !changed && now - g_last_host_sp_tx < 5.0)
+        return;
+    net::Writer w;
+    w.u32(cur.instance);
+    w.u32(cur.type);
+    w.u32(cur.group);
+    if (only_peer >= 1)
+        rivals::send_faction_to((uint8_t)only_peer, rivals::Stage::Civ, kSkHostSpecies, w);
+    else
+        rivals::broadcast_faction(rivals::Stage::Civ, kSkHostSpecies, w);
+    g_host_species_sent = cur;
+    g_last_host_sp_tx = now;
+}
+
+static void guest_sync_host_species(double now)
+{
+    if (!is_guest() || !active() || g_in_save || !a_CivSetSpeciesKey || !g_host_species_want.instance)
+        return;
+    void* hc = orig_player_civ();
+    if (!hc || hc == my_civ() || !skg::readable(hc, kCivSpeciesKey + 12))
+        return;
+    creations::Key hk = g_host_species_want;
+    creations::Key lk = creations::local_species(hk);
+    if (lk == hk) {
+        if (!creations::key_known(hk)) {
+            creations::want_species(hk);
+            return;
+        }
+        if (g_host_sp_wait_key != hk.instance) {
+            g_host_sp_wait_key = hk.instance;
+            g_host_sp_wait_since = now;
+        }
+        if (now - g_host_sp_wait_since < 8.0)
+            return; // wait for host_species_out 0x7D...... remap if host's own creation
+    }
+    const uint32_t* cur = &F<uint32_t>(hc, kCivSpeciesKey);
+    if (cur[0] == lk.instance && cur[1] == lk.type && cur[2] == lk.group) {
+        g_species_applied[0] = lk;
+        return;
+    }
+    skg::ResourceKey rk{lk.instance, lk.type, lk.group};
+    thiscall<void>(a_CivSetSpeciesKey, hc, &rk);
+    g_species_applied[0] = lk;
+    if (H && M)
+        H->log(M, SK_INFO, "civ_rivals: applied host Civ species %08X (here %08X) to host nation pol=0x%08X",
+               hk.instance, lk.instance, (unsigned)civ::pol_of(hc));
 }
 
 static void host_ensure_assignments(double now)
@@ -2511,6 +2628,15 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         guest_start_sw_cooldown((int)ack.sw_type);
         return;
     }
+    if (subkind == kSkHostSpecies) {
+        if (!is_guest() || from != 0)
+            return;
+        uint32_t inst = r.u32(), type = r.u32(), grp = r.u32();
+        if (!r.ok() || !inst)
+            return;
+        g_host_species_want = {inst, type, grp};
+        return;
+    }
     if (subkind == SK_DRAFT_APPLY) {
         if (!is_guest() || from != 0)
             return;
@@ -2825,6 +2951,7 @@ void tick(double now)
     if (is_host()) {
         host_ensure_assignments(now);
         host_sync_guest_designs(now);
+        host_sync_host_species(now);
         host_deliver_tribe_draft_payouts();
         host_sync_native_diplomacy(now);
         host_eval_stage_progress(now);
@@ -2835,6 +2962,7 @@ void tick(double now)
     } else if (is_guest()) {
         guest_flush_diplo_spend(now);
         apply_guest_perspective();
+        guest_sync_host_species(now);
     }
 }
 

@@ -190,24 +190,65 @@ static void host_tick(double now)
     }
 }
 
-// the guest plays the host's world (same stage, not elsewhere): only then does the host's pause hold it
+// the guest plays the host's world (same stage, not elsewhere; in Space also the same planet/star):
+// only then does the host's pause hold it
 static bool in_host_world()
 {
     if (!g_view.heard || g_view.last.mode != g_mode)
         return false;
-    return g_mode == modes::kSpace ? !guest_space_other() : !guest_elsewhere();
+    if (g_mode == modes::kSpace) {
+        if (guest_space_other())
+            return false;
+        // Do not freeze Space guests who are on another star or planet than the host.
+        auto it = g_remotes.find(0);
+        if (it != g_remotes.end() && !it->second.buf.empty()) {
+            const auto& ls = it->second.buf.latest();
+            if (ls.mode == modes::kSpace && !same_place(ls))
+                return false;
+        }
+        return true;
+    }
+    return !guest_elsewhere();
+}
+
+static bool any_guest_loading()
+{
+    for (const auto& [id, r] : g_remotes) {
+        if (id == 0 || r.echo || r.buf.empty())
+            continue;
+        if (r.buf.latest().mode == modes::kLoad)
+            return true;
+    }
+    return false;
 }
 
 static void guest_tick(double now)
 {
     if (!g_normal_timeout_ms)
         g_normal_timeout_ms = g_sess.timeout_ms;
+    bool is_host_role = g_sess.role() == net::Role::Host;
     bool guest = g_sess.role() == net::Role::Client && g_sess.connected();
-    // BUG-1419: a host in an editor or a load may stand long: wait longer for its packets (a guest only: the host's
-    // timeout for its guests stays the session's, BUG-1420)
-    g_sess.timeout_ms = guest && g_host_busy_fix && g_long_wait_fix
-                            ? busy_model::guest_timeout_ms(g_view.heard, g_view.last, g_normal_timeout_ms)
-                            : g_normal_timeout_ms;
+    // BUG-1419 / BUG-1420: grant the 120 s long-wait timeout symmetrically while an editor or load
+    // transition is in progress (host loading/editing, guest in kLoad, or an editor vote coming),
+    // while keeping the normal 30 s timeout for a guest already hung inside an editor after load.
+    if (g_host_busy_fix && g_long_wait_fix) {
+        if (guest) {
+            uint32_t t = busy_model::guest_timeout_ms(g_view.heard, g_view.last, g_normal_timeout_ms);
+            if ((g_mode == modes::kLoad || editor_coming(now)) && busy_model::kLongWaitMs > t)
+                t = busy_model::kLongWaitMs;
+            g_sess.timeout_ms = t;
+        } else if (is_host_role) {
+            bool loading = any_guest_loading() || editor_coming(now) ||
+                           g_host_now.state == busy_model::State::Editor ||
+                           g_mode == modes::kLoad;
+            g_sess.timeout_ms = loading && busy_model::kLongWaitMs > g_normal_timeout_ms ? busy_model::kLongWaitMs
+                                                                                        : g_normal_timeout_ms;
+        } else {
+            g_sess.timeout_ms = g_normal_timeout_ms;
+        }
+    } else {
+        g_sess.timeout_ms = g_normal_timeout_ms;
+    }
     if (!guest || !g_host_busy_fix) {
         if (g_hold != Hold::None)
             hold(false, -1, guest ? "core.host_busy off" : "the session ended");

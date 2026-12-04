@@ -34,6 +34,7 @@
 #include "lifecycle.h"
 #include "modes.h"
 #include "own_world.h"
+#include "rivals.h"
 #include "species_line.h"
 #include "sporekit_game.hpp"
 
@@ -107,16 +108,23 @@ struct Req {
     uint32_t tag = 0, editor = 0, did = 0, key = 0, was = 0;
 };
 static Req g_req;
+static creations::Key g_rivals_pending_outfit; // Civ Rivals guest outfitter result waiting for perspective swap
 
 static bool line_on()
 {
     const fix::Info* f = fix::find("species.line");
     return !f || *f->on;
 }
+static bool civ_rivals_return()
+{
+    return civ_rivals::active() ||
+           (civ_rivals::enabled() && rivals::stage_is_rivals(rivals::Stage::Civ) && g_last_stage_civ && S &&
+            S->connected());
+}
 static bool guest_own()
 {
-    return g_fix && S && S->connected() && S->role() == net::Role::Client && species::own_mode() && line_on() &&
-           !own_world::elsewhere();
+    return g_fix && S && S->connected() && S->role() == net::Role::Client &&
+           (species::own_mode() || civ_rivals_return()) && line_on() && !own_world::elsewhere();
 }
 bool active() { return guest_own() && game::mode_id() == modes::kCiv; }
 // BUG-1298: our own editor was open when the session ended (its return and result are still ours)
@@ -182,10 +190,10 @@ static void SK_THISCALL h_Apply(void* planner, uint32_t id, const uint32_t* key)
     }
     // BUG-1581: in Civ Rivals, the guest controls its own rival cCivilization (not the host's shared one).
     // Apply the design natively to the guest's own nation so vehicle buttons & previews stay populated, AND
-    // queue it to the species line so the host applies the same design to the guest's nation on the host.
-    if (civ_rivals::active()) {
+    // queue it to the species line (when own_mode is on) so the host applies the same design to the guest's nation.
+    if (civ_rivals_return()) {
         o_Apply(planner, id, key);
-        if (key[0])
+        if (key[0] && species::own_mode())
             queue(false, id, key);
         H->log(M, SK_INFO, "civedit: Civ Rivals guest applied own design %08X = %08X and queued for host sync (BUG-1581)",
                id, key[0]);
@@ -195,9 +203,11 @@ static void SK_THISCALL h_Apply(void* planner, uint32_t id, const uint32_t* key)
     if (!guest_own())
         g_offline_returns++; // BUG-1298
     const uint32_t* cur = designs::civ_design(id);
-    bool culture = cur && cur[0] == key[0] && cur[1] == key[1];
+    bool from_editor = g_own_open && g_own_saw_editor && g_req.tag == kTagDesign && (g_req.did == 0 || g_req.did == id);
+    bool host_remapped = cur && cur[0] && creations::local_preview_instance(cur[0], cur[2]) != cur[0];
+    bool culture = cur && cur[0] == key[0] && cur[1] == key[1] && !from_editor && !host_remapped;
     species::Key mine = species::own_design(id);
-    if (key[0] && !culture && mine.instance != key[0])
+    if (key[0] && !culture && (mine.instance != key[0] || from_editor))
         queue(false, id, key);
     H->log(M, SK_INFO, "civedit: the planner's design %08X = %08X stays ours: the civilization keeps %08X (BUG-1275)", id,
            key[0], cur ? cur[0] : 0);
@@ -251,7 +261,7 @@ static int SK_THISCALL h_PlannerMsg(void* planner, uint32_t msg, void* data)
         uint32_t old[3] = {was ? was->v[0] : 0u, was ? was->v[1] : 0u, was ? was->v[2] : 0u};
         if (civ_rivals::active()) {
             // BUG-1581: in Civ Rivals keep the guest's Sporepedia pick on its own rival nation and ship to host.
-            if (mine[1] == kBuildingType || mine[1] == kVehicleType)
+            if (species::own_mode() && (mine[1] == kBuildingType || mine[1] == kVehicleType))
                 queue(false, e.key, mine);
             H->log(M, SK_INFO, "civedit: Civ Rivals guest Sporepedia pick %08X for design %08X kept & queued (BUG-1581)",
                    mine[0], e.key);
@@ -281,8 +291,30 @@ static int SK_THISCALL h_CivMsg(void* listener, uint32_t msg, void* data)
         return o_CivMsg(listener, msg, data);
     uint8_t& cancelled = F<uint8_t>(data, 0x44);
     const uint32_t* k = &F<uint32_t>(data, 0x18);
-    if (!cancelled && k[0] && k[1] == kCreatureType)
+    if (!cancelled && k[0] && k[1] == kCreatureType && species::own_mode())
         queue(true, 0, k);
+    if (civ_rivals_return()) {
+        // In Civ Rivals, do not cancel Guest's Civ Outfitter result; update Guest's own rival cCivilization
+        // mSpeciesKey (+0x268) as well as queuing to Host (and reapply once perspective swap completes on re-entry).
+        if (!cancelled && k[0] && k[1] == kCreatureType) {
+            g_rivals_pending_outfit = {k[0], k[1], k[2]};
+            if (void* mc = civ_rivals::my_civ(); mc && R(mc, 0x274)) {
+                uintptr_t set_sp = H ? H->sym("SporeCoop::Civ_SetSpeciesKey") : 0;
+                if (set_sp) {
+                    skg::ResourceKey rk{k[0], k[1], k[2]};
+                    thiscall<void>(set_sp, mc, &rk);
+                } else {
+                    F<uint32_t>(mc, 0x268) = k[0];
+                    F<uint32_t>(mc, 0x26C) = k[1];
+                    F<uint32_t>(mc, 0x270) = k[2];
+                }
+                g_rivals_pending_outfit = {};
+            }
+        }
+        H->log(M, SK_INFO, "civedit: Civ Rivals guest Civ outfitter result %08X/%08X/%08X applied (not cancelled)",
+               k[0], k[1], k[2]);
+        return o_CivMsg(listener, msg, data);
+    }
     if (!guest_own())
         g_offline_returns++; // BUG-1298
     uint8_t was = cancelled;
@@ -318,6 +350,13 @@ static void SK_THISCALL h_Submit(void* mgr, void* req)
             if (mine.instance && !same(k, mine)) {
                 k[0] = mine.instance, k[1] = mine.type, k[2] = mine.group;
                 g_keys_started++;
+            } else if (!mine.instance && k[0]) {
+                // Remap raw Host culture key to its local registered copy when Guest edits a Host design with no own design yet.
+                uint32_t loc = creations::local_preview_instance(k[0], k[2]);
+                if (loc && loc != k[0]) {
+                    k[0] = loc;
+                    g_keys_started++;
+                }
             }
             q.key = k[0];
             g_req = q;
@@ -336,8 +375,25 @@ void tick(double now)
     uint32_t m = game::mode_id();
     if (m == modes::kCiv)
         g_last_stage_civ = true;
-    else if (m != modes::kEditor && m != modes::kEdit)
+    else if (m != modes::kEditor && m != modes::kEdit) {
         g_last_stage_civ = false;
+        g_rivals_pending_outfit = {};
+    }
+    if (g_rivals_pending_outfit.instance && m == modes::kCiv && civ_rivals::active()) {
+        if (void* mc = civ_rivals::my_civ(); mc && R(mc, 0x274)) {
+            uintptr_t set_sp = H ? H->sym("SporeCoop::Civ_SetSpeciesKey") : 0;
+            if (set_sp) {
+                skg::ResourceKey rk{g_rivals_pending_outfit.instance, g_rivals_pending_outfit.type,
+                                    g_rivals_pending_outfit.group};
+                thiscall<void>(set_sp, mc, &rk);
+            } else {
+                F<uint32_t>(mc, 0x268) = g_rivals_pending_outfit.instance;
+                F<uint32_t>(mc, 0x26C) = g_rivals_pending_outfit.type;
+                F<uint32_t>(mc, 0x270) = g_rivals_pending_outfit.group;
+            }
+            g_rivals_pending_outfit = {};
+        }
+    }
     if (g_own_open) { // BUG-1298: our own editor's return ends a few seconds back in Civ (the planner's re-open)
         if (m == modes::kEditor || m == modes::kEdit)
             g_own_saw_editor = true, g_own_back_at = -1;
@@ -409,6 +465,7 @@ void tick(double now)
 static void reset()
 {
     g_req = Req{};
+    g_rivals_pending_outfit = {};
     if (designs::g_own_offline_fix) { // BUG-1298: an open editor stays ours, results wait for the next session
         for (auto& t : g_unacked)
             g_takes.push_back({t.outfit, t.id, t.key, -1});

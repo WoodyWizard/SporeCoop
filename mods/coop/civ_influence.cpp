@@ -161,7 +161,7 @@ static bool g_host_relays = false; // a chunk came from this host (a host before
 static double g_rx_at = -100;
 bool guest_converts_blocked()
 {
-    if (!g_religious_fix || !is_guest() || !g_host_relays || H->time_seconds() - g_rx_at > 10.0)
+    if (!g_religious_fix || !is_guest() || local_play() || !g_host_relays || H->time_seconds() - g_rx_at > 10.0)
         return false;
     g_in.guest_converts_blocked++;
     return true;
