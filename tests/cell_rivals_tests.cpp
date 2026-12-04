@@ -70,6 +70,19 @@ static void test_policy_gates()
     CHECK(!pool_food_shared(true, false) && !pool_food_shared(false, true) && pool_food_shared(false, false), "pool food unshared in Rivals");
     CHECK(!level_clip_allowed(true, true) && level_clip_allowed(false, true), "level_together clip disabled in Cell Rivals");
     CHECK(!influence_allowed_in_cell(true) && !influence_allowed_in_cell(false), "no influence in Cell stage");
+
+    // B10.2: war-hint rate-limit cooldown
+    CHECK(pvp_war_hint_ready(10.0, 0.0), "first war hint fires immediately");
+    CHECK(!pvp_war_hint_ready(20.0, 10.0), "war hint suppressed during 20s cooldown");
+    CHECK(pvp_war_hint_ready(30.0, 10.0), "war hint ready again after 20s cooldown");
+
+    // B10.7: Cell Rivals stage-advance gate (blocks before anim 0x2E during catch-up, draft, or unfinished multi race)
+    CHECK(can_advance_stage(false, true, true, true, false), "Together mode ignores Cell Rivals advance gate");
+    CHECK(can_advance_stage(true, false, false, false, false), "solo Cell Rivals may advance");
+    CHECK(!can_advance_stage(true, true, true, false, false), "catch-up active blocks advance");
+    CHECK(!can_advance_stage(true, true, false, true, true), "active draft blocks advance");
+    CHECK(!can_advance_stage(true, true, false, false, false), "unfinished multi race blocks advance before catch-up");
+    CHECK(can_advance_stage(true, true, false, false, true), "finished race with no catch-up or draft allows advance");
 }
 
 static void test_war_pvp_routing()
@@ -376,40 +389,50 @@ static void test_poison_cloud_pvp_attribution()
 
 static void test_catchup_wscale_policy()
 {
-    printf("cell_rivals: catch-up wscale divergence & local pool hysteresis (BUG-1552)\n");
+    printf("cell_rivals: catch-up wscale divergence & local pool hysteresis (BUG-1552 / B10.3)\n");
     using namespace cell_rivals_logic;
-    // Extreme divergence: host level 10 (15000) vs guest level 1 (0.5) -> ratio 30,000x
+    // Extreme and 1-tier divergence: Spore scales ~3x per tier (0.5 -> 1.5 -> 5.0 -> 15.0)
     CHECK(scale_diverged(15000.0f, 0.5f), "30,000x scale ratio triggers divergence");
     CHECK(scale_diverged(0.5f, 15000.0f), "1/30,000x scale ratio triggers divergence");
+    CHECK(!scale_diverged(1.5f, 0.5f), "1 growth tier apart (3.0x) stays shared for War PvP");
+    CHECK(!scale_diverged(0.5f, 1.5f), "1 growth tier behind (0.33x) stays shared for War PvP");
+    CHECK(scale_diverged(5.0f, 0.5f), "2 growth tiers apart (10.0x) triggers divergence");
+    CHECK(scale_diverged(0.5f, 5.0f), "2 growth tiers behind (0.10x) triggers divergence");
     CHECK(!scale_diverged(1.0f, 1.0f), "1x ratio is not diverged");
-    CHECK(!scale_diverged(8.0f, 1.0f), "exact 8.0x boundary is not diverged");
-    CHECK(scale_diverged(8.1f, 1.0f), "above 8.0x is diverged");
-    CHECK(!scale_diverged(0.125f, 1.0f), "exact 0.125x boundary is not diverged");
-    CHECK(scale_diverged(0.12f, 1.0f), "below 0.125x is diverged");
+    CHECK(!scale_diverged(0.964f, 0.702f), "same-tier transition lag (1.37x) is not diverged");
+    CHECK(!scale_diverged(3.5f, 1.0f), "exact 3.5x boundary is not diverged");
+    CHECK(scale_diverged(3.6f, 1.0f), "above 3.5x is diverged");
+    CHECK(!scale_diverged(0.28f, 1.0f), "exact 0.28x boundary is not diverged");
+    CHECK(scale_diverged(0.27f, 1.0f), "below 0.28x is diverged");
     CHECK(!scale_diverged(0.0f, 1.0f) && !scale_diverged(1.0f, 0.0f), "zero scale does not trigger divergence");
     CHECK(!scale_diverged(std::numeric_limits<float>::quiet_NaN(), 1.0f), "NaN scale does not trigger divergence");
 
-    // Hysteresis: enter at >8x / <0.125x, stay local in (4x, 8x], return to host pool at <=4x & >=0.25x
+    // Hysteresis: enter at >3.5x / <0.28x, stay local in (2.0x, 3.5x], return to host pool at <=2.0x & >=0.50x
     CHECK(!should_use_local_pool(false, 15000.0f, 0.5f, false), "Together mode never switches to local pool");
-    CHECK(should_use_local_pool(true, 15000.0f, 0.5f, false), "Rivals enters local pool at 30,000x");
-    CHECK(should_use_local_pool(true, 6.0f, 1.0f, true), "stays local at 6x (hysteresis)");
-    CHECK(!should_use_local_pool(true, 6.0f, 1.0f, false), "does not enter local at 6x");
-    CHECK(!should_use_local_pool(true, 4.0f, 1.0f, true), "rejoins host pool once converged to 4x");
-    CHECK(should_use_local_pool(true, 0.2f, 1.0f, true), "stays local at 0.2x (hysteresis)");
-    CHECK(!should_use_local_pool(true, 0.25f, 1.0f, true), "rejoins host pool once converged to 0.25x");
+    CHECK(!should_use_local_pool(true, 1.5f, 0.5f, false), "1 tier apart (3x) stays shared so War PvP works");
+    CHECK(should_use_local_pool(true, 4.0f, 1.0f, false), "Rivals enters local pool past 3.5x divergence");
+    CHECK(should_use_local_pool(true, 2.5f, 1.0f, true), "stays local at 2.5x (hysteresis)");
+    CHECK(!should_use_local_pool(true, 2.5f, 1.0f, false), "does not enter local at 2.5x");
+    CHECK(!should_use_local_pool(true, 2.0f, 1.0f, true), "rejoins host pool once converged to 2.0x");
+    CHECK(should_use_local_pool(true, 0.40f, 1.0f, true), "stays local at 0.40x (hysteresis)");
+    CHECK(!should_use_local_pool(true, 0.50f, 1.0f, true), "rejoins host pool once converged to 0.50x");
 }
 
 static void test_wscale_solo_safety_and_fluid_viewbox()
 {
     printf("cell_rivals: wscale rival puppet collision guard & 0x00E4E384 fluid viewbox clamp (BUG-1568)\n");
     using namespace cell_rivals_logic;
-    // Normal same-level and 1-level-apart Cell Rivals War PvP remains allowed
+    // Normal same-level and 1-tier-apart (<= 3.5x) Cell Rivals War PvP remains allowed
     CHECK(!puppet_scale_collision_unsafe(true, true, false, true, 0.55f, 0.55f, 0.5f, 0.5f),
           "same-scale host puppet collision allowed");
+    CHECK(!puppet_scale_collision_unsafe(true, true, false, true, 0.82f, 1.64f, 1.0f, 0.5f),
+          "same-tier transition (2x) host puppet collision allowed");
     CHECK(!puppet_scale_collision_unsafe(true, true, false, true, 0.82f, 2.46f, 1.5f, 0.5f),
-          "1-level-apart (3x) host puppet collision allowed");
+          "1-tier-apart (3x) host puppet collision allowed for War PvP");
+    CHECK(puppet_scale_collision_unsafe(true, true, false, true, 0.82f, 3.2f, 2.0f, 0.5f),
+          "diverged (4x > 3.5x) host puppet collision blocked (B10.3)");
     CHECK(!puppet_scale_collision_unsafe(true, true, false, false, 0.82f, 0.273f, 0.5f, 1.5f),
-          "1-level-apart (0.33x) guest puppet collision allowed");
+          "1-level-apart (0.33x) non-host guest puppet within size ratio allowed");
 
     // Fix OFF or Together mode never blocks
     CHECK(!puppet_scale_collision_unsafe(false, true, true, true, 0.55f, 500.0f, 15000.0f, 0.5f),

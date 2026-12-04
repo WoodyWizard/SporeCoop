@@ -883,7 +883,12 @@ static void* space_spawn(const net::PlayerState& s, void* local)
     void* u = skg::cdecl_call<void*>(spawn, 6, &pol, &model);
     if (!u)
         return nullptr;
-    skg::field<uint8_t>(u, kUfoCombat + 0x80) = 1; // mbInvincible
+    // Do not set mbInvincible (+0x588 = 1) when puppet_id_fix is on: Spore's UFO effect update
+    // (0x00E9A340 -> cCombatant::IsInvincible 0x00BFC5C0) reads ufo+0x588 every frame on any UFO
+    // with mUFOType != 1 and starts/loops SG_ufo_shield (0xDC08F952, shield bubble + looping SFX).
+    // Keep mbInvincible = 1 only for the legacy fleet.puppet_id off-branch checked in space_puppet_ok().
+    if (!puppet_id_fix)
+        skg::field<uint8_t>(u, kUfoCombat + 0x80) = 1; // mbInvincible
     g_ufo_ident[u] = {skg::field<skg::ResourceKey>(u, 0x780), game::object_serial(u)}; // mDesiredModelKey (BUG-0111), mID (BUG-0218)
     skg::Vector3 p{s.pos.x, s.pos.y, s.pos.z};
     skg::Quaternion q{s.rot.x, s.rot.y, s.rot.z, s.rot.w};
@@ -977,7 +982,8 @@ float space_puppet_health(float puppet_max, float health, float max_health, bool
     // the partner's game decides its own ship's fate (disabled, rescued, destroyed), this game must not
     float f = health / max_health;
     f = f < 0.02f ? 0.02f : f > 1.f ? 1.f : f;
-    return puppet_max * f;
+    float res = puppet_max * f;
+    return (puppet_max > 1.f && res < 1.f) ? 1.f : res;
 }
 
 std::string space_puppet_hp(void* u)
@@ -1027,13 +1033,18 @@ bool space_puppet_ok(void* u)
 static bool space_alive(void* u)
 {
     if (space_puppet_ok(u)) {
-        if (puppet_id_fix && ufo_ident_fix && skg::field<uint8_t>(u, kUfoCombat + 0x80) != 1) {
-            // our own puppet lost its invincibility (the game? only the test command is known to do
-            // it): give it back, count it, log the first one
-            skg::field<uint8_t>(u, kUfoCombat + 0x80) = 1;
-            if (!g_puppet_flag_restored++)
-                g_host_for_modes->log(g_mod_for_modes, SK_WARN, "space: a puppet's invincible byte was cleared: restored (mode %08X)",
-                       game::mode_id());
+        if (puppet_id_fix && ufo_ident_fix) {
+            // Keep mbInvincible cleared on partner UFO puppets so Spore's UFO effect update (0x00E9A340)
+            // never starts/loops SG_ufo_shield (0xDC08F952) SFX; keep HP safely clamped > 1.0f instead.
+            if (skg::field<uint8_t>(u, kUfoCombat + 0x80) != 0)
+                skg::field<uint8_t>(u, kUfoCombat + 0x80) = 0;
+            float mh = skg::field<float>(u, kUfoCombat + 0x2C);
+            float& hp = skg::field<float>(u, kUfoCombat + 0x38);
+            float floor_hp = mh * 0.02f;
+            if (mh > 1.f && floor_hp < 1.f)
+                floor_hp = 1.f;
+            if (mh > 0.f && (!std::isfinite(hp) || hp < floor_hp))
+                hp = floor_hp;
         }
         return true;
     }

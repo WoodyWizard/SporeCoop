@@ -567,9 +567,24 @@ struct RefusedTiles {
     }
 };
 
-// BUG-1408: the solo start refills the refused tiles when the guest's pool holds none of the host's cells: no mirror
-// became a cell of its own game (released 0), or it plays another Cell world (the load dropped the host's)
-inline bool solo_refill_due(bool fix, uint32_t released, bool elsewhere) { return fix && (released == 0 || elsewhere); }
+// BUG-1408 / B10.5: the solo start refills the refused tiles when the guest's pool has too few released mirrors or
+// too few edible food cells (e.g. host entered Cell Editor with sparse mirrors near guest), or when playing another
+// Cell world.
+constexpr uint32_t kSoloRefillMinReleased = 8;
+constexpr uint32_t kSoloRefillMinFood = 4;
+inline bool solo_refill_due(bool fix, uint32_t released, bool elsewhere, uint32_t released_food = UINT32_MAX)
+{
+    return fix && (released < kSoloRefillMinReleased || released_food < kSoloRefillMinFood || elsewhere);
+}
+
+// B10.5: after exiting solo mode (host returns from Cell Editor), hold the stray purge briefly until the host sends
+// a healthy set of nearby mirrors or the grace window expires, so local food does not vanish on an empty first packet.
+constexpr double kPostSoloGraceSec = 2.0;
+constexpr uint32_t kPostSoloHealthyMirrors = 6;
+inline bool post_solo_purge_ready(double now, double grace_until, uint32_t near_mirrors)
+{
+    return grace_until <= 0.0 || now >= grace_until || near_mirrors >= kPostSoloHealthyMirrors;
+}
 
 // BUG-1408: how many refused tiles one tile pass populates: at most `per_pass`, none at or above the pool budget
 inline uint32_t solo_refill_take(uint32_t pending, uint32_t per_pass, uint32_t live, uint32_t cap)
@@ -674,6 +689,67 @@ inline PvpRoute route_pvp_hit(bool ff_on, bool sender_ko, uint8_t from, uint8_t 
     if (target == 0)
         return PvpRoute::HurtHost;
     return target_present ? PvpRoute::ForwardGuest : PvpRoute::Refuse;
+}
+
+// B10.6: smooth mirror quaternion slerp across frames (eliminates 10 Hz snap-rotations and sideways impales).
+// Snaps directly only on non-finite input, non-positive dt, or a near-180-degree flip (> 170 deg).
+constexpr float kMirrorRotRate = 12.0f;            // rad-blend exponential rate (~83 ms tau)
+constexpr float kMirrorRotSnapRad = 2.9670597f;    // 170 degrees in radians
+
+inline float wrap_angle_pi(float d)
+{
+    constexpr float kPi = 3.14159265358979323846f;
+    constexpr float kTwoPi = 6.28318530717958647692f;
+    if (!std::isfinite(d))
+        return 0.f;
+    while (d > kPi)
+        d -= kTwoPi;
+    while (d < -kPi)
+        d += kTwoPi;
+    return d;
+}
+
+inline Quat normalize_quat(Quat q)
+{
+    float n2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    if (!std::isfinite(n2) || n2 <= 1e-12f)
+        return {0.f, 0.f, 0.f, 1.f};
+    float inv = 1.f / std::sqrt(n2);
+    return {q.x * inv, q.y * inv, q.z * inv, q.w * inv};
+}
+
+inline Quat blend_mirror_rot(Quat cur, Quat target, float dt)
+{
+    target = normalize_quat(target);
+    float cn2 = cur.x * cur.x + cur.y * cur.y + cur.z * cur.z + cur.w * cur.w;
+    if (!std::isfinite(cn2) || cn2 <= 1e-12f || !std::isfinite(dt) || dt <= 0.f)
+        return target;
+    cur = normalize_quat(cur);
+    float dot = cur.x * target.x + cur.y * target.y + cur.z * target.z + cur.w * target.w;
+    if (dot < 0.f) {
+        target.x = -target.x;
+        target.y = -target.y;
+        target.z = -target.z;
+        target.w = -target.w;
+        dot = -dot;
+    }
+    dot = std::min(1.f, std::max(0.f, dot));
+    float theta = std::acos(dot);
+    if (!std::isfinite(theta) || 2.f * theta > kMirrorRotSnapRad)
+        return target;
+    float alpha = 1.f - std::exp(-kMirrorRotRate * std::min(dt, 0.1f));
+    if (alpha >= 0.999f)
+        return target;
+    if (dot > 0.9995f) {
+        Quat q{cur.x + (target.x - cur.x) * alpha, cur.y + (target.y - cur.y) * alpha,
+               cur.z + (target.z - cur.z) * alpha, cur.w + (target.w - cur.w) * alpha};
+        return normalize_quat(q);
+    }
+    float inv_sin = 1.f / std::sin(theta);
+    float w0 = std::sin((1.f - alpha) * theta) * inv_sin;
+    float w1 = std::sin(alpha * theta) * inv_sin;
+    return normalize_quat({w0 * cur.x + w1 * target.x, w0 * cur.y + w1 * target.y,
+                           w0 * cur.z + w1 * target.z, w0 * cur.w + w1 * target.w});
 }
 
 } // namespace cell_logic

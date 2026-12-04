@@ -13,6 +13,7 @@
 #include "civ_editors.h"
 #include "i18n.h"
 #include "rivals.h"
+#include "cell_rivals_logic.h"
 
 namespace coop_core {
 
@@ -1217,25 +1218,64 @@ static bool switch_hold(bool at_end, void* from)
 static unsigned g_own_end_held; // tests (coop.vote)
 static bool own_end_hold(bool at_end)
 {
-    if (g_switch_go || g_end_go || game::mode_id() != modes::kCell || !g_sess.connected())
+    if (game::mode_id() != modes::kCell || !g_sess.connected())
         return false;
     if (cellsync::rivals_active()) {
-        // BUG-1551: in Cell Rivals, hold History's check / Cell->Creature switch until catch-up timer and draft end.
-        if (rivals::is_catchup_active() || rivals::draft_state().active) {
-            if (at_end != (own_progress::end_click_fix() && o_CellStageEnd != nullptr))
-                return false;
+        // BUG-1551 / B10.7: in Cell Rivals, always intercept at h_CellStageEnd (BEFORE anim 0x2E hides HUD and
+        // locks avatar movement for ~20 s) AND defensively at h_CellToCreature until catch-up and winner draft end.
+        if (g_sess.role() == net::Role::Host && !rivals::race_state().stage_finished &&
+            rivals::race_state().winner == 255) {
+            int food = 0;
+            if (cellsync::food_total(food) && food >= cell_rivals_logic::kCellFullFood)
+                rivals::report_stage_complete(0);
+        }
+        const bool multi = g_sess.players().size() > 1;
+        const bool catchup = rivals::is_catchup_active();
+        const bool draft = rivals::draft_state().active;
+        const bool finished = rivals::race_state().stage_finished;
+        if (!cell_rivals_logic::can_advance_stage(true, multi, catchup, draft, finished)) {
+            g_switch_go = false;
+            g_end_go = false;
+            // Defensive recovery if CellStage_ToCreature was reached after CellStage_End already ran (e.g. missing
+            // symbol): restore Cell state 5 and clear avatar movement locks so the player is never frozen.
+            if (!at_end) {
+                if (uint8_t* g = modes::cell_game()) {
+                    if (skg::readable(g + 0x5158, 4) && *(int*)(g + 0x5158) == 3)
+                        *(int*)(g + 0x5158) = 5;
+                    if (skg::readable(g + 0x5169, 1))
+                        *(uint8_t*)(g + 0x5169) = 0;
+                    uint32_t av_idx = skg::readable(g + 0x411C, 4) ? *(uint32_t*)(g + 0x411C) : 0;
+                    if (uint8_t* av = av_idx ? modes::cell_at(av_idx) : nullptr) {
+                        *(uint8_t*)(av + 0x16C) = 0;
+                        *(uint8_t*)(av + 0x178) = 0;
+                        *(uint8_t*)(av + 0x17B) = 0;
+                        *(uint8_t*)(av + 0x17C) = 0;
+                        if (*(int*)(av + 0x18C) == 0x2E)
+                            *(int*)(av + 0x18C) = 0;
+                    }
+                }
+                if (uintptr_t a_ui = H ? H->sym("Simulator::Cell::cCellUI::_ptr") : 0) {
+                    uint8_t* ui = *(uint8_t**)a_ui;
+                    if (ui && skg::readable(ui + 0x936, 1))
+                        *(uint8_t*)(ui + 0x936) = 0;
+                }
+            }
             g_own_end_held++;
-            if (rivals::draft_state().active) {
-                LOG("the Creature stage waits until the Cell Rivals draft finishes (BUG-1551)");
-                feed("Cell Rivals: wait until the winner draft finishes before moving on to the Creature stage");
+            if (draft) {
+                LOG("the Creature stage waits until the Cell Rivals draft finishes (BUG-1551, at_end=%d)", (int)at_end);
+                feed(i18n::tr("Cell Rivals: wait until the winner draft finishes before moving on to the Creature stage",
+                              "Соперники (Клетка): дождитесь окончания драфта победителя перед переходом на этап Существо"));
             } else {
-                LOG("the Creature stage waits until the Cell Rivals catch-up timer ends (BUG-1551)");
-                feed("Cell Rivals: wait until the catch-up timer ends before moving on to the Creature stage");
+                LOG("the Creature stage waits until the Cell Rivals catch-up timer ends (BUG-1551, at_end=%d)", (int)at_end);
+                feed(i18n::tr("Cell Rivals: wait until the catch-up timer ends before moving on to the Creature stage",
+                              "Соперники (Клетка): дождитесь окончания таймера догоняния перед переходом на этап Существо"));
             }
             return true;
         }
         return false;
     }
+    if (g_switch_go || g_end_go)
+        return false;
     if (!own_progress::active())
         return false;
     if (at_end != (own_progress::end_click_fix() && o_CellStageEnd != nullptr))
@@ -1305,7 +1345,7 @@ void SK_CDECL h_CellToCreature()
             return;
         }
     }
-    if (!g_switch_go && own_end_hold(false)) // BUG-1469
+    if (own_end_hold(false)) // BUG-1469 / B10.7 (Cell Rivals checks before g_switch_go)
         return;
     if (g_switch_go || !switch_hold(false, __builtin_return_address(0))) {
         if (!g_switch_go && g_sess.connected() && g_sess.role() == net::Role::Client)

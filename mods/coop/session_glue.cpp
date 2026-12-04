@@ -142,7 +142,16 @@ static bool evolve_inplace_ok(uint8_t id, const Remote& r, uint32_t stage)
 static bool g_evolve_notice_fix = true;
 COOP_FIX("core.evolve_notice", "BUG-1258", g_evolve_notice_fix,
          "creature: the host's evolution is told as its own creature's, not as everybody's new body (each player evolves its own)");
-bool evolve_own_text(uint32_t to) { return g_evolve_notice_fix && to == modes::kCreature && !host_creature_mode(); }
+bool evolve_own_text(uint32_t to)
+{
+    if (!g_evolve_notice_fix)
+        return false;
+    if (to == modes::kCreature || to == modes::kCell)
+        return !host_creature_mode() || rivals::active_in_mode(to);
+    if (to == modes::kEdit || to == modes::kEditor)
+        return !host_creature_mode() || (g_last_stage && rivals::active_in_mode(g_last_stage));
+    return rivals::active_in_mode(to);
+}
 
 // BUG-0941: a host that loads another Space save from the galaxy menu sent no world to its connected guests: the
 // stage is the same and in Space the state's world is the place (star, planet), so nothing told the guests the save
@@ -241,9 +250,10 @@ void on_mode_change(uint32_t from, uint32_t to)
            : designs::outfit_texts(to, g_last_editor_req) ? g_name + " made a new outfit for the tribe: everybody's tribe wears it"
            // BUG-0588: the City Hall and vehicle editors of the end of Tribe are no evolution
            : to == modes::kTribe && (tribe::stage_end() || tribe_civ_editor(g_last_editor_req)) ? g_name + " made a design for the Civilization stage: it comes next"
-           // BUG-1258: in Creature each player evolves its own creature (own editors, offers): only creature.mode host
-           // gives everybody the host's new body
+           // BUG-1258: in Cell/Creature own-species mode (and any Rivals stage) each player evolves its own
+           // body: only creature.mode host (Together) gives everybody the host's new body
            : evolve_own_text(to) ? g_name + (g_last_editor_req == kEditorLandfall ? " made its creature: every player makes its own"
+                                             : to == modes::kCell                 ? " evolved its cell"
                                                                                   : " evolved its creature")
                               : g_name + " evolved the species: everybody gets the new body",
            -1);
@@ -569,7 +579,7 @@ void follow_phase(double now)
                     LOG("evolved in place: %s keeps its world (host species %08X -> %08X, age %d -> %d, migration %d -> %d, cinematic %d)",
                         r.name.c_str(), g_evo_key_before, host_now,
                         g_evo_age_before, age, g_evo_migration_before, mig, (int)g_evo_cine);
-                    if (species_changed || g_mode != modes::kCreature)
+                    if ((species_changed || g_mode != modes::kCreature) && !evolve_own_text(g_mode))
                         feed(r.name + " gets your new body in place (no reload)");
                     continue;
                 }
@@ -619,8 +629,11 @@ void follow_phase(double now)
         bool behind = ls.mode != g_mode && stage_mode(ls.mode);
         // a guest that played this phase and went to the main menu (pause menu "Exit to Main
         // Menu") while staying in the session waited for the host's world forever (the lobby said
-        // "Waiting for the host's world...", play_creature.py 2026-10-23): it gets the world again
-        bool left_to_menu = ls.mode == modes::kMenu && r.joined_phase && !loading;
+        // "Waiting for the host's world...", play_creature.py 2026-10-23): it gets the world again.
+        // In Space, exiting to the Galaxy Menu is an intentional leave of the galaxy: do not force
+        // a full-galaxy save and yank the guest back into Space 5 s later (host stage/save changes
+        // and fresh joins still use r.needs_world).
+        bool left_to_menu = ls.mode == modes::kMenu && r.joined_phase && !loading && g_mode != modes::kSpace;
         if (left_to_menu)
             behind = true;
         // the host went to the main menu and loaded another planet of the same stage: the guest

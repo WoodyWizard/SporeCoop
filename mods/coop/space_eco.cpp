@@ -103,6 +103,21 @@ static std::map<uint32_t, Done> g_done;
 static uint32_t g_spots_put, g_spot_herds;
 static uint32_t g_epoch;
 static uint32_t g_own, g_tx, g_rx, g_set, g_live_added, g_herds, g_pend, g_pend_applied, g_resent, g_bad;
+// B9b: planet-entry eco sync (Host -> Guest) and local DB fallback for unknown/barren plants
+static uint32_t g_host_synced_planet, g_guest_checked_planet;
+static std::map<uint8_t, uint32_t> g_partner_synced_planet;
+static std::vector<wire::Key3> g_known_plants;
+static uint32_t g_entry_tx, g_plant_fallbacks;
+
+// Base-game Spore_Content.package flora instances (type 0x438F6347 flr, group 0x40666200),
+// always validated at runtime via PlantCargo_Template before use.
+static constexpr uint32_t kBuiltinFlora[] = {
+    0xD1B4BB56u, 0x8C9D0727u, 0xD78EBF78u, 0x8875AEC7u, 0xAB5B03F9u, 0x213B3D94u,
+    0x995AE743u, 0x9E557DD8u, 0x202082C8u, 0x829AB8F3u, 0xF68A9A20u, 0x560AD6FDu,
+    0x380AA723u, 0x122B9E41u, 0x77BE0B54u, 0xFD947988u, 0xFD05797Bu, 0xF8C6768Au,
+};
+static constexpr uint32_t kFloraType = 0x438F6347u, kFloraGroup = 0x40666200u;
+static constexpr uint32_t kFloraClasses[3] = {0x3A8BE428u, 0x029C388Au, 0x6D60A1CCu};
 
 static std::string kstr(const wire::Key3& k)
 {
@@ -205,6 +220,92 @@ static bool same_spots(const std::vector<we::Species>& a, const std::vector<we::
 static bool has(const std::vector<we::Species>& v, const wire::Key3& k)
 {
     return std::any_of(v.begin(), v.end(), [&](const we::Species& s) { return s.key == k; });
+}
+
+// B9b: check whether a plant species key resolves to a valid template in this game's local DB.
+static bool plant_known(const wire::Key3& k, uint32_t* out_class = nullptr)
+{
+    if (!valid_key(k.v))
+        return false;
+    if (a_PlantMgr && a_PlantFind) {
+        void* mgr = cdecl_call<void*>(a_PlantMgr);
+        if (!mgr)
+            return false;
+        uint32_t kk[3] = {k.v[0], k.v[1], k.v[2]};
+        void* tpl = thiscall<void*>(a_PlantFind, mgr, kk);
+        if (!tpl)
+            return false;
+        if (out_class)
+            *out_class = a_PlantClass ? thiscall<uint32_t>(a_PlantClass, tpl) : 0u;
+        return true;
+    }
+    return true;
+}
+
+static void remember_known_plants(void* rec)
+{
+    if (!rec)
+        return;
+    for (const auto& s : list_of(rec, 0xBC)) {
+        if (g_known_plants.size() >= 32)
+            break;
+        if (!plant_known(s.key))
+            continue;
+        bool dup = std::any_of(g_known_plants.begin(), g_known_plants.end(),
+                               [&](const wire::Key3& x) { return x == s.key; });
+        if (!dup)
+            g_known_plants.push_back(s.key);
+    }
+}
+
+static wire::Key3 pick_fallback_plant(uint32_t want_class, const std::vector<we::Species>& avoid)
+{
+    auto try_key = [&](const wire::Key3& k, bool strict_class) -> bool {
+        if (has(avoid, k))
+            return false;
+        uint32_t cls = 0;
+        if (!plant_known(k, &cls))
+            return false;
+        return !strict_class || !want_class || cls == want_class;
+    };
+    for (int strict = 1; strict >= 0; strict--) {
+        for (const auto& k : g_known_plants)
+            if (try_key(k, strict != 0))
+                return k;
+        for (uint32_t inst : kBuiltinFlora) {
+            wire::Key3 k;
+            k.v[0] = inst;
+            k.v[1] = kFloraType;
+            k.v[2] = kFloraGroup;
+            if (try_key(k, strict != 0))
+                return k;
+        }
+    }
+    return {};
+}
+
+// Replace any plant key that does not exist in this game's local DB with a verified known plant
+// so a planet never renders with zero trees/flora due to missing host custom/DLC plant resources.
+static bool sanitize_plants(std::vector<we::Species>& plants, uint32_t planet)
+{
+    if (!a_PlantMgr || !a_PlantFind)
+        return false;
+    bool changed = false;
+    for (size_t i = 0; i < plants.size(); i++) {
+        if (plant_known(plants[i].key))
+            continue;
+        uint32_t want_cls = kFloraClasses[i % 3];
+        wire::Key3 sub = pick_fallback_plant(want_cls, plants);
+        if (!valid_key(sub.v))
+            continue;
+        if (H && M)
+            H->log(M, SK_INFO, "space_eco: planet %08X unknown plant %08X -> fallback %08X",
+                   planet, plants[i].key.v[0], sub.v[0]);
+        plants[i].key = sub;
+        changed = true;
+        g_plant_fallbacks++;
+    }
+    return changed;
 }
 
 // the record's list becomes `want` (keys, in order): emptied (keys need no destructor) and filled as the game's own
@@ -476,10 +577,12 @@ static void put_spots(uint32_t planet, void* p, void* rec, bool live)
 
 // ---- apply ----
 // true: applied (or nothing to do); false: not possible now (pending)
-static bool try_apply(const we::Eco& m)
+static bool try_apply(const we::Eco& m_in)
 {
     if (!spaceext::in_space())
         return false;
+    we::Eco m = m_in;
+    sanitize_plants(m.plants, m.planet);
     void* p = active_planet();
     void* rec = record_of(p);
     if (rec && my_place() == (m.planet | 0x40000000u) && F<uint32_t>(rec, 0x184) == m.planet) {
@@ -489,6 +592,18 @@ static bool try_apply(const we::Eco& m)
         if (!terrain || IsBadReadPtr(terrain, 0x2034) || !a_AddPlant || !a_AddAnimal)
             return false;
         auto have_p = list_of(rec, 0xBC), have_a = list_of(rec, 0xD0);
+        if (sanitize_plants(have_p, m.planet)) {
+            set_list(rec, 0xBC, have_p);
+            callguard::Hold applying(g_applying);
+            for (auto& s : have_p) {
+                float pos[3];
+                place_pos(s, pos);
+                uint32_t k[3];
+                memcpy(k, s.key.v, 12);
+                thiscall<int>(a_AddPlant, terrain, k, pos, 0);
+                g_live_added++;
+            }
+        }
         if (g_spots)
             note_spots(m);
         callguard::Hold applying(g_applying);
@@ -605,6 +720,133 @@ static void resend_tick()
     g_partner_star = now;
 }
 
+// B9b: planet-entry / world-load plant sync from Host to Guest, and Guest local fallback for
+// unresolvable plant keys or barren habitable colonized planets.
+static void entry_sync_tick(double now)
+{
+    if (!spaceext::in_space())
+        return;
+    uint32_t place = my_place();
+    void* p = active_planet();
+    void* rec = record_of(p);
+    if (rec)
+        remember_known_plants(rec);
+
+    if (spaceext::is_host()) {
+        // Sync active planet's existing ecosystem once on planet entry / world load.
+        if ((place & 0x40000000u) && rec && F<uint32_t>(rec, 0x184) == (place & 0x3FFFFFFFu)) {
+            uint32_t pid = place & 0x3FFFFFFFu;
+            if (pid != g_host_synced_planet) {
+                g_host_synced_planet = pid;
+                if (!g_kept.count(pid)) {
+                    we::Eco m;
+                    m.planet = pid;
+                    m.plants = list_of(rec, 0xBC);
+                    m.animals = list_of(rec, 0xD0);
+                    if (!m.plants.empty() || !m.animals.empty()) {
+                        send_eco(m);
+                        g_entry_tx++;
+                    }
+                }
+            }
+        } else if (!(place & 0x40000000u)) {
+            g_host_synced_planet = 0;
+        }
+        // Also send a planet's existing ecosystem when a partner lands on it (even if host is off-planet).
+        if (spaceext::ctx().partners) {
+            std::map<uint8_t, uint32_t> cur_p;
+            for (auto& pt : spaceext::ctx().partners()) {
+                uint32_t pid = (pt.place & 0x40000000u) ? (pt.place & 0x3FFFFFFFu) : 0;
+                cur_p[pt.id] = pid;
+                if (!pid)
+                    continue;
+                auto it = g_partner_synced_planet.find(pt.id);
+                if (it != g_partner_synced_planet.end() && it->second == pid)
+                    continue;
+                if (g_kept.count(pid))
+                    continue; // resend_tick handles kept player-placed lists
+                void* prec = record_checked(pid);
+                if (!prec)
+                    continue;
+                we::Eco m;
+                m.planet = pid;
+                m.plants = list_of(prec, 0xBC);
+                m.animals = list_of(prec, 0xD0);
+                if (!m.plants.empty() || !m.animals.empty()) {
+                    send_eco(m);
+                    g_entry_tx++;
+                }
+            }
+            g_partner_synced_planet = cur_p;
+        }
+        return;
+    }
+
+    // Guest: verify active planet's plant list resolves locally after landing.
+    if (!(place & 0x40000000u) || !rec || F<uint32_t>(rec, 0x184) != (place & 0x3FFFFFFFu)) {
+        g_guest_checked_planet = 0;
+        return;
+    }
+    uint32_t pid = place & 0x3FFFFFFFu;
+    if (g_guest_checked_planet == pid)
+        return;
+    void* terrain = p ? F<void*>(p, 0x154) : nullptr;
+    if (!terrain || IsBadReadPtr(terrain, 0x2034) || !a_AddPlant)
+        return;
+    auto plants = list_of(rec, 0xBC);
+    bool fixed = sanitize_plants(plants, pid);
+    if (fixed) {
+        set_list(rec, 0xBC, plants);
+        callguard::Hold applying(g_applying);
+        for (auto& s : plants) {
+            float pos[3];
+            place_pos(s, pos);
+            uint32_t k[3];
+            memcpy(k, s.key.v, 12);
+            thiscall<int>(a_AddPlant, terrain, k, pos, 0);
+            g_live_added++;
+        }
+        g_guest_checked_planet = pid;
+        return;
+    }
+    // Wait briefly (kOwedAfter) for host's entry sync before applying a local barren-colony fallback.
+    if (plants.empty()) {
+        int tscore = a_TScore ? cdecl_call<int>(a_TScore, F<float>(rec, 0xB0), F<float>(rec, 0xB4)) : 0;
+        int tech = F<int32_t>(rec, 0x194);
+        if (tech >= 5 && tscore >= 1) {
+            if (!g_owed_since || now - g_owed_since < kOwedAfter)
+                return;
+            std::vector<we::Species> fill;
+            for (int c = 0; c < 3; c++) {
+                wire::Key3 sub = pick_fallback_plant(kFloraClasses[c], fill);
+                if (!valid_key(sub.v))
+                    continue;
+                we::Species s;
+                s.key = sub;
+                fill.push_back(s);
+            }
+            if (!fill.empty()) {
+                callguard::Hold applying(g_applying);
+                for (auto& s : fill) {
+                    float pos[3];
+                    place_pos(s, pos);
+                    uint32_t k[3];
+                    memcpy(k, s.key.v, 12);
+                    thiscall<int>(a_AddPlant, terrain, k, pos, 0);
+                    g_live_added++;
+                    g_plant_fallbacks++;
+                }
+                if (H && M)
+                    H->log(M, SK_INFO, "space_eco: populated %zu fallback plants on barren colonized planet %08X (T%d)",
+                           fill.size(), pid, tscore);
+            }
+        }
+        g_guest_checked_planet = pid;
+        return;
+    }
+    g_guest_checked_planet = pid;
+}
+
 static void clear_all()
 {
     g_dirty_place = 0;
@@ -619,6 +861,10 @@ static void clear_all()
     g_owed_since = 0;
     g_spot_list.clear();
     g_done.clear();
+    g_host_synced_planet = 0;
+    g_guest_checked_planet = 0;
+    g_partner_synced_planet.clear();
+    g_known_plants.clear();
 }
 
 static void tick(double now)
@@ -641,24 +887,26 @@ static void tick(double now)
         } else
             ++it;
     resend_tick();
-    if (spaceext::in_space())
+    if (spaceext::in_space()) {
         owed_tick(now);
+        entry_sync_tick(now);
+    }
 }
 
 // a session's lists (mod state only): they belong to the session that sent them
 SESSION_STATE("space_eco", nullptr, clear_all, []() -> size_t {
     return g_kept.size() + g_pending.size() + g_partner_star.size() + g_owed.size() + g_spot_list.size() + g_done.size() +
-           (g_dirty_place ? 1 : 0);
+           g_partner_synced_planet.size() + (g_dirty_place ? 1 : 0);
 });
 
 static std::string status()
 {
-    char b[320];
+    char b[360];
     snprintf(b, sizeof b,
              "eco: fix=%d own=%u tx=%u rx=%u set=%u live_added=%u herds=%u pending=%zu pend=%u pend_applied=%u kept=%zu "
-             "resent=%u bad=%u spots=%d put=%u spot_herds=%u",
+             "resent=%u bad=%u spots=%d put=%u spot_herds=%u entry_tx=%u fallbacks=%u",
              (int)g_fix, g_own, g_tx, g_rx, g_set, g_live_added, g_herds, g_pending.size(), g_pend, g_pend_applied,
-             g_kept.size(), g_resent, g_bad, (int)g_spots, g_spots_put, g_spot_herds);
+             g_kept.size(), g_resent, g_bad, (int)g_spots, g_spots_put, g_spot_herds, g_entry_tx, g_plant_fallbacks);
     return b;
 }
 

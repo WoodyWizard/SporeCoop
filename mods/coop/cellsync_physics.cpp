@@ -346,6 +346,8 @@ static void nan_velocity(uint8_t* c)
                     ((float*)(parts + 0x4654 + 12 * (size_t)k))[j] = nan;
         }
 }
+extern net::Quat mirror_smooth_rot(uint32_t hidx, const net::Quat& fallback);
+
 // BUG-1006 (heal_mirror below): a guest's mirror whose soft body went NaN
 bool g_fix_mirror_nan_heal = true;
 COOP_FIX("cell.mirror_nan_heal", "BUG-1006", g_fix_mirror_nan_heal, "cell: a guest's mirror whose soft body went NaN is rebuilt at the host's pose, and the mirror turn skips a NaN angle");
@@ -373,10 +375,10 @@ void SK_CDECL h_Soft(uint8_t* c, void* res, float dt)
     if (mit == g_mirrors.end() || !parts || !F<uint32_t>(c, 0x248) || n < 2 || n > 64)
         return;
     float want[9];
-    modes::quat_to_mat(mit->second.rot, want);
+    modes::quat_to_mat(mirror_smooth_rot(hit->second, mit->second.rot), want);
     auto* m = (float*)(c + kRot);
     // row-vector convention (goal = rest * M + centre): the image of the x axis is row 0
-    float d = std::atan2(want[1], want[0]) - std::atan2(m[1], m[0]);
+    float d = cell_logic::wrap_angle_pi(std::atan2(want[1], want[0]) - std::atan2(m[1], m[0]));
     float cs = std::cos(d), sn = std::sin(d);
     if (g_fix_mirror_nan_heal && !(std::isfinite(cs) && std::isfinite(sn))) { // BUG-1006: a NaN matrix (guest_tick rebuilds it)
         g_n.mirror_nan_turns++;

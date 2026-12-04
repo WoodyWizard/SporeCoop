@@ -251,6 +251,8 @@ static std::map<std::pair<uint8_t, uint32_t>, AppliedDesign> g_applied_designs; 
 static AppliedSpecies g_guest_my_species;                                       // guest: my_civ mSpeciesKey (+0x268)
 static bool g_designs_dirty = true;
 static double g_last_design_sync = -100.0;
+// C4: deduplicate "<player> captured a city" feed toasts per (city, owner) for 15 s
+static std::map<std::pair<void*, uint8_t>, double> g_capture_toast_at;
 
 // ---- Diagnostics counters ----
 static struct {
@@ -1348,6 +1350,7 @@ static void reset_state()
     g_suppress_spend_until = -100.0;
     g_diplo_spend_hold_until = -100.0;
     g_isolated_sw_timers.clear();
+    g_capture_toast_at.clear();
 }
 
 static void on_lifecycle_event(const lifecycle::Ctx& c)
@@ -2520,8 +2523,14 @@ void on_city_captured(void* city, uint32_t new_pol)
                 ensure_civ_vehicle_designs(civ_of_player((uint8_t)new_pid), (uint8_t)new_pid,
                                            F<int>(city, civ::kCitySpecialty));
         }
-        if (C.feed && C.sess)
-            C.feed(C.sess->name_of((uint8_t)new_pid) + " captured a city");
+        double now = now_s();
+        auto tkey = std::make_pair(city, (uint8_t)new_pid);
+        auto tit = g_capture_toast_at.find(tkey);
+        if (tit == g_capture_toast_at.end() || now - tit->second >= 15.0) {
+            g_capture_toast_at[tkey] = now;
+            if (C.feed && C.sess)
+                C.feed(C.sess->name_of((uint8_t)new_pid) + " captured a city");
+        }
     } else {
         civ::g_city_owner.erase(city);
     }

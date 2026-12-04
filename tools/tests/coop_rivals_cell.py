@@ -338,7 +338,8 @@ def main():
         print(f'  guest parts after draft: {gp_after or cell_parts_str(guest)}', flush=True)
         ck(bool(gp_after), f'SK_DRAFT_APPLY natively unlocked copied Cell parts {pick_indices} on guest')
 
-        # Host claims pending payout via take_pending_draft_payout
+        # Host claims pending payout via take_pending_draft_payout (wait for fast draft timer to finish if still active)
+        wait_for(lambda: 'draft: active=0' in rivals_out(host), 10.0)
         pay_out = host.call('coop.pool rivals payout 0').get('out') or ''
         print(f'  winner payout claim: {pay_out.strip()}', flush=True)
         ck('payout=250' in pay_out and 'queued_dna=250' in pay_out,

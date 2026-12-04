@@ -3,6 +3,8 @@
 // no NPC diplomacy or influence, stage-end catch-up timer, and Cell part draft + escalating Creature DNA payout.
 #include "cellsync_internal.h"
 #include "cell_rivals_logic.h"
+#include "i18n.h"
+#include "notify.h"
 #include "rivals.h"
 #include "store.h"
 #include "wire/rivals_faction.h"
@@ -82,6 +84,7 @@ static int32_t g_queued_creature_dna = 0;
 static int32_t g_paid_creature_dna = 0;
 static cell_rivals_logic::DraftPayoutLedger g_payout_ledger;
 static double g_war_pvp_last_hit[rivals::kMaxPlayers] = {};
+static double g_last_war_hint_at = 0.0;
 
 static void rivals_reset_world(bool clear_payouts)
 {
@@ -106,6 +109,7 @@ static void rivals_reset_world(bool clear_payouts)
     g_unlock_queue = 0;
     g_unlock_scheduled = false;
     g_overscaled_puppets_mask = 0;
+    g_last_war_hint_at = 0.0;
     if (clear_payouts) {
         g_queued_creature_dna = 0;
         g_paid_creature_dna = 0;
@@ -436,6 +440,31 @@ static void apply_rivals_pvp_damage(uint8_t attacker, int dmg, int type)
     h_KillCell(a, avatar_idx(), F<void*>(a, kRes), false, type, 0.f);
 }
 
+// B10.2: show a clear rate-limited localized hint when a player tries to bite/attack a non-war rival in Cell Rivals.
+void rivals_hint_declare_war(int target_id)
+{
+    if (!rivals_active() || !in_cell() || !C.sess || !C.sess->connected() || !H)
+        return;
+    uint8_t me = C.sess->my_id();
+    if (target_id < 0 || target_id >= rivals::kMaxPlayers || target_id == (int)me)
+        return;
+    if (rivals::at_war(me, (uint8_t)target_id))
+        return;
+    double now = H->time_seconds();
+    if (!cell_rivals_logic::pvp_war_hint_ready(now, g_last_war_hint_at))
+        return;
+    g_last_war_hint_at = now;
+    if (rivals::allied(me, (uint8_t)target_id)) {
+        notify::show(i18n::tr("Cell Rivals: break alliance in F9 -> Rivals to attack this ally",
+                              "Соперники (Клетка): разорвите союз в F9 -> Соперники, чтобы атаковать союзника"),
+                     "info");
+    } else {
+        notify::show(i18n::tr("Cell Rivals: declare war in F9 -> Rivals to attack rivals",
+                              "Соперники (Клетка): объявите войну в F9 -> Соперники, чтобы атаковать соперников"),
+                     "info");
+    }
+}
+
 bool rivals_send_pvp_hit(int target_id, int dmg, int type, bool bypass_cooldown)
 {
     if (!rivals_active() || !in_cell() || !C.sess || !C.sess->connected())
@@ -446,6 +475,7 @@ bool rivals_send_pvp_hit(int target_id, int dmg, int type, bool bypass_cooldown)
     if (!rivals::at_war(me, (uint8_t)target_id)) {
         g_rv.pvp_blocked++;
         g_n.pvp_refused++;
+        rivals_hint_declare_war(target_id);
         return false;
     }
     double now = H->time_seconds();

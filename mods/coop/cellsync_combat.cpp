@@ -11,6 +11,10 @@ namespace cellsync {
 bool is_pvp_puppet_damageable(uint8_t* c);
 bool mirror_cloud_owner(uint32_t hidx, uint8_t* out_owner);
 void rivals_report_pvp_kill(uint8_t killer, const net::Vec3& pos, float scale, int victim_level);
+void rivals_hint_declare_war(int target_id);
+extern int g_local_loot_depth;
+bool is_recent_goldie(uint8_t* c, uint32_t idx);
+void note_guest_local_break(uint8_t* c);
 }
 
 // BUG-0899: Cell_IsDamageable (0xE52940, custom ESI = cell*, bool in AL) rejects puppets because they share the
@@ -538,10 +542,14 @@ bool SK_CDECL h_DamageCell(uint8_t* victim, uint8_t* attacker, const float* dir,
     if (victim && C.puppet_owner) {
         int vo = C.puppet_owner(victim);
         if (vo >= 0) {
-            if (attacker && attacker == avatar() && can_pvp_hurt(vo)) {
-                int dmg = a_GetDamage ? skg::cdecl_call<int>(a_GetDamage, attacker, victim) : 1;
-                send_pvp_hit(vo, dmg, type);
-                return false;
+            if (attacker && attacker == avatar()) {
+                if (can_pvp_hurt(vo)) {
+                    int dmg = a_GetDamage ? skg::cdecl_call<int>(a_GetDamage, attacker, victim) : 1;
+                    send_pvp_hit(vo, dmg, type);
+                    return false;
+                }
+                if (rivals_active())
+                    rivals_hint_declare_war(vo);
             }
             if (is_host() && vo > 0)
                 g_n.puppet_hits_dropped++;
@@ -687,9 +695,13 @@ static void chunk(Chunk_t orig, uint32_t eater, uint32_t victim, uint32_t a, uin
     if (C.puppet_owner) {
         int vo = C.puppet_owner(v);
         if (vo >= 0) {
-            if (e == avatar() && can_pvp_hurt(vo)) {
-                int dmg = a_GetDamage ? skg::cdecl_call<int>(a_GetDamage, e, v) : 1;
-                send_pvp_hit(vo, dmg, 6);
+            if (e == avatar()) {
+                if (can_pvp_hurt(vo)) {
+                    int dmg = a_GetDamage ? skg::cdecl_call<int>(a_GetDamage, e, v) : 1;
+                    send_pvp_hit(vo, dmg, 6);
+                } else if (rivals_active()) {
+                    rivals_hint_declare_war(vo);
+                }
             }
             return; // BUG-0899: never mutate a puppet locally
         }
@@ -760,7 +772,16 @@ bool SK_CDECL h_KillCell(uint8_t* c, uint32_t killer, void* res, bool by_player,
     if (g_in_guest_attack) // BUG-0714: a guest's attack replayed through the game is a player's kill
         by_player = true;
     bool npc = in_cell() && c && c != avatar() && !modes::cell_is_puppet(c) && !F<uint8_t>(c, kDying) && !F<uint8_t>(c, kDead);
-    bool r = o_KillCell(c, killer, res, by_player, type, dt);
+    bool allow_local = is_guest() && !g_solo && in_cell() && c && c != avatar() && !modes::cell_is_puppet(c) &&
+                       !g_host_of.count(F<uint32_t>(c, 0)) &&
+                       (is_recent_goldie(c, F<uint32_t>(c, 0)) || rivals_active());
+    bool r = false;
+    if (allow_local) {
+        callguard::Depth ld(g_local_loot_depth);
+        r = o_KillCell(c, killer, res, by_player, type, dt);
+    } else {
+        r = o_KillCell(c, killer, res, by_player, type, dt);
+    }
     if (npc && F<uint8_t>(c, kDying))
         g_n.npc_deaths++;
     return r;
@@ -797,9 +818,13 @@ void SK_CDECL h_Break(uint8_t* victim, uint8_t* attacker, float f)
     if (in_cell() && victim && C.puppet_owner) {
         int vo = C.puppet_owner(victim);
         if (vo >= 0) {
-            if (attacker && attacker == avatar() && can_pvp_hurt(vo)) {
-                int dmg = a_GetDamage ? skg::cdecl_call<int>(a_GetDamage, attacker, victim) : 2;
-                send_pvp_hit(vo, dmg, 4);
+            if (attacker && attacker == avatar()) {
+                if (can_pvp_hurt(vo)) {
+                    int dmg = a_GetDamage ? skg::cdecl_call<int>(a_GetDamage, attacker, victim) : 2;
+                    send_pvp_hit(vo, dmg, 4);
+                } else if (rivals_active()) {
+                    rivals_hint_declare_war(vo);
+                }
             }
             return;
         }
@@ -808,8 +833,12 @@ void SK_CDECL h_Break(uint8_t* victim, uint8_t* attacker, float f)
     }
     if (in_cell() && go_down(victim))
         return;
-    if (in_cell() && victim && victim != avatar() && !modes::cell_is_puppet(victim))
+    if (in_cell() && victim && victim != avatar() && !modes::cell_is_puppet(victim)) {
         g_n.npc_deaths++;
+        if (is_guest() && !g_solo && !g_host_of.count(F<uint32_t>(victim, 0)) &&
+            (is_recent_goldie(victim, F<uint32_t>(victim, 0)) || rivals_active()))
+            note_guest_local_break(victim);
+    }
     o_Break(victim, attacker, f);
 }
 
@@ -976,7 +1005,15 @@ void SK_CDECL h_Destroy(uint32_t idx, bool loot, float f, int x)
                 area_cull_note(am->second.area, dc);
         }
     }
-    o_Destroy(idx, loot, f, x);
+    bool allow_local_loot = is_guest() && !g_solo && in_cell() && loot && dc && dc != avatar() &&
+                            !modes::cell_is_puppet(dc) && !g_host_of.count(idx) &&
+                            (is_recent_goldie(dc, idx) || rivals_active());
+    if (allow_local_loot) {
+        callguard::Depth ld(g_local_loot_depth);
+        o_Destroy(idx, loot, f, x);
+    } else {
+        o_Destroy(idx, loot, f, x);
+    }
     if (dc && dparts && dn > 1) {
         g_n.dbg_destroys++;
         g_n.dbg_expect += (uint32_t)dn;
@@ -1093,8 +1130,12 @@ void SK_CDECL h_Swallow(uint8_t* eater, uint8_t* food, int type)
     if (in_cell() && food && C.puppet_owner) {
         int vo = C.puppet_owner(food);
         if (vo >= 0) {
-            if (eater && eater == avatar() && can_pvp_hurt(vo))
-                send_pvp_hit(vo, 2, 4);
+            if (eater && eater == avatar()) {
+                if (can_pvp_hurt(vo))
+                    send_pvp_hit(vo, 2, 4);
+                else if (rivals_active())
+                    rivals_hint_declare_war(vo);
+            }
             return; // BUG-0899: never swallow a puppet locally
         }
         if (food == avatar() && eater && C.puppet_owner(eater) >= 0)
@@ -1454,6 +1495,15 @@ void SK_CDECL h_Pair(uint8_t* a, uint8_t* b, float dt)
             F<uint8_t>(pup, kDying) = 0;
             own_probe("collision", pup);
             return;
+        }
+        // B10.2: when actively swimming into a neutral/allied rival in Cell Rivals, show a rate-limited war hint.
+        if (pup && av && !g_downed && rivals_active() && !mate_copy_cell(a) && !mate_copy_cell(b) &&
+            !F<uint8_t>(pup, kDead) && !F<uint8_t>(pup, kDying) && F<int>(pup, kHp) > 0 &&
+            !rivals_wscale_puppet_unsafe(pup) && C.puppet_owner) {
+            int vo = C.puppet_owner(pup);
+            float spd = std::hypot(F<float>(av, kVel), F<float>(av, kVel + 4));
+            if (vo >= 0 && std::isfinite(spd) && spd > 0.5f && !can_pvp_hurt(vo))
+                rivals_hint_declare_war(vo);
         }
         // a partner's cell is a picture of a cell simulated on its owner's machine: here nothing eats
         // it, swallows it or is eaten by it (the owner's own game does that, with our cells mirrored)

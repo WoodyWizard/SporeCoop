@@ -425,6 +425,8 @@ static int SK_THISCALL h_TakeDamage(void* combat, float dmg, uint32_t pol, int t
             g_damage_out++;
         }
     }
+    if (C.puppet_owner && C.puppet_owner(u) >= 0)
+        return 0; // partner UFO puppets do not take local damage (avoids mbInvincible=1 shield SFX loop)
     return o_TakeDamage(combat, dmg, pol, type, dir, attacker);
 }
 
@@ -610,10 +612,12 @@ static void ufo_save_start()
     g_strip_ufos.clear();
     if (!g_save_strip_fix || !in_space())
         return;
+    auto ufos = listed_ufos();
+    std::unordered_set<void*> live_set(ufos.begin(), ufos.end());
     for (auto it = g_released_ufos.begin(); it != g_released_ufos.end();)
-        it = game::object_alive(*it) ? std::next(it) : g_released_ufos.erase(it);
+        it = live_set.count(*it) ? std::next(it) : g_released_ufos.erase(it);
     void* me = player_ufo();
-    for (void* u : listed_ufos())
+    for (void* u : ufos)
         if (u != me && (g_mirror_of.count(u) || g_released_ufos.count(u) ||
                         (C.puppet_owner && C.puppet_owner(u) >= 0) || modes::space_retired(u)))
             g_strip_ufos.insert(u);

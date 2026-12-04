@@ -20,7 +20,7 @@ static void claims_tick()
         if (!k.empty())
             g_present[k] = p.id;
     }
-    if (!g_store_fix)
+    if (!g_store_fix || civ_rivals::active())
         return;
     pstore::Store* w = store::world();
     if (w && store::serial() != g_claims_serial) {
@@ -110,7 +110,7 @@ uint32_t g_solo_unclaimed, g_adopt_owned;
 // absent player's claim stays
 static void claims_refresh()
 {
-    if (!g_store_fix || !g_cities_matched)
+    if (!g_store_fix || !g_cities_matched || civ_rivals::active())
         return;
     void* pc = player_civ();
     if (!pc)
@@ -150,7 +150,7 @@ static void claims_refresh()
 static void claims_save(pstore::Store& s, int64_t now)
 {
     if (!g_store_fix || !g_claims_serial || g_claims_serial != store::serial() || &s != store::world() ||
-        game::mode_id() != modes::kCiv)
+        game::mode_id() != modes::kCiv || civ_rivals::active())
         return;
     void* pc = player_civ();
     if (!pc)
@@ -245,15 +245,22 @@ static void host_assign_cities(const std::vector<uint8_t>& players)
     if (!pc || players.empty())
         return;
     auto cities = vec_of((uint8_t*)pc + kCivCities);
-    // drop cities the player lost
+    double now = H->time_seconds();
+    // drop cities the player lost (C4: keep freshly captured cities for 12 s while the capture cinematic plays
+    // before Spore moves the city into pc + kCivCities, so h_Capture does not re-emit the capture toast)
+    constexpr double kCaptureGrace = 12.0;
     for (auto it = g_city_owner.begin(); it != g_city_owner.end();) {
-        if (std::find(cities.begin(), cities.end(), it->first) == cities.end())
-            it = g_city_owner.erase(it);
-        else
+        if (std::find(cities.begin(), cities.end(), it->first) == cities.end()) {
+            auto cap = g_capture_by.find(it->first);
+            if (cap != g_capture_by.end() && now - cap->second.at < kCaptureGrace)
+                ++it;
+            else
+                it = g_city_owner.erase(it);
+        } else {
             ++it;
+        }
     }
     if (g_fix_capture_keeps) { // BUG-0875: a capture whose owner change came after its cinematic gets its captor
-        double now = H->time_seconds();
         for (auto it = g_capture_by.begin(); it != g_capture_by.end();) {
             bool here = std::find(cities.begin(), cities.end(), it->first) != cities.end();
             if (here && !g_city_owner.count(it->first)) {
@@ -817,6 +824,18 @@ static void host_send_veh_kin(double now)
     }
 }
 
+// B7.3: newly bought vehicles (CMD_BUY -> hv_add) may not enter all_vehicles() until a tick or two later.
+// Track a 5 s birth grace window so g_hvr.sweep does not drop them before they appear in the world list and
+// let the nearest_player_city() fallback reassign a guest's brand-new vehicle to Host (owner 0 on kShared capital).
+struct HvBirth {
+    void* v = nullptr;
+    uint32_t serial = 0;
+    double born_at = 0.0;
+};
+static std::unordered_map<uint16_t, HvBirth> g_hv_born;
+LIFECYCLE_STATE("civ.hv_birth", lifecycle::kSession | lifecycle::kWorld, nullptr, [] { g_hv_born.clear(); },
+                []() -> size_t { return g_hv_born.size(); });
+
 void host_tick(double now)
 {
     if (!g_held_builds.empty() && !planner_city()) {
@@ -859,7 +878,7 @@ void host_tick(double now)
     bool roster_changed = players != g_split_for;
     claims_tick(); // E1 (BUG-1153)
     host_assign_cities(players);
-    if (g_fix_owners_kept && now - g_kept_at > 2.0) { // BUG-0950: the owners of this world, by position and name
+    if (g_fix_owners_kept && !civ_rivals::active() && now - g_kept_at > 2.0) { // BUG-0950: the owners of this world, by position and name
         g_kept_at = now;
         claims_refresh(); // E1 (BUG-1153)
         if (void* pc = player_civ()) {
@@ -894,22 +913,44 @@ void host_tick(double now)
     std::unordered_set<void*> alive(vehicles.begin(), vehicles.end());
     // C1 (BUG-1140): the table pass is the registry's sweep: an entry whose vehicle left the game's list, or whose
     // address holds a vehicle of another world or nation (BUG-0059) or another vehicle of the same nation
-    // (BUG-0951: another serial), is not seen and goes (no game call: the host's game owns its vehicles)
+    // (BUG-0951: another serial), is not seen and goes (no game call: the host's game owns its vehicles).
+    // B7.3: keep newly bought vehicles (CMD_BUY -> hv_add) for up to 5 s while they wait to appear in all_vehicles().
+    constexpr double kHvBirthGrace = 5.0;
     g_hvr.sweep(
         [&](uint16_t id) {
             auto* e = g_hvr.find(id);
             void* v = e ? e->ref.p : nullptr;
-            if (!v || !alive.count(v))
+            if (!v) {
+                g_hv_born.erase(id);
                 return false;
-            if (pol_of(v) != e->data.pol)
+            }
+            if (alive.count(v)) {
+                g_hv_born.erase(id);
+            } else {
+                auto bit = g_hv_born.find(id);
+                bool grace = bit != g_hv_born.end() && bit->second.v == v && bit->second.serial == e->ref.serial &&
+                             now - bit->second.born_at <= kHvBirthGrace && skg::readable(v, kVDead + 1) &&
+                             !F<uint8_t>(v, 0x21) && !F<uint8_t>(v, kVDead);
+                if (!grace) {
+                    if (bit != g_hv_born.end())
+                        g_hv_born.erase(bit);
+                    return false;
+                }
+            }
+            if (pol_of(v) != e->data.pol) {
+                g_hv_born.erase(id);
                 return false;
+            }
             if (g_veh_lifetime_fix && e->ref.serial && game::object_serial(v) != e->ref.serial) {
+                g_hv_born.erase(id);
                 g_n.veh_stale++; // BUG-0951: another vehicle of the same nation at the address: a new id and owner
                 return false;
             }
             return true;
         },
         [](auto&, bool) { return mirror::Unseen::Remove; }, [](auto&, bool) {});
+    for (auto it = g_hv_born.begin(); it != g_hv_born.end();)
+        it = (!g_hvr.has(it->first) || now - it->second.born_at > kHvBirthGrace) ? g_hv_born.erase(it) : std::next(it);
     if (roster_changed && g_store_fix) // E1 (BUG-1153): a claimed vehicle goes to its player, or the host holds it
         hv_each([&](const HvRef& x) {
             if (auto it = g_veh_claim.find(x.v); it != g_veh_claim.end())
@@ -1452,8 +1493,20 @@ void host_command(uint8_t from, net::Reader& r)
             return reject();
         g_pending_owner = from;
         void* v = host_buy(city, loco);
-        if (v && !hv_find(v))
-            hv_add(v, from); // BUG-0154 (this one could hand out 0)
+        if (v) {
+            HvRef ex = hv_find(v);
+            if (ex && g_veh_lifetime_fix && ex.serial && game::object_serial(v) != ex.serial) {
+                hv_drop(ex.id);
+                ex = {};
+            }
+            if (!ex) {
+                uint16_t hid = hv_add(v, from); // BUG-0154 (this one could hand out 0)
+                if (hid) {
+                    HvRef added = hv_by_id(hid);
+                    g_hv_born[hid] = {v, added ? added.serial : game::object_serial(v), H->time_seconds()};
+                }
+            }
+        }
         g_pending_owner = -1;
         if (v)
             own_designs_now(); // BUG-1274: the buyer's own design at once

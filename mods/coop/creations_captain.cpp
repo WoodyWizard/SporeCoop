@@ -428,6 +428,11 @@ static void note_host_space_captain(const Key& cap)
         return;
     if (!g_host_cap_last.instance) {
         g_host_cap_last = cap;
+        // If the initial Space captain key collides with a creation in this guest's EditorSaves.package,
+        // queue it immediately so apply_host_space_captain() remaps cEmpire +0xC4 to the 0x7D...... copy
+        // without waiting for a later Space Outfitter edit.
+        if (whose(cap) == 3)
+            g_host_cap_want = cap;
         return;
     }
     if (!(cap == g_host_cap_last))
@@ -445,6 +450,9 @@ static void apply_host_space_captain()
         g_host_cap_epoch = ep;
         g_host_cap_orig = {};
         g_host_cap_applied = {};
+        // Re-queue colliding initial Space captain after a world reload so cEmpire +0xC4 remaps again.
+        if (g_host_cap_last.instance && !g_host_cap_want.instance && whose(g_host_cap_last) == 3)
+            g_host_cap_want = g_host_cap_last;
     }
     if (!g_host_cap_want.instance)
         return;
@@ -462,16 +470,22 @@ static void apply_host_space_captain()
     bool remapped = !(local == g_host_cap_want);
     bool matches_prev = (cur == g_host_cap_last) ||
                         (g_host_cap_applied.instance && cur == g_host_cap_applied);
-    if (cur == local || !matches_prev) {
-        // Already updated, or guest is displaying its own captain (own_captain): do not overwrite.
+    if (!matches_prev) {
+        // Guest is displaying its own captain (own_captain): do not overwrite.
         g_host_cap_last = g_host_cap_want;
         g_host_cap_want = {};
         return;
     }
-    // Never apply a raw host key that collides with a creation in this guest's EditorSaves.package;
-    // wait until host_species_out -> apply_own_species registers the collision-free 0x7D...... copy.
+    // Never apply (or accept as already updated) a raw host key that collides with a creation in this
+    // guest's EditorSaves.package; wait until host_species_out -> apply_own_species registers the 0x7D...... copy.
     if (!remapped && whose(g_host_cap_want) == 3)
         return;
+    if (cur == local) {
+        // Already updated to the resolved (or collision-free) local key.
+        g_host_cap_last = g_host_cap_want;
+        g_host_cap_want = {};
+        return;
+    }
     if (!key_known(local))
         return; // wait until host_species_out registers the resolved captain key
     if (!g_host_cap_orig.instance)

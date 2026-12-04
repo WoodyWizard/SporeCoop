@@ -283,6 +283,8 @@ std::unordered_set<void*> g_city_captured; // host: cities a player captured
 // changes the owner at its end, docs/re/civ.md#civ-capture-keeps): the city is not the player civilization's yet
 // when h_Capture names the captor, so the drop loop of host_assign_cities forgot it and dealt the city out anew
 std::unordered_map<void*, PendingCapture> g_capture_by;
+// C4: deduplicate "<player> captured a city" feed toasts per (city, owner) for 15 s
+static std::map<std::pair<void*, uint8_t>, double> g_capture_toast_at;
 // BUG-0950: the owner tables live only in the host's memory and are cleared by every world change, so a host that
 // loaded its Civ world again (the same save after the menu, a load while connected) dealt every city out anew: a
 // city a guest captured, bought or was given became another player's. The host keeps the owners of the players'
@@ -296,6 +298,7 @@ std::map<std::string, std::vector<KeptCity>> g_kept_cities; // host: world key -
 std::string g_kept_key;                                     // host: the key of the world played now
 double g_kept_at = -1;
 bool g_kept_tried;   // host: the restore after this world change was tried
+static bool g_was_rivals_active = false; // B7.1: track Civ Rivals mode transitions to clear g_kept_cities
 static void* g_ui_city;                               // the city whose menu was opened last
 
 // ---------------- host ----------------
@@ -1692,14 +1695,20 @@ int SK_THISCALL h_Capture(void* city, uint32_t pol, int type, int a3, int a4, in
                 owner = credit;
             else
                 g_n.credit_by[3]++;
+            double now = H->time_seconds();
             g_city_owner[city] = owner;
             g_city_captured.insert(city); // BUG-0875 (used with civ.capture_keeps)
-            g_capture_by[city] = {owner, H->time_seconds()};
+            g_capture_by[city] = {owner, now};
             if (g_store_fix && !store::key_of(owner).empty())
                 g_city_claim[city] = store::key_of(owner); // E1 (BUG-1153): the captor's
             autosave::milestone("a city captured"); // E2 (BUG-0864)
-            if (C.feed)
-                C.feed(C.sess->name_of(owner) + " captured a city");
+            auto tkey = std::make_pair(city, owner);
+            auto tit = g_capture_toast_at.find(tkey);
+            if (tit == g_capture_toast_at.end() || now - tit->second >= 15.0) {
+                g_capture_toast_at[tkey] = now;
+                if (C.feed)
+                    C.feed(C.sess->name_of(owner) + " captured a city");
+            }
         }
     }
     return r;
@@ -2900,6 +2909,18 @@ void tick(double now)
     if (g_ok && C.sess && C.sess->connected())
         space_tick(now); // BUG-0766 / BUG-0884
     civ_rivals::tick_any_stage(now); // RTS-13: restore perspective on stage/mode exit before active() early return
+    bool riv_now = civ_rivals::active();
+    if (riv_now != g_was_rivals_active) {
+        // B7.1: clear Together's kept-city cache and claims whenever Civ Rivals turns on or off
+        g_was_rivals_active = riv_now;
+        g_kept_cities.clear();
+        g_kept_key.clear();
+        g_kept_tried = false;
+        g_city_claim.clear();
+        g_veh_claim.clear();
+        g_cities_matched = g_vehs_matched = false;
+        g_claims_serial = 0;
+    }
     if (!active())
         return;
     civ_rivals::tick(now); // WP-R5 (BUG-1549): nation takeover, perspective swap, NPC rels & stage end
@@ -3618,6 +3639,7 @@ static void clear_coop_tables(bool restore_speed)
     g_city_gifted.clear();
     g_city_captured.clear(); // BUG-0875
     g_capture_by.clear();
+    g_capture_toast_at.clear();
     g_bfix_seen.clear();
     g_ui_city = nullptr;
     g_held_builds.clear();
@@ -3656,6 +3678,10 @@ void on_session_end()
     g_city_owner.clear();
     g_host_cities.clear();
     g_split_for.clear();
+    g_kept_cities.clear(); // B7.1: never leak kept-city cache across sessions
+    g_kept_key.clear();
+    g_kept_tried = false;
+    g_was_rivals_active = false;
     g_city_short_since = -1;
 }
 LIFECYCLE_HOOK("civ.session", lifecycle::kSessionEnd, -44, [](const lifecycle::Ctx&) { on_session_end(); }, true); // C2 (BUG-1141): end_session
@@ -3731,47 +3757,116 @@ void for_each_owned(void (*fn)(void* obj, const net::Vec3& pos, uint8_t owner, b
 {
     if (!active())
         return;
+    struct CityEntry {
+        void* o;
+        net::Vec3 p;
+        uint8_t owner;
+    };
+    struct VehEntry {
+        void* o;
+        net::Vec3 p;
+        uint8_t owner;
+        bool selected;
+        bool on_screen;
+        float screen_dist2;
+    };
+    std::vector<CityEntry> cities;
+    std::vector<VehEntry> vehs;
     if (g_cmd_listed_fix) { // BUG-1053: only objects the game's list has now (one walk), the callbacks after it
-        struct E {
-            void* o;
-            net::Vec3 p;
-            uint8_t owner;
-            bool city;
-        };
-        std::vector<E> es;
-        {
-            game::LiveScope live;
-            for (auto& [c, o] : g_city_owner)
-                if (c && o != kShared && game::listed(c))
-                    es.push_back({c, city_pos(c), o, true});
-            if (is_host()) {
-                hv_each([&](const HvRef& x) {
-                    if (x.h->owner != 0xFE && hv_alive_quiet(x))
-                        es.push_back({x.v, veh_pos(x.v), x.h->owner, false});
-                });
-            } else
-                gv_each([&](const GvRef& x) {
-                    if (x.v && x.g->owner != 0xFE && gv_ok(x))
-                        es.push_back({x.v, veh_pos(x.v), x.g->owner, false});
-                });
+        game::LiveScope live;
+        for (auto& [c, o] : g_city_owner)
+            if (c && o != kShared && game::listed(c))
+                cities.push_back({c, city_pos(c), o});
+        if (is_host()) {
+            hv_each([&](const HvRef& x) {
+                if (x.h->owner != 0xFE && hv_alive_quiet(x)) {
+                    bool sel = skg::readable(x.v, kVSelected + 1) && F<uint8_t>(x.v, kVSelected) != 0;
+                    vehs.push_back({x.v, veh_pos(x.v), x.h->owner, sel, false, 1e30f});
+                }
+            });
+        } else {
+            gv_each([&](const GvRef& x) {
+                if (x.v && x.g->owner != 0xFE && gv_ok(x)) {
+                    bool sel = skg::readable(x.v, kVSelected + 1) && F<uint8_t>(x.v, kVSelected) != 0;
+                    vehs.push_back({x.v, veh_pos(x.v), x.g->owner, sel, false, 1e30f});
+                }
+            });
         }
-        for (auto& e : es)
-            fn(e.o, e.p, e.owner, e.city, user);
-        return;
-    }
-    for (auto& [c, o] : g_city_owner)
-        if (c && game::object_alive(c) && o != kShared)
-            fn(c, city_pos(c), o, true, user);
-    if (is_host()) {
-        hv_each([&](const HvRef& x) {
-            if (x.h->owner != 0xFE)
-                fn(x.v, veh_pos(x.v), x.h->owner, false, user);
-        });
     } else {
-        gv_each([&](const GvRef& x) {
-            if (x.v && x.g->owner != 0xFE)
-                fn(x.v, veh_pos(x.v), x.g->owner, false, user);
-        });
+        for (auto& [c, o] : g_city_owner)
+            if (c && game::object_alive(c) && o != kShared)
+                cities.push_back({c, city_pos(c), o});
+        if (is_host()) {
+            hv_each([&](const HvRef& x) {
+                if (x.h->owner != 0xFE) {
+                    bool sel = skg::readable(x.v, kVSelected + 1) && F<uint8_t>(x.v, kVSelected) != 0;
+                    vehs.push_back({x.v, veh_pos(x.v), x.h->owner, sel, false, 1e30f});
+                }
+            });
+        } else {
+            gv_each([&](const GvRef& x) {
+                if (x.v && x.g->owner != 0xFE) {
+                    bool sel = skg::readable(x.v, kVSelected + 1) && F<uint8_t>(x.v, kVSelected) != 0;
+                    vehs.push_back({x.v, veh_pos(x.v), x.g->owner, sel, false, 1e30f});
+                }
+            });
+        }
+    }
+
+    // Cities are always emitted (never clustered or capped).
+    for (const auto& c : cities)
+        fn(c.o, c.p, c.owner, true, user);
+
+    // B8: cluster nearby vehicles of the same owner and cap emitted vehicle tags per player so a
+    // 25-60+ plane/boat fleet does not flood the screen with stacked nameplates.
+    int sw = 0, sh = 0;
+    if (H && H->screen_size)
+        H->screen_size(&sw, &sh);
+    float cx = sw > 0 ? sw * 0.5f : 0.f;
+    float cy = sh > 0 ? sh * 0.5f : 0.f;
+    if (H && H->world_to_screen) {
+        for (auto& v : vehs) {
+            float len = std::sqrt(v.p.x * v.p.x + v.p.y * v.p.y + v.p.z * v.p.z);
+            float up = len > 1.f ? 6.f / len : 0.f;
+            float w[3] = {v.p.x + v.p.x * up, v.p.y + v.p.y * up, v.p.z + v.p.z * up}, sc[2] = {};
+            if (H->world_to_screen(w, sc) && std::isfinite(sc[0]) && std::isfinite(sc[1])) {
+                bool in_bounds = sw <= 0 || sh <= 0 ||
+                                 (sc[0] >= -60.f && sc[0] <= sw + 60.f && sc[1] >= -60.f && sc[1] <= sh + 60.f);
+                if (in_bounds) {
+                    v.on_screen = true;
+                    float dx = sc[0] - cx, dy = sc[1] - cy;
+                    v.screen_dist2 = dx * dx + dy * dy;
+                }
+            }
+        }
+    }
+    std::sort(vehs.begin(), vehs.end(), [](const VehEntry& a, const VehEntry& b) {
+        if (a.selected != b.selected)
+            return a.selected > b.selected;
+        if (a.on_screen != b.on_screen)
+            return a.on_screen > b.on_screen;
+        if (a.screen_dist2 != b.screen_dist2)
+            return a.screen_dist2 < b.screen_dist2;
+        return (uintptr_t)a.o < (uintptr_t)b.o;
+    });
+    constexpr float kVehClusterRadius = 22.0f;
+    constexpr size_t kMaxVehTagsPerOwner = 6;
+    std::unordered_map<uint8_t, std::vector<net::Vec3>> emitted;
+    for (const auto& v : vehs) {
+        auto& kept = emitted[v.owner];
+        if (kept.size() >= kMaxVehTagsPerOwner)
+            continue;
+        bool near_existing = false;
+        for (const net::Vec3& kp : kept) {
+            if (net::dist(v.p, kp) < kVehClusterRadius) {
+                near_existing = true;
+                break;
+            }
+        }
+        if (near_existing)
+            continue;
+        kept.push_back(v.p);
+        fn(v.o, v.p, v.owner, false, user);
     }
 }
 

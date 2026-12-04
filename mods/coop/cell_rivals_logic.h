@@ -180,13 +180,14 @@ inline bool allow_poison_cloud_pvp(bool cell_rivals_active, uint8_t victim_id, b
     return can_pvp_any_now;
 }
 
-// BUG-1552: during Cell Rivals catch-up when host and guest world scales diverge wildly (e.g. host at level 10
-// wscale=15000 vs guest at level 1 wscale=0.5, ratio 30,000x), stop mirroring over-scaled host cells and let the guest
-// play its own local pool so it can eat food and catch up. Hysteresis [0.25, 4.0] avoids thrashing at the boundary.
-constexpr float kScaleDivergeHigh = 8.0f;
-constexpr float kScaleDivergeLow = 0.125f;
-constexpr float kScaleConvergeHigh = 4.0f;
-constexpr float kScaleConvergeLow = 0.25f;
+// BUG-1552 / B10.3: during Cell Rivals when host and guest world scales diverge past 1 growth tier (>3.5x; Spore
+// scales worldScale ~3x per tier: 0.5 -> 1.5 -> 5.0 -> 15.0 ...), stop mirroring over-scaled host cells and let the
+// guest play its own size-tier local pool so small cells drop meat and giant host-tier predators do not hunt a tiny
+// guest, while 1-tier-apart players (~3x) can still PvP and share loot.
+constexpr float kScaleDivergeHigh = 3.5f;
+constexpr float kScaleDivergeLow = 0.28f;
+constexpr float kScaleConvergeHigh = 2.0f;
+constexpr float kScaleConvergeLow = 0.50f;
 
 inline bool scale_diverged(float host_scale, float own_scale)
 {
@@ -283,6 +284,30 @@ inline bool can_pvp_damage(bool cell_rivals_active, bool war_between_pair, bool 
     if (cell_rivals_active)
         return war_between_pair;
     return friendly_fire_on;
+}
+
+// B10.2: rate-limit the localized "declare war in F9 -> Rivals" hint when biting a neutral/allied rival.
+constexpr double kPvpWarHintCooldown = 20.0;
+
+inline bool pvp_war_hint_ready(double now, double last_hint_at, double cooldown = kPvpWarHintCooldown)
+{
+    if (!std::isfinite(now) || !std::isfinite(last_hint_at))
+        return false;
+    return last_hint_at <= 0.0 || (now - last_hint_at) >= cooldown;
+}
+
+// B10.7: in multiplayer Cell Rivals, advancing from Cell to Creature is blocked until the race/catch-up timer and
+// winner draft have both finished (intercepted at CellStage_End before anim 0x2E locks avatar movement).
+inline bool can_advance_stage(bool cell_rivals_active, bool multi_player, bool catchup_active, bool draft_active,
+                              bool stage_finished)
+{
+    if (!cell_rivals_active)
+        return true;
+    if (catchup_active || draft_active)
+        return false;
+    if (multi_player && !stage_finished)
+        return false;
+    return true;
 }
 
 inline bool ko_allowed(bool cell_rivals_active, bool setting_ko_on)

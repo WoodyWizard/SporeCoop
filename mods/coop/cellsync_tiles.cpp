@@ -317,12 +317,13 @@ static uint32_t* tile_obj(uint32_t idx)
     return (uint32_t*)(F<uint8_t*>(g, 0x38) + (size_t)(idx & 0xFFFF) * F<uint32_t>(g, 0x38 + 0x14));
 }
 
-void solo_refill_start(uint32_t released, bool elsewhere)
+void solo_refill_start_ex(uint32_t released, uint32_t released_food, bool elsewhere)
 {
-    g_refill_due = cell_logic::solo_refill_due(g_fix_solo_refill, released, elsewhere) && !g_refused.idx.empty();
+    g_refill_due = cell_logic::solo_refill_due(g_fix_solo_refill, released, elsewhere, released_food) && !g_refused.idx.empty();
     if (g_refill_due)
         g_refill_starts++;
 }
+void solo_refill_start(uint32_t released, bool elsewhere) { solo_refill_start_ex(released, UINT32_MAX, elsewhere); }
 void solo_refill_stop() { g_refill_due = false; }
 std::string solo_refill_status()
 {
@@ -1187,16 +1188,25 @@ uint32_t pool_live()
     uint8_t* g = G();
     return g ? F<uint32_t>(g, 0x1C + 0xC) : 0;
 }
+extern bool allow_guest_local_loot(void* res, const void* pos);
+extern void note_guest_local_loot(const uint32_t* cells, int n);
+
 void SK_CDECL h_SpawnLoot(void* res, void* key, void* query, void* pos, float size, int level, void* table, float dt,
                                  uint32_t* out, int* nout)
 {
     bool fg = in_cell() && query && query == fg_query();
+    bool guest_local_loot = false;
     if (fg && is_guest() && !g_solo) { // BUG-0205: our own pool while the host is away drops its own loot
-        // The gameplay cells of the pool are the host's (no PopulateMarker here either): loot the guest's
-        // game drops (a mirror broken or killed by the game here, DestroyCell(idx, 1)) would exist only on
-        // this machine and be purged as stray at the next state. The host drops its own, mirrored here.
-        g_n.loot_skipped++;
-        return;
+        // B10.4: exempt guest's local Goldie tutorial cell (so Spikes part token drops) and Cell Rivals local-tier kills.
+        if (allow_guest_local_loot(res, pos)) {
+            guest_local_loot = true;
+        } else {
+            // The gameplay cells of the pool are the host's (no PopulateMarker here either): loot the guest's
+            // game drops (a mirror broken or killed by the game here, DestroyCell(idx, 1)) would exist only on
+            // this machine and be purged as stray at the next state. The host drops its own, mirrored here.
+            g_n.loot_skipped++;
+            return;
+        }
     }
     uint32_t before = fg ? pool_live() : 0;
     // the callers pass no list of the new cells (KillCell, E7ADD0, DestroyCell): ours records them
@@ -1261,6 +1271,8 @@ void SK_CDECL h_SpawnLoot(void* res, void* key, void* query, void* pos, float si
         uint32_t after = pool_live();
         if (after > before)
             g_n.loot_cells += after - before;
+        if (guest_local_loot)
+            note_guest_local_loot(mine ? buf : out, mine ? n : (nout ? *nout : 0));
         double now = H->time_seconds();
         for (int i = 0; i < n && i < cap; i++)
             g_loot_recent.push_back({buf[i], now});

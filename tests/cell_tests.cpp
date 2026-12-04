@@ -510,15 +510,52 @@ static void solo_refill()
     r.on_populated(0x10005, true);
     r.prune([](uint32_t i) { return i != 5; }); // tile 5 freed, its slot reused by 0x10005
     CHECK(!r.has(5) && r.has(0x10005) && r.idx.size() == 1);
-    // the solo start refills only when the pool has none of the host's cells; off: never (0.7.16.1)
+    // the solo start refills when released mirrors or edible food cells are sparse; off: never (0.7.16.1)
     CHECK(solo_refill_due(true, 0, false));
+    CHECK(solo_refill_due(true, 3, false));  // B10.5: sparse released mirrors still trigger refill
+    CHECK(solo_refill_due(true, 7, false));
+    CHECK(solo_refill_due(true, 12, false, 2)); // B10.5: plenty of mirrors but < 4 food cells still refills
     CHECK(solo_refill_due(true, 12, true));
     CHECK(!solo_refill_due(true, 12, false)); // the host's mirrors became our cells: those are the tiles' population
+    CHECK(!solo_refill_due(true, 12, false, 6));
     CHECK(!solo_refill_due(false, 0, true));
+    // B10.5: post-solo grace window holds stray purge on empty/sparse post-editor packet until healthy or 2 s
+    CHECK(post_solo_purge_ready(10.0, 0.0, 0));
+    CHECK(!post_solo_purge_ready(10.5, 12.0, 0));
+    CHECK(!post_solo_purge_ready(10.5, 12.0, 5));
+    CHECK(post_solo_purge_ready(10.5, 12.0, 6));
+    CHECK(post_solo_purge_ready(12.0, 12.0, 0));
     // a few tiles per pass, none over the budget
     CHECK(solo_refill_take(40, 4, 1, 1100) == 4);
     CHECK(solo_refill_take(3, 4, 1, 1100) == 3);
     CHECK(solo_refill_take(40, 4, 1100, 1100) == 0);
+}
+
+static void mirror_rot_smooth()
+{
+    // B10.6: smooth quaternion slerp across frames (no 1-frame snap), shortest-arc across q/-q, snap on >170 deg flip
+    auto rot_z = [](float ang) -> Quat { return {0.f, 0.f, std::sin(ang * 0.5f), std::cos(ang * 0.5f)}; };
+    auto yaw = [](const Quat& q) { return 2.f * std::atan2(q.z, q.w); };
+    Quat q0 = rot_z(0.f), q90 = rot_z(1.5707963f);
+    Quat step1 = blend_mirror_rot(q0, q90, 1.f / 60.f);
+    float y1 = yaw(step1);
+    CHECK(std::fabs(qnorm(step1) - 1.f) < 1e-4f);
+    CHECK(y1 > 0.1f && y1 < 0.5f); // partial smooth turn in 1 frame (~18% of 90 deg)
+    Quat q = q0;
+    for (int i = 0; i < 30; i++)
+        q = blend_mirror_rot(q, q90, 1.f / 60.f);
+    CHECK(std::fabs(yaw(q) - 1.5707963f) < 0.02f); // converges smoothly within 0.5 s
+    // Antipodal representation (-q90) takes the exact same short arc
+    Quat neg90{-q90.x, -q90.y, -q90.z, -q90.w};
+    Quat step_neg = blend_mirror_rot(q0, neg90, 1.f / 60.f);
+    CHECK(std::fabs(yaw(step_neg) - y1) < 1e-4f);
+    // Near-180-degree flip (> 170 deg) snaps directly
+    Quat q175 = rot_z(175.f * 3.14159265f / 180.f);
+    Quat snapped = blend_mirror_rot(q0, q175, 1.f / 60.f);
+    CHECK(std::fabs(std::fabs(yaw(snapped)) - 175.f * 3.14159265f / 180.f) < 1e-3f);
+    // wrap_angle_pi
+    CHECK(std::fabs(wrap_angle_pi(6.2831853f) - 0.f) < 1e-4f);
+    CHECK(std::fabs(wrap_angle_pi(4.0f) - (4.0f - 6.2831853f)) < 1e-4f);
 }
 
 static void dna_nonneg()
@@ -614,6 +651,7 @@ int main(int argc, char** argv)
     audit_0717();
     lineage_rules();
     solo_refill();
+    mirror_rot_smooth();
     dna_nonneg();
     rescale_origin();
     friendly_fire();

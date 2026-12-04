@@ -77,7 +77,7 @@ def main():
     m1 = guest_mirrors6()
     print(f'  (a) puppet {q} -> {q1} invincible={inv}; guest type 6 mirrors {m0} -> {m1}; '
           + host.call('coop.fleet ident')['out'].strip())
-    ck(q1 == q and inv == 1, f'(a) the same ship stays the guest\'s puppet and is invincible again ({q} -> {q1}, {inv})')
+    ck(q1 == q and inv == 0, f'(a) the same ship stays the guest\'s puppet without mbInvincible shield loop ({q} -> {q1}, {inv})')
     ck(len(m1) == len(m0), f'(a) the guest gets no mirror of its own old ship ({len(m0)} -> {len(m1)} type 6 mirrors)')
 
     # (c) a game mission takes our ship: retired, not sent, destroyed once the mission lets go

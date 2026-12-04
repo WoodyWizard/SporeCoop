@@ -6,6 +6,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -86,7 +87,7 @@ static uintptr_t a_StarMgr, a_GetEmpire, a_RequirePlanets, a_GetPlanets, a_Playe
     a_OnUseTool, a_DestroyPlanet, a_CaptureSystem, a_TransferStar, a_SetCaptureProgress, a_DestroyCity, a_NounMgr,
     a_NearRebuild, a_NearVt, a_GetAllCities, a_GetAllVehicles, a_DestroyInstance, a_VehicleRemove,
     a_CityChangeOwner, a_CitySetPlayerOwned, a_CivByPol, a_CombatantSetHealth, a_MissionMgr, a_SetFlightSchool,
-    a_SetMission201;
+    a_SetMission201, a_KeyVecInsert, a_PlantMgr, a_PlantFind, a_PlantClass;
 
 // ---- R7 Hook originals ----
 using OnUseTool_t = bool(SK_THISCALL*)(void*, void*, const float*, int);
@@ -1513,6 +1514,145 @@ static void teleport_to_new_home_now()
     }
 }
 
+// Base-game Spore_Content.package flora instances (type 0x438F6347 flr, group 0x40666200),
+// always validated at runtime via PlantCargo_Template before use.
+static constexpr uint32_t kEmigBuiltinFlora[] = {
+    0xD1B4BB56u, 0x8C9D0727u, 0xD78EBF78u, 0x8875AEC7u, 0xAB5B03F9u, 0x213B3D94u,
+    0x995AE743u, 0x9E557DD8u, 0x202082C8u, 0x829AB8F3u, 0xF68A9A20u, 0x560AD6FDu,
+    0x380AA723u, 0x122B9E41u, 0x77BE0B54u, 0xFD947988u, 0xFD05797Bu, 0xF8C6768Au,
+};
+static constexpr uint32_t kFloraType = 0x438F6347u, kFloraGroup = 0x40666200u;
+
+static bool emig_key_vec_bounds(void* rec, uintptr_t off, uint32_t*& b, uint32_t*& e)
+{
+    if (!readable((uint8_t*)rec + off, 12))
+        return false;
+    b = F<uint32_t*>(rec, off);
+    e = F<uint32_t*>(rec, off + 4);
+    if (!b || !e)
+        return b == e;
+    size_t n = (size_t)((uint8_t*)e - (uint8_t*)b);
+    return e >= b && n % 12 == 0 && n / 12 <= 64 && readable(b, n ? n : 1);
+}
+
+static bool emig_plant_known(const uint32_t k[3], uint32_t* out_class = nullptr)
+{
+    if (!(k[0] | k[1] | k[2]))
+        return false;
+    if (a_PlantMgr && a_PlantFind) {
+        void* mgr = cdecl_call<void*>(a_PlantMgr);
+        if (!mgr)
+            return false;
+        void* tpl = thiscall<void*>(a_PlantFind, mgr, k);
+        if (!tpl)
+            return false;
+        if (out_class)
+            *out_class = a_PlantClass ? thiscall<uint32_t>(a_PlantClass, tpl) : 0u;
+        return true;
+    }
+    return true;
+}
+
+static bool emig_set_key_vec(void* rec, uintptr_t off, const std::vector<std::array<uint32_t, 3>>& want)
+{
+    uint32_t *b = nullptr, *e = nullptr;
+    if (!a_KeyVecInsert || !emig_key_vec_bounds(rec, off, b, e) || IsBadWritePtr((uint8_t*)rec + off, 12))
+        return false;
+    uint8_t* v = (uint8_t*)rec + off;
+    F<uint32_t*>(v, 4) = b; // end = begin
+    for (const auto& k : want) {
+        uint32_t* end = F<uint32_t*>(v, 4);
+        uint32_t* cap = F<uint32_t*>(v, 8);
+        if (end && end < cap) {
+            memcpy(end, k.data(), 12);
+            F<uint32_t*>(v, 4) = end + 3;
+        } else {
+            thiscall<void>(a_KeyVecInsert, v, end, k.data());
+        }
+    }
+    return true;
+}
+
+// B9b: FillPlanetDataForTechLevel(rec, 5) only creates cCivData + cCityData and leaves cPlanetRecord +0xBC
+// (plants) and +0xD0 (animals) empty when the emigrated homeworld candidate started at T0/low T-score.
+// Copy known flora (and fauna if empty) from the original homeworld, falling back to verified base-game flora.
+static void ensure_emigrated_eco(void* new_rec, uint32_t orig_home_planet)
+{
+    if (!new_rec || !a_KeyVecInsert)
+        return;
+    uint32_t *pb = nullptr, *pe = nullptr;
+    if (!emig_key_vec_bounds(new_rec, 0xBC, pb, pe))
+        return;
+    std::vector<std::array<uint32_t, 3>> plants;
+    auto has_key = [](const std::vector<std::array<uint32_t, 3>>& v, const uint32_t k[3]) {
+        for (const auto& x : v)
+            if (x[0] == k[0] && x[1] == k[1] && x[2] == k[2])
+                return true;
+        return false;
+    };
+    size_t existing_total = (pb && pe > pb) ? (size_t)((pe - pb) / 3) : 0;
+    for (uint32_t* k = pb; k && k < pe; k += 3) {
+        if (emig_plant_known(k) && !has_key(plants, k))
+            plants.push_back({k[0], k[1], k[2]});
+    }
+    bool need_plants = plants.size() < 3 || plants.size() < existing_total;
+    if (need_plants) {
+        void* orig_rec = planet_record(orig_home_planet);
+        uint32_t *ob = nullptr, *oe = nullptr;
+        if (orig_rec && orig_rec != new_rec && emig_key_vec_bounds(orig_rec, 0xBC, ob, oe)) {
+            for (uint32_t* k = ob; k && k < oe && plants.size() < 9; k += 3)
+                if (emig_plant_known(k) && !has_key(plants, k))
+                    plants.push_back({k[0], k[1], k[2]});
+        }
+        // Fallback to verified built-in base-game flora covering all 3 food-web size classes.
+        if (plants.size() < 3) {
+            static constexpr uint32_t kClasses[3] = {0x3A8BE428u, 0x029C388Au, 0x6D60A1CCu};
+            for (uint32_t want_cls : kClasses) {
+                if (plants.size() >= 9)
+                    break;
+                for (uint32_t inst : kEmigBuiltinFlora) {
+                    uint32_t k[3] = {inst, kFloraType, kFloraGroup};
+                    uint32_t cls = 0;
+                    if (!has_key(plants, k) && emig_plant_known(k, &cls) && (cls == want_cls || cls == 0)) {
+                        plants.push_back({k[0], k[1], k[2]});
+                        break;
+                    }
+                }
+            }
+            for (uint32_t inst : kEmigBuiltinFlora) {
+                if (plants.size() >= 3)
+                    break;
+                uint32_t k[3] = {inst, kFloraType, kFloraGroup};
+                if (!has_key(plants, k) && emig_plant_known(k))
+                    plants.push_back({k[0], k[1], k[2]});
+            }
+        }
+        if (!plants.empty() && emig_set_key_vec(new_rec, 0xBC, plants) && H && M)
+            H->log(M, SK_INFO, "space_rivals: populated %zu plant species on emigrated homeworld %08X (had %zu)",
+                   plants.size(), F<uint32_t>(new_rec, 0x184), existing_total);
+    }
+
+    // Also copy animals (+0xD0) from the original homeworld if the emigrated T3 homeworld has none.
+    uint32_t *ab = nullptr, *ae = nullptr;
+    if (emig_key_vec_bounds(new_rec, 0xD0, ab, ae) && ab == ae) {
+        void* orig_rec = planet_record(orig_home_planet);
+        uint32_t *ob = nullptr, *oe = nullptr;
+        if (orig_rec && orig_rec != new_rec && emig_key_vec_bounds(orig_rec, 0xD0, ob, oe) && ob && oe > ob) {
+            std::vector<std::array<uint32_t, 3>> animals;
+            for (uint32_t* k = ob; k && k < oe && animals.size() < 9; k += 3) {
+                if ((k[0] | k[1] | k[2]) && !has_key(animals, k)) {
+                    void* prof = game::species_by_key({k[0], k[1], k[2]});
+                    if (prof)
+                        animals.push_back({k[0], k[1], k[2]});
+                }
+            }
+            if (!animals.empty() && emig_set_key_vec(new_rec, 0xD0, animals) && H && M)
+                H->log(M, SK_INFO, "space_rivals: populated %zu animal species on emigrated homeworld %08X",
+                       animals.size(), F<uint32_t>(new_rec, 0x184));
+        }
+    }
+}
+
 static void apply_guest_emigration_task(void*)
 {
     g_my_emig_pending = false;
@@ -1551,6 +1691,7 @@ static void apply_guest_emigration_task(void*)
             cdecl_call<void>(a_PlanetTech, new_rec, 5);
             cdecl_call<void>(a_FillPlanet, new_rec, 5);
         }
+        ensure_emigrated_eco(new_rec, g_my_emig.orig_home_planet);
         auto civs = ptr_vec((uint8_t*)new_rec + 0x15C, 32);
         for (void* cd : civs)
             if (readable(cd, 0x18))
@@ -2765,6 +2906,10 @@ static bool init(const SkHost* h, SkMod* m)
     a_MissionMgr = S("Simulator::cMissionManager::Get");
     a_SetFlightSchool = S("SporeCoop::MissionManager_SetFlightSchoolFinished");
     a_SetMission201 = S("SporeCoop::MissionManager_SetMission201Finished");
+    a_KeyVecInsert = S("SporeCoop::KeyVector_InsertValue");
+    a_PlantMgr = S("SporeCoop::PlantCargo_Manager");
+    a_PlantFind = S("SporeCoop::PlantCargo_Template");
+    a_PlantClass = S("SporeCoop::PlantCargo_SizeClass");
 
     bool ok = true;
     if (a_OnUseTool)

@@ -12,10 +12,36 @@ namespace cellsync {
 static std::unordered_map<uint32_t, uint8_t> g_mirror_cloud_owner;
 static float g_last_host_scale = 0.f;
 static bool g_scale_solo = false;
+// B10.6: per-mirror smoothed draw rotation (host index -> current slerped quaternion) and frame delta clock.
+static std::unordered_map<uint32_t, net::Quat> g_mirror_smooth_rot;
+static double g_guest_rot_last = 0.0;
+// B10.5: brief post-solo stray-purge grace window after host returns from Cell Editor.
+static double g_post_solo_grace_until = 0.0;
+// B10.4: guest's local Goldie tutorial / Rivals local-tier loot tracking and part-token protection.
+int g_local_loot_depth = 0;
+CALL_GUARD_DEPTH("cellsync.local_loot_depth", g_local_loot_depth);
+static uint32_t g_last_tut_goldie = 0;
+static double g_last_tut_goldie_at = 0.0;
+static void* g_last_tut_goldie_res = nullptr;
+static net::Vec3 g_last_tut_goldie_pos{};
+static std::unordered_set<uint32_t> g_tut_loot;
+struct LocalBreakNote {
+    void* res = nullptr;
+    net::Vec3 pos{};
+    double at = 0.0;
+};
+static LocalBreakNote g_local_break{};
 static void solo_start();
+extern void solo_refill_start_ex(uint32_t released, uint32_t released_food, bool elsewhere);
 
 bool scale_solo_active() { return g_scale_solo; }
 float last_host_scale() { return g_last_host_scale; }
+
+net::Quat mirror_smooth_rot(uint32_t hidx, const net::Quat& fallback)
+{
+    auto it = g_mirror_smooth_rot.find(hidx);
+    return it != g_mirror_smooth_rot.end() ? it->second : fallback;
+}
 
 SESSION_STATE(
     "cell.guest_rivals", nullptr,
@@ -23,8 +49,18 @@ SESSION_STATE(
         g_mirror_cloud_owner.clear();
         g_last_host_scale = 0.f;
         g_scale_solo = false;
+        g_mirror_smooth_rot.clear();
+        g_guest_rot_last = 0.0;
+        g_post_solo_grace_until = 0.0;
+        g_last_tut_goldie = 0;
+        g_last_tut_goldie_at = 0.0;
+        g_last_tut_goldie_res = nullptr;
+        g_tut_loot.clear();
+        g_local_break = LocalBreakNote{};
     },
-    []() -> size_t { return g_mirror_cloud_owner.size() + (g_scale_solo ? 1u : 0u); });
+    []() -> size_t {
+        return g_mirror_cloud_owner.size() + (g_scale_solo ? 1u : 0u) + g_mirror_smooth_rot.size() + g_tut_loot.size();
+    });
 
 bool mirror_cloud_owner(uint32_t hidx, uint8_t* out_owner)
 {
@@ -47,6 +83,7 @@ static void drop_mirrors_for_scale_solo()
     g_mirrors.clear();
     g_host_of.clear();
     g_mirror_cloud_owner.clear();
+    g_mirror_smooth_rot.clear();
     g_touched.clear();
     g_swallowed.clear();
     g_cycle_seen.clear();
@@ -129,12 +166,87 @@ bool tutorial_cells(uint32_t* goldie, uint32_t* hunter, char* why, size_t n)
     }
     *goldie = g_tut_goldie;
     *hunter = g_tut_hunter;
+    if (g_tut_goldie) {
+        g_last_tut_goldie = g_tut_goldie;
+        if (H)
+            g_last_tut_goldie_at = H->time_seconds();
+        if (uint8_t* gc = modes::cell_at(g_tut_goldie)) {
+            g_last_tut_goldie_res = F<void*>(gc, kRes);
+            g_last_tut_goldie_pos = pos_of(gc);
+        }
+    }
     return g_tut_goldie != 0;
 }
 bool tutorial_cell(uint8_t* c, uint32_t idx)
 {
     uint32_t goldie = 0, hunter = 0;
     return c && idx && tutorial_cells(&goldie, &hunter, nullptr, 0) && (idx == goldie || idx == hunter);
+}
+
+// B10.4: recognize Goldie even during the exact frame 0xE794F0 clears G+0x518C before/after DestroyCell(Goldie, 1).
+bool is_recent_goldie(uint8_t* c, uint32_t idx)
+{
+    if (!g_fix_goldie_keep || !idx)
+        return false;
+    if (tutorial_cell(c, idx))
+        return true;
+    return g_last_tut_goldie && idx == g_last_tut_goldie && H && (H->time_seconds() - g_last_tut_goldie_at) < 5.0;
+}
+
+// B10.4: note a local non-mirror BreakOrSwallow on guest (Goldie or Cell Rivals local-tier cell) so event 5
+// (0xE7ADD0 -> SpawnLoot) is recognized a fraction of a second later.
+void note_guest_local_break(uint8_t* c)
+{
+    if (!c || !H)
+        return;
+    g_local_break.res = F<void*>(c, kRes);
+    g_local_break.pos = pos_of(c);
+    g_local_break.at = H->time_seconds();
+}
+
+// B10.4: allow h_SpawnLoot on a guest when !g_solo for Goldie's tutorial death (Spikes part drop) or a local
+// non-mirror cell killed in Cell Rivals.
+bool allow_guest_local_loot(void* res, const void* pos)
+{
+    if (g_local_loot_depth > 0)
+        return true;
+    double now = H ? H->time_seconds() : 0.0;
+    auto near_pos = [&](const net::Vec3& ref) {
+        if (!pos)
+            return false;
+        const auto* p = (const float*)pos;
+        if (!std::isfinite(p[0]) || !std::isfinite(p[1]))
+            return false;
+        return std::hypot(p[0] - ref.x, p[1] - ref.y) < 5.0f;
+    };
+    if (g_fix_goldie_keep) {
+        uint32_t goldie = 0, hunter = 0;
+        bool active = tutorial_cells(&goldie, &hunter, nullptr, 0);
+        if (active || (g_last_tut_goldie && now - g_last_tut_goldie_at < 5.0)) {
+            if (res && g_last_tut_goldie_res && res == g_last_tut_goldie_res)
+                return true;
+            if (near_pos(g_last_tut_goldie_pos))
+                return true;
+        }
+    }
+    if (g_local_break.at > 0.0 && now - g_local_break.at < 2.0) {
+        if ((res && g_local_break.res && res == g_local_break.res) || near_pos(g_local_break.pos))
+            return true;
+    }
+    return false;
+}
+
+void note_guest_local_loot(const uint32_t* cells, int n)
+{
+    if (!cells || n <= 0)
+        return;
+    for (int i = 0; i < n; i++)
+        if (cells[i])
+            g_tut_loot.insert(cells[i]);
+    if (g_tut_loot.size() > 64) {
+        for (auto it = g_tut_loot.begin(); it != g_tut_loot.end();)
+            it = modes::cell_at(*it) ? std::next(it) : g_tut_loot.erase(it);
+    }
 }
 
 void guest_state(net::Reader& r)
@@ -232,6 +344,7 @@ void guest_state(net::Reader& r)
                     g_host_of.erase(m.local);
                 m.local = idx;
                 g_host_of[idx] = hidx;
+                g_mirror_smooth_rot[hidx] = q; // B10.6: snap on mirror spawn
                 g_n.created++;
             }
         }
@@ -269,22 +382,49 @@ void guest_state(net::Reader& r)
                 g_n.destroyed++;
             }
             g_mirror_cloud_owner.erase(it->first);
+            g_mirror_smooth_rot.erase(it->first);
             it = g_mirrors.erase(it);
         } else
             ++it;
+    }
+    // B10.5: after returning from solo mode (host exited Cell Editor), hold the stray purge briefly until the host
+    // has sent a healthy set of nearby mirrors or the grace window expires, so local food does not vanish immediately.
+    if (g_post_solo_grace_until > 0.0) {
+        uint32_t near_mirrors = 0;
+        uint8_t* av = avatar();
+        net::Vec3 av_pos = av ? pos_of(av) : net::Vec3{};
+        for (const auto& [h, m] : g_mirrors) {
+            uint8_t* mc = m.local ? modes::cell_at(m.local) : nullptr;
+            if (!mc || F<uint8_t>(mc, kDead) || F<uint8_t>(mc, kDying))
+                continue;
+            if (!av || net::dist(pos_of(mc), av_pos) <= 45.f)
+                near_mirrors++;
+        }
+        if (!cell_logic::post_solo_purge_ready(now, g_post_solo_grace_until, near_mirrors))
+            return;
+        g_post_solo_grace_until = 0.0;
     }
     // stray local gameplay cells (spawned before the sync started, loot, ...) do not exist on the host.
     // Not the guest's own mate (G+0x51D4, spawned by its mating call 0xE760F0): it was removed here
     // within a second, so a guest could never reach it and open its own editor.
     std::vector<uint32_t> stray;
     uint32_t mate = mate_idx();
+    uint32_t tok = (g_fix_goldie_keep && G() && skg::readable(G() + 0x516C, 4)) ? F<uint32_t>(G(), 0x516C) : 0;
+    if (!g_tut_loot.empty()) {
+        for (auto it = g_tut_loot.begin(); it != g_tut_loot.end();)
+            it = modes::cell_at(*it) ? std::next(it) : g_tut_loot.erase(it);
+    }
     g_n.products_live = 0;
     for_each_cell([&](uint8_t* c, uint32_t idx) {
         if (!g_host_of.count(idx) && !modes::cell_is_puppet(c) && F<uint8_t>(c, 0x110))
             g_n.products_live++; // tests (BUG-0716): our poison clouds and the like
-        if (g_fix_goldie_keep && tutorial_cell(c, idx)) {
-            g_n.goldie_kept++; // BUG-1248: our own tutorial's two cells (the cinematic looks at them)
-            return;
+        if (g_fix_goldie_keep && !g_host_of.count(idx)) {
+            int ct = 0, ai = 0;
+            bool is_tut_token = (tok && idx == tok) || g_tut_loot.count(idx) || (res_types(c, &ct, &ai) && ct == 6);
+            if (tutorial_cell(c, idx) || is_tut_token) {
+                g_n.goldie_kept++; // BUG-1248 / B10.4: tutorial cells and spawned part token (G+0x516C / type 6)
+                return;
+            }
         }
         if (!g_host_of.count(idx) && !modes::cell_is_puppet(c) && idx != mate)
             stray.push_back(idx);
@@ -487,6 +627,8 @@ void guest_tick(double now)
         own_bad = bad;
         heal_own(a, me, bad);
     }
+    float rot_dt = (g_guest_rot_last > 0.0) ? (float)std::clamp(now - g_guest_rot_last, 0.0, 0.1) : (1.f / 60.f);
+    g_guest_rot_last = now;
     for (auto& [hidx, m] : g_mirrors) {
         uint8_t* c = m.local ? modes::cell_at(m.local) : nullptr;
         if (!c)
@@ -503,13 +645,15 @@ void guest_tick(double now)
         want.y *= k;
         want.z *= k;
         net::Vec3 cur = pos_of(c);
+        bool snap_rot = false;
         int n = F<int>(c, 0x250);
         if (F<uint32_t>(c, 0x248) && n > 1) {
             // a soft body (docs/re/cell.md 6): +0x4C and +0x90 are the mean of its particles, writes
             // to them alone are undone, and a centre written away from its particles blew the body
             // up (mirrors flew off to 1e10 m on the guest). Move the particles with it and keep them
             // still: the pose is the host's, extrapolated along its velocity.
-            heal_mirror(c, want, m.size * k);
+            if (heal_mirror(c, want, m.size * k) || net::dist(cur, want) > 3.f)
+                snap_rot = true;
             modes::cell_move(c, want, true);
             auto* acc = (float*)(c + 0x1C4);
             acc[0] = acc[1] = acc[2] = 0;
@@ -517,20 +661,39 @@ void guest_tick(double now)
         } else if (F<uint32_t>(c, 0x248) && n == 1 && F<int>(c, 0x24C) >= 1) {
             // a mirror whose soft body we freed (BUG-0355): placed as a soft one is (the
             // host's pose, at rest), not steered by velocity into the cells around it
+            if (net::dist(cur, want) > 3.f)
+                snap_rot = true;
             set_pos(c, want);
             auto* v = (float*)(c + kVel);
             v[0] = v[1] = 0.f;
             g_n.bare_moves++;
         } else {
-            if (net::dist(cur, want) > 3.f)
+            if (net::dist(cur, want) > 3.f) {
                 set_pos(c, want);
+                snap_rot = true;
+            }
             auto* v = (float*)(c + kVel);
             v[0] = m.vel.x * k + (want.x - cur.x) * 2.f;
             v[1] = m.vel.y * k + (want.y - cur.y) * 2.f;
         }
-        modes::quat_to_mat(m.rot, (float*)(c + kRot));
+        // B10.6: smoothly slerp mirror rotation across frames toward the 10 Hz host quaternion (snap only on
+        // spawn, teleport, NaN rebuild, or > 170 deg flip inside blend_mirror_rot).
+        net::Quat draw_rot = m.rot;
+        auto sit = g_mirror_smooth_rot.find(hidx);
+        if (!snap_rot && sit != g_mirror_smooth_rot.end()) {
+            cell_logic::Quat cq{sit->second.x, sit->second.y, sit->second.z, sit->second.w};
+            cell_logic::Quat tq{m.rot.x, m.rot.y, m.rot.z, m.rot.w};
+            cell_logic::Quat bq = cell_logic::blend_mirror_rot(cq, tq, rot_dt);
+            draw_rot = {bq.x, bq.y, bq.z, bq.w};
+        }
+        g_mirror_smooth_rot[hidx] = draw_rot;
+        modes::quat_to_mat(draw_rot, (float*)(c + kRot));
         F<uint16_t>(c, kFlags) |= 2;
         F<uint8_t>(c, kAiLock) = 1;
+    }
+    if (g_mirror_smooth_rot.size() > g_mirrors.size() + 64) {
+        for (auto it = g_mirror_smooth_rot.begin(); it != g_mirror_smooth_rot.end();)
+            it = g_mirrors.count(it->first) ? std::next(it) : g_mirror_smooth_rot.erase(it);
     }
     own_probe("mirror moves");
 }
@@ -545,6 +708,11 @@ void solo_reset()
     g_solo = g_solo_owed = false;
     g_solo_food[0] = g_solo_food[1] = 0;
     g_mirror_cloud_owner.clear();
+    g_mirror_smooth_rot.clear();
+    g_guest_rot_last = 0.0;
+    g_post_solo_grace_until = 0.0;
+    g_tut_loot.clear();
+    g_local_break = LocalBreakNote{};
     g_last_host_scale = 0.f;
     g_scale_solo = false;
     solo_refill_stop(); // BUG-1408
@@ -557,6 +725,7 @@ static void solo_start()
     // the host's pool is not simulated now: its mirrors become cells of our game, with their AI.
     // Dying and dead ones keep the locks of their death.
     const uint32_t released0 = g_n.solo_released;
+    uint32_t released_food = 0;
     for (auto& [h, m] : g_mirrors) {
         uint8_t* c = m.local ? modes::cell_at(m.local) : nullptr;
         if (!c || F<uint8_t>(c, kDying) || F<uint8_t>(c, kDead))
@@ -564,10 +733,15 @@ static void solo_start()
         F<uint8_t>(c, kAiLock) = 0;
         F<uint8_t>(c, kKeepAlive) = 0; // the tile streaming owns them again
         g_n.solo_released++;
+        int ct = 0, ai = 0;
+        if (res_types(c, &ct, &ai) && (ct == 3 || (ct == 2 && ai == 0)))
+            released_food++;
     }
     g_mirrors.clear();
     g_host_of.clear();
     g_mirror_cloud_owner.clear();
+    g_mirror_smooth_rot.clear();
+    g_post_solo_grace_until = 0.0;
     g_touched.clear();
     g_swallowed.clear();
     g_cycle_seen.clear();
@@ -579,9 +753,10 @@ static void solo_start()
     g_solo = true;
     g_solo_owed = false;
     g_n.solo_times++;
-    // BUG-1408: none of the host's cells here: the tiles made while we mirrored it get their own cells
-    solo_refill_start(g_n.solo_released - released0, own_world::elsewhere());
-    trace::line("cell", "host away: the guest plays its own pool (%u cells released)", g_n.solo_released);
+    // BUG-1408 / B10.5: refill refused tiles when released mirrors or edible food cells are sparse
+    solo_refill_start_ex(g_n.solo_released - released0, released_food, own_world::elsewhere());
+    trace::line("cell", "host away: the guest plays its own pool (%u cells released, %u food)",
+                g_n.solo_released - released0, released_food);
 }
 
 // the host is back and its pool runs again (its first state or total arrived): what we ate meanwhile
@@ -623,7 +798,7 @@ void solo_tick()
             if (hp.present && food_total(own_food)) {
                 int host_lvl = cell_logic::level_of_food((int)hp.extra);
                 int own_lvl = cell_logic::level_of_food(own_food);
-                if (std::abs(host_lvl - own_lvl) <= 1) {
+                if (host_lvl == own_lvl) {
                     want_scale = false;
                     g_last_host_scale = 0.f;
                 }
@@ -652,6 +827,8 @@ void solo_tick()
     if (is_guest() && in_cell()) { // the host is back: its pool replaces ours at its first state
         g_solo = false;
         solo_refill_stop(); // BUG-1408
+        // B10.5: brief grace window before stray purge wipes local food on an empty/partial first post-editor packet
+        g_post_solo_grace_until = H ? (H->time_seconds() + cell_logic::kPostSoloGraceSec) : 0.0;
         g_solo_owed = !rivals_active() && (g_solo_food[0] || g_solo_food[1]);
         if (rivals_active())
             g_solo_food[0] = g_solo_food[1] = 0;
