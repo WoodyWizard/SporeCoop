@@ -8,7 +8,7 @@ reported: 2026-12-03
 source: static ABI + cross-module audit and guest_core playtest
 role: both
 versions: 0.8.3.1
-fixed_in: unreleased
+fixed_in: 0.8.3.2
 branch: main
 commits: 9afd9f79
 tests: rivals_creature, rivals_tribe, rivals_tribe_polish, rivals_tribe_pop_cap, rivals_civ, rivals_space, space_rivals_rejoin_jump, space_diplomacy, creature_social_midstate
@@ -54,3 +54,4 @@ Deep static Engine-ABI + Cross-Module audits against `SporebinEP1/SporeApp.exe` 
 
 ## History
 - 2026-12-03: opened and fixed in `9afd9f79`.
+- 2026-12-03: released in 0.8.3.2.

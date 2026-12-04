@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.8.3.2] - 2026-12-03
+
+Cross-module Rivals reliability fixes across Creature, Tribe, Civilization, and Space stages, Tribe native tool-unlock notification order fix, and Space diplomacy/log polish.
+
+### Fixed
+- **Civ Rivals City Planner Refund Loss on Close**: added `civ::planner_snap_pending()` to `civ_rivals.cpp`'s `hold_wealth` check so guest `mWealth` is not overwritten back to pre-edit wealth before `planner_out_tick()` computes `net_spend` on the City Planner close frame, restoring 100% of building and turret sale/downgrade refunds. (BUG-1625)
+- **Space Rivals Draft Payout & Multi-Colony Ownership Sync**: gated guest Civ -> Space draft cash payouts (`OP_GRANT_MONEY`) on `rivalry::budget_known()` so `space_rivalry` `K_SET` initial budget sync never overwrites the draft bonus; tracked all relinquished tech-5 host colony planet IDs in `g_relinquished_host_planets` (`mods/coop/space_rivals.cpp`) so `space_allies` re-stamps `civ[0]` with the host mirror's political ID on extra host colonies after late-join or reconnect. (BUG-1625)
+- **Tribe Rivals Local Save Strip & Native Tool Unlock Toast**: updated `tribe::save_start()` (`mods/coop/tribe.cpp`) to check `tribe_rivals::orig_player_tribe()` when guest perspective is swapped so mod-created rival tribes do not leak half-stripped into local saves; reordered `unlock_tool_local()` (`mods/coop/tribe_rivals.cpp`) to call `Tribe_UnlockToolNotify` (`0x00CD7280`) before inserting into `cTribeUI+0xA8` via `TribeToolSet_At`, matching native Spore (`0x00CD989B`) so players see the native tool-unlock notification. (BUG-1625)
+- **Creature Rivals Rival-Species Table Stability & Space Diplomacy / Log Polish**: skipped Creature Rivals player home species (including guest local remaps) in `social::enforce_table()` (`mods/coop/social.cpp`, `mods/coop/creature_rivals.cpp`) so rival home-species hostility is no longer cleared every 0.5 s; suppressed bogus Space diplomacy notifications for negative-scale automatic timer decays (such as `"complimented unknown"`) with clean unknown-empire fallback (`mods/coop/space_diplomacy.cpp`), rate-limited `BUG-1619` interstellar null-planet guard logs (`mods/coop/gamefixes.cpp`), and suppressed false planet-center warnings for recycled dead NPC corpses (`mods/coop/npc.cpp`). (BUG-1625)
+
 ## [0.8.3.1] - 2026-12-03
 
 Creature stage guest befriending hotfix resolving the double-filling social progress arc and interrupted/desynced prompt animations.
