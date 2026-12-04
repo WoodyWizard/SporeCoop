@@ -758,6 +758,21 @@ static bool g_appeared_once_fix = true;
 COOP_FIX("notify.appeared_once", "BUG-0923", g_appeared_once_fix, "core: a partner's puppet rebuilt with its new look is not told as 'appeared in the world' again");
 uint32_t g_appeared_told = 0, g_appeared_quiet = 0; // coop.status
 
+struct AppearedState {
+    uint32_t world = 0;
+    uint32_t mode = 0;
+    double at = -1e9;
+    double hidden_since = -1.0; // >= 0 while partner is not visible here
+};
+static constexpr double kAppearedAwaySec = 30.0;
+static std::map<uint8_t, AppearedState> g_appeared;
+static void clear_appeared() { g_appeared.clear(); }
+static size_t held_appeared() { return g_appeared.size(); }
+LIFECYCLE_STATE("puppets.appeared", lifecycle::kSession | lifecycle::kWorld, nullptr, clear_appeared, held_appeared);
+PLAYER_STATE("puppets.appeared",
+             [](uint8_t id) { g_appeared.erase(id); },
+             [](uint8_t id) -> size_t { return g_appeared.count(id); });
+
 static void silent_tick(Remote& r, double now)
 {
     if (r.echo || r.buf.empty())
@@ -841,11 +856,18 @@ void drive_puppet(Remote& r, double now)
         g_puppet_models.erase(r.id);
         r.puppet = nullptr; // removed by the game itself: show it again
         r.puppet_adapter = nullptr;
+        if (visible)
+            r.relook = true; // silent recreate when Spore culls a puppet while partner is still in this world
     }
     if (!visible || (r.puppet && r.puppet_adapter != g_adapter)) {
         despawn(r);
         if (!visible) {
             r.relook = false; // gone from our place: its next puppet is a real appearance
+            if (!r.echo) {
+                auto it = g_appeared.find(r.id);
+                if (it != g_appeared.end() && it->second.hidden_since < 0.0)
+                    it->second.hidden_since = now;
+            }
             cocoon::puppet_gone(r.id, nullptr, false); // WP-K: no cocoon for a partner not shown
             return;
         }
@@ -864,11 +886,29 @@ void drive_puppet(Remote& r, double now)
         r.puppet_world = g_world;
         record_puppet_model(r);
         r.drv = drive::State{};
-        bool again = g_appeared_once_fix && r.relook; // BUG-0923: the same partner, rebuilt with its new look
+        bool recent_same_place = false;
+        if (!r.echo) {
+            auto it = g_appeared.find(r.id);
+            if (it != g_appeared.end() && it->second.world == g_world && it->second.mode == g_mode) {
+                double away = it->second.hidden_since >= 0.0 ? (now - it->second.hidden_since) : 0.0;
+                if (away < kAppearedAwaySec)
+                    recent_same_place = true;
+            }
+        }
+        bool again = g_appeared_once_fix && (r.relook || recent_same_place); // BUG-0923: rebuild, cull, or brief flicker
         r.relook = false;
-        if (again)
+        if (!r.echo) {
+            AppearedState& ap = g_appeared[r.id];
+            ap.world = g_world;
+            ap.mode = g_mode;
+            if (!again)
+                ap.at = now;
+            ap.hidden_since = -1.0;
+        }
+        if (again) {
             g_appeared_quiet++;
-        else {
+            LOG("puppet of %s reappeared quietly (mode %08X, place %08X)", r.name.c_str(), g_mode, g_world);
+        } else {
             g_appeared_told++;
             feed(r.name + " appeared in the world");
         }
@@ -1470,6 +1510,17 @@ void on_remote_anim(const net::AnimEvent& ev)
     if (cocoon::active(ev.id)) { // WP-K (BUG-1303): in the cocoon its pose is the cocoon's until it comes out
         g_anims_cocooned++;
         return;
+    }
+    if (g_mode == modes::kCreature && game::creature_listed(it->second.puppet)) {
+        if (void* av = game::avatar()) {
+            static constexpr float kCreatureAnimMaxDist = 120.0f; // m: skip far Creature partner animations (planet-wide mating call)
+            float d = net::dist(game::position(av), game::position(it->second.puppet));
+            if (d > kCreatureAnimMaxDist) {
+                if (g_anim_log)
+                    LOG("remote %u anim 0x%08X skipped (%.1f m away)", ev.id, ev.anim, d);
+                return;
+            }
+        }
     }
     if (ev.flags & 4) { // BUG-1253: the partner's behaviour play, the same call (CreaturePlayAnim(anim, a, b))
         game::play_behaviour_anim(it->second.puppet, ev.anim, 0, (ev.flags & 8) ? 1 : 0, ev.block);

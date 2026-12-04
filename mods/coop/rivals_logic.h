@@ -878,10 +878,27 @@ struct Race {
     {
         if (!valid_player(id))
             return;
+        uint8_t old_rank = players[id].finish_rank;
         players[id] = PlayerProgress{};
         players[id].player_id = id;
-        if (winner == id)
+        if (old_rank > 0) {
+            if (finished_count > 0)
+                finished_count--;
+            // Compact higher ranks so remaining finishers stay contiguous (1..finished_count)
+            for (int i = 0; i < kMaxPlayers; i++) {
+                if (players[i].finish_rank > old_rank)
+                    players[i].finish_rank--;
+            }
+        }
+        if (winner == id) {
             winner = 255;
+            for (int i = 0; i < kMaxPlayers; i++) {
+                if (players[i].finish_rank == 1) {
+                    winner = (uint8_t)i;
+                    break;
+                }
+            }
+        }
     }
 
     // Returns assigned rank (1..4), or 0 if invalid.

@@ -110,6 +110,8 @@ static double g_tokens = 20.0;
 static double g_tokens_at = 0;
 
 static uint32_t g_sent, g_rx, g_played, g_stopped, g_skipped, g_failed, g_dropped;
+static uint32_t g_far_rx, g_space_blocked_tx, g_space_blocked_rx, g_space_dedup;
+static constexpr float kCreatureFxMaxDist = 120.0f; // m: skip far Creature partner effects (planet-wide mating call)
 // why a world effect the hooks queued was not sent (coop.effects: the frame-time and test diagnosis)
 static uint32_t g_w_no_pos, g_w_relayed, g_w_far, g_w_seen, g_w_rate;
 // received messages dropped before any game call (BUG-0451 review: a peer's message is data)
@@ -270,9 +272,15 @@ static uint32_t g_world;
 // 64 live at most, the oldest stopped first; anything still active after 8 s is stopped. A stage or
 // world change drops the list without touching the effects: the game freed them with its effect
 // manager.
-struct Live { void* fx; double at; };
+struct Live {
+    void* fx = nullptr;
+    double at = 0;
+    uint8_t player = 0xFF;
+    uint32_t id = 0;
+};
 static constexpr size_t kLiveMax = 64;
 static constexpr double kLiveSec = 8.0;
+static constexpr double kSpaceLiveSec = 2.5; // Space: stop detached looping UFO effects sooner than Creature's 8 s
 static Live g_live[kLiveMax];
 static size_t g_live_n;
 static uint32_t g_live_stopped, g_live_expired, g_live_released, g_live_dropped, g_live_mode, g_live_world;
@@ -493,6 +501,19 @@ static bool own_only(uint32_t id)
             return true;
     return false;
 }
+static bool space_loop_blocked(uint32_t id)
+{
+    // Continuous Space UFO toggle/invulnerability loops (Spore_Graphics.package effdir C1195706):
+    // relayed as detached pool-5 world effects without stops, they loop shield/cloak SFX endlessly.
+    static const uint32_t ids[] = {
+        fnv1("SG_ufo_shield"), // 0xDC08F952
+        fnv1("SG_ufo_cloak"),  // 0xAA0DDBDF
+    };
+    for (uint32_t x : ids)
+        if (x == id)
+            return true;
+    return false;
+}
 static uint32_t g_own_only_made, g_own_only_held_tx, g_own_only_held_rx; // tests: made in this game, not sent, not played
 
 // BUG-1266 (key-frame review: the host's electric zap drawn on the guest's screen as a trail of giant white rings
@@ -692,6 +713,10 @@ static void process_world(void* fx, uint32_t id)
         g_own_only_held_tx++;
         return;
     }
+    if (game::mode_id() == modes::kSpace && space_loop_blocked(id)) {
+        g_space_blocked_tx++;
+        return;
+    }
     if (g_watch_id && id == g_watch_id) {
         g_watch_own = fx;
         g_watch_own_at = now();
@@ -764,7 +789,7 @@ static void live_forget(void* fx, bool release)
         g_live_released++;
 }
 
-static void live_add(void* fx, double t)
+static void live_add(void* fx, double t, uint8_t player = 0xFF, uint32_t id = 0)
 {
     if (!fx)
         return;
@@ -775,7 +800,18 @@ static void live_add(void* fx, double t)
         memmove(g_live, g_live + 1, (g_live_n - 1) * sizeof g_live[0]);
         g_live_n--;
     }
-    g_live[g_live_n++] = {fx, t};
+    g_live[g_live_n++] = {fx, t, player, id};
+}
+
+static void* live_find_active(uint8_t player, uint32_t id)
+{
+    if (!g_live_init || game::mode_id() != g_live_mode || (C.world ? C.world() : 0) != g_live_world)
+        return nullptr;
+    for (size_t i = 0; i < g_live_n; i++) {
+        if (g_live[i].player == player && g_live[i].id == id && game::effect_active(g_live[i].fx))
+            return g_live[i].fx;
+    }
+    return nullptr;
 }
 
 static void live_tick(double t, uint32_t mode, uint32_t world)
@@ -792,6 +828,7 @@ static void live_tick(double t, uint32_t mode, uint32_t world)
         g_live_init = true;
         return;
     }
+    const double max_sec = (mode == modes::kSpace) ? kSpaceLiveSec : kLiveSec;
     size_t w = 0;
     for (size_t i = 0; i < g_live_n; i++) {
         Live e = g_live[i];
@@ -800,7 +837,7 @@ static void live_tick(double t, uint32_t mode, uint32_t world)
             live_forget(e.fx, true);
             continue;
         }
-        if (t - e.at >= kLiveSec) {
+        if (t - e.at >= max_sec) {
             if (game::stop_world_effect(e.fx))
                 g_live_stopped++;
             g_live_expired++;
@@ -885,6 +922,8 @@ static void load_tick(double t)
     if (g_load_at < t)
         g_load_at = t + 1.0;
     uint32_t id = g_load_id ? g_load_id : game::last_effect_id(true);
+    if (!g_load_id && game::mode_id() == modes::kSpace && (!id || space_loop_blocked(id)))
+        id = fnv1("SG_ufo_heal"); // 0x7BA80147 (C1195706): non-shield Space UFO effect for `coop.effects load ... 0`
     if (!id) {
         if (g_log)
             H->log(M, SK_INFO, "effect: perf load waits for the game to create an effect (no id yet)");
@@ -1085,6 +1124,10 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         g_own_only_held_rx++;
         return;
     }
+    if (!stop && pool == 5 && game::mode_id() == modes::kSpace && space_loop_blocked(id)) {
+        g_space_blocked_rx++;
+        return;
+    }
     if (!stop && pool == 5 && id == 0xDB6F2233u && tribe_rivals::active())
         return; // RTS-02: never play relayed foreign kHutBuyFx in Tribe Rivals
     if (!stop && pool == 5 && g_held_fix && held_id(id) && game::mode_id() == modes::kCell) { // BUG-1266: an older partner's
@@ -1116,6 +1159,28 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             H->log(M, SK_INFO, "effect: from %u dropped, bone %u not on its puppet here (id %08X)", player, key, id);
         return;
     }
+    if (!stop && game::mode_id() == modes::kCreature) {
+        if (void* av = game::avatar()) {
+            net::Vec3 av_pos = game::position(av);
+            net::Vec3 fx_pos;
+            bool have_pos = false;
+            if (pool == 5) {
+                const float* f = (const float*)(xf + 4);
+                fx_pos = {f[0], f[1], f[2]};
+                have_pos = true;
+            } else if (game::creature_listed(puppet)) {
+                fx_pos = game::position(puppet);
+                have_pos = true;
+            }
+            if (have_pos && net::dist(av_pos, fx_pos) > kCreatureFxMaxDist) {
+                g_far_rx++;
+                if (g_log)
+                    H->log(M, SK_INFO, "effect: from %u skipped, %.1f m away in Creature (id %08X pool %u)",
+                           player, net::dist(av_pos, fx_pos), id, pool);
+                return;
+            }
+        }
+    }
     game::EffectEvent ev{id, key, pool, stop != 0};
     Last last;
     last.id = id;
@@ -1130,17 +1195,30 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             g_failed++; // the partner's game had no such effect (yet): nothing to stop
         }
     } else {
-        if (pool == 5 && onto_own_ground(xf, agl))
-            g_ground_moved++;
-        void* fx = pool == 5 ? game::create_world_effect(id, xf)
-                  : pool == 3 ? game::create_creature_effect(puppet, (int)key, id)
-                              : game::start_effect(puppet, ev);
+        void* fx = nullptr;
+        bool reused = false;
+        if (pool == 5 && game::mode_id() == modes::kSpace) {
+            if (void* existing = live_find_active(player, id)) {
+                fx = existing;
+                reused = true;
+                g_space_dedup++;
+            }
+        }
+        if (!fx) {
+            if (pool == 5 && onto_own_ground(xf, agl))
+                g_ground_moved++;
+            fx = pool == 5 ? game::create_world_effect(id, xf)
+               : pool == 3 ? game::create_creature_effect(puppet, (int)key, id)
+                           : game::start_effect(puppet, ev);
+        }
         if (fx) {
-            g_played++;
+            if (!reused)
+                g_played++;
             last.game = true;
             last.active = game::effect_active(fx);
             if (pool == 5) {
-                live_add(fx, now());
+                if (!reused)
+                    live_add(fx, now(), player, id);
                 if (g_watch_id && id == g_watch_id) {
                     g_watch_rx = fx;
                     g_watch_rx_at = now();
@@ -1152,9 +1230,11 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 last.x = p[0];
                 last.y = p[1];
                 last.z = p[2];
-                if (g_world_start)
-                    g_world_start(player, id, fx, net::Vec3{p[0], p[1], p[2]});
-                note_recent('p', player, id, net::Vec3{p[0], p[1], p[2]}, fx_scale(fx));
+                if (!reused) {
+                    if (g_world_start)
+                        g_world_start(player, id, fx, net::Vec3{p[0], p[1], p[2]});
+                    note_recent('p', player, id, net::Vec3{p[0], p[1], p[2]}, fx_scale(fx));
+                }
             } else if (pool == 3) { // a one-shot effect has no pool entry: the game created it on the puppet
                 net::Vec3 p = game::position(puppet);
                 last.has_pos = true;
@@ -1209,6 +1289,7 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
     g_tokens = 20.0;
     g_tokens_at = 0;
     g_sent = g_rx = g_played = g_stopped = g_skipped = g_failed = g_dropped = g_puppet_gone = 0;
+    g_far_rx = g_space_blocked_tx = g_space_blocked_rx = g_space_dedup = 0;
     g_w_no_pos = g_w_relayed = g_w_far = g_w_seen = g_w_rate = 0;
     g_elsewhere_tx = g_elsewhere_rx = 0;
     g_w_foreign = g_w_foreign_near = g_rx_foreign = 0;
@@ -1457,6 +1538,9 @@ std::string status()
     s += b;
     snprintf(b, sizeof b, "effects elsewhere: not sent=%u not played=%u other_stages=%d space=%d stage_skipped=%u\n",
              g_elsewhere_tx, g_elsewhere_rx, (int)g_other_stages, (int)g_space, g_stage_skipped);
+    s += b;
+    snprintf(b, sizeof b, "effects filters: creature_far=%u space_blocked_tx=%u space_blocked_rx=%u space_dedup=%u\n",
+             g_far_rx, g_space_blocked_tx, g_space_blocked_rx, g_space_dedup);
     s += b;
     snprintf(b, sizeof b,
              "effects foreign world: created=%u last=%08X queued=%u near=%u not played=%u known ids=%u\n",

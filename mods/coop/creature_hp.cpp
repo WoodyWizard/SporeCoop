@@ -79,20 +79,55 @@ static void* player_species()
 
 static int brain_level(void* c) { return skg::vcall<int>(c, 0xD8 / 4); } // 0xC02A60: [0x169E370] for the avatar / pack
 
-// the player species' rule for our own avatar: LevelHealth(level) + species health (+0x56C)
+// the player species' rule for our own avatar (and rival players' family herds in Creature Rivals):
+// LevelHealth(level) + species health (+0x56C)
 static bool own_base(void* c, float& out)
 {
     if (!a_LevelHealth || !c || !game::in_creature_stage())
         return false;
     uint32_t flags = skg::field<uint32_t>(c, game::kFlagsOff);
-    if (!(flags & kAvatarBit))
-        return false;
-    void* sp = skg::field<void*>(c, game::kSpeciesOff);
-    void* ps = player_species();
-    if (!sp || !ps || sp == ps)
-        return false; // the world's species: the game adds the level itself
-    out = skg::cdecl_call<float>(a_LevelHealth, brain_level(c)) + skg::field<float>(sp, 0x56C);
-    return true;
+    if (flags & kAvatarBit) {
+        void* sp = skg::field<void*>(c, game::kSpeciesOff);
+        void* ps = player_species();
+        if (!sp || !ps || sp == ps)
+            return false; // the world's species: the game adds the level itself
+        out = skg::cdecl_call<float>(a_LevelHealth, brain_level(c)) + skg::field<float>(sp, 0x56C);
+        return true;
+    }
+    if (creature_rivals::active()) {
+        uint8_t fam = creature_rivals::creature_family_owner(c);
+        if (fam >= 1 && fam < rivals::kMaxPlayers) {
+            void* sp = skg::readable((uint8_t*)c + game::kSpeciesOff, 4) ? skg::field<void*>(c, game::kSpeciesOff) : nullptr;
+            if (!sp || !skg::readable((uint8_t*)sp + 0x56C, 4))
+                return false;
+            int lvl = -1;
+            // On the guest's own machine, match own avatar species for immediate live brain level.
+            void* av = game::avatar();
+            if (av && skg::readable((uint8_t*)av + game::kSpeciesOff, 4) &&
+                skg::field<void*>(av, game::kSpeciesOff) == sp) {
+                lvl = std::clamp(brain_level(av), 0, 5);
+            }
+            if (lvl < 0) {
+                const auto& race = rivals::race_state();
+                if (race.stage == rivals::Stage::Creature && race.players[fam].present)
+                    lvl = std::clamp((int)std::lround(race.players[fam].primary), 0, 5);
+            }
+            if (lvl < 0 && C.puppet_of) {
+                if (void* p = C.puppet_of(fam)) {
+                    auto it = g_puppets.find(p);
+                    if (it != g_puppets.end() && it->second.max > 0.f) {
+                        out = it->second.max;
+                        return true;
+                    }
+                }
+            }
+            if (lvl < 0)
+                lvl = 0;
+            out = skg::cdecl_call<float>(a_LevelHealth, lvl) + skg::field<float>(sp, 0x56C);
+            return true;
+        }
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------- BUG-1292
@@ -149,6 +184,7 @@ static PlayerSpecies_t o_PlayerSpecies;
 static void* g_ps_override; // (main thread: vt 0x80 of the own avatar is running)
 static bool g_test_scale_unwind; // tests (BUG-0882)
 static float* g_norm_global;
+static uintptr_t a_CalcNormScale;
 static uint32_t g_own_scales;
 
 static void* SK_THISCALL h_PlayerSpecies(void* mgr)
@@ -160,14 +196,38 @@ static void* SK_THISCALL h_PlayerSpecies(void* mgr)
 
 static float SK_THISCALL h_Scale(void* c, uint32_t arg)
 {
-    if (!g_own_scale || !o_PlayerSpecies || g_ps_override || !c || !game::in_creature_stage() ||
-        !(skg::field<uint32_t>(c, game::kFlagsOff) & kAvatarBit))
+    if (!g_own_scale || !o_PlayerSpecies || g_ps_override || !c || !game::in_creature_stage())
         return o_Scale(c, arg);
+    bool is_avatar = (skg::field<uint32_t>(c, game::kFlagsOff) & kAvatarBit) != 0;
+    bool is_rival_fam = false;
+    if (!is_avatar && creature_rivals::active()) {
+        uint8_t fam = creature_rivals::creature_family_owner(c);
+        is_rival_fam = (fam >= 1 && fam < rivals::kMaxPlayers);
+    }
+    if (!is_avatar && !is_rival_fam)
+        return o_Scale(c, arg);
+    // In Creature Rivals, a guest's avatar and family occupy a taken-over wild nest herd whose +0x150
+    // scale multiplier may differ from 1.0 (causing giant starter creatures). Neutralize it during ComputeScale.
+    void* herd = game::herd_of(c);
+    float* herd_scale_ptr = nullptr;
+    float keep_herd_scale = 1.f;
+    if (herd && skg::readable((uint8_t*)herd + 0x150, 4) && !IsBadWritePtr((uint8_t*)herd + 0x150, 4)) {
+        float hs = skg::field<float>(herd, 0x150);
+        if (!std::isfinite(hs) || std::fabs(hs - 1.f) > 0.001f) {
+            herd_scale_ptr = (float*)((uint8_t*)herd + 0x150);
+            keep_herd_scale = hs;
+            *herd_scale_ptr = 1.f;
+        }
+    }
     void* sp = skg::field<void*>(c, game::kSpeciesOff);
     void* mgr = a_SpeciesMgrGet ? skg::cdecl_call<void*>(a_SpeciesMgrGet) : nullptr;
     void* ps = mgr ? o_PlayerSpecies(mgr) : nullptr;
-    if (!sp || !ps || sp == ps)
-        return o_Scale(c, arg);
+    if (!sp || !ps || sp == ps) {
+        float r = o_Scale(c, arg);
+        if (herd_scale_ptr)
+            *herd_scale_ptr = keep_herd_scale;
+        return r;
+    }
     float keep = g_norm_global ? *g_norm_global : 0.f;
     // BUG-0882: a fault inside the call that the game's handler catches unwinds past the reset below: PlayerSpecies
     // then answered this species for good (and h_Scale bailed out on it). The override goes into the swap ledger; the
@@ -176,7 +236,13 @@ static float SK_THISCALL h_Scale(void* c, uint32_t arg)
                                                             "player species override (own scale)")
                                           : 0;
     g_ps_override = sp;
+    // Recompute g_AvatarNormalizingScale for this species (+0x55C) so neither the own avatar nor rival
+    // nestmates ever inherit the host world species' normalizing scale.
+    if (a_CalcNormScale)
+        skg::cdecl_call<void>(a_CalcNormScale);
     float r = o_Scale(c, arg);
+    if (herd_scale_ptr)
+        *herd_scale_ptr = keep_herd_scale;
     if (g_test_scale_unwind) { // tests (BUG-0882, `coop.hp scaleunwind`): as if a fault unwound past us
         g_test_scale_unwind = false;
         return r;
@@ -215,6 +281,7 @@ static float SK_THISCALL h_GetMaxHp(void* combatant)
 typedef bool(SK_THISCALL* IsPlayerSpecies_t)(void*);
 static IsPlayerSpecies_t o_IsPlayerSpecies;
 static void* g_party_species[8];
+static void* g_own_avatar_species = nullptr;
 static int g_party_n = 0;
 static uint32_t g_party_answers = 0;
 
@@ -233,11 +300,23 @@ static bool SK_THISCALL h_IsPlayerSpecies(void* c)
     bool r = o_IsPlayerSpecies(c);
     if (r || !g_party_n || !c)
         return r;
-    if (!((ret >= g_rel_lo && ret < g_rel_hi) || (ret >= g_mode_lo && ret < g_mode_hi))) {
+    bool in_rel = (ret >= g_rel_lo && ret < g_rel_hi);
+    bool in_mode = (ret >= g_mode_lo && ret < g_mode_hi);
+    if (!in_rel && !in_mode) {
         g_party_other_callers++;
         return r;
     }
     void* sp = *(void**)((uint8_t*)c + game::kSpeciesOff);
+    // EARLY-12: in Creature Rivals, CreatureSocialMode must never treat a rival's species as our own
+    // player species; GetRelationship still needs all player puppets so wild NPCs use archetype tuning
+    // instead of the wild diet/size terror formula (player-vs-player pairs are handled by override_relationship).
+    if (in_mode && creature_rivals::active()) {
+        if (sp && sp == g_own_avatar_species) {
+            g_party_answers++;
+            return true;
+        }
+        return false;
+    }
     for (int i = 0; i < g_party_n; i++)
         if (sp == g_party_species[i]) {
             g_party_answers++;
@@ -249,6 +328,7 @@ static bool SK_THISCALL h_IsPlayerSpecies(void* c)
 void tick()
 {
     int n = 0;
+    g_own_avatar_species = nullptr;
     if (o_IsPlayerSpecies && game::in_creature_stage()) {
         void* ps = player_species();
         auto add = [&](void* c) {
@@ -261,8 +341,9 @@ void tick()
             g_party_species[n++] = sp;
         };
         add(game::avatar());
-        // EARLY-12: in Creature Rivals, never treat rival players' species as our own player species.
-        if (!creature_rivals::active() && C.puppet_of)
+        if (n > 0)
+            g_own_avatar_species = g_party_species[0];
+        if (C.puppet_of)
             for (uint8_t id = 0; id < 8; id++)
                 if (void* p = C.puppet_of(id))
                     if (game::is_puppet(p))
@@ -356,6 +437,8 @@ void pack_defend(void* puppet, void* attacker, uint8_t victim_pid)
 {
     if (!g_pack_defends || !a_CmdStim || !a_CanDefend || !puppet || !attacker || !game::in_creature_stage())
         return;
+    if (game::is_puppet(attacker) && game::sneaking(attacker))
+        return; // invisible sneaking player does not trigger pack defend aggro
     bool crivals = creature_rivals::active();
     if (crivals) {
         if (!rivals::valid_player(victim_pid))
@@ -823,6 +906,7 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
         H->hook_create(M, (void*)a, (void*)h_GetMaxHp, (void**)&o_GetMaxHp);
     // BUG-0732: the size rule of the own avatar (PlayerSpecies is hooked with it: it answers the override only inside)
     g_norm_global = (float*)H->sym("SporeCoop::g_AvatarNormalizingScale");
+    a_CalcNormScale = H->sym("Simulator::cCreatureGameData::CalculateAvatarNormalizingScale");
     uintptr_t a_scale = H->sym("SporeCoop::cCreatureAnimal_ComputeScale");
     if (a_scale && a_PlayerSpecies && g_norm_global &&
         H->hook_create(M, (void*)a_PlayerSpecies, (void*)h_PlayerSpecies, (void**)&o_PlayerSpecies) == 0) {

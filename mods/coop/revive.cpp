@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 
+#include "creature_rivals.h"
 #include "fixes.h"
 #include "game.h"
 #include "give_up.h"
@@ -19,6 +20,10 @@
 #include "own_progress.h"
 #include "revive_logic.h"
 #include "settings.h"
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "sporekit_game.hpp"
 #include "world.h"
 
 namespace revive {
@@ -48,6 +53,8 @@ static double g_local_start, g_last_request, g_protect_until, g_test_give_up, g_
 // PR #214's kill_retries: a verdict "not revived" while the game takes no damage (a caption that pauses the game, the
 // brain upgrade's: the lethal hit did nothing on its lane D, 2026-11-20): held still, the hit again every second
 static void* g_kill_body;
+static uint32_t g_kill_serial;
+static bool g_kill_was_baby;
 static double g_kill_next, g_kill_until;
 // ---- host
 static std::array<Watch, kMaxPlayers> g_watch;
@@ -72,7 +79,7 @@ static bool is_guest() { return C.sess && C.sess->role() == net::Role::Client; }
 static bool in_creature() { return game::mode_id() == modes::kCreature; }
 static uint8_t me() { return C.sess ? C.sess->my_id() : 0; }
 
-bool on() { return settings::on(settings::kRevive); }
+bool on() { return settings::on(settings::kRevive) && !creature_rivals::active(); }
 
 static void note(const std::string& text, bool everybody)
 {
@@ -121,6 +128,8 @@ static void forget()
     g_protect_until = 0;
     g_test_give_up = 0;
     g_kill_body = nullptr;
+    g_kill_serial = 0;
+    g_kill_was_baby = false;
     g_watch = {};
     g_wipe_since = -1;
     g_lines_open = false;
@@ -210,6 +219,8 @@ static void resolve(const Verdict& v)
     game::apply_damage(body, 1e6f, 0, nullptr); // the game's own death: the caption, the respawn at the nest
     if (alive(body)) { // the game takes no damage now (a pausing caption): again until it does
         g_kill_body = body;
+        g_kill_serial = game::object_serial(body);
+        g_kill_was_baby = skg::readable((uint8_t*)body + 0xB34, 4) && skg::field<int>(body, 0xB34) == 0;
         g_kill_next = H->time_seconds() + 1;
         g_kill_until = H->time_seconds() + 120;
     }
@@ -219,9 +230,15 @@ static void kill_tick(void* avatar, double now)
 {
     if (!g_kill_body)
         return;
-    // Also stop if the creature was healed/respawned into a fresh body reusing the pointer (e.g. baby_game).
-    if (g_kill_body != avatar || !alive(avatar) || game::health(avatar) > 2.f || now > g_kill_until) {
+    // Stop if the creature actually died, timed out, or respawned into a fresh body / hatchling
+    // (never cancel just because passive regen ticked health > 2 HP before the retry fired).
+    bool same_body = (g_kill_body == avatar) && (g_kill_serial == 0 || game::object_serial(avatar) == g_kill_serial);
+    bool became_hatchling = !g_kill_was_baby && skg::readable((uint8_t*)avatar + 0xB34, 4) &&
+                            skg::field<int>(avatar, 0xB34) == 0;
+    if (!same_body || !alive(avatar) || became_hatchling || now > g_kill_until) {
         g_kill_body = nullptr;
+        g_kill_serial = 0;
+        g_kill_was_baby = false;
         return;
     }
     hold(avatar, false); // (not its health: 1 every frame undid the game's death of the lethal hit, PR #214 lane D)

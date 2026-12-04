@@ -1142,6 +1142,8 @@ static std::vector<HerdRef> npc_herds()
             auto* u = (U*)p;
             if (noun != game::kHerdNoun || !game::object_alive(o) || !R(o, 0x220) || F<uint8_t>(o, 0x84))
                 return true;
+            if (creature_rivals::active() && creature_rivals::herd_owner(o) != 255)
+                return true; // never evolve or sync wild evolution onto a rival player's home nest
             void* sp = game::herd_species(o);
             if (!R(game::herd_nest(o), 0x130) || !sp || sp == u->ps)
                 return true; // only nests of other species (the game never evolves the player's)
@@ -1170,6 +1172,8 @@ static bool r_herd_evo(Table& out)
     double now = H->time_seconds();
     std::vector<Entry> all, changed, rest;
     for (auto& r : hs) {
+        if (creature_rivals::active() && creature_rivals::herd_owner(r.h) != 255)
+            continue;
         void* sp = game::herd_species(r.h);
         Entry e;
         e.key = species_inst(sp);
@@ -1212,7 +1216,7 @@ static int s_herd_evo(const Table& want, bool apply)
                 h = r.h;
                 break;
             }
-        if (!h)
+        if (!h || (creature_rivals::active() && creature_rivals::herd_owner(h) != 255))
             continue;
         int gen = (int)(w.v[3] & 0xFF);
         uint8_t evolve = (w.v[3] & 0x100) ? 1 : 0;

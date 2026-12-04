@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <map>
 
+#include "creature_rivals.h"
 #include "fixes.h"
 #include "game.h"
 #include "hunt_hits.h"
@@ -52,6 +53,10 @@ void reset()
         g_hits.clear();
     if (g_rescue_reset)
         g_last_rescue = -1000;
+    g_hits_host = 0;
+    g_hits_partners = 0;
+    g_joint_hits = 0;
+    g_rescues = 0;
 }
 
 size_t hit_targets() { return g_hits.size(); }
@@ -59,7 +64,7 @@ void set_enabled(bool on) { g_on = on; }
 
 float on_player_hit(void* target, uint8_t player, float damage)
 {
-    if (!g_on || !target || !settings::on(settings::kJointHunt))
+    if (!g_on || !target || !settings::on(settings::kJointHunt) || creature_rivals::active())
         return damage;
     bool joint = g_hits.hit(target, player, H->time_seconds());
     (player ? g_hits_partners : g_hits_host)++;
@@ -108,7 +113,7 @@ float on_own_damage(void* avatar, float damage)
 // BUG-0099: a lethal hit next to a partner leaves 40 % health, once a minute; true: it saved us (damage changed)
 bool pack_rescue(void* avatar, float& damage)
 {
-    if (!g_on || !avatar || damage <= 0 || !settings::on(settings::kPackRescue))
+    if (!g_on || !avatar || damage <= 0 || !settings::on(settings::kPackRescue) || creature_rivals::active())
         return false;
     float hp = game::health(avatar);
     if (hp <= 0 || hp - damage > 0)
@@ -133,7 +138,8 @@ bool pack_rescue(void* avatar, float& damage)
 
 void tick(void* avatar, double now)
 {
-    if (!g_on || !avatar || now - g_last_regen < 1.0 || !settings::on(settings::kPackHeal) || revive::down())
+    if (!g_on || !avatar || now - g_last_regen < 1.0 || !settings::on(settings::kPackHeal) || revive::down() ||
+        creature_rivals::active())
         return; // (a downed creature stays at 1 health: revive.cpp holds it)
     g_last_regen = now;
     float hp = game::health(avatar), mx = game::max_health(avatar);
@@ -144,7 +150,8 @@ void tick(void* avatar, double now)
 
 std::string status()
 {
-    if (!g_on)
+    if (!g_on || creature_rivals::active() ||
+        (!settings::on(settings::kJointHunt) && !settings::on(settings::kPackRescue) && !settings::on(settings::kPackHeal)))
         return "";
     void* av = game::avatar();
     float d = 0;

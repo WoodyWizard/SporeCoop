@@ -610,7 +610,7 @@ static void test_rivals_drama_isolation_policy()
         assert(evaluate_rivals_drama(q) == DramaAction::Allow);
     }
 
-    // Creature Rivals: rival guest Summon Flock (K_FLOCK -> summon_for) blocked on host
+    // Creature Rivals: rival guest Summon Flock (K_FLOCK -> summon_for) isolated on host (spawned & detached from host pack)
     {
         DramaQuery q{};
         q.fix_enabled = true;
@@ -618,7 +618,7 @@ static void test_rivals_drama_isolation_policy()
         q.is_host = true;
         q.kind = 8;
         q.is_summon_for_guest = true;
-        assert(evaluate_rivals_drama(q) == DramaAction::BlockEvent);
+        assert(evaluate_rivals_drama(q) == DramaAction::IsolateFlock);
 
         // Host's OWN Summon Flock is allowed in Creature Rivals
         q.is_summon_for_guest = false;

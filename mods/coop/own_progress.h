@@ -68,5 +68,6 @@ bool live_dna(uint8_t player, float& dna);      // host: a guest's own DNA of it
 
 std::string status(); // coop.progress
 void resync();        // tests: a guest asks the host for its values again
+bool guest_synced();  // true on host or when !active(); on guest: true once own values are restored for current stage/world
 
 } // namespace own_progress

@@ -90,6 +90,7 @@ static uintptr_t a_MinimapRemove = 0;
 static uintptr_t a_AbilityMode = 0;
 static uintptr_t a_CursorKind = 0;
 static uintptr_t a_SocialMode = 0;
+static uintptr_t a_PlayerGetProperty = 0;
 
 // Hook trampolines (GetRelationship 0x00BA40E0 is chained through tribe.cpp's h_SpecRelGet)
 typedef void(SK_CDECL* MakeExtinct_t)(void*);
@@ -112,16 +113,28 @@ struct PlayerNest {
     bool perspective_applied = false;
     game::LiveRef herd;
     net::Vec3 nest_pos{};
+    bool has_host_assign_pos = false;
+    net::Vec3 last_host_assign_pos{};
     uint32_t species_key[3] = {0, 0, 0};
     uint32_t orig_species_inst = 0;
     uint32_t orig_species_key[3] = {0, 0, 0};
     void* orig_species_profile = nullptr;
+    bool saved_evo = false;
+    uint8_t orig_should_evolve = 0;
+    float orig_evo_threshold = 0.0f;
+    bool saved_scale = false;
+    float orig_herd_scale = 1.0f;
     double last_spawn_at = -1e9;
 };
 
 struct SavedRivalHerd {
     game::LiveRef herd;
     void* prev_profile = nullptr;
+    bool restore_evo = false;
+    uint8_t prev_should_evolve = 0;
+    float prev_evo_threshold = 0.0f;
+    bool restore_scale = false;
+    float prev_herd_scale = 1.0f;
 };
 
 struct SavedRivalMember {
@@ -172,7 +185,9 @@ static uint32_t g_save_strips = 0;
 static std::map<uint32_t, std::string> g_species_names;
 static bool g_race_end_handled = false;
 static bool g_auto_transition_sent = false;
-static double g_transition_ready_at = 0.0;
+static bool g_stage_ready_notified = false;
+static game::LiveRef g_notified_nest_herd;
+static uint32_t g_notified_nest_epoch = 0;
 static bool g_map_queued = false;
 static uint32_t g_map_blip_keys[rivals::kMaxPlayers]; // addresses are unique minimap blip keys
 static void* g_last_minimap = nullptr;
@@ -257,7 +272,9 @@ static void reset_state()
     g_next_assign_scan = g_next_assign_tx = g_next_rel_sync = g_next_prog_tx = g_next_map_sync = g_next_hostility_sync = 0.0;
     g_race_end_handled = false;
     g_auto_transition_sent = false;
-    g_transition_ready_at = 0.0;
+    g_stage_ready_notified = false;
+    g_notified_nest_herd = {};
+    g_notified_nest_epoch = 0;
     g_last_minimap = nullptr;
 }
 
@@ -395,6 +412,59 @@ static bool is_hex8_label(const std::string& s)
     return true;
 }
 
+// cSpeciesProfile +0x51C is eastl::string16 mName {begin, end, cap} (verified in GetSpeciesName 0x004DA390)
+static std::string read_profile_name(void* sp)
+{
+    if (!sp || !readable((const uint8_t*)sp + 0x51C, 12))
+        return {};
+    const char16_t* b = field<const char16_t*>(sp, 0x51C);
+    const char16_t* e = field<const char16_t*>(sp, 0x520);
+    if (!b || e <= b || (size_t)(e - b) > 128 || !readable(b, (size_t)(e - b) * 2))
+        return {};
+    std::string out;
+    for (const char16_t* c = b; c < e; c++) {
+        uint32_t u = *c;
+        if (u == 0)
+            break;
+        if (u >= 0xD800 && u < 0xDC00 && c + 1 < e) {
+            u = 0x10000 + ((u - 0xD800) << 10) + (c[1] - 0xDC00);
+            c++;
+        }
+        if (u < 0x80) {
+            out += (char)u;
+        } else if (u < 0x800) {
+            out += (char)(0xC0 | (u >> 6));
+            out += (char)(0x80 | (u & 0x3F));
+        } else if (u < 0x10000) {
+            out += (char)(0xE0 | (u >> 12));
+            out += (char)(0x80 | ((u >> 6) & 0x3F));
+            out += (char)(0x80 | (u & 0x3F));
+        } else {
+            out += (char)(0xF0 | (u >> 18));
+            out += (char)(0x80 | ((u >> 12) & 0x3F));
+            out += (char)(0x80 | ((u >> 6) & 0x3F));
+            out += (char)(0x80 | (u & 0x3F));
+        }
+    }
+    if (out.empty() || is_hex8_label(out) || out.rfind("Species ", 0) == 0)
+        return {};
+    return out;
+}
+
+static bool guest_migration_active()
+{
+    if (!a_PlayerGetProperty)
+        return false;
+    void* nm = game::noun_manager();
+    if (!nm || !readable((const uint8_t*)nm + 0x74, 4))
+        return false;
+    void* pl = field<void*>(nm, 0x74);
+    if (!pl || !readable(pl, 0x100))
+        return false;
+    int st = thiscall<int>(a_PlayerGetProperty, pl, 0x514A219u);
+    return st == 1 || st == 2;
+}
+
 static std::string lookup_species_name(uint32_t inst)
 {
     if (inst == 0)
@@ -402,8 +472,32 @@ static std::string lookup_species_name(uint32_t inst)
     if (auto it = g_species_names.find(inst); it != g_species_names.end())
         return it->second;
     std::string found;
+    auto check_profile_key = [&](uint32_t i, uint32_t t, uint32_t g) {
+        if (i == 0 || !found.empty())
+            return;
+        if (void** slot = game::species_slot({i, t, g}); slot && *slot) {
+            std::string nm = read_profile_name(*slot);
+            if (!nm.empty()) {
+                found = std::move(nm);
+                return;
+            }
+        }
+        std::string cn = creations::creation_name({i, t, g});
+        if (!cn.empty() && !is_hex8_label(cn))
+            found = std::move(cn);
+    };
     auto check_inst = [&](uint32_t target) {
         if (target == 0 || !found.empty())
+            return;
+        if (auto it = g_known_wild_keys.find(target); it != g_known_wild_keys.end())
+            check_profile_key(it->second[0], it->second[1], it->second[2]);
+        check_profile_key(target, 0x2B978C46u, 0x40626200u);
+        if (found.empty() && is_guest()) {
+            creations::Key lk = creations::local_species({target, 0x2B978C46u, 0x40626200u});
+            if (lk.instance && lk.instance != target)
+                check_profile_key(lk.instance, lk.type, lk.group);
+        }
+        if (!found.empty())
             return;
         for (const auto& o : creations::options(creations::kCreature)) {
             if (o.key.instance == target && !o.name.empty() && !is_hex8_label(o.name)) {
@@ -644,7 +738,13 @@ static void refresh_known_wild_species()
                 return true;
             void* sp = game::herd_species(o);
             uint32_t k[3] = {};
-            if (!species_key_of_profile(sp, k) || is_player_home_species(k[0]))
+            if (!species_key_of_profile(sp, k))
+                return true;
+            if (!g_species_names.count(k[0])) {
+                if (std::string nm = read_profile_name(sp); !nm.empty())
+                    g_species_names[k[0]] = std::move(nm);
+            }
+            if (is_player_home_species(k[0]))
                 return true;
             s->keys[k[0]] = {k[0], k[1], k[2]};
             if (field<uint8_t>(o, 0x190) != 0) // cHerd::mbExtinction (+0x190)
@@ -753,7 +853,7 @@ static void ensure_herd_populated(void* herd, void* sp, uint8_t pid)
 // ---------------- R2: Host Nest & Family Herd Takeover ----------------
 static void swap_herd_species(void* herd, void* sp, uint8_t pid)
 {
-    if (!herd || !sp || !readable(herd, 0x220))
+    if (!herd || !sp || herd == game::avatar_herd() || !readable(herd, 0x220))
         return;
     // Preserve the original wild herd species before overwriting +0xA4 (needed by host save hooks)
     if (rivals::valid_player(pid) && !g_nests[pid].orig_species_profile) {
@@ -766,6 +866,26 @@ static void swap_herd_species(void* herd, void* sp, uint8_t pid)
                 g_nests[pid].orig_species_key[1] = osk[1];
                 g_nests[pid].orig_species_key[2] = osk[2];
             }
+        }
+    }
+    // Preserve and disable wild herd evolution (wsync.cpp:1106: +0x85 mbShouldEvolve, +0x94 mDNAEvolutionThreshold)
+    // so CreatureGame_Update never evolves a guest's assigned nest into a wild species chain.
+    if (rivals::valid_player(pid) && !g_nests[pid].saved_evo) {
+        g_nests[pid].orig_should_evolve = field<uint8_t>(herd, 0x85);
+        g_nests[pid].orig_evo_threshold = field<float>(herd, 0x94);
+        g_nests[pid].saved_evo = true;
+    }
+    field<uint8_t>(herd, 0x85) = 0;
+    field<float>(herd, 0x94) = 1.0e9f;
+    // Normalize wild herd scale multiplier (+0x150, ComputeScale 0xC04B50) so family/avatar are not giant.
+    if (readable((const uint8_t*)herd + 0x150, 4)) {
+        float hs = field<float>(herd, 0x150);
+        if (!std::isfinite(hs) || std::fabs(hs - 1.0f) > 1e-4f) {
+            if (rivals::valid_player(pid) && !g_nests[pid].saved_scale) {
+                g_nests[pid].orig_herd_scale = std::isfinite(hs) && hs > 0.0f ? hs : 1.0f;
+                g_nests[pid].saved_scale = true;
+            }
+            field<float>(herd, 0x150) = 1.0f;
         }
     }
     // Set herd's species profile (raw non-owning pointer verified in CreateHerd 0xB2395C)
@@ -850,7 +970,8 @@ static bool host_has_unassigned_player()
     for (const auto& p : C.sess->players()) {
         if (p.id == 0 || !rivals::valid_player(p.id))
             continue;
-        if (!g_nests[p.id].assigned || !game::live(g_nests[p.id].herd))
+        void* gh = game::live(g_nests[p.id].herd);
+        if (!g_nests[p.id].assigned || !gh || (ah && gh == ah))
             return true;
     }
     return false;
@@ -885,6 +1006,34 @@ static void host_assign_nests(bool force_reassign = false)
         g_nests[0].species_key[2] = hk.group;
         g_tables.set_home_species(0, hk.instance);
         changed = true;
+    }
+
+    // 1a. Collision guard: if Host migrated onto a herd assigned to a guest (or preserved for a disconnected guest),
+    // clear that guest's nest so Step 2 immediately reassigns it to a free herd instead of overwriting Host's nest.
+    for (uint8_t pid = 1; pid < rivals::kMaxPlayers; pid++) {
+        if (!g_nests[pid].assigned)
+            continue;
+        void* gh = game::live(g_nests[pid].herd);
+        if (gh == ah || net::dist(g_nests[pid].nest_pos, hpos) < 10.0f) {
+            if (H && M)
+                H->log(M, SK_INFO,
+                       "creature_rivals: host avatar herd %p collided with player %u nest; reassigning player %u to a free nest",
+                       ah, (unsigned)pid, (unsigned)pid);
+            g_nests[pid] = PlayerNest{};
+            changed = true;
+        }
+    }
+    for (auto& [pkey, sp] : g_saved_players) {
+        if (!sp.nest.assigned)
+            continue;
+        void* gh = game::live(sp.nest.herd);
+        if (gh == ah || net::dist(sp.nest.nest_pos, hpos) < 10.0f) {
+            if (H && M)
+                H->log(M, SK_INFO,
+                       "creature_rivals: host avatar herd %p collided with saved player %s nest; clearing for rejoin reassign",
+                       ah, pkey.c_str());
+            sp.nest = PlayerNest{};
+        }
     }
 
     // 1b. Reclaim saved nests/relations for rejoining guests and re-attach live herds by nest position
@@ -946,12 +1095,10 @@ static void host_assign_nests(bool force_reassign = false)
         };
         struct ScanCtx {
             std::vector<CandWrap>* wraps;
-            net::Vec3 hpos;
-            bool check_water;
         };
         std::vector<CandWrap> wraps;
         std::vector<NestCandidate> cands;
-        ScanCtx sctx{&wraps, hpos, g_habitable_nest_fix};
+        ScanCtx sctx{&wraps};
         game::for_each_object(
             [](void* o, uint32_t noun, void* u) {
                 auto* ctx = (ScanCtx*)u;
@@ -981,7 +1128,7 @@ static void host_assign_nests(bool force_reassign = false)
                 nc.is_epic = is_epic_herd(o);
                 nc.is_extinct = field<uint8_t>(o, 0x190) != 0;
                 nc.members = mcnt;
-                nc.water_between_host = ctx->check_water ? arc_crosses_water(ctx->hpos, np) : false;
+                nc.water_between_host = false;
                 if (mcnt > 0 && readable(mb, (size_t)mcnt * sizeof(void*))) {
                     float hp_sum = 0.0f;
                     int hp_n = 0;
@@ -1002,6 +1149,47 @@ static void host_assign_nests(bool force_reassign = false)
                 return true;
             },
             &sctx);
+
+        // Dry-land hop BFS from Host across non-epic, non-extinct planet nests so curved continents
+        // with bays stay connected on Host's landmass while oceans separate foreign continents.
+        if (g_habitable_nest_fix && !wraps.empty()) {
+            std::vector<bool> dry_reached(wraps.size(), false);
+            std::vector<size_t> q;
+            for (size_t i = 0; i < wraps.size(); i++) {
+                const auto& nc = wraps[i].nc;
+                if (nc.is_avatar_herd || nc.is_epic || nc.is_extinct)
+                    continue;
+                net::Vec3 np{nc.x, nc.y, nc.z};
+                if (net::dist(hpos, np) <= kLandClusterRadius && !arc_crosses_water(hpos, np)) {
+                    dry_reached[i] = true;
+                    q.push_back(i);
+                }
+            }
+            for (size_t qi = 0; qi < q.size(); qi++) {
+                const auto& a = wraps[q[qi]].nc;
+                net::Vec3 pa{a.x, a.y, a.z};
+                for (size_t i = 0; i < wraps.size(); i++) {
+                    if (dry_reached[i])
+                        continue;
+                    const auto& b = wraps[i].nc;
+                    if (b.is_avatar_herd || b.is_epic || b.is_extinct)
+                        continue;
+                    net::Vec3 pb{b.x, b.y, b.z};
+                    if (net::dist(pa, pb) <= kLandClusterRadius && !arc_crosses_water(pa, pb)) {
+                        dry_reached[i] = true;
+                        q.push_back(i);
+                    }
+                }
+            }
+            for (size_t i = 0; i < wraps.size(); i++) {
+                if (dry_reached[i]) {
+                    wraps[i].nc.water_between_host = false;
+                } else {
+                    const auto& nc = wraps[i].nc;
+                    wraps[i].nc.water_between_host = arc_crosses_water(hpos, {nc.x, nc.y, nc.z});
+                }
+            }
+        }
 
         NestCandidate host_nc{};
         host_nc.id = game::object_serial(ah);
@@ -1043,13 +1231,14 @@ static void host_assign_nests(bool force_reassign = false)
             if (std::isfinite(mh) && mh > 0.0f)
                 host_hp = mh;
         }
+        bool starter_zone = g_starter_nest_fix && game::brain_level() == 0;
         for (const auto& p : C.sess->players()) {
             uint8_t pid = p.id;
             if (pid == 0 || !rivals::valid_player(pid))
                 continue;
             bool need_pick = force_reassign || !g_nests[pid].assigned || !game::live(g_nests[pid].herd);
             if (need_pick) {
-                uint32_t chosen_id = select_nest_for_guest(host_nc, cands, taken, pref, g_starter_nest_fix, host_hp);
+                uint32_t chosen_id = select_nest_for_guest(host_nc, cands, taken, pref, starter_zone, host_hp);
                 if (chosen_id != 0) {
                     for (const auto& w : wraps) {
                         if (w.nc.id == chosen_id) {
@@ -1085,11 +1274,13 @@ static void host_assign_nests(bool force_reassign = false)
         if (pid == 0 || !rivals::valid_player(pid) || !g_nests[pid].assigned)
             continue;
         void* herd = game::live(g_nests[pid].herd);
+        if (!herd || herd == ah)
+            continue;
         void* gsp = creations::player_species(pid);
-        if (herd && gsp && game::herd_species(herd) != gsp) {
+        if (gsp && game::herd_species(herd) != gsp) {
             swap_herd_species(herd, gsp, pid);
             changed = true;
-        } else if (herd && gsp && g_nests[pid].species_key[0] == g_nests[pid].orig_species_inst) {
+        } else if (gsp && g_nests[pid].species_key[0] == g_nests[pid].orig_species_inst) {
             uint32_t sk[3] = {};
             if (species_key_of_profile(gsp, sk)) {
                 g_nests[pid].species_key[0] = sk[0];
@@ -1100,8 +1291,14 @@ static void host_assign_nests(bool force_reassign = false)
                 changed = true;
             }
         }
-        // Enforce R7 home nest non-extinction invariant every assign pass
-        if (herd && readable(herd, 0x220)) {
+        // Enforce R7 home nest non-extinction, wild-evolution block, and normalized herd scale
+        if (readable(herd, 0x220)) {
+            if (field<uint8_t>(herd, 0x85) != 0)
+                field<uint8_t>(herd, 0x85) = 0;
+            if (field<float>(herd, 0x94) < 1.0e8f)
+                field<float>(herd, 0x94) = 1.0e9f;
+            if (std::fabs(field<float>(herd, 0x150) - 1.0f) > 1e-4f)
+                field<float>(herd, 0x150) = 1.0f;
             if (field<uint8_t>(herd, 0x190) != 0)
                 field<uint8_t>(herd, 0x190) = 0;
             if (void* ns = game::herd_nest(herd); ns && readable(ns, 0x124) && field<uint8_t>(ns, 0x120) != 0)
@@ -1121,8 +1318,12 @@ static void host_assign_nests(bool force_reassign = false)
         void* herd = game::live(sp.nest.herd);
         if (!herd)
             herd = find_herd_near(sp.nest.nest_pos, 10.0f);
-        if (herd && readable(herd, 0x220)) {
+        if (herd && herd != ah && readable(herd, 0x220)) {
             sp.nest.herd = game::live_ref(herd, game::kHerdNoun);
+            if (field<uint8_t>(herd, 0x85) != 0)
+                field<uint8_t>(herd, 0x85) = 0;
+            if (field<float>(herd, 0x94) < 1.0e8f)
+                field<float>(herd, 0x94) = 1.0e9f;
             if (field<uint8_t>(herd, 0x190) != 0)
                 field<uint8_t>(herd, 0x190) = 0;
             if (void* ns = game::herd_nest(herd); ns && readable(ns, 0x124) && field<uint8_t>(ns, 0x120) != 0)
@@ -1163,7 +1364,25 @@ static void guest_apply_perspective()
     // Pin brain range [0, 4] so CreatureGame_NestHerdFor(0) ALWAYS picks this herd for minimap & respawn (R1)
     field<int32_t>(target_herd, 0x120) = 0;
     field<int32_t>(target_herd, 0x124) = kMaxBrainLevel;
+    field<uint8_t>(target_herd, 0x85) = 0;
+    field<float>(target_herd, 0x94) = 1.0e9f;
     field<uint8_t>(target_herd, 0x190) = 0; // never extinct
+    // Normalize wild herd scale multiplier (+0x150, ComputeScale 0xC04B50) before adopting so Guest avatar is not giant.
+    bool scale_normalized = false;
+    if (readable((const uint8_t*)target_herd + 0x150, 4)) {
+        float hs = field<float>(target_herd, 0x150);
+        if (!std::isfinite(hs) || std::fabs(hs - 1.0f) > 1e-4f) {
+            if (!g_nests[me].saved_scale) {
+                g_nests[me].orig_herd_scale = std::isfinite(hs) && hs > 0.0f ? hs : 1.0f;
+                g_nests[me].saved_scale = true;
+            }
+            field<float>(target_herd, 0x150) = 1.0f;
+            scale_normalized = true;
+            if (H && M)
+                H->log(M, SK_INFO, "creature_rivals: normalized guest nest herd %p scale +0x150 (%.3f -> 1.0)",
+                       target_herd, hs);
+        }
+    }
     if (void* sp = game::species_profile(av); sp && game::herd_species(target_herd) != sp)
         field<void*>(target_herd, 0xA4) = sp;
 
@@ -1175,6 +1394,11 @@ static void guest_apply_perspective()
     void* cur_herd = game::avatar_herd();
     if (cur_herd != target_herd || game::herd_of(av) != target_herd) {
         cdecl_call<bool>(a_JoinNestHerd, target_nest);
+        if (scale_normalized) {
+            float ns = vcall<float>(av, 0x80 / 4, (uint32_t)0);
+            if (std::isfinite(ns) && ns > 0.1f && ns < 20.0f)
+                game::set_scale(av, ns);
+        }
         // Move guest avatar near its own nest on first perspective swap (offset 4 m along tangent, grounded)
         net::Vec3 np = g_nests[me].nest_pos;
         float rlen = std::sqrt(np.x * np.x + np.y * np.y + np.z * np.z);
@@ -1199,10 +1423,21 @@ static void guest_apply_perspective()
         if (H && M)
             H->log(M, SK_INFO, "creature_rivals: guest perspective swapped to own nest herd %p at (%.1f %.1f %.1f) (av_swapped=%d)",
                    target_herd, np.x, np.y, np.z, (int)av_swapped);
-        if (C.notice)
-            C.notice(ru() ? "Ваше гнездо и стая готовы на новом месте!" : "Your rival nest and family are ready!");
-    } else if (settled) {
-        g_nests[me].perspective_applied = true;
+        uint32_t cur_epoch = game::world_epoch();
+        if (game::live(g_notified_nest_herd) != target_herd || g_notified_nest_epoch != cur_epoch) {
+            g_notified_nest_herd = game::live_ref(target_herd, game::kHerdNoun);
+            g_notified_nest_epoch = cur_epoch;
+            if (C.feed)
+                C.feed(ru() ? "Ваше гнездо и стая готовы на новом месте!" : "Your rival nest and family are ready!");
+        }
+    } else {
+        if (scale_normalized) {
+            float ns = vcall<float>(av, 0x80 / 4, (uint32_t)0);
+            if (std::isfinite(ns) && ns > 0.1f && ns < 20.0f)
+                game::set_scale(av, ns);
+        }
+        if (settled)
+            g_nests[me].perspective_applied = true;
     }
 }
 
@@ -1221,6 +1456,21 @@ static void guest_sync_own_herd_species()
     void* sp = game::species_profile(av);
     if (!sp)
         return;
+    // If Guest completed a native nest migration (0x514A219 cleared and avatar_herd moved to a new nest),
+    // adopt the migrated nest into g_nests[me] so Mating Call and species sync track the new nest.
+    if (g_nests[me].perspective_applied && !guest_migration_active()) {
+        void* cur_ah = game::avatar_herd();
+        void* prev_h = game::live(g_nests[me].herd);
+        net::Vec3 ah_pos{};
+        if (cur_ah && cur_ah != prev_h && herd_nest_pos(cur_ah, ah_pos) &&
+            (!g_nests[0].assigned || net::dist(ah_pos, g_nests[0].nest_pos) > 10.0f)) {
+            g_nests[me].herd = game::live_ref(cur_ah, game::kHerdNoun);
+            g_nests[me].nest_pos = ah_pos;
+            if (H && M)
+                H->log(M, SK_INFO, "creature_rivals: guest migrated to new nest herd %p at (%.1f %.1f %.1f)",
+                       cur_ah, ah_pos.x, ah_pos.y, ah_pos.z);
+        }
+    }
     void* target_herd = game::live(g_nests[me].herd);
     if (!target_herd) {
         target_herd = find_herd_near(g_nests[me].nest_pos, 10.0f);
@@ -1228,6 +1478,17 @@ static void guest_sync_own_herd_species()
             g_nests[me].herd = game::live_ref(target_herd, game::kHerdNoun);
     }
     if (target_herd && readable(target_herd, 0x220)) {
+        if (field<uint8_t>(target_herd, 0x85) != 0)
+            field<uint8_t>(target_herd, 0x85) = 0;
+        if (field<float>(target_herd, 0x94) < 1.0e8f)
+            field<float>(target_herd, 0x94) = 1.0e9f;
+        if (readable((const uint8_t*)target_herd + 0x150, 4) &&
+            std::fabs(field<float>(target_herd, 0x150) - 1.0f) > 1e-4f) {
+            field<float>(target_herd, 0x150) = 1.0f;
+            float ns = vcall<float>(av, 0x80 / 4, (uint32_t)0);
+            if (std::isfinite(ns) && ns > 0.1f && ns < 20.0f)
+                game::set_scale(av, ns);
+        }
         if (game::herd_species(target_herd) != sp) {
             field<void*>(target_herd, 0xA4) = sp;
             if (H && M)
@@ -1640,7 +1901,7 @@ static void save_start()
         void* herd = game::live(nest.herd);
         if (!herd && finite3(nest.nest_pos.x, nest.nest_pos.y, nest.nest_pos.z))
             herd = find_herd_near(nest.nest_pos, 10.0f);
-        if (!herd || !readable(herd, 0x220))
+        if (!herd || herd == game::avatar_herd() || !readable(herd, 0x220))
             return;
         uint32_t okey[3] = {
             nest.orig_species_key[0] ? nest.orig_species_key[0] : nest.orig_species_inst,
@@ -1650,13 +1911,33 @@ static void save_start()
         void* orig_sp = nest.orig_species_profile;
         if (!orig_sp)
             orig_sp = game::species_by_key({okey[0], okey[1], okey[2]});
+        SavedRivalHerd sh{};
+        sh.herd = game::live_ref(herd, game::kHerdNoun);
+        bool touched = false;
         if (orig_sp) {
             void* cur_hsp = game::herd_species(herd);
             if (cur_hsp != orig_sp) {
-                g_save_herds.push_back({game::live_ref(herd, game::kHerdNoun), cur_hsp});
+                sh.prev_profile = cur_hsp;
                 field<void*>(herd, 0xA4) = orig_sp;
+                touched = true;
             }
         }
+        if (nest.saved_evo) {
+            sh.restore_evo = true;
+            sh.prev_should_evolve = field<uint8_t>(herd, 0x85);
+            sh.prev_evo_threshold = field<float>(herd, 0x94);
+            field<uint8_t>(herd, 0x85) = nest.orig_should_evolve;
+            field<float>(herd, 0x94) = nest.orig_evo_threshold;
+            touched = true;
+        }
+        if (nest.saved_scale && readable((const uint8_t*)herd + 0x150, 4)) {
+            sh.restore_scale = true;
+            sh.prev_herd_scale = field<float>(herd, 0x150);
+            field<float>(herd, 0x150) = nest.orig_herd_scale;
+            touched = true;
+        }
+        if (touched)
+            g_save_herds.push_back(sh);
         void** mb = field<void**>(herd, 0x40);
         void** me = field<void**>(herd, 0x44);
         int cnt = (mb && me > mb && (me - mb) <= 64 && readable(mb, (size_t)(me - mb) * sizeof(void*)))
@@ -1704,8 +1985,16 @@ static void save_start()
 static void save_end()
 {
     for (const auto& sh : g_save_herds) {
-        if (void* herd = game::live(sh.herd); herd && readable(herd, 0x220) && sh.prev_profile)
-            field<void*>(herd, 0xA4) = sh.prev_profile;
+        if (void* herd = game::live(sh.herd); herd && readable(herd, 0x220)) {
+            if (sh.prev_profile)
+                field<void*>(herd, 0xA4) = sh.prev_profile;
+            if (sh.restore_evo) {
+                field<uint8_t>(herd, 0x85) = sh.prev_should_evolve;
+                field<float>(herd, 0x94) = sh.prev_evo_threshold;
+            }
+            if (sh.restore_scale && readable((const uint8_t*)herd + 0x150, 4))
+                field<float>(herd, 0x150) = sh.prev_herd_scale;
+        }
     }
     for (const auto& sm : g_save_members) {
         if (void* m = game::live(sm.creature); m && readable(m, game::kSpeciesKeyOff + 12)) {
@@ -1796,7 +2085,13 @@ static void* SK_CDECL h_NestHerdFor(bool other)
     // the player's Mate (+0xB58 |= 0x10). With other=true, vanilla Spore filters herds by PlayerSpecies() (the host's
     // species), returning the host's nest instead of the guest's assigned rival nest. Return the guest's own rival
     // nest herd directly so Mating Call picks/spawns a mate right at the guest's nest.
+    // While a nest migration is active (cPlayer property 0x514A219 == 1 or 2), Spore queries NestHerdFor to locate
+    // and claim the migration destination (0xD4192B, 0xD40EDF, 0xD40D92); let vanilla return the destination nest.
     if (g_guest_mate_fix && active() && is_guest() && game::in_creature_stage() && game::on_main()) {
+        if (guest_migration_active()) {
+            if (void* mig = o_NestHerdFor(other))
+                return mig;
+        }
         uint8_t me = my_id();
         if (rivals::valid_player(me) && g_nests[me].assigned) {
             void* h = game::live(g_nests[me].herd);
@@ -2111,6 +2406,12 @@ static std::vector<rivals::UiRow> on_extra_ui_rows()
         std::string text = format_player_nest_row(nm, p == me, sp_name, dist_m, brain_lv, ru());
         rows.push_back({std::move(text), "", nullptr, p == me ? kCyan : 0});
     }
+    const auto& draft = rivals::draft_state();
+    if (is_host() && race.stage == rivals::Stage::Creature && race.stage_finished && !race.catchup_active &&
+        !draft.active && race.winner != 255 && !g_auto_transition_sent) {
+        rows.push_back({ru() ? "Этап завершён: готово к переходу в Племя" : "Stage complete: ready to advance to Tribal",
+                        ru() ? "В Племя" : "Advance", [] { trigger_native_tribe_transition(); }, 0xFF7BE882u});
+    }
     return rows;
 }
 
@@ -2173,16 +2474,19 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
             return;
         g_assigns_rx++;
         for (const auto& e : entries) {
-            bool moved = !g_nests[e.player_id].assigned ||
-                         net::dist(g_nests[e.player_id].nest_pos, {e.nest_x, e.nest_y, e.nest_z}) > 5.0f;
+            net::Vec3 host_pos{e.nest_x, e.nest_y, e.nest_z};
+            bool host_moved = !g_nests[e.player_id].assigned || !g_nests[e.player_id].has_host_assign_pos ||
+                              net::dist(g_nests[e.player_id].last_host_assign_pos, host_pos) > 5.0f;
             g_nests[e.player_id].assigned = (e.flags & 1u) != 0;
             g_nests[e.player_id].species_swapped = (e.flags & 2u) != 0;
-            g_nests[e.player_id].nest_pos = {e.nest_x, e.nest_y, e.nest_z};
+            g_nests[e.player_id].has_host_assign_pos = true;
+            g_nests[e.player_id].last_host_assign_pos = host_pos;
             g_nests[e.player_id].species_key[0] = e.species_key[0];
             g_nests[e.player_id].species_key[1] = e.species_key[1];
             g_nests[e.player_id].species_key[2] = e.species_key[2];
             g_tables.set_home_species(e.player_id, e.species_key[0]);
-            if (moved) {
+            if (host_moved) {
+                g_nests[e.player_id].nest_pos = host_pos;
                 g_nests[e.player_id].herd = {};
                 g_nests[e.player_id].perspective_applied = false;
             }
@@ -2430,25 +2734,20 @@ void tick(double now)
             }
         }
 
-        // R3: Automatic Creature -> Tribe transition once catch-up and draft have both finished
+        // R3: Notify host once catch-up and draft have both finished (never forcibly yank into Tribal Stage;
+        // Host clicks the native Advance button or the F9 -> Rivals "Advance" button when ready).
         const auto& race = rivals::race_state();
         const auto& draft = rivals::draft_state();
         if (race.winner == 255 || race.stage != rivals::Stage::Creature) {
             g_race_end_handled = false;
             g_auto_transition_sent = false;
-            g_transition_ready_at = 0.0;
+            g_stage_ready_notified = false;
         } else if (g_race_end_handled && race.stage_finished && !race.catchup_active && !draft.active &&
-                   !g_auto_transition_sent) {
-            if (g_transition_ready_at <= 0.0)
-                g_transition_ready_at = now;
-            if (should_auto_trigger_tribe_transition(true, true, race.stage_finished, race.catchup_active, draft.active,
-                                                     race.winner, g_race_end_handled, g_auto_transition_sent,
-                                                     game::cinematic_playing(), g_transition_ready_at, now)) {
-                if (trigger_native_tribe_transition())
-                    g_auto_transition_sent = true;
-            }
-        } else {
-            g_transition_ready_at = 0.0;
+                   !g_stage_ready_notified) {
+            g_stage_ready_notified = true;
+            if (C.feed)
+                C.feed(ru() ? "Гонка и драфт завершены! Перейдите в этап Племя (F9 -> Соперники), когда будете готовы."
+                            : "Race and draft finished! Advance to Tribal Stage (F9 -> Rivals) when ready.");
         }
     } else if (is_guest()) {
         // Guard against auto-spawning as a Civ-armored / outfitted creature at brain level 0 (BUG-1583)
@@ -2466,8 +2765,9 @@ void tick(double now)
             refresh_known_wild_species();
         }
 
-        // R3: Send local brain level, own DNA, and collected parts to host (1 Hz)
-        if (now >= g_next_prog_tx && game::avatar()) {
+        // R3: Send local brain level, own DNA, and collected parts to host (1 Hz),
+        // waiting until own_progress restores Guest's real values after loading Host's world save.
+        if (now >= g_next_prog_tx && game::avatar() && own_progress::guest_synced()) {
             g_next_prog_tx = now + 1.0;
             ProgressMsg pm{};
             pm.brain_level = (uint8_t)std::clamp(game::brain_level(), 0, 10);
@@ -2718,6 +3018,7 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_AbilityMode = H->sym("Simulator::cCreatureGameData::GetAbilityMode");
     a_CursorKind = H->sym("SporeCoop::CreatureCursorKind");
     a_SocialMode = H->sym("SporeCoop::CreatureSocialMode");
+    a_PlayerGetProperty = H->sym("SporeCoop::Player_GetProperty");
 
     if (a_MakeExtinct)
         H->hook_create(M, (void*)a_MakeExtinct, (void*)h_MakeExtinct, (void**)&o_MakeExtinct);

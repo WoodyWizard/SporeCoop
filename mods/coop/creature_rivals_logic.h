@@ -189,31 +189,33 @@ inline uint32_t select_nest_for_guest(const NestCandidate& host_nest, const std:
         if (d < kMinNestSeparation) {
             tier = populated ? 7 : 8;
         } else if (pref == rivals::BaseDistance::Far) {
-            if (populated && habitable)
+            // Do not gate Far on c.members > 0 (Host's ~200m active bubble), or Far collapses to ~2 nests away.
+            if (habitable)
                 tier = 0;
-            else if (populated && nearby_wild >= 1)
+            else if (nearby_wild >= 1 && same_landmass)
                 tier = 1;
-            else if (populated)
+            else if (nearby_wild >= 1)
                 tier = 2;
-            else if (habitable)
+            else if (populated)
                 tier = 3;
             else
                 tier = 4;
         } else { // Near or Middle
-            if (populated && habitable && same_landmass)
+            // Rank same-landmass habitable nests first across ALL nests regardless of c.members > 0
+            // so Middle picks mid-continent nests rather than collapsing into Host's ~200m bubble
+            // or dropping onto empty foreign continents.
+            if (habitable && same_landmass)
                 tier = 0;
-            else if (populated && habitable)
-                tier = 1;
-            else if (populated && same_landmass)
-                tier = 2;
-            else if (populated)
-                tier = 3;
-            else if (habitable && same_landmass)
-                tier = 4;
             else if (habitable)
-                tier = 5;
+                tier = 1;
+            else if (same_landmass && (populated || nearby_wild >= 1))
+                tier = 2;
+            else if (same_landmass)
+                tier = 3;
+            else if (populated)
+                tier = 4;
             else
-                tier = 6;
+                tier = 5;
         }
         scored.push_back({c.id, d, tier, c.avg_max_hp});
     }
@@ -1186,9 +1188,10 @@ inline bool read_pvp_hit(net::Reader& r, PvpHitMsg& out)
 
 // ---------------- Rivals Drama Isolation Policy (WP-081-5, BUG-1566) ----------------
 enum class DramaAction : uint8_t {
-    Allow = 0,      // keep normal Together / vanilla Drama Manager handling
-    BlockRelay = 1, // host: run locally only (no K_DRAMA relay); guest: drop incoming K_DRAMA
-    BlockEvent = 2, // refuse starting the event (rival guest Summon Flock on host, Tribe Rivals raid)
+    Allow = 0,        // keep normal Together / vanilla Drama Manager handling
+    BlockRelay = 1,   // host: run locally only (no K_DRAMA relay); guest: drop incoming K_DRAMA
+    BlockEvent = 2,   // refuse starting the event (guest duplicate local flock, Tribe Rivals raid)
+    IsolateFlock = 3, // host: spawn Summon Flock for rival guest puppet, then detach from host's pack
 };
 
 struct DramaQuery {
@@ -1204,8 +1207,8 @@ struct DramaQuery {
 
 // Pure decision table for Rivals Drama Manager isolation:
 //  - Creature Rivals:
-//    * Host summon_for(guest_puppet) -> BlockEvent (rival flock must not join host's pack)
-//    * Guest local kind 8 (summon) -> BlockEvent (refuse phantom AI-less local flock & count isolated)
+//    * Host summon_for(guest_puppet) -> IsolateFlock (spawn flock for guest puppet, detach from host's pack)
+//    * Guest local kind 8 (summon) -> BlockEvent (host runs isolated flock via K_FLOCK; avoid AI-less duplicate)
 //    * Host own kind 8 (summon) -> Allow (host's own Summon Flock stays for host's own pack)
 //    * Kind 3 (meteor) & kind 5 (rain) -> BlockRelay on host TX and guest RX (host-centered events
 //      must not broadcast onto rival guests at distant nests)
@@ -1219,7 +1222,7 @@ inline DramaAction evaluate_rivals_drama(const DramaQuery& q)
         return DramaAction::Allow;
     if (q.creature_rivals) {
         if (q.is_summon_for_guest)
-            return DramaAction::BlockEvent;
+            return DramaAction::IsolateFlock;
         if (q.kind == 8 && q.is_guest)
             return DramaAction::BlockEvent;
         if (q.kind == 3 || q.kind == 5) {

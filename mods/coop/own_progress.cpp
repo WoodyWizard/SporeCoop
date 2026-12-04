@@ -501,8 +501,14 @@ static void apply_values(const Values& want)
     if (std::isfinite(a.bar_write))
         game::set_evolution_bar(a.bar_write);
     game::dna_set_raw(a.dna);
-    if (a.level >= 0)
+    if (a.level >= 0) {
         game::set_brain_level(a.level);
+        if (void* av = game::avatar()) {
+            float mh = game::max_health(av);
+            if (mh > 0.f && game::health(av) > mh)
+                game::set_health(av, mh);
+        }
+    }
     H->log(M, SK_INFO, "own progress: own Creature values back: DNA %.0f -> %.0f, bar %.0f -> %.0f, brain %d -> %d",
            cur.dna, want.dna, cur.bar, want.bar, (int)cur.level, a.level >= 0 ? a.level : (int)cur.level);
 }
@@ -674,7 +680,7 @@ void tick(double now)
     bank_tick(now); // (also after the session or the setting ended: everything kept goes in)
     if (is_host())
         host_tick(now);
-    else if (is_guest() && active() && !creature_rivals::use_own_progress())
+    else if (is_guest() && active())
         guest_tick(now);
     if (active() && !creature_rivals::use_own_progress())
         notice_tick(now);
@@ -772,9 +778,10 @@ void on_message(uint8_t from, net::Reader& r)
             g_asks++;
             recs_load();
             auto it = g_recs.find(key_of(from));
-            const Values* v = g_restore_fix && g_effective ? restore_for(it == g_recs.end() ? nullptr : &it->second,
-                                                                         world_now(), mode)
-                                                           : nullptr;
+            const bool eff = g_effective || creature_rivals::use_own_progress();
+            const Values* v = g_restore_fix && eff ? restore_for(it == g_recs.end() ? nullptr : &it->second,
+                                                                 world_now(), mode)
+                                                   : nullptr;
             g_live[from].reported = false;
             net::Writer w;
             w.u8(kSet);
@@ -792,7 +799,8 @@ void on_message(uint8_t from, net::Reader& r)
                    v ? "go back to it" : !g_restore_fix ? "are the world's (core.progress_restore off)" : "are the world's (none kept)");
         } else if (kind == kReport) {
             Values v;
-            if (!read_values(r, v) || !g_effective)
+            const bool eff = g_effective || creature_rivals::use_own_progress();
+            if (!read_values(r, v) || !eff)
                 return;
             g_reports_in++;
             Live& l = g_live[from];
@@ -911,6 +919,17 @@ void resync()
 {
     g_synced = false;
     g_ask_at = -100;
+}
+
+bool guest_synced()
+{
+    if (!active() || (C.sess && C.sess->role() == net::Role::Host) || !is_guest())
+        return true;
+    const uint32_t m = game::mode_id();
+    if (!is_stage(m))
+        return false;
+    return g_synced && g_synced_mode == m && g_synced_epoch == game::stage_epoch(m) &&
+           g_synced_world == modes::current_world();
 }
 
 std::string status()

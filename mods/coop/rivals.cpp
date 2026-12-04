@@ -968,7 +968,11 @@ void on_player_leave(uint8_t id)
         fill_present(pres);
         for (int i = 0; i < kMaxPlayers; i++)
             g_state.race.players[i].present = pres[i];
-        race_ended = g_state.race.on_player_leave(id, active_player_count());
+        int rem_active = active_player_count();
+        if (rem_active >= 2)
+            race_ended = g_state.race.on_player_leave(id, rem_active);
+        else
+            g_state.race.players[id].present = false;
         race_winner = g_state.race.winner;
         if (g_state.draft.active) {
             bool was_active = g_state.draft.active;
@@ -1518,7 +1522,8 @@ std::vector<UiRow> ui_rows()
                         riv ? kYellow : 0});
     }
 
-    snprintf(buf, sizeof buf, "%s: %u s", tr("Catch-up timer", "Таймер догона"), (unsigned)g_state.config.catchup_secs);
+    snprintf(buf, sizeof buf, "%s: %u %s", tr("Catch-up timer", "Таймер догона"), (unsigned)g_state.config.catchup_secs,
+             tr("s", "с"));
     rows.push_back({buf,
                     host ? tr("+60 s", "+60 с") : "",
                     host ? std::function<void()>([] {
@@ -1559,9 +1564,9 @@ std::vector<UiRow> ui_rows()
                             kDim});
         } else {
             if (g_state.race.catchup_active) {
-                snprintf(buf, sizeof buf, "%s: %s %s (%.0f s)", tr("RACE", "ГОНКА"),
+                snprintf(buf, sizeof buf, "%s: %s %s (%.0f %s)", tr("RACE", "ГОНКА"),
                          name_of(g_state.race.winner).c_str(), tr("won! Catch-up", "победил! Догон"),
-                         g_state.race.catchup_remaining_secs);
+                         g_state.race.catchup_remaining_secs, tr("s", "с"));
                 rows.push_back({buf, "", nullptr, kYellow});
             } else {
                 snprintf(buf, sizeof buf, "%s (%s)", tr("Race progress", "Прогресс гонки"),
@@ -1587,7 +1592,11 @@ std::vector<UiRow> ui_rows()
                 } else if (cur_st == Stage::Space) {
                     snprintf(buf, sizeof buf, "  %s: %.0f | $%.0f%s", p.name.c_str(), pr.primary, pr.secondary, rnk);
                 } else if (cur_st == Stage::Cell || cur_st == Stage::Creature) {
-                    snprintf(buf, sizeof buf, "  %s: %.0f%% | DNA %.0f%s", p.name.c_str(), pr.primary * 100.0f,
+                    float pct = cur_st == Stage::Creature
+                                    ? ((pr.extra > 0.0f ? (pr.primary / pr.extra) : (pr.primary * 0.25f)) * 100.0f)
+                                    : (pr.primary * 100.0f);
+                    pct = std::clamp(pct, 0.0f, 100.0f);
+                    snprintf(buf, sizeof buf, "  %s: %.0f%% | %s %.0f%s", p.name.c_str(), pct, tr("DNA", "ДНК"),
                              pr.secondary, rnk);
                 } else {
                     snprintf(buf, sizeof buf, "  %s: %.0f%s", p.name.c_str(), pr.primary, rnk);
@@ -1623,8 +1632,8 @@ std::vector<UiRow> ui_rows()
                     std::string btn;
                     RelAction act = RelAction::ProposeAlly;
                     if (bn) {
-                        snprintf(buf, sizeof buf, "  %s: %s (war in %.0f s)", p.name.c_str(), tr_rel(rel),
-                                 bn->remaining_secs);
+                        snprintf(buf, sizeof buf, "  %s: %s (%s %.0f %s)", p.name.c_str(), tr_rel(rel),
+                                 tr("war in", "война через"), bn->remaining_secs, tr("s", "с"));
                     } else if (in_ally) {
                         snprintf(buf, sizeof buf, "  %s: %s (%s)", p.name.c_str(), tr_rel(rel),
                                  tr("ally offered", "предложен союз"));
@@ -1702,21 +1711,23 @@ std::vector<UiRow> ui_rows()
         } else if (valid_player(me)) {
             int32_t my_inf = influence_balance(me);
             int32_t next_cost = stage_influence_buy_price(st, g_state.inf.buy_cost(me));
-            snprintf(buf, sizeof buf, "%s: %d | %s %d | %s %d | %s %d", tr("Influence", "Влияние"), (int)my_inf,
-                     tr("Turn", "Ссора"), (int)kCostTurnAgainst, tr("Protect", "Защита"), (int)kCostProtect,
-                     tr("Smooth", "Мир"), (int)kCostSmoothOver);
+            snprintf(buf, sizeof buf, "%s: %d", tr("Influence", "Влияние"), (int)my_inf);
             char bbtn[64];
             snprintf(bbtn, sizeof bbtn, "%s (%d %s)", tr("Buy +25", "Купить +25"), (int)next_cost,
                      stage_currency_label(st));
             rows.push_back({buf, bbtn,
                             [report_ui_err] { report_ui_err(request_influence(InfluenceAction::Buy, 0, 255)); }, kGold});
+            snprintf(buf, sizeof buf, "  %s %d | %s %d | %s %d", tr("Turn", "Ссора"), (int)kCostTurnAgainst,
+                     tr("Protect", "Защита"), (int)kCostProtect, tr("Smooth", "Мир"), (int)kCostSmoothOver);
+            rows.push_back({buf, "", nullptr, kDim});
         }
 
         // Section 5: Active Draft (11.6)
         if (g_state.draft.active && valid_player(me)) {
-            snprintf(buf, sizeof buf, "%s: %s (%.0f s, picks=%u, pay=%d)", tr("DRAFT", "ДРАФТ"),
-                     name_of(g_state.draft.winner).c_str(), g_state.draft.remaining_secs,
-                     (unsigned)g_state.draft.players[me].picks_left, (int)g_state.draft.winner_payout);
+            snprintf(buf, sizeof buf, "%s: %s (%.0f %s, %s=%u, %s=%d)", tr("DRAFT", "ДРАФТ"),
+                     name_of(g_state.draft.winner).c_str(), g_state.draft.remaining_secs, tr("s", "с"),
+                     tr("picks", "выб."), (unsigned)g_state.draft.players[me].picks_left, tr("pay", "нагр."),
+                     (int)g_state.draft.winner_payout);
             bool can_skip = me != g_state.draft.winner && !g_state.draft.players[me].done;
             rows.push_back({buf, can_skip ? tr("Skip", "Пропустить") : "",
                             can_skip ? std::function<void()>([report_ui_err] { report_ui_err(request_draft_skip()); })
@@ -1745,8 +1756,8 @@ std::vector<UiRow> ui_rows()
         for (const auto& p : C.sess->players()) {
             if (!valid_player(p.id))
                 continue;
-            snprintf(buf, sizeof buf, "  %s: %d pts%s", p.name.c_str(), (int)g_state.chronicle.totals[p.id],
-                     p.id == ldr ? " *" : "");
+            snprintf(buf, sizeof buf, "  %s: %d %s%s", p.name.c_str(), (int)g_state.chronicle.totals[p.id],
+                     tr("pts", "очк."), p.id == ldr ? " *" : "");
             rows.push_back({buf, "", nullptr, p.id == ldr ? kGreen : 0});
         }
 
@@ -1795,7 +1806,7 @@ std::vector<UiRow> ui_rows()
                                                   : (e.hostile ? tr("Hostile", "Враг") : tr("Neutral", "Нейтрал"));
                     if (my_prot > 0.0) {
                         char pb[48];
-                        snprintf(pb, sizeof pb, ", %s %.0fs", tr("Protected", "Защита"), my_prot);
+                        snprintf(pb, sizeof pb, ", %s %.0f %s", tr("Protected", "Защита"), my_prot, tr("s", "с"));
                         status += pb;
                     }
                     snprintf(buf, sizeof buf, "  %s [%s]", lbl.c_str(), status.c_str());
@@ -1830,8 +1841,8 @@ std::vector<UiRow> ui_rows()
                             double rprot = prot_rem(rid, nid);
                             std::string rname = name_of(rid);
                             if (rprot > 0.0) {
-                                snprintf(buf, sizeof buf, "    %s %s (%s %.0fs)", tr("Turn vs", "Ссора с"),
-                                         rname.c_str(), tr("Protected", "Защита"), rprot);
+                                snprintf(buf, sizeof buf, "    %s %s (%s %.0f %s)", tr("Turn vs", "Ссора с"),
+                                         rname.c_str(), tr("Protected", "Защита"), rprot, tr("s", "с"));
                                 rows.push_back({buf, "", nullptr, kDim});
                             } else {
                                 snprintf(buf, sizeof buf, "    %s %s", tr("Turn vs", "Ссора с"), rname.c_str());

@@ -11,6 +11,8 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <set>
+#include <vector>
 
 #include "creature_rivals.h"
 #include "creature_rivals_logic.h"
@@ -162,6 +164,7 @@ static void drop_stale_attack_tribe(void* ev, const char* why)
 }
 
 static uintptr_t a_Get, a_StartKind;
+static uintptr_t a_PosseGet, a_PosseRemove;
 static void* g_flock_event;  // the summon event started for a puppet (host)
 static void* g_flock_puppet; // that puppet
 static void forget_flock(const char* why)
@@ -295,8 +298,6 @@ static SummonUpdate_t o_SummonUpdate;
 static unsigned g_flock_updates;
 static void SK_THISCALL h_SummonUpdate(void* ev, uint32_t a)
 {
-    if (g_rivals_drama_fix && creature_rivals::active() && ev && ev == g_flock_event)
-        forget_flock("Creature Rivals active (BUG-1566)");
     if (g_flock_forget && ev && ev == g_flock_event && !((const uint8_t*)ev)[0xC])
         forget_flock("its update found it inactive"); // BUG-0800
     void* nm = ev && ev == g_flock_event && g_flock_relay ? game::noun_manager() : nullptr;
@@ -325,6 +326,8 @@ void init(const SkHost* host, SkMod* mod, const net::Session* sess)
     uintptr_t a = H->sym("SporeCoop::DramaManager_StartEvent");
     a_Get = H->sym("SporeCoop::DramaManager_Get");
     a_StartKind = H->sym("SporeCoop::DramaManager_StartKind");
+    a_PosseGet = H->sym("SporeCoop::cPosseSimulator_Get");
+    a_PosseRemove = H->sym("SporeCoop::cPosseSimulator_RemoveMember");
     a_EvGetObj = H->sym("SporeCoop::DramaEvent_GetObject"); // BUG-1078
     a_EvSetObj = H->sym("SporeCoop::DramaEvent_SetObject");
     if (!a_EvGetObj || !a_EvSetObj)
@@ -349,10 +352,18 @@ bool summon_for(void* puppet)
     dq.is_guest = is_guest();
     dq.kind = 8;
     dq.is_summon_for_guest = true;
-    if (creature_rivals_logic::evaluate_rivals_drama(dq) == creature_rivals_logic::DramaAction::BlockEvent) {
+    auto ract = creature_rivals_logic::evaluate_rivals_drama(dq);
+    if (ract == creature_rivals_logic::DramaAction::BlockEvent) {
         g_rivals_flock_isolated++;
         g_rivals_blocked++;
-        H->log(M, SK_INFO, "drama: rival guest Summon Flock isolated on host (will not join host pack in Creature Rivals, rivals.drama_isolate, BUG-1566)");
+        H->log(M, SK_INFO, "drama: rival guest Summon Flock blocked on host (rivals.drama_isolate, BUG-1566)");
+        return false;
+    }
+    bool isolate_flock = (ract == creature_rivals_logic::DramaAction::IsolateFlock);
+    if (isolate_flock && (!a_PosseGet || !a_PosseRemove)) {
+        g_rivals_flock_isolated++;
+        g_rivals_blocked++;
+        H->log(M, SK_WARN, "drama: rival guest Summon Flock blocked (cPosseSimulator symbols missing)");
         return false;
     }
     void* mgr = a_Get ? skg::cdecl_call<void*>(a_Get) : nullptr;
@@ -363,6 +374,16 @@ bool summon_for(void* puppet)
     void* real = av;
     if (!real)
         return false;
+    std::set<void*> prev_pack;
+    if (isolate_flock) {
+        game::for_each_object(
+            [](void* o, uint32_t noun, void* u) {
+                if (noun == 0x18EB45Eu && game::pack_member(o))
+                    ((std::set<void*>*)u)->insert(o);
+                return true;
+            },
+            &prev_pack);
+    }
     // (a puppet of the partner's own creature has no archetype tuning: it borrows the avatar's, as in the AI swap)
     void*& tun = skg::field<void*>(puppet, 0xE84);
     void* lent = !tun ? skg::field<void*>(real, 0xE84) : nullptr;
@@ -381,6 +402,37 @@ bool summon_for(void* puppet)
     if (lent && tun == lent)
         tun = nullptr;
     bool ok = g_started[8] != before;
+    if (isolate_flock) {
+        g_rivals_flock_isolated++;
+        int detached = 0;
+        if (ok) {
+            void* posse = skg::cdecl_call<void*>(a_PosseGet);
+            if (posse) {
+                struct DetachCtx {
+                    const std::set<void*>* prev;
+                    std::vector<void*> added;
+                } dctx{&prev_pack, {}};
+                game::for_each_object(
+                    [](void* o, uint32_t noun, void* u) {
+                        auto* ctx = (DetachCtx*)u;
+                        if (noun == 0x18EB45Eu && game::pack_member(o) && !ctx->prev->count(o))
+                            ctx->added.push_back(o);
+                        return true;
+                    },
+                    &dctx);
+                for (void* c : dctx.added) {
+                    skg::thiscall<void>(a_PosseRemove, posse, c, (uint32_t)0, (uint32_t)0);
+                    detached++;
+                }
+            }
+            g_flock_event = g_last_event[8];
+            g_flock_puppet = puppet;
+        }
+        H->log(M, SK_INFO,
+               "drama: rival guest Summon Flock for puppet %p: %s (detached=%d from host pack, rivals.drama_isolate)",
+               puppet, ok ? "started" : "none idle", detached);
+        return ok;
+    }
     g_flock_relayed += ok;
     if (ok) {
         g_flock_event = g_last_event[8];
