@@ -10,6 +10,7 @@
 
 #include "captain_logic.h"
 #include "net/compat.h"
+#include "savestrip.h"
 #include "space_ext.h"
 #include "space_rivals.h"
 
@@ -386,7 +387,10 @@ static std::map<uint8_t, std::vector<uint8_t>> g_cap_store;     // host: owner -
 static Key g_cap_sent;
 static uint32_t g_cap_sent_id, g_cap_mode;
 static double g_cap_next, g_bake_at;
-static Key g_host_cap_last, g_host_cap_want; // guest: host's Space captain key tracking (post-outfitter live update)
+static Key g_host_cap_last, g_host_cap_want;    // guest: host's Space captain key tracking (post-outfitter live update)
+static Key g_host_cap_orig, g_host_cap_applied; // guest: original world captain & applied 0x7D remapped key (savestrip)
+static uint32_t g_host_cap_epoch = 0;
+static bool g_host_cap_saving = false;
 static unsigned g_cap_tries, g_cap_out, g_cap_in, g_cap_waits, g_cap_baked, g_cap_shown;
 static bool g_bake_queued;
 static uint32_t g_look_due; // owners (bits) whose puppet is rebuilt in the next tick
@@ -430,9 +434,19 @@ static void note_host_space_captain(const Key& cap)
         g_host_cap_want = cap;
 }
 
+static bool is_remapped_host_key(const Key& k) { return (k.instance & 0xFF000000u) == 0x7D000000u; }
+
 static void apply_host_space_captain()
 {
-    if (is_host() || !g_host_cap_want.instance || game::mode_id() != modes::kSpace)
+    if (is_host() || g_host_cap_saving || game::mode_id() != modes::kSpace)
+        return;
+    uint32_t ep = game::stage_epoch(modes::kSpace);
+    if (ep != g_host_cap_epoch) {
+        g_host_cap_epoch = ep;
+        g_host_cap_orig = {};
+        g_host_cap_applied = {};
+    }
+    if (!g_host_cap_want.instance)
         return;
     if (spaceext::rivals() || spacerivals::active()) {
         g_host_cap_last = g_host_cap_want;
@@ -444,21 +458,67 @@ static void apply_host_space_captain()
         return;
     auto* k = (uint32_t*)((uint8_t*)e + 0xC4);
     Key cur{k[0], k[1], k[2]};
-    if (cur == g_host_cap_want || !(cur == g_host_cap_last)) {
+    Key local = local_species(g_host_cap_want);
+    bool remapped = !(local == g_host_cap_want);
+    bool matches_prev = (cur == g_host_cap_last) ||
+                        (g_host_cap_applied.instance && cur == g_host_cap_applied);
+    if (cur == local || !matches_prev) {
         // Already updated, or guest is displaying its own captain (own_captain): do not overwrite.
         g_host_cap_last = g_host_cap_want;
         g_host_cap_want = {};
         return;
     }
-    if (!key_known(g_host_cap_want))
-        return; // wait until host_species_out registers the new captain key
-    k[0] = g_host_cap_want.instance;
-    k[1] = g_host_cap_want.type;
-    k[2] = g_host_cap_want.group;
-    H->log(M, SK_INFO, "creations: guest empire captain key updated %08X -> %08X after host Space outfitter",
-           g_host_cap_last.instance, g_host_cap_want.instance);
+    // Never apply a raw host key that collides with a creation in this guest's EditorSaves.package;
+    // wait until host_species_out -> apply_own_species registers the collision-free 0x7D...... copy.
+    if (!remapped && whose(g_host_cap_want) == 3)
+        return;
+    if (!key_known(local))
+        return; // wait until host_species_out registers the resolved captain key
+    if (!g_host_cap_orig.instance)
+        g_host_cap_orig = cur;
+    k[0] = local.instance;
+    k[1] = local.type;
+    k[2] = local.group;
+    g_host_cap_applied = is_remapped_host_key(local) ? local : Key{};
+    H->log(M, SK_INFO, "creations: guest empire captain key updated %08X -> %08X (host %08X) after host Space outfitter",
+           g_host_cap_last.instance, local.instance, g_host_cap_want.instance);
     g_host_cap_last = g_host_cap_want;
     g_host_cap_want = {};
+}
+
+// savestrip hooks: never let a 0x7D...... remapped host captain key reach a guest's Space save
+static void host_cap_save_start()
+{
+    if (is_host() || !is_remapped_host_key(g_host_cap_applied) || !g_host_cap_orig.instance)
+        return;
+    void* e = game::mode_id() == modes::kSpace && a_Empire ? skg::cdecl_call<void*>(a_Empire) : nullptr;
+    if (!e || !skg::readable((uint8_t*)e + 0xC4, 12))
+        return;
+    auto* k = (uint32_t*)((uint8_t*)e + 0xC4);
+    Key cur{k[0], k[1], k[2]};
+    if (cur == g_host_cap_applied) {
+        k[0] = g_host_cap_orig.instance;
+        k[1] = g_host_cap_orig.type;
+        k[2] = g_host_cap_orig.group;
+        g_host_cap_saving = true;
+    }
+}
+
+static void host_cap_save_end()
+{
+    if (!g_host_cap_saving)
+        return;
+    void* e = game::mode_id() == modes::kSpace && a_Empire ? skg::cdecl_call<void*>(a_Empire) : nullptr;
+    if (e && skg::readable((uint8_t*)e + 0xC4, 12)) {
+        auto* k = (uint32_t*)((uint8_t*)e + 0xC4);
+        Key cur{k[0], k[1], k[2]};
+        if (cur == g_host_cap_orig) {
+            k[0] = g_host_cap_applied.instance;
+            k[1] = g_host_cap_applied.type;
+            k[2] = g_host_cap_applied.group;
+        }
+    }
+    g_host_cap_saving = false;
 }
 
 static void forget_copy(uint8_t owner)
@@ -695,8 +755,24 @@ void captain_end()
     g_space_cap_hash = 0;
     g_space_cap_changed = false;
     g_space_cap_sent.clear();
+    if (is_remapped_host_key(g_host_cap_applied) && g_host_cap_orig.instance && game::mode_id() == modes::kSpace) {
+        void* e = a_Empire ? skg::cdecl_call<void*>(a_Empire) : nullptr;
+        if (e && skg::readable((uint8_t*)e + 0xC4, 12)) {
+            auto* k = (uint32_t*)((uint8_t*)e + 0xC4);
+            Key cur{k[0], k[1], k[2]};
+            if (cur == g_host_cap_applied) {
+                k[0] = g_host_cap_orig.instance;
+                k[1] = g_host_cap_orig.type;
+                k[2] = g_host_cap_orig.group;
+            }
+        }
+    }
     g_host_cap_last = {};
     g_host_cap_want = {};
+    g_host_cap_orig = {};
+    g_host_cap_applied = {};
+    g_host_cap_epoch = 0;
+    g_host_cap_saving = false;
     for (auto& [owner, cp] : g_copies)
         if (cp.db)
             drop_package(cp.db);
@@ -713,6 +789,7 @@ void captain_init()
 {
     a_Empire = H->sym("Simulator::GetPlayerEmpire");
     a_PropsSave = H->sym("SporeCoop::CaptainProps_Save");
+    savestrip::add_save_hooks(host_cap_save_start, host_cap_save_end);
     if (a_PropsSave && !g_props_save_orig &&
         H->hook_create(M, (void*)a_PropsSave, (void*)&h_props_save, (void**)&g_props_save_orig) != 0)
         g_props_save_orig = nullptr;

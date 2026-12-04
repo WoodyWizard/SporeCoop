@@ -125,6 +125,7 @@ struct Mirror {
     net::Vec3 pos;
     net::Quat rot;
     float hp = 0;
+    float max_hp = 0;
     double seen = 0;
     net::VelocityEstimate est; // ship snapshots carry no velocity
     uint32_t pol = 0xFFFFFFFFu; // the political id the host's game gives the ship
@@ -1061,7 +1062,6 @@ static void guest_state(net::Reader& r, bool guest_led_body = false)
         net::Quat q;
         q.x = r.f32(); q.y = r.f32(); q.z = r.f32(); q.w = r.f32();
         float hp = r.f32(), mx = r.f32();
-        (void)mx;
         if (!r.ok())
             return;
         if (g_chunk_fix)
@@ -1069,7 +1069,9 @@ static void guest_state(net::Reader& r, bool guest_led_body = false)
         else
             g_cycle_ids.insert(id);
         auto& m = g_mirrors[id];
-        m.pos = p; m.rot = q; m.hp = hp; m.seen = now; m.pol = pol;
+        m.pos = p; m.rot = q; m.hp = hp;
+        m.max_hp = std::isfinite(mx) && mx > 0.f && mx <= 1e7f ? mx : 0.f;
+        m.seen = now; m.pol = pol;
         m.est.update(p, now, sent);
         if (id == g_hold_mirror)
             continue; // tests: keep the freed pointer until the next MSG_UFO_DAMAGE
@@ -1090,16 +1092,54 @@ static void guest_state(net::Reader& r, bool guest_led_body = false)
             bool zero = !(key[0] | key[1] | key[2]);
             if (zero)
                 g_zero_keys++;
-            if (!zero && g_ship_designs_fix) { // BUG-0724: the host's own ship design, under a key of ours
-                bool pending = false;
-                creations::Key hk = creations::host_design({key[0], key[1], key[2]}, creations::kMkUfo, &pending);
-                if (pending) {
-                    g_design_waits++;
-                    continue; // asked the host: the mirror comes with its answer (a later cycle)
+            if (!zero && g_ship_designs_fix) { // BUG-0724: the leader's own ship design, under a key of ours
+                uint8_t leader_pid = (guest_led_body && guest_led()) ? g_leader : 0;
+                bool remapped = false;
+                if (leader_pid > 0) {
+                    // Guest-led fleet: creations::host_design is Client-only (and only remaps Host designs).
+                    // Match leader_pid's (or another player's) own UFO creation first (already remapped to 0x7C......).
+                    auto try_player_ufo = [&](uint8_t pid) -> bool {
+                        creations::Key orig = creations::player_orig(pid, creations::kUfo);
+                        creations::Key pk = creations::player_key(pid, creations::kUfo);
+                        if (!pk.instance || !creations::key_known(pk))
+                            return false;
+                        if (key[0] != orig.instance && key[0] != pk.instance)
+                            return false;
+                        if (pk.instance != key[0])
+                            g_designs_used++;
+                        key[0] = pk.instance; key[1] = pk.type; key[2] = pk.group;
+                        return true;
+                    };
+                    remapped = try_player_ufo(leader_pid);
+                    if (!remapped && C.sess) {
+                        for (const auto& pl : C.sess->players())
+                            if (pl.id != leader_pid && try_player_ufo(pl.id)) {
+                                remapped = true;
+                                break;
+                            }
+                    }
+                    if (!remapped) {
+                        uint32_t grp = key[2] ? key[2] : 0x40656200u;
+                        uint32_t typ = key[1] ? key[1] : 0x476A98C7u;
+                        uint32_t lp = creations::local_preview_instance(key[0], grp);
+                        if (lp && lp != key[0] && creations::key_known({lp, typ, grp})) {
+                            key[0] = lp; key[1] = typ; key[2] = grp;
+                            g_designs_used++;
+                            remapped = true;
+                        }
+                    }
                 }
-                if (hk.instance != key[0])
-                    g_designs_used++;
-                key[0] = hk.instance; key[1] = hk.type; key[2] = hk.group;
+                if (!remapped && !is_host()) {
+                    bool pending = false;
+                    creations::Key hk = creations::host_design({key[0], key[1], key[2]}, creations::kMkUfo, &pending);
+                    if (pending) {
+                        g_design_waits++;
+                        continue; // asked the host: the mirror comes with its answer (a later cycle)
+                    }
+                    if (hk.instance != key[0])
+                        g_designs_used++;
+                    key[0] = hk.instance; key[1] = hk.type; key[2] = hk.group;
+                }
             }
             bool have_key = zero ? !g_zero_key_fix : creations::key_known({key[0], key[1], key[2]});
             bool known = have_key;
@@ -1137,6 +1177,8 @@ static void guest_state(net::Reader& r, bool guest_led_body = false)
                 continue;
             m.u = u;
             g_mirror_of[u] = id;
+            if (m.max_hp > 0.f)
+                F<float>(u, kMaxHp) = m.max_hp;
             float pp[3] = {p.x, p.y, p.z}, qq[4] = {q.x, q.y, q.z, q.w};
             vcall<void>((uint8_t*)u + kLoco, 0x44 / 4, (const float*)pp, (const float*)qq); // Teleport
             g_created++;
@@ -1243,6 +1285,8 @@ static void guest_tick(double now)
         for (int i = 0; i < 4; i++)
             nr[i] = q[i];
         F<uint8_t>(m.u, kAtDest) = 1;
+        if (m.max_hp > 0.f)
+            F<float>(m.u, kMaxHp) = m.max_hp;
         F<float>(m.u, kHp) = m.hp > 0 ? m.hp : 1;
     }
     if (!here && !g_mirrors.empty()) {

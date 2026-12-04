@@ -3,6 +3,9 @@
 #include "captain_logic.h"
 #include "gamefixes.h"
 #include "lineage_cells.h"
+#include "savestrip.h"
+#include "space_ext.h"
+#include "space_rivals.h"
 #include "species_line_core.h"
 
 namespace creations {
@@ -45,7 +48,7 @@ constexpr uint8_t kAskDesign = 6, kOwnDesign = 7, kDesignNotOwn = 8;
 // the host's world owns is never the own one (a pinned one is ignored, an own creation under such
 // a key is used under its shared remapped key), and the co-op window offers "the world's own".
 
-uintptr_t a_GetDb, a_OpNew, a_DbCtor, a_RmPtr, a_SetSpecies, a_GetEmpire, a_CellPreload;
+uintptr_t a_GetDb, a_OpNew, a_DbCtor, a_RmPtr, a_SetSpecies, a_GetEmpire, a_SetSpacecraft, a_CellPreload;
 
 // ---- own creations (My Creations = EditorSaves.package) ----
 std::wstring g_es_path, g_dir; // EditorSaves.package and our folder next to it
@@ -62,7 +65,7 @@ constexpr uint32_t kNoEpoch = 0xFFFFFFFFu;
 static uint32_t g_choice_epoch[kKinds] = {kNoEpoch, kNoEpoch, kNoEpoch}; // stage world of the choice (host)
 static uint32_t choice_epoch_now(int k)
 {
-    return game::stage_epoch(k == 1 ? modes::kCell : modes::kCreature);
+    return game::stage_epoch(k == 1 ? modes::kCell : k == 2 ? modes::kSpace : modes::kCreature);
 }
 bool g_chosen[kKinds]; // the player chose (even "none")
 static uint32_t g_replace_gen[kKinds];  // bumped on editor "Save & Replace" (same instanceId, new content)
@@ -426,12 +429,18 @@ static Key cell_key()
     return {k[0], k[1], k[2]};
 }
 
+static uint8_t* player_empire()
+{
+    uint8_t* emp = game::mode_id() == modes::kSpace && a_GetEmpire ? cdecl_call<uint8_t*>(a_GetEmpire) : nullptr;
+    return emp && skg::readable(emp + 0xB8, 12) ? emp : nullptr;
+}
+
 static Key ufo_key()
 {
-    void* emp = game::mode_id() == modes::kSpace && a_GetEmpire ? cdecl_call<void*>(a_GetEmpire) : nullptr;
+    uint8_t* emp = player_empire();
     if (!emp)
         return {};
-    auto* k = (uint32_t*)((uint8_t*)emp + 0xB8); // cEmpire::mUFOKey
+    auto* k = (uint32_t*)(emp + 0xB8); // cEmpire::mUFOKey
     return {k[0], k[1], k[2]};
 }
 
@@ -1603,13 +1612,13 @@ Option mine(Kind k)
                                                                 : cell_key();
         return {a, "", true}; // shown as "the world's own"
     }
-    if (chosen && k != kUfo) { // the ship is always the own empire's
+    if (chosen && (k != kUfo || g_choice[k].instance)) {
         for (auto& o : g_opts[k])
-            if (o.key == g_choice[k])
+            if (o.key == g_choice[k] || (k == kUfo && o.key.instance == g_choice[k].instance))
                 return o;
         if (const char* pn = g_diet_premades_fix ? diet_premade_name(g_choice[k]) : nullptr)
             return {g_choice[k], pn}; // BUG-1476
-        return {g_choice[k], g_choice[k].instance ? hex(g_choice[k].instance) : ""};
+        return {g_choice[k], g_choice[k].instance ? hex(g_choice[k].instance) : "", false};
     }
     auto named = [&](const Key& a) -> Option {
         for (auto& o : g_opts[k])
@@ -3435,6 +3444,169 @@ static void bar_tick()
     }
 }
 
+// ---- explicit Space UFO choice (coop.creations choose ufo <hex> / F9) ----
+// Applies an explicitly chosen UFO to player_empire()->mUFOKey via SporeCoop::Empire_SetSpacecraftKey.
+// On a guest in Space Together (or whenever a 0x7C...... remapped key is applied), savestrip hooks
+// restore the world's original mUFOKey while saving so foreign or remapped keys never leak into a save.
+static Key g_ufo_orig;
+static Key g_ufo_applied;
+static Key g_ufo_apply_want;
+static uint32_t g_ufo_epoch = 0;
+static double g_ufo_since = 0;
+static bool g_ufo_orig_read = false;
+static bool g_ufo_saving = false;
+static bool g_ufo_apply_queued = false;
+static bool g_ufo_was_in_space = false;
+static bool g_ufo_in_editor = false;
+static bool g_ufo_adopt_after_editor = false;
+static bool g_ufo_restore_orig = false;
+
+static void ufo_apply_task(void*)
+{
+    g_ufo_apply_queued = false;
+    bool restore = g_ufo_restore_orig;
+    g_ufo_restore_orig = false;
+    if (g_ufo_saving || !g_ufo_apply_want.instance || game::mode_id() != modes::kSpace ||
+        !C.sess || !C.sess->connected())
+        return;
+    uint8_t* emp = player_empire();
+    if (!emp)
+        return;
+    Key cur = ufo_key();
+    if (cur == g_ufo_apply_want) {
+        g_ufo_applied = restore ? Key{} : g_ufo_apply_want;
+        return;
+    }
+    if (!restore && !g_ufo_orig_read && cur.instance) {
+        g_ufo_orig = cur;
+        g_ufo_orig_read = true;
+    }
+    uint32_t rk[3] = {g_ufo_apply_want.instance, g_ufo_apply_want.type, g_ufo_apply_want.group};
+    if (a_SetSpacecraft)
+        thiscall<void>(a_SetSpacecraft, emp, (const uint32_t*)rk);
+    else
+        memcpy(emp + 0xB8, rk, 12);
+    g_ufo_applied = restore ? Key{} : g_ufo_apply_want;
+    H->log(M, SK_INFO, "creations: %s spaceship %08X/%08X/%08X on cEmpire::mUFOKey (orig %08X)",
+           restore ? "restored original" : "applied chosen", g_ufo_apply_want.instance, g_ufo_apply_want.type,
+           g_ufo_apply_want.group, g_ufo_orig.instance);
+}
+
+static void apply_own_ufo(double now)
+{
+    if (g_ufo_saving || g_ufo_apply_queued || !C.sess || !C.sess->connected())
+        return;
+    uint32_t m = game::mode_id();
+    if (m == modes::kEditor || m == modes::kEdit) {
+        if (g_ufo_was_in_space)
+            g_ufo_in_editor = true;
+        return;
+    }
+    if (m != modes::kSpace) {
+        if (m != modes::kLoad && m != modes::kScenario) {
+            g_ufo_was_in_space = false;
+            g_ufo_in_editor = false;
+            g_ufo_adopt_after_editor = false;
+        }
+        return;
+    }
+    g_ufo_was_in_space = true;
+    uint32_t ep = game::stage_epoch(modes::kSpace);
+    if (g_ufo_in_editor) {
+        g_ufo_in_editor = false;
+        g_ufo_adopt_after_editor = true;
+        g_ufo_epoch = ep;
+        g_ufo_since = now;
+    } else if (ep != g_ufo_epoch) {
+        g_ufo_epoch = ep;
+        g_ufo_since = now;
+        g_ufo_orig = {};
+        g_ufo_orig_read = false;
+        g_ufo_applied = {};
+        g_ufo_adopt_after_editor = false;
+    }
+    uint8_t* emp = player_empire();
+    if (!emp)
+        return;
+    Key cur = ufo_key();
+    if (!g_ufo_orig_read && cur.instance) {
+        g_ufo_orig = cur;
+        g_ufo_orig_read = true;
+    }
+    if (g_ufo_adopt_after_editor) {
+        if (explicitly_chosen(kUfo) && cur.instance && !(cur == g_ufo_applied) && !(cur == g_ufo_orig)) {
+            // Player saved a new ship in the Space Ship Editor: drop the older explicit choice
+            // so we do not revert the newly edited ship.
+            g_chosen[kUfo] = false;
+            g_choice[kUfo] = {};
+            g_ufo_applied = {};
+            g_ufo_adopt_after_editor = false;
+            g_last_check = 0;
+            H->log(M, SK_INFO, "creations: Space editor saved ship %08X; cleared previous explicit UFO choice",
+                   cur.instance);
+            return;
+        }
+        if (now - g_ufo_since < 2.0)
+            return;
+        g_ufo_adopt_after_editor = false;
+    }
+    if (now - g_ufo_since < 2.0)
+        return;
+    if (!explicitly_chosen(kUfo)) {
+        if (g_ufo_applied.instance) {
+            if (cur == g_ufo_applied && g_ufo_orig.instance && !(cur == g_ufo_orig) && key_exists(g_ufo_orig)) {
+                g_ufo_apply_want = g_ufo_orig;
+                g_ufo_restore_orig = true;
+                g_ufo_apply_queued = true;
+                H->run_outside_frame(ufo_apply_task, nullptr);
+            } else {
+                g_ufo_applied = {};
+            }
+        }
+        return;
+    }
+    Key want = own_key_here(kUfo);
+    if (!want.instance || !key_exists(want))
+        return;
+    if (cur == want) {
+        g_ufo_applied = want;
+        return;
+    }
+    g_ufo_apply_want = want;
+    g_ufo_restore_orig = false;
+    g_ufo_apply_queued = true;
+    H->run_outside_frame(ufo_apply_task, nullptr);
+}
+
+static void ufo_save_start()
+{
+    if (!g_ufo_applied.instance || !g_ufo_orig.instance || g_ufo_applied == g_ufo_orig)
+        return;
+    bool remapped = (g_ufo_applied.instance & 0xFF000000u) == 0x7C000000u;
+    bool guest_together = C.sess && C.sess->role() == net::Role::Client &&
+                          !spaceext::rivals() && !spacerivals::active();
+    if (!remapped && !guest_together)
+        return;
+    uint8_t* emp = player_empire();
+    if (emp && ufo_key() == g_ufo_applied) {
+        uint32_t rk[3] = {g_ufo_orig.instance, g_ufo_orig.type, g_ufo_orig.group};
+        memcpy(emp + 0xB8, rk, 12);
+        g_ufo_saving = true;
+    }
+}
+
+static void ufo_save_end()
+{
+    if (!g_ufo_saving)
+        return;
+    uint8_t* emp = player_empire();
+    if (emp && ufo_key() == g_ufo_orig) {
+        uint32_t rk[3] = {g_ufo_applied.instance, g_ufo_applied.type, g_ufo_applied.group};
+        memcpy(emp + 0xB8, rk, 12);
+    }
+    g_ufo_saving = false;
+}
+
 // ---- api ----
 bool init(const SkHost* host, SkMod* mod, Ctx ctx)
 {
@@ -3448,9 +3620,11 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_SetSpecies = H->sym("Simulator::cCreatureAnimal::SetSpecies");
     a_SpeciesMgr = H->sym("Editors::cSpeciesManager::Get");
     a_GetEmpire = H->sym("Simulator::GetPlayerEmpire");
+    a_SetSpacecraft = H->sym("SporeCoop::Empire_SetSpacecraftKey");
     a_CellPreload = H->sym("Simulator::Cell::PreloadModel");
     a_BarPtr = H->sym("SporeCoop::AbilityBar_ptr");
     a_BarRebuild = H->sym("SporeCoop::AbilityBar_Rebuild");
+    savestrip::add_save_hooks(ufo_save_start, ufo_save_end);
     captain_init(); // BUG-1279: the property list save guard
     library_init(); // BUG-0873: persistent shared creations library
     return a_GetDb && a_OpNew && a_DbCtor && a_RmPtr;
@@ -3793,6 +3967,7 @@ void tick(double now)
     alias_tick(); // BUG-0200 (first: a key the avatar is about to play loses its alias before SetSpecies)
     if (!adopting)
         apply_own_avatar();
+    apply_own_ufo(now);
     player_species_tick(); // BUG-0508
     bar_tick(); // BUG-0358
     captain_tick(now); // BUG-1279, BUG-1262
@@ -3990,6 +4165,28 @@ void on_session_end()
     g_cell_rebuilding = false;
     g_was_in_editor = false;
     g_adopt_until = 0;
+    if (g_ufo_applied.instance && g_ufo_orig.instance && !(g_ufo_applied == g_ufo_orig)) {
+        bool remapped = (g_ufo_applied.instance & 0xFF000000u) == 0x7C000000u;
+        bool guest_together = C.sess && C.sess->role() == net::Role::Client &&
+                              !spaceext::rivals() && !spacerivals::active();
+        if (remapped || guest_together) {
+            if (uint8_t* emp = player_empire(); emp && ufo_key() == g_ufo_applied) {
+                uint32_t rk[3] = {g_ufo_orig.instance, g_ufo_orig.type, g_ufo_orig.group};
+                memcpy(emp + 0xB8, rk, 12);
+            }
+        }
+    }
+    g_ufo_orig = {};
+    g_ufo_applied = {};
+    g_ufo_apply_want = {};
+    g_ufo_epoch = 0;
+    g_ufo_since = 0;
+    g_ufo_orig_read = false;
+    g_ufo_saving = false;
+    g_ufo_was_in_space = false;
+    g_ufo_in_editor = false;
+    g_ufo_adopt_after_editor = false;
+    g_ufo_restore_orig = false;
 }
 // BUG-1289: a choice made outside a world waits for the world of this session only
 static void late_reset()
@@ -4042,6 +4239,10 @@ void choose(Kind k, const Key& key)
     g_chosen[k] = true;
     g_choice[k] = key;
     g_choice_epoch[k] = choice_epoch_now(k);
+    if (k == kUfo) {
+        g_ufo_adopt_after_editor = false;
+        g_opts_read = -100; // re-read EditorSaves immediately in case the chosen ship was just saved
+    }
     // BUG-1289: outside a world (no world name, or the galaxy menu, whose name is still the planet played before) a
     // choice records no world: it holds for the next stage world of this session and is recorded there (late_tick)
     g_choice_unbound[k] = g_late_fix && k != kUfo && key.instance &&
@@ -4170,7 +4371,7 @@ std::string trace_line(Kind k)
     Option o = mine(k);
     bool other_world = guest && g_choice_world_fix && g_chosen[k] && k != kUfo && g_choice[k].instance && !choice_here(k);
     const char* origin = other_world ? "the world's default (the choices.ini creation is of another world, BUG-0638)"
-                         : g_chosen[k] && k != kUfo ? (g_choice[k].instance ? "choices.ini" : "choices.ini: the world's own")
+                         : g_chosen[k] && (k != kUfo || g_choice[k].instance) ? (g_choice[k].instance ? "choices.ini" : "choices.ini: the world's own")
                          : k == kUfo                ? "own empire"
                          : guest && !g_opts[k].empty() && g_guest_world_fix ? (world_record(k, modes::current_world()) ? "this world's record (worlds.ini)" : "the world's species (no own one played in this world)")
                          : guest && !g_opts[k].empty() ? "newest own creation"

@@ -20,16 +20,19 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <map>
 #include <set>
 
+#include "creations.h"
 #include "game.h"
 #include "modes.h"
 #include "savestrip.h"
 #include "space_ext.h"
+#include "species_line.h"
 #include "store.h"
 #include "world.h"
 #include "space_logic.h"
@@ -65,7 +68,7 @@ static uintptr_t a_StarMgr, a_NextPol, a_GetEmpire, a_CreateEmpire, a_EmpireInit
     a_Save, a_Expand, a_PlayerEmpire, a_Color, a_NounMgr, a_GetData, a_MissionCb[4], a_SetState, a_StartRaid,
     a_Context, a_ActivePlanet, a_RequirePlanets, a_AllCities, a_GetPlanets, a_AddCivData, a_GetPlayer, a_FlagsAt, a_AllUFOs, a_TakeDamage, a_PlayerUFO, a_SpacePlayerData,
     a_SpaceGame, a_NearRebuild, a_NearVt, a_TransferStar, a_GameAlloc, a_CityName, a_CityCtor, a_AddCityData,
-    a_BuildingReserve;
+    a_BuildingReserve, a_PickCreation;
 
 // ---- what each mirror changed (to undo it exactly) ----
 struct StarSnap {
@@ -101,10 +104,19 @@ struct Mirror {
     std::map<uint32_t, PlanetSnap> planets;
     std::map<uint32_t, std::string> skipped; // PlanetID -> why not mirrored
     std::map<uint32_t, uint8_t> raids;       // the owner's raids now: PlanetID -> bombers
+    // partner species, UFO key and culture-set designs applied to m.emp (cleared on reset_empire)
+    void* species_set = nullptr;
+    bool species_is_partner = false;
+    uint32_t species_key_seen = 0;
+    uint32_t ufo_key_seen = 0;
+    uint32_t ufo_set[3] = {};
+    std::map<uint32_t, std::array<uint32_t, 3>> culture_orig;
+    std::map<uint32_t, std::array<uint32_t, 3>> culture_set;
 };
 static std::map<std::string, Mirror> g_m;
 static bool g_ok, g_hold;            // g_hold: no apply (unmirrored for a save, until g_reapply_at)
-static double g_reapply_at, g_next_sync, g_next_raid_scan, g_last_raids_sent;
+static double g_reapply_at, g_next_sync, g_next_raid_scan, g_last_raids_sent, g_next_appearance_check;
+static bool g_line_reg = species::on_change("space.allies", [](uint8_t) { g_next_sync = 0; });
 static uint32_t g_roster_seen = ~0u;
 static uint32_t g_saves, g_unmirrors, g_applies, g_raids_started, g_raids_won, g_raids_completed, g_growth_blocked;
 static std::vector<uint32_t> g_my_raids_sent;
@@ -372,6 +384,13 @@ static void reset_empire(Mirror& m)
     m.pol = 0;
     m.contact_before = 0;
     m.rel_on = spaceext::Relation::Ally;
+    m.species_set = nullptr;
+    m.species_is_partner = false;
+    m.species_key_seen = 0;
+    m.ufo_key_seen = 0;
+    memset(m.ufo_set, 0, sizeof m.ufo_set);
+    m.culture_orig.clear();
+    m.culture_set.clear();
     g_reload_resets++;
     if (g_snap_world_fix && !m.applied && !m.planets.empty()) { // BUG-0838: the old galaxy's snapshots go with it
         g_snaps_dropped += (uint32_t)m.planets.size();
@@ -718,6 +737,113 @@ static std::string blocked(Mirror& m, uint32_t planet, void*& rec, void*& star)
     return "";
 }
 
+static bool is_temp_instance(uint32_t inst)
+{
+    uint32_t hi = inst & 0xFF000000u;
+    return (hi == 0x7B000000u || hi == 0x7C000000u || hi == 0x7D000000u) && (inst & 0x00FFFFFFu) != 0;
+}
+
+// Resolve partner pid's own species profile (Civ/Tribe/Creature species line, then creations::player_species),
+// falling back to player_empire()'s species only while the partner's species is not ready yet.
+static void* resolve_partner_species(uint8_t pid, bool& from_partner)
+{
+    from_partner = false;
+    if (pid < net::kMaxPlayers) {
+        if (species::own_mode()) {
+            creations::Key sk = species::key(pid, species::Stage::Civ);
+            if (sk.instance && creations::key_known(sk)) {
+                if (void* sp = game::species_by_key({sk.instance, sk.type, sk.group})) {
+                    game::model_baked({sk.instance, sk.type, sk.group}, true);
+                    from_partner = true;
+                    return sp;
+                }
+            }
+        }
+        creations::Key ck = creations::player_key(pid, creations::kCreature);
+        if (ck.instance && creations::key_known(ck)) {
+            if (void* sp = creations::player_species(pid)) {
+                game::model_baked({ck.instance, ck.type, ck.group}, true);
+                from_partner = true;
+                return sp;
+            }
+        }
+    }
+    return player_empire() ? thiscall<void*>(a_GetSpecies, player_empire()) : nullptr;
+}
+
+// Apply partner species, spacecraft key (cEmpire::mUFOKey +0xB8), and building/vehicle designs
+// (cEmpire::mCultureSet +0x108) to the mirror empire.
+static void apply_mirror_appearance(Mirror& m, bool force_species)
+{
+    if (!m.emp)
+        return;
+    bool from_partner = false;
+    void* want_sp = resolve_partner_species(m.id, from_partner);
+    if (want_sp && (force_species || want_sp != m.species_set)) {
+        thiscall<void>(a_SetSpecies, m.emp, want_sp);
+        m.species_set = want_sp;
+        m.species_is_partner = from_partner;
+    }
+    m.species_key_seen = m.id < net::kMaxPlayers ? creations::player_key(m.id, creations::kCreature).instance : 0;
+    str_assign((uint8_t*)m.emp + 0x3C, utf16(empire_name(m))); // SetSpeciesProfile renames it
+
+    if (m.id < net::kMaxPlayers && readable((uint8_t*)m.emp + 0xB8, 12)) {
+        creations::Key uk = creations::player_key(m.id, creations::kUfo);
+        if (uk.instance && creations::key_known(uk)) {
+            m.ufo_key_seen = uk.instance;
+            creations::Model um = creations::ensure_model(uk, creations::kMkUfo);
+            if (um.key.instance) {
+                uint32_t k[3] = {um.key.instance, um.key.type, um.key.group};
+                if (memcmp((uint8_t*)m.emp + 0xB8, k, 12) != 0)
+                    memcpy((uint8_t*)m.emp + 0xB8, k, 12);
+                memcpy(m.ufo_set, k, 12);
+            }
+        }
+    }
+
+    if (m.id < net::kMaxPlayers && a_PickCreation && readable((uint8_t*)m.emp + 0x108, 0x20)) {
+        for (uint32_t did : species::design_ids(m.id)) {
+            creations::Key dk = species::design(m.id, did);
+            if (!dk.instance || !creations::key_known(dk))
+                continue;
+            creations::ModelKind mk = dk.type == 0x2399BE55u ? creations::kMkBuilding : creations::kMkVehicle;
+            creations::Model dm = creations::ensure_model(dk, mk);
+            if (!dm.key.instance)
+                continue;
+            std::array<uint32_t, 3> want_k = {dm.key.instance, dm.key.type, dm.key.group};
+            uint32_t* slot = thiscall<uint32_t*>(a_PickCreation, (uint8_t*)m.emp + 0x108, did);
+            if (!readable(slot, 12))
+                continue;
+            if (!m.culture_orig.count(did))
+                m.culture_orig[did] = {slot[0], slot[1], slot[2]};
+            if (slot[0] != want_k[0] || slot[1] != want_k[1] || slot[2] != want_k[2]) {
+                slot[0] = want_k[0];
+                slot[1] = want_k[1];
+                slot[2] = want_k[2];
+                m.culture_set[did] = want_k;
+            }
+        }
+        // Restore any design entry that the partner cleared or that is no longer active (e.g. host mode).
+        for (auto it = m.culture_set.begin(); it != m.culture_set.end();) {
+            uint32_t did = it->first;
+            creations::Key dk = species::design(m.id, did);
+            if (dk.instance && creations::key_known(dk)) {
+                ++it;
+                continue;
+            }
+            if (auto oit = m.culture_orig.find(did); oit != m.culture_orig.end()) {
+                uint32_t* slot = thiscall<uint32_t*>(a_PickCreation, (uint8_t*)m.emp + 0x108, did);
+                if (readable(slot, 12)) {
+                    slot[0] = oit->second[0];
+                    slot[1] = oit->second[1];
+                    slot[2] = oit->second[2];
+                }
+            }
+            it = m.culture_set.erase(it);
+        }
+    }
+}
+
 static void apply(Mirror& m)
 {
     if (!g_ok || !spaceext::in_space() || !star_mgr() || !player_empire())
@@ -789,13 +915,9 @@ static void apply(Mirror& m)
     }
     for (void* rec : own_todo)
         add_planet_own(m, rec);
-    // the empire's species (citizens, buildings, the ships; also the species key of each of its
-    // stars): the player's own (the same save in the usual session; the partner's species is not in
-    // my files otherwise)
-    if (first || m.stars.size() != stars_before)
-        if (void* sp = thiscall<void*>(a_GetSpecies, player_empire()))
-            thiscall<void>(a_SetSpecies, m.emp, sp);
-    str_assign((uint8_t*)m.emp + 0x3C, utf16(empire_name(m))); // SetSpeciesProfile renames it
+    // Apply partner's own species, spacecraft key (+0xB8), and building/vehicle designs (+0x108);
+    // falls back to player_empire()'s species only until partner's species arrives.
+    apply_mirror_appearance(m, first || m.stars.size() != stars_before);
     if (first) {
         set_relation(m, true);
         m.rel_on = m.rel;
@@ -831,6 +953,13 @@ using Save_t = void(SK_THISCALL*)(void*, const char16_t*, int);
 static Save_t o_Save;
 static void SK_THISCALL h_Save(void* mgr, const char16_t* name, int flag)
 {
+    struct LandedSaveStrip {
+        void* emp = nullptr;
+        bool had_ufo = false;
+        uint32_t ufo_prev[3] = {};
+        std::vector<std::pair<uint32_t*, std::array<uint32_t, 3>>> culture_prev;
+        std::vector<std::pair<void*, std::array<uint32_t, 3>>> star_prev;
+    } landed_strip;
     bool any = false;
     for (auto& [n, m] : g_m)
         any |= m.applied;
@@ -852,6 +981,50 @@ static void SK_THISCALL h_Save(void* mgr, const char16_t* name, int flag)
                 g_hold = true;
                 g_reapply_at = H->time_seconds() + 3.0;
             }
+            // Strip temporary 0x7B/0x7C/0x7D keys from the landed mirror empire during SaveGame
+            // so no foreign creation keys leak into the save file.
+            if (landed && landed->emp) {
+                landed_strip.emp = landed->emp;
+                void* pe = player_empire();
+                uint32_t fallback_ufo[3] = {};
+                if (pe && readable((uint8_t*)pe + 0xB8, 12) && !is_temp_instance(F<uint32_t>(pe, 0xB8)))
+                    memcpy(fallback_ufo, (uint8_t*)pe + 0xB8, 12);
+                if (readable((uint8_t*)landed->emp + 0xB8, 12) && is_temp_instance(F<uint32_t>(landed->emp, 0xB8))) {
+                    memcpy(landed_strip.ufo_prev, (uint8_t*)landed->emp + 0xB8, 12);
+                    memcpy((uint8_t*)landed->emp + 0xB8, fallback_ufo, 12);
+                    landed_strip.had_ufo = true;
+                }
+                if (a_PickCreation && readable((uint8_t*)landed->emp + 0x108, 0x20)) {
+                    for (const auto& kv : landed->culture_set) {
+                        uint32_t did = kv.first;
+                        uint32_t* slot = thiscall<uint32_t*>(a_PickCreation, (uint8_t*)landed->emp + 0x108, did);
+                        if (!readable(slot, 12) || !is_temp_instance(slot[0]))
+                            continue;
+                        landed_strip.culture_prev.push_back({slot, {slot[0], slot[1], slot[2]}});
+                        auto oit = landed->culture_orig.find(did);
+                        if (oit != landed->culture_orig.end() && !is_temp_instance(oit->second[0])) {
+                            slot[0] = oit->second[0];
+                            slot[1] = oit->second[1];
+                            slot[2] = oit->second[2];
+                        } else {
+                            slot[0] = slot[1] = slot[2] = 0;
+                        }
+                    }
+                }
+                uint32_t fallback_sp[3] = {};
+                void* pe_sp = pe ? thiscall<void*>(a_GetSpecies, pe) : nullptr;
+                if (pe_sp && readable((uint8_t*)pe_sp + 0x504, 12) && !is_temp_instance(F<uint32_t>(pe_sp, 0x504)))
+                    memcpy(fallback_sp, (uint8_t*)pe_sp + 0x504, 12);
+                for (const auto& [sid, z] : landed->stars) {
+                    void* s = spacecoop::star_record(sid);
+                    if (!s || !readable((uint8_t*)s + 0x74, 12) || !is_temp_instance(F<uint32_t>(s, 0x74)))
+                        continue;
+                    std::array<uint32_t, 3> prev = {F<uint32_t>(s, 0x74), F<uint32_t>(s, 0x78), F<uint32_t>(s, 0x7C)};
+                    landed_strip.star_prev.push_back({s, prev});
+                    const uint32_t* rep = (z.species[0] && !is_temp_instance(z.species[0])) ? z.species : fallback_sp;
+                    memcpy((uint8_t*)s + 0x74, rep, 12);
+                }
+            }
         } else {
             unapply_all();
             g_hold = true;
@@ -863,6 +1036,19 @@ static void SK_THISCALL h_Save(void* mgr, const char16_t* name, int flag)
     savestrip::world_save(true); // BUG-1315: the save hooks and the key filter from the save's first byte on
     o_Save(mgr, name, flag);
     savestrip::world_save(false);
+    if (landed_strip.emp) {
+        if (landed_strip.had_ufo && readable((uint8_t*)landed_strip.emp + 0xB8, 12))
+            memcpy((uint8_t*)landed_strip.emp + 0xB8, landed_strip.ufo_prev, 12);
+        for (const auto& [slot, prev] : landed_strip.culture_prev)
+            if (readable(slot, 12)) {
+                slot[0] = prev[0];
+                slot[1] = prev[1];
+                slot[2] = prev[2];
+            }
+        for (const auto& [s, prev] : landed_strip.star_prev)
+            if (readable((uint8_t*)s + 0x74, 12))
+                memcpy((uint8_t*)s + 0x74, prev.data(), 12);
+    }
     // BUG-0225: the game wrote the file synchronously (<name>.tmp, then its own rename; the function
     // returns nothing, docs/re/space.md#space-owed-refund-identity). An empty name writes nothing.
     if (name && *name) {
@@ -926,6 +1112,30 @@ static bool mirror_pol(uint32_t pol)
         if (m.emp && m.pol == pol)
             return true;
     return false;
+}
+
+// Partner player id owning a mirror empire political id (-1 if none).
+int owner_of_pol(uint32_t pol)
+{
+    if (pol == 0 || pol == 0xFFFFFFFFu)
+        return -1;
+    for (auto& [n, m] : g_m)
+        if (m.emp && m.applied && m.pol == pol && m.id < net::kMaxPlayers)
+            return (int)m.id;
+    return -1;
+}
+
+// Partner player id owning a planet mirrored under allies.own_star (-1 if none).
+int owner_of_own_mirror_planet(uint32_t planet)
+{
+    if (!planet)
+        return -1;
+    for (auto& [n, m] : g_m) {
+        auto it = m.planets.find(planet);
+        if (it != m.planets.end() && it->second.on && it->second.own && m.id < net::kMaxPlayers)
+            return (int)m.id;
+    }
+    return -1;
 }
 
 // BUG-0197 x BUG-0195: a partner's colony I show as one of my empire (allies.own_star) is the
@@ -1211,6 +1421,19 @@ static void tick(double now)
         g_next_raid_scan = now + 1.0;
         raids_tick(now);
         H->run_outside_frame([](void*) { watch_raids(); helper_raids(); flush_pending_defended(); }, nullptr);
+    }
+    if (!g_hold && spaceext::connected() && now >= g_next_appearance_check) {
+        g_next_appearance_check = now + 1.0;
+        for (const auto& [n, m] : g_m) {
+            if (!m.applied || m.id >= net::kMaxPlayers)
+                continue;
+            uint32_t ck = creations::player_key(m.id, creations::kCreature).instance;
+            uint32_t uk = creations::player_key(m.id, creations::kUfo).instance;
+            if ((!m.species_is_partner && ck) || ck != m.species_key_seen || (uk && uk != m.ufo_key_seen)) {
+                g_next_sync = 0;
+                break;
+            }
+        }
     }
     uint32_t ch = spacemap::roster_changes();
     if (ch == g_roster_seen && now < g_next_sync)
@@ -2146,6 +2369,7 @@ static bool init(const SkHost* h, SkMod* m)
     a_CityCtor = S("SporeCoop::cCityData_ctor");
     a_AddCityData = S("SporeCoop::cCivData_AddCityData");
     a_BuildingReserve = S("SporeCoop::cCityData_BuildingReserve");
+    a_PickCreation = S("Simulator::cCultureSet::PickCreation");
     uintptr_t need[] = {a_StarMgr, a_NextPol, a_GetEmpire, a_CreateEmpire, a_EmpireInit, a_AddStar, a_SetHomeStar,
                         a_AddPlanet, a_SetSpecies, a_GetSpecies, a_PlanetTech, a_FillPlanet, a_MapErase, a_MapAt,
                         a_HomeStarMap, a_RelMgr, a_RelMap, a_RelData, a_RelReset, a_AllyAdd, a_AllyRemove,

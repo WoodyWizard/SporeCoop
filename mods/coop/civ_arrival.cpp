@@ -624,6 +624,9 @@ static bool g_guest_ufo_orig_read = false;
 static bool g_guest_ufo_applied = false;
 static bool g_guest_ufo_saving = false;
 static bool g_guest_ufo_apply_queued = false;
+static bool g_guest_was_in_space = false;
+static bool g_guest_in_space_editor = false;
+static bool g_guest_adopt_after_editor = false;
 static unsigned g_guest_ufo_sets = 0;
 static unsigned g_guest_ufo_saves = 0;
 
@@ -674,36 +677,84 @@ static void guest_ufo_apply_task(void*)
 
 static void guest_ufo_tick(double now)
 {
-    if (!g_pending_guest_ufo.i || !g_ship_fix || g_guest_ufo_saving || g_guest_ufo_apply_queued)
+    if (!g_ship_fix || g_guest_ufo_saving || g_guest_ufo_apply_queued)
+        return;
+    if (!g_sess.connected() || g_sess.role() != net::Role::Client)
+        return;
+    uint32_t m = game::mode_id();
+    if (m == modes::kEditor || m == modes::kEdit) {
+        if (g_guest_was_in_space)
+            g_guest_in_space_editor = true;
+        return;
+    }
+    if (m != modes::kSpace) {
+        if (m != modes::kLoad && m != modes::kScenario) {
+            g_guest_was_in_space = false;
+            g_guest_in_space_editor = false;
+            g_guest_adopt_after_editor = false;
+        }
+        return;
+    }
+    g_guest_was_in_space = true;
+    if (mode_switch_pending() || world::load_queued())
+        return;
+    if (creations::explicitly_chosen(creations::kUfo))
         return;
     if (now < g_guest_ufo_next)
         return;
     g_guest_ufo_next = now + 0.5;
-    if (!g_sess.connected() || g_sess.role() != net::Role::Client)
-        return;
-    uint32_t m = game::mode_id();
-    if (m != modes::kSpace)
-        return;
-    if (mode_switch_pending() || world::load_queued())
-        return;
     uint32_t ep = game::stage_epoch(modes::kSpace);
-    if (ep != g_guest_ufo_epoch) {
+    if (g_guest_in_space_editor) {
+        // Guest returned from an editor opened in Space (e.g. Spaceship Editor/Outfitter),
+        // not a Host world reload: preserve g_guest_ufo_orig and adopt any edited ship into
+        // g_pending_guest_ufo instead of overwriting mUFOKey with an older ship.
+        g_guest_in_space_editor = false;
+        g_guest_adopt_after_editor = true;
+        g_guest_ufo_epoch = ep;
+        g_guest_ufo_since = now;
+    } else if (ep != g_guest_ufo_epoch) {
         g_guest_ufo_epoch = ep;
         g_guest_ufo_since = now;
         g_guest_ufo_orig = {};
         g_guest_ufo_orig_read = false;
         g_guest_ufo_applied = false;
+        g_guest_adopt_after_editor = false;
     }
-    if (now - g_guest_ufo_since < 2.0)
-        return; // let Space settle before refreshing the spacecraft model
     uint8_t* e = guest_player_empire();
     if (!e)
         return;
     GuestUfoKey cur = read_empire_ufo(e);
-    if (!g_guest_ufo_orig_read) {
+    if (!g_guest_ufo_orig_read && cur.i) {
         g_guest_ufo_orig = cur;
         g_guest_ufo_orig_read = true;
     }
+    if (g_guest_adopt_after_editor) {
+        if (cur.i && !ufo_same(cur, g_pending_guest_ufo) && !ufo_same(cur, g_guest_ufo_orig)) {
+            g_pending_guest_ufo = cur;
+            g_guest_ufo_applied = true;
+            g_guest_adopt_after_editor = false;
+            LOG("civ ship editor: adopted guest's edited Space ship %08X/%08X/%08X (world's %08X, BUG-1531)",
+                cur.i, cur.t, cur.g, g_guest_ufo_orig.i);
+            return;
+        }
+        if (now - g_guest_ufo_since < 2.0)
+            return;
+        g_guest_adopt_after_editor = false;
+        if (cur.i && ufo_same(cur, g_pending_guest_ufo)) {
+            g_guest_ufo_applied = true;
+            return;
+        }
+        if (cur.i && ufo_same(cur, g_guest_ufo_orig) && g_pending_guest_ufo.i) {
+            // Guest returned from Space editor with the original world ship selected: do not revert it.
+            g_pending_guest_ufo = {};
+            g_guest_ufo_applied = false;
+            return;
+        }
+    }
+    if (!g_pending_guest_ufo.i)
+        return;
+    if (now - g_guest_ufo_since < 2.0)
+        return; // let Space settle before refreshing the spacecraft model
     if (ufo_same(cur, g_pending_guest_ufo)) {
         g_guest_ufo_applied = true;
         return;
@@ -819,6 +870,8 @@ void civ_ship_editor_result(const void* data)
         g_guest_ufo_orig_read = false;
         g_guest_ufo_applied = false;
         g_guest_ufo_epoch = 0;
+        g_guest_in_space_editor = false;
+        g_guest_adopt_after_editor = false;
     }
     LOG("civ ship editor: result type=%08X key=%08X/%08X/%08X cancelled=%d (BUG-1531)", type_id, key[0], key[1], key[2],
         (int)cancelled);
@@ -900,6 +953,9 @@ static void ship_reset()
     g_guest_ufo_applied = false;
     g_guest_ufo_saving = false;
     g_guest_ufo_epoch = 0;
+    g_guest_was_in_space = false;
+    g_guest_in_space_editor = false;
+    g_guest_adopt_after_editor = false;
     g_ship.on_session_end();
     if (g_ship.phase != ship_editor::Phase::Open)
         g_ship_queued = false;

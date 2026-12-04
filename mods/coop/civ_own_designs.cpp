@@ -15,9 +15,57 @@
 #include "civ_rivals.h"
 #include "designs.h"
 #include "savestrip.h"
+#include "space_ext.h"
+#include "space_map.h"
+#include "space_rivals.h"
 #include "species_line.h"
 
+namespace spaceallies {
+int owner_of_pol(uint32_t pol);
+int owner_of_own_mirror_planet(uint32_t planet);
+} // namespace spaceallies
+
 namespace civ {
+
+// Resolve the owning player id (0..kMaxPlayers-1, or 0xFF for NPC/unknown) of a city or vehicle
+// on a Space planet surface by its political id and current planet id.
+uint8_t space_owner_of_pol(uint32_t pol, uint32_t planet_id)
+{
+    if (!C.sess || !C.sess->connected() || pol == 0 || pol == 0xFFFFFFFFu)
+        return 0xFF;
+    // 1. Partner's space_allies mirror empire (maps mirror pol -> partner pid, including Host=0 in Rivals).
+    int mp = spaceallies::owner_of_pol(pol);
+    if (mp >= 0 && mp < net::kMaxPlayers)
+        return (uint8_t)mp;
+    // 2. Local player's own Space empire.
+    static uintptr_t a_emp_id = H ? H->sym("Simulator::GetPlayerEmpireID") : 0;
+    uint32_t my_pol = a_emp_id ? skg::cdecl_call<uint32_t>(a_emp_id) : 0xFFFFFFFFu;
+    if (my_pol == 0 || my_pol == 0xFFFFFFFFu || pol != my_pol)
+        return 0xFF;
+    // 2a. Partner's colony in my own star system (allies.own_star / add_planet_own, BUG-0543).
+    if (planet_id) {
+        int own_m = spaceallies::owner_of_own_mirror_planet(planet_id);
+        if (own_m >= 0 && own_m < net::kMaxPlayers)
+            return (uint8_t)own_m;
+    }
+    // 2b. On Host, local player_empire() belongs to Host (0).
+    if (is_host())
+        return 0;
+    // 2c. On Guest in Space Rivals, Guest owns its own player_empire().
+    if (spaceext::rivals() || spacerivals::active())
+        return C.sess->my_id();
+    // 2d. On Guest in Space Together, planets in Host's roster are shared (Host 0);
+    //     colonies founded solely by Guest belong to Guest (me).
+    if (planet_id) {
+        if (const spacemap::Roster* hr = spacemap::roster_of(0)) {
+            for (const auto& col : hr->colonies)
+                if (col.planet == planet_id)
+                    return 0;
+            return C.sess->my_id();
+        }
+    }
+    return 0xFF;
+}
 
 static bool g_fix = true;
 COOP_FIX("civ.own_designs", "BUG-1274", g_fix,
@@ -163,6 +211,7 @@ static void sweep()
     if (!g_ok || g_in_save || (!in_civ && !in_space_planet) || !nm() || !(is_host() || is_guest()))
         return;
     std::unordered_set<void*> seen; // the live objects (a record of one left alone now stays: its save strip)
+    uint32_t planet_id = in_space_planet ? (C.space_place() & 0x3FFFFFFFu) : 0;
     if (in_civ) {
         for (void* v : player_vehicles()) {
             seen.insert(v);
@@ -171,9 +220,19 @@ static void sweep()
                 continue; // moved by the planner, or not in the tables (yet)
             reconcile(v, o, vehicle_did(v), false);
         }
+    } else if (in_space_planet) {
+        for (void* v : all_vehicles()) {
+            if (!v || IsBadReadPtr(v, kVPurpose + 4))
+                continue;
+            seen.insert(v);
+            uint8_t o = space_owner_of_pol(pol_of(v), planet_id);
+            if (planner_moves(v) || (o == 0xFF && !g_own.count(v)))
+                continue;
+            reconcile(v, o, vehicle_did(v), false);
+        }
     }
     for (void* city : all_cities()) {
-        uint8_t o = owner_of_city(city);
+        uint8_t o = in_space_planet ? space_owner_of_pol(pol_of(city), planet_id) : owner_of_city(city);
         bool skip = o == 0xFF || o == 0xFE || planner_holds_city(city);
         for (void* b : vec_of((uint8_t*)city + kCityBuildings)) {
             if (!b)
@@ -189,6 +248,8 @@ static void sweep()
 
 void own_designs_tick(double now)
 {
+    if (game::mode_id() == modes::kSpace)
+        species_tick(now); // Space planet colony citizens wear their colony owner's species too
     if (now - g_sweep_at < 0.25)
         return;
     g_sweep_at = now;
@@ -280,9 +341,14 @@ void own_designs_save(bool start)
             memcpy(mk, it->second.ours_key, 12); // (a zero culture key: the type and group too)
         }
     };
-    if (m == modes::kCiv)
+    if (m == modes::kCiv) {
         for (void* v : player_vehicles())
             each(v, vehicle_did(v));
+    } else if (m == modes::kSpace) {
+        for (void* v : all_vehicles())
+            if (v && !IsBadReadPtr(v, kVPurpose + 4))
+                each(v, vehicle_did(v));
+    }
     for (void* city : all_cities())
         for (void* b : vec_of((uint8_t*)city + kCityBuildings))
             if (b)
@@ -307,7 +373,7 @@ void own_designs_session_end()
             g_back++;
         }
     };
-    for (void* v : player_vehicles())
+    for (void* v : (game::mode_id() == modes::kSpace ? all_vehicles() : player_vehicles()))
         each(v);
     for (void* city : all_cities())
         for (void* b : vec_of((uint8_t*)city + kCityBuildings))
@@ -339,8 +405,17 @@ static bool save_key_filter(uint32_t k[3])
             if (w.instance != k[0] || w.type != k[1] || w.group != k[2])
                 continue;
             uint32_t ck[3] = {};
-            if (!designs::culture_key(did, ck))
-                memset(ck, 0, sizeof ck);
+            if (!designs::culture_key(did, ck)) {
+                bool found_orig = false;
+                for (auto& [o, r] : g_own)
+                    if (r.ours == k[0]) {
+                        memcpy(ck, r.orig, 12);
+                        found_orig = true;
+                        break;
+                    }
+                if (!found_orig)
+                    memset(ck, 0, sizeof ck);
+            }
             memcpy(k, ck, sizeof ck);
             g_save_filtered++;
             return true;
@@ -419,9 +494,13 @@ std::string own_designs_debug(const std::vector<std::string>& a)
     }
     // the list: every vehicle of the player civilization and every building of a player's city
     std::string out;
-    for (void* v : player_vehicles()) {
+    bool in_sp = game::mode_id() == modes::kSpace && C.space_place && (C.space_place() & 0x40000000u);
+    uint32_t sp_planet = in_sp ? (C.space_place() & 0x3FFFFFFFu) : 0;
+    for (void* v : (in_sp ? all_vehicles() : player_vehicles())) {
         uint16_t id = 0;
-        if (is_host()) {
+        if (in_sp) {
+            id = 0;
+        } else if (is_host()) {
             HvRef h = hv_find(v);
             id = h ? h.id : 0;
         } else {
@@ -429,7 +508,7 @@ std::string own_designs_debug(const std::vector<std::string>& a)
             id = g ? g.id : 0;
         }
         auto it = g_own.find(v);
-        uint8_t o = owner_of_vehicle(v);
+        uint8_t o = in_sp ? space_owner_of_pol(pol_of(v), sp_planet) : owner_of_vehicle(v);
         snprintf(b, sizeof b, "  ownveh #%u %p owner=%d purpose=%d loco=%d did=%08X model=%08X culture=%08X hp=%.1f max=%.1f mtype=%08X mgroup=%08X\n",
                  id, v, o == 0xFF ? -1 : (int)o, F<int>(v, kVPurpose), F<int>(v, kVLoco), vehicle_did(v), model_key(v)[0],
                  it == g_own.end() ? 0u : it->second.orig[0], F<float>(v, kVHp), F<float>(v, 0x534), model_key(v)[1],
@@ -438,7 +517,7 @@ std::string own_designs_debug(const std::vector<std::string>& a)
     }
     int ci = 0;
     for (void* city : nm() ? all_cities() : std::vector<void*>{}) {
-        uint8_t o = owner_of_city(city);
+        uint8_t o = in_sp ? space_owner_of_pol(pol_of(city), sp_planet) : owner_of_city(city);
         int hi = host_index_of_city(city);
         for (void* bl : vec_of((uint8_t*)city + kCityBuildings)) {
             if (!bl || !building_did(bl))

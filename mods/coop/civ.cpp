@@ -705,8 +705,8 @@ static int SK_THISCALL h_UIMessage(void* self, void* win, const uint8_t* msg)
                     C.feed("this city belongs to " + C.sess->name_of(owner));
                 return 1;
             }
-            if (loco >= 0 && is_guest() && !local_play() && host_index_of_city(city) >= 0) {
-                request_buy(city, loco); // the host builds it and pays from the shared treasury
+            if (loco >= 0 && is_guest() && host_index_of_city(city) >= 0) {
+                request_buy(city, loco); // the host builds it and pays (held via g_held while host is away, BUG-0693)
                 return 1;
             }
         }

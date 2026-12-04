@@ -3618,27 +3618,59 @@ struct AwaySnap {
     game::Key key;
     net::Vec3 pos;
     net::Quat rot;
+    float hp = 0.f;
+    bool my_pack = false;
+};
+struct AwayPackMember {
+    void* c = nullptr;
+    uint32_t serial = 0;
 };
 static std::vector<AwaySnap> g_away_snap;
+static std::vector<AwayPackMember> g_away_pack_locals;
 static double g_away_snap_at = -100;
 static uint32_t g_away_snap_epoch = 0;
 static bool g_was_guest = false;      // BUG-0412: this game mirrored the host's NPCs in its last frame
 static bool g_leave_locals_due = false; // BUG-0412: the session ended: hand the proxies over next frame
 static uint32_t g_leave_locals = 0;
-static void away_snapshot(double now)
+static void clear_away_pack_locals(bool remove_creatures)
+{
+    if (g_away_pack_locals.empty())
+        return;
+    auto list = std::move(g_away_pack_locals);
+    g_away_pack_locals.clear();
+    if (!remove_creatures || !game::in_creature_stage())
+        return;
+    void* posse = a_PosseGet ? skg::cdecl_call<void*>(a_PosseGet) : nullptr;
+    for (const auto& m : list) {
+        if (!m.c || !game::creature_listed(m.c) || game::object_serial(m.c) != m.serial)
+            continue;
+        if (posse && o_PosseRemove && game::pack_member(m.c))
+            o_PosseRemove(posse, m.c, 1, 0);
+        if (!game::is_destroyed(m.c) && !game::destroy_pending(m.c))
+            game::destroy_creature(m.c);
+    }
+}
+static void away_snapshot(double now, bool force = false)
 {
     static double s_last = -100;
-    if (now - s_last < 0.5)
+    if (!force && now - s_last < 0.5)
         return;
     s_last = now;
+    uint8_t me = C.sess ? C.sess->my_id() : 0;
     std::vector<AwaySnap> v;
     for (auto [id, pe, px] : px_walk()) {
         if (!px_live(pe) || px.killed || !px_alive(pe) || game::is_dead(pe.ref.p) || game::destroy_pending(pe.ref.p))
             continue;
+        auto ow = g_guest_pack_owners.find(id);
+        bool my_pack = (ow != g_guest_pack_owners.end() && ow->second == me) || g_guest_my_pack.count(id) != 0 ||
+                       (ow == g_guest_pack_owners.end() && game::pack_member(pe.ref.p));
         void* h = game::herd_of(pe.ref.p);
-        if (!h || !game::herd_nest(h)) // a herd of our own: no nest of the game to go on in
+        if (!my_pack && (!h || !game::herd_nest(h))) // a herd of our own: no nest of the game to go on in
             continue;
-        v.push_back({px.key, game::position(pe.ref.p), game::orientation(pe.ref.p)});
+        float hp = game::health(pe.ref.p);
+        if (!(hp > 0.f) || !std::isfinite(hp))
+            hp = px.health;
+        v.push_back({px.key, game::position(pe.ref.p), game::orientation(pe.ref.p), hp, my_pack});
     }
     if (v.empty()) // the host's world change took them (its menu): keep the last ones seen
         return;
@@ -3664,28 +3696,54 @@ static void* nest_herd_of(void* species)
         &f);
     return f.found;
 }
-static void away_locals(double now)
+static void away_locals(double now, bool track_away_pack = false)
 {
-    unsigned made = 0, skipped = 0;
+    unsigned made = 0, pack_made = 0, skipped = 0;
+    void* posse = a_PosseGet ? skg::cdecl_call<void*>(a_PosseGet) : nullptr;
     if (now - g_away_snap_at > 15.0) // the host's NPCs went long ago (another world, a load)
         skipped = (unsigned)g_away_snap.size();
     else
         for (auto& sn : g_away_snap) {
             void* species = game::species_by_key(sn.key);
             void* h = species ? nest_herd_of(species) : nullptr;
+            if (!h && sn.my_pack && species) {
+                h = game::own_herd_for(species);
+                if (!h)
+                    h = game::create_herd(sn.pos, species);
+            }
             void* c = h ? game::spawn_creature(sn.pos, species, h) : nullptr;
             if (!c) {
                 skipped++;
                 continue;
             }
             game::teleport(c, sn.pos, sn.rot);
+            if (sn.hp > 0.f && std::isfinite(sn.hp)) {
+                float mh = game::max_health(c);
+                game::set_health(c, mh > 0.f ? std::min(sn.hp, mh) : sn.hp);
+            }
+            if (sn.my_pack) {
+                if (skg::readable((uint8_t*)c + 0xE84, 4) && !*(void**)((uint8_t*)c + 0xE84)) {
+                    static uintptr_t set_tun = H->sym("SporeCoop::cCreatureBase_SetTuning");
+                    void* av = game::avatar();
+                    void* t = av && skg::readable((uint8_t*)av + 0xE84, 4) ? *(void**)((uint8_t*)av + 0xE84) : nullptr;
+                    if (set_tun && t)
+                        skg::thiscall<void>(set_tun, c, t);
+                }
+                if (posse && a_PosseAdd && !game::pack_member(c)) {
+                    if (skg::thiscall<bool>(a_PosseAdd, posse, c)) {
+                        pack_made++;
+                        if (track_away_pack)
+                            g_away_pack_locals.push_back({c, game::object_serial(c)});
+                    }
+                }
+            }
             made++;
         }
     g_away_snap.clear();
     g_away_snap_at = -100;
     g_away_locals += made;
-    H->log(M, SK_INFO, "creature: the host left: %u of its NPCs shown here go on as NPCs of this game (%u not)", made,
-           skipped);
+    H->log(M, SK_INFO, "creature: the host left: %u of its NPCs shown here go on as NPCs of this game (%u pack, %u not)",
+           made, pack_made, skipped);
 }
 
 static void tick_frame(double now)
@@ -3739,14 +3797,18 @@ static void tick_frame(double now)
         if (hold)
             away = false; // (no states come: they stand as during a pause; the stale drop waits for the states)
         if (away && !g_host_away) { // the host's NPCs stand frozen and nothing removes them: go
+            if (game::in_creature_stage())
+                away_snapshot(now, true);
             std::vector<uint16_t> ids;
             for (auto [id, pe, px] : px_walk())
                 ids.push_back(id);
             g_away_proxies += (uint32_t)ids.size();
-            away_locals(now);
             for (uint16_t id : ids)
                 destroy_proxy(id);
             g_herds.clear();
+            away_locals(now, true);
+        } else if (!away && g_host_away) {
+            clear_away_pack_locals(true);
         }
         g_host_away = away;
         if (!away) {
@@ -3853,6 +3915,7 @@ void on_world_change()
     g_guest_pack_owners.clear();
     g_guest_my_pack.clear();
     g_guest_pack_ptr.clear();
+    clear_away_pack_locals(false);
     teamplay::reset();
     for (auto& [g, ks] : g_known)
         ks.clear(); // host re-sends spawns
@@ -3886,6 +3949,7 @@ void on_session_end()
     g_pack_save_suspended.clear();
     g_pack_dirty = false;
     g_guest_pack_owners.clear();
+    clear_away_pack_locals(false);
     // BUG-0412: a guest that leaves plays on in this world: its game takes over the NPCs it showed
     // (the snapshot of away_snapshot, at most 0.5 s old; away_locals runs next frame, outside the
     // session's update)

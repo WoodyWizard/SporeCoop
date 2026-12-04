@@ -23,6 +23,8 @@
 
 namespace civ {
 
+uint8_t space_owner_of_pol(uint32_t pol, uint32_t planet_id);
+
 bool g_fix_own_species = true;
 COOP_FIX("civ.own_species", "BUG-1273", g_fix_own_species,
          "civ: the citizens of a city a guest owns (captured, given, dealt) are of that guest's species on every game");
@@ -61,7 +63,31 @@ static uint32_t g_hook_calls, g_answered, g_resyncs, g_checks, g_line_misses, g_
 
 // the player's Civ species on this game (species::key: the same key on every game, registered here). The host (and a
 // guest playing the host's creature, creature.mode host) has none: its cities keep the civilization's species.
-static creations::Key line_key(uint8_t pid) { return species::key(pid, species::Stage::Civ); }
+static creations::Key line_key(uint8_t pid)
+{
+    creations::Key k = species::key(pid, species::Stage::Civ);
+    if (!k.instance && game::mode_id() == modes::kSpace && pid > 0) {
+        creations::Key c = creations::player_key(pid, creations::kCreature);
+        creations::Key host = creations::player_key(0, creations::kCreature);
+        bool hosts = c == host || c == creations::player_orig(0, creations::kCreature);
+        if (species::creation_counts(species::Stage::Creature, c.instance, creations::key_known(c), hosts))
+            k = c;
+    }
+    return k;
+}
+
+static bool in_space_planet()
+{
+    return g_ok && C.sess && C.sess->connected() && game::mode_id() == modes::kSpace && C.space_place &&
+           (C.space_place() & 0x40000000u);
+}
+static bool species_active() { return active() || in_space_planet(); }
+static uint8_t city_owner_now(void* city)
+{
+    if (in_space_planet())
+        return space_owner_of_pol(pol_of(city), C.space_place() & 0x3FFFFFFFu);
+    return owner_of_city(city);
+}
 
 static bool own_mode() { return g_fix_own_species && species::own_mode(); }
 // BUG-1315: the world's species of Civ for the save's key filter: the player civilization's
@@ -78,9 +104,9 @@ static bool g_line_reg = species::on_change("civ.own_species", [](uint8_t) { g_l
 // the species the owner's line gives a city (null: the game's own answer)
 static void* owner_species(void* city)
 {
-    if (!own_mode() || game::mode_id() != modes::kCiv)
+    if (!own_mode() || !species_active())
         return nullptr;
-    int o = civlogic::citizen_line_owner(owner_of_city(city), true, net::kMaxPlayers);
+    int o = civlogic::citizen_line_owner(city_owner_now(city), true, net::kMaxPlayers);
     if (o < 0)
         return nullptr; // (the shared capital is its founder's: the civilization's)
     if (g_line[o].prof && !g_line[o].baked && g_fix_own_species_bake) {
@@ -162,7 +188,7 @@ static void* citizen_mgr()
 static void check_task(void*)
 {
     g_check_queued = false;
-    if (!active() || !a_CitizensSync)
+    if (!species_active() || !a_CitizensSync)
         return;
     double now = H->time_seconds();
     if (now - g_line_at >= kLineEvery) {
@@ -195,7 +221,7 @@ static void check_task(void*)
     g_resync_at = now;
     g_resyncs++;
     H->log(M, SK_INFO, "civ: city %d (owner %u): its citizens take the species %p (civ.own_species; pool %d, special %u)",
-           host_index_of_city(city), (unsigned)owner_of_city(city), want, (int)differs, (unsigned)extra.size());
+           host_index_of_city(city), (unsigned)city_owner_now(city), want, (int)differs, (unsigned)extra.size());
     if (differs)
         thiscall<void>(a_CitizensSync, mgr, false); // the game's own sync: count and species (no owner / order reset)
     if (a_SetSpeciesProfile)
@@ -239,14 +265,33 @@ static void species_save_start()
 {
     g_stripped.clear();
     g_save_starts++;
-    void* pc = g_fix_own_species_save && a_CitySpecies && game::mode_id() == modes::kCiv ? player_civ() : nullptr;
-    if (!pc) {
+    skg::ResourceKey world{};
+    if (g_fix_own_species_save && a_CitySpecies) {
+        uint32_t m = game::mode_id();
+        if (m == modes::kCiv) {
+            if (void* pc = player_civ())
+                world = F<skg::ResourceKey>(pc, kCivSpeciesKey);
+        } else if (m == modes::kSpace) {
+            static uintptr_t a_emp = H ? H->sym("Simulator::GetPlayerEmpire") : 0;
+            static uintptr_t a_emp_sp = H ? H->sym("Simulator::cEmpire::GetSpeciesProfile") : 0;
+            void* emp = a_emp ? skg::cdecl_call<void*>(a_emp) : nullptr;
+            void* sp = emp && a_emp_sp ? thiscall<void*>(a_emp_sp, emp) : nullptr;
+            if (sp && !IsBadReadPtr(sp, 0x510))
+                world = F<skg::ResourceKey>(sp, 0x504);
+            if (!world.instance || species::is_line_key({world.instance, world.type, world.group})) {
+                creations::Key hk = creations::player_key(0, creations::kCreature);
+                if (hk.instance && !species::is_line_key(hk))
+                    world = {hk.instance, hk.type, hk.group};
+            }
+        }
+    }
+    if (!world.instance) {
         g_save_nociv++;
         return;
     }
     struct U {
         skg::ResourceKey world;
-    } u{F<skg::ResourceKey>(pc, kCivSpeciesKey)};
+    } u{world};
     game::for_each_object(
         [](void* o, uint32_t noun, void* p) {
             if (noun != kCitizenNoun || game::is_destroyed(o) || IsBadReadPtr(o, game::kSpeciesKeyOff + 12))
@@ -308,9 +353,9 @@ std::string species_debug()
                      (int)g_line[i].baked);
             s += b;
         }
-    if (!active())
-        return s + "not in a Civ session\n";
-    void* pc = player_civ();
+    if (!species_active())
+        return s + "not in a Civ or Space planet session\n";
+    void* pc = game::mode_id() == modes::kCiv ? player_civ() : nullptr;
     snprintf(b, sizeof b, "civ species key=%08X\n", pc ? F<uint32_t>(pc, kCivSpeciesKey) : 0u);
     s += b;
     void* mgr = citizen_mgr();
@@ -318,7 +363,7 @@ std::string species_debug()
     if (city) {
         void* civ = F<void*>(city, kCityCiv);
         snprintf(b, sizeof b, "mgr city=%d owner=%d civ_key=%08X answer=%p citizens=%u\n", host_index_of_city(city),
-                 (int)owner_of_city(city), civ && !IsBadReadPtr(civ, kCivSpeciesKey + 4) ? F<uint32_t>(civ, kCivSpeciesKey) : 0u,
+                 (int)city_owner_now(city), civ && !IsBadReadPtr(civ, kCivSpeciesKey + 4) ? F<uint32_t>(civ, kCivSpeciesKey) : 0u,
                  thiscall<void*>(a_CitySpecies, city), (unsigned)vec_of((uint8_t*)mgr + kMgrCitizens).size());
         s += b;
     } else

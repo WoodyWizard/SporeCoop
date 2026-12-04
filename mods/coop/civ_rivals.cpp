@@ -236,12 +236,19 @@ static LocalSpend g_pending_diplo_spend;
 static double g_suppress_spend_until = -100.0;
 static double g_diplo_spend_hold_until = -100.0;
 
-// Host-side guest design sync tracking (BUG-1581: keep guest's custom vehicle/building designs in guest civ's culture map).
+// Host-side & guest-side own design/species sync tracking (BUG-1581: keep player's custom vehicle/building designs
+// and species key in their rival cCivilization while restoring originals during saves).
 struct AppliedDesign {
     uint32_t orig[3] = {};
     uint32_t applied[3] = {};
 };
+struct AppliedSpecies {
+    uint32_t pol = 0;
+    uint32_t orig[3] = {};
+    uint32_t applied[3] = {};
+};
 static std::map<std::pair<uint8_t, uint32_t>, AppliedDesign> g_applied_designs; // (pid, design_id) -> keys
+static AppliedSpecies g_guest_my_species;                                       // guest: my_civ mSpeciesKey (+0x268)
 static bool g_designs_dirty = true;
 static double g_last_design_sync = -100.0;
 
@@ -520,18 +527,38 @@ static void ensure_civ_vehicle_designs(void* civ, uint8_t pid, int specialty)
         if (!did)
             continue;
         uint32_t* cur = thiscall<uint32_t*>(civ::a_DesignKey, civ, (int)did);
+        // 1. Prefer the player's own design from species line even if the NPC nation already holds a generic key.
+        creations::Key sk = species::design(pid, did);
+        if (!sk.instance && is_guest() && pid == my_id() && species::own_mode())
+            sk = species::own_design(did);
+        if (sk.instance) {
+            if (cur && cur[0] == sk.instance && cur[1] == sk.type && cur[2] == sk.group)
+                continue;
+            auto map_key = std::make_pair(pid, did);
+            auto it = g_applied_designs.find(map_key);
+            AppliedDesign rec;
+            if (it != g_applied_designs.end()) {
+                rec = it->second;
+            } else if (cur) {
+                rec.orig[0] = cur[0];
+                rec.orig[1] = cur[1];
+                rec.orig[2] = cur[2];
+            }
+            rec.applied[0] = sk.instance;
+            rec.applied[1] = sk.type;
+            rec.applied[2] = sk.group;
+            thiscall<void>(a_CivSetDesign, civ, did, rec.applied);
+            g_applied_designs[map_key] = rec;
+            g_st.designs_synced++;
+            if (H && M)
+                H->log(M, SK_INFO,
+                       "civ_rivals: applied player %u own vehicle design 0x%08X -> %08X (spec=%d loco=%d, BUG-1581)",
+                       (unsigned)pid, (unsigned)did, (unsigned)sk.instance, specialty, loco);
+            continue;
+        }
         if (cur && (cur[0] || cur[1] || cur[2]))
             continue; // already has a design
         uint32_t pick[3] = {0, 0, 0};
-        // 1. Prefer the player's own design from species line if registered here
-        creations::Key sk = species::design(pid, did);
-        if (!sk.instance && is_guest() && pid == my_id())
-            sk = species::own_design(did);
-        if (sk.instance) {
-            pick[0] = sk.instance;
-            pick[1] = sk.type;
-            pick[2] = sk.group;
-        }
         // 2. Fallback: copy a valid design of the same VehicleDesignId from host/other live civs on the planet
         bool wait_host = false;
         bool copied_remapped_host = false;
@@ -635,6 +662,112 @@ static void host_sync_guest_designs(double now)
     }
 }
 
+static void guest_sync_own_species_and_designs(void* my_civ, uint32_t my_pol, double now)
+{
+    if (!is_guest() || !active() || g_in_save || !my_civ || !my_pol)
+        return;
+    uint8_t me = my_id();
+    if (me >= kMaxPlayers)
+        return;
+
+    // 1. Sync Guest's own Civ/Creature species key into my_civ (+0x268) so portraits, planner, and diplomacy UI
+    // show Guest's own species instead of the original NPC nation's species.
+    if (a_CivSetSpeciesKey && skg::readable(my_civ, kCivSpeciesKey + 12)) {
+        if (!species::own_mode()) {
+            if (g_guest_my_species.pol == my_pol && g_guest_my_species.applied[0]) {
+                const uint32_t* cur = &F<uint32_t>(my_civ, kCivSpeciesKey);
+                if (cur[0] == g_guest_my_species.applied[0]) {
+                    skg::ResourceKey rk{g_guest_my_species.orig[0], g_guest_my_species.orig[1],
+                                        g_guest_my_species.orig[2]};
+                    thiscall<void>(a_CivSetSpeciesKey, my_civ, &rk);
+                }
+                g_guest_my_species = AppliedSpecies{};
+                g_species_applied[me] = creations::Key{};
+            }
+        } else {
+            creations::Key want = species::own_key(species::Stage::Civ);
+            if (!want.instance)
+                want = species::key(me, species::Stage::Civ);
+            if (!want.instance)
+                want = creations::own_here(creations::kCreature);
+            if (want.instance) {
+                const uint32_t* cur = &F<uint32_t>(my_civ, kCivSpeciesKey);
+                if (cur[0] != want.instance || cur[1] != want.type || cur[2] != want.group) {
+                    if (g_guest_my_species.pol != my_pol) {
+                        g_guest_my_species = AppliedSpecies{};
+                        g_guest_my_species.pol = my_pol;
+                        g_guest_my_species.orig[0] = cur[0];
+                        g_guest_my_species.orig[1] = cur[1];
+                        g_guest_my_species.orig[2] = cur[2];
+                    }
+                    skg::ResourceKey rk{want.instance, want.type, want.group};
+                    thiscall<void>(a_CivSetSpeciesKey, my_civ, &rk);
+                    g_guest_my_species.applied[0] = want.instance;
+                    g_guest_my_species.applied[1] = want.type;
+                    g_guest_my_species.applied[2] = want.group;
+                    g_species_applied[me] = want;
+                    if (H && M)
+                        H->log(M, SK_INFO,
+                               "civ_rivals: synced guest own species %08X onto my_civ pol=0x%08X (orig %08X)",
+                               want.instance, (unsigned)my_pol, g_guest_my_species.orig[0]);
+                } else {
+                    g_species_applied[me] = want;
+                }
+            }
+        }
+    }
+
+    // 2. Populate Guest's own building & vehicle designs into my_civ's cCultureSet so planner/HUD previews and
+    // newly placed buildings use Guest's creations (stripped back to originals during saves).
+    if (!a_CivSetDesign || !civ::a_DesignKey || !species::own_mode())
+        return;
+    if (!g_designs_dirty && g_swap_applied && now - g_last_design_sync < 1.0)
+        return;
+    g_designs_dirty = false;
+    g_last_design_sync = now;
+
+    std::set<uint32_t> dids = {0x99E92F05u, 0x4E3F7777u, 0x47C10953u, 0x72C49181u}; // hall, house, factory, ent
+    if (civ::a_DesignId) {
+        for (int spec = 0; spec <= 2; spec++)
+            for (int loco = 0; loco <= 2; loco++)
+                if (uint32_t d = (uint32_t)skg::cdecl_call<int>(civ::a_DesignId, spec, loco))
+                    dids.insert(d);
+    }
+    for (uint32_t d : species::design_ids(me))
+        if (d)
+            dids.insert(d);
+
+    for (uint32_t did : dids) {
+        creations::Key sk = species::design(me, did);
+        if (!sk.instance)
+            sk = species::own_design(did);
+        if (!sk.instance)
+            continue;
+        auto map_key = std::make_pair(me, did);
+        auto it = g_applied_designs.find(map_key);
+        uint32_t* cur = thiscall<uint32_t*>(civ::a_DesignKey, my_civ, (int)did);
+        if (it != g_applied_designs.end() && it->second.applied[0] == sk.instance && cur && cur[0] == sk.instance)
+            continue;
+        AppliedDesign rec;
+        if (it != g_applied_designs.end()) {
+            rec = it->second;
+        } else if (cur) {
+            rec.orig[0] = cur[0];
+            rec.orig[1] = cur[1];
+            rec.orig[2] = cur[2];
+        }
+        rec.applied[0] = sk.instance;
+        rec.applied[1] = sk.type;
+        rec.applied[2] = sk.group;
+        thiscall<void>(a_CivSetDesign, my_civ, did, rec.applied);
+        g_applied_designs[map_key] = rec;
+        g_st.designs_synced++;
+        if (H && M)
+            H->log(M, SK_INFO, "civ_rivals: synced guest own design 0x%08X -> %08X into my_civ pol=0x%08X",
+                   (unsigned)did, (unsigned)sk.instance, (unsigned)my_pol);
+    }
+}
+
 static void save_guest_designs_strip(bool start)
 {
     if (!civ::nm())
@@ -652,6 +785,17 @@ static void save_guest_designs_strip(bool start)
                 sk[0] = g_species_applied[0].instance;
                 sk[1] = g_species_applied[0].type;
                 sk[2] = g_species_applied[0].group;
+            }
+        }
+    }
+    // Strip Guest's own species key on my_civ during save so nothing foreign leaks into saves.
+    if (is_guest() && g_guest_my_species.pol && g_guest_my_species.applied[0]) {
+        if (void* mc = civ_by_pol(g_guest_my_species.pol); mc && skg::readable(mc, kCivSpeciesKey + 12)) {
+            uint32_t* sk = &F<uint32_t>(mc, kCivSpeciesKey);
+            if (start && sk[0] == g_guest_my_species.applied[0]) {
+                memcpy(sk, g_guest_my_species.orig, 12);
+            } else if (!start && sk[0] == g_guest_my_species.orig[0] && sk[1] == g_guest_my_species.orig[1]) {
+                memcpy(sk, g_guest_my_species.applied, 12);
             }
         }
     }
@@ -982,6 +1126,41 @@ static void restore_perspective()
         if (void* cur = skg::cdecl_call<void*>(a_TerrainCursorGet))
             thiscall<void>(a_TerrainCursorSetObj, cur, (uint8_t*)orig_pc + kCivSelectable);
     }
+    // Outside temporary saves (leaving Civ Rivals / session end), restore my_civ's original species & designs.
+    if (!g_in_save) {
+        if (g_guest_my_species.pol && g_guest_my_species.applied[0]) {
+            if (void* mc = civ_by_pol(g_guest_my_species.pol); mc && skg::readable(mc, kCivSpeciesKey + 12)) {
+                uint32_t* sk = &F<uint32_t>(mc, kCivSpeciesKey);
+                if (sk[0] == g_guest_my_species.applied[0]) {
+                    if (a_CivSetSpeciesKey) {
+                        skg::ResourceKey rk{g_guest_my_species.orig[0], g_guest_my_species.orig[1],
+                                            g_guest_my_species.orig[2]};
+                        thiscall<void>(a_CivSetSpeciesKey, mc, &rk);
+                    } else {
+                        memcpy(sk, g_guest_my_species.orig, 12);
+                    }
+                }
+            }
+            g_guest_my_species = AppliedSpecies{};
+        }
+        if (civ::a_DesignKey && !g_applied_designs.empty()) {
+            uint8_t me = my_id();
+            for (auto it = g_applied_designs.begin(); it != g_applied_designs.end();) {
+                if (it->first.first != me) {
+                    ++it;
+                    continue;
+                }
+                if (me < kMaxPlayers && g_nations[me].assigned) {
+                    if (void* mc = civ_by_pol(g_nations[me].pol_id)) {
+                        uint32_t* slot = thiscall<uint32_t*>(civ::a_DesignKey, mc, (int)it->first.second);
+                        if (slot && skg::readable(slot, 12) && slot[0] == it->second.applied[0])
+                            memcpy(slot, it->second.orig, 12);
+                    }
+                }
+                it = g_applied_designs.erase(it);
+            }
+        }
+    }
 }
 
 static void apply_guest_perspective()
@@ -1005,6 +1184,8 @@ static void apply_guest_perspective()
     // BUG-1581: borrow +0x470 superweapon tools & +0x490 timers onto guest's NPC-origin civ so superweapon
     // targeting/HUD/firing never dereferences a null vector at 0x00BF18CA.
     ensure_guest_sw_tools(my_civ);
+    // Keep Guest's own species (+0x268) and owned building/vehicle designs synced on my_civ for UI/planner/diplomacy.
+    guest_sync_own_species_and_designs(my_civ, my_pol, now_s());
 
     // Sync authoritative wealth for guest's nation (zero NPC budgets so GetMoney == mWealth).
     // BUG-1581 / BUG-1625: NEVER overwrite mWealth while the city planner is open, while a planner
@@ -1160,6 +1341,7 @@ static void reset_state()
     g_host_sp_wait_since = -1.0;
     g_war_captured_from.clear();
     g_applied_designs.clear();
+    g_guest_my_species = AppliedSpecies{};
     g_designs_dirty = true;
     g_last_local_spend = LocalSpend{};
     g_pending_diplo_spend = LocalSpend{};

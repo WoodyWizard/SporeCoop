@@ -1227,11 +1227,45 @@ static void guest_sync_own_herd_species()
         if (target_herd)
             g_nests[me].herd = game::live_ref(target_herd, game::kHerdNoun);
     }
-    if (target_herd && readable(target_herd, 0x220) && game::herd_species(target_herd) != sp) {
-        field<void*>(target_herd, 0xA4) = sp;
-        if (H && M)
-            H->log(M, SK_INFO, "creature_rivals: synced guest nest herd %p species profile to avatar %08X",
-                   target_herd, game::species_instance(av));
+    if (target_herd && readable(target_herd, 0x220)) {
+        if (game::herd_species(target_herd) != sp) {
+            field<void*>(target_herd, 0xA4) = sp;
+            if (H && M)
+                H->log(M, SK_INFO, "creature_rivals: synced guest nest herd %p species profile to avatar %08X",
+                       target_herd, game::species_instance(av));
+        }
+        // Also update already-live adult local members of target_herd (e.g. during editor_away_play / local play)
+        // so Guest's nestmates immediately match Guest's evolved species while Host is in Editor.
+        if (!game::cinematic_playing() && (a_CreatureSetSpecies || a_CreatureSetSpeciesProfile)) {
+            void** mb = field<void**>(target_herd, 0x40);
+            void** me_end = field<void**>(target_herd, 0x44);
+            int count = (mb && me_end > mb && (me_end - mb) <= 64 &&
+                         readable(mb, (size_t)(me_end - mb) * sizeof(void*)))
+                            ? (int)(me_end - mb)
+                            : 0;
+            int updated = 0;
+            for (int i = 0; i < count; i++) {
+                void* m = mb[i];
+                if (!m || m == av || game::is_puppet(m) || !game::listed(m, 0x18EB45Eu) || game::is_dead(m))
+                    continue;
+                if (game::species_profile(m) == sp)
+                    continue;
+                int age = readable((const uint8_t*)m + 0xB34, 4) ? *(const int*)((const uint8_t*)m + 0xB34) : 1;
+                if (age != 1)
+                    continue;
+                if (a_CreatureSetSpecies) {
+                    thiscall<bool>(a_CreatureSetSpecies, m, sp, age, true);
+                    updated++;
+                } else if (a_CreatureSetSpeciesProfile) {
+                    thiscall<void>(a_CreatureSetSpeciesProfile, m, sp);
+                    updated++;
+                }
+            }
+            if (updated > 0 && H && M)
+                H->log(M, SK_INFO,
+                       "creature_rivals: updated %d live adult local nestmate(s) in herd %p to avatar species %08X",
+                       updated, target_herd, game::species_instance(av));
+        }
     }
 }
 

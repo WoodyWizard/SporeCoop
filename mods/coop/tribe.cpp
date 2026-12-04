@@ -2,6 +2,10 @@
 #include "tribe_internal.h"
 #include "tribe_rivals.h"
 #include "tribe_rivals_logic.h"
+
+namespace tribe_rivals {
+void request_away_baby_buy();
+}
 #include "party_difficulty.h"
 #include "tribe_logic.h"
 #include "call_guard.h"
@@ -2757,7 +2761,7 @@ static void SK_THISCALL h_BabyBorn(void* stage, float x, float y, float z)
             return;
         }
     }
-    if (on && is_guest() && !local_play() && (!g_guest.mirrors.empty() || tribe_rivals::wipe_recovery_active())) {
+    if (on && is_guest() && (!g_guest.mirrors.empty() || tribe_rivals::wipe_recovery_active())) {
         if (bought && buyer != C.sess->my_id()) { // BUG-0824: another player's purchase: the host makes it
             g_buys_other++;
             return;
@@ -2766,6 +2770,24 @@ static void SK_THISCALL h_BabyBorn(void* stage, float x, float y, float z)
             F<uint8_t>(stage, 0x3A3) = 1; // BUG-1571 / BUG-1573: keep Add Baby enabled when guest skips local o_BabyBorn
         if (tribe_rivals::active() && !tribe_rivals::can_local_buy_baby()) {
             H->log(M, SK_INFO, "tribe: guest skipped CMD_BABY at pop cap or insufficient food (BUG-1580)");
+            return;
+        }
+        if (local_play()) {
+            // Host is temporarily away (e.g. in an editor): queue the baby on Host so it persists on Host return
+            // AND run o_BabyBorn locally so Guest can use the baby immediately while Host is away.
+            if (tribe_rivals::active()) {
+                tribe_rivals::request_away_baby_buy();
+            } else {
+                net::Writer w;
+                w.u8(CMD_BABY); w.u8(0); w.u32(0);
+                write_target(w, Target{});
+                w.f32(x); w.f32(y); w.f32(z);
+                C.sess->send_reliable_to(0, net::MSG_TRIBE_CMD, w);
+                g_babies_sent++;
+                g_cmds_sent++;
+            }
+            g_babies_local++;
+            o_BabyBorn(stage, x, y, z);
             return;
         }
         net::Writer w;

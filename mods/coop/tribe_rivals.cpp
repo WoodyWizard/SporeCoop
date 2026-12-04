@@ -425,6 +425,7 @@ static std::vector<AwayOp> g_away_ops;
 static bool g_guest_was_away = false;
 static int32_t g_guest_away_food_base = 0;
 static int32_t g_guest_away_food_offset = 0;
+static int32_t g_away_buy_food = 0;
 static double g_guest_away_food_hold_until = -100.0;
 
 // Persistence (store.cpp "tribe.rivals" v2): player stable key -> political ID + village position
@@ -1832,7 +1833,7 @@ static bool host_in_editor_tribe_rivals()
 {
     uint32_t m = game::mode_id();
     return !active() && g_rivals_tribe_fix && is_host() && rivals::stage_is_rivals(rivals::Stage::Tribe) &&
-           (m == modes::kEditor || m == modes::kEdit);
+           (m == modes::kEditor || m == modes::kEdit || m == modes::kLoad);
 }
 
 static void host_apply_sell_tool(uint8_t from, int kind)
@@ -2098,6 +2099,39 @@ bool can_local_buy_baby()
     }
     int cur = std::max(live_tribe_members(mt), (int)tribe::members(mt).size());
     return can_spawn_tribe_baby(cur, tribe_hut_tier(mt), tribe_food(mt), 10).allowed;
+}
+
+void request_away_baby_buy()
+{
+    if (!active() || !is_guest())
+        return;
+    constexpr int32_t kBabyCost = 10;
+    if (void* mt = tribe_of_player(my_id())) {
+        if (!g_guest_was_away) {
+            g_guest_was_away = true;
+            g_guest_away_food_base = tribe_food(mt) + kBabyCost; // local click already deducted kBabyCost
+            g_guest_away_food_offset = 0;
+            g_away_buy_food = 0;
+        }
+        // Flush any positive away food delta ahead of BuyMember so Host's g_away_ops credits gathered
+        // food before handle_guest_baby verifies tribe_food(gt) >= 10.
+        int32_t pre_delta =
+            tribe_food(mt) + kBabyCost - g_guest_away_food_base - g_guest_away_food_offset + g_away_buy_food;
+        if (pre_delta > 0) {
+            int32_t clamped = std::min<int32_t>(500, pre_delta);
+            net::Writer fw;
+            write_food_sync(fw, {CustomOp::FoodDelta, my_id(), clamped, 0});
+            rivals::send_faction_to(0, rivals::Stage::Tribe, wire::rivals_faction::SK_STAGE_CUSTOM, fw);
+            g_guest_away_food_offset += clamped;
+        }
+    }
+    g_away_buy_food += kBabyCost;
+    net::Writer w;
+    write_food_sync(w, {CustomOp::BuyMember, my_id(), 0, 0});
+    rivals::send_faction_to(0, rivals::Stage::Tribe, wire::rivals_faction::SK_STAGE_CUSTOM, w);
+    if (H && M)
+        H->log(M, SK_INFO, "tribe_rivals: guest queued away baby purchase (BuyMember, away_buy_food=%d)",
+               (int)g_away_buy_food);
 }
 
 bool handle_guest_baby(uint8_t from, float /*x*/, float /*y*/, float /*z*/)
@@ -3145,9 +3179,10 @@ static void reset_runtime(bool restore_game)
     g_guest_was_away = false;
     g_guest_away_food_base = 0;
     g_guest_away_food_offset = 0;
+    g_away_buy_food = 0;
     g_guest_away_food_hold_until = -100.0;
     uint32_t m = game::mode_id();
-    if (m != modes::kEditor && m != modes::kEdit)
+    if (m != modes::kEditor && m != modes::kEdit && m != modes::kLoad)
         g_away_ops.clear();
 }
 
@@ -3248,10 +3283,13 @@ void tick(double now)
                 g_guest_was_away = true;
                 g_guest_away_food_base = tribe_food(mt);
                 g_guest_away_food_offset = 0;
+                g_away_buy_food = 0;
             } else if (!away_now && g_guest_was_away) {
                 g_guest_was_away = false;
-                int32_t net_delta = tribe_food(mt) - g_guest_away_food_base - g_guest_away_food_offset;
+                int32_t net_delta = tribe_food(mt) - g_guest_away_food_base - g_guest_away_food_offset + g_away_buy_food;
+                bool had_away_buy = g_away_buy_food != 0;
                 g_guest_away_food_offset = 0;
+                g_away_buy_food = 0;
                 net_delta = std::max<int32_t>(-500, std::min<int32_t>(500, net_delta));
                 if (net_delta != 0) {
                     net::Writer w;
@@ -3260,6 +3298,8 @@ void tick(double now)
                     g_guest_away_food_hold_until = now + 2.0;
                     if (H && M)
                         H->log(M, SK_INFO, "tribe_rivals: sent away food delta %+d on host return", (int)net_delta);
+                } else if (had_away_buy) {
+                    g_guest_away_food_hold_until = now + 2.0;
                 }
             }
         }
