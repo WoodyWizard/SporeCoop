@@ -8,7 +8,7 @@ reported: 2026-12-01
 source: upstream SporeCoop 0.8.2.10 (decision 9A A, owner 2026-12-01)
 role: local
 versions: 0.7.14.1-lineages73-dev and before
-fixed_in: unreleased
+fixed_in: 0.7.14.1-lineages74-dev
 branch: feat/lineages-alpha
 commits: 526e8ed1
 tests: Windows QA 2026-12-01 (two games each: Cell Diplomavil, Creature Samuth, Space Jiff Peanutbutter; every guard installed, no fault); upstream lab tests not ported
@@ -74,3 +74,4 @@ no-fail-run: the crashes are upstream's reports and were not reproduced here; up
 
 ## History
 - 2026-12-01: opened; batch 1 ported and checked on feat/lineages-alpha.
+- 2026-12-04: released in 0.7.14.1-lineages74-dev.

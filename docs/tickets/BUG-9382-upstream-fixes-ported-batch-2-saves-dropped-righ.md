@@ -8,7 +8,7 @@ reported: 2026-12-01
 source: upstream SporeCoop 0.8.2.10 (decision 9A A, owner 2026-12-01)
 role: local
 versions: 0.7.14.1-lineages73-dev and before
-fixed_in: unreleased
+fixed_in: 0.7.14.1-lineages74-dev
 branch: feat/lineages-alpha
 commits: fa082199
 tests: tools/qa_win (manual, 2026-12-01, Tribe, Jiff Peanutbutter, host and guest): coop.save twice in a row, coop.creationprops, coop.tribe form_species
@@ -54,3 +54,4 @@ no-fail-run: the species list and key-0 cases were not reproduced on this PC; up
 
 ## History
 - 2026-12-01: opened; batch 2 ported and checked on feat/lineages-alpha.
+- 2026-12-04: released in 0.7.14.1-lineages74-dev.

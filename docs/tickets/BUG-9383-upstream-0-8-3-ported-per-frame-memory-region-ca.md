@@ -8,7 +8,7 @@ reported: 2026-12-03
 source: upstream SporeCoop 0.8.3 (2026-12-02; decision 9A A, owner 2026-12-03: check Woody's releases again)
 role: local
 versions: 0.7.14.1-lineages73-dev and before
-fixed_in: unreleased
+fixed_in: 0.7.14.1-lineages74-dev
 branch: feat/lineages-alpha
 commits: 95e4109f
 tests: tests/readable_cache_tests.cpp (upstream, built with llvm-mingw and run on TITAN: ALL OK); tools/qa_win (manual, 2026-12-03, Creature, host and guest): coop.perf readable with core.readable_cache on / off
@@ -65,3 +65,4 @@ no-fail-run: the stutter needs a PC with slow VirtualQuery and the crash needs a
 
 ## History
 - 2026-12-03: opened; ported and checked on feat/lineages-alpha.
+- 2026-12-04: released in 0.7.14.1-lineages74-dev.

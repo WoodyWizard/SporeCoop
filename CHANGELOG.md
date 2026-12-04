@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.7.14.1-lineages74-dev] - 2026-12-04
+
+Woody's crash, save and Space fixes up to upstream SporeCoop 0.8.3, ported by hand. Everyone in a session needs
+the same build.
+
 - Stability: crash guards from upstream SporeCoop 0.8.2.10 for the base game: Cell shutting down, a planet or star
   without an empire in Space, Civ cities without walls, the City Planner anthem, models without a body or bounding
   box, a creature part this game does not have (a stand-in part is used), Space missions and empire growth, and the
