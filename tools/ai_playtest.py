@@ -46,6 +46,7 @@ if HERE not in sys.path:
 
 import log_audit  # noqa: E402
 import spore_mcp  # noqa: E402
+import visual_audit  # noqa: E402
 
 # Default OpenCode Go DeepSeek models per role:
 # deepseek-v4.1-flash (1017) is faster (~175 tok/s), natively multimodal (can inspect its own screenshots),
@@ -240,6 +241,52 @@ SCENARIO_PERSONAS = {
             ),
         },
     },
+    'guest_core': {
+        'host': {
+            'title': 'Host / Co-op Partner & Sync Verifier',
+            'goal': (
+                'Play core stage gameplay actively alongside the guest so every co-op sync path is exercised: '
+                'in Creature stay within sight of the guest, hunt/befriend wild species, check shared DNA & species '
+                'goal cards, and observe the guest puppet animations; in Tribe gather food, buy tool huts, and join '
+                'social/attack runs; in Civ build cities/vehicles and interact with geysers/NPC cities; in Space fly '
+                'to stars and planets. Take screenshots and report any partner desync, missing puppet, or mismatch.'
+            ),
+        },
+        'guest1': {
+            'title': 'Guest 1 / Deep Co-op Mechanics & Mid-State Verifier',
+            'goal': (
+                'Actively test EVERY core guest gameplay loop of the current stage and verify intermediate states '
+                'visually via screenshots (do NOT stay inside F9 menus!). '
+                'Creature: (1) find and befriend a 2+ round wild species (NOT just 1-round), watch whether the NPC '
+                'prompt animations play cleanly and check that the top social progress arc matches the "Impressing: X%" '
+                'toast at intermediate progress (e.g. 50% = half arc, not full!), (2) recruit an allied or kin '
+                'creature into your pack, (3) hunt/eat meat and check DNA + species card sync, (4) test nest heal or '
+                'Creature Editor round-trip. '
+                'Tribe: gather food, buy a tool hut (check HUD instrument buttons appear), spawn a baby, and perform '
+                'social music with an NPC tribe checking intermediate meter progress. '
+                'Civ: open City Planner, drag-place House/Factory/Turret onto glowing pads (check money & building '
+                'count), build/command a vehicle to a spice geyser, and test Building/Vehicle editor. '
+                'Space: fly to another star, land on a planet, use tools/trade, and jump to host star. '
+                'Report any broken animation, wrong progress bar fill, dropped input, or desync with `report_bug`.'
+            ),
+        },
+        'guest2': {
+            'title': 'Guest 2 / Combat, Diplomacy & Economy Co-op Tester',
+            'goal': (
+                'Stress-test active combat, hunting/raiding, pack/army commands, shared or rival economy, and '
+                'rejoining (`reconnect_player`) mid-stage while Guest 1 runs core social/building loops. Verify '
+                'health, kills, DNA/food/money, and partner visibility stay synced.'
+            ),
+        },
+        'guest3': {
+            'title': 'Guest 3 / Mid-State Visual & Interaction Watchdog',
+            'goal': (
+                'Follow core stage gameplay and take screenshots during mid-action moments (mid-befriending, '
+                'mid-combat, planner open, editor open, right after stage/star travel) to catch visual-vs-HUD '
+                'contradictions, frozen animations, or broken UI.'
+            ),
+        },
+    },
 }
 
 SCENARIO_RULES = {
@@ -267,6 +314,17 @@ SCENARIO_RULES = {
         '(for example, a War button clickable in Together mode, an unexplained refusal, truncated text, or unclear '
         'ownership of a city/wallet), file `report_bug` with `[UX]` in the title and severity `P2` (or `P1` if it '
         'blocks understanding/play) explaining WHY a newcomer gets confused.\n'
+    ),
+    'guest_core': (
+        'SCENARIO FOCUS - CORE GUEST CO-OP GAMEPLAY & MID-STATE VERIFICATION:\n'
+        '- Spend 90%+ of your time in LIVE 3D gameplay exercising the core mechanics of the current stage '
+        '(befriending, pack recruit, hunting, gathering, building, commanding units, space flight). Do NOT camp '
+        'inside F9 menus.\n'
+        '- Take a `screenshot` at INTERMEDIATE moments (e.g. mid-befriending at 33-50% progress, right after '
+        'clicking a prompt ability, inside City/Tribe Planner after dragging a building, right after buying a '
+        'tool hut) and compare the visual HUD/progress bar/animations against the text toasts and `observe()`.\n'
+        '- File a `report_bug` immediately if a progress bar fills wrong (e.g. looks 100% at 50%), an NPC '
+        'animation freezes/fails to play, an ability click does nothing, or host and guest disagree on progress.\n'
     ),
 }
 
@@ -1041,7 +1099,7 @@ def collect_session_logs(engine, status, run_dir):
 
 def write_markdown_report(run_dir, status, anomalies, bugs, actions, llm, elapsed_s,
                           total_actions=None, rounds_info=None, stages_seen=None, quota_ctrl=None,
-                          scenario='default', log_audit_md=''):
+                          scenario='default', log_audit_md='', visual_audit_md=''):
     os.makedirs(run_dir, exist_ok=True)
     path = os.path.join(run_dir, 'report.md')
     act_total = total_actions if total_actions is not None else len(actions)
@@ -1107,6 +1165,9 @@ def write_markdown_report(run_dir, status, anomalies, bugs, actions, llm, elapse
     if log_audit_md:
         lines.extend(['', '## Paired-Log Post-Mortem Audit', '', log_audit_md.strip(), ''])
 
+    if visual_audit_md:
+        lines.extend(['', '## Visual & Frame-Pair Audit', '', visual_audit_md.strip(), ''])
+
     lines.extend(['', '## Recent Action Timeline (last 50)', ''])
     for act in list(actions)[-50:]:
         lines.append(f'- `{act["ts"]}` **{act["player"]}** `{act["tool"]}`: {act["detail"]}')
@@ -1123,9 +1184,11 @@ def main(argv=None):
     ap.add_argument('--mode', default='rivals', choices=['rivals', 'together'], help='Rivals or Together preset')
     ap.add_argument('--focus', default='gameplay', choices=['gameplay', 'balanced', 'ui'],
                     help='Testing focus: gameplay (85%+ real 3D play + editors + batching), balanced, or ui')
-    ap.add_argument('--scenario', default='default', choices=['default', 'editors', 'transitions', 'ux_blind'],
+    ap.add_argument('--scenario', default='default',
+                    choices=['default', 'editors', 'transitions', 'ux_blind', 'guest_core'],
                     help='Targeted stress scenario: default, editors (planners/designs/reconnect), '
-                         'transitions (stage advance/votes/reconnect), or ux_blind (first-time newcomer UX audit)')
+                         'transitions (stage advance/votes/reconnect), ux_blind (first-time newcomer UX audit), '
+                         'or guest_core (deep live 3D co-op guest gameplay with mid-action verification)')
     ap.add_argument('--minutes', type=float, default=15.0, help='Playtest duration in minutes (default 15; use 240-360 for overnight)')
     ap.add_argument('--steps', type=int, default=0, help='Max rounds/turns per agent (0 = time-limited only)')
     ap.add_argument('--pace', type=float, default=1.5, help='Pause in seconds between turns per agent')
@@ -1354,10 +1417,20 @@ def main(argv=None):
     except Exception as e:
         log_audit_md = f'Paired-log audit error: {e}'
 
+    # Deterministic visual & frame-pair audit (black/frozen frames + Host-vs-Guest contact sheets)
+    visual_audit_md = ''
+    try:
+        vis_res = visual_audit.audit_run_visuals(run_dir, make_sheets=True)
+        visual_audit_md = visual_audit.format_visual_markdown(vis_res)
+        with open(os.path.join(run_dir, 'visual_audit.md'), 'w', encoding='utf-8') as vf:
+            vf.write('# SporeCoop Visual & Frame-Pair Audit\n\n' + visual_audit_md + '\n')
+    except Exception as e:
+        visual_audit_md = f'Visual audit error: {e}'
+
     report_path = write_markdown_report(
         run_dir, final_status, anomalies, bugs, actions, llm, time.time() - t0,
         total_actions=total_acts, rounds_info=ri, stages_seen=ss, quota_ctrl=quota_ctrl,
-        scenario=args.scenario, log_audit_md=log_audit_md,
+        scenario=args.scenario, log_audit_md=log_audit_md, visual_audit_md=visual_audit_md,
     )
     print(f'\nPlaytest finished. Report written to: {report_path}', flush=True)
 

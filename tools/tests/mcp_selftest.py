@@ -296,9 +296,10 @@ def test_mcp_protocol_and_tools():
         assert parsed_ui[0][2] is False  # collapsed parent -> not visible
         assert parsed_ui[1] == (660, 520, True)
 
-        # 8. Targeted stress scenarios (editors / transitions / ux_blind) + paired-log post-mortem auditor
+        # 8. Targeted stress scenarios (editors / transitions / ux_blind / guest_core) + paired-log & visual auditors
         import log_audit
-        for sc in ('editors', 'transitions', 'ux_blind'):
+        import visual_audit
+        for sc in ('editors', 'transitions', 'ux_blind', 'guest_core'):
             pm = ai_playtest.select_personas('gameplay', sc)
             assert set(('host', 'guest1', 'guest2', 'guest3')) <= set(pm.keys())
             pr = ai_playtest.build_system_prompt('host', pm['host'], 'civ_npc', 'rivals', focus='gameplay', scenario=sc)
@@ -329,24 +330,64 @@ def test_mcp_protocol_and_tools():
                 '12:00:15.001 [INF] coop: civ: the model of the building design 255B0374 (noun 01A56ABA) cannot be built here: the building is left out on this guest (BUG-0469)\n'
                 '12:00:20.000 [WRN] coop: game fixes: guarded null CreateModel in ItemViewer (inst=255B0374 use=7D48BB19 group=40636200 branch=A mode=01654C04, BUG-1622, #1)\n'
                 '12:00:30.000 [INF] coop: sync-check: MISMATCH with the host (Civilization 86EDC77E)\n'
-                '12:00:40.000 [INF] coop: trace: guest id=1 players=2 Civilization world=86EDC77E \'Test.spo\'\n'
-                '12:00:50.000 [ERR] sporekit: exception 0xC0000005 at 0x01195A6D Palettes::AdvancedItemViewer::RotateModel+0x3FD\n'
+                '12:00:40.000 [INF] coop: trace: guest id=1 players=2 Civilization world=86EDC77E \'Test.spo\' proxy_under=2 proxy_stuck=0\n'
+                '12:00:50.000 [INF] coop: trace: guest id=1 players=2 Civilization world=86EDC77E \'Test.spo\' proxy_under=2 proxy_stuck=1\n'
+                '12:01:00.000 [INF] coop: trace: guest id=1 players=2 Civilization world=86EDC77E \'Test.spo\' proxy_under=1 proxy_stuck=1\n'
+                '12:01:00.001 [INF] coop: trace:   partner 0 \'Alice\' Creature world=86EDC77E d=5 same_place=1 puppet=hidden: test\n'
+                '12:01:10.001 [INF] coop: trace:   partner 0 \'Alice\' Creature world=86EDC77E d=5 same_place=1 puppet=hidden: test\n'
+                '12:01:20.001 [INF] coop: trace:   partner 0 \'Alice\' Creature world=86EDC77E d=5 same_place=1 puppet=hidden: test\n'
+                '12:01:25.000 [INF] coop: damage: 12 hit by pack owner=host posse=1 amount=7.5\n'
+                '12:01:26.000 [INF] coop: social: species 065CB8AB: relation 0 -> 3, impressed 0 -> 1, killed 0 -> 0\n'
+                '12:01:27.000 [INF] coop: social: a hit of the avatar on npc 21 in the social stance is not sent (engaged 21)\n'
+                + ''.join(f'12:01:{30 + i:02d}.000 [INF] coop: perf: hitch 320 ms (frame {i})\n' for i in range(10))
+                + '12:01:50.000 [ERR] sporekit: exception 0xC0000005 at 0x01195A6D Palettes::AdvancedItemViewer::RotateModel+0x3FD\n'
             )
         audit_dir = os.path.join(tmp, 'audit_sample')
         audit, md = log_audit.audit_directory(audit_dir, scenario='editors', run_llm=True, mock=True)
-        assert audit['total_flags'] >= 5
+        assert audit['total_flags'] >= 9
         assert any('Version mismatch' in cf for cf in audit['cross_flags'])
         assert audit['per_player']['host']['paused_streaks_over_30s'] == 1
         assert audit['per_player']['host']['mem_summary']['min_free_mb'] == 350
-        assert len(audit['per_player']['guest1']['skipped_models']) == 2
-        assert sum(audit['per_player']['guest1']['guard_hits'].values()) == 1
-        assert len(audit['per_player']['guest1']['sync_bad']) == 1
-        assert len(audit['per_player']['guest1']['exceptions']) == 1
+        g1 = audit['per_player']['guest1']
+        assert len(g1['skipped_models']) == 2
+        assert sum(g1['guard_hits'].values()) == 1
+        assert len(g1['sync_bad']) == 1
+        assert len(g1['exceptions']) == 1
+        assert len(g1['posse_damage_events']) == 1
+        assert g1['max_proxy_bad_streak'] == 3 and g1['max_proxy_under'] == 2 and g1['max_proxy_stuck'] == 1
+        assert g1['max_partner_hidden_streak'] == 3
+        assert g1['hitch_250ms_count'] == 10
+        assert g1['social_impressed_events'] == 1 and g1['social_hits_dropped'] == 1
         assert 'DeepSeek Post-Mortem Review (mock)' in md
         assert ai_playtest.main(['--audit-logs', audit_dir, '--mock']) == 0
         assert os.path.isfile(os.path.join(audit_dir, 'log_audit.md'))
 
-        print('mcp_selftest: ALL OK (stdio, HTTP, 4-agent concurrent mock playtest, scenarios, log_audit, Oracle, bug bundles)')
+        # 9. Visual & frame-pair auditor (black frame, frozen streak, host-vs-guest contact sheet)
+        if visual_audit.HAS_PIL:
+            from PIL import Image as _PILImage
+            vdir = os.path.join(tmp, 'vis_sample')
+            sdir = os.path.join(vdir, 'shots')
+            os.makedirs(sdir, exist_ok=True)
+            # Host: 1 normal colorful frame (gradient so std > 2.5)
+            im_h = _PILImage.new('RGB', (160, 120))
+            im_h.putdata([((x * 2) % 256, (y * 2) % 256, 120) for y in range(120) for x in range(160)])
+            p_h = os.path.join(sdir, '0001-host-view.jpg')
+            im_h.save(p_h, 'JPEG')
+            # Guest: 1 black frame + 3 identical frozen frames
+            _PILImage.new('RGB', (160, 120), (0, 0, 0)).save(os.path.join(sdir, '0002-guest1-black.jpg'), 'JPEG')
+            im_g = _PILImage.new('RGB', (160, 120))
+            im_g.putdata([((x * 3) % 256, 80, (y * 3) % 256) for y in range(120) for x in range(160)])
+            for i in (3, 4, 5):
+                im_g.save(os.path.join(sdir, f'000{i}-guest1-view.jpg'), 'JPEG')
+            vres = visual_audit.audit_run_visuals(vdir, make_sheets=True)
+            assert vres['total_shots'] == 5
+            assert len(vres['blank_or_black']) == 1
+            assert len(vres['frozen_streaks']) == 1
+            assert len(vres['pair_sheets']) >= 1 and os.path.isfile(os.path.join(vdir, vres['pair_sheets'][0]))
+            vmd = visual_audit.format_visual_markdown(vres)
+            assert 'Black / blank frames' in vmd and 'Frozen screen streaks' in vmd
+
+        print('mcp_selftest: ALL OK (stdio, HTTP, 4-agent concurrent mock playtest, scenarios, log_audit, visual_audit, Oracle, bug bundles)')
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

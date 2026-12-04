@@ -57,6 +57,11 @@ RE_TRACE = re.compile(
 RE_VERSION = re.compile(r'(?:version=coop\s+|loaded coop v|SporeCoop\s+)([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?)')
 RE_CIV_SUMMARY = re.compile(r'civ\((host|guest)\):\s*(.+)')
 RE_EMIG_FAIL = re.compile(r'(emigrat|travel_to_star).*(fail|refus|stuck|error)', re.IGNORECASE)
+RE_POSSE_DAMAGE = re.compile(r'damage:\s*(.+?\bposse=1\s+amount=([0-9.]+).*)')
+RE_PROXY_AUDIT = re.compile(r'\bproxy_under=(\d+)\s+proxy_stuck=(\d+)')
+RE_PARTNER_TRACE = re.compile(r"trace:\s+partner\s+\d+\s+'([^']+)'.*?\bsame_place=([01])\s+puppet=(\w+)")
+RE_SOCIAL_IMPRESSED = re.compile(r'social:\s*(?:relationship event|species [0-9A-Fa-f]+:.*impressed \d+ -> [1-9])')
+RE_SOCIAL_HIT_DROP = re.compile(r'social:\s*a hit of the avatar on npc \d+ in the social stance is not sent')
 RE_HEX_OR_NUM = re.compile(r'0x[0-9A-Fa-f]+|\b[0-9A-Fa-f]{8}\b|\b\d+(?:\.\d+)?\b')
 
 
@@ -135,10 +140,19 @@ def analyze_single_log(label, path):
         'max_spike_loss_pct': 0.0,
         'addr_free_samples': [],  # list of (free_mb, total_mb, largest_block_mb)
         'hitch_count': 0,
+        'hitch_250ms_count': 0,
         'max_hitch_ms': 0,
         'max_hitch_ctx': '',
         'max_paused_streak': 0,
         'paused_streaks_over_30s': 0,
+        'posse_damage_events': [],
+        'max_proxy_under': 0,
+        'max_proxy_stuck': 0,
+        'max_proxy_bad_streak': 0,
+        'partner_hidden_streaks': {},
+        'max_partner_hidden_streak': 0,
+        'social_impressed_events': 0,
+        'social_hits_dropped': 0,
         'emig_errors': [],
         'civ_anomalies': [],
         'warn_counts': collections.Counter(),
@@ -156,6 +170,8 @@ def analyze_single_log(label, path):
 
     info['lines'] = len(lines)
     cur_paused_streak = 0
+    cur_proxy_bad_streak = 0
+    cur_partner_hidden = collections.Counter()
 
     for idx, raw in enumerate(lines, 1):
         line = raw.rstrip('\r\n')
@@ -216,9 +232,38 @@ def analyze_single_log(label, path):
         if mh:
             ms_val = int(mh.group(1))
             info['hitch_count'] += 1
+            if ms_val >= 250:
+                info['hitch_250ms_count'] += 1
             if ms_val > info['max_hitch_ms']:
                 info['max_hitch_ms'] = ms_val
                 info['max_hitch_ctx'] = mh.group(2)
+
+        mpd = RE_POSSE_DAMAGE.search(line)
+        if mpd:
+            try:
+                amt = float(mpd.group(2))
+            except ValueError:
+                amt = 0.0
+            if amt > 0.0 and len(info['posse_damage_events']) < 15:
+                info['posse_damage_events'].append(f'L{idx}: {mpd.group(1)[:200]}')
+
+        if RE_SOCIAL_IMPRESSED.search(line):
+            info['social_impressed_events'] += 1
+        if RE_SOCIAL_HIT_DROP.search(line):
+            info['social_hits_dropped'] += 1
+
+        mpt = RE_PARTNER_TRACE.search(line)
+        if mpt:
+            pname, same_place, pstate = mpt.group(1), mpt.group(2), mpt.group(3)
+            if same_place == '1' and pstate == 'hidden':
+                cur_partner_hidden[pname] += 1
+                prev_max = info['partner_hidden_streaks'].get(pname, 0)
+                if cur_partner_hidden[pname] > prev_max:
+                    info['partner_hidden_streaks'][pname] = cur_partner_hidden[pname]
+                if cur_partner_hidden[pname] > info['max_partner_hidden_streak']:
+                    info['max_partner_hidden_streak'] = cur_partner_hidden[pname]
+            else:
+                cur_partner_hidden[pname] = 0
 
         mt = RE_TRACE.search(line)
         if mt:
@@ -226,6 +271,17 @@ def analyze_single_log(label, path):
             info['last_stage'] = mt.group(4).strip()
             info['last_world'] = mt.group(5)
             tail = mt.group(6)
+            mpx = RE_PROXY_AUDIT.search(tail)
+            if mpx:
+                pu, ps = int(mpx.group(1)), int(mpx.group(2))
+                info['max_proxy_under'] = max(info['max_proxy_under'], pu)
+                info['max_proxy_stuck'] = max(info['max_proxy_stuck'], ps)
+                if pu > 0 or ps > 0:
+                    cur_proxy_bad_streak += 1
+                    if cur_proxy_bad_streak > info['max_proxy_bad_streak']:
+                        info['max_proxy_bad_streak'] = cur_proxy_bad_streak
+                else:
+                    cur_proxy_bad_streak = 0
             if 'busy=paused' in tail or 'busy=cinematic,input_lock,paused' in tail:
                 cur_paused_streak += 1
                 if cur_paused_streak > info['max_paused_streak']:
@@ -310,6 +366,20 @@ def analyze_single_log(label, path):
         )
     if info['max_hitch_ms'] >= 2000:
         info['flags'].append(f'severe hitch {info["max_hitch_ms"]} ms ({info["max_hitch_ctx"]})')
+    if info['hitch_250ms_count'] >= 10:
+        info['flags'].append(f'stutter storm ({info["hitch_250ms_count"]} hitches >= 250 ms, max {info["max_hitch_ms"]} ms)')
+    if info['posse_damage_events']:
+        info['flags'].append(f'{len(info["posse_damage_events"])} friendly/posse damage event(s) (posse=1 amount>0)')
+    if info['max_proxy_bad_streak'] >= 3:
+        info['flags'].append(
+            f'NPC proxy underground/stuck streak ({info["max_proxy_bad_streak"]} samples, '
+            f'max_under={info["max_proxy_under"]}, max_stuck={info["max_proxy_stuck"]})'
+        )
+    if info['max_partner_hidden_streak'] >= 3:
+        info['flags'].append(
+            f'partner puppet hidden while same_place=1 ({info["max_partner_hidden_streak"]} consecutive traces: '
+            f'{dict(info["partner_hidden_streaks"])})'
+        )
     return info
 
 
@@ -372,8 +442,18 @@ def format_digest_markdown(audit, max_chars=14000):
         lines.append(
             f'- Sync & Perf: sync_ok={d["sync_ok"]}, sync_bad={len(d["sync_bad"])}, '
             f'net_spikes={d["net_spikes"]} (max_rtt={d["max_spike_rtt_ms"]} ms, max_loss={d["max_spike_loss_pct"]:.1f}%), '
-            f'hitches={d["hitch_count"]} (max={d["max_hitch_ms"]} ms)'
+            f'hitches={d["hitch_count"]} (>=250ms: {d["hitch_250ms_count"]}, max={d["max_hitch_ms"]} ms), '
+            f'proxy_under_max={d["max_proxy_under"]}, proxy_stuck_max={d["max_proxy_stuck"]}'
         )
+        if d['social_impressed_events'] or d['social_hits_dropped']:
+            lines.append(
+                f'- Social telemetry: impressed_events={d["social_impressed_events"]}, '
+                f'social_stance_hits_blocked={d["social_hits_dropped"]}'
+            )
+        if d['posse_damage_events']:
+            lines.append('- Friendly / posse damage events (`posse=1 amount>0`):')
+            for item in d['posse_damage_events'][:6]:
+                lines.append(f'  - `{item}`')
         if d['civ_anomalies']:
             lines.append('- Civ counters: ' + ', '.join(d['civ_anomalies']))
         if d['exceptions']:
