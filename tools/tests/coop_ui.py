@@ -260,7 +260,11 @@ def label_starts(con, path, rows):
 
 def reports_since(t0):
     d = os.path.join(lane.game_dir(), 'SporebinEP1', 'mods', 'logs')
-    return [f for f in os.listdir(d) if f.startswith('SporeCoop-report-') and f.endswith(f'-i{lane.HOST}.zip')
+    # sporekit/diag.cpp appends -i<N> only for instance_id() > 1 (lane 1 host uses instance 1: no suffix).
+    suf = f'-i{lane.HOST}.zip' if lane.HOST > 1 else '.zip'
+    return [f for f in os.listdir(d)
+            if f.startswith('SporeCoop-report-') and f.endswith(suf)
+            and (lane.HOST > 1 or '-i' not in f[len('SporeCoop-report-'):])
             and os.path.getmtime(os.path.join(d, f)) >= t0 - 2] if os.path.isdir(d) else []
 
 

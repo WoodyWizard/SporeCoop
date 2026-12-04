@@ -215,20 +215,32 @@ class Party:
             time.sleep(0.5)
         return gp.pid not in self.together()
 
+    def warm_resumes(self, gp):
+        m = re.search(r'\bwarm_resumes=(\d+)', gp.call('coop.status'))
+        return int(m.group(1)) if m else 0
+
     def join(self, gp, timeout=260):
         """join (again). A guest that left keeps its copy of the world (avatar, stage) until the
         host's world has arrived and loads: the host counts it as together for a moment before that.
-        So: wait until its game leaves the old copy (the galaxy menu or a load; 90 s at most: a
-        guest whose world needs no load stays), then until it is in the host's world for 4 s in a row
-        with nothing being received"""
+        So: wait until its game either warm-reconnects without reload (BUG-0869 Cell warm_resumes
+        increments) or leaves the old copy (the galaxy menu or a load; 90 s at most), then until it
+        is in the host's world for 4 s in a row with nothing being received"""
+        warm0 = self.warm_resumes(gp)
         gp.call(gp.join)
         hst = self.stage(self.host)
         t0 = time.time()
         left = False
-        while time.time() - t0 < 90 and not left:
+        warm = False
+        while time.time() - t0 < 90 and not left and not warm:
+            if self.warm_resumes(gp) > warm0:
+                warm = True
+                break
             left = self.stage(gp) != hst
             time.sleep(0.5)
-        self.log.append(f'{gp.name} left its old copy: {left} ({time.time() - t0:.0f} s)')
+        if warm:
+            self.log.append(f'{gp.name} warm-reconnected without reload ({time.time() - t0:.1f} s)')
+        else:
+            self.log.append(f'{gp.name} left its old copy: {left} ({time.time() - t0:.0f} s)')
         return self.wait_in(gp, timeout, stable=4)
 
     def open_window(self, p):

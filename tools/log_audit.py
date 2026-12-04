@@ -59,7 +59,9 @@ RE_CIV_SUMMARY = re.compile(r'civ\((host|guest)\):\s*(.+)')
 RE_EMIG_FAIL = re.compile(r'(emigrat|travel_to_star).*(fail|refus|stuck|error)', re.IGNORECASE)
 RE_POSSE_DAMAGE = re.compile(r'damage:\s*(.+?\bposse=1\s+amount=([0-9.]+).*)')
 RE_PROXY_AUDIT = re.compile(r'\bproxy_under=(\d+)\s+proxy_stuck=(\d+)')
-RE_PARTNER_TRACE = re.compile(r"trace:\s+partner\s+\d+\s+'([^']+)'\s+(\S+)\s+world=[0-9A-Fa-f]{8}.*?\bsame_place=([01])\s+puppet=(\w+)")
+RE_PARTNER_TRACE = re.compile(
+    r"trace:\s+partner\s+\d+\s+'([^']+)'\s+(\S+)\s+world=[0-9A-Fa-f]{8}.*?\bsame_place=([01])\s+puppet=(\w+)(?::\s*([^\r\n]*?))?(?=\s+hp=|\s*$)"
+)
 RE_SOCIAL_IMPRESSED = re.compile(r'social:\s*(?:relationship event|species [0-9A-Fa-f]+:.*impressed \d+ -> [1-9])')
 RE_SOCIAL_HIT_DROP = re.compile(r'social:\s*a hit of the avatar on npc \d+ in the social stance is not sent')
 RE_HEX_OR_NUM = re.compile(r'0x[0-9A-Fa-f]+|\b[0-9A-Fa-f]{8}\b|\b\d+(?:\.\d+)?\b')
@@ -255,7 +257,8 @@ def analyze_single_log(label, path):
         mpt = RE_PARTNER_TRACE.search(line)
         if mpt:
             pname, pstage, same_place, pstate = mpt.group(1), mpt.group(2), mpt.group(3), mpt.group(4)
-            if pstage in ('Cell', 'Creature') and same_place == '1' and pstate == 'hidden':
+            reason = (mpt.group(5) or '').strip()
+            if pstage in ('Cell', 'Creature') and same_place == '1' and pstate == 'hidden' and reason != 'partner dead':
                 cur_partner_hidden[pname] += 1
                 prev_max = info['partner_hidden_streaks'].get(pname, 0)
                 if cur_partner_hidden[pname] > prev_max:
