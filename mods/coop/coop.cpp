@@ -30,6 +30,7 @@
 #include "coop_ui.h"
 #include "driver.h"
 #include "game.h"
+#include "i18n.h"
 #include "modes.h"
 #include "stage_epoch.h"
 #include "world_id.h"
@@ -132,6 +133,7 @@ std::map<uint8_t, Remote> g_remotes;
 std::string g_name = "Player";
 double g_last_send = 0;
 static float g_sent_speed = 0; // BUG-1093: the speed in the last state sent (m/s)
+static uint8_t g_local_flags = 0; // C1: live PF_* flags of the local avatar (PF_IN_WORLD, PF_DEAD)
 void* g_last_avatar = nullptr;
 std::deque<std::pair<double, std::string>> g_feed;
 bool g_overlay = true;
@@ -1194,6 +1196,15 @@ static void frame_local_update(double now)
     g_adapter = modes::for_mode(g_mode);
     g_world = modes::current_place(g_adapter);
     g_local = g_adapter ? g_adapter->local() : nullptr;
+    g_local_flags = 0;
+    if (g_local) {
+        g_local_flags |= net::PF_IN_WORLD;
+        if ((g_mode == modes::kCreature || g_mode == modes::kScenario) && game::is_dead(g_local))
+            g_local_flags |= net::PF_DEAD;
+        else if (g_mode == modes::kCell && modes::cell_usable(g_local) &&
+                 skg::readable((uint8_t*)g_local + 0x244, 4) && *(int*)((uint8_t*)g_local + 0x244) <= 0)
+            g_local_flags |= net::PF_DEAD;
+    }
     settings::tick(); // F3: the host's world opened or closed (its stored settings)
     store::tick();    // E1 (BUG-1149): the host's world opened: its per-player store
     autosave::tick(); // E2 (BUG-0864): the host's autosave (the save itself outside the frame)
@@ -1412,9 +1423,31 @@ static std::string tag_hp(const std::string& name, const net::PlayerState& s)
 {
     if (!g_tag_hp_fix || !(s.max_health > 0) || !std::isfinite(s.health) || !std::isfinite(s.max_health))
         return name;
+    int max_hp = (int)std::lround(s.max_health);
+    int hp = (int)std::ceil(std::max(0.f, s.health));
+    if (max_hp > 0)
+        hp = std::min(hp, max_hp);
     char b[48];
-    snprintf(b, sizeof b, "  %d/%d", (int)std::ceil(std::max(0.f, s.health)), (int)std::lround(s.max_health));
+    snprintf(b, sizeof b, "  %d/%d", hp, max_hp);
     return name + b;
+}
+
+static const char* hud_mode_name(uint32_t mode)
+{
+    switch (mode) {
+    case modes::kCell: return i18n::tr("Cell", "Клетка");
+    case modes::kCreature: return i18n::tr("Creature", "Существо");
+    case modes::kTribe: return i18n::tr("Tribe", "Племя");
+    case modes::kCiv: return i18n::tr("Civilization", "Цивилизация");
+    case modes::kSpace: return i18n::tr("Space", "Космос");
+    case modes::kEdit:
+    case modes::kEditor: return i18n::tr("Editor", "Редактор");
+    case modes::kLoad: return i18n::tr("Loading", "Загрузка");
+    case modes::kScenario: return i18n::tr("Adventure", "Приключение");
+    case modes::kMenu: return i18n::tr("Galaxy menu", "Меню галактики");
+    case 0: return "-";
+    default: return i18n::tr("other", "другое");
+    }
 }
 
 // tribe stage: the owner's name over every member of the player tribe (own members in gold)
@@ -1431,7 +1464,7 @@ void draw_owner_tags()
             std::string n = owner == g_sess.my_id() ? g_name : g_sess.name_of(owner);
             bool chief = tribe::is_chief(c);
             if (chief)
-                n = "\u2605 " + n + "'s chief";
+                n = "\u2605 " + n + i18n::tr("'s chief", " (вождь)");
             float at[3] = {p.x, p.y, p.z};
             pfind::tag(chief ? "chief" : "member", owner, n, sc[0], sc[1], at, chief ? 1 : 3); // F2 colour, BUG-0949
             g_tags_drawn++;
@@ -1450,8 +1483,9 @@ static void draw_downed_tags()
             if (player == g_sess.my_id()) {
                 int sw = 0, sh = 0;
                 H->screen_size(&sw, &sh);
-                std::string t = "DOWN " + std::to_string((int)std::ceil(seconds)) + "s: a partner next to you revives you" +
-                                pct + ". Hold G to give up.";
+                std::string t = std::string(i18n::tr("DOWN ", "ПОВЕРЖЕН ")) + std::to_string((int)std::ceil(seconds)) +
+                                i18n::tr("s: a partner next to you revives you", "с: напарник рядом поднимет вас") +
+                                pct + i18n::tr(". Hold G to give up.", ". Удерживайте G, чтобы сдаться.");
                 H->overlay_text(sw / 2 - text_width(t) / 2, (int)(sh * 0.42f), 0xFFFF6060, t.c_str());
                 return;
             }
@@ -1461,7 +1495,8 @@ static void draw_downed_tags()
             float w[3] = {p.x + p.x * up, p.y + p.y * up, p.z + p.z * up}, sc[2];
             if (!H->world_to_screen(w, sc))
                 return;
-            std::string t = "DOWN " + std::to_string((int)std::ceil(seconds)) + "s: " + g_sess.name_of(player) + pct;
+            std::string t = std::string(i18n::tr("DOWN ", "ПОВЕРЖЕН ")) + std::to_string((int)std::ceil(seconds)) +
+                            i18n::tr("s: ", "с: ") + g_sess.name_of(player) + pct;
             H->overlay_text((int)sc[0] - text_width(t) / 2, (int)sc[1] - 24, 0xFFFF6060, t.c_str());
             g_tags_drawn++;
         },
@@ -1602,7 +1637,8 @@ static std::vector<pfind::Target> find_targets(float me[3], bool& has_me)
 {
     std::vector<pfind::Target> v;
     has_me = false;
-    if (!g_local || !g_sess.connected() || !stage_mode(g_mode))
+    if (!g_local || !g_sess.connected() || !stage_mode(g_mode) || (g_local_flags & net::PF_DEAD) ||
+        (g_mode == modes::kCreature && !game::avatar()))
         return v;
     net::Vec3 mp = modes::entity_pos(g_adapter, g_local);
     me[0] = mp.x, me[1] = mp.y, me[2] = mp.z;
@@ -1646,6 +1682,14 @@ static std::vector<pfind::Target> find_targets(float me[3], bool& has_me)
     for (auto& [id, r] : g_remotes) {
         if (id == g_sess.my_id() || r.echo)
             continue;
+        // C1: skip partners currently in an editor, wrapped in a cocoon, or not in-world
+        if (cocoon::active(id))
+            continue;
+        if (!r.buf.empty()) {
+            const auto& ls = r.buf.latest();
+            if (ls.mode == modes::kEdit || ls.mode == modes::kEditor || !(ls.flags & net::PF_IN_WORLD))
+                continue;
+        }
         bool here = r.puppet && r.puppet_adapter;
         if (fix && !here)
             continue;
@@ -1659,17 +1703,18 @@ static std::vector<pfind::Target> find_targets(float me[3], bool& has_me)
         if (g_mode == modes::kTribe && pk.chief.count(id)) {
             p = pk.chief[id];
             have = true;
-            t.what = coop_ui::russian() ? "вождь" : "chief";
+            t.what = i18n::tr("chief", "вождь");
         } else if (here && (!fix || find_placed(p, ref_r))) {
             have = true;
             t.flat = r.puppet_adapter->flat;
             if (g_mode == modes::kCreature) // BUG-1472: a downed partner's arrow says so (where to go to revive it)
                 if (float sl = revive::seconds_left_of(id); sl > 0)
-                    t.what = "DOWN " + std::to_string((int)std::ceil(sl)) + "s";
+                    t.what = std::string(i18n::tr("DOWN ", "ПОВЕРЖЕН ")) + std::to_string((int)std::ceil(sl)) +
+                             i18n::tr("s", "с");
         } else if (g_mode == modes::kCiv && pk.city.count(id)) {
             p = pk.city[id];
             have = true;
-            t.what = coop_ui::russian() ? "столица" : "capital";
+            t.what = i18n::tr("capital", "столица");
         }
         if (!have || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
             continue;
@@ -1698,9 +1743,20 @@ void on_overlay(void*, int, void*)
         labels = false;
         g_cine_hidden++;
     }
-    // F3 (BUG-0768): all.name_tags off hides the partners' names (creature, cell, ship, tribe members, civ cities and
-    // vehicles); pings, the knock-out bar and the arrows stay. In Cell Rivals (11.3.1), rival name tags stay visible.
-    bool tags = labels && (settings::on(settings::kNameTags) || (g_mode == modes::kCell && cellsync::rivals_active()));
+    const bool covered_by_ui_or_cine = !labels;
+    const bool in_editor = g_mode == modes::kEdit || g_mode == modes::kEditor ||
+                           (g_mode == modes::kScenario && modes::adventure_sub_mode() == 1);
+    const bool in_play_mode = stage_mode(g_mode) || (g_mode == modes::kScenario && modes::adventure_sub_mode() != 1);
+    // C1: never leak world-space nameplates or partner arrows onto loading screens, menus,
+    // editors, death fades, or transitions without a live local avatar.
+    if (!in_play_mode || g_mode == modes::kLoad || g_mode == modes::kMenu || in_editor ||
+        (g_local_flags & net::PF_DEAD) ||
+        (g_mode == modes::kCreature && !game::avatar()) ||
+        (g_mode == modes::kCell && !g_local)) {
+        labels = false;
+    }
+    // F3 (BUG-0768) / B10.1: respect all.name_tags live across all stages including Rivals.
+    bool tags = labels && settings::on(settings::kNameTags);
     g_tags_drawn = 0;
     pfind::labels_begin(); // (tests: coop.find labels)
     if (labels) {
@@ -1738,6 +1794,13 @@ void on_overlay(void*, int, void*)
     for (auto& [id, r] : g_remotes) {
         if (!r.puppet || !av)
             continue;
+        if (cocoon::active(id))
+            continue;
+        if (!r.buf.empty()) {
+            const auto& ls = r.buf.latest();
+            if (ls.mode == modes::kEdit || ls.mode == modes::kEditor || !(ls.flags & net::PF_IN_WORLD))
+                continue;
+        }
         auto* ad = r.puppet_adapter;
         if (g_tribe_tag_fix && ad->mode == modes::kTribe) // BUG-0907: the pointer has nothing to label
             continue;
@@ -1771,24 +1834,31 @@ void on_overlay(void*, int, void*)
     pfind::labels_flush(); // BUG-0949: the tags and arrows of this pass, apart and off the HUD
     std::string head;
     if (g_sess.role() == net::Role::Host)
-        head = coop_ui::demo_text("CO-OP host :" + std::to_string(g_sess.port())) + "  " + std::to_string(g_sess.players().size()) +
-               "/" + std::to_string(g_sess.max_players);
+        head = coop_ui::demo_text(std::string(i18n::tr("CO-OP host :", "КООП хост :")) + std::to_string(g_sess.port())) + "  " +
+               std::to_string(g_sess.players().size()) + "/" + std::to_string(g_sess.max_players);
     else if (g_sess.role() == net::Role::Client)
-        head = std::string("CO-OP guest  ") + (g_sess.connected() ? "connected" : "connecting...");
+        head = std::string(i18n::tr("CO-OP guest  ", "КООП гость  ")) +
+               (g_sess.connected() ? i18n::tr("connected", "подключён") : i18n::tr("connecting...", "подключение..."));
     else if (g_echo)
-        head = "CO-OP echo test";
-    // BUG-0155: the block is not drawn over the co-op window or a menu (the lobby shows the same),
-    // and the notification panels start below it; `coop.fix core.status_block off` = the old way
+        head = i18n::tr("CO-OP echo test", "КООП эхо-тест");
+    // BUG-0155 / C8: the block is not drawn over the co-op window, a menu, or Editors/Sporepedia Paint Mode
+    // (the lobby shows the same), and the notification panels start below it; `coop.fix core.status_block off` = the old way
     // (g_menu_up is only refreshed in a game: in the main menu the window's own flag counts)
-    bool covered = coop_ui::is_open() || (!labels && g_local);
+    bool covered = coop_ui::is_open() || (covered_by_ui_or_cine && g_local) || in_editor;
     if (head.empty() || (covered && g_status_block_fix)) {
         g_status_block = {0, 0, 0, 0};
         pfind::set_status_rect(0, 0, 0, 0);
         notify::set_top_min(0);
         return;
     }
+    struct HudLine {
+        int y;
+        uint32_t col;
+        std::string text;
+    };
+    std::vector<HudLine> hud_lines;
     int x = sw > 0 ? sw - 480 : 900, y = 70, wmax = utf8::overlay_width(head);
-    H->overlay_text(x, y, 0xFFFFD040, head.c_str());
+    hud_lines.push_back({y, 0xFFFFD040, head});
     y += 22;
     g_status_drawn_right = x + wmax;
     if (g_sess.connected() && g_mode == modes::kCreature) {
@@ -1799,7 +1869,7 @@ void on_overlay(void*, int, void*)
             int room = (sw > 0 ? sw : x + 480) - x - 12;
             std::vector<std::string> lines = g_status_wrap_fix ? utf8::wrap_fields(t, "  |  ", room) : std::vector<std::string>{t};
             for (auto& l : lines) {
-                H->overlay_text(x, y, 0xFF8CF08C, l.c_str());
+                hud_lines.push_back({y, 0xFF8CF08C, l});
                 g_status_drawn_right = std::max(g_status_drawn_right, x + utf8::overlay_width(l));
                 if (g_status_wrap_fix)
                     wmax = std::max(wmax, utf8::overlay_width(l));
@@ -1812,13 +1882,25 @@ void on_overlay(void*, int, void*)
         auto it = g_remotes.find(p.id);
         if (p.id != g_sess.my_id() && it != g_remotes.end() && !it->second.buf.empty()) {
             const auto& ls = it->second.buf.latest();
-            line += std::string("  [") + modes::mode_name(ls.mode) + (other_world_label(p.id, ls) ? ", other world" : "") + "]";
+            line += std::string("  [") + hud_mode_name(ls.mode) +
+                    (other_world_label(p.id, ls) ? i18n::tr(", other world", ", другой мир") : "") + "]";
         }
-        H->overlay_text(x, y, 0xFFFFFFFF, line.c_str());
+        hud_lines.push_back({y, 0xFFFFFFFF, line});
         wmax = std::max(wmax, utf8::overlay_width(line));
         g_status_drawn_right = std::max(g_status_drawn_right, x + utf8::overlay_width(line));
         y += 20;
     }
+    // C8: subtle semi-transparent dark backdrop behind the HUD block so text stays crisp on snow/sky/shallow water
+    if (H->size >= offsetof(SkHost, overlay_tris) + sizeof(void*) && H->overlay_tris) {
+        float bx0 = (float)std::max(0, x - 8);
+        float by0 = 66.f;
+        float bx1 = (float)(sw > 0 ? std::min(sw - 2, x + wmax + 8) : x + wmax + 8);
+        float by1 = (float)(y + 4);
+        float quad[12] = {bx0, by0, bx1, by0, bx1, by1, bx0, by0, bx1, by1, bx0, by1};
+        H->overlay_tris(quad, 2, 0x88000000);
+    }
+    for (const auto& hl : hud_lines)
+        H->overlay_text(x, hl.y, hl.col, hl.text.c_str());
     g_status_block = {x, 70, x + wmax, y};
     pfind::set_status_rect(x, 70, x + wmax, y); // BUG-0949: the next pass keeps the labels off it
     notify::set_top_min(g_status_block_fix ? (float)y + 8 : 0.f);

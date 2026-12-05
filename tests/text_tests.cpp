@@ -109,6 +109,27 @@ static void test_notify_lines()
     for (auto& l : notify_text::wrap(ru, 20))
         all += l + " ";
     CHECK(utf8::count(all) >= utf8::count(ru));
+    // OOM toast (EN and RU) must fit cleanly in 2 lines with zero "..." truncation and stay inside the 560 px card
+    for (const char* oom : {"Game is running out of memory (32-bit): save and restart soon",
+                            "Мало памяти (32-бит Spore): сохранитесь и перезапустите игру"}) {
+        auto ol = notify_text::lines_of(oom);
+        CHECK(ol.size() <= 2);
+        CHECK(std::string(notify_text::kind_of(oom)) == "danger");
+        for (const auto& l : ol) {
+            CHECK(utf8::valid(l));
+            CHECK(l.find("...") == std::string::npos);
+            CHECK(tooltip_wrap::measure(l) <= notify_text::kLinePx);
+            CHECK(notify_text::text_width_px(l) <= 480.f);
+        }
+    }
+    // Wide uppercase Cyrillic lines must never overflow past the toast label box
+    auto wide_cyr = notify_text::lines_of(rep("\xD0\x96", 40)); // 40 x "Ж"
+    CHECK(wide_cyr.size() == 2);
+    for (const auto& l : wide_cyr) {
+        CHECK(utf8::valid(l));
+        CHECK(tooltip_wrap::measure(l) <= notify_text::kLinePx);
+        CHECK(notify_text::text_width_px(l) <= 480.f);
+    }
 }
 
 // the support log's rate limit (trace.h): a burst in full, the rest counted, summed up per window

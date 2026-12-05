@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "net/utf8.h"
+#include "tooltip_wrap.h"
 
 namespace notify_text {
 
@@ -55,13 +56,25 @@ inline std::vector<std::string> wrap(const std::string& s, size_t cols, size_t m
     return out;
 }
 
-// the panel: 46 letter cells per line, two lines
-constexpr size_t kLine = 46;
+// The panel: 560 px wide minus 68 px left icon, 12 px right pad, 30 px label caption borders, 4 px slack = 446 px.
+// Pixel-aware wrapping uses measured Spore dialog font glyph advances (tooltip_wrap.h) so wide uppercase and
+// Cyrillic lines never overflow past the toast card or the right screen edge.
+constexpr float kLinePx = 446.f;
+constexpr size_t kLine = 42;
 
-inline std::vector<std::string> lines_of(const std::string& s)
+inline float text_width_px(const std::string& s)
 {
-    if (g_fix)
-        return wrap(s, kLine, 2);
+    return g_fix ? tooltip_wrap::measure(s) + 30.f : (float)s.size() * 9.3f + 30.f;
+}
+
+inline std::vector<std::string> lines_of(const std::string& s, float max_px = kLinePx)
+{
+    if (g_fix) {
+        auto out = tooltip_wrap::wrap(s, max_px, 2);
+        if (out.empty())
+            out.push_back("");
+        return out;
+    }
     // the code before BUG-0129: bytes
     if (s.size() <= kLine)
         return {s};
@@ -79,7 +92,8 @@ inline std::vector<std::string> lines_of(const std::string& s)
 inline const char* kind_of(const std::string& s)
 {
     auto has = [&](const char* w) { return s.find(w) != std::string::npos; };
-    if (has("knocked out") || has("lost") || has("under attack") || has("failed"))
+    if (has("knocked out") || has("lost") || has("under attack") || has("failed") ||
+        has("running out of memory") || has("Мало памяти"))
         return "danger";
     if (has("revived") || has("saved") || has("respawned") || has("evolved"))
         return "good";

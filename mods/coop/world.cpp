@@ -22,6 +22,7 @@
 #include "creature_rivals_logic.h"
 #include "game.h"
 #include "host_busy.h"
+#include "i18n.h"
 #include "sporekit_game.hpp"
 #include "modes.h"
 #include "mouse.h"
@@ -1899,7 +1900,8 @@ static void via_menu_tick()
                 g_via_menu.dev_wait_told = true;
                 g_device_load_waits++;
                 H->log(M, SK_INFO, "world: delaying load of %s: %s (BUG-1537)", g_via_menu.planet.c_str(), why);
-                g_feed("waiting for the game window / graphics device before loading the world");
+                g_feed(i18n::tr("waiting for the game window / graphics device before loading the world",
+                                "Ожидание окна игры / видеоустройства перед загрузкой мира"));
             }
             return;
         }
@@ -1915,7 +1917,7 @@ static void via_menu_tick()
             [](void*) {
                 std::string err;
                 if (!load_now(v.slot, v.planet, err))
-                    g_feed("the world could not be loaded: " + err);
+                    g_feed(std::string(i18n::tr("the world could not be loaded: ", "Не удалось загрузить мир: ")) + err);
             },
             nullptr);
         return;
@@ -1934,7 +1936,7 @@ static void via_menu_tick()
         std::string err;
         if (!post_quit_to_menu(err)) {
             g_via_menu = ViaMenu{};
-            g_feed("the world could not be loaded: " + err);
+            g_feed(std::string(i18n::tr("the world could not be loaded: ", "Не удалось загрузить мир: ")) + err);
             return;
         }
         g_via_menu.posted = now;
@@ -1945,7 +1947,8 @@ static void via_menu_tick()
         g_via_menu = ViaMenu{};
         game::stage_leave_cancel(); // BUG-0264: the stage stays, its avatar too
         H->log(M, SK_WARN, "world: the game did not go to the galaxy menu, load cancelled");
-        g_feed("the world could not be loaded: the game did not go to the galaxy menu");
+        g_feed(i18n::tr("the world could not be loaded: the game did not go to the galaxy menu",
+                        "Не удалось загрузить мир: игра не перешла в главное меню"));
     }
 }
 
@@ -1970,11 +1973,12 @@ static void deferred_tick()
     Deferred d = g_deferred;
     g_deferred = Deferred{};
     std::string err;
-    std::string what = d.host.empty() ? "the save" : "the world of " + d.host;
+    std::string what = d.host.empty() ? std::string(i18n::tr("the save", "сохранение"))
+                                      : std::string(i18n::tr("the world of ", "мир ")) + d.host;
     if (load_slot(d.slot, d.planet, err, d.host))
-        g_feed("loading " + what + "...");
+        g_feed(std::string(i18n::tr("loading ", "Загрузка: ")) + what + "...");
     else
-        g_feed(what + " could not be loaded: " + err);
+        g_feed(what + i18n::tr(" could not be loaded: ", ": не удалось загрузить - ") + err);
 }
 
 static void drop_share_loads()
@@ -2083,8 +2087,10 @@ void slot_tick(bool guest)
     g_own_marks++;
     H->log(M, SK_INFO, "world: a save of %s in %s, a copy of %s's world: the slot is your own now, later shares leave it "
                        "alone (BUG-1434)", planet.c_str(), narrow(db).c_str(), g_sw.m.host.c_str());
-    g_feed("your game in " + narrow(db.substr(db.find_last_of(L'\\') + 1)) + " (a copy of " + g_sw.m.host +
-           "'s world) is saved as your own: a world " + g_sw.m.host + " sends later goes into another slot");
+    g_feed(std::string(i18n::tr("your game in ", "Ваша игра в ")) + narrow(db.substr(db.find_last_of(L'\\') + 1)) +
+           i18n::tr(" (a copy of ", " (копия мира ") + g_sw.m.host +
+           i18n::tr("'s world) is saved as your own: a world ", ") сохранена как ваша: следующий мир от ") + g_sw.m.host +
+           i18n::tr(" sends later goes into another slot", " запишется в другой слот"));
 }
 
 bool copy_origin(std::string& slot, std::string& host, std::string& planet, bool& own)
@@ -2305,7 +2311,8 @@ void tick(net::Session& s)
             }
             if (g_feed && now >= g_dead_told + 30000) {
                 g_dead_told = now;
-                g_feed("a player is joining: respawn so they can enter your world");
+                g_feed(i18n::tr("a player is joining: respawn so they can enter your world",
+                                "Игрок подключается: возродитесь, чтобы он смог войти в мир"));
             }
             i++;
             continue;
@@ -2357,7 +2364,7 @@ void tick(net::Session& s)
                     // BUG-1607: do not alarm players with "a player is waiting for the world: finish or quit the
                     // adventure..." while hosting a Galactic Adventure (adventure.cpp posts the Quick Play join hint).
                     if (!p.told && !(g_adventure_fix && game::mode_id() == modes::kScenario))
-                        g_feed("a player is waiting for the world: " + why);
+                        g_feed(std::string(i18n::tr("a player is waiting for the world: ", "Игрок ждёт мир: ")) + why);
                     p.told = true;
                 }
             }
@@ -2431,7 +2438,7 @@ void tick(net::Session& s)
             continue;
         }
         if (!err.empty())
-            g_feed("cannot share the world: " + err);
+            g_feed(std::string(i18n::tr("cannot share the world: ", "Не удалось отправить мир: ")) + err);
         uint8_t fpeer = p.peer;
         uint32_t ftag = p.tag;
         bool failed = !err.empty(), missing = g_planet_missing;
@@ -2707,7 +2714,8 @@ static void finish(const std::string& host_name, const std::string& host_addr, u
         crc = net::crc32_update(crc, f.data.data(), f.data.size());
     }
     if (crc != g_in.offer.world_id) {
-        g_feed("world transfer failed: checksum mismatch");
+        g_feed(i18n::tr("world transfer failed: checksum mismatch",
+                        "Ошибка передачи мира: не совпала контрольная сумма"));
         g_in = In{};
         return;
     }
@@ -2718,7 +2726,8 @@ static void finish(const std::string& host_name, const std::string& host_addr, u
     if (slotfs::g_collect_fix && (g_in.files.size() != g_in.offer.file_count || got != g_in.offer.total_size)) {
         H->log(M, SK_WARN, "world: the world from %s is incomplete: %u of %u files, %llu of %u bytes", host_name.c_str(),
                (unsigned)g_in.files.size(), (unsigned)g_in.offer.file_count, (unsigned long long)got, g_in.offer.total_size);
-        g_feed("world transfer failed: the world is incomplete");
+        g_feed(i18n::tr("world transfer failed: the world is incomplete",
+                        "Ошибка передачи мира: мир получен не полностью"));
         g_in = In{};
         return;
     }
@@ -2734,7 +2743,8 @@ static void finish(const std::string& host_name, const std::string& host_addr, u
     std::string note;
     std::wstring slot = slotfs::pick(games_dir(), current_db_dir(), host_name, g_in.offer.planet, planet, !g_auto_load, note);
     if (slot.empty()) {
-        g_feed("world transfer failed: no free save slot");
+        g_feed(i18n::tr("world transfer failed: no free save slot",
+                        "Ошибка передачи мира: нет свободного слота сохранения"));
         g_in = In{};
         return;
     }
@@ -2750,16 +2760,20 @@ static void finish(const std::string& host_name, const std::string& host_addr, u
     if (!slotfs::g_kept_backup.empty()) { // BUG-1434: (a guard: pick does not choose such a slot)
         H->log(M, SK_WARN, "world: the old copy in %s held your own progress: it was moved to %s", narrow(slot).c_str(),
                narrow(slotfs::g_kept_backup).c_str());
-        g_feed("your own progress in the old copy of " + host_name + "'s world was kept in " + narrow(slotfs::g_kept_backup));
+        g_feed(std::string(i18n::tr("your own progress in the old copy of ", "Ваш прогресс из старой копии мира ")) +
+               host_name + i18n::tr("'s world was kept in ", " сохранён в ") + narrow(slotfs::g_kept_backup));
     }
     if (moved) {
         H->log(M, SK_WARN, "world: the old copy was in use: the world went into %s", narrow(slot).c_str());
-        g_feed("the old copy of " + host_name + "'s world was in use: the world went into another save slot");
+        g_feed(std::string(i18n::tr("the old copy of ", "Старая копия мира ")) + host_name +
+               i18n::tr("'s world was in use: the world went into another save slot",
+                        " занята: мир записан в другой слот"));
     }
     if (!wrote) {
         // not marked, not loaded: a half-written world hung or faulted in LoadGame
         H->log(M, SK_WARN, "world: could not write the world into %s: %s", narrow(slot).c_str(), werr.c_str());
-        g_feed("could not save the world of " + host_name + ": " + werr);
+        g_feed(std::string(i18n::tr("could not save the world of ", "Не удалось сохранить мир ")) + host_name + ": " +
+               werr);
         g_in = In{};
         return;
     }
@@ -2780,8 +2794,10 @@ static void finish(const std::string& host_name, const std::string& host_addr, u
         planet.clear();
     // never another planet of the slot: that is another game of the host (an old one)
     if (planet.empty())
-        err = g_in.offer.planet.empty() ? "the host has not saved its game yet"
-                                         : "the planet " + g_in.offer.planet + " is not in it";
+        err = g_in.offer.planet.empty()
+                  ? std::string(i18n::tr("the host has not saved its game yet", "хост ещё не сохранил игру"))
+                  : std::string(i18n::tr("the planet ", "планета ")) + g_in.offer.planet +
+                        i18n::tr(" is not in it", " отсутствует в сохранении");
     H->log(M, SK_INFO, "world: the host plays %s: loading %s", g_in.offer.planet.c_str(),
            planet.empty() ? "nothing" : planet.c_str());
     g_in = In{};
@@ -2791,8 +2807,10 @@ static void finish(const std::string& host_name, const std::string& host_addr, u
     if (std::string need = creations::world_missing_parts(); !need.empty() && !planet.empty()) {
         H->log(M, SK_WARN, "world: not loading %s: the host's creature(s) %s use parts this game does "
                "not have (BUG-0452)", planet.c_str(), need.c_str());
-        g_feed("cannot load " + host_name + "'s world: their creature " + need + " uses parts this game does "
-               "not have. Install the pack or mod they come from, or the host replaces those parts");
+        g_feed(std::string(i18n::tr("cannot load ", "Нельзя загрузить мир ")) + host_name +
+               i18n::tr("'s world: their creature ", ": у существа ") + need +
+               i18n::tr(" uses parts this game does not have. Install the pack or mod they come from, or the host replaces those parts",
+                        " есть детали, которых нет в вашей игре. Установите нужный набор/мод или замените детали у хоста"));
         return;
     }
     auto arm_receipt = [&] {
@@ -2812,15 +2830,17 @@ static void finish(const std::string& host_name, const std::string& host_addr, u
     if (g_auto_load && !planet.empty() && (mode == modes::kEditor || mode == modes::kEdit)) {
         g_deferred = Deferred{true, slot, planet, host_name, 0};
         arm_receipt();
-        g_feed("the world of " + host_name + " is loaded when you leave the editor");
+        g_feed(std::string(i18n::tr("the world of ", "Мир ")) + host_name +
+               i18n::tr(" is loaded when you leave the editor", " загрузится после выхода из редактора"));
         return;
     }
     if (g_auto_load && !planet.empty() && load_slot(slot, planet, err, host_name)) {
         arm_receipt();
-        g_feed("loading the world of " + host_name + "...");
+        g_feed(std::string(i18n::tr("loading the world of ", "Загрузка мира ")) + host_name + "...");
         return;
     }
-    g_feed("world of " + host_name + " saved as " + slot_name + ": load it from the main menu" +
+    g_feed(std::string(i18n::tr("world of ", "Мир ")) + host_name + i18n::tr(" saved as ", " сохранён как ") + slot_name +
+           i18n::tr(": load it from the main menu", ": загрузите из главного меню") +
            (err.empty() ? "" : " (" + err + ")"));
 }
 
@@ -2836,8 +2856,8 @@ void on_message(uint8_t type, net::Reader& r, const std::string& host_name, cons
             g_in.active = true;
             g_world_offers_recv++;
             g_guest_resume.clear(); // BUG-0869: a new full world transfer supersedes any older receipt
-            g_feed("receiving world from " + host_name + " (" + std::to_string(g_in.offer.total_size / 1024) +
-                   " KB)");
+            g_feed(std::string(i18n::tr("receiving world from ", "Получение мира от ")) + host_name + " (" +
+                   std::to_string(g_in.offer.total_size / 1024) + i18n::tr(" KB)", " КБ)"));
         }
         break;
     }
@@ -2851,7 +2871,9 @@ void on_message(uint8_t type, net::Reader& r, const std::string& host_name, cons
             if (!safe_rel(wf.path) || wf.index >= g_in.offer.file_count || sum > g_in.offer.total_size) {
                 H->log(M, SK_WARN, "world: rejected file %u '%s' (%u bytes) from %s", wf.index,
                        utf8::clean_text(wf.path, 200).c_str(), wf.size, host_name.c_str()); // BUG-0774: a refused name may hold anything
-                g_feed("the world from " + host_name + " was rejected (bad file name or size)");
+                g_feed(std::string(i18n::tr("the world from ", "Мир от ")) + host_name +
+                       i18n::tr(" was rejected (bad file name or size)",
+                                " отклонён (некорректное имя или размер файла)"));
                 g_in = In{};
                 break;
             }
@@ -2883,7 +2905,8 @@ void on_message(uint8_t type, net::Reader& r, const std::string& host_name, cons
             H->log(M, SK_INFO,
                    "world: warm reconnect accepted by %s (receipt %016llX, world %08X, BUG-0869): keeping current Cell tide pool",
                    host_name.c_str(), (unsigned long long)done.resume_receipt, done.world_id);
-            g_feed("reconnected to " + host_name + "'s Cell world (no reload)");
+            g_feed(std::string(i18n::tr("reconnected to ", "Переподключение к миру Клетки ")) + host_name +
+                   i18n::tr("'s Cell world (no reload)", " (без перезагрузки)"));
             cellsync::on_warm_resume_guest();
         }
         break;

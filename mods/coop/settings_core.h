@@ -26,7 +26,7 @@ enum class Scope : uint8_t { Session, Live };
 // one row per setting; the order is the UI's order (F1 lists them by group)
 enum Id : int {
     kCellRegen,      // Cell: regeneration near a partner ("shared healing", cellsync.cpp symbiosis_tick)
-    kPartnerArrows,  // all stages: an arrow to every partner off screen (F2 draws it); off in Rivals mode
+    kPartnerArrows,  // all stages: an arrow to every partner off screen (F2 draws it)
     kPartnerMap,     // Creature, Tribe: the partners on the game's minimap as triangles in their colour (F2)
     kDnaPace,        // all stages: DNA / food at the single-player pace (BUG-0510, dna_pace.h)
     kSharedDna,      // Cell, Creature: 0 own wallet (WP-D, dna_own.h), 1 one pool, 2 own progress (BUG-1469, own_progress.h)
@@ -105,8 +105,8 @@ inline const Def kDefs[kCount] = {
      "on: a player's cell regains health while a partner swims close by; off: health comes back as in a solo game",
      1, 0, 1, Scope::Live, nullptr, false},
     {"all.partner_arrows", "All stages", "Partner arrows",
-     "on: an arrow at the screen edge points to every partner off screen (never in Rivals mode); off: no arrows",
-     1, 0, 1, Scope::Live, nullptr, true},
+     "on: an arrow at the screen edge points to every partner off screen; off: no arrows",
+     1, 0, 1, Scope::Live, nullptr, false},
     {"all.partner_map", "All stages", "Partners on the minimap",
      "on: every partner shows on the minimap (Creature, Tribe) as a triangle in its colour; off: not shown",
      1, 0, 1, Scope::Live, nullptr, false},
@@ -466,7 +466,6 @@ inline int rivals_preset_value(Id id)
     case kCreatureMode:
     case kSwitchVote:
     case kCellRegen:
-    case kPartnerArrows:
     case kCellKnockout:
     case kCellRespawn:
     case kPackRescue:

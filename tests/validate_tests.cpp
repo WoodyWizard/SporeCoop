@@ -571,7 +571,7 @@ static void test_settings()
         CHECK(kDefs[i].def >= kDefs[i].min && kDefs[i].def <= kDefs[i].max);
     }
     CHECK(kDefs[kCellRegen].scope == Scope::Live && kDefs[kCellRegen].def == 1);
-    CHECK(kDefs[kPartnerArrows].scope == Scope::Live && kDefs[kPartnerArrows].off_in_rivals);
+    CHECK(kDefs[kPartnerArrows].scope == Scope::Live && !kDefs[kPartnerArrows].off_in_rivals);
     CHECK(std::string(kDefs[kDnaPace].ini) == "dna_pace" && std::string(kDefs[kNpcTargets].ini) == "npcs_target_partners");
     // WP-D (BUG-1291): own DNA by default; Rivals reads it as off (own); a session setting
     CHECK(kDefs[kSharedDna].def == 0 && kDefs[kSharedDna].off_in_rivals && kDefs[kSharedDna].scope == Scope::Session);
@@ -717,7 +717,7 @@ static void test_settings()
         int ch1 = apply_mode_preset_values(m, ini_defs, true);
         CHECK(ch1 > 0);
         CHECK(m.v[kFriendlyFire] == 1 && m.v[kDnaPace] == 0 && m.v[kCivOwnMoney] == 1 && m.v[kSpaceRivals] == 1);
-        CHECK(m.v[kCreatureMode] == 0 && m.v[kSwitchVote] == 0 && m.v[kCellRegen] == 0 && m.v[kPartnerArrows] == 0 &&
+        CHECK(m.v[kCreatureMode] == 0 && m.v[kSwitchVote] == 0 && m.v[kCellRegen] == 0 && m.v[kPartnerArrows] == 1 &&
               m.v[kCellKnockout] == 0 && m.v[kCellRespawn] == 0 && m.v[kPackRescue] == 0 && m.v[kRevive] == 0 &&
               m.v[kPackHeal] == 0 && m.v[kJointHunt] == 0 && m.v[kTribePincer] == 0 && m.v[kTribeAura] == 0 &&
               m.v[kTribeDuet] == 0 && m.v[kTribeEpic] == 0 && m.v[kCivRoles] == 0 && m.v[kCivSiege] == 0 &&

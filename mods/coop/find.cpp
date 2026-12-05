@@ -9,11 +9,10 @@
 #include <string>
 #include <vector>
 
-#include "cellsync.h"
 #include "coop_ui.h"
-#include "creature_rivals.h"
 #include "fixes.h"
 #include "game.h"
+#include "i18n.h"
 #include "modes.h"
 #include "net/protocol.h"
 #include "net/utf8.h"
@@ -244,9 +243,7 @@ LIFECYCLE_HOOK("pfind.session", lifecycle::kSessionEnd, -100, [](const lifecycle
 // ---------------- arrows ----------------
 bool arrows_on()
 {
-    return g_arrows_fix && (settings::on(settings::kPartnerArrows) ||
-                            (game::mode_id() == modes::kCell && cellsync::rivals_active()) ||
-                            (game::mode_id() == modes::kCreature && creature_rivals::active()));
+    return g_arrows_fix && settings::on(settings::kPartnerArrows);
 }
 bool map_on() { return g_map_fix && settings::on(settings::kPartnerMap); }
 
@@ -534,7 +531,7 @@ int draw_arrows(const std::vector<Target>& targets, const float* me)
         if (!a.on_screen && draw) {
             uint32_t col = color_of(t.id);
             std::string label = t.name + (t.what.empty() ? "" : " (" + t.what + ")");
-            std::string d = findx::dist_text(rc.dist);
+            std::string d = findx::dist_text(rc.dist, i18n::tr("m", "м"), i18n::tr("km", "км"));
             if (!d.empty())
                 label += "  " + d;
             int tw = utf8::overlay_width(label), lx, ly;

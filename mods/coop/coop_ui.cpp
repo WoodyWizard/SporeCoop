@@ -27,6 +27,7 @@
 #include "i18n.h"
 #include "rivals.h"
 #include "settings.h"
+#include "sporekit_game.hpp"
 #include "sui.h"
 #include "tooltip_wrap.h"
 #include "typed_text.h"
@@ -390,6 +391,7 @@ struct Dialog {
     Win rec_hdr = nullptr, rec_more = nullptr; // BUG-0867: persisted recent servers list
     Win rec_rows[3] = {};
     std::string rec_addr[3];
+    Win tip_bg = nullptr;        // opaque dark backing inset inside tip_win so underlying rows/buttons never bleed through
     Win tip_win = nullptr;       // BUG-0874: native Spore-style hover tooltip overlay
     Win tip_lines[kTipMaxLines] = {}; // BUG-1584: child line labels for multi-line wrapped tooltips
     void* tip_drawable = nullptr;
@@ -509,6 +511,11 @@ static Win add_button(std::vector<Win>& page, const char* name, const Rect& r, c
     if (!w)
         return nullptr;
     sui::set_font(w, D.font_body); // the dialog text font reads better than the small button font
+    if (void* b = sui::as_button(w)) {
+        // High-contrast dark ink on bright pale-yellow hover/active states (keeps idle state 0 white-on-gold intact)
+        for (uint32_t st : {2u, 3u, 6u, 7u})
+            skg::vcall<void>(b, 0x4C / 4, st, 0xFF141820u);
+    }
     page.push_back(w);
     g_named[name] = w;
     g_cache[w] = Cache{t, 0, 1};
@@ -1003,6 +1010,46 @@ static void do_send_chat()
 static void do_set_click(int row);
 static std::string g_report_seen; // the last session report line put into the status (F4)
 
+static std::string format_footer_version(std::string s)
+{
+    // Shorten verbose Steam/GOG build tag so the footer stays on a single line next to widened localized Report button
+    static const std::string kLong = "Steam (the GOG 2024 code)";
+    size_t pos = s.find(kLong);
+    if (pos != std::string::npos)
+        s.replace(pos, kLong.size(), "Steam (GOG 2024)");
+    if (D.version) {
+        auto it = g_cache.find(D.version);
+        if (it != g_cache.end()) {
+            float max_w = it->second.box.x2 - it->second.box.x1;
+            if (max_w > 120.f && text_width(s) > max_w) {
+                size_t sep = s.find("  -  ");
+                if (sep != std::string::npos)
+                    s.replace(sep, 5, " - ");
+            }
+            if (max_w > 120.f && text_width(s) > max_w)
+                s = cut_caption("", s, max_w + 18.f);
+        }
+    }
+    return s;
+}
+
+static int active_setting_default(int id)
+{
+    if (rivals::enabled() && rivals::config().any_rivals()) {
+        int rv = settings::rivals_preset_value((settings::Id)id);
+        if (rv >= 0)
+            return settings::clamp_value(id, rv);
+    }
+    return settings::kDefs[id].def;
+}
+
+static float tip_text_width(const std::string& s)
+{
+    // Cyrillic glyphs render slightly wider than the base measured advance table in Spore's dialog font
+    float w = tooltip_wrap::measure(s);
+    return i18n::lang() == i18n::Lang::Ru ? std::round(w * 1.08f) : w;
+}
+
 static void build_dialog()
 {
     Win root = sui::find(sui::main_window(), kIdDialog);
@@ -1055,7 +1102,7 @@ static void build_dialog()
     std::vector<Win> common;
     D.subtitle = add_label(common, {0, 70, kW, 96}, T("CO-OP", "КООПЕРАТИВ"), kGold, sui::kAlignCenter);
     // every page: which SporeCoop and game build run, and a report for bug reports
-    D.version = add_label(common, {40, 608, 500, 630}, A.version_line ? A.version_line() : "", kDim);
+    D.version = add_label(common, {40, 608, 500, 630}, A.version_line ? format_footer_version(A.version_line()) : "", kDim);
     D.report_btn = add_button(common, "report", {510, 602, 720, 634}, T("Report a problem", "Сообщить об ошибке"),
                               do_report);
 
@@ -1513,15 +1560,31 @@ static void build_dialog()
             }
             return false;
         });
-    // BUG-0874: native Spore-style hover tooltip overlay (StdDrawable 9-slice + centered caption, mouse-transparent)
+    // BUG-0874: native Spore-style hover tooltip overlay (true 9-slice StdDrawable + opaque dark fill backing, mouse-transparent)
+    D.tip_bg = sui::label(D.root, {0, 0, 220, 32}, "", D.font_body, 0, sui::kAlignLeft);
+    if (D.tip_bg) {
+        skg::vcall<void>(D.tip_bg, 0xAC / 4, 0xF20D1828u); // IWindow::SetFillColor (opaque dark navy backing)
+        sui::set_flag(D.tip_bg, sui::kFlagIgnoreMouse, true);
+        sui::set_flag(D.tip_bg, sui::kFlagAlwaysInFront, true);
+        sui::set_visible(D.tip_bg, false);
+    }
     D.tip_win = sui::label(D.root, {0, 0, 220, 32}, "", D.font_body, 0xFFF2F8FF, sui::kAlignCenter);
     if (D.tip_win) {
         sui::set_button_borders(D.tip_win, 12.f, 5.f, 12.f, 5.f);
         void* img = sui::image(sui::fnv("tooltip_bg"), 0x2F7D0004, sui::fnv("sporecoop"));
         if (img) {
             D.tip_drawable = sui::std_drawable_9slice(img);
-            if (D.tip_drawable)
+            if (D.tip_drawable) {
+                // StdDrawable ctor defaults mScaleType (+0x30) to 1 (plain stretch), which distorted 48x48 corners into
+                // a translucent oval on wide cards. Mode 2 is true 9-slice with 12 px (0.25) unstretched corners.
+                uint8_t* drw = (uint8_t*)D.tip_drawable;
+                *(uint32_t*)(drw + 0x30) = 2u;
+                *(float*)(drw + 0x34) = 0.25f;
+                *(float*)(drw + 0x38) = 0.25f;
+                *(float*)(drw + 0x3C) = 0.25f;
+                *(float*)(drw + 0x40) = 0.25f;
                 sui::set_drawable(D.tip_win, D.tip_drawable);
+            }
             if (sui::g_release_fix)
                 sui::release(img);
         }
@@ -1529,7 +1592,7 @@ static void build_dialog()
         sui::set_flag(D.tip_win, sui::kFlagAlwaysInFront, true);
         sui::set_visible(D.tip_win, false);
         for (int i = 0; i < kTipMaxLines; i++) {
-            D.tip_lines[i] = sui::label(D.tip_win, {14.f, 8.f + i * 20.f, 206.f, 28.f + i * 20.f}, "", D.font_body,
+            D.tip_lines[i] = sui::label(D.tip_win, {18.f, 8.f + i * 20.f, 202.f, 28.f + i * 20.f}, "", D.font_body,
                                         i == 0 ? kGold : 0xFFF2F8FF, sui::kAlignLeft);
             if (D.tip_lines[i]) {
                 sui::set_flag(D.tip_lines[i], sui::kFlagIgnoreMouse, true);
@@ -1800,10 +1863,11 @@ static void refresh_lobby()
     bool roles = giving && gn == 0 && A.civ_role && A.mode && A.mode() == 0x1654C04; // civ, nothing selected
     if (roles) {
         int r = A.civ_role();
-        const char* rn[4] = {T("none - pick one", "нет - выберите"), T("military (stronger vehicles)", "военная (сильнее машины)"),
+        const char* rn[4] = {T("none (governor role - pick)", "нет (выберите)"),
+                             T("military (stronger vehicles)", "военная (сильнее машины)"),
                              T("economic (trade earns more)", "торговая (выгоднее торговля)"),
-                             T("religious (faster conversion)", "религиозная (быстрее обращение)")};
-        cl = std::string(T("My role: ", "Моя роль: ")) + rn[r & 3];
+                             T("religious (faster conversion)", "религия (быстрее обращение)")};
+        cl = std::string(T("My role: ", "Роль губернатора: ")) + rn[r & 3];
     }
     if (!up_row.empty() && !roles) { // no role row here (no partner to give to): the creature row keeps its place
         cl.swap(up_row);
@@ -1956,10 +2020,10 @@ static void refresh_lobby()
     text(D.address, addr.empty() ? ""
                     : std::string(host ? T("Friends connect to: ", "Друзья подключаются к: ") : T("Host address: ", "Адрес хоста: ")) +
                           addr);
-    // the settings button says how many settings differ from the built-in defaults (F3: the lobby shows it)
+    // the settings button says how many settings differ from the active mode's preset defaults (F3: the lobby shows it)
     int changed = 0;
     for (int i = 0; i < settings::kCount; i++)
-        changed += settings::get((settings::Id)i) != settings::kDefs[i].def;
+        changed += settings::get((settings::Id)i) != active_setting_default(i);
     char sb[80];
     if (changed && g_layout_fix) // BUG-0904: the long caption wrapped out of the button; the page marks them with *
         snprintf(sb, sizeof sb, T("Settings (%d)", "Настройки (%d)"), changed);
@@ -2054,7 +2118,7 @@ static void do_set_click(int row)
         if (A.set_frame_target)
             nv = A.set_frame_target(nv);
         g_set_line = std::string(T("Frame rate cap: ", "Ограничение FPS: ")) +
-                     (nv == 0 ? T("Auto", "Авто") : std::to_string(nv) + " fps");
+                     (nv == 0 ? T("Auto", "Авто") : std::to_string(nv) + T(" fps", " к/с"));
         g_set_line_color = kGreen;
         trace::line("ui", "display.frame_target -> %d", nv);
         g_dirty = true;
@@ -2129,12 +2193,35 @@ static void refresh_settings()
     if (g_set_first >= n || g_set_first < 0)
         g_set_first = (pages - 1) * kSetRows;
     bool guest = A.role() == 2, started = settings::started();
-    text(D.set_note, guest ? T("The host decides these settings: you see them here.",
-                               "Эти настройки выбирает хост, здесь они видны вам.")
-                     : started ? T("Live settings change now; the others are locked in play.",
-                                   "Настройки «на лету» меняются сразу, остальные только в меню галактики.")
-                               : T("Click to change. Live settings can change in play too.",
-                                   "Нажмите, чтобы изменить. Настройки «на лету» меняются и в игре."));
+    std::string note = guest ? T("The host decides these settings: you see them here.",
+                                 "Эти настройки выбирает хост, здесь они видны вам.")
+                       : started ? T("Live settings change now; the others are locked in play.",
+                                     "«На лету» меняются в игре, остальные - до старта.")
+                                 : T("Click to change. Live settings can change in play too.",
+                                     "Нажмите для смены. «На лету» меняются и в игре.");
+    if (text_width(note) > 680.f)
+        note = cut_caption("", note, 680.f + 18.f);
+    text(D.set_note, note);
+    auto fit_set_btn = [](int row, const std::string& cap) {
+        if (!D.set_btn[row])
+            return;
+        float pad = i18n::lang() == i18n::Lang::En ? 66.f : 76.f;
+        float want_w = std::min(240.f, std::max(168.f, std::round(caption_width(cap) + pad)));
+        float bx1 = 634.f - want_w;
+        Rect br = sui::area(D.set_btn[row]);
+        if (std::abs(br.x1 - bx1) > 0.5f) {
+            br.x1 = bx1;
+            sui::set_area(D.set_btn[row], br);
+        }
+        if (D.set_label[row]) {
+            auto& lc = g_cache[D.set_label[row]];
+            float lx2 = bx1 - 6.f;
+            if (std::abs(lc.box.x2 - lx2) > 0.5f) {
+                lc.box.x2 = lx2;
+                fit(D.set_label[row], lc);
+            }
+        }
+    };
     for (int i = 0; i < kSetRows; i++) {
         int k = g_set_first + i;
         bool have = k < n && e[k] != kEmptyRow;
@@ -2147,10 +2234,14 @@ static void refresh_settings()
             continue;
         auto& c = g_cache[D.set_label[i]]; // a group header at the left, its settings indented
         float x1 = id < 0 ? 40.f : 60.f;
-        if (c.box.x1 != x1) {
-            c.box.x1 = x1;
-            fit(D.set_label[i], c);
+        bool box_changed = (c.box.x1 != x1);
+        c.box.x1 = x1;
+        if (id < 0 && std::abs(c.box.x2 - 464.f) > 0.5f) {
+            c.box.x2 = 464.f;
+            box_changed = true;
         }
+        if (box_changed)
+            fit(D.set_label[i], c);
         if (id == kLocalHdr) {
             text(D.set_label[i], T("Display (this PC)", "Экран и интерфейс (этот ПК)"));
             color(D.set_label[i], kGold);
@@ -2162,31 +2253,34 @@ static void refresh_settings()
             continue;
         }
         if (is_local_setting(id)) {
+            std::string bcap;
             if (id == kLocalFps) {
                 int fps = A.frame_target ? A.frame_target() : 0;
                 text(D.set_label[i], std::string(T("Frame rate cap", "Ограничение FPS")) + (fps ? " *" : ""));
                 color(D.set_label[i], fps ? kYellow : kWhite);
-                text(D.set_btn[i], fps == 0 ? T("Auto", "Авто") : std::to_string(fps) + " fps");
+                bcap = fps == 0 ? T("Auto", "Авто") : std::to_string(fps) + T(" fps", " к/с");
             } else if (id == kLocalBorderless) {
                 bool bl = A.borderless ? A.borderless() : false;
                 text(D.set_label[i], std::string(T("Borderless window", "Окно без рамки")) + (bl ? " *" : ""));
                 color(D.set_label[i], bl ? kYellow : kWhite);
-                text(D.set_btn[i], bl ? T("On", "Вкл") : T("Off", "Выкл"));
+                bcap = bl ? T("On", "Вкл") : T("Off", "Выкл");
             } else if (id == kLocalFov) {
                 int st = A.fov_step ? A.fov_step() : 0;
                 text(D.set_label[i], std::string(T("Third-person FOV", "Обзор от 3-го лица")) + (st ? " *" : ""));
                 color(D.set_label[i], st ? kYellow : kWhite);
-                text(D.set_btn[i], st == 0 ? T("Default", "Обычный") : "+" + std::to_string(st * 3) + "\xC2\xB0");
+                bcap = st == 0 ? T("Default", "Обычный") : "+" + std::to_string(st * 3) + "\xC2\xB0";
             } else if (id == kLocalHideIp) {
                 text(D.set_label[i], std::string(T("Hide IP (streamer mode)", "Скрывать IP (режим стримера)")) + (g_hide_ip ? " *" : ""));
                 color(D.set_label[i], g_hide_ip ? kYellow : kWhite);
-                text(D.set_btn[i], g_hide_ip ? T("On", "Вкл") : T("Off", "Выкл"));
+                bcap = g_hide_ip ? T("On", "Вкл") : T("Off", "Выкл");
             } else {
                 bool custom = !i18n::is_auto();
                 text(D.set_label[i], std::string(T("Language", "Язык интерфейса")) + (custom ? " *" : ""));
                 color(D.set_label[i], custom ? kYellow : kWhite);
-                text(D.set_btn[i], i18n::is_auto() ? std::string(T("Auto", "Авто")) : std::string(i18n::lang_display(i18n::lang())));
+                bcap = i18n::is_auto() ? std::string(T("Auto", "Авто")) : std::string(i18n::lang_display(i18n::lang()));
             }
+            text(D.set_btn[i], bcap);
+            fit_set_btn(i, bcap);
             enable(D.set_btn[i], true);
             text(D.set_tag[i], T("local", "локально"));
             color(D.set_tag[i], kGreen);
@@ -2194,10 +2288,12 @@ static void refresh_settings()
         }
         const auto& d = settings::kDefs[id];
         int v = settings::get((settings::Id)id);
-        bool differs = v != d.def;
+        bool differs = v != active_setting_default(id);
         text(D.set_label[i], std::string(i18n::setting_label(d.key, d.label)) + (differs ? " *" : ""));
         color(D.set_label[i], differs ? kYellow : kWhite);
-        text(D.set_btn[i], value_label(id, v));
+        std::string bcap = value_label(id, v);
+        text(D.set_btn[i], bcap);
+        fit_set_btn(i, bcap);
         auto r = set_refusal(id);
         enable(D.set_btn[i], r == settings::Refusal::None);
         bool live = settings::is_live((settings::Id)id);
@@ -2636,7 +2732,12 @@ static std::string tooltip_for(const std::string& name)
             bool locked = !live && settings::started();
             title = i18n::setting_label(d.key, d.label);
             scope = locked ? T("locked", "закрыто") : live ? T("live", "на лету") : T("session", "до старта");
-            help = i18n::setting_help(d.key, d.help);
+            if (i18n::lang() == i18n::Lang::En && !strcmp(d.key, "all.shared_dna"))
+                help = "own wallet: shared evolution bar, each player spends only their own DNA in the editor; "
+                       "shared: one DNA pool for the party; own progress: separate evolution bar and wallet per player "
+                       "(in Rivals each player always has their own evolution bar and wallet)";
+            else
+                help = i18n::setting_help(d.key, d.help);
         }
         if (help.empty())
             return {};
@@ -2747,29 +2848,44 @@ static void refresh_tooltip()
             if (D.tip_lines[i])
                 sui::set_visible(D.tip_lines[i], false);
     };
+    auto hide_tip = [&] {
+        hide_tip_lines();
+        if (D.tip_bg)
+            sui::set_visible(D.tip_bg, false);
+        sui::set_visible(D.tip_win, false);
+    };
     if (!g_tooltips_fix || !g_want_open || !D.root || !sui::visible(D.root) || g_tip_shown_btn.empty() ||
         g_tip_shown_text.empty()) {
-        hide_tip_lines();
-        sui::set_visible(D.tip_win, false);
+        hide_tip();
         return;
     }
     auto it = g_named.find(g_tip_shown_btn);
     if (it == g_named.end() || !it->second || !sui::visible(it->second)) {
         g_tip_shown_btn.clear();
         g_tip_shown_text.clear();
-        hide_tip_lines();
-        sui::set_visible(D.tip_win, false);
+        hide_tip();
         return;
     }
+    constexpr float kTipMargin = 36.f;
+    constexpr float kTipMaxW = 680.f; // stays strictly inside [36, kW - 36] of the 760 px modal
+    auto show_tip_bg = [&](float tx, float ty, float tw, float th) {
+        if (!D.tip_bg)
+            return;
+        sui::set_area(D.tip_bg, {tx + 4.f, ty + 4.f, tx + tw - 4.f, ty + th - 4.f});
+        sui::bring_to_front(D.root, D.tip_bg);
+        sui::set_visible(D.tip_bg, true);
+    };
     Rect br = sui::area(it->second);
+    float wrap_px = i18n::lang() == i18n::Lang::Ru ? 540.f : 580.f;
     bool want_multi = g_settings_tooltips_fix &&
-                      (g_tip_shown_text.find('\n') != std::string::npos || tooltip_wrap::measure(g_tip_shown_text) > kW - 62.f);
-    std::vector<std::string> lines = want_multi ? tooltip_wrap::wrap(g_tip_shown_text, 590.f, kTipMaxLines) : std::vector<std::string>{};
+                      (g_tip_shown_text.find('\n') != std::string::npos ||
+                       tip_text_width(g_tip_shown_text) + 44.f > kTipMaxW);
+    std::vector<std::string> lines = want_multi ? tooltip_wrap::wrap(g_tip_shown_text, wrap_px, kTipMaxLines) : std::vector<std::string>{};
     if (lines.size() <= 1) {
         hide_tip_lines();
-        float tw = std::min(kW - 24.f, std::max(140.f, std::round(caption_width(g_tip_shown_text) + 38.f)));
+        float tw = std::min(kTipMaxW, std::max(140.f, std::round(tip_text_width(g_tip_shown_text) + 44.f)));
         float th = 32.f;
-        float tx = std::max(12.f, std::min(kW - 12.f - tw, (br.x1 + br.x2 - tw) * 0.5f));
+        float tx = std::max(kTipMargin, std::min(kW - kTipMargin - tw, (br.x1 + br.x2 - tw) * 0.5f));
         float ty = br.y1 - th - 6.f;
         // BUG-1623: for lobby creation/give row buttons directly below the chat log (y=338..429), place the tooltip
         // below the button so it does not cover chat lines.
@@ -2777,35 +2893,38 @@ static void refresh_tooltip()
                                 br.y1 >= 400.f && br.y1 <= 470.f && (br.y2 + th + 6.f <= kH - 12.f);
         if (ty < 40.f || lobby_below_chat)
             ty = br.y2 + 6.f;
+        show_tip_bg(tx, ty, tw, th);
         sui::set_area(D.tip_win, {tx, ty, tx + tw, ty + th});
         sui::set_caption(D.tip_win, g_tip_shown_text);
         sui::bring_to_front(D.root, D.tip_win);
         sui::set_visible(D.tip_win, true);
         return;
     }
-    // BUG-1584: multi-line wrapped 9-slice tooltip card with generous margins inside the glowing capsule border
+    // BUG-1584: multi-line wrapped 9-slice tooltip card with opaque dark backing inside the modal frame
     // and flush-left child labels (gold header on Settings rows).
     float max_w = 0.f;
     for (const auto& ln : lines)
-        max_w = std::max(max_w, tooltip_wrap::measure(ln));
-    float tw = std::min(kW - 20.f, std::max(340.f, std::round(max_w + 78.f)));
+        max_w = std::max(max_w, tip_text_width(ln));
+    float tw = std::min(kTipMaxW, std::max(300.f, std::round(max_w + 68.f)));
     float th = 30.f + (float)lines.size() * 20.f;
     bool is_set = is_setting_tip(g_tip_shown_btn);
     float tx = is_set ? std::round((kW - tw) * 0.5f)
-                      : std::max(12.f, std::min(kW - 12.f - tw, (br.x1 + br.x2 - tw) * 0.5f));
+                      : std::max(kTipMargin, std::min(kW - kTipMargin - tw, (br.x1 + br.x2 - tw) * 0.5f));
+    tx = std::max(kTipMargin, std::min(kW - kTipMargin - tw, tx));
     float ty = br.y1 - th - 6.f;
     if (ty < 108.f)
         ty = br.y2 + 6.f;
     if (ty + th > kH - 12.f)
         ty = std::max(44.f, kH - 12.f - th);
+    show_tip_bg(tx, ty, tw, th);
     sui::set_area(D.tip_win, {tx, ty, tx + tw, ty + th});
     sui::set_caption(D.tip_win, "");
     for (int i = 0; i < kTipMaxLines; i++) {
         if (!D.tip_lines[i])
             continue;
         if (i < (int)lines.size()) {
-            float x1 = 22.f;
-            float x2 = std::min(tw - 22.f, x1 + tooltip_wrap::measure(lines[i]) + 30.f);
+            float x1 = 18.f;
+            float x2 = std::min(tw - 18.f, x1 + tip_text_width(lines[i]) + 30.f);
             float y1 = 14.f + (float)i * 20.f;
             sui::set_area(D.tip_lines[i], {x1, y1, x2, y1 + 20.f});
             sui::set_label_color(D.tip_lines[i], (i == 0 && is_set) ? kGold : 0xFFF2F8FF);
@@ -2920,6 +3039,8 @@ static void refresh()
     if (g_shot_hide && D.root && !sui::visible(D.root))
         g_shot_hidden_applied = true;
     if (!g_want_open) {
+        if (D.tip_bg)
+            sui::set_visible(D.tip_bg, false);
         if (D.tip_win)
             sui::set_visible(D.tip_win, false);
         if (A.lan_scan)
@@ -2964,14 +3085,23 @@ static void refresh()
         bool show_rbtn = lobby && rivals_on && !g_space_page && !sett && !rpage;
         show(D.rivals_btn, show_rbtn);
         if (show_rbtn) {
-            if (show_sbtn) {
-                sui::set_area(D.rivals_btn, {480, 66, 590, 98});
-                sui::set_area(D.space_btn, {596, 66, 720, 98});
-            } else {
-                sui::set_area(D.rivals_btn, {580, 66, 720, 98});
-            }
             bool in_rivals_stage = rivals::valid_stage(rivals::current_stage()) && rivals::active_in_stage();
-            text(D.rivals_btn, in_rivals_stage ? T("Race >", "Гонка >") : T("Rivals >", "Соперники >"));
+            std::string rcap = in_rivals_stage ? T("Race >", "Гонка >") : T("Rivals >", "Соперники >");
+            text(D.rivals_btn, rcap);
+            if (show_sbtn) {
+                std::string scap = T("Space >", "Космос >");
+                float pad = i18n::lang() == i18n::Lang::En ? 60.f : 68.f;
+                float sw = std::max(116.f, std::min(144.f, std::round(caption_width(scap) + pad)));
+                float rw = std::max(128.f, std::min(172.f, std::round(caption_width(rcap) + pad)));
+                float sx1 = 720.f - sw;
+                float rx2 = sx1 - 6.f;
+                float rx1 = std::max(422.f, rx2 - rw);
+                sui::set_area(D.rivals_btn, {rx1, 66, rx2, 98});
+                sui::set_area(D.space_btn, {sx1, 66, 720, 98});
+            } else {
+                float rw = std::max(140.f, std::min(184.f, std::round(caption_width(rcap) + 64.f)));
+                sui::set_area(D.rivals_btn, {720.f - rw, 66, 720, 98});
+            }
         } else if (show_sbtn) {
             sui::set_area(D.space_btn, {580, 66, 720, 98});
         }
@@ -2991,10 +3121,11 @@ static void refresh()
     text(D.subtitle, lobby && g_space_page ? T("CO-OP: SPACE", "КООПЕРАТИВ: КОСМОС")
                      : rpage               ? T("CO-OP: RIVALS", "КООПЕРАТИВ: СОПЕРНИКИ")
                      : sett                ? T("CO-OP: SETTINGS", "КООПЕРАТИВ: НАСТРОЙКИ")
+                     : lobby && show_sbtn && rivals_on ? T("CO-OP LOBBY", "ЛОББИ")
                      : lobby               ? T("CO-OP LOBBY", "ЛОББИ КООПЕРАТИВА")
                                            : T("CO-OP", "КООПЕРАТИВ"));
     if (A.version_line)
-        text(D.version, A.version_line());
+        text(D.version, format_footer_version(A.version_line()));
     if (A.lan_scan)
         A.lan_scan(!lobby);
     if (lobby && g_space_page)
@@ -3243,6 +3374,8 @@ void shutdown()
     g_shot_tag.clear();
     g_shot_caption.clear();
     tooltip_clear();
+    if (D.tip_bg)
+        sui::set_visible(D.tip_bg, false);
     if (D.tip_win)
         sui::set_visible(D.tip_win, false);
     if (D.root)

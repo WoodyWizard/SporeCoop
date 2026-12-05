@@ -17,6 +17,8 @@ static const SkHost* H;
 static std::function<uint32_t()> g_font;
 static std::mutex g_mu;
 static std::deque<std::pair<std::string, std::string>> g_queue; // (text, kind) waiting to be built (outside the frame)
+static std::vector<std::string> g_refresh;                      // duplicate toast texts whose visible timer should reset
+static std::vector<std::pair<std::string, double>> g_recent;    // (text, shown_at) for duplicate toast suppression
 static bool g_build_queued, g_anim_queued;
 // UI is touched only while frames run (not under a modal game box). BUG-1023: written by tick (main thread), read by
 // show() from any caller: atomic, not "under g_mu by contract"
@@ -26,8 +28,8 @@ static std::atomic<bool> g_closed{false};
 static unsigned g_shown, g_failed;
 
 constexpr float kW = 560, kH = 58, kGap = 8, kMargin = 24;
-constexpr double kIn = 0.25, kOut = 0.35;
-constexpr size_t kMaxVisible = 5;
+constexpr double kIn = 0.25, kOut = 0.35, kDedupWindow = 2.5;
+constexpr size_t kMaxVisible = 5, kMaxRecent = 32;
 
 struct Toast {
     sui::Win w = nullptr;
@@ -42,17 +44,34 @@ static sui::Win g_root;             // the main window the panels live in
 using notify_text::kind_of;
 using notify_text::lines_of;
 
-// The dialog font: about 9.3 px per letter cell at 1080p; a label centres its text, so its box is
-// made as wide as the text (coop_ui does the same). 46 cells fit a line; longer texts take two.
+// The dialog font (0x015A5D11): measured per-glyph pixel advances (tooltip_wrap.h) plus 30 px label borders,
+// matching coop_ui.cpp so wide uppercase and Cyrillic text never overflows the toast card.
 constexpr uint32_t kDialogFont = 0x015A5D11; // the co-op window text font (logged by coop_ui)
 
 static float text_w(const std::string& s)
 {
-    return (notify_text::g_fix ? utf8::columns(s) : (int)s.size()) * 9.3f + 30.f; // cells, not bytes (BUG-0129)
+    return notify_text::text_width_px(s);
 }
 
-static void screen(float& sw, float& sh)
+static float card_width(float sw)
 {
+    return std::min(kW, std::max(240.f, sw - 2.f * kMargin));
+}
+
+// Prefer UTFWin's virtual UI root dimensions when available so toasts never clip off the right edge when
+// UTFWin's virtual UI width differs from the D3D9 backbuffer width.
+static void screen(float& sw, float& sh, sui::Win root = nullptr)
+{
+    if (!root)
+        root = g_root;
+    if (root) {
+        sui::Rect r = sui::area(root);
+        if (r.w() >= 100.f && r.h() >= 100.f) {
+            sw = r.w();
+            sh = r.h();
+            return;
+        }
+    }
     int w = 0, h = 0;
     H->screen_size(&w, &h);
     sw = w > 0 ? (float)w : 1440.f;
@@ -98,6 +117,7 @@ static bool frames_running() { return H->time_seconds() - g_last_frame < 0.25; }
 static void build(void*)
 {
     std::deque<std::pair<std::string, std::string>> q;
+    std::vector<std::string> refresh;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_build_queued = false;
@@ -106,6 +126,7 @@ static void build(void*)
         if (!frames_running()) // a modal box (e.g. "game saved") holds the frames: later (tick)
             return;
         q.swap(g_queue);
+        refresh.swap(g_refresh);
     }
     sui::Win root = sui::main_window();
     if (root != g_root) { // another main window (should not happen): forget the old panels
@@ -114,9 +135,28 @@ static void build(void*)
     }
     if (!root)
         return;
+    double now = H->time_seconds();
+    auto refresh_visible = [&](const std::string& text) -> bool {
+        for (auto& t : g_toasts) {
+            if (t.text == text && now - t.t0 < t.life) {
+                t.t0 = std::max(t.t0, now - kIn);
+                return true;
+            }
+        }
+        return false;
+    };
+    for (const auto& rtext : refresh)
+        refresh_visible(rtext);
+    if (q.empty())
+        return;
     float sw, sh;
-    screen(sw, sh);
+    screen(sw, sh, root);
+    float card_w = card_width(sw);
+    float label_max = std::max(120.f, card_w - 80.f);
+    float wrap_px = std::max(90.f, label_max - 34.f);
     for (auto& [text, given] : q) {
+        if (refresh_visible(text))
+            continue;
         while (g_toasts.size() >= kMaxVisible) {
             remove(g_toasts.front());
             g_toasts.erase(g_toasts.begin());
@@ -125,20 +165,22 @@ static void build(void*)
         char name[32];
         snprintf(name, sizeof name, "toast_%s", kind.c_str());
         float y = top_of(g_toasts.size(), sh);
-        sui::Win w = sui::image_window(root, sui::fnv(name), sui::fnv("sporecoop"), sw + 10, y);
+        sui::Win w = sui::image_window(root, sui::fnv(name), sui::fnv("sporecoop"), sw + 10.f, y);
         if (!w) {
             g_failed++;
             continue;
         }
+        if (card_w != kW)
+            sui::set_area(w, {sw + 10.f, y, sw + 10.f + card_w, y + kH});
         sui::set_flag(w, sui::kFlagIgnoreMouse, true);
         sui::set_flag(w, sui::kFlagAlwaysInFront, true);
         uint32_t font = g_font && g_font() ? g_font() : kDialogFont;
-        auto lines = lines_of(text);
+        auto lines = lines_of(text, wrap_px);
         std::vector<sui::Win> labels;
         for (size_t li = 0; li < lines.size(); li++) {
             float y0 = lines.size() == 1 ? 0.f : (li == 0 ? 5.f : 27.f);
             float h = lines.size() == 1 ? kH : 26.f;
-            sui::Rect lr{68, y0, 68 + std::min(text_w(lines[li]), kW - 80), y0 + h};
+            sui::Rect lr{68.f, y0, 68.f + std::min(text_w(lines[li]), label_max), y0 + h};
             if (sui::Win l = sui::label(w, lr, lines[li], font, 0xFFFFFFFF, sui::kAlignLeft)) {
                 sui::set_flag(l, sui::kFlagIgnoreMouse, true);
                 labels.push_back(l);
@@ -165,9 +207,10 @@ static void animate(void*)
     if (g_closed || !g_root || g_toasts.empty() || !frames_running())
         return;
     float sw, sh;
-    screen(sw, sh);
+    screen(sw, sh, g_root);
     double now = H->time_seconds();
-    float x_in = sw - kW - kMargin, x_out = sw + 10;
+    float card_w = card_width(sw);
+    float x_in = std::max(kMargin, sw - card_w - kMargin), x_out = sw + 10.f;
     for (size_t i = 0; i < g_toasts.size();) {
         Toast& t = g_toasts[i];
         double age = now - t.t0;
@@ -188,7 +231,7 @@ static void animate(void*)
         if (std::fabs(want_y - t.y) < 0.5f)
             t.y = want_y;
         float x = x_out + (x_in - x_out) * k;
-        sui::set_area(t.w, {x, t.y, x + kW, t.y + kH});
+        sui::set_area(t.w, {x, t.y, x + card_w, t.y + kH});
         i++;
     }
 }
@@ -203,8 +246,31 @@ void init(const SkHost* host, SkMod*, std::function<uint32_t()> font)
 void show(const std::string& text, const char* kind)
 {
     std::lock_guard<std::mutex> lk(g_mu);
-    if (g_closed)
+    if (g_closed || !H)
         return;
+    for (const auto& item : g_queue) {
+        if (item.first == text)
+            return;
+    }
+    double now = H->time_seconds();
+    g_recent.erase(std::remove_if(g_recent.begin(), g_recent.end(),
+                                  [now](const auto& e) { return now - e.second >= kDedupWindow || now < e.second; }),
+                   g_recent.end());
+    for (auto& e : g_recent) {
+        if (e.first == text) {
+            e.second = now;
+            if (std::find(g_refresh.begin(), g_refresh.end(), text) == g_refresh.end())
+                g_refresh.push_back(text);
+            if (!g_build_queued && frames_running()) {
+                g_build_queued = true;
+                H->run_outside_frame(build, nullptr);
+            }
+            return;
+        }
+    }
+    if (g_recent.size() >= kMaxRecent)
+        g_recent.erase(g_recent.begin());
+    g_recent.emplace_back(text, now);
     g_queue.emplace_back(text, kind && notify_text::g_fix ? kind : "");
     while (g_queue.size() > kMaxVisible)
         g_queue.pop_front();
@@ -219,7 +285,7 @@ void tick(double now)
     g_last_frame = now;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if (!g_queue.empty() && !g_build_queued) {
+        if ((!g_queue.empty() || !g_refresh.empty()) && !g_build_queued) {
             g_build_queued = true;
             H->run_outside_frame(build, nullptr);
         }
@@ -238,6 +304,8 @@ void shutdown()
         std::lock_guard<std::mutex> lk(g_mu);
         g_closed = true;
         g_queue.clear();
+        g_refresh.clear();
+        g_recent.clear();
         g_build_queued = g_anim_queued = false;
     }
     for (auto& t : g_toasts)

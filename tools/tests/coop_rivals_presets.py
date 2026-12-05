@@ -60,7 +60,7 @@ RIVALS_EXPECTED = {
     'core.switch_vote': 0,
     'creature.mode': 0,
     'cell.regen': 0,
-    'all.partner_arrows': 0,
+    'all.partner_arrows': 1,
     'cell.knockout': 0,
     'cell.respawn_small': 0,
     'creature.pack_rescue': 0,

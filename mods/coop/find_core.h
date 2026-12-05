@@ -220,15 +220,19 @@ inline void label_at(const Arrow& a, float size, int text_w, int sw, int sh, int
 }
 
 // "80 m", "1.2 km" (Space: light years are the galaxy map's, not here)
-inline std::string dist_text(float m)
+inline std::string dist_text(float m, const char* unit_m = "m", const char* unit_km = "km")
 {
-    char b[32];
+    char b[48];
     if (!std::isfinite(m) || m < 0)
         return "";
+    if (!unit_m || !*unit_m)
+        unit_m = "m";
+    if (!unit_km || !*unit_km)
+        unit_km = "km";
     if (m < 1000.f)
-        snprintf(b, sizeof b, "%d m", (int)(m + 0.5f));
+        snprintf(b, sizeof b, "%d %s", (int)(m + 0.5f), unit_m);
     else
-        snprintf(b, sizeof b, "%.1f km", m / 1000.f);
+        snprintf(b, sizeof b, "%.1f %s", m / 1000.f, unit_km);
     return b;
 }
 
