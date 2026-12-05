@@ -117,12 +117,14 @@ def snap_pair(rec, host, guest, tag, expect, want_h_hash, want_g_hash, focus='mi
     g_rows = sv.parse_census(call(guest, 'coop.census creatures'))
     h_bob_n = sum(1 for r in h_rows if r['key'].upper() in (g_av, h_sees_b))
     g_bob_n = sum(1 for r in g_rows if r['key'].upper() in (g_av, h_sees_b))
+    h_age = field(h_raw, r'age=(-?\d+)')
+    g_age = field(g_raw, r'age=(-?\d+)')
     rec.capture(
         host, guest, tag, expect,
         [
             f'Alice (want {want_h_hash}): H={h_av}({ha}) | G_sees={g_sees_a}({ga})',
             f'Bob   (want {want_g_hash}): G={g_av}({gb}) | H_sees={h_sees_b}({hb})',
-            f'Census Bob-species count: Host={h_bob_n}, Guest={g_bob_n} | H_age={field(h_raw, r"age=(-?\\d+)")} G_age={field(g_raw, r"age=(-?\\d+)")}',
+            f'Census Bob-species count: Host={h_bob_n}, Guest={g_bob_n} | H_age={h_age} G_age={g_age}',
         ],
         status='OK' if ok else 'MISMATCH',
         look_pos=pos, dist=10.5, height=3.6, fov=45.0, look_up=1.2,
