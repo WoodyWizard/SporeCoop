@@ -2,6 +2,32 @@
 
 ## [Unreleased]
 
+## [0.8.4] - 2026-12-04
+
+Major quality, appearance-integrity, Rivals, and UI/UX update covering all five stages: creation/model sync across editors and lifecycle events, seamless guest play while the host is in an editor, owned-unit integrity across stages, and a full three-wave bugfix sweep across Creature Rivals, Cell Rivals, Civilization, Space, overlays, notifications, and Russian localization.
+
+### Fixed
+- **All-Stage Creation & Model Sync, Lifecycle Persistence & Owned-Unit Integrity**:
+  - Fixed creation and model desyncs where players, partners, vehicles, buildings, UFOs, or captains reverted to the host's model or a wrong creation after editing, dying, respawning, migrating, or reconnecting across Cell, Creature, Tribe, Civilization, and Space stages.
+  - Preserved guest away-buys during `local_play` in Civilization (queued via `request_buy` so vehicles are not destroyed without refund on host return) and Tribe (queued via `CMD_BABY` / `BuyMember` with away food flushed first).
+  - Preserved guest recruited pack members (with HP and tuning) across `editor_away_play` transitions and updated live adult local nestmates on species sync.
+  - Applied guest species and building/vehicle design slots cleanly in Civ Rivals, Space colonies/citizens, and Space mirror empires (using `Simulator::cCultureSet::PickCreation`), adopted newly edited UFOs on Space Ship Editor return, resolved guest-led squadron leader UFO models on the host, and guarded host Space captain remapping against ID collisions.
+- **Guest Gameplay While Host Is in an Editor**:
+  - Fixed guests being unable to interact, deal damage, or trigger AI reactions while the host is editing/evolving across stages; guests now continue playing smoothly with local simulation/fallback and clean resync when the host returns.
+- **Creature Rivals, Pack, Aggro, Scale, Stealth, Race & Effects**:
+  - Fixed `100%`/`200%` Creature race progress calculation, guest `own_progress` restoration on reconnect before reporting `SK_PROGRESS`, `Race::clear_player` finish counting, and removed forced auto-advance to Tribal Stage on draft end (replaced with an explicit Advance button).
+  - Enabled guest Summon Flock via `DramaAction::IsolateFlock`, cleared `mbTempPosseMember` (`+0xE68`) after `AddMember` (eliminating the stuck Space hypnotize VFX on recruited packmates), protected recruited pack members from pool retirement, filtered guest pack members out of host posse relay, and kept guest puppets in `g_party_species` for `GetRelationship` so neutral wild creatures stop fleeing in terror.
+  - Fixed giant starter avatar/herd scale (`herd+0x150` and `CalculateAvatarNormalizingScale`), disabled wild evolution on rival herds, scaled rival nestmate HP by brain level, fixed War nest targeting and guest migration in `h_NestHerdFor`, improved dry-land nest selection, pulled real wild species names from `cSpeciesProfile +0x51C`, honored stealth and combat range in AI/pack defend/`MSG_DAMAGE`, disabled stale `revive`/`pack_rescue`/`teamplay` HUD in Creature Rivals, filtered distant Creature effects/animations (`>120 m`), blocked looping Space shield/cloak VFX, and debounced `appeared in the world` toasts.
+- **Civilization, Space & Cell Rivals**:
+  - **Civilization**: guarded `g_kept_cities` and claims against leaking into Civ Rivals, added a 5 s birth grace in `g_hvr.sweep` so newly bought guest planes keep guest ownership, added 12 s capture grace and 15 s per-city toast deduplication (stops 5x `captured a city` spam), and clustered dense Civ vehicle nameplates (22 u radius, max 6 per player) while keeping all cities labeled.
+  - **Space**: removed `mbInvincible=1` from partner UFO puppets (eliminates the endless `SG_ufo_shield` audio loop) while dropping local puppet damage in `squadron::h_TakeDamage`; synced and sanitized planet flora on entry/emigration with verified fallback plants; stopped `left_to_menu` from auto-yanking guests back after 5 s; fixed `evolve_own_text` and suppressed the contradictory `gets your new body` toast.
+  - **Cell Rivals**: allowed guest local Goldie loot and exempted part tokens from stray purge, tightened `wscale` divergence thresholds (`3.5x`/`0.28x`), refilled sparse tiles while the host is in the editor, smoothly slerped mirror cell rotations, intercepted the Cell Rivals catch-up advance before the `anim 0x2E` movement lock, and added a localized declare-war PvP hint.
+- **UI, Overlays, Notifications & Russian Localization**:
+  - Gated world-space nameplates, partner arrows, and top-right HUD off during loading screens, menus, editors, and on dead/cocooned/missing avatars; clamped nameplate HP to `max_hp` and added a dark semi-transparent HUD backdrop.
+  - Kept Partner arrows enabled by default and live-toggleable in Rivals mode.
+  - Fixed right-edge toast clipping on Cyrillic text using live `sui::area` width and exact font glyph metrics (`tooltip_wrap.h`), added 2.5 s duplicate toast suppression, and shortened/localized the 32-bit OOM warning as a danger toast.
+  - Dynamically widened Settings value buttons and the Space lobby `Rivals >` / `Space >` top-bar buttons so English and Russian captions stay on one line; added an opaque dark backing and strict modal clamping for tooltips; improved hovered/pressed button caption contrast without affecting disabled state; shortened the `Steam (GOG 2024)` footer tag; counted Settings `*` diffs relative to the active Rivals/Together preset; and localized remaining HUD, distance (`m`/`km`), FPS, and Civ governor role strings.
+
 ## [0.8.3.2] - 2026-12-03
 
 Cross-module Rivals reliability fixes across Creature, Tribe, Civilization, and Space stages, Tribe native tool-unlock notification order fix, and Space diplomacy/log polish.
