@@ -2558,6 +2558,7 @@ void init_ui()
     };
     a.fov_step = [] { return fov::step(); };
     a.cycle_fov = [] { return fov::cycle_step(); };
+    a.set_fov_step = [](int s) { return fov::set_step(s); };
     a.join_adventure_offer = [](std::string& title) {
         bool can = false;
         return adventure::host_invite(title, can) && can;

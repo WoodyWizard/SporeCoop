@@ -160,14 +160,33 @@ def case_ui(ck, guest):
         fps_row = st_disp['sets']['display.frame_target']
         ck(fps_row['en'], 'guest can edit local display.frame_target in Settings UI')
         before_v = fps_row['v']
-        ck(ui.click(f'set{fps_row["row"]}'), 'guest clicked display.frame_target button')
+        ck(ui.click(f'set{fps_row["row"]}'), 'guest clicked display.frame_target button to open dropdown')
+        dd_open = ui.wait(lambda s: s.get('dd1', {}).get('vis'), 8, 'frame_target dropdown')
+        ck(dd_open is not None, 'display.frame_target opened dropdown with option buttons (dd1 visible)')
+        if dd_open and dd_open.get('window', {}).get('rect'):
+            # Clicking outside the dropdown panel dismisses it without changing the setting
+            wx1, wy1, _, _ = dd_open['window']['rect']
+            guest.call(f'click {wx1 + 24} {wy1 + 24}')
+            guest.call('wait.frames 12 5000')
+            dd_dismissed = ui.wait(lambda s: not s.get('dd1', {}).get('vis'), 5, 'dropdown dismissed')
+            ck(dd_dismissed is not None, 'clicking outside dropdown dismissed it')
+            ck(ui.state().get('sets', {}).get('display.frame_target', {}).get('v') == before_v,
+               'dismissing dropdown outside kept display.frame_target unchanged')
+            # Re-open and pick dd1 (30 fps)
+            ck(ui.click(f'set{fps_row["row"]}'), 'guest re-opened display.frame_target dropdown')
+            dd_open = ui.wait(lambda s: s.get('dd1', {}).get('vis'), 8, 'frame_target dropdown reopened')
+            ck(dd_open is not None, 'display.frame_target dropdown reopened')
+        if dd_open:
+            ck(ui.click('dd1'), 'guest clicked dd1 (30 fps) in dropdown')
         changed = ui.wait(lambda s: s.get('sets', {}).get('display.frame_target', {}).get('v') != before_v,
                           10, 'frame_target change')
-        ck(changed is not None, f'clicking display.frame_target advanced preset (from {before_v})')
+        ck(changed is not None, f'selecting dd1 in display.frame_target dropdown changed value (from {before_v})')
+        dd_closed = ui.wait(lambda s: not s.get('dd1', {}).get('vis'), 5, 'dropdown closed')
+        ck(dd_closed is not None, 'dropdown closed after selecting option')
         t_out = guest.call('frame.target')['out'].strip()
-        print('  guest frame.target after UI click:', t_out, flush=True)
+        print('  guest frame.target after UI dropdown pick:', t_out, flush=True)
         ck(parse_target(t_out).get('target', 0) == 30,
-           f'Settings UI click applied frame.target=30 in SporeKit ({t_out})')
+           f'Settings UI dropdown pick applied frame.target=30 in SporeKit ({t_out})')
     guest.call('coop.uistate 0')
 
 

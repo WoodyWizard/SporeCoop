@@ -124,6 +124,7 @@ struct Api {
     std::function<bool(bool)> set_borderless;
     std::function<int()> fov_step;
     std::function<int()> cycle_fov;
+    std::function<int(int)> set_fov_step;
     uint16_t default_port = 0;
 };
 

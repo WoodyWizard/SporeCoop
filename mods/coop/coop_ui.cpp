@@ -418,6 +418,12 @@ struct Dialog {
         set_next = nullptr, set_pageno = nullptr;
     Win set_label[kSetRows] = {}, set_btn[kSetRows] = {}, set_tag[kSetRows] = {};
     int set_id[kSetRows] = {}; // the setting of each row now (-1: a group header or nothing)
+    // Settings dropdown overlay for >2-option rows (GitHub #227)
+    static constexpr int kDropdownMax = 10;
+    Win dd_catch = nullptr, dd_bg = nullptr;
+    Win dd_opt[kDropdownMax] = {};
+    int dd_vals[kDropdownMax] = {};
+    int dd_count = 0;
     // Space page: the rows of the space features (space_ext.h)
     std::vector<Win> page_space;
     Win space_title = nullptr, space_back = nullptr, space_prev = nullptr, space_next = nullptr, space_pageno = nullptr;
@@ -430,6 +436,10 @@ struct Dialog {
     std::function<void()> rivals_action[kRivalsRows];
 };
 static Dialog D;
+static bool g_dd_open = false;
+static bool g_dd_want_close = false;
+static int g_dd_row = -1;
+static int g_dd_id = -1;
 static std::map<std::string, Win> g_named; // for tests (coop.uistate)
 static bool g_row_creation; // BUG-1289: the row shows the creature choice (in Civ too, where the arrows pick a role)
 
@@ -563,6 +573,25 @@ static void locked_click_tick(bool clicked)
         return;
     int cx = 0, cy = 0;
     mouse::last_click(cx, cy);
+    if (g_dd_open) {
+        for (int i = 0; i < D.dd_count && i < Dialog::kDropdownMax; i++) {
+            Win w = D.dd_opt[i];
+            if (!w || !sui::visible(w))
+                continue;
+            Rect r = sui::screen_rect(w);
+            if (cx >= r.x1 && cx < r.x2 && cy >= r.y1 && cy < r.y2) {
+                g_locked_btn = w;
+                g_locked_at = now;
+                return;
+            }
+        }
+        Rect bg = D.dd_bg ? sui::screen_rect(D.dd_bg) : Rect{};
+        if (!D.dd_bg || cx < bg.x1 || cx >= bg.x2 || cy < bg.y1 || cy >= bg.y2) {
+            g_dd_want_close = true;
+            g_dirty = true;
+        }
+        return;
+    }
     for (auto& [w, fn] : g_btn_fn) {
         if (!sui::visible(w))
             continue;
@@ -1008,6 +1037,9 @@ static void do_send_chat()
 }
 
 static void do_set_click(int row);
+static void tooltip_clear();
+static void close_dropdown();
+static void do_dropdown_pick(int idx);
 static std::string g_report_seen; // the last session report line put into the status (F4)
 
 static std::string format_footer_version(std::string s)
@@ -1600,6 +1632,61 @@ static void build_dialog()
             }
         }
     }
+    // Settings dropdown overlay for >2-option rows (GitHub #227): all elements are direct children of D.root
+    // with kFlagAlwaysInFront so WinButton ancestors never intercept clicks meant for D.dd_opt[i]; open_dropdown
+    // brings dd_catch -> dd_bg -> dd_opt[0..n-1] to front in z-order.
+    D.dd_catch = sui::label(D.root, {0, 0, kW, kH}, "", D.font_body, 0, sui::kAlignLeft);
+    if (D.dd_catch) {
+        skg::vcall<void>(D.dd_catch, 0xAC / 4, 0x48000000u); // subtle modal dim behind open dropdown
+        sui::set_flag(D.dd_catch, sui::kFlagIgnoreMouse, false);
+        sui::set_flag(D.dd_catch, sui::kFlagAlwaysInFront, true);
+        sui::set_visible(D.dd_catch, false);
+        sui::add_handler(D.dd_catch, [](Win, const sui::Msg& m) {
+            if (sui::is_click(m)) {
+                trace::line("ui", "click dd_catch");
+                close_dropdown();
+                g_dirty = true;
+                return true;
+            }
+            return false;
+        });
+    }
+    D.dd_bg = sui::label(D.root, {0, 0, 200, 120}, "", D.font_body, 0, sui::kAlignLeft);
+    if (D.dd_bg) {
+        skg::vcall<void>(D.dd_bg, 0xAC / 4, 0xF60B1524u); // opaque dark navy panel backing
+        sui::set_flag(D.dd_bg, sui::kFlagIgnoreMouse, false);
+        sui::set_flag(D.dd_bg, sui::kFlagAlwaysInFront, true);
+        sui::set_visible(D.dd_bg, false);
+        sui::add_handler(D.dd_bg, [](Win, const sui::Msg& m) { return sui::is_click(m); });
+    }
+    for (int i = 0; i < Dialog::kDropdownMax; i++) {
+        char nm[16];
+        snprintf(nm, sizeof nm, "dd%d", i);
+        Win w = sui::button_like(D.root, D.like_button, {6.f, 6.f, 186.f, 32.f}, "");
+        if (!w)
+            continue;
+        sui::set_font(w, D.font_body);
+        if (void* b = sui::as_button(w)) {
+            for (uint32_t st : {2u, 3u, 6u, 7u})
+                skg::vcall<void>(b, 0x4C / 4, st, 0xFF141820u);
+        }
+        sui::set_flag(w, sui::kFlagAlwaysInFront, true);
+        g_named[nm] = w;
+        g_cache[w] = Cache{"", 0, 0};
+        std::function<void()> fn = [i] { do_dropdown_pick(i); };
+        sui::add_handler(w, [fn, w, name = std::string(nm)](Win, const sui::Msg& m) {
+            if (sui::is_click(m)) {
+                trace::line("ui", "click %s", name.c_str());
+                g_btn_native[w] = H->time_seconds();
+                fn();
+                return true;
+            }
+            return false;
+        });
+        g_btn_fn[w] = fn;
+        sui::set_visible(w, false);
+        D.dd_opt[i] = w;
+    }
     for (Win w : common)
         (void)w;
     sui::set_visible(root, false);
@@ -2107,14 +2194,71 @@ static settings::Refusal set_refusal(int id)
     return rf;
 }
 
-static void do_set_click(int row)
+struct DdOption {
+    int val = 0;
+    std::string label;
+    bool selected = false;
+};
+
+static std::vector<DdOption> setting_options(int id)
 {
-    int id = row >= 0 && row < kSetRows ? D.set_id[row] : -1;
-    if (id < 0)
-        return;
+    std::vector<DdOption> opts;
     if (id == kLocalFps) {
         int cur = A.frame_target ? A.frame_target() : 0;
-        int nv = skdisp::next_fps_preset(cur);
+        for (int i = 0; i < skdisp::kFpsPresetCount && i < Dialog::kDropdownMax; i++) {
+            int p = skdisp::kFpsPresets[i];
+            std::string lb = p == 0 ? T("Auto", "Авто") : std::to_string(p) + T(" fps", " к/с");
+            opts.push_back({p, lb, p == cur});
+        }
+        return opts;
+    }
+    if (id == kLocalFov) {
+        int cur = A.fov_step ? A.fov_step() : 0;
+        for (int s = 0; s <= 6 && s < Dialog::kDropdownMax; s++) {
+            std::string lb = s == 0 ? T("Default", "Обычный") : "+" + std::to_string(s * 3) + "\xC2\xB0";
+            opts.push_back({s, lb, s == cur});
+        }
+        return opts;
+    }
+    if (id == kLocalLang) {
+        static const i18n::Lang kLangs[5] = {i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh};
+        int cur = i18n::is_auto() ? 0 : ((int)i18n::lang() + 1);
+        opts.push_back({0, T("Auto", "Авто"), cur == 0});
+        for (int i = 0; i < 5; i++)
+            opts.push_back({i + 1, i18n::lang_display(kLangs[i]), cur == i + 1});
+        return opts;
+    }
+    if (id >= 0 && id < settings::kCount) {
+        const auto& d = settings::kDefs[id];
+        int count = d.max - d.min + 1;
+        if (count > 2 && count <= Dialog::kDropdownMax) {
+            int cur = settings::get((settings::Id)id);
+            for (int v = d.min; v <= d.max; v++)
+                opts.push_back({v, value_label(id, v), v == cur});
+        }
+    }
+    return opts;
+}
+
+static void close_dropdown()
+{
+    g_dd_open = false;
+    g_dd_want_close = false;
+    g_dd_row = -1;
+    g_dd_id = -1;
+    D.dd_count = 0;
+    if (D.dd_catch)
+        sui::set_visible(D.dd_catch, false);
+    if (D.dd_bg)
+        sui::set_visible(D.dd_bg, false);
+    for (int i = 0; i < Dialog::kDropdownMax; i++)
+        if (D.dd_opt[i])
+            show(D.dd_opt[i], false);
+}
+
+static void apply_set_value(int id, int nv)
+{
+    if (id == kLocalFps) {
         if (A.set_frame_target)
             nv = A.set_frame_target(nv);
         g_set_line = std::string(T("Frame rate cap: ", "Ограничение FPS: ")) +
@@ -2125,17 +2269,19 @@ static void do_set_click(int row)
         return;
     }
     if (id == kLocalBorderless) {
-        bool cur = A.borderless ? A.borderless() : false;
-        bool nv = A.set_borderless ? A.set_borderless(!cur) : !cur;
+        bool nv_b = A.set_borderless ? A.set_borderless(nv != 0) : (nv != 0);
         g_set_line = std::string(T("Borderless window: ", "Окно без рамки: ")) +
-                     (nv ? T("On", "Вкл") : T("Off", "Выкл"));
+                     (nv_b ? T("On", "Вкл") : T("Off", "Выкл"));
         g_set_line_color = kGreen;
-        trace::line("ui", "display.borderless -> %d", nv ? 1 : 0);
+        trace::line("ui", "display.borderless -> %d", nv_b ? 1 : 0);
         g_dirty = true;
         return;
     }
     if (id == kLocalFov) {
-        int nv = A.cycle_fov ? A.cycle_fov() : 0;
+        if (A.set_fov_step)
+            nv = A.set_fov_step(nv);
+        else if (A.cycle_fov)
+            nv = A.cycle_fov();
         g_set_line = std::string(T("Third-person FOV: ", "Обзор от 3-го лица: ")) +
                      (nv == 0 ? T("Default", "Обычный") : "+" + std::to_string(nv * 3) + "\xC2\xB0");
         g_set_line_color = kGreen;
@@ -2144,7 +2290,7 @@ static void do_set_click(int row)
         return;
     }
     if (id == kLocalHideIp) {
-        set_hide_ip(!g_hide_ip);
+        set_hide_ip(nv != 0);
         g_set_line = std::string(T("Hide IP (streamer mode): ", "Скрывать IP (режим стримера): ")) +
                      (g_hide_ip ? T("On", "Вкл") : T("Off", "Выкл"));
         g_set_line_color = kGreen;
@@ -2153,23 +2299,19 @@ static void do_set_click(int row)
         return;
     }
     if (id == kLocalLang) {
-        // Cycle: Auto -> En -> Ru -> Hu -> Es -> Zh -> Auto
         static const char* const kOrder[6] = {"auto", "en", "ru", "hu", "es", "zh"};
-        int cur = i18n::is_auto() ? 0 : ((int)i18n::lang() + 1);
-        int nxt = (cur + 1) % 6;
-        set_lang(kOrder[nxt]);
-        save_str("ui", "lang", kOrder[nxt]);
+        int idx = std::max(0, std::min(5, nv));
+        set_lang(kOrder[idx]);
+        save_str("ui", "lang", kOrder[idx]);
         g_set_line = std::string(T("Language: ", "Язык интерфейса: ")) +
                      (i18n::is_auto() ? std::string(T("Auto", "Авто")) + " (" + i18n::lang_display(i18n::lang()) + ")"
                                       : std::string(i18n::lang_display(i18n::lang())));
         g_set_line_color = kGreen;
-        trace::line("ui", "display.lang -> %s", kOrder[nxt]);
+        trace::line("ui", "display.lang -> %s", kOrder[idx]);
         g_dirty = true;
         return;
     }
     const auto& d = settings::kDefs[id];
-    int v = settings::get((settings::Id)id);
-    int nv = d.max == 1 && d.min == 0 ? !v : (v >= d.max ? d.min : v + 1);
     std::string why;
     auto r = set_refusal(id);
     if (r != settings::Refusal::None || !settings::set((settings::Id)id, nv, false, &why)) {
@@ -2184,6 +2326,113 @@ static void do_set_click(int row)
     }
     trace::line("ui", "setting %s -> %d (%s)", d.key, nv, why.c_str());
     g_dirty = true;
+}
+
+static void open_dropdown(int row, int id)
+{
+    auto opts = setting_options(id);
+    int n = std::min((int)opts.size(), Dialog::kDropdownMax);
+    if (n <= 2 || row < 0 || row >= kSetRows || !D.set_btn[row] || !D.dd_bg || !D.dd_catch) {
+        close_dropdown();
+        return;
+    }
+    tooltip_clear();
+    if (D.tip_bg)
+        sui::set_visible(D.tip_bg, false);
+    if (D.tip_win)
+        sui::set_visible(D.tip_win, false);
+    Rect br = sui::area(D.set_btn[row]);
+    float pad = i18n::lang() == i18n::Lang::En ? 68.f : 78.f;
+    float max_w = br.x2 - br.x1;
+    for (int i = 0; i < n; i++) {
+        std::string cap = (opts[i].selected ? "* " : "") + opts[i].label;
+        max_w = std::max(max_w, std::round(caption_width(cap) + pad));
+    }
+    float bw = std::min(260.f, std::max(168.f, max_w));
+    float pw = bw + 12.f;
+    constexpr float kItemH = 26.f;
+    constexpr float kStepH = 28.f;
+    float ph = (float)n * kStepH + 10.f;
+    float px1 = std::max(24.f, std::min(kW - 24.f - pw, br.x2 + 6.f - pw));
+    float py1 = br.y2 + 2.f;
+    if (py1 + ph > kH - 18.f)
+        py1 = std::max(44.f, br.y1 - ph - 2.f);
+    g_dd_open = true;
+    g_dd_want_close = false;
+    g_dd_row = row;
+    g_dd_id = id;
+    D.dd_count = n;
+    sui::set_area(D.dd_catch, {0, 0, kW, kH});
+    sui::bring_to_front(D.root, D.dd_catch);
+    sui::set_visible(D.dd_catch, true);
+    sui::set_area(D.dd_bg, {px1, py1, px1 + pw, py1 + ph});
+    sui::bring_to_front(D.root, D.dd_bg);
+    sui::set_visible(D.dd_bg, true);
+    for (int i = 0; i < Dialog::kDropdownMax; i++) {
+        if (!D.dd_opt[i])
+            continue;
+        if (i < n) {
+            D.dd_vals[i] = opts[i].val;
+            float iy1 = py1 + 6.f + (float)i * kStepH;
+            sui::set_area(D.dd_opt[i], {px1 + 6.f, iy1, px1 + 6.f + bw, iy1 + kItemH});
+            text(D.dd_opt[i], (opts[i].selected ? "* " : "") + opts[i].label);
+            enable(D.dd_opt[i], true);
+            sui::bring_to_front(D.root, D.dd_opt[i]);
+            show(D.dd_opt[i], true);
+        } else {
+            show(D.dd_opt[i], false);
+        }
+    }
+}
+
+static void do_dropdown_pick(int idx)
+{
+    if (!g_dd_open || idx < 0 || idx >= D.dd_count || g_dd_id < 0) {
+        close_dropdown();
+        return;
+    }
+    int id = g_dd_id;
+    int val = D.dd_vals[idx];
+    close_dropdown();
+    apply_set_value(id, val);
+}
+
+static void do_set_click(int row)
+{
+    int id = row >= 0 && row < kSetRows ? D.set_id[row] : -1;
+    if (id < 0)
+        return;
+    if (g_dd_open && g_dd_row == row && g_dd_id == id) {
+        close_dropdown();
+        g_dirty = true;
+        return;
+    }
+    if (!is_local_setting(id)) {
+        auto r = set_refusal(id);
+        if (r != settings::Refusal::None) {
+            close_dropdown();
+            apply_set_value(id, settings::get((settings::Id)id));
+            return;
+        }
+    }
+    if (setting_options(id).size() > 2) {
+        open_dropdown(row, id);
+        return;
+    }
+    close_dropdown();
+    if (id == kLocalBorderless) {
+        bool cur = A.borderless ? A.borderless() : false;
+        apply_set_value(id, !cur ? 1 : 0);
+        return;
+    }
+    if (id == kLocalHideIp) {
+        apply_set_value(id, !g_hide_ip ? 1 : 0);
+        return;
+    }
+    const auto& d = settings::kDefs[id];
+    int v = settings::get((settings::Id)id);
+    int nv = d.max == 1 && d.min == 0 ? !v : (v >= d.max ? d.min : v + 1);
+    apply_set_value(id, nv);
 }
 
 static void refresh_settings()
@@ -2313,6 +2562,12 @@ static void refresh_settings()
     enable(D.set_next, g_set_first + kSetRows < n);
     show(D.set_pageno, pages > 1);
     text(D.set_pageno, std::to_string(g_set_first / kSetRows + 1) + "/" + std::to_string(pages));
+    if (g_dd_open) {
+        bool still_ok = g_dd_row >= 0 && g_dd_row < kSetRows && D.set_id[g_dd_row] == g_dd_id &&
+                        (is_local_setting(g_dd_id) || set_refusal(g_dd_id) == settings::Refusal::None);
+        if (!still_ok)
+            close_dropdown();
+    }
 }
 
 static void refresh_space()
@@ -2854,7 +3109,7 @@ static void refresh_tooltip()
             sui::set_visible(D.tip_bg, false);
         sui::set_visible(D.tip_win, false);
     };
-    if (!g_tooltips_fix || !g_want_open || !D.root || !sui::visible(D.root) || g_tip_shown_btn.empty() ||
+    if (!g_tooltips_fix || g_dd_open || !g_want_open || !D.root || !sui::visible(D.root) || g_tip_shown_btn.empty() ||
         g_tip_shown_text.empty()) {
         hide_tip();
         return;
@@ -3038,7 +3293,13 @@ static void refresh()
     show(D.root, g_want_open && H->time_seconds() >= g_aside_until && !g_shot_hide);
     if (g_shot_hide && D.root && !sui::visible(D.root))
         g_shot_hidden_applied = true;
+    if (g_dd_want_close) {
+        g_dd_want_close = false;
+        if (g_dd_open)
+            close_dropdown();
+    }
     if (!g_want_open) {
+        close_dropdown();
         if (D.tip_bg)
             sui::set_visible(D.tip_bg, false);
         if (D.tip_win)
@@ -3059,6 +3320,8 @@ static void refresh()
         g_settings_page = false;
     bool sett = lobby && g_settings_page && !g_space_page && !g_rivals_page;
     bool rpage = lobby && g_rivals_page && !g_space_page && !sett;
+    if (!sett && g_dd_open)
+        close_dropdown();
     for (Win w : D.page_name)
         show(w, !lobby && g_step == kStepName);
     for (Win w : D.page_choose)
@@ -3285,7 +3548,12 @@ void tick()
     mouse::set_key_handler(on_window_key);
     if (g_esc_close_pending) {
         g_esc_close_pending = false;
-        open(false);
+        if (g_dd_open) {
+            g_dd_want_close = true;
+            g_dirty = true;
+        } else {
+            open(false);
+        }
     }
     static uint32_t s_f9_seen = mouse::key_presses(VK_F9);
     bool f9_press = mouse::key_pressed(VK_F9, s_f9_seen);
@@ -3374,6 +3642,7 @@ void shutdown()
     g_shot_tag.clear();
     g_shot_caption.clear();
     tooltip_clear();
+    close_dropdown();
     if (D.tip_bg)
         sui::set_visible(D.tip_bg, false);
     if (D.tip_win)
@@ -3564,6 +3833,8 @@ void set_russian(bool ru)
     g_ru = i18n::is_ru();
     g_lang_rev++;
     tooltip_clear();
+    if (g_dd_open)
+        g_dd_want_close = true;
     g_dirty = true;
 }
 
@@ -3579,6 +3850,8 @@ bool set_lang(const std::string& code)
     g_ru = i18n::is_ru();
     g_lang_rev++;
     tooltip_clear();
+    if (g_dd_open)
+        g_dd_want_close = true;
     g_dirty = true;
     return true;
 }
