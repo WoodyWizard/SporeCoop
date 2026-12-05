@@ -1413,7 +1413,7 @@ static void build_dialog()
             A.report_answer(true);
         g_dirty = true;
     });
-    D.rnosend = add_button(L, "rnosend", {570, 558, 720, 592}, T("Don't send", "Не отправлять"), [] {
+    D.rnosend = add_button(L, "rnosend", {570, 558, 720, 592}, T("Don't send", "Отказаться"), [] {
         if (A.report_answer)
             A.report_answer(false);
         g_dirty = true;
@@ -1973,7 +1973,7 @@ static void refresh_lobby()
     if (can_resume && resume.size() > 14)
         resume = resume.substr(0, 13) + ".";
     enable(D.share_btn, guest_join_adv || !share_why || can_resume);
-    text(D.share_btn, guest_join_adv                  ? T("Join Adventure", "Войти в приключение")
+    text(D.share_btn, guest_join_adv                  ? T("Join Adventure", "В приключение")
                       : A.vote_active && A.vote_active() ? T("Start now", "Начать сейчас")
                       : can_resume                    ? std::string(T("Continue ", "Продолжить ")) + resume
                                                       : T("Send my world", "Отправить мир"));
@@ -2971,7 +2971,7 @@ static void refresh_static_labels()
     text(D.send_btn, T("Send", "Отправить"));
     text(D.ask_btn, T("Ask the players for their reports", "Попросить у игроков их отчёты"));
     text(D.rsend, T("Send", "Отправить"));
-    text(D.rnosend, T("Don't send", "Не отправлять"));
+    text(D.rnosend, T("Don't send", "Отказаться"));
     text(D.set_title, T("Session settings", "Настройки сессии"));
     text(D.set_back, T("< Lobby", "< Лобби"));
     text(D.space_title, T("Your galaxy together", "Галактика вместе"));
@@ -3121,7 +3121,7 @@ static void refresh()
     text(D.subtitle, lobby && g_space_page ? T("CO-OP: SPACE", "КООПЕРАТИВ: КОСМОС")
                      : rpage               ? T("CO-OP: RIVALS", "КООПЕРАТИВ: СОПЕРНИКИ")
                      : sett                ? T("CO-OP: SETTINGS", "КООПЕРАТИВ: НАСТРОЙКИ")
-                     : lobby && show_sbtn && rivals_on ? T("CO-OP LOBBY", "ЛОББИ")
+                     : lobby && show_sbtn && rivals_on && i18n::lang() != i18n::Lang::En ? T("LOBBY", "ЛОББИ")
                      : lobby               ? T("CO-OP LOBBY", "ЛОББИ КООПЕРАТИВА")
                                            : T("CO-OP", "КООПЕРАТИВ"));
     if (A.version_line)
@@ -3563,6 +3563,7 @@ void set_russian(bool ru)
     i18n::set_lang(ru ? i18n::Lang::Ru : i18n::Lang::En, false);
     g_ru = i18n::is_ru();
     g_lang_rev++;
+    tooltip_clear();
     g_dirty = true;
 }
 
@@ -3577,6 +3578,7 @@ bool set_lang(const std::string& code)
     i18n::set_lang(l, is_auto);
     g_ru = i18n::is_ru();
     g_lang_rev++;
+    tooltip_clear();
     g_dirty = true;
     return true;
 }

@@ -2,6 +2,7 @@
 // 0.7.15, BUG-1183).
 #include "cellsync_internal.h"
 #include "cell_rivals_logic.h"
+#include "own_progress.h"
 
 namespace cellsync {
 
@@ -47,7 +48,7 @@ void host_tick(double now)
     if (uint8_t* a = avatar()) // BUG-0299 on the host too
         heal_own(a, pos_of(a), !views::finite_pos(pos_of(a)));
     uint8_t* s = S();
-    if (s && now - g_last_food > 0.5) {
+    if (s && !own_progress::active() && !rivals_active() && now - g_last_food > 0.5) {
         g_last_food = now;
         int32_t food = F<int32_t>(s, 0x1C), plant = F<int32_t>(s, 0x20);
         bool changed = food != g_food_sent || plant != g_plant_sent;

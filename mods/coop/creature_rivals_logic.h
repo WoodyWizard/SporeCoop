@@ -1125,7 +1125,9 @@ inline bool read_progress(net::Reader& r, ProgressMsg& out)
     out.evo_bar = r.f32();
     out.parts_total = r.u16();
     uint8_t n = r.u8();
-    if (!r.ok() || n > kMaxReportedParts || !std::isfinite(out.dna) || !std::isfinite(out.evo_bar))
+    if (!r.ok() || n > kMaxReportedParts || out.brain_level > 10 ||
+        !std::isfinite(out.dna) || out.dna < 0.0f || out.dna > 1e7f ||
+        !std::isfinite(out.evo_bar) || out.evo_bar < -1e7f || out.evo_bar > 1e7f)
         return false;
     out.parts.reserve(n);
     for (uint8_t i = 0; i < n; i++) {

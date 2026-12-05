@@ -134,6 +134,9 @@ std::string g_name = "Player";
 double g_last_send = 0;
 static float g_sent_speed = 0; // BUG-1093: the speed in the last state sent (m/s)
 static uint8_t g_local_flags = 0; // C1: live PF_* flags of the local avatar (PF_IN_WORLD, PF_DEAD)
+static bool g_guest_seen_space = false; // H8-b2: guest already entered Space in this session before returning to kMenu
+SESSION_STATE("core.guest_seen_space", nullptr, [] { g_guest_seen_space = false; },
+              []() -> size_t { return g_guest_seen_space ? 1 : 0; });
 void* g_last_avatar = nullptr;
 std::deque<std::pair<double, std::string>> g_feed;
 bool g_overlay = true;
@@ -1194,6 +1197,12 @@ static void frame_local_update(double now)
         skg::invalidate_readable_cache(); // BUG-0791: stage teardown/load may release memory regions
     }
     g_adapter = modes::for_mode(g_mode);
+    if (!g_sess.connected() || g_sess.role() != net::Role::Client)
+        g_guest_seen_space = false;
+    else if (g_mode == modes::kSpace)
+        g_guest_seen_space = true;
+    else if (g_adapter)
+        g_guest_seen_space = false;
     g_world = modes::current_place(g_adapter);
     g_local = g_adapter ? g_adapter->local() : nullptr;
     g_local_flags = 0;
@@ -1730,7 +1739,9 @@ static std::vector<pfind::Target> find_targets(float me[3], bool& has_me)
 
 void on_overlay(void*, int, void*)
 {
-    modes::CellScope cell_scope; // BUG-0271
+    skg::ReadRegionScope readable_scope; // cache readable regions across all overlay draws/queries
+    game::LiveScope live_scope;          // avoid duplicate for_each_object walks in draw_*_tags + find_targets
+    modes::CellScope cell_scope;         // BUG-0271
     if (!g_overlay)
         return;
     int sw = 0, sh = 0;
@@ -2112,7 +2123,7 @@ std::string ui_world_line()
             std::string hname = g_sess.name_of(0);
             std::string nm = adv_title.empty() ? (ru ? "Приключение" : "Adventure") : adv_title;
             if (can_join)
-                return ru ? (hname + " в приключении \"" + nm + "\" - нажмите Войти в приключение")
+                return ru ? (hname + " в приключении \"" + nm + "\" - нажмите В приключение")
                           : (hname + " is playing adventure \"" + nm + "\" - click Join Adventure");
             return ru ? (hname + " в приключении \"" + nm + "\" - откройте его в Быстрой игре")
                       : (hname + " is playing adventure \"" + nm + "\" - open the same adventure in Quick Play");
@@ -2128,8 +2139,12 @@ std::string ui_world_line()
     }
     if (g_sess.role() == net::Role::Host && g_sess.players().size() > 1 && !(g_adapter && g_local))
         return "Load or start a game: the guests get your world automatically";
-    if (g_sess.role() == net::Role::Client && g_sess.connected() && !g_adapter)
-        return "Waiting for the host's world...";
+    if (g_sess.role() == net::Role::Client && g_sess.connected() && !g_adapter) {
+        if (g_mode == modes::kMenu && host_mode == modes::kSpace && g_guest_seen_space)
+            return i18n::tr("Left Space to the galaxy menu - load a Space save or ask the host to click Send my world",
+                            "Вы вышли из Космоса в меню галактики - загрузите сохранение Космоса или попросите хоста нажать Отправить мир");
+        return i18n::tr("Waiting for the host's world...", "Ожидание мира хоста...");
+    }
     return "";
 }
 

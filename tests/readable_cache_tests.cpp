@@ -113,22 +113,24 @@ void test_invalidation_on_free_or_protect()
 
 void test_more_than_64_regions_eviction()
 {
+    constexpr uintptr_t kCap = skg::ReadRegionCache::kCap;
+    constexpr uintptr_t kTotal = kCap * 2;
     FakeOS os;
-    for (uintptr_t i = 0; i < 128; i++)
+    for (uintptr_t i = 0; i < kTotal; i++)
         os.regions.push_back({0x100000 + i * 0x10000, 0x100000 + (i + 1) * 0x10000, true});
     auto q = [&](uintptr_t a, uintptr_t& b, uintptr_t& e) { return os.query(a, b, e); };
     skg::ReadRegionCache cache;
     bool cached = false;
 
-    for (uintptr_t i = 0; i < 128; i++) {
+    for (uintptr_t i = 0; i < kTotal; i++) {
         assert(skg::check_readable_span(0x100000 + i * 0x10000 + 8, 16, &cache, q, &cached));
     }
-    assert(os.queries == 128);
-    assert(cache.count == skg::ReadRegionCache::kCap);
+    assert(os.queries == (int)kTotal);
+    assert(cache.count == kCap);
 
-    // Most recent 64 regions should all hit cache.
+    // Most recent kCap regions should all hit cache.
     int before = os.queries;
-    for (uintptr_t i = 64; i < 128; i++) {
+    for (uintptr_t i = kCap; i < kTotal; i++) {
         assert(skg::check_readable_span(0x100000 + i * 0x10000 + 8, 16, &cache, q, &cached));
         assert(cached);
     }

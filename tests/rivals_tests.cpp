@@ -925,6 +925,97 @@ static void test_core02_core03_early04_rts11()
     }
 }
 
+static void test_wave_de_h2_and_i18n()
+{
+    printf("rivals: H2-1 Race::clear_player catchup reset, H2-2 clear_player_slot payout clear, H14 i18n keys\n");
+
+    // H2-1: disconnecting the sole finisher resets catchup_active, catchup_ends_at, catchup_remaining_secs, stage_finished
+    {
+        rivals::Race race;
+        race.reset(rivals::Stage::Cell);
+        race.players[0].present = true;
+        race.players[1].present = true;
+        race.players[2].present = true;
+        uint8_t r = race.report_complete(1, 3, 180.0, 100.0);
+        CHECK(r == 1 && race.winner == 1 && race.catchup_active && race.finished_count == 1,
+              "H2-1: sole finisher P1 starts catch-up");
+
+        race.clear_player(1);
+        CHECK(race.finished_count == 0 && race.winner == 255 && !race.catchup_active &&
+                  race.catchup_ends_at == 0.0 && race.catchup_remaining_secs == 0.0 && !race.stage_finished,
+              "H2-1: clearing sole finisher resets catchup_active/ends_at/remaining/stage_finished");
+        CHECK(!race.tick(500.0), "H2-1: subsequent race tick does not fire stage race end with winner=255");
+
+        // Multi-finisher case: clearing #1 when #2 remains promotes #2 and preserves catch-up
+        race.reset(rivals::Stage::Creature);
+        race.players[0].present = true;
+        race.players[1].present = true;
+        race.players[2].present = true;
+        CHECK(race.report_complete(1, 3, 180.0, 100.0) == 1, "H2-1 multi: P1 finishes #1");
+        CHECK(race.report_complete(2, 3, 180.0, 110.0) == 2, "H2-1 multi: P2 finishes #2");
+        race.clear_player(1);
+        CHECK(race.finished_count == 1 && race.winner == 2 && race.players[2].finish_rank == 1 && race.catchup_active,
+              "H2-1 multi: clearing #1 keeps catch-up active with promoted winner P2");
+    }
+
+    // H2-2: clear_player_slot clears draft.pending_payout and draft.pending_payout_stage for departed slot only
+    {
+        rivals::State st;
+        st.config.apply_preset(rivals::Preset::AllRivals);
+        bool pres[4] = {true, true, true, false};
+        st.on_stage_enter(rivals::Stage::Cell, pres);
+        std::vector<rivals::Draft::Item> items = {{1, 0, "Spike"}, {2, 0, "Poison"}};
+        uint8_t ranks[4] = {0, 1, 0, 0};
+        CHECK(st.draft.start(rivals::Stage::Cell, 1, items, 2, ranks, pres, 10.0), "H2-2: draft starts for P1");
+        CHECK(st.draft.pick(0, 1).empty(), "H2-2: P0 picks item 1");
+        CHECK(st.draft.pending_payout[1] > 0 && st.draft.pending_payout_stage[1] == rivals::Stage::Cell,
+              "H2-2: P1 accrued pending payout before disconnect");
+        st.draft.pending_payout[2] = 75;
+        st.draft.pending_payout_stage[2] = rivals::Stage::Cell;
+
+        st.clear_player_slot(1);
+        CHECK(st.draft.pending_payout[1] == 0 && st.draft.pending_payout_stage[1] == rivals::Stage::None,
+              "H2-2: clear_player_slot wipes departed slot pending_payout and stage");
+        CHECK(st.draft.pending_payout[2] == 75 && st.draft.pending_payout_stage[2] == rivals::Stage::Cell,
+              "H2-2: other slot pending_payout untouched");
+    }
+
+    // H14-1/2/3: distinct LOBBY key, shortened RU Don't send / Join Adventure, and 5-language coverage
+    {
+        CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, "LOBBY", "ЛОББИ")) == "ЛОББИ",
+              "H14-1: LOBBY translates to short ЛОББИ, not КООПЕРАТИВ: ЛОББИ");
+        CHECK(std::string(i18n::tr_lang(i18n::Lang::Hu, "LOBBY")) == "LOBBI", "H14-1: LOBBY HU");
+        CHECK(std::string(i18n::tr_lang(i18n::Lang::Es, "LOBBY")) == "SALA", "H14-1: LOBBY ES");
+        CHECK(std::string(i18n::tr_lang(i18n::Lang::Zh, "LOBBY")) == "大厅", "H14-1: LOBBY ZH");
+        CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, "Don't send")) == "Отказаться",
+              "H14-3: Don't send RU shortened to fit 150 px pill");
+        CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, "Join Adventure")) == "В приключение",
+              "H14-3: Join Adventure RU shortened to fit 220 px pill");
+
+        const char* kKeys[] = {
+            "Race >",
+            "Join Adventure",
+            "m",
+            "km",
+            "chief",
+            "capital",
+            "DOWN ",
+            " fps",
+            "CO-OP host :",
+            "CO-OP guest  ",
+            "Game is running out of memory (32-bit): save and restart soon",
+            "Rivals: wait until the winner draft finishes before advancing to the next stage",
+            "Rivals: wait until the catch-up timer ends before advancing to the next stage",
+        };
+        const i18n::Lang kLangs[4] = {i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh};
+        for (const char* k : kKeys) {
+            CHECK(i18n::string_map().count(k) == 1, "H14-2: key present in i18n::kStrings");
+            for (i18n::Lang l : kLangs)
+                CHECK(std::strlen(i18n::tr_lang(l, k)) > 0, "H14-2: non-empty translation");
+        }
+    }
+}
+
 int main()
 {
     test_stage_modes_and_config();
@@ -941,6 +1032,7 @@ int main()
     test_draft_payout_stage_isolation();
     test_bug1579_rivals_fixes();
     test_core02_core03_early04_rts11();
+    test_wave_de_h2_and_i18n();
     printf("rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

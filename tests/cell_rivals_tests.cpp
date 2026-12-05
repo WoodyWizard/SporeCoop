@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "cell_rivals_logic.h"
+#include "world_resume.h"
 #include "wire/rivals_faction.h"
 
 static int g_pass = 0, g_fail = 0;
@@ -600,6 +601,81 @@ static void test_draft_payout_ledger_and_ack()
     CHECK(!read_payout_ack(rh, out), "oversized payout_ack rejected");
 }
 
+static void test_pvp_hit_dmg_cap_and_warm_resume_tier()
+{
+    printf("cell_rivals: H13-4 read_pvp_hit dmg cap <= 10 & H3-2 warm resume tier divergence\n");
+    using namespace cell_rivals_logic;
+
+    // H13-4: dmg in 1..10 accepted, 0 and > 10 rejected
+    {
+        net::Writer w_ok;
+        write_pvp_hit(w_ok, {0, 1, 10, 4});
+        net::Reader r_ok(w_ok.data.data(), w_ok.data.size());
+        PvpHitMsg out{};
+        CHECK(read_pvp_hit(r_ok, out) && out.attacker == 0 && out.victim == 1 && out.dmg == 10,
+              "H13-4: dmg=10 accepted");
+
+        net::Writer w_zero;
+        w_zero.u8(0);
+        w_zero.u8(1);
+        w_zero.u8(0);
+        w_zero.u8(4);
+        net::Reader r_zero(w_zero.data.data(), w_zero.data.size());
+        CHECK(!read_pvp_hit(r_zero, out), "H13-4: dmg=0 rejected");
+
+        net::Writer w_hi;
+        w_hi.u8(0);
+        w_hi.u8(1);
+        w_hi.u8(11);
+        w_hi.u8(4);
+        net::Reader r_hi(w_hi.data.data(), w_hi.data.size());
+        CHECK(!read_pvp_hit(r_hi, out), "H13-4: dmg=11 rejected");
+
+        net::Writer w_max;
+        w_max.u8(0);
+        w_max.u8(1);
+        w_max.u8(255);
+        w_max.u8(4);
+        net::Reader r_max(w_max.data.data(), w_max.data.size());
+        CHECK(!read_pvp_hit(r_max, out), "H13-4: dmg=255 rejected");
+    }
+
+    // H3-2: HostLedger::validate refuses warm resume in Rivals when Cell food tier diverged by >= 2 levels
+    {
+        world_resume::HostLedger ledger;
+        world_resume::HostEntry e;
+        e.receipt = 0x123456789ABCDEF0ull;
+        e.slot_key = "game0\\planet.spo";
+        e.world_id = 0x11223344u;
+        e.stage_epoch = 3;
+        e.slot_mtime = 99999;
+        e.save_gen = 1;
+        e.food_total = 120; // tier 2
+        e.transfer_world_id = 0xAABBCCDDu;
+        ledger.record(e);
+
+        world_resume::HostQuery q;
+        q.enabled = true;
+        q.mode = world_resume::kCellMode;
+        q.slot_key = e.slot_key;
+        q.world_id = e.world_id;
+        q.stage_epoch = e.stage_epoch;
+        q.slot_mtime = e.slot_mtime;
+        q.save_gen = e.save_gen;
+        q.save_in_flight = false;
+        q.check_food_tier = true;
+        q.cur_food_total = 250; // tier 3 (diff = 1 -> allowed)
+        auto ok_res = ledger.validate(e.receipt, q);
+        CHECK(ok_res.ok && ok_res.reason == world_resume::RejectReason::None,
+              "H3-2: 1-tier food delta allows warm resume");
+
+        q.cur_food_total = 550; // tier 6 (diff = 4 -> rejected)
+        auto bad_res = ledger.validate(e.receipt, q);
+        CHECK(!bad_res.ok && bad_res.reason == world_resume::RejectReason::TierDiverged,
+              "H3-2: >=2-tier food delta rejects warm resume with TierDiverged");
+    }
+}
+
 int main()
 {
     test_progress_and_parts();
@@ -616,6 +692,7 @@ int main()
     test_wscale_solo_safety_and_fluid_viewbox();
     test_rejoin_progress_persistence();
     test_draft_payout_ledger_and_ack();
+    test_pvp_hit_dmg_cap_and_warm_resume_tier();
     printf("cell_rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

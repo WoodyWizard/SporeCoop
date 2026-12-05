@@ -183,6 +183,7 @@ static bool g_ship_designs_fix = true;
 COOP_FIX("fleet.host_designs", "BUG-0724", g_ship_designs_fix, "space: a guest's mirrors of the host's empire's ships show the host's own ship designs, not the guest's creation of the same id");
 static uint32_t g_zero_keys, g_design_waits, g_designs_used;
 static std::unordered_set<uint32_t> g_unknown_logged;
+static std::unordered_map<uint32_t, std::array<uint32_t, 3>> g_seen_models; // pol -> a model it had here (H4-2 / H15-3)
 static uint32_t g_posse_kept, g_content_checked;
 static bool g_applying;
 CALL_GUARD("squadron.applying", g_applying); // BUG-1047
@@ -197,7 +198,7 @@ COOP_FIX("space.friendly_hits", "BUG-0420", g_friendly_fix, "space: shots betwee
 static uint32_t g_friendly_dropped;
 static bool friendly(void* ship)
 {
-    if (!g_friendly_fix || !ship)
+    if (!g_friendly_fix || !ship || !skg::readable((uint8_t*)ship + kPol, 4))
         return false;
     uint32_t mine = a_PlayerEmpireID ? skg::cdecl_call<uint32_t>(a_PlayerEmpireID) : 0xFFFFFFFFu;
     return mine != 0xFFFFFFFFu && mine != 0 && F<uint32_t>(ship, kPol) == mine;
@@ -349,20 +350,25 @@ static float party_hit(void* u, void* att, float dmg)
         return dmg;
     void* me = player_ufo();
     auto side = [&](void* x) {
-        return !x ? party::Side::Other : x == me || (C.puppet_owner && C.puppet_owner(x) > 0) ? party::Side::Player : party::Side::Npc;
+        return !x ? party::Side::Other
+                  : (x == me || (C.puppet_owner && C.puppet_owner(x) > 0) || friendly(x)) ? party::Side::Player
+                                                                                           : party::Side::Npc;
     };
     return party::hit(dmg, side(u), side(att));
 }
 
 static int SK_THISCALL h_TakeDamage(void* combat, float dmg, uint32_t pol, int type, const float* dir, void* attacker)
 {
-    if (in_space())
-        dmg = party_hit((uint8_t*)combat - kCombat, attacker ? (uint8_t*)attacker - kCombat : nullptr, dmg);
-    if (in_space() && (uint8_t*)combat - kCombat == player_ufo()) // rescue: a lethal hit may only disable us
-        dmg = spacecoop::filter_own_damage((uint8_t*)combat - kCombat, dmg, type);
-    if (!in_space() || g_applying || !C.sess || !C.sess->connected())
-        return o_TakeDamage(combat, dmg, pol, type, dir, attacker);
     void* u = (uint8_t*)combat - kCombat;
+    if (in_space())
+        dmg = party_hit(u, attacker ? (uint8_t*)attacker - kCombat : nullptr, dmg);
+    if (in_space() && u == player_ufo()) // rescue: a lethal hit may only disable us
+        dmg = spacecoop::filter_own_damage(u, dmg, type);
+    if (!in_space() || g_applying || !C.sess || !C.sess->connected()) {
+        if (in_space() && (modes::space_puppet_ok(u) || modes::space_retired(u)))
+            return 0; // H6: never let reentrant/disconnect AoE hits damage partner or retired puppets
+        return o_TakeDamage(combat, dmg, pol, type, dir, attacker);
+    }
     void* me = player_ufo();
     void* att = attacker ? (uint8_t*)attacker - kCombat : nullptr;
     if (is_guest() && g_shots_fix && att && g_mirror_of.count(att) && !g_mirror_of.count(u) && u != me) {
@@ -425,8 +431,8 @@ static int SK_THISCALL h_TakeDamage(void* combat, float dmg, uint32_t pol, int t
             g_damage_out++;
         }
     }
-    if (C.puppet_owner && C.puppet_owner(u) >= 0)
-        return 0; // partner UFO puppets do not take local damage (avoids mbInvincible=1 shield SFX loop)
+    if ((C.puppet_owner && C.puppet_owner(u) >= 0) || modes::space_puppet_ok(u) || modes::space_retired(u))
+        return 0; // partner/retired UFO puppets do not take local damage (avoids mbInvincible=1 shield SFX loop)
     return o_TakeDamage(combat, dmg, pol, type, dir, attacker);
 }
 
@@ -854,16 +860,15 @@ static bool local_model(uint32_t pol, int type, uint32_t* key)
         if (!best || F<int>(u, kType) == type)
             best = u;
     }
-    static std::unordered_map<uint32_t, std::array<uint32_t, 3>> seen; // pol -> a model it had here
     if (!best) {
-        auto it = seen.find(pol); // the local ships are removed once the host's are mirrored
-        if (it == seen.end() || !creations::key_known({it->second[0], it->second[1], it->second[2]}))
+        auto it = g_seen_models.find(pol); // the local ships are removed once the host's are mirrored
+        if (it == g_seen_models.end() || !creations::key_known({it->second[0], it->second[1], it->second[2]}))
             return false;
         memcpy(key, it->second.data(), 12);
         return true;
     }
     memcpy(key, &F<uint32_t>(best, kModel), 12);
-    memcpy(seen[pol].data(), key, 12);
+    memcpy(g_seen_models[pol].data(), key, 12);
     return true;
 }
 
@@ -1488,8 +1493,8 @@ static void apply_hit(uint8_t from, uint16_t id, float dmg, int t, float dir[3])
     if (war && friendly(it->second))
         g_war_hits_in++;
     dmg = net::sane_damage(dmg, 100000.f); // a guest's report: finite and not negative
-    if (is_host())
-        dmg = party::player_hits_npc(dmg); // WP-D1 (BUG-1473): a partner's hit on our NPC ship (all.party_difficulty)
+    if (is_host() && !friendly(it->second))
+        dmg = party::player_hits_npc(dmg); // WP-D1 (BUG-1473) / H9-B: a partner's hit on our NPC ship (skip friendly escorts)
     if (!net::finite3(dir))
         dir[0] = dir[1] = dir[2] = 0;
     void* puppet = hit_puppet(from);
@@ -1701,8 +1706,19 @@ void on_session_end()
     g_cur_place = {};
     g_leads.clear();
     g_leads_sent = -100;
+    g_released_ufos.clear(); // H4-2 / H15-3
+    g_seen_models.clear();
+    g_unknown_logged.clear();
 }
 LIFECYCLE_HOOK("squadron.session", lifecycle::kSessionEnd, -42, [](const lifecycle::Ctx&) { on_session_end(); }, true); // C2 (BUG-1141): end_session
+SESSION_STATE(
+    "squadron.cache", nullptr,
+    [] {
+        g_released_ufos.clear();
+        g_seen_models.clear();
+        g_unknown_logged.clear();
+    },
+    []() -> size_t { return g_released_ufos.size() + g_seen_models.size() + g_unknown_logged.size(); });
 
 std::string status()
 {

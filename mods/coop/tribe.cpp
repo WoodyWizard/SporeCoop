@@ -5,6 +5,8 @@
 
 namespace tribe_rivals {
 void request_away_baby_buy();
+void note_local_baby_click();
+void note_local_baby_born();
 }
 #include "party_difficulty.h"
 #include "tribe_logic.h"
@@ -2707,6 +2709,8 @@ static void on_world_effect_start(uint8_t from, uint32_t id, void* fx, const net
         g_buys.erase(g_buys.begin());
     g_buys.push_back({from, pos, now, fx});
     g_buys_seen++;
+    if (is_guest() && tribe_rivals::active() && C.sess && from == C.sess->my_id())
+        tribe_rivals::note_local_baby_click();
 }
 // the purchase a baby born at p belongs to (the oldest one near), taken from the list; false: none noted
 static bool take_buy(const net::Vec3& p, uint8_t* from)
@@ -2769,6 +2773,7 @@ static void SK_THISCALL h_BabyBorn(void* stage, float x, float y, float z)
         if (skg::readable(stage, 0x3A4))
             F<uint8_t>(stage, 0x3A3) = 1; // BUG-1571 / BUG-1573: keep Add Baby enabled when guest skips local o_BabyBorn
         if (tribe_rivals::active() && !tribe_rivals::can_local_buy_baby()) {
+            tribe_rivals::note_local_baby_born();
             H->log(M, SK_INFO, "tribe: guest skipped CMD_BABY at pop cap or insufficient food (BUG-1580)");
             return;
         }
@@ -2790,6 +2795,8 @@ static void SK_THISCALL h_BabyBorn(void* stage, float x, float y, float z)
             o_BabyBorn(stage, x, y, z);
             return;
         }
+        if (tribe_rivals::active())
+            tribe_rivals::note_local_baby_born();
         net::Writer w;
         w.u8(CMD_BABY); w.u8(0); w.u32(0);
         write_target(w, Target{});

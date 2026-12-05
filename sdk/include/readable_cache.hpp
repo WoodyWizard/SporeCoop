@@ -10,16 +10,16 @@
 namespace skg {
 
 struct ReadRegionCache {
-    static constexpr size_t kCap = 64;
+    static constexpr size_t kCap = 256;
     struct Entry {
         uintptr_t base = 0;
         uintptr_t end = 0; // exclusive; 0 means wraps to end of address space (when base != 0)
     };
 
     Entry entries[kCap]{};
-    uint8_t count = 0;
-    uint8_t next = 0;
-    uint8_t last = 0;
+    uint16_t count = 0;
+    uint16_t next = 0;
+    uint16_t last = 0;
 
     void clear()
     {
@@ -39,7 +39,7 @@ struct ReadRegionCache {
             region_end = e0.end;
             return true;
         }
-        for (uint8_t i = 0; i < count; i++) {
+        for (uint16_t i = 0; i < count; i++) {
             const Entry& e = entries[i];
             if (a >= e.base && (e.end == 0 || a < e.end)) {
                 last = i;
@@ -54,14 +54,14 @@ struct ReadRegionCache {
     {
         if (end != 0 && end <= base)
             return;
-        for (uint8_t i = 0; i < count; i++) {
+        for (uint16_t i = 0; i < count; i++) {
             if (entries[i].base == base) {
                 entries[i].end = end;
                 last = i;
                 return;
             }
         }
-        uint8_t idx = count < kCap ? count++ : (next++ & (kCap - 1));
+        uint16_t idx = count < kCap ? count++ : (next++ & (kCap - 1));
         entries[idx] = {base, end};
         last = idx;
     }

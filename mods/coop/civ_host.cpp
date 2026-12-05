@@ -1591,6 +1591,20 @@ void host_command(uint8_t from, net::Reader& r)
             snprintf(why, sizeof why, " (city %u: %s)", (unsigned)ci, !city ? "not in the host's game" : "refused");
             return reject();
         }
+        // H12-B: never mutate city ownership under Host's open cCityPlanner (matches CMD_BUILD guard).
+        if (planner_holds(city)) {
+            if (riv)
+                civ_rivals::host_mark_assign_dirty();
+            if (kind == 6 && C.sess) {
+                net::Writer nw;
+                nw.str8("the city was not bought: the host has that city open in the planner");
+                C.sess->send_reliable_to(from, net::MSG_NOTICE, nw);
+                g_n.city_buys_refused++;
+            }
+            g_n.planner_held++;
+            snprintf(why, sizeof why, " (city %u: host planner open)", (unsigned)ci);
+            return reject();
+        }
         bool refused = false;
         bool direct_guest = riv && pc != player_civ();
         if (kind == 6 && direct_guest && !civlogic::can_pay(civ_rivals::civ_money(pc), price)) {

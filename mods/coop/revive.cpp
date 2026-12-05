@@ -77,6 +77,11 @@ static std::string g_last = "-";
 static bool is_host() { return C.sess && C.sess->role() == net::Role::Host; }
 static bool is_guest() { return C.sess && C.sess->role() == net::Role::Client; }
 static bool in_creature() { return game::mode_id() == modes::kCreature; }
+static bool in_editor()
+{
+    const uint32_t m = game::mode_id();
+    return m == modes::kEditor || m == modes::kEdit;
+}
 static uint8_t me() { return C.sess ? C.sess->my_id() : 0; }
 
 bool on() { return settings::on(settings::kRevive) && !creature_rivals::active(); }
@@ -351,6 +356,19 @@ static Price charge(uint8_t v)
     return p;
 }
 
+static void send_empty_lines()
+{
+    net::Writer wr;
+    wr.u8(K_LINES);
+    wr.u32(modes::current_world());
+    write_lines(wr, {});
+    for (const auto& p : C.sess->players()) // (only to peers that read MSG_RESCUE)
+        if (p.id != me() && peer_reads_id(p.id))
+            C.sess->send_reliable_to(p.id, net::MSG_RESCUE, wr);
+    g_lines_sent++;
+    g_lines_open = false;
+}
+
 static void send_lines(double now, bool any)
 {
     std::vector<Line> lines;
@@ -375,8 +393,37 @@ static void send_lines(double now, bool any)
     g_lines_open = any;
 }
 
+static void send_free_expire(uint8_t v, uint32_t id)
+{
+    Verdict vd;
+    vd.id = id;
+    vd.result = R_EXPIRED;
+    vd.price = {};
+    net::Writer o;
+    o.u8(K_RESULT);
+    o.u32(modes::current_world());
+    write_verdict(o, vd);
+    C.sess->send_reliable_to(v, net::MSG_RESCUE, o);
+}
+
 static void host_tick(double now, void* avatar, const std::vector<net::PlayerState>& peers)
 {
+    // H10-C: when revive is disabled (setting off or Rivals active), close every active watch and clear remote tags
+    if (!on()) {
+        bool had_any = g_lines_open;
+        for (auto& w : g_watch) {
+            if (w.active) {
+                w.active = false;
+                w.near_since = -1;
+                w.gave_up = false;
+                had_any = true;
+            }
+        }
+        g_wipe_since = -1;
+        if (had_any)
+            send_empty_lines();
+        return;
+    }
     auto peer = [&](uint8_t id) -> const net::PlayerState* {
         for (const auto& p : peers)
             if (p.id == id)
@@ -385,9 +432,13 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
     };
     const uint8_t my = me();
     // a watched guest who left this world (another place, its creature gone) ends its window without a price
+    // (keep w.id so a delayed K_DOWN for the same knockout cannot restart a fresh 60 s timer)
     for (uint8_t v = 0; v < kMaxPlayers; ++v)
         if (v != my && g_watch[v].active && !peer(v)) {
-            g_watch[v] = {};
+            g_watch[v].active = false;
+            g_watch[v].near_since = -1;
+            g_watch[v].gave_up = false;
+            g_lines_next = 0;
             H->log(M, SK_INFO, "revive: player %u's window ends: it is not in this world any more", v);
         }
     const bool host_standing = avatar && !g_watch[my].active && alive(avatar);
@@ -502,21 +553,106 @@ void tick(double now)
 {
     if (!H || !C.sess)
         return;
-    void* avatar = game::avatar();
-    if (!C.sess->connected() || !in_creature() || !avatar) {
+    if (!C.sess->connected()) {
         if (g_body || g_lines_open || !g_remote.empty())
             forget();
         return;
     }
-    if (g_body && g_body != avatar) { // another body (an editor, a load): the knockout is over
+    void* avatar = game::avatar();
+    // H10-B: host in Creature Editor: clear host's own body and broadcast empty K_LINES once so guests do not see
+    // frozen tags, while keeping active guest watches at their original timestamps (so returning early resumes without
+    // restarting a fresh 60 s timer, and expiring/giving up inside the editor resolves cleanly with no phantom DNA loss).
+    if (is_host() && in_editor()) {
+        if (g_body) {
+            g_body = nullptr;
+            g_local_id = 0;
+            g_watch[me()] = {};
+        }
+        g_kill_body = nullptr;
+        g_kill_serial = 0;
+        g_kill_was_baby = false;
+        g_wipe_since = -1;
+        if (g_lines_open)
+            send_empty_lines();
+        const uint8_t my = me();
+        for (uint8_t v = 0; v < kMaxPlayers; ++v) {
+            if (v == my)
+                continue;
+            Watch& w = g_watch[v];
+            if (!w.active)
+                continue;
+            if (!on()) {
+                w.active = false;
+                w.near_since = -1;
+                w.gave_up = false;
+                continue;
+            }
+            if (w.gave_up || now - w.begin >= kWindowS) {
+                const bool gave_up = w.gave_up;
+                const uint32_t id = w.id;
+                w.active = false;
+                w.near_since = -1;
+                w.gave_up = false;
+                (gave_up ? g_gave_up : g_expired)++;
+                send_free_expire(v, id);
+                H->log(M, SK_INFO, "revive: player %u knockout %u ended while host in editor (no price)", v, id);
+            }
+        }
+        g_lines_next = 0;
+        return;
+    }
+    // Host momentarily without an avatar in Creature stage (e.g. nest respawn): keep host_tick running for guests.
+    if (is_host() && in_creature() && !avatar) {
+        if (g_body) {
+            g_body = nullptr;
+            g_local_id = 0;
+            g_watch[me()] = {};
+            g_lines_next = 0;
+        }
+        g_kill_body = nullptr;
+        g_kill_serial = 0;
+        g_kill_was_baby = false;
+        const std::vector<net::PlayerState> peers = C.peers ? C.peers() : std::vector<net::PlayerState>{};
+        host_tick(now, nullptr, peers);
+        return;
+    }
+    if (!in_creature() || !avatar) {
+        if (is_host()) {
+            const uint8_t my = me();
+            bool had_any = g_lines_open;
+            for (uint8_t v = 0; v < kMaxPlayers; ++v) {
+                if (v != my && g_watch[v].active) {
+                    send_free_expire(v, g_watch[v].id);
+                    had_any = true;
+                }
+            }
+            if (had_any)
+                send_empty_lines();
+        } else if (is_guest() && g_body && g_local_id) {
+            send(0, K_CANCEL, g_local_id);
+        }
+        if (g_body || g_lines_open || !g_remote.empty())
+            forget();
+        return;
+    }
+    if (g_body && g_body != avatar) { // another body (an editor, a load): the knockout is over (H10-A)
+        const uint32_t old_id = g_local_id;
         g_body = nullptr;
         g_local_id = 0;
+        if (is_host()) {
+            g_watch[me()] = {};
+            g_lines_next = 0;
+        } else if (is_guest() && old_id) {
+            send(0, K_CANCEL, old_id);
+        }
     }
     kill_tick(avatar, now);
     if (g_body) {
-        if (!on()) { // switched off meanwhile: the creature is the game's again
+        if (!on()) { // switched off meanwhile: the creature is the game's again (H10-C)
             g_body = nullptr;
+            g_local_id = 0;
             g_watch[me()] = {};
+            g_lines_next = 0;
         } else if (!alive(g_body))
             died_while_down();
         else
@@ -533,7 +669,8 @@ void on_message(uint8_t from, net::Reader& r)
 {
     const uint8_t kind = r.u8();
     const uint32_t world = r.u32();
-    if (!r.ok() || !C.sess || !C.sess->connected() || !in_creature() || world != modes::current_world())
+    const bool host_ed = is_host() && in_editor();
+    if (!r.ok() || !C.sess || !C.sess->connected() || (!in_creature() && !host_ed) || world != modes::current_world())
         return;
     const double now = H->time_seconds();
     if (kind == K_LINES) {
@@ -562,6 +699,8 @@ void on_message(uint8_t from, net::Reader& r)
     if (!r.ok() || !id || !is_host() || from == 0 || from >= kMaxPlayers)
         return;
     if (kind == K_DOWN) {
+        if (host_ed)
+            return;
         Watch& w = g_watch[from];
         if (!begin_ok(w, id))
             return;
@@ -569,11 +708,20 @@ void on_message(uint8_t from, net::Reader& r)
             g_old_refused++;
             return;
         }
+        if (w.active)
+            H->log(M, SK_INFO, "revive: player %u knockout %u replaced orphaned knockout %u (H10-A)", from, id, w.id);
         w = {id, true, now, -1, false};
         g_lines_next = 0;
         H->log(M, SK_INFO, "revive: player %u down (knockout %u)", from, id);
-    } else if (kind == K_GIVE_UP && g_watch[from].active && g_watch[from].id == id)
+    } else if (kind == K_GIVE_UP && g_watch[from].active && g_watch[from].id == id) {
         g_watch[from].gave_up = true;
+    } else if (kind == K_CANCEL && g_watch[from].active && g_watch[from].id == id) {
+        g_watch[from].active = false;
+        g_watch[from].near_since = -1;
+        g_watch[from].gave_up = false;
+        g_lines_next = 0;
+        H->log(M, SK_INFO, "revive: player %u cancelled knockout %u without a price (H10-A)", from, id);
+    }
 }
 
 float seconds_left_of(uint8_t player)

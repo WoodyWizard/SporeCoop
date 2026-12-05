@@ -900,6 +900,13 @@ void on_player_join(uint8_t id)
         return;
     g_join_check.push_back(id); // checked in the tick (an older mod is not let in while own progress is played)
     g_left_food.erase(id);
+    if (g_decided && C.sess && id != C.sess->my_id() && peer_reads_id(id)) {
+        // H3-1: send kTable immediately (bypassing the 0.25 s throttle) so the joining or warm-resumed
+        // guest sets g_host_active before any gameplay packets arrive.
+        net::Writer w;
+        write_table(w, g_effective, players_now());
+        C.sess->send_reliable_to(id, net::MSG_PROGRESS, w);
+    }
 }
 
 // registered below (kPlayerLeave, BUG-1533); with core.player_events off session_glue.cpp's leave callback calls it

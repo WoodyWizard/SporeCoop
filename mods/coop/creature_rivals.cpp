@@ -168,6 +168,7 @@ static std::string g_slot_key[rivals::kMaxPlayers];
 static std::map<std::string, SavedPlayerState> g_saved_players; // EARLY-10: preserved by player_key within world
 static std::vector<PartKey> g_draft_keys; // index (item_id - 1) -> parts::Key
 static uint32_t g_last_world_epoch = 0;
+static void* g_cached_herd[rivals::kMaxPlayers] = {}; // O(1) per-frame herd pointers for hot h_SpecRelGet/herd_owner
 static rivals::BaseDistance g_last_assigned_dist = rivals::BaseDistance::Middle;
 
 // Timers & transition state
@@ -189,6 +190,7 @@ static bool g_stage_ready_notified = false;
 static game::LiveRef g_notified_nest_herd;
 static uint32_t g_notified_nest_epoch = 0;
 static bool g_map_queued = false;
+static bool g_map_clear_due = false; // H4-3: one-shot minimap blip cleanup queued on session end
 static uint32_t g_map_blip_keys[rivals::kMaxPlayers]; // addresses are unique minimap blip keys
 static void* g_last_minimap = nullptr;
 static bool g_map_has[rivals::kMaxPlayers] = {};
@@ -250,12 +252,15 @@ static std::string player_stable_key(uint8_t pid)
 
 static void reset_state()
 {
+    bool had_map = (g_last_minimap != nullptr);
     for (int i = 0; i < rivals::kMaxPlayers; i++) {
+        had_map |= g_map_has[i];
         g_nests[i] = PlayerNest{};
         g_guest_prog[i] = GuestProgress{};
         g_dna_charges[i].clear();
         g_slot_key[i].clear();
         g_map_has[i] = false;
+        g_cached_herd[i] = nullptr;
     }
     g_saved_players.clear();
     g_tables.reset();
@@ -275,6 +280,8 @@ static void reset_state()
     g_stage_ready_notified = false;
     g_notified_nest_herd = {};
     g_notified_nest_epoch = 0;
+    if (had_map)
+        g_map_clear_due = true; // H4-3: remove rival nest blips from the live solo minimap on next tick
     g_last_minimap = nullptr;
 }
 
@@ -390,14 +397,20 @@ uint8_t herd_owner(void* herd)
 {
     if (!herd || !active())
         return 255;
+    // Fast O(1) pass against frame-refreshed herd pointers (avoids full for_each_object walks in h_SpecRelGet).
+    for (uint8_t i = 0; i < rivals::kMaxPlayers; i++) {
+        if (g_nests[i].assigned && g_cached_herd[i] && g_cached_herd[i] == herd)
+            return i;
+    }
+    net::Vec3 np{};
+    const bool have_np = herd_nest_pos(herd, np);
     for (uint8_t i = 0; i < rivals::kMaxPlayers; i++) {
         if (!g_nests[i].assigned)
             continue;
-        if (void* h = game::live(g_nests[i].herd); h && h == herd)
+        if (have_np && net::dist(np, g_nests[i].nest_pos) < 5.0f) {
+            g_cached_herd[i] = herd;
             return i;
-        net::Vec3 np{};
-        if (herd_nest_pos(herd, np) && net::dist(np, g_nests[i].nest_pos) < 5.0f)
-            return i;
+        }
     }
     return 255;
 }
@@ -1597,6 +1610,8 @@ static void minimap_task(void*)
         }
         g_map_has[pid] = true;
     }
+    if (!show)
+        g_last_minimap = nullptr;
 }
 
 // ---------------- R4: Per-Player Wild Species Relations Sync ----------------
@@ -2636,16 +2651,32 @@ bool trigger_native_tribe_transition()
 // ---------------- Frame Tick ----------------
 void tick(double now)
 {
-    if (!g_creature_rivals_fix || !connected())
+    if (!g_creature_rivals_fix)
         return;
+    if (!connected()) {
+        if (g_map_clear_due && !g_map_queued) {
+            g_map_clear_due = false;
+    for (int i = 0; i < rivals::kMaxPlayers; i++)
+        g_cached_herd[i] = g_nests[i].assigned ? game::live(g_nests[i].herd) : nullptr;
+            g_map_queued = true;
+            H->run_outside_frame(minimap_task, nullptr);
+        }
+        return;
+    }
     if (!active()) {
-        if (g_last_minimap && !g_map_queued && now >= g_next_map_sync) {
+        if ((g_last_minimap || g_map_clear_due) && !g_map_queued && (g_map_clear_due || now >= g_next_map_sync)) {
+            g_map_clear_due = false;
+    for (int i = 0; i < rivals::kMaxPlayers; i++)
+        g_cached_herd[i] = g_nests[i].assigned ? game::live(g_nests[i].herd) : nullptr;
             g_next_map_sync = now + 1.0;
             g_map_queued = true;
             H->run_outside_frame(minimap_task, nullptr);
         }
         return;
     }
+    g_map_clear_due = false;
+    for (int i = 0; i < rivals::kMaxPlayers; i++)
+        g_cached_herd[i] = g_nests[i].assigned ? game::live(g_nests[i].herd) : nullptr;
 
     uint32_t epoch = game::world_epoch();
     if (epoch != g_last_world_epoch) {

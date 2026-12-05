@@ -86,8 +86,8 @@ struct Watch {
     double near_since = -1; // a standing partner is within reach since then (-1: none)
     bool gave_up = false;   // its player gave up (hold G, coop.revive giveup) or its game killed it another way
 };
-// a new knockout of that player starts (a repeated or older request of an ended one does not)
-inline bool begin_ok(const Watch& w, uint32_t id) { return id && !w.active && (!w.id || int32_t(id - w.id) > 0); }
+// a new knockout of that player starts (a repeated or older request does not; a strictly newer id replaces an orphaned active watch)
+inline bool begin_ok(const Watch& w, uint32_t id) { return id && (!w.id || int32_t(id - w.id) > 0); }
 enum class Step : uint8_t { Waiting, Revived, Expired };
 inline Step step(Watch& w, bool near, double now, double window)
 {
@@ -193,11 +193,12 @@ inline bool sane_debt(float d) { return std::isfinite(d) && d >= 0 && d <= kMaxD
 // ---- MSG_RESCUE (77, family creature 1.3): u8 kind, u32 world (the sender's modes::current_world), then
 //   K_DOWN    guest -> host: u32 knockout  (its own creature is down; repeated every second while it waits)
 //   K_GIVE_UP guest -> host: u32 knockout  (its player gave up, or its game killed it another way)
+//   K_CANCEL  guest -> host: u32 knockout  (its avatar changed / left without death: clear active watch with no price)
 //   K_RESULT  host -> guest: u32 knockout, u8 result (1 revived, 2 expired), u8 price kind, f32 price
 //   K_LINES   host -> guests: u8 n, n x {u8 player, u16 tenths left, u8 revive %}: every second while a window is
 //             open and once with n = 0 when the last one closed (the "DOWN" tags over the downed creatures)
 // A peer before creature 1.3 drops the type (unknown), and is sent none.
-enum Kind : uint8_t { K_DOWN = 0, K_GIVE_UP = 1, K_RESULT = 2, K_LINES = 3 };
+enum Kind : uint8_t { K_DOWN = 0, K_GIVE_UP = 1, K_RESULT = 2, K_LINES = 3, K_CANCEL = 4 };
 enum Result : uint8_t { R_REVIVED = 1, R_EXPIRED = 2 };
 constexpr uint16_t kMaxTenths = 600; // a minute
 

@@ -5,9 +5,14 @@
 #include "cell_rivals_logic.h"
 #include "i18n.h"
 #include "notify.h"
+#include "own_progress.h"
 #include "rivals.h"
 #include "store.h"
 #include "wire/rivals_faction.h"
+
+namespace coop_core {
+void feed(const std::string& s);
+}
 
 namespace cellsync {
 
@@ -722,8 +727,7 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                 g_queued_creature_dna += add;
                 H->log(M, SK_INFO, "cell_rivals: received +%d Creature DNA draft payout (queued=%d)", (int)add,
                        (int)g_queued_creature_dna);
-                if (C.notice)
-                    C.notice("Draft payout: +" + std::to_string(add) + " Creature DNA at Creature stage start");
+                coop_core::feed("Draft payout: +" + std::to_string(add) + " Creature DNA at Creature stage start");
             } else if (g_paid_creature_dna >= (int32_t)dm.value && dm.value > 0) {
                 net::Writer aw;
                 write_payout_ack(aw, dm.value);
@@ -978,7 +982,7 @@ void rivals_tick(double now)
             for (uint8_t pid = 0; pid < rivals::kMaxPlayers; pid++)
                 deliver_payout_host(pid);
         }
-        if (g_queued_creature_dna > 0) {
+        if (g_queued_creature_dna > 0 && (!is_guest() || own_progress::guest_synced())) {
             int32_t amt = g_queued_creature_dna;
             g_queued_creature_dna = 0;
             game::dna_set_raw(game::dna() + (float)amt);
@@ -990,8 +994,7 @@ void rivals_tick(double now)
                 cell_rivals_logic::write_payout_ack(aw, (uint32_t)amt);
                 rivals::send_faction_to(0, rivals::Stage::Cell, cell_rivals_logic::kSubPayoutAck, aw);
             }
-            if (C.notice)
-                C.notice("Cell draft payout: +" + std::to_string(amt) + " Creature DNA!");
+            coop_core::feed("Cell draft payout: +" + std::to_string(amt) + " Creature DNA!");
         }
     }
 

@@ -209,17 +209,79 @@ inline NpcRel rel_from_game_level(int level, bool conquered)
 struct NpcRelations {
     // player_id (0..3) -> (npc_pol -> NpcRel)
     std::map<uint32_t, NpcRel> per_player[rivals::kMaxPlayers];
+    // H2-3: stashed per-player relations keyed by stable player key while disconnected
+    std::map<std::string, std::map<uint32_t, NpcRel>> offline_by_key;
 
     void clear()
     {
         for (int i = 0; i < rivals::kMaxPlayers; i++)
             per_player[i].clear();
+        offline_by_key.clear();
     }
 
     void forget_npc(uint32_t npc_pol)
     {
         for (int i = 0; i < rivals::kMaxPlayers; i++)
             per_player[i].erase(npc_pol);
+        for (auto& [k, m] : offline_by_key) {
+            (void)k;
+            m.erase(npc_pol);
+        }
+    }
+
+    void stash_player(uint8_t pid, const std::string& pkey)
+    {
+        if (!rivals::valid_player(pid))
+            return;
+        if (!pkey.empty() && !per_player[pid].empty())
+            offline_by_key[pkey] = per_player[pid];
+        per_player[pid].clear();
+    }
+
+    bool restore_player(uint8_t pid, const std::string& pkey)
+    {
+        if (!rivals::valid_player(pid) || pkey.empty())
+            return false;
+        auto it = offline_by_key.find(pkey);
+        if (it == offline_by_key.end())
+            return false;
+        per_player[pid] = std::move(it->second);
+        offline_by_key.erase(it);
+        return true;
+    }
+
+    void adopt_key(const std::string& from, const std::string& to)
+    {
+        if (from.empty() || to.empty() || from == to)
+            return;
+        auto it = offline_by_key.find(from);
+        if (it == offline_by_key.end())
+            return;
+        offline_by_key[to] = std::move(it->second);
+        offline_by_key.erase(it);
+    }
+
+    bool is_offline_conquered(uint32_t npc_pol) const
+    {
+        if (npc_pol == 0)
+            return false;
+        for (const auto& [k, m] : offline_by_key) {
+            (void)k;
+            auto it = m.find(npc_pol);
+            if (it != m.end() && it->second == NpcRel::Conquered)
+                return true;
+        }
+        return false;
+    }
+
+    bool is_conquered_by_any(uint32_t npc_pol) const
+    {
+        if (npc_pol == 0)
+            return false;
+        for (int p = 0; p < rivals::kMaxPlayers; p++)
+            if (get((uint8_t)p, npc_pol) == NpcRel::Conquered)
+                return true;
+        return is_offline_conquered(npc_pol);
     }
 
     NpcRel get(uint8_t pid, uint32_t npc_pol) const
@@ -292,11 +354,16 @@ inline SubjugationEval evaluate_stage_end(const std::vector<uint32_t>& npc_pols,
     ev.win_needed = ev.total_npc / 2 + 1;
     ev.free_npc = 0;
     for (uint32_t npc : npc_pols) {
-        bool any_sub = false;
+        // H12-C1: dead ruins conquered by any player (including disconnected/offline players)
+        // can never be subjugated again, so exclude them from free_npc to avoid victory softlocks.
+        bool any_sub = rels.is_offline_conquered(npc);
         for (int p = 0; p < rivals::kMaxPlayers; p++) {
-            if (!present[p])
-                continue;
             NpcRel r = rels.get((uint8_t)p, npc);
+            if (!present[p]) {
+                if (r == NpcRel::Conquered)
+                    any_sub = true;
+                continue;
+            }
             if (r == NpcRel::Allied) {
                 ev.allied[p]++;
                 ev.subjugated[p]++;
@@ -327,9 +394,12 @@ inline SubjugationEval evaluate_stage_end(const std::vector<uint32_t>& npc_pols,
     }
     // Tie-breaker when no free NPC tribe remains: player with most subjugated wins
     if (ev.free_npc == 0) {
+        uint8_t first_present = 255;
         for (int p = 0; p < rivals::kMaxPlayers; p++) {
             if (!present[p])
                 continue;
+            if (first_present == 255)
+                first_present = (uint8_t)p;
             if (ev.subjugated[p] > best_cnt) {
                 best_cnt = ev.subjugated[p];
                 best_p = (uint8_t)p;
@@ -337,6 +407,8 @@ inline SubjugationEval evaluate_stage_end(const std::vector<uint32_t>& npc_pols,
         }
         if (best_cnt > 0)
             ev.winner = best_p;
+        else if (first_present != 255)
+            ev.winner = first_present;
     }
     return ev;
 }
@@ -1108,7 +1180,9 @@ inline bool read_pvp_hit(net::Reader& r, PvpHitMsg& out)
         return false;
     if (k < (uint8_t)PvpHitKind::Member || k > (uint8_t)PvpHitKind::RaidFood)
         return false;
-    if (!std::isfinite(out.amount))
+    if (!std::isfinite(out.amount) || out.amount <= 0.0f || out.amount > 1000.0f)
+        return false;
+    if (k == (uint8_t)PvpHitKind::RaidFood && out.amount > 25.0f)
         return false;
     out.kind = (PvpHitKind)k;
     return true;
@@ -1207,9 +1281,16 @@ inline std::vector<uint32_t> normalize_pack_pet_species(const std::vector<uint32
     return out;
 }
 
+struct SavedPackPets {
+    std::vector<uint32_t> species;
+    bool spawned = false;
+};
+
 struct PackPetPlan {
     std::vector<uint32_t> species[rivals::kMaxPlayers];
     bool spawned[rivals::kMaxPlayers] = {};
+    // H2-3: stashed per-player pack pets keyed by stable player key while disconnected
+    std::map<std::string, SavedPackPets> offline_by_key;
 
     void clear_all()
     {
@@ -1217,12 +1298,144 @@ struct PackPetPlan {
             species[p].clear();
             spawned[p] = false;
         }
+        offline_by_key.clear();
     }
 
     void reset_spawned()
     {
         for (int p = 0; p < rivals::kMaxPlayers; p++)
             spawned[p] = false;
+        for (auto& [k, sv] : offline_by_key) {
+            (void)k;
+            sv.spawned = false;
+        }
+    }
+
+    void stash_player(uint8_t pid, const std::string& pkey)
+    {
+        if (!rivals::valid_player(pid))
+            return;
+        if (!pkey.empty() && (!species[pid].empty() || spawned[pid]))
+            offline_by_key[pkey] = {species[pid], spawned[pid]};
+        species[pid].clear();
+        spawned[pid] = false;
+    }
+
+    bool restore_player(uint8_t pid, const std::string& pkey)
+    {
+        if (!rivals::valid_player(pid) || pkey.empty())
+            return false;
+        auto it = offline_by_key.find(pkey);
+        if (it == offline_by_key.end())
+            return false;
+        species[pid] = std::move(it->second.species);
+        spawned[pid] = it->second.spawned;
+        offline_by_key.erase(it);
+        return true;
+    }
+
+    void adopt_key(const std::string& from, const std::string& to)
+    {
+        if (from.empty() || to.empty() || from == to)
+            return;
+        auto it = offline_by_key.find(from);
+        if (it == offline_by_key.end())
+            return;
+        offline_by_key[to] = std::move(it->second);
+        offline_by_key.erase(it);
+    }
+};
+
+// ---------------- H5-1: Guest away baby-buy food accounting across 5-8 s incubation ----------------
+constexpr int32_t kTribeBabyFoodCost = 10;
+
+struct GuestAwayFoodState {
+    bool was_away = false;
+    int32_t base = 0;
+    int32_t offset = 0;
+    int32_t away_buy_food = 0;
+    int32_t pending_baby_food = 0;
+    std::vector<double> pending_baby_at;
+
+    void reset()
+    {
+        was_away = false;
+        base = 0;
+        offset = 0;
+        away_buy_food = 0;
+        pending_baby_food = 0;
+        pending_baby_at.clear();
+    }
+
+    void prune_pending(double now, double max_age = 15.0)
+    {
+        pending_baby_at.erase(
+            std::remove_if(pending_baby_at.begin(), pending_baby_at.end(),
+                           [&](double t) { return now - t > max_age; }),
+            pending_baby_at.end());
+        pending_baby_food = (int32_t)pending_baby_at.size() * kTribeBabyFoodCost;
+    }
+
+    void on_baby_click(double now)
+    {
+        prune_pending(now);
+        if (pending_baby_at.size() < 16)
+            pending_baby_at.push_back(now);
+        pending_baby_food = (int32_t)pending_baby_at.size() * kTribeBabyFoodCost;
+    }
+
+    bool consume_baby_born(double now)
+    {
+        prune_pending(now);
+        if (!pending_baby_at.empty()) {
+            pending_baby_at.erase(pending_baby_at.begin());
+            pending_baby_food = (int32_t)pending_baby_at.size() * kTribeBabyFoodCost;
+            return true;
+        }
+        pending_baby_food = 0;
+        return false;
+    }
+
+    void on_enter_away(int32_t local_food, double now)
+    {
+        prune_pending(now);
+        was_away = true;
+        base = local_food + pending_baby_food;
+        offset = 0;
+        away_buy_food = 0;
+    }
+
+    int32_t on_away_baby_born(int32_t local_food, double now)
+    {
+        prune_pending(now);
+        int32_t eff_before = local_food + std::max<int32_t>(kTribeBabyFoodCost, pending_baby_food);
+        consume_baby_born(now);
+        if (!was_away) {
+            was_away = true;
+            base = eff_before;
+            offset = 0;
+            away_buy_food = 0;
+        }
+        int32_t pre_delta = eff_before - base - offset + away_buy_food;
+        int32_t flush = 0;
+        if (pre_delta > 0) {
+            flush = std::min<int32_t>(500, pre_delta);
+            offset += flush;
+        }
+        away_buy_food += kTribeBabyFoodCost;
+        return flush;
+    }
+
+    int32_t on_leave_away(int32_t local_food, double now, bool* had_away_buy_out = nullptr)
+    {
+        prune_pending(now);
+        was_away = false;
+        int32_t net_delta = (local_food + pending_baby_food) - base - offset + away_buy_food;
+        if (had_away_buy_out)
+            *had_away_buy_out = (away_buy_food != 0);
+        offset = 0;
+        away_buy_food = 0;
+        return std::max<int32_t>(-500, std::min<int32_t>(500, net_delta));
     }
 };
 

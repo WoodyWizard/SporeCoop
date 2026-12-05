@@ -263,6 +263,9 @@ std::map<uint8_t, std::set<uint32_t>> g_own_sent; // host: guest -> crt instance
 static std::map<uint32_t, uint32_t> g_remap, g_unmap;   // guest: host instance -> ours, and back
 static unsigned g_own_out, g_own_in;
 static std::unordered_map<uint64_t, uint32_t> g_line_orig_to_shared; // (group<<32)|orig -> shared (BUG-1622)
+static std::map<uint32_t, void*> g_line_pkgs;                         // shared instance -> our line package
+constexpr size_t kPartDescCacheMax = 1024;
+static std::map<std::pair<uint32_t, uint32_t>, std::vector<uint8_t>> g_part_desc_cache; // (group, id) -> prop bytes
 
 // Patch big-endian self-instance ID at +0x14..+0x17 of pollen_metadata (0x030BDEE3) when remapping an instance.
 static void patch_meta_instance(dbpf::Record& r, uint32_t from_inst, uint32_t to_inst)
@@ -915,16 +918,17 @@ static void add_part_descs(const Key& key, std::vector<dbpf::Record>& recs)
         if (r.key.type == kBem)
             for (auto& ref : model_part_refs(r.data, group))
                 ids.insert(ref.id);
-    static std::map<std::pair<uint32_t, uint32_t>, std::vector<uint8_t>> cache; // (group, id) -> prop bytes
     size_t total = 0;
     for (uint32_t id : ids) {
         auto k = std::make_pair(group, id);
-        auto it = cache.find(k);
-        if (it == cache.end()) {
+        auto it = g_part_desc_cache.find(k);
+        if (it == g_part_desc_cache.end()) {
             std::vector<uint8_t> d;
             if (!part_prop_bytes(id, group, d) || d.size() > 16384)
                 d.clear();
-            it = cache.emplace(k, std::move(d)).first;
+            while (g_part_desc_cache.size() >= kPartDescCacheMax)
+                g_part_desc_cache.erase(g_part_desc_cache.begin());
+            it = g_part_desc_cache.emplace(k, std::move(d)).first;
         }
         if (it->second.empty() || total + it->second.size() > kMaxDescBytes)
             continue;
@@ -2001,6 +2005,9 @@ static bool package_held(void* db)
             return true;
     for (auto& [k, w] : g_world_pkgs)
         if (w.db == db)
+            return true;
+    for (auto& [sh, d] : g_line_pkgs)
+        if (d == db)
             return true;
     return false;
 }
@@ -4134,6 +4141,11 @@ void on_session_end()
         if (db)
             drop_package(db);
     g_species_db.clear();
+    for (auto& [sh, db] : g_line_pkgs)
+        if (db)
+            drop_package(db);
+    g_line_pkgs.clear();
+    g_part_desc_cache.clear();
     g_model_use.clear();
     g_model_logged.clear();
     g_line_orig_to_shared.clear();
@@ -4392,7 +4404,6 @@ std::string trace_line(Kind k)
 // under one shared instance from its content (0x7B......, species_line_core.h), the owner's game too: every game then
 // names it by the same key, and no game's own creation of the same id answers for it (ids are per profile).
 static unsigned g_line_packed, g_line_registered, g_line_refused;
-static std::map<uint32_t, void*> g_line_pkgs; // shared instance -> our package
 
 uint32_t local_preview_instance(uint32_t inst, uint32_t group)
 {

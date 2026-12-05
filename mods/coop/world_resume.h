@@ -3,6 +3,7 @@
 #pragma once
 
 #include <array>
+#include <cstdlib>
 #include <cstdint>
 #include <string>
 
@@ -96,6 +97,7 @@ enum class RejectReason : uint8_t {
     SlotModified,
     SaveOccurred,
     SaveInFlight,
+    TierDiverged,
 };
 
 inline const char* reason_name(RejectReason r)
@@ -112,8 +114,14 @@ inline const char* reason_name(RejectReason r)
     case RejectReason::SlotModified: return "slot_modified";
     case RejectReason::SaveOccurred: return "save_occurred";
     case RejectReason::SaveInFlight: return "save_in_flight";
+    case RejectReason::TierDiverged: return "tier_diverged";
     }
     return "unknown";
+}
+
+inline int cell_tier_of_food(int32_t food)
+{
+    return food >= 1000 ? 10 : (food < 0 ? 1 : 1 + (int)(food / 100));
 }
 
 struct HostQuery {
@@ -125,6 +133,8 @@ struct HostQuery {
     uint64_t slot_mtime = 0;
     uint64_t save_gen = 0;
     bool save_in_flight = false;
+    bool check_food_tier = false;
+    int32_t cur_food_total = 0;
 };
 
 struct ValidateResult {
@@ -194,6 +204,12 @@ public:
             return {false, RejectReason::SaveOccurred, e};
         if (e->slot_mtime == 0 || q.slot_mtime != e->slot_mtime)
             return {false, RejectReason::SlotModified, e};
+        if (q.check_food_tier && e->food_total >= 0 && q.cur_food_total >= 0) {
+            int t_old = cell_tier_of_food(e->food_total);
+            int t_now = cell_tier_of_food(q.cur_food_total);
+            if (std::abs(t_now - t_old) >= 2)
+                return {false, RejectReason::TierDiverged, e};
+        }
         return {true, RejectReason::None, e};
     }
 

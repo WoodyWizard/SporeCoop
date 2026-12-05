@@ -176,6 +176,10 @@ static std::vector<uint8_t> g_space_cap_bundle;
 static uint32_t g_space_cap_hash;
 static bool g_space_cap_changed;
 static std::map<uint8_t, uint32_t> g_space_cap_sent; // host: guest -> Space captain content hash sent
+static Key g_deferred_list_cap;                      // guest: stripped host captain .prop waiting for 0x7D remap
+static std::vector<uint8_t> g_deferred_list_clean;
+static uint32_t g_deferred_list_hash = 0;
+static uint32_t g_deferred_list_count = 0;
 static unsigned g_list_out, g_list_in, g_list_own, g_list_refused, g_list_none, g_save_refused;
 PLAYER_STATE("creations.captain_lists",
              [](uint8_t id) {
@@ -221,6 +225,10 @@ static void lists_tick(double now)
         g_space_cap_hash = 0;
         g_space_cap_changed = false;
         g_space_cap_sent.clear();
+        g_deferred_list_cap = {};
+        g_deferred_list_clean.clear();
+        g_deferred_list_hash = 0;
+        g_deferred_list_count = 0;
         return;
     }
     if (!is_host())
@@ -285,6 +293,43 @@ static void lists_tick(double now)
     }
 }
 
+static bool is_remapped_host_key(const Key& k) { return (k.instance & 0xFF000000u) == 0x7D000000u; }
+
+static bool register_host_list_at(const Key& pk, const std::vector<uint8_t>& clean, uint32_t h, uint32_t prop_count,
+                                  bool own_creation)
+{
+    auto at = std::make_pair(pk.instance, pk.group);
+    auto it = g_lists.find(at);
+    bool reg = it != g_lists.end();
+    auto act = captain::host_prop(true, h, reg, reg ? it->second.hash : 0, !reg && key_known(pk),
+                                  !reg && own_creation);
+    if (act == captain::HostProp::kSame)
+        return true;
+    if (act == captain::HostProp::kSkipOwn) {
+        g_list_own++;
+        H->log(M, SK_INFO, "creations: the host captain %08X's list is not taken: this game has its own list or creation "
+               "of that key (BUG-1279)", pk.instance);
+        return false;
+    }
+    if (act != captain::HostProp::kRegister) {
+        g_list_refused++;
+        return false;
+    }
+    std::wstring path = g_dir + L"\\hostcap_" + std::to_wstring(pk.instance) + L"_" + std::to_wstring(h) + L".package";
+    void* db = package_for(path, {{pk, clean}}, kPrioHostList);
+    if (!db)
+        return false;
+    void* old = reg ? it->second.db : nullptr;
+    g_lists[at] = HostList{h, db, pk};
+    if (old && old != db)
+        drop_package(old);
+    prop_evict(pk);
+    g_list_in++;
+    H->log(M, SK_INFO, "creations: the host captain %08X's property list is registered here (%u properties, BUG-1279)",
+           pk.instance, prop_count);
+    return true;
+}
+
 static void take_list(const std::vector<uint8_t>& data)
 {
     Bundle b;
@@ -304,37 +349,47 @@ static void take_list(const std::vector<uint8_t>& data)
                (unsigned)r.data.size());
         return;
     }
-    uint32_t h = fnv(clean.data(), clean.size());
-    h = h ? h : 1;
-    auto at = std::make_pair(pk.instance, pk.group);
-    auto it = g_lists.find(at);
-    bool reg = it != g_lists.end();
-    auto act = captain::host_prop(s.items, h, reg, reg ? it->second.hash : 0, !reg && key_known(pk),
-                                  !reg && whose(b.key) == 3);
-    if (act == captain::HostProp::kSame)
-        return;
-    if (act == captain::HostProp::kSkipOwn) {
-        g_list_own++;
-        H->log(M, SK_INFO, "creations: the host captain %08X's list is not taken: this game has its own list or creation "
-               "of that key (BUG-1279)", pk.instance);
-        return;
-    }
-    if (act != captain::HostProp::kRegister) {
+    if (!s.items) {
         g_list_refused++;
         return;
     }
-    std::wstring path = g_dir + L"\\hostcap_" + std::to_wstring(pk.instance) + L"_" + std::to_wstring(h) + L".package";
-    void* db = package_for(path, {{pk, std::move(clean)}}, kPrioHostList);
-    if (!db)
+    uint32_t h = fnv(clean.data(), clean.size());
+    h = h ? h : 1;
+    Key local = local_species(b.key);
+    bool remapped = !(local == b.key) && is_remapped_host_key(local);
+    bool own_coll = whose(b.key) == 3;
+    if (own_coll) {
+        if (remapped) {
+            // Host captain collided with guest's EditorSaves.package and is remapped under 0x7D......:
+            // register the stripped .prop under the remapped key so GA gets full captain gear/items.
+            Key rpk{local.instance, captain::kPropType, captain::prop_group(local.group)};
+            register_host_list_at(rpk, clean, h, s.count, false);
+            if (g_deferred_list_cap == b.key) {
+                g_deferred_list_cap = {};
+                g_deferred_list_clean.clear();
+                g_deferred_list_hash = 0;
+                g_deferred_list_count = 0;
+            }
+            return;
+        }
+        // Remap package may arrive shortly after kKindHostProps: stash stripped .prop for apply_host_space_captain().
+        g_deferred_list_cap = b.key;
+        g_deferred_list_clean = clean;
+        g_deferred_list_hash = h;
+        g_deferred_list_count = s.count;
+        register_host_list_at(pk, clean, h, s.count, true);
         return;
-    void* old = reg ? it->second.db : nullptr;
-    g_lists[at] = HostList{h, db, pk};
-    if (old && old != db)
-        drop_package(old);
-    prop_evict(pk);
-    g_list_in++;
-    H->log(M, SK_INFO, "creations: the host captain %08X's property list is registered here (%u properties, BUG-1279)",
-           pk.instance, s.count);
+    }
+    register_host_list_at(pk, clean, h, s.count, false);
+    if (remapped) {
+        Key rpk{local.instance, captain::kPropType, captain::prop_group(local.group)};
+        register_host_list_at(rpk, clean, h, s.count, false);
+    } else {
+        g_deferred_list_cap = b.key;
+        g_deferred_list_clean = std::move(clean);
+        g_deferred_list_hash = h;
+        g_deferred_list_count = s.count;
+    }
 }
 
 // SporeCoop::CaptainProps_Save 0x5BF220 (verified 2026-11-23: cdecl bool(const ResourceKey* creation, PropertyList*,
@@ -439,7 +494,17 @@ static void note_host_space_captain(const Key& cap)
         g_host_cap_want = cap;
 }
 
-static bool is_remapped_host_key(const Key& k) { return (k.instance & 0xFF000000u) == 0x7D000000u; }
+// Unmap a 0x7D...... remapped host captain key back to the original world captain key so
+// own_captain never captures or persists a transient 0x7D...... remap key.
+Key host_captain_orig(const Key& k)
+{
+    if (!is_remapped_host_key(k))
+        return k;
+    if (k == g_host_cap_applied && g_host_cap_orig.instance && !is_remapped_host_key(g_host_cap_orig))
+        return g_host_cap_orig;
+    Key h = host_species(k);
+    return h.instance && !is_remapped_host_key(h) ? h : Key{};
+}
 
 static void apply_host_space_captain()
 {
@@ -488,6 +553,15 @@ static void apply_host_space_captain()
     }
     if (!key_known(local))
         return; // wait until host_species_out registers the resolved captain key
+    if (is_remapped_host_key(local) && g_captain_props_fix && g_deferred_list_cap == g_host_cap_want &&
+        !g_deferred_list_clean.empty() && find_paths()) {
+        Key rpk{local.instance, captain::kPropType, captain::prop_group(local.group)};
+        register_host_list_at(rpk, g_deferred_list_clean, g_deferred_list_hash, g_deferred_list_count, false);
+        g_deferred_list_cap = {};
+        g_deferred_list_clean.clear();
+        g_deferred_list_hash = 0;
+        g_deferred_list_count = 0;
+    }
     if (!g_host_cap_orig.instance)
         g_host_cap_orig = cur;
     k[0] = local.instance;
@@ -505,7 +579,7 @@ static void host_cap_save_start()
 {
     if (is_host() || !is_remapped_host_key(g_host_cap_applied) || !g_host_cap_orig.instance)
         return;
-    void* e = game::mode_id() == modes::kSpace && a_Empire ? skg::cdecl_call<void*>(a_Empire) : nullptr;
+    void* e = a_Empire ? skg::cdecl_call<void*>(a_Empire) : nullptr;
     if (!e || !skg::readable((uint8_t*)e + 0xC4, 12))
         return;
     auto* k = (uint32_t*)((uint8_t*)e + 0xC4);
@@ -522,7 +596,7 @@ static void host_cap_save_end()
 {
     if (!g_host_cap_saving)
         return;
-    void* e = game::mode_id() == modes::kSpace && a_Empire ? skg::cdecl_call<void*>(a_Empire) : nullptr;
+    void* e = a_Empire ? skg::cdecl_call<void*>(a_Empire) : nullptr;
     if (e && skg::readable((uint8_t*)e + 0xC4, 12)) {
         auto* k = (uint32_t*)((uint8_t*)e + 0xC4);
         Key cur{k[0], k[1], k[2]};
@@ -533,6 +607,19 @@ static void host_cap_save_end()
         }
     }
     g_host_cap_saving = false;
+}
+
+static bool host_cap_save_key_filter(uint32_t key[3])
+{
+    if (!key || !is_remapped_host_key({key[0], key[1], key[2]}))
+        return false;
+    Key orig = host_captain_orig({key[0], key[1], key[2]});
+    if (!orig.instance || is_remapped_host_key(orig))
+        return false;
+    key[0] = orig.instance;
+    key[1] = orig.type;
+    key[2] = orig.group;
+    return true;
 }
 
 static void forget_copy(uint8_t owner)
@@ -769,7 +856,7 @@ void captain_end()
     g_space_cap_hash = 0;
     g_space_cap_changed = false;
     g_space_cap_sent.clear();
-    if (is_remapped_host_key(g_host_cap_applied) && g_host_cap_orig.instance && game::mode_id() == modes::kSpace) {
+    if (is_remapped_host_key(g_host_cap_applied) && g_host_cap_orig.instance) {
         void* e = a_Empire ? skg::cdecl_call<void*>(a_Empire) : nullptr;
         if (e && skg::readable((uint8_t*)e + 0xC4, 12)) {
             auto* k = (uint32_t*)((uint8_t*)e + 0xC4);
@@ -785,6 +872,10 @@ void captain_end()
     g_host_cap_want = {};
     g_host_cap_orig = {};
     g_host_cap_applied = {};
+    g_deferred_list_cap = {};
+    g_deferred_list_clean.clear();
+    g_deferred_list_hash = 0;
+    g_deferred_list_count = 0;
     g_host_cap_epoch = 0;
     g_host_cap_saving = false;
     for (auto& [owner, cp] : g_copies)
@@ -804,6 +895,7 @@ void captain_init()
     a_Empire = H->sym("Simulator::GetPlayerEmpire");
     a_PropsSave = H->sym("SporeCoop::CaptainProps_Save");
     savestrip::add_save_hooks(host_cap_save_start, host_cap_save_end);
+    savestrip::add_key_filter(host_cap_save_key_filter);
     if (a_PropsSave && !g_props_save_orig &&
         H->hook_create(M, (void*)a_PropsSave, (void*)&h_props_save, (void**)&g_props_save_orig) != 0)
         g_props_save_orig = nullptr;

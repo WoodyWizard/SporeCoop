@@ -12,6 +12,7 @@
 #include "designs.h"
 #include "civ_editors.h"
 #include "i18n.h"
+#include "history.h"
 #include "rivals.h"
 #include "cell_rivals_logic.h"
 
@@ -1015,6 +1016,22 @@ bool SK_CDECL h_Submit(void* req)
                 LOG("evolution: Rivals stage (%s): guest in-stage editor %08X opens locally without ready/vote (BUG-1579)",
                     modes::mode_name(mode), editor);
             }
+        } else if (rivals_stage && req_stage_end && g_sess.role() == net::Role::Host &&
+                   (rivals::is_catchup_active() || rivals::draft_state().active)) {
+            g_evo_flag_refused = true;
+            clear_stage_end_flag(mode, "Rivals catch-up/draft held stage end");
+            if (rivals::draft_state().active) {
+                LOG("evolution: Rivals stage (%s): host stage-end editor %08X held until winner draft finishes",
+                    modes::mode_name(mode), editor);
+                feed(i18n::tr("Rivals: wait until the winner draft finishes before advancing to the next stage",
+                              "Соперники: дождитесь окончания драфта победителя перед переходом на следующий этап"));
+            } else {
+                LOG("evolution: Rivals stage (%s): host stage-end editor %08X held until catch-up timer ends",
+                    modes::mode_name(mode), editor);
+                feed(i18n::tr("Rivals: wait until the catch-up timer ends before advancing to the next stage",
+                              "Соперники: дождитесь окончания таймера догоняния перед переходом на следующий этап"));
+            }
+            return false;
         } else if (one_host && g_sess.role() == net::Role::Host) {
             LOG("evolution: creature.mode host: the host's editor opens at once, every player gets the result");
             notice(g_name + " evolves the creature of everybody", -1);
@@ -1066,6 +1083,23 @@ bool SK_CDECL h_Submit(void* req)
             if (g_vote.active) {
                 LOG("evolution: this guest's stage-end request is its I'm ready (BUG-1085)");
                 set_ready(true);
+            } else if (rivals_stage) {
+                if (rivals::draft_state().active) {
+                    LOG("evolution: Rivals stage (%s): guest stage-end request waits for winner draft",
+                        modes::mode_name(mode));
+                    feed(i18n::tr("Rivals: wait until the winner draft finishes before advancing to the next stage",
+                                  "Соперники: дождитесь окончания драфта победителя перед переходом на следующий этап"));
+                } else if (rivals::is_catchup_active()) {
+                    LOG("evolution: Rivals stage (%s): guest stage-end request waits for catch-up timer",
+                        modes::mode_name(mode));
+                    feed(i18n::tr("Rivals: wait until the catch-up timer ends before advancing to the next stage",
+                                  "Соперники: дождитесь окончания таймера догоняния перед переходом на следующий этап"));
+                } else {
+                    LOG("evolution: Rivals stage (%s): guest stage-end request waits for host stage transition",
+                        modes::mode_name(mode));
+                    feed(i18n::tr("Rivals: wait for the host to start the next stage transition",
+                                  "Соперники: дождитесь, пока хост начнёт переход на следующий этап"));
+                }
             } else if (own_progress::active()) { // BUG-1469: told who still fills a bar
                 LOG("evolution: this guest's stage-end request waits for every player's bar and the host's vote (BUG-1469)");
                 own_progress::tell_wait(false);
@@ -1351,6 +1385,8 @@ void SK_CDECL h_CellToCreature()
         if (!g_switch_go && g_sess.connected() && g_sess.role() == net::Role::Client)
             LOG("the game's own switch to the Creature stage goes through on this guest (its own world, BUG-0315 / BUG-1436)");
         g_switch_go = false;
+        if (g_sess.role() == net::Role::Host && g_sess.connected())
+            history::host_sync_now();
         o_CellToCreature();
     }
 }
@@ -1370,6 +1406,8 @@ void SK_CDECL h_CellStageEnd()
     }
     if (!g_switch_world_fix || g_end_go || g_switch_go || !switch_hold(true, __builtin_return_address(0))) {
         g_end_go = false;
+        if (g_sess.role() == net::Role::Host && g_sess.connected())
+            history::host_sync_now();
         o_CellStageEnd();
     }
 }
@@ -1415,8 +1453,11 @@ void finish_vote(const char* why)
     if (!g_vote.active)
         return;
     void* req = g_vote.request;
+    bool was_stage_end = g_vote_stage_end || vote_next_stage() != (uint8_t)rivals::Stage::None;
     g_vote.active = false;
     g_vote_stage_end = false;
+    if (was_stage_end && g_sess.role() == net::Role::Host)
+        history::host_sync_now();
     g_held_mate = 0; // BUG-1245: the editor follows (its return rebuilds the pool)
     {
         int ready = 0, n = 0;

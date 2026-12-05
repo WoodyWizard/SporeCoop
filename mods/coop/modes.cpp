@@ -1341,6 +1341,10 @@ static void __cdecl h_SimUpdate(float dt)
         g_cell_held_steps++;
         return;
     }
+    // Cache the Cell pool VirtualQuery check and skg::readable regions for the entire simulation step
+    // (cuts 2,500-7,500+ raw VirtualQuery syscalls/frame in h_ContactSolve/h_PairSafe/h_PickTargets to ~1).
+    CellScope cell_scope;
+    skg::ReadRegionScope readable_scope;
     o_SimUpdate(dt);
     if (cell_leaving())
         return;

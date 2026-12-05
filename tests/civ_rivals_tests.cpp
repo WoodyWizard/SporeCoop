@@ -764,6 +764,73 @@ static void test_wp3_rts_and_exp_fixes()
     assert(starting_rival_wealth(-50.0f, 3000.0f, true) == 0.0f);
 }
 
+static void test_wp_d3_offline_capital_and_victory_softlock()
+{
+    // H12-C2: RTS-06 offline reservation protects ONLY disconnected player's capital,
+    // leaving their non-capital cities contestable.
+    NationMemory mem;
+    mem.remember("bob", 0x21CDu, {200.f, 0.f, 0.f}, kCitySpecMilitary);
+    assert(mem.is_reserved_offline_capital(0x21CDu, {205.f, 0.f, 0.f}, true));
+    assert(mem.is_reserved_offline_capital(0x21CDu, {210.f, 0.f, 0.f}, false));
+    // Non-capital city owned by the same disconnected pol (far from cap_pos) is NOT reserved -> contestable!
+    assert(!mem.is_reserved_offline_capital(0x21CDu, {600.f, 0.f, 0.f}, false));
+    assert(!mem.is_reserved_offline_capital(0x21CDu, {600.f, 0.f, 0.f}, true));
+    // Unrelated pol is never reserved
+    assert(!mem.is_reserved_offline_capital(0x21CEu, {205.f, 0.f, 0.f}, true));
+    // Fallback when cap_pos was zeroed: only first city is protected
+    NationMemory mem_nopos;
+    mem_nopos.remember("carol", 0x21CFu, {0.f, 0.f, 0.f}, kCitySpecEconomic);
+    assert(mem_nopos.is_reserved_offline_capital(0x21CFu, {400.f, 0.f, 0.f}, true));
+    assert(!mem_nopos.is_reserved_offline_capital(0x21CFu, {400.f, 0.f, 0.f}, false));
+
+    // H12-C2: zero-contestable tie-breaker fires when allow_zero_contestable=true and free_npc_cities==0
+    {
+        CityCounts cc{};
+        cc.present[0] = cc.present[1] = true;
+        cc.total_cities[0] = 1;
+        cc.total_cities[1] = 1;
+        cc.wealth[0] = 3000.0f;
+        cc.wealth[1] = 5500.0f;
+        cc.free_npc_cities = 0;
+        cc.total_contestable = 0;
+        cc.allow_zero_contestable = true;
+        auto ev = evaluate_stage_win(cc);
+        assert(ev.has_winner && ev.winner == 1 && ev.all_npc_taken && ev.qualified[1]);
+
+        // Held back on fresh planet before expansion finishes (allow_zero_contestable=false)
+        cc.allow_zero_contestable = false;
+        auto ev_hold = evaluate_stage_win(cc);
+        assert(!ev_hold.has_winner);
+    }
+
+    // H12-C2: 2p->1p after opponent disconnects: once opponent's non-capital cities are captured (free_npc==0),
+    // the sole remaining player wins cleanly instead of permanently softlocking.
+    {
+        CityCounts cc{};
+        cc.present[0] = true;
+        cc.total_cities[0] = 5;
+        cc.non_cap_cities[0] = 4;
+        cc.wealth[0] = 8000.0f;
+        cc.free_npc_cities = 0;
+        cc.total_contestable = 4;
+        auto ev = evaluate_stage_win(cc);
+        assert(ev.has_winner && ev.winner == 0 && ev.qualified[0]);
+    }
+    // 2p->1p with zero contestable cities left (only remaining player's capital + disconnected player's capital)
+    {
+        CityCounts cc{};
+        cc.present[0] = true;
+        cc.total_cities[0] = 1;
+        cc.non_cap_cities[0] = 0;
+        cc.wealth[0] = 4000.0f;
+        cc.free_npc_cities = 0;
+        cc.total_contestable = 0;
+        cc.allow_zero_contestable = true;
+        auto ev = evaluate_stage_win(cc);
+        assert(ev.has_winner && ev.winner == 0 && ev.all_npc_taken && ev.qualified[0]);
+    }
+}
+
 int main()
 {
     test_base_distance_selection();
@@ -783,6 +850,7 @@ int main()
     test_guest_starting_specialty_pick();
     test_diplo_spend_and_city_catchup_stall();
     test_wp3_rts_and_exp_fixes();
+    test_wp_d3_offline_capital_and_victory_softlock();
     printf("civ_rivals_tests: all passed\n");
     return 0;
 }

@@ -17,6 +17,7 @@
 
 #include "call_guard.h"
 #include "civ_internal.h"
+#include "civ_wallet.h"
 #include "fixes.h"
 #include "game.h"
 #include "history.h"
@@ -253,6 +254,16 @@ static bool g_designs_dirty = true;
 static double g_last_design_sync = -100.0;
 // C4: deduplicate "<player> captured a city" feed toasts per (city, owner) for 15 s
 static std::map<std::pair<void*, uint8_t>, double> g_capture_toast_at;
+// H15-1/2: cached own city ptrs for h_CityIsPlayer (avoids raw VirtualQuery per call) and 4 Hz guest sweep throttle
+static std::unordered_set<void*> g_my_city_ptrs;
+static double g_last_persp_sweep = -100.0;
+static void* g_last_persp_civ = nullptr;
+static uint32_t g_last_persp_pol = 0;
+static size_t g_last_persp_my_cities = 0;
+// H12-C2: track 2p->1p fallback and contestable city history so victory never deadlocks
+static bool g_had_rivals_peer = false;
+static bool g_ever_had_contestable = false;
+static double g_civ_rivals_eval_start = -100.0;
 
 // ---- Diagnostics counters ----
 static struct {
@@ -465,9 +476,19 @@ bool is_reserved_city(void* city)
     if (!pol || pol == 0xFFFFFFFFu)
         return false;
     int pid = player_of_pol(pol);
-    if (pid >= 1 && pid < kMaxPlayers)
-        return true;
-    return is_host() && g_saved_nations.is_reserved_pol(pol);
+    if (pid >= 0 && pid < kMaxPlayers)
+        return false;
+    if (!is_host() || !g_saved_nations.is_reserved_pol(pol))
+        return false;
+    // H12-C2: limit RTS-06 offline protection strictly to the disconnected player's capital so
+    // non-capital cities remain contestable and never permanently softlock victory.
+    bool is_first = false;
+    if (void* c = civ_by_pol(pol)) {
+        auto cs = civ::vec_of((uint8_t*)c + civ::kCivCities);
+        if (!cs.empty() && cs[0] == city)
+            is_first = true;
+    }
+    return g_saved_nations.is_reserved_offline_capital(pol, to_vec3(civ::city_pos(city)), is_first);
 }
 
 bool capital_softlock_fix_enabled() { return g_fix_civ_capital_softlock; }
@@ -1103,6 +1124,11 @@ int foreign_city_count(void* civ)
 static void restore_perspective()
 {
     restore_guest_sw_tools();
+    g_my_city_ptrs.clear();
+    g_last_persp_sweep = -100.0;
+    g_last_persp_civ = nullptr;
+    g_last_persp_pol = 0;
+    g_last_persp_my_cities = 0;
     if (!g_swap_applied)
         return;
     g_swap_applied = false;
@@ -1165,7 +1191,7 @@ static void restore_perspective()
     }
 }
 
-static void apply_guest_perspective()
+static void apply_guest_perspective(bool force_sweep = false)
 {
     if (!active() || !is_guest() || g_in_save)
         return;
@@ -1178,25 +1204,28 @@ static void apply_guest_perspective()
     if (!g_orig_host_pol)
         g_orig_host_pol = orig_player_pol();
 
-    // Update mIsPlayerOwned flags so GetMoney / SpendMoney / UI read guest's own nation
-    for (void* c : all_civs()) {
-        if (c && skg::readable(c, kCivIsPlayer + 1))
-            F<uint8_t>(c, kCivIsPlayer) = (c == my_civ) ? 1 : 0;
-    }
+    double now = now_s();
+    auto my_cities = civ::vec_of((uint8_t*)my_civ + civ::kCivCities);
+
+    // H15-1: keep fast cached own-city pointer set fresh every frame inside on_frame's ReadRegionScope
+    // so h_CityIsPlayer avoids per-call VirtualQuery.
+    g_my_city_ptrs.clear();
+    for (void* mc : my_cities)
+        if (mc)
+            g_my_city_ptrs.insert(mc);
+
     // BUG-1581: borrow +0x470 superweapon tools & +0x490 timers onto guest's NPC-origin civ so superweapon
     // targeting/HUD/firing never dereferences a null vector at 0x00BF18CA.
     ensure_guest_sw_tools(my_civ);
-    // Keep Guest's own species (+0x268) and owned building/vehicle designs synced on my_civ for UI/planner/diplomacy.
-    guest_sync_own_species_and_designs(my_civ, my_pol, now_s());
 
-    // Sync authoritative wealth for guest's nation (zero NPC budgets so GetMoney == mWealth).
+    // Sync authoritative wealth per-frame for guest's nation (zero NPC budgets so GetMoney == mWealth).
     // BUG-1581 / BUG-1625: NEVER overwrite mWealth while the city planner is open, while a planner
     // close-frame diff is still pending (civ::planner_snap_pending()), or while a planner spend is
     // in flight; otherwise mWealth snaps back before planner_out_tick reads net_spend (losing refunds).
     bool hold_wealth = civ::planner_city() != nullptr || civ::planner_snap_pending() ||
-                       g_pending_diplo_spend.amount > 0.0f || now_s() < g_diplo_spend_hold_until;
+                       g_pending_diplo_spend.amount > 0.0f || now < g_diplo_spend_hold_until;
     if (!hold_wealth) {
-        for (void* mc : civ::vec_of((uint8_t*)my_civ + civ::kCivCities))
+        for (void* mc : my_cities)
             if (civ::planner_send_holds(mc)) {
                 hold_wealth = true;
                 break;
@@ -1208,57 +1237,79 @@ static void apply_guest_perspective()
         F<float>(my_civ, kCivDomesticBudget) = 0.0f;
         F<float>(my_civ, kCivExpansionBudget) = 0.0f;
     }
-    // Update city mbIsPlayerCity flags & ensure vehicle designs exist for every owned city specialty (BUG-1581)
-    for (void* city : civ::all_cities()) {
-        if (!city)
-            continue;
-        bool own = civ::pol_of(city) == my_pol;
-        if (a_CitySetPlayerOwned)
-            thiscall<void>(a_CitySetPlayerOwned, city, own);
-        else if (skg::readable(city, kCityIsPlayer + 1))
-            F<uint8_t>(city, kCityIsPlayer) = own ? 1 : 0;
-        if (own && skg::readable(city, civ::kCitySpecialty + 4))
-            ensure_civ_vehicle_designs(my_civ, my_id(), F<int>(city, civ::kCitySpecialty));
-    }
-    // BUG-1563: replicate converted capital specialties from SK_ASSIGN onto the guest's local cities
-    if (g_fix_civ_spec_convert) {
-        for (int i = 0; i < kMaxPlayers; i++) {
-            if (!g_nations[i].assigned || !valid_native_specialty(g_nations[i].cap_specialty))
+
+    // H15-2: throttle expensive all_civs() / all_cities() / ensure_civ_vehicle_designs structural sweep
+    // to 4 Hz (0.25 s) unless perspective, civ pointer, or owned city count just changed.
+    bool do_sweep = force_sweep || !g_swap_applied || my_civ != g_last_persp_civ || my_pol != g_last_persp_pol ||
+                    my_cities.size() != g_last_persp_my_cities || (now - g_last_persp_sweep >= 0.25);
+    if (do_sweep) {
+        g_last_persp_sweep = now;
+        g_last_persp_civ = my_civ;
+        g_last_persp_pol = my_pol;
+        g_last_persp_my_cities = my_cities.size();
+
+        // Update mIsPlayerOwned flags so GetMoney / SpendMoney / UI read guest's own nation
+        for (void* c : all_civs()) {
+            if (c && skg::readable(c, kCivIsPlayer + 1))
+                F<uint8_t>(c, kCivIsPlayer) = (c == my_civ) ? 1 : 0;
+        }
+        // Keep Guest's own species (+0x268) and owned building/vehicle designs synced on my_civ for UI/planner/diplomacy.
+        guest_sync_own_species_and_designs(my_civ, my_pol, now);
+
+        // Update city mbIsPlayerCity flags & ensure vehicle designs exist for every owned city specialty (BUG-1581)
+        for (void* city : civ::all_cities()) {
+            if (!city)
                 continue;
-            void* nc = civ_by_pol(g_nations[i].pol_id);
-            void* cap_city = nullptr;
-            if (nc) {
-                auto ncs = civ::vec_of((uint8_t*)nc + civ::kCivCities);
-                if (!ncs.empty())
-                    cap_city = ncs[0];
-            }
-            if (!cap_city) {
-                net::Vec3 cp{g_nations[i].cap_pos.x, g_nations[i].cap_pos.y, g_nations[i].cap_pos.z};
-                cap_city = civ::local_city_near(cp);
-            }
-            if (!cap_city || !skg::readable(cap_city, civ::kCitySpecialty + 4))
-                continue;
-            int want = g_nations[i].cap_specialty;
-            int cur_spec = F<int>(cap_city, civ::kCitySpecialty);
-            int cur_cap = skg::readable(cap_city, 0x29C + 4) ? F<int>(cap_city, 0x29C) : want;
-            if (cur_spec != want || cur_cap != want) {
-                apply_city_specialty(cap_city, nc, want);
-                if (i == my_id())
-                    ensure_civ_vehicle_designs(my_civ, my_id(), want);
-                if (cur_spec != want) {
-                    g_st.spec_converted++;
-                    if (H && M)
-                        H->log(M, SK_INFO,
-                               "civ_rivals: synced converted capital specialty %d -> %d (%s) for player %d on guest (BUG-1563)",
-                               cur_spec, want, civ_specialty_name(want), i);
+            bool own = civ::pol_of(city) == my_pol;
+            if (own)
+                g_my_city_ptrs.insert(city);
+            if (a_CitySetPlayerOwned)
+                thiscall<void>(a_CitySetPlayerOwned, city, own);
+            else if (skg::readable(city, kCityIsPlayer + 1))
+                F<uint8_t>(city, kCityIsPlayer) = own ? 1 : 0;
+            if (own && skg::readable(city, civ::kCitySpecialty + 4))
+                ensure_civ_vehicle_designs(my_civ, my_id(), F<int>(city, civ::kCitySpecialty));
+        }
+        // BUG-1563: replicate converted capital specialties from SK_ASSIGN onto the guest's local cities
+        if (g_fix_civ_spec_convert) {
+            for (int i = 0; i < kMaxPlayers; i++) {
+                if (!g_nations[i].assigned || !valid_native_specialty(g_nations[i].cap_specialty))
+                    continue;
+                void* nc = civ_by_pol(g_nations[i].pol_id);
+                void* cap_city = nullptr;
+                if (nc) {
+                    auto ncs = civ::vec_of((uint8_t*)nc + civ::kCivCities);
+                    if (!ncs.empty())
+                        cap_city = ncs[0];
+                }
+                if (!cap_city) {
+                    net::Vec3 cp{g_nations[i].cap_pos.x, g_nations[i].cap_pos.y, g_nations[i].cap_pos.z};
+                    cap_city = civ::local_city_near(cp);
+                }
+                if (!cap_city || !skg::readable(cap_city, civ::kCitySpecialty + 4))
+                    continue;
+                int want = g_nations[i].cap_specialty;
+                int cur_spec = F<int>(cap_city, civ::kCitySpecialty);
+                int cur_cap = skg::readable(cap_city, 0x29C + 4) ? F<int>(cap_city, 0x29C) : want;
+                if (cur_spec != want || cur_cap != want) {
+                    apply_city_specialty(cap_city, nc, want);
+                    if (i == my_id())
+                        ensure_civ_vehicle_designs(my_civ, my_id(), want);
+                    if (cur_spec != want) {
+                        g_st.spec_converted++;
+                        if (H && M)
+                            H->log(M, SK_INFO,
+                                   "civ_rivals: synced converted capital specialty %d -> %d (%s) for player %d on guest (BUG-1563)",
+                                   cur_spec, want, civ_specialty_name(want), i);
+                    }
                 }
             }
         }
-    }
-    // Point TerrainCursor selectable objects vector to guest's own nation (+0xD4)
-    if (a_TerrainCursorGet && a_TerrainCursorSetObj) {
-        if (void* cur = skg::cdecl_call<void*>(a_TerrainCursorGet))
-            thiscall<void>(a_TerrainCursorSetObj, cur, (uint8_t*)my_civ + kCivSelectable);
+        // Point TerrainCursor selectable objects vector to guest's own nation (+0xD4)
+        if (a_TerrainCursorGet && a_TerrainCursorSetObj) {
+            if (void* cur = skg::cdecl_call<void*>(a_TerrainCursorGet))
+                thiscall<void>(a_TerrainCursorSetObj, cur, (uint8_t*)my_civ + kCivSelectable);
+        }
     }
     if (!g_swap_applied) {
         g_swap_applied = true;
@@ -1351,6 +1402,14 @@ static void reset_state()
     g_diplo_spend_hold_until = -100.0;
     g_isolated_sw_timers.clear();
     g_capture_toast_at.clear();
+    g_my_city_ptrs.clear();
+    g_last_persp_sweep = -100.0;
+    g_last_persp_civ = nullptr;
+    g_last_persp_pol = 0;
+    g_last_persp_my_cities = 0;
+    g_had_rivals_peer = false;
+    g_ever_had_contestable = false;
+    g_civ_rivals_eval_start = -100.0;
 }
 
 static void on_lifecycle_event(const lifecycle::Ctx& c)
@@ -1456,7 +1515,7 @@ static void on_save_end()
     g_in_save = false;
     save_guest_designs_strip(false);
     if (active() && is_guest())
-        apply_guest_perspective();
+        apply_guest_perspective(true);
 }
 
 // ---- Hooks (R1, R2, R4, R7) ----
@@ -1487,6 +1546,9 @@ static bool SK_THISCALL h_CityIsPlayer(void* spatial)
 {
     if (swap_active_now() && spatial) {
         void* city = (uint8_t*)spatial - kCitySpatialOff;
+        // H15-1: fast O(1) lookup against tick()-refreshed own-city set avoids per-call VirtualQuery.
+        if (!g_my_city_ptrs.empty())
+            return g_my_city_ptrs.count(city) != 0;
         if (skg::readable(city, 0x34))
             return civ::pol_of(city) == guest_my_pol();
     }
@@ -1786,6 +1848,19 @@ static void host_ensure_assignments(double now)
         }
     }
 
+    // H15-2: early-out before all_civs() / candidate construction when every connected guest already has a live nation.
+    bool any_unassigned = false;
+    for (const auto& pl : C.sess->players()) {
+        if (pl.id == 0 || pl.id >= kMaxPlayers)
+            continue;
+        if (!g_nations[pl.id].assigned) {
+            any_unassigned = true;
+            break;
+        }
+    }
+    if (!any_unassigned)
+        return;
+
     // Build candidate list from free NPC civilizations with at least 1 city (including city size metadata, BUG-1581)
     std::vector<BaseCandidate> cands;
     std::map<uint32_t, int> cand_native_spec;
@@ -2029,28 +2104,47 @@ static void host_push_guest_civ_cities()
     }
 }
 
+static void hook_stage_race_end(uint8_t winner);
+
 static void host_deliver_tribe_draft_payouts()
 {
-    if (!active() || !is_host())
+    // H16-3: deliver pending Tribe-stage draft payouts whenever Host is in Civ stage,
+    // even when Civ is configured as Together (not only when civ_rivals::active()).
+    if (!is_host() || !sess_connected() || game::mode_id() != modes::kCiv)
         return;
     const auto& dr = rivals::draft_state();
+    if (dr.active)
+        return;
+    bool riv = active();
     for (uint8_t pid = 0; pid < kMaxPlayers; pid++) {
         if (dr.pending_payout[pid] <= 0)
             continue;
         if (dr.pending_payout_stage[pid] != rivals::Stage::None &&
             dr.pending_payout_stage[pid] != rivals::Stage::Tribe)
             continue;
-        if (!g_nations[pid].assigned || !civ_of_player(pid))
+        void* pc = riv ? (g_nations[pid].assigned ? civ_of_player(pid) : nullptr) : orig_player_civ();
+        if (!pc || !skg::readable(pc, kCivWealth + 4))
             continue; // wait until player's Civ nation exists on host
+        if (!riv && pid != 0 && civ_wallet::active() && C.sess && net::is_player(*C.sess, pid) &&
+            !civ_wallet::host_has_wallet(pid))
+            continue; // wait until guest's Together wallet is ready when civ.own_money is active
         int32_t raw = rivals::take_pending_draft_payout_for(rivals::Stage::Tribe, pid);
         if (raw <= 0)
             continue;
         float amt = civ_draft_payout_money(raw);
-        host_credit_player(pid, amt);
+        if (riv) {
+            host_credit_player(pid, amt);
+        } else if (pid != 0 && civ_wallet::host_refund(pid, amt)) {
+            // Credited directly to guest's Together own_money wallet.
+        } else {
+            float& w = F<float>(pc, kCivWealth);
+            w = std::min(999999.0f, w + amt);
+        }
         g_st.draft_payouts++;
         if (H && M)
-            H->log(M, SK_INFO, "civ_rivals: delivered Tribe draft payout raw=%d (+%.0f Sporebucks) to player %u",
-                   (int)raw, amt, (unsigned)pid);
+            H->log(M, SK_INFO,
+                   "civ_rivals: delivered Tribe draft payout raw=%d (+%.0f Sporebucks) to player %u (rivals=%d)",
+                   (int)raw, amt, (unsigned)pid, (int)riv);
         if (C.notice && C.sess) {
             char b[160];
             snprintf(b, sizeof b, "Tribe draft payout: %s received +%.0f Sporebucks",
@@ -2065,6 +2159,8 @@ static void host_eval_stage_progress(double now)
     if (now - g_last_win_eval < 1.0 || !C.sess)
         return;
     g_last_win_eval = now;
+    if (g_civ_rivals_eval_start < 0.0)
+        g_civ_rivals_eval_start = now;
 
     CityCounts cc{};
     for (const auto& pl : C.sess->players()) {
@@ -2076,7 +2172,10 @@ static void host_eval_stage_progress(double now)
     int assigned_count = 0;
     for (int i = 0; i < kMaxPlayers; i++)
         assigned_count += cc.present[i] ? 1 : 0;
-    if (assigned_count < 2)
+    if (assigned_count >= 2 || !g_saved_nations.by_key.empty())
+        g_had_rivals_peer = true;
+    // H12-C2: allow 2p->1p evaluation once a rival peer has played or is reserved so sole remaining player cannot softlock.
+    if (assigned_count == 0 || (assigned_count < 2 && !g_had_rivals_peer))
         return; // wait until at least host + 1 guest have assigned nations
 
     for (void* city : civ::all_cities()) {
@@ -2090,12 +2189,15 @@ static void host_eval_stage_progress(double now)
                 cc.total_contestable++;
             }
         } else if (is_reserved_city(city)) {
-            // RTS-06: disconnected player's frozen nation stays out of free NPC / contestable counts while reserved.
+            // RTS-06 / H12-C2: only the disconnected player's capital stays out of free NPC / contestable counts.
         } else {
             cc.free_npc_cities++;
             cc.total_contestable++;
         }
     }
+    if (cc.total_contestable > 0)
+        g_ever_had_contestable = true;
+    cc.allow_zero_contestable = g_ever_had_contestable || (now - g_civ_rivals_eval_start >= 45.0);
 
     // Keep Space Rivals updated with each guest's live Civ city count (clamped 1..3) for Civ -> Space handoff.
     for (uint8_t pid = 1; pid < kMaxPlayers; pid++) {
@@ -2133,6 +2235,9 @@ static void host_eval_stage_progress(double now)
         if (ev.qualified[i] && i != ev.winner && race.players[i].finish_rank == 0)
             rivals::report_stage_complete((uint8_t)i);
     }
+    // H12-C2: in 2p->1p with no free NPC cities left, unlock GameCiv_ShowPlanetWon even if race finish was already reported.
+    if (assigned_count == 1 && !g_race_ended && cc.free_npc_cities == 0)
+        hook_stage_race_end(ev.winner);
 }
 
 void host_sync_owners()
@@ -2379,10 +2484,15 @@ bool block_attack_order(uint8_t actor_pid, void* target)
     uint32_t tpol = civ::pol_of(target);
     int vic_pid = player_of_pol(tpol);
     if (vic_pid < 0) {
-        // RTS-06: block attack orders against disconnected players' frozen nations.
+        // RTS-06 / H12-C2: block attack orders only against disconnected players' frozen capitals,
+        // leaving their non-capital cities contestable.
         if (is_host() && g_fix_civ_rejoin_nation && tpol && tpol != 0xFFFFFFFFu && g_saved_nations.is_reserved_pol(tpol)) {
-            g_st.pvp_blocked++;
-            return true;
+            net::Vec3 tp{};
+            if (is_reserved_city(target) ||
+                (game::object_position(target, tp) && g_saved_nations.is_reserved_capital_pos(to_vec3(tp)))) {
+                g_st.pvp_blocked++;
+                return true;
+            }
         }
         return false;
     }
@@ -2729,7 +2839,7 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
             return;
         g_nations = parsed;
         g_st.assign_rx++;
-        apply_guest_perspective();
+        apply_guest_perspective(true);
         return;
     }
     if (subkind == SK_NPC_RELS) {
@@ -3137,6 +3247,9 @@ void tick(double now)
     if (!active()) {
         if (g_swap_applied)
             restore_perspective();
+        // H16-3: deliver Tribe-stage draft payouts even when Civ is Together.
+        if (is_host() && sess_connected() && game::mode_id() == modes::kCiv)
+            host_deliver_tribe_draft_payouts();
         return;
     }
     if (is_host()) {
@@ -3349,9 +3462,9 @@ std::string debug(const std::vector<std::string>& a)
         int cap_sp = (!cs.empty() && skg::readable(cs[0], civ::kCitySpecialty + 4)) ? F<int>(cs[0], civ::kCitySpecialty)
                                                                                    : (int)g_nations[i].cap_specialty;
         int cap_inc = (!cs.empty() && skg::readable(cs[0], 0x67C)) ? F<int>(cs[0], 0x678) : -1;
-        snprintf(b, sizeof b, "  nation p=%d pol=0x%08X cities=%d vehs=%d wealth=%.0f inc=%d cap=(%.1f %.1f %.1f) spec=%d\n", i,
-                 (unsigned)g_nations[i].pol_id, nc, nv, mw, cap_inc, g_nations[i].cap_pos.x, g_nations[i].cap_pos.y,
-                 g_nations[i].cap_pos.z, cap_sp);
+        snprintf(b, sizeof b, "  nation p=%d pol=0x%08X cities=%d vehs=%d wealth=%.0f cap=(%.1f %.1f %.1f) spec=%d inc=%d\n", i,
+                 (unsigned)g_nations[i].pol_id, nc, nv, mw, g_nations[i].cap_pos.x, g_nations[i].cap_pos.y,
+                 g_nations[i].cap_pos.z, cap_sp, cap_inc);
         out += b;
     }
     if (is_host()) {

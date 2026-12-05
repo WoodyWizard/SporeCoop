@@ -390,7 +390,7 @@ static double g_last_food_tx = 0.0;
 static double g_last_rel_tx = 0.0;
 static double g_last_auto_form = 0.0;
 static uint32_t g_auto_form_count = 0;
-static double g_last_raid_at[rivals::kMaxPlayers] = {};
+static double g_last_raid_at[rivals::kMaxPlayers] = {-100.0, -100.0, -100.0, -100.0};
 static double g_last_peace_ai_tick = 0.0;
 static double g_chief_ko_until[rivals::kMaxPlayers] = {};
 static bool g_chief_ko_active[rivals::kMaxPlayers] = {};
@@ -422,11 +422,12 @@ struct AwayOp {
     double at = 0.0;
 };
 static std::vector<AwayOp> g_away_ops;
-static bool g_guest_was_away = false;
-static int32_t g_guest_away_food_base = 0;
-static int32_t g_guest_away_food_offset = 0;
-static int32_t g_away_buy_food = 0;
+static GuestAwayFoodState g_guest_away_food;
 static double g_guest_away_food_hold_until = -100.0;
+// H13-2: Host post-editor grace window allowing positive FoodDelta only while Host is in an editor
+// or within 5.0 s after returning to the same world (prevents live-play food minting).
+static double g_host_away_food_until = -100.0;
+static uint32_t g_host_away_food_world = 0;
 
 // Persistence (store.cpp "tribe.rivals" v2): player stable key -> political ID + village position
 using StoredAssign = StoredTribeClaim;
@@ -998,7 +999,7 @@ static void SK_THISCALL h_CommunityEditorSell(void* editor, void* spatial)
                 write_food_sync(w, {CustomOp::SellTool, my_id(), kind, 0});
                 rivals::send_faction_to(0, rivals::Stage::Tribe, wire::rivals_faction::SK_STAGE_CUSTOM, w);
                 if (tribe::local_play())
-                    g_guest_away_food_offset += tool_sell_refund(kind); // avoid double-counting refund in FoodDelta
+                    g_guest_away_food.offset += tool_sell_refund(kind); // avoid double-counting refund in FoodDelta
                 g_tools_sold++;
                 if (H && M)
                     H->log(M, SK_INFO, "tribe_rivals: guest requested sell of tool hut kind=%d (BUG-1580/BUG-1586)", kind);
@@ -1899,6 +1900,9 @@ static void host_drain_away_ops(double now)
         }
         AwayOp op = *it;
         it = g_away_ops.erase(it);
+        g_host_away_food_until = std::max(g_host_away_food_until, now + 5.0);
+        if (cur_world)
+            g_host_away_food_world = cur_world;
         if (op.op == CustomOp::BuyMember)
             handle_guest_baby(op.from, 0.f, 0.f, 0.f);
         else if (op.op == CustomOp::SellTool && g_tribe_082_fix)
@@ -1986,7 +1990,13 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         if (!read_pvp_hit(r, m))
             return;
         if (is_host() && from != 0 && m.kind == PvpHitKind::RaidFood) {
-            host_try_war_food_raid(from, m.victim_pid, (int32_t)std::lround(m.amount));
+            double now = H ? H->time_seconds() : 0.0;
+            // H13-1: enforce the same 3.0 s per-attacker raid cooldown as h_HutTD and clamp amount to [1, 10].
+            if (now - g_last_raid_at[from] >= 3.0) {
+                g_last_raid_at[from] = now;
+                int32_t want = std::max<int32_t>(1, std::min<int32_t>(10, (int32_t)std::lround(m.amount)));
+                host_try_war_food_raid(from, m.victim_pid, want);
+            }
         } else if (is_guest() && from == 0 && m.kind == PvpHitKind::RaidFood) {
             g_raids_done++;
         }
@@ -2015,8 +2025,9 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             void* mt = tribe_of_player(my_id());
             if (mt) {
                 double now = H ? H->time_seconds() : 0.0;
-                if (!tribe::local_play() && now >= g_guest_away_food_hold_until)
-                    tribe_set_food(mt, m.value);
+                g_guest_away_food.prune_pending(now);
+                if (!tribe::local_play() && !g_guest_away_food.was_away && now >= g_guest_away_food_hold_until)
+                    tribe_set_food(mt, std::max<int32_t>(0, m.value - g_guest_away_food.pending_baby_food));
                 for (int k = kMinToolKind; k <= kMaxToolKind; k++)
                     if (m.tools_mask & (1u << k))
                         unlock_tool_local(k, mt);
@@ -2044,10 +2055,22 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             else
                 host_apply_sell_tool(from, m.value);
         } else if (is_host() && from != 0 && m.op == CustomOp::FoodDelta) {
-            if (host_in_editor_tribe_rivals())
+            double now = H ? H->time_seconds() : 0.0;
+            uint32_t cur_world = modes::current_world();
+            if (host_in_editor_tribe_rivals()) {
+                g_host_away_food_until = now + 5.0;
+                if (cur_world)
+                    g_host_away_food_world = cur_world;
                 host_queue_away_op(from, m.op, m.value);
-            else
+            } else if (m.value < 0 ||
+                       (now <= g_host_away_food_until &&
+                        (!g_host_away_food_world || !cur_world || g_host_away_food_world == cur_world))) {
                 host_apply_food_delta(from, m.value);
+            } else if (H && M) {
+                H->log(M, SK_WARN,
+                       "tribe_rivals: rejected positive FoodDelta (%+d) from player %u outside editor/grace window (H13-2)",
+                       (int)m.value, (unsigned)from);
+            }
         } else if (is_guest() && from == 0 && m.op == CustomOp::ChiefRespawn && rivals::valid_player(m.player_id)) {
             double now = H ? H->time_seconds() : 0.0;
             bool now_ko = (m.tools_mask & 1u) != 0 && m.value > 0;
@@ -2101,37 +2124,48 @@ bool can_local_buy_baby()
     return can_spawn_tribe_baby(cur, tribe_hut_tier(mt), tribe_food(mt), 10).allowed;
 }
 
+void note_local_baby_click()
+{
+    if (!active() || !is_guest())
+        return;
+    double now = H ? H->time_seconds() : 0.0;
+    g_guest_away_food.on_baby_click(now);
+}
+
+void note_local_baby_born()
+{
+    if (!active() || !is_guest())
+        return;
+    double now = H ? H->time_seconds() : 0.0;
+    g_guest_away_food.consume_baby_born(now);
+}
+
 void request_away_baby_buy()
 {
     if (!active() || !is_guest())
         return;
-    constexpr int32_t kBabyCost = 10;
+    double now = H ? H->time_seconds() : 0.0;
     if (void* mt = tribe_of_player(my_id())) {
-        if (!g_guest_was_away) {
-            g_guest_was_away = true;
-            g_guest_away_food_base = tribe_food(mt) + kBabyCost; // local click already deducted kBabyCost
-            g_guest_away_food_offset = 0;
-            g_away_buy_food = 0;
-        }
-        // Flush any positive away food delta ahead of BuyMember so Host's g_away_ops credits gathered
-        // food before handle_guest_baby verifies tribe_food(gt) >= 10.
-        int32_t pre_delta =
-            tribe_food(mt) + kBabyCost - g_guest_away_food_base - g_guest_away_food_offset + g_away_buy_food;
-        if (pre_delta > 0) {
-            int32_t clamped = std::min<int32_t>(500, pre_delta);
+        // H5-1: account for pending_baby_food across the 5-8 s incubation window when flushing positive
+        // away food delta ahead of BuyMember so Host's g_away_ops credits gathered food before
+        // handle_guest_baby verifies tribe_food(gt) >= 10 without double-charging or granting free babies.
+        int32_t clamped = g_guest_away_food.on_away_baby_born(tribe_food(mt), now);
+        if (clamped > 0) {
             net::Writer fw;
             write_food_sync(fw, {CustomOp::FoodDelta, my_id(), clamped, 0});
             rivals::send_faction_to(0, rivals::Stage::Tribe, wire::rivals_faction::SK_STAGE_CUSTOM, fw);
-            g_guest_away_food_offset += clamped;
         }
+    } else {
+        g_guest_away_food.consume_baby_born(now);
+        g_guest_away_food.away_buy_food += kTribeBabyFoodCost;
     }
-    g_away_buy_food += kBabyCost;
     net::Writer w;
     write_food_sync(w, {CustomOp::BuyMember, my_id(), 0, 0});
     rivals::send_faction_to(0, rivals::Stage::Tribe, wire::rivals_faction::SK_STAGE_CUSTOM, w);
     if (H && M)
-        H->log(M, SK_INFO, "tribe_rivals: guest queued away baby purchase (BuyMember, away_buy_food=%d)",
-               (int)g_away_buy_food);
+        H->log(M, SK_INFO,
+               "tribe_rivals: guest queued away baby purchase (BuyMember, away_buy_food=%d, pending_baby_food=%d)",
+               (int)g_guest_away_food.away_buy_food, (int)g_guest_away_food.pending_baby_food);
 }
 
 bool handle_guest_baby(uint8_t from, float /*x*/, float /*y*/, float /*z*/)
@@ -2359,6 +2393,9 @@ static void host_spawn_pack_pets_for(uint8_t pid)
 {
     if (!is_host() || !active() || !rivals::valid_player(pid) || world::cinematic_playing())
         return;
+    std::string pkey = !g_slot_key[pid].empty() ? g_slot_key[pid] : player_stable_key(pid);
+    if (!pkey.empty())
+        g_pack_pets.restore_player(pid, pkey);
     void* t = tribe_of_player(pid);
     if (!t || g_pack_pets.spawned[pid])
         return;
@@ -2399,10 +2436,14 @@ static void host_spawn_pack_pets()
 
 static void host_deliver_creature_payouts()
 {
-    if (!is_host() || !active() || rivals::draft_state().active || world::cinematic_playing())
+    // H16-3: Deliver pending Creature-stage draft payouts whenever Host is in Tribe stage,
+    // even if Tribe stage is configured as Together (not only when tribe_rivals::active()).
+    if (!is_host() || !S || !S->connected() || game::mode_id() != modes::kTribe ||
+        rivals::draft_state().active || world::cinematic_playing())
         return;
+    bool riv = active();
     for (uint8_t pid = 0; pid < rivals::kMaxPlayers; pid++) {
-        void* pt = tribe_of_player(pid);
+        void* pt = riv ? tribe_of_player(pid) : tribe::player_tribe();
         if (!pt)
             continue;
         int32_t raw = rivals::take_pending_draft_payout_for(rivals::Stage::Creature, pid);
@@ -2411,17 +2452,23 @@ static void host_deliver_creature_payouts()
             continue;
         tribe_add_food(pt, food);
         g_draft_payouts_applied++;
-        if (pid == 0) {
-            local_notice("Creature draft payout: +" + std::to_string(food) + " food!");
-        } else {
-            host_send_food(pid, true);
-            net::Writer w;
-            write_draft_apply(w, {pid, DraftApplyKind::Payout, (uint32_t)food});
-            rivals::send_faction_to(pid, rivals::Stage::Tribe, wire::rivals_faction::SK_DRAFT_APPLY, w);
+        if (riv) {
+            if (pid == 0) {
+                local_notice("Creature draft payout: +" + std::to_string(food) + " food!");
+            } else {
+                host_send_food(pid, true);
+                net::Writer w;
+                write_draft_apply(w, {pid, DraftApplyKind::Payout, (uint32_t)food});
+                rivals::send_faction_to(pid, rivals::Stage::Tribe, wire::rivals_faction::SK_DRAFT_APPLY, w);
+            }
+        } else if (tribe::C.notice) {
+            std::string who = S->name_of(pid);
+            tribe::C.notice("Creature draft payout (" + who + "): +" + std::to_string(food) + " food!");
         }
         if (H && M)
-            H->log(M, SK_INFO, "tribe_rivals: delivered +%d Tribe food Creature draft payout to player %u (food now %d)",
-                   (int)food, (unsigned)pid, tribe_food(pt));
+            H->log(M, SK_INFO,
+                   "tribe_rivals: delivered +%d Tribe food Creature draft payout to player %u (rivals=%d, food now %d)",
+                   (int)food, (unsigned)pid, (int)riv, tribe_food(pt));
     }
 }
 
@@ -2506,23 +2553,30 @@ static void host_ensure_assignments(double now)
         has_guest = true;
         auto& ot = g_owned[pid];
         std::string pkey = player_stable_key(pid);
-        // RTS-03: verify slot key ownership so a newcomer reusing a freed pid never steals a leaving player's tribe.
-        if (ot.ptr && !g_slot_key[pid].empty() && !pkey.empty() && g_slot_key[pid] != pkey) {
-            if (tribe_alive(ot.ptr, ot.serial))
+        // RTS-03 / H2-3: verify slot key ownership so a newcomer reusing a freed pid never steals a leaving
+        // player's tribe, NPC conquered/allied relations, hut tier, or pack pets.
+        if (!g_slot_key[pid].empty() && !pkey.empty() && g_slot_key[pid] != pkey) {
+            if (ot.ptr && tribe_alive(ot.ptr, ot.serial))
                 record_stored_assign(g_slot_key[pid], tribe_pol(ot.ptr), tribe::tribe_pos(ot.ptr));
+            g_npc_rels.stash_player(pid, g_slot_key[pid]);
+            g_pack_pets.stash_player(pid, g_slot_key[pid]);
             ot = OwnedTribe{};
             g_slot_key[pid].clear();
             g_wipe[pid] = PlayerWipeState{};
             g_chief_ko_active[pid] = false;
             g_chief_ko_until[pid] = 0.0;
-            g_last_raid_at[pid] = 0.0;
+            g_last_raid_at[pid] = -100.0;
             changed = true;
         }
         if (ot.ptr && tribe_alive(ot.ptr, ot.serial) && !tribe_conquered(ot.ptr) && tribe_has_live_hut(ot.ptr)) {
             ot.pol = tribe_pol(ot.ptr);
             ot.pos = tribe::tribe_pos(ot.ptr);
-            if (g_slot_key[pid].empty() && !pkey.empty())
+            if (g_slot_key[pid].empty() && !pkey.empty()) {
                 g_slot_key[pid] = pkey;
+                if (g_npc_rels.restore_player(pid, pkey))
+                    changed = true;
+                g_pack_pets.restore_player(pid, pkey);
+            }
             record_stored_assign(pkey, ot.pol, ot.pos);
             // BUG-1580: Always check species sync: retries post-cinematic member swaps AND re-swaps on species change.
             creations::Key lk = species::key(pid, species::Stage::Tribe);
@@ -2580,6 +2634,9 @@ static void host_ensure_assignments(double now)
         ot.pol = tribe_pol(picked);
         ot.pos = tribe::tribe_pos(picked);
         g_slot_key[pid] = pkey;
+        // H2-3: restore stashed NPC relations and pack pets by stable key (if rejoining); newcomer gets clean slot.
+        g_npc_rels.restore_player(pid, pkey);
+        g_pack_pets.restore_player(pid, pkey);
         record_stored_assign(pkey, ot.pol, ot.pos); // BUG-1580: persist immediately on assignment
         // RTS-04: preserve reclaimed tribe's saved food; only normalize food and hut tier on fresh takeover.
         if (!reclaimed) {
@@ -2643,11 +2700,7 @@ static void host_eval_tick(double now)
         npc_pols.push_back(np);
         // Sync live game state for all players if conquered or relation changed natively to Allied (BUG-1587)
         if (tribe_conquered(t) && g_npc_rels.get(0, np) != NpcRel::Conquered) {
-            bool someone = false;
-            for (int p = 0; p < rivals::kMaxPlayers; p++)
-                if (g_npc_rels.get((uint8_t)p, np) == NpcRel::Conquered)
-                    someone = true;
-            if (!someone) {
+            if (!g_npc_rels.is_conquered_by_any(np)) {
                 g_npc_rels.mark_conquered(0, np);
                 rels_changed = true;
             }
@@ -2770,9 +2823,11 @@ static void store_adopt(const std::string& from, const std::string& to)
     for (int i = 0; i < rivals::kMaxPlayers; i++)
         if (g_slot_key[i] == from)
             g_slot_key[i] = to;
+    g_npc_rels.adopt_key(from, to);
+    g_pack_pets.adopt_key(from, to);
 }
 
-static bool g_tr_store_reg = store::add({"tribe.rivals", store_save, store_adopt, nullptr});
+static bool g_tr_store_reg = store::add({"tribe.rivals", store_save, store_adopt, store_load_if_opened});
 
 // ---- Save-strip hooks (never corrupt vanilla save!) ----
 static void save_strip_tribe_citizens(void* tribe_ptr, void* orig_slot)
@@ -3146,7 +3201,7 @@ static void reset_runtime(bool restore_game)
         g_owned[i] = OwnedTribe{};
         g_slot_key[i].clear();
         g_guest_sp[i] = GuestSpeciesState{};
-        g_last_raid_at[i] = 0.0;
+        g_last_raid_at[i] = -100.0;
         g_wipe[i] = PlayerWipeState{};
         g_chief_ko_until[i] = 0.0;
         g_chief_ko_active[i] = false;
@@ -3176,10 +3231,7 @@ static void reset_runtime(bool restore_game)
     g_guest_subjugated = 0;
     g_last_npc_count = 0;
     g_last_win_needed = 1;
-    g_guest_was_away = false;
-    g_guest_away_food_base = 0;
-    g_guest_away_food_offset = 0;
-    g_away_buy_food = 0;
+    g_guest_away_food.reset();
     g_guest_away_food_hold_until = -100.0;
     uint32_t m = game::mode_id();
     if (m != modes::kEditor && m != modes::kEdit && m != modes::kLoad)
@@ -3190,12 +3242,18 @@ LIFECYCLE_HOOK("tribe_rivals.session", lifecycle::kSessionEnd, -5,
                [](const lifecycle::Ctx&) {
                    g_pack_pets.clear_all();
                    g_away_ops.clear();
+                   g_stored_assign.clear();
+                   g_store_serial = 0;
+                   g_host_away_food_until = -100.0;
+                   g_host_away_food_world = 0;
                    reset_runtime(true);
                },
                false);
 LIFECYCLE_HOOK("tribe_rivals.world", lifecycle::kWorldChange, -5,
                [](const lifecycle::Ctx&) {
                    g_pack_pets.reset_spawned(); // preserve Creature pack species across Creature -> Tribe transition
+                   g_stored_assign.clear();
+                   g_store_serial = 0;
                    reset_runtime(false);
                },
                false);
@@ -3203,25 +3261,25 @@ LIFECYCLE_HOOK("tribe_rivals.leave", lifecycle::kPlayerLeave, -5,
                [](const lifecycle::Ctx& c) {
                    if (c.player < 1 || c.player >= rivals::kMaxPlayers)
                        return;
-                   // RTS-03: preserve leaving player's tribe under their stable key so newcomers reusing this slot
-                   // never steal it and the original player reclaims it on reconnect.
+                   // RTS-03 / H2-3: preserve leaving player's tribe, NPC relations, and pack pets under their
+                   // stable key so newcomers reusing this slot never steal them and the original player reclaims them.
                    auto& ot = g_owned[c.player];
-                   if (is_host() && ot.ptr && tribe_alive(ot.ptr, ot.serial)) {
-                       std::string pkey = !g_slot_key[c.player].empty() ? g_slot_key[c.player] : player_stable_key(c.player);
-                       if (!pkey.empty()) {
-                           record_stored_assign(pkey, tribe_pol(ot.ptr), tribe::tribe_pos(ot.ptr));
-                           if (H && M)
-                               H->log(M, SK_INFO,
-                                      "tribe_rivals: preserved tribe pol=%08X for disconnected player %u (key=%s, RTS-03)",
-                                      tribe_pol(ot.ptr), (unsigned)c.player, pkey.c_str());
-                       }
+                   std::string pkey = !g_slot_key[c.player].empty() ? g_slot_key[c.player] : player_stable_key(c.player);
+                   if (is_host() && ot.ptr && tribe_alive(ot.ptr, ot.serial) && !pkey.empty()) {
+                       record_stored_assign(pkey, tribe_pol(ot.ptr), tribe::tribe_pos(ot.ptr));
+                       if (H && M)
+                           H->log(M, SK_INFO,
+                                  "tribe_rivals: preserved tribe pol=%08X for disconnected player %u (key=%s, RTS-03)",
+                                  tribe_pol(ot.ptr), (unsigned)c.player, pkey.c_str());
                    }
+                   g_npc_rels.stash_player(c.player, pkey);
+                   g_pack_pets.stash_player(c.player, pkey);
                    ot = OwnedTribe{};
                    g_slot_key[c.player].clear();
                    g_wipe[c.player] = PlayerWipeState{};
                    g_chief_ko_active[c.player] = false;
                    g_chief_ko_until[c.player] = 0.0;
-                   g_last_raid_at[c.player] = 0.0;
+                   g_last_raid_at[c.player] = -100.0;
                    g_last_assign_tx = 0.0;
                    g_away_ops.erase(std::remove_if(g_away_ops.begin(), g_away_ops.end(),
                                                    [&](const AwayOp& op) { return op.from == c.player; }),
@@ -3231,6 +3289,12 @@ LIFECYCLE_HOOK("tribe_rivals.leave", lifecycle::kPlayerLeave, -5,
 
 void tick_any_stage(double now)
 {
+    // H13-2: keep post-editor FoodDelta grace window open while Host is in an editor during Tribe Rivals.
+    if (host_in_editor_tribe_rivals()) {
+        g_host_away_food_until = now + 5.0;
+        if (uint32_t w = modes::current_world())
+            g_host_away_food_world = w;
+    }
     // RTS-05 / BUG-1564: capture each player's living Creature-stage pack species before transitioning to Tribe
     // (must run before tribe::active() early return in tribe::tick).
     if (g_pack_pets_fix && is_host() && game::in_creature_stage() && S && now - g_last_pack_snap >= 0.5) {
@@ -3238,6 +3302,12 @@ void tick_any_stage(double now)
         for (const auto& pl : S->players()) {
             if (!rivals::valid_player(pl.id))
                 continue;
+            std::string pkey = player_stable_key(pl.id);
+            if (!pkey.empty()) {
+                if (!g_slot_key[pl.id].empty() && g_slot_key[pl.id] != pkey)
+                    g_pack_pets.stash_player(pl.id, g_slot_key[pl.id]);
+                g_slot_key[pl.id] = pkey;
+            }
             auto sps = npc::pack_species_of(pl.id);
             record_pack_pets(g_pack_pets, pl.id, sps);
         }
@@ -3252,6 +3322,9 @@ void tick(double now)
     if (!act) {
         if (g_was_active)
             reset_runtime(true);
+        // H16-3: deliver Creature-stage draft payouts even when Tribe is Together.
+        if (is_host() && game::mode_id() == modes::kTribe)
+            host_deliver_creature_payouts();
         return;
     }
     g_was_active = true;
@@ -3276,21 +3349,14 @@ void tick(double now)
         }
     } else if (is_guest()) {
         apply_guest_perspective();
-        // Preserve guest's own tribe food delta accumulated while host was temporarily away/in editor.
+        // Preserve guest's own tribe food delta accumulated while host was temporarily away/in editor (H5-1).
         bool away_now = tribe::local_play();
         if (void* mt = tribe_of_player(my_id())) {
-            if (away_now && !g_guest_was_away) {
-                g_guest_was_away = true;
-                g_guest_away_food_base = tribe_food(mt);
-                g_guest_away_food_offset = 0;
-                g_away_buy_food = 0;
-            } else if (!away_now && g_guest_was_away) {
-                g_guest_was_away = false;
-                int32_t net_delta = tribe_food(mt) - g_guest_away_food_base - g_guest_away_food_offset + g_away_buy_food;
-                bool had_away_buy = g_away_buy_food != 0;
-                g_guest_away_food_offset = 0;
-                g_away_buy_food = 0;
-                net_delta = std::max<int32_t>(-500, std::min<int32_t>(500, net_delta));
+            if (away_now && !g_guest_away_food.was_away) {
+                g_guest_away_food.on_enter_away(tribe_food(mt), now);
+            } else if (!away_now && g_guest_away_food.was_away) {
+                bool had_away_buy = false;
+                int32_t net_delta = g_guest_away_food.on_leave_away(tribe_food(mt), now, &had_away_buy);
                 if (net_delta != 0) {
                     net::Writer w;
                     write_food_sync(w, {CustomOp::FoodDelta, my_id(), net_delta, 0});

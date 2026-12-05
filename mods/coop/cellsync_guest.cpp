@@ -276,15 +276,16 @@ void guest_state(net::Reader& r)
     }
     if (host_scale > 0.f)
         g_last_host_scale = host_scale;
-    // BUG-1552: during Cell Rivals catch-up, extreme host_scale / own_scale divergence (e.g. host level 10 wscale=15000
-    // vs guest level 1 wscale=0.5, ratio 30,000x) over-scales mirrors and purges the guest's pool empty. Switch to the
-    // guest's local pool (refilling refused tiles) so the lagging rival can eat food and catch up.
+    // BUG-1552: during Cell Rivals catch-up, extreme host_scale / own_scale divergence (> 3.5x or < 0.28x)
+    // over-scales mirrors and purges the guest's pool empty. Switch to the guest's local pool in Cell Rivals
+    // (Together own_progress intentionally keeps sharing the host's pool; Cell Rivals warm resume rejects
+    // diverged tiers via HostLedger::RejectReason::TierDiverged).
     if (rivals_active() && cell_rivals_logic::should_use_local_pool(true, host_scale, own_scale, g_scale_solo)) {
         if (!g_scale_solo) {
             g_scale_solo = true;
             H->log(M, SK_INFO,
-                   "cell_rivals: wscale diverged (host=%.4g own=%.4g ratio=%.4g) -> guest plays local pool to catch up (BUG-1552)",
-                   host_scale, own_scale, own_scale > 0.f ? host_scale / own_scale : 0.f);
+                   "cell_rivals: wscale diverged (host=%.4g own=%.4g ratio=%.4g rivals=%d) -> guest plays local pool to catch up (BUG-1552)",
+                   host_scale, own_scale, own_scale > 0.f ? host_scale / own_scale : 0.f, (int)rivals_active());
         }
         if (!g_solo) {
             drop_mirrors_for_scale_solo();
@@ -786,13 +787,12 @@ void solo_send()
 
 void solo_tick()
 {
-    bool in_rivals_cell = is_guest() && in_cell() && rivals_active();
-    if (in_rivals_cell && g_last_host_scale > 0.f) {
-        float own_sc = world_scale();
+    float own_sc = world_scale();
+    if (is_guest() && in_cell() && rivals_active() && g_last_host_scale > 0.f) {
         bool want_scale = cell_rivals_logic::should_use_local_pool(true, g_last_host_scale, own_sc, g_scale_solo);
         // If host was behind guest (host_scale < own_scale), MSG_CELL_STATE is paused while g_solo is true;
         // detect host catching up via synced Rivals host food level so guest can seamlessly rejoin host's pool.
-        if (g_scale_solo && want_scale && own_sc > 0.f && g_last_host_scale < own_sc) {
+        if (rivals_active() && g_scale_solo && want_scale && own_sc > 0.f && g_last_host_scale < own_sc) {
             int own_food = 0;
             const auto& hp = rivals::race_state().players[0];
             if (hp.present && food_total(own_food)) {

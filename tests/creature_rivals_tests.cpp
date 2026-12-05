@@ -560,6 +560,25 @@ static void test_wire_codecs()
         assert(read_progress(r, out));
         assert(out.brain_level == 3 && std::fabs(out.dna - 145.5f) < 1e-4f && out.parts_total == 42);
         assert(out.parts.size() == 2 && out.parts[1].first == 0x30 && out.parts[1].second == 0x40);
+
+        // H13-4: boundary valid values pass; out-of-range brain_level / dna / evo_bar rejected
+        auto try_read = [](const ProgressMsg& m) {
+            net::Writer bw;
+            write_progress(bw, m);
+            net::Reader br(bw.data.data(), bw.data.size());
+            ProgressMsg tmp;
+            return read_progress(br, tmp);
+        };
+        assert(try_read({10, 0.0f, -1e7f, 0, {}}));
+        assert(try_read({10, 1e7f, 1e7f, 0, {}}));
+        assert(!try_read({11, 100.0f, 100.0f, 0, {}}));
+        assert(!try_read({255, 100.0f, 100.0f, 0, {}}));
+        assert(!try_read({3, -0.01f, 100.0f, 0, {}}));
+        assert(!try_read({3, 1.0001e7f, 100.0f, 0, {}}));
+        assert(!try_read({3, NAN, 100.0f, 0, {}}));
+        assert(!try_read({3, 100.0f, -1.0001e7f, 0, {}}));
+        assert(!try_read({3, 100.0f, 1.0001e7f, 0, {}}));
+        assert(!try_read({3, 100.0f, INFINITY, 0, {}}));
     }
 
     // SK_DRAFT_APPLY

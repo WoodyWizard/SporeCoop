@@ -899,6 +899,13 @@ struct Race {
                 }
             }
         }
+        if (finished_count == 0) {
+            winner = 255;
+            catchup_active = false;
+            catchup_ends_at = 0.0;
+            catchup_remaining_secs = 0.0;
+            stage_finished = false;
+        }
     }
 
     // Returns assigned rank (1..4), or 0 if invalid.
@@ -1251,6 +1258,8 @@ struct State {
         chronicle.totals[id] = 0;
         inf.clear_player(id);
         race.clear_player(id);
+        draft.pending_payout[id] = 0;
+        draft.pending_payout_stage[id] = Stage::None;
     }
 
     // Resets stage-scoped Race and Influence when entering a different real gameplay stage,

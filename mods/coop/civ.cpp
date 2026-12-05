@@ -1515,8 +1515,10 @@ using VehicleRemove_t = void(SK_THISCALL*)(void*, int);
 static VehicleRemove_t o_VehicleRemove;
 static void SK_THISCALL h_VehicleRemove(void* v, int refund)
 {
-    if (g_fix_sell_vehicle && !g_applying && is_guest() && active() && !local_play() && refund && v) {
+    if (g_fix_sell_vehicle && !g_applying && is_guest() && active() && refund && v) {
         if (GvRef it = gv_of(v); it && civlogic::owns(it.g->owner, C.sess->my_id())) {
+            if (local_play())
+                say_host_away("selling your vehicle");
             net::Writer w;
             w.u8(civ_rivals_logic::kCmdSellVehicle);
             w.u16(it.id);
@@ -1772,7 +1774,9 @@ static void SK_THISCALL h_CityBuy(void* city, uint32_t pol, float price)
     if (is_host() && game::mode_id() == modes::kCiv && civ_rivals::block_capture(city, pol))
         return; // BUG-1549 R7: cannot buy a player's capital or non-war rival city
     void* pc = g_fix_buy_city && game::mode_id() == modes::kCiv && !g_applying ? player_civ() : nullptr;
-    if (pc && pol == pol_of(pc) && guest_holds()) { // (BUG-1478: a guest in its own world buys there)
+    if (pc && pol == pol_of(pc) &&
+        civlogic::guest_holds(g_local_play_gate_fix, is_guest(), game::mode_id() == modes::kCiv,
+                              own_world::elsewhere())) { // (BUG-1478, H5-2: also hold away city-buy as CMD_BUYCITY)
         int ci = host_index_of_city(city);
         if (ci < 0) {
             if (C.notice)
@@ -2414,7 +2418,9 @@ static bool fire_sw_impl(void* civ, int type, const float* target)
     // BUG-1549 R7 / BUG-1581: in Civ Rivals, superweapons cannot target rival capitals, and rivals do not vote.
     // On a guest, always relay CMD_SUPER to host without calling native o_FireSW on the NPC-origin guest civ.
     if (civ_rivals::active() && !g_sw_bypass) {
-        if (civ_rivals::block_superweapon(C.sess->my_id(), type, target))
+        int fpid = civ ? civ_rivals::player_of_pol(pol_of(civ)) : -1;
+        uint8_t att_pid = (fpid >= 0 && fpid < net::kMaxPlayers) ? (uint8_t)fpid : 255;
+        if (civ_rivals::block_superweapon(att_pid, type, target))
             return false;
         if (is_host()) {
             bool ok = fire_sw_checked(civ, type, target);

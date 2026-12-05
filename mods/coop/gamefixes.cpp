@@ -990,18 +990,16 @@ static void __fastcall destroy_guard(void* nm, void*, void* obj)
                    (unsigned)g_destroy_null_from);
         return;
     }
-    if (g_staleref_on && obj && readable(obj, 0x30) && game::noun_id(obj) == kAnimalNoun)
+    skg::ReadRegionScope readable_scope; // avoid 150-450 unscoped VirtualQuery syscalls in forget_sender/forget_last_attacker
+    const uint32_t noun = (obj && readable(obj, 0x30)) ? game::noun_id(obj) : 0;
+    if (g_staleref_on && noun == kAnimalNoun)
         g_destroyed[g_destroyed_n++ % 8] = {(uint8_t*)obj, H->time_seconds(), game::is_puppet(obj), game::object_serial(obj)};
     if (obj && obj == g_count_obj)
         g_count_n++;
     game::note_destroyed(obj); // (BUG-0426: the object list of this frame, game::listed)
     if (g_destroy_listener && obj)
         g_destroy_listener(obj, (uintptr_t)__builtin_return_address(0));
-    bool creature = false;
-    if (obj && readable(obj, 0x30)) {
-        uint32_t noun = game::noun_id(obj);
-        creature = noun == kAnimalNoun || noun == kCitizenNoun;
-    }
+    bool creature = noun == kAnimalNoun || noun == kCitizenNoun;
     bool walk = creature && !(g_reset_walk_fix && g_in_sim_reset); // BUG-1427
     double w0 = g_in_sim_reset && walk ? qpc_now() : 0;
     if (g_in_sim_reset && creature) {
@@ -1010,13 +1008,14 @@ static void __fastcall destroy_guard(void* nm, void*, void* obj)
     }
     if (walk)
         forget_sender(obj);
-    if (g_avatar_target_fix && obj && readable(obj, 0x30) && game::noun_id(obj) == kAnimalNoun)
+    if (g_avatar_target_fix && noun == kAnimalNoun)
         forget_avatar_target(obj);
     bool la = g_last_attacker_fix && walk;
     if (w0)
         g_reset_cur.walk_secs += qpc_now() - w0;
     g_destroy_orig(nm, obj);
-    skg::invalidate_readable_cache(); // BUG-0791: object destruction may free memory regions
+    if (g_in_sim_reset || creature)
+        skg::invalidate_readable_cache(); // BUG-0791: avoid wiping on_frame cache on minor prop/effect destroys
     // after the destroy: a reference released before it may be the creature's last one (the game's destroy then ran on
     // a freed block: a fault at 0xC0439F, lab 20261112-134349); afterwards it frees the block as the game's own
     // replacement of the last attacker does

@@ -54,11 +54,12 @@ enum NpcRelOp : uint8_t {
 };
 
 enum CustomOp : uint8_t {
-    OP_CHARGE_MONEY = 1,   // host -> guest: charge own Space sporebucks for influence purchase
-    OP_FINALE_SUMMARY = 2, // host -> all: Chronicle Galaxy Core finale summary + winner
-    OP_HOMES_SYNC = 3,     // host -> all: sync all players' protected homeworlds (R7)
-    OP_CORE_ENTERED = 4,   // guest -> host: report entering the galactic core
-    OP_GRANT_MONEY = 5,    // host -> guest: grant Space sporebucks (Civ->Space draft payout)
+    OP_CHARGE_MONEY = 1,    // host -> guest: charge own Space sporebucks for influence purchase
+    OP_FINALE_SUMMARY = 2,  // host -> all: Chronicle Galaxy Core finale summary + winner
+    OP_HOMES_SYNC = 3,      // host -> all: sync all players' protected homeworlds (R7)
+    OP_CORE_ENTERED = 4,    // guest -> host: report entering the galactic core
+    OP_GRANT_MONEY = 5,     // host -> guest: grant Space sporebucks (Civ->Space draft payout)
+    OP_GRANT_MONEY_ACK = 6, // guest -> host: confirm Civ->Space draft payout applied locally
 };
 
 // ---------------- R5: Emigration planet similarity & selection ----------------
@@ -430,25 +431,79 @@ inline uint32_t fallback_empire_palette_id(uint32_t pol_id)
 }
 
 // ---------------- R7: Homeworld Inviolability Table ----------------
+constexpr size_t kMaxOfflineProtectedHomes = 32;
+
 struct ProtectedHome {
-    uint8_t player_id = 0;
+    uint8_t player_id = 0; // 0..3 active slot, 255 = offline persisted homeworld
     uint32_t star_id = 0;
     uint32_t planet_id = 0;
 };
 
 struct HomeProtectionTable {
-    std::map<uint8_t, ProtectedHome> homes; // player_id -> homeworld
+    std::map<uint8_t, ProtectedHome> homes;          // active player_id -> homeworld
+    std::map<uint32_t, ProtectedHome> offline_homes; // persisted/offline planet_id -> homeworld (survives slot reuse)
 
-    void clear() { homes.clear(); }
+    void clear()
+    {
+        homes.clear();
+        offline_homes.clear();
+    }
+
+    void add_offline(uint32_t star_id, uint32_t planet_id)
+    {
+        if (star_id == 0 || planet_id == 0)
+            return;
+        for (const auto& [pid, h] : homes)
+            if (h.planet_id == planet_id)
+                return;
+        if (offline_homes.count(planet_id) || offline_homes.size() < kMaxOfflineProtectedHomes)
+            offline_homes[planet_id] = {255, star_id, planet_id};
+    }
 
     void set(uint8_t player_id, uint32_t star_id, uint32_t planet_id)
     {
         if (!::rivals::valid_player(player_id) || star_id == 0 || planet_id == 0)
             return;
+        if (auto it = homes.find(player_id); it != homes.end() && it->second.planet_id != planet_id) {
+            // Preserve the displaced homeworld when a slot ID is reused by another player.
+            bool held_elsewhere = false;
+            for (const auto& [opid, oh] : homes) {
+                if (opid != player_id && oh.planet_id == it->second.planet_id) {
+                    held_elsewhere = true;
+                    break;
+                }
+            }
+            if (!held_elsewhere && (offline_homes.count(it->second.planet_id) ||
+                                    offline_homes.size() < kMaxOfflineProtectedHomes))
+                offline_homes[it->second.planet_id] = {255, it->second.star_id, it->second.planet_id};
+        }
+        offline_homes.erase(planet_id);
         homes[player_id] = {player_id, star_id, planet_id};
     }
 
+    void mark_offline(uint8_t player_id)
+    {
+        auto it = homes.find(player_id);
+        if (it == homes.end())
+            return;
+        ProtectedHome h = it->second;
+        homes.erase(it);
+        add_offline(h.star_id, h.planet_id);
+    }
+
+    void sync_from_store(const EmigrationStore& store)
+    {
+        for (const auto& [k, r] : store.by_key) {
+            if (r.valid())
+                add_offline(r.new_home_star, r.new_home_planet);
+            if (r.orig_home_star && r.orig_home_planet)
+                add_offline(r.orig_home_star, r.orig_home_planet);
+        }
+    }
+
     void erase(uint8_t player_id) { homes.erase(player_id); }
+
+    size_t total_count() const { return homes.size() + offline_homes.size(); }
 
     bool is_protected_planet(uint32_t planet_id, uint8_t* owner_out = nullptr) const
     {
@@ -461,6 +516,11 @@ struct HomeProtectionTable {
                 return true;
             }
         }
+        if (auto it = offline_homes.find(planet_id); it != offline_homes.end()) {
+            if (owner_out)
+                *owner_out = it->second.player_id;
+            return true;
+        }
         return false;
     }
 
@@ -472,6 +532,13 @@ struct HomeProtectionTable {
             if (h.star_id == star_id) {
                 if (owner_out)
                     *owner_out = pid;
+                return true;
+            }
+        }
+        for (const auto& [plid, h] : offline_homes) {
+            if (h.star_id == star_id) {
+                if (owner_out)
+                    *owner_out = h.player_id;
                 return true;
             }
         }
@@ -908,12 +975,104 @@ inline std::vector<SpaceNpcUiItem> build_space_npc_ui_list(std::vector<SpaceNpcS
 }
 
 // ---------------- Space Race Progress & Chronicle Galaxy Core Finale ----------------
+constexpr int32_t kMaxSpaceMoney = 99999999;
+constexpr float kMaxDistToCore = 1e6f;
+constexpr double kPeerInfEarnCooldownSecs = 2.0;
+
 struct SpaceRaceStats {
     int32_t money = 0;
     uint16_t colonies = 0;
     uint16_t stars = 0;
     uint16_t allied_npcs = 0;
     float dist_to_core = 0.0f;
+};
+
+// Validate and clamp a guest-reported SK_PROGRESS payload before storing it on Host.
+// Rejects non-finite or out-of-range dist_to_core; clamps money to [0, 99999999].
+inline bool sanitize_race_stats(SpaceRaceStats& s)
+{
+    if (!std::isfinite(s.dist_to_core) || s.dist_to_core < 0.0f || s.dist_to_core > kMaxDistToCore)
+        return false;
+    if (s.money < 0)
+        s.money = 0;
+    else if (s.money > kMaxSpaceMoney)
+        s.money = kMaxSpaceMoney;
+    return true;
+}
+
+// ---------------- Civ -> Space Draft Payout Delivery & ACK Rules ----------------
+constexpr double kDraftPayoutRetrySecs = 5.0;
+
+inline bool host_can_deliver_civ_draft_payout(bool in_space, bool space_rivals_wanted, bool space_rivals_active)
+{
+    if (!in_space)
+        return false;
+    return !space_rivals_wanted || space_rivals_active;
+}
+
+inline bool guest_ready_for_civ_draft_payout(bool space_rivals_wanted, bool emig_applied, bool has_roster)
+{
+    return space_rivals_wanted ? emig_applied : has_roster;
+}
+
+inline bool guest_can_apply_civ_draft_payout(bool in_space, bool space_other, bool space_rivals_wanted,
+                                             bool space_rivals_active, bool budget_known, bool emig_valid,
+                                             bool emig_home_created)
+{
+    if (!in_space || space_other)
+        return false;
+    if (!space_rivals_wanted)
+        return true;
+    return space_rivals_active && budget_known && (!emig_valid || emig_home_created);
+}
+
+struct DraftPayoutInflight {
+    uint32_t seq = 0;
+    int32_t amount = 0;
+    double last_sent = 0.0;
+};
+
+struct DraftPayoutTracker {
+    uint32_t next_seq = 1;
+    std::map<uint8_t, DraftPayoutInflight> inflight;
+
+    void clear()
+    {
+        inflight.clear();
+        next_seq = 1;
+    }
+
+    void on_leave(uint8_t player_id) { inflight.erase(player_id); }
+
+    bool prepare_send(uint8_t player_id, int32_t amount, double now, uint32_t& seq_out)
+    {
+        if (!::rivals::valid_player(player_id) || player_id == 0 || amount <= 0)
+            return false;
+        auto it = inflight.find(player_id);
+        if (it == inflight.end() || it->second.amount != amount) {
+            uint32_t s = next_seq++;
+            if (s == 0)
+                s = next_seq++;
+            inflight[player_id] = {s, amount, now};
+            seq_out = s;
+            return true;
+        }
+        if (now - it->second.last_sent >= kDraftPayoutRetrySecs) {
+            it->second.last_sent = now;
+            seq_out = it->second.seq;
+            return true;
+        }
+        return false;
+    }
+
+    bool on_ack(uint8_t player_id, uint32_t seq)
+    {
+        auto it = inflight.find(player_id);
+        if (it == inflight.end() || it->second.seq == 0 || it->second.seq != seq)
+            return false;
+        inflight.erase(it);
+        return true;
+    }
 };
 
 inline ::rivals::PlayerProgress build_player_progress(uint8_t player_id, const SpaceRaceStats& s)

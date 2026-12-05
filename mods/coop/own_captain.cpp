@@ -31,6 +31,10 @@
 #include "space_rivals.h"
 #include "sporekit_game.hpp"
 
+namespace creations {
+Key host_captain_orig(const Key& k);
+}
+
 namespace own_captain {
 
 static const SkHost* H;
@@ -67,6 +71,14 @@ static K3 at(uint8_t* e)
 }
 static void write(uint8_t* e, const K3& k) { memcpy(e + 0xC4, &k, 12); }
 static bool same(const K3& a, const K3& b) { return a.i == b.i && a.t == b.t && a.g == b.g; }
+static bool is_remapped_host_key(const K3& k) { return (k.i & 0xFF000000u) == 0x7D000000u; }
+static K3 unmap_host_captain(const K3& k)
+{
+    if (!is_remapped_host_key(k))
+        return k;
+    creations::Key orig = creations::host_captain_orig({k.i, k.t, k.g});
+    return {orig.instance, orig.type, orig.group};
+}
 
 static bool guest() { return S && S->role() == net::Role::Client && S->connected(); }
 static bool space_rivals() { return spacerivals::active() || spaceext::rivals(); }
@@ -113,7 +125,7 @@ static K3 wanted()
 static void put_back()
 {
     uint8_t* e = g_mine.i ? empire() : nullptr;
-    if (e && same(at(e), g_mine) && g_orig.i) {
+    if (e && same(at(e), g_mine) && g_orig.i && !is_remapped_host_key(g_orig)) {
         write(e, g_orig);
         g_puts++;
     }
@@ -155,8 +167,12 @@ void tick(double now)
     const K3 cur = at(e);
     if (now - g_since < captain::kSettle)
         return; // (the world's own start: its captain is set at the Space enter, "Name Your Captain" may ask)
+    const bool cur_remapped = is_remapped_host_key(cur);
+    const K3 cur_world = cur_remapped ? unmap_host_captain(cur) : cur;
     if (!g_orig_read) {
-        g_orig = cur;
+        if (cur_remapped && !cur_world.i)
+            return; // never capture an unmapped 0x7D host remap key as the world's captain
+        g_orig = cur_world;
         g_orig_read = true;
     }
     const K3 want = wanted();
@@ -170,7 +186,7 @@ void tick(double now)
         g_sets++;
         return;
     }
-    switch (captain::own_step(true, want.i || g_mine.i, now - g_since, cur.i, g_mine.i, g_orig.i, want.i)) {
+    switch (captain::own_step(true, want.i || g_mine.i, now - g_since, cur_world.i, g_mine.i, g_orig.i, want.i)) {
     case captain::Own::kSet:
         write(e, want);
         g_mine = want;
@@ -179,6 +195,8 @@ void tick(double now)
                    g_orig.i);
         break;
     case captain::Own::kAdopt: // the game made a new captain for us (the outfitter): ours
+        if (cur_remapped)
+            break; // never adopt a 0x7D remapped host captain key as our own
         g_mine = cur;
         g_adopted = true;
         g_adopts++;
@@ -186,7 +204,7 @@ void tick(double now)
         H->log(M, SK_INFO, "own captain: the game gave us the captain %08X: kept as ours (BUG-1475)", cur.i);
         break;
     case captain::Own::kHold:
-        if (!g_mine.i)
+        if (!g_mine.i && !cur_remapped)
             g_mine = cur;
         break;
     case captain::Own::kNone:
@@ -199,7 +217,7 @@ static void save_start()
 {
     if (space_rivals())
         return;
-    uint8_t* e = g_mine.i && g_orig.i ? empire() : nullptr;
+    uint8_t* e = g_mine.i && g_orig.i && !is_remapped_host_key(g_orig) ? empire() : nullptr;
     if (e && same(at(e), g_mine)) {
         write(e, g_orig);
         g_saving = true;
@@ -214,7 +232,7 @@ static void save_end()
     g_saving = false;
 }
 
-LIFECYCLE_HOOK("own_captain.session", lifecycle::kSessionEnd, -41, [](const lifecycle::Ctx&) { put_back(); }, true);
+LIFECYCLE_HOOK("own_captain.session", lifecycle::kSessionEnd, -47, [](const lifecycle::Ctx&) { put_back(); }, true);
 
 std::string status()
 {

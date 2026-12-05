@@ -152,8 +152,13 @@ static uint32_t g_inf_seq = 0;
 static uint32_t g_inf_applied = 0;
 static uint32_t g_draft_payouts = 0;
 static int32_t g_queued_draft_money = 0;
+static uint32_t g_queued_draft_seq = 0;
+static std::set<uint32_t> g_applied_draft_seqs;
+static DraftPayoutTracker g_draft_payout_tracker;
 static bool g_draft_money_pending = false;
 static std::map<uint32_t, double> g_inf_earn_cd;
+static std::map<uint8_t, double> g_inf_earn_peer_cd;
+static std::map<uint8_t, uint32_t> g_peer_share_serial;
 static std::map<uint8_t, int32_t> g_guest_money;
 static double g_last_trickle = 0.0;
 
@@ -176,11 +181,26 @@ PLAYER_STATE(
         g_guest_civ_cities.erase(id);
         g_guest_money.erase(id);
         g_race_stats.erase(id);
+        g_peer_share_serial.erase(id);
+        g_inf_earn_peer_cd.erase(id);
+        g_draft_payout_tracker.on_leave(id);
+        g_homes.mark_offline(id);
     },
     [](uint8_t id) -> size_t {
         return g_emig_by_id.count(id) + g_guest_civ_cities.count(id) + g_guest_money.count(id) +
-               g_race_stats.count(id);
+               g_race_stats.count(id) + g_peer_share_serial.count(id) + g_inf_earn_peer_cd.count(id) +
+               g_draft_payout_tracker.inflight.count(id);
     });
+
+// Called by session_glue.cpp on Host when a peer enters kMenu or receives a fresh world::share_with,
+// so re-entering Space re-emigrates the guest cleanly instead of stranding it on Host's homeworld.
+void on_peer_menu_or_share(uint8_t peer)
+{
+    if (!spaceext::is_host())
+        return;
+    if (auto it = g_emig_by_id.find(peer); it != g_emig_by_id.end())
+        it->second.applied = false;
+}
 
 // ---- Public queries ----
 bool enabled() { return g_space_rivals_fix; }
@@ -737,6 +757,15 @@ static void send_homes_sync()
         w.u32(h.star_id);
         w.u32(h.planet_id);
     }
+    uint8_t noff = (uint8_t)std::min<size_t>(g_homes.offline_homes.size(), kMaxOfflineProtectedHomes);
+    w.u8(noff);
+    size_t m = 0;
+    for (const auto& [plid, h] : g_homes.offline_homes) {
+        if (m++ >= noff)
+            break;
+        w.u32(h.star_id);
+        w.u32(h.planet_id);
+    }
     rivals::broadcast_faction(rivals::Stage::Space, wire::rivals_faction::SK_STAGE_CUSTOM, w);
 }
 
@@ -897,10 +926,20 @@ static void host_ensure_guest_emigrations()
     if (!hs || hs == 0xFFFFFFFFu || !hp || hp == 0xFFFFFFFFu)
         return;
     g_homes.set(0, hs, hp);
+    g_homes.sync_from_store(g_emig_store);
 
     for (const auto& p : spaceext::ctx().sess->players()) {
         if (p.id == 0 || !rivals::valid_player(p.id))
             continue;
+        uint32_t ser = world::share_serial(p.id);
+        auto sit_ser = g_peer_share_serial.find(p.id);
+        if (sit_ser == g_peer_share_serial.end()) {
+            g_peer_share_serial[p.id] = ser;
+        } else if (sit_ser->second != ser) {
+            sit_ser->second = ser;
+            if (auto eit = g_emig_by_id.find(p.id); eit != g_emig_by_id.end())
+                eit->second.applied = false;
+        }
         std::string key = spaceext::kept_key(p.id);
         auto it = g_emig_by_id.find(p.id);
         if (it == g_emig_by_id.end()) {
@@ -1537,19 +1576,16 @@ static bool emig_key_vec_bounds(void* rec, uintptr_t off, uint32_t*& b, uint32_t
 
 static bool emig_plant_known(const uint32_t k[3], uint32_t* out_class = nullptr)
 {
-    if (!(k[0] | k[1] | k[2]))
+    if (!(k[0] | k[1] | k[2]) || !a_PlantMgr || !a_PlantFind)
         return false;
-    if (a_PlantMgr && a_PlantFind) {
-        void* mgr = cdecl_call<void*>(a_PlantMgr);
-        if (!mgr)
-            return false;
-        void* tpl = thiscall<void*>(a_PlantFind, mgr, k);
-        if (!tpl)
-            return false;
-        if (out_class)
-            *out_class = a_PlantClass ? thiscall<uint32_t>(a_PlantClass, tpl) : 0u;
-        return true;
-    }
+    void* mgr = cdecl_call<void*>(a_PlantMgr);
+    if (!mgr)
+        return false;
+    void* tpl = thiscall<void*>(a_PlantFind, mgr, k);
+    if (!tpl)
+        return false;
+    if (out_class)
+        *out_class = a_PlantClass ? thiscall<uint32_t>(a_PlantClass, tpl) : 0u;
     return true;
 }
 
@@ -1590,9 +1626,13 @@ static void ensure_emigrated_eco(void* new_rec, uint32_t orig_home_planet)
                 return true;
         return false;
     };
+    bool can_verify_plant = a_PlantMgr && a_PlantFind;
+    auto plant_ok = [&](const uint32_t k[3]) {
+        return (k[0] | k[1] | k[2]) != 0 && (!can_verify_plant || emig_plant_known(k));
+    };
     size_t existing_total = (pb && pe > pb) ? (size_t)((pe - pb) / 3) : 0;
     for (uint32_t* k = pb; k && k < pe; k += 3) {
-        if (emig_plant_known(k) && !has_key(plants, k))
+        if (plant_ok(k) && !has_key(plants, k))
             plants.push_back({k[0], k[1], k[2]});
     }
     bool need_plants = plants.size() < 3 || plants.size() < existing_total;
@@ -1601,11 +1641,12 @@ static void ensure_emigrated_eco(void* new_rec, uint32_t orig_home_planet)
         uint32_t *ob = nullptr, *oe = nullptr;
         if (orig_rec && orig_rec != new_rec && emig_key_vec_bounds(orig_rec, 0xBC, ob, oe)) {
             for (uint32_t* k = ob; k && k < oe && plants.size() < 9; k += 3)
-                if (emig_plant_known(k) && !has_key(plants, k))
+                if (plant_ok(k) && !has_key(plants, k))
                     plants.push_back({k[0], k[1], k[2]});
         }
         // Fallback to verified built-in base-game flora covering all 3 food-web size classes.
-        if (plants.size() < 3) {
+        // Require verified PlantCargo symbols before injecting fallback keys.
+        if (plants.size() < 3 && can_verify_plant) {
             static constexpr uint32_t kClasses[3] = {0x3A8BE428u, 0x029C388Au, 0x6D60A1CCu};
             for (uint32_t want_cls : kClasses) {
                 if (plants.size() >= 9)
@@ -2097,6 +2138,11 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
                 t);
         } else if (op == NPCREL_EARN_INF && spaceext::is_host() && rivals::valid_player(from) && from > 0 && val > 0 &&
                    val <= 100) {
+            double now = now_s();
+            auto it = g_inf_earn_peer_cd.find(from);
+            if (it != g_inf_earn_peer_cd.end() && now - it->second < kPeerInfEarnCooldownSecs)
+                return;
+            g_inf_earn_peer_cd[from] = now;
             rivals::grant_influence(from, val, txt.empty() ? "space" : txt);
         }
         return;
@@ -2113,7 +2159,7 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         s.dist_to_core = r.f32();
         uint32_t hs = r.u32();
         uint32_t hp = r.u32();
-        if (!r.ok())
+        if (!r.ok() || !sanitize_race_stats(s))
             return;
         g_race_stats[from] = s;
         g_guest_money[from] = s.money;
@@ -2145,12 +2191,39 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
                 (void*)(intptr_t)price);
         } else if (op == OP_GRANT_MONEY && from == 0 && !spaceext::is_host()) {
             int32_t amt = read_i32(r);
-            if (!r.ok() || amt <= 0 || amt > 99999999)
+            uint32_t seq = r.left() >= 4 ? r.u32() : 0u;
+            if (!r.ok() || amt <= 0 || amt > kMaxSpaceMoney)
                 return;
-            int64_t sum = (int64_t)g_queued_draft_money + amt;
-            g_queued_draft_money = sum > 99999999LL ? 99999999 : (int32_t)sum;
+            if (seq != 0) {
+                if (g_applied_draft_seqs.count(seq)) {
+                    net::Writer w;
+                    w.u8((uint8_t)OP_GRANT_MONEY_ACK);
+                    w.u32(seq);
+                    rivals::send_faction_to(0, rivals::Stage::Space, wire::rivals_faction::SK_STAGE_CUSTOM, w);
+                    return;
+                }
+                if (g_queued_draft_seq == seq)
+                    return;
+                g_queued_draft_money = amt;
+                g_queued_draft_seq = seq;
+            } else {
+                int64_t sum = (int64_t)g_queued_draft_money + amt;
+                g_queued_draft_money = sum > kMaxSpaceMoney ? kMaxSpaceMoney : (int32_t)sum;
+            }
             if (H && M)
-                H->log(M, SK_INFO, "space_rivals: queued +%d Space Sporebucks from Civ draft payout", (int)amt);
+                H->log(M, SK_INFO, "space_rivals: queued +%d Space Sporebucks from Civ draft payout (seq=%u)",
+                       (int)amt, (unsigned)seq);
+        } else if (op == OP_GRANT_MONEY_ACK && spaceext::is_host() && rivals::valid_player(from) && from > 0) {
+            uint32_t seq = r.u32();
+            if (!r.ok())
+                return;
+            if (g_draft_payout_tracker.on_ack(from, seq)) {
+                int32_t raw = rivals::take_pending_draft_payout_for(rivals::Stage::Civ, from);
+                g_draft_payouts++;
+                if (H && M)
+                    H->log(M, SK_INFO, "space_rivals: confirmed Civ draft payout ACK (raw=%d, seq=%u) from player %u",
+                           (int)raw, (unsigned)seq, (unsigned)from);
+            }
         } else if (op == OP_FINALE_SUMMARY && from == 0 && !spaceext::is_host()) {
             uint8_t first = r.u8();
             uint8_t win = r.u8();
@@ -2178,6 +2251,18 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
                 if (!r.ok())
                     return;
                 g_homes.set(pid, sid, plid);
+            }
+            if (r.left() >= 1) {
+                uint8_t noff = r.u8();
+                if (r.ok() && noff <= kMaxOfflineProtectedHomes) {
+                    for (uint8_t i = 0; i < noff; i++) {
+                        uint32_t sid = r.u32();
+                        uint32_t plid = r.u32();
+                        if (!r.ok())
+                            return;
+                        g_homes.add_offline(sid, plid);
+                    }
+                }
             }
         } else if (op == OP_CORE_ENTERED && spaceext::is_host()) {
             uint8_t pid = r.u8();
@@ -2212,6 +2297,7 @@ static void disk_load_if_opened()
     if (loaded.decode(rec->data)) {
         g_emig_store = std::move(loaded);
         g_emig_store_world = w->world;
+        g_homes.sync_from_store(g_emig_store);
         if (H && M)
             H->log(M, SK_INFO, "space_rivals: loaded %u persisted guest emigration(s) for %s",
                    (unsigned)g_emig_store.by_key.size(), w->world.c_str());
@@ -2244,15 +2330,25 @@ static bool g_store_reg = store::add({kStoreFeature, disk_save, disk_adopt, [] {
 static void apply_queued_draft_money_task(void*)
 {
     g_draft_money_pending = false;
-    if (!active() || spaceext::is_host() || g_queued_draft_money <= 0)
+    if (!g_space_rivals_fix || spaceext::is_host() || !spaceext::in_space() || own_world::space_other() ||
+        g_queued_draft_money <= 0)
         return;
     void* emp = player_empire();
     if (!readable(emp, 0xD4) || !a_AddMoney)
         return;
     int32_t amt = g_queued_draft_money;
+    uint32_t seq = g_queued_draft_seq;
     g_queued_draft_money = 0;
+    g_queued_draft_seq = 0;
     thiscall<void>(a_AddMoney, emp, amt);
     g_draft_payouts++;
+    if (seq != 0) {
+        g_applied_draft_seqs.insert(seq);
+        net::Writer w;
+        w.u8((uint8_t)OP_GRANT_MONEY_ACK);
+        w.u32(seq);
+        rivals::send_faction_to(0, rivals::Stage::Space, wire::rivals_faction::SK_STAGE_CUSTOM, w);
+    }
     char b[160];
     snprintf(b, sizeof b,
              spaceext::russian() ? "Выплата драфта Цивилизации: +%d спорлингов!"
@@ -2260,15 +2356,20 @@ static void apply_queued_draft_money_task(void*)
              (int)amt);
     spaceext::notice(b);
     if (H && M)
-        H->log(M, SK_INFO, "space_rivals: applied +%d Space Sporebucks Civ draft payout", (int)amt);
+        H->log(M, SK_INFO, "space_rivals: applied +%d Space Sporebucks Civ draft payout (seq=%u)", (int)amt,
+               (unsigned)seq);
 }
 
-static void host_deliver_civ_draft_payouts()
+static void host_deliver_civ_draft_payouts(double now)
 {
-    if (!active() || !spaceext::is_host() || !spaceext::rivals() || !spaceext::connected())
+    if (!g_space_rivals_fix || !spaceext::is_host() || !spaceext::connected() || !rivals::enabled())
+        return;
+    bool want_rivals = stage_rivals_wanted();
+    if (!host_can_deliver_civ_draft_payout(spaceext::in_space(), want_rivals, spaceext::rivals()))
         return;
     const auto& dr = rivals::draft_state();
-    // Host payout (wait until spaceext::rivals() so initial split does not halve winner's bonus).
+    // Host payout (in Space Rivals, wait until spaceext::rivals() so initial split does not halve winner's bonus;
+    // in Space Together, deliver as soon as Host is in Space).
     if (dr.pending_payout[0] > 0 &&
         (dr.pending_payout_stage[0] == rivals::Stage::None || dr.pending_payout_stage[0] == rivals::Stage::Civ)) {
         void* emp = player_empire();
@@ -2290,7 +2391,8 @@ static void host_deliver_civ_draft_payouts()
             }
         }
     }
-    // Guest payouts (deliver once guest is connected and present in Space).
+    // Guest payouts: in Space Rivals gate on emigration ACK (g_emig_by_id[id].applied); hold pending_payout
+    // until guest sends OP_GRANT_MONEY_ACK so a disconnect/reload before apply never loses the payout.
     for (const auto& p : spaceext::ctx().sess->players()) {
         if (p.id == 0 || !rivals::valid_player(p.id))
             continue;
@@ -2301,21 +2403,24 @@ static void host_deliver_civ_draft_payouts()
             continue;
         if (!rivals::peer_reads_faction(p.id))
             continue;
-        bool guest_ready = (g_emig_by_id.count(p.id) && g_emig_by_id[p.id].applied) || spacemap::roster_of(p.id) != nullptr;
-        if (!guest_ready)
+        bool emig_applied = g_emig_by_id.count(p.id) && g_emig_by_id[p.id].applied;
+        bool has_roster = spacemap::roster_of(p.id) != nullptr;
+        if (!guest_ready_for_civ_draft_payout(want_rivals, emig_applied, has_roster))
             continue;
-        int32_t raw = rivals::take_pending_draft_payout_for(rivals::Stage::Civ, p.id);
-        int32_t amt = space_draft_payout_money(raw);
+        int32_t amt = space_draft_payout_money(dr.pending_payout[p.id]);
         if (amt <= 0)
+            continue;
+        uint32_t seq = 0;
+        if (!g_draft_payout_tracker.prepare_send(p.id, amt, now, seq))
             continue;
         net::Writer w;
         w.u8((uint8_t)OP_GRANT_MONEY);
         write_i32(w, amt);
+        w.u32(seq);
         if (rivals::send_faction_to(p.id, rivals::Stage::Space, wire::rivals_faction::SK_STAGE_CUSTOM, w)) {
-            g_draft_payouts++;
             if (H && M)
-                H->log(M, SK_INFO, "space_rivals: sent Civ draft payout raw=%d (+%d Sporebucks) to player %u",
-                       (int)raw, (int)amt, (unsigned)p.id);
+                H->log(M, SK_INFO, "space_rivals: sent Civ draft payout raw=%d (+%d Sporebucks, seq=%u) to player %u",
+                       (int)dr.pending_payout[p.id], (int)amt, (unsigned)seq, (unsigned)p.id);
         }
     }
 }
@@ -2348,6 +2453,22 @@ static void tick(double now)
         return;
     if (spaceext::is_host())
         disk_load_if_opened();
+
+    // Deliver pending Civ -> Space draft payouts in BOTH Space Rivals and Space Together.
+    // BUG-1625: wait until rivalry::budget_known() on Space Rivals guest so K_SET initial budget sync never wipes it.
+    if (spaceext::in_space() && rivals::enabled()) {
+        if (spaceext::is_host()) {
+            host_deliver_civ_draft_payouts(now);
+        } else if (g_queued_draft_money > 0 && !g_draft_money_pending && player_empire() &&
+                   guest_can_apply_civ_draft_payout(spaceext::in_space(), own_world::space_other(),
+                                                    stage_rivals_wanted(), spaceext::rivals(),
+                                                    rivalry::budget_known(), g_my_emig.valid(),
+                                                    g_emig_sm.home_created)) {
+            g_draft_money_pending = true;
+            H->run_outside_frame(apply_queued_draft_money_task, nullptr);
+        }
+    }
+
     if (!active())
         return;
 
@@ -2378,16 +2499,6 @@ static void tick(double now)
     // Ensure Space rivalry mode stays synced with rivals.h Space stage mode.
     if (spaceext::is_host() && !spaceext::rivals() && player_empire())
         rivals::sync_space_rivalry();
-
-    // Deliver pending Civ -> Space draft payouts once Space Rivals is active.
-    // BUG-1625: wait until rivalry::budget_known() on guest so K_SET initial budget sync never wipes the draft payout.
-    if (spaceext::is_host()) {
-        host_deliver_civ_draft_payouts();
-    } else if (g_queued_draft_money > 0 && !g_draft_money_pending && spaceext::rivals() && player_empire() &&
-               rivalry::budget_known() && (!g_my_emig.valid() || g_emig_sm.home_created)) {
-        g_draft_money_pending = true;
-        H->run_outside_frame(apply_queued_draft_money_task, nullptr);
-    }
 
     // Host assigns & syncs guest emigrations and protected homeworlds periodically.
     if (spaceext::is_host() && now >= g_next_host_sync) {
@@ -2475,6 +2586,8 @@ static void reset_world_state(const lifecycle::Ctx* ctx = nullptr)
     g_emig_unlock_pending = false;
     g_emig_teleport_retry_at = 0.0;
     g_emig_teleport_retries = 0;
+    g_core_star_id = 0;
+    g_core_scan_next = 0.0;
 
     // SP-17: clear g_homes and g_relinquished_* on a genuine stage change (both roles) or save switch
     // (host only; an emigrated guest's local save filename legitimately flips between host and new home).
@@ -2497,6 +2610,9 @@ LIFECYCLE_HOOK("space_rivals.world", lifecycle::kWorldChange, -35,
 // lifecycle-exempt: a Space feature (space_ext.h), run by spaceext::session_end_all from the spacecoop.session hook
 static void on_session_end()
 {
+    g_emig_store.by_key.clear();
+    g_emig_store_world.clear();
+    g_emig_store_serial = 0;
     g_emig_by_id.clear();
     g_guest_civ_cities.clear();
     g_my_emig = EmigrationRecord{};
@@ -2510,12 +2626,19 @@ static void on_session_end()
     g_last_emig_notice.clear();
     g_homes.clear();
     g_inf_earn_cd.clear();
+    g_inf_earn_peer_cd.clear();
+    g_peer_share_serial.clear();
     g_guest_money.clear();
     g_queued_draft_money = 0;
+    g_queued_draft_seq = 0;
+    g_applied_draft_seqs.clear();
+    g_draft_payout_tracker.clear();
     g_draft_money_pending = false;
     g_race_stats.clear();
     g_have_sent_stats = false;
     g_last_trickle = 0.0;
+    g_core_star_id = 0;
+    g_core_scan_next = 0.0;
     g_finale.reset();
     g_finale_summary.clear();
     reset_world_state();
@@ -2667,7 +2790,7 @@ static std::string status()
              (int)g_space_rivals_fix, (int)g_relinquish_clean_fix, (int)active(), (int)g_hooks_ok,
              hs == 0xFFFFFFFFu ? 0u : hs, hp == 0xFFFFFFFFu ? 0u : hp, (unsigned)hcities,
              (int)(g_emig_sm.applied_planet != 0), g_relinquished_host_home_planet, (int)g_emig_sm.teleported,
-             (unsigned)g_homes.homes.size(), g_buster_blocked, g_capture_blocked, g_city_hp_restored,
+             (unsigned)g_homes.total_count(), g_buster_blocked, g_capture_blocked, g_city_hp_restored,
              g_civ_vehicles_swept, g_civ_cities_unified, g_emig_unlocks_applied, g_inf_applied, g_draft_payouts,
              (int)g_finale.awarded, (unsigned)g_finale.first_player, (unsigned)g_finale.winner);
     return buf;
@@ -2689,6 +2812,10 @@ static std::string debug(const std::vector<std::string>& a)
         char b[128];
         for (const auto& [pid, h] : g_homes.homes) {
             snprintf(b, sizeof b, "home player=%u star=%u planet=%08X\n", (unsigned)pid, h.star_id, h.planet_id);
+            out += b;
+        }
+        for (const auto& [plid, h] : g_homes.offline_homes) {
+            snprintf(b, sizeof b, "home offline star=%u planet=%08X\n", h.star_id, h.planet_id);
             out += b;
         }
         return out.empty() ? "no homes\n" : out;

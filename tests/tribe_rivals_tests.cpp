@@ -899,6 +899,163 @@ static void test_wp3_rts_exp_and_fuzz_fixes()
     CHECK(normalize_tribe_hut_tier(0u, 2, true) == 2u);
 }
 
+static void test_wp_d3_softlock_slot_reuse_away_baby_and_wire_bounds()
+{
+    printf("tribe_rivals: WP-D3 offline ruins, slot reuse stash, away baby food, and PvpHit bounds\n");
+
+    // H12-C1: NPC tribes conquered by a disconnected (!present) player are dead ruins, not free_npc
+    {
+        bool present[rivals::kMaxPlayers] = {true, false, false, false};
+        std::vector<uint32_t> npcs = {0xD1, 0xD2, 0xD3};
+        NpcRelations rels;
+        rels.set(0, 0xD1, NpcRel::Allied);
+        rels.mark_conquered(1, 0xD2);
+        rels.mark_conquered(1, 0xD3);
+        auto ev = evaluate_stage_end(npcs, present, rels);
+        CHECK(ev.win_needed == 2);
+        CHECK(ev.free_npc == 0);
+        CHECK(ev.subjugated[0] == 1);
+        CHECK(ev.winner == 0); // tie-breaker fires instead of permanent deadlock
+    }
+    // H12-C1 + H2-3: stashed offline player's conquered ruins also excluded from free_npc,
+    // while newcomer reusing slot 1 does NOT inherit conquered tribes or pack pets
+    {
+        NpcRelations rels;
+        rels.mark_conquered(1, 0xE1);
+        rels.mark_conquered(1, 0xE2);
+        rels.set(0, 0xE3, NpcRel::Allied);
+        rels.stash_player(1, "key_alice");
+        // Slot 1 is clean for newcomer Bob
+        CHECK(rels.get(1, 0xE1) == NpcRel::Neutral);
+        CHECK(rels.get(1, 0xE2) == NpcRel::Neutral);
+        CHECK(rels.is_conquered_by_any(0xE1));
+        CHECK(rels.is_conquered_by_any(0xE2));
+        CHECK(!rels.is_conquered_by_any(0xE3));
+        CHECK(!rels.restore_player(1, "key_bob"));
+        CHECK(rels.get(1, 0xE1) == NpcRel::Neutral);
+
+        bool present[rivals::kMaxPlayers] = {true, true, false, false};
+        std::vector<uint32_t> npcs = {0xE1, 0xE2, 0xE3};
+        auto ev = evaluate_stage_end(npcs, present, rels);
+        CHECK(ev.free_npc == 0);
+        CHECK(ev.subjugated[0] == 1 && ev.subjugated[1] == 0);
+        CHECK(ev.winner == 0);
+
+        // Original player Alice rejoins into slot 2 and recovers her conquered tribes
+        CHECK(rels.restore_player(2, "key_alice"));
+        CHECK(rels.get(2, 0xE1) == NpcRel::Conquered);
+        CHECK(rels.get(2, 0xE2) == NpcRel::Conquered);
+        CHECK(!rels.is_offline_conquered(0xE1));
+    }
+    // H12-C1 edge case: ALL NPC tribes conquered by offline player, sole remaining player has 0 subjugated
+    {
+        bool present[rivals::kMaxPlayers] = {true, false, false, false};
+        std::vector<uint32_t> npcs = {0xF1, 0xF2};
+        NpcRelations rels;
+        rels.mark_conquered(1, 0xF1);
+        rels.mark_conquered(1, 0xF2);
+        auto ev = evaluate_stage_end(npcs, present, rels);
+        CHECK(ev.free_npc == 0 && ev.winner == 0);
+    }
+    // H2-3: PackPetPlan stash/restore prevents newcomer slot reuse from inheriting pack pets
+    {
+        PackPetPlan pp;
+        record_pack_pets(pp, 1, {0x1111u, 0x2222u});
+        pp.stash_player(1, "key_alice");
+        CHECK(pp.species[1].empty() && !pp.spawned[1]);
+        CHECK(!pp.restore_player(1, "key_bob"));
+        CHECK(pp.species[1].empty());
+        CHECK(pp.restore_player(2, "key_alice"));
+        CHECK(pp.species[2].size() == 2 && pp.species[2][0] == 0x1111u);
+    }
+
+    // H13-1: read_pvp_hit bounds clamping prevents std::lround(1e20f) UB and oversized raids
+    {
+        auto roundtrip = [](PvpHitKind kind, float amt) {
+            net::Writer w;
+            write_pvp_hit(w, {1, 0, kind, 7, amt});
+            net::Reader r(w.data.data(), w.data.size());
+            PvpHitMsg out;
+            return read_pvp_hit(r, out);
+        };
+        CHECK(roundtrip(PvpHitKind::Member, 1000.0f));
+        CHECK(!roundtrip(PvpHitKind::Member, 1000.1f));
+        CHECK(!roundtrip(PvpHitKind::Member, 1e20f));
+        CHECK(!roundtrip(PvpHitKind::Member, 0.0f));
+        CHECK(!roundtrip(PvpHitKind::Member, -5.0f));
+        CHECK(!roundtrip(PvpHitKind::Member, std::nanf("")));
+        CHECK(!roundtrip(PvpHitKind::Member, std::numeric_limits<float>::infinity()));
+        CHECK(roundtrip(PvpHitKind::RaidFood, 25.0f));
+        CHECK(!roundtrip(PvpHitKind::RaidFood, 25.1f));
+        CHECK(!roundtrip(PvpHitKind::RaidFood, 1e20f));
+        CHECK(!roundtrip(PvpHitKind::RaidFood, 0.0f));
+    }
+
+    // H5-1: GuestAwayFoodState across Host editor enter/exit during 5-8 s baby incubation
+    {
+        // Case 1 (no double-charge): Host enters editor at 50 food, guest gathers +20 (70), clicks baby (-10 -> 60),
+        // Host returns BEFORE h_BabyBorn fires. Net delta must be +20 (Host: 50+20=70, then CMD_BABY -10 -> 60).
+        GuestAwayFoodState st;
+        int32_t host_food = 50;
+        int32_t guest_food = 50;
+        st.on_enter_away(guest_food, 10.0);
+        guest_food += 20; // 70
+        guest_food -= 10; // 60 (local Add Baby click)
+        st.on_baby_click(12.0);
+        bool had_buy = false;
+        int32_t net_delta = st.on_leave_away(guest_food, 14.0, &had_buy);
+        CHECK(net_delta == 20 && !had_buy);
+        host_food += net_delta; // 70
+        CHECK(st.consume_baby_born(17.2));
+        host_food -= 10; // CMD_BABY on Host
+        CHECK(host_food == 60 && st.pending_baby_food == 0);
+    }
+    {
+        // Case 2 (no free baby): Guest clicks baby while Host is live (50 -> 40 local, Host still 50),
+        // Host enters editor BEFORE h_BabyBorn fires, h_BabyBorn fires while away -> pre_delta must be 0,
+        // net_delta on return must be 0, Host deducts -10 via BuyMember -> 40.
+        GuestAwayFoodState st;
+        int32_t host_food = 50;
+        int32_t guest_food = 50;
+        guest_food -= 10; // 40
+        st.on_baby_click(10.0);
+        st.on_enter_away(guest_food, 11.0);
+        CHECK(st.base == 50);
+        int32_t pre = st.on_away_baby_born(guest_food, 15.2);
+        CHECK(pre == 0);
+        host_food += pre;
+        host_food -= 10; // queued BuyMember
+        bool had_buy = false;
+        int32_t net_delta = st.on_leave_away(guest_food, 17.0, &had_buy);
+        CHECK(net_delta == 0 && had_buy);
+        host_food += net_delta;
+        CHECK(host_food == 40 && st.pending_baby_food == 0);
+    }
+    {
+        // Case 3: 2 babies queued while away + +20 gathered; baby #1 hatches away, Host returns before baby #2 hatches
+        GuestAwayFoodState st;
+        int32_t host_food = 50;
+        int32_t guest_food = 50;
+        st.on_enter_away(guest_food, 10.0);
+        guest_food += 20; // 70
+        guest_food -= 10; // 60 (baby #1 click)
+        st.on_baby_click(12.0);
+        guest_food -= 10; // 50 (baby #2 click)
+        st.on_baby_click(13.0);
+        int32_t pre1 = st.on_away_baby_born(guest_food, 17.2);
+        CHECK(pre1 == 20 && st.pending_baby_food == 10);
+        host_food += pre1;
+        host_food -= 10; // BuyMember #1 -> 60
+        bool had_buy = false;
+        int32_t net_delta = st.on_leave_away(guest_food, 17.8, &had_buy);
+        CHECK(net_delta == 0 && had_buy);
+        host_food += net_delta;
+        CHECK(st.consume_baby_born(18.2));
+        host_food -= 10; // CMD_BABY #2 -> 50
+        CHECK(host_food == 50 && st.pending_baby_food == 0);
+    }
+}
+
 int main()
 {
     test_pick_rival_tribe();
@@ -924,6 +1081,7 @@ int main()
     test_bug1608_local_notices_and_chief_ko_debounce();
     test_bug1620_guest_pop_cap_and_hut_tier();
     test_wp3_rts_exp_and_fuzz_fixes();
+    test_wp_d3_softlock_slot_reuse_away_baby_and_wire_bounds();
     if (g_fail) {
         printf("tribe_rivals_tests: %d FAILED\n", g_fail);
         return 1;

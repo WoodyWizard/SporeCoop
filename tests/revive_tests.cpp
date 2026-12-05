@@ -46,7 +46,14 @@ static void window_and_revive()
     Watch w;
     CHECK(begin_ok(w, 1) && !begin_ok(w, 0));
     w = {1, true, 100.0, -1, false};
-    CHECK(!begin_ok(w, 2)); // one at a time
+    CHECK(!begin_ok(w, 1)); // repeated K_DOWN for the same active knockout must not restart its timer
+    CHECK(!begin_ok(w, 0));
+    CHECK(begin_ok(w, 2)); // H10-A: strictly newer knockout replaces an orphaned active watch cleanly
+    Watch w_active_hi{5, true, 100.0, -1, false};
+    CHECK(!begin_ok(w_active_hi, 4) && !begin_ok(w_active_hi, 5) && begin_ok(w_active_hi, 6));
+    Watch w_active_wrap{0xFFFFFFFFu, true, 100.0, -1, false};
+    CHECK(!begin_ok(w_active_wrap, 0xFFFFFFFFu) && begin_ok(w_active_wrap, 1));
+    CHECK(K_CANCEL == 4);
     CHECK(step(w, false, 110, kWindowS) == Step::Waiting);
     CHECK(near((float)seconds_left(w, 110, kWindowS), 50));
     CHECK(step(w, true, 111, kWindowS) == Step::Waiting && near(revive_progress(w, 111), 0));

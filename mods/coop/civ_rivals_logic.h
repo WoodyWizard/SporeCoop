@@ -232,6 +232,29 @@ struct NationMemory {
         return false;
     }
 
+    // H12-C2: Offline RTS-06 reservation protects ONLY the disconnected player's capital (matched by
+    // remembered capital position, or first city if no cap_pos was recorded), leaving non-capital cities contestable.
+    bool is_reserved_offline_capital(uint32_t pol_id, const Vec3& city_pos, bool is_first_city) const
+    {
+        if (!pol_id)
+            return false;
+        for (const auto& [k, sv] : by_key) {
+            (void)k;
+            if (sv.pol_id != pol_id)
+                continue;
+            bool has_cap_pos = std::isfinite(sv.cap_pos.x) && std::isfinite(sv.cap_pos.y) &&
+                               std::isfinite(sv.cap_pos.z) &&
+                               (sv.cap_pos.x != 0.0f || sv.cap_pos.y != 0.0f || sv.cap_pos.z != 0.0f);
+            if (has_cap_pos) {
+                if (dist3(city_pos, sv.cap_pos) <= kCapitalMatchRadius)
+                    return true;
+            } else if (is_first_city) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void adopt(const std::string& from, const std::string& to)
     {
         if (from.empty() || to.empty() || from == to)
@@ -1111,6 +1134,7 @@ struct CityCounts {
     bool present[kMaxPlayers] = {};
     int free_npc_cities = 0;                // cities currently owned by non-player NPC nations
     int total_contestable = 0;              // free_npc_cities + sum(non_cap_cities)
+    bool allow_zero_contestable = true;     // H12-C2: allow tie-breaker when all non-capital cities are gone
 };
 
 struct StageWinEval {
@@ -1128,7 +1152,7 @@ inline int cities_needed_to_win(int total_contestable)
 inline StageWinEval evaluate_stage_win(const CityCounts& c)
 {
     StageWinEval out;
-    if (c.total_contestable <= 0)
+    if (c.total_contestable <= 0 && !(c.free_npc_cities == 0 && c.allow_zero_contestable))
         return out;
     int need = cities_needed_to_win(c.total_contestable);
     int best_non_cap = -1;
@@ -1139,7 +1163,7 @@ inline StageWinEval evaluate_stage_win(const CityCounts& c)
     for (int i = 0; i < kMaxPlayers; i++) {
         if (!c.present[i])
             continue;
-        if (c.non_cap_cities[i] >= need) {
+        if (c.total_contestable > 0 && c.non_cap_cities[i] >= need) {
             out.qualified[i] = true;
             if (!out.has_winner || c.non_cap_cities[i] > c.non_cap_cities[out.winner]) {
                 out.has_winner = true;

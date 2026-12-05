@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <set>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -79,6 +80,12 @@ static PersistedWorld g_persisted;
 static std::string g_persisted_world;
 static uint32_t g_store_serial = 0;
 static std::string g_slot_keys[kMaxPlayers]; // CORE-03: last stable store key per slot (survives peer erase before kPlayerLeave)
+struct SavedPayout {
+    int32_t amount = 0;
+    Stage stage = Stage::None;
+};
+static std::map<std::string, SavedPayout> g_saved_payout_by_key;        // H2-2: pending draft payouts preserved across disconnects
+static std::set<std::pair<Stage, std::string>> g_stage_rewarded_keys;   // H3: prevent duplicate stage-completion Chronicle points on rejoin
 static uint32_t g_race_world = 0;            // EARLY-04: last active planet/world id for race reset on world switch
 static std::string g_race_store_world;       // EARLY-04: last opened store world name (persists across Galaxy Menu)
 static Stage g_last_active_stage = Stage::None; // Remember stage while host is temporarily in kEdit/kEditor (SP-05)
@@ -276,6 +283,13 @@ static void persist_slot_before_leave(uint8_t id)
         }
         if (g_state.chronicle.totals[id] != 0 || g_persisted.chronicle_by_key.count(ka))
             g_persisted.chronicle_by_key[ka] = g_state.chronicle.totals[id];
+        if (g_state.draft.pending_payout[id] > 0) {
+            auto& sp = g_saved_payout_by_key[ka];
+            if (sp.stage != g_state.draft.pending_payout_stage[id])
+                sp.amount = 0;
+            sp.amount += g_state.draft.pending_payout[id];
+            sp.stage = g_state.draft.pending_payout_stage[id];
+        }
         if (C.sess) {
             for (const auto& p : C.sess->players()) {
                 uint8_t id_b = p.id;
@@ -312,6 +326,15 @@ static void apply_persisted_for_present_players()
                 g_state.chronicle.totals[id_a] = it->second;
             else
                 g_state.chronicle.totals[id_a] = 0; // CORE-03: reset newcomers absent from g_persisted
+            if (auto pit = g_saved_payout_by_key.find(ka); pit != g_saved_payout_by_key.end()) {
+                if (pit->second.amount > 0) {
+                    if (g_state.draft.pending_payout_stage[id_a] != pit->second.stage)
+                        g_state.draft.pending_payout[id_a] = 0;
+                    g_state.draft.pending_payout[id_a] += pit->second.amount;
+                    g_state.draft.pending_payout_stage[id_a] = pit->second.stage;
+                }
+                g_saved_payout_by_key.erase(pit);
+            }
         }
         for (size_t j = i + 1; j < ps.size(); j++) {
             uint8_t id_b = ps[j].id;
@@ -368,6 +391,8 @@ static void disk_load_if_opened()
             g_together_save_suppressed = false;
             g_persisted_world.clear();
             g_store_serial = 0;
+            g_saved_payout_by_key.clear();
+            g_stage_rewarded_keys.clear();
             if (g_state.config != g_lobby_config) {
                 g_state.config = g_lobby_config;
                 if (H && M && was_suppressed)
@@ -401,6 +426,8 @@ static void disk_load_if_opened()
         g_state.race.reset(current_stage());
         g_state.inf.reset_stage();
         g_state.draft.reset_active();
+        g_saved_payout_by_key.clear();
+        g_stage_rewarded_keys.clear();
         if (H && M && had_rivals)
             H->log(M, SK_INFO,
                    "rivals: existing Together save '%s' (%u records, no rivals.state): suppressing lobby Rivals preset (%s) so save is not contaminated (BUG-1579)",
@@ -430,6 +457,8 @@ static void disk_load_if_opened()
                 g_state.draft.reset_active();
                 g_state.rel.reset();
                 g_state.chronicle.reset();
+                g_saved_payout_by_key.clear();
+                g_stage_rewarded_keys.clear();
                 g_race_world = modes::current_world();
                 changed = true;
             }
@@ -459,6 +488,8 @@ static void disk_load_if_opened()
                 g_state.race.players[i].present = pres[i];
             g_state.inf.reset_stage();
             g_state.draft.reset_active();
+            g_saved_payout_by_key.clear();
+            g_stage_rewarded_keys.clear();
             g_race_world = modes::current_world();
         }
         g_store_reads++;
@@ -517,6 +548,23 @@ static void disk_adopt(const std::string& from, const std::string& to)
         if (e.player_key == from)
             e.player_key = to;
     }
+    if (auto it = g_saved_payout_by_key.find(from); it != g_saved_payout_by_key.end()) {
+        auto& dst = g_saved_payout_by_key[to];
+        if (dst.stage != it->second.stage)
+            dst.amount = 0;
+        dst.amount += it->second.amount;
+        dst.stage = it->second.stage;
+        g_saved_payout_by_key.erase(it);
+    }
+    std::vector<std::pair<Stage, std::string>> adopt_rewards;
+    for (const auto& rk : g_stage_rewarded_keys) {
+        if (rk.second == from)
+            adopt_rewards.push_back(rk);
+    }
+    for (const auto& rk : adopt_rewards) {
+        g_stage_rewarded_keys.erase(rk);
+        g_stage_rewarded_keys.insert({rk.first, to});
+    }
     apply_persisted_for_present_players();
     if (is_host())
         host_broadcast();
@@ -543,6 +591,8 @@ SESSION_STATE(
         g_store_serial = 0;
         for (int i = 0; i < kMaxPlayers; i++)
             g_slot_keys[i].clear();
+        g_saved_payout_by_key.clear();
+        g_stage_rewarded_keys.clear();
         g_race_world = 0;
         g_race_store_world.clear();
         g_last_active_stage = Stage::None;
@@ -558,7 +608,8 @@ SESSION_STATE(
     },
     []() -> size_t {
         return (g_have_snapshot ? 1 : 0) + (g_state.draft.active ? 1 : 0) + (g_state.race.catchup_active ? 1 : 0) +
-               g_state.rel.proposals.size() + g_state.rel.break_notices.size();
+               g_state.rel.proposals.size() + g_state.rel.break_notices.size() +
+               g_saved_payout_by_key.size() + g_stage_rewarded_keys.size();
     });
 
 // ---- Space rivalry sync helper ----
@@ -800,6 +851,8 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     g_store_serial = 0;
     for (int i = 0; i < kMaxPlayers; i++)
         g_slot_keys[i].clear();
+    g_saved_payout_by_key.clear();
+    g_stage_rewarded_keys.clear();
     g_race_world = 0;
     g_race_store_world.clear();
     g_last_active_stage = Stage::None;
@@ -960,6 +1013,8 @@ void on_player_leave(uint8_t id)
     bool race_ended = false;
     bool draft_ended = false;
     uint8_t race_winner = g_state.race.winner;
+    uint8_t draft_winner = g_state.draft.winner;
+    int32_t draft_payout = g_state.draft.winner_payout;
     if (valid_player(id)) {
         // CORE-03: persist departing player's state under their stable key before clearing their slot.
         persist_slot_before_leave(id);
@@ -976,13 +1031,23 @@ void on_player_leave(uint8_t id)
         race_winner = g_state.race.winner;
         if (g_state.draft.active) {
             bool was_active = g_state.draft.active;
-            g_state.draft.skip(id);
-            draft_ended = was_active && !g_state.draft.active;
+            draft_winner = g_state.draft.winner;
+            draft_payout = g_state.draft.winner_payout;
+            if (g_state.draft.winner == id) {
+                // H2-2: departing draft winner ends the active draft cleanly instead of pointing at a vacated slot.
+                g_state.draft.reset_active();
+                draft_ended = was_active;
+            } else {
+                g_state.draft.skip(id);
+                draft_ended = was_active && !g_state.draft.active;
+                draft_winner = g_state.draft.winner;
+                draft_payout = g_state.draft.winner_payout;
+            }
         }
         g_state.clear_player_slot(id);
     }
     host_broadcast(true);
-    if (race_ended) {
+    if (race_ended && valid_player(race_winner)) {
         std::string msg = "All remaining players finished! Ready to advance to the next stage.";
         emit_notice(msg);
         send_event_to_guests(wire::rivals::E_RACE, race_winner, 0, 0, msg);
@@ -992,7 +1057,7 @@ void on_player_leave(uint8_t id)
     if (draft_ended) {
         std::string msg = "Draft finished!";
         emit_notice(msg);
-        send_event_to_guests(wire::rivals::E_DRAFT, g_state.draft.winner, 0, g_state.draft.winner_payout, msg);
+        send_event_to_guests(wire::rivals::E_DRAFT, draft_winner, 0, draft_payout, msg);
     }
 }
 
@@ -1015,6 +1080,10 @@ void on_stage_change(uint32_t from_mode, uint32_t to_mode)
         uint32_t cur_world = modes::current_world();
         bool from_editor = (from_mode == modes::kEditor || from_mode == modes::kEdit);
         bool world_changed = !from_editor && cur_world != 0 && g_race_world != 0 && cur_world != g_race_world;
+        if (world_changed) {
+            g_saved_payout_by_key.clear();
+            g_stage_rewarded_keys.clear();
+        }
         if (cur_world != 0)
             g_race_world = cur_world;
         // BUG-1551 / EARLY-04: compare against g_state.race.stage so Stage -> Editor -> Stage never wipes race/inf,
@@ -1204,10 +1273,18 @@ uint8_t report_stage_complete(uint8_t player_id)
     if (rank > 0) {
         int32_t pts = rank == 1 ? kPtsStageWin : (rank == 2 ? kPtsSecond : (rank == 3 ? kPtsThird : 0));
         if (pts > 0) {
-            const char* reason = rank == 1 ? "stage win" : (rank == 2 ? "2nd place" : "3rd place");
-            if (g_state.chronicle.add_points(player_id, g_state.race.stage, pts, reason) && is_host() &&
-                !g_state.chronicle.history.empty()) {
-                g_state.chronicle.history.back().player_key = store::key_of(player_id);
+            std::string pkey = is_host() ? store::key_of(player_id) : std::string();
+            if (pkey.empty() && valid_player(player_id))
+                pkey = g_slot_keys[player_id];
+            bool already_rewarded = !pkey.empty() && g_stage_rewarded_keys.count({g_state.race.stage, pkey}) > 0;
+            if (!already_rewarded) {
+                const char* reason = rank == 1 ? "stage win" : (rank == 2 ? "2nd place" : "3rd place");
+                if (g_state.chronicle.add_points(player_id, g_state.race.stage, pts, reason) && is_host() &&
+                    !g_state.chronicle.history.empty()) {
+                    g_state.chronicle.history.back().player_key = pkey;
+                }
+                if (!pkey.empty())
+                    g_stage_rewarded_keys.insert({g_state.race.stage, pkey});
             }
         }
         char b[200];

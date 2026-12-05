@@ -30,6 +30,9 @@
 namespace world {
 void clear_peer_last_share(uint8_t peer);
 }
+namespace spacerivals {
+void on_peer_menu_or_share(uint8_t peer);
+}
 
 namespace coop_core {
 
@@ -595,9 +598,10 @@ void follow_phase(double now)
             r.joined_phase = false;
             r.share_at_join = true; // (a retry of it waits for needs_world again)
             std::string err;
-            if (world::share_with(id, err, g_save_on_share, r.join_serial))
+            if (world::share_with(id, err, g_save_on_share, r.join_serial)) {
+                spacerivals::on_peer_menu_or_share(id);
                 feed("sending the world to " + r.name);
-            else {
+            } else {
                 feed("cannot share the world: " + err);
                 share_failed(id, r.join_serial, false);
             }
@@ -660,9 +664,10 @@ void follow_phase(double now)
         r.joined_phase = false;
         r.share_at_join = false;
         std::string err;
-        if (world::share_with(id, err, g_save_on_share, r.join_serial))
+        if (world::share_with(id, err, g_save_on_share, r.join_serial)) {
+            spacerivals::on_peer_menu_or_share(id);
             feed((left_to_menu || other_world ? "back to the world: sending it to " : "next phase: sending the world to ") + r.name);
-        else {
+        } else {
             feed("cannot share the world: " + err);
             share_failed(id, r.join_serial, false);
         }
@@ -1059,8 +1064,10 @@ void setup_callbacks()
                 if (!world::share_with(p.id, err, save, r.join_serial)) {
                     feed("cannot share the world: " + err);
                     share_failed(p.id, r.join_serial, false);
-                } else
+                } else {
+                    spacerivals::on_peer_menu_or_share(p.id);
                     feed("sending the world to " + p.name);
+                }
             }
         }
     };
@@ -1534,6 +1541,8 @@ void setup_callbacks()
         r.id = s.id;
         if (r.name.empty())
             r.name = g_sess.name_of(s.id);
+        if (g_sess.role() == net::Role::Host && s.mode == modes::kMenu)
+            spacerivals::on_peer_menu_or_share(s.id);
         r.buf.push(s, H->time_seconds());
     };
     g_sess.cb.chat = [](uint8_t id, const std::string& t) {
@@ -1654,9 +1663,10 @@ int share_all()
     }
     for (auto& p : g_sess.players()) {
         std::string err;
-        if (p.id != 0 && world::share_with(p.id, err, g_save_on_share && g_adapter))
+        if (p.id != 0 && world::share_with(p.id, err, g_save_on_share && g_adapter)) {
+            spacerivals::on_peer_menu_or_share(p.id);
             n++;
-        else if (p.id != 0)
+        } else if (p.id != 0)
             feed("cannot share the world: " + err);
     }
     return n;

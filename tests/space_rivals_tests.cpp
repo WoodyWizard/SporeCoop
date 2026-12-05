@@ -627,6 +627,157 @@ static void test_wp4_space_fixes()
           "malformed/self/out-of-range proposals ignored");
 }
 
+static void test_wave_de_fixes()
+{
+    printf("space_rivals: Wave D+E fixes (H2-4 slot reuse, H13-3 SK_PROGRESS, H16-3/4 draft payout ACK)\n");
+    using namespace spacerivals;
+
+    // H2-4: HomeProtectionTable preserves offline player homeworld across slot reuse and EmigrationStore sync
+    {
+        HomeProtectionTable tbl;
+        tbl.set(0, 100, 1001);
+        tbl.set(1, 200, 2001); // Alice in slot 1
+
+        // Alice disconnects and Bob reuses slot 1 with home (300, 3001)
+        tbl.set(1, 300, 3001);
+        uint8_t owner = 0;
+        CHECK(tbl.is_protected_planet(2001, &owner) && owner == 255,
+              "displaced offline home planet remains protected after slot reuse");
+        CHECK(tbl.is_protected_star(200, &owner) && owner == 255,
+              "displaced offline home star remains protected after slot reuse");
+        CHECK(tbl.should_block_tool(kToolPlanetBuster, 2001, &owner) && owner == 255,
+              "Planet Buster blocked on offline player's homeworld");
+        CHECK(tbl.should_block_capture(200, 2001, false, &owner) && owner == 255,
+              "capture blocked on offline player's homeworld");
+        CHECK(tbl.is_protected_planet(3001, &owner) && owner == 1,
+              "new slot 1 player's homeworld is also protected");
+        CHECK(tbl.total_count() == 3, "total_count includes active and offline protected homes");
+
+        // mark_offline moves active slot home into offline_homes without dropping protection
+        tbl.mark_offline(1);
+        CHECK(tbl.homes.count(1) == 0, "mark_offline removes active slot entry");
+        CHECK(tbl.is_protected_planet(3001, &owner) && owner == 255,
+              "mark_offline preserves planet protection");
+        CHECK(tbl.is_protected_star(300, &owner) && owner == 255,
+              "mark_offline preserves star protection");
+
+        // Reconnecting Alice into slot 2 promotes 2001 back to active and deduplicates offline_homes
+        tbl.set(2, 200, 2001);
+        CHECK(tbl.is_protected_planet(2001, &owner) && owner == 2,
+              "reconnected player's homeworld promoted back to active slot 2");
+        CHECK(tbl.offline_homes.count(2001) == 0, "reconnected home removed from offline_homes");
+
+        // sync_from_store imports persisted emigrations as offline protected homes
+        EmigrationStore st;
+        EmigrationRecord rec;
+        rec.orig_home_star = 100;
+        rec.orig_home_planet = 1001;
+        rec.new_home_star = 400;
+        rec.new_home_planet = 4001;
+        st.by_key["charlie"] = rec;
+        tbl.sync_from_store(st);
+        CHECK(tbl.is_protected_planet(4001, &owner) && owner == 255,
+              "sync_from_store protects persisted offline guest homeworld");
+        CHECK(tbl.is_protected_star(400, &owner) && owner == 255,
+              "sync_from_store protects persisted offline guest home star");
+        CHECK(tbl.offline_homes.count(1001) == 0, "already-active host home not duplicated in offline_homes");
+    }
+
+    // H13-3: SK_PROGRESS NaN/Inf/out-of-range rejection and money clamping
+    {
+        SpaceRaceStats ok_s;
+        ok_s.money = 50000;
+        ok_s.dist_to_core = 1234.5f;
+        CHECK(sanitize_race_stats(ok_s) && ok_s.money == 50000 && std::fabs(ok_s.dist_to_core - 1234.5f) < 1e-3f,
+              "valid SK_PROGRESS accepted unchanged");
+
+        SpaceRaceStats neg_money;
+        neg_money.money = -500;
+        neg_money.dist_to_core = 0.0f;
+        CHECK(sanitize_race_stats(neg_money) && neg_money.money == 0, "negative money clamped to 0");
+
+        SpaceRaceStats huge_money;
+        huge_money.money = 2000000000;
+        huge_money.dist_to_core = kMaxDistToCore;
+        CHECK(sanitize_race_stats(huge_money) && huge_money.money == kMaxSpaceMoney,
+              "huge money clamped to kMaxSpaceMoney");
+
+        SpaceRaceStats nan_d;
+        nan_d.dist_to_core = std::numeric_limits<float>::quiet_NaN();
+        CHECK(!sanitize_race_stats(nan_d), "NaN dist_to_core rejected");
+
+        SpaceRaceStats inf_d;
+        inf_d.dist_to_core = std::numeric_limits<float>::infinity();
+        CHECK(!sanitize_race_stats(inf_d), "+Inf dist_to_core rejected");
+
+        SpaceRaceStats ninf_d;
+        ninf_d.dist_to_core = -std::numeric_limits<float>::infinity();
+        CHECK(!sanitize_race_stats(ninf_d), "-Inf dist_to_core rejected");
+
+        SpaceRaceStats neg_d;
+        neg_d.dist_to_core = -0.1f;
+        CHECK(!sanitize_race_stats(neg_d), "negative dist_to_core rejected");
+
+        SpaceRaceStats huge_d;
+        huge_d.dist_to_core = 1.5e6f;
+        CHECK(!sanitize_race_stats(huge_d), "dist_to_core > 1e6 rejected");
+    }
+
+    // H16-3/4: Civ->Space draft payout delivery (Together + Rivals) and ACKed retry tracker
+    {
+        // Host delivery gate: Space Together requires only in_space(); Space Rivals waits for space_rivals_active
+        CHECK(!host_can_deliver_civ_draft_payout(false, false, false), "host outside Space cannot deliver");
+        CHECK(host_can_deliver_civ_draft_payout(true, false, false),
+              "host delivers Civ draft payout in Space Together without Space Rivals");
+        CHECK(!host_can_deliver_civ_draft_payout(true, true, false),
+              "host in Space Rivals waits for spaceext::rivals() split before delivering");
+        CHECK(host_can_deliver_civ_draft_payout(true, true, true),
+              "host delivers Civ draft payout once Space Rivals is active");
+
+        // Guest readiness on Host: Space Rivals strictly gates on emig_applied (not roster_of alone)
+        CHECK(!guest_ready_for_civ_draft_payout(true, false, true),
+              "Space Rivals guest with roster but unapplied emigration is NOT ready for payout");
+        CHECK(guest_ready_for_civ_draft_payout(true, true, false),
+              "Space Rivals guest with emig_applied is ready for payout");
+        CHECK(guest_ready_for_civ_draft_payout(false, false, true),
+              "Space Together guest with roster is ready for payout");
+        CHECK(!guest_ready_for_civ_draft_payout(false, false, false),
+              "Space Together guest without roster waits");
+
+        // Guest local apply gate
+        CHECK(guest_can_apply_civ_draft_payout(true, false, false, false, false, false, false),
+              "Space Together guest applies payout immediately without budget_known or rivals");
+        CHECK(!guest_can_apply_civ_draft_payout(true, true, false, false, false, false, false),
+              "guest in personal Space save (space_other) never applies host Civ payout");
+        CHECK(!guest_can_apply_civ_draft_payout(true, false, true, true, false, true, true),
+              "Space Rivals guest waits for budget_known");
+        CHECK(!guest_can_apply_civ_draft_payout(true, false, true, true, true, true, false),
+              "Space Rivals guest waits for emigration home_created");
+        CHECK(guest_can_apply_civ_draft_payout(true, false, true, true, true, true, true),
+              "Space Rivals guest applies once budget_known and emigrated");
+
+        // DraftPayoutTracker ACK + retry + disconnect preservation
+        DraftPayoutTracker tr;
+        uint32_t seq1 = 0, seq2 = 0;
+        CHECK(tr.prepare_send(1, 15000, 10.0, seq1) && seq1 == 1, "first send allocates seq 1");
+        CHECK(!tr.prepare_send(1, 15000, 12.0, seq2), "no retry before cooldown elapses");
+        CHECK(tr.prepare_send(1, 15000, 15.0, seq2) && seq2 == seq1,
+              "retry after cooldown reuses same seq so guest deduplicates");
+        CHECK(!tr.on_ack(1, 999), "wrong seq ACK rejected");
+        CHECK(tr.inflight.count(1) == 1, "inflight retained after bad ACK");
+
+        // Guest disconnects before ACKing -> inflight cleared, pending_payout stays intact for rejoin
+        tr.on_leave(1);
+        CHECK(tr.inflight.count(1) == 0, "disconnect clears inflight entry");
+        uint32_t seq3 = 0;
+        CHECK(tr.prepare_send(1, 15000, 20.0, seq3) && seq3 == 2,
+              "rejoined guest gets fresh seq for preserved payout");
+        CHECK(tr.on_ack(1, seq3), "matching ACK consumes inflight payout");
+        CHECK(!tr.on_ack(1, seq3), "duplicate ACK ignored");
+        CHECK(tr.inflight.empty(), "inflight empty after ACK");
+    }
+}
+
 int main()
 {
     test_r5_emigration_filtering_and_scoring();
@@ -641,6 +792,7 @@ int main()
     test_city_surface_orientation_and_civ_cleanup();
     test_emigration_starter_and_colony_unlock();
     test_wp4_space_fixes();
+    test_wave_de_fixes();
     printf("space_rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -214,6 +214,11 @@ inline bool should_strip_pack_on_save(bool fix, bool is_host, bool creature_stag
     return fix && is_host && creature_stage && has_guest_members;
 }
 
+inline bool should_strip_guest_pack_on_save(bool fix, bool is_guest, bool creature_stage, bool has_guest_proxies)
+{
+    return fix && is_guest && creature_stage && has_guest_proxies;
+}
+
 // ---------------- BUG-1624: guest social arc scaling, proxy anim isolation, and prompt clarity ----------------
 // SocialMeter_AddSegment (0xE33A70) multiplies its frac argument by the FULL arc span ([+0x40] - [+0x3C]),
 // not half; each of the two converging bars (bar 0 left, bar 1 right) therefore takes half of the progress delta.

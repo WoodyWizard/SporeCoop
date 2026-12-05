@@ -556,13 +556,16 @@ inline void write_pvp_hit(net::Writer& w, const PvpHitMsg& m)
     w.u8(m.type);
 }
 
+constexpr uint8_t kMaxPvpHitDmg = 10;
+
 inline bool read_pvp_hit(net::Reader& r, PvpHitMsg& out)
 {
     uint8_t att = r.u8();
     uint8_t vic = r.u8();
     uint8_t dmg = r.u8();
     uint8_t type = r.u8();
-    if (!r.ok() || !rivals::valid_player(att) || !rivals::valid_player(vic) || att == vic || dmg == 0)
+    if (!r.ok() || !rivals::valid_player(att) || !rivals::valid_player(vic) || att == vic || dmg == 0 ||
+        dmg > kMaxPvpHitDmg)
         return false;
     out = {att, vic, dmg, type};
     return true;

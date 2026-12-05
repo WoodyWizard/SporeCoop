@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <set>
 #include <string>
@@ -32,7 +33,9 @@
 #include "fixes.h"
 #include "game.h"
 #include "lifecycle.h"
+#include "own_world.h"
 #include "space_ext.h"
+#include "space_rivals.h"
 #include "sporekit_game.hpp"
 #include "wire/space_eco.h"
 
@@ -71,7 +74,7 @@ template <typename T>
 static T& F(void* p, uintptr_t off) { return *(T*)((uint8_t*)p + off); }
 
 constexpr double kTick = 0.5, kSendGap = 1.0, kDirtyFor = 30.0;
-constexpr size_t kKeptMax = 64, kPendingMax = 128;
+constexpr size_t kKeptMax = 64, kPendingMax = 128, kSpotPlanetsMax = 256, kPosMax = 1024;
 constexpr double kOwedAfter = 3.0; // s on the planet before an owed herd (the planet entry made its own)
 
 static bool g_applying;
@@ -82,6 +85,7 @@ static uint32_t g_dirty_place;                  // PlanetID | 0x40000000 of the 
 static double g_dirty_until, g_last_send, g_last_tick;
 static std::vector<we::Species> g_sent_p, g_sent_a; // what went out last for g_dirty_place
 static std::map<std::string, std::array<float, 3>> g_pos; // planet:species key -> where the own drop put it
+static std::deque<std::string> g_pos_order;               // FIFO eviction order for g_pos (capped at kPosMax)
 static std::map<uint32_t, we::Eco> g_kept;     // host: the latest lists of each planet (PlanetID)
 static std::map<uint32_t, double> g_kept_t;
 static std::map<uint32_t, we::Eco> g_pending;  // lists for a planet not generated here yet / outside Space
@@ -95,6 +99,7 @@ struct Spot {
     bool animal = false;
 };
 static std::map<uint32_t, std::vector<Spot>> g_spot_list;
+static std::map<uint32_t, double> g_spot_t; // last-touched timestamp for g_spot_list / g_done eviction
 struct Done {
     void* terrain = nullptr;
     std::set<std::string> ids;
@@ -147,12 +152,12 @@ static std::string spot_id(const we::Species& s)
 static void* active_planet()
 {
     void* p = a_ActivePlanet ? cdecl_call<void*>(a_ActivePlanet) : nullptr;
-    return p && !IsBadReadPtr(p, 0x158) ? p : nullptr;
+    return p && skg::readable(p, 0x158) ? p : nullptr;
 }
 static void* record_of(void* planet)
 {
     void* r = planet ? F<void*>(planet, 0x13C) : nullptr;
-    return r && !IsBadReadPtr(r, 0x1B0) ? r : nullptr;
+    return r && skg::readable(r, 0x1B0) ? r : nullptr;
 }
 static uint32_t my_place() { return spaceext::ctx().my_place ? spaceext::ctx().my_place() : 0; }
 
@@ -165,10 +170,10 @@ static void* record_checked(uint32_t id)
         return nullptr;
     void* star = spacecoop::star_record(id & 0xFFFFFFu);
     uint32_t i = (id >> 24) & 0x3Fu;
-    if (!star || IsBadReadPtr(star, 0xB0) || i >= F<uint8_t>(star, 0xAC))
+    if (!star || !skg::readable(star, 0xB0) || i >= F<uint8_t>(star, 0xAC))
         return nullptr;
     void* r = thiscall<void*>(a_GetPlanetRec, sm, id & 0x3FFFFFFFu);
-    return r && !IsBadReadPtr(r, 0x1B0) && F<uint32_t>(r, 0x184) == (id & 0x3FFFFFFFu) ? r : nullptr;
+    return r && skg::readable(r, 0x1B0) && F<uint32_t>(r, 0x184) == (id & 0x3FFFFFFFu) ? r : nullptr;
 }
 
 // a record's key vector (+0xBC plants, +0xD0 animals): begin / end, null when it does not look like one
@@ -179,7 +184,7 @@ static bool vec_of(void* rec, uintptr_t off, uint32_t*& b, uint32_t*& e)
     if (!b || !e)
         return b == e; // empty
     size_t n = (size_t)((uint8_t*)e - (uint8_t*)b);
-    return e >= b && n % 12 == 0 && n / 12 <= 64 && !IsBadReadPtr(b, n ? n : 1);
+    return e >= b && n % 12 == 0 && n / 12 <= 64 && skg::readable(b, n ? n : 1);
 }
 static std::vector<we::Species> list_of(void* rec, uintptr_t off)
 {
@@ -223,22 +228,20 @@ static bool has(const std::vector<we::Species>& v, const wire::Key3& k)
 }
 
 // B9b: check whether a plant species key resolves to a valid template in this game's local DB.
+// Require verified PlantCargo symbols before accepting fallback plant keys.
 static bool plant_known(const wire::Key3& k, uint32_t* out_class = nullptr)
 {
-    if (!valid_key(k.v))
+    if (!valid_key(k.v) || !a_PlantMgr || !a_PlantFind)
         return false;
-    if (a_PlantMgr && a_PlantFind) {
-        void* mgr = cdecl_call<void*>(a_PlantMgr);
-        if (!mgr)
-            return false;
-        uint32_t kk[3] = {k.v[0], k.v[1], k.v[2]};
-        void* tpl = thiscall<void*>(a_PlantFind, mgr, kk);
-        if (!tpl)
-            return false;
-        if (out_class)
-            *out_class = a_PlantClass ? thiscall<uint32_t>(a_PlantClass, tpl) : 0u;
-        return true;
-    }
+    void* mgr = cdecl_call<void*>(a_PlantMgr);
+    if (!mgr)
+        return false;
+    uint32_t kk[3] = {k.v[0], k.v[1], k.v[2]};
+    void* tpl = thiscall<void*>(a_PlantFind, mgr, kk);
+    if (!tpl)
+        return false;
+    if (out_class)
+        *out_class = a_PlantClass ? thiscall<uint32_t>(a_PlantClass, tpl) : 0u;
     return true;
 }
 
@@ -260,6 +263,8 @@ static void remember_known_plants(void* rec)
 
 static wire::Key3 pick_fallback_plant(uint32_t want_class, const std::vector<we::Species>& avoid)
 {
+    if (!a_PlantMgr || !a_PlantFind)
+        return {};
     auto try_key = [&](const wire::Key3& k, bool strict_class) -> bool {
         if (has(avoid, k))
             return false;
@@ -341,8 +346,8 @@ static void place_pos(const we::Species& s, float out[3])
     }
     out[0] = 0, out[1] = 0, out[2] = 100.f;
     void* mgr = a_PlayerUFOGet ? cdecl_call<void*>(a_PlayerUFOGet) : nullptr;
-    void* u = mgr && !IsBadReadPtr(mgr, 0x44) ? F<void*>(mgr, 0x40) : nullptr;
-    if (u && !IsBadReadPtr(u, 0x44)) {
+    void* u = mgr && skg::readable(mgr, 0x44) ? F<void*>(mgr, 0x40) : nullptr;
+    if (u && skg::readable(u, 0x44)) {
         float* p = &F<float>(u, 0x38);
         if (std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]) &&
             std::fabs(p[0]) + std::fabs(p[1]) + std::fabs(p[2]) > 1.f)
@@ -353,9 +358,44 @@ static void place_pos(const we::Species& s, float out[3])
 // ---- hooks: the own placement ----
 using Add_t = int(SK_THISCALL*)(void*, const uint32_t*, const float*, int);
 static Add_t o_AddPlant, o_AddAnimal;
+static void evict_spot_tables(uint32_t keep_planet)
+{
+    while (g_spot_list.size() > kSpotPlanetsMax) {
+        uint32_t victim = 0;
+        if (!g_spot_t.empty()) {
+            auto old = std::min_element(g_spot_t.begin(), g_spot_t.end(),
+                                        [](const auto& a, const auto& b) { return a.second < b.second; });
+            victim = old->first;
+            g_spot_t.erase(old);
+        } else {
+            victim = g_spot_list.begin()->first;
+        }
+        if (victim == keep_planet && g_spot_list.size() > 1) {
+            for (const auto& [pid, _] : g_spot_list) {
+                if (pid != keep_planet) {
+                    victim = pid;
+                    break;
+                }
+            }
+            g_spot_t.erase(victim);
+        }
+        g_spot_list.erase(victim);
+        g_done.erase(victim);
+    }
+    while (g_done.size() > kSpotPlanetsMax) {
+        auto it = g_done.begin();
+        if (it->first == keep_planet && g_done.size() > 1)
+            ++it;
+        uint32_t victim = it->first;
+        g_done.erase(it);
+        g_spot_t.erase(victim);
+    }
+}
+
 static void note_own(void* terrain, const uint32_t* key, const float* pos, int player)
 {
-    if (g_applying || !(player & 0xFF) || !g_fix || !spaceext::in_space() || !spaceext::connected() || !valid_key(key))
+    if (g_applying || !(player & 0xFF) || !g_fix || !spaceext::in_space() || !spaceext::connected() ||
+        own_world::space_other() || !valid_key(key))
         return;
     void* p = active_planet();
     if (!p || F<void*>(p, 0x154) != terrain)
@@ -366,14 +406,27 @@ static void note_own(void* terrain, const uint32_t* key, const float* pos, int p
     wire::Key3 k;
     memcpy(k.v, key, 12);
     if (pos && std::isfinite(pos[0]) && std::isfinite(pos[1]) && std::isfinite(pos[2])) {
-        g_pos[pos_key(place, k)] = {pos[0], pos[1], pos[2]};
+        std::string pk = pos_key(place, k);
+        if (!g_pos.count(pk)) {
+            while (g_pos.size() >= kPosMax && !g_pos_order.empty()) {
+                g_pos.erase(g_pos_order.front());
+                g_pos_order.pop_front();
+            }
+            while (g_pos.size() >= kPosMax && !g_pos.empty())
+                g_pos.erase(g_pos.begin());
+            g_pos_order.push_back(pk);
+        }
+        g_pos[pk] = {pos[0], pos[1], pos[2]};
         we::Species s;
         s.key = k;
         memcpy(s.pos, pos, sizeof s.pos);
-        auto& d = g_done[place & 0x3FFFFFFFu]; // the own spot is in this terrain already
+        uint32_t pid = place & 0x3FFFFFFFu;
+        auto& d = g_done[pid]; // the own spot is in this terrain already
         if (d.terrain != terrain)
             d = Done{terrain, {}};
         d.ids.insert(spot_id(s));
+        g_spot_t[pid] = H ? H->time_seconds() : 0.0;
+        evict_spot_tables(pid);
     }
     if (g_dirty_place != place)
         g_sent_p.clear(), g_sent_a.clear();
@@ -418,7 +471,7 @@ static void send_eco(const we::Eco& m)
 
 static void send_tick(double now)
 {
-    if (!g_dirty_place || now > g_dirty_until || now - g_last_send < kSendGap)
+    if (own_world::space_other() || !g_dirty_place || now > g_dirty_until || now - g_last_send < kSendGap)
         return;
     void* rec = record_checked(g_dirty_place & 0x3FFFFFFFu); // also right after the ship left the planet
     if (!rec)
@@ -464,7 +517,7 @@ static void* drop_animal(const wire::Key3& key, const float* at)
 {
     void* mgr = a_HerdMgr ? cdecl_call<void*>(a_HerdMgr) : nullptr;
     void* prof = game::species_by_key({key.v[0], key.v[1], key.v[2]});
-    if (!mgr || !a_DropAnimal || !prof || IsBadReadPtr(prof, 0x60C))
+    if (!mgr || !a_DropAnimal || !prof || !skg::readable(prof, 0x60C))
         return nullptr;
     float pos[3] = {at[0], at[1], at[2]};
     net::Vec3 p{pos[0], pos[1], pos[2]};
@@ -528,6 +581,7 @@ static uint8_t* grid_cell(void* terrain, const float* q, int* index)
 static void note_spots(const we::Eco& m)
 {
     auto& v = g_spot_list[m.planet];
+    g_spot_t[m.planet] = H ? H->time_seconds() : 0.0;
     for (int animal = 0; animal < 2; animal++)
         for (auto& s : animal ? m.animals : m.plants) {
             if (!has_pos(s))
@@ -538,6 +592,7 @@ static void note_spots(const we::Eco& m)
             else if (v.size() < 2 * we::kMaxSpecies)
                 v.push_back({s, animal != 0});
         }
+    evict_spot_tables(m.planet);
 }
 
 // this game is on that planet: each spot's species put into the terrain cell of the spot through the game's own
@@ -547,9 +602,11 @@ static void put_spots(uint32_t planet, void* p, void* rec, bool live)
 {
     auto it = g_spot_list.find(planet);
     void* terrain = p ? F<void*>(p, 0x154) : nullptr;
-    if (it == g_spot_list.end() || !terrain || IsBadReadPtr(terrain, 0x2034) || !a_AddPlant || !a_AddAnimal)
+    if (it == g_spot_list.end() || !terrain || !skg::readable(terrain, 0x2034) || !a_AddPlant || !a_AddAnimal)
         return;
     auto& d = g_done[planet];
+    g_spot_t[planet] = H ? H->time_seconds() : 0.0;
+    evict_spot_tables(planet);
     if (d.terrain != terrain)
         d = Done{terrain, {}};
     auto have_p = list_of(rec, 0xBC), have_a = list_of(rec, 0xD0);
@@ -579,7 +636,7 @@ static void put_spots(uint32_t planet, void* p, void* rec, bool live)
 // true: applied (or nothing to do); false: not possible now (pending)
 static bool try_apply(const we::Eco& m_in)
 {
-    if (!spaceext::in_space())
+    if (!spaceext::in_space() || own_world::space_other())
         return false;
     we::Eco m = m_in;
     sanitize_plants(m.plants, m.planet);
@@ -589,7 +646,7 @@ static bool try_apply(const we::Eco& m_in)
         // on that planet: the missing species through the game's own functions (no removal here: a species placed
         // here a moment ago may not have reached the partner yet; dying out is the game's rule on both sides)
         void* terrain = F<void*>(p, 0x154);
-        if (!terrain || IsBadReadPtr(terrain, 0x2034) || !a_AddPlant || !a_AddAnimal)
+        if (!terrain || !skg::readable(terrain, 0x2034) || !a_AddPlant || !a_AddAnimal)
             return false;
         auto have_p = list_of(rec, 0xBC), have_a = list_of(rec, 0xD0);
         if (sanitize_plants(have_p, m.planet)) {
@@ -631,16 +688,35 @@ static bool try_apply(const we::Eco& m_in)
         return false;
     if (g_spots)
         note_spots(m); // (their cells when this game is on that planet: owed_tick)
+    auto had_p = list_of(rec, 0xBC);
     auto had = list_of(rec, 0xD0);
-    if (same_keys(list_of(rec, 0xBC), m.plants) && same_keys(had, m.animals))
+    if (same_keys(had_p, m.plants) && same_keys(had, m.animals))
         return true;
-    if (set_list(rec, 0xBC, m.plants) && set_list(rec, 0xD0, m.animals))
+    // In Space Rivals (or on a planet that already has valid locally terraformed/emigrated flora),
+    // merge missing species instead of blindly overwriting existing valid lists.
+    std::vector<we::Species> next_p = m.plants;
+    std::vector<we::Species> next_a = m.animals;
+    bool preserve_local = spaceext::rivals() || spacerivals::active() ||
+                          spacerivals::is_protected_homeworld_planet(m.planet);
+    if (preserve_local && (!had_p.empty() || !had.empty())) {
+        next_p = had_p;
+        for (const auto& s : m.plants)
+            if (next_p.size() < we::kMaxSpecies && !has(next_p, s.key))
+                next_p.push_back(s);
+        next_a = had;
+        for (const auto& s : m.animals)
+            if (next_a.size() < we::kMaxSpecies && !has(next_a, s.key))
+                next_a.push_back(s);
+        if (same_keys(had_p, next_p) && same_keys(had, next_a))
+            return true;
+    }
+    if (set_list(rec, 0xBC, next_p) && set_list(rec, 0xD0, next_a))
         g_set++;
     // the game makes no herd of a species it did not see placed (the planet entry 0xFF96B0 spawns only planet objects
     // and, with 2 % chance, one random species): the new ones get a herd when this game is on that planet (one with a
     // spot gets it there, BUG-1224)
     auto& owed = g_owed[m.planet];
-    for (auto& a : m.animals)
+    for (auto& a : next_a)
         if (!has(had, a.key) && !has(owed, a.key) && !(g_spots && has_pos(a)))
             owed.push_back(a);
     return true;
@@ -688,7 +764,7 @@ static void on_eco(const we::Eco& m)
 
 static void on_message(uint8_t kind, uint8_t, net::Reader& r)
 {
-    if (kind != K_ECO)
+    if (kind != K_ECO || own_world::space_other())
         return;
     we::Eco m;
     if (!m.read(r) || !(m.planet & 0xFFFFFFu)) {
@@ -724,7 +800,7 @@ static void resend_tick()
 // unresolvable plant keys or barren habitable colonized planets.
 static void entry_sync_tick(double now)
 {
-    if (!spaceext::in_space())
+    if (!spaceext::in_space() || own_world::space_other())
         return;
     uint32_t place = my_place();
     void* p = active_planet();
@@ -765,6 +841,8 @@ static void entry_sync_tick(double now)
                     continue;
                 if (g_kept.count(pid))
                     continue; // resend_tick handles kept player-placed lists
+                if ((spaceext::rivals() || spacerivals::active()) && spacerivals::is_protected_homeworld_planet(pid))
+                    continue; // do not overwrite a rival's emigrated homeworld with Host's unvisited record
                 void* prec = record_checked(pid);
                 if (!prec)
                     continue;
@@ -791,7 +869,7 @@ static void entry_sync_tick(double now)
     if (g_guest_checked_planet == pid)
         return;
     void* terrain = p ? F<void*>(p, 0x154) : nullptr;
-    if (!terrain || IsBadReadPtr(terrain, 0x2034) || !a_AddPlant)
+    if (!terrain || !skg::readable(terrain, 0x2034) || !a_AddPlant)
         return;
     auto plants = list_of(rec, 0xBC);
     bool fixed = sanitize_plants(plants, pid);
@@ -853,6 +931,7 @@ static void clear_all()
     g_sent_p.clear();
     g_sent_a.clear();
     g_pos.clear();
+    g_pos_order.clear();
     g_kept.clear();
     g_kept_t.clear();
     g_pending.clear();
@@ -860,6 +939,7 @@ static void clear_all()
     g_owed.clear();
     g_owed_since = 0;
     g_spot_list.clear();
+    g_spot_t.clear();
     g_done.clear();
     g_host_synced_planet = 0;
     g_guest_checked_planet = 0;
@@ -917,7 +997,7 @@ static std::string kind_of(bool animal, const wire::Key3& k)
     char b[16];
     if (animal) {
         void* prof = game::species_by_key({k.v[0], k.v[1], k.v[2]});
-        return prof && !IsBadReadPtr(prof, 0x60C) ? (F<int>(prof, 0x608) ? "/c" : "/h") : "/?";
+        return prof && skg::readable(prof, 0x60C) ? (F<int>(prof, 0x608) ? "/c" : "/h") : "/?";
     }
     void* mgr = a_PlantMgr ? cdecl_call<void*>(a_PlantMgr) : nullptr;
     uint32_t kk[3] = {k.v[0], k.v[1], k.v[2]};
@@ -939,7 +1019,7 @@ static std::string dump(void* rec)
     // +0x28 flags; flag 4: an animal the planet entry 0xFF96B0 makes a herd of)
     uint8_t* ob = F<uint8_t*>(rec, 0x134);
     uint8_t* oe = F<uint8_t*>(rec, 0x138);
-    if (ob && oe > ob && (oe - ob) % 0x2C == 0 && (oe - ob) / 0x2C < 512 && !IsBadReadPtr(ob, oe - ob)) {
+    if (ob && oe > ob && (oe - ob) % 0x2C == 0 && (oe - ob) / 0x2C < 512 && skg::readable(ob, (size_t)(oe - ob))) {
         snprintf(b, sizeof b, "objects %d:", (int)((oe - ob) / 0x2C));
         s += b;
         for (uint8_t* o = ob; o < oe && o < ob + 0x2C * 24; o += 0x2C) {
@@ -979,7 +1059,7 @@ static std::string debug(const std::vector<std::string>& a)
         void* terrain = p ? F<void*>(p, 0x154) : nullptr;
         float pos[3] = {(float)atof(a[1].c_str()), (float)atof(a[2].c_str()), (float)atof(a[3].c_str())};
         int ci = -1;
-        uint8_t* cell = terrain && !IsBadReadPtr(terrain, 0x2034) ? grid_cell(terrain, pos, &ci) : nullptr;
+        uint8_t* cell = terrain && skg::readable(terrain, 0x2034) ? grid_cell(terrain, pos, &ci) : nullptr;
         if (!cell)
             return "eco: no active planet or no cell for that point\n";
         std::string out;
