@@ -2,6 +2,34 @@
 
 ## [Unreleased]
 
+## [0.8.5] - 2026-12-05
+
+Major native Windows Host performance overhaul, Settings dropdown menus (#227), and a 16-area deep bugfix pass across all five stages covering captain/pack save safety, Rivals victory/slot-reuse/reconnect integrity, Space ecology & emigration, away-play, security, and 5-language UI polish.
+
+### Added
+- **Settings Dropdown Menus for Multi-Option Rows (#227)**: replaced cyclic button clicks on Settings rows with more than two options (`Shared DNA`, `Max players`, `Party difficulty`, `Autosave`, `Frame rate cap`, `Third-person FOV`, `Language`) with a Spore-styled dropdown menu listing every option with an active `*` marker, outside-click and `Escape` dismissal, and locked-input fallback support. Binary On/Off rows remain one-click toggles.
+
+### Fixed
+- **Native Windows Host 20-FPS Bottlenecks & 32-Bit Memory Leaks**:
+  - Wrapped `modes::h_SimUpdate` in `CellScope` + `ReadRegionScope` (eliminating 2,500-7,500+ raw `VirtualQuery` syscalls per frame on Cell Stage Hosts), added `ReadRegionScope` + `LiveScope` to `coop::on_overlay()`, and scoped `destroy_guard()` with selective cache invalidation.
+  - Replaced hot per-frame `for_each_object` / `object_alive` scans with O(1) cached pointers in `creature_rivals::herd_owner()`, `npc::ai_target()`, and `civ_rivals::h_CityIsPlayer`, throttled Civ Rivals structural ticks, replaced 14 raw `IsBadReadPtr` calls in `space_eco.cpp` with `skg::readable`, increased `ReadRegionCache::kCap` to 256, and bounded long-session caches across `space_eco`, `creations`, `squadron`, and `creature_rivals`.
+- **Captain, Pack & Save Safety**:
+  - Prevented Host Space `0x7D` captain key remapping from racing `own_captain` or leaking into Guest saves (unmapped original keys, added savestrip key filtering, dropped the `kSpace`-only save/end gate, ran `own_captain::session` before `creations::session`, and registered stripped `.prop` files under remapped `0x7D` keys so Galactic Adventures captain gear renders reliably).
+  - Temporarily detached Guest proxy packmates from `mPosseMembers` on save so proxies do not corrupt Guest saves, released Host-tracked guest packmates on session end, and detached away-play packmates via `o_PosseRemove` before destruction.
+- **Space Ecology, Emigration & Space Rivals**:
+  - Guarded `space_eco` against overwriting personal-save planets (`own_world::space_other()`) or Space Rivals homeworld flora, required verified `PlantCargo` symbols before injecting fallback flora, and reset `g_emig_by_id.applied` on peer menu/share transitions so `left_to_menu` guests re-emigrate cleanly.
+  - Preserved offline homeworld R7 protection across 3-4 player slot reuse, added ACKed Civ -> Space draft payout delivery (including Space Together), sanitized `SK_PROGRESS`, and rate-limited `NPCREL_EARN_INF`.
+- **Tribe & Civilization Rivals Softlocks, Away-Play & Wire Hardening**:
+  - Fixed permanent victory softlocks when disconnected rivals hold conquered NPC ruins (Tribe Rivals) or non-capital cities / 2p -> 1p drops (Civ Rivals).
+  - Guarded `CMD_BUYCITY` and `CMD_CAPTURE` against Host City Planner (`planner_holds`), fixed the dead `local_play()` branch in `civ::h_CityBuy` and away vehicle selling, tracked pending Tribe away baby-buy food across the 5-8 s incubation window, and stashed/restored Tribe `g_npc_rels` and `g_pack_pets` by player key across slot reuse.
+  - Cleared `g_stored_assign` on session/world end, wired the `store::add` opened callback, bounded Tribe `SK_PVP_HIT` damage/cooldown, and gated positive `FoodDelta` to the Host editor window.
+- **Rivals Core, Votes, Cell Warm Reconnect, Party Difficulty, Revive & Squadron**:
+  - Reset `catchup_active` when `Race::clear_player` drops `finished_count` to 0, persisted/cleared `draft.pending_payout` cleanly when a draft winner leaves, deduplicated Chronicle stage rewards on reconnect, enforced the Rivals catch-up/draft gate in `vote.cpp`, and gated Cell -> Creature draft payouts on `own_progress::guest_synced()`.
+  - Stopped shared `MSG_CELL_FOOD` in Own-Progress/Rivals, sent `kTable` immediately on join, rejected Cell warm resume on tier divergence (`RejectReason::TierDiverged`), and added a Role Swap warning on Rivals/Own-Progress copies.
+  - Excluded rival pack/nestmates and Space War friendly escorts from `party_difficulty` scaling, fixed `revive.cpp` orphan watch leaks on avatar replacement / Host editor entry / live disable, and guarded mission-retired and reentrant/disconnect puppets in `squadron::h_TakeDamage`.
+- **UI & 5-Language Localization**:
+  - Fixed the non-English Space + Rivals lobby title expanding back into the `Rivals >` button, shortened overflowing Russian buttons, cleared active tooltips on language change, added Space menu status guidance, and filled 55 missing EN/RU/HU/ES/ZH translations.
+
 ## [0.8.4] - 2026-12-04
 
 Major quality, appearance-integrity, Rivals, and UI/UX update covering all five stages: creation/model sync across editors and lifecycle events, seamless guest play while the host is in an editor, owned-unit integrity across stages, and a full three-wave bugfix sweep across Creature Rivals, Cell Rivals, Civilization, Space, overlays, notifications, and Russian localization.
