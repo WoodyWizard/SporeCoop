@@ -23,15 +23,16 @@
   <img src="https://img.shields.io/badge/OS-Windows%20%7C%20Linux-8f7bff?labelColor=1a1240" alt="Windows | Linux">
   <img src="https://img.shields.io/badge/players-2--4-ff9a3c?labelColor=1a1240" alt="2-4 players">
   <img src="https://img.shields.io/badge/modes-Together%20%7C%20Rivals%20%7C%20GA-2fd6b5?labelColor=1a1240" alt="Together, Rivals, and Galactic Adventures">
+  <img src="https://img.shields.io/badge/UI-EN%20%7C%20RU%20%7C%20HU%20%7C%20ES%20%7C%20ZH-8f7bff?labelColor=1a1240" alt="5 UI languages: English, Russian, Hungarian, Spanish, Chinese">
 </p>
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
-  <a href="#whats-new-in-08">What's new</a> ·
+  <a href="#whats-new-in-085">What's new</a> ·
   <a href="#two-ways-to-play-together-vs-rivals">Together vs Rivals</a> ·
   <a href="#every-stage-together-and-as-rivals">Every stage</a> ·
   <a href="#features-and-quality-of-life">Features</a> ·
-  <a href="#session-settings">Settings</a> ·
+  <a href="#session-and-display-settings">Settings</a> ·
   <a href="#install">Install</a> ·
   <a href="#how-to-play">How to play</a> ·
   <a href="#faq">FAQ</a>
@@ -48,46 +49,61 @@
 
 1. **Download** `SporeCoopSetup.exe` from [Releases](https://github.com/WoodyWizard/SporeCoop/releases/latest) and run it
    (on Linux: inside the game's Wine prefix, e.g. Bottles *Run Executable...*).
-2. **Install:** the setup automatically finds Spore + Galactic Adventures (GOG or Steam), lets you choose the newest
-   release (or roll back to a previous one), downloads it from GitHub, and verifies every file. Every player installs
+2. **Install:** the setup automatically finds Spore + Galactic Adventures (GOG or Steam), lets you install the latest
+   release (or roll back to an earlier one), downloads it from GitHub, and verifies every file. Every player installs
    the same version.
 3. **Play:** launch Spore, open **Co-op** from the galaxy menu, and enter your name.
    - **Host:** pick **Host a game**, optionally set a password, choose **All together**, **All rivals**, or a custom
      per-stage mix, and load or start a planet.
    - **Guest:** pick **Join a game**, click the host under *Games on your network* (or pick from *Recent servers* / type
      the host's address), and the host's world loads automatically.
-   - **Over the internet:** use a virtual LAN such as Tailscale, or forward UDP port `47810` ([how](docs/INSTALL.md#7-playing-over-the-internet)).
+   - **Over the internet:** use a virtual LAN such as Tailscale or ZeroTier, or forward UDP port `47810`
+     ([how](docs/INSTALL.md#7-playing-over-the-internet)).
 
 > [!TIP]
-> Need step-by-step screenshots, Linux instructions, or help with Steam's `Spore 24720` folder?
+> Need step-by-step screenshots, Linux instructions, or help finding Steam's `Spore 24720` folder?
 > See **[docs/INSTALL.md](docs/INSTALL.md)**.
 
 ---
 
-## What's new in 0.8
+## What's new in 0.8.5
 
-**SporeCoop 0.8 (`v0.8.2.3`)** is the biggest leap since launch: full **Rivals mode** across all five stages,
-**co-op Galactic Adventures** with a **Shared Adventure Editor**, independent per-player evolution paths, and major
-lobby, camera, and editor upgrades.
+The **0.8 line** brings full **Rivals mode** across all five stages, **co-op Galactic Adventures** with a **Shared
+Adventure Editor**, and independent per-player evolution. The latest updates (**`v0.8.3` through `v0.8.5`**) focus on
+**native Windows performance**, **seamless gameplay while the host edits**, **cross-stage creation & Rivals
+reliability**, and **polished 5-language UI**.
 
-- **⚔️ Rivals mode across all 5 stages:** every player gets their own nest and herd, tribe village, civilization
-  nation, and emigrated Space homeworld in the same world. Race to win each stage, wage war with inviolable home bases,
-  form alliances, spend **Influence** on NPC factions (*Turn*, *Protect*, *Smooth*), pick winner-draft rewards, and
-  compete for the **Chronicle** trophy.
-- **🧬 Independent evolution & mid-game starting path picker (`0.8.1`):** every player earns their own DNA, Tribe and
-  Civilization consequence cards, outfits, buildings, vehicles, Tribe consequence abilities, Creature-to-Tribe pack pets,
-  and Space philosophy. Joining a world past Cell? Pick your own prior-stage cards or any of the **10 Space
-  philosophies** right from the **F9 -> Rivals** tab.
-- **🎛️ Automatic mode presets & Live Friendly Fire:** switching between *All rivals* and *All together* automatically
-  applies matching default settings (friendly fire, solo DNA pace, own Civ money, co-op bonuses), and **Friendly Fire**
-  now works across Cell, Creature, Tribe, and Civilization and can be toggled **live** mid-game.
-- **🌟 Co-op Galactic Adventures & Shared Adventure Editor:** play adventures together with a shared run journal,
-  host-simulated enemies, and your own captains - or build adventures collaboratively with up to 4 players in the
-  **Shared Adventure Editor** with live drag preview, per-marker leases, and per-player Undo/Redo.
-- **🖥️ Lobby, Display & Editor QoL:** optional **session passwords**, **recent servers**, native EN/RU **hover
-  tooltips**, **version selector** in `SporeCoopSetup.exe`, built-in **1-360 FPS cap** and **borderless windowed**
-  mode, `Ctrl+Scroll` **wider camera FOV**, Creature Editor **depth handle**, and a persistent **Shared Creations** tab
-  in Sporepedia.
+### Latest highlights (`0.8.3` - `0.8.5`)
+- **⚡ Native Windows Host & Guest FPS Overhaul:** added a stack-scoped `VirtualQuery` region cache (`ReadRegionCache`,
+  256 regions) across frame ticks, simulation updates, overlays, and destroy guards, eliminated per-bucket memory probes
+  in `parts::census`, replaced hot `for_each_object` scans in Creature Rivals / NPC AI / Civ Rivals with O(1) caches,
+  and bounded long-session caches against 32-bit memory leaks. Eliminates the ~20 FPS host drops and 1-second stutter
+  storms on native Windows.
+- **📋 Settings Dropdown Menus (#227) & UI Polish:** multi-option Settings rows (*DNA and progress*, *Players who can
+  join*, *Difficulty for 3-4 players*, *Host autosave*, *Frame rate cap*, *Third-person FOV*, *Language*) now open a
+  Spore-styled dropdown list with outside-click and `Escape` dismissal. Also adds `Escape` to close **F9**, opaque
+  wrapped 9-slice hover tooltips, a dark HUD backdrop, clustered Civ vehicle nameplates, and toast deduplication.
+- **🌍 5-Language UI & Streamer Mode:** full interface localization in **English, Russian, Hungarian, Spanish, and
+  Chinese** (`Auto` or manual selection in Settings), plus **Hide IP (streamer mode)** to mask host addresses across the
+  lobby, Join field, Recent servers, connection status, and automatic vote popups.
+- **🎨 All-Stage Creation Integrity & Seamless Away-Play:** guests keep playing, fighting, befriending, and buying
+  units/babies/vehicles smoothly while the host is in an editor, with clean resync on return. Hardened creation,
+  building, vehicle, UFO, and Galactic Adventures captain sync (including automatic missing-part / Creepy & Cute
+  substitution, clean save stripping, deterministic Space planet spice & names, and Quick Play adventure matching).
+- **🛡️ Deep Rivals & Stability Sweep:** resolved Tribe/Civ Rivals victory softlocks on disconnected rivals, 3-4 player
+  slot-reuse state protection, Host City Planner guards, Space `left_to_menu` re-emigration, Cell warm-reconnect tier
+  checks, Creature Rivals guest mating/pack/scale/stealth fixes, and Rivals catch-up/draft gates.
+
+### Core `0.8` pillars
+- **⚔️ Rivals mode across all 5 stages:** own nest & herd, tribe village, civilization nation, and emigrated Space
+  homeworld in one shared world, with live 4x4 diplomacy, NPC **Influence** (*Turn*, *Protect*, *Smooth*), inviolable
+  home bases, winner-draft rewards, and **Chronicle** campaign scoring.
+- **🧬 Independent evolution & mid-game starting path picker:** earn your own DNA, consequence cards, outfits, designs,
+  Tribe consequence abilities, Creature-to-Tribe pack pets, and Space philosophy - or pick prior-stage cards / any of
+  the **10 Space philosophies** from **F9 -> Rivals** when joining mid-campaign.
+- **🌟 Co-op Galactic Adventures & Shared Adventure Editor:** play adventures together with synced goals, acts,
+  host-simulated enemies, and your own captains, or build adventures collaboratively with 2-4 players in real time
+  (live drag preview, per-marker leases, per-player Undo/Redo).
 
 Full history: [CHANGELOG.md](CHANGELOG.md) · Downloads & release notes: [Releases](https://github.com/WoodyWizard/SporeCoop/releases).
 
@@ -95,9 +111,9 @@ Full history: [CHANGELOG.md](CHANGELOG.md) · Downloads & release notes: [Releas
 
 ## Two ways to play: Together vs Rivals
 
-Pick **All together**, **All rivals**, or a **Custom** mix for each stage right in the lobby (and even adjust the next
-stage's mode during the stage-transition vote). For example, you can cooperate in Cell and Creature, then split into
-rival tribes, nations, and space empires.
+Pick **All together**, **All rivals**, or a **Custom** per-stage mix right in the lobby (and adjust the next stage's
+mode during the stage-transition vote). For example, cooperate through Cell and Creature, then split into rival tribes,
+nations, and space empires.
 
 | | 🤝 Together (Co-op) | ⚔️ Rivals (Competitive) |
 |---|---|---|
@@ -122,8 +138,8 @@ Full Rivals specification: **[docs/11-rivals.md](docs/11-rivals.md)**.
 | 🦎 **Creature** | **Pack:** hunt together for +25 % damage, pack rescue & 60 s partner revive, nearby healing, guest pack recruitment, cocoon animation while editing, and guest befriending. | **Rival species:** own nest and family herd, isolated DNA/brain/parts, per-player wild species relations & Influence, war family PvP, uninterrupted play while rivals edit. |
 | 🔥 **Tribe** | **Chiefs:** members split across players (wearing each player's own species & tribal outfit), chief +20 % aura, +50 % *pincer* bonus, duet befriending, 80-food co-op epic creature, and guest consequence abilities. | **Rival villages:** each player takes over an NPC tribe with Creature-stage pack pets transferred as domesticated animals, own food/huts/tools, war raids, alliance gifts, and >50 % subjugation win. |
 | 🏙️ **Civilization** | **Governors:** own cities, vehicles, buildings, and citizens in your own designs; Military / Economic / Religious roles; +50 % joint siege; city attack beacons; superweapon votes; optional separate money. | **Rival nations:** own nation with guaranteed capital specialty conversion matching your Tribe path, own treasury & superweapons, city captures (inviolable capitals), alliance trade, and >50 % city win. |
-| 🚀 **Space** | **A galaxy together:** partners on the galaxy map with one-click jumps, allied colonies, spice & tool trading, co-op contracts, shared NPC diplomacy, 20 s disabled-ship rescue, own captains, and the Galactic Core together. | **Rival empires:** guests emigrate to a nearby matching homeworld with their own Space philosophy & archetype tool, Ally-only jumps, mutual empire mirrors, inviolable homeworlds, and a Chronicle race to the Core. |
-| 🌟 **Galactic Adventures** | **Shared adventures:** synced goals, act transitions, win/fail outcomes, host-simulated enemies, and each player's own captain puppet. | **Shared Adventure Editor:** 2-4 players build an adventure together in real time with synced markers, acts, captain assets, live drag preview, per-marker leases, and per-player Undo/Redo. |
+| 🚀 **Space** | **A galaxy together:** partners on the galaxy map with one-click jumps, allied colonies, spice & tool trading, deterministic planet spice & names, co-op contracts, shared NPC diplomacy, 20 s disabled-ship rescue, own captains, and the Galactic Core together. | **Rival empires:** guests emigrate to a nearby matching homeworld with their own Space philosophy & archetype tool, Ally-only jumps, mutual empire mirrors, inviolable homeworlds, and a Chronicle race to the Core. |
+| 🌟 **Galactic Adventures** | **Shared adventures:** automatic Quick Play adventure matching, synced goals, act transitions, win/fail outcomes, host-simulated enemies, and each player's own captain with synced GA gear. | **Shared Adventure Editor:** 2-4 players build an adventure together in real time with synced markers, acts, captain assets, live drag preview, per-marker leases, and per-player Undo/Redo. |
 
 <table>
   <tr>
@@ -152,22 +168,28 @@ Full Rivals specification: **[docs/11-rivals.md](docs/11-rivals.md)**.
 
 ## Features and quality of life
 
-- **Native Spore UI:** a *Co-op* entry right in Spore's galaxy menu, step-by-step Host/Join flow, **F9** in-game window
-  with tabs (*Players*, *Settings*, *Rivals / Race*, *Space*), native EN/RU hover tooltips, and slide-in notifications.
-- **Find each other at a glance:** every player has a colour shown in chat, name tags (with Creature health), off-screen
-  edge arrows with distance, and Creature/Tribe minimap markers.
+- **Native Spore UI in 5 languages:** a *Co-op* entry right in Spore's galaxy menu, step-by-step Host/Join flow, **F9**
+  in-game window (`Escape` to close) with tabs (*Players*, *Settings*, *Rivals / Race*, *Space*), dropdown menus for
+  multi-option settings, wrapped 9-slice hover tooltips, and localized **EN / RU / HU / ES / ZH** interface.
+- **Find each other at a glance:** every player has a colour shown in chat, name tags (with Creature health and
+  clustered Civ vehicle labels), off-screen edge arrows with distance, Creature/Tribe minimap markers, and a clean dark
+  HUD backdrop that hides automatically in menus, editors, and loading screens.
 - **Your own creations & Shared Creations library:** play your own cell, creature, tribal outfit, buildings, vehicles,
-  spaceship, and captain from *My Creations* - everyone else sees your designs with their real stats, while the host's
-  save stays clean. Friends' creations also sync into a persistent **Shared Creations** tab in Sporepedia.
-- **Display, camera & editor extras:** local **1-360 FPS cap**, **borderless windowed** mode, `Ctrl+Scroll` **wider
+  spaceship, and captain from *My Creations* - everyone sees your designs with their real stats, missing/DLC parts fall
+  back safely without crashing, and the host's save stays clean. Friends' creations also sync into a persistent **Shared
+  Creations** tab in Sporepedia.
+- **Display, camera, privacy & editor extras:** local **1-360 FPS cap** (high-resolution waitable timer that bypasses
+  Spore's stock 16 ms limiter), **borderless windowed** mode, **Hide IP (streamer mode)**, `Ctrl+Scroll` **wider
   third-person FOV** in Creature & Adventures (with aligned mouse picking), and a **Creature Editor depth handle** to
   push details and weapons along the outward skin normal.
 - **Protected lobby & smooth reconnects:** optional SHA-256 **session password** with `[Locked]` LAN badge, persistent
-  **recent servers** list, **Cell warm reconnect** without resending unchanged worlds, and automatic **host autosave**.
+  **recent servers** list, **Cell warm reconnect** (with tier-divergence verification) without resending unchanged
+  worlds, seamless guest play while the host visits an editor, and automatic **host autosave**.
 - **Safe for your saves:** guests receive the host's planet in a dedicated save slot (backing up any existing copy of
-  that planet first). Keep playing it solo or click **Continue \<planet\>** later to host from it yourself.
-- **One-click session reports:** hit **Report a problem** in **F9** or the pause menu (Esc) - or type `/bug <note>` in
-  chat - to bundle every player's logs and a clean screenshot (with the co-op dialog hidden) into one file
+  that planet first), with proxy packmates and remapped captains stripped cleanly on save. Keep playing it solo or click
+  **Continue** later to host from it yourself.
+- **One-click session reports:** hit **Report a problem** in **F9** or the pause menu (`Esc`) - or type `/bug <note>` in
+  chat - to bundle every player's logs and a clean screenshot (with the co-op dialog hidden) into one archive
   ([how to report](docs/REPORTING.md)).
 
 <table>
@@ -186,17 +208,18 @@ Full Rivals specification: **[docs/11-rivals.md](docs/11-rivals.md)**.
   <tr>
     <td><b>Off-screen indicator &amp; minimap:</b> colour-coded edge arrow with distance and live minimap marker.
       <img src="docs/media/partner_minimap.jpg" alt="The Creature stage minimap: Bob's blue mark next to Alice" width="44%" align="right"></td>
-    <td><b>Session &amp; Display settings:</b> configure rules before start; <i>live</i> settings update mid-game.</td>
+    <td><b>Session &amp; Display settings:</b> configure rules before start; <i>live</i> settings update mid-game, and multi-option rows open a dropdown menu.</td>
   </tr>
 </table>
 
 ---
 
-## Session settings
+## Session and display settings
 
 The host configures session rules in the lobby (**Settings**); every player receives them on join, and they are saved
-per world. Settings marked *live* can also be changed mid-game in **F9 -> Settings**. Switching between **All rivals**
-and **All together** automatically applies a matching default preset (which you can still customize freely).
+per world. Settings marked *live* can also be changed mid-game in **F9 -> Settings**. Binary On/Off rows toggle on a
+single click, while multi-option rows open a dropdown menu showing all choices. Switching between **All rivals** and
+**All together** automatically applies a matching default preset (which you can still customize freely).
 
 **Highlights:**
 - **Live toggles:** partner arrows, minimap markers, name tags, **friendly fire** (Cell, Creature, Tribe, Civilization),
@@ -204,25 +227,30 @@ and **All together** automatically applies a matching default preset (which you 
 - **Progression & difficulty:** **DNA and progress** (`own wallet` / `shared` / `own progress`), single-player DNA pace,
   **Difficulty for 3-4 players** (`100 %` / `125 %` / `150 %` / `200 %` / `auto`), own vs host creature mode, and
   optional separate Civilization money (`civ.own_money`).
-- **Local Display settings:** FPS cap (`1-360` FPS waitable timer) and borderless windowed mode (stored locally per PC).
+- **Local Display & UI settings (stored per PC, editable by both host and guest):** **Frame rate cap** (`Auto` / `30` /
+  `60` / `90` / `120` / `144` / `165` / `240` / `360` fps), **Borderless window**, **Third-person FOV** (`Default` to
+  `+18°`), **Hide IP (streamer mode)**, and **Language** (`Auto` / `English` / `Русский` / `Magyar` / `Español` / `中文`).
 
 <details>
-<summary><b>View all per-stage settings (38 options)</b></summary>
+<summary><b>View all 43 settings (38 session + 5 local)</b></summary>
 
-- **All stages:** Partner arrows (*live*), Partners on the minimap (*live*), Name tags (*live*), Friendly fire (*live*,
-  Cell/Creature/Tribe/Civ), Players who can join (`2-4`, *live*), Joining after the start (*live*), Host autosave
-  (`off / 5 / 10 / 15 / 30 / 60 min`, *live*), Progress at single-player pace, DNA and progress
-  (`own wallet | shared | own progress`), Difficulty for 3-4 players (`100 % | 125 % | 150 % | 200 % | auto`).
-- **Cell:** Regeneration near a partner (*live*), Knock-out instead of death, Respawn next to partner, Old cells as wild
-  species (`cell.lineage_cells`, off by default, opt-in per guest), Vote before Creature stage.
-- **Creature:** Creature mode (`own | host`), Host's editor opens at once, NPC animals treat partners like the host,
+- **All stages (10):** Partner arrows (*live*), Partners on the minimap (*live*), Name tags over players (*live*),
+  Friendly fire (*live*, Cell/Creature/Tribe/Civ), Players who can join (`2-4`, *live*, dropdown), Joining after the
+  start (*live*), Host autosave (`off / 5 / 10 / 15 / 30 / 60 min`, *live*, dropdown), Progress at single-player pace,
+  DNA and progress (`own wallet | shared | own progress`, dropdown), Difficulty for 3-4 players
+  (`100 % | 125 % | 150 % | 200 % | auto`, dropdown).
+- **Cell (5):** Regeneration near a partner (*live*), Knock-out instead of death, Respawn next to the partner, Old cells
+  as wild species (`cell.lineage_cells`, off by default, opt-in per guest), Vote before the Creature stage.
+- **Creature (7):** Creature (`own | host`), Host's editor opens at once, NPC animals treat partners like the host,
   Pack rescue, Revive a downed partner (60 s), Partners heal each other nearby (*live*), Joint hunt bonus (+25 %).
-- **Tribe:** Pincer bonus (+50 %), Chief aura (+20 % / 30 % save), Duet befriending, Epic creature event (80 food).
-- **Civilization:** Governor roles (military / economic / religious), Joint siege bonus (+50 %), Superweapons need a
-  vote, Own money (`civ.own_money`).
-- **Space:** Disabled instead of destroyed (20 s), Trade and gifts, Co-op contracts, Shared diplomacy, Partners as
-  allies, Finale together, Rivals mode allowed.
-- **Galactic Adventures:** Shared adventure run (synced journal, goals, acts, and host-simulated enemies).
+- **Tribe (4):** Pincer bonus (+50 %), Chief aura (+20 % / 30 % save), Duet befriending, Epic creature event (80 food).
+- **Civilization (4):** Roles (military / economic / religious), Joint siege bonus (+50 %), Superweapons need a vote,
+  Own money (`civ.own_money`).
+- **Space (7):** Disabled, not destroyed (20 s), Trade and gifts, Co-op contracts, Shared diplomacy, Partners as allies,
+  Finale together, Rivals mode allowed.
+- **Adventure (1):** Shared adventure run (synced journal, goals, acts, and host-simulated enemies).
+- **Display & UI - local to this PC (5):** Frame rate cap (dropdown), Borderless window, Third-person FOV (dropdown),
+  Hide IP / streamer mode, Language (dropdown).
 - **Rivals table (per stage):** `All together` / `All rivals` / `Custom` per-stage selector, catch-up timer, winner
   draft picks, and `Near / Middle / Far` base distance.
 
@@ -283,8 +311,9 @@ test matrix: [INSTALL.md, compatibility details](docs/INSTALL.md#compatibility-d
 1. **First launch:** Galaxy menu -> **Co-op** -> type your player name -> **Continue** (changeable later via *Change
    name*).
 2. **Host:** click **Host a game** -> optionally enter a **Password** -> click **Host** (default UDP port `47810`).
-   Share the displayed *Friends connect to:* address, pick **All together / All rivals / Custom** and tweak
-   **Settings**, then load a save or start a new planet. Friends can join anytime.
+   Share the displayed *Friends connect to:* address (hidden automatically when **Hide IP** streamer mode is on), pick
+   **All together / All rivals / Custom** and tweak **Settings**, then load a save or start a new planet. Friends can
+   join anytime.
 3. **Guest:** click **Join a game**, select a game under *Games on your network* (password-protected lobbies show
    `[Locked]`), pick from *Recent servers*, or type an address (`100.64.12.7` or `alice-pc:47811`) -> **Join**. The
    host's world downloads and loads automatically.
@@ -295,7 +324,8 @@ test matrix: [INSTALL.md, compatibility details](docs/INSTALL.md#compatibility-d
 
 | Key / control | What it does |
 |---|---|
-| **F9** | Open the co-op window: *Players* & chat, *Settings*, *Rivals / Race* (diplomacy, Influence, Starting Path picker, Chronicle), *Space*, *Send my world*, *Leave / Close session* |
+| **F9** | Open or close the co-op window: *Players* & chat, *Settings* (with dropdowns), *Rivals / Race* (diplomacy, Influence, Starting Path picker, Chronicle), *Space*, *Send my world*, *Leave / Close session* |
+| **Esc** | Close an open Settings dropdown, or close the **F9** co-op window cleanly without opening Spore's pause menu behind it |
 | *My creature / cell: ... `< >`* | Pick your own creation from *My Creations* (Cell guests without saved cells get the 3 diet premades) |
 | *I'm ready* | Vote to enter an editor or advance to the next stage |
 | **Ctrl + Scroll** | Adjust third-person camera FOV in Creature and Galactic Adventures |
@@ -309,7 +339,7 @@ test matrix: [INSTALL.md, compatibility details](docs/INSTALL.md#compatibility-d
 **Example: two friends over the internet**
 
 ```text
-Alice (GOG) and Bob (Steam) install Tailscale and the same SporeCoop 0.8.x version.
+Alice (GOG) and Bob (Steam) install Tailscale and the same SporeCoop 0.8.5 version.
 Alice: Co-op -> "Alice" -> Host a game -> picks "All rivals" (or "All together") -> Host -> loads her planet.
        The lobby shows: Friends connect to: 100.64.12.7:47810
 Bob:   Co-op -> "Bob" -> Join a game -> enters 100.64.12.7 -> Join.
@@ -339,13 +369,31 @@ Yes. Every player needs their own copy of Spore + Galactic Adventures (GOG or St
 </details>
 
 <details>
+<summary><b>Why is my FPS low or capped at 30/60?</b></summary>
+
+Make sure every player is updated to **`v0.8.5`** (press **F9 -> Update**), which includes the native Windows Host &
+Guest CPU/FPS optimizations (`ReadRegionCache` + O(1) simulation caches). Then open **F9 -> Settings -> Display ->
+Frame rate cap** and pick a fixed limit such as **`60`**, **`120`**, or **`144 fps`** instead of **`Auto`** so
+SporeKit replaces Spore's coarse stock 16 ms frame limiter with a high-resolution timer.
+
+</details>
+
+<details>
+<summary><b>What if one player owns Creepy &amp; Cute Parts Pack and another does not?</b></summary>
+
+SporeCoop detects missing parts on load and transparently substitutes lookalike parts from the base game instead of
+crashing in the editor or in play.
+
+</details>
+
+<details>
 <summary><b>What happens to my saves?</b></summary>
 
 Your own saves are never overwritten. The host saves before sharing; guests store the host's planet in a dedicated save
-slot (moving any existing guest save of that planet to `Games-sporecoop-backup` first). That slot holds only the planet
-you played together. If you later play on alone or host from that copy, it becomes your own save and future worlds from
-that host go into a separate slot. After a host leaves, another player can click **Continue \<planet\>** in the galaxy
-menu's Co-op window to resume hosting the shared world.
+slot (moving any existing guest save of that planet to `Games-sporecoop-backup` first). Proxy packmates and remapped
+captains are stripped cleanly on save. If you later play on alone or host from that copy, it becomes your own save and
+future worlds from that host go into a separate slot. After a host leaves, another player can click **Continue** in the
+galaxy menu's Co-op window to resume hosting the shared world.
 
 </details>
 
@@ -382,15 +430,15 @@ per-connection SHA-256 challenge, and downloads updates exclusively from this re
 
 ## Status and roadmap
 
-**Current release: `v0.8.2.3`** ([latest release](https://github.com/WoodyWizard/SporeCoop/releases/latest)) - full
+**Current release: `v0.8.5`** ([latest release](https://github.com/WoodyWizard/SporeCoop/releases/latest)) - full
 2-4 player co-op **and** Rivals mode across Cell, Creature, Tribe, Civilization, Space, and Galactic Adventures (plus
-the Shared Adventure Editor).
+the Shared Adventure Editor), with 5-language UI and native Windows performance optimizations.
 
 Verified automatically on real game instances in a parallel Linux/Wine test lab:
-- **1,300+ automated scenario tests** (+ 240+ regression twins) covering real clicks, UI, editors, bad networks, and
-  rejoins
+- **820+ scenario test scripts** (+ regression twins, pixel-checked `ui_golden` snapshots, and bad-network proxies)
+  covering real UI clicks, editors, bad networks, and rejoins
 - **4-player full Cell-to-Galactic-Core bot campaigns** for both **Together** and **Rivals** modes
-- **1,430+ resolved bug & feature tickets**, each tracked with repros and regression checks
+- **1,618+ resolved bug & feature tickets**, each tracked with repros and regression checks
   ([docs/tickets](docs/tickets/README.md))
 
 Known issues: [docs/known-issues.md](docs/known-issues.md) · Early stability methodology:
@@ -401,6 +449,8 @@ Found a bug? Type `/bug <what happened>` in co-op chat and follow [docs/REPORTIN
 - [x] **Co-op Galactic Adventures & Shared Adventure Editor** (shipped in `0.7.99` / `0.8.0`)
 - [x] **Rivals mode across all 5 stages** with diplomacy, Influence, drafts, Chronicle & independent evolution (shipped
   in `0.8.0` - `0.8.1`)
+- [x] **5-language UI (EN / RU / HU / ES / ZH), Streamer Mode & Settings dropdowns** (shipped in `0.8.1.2` - `0.8.5`)
+- [x] **Native Windows Host & Guest FPS overhaul & seamless guest away-play** (shipped in `0.8.3` - `0.8.5`)
 - [ ] Easier internet play (built-in NAT traversal / relay without VPN or manual port forwarding)
 - [ ] Testing and support for the EA app build, plus Steam online overlay verification
 - [ ] Expanded 4-player stress tests for co-op Galactic Adventures and cross-stage mixed Together/Rivals campaigns
@@ -435,10 +485,10 @@ tools/package.sh                      # out/dist/SporeCoop-<version>.zip
 | Part | What it is | Where |
 |---|---|---|
 | `loader` | `steam_api.dll` proxy that bootstraps SporeKit inside the game | [`loader/`](loader/) |
-| `SporeKit` | In-game runtime: symbols, hooks, console, input, hot reload, crash & hang logs | [`sporekit/`](sporekit/), [`sdk/`](sdk/include/) |
-| `coop` | Multiplayer mod: sessions, world sharing, Together & Rivals modules per stage, Shared Adventure Editor, native UI | [`mods/coop/`](mods/coop/) |
+| `SporeKit` | In-game runtime: symbols, hooks, console, input, hot reload, frame limiter, crash & hang logs | [`sporekit/`](sporekit/), [`sdk/`](sdk/include/) |
+| `coop` | Multiplayer mod: sessions, world sharing, Together & Rivals modules per stage, Shared Adventure Editor, 5-language native UI | [`mods/coop/`](mods/coop/) |
 | `installer` / `updater` | `SporeCoopSetup.exe` GUI installer (with version selector) and in-game HTTPS updater | [`installer/`](installer/), [`updater/`](updater/) |
-| `symbols` | Game function addresses for GOG 2024 / Steam (2,400+ ModAPI ported + 1,300+ verified overrides) | [`data/symbols/`](data/symbols/) |
+| `symbols` | Game function addresses for GOG 2024 / Steam (2,413 ModAPI ported + 1,330 verified overrides) | [`data/symbols/`](data/symbols/) |
 | `tests` | Scenario tests, 4-player campaign bots, chaos bot, bad-network proxy, and parallel test lab | [`tools/tests/`](tools/tests/), [`tools/lab.py`](tools/lab.py) |
 
 Developer docs: [architecture](docs/01-architecture.md) · [netcode](docs/04-netcode.md) ·
