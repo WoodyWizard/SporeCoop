@@ -1735,6 +1735,43 @@ std::string command(const std::vector<std::string>& args)
         return "cannot join adventure: " + err + "\n";
     }
 
+    // `play <inst_hex> [group_hex]` launches any local adventure in Play Mode from Galaxy Menu (GA Lab helper)
+    if (args.size() >= 2 && args[0] == "play") {
+        if (game::mode_id() != modes::kMenu)
+            return "cannot play adventure: must be in Galaxy Menu\n";
+        if (!a_ScenarioRequestReset || !a_StateManagerGet)
+            return "cannot play adventure: ScenarioRequest_Reset or IStateManager unavailable\n";
+        static uint32_t s_play_key[3] = {};
+        s_play_key[0] = (uint32_t)strtoul(args[1].c_str(), nullptr, 16);
+        s_play_key[1] = kAdventureResourceType;
+        s_play_key[2] = args.size() >= 3 ? (uint32_t)strtoul(args[2].c_str(), nullptr, 16) : kAdventureGroup;
+        H->run_outside_frame(
+            [](void*) {
+                if (game::mode_id() != modes::kMenu || !a_ScenarioRequestReset || !a_StateManagerGet)
+                    return;
+                uint32_t* req = skg::cdecl_call<uint32_t*>(a_ScenarioRequestReset);
+                if (!req || !skg::readable(req, 0x30))
+                    return;
+                req[0] = s_play_key[0];
+                req[1] = s_play_key[1];
+                req[2] = s_play_key[2];
+                req[0x24 / 4] = 2u; // subMode = 2 (Play Mode)
+                req[0x28 / 4] = 1u; // entryKind = 1 (Play-only entry from Galaxy Menu)
+                void* stm = skg::cdecl_call<void*>(a_StateManagerGet);
+                if (!stm || !skg::readable(stm, 4))
+                    return;
+                uintptr_t vt = *(uintptr_t*)stm;
+                if (!vt || !skg::readable((void*)(vt + 0x28), 4))
+                    return;
+                uintptr_t fn = *(uintptr_t*)(vt + 0x28);
+                skg::thiscall<void>(fn, stm, 0x21851EBEu);
+            },
+            nullptr);
+        char buf[128];
+        snprintf(buf, sizeof buf, "launching adventure %08X/%08X/%08X...\n", s_play_key[0], s_play_key[1], s_play_key[2]);
+        return buf;
+    }
+
     void* pm = nullptr;
     int32_t state = -1, act = -1, completed = -1;
     if (!play_info(pm, state, act, completed)) {
