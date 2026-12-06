@@ -379,7 +379,7 @@ struct Dialog {
     Win version = nullptr, report_btn = nullptr; // every page: the version line, "Report a problem"
     // connect steps: every widget belongs to one step (status / update / back are shared, shown by refresh)
     std::vector<Win> page_name, page_choose, page_host, page_join;
-    Win name_edit = nullptr, name_ok = nullptr, me_line = nullptr, back_btn = nullptr;
+    Win name_edit = nullptr, name_ok = nullptr, me_line = nullptr, back_btn = nullptr, saves_btn = nullptr;
     Win addr_edit = nullptr, port_edit = nullptr, join_btn = nullptr, host_btn = nullptr;
     Win host_pw_lbl = nullptr, host_pw_edit = nullptr, host_pw_eye = nullptr; // BUG-0867
     Win join_pw_lbl = nullptr, join_pw_edit = nullptr, join_pw_eye = nullptr; // BUG-0867
@@ -398,7 +398,7 @@ struct Dialog {
     // lobby page
     std::vector<Win> page_lobby;
     Win session = nullptr, address = nullptr, world = nullptr, chat_edit = nullptr, send_btn = nullptr;
-    Win ready_btn = nullptr, share_btn = nullptr, leave_btn = nullptr, ask_btn = nullptr, settings_btn = nullptr;
+    Win ready_btn = nullptr, share_btn = nullptr, share_more = nullptr, leave_btn = nullptr, ask_btn = nullptr, settings_btn = nullptr;
     Win rask = nullptr, rsend = nullptr, rnosend = nullptr; // a guest asked for its report (F4, BUG-0767)
     Win rline = nullptr;                                     // the host: the answers while a round runs
     Win row_name[4] = {}, row_color[4] = {}, row_stage[4] = {}, row_ping[4] = {}, row_ready[4] = {};
@@ -418,11 +418,13 @@ struct Dialog {
         set_next = nullptr, set_pageno = nullptr;
     Win set_label[kSetRows] = {}, set_btn[kSetRows] = {}, set_tag[kSetRows] = {};
     int set_id[kSetRows] = {}; // the setting of each row now (-1: a group header or nothing)
-    // Settings dropdown overlay for >2-option rows (GitHub #227)
+    // Settings / Co-op Saved Worlds dropdown overlay (GitHub #227 & saved slot picker)
     static constexpr int kDropdownMax = 10;
     Win dd_catch = nullptr, dd_bg = nullptr;
     Win dd_opt[kDropdownMax] = {};
     int dd_vals[kDropdownMax] = {};
+    std::vector<SavedWorld> dd_worlds;
+    int dd_game0_idx = -1;
     int dd_count = 0;
     // Space page: the rows of the space features (space_ext.h)
     std::vector<Win> page_space;
@@ -438,8 +440,10 @@ struct Dialog {
 static Dialog D;
 static bool g_dd_open = false;
 static bool g_dd_want_close = false;
+static int g_dd_mode = 0; // 0 none, 1 setting, 2 saved co-op worlds
 static int g_dd_row = -1;
 static int g_dd_id = -1;
+static void open_worlds_dropdown(Win anchor, const std::vector<SavedWorld>& worlds, const std::string& non_default_slot);
 static std::map<std::string, Win> g_named; // for tests (coop.uistate)
 static bool g_row_creation; // BUG-1289: the row shows the creature choice (in Civ too, where the arrows pick a role)
 
@@ -1171,6 +1175,27 @@ static void build_dialog()
     add_label(C, {40, 330, 720, 354}, T("Everyone needs SporeCoop and Spore with Galactic Adventures.",
                                         "Всем нужны SporeCoop и Spore с Galactic Adventures."),
               kDim);
+    // Saved co-op worlds in Game1..GameN (or return to Game0): shown on Choose only when non-Game0 saves exist
+    {
+        std::vector<Win> saves_dyn;
+        D.saves_btn = add_button(saves_dyn, "coopsaves", {40, 376, 460, 412}, "", [] {
+            auto worlds = A.coop_worlds ? A.coop_worlds() : std::vector<SavedWorld>{};
+            std::string cur_slot;
+            bool non_def = A.non_default_slot && A.non_default_slot(cur_slot);
+            if (worlds.size() == 1 && !non_def && A.resume_pick) {
+                std::string said;
+                bool ok = A.resume_pick(worlds[0].slot, worlds[0].planet, said);
+                set_status(ok ? std::string(T("Loading ", "Загружается ")) + worlds[0].planet + "..." : said,
+                           ok ? kYellow : kRed, 8);
+                g_dirty = true;
+                return;
+            }
+            if (!worlds.empty() || non_def)
+                open_worlds_dropdown(D.saves_btn, worlds, non_def ? cur_slot : "");
+        });
+        if (D.saves_btn)
+            show(D.saves_btn, false);
+    }
 
     // ---- step 3a: Host ----
     auto& HP = D.page_host;
@@ -1421,6 +1446,18 @@ static void build_dialog()
         A.share_world();
         set_status(T("Sending the world to everyone...", "Мир отправляется всем..."), kYellow, g_status_fix ? 5 : 0);
     });
+    {
+        std::vector<Win> more_dyn;
+        D.share_more = add_button(more_dyn, "sharemore", {446, 510, 480, 550}, "v", [] {
+            auto worlds = A.coop_worlds ? A.coop_worlds() : std::vector<SavedWorld>{};
+            std::string cur_slot;
+            bool non_def = A.non_default_slot && A.non_default_slot(cur_slot);
+            if (!worlds.empty() || non_def)
+                open_worlds_dropdown(D.share_btn, worlds, non_def ? cur_slot : "");
+        });
+        if (D.share_more)
+            show(D.share_more, false);
+    }
     D.leave_btn = add_button(L, "leave", {500, 510, 720, 550}, "", [] {
         A.leave();
         set_status(T("Left the session", "Вы вышли из игры"), kYellow, g_status_fix ? 5 : 0);
@@ -1709,6 +1746,29 @@ static void refresh_connect()
     text(D.join_pw_eye, g_join_pw_show ? T("Hide", "Скрыть") : T("Show", "Показать"));
     if (D.addr_edit)
         sui::set_edit_password(D.addr_edit, g_hide_ip_fix && g_hide_ip);
+    bool choose_step = A.role() == 0 && g_step == kStepChoose && in_menu();
+    if (D.saves_btn) {
+        auto worlds = choose_step && A.coop_worlds ? A.coop_worlds() : std::vector<SavedWorld>{};
+        std::string cur_slot;
+        bool non_def = choose_step && A.non_default_slot && A.non_default_slot(cur_slot);
+        bool show_saves = choose_step && (!worlds.empty() || non_def);
+        show(D.saves_btn, show_saves);
+        if (show_saves) {
+            std::string cap;
+            if (worlds.size() == 1 && !non_def) {
+                std::string pl = worlds[0].planet;
+                if (pl.size() > 18)
+                    pl = pl.substr(0, 17) + ".";
+                cap = std::string(T("Continue ", "Продолжить ")) + pl + " (" + worlds[0].slot + ")";
+            } else if (!worlds.empty()) {
+                cap = std::string(T("Saved co-op worlds (", "Сохранённые кооп-миры (")) +
+                      std::to_string(worlds.size()) + ")";
+            } else {
+                cap = std::string(T("Return to Game0 (now ", "Вернуться в Game0 (сейчас ")) + cur_slot + ")";
+            }
+            text(D.saves_btn, cap);
+        }
+    }
     text(D.me_line, std::string(T("Your name: ", "Ваше имя: ")) + A.name());
     auto games = A.lan_games ? A.lan_games() : std::vector<LanGame>{};
     // BUG-0183: only the first three answers were listed; with more hosts on the network (lab lanes,
@@ -2057,6 +2117,21 @@ static void refresh_lobby()
     show(D.share_btn, host || guest_join_adv);
     std::string resume; // BUG-1434: a host in the galaxy menu continues the co-op world it played last
     bool can_resume = host && share_why == 1 && A.resume && A.resume(resume);
+    bool show_more = false;
+    if (can_resume) {
+        auto worlds = A.coop_worlds ? A.coop_worlds() : std::vector<SavedWorld>{};
+        std::string cur_slot;
+        bool non_def = A.non_default_slot && A.non_default_slot(cur_slot);
+        show_more = worlds.size() > 1 || non_def;
+    }
+    if (D.share_btn) {
+        Rect want = show_more ? Rect{260, 510, 442, 550} : Rect{260, 510, 480, 550};
+        Rect cur = sui::area(D.share_btn);
+        if (std::abs(cur.x2 - want.x2) > 0.5f)
+            sui::set_area(D.share_btn, want);
+    }
+    if (D.share_more)
+        show(D.share_more, show_more);
     if (can_resume && resume.size() > 14)
         resume = resume.substr(0, 13) + ".";
     enable(D.share_btn, guest_join_adv || !share_why || can_resume);
@@ -2244,8 +2319,11 @@ static void close_dropdown()
 {
     g_dd_open = false;
     g_dd_want_close = false;
+    g_dd_mode = 0;
     g_dd_row = -1;
     g_dd_id = -1;
+    D.dd_worlds.clear();
+    D.dd_game0_idx = -1;
     D.dd_count = 0;
     if (D.dd_catch)
         sui::set_visible(D.dd_catch, false);
@@ -2359,8 +2437,11 @@ static void open_dropdown(int row, int id)
         py1 = std::max(44.f, br.y1 - ph - 2.f);
     g_dd_open = true;
     g_dd_want_close = false;
+    g_dd_mode = 1;
     g_dd_row = row;
     g_dd_id = id;
+    D.dd_worlds.clear();
+    D.dd_game0_idx = -1;
     D.dd_count = n;
     sui::set_area(D.dd_catch, {0, 0, kW, kH});
     sui::bring_to_front(D.root, D.dd_catch);
@@ -2385,9 +2466,112 @@ static void open_dropdown(int row, int id)
     }
 }
 
+static void open_worlds_dropdown(Win anchor, const std::vector<SavedWorld>& worlds, const std::string& non_default_slot)
+{
+    if (!anchor || !D.dd_bg || !D.dd_catch) {
+        close_dropdown();
+        return;
+    }
+    bool add_g0 = !non_default_slot.empty() && A.return_to_game0;
+    int max_worlds = add_g0 ? (Dialog::kDropdownMax - 1) : Dialog::kDropdownMax;
+    int nw = std::min((int)worlds.size(), max_worlds);
+    int n = nw + (add_g0 ? 1 : 0);
+    if (n <= 0) {
+        close_dropdown();
+        return;
+    }
+    tooltip_clear();
+    if (D.tip_bg)
+        sui::set_visible(D.tip_bg, false);
+    if (D.tip_win)
+        sui::set_visible(D.tip_win, false);
+    std::vector<std::string> labels;
+    labels.reserve(n);
+    D.dd_worlds.clear();
+    for (int i = 0; i < nw; i++) {
+        const auto& w = worlds[i];
+        D.dd_worlds.push_back(w);
+        std::string pl = w.planet;
+        if (pl.size() > 20)
+            pl = pl.substr(0, 19) + ".";
+        std::string lb = pl + " (" + w.slot;
+        if (!w.host.empty())
+            lb += ", " + (w.host.size() > 12 ? w.host.substr(0, 11) + "." : w.host);
+        lb += ")";
+        labels.push_back(std::move(lb));
+    }
+    D.dd_game0_idx = -1;
+    if (add_g0) {
+        D.dd_game0_idx = nw;
+        labels.push_back(T("My own galaxy (Game0)", "Моя галактика (Game0)"));
+    }
+    Rect br = sui::area(anchor);
+    float pad = i18n::lang() == i18n::Lang::En ? 68.f : 78.f;
+    float max_w = br.x2 - br.x1;
+    for (const auto& lb : labels)
+        max_w = std::max(max_w, std::round(caption_width(lb) + pad));
+    float bw = std::min(420.f, std::max(220.f, max_w));
+    float pw = bw + 12.f;
+    constexpr float kItemH = 26.f;
+    constexpr float kStepH = 28.f;
+    float ph = (float)n * kStepH + 10.f;
+    float px1 = std::max(24.f, std::min(kW - 24.f - pw, br.x1));
+    float py1 = br.y2 + 2.f;
+    if (py1 + ph > kH - 18.f)
+        py1 = std::max(44.f, br.y1 - ph - 2.f);
+    g_dd_open = true;
+    g_dd_want_close = false;
+    g_dd_mode = 2;
+    g_dd_row = -1;
+    g_dd_id = -1;
+    D.dd_count = n;
+    sui::set_area(D.dd_catch, {0, 0, kW, kH});
+    sui::bring_to_front(D.root, D.dd_catch);
+    sui::set_visible(D.dd_catch, true);
+    sui::set_area(D.dd_bg, {px1, py1, px1 + pw, py1 + ph});
+    sui::bring_to_front(D.root, D.dd_bg);
+    sui::set_visible(D.dd_bg, true);
+    for (int i = 0; i < Dialog::kDropdownMax; i++) {
+        if (!D.dd_opt[i])
+            continue;
+        if (i < n) {
+            D.dd_vals[i] = i;
+            float iy1 = py1 + 6.f + (float)i * kStepH;
+            sui::set_area(D.dd_opt[i], {px1 + 6.f, iy1, px1 + 6.f + bw, iy1 + kItemH});
+            text(D.dd_opt[i], labels[i]);
+            enable(D.dd_opt[i], true);
+            sui::bring_to_front(D.root, D.dd_opt[i]);
+            show(D.dd_opt[i], true);
+        } else {
+            show(D.dd_opt[i], false);
+        }
+    }
+}
+
 static void do_dropdown_pick(int idx)
 {
-    if (!g_dd_open || idx < 0 || idx >= D.dd_count || g_dd_id < 0) {
+    if (!g_dd_open || idx < 0 || idx >= D.dd_count) {
+        close_dropdown();
+        return;
+    }
+    if (g_dd_mode == 2) {
+        int g0_idx = D.dd_game0_idx;
+        SavedWorld picked = (idx >= 0 && idx < (int)D.dd_worlds.size()) ? D.dd_worlds[idx] : SavedWorld{};
+        close_dropdown();
+        std::string said;
+        if (idx == g0_idx && A.return_to_game0) {
+            bool ok = A.return_to_game0(said);
+            set_status(ok ? T("Switched galaxy menu back to Game0", "Галактика переключена обратно на Game0") : said,
+                       ok ? kGreen : kRed, 8);
+        } else if (!picked.slot.empty() && A.resume_pick) {
+            bool ok = A.resume_pick(picked.slot, picked.planet, said);
+            set_status(ok ? std::string(T("Loading ", "Загружается ")) + picked.planet + "..." : said,
+                       ok ? kYellow : kRed, 8);
+        }
+        g_dirty = true;
+        return;
+    }
+    if (g_dd_id < 0) {
         close_dropdown();
         return;
     }
@@ -3320,8 +3504,12 @@ static void refresh()
         g_settings_page = false;
     bool sett = lobby && g_settings_page && !g_space_page && !g_rivals_page;
     bool rpage = lobby && g_rivals_page && !g_space_page && !sett;
-    if (!sett && g_dd_open)
+    if (g_dd_open && ((g_dd_mode == 1 && !sett) || (g_dd_mode == 2 && (!in_menu() || sett || g_space_page || rpage))))
         close_dropdown();
+    if (D.saves_btn && (lobby || g_step != kStepChoose || !in_menu()))
+        show(D.saves_btn, false);
+    if (D.share_more && (!lobby || g_space_page || sett || rpage))
+        show(D.share_more, false);
     for (Win w : D.page_name)
         show(w, !lobby && g_step == kStepName);
     for (Win w : D.page_choose)

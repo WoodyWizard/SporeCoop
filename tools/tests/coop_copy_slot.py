@@ -218,10 +218,37 @@ def planets_case(host, guest, ck):
            f"the guest's galaxy menu lists {stem} with its save")
         keyframe('copy_planets_menu', f"the guest's galaxy menu (its copy {slot}): the planet {stem} with its save, "
                  "the host's older planets are not there", players={'guest': guest}, settle=0)
+        # Verify multi-slot discovery (coop.continue list) and Choose-step Saved co-op worlds dropdown (incl. Game0)
+        clist = guest.call('coop.continue list')['out']
+        print('  guest continue list:', clist.strip().replace('\n', ' | '), flush=True)
+        ck(f'{slot} / {stem}' in clist, f'coop.continue list includes {slot} / {stem}')
+        gui = Ui(guest, 'guest')
+        guest.call('coop.uistate 1')
+        gui.wait(lambda x: x.get('open') == '1' and x.get('page') == 'connect', 10, 'connect page')
+        gui.goto('choose', timeout=15)
+        st_choose = gui.wait(lambda x: x.get('page') == 'connect' and x.get('step') == 'choose'
+                             and x.get('coopsaves', {}).get('vis'), 15, 'Choose coopsaves button')
+        ck(st_choose is not None, 'Choose screen shows Saved co-op worlds button for non-Game0 saves')
+        if st_choose:
+            ck(gui.click('coopsaves'), 'guest clicked Saved co-op worlds on Choose screen')
+            dd_st = gui.wait(lambda x: x.get('dd0', {}).get('vis'), 8, 'coopsaves dropdown')
+            dd_texts = [dd_st[f'dd{i}']['text'] for i in range(10)
+                        if dd_st and dd_st.get(f'dd{i}', {}).get('vis')] if dd_st else []
+            print('  coopsaves dropdown:', dd_texts, flush=True)
+            ck(any(stem in t and slot in t for t in dd_texts),
+               f'coopsaves dropdown lists {stem} ({slot}): {dd_texts}')
+            ck(any('Game0' in t for t in dd_texts),
+               f'coopsaves dropdown offers My own galaxy (Game0) while on {slot}: {dd_texts}')
+            ck(not any('.old' in t.lower() for t in dd_texts),
+               f'coopsaves dropdown excludes .old backup folders: {dd_texts}')
+            if dd_st and dd_st.get('window', {}).get('rect'):
+                wx1, wy1, _, _ = dd_st['window']['rect']
+                guest.call(f'click {wx1 + 24} {wy1 + 24}')
+                guest.call('wait.frames 12 5000')
+        guest.call('coop.uistate 0')
         if not ck(host_again(guest, 'Bob'), 'the guest hosts a session of its own'):
             return
         print('  guest:', guest.call('coop.continue')['out'].strip(), flush=True)
-        gui = Ui(guest, 'guest')
         guest.call('coop.uistate 1')
         want = 'Continue ' + stem[:13]
         st = gui.wait(lambda x: x['page'] == 'lobby' and x['share']['vis'] and x['share']['text'].startswith(want), 20,

@@ -2510,6 +2510,27 @@ void init_ui()
         return have;
     };
     a.resume_do = [](std::string& said) { return world::continue_coop(said); };
+    a.coop_worlds = []() {
+        static double next;
+        static std::vector<coop_ui::SavedWorld> cached;
+        if (game::mode_id() != modes::kMenu || world::load_queued())
+            return std::vector<coop_ui::SavedWorld>{};
+        double now = H->time_seconds();
+        if (now >= next) {
+            next = now + 1.0;
+            cached.clear();
+            for (const auto& w : world::list_coop_worlds())
+                cached.push_back({w.slot, w.host, w.planet, w.own});
+        }
+        return cached;
+    };
+    a.resume_pick = [](const std::string& slot, const std::string& planet, std::string& said) {
+        return world::continue_coop_pick(slot, planet, said);
+    };
+    a.non_default_slot = [](std::string& cur_slot) {
+        return game::mode_id() == modes::kMenu && world::on_non_default_slot(cur_slot);
+    };
+    a.return_to_game0 = [](std::string& said) { return world::switch_menu_slot("Game0", said); };
     a.say = [](const std::string& t) {
         if (support::chat_command(t)) // "/bug <text>" (docs/REPORTING.md#reporting-support)
             return;
@@ -2571,6 +2592,7 @@ void init_ui()
 void on_unload()
 {
     editor_depth::shutdown();
+    creations::unmount_slot_cache();
     creations::library_shutdown();
     support::on_unload();
     fov::shutdown();

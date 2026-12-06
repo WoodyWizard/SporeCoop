@@ -378,8 +378,14 @@ static int c_menuslot(void*, int argc, const char* const* argv, SkOut* out)
         H->out_printf(out, "no save database / star manager\n");
         return 1;
     }
+    std::wstring slot_dir = games_dir() + L"\\" + widen(argv[1]);
+    slotfs::Marker sm = slotfs::marker(slot_dir);
+    if (sm.coop)
+        creations::mount_slot_cache(sm.host, sm.planet);
+    else
+        creations::unmount_slot_cache();
     std::u16string dir;
-    for (wchar_t c : games_dir() + L"\\" + widen(argv[1]) + L"\\")
+    for (wchar_t c : slot_dir + L"\\")
         dir += (char16_t)(c == L'\\' ? L'/' : c);
     skg::vcall<bool>(db, 0x1C / 4); // Close
     bool set = skg::vcall<bool>(db, 0x2C / 4, dir.c_str()); // SetLocation
@@ -396,12 +402,33 @@ static int c_menuslot(void*, int argc, const char* const* argv, SkOut* out)
 static int c_continue(void*, int argc, const char* const* argv, SkOut* out)
 {
     std::string slot, host, planet, said;
-    if (argc < 2 || strcmp(argv[1], "go") != 0) {
-        bool have = last_coop_world(slot, host, planet);
-        H->out_printf(out, "%s\n", have ? ("continue: " + planet + " in " + slot + " (" + host + "'s world)").c_str() : "continue: none");
-        return have ? 0 : 1;
+    if (argc >= 2 && strcmp(argv[1], "list") == 0) {
+        auto list = list_coop_worlds();
+        if (list.empty()) {
+            H->out_printf(out, "continue: none\n");
+            return 1;
+        }
+        for (size_t i = 0; i < list.size(); i++) {
+            const auto& w = list[i];
+            H->out_printf(out, "  [%zu] %s / %s%s%s\n", i, w.slot.c_str(), w.planet.c_str(),
+                          w.host.empty() ? "" : (" (" + w.host + "'s world)").c_str(),
+                          w.own ? " [own]" : "");
+        }
+        return 0;
     }
-    bool ok = continue_coop(said);
+    if (argc < 2 || strcmp(argv[1], "go") != 0) {
+        auto list = list_coop_worlds();
+        bool have = last_coop_world(slot, host, planet);
+        if (!have) {
+            H->out_printf(out, "continue: none\n");
+            return 1;
+        }
+        std::string extra = list.size() > 1 ? " (+" + std::to_string(list.size() - 1) + " more)" : "";
+        H->out_printf(out, "%s\n", ("continue: " + planet + " in " + slot +
+                                    (host.empty() ? "" : " (" + host + "'s world)") + extra).c_str());
+        return 0;
+    }
+    bool ok = argc >= 4 ? continue_coop_pick(argv[2], argv[3], said) : continue_coop(said);
     H->out_printf(out, "%s\n", said.c_str());
     return ok ? 0 : 1;
 }
@@ -2137,6 +2164,29 @@ static uint64_t newest_planet_write(const std::wstring& dir)
     return best;
 }
 
+static std::string g_cache_req_host, g_cache_req_planet;
+static bool g_cache_req_mount = false;
+static bool g_cache_req_queued = false;
+
+static void queue_slot_cache_sync(const slotfs::Marker& m)
+{
+    g_cache_req_mount = m.coop;
+    g_cache_req_host = m.coop ? m.host : "";
+    g_cache_req_planet = m.coop ? m.planet : "";
+    if (g_cache_req_queued)
+        return;
+    g_cache_req_queued = true;
+    H->run_outside_frame(
+        [](void*) {
+            g_cache_req_queued = false;
+            if (g_cache_req_mount)
+                creations::mount_slot_cache(g_cache_req_host, g_cache_req_planet);
+            else
+                creations::unmount_slot_cache();
+        },
+        nullptr);
+}
+
 void slot_tick(bool guest)
 {
     double now = H->time_seconds();
@@ -2146,8 +2196,15 @@ void slot_tick(bool guest)
     std::wstring db = current_db_dir(false);
     if (db != g_sw.slot) {
         g_sw = SlotWatch{db, db.empty() ? slotfs::Marker{} : slotfs::marker(db), db.empty() ? 0 : newest_planet_write(db), now + 1.0};
-        if (g_sw.m.coop)
+        if (g_sw.m.coop) {
             g_sw.old_planets = share_logic::other_planets(planet_files(db), g_sw.m.planet);
+            if (guest)
+                creations::flush_slot_cache(g_sw.m.host, g_sw.m.planet);
+            else
+                queue_slot_cache_sync(g_sw.m);
+        } else {
+            queue_slot_cache_sync(slotfs::Marker{});
+        }
         return;
     }
     if (!g_sw.m.coop || g_sw.m.own || !slotfs::g_own_fix)
@@ -2197,69 +2254,194 @@ static bool g_continue_fix = true;
 COOP_FIX("world.continue_coop", "BUG-1434", g_continue_fix, "world: a host in the galaxy menu can continue the co-op world it played last (its copy of that world) from the co-op window");
 static unsigned g_continues; // tests: continue loads started
 
+std::vector<CoopWorld> list_coop_worlds()
+{
+    std::vector<CoopWorld> out;
+    if (!g_continue_fix)
+        return out;
+    std::wstring games = games_dir();
+    if (games.empty())
+        return out;
+    std::wstring cur_db = current_db_dir(true);
+    auto ieq = [](const std::string& a, const std::string& b) {
+        if (a.size() != b.size())
+            return false;
+        for (size_t i = 0; i < a.size(); i++)
+            if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i]))
+                return false;
+        return true;
+    };
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((games + L"\\Game*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE)
+        return out;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            continue;
+        std::wstring sname_w = fd.cFileName;
+        // Accept only real Spore save slot directories ("Game<digits>"), ignoring backups like "Game1.old"
+        if (sname_w.size() <= 4 || _wcsnicmp(sname_w.c_str(), L"Game", 4) != 0)
+            continue;
+        bool digits_only = true;
+        for (size_t i = 4; i < sname_w.size(); i++)
+            if (!iswdigit(sname_w[i])) {
+                digits_only = false;
+                break;
+            }
+        if (!digits_only)
+            continue;
+        bool is_game0 = (_wcsicmp(sname_w.c_str(), L"Game0") == 0);
+        std::wstring dir = games + L"\\" + sname_w;
+        slotfs::Marker m = slotfs::marker(dir);
+        if (is_game0)
+            continue; // Game0 is Spore's default galaxy menu slot (always shown on startup)
+        std::string sname = narrow(sname_w);
+        std::wstring dir_low = dir;
+        for (auto& ch : dir_low)
+            ch = towlower(ch);
+        bool is_cur = !cur_db.empty() && dir_low == cur_db;
+        WIN32_FIND_DATAW pf{};
+        HANDLE ph = FindFirstFileW((dir + L"\\*.spo").c_str(), &pf);
+        if (ph == INVALID_HANDLE_VALUE)
+            continue;
+        do {
+            if (pf.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                continue;
+            std::string fn = narrow(pf.cFileName);
+            if (!is_planet_file(fn))
+                continue;
+            std::string stem = fn.substr(0, fn.size() - 4);
+            bool matches_marker = m.coop && !m.planet.empty() && ieq(stem, m.planet);
+            uint64_t t = ((uint64_t)pf.ftLastWriteTime.dwHighDateTime << 32) | pf.ftLastWriteTime.dwLowDateTime;
+            if (is_cur && matches_marker)
+                t = UINT64_MAX; // keep active co-op slot's planet first (BUG-1434 compatibility)
+            CoopWorld w;
+            w.slot = sname;
+            w.planet = stem;
+            w.host = matches_marker ? m.host : "";
+            w.own = !m.coop || m.own || !matches_marker;
+            w.mtime = t;
+            out.push_back(std::move(w));
+        } while (FindNextFileW(ph, &pf));
+        FindClose(ph);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    std::sort(out.begin(), out.end(), [](const CoopWorld& a, const CoopWorld& b) {
+        if (a.mtime != b.mtime)
+            return a.mtime > b.mtime;
+        if (a.slot != b.slot)
+            return a.slot < b.slot;
+        return a.planet < b.planet;
+    });
+    return out;
+}
+
 bool last_coop_world(std::string& slot_name, std::string& host, std::string& planet)
 {
-    if (!g_continue_fix)
+    auto list = list_coop_worlds();
+    if (list.empty())
         return false;
-    std::wstring games = games_dir(), best;
-    uint64_t bt = 0;
-    slotfs::Marker bm;
-    auto consider = [&](const std::wstring& dir, bool prefer) {
-        slotfs::Marker m = slotfs::marker(dir);
-        if (!m.coop || m.planet.empty())
-            return;
-        WIN32_FILE_ATTRIBUTE_DATA a;
-        if (!GetFileAttributesExW((dir + L"\\" + widen(m.planet + ".spo")).c_str(), GetFileExInfoStandard, &a))
-            return;
-        uint64_t t = prefer ? UINT64_MAX : ((uint64_t)a.ftLastWriteTime.dwHighDateTime << 32) | a.ftLastWriteTime.dwLowDateTime;
-        if (best.empty() || t > bt) {
-            best = dir;
-            bt = t;
-            bm = m;
-        }
-    };
-    std::wstring db = current_db_dir(false);
-    if (!db.empty())
-        consider(db, true);
-    if (best.empty()) {
-        WIN32_FIND_DATAW fd;
-        HANDLE h = FindFirstFileW((games + L"\\Game*").c_str(), &fd);
-        if (h != INVALID_HANDLE_VALUE) {
-            do
-                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-                    consider(games + L"\\" + fd.cFileName, false);
-            while (FindNextFileW(h, &fd));
-            FindClose(h);
-        }
-    }
-    if (best.empty())
-        return false;
-    slot_name = narrow(best.substr(best.find_last_of(L'\\') + 1));
-    host = bm.host;
-    planet = bm.planet;
+    slot_name = list[0].slot;
+    host = list[0].host;
+    planet = list[0].planet;
     return true;
 }
 
-bool continue_coop(std::string& said)
+bool continue_coop_pick(const std::string& slot_name, const std::string& planet, std::string& said)
 {
-    std::string slot, host, planet, err;
-    if (!last_coop_world(slot, host, planet)) {
-        said = g_continue_fix ? "no co-op world to continue" : "continue is off (world.continue_coop)";
+    if (!g_continue_fix) {
+        said = "continue is off (world.continue_coop)";
         return false;
     }
     if (game::mode_id() != modes::kMenu) {
         said = "continue works from the galaxy menu";
         return false;
     }
-    if (!load_local(slot, planet, err)) {
+    std::string err;
+    if (!load_local(slot_name, planet, err)) {
         said = err;
         return false;
     }
+    std::wstring slot_dir = games_dir() + L"\\" + widen(slot_name);
+    slotfs::Marker m = slotfs::marker(slot_dir);
     g_continues++;
-    warn_role_swap_copy_state(games_dir() + L"\\" + widen(slot), host);
-    H->log(M, SK_INFO, "world: continuing the co-op world %s (%s's world) from %s (BUG-1434)", planet.c_str(), host.c_str(),
-           slot.c_str());
-    said = "continuing " + planet + " from " + slot + " (" + host + "'s world)";
+    if (m.coop)
+        warn_role_swap_copy_state(slot_dir, m.host);
+    H->log(M, SK_INFO, "world: continuing the co-op world %s (%s) from %s (BUG-1434)", planet.c_str(),
+           m.coop ? (m.host + "'s world").c_str() : "local slot", slot_name.c_str());
+    said = "continuing " + planet + " from " + slot_name + (m.coop ? " (" + m.host + "'s world)" : "");
+    return true;
+}
+
+bool continue_coop(std::string& said)
+{
+    std::string slot, host, planet;
+    if (!last_coop_world(slot, host, planet)) {
+        said = g_continue_fix ? "no co-op world to continue" : "continue is off (world.continue_coop)";
+        return false;
+    }
+    return continue_coop_pick(slot, planet, said);
+}
+
+bool on_non_default_slot(std::string& slot_name)
+{
+    slot_name.clear();
+    std::wstring db = current_db_dir(false);
+    if (db.empty())
+        return false;
+    size_t sep = db.find_last_of(L'\\');
+    std::wstring leaf = sep == std::wstring::npos ? db : db.substr(sep + 1);
+    if (_wcsicmp(leaf.c_str(), L"Game0") == 0)
+        return false;
+    std::wstring g0 = games_dir() + L"\\Game0";
+    if (GetFileAttributesW(g0.c_str()) == INVALID_FILE_ATTRIBUTES)
+        return false;
+    slot_name = narrow(leaf);
+    return true;
+}
+
+static std::string g_switch_slot_req;
+bool switch_menu_slot(const std::string& slot_name, std::string& said)
+{
+    if (game::mode_id() != modes::kMenu) {
+        said = "switching galaxy works from the galaxy menu";
+        return false;
+    }
+    std::wstring slot_dir = games_dir() + L"\\" + widen(slot_name);
+    if (GetFileAttributesW(slot_dir.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        said = "save slot " + slot_name + " not found";
+        return false;
+    }
+    g_switch_slot_req = slot_name;
+    H->run_outside_frame(
+        [](void*) {
+            std::string target = g_switch_slot_req;
+            if (target.empty() || game::mode_id() != modes::kMenu)
+                return;
+            void* db = skg::cdecl_call<void*>(H->sym("Resource::GetDatabaseByID"), 0x4729A47u);
+            uintptr_t starget = H->sym("Simulator::cStarManager::Get"),
+                      readstars = H->sym("Simulator::cStarManager::ReadStarsFromSaveDB");
+            if (!db || !starget || !readstars)
+                return;
+            std::wstring slot_dir = games_dir() + L"\\" + widen(target);
+            slotfs::Marker sm = slotfs::marker(slot_dir);
+            if (sm.coop)
+                creations::mount_slot_cache(sm.host, sm.planet);
+            else
+                creations::unmount_slot_cache();
+            std::u16string dir;
+            for (wchar_t c : slot_dir + L"\\")
+                dir += (char16_t)(c == L'\\' ? L'/' : c);
+            skg::vcall<bool>(db, 0x1C / 4); // Close
+            bool set = skg::vcall<bool>(db, 0x2C / 4, dir.c_str()); // SetLocation
+            bool open = set && skg::vcall<bool>(db, 0x18 / 4, 3, 6, 0); // Open
+            if (open)
+                if (void* smgr = skg::cdecl_call<void*>(starget))
+                    skg::thiscall<void>(readstars, smgr);
+            H->log(M, SK_INFO, "world: switched galaxy menu to %s (SetLocation %d, Open %d)", target.c_str(), set, open);
+        },
+        nullptr);
+    said = "switched galaxy to " + slot_name;
     return true;
 }
 
@@ -2759,6 +2941,11 @@ static bool load_now(const std::wstring& slot, const std::string& planet_file, s
     std::u16string name; // UTF-8 -> UTF-16 (a planet named "Земля" did not load)
     for (wchar_t c : widen(planet_file))
         name += (char16_t)c;
+    slotfs::Marker sm = slotfs::marker(slot);
+    if (sm.coop)
+        creations::mount_slot_cache(sm.host, sm.planet);
+    else
+        creations::unmount_slot_cache();
     skg::vcall<bool>(db, 0x1C / 4); // Close
     if (!skg::vcall<bool>(db, 0x2C / 4, dir.c_str())) { // SetLocation
         err = "SetLocation failed";
@@ -2863,6 +3050,7 @@ static void finish(const std::string& host_name, const std::string& host_addr, u
         return;
     }
     append_coop_mode_marker(slot);
+    creations::flush_slot_cache(host_name, g_in.offer.planet);
     if (g_slot_replaced) { // BUG-0225: refunds owed to the game that was in this slot are void
         std::wstring low = slot;
         while (!low.empty() && low.back() == L'\\')

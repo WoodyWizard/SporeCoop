@@ -23,6 +23,7 @@ const KindInfo kInfo[kKinds] = {
     {"ufo", 0x476A98C7, 0x40656200},      // ufo
 };
 constexpr uint32_t kEditorSavesArea = 0x11AC199;
+constexpr int kPrioSlotCache = 500; // below EditorSaves (1000): fills missing host species/designs without shadowing local creations
 constexpr int kPrioPlayer = 1000, kPrioWorld = 2000; // EditorSaves is 1000; the list is searched highest first
 // MSG_CREATION kinds after the player creations (older versions drop kind >= kKinds): a species of
 // the host's world for a guest that lacks it (owner 0, id = the crt instance), and a guest's request
@@ -1995,6 +1996,128 @@ void drop_package(void* db)
     if (g_pkg_close_fix && H) // BUG-0996: released a little later, outside the frame, once nobody holds it
         g_closing.push_back({db, H->time_seconds() + kCloseAfter});
 }
+static bool g_slot_cache_fix = true;
+COOP_FIX("creations.slot_cache", "BUG-1434", g_slot_cache_fix,
+         "creations: persist host world creation packages per co-op slot and mount below EditorSaves when loading that slot after restart");
+static std::string g_active_cache_key;
+static std::string g_mounted_cache_key;
+static std::vector<void*> g_slot_cache_dbs;
+static std::map<std::string, std::vector<dbpf::Record>> g_session_cache_recs;
+static unsigned g_slot_cache_written = 0, g_slot_cache_mounted = 0;
+
+static std::string slot_cache_key(const std::string& host, const std::string& planet)
+{
+    if (host.empty() && planet.empty())
+        return {};
+    std::string norm;
+    norm.reserve(host.size() + 1 + planet.size());
+    for (unsigned char c : host)
+        norm.push_back((char)tolower(c));
+    norm.push_back('/');
+    for (unsigned char c : planet)
+        norm.push_back((char)tolower(c));
+    char buf[16];
+    snprintf(buf, sizeof buf, "%08x", fnv(norm.data(), norm.size()));
+    return buf;
+}
+
+static std::string hex8(uint32_t v)
+{
+    char b[16];
+    snprintf(b, sizeof b, "%08x", v);
+    return b;
+}
+
+static void write_slot_cache_file(const std::string& key, const std::string& fname, const std::vector<dbpf::Record>& recs)
+{
+    if (!g_slot_cache_fix || key.empty() || fname.empty() || recs.empty() || !find_paths())
+        return;
+    std::wstring root = g_dir + L"\\slot_cache";
+    CreateDirectoryW(root.c_str(), nullptr);
+    std::wstring dir = root + L"\\" + wide(key.c_str());
+    CreateDirectoryW(dir.c_str(), nullptr);
+    std::wstring path = dir + L"\\" + wide(fname.c_str());
+    std::vector<uint8_t> bytes = dbpf::write(recs);
+    WIN32_FILE_ATTRIBUTE_DATA a{};
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a) &&
+        !(a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+        (((uint64_t)a.nFileSizeHigh << 32) | a.nFileSizeLow) == bytes.size())
+        return;
+    if (write_file(path, bytes))
+        g_slot_cache_written++;
+}
+
+static void record_slot_cache(const std::string& fname, const std::vector<dbpf::Record>& recs)
+{
+    if (!g_slot_cache_fix || fname.empty() || recs.empty())
+        return;
+    if (g_session_cache_recs.size() < 64 || g_session_cache_recs.count(fname))
+        g_session_cache_recs[fname] = recs;
+    if (!g_active_cache_key.empty())
+        write_slot_cache_file(g_active_cache_key, fname, recs);
+}
+
+void flush_slot_cache(const std::string& host, const std::string& planet)
+{
+    if (!g_slot_cache_fix)
+        return;
+    std::string key = slot_cache_key(host, planet);
+    if (key.empty())
+        return;
+    g_active_cache_key = key;
+    for (const auto& [fname, recs] : g_session_cache_recs)
+        write_slot_cache_file(key, fname, recs);
+}
+
+void unmount_slot_cache()
+{
+    if (!g_slot_cache_dbs.empty()) {
+        std::vector<void*> dbs;
+        dbs.swap(g_slot_cache_dbs);
+        for (void* db : dbs)
+            drop_package(db);
+    }
+    g_mounted_cache_key.clear();
+}
+
+void mount_slot_cache(const std::string& host, const std::string& planet)
+{
+    if (!g_slot_cache_fix || !find_paths())
+        return;
+    std::string key = slot_cache_key(host, planet);
+    if (key.empty()) {
+        unmount_slot_cache();
+        return;
+    }
+    if (key == g_mounted_cache_key && !g_slot_cache_dbs.empty())
+        return;
+    unmount_slot_cache();
+    std::wstring dir = g_dir + L"\\slot_cache\\" + wide(key.c_str());
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*.package").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    unsigned mounted = 0;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            continue;
+        if (mounted >= 64)
+            break;
+        std::wstring path = dir + L"\\" + fd.cFileName;
+        if (void* db = register_package(path, kPrioSlotCache)) {
+            g_slot_cache_dbs.push_back(db);
+            mounted++;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    if (mounted > 0) {
+        g_mounted_cache_key = key;
+        g_slot_cache_mounted += mounted;
+        H->log(M, SK_INFO, "creations: mounted %u cached host package(s) for %s/%s (slot_cache/%s, prio=%d)", mounted,
+               host.c_str(), planet.c_str(), key.c_str(), kPrioSlotCache);
+    }
+}
+
 static bool package_held(void* db)
 {
     for (auto& [p, d] : g_pkgs)
@@ -2007,6 +2130,9 @@ static bool package_held(void* db)
         if (w.db == db)
             return true;
     for (auto& [sh, d] : g_line_pkgs)
+        if (d == db)
+            return true;
+    for (void* d : g_slot_cache_dbs)
         if (d == db)
             return true;
     return false;
@@ -2303,6 +2429,7 @@ static void apply(uint8_t owner, Kind k, uint32_t id, const std::vector<uint8_t>
                             g_world_swaps++;
                         }
                         wp = {id, wdb};
+                        record_slot_cache("world_" + std::to_string(k) + "_" + hex8(b.key.instance) + ".package", b.recs);
                     }
                 }
             }
@@ -2491,6 +2618,7 @@ static void apply_species(const std::vector<uint8_t>& data)
     }
     g_species_db[b.key.instance] = db;
     g_species_got++;
+    record_slot_cache("species_" + hex8(b.key.instance) + ".package", b.recs);
     H->log(M, SK_INFO, "creations: species %08X of the host's world registered (%u records)", b.key.instance,
            (unsigned)b.recs.size());
 }
@@ -2748,6 +2876,7 @@ static void apply_own_species(const std::vector<uint8_t>& data)
         if (void* db = package_for(kp, b.recs, kPrioWorld))
             g_species_db[b.key.instance] = db;
     }
+    record_slot_cache("species_" + hex8(b.key.instance) + ".package", b.recs);
     g_remap[b.key.instance] = ours;
     g_unmap[ours] = b.key.instance;
     g_own_in++;
@@ -2908,6 +3037,13 @@ static void apply_own_design(uint8_t kind, const std::vector<uint8_t>& data)
     d.not_own = false;
     d.not_own_until = 0;
     g_design_in++;
+    {
+        std::vector<dbpf::Record> orig_recs;
+        for (const auto& r : b.recs)
+            if (r.key.group != kPartDescGroup)
+                orig_recs.push_back(r);
+        record_slot_cache("design_" + std::to_string(kind) + "_" + hex8(b.key.instance) + ".package", orig_recs);
+    }
     {
         std::string dname, dauthor;
         for (auto& r : b.recs)
@@ -4123,6 +4259,8 @@ void on_session_end()
     captain_end(); // BUG-1279, BUG-1262
     library_end(); // BUG-0873 (keeps persisted library entries; clears transient sync state)
     lineage_cells::on_session_end(); // BUG-1477
+    g_active_cache_key.clear();
+    g_session_cache_recs.clear();
     g_own_told.clear(); // BUG-0345: the notice again in the next session
     // the host's creations registered under their original keys (priority 2000, above the guest's
     // own My Creations): after the session a guest's own creation of the same id (ids are per
@@ -4327,8 +4465,10 @@ std::string status()
     snprintf(b, sizeof b, "  own prebake: fix=%d asks=%u waits=%u swap_bake=%d baked=%u unbaked=%u (BUG-1237)\n",
              (int)g_prebake_fix, g_pre_asks, g_pre_waits, g_swap_bake, g_swap_baked, g_swap_unbaked);
     s += b;
-    snprintf(b, sizeof b, "  packages: open=%zu closing=%zu closed=%u kept=%u renamed=%u close_fix=%d\n", g_pkgs.size(),
-             g_closing.size(), g_pkgs_closed, g_pkgs_close_kept, g_pkg_renames, (int)g_pkg_close_fix); // BUG-0996
+    snprintf(b, sizeof b, "  packages: open=%zu closing=%zu closed=%u kept=%u renamed=%u close_fix=%d slot_cache=%zu(key=%s,w=%u,m=%u)\n",
+             g_pkgs.size(), g_closing.size(), g_pkgs_closed, g_pkgs_close_kept, g_pkg_renames, (int)g_pkg_close_fix,
+             g_slot_cache_dbs.size(), g_mounted_cache_key.empty() ? "-" : g_mounted_cache_key.c_str(),
+             g_slot_cache_written, g_slot_cache_mounted); // BUG-0996
     s += b;
     snprintf(b, sizeof b, "  meta_only: fix=%d filled=%u waits=%u refused=%u\n", (int)g_meta_only_fix, g_meta_filled, g_meta_waits,
              g_meta_refused); // BUG-0802

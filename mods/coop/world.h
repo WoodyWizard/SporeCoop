@@ -72,11 +72,23 @@ void slot_tick(bool guest);
 bool copy_origin(std::string& slot, std::string& host, std::string& planet, bool& own);
 // BUG-1434: that copy's planet files other than the planet it was made for (0: a share of one planet, 0.7.17)
 int copy_old_planets();
-// BUG-1434 (world.continue_coop): the co-op world played last, to continue as a host: the slot folder (GameN), whose
-// world, its planet (no ".spo"); false when there is none or the switch is off
+// BUG-1434 (world.continue_coop): saved co-op worlds in Game1..GameN (hidden from Spore's default Game0 galaxy menu
+// after a restart). `list_coop_worlds()` finds every real planet save in non-Game0 slots (including planets saved
+// outside `sporecoop.txt`'s original marker), newest first, with the active co-op slot's planet first.
+struct CoopWorld {
+    std::string slot, host, planet;
+    bool own = false;
+    uint64_t mtime = 0;
+};
+std::vector<CoopWorld> list_coop_worlds();
 bool last_coop_world(std::string& slot_name, std::string& host, std::string& planet);
 // loads it from the galaxy menu (the player's own load, as coop.load); `said` for the window / the console
 bool continue_coop(std::string& said);
+bool continue_coop_pick(const std::string& slot_name, const std::string& planet, std::string& said);
+// true when Spore's save database currently points to a non-Game0 slot (e.g. Game1 after guest play) and Game0 exists
+bool on_non_default_slot(std::string& slot_name);
+// switch the galaxy menu's save database to `slot_name` (e.g. "Game0") outside the frame
+bool switch_menu_slot(const std::string& slot_name, std::string& said);
 // guest: handle MSG_WORLD_* messages
 void on_message(uint8_t type, net::Reader& r, const std::string& host_name, const std::string& host_addr = "");
 // BUG-0869 (0.8.0 WP-C): Cell warm reconnect receipt helpers.

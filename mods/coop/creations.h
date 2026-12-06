@@ -169,4 +169,10 @@ uint32_t line_content(const std::vector<uint8_t>& bundle);
 Key line_register(const std::vector<uint8_t>& bundle, uint32_t shared, const std::string& whose);
 std::string line_status();
 
+// Persistent per-slot cache of host world creation packages (mounted below EditorSaves at priority 500)
+// so co-op saves in Game1..GameN (or renamed to Game0) retain host species/designs after game restarts.
+void flush_slot_cache(const std::string& host, const std::string& planet);
+void mount_slot_cache(const std::string& host, const std::string& planet);
+void unmount_slot_cache();
+
 } // namespace creations

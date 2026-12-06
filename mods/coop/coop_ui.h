@@ -30,6 +30,11 @@ struct LanGame {
     bool locked = false; // BUG-0867: host requires a session password
 };
 
+struct SavedWorld {
+    std::string slot, host, planet;
+    bool own = false;
+};
+
 // what the UI needs from the mod (filled in coop.cpp)
 struct Api {
     std::function<std::string()> name;
@@ -62,6 +67,10 @@ struct Api {
     // planet's name (false: none, then "Send my world" stays greyed out); resume_do loads it, `said` for the status
     std::function<bool(std::string& planet)> resume;
     std::function<bool(std::string& said)> resume_do;
+    std::function<std::vector<SavedWorld>()> coop_worlds;
+    std::function<bool(const std::string& slot, const std::string& planet, std::string& said)> resume_pick;
+    std::function<bool(std::string& cur_slot)> non_default_slot;
+    std::function<bool(std::string& said)> return_to_game0;
     // BUG-1607: guest in Galaxy Menu while host plays a Quick Play adventure locally available for 1-click launch
     std::function<bool(std::string& title)> join_adventure_offer;
     std::function<bool(std::string& err)> join_adventure_do;
