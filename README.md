@@ -79,10 +79,13 @@ reliability**, and **polished 5-language UI**.
   in `parts::census`, replaced hot `for_each_object` scans in Creature Rivals / NPC AI / Civ Rivals with O(1) caches,
   and bounded long-session caches against 32-bit memory leaks. Eliminates the ~20 FPS host drops and 1-second stutter
   storms on native Windows.
-- **📋 Settings Dropdown Menus (#227) & UI Polish:** multi-option Settings rows (*DNA and progress*, *Players who can
-  join*, *Difficulty for 3-4 players*, *Host autosave*, *Frame rate cap*, *Third-person FOV*, *Language*) now open a
-  Spore-styled dropdown list with outside-click and `Escape` dismissal. Also adds `Escape` to close **F9**, opaque
-  wrapped 9-slice hover tooltips, a dark HUD backdrop, clustered Civ vehicle nameplates, and toast deduplication.
+- **📋 Settings Dropdown Menus (#227), Saved Co-op Worlds Picker & UI Polish:** multi-option Settings rows (*DNA and
+  progress*, *Players who can join*, *Difficulty for 3-4 players*, *Host autosave*, *Frame rate cap*, *Third-person
+  FOV*, *Language*) now open a Spore-styled dropdown list with outside-click and `Escape` dismissal. Saved co-op worlds
+  in `Game1..GameN` are accessible straight from the **Co-op** screen (with one-click return to `Game0` and a persistent
+  host creation cache so reopened saves keep their species without `?` placeholders). Also adds `Escape` to close
+  **F9**, opaque wrapped 9-slice hover tooltips, a dark HUD backdrop, clustered Civ vehicle nameplates, and toast
+  deduplication.
 - **🌍 5-Language UI & Streamer Mode:** full interface localization in **English, Russian, Hungarian, Spanish, and
   Chinese** (`Auto` or manual selection in Settings), plus **Hide IP (streamer mode)** to mask host addresses across the
   lobby, Join field, Recent servers, connection status, and automatic vote popups.
@@ -430,7 +433,7 @@ per-connection SHA-256 challenge, and downloads updates exclusively from this re
 
 ## Status and roadmap
 
-**Current release: `v0.8.5`** ([latest release](https://github.com/WoodyWizard/SporeCoop/releases/latest)) - full
+**Current release: `v0.8.5.1`** ([latest release](https://github.com/WoodyWizard/SporeCoop/releases/latest)) - full
 2-4 player co-op **and** Rivals mode across Cell, Creature, Tribe, Civilization, Space, and Galactic Adventures (plus
 the Shared Adventure Editor), with 5-language UI and native Windows performance optimizations.
 

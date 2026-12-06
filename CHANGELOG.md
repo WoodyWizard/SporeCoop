@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.8.5.1] - 2026-12-06
+
+Co-op save recovery and persistence hotfix resolving missing `Game1`/`Game2` co-op saves after game or PC restarts and missing host creatures (`?` / random Sporepedia replacements) when reopening a co-op save.
+
+### Fixed
+- **Saved Co-op Worlds Picker (`Game1`..`GameN`) & One-Click Return to `Game0`**:
+  - Extended `world::list_coop_worlds()` to discover every real `.spo` planet save across all `Games\Game1..GameN` folders (strictly `Game<digits>`, excluding `.old` backups), including planets created in a co-op slot outside `sporecoop.txt`'s original marker.
+  - Added a **Saved co-op worlds** button directly on the main **Co-op** screen (when `Game1..GameN` saves exist or the save database is off `Game0`) and a `v` picker beside **Continue** in the Host lobby, opening a Spore-styled dropdown listing every saved co-op planet plus **My own galaxy (`Game0`)** to switch the galaxy menu back to `Game0` in one click (localized in EN/RU/HU/ES/ZH).
+  - Added `coop.continue list` and `coop.continue go <slot> <planet>` console commands.
+- **Persistent Host Creation Cache (`creations.slot_cache`)**:
+  - Persisted received host world, wild-species, and design DBPF packages per `(host, planet)` key under `SporeCoop\slot_cache\<hash>\` and automatically mounted them at priority `500` (strictly below `EditorSaves = 1000` so local creations are never shadowed) when loading or opening a co-op slot after a restart, including slots manually renamed to `Game0` that retain `sporecoop.txt`. Eliminates `?` question-mark placeholders and random Sporepedia creature replacements on reopened co-op saves.
+
 ## [0.8.5] - 2026-12-05
 
 Major native Windows Host performance overhaul, Settings dropdown menus (#227), and a 16-area deep bugfix pass across all five stages covering captain/pack save safety, Rivals victory/slot-reuse/reconnect integrity, Space ecology & emigration, away-play, security, and 5-language UI polish.
