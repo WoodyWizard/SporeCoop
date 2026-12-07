@@ -73,7 +73,7 @@ def main():
         ck.faults(host=host, guest=guest)
         return ck.result()
 
-    keyframe('rp_away_host_in_editor', 'host in editor, guest live', [host, guest])
+    keyframe('rp_away_host_in_editor', 'host in editor, guest live')
 
     # 3. Guest plays natively for ~22s while host stays inside the Creature Editor
     f_start = frame(guest)
@@ -93,7 +93,7 @@ def main():
     ck(f_mid > f_start + 30, f'guest frames advanced smoothly during 20s away-play ({f_start} -> {f_mid})')
     ck("remote 0 'Alice'" in gs_away, f'guest remained connected while host edited ({gs_away.strip()[:120]})')
     ck('paused=1' not in gpauses_away.lower(), f'guest not stuck paused during away-play ({gpauses_away.strip()[:100]})')
-    keyframe('rp_away_guest_live_2', 'guest after 20s away-play', [guest])
+    keyframe('rp_away_guest_live_2', 'guest after 20s away-play')
 
     # 4. Host finishes editing via real "Done" click and returns to live Creature world
     host.call(f'click {DONE[0]} {DONE[1]}')
@@ -109,7 +109,7 @@ def main():
            'both peers stayed synced in session after host exited Editor')
         ck('paused=1' not in hp_after.lower() and 'paused=1' not in gp_after.lower(),
            f'no stuck pause after host returned (host={hp_after.strip()[:60]}, guest={gp_after.strip()[:60]})')
-        keyframe('rp_away_both_back', 'both synced after host exited editor', [host, guest])
+        keyframe('rp_away_both_back', 'both synced after host exited editor')
 
     ck.faults(host=host, guest=guest)
     return ck.result()

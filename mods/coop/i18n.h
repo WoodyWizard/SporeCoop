@@ -169,7 +169,7 @@ inline const Entry kStrings[] = {
     {"Hide", "Скрыть", "Elrejt", "Ocultar", "隐藏"},
     {"Send", "Отправить", "Küldés", "Enviar", "发送"},
     {"Don't send", "Отказаться", "Ne küldje", "No enviar", "不发送"},
-    {"Close session", "Закрыть сессию", "Munkamenet bezárása", "Cerrar sesión", "关闭房间"},
+    {"Close session", "Закрыть сессию", "Játék bezárása", "Cerrar sesión", "关闭房间"},
     {"Leave", "Выйти", "Kilépés", "Salir", "离开"},
     {"Settings", "Настройки", "Beállítások", "Ajustes", "设置"},
     {"Settings (%d)", "Настройки (%d)", "Beállítások (%d)", "Ajustes (%d)", "设置 (%d)"},

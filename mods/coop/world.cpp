@@ -1533,7 +1533,8 @@ static bool end_menu_intro(bool any, const char* where)
 static void menu_intro_tick()
 {
     uint8_t* cm = (uint8_t*)cinematic_mgr();
-    bool stuck = cm && in_stage(game::mode_id()) && *(uint32_t*)(cm + kCineState) &&
+    uint32_t m = game::mode_id();
+    bool stuck = cm && (in_stage(m) || m == modes::kScenario) && *(uint32_t*)(cm + kCineState) &&
                  *(uint32_t*)(cm + kCineId) == kMenuIntroId;
     double now = H->time_seconds();
     if (!stuck) {

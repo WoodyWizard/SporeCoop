@@ -28,6 +28,7 @@
 #include <unordered_set>
 
 #include "adventure_logic.h"
+#include "world.h"
 #include "call_guard.h"
 #include "creations.h"
 #include "driver.h"
@@ -1622,6 +1623,7 @@ bool join_host_adventure(std::string& err)
             g_adv_join_queued = false;
             if (game::mode_id() != modes::kMenu || !a_ScenarioRequestReset || !a_StateManagerGet)
                 return;
+            world::end_cinematic("before adventure launch");
             uint32_t* req = skg::cdecl_call<uint32_t*>(a_ScenarioRequestReset);
             if (!req || !skg::readable(req, 0x30))
                 return;
@@ -1758,6 +1760,7 @@ std::string command(const std::vector<std::string>& args)
             [](void*) {
                 if (game::mode_id() != modes::kMenu || !a_ScenarioRequestReset || !a_StateManagerGet)
                     return;
+                world::end_cinematic("before adventure launch");
                 uint32_t* req = skg::cdecl_call<uint32_t*>(a_ScenarioRequestReset);
                 if (!req || !skg::readable(req, 0x30))
                     return;

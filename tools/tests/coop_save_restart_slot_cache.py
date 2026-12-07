@@ -118,14 +118,14 @@ def main():
     print(f'  cold guest page={st.get("page")} coopsaves={saves_w}', flush=True)
     ck(bool(saves_w and saves_w.get('vis')), f'Saved co-op worlds button visible after cold restart ({saves_w})')
     if saves_w and saves_w.get('vis'):
-        keyframe('cold_restart_coopsaves_btn', 'Saved co-op worlds button after cold restart', [guest])
+        keyframe('cold_restart_coopsaves_btn', 'Saved co-op worlds button after cold restart')
         gu.click('coopsaves')
         time.sleep(0.5)
         st_dd = gu.state()
         opts = dropdown_opts(st_dd)
         if opts:
             print(f'  coopsaves dropdown opened: {[o[1]["text"] for o in opts]}', flush=True)
-            keyframe('cold_restart_coopsaves_dd', 'Saved co-op worlds dropdown', [guest])
+            keyframe('cold_restart_coopsaves_dd', 'Saved co-op worlds dropdown')
             gu.click(opts[0][0])
 
         # Wait for the saved co-op world to load into Creature stage
@@ -133,7 +133,7 @@ def main():
         ck(bool(loaded), f'guest loaded saved co-op world into Creature after cold restart (mode={mode_name(guest)})')
         if loaded:
             time.sleep(4.0)
-            keyframe('cold_restart_loaded_creature', 'Creature stage loaded from cold restart', [guest])
+            keyframe('cold_restart_loaded_creature', 'Creature stage loaded from cold restart')
             gc_after = guest.call('coop.creations').get('out', '')
             print('  after cold load guest creations:', gc_after.strip().splitlines()[:4], flush=True)
             m_mnt = re.search(r'slot_cache[^\n]*mounted=(\d+)', gc_after)
@@ -147,9 +147,14 @@ def main():
             ck('missing=0' in gc_after or 'not in this game' not in guest.call('log 80').get('out', ''),
                'zero missing creation models after cold restart load')
 
-            # 5. Return to Galaxy Menu via real Pause Menu clicks ("Exit to Main Menu" -> "Don't Save" x2)
+            # 5. Return to Galaxy Menu via real Pause Menu clicks (close F9 first so Escape opens Pause Menu)
+            guest.call('coop.uistate 0')
+            time.sleep(0.5)
             guest.call('key esc')
-            time.sleep(1.0)
+            time.sleep(1.2)
+            if not uifind.shown(guest, 'Exit to Main Menu'):
+                guest.call('key esc')
+                time.sleep(1.0)
             exited = (
                 uifind.press(guest, 'Exit to Main Menu', 'Do you want to save your game?', timeout=10)
                 and uifind.press(guest, "Don't Save", 'Are you sure?', timeout=8)

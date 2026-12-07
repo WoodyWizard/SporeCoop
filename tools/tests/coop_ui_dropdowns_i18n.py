@@ -78,9 +78,14 @@ def main():
         else:
             break
 
+    seen_pages = set()
     for page_idx in range(6):
         st = hu.state()
         sets = st.get('sets') or {}
+        page_sig = tuple(sorted(sets.keys()))
+        if page_sig in seen_pages:
+            break
+        seen_pages.add(page_sig)
         for key, info in sorted(sets.items(), key=lambda kv: kv[1]['row']):
             if not info.get('en') or key == 'display.borderless':
                 continue
@@ -98,7 +103,7 @@ def main():
                 print(f'  dropdown {key} (page {page_idx}): {len(opts)} options {[o[1]["text"] for o in opts]}',
                       flush=True)
                 if len(dropdown_rows_tested) == 1:
-                    keyframe('ui_dropdown_open', f'dropdown {key} open', [host])
+                    keyframe('ui_dropdown_open', f'dropdown {key} open')
                 # Verify tooltip is hidden while dropdown is open
                 tip = st2.get('tooltip')
                 ck(not tip or not tip.get('vis'), f'tooltip hidden while dropdown {key} is open')
@@ -224,7 +229,7 @@ def main():
                 for p in layout_problems(host):
                     all_layout_probs.append(f'{lang}/settings-p{pg}: {p}')
                 if lang in ('ru', 'zh') and pg == 0:
-                    keyframe(f'ui_settings_{lang}', f'Settings page 0 in {lang}', [host])
+                    keyframe(f'ui_settings_{lang}', f'Settings page 0 in {lang}')
                 st = hu.state()
                 if st.get('setnext') and st['setnext'].get('vis'):
                     hu.click('setnext')
@@ -244,7 +249,7 @@ def main():
             for p in layout_problems(host):
                 all_layout_probs.append(f'{lang}/rivals: {p}')
             if lang == 'ru':
-                keyframe('ui_rivals_ru', 'Rivals tab in ru', [host])
+                keyframe('ui_rivals_ru', 'Rivals tab in ru')
             hu.click('rback')
             time.sleep(0.3)
 

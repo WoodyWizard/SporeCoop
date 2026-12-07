@@ -59,6 +59,19 @@ def click_ui_id(con, hex_id, timeout=8.0):
     return False
 
 
+def open_city_menu(con, role, pos):
+    res = frame_city({role: con}, pos)
+    pt = (res.get(role) or (None, None))[1]
+    if not pt:
+        return False
+    for dy in (0, -25, -50, 20):
+        con.call(f'click {int(pt[0])} {int(pt[1]) + dy}')
+        time.sleep(0.8)
+        if ui_btn_center(con, BTN_PLANNER) is not None:
+            return True
+    return False
+
+
 def main():
     twoinst.forget_settings()
     host, guest = start('civ_npc')
@@ -96,38 +109,35 @@ def main():
     print(f'  baseline: host_wealth={h_wealth_0} guest_wealth={g_wealth_0} guest_vehs={g_vehs_0}', flush=True)
 
     # 2. Host opens & closes its own City Planner via real clicks
-    hp = Player(host, 'host')
-    gp = Player(guest, 'guest')
-    h_city = next((c for c in civ_state(host)['cities'] if c.get('pol') == nations_h[0]['pol']), None)
-    g_city = next((c for c in civ_state(guest)['cities'] if c.get('pol') == nations_h[1]['pol']), None)
-    ck(h_city is not None and g_city is not None,
-       f'found both capitals in civ_state (host={bool(h_city)}, guest={bool(g_city)})')
-    if not h_city or not g_city:
-        ck.faults(host=host, guest=guest)
-        return ck.result()
+    h_pos = nations_h[0]['cap']
+    g_pos = nations_h[1]['cap']
+    ck(h_pos is not None and g_pos is not None,
+       f'found both capital positions (host={h_pos}, guest={g_pos})')
 
-    frame_city(hp, h_city)
-    if click_ui_id(host, BTN_PLANNER, timeout=8.0):
-        ck(wait_for(lambda: ui_btn_center(host, PLANNER_DONE) is not None, 10.0), 'host opened real City Planner')
-        keyframe('rp_rivals_host_planner', 'host City Planner open', [host])
-        click_ui_id(host, PLANNER_DONE, timeout=8.0)
-        ck(wait_for(lambda: ui_btn_center(host, PLANNER_DONE) is None, 10.0), 'host closed City Planner cleanly')
+    if open_city_menu(host, 'host', h_pos) and click_ui_id(host, BTN_PLANNER, timeout=8.0):
+        ck(wait_for(lambda: ui_btn_center(host, PLANNER_NAME) is not None, 10.0), 'host opened real City Planner')
+        keyframe('rp_rivals_host_planner', 'host City Planner open')
+        host.call(f'click {PLANNER_DONE[0]} {PLANNER_DONE[1]}')
+        ck(wait_for(lambda: ui_btn_center(host, PLANNER_NAME) is None, 10.0), 'host closed City Planner cleanly')
+    else:
+        ck(False, 'host opened real City Planner')
 
     # 3. Guest frames its own rival capital and opens its real City Planner
-    frame_city(gp, g_city)
-    opened_g = click_ui_id(guest, BTN_PLANNER, timeout=10.0) and wait_for(
-        lambda: ui_btn_center(guest, PLANNER_DONE) is not None, 10.0
+    opened_g = (
+        open_city_menu(guest, 'guest', g_pos)
+        and click_ui_id(guest, BTN_PLANNER, timeout=10.0)
+        and wait_for(lambda: ui_btn_center(guest, PLANNER_NAME) is not None, 10.0)
     )
     ck(bool(opened_g), 'guest opened real City Planner on its rival capital')
     if opened_g:
         time.sleep(1.5)
-        keyframe('rp_rivals_guest_planner', 'guest City Planner open', [guest])
+        keyframe('rp_rivals_guest_planner', 'guest City Planner open')
         # Check for zero ItemViewer null-model guard hits during planner preview
         g_log = guest.call('log 60').get('out', '')
         ck('guarded null CreateModel' not in g_log, 'zero null CreateModel guard hits in guest City Planner')
         # Close planner via real green check button
-        click_ui_id(guest, PLANNER_DONE, timeout=8.0)
-        closed_g = wait_for(lambda: ui_btn_center(guest, PLANNER_DONE) is None, 10.0)
+        guest.call(f'click {PLANNER_DONE[0]} {PLANNER_DONE[1]}')
+        closed_g = wait_for(lambda: ui_btn_center(guest, PLANNER_NAME) is None, 10.0)
         ck(bool(closed_g), 'guest closed City Planner via real check button')
         time.sleep(1.5)
         # Verify no stuck pause left after closing planner
@@ -136,8 +146,7 @@ def main():
            f'no stuck City Planner pause on guest ({gpauses[:120]})')
 
     # 4. Guest buys a real land vehicle from its rival city menu via real click (`BTN_LAND`)
-    frame_city(gp, g_city)
-    clicked_land = click_ui_id(guest, BTN_LAND, timeout=10.0)
+    clicked_land = open_city_menu(guest, 'guest', g_pos) and click_ui_id(guest, BTN_LAND, timeout=10.0)
     ck(bool(clicked_land), 'guest clicked real Buy Land Vehicle button on its rival city')
     if clicked_land:
         bought = wait_for(lambda: parse_cr(cr_out(host))[1].get(1, {}).get('vehs', 0) > g_vehs_0, timeout=15.0)
@@ -150,7 +159,7 @@ def main():
         ck(g_wealth_1 < g_wealth_0, f'guest paid for vehicle from own wallet ({g_wealth_0} -> {g_wealth_1})')
         ck(abs(h_wealth_1 - h_wealth_0) <= 500,
            f'host wallet unaffected by guest purchase ({h_wealth_0} -> {h_wealth_1})')
-        keyframe('rp_rivals_after_buy', 'Civ Rivals after guest vehicle buy', [host, guest])
+        keyframe('rp_rivals_after_buy', 'Civ Rivals after guest vehicle buy')
 
     ck.faults(host=host, guest=guest)
     return ck.result()
