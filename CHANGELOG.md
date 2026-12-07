@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [0.8.5.2] - 2026-12-06
+
+Galactic Adventures stability and large-adventure streaming update, Cell Rivals War PvP damage fix, UDP snapshot reorder and TSan fixes, native guard hardening, and Streamer Mode / Hungarian UI polish.
+
+### Fixed
+- **Galactic Adventures Act Transitions, Large-Adventure Streaming & Beam-Down Stability**:
+  - Fixed the `R6025` crash on Act 0 -> Act 1 transitions by cleanly removing partner captain puppets before act teardown.
+  - Added automatic chunking to Galactic Adventures `K_ACTORS` state sync (`wire/adventure.h`, `mods/coop/adventure.cpp`) so large multi-act adventures (such as *Mothership Down* with 49+ actors) stream with zero UDP MTU drops.
+  - Deferred partner captain spawning (`scenario_local()` / `scenario_spawn()`) until beam-down and intro cinematics finish (`play_state == 3`), ended any active Galaxy Menu intro before launching an adventure, rate-limited `"failed to show"` retries to once per 5 s (`mods/coop/puppets.cpp`), and hardened Adventure Editor cross-act marker isolation.
+- **Cell Rivals War PvP, Networking & Native Safety**:
+  - Clamped outbound Cell Rivals War PvP damage (`cell_rivals_logic::clamp_pvp_hit_dmg`) to the wire-accepted `1..10` range so lethal War hits are never silently dropped on the receiver.
+  - Fixed `SnapshotReceiver` out-of-order UDP chunk reassembly (`mods/coop/net/snapshot_rx.h`) and eliminated a `net::g_lookup` data race under ThreadSanitizer (`mods/coop/net/udp.cpp`).
+  - Fixed three native pointer/guard edge cases in `creature_rivals.cpp`, `space_map.cpp`, and `terrain_diag.cpp`, and guarded `creations.cpp` against reverting `coop.pool borrow` Cell models.
+- **UI, Streamer Mode & Localization**:
+  - Fixed Streamer Mode `Hide IP` retaining stale address text on live toggle and stopped vote popups from resetting the active F9 subpage (`mods/coop/coop_ui.cpp`).
+  - Shortened the Hungarian `"Close session"` button label so it fits cleanly inside the F9 lobby bar without clipping (`mods/coop/i18n.h`).
+
 ## [0.8.5.1] - 2026-12-06
 
 Co-op save recovery and persistence hotfix resolving missing `Game1`/`Game2` co-op saves after game or PC restarts and missing host creatures (`?` / random Sporepedia replacements) when reopening a co-op save.
