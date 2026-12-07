@@ -487,7 +487,7 @@ bool rivals_send_pvp_hit(int target_id, int dmg, int type, bool bypass_cooldown)
     if (!bypass_cooldown && !cell_logic::pvp_hit_ready(now, g_war_pvp_last_hit[target_id]))
         return false;
     g_war_pvp_last_hit[target_id] = now;
-    int d = cell_logic::pvp_damage(dmg);
+    int d = (int)cell_rivals_logic::clamp_pvp_hit_dmg(cell_logic::pvp_damage(dmg));
     net::Writer w;
     cell_rivals_logic::write_pvp_hit(w, {me, (uint8_t)target_id, (uint8_t)d, (uint8_t)type});
     uint8_t dest = is_host() ? (uint8_t)target_id : (uint8_t)0;

@@ -71,16 +71,18 @@ def main():
            f'friendly fire off: no PvP hits sent (host +{h1["pvp_out"] - h0["pvp_out"]}, guest +{g1["pvp_out"] - g0["pvp_out"]})')
 
         # 2. Friendly fire ON: host -> guest spike attack
-        ck(sl.force(host, [guest], 'all.friendly_fire', 'on'), 'guest received all.friendly_fire on')
-        time.sleep(1.0)
+        # Snapshot counters BEFORE turning FF on so an immediate contact hit (before sleep finishes) is counted.
         h2, g2 = pool_stats(host), pool_stats(guest)
+        ck(sl.force(host, [guest], 'all.friendly_fire', 'on'), 'guest received all.friendly_fire on')
         t0 = time.time()
-        while time.time() - t0 < 12.0:
-            host.call('coop.pool swimto partner tp')
-            time.sleep(0.5)
+        step = 0
+        while time.time() - t0 < 14.0:
             hc, gc = pool_stats(host), pool_stats(guest)
             if hc['pvp_out'] > h2['pvp_out'] and gc['pvp_in'] > g2['pvp_in'] and gc['dmg'] > g2['dmg']:
                 break
+            host.call('coop.pool swimto partner tp' if step % 4 == 0 else 'coop.pool swimto partner')
+            step += 1
+            time.sleep(0.5)
         h3, g3 = pool_stats(host), pool_stats(guest)
         print(f'  FF on (host->guest): host pvp_out +{h3["pvp_out"] - h2["pvp_out"]} | '
               f'guest pvp_in +{g3["pvp_in"] - g2["pvp_in"]} dmg +{g3["dmg"] - g2["dmg"]}', flush=True)
@@ -90,19 +92,19 @@ def main():
 
         # 3. Swap spike to guest only: guest -> host spike attack
         host.call('coop.pool borrow off')
+        h4, g4 = pool_stats(host), pool_stats(guest)
         gb = guest.call('coop.pool borrow spike graft')['out'].strip()
         print('  borrow guest:', gb, flush=True)
         ck(gb.startswith('borrowed'), f'guest borrowed spike part ({gb[:40]})')
-        # Wait briefly if guest got knocked out on the final host hit (revive/stand-up)
-        time.sleep(1.0)
-        h4, g4 = pool_stats(host), pool_stats(guest)
         t0 = time.time()
-        while time.time() - t0 < 16.0:
-            guest.call('coop.pool swimto partner tp')
-            time.sleep(0.5)
+        step = 0
+        while time.time() - t0 < 18.0:
             hc, gc = pool_stats(host), pool_stats(guest)
             if gc['pvp_out'] > g4['pvp_out'] and hc['pvp_in'] > h4['pvp_in'] and hc['dmg'] > h4['dmg']:
                 break
+            guest.call('coop.pool swimto partner tp' if step % 4 == 0 else 'coop.pool swimto partner')
+            step += 1
+            time.sleep(0.5)
         h5, g5 = pool_stats(host), pool_stats(guest)
         print(f'  FF on (guest->host): guest pvp_out +{g5["pvp_out"] - g4["pvp_out"]} | '
               f'host pvp_in +{h5["pvp_in"] - h4["pvp_in"]} dmg +{h5["dmg"] - h4["dmg"]}', flush=True)

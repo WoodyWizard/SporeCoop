@@ -1,6 +1,7 @@
 #include "creations_internal.h"
 #include "creations_library.h"
 #include "captain_logic.h"
+#include "cellsync.h"
 #include "gamefixes.h"
 #include "lineage_cells.h"
 #include "savestrip.h"
@@ -3305,6 +3306,8 @@ static void apply_own_cell()
     uint8_t* av = modes::cell_at(*(uint32_t*)(g + 0x411C));
     uint32_t live_av = av ? *(uint32_t*)(av + 0xFC) : 0u;
     bool force_replace = g_replace_pending[kCell];
+    if (!force_replace && cellsync::borrow_active())
+        return; // do not revert a test-borrowed Cell model (`coop.pool borrow <part>`) back to own_key_here
     // Check live cell_key() and live avatar model against k: never skip just because k == g_cell_set
     // (after vanilla Cell death/respawn or Editor Cancel the game reverts cell_key() back to the host's cell).
     bool already_applied = !force_replace && k == cur && (!live_av || live_av == k.instance);

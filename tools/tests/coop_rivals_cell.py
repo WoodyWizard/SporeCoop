@@ -214,21 +214,25 @@ def main():
            f'Neutral blocks Cell PvP (pvp_out +{h_pvp1 - h_pvp0}, guest dmg +{g_dmg1 - g_dmg0})')
 
         # 4b. War: real spike contact lands war PvP hit and deals real damage to guest
+        h_w0 = cell_rivals_stats(host)
+        g_w0 = cell_rivals_stats(guest)
+        g_dmg_w0 = pool_nums(guest)['dmg'] or 0
         host.call('coop.rivals war 1')
         war_ok = wait_for(lambda: '0-1=War' in rivals_out(host) and '0-1=War' in rivals_out(guest), 8.0)
         ck(bool(war_ok), 'War declared and synced (0-1=War)')
 
-        h_w0 = cell_rivals_stats(host)
-        g_w0 = cell_rivals_stats(guest)
-        g_dmg_w0 = pool_nums(guest)['dmg'] or 0
         t0 = time.time()
-        while time.time() - t0 < 12.0:
-            host.call('coop.pool swimto partner tp')
-            time.sleep(0.5)
+        step = 0
+        while time.time() - t0 < 14.0:
             hc = cell_rivals_stats(host)
             gc = cell_rivals_stats(guest)
-            if (hc['pvp_out'] or 0) > (h_w0['pvp_out'] or 0) and (gc['pvp_in'] or 0) > (g_w0['pvp_in'] or 0):
+            if ((hc['pvp_out'] or 0) > (h_w0['pvp_out'] or 0)
+                    and (gc['pvp_in'] or 0) > (g_w0['pvp_in'] or 0)
+                    and (pool_nums(guest)['dmg'] or 0) > g_dmg_w0):
                 break
+            host.call('coop.pool swimto partner tp' if step % 4 == 0 else 'coop.pool swimto partner')
+            step += 1
+            time.sleep(0.5)
         h_w1 = cell_rivals_stats(host)
         g_w1 = cell_rivals_stats(guest)
         g_dmg_w1 = pool_nums(guest)['dmg'] or 0

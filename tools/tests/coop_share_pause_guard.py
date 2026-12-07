@@ -23,7 +23,7 @@ import time
 
 import uifind
 from harness import mode, waiter
-from twoinst import Checks, start
+from twoinst import Checks, game_runs, start
 
 wait = waiter(step=0.4)
 
@@ -45,6 +45,9 @@ def world_counts(con):
 def main():
     host, guest = start('tribe')
     ck = Checks()
+    # Wait for initial Tribe load pause / intro to clear on both games (same as coop_tribe_host_pause.py).
+    game_runs(host, 90)
+    game_runs(guest, 90)
     time.sleep(2.5)
 
     c0 = world_counts(host)

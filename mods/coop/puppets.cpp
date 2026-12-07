@@ -34,21 +34,29 @@ struct PuppetModel {
 };
 static std::map<uint8_t, PuppetModel> g_puppet_models;
 static std::map<uint8_t, double> g_puppet_reconcile_at;
+static std::map<uint8_t, double> g_fail_feed_at;
 
 static void clear_puppet_models()
 {
     g_puppet_models.clear();
     g_puppet_reconcile_at.clear();
+    g_fail_feed_at.clear();
 }
-static size_t held_puppet_models() { return g_puppet_models.size() + g_puppet_reconcile_at.size(); }
+static size_t held_puppet_models()
+{
+    return g_puppet_models.size() + g_puppet_reconcile_at.size() + g_fail_feed_at.size();
+}
 LIFECYCLE_STATE("puppets.models", lifecycle::kSession | lifecycle::kWorld, nullptr, clear_puppet_models,
                 held_puppet_models);
 PLAYER_STATE("puppets.models",
              [](uint8_t id) {
                  g_puppet_models.erase(id);
                  g_puppet_reconcile_at.erase(id);
+                 g_fail_feed_at.erase(id);
              },
-             [](uint8_t id) -> size_t { return g_puppet_models.count(id) + g_puppet_reconcile_at.count(id); });
+             [](uint8_t id) -> size_t {
+                 return g_puppet_models.count(id) + g_puppet_reconcile_at.count(id) + g_fail_feed_at.count(id);
+             });
 
 static bool desired_puppet_model(uint8_t id, uint32_t mode, creations::Key& out)
 {
@@ -879,9 +887,14 @@ void drive_puppet(Remote& r, double now)
     if (!r.puppet) {
         r.puppet = g_adapter->spawn(s, g_local);
         if (!r.puppet) {
-            feed("failed to show " + r.name);
+            auto ft = g_fail_feed_at.find(r.id);
+            if (ft == g_fail_feed_at.end() || now - ft->second >= 5.0) {
+                g_fail_feed_at[r.id] = now;
+                feed("failed to show " + r.name);
+            }
             return;
         }
+        g_fail_feed_at.erase(r.id);
         r.puppet_adapter = g_adapter;
         r.puppet_world = g_world;
         record_puppet_model(r);

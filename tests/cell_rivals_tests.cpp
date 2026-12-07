@@ -638,6 +638,17 @@ static void test_pvp_hit_dmg_cap_and_warm_resume_tier()
         w_max.u8(4);
         net::Reader r_max(w_max.data.data(), w_max.data.size());
         CHECK(!read_pvp_hit(r_max, out), "H13-4: dmg=255 rejected");
+
+        // Outbound clamping ensures high-damage war hits round-trip through read_pvp_hit
+        CHECK(clamp_pvp_hit_dmg(0) == 1 && clamp_pvp_hit_dmg(-5) == 1, "clamp_pvp_hit_dmg floors at 1");
+        CHECK(clamp_pvp_hit_dmg(7) == 7, "clamp_pvp_hit_dmg preserves in-range dmg");
+        CHECK(clamp_pvp_hit_dmg(50) == kMaxPvpHitDmg && clamp_pvp_hit_dmg(255) == kMaxPvpHitDmg,
+              "clamp_pvp_hit_dmg caps at kMaxPvpHitDmg");
+        net::Writer w_clamped;
+        write_pvp_hit(w_clamped, {0, 1, clamp_pvp_hit_dmg(50), 4});
+        net::Reader r_clamped(w_clamped.data.data(), w_clamped.data.size());
+        CHECK(read_pvp_hit(r_clamped, out) && out.dmg == kMaxPvpHitDmg,
+              "clamped dmg=50 round-trips through read_pvp_hit");
     }
 
     // H3-2: HostLedger::validate refuses warm resume in Rivals when Cell food tier diverged by >= 2 levels

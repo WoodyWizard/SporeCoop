@@ -284,6 +284,9 @@ std::string sap_report()
     return b;
 }
 
+static bool g_borrow_active = false;
+bool borrow_active() { return g_borrow_active; }
+
 std::string debug(const std::vector<std::string>& a)
 {
     if (!a.empty() && a[0] == "rivals") // WP-R2 (BUG-1546): Cell Rivals status, war hit test, payout delivery
@@ -2098,6 +2101,7 @@ std::string debug(const std::vector<std::string>& a)
                 memcpy(grafted + 0x125C, backup + 0x48, 0x20);
             }
             grafted = nullptr;
+            g_borrow_active = false;
             return "own model\n";
         }
         bool electric = a[1] == "electric";
@@ -2138,6 +2142,7 @@ std::string debug(const std::vector<std::string>& a)
                 memcpy(backup + 0x48, md + 0x125C, 0x20);
                 grafted = md;
             }
+            g_borrow_active = true;
             if (want >= 0 && !electric) {
                 F<int>(md, 8) = want; // the first part becomes that part
             } else if (electric) {
@@ -2161,6 +2166,7 @@ std::string debug(const std::vector<std::string>& a)
         if (!have)
             memcpy(saved, k, sizeof saved);
         have = true;
+        g_borrow_active = true;
         memcpy(k, found, sizeof found);
         uint8_t* md = skg::cdecl_call<uint8_t*>(a_ModelData, found[0], found[1], found[2]);
         char b[200];

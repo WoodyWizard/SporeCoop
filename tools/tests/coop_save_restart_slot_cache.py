@@ -102,17 +102,14 @@ def main():
 
     # 4. On guest: open Co-op window on Choose step, click "Saved co-op worlds" (`coopsaves`)
     guest.call('coop.uistate 1')
-    time.sleep(0.6)
-    st = gu.state()
-    # If on name step, click Continue; if on host/join step, click Back to Choose
-    if st.get('page') == 'name' and (st.get('continue') or {}).get('vis'):
-        gu.click('continue')
-        time.sleep(0.5)
-        st = gu.state()
-    elif st.get('page') in ('host', 'join') and (st.get('back') or {}).get('vis'):
-        gu.click('back')
-        time.sleep(0.5)
-        st = gu.state()
+    gu.wait(lambda x: x.get('open') == '1' and x.get('page') == 'connect', 10, 'connect page')
+    gu.goto('choose', timeout=15)
+    st = gu.wait(
+        lambda x: x.get('page') == 'connect' and x.get('step') == 'choose'
+        and (x.get('coopsaves') or {}).get('vis'),
+        15,
+        'Choose coopsaves button',
+    ) or gu.state()
 
     saves_w = st.get('coopsaves')
     print(f'  cold guest page={st.get("page")} coopsaves={saves_w}', flush=True)

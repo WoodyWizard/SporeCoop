@@ -558,6 +558,17 @@ inline void write_pvp_hit(net::Writer& w, const PvpHitMsg& m)
 
 constexpr uint8_t kMaxPvpHitDmg = 10;
 
+// Clamp outbound War PvP damage to the wire-accepted range [1, kMaxPvpHitDmg] so high-damage hits
+// (including `coop.pool rivals hit <id> <dmg>`) are never silently rejected by read_pvp_hit.
+inline uint8_t clamp_pvp_hit_dmg(int dmg)
+{
+    if (dmg < 1)
+        return 1;
+    if (dmg > (int)kMaxPvpHitDmg)
+        return kMaxPvpHitDmg;
+    return (uint8_t)dmg;
+}
+
 inline bool read_pvp_hit(net::Reader& r, PvpHitMsg& out)
 {
     uint8_t att = r.u8();

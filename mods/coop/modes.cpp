@@ -455,26 +455,33 @@ COOP_FIX("adventure.puppet_captain", "BUG-1254", g_adventure_puppet_fix,
 static bool g_captain_scale_fix = true;
 COOP_FIX("adventure.captain_scale", "BUG-0793", g_captain_scale_fix,
          "adventure: partner captain puppets render at their true per-captain scale (1.0x) instead of the 1.15x Creature puppet factor");
-static void* scenario_local()
+static bool scenario_play_ready()
 {
-    if (adventure_sub_mode() == 1)
-        return nullptr; // BUG-0863: Adventure Editor has no playable avatar or partner puppets
-    return creature_local();
-}
-static void* scenario_spawn(const net::PlayerState& s, void* av)
-{
-    if (adventure_sub_mode() == 1)
-        return nullptr; // BUG-0863: never spawn captain puppets inside the Adventure Editor
-    // Wait until the local beam-down / intro cinematic finishes (play state == 3) before inserting a partner captain
-    // puppet into the avatar's herd. Spawning or rebaking a puppet at d=0 inside avatar_herd during state 1/2 stalls
-    // the beam-down cinematic indefinitely (GA Playability Lab s1/s2/s3/s4).
+    // Wait until the local beam-down / intro cinematic finishes (play state == 3) before treating the captain
+    // as active for partner puppet spawning or sync-check. Spawning a puppet into avatar_herd during state 1/2
+    // stalls the beam-down cinematic indefinitely, and exposing g_local while scenario_spawn defers causes 60 Hz
+    // "failed to show" retries and transient sync-check mismatches.
     if (void* pm = adventure_play_mode()) {
         if (skg::readable((uint8_t*)pm + 0x90, 4)) {
             int32_t st = *(int32_t*)((uint8_t*)pm + 0x90);
             if (st != 3)
-                return nullptr;
+                return false;
         }
     }
+    return true;
+}
+static void* scenario_local()
+{
+    if (adventure_sub_mode() == 1)
+        return nullptr; // BUG-0863: Adventure Editor has no playable avatar or partner puppets
+    if (!scenario_play_ready())
+        return nullptr;
+    return creature_local();
+}
+static void* scenario_spawn(const net::PlayerState& s, void* av)
+{
+    if (adventure_sub_mode() == 1 || !scenario_play_ready())
+        return nullptr; // BUG-0863 / GA beam-down deferral
     if (!g_adventure_puppet_fix)
         return creature_spawn(s, av);
     void* herd = game::avatar_herd();

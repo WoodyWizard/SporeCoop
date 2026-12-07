@@ -384,6 +384,8 @@ SUITES = {
 
 
 def main():
+    from sporectl import Console
+
     ap = argparse.ArgumentParser()
     ap.add_argument('--suite', required=True, choices=list(SUITES.keys()))
     ap.add_argument('--out-dir', required=True)
@@ -391,11 +393,23 @@ def main():
     os.makedirs(a.out_dir, exist_ok=True)
     rec = AuditRecorder(a.suite, a.out_dir)
     print(f'=== Visual Lifecycle Audit: {a.suite} (lane {lane.LANE}) ===', flush=True)
+    exc = None
     try:
         SUITES[a.suite](rec)
+    except Exception as e:
+        exc = e
+        import traceback
+        traceback.print_exc()
     finally:
         rec.save()
-    return 0
+
+    ck = twoinst.Checks()
+    ck(exc is None, f'visual lifecycle audit ran without exception ({exc})')
+    ck(bool(rec.records), f'captured {len(rec.records)} visual lifecycle sheet(s)')
+    for r in rec.records:
+        ck(r.get('status') != 'MISMATCH', f'{r["name"]}: {r["expect"]}')
+    ck.faults(host=Console(lane.HOST), guest=Console(lane.GUEST))
+    return ck.result()
 
 
 if __name__ == '__main__':

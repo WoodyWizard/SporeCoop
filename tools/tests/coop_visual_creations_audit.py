@@ -534,28 +534,41 @@ def run_tribe(rec):
         h_chief = h_mems.get(h_chief_id) or next((v for v in h_mems.values() if v.get('player') and v.get('leader')), None)
         h_pos = h_chief['pos'] if h_chief else None
 
-        # Read actual census creature species key nearest to Host's chief on BOTH Host and Guest!
-        def nearest_species(con, pos):
-            if not pos:
-                return 0
-            rows = sv.parse_census(call(con, 'coop.census creatures'))
-            if not rows:
-                return 0
-            rows.sort(key=lambda r: math.dist(r['pos'], pos))
-            return int(rows[0]['key'], 16) if rows and math.dist(rows[0]['pos'], pos) < 12.0 else 0
+        # Verify outfit key & model hash via `coop.designs` (Tribal Outfitter updates SpeciesProfile::mModelKey,
+        # not cCreatureBase::mSpeciesKey reported by coop.census). In Tribe Rivals, guest applies host's outfit
+        # to host's tribe (orig_player_tribe) and keeps guest's own rival player_tribe isolated.
+        h_des = call(host, 'coop.designs members')
+        g_des = call(guest, 'coop.designs')
+        hm = re.search(r'tribe profile \S+ key=([0-9A-Fa-f]{8})/\w+/\w+ model=([0-9A-Fa-f]{8})/([0-9A-Fa-f]{8})/([0-9A-Fa-f]{8})', h_des)
+        gm = re.search(r'outfit fix=\d+ applied=(\d+) .*?here=([0-9A-Fa-f]{8}) host=([0-9A-Fa-f]{8})', g_des)
+        g_own = re.search(r'tribe profile \S+ key=([0-9A-Fa-f]{8})/', g_des)
 
-        hk = nearest_species(host, h_pos)
-        gk = nearest_species(guest, h_pos)
-        h_hash = model_hash(host, hk, CRT_TYPE, CRT_GROUP) if hk else 'none'
-        g_hash = model_hash(guest, gk, CRT_TYPE, CRT_GROUP) if gk else 'none'
+        hk = int(hm.group(1), 16) if hm else 0
+        h_mod_inst = int(hm.group(2), 16) if hm else 0
+        g_applied = int(gm.group(1)) if gm else 0
+        g_here = int(gm.group(2), 16) if gm else 0
+        g_host_key = int(gm.group(3), 16) if gm else 0
+        g_own_key = int(g_own.group(1), 16) if g_own else 0
+
+        h_hash = model_hash(host, h_mod_inst, CRT_TYPE, CRT_GROUP) if h_mod_inst else 'none'
+        g_hash = model_hash(guest, g_here, CRT_TYPE, CRT_GROUP) if g_here else 'none'
+        ok = (
+            h_hash != 'none'
+            and h_hash == g_hash
+            and hk != 0
+            and (hk != h_key_before or h_hash != h_hash_before)
+            and g_applied >= 1
+            and g_host_key == hk
+            and g_own_key != hk
+        )
         rec.capture(
             host, guest, 'rivals_host_outfitter',
-            'Tribe Rivals: Host edited Tribal Outfitter (added chest leaf) -> Guest must see Host chief wearing the new outfit!',
+            'Tribe Rivals: Host edited Tribal Outfitter (added chest leaf) -> Guest applies outfit to Host tribe while keeping Guest rival tribe isolated!',
             [
-                f'Outfitter opened={opened} | Host chief before={h_key_before:08X}({h_hash_before}) -> after={hk:08X}({h_hash})',
-                f'Guest sees Host chief species={gk:08X} (hash={g_hash})',
+                f'Outfitter opened={opened} | Host tribe before={h_key_before:08X}({h_hash_before}) -> after={hk:08X} model={h_mod_inst:08X}({h_hash})',
+                f'Guest outfit sync: applied={g_applied} host={g_host_key:08X} here={g_here:08X}({g_hash}) | guest own rival tribe={g_own_key:08X}',
             ],
-            status='OK' if (h_hash == g_hash and h_hash != 'none' and (hk != h_key_before or h_hash != h_hash_before)) else 'MISMATCH',
+            status='OK' if ok else 'MISMATCH',
             look_pos=h_pos, dist=10.0, height=3.8, fov=45.0, look_up=1.6,
         )
     finally:
@@ -918,6 +931,8 @@ STAGES = {
 
 
 def main():
+    from sporectl import Console
+
     ap = argparse.ArgumentParser()
     ap.add_argument('--stage', required=True, choices=list(STAGES.keys()))
     ap.add_argument('--out-dir', required=True)
@@ -925,11 +940,23 @@ def main():
     os.makedirs(a.out_dir, exist_ok=True)
     rec = AuditRecorder(a.stage, a.out_dir)
     print(f'=== Visual Creation Fidelity Audit: {a.stage} (lane {lane.LANE}) ===', flush=True)
+    exc = None
     try:
         STAGES[a.stage](rec)
+    except Exception as e:
+        exc = e
+        import traceback
+        traceback.print_exc()
     finally:
         rec.save()
-    return 0
+
+    ck = twoinst.Checks()
+    ck(exc is None, f'visual audit ran without exception ({exc})')
+    ck(bool(rec.records), f'captured {len(rec.records)} visual audit sheet(s)')
+    for r in rec.records:
+        ck(r.get('status') != 'MISMATCH', f'{r["name"]}: {r["expect"]}')
+    ck.faults(host=Console(lane.HOST), guest=Console(lane.GUEST))
+    return ck.result()
 
 
 if __name__ == '__main__':
