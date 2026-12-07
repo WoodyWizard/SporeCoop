@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.8.5.3] - 2026-12-07
+
+Startup diagnostics update for SporeKit (`0.3.20`) to capture full `App::cAppSystem::PreInit` path and registry state when the game reports `[1004]` (`Could not find the Data directory`).
+
+### Added
+- **SporeKit `PreInit` Failure Diagnostics (`sporekit/gamehooks.cpp`, SporeKit `0.3.20`, #228)**:
+  - When `App::cAppSystem::PreInit` returns `0`, SporeKit now logs the current working directory (`GetCurrentDirectoryW`), command line, `HKLM\SOFTWARE\Electronic Arts\SPORE\DataDir` registry value (or exact Win32 error code), the game's resolved `AppDir` (`SporeCoop::Paths_GetAppDir`) and `DataDir` (`SporeCoop::Paths_GetDataDir`), and `GetFileAttributesW` + `GetLastError()` for both `DataDir` and `<game>\Data` (with standard path masking applied).
+
 ## [0.8.5.2] - 2026-12-06
 
 Galactic Adventures stability and large-adventure streaming update, Cell Rivals War PvP damage fix, UDP snapshot reorder and TSan fixes, native guard hardening, and Streamer Mode / Hungarian UI polish.
