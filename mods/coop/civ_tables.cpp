@@ -114,6 +114,6 @@ size_t kill_waiting_count() { return g_gvr.deferred_count(); }
 // (within half the u16 range) dropped while net.cycle_order is on (BUG-0612), only the last chunk completes a cycle and
 // only once (a duplicate of it does not sweep again), the sweep hands the cycle's ids to the mirror registry. It
 // replaced the CycleTracker code copied from tribe.cpp (switch civ.snapshot_rx, 0.7.15; run dirs in BUG-1143).
-net::SnapshotReceiver<uint16_t> g_rx(net::SnapshotPolicy{255, true, 0x8000, true, true});
+net::SnapshotReceiver<uint16_t> g_rx(net::SnapshotPolicy{255, true, 0x8000, true, false});
 
 } // namespace civ

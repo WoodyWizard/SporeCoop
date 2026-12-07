@@ -10,7 +10,9 @@ namespace wire::adventure {
 // creature family minor that introduces MSG_ADVENTURE (79)
 constexpr uint16_t kCreatureMinor = 4;
 
-constexpr uint8_t kMaxActorsPerBatch = 20;
+// 16 actors * 61 B + 22 B header + 1 B kind + 31 B UDP header = 1030 B <= net::kMaxPacket (1200 B).
+// 20 actors was 1242 B and got dropped by Connection::send_unreliable (unreliable_too_big)!
+constexpr uint8_t kMaxActorsPerBatch = 16;
 constexpr uint8_t kMaxAct = 63;
 constexpr uint8_t kMaxGoalSlot = 15;
 constexpr uint32_t kMaxGoalCount = 100000;
@@ -28,7 +30,7 @@ enum Kind : uint8_t {
     K_OUTCOME = 5, // host -> guests (R): authoritative win (5) or loss (6) outcome (seq, state)
     K_DEATH = 6,   // any -> host / host -> guests (R): mirrored non-creature scenario object death count
     K_HIT = 7,      // guest -> host (R): guest captain hit on a paired host adventure creature
-    K_ACTORS = 8,   // host -> guests (U): batch of host adventure creature states (<= 20)
+    K_ACTORS = 8,   // host -> guests (U): batch of host adventure creature states (<= 16, fits kMaxPacket 1200 B)
     K_HOST_ADV = 9, // host -> guests (R): host adventure invite/title for Quick Play join (BUG-1607)
 };
 

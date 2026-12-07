@@ -648,6 +648,11 @@ static void SK_THISCALL h_SetCurrentAct(void* play, int act, bool skip_setup)
             o_SetCurrentAct(play, act, skip_setup);
         return;
     }
+    // Despawn partner captain puppets from avatar_herd before SetCurrentAct rebuilds the scenario cast.
+    // Leaving a co-op puppet inside avatar_herd across SetCurrentAct causes a pure virtual call (R6025)
+    // in cCreatureAnimal::NPCTickAI -> Creature_LocoReset ~2 ms later; puppets::tick respawns cleanly next frame.
+    if (C.clear_puppets && in_scenario())
+        C.clear_puppets();
     ++g_in_set_act;
     o_SetCurrentAct(play, act, skip_setup);
     --g_in_set_act;
@@ -1148,8 +1153,12 @@ static void guest_journal_tick(double now, void* pm, int32_t state, int32_t act)
     if (g_visitor_nonce == 0)
         next_nonzero_nonce(g_visitor_nonce);
 
-    // Send K_HELLO at 1 Hz until synced (or if journal is behind host_seq)
-    if (now - g_last_hello_sent >= kHelloPeriod) {
+    // Send K_HELLO at 1 Hz until welcomed or while catching up; back off to 5 s once synced/waiting on intro
+    // so we do not spam K_WELCOME / log lines every second while guest is still in state=1.
+    bool caught_up = (g_guest_journal.run_id != 0) &&
+                     (state != 3 || g_guest_journal.pending.empty());
+    double hello_period = caught_up ? 5.0 : kHelloPeriod;
+    if (now - g_last_hello_sent >= hello_period) {
         g_last_hello_sent = now;
         wire::adventure::Hello msg;
         msg.hdr.mission = m;

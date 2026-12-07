@@ -20,6 +20,7 @@ namespace adventure {
 struct Ctx {
     net::Session* sess = nullptr;
     std::function<void*(uint8_t)> puppet_of;        // live partner captain puppet on this game, or null
+    std::function<void()> clear_puppets;            // despawn all partner puppets before native act rebuild (R6025 fix)
     std::function<void(const std::string&)> notice; // broadcast notice
     std::function<void(const std::string&)> feed;   // local feed line
     std::function<bool()> russian;                  // localized notices (BUG-1607)

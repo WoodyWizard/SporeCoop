@@ -35,8 +35,8 @@ jobs:
           tar -xf t.tar.xz && mv $n llvm-mingw
       - name: Pillow (the setup's icon)
         run: python3 -m pip install --user "pillow==${PILLOW_VERSION}"
-      - name: build (loader, SporeKit, coop, resources)
-        run: make -j4 LLVM_MINGW=$LLVM_MINGW
+      - name: build (loader, SporeKit, coop, resources, win_tests)
+        run: make -j4 LLVM_MINGW=$LLVM_MINGW all test-win
       - name: unit tests + knowledge check
         run: make test HOSTCXX=clang++
       - name: release zip, update pack, setup

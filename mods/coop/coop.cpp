@@ -3242,6 +3242,10 @@ static void init_tribe_and_creations()
             auto it = g_remotes.find(id);
             return it != g_remotes.end() ? puppet_now(it->second) : nullptr;
         };
+        ac.clear_puppets = [] {
+            for (auto& kv : g_remotes)
+                despawn(kv.second);
+        };
         ac.notice = [](const std::string& t) { notice(t, -1); };
         ac.feed = feed;
         ac.russian = [] { return coop_ui::russian(); };

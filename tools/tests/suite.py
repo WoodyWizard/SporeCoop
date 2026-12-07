@@ -38,7 +38,7 @@
 """
 
 T = []
-NO_GAME = {'off': ('sync-check', 'hitch', 'mem-low', 'as-slope', 'monitor')}
+NO_GAME = {'off': ('sync-check', 'hitch', 'hitch-mid', 'mem-low', 'va-block', 'as-slope', 'unrel-big', 'monitor')}
 
 
 def allow(gate, ticket, reason, stage=None, kind=None, who=None, match=None):
@@ -339,7 +339,8 @@ add('lan_dedup', P + 'coop_lan_dedup.py', warm=True, minutes=3, fixture='creatur
 add('sync_lowfps', P + 'coop_sync.py --fps 15 civ tribe', warm=True, minutes=5)  # the guest at 15 fps: vehicles, citizens and animals within the sync limits (BUG-0175 regression; the fix's FAIL/PASS is npc_tests)
 add('creations', P + 'coop_creations.py', warm=True, minutes=4, fixture='creature')  # BUG-0345: a guest plays its own creature when chosen or already played in this world, else the world's species; the notice on both games (SPORE_FIX_OFF=creations.guest_world_species fails)
 add('choice_world', P + 'coop_choice_world.py', minutes=8, fixture='cell')  # BUG-0638: a guest in its own Cell editor while the host enters Creature plays the world's species after the load, not a creature chosen in another world; the host shows it so (SPORE_FIX_OFF=creations.choice_world fails)
-add('net_robust', P + 'coop_net_robust.py', warm=True, minutes=4, fixture='creature')  # malformed messages from a joined player (BUG-0201)
+add('net_robust', P + 'coop_net_robust.py', warm=True, minutes=4, fixture='creature',
+    allow=[allow('unrel-big', 'BUG-0615', 'the test sends random / oversized fuzzed payloads from a scripted peer on purpose')])  # malformed messages from a joined player (BUG-0201)
 add('vote_leaver', P + 'coop_vote_leaver.py', warm=True, minutes=3, fixture='creature')  # BUG-0772 (not reproduced, a regression test): a player that pressed I'm ready and left before sending a state: the next player of its id is not ready, the vote waits for it
 add('net_names', P + 'coop_net_names.py', warm=True, minutes=3, fixture='creature')  # BUG-0774: a name with a newline, control and broken bytes from the network is one clean line in the host's and the guest's session and logs (SPORE_FIX_OFF=net.name_clean fails)
 add('chat_long', P + 'coop_chat_long.py', warm=True, minutes=2, fixture='creature')  # a reliable message bigger than a packet is split, nothing behind it stalls (BUG-0034)
@@ -1412,7 +1413,9 @@ add('mem_census_civ', P + 'coop_mem_census.py --fixture civ_npc --idle --minutes
 add('mem_census_civ_solo', P + 'coop_mem_census.py --fixture civ_npc --idle --solo --minutes 10 --sample 2', ('extended',), minutes=18, fixture='civ_npc')
 add('mem_census_tribe', P + 'coop_mem_census.py --fixture tribe --idle --minutes 10 --sample 2', ('extended',), minutes=18, fixture='tribe')
 add('mem_census_tribe_solo', P + 'coop_mem_census.py --fixture tribe --idle --solo --minutes 10 --sample 2', ('extended',), minutes=18, fixture='tribe')
-add('mem_reserve', P + 'coop_mem_reserve.py', minutes=8, fixture='creature', allow=[allow('mem-low', 'BUG-0631', 'the test fills the host\'s address space to 260 MB free on purpose (coop.diag fill)', who='host')])  # BUG-0631: the host's address space filled with 16 MB blocks to 260 MB free: within 2.5 min a free block of 100+ MB is back and the screen says to save and restart; 3 min of play on (SPORE_FIX_OFF=core.mem_reserve fails)
+add('mem_reserve', P + 'coop_mem_reserve.py', minutes=8, fixture='creature',
+    allow=[allow('mem-low', 'BUG-0631', 'the test fills the host\'s address space to 260 MB free on purpose (coop.diag fill)', who='host'),
+           allow('va-block', 'BUG-0631', 'the test fills the host\'s address space with 16 MB blocks on purpose (coop.diag fill)', who='host')])  # BUG-0631: the host's address space filled with 16 MB blocks to 260 MB free: within 2.5 min a free block of 100+ MB is back and the screen says to save and restart; 3 min of play on (SPORE_FIX_OFF=core.mem_reserve fails)
 add('mem_census_short', P + 'coop_mem_census.py --minutes 4 --sample 2', ('extended',), minutes=10, fixture='creature')
 
 SUITES = ('smoke', 'full', 'nightly', 'extended', 'campaign', 'multi', 'players', 'mixed', 'detector', 'refactor', 'twin',
@@ -1829,3 +1832,12 @@ add('v0828_guards', P + 'coop_v0828_guards.py', minutes=5, fixture='space')  # B
 # BUG-1620: Tribe Rivals guest population cap (6/9/12), hut tier progression, and post-deduction baby forward
 add('rivals_tribe_pop_cap', P + 'coop_rivals_tribe_pop_cap.py', minutes=5, fixture='tribe')  # BUG-1620: guest tribe starts at cap 6 (not NPC archetype cap 4), grows to 6 with 7th refused, upgrades to tier 1 (cap 9) and tier 2 (cap 12) on 1st and 2nd NPC alliances with synced HUD cap (SPORE_FIX_OFF=rivals.tribe_guest_pop_cap fails: rivals_tribe_pop_cap_off)
 add('rivals_tribe_pop_cap_off', 'SPORE_FIX_OFF=rivals.tribe_guest_pop_cap ' + P + 'coop_rivals_tribe_pop_cap.py', ('twin',), minutes=5, fixture='tribe')  # BUG-1620 twin: rivals.tribe_guest_pop_cap disabled: guest cTribe::MaxPopulation stays stuck at NPC cap 4 and hut tier never upgrades: must FAIL
+# Visual creation fidelity & lifecycle audits (nightly): host-vs-guest side-by-side appearance checks
+for _st in ('cell', 'creature', 'tribe', 'civ', 'space'):
+    add(f'visual_creations_{_st}',
+        P + f'coop_visual_creations_audit.py --stage {_st} --out-dir "${{SPORE_LAB_RUN:-out/visual-audit}}/frames/visual_creations_{_st}"',
+        ('nightly',), minutes=12, fixture=_st)
+for _sc, _fx in (('creature_death', 'creature'), ('creature_events', 'creature'), ('cell_death', 'cell'), ('space_death', 'space')):
+    add(f'visual_lifecycle_{_sc}',
+        P + f'coop_visual_lifecycle_audit.py --suite {_sc} --out-dir "${{SPORE_LAB_RUN:-out/visual-lifecycle}}/frames/visual_lifecycle_{_sc}"',
+        ('nightly',), minutes=12, fixture=_fx)

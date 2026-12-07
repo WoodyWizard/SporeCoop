@@ -550,7 +550,14 @@ static void apply_op_native_now(void* data, const wire::adv_editor::OpApplied& a
         int32_t cid = resolve_or_create_class(data, op.class_id, op.key);
         if (cid < 0)
             return;
+        int prev_act = native_current_act();
+        int n_acts = native_num_acts(data);
+        bool switched_act = a_SetEditAct && n_acts > 0 && (int)op.act < n_acts && prev_act >= 0 && (int)op.act != prev_act;
+        if (switched_act)
+            skg::cdecl_call<void>(a_SetEditAct, (int)op.act);
         void* m = o_CreateMarker(data, (int)cid, op.pos, op.rot, op.scale);
+        if (switched_act)
+            skg::cdecl_call<void>(a_SetEditAct, prev_act);
         if (m && skg::readable(m, kMarkerSlotIdxOff + 4)) {
             uint32_t slot = skg::field<uint32_t>(m, kMarkerSlotIdxOff);
             bind_uid_slot(op.uid, slot);

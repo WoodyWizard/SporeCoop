@@ -186,11 +186,12 @@ static bool system_lookup(const std::string& host, uint32_t& ip)
     return true;
 }
 
-LookupFn g_lookup = system_lookup;
+std::atomic<LookupFn> g_lookup{system_lookup};
 
 bool Endpoint::resolve_name(const std::string& host, uint32_t& ip, std::string& err)
 {
-    if (g_lookup(host, ip))
+    LookupFn fn = g_lookup.load(std::memory_order_acquire);
+    if (fn && fn(host, ip))
         return true;
     err = "cannot resolve " + host;
     return false;

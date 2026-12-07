@@ -1,6 +1,7 @@
 // Minimal non-blocking UDP socket (Winsock on Windows, BSD sockets elsewhere).
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 
@@ -26,7 +27,7 @@ struct Endpoint {
 
 // the name lookup behind resolve_name (getaddrinfo, IPv4); tests put a slow fake here
 using LookupFn = bool (*)(const std::string& host, uint32_t& ip);
-extern LookupFn g_lookup;
+extern std::atomic<LookupFn> g_lookup;
 
 class UdpSocket {
 public:

@@ -465,6 +465,16 @@ static void* scenario_spawn(const net::PlayerState& s, void* av)
 {
     if (adventure_sub_mode() == 1)
         return nullptr; // BUG-0863: never spawn captain puppets inside the Adventure Editor
+    // Wait until the local beam-down / intro cinematic finishes (play state == 3) before inserting a partner captain
+    // puppet into the avatar's herd. Spawning or rebaking a puppet at d=0 inside avatar_herd during state 1/2 stalls
+    // the beam-down cinematic indefinitely (GA Playability Lab s1/s2/s3/s4).
+    if (void* pm = adventure_play_mode()) {
+        if (skg::readable((uint8_t*)pm + 0x90, 4)) {
+            int32_t st = *(int32_t*)((uint8_t*)pm + 0x90);
+            if (st != 3)
+                return nullptr;
+        }
+    }
     if (!g_adventure_puppet_fix)
         return creature_spawn(s, av);
     void* herd = game::avatar_herd();

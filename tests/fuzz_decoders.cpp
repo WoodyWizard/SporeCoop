@@ -42,7 +42,9 @@
 #include "wire/common.h"
 #include "wire/history.h"
 #include "wire/rivals.h"
+#include "wire/rivals_faction.h"
 #include "wire/shared_res.h"
+#include "wire/tribe_anim.h"
 #include "wire/space_allies.h"
 #include "wire/space_badges.h"
 #include "wire/space_contracts.h"
@@ -1087,7 +1089,14 @@ struct FieldsPacket {
     bool read(Reader& r) { return fields_wire::decode(r, b); }
 };
 
-static const WireDec kWireDecoders[] = {
+struct RivalsFactionHdr {
+    ::rivals::Stage stage = ::rivals::Stage::Cell;
+    uint8_t subkind = 1;
+    void write(net::Writer& w) const { wire::rivals_faction::write_header(w, stage, subkind); }
+    bool read(net::Reader& r) { return wire::rivals_faction::read_header(r, stage, subkind); }
+};
+
+[[maybe_unused]] static const WireDec kWireDecoders[] = {
     // wire/space_map.h
     wire_dec<wire::space_map::Roster>, wire_dec<wire::space_map::RosterReq>, wire_dec<wire::space_map::Kept>,
     wire_dec<wire::space_map::KeptDone>,
@@ -1126,13 +1135,16 @@ static const WireDec kWireDecoders[] = {
     wire_dec<wire::shared_res::Res>, wire_dec<wire::shared_res::ResAdd>, wire_dec<FieldsPacket>,
     // wire/history.h (MSG_PLAYER_HISTORY, WP-H1)
     wire_dec<wire::history::Record>, wire_dec<wire::history::Cell>,
-    // wire/adventure.h (MSG_ADVENTURE, WP-A of 0.7.99)
+    // wire/adventure.h (MSG_ADVENTURE, WP-A of 0.7.99 + BUG-1607)
     wire_dec<wire::adventure::Hello>, wire_dec<wire::adventure::Welcome>, wire_dec<wire::adventure::Propose>,
     wire_dec<wire::adventure::Commit>, wire_dec<wire::adventure::ActChange>, wire_dec<wire::adventure::Outcome>,
     wire_dec<wire::adventure::Death>, wire_dec<wire::adventure::Hit>, wire_dec<wire::adventure::ActorBatch>,
-    // wire/rivals.h (MSG_RIVALS, WP-R1 of 0.8.0)
+    wire_dec<wire::adventure::HostAdventure>,
+    // wire/rivals.h (MSG_RIVALS, WP-R1 of 0.8.0) & wire/rivals_faction.h (MSG_RIVALS_FACTION)
     wire_dec<wire::rivals::Snapshot>, wire_dec<wire::rivals::RelReq>, wire_dec<wire::rivals::InfReq>,
-    wire_dec<wire::rivals::DraftReq>, wire_dec<wire::rivals::Event>,
+    wire_dec<wire::rivals::DraftReq>, wire_dec<wire::rivals::Event>, wire_dec<RivalsFactionHdr>,
+    // wire/tribe_anim.h (MSG_TRIBE_ANIM, BUG-1160)
+    wire_dec<wire::tribe_anim::Wait>, wire_dec<wire::tribe_anim::Air>, wire_dec<wire::tribe_anim::Hold>,
     // wire/adv_editor.h (MSG_ADV_EDITOR, WP-AE of 0.8.0)
     wire_dec<wire::adv_editor::HelloSync>, wire_dec<wire::adv_editor::SnapshotChunk>, wire_dec<wire::adv_editor::OpReq>,
     wire_dec<wire::adv_editor::OpApplied>, wire_dec<wire::adv_editor::LeaseMsg>, wire_dec<wire::adv_editor::DragPreview>,
@@ -1842,6 +1854,44 @@ static void fuzz_wire(uint64_t seed, int iters)
             return x;
         });
     }
+    // wire/adventure.h K_HOST_ADV (BUG-1607)
+    fuzz_struct<wire::adventure::HostAdventure>("adventure HostAdventure", R, iters, [](Rng& R) {
+        wire::adventure::HostAdventure x;
+        x.active = (uint8_t)R.below(2);
+        if (x.active) {
+            x.raw_key.v[0] = R.u32() | 1u; x.raw_key.v[1] = 0x366A930Du; x.raw_key.v[2] = 0x408A0000u;
+            x.mission.v[0] = R.u32() | 1u; x.mission.v[1] = 0x366A930Du; x.mission.v[2] = R.u32();
+            uint32_t len = R.below((uint32_t)wire::adventure::kMaxTitleLen + 1);
+            x.title.reserve(len);
+            for (uint32_t i = 0; i < len; i++)
+                x.title.push_back((char)('a' + R.below(26)));
+        }
+        return x;
+    });
+    // wire/rivals_faction.h (MSG_RIVALS_FACTION 81)
+    fuzz_struct<RivalsFactionHdr>("rivals_faction Header", R, iters, [](Rng& R) {
+        return RivalsFactionHdr{(::rivals::Stage)R.below(::rivals::kStages), (uint8_t)(1 + R.below(255))};
+    });
+    // wire/tribe_anim.h (MSG_TRIBE_ANIM 71)
+    namespace ta = wire::tribe_anim;
+    fuzz_struct<ta::Wait>("tribe_anim Wait", R, iters, [](Rng& R) {
+        return ta::Wait{R.below(2) ? (uint8_t)ta::K_GAMEOVER : (uint8_t)ta::K_HOST_PAUSE, R.u8()};
+    });
+    fuzz_struct<ta::Air>("tribe_anim Air", R, iters, [](Rng& R) {
+        ta::Air x;
+        int n = (int)R.below(32);
+        for (int i = 0; i < n; i++)
+            x.v.push_back({(uint16_t)R.below(1000), (float)((int)R.below(2000) - 1000) / 10.f});
+        return x;
+    });
+    fuzz_struct<ta::Hold>("tribe_anim Hold", R, iters, [](Rng& R) {
+        ta::Hold x;
+        x.with_item = R.below(2) != 0;
+        int n = (int)R.below(32);
+        for (int i = 0; i < n; i++)
+            x.v.push_back({(uint16_t)R.below(1000), R.u32(), x.with_item ? R.u8() : (uint8_t)0});
+        return x;
+    });
 }
 
 #ifdef FUZZ_LIBFUZZER

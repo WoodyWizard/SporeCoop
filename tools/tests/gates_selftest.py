@@ -71,6 +71,49 @@ def loggates_cases():
     check(len(hitches(3.0)) == 1, 'loggates: a hitch 3 s before a stage line still fails')
     m = loggates.monitor_findings('x\nMONITOR-VIOLATION puppet guest: not shown\n')
     check(len(m) == 1 and m[0]['kinds'] == ['puppet'], 'loggates: monitor lines are findings of the monitor gate')
+    # unrel-big: message drop line and non-zero summary counter both fail; 0 is quiet; allow covers it
+    u_lines = loggates.timed([
+        '12:00:01.000 [WRN] coop: net: an unreliable message of type 55 (1400 bytes) is too big for a packet: dropped (1 so far, peer 1)',
+        '12:00:02.000 [INF] coop: peer 1: unreliable_too_big=3 (last type 55, 1400 bytes)',
+        '12:00:03.000 [INF] coop: peer 2: unreliable_too_big=0 (last type 0, 0 bytes)',
+    ], 1e9)
+    uf = [x for x in loggates.scan(u_lines, 'host') if x['gate'] == 'unrel-big']
+    check(len(uf) == 2, f'loggates: unrel-big catches drop line and non-zero counter, ignores 0 ({len(uf)})')
+    u_allow = [dict(gate='unrel-big', ticket='BUG-0615', reason='fuzz')]
+    check(not loggates.verdict(uf, u_allow)[0] and loggates.verdict(uf, u_allow)[1],
+          'loggates: unrel-big can be allowed per test')
+    # va-block: largest free block < 64 MB fails, >= 64 MB and -1 pass
+    def perf_line(t_s, free_mb, blk_mb, act='Creature'):
+        return (f'12:{t_s // 60:02d}:{t_s % 60:02d}.000 [INF] coop: perf: fps avg 60 min 55 (1 s windows), '
+                f'longest frame 25 ms, hitches 0 | address space {free_mb} of 4095 MB free, '
+                f'largest free block {blk_mb} MB | {act}')
+    vb_bad = [x for x in loggates.scan(loggates.timed([perf_line(60, 800, 48)], 1e9), 'host') if x['gate'] == 'va-block']
+    vb_ok = [x for x in loggates.scan(loggates.timed([perf_line(60, 800, 64), perf_line(120, 800, -1)], 1e9), 'host')
+             if x['gate'] == 'va-block']
+    check(len(vb_bad) == 1 and not vb_ok, f'loggates: va-block fails < 64 MB, passes >= 64 MB and -1 ({len(vb_bad)}, {len(vb_ok)})')
+    # as-slope tightened default: 8.0 MB/min (10 MB/min fails, 5 MB/min passes)
+    sl_bad = [x for x in loggates.scan(loggates.timed([perf_line(60 * k, 3500 - 10 * k, 2000) for k in range(6)], 1e9), 'host')
+              if x['gate'] == 'as-slope']
+    sl_ok = [x for x in loggates.scan(loggates.timed([perf_line(60 * k, 3500 - 5 * k, 2000) for k in range(6)], 1e9), 'host')
+             if x['gate'] == 'as-slope']
+    check(len(sl_bad) == 1 and not sl_ok, f'loggates: as-slope default 8.0 MB/min fails 10 MB/min, passes 5 MB/min ({len(sl_bad)}, {len(sl_ok)})')
+    # hitch-mid: repeated medium hitches (250..2000 ms) in active play: > 3 in 60 s or > 6 total fail; busy/paused/settle pass
+    def mid_scan(entries):
+        raw = ['12:00:00.000 [INF] coop: stage: Galaxy -> Creature 68AC222A'] + [
+            f'12:{ts // 60:02d}:{ts % 60:02d}.000 [INF] coop: perf: hitch {ms} ms ({act})' for ts, ms, act in entries]
+        return [x for x in loggates.scan(loggates.timed(raw, 1e9), 'host') if x['gate'] == 'hitch-mid']
+    check(len(mid_scan([(60, 400, 'Creature'), (70, 500, 'Creature'), (80, 600, 'Creature'), (90, 700, 'Creature')])) == 1,
+          'loggates: hitch-mid fails on 4 medium hitches in 60 s')
+    check(not mid_scan([(60, 400, 'Creature'), (70, 500, 'Creature'), (80, 600, 'Creature')]),
+          'loggates: hitch-mid passes on 3 medium hitches in 60 s')
+    check(len(mid_scan([(60 + 70 * k, 350, 'Creature') for k in range(7)])) == 1,
+          'loggates: hitch-mid fails on 7 medium hitches spread over active play')
+    check(not mid_scan([(60 + 70 * k, 350, 'Creature') for k in range(6)]),
+          'loggates: hitch-mid passes on 6 medium hitches spread over active play')
+    check(not mid_scan([(5, 400, 'Creature'), (6, 400, 'Creature'), (7, 400, 'Creature'), (8, 400, 'Creature'),
+                        (60, 400, 'Creature, loading'), (65, 400, 'Creature, saving'), (70, 400, 'Creature, paused'),
+                        (75, 400, 'Creature, editor'), (80, 200, 'Creature'), (85, 220, 'Creature')]),
+          'loggates: hitch-mid ignores settle window, busy/paused/editor activities, and < 250 ms hitches')
 
 
 # ---------------------------------------------------------------- monitor
@@ -151,12 +194,25 @@ def monitor_cases(tmp):
     got = scenario(tmp, 'link', h, g)
     check(got == {'link'}, f'monitor: link: pending 900 on a clean network ({got})')
     got = scenario(tmp, 'link_net', h, g, dict(netem=True))
-    check(not got, f'monitor: link: not judged over a bad network on purpose ({got})')
+    check(not got, f'monitor: link-degraded: pending 900 allowed under SPORE_NET ({got})')
+    h_frz, g_frz = clean_pair()
+    h_frz = [x.replace('pending=0', 'pending=1500') if 'partner' in x else x for x in h_frz]
+    got = scenario(tmp, 'link_net_freeze', h_frz, g_frz, dict(netem=True))
+    check('link' in got, f'monitor: link-degraded: sustained pending >= 1500 fails under SPORE_NET ({got})')
+    h_age, g_age = clean_pair(host_sees=dict(age=15.0))
+    got = scenario(tmp, 'link_net_age', h_age, g_age, dict(netem=True))
+    check('link' in got, f'monitor: link-degraded: sustained state_age >= 15.0 fails under SPORE_NET ({got})')
+    h_ld, g_ld = clean_pair(host_own=dict(stage='Load', avatar='no'))
+    h_ld = [x.replace('pending=0', 'pending=1600') if 'partner' in x else x for x in h_ld]
+    got = scenario(tmp, 'link_net_load', h_ld, g_ld, dict(netem=True))
+    check(not got, f'monitor: link-degraded: pending 1600 during load is skipped ({got})')
     h, g = clean_pair()
     h = [x.replace('resends=', 'resends=9') if 'partner' in x else x for x in h]  # 90k, 95k, ...: ratio > 0.5
     h = [x.replace('resends=9', f'resends={900 * i}', 1) if 'partner' in x else x for i, x in enumerate(h)]
     got = scenario(tmp, 'resend', h, g)
     check('link' in got, f'monitor: link: a resend ratio over 0.5 for 3 lines ({got})')
+    got = scenario(tmp, 'resend_net', h, g, dict(netem=True))
+    check(not got, f'monitor: link-degraded: higher resend ratio allowed under SPORE_NET ({got})')
     # BUG-0405 / BUG-0415: a world transfer to the partner (and 15 s after it) is no link trouble; a storm that goes on
     # after it is
     share = ["12:00:00.000 [s 0.500] [INF] coop: world: sharing X\\Games\\Game0, planet Zorispe (10 files, 3523661 "

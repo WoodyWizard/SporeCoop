@@ -19,7 +19,10 @@ a moment between two reads is no violation):
                 lines in a row (not "not spawned (yet)" / "state older than 5 s")
   link          on a clean network (no SPORE_NET): resends / sent between two trace lines under 0.5,
                 pending under 400 and the partner's state younger than 5 s, each on 3 lines in a row (not
-                while the host sends its world to that partner and 15 s after: BUG-0405, BUG-0415)
+                while the host sends its world to that partner and 15 s after: BUG-0405, BUG-0415). Under
+                SPORE_NET (link-degraded profile): transient bursts and higher resends are allowed, but
+                sustained queue freeze (pending >= 1500 or state_age >= 15.0 s on 3 lines in a row outside
+                world share / load) still fails
   totals        the shared totals of the own trace lines (dna in Creature, food / money / ... of the
                 stage) the same on the host and every guest in its world, within 1 point or 2 %, on
                 3 comparisons in a row spanning 20 s. Own DNA per player (WP-D, BUG-1310): a guest the
@@ -109,7 +112,8 @@ NOWHERE = '-'  # world 0: no place (the mod's same_place() is never 1 there, pup
 PF_IN_WORLD, PF_DEAD = 1, 16
 
 DEFAULTS = dict(together_s=20.0, apart_s=90.0, link_ratio=0.5, link_min_sent=50, link_pending=400, link_age=5.0,
-                link_lines=3, tot_abs=1.0, tot_rel=0.02, tot_n=3, tot_span=20.0, tot_dt=6.0, hp_n=2, hp_abs=1.0,
+                link_lines=3, link_degraded_pending=1500, link_degraded_age=15.0, link_degraded_lines=3,
+                tot_abs=1.0, tot_rel=0.02, tot_n=3, tot_span=20.0, tot_dt=6.0, hp_n=2, hp_abs=1.0,
                 pool_frac=0.9, census_growth=3.0, census_extra=200, period=5.0, census_period=30.0,
                 drawn_dt=1.0, drawn_lag=0.3, drawn_n=2, agl_under=-0.5, agl_over=3.0, agl_ground=1.0, agl_n=2, agl_hold=5.0, agl_cine=1,
                 php_n=2, php_same_way=1, unlock_s=60.0, unlock_span=10.0, unlock_n=2, proxy_n=2, drawn_still=1.0, share_after=15.0,
@@ -417,12 +421,23 @@ class Puppet(Invariant):
 class Link(Invariant):
     name = 'link'
 
+    def degraded(self):
+        return bool(os.environ.get('SPORE_NET') or self.c.get('netem'))
+
     def available(self, tl):
-        return not os.environ.get('SPORE_NET') and not self.c.get('netem')
+        return True
+
+    @staticmethod
+    def _loading(own):
+        if own is None:
+            return False
+        rest = own.get('rest', '')
+        return not playing(own) or 'loading' in rest or 'receiving' in rest
 
     def check(self, tl):
         out = []
-        n = self.c['link_lines']
+        deg = self.degraded()
+        n = self.c['link_degraded_lines'] if deg else self.c['link_lines']
         for (viewer, pid), lst in tl.partner.items():
             bad, prev = [], None
             for p in lst:
@@ -435,8 +450,30 @@ class Link(Invariant):
                     # rejoins 20261101-150122, rejoin_race_long 20261101-134020). Lines after it count again.
                     bad, prev = [], None
                     continue
-                why = None
                 rs, sent, _, pend = p['link']
+                if deg:
+                    # link-degraded profile under SPORE_NET: allow transient bursts and higher resend ratios,
+                    # skip while viewer or subject is loading / outside stage play, but still fail on sustained
+                    # queue freeze (pending >= 1500 or state_age >= 15.0 s for 3 consecutive trace lines).
+                    v_own = tl.own_at(viewer, p['t'], 6.0)
+                    subj = tl.who_at(pid, p['t'], viewer=viewer)
+                    s_own = tl.own_at(subj, p['t'], 6.0) if subj else None
+                    if self._loading(v_own) or self._loading(s_own):
+                        bad, prev = [], None
+                        continue
+                    why = None
+                    if pend >= self.c['link_degraded_pending']:
+                        why = f'pending {pend}'
+                    if p['same'] and p['age'] >= self.c['link_degraded_age']:
+                        why = f'state {p["age"]:.1f} s old'
+                    prev = (rs, sent)
+                    bad = bad + [(p['t'], why)] if why else []
+                    if len(bad) >= n:
+                        out.append((viewer, f'{viewer} -> partner {pid}: link-degraded sustained freeze on {n} trace '
+                                            f'lines in a row from s {bad[0][0]}: {"; ".join(w for _, w in bad[:n])}',
+                                    (viewer, pid, bad[0][0])))
+                    continue
+                why = None
                 if prev is not None and sent - prev[1] >= self.c['link_min_sent'] and rs >= prev[0]:
                     ratio = (rs - prev[0]) / (sent - prev[1])
                     if ratio > self.c['link_ratio']:

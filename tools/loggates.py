@@ -9,7 +9,10 @@ sporekit*.log while a test runs, judged after the test by tools/lab.py run_one.
               after a stage change, nor the frame of the switch itself (logged up to 0.5 s before its
               `stage:` line, BUG-0448), nor the 2.0 s step of SporeKit's frame source switch (Present
               lost: frames come from the game loop, sporekit/d3d9hook.cpp kPresentLostSec)
+  hitch-mid   repeated medium hitches (250..2000 ms) during active stage play (> 3 in 60 s or > 6 total)
   mem-low     `mem: the game's address space runs low`
+  va-block    `largest free block N MB` on a `perf:` line under 64 MB (VA fragmentation)
+  unrel-big   `unreliable_too_big=N` (N > 0) or `net: an unreliable message of type ... is too big`
   monitor     a `MONITOR-VIOLATION <invariant> <who>: <text>` line of the test's invariant monitor
               (tools/tests/monitor.py, docs/06-testing.md#testing-monitor); allow(..., kind=<invariant>)
   as-slope    the free address space of the per-minute `perf: fps avg ...` lines falls faster than
@@ -31,20 +34,25 @@ import os
 import re
 import sys
 
-GATES = ('sync-check', 'hitch', 'mem-low', 'as-slope', 'monitor')
+GATES = ('sync-check', 'hitch', 'hitch-mid', 'mem-low', 'va-block', 'as-slope', 'unrel-big', 'monitor')
 DEFAULTS = {
     'hitch_ms': 2000,          # a hitch longer than this while a stage is played fails
+    'hitch_mid_ms': 250,       # medium hitch lower bound (hitch_mid_ms .. hitch_ms) in active play
+    'hitch_mid_win_s': 60.0,   # sliding window for repeated medium hitches (seconds)
+    'hitch_mid_win_n': 3,      # more than this many medium hitches in hitch_mid_win_s fails
+    'hitch_mid_total': 6,      # more than this many medium hitches total in active play fails
     'hitch_settle_s': 20.0,    # seconds after a stage change / load / boot in which hitches are loads
     'hitch_switch_s': 0.5,     # a hitch logged this soon BEFORE a stage line is that switch's own frame (BUG-0448)
     'present_lost_ms': (2000, 2040),  # SporeKit's frame source switch: a 2.0 s step, not a stall
-    'slope_mb_min': 25.0,      # address space lost per minute (least squares) that fails
+    'va_block_mb': 64,         # largest free VA block below this (MB) on a PERF line fails
+    'slope_mb_min': 8.0,       # address space lost per minute (least squares) that fails
     'slope_points': 4,         # at least this many per-minute samples in one process
     'slope_span_min': 3.0,     # spanning at least this many minutes
     'slope_settle_s': 90.0,    # samples this soon after a stage change / load / boot are the load's own growth
     'force_tail_s': 15.0,      # a forced mismatch shows up to this long after `sync force off`
 }
 STAGES = ('Cell', 'Creature', 'Tribe', 'Civilization', 'Space')
-BUSY = ('loading', 'saving', 'receiving', 'editor', 'cinematic', 'nothing controlled', 'vote')
+BUSY = ('loading', 'saving', 'receiving', 'editor', 'cinematic', 'nothing controlled', 'vote', 'paused')
 
 TOD = re.compile(r'^(\d\d):(\d\d):(\d\d)\.(\d{3}) ')
 SESS = re.compile(r'^\S+ \[s (-?[\d.]+)\] ')
@@ -54,6 +62,8 @@ HITCH = re.compile(r'coop: perf: hitch (\d+) ms \((.*)\)\s*$')
 PERF = re.compile(r'coop: perf: fps avg (-?\d+) min (-?\d+) .*?longest frame (-?\d+) ms, hitches (-?\d+) '
                   r'\| address space (-?\d+) of (-?\d+) MB free, largest free block (-?\d+) MB \| (.*?)\s*$')
 MEMLOW = re.compile(r"mem: the game's address space runs low: (-?\d+) MB free, largest free block (-?\d+) MB")
+UNREL_BIG_MSG = re.compile(r'net: an unreliable message of type (\d+) \((\d+) bytes\) is too big')
+UNREL_BIG_CNT = re.compile(r'\bunreliable_too_big=(\d+)')
 SETTLE = re.compile(r'coop: stage: |coop: world: loading|SporeKit [\d.]+ booting|world: the game saved box')
 PRESENT_LOST = 'frames: Present has not reached SporeKit'
 MARK = re.compile(r'^LAB-MARK (\S+) (\S+) ([\d.]+)', re.M)
@@ -167,6 +177,7 @@ def scan(lines, who, cfg=None, forced=()):
     settle_until = -1.0
     present_lost_at = None
     samples = []  # (t, free MB, activity, segment): one segment per stay in a stage of one process
+    mid_hitches = []  # (t, ms, stage, line): medium hitches (hitch_mid_ms .. hitch_ms) during active play
     seg, seg_from = 0, None
     # the frame that switches the mode (an editor opening) is logged as a hitch of the stage it leaves,
     # just before the `stage:` line (vote_net_4p 20261101-223011: 2522 ms 29 ms before Creature -> Editor)
@@ -188,10 +199,22 @@ def scan(lines, who, cfg=None, forced=()):
                                    kinds=mismatch_kinds(m.group('text')), host_side=is_host_side(s),
                                    detail=f'{m.group("stage")}: {", ".join(mismatch_kinds(m.group("text")))}'))
             continue
+        m = UNREL_BIG_MSG.search(s)
+        if m:
+            out.append(Finding(gate='unrel-big', who=who, t=ln.t, line=s.strip(), stage='', kinds=['unrel-big'],
+                               detail=f'unreliable message too big: type {m.group(1)} ({m.group(2)} bytes)'))
+            continue
+        m = UNREL_BIG_CNT.search(s)
+        if m:
+            cnt = int(m.group(1))
+            if cnt > 0:
+                out.append(Finding(gate='unrel-big', who=who, t=ln.t, line=s.strip(), stage='', kinds=['unrel-big'],
+                                   detail=f'unreliable_too_big={cnt}'))
+            continue
         m = HITCH.search(s)
         if m:
             ms, act = int(m.group(1)), m.group(2)
-            if ms <= c['hitch_ms']:
+            if ms < c['hitch_mid_ms']:
                 continue
             stage = act.split(',')[0].strip()
             if stage not in STAGES or any(b in act for b in BUSY):
@@ -205,8 +228,11 @@ def scan(lines, who, cfg=None, forced=()):
                 continue
             if present_lost_at is not None and ln.t is not None and abs(ln.t - present_lost_at) < 0.1:
                 continue
-            out.append(Finding(gate='hitch', who=who, t=ln.t, line=s.strip(), stage=stage, kinds=['hitch'],
-                               detail=f'{stage}: hitch {ms} ms'))
+            if ms > c['hitch_ms']:
+                out.append(Finding(gate='hitch', who=who, t=ln.t, line=s.strip(), stage=stage, kinds=['hitch'],
+                                   detail=f'{stage}: hitch {ms} ms'))
+            else:
+                mid_hitches.append((ln.t, ms, stage, s.strip()))
             continue
         m = MEMLOW.search(s)
         if m:
@@ -214,12 +240,43 @@ def scan(lines, who, cfg=None, forced=()):
                                detail=f'address space low: {m.group(1)} MB free, block {m.group(2)} MB'))
             continue
         m = PERF.search(s)
-        if m and ln.t is not None:
-            free, total, act = int(m.group(5)), int(m.group(6)), m.group(8)
+        if m:
+            free, total, block, act = int(m.group(5)), int(m.group(6)), int(m.group(7)), m.group(8)
             stage = act.split(',')[0].strip()
-            if free >= 0 and total > 0 and stage in STAGES and not any(b in act for b in BUSY if b != 'vote') \
+            if 0 <= block < c['va_block_mb']:
+                out.append(Finding(gate='va-block', who=who, t=ln.t, line=s.strip(),
+                                   stage=stage if stage in STAGES else '', kinds=['va-block'],
+                                   detail=f'largest free VA block {block} MB (< {c["va_block_mb"]} MB, {free} MB free)'))
+            if ln.t is not None and free >= 0 and total > 0 and stage in STAGES and not any(b in act for b in BUSY if b != 'vote') \
                     and (seg_from is None or ln.t - seg_from >= c['slope_settle_s']):
                 samples.append((ln.t, free, stage, seg))
+    if mid_hitches:
+        win_s = c['hitch_mid_win_s']
+        win_n = c['hitch_mid_win_n']
+        best_win = None
+        timed_mid = [h for h in mid_hitches if h[0] is not None]
+        j = 0
+        for i in range(len(timed_mid)):
+            while timed_mid[i][0] - timed_mid[j][0] > win_s:
+                j += 1
+            cnt = i - j + 1
+            if cnt > win_n and (best_win is None or cnt > best_win[0]):
+                best_win = (cnt, timed_mid[j:i + 1])
+        if best_win is not None:
+            cnt, chunk = best_win
+            peak = max(x[1] for x in chunk)
+            last = chunk[-1]
+            out.append(Finding(gate='hitch-mid', who=who, t=last[0], line=last[3], stage=last[2],
+                               kinds=['hitch-mid', 'window'],
+                               detail=f'{last[2]}: {cnt} medium hitches ({c["hitch_mid_ms"]}..{c["hitch_ms"]} ms) '
+                                      f'in {win_s:.0f} s (max {peak} ms)'))
+        elif len(mid_hitches) > c['hitch_mid_total']:
+            peak = max(x[1] for x in mid_hitches)
+            last = mid_hitches[-1]
+            out.append(Finding(gate='hitch-mid', who=who, t=last[0], line=last[3], stage=last[2],
+                               kinds=['hitch-mid', 'total'],
+                               detail=f'{last[2]}: {len(mid_hitches)} medium hitches ({c["hitch_mid_ms"]}..{c["hitch_ms"]} ms) '
+                                      f'in active play (max {peak} ms)'))
     for p in sorted({x[3] for x in samples}):
         pts = [(t, f, st) for t, f, st, q in samples if q == p][1:]  # the first: the minute of the load
         sl = slope(pts, c)

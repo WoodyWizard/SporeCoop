@@ -147,6 +147,136 @@ def log_gates(t, lane, text, marks, since):
     return fails, notes, marks
 
 
+def visual_audit_test(logdir, name):
+    """Run deterministic visual checks over `<logdir>/frames/<name>/` (blank/corrupt/frozen frames)."""
+    fdir = os.path.join(logdir, 'frames', name)
+    if not os.path.isdir(fdir):
+        return None
+    try:
+        import visual_audit
+    except ImportError:
+        return None
+    shots = []
+    for root, _, files in os.walk(fdir):
+        for fn in sorted(files):
+            if not fn.lower().endswith(('.png', '.jpg', '.jpeg')) or fn.startswith('contact_'):
+                continue
+            full = os.path.join(root, fn)
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue
+            m = visual_audit.RE_SHOT_NAME.match(fn)
+            if m:
+                seq, player = int(m.group(1)), m.group(2)
+            else:
+                low = fn.lower()
+                seq = 0
+                player = 'guest1' if 'guest' in low else ('host' if 'host' in low else 'frame')
+            shots.append(dict(path=full, rel=os.path.relpath(full, logdir), name=fn,
+                              seq=seq, player=player, mtime=st.st_mtime))
+    if not shots:
+        return None
+    shots.sort(key=lambda s: (s['mtime'], s['seq'], s['name']))
+    corrupt, blank_or_black, frozen_streaks = [], [], []
+    by_player = {}
+    for s in shots:
+        m = visual_audit._image_metrics(s['path'])
+        s['metrics'] = m
+        by_player.setdefault(s['player'], []).append(s)
+        if not m['ok']:
+            corrupt.append(f"{s['rel']}: {m.get('error', 'unreadable')}")
+        elif visual_audit.HAS_PIL and (m['mean_luma'] < 6.0 or m['std_luma'] < 2.5):
+            blank_or_black.append(
+                f"{s['rel']} (mean={m['mean_luma']:.1f}, std={m['std_luma']:.1f}, {m['w']}x{m['h']})"
+            )
+    if visual_audit.HAS_PIL:
+        for p, plist in sorted(by_player.items()):
+            streak, streak_start = 1, None
+            for i in range(1, len(plist)):
+                d = visual_audit._thumb_diff_pct(plist[i - 1]['metrics']['thumb'], plist[i]['metrics']['thumb'])
+                if 0.0 <= d < 0.4:
+                    if streak == 1:
+                        streak_start = plist[i - 1]['name']
+                    streak += 1
+                else:
+                    if streak >= 3:
+                        frozen_streaks.append(f"{p}: {streak} nearly identical frames ({streak_start} .. {plist[i - 1]['name']})")
+                    streak, streak_start = 1, None
+            if streak >= 3 and plist:
+                frozen_streaks.append(f"{p}: {streak} nearly identical frames ({streak_start} .. {plist[-1]['name']})")
+    flags = []
+    if corrupt:
+        flags.append(f'{len(corrupt)} corrupt frame(s)')
+    if blank_or_black:
+        flags.append(f'{len(blank_or_black)} blank/black frame(s)')
+    if frozen_streaks:
+        flags.append(f'{len(frozen_streaks)} frozen streak(s)')
+    return dict(total_shots=len(shots), corrupt=corrupt, blank_or_black=blank_or_black,
+                frozen_streaks=frozen_streaks, flags=flags)
+
+
+def post_run_audit_lines(logdir, results):
+    """Build a concise '## Log & Visual Audit' section for summary.md using log_audit.py and visual_audit.py."""
+    log_sec, vis_sec = [], []
+    try:
+        import log_audit
+        logs = log_audit.discover_logs(logdir)
+        if logs:
+            audit = log_audit.analyze_log_files(logs)
+            per = audit.get('per_player') or {}
+            unrel_big = sum(d['unreliable_too_big'] for d in per.values())
+            skipped = sum(len(d['skipped_models']) for d in per.values())
+            guards = sum(sum(d['guard_hits'].values()) for d in per.values())
+            paused30 = sum(d['paused_streaks_over_30s'] for d in per.values())
+            hidden = {lbl: d['max_partner_hidden_streak'] for lbl, d in per.items()
+                      if d['max_partner_hidden_streak'] >= 3}
+            frees = [d['mem_summary']['min_free_mb'] for d in per.values() if d.get('mem_summary')]
+            blks = [d['mem_summary']['min_block_mb'] for d in per.values()
+                    if d.get('mem_summary') and d['mem_summary']['min_block_mb'] >= 0]
+            min_free = f'{min(frees)} MB' if frees else 'n/a'
+            min_blk = f'{min(blks)} MB' if blks else 'n/a'
+            hidden_s = f'{len(hidden)} log(s) (max {max(hidden.values())} traces)' if hidden else '0'
+            log_sec.append(
+                f'- Game logs audited: **{len(per)}** | `unreliable_too_big`={unrel_big}, '
+                f'`skipped_models`={skipped}, `guard_hits`={guards}, '
+                f'`paused_streaks_over_30s`={paused30}, `partner_hidden_streaks`={hidden_s}, '
+                f'`min_free_mb`={min_free}, `min_block_mb`={min_blk}'
+            )
+            flagged = [(lbl, d['flags']) for lbl, d in sorted(per.items()) if d['flags']]
+            for lbl, fl in flagged[:10]:
+                log_sec.append(f'  - `{lbl}`: {"; ".join(fl[:4])}')
+            if len(flagged) > 10:
+                log_sec.append(f'  - ... and {len(flagged) - 10} more flagged log(s)')
+    except ImportError:
+        pass
+    except Exception as e:  # noqa: BLE001 (audit report must not lose the run)
+        log_sec.append(f'- Log audit error: `{e!r}`')
+    try:
+        import visual_audit
+        if os.path.isdir(os.path.join(logdir, 'frames')):
+            va = visual_audit.audit_run_visuals(logdir, make_sheets=False)
+            if va and va['total_shots'] > 0:
+                vis_sec.append(
+                    f'- Frames audited: **{va["total_shots"]}** | '
+                    f'corrupt={len(va["corrupt"])}, blank/black={len(va["blank_or_black"])}, '
+                    f'frozen_streaks={len(va["frozen_streaks"])}'
+                )
+                for item in va['corrupt'][:6]:
+                    vis_sec.append(f'  - corrupt: `{item}`')
+                for item in va['blank_or_black'][:6]:
+                    vis_sec.append(f'  - blank/black: `{item}`')
+                for item in va['frozen_streaks'][:6]:
+                    vis_sec.append(f'  - frozen: {item}')
+    except ImportError:
+        pass
+    except Exception as e:  # noqa: BLE001
+        vis_sec.append(f'- Visual audit error: `{e!r}`')
+    if not (log_sec or vis_sec):
+        return []
+    return ['', '## Log & Visual Audit', ''] + log_sec + vis_sec
+
+
 def preflight():
     """the machine can start games: the Flatpak document portal (its FUSE mount) is needed by every
     Bottles launch; it vanished once for minutes (2026-10-22) and every start failed"""
@@ -672,6 +802,26 @@ def run_one(t, lane, tree, logdir, warm, suffix=''):
             except OSError:
                 pass
     gate_fails, gate_notes, _ = log_gates(t, lane, text, marks0, t0)
+    vis = None
+    try:
+        vis = visual_audit_test(logdir, t['name'] + suffix)
+    except Exception as e:  # noqa: BLE001
+        lab_notes.append(f'visual audit: error {e!r}')
+    if vis and vis['total_shots'] > 0:
+        skip_vis_fail = bool(t.get('reports') or t.get('allow_blank_frames') or t.get('gates') is suite.NO_GAME
+                             or GATES_MODE == 'off')
+        for kind, items in (('corrupt', vis['corrupt']), ('blank/black', vis['blank_or_black'])):
+            if not items:
+                continue
+            msg = f'visual audit: {len(items)} {kind} frame(s): {items[0]}'
+            if skip_vis_fail:
+                lab_notes.append(f'ignored {msg}')
+            elif GATES_MODE == 'report':
+                lab_notes.append(f'report only (SPORE_GATES=report): {msg}')
+            else:
+                gate_fails.append(f'FAIL lab: {msg}')
+        if vis['frozen_streaks']:
+            lab_notes.append(f'visual audit: {len(vis["frozen_streaks"])} frozen streak(s): {vis["frozen_streaks"][0]}')
     gate_notes = lab_notes + gate_notes
     lab_fails += gate_fails
     if mem.get('over'):  # BUG-0916: also for a test that makes reports on purpose
@@ -696,7 +846,7 @@ def run_one(t, lane, tree, logdir, warm, suffix=''):
                 seconds=round(time.time() - t0), start=f'{m.group(1)} {m.group(2)} s' if m else '',
                 fails=(lab_fails + labverdict.reasons(text, failed=not ok and not lab_fails))[:8],
                 faults=faults, reports=[os.path.basename(p) for p in new_reports], died=died, log=log,
-                gates=gate_fails + gate_notes, log_marks={w: m for w, m in marks0.items() if m})
+                gates=gate_fails + gate_notes, visual=vis, log_marks={w: m for w, m in marks0.items() if m})
 
 
 def measured_seconds(dirs=None, keep=5):
@@ -1205,6 +1355,7 @@ def cmd_run(a):
     if gated:  # docs/06-testing.md#testing-log-gates: what the games' logs said, failed or allowed
         lines += ['', '## Log gates', ''] + [f'- {r["name"]}: {g}' for r in sorted(gated, key=lambda r: r['name'])
                                               for g in r['gates']]
+    lines += post_run_audit_lines(logdir, results)
     hist_lines = summary_history(results, rows, repeats)
     lines += hist_lines
     open(os.path.join(logdir, 'summary.md'), 'w').write('\n'.join(lines) + '\n')

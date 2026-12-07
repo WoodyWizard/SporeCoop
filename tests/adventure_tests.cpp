@@ -311,14 +311,33 @@ static void test_wire_codecs()
         CHECK(!d.read(r));
     }
     {
-        // ActorBatch with n = 21 (> kMaxActorsPerBatch) rejected
+        // ActorBatch with n > kMaxActorsPerBatch rejected
         net::Writer w;
         hdr.write(w);
         w.u32(100);
-        w.u8(21);
+        w.u8(wa::kMaxActorsPerBatch + 1);
         net::Reader r(w.data.data(), w.data.size());
         wa::ActorBatch ab;
         CHECK(!ab.read(r));
+    }
+    {
+        // MTU guard: a full K_ACTORS batch (kMaxActorsPerBatch actors) MUST fit inside net::kMaxPacket (1200 B)
+        // including 1-byte kind, 3-byte message header (type + u16 len), and 31-byte Connection packet header.
+        wa::ActorBatch full;
+        full.hdr = hdr;
+        full.time_ms = 1;
+        for (uint8_t i = 0; i < wa::kMaxActorsPerBatch; i++) {
+            wa::ActorSample s;
+            s.host_key = i + 1;
+            s.marker_hash = 0x1000u + i;
+            s.class_id = i;
+            s.hp = 100.f;
+            s.max_hp = 100.f;
+            full.actors.push_back(s);
+        }
+        auto bytes = encode_msg(full);
+        constexpr size_t kUdpFrameOverhead = 31 + 3 + 1; // Connection header + msg header + kind byte
+        CHECK(bytes.size() + kUdpFrameOverhead <= 1200);
     }
 }
 

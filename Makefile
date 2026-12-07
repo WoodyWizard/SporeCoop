@@ -168,89 +168,41 @@ unit-fuzz: sanitizer-probe
 	$(HOSTCXX) -std=c++20 -O1 -g -Wall -fsanitize=address,undefined -fno-omit-frame-pointer -Imods/coop -o $(B)/host/fuzz_decoders mods/coop/net/*.cpp updater/pack.cpp updater/sha256.cpp tests/fuzz_decoders.cpp
 	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 $(B)/host/fuzz_decoders
 
-unit-cpp: sanitizer-probe
+# Incremental, parallel C++ host unit tests: each binary compiles with -MMD -MP only when its sources/headers change.
+UNIT_CPP_SIMPLE := validate_tests cell_tests cell_rivals_tests npc_tests space_tests civ_tests store_tests \
+	species_tests core_tests dna_tests revive_tests party_tests display_fov_tests adventure_tests rivals_tests \
+	adv_editor_tests creature_rivals_tests civ_rivals_tests space_rivals_tests history_rivals_tests \
+	editor_depth_tests library_tests tribe_tests tribe_rivals_tests wire_tests text_tests
+UNIT_CPP_BINS := $(addprefix $(B)/host/,$(UNIT_CPP_SIMPLE)) \
+	$(B)/host/path_mask_tests $(B)/host/jpeg_tests $(B)/host/fixes_tests $(B)/host/readable_cache_tests
+UNIT_CPP_DEPS := $(addsuffix .d,$(UNIT_CPP_BINS))
+
+$(addprefix $(B)/host/,$(UNIT_CPP_SIMPLE)): $(B)/host/%: tests/%.cpp | $(B)/host
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -MMD -MP -MF $@.d -o $@ $<
+
+$(B)/host/path_mask_tests: tests/path_mask_tests.cpp | $(B)/host
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -MMD -MP -MF $@.d -o $@ $<
+
+$(B)/host/jpeg_tests: tests/jpeg_tests.cpp sporekit/jpeg.cpp | $(B)/host
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -MMD -MP -MF $@.d -o $@ tests/jpeg_tests.cpp sporekit/jpeg.cpp
+
+$(B)/host/fixes_tests: tests/fixes_tests.cpp mods/coop/fixes.cpp | $(B)/host
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -MMD -MP -MF $@.d -o $@ tests/fixes_tests.cpp mods/coop/fixes.cpp
+
+$(B)/host/readable_cache_tests: tests/readable_cache_tests.cpp | $(B)/host
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Isdk/include -MMD -MP -MF $@.d -o $@ $<
+
+$(B)/host:
 	@mkdir -p $(B)/host/jpeg
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/validate_tests tests/validate_tests.cpp
-	$(B)/host/validate_tests
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/cell_tests tests/cell_tests.cpp
-	$(B)/host/cell_tests
-	@# WP-R2 of 0.8.0: Cell stage Rivals mode (cell_rivals_logic.h, BUG-1546)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/cell_rivals_tests tests/cell_rivals_tests.cpp
-	$(B)/host/cell_rivals_tests
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/npc_tests tests/npc_tests.cpp
-	$(B)/host/npc_tests
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/space_tests tests/space_tests.cpp
-	$(B)/host/space_tests
-	@# D3 of 0.7.15: the Civ rules (civ_logic.h, BUG-1163)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/civ_tests tests/civ_tests.cpp
-	$(B)/host/civ_tests
-	@# E1 of 0.7.15: the per-player store on the host's disk (BUG-1149)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/store_tests tests/store_tests.cpp
-	$(B)/host/store_tests
-	@# WP-0 of 0.7.16: the species line's rules, wire and store format (species_line_core.h, BUG-1270)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/species_tests tests/species_tests.cpp
-	$(B)/host/species_tests
-	@# wave C of 0.7.15: mirror registry, snapshot receiver, world id and lifecycle observers, host-busy model
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/core_tests tests/core_tests.cpp
-	$(B)/host/core_tests
-	@# WP-D of 0.7.16: own DNA per player (dna_own.h, BUG-1291)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/dna_tests tests/dna_tests.cpp
-	$(B)/host/dna_tests
-	@# WP-R1 of 0.7.17: revive a downed player (revive_logic.h, BUG-1472)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/revive_tests tests/revive_tests.cpp
-	$(B)/host/revive_tests
-	@# WP-D1 of 0.7.17: the difficulty for 3-4 players (party_difficulty_logic.h, BUG-1473)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/party_tests tests/party_tests.cpp
-	$(B)/host/party_tests
-	@# WP-Q1 of 0.7.99: frame rate target, borderless window, wider third-person FOV & picking ray (BUG-0865, BUG-0866)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/display_fov_tests tests/display_fov_tests.cpp
-	$(B)/host/display_fov_tests
-	@# WP-A of 0.7.99: co-op Galactic Adventures (adventure_logic.h, wire/adventure.h, BUG-1474 / BUG-0793)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/adventure_tests tests/adventure_tests.cpp
-	$(B)/host/adventure_tests
-	@# WP-R1 of 0.8.0: Rivals shared systems (rivals_logic.h, wire/rivals.h, BUG-0794)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/rivals_tests tests/rivals_tests.cpp
-	$(B)/host/rivals_tests
-	@# WP-AE of 0.8.0: shared Adventure Editor (adv_editor_logic.h, wire/adv_editor.h, BUG-0863)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/adv_editor_tests tests/adv_editor_tests.cpp
-	$(B)/host/adv_editor_tests
-	@# WP-R3 of 0.8.0: Creature Rivals portable logic (creature_rivals_logic.h, BUG-1547)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/creature_rivals_tests tests/creature_rivals_tests.cpp
-	$(B)/host/creature_rivals_tests
-	@# WP-R5 of 0.8.0: Civilization Rivals portable logic (civ_rivals_logic.h, BUG-1549)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/civ_rivals_tests tests/civ_rivals_tests.cpp
-	$(B)/host/civ_rivals_tests
-	@# WP-R6 of 0.8.0: Space Rivals (space_rivals_logic.h, BUG-1550)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/space_rivals_tests tests/space_rivals_tests.cpp
-	$(B)/host/space_rivals_tests
-	@# BUG-1557: Rivals per-player Tribe/Civ consequence cards & Space philosophy (history_logic.h)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/history_rivals_tests tests/history_rivals_tests.cpp
-	$(B)/host/history_rivals_tests
-	@# WP-Q2 of 0.7.99: Creature editor depth handle (editor_depth_logic.h, BUG-0871) and shared creations library (library_core.h, BUG-0873)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/editor_depth_tests tests/editor_depth_tests.cpp
-	$(B)/host/editor_depth_tests
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/library_tests tests/library_tests.cpp
-	$(B)/host/library_tests
-	@# D3 of 0.7.15: the Tribe rules (tribe_logic.h, BUG-1161) and the member animations' message type (C7, BUG-1160)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/tribe_tests tests/tribe_tests.cpp
-	$(B)/host/tribe_tests
-	@# WP-R4 of 0.8.0: Tribe Rivals logic & wire payloads (tribe_rivals_logic.h, BUG-1548)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/tribe_rivals_tests tests/tribe_rivals_tests.cpp
-	$(B)/host/tribe_rivals_tests
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/wire_tests tests/wire_tests.cpp
-	$(B)/host/wire_tests
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/text_tests tests/text_tests.cpp
-	$(B)/host/text_tests
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -o $(B)/host/path_mask_tests tests/path_mask_tests.cpp
+
+unit-cpp: sanitizer-probe $(UNIT_CPP_BINS)
+	@mkdir -p $(B)/host/jpeg
+	@for t in $(UNIT_CPP_SIMPLE); do $(B)/host/$$t || exit 1; done
 	$(B)/host/path_mask_tests
 	@! $(B)/host/path_mask_tests --old > $(B)/host/path_mask_tests_old.txt || { echo "path_mask_tests --old must fail (BUG-1124)"; exit 1; }
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -o $(B)/host/jpeg_tests tests/jpeg_tests.cpp sporekit/jpeg.cpp
 	$(B)/host/jpeg_tests $(B)/host/jpeg
 	python3 tools/tests/jpeg_check.py $(B)/host/jpeg
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -o $(B)/host/fixes_tests tests/fixes_tests.cpp mods/coop/fixes.cpp
 	$(B)/host/fixes_tests $(wildcard mods/coop/*.cpp mods/coop/*.h mods/coop/net/*.cpp mods/coop/net/*.h updater/*.cpp updater/*.h)
-	@# BUG-0791: scoped committed region cache for skg::readable() (native Windows VirtualQuery overhead)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Isdk/include -o $(B)/host/readable_cache_tests tests/readable_cache_tests.cpp
 	$(B)/host/readable_cache_tests
 
 unit-lint:
@@ -268,6 +220,7 @@ unit-lint:
 	python3 tools/fix_retire.py check --self-test
 	python3 tools/msg_manifest.py check
 	python3 tools/msg_manifest.py --self-test > $(B)/host/msg_manifest_selftest.txt || { cat $(B)/host/msg_manifest_selftest.txt; exit 1; }
+	python3 tools/labimpact.py --check
 
 unit-tools:
 	python3 tools/tests/tools_selftest.py
@@ -306,6 +259,8 @@ test-tsan: sanitizer-probe
 	TSAN_OPTIONS=halt_on_error=1 $(TSAN_RUN)$(B)/host/release_tsan
 	$(HOSTCXX) -std=c++20 -O1 -g -Wall -fsanitize=thread -Imods/coop -o $(B)/host/core_tests_tsan tests/core_tests.cpp
 	TSAN_OPTIONS=halt_on_error=1 $(TSAN_RUN)$(B)/host/core_tests_tsan
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall -fsanitize=thread -Imods/coop -o $(B)/host/net_tests_tsan mods/coop/net/*.cpp updater/pack.cpp updater/sha256.cpp tests/net_tests.cpp
+	TSAN_OPTIONS=halt_on_error=1 python3 tools/tests/shards.py $(NET_SHARDS) $(TSAN_RUN)$(B)/host/net_tests_tsan
 	@! TSAN_OPTIONS=halt_on_error=1 $(TSAN_RUN)$(B)/host/release_tsan --old-merge > $(B)/host/release_tsan_old_merge.txt 2>&1 \
 	  || { cat $(B)/host/release_tsan_old_merge.txt; echo "release_tsan --old-merge must fail (BUG-0244)"; exit 1; }
 
@@ -342,4 +297,4 @@ fuzz:
 toolchain-path:
 	@echo $(LLVM_MINGW)
 
--include $(KIT_OBJ:.o=.d) $(COOP_OBJ:.o=.d)
+-include $(KIT_OBJ:.o=.d) $(COOP_OBJ:.o=.d) $(UNIT_CPP_DEPS)

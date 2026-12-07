@@ -33,8 +33,8 @@ struct SnapshotPolicy {
     bool keep_order = true;        // a late chunk of an older cycle is dropped (BUG-0612)
     uint16_t older_window = 0x8000; // a cycle up to this far behind the current one is older
     bool sweep_once = true;        // end() answers true once per cycle
-    bool complete_on_last = true;  // only the cycle's last chunk can complete it (tribe / civ); false: any chunk that
-                                   // fills the set (squadron's mask: a late chunk 0 after the last one completes it)
+    bool complete_on_last = false; // false: any chunk that fills the set 0..chunks-1 completes the cycle (reordering-safe
+                                   // for tribe, civ, and squadron); true: legacy opt-in requiring chunk == chunks-1 last
 };
 
 template <class Id>
@@ -88,6 +88,9 @@ struct SnapshotReceiver {
             got[0] = got[1] = got[2] = got[3] = 0;
             seen_ids.clear();
             generation++;
+        } else if (chunks != chunks_of_cur) {
+            bad++;
+            return false;
         }
         chunk_ = chunk;
         chunks_ = chunks;

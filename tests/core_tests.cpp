@@ -280,6 +280,17 @@ static void snapshot_tribe_civ()
     rx_cycle(rx, 1, 0, 1, {3}, true, &done, &acc);
     CHECK(acc && done && rx.older == 1);
     CHECK(rx.held() == 2); // (the cycle and its one id)
+    // UDP reordering: chunk 1 arrives before chunk 0 in default Tribe/Civ policy -> cycle still completes & sweeps
+    Rx reord;
+    rx_cycle(reord, 42, 1, 2, {10}, true, &done, &acc);
+    CHECK(acc && !done && reord.incomplete == 1);
+    // Mismatched total chunk count within the same cycle is rejected as bad
+    CHECK(!reord.begin(42, 0, 3) && reord.bad == 1);
+    rx_cycle(reord, 42, 0, 2, {11}, true, &done, &acc);
+    CHECK(acc && done && reord.complete == 1 && reord.seen(10) && reord.seen(11));
+    // Duplicate chunk after completion does not sweep twice
+    rx_cycle(reord, 42, 1, 2, {10}, true, &done, &acc);
+    CHECK(acc && !done && reord.complete == 1);
 }
 
 static void snapshot_squadron()
