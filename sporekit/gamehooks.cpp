@@ -22,12 +22,96 @@ static PreInit_t o_PreInit;
 static Init1_t o_AppSysInit, o_SporeAppInit;
 static Shutdown_t o_Shutdown;
 
+static void log_preinit_failure()
+{
+    wchar_t cwd[MAX_PATH * 2] = {};
+    DWORD cwd_n = GetCurrentDirectoryW(MAX_PATH * 2, cwd);
+    std::string cwd_s = cwd_n && cwd_n < MAX_PATH * 2 ? narrow(std::wstring(cwd, cwd_n))
+                                                      : "(err " + std::to_string(GetLastError()) + ")";
+    const wchar_t* cmd_w = GetCommandLineW();
+    std::string cmd_s = cmd_w ? narrow(cmd_w) : "";
+
+    std::string reg_s;
+    HKEY hk = nullptr;
+    LONG ro = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Electronic Arts\\SPORE", 0, KEY_QUERY_VALUE, &hk);
+    if (ro != ERROR_SUCCESS) {
+        reg_s = "open_err=" + std::to_string((unsigned long)ro);
+    } else {
+        DWORD type = 0, cb = 0;
+        LONG rq = RegQueryValueExW(hk, L"DataDir", nullptr, &type, nullptr, &cb);
+        if (rq != ERROR_SUCCESS) {
+            reg_s = "query_err=" + std::to_string((unsigned long)rq);
+        } else if (type == REG_SZ || type == REG_EXPAND_SZ) {
+            std::wstring val(cb / sizeof(wchar_t) + 1, L'\0');
+            DWORD cb2 = (DWORD)(val.size() * sizeof(wchar_t));
+            rq = RegQueryValueExW(hk, L"DataDir", nullptr, &type, (LPBYTE)val.data(), &cb2);
+            if (rq == ERROR_SUCCESS) {
+                val.resize(wcsnlen(val.c_str(), val.size()));
+                reg_s = "'" + narrow(val) + "' (type=" + std::to_string((unsigned long)type) +
+                        ", len=" + std::to_string(val.size()) + ")";
+            } else {
+                reg_s = "read_err=" + std::to_string((unsigned long)rq);
+            }
+        } else {
+            reg_s = "type=" + std::to_string((unsigned long)type) + " bytes=" + std::to_string((unsigned long)cb);
+        }
+        RegCloseKey(hk);
+    }
+
+    auto read_game_dir = [](const char* sym_name, std::wstring& out_w) -> std::string {
+        uintptr_t fn = sym(sym_name);
+        if (!fn)
+            return "(no sym)";
+        const wchar_t* p = cdecl_call<const wchar_t*>(fn);
+        if (!p)
+            return "(null)";
+        if (!readable(p, sizeof(wchar_t)))
+            return "(unreadable)";
+        size_t len = 0;
+        while (len < MAX_PATH * 2 && readable(p + len, sizeof(wchar_t)) && p[len] != L'\0')
+            len++;
+        out_w.assign(p, len);
+        return "'" + narrow(out_w) + "' (len=" + std::to_string(len) + ")";
+    };
+
+    std::wstring app_w, data_w;
+    std::string app_s = read_game_dir("SporeCoop::Paths_GetAppDir", app_w);
+    std::string data_s = read_game_dir("SporeCoop::Paths_GetDataDir", data_w);
+
+    auto fmt_attr = [](const std::wstring& p) -> std::string {
+        if (p.empty())
+            return "empty";
+        SetLastError(0);
+        DWORD a = GetFileAttributesW(p.c_str());
+        DWORD e = GetLastError();
+        char b[96];
+        if (a == INVALID_FILE_ATTRIBUTES)
+            snprintf(b, sizeof b, "INVALID (err=%lu)", (unsigned long)e);
+        else
+            snprintf(b, sizeof b, "0x%08lX (dir=%d)", (unsigned long)a, (a & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0);
+        return b;
+    };
+
+    std::wstring sibling_data = game_dir();
+    size_t slash = sibling_data.find_last_of(L"\\/");
+    if (slash != std::wstring::npos)
+        sibling_data.resize(slash);
+    sibling_data += L"\\Data";
+
+    SKLOG(SK_WARN, "PreInit diag: cwd='%s' cmd='%s'", cwd_s.c_str(), cmd_s.c_str());
+    SKLOG(SK_WARN, "PreInit diag: reg DataDir=%s; AppDir=%s; DataDir=%s", reg_s.c_str(), app_s.c_str(), data_s.c_str());
+    SKLOG(SK_WARN, "PreInit diag: attr(DataDir)=%s; attr(<game>\\Data)=%s", fmt_attr(data_w).c_str(),
+          fmt_attr(sibling_data).c_str());
+}
+
 static int SK_THISCALL h_PreInit(void* self, int a, int b)
 {
     watchdog_mark("PreInit");
     int r = o_PreInit(self, a, b);
     watchdog_mark("PreInit done");
     SKLOG(SK_INFO, "App::cAppSystem::PreInit -> %d", r);
+    if (!r)
+        log_preinit_failure();
     fire(SK_EV_APP_PREINIT, nullptr);
     return r;
 }

@@ -76,7 +76,7 @@ $(B)/obj/%.o: %.cpp
 	$(CXX) $(CXXFLAGS) -I$(MINHOOK)/include -Isdk/include -c $< -o $@ -MMD -MP
 
 $(B)/sporekit.dll: $(KIT_OBJ) $(MH_OBJ) $(B)/obj/sporekit/sporekit_rc.o
-	$(CXX) $(LDDLL) -o $@ $^ -lws2_32 -luser32 -lshell32 -ld3d9 -Wl,--out-implib,$(B)/libsporekit.a
+	$(CXX) $(LDDLL) -o $@ $^ -lws2_32 -luser32 -lshell32 -ladvapi32 -ld3d9 -Wl,--out-implib,$(B)/libsporekit.a
 
 # session_glue.cpp takes COOP_VERSION from build/version.h (it is defined in coop.cpp, where the tools read it)
 $(B)/obj/mods/coop/session_glue.o: $(B)/version.h
