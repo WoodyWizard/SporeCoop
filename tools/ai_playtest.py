@@ -1213,6 +1213,11 @@ def main(argv=None):
     ap.add_argument('--no-extend-on-quota', action='store_true',
                     help='Do NOT extend --minutes deadline while paused for quota recovery')
     ap.add_argument('--api-key', default=os.environ.get('DEEPSEEK_API_KEY', ''))
+    ap.add_argument('--netem', default='', help='Optional SPORE_NET profile/spec (e.g. home_asym, players, mobile)')
+    ap.add_argument('--guest-fps', type=int, default=0, help='Optional guest FPS cap (e.g. 15 or 20 for asymmetric FPS testing)')
+    ap.add_argument('--lang', default='', choices=['', 'en', 'ru', 'hu', 'es', 'zh'],
+                    help='Optional UI language applied to all players after session start')
+    ap.add_argument('--va-2gb', action='store_true', help='Enable SPORE_VA_2GB=1 (2 GB Windows 32-bit VA ceiling under Wine)')
     ap.add_argument('--mock', action='store_true', help='Use offline MockLLMClient (no API key required)')
     ap.add_argument('--keep-open', action='store_true', help='Do not kill launched game instances on exit')
     args = ap.parse_args(argv)
@@ -1234,6 +1239,11 @@ def main(argv=None):
         print('Error: set DEEPSEEK_API_KEY env var (or use --backend opencode / --mock)',
               file=sys.stderr)
         return 2
+
+    if args.netem:
+        os.environ['SPORE_NET'] = args.netem
+    if args.va_2gb:
+        os.environ['SPORE_VA_2GB'] = '1'
 
     llm = MockLLMClient() if (args.mock or args.backend == 'opencode') else DeepSeekClient(
         args.api_key, base_url=args.base_url, model=args.model
@@ -1274,6 +1284,13 @@ def main(argv=None):
     if not active_players:
         print('Error: no active players in session:', status, file=sys.stderr)
         return 1
+
+    if engine is not None and (args.lang or args.guest_fps > 0):
+        for pname, sl in engine.players.items():
+            if args.lang:
+                sl.call(f'coop.uistate lang {args.lang}')
+            if args.guest_fps > 0 and pname != 'host':
+                sl.call(f'frame.target {int(args.guest_fps)}')
 
     run_dir = status.get('run_dir') or os.path.join(spore_mcp.ROOT, 'out', 'ai-playtest', spore_mcp._utc_stamp())
     os.makedirs(run_dir, exist_ok=True)

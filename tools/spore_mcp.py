@@ -134,6 +134,10 @@ class PlayerSlot:
         self.pause_since = 0.0
         self.last_fault_count = 0
         self.seen_log_lines = set()
+        self.last_stage = ''
+        self.stage_since = 0.0
+        self.last_va_check_at = 0.0
+        self.last_visual_warn_at = 0.0
 
     def call(self, cmd):
         with self.lock:
@@ -1011,7 +1015,27 @@ class SporeMcpEngine:
             ui = _parse_uistate(sl.out('coop.uistate'))
             screen_wh = ui.get('screen') or [1440, 1080]
             self._record_action(player, 'screenshot', fname)
-            return {'ok': True, 'path': path, 'screen': screen_wh, 'coord_scale': 1.0}
+            res = {'ok': True, 'path': path, 'screen': screen_wh, 'coord_scale': 1.0}
+            # Live visual anomaly check (corrupt / blank / pure-black frame detection)
+            try:
+                import visual_audit as _va
+                va_info = _va.analyze_image(path)
+                if va_info.get('corrupt') or va_info.get('blank_or_black'):
+                    reason = va_info.get('reason') or ('corrupt' if va_info.get('corrupt') else 'blank_or_black')
+                    res['visual_warning'] = reason
+                    now = time.time()
+                    if now - sl.last_visual_warn_at >= 30.0:
+                        sl.last_visual_warn_at = now
+                        rec = {
+                            'kind': 'visual_blank_frame', 'severity': 'P1', 'player': player,
+                            'summary': f'{player} screenshot {fname} flagged by visual_audit ({reason})',
+                            'path': path,
+                        }
+                        with self.lock:
+                            self.anomalies.append(rec)
+            except Exception:
+                pass
+            return res
         return {'ok': False, 'error': r.get('out') or 'screenshot failed'}
 
     # ---------------- Automated Bug Oracle & Bug Bundler ----------------
@@ -1158,6 +1182,83 @@ class SporeMcpEngine:
                         self.anomalies.append(rec)
                     new_found.append(rec)
                     break  # at most 1 bundle per player per tick
+
+            # 6. Negative pause counter underflow (e.g. 04BF38A4=-1 -> permanent stuck pause)
+            if pauses and re.search(r'=-\d+', pauses):
+                key = f'pause_underflow:{name}:{pauses[:48]}'
+                if key not in self._anomaly_keys:
+                    self._anomaly_keys.add(key)
+                    rec = {'kind': 'pause_underflow', 'severity': 'P0', 'player': name,
+                           'summary': f'{name} negative pause counter underflow in {mode}: {pauses[:120]}'}
+                    bdir, _ = self._capture_bundle(f'punderflow-{name}', rec)
+                    rec['bundle_dir'] = bdir
+                    with self.lock:
+                        self.anomalies.append(rec)
+                    new_found.append(rec)
+
+            # 7. 32-bit VA low-memory watch (every ~30 s, parses address space free / largest block)
+            if now - sl.last_va_check_at >= 30.0:
+                sl.last_va_check_at = now
+                m_va = re.search(
+                    r'address space\s+(\d+)\s+of\s+(\d+)\s+MB free,\s+largest free block\s+(\d+)\s+MB',
+                    log_tail,
+                )
+                if m_va:
+                    free_mb, tot_mb, blk_mb = int(m_va.group(1)), int(m_va.group(2)), int(m_va.group(3))
+                    if free_mb < 350 or blk_mb < 64:
+                        key = f'va_low:{name}:{free_mb // 50}:{blk_mb // 16}'
+                        if key not in self._anomaly_keys:
+                            self._anomaly_keys.add(key)
+                            rec = {
+                                'kind': 'va_low_memory', 'severity': 'P1', 'player': name,
+                                'summary': f'{name} 32-bit VA low: {free_mb}/{tot_mb} MB free, largest block {blk_mb} MB',
+                            }
+                            bdir, _ = self._capture_bundle(f'valow-{name}', rec)
+                            rec['bundle_dir'] = bdir
+                            with self.lock:
+                                self.anomalies.append(rec)
+                            new_found.append(rec)
+
+            # 8. Live UI broken-text / mojibake check when F9 is open
+            uistate_raw = sl.out('coop.uistate')
+            if uistate_raw.startswith('open=1'):
+                if '????' in uistate_raw:
+                    key = f'ui_mojibake:{name}'
+                    if key not in self._anomaly_keys:
+                        self._anomaly_keys.add(key)
+                        rec = {'kind': 'ui_broken_text', 'severity': 'P2', 'player': name,
+                               'summary': f'{name} F9 UI contains "????" placeholder/encoding garbage'}
+                        bdir, _ = self._capture_bundle(f'uibroken-{name}', rec)
+                        rec['bundle_dir'] = bdir
+                        with self.lock:
+                            self.anomalies.append(rec)
+                        new_found.append(rec)
+
+            # Track stage stability for cross-peer desync check
+            if mode != sl.last_stage:
+                sl.last_stage = mode
+                sl.stage_since = now
+
+        # 9. Cross-peer stage desync check (host & guest stuck in two different gameplay stages >= 45 s)
+        host_sl = dict(slots).get('host')
+        gameplay_stages = ('cell', 'creature', 'tribe', 'civ', 'space')
+        if host_sl and host_sl.last_stage in gameplay_stages and (now - host_sl.stage_since) >= 45.0:
+            for name, sl in slots:
+                if name == 'host':
+                    continue
+                if sl.last_stage in gameplay_stages and sl.last_stage != host_sl.last_stage and (now - sl.stage_since) >= 45.0:
+                    key = f'stage_desync:{name}:{host_sl.last_stage}:{sl.last_stage}'
+                    if key not in self._anomaly_keys:
+                        self._anomaly_keys.add(key)
+                        rec = {
+                            'kind': 'stage_desync', 'severity': 'P1', 'player': name,
+                            'summary': f'cross-peer stage desync >=45s: host={host_sl.last_stage}, {name}={sl.last_stage}',
+                        }
+                        bdir, _ = self._capture_bundle(f'desync-{name}', rec)
+                        rec['bundle_dir'] = bdir
+                        with self.lock:
+                            self.anomalies.append(rec)
+                        new_found.append(rec)
 
         return {'ok': True, 'new_anomalies': new_found, 'total_anomalies': len(self.anomalies)}
 

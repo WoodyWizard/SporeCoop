@@ -2599,7 +2599,7 @@ static void native_transition_task(void*)
         return;
     }
     void* st = a_StrategyGet ? cdecl_call<void*>(a_StrategyGet) : nullptr;
-    if (!st || !readable((uint8_t*)st + 0xE0, 4)) {
+    if (!st || !readable((uint8_t*)st + 0xDE, 6)) {
         g_auto_transition_sent = false;
         return;
     }

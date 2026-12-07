@@ -14,6 +14,14 @@ Scans mods/**/*.cpp and mods/**/*.h for:
        (`spatial`, `game::spatial(...)`, or `+ 0x70` / `+ 0xC0` subobject), where `Cast` lives
        at vtable `+0xB8` rather than `+0x0C` (unless annotated with `// lint:ok-vcall-0c` or
        an explicit `COOP_FIX` off-branch paired with `+0xB8` / `kSpatialCastVtableSlot`).
+  3. Zero/negative `readable(...)` bounds, undersized `vcall` receiver guards, and multiline
+     early-exit negative guards:
+     - `readable(ptr, 0)` or `readable(ptr + X, 0)` or negative size.
+     - `vcall<...>(ptr, ...)` immediately after `readable(ptr, N)` with `N < 4` or
+       `readable(ptr + X, N)` with `X > 0`.
+     - `if (!readable(base, N)) return/continue/break;` (single-line, next-line, or braced
+       multiline block) followed within the same scope by `F<T>(base, OFF)` / `field<T>` /
+       `*(T*)(base + OFF)` outside the guarded `[0, N)` or `[X, X + N)` range.
 
 Run by `make test` (`unit-lint`). Supports `--self-test` to verify detection and zero false positives.
 """
@@ -64,6 +72,26 @@ RX_SPATIAL_RECV = re.compile(
     r'(?:\bspatial\w*\b|\bgame::spatial\s*\(|\+\s*0x(?:70|c0|C0)\b)'
 )
 
+# Match readable(expr, 0) or readable(expr, -N)
+RX_READ_BAD_SZ = re.compile(
+    r'\breadable\s*\([^,]+,\s*(-\s*(?:0x[0-9a-fA-F]+|\d+)|0x0+|0)[uUlL]*\s*\)'
+)
+
+# Match negated !readable((cast*)var + OFF, SIZE) and !readable((cast*)var, SIZE)
+RX_NEG_READ_OFF = re.compile(
+    r'!\s*(?:skg::)?readable\s*\(\s*(?:\([^)]+\)\s*)?([A-Za-z_]\w*)\s*\+\s*'
+    r'(0x[0-9a-fA-F]+|\d+)[uUlL]*\s*,\s*(0x[0-9a-fA-F]+|\d+)[uUlL]*\s*\)'
+)
+RX_NEG_READ_BASE = re.compile(
+    r'!\s*(?:skg::)?readable\s*\(\s*(?:\([^)]+\)\s*)?([A-Za-z_]\w*)\s*,\s*'
+    r'(0x[0-9a-fA-F]+|\d+)[uUlL]*\s*\)'
+)
+
+# Match vcall<...>(var, ...) receiver variable
+RX_VCALL_RECV = re.compile(
+    r'\bvcall\s*<[^>]+>\s*\(\s*(?:\([^)]+\)\s*)?([A-Za-z_]\w*)\s*,'
+)
+
 # 4-byte type ID argument (hex literal or k*TypeId constant)
 RX_TYPE_ID_ARG = re.compile(
     r'(?:0x[0-9a-fA-F]{4,}[uUlL]*|\bk[A-Z]\w*Type(?:Id)?\b)'
@@ -106,6 +134,76 @@ def has_readable_for(text, var):
     return bool(re.search(rf'\breadable\s*\((?:[^()]|\([^)]*\))*\b{re.escape(var)}\b', text))
 
 
+def is_negated_readable(code, start):
+    prefix = code[:start].rstrip()
+    if prefix.endswith('skg::'):
+        prefix = prefix[:-5].rstrip()
+    return prefix.endswith('!')
+
+
+def extract_if_condition(code):
+    """Return (cond_text, tail_after_paren) for an `if (...)` line, or (None, None)."""
+    s = code.lstrip()
+    if not (s.startswith('if') or s.startswith('else if') or s.startswith('} else if')):
+        return None, None
+    pos = code.find('(')
+    if pos == -1:
+        return None, None
+    depth = 0
+    for ci in range(pos, len(code)):
+        ch = code[ci]
+        if ch == '(':
+            depth += 1
+        elif ch == ')':
+            depth -= 1
+            if depth == 0:
+                return code[pos + 1:ci], code[ci + 1:]
+    return None, None
+
+
+def find_early_exit_body(lines, idx, tail):
+    """If the `if (...)` statement at `idx` unconditionally exits (return/continue/break),
+    return the first line index immediately after the `if` statement."""
+    n_lines = len(lines)
+    t = tail.strip()
+    if t:
+        if '{' in t:
+            after = t.split('{', 1)[1]
+            if '}' in after:
+                inside = after.split('}', 1)[0]
+                return (idx + 1) if re.search(r'\b(?:return|continue|break)\b', inside) else None
+            depth = t.count('{') - t.count('}')
+            has_exit = bool(re.search(r'\b(?:return|continue|break)\b', after))
+            for k in range(idx + 1, min(n_lines, idx + 9)):
+                ck = strip_comment(lines[k])
+                if re.search(r'\b(?:return|continue|break)\b', ck):
+                    has_exit = True
+                depth += ck.count('{') - ck.count('}')
+                if depth <= 0:
+                    return (k + 1) if has_exit else None
+            return None
+        return (idx + 1) if re.search(r'\b(?:return|continue|break)\b', t) else None
+    if idx + 1 >= n_lines:
+        return None
+    nxt = strip_comment(lines[idx + 1]).strip()
+    if nxt.startswith('{'):
+        depth = nxt.count('{') - nxt.count('}')
+        has_exit = bool(re.search(r'\b(?:return|continue|break)\b', nxt))
+        if depth <= 0:
+            return (idx + 2) if has_exit else None
+        for k in range(idx + 2, min(n_lines, idx + 10)):
+            ck = strip_comment(lines[k])
+            if re.search(r'\b(?:return|continue|break)\b', ck):
+                has_exit = True
+            depth += ck.count('{') - ck.count('}')
+            if depth <= 0:
+                return (k + 1) if has_exit else None
+        return None
+    if re.search(r'\b(?:return|continue|break)\b', nxt):
+        return idx + 2
+    return None
+
+
 def check_lines(rel, lines):
     findings = []
     n_lines = len(lines)
@@ -116,19 +214,35 @@ def check_lines(rel, lines):
         if not code.strip():
             continue
 
-        # --- Check 1a: readable(var + OFF, SIZE) ---
+        # --- Check 1 & Check 3: readable(...) bounds & negative early-exit guards ---
         if 'readable' in code:
+            cond_text, cond_tail = extract_if_condition(code)
+            neg_body_start = (
+                find_early_exit_body(lines, idx, cond_tail)
+                if (cond_text is not None and '&&' not in cond_text)
+                else None
+            )
+
+            # Check 3a: readable(ptr, 0) or negative size
+            if 'lint:ok-readable' not in raw_line:
+                for m in RX_READ_BAD_SZ.finditer(code):
+                    findings.append(
+                        f'{rel}:{lineno}: readable(...) called with non-positive size {m.group(1).strip()}'
+                    )
+
+            # --- Check 1a: readable(var + OFF, SIZE) ---
             for m in RX_READ_OFF.finditer(code):
                 var = m.group(1)
                 off = int(m.group(2), 0)
                 sz = int(m.group(3), 0)
                 if 'lint:ok-readable' in raw_line:
                     continue
+                is_neg = is_negated_readable(code, m.start())
 
                 # Check remainder of same statement up to ';' or next readable on var
                 rest = code[m.end():]
                 stmt_part = rest.split(';', 1)[0]
-                if not has_readable_for(stmt_part, var):
+                if not is_neg and not has_readable_for(stmt_part, var):
                     for t, fvar, foff in iter_accesses(stmt_part):
                         if fvar != var:
                             continue
@@ -138,9 +252,16 @@ def check_lines(rel, lines):
                                 f'{rel}:{lineno}: readable({var} + 0x{off:X}, {sz}) does not cover '
                                 f'<{t.strip()}>({var}, 0x{foff:X})'
                             )
+                    if off > 0:
+                        for vm in RX_VCALL_RECV.finditer(stmt_part):
+                            if vm.group(1) == var:
+                                findings.append(
+                                    f'{rel}:{lineno}: readable({var} + 0x{off:X}, {sz}) does not cover '
+                                    f'vcall<{var}> vtable pointer at +0x0'
+                                )
 
-                # If this line is a guard (if / else if / while), also check next 2 lines
-                if is_guard_line(code):
+                # If this line is a positive guard (if / else if / while), also check next 2 lines
+                if is_guard_line(code) and not is_neg:
                     for j in range(1, 3):
                         if idx + j >= n_lines:
                             break
@@ -170,10 +291,11 @@ def check_lines(rel, lines):
                 sz = int(m.group(2), 0)
                 if 'lint:ok-readable' in raw_line:
                     continue
+                is_neg = is_negated_readable(code, m.start())
 
                 rest = code[m.end():]
                 stmt_part = rest.split(';', 1)[0]
-                if not has_readable_for(stmt_part, var):
+                if not is_neg and not has_readable_for(stmt_part, var):
                     for t, fvar, foff in iter_accesses(stmt_part):
                         if fvar != var:
                             continue
@@ -183,8 +305,15 @@ def check_lines(rel, lines):
                                 f'{rel}:{lineno}: readable({var}, 0x{sz:X}) does not cover '
                                 f'<{t.strip()}>({var}, 0x{foff:X}) (needs 0x{foff + tsz:X})'
                             )
+                    if 0 < sz < 4:
+                        for vm in RX_VCALL_RECV.finditer(stmt_part):
+                            if vm.group(1) == var:
+                                findings.append(
+                                    f'{rel}:{lineno}: readable({var}, 0x{sz:X}) does not cover '
+                                    f'vcall<{var}> vtable pointer (needs 0x4)'
+                                )
 
-                if is_guard_line(code):
+                if is_guard_line(code) and not is_neg:
                     for j in range(1, 3):
                         if idx + j >= n_lines:
                             break
@@ -207,6 +336,67 @@ def check_lines(rel, lines):
                                     f'{rel}:{lineno}->{lineno + j}: readable({var}, 0x{sz:X}) '
                                     f'does not cover <{t.strip()}>({var}, 0x{foff:X}) (needs 0x{foff + tsz:X})'
                                 )
+                        if not is_neg and 0 < sz < 4:
+                            for vm in RX_VCALL_RECV.finditer(nxt):
+                                if vm.group(1) == var:
+                                    findings.append(
+                                        f'{rel}:{lineno}->{lineno + j}: readable({var}, 0x{sz:X}) does not cover '
+                                        f'vcall<{var}> vtable pointer (needs 0x4)'
+                                    )
+
+            # --- Check 3c: multiline early-exit negative guards (`if (!readable(...)) return/continue/break;`) ---
+            if neg_body_start is not None and 'lint:ok-readable' not in raw_line:
+                by_var = {}
+                for m in RX_NEG_READ_OFF.finditer(cond_text):
+                    by_var.setdefault(m.group(1), []).append((int(m.group(2), 0), int(m.group(3), 0)))
+                for m in RX_NEG_READ_BASE.finditer(cond_text):
+                    by_var.setdefault(m.group(1), []).append((0, int(m.group(2), 0)))
+                for var, ranges in by_var.items():
+                    depth = 0
+                    for j in range(neg_body_start, min(n_lines, neg_body_start + 25)):
+                        nxt_raw = lines[j]
+                        nxt = strip_comment(nxt_raw)
+                        if 'lint:ok-readable' in nxt_raw:
+                            continue
+                        if has_readable_for(nxt, var):
+                            break
+                        if re.search(rf'\b{re.escape(var)}\s*=(?!=)', nxt):
+                            break
+                        opens = nxt.count('{')
+                        closes = nxt.count('}')
+                        if depth == 0 and closes > opens:
+                            break
+                        for t, fvar, foff in iter_accesses(nxt):
+                            if fvar != var:
+                                continue
+                            tsz = type_size(t) or 1
+                            if not any(off <= foff and foff + tsz <= off + sz for off, sz in ranges):
+                                if len(ranges) == 1 and ranges[0][0] == 0:
+                                    gdesc = f'readable({var}, 0x{ranges[0][1]:X})'
+                                    need = f' (needs 0x{foff + tsz:X})'
+                                elif len(ranges) == 1:
+                                    gdesc = f'readable({var} + 0x{ranges[0][0]:X}, {ranges[0][1]})'
+                                    need = ''
+                                else:
+                                    gdesc = ', '.join(
+                                        f'0x{o:X}+0x{s:X}' for o, s in ranges
+                                    )
+                                    gdesc = f'readable({var} [{gdesc}])'
+                                    need = ''
+                                findings.append(
+                                    f'{rel}:{lineno}->{j + 1}: {gdesc} does not cover '
+                                    f'<{t.strip()}>({var}, 0x{foff:X}){need}'
+                                )
+                        if all(o == 0 and 0 < s < 4 for o, s in ranges):
+                            for vm in RX_VCALL_RECV.finditer(nxt):
+                                if vm.group(1) == var:
+                                    findings.append(
+                                        f'{rel}:{lineno}->{j + 1}: readable({var}, 0x{ranges[0][1]:X}) '
+                                        f'does not cover vcall<{var}> vtable pointer (needs 0x4)'
+                                    )
+                        depth += opens - closes
+                        if depth < 0:
+                            break
 
         # --- Check 2: Suspicious vcall cast / raw hex byte-offset slot ---
         if 'vcall' in code and 'lint:ok-vcall-0c' not in raw_line:
@@ -281,6 +471,74 @@ def self_test():
                 '    void* gd = vcall<void*>((uint8_t*)c + 0xC0, 0xC / 4, 0x17F243Bu);\n',
             ],
         ),
+        (
+            'readable_zero_size',
+            [
+                '    if (readable(obj, 0)) {\n',
+                '        return;\n',
+                '    }\n',
+            ],
+        ),
+        (
+            'readable_negative_size',
+            [
+                '    if (skg::readable((uint8_t*)obj + 0x10, -4)) {\n',
+                '        return;\n',
+                '    }\n',
+            ],
+        ),
+        (
+            'vcall_after_undersized_readable',
+            [
+                '    if (readable(obj, 2)) vcall<void>(obj, 1);\n',
+            ],
+        ),
+        (
+            'vcall_after_offset_readable',
+            [
+                '    if (readable((uint8_t*)obj + 0x10, 4)) vcall<void>(obj, 1);\n',
+            ],
+        ),
+        (
+            'neg_guard_multiline_return_base',
+            [
+                '    if (!readable(s, 0x98)) {\n',
+                '        log_err();\n',
+                '        return;\n',
+                '    }\n',
+                '    uint32_t a = F<uint32_t>(s, 0x70);\n',
+                '    uint32_t b = F<uint32_t>(s, 0x80);\n',
+                '    uint8_t c = F<uint8_t>(s, 0xAC);\n',
+            ],
+        ),
+        (
+            'neg_guard_continue_base',
+            [
+                '    for (void* s : list) {\n',
+                '        if (!readable(s, 0x98))\n',
+                '            continue;\n',
+                '        uint32_t star = F<uint32_t>(s, 0x70);\n',
+                '        uint8_t flag = F<uint8_t>(s, 0xAC);\n',
+                '    }\n',
+            ],
+        ),
+        (
+            'neg_guard_multiline_return_off',
+            [
+                '    if (!st || !readable((uint8_t*)st + 0xE0, 4)) {\n',
+                '        sent = false;\n',
+                '        return;\n',
+                '    }\n',
+                '    field<uint8_t>(st, 0xDE) = 1;\n',
+            ],
+        ),
+        (
+            'neg_guard_vcall_undersized',
+            [
+                '    if (!readable(obj, 2)) return;\n',
+                '    vcall<void>(obj, 1);\n',
+            ],
+        ),
     ]
 
     good_cases = [
@@ -324,6 +582,49 @@ def self_test():
                 '    void* gd = g_fix\n',
                 '                   ? vcall<void*>(spatial, kSpatialCastVtableSlot, kTribeToolTypeId)\n',
                 '                   : vcall<void*>(spatial, 0xC / 4, (uint32_t)0x17F243Bu);\n',
+            ],
+        ),
+        (
+            'neg_guard_multiline_covered',
+            [
+                '    if (!readable(s, 0xB0)) {\n',
+                '        return;\n',
+                '    }\n',
+                '    uint32_t star = F<uint32_t>(s, 0x70);\n',
+                '    uint8_t flag = F<uint8_t>(s, 0xAC);\n',
+            ],
+        ),
+        (
+            'neg_guard_multi_range_or',
+            [
+                '    if (!readable(p, 0x20) || !readable((uint8_t*)p + 0xA0, 4)) return;\n',
+                '    uint32_t a = F<uint32_t>(p, 0x10);\n',
+                '    uint32_t b = F<uint32_t>(p, 0xA0);\n',
+            ],
+        ),
+        (
+            'neg_guard_rechecked',
+            [
+                '    if (!readable(p, 0x20)) return;\n',
+                '    uint32_t a = F<uint32_t>(p, 0x10);\n',
+                '    if (readable(p, 0x80)) {\n',
+                '        uint32_t b = F<uint32_t>(p, 0x60);\n',
+                '    }\n',
+            ],
+        ),
+        (
+            'neg_guard_reassigned',
+            [
+                '    if (!readable(p, 0x10)) return;\n',
+                '    p = other;\n',
+                '    uint32_t b = F<uint32_t>(p, 0x60);\n',
+            ],
+        ),
+        (
+            'neg_guard_and_condition',
+            [
+                '    if (flag && !readable(p, 0x10)) return;\n',
+                '    uint32_t b = F<uint32_t>(p, 0x60);\n',
             ],
         ),
     ]

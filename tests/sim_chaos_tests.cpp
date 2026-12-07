@@ -1,0 +1,455 @@
+// Tier 2 Deterministic Multi-Peer Chaos & Protocol Simulator Tests (ASan + UBSan, runs in ~1-2 s).
+// Exercises real net::Session + wire codecs + SnapshotReceiver + HostJournal/GuestJournal + world_resume
+// across 2..4 peers under shared host-uplink bottlenecks, asymmetric loss, reordering, MTU=1200 hard clamp,
+// NAT ephemeral-port rebinds, and 15-fps vs 60-fps asymmetric ticks.
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "adventure_logic.h"
+#include "mirror_registry.h"
+#include "net/snapshot_rx.h"
+#include "sim_harness.h"
+#include "wire/adventure.h"
+#include "world_resume.h"
+
+static int g_checks = 0, g_fail = 0;
+#define CHECK(cond, ...)                                                                                 \
+    do {                                                                                                 \
+        g_checks++;                                                                                      \
+        if (!(cond)) {                                                                                   \
+            g_fail++;                                                                                    \
+            fprintf(stderr, "FAIL %s:%d: %s", __FILE__, __LINE__, #cond);                                \
+            fprintf(stderr, " " __VA_ARGS__);                                                            \
+            fprintf(stderr, "\n");                                                                       \
+        }                                                                                                \
+    } while (0)
+
+static void step_cluster(sim::VirtualRouter& router, std::vector<sim::PeerNode*>& nodes, uint32_t total_ms,
+                         uint32_t step_ms = 8, std::function<void(uint32_t)> on_step = nullptr)
+{
+    uint32_t end = router.now_ms + total_ms;
+    while (router.now_ms < end) {
+        router.advance(step_ms);
+        for (auto* n : nodes)
+            n->maybe_tick(router.now_ms);
+        if (on_step)
+            on_step(router.now_ms);
+    }
+}
+
+// 1. 4-player concurrent bulk transfer + 20 Hz PLAYER_STATE over shared 1.5 Mbit/s host uplink + burst loss + MTU=1200
+static void test_4p_shared_uplink_mtu()
+{
+    printf("sim: 4p shared 1.5 Mbit/s host uplink + burst loss + MTU=1200\n");
+    sim::VirtualRouter router(101);
+    router.host_up = {45, 20, 0.01, 0.01, 0.05, 35, 10000, 1500, 0.20, 1500, 128 * 1024, net::kMaxPacket};
+    router.guest_up = {45, 15, 0.01, 0.00, 0.03, 30, 0, 0, 0.0, 20000, 128 * 1024, net::kMaxPacket};
+
+    sim::PeerNode host(router, 16);
+    sim::PeerNode g1(router, 16), g2(router, 33), g3(router, 66); // 60 fps, 30 fps, 15 fps guests
+    std::vector<sim::PeerNode*> all = {&host, &g1, &g2, &g3};
+
+    std::string err;
+    CHECK(host.sess.host(47810, "Alice", err), "host failed: %s", err.c_str());
+    CHECK(g1.sess.join("127.0.0.1:47810", "Bob", err));
+    CHECK(g2.sess.join("127.0.0.1:47810", "Carol", err));
+    CHECK(g3.sess.join("127.0.0.1:47810", "Dave", err));
+
+    int world_chunks_rx[3] = {0, 0, 0};
+    int pstate_rx[3] = {0, 0, 0};
+    sim::PeerNode* guests[3] = {&g1, &g2, &g3};
+    for (int i = 0; i < 3; i++) {
+        guests[i]->sess.cb.custom = [&, i](uint8_t type, uint8_t, net::Reader& r) {
+            if (type == net::MSG_WORLD_CHUNK)
+                world_chunks_rx[i]++;
+            (void)r;
+        };
+        guests[i]->sess.cb.player_state = [&, i](const net::PlayerState&) {
+            pstate_rx[i]++;
+        };
+    }
+
+    // Wait for all 3 guests to connect
+    step_cluster(router, all, 3000, 16);
+    CHECK(host.sess.players().size() == 4, "expected 4 players, got %zu", host.sess.players().size());
+
+    // Push 240 x 1024-byte reliable chunks (~240 KB per guest = 720 KB total through shared 1.5 Mbit/s uplink)
+    // while simultaneously streaming 20 Hz unreliable PLAYER_STATE!
+    net::Writer chunk_w;
+    chunk_w.data.assign(1024, 0x5A);
+    int sent_chunks = 0;
+    uint32_t next_pstate = router.now_ms;
+    step_cluster(router, all, 20000, 16, [&](uint32_t now) {
+        if (sent_chunks < 240) {
+            for (int k = 0; k < 2 && sent_chunks < 240; k++, sent_chunks++) {
+                for (const auto& p : host.sess.players())
+                    if (p.id != 0)
+                        host.sess.send_reliable_to(p.id, net::MSG_WORLD_CHUNK, chunk_w);
+            }
+        }
+        if (now >= next_pstate) {
+            next_pstate = now + 50; // 20 Hz
+            net::PlayerState ps{};
+            ps.id = 0;
+            ps.mode = 0x01654C02u;
+            ps.pos = {10.f, 20.f, 30.f};
+            host.sess.send_state(ps);
+        }
+    });
+
+    for (int i = 0; i < 3; i++) {
+        CHECK(world_chunks_rx[i] == 240, "guest %d got %d/240 chunks", i + 1, world_chunks_rx[i]);
+        CHECK(pstate_rx[i] >= 150, "guest %d got too few player states (%d)", i + 1, pstate_rx[i]);
+    }
+    CHECK(router.stats.dropped_mtu == 0, "MTU violations: %llu (max=%u)",
+          (unsigned long long)router.stats.dropped_mtu, router.stats.max_datagram);
+    CHECK(router.stats.max_datagram <= net::kMaxPacket, "max datagram %u > %zu", router.stats.max_datagram,
+          net::kMaxPacket);
+    CHECK(host.sess.players().size() == 4, "guest dropped during 4p bulk share");
+}
+
+// 2. Tribe/Civ SnapshotReceiver under 20% UDP chunk reordering + duplication: sweeps MUST complete!
+static void test_snapshot_rx_reordering_4p()
+{
+    printf("sim: 4p Tribe/Civ SnapshotReceiver under 20%% chunk reordering + duplication\n");
+    sim::VirtualRouter router(202);
+    router.host_up = {30, 20, 0.01, 0.03, 0.25, 50, 0, 0, 0.0, 0, 0, net::kMaxPacket};
+    router.guest_up = {30, 10, 0.01, 0.0, 0.05, 25, 0, 0, 0.0, 0, 0, net::kMaxPacket};
+
+    sim::PeerNode host(router, 16);
+    sim::PeerNode g1(router, 16), g2(router, 33);
+    std::vector<sim::PeerNode*> all = {&host, &g1, &g2};
+    std::string err;
+    CHECK(host.sess.host(47810, "Alice", err));
+    CHECK(g1.sess.join("127.0.0.1:47810", "Bob", err));
+    CHECK(g2.sess.join("127.0.0.1:47810", "Carol", err));
+    step_cluster(router, all, 2000, 16);
+
+    net::SnapshotReceiver<uint16_t> rx[2]; // default policy: complete_on_last = false (Tribe/Civ fix!)
+    std::map<uint16_t, int> live[2];
+    int sweeps[2] = {0, 0};
+    sim::PeerNode* gs[2] = {&g1, &g2};
+    for (int i = 0; i < 2; i++) {
+        gs[i]->sess.cb.custom = [&, i](uint8_t type, uint8_t, net::Reader& r) {
+            if (type != net::MSG_TRIBE_STATE)
+                return;
+            uint16_t cyc = r.u16();
+            uint8_t ch = r.u8();
+            uint8_t chs = r.u8();
+            uint8_t n = r.u8();
+            if (!r.ok() || !rx[i].begin(cyc, ch, chs))
+                return;
+            for (int k = 0; k < n && r.ok(); k++) {
+                uint16_t id = r.u16();
+                if (r.ok()) {
+                    rx[i].saw(id);
+                    live[i][id] = 1;
+                }
+            }
+            if (rx[i].end(r.ok())) {
+                sweeps[i]++;
+                for (auto it = live[i].begin(); it != live[i].end();) {
+                    if (!rx[i].seen(it->first))
+                        it = live[i].erase(it);
+                    else
+                        ++it;
+                }
+            }
+        };
+    }
+
+    // Send 40 cycles of 4 chunks each (16 entities in cycles 1..20, then 8 entities in cycles 21..40)
+    uint16_t cycle = 0;
+    uint32_t next_snap = router.now_ms;
+    step_cluster(router, all, 10000, 16, [&](uint32_t now) {
+        if (cycle < 40 && now >= next_snap) {
+            next_snap = now + 200;
+            cycle++;
+            int count = cycle <= 20 ? 16 : 8;
+            for (uint8_t c = 0; c < 4; c++) {
+                net::Writer w;
+                w.u16(cycle);
+                w.u8(c);
+                w.u8(4);
+                int per = count / 4;
+                w.u8((uint8_t)per);
+                for (int k = 0; k < per; k++)
+                    w.u16((uint16_t)(c * per + k + 1));
+                for (const auto& p : host.sess.players())
+                    if (p.id != 0)
+                        host.sess.send_unreliable_to(p.id, net::MSG_TRIBE_STATE, w);
+            }
+        }
+    });
+
+    CHECK(router.stats.reordered > 10, "expected reordering to trigger, got %llu",
+          (unsigned long long)router.stats.reordered);
+    for (int i = 0; i < 2; i++) {
+        CHECK(sweeps[i] >= 30, "guest %d completed only %d/40 reordered cycles", i + 1, sweeps[i]);
+        CHECK(live[i].size() == 8, "guest %d leaked ghost entities after sweep: live=%zu", i + 1, live[i].size());
+    }
+}
+
+// 3. Galactic Adventures 60-actor K_ACTORS MTU check + HostJournal/GuestJournal late-join replay
+static void test_ga_60_actors_and_late_join()
+{
+    printf("sim: GA 60-actor K_ACTORS batching (MTU=1200) + journal late-join\n");
+    sim::VirtualRouter router(303);
+    router.host_up = {35, 15, 0.02, 0.0, 0.05, 30, 0, 0, 0.0, 0, 0, net::kMaxPacket};
+    router.guest_up = {35, 15, 0.02, 0.0, 0.05, 30, 0, 0, 0.0, 0, 0, net::kMaxPacket};
+
+    sim::PeerNode host(router, 16);
+    sim::PeerNode guest(router, 16);
+    std::vector<sim::PeerNode*> all = {&host, &guest};
+    std::string err;
+    CHECK(host.sess.host(47810, "Alice", err));
+    CHECK(guest.sess.join("127.0.0.1:47810", "Bob", err));
+    step_cluster(router, all, 1500, 16);
+
+    wire::Key3 mission{{0x69D33EE1u, 0x366A930Du, 0xF7B14965u}};
+    adventure::HostJournal hj;
+    hj.start_run(mission, 0xCAFE0001u, 0);
+    const adventure::JournalEntry* e2 = nullptr;
+    wire::adventure::GoalData gd;
+    gd.act = 0; gd.slot = 0; gd.kind = 1; gd.required = 1; gd.count = 1;
+    CHECK(hj.commit_goal(gd) != nullptr);
+    CHECK(hj.commit_act(1, &e2) == adventure::HostJournal::ActResult::Committed);
+
+    adventure::GuestJournal gj;
+    int actor_batches_rx = 0, actors_rx = 0;
+    guest.sess.cb.custom = [&](uint8_t type, uint8_t, net::Reader& r) {
+        if (type != net::MSG_ADVENTURE)
+            return;
+        uint8_t kind = r.u8();
+        if (kind == wire::adventure::K_ACTORS) {
+            wire::adventure::ActorBatch b;
+            if (b.read(r)) {
+                actor_batches_rx++;
+                actors_rx += (int)b.actors.size();
+            }
+        } else if (kind == wire::adventure::K_WELCOME) {
+            wire::adventure::Welcome w;
+            if (w.read(r))
+                gj.on_welcome(w.hdr.mission, w.hdr.run_id, w.act, w.state, w.seq);
+        } else if (kind == wire::adventure::K_COMMIT) {
+            wire::adventure::Commit c;
+            if (c.read(r)) {
+                adventure::JournalEntry je;
+                je.seq = c.seq; je.kind = adventure::EntryKind::Goal; je.goal = c.goal;
+                gj.enqueue(je);
+            }
+        } else if (kind == wire::adventure::K_ACT) {
+            wire::adventure::ActChange ac;
+            if (ac.read(r)) {
+                adventure::JournalEntry je;
+                je.seq = ac.seq; je.kind = adventure::EntryKind::Act; je.act = ac.act;
+                gj.enqueue(je);
+            }
+        }
+    };
+
+    // Host sends K_WELCOME + journal replay + 10 frames of 60 actors batched by kMaxActorsPerBatch (16)
+    {
+        net::Writer w;
+        w.u8(wire::adventure::K_WELCOME);
+        wire::adventure::Welcome wm{{mission, hj.run_id}, 0, hj.current_act, 3, hj.next_seq};
+        wm.write(w);
+        host.sess.send_reliable_to(1, net::MSG_ADVENTURE, w);
+        for (const auto& je : hj.entries_after(0)) {
+            net::Writer ew;
+            if (je.kind == adventure::EntryKind::Goal) {
+                ew.u8(wire::adventure::K_COMMIT);
+                wire::adventure::Commit{{mission, hj.run_id}, je.seq, je.goal}.write(ew);
+            } else if (je.kind == adventure::EntryKind::Act) {
+                ew.u8(wire::adventure::K_ACT);
+                wire::adventure::ActChange{{mission, hj.run_id}, je.seq, je.act}.write(ew);
+            }
+            host.sess.send_reliable_to(1, net::MSG_ADVENTURE, ew);
+        }
+    }
+
+    int ticks_sent = 0;
+    uint32_t next_tx = router.now_ms;
+    step_cluster(router, all, 2500, 16, [&](uint32_t now) {
+        if (ticks_sent < 10 && now >= next_tx) {
+            next_tx = now + 100;
+            ticks_sent++;
+            for (int base = 0; base < 60; base += wire::adventure::kMaxActorsPerBatch) {
+                wire::adventure::ActorBatch b;
+                b.hdr = {mission, hj.run_id};
+                b.time_ms = now;
+                int end = std::min(60, base + (int)wire::adventure::kMaxActorsPerBatch);
+                for (int k = base; k < end; k++) {
+                    wire::adventure::ActorSample s;
+                    s.host_key = (uint32_t)(100 + k);
+                    s.marker_hash = (uint32_t)(0x1000 + k);
+                    s.class_id = k;
+                    s.hp = 100.f; s.max_hp = 100.f;
+                    b.actors.push_back(s);
+                }
+                net::Writer w;
+                w.u8(wire::adventure::K_ACTORS);
+                b.write(w);
+                host.sess.send_unreliable_to(1, net::MSG_ADVENTURE, w);
+            }
+        }
+    });
+
+    CHECK(router.stats.dropped_mtu == 0, "GA K_ACTORS hit MTU drop: %llu", (unsigned long long)router.stats.dropped_mtu);
+    CHECK(actor_batches_rx >= 30, "expected >=30 GA actor batches, got %d (actors=%d)", actor_batches_rx, actors_rx);
+    auto a1 = gj.next_action(0, 3);
+    CHECK(a1.kind == adventure::GuestJournal::ActionKind::ApplyGoal, "expected ApplyGoal first");
+    auto a2 = gj.next_action(0, 3);
+    CHECK(a2.kind == adventure::GuestJournal::ActionKind::JumpToAct && a2.target_act == 1, "expected JumpToAct(1)");
+}
+
+// 4. NAT ephemeral-port rebind mid-session + rejoin_token recovery + churn
+static void test_nat_rebind_and_churn()
+{
+    printf("sim: NAT ephemeral-port rebind & rejoin_token recovery\n");
+    sim::VirtualRouter router(404);
+    router.host_up = {20, 5, 0.0, 0.0, 0.0, 0, 0, 0, 0.0, 0, 0, net::kMaxPacket};
+    router.guest_up = router.host_up;
+
+    sim::PeerNode host(router, 16);
+    sim::PeerNode guest(router, 16);
+    host.sess.timeout_ms = 3000;
+    guest.sess.timeout_ms = 3000;
+    guest.sess.rejoin_token = 0xDEADBEEFCAFE1234ull;
+    std::vector<sim::PeerNode*> all = {&host, &guest};
+
+    std::string err;
+    CHECK(host.sess.host(47810, "Alice", err));
+    CHECK(guest.sess.join("127.0.0.1:47810", "Bob", err));
+    step_cluster(router, all, 1000, 16);
+    CHECK(host.sess.players().size() == 2);
+
+    // Rebind guest's NAT source port mid-session!
+    uint16_t old_port = guest.transport->local_port();
+    uint16_t new_port = guest.transport->nat_rebind();
+    CHECK(new_port != 0 && new_port != old_port);
+
+    // Host ignores non-HELLO packets from unknown endpoint until timeout fires cleanly
+    step_cluster(router, all, 4500, 16);
+    CHECK(host.sess.players().size() == 1, "host should evict stale NAT peer cleanly, got %zu",
+          host.sess.players().size());
+    CHECK(guest.sess.role() == net::Role::None, "guest should disconnect after NAT blackout");
+
+    // Rejoin with the same rejoin_token succeeds cleanly with 0 zombie peers
+    CHECK(guest.sess.join("127.0.0.1:47810", "Bob", err));
+    step_cluster(router, all, 1000, 16);
+    CHECK(host.sess.players().size() == 2, "rejoin after NAT rebind failed, players=%zu", host.sess.players().size());
+}
+
+// 5. Cell warm reconnect exhaustive matrix: HostLedger wrap (> kMaxReceipts=32) + all reject reasons
+static void test_cell_warm_resume_matrix()
+{
+    printf("sim: Cell warm_resume HostLedger wrap (>32) & reject reasons\n");
+    world_resume::HostLedger ledger;
+    auto mk = [](uint64_t r) {
+        world_resume::HostEntry e;
+        e.receipt = r;
+        e.slot_key = "Game0/PlanetA";
+        e.world_id = 0x1111u;
+        e.stage_epoch = 1;
+        e.slot_mtime = 5000;
+        e.save_gen = 5;
+        e.food_total = 100; // tier 2
+        e.transfer_world_id = 0x2222u;
+        return e;
+    };
+    ledger.record(mk(100));
+    for (int i = 1; i <= 40; i++)
+        ledger.record(mk(100u + (uint64_t)i));
+
+    world_resume::HostQuery q;
+    q.enabled = true;
+    q.mode = world_resume::kCellMode;
+    q.slot_key = "Game0/PlanetA";
+    q.world_id = 0x1111u;
+    q.stage_epoch = 1;
+    q.slot_mtime = 5000;
+    q.save_gen = 5;
+    q.check_food_tier = true;
+    q.cur_food_total = 150; // tier 2
+
+    // Oldest receipt 100 must now be rejected (evicted from 32-entry ring)
+    auto check_old = ledger.validate(100, q);
+    CHECK(!check_old.ok && check_old.reason == world_resume::RejectReason::UnknownReceipt);
+    // Latest receipt 140 must succeed
+    auto check_ok = ledger.validate(140, q);
+    CHECK(check_ok.ok);
+    // Tier divergence (>=2 tiers) must reject (BUG-0869)
+    auto q_tier = q;
+    q_tier.cur_food_total = 450; // tier 5 vs tier 2
+    auto check_tier = ledger.validate(140, q_tier);
+    CHECK(!check_tier.ok && check_tier.reason == world_resume::RejectReason::TierDiverged);
+    // Save occurred (save_gen bumped) must reject
+    auto q_saved = q;
+    q_saved.save_gen = 6;
+    auto check_saved = ledger.validate(140, q_saved);
+    CHECK(!check_saved.ok && check_saved.reason == world_resume::RejectReason::SaveOccurred);
+    // Save in flight must reject
+    auto q_inflight = q;
+    q_inflight.save_in_flight = true;
+    auto check_inflight = ledger.validate(140, q_inflight);
+    CHECK(!check_inflight.ok && check_inflight.reason == world_resume::RejectReason::SaveInFlight);
+}
+
+// 6. 20-seed randomized 4p chaos sweep (asymmetric FPS 15/30/60, bursts, reordering, MTU=1200)
+static void test_20seed_4p_chaos_sweep()
+{
+    printf("sim: 20-seed 4p randomized chaos sweep (15/30/60 fps, bursts, reorder, MTU=1200)\n");
+    for (uint64_t seed = 1; seed <= 20; seed++) {
+        sim::VirtualRouter router(1000 + seed);
+        router.host_up = {25 + (uint32_t)(seed % 40), 15, 0.02, 0.01, 0.10, 30, 4000, 600, 0.25, 2500, 128 * 1024, net::kMaxPacket};
+        router.guest_up = {25 + (uint32_t)(seed % 30), 10, 0.02, 0.01, 0.05, 20, 0, 0, 0.0, 10000, 128 * 1024, net::kMaxPacket};
+
+        sim::PeerNode host(router, 16);
+        sim::PeerNode g1(router, 16), g2(router, 33), g3(router, 66);
+        std::vector<sim::PeerNode*> all = {&host, &g1, &g2, &g3};
+        std::string err;
+        CHECK(host.sess.host(47810, "Host", err));
+        CHECK(g1.sess.join("127.0.0.1:47810", "G1", err));
+        CHECK(g2.sess.join("127.0.0.1:47810", "G2", err));
+        CHECK(g3.sess.join("127.0.0.1:47810", "G3", err));
+
+        int rel_rx[3] = {0, 0, 0};
+        sim::PeerNode* gs[3] = {&g1, &g2, &g3};
+        for (int i = 0; i < 3; i++) {
+            gs[i]->sess.cb.chat = [&, i](uint8_t, const std::string&) {
+                rel_rx[i]++;
+            };
+        }
+        step_cluster(router, all, 1500, 16);
+        CHECK(host.sess.players().size() == 4, "seed %llu: join failed (%zu)", (unsigned long long)seed,
+              host.sess.players().size());
+
+        for (int k = 0; k < 25; k++) {
+            host.sess.send_chat("chaos-msg-" + std::to_string(k));
+            step_cluster(router, all, 80, 16);
+        }
+        step_cluster(router, all, 2500, 16);
+        for (int i = 0; i < 3; i++)
+            CHECK(rel_rx[i] == 25, "seed %llu guest %d got %d/25 reliable msgs", (unsigned long long)seed, i + 1,
+                  rel_rx[i]);
+        CHECK(router.stats.dropped_mtu == 0, "seed %llu MTU drop!", (unsigned long long)seed);
+    }
+}
+
+int main()
+{
+    test_4p_shared_uplink_mtu();
+    test_snapshot_rx_reordering_4p();
+    test_ga_60_actors_and_late_join();
+    test_nat_rebind_and_churn();
+    test_cell_warm_resume_matrix();
+    test_20seed_4p_chaos_sweep();
+    printf("sim_chaos_tests: %d checks, %d failed\n", g_checks, g_fail);
+    return g_fail ? 1 : 0;
+}

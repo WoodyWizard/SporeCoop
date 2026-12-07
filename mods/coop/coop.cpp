@@ -1343,6 +1343,7 @@ void on_frame(void*, int, void*)
     frame_stage_ticks(now);
     frame_send_state(now);
     frame_drive(now);
+    support::record_mod_frame_ms((H->time_seconds() - now) * 1000.0);
 }
 
 // Arial 18 bold, approx.: letter cells, not bytes (BUG-0159: a Cyrillic name was centred as twice

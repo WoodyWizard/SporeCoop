@@ -42,6 +42,30 @@ static double g_sec_start = -1, g_min_start = -1;
 static int g_sec_frames = 0, g_min_frames = 0;
 static double g_min_fps_min = 1e9, g_frame_max = 0;
 static int g_hitches_min = 0, g_hitch_lines_min = 0;
+// Per-minute frame-time & mod_tick percentile histogram (perf_ft:)
+static constexpr size_t kFtCap = 6000;
+static std::vector<float> g_ft_ms;
+static std::vector<float> g_mod_ms;
+static int g_ft_over50 = 0, g_ft_over200 = 0;
+
+static float percentile_ms(std::vector<float>& v, double q)
+{
+    if (v.empty())
+        return 0.f;
+    std::sort(v.begin(), v.end());
+    size_t idx = (size_t)(q * (double)(v.size() - 1));
+    if (idx >= v.size())
+        idx = v.size() - 1;
+    return v[idx];
+}
+
+void record_mod_frame_ms(double ms)
+{
+    if (ms < 0.0 || ms > 60000.0)
+        return;
+    if (g_mod_ms.size() < kFtCap)
+        g_mod_ms.push_back((float)ms);
+}
 
 // BUG-1529 (the tearing report, out/research/dc-report-tearing-20261116.md): Spore stops drawing and pauses itself while
 // its window is minimized or not in the foreground (an Alt+Tab, an overlay, Explorer over a full-screen game); every such
@@ -111,6 +135,13 @@ static void perf_frame(double now)
                      (int)(dt * 1000), g_P.activity ? g_P.activity().c_str() : "?");
         } else {
             g_frame_max = std::max(g_frame_max, dt);
+            float dt_ms = (float)(dt * 1000.0);
+            if (g_ft_ms.size() < kFtCap)
+                g_ft_ms.push_back(dt_ms);
+            if (dt_ms > 50.f)
+                g_ft_over50++;
+            if (dt_ms > 200.f)
+                g_ft_over200++;
             if (dt > kHitch) {
                 g_hitches_min++;
                 if (g_detail >= 1 && g_hitch_lines_min++ < 8) // the rest only counted in the minute's line
@@ -186,6 +217,49 @@ static void* g_reserve;            // the kept block (MEM_RESERVE, never committ
 static bool g_reserve_given = false; // given back this run (once: it is not taken again)
 static double g_reserve_told = -1e9;
 static uint32_t g_reserve_released = 0; // tests
+// SPORE_VA_2GB=1 (Wine 2 GB Windows VA ceiling emulator): Wine gives 32-bit processes ~4095 MB VA while unpatched
+// Windows gives 2047 MB. When SPORE_VA_2GB=1 and total VA > 2500 MB, reserve ~2048 MB top-down at startup so
+// memory leaks and fragmentation reproduce under Wine Lab just as they do on players' Windows PCs.
+static std::vector<void*> g_va_2gb_blocks;
+static int g_va_2gb_mb = 0;
+
+static void va_2gb_apply()
+{
+    char env[16] = {};
+    const char* cmd = GetCommandLineA();
+    bool want = (GetEnvironmentVariableA("SPORE_VA_2GB", env, sizeof env) && env[0] == '1') ||
+                (cmd && strstr(cmd, "-sporecoop-va2gb") != nullptr);
+    if (!want)
+        return;
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    uintptr_t total_mb = ((uintptr_t)si.lpMaximumApplicationAddress - (uintptr_t)si.lpMinimumApplicationAddress) >> 20;
+    if (total_mb <= 2500)
+        return; // already a 2 GB address space
+    int target_mb = (int)total_mb - 2047;
+    if (target_mb <= 0)
+        return;
+    int got_mb = 0;
+    const int chunk = 64;
+    while (got_mb + chunk <= target_mb && g_va_2gb_blocks.size() < 64) {
+        void* p = VirtualAlloc(nullptr, (SIZE_T)chunk << 20, MEM_RESERVE | MEM_TOP_DOWN, PAGE_NOACCESS);
+        if (!p)
+            break;
+        g_va_2gb_blocks.push_back(p);
+        got_mb += chunk;
+    }
+    g_va_2gb_mb = got_mb;
+    SLOG("mem: SPORE_VA_2GB=1 reserved %d MB top-down (host VA %u MB -> ~%u MB effective 32-bit ceiling)",
+         g_va_2gb_mb, (unsigned)total_mb, (unsigned)(total_mb > (uintptr_t)g_va_2gb_mb ? total_mb - g_va_2gb_mb : 0));
+}
+
+static void va_2gb_release()
+{
+    for (void* p : g_va_2gb_blocks)
+        VirtualFree(p, 0, MEM_RELEASE);
+    g_va_2gb_blocks.clear();
+    g_va_2gb_mb = 0;
+}
 
 static void reserve_take()
 {
@@ -557,6 +631,24 @@ void stats_tick(double now)
                      "free, largest free block %d MB | %s",
                      avg, fps, (int)(g_frame_max * 1000), g_hitches_min, fr, (int)g_mem_total_mb, bl,
                      g_P.activity ? g_P.activity().c_str() : "?");
+            if (g_detail >= 1 && !g_ft_ms.empty()) {
+                float p50 = percentile_ms(g_ft_ms, 0.50);
+                float p95 = percentile_ms(g_ft_ms, 0.95);
+                float p99 = percentile_ms(g_ft_ms, 0.99);
+                float fmax = g_ft_ms.back();
+                double msum = 0.0;
+                for (float v : g_mod_ms)
+                    msum += v;
+                double mavg = g_mod_ms.empty() ? 0.0 : msum / (double)g_mod_ms.size();
+                float mp99 = percentile_ms(g_mod_ms, 0.99);
+                float mmax = g_mod_ms.empty() ? 0.f : g_mod_ms.back();
+                SLOG("perf_ft: p50 %.1f p95 %.1f p99 %.1f max %.1f ms (>50ms %d >200ms %d) | mod_tick avg %.2f p99 %.2f "
+                     "max %.2f ms (n=%d)",
+                     p50, p95, p99, fmax, g_ft_over50, g_ft_over200, mavg, mp99, mmax, (int)g_ft_ms.size());
+            }
+            g_ft_ms.clear();
+            g_mod_ms.clear();
+            g_ft_over50 = g_ft_over200 = 0;
             if (g_detail >= 1 && g_pauses_min) // BUG-1529 (a line of its own: tools/loggates.py parses the one above)
                 SLOG("perf: pauses %d this minute (window minimized / unfocused: the game's own pause, not in min fps "
                      "and the longest frame)", g_pauses_min);
@@ -626,6 +718,7 @@ void init(const SkHost* host, SkMod* mod, const Probe& probe)
                 g_H->diag_headline(g_M, (std::string("(an earlier run) ") + b).c_str());
         }
     reset_counters();
+    va_2gb_apply();
     reserve_take();
     g_poll_stop = false;
     g_poll_thread = CreateThread(nullptr, 0, focus_poll, nullptr, 0, nullptr); // BUG-1529
@@ -759,6 +852,7 @@ void on_unload()
         VirtualFree(g_reserve, 0, MEM_RELEASE);
         g_reserve = nullptr;
     }
+    va_2gb_release();
     if (g_mem_thread) {
         WaitForSingleObject(g_mem_thread, 3000);
         CloseHandle(g_mem_thread);

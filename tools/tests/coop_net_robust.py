@@ -8,6 +8,7 @@ session."""
 import importlib.util
 import os
 import random
+import re
 import socket
 import struct
 import threading
@@ -20,9 +21,29 @@ spec = importlib.util.spec_from_file_location('fakepeer', os.path.join(lane.ROOT
 fp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fp)
 
-MSG_SPACE, MSG_CREATION = 48, 45
-# message types a guest sends to the host (protocol.h)
-GUEST_TYPES = [7, 11, 21, 24, 26, 27, 28, 30, 32, 34, 35, 36, 38, 41, 44, 45, 46, 48, 49, 51]
+
+def load_manifest():
+    """Parse mods/coop/net/messages.def MSG(...) rows -> list of (id, name, dir) where dir is host/guest/both."""
+    path = os.path.join(lane.ROOT, 'mods', 'coop', 'net', 'messages.def')
+    dir_map = {'Host': 'host', 'Guest': 'guest', 'Any': 'both'}
+    rx = re.compile(r'^\s*MSG\(\s*(\d+)\s*,\s*([A-Z0-9_]+)\s*,\s*[A-Z]+\s*,\s*(Host|Guest|Any)\s*,')
+    rows = []
+    with open(path, encoding='utf-8') as fh:
+        for line in fh:
+            m = rx.match(line)
+            if m:
+                rows.append((int(m.group(1)), m.group(2), dir_map[m.group(3)]))
+    return rows
+
+
+MANIFEST = load_manifest()
+# Exclude handshake/control/pose/bye types (HELLO, WELCOME, REJECT, PLAYER_JOIN, PLAYER_STATE, PING, PONG, BYE)
+CONTROL_TYPES = {1, 2, 3, 4, 6, 8, 9, 10}
+GUEST_TYPES = [mid for mid, _, d in MANIFEST if mid >= 5 and mid not in CONTROL_TYPES and d in ('guest', 'both')]
+HOST_ONLY_TYPES = [mid for mid, _, d in MANIFEST if mid >= 5 and mid not in CONTROL_TYPES and d == 'host']
+MSG_BY_NAME = {name: mid for mid, name, _ in MANIFEST}
+MSG_SPACE = MSG_BY_NAME.get('SPACE', 48)
+MSG_CREATION = MSG_BY_NAME.get('CREATION', 45)
 
 
 class Peer:
@@ -117,12 +138,39 @@ def main():
     ck(102 not in marks and 103 not in marks, 'the host does not pass on messages that claim another sender')
     ck(not any(p[:1] in (b'\x14', b'\x39') for p in relayed), 'the host does not pass on host-only kinds from a guest')
 
+    # host-only message types (from messages.def): a guest sending them must be dropped by dir_gate
+    rng = random.Random(201)
+    ck(len(GUEST_TYPES) >= 40 and len(HOST_ONLY_TYPES) >= 20,
+       f'manifest loaded ({len(GUEST_TYPES)} guest/both types, {len(HOST_ONLY_TYPES)} host-only types)')
+    m_pre = re.search(r'dir_drops=(\d+)', host.call('coop.status').get('out', ''))
+    drops_before = int(m_pre.group(1)) if m_pre else 0
+    host_sent = 0
+    for typ in HOST_ONLY_TYPES:
+        for body in (bytes(rng.randrange(256) for _ in range(rng.choice([0, 1, 4, 12]))),
+                     struct.pack('<BIIHH', a.id, 0x12345678, 0x9ABCDEF0, 1, 0) + bytes(12)):
+            t1 = time.time()
+            while a.pending() > 3 and time.time() - t1 < 10:
+                time.sleep(0.02)
+            if time.time() - a.c.last_recv > 8:
+                break
+            a.send(typ, body)
+            host_sent += 1
+    t0 = time.time()
+    while time.time() - t0 < 15 and a.pending():
+        time.sleep(0.2)
+    hs_mid = host.call('coop.status')
+    m_post = re.search(r'dir_drops=(\d+)', hs_mid.get('out', ''))
+    drops_after = int(m_post.group(1)) if m_post else 0
+    drops_delta = drops_after - drops_before
+    print(f'  A sent {host_sent} host-only messages ({len(HOST_ONLY_TYPES)} types), host dir_drops +{drops_delta}')
+    ck(hs_mid['ok'] and drops_delta >= host_sent and host_sent > 0,
+       f'host direction gate dropped all {host_sent} host-only messages from guest A (dir_drops +{drops_delta})')
+
     # creations: a piece that does not fit the buffer it belongs to, then random and cut messages
     a.send(MSG_CREATION, struct.pack('<BBIIIH', a.id, 0, 0x5EED, 1000, 0, 900) + bytes(900))
     a.send(MSG_CREATION, struct.pack('<BBIIIH', a.id, 0, 0x5EED, 4000, 1800, 900) + bytes(900))
-    rng = random.Random(201)
     sent = 0
-    for rnd in range(12):
+    for rnd in range(10):
         for typ in GUEST_TYPES:
             n = rng.choice([0, 1, 2, 3, 5, 8, 13, 20, 40, 120])
             body = bytes(rng.randrange(256) for _ in range(n))
@@ -141,7 +189,7 @@ def main():
     t0 = time.time()
     while time.time() - t0 < 20 and a.pending():
         time.sleep(0.2)
-    print(f'  A sent {sent} random messages, {a.pending()} not acknowledged')
+    print(f'  A sent {sent} random messages across {len(GUEST_TYPES)} guest/both types, {a.pending()} not acknowledged')
     keep_frames(host, 6)
     a.bye()
     b.bye()

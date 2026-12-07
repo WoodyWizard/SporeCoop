@@ -145,6 +145,7 @@ cmd_run() {
     done
     local args=("${extra[@]}")
     [[ "$inst" != "1" ]] && args+=("-sporekit-instance:$inst")
+    [[ "${SPORE_VA_2GB:-0}" == "1" ]] && args+=("-sporecoop-va2gb")
     if [[ -n "$profile" ]]; then
         prepare_profile "$profile"
         args+=("-sporekit-profile:$profile")

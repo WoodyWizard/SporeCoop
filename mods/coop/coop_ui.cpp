@@ -3649,6 +3649,9 @@ void open_for_vote()
 {
     if (!g_want_open)
         g_vote_auto_open = true; // BUG-1572: mask IP whenever F9 pops up automatically for a vote
+    g_settings_page = false;
+    g_space_page = false;
+    g_rivals_page = false;
     if (g_want_open) {
         g_dirty = true;
         return;
@@ -3668,6 +3671,15 @@ void set_hide_ip(bool on)
     save_str("ui", "hide_ip", on ? "1" : "0");
     if (D.addr_edit)
         sui::set_edit_password(D.addr_edit, g_hide_ip_fix && g_hide_ip);
+    if (D.address && A.host_address) {
+        std::string addr = A.host_address();
+        if (g_hide_ip_fix && !addr.empty() && (g_hide_ip || g_vote_auto_open))
+            addr = i18n::mask_ip_address(addr);
+        text(D.address, addr.empty() ? ""
+                                     : std::string(A.role() == 1 ? T("Friends connect to: ", "Адрес для друзей: ")
+                                                                 : T("Host: ", "Хост: ")) +
+                                           addr);
+    }
     g_dirty = true;
 }
 

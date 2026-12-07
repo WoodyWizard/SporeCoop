@@ -174,7 +174,8 @@ UNIT_CPP_SIMPLE := validate_tests cell_tests cell_rivals_tests npc_tests space_t
 	adv_editor_tests creature_rivals_tests civ_rivals_tests space_rivals_tests history_rivals_tests \
 	editor_depth_tests library_tests tribe_tests tribe_rivals_tests wire_tests text_tests
 UNIT_CPP_BINS := $(addprefix $(B)/host/,$(UNIT_CPP_SIMPLE)) \
-	$(B)/host/path_mask_tests $(B)/host/jpeg_tests $(B)/host/fixes_tests $(B)/host/readable_cache_tests
+	$(B)/host/path_mask_tests $(B)/host/jpeg_tests $(B)/host/fixes_tests $(B)/host/readable_cache_tests \
+	$(B)/host/sim_chaos_tests
 UNIT_CPP_DEPS := $(addsuffix .d,$(UNIT_CPP_BINS))
 
 $(addprefix $(B)/host/,$(UNIT_CPP_SIMPLE)): $(B)/host/%: tests/%.cpp | $(B)/host
@@ -192,6 +193,9 @@ $(B)/host/fixes_tests: tests/fixes_tests.cpp mods/coop/fixes.cpp | $(B)/host
 $(B)/host/readable_cache_tests: tests/readable_cache_tests.cpp | $(B)/host
 	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Isdk/include -MMD -MP -MF $@.d -o $@ $<
 
+$(B)/host/sim_chaos_tests: tests/sim_chaos_tests.cpp tests/sim_harness.h $(wildcard mods/coop/net/*.cpp mods/coop/net/*.h) updater/sha256.cpp | $(B)/host
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -MMD -MP -MF $@.d -o $@ mods/coop/net/*.cpp updater/sha256.cpp tests/sim_chaos_tests.cpp
+
 $(B)/host:
 	@mkdir -p $(B)/host/jpeg
 
@@ -204,6 +208,7 @@ unit-cpp: sanitizer-probe $(UNIT_CPP_BINS)
 	python3 tools/tests/jpeg_check.py $(B)/host/jpeg
 	$(B)/host/fixes_tests $(wildcard mods/coop/*.cpp mods/coop/*.h mods/coop/net/*.cpp mods/coop/net/*.h updater/*.cpp updater/*.h)
 	$(B)/host/readable_cache_tests
+	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 $(B)/host/sim_chaos_tests
 
 unit-lint:
 	python3 tools/re_lint.py

@@ -589,6 +589,97 @@ def netem_cases():
     rtt = sorted(2 * (g[0] - t) for t, g in zip(sent, got) if g)
     med, p99 = rtt[len(rtt) // 2], rtt[int(len(rtt) * 0.995)]
     check(0.07 <= med <= 0.15 and p99 >= 0.4, f'netem: players: median rtt {med * 1000:.0f} ms, 99.5 % {p99 * 1000:.0f} ms')
+    # netem v2: mtu=1280 drops oversized datagrams (> 1280 B) and passes <= 1280 B
+    m_mtu = netem.Model('mtu=1280', seed=1, now=0.0)
+    ok_fit = len(m_mtu.decide(0, 1280, 0.1)) == 1
+    drop_up = len(m_mtu.decide(0, 1281, 0.2)) == 0
+    drop_dn = len(m_mtu.decide(1, 1400, 0.3)) == 0
+    check(ok_fit and drop_up and drop_dn and m_mtu.stats['mtu_drop'] == 2 and m_mtu.stats['lost'] == 2,
+          f'netem: mtu=1280 passes 1280 B and drops > 1280 B ({m_mtu.stats})')
+    # netem v2: home_asym preset parses and exercises mtu + reorder
+    hp = netem.parse('home_asym')
+    m_ha = netem.Model('home_asym', seed=5, now=0.0)
+    ha_big_drops = sum(not m_ha.decide(0, 1350, i * 0.01) for i in range(50))
+    ha_ok = sum(bool(m_ha.decide(1, 500, 1.0 + i * 0.01)) for i in range(400))
+    check(hp['mtu'] == 1280 and hp['up_rate'] == 1500 and hp['down_rate'] == 20000 and hp['shared_up_rate'] == 1500
+          and ha_big_drops == 50 and m_ha.stats['mtu_drop'] == 50 and ha_ok > 350 and m_ha.stats['reordered'] > 0,
+          f'netem: home_asym preset ({m_ha.stats})')
+    # netem v2: reorder delays a fraction by reorder_ms and produces out-of-order deliveries
+    m_ro = netem.Model('delay=20,reorder=0.25,reorder_ms=40', seed=7, now=0.0)
+    ro_arr = [m_ro.decide(0, 200, i * 0.01)[0] for i in range(2000)]
+    inversions = sum(1 for a, b in zip(ro_arr, ro_arr[1:]) if a > b)
+    ro_frac = m_ro.stats['reordered'] / 2000
+    check(0.20 < ro_frac < 0.30 and inversions > 200,
+          f'netem: reorder=0.25 reordered {ro_frac:.3f} with {inversions} arrival inversions')
+    # netem v2: asymmetric up_rate/down_rate + per-direction delay/loss overrides
+    m_as = netem.Model('up_rate=500,down_rate=5000,queue=300', seed=2, now=0.0)
+    as_up, as_dn = [], []
+    for i in range(6000):
+        t = i * 0.005  # 200 pkt/s per direction = 1600 kbit/s each at 1000 B
+        du = m_as.decide(0, 1000, t)
+        dd = m_as.decide(1, 1000, t)
+        if du:
+            as_up.append(du[0])
+        if dd:
+            as_dn.append(dd[0])
+    up_thr = len(as_up) * 1000 * 8 / (max(as_up) - min(as_up)) / 1000
+    dn_thr = len(as_dn) * 1000 * 8 / (max(as_dn) - min(as_dn)) / 1000
+    m_dir = netem.Model('delay=50,loss=0.1,up_delay=10,down_delay=80,up_loss=0.0,down_loss=0.5', seed=4, now=0.0)
+    d0 = [m_dir.decide(0, 200, i * 0.01) for i in range(1000)]
+    d1 = [m_dir.decide(1, 200, i * 0.01) for i in range(1000)]
+    l0 = sum(not x for x in d0) / 1000
+    l1 = sum(not x for x in d1) / 1000
+    del0 = d0[0][0] - 0.0
+    del1 = next(x[0] - i * 0.01 for i, x in enumerate(d1) if x)
+    check(450 < up_thr < 550 and dn_thr > 1500 and len(as_dn) == 6000 and l0 == 0.0 and 0.43 < l1 < 0.57
+          and abs(del0 - 0.010) < 1e-6 and abs(del1 - 0.080) < 1e-6,
+          f'netem: asymmetric up/down rate ({up_thr:.0f}/{dn_thr:.0f} kbit/s), loss ({l0:.2f}/{l1:.2f}), '
+          f'delay ({del0 * 1000:.0f}/{del1 * 1000:.0f} ms)')
+    # netem v2: shared_up_rate across 2 models sharing one SharedBucket caps combined host->guest egress
+    sb = netem.SharedBucket(0.0)
+    s1 = netem.Model('shared_up_rate=1000,queue=300', seed=1, now=0.0, shared_bucket=sb)
+    s2 = netem.Model('shared_up_rate=1000,queue=300', seed=2, now=0.0, shared_bucket=sb)
+    all_dn = []
+    for i in range(3000):
+        # 100 pkt/s * 1000 B = 800 kbit/s per model (staggered by 5 ms) -> 1600 kbit/s combined
+        for off, sm in ((0.0, s1), (0.005, s2)):
+            d = sm.decide(1, 1000, i * 0.01 + off)
+            if d:
+                all_dn.append(d[0])
+    sh_thr = len(all_dn) * 1000 * 8 / (max(all_dn) - min(all_dn)) / 1000
+    check(920 < sh_thr < 1080 and s1.stats['rate_drop'] > 0 and s2.stats['rate_drop'] > 0,
+          f'netem: shared_up_rate=1000 across 2 models carries {sh_thr:.0f} kbit/s combined '
+          f'(drops {s1.stats["rate_drop"]}/{s2.stats["rate_drop"]})')
+    # netem v2: Proxy.rebind() rotates host-facing UDP port cleanly without breaking forwarding
+    rb_host = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    rb_host.bind(('127.0.0.1', 0))
+    rb_host.settimeout(1.0)
+    rb_px = netem.Proxy(0, rb_host.getsockname()[1], 'delay=5', seed=9)
+    rb_guest = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    rb_guest.bind(('127.0.0.1', 0))
+    rb_guest.settimeout(1.0)
+    rb_guest.sendto(b'before', rb_px.a.getsockname())
+    d_pre, addr_pre = rb_host.recvfrom(100)
+    rb_host.sendto(b'ok1', addr_pre)
+    ans_pre, _ = rb_guest.recvfrom(100)
+    new_addr = rb_px.rebind()
+    rb_guest.sendto(b'after', rb_px.a.getsockname())
+    d_post, addr_post = rb_host.recvfrom(100)
+    rb_host.sendto(b'ok2', addr_post)
+    ans_post, _ = rb_guest.recvfrom(100)
+    rb_px.stop = True
+    # periodic rebind_every timer
+    rb_auto = netem.Proxy(0, rb_host.getsockname()[1], 'rebind_every=0.08', seed=10)
+    time.sleep(0.25)
+    auto_rebinds = rb_auto.stats['rebinds']
+    rb_auto.stop = True
+    for s in (rb_host, rb_guest):
+        s.close()
+    check(d_pre == b'before' and ans_pre == b'ok1' and d_post == b'after' and ans_post == b'ok2'
+          and addr_pre != addr_post and addr_post == new_addr and rb_px.stats['rebinds'] == 1
+          and auto_rebinds >= 1,
+          f'netem: Proxy.rebind() rotated {addr_pre[1]}->{addr_post[1]} (rebinds={rb_px.stats["rebinds"]}, '
+          f'auto={auto_rebinds})')
 
 
 def fps_cases():

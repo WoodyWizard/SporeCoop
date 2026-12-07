@@ -1841,3 +1841,10 @@ for _sc, _fx in (('creature_death', 'creature'), ('creature_events', 'creature')
     add(f'visual_lifecycle_{_sc}',
         P + f'coop_visual_lifecycle_audit.py --suite {_sc} --out-dir "${{SPORE_LAB_RUN:-out/visual-lifecycle}}/frames/visual_lifecycle_{_sc}"',
         ('nightly',), minutes=12, fixture=_fx)
+# Real-player vertical slices (no console action shortcuts): Settings dropdowns & 5-lang layout, cold restart slot_cache,
+# Civ Rivals real-UI planners & vehicle purchase, Creature Away-Play while host edits, and 2 GB Windows VA ceiling run
+add('ui_dropdowns_i18n', P + 'coop_ui_dropdowns_i18n.py', ('full',), minutes=5, fixture='creature')
+add('save_restart_slot_cache', P + 'coop_save_restart_slot_cache.py', ('full',), minutes=8, fixture='creature')
+add('rp_rivals_planners', P + 'coop_rp_rivals_planners.py', ('full',), minutes=6, fixture='civ_npc')
+add('rp_away_play', P + 'coop_rp_away_play.py', ('full',), minutes=6, fixture='creature')
+add('va_2gb_civ_planners', 'SPORE_VA_2GB=1 ' + P + 'coop_rp_rivals_planners.py', ('nightly',), minutes=6, fixture='civ_npc')

@@ -117,7 +117,7 @@ int c_terrain(void*, int argc, const char* const* argv, SkOut* out)
     // (vt 0x9C 0xFAAD30) counts sphere+0xA48 down and at 0 writes the stamp lists (vt 0x80) and starts the generator
     // (0xF9B860); only while no generator runs (sphere+0xFC == 0)
     if (argc > 1 && !strcmp(argv[1], "rebuild")) {
-        if (!t || !skg::readable((uint8_t*)t + 0xA48, 4)) {
+        if (!t || !skg::readable(t, 0xA4C)) {
             H->out_printf(out, "no terrain");
             return 1;
         }

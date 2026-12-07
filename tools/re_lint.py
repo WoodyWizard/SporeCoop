@@ -93,8 +93,41 @@ FLOAT_NOTE = re.compile(r'returns:\s*(?:float|double)|->\s*(?:float|double)\b|\b
                         r'|\b(?:cdecl|thiscall|stdcall|fastcall)\s+(?:float|double)\b|\bfld\w*\s+(?:result|\[)', re.I)
 CALL_T = re.compile(r'\b(?!vcall\b)\w*call<\s*([\w:]+\s*\**)\s*>\(\s*([A-Za-z_]\w*)\b')
 CAST_T = re.compile(r'\(\s*(float|double)\s*\(\s*__\w+\s*\*\s*\)\s*\([^)]*\)\s*\)\s*([A-Za-z_]\w*)')
-ASSIGN = re.compile(r'\b([A-Za-z_]\w*)\s*=\s*(?:H->)?(?:sym|S|sym_addr)\(\s*"([A-Za-z_][\w:]*)"\s*\)'
+ASSIGN = re.compile(r'\b([A-Za-z_]\w*)\s*=\s*(?:[^;]*?\?\s*)?(?:H->)?(?:sym|S|sym_addr)\(\s*"([A-Za-z_][\w:]*)"\s*\)'
                     r'|\{\s*&\s*([A-Za-z_]\w*)\s*,\s*"([A-Za-z_][\w:]*)"\s*\}')
+# Calling-convention check: compare explicit convention annotations in overrides_*.sym (__cdecl / cdecl,
+# __thiscall / thiscall, __stdcall / stdcall, __fastcall / fastcall) against cdecl_call / thiscall /
+# stdcall / fastcall calls and function-pointer casts in mods/ and sporekit/.
+CC_NOTE = re.compile(r'\b(?:__)?(cdecl|thiscall|stdcall|fastcall)(?!-like)\b', re.I)
+CALL_CC = re.compile(r'\b(cdecl_call|thiscall|stdcall_call|stdcall|fastcall_call|fastcall)\s*<[^>]+>\s*\(\s*([A-Za-z_]\w*)\b')
+CALL_CC_DIRECT = re.compile(r'\b(cdecl_call|thiscall|stdcall_call|stdcall|fastcall_call|fastcall)\s*<[^>]+>\s*\(\s*'
+                            r'(?:H->)?(?:sym|S|sym_addr)\(\s*"([A-Za-z_][\w:]*)"\s*\)')
+CAST_CC = re.compile(r'\(\s*[\w:*\s]+?\(\s*__(cdecl|thiscall|stdcall|fastcall)\s*\*\s*\)\s*\([^)]*\)\s*\)\s*([A-Za-z_]\w*)')
+REINT_CC = re.compile(r'reinterpret_cast\s*<\s*[\w:*\s]+?\(\s*__(cdecl|thiscall|stdcall|fastcall)\s*\*\s*\)\s*\([^)]*\)\s*>\s*\(\s*([A-Za-z_]\w*)\s*\)')
+
+
+def _norm_cc(s):
+    s = s.lower()
+    return s[:-5] if s.endswith('_call') else s
+
+
+def _sym_conv(cmt):
+    found = {m.group(1).lower() for m in CC_NOTE.finditer(cmt)}
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def _cc_mismatch(call_cc, ov_cc, cmt):
+    if call_cc == ov_cc:
+        return False
+    # x86-32: fastcall without an EDX input (1-arg ECX or ECX + stack args) is ABI-identical to thiscall
+    if call_cc == 'thiscall' and ov_cc == 'fastcall':
+        if not re.search(r'\bedx\b', re.sub(r'\bedx\s*:\s*eax\b', '', cmt, flags=re.I), re.I):
+            return False
+    if call_cc == 'thiscall' and ov_cc == 'stdcall' and re.search(r'\becx\s+unused\b', cmt, re.I):
+        return False
+    return True
+
+
 notes = {}  # build -> name -> the overrides entry's comment
 for f in sorted(glob.glob(os.path.join(ROOT, 'data', 'symbols', 'overrides_*.sym'))):
     build = os.path.basename(f)[:-4].rsplit('_', 1)[-1]
@@ -103,9 +136,8 @@ for f in sorted(glob.glob(os.path.join(ROOT, 'data', 'symbols', 'overrides_*.sym
         if m:
             notes.setdefault(build, {})[m.group(1)] = m.group(3) or ''
 ret_seen = set()
+cc_seen = set()
 for f in SRC:
-    if not f.endswith('.cpp'):
-        continue
     lines = open(f, errors='replace').read().split('\n')
     named = {}  # variable -> symbol name: the nearest assignment above, else any in the file (module globals)
     for ln in lines:
@@ -113,28 +145,55 @@ for f in SRC:
             named.setdefault(m.group(1) or m.group(3), m.group(2) or m.group(4))
     near = {}
     for i, ln in enumerate(lines, 1):
-        for m in ASSIGN.finditer(ln):
+        code = ln.split('//', 1)[0]
+        for m in ASSIGN.finditer(code):
             near[m.group(1) or m.group(3)] = m.group(2) or m.group(4)
-        calls = [(m.group(1).replace(' ', ''), m.group(2)) for m in CALL_T.finditer(ln)] + \
-            [(m.group(1), m.group(2)) for m in CAST_T.finditer(ln)]
-        for rtype, var in calls:
-            name = near.get(var) or named.get(var)
-            if not name:
-                continue
-            where = f'{os.path.relpath(f, ROOT)}:{i}'
-            is_float = rtype in ('float', 'double')
-            for build in sorted(notes):
-                if name not in notes[build] or (name, build, is_float) in ret_seen:
+        where = f'{os.path.relpath(f, ROOT)}:{i}'
+        if f.endswith('.cpp'):
+            calls = [(m.group(1).replace(' ', ''), m.group(2)) for m in CALL_T.finditer(code)] + \
+                [(m.group(1), m.group(2)) for m in CAST_T.finditer(code)]
+            for rtype, var in calls:
+                name = near.get(var) or named.get(var)
+                if not name:
                     continue
-                says_float = bool(FLOAT_NOTE.search(notes[build][name]))
-                if is_float and not says_float:
-                    print(f'overrides_{build}.sym {name}: called with a {rtype} result at {where}: say so in its entry '
-                          f'(`returns: float (ST0)`) after checking the disassembly (fld / fstp before the ret)')
+                is_float = rtype in ('float', 'double')
+                for build in sorted(notes):
+                    if name not in notes[build] or (name, build, is_float) in ret_seen:
+                        continue
+                    says_float = bool(FLOAT_NOTE.search(notes[build][name]))
+                    if is_float and not says_float:
+                        print(f'overrides_{build}.sym {name}: called with a {rtype} result at {where}: say so in its entry '
+                              f'(`returns: float (ST0)`) after checking the disassembly (fld / fstp before the ret)')
+                        bad += 1
+                    elif not is_float and rtype not in ('void', 'void*') and says_float and rtype != 'float*':
+                        print(f'{where}: {name} is called with a {rtype} result, its overrides_{build}.sym entry says it '
+                              f'returns a float in ST0')
+                        bad += 1
+                    ret_seen.add((name, build, is_float))
+        if 're_lint: ok-conv' in ln:
+            continue
+        cc_calls = [(_norm_cc(m.group(1)), m.group(2)) for m in CALL_CC_DIRECT.finditer(code)]
+        for m in CALL_CC.finditer(code):
+            var = m.group(2)
+            if var in ('sym', 'S', 'sym_addr'):
+                continue
+            name = near.get(var) or named.get(var)
+            if name:
+                cc_calls.append((_norm_cc(m.group(1)), name))
+        for rx in (CAST_CC, REINT_CC):
+            for m in rx.finditer(code):
+                name = near.get(m.group(2)) or named.get(m.group(2))
+                if name:
+                    cc_calls.append((_norm_cc(m.group(1)), name))
+        for call_cc, name in cc_calls:
+            for build in sorted(notes):
+                cmt = notes[build].get(name, '')
+                ov_cc = _sym_conv(cmt)
+                if not ov_cc or (where, name, build, call_cc) in cc_seen:
+                    continue
+                cc_seen.add((where, name, build, call_cc))
+                if _cc_mismatch(call_cc, ov_cc, cmt):
+                    print(f'{where}: {name} is called as {call_cc}, but overrides_{build}.sym says {ov_cc}')
                     bad += 1
-                elif not is_float and rtype not in ('void', 'void*') and says_float and rtype != 'float*':
-                    print(f'{where}: {name} is called with a {rtype} result, its overrides_{build}.sym entry says it '
-                          f'returns a float in ST0')
-                    bad += 1
-                ret_seen.add((name, build, is_float))
 print(f're_lint: {len(used)} symbols used by the code, {len(known)} known, builds {", ".join(sorted(by_build))}, {bad} problem(s)')
 sys.exit(1 if bad else 0)

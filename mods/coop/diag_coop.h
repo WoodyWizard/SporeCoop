@@ -75,6 +75,7 @@ struct Probe {
 
 void init(const SkHost* host, SkMod* mod, const Probe& probe);
 void tick(double now); // every frame (first thing of the frame)
+void record_mod_frame_ms(double ms); // end of on_frame: total mod tick duration (ms) for perf_ft histogram
 void on_unload();
 
 // MSG_DIAG from player `from` (host: a guest, guest: the host)

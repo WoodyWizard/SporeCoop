@@ -2183,6 +2183,52 @@ static void test_uninstall_bat()
     CHECK(get(bin + L"\\mods\\sporekit\\symbols\\mine.sym") == "the player's own");
 }
 
+// Loader / non-ASCII + space path safety: sc_apply_pending (loader.c) in a Cyrillic + spaces folder,
+// path traversal rejection (.., drive letters, absolute roots), slotfs in a Cyrillic + spaces folder,
+// and loader PE marker check next to win_tests.exe (if present).
+static void test_loader_cyrillic_spaces_and_security()
+{
+    printf("loader: Cyrillic + spaces path pending swap, traversal guard & slotfs\n");
+    std::wstring g = fresh_dir(L"Spore \u0422\u0435\u0441\u0442 Folder");
+    std::wstring pkg = g + L"\\Data\\SporeCoop.package";
+    std::wstring list = g + L"\\SporebinEP1\\mods\\sporecoop.pending";
+    std::wstring outside = g_tmp + L"\\escaped.txt";
+    put(outside, "KEEP_OUTSIDE");
+    put(outside + L".new", "EVIL");
+    put(pkg, "OLD_PKG");
+    put(pkg + L".new", "NEW_PKG");
+    put(list, "..\\escaped.txt\nC:\\Windows\\evil.dll\n/abs/evil.dll\nData/SporeCoop.package\n");
+    int left = sc_apply_pending(g.c_str(), 1);
+    CHECK(left == 0);
+    CHECK(get(pkg) == "NEW_PKG");
+    CHECK(!exists(pkg + L".new"));
+    CHECK(!exists(pkg + L".sporecoop-old"));
+    CHECK(!exists(list));
+    CHECK(get(outside) == "KEEP_OUTSIDE"); // traversal entries rejected
+
+    // slotfs write into a folder with spaces + Cyrillic
+    CreateDirectoryW((g + L"\\Games").c_str(), nullptr);
+    std::wstring slot = g + L"\\Games\\Game1";
+    std::string err;
+    CHECK(wr(slot, world("Планета", "DATA123"), "Alice", "Планета", 0xABCDu, err));
+    CHECK(exists(slot + L"\\stars.db"));
+
+    // Verify steam_api.dll next to win_tests.exe (when built in build/) carries the loader marker line
+    wchar_t exe[MAX_PATH];
+    DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        std::wstring dir(exe, n);
+        size_t sl = dir.find_last_of(L"\\/");
+        if (sl != std::wstring::npos) {
+            std::wstring loader_dll = dir.substr(0, sl + 1) + L"steam_api.dll";
+            if (exists(loader_dll)) {
+                std::string raw = get_all(loader_dll);
+                CHECK(raw.find("\r\nsporekit-loader (SporeCoop)\r\n") != std::string::npos);
+            }
+        }
+    }
+}
+
 int main(int argc, char** argv)
 {
     for (int i = 1; i < argc; i++) {
@@ -2292,6 +2338,7 @@ int main(int argc, char** argv)
     test_retry();
     test_setup_retry();
     test_version_picker();
+    test_loader_cyrillic_spaces_and_security();
     rmtree(g_tmp);
     printf(g_fail ? "FAILED (%d)\n" : "ALL OK\n", g_fail);
     return g_fail ? 1 : 0;

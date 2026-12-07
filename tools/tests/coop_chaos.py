@@ -157,9 +157,12 @@ class Bot:
                 return False
         elif kind == 'outage':  # bad network only: the link drops for a few seconds
             import netem
-            if netem.proxy():
-                netem.proxy().outage(rng.uniform(2, 8))
-                self.log.append(f'{time.strftime("%H:%M:%S")} net: outage')
+            ps = list(netem.proxies().items())
+            if ps:
+                pkey, px = rng.choice(ps)
+                dur = rng.uniform(2, 8)
+                px.outage(dur)
+                self.log.append(f'{time.strftime("%H:%M:%S")} net: outage {pkey} ({dur:.1f} s)')
         elif kind == 'save':
             self.do('host', 'coop.save')
             time.sleep(2)

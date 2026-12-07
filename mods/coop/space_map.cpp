@@ -221,7 +221,7 @@ static bool read_local(Roster& r)
     for (void* s : ptr_vec((uint8_t*)emp + 0x88, 1024)) {
         if (r.colonies.size() >= 250)
             break; // BUG-1040: the cap ends the whole scan, not only this star's planets
-        if (!readable(s, 0x98))
+        if (!readable(s, 0xB0))
             continue;
         std::vector<void*> planets = ptr_vec((uint8_t*)s + 0x84, 64);
         uint32_t star = F<uint32_t>(s, 0x70) & 0xFFFFFFu;
