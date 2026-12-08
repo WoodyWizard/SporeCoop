@@ -1469,8 +1469,10 @@ void host_command(uint8_t from, net::Reader& r)
                    std::sqrt((tp.x - t.pos.x) * (tp.x - t.pos.x) + (tp.y - t.pos.y) * (tp.y - t.pos.y) +
                              (tp.z - t.pos.z) * (tp.z - t.pos.z)));
         if (civ_rivals::active() && (type == 1 || type == 2 || type == 3) &&
-            civ_rivals::block_attack_order(from, target))
+            civ_rivals::block_attack_order(from, target)) {
+            snprintf(why, sizeof why, " (Civ Rivals: not at war with target player)");
             return reject();
+        }
         if (civ_rivals::active() || !ff_try_order(id, v, from, target, type)) {
             o_SetOrder(v, target, type, flag);
             thiscall<void>(a_OrderStamp, v, 0);

@@ -579,6 +579,11 @@ static int SK_THISCALL h_SetOrder(void* v, void* target, int type, int flag)
                 g_n.orders_dropped++;
                 return 0;
             }
+            if (civ_rivals::active() && (type == 1 || type == 2 || type == 3) &&
+                civ_rivals::block_attack_order(C.sess->my_id(), target)) {
+                civ_rivals::notify_attack_blocked(C.sess->my_id(), target);
+                return 0;
+            }
             net::Writer w;
             w.u8(CMD_ORDER);
             w.u16(it.id);
@@ -593,8 +598,10 @@ static int SK_THISCALL h_SetOrder(void* v, void* target, int type, int flag)
     } else if (!g_applying && is_host() && game::mode_id() == modes::kCiv) {
         if (HvRef it = hv_find(v)) {
             if (civ_rivals::active() && (type == 1 || type == 2 || type == 3) &&
-                civ_rivals::block_attack_order(it.h->owner, target))
+                civ_rivals::block_attack_order(it.h->owner, target)) {
+                civ_rivals::notify_attack_blocked(it.h->owner, target);
                 return 0;
+            }
             if (!civ_rivals::active() && ff_try_order(it.id, v, it.h->owner, target, type))
                 return 0;
         }

@@ -1134,6 +1134,7 @@ struct CityCounts {
     bool present[kMaxPlayers] = {};
     int free_npc_cities = 0;                // cities currently owned by non-player NPC nations
     int total_contestable = 0;              // free_npc_cities + sum(non_cap_cities)
+    int expansion_sites_left = 0;           // unspawned city sites remaining in cCivExpansion (+0xB0)
     bool allow_zero_contestable = true;     // H12-C2: allow tie-breaker when all non-capital cities are gone
 };
 
@@ -1149,10 +1150,25 @@ inline int cities_needed_to_win(int total_contestable)
     return total_contestable > 0 ? (total_contestable / 2) + 1 : 1;
 }
 
+inline bool should_show_planet_won(bool transition_ready, bool draft_active, bool already_shown)
+{
+    return transition_ready && !draft_active && !already_shown;
+}
+
+inline float player_relation_native_score(rivals::Relation r)
+{
+    return (r == rivals::Relation::Ally) ? 8.0f : (r == rivals::Relation::War ? -8.0f : 0.0f);
+}
+
 inline StageWinEval evaluate_stage_win(const CityCounts& c)
 {
     StageWinEval out;
-    if (c.total_contestable <= 0 && !(c.free_npc_cities == 0 && c.allow_zero_contestable))
+    int remaining = c.expansion_sites_left > 0 ? c.expansion_sites_left : 0;
+    // While cCivExpansion still has unspawned city sites, never declare a phantom winner on a fresh planet
+    // (0 contestable cities after 45 s, or a single newly spawned NPC city before rivals can contest).
+    if (remaining > 0 && c.total_contestable < 2)
+        return out;
+    if (c.total_contestable <= 0 && !(c.free_npc_cities == 0 && remaining == 0 && c.allow_zero_contestable))
         return out;
     int need = cities_needed_to_win(c.total_contestable);
     int best_non_cap = -1;

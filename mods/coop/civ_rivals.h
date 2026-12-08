@@ -80,6 +80,7 @@ struct SwToolsBorrow {
 civ_rivals_logic::CombatGate damage_gate(uint8_t attacker_pid, uint8_t victim_pid, bool is_capital, int dmg_type,
                                          bool victim_reserved = false);
 bool block_attack_order(uint8_t actor_pid, void* target);
+void notify_attack_blocked(uint8_t actor_pid, void* target);
 bool block_capture(void* city, uint32_t new_pol);
 bool block_capture_damage(void* city, uint8_t attacker_pid, uint32_t attacker_pol);
 bool block_convert(void* city, uint32_t converter_pol);

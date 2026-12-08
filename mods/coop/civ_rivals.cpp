@@ -187,9 +187,12 @@ static double g_last_npcrel_tx = -100.0;
 static double g_last_win_eval = -100.0;
 static double g_last_spawn_req = -100.0;
 static double g_last_rel_sync = -100.0;
+static double g_last_guest_rel_sync = -100.0;
+static double g_last_attack_block_notice = -100.0;
 static bool g_race_ended = false;
 static bool g_draft_started = false;
 static bool g_transition_ready = false;
+static bool g_planet_won_shown = false;
 static uint8_t g_draft_winner = 255;
 static std::map<uint8_t, std::vector<uint32_t>> g_draft_applied_ids; // pid -> applied design_ids
 static creations::Key g_species_applied[kMaxPlayers]; // RTS-12: last applied Civ species key per player
@@ -1383,6 +1386,9 @@ static void reset_state()
     g_race_ended = false;
     g_draft_started = false;
     g_transition_ready = false;
+    g_planet_won_shown = false;
+    g_last_guest_rel_sync = -100.0;
+    g_last_attack_block_notice = -100.0;
     g_draft_winner = 255;
     g_draft_applied_ids.clear();
     for (int i = 0; i < kMaxPlayers; i++)
@@ -2014,6 +2020,30 @@ static void host_ensure_assignments(double now)
     }
 }
 
+static void sync_player_native_diplomacy()
+{
+    // Keep native player-vs-player relations in cRelationshipManager aligned with rivals::relation on both Host and Guest.
+    for (int i = 0; i < kMaxPlayers; i++) {
+        if (!g_nations[i].assigned)
+            continue;
+        for (int j = i + 1; j < kMaxPlayers; j++) {
+            if (!g_nations[j].assigned)
+                continue;
+            float target = player_relation_native_score(rivals::relation((uint8_t)i, (uint8_t)j));
+            rel_set(g_nations[i].pol_id, g_nations[j].pol_id, target);
+            rel_set(g_nations[j].pol_id, g_nations[i].pol_id, target);
+        }
+    }
+}
+
+static void guest_sync_player_diplomacy(double now, bool force = false)
+{
+    if (!force && now - g_last_guest_rel_sync < 1.0)
+        return;
+    g_last_guest_rel_sync = now;
+    sync_player_native_diplomacy();
+}
+
 static void host_sync_native_diplomacy(double now)
 {
     if (now - g_last_rel_sync < 1.0)
@@ -2021,18 +2051,7 @@ static void host_sync_native_diplomacy(double now)
     g_last_rel_sync = now;
 
     // 1. Keep native player-vs-player relations in cRelationshipManager aligned with rivals::relation
-    for (int i = 0; i < kMaxPlayers; i++) {
-        if (!g_nations[i].assigned)
-            continue;
-        for (int j = i + 1; j < kMaxPlayers; j++) {
-            if (!g_nations[j].assigned)
-                continue;
-            rivals::Relation r = rivals::relation((uint8_t)i, (uint8_t)j);
-            float target = (r == rivals::Relation::Ally) ? 8.0f : (r == rivals::Relation::War ? -8.0f : 0.0f);
-            rel_set(g_nations[i].pol_id, g_nations[j].pol_id, target);
-            rel_set(g_nations[j].pol_id, g_nations[i].pol_id, target);
-        }
-    }
+    sync_player_native_diplomacy();
 
     // 2. Bidirectionally sync remaining NPC nations between cRelationshipManager and g_npc_rels (BUG-1555).
     // Never overwrite real in-game diplomacy (gifts, insults, war declarations, alliances): read native deltas
@@ -2195,9 +2214,17 @@ static void host_eval_stage_progress(double now)
             cc.total_contestable++;
         }
     }
+    if (civ::a_ExpansionGet) {
+        if (void* ex = skg::cdecl_call<void*>(civ::a_ExpansionGet); ex && skg::readable(ex, 0xB4)) {
+            int32_t left = F<int32_t>(ex, 0xB0); // cCivExpansion::mSitesLeft (unspawned NPC cities)
+            if (left > 0 && left <= 64)
+                cc.expansion_sites_left = (int)left;
+        }
+    }
     if (cc.total_contestable > 0)
         g_ever_had_contestable = true;
-    cc.allow_zero_contestable = g_ever_had_contestable || (now - g_civ_rivals_eval_start >= 45.0);
+    cc.allow_zero_contestable = (cc.expansion_sites_left == 0) &&
+                                (g_ever_had_contestable || (now - g_civ_rivals_eval_start >= 45.0));
 
     // Keep Space Rivals updated with each guest's live Civ city count (clamped 1..3) for Civ -> Space handoff.
     for (uint8_t pid = 1; pid < kMaxPlayers; pid++) {
@@ -2235,8 +2262,8 @@ static void host_eval_stage_progress(double now)
         if (ev.qualified[i] && i != ev.winner && race.players[i].finish_rank == 0)
             rivals::report_stage_complete((uint8_t)i);
     }
-    // H12-C2: in 2p->1p with no free NPC cities left, unlock GameCiv_ShowPlanetWon even if race finish was already reported.
-    if (assigned_count == 1 && !g_race_ended && cc.free_npc_cities == 0)
+    // H12-C2: in 2p->1p with no free NPC cities left (and expansion finished), unlock GameCiv_ShowPlanetWon even if race finish was already reported.
+    if (assigned_count == 1 && !g_race_ended && cc.free_npc_cities == 0 && cc.expansion_sites_left == 0)
         hook_stage_race_end(ev.winner);
 }
 
@@ -2503,6 +2530,37 @@ bool block_attack_order(uint8_t actor_pid, void* target)
         return true;
     }
     return false;
+}
+
+void notify_attack_blocked(uint8_t actor_pid, void* target)
+{
+    if (!active() || !target || actor_pid != my_id() || !C.notice || !C.sess)
+        return;
+    double now = now_s();
+    if (now - g_last_attack_block_notice < 4.0)
+        return;
+    uint32_t tpol = civ::pol_of(target);
+    int vic_pid = player_of_pol(tpol);
+    if (vic_pid < 0 || vic_pid >= kMaxPlayers || vic_pid == (int)actor_pid)
+        return;
+    rivals::Relation rel = rivals::relation(actor_pid, (uint8_t)vic_pid);
+    if (rel == rivals::Relation::War)
+        return;
+    g_last_attack_block_notice = now;
+    std::string nm = C.sess->name_of((uint8_t)vic_pid);
+    char buf[220];
+    if (rel == rivals::Relation::Ally) {
+        snprintf(buf, sizeof buf,
+                 i18n::tr("Rivals: you are Allied with %s. Break the alliance (F9 -> Rivals) before attacking.",
+                          "Соперники: вы союзники с %s. Сначала разорвите союз (F9 -> Соперники)."),
+                 nm.c_str());
+    } else {
+        snprintf(buf, sizeof buf,
+                 i18n::tr("Rivals: you are Neutral with %s. Declare war (F9 -> Rivals) to attack.",
+                          "Соперники: вы в нейтралитете с %s. Объявите войну (F9 -> Соперники), чтобы атаковать."),
+                 nm.c_str());
+    }
+    C.notice(buf);
 }
 
 static void clear_pending_capture_flags(void* city)
@@ -2840,6 +2898,7 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         g_nations = parsed;
         g_st.assign_rx++;
         apply_guest_perspective(true);
+        guest_sync_player_diplomacy(now_s(), true);
         return;
     }
     if (subkind == SK_NPC_RELS) {
@@ -3040,6 +3099,17 @@ static void hook_draft_pick(uint8_t actor, uint32_t item_id, uint8_t /*kind*/, c
                (unsigned)item_id, (unsigned)key[0], (unsigned)actor);
 }
 
+static void host_try_show_planet_won()
+{
+    if (!should_show_planet_won(g_transition_ready, rivals::draft_state().active, g_planet_won_shown))
+        return;
+    g_planet_won_shown = true;
+    if (a_GameCivGet && a_GameCivShowWon) {
+        if (void* gc = skg::cdecl_call<void*>(a_GameCivGet))
+            thiscall<void>(a_GameCivShowWon, gc);
+    }
+}
+
 static void hook_stage_race_end(uint8_t winner)
 {
     if (!active() || !is_host() || g_race_ended)
@@ -3061,15 +3131,13 @@ static void hook_stage_race_end(uint8_t winner)
     if (rivals::start_draft(winner, items))
         g_draft_started = true;
 
-    // R3: enable Civ -> Space advance UI on host even if host did not win the native 10-city check
+    // R3: defer GameCiv_ShowPlanetWon until any active winner draft ends so the stage-end cinematic
+    // does not collide with vote.cpp holding the Space Ship editor during the 60 s draft.
     g_transition_ready = true;
-    if (a_GameCivGet && a_GameCivShowWon) {
-        if (void* gc = skg::cdecl_call<void*>(a_GameCivGet))
-            thiscall<void>(a_GameCivShowWon, gc);
-    }
+    host_try_show_planet_won();
     if (H && M)
-        H->log(M, SK_INFO, "civ_rivals: stage race ended (winner=%u, draft_items=%u, transition_ready=1, BUG-1549)",
-               (unsigned)winner, (unsigned)items.size());
+        H->log(M, SK_INFO, "civ_rivals: stage race ended (winner=%u, draft_items=%u, transition_ready=1, shown=%d, BUG-1549)",
+               (unsigned)winner, (unsigned)items.size(), (int)g_planet_won_shown);
 }
 
 static std::vector<rivals::UiRow> hook_extra_ui_rows()
@@ -3259,6 +3327,7 @@ void tick(double now)
         host_deliver_tribe_draft_payouts();
         host_sync_native_diplomacy(now);
         host_eval_stage_progress(now);
+        host_try_show_planet_won();
         if (g_assign_dirty || now - g_last_assign_tx >= 2.0)
             host_broadcast_assign(now);
         if (g_npcrel_dirty || now - g_last_npcrel_tx >= 3.0)
@@ -3266,6 +3335,7 @@ void tick(double now)
     } else if (is_guest()) {
         guest_flush_diplo_spend(now);
         apply_guest_perspective();
+        guest_sync_player_diplomacy(now);
         guest_sync_host_species(now);
     }
 }

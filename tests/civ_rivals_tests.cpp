@@ -831,6 +831,68 @@ static void test_wp_d3_offline_capital_and_victory_softlock()
     }
 }
 
+static void test_expansion_sites_and_draft_defer_and_player_rel()
+{
+    // 1. Fresh Civ Rivals planet with only 2 capitals while cCivExpansion still has unspawned sites:
+    // never declare a phantom winner even if allow_zero_contestable was armed.
+    {
+        CityCounts cc{};
+        cc.present[0] = cc.present[1] = true;
+        cc.total_cities[0] = 1;
+        cc.total_cities[1] = 1;
+        cc.wealth[0] = 2000.0f;
+        cc.wealth[1] = 3000.0f;
+        cc.free_npc_cities = 0;
+        cc.total_contestable = 0;
+        cc.expansion_sites_left = 8;
+        cc.allow_zero_contestable = true;
+        auto ev = evaluate_stage_win(cc);
+        assert(!ev.has_winner);
+    }
+
+    // 2. Capturing the very first spawned NPC city while 7 expansion sites remain must NOT end the stage
+    // (total_contestable < 2 while expansion_sites_left > 0).
+    {
+        CityCounts cc{};
+        cc.present[0] = cc.present[1] = true;
+        cc.total_cities[0] = 2;
+        cc.non_cap_cities[0] = 1;
+        cc.total_cities[1] = 1;
+        cc.non_cap_cities[1] = 0;
+        cc.free_npc_cities = 0;
+        cc.total_contestable = 1;
+        cc.expansion_sites_left = 7;
+        auto ev = evaluate_stage_win(cc);
+        assert(!ev.has_winner);
+    }
+
+    // 3. Once at least 2 contestable cities exist and a player captures >50% (e.g. 2/2 or 5/8), they win cleanly.
+    {
+        CityCounts cc{};
+        cc.present[0] = cc.present[1] = true;
+        cc.total_cities[0] = 3;
+        cc.non_cap_cities[0] = 2;
+        cc.total_cities[1] = 1;
+        cc.non_cap_cities[1] = 0;
+        cc.free_npc_cities = 0;
+        cc.total_contestable = 2;
+        cc.expansion_sites_left = 6;
+        auto ev = evaluate_stage_win(cc);
+        assert(ev.has_winner && ev.winner == 0 && ev.qualified[0] && !ev.qualified[1]);
+    }
+
+    // 4. GameCiv_ShowPlanetWon deferral during active winner draft (prevents double cinematic / stuck input_lock).
+    assert(!should_show_planet_won(false, false, false));
+    assert(!should_show_planet_won(true, true, false));  // held while draft is active
+    assert(should_show_planet_won(true, false, false));  // fires once after draft ends
+    assert(!should_show_planet_won(true, false, true));  // never fires twice
+
+    // 5. Native player-vs-player diplomacy target score matches Host and Guest identically.
+    assert(player_relation_native_score(rivals::Relation::Ally) == 8.0f);
+    assert(player_relation_native_score(rivals::Relation::Neutral) == 0.0f);
+    assert(player_relation_native_score(rivals::Relation::War) == -8.0f);
+}
+
 int main()
 {
     test_base_distance_selection();
@@ -851,6 +913,7 @@ int main()
     test_diplo_spend_and_city_catchup_stall();
     test_wp3_rts_and_exp_fixes();
     test_wp_d3_offline_capital_and_victory_softlock();
+    test_expansion_sites_and_draft_defer_and_player_rel();
     printf("civ_rivals_tests: all passed\n");
     return 0;
 }
