@@ -260,6 +260,10 @@ static std::string g_last_error;
 static std::map<uint32_t, double> g_asked;        // guest: crt instance -> when asked
 static std::map<uint32_t, void*> g_species_db;    // guest: registered packages of world species
 static unsigned g_species_asked, g_species_got, g_species_sent, g_species_missing;
+// bidirectional peer world species (kKindPeerSpeciesAsk / kKindPeerSpecies)
+static std::map<uint32_t, double> g_peer_species_shared; // instance -> last broadcast time
+static std::map<uint32_t, double> g_peer_species_asked;  // instance -> last ask time
+static unsigned g_peer_species_tx, g_peer_species_rx, g_peer_species_asks;
 // the host's own creations among its world's species (kOwnSpecies)
 std::map<uint8_t, std::set<uint32_t>> g_own_sent; // host: guest -> crt instances checked / sent
 static std::map<uint32_t, uint32_t> g_remap, g_unmap;   // guest: host instance -> ours, and back
@@ -2558,8 +2562,13 @@ bool records_from_game(const Key& k, std::vector<dbpf::Record>& out)
         // BUG-0643: and its pictures (png in the model group and the thumbnail group +1): the Tribe roster's member
         // portraits are the species' picture, a guest without them showed white squares
         bool png = g_png_fix && e.key.type == kPng && (e.key.group == k.group || e.key.group == k.group + 1);
+        bool crt_sib = (k.type == kCreatureData || k.type == kBem) && k.group == kInfo[kCreature].group &&
+                       e.key.type == kInfo[kCreature].type;
+        bool cd_sib = (k.type == kInfo[kCreature].type || k.type == kBem) && k.group == kInfo[kCreature].group &&
+                      e.key.type == kCreatureData;
         if (!ok || e.key.instance != k.instance || (e.key.group != k.group && !png) ||
-            (e.key.type != kBem && e.key.type != kMeta && e.key.type != k.type && !png) || e.size > (4u << 20))
+            (e.key.type != kBem && e.key.type != kMeta && e.key.type != k.type && !png && !crt_sib && !cd_sib) ||
+            e.size > (4u << 20))
             continue;
         dbpf::Record r;
         r.key = e.key;
@@ -2573,22 +2582,81 @@ bool records_from_game(const Key& k, std::vector<dbpf::Record>& out)
     return model;
 }
 
+static bool in_my_creations(const Key& k);
+
+// Collect all records for a creature species across EditorSaves, Pollination, and world databases,
+// including kCreatureData (0x0F43029A) even when stored in a separate database from the .crt record.
+static bool collect_species_bundle(const Key& k, Bundle& b)
+{
+    b = Bundle{};
+    b.key = k;
+    auto has_rec = [&](const Key& rk) {
+        for (const auto& r : b.recs)
+            if (r.key.instance == rk.instance && r.key.type == rk.type && r.key.group == rk.group)
+                return true;
+        return false;
+    };
+    auto merge_recs = [&](std::vector<dbpf::Record>& src) {
+        for (auto& r : src)
+            if (!r.data.empty() && !has_rec(r.key))
+                b.recs.push_back(std::move(r));
+    };
+
+    std::vector<dbpf::Record> tmp;
+    records_from_game(k, tmp);
+    merge_recs(tmp);
+
+    bool has_model = false;
+    for (const auto& r : b.recs)
+        if (r.key.type == kBem || r.key.type == k.type)
+            has_model = true;
+    if (!has_model) {
+        tmp.clear();
+        if (records_from_game({k.instance, kBem, k.group}, tmp))
+            merge_recs(tmp);
+    }
+
+    bool has_cd = false;
+    for (const auto& r : b.recs)
+        if (r.key.type == kCreatureData)
+            has_cd = true;
+    if (!has_cd) {
+        tmp.clear();
+        if (records_from_game({k.instance, kCreatureData, k.group}, tmp))
+            merge_recs(tmp);
+    }
+
+    bool ok = false;
+    for (const auto& r : b.recs)
+        if (r.key.type != kMeta && r.key.type != kPng)
+            ok = true;
+    if (!ok) {
+        auto old = g_old_recs.find(k.instance);
+        if (old != g_old_recs.end() && !old->second.empty()) {
+            b.recs = old->second; // BUG-0370: a player's replaced creature
+            g_old_served++;
+            H->log(M, SK_INFO, "creations: species %08X is a player's earlier creature (no longer registered): sent from "
+                   "its kept records", k.instance);
+            ok = true;
+        }
+    }
+    return ok;
+}
+
 // host: a guest asks for a species of our world
 static void serve_species(uint8_t guest, uint32_t instance)
 {
-    Bundle b;
-    b.key = {instance, kInfo[kCreature].type, kInfo[kCreature].group};
-    if (!records_from_game(b.key, b.recs)) {
-        auto old = g_old_recs.find(instance);
-        if (old == g_old_recs.end()) {
-            g_species_missing++;
-            H->log(M, SK_WARN, "creations: player %u asks for species %08X: not found here", guest, instance);
+    Key k{instance, kInfo[kCreature].type, kInfo[kCreature].group};
+    if (in_my_creations(k) && !g_own_sent[guest].count(instance)) {
+        host_species_out(guest, k);
+        if (g_own_sent[guest].count(instance))
             return;
-        }
-        b.recs = old->second; // BUG-0370: a player's replaced creature
-        g_old_served++;
-        H->log(M, SK_INFO, "creations: species %08X is a player's earlier creature (no longer registered): sent from "
-               "its kept records", instance);
+    }
+    Bundle b;
+    if (!collect_species_bundle(k, b)) {
+        g_species_missing++;
+        H->log(M, SK_WARN, "creations: player %u asks for species %08X: not found here", guest, instance);
+        return;
     }
     std::vector<uint8_t> data = pack(b);
     send_bundle(guest, 0, (Kind)kWorldSpecies, instance, data);
@@ -2618,10 +2686,112 @@ static void apply_species(const std::vector<uint8_t>& data)
         return;
     }
     g_species_db[b.key.instance] = db;
+    g_peer_species_asked.erase(b.key.instance);
     g_species_got++;
     record_slot_cache("species_" + hex8(b.key.instance) + ".package", b.recs);
-    H->log(M, SK_INFO, "creations: species %08X of the host's world registered (%u records)", b.key.instance,
-           (unsigned)b.recs.size());
+    void* prof = game::species_by_key({b.key.instance, b.key.type, b.key.group});
+    H->log(M, SK_INFO, "creations: species %08X of the host's world registered (%u records%s)", b.key.instance,
+           (unsigned)b.recs.size(), prof ? "" : ", profile pending");
+}
+
+static bool serve_peer_species(int to, const Key& k)
+{
+    if (!C.sess || !C.sess->connected() || !k.instance || !is_crt(k))
+        return false;
+    Bundle b;
+    if (!collect_species_bundle(k, b))
+        return false;
+    std::vector<uint8_t> data = pack(b);
+    send_bundle(to, C.sess->my_id(), (Kind)kKindPeerSpecies, k.instance, data);
+    g_peer_species_tx++;
+    H->log(M, SK_INFO, "creations: peer species %08X (%u records, %u bytes) -> peer %d", k.instance,
+           (unsigned)b.recs.size(), (unsigned)data.size(), to);
+    return true;
+}
+
+static void apply_peer_species(const std::vector<uint8_t>& data)
+{
+    Bundle b;
+    if (!unpack(data, b) || b.recs.empty() || !is_crt(b.key) || !find_paths())
+        return;
+    if (g_species_db.count(b.key.instance) || in_my_creations(b.key) ||
+        game::species_by_key({b.key.instance, b.key.type, b.key.group}) != nullptr) {
+        g_peer_species_asked.erase(b.key.instance);
+        return;
+    }
+    unsigned miss = ensure_content(b.recs, kMkCreature, "peer species " + trace::hex(b.key.instance));
+    if (miss) {
+        g_parts_refused += miss;
+        H->log(M, SK_WARN, "creations: peer species %08X has %u part(s) this game does not have: not registered",
+               b.key.instance, miss);
+        return;
+    }
+    std::wstring path = g_dir + L"\\species_" + std::to_wstring(b.key.instance) + L".package";
+    void* db = package_for(path, b.recs, kPrioWorld);
+    if (!db) {
+        g_last_error = "cannot write a peer species package";
+        return;
+    }
+    g_species_db[b.key.instance] = db;
+    g_peer_species_asked.erase(b.key.instance);
+    g_peer_species_rx++;
+    record_slot_cache("species_" + hex8(b.key.instance) + ".package", b.recs);
+    void* prof = game::species_by_key({b.key.instance, b.key.type, b.key.group});
+    H->log(M, SK_INFO, "creations: peer species %08X registered (%u records%s)", b.key.instance,
+           (unsigned)b.recs.size(), prof ? "" : ", profile pending");
+}
+
+void share_world_species(const uint32_t key[3])
+{
+    if (!C.sess || !C.sess->connected() || !key || !key[0])
+        return;
+    Key k{key[0], key[1] ? key[1] : kInfo[kCreature].type, key[2] ? key[2] : kInfo[kCreature].group};
+    if (!is_crt(k))
+        return;
+    std::wstring loc;
+    bool have_loc = record_db_location(k, loc) ||
+                    record_db_location({k.instance, kCreatureData, k.group}, loc);
+    if (have_loc && is_base_game_package(loc))
+        return; // base-game premade: every install already has it (still served if explicitly asked)
+    double now = H ? H->time_seconds() : 0.0;
+    auto it = g_peer_species_shared.find(k.instance);
+    if (it != g_peer_species_shared.end() && now - it->second < 60.0)
+        return;
+    if (g_peer_species_shared.size() >= 512 && it == g_peer_species_shared.end())
+        g_peer_species_shared.erase(g_peer_species_shared.begin());
+    if (serve_peer_species(-1, k))
+        g_peer_species_shared[k.instance] = now;
+}
+
+void want_peer_species(const uint32_t key[3])
+{
+    if (!C.sess || !C.sess->connected() || !key || !key[0])
+        return;
+    Key k{key[0], key[1] ? key[1] : kInfo[kCreature].type, key[2] ? key[2] : kInfo[kCreature].group};
+    if (!is_crt(k))
+        return;
+    if (g_species_db.count(k.instance) || game::species_by_key({k.instance, k.type, k.group}) != nullptr)
+        return;
+    double now = H ? H->time_seconds() : 0.0;
+    auto it = g_peer_species_asked.find(k.instance);
+    if (it != g_peer_species_asked.end() && now - it->second < 10.0)
+        return;
+    if (g_peer_species_asked.size() >= 512 && it == g_peer_species_asked.end())
+        g_peer_species_asked.erase(g_peer_species_asked.begin());
+    g_peer_species_asked[k.instance] = now;
+    net::Writer w;
+    w.u8(C.sess->my_id());
+    w.u8(kKindPeerSpeciesAsk);
+    w.u32(k.instance);
+    w.u32(k.type);
+    w.u32(k.group);
+    w.u16(0);
+    if (is_host())
+        C.sess->broadcast_reliable(net::MSG_CREATION, w);
+    else
+        C.sess->send_reliable_to(0, net::MSG_CREATION, w);
+    g_peer_species_asks++;
+    H->log(M, SK_INFO, "creations: peer species %08X missing here: asked peers", k.instance);
 }
 
 // BUG-1293 (found by the Lineages fork, PR #196, its BUG-9231): a host NPC of a host's own creation is keyed here by our
@@ -2674,33 +2844,46 @@ void host_species_out(uint8_t peer, const Key& k)
     auto& sent = g_own_sent[peer];
     if (sent.count(k.instance))
         return; // checked (and sent if ours) already
-    // a premade or a Sporepedia download: the same creation wherever a game has that key (BUG-0724: not in every game,
-    // a Sporepedia cache is per profile; a guest without it asks for it, want_species / serve_species)
-    if (!in_my_creations(k)) {
-        if (key_exists(k))
+    bool mine = in_my_creations(k);
+    if (!mine) {
+        // Non-base packages (Pollination / world DB downloads) are per-profile and may be missing on guests;
+        // send them as kWorldSpecies so guests do not substitute random local Sporepedia creatures.
+        std::wstring loc;
+        bool have_loc = record_db_location(k, loc) ||
+                        record_db_location({k.instance, kCreatureData, k.group}, loc);
+        if (have_loc && !is_base_game_package(loc)) {
+            Bundle b;
+            if (!collect_species_bundle(k, b)) {
+                g_species_missing++;
+                return;
+            }
+            sent.insert(k.instance);
+            std::vector<uint8_t> data = pack(b);
+            send_bundle(peer, 0, (Kind)kWorldSpecies, k.instance, data);
+            g_species_sent++;
+            H->log(M, SK_INFO, "creations: world species %08X (%u records, %u bytes) to player %u", k.instance,
+                   (unsigned)b.recs.size(), (unsigned)data.size(), peer);
+            return;
+        }
+        if (key_exists(k) || key_exists({k.instance, kCreatureData, k.group}))
             sent.insert(k.instance);
         return;
     }
     Bundle b;
-    b.key = k;
-    if (!records_from_game(k, b.recs) || b.recs.empty()) {
+    if (!collect_species_bundle(k, b)) {
         g_species_missing++;
         return; // disk flush race: retry on next call instead of poisoning g_own_sent
     }
     sent.insert(k.instance);
-    // and its creaturedata (the game's cache of the species' abilities and stats, in Pollination):
-    // a guest that has none computes it on first use, and a key first used while a world loaded
-    // left the pack member of it without a species (0xD2C361: coop_creature_desync.py 2026-10-25)
-    std::vector<dbpf::Record> cd;
-    if (records_from_game({k.instance, kCreatureData, k.group}, cd))
-        for (auto& r : cd)
-            if (r.key.type == kCreatureData)
-                b.recs.push_back(std::move(r));
     std::vector<uint8_t> data = pack(b);
     send_bundle(peer, 0, (Kind)kOwnSpecies, k.instance, data);
     g_own_out++;
+    bool has_cd = false;
+    for (const auto& r : b.recs)
+        if (r.key.type == kCreatureData)
+            has_cd = true;
     H->log(M, SK_INFO, "creations: own creation %08X of this world (%u records%s) to player %u", k.instance,
-           (unsigned)b.recs.size(), cd.empty() ? ", no creaturedata" : "", peer);
+           (unsigned)b.recs.size(), has_cd ? "" : ", no creaturedata", peer);
 }
 
 void world_species_out(uint8_t peer, const std::vector<const std::vector<uint8_t>*>& files)
@@ -4136,6 +4319,28 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             serve_design(from, id, total);
         return;
     }
+    if (r.ok() && kind == kKindPeerSpeciesAsk) {
+        Key k{id, total ? total : kInfo[kCreature].type, off ? off : kInfo[kCreature].group};
+        if (id && is_crt(k)) {
+            if (is_host()) {
+                if (owner == from && !serve_peer_species(from, k)) {
+                    net::Writer w;
+                    w.u8(owner);
+                    w.u8(kKindPeerSpeciesAsk);
+                    w.u32(k.instance);
+                    w.u32(k.type);
+                    w.u32(k.group);
+                    w.u16(0);
+                    for (auto& p : C.sess->players())
+                        if (p.id != 0 && p.id != from)
+                            C.sess->send_reliable_to(p.id, net::MSG_CREATION, w);
+                }
+            } else if (from == 0 && owner != C.sess->my_id()) {
+                (void)serve_peer_species(0, k);
+            }
+        }
+        return;
+    }
     if (r.ok() && kind == kDesignNotOwn) {
         if (!is_host() && from == 0 && total < kMkKinds) {
             auto& d = g_designs[{(uint8_t)total, id}];
@@ -4165,9 +4370,10 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         lineage_cells::on_withdraw(owner, from, id);
         return;
     }
+    const bool peer_sp_kind = kind == kKindPeerSpecies;
     if (!r.ok() ||
         (kind >= kKinds && kind != kWorldSpecies && kind != kOwnSpecies && kind != kOwnDesign && !cap_kind &&
-         !lib_kind && kind != kKindLineageCell) ||
+         !lib_kind && kind != kKindLineageCell && !peer_sp_kind) ||
         total > (8u << 20) ||
         (uint64_t)off + n > total)
         return;
@@ -4209,6 +4415,16 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     }
     if (kind == kKindLineageCell) { // BUG-1477: a player's old cell (lineage_cells.cpp registers, keeps and relays it)
         lineage_cells::on_bundle(owner, from, id, std::move(data));
+        return;
+    }
+    if (kind == kKindPeerSpecies) {
+        if (is_host()) {
+            for (auto& p : C.sess->players())
+                if (p.id != 0 && p.id != owner)
+                    send_bundle(p.id, owner, (Kind)kKindPeerSpecies, id, data);
+        }
+        if (owner != C.sess->my_id())
+            apply_peer_species(data);
         return;
     }
     if (is_host()) { // keep it for players joining later and pass it on
@@ -4291,6 +4507,8 @@ void on_session_end()
     g_model_logged.clear();
     g_line_orig_to_shared.clear();
     g_asked.clear();
+    g_peer_species_shared.clear();
+    g_peer_species_asked.clear();
     g_world_missing.clear();
     g_own_sent.clear();
     alias_restore(); // BUG-0200 (before the remap goes)
@@ -4473,8 +4691,9 @@ std::string status()
              g_slot_cache_dbs.size(), g_mounted_cache_key.empty() ? "-" : g_mounted_cache_key.c_str(),
              g_slot_cache_written, g_slot_cache_mounted); // BUG-0996
     s += b;
-    snprintf(b, sizeof b, "  meta_only: fix=%d filled=%u waits=%u refused=%u\n", (int)g_meta_only_fix, g_meta_filled, g_meta_waits,
-             g_meta_refused); // BUG-0802
+    snprintf(b, sizeof b, "  meta_only: fix=%d filled=%u waits=%u refused=%u peer_species tx=%u rx=%u asks=%u\n",
+             (int)g_meta_only_fix, g_meta_filled, g_meta_waits, g_meta_refused,
+             g_peer_species_tx, g_peer_species_rx, g_peer_species_asks); // BUG-0802
     s += b;
     snprintf(b, sizeof b, "  creature mode: %s (host's creation answers=%u)\n", one_creature() ? "host" : "own", g_one_mine);
     s += b;

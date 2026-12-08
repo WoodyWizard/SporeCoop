@@ -1,11 +1,13 @@
 #include "civ.h"
 #include "civ_internal.h"
 #include "civ_rivals.h"
+#include "designs.h"
 #include "i18n.h"
 #include "party_difficulty.h"
 #include "civ_wallet.h"
 #include "own_world.h"
 #include "host_busy.h"
+#include "space_allies.h"
 
 namespace civ {
 
@@ -843,6 +845,11 @@ COOP_FIX("civ.space_planner_closed", "BUG-0902", g_fix_space_planner_closed,
 static bool g_fix_space_city_data = true;
 COOP_FIX("civ.space_city_data", "BUG-0901", g_fix_space_city_data,
          "civ: a Space colony building the mod builds is written into the city's data (kept when the planet is left)");
+// BUG-1627: bidirectional atomic Space colony planner diff (building adds with model keys, moves, sells, and
+// turret adds/removes) on MSG_CIV_CMD kCmdSpacePlannerSync = 12, with 5 s land guard and off-planet persistence.
+static bool g_fix_space_planner_sync = true;
+COOP_FIX("civ.space_planner_sync", "BUG-1627", g_fix_space_planner_sync,
+         "space: sync colony city planner building additions/sales/moves, turrets, and Sporepedia models atomically");
 static uintptr_t a_WriteCityData;
 void host_buildings_tick(double now);
 void host_buildings_strip_city(void* city, std::vector<std::pair<void*, uint32_t>>& saved);
@@ -1160,14 +1167,14 @@ static int SK_THISCALL h_AddBuilding(void* city, void* b, int x)
     void* ret = __builtin_return_address(0);
     int r = o_AddBuilding(city, b, x);
     if (!active() && !g_applying && b && is_guest() && game::mode_id() == modes::kSpace &&
-        (uintptr_t)ret == a_PlannerAddBuildingRet && g_fix_space_planner_send) {
+        (uintptr_t)ret == a_PlannerAddBuildingRet && g_fix_space_planner_send && !g_fix_space_planner_sync) {
         if (g_fix_space_planner_closed)
             space_note_host_build(city, b, -1, true); // BUG-0902: sent by space_tick once the planner kept it
         else
             send_space_build(city, b); // BUG-0751
     }
     if (!active() && !g_applying && b && is_host() && game::mode_id() == modes::kSpace &&
-        (uintptr_t)ret == a_PlannerAddBuildingRet && g_fix_space_planner_relay)
+        (uintptr_t)ret == a_PlannerAddBuildingRet && g_fix_space_planner_relay && !g_fix_space_planner_sync)
         space_note_host_build(city, b, -1, true); // BUG-0884: the host's own planner building
     if (!active() || g_applying || !b)
         return r;
@@ -2996,6 +3003,225 @@ struct SpaceOut {
 static std::vector<SpaceOut> g_space_out;
 static double g_space_place_since;
 
+// BUG-1627: Space colony city planner snapshot (Host and Guest) and held incoming diffs.
+struct SpacePlannerSnap {
+    void* city = nullptr;
+    uint32_t place = 0;
+    net::Vec3 city_pos{};
+    std::vector<civlogic::SpaceSnapBuilding> buildings;
+    std::vector<civlogic::SpaceSnapTurret> turrets;
+};
+struct HeldSpacePlannerSync {
+    uint8_t from = 0;
+    uint32_t world = 0;
+    civlogic::SpacePlannerSyncMsg msg;
+    double tried = 0.0;
+    double next_try = 0.0;
+};
+static SpacePlannerSnap g_space_planner_snap;
+static std::vector<HeldSpacePlannerSync> g_space_planner_held;
+
+static void read_building_raw_key(void* b, uint32_t out[3])
+{
+    out[0] = out[1] = out[2] = 0;
+    if (!b || !skg::readable(b, kBModelKey + 12))
+        return;
+    const uint32_t* mk = &F<uint32_t>(b, kBModelKey);
+    if (!mk[0] || mk[0] == 0xFFFFFFFFu || mk[1] != kBuildingModelType)
+        return;
+    if (auto it = g_bld_rekeyed.find(b); it != g_bld_rekeyed.end() && it->second.ours == mk[0]) {
+        out[0] = it->second.orig[0];
+        out[1] = it->second.orig[1];
+        out[2] = it->second.orig[2];
+        return;
+    }
+    uint32_t raw[3] = {0, 0, 0};
+    if (designs::unremap_host_design(mk[0], raw)) {
+        out[0] = raw[0];
+        out[1] = raw[1];
+        out[2] = raw[2];
+        return;
+    }
+    out[0] = mk[0];
+    out[1] = mk[1];
+    out[2] = mk[2];
+}
+
+static void capture_space_city_state(void* city, std::vector<civlogic::SpaceSnapBuilding>& blds,
+                                     std::vector<civlogic::SpaceSnapTurret>& turrets)
+{
+    blds.clear();
+    turrets.clear();
+    if (!city)
+        return;
+    for (void* bl : vec_of((uint8_t*)city + kCityBuildings)) {
+        uint32_t noun = bl ? game::noun_id(bl) : 0;
+        net::Vec3 p{};
+        if (!bl || !type_for_noun(noun) || !game::object_position(bl, p))
+            continue;
+        civlogic::SpaceSnapBuilding sb;
+        sb.token = (uintptr_t)bl;
+        sb.noun = noun;
+        sb.pos = {p.x, p.y, p.z};
+        read_building_raw_key(bl, sb.model_key);
+        blds.push_back(sb);
+    }
+    for (const auto& [t, p] : turrets_of(city))
+        turrets.push_back({(uintptr_t)t, {p.x, p.y, p.z}});
+}
+
+static void apply_space_building_model(void* b, uint8_t from, const uint32_t model_key[3])
+{
+    if (!b || !model_key[0] || model_key[1] != kBuildingModelType)
+        return;
+    if (is_guest() && from == 0) {
+        bool wait = false;
+        creations::Key hk =
+            creations::host_design({model_key[0], model_key[1], model_key[2]}, creations::kMkBuilding, &wait);
+        if (wait)
+            return; // host_buildings_tick will rekey once the creation finishes arriving
+        creations::Model dm = creations::ensure_model(hk, creations::kMkBuilding);
+        creations::Key target = dm.key.instance ? dm.key : hk;
+        if (!target.instance)
+            return;
+        uint32_t k[3] = {target.instance, target.type, target.group};
+        set_building_key(b, k);
+        if (target.instance != model_key[0])
+            g_bld_rekeyed[b] = BldRekey{{model_key[0], model_key[1], model_key[2]}, target.instance};
+    } else if (creations::key_known({model_key[0], model_key[1], model_key[2]})) {
+        creations::Model dm =
+            creations::ensure_model({model_key[0], model_key[1], model_key[2]}, creations::kMkBuilding);
+        if (dm.key.instance) {
+            uint32_t k[3] = {dm.key.instance, dm.key.type, dm.key.group};
+            set_building_key(b, k);
+        }
+    }
+}
+
+static bool apply_space_planner_sync_here(uint8_t from, const civlogic::SpacePlannerSyncMsg& msg, bool& want_retry)
+{
+    want_retry = false;
+    void* city = local_city_near({msg.city_pos.x, msg.city_pos.y, msg.city_pos.z});
+    if (!city) {
+        want_retry = true;
+        return false;
+    }
+
+    auto find_bld = [&](uint32_t noun, const civlogic::SpaceVec3& want) -> void* {
+        net::Vec3 wp{want.x, want.y, want.z};
+        void* best = nullptr;
+        float bd = 15.0f;
+        void* fb = nullptr;
+        float fbd = 40.0f;
+        for (void* bl : vec_of((uint8_t*)city + kCityBuildings)) {
+            if (!bl || game::noun_id(bl) != noun)
+                continue;
+            net::Vec3 bp{};
+            if (!game::object_position(bl, bp))
+                continue;
+            float d = net::dist(bp, wp);
+            if (d < bd) {
+                bd = d;
+                best = bl;
+            }
+            if (d < fbd) {
+                fbd = d;
+                fb = bl;
+            }
+        }
+        return best ? best : fb;
+    };
+
+    int blds_removed_ok = 0, blds_moved_ok = 0, blds_added_ok = 0;
+    int turrets_removed_ok = 0, turrets_added_ok = 0;
+    std::vector<const civlogic::SpacePlannerMoved*> to_rebuild;
+
+    g_build_from = from;
+    {
+        callguard::Hold applying(g_applying);
+        // 1. Destroys first so freed slots are available for moves and additions.
+        for (const auto& rb : msg.removed) {
+            if (void* b = find_bld(rb.noun, rb.pos)) {
+                thiscall<void>(a_DestroyBuilding, city, b);
+                blds_removed_ok++;
+            }
+        }
+        // 2. Moves: destroy all moved buildings first so slot swaps succeed.
+        for (const auto& mv : msg.moved) {
+            if (void* b = find_bld(mv.noun, mv.from)) {
+                thiscall<void>(a_DestroyBuilding, city, b);
+                to_rebuild.push_back(&mv);
+            }
+        }
+        for (const auto* mv : to_rebuild) {
+            if (build_in_city(city, mv->noun, {mv->to.x, mv->to.y, mv->to.z}, false))
+                blds_moved_ok++;
+            else
+                build_in_city(city, mv->noun, {mv->from.x, mv->from.y, mv->from.z}, false);
+        }
+        // 3. Turret removals.
+        if (a_AddTurret && a_RemoveTurret) {
+            for (const auto& tp : msg.removed_turrets) {
+                auto ts = turrets_of(city);
+                void* best = nullptr;
+                float bd = 12.0f;
+                net::Vec3 want{tp.x, tp.y, tp.z};
+                for (auto& [t, p] : ts) {
+                    float d = net::dist(p, want);
+                    if (d < bd) {
+                        bd = d;
+                        best = t;
+                    }
+                }
+                if (!best && !ts.empty())
+                    best = ts.back().first;
+                if (best) {
+                    thiscall<void>(a_RemoveTurret, city, best, 0);
+                    turrets_removed_ok++;
+                }
+            }
+        }
+        // 4. Building additions with resolved Sporepedia model keys.
+        for (const auto& ab : msg.added) {
+            if (void* b = build_in_city(city, ab.noun, {ab.pos.x, ab.pos.y, ab.pos.z}, false)) {
+                apply_space_building_model(b, from, ab.model_key);
+                blds_added_ok++;
+            }
+        }
+        // 5. Turret additions.
+        int want_add_turrets = (a_AddTurret && a_RemoveTurret)
+                                   ? std::max(0, std::min(32, (int)msg.turret_delta + turrets_removed_ok))
+                                   : 0;
+        for (int i = 0; i < want_add_turrets; i++) {
+            if (o_AddTurret(city))
+                turrets_added_ok++;
+            else
+                break;
+        }
+        // 6. Write live city back into cCityData so leaving the planet / saving preserves everything.
+        space_write_city(city);
+    }
+    g_build_from = -1;
+
+    spacemap::sync_colony_cities_now(msg.place & 0x3FFFFFFFu);
+    g_n.space_planner_sync_applied++;
+    H->log(M, SK_INFO,
+           "civ: space planner sync from player %u on %08X applied: -%d ~%d +%d blds, +%d/-%d turrets (BUG-1627)",
+           (unsigned)from, msg.place, blds_removed_ok, blds_moved_ok, blds_added_ok, turrets_added_ok,
+           turrets_removed_ok);
+    return true;
+}
+
+void note_space_planet_persisted(uint8_t sender, uint32_t planet)
+{
+    size_t before = g_space_planner_held.size();
+    std::erase_if(g_space_planner_held, [&](const HeldSpacePlannerSync& h) {
+        return h.from == sender && (h.msg.place & 0x3FFFFFFFu) == planet;
+    });
+    if (g_space_planner_held.size() < before)
+        g_n.space_planner_sync_persisted += (uint32_t)(before - g_space_planner_held.size());
+}
+
 static uint32_t space_place_now() { return C.space_place ? C.space_place() : 0; }
 
 // the building made in this game's city near cp (not paid: the buyer paid; the shared money follows)
@@ -3116,6 +3342,73 @@ static void space_tick(double now)
         if (is_guest())
             host_buildings_tick(now);
         own_designs_tick(now);
+    }
+    // BUG-1627: atomic Space colony city planner open snapshot & close diff (both Host and Guest).
+    if (g_fix_space_planner_sync && game::mode_id() == modes::kSpace && (place & 0x40000000u)) {
+        void* open = planner_city();
+        if (open && g_space_planner_snap.city != open && city_listed(open)) {
+            g_space_planner_snap = SpacePlannerSnap{};
+            g_space_planner_snap.city = open;
+            g_space_planner_snap.place = place;
+            g_space_planner_snap.city_pos = city_pos(open);
+            capture_space_city_state(open, g_space_planner_snap.buildings, g_space_planner_snap.turrets);
+        } else if (g_space_planner_snap.city && open != g_space_planner_snap.city) {
+            SpacePlannerSnap snap = std::move(g_space_planner_snap);
+            g_space_planner_snap = SpacePlannerSnap{};
+            if (snap.place == place && city_listed(snap.city)) {
+                std::vector<civlogic::SpaceSnapBuilding> after_b;
+                std::vector<civlogic::SpaceSnapTurret> after_t;
+                capture_space_city_state(snap.city, after_b, after_t);
+                civlogic::SpacePlannerSyncMsg msg = civlogic::diff_space_planner(
+                    snap.place, {snap.city_pos.x, snap.city_pos.y, snap.city_pos.z}, snap.buildings, after_b,
+                    snap.turrets, after_t);
+                if (!msg.empty()) {
+                    net::Writer w;
+                    civlogic::write_space_planner_sync(w, msg);
+                    if (is_host())
+                        C.sess->broadcast_reliable(net::MSG_CIV_CMD, w);
+                    else if (is_guest())
+                        C.sess->send_reliable_to(0, net::MSG_CIV_CMD, w);
+                    g_n.space_planner_sync_sent++;
+                    space_write_city(snap.city);
+                    spacemap::sync_colony_cities_now(snap.place & 0x3FFFFFFFu);
+                    H->log(M, SK_INFO,
+                           "civ: space planner sync on %08X sent: -%u ~%u +%u blds, turrets %+d (-%u) (BUG-1627)",
+                           snap.place, (unsigned)msg.removed.size(), (unsigned)msg.moved.size(),
+                           (unsigned)msg.added.size(), (int)msg.turret_delta, (unsigned)msg.removed_turrets.size());
+                }
+            }
+        }
+    } else if (g_space_planner_snap.city) {
+        g_space_planner_snap = SpacePlannerSnap{};
+    }
+    if (!g_space_planner_held.empty()) {
+        uint32_t world = modes::current_world();
+        bool p_open = planner_city() != nullptr;
+        for (size_t i = 0; i < g_space_planner_held.size();) {
+            HeldSpacePlannerSync& h = g_space_planner_held[i];
+            auto act = civlogic::space_planner_hold_step(h.world, world, h.msg.place, place,
+                                                         now - g_space_place_since, p_open, now, h.next_try);
+            if (act == civlogic::SpaceHoldAction::Drop) {
+                g_space_planner_held.erase(g_space_planner_held.begin() + i);
+                continue;
+            }
+            if (act == civlogic::SpaceHoldAction::Wait) {
+                i++;
+                continue;
+            }
+            bool retry = false;
+            bool ok = apply_space_planner_sync_here(h.from, h.msg, retry);
+            if (!ok && retry && (!h.tried || now - h.tried < 60.0)) {
+                h.tried = h.tried ? h.tried : now;
+                h.next_try = now + 2.0;
+                i++;
+                continue;
+            }
+            if (!ok)
+                g_n.space_builds_failed++;
+            g_space_planner_held.erase(g_space_planner_held.begin() + i);
+        }
     }
     if (!g_space_out.empty()) {
         std::vector<void*> cities = place ? all_cities() : std::vector<void*>{};
@@ -3557,6 +3850,29 @@ static bool host_handle_extra_cmd(uint8_t from, net::Reader& r)
 
 void on_message(uint8_t type, uint8_t from, net::Reader& r)
 {
+    if (!active() && type == net::MSG_CIV_CMD && g_ok && r.left()) {
+        net::Reader peek = r;
+        if (peek.u8() == civlogic::kCmdSpacePlannerSync) {
+            r.u8();
+            civlogic::SpacePlannerSyncMsg msg;
+            if (!civlogic::read_space_planner_sync(r, msg))
+                return;
+            g_n.space_planner_sync_in++;
+            if (is_host() && from != 0) {
+                net::Writer rw;
+                civlogic::write_space_planner_sync(rw, msg);
+                C.sess->broadcast_reliable(net::MSG_CIV_CMD, rw, from);
+                if (g_space_planner_held.size() >= 128)
+                    g_space_planner_held.erase(g_space_planner_held.begin());
+                g_space_planner_held.push_back({from, modes::current_world(), std::move(msg), 0.0, 0.0});
+            } else if (is_guest() && from == 0) {
+                if (g_space_planner_held.size() >= 128)
+                    g_space_planner_held.erase(g_space_planner_held.begin());
+                g_space_planner_held.push_back({0, modes::current_world(), std::move(msg), 0.0, 0.0});
+            }
+            return;
+        }
+    }
     if (!active() && type == net::MSG_CIV_CMD && g_ok && is_host() &&
         civlogic::space_build_routed(g_fix_space_build_route, game::mode_id() == modes::kSpace, r.left()) && r.left()) {
         net::Reader peek = r;
@@ -3667,6 +3983,8 @@ void on_session_end()
     g_held.clear(); // BUG-0693
     g_space_held.clear(); // BUG-0766 / BUG-0884
     g_space_out.clear();
+    g_space_planner_snap = SpacePlannerSnap{}; // BUG-1627
+    g_space_planner_held.clear();
     own_designs_session_end(); // BUG-1274 (before BUG-0670's: the culture keys first)
     host_buildings_session_end(); // BUG-0670
     caption_disarm(); // BUG-0224

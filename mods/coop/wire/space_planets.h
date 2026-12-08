@@ -1,4 +1,4 @@
-// MSG_SPACE payloads of space_planets.cpp (kinds 80..81, a shared colony's stored spice, BUG-0537). Rules: wire/common.h.
+// MSG_SPACE payloads of space_planets.cpp (kinds 80..83: shared colony spice, star gen, star species). Rules: wire/common.h.
 #pragma once
 
 #include <utility>
@@ -89,6 +89,23 @@ struct StarGen {
         for (uint32_t& x : tpl)
             x = r.u32();
         return r.ok();
+    }
+};
+
+// K_STAR_SPECIES 83 (host): u32 StarID, wire::Key3 authoritative species key for a tech 2..5 star.
+struct StarSpecies {
+    uint32_t star = 0;
+    wire::Key3 key;
+    void write(net::Writer& w) const
+    {
+        w.u32(star);
+        wire::put_key(w, key);
+    }
+    bool read(net::Reader& r)
+    {
+        star = r.u32();
+        key = wire::get_key(r);
+        return r.ok() && star != 0 && (key.v[0] != 0 || key.v[1] != 0 || key.v[2] != 0);
     }
 };
 

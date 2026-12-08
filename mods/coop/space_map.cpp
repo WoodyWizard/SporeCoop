@@ -31,6 +31,7 @@
 #include "find.h"
 #include "fixes.h"
 #include "own_world.h"
+#include "space_allies.h"
 #include "space_rivals.h"
 #include "world.h"
 
@@ -492,6 +493,8 @@ static void roster_tick(double now)
         g_force_send = false;
         g_last_send = now;
         send_roster(r);
+        if (diff)
+            sync_colony_cities_now();
     }
 }
 
@@ -506,18 +509,35 @@ struct CityAsm {
     size_t got = 0;
     std::vector<uint8_t> d;
 };
-static std::map<std::pair<uint8_t, uint32_t>, CityAsm> g_city_asm; // (sender, planet) -> the parts so far
-static std::map<uint32_t, std::vector<uint8_t>> g_restore_cities; // guest: planet -> its cities from the host
+static std::map<std::pair<uint32_t, uint32_t>, CityAsm> g_city_asm; // ((sender<<8)|to, planet) -> parts so far
+static std::map<uint32_t, std::vector<uint8_t>> g_restore_cities;   // guest: planet -> its cities from the host
 static std::map<uint32_t, uint32_t> g_cities_sent_hash;             // guest: planet -> the cities sent last
-static double g_cities_next;
+static std::map<std::pair<uint8_t, uint32_t>, std::vector<uint8_t>> g_partner_cities; // (owner, planet) -> partner cities blob
+static std::map<uint32_t, uint32_t> g_host_cities_sent_hash;        // host: planet -> last partner-broadcast layout hash
+static std::map<std::pair<uint8_t, uint32_t>, uint32_t> g_relayed_partner_hash; // host: (owner, planet) -> last relayed layout hash
+static std::map<uint32_t, uint32_t> g_host_shared_layout_hash;      // guest: shared planet -> last seen host layout hash
+static std::set<uint32_t> g_edited_shared_planets;                  // guest: shared colonies edited in Space Together
+static std::map<uint32_t, std::pair<uint8_t, std::vector<uint8_t>>> g_pending_shared_apply;
+static bool g_shared_apply_queued = false;
+static double g_cities_next, g_host_cities_next;
 static uint32_t g_cities_serial, g_cities_parts_in, g_cities_kept, g_cities_sent, g_cities_back, g_cities_applied,
-    g_cities_failed;
+    g_cities_failed, g_partner_cities_sent, g_partner_cities_in, g_shared_cities_persisted;
 static uint32_t blob_hash(const std::vector<uint8_t>& d)
 {
     uint32_t h = 0x811C9DC5u;
     for (uint8_t c : d)
         h = (h ^ c) * 0x01000193u;
     return h;
+}
+// Layout-only hash of a colony city blob: ignores ticking spice so unchanged colonies are not rebroadcast every 3 s.
+static uint32_t layout_hash(const std::vector<uint8_t>& d)
+{
+    std::vector<wire::space_map::City> v;
+    if (!wire::space_map::get_cities(d, v) || v.empty())
+        return blob_hash(d);
+    for (auto& c : v)
+        c.spice = 0.0f;
+    return blob_hash(wire::space_map::put_cities(v));
 }
 static void send_cities(uint8_t kind, uint8_t to, uint32_t planet, const std::vector<uint8_t>& blob)
 {
@@ -540,7 +560,8 @@ static void send_cities(uint8_t kind, uint8_t to, uint32_t planet, const std::ve
 // one part; true and `out` when the blob is whole (its hash checked)
 static bool take_part(uint8_t from, const wire::space_map::ColonyPart& m, std::vector<uint8_t>& out)
 {
-    auto& a = g_city_asm[{from, m.planet}];
+    uint32_t asm_key = ((uint32_t)from << 8) | m.to;
+    auto& a = g_city_asm[{asm_key, m.planet}];
     if (m.offset == 0 || a.hash != m.hash || a.total != m.total) {
         a = CityAsm{};
         a.hash = m.hash;
@@ -554,8 +575,51 @@ static bool take_part(uint8_t from, const wire::space_map::ColonyPart& m, std::v
         return false;
     bool ok = blob_hash(a.d) == a.hash;
     out = std::move(a.d);
-    g_city_asm.erase({from, m.planet});
+    g_city_asm.erase({asm_key, m.planet});
     return ok;
+}
+
+static void flush_shared_cities(void*)
+{
+    g_shared_apply_queued = false;
+    if (!spaceext::in_space() || !spaceext::connected()) {
+        g_pending_shared_apply.clear();
+        return;
+    }
+    auto todo = std::move(g_pending_shared_apply);
+    g_pending_shared_apply.clear();
+    for (const auto& [planet, item] : todo) {
+        std::string why = spaceallies::apply_shared_colony_cities(planet, item.second);
+        if (why.empty()) {
+            g_shared_cities_persisted++;
+            civ::note_space_planet_persisted(item.first, planet);
+            if (spaceext::is_host()) {
+                g_host_cities_sent_hash.erase(planet);
+                g_host_cities_next = 0;
+            }
+        }
+    }
+}
+
+const std::vector<uint8_t>* partner_city_blob(uint8_t owner, uint32_t planet)
+{
+    auto it = g_partner_cities.find({owner, planet});
+    return it != g_partner_cities.end() && !it->second.empty() ? &it->second : nullptr;
+}
+
+void sync_colony_cities_now(uint32_t edited_planet)
+{
+    if (spaceext::is_host()) {
+        if (edited_planet)
+            g_host_cities_sent_hash.erase(edited_planet);
+        g_host_cities_next = 0;
+    } else {
+        if (edited_planet) {
+            g_cities_sent_hash.erase(edited_planet);
+            g_edited_shared_planets.insert(edited_planet);
+        }
+        g_cities_next = 0;
+    }
 }
 static std::vector<uint32_t> g_restore;    // guest: the host's list, still to apply
 static bool g_restore_on;
@@ -580,6 +644,14 @@ static void roster_end()
     g_restore_cities.clear(); // BUG-1151
     g_cities_sent_hash.clear();
     g_city_asm.clear();
+    g_partner_cities.clear();
+    g_host_cities_sent_hash.clear();
+    g_relayed_partner_hash.clear();
+    g_host_shared_layout_hash.clear();
+    g_edited_shared_planets.clear();
+    g_pending_shared_apply.clear();
+    g_cities_next = 0;
+    g_host_cities_next = 0;
     for (uint8_t id : ids)
         changed(id);
 }
@@ -777,8 +849,12 @@ static void host_disk_sync()
         bool emptied = g_store.world(spaceext::world_epoch()); // another Space world: its players' colonies are not this one's
         if (g_disk_fix && g_keep_fix)
             g_disk.sync(g_store, emptied, spaceext::in_space()); // E1: what the host's disk keeps for this world
-        if (emptied)
+        if (emptied) {
             g_cities.clear(); // BUG-1151: the cities of another world's colonies
+            g_partner_cities.clear();
+            g_host_cities_sent_hash.clear();
+            g_relayed_partner_hash.clear();
+        }
         if (g_disk_fix && g_keep_fix && g_disk.serial && g_cities_serial != g_disk.serial) { // ... and from the disk
             g_cities_serial = g_disk.serial;
             if (pstore::Store* w = store::world())
@@ -821,20 +897,51 @@ static void kept_tick(double now)
         }
         g_store.tick(now, [&](uint8_t id) { return here.count(id) != 0; },
                      [](spacekept::Entry<std::vector<uint32_t>>& k) { send_kept(k); }); // no answer: again
+        // Broadcast Host's own colony layouts and relay cached Guest colony layouts to all Guests
+        // using K_KEPT_COLONY with m.to = 0x80 | owner_id (zero wire version bump).
+        if (spaceext::colony_cities_on() && spaceext::in_space() && now >= g_host_cities_next) {
+            g_host_cities_next = now + 3.0;
+            if (const Roster* hr = roster_of(0)) {
+                for (const auto& c : hr->colonies) {
+                    std::vector<uint8_t> blob = spaceext::colony_cities(c.planet);
+                    if (blob.empty())
+                        continue;
+                    uint32_t h = layout_hash(blob);
+                    if (g_host_cities_sent_hash[c.planet] == h)
+                        continue;
+                    g_host_cities_sent_hash[c.planet] = h;
+                    send_cities(K_KEPT_COLONY, spaceallies::encode_partner_city_to(0), c.planet, blob);
+                    g_partner_cities_sent++;
+                }
+            }
+            for (const auto& [k, blob] : g_partner_cities) {
+                if (k.first == 0 || blob.empty())
+                    continue;
+                uint32_t h = layout_hash(blob);
+                if (g_relayed_partner_hash[k] == h)
+                    continue;
+                g_relayed_partner_hash[k] = h;
+                send_cities(K_KEPT_COLONY, spaceallies::encode_partner_city_to(k.first), k.second, blob);
+                g_partner_cities_sent++;
+            }
+        }
         return;
     }
     g_win.joined(spaceext::in_space(), spaceext::world_epoch());
-    // BUG-1151 / BUG-1578: my own colonies' cities (and in Space Rivals my emigrated homeworld's cities) to the host
-    if (spaceext::colony_cities_on() && g_keep_fix && !g_restore_on && spaceext::in_space() &&
+    // BUG-1151 / BUG-1578: my own colonies' cities (and Space Together shared colonies edited locally) to the host
+    if (spaceext::colony_cities_on() && !g_restore_on && spaceext::in_space() &&
         g_win.from_host(spaceext::world_epoch()) && now >= g_cities_next) {
-        g_cities_next = now + 10.0;
+        g_cities_next = now + 2.5;
         const Roster* me = roster_of(spaceext::my_id());
         const Roster* host = roster_of(0);
         bool keep_rival_home = g_keep_reload_fix && spacerivals::active();
+        bool shared_mode = !spaceext::rivals() && !spacerivals::active();
         if (me && host)
             for (auto& c : me->colonies) {
-                if ((!keep_rival_home && c.home) || std::any_of(host->colonies.begin(), host->colonies.end(),
-                                                                [&](const Colony& h) { return h.planet == c.planet; }))
+                bool is_host_col = std::any_of(host->colonies.begin(), host->colonies.end(),
+                                               [&](const Colony& h) { return h.planet == c.planet; });
+                bool edited_shared = shared_mode && is_host_col && g_edited_shared_planets.count(c.planet) != 0;
+                if (!edited_shared && ((!keep_rival_home && c.home) || is_host_col))
                     continue;
                 std::vector<uint8_t> blob = spaceext::colony_cities(c.planet);
                 uint32_t h = blob_hash(blob);
@@ -843,6 +950,8 @@ static void kept_tick(double now)
                 g_cities_sent_hash[c.planet] = h;
                 send_cities(K_COLONY, 0, c.planet, blob);
                 g_cities_sent++;
+                if (edited_shared)
+                    g_edited_shared_planets.erase(c.planet);
             }
     }
     if (!g_restore_on || !spaceext::in_space() || spaceext::world_epoch() == g_win.join)
@@ -931,7 +1040,9 @@ static std::string kept_status()
          " parts_in=" + std::to_string(g_cities_parts_in) + " got=" + std::to_string(g_cities_kept) + " sent=" +
          std::to_string(g_cities_sent) + " back=" + std::to_string(g_cities_back) + " applied=" +
          std::to_string(g_cities_applied) + " failed=" + std::to_string(g_cities_failed) + " pending=" +
-         std::to_string(g_restore_cities.size()) + "\n";
+         std::to_string(g_restore_cities.size()) + " partner=" + std::to_string(g_partner_cities.size()) +
+         " partner_sent=" + std::to_string(g_partner_cities_sent) + " partner_in=" +
+         std::to_string(g_partner_cities_in) + " shared_persisted=" + std::to_string(g_shared_cities_persisted) + "\n";
     for (auto& [n, k] : g_store.entries()) {
         snprintf(b, sizeof b, "  kept '%s' id=%d restoring=%d colonies=%u:", k.name.c_str(), k.id == spacekept::kNoId ? -1 : k.id,
                  (int)k.restoring, (unsigned)k.value.size());
@@ -1006,8 +1117,22 @@ static uint32_t g_tag_clicks, g_trips, g_trip_cost, g_frames_drawn, g_frames_cov
 static std::map<uint8_t, size_t> g_col_pick; // the Space page: which colony of a partner is shown
 // BUG-0422: the departed player's roster and colonies were shown for a newcomer under its id, and the newcomer
 // (already "seen") was not sent everybody's rosters
-PLAYER_STATE("space_map", [](uint8_t id) { g_rosters.erase(id); g_pending.erase(id); g_players.erase(id); g_col_pick.erase(id); },
-             [](uint8_t id) -> size_t { return g_rosters.count(id) + g_pending.count(id) + g_players.count(id) + g_col_pick.count(id); });
+PLAYER_STATE(
+    "space_map",
+    [](uint8_t id) {
+        g_rosters.erase(id);
+        g_pending.erase(id);
+        g_players.erase(id);
+        g_col_pick.erase(id);
+        std::erase_if(g_partner_cities, [&](const auto& kv) { return kv.first.first == id; });
+        std::erase_if(g_relayed_partner_hash, [&](const auto& kv) { return kv.first.first == id; });
+    },
+    [](uint8_t id) -> size_t {
+        size_t pc = 0;
+        for (const auto& kv : g_partner_cities)
+            pc += (kv.first.first == id);
+        return g_rosters.count(id) + g_pending.count(id) + g_players.count(id) + g_col_pick.count(id) + pc;
+    });
 
 static int context() { return a_Context ? cdecl_call<int>(a_Context) : -1; }
 
@@ -1733,11 +1858,16 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
 {
     if (kind == K_ROSTER)
         on_roster(origin, r);
-    else if (kind == K_ROSTER_REQ)
+    else if (kind == K_ROSTER_REQ) {
         g_force_send = true;
-    else if (kind == K_KEPT || kind == K_KEPT_DONE)
+        if (spaceext::is_host()) {
+            g_host_cities_sent_hash.clear();
+            g_relayed_partner_hash.clear();
+            g_host_cities_next = 0;
+        }
+    } else if (kind == K_KEPT || kind == K_KEPT_DONE)
         on_kept(origin, r, kind == K_KEPT_DONE);
-    else if ((kind == K_COLONY || kind == K_KEPT_COLONY) && spaceext::colony_cities_on() && g_keep_fix) { // BUG-1151
+    else if ((kind == K_COLONY || kind == K_KEPT_COLONY) && spaceext::colony_cities_on()) { // BUG-1151
         wire::space_map::ColonyPart m;
         std::vector<uint8_t> blob;
         if (!m.read(r))
@@ -1745,16 +1875,67 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         if (kind == K_COLONY && spaceext::is_host() && m.to == 0 && origin != spaceext::my_id()) {
             if (!take_part(origin, m, blob))
                 return;
-            std::string key = spaceext::kept_key(origin);
-            auto it = g_store.entries().find(key); // (no bind: the roster's first report decides the restore)
-            bool restoring = it != g_store.entries().end() && it->second.restoring;
-            if (!key.empty() && !restoring) {
-                g_cities[key][m.planet] = std::move(blob);
-                g_cities_kept++;
+            const Roster* hr = roster_of(0);
+            bool is_host_col = hr && std::any_of(hr->colonies.begin(), hr->colonies.end(),
+                                                 [&](const Colony& c) { return c.planet == m.planet; });
+            if (is_host_col && !spaceext::rivals() && !spacerivals::active()) {
+                // Guest edited a shared Space Together colony: persist into Host's cPlanetRecord when off-planet
+                // so saving and reloading never loses Guest builds.
+                g_pending_shared_apply[m.planet] = {origin, std::move(blob)};
+                if (!g_shared_apply_queued) {
+                    g_shared_apply_queued = true;
+                    H->run_outside_frame(flush_shared_cities, nullptr);
+                }
+                return;
             }
-        } else if (kind == K_KEPT_COLONY && !spaceext::is_host() && m.to == spaceext::my_id() && origin == 0) {
-            if (take_part(0, m, blob))
-                g_restore_cities[m.planet] = std::move(blob);
+            if (g_keep_fix) {
+                std::string key = spaceext::kept_key(origin);
+                auto it = g_store.entries().find(key); // (no bind: the roster's first report decides the restore)
+                bool restoring = it != g_store.entries().end() && it->second.restoring;
+                if (!key.empty() && !restoring) {
+                    g_cities[key][m.planet] = blob;
+                    g_cities_kept++;
+                }
+            }
+            uint32_t h = layout_hash(blob);
+            g_partner_cities[{origin, m.planet}] = blob;
+            g_partner_cities_in++;
+            spaceallies::on_partner_cities_updated(origin, m.planet);
+            if (g_relayed_partner_hash[{origin, m.planet}] != h) {
+                g_relayed_partner_hash[{origin, m.planet}] = h;
+                send_cities(K_KEPT_COLONY, spaceallies::encode_partner_city_to(origin), m.planet, blob);
+                g_partner_cities_sent++;
+            }
+        } else if (kind == K_KEPT_COLONY && !spaceext::is_host() && origin == 0) {
+            uint8_t owner = 0;
+            if (spaceallies::is_partner_city_broadcast(m.to, owner)) {
+                if (!take_part(0, m, blob))
+                    return;
+                if (owner == spaceext::my_id())
+                    return;
+                uint32_t lh = layout_hash(blob);
+                g_partner_cities[{owner, m.planet}] = blob;
+                g_partner_cities_in++;
+                spaceallies::on_partner_cities_updated(owner, m.planet);
+                if (owner == 0 && !spaceext::rivals() && !spacerivals::active()) {
+                    const Roster* mr = roster_of(spaceext::my_id());
+                    bool is_shared = mr && std::any_of(mr->colonies.begin(), mr->colonies.end(),
+                                                       [&](const Colony& c) { return c.planet == m.planet; });
+                    auto prev = g_host_shared_layout_hash.find(m.planet);
+                    bool changed_after_join = (prev != g_host_shared_layout_hash.end() && prev->second != lh);
+                    g_host_shared_layout_hash[m.planet] = lh;
+                    if (is_shared && changed_after_join) {
+                        g_pending_shared_apply[m.planet] = {0, std::move(blob)};
+                        if (!g_shared_apply_queued) {
+                            g_shared_apply_queued = true;
+                            H->run_outside_frame(flush_shared_cities, nullptr);
+                        }
+                    }
+                }
+            } else if (g_keep_fix && m.to == spaceext::my_id()) {
+                if (take_part(0, m, blob))
+                    g_restore_cities[m.planet] = std::move(blob);
+            }
         }
     }
 }

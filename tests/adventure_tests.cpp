@@ -413,6 +413,200 @@ static void test_content_identity_and_host_adv()
     }
 }
 
+static void test_two_pass_pairing()
+{
+    printf("adventure: two-pass pairing (12 m pass 1, 250 m exact fallback pass 2) and act grace reset\n");
+    using namespace adventure;
+    ActorPairing ap;
+
+    // Pass 1 must let close host actor H2 (at x=100) claim L2 (at x=102, 2 m away)
+    // before Pass 2 lets far host actor H1 (at x=0) claim L1 (at x=180, 180 m away).
+    // L3 (at x=251) is > 250 m from H3 (at x=0) and must be rejected.
+    // L4 (wrong class) and L5 (wrong marker) and L6 (dead) must be rejected.
+    std::vector<LocalCandidate> locals = {
+        {201, 0xAAAAu, 4, {180.f, 0.f, 0.f}, false}, // 180 m from H1 (eligible in Pass 2)
+        {202, 0xAAAAu, 4, {102.f, 0.f, 0.f}, false}, // 2 m from H2 (must be claimed in Pass 1!)
+        {203, 0xBBBBu, 7, {251.f, 0.f, 0.f}, false}, // 251 m (> 250 m limit)
+        {204, 0xBBBBu, 8, {5.f, 0.f, 0.f}, false},   // wrong class_id
+        {205, 0xCCCCu, 7, {5.f, 0.f, 0.f}, false},   // wrong marker_hash
+        {206, 0xBBBBu, 7, {1.f, 0.f, 0.f}, true},    // dead
+        {207, 0xDDDDu, 9, {250.f, 0.f, 0.f}, false}, // exactly 250 m (accepted in Pass 2)
+    };
+    std::vector<HostCandidate> hosts = {
+        {9001, 0xAAAAu, 4, {0.f, 0.f, 0.f}},   // far from both 202 (102 m) and 201 (180 m)
+        {9002, 0xAAAAu, 4, {100.f, 0.f, 0.f}}, // close to 202 (2 m) -> wins 202 in Pass 1
+        {9003, 0xBBBBu, 7, {0.f, 0.f, 0.f}},   // 203 is 251 m away; 204/205/206 invalid -> unpaired
+        {9004, 0xDDDDu, 9, {0.f, 0.f, 0.f}},   // 207 is exactly 250 m away -> pairs in Pass 2
+    };
+
+    ap.pair_batch(hosts, locals);
+    CHECK(ap.local_for_host(9002) == 202);
+    CHECK(ap.local_for_host(9001) == 201);
+    CHECK(ap.local_for_host(9003) == 0);
+    CHECK(ap.local_for_host(9004) == 207);
+
+    // Act transition grace reset clears unpaired_since timers
+    ap.note_stream_rx(10.0);
+    ap.note_stream_rx(14.0); // warmed
+    CHECK(ap.collect_expired_unpaired(14.0, locals).empty());
+    CHECK(!ap.unpaired_since.empty());
+    ap.reset_unpaired_timers();
+    CHECK(ap.unpaired_since.empty());
+    // Must wait full 5 s again after reset
+    ap.note_stream_rx(18.0);
+    CHECK(ap.collect_expired_unpaired(18.0, locals).empty());
+    ap.note_stream_rx(22.9);
+    CHECK(ap.collect_expired_unpaired(22.9, locals).empty());
+    ap.note_stream_rx(23.0);
+    CHECK(!ap.collect_expired_unpaired(23.0, locals).empty());
+
+    // force_pair immediately binds a spawned local creature and clears its unpaired timer
+    ap.force_pair(9003, 203);
+    CHECK(ap.local_for_host(9003) == 203 && ap.host_for_local(203) == 9003);
+    CHECK(ap.unpaired_since.count(203) == 0);
+}
+
+static void test_unpaired_host_tracker()
+{
+    printf("adventure: UnpairedHostTracker 1.0 s grace window, rate limit, cooldown, and clear\n");
+    using namespace adventure;
+    UnpairedHostTracker tr;
+
+    auto make_sample = [](uint32_t hk, int32_t cls, float hp, uint8_t flags = 0) {
+        wire::adventure::ActorSample s;
+        s.host_key = hk;
+        s.marker_hash = 0x1000u + hk;
+        s.class_id = cls;
+        s.pos[0] = (float)hk;
+        s.hp = hp;
+        s.max_hp = 100.f;
+        s.flags = flags;
+        return s;
+    };
+
+    // Dead or invalid samples are ignored
+    tr.note_unpaired(make_sample(0, 1, 50.f), 100, 10.0);
+    tr.note_unpaired(make_sample(1, -1, 50.f), 100, 10.0);
+    tr.note_unpaired(make_sample(2, 1, 0.f), 100, 10.0);
+    tr.note_unpaired(make_sample(3, 1, 50.f, wire::adventure::kActorFlagDead), 100, 10.0);
+    CHECK(tr.size() == 0);
+
+    // Add 3 live unpaired actors staggered slightly
+    tr.note_unpaired(make_sample(10, 2, 80.f), 100, 10.0);
+    tr.note_unpaired(make_sample(11, 2, 80.f), 100, 10.1);
+    tr.note_unpaired(make_sample(12, 2, 80.f), 100, 10.2);
+    CHECK(tr.size() == 3);
+
+    // Before 1.0 s grace window elapses, nothing is ready
+    tr.note_unpaired(make_sample(10, 2, 75.f), 190, 10.95);
+    CHECK(tr.collect_ready(10.95, 2).empty());
+
+    // At t = 11.25 all three have >= 1.0 s elapsed; max_count = 2 yields oldest two (10, 11)
+    auto r1 = tr.collect_ready(11.25, 2);
+    CHECK(r1.size() == 2 && r1[0].host_key == 10 && r1[1].host_key == 11);
+    CHECK(std::fabs(r1[0].hp - 75.f) < 1e-4f);
+
+    // Next frame (t = 11.30): 10 and 11 are on cooldown (3.0 s), so only 12 is returned
+    auto r2 = tr.collect_ready(11.30, 2);
+    CHECK(r2.size() == 1 && r2[0].host_key == 12);
+
+    // Still on cooldown at t = 14.0 (2.75 s since 11.25)
+    tr.note_unpaired(make_sample(10, 2, 70.f), 400, 14.0);
+    tr.note_unpaired(make_sample(11, 2, 70.f), 400, 14.0);
+    tr.note_unpaired(make_sample(12, 2, 70.f), 400, 14.0);
+    CHECK(tr.collect_ready(14.0, 2).empty());
+
+    // Mark 10 paired and 11 dead (via dead sample) -> removed immediately
+    tr.mark_paired(10);
+    tr.note_unpaired(make_sample(11, 2, 0.f, wire::adventure::kActorFlagDead), 410, 14.1);
+    CHECK(!tr.contains(10) && !tr.contains(11) && tr.contains(12));
+
+    // After cooldown expires for 12 (11.30 + 3.0 = 14.30), 12 is eligible for retry
+    auto r3 = tr.collect_ready(14.35, 2);
+    CHECK(r3.size() == 1 && r3[0].host_key == 12 && r3[0].attempts == 2);
+
+    // Stale entry not seen for > 5 s is pruned automatically
+    CHECK(tr.collect_ready(20.0, 2).empty());
+    CHECK(tr.size() == 0);
+}
+
+static void test_guest_journal_host_state_gate()
+{
+    printf("adventure: GuestJournal::next_action requires host_state == 3 before jumping acts\n");
+    using namespace adventure;
+    wire::Key3 mission{{0x12345678u, 0x366A930Du, 0x408A0000u}};
+
+    // Case 1: Late-join welcome ahead of local_act with host_state != 3 (intro state 1 or ended state 6)
+    GuestJournal gj;
+    CHECK(gj.on_welcome(mission, 0x201u, 2, 1, 0));
+    CHECK(gj.next_action(0, 3).kind == GuestJournal::ActionKind::None);
+    CHECK(!gj.on_welcome(mission, 0x201u, 2, 6, 0));
+    CHECK(gj.next_action(0, 3).kind == GuestJournal::ActionKind::None);
+    // Once host enters playing state 3, JumpToAct fires
+    CHECK(!gj.on_welcome(mission, 0x201u, 2, 3, 0));
+    auto j1 = gj.next_action(0, 3);
+    CHECK(j1.kind == GuestJournal::ActionKind::JumpToAct && j1.target_act == 2);
+
+    // Case 2: Pending Act entry and Goal entry ahead of local_act blocked while host_state != 3
+    GuestJournal gj2;
+    CHECK(gj2.on_welcome(mission, 0x202u, 0, 1, 0));
+    JournalEntry act_e;
+    act_e.seq = 1;
+    act_e.kind = EntryKind::Act;
+    act_e.act = 1;
+    CHECK(gj2.enqueue(act_e));
+    JournalEntry goal_e;
+    goal_e.seq = 2;
+    goal_e.kind = EntryKind::Goal;
+    goal_e.goal = {2, 0, 2, 5, 0, 1, 0, 1};
+    CHECK(gj2.enqueue(goal_e));
+
+    // Host state 1 -> blocked
+    CHECK(gj2.next_action(0, 3).kind == GuestJournal::ActionKind::None);
+    // Host state 5 -> blocked
+    gj2.on_welcome(mission, 0x202u, 1, 5, 2);
+    CHECK(gj2.next_action(0, 3).kind == GuestJournal::ActionKind::None);
+    // Host state 3 -> Act jump allowed
+    gj2.on_welcome(mission, 0x202u, 1, 3, 2);
+    auto j2 = gj2.next_action(0, 3);
+    CHECK(j2.kind == GuestJournal::ActionKind::JumpToAct && j2.target_act == 1);
+    // After reaching act 1, seq 1 is consumed and seq 2 (goal in act 2) needs JumpToAct(2); verify host_state != 3 blocks it too
+    gj2.on_welcome(mission, 0x202u, 2, 6, 2);
+    CHECK(gj2.next_action(1, 3).kind == GuestJournal::ActionKind::None);
+    gj2.on_welcome(mission, 0x202u, 2, 3, 2);
+    auto j3 = gj2.next_action(1, 3);
+    CHECK(j3.kind == GuestJournal::ActionKind::JumpToAct && j3.target_act == 2);
+}
+
+static void test_should_guest_restart_for_new_run()
+{
+    printf("adventure: should_guest_restart_for_new_run decision table\n");
+    using namespace adventure;
+
+    // Win/loss screens (state 5 or 6) always restart
+    CHECK(should_guest_restart_for_new_run(5, false, 0, 0, 0));
+    CHECK(should_guest_restart_for_new_run(6, false, 0, 0, 0));
+
+    // Dead avatar restarts even if local_state is still 3 (SetState(6) was held)
+    CHECK(should_guest_restart_for_new_run(3, true, 0, 0, 0));
+    CHECK(should_guest_restart_for_new_run(1, true, 0, 0, 0));
+
+    // Act regression restarts (guest ahead of host act)
+    CHECK(should_guest_restart_for_new_run(3, false, 1, 0, 0));
+    CHECK(should_guest_restart_for_new_run(3, false, 2, 0, 1));
+
+    // Completed goals/acts > 0 restarts even at act 0
+    CHECK(should_guest_restart_for_new_run(3, false, 0, 1, 0));
+    CHECK(should_guest_restart_for_new_run(1, false, 0, 2, 0));
+
+    // Fresh guest at act 0 with 0 completed and alive avatar does NOT restart (state 0, 1, or 3)
+    CHECK(!should_guest_restart_for_new_run(0, false, 0, 0, 0));
+    CHECK(!should_guest_restart_for_new_run(1, false, 0, 0, 0));
+    CHECK(!should_guest_restart_for_new_run(3, false, 0, 0, 0));
+    CHECK(!should_guest_restart_for_new_run(3, false, 0, 0, 2)); // host ahead: jump acts instead of restart
+    CHECK(!should_guest_restart_for_new_run(0, false, -1, 0, 0));
+}
+
 int main()
 {
     test_marker_sig();
@@ -421,6 +615,10 @@ int main()
     test_captain_scale_and_compat();
     test_wire_codecs();
     test_content_identity_and_host_adv();
+    test_two_pass_pairing();
+    test_unpaired_host_tracker();
+    test_guest_journal_host_state_gate();
+    test_should_guest_restart_for_new_run();
     printf(g_fail ? "adventure_tests: FAILED (%d)\n" : "adventure_tests: ALL OK\n", g_fail);
     return g_fail ? 1 : 0;
 }

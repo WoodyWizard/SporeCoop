@@ -28,9 +28,11 @@
 #include <set>
 
 #include "creations.h"
+#include "designs.h"
 #include "game.h"
 #include "modes.h"
 #include "savestrip.h"
+#include "space_allies.h"
 #include "space_ext.h"
 #include "species_line.h"
 #include "store.h"
@@ -83,6 +85,8 @@ struct PlanetSnap {
     size_t civ_before;            // cCivData vector size before the mirror
     std::vector<void*> civ;       // the cCivData the mirror added (kept for the next apply)
     bool own = false;             // BUG-0543: a colony in my own star system: cities of my empire
+    bool kept_host_home = false;  // BUG-1626: kept original civ[0] on relinquished host home/colony
+    uint32_t city_blob_hash = 0;  // last partner city layout blob applied to this mirrored planet
 };
 
 struct Mirror {
@@ -110,6 +114,8 @@ struct Mirror {
     uint32_t species_key_seen = 0;
     uint32_t ufo_key_seen = 0;
     uint32_t ufo_set[3] = {};
+    size_t host_culture_seen = 0;
+    bool host_culture_pending = false;
     std::map<uint32_t, std::array<uint32_t, 3>> culture_orig;
     std::map<uint32_t, std::array<uint32_t, 3>> culture_set;
 };
@@ -217,10 +223,29 @@ static void* loaded_planet(void* rec)
 }
 static void planet_set_pol(void* rec, uint32_t pol)
 {
+    // BUG-1626: never call SetPoliticalID(0xFFFFFFFFu) on a loaded cPlanet: it calls ConvertPlanetOwner
+    // (0x00C73940) which overwrites star+0x54 and civ[0]+0x14 with 0xFFFFFFFF.
+    if (pol == 0xFFFFFFFFu)
+        return;
     void* p = loaded_planet(rec);
     if (p && readable((uint8_t*)p + 0xD4, 0x34))
         vcall<void>((uint8_t*)p + 0xD4, 0x48 / 4, pol); // cGameData::SetPoliticalID
 }
+
+static uint32_t blob_fnv1a(const std::vector<uint8_t>& b)
+{
+    if (b.empty())
+        return 0;
+    uint32_t h = 2166136261u;
+    for (uint8_t c : b) {
+        h ^= c;
+        h *= 16777619u;
+    }
+    return h ? h : 1u;
+}
+
+static std::string cities_apply_into(void* rec, void* civ, const std::vector<uint8_t>& blob, bool check_active,
+                                     bool preserve_spice);
 
 static void str_assign(void* s, const std::u16string& v)
 {
@@ -389,6 +414,8 @@ static void reset_empire(Mirror& m)
     m.species_key_seen = 0;
     m.ufo_key_seen = 0;
     memset(m.ufo_set, 0, sizeof m.ufo_set);
+    m.host_culture_seen = 0;
+    m.host_culture_pending = false;
     m.culture_orig.clear();
     m.culture_set.clear();
     g_reload_resets++;
@@ -489,17 +516,20 @@ static void restore_planet(Mirror& m, uint32_t id)
         s.civ.assign(civ.begin() + std::min(s.civ_before, civ.size()), civ.end());
         void** b = F<void**>(rec, 0x15C);
         F<void**>(rec, 0x160) = b + std::min(s.civ_before, civ.size());
-        if (m.id == 0 && spacerivals::is_relinquished_host_home(id) && s.civ_before > 0) {
+        if (should_restore_host_home_civ(s.kept_host_home, m.id, spacerivals::is_relinquished_host_home(id),
+                                         s.civ_before)) {
             uint32_t mp = my_pol();
             for (size_t i = 0; i < std::min(s.civ_before, civ.size()); i++)
                 if (readable(civ[i], 0x18))
                     F<uint32_t>(civ[i], 0x14) = mp;
         }
+        s.kept_host_home = false;
         if (s.own)
             remove_colony(rec);
         F<uint32_t>(rec, 0x194) = s.tech;
         F<uint32_t>(rec, 0x2C) = s.flags;
-        planet_set_pol(rec, s.own ? my_pol() : 0xFFFFFFFFu); // (the planets of a star of mine carry my pol)
+        if (restore_planet_pol_needed(s.own))
+            planet_set_pol(rec, my_pol()); // (the planets of a star of mine carry my pol; never pass 0xFFFFFFFFu)
     }
 }
 
@@ -635,14 +665,31 @@ static void add_planet(Mirror& m, void* rec)
     s.civ_before = ptr_vec((uint8_t*)rec + 0x15C, 64).size();
     cdecl_call<void>(a_PlanetTech, rec, 5);
     bool keep_host_home = (m.id == 0 && spacerivals::is_relinquished_host_home(id) && s.civ_before > 0);
+    s.kept_host_home = keep_host_home;
+    const std::vector<uint8_t>* pblob = m.id < net::kMaxPlayers ? spacemap::partner_city_blob(m.id, id) : nullptr;
+    uint32_t pblob_hash = pblob ? blob_fnv1a(*pblob) : 0u;
     if (keep_host_home) {
         F<uint32_t>(rec, 0x2C) |= 0x40;
+        if (pblob && pblob_hash != s.city_blob_hash) {
+            auto c0 = ptr_vec((uint8_t*)rec + 0x15C, 64);
+            if (!c0.empty() && cities_apply_into(rec, c0[0], *pblob, true, false).empty())
+                s.city_blob_hash = pblob_hash;
+        }
     } else if (!s.civ.empty()) { // the cities of the last apply
         for (void* c : s.civ)
             thiscall<void>(a_AddCivData, rec, c);
         F<uint32_t>(rec, 0x2C) |= 0x40;
+        if (pblob && pblob_hash != s.city_blob_hash &&
+            cities_apply_into(rec, s.civ[0], *pblob, true, false).empty())
+            s.city_blob_hash = pblob_hash;
     } else {
         cdecl_call<void>(a_FillPlanet, rec, 5); // cCivData of the star's empire + its cCityData
+        if (pblob) {
+            auto cnew = ptr_vec((uint8_t*)rec + 0x15C, 64);
+            if (cnew.size() > s.civ_before &&
+                cities_apply_into(rec, cnew[s.civ_before], *pblob, false, false).empty())
+                s.city_blob_hash = pblob_hash;
+        }
         spacerivals::sanitize_planet_cities(rec); // BUG-1617: FillPlanetDataForTechLevel leaves pos=(0,0,0) -> 0x00BBD808
     }
     auto civ = ptr_vec((uint8_t*)rec + 0x15C, 64);
@@ -664,6 +711,7 @@ static void add_planet_own(Mirror& m, void* rec)
         return;
     s.on = true;
     s.own = true;
+    s.kept_host_home = false;
     if (s.rec != rec) {
         if (g_snap_world_fix && s.rec && !s.civ.empty()) { // BUG-0838: the kept cities are the other record's
             s.civ.clear();
@@ -678,12 +726,23 @@ static void add_planet_own(Mirror& m, void* rec)
     s.flags = F<uint32_t>(rec, 0x2C);
     s.civ_before = ptr_vec((uint8_t*)rec + 0x15C, 64).size();
     cdecl_call<void>(a_PlanetTech, rec, 5);
+    const std::vector<uint8_t>* pblob = m.id < net::kMaxPlayers ? spacemap::partner_city_blob(m.id, id) : nullptr;
+    uint32_t pblob_hash = pblob ? blob_fnv1a(*pblob) : 0u;
     if (!s.civ.empty()) {
         for (void* c : s.civ)
             thiscall<void>(a_AddCivData, rec, c);
         F<uint32_t>(rec, 0x2C) |= 0x40;
+        if (pblob && pblob_hash != s.city_blob_hash &&
+            cities_apply_into(rec, s.civ[0], *pblob, true, false).empty())
+            s.city_blob_hash = pblob_hash;
     } else {
         cdecl_call<void>(a_FillPlanet, rec, 5); // cCivData of the star's empire (mine) + its cCityData
+        if (pblob) {
+            auto cnew = ptr_vec((uint8_t*)rec + 0x15C, 64);
+            if (cnew.size() > s.civ_before &&
+                cities_apply_into(rec, cnew[s.civ_before], *pblob, false, false).empty())
+                s.city_blob_hash = pblob_hash;
+        }
         spacerivals::sanitize_planet_cities(rec); // BUG-1617: FillPlanetDataForTechLevel leaves pos=(0,0,0) -> 0x00BBD808
     }
     uint32_t pol = my_pol();
@@ -802,18 +861,16 @@ static void apply_mirror_appearance(Mirror& m, bool force_species)
     }
 
     if (m.id < net::kMaxPlayers && a_PickCreation && readable((uint8_t*)m.emp + 0x108, 0x20)) {
-        for (uint32_t did : species::design_ids(m.id)) {
-            creations::Key dk = species::design(m.id, did);
-            if (!dk.instance || !creations::key_known(dk))
-                continue;
-            creations::ModelKind mk = dk.type == 0x2399BE55u ? creations::kMkBuilding : creations::kMkVehicle;
-            creations::Model dm = creations::ensure_model(dk, mk);
-            if (!dm.key.instance)
-                continue;
-            std::array<uint32_t, 3> want_k = {dm.key.instance, dm.key.type, dm.key.group};
+        std::set<uint32_t> active_dids;
+        auto write_design = [&](uint32_t did, const creations::Key& resolved, creations::ModelKind mk) {
+            creations::Model dm = creations::ensure_model(resolved, mk);
+            creations::Key target = dm.key.instance ? dm.key : resolved;
+            if (!target.instance)
+                return;
+            std::array<uint32_t, 3> want_k = {target.instance, target.type, target.group};
             uint32_t* slot = thiscall<uint32_t*>(a_PickCreation, (uint8_t*)m.emp + 0x108, did);
             if (!readable(slot, 12))
-                continue;
+                return;
             if (!m.culture_orig.count(did))
                 m.culture_orig[did] = {slot[0], slot[1], slot[2]};
             if (slot[0] != want_k[0] || slot[1] != want_k[1] || slot[2] != want_k[2]) {
@@ -822,12 +879,39 @@ static void apply_mirror_appearance(Mirror& m, bool force_species)
                 slot[2] = want_k[2];
                 m.culture_set[did] = want_k;
             }
+            active_dids.insert(did);
+        };
+        for (uint32_t did : species::design_ids(m.id)) {
+            creations::Key dk = species::design(m.id, did);
+            if (!dk.instance || !creations::key_known(dk))
+                continue;
+            creations::ModelKind mk = dk.type == 0x2399BE55u ? creations::kMkBuilding : creations::kMkVehicle;
+            write_design(did, dk, mk);
+        }
+        // Host's building/vehicle designs come from wsync civ_design (designs::host_culture()), not species::design_ids(0).
+        if (m.id == 0 && !spaceext::is_host()) {
+            const auto hc = designs::host_culture();
+            m.host_culture_seen = hc.size();
+            m.host_culture_pending = false;
+            for (const auto& w : hc) {
+                if (!w.v[0] || active_dids.count(w.key))
+                    continue;
+                bool is_bld = (w.v[1] == 0x2399BE55u) || w.key == 0x99E92F05u || w.key == 0x4E3F7777u ||
+                              w.key == 0x47C10953u || w.key == 0x72C49181u;
+                creations::ModelKind mk = is_bld ? creations::kMkBuilding : creations::kMkVehicle;
+                bool wait = false;
+                creations::Key resolved = creations::host_design({w.v[0], w.v[1], w.v[2]}, mk, &wait);
+                if (wait) {
+                    m.host_culture_pending = true;
+                    continue;
+                }
+                write_design(w.key, resolved, mk);
+            }
         }
         // Restore any design entry that the partner cleared or that is no longer active (e.g. host mode).
         for (auto it = m.culture_set.begin(); it != m.culture_set.end();) {
             uint32_t did = it->first;
-            creations::Key dk = species::design(m.id, did);
-            if (dk.instance && creations::key_known(dk)) {
+            if (active_dids.count(did) || (m.id == 0 && m.host_culture_pending)) {
                 ++it;
                 continue;
             }
@@ -915,6 +999,32 @@ static void apply(Mirror& m)
     }
     for (void* rec : own_todo)
         add_planet_own(m, rec);
+    // Apply updated partner city layouts off-planet so landing on an already-mirrored colony reflects latest buildings/turrets.
+    if (m.id < net::kMaxPlayers) {
+        for (auto& [pid, ps] : m.planets) {
+            if (!ps.on || !ps.rec || (ap && ap == ps.rec))
+                continue;
+            const std::vector<uint8_t>* pblob = spacemap::partner_city_blob(m.id, pid);
+            if (!pblob || pblob->empty())
+                continue;
+            uint32_t h = blob_fnv1a(*pblob);
+            if (h == ps.city_blob_hash)
+                continue;
+            auto civs = ptr_vec((uint8_t*)ps.rec + 0x15C, 64);
+            void* target_civ = nullptr;
+            uint32_t want_pol = ps.own ? my_pol() : m.pol;
+            for (void* cd : civs) {
+                if (readable(cd, 0x50) && F<uint32_t>(cd, 0x14) == want_pol) {
+                    target_civ = cd;
+                    break;
+                }
+            }
+            if (!target_civ && !civs.empty())
+                target_civ = ps.kept_host_home ? civs[0] : (civs.size() > ps.civ_before ? civs[ps.civ_before] : nullptr);
+            if (target_civ && cities_apply_into(ps.rec, target_civ, *pblob, true, false).empty())
+                ps.city_blob_hash = h;
+        }
+    }
     // Apply partner's own species, spacecraft key (+0xB8), and building/vehicle designs (+0x108);
     // falls back to player_empire()'s species only until partner's species arrives.
     apply_mirror_appearance(m, first || m.stars.size() != stars_before);
@@ -1429,7 +1539,10 @@ static void tick(double now)
                 continue;
             uint32_t ck = creations::player_key(m.id, creations::kCreature).instance;
             uint32_t uk = creations::player_key(m.id, creations::kUfo).instance;
-            if ((!m.species_is_partner && ck) || ck != m.species_key_seen || (uk && uk != m.ufo_key_seen)) {
+            bool host_cult_dirty = m.id == 0 && !spaceext::is_host() &&
+                                   (designs::host_culture().size() != m.host_culture_seen || m.host_culture_pending);
+            if ((!m.species_is_partner && ck) || ck != m.species_key_seen || (uk && uk != m.ufo_key_seen) ||
+                host_cult_dirty) {
                 g_next_sync = 0;
                 break;
             }
@@ -1444,6 +1557,35 @@ static void tick(double now)
         sync_from_rosters();
     if (!g_hold)
         H->run_outside_frame([](void*) { apply_all(); }, nullptr);
+}
+
+// BUG-1626: when the allies feature is toggled off while mirrors are applied, unapply them cleanly once
+// the player is not landed on a mirrored planet (and forget them if the galaxy was left).
+static void tick_off(double now)
+{
+    if (!g_ok)
+        return;
+    if (!spaceext::in_space()) {
+        for (auto& [n, m] : g_m)
+            if (m.applied && (!star_mgr() || empire_of(m.pol) != m.emp)) {
+                m.applied = false;
+                forget(m);
+                reset_empire(m);
+            }
+        return;
+    }
+    if (!any_applied())
+        return;
+    static double next_off = 0;
+    if (now < next_off)
+        return;
+    next_off = now + 0.5;
+    H->run_outside_frame(
+        [](void*) {
+            if (spaceext::in_space() && any_applied() && !on_mirror_planet())
+                unapply_all();
+        },
+        nullptr);
 }
 
 static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
@@ -1772,24 +1914,29 @@ static int popcount8(uint8_t v)
 }
 
 // "" written, "wait" (the planet is loaded), else why not
-static std::string cities_apply(uint32_t id, const std::vector<uint8_t>& blob)
+static std::string cities_apply_into(void* rec, void* civ, const std::vector<uint8_t>& blob, bool check_active,
+                                     bool preserve_spice)
 {
     if (!g_cities_fix)
         return "off";
     std::vector<wire::space_map::City> v;
     if (!wire::space_map::get_cities(blob, v) || v.empty())
         return "no cities in the record";
-    void* rec = planet_record(id);
     if (!rec)
         return "no such planet";
-    if (context() == 0 && active_planet_record() == rec) // its cities are live only while landed (ctx 0, BUG-1578)
+    if (check_active && context() == 0 && active_planet_record() == rec) // its cities are live only while landed (ctx 0, BUG-1578)
         return "wait";
-    void* civ = my_civ(rec);
     if (!civ)
-        return "no civilization of mine there";
+        return "no civilization there";
     if (!a_GameAlloc || !a_CityName || !a_CityCtor || !a_AddCityData || !a_BuildingReserve || !a_StrAssign)
         return "symbols missing";
     auto cities = ptr_vec((uint8_t*)civ + 0x3C, 64);
+    std::vector<float> old_spice;
+    if (preserve_spice) {
+        old_spice.reserve(cities.size());
+        for (void* c : cities)
+            old_spice.push_back(readable(c, 0x20) ? F<float>(c, 0x1C) : 0.f);
+    }
     if (v.size() < cities.size()) {
         // SP-16: shrink civ+0x3C vector when fewer cities are restored than currently exist
         // (cCityData is a plain struct with no vtable, so never vcall Release on tail entries).
@@ -1817,7 +1964,7 @@ static std::string cities_apply(uint32_t id, const std::vector<uint8_t>& blob)
             continue;
         memcpy((uint8_t*)c, x.pos, 12);
         memcpy((uint8_t*)c + 0x0C, x.rot, 16);
-        F<float>(c, 0x1C) = x.spice;
+        F<float>(c, 0x1C) = (preserve_spice && i < old_spice.size()) ? old_spice[i] : x.spice;
         F<int32_t>(c, 0x20) = x.max_size;
         F<int32_t>(c, 0x24) = x.size;
         F<uint8_t>(c, 0x28) = x.turrets;
@@ -1862,8 +2009,37 @@ static std::string cities_apply(uint32_t id, const std::vector<uint8_t>& blob)
     F<int32_t>(civ, 0x20) = turrets;
     F<int32_t>(civ, 0x24) = buildings;
     g_cities_applied++;
-    H->log(M, SK_INFO, "space allies: colony %08X got its %u own cities back (BUG-1151)", id, (unsigned)v.size());
     return "";
+}
+
+static std::string cities_apply(uint32_t id, const std::vector<uint8_t>& blob)
+{
+    void* rec = planet_record(id);
+    if (!rec)
+        return "no such planet";
+    void* civ = my_civ(rec);
+    if (!civ)
+        return "no civilization of mine there";
+    std::string why = cities_apply_into(rec, civ, blob, true, false);
+    if (why.empty())
+        H->log(M, SK_INFO, "space allies: colony %08X got its cities back (BUG-1151)", id);
+    return why;
+}
+
+void on_partner_cities_updated(uint8_t /*owner*/, uint32_t /*planet*/) { g_next_sync = 0; }
+
+std::string apply_shared_colony_cities(uint32_t planet, const std::vector<uint8_t>& blob)
+{
+    void* rec = planet_record(planet);
+    if (!rec)
+        return "no such planet";
+    void* civ = my_civ(rec);
+    if (!civ)
+        return "no civilization of mine there";
+    std::string why = cities_apply_into(rec, civ, blob, true, true);
+    if (why.empty())
+        H->log(M, SK_INFO, "space allies: persisted shared colony %08X cities off-planet", planet);
+    return why;
 }
 
 static std::string describe_cities(uint32_t id)
@@ -2395,6 +2571,7 @@ static bool reg = spaceext::add({.name = "allies",
                                  .kind_hi = 69,
                                  .init = init,
                                  .tick = tick,
+                                 .tick_off = tick_off,
                                  .on_message = on_message,
                                  .on_session_end = on_session_end,
                                  .rows = rows,

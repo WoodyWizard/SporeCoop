@@ -689,6 +689,18 @@ static void test_space_diplomacy()
         w.u32(ct.npc); w.u8(2); w.str8(ct.name);
         golden("diplomacy K_CONTACT", ct, "0d0c0b0a 02 0447726f78", &w);
     }
+    {
+        d::Tribute tr{0x0A0B0C0Du, d::Tribute::kPaid, "Grox"};
+        golden("diplomacy K_TRIBUTE", tr, "0d0c0b0a 02 0447726f78", nullptr);
+        rejects<d::Tribute>("diplomacy K_TRIBUTE cut", cut(enc(tr), 1));
+        rejects<d::Tribute>("diplomacy K_TRIBUTE action 0", {0x0d, 0x0c, 0x0b, 0x0a, 0x00, 0x00});
+        rejects<d::Tribute>("diplomacy K_TRIBUTE action 4", {0x0d, 0x0c, 0x0b, 0x0a, 0x04, 0x00});
+        net::Writer big;
+        big.u32(0x0A0B0C0Du);
+        big.u8(d::Tribute::kStart);
+        big.str8(std::string(d::Tribute::kMaxName + 1, 'a'));
+        rejects<d::Tribute>("diplomacy K_TRIBUTE oversized name", big.data);
+    }
 }
 
 // space_finale.cpp: K_STATE 40, K_WAIT 41, K_REACHED 42
@@ -774,6 +786,13 @@ static void test_space_planets()
         p::StarGen sg{0x008AC027u, 1u, {0x38u, 0x02u, 0x3Fu}};
         golden("planets K_STAR_GEN", sg, "27c08a00 01 38000000 02000000 3f000000", nullptr);
         rejects<p::StarGen>("planets K_STAR_GEN cut", cut(enc(sg), 1));
+    }
+    {
+        p::StarSpecies ss{0x008AC027u, {{0x0654E276u, 0x2B978C46u, 0x40626200u}}};
+        golden("planets K_STAR_SPECIES", ss, "27c08a00 76e25406 468c972b 00626240", nullptr);
+        rejects<p::StarSpecies>("planets K_STAR_SPECIES cut", cut(enc(ss), 1));
+        rejects<p::StarSpecies>("planets K_STAR_SPECIES zero star", enc(p::StarSpecies{0u, ss.key}));
+        rejects<p::StarSpecies>("planets K_STAR_SPECIES zero key", enc(p::StarSpecies{0x008AC027u, {{0u, 0u, 0u}}}));
     }
 }
 

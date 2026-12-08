@@ -2354,6 +2354,77 @@ static void* __fastcall empire_update_color_guard(void* emp, void*, void* out_co
     return g_update_color_orig(emp, out_color);
 }
 
+// BUG-1626 (GitHub #228): two Space null-empire engine faults + defense-in-depth guard:
+// 1. SpaceGameUI_UpdatePlanetRollover (0x0106BA30): at +0x4C7 calls cPlanet::GetTechLevel (0x00C70FA0); when it
+//    returns 5, at +0x4CC..+0x4E0 it compares empires and reads [eax+0x84] at 0x0106BF0B without checking eax != nullptr.
+//    Return 4 from GetTechLevel at that verified return address when cPlanet::GetEmpire(planet) is null.
+// 2. LeavePlanet calls cEmpire::GetCultureSetCopy (0x00C35450) with emp == nullptr, crashing at 0x00AF0CE5 reading
+//    [0x114]. When emp == nullptr, pass a zeroed 0x120-byte empty empire buffer so the copy constructs a valid empty
+//    24-byte eastl::rbtree (root == 0).
+// 3. Defense-in-depth: LeavePlanet calls cEmpire::SpawnVisitorUFO (0x00C32810) unchecked ~130 bytes later. Return a
+//    static zero ResourceKey when emp == nullptr.
+using PlanetTechLevelFn = int(__thiscall*)(void*);
+using EmpireCultureCopyFn = void*(__thiscall*)(void*, void*);
+using EmpireSpawnVisitorFn = const uint32_t*(__thiscall*)(void*);
+
+static PlanetTechLevelFn g_planet_tech_orig;
+static EmpireCultureCopyFn g_empire_culture_copy_orig;
+static EmpireSpawnVisitorFn g_empire_spawn_visitor_orig;
+static uintptr_t g_planet_rollover_ra;
+static std::atomic<unsigned> g_rollover_null_empire_guarded{0};
+static std::atomic<unsigned> g_culture_copy_null_guarded{0};
+static std::atomic<unsigned> g_spawn_visitor_null_guarded{0};
+
+static bool g_null_empire_rollover_fix = true;
+COOP_FIX_UNSAFE("space.null_empire_rollover", "BUG-1626", g_null_empire_rollover_fix,
+                "gamefixes: SpaceGameUI_UpdatePlanetRollover (0x106BF0B) skips [emp+0x84] when tech-5 planet has null empire");
+static bool g_null_empire_leave_fix = true;
+COOP_FIX_UNSAFE("space.null_empire_leave", "BUG-1626", g_null_empire_leave_fix,
+                "gamefixes: cEmpire::GetCultureSetCopy (0xC35450) and SpawnVisitorUFO (0xC32810) handle null empire on LeavePlanet");
+
+static int __fastcall planet_tech_level_guard(void* planet, void*)
+{
+    int ret = g_planet_tech_orig(planet);
+    if (ret == 5 && g_null_empire_rollover_fix && g_planet_rollover_ra &&
+        (uintptr_t)__builtin_return_address(0) == g_planet_rollover_ra && g_planet_empire_fn) {
+        void* emp = planet ? g_planet_empire_fn(planet) : nullptr;
+        if (!emp) {
+            unsigned n = ++g_rollover_null_empire_guarded;
+            if (n <= 8)
+                H->log(M, SK_WARN,
+                       "game fixes: guarded null empire in SpaceGameUI_UpdatePlanetRollover (planet=%p, BUG-1626, #%u)",
+                       planet, n);
+            return 4;
+        }
+    }
+    return ret;
+}
+
+static void* __fastcall empire_culture_copy_guard(void* emp, void*, void* out_map)
+{
+    if (!emp && g_null_empire_leave_fix) {
+        alignas(16) static const uint8_t kEmptyEmpireBuf[0x120] = {};
+        unsigned n = ++g_culture_copy_null_guarded;
+        if (n <= 8)
+            H->log(M, SK_WARN,
+                   "game fixes: guarded null cEmpire::GetCultureSetCopy (out_map=%p, BUG-1626, #%u)", out_map, n);
+        return g_empire_culture_copy_orig(const_cast<uint8_t*>(kEmptyEmpireBuf), out_map);
+    }
+    return g_empire_culture_copy_orig(emp, out_map);
+}
+
+static const uint32_t* __fastcall empire_spawn_visitor_guard(void* emp, void*)
+{
+    if (!emp && g_null_empire_leave_fix) {
+        static const uint32_t kZeroKey[3] = {0, 0, 0};
+        unsigned n = ++g_spawn_visitor_null_guarded;
+        if (n <= 8)
+            H->log(M, SK_WARN, "game fixes: guarded null cEmpire::SpawnVisitorUFO (BUG-1626, #%u)", n);
+        return kZeroKey;
+    }
+    return g_empire_spawn_visitor_orig(emp);
+}
+
 // tests (BUG-1544): `coop.empirecontact` status; `coop.empirecontact orphan <planet_hex>` marks a planet on an unowned
 // star as tech 5 (reproducing GitHub #222's save state); `coop.empirecontact probe <planet_hex>` calls
 // Simulator::GetMainSpeciesImageKey on that planet record.
@@ -2393,12 +2464,19 @@ static int c_empirecontact(void*, int argc, const char* const* argv, SkOut* out)
     }
     bool galaxy_hooked = g_sm_get_empire_orig != nullptr && (g_galaxy_cursor_ra != 0 || g_galaxy_click_ra != 0);
     bool color_hooked = g_update_color_orig != nullptr;
+    bool rollover_hooked = g_planet_tech_orig != nullptr && g_planet_rollover_ra != 0;
+    bool leave_hooked = g_empire_culture_copy_orig != nullptr && g_empire_spawn_visitor_orig != nullptr;
     H->out_printf(out,
                   "empirecontact: hooked=%d fix=%d guarded=%u ui_guarded=%u galaxy_hooked=%d galaxy_fix=%d "
-                  "galaxy_guarded=%u color_hooked=%d color_fix=%d color_guarded=%u\n",
+                  "galaxy_guarded=%u color_hooked=%d color_fix=%d color_guarded=%u "
+                  "rollover_hooked=%d rollover_fix=%d rollover_guarded=%u "
+                  "leave_hooked=%d leave_fix=%d culture_guarded=%u visitor_guarded=%u\n",
                   (int)hooked, (int)g_empire_contact_fix, g_empire_contact_guarded.load(), g_planet_ui_guarded.load(),
                   (int)galaxy_hooked, (int)g_galaxy_null_empire_fix, g_galaxy_null_empire_guarded.load(),
-                  (int)color_hooked, (int)g_empire_color_homestar_fix, g_empire_color_guarded.load());
+                  (int)color_hooked, (int)g_empire_color_homestar_fix, g_empire_color_guarded.load(),
+                  (int)rollover_hooked, (int)g_null_empire_rollover_fix, g_rollover_null_empire_guarded.load(),
+                  (int)leave_hooked, (int)g_null_empire_leave_fix, g_culture_copy_null_guarded.load(),
+                  g_spawn_visitor_null_guarded.load());
     return 0;
 }
 
@@ -3304,6 +3382,35 @@ void init(const SkHost* host, SkMod* mod)
            "game fixes: Galaxy null-empire guard %s (cursor_ra=%08X click_ra=%08X), UpdateAndGetColor homestar guard %s (BUG-1567)",
            gal_null_emp ? "on" : "off", (unsigned)g_galaxy_cursor_ra, (unsigned)g_galaxy_click_ra,
            emp_col_home ? "on" : "off");
+    // BUG-1626 (GitHub #228): SpaceGameUI_UpdatePlanetRollover null-empire guard (0x0106BF0B) and
+    // LeavePlanet null cEmpire::GetCultureSetCopy / SpawnVisitorUFO guards (0x00AF0CE5 / 0x00C32810).
+    uintptr_t ptl = H->sym("SporeCoop::cPlanet_GetTechLevel");
+    uintptr_t rollover = H->sym("SporeCoop::SpaceGameUI_UpdatePlanetRollover");
+    static const uint8_t kRolloverSig[21] = {0x83, 0xF8, 0x05, 0x75, 0x1A, 0x8B, 0x44, 0x24, 0x1C, 0x3B, 0x44,
+                                             0x24, 0x20, 0x74, 0x10, 0x8B, 0x80, 0x84, 0x00, 0x00, 0x00};
+    if (ptl && rollover && verify_rel32_call(rollover + 0x4C7, ptl) &&
+        readable((const void*)(rollover + 0x4CC), sizeof kRolloverSig) &&
+        memcmp((const void*)(rollover + 0x4CC), kRolloverSig, sizeof kRolloverSig) == 0)
+        g_planet_rollover_ra = rollover + 0x4CC;
+    bool rollover_ok = ptl && g_planet_rollover_ra && g_planet_empire_fn &&
+                       H->hook_create(M, (void*)ptl, (void*)&planet_tech_level_guard, (void**)&g_planet_tech_orig) == 0;
+    if (!rollover_ok)
+        g_planet_tech_orig = nullptr;
+    uintptr_t ecc = H->sym("SporeCoop::cEmpire_GetCultureSetCopy");
+    bool ecc_ok = ecc &&
+                  H->hook_create(M, (void*)ecc, (void*)&empire_culture_copy_guard,
+                                 (void**)&g_empire_culture_copy_orig) == 0;
+    if (!ecc_ok)
+        g_empire_culture_copy_orig = nullptr;
+    uintptr_t esv = H->sym("SporeCoop::cEmpire_SpawnVisitorUFO");
+    bool esv_ok = esv &&
+                  H->hook_create(M, (void*)esv, (void*)&empire_spawn_visitor_guard,
+                                 (void**)&g_empire_spawn_visitor_orig) == 0;
+    if (!esv_ok)
+        g_empire_spawn_visitor_orig = nullptr;
+    H->log(M, SK_INFO,
+           "game fixes: Space null-empire rollover guard %s (ra=%08X), LeavePlanet culture=%s visitor=%s (BUG-1626)",
+           rollover_ok ? "on" : "off", (unsigned)g_planet_rollover_ra, ecc_ok ? "on" : "off", esv_ok ? "on" : "off");
     H->command_add(M, "coop.empirecontact",
                    "coop.empirecontact [orphan <planet_hex> | probe <planet_hex>] - null empire IsContactedByPlayer / Galaxy / UpdateAndGetColor guards (BUG-1544, BUG-1567)",
                    c_empirecontact, nullptr, SK_CMD_MAIN_THREAD);
@@ -3459,7 +3566,10 @@ std::string status()
            std::to_string(g_menu_dropped.load()) + "), Cell fluid calls guarded " +
            std::to_string(g_cell_fluid_guarded.load()) + ", null empire contacts guarded " +
            std::to_string(g_empire_contact_guarded.load()) + " (SpaceGameUI badges " +
-           std::to_string(g_planet_ui_guarded.load()) + "), creature bone nulls guarded " +
+           std::to_string(g_planet_ui_guarded.load()) + ", rollover " +
+           std::to_string(g_rollover_null_empire_guarded.load()) + ", leave culture/visitor " +
+           std::to_string(g_culture_copy_null_guarded.load()) + "/" +
+           std::to_string(g_spawn_visitor_null_guarded.load()) + "), creature bone nulls guarded " +
            std::to_string(g_bone_xf_guarded.load()) + "/" + std::to_string(g_bone_attach_guarded.load()) +
            ", city walls nulls guarded " + std::to_string(g_city_radius_guarded.load()) +
            ", null UILayouts guarded " + std::to_string(g_uilayout_find_guarded.load()) +

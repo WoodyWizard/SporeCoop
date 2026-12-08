@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "call_guard.h"
+#include "creations.h"
 #include "fixes.h"
 #include "game.h"
 #include "lifecycle.h"
@@ -53,7 +54,8 @@ namespace we = wire::space_eco;
 static const SkHost* H;
 static SkMod* M;
 static uintptr_t a_ActivePlanet, a_StarMgr, a_GetPlanetRec, a_AddPlant, a_AddAnimal, a_EcoLevel, a_Insert, a_SpawnHerd,
-    a_HerdMgr, a_TScore, a_PlayerUFOGet, a_PlantMgr, a_PlantFind, a_PlantClass, a_DropAnimal;
+    a_HerdMgr, a_TScore, a_PlayerUFOGet, a_PlantMgr, a_PlantFind, a_PlantClass, a_DropAnimal, a_SetDiscovered,
+    a_HomePlanet;
 
 static bool g_fix = true;
 COOP_FIX("space.eco_sync", "BUG-1148", g_fix,
@@ -76,6 +78,7 @@ static T& F(void* p, uintptr_t off) { return *(T*)((uint8_t*)p + off); }
 constexpr double kTick = 0.5, kSendGap = 1.0, kDirtyFor = 30.0;
 constexpr size_t kKeptMax = 64, kPendingMax = 128, kSpotPlanetsMax = 256, kPosMax = 1024;
 constexpr double kOwedAfter = 3.0; // s on the planet before an owed herd (the planet entry made its own)
+constexpr double kAnimalFallbackAfter = 15.0; // s before an unresolvable remote animal falls back to local fauna
 
 static bool g_applying;
 CALL_GUARD("space_eco.applying", g_applying);
@@ -89,6 +92,7 @@ static std::deque<std::string> g_pos_order;               // FIFO eviction order
 static std::map<uint32_t, we::Eco> g_kept;     // host: the latest lists of each planet (PlanetID)
 static std::map<uint32_t, double> g_kept_t;
 static std::map<uint32_t, we::Eco> g_pending;  // lists for a planet not generated here yet / outside Space
+static std::map<uint32_t, double> g_pending_since; // first-seen timestamp per pending planet (for animal fallback)
 static std::map<uint8_t, uint32_t> g_partner_star; // host: the star each partner was last seen in (0 = galaxy)
 static std::map<uint32_t, std::vector<we::Species>> g_owed; // planet -> animal species set while away: herds owed
 static double g_owed_since;
@@ -109,10 +113,15 @@ static uint32_t g_spots_put, g_spot_herds;
 static uint32_t g_epoch;
 static uint32_t g_own, g_tx, g_rx, g_set, g_live_added, g_herds, g_pend, g_pend_applied, g_resent, g_bad;
 // B9b: planet-entry eco sync (Host -> Guest) and local DB fallback for unknown/barren plants
-static uint32_t g_host_synced_planet, g_guest_checked_planet;
+static uint32_t g_host_synced_planet, g_guest_checked_planet, g_guest_animals_planet;
 static std::map<uint8_t, uint32_t> g_partner_synced_planet;
 static std::vector<wire::Key3> g_known_plants;
-static uint32_t g_entry_tx, g_plant_fallbacks;
+struct KnownAnimal {
+    wire::Key3 key;
+    bool carnivore = false;
+};
+static std::vector<KnownAnimal> g_known_animals;
+static uint32_t g_entry_tx, g_plant_fallbacks, g_animal_fallbacks, g_animal_waits, g_discovered_calls;
 
 // Base-game Spore_Content.package flora instances (type 0x438F6347 flr, group 0x40666200),
 // always validated at runtime via PlantCargo_Template before use.
@@ -313,6 +322,51 @@ static bool sanitize_plants(std::vector<we::Species>& plants, uint32_t planet)
     return changed;
 }
 
+static void remember_known_animals(void* rec)
+{
+    if (!rec)
+        return;
+    for (const auto& s : list_of(rec, 0xD0)) {
+        if (g_known_animals.size() >= 64)
+            break;
+        if (!valid_key(s.key.v))
+            continue;
+        void* prof = game::species_by_key({s.key.v[0], s.key.v[1], s.key.v[2]});
+        if (!prof || !skg::readable(prof, 0x60C))
+            continue;
+        bool dup = std::any_of(g_known_animals.begin(), g_known_animals.end(),
+                               [&](const KnownAnimal& x) { return x.key == s.key; });
+        if (!dup)
+            g_known_animals.push_back({s.key, F<int>(prof, 0x608) != 0});
+    }
+}
+
+static wire::Key3 pick_fallback_animal(bool want_carnivore, const std::vector<we::Species>& avoid)
+{
+    if (g_known_animals.empty() && a_HomePlanet)
+        remember_known_animals(cdecl_call<void*>(a_HomePlanet));
+    for (int strict = 1; strict >= 0; strict--) {
+        for (const auto& ka : g_known_animals) {
+            if (strict && ka.carnivore != want_carnivore)
+                continue;
+            if (has(avoid, ka.key))
+                continue;
+            if (game::species_by_key({ka.key.v[0], ka.key.v[1], ka.key.v[2]}))
+                return ka.key;
+        }
+    }
+    return {};
+}
+
+static void mark_species_discovered(void* planet, const uint32_t key[3])
+{
+    if (!a_SetDiscovered || !planet || !valid_key(key))
+        return;
+    uint32_t k[3] = {key[0], key[1], key[2]};
+    thiscall<void>(a_SetDiscovered, planet, k, (uint32_t)1, (uint32_t)0);
+    g_discovered_calls++;
+}
+
 // the record's list becomes `want` (keys, in order): emptied (keys need no destructor) and filled as the game's own
 // push_back 0xC73460 does: in place while there is room, else the vector's insert at the end (it grows through the
 // game's allocator). KeyVector_InsertValue moves the last element up first, so it is only for a full vector.
@@ -443,6 +497,9 @@ static int SK_THISCALL h_AddPlant(void* t, const uint32_t* key, const float* pos
 static int SK_THISCALL h_AddAnimal(void* t, const uint32_t* key, const float* pos, int player)
 {
     int r = o_AddAnimal(t, key, pos, player);
+    if (!g_applying && (player & 0xFF) && g_fix && spaceext::in_space() && spaceext::connected() &&
+        !own_world::space_other() && valid_key(key))
+        creations::share_world_species(key);
     note_own(t, key, pos, player);
     return r;
 }
@@ -598,12 +655,13 @@ static void note_spots(const we::Eco& m)
 // this game is on that planet: each spot's species put into the terrain cell of the spot through the game's own
 // placement function (player 0: no food web event here) and an animal's herd made there when this game has none of it.
 // A species no longer in the planet's lists (it died out here) is left out. Once per spot and terrain.
-static void put_spots(uint32_t planet, void* p, void* rec, bool live)
+// Returns false if any animal spot is still waiting on species transfer/resolution.
+static bool put_spots(uint32_t planet, void* p, void* rec, bool live)
 {
     auto it = g_spot_list.find(planet);
     void* terrain = p ? F<void*>(p, 0x154) : nullptr;
     if (it == g_spot_list.end() || !terrain || !skg::readable(terrain, 0x2034) || !a_AddPlant || !a_AddAnimal)
-        return;
+        return true;
     auto& d = g_done[planet];
     g_spot_t[planet] = H ? H->time_seconds() : 0.0;
     evict_spot_tables(planet);
@@ -611,6 +669,7 @@ static void put_spots(uint32_t planet, void* p, void* rec, bool live)
         d = Done{terrain, {}};
     auto have_p = list_of(rec, 0xBC), have_a = list_of(rec, 0xD0);
     callguard::Hold applying(g_applying);
+    bool all_ok = true;
     for (auto& sp : it->second) {
         std::string id = spot_id(sp.s);
         if (d.ids.count(id))
@@ -620,9 +679,18 @@ static void put_spots(uint32_t planet, void* p, void* rec, bool live)
             continue; // died out here since
         uint32_t k[3];
         memcpy(k, sp.s.key.v, 12);
+        if (sp.animal && !game::species_by_key({k[0], k[1], k[2]})) {
+            creations::want_peer_species(k);
+            creations::want_species({k[0], k[1], k[2]});
+            g_animal_waits++;
+            all_ok = false;
+            continue; // do not insert into d.ids so g_pending retries every 0.5 s
+        }
         float pos[3];
         memcpy(pos, sp.s.pos, sizeof pos);
         thiscall<int>(sp.animal ? a_AddAnimal : a_AddPlant, terrain, k, pos, 0);
+        if (sp.animal)
+            mark_species_discovered(p, k);
         d.ids.insert(id);
         g_spots_put++;
         if (sp.animal && creatures_of(sp.s.key) == 0) {
@@ -630,16 +698,42 @@ static void put_spots(uint32_t planet, void* p, void* rec, bool live)
             g_spot_herds++;
         }
     }
+    return all_ok;
 }
 
 // ---- apply ----
 // true: applied (or nothing to do); false: not possible now (pending)
-static bool try_apply(const we::Eco& m_in)
+static bool try_apply(const we::Eco& m_in, double now, double pending_since)
 {
     if (!spaceext::in_space() || own_world::space_other())
         return false;
     we::Eco m = m_in;
     sanitize_plants(m.plants, m.planet);
+    bool wait_animals = false;
+    bool animal_timeout = pending_since > 0.0 && (now - pending_since) >= kAnimalFallbackAfter;
+    for (size_t i = 0; i < m.animals.size(); i++) {
+        const auto& ak = m.animals[i].key;
+        if (!valid_key(ak.v) || game::species_by_key({ak.v[0], ak.v[1], ak.v[2]}))
+            continue;
+        creations::want_peer_species(ak.v);
+        creations::want_species({ak.v[0], ak.v[1], ak.v[2]});
+        if (animal_timeout) {
+            wire::Key3 sub = pick_fallback_animal((i % 3) == 2, m.animals);
+            if (valid_key(sub.v)) {
+                if (H && M)
+                    H->log(M, SK_INFO, "space_eco: planet %08X unknown animal %08X -> fallback %08X after %.0f s",
+                           m.planet, ak.v[0], sub.v[0], now - pending_since);
+                m.animals[i].key = sub;
+                g_animal_fallbacks++;
+            } else {
+                m.animals.erase(m.animals.begin() + (ptrdiff_t)i);
+                i--;
+            }
+        } else {
+            wait_animals = true;
+            g_animal_waits++;
+        }
+    }
     void* p = active_planet();
     void* rec = record_of(p);
     if (rec && my_place() == (m.planet | 0x40000000u) && F<uint32_t>(rec, 0x184) == m.planet) {
@@ -661,8 +755,16 @@ static bool try_apply(const we::Eco& m_in)
                 g_live_added++;
             }
         }
-        if (g_spots)
-            note_spots(m);
+        if (g_spots) {
+            we::Eco ready_spots = m;
+            ready_spots.animals.erase(
+                std::remove_if(ready_spots.animals.begin(), ready_spots.animals.end(),
+                               [](const we::Species& s) {
+                                   return !game::species_by_key({s.key.v[0], s.key.v[1], s.key.v[2]});
+                               }),
+                ready_spots.animals.end());
+            note_spots(ready_spots);
+        }
         callguard::Hold applying(g_applying);
         for (int animal = 0; animal < 2; animal++)
             for (auto& s : animal ? m.animals : m.plants) {
@@ -670,19 +772,28 @@ static bool try_apply(const we::Eco& m_in)
                     continue; // at its spot, below
                 if (has(animal ? have_a : have_p, s.key))
                     continue;
-                float pos[3];
-                place_pos(s, pos);
                 uint32_t k[3];
                 memcpy(k, s.key.v, 12);
+                if (animal && !game::species_by_key({k[0], k[1], k[2]})) {
+                    creations::want_peer_species(k);
+                    creations::want_species({k[0], k[1], k[2]});
+                    wait_animals = true;
+                    continue;
+                }
+                float pos[3];
+                place_pos(s, pos);
                 thiscall<int>(animal ? a_AddAnimal : a_AddPlant, terrain, k, pos, 0);
+                if (animal)
+                    mark_species_discovered(p, k);
                 g_live_added++;
                 if (animal && creatures_of(s.key) == 0)
                     spawn_herd(s);
             }
-        if (g_spots)
-            put_spots(m.planet, p, rec, true);
-        return true;
+        bool spots_ok = !g_spots || put_spots(m.planet, p, rec, true);
+        return !wait_animals && spots_ok;
     }
+    if (wait_animals)
+        return false; // keep pending until remote animal species finishes transferring (or 15 s fallback)
     rec = record_checked(m.planet);
     if (!rec)
         return false;
@@ -754,10 +865,15 @@ static void on_eco(const we::Eco& m)
     if (!g_fix)
         return;
     keep(m);
-    if (try_apply(m))
+    double now = H ? H->time_seconds() : 0.0;
+    double since = g_pending_since.count(m.planet) ? g_pending_since[m.planet] : now;
+    if (try_apply(m, now, since)) {
         g_pending.erase(m.planet);
-    else if (g_pending.count(m.planet) || g_pending.size() < kPendingMax) {
+        g_pending_since.erase(m.planet);
+    } else if (g_pending.count(m.planet) || g_pending.size() < kPendingMax) {
         g_pending[m.planet] = m;
+        if (!g_pending_since.count(m.planet))
+            g_pending_since[m.planet] = now;
         g_pend++;
     }
 }
@@ -789,6 +905,8 @@ static void resend_tick()
             continue;
         for (auto& [id, m] : g_kept)
             if (joined || (s && (id & 0xFFFFFFu) == s)) {
+                for (const auto& a : m.animals)
+                    creations::share_world_species(a.key.v);
                 send_eco(m);
                 g_resent++;
             }
@@ -805,8 +923,10 @@ static void entry_sync_tick(double now)
     uint32_t place = my_place();
     void* p = active_planet();
     void* rec = record_of(p);
-    if (rec)
+    if (rec) {
         remember_known_plants(rec);
+        remember_known_animals(rec);
+    }
 
     if (spaceext::is_host()) {
         // Sync active planet's existing ecosystem once on planet entry / world load.
@@ -820,6 +940,8 @@ static void entry_sync_tick(double now)
                     m.plants = list_of(rec, 0xBC);
                     m.animals = list_of(rec, 0xD0);
                     if (!m.plants.empty() || !m.animals.empty()) {
+                        for (const auto& a : m.animals)
+                            creations::share_world_species(a.key.v);
                         send_eco(m);
                         g_entry_tx++;
                     }
@@ -851,6 +973,8 @@ static void entry_sync_tick(double now)
                 m.plants = list_of(prec, 0xBC);
                 m.animals = list_of(prec, 0xD0);
                 if (!m.plants.empty() || !m.animals.empty()) {
+                    for (const auto& a : m.animals)
+                        creations::share_world_species(a.key.v);
                     send_eco(m);
                     g_entry_tx++;
                 }
@@ -860,12 +984,30 @@ static void entry_sync_tick(double now)
         return;
     }
 
-    // Guest: verify active planet's plant list resolves locally after landing.
+    // Guest: verify active planet's plant and animal lists resolve locally after landing.
     if (!(place & 0x40000000u) || !rec || F<uint32_t>(rec, 0x184) != (place & 0x3FFFFFFFu)) {
         g_guest_checked_planet = 0;
+        g_guest_animals_planet = 0;
         return;
     }
     uint32_t pid = place & 0x3FFFFFFFu;
+    if (g_guest_animals_planet != pid) {
+        auto animals = list_of(rec, 0xD0);
+        bool all_animals_ready = true;
+        for (const auto& a : animals) {
+            if (!valid_key(a.key.v))
+                continue;
+            if (!game::species_by_key({a.key.v[0], a.key.v[1], a.key.v[2]})) {
+                creations::want_peer_species(a.key.v);
+                creations::want_species({a.key.v[0], a.key.v[1], a.key.v[2]});
+                all_animals_ready = false;
+            } else {
+                mark_species_discovered(p, a.key.v);
+            }
+        }
+        if (all_animals_ready)
+            g_guest_animals_planet = pid;
+    }
     if (g_guest_checked_planet == pid)
         return;
     void* terrain = p ? F<void*>(p, 0x154) : nullptr;
@@ -935,6 +1077,7 @@ static void clear_all()
     g_kept.clear();
     g_kept_t.clear();
     g_pending.clear();
+    g_pending_since.clear();
     g_partner_star.clear();
     g_owed.clear();
     g_owed_since = 0;
@@ -943,8 +1086,10 @@ static void clear_all()
     g_done.clear();
     g_host_synced_planet = 0;
     g_guest_checked_planet = 0;
+    g_guest_animals_planet = 0;
     g_partner_synced_planet.clear();
     g_known_plants.clear();
+    g_known_animals.clear();
 }
 
 static void tick(double now)
@@ -960,12 +1105,15 @@ static void tick(double now)
     if (!g_fix || !spaceext::connected())
         return;
     send_tick(now);
-    for (auto it = g_pending.begin(); it != g_pending.end();)
-        if (try_apply(it->second)) {
+    for (auto it = g_pending.begin(); it != g_pending.end();) {
+        double since = g_pending_since.count(it->first) ? g_pending_since[it->first] : now;
+        if (try_apply(it->second, now, since)) {
             g_pend_applied++;
+            g_pending_since.erase(it->first);
             it = g_pending.erase(it);
         } else
             ++it;
+    }
     resend_tick();
     if (spaceext::in_space()) {
         owed_tick(now);
@@ -981,12 +1129,13 @@ SESSION_STATE("space_eco", nullptr, clear_all, []() -> size_t {
 
 static std::string status()
 {
-    char b[360];
+    char b[440];
     snprintf(b, sizeof b,
              "eco: fix=%d own=%u tx=%u rx=%u set=%u live_added=%u herds=%u pending=%zu pend=%u pend_applied=%u kept=%zu "
-             "resent=%u bad=%u spots=%d put=%u spot_herds=%u entry_tx=%u fallbacks=%u",
+             "resent=%u bad=%u spots=%d put=%u spot_herds=%u entry_tx=%u fallbacks=%u animal_fb=%u animal_waits=%u disc=%u",
              (int)g_fix, g_own, g_tx, g_rx, g_set, g_live_added, g_herds, g_pending.size(), g_pend, g_pend_applied,
-             g_kept.size(), g_resent, g_bad, (int)g_spots, g_spots_put, g_spot_herds, g_entry_tx, g_plant_fallbacks);
+             g_kept.size(), g_resent, g_bad, (int)g_spots, g_spots_put, g_spot_herds, g_entry_tx, g_plant_fallbacks,
+             g_animal_fallbacks, g_animal_waits, g_discovered_calls);
     return b;
 }
 
@@ -1132,6 +1281,8 @@ static bool init(const SkHost* h, SkMod* m)
     a_PlantFind = S("SporeCoop::PlantCargo_Template");
     a_PlantClass = S("SporeCoop::PlantCargo_SizeClass");
     a_DropAnimal = S("SporeCoop::PlanetEco_DropAnimal");
+    a_SetDiscovered = S("SporeCoop::cPlanet_SetSpeciesDiscovered");
+    a_HomePlanet = S("SporeCoop::GetPlayerHomePlanetRecord");
     if (a_AddPlant)
         H->hook_create(M, (void*)a_AddPlant, (void*)h_AddPlant, (void**)&o_AddPlant);
     if (a_AddAnimal)

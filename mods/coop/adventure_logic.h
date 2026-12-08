@@ -19,11 +19,16 @@
 namespace adventure {
 
 // Pairing and stream timing rules (BUG-1474, docs/re/adventure.md#adventure-npc-proxies)
-constexpr float kPairMaxDist = 12.0f;       // m: max distance to pair a host actor with a local scenario creature
-constexpr double kStreamWarmupSec = 3.0;    // s: host actor stream must flow this long before removing guest leftovers
-constexpr double kStreamTimeoutSec = 5.0;   // s: stream silent longer than this hands NPCTickAI back to guest
-constexpr double kUnpairedExpirySec = 5.0;  // s: unpaired guest leftover creature removed after this duration
-constexpr float kLegacyPuppetScaleK = 1.15f; // BUG-1254 legacy Creature puppet factor (used only with captain_scale off)
+constexpr float kPairMaxDist = 12.0f;                 // m: Pass 1 max distance to pair a host actor with a local scenario creature
+constexpr float kPairFallbackDist = 250.0f;           // m: Pass 2 fallback distance for exact (marker_hash, class_id) match
+constexpr double kStreamWarmupSec = 3.0;              // s: host actor stream must flow this long before removing guest leftovers
+constexpr double kStreamTimeoutSec = 5.0;             // s: stream silent longer than this hands NPCTickAI back to guest
+constexpr double kUnpairedExpirySec = 5.0;            // s: unpaired guest leftover creature removed after this duration
+constexpr double kUnpairedHostSpawnDelaySec = 1.0;    // s: live host creature unpaired this long before guest spawns it
+constexpr double kUnpairedHostSpawnCooldownSec = 3.0; // s: retry cooldown between spawn attempts for the same host actor
+constexpr double kUnpairedHostStaleSec = 5.0;         // s: drop tracked unpaired host actors absent from stream
+constexpr float kLegacyPuppetScaleK = 1.15f;          // BUG-1254 legacy Creature puppet factor (used only with captain_scale off)
+constexpr uint32_t kScenarioObjectTypeCreature = 0xE34E8A60u; // cScenarioClass::GetObjectType value for creatures
 
 // Goal kinds in Spore Galactic Adventures (docs/re/adventure.md)
 constexpr uint32_t kGoalKindDefeat = 3;
@@ -167,6 +172,23 @@ inline bool should_pass_credit_natively(uint32_t goal_kind, bool has_spatial)
 inline bool should_hold_guest_state(int32_t state, bool connected_in_run, bool host_outcome_received)
 {
     return connected_in_run && !host_outcome_received && state == 6;
+}
+
+// Guest must invoke native RestartPlayMode to align with a new host run when it is on the win/loss screen (5/6),
+// its avatar is dead (e.g. SetState(6) was held), its act is ahead of the host's act, or it already has completed
+// goals/acts (> 0) from a previous run.
+inline bool should_guest_restart_for_new_run(int32_t local_state, bool avatar_dead, int32_t local_act,
+                                             int32_t local_completed, uint32_t host_act)
+{
+    if (local_state == 5 || local_state == 6)
+        return true;
+    if (avatar_dead)
+        return true;
+    if (local_act >= 0 && (uint32_t)local_act > host_act)
+        return true;
+    if (local_completed > 0)
+        return true;
+    return false;
 }
 
 // ---------------------------------------------------------------- E-A: Shared Run Journal
@@ -383,8 +405,8 @@ struct GuestJournal {
         auto it = pending.find(applied_seq + 1);
         if (it == pending.end()) {
             // If no pending entries, check if late-join welcome act is ahead of local_act (e.g., host jumped with no
-            // journal entries yet, or initial act > 0).
-            if (pending.empty() && host_act > local_act) {
+            // journal entries yet, or initial act > 0). Only jump while host is actively playing (host_state == 3).
+            if (pending.empty() && host_state == 3 && host_act > local_act) {
                 Action a;
                 a.kind = ActionKind::JumpToAct;
                 a.target_act = host_act;
@@ -397,6 +419,8 @@ struct GuestJournal {
         switch (e.kind) {
         case EntryKind::Act:
             if (e.act > local_act) {
+                if (host_state != 3)
+                    return {};
                 // Keep entry in pending until local_act actually reaches e.act
                 Action a;
                 a.kind = ActionKind::JumpToAct;
@@ -411,6 +435,8 @@ struct GuestJournal {
 
         case EntryKind::Goal:
             if (e.goal.act > local_act) {
+                if (host_state != 3)
+                    return {};
                 Action a;
                 a.kind = ActionKind::JumpToAct;
                 a.seq = e.seq;
@@ -466,6 +492,13 @@ struct LocalCandidate {
     int32_t class_id = -1;
     float pos[3] = {};
     bool dead = false;
+};
+
+struct HostCandidate {
+    uint32_t host_key = 0;
+    uint32_t marker_hash = 0;
+    int32_t class_id = -1;
+    float pos[3] = {};
 };
 
 struct ActorPairing {
@@ -552,7 +585,78 @@ struct ActorPairing {
         }
     }
 
-    // Pairs host_key with the nearest unpaired local candidate matching (marker_hash, class_id) within kPairMaxDist (12 m).
+    void reset_unpaired_timers() { unpaired_since.clear(); }
+
+    void force_pair(uint32_t host_key, uint32_t local_id)
+    {
+        if (host_key == 0 || local_id == 0)
+            return;
+        unpair_host(host_key);
+        unpair_local(local_id);
+        host_to_local[host_key] = local_id;
+        local_to_host[local_id] = host_key;
+        unpaired_since.erase(local_id);
+    }
+
+    // Closest-pair-first matching pass over unpaired hosts and unpaired live locals with exact (marker_hash, class_id)
+    // within max_dist.
+    void pair_pass(const std::vector<HostCandidate>& hosts, const std::vector<LocalCandidate>& candidates,
+                   float max_dist)
+    {
+        if (max_dist < 0.f || hosts.empty() || candidates.empty())
+            return;
+        float max_d2 = max_dist * max_dist;
+        struct Edge {
+            float d2;
+            uint32_t host_key;
+            uint32_t local_id;
+        };
+        std::vector<Edge> edges;
+        for (const auto& h : hosts) {
+            if (h.host_key == 0 || h.class_id < 0 || host_to_local.count(h.host_key))
+                continue;
+            for (const auto& c : candidates) {
+                if (c.local_id == 0 || c.dead || local_to_host.count(c.local_id))
+                    continue;
+                if (c.marker_hash != h.marker_hash || c.class_id != h.class_id)
+                    continue;
+                float dx = c.pos[0] - h.pos[0];
+                float dy = c.pos[1] - h.pos[1];
+                float dz = c.pos[2] - h.pos[2];
+                float d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 <= max_d2)
+                    edges.push_back({d2, h.host_key, c.local_id});
+            }
+        }
+        std::sort(edges.begin(), edges.end(), [](const Edge& a, const Edge& b) {
+            if (a.d2 != b.d2)
+                return a.d2 < b.d2;
+            if (a.host_key != b.host_key)
+                return a.host_key < b.host_key;
+            return a.local_id < b.local_id;
+        });
+        for (const auto& e : edges) {
+            if (host_to_local.count(e.host_key) || local_to_host.count(e.local_id))
+                continue;
+            host_to_local[e.host_key] = e.local_id;
+            local_to_host[e.local_id] = e.host_key;
+            unpaired_since.erase(e.local_id);
+        }
+    }
+
+    // Two-pass batch pairing:
+    //   Pass 1: match close actors within pass1_dist (12 m) first so nearby actors claim their natural partner.
+    //   Pass 2: match remaining unpaired actors with exact (marker_hash, class_id) up to pass2_dist (250 m),
+    //           picking the closest unique match.
+    void pair_batch(const std::vector<HostCandidate>& hosts, const std::vector<LocalCandidate>& candidates,
+                    float pass1_dist = kPairMaxDist, float pass2_dist = kPairFallbackDist)
+    {
+        pair_pass(hosts, candidates, pass1_dist);
+        if (pass2_dist > pass1_dist)
+            pair_pass(hosts, candidates, pass2_dist);
+    }
+
+    // Pairs host_key with the nearest unpaired local candidate matching (marker_hash, class_id) within max_dist.
     // Returns paired local_id, or 0 if no eligible candidate is within range.
     uint32_t pair(uint32_t host_key, uint32_t marker_hash, int32_t class_id, const float host_pos[3],
                   const std::vector<LocalCandidate>& candidates, float max_dist = kPairMaxDist)
@@ -619,6 +723,107 @@ struct ActorPairing {
                 ++it;
         }
         return expired;
+    }
+};
+
+// Tracks live host actors that could not be paired on the guest. After remaining alive and unpaired for >= 1.0 s,
+// collect_ready() yields up to max_count actors per frame for native spawning, respecting a retry cooldown and
+// clearing entries as soon as they are paired, die, or leave the stream.
+struct UnpairedHostActor {
+    uint32_t host_key = 0;
+    uint32_t marker_hash = 0;
+    int32_t class_id = -1;
+    float pos[3] = {};
+    float rot[4] = {0.f, 0.f, 0.f, 1.f};
+    float vel[3] = {};
+    float hp = 0.f;
+    float max_hp = 0.f;
+    uint32_t time_ms = 0;
+    double first_seen = -1.0;
+    double last_seen = -1.0;
+    double last_attempt = -1e9;
+    uint32_t attempts = 0;
+};
+
+struct UnpairedHostTracker {
+    std::unordered_map<uint32_t, UnpairedHostActor> entries;
+
+    void reset() { entries.clear(); }
+    size_t size() const { return entries.size(); }
+    bool contains(uint32_t host_key) const { return entries.count(host_key) != 0; }
+
+    void mark_paired(uint32_t host_key) { entries.erase(host_key); }
+    void mark_dead(uint32_t host_key) { entries.erase(host_key); }
+
+    void note_unpaired(const wire::adventure::ActorSample& s, uint32_t time_ms, double now)
+    {
+        if (s.host_key == 0 || s.class_id < 0)
+            return;
+        bool dead = (s.flags & wire::adventure::kActorFlagDead) != 0 || s.hp <= 0.f;
+        if (dead) {
+            entries.erase(s.host_key);
+            return;
+        }
+        auto [it, inserted] = entries.emplace(s.host_key, UnpairedHostActor{});
+        auto& e = it->second;
+        if (inserted || e.first_seen < 0.0) {
+            e.first_seen = now;
+            e.last_attempt = -1e9;
+            e.attempts = 0;
+        }
+        e.host_key = s.host_key;
+        e.marker_hash = s.marker_hash;
+        e.class_id = s.class_id;
+        for (int i = 0; i < 3; i++) {
+            e.pos[i] = s.pos[i];
+            e.vel[i] = s.vel[i];
+        }
+        for (int i = 0; i < 4; i++)
+            e.rot[i] = s.rot[i];
+        e.hp = s.hp;
+        e.max_hp = s.max_hp;
+        e.time_ms = time_ms;
+        e.last_seen = now;
+    }
+
+    std::vector<UnpairedHostActor> collect_ready(double now, size_t max_count,
+                                                 double delay_sec = kUnpairedHostSpawnDelaySec,
+                                                 double cooldown_sec = kUnpairedHostSpawnCooldownSec,
+                                                 double stale_sec = kUnpairedHostStaleSec)
+    {
+        std::vector<UnpairedHostActor> ready;
+        for (auto it = entries.begin(); it != entries.end();) {
+            if (now - it->second.last_seen > stale_sec)
+                it = entries.erase(it);
+            else
+                ++it;
+        }
+        if (max_count == 0 || entries.empty())
+            return ready;
+
+        std::vector<UnpairedHostActor*> eligible;
+        eligible.reserve(entries.size());
+        for (auto& kv : entries) {
+            auto& e = kv.second;
+            if ((now - e.first_seen) < delay_sec)
+                continue;
+            if ((now - e.last_attempt) < cooldown_sec)
+                continue;
+            eligible.push_back(&e);
+        }
+        std::sort(eligible.begin(), eligible.end(), [](const UnpairedHostActor* a, const UnpairedHostActor* b) {
+            if (a->first_seen != b->first_seen)
+                return a->first_seen < b->first_seen;
+            return a->host_key < b->host_key;
+        });
+        size_t take = std::min(max_count, eligible.size());
+        ready.reserve(take);
+        for (size_t i = 0; i < take; i++) {
+            eligible[i]->last_attempt = now;
+            eligible[i]->attempts++;
+            ready.push_back(*eligible[i]);
+        }
+        return ready;
     }
 };
 

@@ -510,6 +510,127 @@ static void test_wp3_planner_turret_sell()
     CHECK(!owns(kNpc, 1));
 }
 
+static void test_space_planner_sync()
+{
+    printf("space_planner_sync (BUG-1627)\n");
+    CHECK(kCmdSpacePlannerSync == 12);
+    CHECK(kCmdSpacePlannerSync != civ_rivals_logic::kCmdPlannerSync);
+    CHECK(kCmdSpacePlannerSync != civ_rivals_logic::kCmdSellVehicle);
+
+    constexpr uint32_t kPlace = 0x41234567u;
+    const SpaceVec3 city_pos{100.f, 20.f, -50.f};
+
+    // Empty diff
+    std::vector<SpaceSnapBuilding> before_b{
+        {0x1001, 0x18EB106u, {10.f, 0.f, 0.f}, {0x07A00001u, 0x2399BE55u, 0x40636200u}},
+        {0x1002, 0x18EA2CCu, {20.f, 0.f, 0.f}, {0x07A00002u, 0x2399BE55u, 0x40636200u}},
+        {0x1003, 0x1A56ABAu, {30.f, 0.f, 0.f}, {0x07A00003u, 0x2399BE55u, 0x40636200u}},
+    };
+    std::vector<SpaceSnapTurret> before_t{
+        {0x2001, {1.f, 2.f, 3.f}},
+        {0x2002, {4.f, 5.f, 6.f}},
+    };
+    {
+        auto empty_msg = diff_space_planner(kPlace, city_pos, before_b, before_b, before_t, before_t);
+        CHECK(empty_msg.empty());
+    }
+
+    // Complex diff: 0x1001 nudged 1m (ignored), 0x1002 moved 5m, 0x1003 removed, 0x1004 added with custom model key,
+    // turret 0x2001 removed, two new turrets 0x2003/0x2004 added (delta +1, removed_turrets = 1 -> add 2).
+    std::vector<SpaceSnapBuilding> after_b{
+        {0x1001, 0x18EB106u, {11.f, 0.f, 0.f}, {0x07A00001u, 0x2399BE55u, 0x40636200u}},
+        {0x1002, 0x18EA2CCu, {25.f, 0.f, 0.f}, {0x07A00002u, 0x2399BE55u, 0x40636200u}},
+        {0x1004, 0x18EB106u, {40.f, 1.f, -2.f}, {0x07B12345u, 0x2399BE55u, 0x40636200u}},
+    };
+    std::vector<SpaceSnapTurret> after_t{
+        {0x2002, {4.f, 5.f, 6.f}},
+        {0x2003, {7.f, 8.f, 9.f}},
+        {0x2004, {10.f, 11.f, 12.f}},
+    };
+    SpacePlannerSyncMsg diff = diff_space_planner(kPlace, city_pos, before_b, after_b, before_t, after_t);
+    CHECK(!diff.empty());
+    CHECK(diff.removed.size() == 1 && diff.removed[0].noun == 0x1A56ABAu);
+    CHECK(diff.moved.size() == 1 && diff.moved[0].noun == 0x18EA2CCu && std::fabs(diff.moved[0].to.x - 25.f) < 1e-4f);
+    CHECK(diff.added.size() == 1 && diff.added[0].noun == 0x18EB106u && diff.added[0].model_key[0] == 0x07B12345u &&
+          diff.added[0].model_key[1] == 0x2399BE55u && diff.added[0].model_key[2] == 0x40636200u);
+    CHECK(diff.removed_turrets.size() == 1 && std::fabs(diff.removed_turrets[0].x - 1.f) < 1e-4f);
+    CHECK(diff.turret_delta == 1);
+
+    // Wire encode/decode round-trip
+    net::Writer w;
+    write_space_planner_sync(w, diff);
+    net::Reader r(w.data.data(), w.data.size());
+    CHECK(r.u8() == kCmdSpacePlannerSync);
+    SpacePlannerSyncMsg decoded;
+    CHECK(read_space_planner_sync(r, decoded));
+    CHECK(decoded.place == kPlace);
+    CHECK(std::fabs(decoded.city_pos.x - 100.f) < 1e-4f && std::fabs(decoded.city_pos.z - (-50.f)) < 1e-4f);
+    CHECK(decoded.removed.size() == 1 && decoded.removed[0].noun == 0x1A56ABAu);
+    CHECK(decoded.moved.size() == 1 && std::fabs(decoded.moved[0].from.x - 20.f) < 1e-4f &&
+          std::fabs(decoded.moved[0].to.x - 25.f) < 1e-4f);
+    CHECK(decoded.added.size() == 1 && decoded.added[0].model_key[0] == 0x07B12345u &&
+          decoded.added[0].model_key[1] == 0x2399BE55u && decoded.added[0].model_key[2] == 0x40636200u);
+    CHECK(decoded.removed_turrets.size() == 1 && std::fabs(decoded.removed_turrets[0].y - 2.f) < 1e-4f);
+    CHECK(decoded.turret_delta == 1);
+
+    // Reject truncated input
+    for (size_t cut = 1; cut < w.data.size(); cut++) {
+        net::Reader tr(w.data.data() + 1, cut - 1);
+        SpacePlannerSyncMsg bad;
+        CHECK(!read_space_planner_sync(tr, bad));
+    }
+    // Reject non-planet place (missing 0x40000000 bit)
+    {
+        net::Writer bw;
+        SpacePlannerSyncMsg bad_msg = diff;
+        bad_msg.place = 0x01234567u;
+        write_space_planner_sync(bw, bad_msg);
+        net::Reader br(bw.data.data() + 1, bw.data.size() - 1);
+        SpacePlannerSyncMsg out;
+        CHECK(!read_space_planner_sync(br, out));
+    }
+    // Reject NaN city position
+    {
+        net::Writer bw;
+        SpacePlannerSyncMsg bad_msg = diff;
+        bad_msg.city_pos.y = std::numeric_limits<float>::quiet_NaN();
+        write_space_planner_sync(bw, bad_msg);
+        net::Reader br(bw.data.data() + 1, bw.data.size() - 1);
+        SpacePlannerSyncMsg out;
+        CHECK(!read_space_planner_sync(br, out));
+    }
+    // Reject count overflow (> kSpacePlannerMaxItems)
+    {
+        net::Writer bw;
+        bw.u32(kPlace);
+        bw.f32(1.f); bw.f32(2.f); bw.f32(3.f);
+        bw.u8(33); // > 32
+        net::Reader br(bw.data.data(), bw.data.size());
+        SpacePlannerSyncMsg out;
+        CHECK(!read_space_planner_sync(br, out));
+    }
+    // Reject out-of-range turret_delta
+    {
+        net::Writer bw;
+        bw.u32(kPlace);
+        bw.f32(1.f); bw.f32(2.f); bw.f32(3.f);
+        bw.u8(0); bw.u8(0); bw.u8(0); bw.u8(0);
+        bw.u8((uint8_t)(int8_t)-33);
+        net::Reader br(bw.data.data(), bw.data.size());
+        SpacePlannerSyncMsg out;
+        CHECK(!read_space_planner_sync(br, out));
+    }
+
+    // Hold / land guard / planner guard / retry state machine
+    CHECK(space_planner_hold_step(1, 2, kPlace, kPlace, 10.0, false, 20.0, 0.0) == SpaceHoldAction::Drop);
+    CHECK(space_planner_hold_step(1, 1, kPlace, 0x00001234u, 10.0, false, 20.0, 0.0) == SpaceHoldAction::Wait);
+    CHECK(space_planner_hold_step(1, 1, kPlace, 0x41234568u, 10.0, false, 20.0, 0.0) == SpaceHoldAction::Wait);
+    CHECK(space_planner_hold_step(1, 1, kPlace, kPlace, 4.9, false, 20.0, 0.0) == SpaceHoldAction::Wait);
+    CHECK(space_planner_hold_step(1, 1, kPlace, kPlace, 5.1, true, 20.0, 0.0) == SpaceHoldAction::Wait);
+    CHECK(space_planner_hold_step(1, 1, kPlace, kPlace, 5.1, false, 20.0, 21.5) == SpaceHoldAction::Wait);
+    CHECK(space_planner_hold_step(1, 1, kPlace, kPlace, 5.1, false, 22.0, 21.5) == SpaceHoldAction::Apply);
+}
+
 int main()
 {
     test_money();
@@ -525,6 +646,7 @@ int main()
     test_citizen_gestures();
     test_friendly_fire();
     test_wp3_planner_turret_sell();
+    test_space_planner_sync();
     printf(g_fail ? "civ_tests: %d FAILED\n" : "civ_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

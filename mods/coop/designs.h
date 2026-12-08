@@ -74,6 +74,11 @@ void* civ_player();
 std::vector<Val> civ_culture();
 const uint32_t* civ_design(uint32_t id);
 
+// Host's cached culture set on Guest (populated from wsync civ_design even in Space Rivals) and
+// reverse lookup from a local remapped 0x7D...... instance back to Host's raw ResourceKey[3].
+std::vector<Val> host_culture();
+bool unremap_host_design(uint32_t local_inst, uint32_t out_raw[3]);
+
 std::string status();
 std::string debug(const std::vector<std::string>& args);
 

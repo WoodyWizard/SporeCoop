@@ -1119,13 +1119,14 @@ struct RivalsFactionHdr {
     wire_dec<wire::space_contracts::State>, wire_dec<wire::space_contracts::Accept>, wire_dec<wire::space_contracts::Result>,
     // wire/space_diplomacy.h
     wire_dec<wire::space_diplomacy::Event>, wire_dec<wire::space_diplomacy::State>, wire_dec<wire::space_diplomacy::Snap>,
-    wire_dec<wire::space_diplomacy::Contact>,
+    wire_dec<wire::space_diplomacy::Contact>, wire_dec<wire::space_diplomacy::Tribute>,
     // wire/space_finale.h
     wire_dec<wire::space_finale::State>,
     // wire/space_allies.h
     wire_dec<wire::space_allies::Raids>, wire_dec<wire::space_allies::Defended>,
     // wire/space_planets.h
     wire_dec<wire::space_planets::Spice>, wire_dec<wire::space_planets::SpiceTaken>, wire_dec<wire::space_planets::StarGen>,
+    wire_dec<wire::space_planets::StarSpecies>,
     // wire/space_eco.h
     wire_dec<wire::space_eco::Eco>,
     // wire/space_ufo.h (BUG-1288)
@@ -1259,6 +1260,9 @@ static void fuzz_wire_modules(Rng& R, int iters)
         return s;
     });
     fuzz_struct<d::Contact>("diplo Contact", R, iters, [](Rng& R) { return d::Contact{R.u32(), R.u8(), R.str(60)}; });
+    fuzz_struct<d::Tribute>("diplo Tribute", R, iters, [](Rng& R) {
+        return d::Tribute{R.u32(), (uint8_t)(1 + R.below(3)), R.str(d::Tribute::kMaxName)};
+    });
 
     namespace f = wire::space_finale;
     fuzz_struct<f::State>("finale State", R, iters, [](Rng& R) { return f::State{R.u8(), R.u8(), R.u32(), R.u32(), R.f32()}; });
@@ -1288,6 +1292,12 @@ static void fuzz_wire_modules(Rng& R, int iters)
     });
     fuzz_struct<p::StarGen>("planets StarGen", R, iters, [](Rng& R) {
         return p::StarGen{R.u32(), R.u8(), {R.u32(), R.u32(), R.u32()}};
+    });
+    fuzz_struct<p::StarSpecies>("planets StarSpecies", R, iters, [](Rng& R) {
+        wire::Key3 k = key3(R);
+        if (!k.v[0] && !k.v[1] && !k.v[2])
+            k.v[0] = R.u32() | 1u;
+        return p::StarSpecies{R.u32() | 1u, k};
     });
 
     namespace e = wire::space_eco;

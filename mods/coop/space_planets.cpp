@@ -34,12 +34,17 @@
 
 using skg::cdecl_call;
 
+namespace spacecoop {
+void on_star_species(uint8_t origin, uint32_t star, const uint32_t key[3]);
+}
+
 namespace spaceplanets {
 
 enum Kind : uint8_t {
-    K_SPICE = 80,       // host -> all: u32 empire pol, u8 n, n x {u32 PlanetID, u8 cities, cities x f32 stored spice}
-    K_SPICE_TAKEN = 81, // guest -> host: u32 empire pol, u32 PlanetID, u8 cities, cities x f32 what is left in this game
-    K_STAR_GEN = 82,    // any -> all (BUG-1614): u32 StarID, u8 flags, 3 x u32 mission planet template
+    K_SPICE = 80,        // host -> all: u32 empire pol, u8 n, n x {u32 PlanetID, u8 cities, cities x f32 stored spice}
+    K_SPICE_TAKEN = 81,  // guest -> host: u32 empire pol, u32 PlanetID, u8 cities, cities x f32 what is left in this game
+    K_STAR_GEN = 82,     // any -> all (BUG-1614): u32 StarID, u8 flags, 3 x u32 mission planet template
+    K_STAR_SPECIES = 83, // host -> all: u32 StarID, Key3 authoritative species key for tech 2..5 star
 };
 
 static const SkHost* H;
@@ -361,6 +366,12 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         wire::space_planets::StarGen msg;
         if (spaceext::connected() && msg.read(r))
             spacecoop::on_star_gen(origin, msg.star, msg.flags, msg.tpl);
+        return;
+    }
+    if (kind == K_STAR_SPECIES) {
+        wire::space_planets::StarSpecies msg;
+        if (spaceext::connected() && origin == 0 && !spaceext::is_host() && msg.read(r))
+            spacecoop::on_star_species(origin, msg.star, msg.key.v);
         return;
     }
     // BUG-0822: the host out of Space in a session (an editor, an adventure) keeps a guest's collection for later

@@ -11,6 +11,7 @@
 #include <thread>
 #include <unordered_map>
 
+#include "creations.h"
 #include "game.h"
 #include "modes.h"
 #include "net/utf8.h"
@@ -774,7 +775,7 @@ using RequirePlanets_t = void(SK_THISCALL*)(void*, void*, void*);
 static RandomInt_t o_RandomInt;
 static RandomFloat_t o_RandomFloat;
 static RequirePlanets_t o_RequirePlanets;
-static uintptr_t a_Rng, a_SmGetEmpire;
+static uintptr_t a_Rng, a_SmGetEmpire, a_EmpireSetSpecies;
 static uint32_t g_planets_seeded;
 
 // BUG-0123: the generation state is per thread. It was process-wide: a GenerateRandomName or a
@@ -964,6 +965,132 @@ static void* SK_THISCALL h_RandomName(void* names, void* out, uint32_t kind)
     return r;
 }
 
+static bool g_star_species_fix = true;
+COOP_FIX("space.star_species_sync", "BUG-1626", g_star_species_fix,
+         "space: sync tech 2..5 star and NPC empire species keys from host so guests see the same species");
+static constexpr uint8_t kKindStarSpecies = 83; // space_planets.cpp K_STAR_SPECIES
+static uint32_t g_star_species_epoch = 0;
+static std::unordered_map<uint32_t, wire::Key3> g_star_species_cache;
+static std::unordered_map<uint32_t, wire::Key3> g_star_species_pending;
+static double g_star_species_last_tick = 0;
+static uint32_t g_star_species_tx, g_star_species_rx, g_star_species_applied;
+
+static void star_species_sync_epoch()
+{
+    uint32_t ep = spaceext::world_epoch();
+    if (g_star_species_epoch == 0 && ep > 0 && (!g_star_species_cache.empty() || !g_star_species_pending.empty())) {
+        g_star_species_epoch = ep;
+        return;
+    }
+    if (ep != g_star_species_epoch) {
+        g_star_species_cache.clear();
+        g_star_species_pending.clear();
+        g_star_species_epoch = ep;
+    }
+}
+
+static void send_star_species(uint32_t star_id, const wire::Key3& key)
+{
+    if (!connected() || !g_star_species_fix || C.sess->role() != net::Role::Host || !star_id || !key.v[0])
+        return;
+    net::Writer w;
+    wire::space_planets::StarSpecies{star_id, key}.write(w);
+    send(kKindStarSpecies, w);
+    g_star_species_tx++;
+}
+
+static void send_star_species_to(uint8_t peer, uint32_t star_id, const wire::Key3& key)
+{
+    if (!connected() || !g_star_species_fix || C.sess->role() != net::Role::Host || peer == 0 || !star_id || !key.v[0])
+        return;
+    net::Writer body;
+    wire::space_planets::StarSpecies{star_id, key}.write(body);
+    net::Writer w;
+    w.u8(kKindStarSpecies);
+    w.u8(C.sess->my_id());
+    w.raw(body.data.data(), body.data.size());
+    C.sess->send_reliable_to(peer, net::MSG_SPACE, w);
+    g_star_species_tx++;
+}
+
+void replay_star_species_to(uint8_t peer)
+{
+    if (!connected() || !g_star_species_fix || C.sess->role() != net::Role::Host || peer == 0)
+        return;
+    star_species_sync_epoch();
+    for (const auto& [sid, k] : g_star_species_cache)
+        send_star_species_to(peer, sid, k);
+}
+
+static bool apply_star_species_on_guest(uint32_t star_id, const wire::Key3& key)
+{
+    if (!g_star_species_fix || !connected() || !in_space() || C.sess->role() != net::Role::Client || !star_id || !key.v[0])
+        return false;
+    void* prof = game::species_by_key({key.v[0], key.v[1], key.v[2]});
+    if (!prof) {
+        creations::want_species({key.v[0], key.v[1], key.v[2]});
+        creations::want_peer_species(key.v);
+        return false;
+    }
+    void* star = star_record(star_id);
+    if (!star || IsBadReadPtr(star, 0x84) || IsBadWritePtr((uint8_t*)star + 0x74, 0x10))
+        return false;
+    bool changed = memcmp((uint8_t*)star + 0x74, key.v, 12) != 0 || F<void*>(star, 0x80) != prof;
+    memcpy((uint8_t*)star + 0x74, key.v, 12);
+    F<void*>(star, 0x80) = prof;
+    uint32_t tech = F<uint32_t>(star, 0x4C);
+    uint32_t pol = F<uint32_t>(star, 0x54);
+    if (tech >= 5 && pol != 0xFFFFFFFFu && a_StarMgr && a_SmGetEmpire && a_EmpireSetSpecies &&
+        !spaceext::allies_mirror_pol(pol)) {
+        void* sm = cdecl_call<void*>(a_StarMgr);
+        void* emp = sm ? thiscall<void*>(a_SmGetEmpire, sm, pol) : nullptr;
+        void* me = a_PlayerEmpire ? cdecl_call<void*>(a_PlayerEmpire) : nullptr;
+        if (emp && emp != me)
+            thiscall<void>(a_EmpireSetSpecies, emp, prof);
+    }
+    if (changed) {
+        g_star_species_applied++;
+        H->log(M, SK_INFO, "space: applied authoritative star %08X species %08X (tech=%u pol=%08X)",
+               star_id, key.v[0], tech, pol);
+    }
+    return true;
+}
+
+void on_star_species(uint8_t, uint32_t star_id, const uint32_t key[3])
+{
+    if (!g_star_species_fix || !star_id || !key || !key[0])
+        return;
+    star_species_sync_epoch();
+    wire::Key3 k;
+    memcpy(k.v, key, 12);
+    g_star_species_rx++;
+    if (g_star_species_cache.size() < 2048 || g_star_species_cache.count(star_id))
+        g_star_species_cache[star_id] = k;
+    if (!apply_star_species_on_guest(star_id, k)) {
+        if (g_star_species_pending.size() < 2048 || g_star_species_pending.count(star_id))
+            g_star_species_pending[star_id] = k;
+    } else {
+        g_star_species_pending.erase(star_id);
+    }
+}
+
+static void star_species_tick(double now)
+{
+    if (now - g_star_species_last_tick < 1.0)
+        return;
+    g_star_species_last_tick = now;
+    star_species_sync_epoch();
+    if (!g_star_species_fix || !connected() || !in_space() || C.sess->role() != net::Role::Client ||
+        g_star_species_pending.empty())
+        return;
+    for (auto it = g_star_species_pending.begin(); it != g_star_species_pending.end();) {
+        if (apply_star_species_on_guest(it->first, it->second))
+            it = g_star_species_pending.erase(it);
+        else
+            ++it;
+    }
+}
+
 using SpeciesProfile_t = void*(SK_THISCALL*)(void*);
 static SpeciesProfile_t o_SpeciesProfile;
 static void* SK_THISCALL h_SpeciesProfile(void* star)
@@ -973,7 +1100,59 @@ static void* SK_THISCALL h_SpeciesProfile(void* star)
     gen_unwind(g, sp); // BUG-1074
     if (!g.in_profile++)
         g.profile_sp = sp;
+
+    bool guest_active = g_star_species_fix && connected() && in_space() && C.sess->role() == net::Role::Client;
+    bool host_active = g_star_species_fix && connected() && in_space() && C.sess->role() == net::Role::Host;
+    uint32_t star_id = 0, tech = 0;
+    if ((guest_active || host_active) && star && !IsBadReadPtr(star, 0x84)) {
+        star_id = F<uint32_t>(star, 0x70);
+        tech = F<uint32_t>(star, 0x4C);
+    }
+
+    if (guest_active && star_id) {
+        star_species_sync_epoch();
+        auto it = g_star_species_cache.find(star_id);
+        if (it != g_star_species_cache.end()) {
+            const wire::Key3& want = it->second;
+            void* prof = game::species_by_key({want.v[0], want.v[1], want.v[2]});
+            if (prof && !IsBadWritePtr((uint8_t*)star + 0x74, 0x10)) {
+                memcpy((uint8_t*)star + 0x74, want.v, 12);
+                F<void*>(star, 0x80) = prof;
+            } else if (!prof) {
+                creations::want_species({want.v[0], want.v[1], want.v[2]});
+                creations::want_peer_species(want.v);
+                if (g_star_species_pending.size() < 2048 || g_star_species_pending.count(star_id))
+                    g_star_species_pending[star_id] = want;
+            }
+        } else if (tech >= 2 && tech <= 5) {
+            wire::Key3 cur;
+            memcpy(cur.v, (uint8_t*)star + 0x74, 12);
+            if (cur.v[0] && !game::species_by_key({cur.v[0], cur.v[1], cur.v[2]})) {
+                creations::want_species({cur.v[0], cur.v[1], cur.v[2]});
+                creations::want_peer_species(cur.v);
+                if (g_star_species_pending.size() < 2048 || g_star_species_pending.count(star_id))
+                    g_star_species_pending[star_id] = cur;
+            }
+        }
+    }
+
     void* r = o_SpeciesProfile(star);
+
+    if (host_active && r && star_id && tech >= 2 && tech <= 5 && !IsBadReadPtr(star, 0x84)) {
+        wire::Key3 k;
+        memcpy(k.v, (uint8_t*)star + 0x74, 12);
+        if (k.v[0]) {
+            star_species_sync_epoch();
+            auto it = g_star_species_cache.find(star_id);
+            if ((it == g_star_species_cache.end() && g_star_species_cache.size() < 2048) ||
+                (it != g_star_species_cache.end() && it->second != k)) {
+                g_star_species_cache[star_id] = k;
+                send_star_species(star_id, k);
+                creations::share_world_species(k.v);
+            }
+        }
+    }
+
     g.in_profile--;
     return r;
 }
@@ -1976,6 +2155,25 @@ static void terra_late_tick(double now)
                 send_terra_rec(id, t);
         if (joined && g_star_gen_sync_fix)
             replay_star_gen_to(p.id);
+        if (joined && g_star_species_fix)
+            replay_star_species_to(p.id);
+        if (s && g_star_species_fix && in_space()) {
+            star_species_sync_epoch();
+            auto sp_it = g_star_species_cache.find(s);
+            if (sp_it != g_star_species_cache.end()) {
+                send_star_species_to(p.id, s, sp_it->second);
+            } else if (void* sr = star_record(s); sr && !IsBadReadPtr(sr, 0x84)) {
+                uint32_t tech = F<uint32_t>(sr, 0x4C);
+                wire::Key3 k;
+                memcpy(k.v, (uint8_t*)sr + 0x74, 12);
+                if (tech >= 2 && tech <= 5 && k.v[0]) {
+                    if (g_star_species_cache.size() < 2048)
+                        g_star_species_cache[s] = k;
+                    send_star_species_to(p.id, s, k);
+                    creations::share_world_species(k.v);
+                }
+            }
+        }
     }
     g_terra_partner_star.swap(seen);
 }
@@ -2630,6 +2828,7 @@ void tick(double now)
     down_owed_tick();        // BUG-0228: then an owed clear of its invincibility
     gift_owed_tick();        // BUG-0226
     terra_late_tick(now);    // BUG-1155
+    star_species_tick(now);  // BUG-1626
     if (!in_space() || !connected())
         return;
     if (C.partners)
@@ -2689,6 +2888,9 @@ void on_session_end()
     g_terra_pending.clear();
     g_terra_partner_star.clear();
     g_star_gen.clear();    // BUG-1614
+    g_star_species_cache.clear();
+    g_star_species_pending.clear();
+    g_star_species_epoch = 0;
     g_gifts_out.clear(); // unanswered gifts most likely arrived (only a failure is answered); g_gifts_owed stays
     g_gifts_held.clear();
     g_gift_hold = g_gift_noroom = false;
@@ -2704,7 +2906,10 @@ void on_session_end()
 }
 LIFECYCLE_HOOK("spacecoop.session", lifecycle::kSessionEnd, -40, [](const lifecycle::Ctx&) { on_session_end(); }, true); // C2 (BUG-1141): end_session (the Space features: spaceext::session_end_all)
 LIFECYCLE_HOOK("spacecoop.star_gen_join", lifecycle::kPlayerJoin, 10,
-               [](const lifecycle::Ctx& c) { replay_star_gen_to(c.player); }, false); // SP-14: replay cached K_STAR_GEN on guest join
+               [](const lifecycle::Ctx& c) {
+                   replay_star_gen_to(c.player);
+                   replay_star_species_to(c.player);
+               }, false); // SP-14 / BUG-1626: replay cached K_STAR_GEN and K_STAR_SPECIES on guest join
 
 bool init(const SkHost* host, SkMod* mod, Ctx ctx)
 {
@@ -2753,6 +2958,7 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
         H->hook_create(M, (void*)ge, (void*)h_GalaxyEntered, (void**)&o_GalaxyEntered);
     a_Rng = S("Math::RandomNumberGenerator::global_ptr");
     a_SmGetEmpire = S("Sim_StarManager_GetEmpire");
+    a_EmpireSetSpecies = S("Simulator::cEmpire::SetSpeciesProfile");
     uintptr_t ri = S("Math::RandomNumberGenerator::RandomInt"), rf = S("Math::RandomNumberGenerator::RandomFloat"),
               rp = S("Simulator::cStarManager::RequirePlanetsForStar"),
               rn = S("Simulator::cSpaceNames::GenerateRandomName");
@@ -2888,13 +3094,13 @@ std::string status()
              "tools_got=%u terra_sent=%u terra_got=%u terra_enabled=%u terra_rec_sent=%u terra_rec_got=%u terra_rec_set=%u terra_rec_skipped=%u terra_pending=%u terra_pended=%u terra_pend_applied=%u terra_kept=%u terra_resent=%u gifts_sent=%u gifts_got=%u jumps=%u jump_rivals_blocked=%u planets_seeded=%u stores_seeded=%u galaxy_msgs_skipped=%u respawns_forced=%u "
              "partners_here=%u partners_down=%u bad_origin=%u disable_off=%u own_mirror_raids=%u terra_refused=%u "
              "down_jumps_refused=%u tut_sync_tx=%u tut_sync_rx=%u tut_flags_applied=%u tut_drive_granted=%u tut_starter_granted=%u "
-             "star_gen_tx=%u star_gen_rx=%u star_gen_applied=%u spices_seeded=%u names_seeded=%u\n",
+             "star_gen_tx=%u star_gen_rx=%u star_gen_applied=%u star_species_tx=%u star_species_rx=%u star_species_applied=%u spices_seeded=%u names_seeded=%u\n",
              (int)g_down, g_rescues, g_lost, g_raids_seen, g_raids_told, g_raid_bonus, g_missions_sent, g_tools_got,
              g_terra_sent, g_terra_got, g_terra_enabled, g_terra_rec_sent, g_terra_rec_got, g_terra_rec_set, g_terra_rec_skipped, (unsigned)g_terra_pending.size(), g_terra_pended, g_terra_pend_applied, (unsigned)g_terra_kept.size(), g_terra_resent, g_gifts_sent, g_gifts_got, g_jumps, g_jump_rivals_blocked, g_planets_seeded, g_stores_seeded, g_galaxy_msgs_skipped, g_respawns_forced,
              (unsigned)partners_here().size(), (unsigned)g_partner_down.size(), g_bad_origin, g_disable_off, g_own_mirror_raids,
              g_terra_refused, g_down_jumps_refused, g_tut_sync_tx, g_tut_sync_rx, g_tut_flags_applied,
              g_tut_drive_granted, g_tut_starter_granted, g_star_gen_tx, g_star_gen_rx, g_star_gen_applied,
-             g_spices_seeded, g_names_seeded);
+             g_star_species_tx, g_star_species_rx, g_star_species_applied, g_spices_seeded, g_names_seeded);
     return b + spaceext::status_all();
 }
 

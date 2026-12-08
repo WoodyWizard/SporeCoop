@@ -150,7 +150,7 @@ payload notes above `enum MsgType`) and in the modules' wire code.
 | cell (Cell) | 5 | 1.4 | Cell | `CELL_STATE`, `CELL_HIT`, `CELL_EAT`, `CELL_FOOD`, `CELL_KO`, `CELL_BITTEN`, `CELL_MATE` |
 | tribe (Tribe) | 6 | 1.3 | Tribe | `TRIBE_STATE`, `TRIBE_CMD`, `TRIBE_ANIM` |
 | civ (Civilization) | 7 | 1.4 | Civilization, Space | `CIV_STATE`, `CIV_CMD`, `CIV_BUILD`, `ROLE`, `CIV_ALARM`, `CIV_WALLET` |
-| space (Space) | 8 | 1.7 | Space | `UFO_STATE`, `UFO_HIT`, `UFO_DAMAGE`, `SPACE`, `UFO_LEAD` |
+| space (Space) | 8 | 1.8 | Space | `UFO_STATE`, `UFO_HIT`, `UFO_DAMAGE`, `SPACE`, `UFO_LEAD` |
 | shared (shared resources) | 9 | 1.0 | Tribe, Civilization, Space | `RES`, `RES_ADD` |
 | creations (creations) | 10 | 1.3 | every stage and the menus | `CREATION`, `SPECIES_LINE` |
 
@@ -179,6 +179,7 @@ payload notes above `enum MsgType`) and in the modules' wire code.
 | 32 | diplomacy | `K_SNAP` | host |
 | 33 | diplomacy | `K_ASK` | guest |
 | 34 | diplomacy | `K_CONTACT` | any |
+| 35 | diplomacy | `K_TRIBUTE` | any |
 | 40 | finale | `K_STATE` | any |
 | 41 | finale | `K_WAIT` | any |
 | 42 | finale | `K_REACHED` | any |
@@ -205,6 +206,7 @@ payload notes above `enum MsgType`) and in the modules' wire code.
 | 80 | planets | `K_SPICE` | host |
 | 81 | planets | `K_SPICE_TAKEN` | guest |
 | 82 | planets | `K_STAR_GEN` | any |
+| 83 | planets | `K_STAR_SPECIES` | host |
 | 85 | badges | `K_BADGES` | guest |
 | 86 | badges | `K_BADGES_KEPT` | host |
 | 87 | badges | `K_BADGES_DONE` | guest |

@@ -1,4 +1,4 @@
-// MSG_SPACE payloads of space_diplomacy.cpp (kinds 30..34, shared relations with the NPC empires). Rules: wire/common.h.
+// MSG_SPACE payloads of space_diplomacy.cpp (kinds 30..35, shared relations and tribute with NPC empires). Rules: wire/common.h.
 #pragma once
 
 #include <utility>
@@ -130,6 +130,28 @@ struct Contact {
         level = r.u8();
         name = r.str8();
         return r.ok();
+    }
+};
+
+// K_TRIBUTE 35 (any): u32 npc political id, u8 action (1 START, 2 PAID, 3 CLEARED), str8 empire name fallback
+struct Tribute {
+    enum Action : uint8_t { kStart = 1, kPaid = 2, kCleared = 3 };
+    static constexpr size_t kMaxName = 64;
+    uint32_t npc = 0;
+    uint8_t action = 0;
+    std::string name;
+    void write(net::Writer& w) const
+    {
+        w.u32(npc);
+        w.u8(action);
+        w.str8(name.size() > kMaxName ? name.substr(0, kMaxName) : name);
+    }
+    bool read(net::Reader& r)
+    {
+        npc = r.u32();
+        action = r.u8();
+        name = r.str8();
+        return r.ok() && action >= kStart && action <= kCleared && name.size() <= kMaxName;
     }
 };
 

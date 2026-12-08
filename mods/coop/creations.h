@@ -31,6 +31,8 @@ constexpr uint8_t kKindCaptain = 11;     // WP-K1: a player's own captain (#217 
 constexpr uint8_t kKindLineageCell = 12; // WP-L2 (feat/w81-cell): a player's old cell as an NPC species (#211)
 constexpr uint8_t kKindLibList = 13;     // WP-Q2 (BUG-0873, creations 1.3): shared creations library Have/Want hash list
 constexpr uint8_t kKindLibPng = 14;      // WP-Q2 (BUG-0873, creations 1.3): shared creations library PNG card transfer
+constexpr uint8_t kKindPeerSpeciesAsk = 15; // bidirectional world species ask (host <-> guest, peer <-> peer)
+constexpr uint8_t kKindPeerSpecies = 16;    // bidirectional world species bundle (host <-> guest, peer <-> peer)
 using Key = dbpf::Key;
 
 struct Option {
@@ -79,6 +81,8 @@ void* player_captain_species(uint8_t player);
 // not build these NPCs at all (an ally in the host's pack was invisible, player report 2026-10-25).
 void want_species(const Key& k); // guest: this NPC species is unknown here
 bool species_pending(const Key& k); // guest: asked, no answer yet
+void share_world_species(const uint32_t key[3]); // proactively packs and broadcasts a world species to peers
+void want_peer_species(const uint32_t key[3]);   // asks peers for a missing world species key
 bool avatar_swap_settling(double now); // BUG-0318: the own avatar got a new body moments ago (editors wait)
 
 // Species of the host's world that are the host's own creations (its My Creations). Creation ids

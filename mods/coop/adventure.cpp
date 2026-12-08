@@ -85,11 +85,20 @@ constexpr double kBuildingPollPeriod = 0.25;   // 4 Hz non-creature scenario obj
 typedef void(SK_THISCALL* CreditGoal_t)(void* play, void* goal, void* spatial1, void* spatial2);
 typedef void(SK_THISCALL* SetCurrentAct_t)(void* play, int act, bool skip_setup);
 typedef void(SK_THISCALL* SetState_t)(void* play, int state);
+typedef void(SK_THISCALL* RestartPlayMode_t)(void* sm);
 
 static CreditGoal_t o_CreditGoal;
 static SetCurrentAct_t o_SetCurrentAct;
 static SetState_t o_SetState;
+static RestartPlayMode_t o_RestartPlayMode;
 static uintptr_t a_JumpToAct;
+static uintptr_t a_CompleteAct;
+static uintptr_t a_GetNumActs;
+static uintptr_t a_GetClass;
+static uintptr_t a_GetObjectType;
+static uintptr_t a_CreateObjectInstance;
+static uintptr_t a_ScenarioObjectActSetup;
+static uintptr_t a_ScenarioModePtr;
 static uintptr_t a_ScenarioRequestReset;
 static uintptr_t a_StateManagerGet;
 
@@ -99,6 +108,10 @@ static int g_in_set_act = 0;
 CALL_GUARD_DEPTH("adventure.set_act", g_in_set_act);
 static bool g_in_damage_mirror = false;
 CALL_GUARD("adventure.damage_mirror", g_in_damage_mirror);
+static bool g_adv_restarting = false;
+CALL_GUARD("adventure.restarting", g_adv_restarting);
+static int g_in_restart_playmode = 0;
+CALL_GUARD_DEPTH("adventure.in_restart", g_in_restart_playmode);
 
 // ---------------- Module State ----------------
 static const SkHost* H;
@@ -109,6 +122,10 @@ static uint32_t g_run_nonce = 0;
 static uint32_t g_visitor_nonce = 0;
 static void* g_last_playmode = nullptr;
 static int32_t g_last_completed = -1;
+static int32_t g_last_play_state = -1;
+static uint32_t g_guest_finished_run = 0;
+static uint32_t g_restart_queued_run = 0;
+static double g_restart_queued_at = -1e9;
 
 // E-A journals
 static HostJournal g_host_journal;
@@ -162,12 +179,14 @@ struct DrivenActor {
 };
 static ActorPairing g_pairing;
 static std::unordered_map<uint32_t, DrivenActor> g_driven; // host_key -> driven state
+static UnpairedHostTracker g_unpaired_hosts;
 static double g_now = 0.0;
 
 // Diagnostics counters
 static uint32_t g_goals_sent = 0, g_goals_applied = 0, g_acts_sent = 0, g_acts_applied = 0;
 static uint32_t g_outcomes_sent = 0, g_outcomes_applied = 0, g_guest_fail_held = 0;
 static uint32_t g_hits_forwarded = 0, g_hits_applied = 0, g_deaths_mirrored = 0, g_extras_removed = 0;
+static uint32_t g_missing_spawned = 0;
 static uint32_t g_actor_batches_tx = 0, g_actor_batches_rx = 0;
 
 // Quick Play adventure invite state (BUG-1607)
@@ -421,6 +440,21 @@ static void send_journal_entry(uint8_t peer, const JournalEntry& e, bool broadca
 }
 
 // ---------------- Reset & Lifecycle ----------------
+static void reset_guest_run_state(void* pm, bool reset_journal)
+{
+    if (reset_journal)
+        g_guest_journal.reset();
+    g_pairing.reset();
+    g_driven.clear();
+    g_buildings.clear();
+    g_local_bldg_deaths.clear();
+    g_mirrored_bldg_deaths.clear();
+    g_unpaired_hosts.reset();
+    g_jump_queued_act = -1;
+    g_jump_queued_at = -1e9;
+    g_last_playmode = pm;
+}
+
 static void reset_adventure_state(const char* why)
 {
     if (g_host_journal.active() || g_guest_journal.run_id != 0 || !g_driven.empty()) {
@@ -436,10 +470,32 @@ static void reset_adventure_state(const char* why)
     g_host_actors_sent.clear();
     g_pairing.reset();
     g_driven.clear();
+    g_unpaired_hosts.reset();
     g_last_playmode = nullptr;
     g_last_completed = -1;
+    g_last_play_state = -1;
+    g_guest_finished_run = 0;
+    g_restart_queued_run = 0;
+    g_restart_queued_at = -1e9;
     g_jump_queued_act = -1;
     g_jump_queued_at = -1e9;
+}
+
+static void send_guest_hello(const wire::Key3& m, double now)
+{
+    if (!is_guest() || !shared_enabled() || !host_reads_adv())
+        return;
+    if (!m.v[0] && !m.v[1] && !m.v[2])
+        return;
+    if (g_visitor_nonce == 0)
+        next_nonzero_nonce(g_visitor_nonce);
+    g_last_hello_sent = now;
+    wire::adventure::Hello msg;
+    msg.hdr.mission = m;
+    msg.hdr.run_id = g_guest_journal.run_id;
+    msg.visitor_id = g_visitor_nonce;
+    msg.last_seq = g_guest_journal.applied_seq;
+    send_to_peer(0, wire::adventure::K_HELLO, msg, true);
 }
 
 static void on_session_end() { reset_adventure_state("session end"); }
@@ -510,9 +566,28 @@ static void apply_goal_credit_native(void* pm, const wire::adventure::GoalData& 
     g_goals_applied++;
 }
 
+static int32_t scenario_num_acts()
+{
+    void* data = modes::adventure_data();
+    if (!data)
+        return 0;
+    if (a_GetNumActs)
+        return skg::thiscall<int32_t>(a_GetNumActs, data);
+    if (!skg::readable(data, 0x14))
+        return 0;
+    uint8_t* res = skg::field<uint8_t*>(data, 0x10);
+    if (!res || !skg::readable(res, 0x244))
+        return 0;
+    uint8_t* ab = *(uint8_t**)(res + 0x23C);
+    uint8_t* ae = *(uint8_t**)(res + 0x240);
+    if (!ab || !ae || ae < ab)
+        return 0;
+    return (int32_t)std::min<size_t>((size_t)(ae - ab) / 0x534u, 64u);
+}
+
 static void queue_jump_to_act(int32_t act)
 {
-    if (!a_JumpToAct || act < 0 || act > (int32_t)wire::adventure::kMaxAct)
+    if ((!a_CompleteAct && !a_JumpToAct) || act < 0 || act > (int32_t)wire::adventure::kMaxAct)
         return;
     if (g_jump_queued_act == act && g_now - g_jump_queued_at < 3.0)
         return;
@@ -527,33 +602,152 @@ static void queue_jump_to_act(int32_t act)
                 return;
             if (skg::field<int32_t>(pm, 0x90) != 3)
                 return;
-            if (skg::field<int32_t>(pm, 0xB8) >= s_target_act)
+            int32_t cur_act = skg::field<int32_t>(pm, 0xB8);
+            if (cur_act >= s_target_act)
                 return;
-            g_adv_applying = true;
-            skg::thiscall<void>(a_JumpToAct, pm, s_target_act);
-            g_adv_applying = false;
-            g_acts_applied++;
+            int32_t num_acts = scenario_num_acts();
+            callguard::Hold applying(g_adv_applying);
+            bool advanced = false;
+            if (a_CompleteAct && num_acts > 0) {
+                // Advance acts cleanly via CompleteAct (avoids JumpToAct's StartMode(2,0,0) actor wipe and avatar teleport).
+                constexpr int kMaxIter = 16;
+                for (int iter = 0; iter < kMaxIter && cur_act < s_target_act && cur_act + 1 < num_acts; iter++) {
+                    int32_t before = cur_act;
+                    skg::thiscall<void>(a_CompleteAct, pm);
+                    if (!skg::readable(pm, 0xBC))
+                        break;
+                    cur_act = skg::field<int32_t>(pm, 0xB8);
+                    if (cur_act <= before)
+                        break;
+                    advanced = true;
+                    if (skg::field<int32_t>(pm, 0x90) != 3)
+                        break;
+                }
+            }
+            if (cur_act < s_target_act && a_JumpToAct && (num_acts <= 0 || s_target_act < num_acts)) {
+                skg::thiscall<void>(a_JumpToAct, pm, s_target_act);
+                advanced = true;
+            }
+            if (advanced)
+                g_acts_applied++;
         },
         nullptr);
 }
 
 // ---------------- Native Hooks (E-A) ----------------
+static void host_broadcast_welcome(int32_t state)
+{
+    if (!is_host() || !g_host_journal.active())
+        return;
+    wire::adventure::Welcome w;
+    w.hdr = {g_host_journal.mission, g_host_journal.run_id};
+    w.visitor_id = 0;
+    w.act = g_host_journal.current_act;
+    w.state = state >= 0 ? (uint32_t)state : 0u;
+    w.seq = g_host_journal.next_seq;
+    broadcast_adv(wire::adventure::K_WELCOME, w, true);
+}
+
+static void host_start_fresh_run(void* pm, int32_t act, int32_t state, const char* reason)
+{
+    wire::Key3 m = current_mission();
+    if (!m.v[0] && !m.v[1] && !m.v[2])
+        return;
+    g_host_journal.start_run(m, next_nonzero_nonce(g_run_nonce), act >= 0 ? (uint32_t)act : 0u);
+    g_host_visitors.clear();
+    g_host_actors_sent.clear();
+    g_buildings.clear();
+    g_local_bldg_deaths.clear();
+    g_mirrored_bldg_deaths.clear();
+    g_last_playmode = pm;
+    if (H)
+        H->log(M, SK_INFO, "adventure: host started run %08X (%s, mission=%08X/%08X act=%d state=%d)",
+               g_host_journal.run_id, reason, m.v[0], m.v[2], act, state);
+}
+
 static void host_ensure_run(void* pm, int32_t act, int32_t state)
 {
     wire::Key3 m = current_mission();
     if (!m.v[0] && !m.v[1] && !m.v[2])
         return;
-    if (!g_host_journal.active() || g_host_journal.mission != m || g_last_playmode != pm) {
-        g_host_journal.start_run(m, next_nonzero_nonce(g_run_nonce), act >= 0 ? (uint32_t)act : 0u);
-        g_host_visitors.clear();
-        g_host_actors_sent.clear();
-        g_buildings.clear();
-        g_local_bldg_deaths.clear();
-        g_mirrored_bldg_deaths.clear();
-        g_last_playmode = pm;
-        if (H)
-            H->log(M, SK_INFO, "adventure: host started run %08X mission=%08X/%08X act=%d state=%d",
-                   g_host_journal.run_id, m.v[0], m.v[2], act, state);
+    bool restarted = g_host_journal.active() && state >= 0 && state <= 3 &&
+                     (g_host_journal.outcome != 0 || (act >= 0 && (uint32_t)act < g_host_journal.current_act));
+    if (!g_host_journal.active() || g_host_journal.mission != m || g_last_playmode != pm || restarted) {
+        host_start_fresh_run(pm, act, state, restarted ? "ensure_run reset" : "initial");
+        if (restarted)
+            host_broadcast_welcome(state);
+    }
+}
+
+static void queue_guest_restart_play_mode(uint32_t run_id)
+{
+    if (!o_RestartPlayMode || !a_ScenarioModePtr)
+        return;
+    if (g_restart_queued_run == run_id && (g_now - g_restart_queued_at) < 3.0)
+        return;
+    g_restart_queued_run = run_id;
+    g_restart_queued_at = g_now;
+    H->log(M, SK_INFO, "adventure: guest queueing RestartPlayMode for host run %08X", run_id);
+    H->run_outside_frame(
+        [](void*) {
+            if (!in_scenario() || !o_RestartPlayMode || !a_ScenarioModePtr)
+                return;
+            void* sm = *(void**)a_ScenarioModePtr;
+            if (!sm || !skg::readable(sm, 0xD0))
+                return;
+            if (C.clear_puppets)
+                C.clear_puppets();
+            callguard::Hold restarting(g_adv_restarting);
+            callguard::Depth in_restart(g_in_restart_playmode);
+            o_RestartPlayMode(sm);
+        },
+        nullptr);
+}
+
+static void SK_THISCALL h_RestartPlayMode(void* sm)
+{
+    if (!game::on_main() || !o_RestartPlayMode) {
+        if (o_RestartPlayMode)
+            o_RestartPlayMode(sm);
+        return;
+    }
+
+    void* pm_before = nullptr;
+    int32_t st_before = -1, act_before = -1, comp_before = -1;
+    play_info(pm_before, st_before, act_before, comp_before);
+    bool prev_ended = (st_before == 5 || st_before == 6 || g_guest_journal.outcome_applied != 0);
+    uint32_t prev_guest_run = g_guest_journal.run_id;
+
+    // Clear partner puppets before native Play Again rebuilds scenario objects so no stale puppets survive.
+    if (C.clear_puppets && in_scenario())
+        C.clear_puppets();
+
+    {
+        callguard::Depth in_restart(g_in_restart_playmode);
+        o_RestartPlayMode(sm);
+    }
+
+    if (!shared_enabled() || !connected() || !in_scenario())
+        return;
+
+    void* pm = nullptr;
+    int32_t state = -1, act = -1, completed = -1;
+    if (!play_info(pm, state, act, completed))
+        return;
+
+    if (is_host()) {
+        host_start_fresh_run(pm, act >= 0 ? act : 0, state, "RestartPlayMode");
+        g_last_completed = completed;
+        g_last_play_state = state;
+        host_broadcast_welcome(state);
+    } else if (is_guest() && !g_adv_restarting) {
+        if (prev_ended && prev_guest_run != 0)
+            g_guest_finished_run = prev_guest_run;
+        reset_guest_run_state(pm, true);
+        next_nonzero_nonce(g_visitor_nonce);
+        send_guest_hello(current_mission(), H ? H->time_seconds() : g_now);
+        H->log(M, SK_INFO, "adventure: guest native Play Again (finished_run=%08X), sent K_HELLO",
+               g_guest_finished_run);
     }
 }
 
@@ -665,27 +859,39 @@ static void SK_THISCALL h_SetCurrentAct(void* play, int act, bool skip_setup)
     if (!play_info(pm, state, cur_act, completed) || pm != play || act < 0)
         return;
 
-    if (is_host() && state == 3) {
-        host_ensure_run(pm, act, state);
-        const JournalEntry* e = nullptr;
-        auto res = g_host_journal.commit_act((uint32_t)act, &e);
-        if (res == HostJournal::ActResult::ResetNeeded) {
-            // Adventure replayed: start a fresh run nonce
-            g_host_journal.start_run(current_mission(), next_nonzero_nonce(g_run_nonce), (uint32_t)act);
-            g_host_visitors.clear();
-            g_host_actors_sent.clear();
-            g_buildings.clear();
-            g_local_bldg_deaths.clear();
-            g_mirrored_bldg_deaths.clear();
-            H->log(M, SK_INFO, "adventure: host replay detected (act %d), new run %08X", act, g_host_journal.run_id);
-        } else if (res == HostJournal::ActResult::Committed && e) {
-            g_acts_sent++;
-            send_journal_entry(0, *e, true);
-            H->log(M, SK_INFO, "adventure: host act -> %u (seq=%u)", e->act, e->seq);
+    if (is_host()) {
+        if (g_in_restart_playmode > 0)
+            return;
+        // Fallback replay detector: native Play Again calls SetCurrentAct(0, false) while state is 0..3.
+        if (state >= 0 && state <= 3 && act == 0 && g_host_journal.active() &&
+            (g_host_journal.outcome != 0 || g_host_journal.current_act > 0 || g_host_journal.next_seq > 0)) {
+            host_start_fresh_run(pm, 0, state, "SetCurrentAct act 0");
+            g_last_completed = completed;
+            g_last_play_state = state;
+            host_broadcast_welcome(state);
+            return;
+        }
+        if (state == 3) {
+            host_ensure_run(pm, act, state);
+            const JournalEntry* e = nullptr;
+            auto res = g_host_journal.commit_act((uint32_t)act, &e);
+            if (res == HostJournal::ActResult::ResetNeeded) {
+                host_start_fresh_run(pm, act, state, "SetCurrentAct replay");
+                g_last_completed = completed;
+                g_last_play_state = state;
+                host_broadcast_welcome(state);
+            } else if (res == HostJournal::ActResult::Committed && e) {
+                g_acts_sent++;
+                send_journal_entry(0, *e, true);
+                H->log(M, SK_INFO, "adventure: host act -> %u (seq=%u)", e->act, e->seq);
+            }
         }
     } else if (is_guest()) {
         if (g_jump_queued_act == act)
             g_jump_queued_act = -1;
+        // Give newly activated act creatures a fresh grace window before guest_extras culling or missing-actor spawns.
+        g_pairing.reset_unpaired_timers();
+        g_unpaired_hosts.reset();
     }
 }
 
@@ -711,10 +917,12 @@ static void SK_THISCALL h_SetState(void* play, int state)
         o_SetState(play, state);
         if (state == 3 && (prev_state == 5 || prev_state == 6)) {
             // Replay from win/loss screen
-            g_host_journal.start_run(current_mission(), next_nonzero_nonce(g_run_nonce), act >= 0 ? (uint32_t)act : 0u);
-            g_host_visitors.clear();
-            g_host_actors_sent.clear();
-            H->log(M, SK_INFO, "adventure: host reentered play from %d -> new run %08X", prev_state, g_host_journal.run_id);
+            host_start_fresh_run(pm, act >= 0 ? act : 0, state, "SetState replay");
+            g_last_completed = completed;
+            g_last_play_state = state;
+            host_broadcast_welcome(state);
+        } else if (state == 3 && prev_state != 3 && g_host_journal.active()) {
+            host_broadcast_welcome(state);
         } else if (state == 5 || state == 6) {
             host_ensure_run(pm, act, state);
             if (const JournalEntry* e = g_host_journal.commit_outcome((uint8_t)state)) {
@@ -1033,7 +1241,110 @@ static void gather_local_candidates(std::vector<LocalCandidate>& out, std::unord
         &u);
 }
 
-static void guest_drive_actors(double now, int32_t state)
+// Finds the matching cScenarioMarker* in cScenarioResource marker pool (+0x2C10..+0x2C14, stride 0x238,
+// slot+0 bit31=free, slot+4=cScenarioMarker). Exact (class_id, marker_hash) match first, then unique
+// class_id fallback. Also extracts a valid marker scale when available.
+static void* find_scenario_marker(uint32_t marker_hash, int32_t class_id, float& out_scale)
+{
+    out_scale = 1.0f;
+    uint8_t* data = (uint8_t*)modes::adventure_data();
+    if (!data || !skg::readable(data, 0x14))
+        return nullptr;
+    uint8_t* res = *(uint8_t**)(data + 0x10);
+    if (!res || !skg::readable(res, 0x2C2C))
+        return nullptr;
+    uint8_t* mb = *(uint8_t**)(res + 0x2C10);
+    uint8_t* me = *(uint8_t**)(res + 0x2C14);
+    if (!mb || !me || me < mb)
+        return nullptr;
+    size_t mrk_slots = std::min<size_t>((size_t)(me - mb) / 0x238u, 1024u);
+
+    void* class_match = nullptr;
+    int class_matches = 0;
+    float class_scale = 1.0f;
+
+    for (size_t i = 0; i < mrk_slots; i++) {
+        uint8_t* slot = mb + i * 0x238u;
+        if (!skg::readable(slot, 0x28))
+            break;
+        if ((*(const uint32_t*)slot & 0x80000000u) != 0)
+            continue; // free slot
+        uint8_t* mk = slot + 4;
+        int32_t cls_id = *(const int32_t*)(mk + 0x00);
+        if (cls_id != class_id)
+            continue;
+        float sc = *(const float*)(mk + 0x20);
+        float valid_sc = (std::isfinite(sc) && sc > 0.05f && sc < 50.f) ? sc : 1.0f;
+        if (marker_sig(mk, cls_id) == marker_hash) {
+            out_scale = valid_sc;
+            return mk;
+        }
+        class_matches++;
+        if (class_matches == 1) {
+            class_match = mk;
+            class_scale = valid_sc;
+        }
+    }
+    if (class_matches == 1) {
+        out_scale = class_scale;
+        return class_match;
+    }
+    if (class_matches > 1)
+        out_scale = class_scale;
+    return nullptr;
+}
+
+static bool guest_has_pending_act_ahead(int32_t local_act)
+{
+    if (local_act < 0)
+        return true;
+    if (g_guest_journal.host_state == 3 && g_guest_journal.host_act > (uint32_t)local_act)
+        return true;
+    for (const auto& kv : g_guest_journal.pending) {
+        if (kv.second.kind == EntryKind::Act && kv.second.act > (uint32_t)local_act)
+            return true;
+        if (kv.second.kind == EntryKind::Goal && kv.second.goal.act > (uint32_t)local_act)
+            return true;
+    }
+    return false;
+}
+
+static void seed_driven_actor(uint32_t host_key, uint32_t marker_hash, int32_t class_id, const game::LiveRef& ref,
+                              const float pos[3], const float rot[4], const float vel[3], float hp, float max_hp,
+                              uint8_t flags, uint32_t time_ms, double now)
+{
+    auto& d = g_driven[host_key];
+    if (d.host_key != host_key) {
+        d.host_key = host_key;
+        d.marker_hash = marker_hash;
+        d.class_id = class_id;
+        d.buf.delay = 0.12;
+        d.buf.lead = true;
+        d.buf.late_lead = true;
+        d.buf.smooth_max = 8.f;
+        d.death_mirrored = false;
+    }
+    if (ref && !game::alive(d.ref))
+        d.ref = ref;
+    d.last_hp = hp;
+    d.last_max_hp = max_hp;
+    d.last_flags = flags;
+    d.last_pos = {pos[0], pos[1], pos[2]};
+    d.last_rot = {rot[0], rot[1], rot[2], rot[3]};
+    d.last_rx = now;
+
+    net::PlayerState ps;
+    ps.time_ms = time_ms;
+    ps.pos = d.last_pos;
+    ps.rot = d.last_rot;
+    ps.vel = game::finite_vel({vel[0], vel[1], vel[2]});
+    ps.health = hp;
+    ps.max_health = max_hp;
+    ps.flags = (flags & wire::adventure::kActorFlagDead) ? net::PF_DEAD : 0;
+    d.buf.push(ps, now);
+}
+
+static void guest_drive_actors(double now, int32_t state, int32_t act)
 {
     if (!is_guest() || !host_actors_enabled() || state != 3 || g_guest_journal.run_id == 0)
         return;
@@ -1047,6 +1358,86 @@ static void guest_drive_actors(double now, int32_t state)
     for (const auto& c : cands)
         live_ids.insert(c.local_id);
     g_pairing.prune_dead_locals(live_ids);
+
+    // Spawn missing live host creature actors that remained unpaired for >= 1.0 s (max 2 spawns per frame).
+    if (g_pairing.stream_active(now) && act >= 0 && g_jump_queued_act < 0 && !guest_has_pending_act_ahead(act) &&
+        a_GetClass && a_GetObjectType && a_CreateObjectInstance && a_ScenarioObjectActSetup &&
+        g_unpaired_hosts.size() > 0) {
+        auto ready = g_unpaired_hosts.collect_ready(now, 2);
+        void* data = ready.empty() ? nullptr : modes::adventure_data();
+        for (const auto& u : ready) {
+            if (g_pairing.local_for_host(u.host_key) != 0) {
+                g_unpaired_hosts.mark_paired(u.host_key);
+                continue;
+            }
+            // Final fallback pair check against current live locals before spawning a new creature.
+            if (uint32_t lid = g_pairing.pair(u.host_key, u.marker_hash, u.class_id, u.pos, cands, kPairFallbackDist)) {
+                g_unpaired_hosts.mark_paired(u.host_key);
+                auto rit = refs.find(lid);
+                game::LiveRef ref = (rit != refs.end()) ? rit->second : game::LiveRef{};
+                seed_driven_actor(u.host_key, u.marker_hash, u.class_id, ref, u.pos, u.rot, u.vel, u.hp, u.max_hp, 0,
+                                  u.time_ms, now);
+                continue;
+            }
+            if (!data)
+                continue;
+            void* cls = skg::thiscall<void*>(a_GetClass, data, u.class_id);
+            if (!cls)
+                continue;
+            // Strictly spawn creature classes only (never props, buildings, gates, or vehicles).
+            uint32_t obj_type = skg::cdecl_call<uint32_t>(a_GetObjectType, cls);
+            if (obj_type != kScenarioObjectTypeCreature) {
+                g_unpaired_hosts.mark_dead(u.host_key);
+                continue;
+            }
+            if (!std::isfinite(u.pos[0]) || !std::isfinite(u.pos[1]) || !std::isfinite(u.pos[2]))
+                continue;
+            float pos[3] = {u.pos[0], u.pos[1], u.pos[2]};
+            float rot[4] = {u.rot[0], u.rot[1], u.rot[2], u.rot[3]};
+            float rn2 = rot[0] * rot[0] + rot[1] * rot[1] + rot[2] * rot[2] + rot[3] * rot[3];
+            if (!std::isfinite(rn2) || rn2 < 1e-6f) {
+                rot[0] = 0.f; rot[1] = 0.f; rot[2] = 0.f; rot[3] = 1.f;
+            } else {
+                float inv = 1.0f / std::sqrt(rn2);
+                for (int i = 0; i < 4; i++)
+                    rot[i] *= inv;
+            }
+            float scale = 1.0f;
+            void* mk = find_scenario_marker(u.marker_hash, u.class_id, scale);
+            void* obj = skg::cdecl_call<void*>(a_CreateObjectInstance, cls, pos, rot, scale, (uint32_t)0, u.class_id,
+                                               mk, (void*)nullptr, act);
+            if (!obj)
+                continue;
+            skg::cdecl_call<void>(a_ScenarioObjectActSetup, obj, u.class_id);
+            uint32_t lid = game::object_serial(obj);
+            if (!lid || game::is_dead(obj))
+                continue;
+
+            game::place(obj, {pos[0], pos[1], pos[2]}, {rot[0], rot[1], rot[2], rot[3]});
+            if (u.hp > 0.f && std::isfinite(u.hp))
+                game::set_health(obj, u.hp);
+
+            g_pairing.force_pair(u.host_key, lid);
+            g_unpaired_hosts.mark_paired(u.host_key);
+            game::LiveRef ref = game::live_ref(obj, kCreatureNoun);
+            seed_driven_actor(u.host_key, u.marker_hash, u.class_id, ref, pos, rot, u.vel, u.hp, u.max_hp, 0,
+                              u.time_ms, now);
+
+            LocalCandidate nc;
+            nc.local_id = lid;
+            nc.marker_hash = u.marker_hash;
+            nc.class_id = u.class_id;
+            nc.pos[0] = pos[0]; nc.pos[1] = pos[1]; nc.pos[2] = pos[2];
+            nc.dead = false;
+            cands.push_back(nc);
+            refs[lid] = ref;
+            live_ids.insert(lid);
+            g_missing_spawned++;
+            H->log(M, SK_INFO,
+                   "adventure: spawned missing host creature host_key=%u local=%u class=%d marker=%08X pos=(%.1f %.1f %.1f)",
+                   u.host_key, lid, u.class_id, u.marker_hash, pos[0], pos[1], pos[2]);
+        }
+    }
 
     // Drop stale driven entries whose stream stopped or whose local creature disappeared
     for (auto it = g_driven.begin(); it != g_driven.end();) {
@@ -1142,13 +1533,10 @@ static void guest_journal_tick(double now, void* pm, int32_t state, int32_t act)
 
     // Reset guest state if mission or playmode changed
     if (g_last_playmode != pm || (g_guest_journal.run_id != 0 && g_guest_journal.mission != m)) {
-        g_guest_journal.reset();
-        g_pairing.reset();
-        g_driven.clear();
-        g_buildings.clear();
-        g_local_bldg_deaths.clear();
-        g_mirrored_bldg_deaths.clear();
-        g_last_playmode = pm;
+        reset_guest_run_state(pm, true);
+        g_guest_finished_run = 0;
+        g_restart_queued_run = 0;
+        g_restart_queued_at = -1e9;
         next_nonzero_nonce(g_visitor_nonce);
     }
     if (g_visitor_nonce == 0)
@@ -1159,15 +1547,8 @@ static void guest_journal_tick(double now, void* pm, int32_t state, int32_t act)
     bool caught_up = (g_guest_journal.run_id != 0) &&
                      (state != 3 || g_guest_journal.pending.empty());
     double hello_period = caught_up ? 5.0 : kHelloPeriod;
-    if (now - g_last_hello_sent >= hello_period) {
-        g_last_hello_sent = now;
-        wire::adventure::Hello msg;
-        msg.hdr.mission = m;
-        msg.hdr.run_id = g_guest_journal.run_id;
-        msg.visitor_id = g_visitor_nonce;
-        msg.last_seq = g_guest_journal.applied_seq;
-        send_to_peer(0, wire::adventure::K_HELLO, msg, true);
-    }
+    if (now - g_last_hello_sent >= hello_period)
+        send_guest_hello(m, now);
 
     if (state != 3 || act < 0)
         return;
@@ -1285,12 +1666,22 @@ void on_message(uint8_t from, net::Reader& r)
         wire::adventure::Welcome msg;
         if (!is_guest() || from != 0 || !msg.read(r) || msg.hdr.mission != m)
             return;
+        if (g_guest_finished_run != 0 && msg.hdr.run_id == g_guest_finished_run &&
+            (msg.state == 5 || msg.state == 6))
+            return; // ignore stale sealed run while guest already clicked Play Again and waits for host
         bool is_new = g_guest_journal.on_welcome(msg.hdr.mission, msg.hdr.run_id, msg.act, msg.state, msg.seq);
         if (is_new) {
-            g_pairing.reset();
-            g_driven.clear();
-            H->log(M, SK_INFO, "adventure: guest joined host run %08X (host act=%u state=%u seq=%u)",
-                   msg.hdr.run_id, msg.act, msg.state, msg.seq);
+            g_guest_finished_run = 0;
+            reset_guest_run_state(pm, false);
+            bool av_dead = false;
+            if (void* av = game::avatar())
+                av_dead = game::is_dead(av);
+            bool need_restart = should_guest_restart_for_new_run(state, av_dead, act, completed, msg.act);
+            H->log(M, SK_INFO,
+                   "adventure: guest joined host run %08X (host act=%u state=%u seq=%u local_st=%d act=%d comp=%d dead=%d restart=%d)",
+                   msg.hdr.run_id, msg.act, msg.state, msg.seq, state, act, completed, (int)av_dead, (int)need_restart);
+            if (need_restart)
+                queue_guest_restart_play_mode(msg.hdr.run_id);
         }
         break;
     }
@@ -1428,54 +1819,47 @@ void on_message(uint8_t from, net::Reader& r)
         std::unordered_map<uint32_t, game::LiveRef> refs;
         bool gathered = false;
 
+        // Run two-pass pairing (Pass 1 <= 12 m, Pass 2 exact (marker_hash, class_id) <= 250 m) if any actor is unpaired.
+        bool any_unpaired = false;
+        for (const auto& s : batch.actors) {
+            if (!g_pairing.local_for_host(s.host_key)) {
+                any_unpaired = true;
+                break;
+            }
+        }
+        if (any_unpaired) {
+            gather_local_candidates(cands, refs);
+            gathered = true;
+            std::vector<HostCandidate> hosts;
+            hosts.reserve(batch.actors.size());
+            for (const auto& s : batch.actors) {
+                if (!g_pairing.local_for_host(s.host_key))
+                    hosts.push_back({s.host_key, s.marker_hash, s.class_id, {s.pos[0], s.pos[1], s.pos[2]}});
+            }
+            g_pairing.pair_batch(hosts, cands, kPairMaxDist, kPairFallbackDist);
+        }
+
         for (const auto& s : batch.actors) {
             uint32_t lid = g_pairing.local_for_host(s.host_key);
             if (!lid) {
-                if (!gathered) {
-                    gather_local_candidates(cands, refs);
-                    gathered = true;
-                }
-                lid = g_pairing.pair(s.host_key, s.marker_hash, s.class_id, s.pos, cands, kPairMaxDist);
-            }
-            if (!lid)
+                g_unpaired_hosts.note_unpaired(s, batch.time_ms, now);
                 continue;
-
-            auto& d = g_driven[s.host_key];
-            if (d.host_key != s.host_key) {
-                d.host_key = s.host_key;
-                d.marker_hash = s.marker_hash;
-                d.class_id = s.class_id;
-                d.buf.delay = 0.12;
-                d.buf.lead = true;
-                d.buf.late_lead = true;
-                d.buf.smooth_max = 8.f;
-                d.death_mirrored = false;
             }
-            if (!game::alive(d.ref)) {
+            g_unpaired_hosts.mark_paired(s.host_key);
+
+            game::LiveRef ref;
+            auto dit = g_driven.find(s.host_key);
+            if (dit == g_driven.end() || !game::alive(dit->second.ref)) {
                 if (!gathered) {
                     gather_local_candidates(cands, refs);
                     gathered = true;
                 }
                 auto rit = refs.find(lid);
                 if (rit != refs.end())
-                    d.ref = rit->second;
+                    ref = rit->second;
             }
-            d.last_hp = s.hp;
-            d.last_max_hp = s.max_hp;
-            d.last_flags = s.flags;
-            d.last_pos = {s.pos[0], s.pos[1], s.pos[2]};
-            d.last_rot = {s.rot[0], s.rot[1], s.rot[2], s.rot[3]};
-            d.last_rx = now;
-
-            net::PlayerState ps;
-            ps.time_ms = batch.time_ms;
-            ps.pos = d.last_pos;
-            ps.rot = d.last_rot;
-            ps.vel = game::finite_vel({s.vel[0], s.vel[1], s.vel[2]});
-            ps.health = s.hp;
-            ps.max_health = s.max_hp;
-            ps.flags = (s.flags & wire::adventure::kActorFlagDead) ? net::PF_DEAD : 0;
-            d.buf.push(ps, now);
+            seed_driven_actor(s.host_key, s.marker_hash, s.class_id, ref, s.pos, s.rot, s.vel, s.hp, s.max_hp,
+                              s.flags, batch.time_ms, now);
         }
         break;
     }
@@ -1655,7 +2039,8 @@ void tick(double now)
             g_host_adv_sent = {};
             send_host_adv_to(0xFF, false);
         }
-        if (g_host_journal.active() || g_guest_journal.run_id != 0 || !g_driven.empty())
+        if (g_host_journal.active() || g_guest_journal.run_id != 0 || !g_driven.empty() ||
+            g_unpaired_hosts.size() > 0 || g_guest_finished_run != 0 || g_last_playmode != nullptr)
             reset_adventure_state("left scenario");
         return;
     }
@@ -1686,25 +2071,32 @@ void tick(double now)
     }
 
     if (is_host() && shared_enabled()) {
-        // Detect replay via completed count dropping
-        if (g_last_playmode == pm && g_last_completed >= 0 && completed >= 0 && completed < g_last_completed &&
-            state == 3) {
-            g_host_journal.start_run(current_mission(), next_nonzero_nonce(g_run_nonce), act >= 0 ? (uint32_t)act : 0u);
-            g_host_visitors.clear();
-            g_host_actors_sent.clear();
-            H->log(M, SK_INFO, "adventure: host completed count dropped (%d -> %d), new run %08X",
-                   g_last_completed, completed, g_host_journal.run_id);
+        // Fallback replay detector: catch completed count dropping or returning from win/loss (5/6) in any state 0..3
+        // without clobbering g_last_completed prematurely in state 1 before checking.
+        bool state_ok = (state >= 0 && state <= 3);
+        bool comp_dropped = (g_last_completed >= 0 && completed >= 0 && completed < g_last_completed);
+        bool from_end = (g_last_play_state == 5 || g_last_play_state == 6);
+        if (g_last_playmode == pm && state_ok && (comp_dropped || from_end)) {
+            host_start_fresh_run(pm, act >= 0 ? act : 0, state,
+                                 comp_dropped ? "completed dropped" : "reentered from outcome");
+            g_last_completed = completed;
+            host_broadcast_welcome(state);
         }
+        bool entered_play = (g_last_play_state != 3 && state == 3);
         if (state == 3)
             host_ensure_run(pm, act, state);
-        g_last_completed = completed;
+        if (entered_play && g_host_journal.active())
+            host_broadcast_welcome(state);
+        if (completed >= 0 && (state_ok || completed > g_last_completed))
+            g_last_completed = completed;
+        g_last_play_state = state;
 
         host_sync_body_sides();
         host_stream_actors(now, state);
         poll_building_deaths(now, state);
     } else if (is_guest() && shared_enabled()) {
         guest_journal_tick(now, pm, state, act);
-        guest_drive_actors(now, state);
+        guest_drive_actors(now, state, act);
         poll_building_deaths(now, state);
     }
 }
@@ -1715,6 +2107,13 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     M = mod;
     C = std::move(ctx);
     a_JumpToAct = H->sym("SporeCoop::ScenarioPlay_JumpToAct");
+    a_CompleteAct = H->sym("Simulator::cScenarioPlayMode::CompleteAct");
+    a_GetNumActs = H->sym("SporeCoop::ScenarioData_GetNumActs");
+    a_GetClass = H->sym("SporeCoop::ScenarioData_GetClass");
+    a_GetObjectType = H->sym("Simulator::cScenarioClass::GetObjectType");
+    a_CreateObjectInstance = H->sym("Simulator::cScenarioData::CreateObjectInstance");
+    a_ScenarioObjectActSetup = H->sym("SporeCoop::ScenarioObject_ActSetup");
+    a_ScenarioModePtr = H->sym("App::cScenarioMode::ptr");
     a_ScenarioRequestReset = H->sym("SporeCoop::ScenarioRequest_Reset");
     a_StateManagerGet = H->sym("App::IStateManager::Get");
     if (uintptr_t a = H->sym("SporeCoop::ScenarioCreditGoal"))
@@ -1723,6 +2122,8 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
         H->hook_create(M, (void*)a, (void*)h_SetCurrentAct, (void**)&o_SetCurrentAct);
     if (uintptr_t a = H->sym("SporeCoop::ScenarioPlay_SetState"))
         H->hook_create(M, (void*)a, (void*)h_SetState, (void**)&o_SetState);
+    if (uintptr_t a = H->sym("SporeCoop::ScenarioMode_RestartPlayMode"))
+        H->hook_create(M, (void*)a, (void*)h_RestartPlayMode, (void**)&o_RestartPlayMode);
     game::set_ai_skip(should_skip_ai);
 }
 
@@ -1817,13 +2218,13 @@ std::string command(const std::vector<std::string>& args)
         snprintf(buf, sizeof buf,
                  "%s  shared=%d host_actors=%d hit_fwd=%d extras=%d body_side=%d role=%s run=%08X seq=%u completed=%d "
                  "goals=%u paired=%zu stream=%d tx=%u rx=%u gsent=%u gapp=%u asent=%u aapp=%u osent=%u oapp=%u "
-                 "hit_fwd=%u hit_app=%u died=%u extra_rm=%u fail_held=%u\n",
+                 "hit_fwd=%u hit_app=%u died=%u extra_rm=%u spawned=%u unp_host=%zu fail_held=%u\n",
                  head, (int)shared_enabled(), (int)g_host_actors_fix, (int)g_hit_forward_fix, (int)g_guest_extras_fix,
                  (int)g_body_side_fix, is_host() ? "host" : is_guest() ? "guest" : "solo", run, seq, completed, ngoals,
                  g_pairing.host_to_local.size(), (int)g_pairing.stream_active(g_now), g_actor_batches_tx,
                  g_actor_batches_rx, g_goals_sent, g_goals_applied, g_acts_sent, g_acts_applied, g_outcomes_sent,
                  g_outcomes_applied, g_hits_forwarded, g_hits_applied, g_deaths_mirrored, g_extras_removed,
-                 g_guest_fail_held);
+                 g_missing_spawned, g_unpaired_hosts.size(), g_guest_fail_held);
         return buf;
     }
 

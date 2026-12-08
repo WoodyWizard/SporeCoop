@@ -20,6 +20,8 @@
 #include <string>
 #include <vector>
 
+#include "net/buffer.h"
+
 namespace civlogic {
 
 constexpr uint8_t kNoOwner = 0xFF; // not in a table / no player
@@ -320,6 +322,281 @@ inline FfGate ff_damage_gate(bool ff_on, uint8_t att_owner, uint8_t vic_owner, u
 inline bool can_ff_order(bool ff_on, uint8_t att_owner, uint8_t vic_owner, int purpose, uint8_t max_players = 8)
 {
     return ff_on && purpose == 0 && att_owner < max_players && vic_owner < max_players && att_owner != vic_owner;
+}
+
+// ---------------- Space colony planner atomic sync (BUG-1627) ----------------
+// Bidirectional Space colony city planner diff on MSG_CIV_CMD (zero wire protocol bump):
+// syncs building removals, moves, additions (with raw ResourceKey model_key[3]), and turret removals/additions.
+constexpr uint8_t kCmdSpacePlannerSync = 12;
+constexpr size_t kSpacePlannerMaxItems = 32;
+constexpr double kSpacePlannerLandGuard = 5.0;
+
+struct SpaceVec3 {
+    float x = 0.f, y = 0.f, z = 0.f;
+};
+
+struct SpaceSnapBuilding {
+    uintptr_t token = 0;
+    uint32_t noun = 0;
+    SpaceVec3 pos{};
+    uint32_t model_key[3] = {0, 0, 0};
+};
+
+struct SpaceSnapTurret {
+    uintptr_t token = 0;
+    SpaceVec3 pos{};
+};
+
+struct SpacePlannerRemoved {
+    uint32_t noun = 0;
+    SpaceVec3 pos{};
+};
+
+struct SpacePlannerMoved {
+    uint32_t noun = 0;
+    SpaceVec3 from{};
+    SpaceVec3 to{};
+};
+
+struct SpacePlannerAdded {
+    uint32_t noun = 0;
+    SpaceVec3 pos{};
+    uint32_t model_key[3] = {0, 0, 0};
+};
+
+struct SpacePlannerSyncMsg {
+    uint32_t place = 0;
+    SpaceVec3 city_pos{};
+    std::vector<SpacePlannerRemoved> removed;
+    std::vector<SpacePlannerMoved> moved;
+    std::vector<SpacePlannerAdded> added;
+    std::vector<SpaceVec3> removed_turrets;
+    int8_t turret_delta = 0;
+
+    bool empty() const
+    {
+        return removed.empty() && moved.empty() && added.empty() && removed_turrets.empty() && turret_delta == 0;
+    }
+};
+
+inline bool space_finite(const SpaceVec3& v)
+{
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+inline float space_dist2(const SpaceVec3& a, const SpaceVec3& b)
+{
+    float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+    return dx * dx + dy * dy + dz * dz;
+}
+
+inline SpacePlannerSyncMsg diff_space_planner(uint32_t place, const SpaceVec3& city_pos,
+                                              const std::vector<SpaceSnapBuilding>& before_b,
+                                              const std::vector<SpaceSnapBuilding>& after_b,
+                                              const std::vector<SpaceSnapTurret>& before_t,
+                                              const std::vector<SpaceSnapTurret>& after_t)
+{
+    SpacePlannerSyncMsg msg;
+    msg.place = place;
+    msg.city_pos = city_pos;
+
+    for (const auto& ob : before_b) {
+        const SpaceSnapBuilding* match = nullptr;
+        for (const auto& nb : after_b) {
+            if (nb.token == ob.token && nb.noun == ob.noun) {
+                match = &nb;
+                break;
+            }
+        }
+        if (!match) {
+            if (msg.removed.size() < kSpacePlannerMaxItems)
+                msg.removed.push_back({ob.noun, ob.pos});
+        } else if (space_dist2(ob.pos, match->pos) > 4.0f) {
+            if (msg.moved.size() < kSpacePlannerMaxItems)
+                msg.moved.push_back({ob.noun, ob.pos, match->pos});
+        }
+    }
+
+    for (const auto& nb : after_b) {
+        bool existed = false;
+        for (const auto& ob : before_b) {
+            if (ob.token == nb.token && ob.noun == nb.noun) {
+                existed = true;
+                break;
+            }
+        }
+        if (!existed && msg.added.size() < kSpacePlannerMaxItems) {
+            SpacePlannerAdded a;
+            a.noun = nb.noun;
+            a.pos = nb.pos;
+            a.model_key[0] = nb.model_key[0];
+            a.model_key[1] = nb.model_key[1];
+            a.model_key[2] = nb.model_key[2];
+            msg.added.push_back(a);
+        }
+    }
+
+    for (const auto& ot : before_t) {
+        bool still_in = false;
+        for (const auto& nt : after_t) {
+            if (nt.token == ot.token) {
+                still_in = true;
+                break;
+            }
+        }
+        if (!still_in && msg.removed_turrets.size() < kSpacePlannerMaxItems)
+            msg.removed_turrets.push_back(ot.pos);
+    }
+
+    int td = (int)after_t.size() - (int)before_t.size();
+    msg.turret_delta = (int8_t)std::max(-32, std::min(32, td));
+    return msg;
+}
+
+inline void write_space_planner_sync(net::Writer& w, const SpacePlannerSyncMsg& msg)
+{
+    w.u8(kCmdSpacePlannerSync);
+    w.u32(msg.place);
+    w.f32(msg.city_pos.x);
+    w.f32(msg.city_pos.y);
+    w.f32(msg.city_pos.z);
+
+    uint8_t nr = (uint8_t)std::min(msg.removed.size(), kSpacePlannerMaxItems);
+    w.u8(nr);
+    for (uint8_t i = 0; i < nr; i++) {
+        w.u32(msg.removed[i].noun);
+        w.f32(msg.removed[i].pos.x);
+        w.f32(msg.removed[i].pos.y);
+        w.f32(msg.removed[i].pos.z);
+    }
+
+    uint8_t nm = (uint8_t)std::min(msg.moved.size(), kSpacePlannerMaxItems);
+    w.u8(nm);
+    for (uint8_t i = 0; i < nm; i++) {
+        w.u32(msg.moved[i].noun);
+        w.f32(msg.moved[i].from.x);
+        w.f32(msg.moved[i].from.y);
+        w.f32(msg.moved[i].from.z);
+        w.f32(msg.moved[i].to.x);
+        w.f32(msg.moved[i].to.y);
+        w.f32(msg.moved[i].to.z);
+    }
+
+    uint8_t na = (uint8_t)std::min(msg.added.size(), kSpacePlannerMaxItems);
+    w.u8(na);
+    for (uint8_t i = 0; i < na; i++) {
+        w.u32(msg.added[i].noun);
+        w.f32(msg.added[i].pos.x);
+        w.f32(msg.added[i].pos.y);
+        w.f32(msg.added[i].pos.z);
+        w.u32(msg.added[i].model_key[0]);
+        w.u32(msg.added[i].model_key[1]);
+        w.u32(msg.added[i].model_key[2]);
+    }
+
+    uint8_t nrt = (uint8_t)std::min(msg.removed_turrets.size(), kSpacePlannerMaxItems);
+    w.u8(nrt);
+    for (uint8_t i = 0; i < nrt; i++) {
+        w.f32(msg.removed_turrets[i].x);
+        w.f32(msg.removed_turrets[i].y);
+        w.f32(msg.removed_turrets[i].z);
+    }
+
+    w.u8((uint8_t)msg.turret_delta);
+}
+
+// Reader expects caller to have already consumed the kCmdSpacePlannerSync command byte.
+inline bool read_space_planner_sync(net::Reader& r, SpacePlannerSyncMsg& out)
+{
+    out = SpacePlannerSyncMsg{};
+    out.place = r.u32();
+    out.city_pos.x = r.f32();
+    out.city_pos.y = r.f32();
+    out.city_pos.z = r.f32();
+    if (!r.ok() || (out.place & 0x40000000u) == 0 || !space_finite(out.city_pos))
+        return false;
+
+    uint8_t nr = r.u8();
+    if (!r.ok() || nr > kSpacePlannerMaxItems)
+        return false;
+    out.removed.resize(nr);
+    for (uint8_t i = 0; i < nr; i++) {
+        out.removed[i].noun = r.u32();
+        out.removed[i].pos.x = r.f32();
+        out.removed[i].pos.y = r.f32();
+        out.removed[i].pos.z = r.f32();
+        if (!r.ok() || !space_finite(out.removed[i].pos))
+            return false;
+    }
+
+    uint8_t nm = r.u8();
+    if (!r.ok() || nm > kSpacePlannerMaxItems)
+        return false;
+    out.moved.resize(nm);
+    for (uint8_t i = 0; i < nm; i++) {
+        out.moved[i].noun = r.u32();
+        out.moved[i].from.x = r.f32();
+        out.moved[i].from.y = r.f32();
+        out.moved[i].from.z = r.f32();
+        out.moved[i].to.x = r.f32();
+        out.moved[i].to.y = r.f32();
+        out.moved[i].to.z = r.f32();
+        if (!r.ok() || !space_finite(out.moved[i].from) || !space_finite(out.moved[i].to))
+            return false;
+    }
+
+    uint8_t na = r.u8();
+    if (!r.ok() || na > kSpacePlannerMaxItems)
+        return false;
+    out.added.resize(na);
+    for (uint8_t i = 0; i < na; i++) {
+        out.added[i].noun = r.u32();
+        out.added[i].pos.x = r.f32();
+        out.added[i].pos.y = r.f32();
+        out.added[i].pos.z = r.f32();
+        out.added[i].model_key[0] = r.u32();
+        out.added[i].model_key[1] = r.u32();
+        out.added[i].model_key[2] = r.u32();
+        if (!r.ok() || !space_finite(out.added[i].pos))
+            return false;
+    }
+
+    uint8_t nrt = r.u8();
+    if (!r.ok() || nrt > kSpacePlannerMaxItems)
+        return false;
+    out.removed_turrets.resize(nrt);
+    for (uint8_t i = 0; i < nrt; i++) {
+        out.removed_turrets[i].x = r.f32();
+        out.removed_turrets[i].y = r.f32();
+        out.removed_turrets[i].z = r.f32();
+        if (!r.ok() || !space_finite(out.removed_turrets[i]))
+            return false;
+    }
+
+    int8_t td = (int8_t)r.u8();
+    if (!r.ok() || td < -32 || td > 32)
+        return false;
+    out.turret_delta = td;
+    return true;
+}
+
+enum class SpaceHoldAction : uint8_t { Wait = 0, Apply = 1, Drop = 2 };
+
+inline SpaceHoldAction space_planner_hold_step(uint32_t item_world, uint32_t cur_world, uint32_t item_place,
+                                               uint32_t cur_place, double since_land, bool planner_open, double now,
+                                               double next_try)
+{
+    if (item_world != cur_world)
+        return SpaceHoldAction::Drop;
+    if ((cur_place & 0x40000000u) == 0 || cur_place != item_place)
+        return SpaceHoldAction::Wait;
+    if (since_land < kSpacePlannerLandGuard)
+        return SpaceHoldAction::Wait;
+    if (planner_open)
+        return SpaceHoldAction::Wait;
+    if (next_try > 0.0 && now < next_try)
+        return SpaceHoldAction::Wait;
+    return SpaceHoldAction::Apply;
 }
 
 enum class FfStep : uint8_t { Wait = 0, Move = 1, Fire = 2 };

@@ -37,12 +37,16 @@
 using skg::cdecl_call;
 using skg::thiscall;
 
+namespace spacecoop {
+void replay_star_species_to(uint8_t peer);
+}
+
 namespace diplo {
 
 static const SkHost* H;
 static SkMod* M;
 
-enum Kind : uint8_t { K_EVENT = 30, K_STATE = 31, K_SNAP = 32, K_ASK = 33, K_CONTACT = 34 };
+enum Kind : uint8_t { K_EVENT = 30, K_STATE = 31, K_SNAP = 32, K_ASK = 33, K_CONTACT = 34, K_TRIBUTE = 35 };
 // Rec::flags besides war / alliance: the two levels of a first contact (cPlayer flags, see contact_flags)
 constexpr uint32_t kMet = 0x10;       // cPlayer 0x20: met (cEmpire_MakeContact, arriving at its star)
 constexpr uint32_t kContacted = 0x20; // cPlayer 0x02: contacted (cEmpire_SetContactedByPlayer, the first-contact talk)
@@ -52,7 +56,9 @@ template <typename T>
 static T& F(void* p, uintptr_t off) { return *(T*)((uint8_t*)p + off); }
 
 static uintptr_t a_RelGet, a_Apply, a_ApplyEv, a_War, a_Ally, a_Peace, a_Break, a_Reset, a_Calc, a_EvIndex,
-    a_StarMgr, a_GetEmpire, a_StarRec, a_Contact, a_Spoken, a_NounMgr, a_PlayerEmpire, a_PlayerPol;
+    a_StarMgr, a_GetEmpire, a_StarRec, a_Contact, a_Spoken, a_NounMgr, a_PlayerEmpire, a_PlayerPol,
+    a_StartTribute, a_ClearTribute, a_ExpireTribute, a_GetHomeStar, a_RequireHomePlanet, a_GetPlanetID,
+    a_CommGet, a_CommRemove, a_CommCreate8;
 
 using ApplyEv_t = float(SK_THISCALL*)(void*, void*, uint32_t, uint32_t, uint32_t, float);
 using State_t = void(SK_THISCALL*)(void*, void*, void*);
@@ -62,11 +68,28 @@ using Contact_t = void(SK_THISCALL*)(void*, int);
 static Contact_t o_Contact;
 using Spoken_t = void(SK_THISCALL*)(void*);
 static Spoken_t o_Spoken;
+using TributeFn_t = void(SK_THISCALL*)(void*);
+static TributeFn_t o_StartTribute, o_ClearTribute, o_ExpireTribute;
 
 static int g_depth;     // inside a hooked relationship call (its inner events are part of it)
 CALL_GUARD_DEPTH("space_diplomacy.depth", g_depth); // BUG-1047
 static bool g_applying; // replaying a partner's change: nothing is sent
 CALL_GUARD("space_diplomacy.applying", g_applying); // BUG-1047
+static bool g_applying_tribute;
+CALL_GUARD("space_diplomacy.applying_tribute", g_applying_tribute);
+
+static bool g_tribute_fix = true;
+COOP_FIX("diplomacy.tribute_sync", "BUG-1627", g_tribute_fix,
+         "space: sync tribute demands and payments between host and guests so paid ransoms never expire with -25");
+constexpr uint32_t kTributeFileID = 0x95BBBBFCu;
+constexpr uint32_t kTributeDialogID = 0x7FC02FBCu;
+constexpr uint32_t kTributeRefusedEv = 0x0594AFFFU;
+constexpr uintptr_t kTributePayRet = 0x0102EFCDu;
+constexpr double kTributePaidGuardSec = 30.0;
+constexpr double kTributeRaceUndoSec = 10.0;
+static std::unordered_map<uint32_t, double> g_tribute_paid_until;
+static std::unordered_map<uint32_t, double> g_tribute_refused_at;
+static uint32_t g_tribute_tx, g_tribute_rx, g_tribute_suppressed, g_tribute_undone;
 
 struct Out {
     uint8_t kind;
@@ -351,6 +374,166 @@ static bool sharing()
     return spaceext::connected() && !spaceext::rivals() && !spacerivals::active() && spaceext::feature_allowed("diplomacy");
 }
 
+static bool tribute_active()
+{
+    return g_tribute_fix && sharing() && spaceext::in_space();
+}
+
+static void remove_tribute_comm(void* emp)
+{
+    if (!emp || !a_CommGet || !a_CommRemove || !a_RequireHomePlanet)
+        return;
+    void* comm = cdecl_call<void*>(a_CommGet);
+    void* homePlanet = thiscall<void*>(a_RequireHomePlanet, emp);
+    if (!comm || !homePlanet)
+        return;
+    uint32_t pid = a_GetPlanetID ? thiscall<uint32_t>(a_GetPlanetID, homePlanet) : F<uint32_t>(homePlanet, 0x184);
+    thiscall<void>(a_CommRemove, comm, pol_of(emp), pid, kTributeFileID, kTributeDialogID);
+}
+
+static void* resolve_empire_with_name(uint32_t npc, const std::string& name)
+{
+    if (void* e = empire_of(npc))
+        return e;
+    if (name.empty() || name == "?" || name == "unknown" || !a_StarMgr)
+        return nullptr;
+    void* sm = cdecl_call<void*>(a_StarMgr);
+    if (!sm)
+        return nullptr;
+    uint32_t me = my_pol();
+    void* found = nullptr;
+    walk((uint8_t*)sm + 0x150, [&](void* node) {
+        if (found)
+            return;
+        uint32_t pol = F<uint32_t>(node, 0x10);
+        void* e = F<void*>(node, 0x14);
+        if (e && pol != me && !local_mirror(pol) && empire_name(e) == name)
+            found = e;
+    });
+    return found;
+}
+
+static void undo_racing_tribute_refusal(uint32_t npc)
+{
+    auto it = g_tribute_refused_at.find(npc);
+    if (it == g_tribute_refused_at.end())
+        return;
+    double age = now_s() - it->second;
+    g_tribute_refused_at.erase(it);
+    if (age < 0.0 || age > kTributeRaceUndoSec || !a_Reset || !a_EvIndex)
+        return;
+    void* mgr = rel_mgr();
+    uint32_t mp = my_pol();
+    void* r = mgr ? record(npc, mp) : nullptr;
+    if (!r)
+        return;
+    uint32_t flags = F<uint32_t>(r, 4);
+    std::vector<std::pair<uint32_t, float>> kept;
+    bool removed = false;
+    walk((uint8_t*)r + 8, [&](void* en) {
+        uint32_t id = F<uint32_t>(en, 0x10);
+        float val = F<float>(en, 0x14);
+        if (id == kTributeRefusedEv)
+            removed = true;
+        else
+            kept.push_back({id, val});
+    });
+    if (!removed)
+        return;
+    thiscall<void>(a_Reset, mgr, npc, mp);
+    r = record(npc, mp);
+    if (r) {
+        for (const auto& p : kept) {
+            uint32_t id = p.first;
+            float* v = thiscall<float*>(a_EvIndex, (uint8_t*)r + 8, &id);
+            if (v)
+                *v = p.second;
+        }
+        F<uint32_t>(r, 4) = flags;
+        if (a_Calc)
+            thiscall<float>(a_Calc, mgr, npc, mp, 0);
+    }
+    g_last_snap = -1e9;
+    g_tribute_undone++;
+    char buf[128];
+    snprintf(buf, sizeof buf, "tribute: undid racing refused-tribute event %08X for %08X (%.1f s old)",
+             kTributeRefusedEv, npc, age);
+    log_line(buf);
+}
+
+static void SK_THISCALL h_StartTributeTimer(void* emp)
+{
+    if (g_applying_tribute || !tribute_active()) {
+        o_StartTribute(emp);
+        return;
+    }
+    uint32_t npc = pol_of(emp);
+    if (!is_empire(npc) || npc == my_pol() || local_mirror(npc)) {
+        o_StartTribute(emp);
+        return;
+    }
+    if (!spaceext::is_host()) {
+        // Guest: suppress unprompted local AI tribute demands; only Host starts tribute demands.
+        remove_tribute_comm(emp);
+        g_tribute_suppressed++;
+        return;
+    }
+    o_StartTribute(emp);
+    g_out.push_back({K_TRIBUTE, npc, 0, wire::space_diplomacy::Tribute::kStart, 0, {}});
+}
+
+static void SK_THISCALL h_ClearTributeDemand(void* emp)
+{
+    uintptr_t ret_addr = (uintptr_t)__builtin_return_address(0);
+    o_ClearTribute(emp);
+    if (g_applying_tribute || !tribute_active())
+        return;
+    uint32_t npc = pol_of(emp);
+    if (!is_empire(npc) || npc == my_pol() || local_mirror(npc))
+        return;
+    uint8_t act = (ret_addr == kTributePayRet) ? wire::space_diplomacy::Tribute::kPaid
+                                               : wire::space_diplomacy::Tribute::kCleared;
+    if (spaceext::is_host() && act == wire::space_diplomacy::Tribute::kPaid)
+        g_tribute_paid_until[npc] = now_s() + kTributePaidGuardSec;
+    g_out.push_back({K_TRIBUTE, npc, 0, act, 0, {}});
+}
+
+static void SK_THISCALL h_OnTributeExpired(void* emp)
+{
+    if (g_applying_tribute || !tribute_active()) {
+        o_ExpireTribute(emp);
+        return;
+    }
+    uint32_t npc = pol_of(emp);
+    if (!is_empire(npc) || npc == my_pol() || local_mirror(npc)) {
+        o_ExpireTribute(emp);
+        return;
+    }
+    if (!spaceext::is_host()) {
+        // Guest: Host is authoritative for tribute expiration.
+        callguard::Hold ht(g_applying_tribute);
+        if (o_ClearTribute)
+            o_ClearTribute(emp);
+        remove_tribute_comm(emp);
+        g_tribute_suppressed++;
+        return;
+    }
+    auto it = g_tribute_paid_until.find(npc);
+    if (it != g_tribute_paid_until.end() && now_s() < it->second) {
+        callguard::Hold ht(g_applying_tribute);
+        if (o_ClearTribute)
+            o_ClearTribute(emp);
+        remove_tribute_comm(emp);
+        g_tribute_suppressed++;
+        char buf[120];
+        snprintf(buf, sizeof buf, "tribute: suppressed expiration for %08X (paid guard active)", npc);
+        log_line(buf);
+        return;
+    }
+    g_tribute_refused_at[npc] = now_s();
+    o_ExpireTribute(emp);
+}
+
 // ---------------- hooks ----------------
 static float SK_THISCALL h_ApplyEv(void* mgr, void* map, uint32_t a, uint32_t b, uint32_t ev, float scale)
 {
@@ -521,6 +704,53 @@ static void apply_contact(uint8_t from, const Out& m)
     }
 }
 
+static void apply_tribute(uint8_t from, const Out& m)
+{
+    if (!g_tribute_fix)
+        return;
+    void* e = resolve_empire_with_name(m.npc, m.name);
+    if (!e) {
+        g_unknown++;
+        log_line("tribute action for an unknown empire");
+        return;
+    }
+    uint32_t emp_pol = pol_of(e);
+    if (local_mirror(emp_pol))
+        return;
+    using Tr = wire::space_diplomacy::Tribute;
+    g_tribute_rx++;
+    if (m.ev == Tr::kStart) {
+        if (!spaceext::is_host() && a_CommGet && a_CommCreate8 && a_GetHomeStar && a_RequireHomePlanet &&
+            o_StartTribute) {
+            callguard::Hold ht(g_applying_tribute);
+            void* comm = cdecl_call<void*>(a_CommGet);
+            void* homeStar = thiscall<void*>(a_GetHomeStar, e);
+            void* homePlanet = thiscall<void*>(a_RequireHomePlanet, e);
+            if (comm && homeStar && homePlanet) {
+                uint32_t pid = a_GetPlanetID ? thiscall<uint32_t>(a_GetPlanetID, homePlanet) : F<uint32_t>(homePlanet, 0x184);
+                thiscall<void*>(a_CommCreate8, comm, emp_pol, homeStar, pid, kTributeFileID, kTributeDialogID, 2, 0u, 0u);
+                o_StartTribute(e);
+            }
+        }
+    } else if (m.ev == Tr::kPaid || m.ev == Tr::kCleared) {
+        {
+            callguard::Hold ht(g_applying_tribute);
+            if (o_ClearTribute)
+                o_ClearTribute(e);
+            remove_tribute_comm(e);
+        }
+        if (spaceext::is_host() && m.ev == Tr::kPaid) {
+            g_tribute_paid_until[emp_pol] = now_s() + kTributePaidGuardSec;
+            undo_racing_tribute_refusal(emp_pol);
+        }
+    }
+    char buf[160];
+    snprintf(buf, sizeof buf, "got tribute %s from %s for %08X '%s'",
+             m.ev == Tr::kStart ? "START" : m.ev == Tr::kPaid ? "PAID" : "CLEARED",
+             spaceext::name_of(from).c_str(), emp_pol, empire_name(e).c_str());
+    log_line(buf);
+}
+
 // make the own record of (npc, player) equal to the host's: war / alliance through the game's
 // functions, the events by value. Returns true when something had to change.
 static bool reconcile(const Rec& h, bool asked)
@@ -650,10 +880,13 @@ static void inbox_task(void*)
             apply_state(from, m);
         else if (m.kind == K_CONTACT)
             apply_contact(from, m);
+        else if (m.kind == K_TRIBUTE)
+            apply_tribute(from, m);
         else if (m.kind == K_ASK) {
             log_line(spaceext::name_of(from) + " asks for the table");
             g_applying = false;
             send_snapshot(from);
+            spacecoop::replay_star_species_to(from);
             g_applying = true;
         }
     }
@@ -785,6 +1018,13 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         if (spaceext::is_host()) { // after the messages that came before it (same queue)
             queue_in(origin, Out{K_ASK, 0, origin, 0, 0, {}});
         }
+    } else if (kind == K_TRIBUTE) {
+        wire::space_diplomacy::Tribute tr;
+        if (!tr.read(r))
+            return;
+        if (spaceext::is_host() && tr.action == wire::space_diplomacy::Tribute::kPaid && g_tribute_fix)
+            g_tribute_paid_until[tr.npc] = now_s() + kTributePaidGuardSec;
+        queue_in(origin, Out{K_TRIBUTE, tr.npc, 0, tr.action, 0, std::move(tr.name)});
     }
 }
 
@@ -821,6 +1061,9 @@ static void tick(double now)
         } else if (m.kind == K_EVENT) {
             wire::space_diplomacy::Event{m.npc, m.first, m.ev, m.scale, name_of_pol(m.npc)}.write(w);
             g_sent_ev++;
+        } else if (m.kind == K_TRIBUTE) {
+            wire::space_diplomacy::Tribute{m.npc, (uint8_t)m.ev, name_of_pol(m.npc)}.write(w);
+            g_tribute_tx++;
         } else {
             wire::space_diplomacy::State{m.npc, m.first, (uint8_t)m.ev, name_of_pol(m.npc)}.write(w);
             g_sent_state++;
@@ -829,8 +1072,8 @@ static void tick(double now)
         g_recent[m.npc] = now_s(); // a host table sent before this arrives there must not undo it
         char buf[120];
         snprintf(buf, sizeof buf, "sent %s %08X for %08X '%s'",
-                 m.kind == K_EVENT ? "event" : m.kind == K_STATE ? "state" : "contact", m.ev, m.npc,
-                 name_of_pol(m.npc).c_str());
+                 m.kind == K_EVENT ? "event" : m.kind == K_STATE ? "state" : m.kind == K_TRIBUTE ? "tribute" : "contact",
+                 m.ev, m.npc, name_of_pol(m.npc).c_str());
         log_line(buf);
     }
     g_out.clear();
@@ -847,6 +1090,8 @@ static void on_session_end()
     g_snap_in.clear();
     g_snap_ready = false;
     g_recent.clear();
+    g_tribute_paid_until.clear();
+    g_tribute_refused_at.clear();
     g_was_space = false;
 }
 
@@ -894,13 +1139,14 @@ static std::vector<spaceext::Row> rows()
 
 static std::string status()
 {
-    char b[360];
+    char b[460];
     snprintf(b, sizeof b,
              "diplomacy: %s sent ev=%u state=%u contact=%u got ev=%u state=%u contact=%u snaps sent=%u got=%u fixed=%u"
-             " unknown=%u rivals_skipped=%u kept_away=%u dropped_away=%u",
+             " unknown=%u rivals_skipped=%u kept_away=%u dropped_away=%u tribute tx=%u rx=%u supp=%u undone=%u",
              a_ApplyEv && o_ApplyEv ? "on" : "no hooks", g_sent_ev, g_sent_state, g_sent_contact, g_got_ev, g_got_state,
              g_got_contact, g_snaps_sent,
-             g_snaps_got, g_fixed, g_unknown, g_skipped_rivals, (unsigned)(g_kept_away ? g_in.size() : 0), g_dropped_away);
+             g_snaps_got, g_fixed, g_unknown, g_skipped_rivals, (unsigned)(g_kept_away ? g_in.size() : 0), g_dropped_away,
+             g_tribute_tx, g_tribute_rx, g_tribute_suppressed, g_tribute_undone);
     return b;
 }
 
@@ -1066,6 +1312,15 @@ static bool init(const SkHost* h, SkMod* m)
     a_Contact = S("SporeCoop::cEmpire_MakeContact");
     a_Spoken = S("SporeCoop::cEmpire_SetContactedByPlayer");
     a_NounMgr = S("Simulator::cGameNounManager::Get");
+    a_StartTribute = S("SporeCoop::cEmpire_StartTributeTimer");
+    a_ClearTribute = S("SporeCoop::cEmpire_ClearTributeDemand");
+    a_ExpireTribute = S("SporeCoop::cEmpire_OnTributeExpired");
+    a_GetHomeStar = S("SporeCoop::cEmpire_GetHomeStarRecord");
+    a_RequireHomePlanet = S("cEmpire_RequireHomePlanet");
+    a_GetPlanetID = S("cPlanetRecord_GetPlanetID");
+    a_CommGet = S("Simulator::cCommManager::Get");
+    a_CommRemove = S("SporeCoop::cCommManager_RemoveCommEvent");
+    a_CommCreate8 = S("SporeCoop::cCommManager_CreateSpaceCommEvent8");
     if (!(a_RelGet && a_Apply && a_ApplyEv && a_War && a_Ally && a_Peace && a_Break && a_StarMgr && a_GetEmpire &&
           a_PlayerEmpire && a_PlayerPol))
         return false;
@@ -1078,6 +1333,12 @@ static bool init(const SkHost* h, SkMod* m)
         ok = H->hook_create(M, (void*)a_Contact, (void*)h_Contact, (void**)&o_Contact) == 0 && ok;
     if (a_Spoken && a_NounMgr)
         ok = H->hook_create(M, (void*)a_Spoken, (void*)h_Spoken, (void**)&o_Spoken) == 0 && ok;
+    if (a_StartTribute)
+        ok = H->hook_create(M, (void*)a_StartTribute, (void*)h_StartTributeTimer, (void**)&o_StartTribute) == 0 && ok;
+    if (a_ClearTribute)
+        ok = H->hook_create(M, (void*)a_ClearTribute, (void*)h_ClearTributeDemand, (void**)&o_ClearTribute) == 0 && ok;
+    if (a_ExpireTribute)
+        ok = H->hook_create(M, (void*)a_ExpireTribute, (void*)h_OnTributeExpired, (void**)&o_ExpireTribute) == 0 && ok;
     return ok && o_ApplyEv && o_War && o_Ally && o_Peace && o_Break;
 }
 

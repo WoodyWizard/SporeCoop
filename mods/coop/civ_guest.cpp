@@ -4,6 +4,7 @@
 #include "civ_internal.h"
 #include "civ_rivals.h"
 #include "civ_rivals_logic.h"
+#include "designs.h"
 
 namespace civ {
 
@@ -634,7 +635,6 @@ unsigned redesign_vehicles()
 static bool g_host_buildings_fix = true;
 COOP_FIX("civ.host_buildings", "BUG-0670", g_host_buildings_fix,
          "civ: a guest's buildings of the host's civilization show the host's own building designs, not the guest's creation of the same id");
-constexpr uintptr_t kBModelKey = 0x34 + 0x90; // (the vehicles' kVModelKey: the same spatial model object)
 std::unordered_map<void*, BldRekey> g_bld_rekeyed; // guest: building -> its own key (live buildings only read)
 static double g_bld_sweep_at = -100;
 static std::vector<void*> city_buildings_all()
@@ -648,7 +648,7 @@ static std::vector<void*> city_buildings_all()
                 out.push_back(b);
     return out;
 }
-static void set_building_key(void* b, const uint32_t* k)
+void set_building_key(void* b, const uint32_t* k)
 {
     vcall<void>((uint8_t*)b + 0x34, 0x94 / 4, k);
 }
@@ -698,15 +698,20 @@ void host_buildings_tick(double now)
 // cCityData never persists temporary remapped keys (re-entrancy safe with savestrip::save_start/end).
 void host_buildings_strip_city(void* city, std::vector<std::pair<void*, uint32_t>>& saved)
 {
-    if (g_bld_rekeyed.empty() || !city)
+    if (!city)
         return;
     for (void* b : vec_of((uint8_t*)city + kCityBuildings)) {
         if (!b)
             continue;
-        auto it = g_bld_rekeyed.find(b);
-        if (it == g_bld_rekeyed.end())
-            continue;
         uint32_t* mk = &F<uint32_t>(b, kBModelKey);
+        auto it = g_bld_rekeyed.find(b);
+        if (it == g_bld_rekeyed.end()) {
+            uint32_t raw[3] = {0, 0, 0};
+            if (mk[1] == kBuildingModelType && designs::unremap_host_design(mk[0], raw))
+                it = g_bld_rekeyed.emplace(b, BldRekey{{raw[0], raw[1], raw[2]}, mk[0]}).first;
+            else
+                continue;
+        }
         if (mk[0] == it->second.ours) {
             saved.push_back({b, mk[0]});
             mk[0] = it->second.orig[0];
@@ -724,13 +729,18 @@ void host_buildings_unstrip_city(const std::vector<std::pair<void*, uint32_t>>& 
 // the buildings of ours get their own keys back (raw: the save writes the key, no model is rebuilt) / ours again
 static void host_buildings_keys(bool own)
 {
-    if (g_bld_rekeyed.empty() || !nm())
+    if (!nm())
         return;
     for (void* b : city_buildings_all()) {
+        uint32_t* mk = &F<uint32_t>(b, kBModelKey);
         auto it = g_bld_rekeyed.find(b);
+        if (own && it == g_bld_rekeyed.end()) {
+            uint32_t raw[3] = {0, 0, 0};
+            if (mk[1] == kBuildingModelType && designs::unremap_host_design(mk[0], raw))
+                it = g_bld_rekeyed.emplace(b, BldRekey{{raw[0], raw[1], raw[2]}, mk[0]}).first;
+        }
         if (it == g_bld_rekeyed.end())
             continue;
-        uint32_t* mk = &F<uint32_t>(b, kBModelKey);
         if (own && mk[0] == it->second.ours) {
             mk[0] = it->second.orig[0];
             g_n.bld_restored++;
@@ -740,12 +750,20 @@ static void host_buildings_keys(bool own)
 }
 void host_buildings_session_end()
 {
-    if (g_bld_rekeyed.empty() || !nm())
+    if (!nm()) {
+        g_bld_rekeyed.clear();
         return;
+    }
     for (void* b : city_buildings_all()) { // the guest's game plays on alone: its own designs
+        uint32_t* mk = &F<uint32_t>(b, kBModelKey);
         auto it = g_bld_rekeyed.find(b);
-        if (it != g_bld_rekeyed.end() && F<uint32_t>(b, kBModelKey) == it->second.ours)
+        if (it != g_bld_rekeyed.end() && mk[0] == it->second.ours) {
             set_building_key(b, it->second.orig);
+        } else {
+            uint32_t raw[3] = {0, 0, 0};
+            if (mk[1] == kBuildingModelType && designs::unremap_host_design(mk[0], raw))
+                set_building_key(b, raw);
+        }
     }
     g_bld_rekeyed.clear();
 }

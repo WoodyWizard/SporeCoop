@@ -7,6 +7,7 @@
 #include <set>
 
 #include "rejoin_kept.h"
+#include "space_allies.h"
 #include "space_kept.h"
 #include "space_logic.h"
 #include "squadron_logic.h"
@@ -962,6 +963,36 @@ static void test_spice_and_name_seed()
     CHECK(a[2].i == 0x1CA01565u && a[3].i == 0x1CA01566u);
 }
 
+static void test_partner_city_broadcast_and_restore_rules()
+{
+    printf("partner_city_broadcast_and_restore_rules (BUG-1626/BUG-1627)\n");
+    // High bit 0x80 distinguishes Host->Guests partner colony layout broadcasts on K_KEPT_COLONY
+    // from legacy peer kept-colony restores (m.to = my_id < 0x80).
+    for (uint8_t owner = 0; owner < 8; owner++) {
+        uint8_t encoded = spaceallies::encode_partner_city_to(owner);
+        CHECK((encoded & 0x80u) != 0);
+        uint8_t decoded = 0xFF;
+        CHECK(spaceallies::is_partner_city_broadcast(encoded, decoded));
+        CHECK(decoded == owner);
+        // Legacy peer restore target (0..7) must never be misclassified as a partner broadcast.
+        uint8_t dummy = 0xAA;
+        CHECK(!spaceallies::is_partner_city_broadcast(owner, dummy));
+        CHECK(dummy == 0xAA);
+    }
+
+    // BUG-1626: restore_planet must restore civ[0] political ID whenever kept_host_home was recorded,
+    // even if Rivals -> Allies switched mid-session (relinquished_now == false).
+    CHECK(spaceallies::should_restore_host_home_civ(true, 0, false, 1));
+    CHECK(spaceallies::should_restore_host_home_civ(false, 0, true, 1));
+    CHECK(!spaceallies::should_restore_host_home_civ(true, 0, true, 0));
+    CHECK(!spaceallies::should_restore_host_home_civ(false, 1, true, 1));
+    CHECK(!spaceallies::should_restore_host_home_civ(false, 0, false, 1));
+
+    // BUG-1626: only re-stamp loaded cPlanet political ID for own planets (never call SetPoliticalID(0xFFFFFFFFu)).
+    CHECK(spaceallies::restore_planet_pol_needed(true));
+    CHECK(!spaceallies::restore_planet_pol_needed(false));
+}
+
 int main()
 {
     test_jump_target();
@@ -984,6 +1015,7 @@ int main()
     test_contracts_rivals_world_and_puppet_pol();
     test_star_gen_sync();
     test_spice_and_name_seed();
+    test_partner_city_broadcast_and_restore_rules();
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

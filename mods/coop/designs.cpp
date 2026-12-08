@@ -3,6 +3,7 @@
 
 #include <windows.h>
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -92,7 +93,7 @@ COOP_FIX("rivals.designs_isolate", "BUG-1562", g_rivals_isolate_fix,
 
 // ---- counters (tests)
 static unsigned g_out_applied, g_out_failed, g_out_waits, g_out_restored, g_out_saves;
-static unsigned g_civ_set, g_civ_own_back, g_civ_own_line, g_veh_pending;
+static unsigned g_civ_set, g_civ_own_back, g_civ_own_line, g_veh_pending, g_space_culture_set;
 static unsigned g_refused, g_rivals_skipped;
 static double g_told_at = -100;
 
@@ -322,8 +323,12 @@ static void out_write_host()
     uint32_t* m = &F<uint32_t>(g_out.prof, kProfModel);
     m[0] = g_out.host_model.instance, m[1] = g_out.host_model.type, m[2] = g_out.host_model.group;
 }
+static void emp_culture_save_start();
+static void emp_culture_save_end();
+static void emp_culture_session_end();
 static void save_start()
 {
+    emp_culture_save_start();
     if (!g_outfit_fix || !out_ours_now())
         return;
     memcpy(g_save_keep, g_out.prof + kProfModel, 12);
@@ -333,6 +338,7 @@ static void save_start()
 }
 static void save_end()
 {
+    emp_culture_save_end();
     if (!g_save_swapped)
         return;
     g_save_swapped = false;
@@ -347,6 +353,7 @@ void on_session_end()
     // keeps the look it has; the remapped package of ours stays registered for this process, creations.cpp)
     if (g_save_swapped)
         save_end();
+    emp_culture_session_end();
     if (out_ours_now()) {
         out_write_host();
         g_out_restored++;
@@ -366,8 +373,9 @@ WORLD_STATE("designs.outfit", &g_outfit_fix, out_reset, out_held);
 // =====================================================================================================
 // Civ: the culture set
 // =====================================================================================================
-constexpr uintptr_t kCulture = 0x6C; // cCivilization: cCultureSet (an EASTL map<int design id, ResourceKey>)
-constexpr size_t kMaxDesigns = 48;    // (wsync kMaxN)
+constexpr uintptr_t kCulture = 0x6C;       // cCivilization: cCultureSet (an EASTL map<int design id, ResourceKey>)
+constexpr uintptr_t kEmpireCulture = 0x108; // cEmpire: mCultureSet (same EASTL map layout, always live in Space)
+constexpr size_t kMaxDesigns = 48;          // (wsync kMaxN)
 
 static void* player_civ()
 {
@@ -375,6 +383,12 @@ static void* player_civ()
     void* nm = game::noun_manager();
     void* c = nm && g ? thiscall<void*>(g, nm) : nullptr;
     return R(c, 0xB8) ? c : nullptr;
+}
+static void* player_empire()
+{
+    uintptr_t g = sym("Simulator::GetPlayerEmpire");
+    void* e = g ? skg::cdecl_call<void*>(g) : nullptr;
+    return R(e, kEmpireCulture + 0x18) ? e : nullptr;
 }
 // the map's nodes: +0 right, +4 left, +8 parent, +0xC colour, +0x10 the design id, +0x14 the key (0xBF3DF0)
 static void walk(uint8_t* n, uint8_t* anchor, int depth, std::vector<Val>& out)
@@ -391,18 +405,23 @@ static void walk(uint8_t* n, uint8_t* anchor, int depth, std::vector<Val>& out)
     }
     walk(F<uint8_t*>(n, 0), anchor, depth + 1, out);
 }
-static std::vector<Val> culture(void* civ)
+static std::vector<Val> culture_at(void* obj, uintptr_t off)
 {
     std::vector<Val> out;
-    uint8_t* cs = (uint8_t*)civ + kCulture;
+    if (!obj)
+        return out;
+    uint8_t* cs = (uint8_t*)obj + off;
     if (R(cs, 0x18))
         walk(F<uint8_t*>(cs, 0xC), cs + 4, 0, out);
     return out;
 }
+static std::vector<Val> culture(void* civ) { return culture_at(civ, kCulture); }
 // the entry for `id` without generating one (GetDesignKey 0xBF9840 generates a missing one)
-static const uint32_t* find_design(void* civ, uint32_t id)
+static uint32_t* find_design_mut_at(void* obj, uintptr_t off, uint32_t id)
 {
-    uint8_t* cs = (uint8_t*)civ + kCulture;
+    if (!obj)
+        return nullptr;
+    uint8_t* cs = (uint8_t*)obj + off;
     if (!R(cs, 0x18))
         return nullptr;
     uint8_t *n = F<uint8_t*>(cs, 0xC), *best = nullptr;
@@ -416,21 +435,44 @@ static const uint32_t* find_design(void* civ, uint32_t id)
     }
     return best && F<uint32_t>(best, 0x10) == id ? &F<uint32_t>(best, 0x14) : nullptr;
 }
+static const uint32_t* find_design(void* civ, uint32_t id) { return find_design_mut_at(civ, kCulture, id); }
 
 void* civ_player() { return player_civ(); }
 std::vector<Val> civ_culture()
 {
+    if (game::mode_id() == modes::kSpace) {
+        if (void* emp = player_empire()) {
+            auto v = culture_at(emp, kEmpireCulture);
+            if (!v.empty())
+                return v;
+        }
+    }
     void* civ = player_civ();
     return civ ? culture(civ) : std::vector<Val>{};
 }
 const uint32_t* civ_design(uint32_t id)
 {
+    if (game::mode_id() == modes::kSpace) {
+        if (void* emp = player_empire())
+            if (const uint32_t* k = find_design_mut_at(emp, kEmpireCulture, id))
+                return k;
+    }
     void* civ = player_civ();
     return civ ? find_design(civ, id) : nullptr;
 }
 
 bool civ_read(std::vector<Val>& out)
 {
+    // In Space stage player_civ() is null off-planet; read the empire's persistent mCultureSet (+0x108).
+    if (game::mode_id() == modes::kSpace) {
+        if (void* emp = player_empire()) {
+            for (auto& e : culture_at(emp, kEmpireCulture))
+                if (e.v[0])
+                    out.push_back(e);
+            if (!out.empty())
+                return true;
+        }
+    }
     void* civ = player_civ();
     if (!civ)
         return false;
@@ -442,8 +484,7 @@ bool civ_read(std::vector<Val>& out)
 
 bool culture_key(uint32_t design_id, uint32_t out[3])
 {
-    void* civ = player_civ();
-    const uint32_t* k = civ ? find_design(civ, design_id) : nullptr;
+    const uint32_t* k = civ_design(design_id);
     if (!k || !k[0])
         return false;
     out[0] = k[0], out[1] = k[1], out[2] = k[2];
@@ -459,16 +500,165 @@ std::string civ_fmt(const Val& e)
 
 static bool vehicle_design(uint32_t id) { return id != 0x99E92F05u && id != 0x4E3F7777u && id != 0x47C10953u && id != 0x72C49181u; }
 static std::map<uint32_t, uint32_t> g_civ_seen; // guest: design id -> the host's key this game last had
+static std::vector<Val> g_host_culture;         // guest: cached Host culture set (even in Space Rivals)
+static std::map<uint32_t, std::array<uint32_t, 3>> g_host_inst_raw; // local remapped 0x7D inst -> host raw ResourceKey
+static void* g_emp_culture_emp = nullptr;
+static std::map<uint32_t, std::array<uint32_t, 3>> g_emp_culture_orig; // design id -> host raw key for save-strip
+static std::map<uint32_t, std::array<uint32_t, 3>> g_emp_culture_set;  // design id -> remapped key written to emp+0x108
+static std::vector<std::pair<uint32_t, std::array<uint32_t, 3>>> g_emp_save_prev;
+static bool g_emp_save_swapped = false;
 static double g_veh_until = 0, g_veh_at = 0;
 static double g_own_told_at = -100;
 
+std::vector<Val> host_culture() { return g_host_culture; }
+
+bool unremap_host_design(uint32_t local_inst, uint32_t out_raw[3])
+{
+    if (!local_inst || !out_raw)
+        return false;
+    auto it = g_host_inst_raw.find(local_inst);
+    if (it == g_host_inst_raw.end())
+        return false;
+    out_raw[0] = it->second[0];
+    out_raw[1] = it->second[1];
+    out_raw[2] = it->second[2];
+    return true;
+}
+
+static void emp_culture_save_start()
+{
+    g_emp_save_prev.clear();
+    g_emp_save_swapped = false;
+    void* emp = player_empire();
+    if (!emp || emp != g_emp_culture_emp || g_emp_culture_set.empty())
+        return;
+    for (const auto& [did, set_k] : g_emp_culture_set) {
+        auto oit = g_emp_culture_orig.find(did);
+        if (oit == g_emp_culture_orig.end())
+            continue;
+        uint32_t* slot = find_design_mut_at(emp, kEmpireCulture, did);
+        if (slot && slot[0] == set_k[0] && slot[1] == set_k[1] && slot[2] == set_k[2]) {
+            g_emp_save_prev.push_back({did, set_k});
+            slot[0] = oit->second[0];
+            slot[1] = oit->second[1];
+            slot[2] = oit->second[2];
+        }
+    }
+    g_emp_save_swapped = !g_emp_save_prev.empty();
+}
+
+static void emp_culture_save_end()
+{
+    if (!g_emp_save_swapped)
+        return;
+    g_emp_save_swapped = false;
+    void* emp = player_empire();
+    if (emp && emp == g_emp_culture_emp) {
+        for (const auto& [did, set_k] : g_emp_save_prev) {
+            uint32_t* slot = find_design_mut_at(emp, kEmpireCulture, did);
+            if (slot) {
+                slot[0] = set_k[0];
+                slot[1] = set_k[1];
+                slot[2] = set_k[2];
+            }
+        }
+    }
+    g_emp_save_prev.clear();
+}
+
+static void emp_culture_session_end()
+{
+    if (g_emp_save_swapped)
+        emp_culture_save_end();
+    void* emp = player_empire();
+    if (emp && emp == g_emp_culture_emp) {
+        for (const auto& [did, set_k] : g_emp_culture_set) {
+            auto oit = g_emp_culture_orig.find(did);
+            if (oit == g_emp_culture_orig.end())
+                continue;
+            uint32_t* slot = find_design_mut_at(emp, kEmpireCulture, did);
+            if (slot && slot[0] == set_k[0] && slot[1] == set_k[1] && slot[2] == set_k[2]) {
+                slot[0] = oit->second[0];
+                slot[1] = oit->second[1];
+                slot[2] = oit->second[2];
+            }
+        }
+    }
+    g_emp_culture_emp = nullptr;
+    g_emp_culture_orig.clear();
+    g_emp_culture_set.clear();
+    g_emp_save_prev.clear();
+    g_host_culture.clear();
+    g_host_inst_raw.clear();
+}
+
+static int space_empire_culture_sync(const std::vector<Val>& want, bool apply)
+{
+    void* emp = player_empire();
+    uintptr_t pick = sym("Simulator::cCultureSet::PickCreation");
+    if (!emp || !pick || g_emp_save_swapped)
+        return 0;
+    if (g_emp_culture_emp != emp) {
+        g_emp_culture_emp = emp;
+        g_emp_culture_orig.clear();
+        g_emp_culture_set.clear();
+    }
+    int n = 0;
+    for (const auto& w : want) {
+        if (!w.v[0])
+            continue;
+        creations::ModelKind mk = vehicle_design(w.key) ? creations::kMkVehicle : creations::kMkBuilding;
+        bool wait = false;
+        creations::Key hk = creations::host_design({w.v[0], w.v[1], w.v[2]}, mk, &wait);
+        if (wait) {
+            n++;
+            continue; // wait for remapped Host creation so a colliding sequential ID never flashes
+        }
+        creations::Model dm = creations::ensure_model(hk, mk);
+        creations::Key target = dm.key.instance ? dm.key : hk;
+        if (target.instance != w.v[0])
+            g_host_inst_raw[target.instance] = {w.v[0], w.v[1], w.v[2]};
+        const uint32_t* cur = find_design_mut_at(emp, kEmpireCulture, w.key);
+        if (cur && cur[0] == target.instance && cur[1] == target.type && cur[2] == target.group) {
+            g_civ_seen[w.key] = w.v[0];
+            continue;
+        }
+        n++;
+        if (!apply)
+            continue;
+        uint32_t* slot = thiscall<uint32_t*>(pick, (uint8_t*)emp + kEmpireCulture, w.key);
+        if (!R(slot, 12))
+            continue;
+        uint32_t was = slot[0];
+        slot[0] = target.instance;
+        slot[1] = target.type;
+        slot[2] = target.group;
+        if (target.instance != w.v[0]) {
+            g_emp_culture_orig[w.key] = {w.v[0], w.v[1], w.v[2]};
+            g_emp_culture_set[w.key] = {target.instance, target.type, target.group};
+        } else {
+            g_emp_culture_orig.erase(w.key);
+            g_emp_culture_set.erase(w.key);
+        }
+        g_civ_seen[w.key] = w.v[0];
+        g_space_culture_set++;
+        H->log(M, SK_INFO, "designs: space empire design %08X -> %08X (host %08X, was %08X)", w.key, target.instance,
+               w.v[0], was);
+    }
+    return n;
+}
+
 int civ_sync(const std::vector<Val>& want, bool apply)
 {
+    if (is_guest() && !want.empty())
+        g_host_culture = want;
     if (space_rivals_on()) {
         if (!want.empty())
             g_rivals_skipped++;
         return 0;
     }
+    if (game::mode_id() == modes::kSpace)
+        return space_empire_culture_sync(want, apply);
     const bool riv = civ_rivals_on();
     void* civ = nullptr;
     if (riv) {
@@ -556,7 +746,18 @@ int civ_sync(const std::vector<Val>& want, bool apply)
     }
     return n;
 }
-static void civ_reset() { g_civ_seen.clear(), g_veh_until = 0; }
+static void civ_reset()
+{
+    g_civ_seen.clear();
+    g_host_culture.clear();
+    g_host_inst_raw.clear();
+    g_emp_culture_emp = nullptr;
+    g_emp_culture_orig.clear();
+    g_emp_culture_set.clear();
+    g_emp_save_prev.clear();
+    g_emp_save_swapped = false;
+    g_veh_until = 0;
+}
 static size_t civ_held() { return g_civ_seen.size(); }
 WORLD_STATE("designs.civ", &g_civ_fix, civ_reset, civ_held);
 
@@ -769,15 +970,14 @@ std::string status()
 {
     char b[640];
     uint8_t* p = tribe_profile(player_tribe());
-    void* civ = player_civ();
     snprintf(b, sizeof b,
              "designs: outfit fix=%d applied=%u failed=%u waits=%u saves=%u restored=%u here=%08X host=%08X | civ fix=%d "
-             "set=%u own_back=%u own_line=%u veh_pending=%u designs=%zu | own editors fix=%d refused=%u | rivals "
+             "set=%u space_set=%u own_back=%u own_line=%u veh_pending=%u designs=%zu | own editors fix=%d refused=%u | rivals "
              "fix=%d rivals_skipped=%u\n"
              "tribe profile %p key=%08X/%08X/%08X model=%08X/%08X/%08X gen=%u\n",
              (int)g_outfit_fix, g_out_applied, g_out_failed, g_out_waits, g_out_saves, g_out_restored, g_out.here.instance,
-             g_out.host.instance, (int)g_civ_fix, g_civ_set, g_civ_own_back, g_civ_own_line, g_veh_pending,
-             civ ? culture(civ).size() : (size_t)0, (int)g_own_fix, g_refused, (int)g_rivals_isolate_fix,
+             g_out.host.instance, (int)g_civ_fix, g_civ_set, g_space_culture_set, g_civ_own_back, g_civ_own_line,
+             g_veh_pending, civ_culture().size(), (int)g_own_fix, g_refused, (int)g_rivals_isolate_fix,
              g_rivals_skipped, (void*)p, p ? F<uint32_t>(p, kProfKey) : 0, p ? F<uint32_t>(p, kProfKey + 4) : 0,
              p ? F<uint32_t>(p, kProfKey + 8) : 0, p ? F<uint32_t>(p, kProfModel) : 0,
              p ? F<uint32_t>(p, kProfModel + 4) : 0, p ? F<uint32_t>(p, kProfModel + 8) : 0, p ? F<uint32_t>(p, kProfGen) : 0);

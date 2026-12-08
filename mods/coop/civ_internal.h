@@ -109,6 +109,8 @@ struct Counters {
     unsigned build_skipped = 0;
     uint32_t space_builds_sent = 0, space_builds_in = 0, space_builds_away = 0, space_builds_failed = 0;
     uint32_t space_planner_dropped = 0; // planner buildings taken away again before the planner closed (not sent)
+    uint32_t space_planner_sync_sent = 0, space_planner_sync_in = 0, space_planner_sync_applied = 0,
+             space_planner_sync_persisted = 0;
     uint32_t space_city_written = 0;
     uint32_t cities_founded = 0, cities_in = 0, cities_blocked = 0, cities_caught_up = 0;
     uint32_t roads_sent = 0, roads_in = 0, roads_added = 0, roads_failed = 0;
@@ -524,6 +526,8 @@ extern uintptr_t a_NodeUnclaim;
 extern uintptr_t a_SetCapture;
 void drop_foreign_selection();
 extern std::unordered_map<void*, BldRekey> g_bld_rekeyed;
+constexpr uintptr_t kBModelKey = 0x34 + 0x90;
+void set_building_key(void* b, const uint32_t* k);
 extern size_t g_cities_waiting_told;
 extern double g_city_short_since;
 extern bool& g_cycle_order_fix;

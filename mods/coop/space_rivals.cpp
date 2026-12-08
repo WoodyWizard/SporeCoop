@@ -222,7 +222,7 @@ bool emigration_in_progress()
 
 bool is_relinquished_host_home(uint32_t planet_id)
 {
-    return active() && !spaceext::is_host() && planet_id != 0 &&
+    return spaceext::in_space() && !spaceext::is_host() && planet_id != 0 &&
            (planet_id == g_relinquished_host_home_planet || g_relinquished_host_planets.count(planet_id) != 0);
 }
 
@@ -1393,16 +1393,6 @@ static void host_cleanup_homeworld_civ_leftovers_task(void*)
     }
 }
 
-static void clear_loaded_planet_pol(void* rec)
-{
-    void* sm = star_mgr();
-    if (!sm || !rec)
-        return;
-    for (void* p : ptr_vec((uint8_t*)sm + 0x50, 64))
-        if (readable(p, 0x140) && F<void*>(p, 0x13C) == rec && readable((uint8_t*)p + 0xD4, 0x34))
-            vcall<void>((uint8_t*)p + 0xD4, 0x48 / 4, 0xFFFFFFFFu); // cGameData::SetPoliticalID
-}
-
 static void rebuild_near_stars()
 {
     if (!a_NearRebuild || !a_NearVt || !a_SpaceGame || !spaceext::in_space())
@@ -1463,11 +1453,12 @@ static bool relinquish_host_home_now()
             if (pr == orig_rec || is_tech5)
                 remove_colony_from_spd(pr);
             if (g_relinquish_clean_fix && is_tech5) {
-                // BUG-1567 / BUG-1625: lower tech 5 -> 1 directly without calling cPlanetRecord_SetTechLevel(1),
-                // preserving cCivData needed by space_allies' keep_host_home path, clear loaded cPlanet pol,
+                // BUG-1567 / BUG-1625 / BUG-1626: lower tech 5 -> 1 directly without calling
+                // cPlanetRecord_SetTechLevel(1), preserving cCivData needed by space_allies' keep_host_home path,
                 // and record every relinquished host colony planet ID so space_allies re-stamps civ[0] on all of them.
+                // Never call cPlanet::SetPoliticalID(0xFFFFFFFFu): it invokes ConvertPlanetOwner (0x00C73940) which
+                // zeroes star+0x54 (breaking sibling tech-5 planets) and civ[0]+0x14 (causing LeavePlanet null empire).
                 F<uint32_t>(pr, 0x194) = kRelinquishedTechLevel;
-                clear_loaded_planet_pol(pr);
                 uint32_t pid_rel = F<uint32_t>(pr, 0x184);
                 if (pid_rel != 0)
                     g_relinquished_host_planets.insert(pid_rel);
