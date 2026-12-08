@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+## [0.8.5.4] - 2026-12-07
+
+Major Space Stage and Galactic Adventures bugfix release fixing two Space null-empire crashes (#228), Galactic Adventures invisible creatures and Play Again desync, Space colony placement/turret/sell/model sync, NPC empire species mismatches, shared tribute ransom penalties, and terraforming fauna sync.
+
+### Fixed
+- **Space Stage Null-Empire Crash Fixes (#228)**:
+  - Added native guards in `mods/coop/gamefixes.cpp` for `UI::SpaceGameUI::UpdatePlanetRollover` (`0x0106BF0B`, returning tech level 4 when a tech-5 planet has a null empire) and `Simulator::cAppModeSpace::LeavePlanet` (`0x00AF0CE5`, guarding null `cEmpire*` passed to `cEmpire_GetCultureSetCopy` and `cEmpire_SpawnVisitorUFO`).
+  - Fixed the underlying Rivals -> Allies root cause in `mods/coop/space_rivals.cpp` and `mods/coop/space_allies.cpp`: stopped calling `SetPoliticalID(0xFFFFFFFFu)` on loaded planets (which corrupted sibling stars and `civ[0]+0x14`), fixed `is_relinquished_host_home` across mid-session mode switches, tracked `PlanetSnap::kept_host_home`, and added `tick_off` mirror cleanup.
+- **Galactic Adventures Invisible Creatures & Play Again Sync (`mods/coop/adventure.cpp`, `mods/coop/adventure_logic.h`)**:
+  - Replaced developer-cheat `JumpToAct` with native `Simulator::cScenarioPlayMode::CompleteAct` (`0x00F1F290`) in `queue_jump_to_act`, preventing full creature wipes and avatar teleports into geometry during act transitions.
+  - Added two-pass actor pairing (`<= 12 m` nearest, then exact `(marker_hash, class_id)` up to `250 m`), cleared `unpaired_since` on act changes, and added `UnpairedHostTracker` to natively spawn missing live host creatures (`CreateObjectInstance` + `ScenarioObject_ActSetup`) on the guest instead of dropping them permanently.
+  - Hooked `SporeCoop::ScenarioMode_RestartPlayMode` (`0x00EF1320`), fixed all three fallback host restart detectors, guarded `GuestJournal::next_action` on `host_state == 3`, and wired guest `K_WELCOME` to trigger a clean Play Again reset when the host restarts after death or loss.
+- **Space Colony Placement, Turrets, Sell/Build Sync & Sporepedia Building Models (`mods/coop/civ.cpp`, `mods/coop/space_map.cpp`, `mods/coop/space_allies.cpp`, `mods/coop/designs.cpp`)**:
+  - Added bidirectional atomic Space city planner diff (`kCmdSpacePlannerSync = 12` on `MSG_CIV_CMD`) syncing building adds with `model_key[3]`, moves, sells/removals, and turret additions/removals in both directions with landing/planner-open/city-found hold guards.
+  - Broadcast layout-deduped partner colony city blobs via `K_KEPT_COLONY` (`m.to = 0x80 | owner`, zero wire break) so mirrored colonies spawn at the exact real `(pos, rot)` with real buildings and turrets instead of `(150.3, 0, 54.8)`, and persisted off-planet guest edits into Host's `cPlanetRecord` so saving and reloading keeps guest builds.
+  - Fixed Space building designs (`designs::civ_read` reading `cEmpire::mCultureSet` at `player_empire() + 0x108`, caching `designs::host_culture()`, and applying remapped `0x7D......` host designs to both shared empires and Space Allies mirrors).
+- **Space Empire Species, Diplomacy Tribute & Terraforming Fauna Sync (`space` wire minor `1.7 -> 1.8`)**:
+  - Added bidirectional peer world-species transfer (`kKindPeerSpeciesAsk = 15`, `kKindPeerSpecies = 16` in `mods/coop/creations.cpp`) covering `kCreatureData` (`0x0F43029A`), `EditorSaves`, and `Pollination.package`.
+  - Added `K_STAR_SPECIES` (83) in `mods/coop/spacecoop.cpp` / `space_planets.cpp` so guests permanently receive and apply the host's exact empire and planet species via `Simulator::cEmpire::SetSpeciesProfile` instead of rolling random local Sporepedia creatures on every join.
+  - Added `K_TRIBUTE` (35) in `mods/coop/space_diplomacy.cpp` hooking `StartTributeTimer`, `ClearTributeDemand`, and `OnTributeExpired` so Space Together tribute demands and guest payments sync cleanly across both games without causing false `-25` "refused tribute" penalties.
+  - Fixed terraforming fauna sync in `mods/coop/space_eco.cpp`: proactively shares animal species on drop, retries `g_pending` until missing peer species resolve (with a 15 s local diet-matched fallback), scans `rec+0xD0` on planet entry, and marks synced fauna discovered via `cPlanet_SetSpeciesDiscovered` (`0x00C74830`).
+
 ## [0.8.5.3] - 2026-12-07
 
 Startup diagnostics update for SporeKit (`0.3.20`) to capture full `App::cAppSystem::PreInit` path and registry state when the game reports `[1004]` (`Could not find the Data directory`).
