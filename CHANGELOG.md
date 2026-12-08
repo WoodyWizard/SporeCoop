@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.8.5.5] - 2026-12-08
+
+Civilization Rivals hotfix resolving premature Civ -> Space victory while NPC cities are still spawning, stage-end cinematic collision during the winner draft, mismatched host/guest player diplomacy faces, and silent neutral attack rejections.
+
+### Fixed
+- **Civilization Rivals Premature Victory & Stage-End Cinematic Lock (`mods/coop/civ_rivals.cpp`, `mods/coop/civ_rivals_logic.h`)**:
+  - Read `cCivExpansion::mSitesLeft` (`+0xB0`) in `host_eval_stage_progress` and hold back `evaluate_stage_win` while unspawned NPC city sites remain and fewer than 2 contestable cities exist, preventing the 45 s zero-contestable fallback from crowning a phantom winner at 2 capitals and prematurely advancing the session to Space Stage mid-game.
+  - Deferred `GameCiv_ShowPlanetWon` until any active winner draft finishes (`should_show_planet_won`), preventing the stage-end cinematic from firing twice and locking input (`input_lock=2`) while `vote.cpp` holds the Space Ship editor during the 60 s draft.
+- **Civilization Rivals Guest Diplomacy & Neutral Attack Feedback (`mods/coop/civ_rivals.cpp`, `mods/coop/civ.cpp`, `mods/coop/civ_host.cpp`)**:
+  - Added periodic and `SK_ASSIGN`-triggered player-vs-player native `cRelationshipManager` synchronization on guests (`guest_sync_player_diplomacy`) matching the host's `rivals::relation` scores (`Ally=+8`, `Neutral=0`, `War=-8`), fixing asymmetric host/guest faces (e.g. Neutral on host vs Angry on guest).
+  - Blocked non-war player attack orders (`type 1/2/3`) locally on guests before sending `CMD_ORDER` (eliminating silent `rejected command kind 0` floods) and added localized cooldown notices telling players to declare war (or break an alliance) in **F9 -> Rivals** before attacking.
+
 ## [0.8.5.4] - 2026-12-07
 
 Major Space Stage and Galactic Adventures bugfix release fixing two Space null-empire crashes (#228), Galactic Adventures invisible creatures and Play Again desync, Space colony placement/turret/sell/model sync, NPC empire species mismatches, shared tribute ransom penalties, and terraforming fauna sync.
