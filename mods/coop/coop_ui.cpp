@@ -123,12 +123,21 @@ static bool is_setting_tip(const std::string& name)
 {
     return name.rfind("set", 0) == 0 && name.size() > 3 && std::isdigit((unsigned char)name[3]);
 }
+static bool is_rivals_tip(const std::string& name)
+{
+    return (name.rfind("rrow", 0) == 0 && name.size() > 4 && std::isdigit((unsigned char)name[4])) ||
+           (name.rfind("rbtn", 0) == 0 && name.size() > 4 && std::isdigit((unsigned char)name[4]));
+}
 static int g_tip_mx = -99999, g_tip_my = -99999;
 static double g_tip_rest_since = 0;
 static std::string g_tip_hover_btn, g_tip_shown_btn, g_tip_shown_text;
 static bool g_tip_clicked = false;
 static int g_space_first;  // the first row shown (pages of kSpaceRows rows)
+static int g_space_total;  // cached row count for safe pager clamping
 static int g_rivals_first; // the first row shown on the Rivals / Race page
+static int g_rivals_total; // cached row count for safe pager clamping (BUG-1694)
+static int g_rivals_last_stage = -1;
+static int g_set_total;    // cached settings entry count for safe pager clamping
 
 static const char* T(const char* en, const char* ru) { return i18n::tr(en, ru); }
 
@@ -436,6 +445,7 @@ struct Dialog {
     Win rivals_title = nullptr, rivals_back = nullptr, rivals_prev = nullptr, rivals_next = nullptr, rivals_pageno = nullptr;
     Win rivals_text[kRivalsRows] = {}, rivals_button[kRivalsRows] = {};
     std::function<void()> rivals_action[kRivalsRows];
+    std::string rivals_tip[kRivalsRows]; // BUG-1694: whole-row tooltips for both Host and Guest
 };
 static Dialog D;
 static bool g_dd_open = false;
@@ -781,7 +791,18 @@ static std::string g_join_line; // tests: the status line of the last join (a fa
 
 static std::string mask_addr_text(const std::string& raw)
 {
-    return (g_hide_ip_fix && g_hide_ip) ? i18n::mask_ip_address(raw) : raw;
+    // BUG-1692: unify ALL IP display masking through mask_ip_now() (covers both hide_ip and vote auto-open)
+    return mask_ip_now() ? i18n::mask_ip_address(raw) : raw;
+}
+
+static std::string format_address_line(bool host, const std::string& raw)
+{
+    if (raw.empty())
+        return {};
+    std::string addr = mask_addr_text(raw);
+    return std::string(host ? T("Friends connect to: ", "Друзья подключаются к: ")
+                            : T("Host address: ", "Адрес хоста: ")) +
+           addr;
 }
 
 static void do_join(const std::string& address)
@@ -1257,7 +1278,7 @@ static void build_dialog()
     add_label(J, {40, 320, 225, 348}, T("Address", "Адрес"), kWhite);
     D.addr_edit = add_edit(J, "address", {230, 316, 520, 348}, load_str("ui", "last_address", ""), 64);
     if (D.addr_edit)
-        sui::set_edit_password(D.addr_edit, g_hide_ip_fix && g_hide_ip); // CORE-06: mask visible IP in streamer mode
+        sui::set_edit_password(D.addr_edit, mask_ip_now()); // CORE-06, BUG-1692: mask visible IP in streamer mode
     D.join_btn = add_button(J, "join", {540, 314, 720, 350}, T("Join", "Подключиться"),
                             [] { do_join(sui::edit_text(D.addr_edit)); });
     D.join_pw_lbl = add_label(J, {40, 360, 225, 388}, T("Password", "Пароль"), kWhite);
@@ -1341,7 +1362,8 @@ static void build_dialog()
     // the own creation of this stage: "My creature: Kirgle  < >"
     D.creation = add_label(L, {40, 434, 560, 460}, "", kGold);
     D.creation_prev = add_button(L, "cprev", {570, 430, 640, 460}, "<", [] {
-        if (A.mode && A.mode() == 0x1654C04 && A.civ_role_cycle && !g_row_creation)
+        bool civ_rivals_on = A.mode && A.mode() == modes::kCiv && rivals::stage_is_rivals(rivals::Stage::Civ);
+        if (A.mode && A.mode() == 0x1654C04 && A.civ_role_cycle && !g_row_creation && !civ_rivals_on)
             A.civ_role_cycle(-1);
         else if (A.creation_cycle)
             A.creation_cycle(-1);
@@ -1364,7 +1386,8 @@ static void build_dialog()
         g_dirty = true;
     });
     D.creation_next = add_button(L, "cnext", {650, 430, 720, 460}, ">", [] {
-        if (A.mode && A.mode() == 0x1654C04 && A.civ_role_cycle && !g_row_creation)
+        bool civ_rivals_on = A.mode && A.mode() == modes::kCiv && rivals::stage_is_rivals(rivals::Stage::Civ);
+        if (A.mode && A.mode() == 0x1654C04 && A.civ_role_cycle && !g_row_creation && !civ_rivals_on)
             A.civ_role_cycle(1);
         else if (A.creation_cycle)
             A.creation_cycle(1);
@@ -1512,7 +1535,8 @@ static void build_dialog()
     });
     D.set_pageno = add_label(G, {575, 554, 645, 582}, "", kDim, sui::kAlignCenter);
     D.set_next = add_button(G, "setnext", {650, 548, 720, 588}, ">", [] {
-        g_set_first += kSetRows;
+        if (g_set_first + kSetRows < g_set_total)
+            g_set_first += kSetRows;
         g_dirty = true;
     });
 
@@ -1549,7 +1573,8 @@ static void build_dialog()
     });
     D.space_pageno = add_label(S, {575, 554, 645, 582}, "", kDim, sui::kAlignCenter);
     D.space_next = add_button(S, "snext", {650, 548, 720, 588}, ">", [] {
-        g_space_first += kSpaceRows;
+        if (g_space_first + kSpaceRows < g_space_total)
+            g_space_first += kSpaceRows;
         g_dirty = true;
     });
 
@@ -1560,6 +1585,8 @@ static void build_dialog()
         float y = 136.f + i * 29;
         char nm[16];
         D.rivals_text[i] = add_label(R, {40, y + 2, 545, y + 27}, "", kWhite);
+        snprintf(nm, sizeof nm, "rrow%d", i);
+        g_named[nm] = D.rivals_text[i]; // BUG-1694: anchor whole-row tooltips for both Host and Guest
         snprintf(nm, sizeof nm, "rbtn%d", i);
         D.rivals_button[i] = add_button(R, nm, {555, y, 720, y + 27}, "", [i] {
             if (!D.rivals_action[i])
@@ -1584,7 +1611,8 @@ static void build_dialog()
     });
     D.rivals_pageno = add_label(R, {575, 554, 645, 582}, "", kDim, sui::kAlignCenter);
     D.rivals_next = add_button(R, "rnext", {650, 548, 720, 588}, ">", [] {
-        g_rivals_first += kRivalsRows;
+        if (g_rivals_first + kRivalsRows < g_rivals_total)
+            g_rivals_first += kRivalsRows;
         g_dirty = true;
     });
     // Enter in a field does what its button does: the chat sends, the address joins, the name continues
@@ -1786,12 +1814,14 @@ static void refresh_connect()
     } else
         text(D.lan_hdr, T("Games on your network (click to join):", "Игры в вашей сети (нажмите, чтобы войти):"));
     show(D.lan_more, pages && scanning);
+    if (D.addr_edit)
+        sui::set_edit_password(D.addr_edit, mask_ip_now()); // BUG-1692: keep join address edit synced with mask_ip_now()
     for (int i = 0; i < 3; i++) {
         int k = g_lan_first + i;
         bool have = k < (int)games.size();
         if (have) {
             const auto& g = games[k];
-            std::string shown = (g_hide_ip_fix && g_hide_ip) ? i18n::mask_ip_address(g.address) : g.address;
+            std::string shown = mask_addr_text(g.address);
             char b[280];
             snprintf(b, sizeof b, "%s%s  -  %s  -  %d/%d  -  %s",
                      g.locked ? T("[Locked] ", "[Пароль] ") : "",
@@ -1826,7 +1856,7 @@ static void refresh_connect()
         int k = g_rec_first + i;
         bool have = k < (int)recs.size();
         if (have) {
-            text(D.rec_rows[i], (g_hide_ip_fix && g_hide_ip) ? i18n::mask_ip_address(recs[k]) : recs[k]);
+            text(D.rec_rows[i], mask_addr_text(recs[k]));
             D.rec_addr[i] = recs[k];
         } else {
             D.rec_addr[i].clear();
@@ -1842,9 +1872,7 @@ static void refresh_connect()
     }
     if (!g_demo_addr.empty())
         hint = g_demo_addr;
-    if (g_hide_ip_fix && g_hide_ip && !hint.empty())
-        hint = i18n::mask_ip_address(hint);
-    text(D.host_hint, hint.empty() ? "" : std::string(T("Friends connect to: ", "Друзья подключаются к: ")) + hint);
+    text(D.host_hint, format_address_line(true, hint));
     std::string up_line, up_btn;
     bool up = A.update && A.update(up_line, up_btn);
     // the session status wins; otherwise the update line (a new SporeCoop release)
@@ -1979,7 +2007,8 @@ static void refresh_lobby()
         }
     }
     std::string gwhat, gto;
-    // BUG-1579: hide the Together-mode F9 Give row (tribe members / Civ cities & vehicles) in both Tribe and Civ Rivals.
+    // BUG-1579 / BUG-1680: hide Together-mode Give row and Civ Governor role selector in Rivals stages.
+    bool civ_rivals_on = A.mode && A.mode() == modes::kCiv && rivals::stage_is_rivals(rivals::Stage::Civ);
     bool rivals_no_give = A.mode && (A.mode() == modes::kTribe || A.mode() == modes::kCiv) &&
                           rivals::stage_is_rivals(rivals::stage_from_mode(A.mode()));
     int gn = (!rivals_no_give && A.give) ? A.give(gwhat, gto) : 0;
@@ -1989,10 +2018,10 @@ static void refresh_lobby()
         cl.clear();
         hint = false;
     }
-    // BUG-1403: in Civ with nothing selected the creature row moves one line up and the role row comes back under it
+    // BUG-1403 / BUG-1680: in Civ Together with nothing selected the creature row moves one line up and the role row sits under it
     std::string up_row;
     if (g_civ_rows_fix && !cl.empty() && gn == 0 && ck == 0 && cown > 0 && A.civ_role && A.mode &&
-        A.mode() == 0x1654C04)
+        A.mode() == 0x1654C04 && !civ_rivals_on)
         up_row.swap(cl);
     // BUG-0909: give() names what is given only in Tribe, Civilization and Space; elsewhere (the galaxy menu, Cell,
     // Creature) the row showed the Tribe / Civ hint "Select your units to give them to a partner"
@@ -2007,7 +2036,7 @@ static void refresh_lobby()
         cl = gn ? std::string(w) + (gwhat == "city" ? "" : std::to_string(gn))
                 : T("Select your units to give them to a partner", "Выделите свои юниты, чтобы отдать напарнику");
     }
-    bool roles = giving && gn == 0 && A.civ_role && A.mode && A.mode() == 0x1654C04; // civ, nothing selected
+    bool roles = giving && gn == 0 && A.civ_role && A.mode && A.mode() == 0x1654C04 && !civ_rivals_on; // Civ Together only
     if (roles) {
         int r = A.civ_role();
         const char* rn[4] = {T("none (governor role - pick)", "нет (выберите)"),
@@ -2035,21 +2064,23 @@ static void refresh_lobby()
     }
     text(D.creation, cl);
     show(D.give_btn, giving && gn > 0);
-    // BUG-1050: in Space with 3-4 players ">" comes back; the jump button holds its Tribe / Civ place (520..560), so
-    // the row is cut anew there: jump 400..515, Give 520..690, ">" 694..720 (the window's inner edge, as Send)
-    bool pick = giving && gn > 0 && A.give_choices && A.give_choices() > 1;
-    bool pick_space = pick && space && A.give_pick_space && A.give_pick_space();
-    auto place = [](Win w, const Rect& r) {
-        if (w && (std::abs(sui::area(w).x1 - r.x1) > 0.5f || std::abs(sui::area(w).x2 - r.x2) > 0.5f))
-            sui::set_area(w, r);
-    };
     std::string give_cap = space ? std::string(T("Give 10 to ", "Дать 10: ")) + gto : std::string(T("Give to ", "Отдать ")) + gto;
     std::string jto;
     bool jump = A.jump && A.jump(jto);
     std::string jump_cap = std::string(T("Jump to ", "К звезде: ")) + jto;
+    // BUG-1050 / BUG-1654: in 3-4p Space show ">" target picker for Jump even when cargo spice == 0.
+    bool multi_choices = A.give_choices && A.give_choices() > 1;
+    bool pick_give = giving && gn > 0 && multi_choices;
+    bool pick_space = multi_choices && A.give_pick_space && A.give_pick_space() &&
+                      ((giving && gn > 0 && space) || jump);
+    bool show_next = (pick_give && !space) || pick_space;
+    auto place = [](Win w, const Rect& r) {
+        if (w && (std::abs(sui::area(w).x1 - r.x1) > 0.5f || std::abs(sui::area(w).x2 - r.x2) > 0.5f))
+            sui::set_area(w, r);
+    };
     Rect r_next = pick_space ? Rect{694, 430, 720, 460} : Rect{520, 430, 560, 460};
     Rect r_give = pick_space ? Rect{520, 430, 690, 460} : Rect{570, 430, 720, 460};
-    Rect r_jump = pick_space ? Rect{400, 430, 515, 460} : Rect{400, 430, 560, 460};
+    Rect r_jump = pick_space ? Rect{400, 430, (giving && gn > 0) ? 515.f : 690.f, 460} : Rect{400, 430, 560, 460};
     if (g_give_fit_fix) { // BUG-1062: right to left, each button as wide as its caption needs (+48: the button's text
         // borders are 23 px left and right, IButton +0x50: docs/08-ui.md#ui-give-fit)
         auto need = [](const std::string& c, float base) { return std::max(base, std::round(caption_width(demo_text(c)) + 48)); };
@@ -2057,17 +2088,18 @@ static void refresh_lobby()
             give_cap = cut_caption(space ? T("Give 10 to ", "Дать 10: ") : T("Give to ", "Отдать "), gto,
                                    r_give.x2 - kGiveMinX1);
         r_give.x1 = r_give.x2 - need(give_cap, r_give.x2 - r_give.x1);
-        if (pick && !space) // Tribe / Civ: ">" left of the give button
+        if (pick_give && !space) // Tribe / Civ: ">" left of the give button
             r_next = Rect{r_give.x1 - 50, 430, r_give.x1 - 10, 460};
-        float jx2 = std::min(r_jump.x2, (giving && gn > 0 ? r_give.x1 : 720.f) - 5);
-        if (g_give_clamp_fix && jx2 - need(jump_cap, r_jump.x2 - r_jump.x1) < kJumpMinX1) // BUG-1518
+        float right_lim = (giving && gn > 0) ? r_give.x1 : (pick_space ? r_next.x1 : 720.f);
+        float jx2 = std::min(r_jump.x2, right_lim - 5.f);
+        if (g_give_clamp_fix && jx2 - need(jump_cap, 115.f) < kJumpMinX1) // BUG-1518
             jump_cap = cut_caption(T("Jump to ", "К звезде: "), jto, jx2 - kJumpMinX1);
-        r_jump = Rect{jx2 - need(jump_cap, r_jump.x2 - r_jump.x1), 430, jx2, 460};
+        r_jump = Rect{jx2 - need(jump_cap, 115.f), 430, jx2, 460};
     }
     place(D.give_next, r_next);
     place(D.give_btn, r_give);
     place(D.jump_btn, r_jump);
-    show(D.give_next, pick && (!space || pick_space));
+    show(D.give_next, show_next);
     text(D.give_btn, give_cap);
     show(D.jump_btn, jump);
     text(D.jump_btn, jump_cap);
@@ -2177,11 +2209,7 @@ static void refresh_lobby()
     std::string addr = A.host_address ? A.host_address() : "";
     if (!g_demo_addr.empty() && !addr.empty())
         addr = g_demo_addr;
-    if (g_hide_ip_fix && !addr.empty() && (g_hide_ip || g_vote_auto_open))
-        addr = i18n::mask_ip_address(addr);
-    text(D.address, addr.empty() ? ""
-                    : std::string(host ? T("Friends connect to: ", "Друзья подключаются к: ") : T("Host address: ", "Адрес хоста: ")) +
-                          addr);
+    text(D.address, format_address_line(host, addr));
     // the settings button says how many settings differ from the active mode's preset defaults (F3: the lobby shows it)
     int changed = 0;
     for (int i = 0; i < settings::kCount; i++)
@@ -2250,6 +2278,8 @@ static std::vector<int> settings_entries()
         e.push_back(kLocalHideIp);
         e.push_back(kLocalLang);
     }
+    while (!e.empty() && e.back() == kEmptyRow)
+        e.pop_back();
     return e;
 }
 
@@ -2623,7 +2653,11 @@ static void refresh_settings()
 {
     auto e = settings_entries();
     int n = (int)e.size(), pages = std::max(1, (n + kSetRows - 1) / kSetRows);
-    if (g_set_first >= n || g_set_first < 0)
+    g_set_total = n;
+    if (g_set_first < 0)
+        g_set_first = 0;
+    g_set_first = (g_set_first / kSetRows) * kSetRows;
+    if (g_set_first >= n)
         g_set_first = (pages - 1) * kSetRows;
     bool guest = A.role() == 2, started = settings::started();
     std::string note = guest ? T("The host decides these settings: you see them here.",
@@ -2758,8 +2792,10 @@ static void refresh_space()
 {
     auto rows = spaceext::rows_all();
     int n = (int)rows.size(), pages = std::max(1, (n + kSpaceRows - 1) / kSpaceRows);
+    g_space_total = n;
     if (g_space_first < 0)
         g_space_first = 0;
+    g_space_first = (g_space_first / kSpaceRows) * kSpaceRows;
     if (g_space_first >= n)
         g_space_first = (pages - 1) * kSpaceRows;
     for (int i = 0; i < kSpaceRows; i++) {
@@ -2875,8 +2911,15 @@ static void refresh_rivals()
         }
     }
     int n = (int)rows.size(), pages = std::max(1, (n + kRivalsRows - 1) / kRivalsRows);
+    int cur_stage_int = (int)rivals::current_stage();
+    if (g_rivals_last_stage != cur_stage_int) {
+        g_rivals_last_stage = cur_stage_int;
+        g_rivals_first = 0; // BUG-1694: always land on Page 1 after changing stages
+    }
+    g_rivals_total = n;
     if (g_rivals_first < 0)
         g_rivals_first = 0;
+    g_rivals_first = (g_rivals_first / kRivalsRows) * kRivalsRows;
     if (g_rivals_first >= n)
         g_rivals_first = (pages - 1) * kRivalsRows;
     bool in_stage = rivals::valid_stage(rivals::current_stage());
@@ -2887,16 +2930,17 @@ static void refresh_rivals()
         bool have = k < n;
         show(D.rivals_text[i], have);
         D.rivals_action[i] = have ? rows[k].on_click : nullptr;
+        D.rivals_tip[i].clear();
         show(D.rivals_button[i], have && !rows[k].button.empty() && rows[k].on_click);
         if (!have)
             continue;
+        D.rivals_tip[i] = !rows[k].tooltip.empty() ? rows[k].tooltip : rows[k].text;
         text(D.rivals_text[i], rows[k].text);
         color(D.rivals_text[i], rows[k].color ? rows[k].color : kWhite);
         text(D.rivals_button[i], rows[k].button);
-        // BUG-1575, BUG-1593: dynamically widen Rivals row button with full native border padding (+58 px, up to 280 px)
-        // so captions like "Propose peace" and "Buy +25 (50 food)" never wrap onto two lines or overflow vertically.
+        // BUG-1575, BUG-1593, BUG-1694: widen Rivals row buttons up to 320 px so Russian/Spanish/German labels never clip.
         if (!rows[k].button.empty() && rows[k].on_click && D.rivals_button[i]) {
-            float want_w = std::min(280.f, std::max(165.f, std::round(caption_width(rows[k].button) + 58.f)));
+            float want_w = std::min(320.f, std::max(165.f, std::round(caption_width(rows[k].button) + 58.f)));
             float bx1 = 720.f - want_w;
             Rect br = sui::area(D.rivals_button[i]);
             if (std::abs(br.x1 - bx1) > 0.5f) {
@@ -3106,12 +3150,12 @@ static std::string tooltip_for(const std::string& name)
     if (name == "rivals")
         return T("Open Rivals mode settings, race progress, relations, and influence",
                  "Открыть настройки режима Соперники, прогресс гонки, отношения и влияние");
-    if (name == "rbtn0" && g_rivals_page && g_rivals_first == 0)
-        return rivals::config().preset() == rivals::Preset::AllRivals
-                   ? T("Switch all stages to Together and restore Together default Settings",
-                       "Переключить все этапы на Вместе и вернуть настройки по умолчанию")
-                   : T("Switch all stages to Rivals and apply Rivals default Settings",
-                       "Переключить все этапы на Соперников и применить настройки для соперников");
+    if (is_rivals_tip(name) && g_rivals_page) {
+        // BUG-1694: whole-row localized tooltips for ALL Rivals rows for both Host and Guest
+        int row = atoi(name.c_str() + 4);
+        if (row >= 0 && row < kRivalsRows && !D.rivals_tip[row].empty())
+            return D.rivals_tip[row];
+    }
     if (name == "votemode")
         return T("Toggle Together or Rivals mode for the next stage",
                  "Переключить режим Вместе или Соперники для следующего этапа");
@@ -3124,7 +3168,7 @@ static std::string tooltip_for(const std::string& name)
     if (name == "give")
         return T("Transfer the selected units or spice to this partner", "Передать выбранные юниты или специю напарнику");
     if (name == "givenext")
-        return T("Pick another partner to receive the gift", "Выбрать другого напарника для передачи");
+        return T("Pick another partner for Give or Jump to", "Выбрать другого напарника для передачи или перелёта");
     if (name == "jump")
         return T("Fly to your partner's star system", "Перелететь в звёздную систему напарника");
     if (name == "rsend")
@@ -3233,6 +3277,29 @@ static void tooltip_tick(double now, bool clicked)
                 }
             }
         }
+        // BUG-1694: on the Rivals page, hovering anywhere on a row (label or button, for both Host and Guest)
+        // maps to rrow0..rrow11 so every row's tooltip is readable without needing a Host-only button.
+        if (hit.empty() && g_rivals_page) {
+            for (int i = 0; i < kRivalsRows; i++) {
+                if (!D.rivals_text[i] || !sui::visible(D.rivals_text[i]) || D.rivals_tip[i].empty())
+                    continue;
+                Rect rt = sui::screen_rect(D.rivals_text[i]);
+                float x2 = rt.x2;
+                float y1 = rt.y1, y2 = rt.y2;
+                if (D.rivals_button[i] && sui::visible(D.rivals_button[i])) {
+                    Rect rb = sui::screen_rect(D.rivals_button[i]);
+                    x2 = std::max(x2, rb.x2);
+                    y1 = std::min(y1, rb.y1);
+                    y2 = std::max(y2, rb.y2);
+                } else if (D.root) {
+                    x2 = std::max(x2, sui::screen_rect(D.root).x1 + 720.f);
+                }
+                if (mx >= rt.x1 && mx < x2 && my >= y1 && my < y2) {
+                    hit = "rrow" + std::to_string(i);
+                    break;
+                }
+            }
+        }
         if (hit.empty()) {
             for (const auto& [name, w] : g_named) {
                 if (!w || !sui::visible(w) || tooltip_for(name).empty())
@@ -3269,7 +3336,9 @@ static void tooltip_tick(double now, bool clicked)
         }
         return;
     }
-    const double delay = (g_settings_tooltips_fix && is_setting_tip(g_tip_hover_btn)) ? kSettingTooltipDelay : kTooltipDelay;
+    const double delay = (g_settings_tooltips_fix && (is_setting_tip(g_tip_hover_btn) || is_rivals_tip(g_tip_hover_btn)))
+                             ? kSettingTooltipDelay
+                             : kTooltipDelay;
     if (!g_tip_hover_btn.empty() && !g_tip_clicked && g_tip_shown_btn.empty() &&
         (now - g_tip_rest_since >= delay)) {
         g_tip_shown_btn = g_tip_hover_btn;
@@ -3346,7 +3415,7 @@ static void refresh_tooltip()
         max_w = std::max(max_w, tip_text_width(ln));
     float tw = std::min(kTipMaxW, std::max(300.f, std::round(max_w + 68.f)));
     float th = 30.f + (float)lines.size() * 20.f;
-    bool is_set = is_setting_tip(g_tip_shown_btn);
+    bool is_set = is_setting_tip(g_tip_shown_btn) || is_rivals_tip(g_tip_shown_btn);
     float tx = is_set ? std::round((kW - tw) * 0.5f)
                       : std::max(kTipMargin, std::min(kW - kTipMargin - tw, (br.x1 + br.x2 - tw) * 0.5f));
     tx = std::max(kTipMargin, std::min(kW - kTipMargin - tw, tx));
@@ -3671,16 +3740,9 @@ void set_hide_ip(bool on)
     g_hide_ip = on;
     save_str("ui", "hide_ip", on ? "1" : "0");
     if (D.addr_edit)
-        sui::set_edit_password(D.addr_edit, g_hide_ip_fix && g_hide_ip);
-    if (D.address && A.host_address) {
-        std::string addr = A.host_address();
-        if (g_hide_ip_fix && !addr.empty() && (g_hide_ip || g_vote_auto_open))
-            addr = i18n::mask_ip_address(addr);
-        text(D.address, addr.empty() ? ""
-                                     : std::string(A.role() == 1 ? T("Friends connect to: ", "Адрес для друзей: ")
-                                                                 : T("Host: ", "Хост: ")) +
-                                           addr);
-    }
+        sui::set_edit_password(D.addr_edit, mask_ip_now());
+    if (D.address && A.host_address)
+        text(D.address, format_address_line(A.role() == 1, A.host_address()));
     g_dirty = true;
 }
 

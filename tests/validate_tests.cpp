@@ -692,7 +692,8 @@ static void test_settings()
         // Key Rivals values and preserved user/lobby settings
         CHECK(rivals_preset_value(kFriendlyFire) == 1 && rivals_preset_value(kCivOwnMoney) == 1 &&
               rivals_preset_value(kSpaceRivals) == 1);
-        CHECK(rivals_preset_value(kDnaPace) == 0 && rivals_preset_value(kCreatureMode) == 0 &&
+        CHECK(rivals_preset_value(kDnaPace) == 0 && rivals_preset_value(kPartyDifficulty) == 0 &&
+              rivals_preset_value(kCreatureMode) == 0 &&
               rivals_preset_value(kSwitchVote) == 0 && rivals_preset_value(kCellRegen) == 0 &&
               rivals_preset_value(kPackRescue) == 0 && rivals_preset_value(kTribePincer) == 0 &&
               rivals_preset_value(kCivRoles) == 0 && rivals_preset_value(kSpaceContracts) == 0 &&
@@ -700,7 +701,7 @@ static void test_settings()
         CHECK(rivals_preset_value(kPlayerLimit) == -1 && rivals_preset_value(kAutosave) == -1 &&
               rivals_preset_value(kNameTags) == -1 && rivals_preset_value(kLateJoin) == -1 &&
               rivals_preset_value(kPartnerMap) == -1 && rivals_preset_value(kSharedDna) == -1 &&
-              rivals_preset_value(kNpcTargets) == -1 && rivals_preset_value(kPartyDifficulty) == -1 &&
+              rivals_preset_value(kNpcTargets) == -1 &&
               rivals_preset_value(kLineageCells) == -1 && rivals_preset_value(kEditorNow) == -1 &&
               rivals_preset_value(kSpaceTrade) == -1);
 
@@ -708,6 +709,7 @@ static void test_settings()
         Values ini_defs;
         ini_defs.v[kDnaPace] = 0;   // custom coop.ini override
         ini_defs.v[kPackHeal] = 0;  // custom coop.ini override
+        ini_defs.v[kPartyDifficulty] = 2; // 150 % Together default -> Rivals must reset to 0 (100 %) (BUG-1680)
         Values m = ini_defs;
         m.v[kPlayerLimit] = 3;      // user-chosen lobby setting: must survive switches
         m.v[kAutosave] = 4;         // user-chosen lobby setting: must survive switches
@@ -716,7 +718,8 @@ static void test_settings()
 
         int ch1 = apply_mode_preset_values(m, ini_defs, true);
         CHECK(ch1 > 0);
-        CHECK(m.v[kFriendlyFire] == 1 && m.v[kDnaPace] == 0 && m.v[kCivOwnMoney] == 1 && m.v[kSpaceRivals] == 1);
+        CHECK(m.v[kFriendlyFire] == 1 && m.v[kDnaPace] == 0 && m.v[kPartyDifficulty] == 0 &&
+              m.v[kCivOwnMoney] == 1 && m.v[kSpaceRivals] == 1);
         CHECK(m.v[kCreatureMode] == 0 && m.v[kSwitchVote] == 0 && m.v[kCellRegen] == 0 && m.v[kPartnerArrows] == 1 &&
               m.v[kCellKnockout] == 0 && m.v[kCellRespawn] == 0 && m.v[kPackRescue] == 0 && m.v[kRevive] == 0 &&
               m.v[kPackHeal] == 0 && m.v[kJointHunt] == 0 && m.v[kTribePincer] == 0 && m.v[kTribeAura] == 0 &&
@@ -733,7 +736,7 @@ static void test_settings()
         int ch2 = apply_mode_preset_values(m, ini_defs, false);
         CHECK(ch2 > 0);
         CHECK(m.v[kFriendlyFire] == 0 && m.v[kCivOwnMoney] == kCivOwnMoneyDefault && m.v[kSpaceRivals] == 1);
-        CHECK(m.v[kDnaPace] == 0 && m.v[kPackHeal] == 0); // restored to custom ini_defs, not hardcoded 1
+        CHECK(m.v[kDnaPace] == 0 && m.v[kPackHeal] == 0 && m.v[kPartyDifficulty] == 2); // restored to custom ini_defs, not hardcoded 1
         CHECK(m.v[kCellRegen] == 1 && m.v[kPackRescue] == 1 && m.v[kTribePincer] == 1 && m.v[kCivRoles] == 1 &&
               m.v[kSpaceContracts] == 1 && m.v[kAdventureShared] == 1);
         CHECK(m.v[kPlayerLimit] == 3 && m.v[kAutosave] == 4 && m.v[kNameTags] == 0);

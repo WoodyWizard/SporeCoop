@@ -23,6 +23,8 @@ void tick(double now);
 void shutdown();
 // the panels start at this screen y or lower (the co-op status block's bottom; 0 = no block)
 void set_top_min(float y);
+// extra right-edge margin (e.g. 88 px in Civ so toasts never cover the right-side vehicle rail; BUG-1693)
+void set_right_inset(float px);
 std::string status();
 
 } // namespace notify

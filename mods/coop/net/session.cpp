@@ -130,6 +130,7 @@ bool Session::join(const std::string& addr, const std::string& name, std::string
     role_ = Role::Client;
     my_name_ = name;
     welcomed_ = false;
+    in_welcome_ = false;
     welcome_world_ = 0;
     host_mode_seen_ = 0;
     host_state_seen_ = false;
@@ -281,6 +282,7 @@ void Session::end_session(const char* why)
     tr_->close();
     role_ = Role::None;
     welcomed_ = false;
+    in_welcome_ = false;
     welcome_world_ = 0;
     logf(cb, "session closed (%s)", why);
 }
@@ -1130,13 +1132,17 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
             cb.connected();
         if (restarted())
             return;
+        in_welcome_ = true;
         for (size_t k = 0; k < roster_.size(); k++) { // by index: a callback may change the roster
             PlayerInfo pl = roster_[k];
             if (pl.id != my_id_ && cb.player_join)
                 cb.player_join(pl);
-            if (restarted())
+            if (restarted()) {
+                in_welcome_ = false;
                 return;
+            }
         }
+        in_welcome_ = false;
         if (!wl.caps) {
             logf(cb, "the host '%s' uses an older SporeCoop (no WELCOME caps)", p.name.c_str());
             if (cb.old_peer)

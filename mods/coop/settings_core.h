@@ -105,13 +105,13 @@ inline const Def kDefs[kCount] = {
      "on: a player's cell regains health while a partner swims close by; off: health comes back as in a solo game",
      1, 0, 1, Scope::Live, nullptr, false},
     {"all.partner_arrows", "All stages", "Partner arrows",
-     "on: an arrow at the screen edge points to every partner off screen; off: no arrows",
+     "on: an arrow at the screen edge points to every partner off screen (in Rivals mode, shown for allied partners only); off: no arrows",
      1, 0, 1, Scope::Live, nullptr, false},
     {"all.partner_map", "All stages", "Partners on the minimap",
-     "on: every partner shows on the minimap (Creature, Tribe) as a triangle in its colour; off: not shown",
+     "on: every partner shows on the minimap (Creature, Tribe) as a triangle in its colour (in Rivals mode, allied partners only); off: not shown",
      1, 0, 1, Scope::Live, nullptr, false},
-    {"all.dna_pace", "All stages", "Progress at the single-player pace",
-     "on: every gain of DNA / food counts 1/N for N players (a solo game's pace; with own DNA every player then gets a solo game's DNA); off: every gain counts whole (with own DNA every player gets every gain whole)",
+    {"all.dna_pace", "All stages", "Split DNA and food between players",
+     "on: DNA and food gains are split evenly across all players to keep a solo-game pace in Together mode; off: each player gets 100% of every gain",
      1, 0, 1, Scope::Session, "dna_pace", false},
     {"all.shared_dna", "All stages", "DNA and progress",
      "own wallet: every gain counts for everybody, a player's editor spends only its own DNA; shared: one DNA pool for the party, every player's editor spends from it; own progress: in Cell and Creature every player earns its own DNA and fills its own evolution bar, the stage moves on when every bar is full and the vote agrees (always own wallet in Rivals mode)",
@@ -463,6 +463,7 @@ inline int rivals_preset_value(Id id)
     case kSpaceRivals:
         return 1;
     case kDnaPace:
+    case kPartyDifficulty:
     case kCreatureMode:
     case kSwitchVote:
     case kCellRegen:

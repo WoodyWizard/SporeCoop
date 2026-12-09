@@ -8,6 +8,7 @@
 #include <cstring>
 
 #include "fixes.h"
+#include "i18n.h"
 #include "lifecycle.h"
 #include "net/protocol.h"
 #include "rivals.h"
@@ -258,11 +259,16 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         g_host_sent[i] = sent[i];
     }
     if (!first && C.feed && changed_count > 0) {
-        if (changed_count == 1)
-            C.feed(std::string("The host set ") + kDefs[last_changed].label + ": " +
-                   value_text(last_changed, got.v[last_changed]));
-        else
-            C.feed("The host updated " + std::to_string(changed_count) + " session settings");
+        if (changed_count == 1) {
+            std::string lbl = i18n::setting_label(kDefs[last_changed].key, kDefs[last_changed].label);
+            std::string val = i18n::setting_value(value_text(last_changed, got.v[last_changed]));
+            C.feed(std::string(i18n::tr("The host set ", "Хост изменил: ")) + lbl + ": " + val);
+        } else {
+            char b[128];
+            snprintf(b, sizeof b, i18n::tr("The host updated %d session settings", "Хост обновил настроек сессии: %d"),
+                     changed_count);
+            C.feed(b);
+        }
     }
     g_host = got;
     g_have_host = true;

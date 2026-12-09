@@ -61,6 +61,12 @@ inline std::vector<std::string> wrap(const std::string& s, size_t cols, size_t m
 // Cyrillic lines never overflow past the toast card or the right screen edge.
 constexpr float kLinePx = 446.f;
 constexpr size_t kLine = 42;
+constexpr int kMaxLines = 3; // BUG-1694: allow up to 3 lines with adaptive toast card height
+
+inline float card_height_px(size_t line_count)
+{
+    return line_count <= 2 ? 58.f : 78.f;
+}
 
 inline float text_width_px(const std::string& s)
 {
@@ -70,7 +76,7 @@ inline float text_width_px(const std::string& s)
 inline std::vector<std::string> lines_of(const std::string& s, float max_px = kLinePx)
 {
     if (g_fix) {
-        auto out = tooltip_wrap::wrap(s, max_px, 2);
+        auto out = tooltip_wrap::wrap(s, max_px, kMaxLines);
         if (out.empty())
             out.push_back("");
         return out;

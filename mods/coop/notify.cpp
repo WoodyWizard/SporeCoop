@@ -37,9 +37,12 @@ struct Toast {
     std::string text, kind;
     double t0 = 0, life = 6;
     float y = -1; // current top (slides when panels above go away)
+    float h = kH; // adaptive height (58 px for 1-2 lines, 78 px for 3 lines; BUG-1694)
+    bool slid_in = false;
 };
 static std::vector<Toast> g_toasts; // oldest first (top of the stack)
 static sui::Win g_root;             // the main window the panels live in
+static double g_last_anim_at = 0;   // BUG-1694: detect long load/freeze stalls and snap cards to x_in
 
 using notify_text::kind_of;
 using notify_text::lines_of;
@@ -48,6 +51,15 @@ using notify_text::lines_of;
 // matching coop_ui.cpp so wide uppercase and Cyrillic text never overflows the toast card.
 constexpr uint32_t kDialogFont = 0x015A5D11; // the co-op window text font (logged by coop_ui)
 
+// the co-op status block's bottom (coop.cpp, 0 = none): the panels start below it (BUG-0155)
+static std::atomic<float> g_top_min{0.f};
+void set_top_min(float y) { g_top_min = y; }
+// BUG-1693: right-edge inset (e.g. 88 px in Civ to stay clear of the right-side vehicle rail)
+static std::atomic<float> g_right_inset{0.f};
+void set_right_inset(float px) { g_right_inset = px; }
+
+static float right_margin_px() { return kMargin + std::max(0.f, g_right_inset.load()); }
+
 static float text_w(const std::string& s)
 {
     return notify_text::text_width_px(s);
@@ -55,17 +67,19 @@ static float text_w(const std::string& s)
 
 static float card_width(float sw)
 {
-    return std::min(kW, std::max(240.f, sw - 2.f * kMargin));
+    return std::min(kW, std::max(240.f, sw - kMargin - right_margin_px()));
 }
 
-// Prefer UTFWin's virtual UI root dimensions when available so toasts never clip off the right edge when
-// UTFWin's virtual UI width differs from the D3D9 backbuffer width.
+// BUG-1694: prefer UTFWin's real_area() on the root window (falling back to area() then backbuffer size)
+// so toasts never clip off the right edge when virtual UI width differs from backbuffer width.
 static void screen(float& sw, float& sh, sui::Win root = nullptr)
 {
     if (!root)
         root = g_root;
     if (root) {
-        sui::Rect r = sui::area(root);
+        sui::Rect r = sui::real_area(root);
+        if (r.w() < 100.f || r.h() < 100.f)
+            r = sui::area(root);
         if (r.w() >= 100.f && r.h() >= 100.f) {
             sw = r.w();
             sh = r.h();
@@ -78,11 +92,13 @@ static void screen(float& sw, float& sh, sui::Win root = nullptr)
     sh = h > 0 ? (float)h : 1080.f;
 }
 
-// the co-op status block's bottom (coop.cpp, 0 = none): the panels start below it (BUG-0155)
-static std::atomic<float> g_top_min{0.f};
-void set_top_min(float y) { g_top_min = y; }
-
-static float top_of(size_t i, float sh) { return std::max(sh * 0.15f, g_top_min.load()) + i * (kH + kGap); }
+static float top_of(size_t i, float sh)
+{
+    float y = std::max(sh * 0.15f, g_top_min.load());
+    for (size_t j = 0; j < i && j < g_toasts.size(); j++)
+        y += g_toasts[j].h + kGap;
+    return y;
+}
 
 // BUG-1025 (tests, `coop.notify` status): what is left of the dropped panels, from the game's reference counts read
 // while the windows are alive (never after: a window the game frees may be gone). panel_refs: the panel's count
@@ -164,22 +180,23 @@ static void build(void*)
         std::string kind = given.empty() ? kind_of(text) : given;
         char name[32];
         snprintf(name, sizeof name, "toast_%s", kind.c_str());
+        uint32_t font = g_font && g_font() ? g_font() : kDialogFont;
+        auto lines = lines_of(text, wrap_px);
+        float card_h = notify_text::card_height_px(lines.size());
         float y = top_of(g_toasts.size(), sh);
         sui::Win w = sui::image_window(root, sui::fnv(name), sui::fnv("sporecoop"), sw + 10.f, y);
         if (!w) {
             g_failed++;
             continue;
         }
-        if (card_w != kW)
-            sui::set_area(w, {sw + 10.f, y, sw + 10.f + card_w, y + kH});
+        if (card_w != kW || card_h != kH)
+            sui::set_area(w, {sw + 10.f, y, sw + 10.f + card_w, y + card_h});
         sui::set_flag(w, sui::kFlagIgnoreMouse, true);
         sui::set_flag(w, sui::kFlagAlwaysInFront, true);
-        uint32_t font = g_font && g_font() ? g_font() : kDialogFont;
-        auto lines = lines_of(text, wrap_px);
         std::vector<sui::Win> labels;
         for (size_t li = 0; li < lines.size(); li++) {
-            float y0 = lines.size() == 1 ? 0.f : (li == 0 ? 5.f : 27.f);
-            float h = lines.size() == 1 ? kH : 26.f;
+            float y0 = lines.size() == 1 ? 0.f : (lines.size() == 2 ? (li == 0 ? 5.f : 27.f) : (5.f + (float)li * 23.f));
+            float h = lines.size() == 1 ? card_h : (lines.size() == 2 ? 26.f : 24.f);
             sui::Rect lr{68.f, y0, 68.f + std::min(text_w(lines[li]), label_max), y0 + h};
             if (sui::Win l = sui::label(w, lr, lines[li], font, 0xFFFFFFFF, sui::kAlignLeft)) {
                 sui::set_flag(l, sui::kFlagIgnoreMouse, true);
@@ -195,6 +212,8 @@ static void build(void*)
         t.t0 = H->time_seconds();
         t.life = notify_text::life_of(kind);
         t.y = y;
+        t.h = card_h;
+        t.slid_in = false;
         g_toasts.push_back(t);
         g_shown++;
     }
@@ -209,10 +228,15 @@ static void animate(void*)
     float sw, sh;
     screen(sw, sh, g_root);
     double now = H->time_seconds();
+    // BUG-1694: after a long load/freeze stall, snap cards cleanly into place instead of sliding sluggishly or dying off-screen.
+    bool after_stall = g_last_anim_at > 0.0 && (now - g_last_anim_at) > 1.0;
+    g_last_anim_at = now;
     float card_w = card_width(sw);
-    float x_in = std::max(kMargin, sw - card_w - kMargin), x_out = sw + 10.f;
+    float x_in = std::max(kMargin, sw - card_w - right_margin_px()), x_out = sw + 10.f;
     for (size_t i = 0; i < g_toasts.size();) {
         Toast& t = g_toasts[i];
+        if (after_stall && !t.slid_in && (now - t.t0) > kIn)
+            t.t0 = now - kIn;
         double age = now - t.t0;
         if (age > t.life + kOut) {
             remove(t);
@@ -220,18 +244,26 @@ static void animate(void*)
             continue;
         }
         float k; // 0 = out of the screen, 1 = in place (ease out / ease in)
-        if (age < kIn)
-            k = 1.f - (float)std::pow(1.0 - age / kIn, 3);
-        else if (age > t.life)
+        if (age < kIn) {
+            k = after_stall ? 1.f : (1.f - (float)std::pow(1.0 - age / kIn, 3));
+        } else if (age > t.life) {
             k = 1.f - (float)std::pow((age - t.life) / kOut, 2);
-        else
+        } else {
             k = 1.f;
+            t.slid_in = true;
+        }
+        if (k >= 0.99f)
+            t.slid_in = true;
         float want_y = top_of(i, sh);
-        t.y += (want_y - t.y) * 0.25f; // close the gap of a panel that went away
-        if (std::fabs(want_y - t.y) < 0.5f)
+        if (after_stall) {
             t.y = want_y;
+        } else {
+            t.y += (want_y - t.y) * 0.25f; // close the gap of a panel that went away
+            if (std::fabs(want_y - t.y) < 0.5f)
+                t.y = want_y;
+        }
         float x = x_out + (x_in - x_out) * k;
-        sui::set_area(t.w, {x, t.y, x + card_w, t.y + kH});
+        sui::set_area(t.w, {x, t.y, x + card_w, t.y + t.h});
         i++;
     }
 }
