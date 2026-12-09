@@ -509,7 +509,8 @@ static std::vector<Val> g_host_culture;         // guest: cached Host culture se
 static std::map<uint32_t, std::array<uint32_t, 3>> g_host_inst_raw; // local remapped 0x7D inst -> host raw ResourceKey
 static void* g_emp_culture_emp = nullptr;
 static std::map<uint32_t, std::array<uint32_t, 3>> g_emp_culture_orig; // design id -> host raw key for save-strip
-static std::map<uint32_t, std::array<uint32_t, 3>> g_emp_culture_set;  // design id -> remapped key written to emp+0x108
+static std::map<uint32_t, std::array<uint32_t, 3>> g_emp_culture_set;
+static std::map<uint32_t, uint32_t> g_space_guest_own; // BUG-1669 (#7): Guest's own Space edited design per slot  // design id -> remapped key written to emp+0x108
 static std::vector<std::pair<uint32_t, std::array<uint32_t, 3>>> g_emp_save_prev;
 static bool g_emp_save_swapped = false;
 static double g_veh_until = 0, g_veh_at = 0;
@@ -592,6 +593,7 @@ static void emp_culture_session_end()
     g_emp_culture_emp = nullptr;
     g_emp_culture_orig.clear();
     g_emp_culture_set.clear();
+    g_space_guest_own.clear();
     g_emp_save_prev.clear();
     g_host_culture.clear();
     g_host_inst_raw.clear();
@@ -607,6 +609,7 @@ static int space_empire_culture_sync(const std::vector<Val>& want, bool apply)
         g_emp_culture_emp = emp;
         g_emp_culture_orig.clear();
         g_emp_culture_set.clear();
+        g_space_guest_own.clear();
     }
     int n = 0;
     for (const auto& w : want) {
@@ -628,6 +631,22 @@ static int space_empire_culture_sync(const std::vector<Val>& want, bool apply)
             g_civ_seen[w.key] = w.v[0];
             continue;
         }
+        // BUG-1669 (#7): in Space Together, if Host did not change this slot (g_civ_seen matches w.v[0]) and Guest
+        // edited/picked their own building or vehicle design locally, publish Guest's edit to species_line and
+        // preserve it instead of overwriting it back to Host's design.
+        auto seen_it = g_civ_seen.find(w.key);
+        if (seen_it != g_civ_seen.end() && seen_it->second == w.v[0] && cur && cur[0] != 0) {
+            auto own_it = g_space_guest_own.find(w.key);
+            if (own_it != g_space_guest_own.end() && own_it->second == cur[0])
+                continue;
+            if (species::own_ready() && species::set_design(w.key, {cur[0], cur[1], cur[2]})) {
+                g_space_guest_own[w.key] = cur[0];
+                H->log(M, SK_INFO, "designs: Space Together Guest edited design %08X -> %08X synced to species_line (BUG-1669)",
+                       w.key, cur[0]);
+                continue;
+            }
+        }
+        g_space_guest_own.erase(w.key);
         n++;
         if (!apply)
             continue;
@@ -759,6 +778,7 @@ static void civ_reset()
     g_emp_culture_emp = nullptr;
     g_emp_culture_orig.clear();
     g_emp_culture_set.clear();
+    g_space_guest_own.clear();
     g_emp_save_prev.clear();
     g_emp_save_swapped = false;
     g_veh_until = 0;

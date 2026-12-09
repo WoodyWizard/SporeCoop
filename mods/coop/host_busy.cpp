@@ -249,13 +249,15 @@ static void guest_tick(double now)
     if (g_host_busy_fix && g_long_wait_fix) {
         if (guest) {
             uint32_t t = busy_model::guest_timeout_ms(g_view.heard, g_view.last, g_normal_timeout_ms);
-            if ((g_mode == modes::kLoad || editor_coming(now)) && busy_model::kLongWaitMs > t)
+            if ((g_mode == modes::kLoad || editor_coming(now) || world::load_in_progress(now)) &&
+                busy_model::kLongWaitMs > t)
                 t = busy_model::kLongWaitMs;
             g_sess.timeout_ms = t;
         } else if (is_host_role) {
             bool loading = any_guest_loading() || editor_coming(now) ||
                            g_host_now.state == busy_model::State::Editor ||
-                           g_mode == modes::kLoad;
+                           g_mode == modes::kLoad || world::load_in_progress(now) ||
+                           world::recent_share_out(now);
             g_sess.timeout_ms = loading && busy_model::kLongWaitMs > g_normal_timeout_ms ? busy_model::kLongWaitMs
                                                                                         : g_normal_timeout_ms;
         } else {

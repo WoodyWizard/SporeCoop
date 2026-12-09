@@ -21,12 +21,14 @@
 #include "creature_rivals.h"
 #include "creature_rivals_logic.h"
 #include "game.h"
+#include "history.h"
 #include "host_busy.h"
 #include "i18n.h"
 #include "own_progress.h"
 #include "rivals.h"
 #include "settings.h"
 #include "sporekit_game.hpp"
+#include "world_id.h"
 #include "modes.h"
 #include "mouse.h"
 #include "coop_ui.h"
@@ -433,6 +435,8 @@ static int c_continue(void*, int argc, const char* const* argv, SkOut* out)
     return ok ? 0 : 1;
 }
 
+static void install_load_and_cheat_hooks(); // BUG-1672 (#3, #5)
+
 void init(const SkHost* host, SkMod* mod, std::function<void(const std::string&)> feed)
 {
     H = host;
@@ -451,6 +455,7 @@ void init(const SkHost* host, SkMod* mod, std::function<void(const std::string&)
                    "go: load it from the galaxy menu", c_continue, nullptr, SK_CMD_MAIN_THREAD);
     install_intro_hook(); // BUG-0626
     install_save_hook();  // BUG-1413
+    install_load_and_cheat_hooks(); // BUG-1672 (#3, #5)
     H->subscribe(M, SK_EV_DEVICE_LOST, on_device_event, nullptr);  // BUG-1537
     H->subscribe(M, SK_EV_DEVICE_RESET, on_device_event, nullptr); // BUG-1537
 }
@@ -808,6 +813,72 @@ static void install_save_hook()
     if (uintptr_t a = H->sym("SporeCoop::SaveGame_MessageHandler"))
         if (H->hook_create(M, (void*)a, (void*)h_SaveHandler, (void**)&o_SaveHandler) != 0)
             o_SaveHandler = nullptr;
+}
+
+// BUG-1672 (#3, #5): Release-mode cGamePersistenceManager::LoadGame epoch bump & App::cCheatManager::ProcessLine guard
+static bool g_fix_load_game_epoch = true;
+COOP_FIX("core.load_game_epoch", "BUG-1672", g_fix_load_game_epoch,
+         "world: bump world_id stage epoch on direct LoadGame in release mode so same-stage reloads fire kWorldChange");
+static bool g_fix_guest_cheat_guard = true;
+COOP_FIX("core.guest_cheat_guard", "BUG-1672", g_fix_guest_cheat_guard,
+         "world: block gameplay-mutating console cheats on connected guests and sync host setConsequenceTrait");
+static double g_load_started_at = -1000;
+static uint32_t g_load_game_bumps = 0;
+static uint32_t g_cheats_blocked = 0;
+static bool g_cheat_is_guest = false;
+static bool g_cheat_is_host = false;
+
+using LoadGame_t = uintptr_t(SK_THISCALL*)(void*, const void*);
+static LoadGame_t o_LoadGame = nullptr;
+static uintptr_t SK_THISCALL h_LoadGame(void* self, const void* params)
+{
+    if (!game::on_main())
+        return o_LoadGame(self, params);
+    g_load_started_at = H ? H->time_seconds() : 0.0;
+    uintptr_t ret = o_LoadGame(self, params);
+    if (g_fix_load_game_epoch && (ret & 0xFFu)) {
+        auto& tr = world_id::tracker();
+        if (tr.cur.open()) {
+            tr.count = 0xFFFFFFFFu;
+            g_load_game_bumps++;
+            if (H)
+                H->log(M, SK_INFO, "world: LoadGame succeeded, armed immediate kWorldChange epoch bump #%u (BUG-1672)",
+                       g_load_game_bumps);
+        }
+    }
+    return ret;
+}
+
+using ProcessLine_t = uint8_t(SK_THISCALL*)(void*, const char*);
+static ProcessLine_t o_ProcessLine = nullptr;
+static uint8_t SK_THISCALL h_ProcessLine(void* self, const char* line)
+{
+    if (!game::on_main())
+        return o_ProcessLine(self, line);
+    if (g_fix_guest_cheat_guard && g_cheat_is_guest && cheat_blocked_for_guest(line)) {
+        g_cheats_blocked++;
+        if (H)
+            H->log(M, SK_INFO, "world: blocked guest console cheat '%s' (#%u, BUG-1672)",
+                   cheat_first_word_lower(line).c_str(), g_cheats_blocked);
+        if (g_feed)
+            g_feed(i18n::tr("Cheat blocked for guest in multiplayer.",
+                            "Чит заблокирован для гостя в мультиплеере."));
+        return 0;
+    }
+    uint8_t ret = o_ProcessLine(self, line);
+    if (g_fix_guest_cheat_guard && g_cheat_is_host && cheat_is_consequence_trait(line))
+        history::host_sync_now();
+    return ret;
+}
+
+static void install_load_and_cheat_hooks()
+{
+    if (uintptr_t a = H->sym("Simulator::cGamePersistenceManager::LoadGame"))
+        if (H->hook_create(M, (void*)a, (void*)h_LoadGame, (void**)&o_LoadGame) != 0)
+            o_LoadGame = nullptr;
+    if (uintptr_t a = H->sym("App::cCheatManager::ProcessLine"))
+        if (H->hook_create(M, (void*)a, (void*)h_ProcessLine, (void**)&o_ProcessLine) != 0)
+            o_ProcessLine = nullptr;
 }
 
 // tests (BUG-1413): the Save message posted as the pause menu's Save button does (no check of the mod's)
@@ -1244,7 +1315,12 @@ void reset_shares()
 // The player's own coop.load stays. (g_deferred and g_via_menu are defined further down.)
 static void drop_share_loads();
 
-void on_session_end() { drop_share_loads(); }
+void on_session_end()
+{
+    g_cheat_is_guest = false;
+    g_cheat_is_host = false;
+    drop_share_loads();
+}
 LIFECYCLE_HOOK("world.session", lifecycle::kSessionEnd, -12, [](const lifecycle::Ctx&) { on_session_end(); }, false); // C2 (BUG-1141): end_session
 
 bool share_waits_for_planet()
@@ -1989,14 +2065,15 @@ static void via_menu_tick()
 }
 
 
-// a received world waits while the player is in an editor; loaded 2 s after it is back in a stage
+// a received world waits while the player is in an editor; loaded once the stage settles after editor exit (BUG-1687 #7)
 static void deferred_tick()
 {
     if (!g_deferred.on)
         return;
     uint32_t mode = game::mode_id();
     double now = H->time_seconds();
-    if (mode == modes::kEditor || mode == modes::kEdit || mode == modes::kLoad) {
+    if (mode == modes::kEditor || mode == modes::kEdit || mode == modes::kLoad || g_via_menu.on ||
+        game::leaving_stage() || save_busy()) {
         g_deferred.back_since = 0;
         return;
     }
@@ -2004,7 +2081,12 @@ static void deferred_tick()
         g_deferred.back_since = now;
         return;
     }
-    if (now - g_deferred.back_since < 2.0)
+    // BUG-1687 (#7): allow the editor exit / avatar rebuild to settle (3 s minimum, up to 15 s while
+    // avatar_swap_settling or cinematic is active) so Creature->Tribe loads never race with editor return.
+    double waited = now - g_deferred.back_since;
+    if (waited < 3.0)
+        return;
+    if (waited < 15.0 && (creations::avatar_swap_settling(now) || cinematic_playing()))
         return;
     Deferred d = g_deferred;
     g_deferred = Deferred{};
@@ -2015,6 +2097,21 @@ static void deferred_tick()
         g_feed(std::string(i18n::tr("loading ", "Загрузка: ")) + what + "...");
     else
         g_feed(what + i18n::tr(" could not be loaded: ", ": не удалось загрузить - ") + err);
+}
+
+bool load_in_progress(double now)
+{
+    return load_queued() || (g_load_started_at > 0 && now - g_load_started_at < 30.0);
+}
+
+bool recent_share_out(double now)
+{
+    if (!g_out.empty() || !g_pending.empty())
+        return true;
+    for (const auto& [peer, t] : g_share_asked)
+        if (now - t < 60.0)
+            return true;
+    return false;
 }
 
 static void drop_share_loads()
@@ -2190,6 +2287,9 @@ static void queue_slot_cache_sync(const slotfs::Marker& m)
 
 void slot_tick(bool guest)
 {
+    g_cheat_is_guest = guest;
+    if (guest)
+        g_cheat_is_host = false;
     double now = H->time_seconds();
     if (now < g_sw.next)
         return;
@@ -2480,6 +2580,8 @@ void guest_tick()
 
 void tick(net::Session& s)
 {
+    g_cheat_is_host = s.connected() && s.role() == net::Role::Host;
+    g_cheat_is_guest = s.connected() && s.role() == net::Role::Client;
     update_rivals_editor_tracker();
     if (g_sw.m.coop && !g_sw.slot.empty() && !g_sw.m.host.empty() && g_sw.m.host != s.name_of(0))
         warn_role_swap_copy_state(g_sw.slot, g_sw.m.host);
@@ -2906,6 +3008,8 @@ static bool in_stage(uint32_t m)
 // Present and the menu's planet faulted (docs/re/space.md 8.3).
 bool load_slot(const std::wstring& slot, const std::string& planet_file, std::string& err, const std::string& share_host)
 {
+    if (H)
+        g_load_started_at = H->time_seconds(); // BUG-1687 (#7): arm keepalive grace before blocking load
     if (!H->sym("Resource::GetDatabaseByID") || !H->sym("Simulator::cGamePersistenceManager::LoadGameByName")) {
         err = "load symbols missing";
         return false;

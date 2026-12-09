@@ -815,9 +815,50 @@ bool captain_kind_on(uint8_t kind)
     return (kind == kKindHostProps && g_captain_props_fix) || (kind == kKindCaptain && g_partner_captain_fix);
 }
 
+static Key g_guest_space_cap_key;
+static uint32_t g_guest_space_cap_hash, g_guest_space_cap_mode;
+static double g_guest_space_cap_next;
+
+static void guest_space_captain_tick(double now)
+{
+    if (!g_partner_captain_fix || !C.sess || !C.sess->connected() || is_host()) {
+        g_guest_space_cap_key = {};
+        g_guest_space_cap_hash = 0;
+        g_guest_space_cap_mode = 0;
+        g_guest_space_cap_next = 0;
+        return;
+    }
+    uint32_t m = game::mode_id();
+    bool back = m == modes::kSpace && g_guest_space_cap_mode != modes::kSpace;
+    g_guest_space_cap_mode = m;
+    if (m != modes::kSpace)
+        return;
+    if (!back && now < g_guest_space_cap_next)
+        return;
+    g_guest_space_cap_next = now + (back ? 2.0 : 15.0);
+    Key cap = empire_captain();
+    if (!cap.instance || !captain::is_creature(cap.type, cap.group) || is_host_captain_key(cap))
+        return;
+    // BUG-1669 (#7): when Guest edits/saves their own Captain in Space Together (or Rivals), push the
+    // updated captain bundle to Host (who relays it to other Guests) instead of keeping it one-way Host->Guest.
+    std::vector<uint8_t> cap_data;
+    uint32_t cap_hash = 0;
+    if (!build_captain_bundle(cap, cap_data, cap_hash) || cap_data.empty())
+        return;
+    if (cap == g_guest_space_cap_key && cap_hash == g_guest_space_cap_hash)
+        return;
+    g_guest_space_cap_key = cap;
+    g_guest_space_cap_hash = cap_hash;
+    send_bundle(0, C.sess->my_id(), (Kind)kKindCaptain, cap_hash, cap_data);
+    g_cap_out++;
+    H->log(M, SK_INFO, "creations: Space Guest captain %08X (%u bytes) sent to host (BUG-1669)", cap.instance,
+           (unsigned)cap_data.size());
+}
+
 void captain_tick(double now)
 {
     lists_tick(now);
+    guest_space_captain_tick(now);
     apply_host_space_captain();
     send_captain(now);
     if (game::mode_id() != modes::kScenario || !g_partner_captain_fix)

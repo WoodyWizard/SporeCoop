@@ -6,10 +6,53 @@
 #include <string>
 #include <vector>
 
+#ifndef SPORECOOP_WORLD_PORTABLE_ONLY
 #include "net/session.h"
 #include "sporekit.h"
+#endif
 
 namespace world {
+
+// BUG-1672 (#3): Guest console cheat guard policy (portable helpers for hooks and unit tests).
+inline std::string cheat_first_word_lower(const char* line)
+{
+    std::string out;
+    if (!line)
+        return out;
+    const char* p = line;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+        ++p;
+    while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && *p != ';' && out.size() < 64) {
+        char c = *p++;
+        if (c >= 'A' && c <= 'Z')
+            c = (char)(c - 'A' + 'a');
+        out.push_back(c);
+    }
+    return out;
+}
+inline bool cheat_blocked_for_guest(const char* line)
+{
+    std::string cmd = cheat_first_word_lower(line);
+    if (cmd.empty())
+        return false;
+    static const char* const kBlocked[] = {
+        "moremoney",          "adddna",         "spacecreate",  "unlocksuperweapons",
+        "refillmotives",      "setconsequencetrait", "levels",  "evoadvantage",
+        "freedom",            "settime",        "rename",       "setarchetype",
+        "setcapital",         "capturecity",    "destroycity",  "addspice",
+        "givespice",          "unlockall",      "killallhints",
+    };
+    for (const char* b : kBlocked)
+        if (cmd == b)
+            return true;
+    return false;
+}
+inline bool cheat_is_consequence_trait(const char* line)
+{
+    return cheat_first_word_lower(line) == "setconsequencetrait";
+}
+
+#ifndef SPORECOOP_WORLD_PORTABLE_ONLY
 
 void init(const SkHost* host, SkMod* mod, std::function<void(const std::string&)> feed);
 // host: queue the current save folder for a guest (optionally save the game first)
@@ -61,6 +104,10 @@ void reset_shares();
 void on_session_end();
 // guest: a world load waits (for the galaxy menu or for an editor to close): no own editor now
 bool load_queued();
+// BUG-1687 (#7): true while a world load is queued or recently initiated (for UDP keepalive grace during blocking kLoad)
+bool load_in_progress(double now);
+// BUG-1687 (#7): true on Host while any share is in flight or completed within the last 60 s (Guest may be in blocking load)
+bool recent_share_out(double now);
 extern bool g_share_reset_fix; // tests: `coop.fix core.share_reset off` = the old behaviour
 // host: stream queued transfers (call every frame)
 void tick(net::Session& s);
@@ -160,5 +207,7 @@ std::string current_game_key();
 // BUG-0225: called after a received world was written into a slot (lower-case dir, UTF-8, no
 // trailing '\'): the game that was in that slot no longer exists as it was
 void set_slot_replaced_hook(void (*fn)(const std::string& dir));
+
+#endif // SPORECOOP_WORLD_PORTABLE_ONLY
 
 } // namespace world

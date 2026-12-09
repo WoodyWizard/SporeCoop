@@ -3456,13 +3456,21 @@ static double g_cell_rebuild_at, g_cell_last_rebuild;
 static double g_cell_since;
 static uint64_t g_cell_since_frame;
 static uint32_t g_cell_epoch_seen = 0xFFFFFFFFu;
+static bool g_cell_was_in_cell, g_cell_in_editor, g_cell_adopt_after_editor; // BUG-1686 (#3)
+static double g_cell_editor_back_at;
 static void apply_own_cell()
 {
     uint8_t* s = cell_S();
     uint8_t* g = modes::cell_game();
     if (!s || !g)
         return;
+    g_cell_was_in_cell = true;
     double now = H->time_seconds();
+    if (g_cell_in_editor) {
+        g_cell_in_editor = false;
+        g_cell_adopt_after_editor = true;
+        g_cell_editor_back_at = now;
+    }
     if (uint32_t e = game::stage_epoch(modes::kCell); e != g_cell_epoch_seen) {
         g_cell_epoch_seen = e;
         g_cell_since = now;
@@ -3470,6 +3478,7 @@ static void apply_own_cell()
         // BUG-0349: a new Cell world: its avatar has the world's model again
         g_cell_set = {};
         g_cell_rebuilding = false;
+        g_cell_adopt_after_editor = false;
     }
     if (g_cell_rebuilding) { // wait for the new avatar with the new model, then join the partner
         uint8_t* av = modes::cell_at(*(uint32_t*)(g + 0x411C));
@@ -3484,8 +3493,30 @@ static void apply_own_cell()
     }
     if (now - g_cell_since < 5.0 || H->frame_index() - g_cell_since_frame < 150)
         return;
-    Key k = own_key_here(kCell);
     Key cur = cell_key();
+    // BUG-1686 (#3): when Guest returns from Cell Editor with a newly evolved cell model, adopt cur as Guest's
+    // active choice instead of reverting s+0x10 back to the pre-evolution cell or Host's cell.
+    if (g_cell_adopt_after_editor) {
+        bool guest = C.sess && C.sess->role() == net::Role::Client;
+        Key hk = player_key(0, kCell);
+        Key ho = player_orig(0, kCell);
+        bool is_host_key = (hk.instance && cur == hk) || (ho.instance && cur == ho);
+        if (guest && !one_creature() && cur.instance && !(cur == g_cell_set) && !is_host_key) {
+            g_choice[kCell] = cur;
+            g_chosen[kCell] = true;
+            g_choice_epoch[kCell] = choice_epoch_now(kCell);
+            g_cell_set = cur;
+            g_replace_pending[kCell] = false;
+            g_cell_adopt_after_editor = false;
+            g_last_check = 0; // immediately rescan and upload the evolved cell
+            H->log(M, SK_INFO, "creations: adopted evolved Guest cell %08X after Cell Editor exit (BUG-1686)", cur.instance);
+            return;
+        }
+        if (now - g_cell_editor_back_at < 1.5)
+            return;
+        g_cell_adopt_after_editor = false;
+    }
+    Key k = own_key_here(kCell);
     uint8_t* av = modes::cell_at(*(uint32_t*)(g + 0x411C));
     uint32_t live_av = av ? *(uint32_t*)(av + 0xFC) : 0u;
     bool force_replace = g_replace_pending[kCell];
@@ -3601,11 +3632,22 @@ static void prebake_tick(const Key& k, double now, double seen_for)
 
 static void apply_own_avatar()
 {
-    if (game::mode_id() == modes::kCell && C.sess && C.sess->connected()) {
+    uint32_t m = game::mode_id();
+    if (m == modes::kEditor || m == modes::kEdit) {
+        if (g_cell_was_in_cell)
+            g_cell_in_editor = true;
+        return;
+    }
+    if (m != modes::kCell && m != modes::kLoad) {
+        g_cell_was_in_cell = false;
+        g_cell_in_editor = false;
+        g_cell_adopt_after_editor = false;
+    }
+    if (m == modes::kCell && C.sess && C.sess->connected()) {
         apply_own_cell();
         return;
     }
-    if (game::mode_id() != modes::kCreature || !C.sess || !C.sess->connected() || !a_SetSpecies)
+    if (m != modes::kCreature || !C.sess || !C.sess->connected() || !a_SetSpecies)
         return;
     void* av = game::avatar();
     Key k = own_key_here(kCreature);
