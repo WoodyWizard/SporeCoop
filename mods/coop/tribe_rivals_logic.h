@@ -1268,7 +1268,23 @@ enum class CustomOp : uint8_t {
     Immunity = 5,     // host -> all (BUG-1571): player_id, value = remaining shield seconds (0 = none), tools_mask bit 0 = wiping
     SellTool = 6,     // guest -> host (BUG-1580): sell tool hut `value` (1..9) from own tribe and refund food
     ChiefRespawn = 7, // host -> guest (BUG-1580): player_id, value = remaining KO seconds (0 = recovered), tools_mask bit 0 = ko
+    LocalHint = 8,    // host -> guest (BUG-1644): per-player hint notice (1 = Rivals diplomacy, 2 = main hut protected)
 };
+
+// BUG-1644: Verified Spore Tribe relationship event IDs (Ghidra 2026-12-09 GOG 2024):
+//   0x0530CF07 = Social performance / Fireworks
+//   0x0530CF06 = GiftFood (food gift basket delivered or picked up in BT_GiftFood / BT_BundleNodeTick)
+//   0x0530CF02 = RaidFood (food stolen from food mat in BT_BundleNodeTick 0x00DBCEFC)
+constexpr uint32_t kRelEventIdSocial = 0x0530CF07u;
+constexpr uint32_t kRelEventIdGift = 0x0530CF06u;
+constexpr uint32_t kRelEventIdRaidFood = 0x0530CF02u;
+
+inline bool is_tribe_gift_or_social_event(uint32_t event_id)
+{
+    return event_id == kRelEventIdSocial || event_id == kRelEventIdGift;
+}
+
+inline bool is_tribe_raid_food_event(uint32_t event_id) { return event_id == kRelEventIdRaidFood; }
 
 struct FoodSyncMsg {
     CustomOp op = CustomOp::FoodTotal;

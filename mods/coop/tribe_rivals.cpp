@@ -152,8 +152,9 @@ constexpr uint32_t kHutNoun = 0x1E4DAAEu;
 constexpr uint32_t kToolNoun = 0x18C8F0Cu;
 constexpr uint32_t kFoodMatNoun = 0x0629BAFEu; // BUG-1573: cTribe +0x260 mpFoodMat (action 0x21 RaidFood)
 constexpr uint32_t kGameBundleNoun = 0x018C431Cu; // cGameBundle food bundle on a tribe's food mat (container at +0x128)
-constexpr uint32_t kRelEventSocial = 0x0530CF07u;
-constexpr uint32_t kRelEventGift = 0x0530CF02u;
+constexpr uint32_t kRelEventSocial = kRelEventIdSocial;     // 0x0530CF07u
+constexpr uint32_t kRelEventGift = kRelEventIdGift;         // 0x0530CF06u (BUG-1644: was wrongly 0x0530CF02u RaidFood!)
+constexpr uint32_t kMsgFlyingFishDrop = 0x060C7AC7u;        // BUG-1661: Swarm effect 0x3F370771 fish drop callback
 constexpr uint32_t kMsgPopDestroyed = 0x05C80207u; // BUG-1571: TribeGame_GoalListener PopDestroyed -> TRG_PRE_PopDestroyed
 constexpr uint32_t kMsgHutDestroyed = 0x058BADDDu; // BUG-1571: TribeGame_GoalListener HutDestroyed -> TRG_PRE_HutDestroyed
 constexpr uintptr_t kProfKeyOff = 0x504;
@@ -558,7 +559,28 @@ static uint32_t g_wipes_recovered = 0;
 static uint32_t g_immune_blocked = 0;
 static uint32_t g_immune_broken = 0;
 static uint32_t g_foodmat_blocked = 0;
-static double g_last_hut_floor_notice = 0.0;
+static double g_last_hut_floor_notice[rivals::kMaxPlayers] = {};
+static double g_last_pvp_social_hint[rivals::kMaxPlayers] = {};
+
+static void host_send_local_hint(uint8_t pid, int32_t hint_id)
+{
+    if (!rivals::valid_player(pid))
+        return;
+    if (pid == 0) {
+        if (hint_id == 1)
+            local_notice(i18n::tr(
+                "To ally with another player in Rivals, use the Rivals Diplomacy panel.",
+                "Чтобы заключить союз с другим игроком в Соперниках, используйте панель дипломатии Rivals."));
+        else if (hint_id == 2)
+            local_notice(i18n::tr("Rival main hut is protected from destruction (attacks raid food instead)."));
+        return;
+    }
+    if (!is_host())
+        return;
+    net::Writer w;
+    write_food_sync(w, {CustomOp::LocalHint, pid, hint_id, 0});
+    rivals::send_faction_to(pid, rivals::Stage::Tribe, wire::rivals_faction::SK_STAGE_CUSTOM, w);
+}
 
 bool wipe_recovery_active() { return active() && g_wipe_recovery_fix; }
 
@@ -880,11 +902,11 @@ static int SK_THISCALL h_HutTD(void* comb, float dmg, uint32_t pol, int type, co
                 }
             }
             if (clamped <= 0.0f) {
-                if (g_tribe_polish_fix && war && rivals::valid_player(ao) && rivals::valid_player(vo) && ao == 0) {
+                if (g_tribe_polish_fix && war && rivals::valid_player(ao) && rivals::valid_player(vo)) { // BUG-1644: guests too
                     double now = H ? H->time_seconds() : 0.0;
-                    if (now - g_last_hut_floor_notice >= 30.0) {
-                        g_last_hut_floor_notice = now;
-                        local_notice(i18n::tr("Rival main hut is protected from destruction (attacks raid food instead)."));
+                    if (now - g_last_hut_floor_notice[ao] >= 30.0) {
+                        g_last_hut_floor_notice[ao] = now;
+                        host_send_local_hint(ao, 2);
                     }
                 }
                 return 0;
@@ -932,6 +954,13 @@ using GoalListener_t = bool(SK_THISCALL*)(void*, uint32_t, void*);
 static GoalListener_t o_TribeGoalListener = nullptr;
 static bool SK_THISCALL h_TribeGoalListener(void* self, uint32_t msg_id, void* data)
 {
+    // BUG-1661: Suppress Guest-side duplicate Flying Fish bundle spawns from Swarm effect 0x3F370771; Host spawns authoritatively.
+    if (msg_id == kMsgFlyingFishDrop) {
+        if (is_guest() && tribe::active() && !tribe::local_play())
+            return false;
+        if (is_host() && tribe::active())
+            tribe::note_host_flying_fish_drop();
+    }
     if (wipe_recovery_active() && (msg_id == kMsgPopDestroyed || msg_id == kMsgHutDestroyed)) {
         void* victim = (msg_id == kMsgHutDestroyed && data && skg::readable(data, 0x0C)) ? F<void*>(data, 0x08) : nullptr;
         bool victim_is_player =
@@ -1164,35 +1193,50 @@ static void apply_rel_internal(void* mgr, uint32_t polA, uint32_t polB, NpcRel w
 }
 
 static void host_sync_npc_rels_to_guests();
-static double g_last_pvp_social_hint = 0.0;
+static void host_send_food(uint8_t pid, bool force = false);
 
 static float SK_THISCALL h_ApplyRel(void* mgr, uint32_t polA, uint32_t polB, uint32_t eventId, float scale)
 {
     float res = o_ApplyRel(mgr, polA, polB, eventId, scale);
-    if (!g_in_internal_rel && active() && is_host() && scale > 0.0f &&
-        (eventId == kRelEventSocial || eventId == kRelEventGift)) {
-        uint8_t actor = owner_of_pol(polB);
-        uint8_t target_owner = owner_of_pol(polA);
-        if (rivals::valid_player(actor) && target_owner == kNoOwner && polA != 0) {
-            int32_t gain = (eventId == kRelEventSocial) ? kInfluenceMusicGain : kInfluenceGiftGain;
-            rivals::grant_influence(actor, gain, eventId == kRelEventSocial ? "tribe music" : "tribe gift");
-            g_inf_earned++;
-            int lvl = rel_level_of(mgr, rel_value(mgr, polA, polB));
-            NpcRel prev = g_npc_rels.get(actor, polA);
-            NpcRel next = rel_from_game_level(lvl, false);
-            g_npc_rels.set(actor, polA, next);
-            if (actor != 0 && prev != NpcRel::Allied && next == NpcRel::Allied)
-                history::record_tribe_outcome(actor, true);
-            if (g_tribe_alliance_sync_fix && next != prev)
-                host_sync_npc_rels_to_guests();
-        } else if (g_tribe_alliance_sync_fix && rivals::valid_player(actor) && rivals::valid_player(target_owner) &&
-                   actor != target_owner && actor == 0 && !rivals::allied(actor, target_owner)) {
-            double now = H ? H->time_seconds() : 0.0;
-            if (now - g_last_pvp_social_hint >= 8.0) {
-                g_last_pvp_social_hint = now;
-                local_notice(i18n::tr(
-                    "To ally with another player in Rivals, use the Rivals Diplomacy panel.",
-                    "Чтобы заключить союз с другим игроком в Соперниках, используйте панель дипломатии Rivals."));
+    if (!g_in_internal_rel && active() && is_host()) {
+        // BUG-1644: Host or Guest food-mat RaidFood (0x0530CF02) against a rival player must break PvP shield
+        // and enforce kRaidFoodFloor so Host cannot raid food freely under shield or below the 10-food floor.
+        if (is_tribe_raid_food_event(eventId)) {
+            uint8_t actor = owner_of_pol(polB);
+            uint8_t target_owner = owner_of_pol(polA);
+            if (rivals::valid_player(actor) && rivals::valid_player(target_owner) && actor != target_owner) {
+                note_pvp_aggression(actor, target_owner);
+                if (g_wipe_recovery_fix) {
+                    if (void* vt = tribe_of_player(target_owner); vt && tribe_food(vt) < kRaidFoodFloor) {
+                        tribe_set_food(vt, kRaidFoodFloor);
+                        if (target_owner != 0)
+                            host_send_food(target_owner, true);
+                    }
+                }
+            }
+        }
+        if (scale > 0.0f && is_tribe_gift_or_social_event(eventId)) {
+            uint8_t actor = owner_of_pol(polB);
+            uint8_t target_owner = owner_of_pol(polA);
+            if (rivals::valid_player(actor) && target_owner == kNoOwner && polA != 0) {
+                int32_t gain = (eventId == kRelEventSocial) ? kInfluenceMusicGain : kInfluenceGiftGain;
+                rivals::grant_influence(actor, gain, eventId == kRelEventSocial ? "tribe music" : "tribe gift");
+                g_inf_earned++;
+                int lvl = rel_level_of(mgr, rel_value(mgr, polA, polB));
+                NpcRel prev = g_npc_rels.get(actor, polA);
+                NpcRel next = rel_from_game_level(lvl, false);
+                g_npc_rels.set(actor, polA, next);
+                if (actor != 0 && prev != NpcRel::Allied && next == NpcRel::Allied)
+                    history::record_tribe_outcome(actor, true);
+                if (g_tribe_alliance_sync_fix && next != prev)
+                    host_sync_npc_rels_to_guests();
+            } else if (g_tribe_alliance_sync_fix && rivals::valid_player(actor) && rivals::valid_player(target_owner) &&
+                       actor != target_owner && !rivals::allied(actor, target_owner)) { // BUG-1644: guests too
+                double now = H ? H->time_seconds() : 0.0;
+                if (now - g_last_pvp_social_hint[actor] >= 8.0) {
+                    g_last_pvp_social_hint[actor] = now;
+                    host_send_local_hint(actor, 1);
+                }
             }
         }
     }
@@ -1684,7 +1728,7 @@ static void host_broadcast_assign()
     rivals::broadcast_faction(rivals::Stage::Tribe, wire::rivals_faction::SK_ASSIGN, w);
 }
 
-static void host_send_food(uint8_t pid, bool force = false)
+static void host_send_food(uint8_t pid, bool force)
 {
     if (!is_host() || !active() || pid == 0 || !rivals::valid_player(pid))
         return;
@@ -2355,6 +2399,14 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                        "tribe_rivals: rejected positive FoodDelta (%+d) from player %u outside editor/grace window (H13-2)",
                        (int)m.value, (unsigned)from);
             }
+        } else if (is_guest() && from == 0 && m.op == CustomOp::LocalHint && m.player_id == my_id()) {
+            // BUG-1644: Per-player local hint sent by Host for PvP social/main-hut floor feedback.
+            if (m.value == 1)
+                local_notice(i18n::tr(
+                    "To ally with another player in Rivals, use the Rivals Diplomacy panel.",
+                    "Чтобы заключить союз с другим игроком в Соперниках, используйте панель дипломатии Rivals."));
+            else if (m.value == 2)
+                local_notice(i18n::tr("Rival main hut is protected from destruction (attacks raid food instead)."));
         } else if (is_guest() && from == 0 && m.op == CustomOp::ChiefRespawn && rivals::valid_player(m.player_id)) {
             double now = H ? H->time_seconds() : 0.0;
             bool now_ko = (m.tools_mask & 1u) != 0 && m.value > 0;
@@ -3525,7 +3577,10 @@ static void reset_runtime(bool restore_game)
     g_last_chief_ko_tx = 0.0;
     g_last_peace_ai_tick = 0.0;
     g_last_guest_sp_sync = 0.0;
-    g_last_hut_floor_notice = 0.0;
+    for (int i = 0; i < rivals::kMaxPlayers; i++) {
+        g_last_hut_floor_notice[i] = 0.0;
+        g_last_pvp_social_hint[i] = 0.0;
+    }
     g_guest_assign.clear();
     g_guest_npc_rels.clear();
     g_orig_pt = nullptr;

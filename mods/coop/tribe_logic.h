@@ -517,6 +517,8 @@ constexpr uint8_t kCmdSocialPlay = 5;   // MSG_TRIBE_CMD sub-kind: guest plays i
 constexpr uint8_t kAnimTribeSocial = 22; // MSG_TRIBE_ANIM sub-kind: host -> guest Tribal social session state sync
 constexpr uint8_t kAnimPenEggs = 23;     // MSG_TRIBE_ANIM sub-kind: host -> guest domesticated pen + egg basket food (BUG-1660)
 constexpr uint8_t kAnimToolPose = 24;    // MSG_TRIBE_ANIM sub-kind: host -> guest tool shack move/rotate pose (BUG-1662)
+constexpr uint8_t kAnimTribeCombat = 25; // MSG_TRIBE_ANIM sub-kind: host -> guest combat weapon status & real cooldowns (BUG-1683, BUG-1643)
+constexpr uint8_t kAnimTribeTraps = 26;  // MSG_TRIBE_ANIM sub-kind: host -> guest visual trap positions (BUG-1643)
 
 // ChooseInputActionID (0xCCF130) returns 0x2B ("Select your Chieftain to socialize!") when clicking a neutral/friendly
 // NPC villager in Social Mode if playerTribe->mpLeader (+0x11C) is not selected. In Together co-op, the host owns the
@@ -530,10 +532,33 @@ inline int choose_social_override(bool fix, bool active, bool rivals, int raw_ac
     return raw_action;
 }
 
-// TribeAbilities (0x0169DE64) instrument slots 3/4/5 -> cTribeTool specialized tool types 4/5/6 (Didgeridoo/Maracas/Horn).
+// TribeAbilities (0x0169DE64) slots 0..5 -> cTribeTool specialized tool types 1..6:
+//   0..2 = weapons (Axe 1, Spear 2, Torch 3, BUG-1683)
+//   3..5 = instruments (Didgeridoo 4, Maracas 5, Horn 6, BUG-1561)
+inline int tribe_tool_for_ability_slot(uint32_t slot)
+{
+    return slot <= 5u ? (int)(slot + 1u) : 0;
+}
+
 inline int instrument_tool_for_slot(uint32_t slot)
 {
     return slot == 3 ? 4 : slot == 4 ? 5 : slot == 5 ? 6 : 0;
+}
+
+inline int weapon_tool_for_slot(uint32_t slot)
+{
+    return slot <= 2u ? (int)(slot + 1u) : 0;
+}
+
+// AbilityBar_Status (0xD49220 -> 0xD1FB30) return code for Tribe weapon slots 0..2 on a guest (BUG-1683):
+// 0 = usable (in combat with matching weapon & ready), 0xF = in combat on cooldown, 0xE = no member in combat with weapon.
+inline uint32_t tribe_weapon_ability_status(bool fix, bool has_in_combat_match, bool any_ready)
+{
+    if (!fix)
+        return 1;
+    if (!has_in_combat_match)
+        return 0xEu;
+    return any_ready ? 0u : 0xFu;
 }
 
 // AbilityBar_Status (0xD49220 -> 0xD1FB30) return code for Tribe instrument slots 3..5 on a guest during a synced
@@ -851,6 +876,39 @@ inline double consequence_guard_cooldown(float native_recharge_sec)
     if (std::isfinite(native_recharge_sec) && native_recharge_sec >= 2.0f)
         return std::min<double>((double)native_recharge_sec, 300.0);
     return ConsCooldowns::kMinGuardSec;
+}
+
+// BUG-1677 / BUG-1660 / BUG-1643: Citizen actions / BT nodes where a Guest rival tribe citizen on Host needs
+// IsPlayerOwned spoofed to its own tribe (never during knockout 0x05CA7FA7).
+inline bool should_spoof_rivals_citizen_bt(int active_action, uint32_t bt_node)
+{
+    if (bt_node == 0x05CA7FA7u) // chieftain knockout: never spoof
+        return false;
+    if (active_action == 22 || active_action == 9 || active_action == 15 || active_action == 7 ||
+        active_action == 10 || active_action == 27)
+        return true;
+    if (bt_node == 0x05218BB3u || bt_node == 0x0462855Eu) // BT_Combat / BT_GiftFood
+        return true;
+    return false;
+}
+
+// BUG-1677: Realign hut state decision comparing Host and Guest kFlDown bits.
+enum class HutRealignAction : uint8_t {
+    None = 0,
+    Fell = 1,       // Host down, Guest up -> fell hut (with neutral attacker in Tribe Rivals)
+    RevertUp = 2,   // Host up, Guest down -> restore hut combat state 0 + health (Host reloaded save)
+};
+
+inline HutRealignAction decide_hut_realign(bool fix_hut_fall, bool host_down, bool local_down, bool is_player_hut,
+                                           bool keep_own_hut)
+{
+    if (!fix_hut_fall)
+        return HutRealignAction::None;
+    if (host_down && !local_down)
+        return (is_player_hut && keep_own_hut) ? HutRealignAction::None : HutRealignAction::Fell;
+    if (!host_down && local_down)
+        return HutRealignAction::RevertUp;
+    return HutRealignAction::None;
 }
 
 } // namespace tribe_logic
