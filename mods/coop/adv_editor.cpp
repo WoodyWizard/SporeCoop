@@ -11,6 +11,7 @@
 #include <unordered_map>
 
 #include "adv_editor_logic.h"
+#include "adventure_logic.h"
 #include "call_guard.h"
 #include "fixes.h"
 #include "game.h"
@@ -21,10 +22,14 @@
 
 namespace adv_editor {
 
-// ---------------- COOP_FIX switch ----------------
+// ---------------- COOP_FIX switches ----------------
 static bool g_shared_editor_fix = true;
 COOP_FIX("adventure.shared_editor", "BUG-0863", g_shared_editor_fix,
-         "adventure: shared Adventure Editor (host-authoritative placements, transforms, acts, captain, leases, per-player Undo/Redo)");
+         "adventure: shared Adventure Editor (leader-authoritative placements, transforms, acts, captain, leases, per-player Undo/Redo)");
+
+static bool g_editor_full_fix = true;
+COOP_FIX("adventure.editor_full", "BUG-1653 BUG-1671", g_editor_full_fix,
+         "adventure: sync all GA Editor subsystems (terrain/paint/colors/flora/music, acts/goals/cast/dialogue/waypoints/metadata, Test Play) and guest-to-guest editing without host");
 
 // ---------------- Verified GOG 2024 Layout Constants ----------------
 constexpr uintptr_t kResCaptainOff = 0x130;
@@ -64,6 +69,8 @@ typedef void(SK_THISCALL* CommitHistory_t)(void* data);
 typedef void(SK_THISCALL* EditHistoryOp_t)(void* hist);
 typedef bool(SK_THISCALL* EditHistoryCan_t)(void* hist);
 typedef void(SK_THISCALL* Save_t)(void* data, bool save_as);
+typedef void(SK_THISCALL* TerraformCommitHistory_t)(void* tf);
+typedef void(SK_THISCALL* SwitchToPlayMode_t)(void* sm, uint32_t arg1);
 
 static CreateMarker_t o_CreateMarker;
 static CloneMarker_t o_CloneMarker;
@@ -78,6 +85,8 @@ static EditHistoryOp_t o_Redo;
 static EditHistoryCan_t o_CanUndo;
 static EditHistoryCan_t o_CanRedo;
 static Save_t o_Save;
+static TerraformCommitHistory_t o_TerraformCommitHistory;
+static SwitchToPlayMode_t o_SwitchToPlayMode;
 
 static uintptr_t a_ScenarioModePtr;
 static uintptr_t a_SwitchToEditMode;
@@ -90,6 +99,27 @@ static uintptr_t a_GetClass;
 static uintptr_t a_CreateClass;
 static uintptr_t a_CanSave;
 static uintptr_t a_EditHistorySingleton;
+// BUG-1671 verified GOG 2024 serialization & scene rebuild addresses
+static uintptr_t a_TerraformWriteProps;
+static uintptr_t a_TerraformLoadProps;
+static uintptr_t a_TerraformApplyChanges;
+static uintptr_t a_ResourceWrite;
+static uintptr_t a_ResourceRead;
+static uintptr_t a_ClearScene;
+static uintptr_t a_PrepareReload;
+static uintptr_t a_RebuildScene;
+static uintptr_t a_PostReload;
+static uintptr_t a_RefreshUI;
+static uintptr_t a_SelectionPtr;
+static uintptr_t a_PropertyListCtor;
+static uintptr_t a_PropertyListWrite;
+static uintptr_t a_PropertyListRead;
+static uintptr_t a_MemoryStreamCtor;
+static uintptr_t a_MemoryStreamSetOption;
+static uintptr_t a_MemoryStreamGetData;
+static uintptr_t a_FixedMemoryStreamCtor;
+static uintptr_t a_UpdateModels;
+static uintptr_t a_AppMessageMgrGet;
 
 // Echo & re-entrancy guards
 static bool g_applying = false;
@@ -142,25 +172,71 @@ enum class NativeJobKind : uint8_t {
     ApplyOp = 2,
     ApplyPreview = 3,
     DeleteSlot = 4,
+    ApplyResourceBlob = 5,
+    ApplyTerraformBlob = 6,
+    EnterTestPlay = 7,
 };
 struct NativeJob {
     NativeJobKind kind = NativeJobKind::ApplyOp;
     wire::adv_editor::OpApplied applied;
     wire::adv_editor::DragPreview preview;
     uint32_t slot_idx = 0;
+    std::vector<uint8_t> blob;
 };
 static std::deque<NativeJob> g_native_jobs;
 static bool g_native_drain_queued = false;
 
+// Deterministic leader election & full blob sync state (BUG-1653 / BUG-1671)
+static adventure::PeerElection g_ed_election; // maintained on Host (peer 0) even outside Edit Mode
+static uint8_t g_ed_leader_id = adventure::kNoLeader;
+static wire::Key3 g_ed_presence_dk;
+static bool g_ed_presence_active = false;
+static double g_ed_last_presence = -1e9;
+static uint32_t g_blob_seq = 0;
+static adv_editor_ext::BlobAssembler g_blob_assembler;
+
 // Diagnostics counters
 static uint32_t g_ops_tx = 0, g_ops_rx = 0, g_snaps_tx = 0, g_snaps_rx = 0;
 static uint32_t g_previews_tx = 0, g_previews_rx = 0, g_rejects_rx = 0, g_leases_tx = 0;
+static uint32_t g_blobs_tx = 0, g_blobs_rx = 0, g_test_plays = 0;
 
 // ---------------- Helpers ----------------
 static bool connected() { return C.sess && C.sess->connected(); }
 static bool is_host() { return C.sess && C.sess->role() == net::Role::Host; }
 static bool is_guest() { return C.sess && C.sess->role() == net::Role::Client; }
 static uint8_t my_id() { return C.sess ? C.sess->my_id() : 0; }
+
+static bool is_ed_leader()
+{
+    if (!connected())
+        return false;
+    if (is_host())
+        return true;
+    return g_editor_full_fix && g_ed_leader_id != adventure::kNoLeader && g_ed_leader_id == my_id();
+}
+
+static bool is_ed_follower()
+{
+    if (!connected() || is_host())
+        return false;
+    return !is_ed_leader();
+}
+
+static uint8_t ed_leader_peer()
+{
+    if (is_host())
+        return 0;
+    if (g_editor_full_fix && g_ed_leader_id != adventure::kNoLeader)
+        return g_ed_leader_id;
+    return 0;
+}
+
+static wire::Key3 election_key_for(const wire::Key3& dk)
+{
+    if (adventure::PeerElection::is_empty_key(dk))
+        return wire::Key3{0xED000001u, 0u, 0u};
+    return dk;
+}
 
 static bool peer_reads_editor(uint8_t id)
 {
@@ -469,13 +545,13 @@ static void write_marker_transform_native(void* data, void* marker, const float 
     o_SyncMarkerTransform(data, marker, snap);
 }
 
-// ---------------- Wire Senders ----------------
-static void send_to_peer(uint8_t peer, wire::adv_editor::Kind kind, const auto& payload, bool reliable = true)
+// ---------------- Wire Senders & Full Blob Sync (BUG-1653 / BUG-1671) ----------------
+static void send_direct_u8(uint8_t peer, uint8_t kind, const auto& payload, bool reliable = true)
 {
     if (!C.sess)
         return;
     net::Writer w;
-    w.u8((uint8_t)kind);
+    w.u8(kind);
     payload.write(w);
     if (reliable)
         C.sess->send_reliable_to(peer, net::MSG_ADV_EDITOR, w);
@@ -483,16 +559,285 @@ static void send_to_peer(uint8_t peer, wire::adv_editor::Kind kind, const auto& 
         C.sess->send_unreliable_to(peer, net::MSG_ADV_EDITOR, w);
 }
 
+static void send_to_peer_u8(uint8_t peer, uint8_t kind, const auto& payload, bool reliable = true)
+{
+    if (!C.sess)
+        return;
+    if (is_host()) {
+        if (peer != 0 && peer != 0xFF)
+            send_direct_u8(peer, kind, payload, reliable);
+        return;
+    }
+    if (peer == 0) {
+        send_direct_u8(0, kind, payload, reliable);
+        return;
+    }
+    if (!g_editor_full_fix || !host_reads_editor())
+        return;
+    net::Writer inner;
+    payload.write(inner);
+    if (inner.data.size() > adventure::ext::kMaxRelayPayload)
+        return;
+    adventure::ext::RelayEnvelope env;
+    env.target_peer = peer;
+    env.orig_sender = my_id();
+    env.inner_kind = kind;
+    env.reliable = reliable ? 1u : 0u;
+    env.payload = std::move(inner.data);
+    send_direct_u8(0, adv_editor_ext::K_ED_RELAY, env, reliable);
+}
+
+static void send_to_peer(uint8_t peer, wire::adv_editor::Kind kind, const auto& payload, bool reliable = true)
+{
+    send_to_peer_u8(peer, (uint8_t)kind, payload, reliable);
+}
+
+static void broadcast_editor_u8(uint8_t kind, const auto& payload, bool reliable = true, uint8_t except = 0xFF)
+{
+    if (!is_ed_leader() || !C.sess)
+        return;
+    if (is_host()) {
+        for (const auto& p : C.sess->players()) {
+            if (p.id == 0 || p.id == except || !peer_reads_editor(p.id))
+                continue;
+            send_direct_u8(p.id, kind, payload, reliable);
+        }
+        return;
+    }
+    if (g_editor_full_fix && host_reads_editor())
+        send_to_peer_u8(0xFF, kind, payload, reliable);
+}
+
 static void broadcast_editor(wire::adv_editor::Kind kind, const auto& payload, bool reliable = true,
                              uint8_t except = 0xFF)
 {
-    if (!is_host() || !C.sess)
+    broadcast_editor_u8((uint8_t)kind, payload, reliable, except);
+}
+
+static void host_broadcast_ed_leader_for(const wire::Key3& ekey)
+{
+    if (!is_host() || !C.sess || adventure::PeerElection::is_empty_key(ekey))
         return;
-    for (const auto& p : C.sess->players()) {
-        if (p.id == 0 || p.id == except || !peer_reads_editor(p.id))
-            continue;
-        send_to_peer(p.id, kind, payload, reliable);
+    auto members = g_ed_election.members_of(ekey);
+    uint8_t ldr = g_ed_election.leader_of(ekey);
+    adv_editor_ext::EdLeader info{ekey, ldr, (uint8_t)std::min<size_t>(members.size(), 16u)};
+    for (uint8_t pid : members) {
+        if (pid == 0)
+            g_ed_leader_id = ldr;
+        else if (peer_reads_editor(pid))
+            send_direct_u8(pid, adv_editor_ext::K_ED_LEADER, info, true);
     }
+}
+
+static bool serialize_scenario_resource(void* data, std::vector<uint8_t>& out)
+{
+    out.clear();
+    if (!data || !a_ResourceWrite || !a_MemoryStreamCtor || !a_MemoryStreamSetOption || !a_MemoryStreamGetData)
+        return false;
+    void* res = scenario_resource(data);
+    if (!res)
+        return false;
+    alignas(16) uint8_t ms[0x24] = {};
+    skg::thiscall<void*>(a_MemoryStreamCtor, ms, (void*)nullptr, 0u, "CoopScenarioRes");
+    skg::thiscall<void>(a_MemoryStreamSetOption, ms, 1, 1.0f);
+    bool ok = skg::thiscall<bool>(a_ResourceWrite, res, (void*)ms);
+    if (ok) {
+        uint32_t sz = skg::vcall<uint32_t>(ms, 0x1C / 4);
+        void* ptr = skg::thiscall<void*>(a_MemoryStreamGetData, ms);
+        if (ptr && sz > 0 && sz <= adv_editor_ext::kMaxBlobBytes && skg::readable(ptr, sz)) {
+            out.resize(sz);
+            std::memcpy(out.data(), ptr, sz);
+        } else {
+            ok = false;
+        }
+    }
+    skg::vcall<void>(ms, 0x00 / 4, 0u);
+    return ok && !out.empty();
+}
+
+static bool serialize_terraform_props(void* tf, std::vector<uint8_t>& out)
+{
+    out.clear();
+    if (!tf || !skg::readable(tf, 0x14) || !a_TerraformWriteProps || !a_PropertyListWrite ||
+        !a_MemoryStreamCtor || !a_MemoryStreamSetOption || !a_MemoryStreamGetData)
+        return false;
+    skg::thiscall<void>(a_TerraformWriteProps, tf);
+    void* pl = skg::field<void*>(tf, 0x0C);
+    if (!pl || !skg::readable(pl, 0x38))
+        return false;
+    alignas(16) uint8_t ms[0x24] = {};
+    skg::thiscall<void*>(a_MemoryStreamCtor, ms, (void*)nullptr, 0u, "CoopTerraformProps");
+    skg::thiscall<void>(a_MemoryStreamSetOption, ms, 1, 1.0f);
+    bool ok = skg::thiscall<bool>(a_PropertyListWrite, pl, (void*)ms);
+    if (ok) {
+        uint32_t sz = skg::vcall<uint32_t>(ms, 0x1C / 4);
+        void* ptr = skg::thiscall<void*>(a_MemoryStreamGetData, ms);
+        if (ptr && sz > 0 && sz <= adv_editor_ext::kMaxBlobBytes && skg::readable(ptr, sz)) {
+            out.resize(sz);
+            std::memcpy(out.data(), ptr, sz);
+        } else {
+            ok = false;
+        }
+    }
+    skg::vcall<void>(ms, 0x00 / 4, 0u);
+    return ok && !out.empty();
+}
+
+static void send_editor_blob(uint8_t blob_kind, const std::vector<uint8_t>& bytes, uint8_t target_peer = 0xFF,
+                             uint8_t except = 0xFF)
+{
+    if (!g_editor_full_fix || bytes.empty() || bytes.size() > adv_editor_ext::kMaxBlobBytes)
+        return;
+    wire::adv_editor::DraftHeader hdr;
+    if (is_ed_leader() && g_host.active())
+        hdr = {g_host.state.draft_key, g_host.state.session_id};
+    else if (is_ed_follower() && g_guest.synced)
+        hdr = {g_guest.state.draft_key, g_guest.state.session_id};
+    else
+        return;
+
+    uint32_t bid = ++g_blob_seq;
+    if (bid == 0)
+        bid = ++g_blob_seq;
+    auto chunks = adv_editor_ext::split_blob(hdr.draft_key, hdr.session_id, bid, blob_kind, my_id(), bytes);
+    if (chunks.empty())
+        return;
+    for (const auto& c : chunks) {
+        if (target_peer != 0xFF)
+            send_to_peer_u8(target_peer, adv_editor_ext::K_ED_BLOB_CHUNK, c, true);
+        else if (is_ed_leader())
+            broadcast_editor_u8(adv_editor_ext::K_ED_BLOB_CHUNK, c, true, except);
+        else
+            send_to_peer_u8(ed_leader_peer(), adv_editor_ext::K_ED_BLOB_CHUNK, c, true);
+    }
+    g_blobs_tx++;
+}
+
+static void rebind_markers_after_reload(void* data)
+{
+    auto native = scan_native_markers(data);
+    DraftState* stp = is_ed_leader() ? (g_host.active() ? &g_host.state : nullptr)
+                                     : (g_guest.synced ? &g_guest.state : nullptr);
+    g_uid_to_slot.clear();
+    g_slot_to_uid.clear();
+    if (!stp)
+        return;
+    stp->num_acts = (uint8_t)native_num_acts(data);
+    stp->captain_key = native_captain_key(data);
+
+    std::map<uint32_t, wire::adv_editor::MarkerRec> fresh;
+    uint32_t next_id = is_ed_leader() ? g_host.next_uid : 1u;
+    for (const auto& [uid, _] : stp->markers)
+        next_id = std::max(next_id, uid + 1u);
+    std::unordered_map<uint32_t, bool> used_uid;
+    for (const auto& info : native) {
+        uint32_t best_uid = 0;
+        float best_d2 = 0.25f * 0.25f;
+        for (const auto& [uid, m] : stp->markers) {
+            if (used_uid[uid] || m.class_id != info.class_id)
+                continue;
+            float dx = m.pos[0] - info.pos[0], dy = m.pos[1] - info.pos[1], dz = m.pos[2] - info.pos[2];
+            float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best_uid = uid;
+            }
+        }
+        if (best_uid == 0) {
+            best_uid = next_id++;
+            if (best_uid == 0)
+                best_uid = next_id++;
+        }
+        used_uid[best_uid] = true;
+        wire::adv_editor::MarkerRec r;
+        r.uid = best_uid;
+        r.class_id = info.class_id;
+        r.class_key = info.class_key;
+        r.act = (uint8_t)std::clamp(native_current_act(), 0, (int)wire::adv_editor::kMaxActs - 1);
+        for (int i = 0; i < 3; i++)
+            r.pos[i] = info.pos[i];
+        for (int i = 0; i < 4; i++)
+            r.rot[i] = info.rot[i];
+        r.scale = info.scale;
+        fresh[best_uid] = r;
+        bind_uid_slot(best_uid, info.slot_idx);
+    }
+    stp->markers = std::move(fresh);
+    if (is_ed_leader())
+        g_host.next_uid = std::max(g_host.next_uid, next_id);
+}
+
+static void apply_scenario_resource_blob(void* data, const std::vector<uint8_t>& bytes)
+{
+    if (!data || bytes.empty() || !a_ResourceRead || !a_FixedMemoryStreamCtor || !a_ClearScene ||
+        !a_PrepareReload || !a_RebuildScene)
+        return;
+    void* res = scenario_resource(data);
+    void* sm = scenario_mode();
+    if (!res || !sm || !skg::readable(sm, 0xD0))
+        return;
+
+    // Exact verified scene-reload sequence from EditHistory restore (0x00F46400)
+    if (a_SelectionPtr && skg::readable((void*)a_SelectionPtr, 4)) {
+        void* sel = *(void**)a_SelectionPtr;
+        if (sel && skg::readable(sel, 4))
+            skg::vcall<void>(sel, 0x20 / 4, 0u);
+    }
+    skg::thiscall<void>(a_ClearScene, data);
+
+    alignas(16) uint8_t fms[0x18] = {};
+    skg::thiscall<void*>(a_FixedMemoryStreamCtor, fms, (void*)bytes.data(), (uint32_t)bytes.size());
+    bool ok = skg::thiscall<bool>(a_ResourceRead, res, (void*)fms);
+    skg::vcall<void>(fms, 0x00 / 4, 0u);
+    if (!ok)
+        return;
+
+    bool need_post = skg::thiscall<bool>(a_PrepareReload, data);
+    int act = native_current_act();
+    int sub = skg::field<int>(sm, 0xCC);
+    skg::thiscall<void>(a_RebuildScene, data, sub, act, true, true);
+    if (a_UpdateModels) {
+        if (void* nm = game::noun_manager())
+            skg::thiscall<void>(a_UpdateModels, nm);
+    }
+    skg::thiscall<void>(a_RebuildScene, data, sub, act, false, false);
+    if (need_post && a_PostReload)
+        skg::thiscall<void>(a_PostReload, data);
+    if (a_RefreshUI)
+        skg::cdecl_call<void>(a_RefreshUI);
+    if (a_AppMessageMgrGet) {
+        void* mm = skg::cdecl_call<void*>(a_AppMessageMgrGet);
+        if (mm && skg::readable(mm, 4))
+            skg::vcall<void>(mm, 0x14 / 4, 0x072BDB11u, (void*)nullptr, (void*)nullptr);
+    }
+    rebind_markers_after_reload(data);
+    g_blobs_rx++;
+}
+
+static void apply_terraform_props_blob(const std::vector<uint8_t>& bytes)
+{
+    if (bytes.empty() || !a_PropertyListCtor || !a_PropertyListRead || !a_FixedMemoryStreamCtor ||
+        !a_TerraformLoadProps || !a_TerraformApplyChanges)
+        return;
+    void* sm = scenario_mode();
+    if (!sm || !skg::readable(sm, 0x20))
+        return;
+    void* tf = skg::field<void*>(sm, 0x18);
+    if (!tf || !skg::readable(tf, 0x1C0))
+        return;
+
+    alignas(16) uint8_t pl[0x38] = {};
+    alignas(16) uint8_t fms[0x18] = {};
+    skg::thiscall<void*>(a_PropertyListCtor, pl);
+    skg::thiscall<void*>(a_FixedMemoryStreamCtor, fms, (void*)bytes.data(), (uint32_t)bytes.size());
+    bool ok = skg::thiscall<bool>(a_PropertyListRead, pl, (void*)fms);
+    skg::vcall<void>(fms, 0x00 / 4, 0u);
+    if (ok) {
+        skg::thiscall<void>(a_TerraformLoadProps, tf, (void*)pl);
+        skg::thiscall<void>(a_TerraformApplyChanges, tf);
+        g_blobs_rx++;
+    }
+    skg::vcall<void>(pl, 0x08 / 4, 0u);
 }
 
 static void send_snapshot_to_peer(uint8_t peer)
@@ -502,7 +847,14 @@ static void send_snapshot_to_peer(uint8_t peer)
         send_to_peer(peer, wire::adv_editor::K_SNAPSHOT, c, true);
     if (!chunks.empty())
         g_snaps_tx++;
-    // Also send active leases so the joining peer sees current locks
+    // BUG-1671: Also send full cScenarioResource snapshot so late joiners receive terrain, colors, goals, cast, dialogues, metadata.
+    if (g_editor_full_fix) {
+        if (void* data = scenario_data()) {
+            std::vector<uint8_t> blob;
+            if (serialize_scenario_resource(data, blob))
+                send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob, peer);
+        }
+    }
     for (const auto& [uid, le] : g_host.leases.leases) {
         if (le.expires_at <= g_now)
             continue;
@@ -524,8 +876,8 @@ static void apply_op_native_now(void* data, const wire::adv_editor::OpApplied& a
     const OpData& op = a.op;
     switch (op.kind) {
     case OP_CREATE_MARKER: {
-        // Check if this is our own guest UI create returning from host
-        if (is_guest() && a.actor_id == my_id() && a.client_op_id != 0) {
+        // Check if this is our own follower UI create returning from leader
+        if (is_ed_follower() && a.actor_id == my_id() && a.client_op_id != 0) {
             auto pit = g_pending_local_creates.find(a.client_op_id);
             if (pit != g_pending_local_creates.end()) {
                 uint32_t local_slot = pit->second;
@@ -620,8 +972,8 @@ static void reconcile_snapshot_native_now(void* data)
 {
     if (!data)
         return;
-    const DraftState* stp = is_host() ? (g_host.active() ? &g_host.state : nullptr)
-                                      : (g_guest.synced ? &g_guest.state : nullptr);
+    const DraftState* stp = is_ed_leader() ? (g_host.active() ? &g_host.state : nullptr)
+                                           : (g_guest.synced ? &g_guest.state : nullptr);
     if (!stp)
         return;
     const DraftState& st = *stp;
@@ -764,6 +1116,21 @@ static void drain_native_jobs_task(void*)
                     o_DeleteMarker(data, m);
             break;
         }
+        case NativeJobKind::ApplyResourceBlob:
+            apply_scenario_resource_blob(data, job.blob);
+            break;
+        case NativeJobKind::ApplyTerraformBlob:
+            apply_terraform_props_blob(job.blob);
+            break;
+        case NativeJobKind::EnterTestPlay: {
+            if (o_SwitchToPlayMode) {
+                if (void* sm = scenario_mode()) {
+                    o_SwitchToPlayMode(sm, 0u);
+                    g_test_plays++;
+                }
+            }
+            break;
+        }
         }
     }
     g_applying = false;
@@ -795,7 +1162,9 @@ static void queue_snap_back_marker(const wire::adv_editor::MarkerRec& m)
 // ---------------- Session Lifecycle ----------------
 static void send_session_reset_to_peer(uint8_t peer, const wire::Key3& dk, uint32_t new_session_id)
 {
-    if (!is_host() || !connected() || peer == 0 || !peer_reads_editor(peer))
+    if (!is_ed_leader() || !connected() || peer == my_id())
+        return;
+    if (is_host() && !peer_reads_editor(peer))
         return;
     wire::adv_editor::HelloSync rst{{dk, new_session_id}, 0};
     send_to_peer(peer, wire::adv_editor::K_HELLO_SYNC, rst, true);
@@ -803,7 +1172,7 @@ static void send_session_reset_to_peer(uint8_t peer, const wire::Key3& dk, uint3
 
 static void broadcast_session_reset(const wire::Key3& dk, uint32_t new_session_id, uint8_t except = 0xFF)
 {
-    if (!is_host() || !connected())
+    if (!is_ed_leader() || !connected())
         return;
     wire::adv_editor::HelloSync rst{{dk, new_session_id}, 0};
     broadcast_editor(wire::adv_editor::K_HELLO_SYNC, rst, true, except);
@@ -815,7 +1184,7 @@ static void guest_send_hello_sync(const wire::Key3& local_dk)
     wire::adv_editor::HelloSync hs;
     hs.hdr = {g_guest.effective_draft_key(local_dk), g_guest.state.session_id};
     hs.last_rev = g_guest.state.rev;
-    send_to_peer(0, wire::adv_editor::K_HELLO_SYNC, hs, true);
+    send_to_peer(ed_leader_peer(), wire::adv_editor::K_HELLO_SYNC, hs, true);
 }
 
 static bool guest_handle_session_reset(const wire::adv_editor::DraftHeader& hdr, const wire::Key3& local_dk)
@@ -829,8 +1198,9 @@ static bool guest_handle_session_reset(const wire::adv_editor::DraftHeader& hdr,
     g_dirty_xforms.clear();
     g_drag_leases.clear();
     g_undo_router.clear();
+    g_blob_assembler.reset();
     g_last_hello_sent = -1e9;
-    H->log(M, SK_INFO, "adv_editor: guest session reset (new_session=%08X draft=%08X)", hdr.session_id,
+    H->log(M, SK_INFO, "adv_editor: follower session reset (new_session=%08X draft=%08X)", hdr.session_id,
            hdr.draft_key.v[0]);
     if (hdr.session_id != 0)
         guest_send_hello_sync(local_dk);
@@ -839,7 +1209,7 @@ static bool guest_handle_session_reset(const wire::adv_editor::DraftHeader& hdr,
 
 static void reset_state(const char* why, bool notify_peers = true)
 {
-    if (notify_peers && is_host() && g_host.active() && connected())
+    if (notify_peers && is_ed_leader() && g_host.active() && connected())
         broadcast_session_reset(g_host.state.draft_key, 0);
     if (g_host.active() || g_guest.synced || !g_uid_to_slot.empty())
         H->log(M, SK_INFO, "adv_editor: reset (%s)", why);
@@ -852,7 +1222,9 @@ static void reset_state(const char* why, bool notify_peers = true)
     g_dirty_xforms.clear();
     g_drag_leases.clear();
     g_undo_router.clear();
+    g_blob_assembler.reset();
     g_native_jobs.clear();
+    g_ed_leader_id = adventure::kNoLeader;
     g_last_data = nullptr;
     g_last_local_dk = {};
 }
@@ -900,7 +1272,7 @@ static void host_ensure_session(void* data, uint8_t skip_reset_peer = 0xFF)
     broadcast_session_reset(dk, sid, skip_reset_peer);
 }
 
-// ---------------- Local Op Submission (Host direct / Guest K_OP_REQ) ----------------
+// ---------------- Local Op Submission (Leader direct / Follower K_OP_REQ) ----------------
 static bool host_commit_and_broadcast(uint8_t actor, uint32_t client_op_id, const wire::adv_editor::OpData& req,
                                       bool apply_native_on_host, wire::adv_editor::OpApplied* out_applied = nullptr,
                                       wire::adv_editor::OpReject* out_reject = nullptr)
@@ -910,7 +1282,7 @@ static bool host_commit_and_broadcast(uint8_t actor, uint32_t client_op_id, cons
     if (!g_host.apply_op(actor, client_op_id, req, g_now, applied, reject)) {
         if (out_reject)
             *out_reject = reject;
-        if (actor != 0)
+        if (actor != my_id())
             send_to_peer(actor, wire::adv_editor::K_OP_REJECT, reject, true);
         else
             throttled_feed(std::string("Adventure Editor: ") + reject_name(reject.reason));
@@ -940,7 +1312,7 @@ static uint32_t guest_send_op_req(const wire::adv_editor::OpData& op)
     req.hdr = {g_guest.state.draft_key, g_guest.state.session_id};
     req.client_op_id = cid;
     req.op = op;
-    send_to_peer(0, wire::adv_editor::K_OP_REQ, req, true);
+    send_to_peer(ed_leader_peer(), wire::adv_editor::K_OP_REQ, req, true);
     g_ops_tx++;
     return cid;
 }
@@ -950,26 +1322,27 @@ static void request_lease_local(uint32_t uid, uint8_t action)
     using namespace wire::adv_editor;
     if (uid == 0 || !connected())
         return;
-    if (is_host() && g_host.active()) {
+    const uint8_t me = my_id();
+    if (is_ed_leader() && g_host.active()) {
         uint8_t holder = kNoOwner;
         if (action == LEASE_RELEASE) {
-            if (g_host.leases.release(uid, 0)) {
-                LeaseMsg lm{{g_host.state.draft_key, g_host.state.session_id}, LEASE_RELEASE, uid, 0, 0};
+            if (g_host.leases.release(uid, me)) {
+                LeaseMsg lm{{g_host.state.draft_key, g_host.state.session_id}, LEASE_RELEASE, uid, me, 0};
                 broadcast_editor(K_LEASE, lm, true);
                 g_leases_tx++;
             }
         } else {
-            if (g_host.leases.acquire_or_renew(uid, 0, g_now, kLeaseTtlSec, &holder)) {
-                LeaseMsg lm{{g_host.state.draft_key, g_host.state.session_id}, LEASE_GRANT, uid, 0,
+            if (g_host.leases.acquire_or_renew(uid, me, g_now, kLeaseTtlSec, &holder)) {
+                LeaseMsg lm{{g_host.state.draft_key, g_host.state.session_id}, LEASE_GRANT, uid, me,
                             (uint32_t)(kLeaseTtlSec * 1000.0)};
                 broadcast_editor(K_LEASE, lm, true);
                 g_leases_tx++;
             }
         }
-    } else if (is_guest() && g_guest.synced) {
-        LeaseMsg lm{{g_guest.state.draft_key, g_guest.state.session_id}, action, uid, my_id(),
+    } else if (is_ed_follower() && g_guest.synced) {
+        LeaseMsg lm{{g_guest.state.draft_key, g_guest.state.session_id}, action, uid, me,
                     action == LEASE_RELEASE ? 0u : (uint32_t)(kLeaseTtlSec * 1000.0)};
-        send_to_peer(0, K_LEASE, lm, true);
+        send_to_peer(ed_leader_peer(), K_LEASE, lm, true);
         g_leases_tx++;
     }
 }
@@ -1003,9 +1376,9 @@ static bool flush_dirty_transforms(bool force_all)
         for (int i = 0; i < 4; i++)
             op.rot[i] = pt.rot[i];
         op.scale = pt.scale;
-        if (is_host() && g_host.active())
-            host_commit_and_broadcast(0, 0, op, false);
-        else if (is_guest() && g_guest.synced)
+        if (is_ed_leader() && g_host.active())
+            host_commit_and_broadcast(my_id(), 0, op, false);
+        else if (is_ed_follower() && g_guest.synced)
             guest_send_op_req(op);
         g_drag_leases.on_transform_flushed(pt.uid, g_now);
         flushed = true;
@@ -1018,7 +1391,7 @@ static bool flush_dirty_transforms(bool force_all)
 static bool hooks_active()
 {
     return !g_applying && g_shared_editor_fix && connected() && in_edit_mode() &&
-           (is_host() ? g_host.active() : g_guest.synced);
+           (is_ed_leader() ? g_host.active() : g_guest.synced);
 }
 
 static void* SK_THISCALL h_CreateMarker(void* data, int class_id, const float* pos, const float* rot, float scale)
@@ -1048,13 +1421,13 @@ static void* SK_THISCALL h_CreateMarker(void* data, int class_id, const float* p
         op.rot[i] = info.rot[i];
     op.scale = info.scale;
 
-    if (is_host()) {
+    if (is_ed_leader()) {
         wire::adv_editor::OpApplied applied;
-        if (host_commit_and_broadcast(0, 0, op, false, &applied)) {
+        if (host_commit_and_broadcast(my_id(), 0, op, false, &applied)) {
             bind_uid_slot(applied.op.uid, info.slot_idx);
             g_undo_router.mark_synced_gesture();
         }
-    } else if (is_guest()) {
+    } else if (is_ed_follower()) {
         uint32_t cid = guest_send_op_req(op);
         if (cid != 0) {
             g_pending_local_creates[cid] = info.slot_idx;
@@ -1091,13 +1464,13 @@ static void* SK_THISCALL h_CloneMarker(void* data, void* src_marker)
         op.rot[i] = info.rot[i];
     op.scale = info.scale;
 
-    if (is_host()) {
+    if (is_ed_leader()) {
         wire::adv_editor::OpApplied applied;
-        if (host_commit_and_broadcast(0, 0, op, false, &applied)) {
+        if (host_commit_and_broadcast(my_id(), 0, op, false, &applied)) {
             bind_uid_slot(applied.op.uid, info.slot_idx);
             g_undo_router.mark_synced_gesture();
         }
-    } else if (is_guest()) {
+    } else if (is_ed_follower()) {
         uint32_t cid = guest_send_op_req(op);
         if (cid != 0) {
             g_pending_local_creates[cid] = info.slot_idx;
@@ -1124,7 +1497,7 @@ static void SK_THISCALL h_DeleteMarker(void* data, void* marker)
         return;
     }
     uint32_t uid = it->second;
-    const LeaseTable& lt = is_host() ? g_host.leases : g_guest.leases;
+    const LeaseTable& lt = is_ed_leader() ? g_host.leases : g_guest.leases;
     if (!lt.can_edit(my_id(), uid, g_now)) {
         throttled_feed("Adventure Editor: marker is locked by " + player_label(lt.holder_of(uid, g_now)));
         return;
@@ -1135,16 +1508,15 @@ static void SK_THISCALL h_DeleteMarker(void* data, void* marker)
     wire::adv_editor::OpData op;
     op.kind = wire::adv_editor::OP_DELETE_MARKER;
     op.uid = uid;
-    if (is_host()) {
-        if (host_commit_and_broadcast(0, 0, op, false)) {
+    if (is_ed_leader()) {
+        if (host_commit_and_broadcast(my_id(), 0, op, false)) {
             unbind_uid(uid);
             g_undo_router.mark_synced_gesture();
             g_applying = true;
             o_DeleteMarker(data, marker);
             g_applying = false;
         }
-    } else if (is_guest()) {
-        // Wait for host K_OP_APPLIED to delete locally (prevents loss if host rejects lease race)
+    } else if (is_ed_follower()) {
         if (guest_send_op_req(op) != 0)
             g_undo_router.mark_synced_gesture();
     }
@@ -1167,11 +1539,10 @@ static void SK_THISCALL h_SyncMarkerTransform(void* data, void* marker, bool sna
         return;
     }
     uint32_t uid = it->second;
-    const DraftState& st = is_host() ? g_host.state : g_guest.state;
-    const LeaseTable& lt = is_host() ? g_host.leases : g_guest.leases;
+    const DraftState& st = is_ed_leader() ? g_host.state : g_guest.state;
+    const LeaseTable& lt = is_ed_leader() ? g_host.leases : g_guest.leases;
 
     if (!lt.can_edit(my_id(), uid, g_now)) {
-        // Conflicting drag against another player's active lease: snap back to authoritative state
         if (auto mit = st.markers.find(uid); mit != st.markers.end()) {
             g_applying = true;
             write_marker_transform_native(data, marker, mit->second.pos, mit->second.rot, mit->second.scale, true);
@@ -1183,7 +1554,6 @@ static void SK_THISCALL h_SyncMarkerTransform(void* data, void* marker, bool sna
 
     o_SyncMarkerTransform(data, marker, snap);
 
-    // Check if transform actually differs from authoritative state
     if (auto mit = st.markers.find(uid); mit != st.markers.end()) {
         const auto& m = mit->second;
         bool same = std::fabs(m.pos[0] - info.pos[0]) < 1e-4f && std::fabs(m.pos[1] - info.pos[1]) < 1e-4f &&
@@ -1222,10 +1592,10 @@ static void SK_THISCALL h_SyncMarkerTransform(void* data, void* marker, bool sna
         for (int i = 0; i < 4; i++)
             dp.rot[i] = info.rot[i];
         dp.scale = info.scale;
-        if (is_host())
+        if (is_ed_leader())
             broadcast_editor(wire::adv_editor::K_DRAG_PREVIEW, dp, false);
         else
-            send_to_peer(0, wire::adv_editor::K_DRAG_PREVIEW, dp, false);
+            send_to_peer(ed_leader_peer(), wire::adv_editor::K_DRAG_PREVIEW, dp, false);
         g_previews_tx++;
     }
 }
@@ -1238,18 +1608,18 @@ static int SK_THISCALL h_AddAct(void* data, int insert_index)
     wire::adv_editor::OpData op;
     op.kind = wire::adv_editor::OP_ADD_ACT;
     op.act = (uint8_t)std::clamp(insert_index, 1, (int)wire::adv_editor::kMaxActs - 1);
-    if (is_host()) {
+    if (is_ed_leader()) {
         int res = o_AddAct(data, insert_index);
         if (res >= 0) {
             op.act = (uint8_t)res;
-            if (host_commit_and_broadcast(0, 0, op, false))
+            if (host_commit_and_broadcast(my_id(), 0, op, false))
                 g_undo_router.mark_synced_gesture();
         }
         return res;
     }
     if (guest_send_op_req(op) != 0)
         g_undo_router.mark_synced_gesture();
-    return -1; // applied authoritatively when K_OP_APPLIED arrives
+    return -1;
 }
 
 static void SK_THISCALL h_DeleteAct(void* data, int act_index)
@@ -1261,9 +1631,9 @@ static void SK_THISCALL h_DeleteAct(void* data, int act_index)
     wire::adv_editor::OpData op;
     op.kind = wire::adv_editor::OP_DELETE_ACT;
     op.act = (uint8_t)std::clamp(act_index, 0, (int)wire::adv_editor::kMaxActs - 1);
-    if (is_host()) {
+    if (is_ed_leader()) {
         o_DeleteAct(data, act_index);
-        if (host_commit_and_broadcast(0, 0, op, false))
+        if (host_commit_and_broadcast(my_id(), 0, op, false))
             g_undo_router.mark_synced_gesture();
     } else {
         if (guest_send_op_req(op) != 0)
@@ -1282,9 +1652,9 @@ static void SK_THISCALL h_SetCaptainAsset(void* data, const uint32_t* key)
     op.key.v[0] = key[0];
     op.key.v[1] = key[1];
     op.key.v[2] = key[2];
-    if (is_host()) {
+    if (is_ed_leader()) {
         o_SetCaptainAsset(data, key);
-        if (host_commit_and_broadcast(0, 0, op, false))
+        if (host_commit_and_broadcast(my_id(), 0, op, false))
             g_undo_router.mark_synced_gesture();
     } else {
         if (guest_send_op_req(op) != 0)
@@ -1302,17 +1672,61 @@ static void SK_THISCALL h_CommitHistory(void* data)
         flush_dirty_transforms(true);
     release_all_drag_leases();
     UndoRoute route = g_undo_router.on_commit_history();
-    // Do not push synced edits into Spore's native ScenarioEditHistory; otherwise a later
-    // native undo can roll back the whole cScenarioResource and wipe remote players' markers.
-    if (route == UndoRoute::Native)
+    if (route == UndoRoute::Native) {
         o_CommitHistory(data);
+        // BUG-1671: Sync all non-marker scenario edits (act properties, goals, cast stats/behaviors/renames/
+        // disguises/palettes/dialogues, patrol waypoints, captain lock/HP/crew, metadata) via cScenarioResource blob.
+        if (g_editor_full_fix) {
+            std::vector<uint8_t> blob;
+            if (serialize_scenario_resource(data, blob))
+                send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob);
+        }
+    }
+}
+
+// BUG-1671: Sync all planet/terraform edits (sculpt/paint, colors, themes, water/temp/atmo/sun sliders,
+// flora, music/soundscape/sky FX/lighting) via PropertyList blob when TerraformMode commits history.
+static void SK_THISCALL h_TerraformCommitHistory(void* tf)
+{
+    if (o_TerraformCommitHistory)
+        o_TerraformCommitHistory(tf);
+    if (!game::on_main() || !hooks_active() || !g_editor_full_fix || !tf)
+        return;
+    std::vector<uint8_t> blob;
+    if (serialize_terraform_props(tf, blob))
+        send_editor_blob(adv_editor_ext::BLOB_TERRAFORM, blob);
+}
+
+// BUG-1671: Sync Test Play transition (SwitchToPlayMode 0x00EF12D0) so both editors enter Play test together.
+static void SK_THISCALL h_SwitchToPlayMode(void* sm, uint32_t arg1)
+{
+    if (game::on_main() && hooks_active() && g_editor_full_fix) {
+        if (void* data = scenario_data()) {
+            if (is_ed_leader()) {
+                std::vector<uint8_t> blob;
+                if (serialize_scenario_resource(data, blob))
+                    send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob);
+            }
+        }
+        wire::adv_editor::DraftHeader hdr =
+            is_ed_leader() ? wire::adv_editor::DraftHeader{g_host.state.draft_key, g_host.state.session_id}
+                           : wire::adv_editor::DraftHeader{g_guest.state.draft_key, g_guest.state.session_id};
+        adv_editor_ext::TestPlayMsg tp{hdr.draft_key, hdr.session_id, 1u};
+        if (is_ed_leader())
+            broadcast_editor_u8(adv_editor_ext::K_ED_TEST_PLAY, tp, true);
+        else
+            send_to_peer_u8(ed_leader_peer(), adv_editor_ext::K_ED_TEST_PLAY, tp, true);
+        g_test_plays++;
+    }
+    if (o_SwitchToPlayMode)
+        o_SwitchToPlayMode(sm, arg1);
 }
 
 static bool SK_THISCALL h_CanUndo(void* hist)
 {
     if (!hooks_active())
         return o_CanUndo(hist);
-    uint8_t ud = is_host() ? g_host.undo_depth(0) : g_guest.my_undo_depth;
+    uint8_t ud = is_ed_leader() ? g_host.undo_depth(my_id()) : g_guest.my_undo_depth;
     bool native_ok = o_CanUndo ? o_CanUndo(hist) : false;
     return g_undo_router.peek_undo(ud, native_ok) != UndoRoute::None;
 }
@@ -1321,7 +1735,7 @@ static bool SK_THISCALL h_CanRedo(void* hist)
 {
     if (!hooks_active())
         return o_CanRedo(hist);
-    uint8_t rd = is_host() ? g_host.redo_depth(0) : g_guest.my_redo_depth;
+    uint8_t rd = is_ed_leader() ? g_host.redo_depth(my_id()) : g_guest.my_redo_depth;
     bool native_ok = o_CanRedo ? o_CanRedo(hist) : false;
     return g_undo_router.peek_redo(rd, native_ok) != UndoRoute::None;
 }
@@ -1333,7 +1747,7 @@ static void SK_THISCALL h_Undo(void* hist)
         return;
     }
     bool flushed = flush_dirty_transforms(true);
-    uint8_t ud = is_host() ? g_host.undo_depth(0) : g_guest.my_undo_depth;
+    uint8_t ud = is_ed_leader() ? g_host.undo_depth(my_id()) : g_guest.my_undo_depth;
     if (flushed && ud == 0)
         ud = 1;
     bool native_ok = o_CanUndo ? o_CanUndo(hist) : false;
@@ -1344,15 +1758,21 @@ static void SK_THISCALL h_Undo(void* hist)
         g_undo_router.consume_undo(UndoRoute::Native);
         g_applying = true;
         o_Undo(hist);
-        if (void* data = scenario_data())
+        void* data = scenario_data();
+        if (data)
             reconcile_snapshot_native_now(data);
         g_applying = false;
+        if (g_editor_full_fix && data) {
+            std::vector<uint8_t> blob;
+            if (serialize_scenario_resource(data, blob))
+                send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob);
+        }
         return;
     }
     wire::adv_editor::OpData op;
     op.kind = wire::adv_editor::OP_UNDO;
-    if (is_host()) {
-        if (host_commit_and_broadcast(0, 0, op, true))
+    if (is_ed_leader()) {
+        if (host_commit_and_broadcast(my_id(), 0, op, true))
             g_undo_router.consume_undo(UndoRoute::Synced);
     } else {
         uint32_t cid = guest_send_op_req(op);
@@ -1370,7 +1790,7 @@ static void SK_THISCALL h_Redo(void* hist)
         return;
     }
     flush_dirty_transforms(true);
-    uint8_t rd = is_host() ? g_host.redo_depth(0) : g_guest.my_redo_depth;
+    uint8_t rd = is_ed_leader() ? g_host.redo_depth(my_id()) : g_guest.my_redo_depth;
     bool native_ok = o_CanRedo ? o_CanRedo(hist) : false;
     UndoRoute route = g_undo_router.peek_redo(rd, native_ok);
     if (route == UndoRoute::None)
@@ -1379,15 +1799,21 @@ static void SK_THISCALL h_Redo(void* hist)
         g_undo_router.consume_redo(UndoRoute::Native);
         g_applying = true;
         o_Redo(hist);
-        if (void* data = scenario_data())
+        void* data = scenario_data();
+        if (data)
             reconcile_snapshot_native_now(data);
         g_applying = false;
+        if (g_editor_full_fix && data) {
+            std::vector<uint8_t> blob;
+            if (serialize_scenario_resource(data, blob))
+                send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob);
+        }
         return;
     }
     wire::adv_editor::OpData op;
     op.kind = wire::adv_editor::OP_REDO;
-    if (is_host()) {
-        if (host_commit_and_broadcast(0, 0, op, true))
+    if (is_ed_leader()) {
+        if (host_commit_and_broadcast(my_id(), 0, op, true))
             g_undo_router.consume_redo(UndoRoute::Synced);
     } else {
         uint32_t cid = guest_send_op_req(op);
@@ -1402,17 +1828,15 @@ static void SK_THISCALL h_Save(void* data, bool save_as)
 {
     o_Save(data, save_as);
     if (g_shared_editor_fix && connected() && in_edit_mode()) {
-        if (is_host()) {
-            // Saving an unsaved draft (or Save As) changes cScenarioResource's draft_key: mint a fresh session
-            // and broadcast a reset right away so guests adopt the new key and resync instead of dropping ops.
+        if (is_ed_leader()) {
             host_ensure_session(data);
-        } else if (is_guest() && g_guest.synced) {
+        } else if (is_ed_follower() && g_guest.synced) {
             wire::Key3 dk = current_draft_key();
             g_guest.adopt_draft_key_if_needed(g_guest.state.draft_key, dk);
             g_last_local_dk = dk;
         }
         if (hooks_active()) {
-            uint32_t rev = is_host() ? g_host.state.rev : g_guest.state.rev;
+            uint32_t rev = is_ed_leader() ? g_host.state.rev : g_guest.state.rev;
             H->log(M, SK_INFO, "adv_editor: local save triggered (save_as=%d rev=%u)", (int)save_as, rev);
             if (C.feed) {
                 char buf[96];
@@ -1424,30 +1848,28 @@ static void SK_THISCALL h_Save(void* data, bool save_as)
 }
 
 // ---------------- Network Message Dispatch ----------------
-void on_message(uint8_t from, net::Reader& r)
+static void dispatch_editor_message(uint8_t from, uint8_t kind, net::Reader& r)
 {
     using namespace wire::adv_editor;
     if (!g_shared_editor_fix || !connected() || !in_edit_mode())
         return;
-    uint8_t kind = r.u8();
-    if (!r.ok())
-        return;
-
     void* data = scenario_data();
     if (!data)
         return;
     wire::Key3 dk = current_draft_key();
+    const uint8_t me = my_id();
+    const uint8_t ldr = ed_leader_peer();
 
     switch (kind) {
     case K_HELLO_SYNC: {
         HelloSync msg;
         if (!msg.read(r))
             return;
-        if (is_guest() && from == 0) {
+        if (is_ed_follower() && from == ldr) {
             guest_handle_session_reset(msg.hdr, dk);
             return;
         }
-        if (!is_host() || from == 0)
+        if (!is_ed_leader() || from == me)
             return;
         if (msg.hdr.draft_key != dk && !GuestEditor::is_empty_key(msg.hdr.draft_key))
             return;
@@ -1466,11 +1888,11 @@ void on_message(uint8_t from, net::Reader& r)
     }
     case K_SNAPSHOT: {
         SnapshotChunk chunk;
-        if (!is_guest() || from != 0 || !chunk.read(r))
+        if (!is_ed_follower() || from != ldr || !chunk.read(r))
             return;
         if (!g_guest.accepts_draft_key(chunk.hdr.draft_key, dk))
             return;
-        g_guest.my_id = my_id();
+        g_guest.my_id = me;
         uint32_t prev_sid = g_guest.state.session_id;
         if (g_guest.on_snapshot_chunk(chunk)) {
             if (prev_sid != 0 && prev_sid != g_guest.state.session_id) {
@@ -1481,11 +1903,12 @@ void on_message(uint8_t from, net::Reader& r)
                 g_dirty_xforms.clear();
                 g_drag_leases.clear();
                 g_undo_router.clear();
+                g_blob_assembler.reset();
             }
             g_guest.adopt_draft_key_if_needed(chunk.hdr.draft_key, dk);
             g_snaps_rx++;
-            H->log(M, SK_INFO, "adv_editor: guest received full snapshot (session=%08X rev=%u markers=%zu acts=%u)",
-                   g_guest.state.session_id, g_guest.state.rev, g_guest.state.markers.size(), g_guest.state.num_acts);
+            H->log(M, SK_INFO, "adv_editor: follower received full snapshot from leader(%u) (session=%08X rev=%u markers=%zu acts=%u)",
+                   from, g_guest.state.session_id, g_guest.state.rev, g_guest.state.markers.size(), g_guest.state.num_acts);
             NativeJob job;
             job.kind = NativeJobKind::ReconcileSnapshot;
             queue_native_job(std::move(job));
@@ -1494,7 +1917,7 @@ void on_message(uint8_t from, net::Reader& r)
     }
     case K_OP_REQ: {
         OpReq req;
-        if (!is_host() || from == 0 || !req.read(r) || !g_host.active())
+        if (!is_ed_leader() || from == me || !req.read(r) || !g_host.active())
             return;
         if (req.hdr.draft_key != g_host.state.draft_key || req.hdr.session_id != g_host.state.session_id) {
             send_session_reset_to_peer(from, g_host.state.draft_key, g_host.state.session_id);
@@ -1506,7 +1929,7 @@ void on_message(uint8_t from, net::Reader& r)
     }
     case K_OP_APPLIED: {
         OpApplied applied;
-        if (!is_guest() || from != 0 || !applied.read(r) || !g_guest.synced)
+        if (!is_ed_follower() || from != ldr || !applied.read(r) || !g_guest.synced)
             return;
         if (g_guest.session_mismatch(applied.hdr)) {
             guest_handle_session_reset(applied.hdr, dk);
@@ -1516,7 +1939,7 @@ void on_message(uint8_t from, net::Reader& r)
         std::vector<OpApplied> ready;
         g_guest.on_op_applied(applied, ready);
         for (auto& a : ready) {
-            if (a.actor_id == my_id() && a.client_op_id != 0)
+            if (a.actor_id == me && a.client_op_id != 0)
                 g_pending_undo_ops.erase(a.client_op_id);
             NativeJob job;
             job.kind = NativeJobKind::ApplyOp;
@@ -1529,7 +1952,7 @@ void on_message(uint8_t from, net::Reader& r)
         LeaseMsg lm;
         if (!lm.read(r))
             return;
-        if (is_host() && from != 0 && g_host.active()) {
+        if (is_ed_leader() && from != me && g_host.active()) {
             if (lm.hdr.session_id != g_host.state.session_id || lm.hdr.draft_key != g_host.state.draft_key) {
                 send_session_reset_to_peer(from, g_host.state.draft_key, g_host.state.session_id);
                 return;
@@ -1551,7 +1974,7 @@ void on_message(uint8_t from, net::Reader& r)
                     broadcast_editor(K_LEASE, resp, true);
                 }
             }
-        } else if (is_guest() && from == 0 && g_guest.synced) {
+        } else if (is_ed_follower() && from == ldr && g_guest.synced) {
             if (g_guest.session_mismatch(lm.hdr)) {
                 guest_handle_session_reset(lm.hdr, dk);
                 return;
@@ -1563,7 +1986,7 @@ void on_message(uint8_t from, net::Reader& r)
                 if (const MarkerRec* m = g_guest.find_marker(lm.uid))
                     queue_snap_back_marker(*m);
                 throttled_feed("Adventure Editor: marker locked by " + player_label(lm.owner_id));
-            } else if (lm.action == LEASE_EXPIRED && lm.owner_id == my_id()) {
+            } else if (lm.action == LEASE_EXPIRED && lm.owner_id == me) {
                 g_drag_leases.forget(lm.uid);
             }
         }
@@ -1573,7 +1996,7 @@ void on_message(uint8_t from, net::Reader& r)
         DragPreview dp;
         if (!dp.read(r))
             return;
-        if (is_host() && from != 0 && g_host.active() && dp.hdr.session_id == g_host.state.session_id) {
+        if (is_ed_leader() && from != me && g_host.active() && dp.hdr.session_id == g_host.state.session_id) {
             if (!g_host.leases.can_edit(from, dp.uid, g_now))
                 return;
             dp.actor_id = from;
@@ -1583,8 +2006,8 @@ void on_message(uint8_t from, net::Reader& r)
             job.kind = NativeJobKind::ApplyPreview;
             job.preview = dp;
             queue_native_job(std::move(job));
-        } else if (is_guest() && from == 0 && g_guest.synced && dp.hdr.session_id == g_guest.state.session_id) {
-            if (dp.actor_id == my_id() || g_guest.leases.holder_of(dp.uid, g_now) == my_id())
+        } else if (is_ed_follower() && from == ldr && g_guest.synced && dp.hdr.session_id == g_guest.state.session_id) {
+            if (dp.actor_id == me || g_guest.leases.holder_of(dp.uid, g_now) == me)
                 return;
             g_previews_rx++;
             NativeJob job;
@@ -1596,14 +2019,13 @@ void on_message(uint8_t from, net::Reader& r)
     }
     case K_OP_REJECT: {
         OpReject rej;
-        if (!is_guest() || from != 0 || !rej.read(r) || !g_guest.synced)
+        if (!is_ed_follower() || from != ldr || !rej.read(r) || !g_guest.synced)
             return;
         if (g_guest.session_mismatch(rej.hdr)) {
             guest_handle_session_reset(rej.hdr, dk);
             return;
         }
         g_rejects_rx++;
-        // Clean up any unapproved local UI create or rollback rejected Undo/Redo router entry
         if (rej.client_op_id != 0) {
             auto pit = g_pending_local_creates.find(rej.client_op_id);
             if (pit != g_pending_local_creates.end()) {
@@ -1635,17 +2057,161 @@ void on_message(uint8_t from, net::Reader& r)
         throttled_feed(msg);
         break;
     }
+    case adv_editor_ext::K_ED_BLOB_CHUNK: {
+        adv_editor_ext::BlobChunk chunk;
+        if (!g_editor_full_fix || !chunk.read(r))
+            return;
+        if (is_ed_leader()) {
+            if (from == me || !g_host.active() || chunk.session_id != g_host.state.session_id)
+                return;
+        } else if (is_ed_follower()) {
+            if (from != ldr || !g_guest.synced || chunk.session_id != g_guest.state.session_id)
+                return;
+        } else {
+            return;
+        }
+        std::vector<uint8_t> assembled;
+        if (!g_blob_assembler.push(chunk, assembled))
+            return;
+        uint8_t bkind = chunk.blob_kind;
+        if (is_ed_leader())
+            send_editor_blob(bkind, assembled, 0xFF, from);
+        NativeJob job;
+        job.kind = (bkind == adv_editor_ext::BLOB_TERRAFORM) ? NativeJobKind::ApplyTerraformBlob
+                                                             : NativeJobKind::ApplyResourceBlob;
+        job.blob = std::move(assembled);
+        queue_native_job(std::move(job));
+        break;
+    }
+    case adv_editor_ext::K_ED_TEST_PLAY: {
+        adv_editor_ext::TestPlayMsg tp;
+        if (!g_editor_full_fix || !tp.read(r) || !tp.entering_play)
+            return;
+        if (is_ed_leader() && from != me && g_host.active() && tp.session_id == g_host.state.session_id) {
+            broadcast_editor_u8(adv_editor_ext::K_ED_TEST_PLAY, tp, true, from);
+            NativeJob job;
+            job.kind = NativeJobKind::EnterTestPlay;
+            queue_native_job(std::move(job));
+        } else if (is_ed_follower() && from == ldr && g_guest.synced && tp.session_id == g_guest.state.session_id) {
+            NativeJob job;
+            job.kind = NativeJobKind::EnterTestPlay;
+            queue_native_job(std::move(job));
+        }
+        break;
+    }
     default:
         break;
     }
 }
 
-static void on_session_end() { reset_state("session end", false); }
+void on_message(uint8_t from, net::Reader& r)
+{
+    if (!g_shared_editor_fix || !connected())
+        return;
+    uint8_t kind = r.u8();
+    if (!r.ok())
+        return;
+
+    // BUG-1653: Editor presence, deterministic leader election, & Guest-to-Guest relay run even when Host is outside Edit Mode!
+    if (kind == adv_editor_ext::K_ED_PRESENCE) {
+        adv_editor_ext::EdPresence msg;
+        if (!is_host() || from == 0 || !g_editor_full_fix || !msg.read(r))
+            return;
+        wire::Key3 prev_k;
+        if (msg.active) {
+            wire::Key3 ek = election_key_for(msg.draft_key);
+            bool had_prev = g_ed_election.group_of(from, prev_k);
+            g_ed_election.join(from, ek);
+            if (had_prev && prev_k != ek)
+                host_broadcast_ed_leader_for(prev_k);
+            host_broadcast_ed_leader_for(ek);
+        } else {
+            if (g_ed_election.leave(from, &prev_k))
+                host_broadcast_ed_leader_for(prev_k);
+        }
+        return;
+    }
+    if (kind == adv_editor_ext::K_ED_LEADER) {
+        adv_editor_ext::EdLeader info;
+        if (!is_guest() || from != 0 || !g_editor_full_fix || !info.read(r))
+            return;
+        if (!in_edit_mode() || election_key_for(current_draft_key()) != info.draft_key)
+            return;
+        bool was_leader = is_ed_leader();
+        uint8_t prev_ldr = g_ed_leader_id;
+        g_ed_leader_id = info.leader_id;
+        void* data = scenario_data();
+        if (data) {
+            if (!was_leader && is_ed_leader()) {
+                g_guest.reset();
+                g_blob_assembler.reset();
+                host_ensure_session(data);
+                H->log(M, SK_INFO, "adv_editor: guest %u elected as Adventure Editor leader (members=%u)",
+                       my_id(), (unsigned)info.active_count);
+            } else if (was_leader && !is_ed_leader()) {
+                g_host.reset();
+                g_guest.reset();
+                g_blob_assembler.reset();
+                guest_send_hello_sync(current_draft_key());
+            } else if (is_ed_follower() && prev_ldr != g_ed_leader_id) {
+                g_guest.reset();
+                g_blob_assembler.reset();
+                guest_send_hello_sync(current_draft_key());
+                H->log(M, SK_INFO, "adv_editor: follower switched to new editor leader %u", (unsigned)g_ed_leader_id);
+            }
+        }
+        return;
+    }
+    if (kind == adv_editor_ext::K_ED_RELAY) {
+        adventure::ext::RelayEnvelope env;
+        if (!g_editor_full_fix || !env.read(r))
+            return;
+        if (is_host() && from != 0) {
+            env.orig_sender = from;
+            wire::Key3 ek;
+            if (!g_ed_election.group_of(from, ek) || adventure::PeerElection::is_empty_key(ek))
+                return;
+            bool rel = (env.reliable != 0);
+            if (env.target_peer == 0xFF) {
+                for (uint8_t pid : g_ed_election.members_of(ek)) {
+                    if (pid != 0 && pid != from && peer_reads_editor(pid))
+                        send_direct_u8(pid, adv_editor_ext::K_ED_RELAY, env, rel);
+                }
+            } else if (env.target_peer != 0 && env.target_peer != from && peer_reads_editor(env.target_peer)) {
+                send_direct_u8(env.target_peer, adv_editor_ext::K_ED_RELAY, env, rel);
+            }
+            return;
+        }
+        if (is_guest() && from == 0) {
+            if (env.orig_sender == my_id())
+                return;
+            net::Reader inner(env.payload.data(), env.payload.size());
+            dispatch_editor_message(env.orig_sender, env.inner_kind, inner);
+            return;
+        }
+        return;
+    }
+
+    dispatch_editor_message(from, kind, r);
+}
+
+static void on_session_end()
+{
+    g_ed_election.reset();
+    g_ed_presence_active = false;
+    g_ed_presence_dk = {};
+    reset_state("session end", false);
+}
 LIFECYCLE_HOOK("adv_editor.session", lifecycle::kSessionEnd, -54, [](const lifecycle::Ctx&) { on_session_end(); }, false);
 
 static void on_player_leave(uint8_t id)
 {
-    if (!is_host() || !g_host.active())
+    if (is_host()) {
+        wire::Key3 old_k;
+        if (g_ed_election.leave(id, &old_k))
+            host_broadcast_ed_leader_for(old_k);
+    }
+    if (!is_ed_leader() || !g_host.active())
         return;
     auto freed = g_host.leases.release_player(id);
     for (const auto& e : freed) {
@@ -1662,6 +2228,18 @@ void tick(double now)
 {
     g_now = now;
     if (!g_shared_editor_fix || !connected() || !in_edit_mode()) {
+        if (connected() && is_host()) {
+            wire::Key3 prev_k;
+            if (g_ed_election.leave(0, &prev_k))
+                host_broadcast_ed_leader_for(prev_k);
+        } else if (connected() && is_guest() && g_ed_presence_active) {
+            g_ed_presence_active = false;
+            g_ed_presence_dk = {};
+            if (g_editor_full_fix && host_reads_editor()) {
+                adv_editor_ext::EdPresence p{{}, 0u};
+                send_direct_u8(0, adv_editor_ext::K_ED_PRESENCE, p, true);
+            }
+        }
         if (g_host.active() || g_guest.synced || !g_uid_to_slot.empty())
             reset_state(!connected() ? "disconnected" : (!g_shared_editor_fix ? "fix off" : "left edit mode"),
                         connected());
@@ -1672,12 +2250,35 @@ void tick(double now)
     if (!data)
         return;
 
-    if (is_host()) {
+    wire::Key3 dk = current_draft_key();
+    wire::Key3 ek = election_key_for(dk);
+
+    // Maintain editor presence in Host's PeerElection (BUG-1653)
+    if (is_host() && g_editor_full_fix) {
+        wire::Key3 prev_k;
+        bool had_prev = g_ed_election.group_of(0, prev_k);
+        if (!had_prev || prev_k != ek) {
+            g_ed_election.join(0, ek);
+            if (had_prev && prev_k != ek)
+                host_broadcast_ed_leader_for(prev_k);
+            host_broadcast_ed_leader_for(ek);
+        }
+    } else if (is_guest() && g_editor_full_fix && host_reads_editor()) {
+        if (!g_ed_presence_active || g_ed_presence_dk != ek || (now - g_ed_last_presence) >= 5.0) {
+            g_ed_presence_active = true;
+            g_ed_presence_dk = ek;
+            g_ed_last_presence = now;
+            adv_editor_ext::EdPresence p{dk, 1u};
+            send_direct_u8(0, adv_editor_ext::K_ED_PRESENCE, p, true);
+        }
+    }
+
+    if (is_ed_leader()) {
         host_ensure_session(data);
-        // Expire stale leases (> 5 s inactivity) and notify peers
+        const uint8_t me = my_id();
         auto expired = g_host.leases.expire(now);
         for (const auto& e : expired) {
-            if (e.owner == 0)
+            if (e.owner == me)
                 g_drag_leases.forget(e.uid);
             wire::adv_editor::LeaseMsg lm{{g_host.state.draft_key, g_host.state.session_id},
                                           wire::adv_editor::LEASE_EXPIRED, e.uid, e.owner, 0};
@@ -1685,10 +2286,9 @@ void tick(double now)
         }
         flush_dirty_transforms(false);
         release_settled_drag_leases(now);
-    } else if (is_guest()) {
+    } else if (is_ed_follower()) {
         if (!host_reads_editor())
             return;
-        wire::Key3 dk = current_draft_key();
         if (g_last_data != data) {
             g_guest.reset();
             g_uid_to_slot.clear();
@@ -1698,12 +2298,11 @@ void tick(double now)
             g_dirty_xforms.clear();
             g_drag_leases.clear();
             g_undo_router.clear();
+            g_blob_assembler.reset();
             g_last_data = data;
             g_last_local_dk = dk;
             g_last_hello_sent = -1e9;
         } else if (g_last_local_dk != dk) {
-            // Local draft_key changed on the same cScenarioData (e.g. guest pressed Save):
-            // keep synced session's draft_key adopted so guest stays in sync with host.
             if (g_guest.synced)
                 g_guest.adopt_draft_key_if_needed(g_guest.state.draft_key, dk);
             else
@@ -1742,6 +2341,27 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_CanSave = H->sym("SporeCoop::ScenarioData_CanSave");
     a_EditHistorySingleton = H->sym("SporeCoop::ScenarioEditHistory_Singleton");
 
+    a_TerraformWriteProps = H->sym("SporeCoop::ScenarioTerraform_WriteProps");
+    a_TerraformLoadProps = H->sym("SporeCoop::ScenarioTerraform_LoadProps");
+    a_TerraformApplyChanges = H->sym("SporeCoop::ScenarioTerraform_ApplyChanges");
+    a_ResourceWrite = H->sym("SporeCoop::ScenarioResource_Write");
+    a_ResourceRead = H->sym("SporeCoop::ScenarioResource_Read");
+    a_ClearScene = H->sym("SporeCoop::ScenarioData_ClearScene");
+    a_PrepareReload = H->sym("SporeCoop::ScenarioData_PrepareReload");
+    a_RebuildScene = H->sym("SporeCoop::ScenarioData_RebuildScene");
+    a_PostReload = H->sym("SporeCoop::ScenarioData_PostReload");
+    a_RefreshUI = H->sym("SporeCoop::ScenarioEdit_RefreshUI");
+    a_SelectionPtr = H->sym("SporeCoop::ScenarioEdit_SelectionPtr");
+    a_PropertyListCtor = H->sym("SporeCoop::PropertyList_Ctor");
+    a_PropertyListWrite = H->sym("SporeCoop::PropertyList_Write");
+    a_PropertyListRead = H->sym("SporeCoop::PropertyList_Read");
+    a_MemoryStreamCtor = H->sym("SporeCoop::MemoryStream_Ctor");
+    a_MemoryStreamSetOption = H->sym("SporeCoop::MemoryStream_SetOption");
+    a_MemoryStreamGetData = H->sym("SporeCoop::MemoryStream_GetData");
+    a_FixedMemoryStreamCtor = H->sym("SporeCoop::FixedMemoryStream_Ctor");
+    a_UpdateModels = H->sym("SporeCoop::GameNounManager_UpdateModels");
+    a_AppMessageMgrGet = H->sym("SporeCoop::App_MessageManager_Get");
+
     if (uintptr_t a = H->sym("SporeCoop::ScenarioData_CreateMarker"))
         H->hook_create(M, (void*)a, (void*)h_CreateMarker, (void**)&o_CreateMarker);
     if (uintptr_t a = H->sym("SporeCoop::ScenarioData_CloneMarker"))
@@ -1758,6 +2378,10 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
         H->hook_create(M, (void*)a, (void*)h_SetCaptainAsset, (void**)&o_SetCaptainAsset);
     if (uintptr_t a = H->sym("SporeCoop::ScenarioData_CommitHistory"))
         H->hook_create(M, (void*)a, (void*)h_CommitHistory, (void**)&o_CommitHistory);
+    if (uintptr_t a = H->sym("SporeCoop::ScenarioTerraform_CommitHistory"))
+        H->hook_create(M, (void*)a, (void*)h_TerraformCommitHistory, (void**)&o_TerraformCommitHistory);
+    if (uintptr_t a = H->sym("SporeCoop::ScenarioMode_SwitchToPlayMode"))
+        H->hook_create(M, (void*)a, (void*)h_SwitchToPlayMode, (void**)&o_SwitchToPlayMode);
     if (uintptr_t a = H->sym("SporeCoop::ScenarioEditHistory_CanUndo"))
         H->hook_create(M, (void*)a, (void*)h_CanUndo, (void**)&o_CanUndo);
     if (uintptr_t a = H->sym("SporeCoop::ScenarioEditHistory_CanRedo"))
@@ -1776,28 +2400,30 @@ std::string command(const std::vector<std::string>& args)
     int sub = modes::adventure_sub_mode();
     void* data = scenario_data();
     bool active = in_edit_mode();
-    const DraftState* st = is_host() ? (g_host.active() ? &g_host.state : nullptr)
-                                     : (g_guest.synced ? &g_guest.state : nullptr);
-    const LeaseTable* lt = is_host() ? &g_host.leases : &g_guest.leases;
+    const DraftState* st = is_ed_leader() ? (g_host.active() ? &g_host.state : nullptr)
+                                          : (g_guest.synced ? &g_guest.state : nullptr);
+    const LeaseTable* lt = is_ed_leader() ? &g_host.leases : &g_guest.leases;
 
     auto status_line = [&]() -> std::string {
-        char buf[448];
+        char buf[512];
         size_t native_cnt = active ? scan_native_markers(data).size() : 0;
         int acts = active ? native_num_acts(data) : 0;
         int can_save_reason = 0;
         bool can_save = (active && data && a_CanSave) ? skg::thiscall<bool>(a_CanSave, data, &can_save_reason) : false;
-        uint8_t ud = is_host() ? g_host.undo_depth(0) : g_guest.my_undo_depth;
-        uint8_t rd = is_host() ? g_host.redo_depth(0) : g_guest.my_redo_depth;
+        uint8_t ud = is_ed_leader() ? g_host.undo_depth(my_id()) : g_guest.my_undo_depth;
+        uint8_t rd = is_ed_leader() ? g_host.redo_depth(my_id()) : g_guest.my_redo_depth;
         snprintf(buf, sizeof buf,
-                 "adveditor fix=%d mode=%s sub=%d(%s) role=%s synced=%d session=%08X rev=%u "
+                 "adveditor fix=%d full=%d mode=%s sub=%d(%s) role=%s leader=%u synced=%d session=%08X rev=%u "
                  "native_markers=%zu draft_markers=%zu acts=%d act=%d can_save=%d(%d) leases=%zu undo=%u redo=%u "
-                 "tx=%u rx=%u snaps=%u/%u prev=%u/%u ltx=%u rejects=%u\n",
-                 (int)g_shared_editor_fix, modes::mode_name(game::mode_id()), sub,
+                 "tx=%u rx=%u snaps=%u/%u prev=%u/%u ltx=%u rejects=%u blobs=%u/%u testplay=%u\n",
+                 (int)g_shared_editor_fix, (int)g_editor_full_fix, modes::mode_name(game::mode_id()), sub,
                  sub == 1 ? "edit" : (sub == 2 ? "play" : "none"),
-                 is_host() ? "host" : (is_guest() ? "guest" : "solo"), (int)(st != nullptr),
-                 st ? st->session_id : 0u, st ? st->rev : 0u, native_cnt, st ? st->markers.size() : 0u, acts,
-                 active ? native_current_act() : -1, (int)can_save, can_save_reason, lt ? lt->leases.size() : 0u, ud, rd,
-                 g_ops_tx, g_ops_rx, g_snaps_tx, g_snaps_rx, g_previews_tx, g_previews_rx, g_leases_tx, g_rejects_rx);
+                 is_ed_leader() ? (is_host() ? "host-leader" : "guest-leader")
+                                : (is_ed_follower() ? "follower" : "solo"),
+                 (unsigned)ed_leader_peer(), (int)(st != nullptr), st ? st->session_id : 0u, st ? st->rev : 0u,
+                 native_cnt, st ? st->markers.size() : 0u, acts, active ? native_current_act() : -1, (int)can_save,
+                 can_save_reason, lt ? lt->leases.size() : 0u, ud, rd, g_ops_tx, g_ops_rx, g_snaps_tx, g_snaps_rx,
+                 g_previews_tx, g_previews_rx, g_leases_tx, g_rejects_rx, g_blobs_tx, g_blobs_rx, g_test_plays);
         return buf;
     };
 
@@ -1849,15 +2475,21 @@ std::string command(const std::vector<std::string>& args)
     if (args[0] == "snapshot") {
         if (!g_shared_editor_fix || !connected())
             return status_line() + "shared editor inactive\n";
-        if (is_host()) {
+        if (is_ed_leader()) {
             host_ensure_session(data);
-            for (const auto& p : C.sess->players())
-                if (p.id != 0 && peer_reads_editor(p.id))
-                    send_snapshot_to_peer(p.id);
+            if (is_host()) {
+                for (const auto& p : C.sess->players())
+                    if (p.id != 0 && peer_reads_editor(p.id))
+                        send_snapshot_to_peer(p.id);
+            } else if (g_editor_full_fix) {
+                std::vector<uint8_t> blob;
+                if (serialize_scenario_resource(data, blob))
+                    send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob);
+            }
             return status_line() + "snapshot broadcast\n";
         }
         wire::adv_editor::HelloSync hs{{g_guest.effective_draft_key(current_draft_key()), 0}, 0};
-        send_to_peer(0, wire::adv_editor::K_HELLO_SYNC, hs, true);
+        send_to_peer(ed_leader_peer(), wire::adv_editor::K_HELLO_SYNC, hs, true);
         return status_line() + "snapshot requested\n";
     }
 
@@ -1927,9 +2559,9 @@ std::string command(const std::vector<std::string>& args)
             op.rot[i] = rot[i];
         op.scale = scale;
 
-        if (is_host()) {
+        if (is_ed_leader()) {
             wire::adv_editor::OpApplied applied;
-            if (!host_commit_and_broadcast(0, 0, op, false, &applied))
+            if (!host_commit_and_broadcast(my_id(), 0, op, false, &applied))
                 return status_line() + "create rejected\n";
             g_undo_router.on_synced_op_committed_directly();
             g_applying = true;
@@ -1977,10 +2609,10 @@ std::string command(const std::vector<std::string>& args)
         for (int i = 0; i < 4; i++)
             op.rot[i] = rot[i];
         op.scale = scale;
-        if (is_host()) {
+        if (is_ed_leader()) {
             wire::adv_editor::OpApplied applied;
             wire::adv_editor::OpReject rej;
-            if (!host_commit_and_broadcast(0, 0, op, false, &applied, &rej))
+            if (!host_commit_and_broadcast(my_id(), 0, op, false, &applied, &rej))
                 return status_line() + std::string("move rejected: ") + reject_name(rej.reason) + "\n";
             g_undo_router.on_synced_op_committed_directly();
             g_applying = true;
@@ -2010,10 +2642,10 @@ std::string command(const std::vector<std::string>& args)
         wire::adv_editor::OpData op;
         op.kind = wire::adv_editor::OP_DELETE_MARKER;
         op.uid = uid;
-        if (is_host()) {
+        if (is_ed_leader()) {
             wire::adv_editor::OpApplied applied;
             wire::adv_editor::OpReject rej;
-            if (!host_commit_and_broadcast(0, 0, op, false, &applied, &rej))
+            if (!host_commit_and_broadcast(my_id(), 0, op, false, &applied, &rej))
                 return status_line() + std::string("delete rejected: ") + reject_name(rej.reason) + "\n";
             g_undo_router.on_synced_op_committed_directly();
             g_applying = true;
@@ -2041,10 +2673,10 @@ std::string command(const std::vector<std::string>& args)
         }
         wire::adv_editor::OpData op;
         op.kind = is_u ? wire::adv_editor::OP_UNDO : wire::adv_editor::OP_REDO;
-        if (is_host()) {
+        if (is_ed_leader()) {
             wire::adv_editor::OpApplied applied;
             wire::adv_editor::OpReject rej;
-            if (!host_commit_and_broadcast(0, 0, op, false, &applied, &rej))
+            if (!host_commit_and_broadcast(my_id(), 0, op, false, &applied, &rej))
                 return status_line() + std::string(args[0]) + " rejected: " + reject_name(rej.reason) + "\n";
             if (is_u) {
                 if (!g_undo_router.undo_stack.empty() && g_undo_router.undo_stack.back() == UndoRoute::Synced)
@@ -2092,9 +2724,9 @@ std::string command(const std::vector<std::string>& args)
             wire::adv_editor::OpData op;
             op.kind = wire::adv_editor::OP_ADD_ACT;
             op.act = (uint8_t)std::clamp(idx, 1, (int)wire::adv_editor::kMaxActs - 1);
-            if (is_host()) {
+            if (is_ed_leader()) {
                 wire::adv_editor::OpApplied applied;
-                if (!host_commit_and_broadcast(0, 0, op, false, &applied))
+                if (!host_commit_and_broadcast(my_id(), 0, op, false, &applied))
                     return status_line() + "act add rejected\n";
                 g_undo_router.on_synced_op_committed_directly();
                 g_applying = true;
@@ -2116,9 +2748,9 @@ std::string command(const std::vector<std::string>& args)
             wire::adv_editor::OpData op;
             op.kind = wire::adv_editor::OP_DELETE_ACT;
             op.act = (uint8_t)std::clamp(idx, 0, (int)wire::adv_editor::kMaxActs - 1);
-            if (is_host()) {
+            if (is_ed_leader()) {
                 wire::adv_editor::OpApplied applied;
-                if (!host_commit_and_broadcast(0, 0, op, false, &applied))
+                if (!host_commit_and_broadcast(my_id(), 0, op, false, &applied))
                     return status_line() + "act delete rejected\n";
                 g_undo_router.on_synced_op_committed_directly();
                 g_applying = true;
@@ -2145,9 +2777,9 @@ std::string command(const std::vector<std::string>& args)
         wire::adv_editor::OpData op;
         op.kind = wire::adv_editor::OP_SET_CAPTAIN;
         op.key = k;
-        if (is_host()) {
+        if (is_ed_leader()) {
             wire::adv_editor::OpApplied applied;
-            if (!host_commit_and_broadcast(0, 0, op, false, &applied))
+            if (!host_commit_and_broadcast(my_id(), 0, op, false, &applied))
                 return status_line() + "captain set rejected\n";
             g_undo_router.on_synced_op_committed_directly();
             g_applying = true;

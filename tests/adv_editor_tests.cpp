@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "adv_editor_logic.h"
+#include "adventure_logic.h"
 
 static int g_checks = 0, g_fails = 0;
 #define CHECK(cond)                                                                                                    \
@@ -640,6 +641,131 @@ static void test_playtest_then_save_as_accepts_new_draft_key()
     CHECK(guest.synced && guest.state.draft_key == draft_b && guest.state.session_id == 0x20202020u);
 }
 
+static void test_editor_leader_election_and_guest_to_guest()
+{
+    // BUG-1653: Guest 1 <-> Guest 2 shared Adventure Editor when Host is outside Edit Mode
+    adventure::PeerElection ed_el;
+    wire::Key3 dk = mk_key(0xED1234u, 0x030BDEE3u, 0x408A0000u);
+
+    CHECK(ed_el.join(2, dk) == 2);
+    CHECK(ed_el.join(1, dk) == 1);
+    CHECK(ed_el.leader_of(dk) == 1);
+
+    // Guest 1 runs HostEditor as leader, Guest 2 runs GuestEditor as follower
+    HostEditor g1_leader;
+    GuestEditor g2_follower;
+    g2_follower.my_id = 2;
+
+    g1_leader.start_session(dk, 0xA1A1A1A1u, 1, 0, mk_key(0x100u), {mk_marker(1, 0, 0.f, 0.f, 0.f)});
+    for (const auto& c : g1_leader.build_snapshot_chunks())
+        CHECK(g2_follower.on_snapshot_chunk(c));
+    CHECK(g2_follower.synced && g2_follower.state.markers.size() == 1);
+
+    // Guest 1 creates a marker (actor=1), Guest 2 creates a marker (actor=2), each undoes only their own op
+    OpApplied a1, a2, a3;
+    OpReject rej;
+    CHECK(g1_leader.apply_op(1, 0, mk_create(1, 10.f, 0.f, 0.f), 1.0, a1, rej));
+    CHECK(g1_leader.apply_op(2, 11, mk_create(2, 20.f, 0.f, 0.f), 1.5, a2, rej));
+    std::vector<OpApplied> ready;
+    g2_follower.on_op_applied(a1, ready);
+    g2_follower.on_op_applied(a2, ready);
+    CHECK(g2_follower.state.markers.size() == 3);
+    CHECK(g1_leader.undo_depth(1) == 1 && g1_leader.undo_depth(2) == 1);
+
+    OpData undo_op;
+    undo_op.kind = OP_UNDO;
+    CHECK(g1_leader.apply_op(1, 0, undo_op, 2.0, a3, rej));
+    CHECK(a3.op.kind == OP_DELETE_MARKER && a3.op.uid == a1.op.uid);
+    CHECK(g1_leader.state.markers.count(a2.op.uid) == 1);
+
+    // Guest 1 leaves -> Guest 2 deterministically takes over as leader; Host joining takes over peer 0
+    CHECK(ed_el.leave(1));
+    CHECK(ed_el.leader_of(dk) == 2);
+    CHECK(ed_el.join(0, dk) == 0);
+    CHECK(ed_el.leader_of(dk) == 0);
+}
+
+static void test_editor_ext_blob_sync_and_wire()
+{
+    // BUG-1671: Full 14-subsystem editor blob chunking, CRC32 integrity, out-of-order reassembly, & Test Play wire
+    using namespace adv_editor_ext;
+    wire::Key3 dk = mk_key(0x55667788u, 0x030BDEE3u, 0x408A0000u);
+
+    // EdPresence, EdLeader, TestPlayMsg roundtrips
+    {
+        EdPresence p{dk, 1};
+        net::Writer w;
+        p.write(w);
+        net::Reader r(w.data.data(), w.data.size());
+        EdPresence out;
+        CHECK(out.read(r) && out.draft_key == dk && out.active == 1);
+    }
+    {
+        EdLeader l{dk, 1, 2};
+        net::Writer w;
+        l.write(w);
+        net::Reader r(w.data.data(), w.data.size());
+        EdLeader out;
+        CHECK(out.read(r) && out.draft_key == dk && out.leader_id == 1 && out.active_count == 2);
+    }
+    {
+        TestPlayMsg tp{dk, 0x9999u, 1};
+        net::Writer w;
+        tp.write(w);
+        net::Reader r(w.data.data(), w.data.size());
+        TestPlayMsg out;
+        CHECK(out.read(r) && out.draft_key == dk && out.session_id == 0x9999u && out.entering_play == 1);
+    }
+
+    // Multi-chunk BLOB_RESOURCE reassembly out of order + wire roundtrip per chunk
+    std::vector<uint8_t> payload(3100);
+    for (size_t i = 0; i < payload.size(); i++)
+        payload[i] = (uint8_t)((i * 73u + 19u) & 0xFFu);
+
+    auto chunks = split_blob(dk, 0x1111u, 1u, BLOB_RESOURCE, 0, payload);
+    CHECK(chunks.size() == 4); // ceil(3100 / 960) = 4
+
+    BlobAssembler asm1;
+    std::vector<uint8_t> out_blob;
+    // Deliver chunks out of order: 2, 0, 3, 1 via wire encode/decode
+    int order[4] = {2, 0, 3, 1};
+    for (int k = 0; k < 4; k++) {
+        net::Writer w;
+        chunks[order[k]].write(w);
+        CHECK(w.data.size() + 36 <= 1200); // fits inside UDP MTU
+        net::Reader r(w.data.data(), w.data.size());
+        BlobChunk decoded;
+        CHECK(decoded.read(r));
+        bool done = asm1.push(decoded, out_blob);
+        CHECK(done == (k == 3));
+    }
+    CHECK(out_blob == payload);
+
+    // Corrupted CRC32 rejected cleanly
+    auto tf_chunks = split_blob(dk, 0x1111u, 2u, BLOB_TERRAFORM, 1, payload);
+    tf_chunks[1].data[10] ^= 0xFFu;
+    bool ok_corrupt = false;
+    for (const auto& c : tf_chunks)
+        ok_corrupt = asm1.push(c, out_blob);
+    CHECK(!ok_corrupt && out_blob.empty());
+
+    // Newer blob_id preempts stale partial older blob_id; older blob_id ignored
+    auto b3 = split_blob(dk, 0x1111u, 3u, BLOB_RESOURCE, 0, payload);
+    auto b4 = split_blob(dk, 0x1111u, 4u, BLOB_RESOURCE, 0, payload);
+    CHECK(!asm1.push(b3[0], out_blob)); // partial blob 3
+    CHECK(!asm1.push(b4[0], out_blob)); // blob 4 preempts blob 3
+    CHECK(!asm1.push(b3[1], out_blob)); // stale blob 3 chunk ignored
+    for (size_t i = 1; i < b4.size(); i++) {
+        bool done = asm1.push(b4[i], out_blob);
+        CHECK(done == (i + 1 == b4.size()));
+    }
+    CHECK(out_blob == payload);
+
+    // Oversized (> 2 MiB) refused by split_blob
+    std::vector<uint8_t> huge(kMaxBlobBytes + 1, 0xAAu);
+    CHECK(split_blob(dk, 0x1111u, 5u, BLOB_RESOURCE, 0, huge).empty());
+}
+
 int main()
 {
     test_family_gating();
@@ -652,6 +778,8 @@ int main()
     test_lease_deny_and_op_reject_snapback();
     test_undo_router_mixed_synced_and_native();
     test_playtest_then_save_as_accepts_new_draft_key();
+    test_editor_leader_election_and_guest_to_guest();
+    test_editor_ext_blob_sync_and_wire();
     printf("adv_editor_tests: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }
