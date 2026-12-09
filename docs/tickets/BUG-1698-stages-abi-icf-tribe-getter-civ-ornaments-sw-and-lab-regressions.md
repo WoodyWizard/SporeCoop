@@ -1,18 +1,18 @@
 ---
 id: BUG-1698
 title: "Stages ABI & Lab Regressions: ICF h_GetPlayerTribe 0x00BFC730 guard, Civ ornament +0x450 / UAF, Civ_GetSwTool null crash, BT_GoalSlotStart 32B OOB, rivals_editor_drama & rivals_tribe_wipe"
-status: open
+status: fixed
 kind: bug
 stage: Civ
 reported: 2026-12-09
 source: Post-v0.8.7 Ghidra ABI Audit (Auditor 3 - 162 symbols, 45 hooks) + SPORE-lab out/lab/20261209-153731
 role: both
 versions: 0.8.7
-fixed_in:
-branch:
-commits:
-tests: rivals_editor_drama, rivals_tribe_wipe, tests/civ_tests.cpp, tests/tribe_tests.cpp
-switch: none
+fixed_in: unreleased
+branch: main
+commits: 19b17ce0
+tests: rivals_editor_drama, rivals_tribe_wipe, rivals_civ_spec_sw, tests/civ_tests.cpp, tests/tribe_tests.cpp, tests/tribe_rivals_tests.cpp
+switch: none (post-v0.8.7 Ghidra ABI and lab regression fix)
 signature:
 docs:
 related: BUG-1652, BUG-1658, BUG-1663, BUG-1669, BUG-1684, BUG-1688
@@ -32,10 +32,19 @@ Post-release Ghidra ABI audit of Civ, Tribe, Cell, Creature, and Core plus heavy
 ICF symbol aliasing on `0x00BFC730`, wrong city layout offset (`0x3EC` vs `0x450`), missing bounds check before `Civ_GetSwTool`, undersized stack argument to `BT_GoalSlotStart`, and two minor regressions in v0.8.7 drama/wipe logic.
 
 ## Fix
-Pending.
+- Guarded `h_GetPlayerTribe` (`0x00BFC730` ICF getter) in `mods/coop/tribe.cpp` to spoof only when `g_spoof_get_player_tribe && nm && nm == game::noun_manager()`.
+- Fixed `remove_ornament_near` in `mods/coop/civ.cpp` to clear from `city + 0x450` (ornaments layout) and release the vector reference before `DestroyInstance`.
+- Added `civ_has_sw_tool` bounds/null check on `civ + 0x470` in `mods/coop/civ_shots.cpp` before `Civ_GetSwTool` / `LaunchTargetedSW`.
+- Passed a zero-initialized 32-byte `data32[8]` buffer to `BT_GoalSlotStart` in `mods/coop/player_rules.cpp`.
+- Released popped `cCreatureAnimal*` refs in `h_BTBeastmaster` (`mods/coop/tribe.cpp`) and checked `H->hook_create` return in `mods/coop/debug.cpp` (`c_loadhook`).
+- Fixed `rivals_editor_drama` (`mods/coop/drama.cpp`): always detach rival Summon Flock members from Host's native `mPosseMembers` (`a_PosseRemove`), bumped `drama::debug` buffer to `char b[512]`, and placed `flock_owners=%zu` at the end of the summary line.
+- Fixed `rivals_tribe_wipe` (`mods/coop/tribe_rivals_logic.h`): cleared `st.grace_until = 0.0` in `step_wipe_recovery` once `live_members > 0`, preserving transient post-assignment/Outfitter 0-member grace while granting immediate 300s PvP immunity on live-combat wipes.
 
 ## Verification
-Pending.
+- FAIL: out/lab/20261209-153731 (`rivals_editor_drama`, `rivals_tribe_wipe`).
+- PASS: out/lab/20261209-161752 (`rivals_editor_drama`, `rivals_tribe_wipe`, `rivals_civ_spec_sw`, `rivals_civ`, `rivals_tribe`, `civ`, `tribe`, 18/18 PASS).
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts including `tribe_rivals_tests`, `civ_tests`, `tribe_tests`, ASan/UBSan/TSan, fuzz).
 
 ## History
 - 2026-12-09: opened from post-v0.8.7 Ghidra ABI audit and SPORE-lab `out/lab/20261209-153731`.
+- 2026-12-09: fixed in `19b17ce0` and verified GREEN in `out/lab/20261209-161752`.

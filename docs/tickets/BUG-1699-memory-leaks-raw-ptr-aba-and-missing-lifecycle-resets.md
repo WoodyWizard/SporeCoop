@@ -1,18 +1,18 @@
 ---
 id: BUG-1699
 title: "32-bit Memory Leaks, Raw-Pointer ABA Maps, and Missing Lifecycle Resets (Space, Civ, Tribe, NPC, WorldObj)"
-status: open
+status: fixed
 kind: bug
 stage: All
 reported: 2026-12-09
 source: Post-v0.8.7 Static Cluster Audit (Auditor 4 - 32-bit memory & lifecycle cluster)
 role: both
 versions: 0.8.7
-fixed_in:
-branch:
-commits:
+fixed_in: unreleased
+branch: main
+commits: 3dba71e9, 19b17ce0
 tests: tests/core_tests.cpp, tests/space_tests.cpp, tests/civ_tests.cpp, tests/tribe_tests.cpp
-switch: none
+switch: none (post-v0.8.7 memory & lifecycle cluster fix)
 signature:
 docs:
 related: BUG-1658, BUG-1666, BUG-1667, BUG-1669, BUG-1676
@@ -31,10 +31,15 @@ Static cluster audit of v0.8.7 identified 6 unbounded/leaking state containers a
 New v0.8.7 caches/queues were added without world-change resets, size bounds, or stable ID / `LiveRef` indirection.
 
 ## Fix
-Pending.
+- Bounded `g_pending_place_objs` via `try_push_capped_map` (128 planets, 32 entries/planet, no empty map entries past cap) and cleared `g_pending_place_objs`, `g_pending_monoliths`, and `g_deferred_world_ops` on `kWorldChange` / `on_session_end` (`mods/coop/spacecoop.cpp`).
+- Replaced raw `void* city` keys in `g_wall_style_by_city`, `g_orn_sent`, and `g_name_anthem_sent` with `uint32_t` (`game::object_serial(city)`) capped at 256 entries, and cleared them on `kWorldChange` including `kSpace` transitions (`mods/coop/civ.cpp`).
+- Capped `g_social_snaps` at 256 entries with stale/oldest eviction (`mods/coop/tribe.cpp`); switched `space_diplomacy.cpp` and `space_allies.cpp` deferred queues/sets to bounded `world_epoch`-tagged `EpochQueue`/`EpochSet`; captured `game::LiveRef` in `mods/coop/npc.cpp` `run_outside_frame` lambdas; capped and pruned `g_tool_last_pos` / `g_tool_base` (`mods/coop/worldobj.cpp`).
 
 ## Verification
-Pending.
+- no-fail-run: static cluster memory/lifecycle fixes verified via unit tests (ASan/UBSan/TSan) and live SPORE-lab runs.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts).
+- PASS: out/lab/20261209-161752 (18/18 PASS).
 
 ## History
 - 2026-12-09: opened from post-v0.8.7 static cluster audit.
+- 2026-12-09: fixed in `3dba71e9` and `19b17ce0` and verified via unit tests + SPORE-lab.

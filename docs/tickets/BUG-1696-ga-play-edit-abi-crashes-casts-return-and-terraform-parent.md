@@ -1,18 +1,18 @@
 ---
 id: BUG-1696
 title: "GA Play & Edit Ghidra ABI: ApplyImpulse heap corruption, ReactToPowerup 3-arg crash, PROP_ITEM_DROP cast crash, prop position offset, AddMember bool, terraform mpParent wipe, pause token"
-status: open
+status: fixed
 kind: bug
 stage: Adventure
 reported: 2026-12-09
 source: Post-v0.8.7 Ghidra ABI Audit (Auditor 2 - 76 symbols, 31 hooks against GOG 2024 SporeApp.exe)
 role: both
 versions: 0.8.7
-fixed_in:
-branch:
-commits:
-tests: tests/adventure_tests.cpp, tests/adv_editor_tests.cpp
-switch: none
+fixed_in: unreleased
+branch: main
+commits: 4844f267
+tests: tests/adventure_tests.cpp, tests/adv_editor_tests.cpp, ga_lab
+switch: none (post-v0.8.7 Ghidra ABI fix)
 signature:
 docs:
 related: BUG-1654, BUG-1655, BUG-1656, BUG-1673, BUG-1674
@@ -33,10 +33,17 @@ Post-release Ghidra ABI audit of all new v0.8.7 Galactic Adventures Play and Sha
 Multiple-inheritance `cGameData*` vs `cSpatialObject*` / `cLocomotiveObject*` pointer offsets, missing 3rd parameter on `ScenarioPowerup_ReactToPowerup`, `bool` vs `uint32_t` return width, and `PropertyList::mpParent` clobbering during `ScenarioTerraform_LoadProps`.
 
 ## Fix
-Pending.
+- Cast `AB_KNOCKBACK` target via `game::cast(target, kLocomotiveType)` (`0x0116DD1Bu`) and pass `bool false` with finite impulse validation to `cCreatureBase_ApplyImpulse` (`mods/coop/adventure.cpp`).
+- Fixed `ScenarioPowerup_ReactToPowerup` hook/trampoline/passthrough to 3-arg `__cdecl(obj1, obj2, contact*)` and passed a zero-initialized stack contact buffer on `PROP_PAD_FX` replay.
+- Converted `creature_held_item()` `cSpatialObject*` to `cGameData*` (`kGameDataType`) before `a_DropItem` / `game::set_object_position`; replaced creature-only `game::position()` with `safe_object_pos()` (`game::object_position` + `isfinite`) across all 6 non-creature GA hooks and `poll_building_deaths`; passed `game::cast(obj, kSpatialType)` to `o_DestroyCollectedItem`.
+- Changed `cPosseSimulator_AddMember` hook/trampoline return type from `uint32_t` to `bool`; switched `kGaPauseToken` to Spore's registered `"gameplay"` pause token `0x04BF38A7u`.
+- In `mods/coop/adv_editor.cpp`, saved and `AddRef`d `tf->mPropList->mpParent` before `ScenarioTerraform_LoadProps`, restored via `App::PropertyList::SetParent` (`0x006A1710`), and `Release`d the guard ref; added `cScenarioResource` header pre-validation + backup/restore on failed `ResourceRead`, `act` clamping, and `BLOB_TERRAFORM` sync on native Undo/Redo; updated `data/symbols/overrides_dc04aee5.sym`.
 
 ## Verification
-Pending.
+- no-fail-run: Ghidra ABI audit bugs verified via unit tests and full 6-scenario GA Playability Lab run.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (`adventure_tests`, `adv_editor_tests` 405/405, ASan/UBSan/TSan, fuzz, `re_lint`).
+- PASS: out/ga-lab/20261209-161757 (`s1..s6`, 0/0 faults across all 6 scenarios, 5/6 PLAYABLE, `s3` 20/21 + 1 non-blocking sky probe warn).
 
 ## History
 - 2026-12-09: opened from post-v0.8.7 Ghidra ABI audit.
+- 2026-12-09: fixed in `4844f267` and verified via unit tests + full GA Lab.

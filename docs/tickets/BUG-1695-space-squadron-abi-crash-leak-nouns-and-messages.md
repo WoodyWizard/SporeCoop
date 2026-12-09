@@ -1,18 +1,18 @@
 ---
 id: BUG-1695
 title: "Space & Squadron Ghidra ABI: SpawnUFO 3-arg crash, clear_fx_tools AddRef leak, dead noun IDs / cCity+0x2BC vector corruption, Supersizer/BeamDown contract"
-status: open
+status: fixed
 kind: bug
 stage: Space
 reported: 2026-12-09
 source: Post-v0.8.7 Ghidra ABI Audit (Auditor 1 - 35 symbols, 27 hooks against GOG 2024 SporeApp.exe)
 role: both
 versions: 0.8.7
-fixed_in:
-branch:
-commits:
-tests: tests/space_tests.cpp, tests/space_rivals_tests.cpp
-switch: none
+fixed_in: unreleased
+branch: main
+commits: 3dba71e9
+tests: tests/space_tests.cpp, tests/space_rivals_tests.cpp, space, rivals_space, space_fleet_leader, space_fleet_host_leaves, space_editor_colonies
+switch: none (post-v0.8.7 Ghidra ABI fix)
 signature:
 docs:
 related: BUG-1657, BUG-1666, BUG-1667, BUG-1671, BUG-1676
@@ -30,10 +30,17 @@ Post-release Ghidra ABI audit of all new v0.8.7 Space and Squadron hooks/calls i
 Signature and struct-layout mismatches against `SporeApp.exe` introduced during the v0.8.7 Space/Squadron feature expansion.
 
 ## Fix
-Pending.
+- Fixed `Simulator::SpawnUFO` escort spawn in `mods/coop/squadron.cpp` to 3-arg `cdecl(6, &epol, (void*)key)` + `game::set_object_position` and loco `Teleport`; tightened `h_FireTool` / `replay_player_fx` weapon filtering via `is_broadcastable_player_fx_tool`.
+- Fixed `clear_fx_tools` in `mods/coop/squadron.cpp` to call `vcall<uint32_t>(ptr, 2)` (`Release`) instead of slot 1 (`AddRef`), with pointer and vtable readability checks.
+- Replaced nonexistent noun IDs `0x02446194` / `0x018C90E8` in `mods/coop/spacecoop.cpp` with real `cCity` (`0x018C43E8`) and `cGameDataUFO` (`0x018EBADC`); removed `cCity + 0x2BC = 0` vector corruption and replaced `TFX_MIND_ERASE` with safe `cCombatant + 0x28` last-attacker clearing + `Release`.
+- Fixed `kMsgSupersizer` (`0x06565534`) contract in `mods/coop/spacecoop.cpp` to read/restore `g_tool_listener+0x04..0x18`, removed dead `kMsgBeamDown` SpaceToolListener send, added `readable_vt` checks, fixed `WC_COLONY_OP` Demolish Colony city resolution, null-checked `active_planet()` in `space_eco.cpp`, and switched `space_diplomacy.cpp` to bounds-checked `spacecoop::star_record()`.
 
 ## Verification
-Pending.
+- no-fail-run: Ghidra ABI audit bugs verified via unit tests and live multi-instance SPORE-lab runs.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`).
+- PASS: out/lab/20261209-161752 (`space`, `rivals_space`, `space_fleet_leader`, `space_fleet_host_leaves`, `space_editor_colonies`, 18/18 PASS).
+- PASS: out/lab/20261209-162427 (`mixed` 0.8.6 <-> current, 7/7 PASS).
 
 ## History
 - 2026-12-09: opened from post-v0.8.7 Ghidra ABI audit.
+- 2026-12-09: fixed in `3dba71e9` and verified via unit tests + SPORE-lab.

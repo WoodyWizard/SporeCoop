@@ -1,18 +1,18 @@
 ---
 id: BUG-1702
 title: "Hostile Wire Validation & Full v0.8.7 Decoder Fuzz Coverage (WC_DAMAGE off, Transform/pos isfinite, noun whitelists, tests/fuzz_decoders.cpp)"
-status: open
+status: fixed
 kind: bug
 stage: All
 reported: 2026-12-09
 source: Post-v0.8.7 Static Cluster Audit (Auditor 4 - wire parser safety & fuzzer coverage)
 role: both
 versions: 0.8.7
-fixed_in:
-branch:
-commits:
-tests: tests/fuzz_decoders.cpp, tests/space_tests.cpp
-switch: none
+fixed_in: unreleased
+branch: main
+commits: 3dba71e9, 19b17ce0
+tests: tests/fuzz_decoders.cpp, tests/space_tests.cpp, tests/civ_tests.cpp, tests/tribe_tests.cpp
+switch: none (post-v0.8.7 wire security & fuzzer cluster fix)
 signature:
 docs:
 related: BUG-1657, BUG-1658, BUG-1666, BUG-1669, BUG-1671
@@ -28,10 +28,13 @@ Post-release wire security and fuzzer audit found untrusted field handling in ne
 Rapid v0.8.7 feature additions trusted peer-sent fields and omitted matching fuzz harness entries.
 
 ## Fix
-Pending.
+- Whitelisted `(noun, off)` in `WC_DAMAGE` with `game::cast(target, kCombatantType)` verification, whitelisted valid nouns on `WC_DESTROY_CITY`, `WC_COLONY_OP`, and `TFX_ABDUCT`, and validated `finite_transform` / `std::isfinite` on all wire Transforms and 3D vectors across `mods/coop/spacecoop.cpp`, `mods/coop/squadron.cpp`, `mods/coop/civ.cpp`, and `mods/coop/tribe.cpp`.
+- Added comprehensive `fuzz_v087_logic` and `kWireDecoders` fuzz harnesses in `tests/fuzz_decoders.cpp` covering all new v0.8.7 wire decoders (GA Play/Editor, Civ/Space planner/ornaments/comm/pie/Rivals, Tribe/Cell/Creature Rivals codecs).
 
 ## Verification
-Pending.
+- no-fail-run: wire security hardening and fuzzer coverage verified via ASan/UBSan/TSan and `unit-fuzz`.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (`unit-fuzz`, `test-asan`, `test-tsan`, `space_tests`, `civ_tests`, `tribe_tests`).
 
 ## History
 - 2026-12-09: opened from post-v0.8.7 static cluster audit.
+- 2026-12-09: fixed in `3dba71e9` and `19b17ce0` and verified via `unit-fuzz` + ASan/UBSan/TSan.
