@@ -1405,3 +1405,5 @@ SporeCoop::SimSingleton_AllocName=0x0145F894 ; verified (Ghidra 2026-12-09, GOG 
 SporeCoop::ColonySequencer_ctor=0x00AE5BB0 ; verified (Ghidra 2026-12-09, GOG 2024 dc04aee5) thiscall void*(void*) called at 0x0105B983 to construct ColonySequencer_ptr
 SporeCoop::ColonySequencer_StartDrop=0x00AE4950 ; verified (Ghidra 2026-12-09, GOG 2024 dc04aee5) thiscall void*(void* seq, void* cb, uint32_t pol, const float* pos, uint32_t a4, uint32_t propId, uint32_t a6, uint32_t a7, uint32_t a8) ret 0x20, called at 0x0105B9AF
 SporeCoop::PlaceColony_OnLanded=0x01058C60 ; verified (Ghidra 2026-12-09, GOG 2024 dc04aee5) drop-pod completion callback passed to ColonySequencer_StartDrop at 0x0105B9A8 (creates live cCity + sets star/planet ownership)
+# v0.8.7 Wave 1 Space Stage fixes
+SporeCoop::cEmpire_ClearTributeDemand_PayRet=0x0102EFCD ; verified (objdump 2026-12-07, GOG 2024 dc04aee5, BUG-1648) return address inside Space tribute payment handler immediately after call cEmpire_ClearTributeDemand (0x0102EFC8)

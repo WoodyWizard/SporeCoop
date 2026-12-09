@@ -23,6 +23,7 @@
 #include "space_ext.h"
 #include "space_logic.h"
 #include "space_rivals.h"
+#include "squadron.h"
 #include "sporekit_game.hpp"
 #include "fixes.h"
 #include "settings.h"
@@ -61,7 +62,8 @@ enum Kind : uint8_t {
     K_COLOUR = 8,
     K_TERRA_REC = 9,
     K_ADV_MISSION = 95,
-    K_MISSION_CLAIM = 96
+    K_MISSION_CLAIM = 96,
+    K_ESCORT_STATE = 102
 };
 
 static uintptr_t a_PlayerUFOGet, a_Context, a_ActivePlanet, a_StarMgr, a_GetStarRecord, a_ModeSpace, a_EnterSystem,
@@ -1055,7 +1057,8 @@ static void star_species_sync_epoch()
 
 static void send_star_species(uint32_t star_id, const wire::Key3& key)
 {
-    if (!connected() || !g_star_species_fix || C.sess->role() != net::Role::Host || !star_id || !key.v[0])
+    // BUG-1648: allow both Host and Guests (first visitor of an unvisited tech 2..5 star) to sync star species.
+    if (!connected() || !g_star_species_fix || !star_id || !key.v[0])
         return;
     net::Writer w;
     wire::space_planets::StarSpecies{star_id, key}.write(w);
@@ -1086,9 +1089,9 @@ void replay_star_species_to(uint8_t peer)
         send_star_species_to(peer, sid, k);
 }
 
-static bool apply_star_species_on_guest(uint32_t star_id, const wire::Key3& key)
+static bool apply_star_species(uint32_t star_id, const wire::Key3& key)
 {
-    if (!g_star_species_fix || !connected() || !in_space() || C.sess->role() != net::Role::Client || !star_id || !key.v[0])
+    if (!g_star_species_fix || !connected() || !in_space() || !star_id || !key.v[0])
         return false;
     void* prof = game::species_by_key({key.v[0], key.v[1], key.v[2]});
     if (!prof) {
@@ -1120,17 +1123,20 @@ static bool apply_star_species_on_guest(uint32_t star_id, const wire::Key3& key)
     return true;
 }
 
-void on_star_species(uint8_t, uint32_t star_id, const uint32_t key[3])
+void on_star_species(uint8_t origin, uint32_t star_id, const uint32_t key[3])
 {
     if (!g_star_species_fix || !star_id || !key || !key[0])
         return;
     star_species_sync_epoch();
+    // BUG-1648: Host wins ties if Host already cached a species for this star; otherwise adopt first visitor's species.
+    if (origin != 0 && g_star_species_cache.count(star_id))
+        return;
     wire::Key3 k;
     memcpy(k.v, key, 12);
     g_star_species_rx++;
     if (g_star_species_cache.size() < 2048 || g_star_species_cache.count(star_id))
         g_star_species_cache[star_id] = k;
-    if (!apply_star_species_on_guest(star_id, k)) {
+    if (!apply_star_species(star_id, k)) {
         if (g_star_species_pending.size() < 2048 || g_star_species_pending.count(star_id))
             g_star_species_pending[star_id] = k;
     } else {
@@ -1144,11 +1150,10 @@ static void star_species_tick(double now)
         return;
     g_star_species_last_tick = now;
     star_species_sync_epoch();
-    if (!g_star_species_fix || !connected() || !in_space() || C.sess->role() != net::Role::Client ||
-        g_star_species_pending.empty())
+    if (!g_star_species_fix || !connected() || !in_space() || g_star_species_pending.empty())
         return;
     for (auto it = g_star_species_pending.begin(); it != g_star_species_pending.end();) {
-        if (apply_star_species_on_guest(it->first, it->second))
+        if (apply_star_species(it->first, it->second))
             it = g_star_species_pending.erase(it);
         else
             ++it;
@@ -1202,14 +1207,15 @@ static void* SK_THISCALL h_SpeciesProfile(void* star)
 
     void* r = o_SpeciesProfile(star);
 
-    if (host_active && r && star_id && tech >= 2 && tech <= 5 && !IsBadReadPtr(star, 0x84)) {
+    if ((host_active || guest_active) && r && star_id && tech >= 2 && tech <= 5 && !IsBadReadPtr(star, 0x84)) {
         wire::Key3 k;
         memcpy(k.v, (uint8_t*)star + 0x74, 12);
         if (k.v[0]) {
             star_species_sync_epoch();
             auto it = g_star_species_cache.find(star_id);
-            if ((it == g_star_species_cache.end() && g_star_species_cache.size() < 2048) ||
-                (it != g_star_species_cache.end() && it->second != k)) {
+            bool should_broadcast = (it == g_star_species_cache.end() && g_star_species_cache.size() < 2048) ||
+                                    (host_active && it != g_star_species_cache.end() && it->second != k);
+            if (should_broadcast) {
                 g_star_species_cache[star_id] = k;
                 send_star_species(star_id, k);
                 creations::share_world_species(k.v);
@@ -2235,57 +2241,64 @@ static void tut_sync_tick(double now)
 {
     if (!g_tut_drive_sync_fix || !in_space() || !connected())
         return;
-    if (spaceext::is_host()) {
-        if (now - g_tut_last_poll < 0.25)
-            return;
-        g_tut_last_poll = now;
-        uint64_t peers = 0;
-        if (C.partners)
-            for (auto& p : C.partners())
-                if (p.id < 64)
-                    peers |= 1ull << p.id;
-        spacelogic::TutorialState st;
-        bool has_mm = false, has_inv = false;
-        read_tutorial_state(st, has_mm, has_inv);
-        if (!has_mm && !has_inv)
-            return;
-        uint8_t cur_mask = spacelogic::tutorial_pack(st);
-        uint32_t cur_epoch = spaceext::world_epoch();
-        if (spacelogic::tutorial_sync_should_send(g_tut_drive_sync_fix, true, in_space(), connected(), cur_mask,
-                                                  g_tut_last_mask, cur_epoch, g_tut_last_epoch, peers,
-                                                  g_tut_last_peers)) {
-            wire::space_core::Mission msg;
-            msg.reward = 0.f;
-            msg.mission_id = spacelogic::tutorial_sync_mission_id(cur_mask);
-            void* inv = inventory();
-            auto push_drive = [&](uint32_t hash) {
-                Key tk = tool_key_for(inv, hash);
-                wire::Key3 k3;
-                memcpy(k3.v, tk.v, sizeof k3.v);
-                msg.tools.push_back(k3);
-            };
-            if (st.has_interplanetary)
-                push_drive(spacelogic::kToolInterplanetaryDrive);
-            if (st.has_interstellar)
-                push_drive(spacelogic::kToolInterstellarDrive);
-            net::Writer w;
-            msg.write(w);
-            send(K_MISSION, w);
-            g_tut_sync_tx++;
-            g_tut_last_mask = cur_mask;
-            g_tut_last_epoch = cur_epoch;
-            g_tut_last_peers = peers;
-            H->log(M, SK_INFO, "space: broadcast tutorial sync mask=0x%02X peers=0x%llX (#%u, BUG-1559)",
-                   (unsigned)cur_mask, (unsigned long long)peers, g_tut_sync_tx);
-        } else {
-            // Drop bits for partners who left Space so re-entry triggers a fresh sync.
-            g_tut_last_peers &= peers;
-        }
-        return;
-    }
+    // BUG-1648: bidirectional Space tutorial / drive / starter tool sync so a Guest completing Flight School
+    // first also unlocks Interstellar Drive & starter tools for Host and other Guests in Space Together.
     if (g_tut_host_valid && now - g_tut_guest_last_apply >= 0.5) {
         g_tut_guest_last_apply = now;
         tut_sync_apply_guest();
+    }
+    if (now - g_tut_last_poll < 0.25)
+        return;
+    g_tut_last_poll = now;
+    uint64_t peers = 0;
+    if (C.partners)
+        for (auto& p : C.partners())
+            if (p.id < 64)
+                peers |= 1ull << p.id;
+    spacelogic::TutorialState st;
+    bool has_mm = false, has_inv = false;
+    read_tutorial_state(st, has_mm, has_inv);
+    if (!has_mm && !has_inv)
+        return;
+    uint8_t cur_mask = spacelogic::tutorial_pack(st);
+    uint32_t cur_epoch = spaceext::world_epoch();
+    bool is_host_role = spaceext::is_host();
+    bool should_send = false;
+    if (is_host_role) {
+        should_send = spacelogic::tutorial_sync_should_send(g_tut_drive_sync_fix, true, in_space(), connected(),
+                                                            cur_mask, g_tut_last_mask, cur_epoch, g_tut_last_epoch,
+                                                            peers, g_tut_last_peers);
+    } else if (!space_rivals_active() && cur_mask != 0 && cur_epoch != 0) {
+        uint8_t known = (cur_epoch == g_tut_last_epoch) ? (uint8_t)(g_tut_last_mask | (g_tut_host_valid ? g_tut_host_mask : 0)) : 0;
+        should_send = (cur_mask & ~known) != 0;
+    }
+    if (should_send) {
+        wire::space_core::Mission msg;
+        msg.reward = 0.f;
+        msg.mission_id = spacelogic::tutorial_sync_mission_id(cur_mask);
+        void* inv = inventory();
+        auto push_drive = [&](uint32_t hash) {
+            Key tk = tool_key_for(inv, hash);
+            wire::Key3 k3;
+            memcpy(k3.v, tk.v, sizeof k3.v);
+            msg.tools.push_back(k3);
+        };
+        if (st.has_interplanetary)
+            push_drive(spacelogic::kToolInterplanetaryDrive);
+        if (st.has_interstellar)
+            push_drive(spacelogic::kToolInterstellarDrive);
+        net::Writer w;
+        msg.write(w);
+        send(K_MISSION, w);
+        g_tut_sync_tx++;
+        g_tut_last_mask = cur_mask;
+        g_tut_last_epoch = cur_epoch;
+        g_tut_last_peers = peers;
+        H->log(M, SK_INFO, "space: broadcast tutorial sync mask=0x%02X peers=0x%llX (#%u, BUG-1559/BUG-1648)",
+               (unsigned)cur_mask, (unsigned long long)peers, g_tut_sync_tx);
+    } else if (is_host_role) {
+        // Drop bits for partners who left Space so re-entry triggers a fresh sync.
+        g_tut_last_peers &= peers;
     }
 }
 
@@ -2392,7 +2405,8 @@ static void terra_tick(double now)
     if (!g_terra_planet || (!g_terra_acc[0] && !g_terra_acc[1] && !g_terra_acc[2]))
         return;
     bool here = false;
-    for (auto& p : partners_here())
+    // BUG-1648: include Neutral/War rivals on the same planet so live terraforming animations sync in Space Rivals too.
+    for (auto& p : partners_here(false))
         (void)p, here = true;
     if (here) {
         net::Writer w;
@@ -3043,9 +3057,10 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             break; // cut: no notice, no tools
         uint8_t tut_mask = 0;
         if (spacelogic::is_tutorial_sync_mission_id(msg.mission_id, tut_mask)) {
-            if (origin == 0 && !spaceext::is_host()) { // BUG-1559: host-authoritative tutorial & drive sync
+            // BUG-1559 / BUG-1648: accept tutorial sync from Host always, and from Guests in Space Together.
+            if (origin == 0 || !space_rivals_active()) {
                 g_tut_sync_rx++;
-                g_tut_host_mask = tut_mask;
+                g_tut_host_mask = g_tut_host_valid ? (uint8_t)(g_tut_host_mask | tut_mask) : tut_mask;
                 g_tut_host_valid = true;
                 tut_sync_apply_guest();
             }
@@ -3215,6 +3230,9 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         }
         break;
     }
+    case K_ESCORT_STATE:
+        squadron::on_escort_state(origin, r);
+        break;
     default:
         spaceext::dispatch(kind, origin, r); // the features of space_ext.h
         break;

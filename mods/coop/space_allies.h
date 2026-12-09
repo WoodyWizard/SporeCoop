@@ -141,6 +141,8 @@ inline constexpr bool should_allow_npc_star_takeover(size_t other_npc_tech5_plan
 void on_partner_cities_updated(uint8_t owner, uint32_t planet);
 std::string apply_shared_colony_cities(uint32_t planet, const std::vector<uint8_t>& blob);
 bool is_ally_mirror_pol(uint32_t pol);
+// BUG-1645: true when the local player has an active native pirate raid on `planet_id` (not a mirror colony).
+bool own_raid_active_on(uint32_t planet_id);
 
 } // namespace spaceallies
 

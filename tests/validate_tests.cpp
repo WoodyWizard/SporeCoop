@@ -1480,8 +1480,10 @@ static void test_manifest()
         }
         // kinds added after 0.7.14 (unknown there: a 0.7.14 peer passes them on and ignores them): K_ECO 90 (BUG-1148),
         // K_COLONY 14 / K_KEPT_COLONY 15 (BUG-1151), K_STAR_GEN 82 (BUG-1614), K_TRIBUTE 35 / K_STAR_SPECIES 83 (0.8.5.4),
-        // K_SOLAR_ORBITS 84 / K_ADV_MISSION 95 / K_MISSION_CLAIM 96 (0.8.5.6)
-        bool added = (t == 90 || t == 14 || t == 15 || t == 82 || t == 35 || t == 83 || t == 84 || t == 95 || t == 96) &&
+        // K_SOLAR_ORBITS 84 / K_ADV_MISSION 95 / K_MISSION_CLAIM 96 (0.8.5.6), K_PLACE_COLONY 62 (0.8.6),
+        // K_ARMADA_WAVE 23 / K_KEPT_MIRRORS 63 / K_ESCORT_STATE 102 (0.8.7)
+        bool added = (t == 90 || t == 14 || t == 15 || t == 82 || t == 35 || t == 83 || t == 84 || t == 95 || t == 96 ||
+                      t == 62 || t == 23 || t == 63 || t == 102) &&
                      golden0714::space_dir(u) == SpaceDir::Unknown;
         if (space_dir(u) != golden0714::space_dir(u) && !added) {
             printf("  space kind %d: direction %d, 0.7.14 %d\n", t, (int)space_dir(u), (int)golden0714::space_dir(u));
@@ -1539,7 +1541,7 @@ static void test_manifest()
         for (auto& b : feats)
             CHECK(&a == &b || a.hi < b.lo || b.hi < a.lo);
     for (auto& k : kinds) {
-        bool in = !strcmp(k.feature, "spacecoop") && k.id >= 95 && k.id <= 99;
+        bool in = !strcmp(k.feature, "spacecoop") && k.id >= 95 && k.id <= 119;
         for (auto& f : feats)
             in = in || (!strcmp(f.name, k.feature) && k.id >= f.lo && k.id <= f.hi);
         if (!in)

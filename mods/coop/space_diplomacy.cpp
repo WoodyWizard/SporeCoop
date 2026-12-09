@@ -57,7 +57,7 @@ static T& F(void* p, uintptr_t off) { return *(T*)((uint8_t*)p + off); }
 
 static uintptr_t a_RelGet, a_Apply, a_ApplyEv, a_War, a_Ally, a_Peace, a_Break, a_Reset, a_Calc, a_EvIndex,
     a_StarMgr, a_GetEmpire, a_StarRec, a_Contact, a_Spoken, a_NounMgr, a_PlayerEmpire, a_PlayerPol,
-    a_StartTribute, a_ClearTribute, a_ExpireTribute, a_GetHomeStar, a_RequireHomePlanet, a_GetPlanetID,
+    a_StartTribute, a_ClearTribute, a_ClearTributePayRet, a_ExpireTribute, a_GetHomeStar, a_RequireHomePlanet, a_GetPlanetID,
     a_CommGet, a_CommRemove, a_CommCreate8;
 
 using ApplyEv_t = float(SK_THISCALL*)(void*, void*, uint32_t, uint32_t, uint32_t, float);
@@ -84,7 +84,6 @@ COOP_FIX("diplomacy.tribute_sync", "BUG-1627", g_tribute_fix,
 constexpr uint32_t kTributeFileID = 0x95BBBBFCu;
 constexpr uint32_t kTributeDialogID = 0x7FC02FBCu;
 constexpr uint32_t kTributeRefusedEv = 0x0594AFFFU;
-constexpr uintptr_t kTributePayRet = 0x0102EFCDu;
 constexpr double kTributePaidGuardSec = 30.0;
 constexpr double kTributeRaceUndoSec = 10.0;
 static std::unordered_map<uint32_t, double> g_tribute_paid_until;
@@ -491,8 +490,9 @@ static void SK_THISCALL h_ClearTributeDemand(void* emp)
     uint32_t npc = pol_of(emp);
     if (!is_empire(npc) || npc == my_pol() || local_mirror(npc))
         return;
-    uint8_t act = (ret_addr == kTributePayRet) ? wire::space_diplomacy::Tribute::kPaid
-                                               : wire::space_diplomacy::Tribute::kCleared;
+    uint8_t act = (a_ClearTributePayRet && ret_addr == a_ClearTributePayRet)
+                      ? wire::space_diplomacy::Tribute::kPaid
+                      : wire::space_diplomacy::Tribute::kCleared;
     if (spaceext::is_host() && act == wire::space_diplomacy::Tribute::kPaid)
         g_tribute_paid_until[npc] = now_s() + kTributePaidGuardSec;
     g_out.push_back({K_TRIBUTE, npc, 0, act, 0, {}});
@@ -1314,6 +1314,7 @@ static bool init(const SkHost* h, SkMod* m)
     a_NounMgr = S("Simulator::cGameNounManager::Get");
     a_StartTribute = S("SporeCoop::cEmpire_StartTributeTimer");
     a_ClearTribute = S("SporeCoop::cEmpire_ClearTributeDemand");
+    a_ClearTributePayRet = S("SporeCoop::cEmpire_ClearTributeDemand_PayRet");
     a_ExpireTribute = S("SporeCoop::cEmpire_OnTributeExpired");
     a_GetHomeStar = S("SporeCoop::cEmpire_GetHomeStarRecord");
     a_RequireHomePlanet = S("cEmpire_RequireHomePlanet");

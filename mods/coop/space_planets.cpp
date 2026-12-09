@@ -636,7 +636,8 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
     }
     if (kind == K_STAR_SPECIES) {
         wire::space_planets::StarSpecies msg;
-        if (spaceext::connected() && origin == 0 && !spaceext::is_host() && msg.read(r))
+        // BUG-1648: accept K_STAR_SPECIES from any player (first visitor of an unvisited tech 2..5 star).
+        if (spaceext::connected() && origin != spaceext::my_id() && msg.read(r))
             spacecoop::on_star_species(origin, msg.star, msg.key.v);
         return;
     }

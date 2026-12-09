@@ -634,7 +634,10 @@ static net::Connection* conn_for(uint8_t to)
 // send `o`'s message and mark it (BUG-0542), then keep it until the answer
 static void send_out(Out& o, const net::Writer& w)
 {
-    net::Connection* c = conn_for(o.to);
+    // BUG-1648: only mark reliable transport delivery for direct 1-hop links (Host <-> Guest).
+    // For 2-hop Guest 1 -> Host -> Guest 2 transfers, wait for Guest 2's end-to-end ACK instead of Host's hop-1 ACK.
+    bool direct_hop = spaceext::is_host() || o.to == 0;
+    net::Connection* c = direct_hop ? conn_for(o.to) : nullptr;
     uint16_t lo = c ? c->next_rel_id() : 0;
     spaceext::send(o.kind, w);
     if (c && c == conn_for(o.to) && c->next_rel_id() != lo) {
@@ -1837,8 +1840,8 @@ static void tick_pending(double now)
     handle_waiting(); // BUG-1034 (also after the session ended: the sender counts them as delivered)
     if (!spaceext::connected())
         return;
-    for (auto& o : g_out) // BUG-0542: did the partner's side get it?
-        if (o.rel_marked && !o.delivered) {
+    for (auto& o : g_out) // BUG-0542 / BUG-1648: only trust direct 1-hop transport ACK
+        if (o.rel_marked && !o.delivered && (spaceext::is_host() || o.to == 0)) {
             net::Connection* c = conn_for(o.to);
             o.delivered = c && c->rel_acked(o.rel_lo, o.rel_hi);
         }

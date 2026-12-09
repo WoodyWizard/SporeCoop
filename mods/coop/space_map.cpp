@@ -588,7 +588,7 @@ static void flush_shared_cities(void*)
     }
     auto todo = std::move(g_pending_shared_apply);
     g_pending_shared_apply.clear();
-    for (const auto& [planet, item] : todo) {
+    for (auto& [planet, item] : todo) {
         std::string why = spaceallies::apply_shared_colony_cities(planet, item.second);
         if (why.empty()) {
             g_shared_cities_persisted++;
@@ -597,6 +597,9 @@ static void flush_shared_cities(void*)
                 g_host_cities_sent_hash.erase(planet);
                 g_host_cities_next = 0;
             }
+        } else if (why == "wait") {
+            // BUG-1647: do not drop the city blob while the player is landed on that planet; retry off-planet.
+            g_pending_shared_apply[planet] = std::move(item);
         }
     }
 }
@@ -1956,6 +1959,15 @@ static void tick(double now)
         kept_tick(now);
     if (!spaceext::in_space())
         return;
+    // BUG-1647: retry shared colony city blobs that previously returned "wait" while landed on the target planet.
+    if (!g_pending_shared_apply.empty() && !g_shared_apply_queued) {
+        static double next_shared_retry = 0.0;
+        if (now >= next_shared_retry) {
+            next_shared_retry = now + 1.0;
+            g_shared_apply_queued = true;
+            H->run_outside_frame(flush_shared_cities, nullptr);
+        }
+    }
     cover_tick(now);
     click_tick();
 }
@@ -2023,7 +2035,9 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
                 g_partner_cities[{owner, m.planet}] = blob;
                 g_partner_cities_in++;
                 spaceallies::on_partner_cities_updated(owner, m.planet);
-                if (owner == 0 && !spaceext::rivals() && !spacerivals::active()) {
+                // BUG-1647: apply off-planet shared colony layouts from ANY Space Together partner (not just owner == 0)
+                // when our own roster also shares that colony.
+                if (!spaceext::rivals() && !spacerivals::active()) {
                     const Roster* mr = roster_of(spaceext::my_id());
                     bool is_shared = mr && std::any_of(mr->colonies.begin(), mr->colonies.end(),
                                                        [&](const Colony& c) { return c.planet == m.planet; });
@@ -2031,7 +2045,7 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
                     bool changed_after_join = (prev != g_host_shared_layout_hash.end() && prev->second != lh);
                     g_host_shared_layout_hash[m.planet] = lh;
                     if (is_shared && changed_after_join) {
-                        g_pending_shared_apply[m.planet] = {0, std::move(blob)};
+                        g_pending_shared_apply[m.planet] = {owner, std::move(blob)};
                         if (!g_shared_apply_queued) {
                             g_shared_apply_queued = true;
                             H->run_outside_frame(flush_shared_cities, nullptr);

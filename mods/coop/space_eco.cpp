@@ -984,11 +984,34 @@ static void entry_sync_tick(double now)
         return;
     }
 
-    // Guest: verify active planet's plant and animal lists resolve locally after landing.
+    // Guest: verify active planet's plant and animal lists resolve locally after landing,
+    // and (BUG-1648) if landing on an unvisited planet not yet synced by Host, broadcast its initial
+    // ecosystem so Guest 2 and Host see the same flora/fauna when Host has not visited that star yet.
     if (!(place & 0x40000000u) || !rec || F<uint32_t>(rec, 0x184) != (place & 0x3FFFFFFFu)) {
         g_guest_checked_planet = 0;
         g_guest_animals_planet = 0;
+        g_host_synced_planet = 0;
         return;
+    }
+    {
+        uint32_t pid = place & 0x3FFFFFFFu;
+        if (pid != g_host_synced_planet) {
+            g_host_synced_planet = pid;
+            bool protected_hw = (spaceext::rivals() || spacerivals::active()) &&
+                                spacerivals::is_protected_homeworld_planet(pid);
+            if (!g_kept.count(pid) && !protected_hw) {
+                we::Eco m;
+                m.planet = pid;
+                m.plants = list_of(rec, 0xBC);
+                m.animals = list_of(rec, 0xD0);
+                if (!m.plants.empty() || !m.animals.empty()) {
+                    for (const auto& a : m.animals)
+                        creations::share_world_species(a.key.v);
+                    send_eco(m);
+                    g_entry_tx++;
+                }
+            }
+        }
     }
     uint32_t pid = place & 0x3FFFFFFFu;
     if (g_guest_animals_planet != pid) {
