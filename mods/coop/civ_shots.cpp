@@ -65,6 +65,84 @@ static bool g_shot_new;
 // shooter's list entry ends).
 uintptr_t a_ToolMouseUp;
 
+// BUG-1664: broadcast all 12 superweapon launches (0..11) from Host to Guests so Guests see missiles,
+// beams, gadgets, frenzy holograms, and mergers without local damage side effects.
+static bool g_in_guest_fire;
+CALL_GUARD("civ.guest_fire", g_in_guest_fire); // BUG-1047
+bool g_in_guest_sw_fx = false;
+CALL_GUARD("civ.guest_sw_fx", g_in_guest_sw_fx);
+using LaunchSw_t = void(SK_THISCALL*)(void*, int, const float*);
+static LaunchSw_t o_LaunchSuperweapon;
+static uintptr_t a_LaunchTargetedSW, a_CivGetSwTool;
+
+static void SK_THISCALL h_LaunchSuperweapon(void* city, int sw_type, const float* target)
+{
+    o_LaunchSuperweapon(city, sw_type, target);
+    if (!is_host() || !active() || !city || sw_type < 0 || sw_type > 11 || !C.sess)
+        return;
+    int ci = host_index_of_city(city);
+    if (ci < 0)
+        return;
+    net::Vec3 pt = target ? net::Vec3{target[0], target[1], target[2]} : city_pos(city);
+    if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z))
+        pt = city_pos(city);
+    net::Writer w;
+    w.u16(0); w.u8(kSwFxChunk); w.u8(0);
+    w.u8((uint8_t)ci);
+    w.u8((uint8_t)sw_type);
+    w.f32(pt.x); w.f32(pt.y); w.f32(pt.z);
+    for (auto& pl : C.sess->players())
+        if (pl.id != 0)
+            C.sess->send_reliable_to(pl.id, net::MSG_CIV_STATE, w);
+}
+
+void sw_fx_init()
+{
+    a_LaunchTargetedSW = H->sym("SporeCoop::City_LaunchTargetedSW");
+    a_CivGetSwTool = H->sym("SporeCoop::Civ_GetSwTool");
+    if (uintptr_t a = H->sym("SporeCoop::City_LaunchSuperweapon"))
+        H->hook_create(M, (void*)a, (void*)h_LaunchSuperweapon, (void**)&o_LaunchSuperweapon);
+}
+
+void guest_sw_fx(net::Reader& r)
+{
+    uint8_t ci = r.u8(), sw_type = r.u8();
+    float pt[3] = {r.f32(), r.f32(), r.f32()};
+    if (!r.ok() || sw_type > 11 || !std::isfinite(pt[0]) || !std::isfinite(pt[1]) || !std::isfinite(pt[2]))
+        return;
+    if (!is_guest() || local_play() || game::mode_id() != modes::kCiv)
+        return;
+    void* city = ci < g_host_cities.size() ? g_host_cities[ci] : nullptr;
+    if (!city || !city_listed(city))
+        return;
+    void* civ = F<void*>(city, kCityCiv);
+    if (!civ)
+        return;
+    civ_rivals::SwToolsBorrow borrow(civ);
+    callguard::Hold fx_hold(g_in_guest_sw_fx);
+    callguard::Hold fire_hold(g_in_guest_fire);
+    if (sw_type == 2 || sw_type == 5 || sw_type == 8) {
+        // Global superweapons: fire the visual tool at each foreign city directly so no local capture/money/diplo runs
+        if (!a_FireTool || !a_ToolMgrGet || !a_CivGetSwTool)
+            return;
+        void* mgr = skg::cdecl_call<void*>(a_ToolMgrGet);
+        void* tool = thiscall<void*>(a_CivGetSwTool, civ, (int)sw_type);
+        if (!mgr || !tool)
+            return;
+        uint32_t src_pol = pol_of(city);
+        for (void* fc : all_cities()) {
+            if (!fc || fc == city || pol_of(fc) == src_pol)
+                continue;
+            net::Vec3 fp = city_pos(fc);
+            float aim[3] = {fp.x, fp.y, fp.z};
+            thiscall<int>(a_FireTool, mgr, tool, (uint8_t*)city + 0x120, (const float*)aim, -1, 0,
+                          (uint8_t*)fc + 0x120, 0);
+        }
+    } else if (a_LaunchTargetedSW) {
+        thiscall<void>(a_LaunchTargetedSW, city, (int)sw_type, (const float*)pt);
+    }
+}
+
 uint32_t pos_key(const net::Vec3& p)
 {
     return (uint32_t)(int)std::lround(p.x) * 73856093u ^ (uint32_t)(int)std::lround(p.y) * 19349663u ^
@@ -106,8 +184,6 @@ static bool code_in_game(uintptr_t a)
 }
 
 // BUG-0530 (diagnostics): FireTool calls a guest's game makes itself in Civ (not guest_fire's copies), by caller
-static bool g_in_guest_fire;
-CALL_GUARD("civ.guest_fire", g_in_guest_fire); // BUG-1047
 std::map<uintptr_t, LocalFire> g_local_fire;
 // BUG-0530 (diagnostics): shots by the tool's strategy key (tool +0x178: which weapon made it), host and guest
 std::map<uint32_t, uint32_t> g_shot_tools;
@@ -258,8 +334,19 @@ void fire_observed(void* tool, void* owner, const float* aim, void* target, bool
         } else if (shot_obj_ok(t, target) && game::object_position(t, s.tpos)) {
             s.tkind = 3;
             s.tnoun = game::noun_id(t);
-        } else
-            s.tkind = 2; // a target the guest cannot find: it does not fire this one (BUG-0534)
+        } else {
+            // BUG-1689: cCity's cSpatialObject is at city + 0x120 (NOT +0x34), so religious preach beams and
+            // city capture beams targeting cCity previously fell into tkind = 2 and were dropped on Guests.
+            void* city_cand = (uint8_t*)target - 0x120;
+            int ci = host_index_of_city(city_cand);
+            if (ci >= 0) {
+                s.tkind = 4;
+                s.tid = (uint16_t)ci;
+                s.tpos = city_pos(city_cand);
+            } else {
+                s.tkind = 2; // a target the guest cannot find: it does not fire this one (BUG-0534)
+            }
+        }
     }
     if (g_shot_probe) { // tests (coop.civ shotprobe): the target's class only, no shot for the guests
         g_shot_probe_tkind = s.tkind;
@@ -667,12 +754,27 @@ void guest_fire(double now)
             g_turret_shooters.insert(o);
         // the target in this game (the projectile homes on it as the host's does); its place is the aim
         void* t = nullptr;
+        void* t_spatial = nullptr;
         if (s.tkind == 1) {
             t = gv_live(s.tid); // (BUG-0951)
             if (t && (!exists(t) || F<uint8_t>(t, kVDead)))
                 t = nullptr;
-        } else if (s.tkind == 3)
+            if (t)
+                t_spatial = (uint8_t*)t + kVSpatial;
+        } else if (s.tkind == 3) {
             t = want[2 * i + 1].found;
+            if (t)
+                t_spatial = (uint8_t*)t + kVSpatial;
+        } else if (s.tkind == 4) {
+            // BUG-1689: cCity spatial target at city + 0x120 (religious preach / capture beams)
+            if (s.tid < g_host_cities.size()) {
+                t = g_host_cities[s.tid];
+                if (t && city_listed(t))
+                    t_spatial = (uint8_t*)t + 0x120;
+                else
+                    t = nullptr;
+            }
+        }
         // BUG-0534: the host's shot had a target and this game has none for it: no FireTool. The game's
         // weapon update (0xCB5FA0, GOG 2024) reads the target of a tool's shot without a null check
         // (`mov eax,[edi+0x50]` with edi = 0) and faulted every frame for a beam with no target.
@@ -686,16 +788,20 @@ void guest_fire(double now)
         if (t) {
             g_n.shots_tgt_found++;
             net::Vec3 tp;
-            if (game::object_position(t, tp)) // the host aimed at its own copy's place: the same offset here
+            if (s.tkind == 4) {
+                tp = city_pos(t);
+                ap = {s.aim.x + tp.x - s.tpos.x, s.aim.y + tp.y - s.tpos.y, s.aim.z + tp.z - s.tpos.z};
+            } else if (game::object_position(t, tp)) { // the host aimed at its own copy's place: the same offset here
                 ap = {s.aim.x + tp.x - (s.tkind == 3 ? s.tpos.x : tp.x), s.aim.y + tp.y - (s.tkind == 3 ? s.tpos.y : tp.y),
                       s.aim.z + tp.z - (s.tkind == 3 ? s.tpos.z : tp.z)};
+            }
         }
         float aim[3] = {ap.x, ap.y, ap.z};
         int fired{};
         {
             callguard::Hold in_guest_fire(g_in_guest_fire);
             fired = thiscall<int>(a_FireTool, mgr, tool, (uint8_t*)o + kVSpatial, (const float*)aim, -1, 0,
-                                      t ? (void*)((uint8_t*)t + kVSpatial) : nullptr, 0);
+                                  t_spatial, 0);
         }
         if (fired & 0xFF) { // FireTool returns a bool in al (BUG-0530)
             note_tool(tool);
@@ -736,6 +842,10 @@ VTakeDamage_t o_VTakeDamage;
 int SK_THISCALL h_VTakeDamage(void* s, float d, uint32_t pol, int t, const void* dir, void* a)
 {
     if (cosmetic_hit(a))
+        return 0;
+    // BUG-1664: replayed superweapon visual FX on Guest must never deal local damage
+    if (is_guest() && game::mode_id() == modes::kCiv && !local_play() && !g_applying &&
+        (t == 0xC || t == 0xD || g_in_guest_sw_fx))
         return 0;
     if (is_host() && active()) {
         HvRef v = hv_find((uint8_t*)s - kVCombatant);

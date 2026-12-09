@@ -356,9 +356,11 @@ inline bool can_apply_diplo_gift(uint8_t from, uint8_t to, float amount, float s
     return true;
 }
 
-// ---------------- BUG-1581: Atomic guest city planner sync payload (buildings + turrets) ----------------
+// ---------------- BUG-1581 / BUG-1663 / BUG-1664: Atomic guest city planner sync & extended commands ----------------
 constexpr uint8_t kCmdPlannerSync = 9;
 constexpr uint8_t kCmdSellVehicle = 11;
+constexpr uint8_t kCmdVehicleStance = 13; // BUG-1663: u16 vid, u8 stance (0=Aggressive, 1=Passive)
+constexpr uint32_t kPlannerOrnMagic = 0x4F524E31u; // "ORN1" optional backward-compatible ornament/wall tail
 constexpr uint8_t kSkDiploGift = 17; // MSG_RIVALS_FACTION subkind: vanilla diplomacy Sporebucks gift
 constexpr uint8_t kSkSpecPick = 18;  // MSG_RIVALS_FACTION subkind: guest starting specialty choice (BUG-1590)
 constexpr uint8_t kSkDiploSpend = 19; // MSG_RIVALS_FACTION subkind: vanilla diplomacy spend (mercenary/tribute/peace/NPC gift, BUG-1612)
@@ -378,6 +380,11 @@ struct PlannerMoveItem {
     Vec3 to{};
 };
 
+struct PlannerOrnamentItem {
+    uint32_t prop_id = 0;
+    Vec3 pos{};
+};
+
 struct PlannerSyncMsg {
     uint8_t ci = 0;
     std::vector<PlannerBuildingItem> removed;
@@ -386,6 +393,10 @@ struct PlannerSyncMsg {
     int8_t turret_delta = 0; // net turrets added (>0) or removed (<0)
     std::vector<Vec3> removed_turrets;
     float net_spend = 0.0f;  // positive = player spent Sporebucks, negative = net refund
+    // Optional backward-compatible tail (BUG-1664): city ornaments & wall style
+    uint32_t wall_style = 0;
+    std::vector<Vec3> removed_ornaments;
+    std::vector<PlannerOrnamentItem> added_ornaments;
 };
 
 inline bool finite_vec3(const Vec3& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
@@ -432,6 +443,25 @@ inline void write_planner_sync(net::Writer& w, const PlannerSyncMsg& m)
         w.f32(m.removed_turrets[i].z);
     }
     w.f32(m.net_spend);
+    if (m.wall_style != 0 || !m.removed_ornaments.empty() || !m.added_ornaments.empty()) {
+        w.u32(kPlannerOrnMagic);
+        w.u32(m.wall_style);
+        uint8_t nro = (uint8_t)std::min<size_t>(m.removed_ornaments.size(), 32);
+        w.u8(nro);
+        for (uint8_t i = 0; i < nro; i++) {
+            w.f32(m.removed_ornaments[i].x);
+            w.f32(m.removed_ornaments[i].y);
+            w.f32(m.removed_ornaments[i].z);
+        }
+        uint8_t nao = (uint8_t)std::min<size_t>(m.added_ornaments.size(), 32);
+        w.u8(nao);
+        for (uint8_t i = 0; i < nao; i++) {
+            w.u32(m.added_ornaments[i].prop_id);
+            w.f32(m.added_ornaments[i].pos.x);
+            w.f32(m.added_ornaments[i].pos.y);
+            w.f32(m.added_ornaments[i].pos.z);
+        }
+    }
 }
 
 inline bool read_planner_sync(net::Reader& r, PlannerSyncMsg& out)
@@ -486,6 +516,32 @@ inline bool read_planner_sync(net::Reader& r, PlannerSyncMsg& out)
     out.net_spend = r.f32();
     if (!r.ok() || !std::isfinite(out.net_spend) || out.net_spend < -200000.0f || out.net_spend > 200000.0f)
         return false;
+    if (r.left() >= 4) {
+        net::Reader peek = r;
+        if (peek.u32() == kPlannerOrnMagic) {
+            r.u32();
+            out.wall_style = r.u32();
+            uint8_t nro = r.u8();
+            if (!r.ok() || nro > 32)
+                return false;
+            out.removed_ornaments.resize(nro);
+            for (uint8_t i = 0; i < nro; i++) {
+                out.removed_ornaments[i] = {r.f32(), r.f32(), r.f32()};
+                if (!r.ok() || !finite_vec3(out.removed_ornaments[i]))
+                    return false;
+            }
+            uint8_t nao = r.u8();
+            if (!r.ok() || nao > 32)
+                return false;
+            out.added_ornaments.resize(nao);
+            for (uint8_t i = 0; i < nao; i++) {
+                out.added_ornaments[i].prop_id = r.u32();
+                out.added_ornaments[i].pos = {r.f32(), r.f32(), r.f32()};
+                if (!r.ok() || !out.added_ornaments[i].prop_id || !finite_vec3(out.added_ornaments[i].pos))
+                    return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -1057,6 +1113,16 @@ inline int vehicle_design_specialty(uint32_t design_id)
         return kCitySpecEconomic;
     default:
         return -1;
+    }
+}
+
+inline int vehicle_design_loco(uint32_t design_id)
+{
+    switch (design_id) {
+    case 0x7D433FADu: case 0x9AD7D4AAu: case 0xF670AA43u: return 0; // Land
+    case 0x441CD3E6u: case 0x449C040Fu: case 0x1A4E0708u: return 1; // Sea
+    case 0x8F963DCBu: case 0x1F2A25B6u: case 0x2A5147A9u: return 2; // Air
+    default: return -1;
     }
 }
 

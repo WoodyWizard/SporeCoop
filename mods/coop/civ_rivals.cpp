@@ -117,6 +117,8 @@ static uintptr_t a_CivSetSpeciesKey = 0;
 static uintptr_t a_CivSetDesign = 0;
 static uintptr_t a_CanTargetSW = 0;
 static uintptr_t a_LaunchGlobalSW = 0;
+static uintptr_t a_LaunchFanaticalFrenzy = 0;
+static uintptr_t a_LaunchGlobalMerger = 0;
 static uintptr_t a_TerrainCursorGet = 0;
 static uintptr_t a_TerrainCursorSetObj = 0;
 static uintptr_t a_TradeDelivery = 0;
@@ -175,6 +177,8 @@ static CityIsPlayer_t o_CityIsPlayer = nullptr;
 static CivAI_t o_CivAI = nullptr;
 static CanTargetSW_t o_CanTargetSW = nullptr;
 static LaunchGlobalSW_t o_LaunchGlobalSW = nullptr;
+static LaunchGlobalSW_t o_LaunchFanaticalFrenzy = nullptr;
+static LaunchGlobalSW_t o_LaunchGlobalMerger = nullptr;
 static TradeDelivery_t o_TradeDelivery = nullptr;
 static CivDtor_t o_CivDtor = nullptr;
 static CivScalarDtor_t o_CivScalarDtor = nullptr;
@@ -1825,21 +1829,46 @@ void on_rel_apply(uint32_t polA, uint32_t polB, uint32_t event_id, float /*value
     }
 }
 
+static bool block_global_sw_launch(void* city, int sw_type)
+{
+    if (!active() || !city)
+        return false;
+    uint32_t att_pol = civ::pol_of(city);
+    int attacker_pid = player_of_pol(att_pol);
+    uint8_t att = attacker_pid >= 0 ? (uint8_t)attacker_pid : 0xFF;
+    bool blocked = superweapon_blocked_by_capital(att, sw_type, false, {}, g_nations);
+    if (!blocked && is_host() && g_fix_civ_rejoin_nation)
+        blocked = superweapon_blocked_by_reserved_capital(att_pol, sw_type, false, {}, g_saved_nations);
+    if (blocked) {
+        g_st.sw_blocked++;
+        if (H && M)
+            H->log(M, SK_INFO,
+                   "civ_rivals: blocked global superweapon type=%d from city %p (rival capital inviolable, BUG-1549/1664)",
+                   sw_type, city);
+        return true;
+    }
+    return false;
+}
+
 static void SK_THISCALL h_LaunchGlobalSW(void* city)
 {
-    if (active() && city) {
-        // R7: Global superweapons (types 2, 5, 8) hit all foreign cities including rival capitals.
-        int attacker_pid = player_of_pol(civ::pol_of(city));
-        uint8_t att = attacker_pid >= 0 ? (uint8_t)attacker_pid : 0xFF;
-        if (superweapon_blocked_by_capital(att, 2, false, {}, g_nations)) {
-            g_st.sw_blocked++;
-            if (H && M)
-                H->log(M, SK_INFO, "civ_rivals: blocked global superweapon launch from city %p (rival capital inviolable, BUG-1549)",
-                       city);
-            return;
-        }
-    }
+    if (block_global_sw_launch(city, 2))
+        return;
     o_LaunchGlobalSW(city);
+}
+
+static void SK_THISCALL h_LaunchFanaticalFrenzy(void* city)
+{
+    if (block_global_sw_launch(city, 5))
+        return;
+    o_LaunchFanaticalFrenzy(city);
+}
+
+static void SK_THISCALL h_LaunchGlobalMerger(void* city)
+{
+    if (block_global_sw_launch(city, 8))
+        return;
+    o_LaunchGlobalMerger(city);
 }
 
 static void SK_THISCALL h_CityChangeOwner(void* city, uint32_t new_pol, bool a3, bool change_spec)
@@ -3688,6 +3717,8 @@ void init()
     a_CivSetDesign = H->sym("SporeCoop::Civ_SetDesign");
     a_CanTargetSW = H->sym("SporeCoop::City_CanTargetSuperweapon");
     a_LaunchGlobalSW = H->sym("SporeCoop::City_LaunchGlobalSuperweapon");
+    a_LaunchFanaticalFrenzy = H->sym("SporeCoop::City_LaunchFanaticalFrenzy");
+    a_LaunchGlobalMerger = H->sym("SporeCoop::City_LaunchGlobalMerger");
     a_TerrainCursorGet = H->sym("SporeCoop::TerrainCursor_Get");
     a_TerrainCursorSetObj = H->sym("SporeCoop::TerrainCursor_SetObjects");
     a_TradeDelivery = H->sym("SporeCoop::City_TradeDelivery");
@@ -3721,6 +3752,11 @@ void init()
         H->hook_create(M, (void*)a_CanTargetSW, (void*)h_CanTargetSW, (void**)&o_CanTargetSW);
     if (a_LaunchGlobalSW)
         H->hook_create(M, (void*)a_LaunchGlobalSW, (void*)h_LaunchGlobalSW, (void**)&o_LaunchGlobalSW);
+    if (a_LaunchFanaticalFrenzy)
+        H->hook_create(M, (void*)a_LaunchFanaticalFrenzy, (void*)h_LaunchFanaticalFrenzy,
+                       (void**)&o_LaunchFanaticalFrenzy);
+    if (a_LaunchGlobalMerger)
+        H->hook_create(M, (void*)a_LaunchGlobalMerger, (void*)h_LaunchGlobalMerger, (void**)&o_LaunchGlobalMerger);
     if (a_TradeDelivery)
         H->hook_create(M, (void*)a_TradeDelivery, (void*)h_TradeDelivery, (void**)&o_TradeDelivery);
     if (a_CityChangeOwner)

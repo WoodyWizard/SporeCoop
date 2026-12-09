@@ -86,10 +86,19 @@ static bool city_ok(void* c) { return c && skg::readable(c, 0x760) && city_liste
 // ---------------------------------------------------------------- host
 void influence_host_tick(double now)
 {
-    if ((!g_religious_fix && !g_economic_fix) || now - g_sent_at < 1.0)
+    if (!g_religious_fix && !g_economic_fix)
+        return;
+    // BUG-1689: speed up sync interval to 0.35 s while any city has active conversion or buy progress
+    bool active_prog = false;
+    size_t n = std::min<size_t>(g_host_cities.size(), 250);
+    for (size_t k = 0; k < n && !active_prog; k++) {
+        void* c = g_host_cities[k];
+        if (city_ok(c) && (F<float>(c, kCityConvert) > 0.1f || F<float>(c, kCityBuy) > 0.1f))
+            active_prog = true;
+    }
+    if (now - g_sent_at < (active_prog ? 0.35 : 1.0))
         return;
     g_sent_at = now;
-    size_t n = std::min<size_t>(g_host_cities.size(), 250);
     std::vector<std::pair<uint32_t, int>> fol;
     std::vector<std::pair<uint32_t, float>> pri;
     size_t i = 0;
@@ -235,7 +244,21 @@ void guest_influence(net::Reader& r)
         callguard::Hold applying(g_applying);
         if (g_religious_fix && a_FollowersIndex) {
             map_apply<int>(a_FollowersIndex, (uint8_t*)c + kCityFollowers, x.fol);
-            F<uint32_t>(c, kCityConvertId) = x.conv; // (+0x750 follows from the map in the city's next update)
+            F<uint32_t>(c, kCityConvertId) = x.conv;
+            // BUG-1689: update +0x750 religious conversion meter directly from follower counts so Guest sees
+            // live preach progress immediately without waiting for cCity::Update.
+            int conv_cnt = 0, own_cnt = 0;
+            uint32_t own_pol = pol_of(c);
+            for (const auto& [p, v] : x.fol) {
+                if (p == x.conv && v > 0)
+                    conv_cnt += v;
+                if (p == own_pol && v > 0)
+                    own_cnt += v;
+            }
+            float pct = (x.conv != 0xFFFFFFFFu && conv_cnt > 0 && (conv_cnt + own_cnt) > 0)
+                            ? (200.0f * (float)conv_cnt / (float)(conv_cnt + own_cnt))
+                            : 0.0f;
+            F<float>(c, kCityConvert) = std::clamp(pct, 0.0f, 200.0f);
         }
         if (g_economic_fix) {
             if (std::isfinite(x.buy))

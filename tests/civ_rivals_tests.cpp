@@ -962,6 +962,50 @@ static void test_coastal_capital_and_air_unlock_guards()
     assert(select_base_nation(host, cands, rivals::BaseDistance::Near, {30, 40}, true) == 20);
 }
 
+static void test_planner_ornaments_and_stance_loco()
+{
+    // BUG-1663: vehicle design locomotion mapping
+    assert(vehicle_design_loco(0x7D433FADu) == 0);
+    assert(vehicle_design_loco(0x9AD7D4AAu) == 0);
+    assert(vehicle_design_loco(0xF670AA43u) == 0);
+    assert(vehicle_design_loco(0x441CD3E6u) == 1);
+    assert(vehicle_design_loco(0x449C040Fu) == 1);
+    assert(vehicle_design_loco(0x1A4E0708u) == 1);
+    assert(vehicle_design_loco(0x8F963DCBu) == 2);
+    assert(vehicle_design_loco(0x1F2A25B6u) == 2);
+    assert(vehicle_design_loco(0x2A5147A9u) == 2);
+    assert(vehicle_design_loco(0x4E3F7777u) == -1);
+
+    // BUG-1664: PlannerSyncMsg optional ornament & wall style tail round-trip + backward compatibility
+    PlannerSyncMsg m;
+    m.ci = 3;
+    m.wall_style = 0x12345678u;
+    m.removed_ornaments.push_back({10.0f, 20.0f, 30.0f});
+    m.added_ornaments.push_back({0xCAFEBABEu, {40.0f, 50.0f, 60.0f}});
+    net::Writer w;
+    write_planner_sync(w, m);
+    net::Reader r(w.data.data(), w.data.size());
+    assert(r.u8() == kCmdPlannerSync);
+    PlannerSyncMsg out;
+    assert(read_planner_sync(r, out));
+    assert(out.ci == 3);
+    assert(out.wall_style == 0x12345678u);
+    assert(out.removed_ornaments.size() == 1 && out.removed_ornaments[0].x == 10.0f);
+    assert(out.added_ornaments.size() == 1 && out.added_ornaments[0].prop_id == 0xCAFEBABEu);
+
+    // Empty ornaments/wall_style omits tail (exact backward compatibility with 0.8.6)
+    PlannerSyncMsg legacy;
+    legacy.ci = 2;
+    legacy.net_spend = 500.0f;
+    net::Writer lw;
+    write_planner_sync(lw, legacy);
+    net::Reader lr(lw.data.data(), lw.data.size());
+    assert(lr.u8() == kCmdPlannerSync);
+    PlannerSyncMsg lout;
+    assert(read_planner_sync(lr, lout));
+    assert(lout.wall_style == 0 && lout.added_ornaments.empty() && lout.removed_ornaments.empty());
+}
+
 int main()
 {
     test_base_distance_selection();
@@ -984,6 +1028,7 @@ int main()
     test_wp_d3_offline_capital_and_victory_softlock();
     test_expansion_sites_and_draft_defer_and_player_rel();
     test_coastal_capital_and_air_unlock_guards();
+    test_planner_ornaments_and_stance_loco();
     printf("civ_rivals_tests: all passed\n");
     return 0;
 }

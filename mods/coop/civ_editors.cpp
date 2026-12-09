@@ -45,6 +45,9 @@ void feed(const std::string& s);
 void civ_arrival_result(const void* data); // WP-X1 (BUG-1276)
 void civ_ship_editor_result(const void* data); // BUG-1531
 }
+namespace civ {
+void note_planner_wall_style(uint32_t style_id); // BUG-1664
+}
 
 namespace civedit {
 
@@ -274,6 +277,21 @@ static bool SK_THISCALL h_Tile(void* planner, uint32_t id, const uint32_t* key, 
 // ---- the planner's messages: a Sporepedia pick of creations sets culture entries itself
 static int SK_THISCALL h_PlannerMsg(void* planner, uint32_t msg, void* data)
 {
+    // BUG-1664: observe City Planner wall-style selection (msg 0xB2E18705, btn+0x24 == 0x2B885DF4, btn+0x0C == style_id)
+    if (msg == 0xB2E18705u && data && R((uint8_t*)data + 0x20, 4)) {
+        void* src = F<void*>(data, 0x20);
+        if (src && R(src, 4)) {
+            uintptr_t vt = F<uintptr_t>(src, 0);
+            if (vt && R((void*)vt, 0x10)) {
+                void* btn = thiscall<void*>(((const uintptr_t*)vt)[3], src, 0x72D44E3Au);
+                if (btn && R(btn, 0x28) && F<uint32_t>(btn, 0x24) == 0x2B885DF4u) {
+                    uint32_t style_id = F<uint32_t>(btn, 0x0C);
+                    if (style_id)
+                        civ::note_planner_wall_style(style_id);
+                }
+            }
+        }
+    }
     if (msg != kMsgPick || !active() || !designs::civ_player() || !a_SetDesign)
         return o_PlannerMsg(planner, msg, data);
     std::vector<designs::Val> before = designs::civ_culture();

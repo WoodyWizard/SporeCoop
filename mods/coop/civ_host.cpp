@@ -1258,8 +1258,14 @@ static void* resolve_target(const Target& t)
     }
     if (t.kind == 2)
         return host_city(t.id); // (BUG-1053)
-    if (t.kind == 3 && t.noun)
-        return game::find_object(t.noun, t.pos, 10.f);
+    if (t.kind == 3 && t.noun) {
+        if (void* obj = game::find_object(t.noun, t.pos, 15.f))
+            return obj;
+        // BUG-1689: if a guest clicked a city building/hall/turret whose local slot drifted slightly,
+        // fall back to the parent city near that position so direct right-click attack/capture orders succeed.
+        if (type_for_noun(t.noun) || t.noun == 0x0436F342u || t.noun == 0x018EA1EBu)
+            return local_city_near(t.pos);
+    }
     return nullptr;
 }
 
@@ -1497,6 +1503,10 @@ void host_command(uint8_t from, net::Reader& r)
             return reject();
         }
         if (civ_rivals::active() || !ff_try_order(id, v, from, target, type)) {
+            // BUG-1689: clear stale order queue before o_SetOrder so 0x00CAC1BB never early-returns when
+            // re-issuing an attack/capture order against the same (target, type) from idle.
+            if (a_ClearOrders)
+                thiscall<void>(a_ClearOrders, v);
             o_SetOrder(v, target, type, flag);
             thiscall<void>(a_OrderStamp, v, 0);
         }
