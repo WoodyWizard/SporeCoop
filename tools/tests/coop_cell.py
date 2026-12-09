@@ -136,6 +136,8 @@ def main():
     ck('revived' in host.call('coop.status')['out'], 'everybody sees the revive')
 
     # knockout again, nobody comes: after 10 s a small respawn next to the partner
+    # BUG-1631: disable the 30 s revive cooldown during this immediate back-to-back KO respawn check
+    guest.call('coop.fix off cell.ko_cooldown')
     size0 = g5['target']
     time.sleep(3)  # a revived cell is invulnerable for 2 s
     guest.call('coop.pool tp 60 0')  # off the host's screen: an arrow on the edge
@@ -173,6 +175,7 @@ def main():
     shot(host, 'cell_small_host.png')
     hk = host.call('coop.pool')['out']
     ck(re.search(r'ko\[1\]=3 .* op=1.00', hk) is not None, 'the host sees it up again (opaque)')
+    guest.call('coop.fix on cell.ko_cooldown')
     b0 = pool(guest)[0]['body'] or 0  # it may have eaten something on its own already
     guest.call('coop.pool food 20')
     time.sleep(1)

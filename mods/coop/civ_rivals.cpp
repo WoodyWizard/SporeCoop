@@ -30,6 +30,7 @@
 #include "space_rivals.h"
 #include "species_line.h"
 #include "sporekit_game.hpp"
+#include "tribe.h"
 #include "wire/rivals_faction.h"
 
 namespace civ_rivals {
@@ -1728,6 +1729,8 @@ static void* SK_THISCALL h_GetPlayerCiv(void* nm)
 
 static uint32_t SK_THISCALL h_GetPlayerPol(void* nm)
 {
+    if (uint32_t tp = tribe::spoofed_player_pol_id())
+        return tp;
     if (swap_active_now()) {
         uint32_t p = guest_my_pol();
         if (p) {

@@ -1353,6 +1353,7 @@ COOP_FIX("core.readable_cache", "BUG-0791", g_readable_cache_fix,
 
 void on_frame(void*, int, void*)
 {
+    skg::reset_readable_cache_root();
     skg::ReadRegionScope read_scope(g_readable_cache_fix); // BUG-0791: per-frame committed region cache (invalidated on destroy/reset/mode change)
     modes::CellScope cell_scope; // BUG-0271: no game code runs in here, the pool check holds for it
     game::LiveScope live_scope;  // BUG-0426: the object list of this frame (game::listed) holds in here
@@ -1861,6 +1862,7 @@ static std::vector<pfind::Target> find_targets(float me[3], bool& has_me)
 
 void on_overlay(void*, int, void*)
 {
+    skg::reset_readable_cache_root();
     skg::ReadRegionScope readable_scope; // cache readable regions across all overlay draws/queries
     game::LiveScope live_scope;          // avoid duplicate for_each_object walks in draw_*_tags + find_targets
     modes::CellScope cell_scope;         // BUG-0271

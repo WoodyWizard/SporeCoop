@@ -134,5 +134,8 @@ bool buy_player_tool(int type, const net::Vec3& pos);
 bool buy_player_tool_for(uint8_t from, int type, const net::Vec3& pos);
 // BUG-1661 (host): called by TribeGame_GoalListener when 0x060C7AC7 Flying Fish drop runs natively.
 void note_host_flying_fish_drop();
+// BUG-1677: returns the spoofed political ID while Tribe temporarily impersonates a Guest's tribe (0 when inactive).
+// Shared with civ_rivals's single hook on GameNounManager_GetPlayerPoliticalID (0x00B1F910).
+uint32_t spoofed_player_pol_id();
 
 } // namespace tribe

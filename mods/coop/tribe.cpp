@@ -134,13 +134,11 @@ static void* SK_THISCALL h_GetPlayerTribe(void* nm)
     return o_GetPlayerTribe(nm);
 }
 
-using GetPlayerPolID_t = uint32_t(SK_CDECL*)();
-static GetPlayerPolID_t o_GetPlayerPolID = nullptr;
-static uint32_t SK_CDECL h_GetPlayerPolID()
+uint32_t spoofed_player_pol_id()
 {
     if (g_spoof_get_player_tribe && skg::readable((const uint8_t*)g_spoof_get_player_tribe + 0x30, 4))
         return F<uint32_t>(g_spoof_get_player_tribe, 0x30);
-    return o_GetPlayerPolID();
+    return 0;
 }
 
 void* player_tribe()
@@ -2363,8 +2361,6 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
         return false;
     }
     H->hook_create(M, (void*)a_GetPlayerTribe, (void*)h_GetPlayerTribe, (void**)&o_GetPlayerTribe);
-    if (uintptr_t gpp = H->sym("SporeCoop::GameNounManager_GetPlayerPoliticalID"))
-        H->hook_create(M, (void*)gpp, (void*)h_GetPlayerPolID, (void**)&o_GetPlayerPolID);
     H->hook_create(M, (void*)a_BTTick, (void*)h_BTTick, (void**)&o_BTTick);
     H->hook_create(M, (void*)a_SetSelected, (void*)h_SetSelected, (void**)&o_SetSelected);
     H->hook_create(M, (void*)a_DoActionForObjects, (void*)h_DoActionForObjects, (void**)&o_DoActionForObjects);

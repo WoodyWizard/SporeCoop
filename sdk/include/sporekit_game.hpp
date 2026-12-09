@@ -98,6 +98,12 @@ inline volatile LONG readable_calls = 0;
 inline volatile LONG readable_cache_hits = 0;
 inline int readable_extra = 0;
 
+inline ReadRegionCache& thread_readable_cache()
+{
+    static thread_local ReadRegionCache cache{};
+    return cache;
+}
+
 inline ReadRegionCache*& active_readable_cache()
 {
     static thread_local ReadRegionCache* ptr = nullptr;
@@ -111,10 +117,17 @@ inline void invalidate_readable_cache()
         c->clear();
 }
 
-// RAII scope enabling a stack-allocated 64-region MEM_COMMIT cache for skg::readable() on the current thread.
+// Reset root frame state in case a previous frame unwound via Win32 SEH without running ~ReadRegionScope().
+inline void reset_readable_cache_root()
+{
+    thread_readable_cache().clear();
+    active_readable_cache() = nullptr;
+}
+
+// RAII scope enabling a thread-local 256-region MEM_COMMIT cache for skg::readable() on the current thread.
+// Uses TLS storage rather than a stack object so Win32 SEH unwinds past on_frame can never leave a dangling pointer.
 // Nested scopes reuse the outer cache; unscoped calls always invoke VirtualQuery directly.
 struct ReadRegionScope {
-    ReadRegionCache local_cache;
     ReadRegionCache* prev = nullptr;
     bool owned = false;
 
@@ -124,7 +137,9 @@ struct ReadRegionScope {
             return;
         prev = active_readable_cache();
         if (!prev) {
-            active_readable_cache() = &local_cache;
+            ReadRegionCache& c = thread_readable_cache();
+            c.clear();
+            active_readable_cache() = &c;
             owned = true;
         }
     }

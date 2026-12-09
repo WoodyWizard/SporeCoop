@@ -246,12 +246,13 @@ static void tree_apply(const Item& l, uint32_t host)
     if (uint32_t drop = lm & ~hm)
         tree_drop(l.p, drop);
     if (uint32_t grow = hm & ~lm; grow && is_tree(l.p)) {
-        if (a_TreeRegrow) {
-            // Temporarily set non-Host bits so native Tree_RegrowFruit (0x00B03310) only regrows and
-            // restores scale=1.0f for bits in (hm & ~lm), then write exact Host mask.
+        void* fl = a_FloraGet ? cdecl_call<void*>(a_FloraGet) : nullptr;
+        if (fl && a_TreeRegrow) {
+            // Temporarily set non-Host bits so native Tree_RegrowFruit (0x00B03310, thiscall on Flora*)
+            // only regrows and restores scale=1.0f for bits in (hm & ~lm), then write exact Host mask.
             uint32_t prev_lo = field<uint32_t>(l.p, 0x48);
             field<uint32_t>(l.p, 0x48) = prev_lo | ~hm;
-            ((void(__stdcall*)(void*))a_TreeRegrow)(l.p);
+            thiscall<void>(a_TreeRegrow, fl, l.p);
             if (is_tree(l.p))
                 field<uint32_t>(l.p, 0x48) = (prev_lo | grow) & hm;
         } else {
