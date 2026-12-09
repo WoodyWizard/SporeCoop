@@ -2915,7 +2915,18 @@ static bool SK_THISCALL h_ToolHit(void* self, void* tool, const float* pos, int 
     g_own_hits++;
     g_own_hit_at = H->time_seconds();
     callguard::Depth d(g_tool_hit_depth);
-    return o_ToolHit(self, tool, pos, hit, x);
+    bool ok = o_ToolHit(self, tool, pos, hit, x);
+    if (ok && !g_applying_world_tool && in_space() && connected() && pos && skg::readable(pos, 12) &&
+        skg::readable(tool, 0x10)) {
+        const uint32_t* key = skg::vcall<const uint32_t*>(tool, 0x18 / 4);
+        uint32_t tid = (key && skg::readable(key, 4)) ? key[0] : 0u;
+        if (tid == 0xD0E48980u) { // BUG-1667: Raider Rally (0xD0E48980 -> mission 0xBE436935)
+            uint32_t pid = active_planet_id_now();
+            if (pid)
+                spaceext::notify_raider_rally(pid, pos);
+        }
+    }
+    return ok;
 }
 
 static void SK_THISCALL h_SetColors(void* terrain, int ramp, uint32_t a, uint32_t b)
@@ -4879,4 +4890,24 @@ static bool squad_reg = spaceext::add({.name = "squad", .rows = squad_rows});
 
 namespace spaceext {
 bool starter_tools_sync() { return spacecoop::g_starter_tools_fix; }
+
+void replay_raider_rally(uint32_t planet_id, const float pos[3])
+{
+    (void)pos;
+    if (!spacecoop::in_space() || !spacecoop::a_MissionMgr || !spacecoop::a_CreateMission ||
+        !spacecoop::a_MissionSetTarget || !spacecoop::a_MissionAccept || !planet_id)
+        return;
+    void* rec = spacecoop::planet_record_checked(planet_id);
+    if (!rec)
+        return;
+    void* mm = cdecl_call<void*>(spacecoop::a_MissionMgr);
+    if (!mm)
+        return;
+    callguard::Hold guard(spacecoop::g_applying_world_tool);
+    void* m = thiscall<void*>(spacecoop::a_CreateMission, mm, 0xBE436935u, rec, (void*)nullptr, 0);
+    if (!m)
+        return;
+    thiscall<void>(spacecoop::a_MissionSetTarget, m, rec);
+    thiscall<void>(spacecoop::a_MissionAccept, m);
+}
 } // namespace spaceext

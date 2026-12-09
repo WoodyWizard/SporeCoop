@@ -181,6 +181,9 @@ payload notes above `enum MsgType`) and in the modules' wire code.
 | 33 | diplomacy | `K_ASK` | guest |
 | 34 | diplomacy | `K_CONTACT` | any |
 | 35 | diplomacy | `K_TRIBUTE` | any |
+| 36 | diplomacy | `K_STAR_OWNER` | any |
+| 37 | diplomacy | `K_TRADE_ROUTE` | any |
+| 38 | diplomacy | `K_HIRED_RAID` | any |
 | 40 | finale | `K_STATE` | any |
 | 41 | finale | `K_WAIT` | any |
 | 42 | finale | `K_REACHED` | any |

@@ -2259,7 +2259,9 @@ static std::string take_npc_star(void* star, uint32_t owner, uint32_t pol, uint3
     }
     // (an NPC's home or last star too: the guest conquered it in its own game, where that empire ended; seen in the lab:
     // the game ends the empire in that copy, no fault, docs/re/space.md#space-npc-star-colonies)
+    spaceext::star_transfer_internal_push(true);
     cdecl_call<void>(a_TransferStar, star, pol);
+    spaceext::star_transfer_internal_push(false);
     if (F<uint32_t>(star, 0x54) != pol)
         return "the game kept the star with its empire";
     g_npc_stars_taken++;

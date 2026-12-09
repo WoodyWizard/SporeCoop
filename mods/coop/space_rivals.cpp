@@ -678,9 +678,11 @@ static void SK_THISCALL h_DestroyPlanet(void* self)
 
 static void __cdecl h_CaptureSystem(void* star, uint32_t new_pol)
 {
+    uint32_t cur_owner = readable(star, 0x74) ? F<uint32_t>(star, 0x54) : 0u;
+    if (!spaceext::star_transfer_pre(star, new_pol))
+        return;
     if (g_space_rivals_fix && rivals::stage_is_rivals(rivals::Stage::Space) && readable(star, 0x74)) {
         uint32_t sid = F<uint32_t>(star, 0x70);
-        uint32_t cur_owner = F<uint32_t>(star, 0x54);
         bool block = g_r7_guard_fix
                          ? r7_should_block_star_transfer(g_homes.is_protected_star(sid), g_emigrating_guard,
                                                          world::cinematic_playing(), cur_owner, new_pol)
@@ -691,14 +693,19 @@ static void __cdecl h_CaptureSystem(void* star, uint32_t new_pol)
             return;
         }
     }
+    spaceext::star_transfer_internal_push(true);
     o_CaptureSystem(star, new_pol);
+    spaceext::star_transfer_internal_push(false);
+    spaceext::star_transfer_post(star, cur_owner, new_pol, 1);
 }
 
 static void __cdecl h_TransferStar(void* star, uint32_t new_pol)
 {
+    uint32_t cur_owner = readable(star, 0x74) ? F<uint32_t>(star, 0x54) : 0u;
+    if (!spaceext::star_transfer_pre(star, new_pol))
+        return;
     if (g_space_rivals_fix && rivals::stage_is_rivals(rivals::Stage::Space) && readable(star, 0x74)) {
         uint32_t sid = F<uint32_t>(star, 0x70);
-        uint32_t cur_owner = F<uint32_t>(star, 0x54);
         bool block = g_r7_guard_fix
                          ? r7_should_block_star_transfer(g_homes.is_protected_star(sid), g_emigrating_guard,
                                                          world::cinematic_playing(), cur_owner, new_pol)
@@ -710,6 +717,7 @@ static void __cdecl h_TransferStar(void* star, uint32_t new_pol)
         }
     }
     o_TransferStar(star, new_pol);
+    spaceext::star_transfer_post(star, cur_owner, new_pol, 0);
 }
 
 static void SK_THISCALL h_SetCaptureProgress(void* city, uint32_t pol, float pct)

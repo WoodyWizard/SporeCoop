@@ -46,7 +46,17 @@ namespace diplo {
 static const SkHost* H;
 static SkMod* M;
 
-enum Kind : uint8_t { K_EVENT = 30, K_STATE = 31, K_SNAP = 32, K_ASK = 33, K_CONTACT = 34, K_TRIBUTE = 35 };
+enum Kind : uint8_t {
+    K_EVENT = 30,
+    K_STATE = 31,
+    K_SNAP = 32,
+    K_ASK = 33,
+    K_CONTACT = 34,
+    K_TRIBUTE = 35,
+    K_STAR_OWNER = 36,
+    K_TRADE_ROUTE = 37,
+    K_HIRED_RAID = 38,
+};
 // Rec::flags besides war / alliance: the two levels of a first contact (cPlayer flags, see contact_flags)
 constexpr uint32_t kMet = 0x10;       // cPlayer 0x20: met (cEmpire_MakeContact, arriving at its star)
 constexpr uint32_t kContacted = 0x20; // cPlayer 0x02: contacted (cEmpire_SetContactedByPlayer, the first-contact talk)
@@ -56,16 +66,39 @@ template <typename T>
 static T& F(void* p, uintptr_t off) { return *(T*)((uint8_t*)p + off); }
 
 static uintptr_t a_RelGet, a_Apply, a_ApplyEv, a_War, a_Ally, a_Peace, a_Break, a_Reset, a_Calc, a_EvIndex,
-    a_StarMgr, a_GetEmpire, a_StarRec, a_Contact, a_Spoken, a_NounMgr, a_PlayerEmpire, a_PlayerPol,
+    a_StarMgr, a_GetEmpire, a_StarRec, a_GetPlanetRec, a_Contact, a_Spoken, a_NounMgr, a_PlayerEmpire, a_PlayerPol,
     a_StartTribute, a_ClearTribute, a_ClearTributePayRet, a_ExpireTribute, a_GetHomeStar, a_RequireHomePlanet, a_GetPlanetID,
-    a_CommGet, a_CommRemove, a_CommCreate8, a_CommAction;
+    a_CommGet, a_CommRemove, a_CommCreate8, a_CommAction,
+    a_TransferStar, a_BuyStar, a_TrEstablish, a_TrCancel, a_TrSetProgress, a_HireAttack;
 
 using CommAction_t = void(__cdecl*)(const uint32_t*, uint32_t, void*);
 static CommAction_t o_CommAction;
+using BuyStar_t = void(__cdecl*)(uint32_t, void*, int);
+using TrEstablish_t = void(SK_THISCALL*)(void*, void*, uint32_t, void*, uint32_t);
+using TrCancel_t = int(SK_THISCALL*)(void*, void*);
+using TrSetProgress_t = void(SK_THISCALL*)(void*, uint32_t, uint32_t, float);
+using HireAttack_t = void(__cdecl*)(uint32_t, void*);
+static BuyStar_t o_BuyStar;
+static TrEstablish_t o_TrEstablish;
+static TrCancel_t o_TrCancel;
+static TrSetProgress_t o_TrSetProgress;
+static HireAttack_t o_HireAttack;
 static bool g_mirror_comm_guard_fix = true;
 COOP_FIX("diplomacy.mirror_comm_guard", "BUG-1646", g_mirror_comm_guard_fix,
          "space: block native Space comm-screen actions (gifts, trade, buy star, war/ally, missions) on partner mirror empires");
+static bool g_npc_actions_sync_fix = true;
+COOP_FIX("diplomacy.npc_actions_sync", "BUG-1667", g_npc_actions_sync_fix,
+         "space: sync NPC star capture/purchase/frenzy, NPC trade routes & Cash Infusion, Raider Rally, and Hire NPC Attack");
 [[maybe_unused]] static uint32_t g_mirror_comm_blocked;
+[[maybe_unused]] static uint32_t g_star_owner_tx, g_star_owner_rx, g_tr_tx, g_tr_rx, g_raid_tx, g_raid_rx;
+static int g_star_internal_depth;
+CALL_GUARD_DEPTH("space_diplomacy.star_internal", g_star_internal_depth);
+static bool g_applying_star;
+CALL_GUARD("space_diplomacy.applying_star", g_applying_star);
+static bool g_applying_tr;
+CALL_GUARD("space_diplomacy.applying_tr", g_applying_tr);
+static bool g_applying_raid;
+CALL_GUARD("space_diplomacy.applying_raid", g_applying_raid);
 
 using ApplyEv_t = float(SK_THISCALL*)(void*, void*, uint32_t, uint32_t, uint32_t, float);
 using State_t = void(SK_THISCALL*)(void*, void*, void*);
@@ -107,6 +140,7 @@ struct Out {
 };
 static std::vector<Out> g_out;            // collected by the hooks, sent by the tick
 static std::vector<std::pair<uint8_t, Out>> g_in; // (origin, message) to replay outside the frame
+static std::vector<std::function<void()>> g_ops_in; // BUG-1667: star owner / trade route / hired raid ops to replay outside the frame
 static bool g_in_task;
 static std::unordered_map<uint32_t, double> g_recent; // npc pol -> time of the last own change
 static std::map<std::pair<uint32_t, uint32_t>, double> g_told; // (npc, event) -> last notice
@@ -596,6 +630,161 @@ static void __cdecl h_CommAction(const uint32_t* action_key, uint32_t npc_pol, v
     o_CommAction(action_key, npc_pol, mission_obj);
 }
 
+// ---------------- BUG-1667 / BUG-1646: star ownership, NPC trade routes, hired raids ----------------
+static void* star_of(uint32_t star_id)
+{
+    void* sm = a_StarMgr ? cdecl_call<void*>(a_StarMgr) : nullptr;
+    if (!sm || !a_StarRec)
+        return nullptr;
+    void* s = thiscall<void*>(a_StarRec, sm, star_id & 0xFFFFFFu);
+    return (s && skg::readable(s, 0xB0)) ? s : nullptr;
+}
+
+static void* planet_of_safe(uint32_t planet_id)
+{
+    void* sm = a_StarMgr ? cdecl_call<void*>(a_StarMgr) : nullptr;
+    if (!sm || !a_GetPlanetRec || !planet_id)
+        return nullptr;
+    void* star = star_of(planet_id & 0xFFFFFFu);
+    uint32_t idx = (planet_id >> 24) & 0x3Fu;
+    if (!star || idx >= F<uint8_t>(star, 0xAC))
+        return nullptr;
+    void* p = thiscall<void*>(a_GetPlanetRec, sm, planet_id & 0x3FFFFFFFu);
+    return (p && skg::readable(p, 0x188)) ? p : nullptr;
+}
+
+static void* trade_route_mgr()
+{
+    void* sm = a_StarMgr ? cdecl_call<void*>(a_StarMgr) : nullptr;
+    return (sm && skg::readable(sm, 0x200)) ? (uint8_t*)sm + 0x1E0 : nullptr;
+}
+
+static void broadcast_star_owner(uint32_t star_id, uint32_t new_pol, uint8_t mode)
+{
+    if (!g_npc_actions_sync_fix || !sharing() || !spaceext::in_space() || !star_id)
+        return;
+    uint32_t me = my_pol();
+    uint8_t is_player = (is_empire(me) && new_pol == me) ? 1u : 0u;
+    if (!is_player && local_mirror(new_pol))
+        return;
+    net::Writer w;
+    w.u32(star_id);
+    w.u32(new_pol);
+    w.u8(is_player);
+    w.u8(mode);
+    spaceext::send(K_STAR_OWNER, w);
+    g_star_owner_tx++;
+}
+
+static void __cdecl h_BuyStar(uint32_t seller_pol, void* star, int price)
+{
+    if (g_mirror_comm_guard_fix && spaceext::connected() && spaceext::in_space() && local_mirror(seller_pol)) {
+        g_mirror_comm_blocked++;
+        return;
+    }
+    uint32_t old_owner = (star && skg::readable(star, 0x74)) ? F<uint32_t>(star, 0x54) : 0u;
+    {
+        callguard::Depth d(g_star_internal_depth);
+        o_BuyStar(seller_pol, star, price);
+    }
+    if (!g_applying_star && star && skg::readable(star, 0x74)) {
+        uint32_t new_owner = F<uint32_t>(star, 0x54);
+        if (new_owner != old_owner && new_owner != 0u)
+            broadcast_star_owner(F<uint32_t>(star, 0x70), new_owner, 2);
+    }
+}
+
+static void SK_THISCALL h_TrEstablish(void* tr_mgr, void* s1, uint32_t pol1, void* s2, uint32_t pol2)
+{
+    if (g_mirror_comm_guard_fix && !g_applying_tr && spaceext::connected() && spaceext::in_space() &&
+        (local_mirror(pol1) || local_mirror(pol2))) {
+        g_mirror_comm_blocked++;
+        return;
+    }
+    o_TrEstablish(tr_mgr, s1, pol1, s2, pol2);
+    if (!g_applying_tr && g_npc_actions_sync_fix && sharing() && spaceext::in_space() && s1 && s2 &&
+        skg::readable(s1, 0x74) && skg::readable(s2, 0x74)) {
+        uint32_t me = my_pol();
+        net::Writer w;
+        w.u8(0); // establish
+        w.u32(F<uint32_t>(s1, 0x70));
+        w.u32(F<uint32_t>(s2, 0x70));
+        w.u32(pol1);
+        w.u32(pol2);
+        w.u8((is_empire(me) && pol1 == me) ? 1u : 0u);
+        w.u8((is_empire(me) && pol2 == me) ? 1u : 0u);
+        w.f32(0.0f);
+        spaceext::send(K_TRADE_ROUTE, w);
+        g_tr_tx++;
+    }
+}
+
+static int SK_THISCALL h_TrCancel(void* tr_mgr, void* star)
+{
+    int removed = o_TrCancel(tr_mgr, star);
+    if (removed > 0 && !g_applying_tr && g_npc_actions_sync_fix && sharing() && spaceext::in_space() && star &&
+        skg::readable(star, 0x74)) {
+        net::Writer w;
+        w.u8(1); // cancel
+        w.u32(F<uint32_t>(star, 0x70));
+        w.u32(0);
+        w.u32(0);
+        w.u32(0);
+        w.u8(0);
+        w.u8(0);
+        w.f32(0.0f);
+        spaceext::send(K_TRADE_ROUTE, w);
+        g_tr_tx++;
+    }
+    return removed;
+}
+
+static void SK_THISCALL h_TrSetProgress(void* tr_mgr, uint32_t star_id, uint32_t npc_pol, float progress)
+{
+    if (g_mirror_comm_guard_fix && !g_applying_tr && spaceext::connected() && spaceext::in_space() &&
+        local_mirror(npc_pol)) {
+        g_mirror_comm_blocked++;
+        return;
+    }
+    o_TrSetProgress(tr_mgr, star_id, npc_pol, progress);
+    if (!g_applying_tr && g_npc_actions_sync_fix && sharing() && spaceext::in_space() && std::isfinite(progress)) {
+        net::Writer w;
+        w.u8(2); // progress / Cash Infusion
+        w.u32(star_id);
+        w.u32(0);
+        w.u32(npc_pol);
+        w.u32(0);
+        w.u8(0);
+        w.u8(0);
+        w.f32(progress);
+        spaceext::send(K_TRADE_ROUTE, w);
+        g_tr_tx++;
+    }
+}
+
+static void __cdecl h_HireAttack(uint32_t attacker_pol, void* target_planet)
+{
+    uint32_t pid = (target_planet && skg::readable(target_planet, 0x188)) ? F<uint32_t>(target_planet, 0x184) : 0u;
+    void* target_star = pid ? star_of(pid & 0xFFFFFFu) : nullptr;
+    uint32_t target_pol = target_star ? F<uint32_t>(target_star, 0x54) : 0u;
+    if (g_mirror_comm_guard_fix && !g_applying_raid && spaceext::connected() && spaceext::in_space() &&
+        (local_mirror(attacker_pol) || local_mirror(target_pol))) {
+        g_mirror_comm_blocked++;
+        return;
+    }
+    o_HireAttack(attacker_pol, target_planet);
+    if (!g_applying_raid && g_npc_actions_sync_fix && sharing() && spaceext::in_space() && pid &&
+        is_empire(attacker_pol)) {
+        net::Writer w;
+        w.u8(0); // hire attack (0xBBAE6B99)
+        w.u32(attacker_pol);
+        w.u32(pid);
+        w.f32(0.0f); w.f32(0.0f); w.f32(0.0f);
+        spaceext::send(K_HIRED_RAID, w);
+        g_raid_tx++;
+    }
+}
+
 static void state_hook(State_t orig, uint8_t what, void* mgr, void* e1, void* e2)
 {
     void* me = my_empire();
@@ -935,8 +1124,21 @@ static void inbox_task(void*)
         g_snap_ready = false;
         apply_snapshot();
     }
+    if (!g_ops_in.empty()) {
+        auto ops = std::move(g_ops_in);
+        g_ops_in.clear();
+        for (auto& fn : ops)
+            fn();
+    }
 }
 static void schedule();
+static void queue_op(std::function<void()> fn)
+{
+    if (g_ops_in.size() >= kKeepMax)
+        g_ops_in.erase(g_ops_in.begin());
+    g_ops_in.push_back(std::move(fn));
+    schedule();
+}
 // a partner's message to replay (outside the frame)
 static void queue_in(uint8_t origin, const Out& m)
 {
@@ -1066,6 +1268,92 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         if (spaceext::is_host() && tr.action == wire::space_diplomacy::Tribute::kPaid && g_tribute_fix)
             g_tribute_paid_until[tr.npc] = now_s() + kTributePaidGuardSec;
         queue_in(origin, Out{K_TRIBUTE, tr.npc, 0, tr.action, 0, std::move(tr.name)});
+    } else if (kind == K_STAR_OWNER) {
+        uint32_t star_id = r.u32(), new_pol = r.u32();
+        uint8_t is_player = r.u8(), mode = r.u8();
+        if (!r.ok() || !g_npc_actions_sync_fix || !sharing())
+            return;
+        g_star_owner_rx++;
+        queue_op([star_id, new_pol, is_player, mode] {
+            if (!sharing() || !spaceext::in_space() || !a_TransferStar)
+                return;
+            uint32_t target_pol = is_player ? my_pol() : new_pol;
+            if (!is_empire(target_pol) || local_mirror(target_pol))
+                return;
+            void* star = star_of(star_id);
+            if (!star)
+                return;
+            uint32_t old_owner = F<uint32_t>(star, 0x54);
+            if (old_owner == target_pol || !is_empire(old_owner) || local_mirror(old_owner))
+                return;
+            if (!empire_of(old_owner) || !empire_of(target_pol))
+                return;
+            {
+                callguard::Hold gs(g_applying_star);
+                callguard::Depth gd(g_star_internal_depth);
+                cdecl_call<void>(a_TransferStar, star, target_pol);
+            }
+            if (mode == 2 && o_TrCancel) {
+                if (void* tm = trade_route_mgr()) {
+                    callguard::Hold gt(g_applying_tr);
+                    o_TrCancel(tm, star);
+                }
+            }
+            log_line("synced star " + std::to_string(star_id) + " ownership transfer");
+        });
+    } else if (kind == K_TRADE_ROUTE) {
+        uint8_t sub = r.u8();
+        uint32_t s1_id = r.u32(), s2_id = r.u32(), pol1 = r.u32(), pol2 = r.u32();
+        uint8_t p1_pl = r.u8(), p2_pl = r.u8();
+        float prog = r.f32();
+        if (!r.ok() || !g_npc_actions_sync_fix || !sharing() || !std::isfinite(prog))
+            return;
+        g_tr_rx++;
+        queue_op([sub, s1_id, s2_id, pol1, pol2, p1_pl, p2_pl, prog] {
+            if (!sharing() || !spaceext::in_space())
+                return;
+            void* tm = trade_route_mgr();
+            if (!tm)
+                return;
+            callguard::Hold gt(g_applying_tr);
+            if (sub == 0 && o_TrEstablish) {
+                uint32_t me = my_pol();
+                uint32_t e1 = p1_pl ? me : pol1;
+                uint32_t e2 = p2_pl ? me : pol2;
+                void* s1 = star_of(s1_id);
+                void* s2 = star_of(s2_id);
+                if (s1 && s2 && is_empire(e1) && is_empire(e2) && !local_mirror(e1) && !local_mirror(e2))
+                    o_TrEstablish(tm, s1, e1, s2, e2);
+            } else if (sub == 1 && o_TrCancel) {
+                if (void* s1 = star_of(s1_id))
+                    o_TrCancel(tm, s1);
+            } else if (sub == 2 && o_TrSetProgress) {
+                if (is_empire(pol1) && !local_mirror(pol1))
+                    o_TrSetProgress(tm, s1_id, pol1, prog);
+            }
+        });
+    } else if (kind == K_HIRED_RAID) {
+        uint8_t sub = r.u8();
+        uint32_t attacker_pol = r.u32(), planet_id = r.u32();
+        float pos[3] = {r.f32(), r.f32(), r.f32()};
+        if (!r.ok() || !g_npc_actions_sync_fix || !sharing() || !wire::finite3(pos))
+            return;
+        g_raid_rx++;
+        queue_op([sub, attacker_pol, planet_id, p0 = pos[0], p1 = pos[1], p2 = pos[2]] {
+            if (!sharing() || !spaceext::in_space())
+                return;
+            callguard::Hold gr(g_applying_raid);
+            if (sub == 0 && o_HireAttack) {
+                if (!is_empire(attacker_pol) || local_mirror(attacker_pol) || !empire_of(attacker_pol))
+                    return;
+                void* p = planet_of_safe(planet_id);
+                if (p)
+                    o_HireAttack(attacker_pol, p);
+            } else if (sub == 1) {
+                float p3[3] = {p0, p1, p2};
+                spaceext::replay_raider_rally(planet_id, p3);
+            }
+        });
     }
 }
 
@@ -1128,6 +1416,7 @@ static void on_session_end()
 {
     g_out.clear();
     g_in.clear();
+    g_ops_in.clear();
     g_snap_in.clear();
     g_snap_ready = false;
     g_recent.clear();
@@ -1348,6 +1637,7 @@ static bool init(const SkHost* h, SkMod* m)
     a_StarMgr = S("Simulator::cStarManager::Get");
     a_GetEmpire = S("Simulator::cStarManager::GetEmpire");
     a_StarRec = S("Simulator::cStarManager::GetStarRecord");
+    a_GetPlanetRec = S("Simulator::cStarManager::GetPlanetRecord");
     a_PlayerEmpire = S("Simulator::GetPlayerEmpire");
     a_PlayerPol = S("Simulator::GetPlayerEmpireID");
     a_Contact = S("SporeCoop::cEmpire_MakeContact");
@@ -1364,6 +1654,12 @@ static bool init(const SkHost* h, SkMod* m)
     a_CommRemove = S("SporeCoop::cCommManager_RemoveCommEvent");
     a_CommCreate8 = S("SporeCoop::cCommManager_CreateSpaceCommEvent8");
     a_CommAction = S("SporeCoop::SpaceComm_HandleAction");
+    a_TransferStar = S("SporeCoop::TransferStarOwnership");
+    a_BuyStar = S("SporeCoop::Space_BuyStar");
+    a_TrEstablish = S("SporeCoop::SpaceTradeRoute_Establish");
+    a_TrCancel = S("SporeCoop::SpaceTradeRoute_Cancel");
+    a_TrSetProgress = S("SporeCoop::SpaceTradeRoute_SetProgress");
+    a_HireAttack = S("SporeCoop::Space_HireAttack");
     if (!(a_RelGet && a_Apply && a_ApplyEv && a_War && a_Ally && a_Peace && a_Break && a_StarMgr && a_GetEmpire &&
           a_PlayerEmpire && a_PlayerPol))
         return false;
@@ -1384,6 +1680,16 @@ static bool init(const SkHost* h, SkMod* m)
         ok = H->hook_create(M, (void*)a_ExpireTribute, (void*)h_OnTributeExpired, (void**)&o_ExpireTribute) == 0 && ok;
     if (a_CommAction)
         ok = H->hook_create(M, (void*)a_CommAction, (void*)h_CommAction, (void**)&o_CommAction) == 0 && ok;
+    if (a_BuyStar)
+        ok = H->hook_create(M, (void*)a_BuyStar, (void*)h_BuyStar, (void**)&o_BuyStar) == 0 && ok;
+    if (a_TrEstablish)
+        ok = H->hook_create(M, (void*)a_TrEstablish, (void*)h_TrEstablish, (void**)&o_TrEstablish) == 0 && ok;
+    if (a_TrCancel)
+        ok = H->hook_create(M, (void*)a_TrCancel, (void*)h_TrCancel, (void**)&o_TrCancel) == 0 && ok;
+    if (a_TrSetProgress)
+        ok = H->hook_create(M, (void*)a_TrSetProgress, (void*)h_TrSetProgress, (void**)&o_TrSetProgress) == 0 && ok;
+    if (a_HireAttack)
+        ok = H->hook_create(M, (void*)a_HireAttack, (void*)h_HireAttack, (void**)&o_HireAttack) == 0 && ok;
     return ok && o_ApplyEv && o_War && o_Ally && o_Peace && o_Break;
 }
 
@@ -1416,3 +1722,55 @@ static bool reg = spaceext::add({.name = "diplomacy",
                                  .debug = debug});
 
 } // namespace diplo
+
+namespace spaceext {
+
+void star_transfer_internal_push(bool on)
+{
+    if (on)
+        diplo::g_star_internal_depth++;
+    else if (diplo::g_star_internal_depth > 0)
+        diplo::g_star_internal_depth--;
+}
+
+bool star_transfer_pre(void* star, uint32_t new_pol)
+{
+    if (diplo::g_star_internal_depth > 0 || diplo::g_applying_star)
+        return true;
+    if (!diplo::g_mirror_comm_guard_fix || !connected() || !in_space() || !star || !skg::readable(star, 0x74))
+        return true;
+    uint32_t cur_owner = diplo::F<uint32_t>(star, 0x54);
+    if (diplo::local_mirror(cur_owner) || diplo::local_mirror(new_pol)) {
+        diplo::g_mirror_comm_blocked++;
+        return false;
+    }
+    return true;
+}
+
+void star_transfer_post(void* star, uint32_t old_owner, uint32_t new_pol, uint8_t mode)
+{
+    if (diplo::g_star_internal_depth > 0 || diplo::g_applying_star)
+        return;
+    if (!star || !skg::readable(star, 0x74))
+        return;
+    uint32_t after = diplo::F<uint32_t>(star, 0x54);
+    if (after != old_owner && after != 0u)
+        diplo::broadcast_star_owner(diplo::F<uint32_t>(star, 0x70), after, mode);
+    (void)new_pol;
+}
+
+void notify_raider_rally(uint32_t planet_id, const float pos[3])
+{
+    if (diplo::g_applying_raid || !diplo::g_npc_actions_sync_fix || !diplo::sharing() || !in_space() || !planet_id ||
+        !pos || !wire::finite3(pos))
+        return;
+    net::Writer w;
+    w.u8(1); // raider rally (0xBE436935)
+    w.u32(0);
+    w.u32(planet_id);
+    w.f32(pos[0]); w.f32(pos[1]); w.f32(pos[2]);
+    send(diplo::K_HIRED_RAID, w);
+    diplo::g_raid_tx++;
+}
+
+} // namespace spaceext
