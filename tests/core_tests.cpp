@@ -15,6 +15,7 @@
 
 #include "arrival_rule.h"
 #include "busy_model.h"
+#include "call_guard.h"
 #include "captain_logic.h"
 #include "lifecycle.h"
 #include "mirror_registry.h"
@@ -1283,6 +1284,26 @@ int main()
         rga.reasons.push_back({busy_model::kReasonMenu, 1});
         auto cga = busy_model::classify(rga);
         CHECK(cga.state == busy_model::State::Paused && (cga.why & busy_model::kWhyPauseMenu));
+    }
+    // BUG-1700: callguard Depth/Hold unwind recovery (models savestrip world_save_depth/hooks_ran SEH unwind)
+    {
+        static bool test_flag = false;
+        static int test_depth = 0;
+        static callguard::Reg r_flag("test.savestrip_flag", &test_flag);
+        static callguard::Reg r_depth("test.savestrip_depth", &test_depth);
+        (void)r_flag;
+        (void)r_depth;
+        CHECK(callguard::unwind("test.savestrip_flag", 1));
+        CHECK(callguard::unwind("test.savestrip_depth", 1));
+        {
+            callguard::Hold h(test_flag);
+            callguard::Depth d(test_depth);
+            CHECK(test_flag && test_depth == 1);
+        }
+        // Simulated Win32 SEH unwind left both stuck until next frame reset
+        CHECK(test_flag && test_depth == 1);
+        CHECK(callguard::reset(true) >= 2);
+        CHECK(!test_flag && test_depth == 0);
     }
     if (g_fail) {
         printf("core_tests: %d FAILED\n", g_fail);

@@ -533,10 +533,15 @@ inline WipeRecoveryDecision step_wipe_recovery(PlayerWipeState& st, bool fix_on,
             }
             d.do_respawn = true;
         }
-    } else if (st.wiping) {
-        // Player recovered on their own (e.g., bought a baby or knocked-out chieftain stood up)
-        st.wiping = false;
-        d.cancelled_wipe = true;
+    } else {
+        // BUG-1698: Tribe is confirmed populated; clear post-assignment / editor-return grace so a
+        // subsequent live-combat wipe immediately grants the 5-minute PvP shield.
+        st.grace_until = 0.0;
+        if (st.wiping) {
+            // Player recovered on their own (e.g., bought a baby or knocked-out chieftain stood up)
+            st.wiping = false;
+            d.cancelled_wipe = true;
+        }
     }
     d.immune_now = is_player_immune(st, now);
     d.immune_remaining = player_immune_remaining(st, now);

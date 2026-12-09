@@ -1114,6 +1114,17 @@ int main()
         CHECK(!d1.started_wipe && !d1.do_respawn && !ws.wiping);
         auto d2 = step_wipe_recovery(ws, true, true, true, 0, 110.5);
         CHECK(d2.started_wipe && ws.wiping);
+
+        // BUG-1698: Once a tribe is confirmed populated (live_members > 0), clear grace_until so a genuine
+        // live-combat wipe immediately grants the 5-minute PvP immunity shield without waiting for grace_until.
+        PlayerWipeState live_ws;
+        arm_wipe_grace(live_ws, 200.0);
+        CHECK(live_ws.grace_until == 210.0);
+        auto d_pop = step_wipe_recovery(live_ws, true, true, true, 3, 201.0);
+        CHECK(!d_pop.started_wipe && !live_ws.wiping && live_ws.grace_until == 0.0);
+        auto d_wipe = step_wipe_recovery(live_ws, true, true, true, 0, 202.0);
+        CHECK(d_wipe.started_wipe && live_ws.wiping && d_wipe.immunity_changed && d_wipe.immune_now);
+        CHECK(std::fabs(d_wipe.immune_remaining - kDefaultWipeImmunityDuration) < 1e-6);
     }
     if (g_fail) {
         printf("tribe_rivals_tests: %d FAILED\n", g_fail);

@@ -104,6 +104,24 @@ void sw_fx_init()
         H->hook_create(M, (void*)a, (void*)h_LaunchSuperweapon, (void**)&o_LaunchSuperweapon);
 }
 
+// BUG-1698: Civ_GetSwTool (0x00BF18C0) dereferences (*(civ+0x470))[sw_type] with no null/bounds check.
+// Validate readability, vector bounds, and non-null entry before calling Civ_GetSwTool or LaunchTargetedSW.
+static bool civ_has_sw_tool(void* civ, int sw_type)
+{
+    if (!civ || sw_type < 0 || !skg::readable((const uint8_t*)civ + 0x470, 8))
+        return false;
+    void** b = F<void**>(civ, 0x470);
+    void** e = F<void**>(civ, 0x474);
+    if (!b || !e || e <= b)
+        return false;
+    size_t count = (size_t)(e - b);
+    if (count > 64 || (size_t)sw_type >= count)
+        return false;
+    if (!skg::readable(b + sw_type, sizeof(void*)))
+        return false;
+    return b[sw_type] != nullptr;
+}
+
 void guest_sw_fx(net::Reader& r)
 {
     uint8_t ci = r.u8(), sw_type = r.u8();
@@ -113,12 +131,14 @@ void guest_sw_fx(net::Reader& r)
     if (!is_guest() || local_play() || game::mode_id() != modes::kCiv)
         return;
     void* city = ci < g_host_cities.size() ? g_host_cities[ci] : nullptr;
-    if (!city || !city_listed(city))
+    if (!city || !city_listed(city) || !skg::readable(city, kCityCiv + 4))
         return;
     void* civ = F<void*>(city, kCityCiv);
     if (!civ)
         return;
     civ_rivals::SwToolsBorrow borrow(civ);
+    if (!civ_has_sw_tool(civ, (int)sw_type))
+        return;
     callguard::Hold fx_hold(g_in_guest_sw_fx);
     callguard::Hold fire_hold(g_in_guest_fire);
     if (sw_type == 2 || sw_type == 5 || sw_type == 8) {

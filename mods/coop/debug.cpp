@@ -1124,8 +1124,16 @@ int c_loadhook(void*, int, const char* const*, SkOut* out)
 {
     if (!need_syms(out, {"Simulator::cGamePersistenceManager::LoadGame"}))
         return 1;
-    if (!o_LoadGame)
-        H->hook_create(g_self, (void*)H->sym("Simulator::cGamePersistenceManager::LoadGame"), (void*)h_LoadGame, (void**)&o_LoadGame);
+    if (!o_LoadGame) {
+        // BUG-1698: world.cpp installs its own LoadGame hook on startup; check hook_create status instead of colliding.
+        int rc = H->hook_create(g_self, (void*)H->sym("Simulator::cGamePersistenceManager::LoadGame"), (void*)h_LoadGame,
+                                (void**)&o_LoadGame);
+        if (rc != 0) {
+            o_LoadGame = nullptr;
+            SAY("LoadGame already hooked (rc=%d); skipping duplicate debug hook", rc);
+            return 0;
+        }
+    }
     SAY("LoadGame logging hook installed");
     return 0;
 }

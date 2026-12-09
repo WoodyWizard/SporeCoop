@@ -555,8 +555,11 @@ static bool roar_one(void* o, uint32_t noun, void* u)
         skg::thiscall<void>(a_PostStim, ai + 8, 0u, 0x10000u, 5.0f, q->roarer);
         if (a_SirenClearAggro)
             skg::cdecl_call<void>(a_SirenClearAggro, (void*)t, roarer_sp);
+        // BUG-1698: BT_GoalSlotStart (0x00BCA980) copies 32 bytes (rep movsd x 8) from data32.
+        uint32_t data32[8]{};
         float dur = q->secs;
-        skg::thiscall<uint32_t>(a_GoalStart, goals, 2, 1, (void*)nullptr, 3.4028235e38f, (void*)&dur, (void*)t);
+        memcpy(data32, &dur, sizeof(dur));
+        skg::thiscall<uint32_t>(a_GoalStart, goals, 2, 1, (void*)nullptr, 3.4028235e38f, (void*)data32, (void*)t);
         skg::thiscall<void>(a_StimClear, ai + 8, 0x400u, 0u);
         uint32_t h = skg::thiscall<uint32_t>(a_GoalFind, goals, 1, 1, 0, 0);
         if (h != 0xFFFFFFFFu)

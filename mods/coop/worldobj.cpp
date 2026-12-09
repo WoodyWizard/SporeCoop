@@ -624,6 +624,15 @@ static bool is_guest();
 // purchase (a copy left from an earlier session or world is not bought again on the host)
 static std::set<std::pair<void*, uint32_t>> g_tool_base;
 static std::map<std::pair<void*, uint32_t>, net::Vec3> g_tool_last_pos; // BUG-1662: detect moved existing shacks
+constexpr size_t kMaxToolLastPos = 256; // BUG-1699: cap tool position cache across long Tribe sessions
+static void record_tool_last_pos(void* t, uint32_t ser, const net::Vec3& pos)
+{
+    if (!t)
+        return;
+    if (!g_tool_last_pos.count({t, ser}) && g_tool_last_pos.size() >= kMaxToolLastPos)
+        g_tool_last_pos.erase(g_tool_last_pos.begin());
+    g_tool_last_pos[{t, ser}] = pos;
+}
 static bool g_tool_base_done;
 static bool g_tool_prev_swapped; // BUG-1684 (#3): reset g_tool_base on Tribe Rivals perspective swap
 static void tool_collect(Items& out)
@@ -643,7 +652,7 @@ static void tool_collect(Items& out)
             [](void* t, int, int, bool, const net::Vec3& pos, void*) {
                 uint32_t ser = game::object_serial(t);
                 g_tool_base.insert({t, ser});
-                g_tool_last_pos[{t, ser}] = pos;
+                record_tool_last_pos(t, ser, pos);
             },
             nullptr);
     }
@@ -662,6 +671,16 @@ static void tool_collect(Items& out)
             c->out->push_back(Item{t, game::object_serial(t), pos, tool_state(type, ix, own_player, t, &pos)});
         },
         &ctx);
+    // BUG-1699: prune stale entries from g_tool_last_pos and g_tool_base that are no longer live tools.
+    if (g_tool_last_pos.size() > out.size() + 32 || g_tool_last_pos.size() > kMaxToolLastPos) {
+        std::set<std::pair<void*, uint32_t>> live;
+        for (const auto& it : out)
+            live.insert({it.p, it.id});
+        for (auto it = g_tool_last_pos.begin(); it != g_tool_last_pos.end();)
+            it = live.count(it->first) ? std::next(it) : g_tool_last_pos.erase(it);
+        for (auto it = g_tool_base.begin(); it != g_tool_base.end();)
+            it = live.count(*it) ? std::next(it) : g_tool_base.erase(it);
+    }
 }
 static uint32_t g_tools_removed, g_tool_buys_tx, g_tool_buys_rx, g_tool_buys_done;
 static bool tool_behind(uint32_t local, uint32_t host)
@@ -688,7 +707,7 @@ static bool tool_place(const Item& l, const net::Vec3& hp, uint32_t host_st)
         return false;
     if (!game::set_object_position(l.p, hp))
         return false;
-    g_tool_last_pos[{l.p, l.id}] = hp;
+    record_tool_last_pos(l.p, l.id, hp);
     tool_apply_yaw(l.p, hp, host_st);
     return true;
 }
@@ -718,7 +737,7 @@ static int tool_make(const net::Vec3& pos, uint32_t host)
     if (t) {
         uint32_t ser = game::object_serial(t);
         g_tool_base.insert({t, ser});
-        g_tool_last_pos[{t, ser}] = pos;
+        record_tool_last_pos(t, ser, pos);
         tool_apply_yaw(t, pos, host);
     }
     if (t)

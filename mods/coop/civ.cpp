@@ -225,7 +225,16 @@ static bool read_anthem_blob(net::Reader& r, AnthemBlob& a)
         a.extra[i] = r.u32();
     return r.ok();
 }
-static std::unordered_map<void*, std::pair<uint32_t, double>> g_name_anthem_sent;
+// BUG-1699: Key city metadata caches by stable uint32_t object serial (not raw void* city) with sane cap
+// so Space planet transitions / freed-address reuse never cause ABA collisions or unbounded growth.
+constexpr size_t kMaxCityMetaCache = 256;
+template <class Map>
+static void cap_city_meta_map(Map& m, uint32_t key)
+{
+    if (!m.count(key) && m.size() >= kMaxCityMetaCache)
+        m.clear();
+}
+static std::unordered_map<uint32_t, std::pair<uint32_t, double>> g_name_anthem_sent;
 struct HeldSpaceRename {
     uint32_t world = 0;
     uint32_t place = 0;
@@ -1160,8 +1169,8 @@ struct PlannerSnap {
     uint32_t start_anthem_hash = 0;
 };
 static PlannerSnap g_planner_snap;
-static std::unordered_map<void*, uint32_t> g_wall_style_by_city; // BUG-1664: city -> last chosen wall style
-static std::unordered_map<void*, std::pair<uint32_t, double>> g_orn_sent;
+static std::unordered_map<uint32_t, uint32_t> g_wall_style_by_city; // BUG-1664 / BUG-1699: city serial -> last chosen wall style
+static std::unordered_map<uint32_t, std::pair<uint32_t, double>> g_orn_sent;
 static bool g_in_planner_vehicle_drop = false;
 CALL_GUARD("civ.planner_veh_drop", g_in_planner_vehicle_drop);
 
@@ -1172,10 +1181,14 @@ void note_planner_wall_style(uint32_t style_id)
     void* city = planner_city();
     if (!city)
         return;
-    g_wall_style_by_city[city] = style_id;
+    uint32_t cid = game::object_serial(city);
+    if (cid) {
+        cap_city_meta_map(g_wall_style_by_city, cid);
+        g_wall_style_by_city[cid] = style_id;
+        g_orn_sent.erase(cid);
+    }
     if (g_planner_snap.city == city)
         g_planner_snap.wall_style = style_id;
-    g_orn_sent.erase(city);
 }
 
 static bool ornament_pos(void* orn, net::Vec3& out)
@@ -1202,7 +1215,10 @@ static void apply_wall_style_on_city(void* city, uint32_t style_id)
     vcall<void>(walls, 0x60 / 4, style_id);
     if (a_CityRebuildWalls)
         thiscall<void>(a_CityRebuildWalls, city);
-    g_wall_style_by_city[city] = style_id;
+    if (uint32_t cid = game::object_serial(city)) {
+        cap_city_meta_map(g_wall_style_by_city, cid);
+        g_wall_style_by_city[cid] = style_id;
+    }
 }
 
 static void* add_ornament_in_city(void* city, uint32_t prop_id, const net::Vec3& pos)
@@ -1245,17 +1261,19 @@ static bool remove_ornament_near(void* city, const net::Vec3& want)
     if (best_i == (size_t)-1)
         return false;
     void* orn = b[best_i];
-    if (a_LayoutClearObject)
-        thiscall<void>(a_LayoutClearObject, (uint8_t*)city + 0x3EC, orn);
-    // Erase from city+0x308 vector and release/destroy cleanly
+    // BUG-1698: Pass city+0x450 (ornaments layout, NOT city+0x3EC buildings layout!) to Layout_ClearObject,
+    // and release the vector's intrusive_ptr ref BEFORE DestroyInstance (never touch `orn` after DestroyInstance).
+    if (a_LayoutClearObject && skg::readable((uint8_t*)city + 0x450, 4))
+        thiscall<void>(a_LayoutClearObject, (uint8_t*)city + 0x450, orn);
     size_t count = (size_t)(e - b);
     for (size_t i = best_i + 1; i < count; i++)
         b[i - 1] = b[i];
     F<void**>(city, 0x30C) = e - 1;
-    if (a_DestroyInstance)
-        thiscall<void>(a_DestroyInstance, nm(), orn);
+    bool in_nm = game::listed(orn);
     if (skg::readable(orn, 4))
-        vcall<void>(orn, 4 / 4); // Release vector ref
+        vcall<void>(orn, 4 / 4); // Release vector ref while mNouns still holds its ref (if listed)
+    if (in_nm && a_DestroyInstance)
+        thiscall<void>(a_DestroyInstance, nm(), orn);
     return true;
 }
 static std::vector<PlannerOut> g_planner_out;
@@ -3263,9 +3281,10 @@ void host_send_turrets(size_t ci, void* city, double now)
             C.sess->send_unreliable_to(pl.id, net::MSG_CIV_STATE, w);
     g_n.turret_tx++;
 
-    // BUG-1664: also periodically sync city ornaments + wall style for this city when changed
+    // BUG-1664 / BUG-1699: periodically sync city ornaments + wall style for this city when changed
+    uint32_t cid = game::object_serial(city);
     auto orns = vec_of((uint8_t*)city + 0x308);
-    uint32_t ws = g_wall_style_by_city.count(city) ? g_wall_style_by_city[city] : 0u;
+    uint32_t ws = (cid && g_wall_style_by_city.count(cid)) ? g_wall_style_by_city[cid] : 0u;
     uint32_t oh = 2166136261u ^ ws ^ (uint32_t)orns.size();
     struct OEntry { uint32_t prop; net::Vec3 pos; };
     std::vector<OEntry> olist;
@@ -3280,25 +3299,28 @@ void host_send_turrets(size_t ci, void* city, double now)
             }
         }
     }
-    auto& olast = g_orn_sent[city];
-    if (olast.first != oh || now - olast.second >= 6.0) {
-        olast = {oh, now};
-        net::Writer ow;
-        ow.u16(0); ow.u8(kOrnamentChunk); ow.u8(0);
-        ow.u8((uint8_t)ci);
-        ow.u32(ws);
-        ow.u8((uint8_t)olist.size());
-        for (const auto& oe : olist) {
-            ow.u32(oe.prop);
-            ow.f32(oe.pos.x); ow.f32(oe.pos.y); ow.f32(oe.pos.z);
+    if (cid) {
+        cap_city_meta_map(g_orn_sent, cid);
+        auto& olast = g_orn_sent[cid];
+        if (olast.first != oh || now - olast.second >= 6.0) {
+            olast = {oh, now};
+            net::Writer ow;
+            ow.u16(0); ow.u8(kOrnamentChunk); ow.u8(0);
+            ow.u8((uint8_t)ci);
+            ow.u32(ws);
+            ow.u8((uint8_t)olist.size());
+            for (const auto& oe : olist) {
+                ow.u32(oe.prop);
+                ow.f32(oe.pos.x); ow.f32(oe.pos.y); ow.f32(oe.pos.z);
+            }
+            for (auto& pl : C.sess->players())
+                if (pl.id != 0)
+                    C.sess->send_unreliable_to(pl.id, net::MSG_CIV_STATE, ow);
         }
-        for (auto& pl : C.sess->players())
-            if (pl.id != 0)
-                C.sess->send_unreliable_to(pl.id, net::MSG_CIV_STATE, ow);
     }
 
     // BUG-1672 (#1, #2): sync live City name, Civ name, and Anthem on change (or every 8 s)
-    if (g_fix_name_anthem_sync) {
+    if (g_fix_name_anthem_sync && cid) {
         std::string cname = read_entity_name(city);
         void* cciv = skg::readable(city, kCityCiv + 4) ? F<void*>(city, kCityCiv) : nullptr;
         uint32_t cpol = cciv ? pol_of(cciv) : 0u;
@@ -3309,7 +3331,8 @@ void host_send_turrets(size_t ci, void* city, double now)
         for (char c : cname) nh = (nh ^ (uint8_t)c) * 16777619u;
         for (char c : vname) nh = (nh ^ (uint8_t)c) * 16777619u;
         if (has_ant) nh = (nh ^ anthem_hash(ab)) * 16777619u;
-        auto& nlast = g_name_anthem_sent[city];
+        cap_city_meta_map(g_name_anthem_sent, cid);
+        auto& nlast = g_name_anthem_sent[cid];
         if ((!cname.empty() || !vname.empty() || has_ant) && (nlast.first != nh || now - nlast.second >= 8.0)) {
             nlast = {nh, now};
             net::Writer nw;
@@ -3371,6 +3394,9 @@ static void guest_ornaments(net::Reader& r)
     for (uint8_t i = 0; i < n; i++) {
         want[i].prop = r.u32();
         want[i].pos.x = r.f32(); want[i].pos.y = r.f32(); want[i].pos.z = r.f32();
+        // BUG-1702: reject non-finite wire coordinates before any native spatial setter.
+        if (!std::isfinite(want[i].pos.x) || !std::isfinite(want[i].pos.y) || !std::isfinite(want[i].pos.z))
+            return;
     }
     if (!r.ok())
         return;
@@ -3378,34 +3404,53 @@ static void guest_ornaments(net::Reader& r)
     if (!city || !city_listed(city) || local_play() || planner_holds(city) || planner_send_holds(city) ||
         game::mode_id() != modes::kCiv)
         return;
-    callguard::Hold applying(g_applying);
-    if (ws && (!g_wall_style_by_city.count(city) || g_wall_style_by_city[city] != ws))
-        apply_wall_style_on_city(city, ws);
-    auto local = vec_of((uint8_t*)city + 0x308);
-    std::vector<bool> used(local.size(), false);
-    std::vector<OEntry> missing;
-    for (const auto& w : want) {
-        bool found = false;
-        for (size_t k = 0; k < local.size() && !found; k++) {
-            net::Vec3 lp{};
-            if (!used[k] && local[k] && ornament_pos(local[k], lp) && F<uint32_t>(local[k], 0x22C) == w.prop &&
-                net::dist(lp, w.pos) < 5.0f) {
-                used[k] = found = true;
+    // BUG-1700: defer wall rebuilds and ornament creation/removal out of Present via run_outside_frame.
+    game::LiveRef city_ref = game::live_ref(city, 0x018C43E8u);
+    if (!city_ref)
+        return;
+    uint32_t epoch = game::stage_epoch(modes::kCiv);
+    auto do_apply = [city_ref, epoch, ws, want = std::move(want)]() {
+        if (!is_guest() || local_play() || game::mode_id() != modes::kCiv ||
+            game::stage_epoch(modes::kCiv) != epoch)
+            return;
+        void* live_city = game::live(city_ref);
+        if (!live_city || !city_listed(live_city) || planner_holds(live_city) || planner_send_holds(live_city))
+            return;
+        callguard::Hold applying(g_applying);
+        uint32_t cid = game::object_serial(live_city);
+        if (ws && (!cid || !g_wall_style_by_city.count(cid) || g_wall_style_by_city[cid] != ws))
+            apply_wall_style_on_city(live_city, ws);
+        auto local = vec_of((uint8_t*)live_city + 0x308);
+        std::vector<bool> used(local.size(), false);
+        std::vector<OEntry> missing;
+        for (const auto& w : want) {
+            bool found = false;
+            for (size_t k = 0; k < local.size() && !found; k++) {
+                net::Vec3 lp{};
+                if (!used[k] && local[k] && ornament_pos(local[k], lp) && F<uint32_t>(local[k], 0x22C) == w.prop &&
+                    net::dist(lp, w.pos) < 5.0f) {
+                    used[k] = found = true;
+                }
             }
+            if (!found)
+                missing.push_back(w);
         }
-        if (!found)
-            missing.push_back(w);
-    }
-    std::vector<net::Vec3> extra_pos;
-    for (size_t k = 0; k < local.size(); k++) {
-        net::Vec3 lp{};
-        if (!used[k] && local[k] && ornament_pos(local[k], lp))
-            extra_pos.push_back(lp);
-    }
-    for (const auto& ep : extra_pos)
-        remove_ornament_near(city, ep);
-    for (const auto& m : missing)
-        add_ornament_in_city(city, m.prop, m.pos);
+        std::vector<net::Vec3> extra_pos;
+        for (size_t k = 0; k < local.size(); k++) {
+            net::Vec3 lp{};
+            if (!used[k] && local[k] && ornament_pos(local[k], lp))
+                extra_pos.push_back(lp);
+        }
+        for (const auto& ep : extra_pos)
+            remove_ornament_near(live_city, ep);
+        for (const auto& m : missing)
+            add_ornament_in_city(live_city, m.prop, m.pos);
+    };
+    if (H && H->run_outside_frame)
+        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
+                             new std::function<void()>(std::move(do_apply)));
+    else
+        do_apply();
 }
 static int find_free_turret_slot_near(void* city, const net::Vec3& p)
 {
@@ -4691,16 +4736,38 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
         }
     }
 
-    // 5. Apply cosmetic city ornaments & wall style (BUG-1664; free cosmetic edits)
+    // 5. Apply cosmetic city ornaments & wall style (BUG-1664 / BUG-1700; deferred outside Present)
     if (!msg.removed_ornaments.empty() || !msg.added_ornaments.empty() || msg.wall_style != 0) {
-        callguard::Hold applying(g_applying);
-        for (const auto& ro : msg.removed_ornaments)
-            remove_ornament_near(city, {ro.x, ro.y, ro.z});
-        for (const auto& ao : msg.added_ornaments)
-            add_ornament_in_city(city, ao.prop_id, {ao.pos.x, ao.pos.y, ao.pos.z});
-        if (msg.wall_style != 0)
-            apply_wall_style_on_city(city, msg.wall_style);
-        g_orn_sent.erase(city);
+        game::LiveRef city_ref = game::live_ref(city, 0x018C43E8u);
+        uint32_t epoch = game::stage_epoch(modes::kCiv);
+        auto rem_orns = msg.removed_ornaments;
+        auto add_orns = msg.added_ornaments;
+        uint32_t ws = msg.wall_style;
+        auto do_cosmetics = [city_ref, epoch, rem_orns = std::move(rem_orns), add_orns = std::move(add_orns), ws]() {
+            if (!is_host() || game::mode_id() != modes::kCiv || game::stage_epoch(modes::kCiv) != epoch)
+                return;
+            void* live_city = game::live(city_ref);
+            if (!live_city || !city_listed(live_city))
+                return;
+            callguard::Hold applying(g_applying);
+            for (const auto& ro : rem_orns) {
+                if (std::isfinite(ro.x) && std::isfinite(ro.y) && std::isfinite(ro.z))
+                    remove_ornament_near(live_city, {ro.x, ro.y, ro.z});
+            }
+            for (const auto& ao : add_orns) {
+                if (std::isfinite(ao.pos.x) && std::isfinite(ao.pos.y) && std::isfinite(ao.pos.z))
+                    add_ornament_in_city(live_city, ao.prop_id, {ao.pos.x, ao.pos.y, ao.pos.z});
+            }
+            if (ws != 0)
+                apply_wall_style_on_city(live_city, ws);
+            if (uint32_t cid = game::object_serial(live_city))
+                g_orn_sent.erase(cid);
+        };
+        if (city_ref && H && H->run_outside_frame)
+            H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
+                                 new std::function<void()>(std::move(do_cosmetics)));
+        else if (city_ref)
+            do_cosmetics();
     }
 
     if (turrets_added_ok || turrets_removed_ok) {
@@ -4784,7 +4851,8 @@ static bool host_handle_extra_cmd(uint8_t from, net::Reader& r)
             if (mask & 4u)
                 apply_civ_anthem(cciv, ab);
         }
-        g_name_anthem_sent.erase(city); // push immediately to all guests
+        if (uint32_t cid = game::object_serial(city))
+            g_name_anthem_sent.erase(cid); // push immediately to all guests
         g_n.cmds_done++;
         return true;
     }
@@ -5028,7 +5096,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 uint32_t place = r.u32();
                 net::Vec3 cp{r.f32(), r.f32(), r.f32()};
                 std::string nm_s = r.str8();
-                if (!r.ok() || nm_s.empty())
+                // BUG-1702: validate wire coordinates are finite before caching/relaying.
+                if (!r.ok() || nm_s.empty() || !std::isfinite(cp.x) || !std::isfinite(cp.y) || !std::isfinite(cp.z))
                     return;
                 if (is_host() && from != 0) {
                     net::Writer rw;
@@ -5277,6 +5346,8 @@ void on_world_change()
     g_veh_claim.clear();
     g_cities_matched = g_vehs_matched = false;
     g_kept_key.clear();
+    g_wall_style_by_city.clear();
+    g_orn_sent.clear();
     g_name_anthem_sent.clear();
     g_space_rename_held.clear();
     g_empire_name_sent.clear();
@@ -5295,6 +5366,15 @@ void on_world_change()
 // C2 (BUG-1141): the Civ world that was open changed or closed (world_id.h fires it; an editor
 // visit keeps it, decision 2)
 LIFECYCLE_HOOK("civ.world", lifecycle::kWorldChange, -44, [](const lifecycle::Ctx& c) {
+    // BUG-1699: clear city metadata caches on Space planet/world transitions as well as Civ world changes.
+    if (c.from_stage == stage_epoch::index_of(modes::kSpace)) {
+        g_wall_style_by_city.clear();
+        g_orn_sent.clear();
+        g_name_anthem_sent.clear();
+        g_space_rename_held.clear();
+        g_empire_name_sent.clear();
+        return;
+    }
     if (c.from_stage != stage_epoch::index_of(modes::kCiv))
         return;
     g_n.world_checks_fired++;
