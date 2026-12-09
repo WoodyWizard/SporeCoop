@@ -1,0 +1,42 @@
+---
+id: BUG-1646
+title: "Space: native comm-screen actions on partner mirror empires burn money, steal stars, diverge relations, and leak mirror pol IDs"
+status: open
+kind: bug
+stage: Space
+reported: 2026-12-09
+source: Pass 2 forensic audit of mods/coop/space_diplomacy.cpp, space_allies.cpp, spacecoop.cpp, space_rivals.cpp
+role: both
+versions: 0.8.6
+fixed_in:
+branch:
+commits:
+tests:
+switch:
+signature:
+docs:
+related: BUG-0071, BUG-1635
+---
+
+## Report
+Partner colonies are represented locally by synthetic mirror `cEmpire` objects (`space_allies.cpp`). Because native Space comm-screen actions and planetary superweapons are not intercepted on partner mirrors, interacting with a partner's mirror empire through Spore's native UI causes severe desyncs and resource loss in all directions (Host <-> Guest and Guest 1 <-> Guest 2):
+1. **Give Gift (25k / 100k Sporebucks):** Burns Sporebucks into the void (draining shared treasury in Space Together, or burning own budget in Space Rivals without crediting the partner).
+2. **Trade / Repair / Recharge (`cNPCStore`):** Selling spice creates money out of thin air without giving spice to the partner; buying tools, repairs, or energy pays into the void.
+3. **Trade Route & Buy Star System:** Completely unblocked on all mirror stars in Together and all non-homeworld mirror stars in Rivals; buyer loses Sporebucks and steals the star locally while the real partner keeps it untouched, breaking mirroring permanently.
+4. **Declare War / Form Alliance / Make Peace / Break Alliance:** In Space Rivals, mutates local `cRelationshipManager` and enemy/ally vectors without notifying the partner or updating F9 Rivals relations, and `space_allies::apply()` (`space_allies.cpp:1166`) never reverts it because `m.rel == m.rel_on`.
+5. **Ask for Mission & Hire to Attack (BUG-0071-class leak):** Asking a partner's mirror empire for a mission is unblocked (`spacecoop.cpp:1746`, `space_allies.h:90-102`). Accepting/completing it broadcasts the sender's local synthetic `owner_pol = m.pol` over `K_MISSION_CLAIM` / `K_MISSION` / `K_ADV_MISSION` (`spacecoop.cpp:1925-1991`), which can collide with an unrelated real NPC empire on partners' machines and corrupt its missions!
+6. **Planetary superweapons & conquest (Planet Buster, Fanatical Frenzy, Monolith, Staff of Life, city capture):** Only protected homeworlds in Space Rivals are blocked (`space_rivals.cpp:627-749`); non-homeworld partner colonies and NPC planets are destroyed/uplifted/conquered locally only.
+
+## Root cause
+- `mods/coop/space_diplomacy.cpp:538-590` lets native comm actions execute locally on `local_mirror(npc)` and skips syncing.
+- `mods/coop/spacecoop.cpp:1746-1771, 1925-1991` has no `allies_mirror_pol(owner_pol)` guard on mission availability or mission sync messages.
+- `mods/coop/space_rivals.cpp:679-713` only blocks `CaptureSystem` / `TransferStarOwnership` for protected homeworlds in Space Rivals.
+
+## Fix
+Pending.
+
+## Verification
+Pending.
+
+## History
+- 2026-12-09: opened from Pass 2 forensic Space audit.

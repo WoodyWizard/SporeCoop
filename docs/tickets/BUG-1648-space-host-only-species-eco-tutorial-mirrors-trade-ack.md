@@ -1,0 +1,40 @@
+---
+id: BUG-1648
+title: "Space: Host-only star species, initial eco, tutorial sync, offline mirrors, Rivals live terraforming, and trade hop-1 ACK"
+status: open
+kind: desync
+stage: Space
+reported: 2026-12-09
+source: Pass 1 & Pass 2 forensic audit of spacecoop.cpp, space_planets.cpp, space_eco.cpp, space_allies.cpp, space_trade.cpp, space_diplomacy.cpp
+role: guest
+versions: 0.8.6
+fixed_in:
+branch:
+commits:
+tests:
+switch:
+signature:
+docs:
+related: BUG-1559, BUG-1570, BUG-1626, BUG-1638
+---
+
+## Report
+Several Space Stage synchronization paths work Host -> Guest only or rely on Host-only connections, causing Guest 1 <-> Guest 2 desyncs or edge-case loss:
+1. **Unvisited star alien species (`K_STAR_SPECIES`) & initial planet ecosystem (`entry_sync_tick`):** When Guest 1 and Guest 2 visit a tech 2..5 star or planet that Host has not visited, neither syncs species or initial flora/fauna, so Guest 1 and Guest 2 see different NPC species and ecosystems from their local Sporepedias.
+2. **Space tutorial / Interstellar Drive / starter tools sync (`tut_sync_tick`):** Syncs only Host -> Guests; if a Guest completes Flight School / unlocks Interstellar Drive first, Host and Guest 2 do not receive it.
+3. **Offline/restoring kept colony mirroring (`g_keep_mirror_fix`):** Runs only on Host (`space_allies.cpp:1723`), so Guest 2 does not see offline/restoring Guest 1 colonies across a reload until Guest 1 finishes restoring.
+4. **`space_trade.cpp` hop-1 delivery ACK:** `conn_for(to)` (`space_trade.cpp:627-632`) returns Host's connection for Guest 1 -> Guest 2 gifts/sales (`K_TOOL` / `K_SELL`), marking `o.delivered = true` on Host's ACK before Host forwards hop 2 to Guest 2. A disconnect in that window withholds Guest 1's refund or credits an undelivered sale.
+5. **Space Rivals live terraforming (`K_TERRA`):** `partners_here(true)` (`spacecoop.cpp:247, 2394`) excludes Neutral/War rivals on the same planet, suppressing live terraforming animations.
+6. **Hardcoded tribute return address (`space_diplomacy.cpp:87, 487-495`):** `kTributePayRet = 0x0102EFCDu` is hardcoded for GOG 2024 instead of symbolized per build.
+
+## Root cause
+- `mods/coop/net/space_kinds.def:87` (`KIND(83, planets, STAR_SPECIES, Host)`), `spacecoop.cpp:1058, 1169, 2238, 3045`, `space_planets.cpp:592`, `space_eco.cpp:931`, `space_allies.cpp:1723`, `space_trade.cpp:631, 1843, 1908`, `spacecoop.cpp:247`, `space_diplomacy.cpp:87`.
+
+## Fix
+Pending.
+
+## Verification
+Pending.
+
+## History
+- 2026-12-09: opened from Pass 1 and Pass 2 forensic Space audits.

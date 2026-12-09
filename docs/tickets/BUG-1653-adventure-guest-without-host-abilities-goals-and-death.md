@@ -1,0 +1,41 @@
+---
+id: BUG-1653
+title: "Galactic Adventures: Guest-to-Guest runs and Adventure Editor fail without Host, plus guest captain abilities, concurrent goals, objects, and death"
+status: open
+kind: bug
+stage: Adventure
+reported: 2026-12-09
+source: Pass 1 & Pass 2 forensic audit of mods/coop/adventure.cpp, adventure_logic.h, adv_editor.cpp, player_rules.cpp
+role: guest
+versions: 0.8.6
+fixed_in:
+branch:
+commits:
+tests:
+switch:
+signature:
+docs:
+related: BUG-1474
+---
+
+## Report
+1. **Guest 1 <-> Guest 2 adventure runs fail completely when Host is outside the adventure:** Even though Space Stage shares adventure missions (`K_ADV_MISSION`), if Guest 1 and Guest 2 beam down into the same adventure (or Quick Play) without Host, they get no Quick Play invite (`K_HOST_ADV`), no shared goals, no act transitions, no shared outcome, no building deaths, and no synchronized NPC/enemy actors or animations.
+2. **Shared Adventure Editor fails for Guest 1 <-> Guest 2 when Host is not in Edit mode:** `adv_editor.cpp` drops all messages when Host is outside edit mode.
+3. **Guest limitations even when Host IS in the adventure:**
+   - **Non-damage captain abilities (Stun, Knockback, Charm, Fear, Ally Heal)** work on Host but are dead for Guests (`damage_filter` only forwards `damage > 0.f`, and `player_rules.cpp` hooks require `kCreature`).
+   - **Concurrent multi-count goals and same-`obj_id` building deaths** drop the second player's progress because Guests send absolute `cur_count + 1` instead of deltas (`commit_goal`: `g.count <= prev`, `commit_death`: `deaths <= prev`).
+   - **Partial building/crate/turret damage** is unsynced (only `hp <= 0` deaths sync via `K_DEATH`).
+   - **Captain held items, Guest -> Host NPC item transfers, gates, and vehicles** are unsynced.
+   - **Guest out-of-lives death (`SetState(6)`):** Held silently so the run continues, but with no respawn/revive path in `kScenario`, leaving the Guest stranded dead until Host wins or fails.
+
+## Root cause
+- `mods/coop/adventure.cpp:848-866, 951-989, 1032-1111, 1427, 1548-1558, 1634-1939, 1994-2040`, `adventure_logic.h:259-282, 323-338`, `adv_editor.cpp:1427-1641`, `player_rules.cpp:109, 282, 423, 677, 797`, `revive.cpp:83`.
+
+## Fix
+Pending.
+
+## Verification
+Pending.
+
+## History
+- 2026-12-09: opened from Pass 1 and Pass 2 forensic Galactic Adventures audits.
