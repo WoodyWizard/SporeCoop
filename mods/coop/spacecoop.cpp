@@ -2285,9 +2285,15 @@ static void tut_sync_tick(double now)
         should_send = spacelogic::tutorial_sync_should_send(g_tut_drive_sync_fix, true, in_space(), connected(),
                                                             cur_mask, g_tut_last_mask, cur_epoch, g_tut_last_epoch,
                                                             peers, g_tut_last_peers);
-    } else if (!space_rivals_active() && cur_mask != 0 && cur_epoch != 0) {
-        uint8_t known = (cur_epoch == g_tut_last_epoch) ? (uint8_t)(g_tut_last_mask | (g_tut_host_valid ? g_tut_host_mask : 0)) : 0;
-        should_send = (cur_mask & ~known) != 0;
+    } else if (!space_rivals_active() && cur_epoch != 0) {
+        if (cur_epoch != g_tut_last_epoch) {
+            // Baseline guest tutorial mask on new epoch without echoing a stale pre-join save upward to Host.
+            g_tut_last_epoch = cur_epoch;
+            g_tut_last_mask = cur_mask;
+        } else if (cur_mask != 0) {
+            uint8_t known = (uint8_t)(g_tut_last_mask | (g_tut_host_valid ? g_tut_host_mask : 0));
+            should_send = (cur_mask & ~known) != 0;
+        }
     }
     if (should_send) {
         wire::space_core::Mission msg;
@@ -5319,6 +5325,11 @@ std::string debug(const std::vector<std::string>& a)
                 thiscall<void>(a_SetMission201, mm, m2);
             else
                 mm[0x18] = (uint8_t)m2;
+            if (!mm[0x16] && !fs && !m2) {
+                g_tut_host_valid = false;
+                g_tut_host_mask = 0;
+                g_tut_last_mask = 0;
+            }
         }
         snprintf(b, sizeof b, "tutorial first_comm=%d flight_school=%d m201=%d mission201=%p state=%d", mm[0x16], mm[0x17],
                  mm[0x18], m201, m201 && skg::readable((uint8_t*)m201 + 0x84, 4) ? *(int*)((uint8_t*)m201 + 0x84) : -1);

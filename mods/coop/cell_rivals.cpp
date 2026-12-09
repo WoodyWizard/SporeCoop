@@ -408,8 +408,8 @@ static void on_rival_killed_host(uint8_t killer, uint8_t victim, const net::Vec3
         g_host_prog_dirty[killer] = true;
         push_player_progress_host(killer);
     }
-    bool host_in_scale = in_cell() && (!relay_km || !cell_rivals_logic::scale_diverged(relay_km->scale, world_scale()));
-    int chunks = host_in_scale ? drop_rival_meat(drop_pos, victim_level) : 0;
+    // Always drop physical meat chunks on Host when in Cell (drop_pos is already converted to Host's world_scale).
+    int chunks = in_cell() ? drop_rival_meat(drop_pos, victim_level) : 0;
     // BUG-1649: relay meat drop to guests playing in g_solo (e.g. Host in Cell Editor or 2+ tiers behind)
     bool relayed_solo = false;
     if (C.sess) {

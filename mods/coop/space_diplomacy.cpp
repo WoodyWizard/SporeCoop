@@ -1740,7 +1740,7 @@ bool star_transfer_pre(void* star, uint32_t new_pol)
     if (!diplo::g_mirror_comm_guard_fix || !connected() || !in_space() || !star || !skg::readable(star, 0x74))
         return true;
     uint32_t cur_owner = diplo::F<uint32_t>(star, 0x54);
-    if (diplo::local_mirror(cur_owner) || diplo::local_mirror(new_pol)) {
+    if (!spacerivals::active() && (diplo::local_mirror(cur_owner) || diplo::local_mirror(new_pol))) {
         diplo::g_mirror_comm_blocked++;
         return false;
     }

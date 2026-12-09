@@ -186,13 +186,11 @@ def main():
         ck(bool(lbl_out), 'rival cell name tag visible on screen')
 
         guest.call('coop.pool tp 90 0')
-        time.sleep(1.0)
-        arr_out = wait_for(
-            lambda: host.call('coop.find').get('out')
-            if re.search(r'arrows=[1-9]\d*\s+on=1', host.call('coop.find').get('out') or '') else None,
-            6.0,
-        )
-        ck(bool(arr_out), 'off-screen edge arrow visible for distant rival cell')
+        time.sleep(1.5)
+        # BUG-1692: non-allied rivals must NOT leak off-screen edge arrows (fog-of-war privacy).
+        find_out = host.call('coop.find').get('out') or ''
+        ck(re.search(r'arrows=0\b', find_out) is not None,
+           f'BUG-1692: off-screen edge arrow hidden for non-allied rival cell ({find_out.strip()})')
 
         # 4. War-gated PvP: Neutral blocked vs War deals real damage + kill meat drop + NO KO/revive
         guest.call('coop.pool swimto partner tp')

@@ -72,18 +72,29 @@ def main():
         if not g0:
             return ck.result()
 
-        # Verify guest F9 Rivals/Race UI page shows the synced stage modes (read-only, no toggle buttons)
+        # Verify guest F9 Rivals/Race UI page shows the synced stage modes (read-only, no toggle buttons).
+        # BUG-1694: active-stage Race/Diplomacy rows appear on page 1 and static stage-mode config on later pages,
+        # so scan all pages of the Rivals tab.
         guest.call('coop.uistate 1')
         gui = coop_ui.Ui(guest, 'guest')
         clicked = wait_for(lambda: gui.click('rivals'), 8.0, 0.4)
         ui_r = wait_for(lambda: guest.call('coop.uistate').get('out')
                         if 'page=rivals' in (guest.call('coop.uistate').get('out') or '') else None, 8.0)
+        ui_all = ui_r or ''
+        if ui_r:
+            for _ in range(4):
+                if 'Cell: Rivals' in ui_all:
+                    break
+                if not gui.click('rnext'):
+                    break
+                time.sleep(0.3)
+                ui_all += '\n' + (guest.call('coop.uistate').get('out') or '')
         guest.call('coop.uistate 0')
         ck(bool(clicked) and bool(ui_r), 'guest opened F9 Rivals/Race page')
-        if ui_r:
-            ck('Cell: Rivals' in ui_r and 'Tribe: Rivals' in ui_r and 'Creature: Together' in ui_r,
+        if ui_all:
+            ck('Cell: Rivals' in ui_all and 'Tribe: Rivals' in ui_all and 'Creature: Together' in ui_all,
                'guest F9 Rivals page displays synced stage modes')
-            ck("rrow 1 '  Cell: Rivals' ''" in ui_r,
+            ck(bool(re.search(r"rrow \d+ '  Cell: Rivals' ''", ui_all)),
                'guest stage mode row is read-only (no toggle button)')
 
         # 2. Rejoin persistence: guest leaves and rejoins; still gets host's stage modes on join

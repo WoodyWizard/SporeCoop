@@ -991,6 +991,9 @@ const char* puppet_why(const Remote& r, double now)
         return "hidden: partner in another mode";
     if (s.world != g_world || !g_world)
         return "hidden: partner in another world";
+    if (!r.echo && (g_mode == modes::kCiv || g_mode == modes::kTribe) && rivals::active_in_mode(g_mode) &&
+        !rivals::allied(g_sess.my_id(), r.id))
+        return "hidden: rivals fog-of-war";
     return r.puppet ? "shown" : "hidden: not spawned (yet)";
 }
 

@@ -744,11 +744,11 @@ static void* find_recent_tribe_event(std::vector<RecentTribeEvent>& list, const 
     return best;
 }
 
-using TribeTrapCreate_t = void*(SK_CDECL*)();
+using TribeTrapCreate_t = void*(SK_THISCALL*)(void*);
 static TribeTrapCreate_t o_TribeTrapCreate = nullptr;
-static void* SK_CDECL h_TribeTrapCreate()
+static void* SK_THISCALL h_TribeTrapCreate(void* nm)
 {
-    void* trap = o_TribeTrapCreate();
+    void* trap = o_TribeTrapCreate(nm);
     if (is_host() && trap && g_bt_current_tribe && game::listed(g_bt_current_tribe, kTribeNoun)) {
         g_trap_owners[trap] = {g_bt_current_tribe, game::object_serial(g_bt_current_tribe), game::object_serial(trap),
                                H ? H->time_seconds() : 0.0};
@@ -7035,13 +7035,15 @@ static void flush_guest_traps_task(void*)
         }
         if (found || g_guest_trap_proxies.size() >= 24)
             continue;
-        if (void* trap = o_TribeTrapCreate()) {
-            if (void* sp = game::cast(trap, 0x1186577u); sp && vtable_ok(sp, 0x40)) {
-                float p[3] = {wp.x, wp.y, wp.z};
-                vcall<void>(sp, 0x38 / 4, (const float*)p);
+        void* nm = game::noun_manager();
+        if (nm)
+            if (void* trap = o_TribeTrapCreate(nm)) {
+                if (void* sp = game::cast(trap, 0x1186577u); sp && vtable_ok(sp, 0x40)) {
+                    float p[3] = {wp.x, wp.y, wp.z};
+                    vcall<void>(sp, 0x38 / 4, (const float*)p);
+                }
+                g_guest_trap_proxies.push_back(game::LiveRef{trap, game::object_serial(trap), 0x061494BEu});
             }
-            g_guest_trap_proxies.push_back(game::LiveRef{trap, game::object_serial(trap), 0x061494BEu});
-        }
     }
 }
 
