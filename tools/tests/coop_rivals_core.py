@@ -82,20 +82,21 @@ def main():
                         if 'page=rivals' in (guest.call('coop.uistate').get('out') or '') else None, 8.0)
         ui_all = ui_r or ''
         if ui_r:
-            for _ in range(4):
-                if 'Cell: Rivals' in ui_all:
+            for _ in range(6):
+                if 'Cell: Rivals' in ui_all and 'Tribe: Rivals' in ui_all and 'Creature: Together' in ui_all:
                     break
                 if not gui.click('rnext'):
                     break
-                time.sleep(0.3)
+                time.sleep(0.35)
                 ui_all += '\n' + (guest.call('coop.uistate').get('out') or '')
         guest.call('coop.uistate 0')
         ck(bool(clicked) and bool(ui_r), 'guest opened F9 Rivals/Race page')
         if ui_all:
+            rrows = [ln for ln in ui_all.splitlines() if ln.startswith(('rpage ', 'rrow ', 'rnext'))]
             ck('Cell: Rivals' in ui_all and 'Tribe: Rivals' in ui_all and 'Creature: Together' in ui_all,
-               'guest F9 Rivals page displays synced stage modes')
+               f'guest F9 Rivals page displays synced stage modes (rrows={rrows[:16]})')
             ck(bool(re.search(r"rrow \d+ '  Cell: Rivals' ''", ui_all)),
-               'guest stage mode row is read-only (no toggle button)')
+               f'guest stage mode row is read-only (no toggle button; rrows={rrows[:16]})')
 
         # 2. Rejoin persistence: guest leaves and rejoins; still gets host's stage modes on join
         guest.call('coop.leave')
