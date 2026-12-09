@@ -1,5 +1,6 @@
 #include "player_rules.h"
 #include "call_guard.h"
+#include "lifecycle.h"
 #include "savestrip.h"
 
 #include <windows.h>
@@ -12,14 +13,18 @@
 #include <string>
 #include <vector>
 
+#include "creature_rivals.h"
+#include "drama.h"
 #include "fixes.h"
 #include "game.h"
 #include "modes.h"
 #include "net/compat.h"
-#include "drama.h"
 #include "npc.h"
-#include "tribe_logic.h"
+#include "revive.h"
+#include "rivals.h"
+#include "settings.h"
 #include "sporekit_game.hpp"
+#include "tribe_logic.h"
 
 namespace coop_core {
 extern bool g_host_away;
@@ -44,12 +49,30 @@ enum Kind : uint8_t {
     K_STUN_PROXY = 9,  // host -> guests {u16 npc id, f32 seconds}: the host's game stunned its NPC (BUG-0700)
     K_FLOCK = 10,      // guest -> host {}: the guest's Summon Flock, made by the host's game for its puppet (BUG-0736)
     K_DRAMA = 11,      // host -> guests {u8 kind}: the host's game started a Drama Manager event of that kind (BUG-1282), reliable
+    K_PACK_STANCE = 12,// guest -> host {u8 sprint, u8 on}: guest Sneak/Sprint applied to guest's pack on Host (BUG-1657)
+    K_FRUIT_STIM = 13, // guest -> host {u16 npc_id}: thrown fruit impact stimulus 0x800 on Host NPC (BUG-1658)
+    K_PACK_CMD = 14,   // guest -> host {u32 lo, u32 hi, u16 target_npc, u8 target_player}: guest pack relay (BUG-1650/BUG-1659)
 };
 static unsigned g_flock_sent, g_flock_got;
 
 static bool is_host() { return C.sess && C.sess->role() == net::Role::Host && C.sess->connected(); }
 static bool is_guest() { return C.sess && C.sess->role() == net::Role::Client && C.sess->connected(); }
 static bool host_away() { return coop_core::g_host_away; }
+static uint8_t own_id_early() { return is_host() ? 0 : C.sess ? C.sess->my_id() : 0xFF; }
+// BUG-1685: stun relay runs in Creature, Galactic Adventures (kScenario), and Tribe (kTribe).
+static bool stun_stage_ok() { return game::in_creature_or_scenario() || game::mode_id() == modes::kTribe; }
+// BUG-1650 / BUG-1658: PvP stun/spit/throw gate matching combat rules (Rivals War/FF or Together FF).
+static bool pvp_allowed(uint8_t a, uint8_t b)
+{
+    if (a == b || a >= 8 || b >= 8)
+        return false;
+    if (creature_rivals::active())
+        return creature_rivals::allow_pvp_damage(a, b, false);
+    return settings::on(settings::kFriendlyFire);
+}
+static bool g_in_throw_contact = false; // BUG-1658: inside CreatureStage_CreatureObjContact for a locally thrown object
+CALL_GUARD("player_rules.throw_contact", g_in_throw_contact);
+bool in_throw_contact() { return g_in_throw_contact; }
 
 // ---------------------------------------------------------------- BUG-0554
 // The stun of a charge is not a hit: the ability hit 0xC20390 applies the damage through TakeDamage (which the
@@ -98,7 +121,8 @@ static uint8_t puppet_player(void* c)
 {
     if (!C.puppet_of || !c || !game::is_puppet(c))
         return 0xFF;
-    for (uint8_t id = 1; id < 8; id++)
+    // BUG-1650: include id 0 so guests recognize Host's puppet for PvP Charge Stun & Spit-interrupt.
+    for (uint8_t id = 0; id < 8; id++)
         if (C.puppet_of(id) == c)
             return id;
     return 0xFF;
@@ -106,12 +130,15 @@ static uint8_t puppet_player(void* c)
 
 static void SK_THISCALL h_Stun(void* c, float secs)
 {
-    if (game::in_creature_stage() && std::isfinite(secs) && secs > 0) {
+    if (stun_stage_ok() && std::isfinite(secs) && secs > 0) {
         if (is_host()) {
             uint8_t p = puppet_player(c);
             if (p != 0xFF && g_air_hit_fwd())
                 return; // BUG-0555: no stun from a hit the partner's creature in the air does not take
             if (p != 0xFF) { // the partner's creature: its own game stuns it (its puppet mirrors it, no AI here)
+                // BUG-1658 / BUG-1650: Host avatar charge/thrown-object stun on Guest puppet requires PvP permission.
+                if ((g_hit_attacker_fwd() == game::avatar() || g_in_throw_contact) && !pvp_allowed(0, p))
+                    return;
                 net::Writer w;
                 w.u8(K_STUN_PLAYER);
                 w.u8(p);
@@ -131,11 +158,24 @@ static void SK_THISCALL h_Stun(void* c, float secs)
                 g_stun_sent_proxy++;
             }
         } else if (is_guest()) {
+            const bool local_cause = (g_hit_attacker_fwd() == game::avatar() || g_in_throw_contact);
+            // BUG-1650 / BUG-1658: Guest Charge or thrown rock/stick stunning Host or another Guest puppet.
+            uint8_t tp = puppet_player(c);
+            if (tp != 0xFF) {
+                if (local_cause && pvp_allowed(own_id_early(), tp)) {
+                    net::Writer w;
+                    w.u8(K_STUN_PLAYER);
+                    w.u8(tp);
+                    w.f32(secs);
+                    C.sess->send_reliable_to(0, net::MSG_PLAYER_RULE, w);
+                    g_stun_sent_player++;
+                    g_stun_last = secs;
+                }
+                return;
+            }
             uint16_t id = npc::is_proxy(c) ? npc::id_of(c) : 0xFFFF;
-            // only the own creature's hit is the guest's to send: a partner's puppet plays its abilities in this game
-            // too (the animation relay), its stun of a proxy is the partner's game's (lab 20261104-212957: got_npc=1 on
-            // the host with no charge of the guest)
-            if (id != 0xFFFF && g_hit_attacker_fwd() != game::avatar())
+            // only the own creature's hit (or thrown rock/stick contact) is the guest's to send
+            if (id != 0xFFFF && !local_cause)
                 return; // a proxy has no AI: nothing here to stun
             if (id != 0xFFFF) { // a host NPC's mirror: the host's game stuns the NPC
                 net::Writer w;
@@ -300,17 +340,26 @@ static void spit_after_hit(void* attacker, void* victim, uint32_t idx)
         w.f32(secs);
         C.sess->send_reliable_to(p, net::MSG_PLAYER_RULE, w);
     } else if (is_guest()) {
-        if (attacker != game::avatar() || !npc::is_proxy(victim))
+        if (attacker != game::avatar())
             return;
-        w.u8(K_SPIT_NPC);
-        w.u16(npc::id_of(victim));
-        w.f32(secs);
-        C.sess->send_reliable_to(0, net::MSG_PLAYER_RULE, w);
+        if (npc::is_proxy(victim)) {
+            w.u8(K_SPIT_NPC);
+            w.u16(npc::id_of(victim));
+            w.f32(secs);
+            C.sess->send_reliable_to(0, net::MSG_PLAYER_RULE, w);
+        } else if (uint8_t tp = puppet_player(victim); tp != 0xFF && pvp_allowed(own_id_early(), tp)) {
+            // BUG-1650: Guest Spit interrupting a charging Host or Guest 2.
+            w.u8(K_SPIT_PLAYER);
+            w.u8(tp);
+            w.f32(secs);
+            C.sess->send_reliable_to(0, net::MSG_PLAYER_RULE, w);
+        } else
+            return;
     } else
         return;
     g_spit_sent++;
 }
-static void spit_rx(void* c, float secs)
+static void spit_rx(void* c, float secs, uint16_t broadcast_npc_id = 0xFFFF)
 {
     g_spit_got++;
     if (!o_Stun || !c || game::is_dead(c))
@@ -324,6 +373,15 @@ static void spit_rx(void* c, float secs)
     o_Stun(c, secs); // the game's own rule: the charge's creature is stunned
     g_spit_stopped++;
     g_spit_late += late;
+    // BUG-1650: broadcast K_STUN_PROXY when a guest's Spit stuns a charging Host NPC so guests see the stun visuals.
+    if (is_host() && g_stun_proxy_fix && broadcast_npc_id != 0xFFFF) {
+        net::Writer w;
+        w.u8(K_STUN_PROXY);
+        w.u16(broadcast_npc_id);
+        w.f32(secs);
+        C.sess->broadcast_reliable(net::MSG_PLAYER_RULE, w);
+        g_stun_sent_proxy++;
+    }
 }
 
 bool air_hit_now() { return g_air_hit; }
@@ -370,6 +428,13 @@ static bool SK_THISCALL h_Friendly(void* c)
 {
     bool r = o_Friendly(c);
     if (!r && c && is_guest() && npc::proxy_in_host_pack(c)) {
+        // BUG-1652: in Creature Rivals, only treat a pack proxy as friendly if it belongs to us or an allied rival.
+        if (creature_rivals::active()) {
+            uint8_t owner = npc::pack_owner_of_creature(c);
+            uint8_t my = own_id_early();
+            if (owner != my && !(owner < 8 && rivals::allied(my, owner)))
+                return false;
+        }
         g_allies_answers++;
         return true;
     }
@@ -390,9 +455,9 @@ static bool SK_THISCALL h_Friendly(void* c)
 // with the puppet as the roarer. Their flight reaches the guest as their states.
 typedef int(__cdecl* AbilityTick_t)(void*, int, int, int, int, uint32_t*);
 static AbilityTick_t o_AbilityTick;
-static uintptr_t a_PostStim, a_GoalStart, a_StimClear, a_GoalFind, a_GoalEnd, a_IsEpic;
+static uintptr_t a_PostStim, a_GoalStart, a_StimClear, a_GoalFind, a_GoalEnd, a_IsEpic, a_SirenClearAggro;
 static uint32_t g_roar_sent, g_roar_got, g_roar_played, g_roar_hit, g_roar_bad, g_roar_last_type;
-static constexpr uint32_t kRoar = 0x31;
+static constexpr uint32_t kRoar = 0x31, kSirenSong = 0x32;
 static constexpr uint32_t kCreatureNoun = 0x18EB45Eu;
 
 static uint8_t* ability_ptr(void* c, int idx)
@@ -420,24 +485,28 @@ static int ability_index(void* c, uint32_t type)
 
 static int __cdecl h_AbilityTick(void* c, int a2, int a3, int a4, int a5, uint32_t* st)
 {
+    if (c && c == game::avatar() && revive::down())
+        return 0; // BUG-1685: block special abilities while knocked out
     if (c && st && st[1] == 0 && is_guest() && !host_away() && c == game::avatar() && game::in_creature_stage()) {
         uint8_t* ab = ability_ptr(c, (int)st[0]);
-        if (ab && *(uint32_t*)(ab + 8) == 0x33 && drama::g_flock_relay) { // BUG-0736: the own Summon Flock
+        uint32_t abt = ab ? *(uint32_t*)(ab + 8) : 0;
+        if (abt == 0x33 && drama::g_flock_relay) { // BUG-0736: the own Summon Flock
             net::Writer w;
             w.u8(K_FLOCK);
             C.sess->send_reliable_to(0, net::MSG_PLAYER_RULE, w);
             g_flock_sent++;
         }
-        if (ab && *(uint32_t*)(ab + 8) == kRoar) { // the first tick of the own roar: the host's game plays it too
+        // BUG-0501 / BUG-1650: relay both Raging Roar (0x31) and Siren Song (0x32) to Host.
+        if (abt == kRoar || abt == kSirenSong) {
             float range = *(float*)(ab + 0xA8) + *(float*)(ab + 0xF4), secs = *(float*)(ab + 0xA0);
             net::Writer w;
             w.u8(K_ROAR);
-            w.u32(kRoar);
+            w.u32(abt);
             w.f32(range);
             w.f32(secs);
             C.sess->send_reliable_to(0, net::MSG_PLAYER_RULE, w);
             g_roar_sent++;
-            g_roar_last_type = kRoar;
+            g_roar_last_type = abt;
         }
     }
     return o_AbilityTick(c, a2, a3, a4, a5, st);
@@ -445,6 +514,8 @@ static int __cdecl h_AbilityTick(void* c, int a2, int a3, int a4, int a5, uint32
 
 struct RoarQ {
     void* roarer;
+    uint8_t from;
+    uint32_t type;
     net::Vec3 at;
     float range, secs;
     uint32_t hit;
@@ -457,8 +528,19 @@ static bool roar_one(void* o, uint32_t noun, void* u)
     if (noun != kCreatureNoun || o == q->roarer || !game::object_alive(o) || !skg::readable(t, 0xB60))
         return true;
     // the node's filter (0xD8EBCA..0xD8EC0A): not the avatar, alive, another species, not epic
-    if (skg::vcall<bool>(t + 0xC0, 0x58 / 4) || t[0xB5E] ||
-        *(uint32_t*)(t + 0xB20) == *(uint32_t*)((uint8_t*)q->roarer + 0xB20) || skg::thiscall<bool>(a_IsEpic, t))
+    if (skg::vcall<bool>(t + 0xC0, 0x58 / 4) || t[0xB5E] || skg::thiscall<bool>(a_IsEpic, t))
+        return true;
+    // BUG-1680: in Together mode (own species), skip Host's home nestmates and shared pack members.
+    if (!creature_rivals::active()) {
+        if ((game::avatar_herd() && game::herd_of(o) == game::avatar_herd()) || game::pack_member(o))
+            return true;
+    } else {
+        // In Creature Rivals, skip the caller's own home family herd and own recruited pack.
+        if (creature_rivals::creature_family_owner(o) == q->from || npc::pack_owner_of_creature(o) == q->from)
+            return true;
+    }
+    uint32_t roarer_sp = *(uint32_t*)((uint8_t*)q->roarer + 0xB20);
+    if (*(uint32_t*)(t + 0xB20) == roarer_sp)
         return true;
     if (net::dist(game::position(o), q->at) > q->range)
         return true;
@@ -466,18 +548,33 @@ static bool roar_one(void* o, uint32_t noun, void* u)
     void* goals = *(void**)(t + 0xB48);
     if (!ai || !goals)
         return true;
-    // the node's four calls, in its order (0xD8EC0C..0xD8EC7E)
-    skg::thiscall<void>(a_PostStim, ai + 8, 0u, 0x4000000u, 3.4028235e38f, q->roarer);
-    skg::thiscall<uint32_t>(a_GoalStart, goals, 1, 1, (void*)nullptr, q->secs, (void*)nullptr, (void*)t);
-    skg::thiscall<void>(a_StimClear, ai + 8, 0x400u, 0u);
-    uint32_t h = skg::thiscall<uint32_t>(a_GoalFind, goals, 2, 1, 0, 0);
-    if (h != 0xFFFFFFFFu)
-        skg::thiscall<void>(a_GoalEnd, goals, h);
+    if (q->type == kSirenSong) {
+        // BUG-1650: exact Siren Song sequence from BT_SpecialAbilityTick 0x00D8E840 (case 0x32).
+        skg::thiscall<void>(a_PostStim, ai + 8, 0u, 0x4000000u, 3.4028235e38f, q->roarer);
+        skg::thiscall<void>(a_PostStim, ai + 8, 0x400000u, 0u, 3.4028235e38f, q->roarer);
+        skg::thiscall<void>(a_PostStim, ai + 8, 0u, 0x10000u, 5.0f, q->roarer);
+        if (a_SirenClearAggro)
+            skg::cdecl_call<void>(a_SirenClearAggro, (void*)t, roarer_sp);
+        float dur = q->secs;
+        skg::thiscall<uint32_t>(a_GoalStart, goals, 2, 1, (void*)nullptr, 3.4028235e38f, (void*)&dur, (void*)t);
+        skg::thiscall<void>(a_StimClear, ai + 8, 0x400u, 0u);
+        uint32_t h = skg::thiscall<uint32_t>(a_GoalFind, goals, 1, 1, 0, 0);
+        if (h != 0xFFFFFFFFu)
+            skg::thiscall<void>(a_GoalEnd, goals, h);
+    } else {
+        // the node's four calls for Raging Roar, in its order (0xD8EC0C..0xD8EC7E)
+        skg::thiscall<void>(a_PostStim, ai + 8, 0u, 0x4000000u, 3.4028235e38f, q->roarer);
+        skg::thiscall<uint32_t>(a_GoalStart, goals, 1, 1, (void*)nullptr, q->secs, (void*)nullptr, (void*)t);
+        skg::thiscall<void>(a_StimClear, ai + 8, 0x400u, 0u);
+        uint32_t h = skg::thiscall<uint32_t>(a_GoalFind, goals, 2, 1, 0, 0);
+        if (h != 0xFFFFFFFFu)
+            skg::thiscall<void>(a_GoalEnd, goals, h);
+    }
     q->hit++;
     return true;
 }
 
-static void roar_on_host(uint8_t from, float range, float secs)
+static void roar_on_host(uint8_t from, uint32_t type, float range, float secs)
 {
     if (!game::in_creature_stage() || !game::avatar())
         return;
@@ -485,13 +582,13 @@ static void roar_on_host(uint8_t from, float range, float secs)
     if (!p || !a_PostStim || !a_GoalStart || !a_StimClear || !a_GoalFind || !a_GoalEnd || !a_IsEpic ||
         !game::in_creature_stage() || game::is_dead(p))
         return;
-    RoarQ q{p, game::position(p), range, secs, 0};
+    RoarQ q{p, from, type, game::position(p), range, secs, 0};
     game::for_each_object(roar_one, &q);
     g_roar_played++;
     g_roar_hit += q.hit;
-    g_roar_last_type = kRoar;
-    H->log(M, SK_INFO, "rules: roar of player %u (%.0f m, %.1f s): %u creatures of the host's game heard it", from, range,
-           secs, q.hit);
+    g_roar_last_type = type;
+    H->log(M, SK_INFO, "rules: %s of player %u (%.0f m, %.1f s): %u creatures of the host's game heard it",
+           type == kSirenSong ? "siren song" : "roar", from, range, secs, q.hit);
 }
 
 // ---------------------------------------------------------------- BUG-0558
@@ -575,7 +672,7 @@ static bool SK_THISCALL h_UfoTick(void* u, float dt, double now) // diagnostics:
 // puts its copy of the object (the object of that noun nearest to where it lay, within 6 m: rocks and ornaments of the
 // save are at the same places in both games) into the hold slot of the player's puppet, lets go of it on the release,
 // and puts it where it came to rest in the thrower's game (sent when it stopped moving, or after 6 s).
-static constexpr uint32_t kRockNoun = 0x02A8FB3Fu, kOrnamentNoun = 0x03A2511Eu;
+static constexpr uint32_t kRockNoun = 0x02A8FB3Fu, kOrnamentNoun = 0x03A2511Eu, kFruitNoun = 0x02C9CC91u;
 // obj is the object's cSpatialObject (0x1186577; vt 0xB8 casts it to its cGameData, 0x17F243B); both return a bool
 typedef bool(SK_THISCALL* Hold_t)(void*, void*, uint32_t, bool);
 typedef bool(SK_THISCALL* Release_t)(void*, void*, int, int);
@@ -616,6 +713,109 @@ static std::map<void*, net::Vec3> g_synced;
 static bool g_in_relay = false;
 CALL_GUARD("player_rules.carry_relay", g_in_relay); // BUG-1047
 
+// BUG-1674: clear cached carry/thrown/charge-hit object pointers on session end, world change, and player leave.
+LIFECYCLE_STATE("player_rules.carry", lifecycle::kSession | lifecycle::kWorld, nullptr,
+                [] {
+                    g_carried.clear();
+                    g_last_copy.clear();
+                    g_thrown.clear();
+                    g_puts.clear();
+                    g_synced.clear();
+                    for (auto& h : g_charge_hits)
+                        h = ChargeHit{};
+                },
+                []() -> size_t {
+                    return g_carried.size() + g_last_copy.size() + g_thrown.size() + g_puts.size() + g_synced.size();
+                });
+LIFECYCLE_HOOK("player_rules.carry_player", lifecycle::kPlayerLeave, 0,
+               [](const lifecycle::Ctx& c) {
+                   g_carried.erase(c.player);
+                   g_last_copy.erase(c.player);
+               },
+               false);
+
+static bool is_carry_noun(uint32_t n) { return n == kRockNoun || n == kOrnamentNoun || n == kFruitNoun; }
+
+// BUG-1657 / BUG-1685: Ability_Use (0x00D1E930) hook isolates Host Sneak/Sprint from Guest packs,
+// relays Guest Sneak/Sprint to Guest's pack on Host, and blocks all abilities while knocked out.
+typedef void(SK_CDECL* AbilityUse_t)(void*, int);
+static AbilityUse_t o_AbilityUse;
+static void SK_CDECL h_AbilityUse(void* c, int idx)
+{
+    if (c && c == game::avatar() && revive::down())
+        return; // BUG-1685: knocked-out player cannot trigger abilities, mating call, or attacks
+    uint32_t abt = (c && c == game::avatar() && game::in_creature_stage()) ? ability_type(c, idx) : 0;
+    bool is_sneak = (abt == 0x0Du || abt == 0x52u);
+    bool is_sprint = (abt == 0x27u || abt == 0x50u);
+    if (is_host() && (is_sneak || is_sprint)) {
+        npc::with_host_posse_only([&] { o_AbilityUse(c, idx); });
+        return;
+    }
+    if (is_guest() && (is_sneak || is_sprint)) {
+        o_AbilityUse(c, idx);
+        bool on = is_sneak ? game::sneaking(c)
+                           : (skg::readable(c, 0xFA8) && ((skg::field<uint32_t>(c, 0xFA4) & 0x20u) != 0));
+        net::Writer w;
+        w.u8(K_PACK_STANCE);
+        w.u8(is_sprint ? 1 : 0);
+        w.u8(on ? 1 : 0);
+        C.sess->send_reliable_to(0, net::MSG_PLAYER_RULE, w);
+        return;
+    }
+    o_AbilityUse(c, idx);
+}
+
+// BUG-1658: CreatureStage_CreatureObjContact (0x00D3A0D0) calls TakeDamage(type=6, attacker=NULL) for thrown rocks,
+// CreatureStun (vt[0x94]) for rocks/sticks, and BT_PostStimulus(0, 0x800, 5.0f, 0) for fruits/sticks.
+// Track active local throw contact so npc.cpp and h_Stun attribute it to the local thrower, and relay fruit stimulus.
+typedef void(SK_CDECL* ObjContact_t)(void*, void*, uint32_t, float*, float*, uint32_t, float*, float);
+static ObjContact_t o_ObjContact;
+static bool is_local_thrown_obj(void* obj, double now)
+{
+    if (!obj)
+        return false;
+    for (const auto& t : g_thrown)
+        if (t.obj == obj && now - t.t0 <= 12.0)
+            return true;
+    return false;
+}
+static void SK_CDECL h_ObjContact(void* objA, void* creatureB, uint32_t a3, float* dir, float* hitPos, uint32_t a6,
+                                  float* vel, float mass)
+{
+    uint32_t noun = (objA && skg::readable(objA, 0x28)) ? game::noun_id(objA) : 0;
+    double now = H ? H->time_seconds() : 0.0;
+    bool local_throw = game::in_creature_stage() && is_carry_noun(noun) && is_local_thrown_obj(objA, now);
+    if (local_throw) {
+        callguard::Hold tc(g_in_throw_contact);
+        o_ObjContact(objA, creatureB, a3, dir, hitPos, a6, vel, mass);
+        // BUG-1658: Guest thrown fruit impact stimulus (0x800) relayed to Host NPC.
+        if (is_guest() && noun == kFruitNoun && creatureB && npc::is_proxy(creatureB)) {
+            uint16_t nid = npc::id_of(creatureB);
+            if (nid != 0xFFFF) {
+                net::Writer w;
+                w.u8(K_FRUIT_STIM);
+                w.u16(nid);
+                C.sess->send_reliable_to(0, net::MSG_PLAYER_RULE, w);
+            }
+        }
+        return;
+    }
+    o_ObjContact(objA, creatureB, a3, dir, hitPos, a6, vel, mass);
+}
+
+void send_pack_cmd(uint32_t lo, uint32_t hi, uint16_t target_npc, uint8_t target_player)
+{
+    if (!is_guest() || !C.sess || !game::in_creature_stage())
+        return;
+    net::Writer w;
+    w.u8(K_PACK_CMD);
+    w.u32(lo);
+    w.u32(hi);
+    w.u16(target_npc);
+    w.u8(target_player);
+    C.sess->send_reliable_to(0, net::MSG_PLAYER_RULE, w);
+}
+
 static void* spatial_data(void* sp) // the cGameData of a cSpatialObject (0xAE6650 does the same)
 {
     return sp && skg::readable(sp, 0x80) ? skg::vcall<void*>(sp, 0xB8 / 4, 0x17F243Bu) : nullptr;
@@ -630,7 +830,7 @@ static bool carry_noun(void* sp, void** gd, uint32_t* noun)
     uint32_t n = game::noun_id(o);
     g_hold_last_noun = n;
     *noun = n;
-    return n == kRockNoun || n == kOrnamentNoun;
+    return is_carry_noun(n);
 }
 
 static bool obj_listed(void* o, uint32_t noun) // a pointer kept across frames: still an object of that noun in the list
@@ -671,6 +871,8 @@ static uint8_t own_id() { return is_host() ? 0 : C.sess ? C.sess->my_id() : 0xFF
 
 static bool SK_THISCALL h_Hold(void* c, void* obj, uint32_t slot, bool replace)
 {
+    if (c && c == game::avatar() && revive::down())
+        return false; // BUG-1685: block picking up objects while knocked out
     uint32_t noun = 0;
     net::Vec3 at{};
     void* gd = nullptr;
@@ -690,13 +892,15 @@ static bool SK_THISCALL h_Hold(void* c, void* obj, uint32_t slot, bool replace)
         carry_send(K_HOLD, own_id(), noun, &at);
         g_hold_tx++;
         H->log(M, SK_INFO, "rules: the own creature picked up a %s at (%.1f %.1f %.1f): sent (creature.carry_relay)",
-               noun == kRockNoun ? "rock" : "stick / ornament", at.x, at.y, at.z);
+               noun == kRockNoun ? "rock" : noun == kFruitNoun ? "fruit" : "stick / ornament", at.x, at.y, at.z);
     }
     return r;
 }
 
 static bool SK_THISCALL h_Release(void* c, void* obj, int a, int b)
 {
+    if (c && c == game::avatar() && revive::down())
+        return false; // BUG-1685: block throwing objects while knocked out
     uint32_t noun = 0;
     void* gd = nullptr;
     bool mine = !g_in_relay && game::in_creature_stage() && c && c == game::avatar() &&
@@ -780,7 +984,9 @@ static void carry_tick(double now)
         return;
     s_prune_at = now;
     for (auto it = g_synced.begin(); it != g_synced.end();) // (a few entries: the objects carried in this session)
-        it = obj_listed(it->first, kRockNoun) || obj_listed(it->first, kOrnamentNoun) ? std::next(it) : g_synced.erase(it);
+        it = obj_listed(it->first, kRockNoun) || obj_listed(it->first, kOrnamentNoun) || obj_listed(it->first, kFruitNoun)
+                 ? std::next(it)
+                 : g_synced.erase(it);
     for (auto& [id, cr] : g_carried) { // a copy the game freed (a load, the stage's end)
         if (cr.obj && !obj_listed(cr.obj, cr.noun))
             cr = Carried{};
@@ -794,13 +1000,16 @@ static void carry_rx(uint8_t kind, uint8_t from, net::Reader& r)
     net::Vec3 p{};
     if (kind != K_DROP)
         p = {r.f32(), r.f32(), r.f32()};
-    if (!r.ok() || !game::in_creature_stage() || (noun != kRockNoun && noun != kOrnamentNoun))
+    if (!r.ok() || !is_carry_noun(noun))
         return;
+    // BUG-1651: Host relays Guest carry/throw messages to other Guests even while Host is in Creature Editor.
     if (is_host()) {
         if (player != from) // a guest speaks for its own creature only
             return;
         carry_send(kind, player, noun, kind == K_DROP ? nullptr : &p, from); // the other guests
     } else if (from != 0)
+        return;
+    if (!game::in_creature_stage())
         return;
     void* pup = relay_puppet(player); // BUG-1501
     Carried& cr = g_carried[player];
@@ -1089,14 +1298,38 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     if (kind == K_STUN_PLAYER) {
         uint8_t p = r.u8();
         float secs = r.f32();
-        if (!r.ok() || from != 0 || !is_guest() || p != C.sess->my_id())
+        if (!r.ok())
             return;
         if (!std::isfinite(secs) || secs <= 0 || secs > 30) {
             g_stun_bad++;
             return;
         }
+        // BUG-1650 / BUG-1685: Guest -> Host PvP stun (Charge or thrown rock/stick) validated and applied/relayed by Host.
+        if (is_host() && from != 0) {
+            if (p == from || p >= 8 || !pvp_allowed(from, p))
+                return;
+            if (p == 0) {
+                void* av = game::avatar();
+                if (!o_Stun || !av || !stun_stage_ok() || game::is_dead(av))
+                    return;
+                o_Stun(av, secs);
+                g_stun_got_player++;
+                g_stun_last = secs;
+            } else {
+                net::Writer w;
+                w.u8(K_STUN_PLAYER);
+                w.u8(p);
+                w.f32(secs);
+                C.sess->send_reliable_to(p, net::MSG_PLAYER_RULE, w);
+                g_stun_sent_player++;
+                g_stun_last = secs;
+            }
+            return;
+        }
+        if (from != 0 || !is_guest() || p != C.sess->my_id())
+            return;
         void* av = game::avatar();
-        if (!o_Stun || !av || !game::in_creature_stage() || game::is_dead(av))
+        if (!o_Stun || !av || !stun_stage_ok() || game::is_dead(av))
             return;
         o_Stun(av, secs); // the game's own stun of the avatar (its avatar scaling, the stimulus, the stars)
         g_stun_got_player++;
@@ -1111,7 +1344,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             return;
         }
         void* c = npc::host_npc(id);
-        if (!o_Stun || !c || !game::in_creature_stage() || game::is_dead(c))
+        if (!o_Stun || !c || !stun_stage_ok() || game::is_dead(c))
             return;
         o_Stun(c, secs);
         g_stun_got_npc++;
@@ -1134,21 +1367,38 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             return;
         }
         void* c = npc::proxy(id);
-        if (!o_Stun || !c || !game::in_creature_stage() || game::is_dead(c))
+        if (!o_Stun || !c || !stun_stage_ok() || game::is_dead(c))
             return;
         o_Stun(c, secs); // the game's own stun (not the hook: nothing goes back to the host)
         g_stun_got_proxy++;
-    } else if (kind == K_SPIT_PLAYER || kind == K_SPIT_NPC) { // BUG-0641
+    } else if (kind == K_SPIT_PLAYER || kind == K_SPIT_NPC) { // BUG-0641, BUG-1650
         bool to_player = kind == K_SPIT_PLAYER;
         uint8_t p = to_player ? r.u8() : 0;
         uint16_t id = to_player ? 0 : r.u16();
         float secs = r.f32();
-        if (!r.ok() || !std::isfinite(secs) || secs <= 0 || secs > 30 || !game::in_creature_stage())
+        if (!r.ok() || !std::isfinite(secs) || secs <= 0 || secs > 30)
+            return;
+        if (to_player && from != 0 && is_host()) {
+            if (p == from || p >= 8 || !pvp_allowed(from, p))
+                return;
+            if (p == 0) {
+                if (game::in_creature_stage())
+                    spit_rx(game::avatar(), secs);
+            } else {
+                net::Writer w;
+                w.u8(K_SPIT_PLAYER);
+                w.u8(p);
+                w.f32(secs);
+                C.sess->send_reliable_to(p, net::MSG_PLAYER_RULE, w);
+            }
+            return;
+        }
+        if (!game::in_creature_stage())
             return;
         if (to_player && from == 0 && is_guest() && p == C.sess->my_id())
             spit_rx(game::avatar(), secs);
         else if (!to_player && from != 0 && is_host())
-            spit_rx(npc::host_npc(id), secs);
+            spit_rx(npc::host_npc(id), secs, id);
     } else if (kind == K_HOLD || kind == K_DROP || kind == K_PUT) {
         carry_rx(kind, from, r);
     } else if (kind == K_UFO) {
@@ -1170,25 +1420,48 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         uint8_t k = r.u8();
         if (r.ok() && from == 0 && is_guest() && game::in_creature_stage())
             drama::from_host(k);
-    } else if (kind == K_FLOCK) { // BUG-0736
+    } else if (kind == K_FLOCK) { // BUG-0736, BUG-1652
         if (from == 0 || !is_host() || !drama::g_flock_relay || !game::in_creature_stage() || !game::avatar())
             return;
         g_flock_got++;
         void* p = relay_puppet(from); // BUG-1501
         if (p && !game::is_dead(p))
-            drama::summon_for(p);
+            drama::summon_for(p, from);
     } else if (kind == K_ROAR) {
         uint32_t t = r.u32();
         float range = r.f32(), secs = r.f32();
         if (!r.ok() || from == 0 || !is_host())
             return;
         g_roar_got++;
-        if (t != kRoar || !std::isfinite(range) || range <= 0 || range > 100 || !std::isfinite(secs) || secs <= 0 ||
-            secs > 120) {
+        if ((t != kRoar && t != kSirenSong) || !std::isfinite(range) || range <= 0 || range > 100 ||
+            !std::isfinite(secs) || secs <= 0 || secs > 120) {
             g_roar_bad++;
             return;
         }
-        roar_on_host(from, range, secs);
+        roar_on_host(from, t, range, secs);
+    } else if (kind == K_PACK_STANCE) { // BUG-1657: Guest Sneak/Sprint applied to Guest's own pack on Host
+        uint8_t sprint = r.u8();
+        uint8_t on = r.u8();
+        if (!r.ok() || from == 0 || from >= 8 || !is_host() || !game::in_creature_stage())
+            return;
+        npc::set_guest_pack_stance(from, sprint != 0, on != 0);
+    } else if (kind == K_FRUIT_STIM) { // BUG-1658: Guest thrown fruit impact stimulus (0x800) on Host NPC
+        uint16_t id = r.u16();
+        if (!r.ok() || from == 0 || !is_host() || !game::in_creature_stage() || !a_PostStim)
+            return;
+        void* c = npc::host_npc(id);
+        if (c && !game::is_dead(c) && skg::readable(c, 0xB50)) {
+            uint8_t* ai = *(uint8_t**)((uint8_t*)c + 0xB4C);
+            if (ai)
+                skg::thiscall<void>(a_PostStim, ai + 8, 0u, 0x800u, 5.0f, (void*)nullptr);
+        }
+    } else if (kind == K_PACK_CMD) { // BUG-1650 / BUG-1659: Guest pack commands relayed to Guest's pack on Host
+        uint32_t lo = r.u32(), hi = r.u32();
+        uint16_t target_npc = r.u16();
+        uint8_t target_player = r.u8();
+        if (!r.ok() || from == 0 || from >= 8 || !is_host() || !game::in_creature_stage())
+            return;
+        npc::relay_guest_pack_cmd(from, lo, hi, target_npc, target_player);
     }
 }
 
@@ -1565,8 +1838,13 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_GoalFind = H->sym("SporeCoop::BT_GoalSlotFind");
     a_GoalEnd = H->sym("SporeCoop::BT_GoalSlotEnd");
     a_IsEpic = H->sym("SporeCoop::cCreatureAnimal_IsEpic");
+    a_SirenClearAggro = H->sym("SporeCoop::SirenSong_ClearAggro"); // BUG-1650
     a_SpawnEventUFO = H->sym("SporeCoop::UFOAbductionEvent_SpawnUFO");
     savestrip::add_filter(ufo_save_filter); // BUG-0817
+    if (uintptr_t a = H->sym("SporeCoop::Ability_Use")) // BUG-1657, BUG-1685
+        H->hook_create(M, (void*)a, (void*)h_AbilityUse, (void**)&o_AbilityUse);
+    if (uintptr_t a = H->sym("SporeCoop::CreatureStage_CreatureObjContact")) // BUG-1658
+        H->hook_create(M, (void*)a, (void*)h_ObjContact, (void**)&o_ObjContact);
     if (uintptr_t a = H->sym("SporeCoop::Creature_HoldObject"))
         H->hook_create(M, (void*)a, (void*)h_Hold, (void**)&o_Hold);
     if (uintptr_t a = H->sym("SporeCoop::Creature_ReleaseObject"))

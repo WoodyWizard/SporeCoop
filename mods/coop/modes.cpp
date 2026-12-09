@@ -63,7 +63,9 @@ static void creature_fill(void* av, net::PlayerState& st)
     float sp = drive::speed(st.vel);
     if (sp > 0.3f)
         st.flags |= net::PF_MOVING;
-    if (sp > 6.f)
+    // BUG-1657: report actual Sprint state (+0xFA4 bit 0x20, set by Creature_SetSprint 0xC1AE70) in PF_RUNNING
+    // so partner puppets drive the exact sprint dust/trail VFX (0xE55DC391) without false triggers on fast walkers.
+    if (skg::readable(av, 0xFA8) && (skg::field<uint32_t>(av, 0xFA4) & 0x20u))
         st.flags |= net::PF_RUNNING;
     if (game::is_dead(av))
         st.flags |= net::PF_DEAD;
@@ -210,6 +212,23 @@ static void puppet_sneak(void* p, const net::PlayerState& s)
         game::set_sneaking(p, want);
 }
 
+// BUG-1657: cCreatureBase::Update (0xC21530) only starts/stops sprint VFX (0xE55DC391, key 0x35052B7, pool 1)
+// when IsAvatar() is true, so partner puppets never showed sprint dust/sound. Drive it directly from PF_RUNNING.
+static void puppet_sprint(void* p, const net::PlayerState& s)
+{
+    if (!game::in_creature_or_scenario())
+        return;
+    constexpr uint32_t kSprintEffect = 0xE55DC391u;
+    constexpr uint32_t kSprintKey = 0x035052B7u;
+    bool want = (s.flags & net::PF_RUNNING) && !(s.flags & net::PF_DEAD);
+    void* fx = game::effect_from_pools(p, kSprintKey);
+    bool have = fx && game::effect_active(fx);
+    if (want && !have)
+        game::start_effect(p, {kSprintEffect, kSprintKey, 1, false});
+    else if (!want && fx)
+        game::stop_effect(p, kSprintKey);
+}
+
 // BUG-0499: the partner's own game puts its creature somewhere else at once: the hatchling steps out of
 // its egg (5-11 m in one frame, ~10 s after the respawn), the respawn at the nest (100+ m). The states
 // were blended across that step (the target slid the whole way in 0.1 s), the puppet walked or was
@@ -310,6 +329,7 @@ static void puppet_body(void* p, const net::PlayerState& s)
 static void creature_drive(void* p, const net::PlayerState& s_in, drive::State& ds, double now)
 {
     puppet_sneak(p, s_in);
+    puppet_sprint(p, s_in);
     puppet_body(p, s_in);
     ds.drawn = game::position(p);
     net::PlayerState s = s_in;
@@ -1497,6 +1517,14 @@ void cell_forget()
     g_cell_pose.clear();
 }
 
+void cell_forget_one(void* c)
+{
+    if (!c)
+        return;
+    g_cell_ids.erase(c);
+    g_cell_pose.erase(c);
+}
+
 void cell_destroy(uint32_t idx)
 {
     // DestroyCell(idx, spawnLoot, float, int): the game's own removal (setting hp 0 does not remove)
@@ -1715,6 +1743,14 @@ static void cell_drive(void* cp, const net::PlayerState& s_in, drive::State&, do
     *(int*)(c + 0x220) = -1; // nor flee
     *(int*)(c + 0x244) = 6;
     *(bool*)(c + 0x111) = true;
+    // BUG-1686: clear stale dead/dying flags on active puppets so a revived/respawned partner never
+    // leaves a dead corpse behind; hide the puppet while remote PF_DEAD is set (vanilla Rivals death).
+    if (!(s.flags & net::PF_DEAD)) {
+        *(uint8_t*)(c + 0x112) = 0;
+        *(uint8_t*)(c + 0x113) = 0;
+    } else {
+        *(float*)(c + 0xA4) = 0.f;
+    }
 }
 
 static bool cell_alive(void* cp)

@@ -146,6 +146,7 @@ struct Mirror {
     float scale = 0; // the host's world scale G+0x514C of the sample (0: an older host without it)
     bool product = false; // BUG-0958: a player's product on the host (+0x110: a poison cloud), state flag 4
     bool own_product = false; // BUG-1513: and it is OUR product (the host made it for our puppet), state flag 8
+    bool mate = false;    // BUG-1649: host's own mate or another guest's mate copy, state flag 0x80
     double soft_at = 0;   // tests (BUG-1247): when h_Soft last turned it to the host's heading
     float soft_d = 0;     // ... and by how much (rad)
     float step_head = 0;  // tests (BUG-1247): its heading (+0x5C) right after the cell step, before ours is written back
@@ -294,6 +295,10 @@ extern uintptr_t a_GetData;
 extern uintptr_t a_ScaleDiff;
 extern uintptr_t a_Serializer;
 extern uintptr_t a_GetDamage;
+extern uintptr_t a_CellPlayAnim;
+extern uintptr_t a_SpikeBud;
+extern uintptr_t a_EpicWeakPart;
+extern uintptr_t a_SpecialGrab;
 extern Counters g_n;
 bool is_host();
 bool is_guest();
@@ -312,8 +317,11 @@ void mate_session_end();
 std::string mate_status();
 uint32_t mate_copy_of(int id);
 bool is_mate_copy(uint32_t idx);
-bool mate_copy_cell(const uint8_t* c);   // host (BUG-1432): c is the copy of a partner's mate (cell.mate_copy_safe on)
+bool mate_copy_cell(const uint8_t* c);   // host/guest (BUG-1432, BUG-1649): c is a partner's mate copy or mirror
 bool mate_copy_refuse(const uint8_t* c); // the same, counted as an attack on it refused
+void mate_send_call_wave();              // BUG-1656: broadcast mating call heart wave anim to partners
+void send_cell_interact(uint8_t sub_kind, uint32_t hidx, uint32_t part_a, uint32_t part_b,
+                        const float hit_pos[3], const float normal[3]); // BUG-1656: relay kinds 0x06/0x14/0x15
 extern bool g_fix_goldie_keep; // BUG-1248
 void mirrors_after_step(); // tests (BUG-1247): right after each cell step (modes' SimUpdate hook)
 bool tutorial_cell(uint8_t* c, uint32_t idx); // BUG-1248: one of our own Goldie tutorial's two cells while it runs
@@ -369,6 +377,8 @@ bool kill_send_first(uint32_t hidx, double now);
 extern bool g_in_guest_attack;
 extern bool g_fix_eat_once;
 extern cell_logic::Once g_eaten;
+extern cell_logic::Once g_chunk_cd;     // BUG-1686: rate-limit repeated chunk bites on a mirror
+extern cell_logic::Once g_chunk_killed; // BUG-1686: tombstone mirror after lethal chunk bite until host removes it
 extern std::unordered_map<uint32_t, uint32_t> g_gone_sends;
 extern cell_logic::Meals g_meals;
 extern std::unordered_map<int, uint32_t> g_food_ack;
@@ -383,6 +393,8 @@ void camera_snap(const net::Vec3& p);
 void stop_at(uint8_t* c, const net::Vec3& p);
 void set_body(uint8_t* a, float factor);
 extern std::unordered_map<int, Ko> g_ko;
+extern std::unordered_map<uint8_t, double> g_recent_ff_attacker; // BUG-1685: recent FF/PvP attackers excluded from revive
+void note_ff_attacker(uint8_t attacker_id);
 std::string nearest_partner(float max_dist, net::Vec3* where = nullptr, float* dist = nullptr, bool helper = false);
 extern bool g_fix_spawn_slots;
 bool spawn_spot(net::Vec3* at, float* dist, bool helper, float old_dx, float old_dy);
@@ -629,7 +641,8 @@ void rivals_init();
 void rivals_tick(double now);
 void rivals_on_player_leave(int id);
 bool rivals_send_pvp_hit(int target_id, int dmg, int type, bool bypass_cooldown = false);
-void rivals_on_late_food(uint8_t from, int food);
+void rivals_on_late_food(uint8_t from, int food, bool plant = false);
+void note_rivals_local_loot(const uint32_t* cells, int n, double ttl = 30.0); // BUG-1686: protect guest local Rivals loot from stray purge
 std::string rivals_status_line();
 std::string rivals_debug(const std::vector<std::string>& args);
 

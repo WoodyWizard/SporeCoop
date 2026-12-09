@@ -48,5 +48,9 @@ bool guest_drops_air_hit(void* avatar, void* attacker, uint32_t ability);
 void drama_out(uint8_t kind);
 // guest: the host's build relays its drama events (npc 1.2 or newer: 0.7.16, net/compat.h kNpcMinorWorldEvents); asked once a second
 bool host_sends_drama();
+// BUG-1658: true while inside CreatureStage_CreatureObjContact (0x00D3A0D0) for a locally thrown rock/stick/fruit
+bool in_throw_contact();
+// BUG-1650 / BUG-1659: guest sends a pack command (cPosseSimulator_Relay) to Host for Guest's recruited pack
+void send_pack_cmd(uint32_t lo, uint32_t hi, uint16_t target_npc = 0xFFFF, uint8_t target_player = 0xFF);
 
 } // namespace player_rules

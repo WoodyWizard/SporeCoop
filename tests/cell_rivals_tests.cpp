@@ -390,48 +390,64 @@ static void test_poison_cloud_pvp_attribution()
 
 static void test_catchup_wscale_policy()
 {
-    printf("cell_rivals: catch-up wscale divergence & local pool hysteresis (BUG-1552 / B10.3)\n");
+    printf("cell_rivals: catch-up wscale divergence & local pool hysteresis (BUG-1552 / BUG-1686)\n");
     using namespace cell_rivals_logic;
-    // Extreme and 1-tier divergence: Spore scales ~3x per tier (0.5 -> 1.5 -> 5.0 -> 15.0)
+    // Extreme and 1-tier divergence: Spore scales ~3x per tier (0.5 -> 1.5 -> 5.0 -> 15.0);
+    // BUG-1686 tightened divergence to >2.2x / <0.45x so a guest 1 full tier behind gets local-tier food/loot.
     CHECK(scale_diverged(15000.0f, 0.5f), "30,000x scale ratio triggers divergence");
     CHECK(scale_diverged(0.5f, 15000.0f), "1/30,000x scale ratio triggers divergence");
-    CHECK(!scale_diverged(1.5f, 0.5f), "1 growth tier apart (3.0x) stays shared for War PvP");
-    CHECK(!scale_diverged(0.5f, 1.5f), "1 growth tier behind (0.33x) stays shared for War PvP");
+    CHECK(scale_diverged(1.5f, 0.5f), "1 growth tier apart (3.0x > 2.2x) triggers local tier pool (BUG-1686)");
+    CHECK(scale_diverged(0.5f, 1.5f), "1 growth tier behind (0.33x < 0.45x) triggers local tier pool (BUG-1686)");
     CHECK(scale_diverged(5.0f, 0.5f), "2 growth tiers apart (10.0x) triggers divergence");
     CHECK(scale_diverged(0.5f, 5.0f), "2 growth tiers behind (0.10x) triggers divergence");
     CHECK(!scale_diverged(1.0f, 1.0f), "1x ratio is not diverged");
     CHECK(!scale_diverged(0.964f, 0.702f), "same-tier transition lag (1.37x) is not diverged");
-    CHECK(!scale_diverged(3.5f, 1.0f), "exact 3.5x boundary is not diverged");
-    CHECK(scale_diverged(3.6f, 1.0f), "above 3.5x is diverged");
-    CHECK(!scale_diverged(0.28f, 1.0f), "exact 0.28x boundary is not diverged");
-    CHECK(scale_diverged(0.27f, 1.0f), "below 0.28x is diverged");
+    CHECK(!scale_diverged(2.2f, 1.0f), "exact 2.2x boundary is not diverged");
+    CHECK(scale_diverged(2.3f, 1.0f), "above 2.2x is diverged");
+    CHECK(!scale_diverged(0.45f, 1.0f), "exact 0.45x boundary is not diverged");
+    CHECK(scale_diverged(0.44f, 1.0f), "below 0.45x is diverged");
     CHECK(!scale_diverged(0.0f, 1.0f) && !scale_diverged(1.0f, 0.0f), "zero scale does not trigger divergence");
     CHECK(!scale_diverged(std::numeric_limits<float>::quiet_NaN(), 1.0f), "NaN scale does not trigger divergence");
 
-    // Hysteresis: enter at >3.5x / <0.28x, stay local in (2.0x, 3.5x], return to host pool at <=2.0x & >=0.50x
+    // Hysteresis: enter at >2.2x / <0.45x, stay local in (1.5x, 2.2x], return to host pool at <=1.5x & >=0.67x
     CHECK(!should_use_local_pool(false, 15000.0f, 0.5f, false), "Together mode never switches to local pool");
-    CHECK(!should_use_local_pool(true, 1.5f, 0.5f, false), "1 tier apart (3x) stays shared so War PvP works");
-    CHECK(should_use_local_pool(true, 4.0f, 1.0f, false), "Rivals enters local pool past 3.5x divergence");
-    CHECK(should_use_local_pool(true, 2.5f, 1.0f, true), "stays local at 2.5x (hysteresis)");
-    CHECK(!should_use_local_pool(true, 2.5f, 1.0f, false), "does not enter local at 2.5x");
-    CHECK(!should_use_local_pool(true, 2.0f, 1.0f, true), "rejoins host pool once converged to 2.0x");
-    CHECK(should_use_local_pool(true, 0.40f, 1.0f, true), "stays local at 0.40x (hysteresis)");
-    CHECK(!should_use_local_pool(true, 0.50f, 1.0f, true), "rejoins host pool once converged to 0.50x");
+    CHECK(should_use_local_pool(true, 1.5f, 0.5f, false), "1 tier apart (3x) enters local tier pool (BUG-1686)");
+    CHECK(should_use_local_pool(true, 2.5f, 1.0f, false), "Rivals enters local pool past 2.2x divergence");
+    CHECK(should_use_local_pool(true, 1.8f, 1.0f, true), "stays local at 1.8x (hysteresis)");
+    CHECK(!should_use_local_pool(true, 1.8f, 1.0f, false), "does not enter local at 1.8x");
+    CHECK(!should_use_local_pool(true, 1.5f, 1.0f, true), "rejoins host pool once converged to 1.5x");
+    CHECK(should_use_local_pool(true, 0.55f, 1.0f, true), "stays local at 0.55x (hysteresis)");
+    CHECK(!should_use_local_pool(true, 0.67f, 1.0f, true), "rejoins host pool once converged to 0.67x");
+
+    // BUG-1686: FoodRollbackMsg preserves plant/meat diet flag (and defaults false for legacy 4-byte hosts)
+    {
+        net::Writer wp;
+        write_food_rollback(wp, -20, true);
+        net::Reader rp(wp.data.data(), wp.data.size());
+        FoodRollbackMsg fm{};
+        CHECK(read_food_rollback(rp, fm) && fm.delta == -20 && fm.plant, "plant food rollback preserves plant=true");
+
+        net::Writer wlegacy;
+        wlegacy.u32((uint32_t)-15);
+        net::Reader rl(wlegacy.data.data(), wlegacy.data.size());
+        FoodRollbackMsg fl{};
+        CHECK(read_food_rollback(rl, fl) && fl.delta == -15 && !fl.plant, "legacy 4-byte rollback defaults plant=false");
+    }
 }
 
 static void test_wscale_solo_safety_and_fluid_viewbox()
 {
     printf("cell_rivals: wscale rival puppet collision guard & 0x00E4E384 fluid viewbox clamp (BUG-1568)\n");
     using namespace cell_rivals_logic;
-    // Normal same-level and 1-tier-apart (<= 3.5x) Cell Rivals War PvP remains allowed
+    // Normal same-level (<= 2.2x) Cell Rivals War PvP remains allowed
     CHECK(!puppet_scale_collision_unsafe(true, true, false, true, 0.55f, 0.55f, 0.5f, 0.5f),
           "same-scale host puppet collision allowed");
     CHECK(!puppet_scale_collision_unsafe(true, true, false, true, 0.82f, 1.64f, 1.0f, 0.5f),
           "same-tier transition (2x) host puppet collision allowed");
-    CHECK(!puppet_scale_collision_unsafe(true, true, false, true, 0.82f, 2.46f, 1.5f, 0.5f),
-          "1-tier-apart (3x) host puppet collision allowed for War PvP");
+    CHECK(puppet_scale_collision_unsafe(true, true, false, true, 0.82f, 2.46f, 1.5f, 0.5f),
+          "1-tier-apart (3x > 2.2x) host puppet collision blocked as diverged (BUG-1686)");
     CHECK(puppet_scale_collision_unsafe(true, true, false, true, 0.82f, 3.2f, 2.0f, 0.5f),
-          "diverged (4x > 3.5x) host puppet collision blocked (B10.3)");
+          "diverged (4x > 2.2x) host puppet collision blocked (BUG-1686)");
     CHECK(!puppet_scale_collision_unsafe(true, true, false, false, 0.82f, 0.273f, 0.5f, 1.5f),
           "1-level-apart (0.33x) non-host guest puppet within size ratio allowed");
 

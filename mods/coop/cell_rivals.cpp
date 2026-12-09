@@ -256,12 +256,11 @@ static void unlock_cell_parts_task(void*)
     }
     if (unlocked > 0) {
         H->log(M, SK_INFO, "cell_rivals: unlocked %d draft Cell part(s) (mask=0x%X)", unlocked, q);
-        if (C.notice) {
-            std::string msg = unlocked == 1
-                                  ? ("Draft copy unlocked: " + last_name)
-                                  : ("Draft unlocked " + std::to_string(unlocked) + " Cell parts");
-            C.notice(msg);
-        }
+        // BUG-1691: personal local unlock toast -> local feed, not broadcast C.notice
+        std::string msg = unlocked == 1
+                              ? ("Draft copy unlocked: " + last_name)
+                              : ("Draft unlocked " + std::to_string(unlocked) + " Cell parts");
+        coop_core::feed(msg);
     }
 }
 
@@ -299,15 +298,16 @@ static void cache_meat_resource()
     });
 }
 
-static int drop_rival_meat(const net::Vec3& pos, int victim_level)
+static int drop_rival_meat_pool(const net::Vec3& pos, int victim_level, bool guest_local)
 {
-    if (!is_host() || !in_cell() || !avatar() || !fg_query())
+    if (!in_cell() || !avatar() || !fg_query())
         return 0;
     if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
         return 0;
     cache_meat_resource();
     int lvl = cell_rivals_logic::meat_drop_level(victim_level);
     int spawned = 0;
+    uint32_t spawned_ids[16] = {};
     double now = H->time_seconds();
 
     if (g_meat_res_inst != 0 && a_RefCreate && a_Serializer) {
@@ -326,6 +326,8 @@ static int drop_rival_meat(const net::Vec3& pos, int victim_level)
                 while (g_loot_recent.size() > 64)
                     g_loot_recent.pop_front();
                 g_n.loot_cells++;
+                if (spawned < 16)
+                    spawned_ids[spawned] = idx;
                 spawned++;
             }
         }
@@ -351,6 +353,8 @@ static int drop_rival_meat(const net::Vec3& pos, int victim_level)
                 for (int i = 0; i < n && i < 256; i++) {
                     g_loot_recent.push_back({buf[i], now});
                     g_n.loot_cells++;
+                    if (i < 16)
+                        spawned_ids[i] = buf[i];
                 }
                 while (g_loot_recent.size() > 64)
                     g_loot_recent.pop_front();
@@ -360,10 +364,21 @@ static int drop_rival_meat(const net::Vec3& pos, int victim_level)
         }
     }
 
+    if (guest_local && spawned > 0)
+        note_rivals_local_loot(spawned_ids, std::min(spawned, 16), 30.0);
+
     g_rv.meat_drops++;
     g_rv.meat_chunks += (uint32_t)spawned;
-    H->log(M, SK_INFO, "cell_rivals: dropped %d physical meat chunk(s) at (%.1f %.1f) lvl=%d", spawned, pos.x, pos.y, lvl);
+    H->log(M, SK_INFO, "cell_rivals: dropped %d physical meat chunk(s)%s at (%.1f %.1f) lvl=%d", spawned,
+           guest_local ? " (guest local)" : "", pos.x, pos.y, lvl);
     return spawned;
+}
+
+static int drop_rival_meat(const net::Vec3& pos, int victim_level)
+{
+    if (!is_host())
+        return 0;
+    return drop_rival_meat_pool(pos, victim_level, false);
 }
 
 static void push_player_progress_host(uint8_t pid)
@@ -382,7 +397,8 @@ static void push_player_progress_host(uint8_t pid)
     g_host_prog_dirty[pid] = false;
 }
 
-static void on_rival_killed_host(uint8_t killer, uint8_t victim, const net::Vec3& drop_pos, int victim_level)
+static void on_rival_killed_host(uint8_t killer, uint8_t victim, const net::Vec3& drop_pos, int victim_level,
+                                 const cell_rivals_logic::PvpKillMsg* relay_km = nullptr)
 {
     if (!is_host() || !rivals_active())
         return;
@@ -392,11 +408,30 @@ static void on_rival_killed_host(uint8_t killer, uint8_t victim, const net::Vec3
         g_host_prog_dirty[killer] = true;
         push_player_progress_host(killer);
     }
-    int chunks = drop_rival_meat(drop_pos, victim_level);
+    bool host_in_scale = in_cell() && (!relay_km || !cell_rivals_logic::scale_diverged(relay_km->scale, world_scale()));
+    int chunks = host_in_scale ? drop_rival_meat(drop_pos, victim_level) : 0;
+    // BUG-1649: relay meat drop to guests playing in g_solo (e.g. Host in Cell Editor or 2+ tiers behind)
+    bool relayed_solo = false;
+    if (C.sess) {
+        cell_rivals_logic::PvpKillMsg km = relay_km
+            ? *relay_km
+            : cell_rivals_logic::PvpKillMsg{killer, drop_pos.x, drop_pos.y, drop_pos.z,
+                                            world_scale() > 0.f ? world_scale() : 1.f,
+                                            (uint8_t)std::clamp(victim_level, 0, 16)};
+        for (const auto& pl : C.sess->players()) {
+            if (pl.id == 0 || pl.id == victim)
+                continue;
+            net::Writer mw;
+            cell_rivals_logic::write_pvp_kill(mw, km);
+            if (rivals::send_faction_to(pl.id, rivals::Stage::Cell, cell_rivals_logic::kSubPvpMeat, mw))
+                relayed_solo = true;
+        }
+    }
+    int shown_chunks = chunks > 0 ? chunks : (relayed_solo ? cell_rivals_logic::kPvpMeatChunks : 0);
     if (C.notice) {
         char b[160];
         snprintf(b, sizeof b, "%s killed %s's cell (%d meat dropped)!", player_name(killer).c_str(),
-                 player_name(victim).c_str(), chunks);
+                 player_name(victim).c_str(), shown_chunks);
         C.notice(b);
     }
 }
@@ -499,14 +534,14 @@ bool rivals_send_pvp_hit(int target_id, int dmg, int type, bool bypass_cooldown)
     return true;
 }
 
-void rivals_on_late_food(uint8_t from, int food)
+void rivals_on_late_food(uint8_t from, int food, bool plant)
 {
     if (!is_host() || !rivals_active() || from == 0 || food <= 0)
         return;
     if (g_fix_cell_rejoin_progress && from < rivals::kMaxPlayers && !g_slot_key[from].empty())
         g_saved_prog.apply_rollback(g_slot_key[from], food);
     net::Writer w;
-    cell_rivals_logic::write_food_rollback(w, -food);
+    cell_rivals_logic::write_food_rollback(w, -food, plant);
     if (rivals::send_faction_to(from, rivals::Stage::Cell, cell_rivals_logic::kSubFoodRollback, w))
         g_rv.rollbacks_out++;
 }
@@ -709,7 +744,25 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             drop_pos.y = convert_scale_coord(km.y, km.scale, hs);
             drop_pos.z = convert_scale_coord(km.z, km.scale, hs);
         }
-        on_rival_killed_host(km.killer, from, drop_pos, (int)km.level);
+        on_rival_killed_host(km.killer, from, drop_pos, (int)km.level, &km);
+        return;
+    }
+    if (subkind == kSubPvpMeat) {
+        // BUG-1649: guest running its own local pool (Host in Editor or scale-diverged) spawns rival PvP kill meat locally
+        if (!is_guest() || from != 0 || !rivals_active() || !g_solo || !in_cell() || !avatar())
+            return;
+        PvpKillMsg km{};
+        if (!read_pvp_kill(r, km))
+            return;
+        float own_sc = world_scale();
+        if (cell_rivals_logic::scale_diverged(km.scale, own_sc))
+            return;
+        net::Vec3 drop_pos{
+            convert_scale_coord(km.x, km.scale, own_sc),
+            convert_scale_coord(km.y, km.scale, own_sc),
+            convert_scale_coord(km.z, km.scale, own_sc),
+        };
+        drop_rival_meat_pool(drop_pos, (int)km.level, true);
         return;
     }
     if (subkind == wire::rivals_faction::SK_DRAFT_APPLY) {
@@ -757,7 +810,8 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             return;
         g_rv.rollbacks_in++;
         int32_t delta = fm.delta;
-        food_in_step([delta] {
+        bool is_plant = fm.plant;
+        food_in_step([delta, is_plant] {
             uint8_t* s = S();
             if (!s)
                 return;
@@ -767,8 +821,10 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                 return;
             {
                 callguard::Hold food_guard(g_food_guard);
-                o_AddFood(adj, false);
+                o_AddFood(adj, is_plant); // BUG-1686: preserve diet axis on late food rollback
             }
+            int32_t new_food = F<int32_t>(s, 0x1C);
+            F<int32_t>(s, 0x20) = std::clamp(F<int32_t>(s, 0x20), 0, std::max(0, new_food));
             // BUG-1538 / BUG-1552: late food rollback cannot push Cell DNA below 0 (cap spent S+0x2C at DNAForFood)
             int cur_sp = F<int32_t>(s, 0x2C);
             set_spent_dna(cur_sp);
@@ -806,11 +862,10 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                    "cell_rivals: restored own Cell Rivals progress after rejoin: food %d -> %d, parts 0x%04X -> 0x%04X (BUG-1603)",
                    (int)cur.food, (int)std::max(cur.food, rm.food), (unsigned)cur.parts_mask,
                    (unsigned)(cur.parts_mask | rm.parts_mask));
-            if (C.notice) {
-                char nb[128];
-                snprintf(nb, sizeof nb, "Cell Rivals progress restored (%d/1000)", (int)std::max(cur.food, rm.food));
-                C.notice(nb);
-            }
+            // BUG-1691: personal rejoin restore message -> local feed, not broadcast C.notice
+            char nb[128];
+            snprintf(nb, sizeof nb, "Cell Rivals progress restored (%d/1000)", (int)std::max(cur.food, rm.food));
+            coop_core::feed(nb);
         }
         return;
     }

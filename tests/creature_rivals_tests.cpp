@@ -880,6 +880,14 @@ int main()
     test_rivals_editor_no_reload_policy();
     test_starter_zone_low_tier_nest_selection();
     test_own_family_social_mode_and_dna_charges();
+    // BUG-1652 / BUG-1687 / BUG-1692: nest migrate subkind, fog-of-war hidden enemy distance, and estimated HP filter
+    {
+        assert(kSkNestMigrate == 18);
+        std::string hidden = format_player_nest_row("Rival", false, "Sporeling", -1.0f, 1, false);
+        assert(hidden.find(" m") == std::string::npos);
+        std::string shown = format_player_nest_row("Ally", false, "Sporeling", 120.0f, 1, false);
+        assert(shown.find("120 m") != std::string::npos);
+    }
     std::printf("creature_rivals_tests: all passed\n");
     return 0;
 }

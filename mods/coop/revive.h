@@ -39,6 +39,7 @@ bool down_now(void* avatar, float& damage);
 void tick(double now);                      // every frame
 void on_message(uint8_t from, net::Reader& r); // MSG_RESCUE
 void on_player_leave(uint8_t id);           // a player left (session_glue: its window ends without a price)
+void note_pvp_damage(uint8_t attacker, uint8_t victim); // BUG-1685: recent PvP attacker cannot proximity-revive victim
 bool down();                                // this game's own creature is down
 bool pending();                             // a window is open (no world save then)
 // a partner's creature is down here: the seconds it has left (0: not down)

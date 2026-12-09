@@ -212,7 +212,8 @@ static void write_cell(net::Writer& w, uint8_t* c, uint32_t idx, int dest)
                 own = (cloud_owner == (uint8_t)dest);
         }
     }
-    uint8_t fl = cell_logic::state_flags(F<uint8_t>(c, kDying), F<uint8_t>(c, kDead), is_prod, own);
+    bool is_mate = is_mate_copy(idx) || (idx != 0 && idx == mate_idx()); // BUG-1649: protect host's mate & guest mate copies on all guests
+    uint8_t fl = cell_logic::state_flags(F<uint8_t>(c, kDying), F<uint8_t>(c, kDead), is_prod, own, is_mate);
     if (is_prod)
         fl = cell_rivals_logic::encode_cloud_owner_flags(fl, cloud_owner);
     w.u8(fl);

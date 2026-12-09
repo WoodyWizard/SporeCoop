@@ -20,6 +20,7 @@
 #include "net/interp.h"
 #include "own_progress.h"
 #include "revive_logic.h"
+#include "rivals.h"
 #include "settings.h"
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -63,6 +64,7 @@ static double g_kill_next, g_kill_until;
 // ---- host
 static std::array<Watch, kMaxPlayers> g_watch;
 static std::array<net::Vec3, kMaxPlayers> g_watch_pos{};
+static std::array<std::array<double, kMaxPlayers>, kMaxPlayers> g_pvp_hit_at{}; // BUG-1685: [attacker][victim]
 static double g_wipe_since = -1, g_lines_next;
 static bool g_lines_open;
 // ---- guest: the host's lines
@@ -142,6 +144,7 @@ static void forget()
     g_kill_serial = 0;
     g_kill_was_baby = false;
     g_watch = {};
+    g_pvp_hit_at = {};
     g_wipe_since = -1;
     g_lines_open = false;
     g_remote.clear();
@@ -151,11 +154,31 @@ LIFECYCLE_HOOK("revive", lifecycle::kSessionEnd | lifecycle::kWorldChange, -46, 
 // registered below (kPlayerLeave, BUG-1533); with core.player_events off session_glue.cpp's leave callback calls it
 void on_player_leave(uint8_t id)
 {
+    if (id < kMaxPlayers) {
+        for (size_t i = 0; i < kMaxPlayers; ++i) {
+            g_pvp_hit_at[id][i] = 0;
+            g_pvp_hit_at[i][id] = 0;
+        }
+    }
     if (id < kMaxPlayers && g_watch[id].active) {
         H->log(M, SK_INFO, "revive: player %u left: its window ends without a price", id);
         g_watch[id] = {};
         g_lines_next = 0;
     }
+}
+
+void note_pvp_damage(uint8_t attacker, uint8_t victim)
+{
+    if (!H || attacker >= kMaxPlayers || victim >= kMaxPlayers || attacker == victim)
+        return;
+    g_pvp_hit_at[attacker][victim] = H->time_seconds();
+}
+
+static bool can_revive_pair(uint8_t helper, uint8_t victim, double now)
+{
+    bool war = creature_rivals::active() && rivals::at_war(helper, victim);
+    double last_hit = (helper < kMaxPlayers && victim < kMaxPlayers) ? g_pvp_hit_at[helper][victim] : -1.0;
+    return helper_allowed(helper, victim, war, now, last_hit);
 }
 // BUG-1533: mod state only (no game call)
 LIFECYCLE_HOOK("revive.player", lifecycle::kPlayerLeave, 10, [](const lifecycle::Ctx& c) { on_player_leave(c.player); }, false);
@@ -291,7 +314,16 @@ bool down_now(void* avatar, float& damage)
         return false;
     const double now = H->time_seconds();
     in.revive = true;
-    in.partner_here = C.peers && !C.peers().empty();
+    in.partner_here = false;
+    if (C.peers) {
+        const uint8_t my = me();
+        for (const auto& p : C.peers()) {
+            if (p.id != my && can_revive_pair(p.id, my, now)) {
+                in.partner_here = true;
+                break;
+            }
+        }
+    }
     in.host_reads = is_host() || host_reads();
     in.on_cooldown = on_cooldown(now, g_revive_cd_until, g_cooldown_fix);
     if (catch_hit(in) != Catch::Down) {
@@ -356,12 +388,21 @@ static Price charge(uint8_t v)
     Price p = price_for(in);
     switch (p.kind) {
     case kPricePool:
+        // BUG-1651: while host is in Creature Editor, game::dna() is the editor budget, not world DNA.
+        if (in_editor()) {
+            p = {};
+            break;
+        }
         game::dna_set_raw(game::dna() - p.amount); // the host's total (shared: every game follows it)
         break;
     case kPriceWallet:
-        if (v == me())
+        if (v == me()) {
+            if (in_editor()) {
+                p = {};
+                break;
+            }
             game::dna_set_raw(game::dna() - p.amount); // the host's own DNA (own wallet: nobody else's)
-        else if (C.charge_wallet)
+        } else if (C.charge_wallet)
             C.charge_wallet(v, -p.amount);
         break;
     case kPriceDebt:
@@ -486,10 +527,12 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
         net::Vec3 at = v == my ? (avatar ? game::position(avatar) : g_anchor) : peer(v)->pos;
         g_watch_pos[v] = at;
         // a standing player who is not down within reach: the host's own creature (a guest's window) or any partner
-        bool near = v != my && host_standing && net::dist(game::position(avatar), at) <= kReachM;
+        // BUG-1685: exclude War rivals and recent PvP/friendly-fire attackers from proximity auto-revive.
+        bool near = v != my && host_standing && can_revive_pair(my, v, now) &&
+                    net::dist(game::position(avatar), at) <= kReachM;
         for (const auto& p : peers)
             if (!near && p.id != v && standing(p) && !(p.id < kMaxPlayers && g_watch[p.id].active) &&
-                net::dist(p.pos, at) <= kReachM)
+                can_revive_pair(p.id, v, now) && net::dist(p.pos, at) <= kReachM)
                 near = true;
         const bool gave_up = w.gave_up;
         const Step st = step(w, near, now, kWindowS);
@@ -579,46 +622,20 @@ void tick(double now)
         return;
     }
     void* avatar = game::avatar();
-    // H10-B: host in Creature Editor: clear host's own body and broadcast empty K_LINES once so guests do not see
-    // frozen tags, while keeping active guest watches at their original timestamps (so returning early resumes without
-    // restarting a fresh 60 s timer, and expiring/giving up inside the editor resolves cleanly with no phantom DNA loss).
+    // BUG-1651: host in Creature Editor: clear host's own body and keep host_tick running with avatar=nullptr so
+    // guests can still go down, see K_LINES, and revive each other while Host designs their creature.
     if (is_host() && in_editor()) {
         if (g_body) {
             g_body = nullptr;
             g_local_id = 0;
             g_watch[me()] = {};
+            g_lines_next = 0;
         }
         g_kill_body = nullptr;
         g_kill_serial = 0;
         g_kill_was_baby = false;
-        g_wipe_since = -1;
-        if (g_lines_open)
-            send_empty_lines();
-        const uint8_t my = me();
-        for (uint8_t v = 0; v < kMaxPlayers; ++v) {
-            if (v == my)
-                continue;
-            Watch& w = g_watch[v];
-            if (!w.active)
-                continue;
-            if (!on()) {
-                w.active = false;
-                w.near_since = -1;
-                w.gave_up = false;
-                continue;
-            }
-            if (w.gave_up || now - w.begin >= kWindowS) {
-                const bool gave_up = w.gave_up;
-                const uint32_t id = w.id;
-                w.active = false;
-                w.near_since = -1;
-                w.gave_up = false;
-                (gave_up ? g_gave_up : g_expired)++;
-                send_free_expire(v, id);
-                H->log(M, SK_INFO, "revive: player %u knockout %u ended while host in editor (no price)", v, id);
-            }
-        }
-        g_lines_next = 0;
+        const std::vector<net::PlayerState> peers = C.peers ? C.peers() : std::vector<net::PlayerState>{};
+        host_tick(now, nullptr, peers);
         return;
     }
     // Host momentarily without an avatar in Creature stage (e.g. nest respawn): keep host_tick running for guests.
@@ -719,8 +736,6 @@ void on_message(uint8_t from, net::Reader& r)
     if (!r.ok() || !id || !is_host() || from == 0 || from >= kMaxPlayers)
         return;
     if (kind == K_DOWN) {
-        if (host_ed)
-            return;
         Watch& w = g_watch[from];
         if (!begin_ok(w, id))
             return;
@@ -769,7 +784,7 @@ void for_each_downed(void (*fn)(void* body, uint8_t player, float seconds, float
             if (!w.active)
                 continue;
             void* body = p == my ? g_body : C.puppet_of ? C.puppet_of(p) : nullptr;
-            if (body)
+            if (body && game::creature_listed(body))
                 fn(body, p, (float)seconds_left(w, now, kWindowS), revive_progress(w, now), user);
         }
         return;
@@ -778,7 +793,7 @@ void for_each_downed(void (*fn)(void* body, uint8_t player, float seconds, float
         if (x.until <= now)
             continue;
         void* body = x.l.player == my ? g_body : C.puppet_of ? C.puppet_of(x.l.player) : nullptr;
-        if (body)
+        if (body && game::creature_listed(body))
             fn(body, x.l.player, (float)(x.until - now), x.l.revive / 100.f, user);
     }
 }

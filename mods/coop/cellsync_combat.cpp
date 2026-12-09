@@ -155,9 +155,18 @@ extern bool rivals_wscale_puppet_unsafe(uint8_t* pup);
 void puppet_poison(float dt)
 {
     uint8_t* g = G();
-    if (!g_fix_puppet_poison || !a_PoisonStep || !is_host() || !in_cell() || !g || !(dt > 0.f) || dt > 1.f)
+    bool host = is_host();
+    // BUG-1649: in Cell Rivals (or FF) while Host is in Editor or diverged (guest in g_solo),
+    // run puppet poison clouds locally for live peer puppets at compatible scale so G1 <-> G2 poison works.
+    bool guest_solo = is_guest() && g_solo && (rivals_active() || cell_ff_on());
+    if (!g_fix_puppet_poison || !a_PoisonStep || (!host && !guest_solo) || !in_cell() || !g || !(dt > 0.f) || dt > 1.f)
         return;
-    for (int id = 1; id < 4; id++) {
+    uint8_t my_id = (C.sess && C.sess->connected()) ? C.sess->my_id() : 0;
+    for (int id = 0; id < 4; id++) {
+        if (id == (int)my_id)
+            continue;
+        if (host && id == 0)
+            continue;
         uint8_t* pc = puppet_cell(id);
         if (!pc || F<uint8_t>(pc, kDead) || F<uint8_t>(pc, kDying) || !F<uint32_t>(pc, kModelKey))
             continue;
@@ -202,7 +211,7 @@ char g_own_hit_last[160] = "-";                // tests: the last hit our cell t
 uint32_t g_own_hits_n;                         // tests (BUG-1243): DamageCell calls on our own cell by another cell
 bool players_hurt_each_other()
 {
-    return settings::on(settings::kFriendlyFire) || spaceext::rivals() || pfind::g_test_rivals;
+    return settings::on(settings::kFriendlyFire) || rivals_active() || pfind::g_test_rivals;
 }
 
 // BUG-0899: extend all.friendly_fire to Cell stage direct combat (bites, mouth chunks, spikes, electric, breaks).
@@ -292,6 +301,7 @@ bool send_pvp_hit(int target_id, int dmg, int type)
         w.u32(0xFFFFFFFFu);
         w.u8((uint8_t)d);
         w.u8((uint8_t)type);
+        w.u8(0); // BUG-1685: attacker ID (host = 0) so victim excludes killer from proximity auto-revive
         C.sess->send_reliable_to((uint8_t)target_id, net::MSG_CELL_HIT, w);
     } else {
         w.u32(cell_logic::encode_pvp_target((uint8_t)target_id));
@@ -327,12 +337,17 @@ static void note_foreign_hit(uint8_t* att)
 
 // tests (BUG-0716): the poison clouds our avatar's poison part makes (0xE76660, cdecl void(cell* maker, int size, ...))
 Cloud_t o_Cloud;
-// host (BUG-0799): a partner's puppet whose player is knocked out
+// host/guest (BUG-0799, BUG-1649): a partner's puppet whose player is knocked out
 static bool ko_puppet(uint8_t* c)
 {
-    if (!is_host() || !modes::cell_is_puppet(c))
+    if (!modes::cell_is_puppet(c))
         return false;
-    for (int id = 1; id < 8; id++)
+    if (C.puppet_owner) {
+        int po = C.puppet_owner(c);
+        if (po >= 0)
+            return guest_knocked_out((uint32_t)po);
+    }
+    for (int id = 0; id < 8; id++)
         if (puppet_cell(id) == c)
             return guest_knocked_out((uint32_t)id);
     return false;
@@ -365,8 +380,9 @@ void SK_CDECL h_Cloud(uint8_t* maker, int size, void* at)
         return;
     }
     uint32_t live0 = G() ? F<uint32_t>(G(), 0x1C + 0xC) : 0;
-    // BUG-0958 (host): the cells this cloud of a partner's puppet adds are that partner's
-    bool partner = g_fix_partner_poison && is_host() && in_cell() && maker && modes::cell_is_puppet(maker);
+    // BUG-0958 / BUG-1649: the cells this cloud of a partner's puppet adds are that partner's (host or guest in g_solo)
+    bool partner = g_fix_partner_poison && (is_host() || (is_guest() && g_solo)) && in_cell() && maker &&
+                   modes::cell_is_puppet(maker);
     std::unordered_set<uint32_t> before;
     if (partner)
         for_each_cell([&](uint8_t*, uint32_t idx) { before.insert(idx); });
@@ -377,14 +393,25 @@ void SK_CDECL h_Cloud(uint8_t* maker, int size, void* at)
                 uint8_t* c = modes::cell_at(it->first);
                 it = c && F<uint8_t>(c, 0x110) ? std::next(it) : g_partner_clouds.erase(it);
             }
-        uint8_t owner = 0; // BUG-1513: whose puppet made it
-        for (int id = 1; id < 8 && !owner; id++)
-            if (puppet_cell(id) == maker)
-                owner = (uint8_t)id;
-        for_each_cell([&](uint8_t* c, uint32_t idx) {
-            if (!before.count(idx) && c != maker)
-                g_partner_clouds[idx] = owner;
-        });
+        uint8_t owner = 255; // BUG-1513 / BUG-1649: whose puppet made it
+        if (C.puppet_owner) {
+            int po = C.puppet_owner(maker);
+            if (po >= 0 && po < 8)
+                owner = (uint8_t)po;
+        }
+        if (owner == 255) {
+            for (int id = 0; id < 8; id++)
+                if (puppet_cell(id) == maker) {
+                    owner = (uint8_t)id;
+                    break;
+                }
+        }
+        if (owner != 255) {
+            for_each_cell([&](uint8_t* c, uint32_t idx) {
+                if (!before.count(idx) && c != maker)
+                    g_partner_clouds[idx] = owner;
+            });
+        }
     }
     if (in_cell() && maker && modes::cell_is_puppet(maker)) {
         g_n.puppet_clouds++; // host (BUG-0716): a partner's cloud (puppet_poison, or the game's own poison step)
@@ -569,7 +596,8 @@ bool SK_CDECL h_DamageCell(uint8_t* victim, uint8_t* attacker, const float* dir,
         auto mm = am != g_host_of.end() ? g_mirrors.find(am->second) : g_mirrors.end();
         bool mirror_product = mm != g_mirrors.end() && mm->second.product;
         bool mirror_own = mm != g_mirrors.end() && mm->second.own_product; // BUG-1513
-        bool partner_cloud = is_host() && g_partner_clouds.count(F<uint32_t>(attacker, 0)) && F<uint8_t>(attacker, 0x110);
+        bool partner_cloud = (is_host() || (is_guest() && g_solo)) && g_partner_clouds.count(F<uint32_t>(attacker, 0)) &&
+                             F<uint8_t>(attacker, 0x110);
         const char* k = kind_of(attacker);
         g_own_hits_n++;
         snprintf(g_own_hit_last, sizeof g_own_hit_last, "%s_c%u_type=%d_%s%s_hp=%d", k, F<uint32_t>(attacker, 0), type,
@@ -586,7 +614,7 @@ bool SK_CDECL h_DamageCell(uint8_t* victim, uint8_t* attacker, const float* dir,
             uint8_t my_id = (C.sess && C.sess->connected()) ? C.sess->my_id() : 0;
             bool has_owner = false;
             uint8_t cloud_owner = 255;
-            if (is_host() && partner_cloud) {
+            if ((is_host() || (is_guest() && g_solo)) && partner_cloud) {
                 auto pc_it = g_partner_clouds.find(F<uint32_t>(attacker, 0));
                 if (pc_it != g_partner_clouds.end()) {
                     has_owner = true;
@@ -607,6 +635,8 @@ bool SK_CDECL h_DamageCell(uint8_t* victim, uint8_t* attacker, const float* dir,
                 return false;
             }
             g_n.partner_poison_taken++;
+            if (has_owner && cloud_owner != my_id && cloud_owner < 8)
+                note_ff_attacker(cloud_owner); // BUG-1685: poison FF attacker cannot auto-revive victim
             if (rivals_active() && has_owner && rivals::valid_player(cloud_owner) && cloud_owner != my_id) {
                 rivals_poison_pvp = true;
                 rivals_poison_owner = cloud_owner;
@@ -712,13 +742,22 @@ static void chunk(Chunk_t orig, uint32_t eater, uint32_t victim, uint32_t a, uin
         g_n.own_chunks++;
     auto it = is_guest() ? g_host_of.find(victim) : g_host_of.end();
     if (g_mirror_fixes && it != g_host_of.end() && e == avatar()) {
+        double now = H ? H->time_seconds() : 0.0;
+        // BUG-1686: prevent infinite chunk-eating on a mirrored cell while waiting for host removal
+        if (F<uint8_t>(v, kDead) || F<uint8_t>(v, kDying) ||
+            (g_fix_eat_once && (g_eaten.has(it->second, now) || g_chunk_killed.has(it->second, now))))
+            return;
+        if (!g_chunk_cd.first(it->second, now, g_fix_eat_once))
+            return;
         int dmg = a_GetDamage ? skg::cdecl_call<int>(a_GetDamage, e, v) : 1;
         send_hit(it->second, dmg, 6);
         g_n.chunks_sent++;
         // the bite shows here (food, health ring, push), but the mirror does not die here
         int hp = F<int>(v, kHp);
-        if (hp - dmg < 1)
+        if (hp - dmg <= 0) {
+            g_chunk_killed.first(it->second, now, g_fix_eat_once);
             F<int>(v, kHp) = dmg + 1;
+        }
         orig(eater, victim, a, b, dt);
         F<int>(v, kHp) = std::max(1, hp - dmg);
         return;
@@ -1095,16 +1134,46 @@ void SK_CDECL h_EatFood(uint32_t eater, uint32_t food, void* ref, float dt)
 // +4 the other (B), +8 kind. Kinds 9 / 10 of our knocked-out avatar as the eater become kind 1 (contact push only).
 ExecInter_t o_ExecInter;
 uintptr_t a_ExecInter;
+static cell_logic::Once g_interact_cd(0.35);
+
 void SK_CDECL h_ExecInter(uint32_t* in, float dt)
 {
-    if (g_fix_ko_no_swallow && g_downed && in && (in[2] == 9 || in[2] == 10) && in_cell() && avatar() &&
-        in[0] == avatar_idx()) {
+    if (in && in_cell() && avatar() && in[0] == avatar_idx() &&
+        cell_logic::ko_blocks_exec_inter(g_fix_ko_no_swallow, g_downed, in[2], true)) {
+        // BUG-0746 / BUG-1685: a knocked-out cell cannot swallow, bite, spike, pierce, grab or collect tokens
         g_n.ko_swallows_blocked++;
         uint32_t k = in[2];
         in[2] = 1;
         o_ExecInter(in, dt);
         in[2] = k;
         return;
+    }
+    // BUG-1656: relay guest ExecuteInteraction kinds 0x06 (spike bud), 0x14 (epic weak part), 0x15 (special grab)
+    // when acting on a host mirror cell. For kind 0x06, downgrade locally to contact push (1) so the guest does not
+    // spawn an orphan local bud outside g_host_of (the host spawns the real bud and mirrors it back).
+    if (is_guest() && !g_solo && in && in_cell() && avatar() && !g_downed && in[0] == avatar_idx() &&
+        (in[2] == 0x06u || in[2] == 0x14u || in[2] == 0x15u)) {
+        auto it = g_host_of.find(in[1]);
+        if (it != g_host_of.end()) {
+            uint32_t key = (it->second << 5) ^ in[2];
+            double now = H ? H->time_seconds() : 0.0;
+            if (g_interact_cd.first(key, now, true)) {
+                float hit_pos[3], normal[3];
+                memcpy(hit_pos, in + 6, sizeof hit_pos);
+                memcpy(normal, in + 9, sizeof normal);
+                send_cell_interact((uint8_t)in[2], it->second, in[3], in[4], hit_pos, normal);
+            }
+            if (in[2] == 0x06u) {
+                uint8_t* av = avatar();
+                if (av && a_CellPlayAnim && F<uint32_t>(av, 0x248))
+                    skg::cdecl_call<float>(a_CellPlayAnim, av, 0, 0x1C, F<int>(av, 0x1B0));
+                uint32_t k = in[2];
+                in[2] = 1;
+                o_ExecInter(in, dt);
+                in[2] = k;
+                return;
+            }
+        }
     }
     // BUG-0899: when a partner's puppet collides with our avatar under friendly fire, downgrade its attack
     // interaction here to a plain contact push (1); the partner's own machine decides and sends MSG_CELL_HIT.

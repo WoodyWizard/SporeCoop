@@ -88,6 +88,7 @@ size_t sent_cap(int id);
 float scale_now(); // BUG-0606: the own game's world scale G+0x514C in Cell (sync-check), 0 outside Cell or when not sane
 extern unsigned g_partner_scaled; // tests (BUG-1512, coop.cpp partners()): partner poses converted to our world scale
 bool rivals_active(); // WP-R2 (BUG-1546): Cell stage Rivals mode is active on this connected session
+bool downed();        // BUG-1685: local player is currently Knocked Out in Cell stage
 bool borrow_active(); // true while `coop.pool borrow <part>` has temporarily swapped/grafted the avatar cell model
 
 } // namespace cellsync

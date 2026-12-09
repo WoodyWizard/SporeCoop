@@ -1,6 +1,9 @@
 #include "nest.h"
+#include "call_guard.h"
 #include "creature_rivals.h"
+#include "drama.h"
 #include "lifecycle.h"
+#include "revive.h"
 
 #include <windows.h>
 
@@ -86,7 +89,7 @@ static uint32_t g_family_tx, g_own_bound, g_family_made, g_own_placed;
 
 static bool egg_stage() { return game::in_creature_stage() || game::mode_id() == modes::kTribe; }
 
-constexpr uint8_t kKindSnap = 0, kKindEat = 1;
+constexpr uint8_t kKindSnap = 0, kKindEat = 1, kKindMigrate = 2, kKindMateCall = 3; // BUG-1659: Together migration & Guest mating call
 constexpr int kMaxSnap = 20;           // eggs per snapshot (49 bytes each, one packet)
 constexpr float kEggRelevance = 110.f; // m around a guest (the NPCs' relevance)
 // Tribe (BUG-0474): a player is a pointer that roams the small map; the camera sees the nests far from it (lane 9:
@@ -94,7 +97,108 @@ constexpr float kEggRelevance = 110.f; // m around a guest (the NPCs' relevance)
 constexpr float kEggRelevanceTribe = 400.f;
 constexpr double kSnapInterval = 1.0, kStale = 3.5;
 
-static uintptr_t a_NounGet, a_CreateInstance, a_DestroyInstance, a_SetState, a_Snap, a_Surface, a_PlanetGet;
+static uintptr_t a_NounGet, a_CreateInstance, a_DestroyInstance, a_SetState, a_Snap, a_Surface, a_PlanetGet, a_PostStim;
+
+// BUG-1652 / BUG-1685: cEgg::SetState hook blocks Host from eating Neutral/Allied Guest home-nest eggs in Rivals
+// and blocks eating eggs while knocked out.
+typedef void(SK_THISCALL* EggSetState_t)(void*, int);
+static EggSetState_t o_SetState;
+static bool g_in_egg_set = false;
+CALL_GUARD("nest.egg_set", g_in_egg_set);
+
+static void call_set_state(void* egg, int state)
+{
+    if (!egg)
+        return;
+    callguard::Hold guard(g_in_egg_set);
+    if (o_SetState)
+        o_SetState(egg, state);
+    else if (a_SetState)
+        thiscall<void>(a_SetState, egg, state);
+}
+
+static bool is_host();
+static bool is_guest();
+
+static void SK_THISCALL h_SetState(void* egg, int state)
+{
+    if (!g_in_egg_set && state == 4 && egg && skg::readable(egg, kEggHerd + 4)) {
+        if (revive::down())
+            return; // BUG-1685: knocked-out player cannot eat/break eggs
+        // BUG-1652: protect Neutral/Allied Guest home-nest eggs from Host eating them natively in Creature Rivals.
+        if (is_host() && creature_rivals::active() && game::in_creature_stage()) {
+            void* herd = field<void*>(egg, kEggHerd);
+            uint8_t owner = herd ? creature_rivals::herd_owner(herd) : 255;
+            if (owner >= 1 && owner < 8 && !creature_rivals::allow_pvp_damage(0, owner, true)) {
+                if (H && M)
+                    H->log(M, SK_INFO, "nest: blocked Host eating Neutral/Allied player %u home-nest egg (BUG-1652)",
+                           (unsigned)owner);
+                return;
+            }
+        }
+    }
+    o_SetState(egg, state);
+}
+
+// BUG-1659: Together-mode nest migration sync via CreatureGame_JoinNestHerd (0x00D40C70).
+typedef bool(SK_CDECL* JoinNestHerd_t)(void*);
+static JoinNestHerd_t o_JoinNestHerd;
+static bool g_in_join_nest = false;
+CALL_GUARD("nest.join_nest", g_in_join_nest);
+
+static void send_migrate(const net::Vec3& pos, int except = -1)
+{
+    if (!C.sess)
+        return;
+    net::Writer w;
+    w.u8(kKindMigrate);
+    w.f32(pos.x);
+    w.f32(pos.y);
+    w.f32(pos.z);
+    if (is_host()) {
+        for (const auto& p : C.sess->players())
+            if (p.id != 0 && (int)p.id != except)
+                C.sess->send_reliable_to(p.id, net::MSG_NEST, w);
+    } else if (is_guest()) {
+        C.sess->send_reliable_to(0, net::MSG_NEST, w);
+    }
+}
+
+static bool SK_CDECL h_JoinNestHerd(void* nestObj)
+{
+    bool ok = o_JoinNestHerd(nestObj);
+    if (ok && !g_in_join_nest && nestObj && game::in_creature_stage() && !creature_rivals::active() &&
+        (is_host() || is_guest())) {
+        net::Vec3 pos{};
+        if (game::object_position(nestObj, pos)) {
+            send_migrate(pos);
+            if (H && M)
+                H->log(M, SK_INFO, "nest: Together nest migration at (%.1f %.1f %.1f) synced (BUG-1659)", pos.x, pos.y,
+                       pos.z);
+        }
+    }
+    return ok;
+}
+
+// BUG-1659 / BUG-1685: BT_MatingCallTick (0x00D8ECB0) hook blocks Mating Call while knocked out and relays
+// Guest mating call to Host so Host's nest mate reacts with hearts & approaches Guest's puppet.
+typedef int(SK_CDECL* MatingCallTick_t)(void*, uint32_t, uint32_t, uint8_t, uint32_t, int*);
+static MatingCallTick_t o_MatingCallTick;
+static int SK_CDECL h_MatingCallTick(void* c, uint32_t a2, uint32_t a3, uint8_t a4, uint32_t a5, int* state)
+{
+    if (c && c == game::avatar() && revive::down())
+        return 0; // BUG-1685: knocked-out player cannot trigger Mating Call
+    if (is_guest() && c && c == game::avatar() && state && state[1] == 0 && game::in_creature_stage() && C.sess) {
+        net::Vec3 p = game::position(c);
+        net::Writer w;
+        w.u8(kKindMateCall);
+        w.f32(p.x);
+        w.f32(p.y);
+        w.f32(p.z);
+        C.sess->send_reliable_to(0, net::MSG_NEST, w);
+    }
+    return o_MatingCallTick(c, a2, a3, a4, a5, state);
+}
 
 // the surface under / over q on its radial line, as cEgg_SnapToGround finds it (the terrain or a collision
 // object over it: the nest mound, a rock; only where the collision is loaded, near the camera)
@@ -251,7 +355,7 @@ static void* make_mirror(const HostEgg& e, Mirror& m)
     }
     place_mirror(m, e.pos);
     if (e.state == 3 || e.state == 4)
-        thiscall<void>(a_SetState, o, (int)e.state);
+        call_set_state(o, (int)e.state);
     m.state = e.state;
     g_made++;
     g_family_made += e.family;
@@ -449,7 +553,7 @@ static bool own_family_egg(const HostEgg& e)
         if (game::object_alive(o) && game::object_serial(o) == it->second.serial && !IsBadReadPtr(o, 0x228)) {
             int st = field<int>(o, kEggState);
             if ((e.state == 3 || e.state == 4) && st != 3 && st != 4)
-                thiscall<void>(a_SetState, o, (int)e.state); // hatched or eaten on the host
+                call_set_state(o, (int)e.state); // hatched or eaten on the host
             net::Vec3 q;
             OwnEgg& b = it->second;
             if (st != 3 && st != 4 && game::object_position(o, q) &&
@@ -558,7 +662,7 @@ static void on_snapshot(net::Reader& r, double now)
             place_mirror(m, e.pos);
         if (e.state != m.state && (e.state == 3 || e.state == 4)) { // hatched or eaten on the host
             if (field<int>(m.egg, kEggState) != e.state)
-                thiscall<void>(a_SetState, m.egg, (int)e.state);
+                call_set_state(m.egg, (int)e.state);
             m.state = e.state;
         }
     }
@@ -608,7 +712,7 @@ static void on_eat(uint8_t from, net::Reader& r)
                     g_last_snap_tx = 0;
                 return;
             }
-            thiscall<void>(a_SetState, o, 4); // what the game's eat node does to the egg
+            call_set_state(o, 4); // what the game's eat node does to the egg
             g_eats_applied++;
             H->log(M, SK_INFO, "nest: player %u ate egg %u", from, id);
             return;
@@ -706,6 +810,69 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         on_snapshot(r, H->time_seconds());
     else if (kind == kKindEat && is_host())
         on_eat(from, r);
+    else if (kind == kKindMigrate && !creature_rivals::active() && game::in_creature_stage() && o_JoinNestHerd) {
+        net::Vec3 pos{r.f32(), r.f32(), r.f32()};
+        if (!r.ok() || !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
+            return;
+        if (is_host() && from != 0)
+            send_migrate(pos, from); // relay to other Guests
+        else if (!is_host() && from != 0)
+            return;
+        void* nestObj = game::find_object(kNestNoun, pos, 15.f);
+        if (nestObj && skg::readable(nestObj, 0x12C)) {
+            void* nh = field<void*>(nestObj, 0x128);
+            if (nh && nh != game::avatar_herd()) {
+                callguard::Hold guard(g_in_join_nest);
+                o_JoinNestHerd(nestObj);
+                if (H && M)
+                    H->log(M, SK_INFO, "nest: applied Together nest migration from player %u at (%.1f %.1f %.1f) (BUG-1659)",
+                           (unsigned)from, pos.x, pos.y, pos.z);
+            }
+        }
+    } else if (kind == kKindMateCall && is_host() && from != 0 && game::in_creature_stage()) {
+        net::Vec3 pos{r.f32(), r.f32(), r.f32()};
+        if (!r.ok() || !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
+            return;
+        // BUG-1659: Guest mating call triggers heart VFX & stimulus 0x800 on Host's nest mate / nearest family creature.
+        void* mate = drama::mate();
+        void* target_herd = creature_rivals::active() ? creature_rivals::player_herd(from) : game::avatar_herd();
+        void* best = nullptr;
+        float best_d = 45.f;
+        if (mate && game::creature_listed(mate) && !game::is_dead(mate)) {
+            float d = net::dist(game::position(mate), pos);
+            if (d < best_d && (!target_herd || game::herd_of(mate) == target_herd)) {
+                best = mate;
+                best_d = d;
+            }
+        }
+        if (!best && target_herd && skg::readable(target_herd, 0x48)) {
+            void** mb = field<void**>(target_herd, 0x40);
+            void** me = field<void**>(target_herd, 0x44);
+            for (void** it = mb; mb && me > mb && it < me && it - mb < 32; ++it) {
+                void* c = *it;
+                if (!c || c == game::avatar() || game::is_puppet(c) || !game::creature_listed(c) || game::is_dead(c))
+                    continue;
+                float d = net::dist(game::position(c), pos);
+                if (d < best_d) {
+                    best = c;
+                    best_d = d;
+                }
+            }
+        }
+        if (best && skg::readable(best, 0xB50)) {
+            // Find Guest's puppet near `pos` as the stimulus sender so the mate turns/walks to Guest.
+            void* sender = nullptr;
+            for (void* p : game::puppets())
+                if (p && game::creature_listed(p) && net::dist(game::position(p), pos) < 20.f) {
+                    sender = p;
+                    break;
+                }
+            uint8_t* ai = field<uint8_t*>(best, 0xB4C);
+            if (ai && a_PostStim)
+                skg::thiscall<void>(a_PostStim, ai + 8, 0x800u, 0u, 10.0f, sender);
+            game::start_effect(best, {0x4EC6CD85u, 0x4EC6CD85u, 2, false}); // answering mate hearts VFX
+        }
+    }
 }
 
 void on_session_end() { clear_mirrors(); }
@@ -842,7 +1009,7 @@ static int c_nest(void*, int argc, const char* const* argv, SkOut* out)
             &o);
         ok = o == nullptr;
         if (ok)
-            thiscall<void>(a_SetState, (void*)strtoul(argv[2], nullptr, 16), 4);
+            call_set_state((void*)strtoul(argv[2], nullptr, 16), 4);
         H->out_printf(out, ok ? "eaten\n" : "no such egg\n");
         return ok ? 0 : 1;
     }
@@ -1011,6 +1178,13 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
     a_Snap = H->sym("SporeCoop::cEgg_SnapToGround");
     a_Surface = H->sym("SporeCoop::cPlanetModel_SurfacePoint");
     a_PlanetGet = H->sym("Simulator::cPlanetModel::Get");
+    a_PostStim = H->sym("SporeCoop::BT_PostStimulus");
+    if (a_SetState)
+        H->hook_create(M, (void*)a_SetState, (void*)h_SetState, (void**)&o_SetState);
+    if (uintptr_t a = H->sym("SporeCoop::CreatureGame_JoinNestHerd"))
+        H->hook_create(M, (void*)a, (void*)h_JoinNestHerd, (void**)&o_JoinNestHerd);
+    if (uintptr_t a = H->sym("SporeCoop::BT_MatingCallTick"))
+        H->hook_create(M, (void*)a, (void*)h_MatingCallTick, (void**)&o_MatingCallTick);
     savestrip::add_filter(savestrip_filter); // BUG-0384: the guest's egg mirrors are not its world
     H->command_add(M, "coop.nest", "coop.nest [objs [r]|herds|herd <h>|kill <h> <n>|respawn <h> <ms>|target <h> <n>|hatch <egg> <ms>|eat <egg>|look x y z [d]] - eggs at the nests (BUG-0384)", c_nest,
                    nullptr, SK_CMD_MAIN_THREAD);

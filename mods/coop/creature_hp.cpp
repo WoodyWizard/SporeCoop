@@ -284,6 +284,21 @@ static void* g_party_species[8];
 static void* g_own_avatar_species = nullptr;
 static int g_party_n = 0;
 static uint32_t g_party_answers = 0;
+LIFECYCLE_STATE("creature_hp.party_species", lifecycle::kSession | lifecycle::kWorld, nullptr,
+                [] {
+                    for (auto& s : g_party_species)
+                        s = nullptr;
+                    g_own_avatar_species = nullptr;
+                    g_party_n = 0;
+                },
+                []() -> size_t { return (size_t)g_party_n + (g_own_avatar_species ? 1u : 0u); });
+
+// BUG-1674: validate puppet pointers against the live creature list before dereferencing.
+static void* live_puppet(uint8_t id)
+{
+    void* p = C.puppet_of ? C.puppet_of(id) : nullptr;
+    return (p && game::creature_listed(p) && game::is_puppet(p)) ? p : nullptr;
+}
 
 // BUG-0462 follow-up: the hook answered "player species" for the partners' species in every caller of vt 0xD0;
 // the family / hatchling / pack / nest code reads the same predicate, and a guest's hatchling no longer stepped
@@ -298,25 +313,28 @@ static bool SK_THISCALL h_IsPlayerSpecies(void* c)
 {
     uintptr_t ret = (uintptr_t)__builtin_return_address(0);
     bool r = o_IsPlayerSpecies(c);
-    if (r || !g_party_n || !c)
+    if (!c)
+        return r;
+    bool in_mode = (ret >= g_mode_lo && ret < g_mode_hi);
+    // BUG-1678 / EARLY-12: in Creature Rivals, evaluate CreatureSocialMode BEFORE `if (r)` so a Guest
+    // never treats Host's home-nest species (native player_species()) as Guest's own species.
+    if (in_mode && creature_rivals::active() && g_own_avatar_species) {
+        void* sp = skg::readable(c, game::kSpeciesOff + 4) ? *(void**)((uint8_t*)c + game::kSpeciesOff) : nullptr;
+        if (sp == g_own_avatar_species) {
+            if (!r)
+                g_party_answers++;
+            return true;
+        }
+        return false;
+    }
+    if (r || !g_party_n)
         return r;
     bool in_rel = (ret >= g_rel_lo && ret < g_rel_hi);
-    bool in_mode = (ret >= g_mode_lo && ret < g_mode_hi);
     if (!in_rel && !in_mode) {
         g_party_other_callers++;
         return r;
     }
     void* sp = *(void**)((uint8_t*)c + game::kSpeciesOff);
-    // EARLY-12: in Creature Rivals, CreatureSocialMode must never treat a rival's species as our own
-    // player species; GetRelationship still needs all player puppets so wild NPCs use archetype tuning
-    // instead of the wild diet/size terror formula (player-vs-player pairs are handled by override_relationship).
-    if (in_mode && creature_rivals::active()) {
-        if (sp && sp == g_own_avatar_species) {
-            g_party_answers++;
-            return true;
-        }
-        return false;
-    }
     for (int i = 0; i < g_party_n; i++)
         if (sp == g_party_species[i]) {
             g_party_answers++;
@@ -340,14 +358,14 @@ void tick()
                     return;
             g_party_species[n++] = sp;
         };
-        add(game::avatar());
-        if (n > 0)
-            g_own_avatar_species = g_party_species[0];
+        void* av = game::avatar();
+        if (av && skg::readable(av, game::kSpeciesOff + 4))
+            g_own_avatar_species = skg::field<void*>(av, game::kSpeciesOff);
+        add(av);
         if (C.puppet_of)
             for (uint8_t id = 0; id < 8; id++)
-                if (void* p = C.puppet_of(id))
-                    if (game::is_puppet(p))
-                        add(p);
+                if (void* p = live_puppet(id))
+                    add(p);
     }
     g_party_n = n;
 }
@@ -396,6 +414,8 @@ static uintptr_t a_CmdStim, a_CanDefend;
 static constexpr float kDefendRange = 80.f; // (the game's relay has no range; PosseMemberCanDefend decides)
 static uint32_t g_defends, g_defend_posts;
 static std::unordered_map<uint64_t, double> g_defend_at; // (attacker, victim_pid) -> last defend stimulus time
+LIFECYCLE_STATE("creature_hp.defend_at", lifecycle::kSession | lifecycle::kWorld, nullptr, [] { g_defend_at.clear(); },
+                []() -> size_t { return g_defend_at.size(); });
 
 static uint8_t rivals_pack_member_owner(void* c)
 {
@@ -485,6 +505,30 @@ void pack_defend(void* puppet, void* attacker, uint8_t victim_pid)
                              attacker, (uint32_t)0);
         n++;
     }
+    // BUG-1687: in Creature Rivals, Guest's home family nestmates also defend Guest against wild predators
+    // (or War rivals) attacking Guest near their own nest.
+    if (crivals) {
+        if (void* herd = creature_rivals::player_herd(victim_pid); herd && skg::readable(herd, 0x48)) {
+            void** hb = skg::field<void**>(herd, 0x40);
+            void** he = skg::field<void**>(herd, 0x44);
+            for (void** m = hb; hb && he > hb && m < he && m - hb < 32; ++m) {
+                void* c = *m;
+                if (!c || c == attacker || c == puppet || !game::creature_listed(c) || game::is_dead(c) ||
+                    game::pack_member(c) || net::dist(game::position(c), at) > kDefendRange)
+                    continue;
+                if (att_owner != 255 &&
+                    (att_owner == victim_pid || rivals::allied(victim_pid, att_owner) ||
+                     !creature_rivals::allow_pvp_damage(victim_pid, att_owner, true)))
+                    continue;
+                uint8_t* ai = skg::readable(c, 0xB50) ? skg::field<uint8_t*>(c, 0xB4C) : nullptr;
+                if (!ai || IsBadReadPtr(ai, 0x200))
+                    continue;
+                skg::thiscall<void*>(a_CmdStim, c, 0x10u, 0u, 0x20030030u, 0x40040000u, 0x7F7FFFFFu, 0x100000u, 0u, 0u,
+                                     0u, attacker, (uint32_t)0);
+                n++;
+            }
+        }
+    }
     if (n) {
         g_defends++;
         g_defend_posts += n;
@@ -508,8 +552,8 @@ static Lent lend_tuning()
     if (!tun || !C.puppet_of)
         return l;
     for (uint8_t id = 1; id < 8 && l.n < 8; id++)
-        if (void* p = C.puppet_of(id))
-            if (game::is_puppet(p) && !skg::field<void*>(p, 0xE84)) {
+        if (void* p = live_puppet(id))
+            if (skg::readable(p, 0xE88) && !skg::field<void*>(p, 0xE84)) {
                 skg::field<void*>(p, 0xE84) = tun;
                 l.p[l.n++] = p;
             }
@@ -520,7 +564,7 @@ static void give_back(const Lent& l)
     void* av = game::avatar();
     void* tun = av ? skg::field<void*>(av, 0xE84) : nullptr;
     for (int i = 0; i < l.n; i++)
-        if (skg::field<void*>(l.p[i], 0xE84) == tun)
+        if (game::creature_listed(l.p[i]) && skg::readable(l.p[i], 0xE88) && skg::field<void*>(l.p[i], 0xE84) == tun)
             skg::field<void*>(l.p[i], 0xE84) = nullptr;
 }
 bool drop_partner_hit(void* npc)
@@ -573,8 +617,8 @@ std::string status()
     }
     if (C.puppet_of)
         for (uint8_t id = 0; id < 8; id++) {
-            void* p = C.puppet_of(id);
-            if (!p || !game::is_puppet(p))
+            void* p = live_puppet(id);
+            if (!p)
                 continue;
             auto it = g_puppets.find(p);
             snprintf(b, sizeof b, "puppet %u: hp=%.2f/%.2f reported=%.2f/%.2f scale=%.3f\n", id, game::health(p),
@@ -615,14 +659,14 @@ static std::string pack()
         int from = 0;
         if (C.puppet_of)
             for (uint8_t id = 1; id < 8; id++)
-                if (void* p = C.puppet_of(id))
+                if (void* p = live_puppet(id))
                     from += stimuli_from(c, p);
         void* av = game::avatar();
         float dp = -1;
         if (C.puppet_of)
             for (uint8_t id = 1; id < 8; id++)
-                if (void* p = C.puppet_of(id))
-                    if (game::is_puppet(p) && (dp < 0 || net::dist(game::position(c), game::position(p)) < dp))
+                if (void* p = live_puppet(id))
+                    if (dp < 0 || net::dist(game::position(c), game::position(p)) < dp)
                         dp = net::dist(game::position(c), game::position(p));
         snprintf(line, sizeof line, "pack %p hp=%.2f from_partner=%d dead=%d target=%p d_avatar=%.1f d_puppet=%.1f\n", c,
                  game::health(c), from, (int)game::is_dead(c), skg::field<void*>(c, 0xE7C),
@@ -879,9 +923,8 @@ static int c_sneak(void*, int argc, const char* const* argv, SkOut* out)
         line("own", -1, av);
     if (C.puppet_of)
         for (uint8_t id = 0; id < 8; id++)
-            if (void* p = C.puppet_of(id))
-                if (game::is_puppet(p))
-                    line("puppet", id, p);
+            if (void* p = live_puppet(id))
+                line("puppet", id, p);
     H->out_printf(out, "%s", s.c_str());
     return 0;
 }
