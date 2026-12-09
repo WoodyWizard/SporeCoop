@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iterator>
 #include <map>
 #include <set>
@@ -628,5 +629,235 @@ inline uint32_t planet_name_seed(uint32_t star_seed, uint32_t seq, uint32_t kind
     h = (h ^ (h >> 16)) * 0x27D4EB2Du;
     return (h ^ (h >> 15)) | 1u;
 }
+
+// ---------------- Space wire & tool validation (BUG-1695, BUG-1699, BUG-1702) ----------------
+// Real Spore noun IDs and Object::Cast type IDs verified against GOG 2024 SporeApp.exe.
+constexpr uint32_t kCityNoun = 0x018C43E8u;
+constexpr uint32_t kUfoNoun = 0x018EBADCu;
+constexpr uint32_t kCityHallNoun = 0x018EA1EBu;
+constexpr uint32_t kHouseNoun = 0x018EB106u;
+constexpr uint32_t kFactoryNoun = 0x018EA2CCu;
+constexpr uint32_t kEntertainmentNoun = 0x01A56ABAu;
+constexpr uint32_t kBuildingNoun = 0x070703B3u;
+constexpr uint32_t kTurretNoun = 0x0436F342u;
+constexpr uint32_t kCreatureNoun = 0x018EB45Eu;
+constexpr uint32_t kCitizenNoun = 0x018EB4B7u;
+constexpr uint32_t kVehicleNoun = 0x018C6DE8u;
+constexpr uint32_t kTribeHutNoun = 0x01E4DAAEu;
+constexpr uint32_t kTribeToolNoun = 0x018C8F0Cu;
+constexpr uint32_t kPlanetaryArtifactNoun = 0x02DD8C42u;
+constexpr uint32_t kBundleNoun = 0x018C431Cu;
+constexpr uint32_t kFruitNoun = 0x02C9CC91u;
+constexpr uint32_t kOrnamentNoun = 0x018C88E4u;
+constexpr uint32_t kPropNoun = 0x03A2511Eu;
+constexpr uint32_t kCityType = 0xEE9B2232u;
+constexpr uint32_t kCombatantType = 0x013F94D4u;
+
+constexpr uint32_t kColonyOpSell = 0x035DA7E9u;
+constexpr uint32_t kColonyOpDemolish = 0x035EEE4Du;
+constexpr uint32_t kColonyOpRepairHall = 0x03E7DE8Fu;
+constexpr uint32_t kColonyOpDestroyHall = 0x03E7DE95u;
+
+// Whitelist of cSpaceToolData::mStrategyID (+0x178) values for combat weapon/beam/AoE visuals.
+// Non-weapon strategies (Abduct, Scan, DropCargo, PlaceColony, Repair, PlaceObject, MindErase,
+// CropCircles, Genesis, Toggle/default) and superweapon tools are excluded so they never falsely
+// broadcast or replay as cosmetic weapon fire on partner ship puppets (BUG-1695).
+inline bool is_broadcastable_player_fx_tool(uint32_t strategy_id, uint32_t tool_inst)
+{
+    if (!tool_inst)
+        return false;
+    // Never replay superweapons or colony placement through cosmetic FireTool FX.
+    if (tool_inst == 0x05475298u || // Planet Buster
+        tool_inst == 0x1CC65FA3u || // Fanatical Frenzy
+        tool_inst == 0xA43B6F38u || // Gravitation Wave
+        tool_inst == 0x733B280Cu)   // Colony Incredi-Pak
+        return false;
+    switch (strategy_id) {
+    case 0x2FD3EB55u: // cDefaultProjectileWeapon
+    case 0xFC20C32Du: // cDefaultBeamTool
+    case 0x6CB0B689u: // cDefaultAoETool
+    case 0x8A8B6F35u: // cArtilleryWeaponStrategy
+    case 0x0EB54070u: // cDragInputProjectileToolStrategy
+    case 0x68ECCB0Au: // cDeepSpaceProjectileToolStrategy
+    case 0x00BE727Bu: // cTurretDefenseMissileWeapon
+    case 0x47531ACDu: // cTurretFlakWeapon
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Validate all 13 float fields (+0x04..+0x37: pos[3], scale, 3x3 rot) of a 56-byte Math::Transform (BUG-1702).
+inline bool finite_transform(const uint8_t xf[0x38])
+{
+    if (!xf)
+        return false;
+    for (size_t off = 4; off < 0x38; off += 4) {
+        float v = 0.f;
+        std::memcpy(&v, xf + off, sizeof v);
+        if (!std::isfinite(v))
+            return false;
+    }
+    return true;
+}
+
+inline bool is_colony_building_noun(uint32_t noun)
+{
+    switch (noun) {
+    case kCityHallNoun:
+    case kHouseNoun:
+    case kFactoryNoun:
+    case kEntertainmentNoun:
+    case kBuildingNoun:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Strict whitelist of non-UFO (noun, cCombatant subobject offset) pairs accepted by WC_DAMAGE (BUG-1702).
+inline bool is_valid_world_combat_target(uint32_t noun, uint16_t off)
+{
+    if (noun == kUfoNoun)
+        return false;
+    if (off == 0x120u) {
+        return is_colony_building_noun(noun) || noun == kCityNoun || noun == kTribeHutNoun || noun == kTribeToolNoun;
+    }
+    if (off == 0x588u)
+        return noun == kTurretNoun;
+    if (off == 0x5A8u)
+        return noun == kCreatureNoun || noun == kCitizenNoun;
+    return false;
+}
+
+inline bool is_valid_destroy_city_noun(uint32_t noun) { return noun == kCityNoun; }
+
+inline bool is_valid_colony_op(uint32_t msg, uint32_t noun)
+{
+    if (msg == kColonyOpRepairHall || msg == kColonyOpDestroyHall)
+        return is_colony_building_noun(noun);
+    if (msg == kColonyOpSell)
+        return is_colony_building_noun(noun) || noun == kTurretNoun;
+    if (msg == kColonyOpDemolish)
+        return noun == kCityNoun || is_colony_building_noun(noun);
+    return false;
+}
+
+inline bool is_abductable_noun(uint32_t noun)
+{
+    switch (noun) {
+    case kCreatureNoun:
+    case kCitizenNoun:
+    case kVehicleNoun:
+    case kPlanetaryArtifactNoun:
+    case kBundleNoun:
+    case kFruitNoun:
+    case kOrnamentNoun:
+    case kPropNoun:
+    case kTribeToolNoun:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Insert into a map<uint32_t, vector<Val>> without creating empty map entries past max_keys (BUG-1699).
+template <typename Map, typename Val>
+inline bool try_push_capped_map(Map& m, uint32_t key, const Val& val, size_t max_keys, size_t max_per_key)
+{
+    auto it = m.find(key);
+    if (it != m.end()) {
+        if (it->second.size() >= max_per_key)
+            return false;
+        it->second.push_back(val);
+        return true;
+    }
+    if (m.size() >= max_keys || max_per_key == 0)
+        return false;
+    m[key].push_back(val);
+    return true;
+}
+
+// Bounded, world-epoch-tagged deferred queue (BUG-1699): drops stale items on world change and caps growth.
+template <typename T>
+struct EpochQueue {
+    uint32_t epoch = 0;
+    std::vector<T> items;
+
+    void clear()
+    {
+        items.clear();
+        epoch = 0;
+    }
+
+    bool empty() const { return items.empty(); }
+    size_t size() const { return items.size(); }
+
+    void push(uint32_t cur_epoch, T val, size_t cap)
+    {
+        if (!cur_epoch || cap == 0)
+            return;
+        if (items.empty() || epoch != cur_epoch) {
+            items.clear();
+            epoch = cur_epoch;
+        }
+        if (items.size() >= cap)
+            items.erase(items.begin());
+        items.push_back(std::move(val));
+    }
+
+    std::vector<T> take_if_epoch(uint32_t cur_epoch)
+    {
+        std::vector<T> out;
+        if (epoch != cur_epoch) {
+            items.clear();
+            epoch = 0;
+            return out;
+        }
+        out = std::move(items);
+        items.clear();
+        return out;
+    }
+};
+
+// Bounded, world-epoch-tagged unique uint32 set (BUG-1699).
+struct EpochSet {
+    uint32_t epoch = 0;
+    std::set<uint32_t> items;
+
+    void clear()
+    {
+        items.clear();
+        epoch = 0;
+    }
+
+    bool empty() const { return items.empty(); }
+    size_t size() const { return items.size(); }
+
+    bool insert(uint32_t cur_epoch, uint32_t val, size_t cap)
+    {
+        if (!cur_epoch || cap == 0)
+            return false;
+        if (items.empty() || epoch != cur_epoch) {
+            items.clear();
+            epoch = cur_epoch;
+        }
+        if (items.count(val))
+            return false;
+        if (items.size() >= cap)
+            return false;
+        items.insert(val);
+        return true;
+    }
+
+    bool drop_if_stale(uint32_t cur_epoch)
+    {
+        if (items.empty() || epoch == cur_epoch)
+            return false;
+        items.clear();
+        epoch = 0;
+        return true;
+    }
+};
 
 } // namespace spacelogic

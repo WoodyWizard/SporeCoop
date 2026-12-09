@@ -28,7 +28,9 @@
 #include <vector>
 
 #include "space_ext.h"
+#include "space_logic.h"
 #include "space_rivals.h"
+#include "spacecoop.h"
 #include "call_guard.h"
 #include "sporekit_game.hpp"
 #include "fixes.h"
@@ -140,7 +142,8 @@ struct Out {
 };
 static std::vector<Out> g_out;            // collected by the hooks, sent by the tick
 static std::vector<std::pair<uint8_t, Out>> g_in; // (origin, message) to replay outside the frame
-static std::vector<std::function<void()>> g_ops_in; // BUG-1667: star owner / trade route / hired raid ops to replay outside the frame
+static spacelogic::EpochQueue<std::function<void()>> g_ops_in; // BUG-1667 / BUG-1699: epoch-tagged bounded star owner / trade route / hired raid ops
+constexpr size_t kOpsMax = 128;
 static bool g_in_task;
 static std::unordered_map<uint32_t, double> g_recent; // npc pol -> time of the last own change
 static std::map<std::pair<uint32_t, uint32_t>, double> g_told; // (npc, event) -> last notice
@@ -633,10 +636,7 @@ static void __cdecl h_CommAction(const uint32_t* action_key, uint32_t npc_pol, v
 // ---------------- BUG-1667 / BUG-1646: star ownership, NPC trade routes, hired raids ----------------
 static void* star_of(uint32_t star_id)
 {
-    void* sm = a_StarMgr ? cdecl_call<void*>(a_StarMgr) : nullptr;
-    if (!sm || !a_StarRec)
-        return nullptr;
-    void* s = thiscall<void*>(a_StarRec, sm, star_id & 0xFFFFFFu);
+    void* s = spacecoop::star_record(star_id & 0xFFFFFFu);
     return (s && skg::readable(s, 0xB0)) ? s : nullptr;
 }
 
@@ -1081,7 +1081,10 @@ static void inbox_task(void*)
 {
     g_in_task = false;
     if (!active() || !sharing()) { // not in Space (loading, another stage): entering Space asks again
-        if (g_keep_fix && sharing() && !g_in.empty() && g_in_epoch == spaceext::world_epoch()) {
+        uint32_t ep = spaceext::world_epoch();
+        if (g_ops_in.epoch != ep || !g_keep_fix || !sharing())
+            g_ops_in.clear();
+        if (g_keep_fix && sharing() && !g_in.empty() && g_in_epoch == ep) {
             g_kept_away = (uint32_t)g_in.size(); // the same Space world: replayed when we are back (tick)
             g_snap_in.clear();
             g_snap_ready = false;
@@ -1125,8 +1128,7 @@ static void inbox_task(void*)
         apply_snapshot();
     }
     if (!g_ops_in.empty()) {
-        auto ops = std::move(g_ops_in);
-        g_ops_in.clear();
+        auto ops = g_ops_in.take_if_epoch(spaceext::world_epoch());
         for (auto& fn : ops)
             fn();
     }
@@ -1134,9 +1136,7 @@ static void inbox_task(void*)
 static void schedule();
 static void queue_op(std::function<void()> fn)
 {
-    if (g_ops_in.size() >= kKeepMax)
-        g_ops_in.erase(g_ops_in.begin());
-    g_ops_in.push_back(std::move(fn));
+    g_ops_in.push(spaceext::world_epoch(), std::move(fn), kOpsMax);
     schedule();
 }
 // a partner's message to replay (outside the frame)

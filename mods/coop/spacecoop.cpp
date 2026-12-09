@@ -2648,7 +2648,7 @@ constexpr uint32_t kMsgMonolithUplift = 0x0643D5CC;// BUG-1646: monolith uplift
 constexpr uint32_t kMsgBusterFinish = 0x066605A6;  // BUG-1646: planet buster finish
 constexpr uint32_t kMsgBusterDetonate = 0x0668AF00;// BUG-1646: planet buster detonation
 constexpr uint32_t kMsgSupersizer = 0x06565534;    // BUG-1669: Supersizer / Epicize creature
-constexpr uint32_t kMsgBeamDown = 0x05E4F788;      // BUG-1669: Beam Down captain trigger
+[[maybe_unused]] constexpr uint32_t kMsgBeamDown = 0x05E4F788; // BUG-1669: SpaceGameUI Beam Down (not SpaceToolListener)
 constexpr uint32_t kPropWildlifeSanctuary = 0x405DC1DFu;
 constexpr double kSculptAfterHit = 5.0; // s after the own tool's hit in which a sculpting message is the player's
 using ToolMsg_t = bool(SK_THISCALL*)(void*, uint32_t, uint32_t*);
@@ -2693,7 +2693,77 @@ struct QueuedPlaceObj {
 };
 static std::unordered_map<uint32_t, std::vector<QueuedPlaceObj>> g_pending_place_objs;
 static std::unordered_map<uint32_t, std::array<float, 3>> g_pending_monoliths;
+static spacelogic::EpochQueue<std::function<void()>> g_deferred_world_ops;
+static bool g_deferred_world_ops_queued = false;
+constexpr size_t kDeferredWorldOpsMax = 128;
 [[maybe_unused]] static uint32_t g_sw_tx, g_sw_rx, g_po_tx, g_po_rx;
+
+static bool readable_vt(void* obj, size_t obj_bytes, size_t vt_bytes)
+{
+    if (!obj || !skg::readable(obj, obj_bytes))
+        return false;
+    void* vt = *(void**)obj;
+    return vt && skg::readable(vt, vt_bytes);
+}
+
+static void clear_combatant_last_attacker(void* combat)
+{
+    if (!combat || !skg::readable(combat, 0x30))
+        return;
+    void* att = F<void*>(combat, 0x28);
+    if (!att)
+        return;
+    F<void*>(combat, 0x28) = nullptr;
+    if (readable_vt(att, 4, 0x68))
+        skg::vcall<void>(att, 0x64 / 4); // cCombatant::Release (BUG-0930 / BUG-1695)
+}
+
+static void clear_city_combatant_attackers(void* city)
+{
+    if (!city || !skg::readable(city, 0x360))
+        return;
+    auto clear_vec = [](void* vec_ptr, uintptr_t comb_off) {
+        void** b = F<void**>(vec_ptr, 0);
+        void** e = F<void**>(vec_ptr, 4);
+        if (!b || !e || e < b)
+            return;
+        size_t n = (size_t)(e - b);
+        if (n == 0 || n > 128 || !skg::readable(b, n * sizeof(void*)))
+            return;
+        for (size_t i = 0; i < n; i++) {
+            void* elem = b[i];
+            if (elem && skg::readable(elem, comb_off + 0x30))
+                clear_combatant_last_attacker((uint8_t*)elem + comb_off);
+        }
+    };
+    clear_vec((uint8_t*)city + 0x340, 0x120); // cCity::mBuildings (cCombatant at +0x120)
+    clear_vec((uint8_t*)city + 0x354, 0x588); // cCity::mTurrets (cCombatant at +0x588)
+}
+
+static void flush_deferred_world_ops(void*)
+{
+    g_deferred_world_ops_queued = false;
+    auto ops = g_deferred_world_ops.take_if_epoch(spaceext::world_epoch());
+    if (ops.empty() || !in_space() || !connected())
+        return;
+    for (auto& fn : ops) {
+        if (!in_space() || !connected())
+            break;
+        fn();
+    }
+}
+
+static void defer_world_op(std::function<void()> fn)
+{
+    uint32_t ep = spaceext::world_epoch();
+    if (!ep)
+        return;
+    g_deferred_world_ops.push(ep, std::move(fn), kDeferredWorldOpsMax);
+    if (!g_deferred_world_ops_queued && H) {
+        g_deferred_world_ops_queued = true;
+        H->run_outside_frame(flush_deferred_world_ops, nullptr);
+    }
+}
 
 // BUG-1668: Space player weapon damage to cities/buildings/turrets/creatures (via cCombatant::TakeDamage),
 // Gravitation Wave / lethal DestroyCity, and world-view colony ops (cSimulatorSpaceGame::HandleMessage 0x0100B730).
@@ -2719,7 +2789,7 @@ static int SK_THISCALL h_CombatantDamage(void* combat, float dmg, uint32_t pol, 
     int ret = o_CombatantDamage(combat, dmg, pol, type, dir, attacker);
     if (!g_world_combat_fix || g_applying_combat || !in_space() || !connected() || !(dmg > 0.f) || !std::isfinite(dmg))
         return ret;
-    if (!combat || !skg::readable(combat, 0x40))
+    if (!combat || !readable_vt(combat, 0x40, 0x10))
         return ret;
     void* obj = skg::vcall<void*>(combat, 0x0C / 4);
     if (!obj || !skg::readable(obj, 0x28))
@@ -2736,7 +2806,8 @@ static int SK_THISCALL h_CombatantDamage(void* combat, float dmg, uint32_t pol, 
     uint32_t pid = active_planet_id_now();
     uint32_t noun = game::noun_id(obj);
     net::Vec3 pos;
-    if (!pid || !noun || !game::object_position(obj, pos))
+    if (!pid || !spacelogic::is_valid_world_combat_target(noun, (uint16_t)off) || !game::object_position(obj, pos) ||
+        !net::finite3(&pos.x))
         return ret;
     float d3[3] = {0.f, 0.f, 0.f};
     if (dir && skg::readable(dir, 12) && net::finite3(dir)) {
@@ -2758,7 +2829,8 @@ static int SK_THISCALL h_CombatantDamage(void* combat, float dmg, uint32_t pol, 
 
 static uint32_t SK_THISCALL h_SpaceGameMsg(void* sg, uint32_t msg, int* data)
 {
-    bool is_col_op = (msg == 0x035DA7E9u || msg == 0x035EEE4Du || msg == 0x03E7DE8Fu || msg == 0x03E7DE95u);
+    bool is_col_op = (msg == spacelogic::kColonyOpSell || msg == spacelogic::kColonyOpDemolish ||
+                      msg == spacelogic::kColonyOpRepairHall || msg == spacelogic::kColonyOpDestroyHall);
     uint32_t pid = 0, noun = 0;
     net::Vec3 pos{};
     bool captured = false;
@@ -2766,9 +2838,17 @@ static uint32_t SK_THISCALL h_SpaceGameMsg(void* sg, uint32_t msg, int* data)
         skg::readable(sg, 0x20)) {
         void* target = F<void*>(sg, 0x18);
         if (target && skg::readable(target, 0x28)) {
+            // For Demolish Colony (0x035EEE4D), spaceGame+0x18 is the selected building: resolve its cCity.
+            if (msg == spacelogic::kColonyOpDemolish && readable_vt(target, 0x28, 0x34)) {
+                void* comm = skg::vcall<void*>(target, 0x30 / 4);
+                void* city = comm ? game::cast(comm, spacelogic::kCityType) : game::cast(target, spacelogic::kCityType);
+                if (city && skg::readable(city, 0x28))
+                    target = city;
+            }
             pid = active_planet_id_now();
             noun = game::noun_id(target);
-            if (pid && noun && game::object_position(target, pos))
+            if (pid && spacelogic::is_valid_colony_op(msg, noun) && game::object_position(target, pos) &&
+                net::finite3(&pos.x))
                 captured = true;
         }
     }
@@ -2914,10 +2994,11 @@ static uint8_t SK_THISCALL h_AbductHit(void* strat, void* tool, const float* pos
         game::for_each_object(
             [](void* o, uint32_t n, void* u) {
                 auto& c = *(Cand*)u;
-                if (o == c.ufo || n == 0x018C90E8u)
+                if (o == c.ufo || n == spacelogic::kUfoNoun || !spacelogic::is_abductable_noun(n))
                     return true;
                 net::Vec3 p;
-                if (skg::readable(o, 0x24) && !F<uint8_t>(o, 0x21) && game::object_position(o, p)) {
+                if (skg::readable(o, 0x24) && !F<uint8_t>(o, 0x21) && game::object_position(o, p) &&
+                    net::finite3(&p.x)) {
                     float d = net::dist(p, c.at);
                     if (d < c.best) {
                         c.best = d;
@@ -3280,18 +3361,26 @@ static void world_tools_tick()
     if (pit != g_pending_place_objs.end()) {
         auto list = std::move(pit->second);
         g_pending_place_objs.erase(pit);
-        for (const auto& q : list)
-            apply_place_obj_now(q);
+        for (const auto& q : list) {
+            defer_world_op([q]() {
+                if (a_Context && cdecl_call<int>(a_Context) == 0 && active_planet_id_now() == q.planet)
+                    apply_place_obj_now(q);
+            });
+        }
     }
     auto mit = g_pending_monoliths.find(pid);
     if (mit != g_pending_monoliths.end()) {
         g_pending_monoliths.erase(mit);
-        void* sg = (a_SpaceGamePtr && skg::readable((void*)a_SpaceGamePtr, 4)) ? *(void**)a_SpaceGamePtr : nullptr;
-        void* p = a_ActivePlanet ? cdecl_call<void*>(a_ActivePlanet) : nullptr;
-        if (sg && p && a_StartMonolith) {
-            callguard::Hold guard(g_applying_world_tool);
-            thiscall<void>(a_StartMonolith, sg, p);
-        }
+        defer_world_op([pid]() {
+            if (!a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid)
+                return;
+            void* sg = (a_SpaceGamePtr && skg::readable((void*)a_SpaceGamePtr, 4)) ? *(void**)a_SpaceGamePtr : nullptr;
+            void* p = a_ActivePlanet ? cdecl_call<void*>(a_ActivePlanet) : nullptr;
+            if (sg && p && a_StartMonolith) {
+                callguard::Hold guard(g_applying_world_tool);
+                thiscall<void>(a_StartMonolith, sg, p);
+            }
+        });
     }
 }
 
@@ -3340,28 +3429,23 @@ static bool SK_THISCALL h_ToolMsg(void* self, uint32_t msg, uint32_t* m)
             g_po_tx++;
         }
     } else if (msg == kMsgSupersizer && !g_applying && !g_applying_world_tool && !g_applying_tool_fx &&
-               g_tools_sync_fix && m && !IsBadReadPtr(m, 0x2C)) {
-        const uint8_t* xf = (const uint8_t*)(uintptr_t)m[10];
+               g_tools_sync_fix && self && skg::readable(self, 0x1C)) {
+        // SpaceToolListener_HandleMessage ignores param_3 for kMsgSupersizer and reads
+        // key[3] at listener+0x04..0x0F and pos[3] at listener+0x10..0x18 (BUG-1695).
+        uint32_t key[3] = {F<uint32_t>(self, 0x04), F<uint32_t>(self, 0x08), F<uint32_t>(self, 0x0C)};
+        float pos[3] = {F<float>(self, 0x10), F<float>(self, 0x14), F<float>(self, 0x18)};
         uint32_t pid = active_planet_id_now();
-        if (pid && in_space() && connected() && xf && !IsBadReadPtr(xf, 0x38)) {
+        if (pid && in_space() && connected() && (key[0] | key[1] | key[2]) != 0 && net::finite3(pos) &&
+            (pos[0] != 0.f || pos[1] != 0.f || pos[2] != 0.f)) {
             net::Writer w;
             w.u8(TFX_SUPERSIZER);
             w.u32(pid);
-            w.u32(m[0]);
-            w.raw(xf, 0x38);
+            w.u32(key[0]); w.u32(key[1]); w.u32(key[2]);
+            w.f32(pos[0]); w.f32(pos[1]); w.f32(pos[2]);
             send(K_TOOL_FX, w);
             g_tfx_tx++;
         }
-    } else if (msg == kMsgBeamDown && !g_applying && !g_applying_world_tool && !g_applying_tool_fx &&
-               g_tools_sync_fix && in_space() && connected()) {
-        uint32_t pid = active_planet_id_now();
-        if (pid) {
-            net::Writer w;
-            w.u8(TFX_BEAM_DOWN);
-            w.u32(pid);
-            send(K_TOOL_FX, w);
-            g_tfx_tx++;
-        }
+        // Note: kMsgBeamDown (0x05E4F788) is handled in SpaceGameUI, never dispatched to SpaceToolListener.
     } else if ((msg == kMsgBusterDetonate || msg == kMsgBusterFinish || msg == kMsgMonolithUplift) &&
                !g_applying && !g_applying_world_tool && in_space() && connected()) {
         // BUG-1646: sync Planet Buster detonation/finish and Monolith uplift on non-protected planets.
@@ -3535,21 +3619,30 @@ static void terrain_hold_tick(double now)
 static void apply_sculpt(uint32_t place, uint32_t effect, const uint8_t xf_in[0x38])
 {
     g_sculpt_got++;
+    if (!spacelogic::finite_transform(xf_in))
+        return;
     if (terrain_hold_if_away(place, false, effect, 0, 0, xf_in))
         return;
     uint32_t mine = C.my_place ? C.my_place() : 0;
     if (mine != place || !in_space() || !o_ToolMsg || !active_terrain())
         return;
-    alignas(4) uint8_t xf[0x38];
-    memcpy(xf, xf_in, sizeof xf);
-    uint32_t m[16] = {0};
-    m[0] = effect;
-    m[10] = (uint32_t)(uintptr_t)xf;
-    {
-        callguard::Hold applying(g_applying);
-        o_ToolMsg(g_tool_listener, kMsgSculpt, m);
-    }
-    g_sculpt_applied++;
+    std::array<uint8_t, 0x38> xf_copy;
+    memcpy(xf_copy.data(), xf_in, 0x38);
+    defer_world_op([place, effect, xf_copy]() {
+        uint32_t now_place = C.my_place ? C.my_place() : 0;
+        if (now_place != place || !in_space() || !o_ToolMsg || !active_terrain())
+            return;
+        alignas(4) uint8_t xf[0x38];
+        memcpy(xf, xf_copy.data(), sizeof xf);
+        uint32_t m[16] = {0};
+        m[0] = effect;
+        m[10] = (uint32_t)(uintptr_t)xf;
+        {
+            callguard::Hold applying(g_applying);
+            o_ToolMsg(g_tool_listener, kMsgSculpt, m);
+        }
+        g_sculpt_applied++;
+    });
 }
 
 static void apply_colour(uint32_t place, int ramp, uint32_t a, uint32_t b)
@@ -3986,19 +4079,29 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             break;
         g_sw_rx++;
         uint32_t cur_pid = (in_space() && a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
+        std::array<float, 3> p_copy{pos[0], pos[1], pos[2]};
         if (op == SW_GENESIS) {
             if (cur_pid == pid && a_StartGenesis) {
-                if (void* hl = active_high_lod()) {
-                    callguard::Hold guard(g_applying_world_tool);
-                    thiscall<void>(a_StartGenesis, hl, pos);
-                }
+                defer_world_op([pid, p_copy]() {
+                    if (!a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid || !a_StartGenesis)
+                        return;
+                    if (void* hl = active_high_lod()) {
+                        callguard::Hold guard(g_applying_world_tool);
+                        thiscall<void>(a_StartGenesis, hl, p_copy.data());
+                    }
+                });
             }
         } else if (op == SW_BUSTER_DET || op == SW_BUSTER_FIN) {
             if (cur_pid == pid && o_ToolMsg && g_tool_listener) {
-                callguard::Hold guard(g_applying_world_tool);
-                callguard::Hold app(g_applying);
-                uint32_t dummy[11] = {};
-                o_ToolMsg(g_tool_listener, op == SW_BUSTER_DET ? kMsgBusterDetonate : kMsgBusterFinish, dummy);
+                defer_world_op([pid, op]() {
+                    if (!a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid || !o_ToolMsg ||
+                        !g_tool_listener)
+                        return;
+                    callguard::Hold guard(g_applying_world_tool);
+                    callguard::Hold app(g_applying);
+                    uint32_t dummy[11] = {};
+                    o_ToolMsg(g_tool_listener, op == SW_BUSTER_DET ? kMsgBusterDetonate : kMsgBusterFinish, dummy);
+                });
             } else if (op == SW_BUSTER_FIN) {
                 void* rec = planet_record_checked(pid);
                 if (rec && skg::readable(rec, 0x30))
@@ -4009,14 +4112,18 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             if (star && skg::readable(star, 0x60))
                 F<uint32_t>(star, 0x5C) |= 0x8u; // monolith flag on star
             if (cur_pid == pid) {
-                void* sg = (a_SpaceGamePtr && skg::readable((void*)a_SpaceGamePtr, 4)) ? *(void**)a_SpaceGamePtr : nullptr;
-                void* p = a_ActivePlanet ? cdecl_call<void*>(a_ActivePlanet) : nullptr;
-                if (sg && p && a_StartMonolith) {
-                    callguard::Hold guard(g_applying_world_tool);
-                    thiscall<void>(a_StartMonolith, sg, p);
-                }
-            } else if (g_pending_monoliths.size() < 64) {
-                g_pending_monoliths[pid] = {pos[0], pos[1], pos[2]};
+                defer_world_op([pid]() {
+                    if (!a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid || !a_StartMonolith)
+                        return;
+                    void* sg = (a_SpaceGamePtr && skg::readable((void*)a_SpaceGamePtr, 4)) ? *(void**)a_SpaceGamePtr : nullptr;
+                    void* p = a_ActivePlanet ? cdecl_call<void*>(a_ActivePlanet) : nullptr;
+                    if (sg && p) {
+                        callguard::Hold guard(g_applying_world_tool);
+                        thiscall<void>(a_StartMonolith, sg, p);
+                    }
+                });
+            } else if (g_pending_monoliths.count(pid) || g_pending_monoliths.size() < 64) {
+                g_pending_monoliths[pid] = p_copy;
             }
         }
         break;
@@ -4043,7 +4150,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 break;
             memcpy(q.xf, r.cur(), 0x38);
             r.skip(0x38);
-            if (!r.ok())
+            if (!r.ok() || !spacelogic::finite_transform(q.xf))
                 break;
             if (q.op == PO_SANCTUARY) {
                 void* rec = planet_record_checked(q.planet);
@@ -4056,11 +4163,12 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         g_po_rx++;
         uint32_t cur_pid = (in_space() && a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
         if (cur_pid == q.planet) {
-            apply_place_obj_now(q);
+            defer_world_op([q]() {
+                if (a_Context && cdecl_call<int>(a_Context) == 0 && active_planet_id_now() == q.planet)
+                    apply_place_obj_now(q);
+            });
         } else {
-            auto& vec = g_pending_place_objs[q.planet];
-            if (vec.size() < 32 && g_pending_place_objs.size() < 128)
-                vec.push_back(q);
+            spacelogic::try_push_capped_map(g_pending_place_objs, q.planet, q, 128, 32);
         }
         break;
     }
@@ -4074,73 +4182,116 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             net::Vec3 pos{r.f32(), r.f32(), r.f32()};
             float dmg = r.f32();
             int type = (int)r.u32();
-            float dir[3] = {r.f32(), r.f32(), r.f32()};
-            if (!r.ok() || !pid || !noun || off == 0 || off > 0x800 || off == kCombat || !(dmg > 0.f) ||
-                !std::isfinite(dmg) || !net::finite3(dir))
+            std::array<float, 3> dir{r.f32(), r.f32(), r.f32()};
+            if (!r.ok() || !pid || !spacelogic::is_valid_world_combat_target(noun, off) || !net::finite3(&pos.x) ||
+                !(dmg > 0.f) || !std::isfinite(dmg) || !net::finite3(dir.data()))
                 break;
             if (spacerivals::is_protected_homeworld_planet(pid))
                 break;
             uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
             if (cur_pid != pid)
                 break;
-            void* target = game::find_object(noun, pos, 12.f);
-            if (!target)
-                break;
-            void* tc = (uint8_t*)target + off;
-            if (!skg::readable(tc, 0x40) || skg::vcall<void*>(tc, 0x0C / 4) != target)
-                break;
             dmg = net::sane_damage(dmg, 100000.f);
-            void* pup = squadron::puppet_of(origin);
-            void* att = (pup && skg::readable(pup, kCombat + 0x40)) ? (uint8_t*)pup + kCombat : nullptr;
-            g_wc_rx++;
-            callguard::Hold cg(g_applying_combat);
-            skg::vcall<int>(tc, 0x18 / 4, dmg, player_pol(), type, dir, att);
+            defer_world_op([origin, pid, noun, off, pos, dmg, type, dir]() {
+                if (!g_world_combat_fix || !a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid ||
+                    spacerivals::is_protected_homeworld_planet(pid))
+                    return;
+                void* target = game::find_object(noun, pos, 12.f);
+                if (!target)
+                    return;
+                void* tc = (uint8_t*)target + off;
+                void* cast_c = game::cast(target, spacelogic::kCombatantType);
+                if (cast_c && cast_c != tc)
+                    return;
+                if (!readable_vt(tc, 0x40, 0x20) || skg::vcall<void*>(tc, 0x0C / 4) != target)
+                    return;
+                void* pup = squadron::puppet_of(origin);
+                void* att = (pup && skg::readable(pup, kCombat + 0x40)) ? (uint8_t*)pup + kCombat : nullptr;
+                g_wc_rx++;
+                callguard::Hold cg(g_applying_combat);
+                skg::vcall<int>(tc, 0x18 / 4, dmg, player_pol(), type, dir.data(), att);
+            });
         } else if (op == WC_DESTROY_CITY) {
             uint32_t pid = r.u32(), noun = r.u32();
             net::Vec3 pos{r.f32(), r.f32(), r.f32()};
             uint32_t apol = r.u32();
             uint8_t is_pl = r.u8();
-            if (!r.ok() || !pid || !noun || !a_DestroyCity || spacerivals::is_protected_homeworld_planet(pid))
+            if (!r.ok() || !pid || !spacelogic::is_valid_destroy_city_noun(noun) || !net::finite3(&pos.x) ||
+                !a_DestroyCity || spacerivals::is_protected_homeworld_planet(pid))
                 break;
             uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
             if (cur_pid != pid)
                 break;
-            void* hl = active_high_lod();
-            void* city = game::find_object(noun, pos, 25.f);
-            if (hl && city) {
-                g_wc_rx++;
-                callguard::Hold cg(g_applying_combat);
-                thiscall<void>(a_DestroyCity, hl, city, is_pl ? player_pol() : apol);
-            }
+            defer_world_op([pid, pos, apol, is_pl]() {
+                if (!g_world_combat_fix || !a_DestroyCity || !a_Context || cdecl_call<int>(a_Context) != 0 ||
+                    active_planet_id_now() != pid || spacerivals::is_protected_homeworld_planet(pid))
+                    return;
+                void* hl = active_high_lod();
+                void* city = game::find_object(spacelogic::kCityNoun, pos, 25.f);
+                if (hl && city) {
+                    g_wc_rx++;
+                    callguard::Hold cg(g_applying_combat);
+                    thiscall<void>(a_DestroyCity, hl, city, is_pl ? player_pol() : apol);
+                }
+            });
         } else if (op == WC_COLONY_OP) {
             uint32_t pid = r.u32(), msg = r.u32(), noun = r.u32();
             net::Vec3 pos{r.f32(), r.f32(), r.f32()};
-            if (!r.ok() || !pid || !noun)
+            if (!r.ok() || !pid || !spacelogic::is_valid_colony_op(msg, noun) || !net::finite3(&pos.x))
                 break;
             uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
             if (cur_pid != pid)
                 break;
-            void* target = game::find_object(noun, pos, 15.f);
-            if (!target)
-                break;
-            g_wc_rx++;
-            callguard::Hold cg(g_applying_combat);
-            if (msg == 0x03E7DE8Fu) { // repair City Hall
-                void* tc = (uint8_t*)target + 0x120;
-                if (skg::readable(tc, 0x40) && skg::vcall<void*>(tc, 0x0C / 4) == target) {
-                    float mhp = skg::vcall<float>(tc, 0x58 / 4);
-                    if (mhp > 0.f && std::isfinite(mhp))
-                        F<float>(tc, 0x38) = mhp;
+            defer_world_op([pid, msg, noun, pos]() {
+                if (!g_world_combat_fix || !a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid)
+                    return;
+                if (msg == spacelogic::kColonyOpDemolish) {
+                    if (spacerivals::is_protected_homeworld_planet(pid))
+                        return;
+                    void* city = nullptr;
+                    if (noun == spacelogic::kCityNoun) {
+                        city = game::find_object(spacelogic::kCityNoun, pos, 25.f);
+                    } else if (void* b = game::find_object(noun, pos, 15.f)) {
+                        if (readable_vt(b, 0x28, 0x34)) {
+                            void* comm = skg::vcall<void*>(b, 0x30 / 4);
+                            city = comm ? game::cast(comm, spacelogic::kCityType) : nullptr;
+                        }
+                        if (!city)
+                            city = game::find_object(spacelogic::kCityNoun, pos, 25.f);
+                    }
+                    if (city) {
+                        g_wc_rx++;
+                        callguard::Hold cg(g_applying_combat);
+                        game::destroy_instance(city);
+                    }
+                    return;
                 }
-            } else if (msg == 0x035DA7E9u || msg == 0x035EEE4Du || msg == 0x03E7DE95u) {
-                game::destroy_instance(target);
-            }
+                void* target = game::find_object(noun, pos, 15.f);
+                if (!target)
+                    return;
+                g_wc_rx++;
+                callguard::Hold cg(g_applying_combat);
+                if (msg == spacelogic::kColonyOpRepairHall) {
+                    void* tc = (uint8_t*)target + 0x120;
+                    if (readable_vt(tc, 0x40, 0x5C) && skg::vcall<void*>(tc, 0x0C / 4) == target) {
+                        skg::vcall<void>(tc, 0x2C / 4, 0); // clear ruin state (cCombatant::SetState(0))
+                        float mhp = skg::vcall<float>(tc, 0x58 / 4);
+                        if (mhp > 0.f && std::isfinite(mhp))
+                            F<float>(tc, 0x38) = mhp;
+                    }
+                } else if (msg == spacelogic::kColonyOpSell || msg == spacelogic::kColonyOpDestroyHall) {
+                    game::destroy_instance(target);
+                }
+            });
         } else if (op == WC_PLAYER_FX) {
             uint32_t place = r.u32(), tid = r.u32();
-            float aim[3] = {r.f32(), r.f32(), r.f32()};
+            std::array<float, 3> aim{r.f32(), r.f32(), r.f32()};
             int dp = (int)r.u32(), a5 = (int)r.u32();
-            if (r.ok() && place && tid && net::finite3(aim))
-                squadron::replay_player_fx(origin, place, tid, aim, dp, a5);
+            if (r.ok() && place && tid && net::finite3(aim.data())) {
+                defer_world_op([origin, place, tid, aim, dp, a5]() {
+                    squadron::replay_player_fx(origin, place, tid, aim.data(), dp, a5);
+                });
+            }
         }
         break;
     }
@@ -4154,96 +4305,135 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             uint8_t bit = r.u8(), on = r.u8();
             if (!r.ok() || bit >= 10 || !o_UFOSetFlag)
                 break;
-            if (C.my_place && C.my_place() == place) {
+            defer_world_op([origin, place, bit, on]() {
+                if (!g_tools_sync_fix || !o_UFOSetFlag || !C.my_place || C.my_place() != place)
+                    return;
                 if (void* pup = squadron::puppet_of(origin)) {
                     callguard::Hold g(g_applying_tool_fx);
                     o_UFOSetFlag(pup, bit, on);
                 }
-            }
+            });
         } else if (op == TFX_SOOTHING_SONG) {
             uint32_t pid = r.u32();
             (void)pid;
             if (!r.ok() || space_rivals_active() || !o_SoothingSong || !a_NounMgrSpace)
                 break;
-            void* nm = cdecl_call<void*>(a_NounMgrSpace);
-            void* pl = (nm && skg::readable(nm, 0x78)) ? F<void*>(nm, 0x74) : nullptr;
-            if (pl) {
-                callguard::Hold g(g_applying_tool_fx);
-                o_SoothingSong(pl);
-            }
+            defer_world_op([]() {
+                if (!g_tools_sync_fix || space_rivals_active() || !o_SoothingSong || !a_NounMgrSpace)
+                    return;
+                void* nm = cdecl_call<void*>(a_NounMgrSpace);
+                void* pl = (nm && skg::readable(nm, 0x78)) ? F<void*>(nm, 0x74) : nullptr;
+                if (pl) {
+                    callguard::Hold g(g_applying_tool_fx);
+                    o_SoothingSong(pl);
+                }
+            });
         } else if (op == TFX_MIND_ERASE) {
             uint32_t pid = r.u32();
             uint8_t is_global = r.u8();
             net::Vec3 pos{r.f32(), r.f32(), r.f32()};
-            if (!r.ok() || !pid)
+            if (!r.ok() || !pid || (!is_global && !net::finite3(&pos.x)))
                 break;
             uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
             if (cur_pid != pid)
                 break;
-            struct Wipe {
-                bool global;
-                net::Vec3 at;
-            } wipe{is_global != 0, pos};
-            game::for_each_object(
-                [](void* o, uint32_t n, void* u) {
-                    auto& wp = *(Wipe*)u;
-                    if (n != 0x02446194u && n != 0x018C90E8u)
+            defer_world_op([pid, is_global, pos]() {
+                if (!g_tools_sync_fix || !a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid)
+                    return;
+                // Safely clear combatant last-attacker aggro memory on affected cCity buildings/turrets and
+                // nearby NPC cGameDataUFOs without mutating cCity+0x2B8/+0x2BC/+0x2C0 peace-zone eastl::vector (BUG-1695).
+                struct Wipe {
+                    bool global;
+                    net::Vec3 at;
+                    void* self_ufo;
+                } wipe{is_global != 0, pos, my_ufo()};
+                game::for_each_object(
+                    [](void* o, uint32_t n, void* u) {
+                        auto& wp = *(Wipe*)u;
+                        if (n != spacelogic::kCityNoun && n != spacelogic::kUfoNoun)
+                            return true;
+                        net::Vec3 p;
+                        bool in_range = wp.global || (game::object_position(o, p) && net::dist(p, wp.at) < 45.f);
+                        if (!in_range)
+                            return true;
+                        if (n == spacelogic::kCityNoun) {
+                            clear_city_combatant_attackers(o);
+                        } else if (n == spacelogic::kUfoNoun && o != wp.self_ufo && skg::readable(o, kCombat + 0x30)) {
+                            clear_combatant_last_attacker((uint8_t*)o + kCombat);
+                        }
                         return true;
-                    net::Vec3 p;
-                    if (n == 0x02446194u && skg::readable(o, 0x2C4) &&
-                        (wp.global || (game::object_position(o, p) && net::dist(p, wp.at) < 45.f))) {
-                        F<uint32_t>(o, 0x2BC) = 0; // BUG-1669: clear city hostility memory
-                    }
-                    return true;
-                },
-                &wipe);
+                    },
+                    &wipe);
+            });
         } else if (op == TFX_ABDUCT) {
             uint32_t pid = r.u32(), noun = r.u32();
             net::Vec3 pos{r.f32(), r.f32(), r.f32()};
-            if (!r.ok() || !pid || !noun)
+            if (!r.ok() || !pid || !spacelogic::is_abductable_noun(noun) || !net::finite3(&pos.x))
                 break;
             uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
             if (cur_pid != pid)
                 break;
-            if (void* target = game::find_object(noun, pos, 10.f)) {
-                callguard::Hold g(g_applying_tool_fx);
-                game::destroy_instance(target);
-            }
+            defer_world_op([pid, noun, pos]() {
+                if (!g_tools_sync_fix || !a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid)
+                    return;
+                if (void* target = game::find_object(noun, pos, 10.f)) {
+                    callguard::Hold g(g_applying_tool_fx);
+                    game::destroy_instance(target);
+                }
+            });
         } else if (op == TFX_AOE_REPAIR || op == TFX_RALLY_CALL) {
             uint32_t place = r.u32();
             net::Vec3 pos{r.f32(), r.f32(), r.f32()};
-            if (!r.ok() || !C.my_place || C.my_place() != place)
+            if (!r.ok() || !net::finite3(&pos.x) || !C.my_place || C.my_place() != place)
                 break;
-            bool ally = !space_rivals_active() || spaceext::relation(C.sess->my_id(), origin) == spaceext::Relation::Ally;
-            void* u = my_ufo();
-            if (ally && u && skg::readable(u, kPos + 12)) {
-                net::Vec3 myp{F<float>(u, kPos), F<float>(u, kPos + 4), F<float>(u, kPos + 8)};
-                if (net::dist(myp, pos) < 90.f) {
-                    callguard::Hold g(g_applying_tool_fx);
-                    if (op == TFX_AOE_REPAIR && a_AddHealth && skg::readable(u, kMaxHp + 4)) {
-                        float mhp = F<float>(u, kMaxHp);
-                        if (mhp > 0.f && std::isfinite(mhp))
-                            thiscall<void>(a_AddHealth, (uint8_t*)u + kCombat, mhp * 0.15f);
-                    } else if (op == TFX_RALLY_CALL && o_UFOSetFlag) {
-                        o_UFOSetFlag(u, 3, 1);
+            defer_world_op([origin, op, place, pos]() {
+                if (!g_tools_sync_fix || !C.my_place || C.my_place() != place)
+                    return;
+                bool ally = !space_rivals_active() || spaceext::relation(C.sess->my_id(), origin) == spaceext::Relation::Ally;
+                void* u = my_ufo();
+                if (ally && u && skg::readable(u, kPos + 12)) {
+                    net::Vec3 myp{F<float>(u, kPos), F<float>(u, kPos + 4), F<float>(u, kPos + 8)};
+                    if (net::dist(myp, pos) < 90.f) {
+                        callguard::Hold g(g_applying_tool_fx);
+                        if (op == TFX_AOE_REPAIR && a_AddHealth && skg::readable(u, kMaxHp + 4)) {
+                            float mhp = F<float>(u, kMaxHp);
+                            if (mhp > 0.f && std::isfinite(mhp))
+                                thiscall<void>(a_AddHealth, (uint8_t*)u + kCombat, mhp * 0.15f);
+                        } else if (op == TFX_RALLY_CALL && o_UFOSetFlag) {
+                            o_UFOSetFlag(u, 3, 1);
+                        }
                     }
                 }
-            }
+            });
         } else if (op == TFX_SUPERSIZER) {
-            uint32_t pid = r.u32(), effect = r.u32();
-            uint8_t xf[0x38];
-            if (!r.ok() || !pid || r.left() < 0x38)
+            uint32_t pid = r.u32();
+            std::array<uint32_t, 3> key{r.u32(), r.u32(), r.u32()};
+            std::array<float, 3> pos{r.f32(), r.f32(), r.f32()};
+            if (!r.ok() || !pid || (key[0] | key[1] | key[2]) == 0 || !net::finite3(pos.data()))
                 break;
-            memcpy(xf, r.cur(), 0x38);
-            r.skip(0x38);
             uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
-            if (cur_pid == pid && g_tool_listener && o_ToolMsg) {
-                uint32_t msg_data[12] = {};
-                msg_data[0] = effect;
-                msg_data[10] = (uint32_t)(uintptr_t)xf;
-                callguard::Hold g(g_applying_tool_fx);
-                o_ToolMsg(g_tool_listener, kMsgSupersizer, msg_data);
-            }
+            if (cur_pid != pid)
+                break;
+            defer_world_op([pid, key, pos]() {
+                if (!g_tools_sync_fix || !a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid ||
+                    !g_tool_listener || !o_ToolMsg || !skg::readable(g_tool_listener, 0x1C))
+                    return;
+                uint32_t saved_key[3] = {F<uint32_t>(g_tool_listener, 0x04), F<uint32_t>(g_tool_listener, 0x08),
+                                         F<uint32_t>(g_tool_listener, 0x0C)};
+                F<uint32_t>(g_tool_listener, 0x04) = key[0];
+                F<uint32_t>(g_tool_listener, 0x08) = key[1];
+                F<uint32_t>(g_tool_listener, 0x0C) = key[2];
+                F<float>(g_tool_listener, 0x10) = pos[0];
+                F<float>(g_tool_listener, 0x14) = pos[1];
+                F<float>(g_tool_listener, 0x18) = pos[2];
+                {
+                    callguard::Hold g(g_applying_tool_fx);
+                    o_ToolMsg(g_tool_listener, kMsgSupersizer, nullptr);
+                }
+                F<uint32_t>(g_tool_listener, 0x04) = saved_key[0];
+                F<uint32_t>(g_tool_listener, 0x08) = saved_key[1];
+                F<uint32_t>(g_tool_listener, 0x0C) = saved_key[2];
+            });
         } else if (op == TFX_BEAM_DOWN) {
             uint32_t pid = r.u32();
             if (r.ok() && pid && C.notice) {
@@ -4253,9 +4443,10 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         } else if (op == TFX_HOLOGRAM) {
             uint32_t pid = r.u32();
             float pos[3] = {r.f32(), r.f32(), r.f32()};
-            (void)pos;
+            if (!r.ok() || !net::finite3(pos))
+                break;
             uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
-            if (r.ok() && cur_pid == pid && C.notice)
+            if (cur_pid == pid && C.notice)
                 C.notice(spaceext::name_of(origin) + spaceext::tr(" deployed a Hologram Scout", " запустил(а) голограмму-разведчика"));
         }
         break;
@@ -4479,6 +4670,8 @@ void on_session_end()
     g_star_species_epoch = 0;
     g_pending_place_objs.clear();
     g_pending_monoliths.clear();
+    g_deferred_world_ops.clear();
+    g_deferred_world_ops_queued = false;
     g_gifts_out.clear(); // unanswered gifts most likely arrived (only a failure is answered); g_gifts_owed stays
     g_gifts_held.clear();
     g_gift_hold = g_gift_noroom = false;
@@ -4495,7 +4688,14 @@ void on_session_end()
 }
 LIFECYCLE_HOOK("spacecoop.session", lifecycle::kSessionEnd, -40, [](const lifecycle::Ctx&) { on_session_end(); }, true); // C2 (BUG-1141): end_session (the Space features: spaceext::session_end_all)
 LIFECYCLE_HOOK("spacecoop.mission_world", lifecycle::kWorldChange, -38,
-               [](const lifecycle::Ctx&) { reset_mission_sync_state(); }, true);
+               [](const lifecycle::Ctx&) {
+                   reset_mission_sync_state();
+                   g_pending_place_objs.clear();
+                   g_pending_monoliths.clear();
+                   g_deferred_world_ops.clear();
+                   g_deferred_world_ops_queued = false;
+               },
+               true);
 LIFECYCLE_HOOK("spacecoop.star_gen_join", lifecycle::kPlayerJoin, 10,
                [](const lifecycle::Ctx& c) {
                    replay_star_gen_to(c.player);
@@ -5674,7 +5874,8 @@ void notify_city_destroyed(void* city, uint32_t attacker_pol)
     uint32_t pid = spacecoop::active_planet_id_now();
     uint32_t noun = game::noun_id(city);
     net::Vec3 pos;
-    if (!pid || !noun || !game::object_position(city, pos))
+    if (!pid || !spacelogic::is_valid_destroy_city_noun(noun) || !game::object_position(city, pos) ||
+        !net::finite3(&pos.x))
         return;
     uint32_t me_pol = spacecoop::player_pol();
     net::Writer w;

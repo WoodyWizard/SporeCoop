@@ -174,7 +174,8 @@ COOP_FIX("allies.keep_stored_mirrors", "BUG-1638", g_keep_mirror_fix,
          "space: keep stored/restoring guest colonies mirrored on Host across reloads to preserve visibility and block NPC expansion");
 static uint32_t g_live_colonies_placed;
 static bool g_applying_place_colony = false;
-static std::vector<wire::space_allies::PlaceColony> g_pending_place_colonies;
+static spacelogic::EpochQueue<wire::space_allies::PlaceColony> g_pending_place_colonies;
+constexpr size_t kPendingPlaceColoniesMax = 64;
 static bool g_place_colony_queued = false;
 static void end_all();
 static void forget_all();
@@ -1395,8 +1396,7 @@ static bool has_live_city_near(const float pos[3], float radius)
 static void flush_pending_place_colonies(void*)
 {
     g_place_colony_queued = false;
-    auto todo = std::move(g_pending_place_colonies);
-    g_pending_place_colonies.clear();
+    auto todo = g_pending_place_colonies.take_if_epoch(spaceext::world_epoch());
     if (!g_ok || todo.empty() || !a_ClearColonyArea || !a_ColonySeqPtr || !a_ColonySeqStart || !a_PlaceColonyCb)
         return;
     for (const auto& msg : todo) {
@@ -1584,7 +1584,8 @@ static void raids_tick(double now)
     }
 }
 
-static std::set<uint32_t> g_pending_host_shared_colonies; // BUG-1647: Guest-founded Together colonies queued for Host colonize_own
+static spacelogic::EpochSet g_pending_host_shared_colonies; // BUG-1647 / BUG-1699: Guest-founded Together colonies queued for Host colonize_own
+constexpr size_t kPendingHostColoniesMax = 64;
 static std::vector<spacemap::KeptMirrorInfo> g_guest_kept_mirrors; // BUG-1648: kept/offline guest colonies received from Host
 static double g_kept_mirrors_sent_at = -100;
 static uint32_t g_kept_mirrors_hash = 0;
@@ -1636,14 +1637,16 @@ static void flush_host_shared_colonies(void*)
 {
     if (!spaceext::is_host() || !spaceext::in_space() || spaceext::rivals() || spacerivals::active())
         return;
-    for (auto it = g_pending_host_shared_colonies.begin(); it != g_pending_host_shared_colonies.end();) {
+    if (g_pending_host_shared_colonies.drop_if_stale(spaceext::world_epoch()))
+        return;
+    for (auto it = g_pending_host_shared_colonies.items.begin(); it != g_pending_host_shared_colonies.items.end();) {
         std::string why = spaceext::colonize_own(*it);
         if (why == "wait") {
             ++it;
         } else {
             if (why.empty())
                 H->log(M, SK_INFO, "space allies: host adopted Guest-founded shared colony %08X (BUG-1647)", *it);
-            it = g_pending_host_shared_colonies.erase(it);
+            it = g_pending_host_shared_colonies.items.erase(it);
         }
     }
 }
@@ -2022,14 +2025,14 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         void* ap = (spaceext::in_space() && context() == 0) ? active_planet_record() : nullptr;
         uint32_t ap_id = readable(ap, 0x188) ? F<uint32_t>(ap, 0x184) : 0;
         if (spaceext::is_host() && (!spaceext::in_space() || ap_id != msg.planet)) {
-            g_pending_host_shared_colonies.insert(msg.planet);
+            g_pending_host_shared_colonies.insert(spaceext::world_epoch(), msg.planet, kPendingHostColoniesMax);
             if (spaceext::in_space())
                 H->run_outside_frame(flush_host_shared_colonies, nullptr);
             return;
         }
         if (!spaceext::in_space())
             return;
-        g_pending_place_colonies.push_back(msg);
+        g_pending_place_colonies.push(spaceext::world_epoch(), msg, kPendingPlaceColoniesMax);
         if (!g_place_colony_queued) {
             g_place_colony_queued = true;
             H->run_outside_frame(flush_pending_place_colonies, nullptr);

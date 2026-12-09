@@ -36,6 +36,7 @@
 #include "lifecycle.h"
 #include "own_world.h"
 #include "space_ext.h"
+#include "space_logic.h"
 #include "space_rivals.h"
 #include "sporekit_game.hpp"
 #include "wire/space_eco.h"
@@ -905,6 +906,36 @@ static void __stdcall h_Eradicate(const uint32_t* key, void* planet)
     spaceext::sync_eco_active_planet_now();
 }
 
+struct PendingEradicate {
+    uint32_t pid = 0;
+    uint32_t key[3] = {};
+};
+static spacelogic::EpochQueue<PendingEradicate> g_pending_eradicates;
+static bool g_eradicate_queued = false;
+constexpr size_t kPendingEradicateMax = 64;
+
+static void flush_eradicates(void*)
+{
+    g_eradicate_queued = false;
+    auto todo = g_pending_eradicates.take_if_epoch(spaceext::world_epoch());
+    if (todo.empty() || !o_Eradicate || !spaceext::in_space() || own_world::space_other())
+        return;
+    uint32_t place = my_place();
+    if (!(place & 0x40000000u))
+        return;
+    uint32_t cur_pid = place & 0x3FFFFFFFu;
+    for (const auto& item : todo) {
+        if (item.pid != cur_pid)
+            continue;
+        void* p = active_planet();
+        if (!p)
+            break;
+        g_erad_rx++;
+        callguard::Hold guard(g_applying_eradicate);
+        o_Eradicate(item.key, p);
+    }
+}
+
 static void on_message(uint8_t kind, uint8_t, net::Reader& r)
 {
     if (own_world::space_other())
@@ -915,10 +946,13 @@ static void on_message(uint8_t kind, uint8_t, net::Reader& r)
         if (!r.ok() || !pid || !o_Eradicate || !spaceext::in_space())
             return;
         uint32_t place = my_place();
-        if ((place & 0x40000000u) && (place & 0x3FFFFFFFu) == pid) {
-            g_erad_rx++;
-            callguard::Hold guard(g_applying_eradicate);
-            o_Eradicate(key, nullptr);
+        if ((place & 0x40000000u) && (place & 0x3FFFFFFFu) == pid && active_planet()) {
+            PendingEradicate pe{pid, {key[0], key[1], key[2]}};
+            g_pending_eradicates.push(spaceext::world_epoch(), pe, kPendingEradicateMax);
+            if (!g_eradicate_queued && H) {
+                g_eradicate_queued = true;
+                H->run_outside_frame(flush_eradicates, nullptr);
+            }
         }
         return;
     }
@@ -1155,6 +1189,8 @@ static void clear_all()
     g_partner_synced_planet.clear();
     g_known_plants.clear();
     g_known_animals.clear();
+    g_pending_eradicates.clear();
+    g_eradicate_queued = false;
 }
 
 static void tick(double now)

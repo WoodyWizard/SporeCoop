@@ -29,6 +29,7 @@
 #include "net/protocol.h"
 #include "own_world.h"
 #include "space_ext.h"
+#include "space_logic.h"
 #include "sporekit_game.hpp"
 #include "space_kept.h"
 #include "kept_disk.h"
@@ -344,6 +345,31 @@ static void host_message(uint8_t kind, uint8_t origin, net::Reader& r)
            m.fresh ? " (fresh)" : "");
 }
 
+struct PendingBadgeProg {
+    int event_id = 0;
+    int delta = 0;
+};
+static spacelogic::EpochQueue<PendingBadgeProg> g_pending_badge_prog;
+static bool g_badge_prog_queued = false;
+constexpr size_t kPendingBadgeProgMax = 64;
+
+static void flush_badge_progress(void*)
+{
+    g_badge_prog_queued = false;
+    auto todo = g_pending_badge_prog.take_if_epoch(spaceext::world_epoch());
+    if (todo.empty() || !g_coop_badges_fix || !spaceext::in_space() || spaceext::rivals() || own_world::space_other() ||
+        !o_Progress)
+        return;
+    for (const auto& item : todo) {
+        void* m = manager();
+        if (!m)
+            break;
+        g_prog_rx++;
+        callguard::Hold guard(g_applying_progress);
+        o_Progress(m, item.event_id, item.delta);
+    }
+}
+
 // decode -> check -> apply (wire/space_badges.h)
 static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
 {
@@ -352,10 +378,10 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         if (!r.ok() || !g_coop_badges_fix || !spaceext::in_space() || spaceext::rivals() || own_world::space_other() ||
             delta <= 0 || delta > 1000 || event_id == 0xC || !o_Progress)
             return;
-        if (void* m = manager()) {
-            g_prog_rx++;
-            callguard::Hold guard(g_applying_progress);
-            o_Progress(m, event_id, delta);
+        g_pending_badge_prog.push(spaceext::world_epoch(), {event_id, delta}, kPendingBadgeProgMax);
+        if (!g_badge_prog_queued && H) {
+            g_badge_prog_queued = true;
+            H->run_outside_frame(flush_badge_progress, nullptr);
         }
         return;
     }
@@ -396,6 +422,8 @@ static void on_session_end()
     g_store.session_end();
     g_have_last = false;
     g_next = 0;
+    g_pending_badge_prog.clear();
+    g_badge_prog_queued = false;
 }
 
 static std::string status()

@@ -3,6 +3,8 @@
 // (make test; built with AddressSanitizer).
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <limits>
 #include <map>
 #include <set>
 
@@ -1168,6 +1170,116 @@ int main()
         CHECK(!spaceallies::should_block_ally_mission(true, true, false, false, false, 0x300u, 0x300u, 0x100u, true, true));
         // Unrelated NPC offering a mission targeting another unrelated NPC -> still allowed
         CHECK(!spaceallies::should_block_ally_mission(true, false, false, false, false, 0x400u, 0x500u, 0x100u, false, false));
+    }
+    // BUG-1695 / BUG-1699 / BUG-1702: Space wire validation, weapon FX filter, capped maps, and epoch-tagged queues
+    {
+        // Weapon FX filter: allow combat weapon strategies, reject non-weapon strategies and superweapons
+        CHECK(spacelogic::is_broadcastable_player_fx_tool(0x2FD3EB55u, 0x12345678u)); // DefaultProjectileWeapon
+        CHECK(spacelogic::is_broadcastable_player_fx_tool(0xFC20C32Du, 0x12345678u)); // DefaultBeamTool
+        CHECK(spacelogic::is_broadcastable_player_fx_tool(0x6CB0B689u, 0x12345678u)); // DefaultAoETool
+        CHECK(spacelogic::is_broadcastable_player_fx_tool(0x8A8B6F35u, 0x12345678u)); // ArtilleryWeaponStrategy
+        CHECK(!spacelogic::is_broadcastable_player_fx_tool(0xF58C1654u, 0x12345678u)); // Abduct
+        CHECK(!spacelogic::is_broadcastable_player_fx_tool(0xFE8FA3D3u, 0x12345678u)); // Scan
+        CHECK(!spacelogic::is_broadcastable_player_fx_tool(0x733B280Cu, 0x12345678u)); // PlaceColony
+        CHECK(!spacelogic::is_broadcastable_player_fx_tool(0xEC439B3Fu, 0x12345678u)); // PlaceObject
+        CHECK(!spacelogic::is_broadcastable_player_fx_tool(0x72E076A7u, 0x12345678u)); // Genesis
+        CHECK(!spacelogic::is_broadcastable_player_fx_tool(0x3E5E4A39u, 0x12345678u)); // MindErase
+        CHECK(!spacelogic::is_broadcastable_player_fx_tool(0xB0DA49D9u, 0x12345678u)); // Default non-weapon
+        CHECK(!spacelogic::is_broadcastable_player_fx_tool(0x2FD3EB55u, 0x05475298u)); // Planet Buster
+        CHECK(!spacelogic::is_broadcastable_player_fx_tool(0x6CB0B689u, 0x1CC65FA3u)); // Fanatical Frenzy
+        CHECK(!spacelogic::is_broadcastable_player_fx_tool(0x6CB0B689u, 0xA43B6F38u)); // Gravitation Wave
+        CHECK(!spacelogic::is_broadcastable_player_fx_tool(0x2FD3EB55u, 0u));          // zero tool id
+
+        // 56-byte Transform float validation (+0x04..+0x37)
+        uint8_t xf[0x38] = {};
+        xf[0] = 0xFF; xf[1] = 0xFF; xf[2] = 0xFF; xf[3] = 0xFF; // flags word is not a float
+        float one = 1.0f;
+        std::memcpy(xf + 0x10, &one, 4);
+        CHECK(spacelogic::finite_transform(xf));
+        CHECK(!spacelogic::finite_transform(nullptr));
+        float bad_nan = std::numeric_limits<float>::quiet_NaN();
+        float bad_inf = std::numeric_limits<float>::infinity();
+        for (size_t off = 4; off < 0x38; off += 4) {
+            uint8_t bad[0x38];
+            std::memcpy(bad, xf, sizeof bad);
+            std::memcpy(bad + off, &bad_nan, 4);
+            CHECK(!spacelogic::finite_transform(bad));
+            std::memcpy(bad + off, &bad_inf, 4);
+            CHECK(!spacelogic::finite_transform(bad));
+        }
+
+        // WC_DAMAGE strict (noun, offset) whitelist
+        CHECK(spacelogic::is_valid_world_combat_target(spacelogic::kCityHallNoun, 0x120));
+        CHECK(spacelogic::is_valid_world_combat_target(spacelogic::kHouseNoun, 0x120));
+        CHECK(spacelogic::is_valid_world_combat_target(spacelogic::kCityNoun, 0x120));
+        CHECK(spacelogic::is_valid_world_combat_target(spacelogic::kTurretNoun, 0x588));
+        CHECK(spacelogic::is_valid_world_combat_target(spacelogic::kCreatureNoun, 0x5A8));
+        CHECK(spacelogic::is_valid_world_combat_target(spacelogic::kCitizenNoun, 0x5A8));
+        CHECK(!spacelogic::is_valid_world_combat_target(spacelogic::kUfoNoun, 0x508));
+        CHECK(!spacelogic::is_valid_world_combat_target(spacelogic::kUfoNoun, 0x120));
+        CHECK(!spacelogic::is_valid_world_combat_target(spacelogic::kTurretNoun, 0x120));  // wrong offset
+        CHECK(!spacelogic::is_valid_world_combat_target(spacelogic::kCityHallNoun, 0x588)); // wrong offset
+        CHECK(!spacelogic::is_valid_world_combat_target(spacelogic::kCityHallNoun, 0x04));  // hostile arbitrary offset
+        CHECK(!spacelogic::is_valid_world_combat_target(0x02446194u, 0x120));               // dead noun
+        CHECK(!spacelogic::is_valid_world_combat_target(0x018C90E8u, 0x120));               // dead noun
+
+        // WC_DESTROY_CITY, WC_COLONY_OP, and TFX_ABDUCT noun whitelists
+        CHECK(spacelogic::is_valid_destroy_city_noun(spacelogic::kCityNoun));
+        CHECK(!spacelogic::is_valid_destroy_city_noun(0x02446194u));
+        CHECK(!spacelogic::is_valid_destroy_city_noun(spacelogic::kUfoNoun));
+
+        CHECK(spacelogic::is_valid_colony_op(spacelogic::kColonyOpRepairHall, spacelogic::kCityHallNoun));
+        CHECK(!spacelogic::is_valid_colony_op(spacelogic::kColonyOpRepairHall, spacelogic::kUfoNoun));
+        CHECK(spacelogic::is_valid_colony_op(spacelogic::kColonyOpSell, spacelogic::kTurretNoun));
+        CHECK(spacelogic::is_valid_colony_op(spacelogic::kColonyOpDemolish, spacelogic::kCityNoun));
+        CHECK(spacelogic::is_valid_colony_op(spacelogic::kColonyOpDemolish, spacelogic::kCityHallNoun));
+        CHECK(!spacelogic::is_valid_colony_op(spacelogic::kColonyOpDemolish, spacelogic::kUfoNoun));
+        CHECK(!spacelogic::is_valid_colony_op(0xDEADBEEFu, spacelogic::kCityNoun));
+
+        CHECK(spacelogic::is_abductable_noun(spacelogic::kCreatureNoun));
+        CHECK(spacelogic::is_abductable_noun(spacelogic::kCitizenNoun));
+        CHECK(spacelogic::is_abductable_noun(spacelogic::kVehicleNoun));
+        CHECK(spacelogic::is_abductable_noun(spacelogic::kPlanetaryArtifactNoun));
+        CHECK(!spacelogic::is_abductable_noun(spacelogic::kUfoNoun));
+        CHECK(!spacelogic::is_abductable_noun(spacelogic::kCityNoun));
+        CHECK(!spacelogic::is_abductable_noun(spacelogic::kCityHallNoun));
+        CHECK(!spacelogic::is_abductable_noun(0x018C90E8u));
+
+        // Capped map insertion never creates empty entries past max_keys (BUG-1699)
+        std::map<uint32_t, std::vector<int>> pm;
+        CHECK(spacelogic::try_push_capped_map(pm, 1u, 10, 2, 2));
+        CHECK(spacelogic::try_push_capped_map(pm, 2u, 20, 2, 2));
+        CHECK(!spacelogic::try_push_capped_map(pm, 3u, 30, 2, 2));
+        CHECK(pm.size() == 2 && pm.count(3u) == 0);
+        CHECK(spacelogic::try_push_capped_map(pm, 1u, 11, 2, 2));
+        CHECK(!spacelogic::try_push_capped_map(pm, 1u, 12, 2, 2));
+        CHECK(pm[1u].size() == 2);
+
+        // EpochQueue and EpochSet cap and world_epoch invalidation (BUG-1699)
+        spacelogic::EpochQueue<int> eq;
+        eq.push(0, 99, 4);
+        CHECK(eq.empty());
+        eq.push(1, 10, 2);
+        eq.push(1, 20, 2);
+        eq.push(1, 30, 2); // evicts oldest (10)
+        CHECK(eq.size() == 2);
+        auto wrong = eq.take_if_epoch(2); // stale world drops entries
+        CHECK(wrong.empty() && eq.empty());
+        eq.push(2, 40, 2);
+        eq.push(2, 50, 2);
+        auto right = eq.take_if_epoch(2);
+        CHECK(right.size() == 2 && right[0] == 40 && right[1] == 50 && eq.empty());
+
+        spacelogic::EpochSet es;
+        CHECK(!es.insert(0, 1u, 2));
+        CHECK(es.insert(1, 100u, 2));
+        CHECK(es.insert(1, 200u, 2));
+        CHECK(!es.insert(1, 300u, 2)); // cap reached
+        CHECK(es.size() == 2);
+        CHECK(es.drop_if_stale(2)); // stale world clears set
+        CHECK(es.empty());
+        CHECK(es.insert(2, 300u, 2));
+        CHECK(!es.drop_if_stale(2) && es.size() == 1);
     }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;

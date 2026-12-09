@@ -21,6 +21,7 @@
 #include "net/validate.h"
 #include "net/snapshot_rx.h"
 #include "space_rivalry.h"
+#include "space_logic.h"
 #include "spacecoop.h"
 #include "sporekit_game.hpp"
 #include "fixes.h"
@@ -58,8 +59,11 @@ static void clear_fx_tools(bool release)
 {
     if (release) {
         for (auto& [k, ptr] : g_fx_tools) {
-            if (ptr && !IsBadReadPtr(ptr, 4))
-                skg::vcall<uint32_t>(ptr, 1); // Release
+            if (ptr && skg::readable(ptr, 4)) {
+                void* vt = *(void**)ptr;
+                if (vt && skg::readable(vt, 12))
+                    skg::vcall<uint32_t>(ptr, 2); // DefaultRefCounted::Release (slot 2; slot 1 is AddRef)
+            }
         }
     }
     g_fx_tools.clear();
@@ -569,12 +573,15 @@ static int SK_THISCALL h_FireTool(void* mgr, void* tool, void* owner, const floa
         void* u = (uint8_t*)owner - kLoco;
         ship_fired(tool, u, aim, dp, a5, target);
         if (g_player_fx_fix && !g_replaying_player_fx && u == player_ufo() && tool && aim && in_space() && C.sess &&
-            C.sess->connected() && !IsBadReadPtr(tool, 0x10) && !IsBadReadPtr(aim, 12) && net::finite3(aim)) {
+            C.sess->connected() && skg::readable(tool, 0x180) && skg::readable(*(void**)tool, 0x1C) &&
+            skg::readable(aim, 12) && net::finite3(aim)) {
             const uint32_t* key = skg::vcall<const uint32_t*>(tool, 0x18 / 4);
-            uint32_t tid = (key && !IsBadReadPtr(key, 4)) ? key[0] : 0u;
+            uint32_t tid = (key && skg::readable(key, 4)) ? key[0] : 0u;
+            uint32_t strat = F<uint32_t>(tool, 0x178);
             double now = H->time_seconds();
             uint32_t place = C.my_place ? C.my_place().world : 0u;
-            if (tid && place && (now - g_last_player_fx_at >= 0.065 || tid != g_last_player_fx_tool)) {
+            if (spacelogic::is_broadcastable_player_fx_tool(strat, tid) && place &&
+                (now - g_last_player_fx_at >= 0.065 || tid != g_last_player_fx_tool)) {
                 g_last_player_fx_at = now;
                 g_last_player_fx_tool = tid;
                 g_player_fx_tx++;
@@ -1151,7 +1158,8 @@ static void guest_state(net::Reader& r, bool guest_led_body = false)
         net::Quat q;
         q.x = r.f32(); q.y = r.f32(); q.z = r.f32(); q.w = r.f32();
         float hp = r.f32(), mx = r.f32();
-        if (!r.ok())
+        if (!r.ok() || !net::finite3(&p.x) || !std::isfinite(q.x) || !std::isfinite(q.y) || !std::isfinite(q.z) ||
+            !std::isfinite(q.w) || !std::isfinite(hp))
             return;
         if (g_chunk_fix)
             g_rx.saw(id);
@@ -1691,10 +1699,12 @@ void on_escort_state(uint8_t origin, net::Reader& r)
             }
             if (!known)
                 continue;
-            float pos[3] = {p.x, p.y, p.z};
             uint32_t epol = war_with(origin) ? 0xFFFFFFFFu : mine;
-            void* u = skg::cdecl_call<void*>(a_SpawnUFO, 6, epol, pos, key, 0); // Defender visual mirror
+            void* u = skg::cdecl_call<void*>(a_SpawnUFO, 6, &epol, (void*)key); // Defender visual mirror (3-arg cdecl)
             if (u) {
+                game::set_object_position(u, p);
+                float pp[3] = {p.x, p.y, p.z}, qq[4] = {q.x, q.y, q.z, q.w};
+                vcall<void>((uint8_t*)u + kLoco, 0x44 / 4, (const float*)pp, (const float*)qq); // Teleport
                 F<uint8_t>(u, kInvincible) = 1;
                 F<uint8_t>(u, kAtDest) = 1;
                 em.u = u;
@@ -1941,14 +1951,14 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         float dmg = r.f32();
         int t = (int)r.u32();
         float dir[3] = {r.f32(), r.f32(), r.f32()};
-        if (r.ok())
+        if (r.ok() && std::isfinite(dmg) && net::finite3(dir))
             apply_hit(from, id, dmg, t, dir);
     } else if (type == net::MSG_UFO_DAMAGE && is_guest()) {
         float dmg = r.f32();
         int t = (int)r.u32();
         float dir[3] = {r.f32(), r.f32(), r.f32()};
         uint16_t att = r.u16();
-        if (r.ok())
+        if (r.ok() && std::isfinite(dmg) && net::finite3(dir))
             apply_damage(0, dmg, t, dir, att);
     }
 }
@@ -2039,7 +2049,8 @@ void replay_player_fx(uint8_t origin, uint32_t place, uint32_t tool_inst, const 
         else
             tool = nullptr;
     }
-    if (!tool || IsBadReadPtr(tool, 0x20))
+    if (!tool || !skg::readable(tool, 0x180) ||
+        !spacelogic::is_broadcastable_player_fx_tool(F<uint32_t>(tool, 0x178), tool_inst))
         return;
     g_player_fx_rx++;
     callguard::Hold fx(g_replaying_player_fx);
