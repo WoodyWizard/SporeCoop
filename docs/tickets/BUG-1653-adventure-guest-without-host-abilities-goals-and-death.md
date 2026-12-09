@@ -15,7 +15,7 @@ tests:
 switch:
 signature:
 docs:
-related: BUG-1474
+related: BUG-1474, BUG-1670, BUG-1671
 ---
 
 ## Report
@@ -24,8 +24,8 @@ related: BUG-1474
 3. **Guest limitations even when Host IS in the adventure:**
    - **Non-damage captain abilities (Stun, Knockback, Charm, Fear, Ally Heal)** work on Host but are dead for Guests (`damage_filter` only forwards `damage > 0.f`, and `player_rules.cpp` hooks require `kCreature`).
    - **Concurrent multi-count goals and same-`obj_id` building deaths** drop the second player's progress because Guests send absolute `cur_count + 1` instead of deltas (`commit_goal`: `g.count <= prev`, `commit_death`: `deaths <= prev`).
-   - **Partial building/crate/turret damage** is unsynced (only `hp <= 0` deaths sync via `K_DEATH`).
-   - **Captain held items, Guest -> Host NPC item transfers, gates, and vehicles** are unsynced.
+   - **Partial building/turret damage** is unsynced (only `kBuildingNoun` `0x070703B3` `hp <= 0` deaths sync via `K_DEATH`; Pass 3 verified crates/barrels/mines/grenades have nouns `0x018C88E4`/`0x03A2511E` and do NOT sync even on death, tracked in `BUG-1670`).
+   - **Captain held items, Guest -> Host NPC/vehicle/building item transfers, gates, and vehicles** are unsynced.
    - **Guest out-of-lives death (`SetState(6)`):** Held silently so the run continues, but with no respawn/revive path in `kScenario`, leaving the Guest stranded dead until Host wins or fails.
 
 ## Root cause

@@ -1,0 +1,40 @@
+---
+id: BUG-1659
+title: "Creature: Guest Play Fetch, Play/Hug Packmate, non-combat pack commands, Together nest migration, and Guest mating reaction"
+status: open
+kind: desync
+stage: Creature
+reported: 2026-12-09
+source: Pass 3 exhaustive unhooked-actions census of CreatureClickObject (0x00D32FD0), 0x00D40C70, 0x00D52E40, 0x00D8ECB0
+role: guest
+versions: 0.8.6
+fixed_in:
+branch:
+commits:
+tests:
+switch:
+signature:
+docs:
+related: BUG-1650, BUG-1652, BUG-1305
+---
+
+## Report
+Five Creature Stage interactions are unhooked or Host-only:
+1. **Play Fetch (`case 0x0C`, `hi=0x40000`, BT `0x039F6486`) and Play/Hug Packmate (`case 0x0A`, `hi=0x40000000`, BT `0x13FEFCA7`):** `social.cpp:413` (`h_Post`) only forwards `lo & 0x10000`. Guests clicking a packmate/ally to play fetch or play/hug only post to local AI-less proxies; on Host the packmate never reacts.
+2. **Non-combat Guest pack commands (`cPosseSimulator_Relay` `0x00D52E40` & rally/drop hotkey input `0x21` / msg `0x03C7560D` `hi=0x40000`):** Guest's pack members on Host never receive `0x10000` (physically join Guest's social dance/song), `0x20000`/`0x40000` (eat/follow), or `hi=0x40000` (pack rally/drop).
+3. **Together-mode nest migration (`CreatureGame_JoinNestHerd` `0x00D40C70` & `PlaySpeciesMigrate` `0x00D40E20`):** Completely unhooked in Together mode (extends `BUG-1652` #1 which only tracked Rivals). Migrating to a new nest via nest click (`0x00D2EDA0`), `NestTick`, Claim Nest BT (`0x00D8D270`), or `BT_MateTick` diverges Host and Guests' `avatar_herd` (wrong respawn point, wrong nest regen zone `+0xFB8`, wrong mating nest and family eggs).
+4. **Guest mating call (`0x10`, `BT_MatingCallTick` `0x00D8ECB0`):** `guest_mating.cpp` opens the Editor locally for Guests, but Host's nest mate never shows hearts/approaches Guest's puppet, lays an egg, or spawns a baby on Host.
+
+## Root cause
+- `social.cpp:413` filters stimuli narrowly to `lo & 0x10000`.
+- `0x00D40C70` / `0x00D40E20` and `0x00D8ECB0` are unhooked.
+- `0x00D35190` (`0x03C7560D`) has no Guest -> Host pack relay.
+
+## Fix
+Pending.
+
+## Verification
+Pending.
+
+## History
+- 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.

@@ -1,0 +1,42 @@
+---
+id: BUG-1668
+title: "Space: player weapon damage to cities/buildings/turrets/creatures (incl. Gravitation Wave), world-view colony sell/demolish/repair, and player weapon visuals unhooked"
+status: open
+kind: desync
+stage: Space
+reported: 2026-12-09
+source: Pass 3 exhaustive unhooked-actions census of 0x00BCF860, 0x00BCEE50, 0x00FFA7B0, 0x0100B730, squadron.cpp:440
+role: both
+versions: 0.8.6
+fixed_in:
+branch:
+commits:
+tests:
+switch:
+signature:
+docs:
+related: BUG-1645, BUG-1646, BUG-1647, BUG-1667
+---
+
+## Report
+1. **Player weapon damage to cities, buildings, turrets, citizens, and animals is 100% unsynced in Space Stage:** `squadron.cpp` only hooks `cGameDataUFO::TakeDamage` (`0x00C3CEC0`), while `civ.cpp` gates its city hooks to Civ Stage and `space_rivals.cpp` `h_DestroyCity`/`h_SetCaptureProgress` only guard protected homeworlds. Lasers, pulses, bombs, antimatter bombs, missiles, and **Gravitation Wave (`0xA43B6F38`)** deal 0 damage and destroy 0 cities/turrets on the partner's machine (even while galactic-code diplomacy penalties sync via `h_ApplyEv`!).
+2. **Space world-view colony actions outside Colony Planner (`cSimulatorSpaceGame::HandleMessage` `0x0100B730`) are 100% unhooked:**
+   - `0x035DA7E9`: sell building or turret from planet view
+   - `0x035EEE4D`: demolish entire colony and refund Colony Incredi-Pak (`0x733B280C`)
+   - `0x03E7DE8F` / `0x03E7DE95`: repair / destroy City Hall
+   All four bypass `civ.cpp` `g_space_planner_snap` (`CMD_SPACE_PLANNER_SYNC`).
+3. **Player weapon and shield visuals are never rendered on partners' screens:** `squadron.cpp:440` (`ship_fired` in `h_FireTool` `0x01050080`) only tracks NPC ships in `g_hid`, never `player_ufo()`.
+
+## Root cause
+- `cCityHall::TakeDamage` (`0x00BCF860`), `cBuilding::TakeDamage` (`0x00BCEE50`), `cCreatureAnimal::TakeDamage` (`0x00C075E0`), `cCreatureCitizen::TakeDamage` (`0x00C26940`), and `cSimPlanetHighLOD::DestroyCity` (`0x00FFA7B0`) lack Space Stage replication.
+- `cSimulatorSpaceGame::HandleMessage` (`0x0100B730`) colony-management messages bypass Colony Planner snapshot diffs.
+- `squadron.cpp:440` excludes `player_ufo()` from `h_FireTool` broadcast.
+
+## Fix
+Pending.
+
+## Verification
+Pending.
+
+## History
+- 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.
