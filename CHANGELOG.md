@@ -8,14 +8,14 @@ Co-op gameplay, diplomacy, colony sync, and Galactic Adventures update across Ce
 
 ### Fixed
 - **Cell & Creature Co-op Combat and Revive Cooldowns (`mods/coop/cellsync*.cpp`, `mods/coop/coop.cpp`, `mods/coop/i18n.h`)**:
-  - Fixed Cell Stage swallow-whole deaths bypassing co-op knockout state so swallowed co-op players enter the normal knockout/revive flow (`BUG-1630`).
-  - Added anti-abuse revive/knockout cooldowns in Together mode: 30 s Cell KO cooldown (`BUG-1631`) and 60 s Creature revive cooldown (`BUG-1632`), with localized rate-limited notifications in all 5 supported languages (EN, RU, HU, ES, ZH).
+  - Fixed Cell Stage swallow-whole deaths bypassing co-op knockout state so swallowed co-op players enter the normal knockout/revive flow.
+  - Added anti-abuse revive/knockout cooldowns in Together mode: 30 s Cell KO cooldown and 60 s Creature revive cooldown, with localized rate-limited notifications in all 5 supported languages (EN, RU, HU, ES, ZH).
   - Added a clear localized notice when a Creature Stage guest attempts to socialize while the Host is inside an editor.
 - **Lobby Privacy & UI Polish (`mods/coop/coop_ui.cpp`)**:
   - Enabled automatic IP masking in the Lobby via `coop_ui::mask_ip_now()` to prevent accidental IP exposure on streams.
   - Widened the Lobby Rivals and Space mode buttons (`140px -> 200px`) so localized labels fit without clipping.
 - **Civilization Together City Ownership (`mods/coop/civ.cpp`, `mods/coop/civ_rivals.cpp`)**:
-  - Fixed a Civ Together lockout where players could get blocked from managing shared cities (`BUG-1634`) and added a localized, 3 s deduplicated `"This city belongs to ..."` toast.
+  - Fixed a Civ Together lockout where players could get blocked from managing shared cities and added a localized, 3 s deduplicated `"This city belongs to ..."` toast.
 - **Civilization Rivals Diplomacy & Turret Combat (`mods/coop/civ_rivals.cpp`, `mods/coop/civ_rivals_logic.h`, `mods/coop/civ.cpp`, `mods/coop/civ_shots.cpp`)**:
   - Bridged native Civ comm-screen war and hostility events (`0x0526E4FE`, `0x0526E50E`, `0x0526E4E5`) directly into `rivals::request_relation(DeclareWar)` so declaring war through the in-game diplomacy screen works immediately alongside **F9 -> Rivals**.
   - Refreshed cached `CalculateRelationshipAbsolute` values after writing native diplomacy, cleared leftover truce timers (`civ+0x4B8`) on War, updated the non-player -> player direction first, and triggered diplomacy sync immediately on both Host and Guest whenever player relations change so city turrets immediately recognize enemy vehicles.
@@ -24,8 +24,8 @@ Co-op gameplay, diplomacy, colony sync, and Galactic Adventures update across Ce
   - Added live same-planet Colony Incredi-Pak placement relay (`K_PLACE_COLONY`): when a player drops a colony pod on a planet where a partner is already landed in Space Together, the partner's game replays the native colony drop pod immediately instead of leaving the planet empty until reload.
   - Kept stored and restoring guest colonies mirrored on Host across reloads and rejoins (`host_kept_colonies()`, `partner_city_blob_by_name()`), preserving colony visibility and blocking NPC expansion into guest star systems during reload windows.
   - Guarded `take_npc_star()` during kept-colony restore so an NPC-owned star is not transferred when the NPC has other colonized planets in the same system, preventing phantom guest ownership over unrelated NPC colonies.
-  - Maintained positive allied relationship scores on partner mirror empires directly via `RelEventMap_Index` and blocked third-party AI combat/capture quests and false eco-disaster alerts targeting allied partner mirrors (`BUG-1635`).
-  - Prevented Space Colony Planner and UI modals from freezing multiplayer simulation (`BUG-1636`), synchronized Space mission-accept starter tools (`BUG-1637`), and added a Space Together dropped-spice F5 gift hint.
+  - Maintained positive allied relationship scores on partner mirror empires directly via `RelEventMap_Index` and blocked third-party AI combat/capture quests and false eco-disaster alerts targeting allied partner mirrors.
+  - Prevented Space Colony Planner and UI modals from freezing multiplayer simulation, synchronized Space mission-accept starter tools, and added a Space Together dropped-spice F5 gift hint.
 - **Galactic Adventures NPC Held-Item Sync (`mods/coop/adventure.cpp`, `mods/coop/adventure_logic.h`)**:
   - Changed guest NPC `cCreatureBase_DropItem` to an edge-triggered check (`should_drop_npc_held_item`) and preserved `kActorFlagHoldingItem` in `UnpairedHostTracker`, stopping guests from prematurely dropping items held by scenario NPCs before the Host releases them.
 
