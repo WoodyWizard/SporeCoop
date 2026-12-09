@@ -84,7 +84,8 @@ inline std::string trim_right_spaces(std::string s)
 
 inline std::string fit_ellipsis(std::string s, float max_px)
 {
-    s = trim_right_spaces(std::move(s));
+    std::string orig = trim_right_spaces(std::move(s));
+    s = orig;
     const std::string ell = "...";
     float ell_w = measure(ell);
     while (!s.empty() && measure(s) + ell_w > max_px) {
@@ -92,6 +93,21 @@ inline std::string fit_ellipsis(std::string s, float max_px)
         while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80)
             n--;
         s.resize(n);
+    }
+    // BUG-1694: if trimming sliced inside a non-CJK word (next dropped char is not a space or CJK),
+    // back up to the previous space boundary so we never emit awkward stubs like "ar..." or "F...".
+    if (s.size() < orig.size() && !s.empty()) {
+        uint32_t next_dropped = 0;
+        next_cp(orig, s.size(), next_dropped);
+        if (next_dropped != ' ' && !is_cjk_breakable(next_dropped)) {
+            size_t sp = s.rfind(' ');
+            if (sp != std::string::npos && sp > 0)
+                s.resize(sp);
+        }
+    }
+    s = trim_right_spaces(std::move(s));
+    while (!s.empty() && (s.back() == ',' || s.back() == ':' || s.back() == ';' || s.back() == '(')) {
+        s.pop_back();
         s = trim_right_spaces(std::move(s));
     }
     return s + ell;

@@ -196,6 +196,20 @@ uint32_t g_lan_fake_until = 0;
 
 void chat_log(const std::string& s, uint32_t argb)
 {
+    // BUG-1691: 2.5 s dedup window so rapid identical events do not flood lobby chat history.
+    static std::vector<std::pair<std::string, double>> s_recent;
+    double now = H ? H->time_seconds() : 0.0;
+    s_recent.erase(std::remove_if(s_recent.begin(), s_recent.end(),
+                                  [now](const auto& e) { return now - e.second >= 2.5 || now < e.second; }),
+                   s_recent.end());
+    for (const auto& e : s_recent) {
+        if (e.first == s)
+            return;
+    }
+    if (s_recent.size() >= 16)
+        s_recent.erase(s_recent.begin());
+    s_recent.emplace_back(s, now);
+
     g_chat.push_back(s);
     g_chat_col.push_back(argb);
     while (g_chat.size() > 50)
@@ -642,7 +656,8 @@ void host_away_tick(double now)
         if (o == dna_route::Owed::Pay) {
             dna_host_gain({dna_ledger::Cause::Owed, 0, g_dna_owed}, game::dna());
             game::dna_add_raw(g_dna_owed);
-            feed("the DNA your partners earned meanwhile: +" + std::to_string((int)g_dna_owed));
+            feed(std::string(i18n::tr("DNA your partners earned meanwhile: +", "ДНК, заработанные напарниками: +")) +
+                 std::to_string((int)g_dna_owed));
             g_dna_owed = 0;
             g_dna_owed_paid++;
         } else if (o == dna_route::Owed::Clear) { // BUG-0233: another stage or world
@@ -715,11 +730,15 @@ void host_away_tick(double now)
         auto hi = g_remotes.find(0);
         if (hi != g_remotes.end() && !hi->second.buf.empty() && (hi->second.buf.latest().flags & net::PF_RESYNC)) {
             // BUG-0332: the host's one reload of the new Tribe world
-            feed(host + " (host) is loading the new world once, so that everybody has the same ground (about 10 s)");
+            feed(host + i18n::tr(" (host) is loading the new world once so everybody has the same ground (~10 s)",
+                                 " (хост) один раз перезагружает мир для синхронизации рельефа (~10 с)"));
             return;
         }
-        const char* where = why == 'e' ? "is in an editor" : why == 'l' ? "is loading" : "left for the main menu";
-        feed(host + " (host) " + where + ": you play on alone until " + host + " is back");
+        const char* where = why == 'e' ? i18n::tr("is in an editor", "в редакторе")
+                            : why == 'l' ? i18n::tr("is loading", "на загрузке")
+                                         : i18n::tr("left for the main menu", "вышел в меню галактики");
+        feed(host + i18n::tr(" (host) ", " (хост) ") + where +
+             i18n::tr(": you play on alone until the host is back", ": вы играете дальше, пока хост не вернётся"));
         return;
     }
     auto it = g_remotes.find(0);
@@ -737,11 +756,14 @@ void host_away_tick(double now)
             g_solo_await_until = now + kSoloAwait;
         }
     }
-    std::string dna = g_solo_dna >= 1 ? ": your " + std::to_string((int)g_solo_dna) + " DNA go to the pack" : "";
+    std::string dna = g_solo_dna >= 1
+                          ? std::string(i18n::tr(": synced +", ": синхронизировано +")) + std::to_string((int)g_solo_dna) +
+                                i18n::tr(" DNA", " ДНК")
+                          : "";
     if (end == dna_route::SoloEnd::SendBack)
-        feed(host + " (host) is back" + dna);
+        feed(host + i18n::tr(" (host) is back", " (хост) вернулся") + dna);
     else if (end == dna_route::SoloEnd::Send)
-        feed(host + " (host) plays again" + dna);
+        feed(host + i18n::tr(" (host) plays again", " (хост) снова в игре") + dna);
     else { // BUG-0233: the host did not come back to this stage (it moved on, or we did)
         LOG("host away ended without its return (host mode %08X): solo DNA %.1f of mode %08X dropped",
             hs ? hs->mode : 0, g_solo_dna, g_solo_mode);
@@ -1365,7 +1387,7 @@ std::vector<Mark> g_marks;
 void add_mark(uint8_t from, const net::Vec3& p, uint32_t mode)
 {
     g_marks.push_back({"[ ! ] " + g_sess.name_of(from), p, mode, H->time_seconds() + 6.0, 0xFFFFD040});
-    feed(g_sess.name_of(from) + " pings a place");
+    feed(g_sess.name_of(from) + i18n::tr(" pings a place", " поставил(а) метку"));
 }
 
 void add_beacon(const net::Vec3& p, const std::string& text, double seconds, uint32_t argb)
@@ -1461,26 +1483,90 @@ static const char* hud_mode_name(uint32_t mode)
     }
 }
 
-// tribe stage: the owner's name over every member of the player tribe (own members in gold)
-void draw_owner_tags()
+// BUG-1693: screen-space unit tag clustering (110 px radius -> "Name x6", max 3 clusters per owner) so dense
+// Civ fleets and Tribe crowds never turn into an unreadable wall of overlapping nametags.
+struct UnitTagCluster {
+    float sum_x = 0, sum_y = 0;
+    float at[3] = {0, 0, 0};
+    int count = 0;
+};
+static void emit_clustered_unit_tags(const char* kind, int prio,
+                                     const std::map<uint8_t, std::vector<UnitTagCluster>>& per_owner, int sw, int sh)
 {
+    constexpr float kRadiusSq = 110.f * 110.f;
+    constexpr size_t kMaxClustersPerOwner = 3;
+    float cx = sw > 0 ? sw * 0.5f : 720.f;
+    float cy = sh > 0 ? sh * 0.5f : 540.f;
+    for (const auto& [owner, pts] : per_owner) {
+        std::vector<UnitTagCluster> clusters;
+        for (const auto& pt : pts) {
+            bool merged = false;
+            for (auto& cl : clusters) {
+                float dx = pt.sum_x - (cl.sum_x / cl.count);
+                float dy = pt.sum_y - (cl.sum_y / cl.count);
+                if (dx * dx + dy * dy <= kRadiusSq) {
+                    cl.sum_x += pt.sum_x;
+                    cl.sum_y += pt.sum_y;
+                    cl.count += pt.count;
+                    merged = true;
+                    break;
+                }
+            }
+            if (!merged)
+                clusters.push_back(pt);
+        }
+        std::sort(clusters.begin(), clusters.end(), [cx, cy](const UnitTagCluster& a, const UnitTagCluster& b) {
+            if (a.count != b.count)
+                return a.count > b.count;
+            float ax = a.sum_x / a.count - cx, ay = a.sum_y / a.count - cy;
+            float bx = b.sum_x / b.count - cx, by = b.sum_y / b.count - cy;
+            return ax * ax + ay * ay < bx * bx + by * by;
+        });
+        if (clusters.size() > kMaxClustersPerOwner)
+            clusters.resize(kMaxClustersPerOwner);
+        std::string base = owner == g_sess.my_id() ? g_name : g_sess.name_of(owner);
+        for (const auto& cl : clusters) {
+            std::string label = cl.count > 1 ? (base + " x" + std::to_string(cl.count)) : base;
+            pfind::tag(kind, owner, label, cl.sum_x / cl.count, cl.sum_y / cl.count, cl.at, prio);
+            g_tags_drawn++;
+        }
+    }
+}
+
+// tribe stage: the owner's name over every member of the player tribe (chiefs individual; citizens clustered, BUG-1693)
+void draw_owner_tags(int sw, int sh)
+{
+    struct Acc {
+        std::map<uint8_t, std::vector<UnitTagCluster>> members;
+    } acc;
     tribe::for_each_owned(
-        [](void* c, uint8_t owner, void*) {
+        [](void* c, uint8_t owner, void* u) {
+            auto* a = (Acc*)u;
             net::Vec3 p = game::position(c);
             float len = std::sqrt(p.x * p.x + p.y * p.y + p.z * p.z);
             float up = len > 1 ? 2.6f / len : 0;
             float w[3] = {p.x + p.x * up, p.y + p.y * up, p.z + p.z * up}, sc[2];
             if (!H->world_to_screen(w, sc))
                 return;
-            std::string n = owner == g_sess.my_id() ? g_name : g_sess.name_of(owner);
-            bool chief = tribe::is_chief(c);
-            if (chief)
+            if (tribe::is_chief(c)) {
+                std::string n = owner == g_sess.my_id() ? g_name : g_sess.name_of(owner);
                 n = "\u2605 " + n + i18n::tr("'s chief", " (вождь)");
-            float at[3] = {p.x, p.y, p.z};
-            pfind::tag(chief ? "chief" : "member", owner, n, sc[0], sc[1], at, chief ? 1 : 3); // F2 colour, BUG-0949
-            g_tags_drawn++;
+                float at[3] = {p.x, p.y, p.z};
+                pfind::tag("chief", owner, n, sc[0], sc[1], at, 1); // F2 colour, BUG-0949
+                g_tags_drawn++;
+            } else {
+                UnitTagCluster pt;
+                pt.sum_x = sc[0];
+                pt.sum_y = sc[1];
+                pt.at[0] = p.x;
+                pt.at[1] = p.y;
+                pt.at[2] = p.z;
+                pt.count = 1;
+                a->members[owner].push_back(pt);
+            }
         },
-        nullptr);
+        &acc);
+    emit_clustered_unit_tags("member", 3, acc.members, sw, sh);
 }
 
 // WP-R1 of 0.7.17 (BUG-1472; PR #214): a downed creature (revive.cpp): "DOWN <s>: name" over a partner's, with the
@@ -1514,24 +1600,38 @@ static void draw_downed_tags()
         nullptr);
 }
 
-// civilization: owner names over the player's cities and vehicles
-void draw_civ_tags()
+// civilization: owner names over the player's cities and vehicles (cities individual; vehicles clustered, BUG-1693)
+void draw_civ_tags(int sw, int sh)
 {
+    struct Acc {
+        std::map<uint8_t, std::vector<UnitTagCluster>> vehicles;
+    } acc;
     civ::for_each_owned(
-        [](void*, const net::Vec3& p, uint8_t owner, bool city, void*) {
+        [](void*, const net::Vec3& p, uint8_t owner, bool city, void* u) {
+            auto* a = (Acc*)u;
             float len = std::sqrt(p.x * p.x + p.y * p.y + p.z * p.z);
             float up = len > 1 ? (city ? 30.f : 6.f) / len : 0;
             float w[3] = {p.x + p.x * up, p.y + p.y * up, p.z + p.z * up}, sc[2];
             if (!H->world_to_screen(w, sc))
                 return;
-            std::string n = owner == g_sess.my_id() ? g_name : g_sess.name_of(owner);
-            if (city)
-                n = "[" + n + "]";
-            float at[3] = {p.x, p.y, p.z};
-            pfind::tag(city ? "city" : "vehicle", owner, n, sc[0], sc[1], at, city ? 3 : 4); // F2 colour, BUG-0949
-            g_tags_drawn++;
+            if (city) {
+                std::string n = "[" + (owner == g_sess.my_id() ? g_name : g_sess.name_of(owner)) + "]";
+                float at[3] = {p.x, p.y, p.z};
+                pfind::tag("city", owner, n, sc[0], sc[1], at, 3); // F2 colour, BUG-0949
+                g_tags_drawn++;
+            } else {
+                UnitTagCluster pt;
+                pt.sum_x = sc[0];
+                pt.sum_y = sc[1];
+                pt.at[0] = p.x;
+                pt.at[1] = p.y;
+                pt.at[2] = p.z;
+                pt.count = 1;
+                a->vehicles[owner].push_back(pt);
+            }
         },
-        nullptr);
+        &acc);
+    emit_clustered_unit_tags("vehicle", 4, acc.vehicles, sw, sh);
 }
 
 // A menu over the game (the pause menu "Options", the co-op window): the world labels (name
@@ -1563,7 +1663,8 @@ static bool cinematic_holds_labels()
         return false;
     if (g_mode != modes::kCell && g_mode != modes::kCreature && g_mode != modes::kTribe && g_mode != modes::kCiv)
         return false;
-    return coop_ui::input_lock_now() > 0 || world::time_paused();
+    // BUG-1693: suppress world labels during any 3D cutscene in Cell/Creature/Tribe/Civ, even when time is not paused.
+    return true;
 }
 
 bool shown_chain(sui::Win w)
@@ -1641,6 +1742,22 @@ static bool find_placed(const net::Vec3& p, float ref_r)
     return findx::placed(q, ref_r);
 }
 
+// BUG-1692: in Rivals mode across all 5 stages, directional arrows, minimap blips, RTS cursors, and exact HP tags
+// are visible for allied partners only (never leak Neutral/War enemies).
+static bool rivals_partner_visible(uint8_t peer_id)
+{
+    const uint8_t me = g_sess.my_id();
+    if (peer_id == me)
+        return true;
+    if (rivals::active_in_stage() || pfind::g_test_rivals)
+        return rivals::should_show_partner_locator(true, rivals::relation(me, peer_id));
+    if (g_mode == modes::kSpace && spaceext::rivals())
+        return spaceext::relation(me, peer_id) == spaceext::Relation::Ally;
+    return true;
+}
+
+bool mode_switch_pending(); // defined in vote.cpp
+
 // F2 (BUG-0764): where every partner is in this stage, for the arrows and the minimap. Cell, Creature, Space: its
 // creature / cell / ship (the puppet); Tribe: its chief (else its pointer); Civ: where it plays now (its pointer
 // marker, the camera's focus) else its first city. me: the own avatar (Tribe: the own chief).
@@ -1692,6 +1809,9 @@ static std::vector<pfind::Target> find_targets(float me[3], bool& has_me)
     float ref_r = has_me ? find_ref_radius(me) : 0.f;
     for (auto& [id, r] : g_remotes) {
         if (id == g_sess.my_id() || r.echo)
+            continue;
+        // BUG-1692: never leak Neutral/War enemies via arrows or minimap across any Rivals stage
+        if (!rivals_partner_visible(id))
             continue;
         // C1: skip partners currently in an editor, wrapped in a cocoon, or not in-world
         if (cocoon::active(id))
@@ -1748,11 +1868,14 @@ void on_overlay(void*, int, void*)
         return;
     int sw = 0, sh = 0;
     H->screen_size(&sw, &sh);
-    // world labels stay off while a menu is up (and the co-op window: also right when it opens)
-    bool labels = !g_menu_up && !coop_ui::is_open();
-    if (!labels)
+    // BUG-1693: unified overlay suppression gate (menus, F9 UI, game modals, Civ planner, loading screens, cutscenes)
+    const bool loading_now = g_mode == modes::kLoad || (game_busy() & busy::kLoading) != 0 ||
+                             world::load_queued() || mode_switch_pending();
+    const bool ui_or_modal = g_menu_up || coop_ui::is_open() || coop_ui::game_modal_up() || civ::planner_open();
+    bool labels = !ui_or_modal && !loading_now;
+    if (ui_or_modal)
         g_menu_hidden++;
-    else if (cinematic_holds_labels()) { // BUG-0985
+    else if (labels && cinematic_holds_labels()) { // BUG-0985, BUG-1693
         labels = false;
         g_cine_hidden++;
     }
@@ -1760,14 +1883,15 @@ void on_overlay(void*, int, void*)
     const bool in_editor = g_mode == modes::kEdit || g_mode == modes::kEditor ||
                            (g_mode == modes::kScenario && modes::adventure_sub_mode() == 1);
     const bool in_play_mode = stage_mode(g_mode) || (g_mode == modes::kScenario && modes::adventure_sub_mode() != 1);
-    // C1: never leak world-space nameplates or partner arrows onto loading screens, menus,
-    // editors, death fades, or transitions without a live local avatar.
-    if (!in_play_mode || g_mode == modes::kLoad || g_mode == modes::kMenu || in_editor ||
+    // C1 / BUG-1693: never leak world-space nameplates or partner arrows onto loading screens, menus,
+    // editors, modals, City Planner, death fades, or transitions without a live local avatar.
+    if (!in_play_mode || loading_now || g_mode == modes::kMenu || in_editor ||
         (g_local_flags & net::PF_DEAD) ||
         (g_mode == modes::kCreature && !game::avatar()) ||
         (g_mode == modes::kCell && !g_local)) {
         labels = false;
     }
+    notify::set_right_inset(g_mode == modes::kCiv ? 88.f : 0.f); // BUG-1693: clear Civ right-side vehicle rail
     // F3 (BUG-0768) / B10.1: respect all.name_tags live across all stages including Rivals.
     bool tags = labels && settings::on(settings::kNameTags);
     g_tags_drawn = 0;
@@ -1777,8 +1901,8 @@ void on_overlay(void*, int, void*)
         cellsync::draw_overlay();
         spacecoop::draw_overlay();
         if (tags) {
-            draw_owner_tags();
-            draw_civ_tags();
+            draw_owner_tags(sw, sh);
+            draw_civ_tags(sw, sh);
         }
         draw_downed_tags(); // BUG-1472
     }
@@ -1817,6 +1941,9 @@ void on_overlay(void*, int, void*)
         auto* ad = r.puppet_adapter;
         if (g_tribe_tag_fix && ad->mode == modes::kTribe) // BUG-0907: the pointer has nothing to label
             continue;
+        // BUG-1692: suppress enemy RTS cursor nametags in Civ Rivals
+        if (ad->mode == modes::kCiv && !rivals_partner_visible(id))
+            continue;
         net::Vec3 p = modes::entity_pos(ad, r.puppet);
         if (pfind::g_placed_fix && !find_placed(p, 0.f)) // BUG-0939: a pointer never put on the planet has no name
             continue;
@@ -1831,7 +1958,7 @@ void on_overlay(void*, int, void*)
         }
         if (H->world_to_screen(w, sc)) {
             std::string tag = r.name;
-            if (ad->mode == modes::kCreature && !r.buf.empty()) // BUG-1526: the partner's health
+            if (ad->mode == modes::kCreature && !r.buf.empty() && rivals_partner_visible(id)) // BUG-1526, BUG-1692: hide enemy exact HP in Rivals
                 tag = tag_hp(tag, r.buf.latest());
             float at[3] = {p.x, p.y, p.z};
             pfind::tag("player", id, tag, sc[0], sc[1], at, 0); // F2 colour, BUG-0949
@@ -1857,7 +1984,9 @@ void on_overlay(void*, int, void*)
     // BUG-0155 / C8: the block is not drawn over the co-op window, a menu, or Editors/Sporepedia Paint Mode
     // (the lobby shows the same), and the notification panels start below it; `coop.fix core.status_block off` = the old way
     // (g_menu_up is only refreshed in a game: in the main menu the window's own flag counts)
-    bool covered = coop_ui::is_open() || (covered_by_ui_or_cine && g_local) || in_editor;
+    // BUG-0155 / C8 / BUG-1693: keep HUD off F9 UI, pause/modal dialogs, Civ planner, loading screens, cutscenes, and editors
+    bool covered = coop_ui::is_open() || loading_now || civ::planner_open() || coop_ui::game_modal_up() ||
+                   (covered_by_ui_or_cine && g_local) || in_editor;
     if (head.empty() || (covered && g_status_block_fix)) {
         g_status_block = {0, 0, 0, 0};
         pfind::set_status_rect(0, 0, 0, 0);
@@ -1870,7 +1999,8 @@ void on_overlay(void*, int, void*)
         std::string text;
     };
     std::vector<HudLine> hud_lines;
-    int x = sw > 0 ? sw - 480 : 900, y = 70, wmax = utf8::overlay_width(head);
+    const int civ_inset = g_mode == modes::kCiv ? 88 : 0; // BUG-1693: leave room for Civ's right-side vehicle rail
+    int x = sw > 0 ? std::max(8, sw - 480 - civ_inset) : 900, y = 70, wmax = utf8::overlay_width(head);
     hud_lines.push_back({y, 0xFFFFD040, head});
     y += 22;
     g_status_drawn_right = x + wmax;
@@ -1879,7 +2009,7 @@ void on_overlay(void*, int, void*)
         if (!t.empty()) {
             // BUG-1219: the line (~100 letters) is wider than the block's 480 px: cut between its fields into lines that
             // end before the screen's edge. Old: one line, cut off by the edge (and outside the block's rect).
-            int room = (sw > 0 ? sw : x + 480) - x - 12;
+            int room = (sw > 0 ? (sw - civ_inset) : x + 480) - x - 12;
             std::vector<std::string> lines = g_status_wrap_fix ? utf8::wrap_fields(t, "  |  ", room) : std::vector<std::string>{t};
             for (auto& l : lines) {
                 hud_lines.push_back({y, 0xFF8CF08C, l});
@@ -1893,7 +2023,11 @@ void on_overlay(void*, int, void*)
     for (auto& p : g_sess.players()) {
         std::string line = (p.id == g_sess.my_id() ? "> " : "  ") + p.name;
         auto it = g_remotes.find(p.id);
-        if (p.id != g_sess.my_id() && it != g_remotes.end() && !it->second.buf.empty()) {
+        if (p.id == g_sess.my_id()) {
+            // BUG-1693: show [stage] tag on the local player too for consistent HUD scanning
+            if (g_mode != 0)
+                line += std::string("  [") + hud_mode_name(g_mode) + "]";
+        } else if (it != g_remotes.end() && !it->second.buf.empty()) {
             const auto& ls = it->second.buf.latest();
             line += std::string("  [") + hud_mode_name(ls.mode) +
                     (other_world_label(p.id, ls) ? i18n::tr(", other world", ", другой мир") : "") + "]";
@@ -1907,7 +2041,8 @@ void on_overlay(void*, int, void*)
     if (H->size >= offsetof(SkHost, overlay_tris) + sizeof(void*) && H->overlay_tris) {
         float bx0 = (float)std::max(0, x - 8);
         float by0 = 66.f;
-        float bx1 = (float)(sw > 0 ? std::min(sw - 2, x + wmax + 8) : x + wmax + 8);
+        int right_lim = sw > 0 ? (sw - civ_inset - 2) : (x + wmax + 8);
+        float bx1 = (float)(sw > 0 ? std::min(right_lim, x + wmax + 8) : x + wmax + 8);
         float by1 = (float)(y + 4);
         float quad[12] = {bx0, by0, bx1, by0, bx1, by1, bx0, by0, bx1, by1, bx0, by1};
         H->overlay_tris(quad, 2, 0x88000000);
@@ -2379,7 +2514,17 @@ void init_ui()
         }
         return n;
     };
-    a.jump = [](std::string& to) { return g_sess.connected() && spacecoop::can_jump(to); };
+    a.jump = [](std::string& to) {
+        if (!g_sess.connected() || !spacecoop::can_jump(to))
+            return false;
+        // BUG-1654: in 3-4p Space, honour the F9 target picker (give_target) so players can jump to any eligible peer.
+        if (g_space_give_pick_fix) {
+            uint8_t t = give_target();
+            if (t != 0xFF && rivals_partner_visible(t))
+                to = g_sess.name_of(t);
+        }
+        return true;
+    };
     a.update = autoupdate::ui;
     a.version_line = [] {
         std::string s = "SporeCoop " COOP_VERSION;
@@ -2415,15 +2560,20 @@ void init_ui()
         return s;
     };
     a.jump_do = [] {
+        uint8_t target = g_space_give_pick_fix ? give_target() : 0xFF;
+        if (target != 0xFF && !rivals_partner_visible(target))
+            target = 0xFF;
         H->run_outside_frame(
-            [](void*) {
-                std::string e = spacecoop::jump(0xFF);
+            [](void* u) {
+                uint8_t dst = (uint8_t)(uintptr_t)u;
+                std::string e = spacecoop::jump(dst);
                 if (!e.empty()) { // only here: the partner does not need to read why we can't jump
-                    feed("can't jump: " + e);
-                    chat_log("* can't jump: " + e);
+                    std::string msg = std::string(i18n::tr("Cannot jump: ", "Нельзя перелететь: ")) + i18n::tr(e.c_str());
+                    feed(msg);
+                    chat_log("* " + msg);
                 }
             },
-            nullptr);
+            (void*)(uintptr_t)target);
     };
     a.give_do = [] { give_selected_to(give_target()); };
     a.give_cycle = [] { give_target_cycle(); };
@@ -2872,13 +3022,32 @@ static void init_player_modules()
     ctx.puppet_live = [](uint8_t id) { return creature_puppet_live(id); };
     ctx.player_pos = [](uint8_t id, net::Vec3& pos) {
         auto it = g_remotes.find(id);
-        if (it == g_remotes.end() || it->second.buf.empty())
-            return false;
-        const auto& st = it->second.buf.latest();
-        if (!(st.flags & net::PF_IN_WORLD) || it->second.buf.age(H->time_seconds()) > 3.0)
-            return false;
-        pos = st.pos;
-        return true;
+        if (it != g_remotes.end() && !it->second.buf.empty()) {
+            const auto& st = it->second.buf.latest();
+            if ((st.flags & net::PF_IN_WORLD) && it->second.buf.age(H->time_seconds()) <= 3.0) {
+                pos = st.pos;
+                // BUG-1644: in Tribe Rivals, if a guest's cursor pos is (0,0,0), center on that guest's own village.
+                if (g_mode == modes::kTribe && tribe_rivals::active() && pos.x == 0 && pos.y == 0 && pos.z == 0) {
+                    if (void* tr = tribe_rivals::tribe_of_player(id)) {
+                        net::Vec3 tp = game::position(tr);
+                        if (tp.x != 0 || tp.y != 0 || tp.z != 0)
+                            pos = tp;
+                    }
+                }
+                return true;
+            }
+        }
+        // BUG-1644: in Tribe Rivals, keep relevance centered on the guest's own village even when pointer state is stale.
+        if (g_mode == modes::kTribe && tribe_rivals::active()) {
+            if (void* tr = tribe_rivals::tribe_of_player(id)) {
+                net::Vec3 tp = game::position(tr);
+                if (tp.x != 0 || tp.y != 0 || tp.z != 0) {
+                    pos = tp;
+                    return true;
+                }
+            }
+        }
+        return false;
     };
     ctx.player_dead = [](uint8_t id) {
         auto it = g_remotes.find(id);
@@ -2901,12 +3070,9 @@ static void init_player_modules()
     ctx.stage_center = [](net::Vec3& p) { return tribe::center(p); };
     ctx.host_here = [] { return host_here(); }; // BUG-0412
     npc::init(H, M, ctx);
-    { // BUG-0373 / BUG-0374 / BUG-0375: creature health between players
+    { // BUG-0373 / BUG-0374 / BUG-0375 / BUG-1674: creature health between players (live-validated puppet)
         creature_hp::Ctx hc;
-        hc.puppet_of = [](uint8_t id) -> void* {
-            auto it = g_remotes.find(id);
-            return it == g_remotes.end() ? nullptr : it->second.puppet;
-        };
+        hc.puppet_of = [](uint8_t id) -> void* { return creature_puppet_live(id); };
         hc.is_host = [] { return g_sess.role() == net::Role::Host; };
         creature_hp::init(H, M, hc);
     }
@@ -3074,7 +3240,8 @@ static void init_player_modules()
         sc.sess = &g_sess;
         sc.playing = [] { return stage_mode(g_mode) && g_local != nullptr; };
         sc.world_name = [] { return modes::current_world_name(); };
-        sc.rivals = [] { return spaceext::rivals() || rivals::active_in_stage() || pfind::g_test_rivals; }; // (tests: coop.find rivals 1)
+        // BUG-1680: gate spaceext::rivals() on kSpace so sticky Space Rivals never breaks non-Space Together systems
+        sc.rivals = [] { return (g_mode == modes::kSpace && spaceext::rivals()) || rivals::active_in_stage() || pfind::g_test_rivals; }; // (tests: coop.find rivals 1)
         sc.holds_world = [] { // BUG-1502: an editor or a load keeps the world (and the session) started
             uint32_t m = game::mode_id();
             return m == modes::kEditor || m == modes::kEdit || m == modes::kLoad;
@@ -3111,10 +3278,8 @@ static void init_player_modules()
     sc.sess = &g_sess;
     sc.feed = feed;
     sc.notice = [](const std::string& t) { notice(t, -1); };
-    sc.puppet_of = [](uint8_t id) -> void* {
-        auto it = g_remotes.find(id);
-        return it == g_remotes.end() ? nullptr : it->second.puppet;
-    };
+    // BUG-1674: live-validated creature puppet for social module
+    sc.puppet_of = [](uint8_t id) -> void* { return creature_puppet_live(id); };
     sc.blocked = [] { return g_menu_up.load() || coop_ui::is_open() || g_text_up.load(); };
     sc.pace = dna_pace_gain; // BUG-0510
     sc.elsewhere = [] { return guest_elsewhere(); }; // BUG-0420

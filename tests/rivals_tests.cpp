@@ -946,7 +946,7 @@ static void test_wave_de_h2_and_i18n()
               "H2-1: clearing sole finisher resets catchup_active/ends_at/remaining/stage_finished");
         CHECK(!race.tick(500.0), "H2-1: subsequent race tick does not fire stage race end with winner=255");
 
-        // Multi-finisher case: clearing #1 when #2 remains promotes #2 and preserves catch-up
+        // Multi-finisher case (BUG-1694): clearing #1 when #2 remains preserves #2's rank (never recycles #1)
         race.reset(rivals::Stage::Creature);
         race.players[0].present = true;
         race.players[1].present = true;
@@ -954,8 +954,9 @@ static void test_wave_de_h2_and_i18n()
         CHECK(race.report_complete(1, 3, 180.0, 100.0) == 1, "H2-1 multi: P1 finishes #1");
         CHECK(race.report_complete(2, 3, 180.0, 110.0) == 2, "H2-1 multi: P2 finishes #2");
         race.clear_player(1);
-        CHECK(race.finished_count == 1 && race.winner == 2 && race.players[2].finish_rank == 1 && race.catchup_active,
-              "H2-1 multi: clearing #1 keeps catch-up active with promoted winner P2");
+        CHECK(race.finished_count == 1 && race.winner == 2 && race.players[2].finish_rank == 2 &&
+                  race.rank1_claimed && race.catchup_active,
+              "H2-1 multi: clearing #1 keeps catch-up active with winner P2 and never recycles #1");
     }
 
     // H2-2: clear_player_slot clears draft.pending_payout and draft.pending_payout_stage for departed slot only
@@ -1016,6 +1017,101 @@ static void test_wave_de_h2_and_i18n()
     }
 }
 
+static void test_v087_rivals_ui_privacy_and_ranks()
+{
+    printf("rivals: v0.8.7 no duplicate #1 rank, rem_active<2 leave, dup diplomacy reject, fog-of-war, i18n\n");
+
+    // BUG-1694: #1 rank is never recycled once claimed in a race, even if #1 disconnects and rejoins
+    {
+        rivals::Race race;
+        race.reset(rivals::Stage::Cell);
+        race.players[0].present = true;
+        race.players[1].present = true;
+        race.players[2].present = true;
+        CHECK(race.report_complete(1, 3, 300.0, 10.0) == 1, "P1 claims #1");
+        race.clear_player(1);
+        CHECK(race.rank1_claimed && race.finished_count == 0, "rank1_claimed stays true after #1 leaves");
+        uint8_t r0 = race.report_complete(0, 2, 300.0, 20.0);
+        CHECK(r0 == 2, "P0 gets #2 instead of a duplicate #1");
+        uint8_t r2 = race.report_complete(2, 2, 300.0, 30.0);
+        CHECK(r2 == 3, "P2 gets #3");
+        // Rejoining player in slot 1 gets #4, never #1
+        uint8_t r1_re = race.report_complete(1, 3, 300.0, 40.0);
+        CHECK(r1_re == 4, "rejoined P1 gets #4, never duplicate #1");
+    }
+
+    // BUG-1682: on_player_leave with rem_active == 1 ends catch-up immediately instead of 300 s Host softlock
+    {
+        rivals::Race race;
+        race.reset(rivals::Stage::Tribe);
+        race.players[0].present = true;
+        race.players[1].present = true;
+        CHECK(race.report_complete(0, 2, 300.0, 50.0) == 1 && race.catchup_active, "Host #1 starts catch-up");
+        bool ended = race.on_player_leave(1, 1);
+        CHECK(ended && !race.catchup_active && race.stage_finished,
+              "BUG-1682: last guest leaving ends catch-up immediately with rem_active=1");
+    }
+
+    // BUG-1691: duplicate pending ProposeAlly and ProposePeace offers are rejected
+    {
+        rivals::Relations rel;
+        std::string ev;
+        CHECK(rel.apply_action(0, 1, rivals::RelAction::ProposeAlly, 10.0, &ev).empty() && ev == "proposed_ally",
+              "first ProposeAlly succeeds");
+        CHECK(rel.proposals.size() == 1, "one ally proposal queued");
+        std::string dup_ally = rel.apply_action(0, 1, rivals::RelAction::ProposeAlly, 11.0, &ev);
+        CHECK(dup_ally == "alliance proposal already pending" && rel.proposals.size() == 1,
+              "BUG-1691: duplicate pending ProposeAlly rejected");
+
+        CHECK(rel.apply_action(0, 1, rivals::RelAction::DeclareWar, 12.0, &ev).empty(), "war declared");
+        CHECK(rel.apply_action(0, 1, rivals::RelAction::ProposePeace, 13.0, &ev).empty() && ev == "proposed_peace",
+              "first ProposePeace succeeds");
+        std::string dup_peace = rel.apply_action(0, 1, rivals::RelAction::ProposePeace, 14.0, &ev);
+        CHECK(dup_peace == "peace proposal already pending" && rel.proposals.size() == 1,
+              "BUG-1691: duplicate pending ProposePeace rejected");
+    }
+
+    // BUG-1692: Rivals fog-of-war helpers filter out Neutral/War enemies while keeping self and Allies visible
+    {
+        CHECK(!rivals::should_show_partner_locator(true, rivals::Relation::Neutral), "Rivals hides Neutral locator");
+        CHECK(!rivals::should_show_partner_locator(true, rivals::Relation::War), "Rivals hides War locator");
+        CHECK(rivals::should_show_partner_locator(true, rivals::Relation::Ally), "Rivals shows Ally locator");
+        CHECK(rivals::should_show_partner_locator(false, rivals::Relation::Neutral), "Together shows partner locator");
+
+        CHECK(rivals::should_show_rival_stats(true, 0, 0, rivals::Relation::Neutral), "self stats visible");
+        CHECK(rivals::should_show_rival_stats(true, 0, 1, rivals::Relation::Ally), "ally stats visible");
+        CHECK(!rivals::should_show_rival_stats(true, 0, 1, rivals::Relation::Neutral), "neutral rival stats hidden");
+        CHECK(!rivals::should_show_rival_stats(true, 0, 1, rivals::Relation::War), "war rival stats hidden");
+        CHECK(rivals::should_show_rival_stats(false, 0, 1, rivals::Relation::Neutral), "Together stats visible");
+    }
+
+    // BUG-1691 / BUG-1694: 5-language coverage for new Rivals strings and errors
+    {
+        const char* kNewKeys[] = {
+            "alliance proposal already pending",
+            "peace proposal already pending",
+            "Set: All together",
+            "Set: All rivals",
+            "Start war with",
+            "Declare war",
+            "%s proposed an alliance to you (F9 -> Rivals)",
+            "%s proposed peace to you (F9 -> Rivals)",
+            "Draft started! Rivals are copying items from you (%d s)",
+            "Draft started! Copy items from %s (%d s) (F9 -> Rivals)",
+            "You gained +%d influence (%s)",
+            "%s wins the %s stage!",
+            " joined the session",
+            "The host set ",
+        };
+        const i18n::Lang kLangs[4] = {i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh};
+        for (const char* k : kNewKeys) {
+            CHECK(i18n::string_map().count(k) == 1, "v0.8.7 i18n key present");
+            for (i18n::Lang l : kLangs)
+                CHECK(std::string(i18n::tr_lang(l, k)) != k, "v0.8.7 i18n key translated");
+        }
+    }
+}
+
 int main()
 {
     test_stage_modes_and_config();
@@ -1033,6 +1129,7 @@ int main()
     test_bug1579_rivals_fixes();
     test_core02_core03_early04_rts11();
     test_wave_de_h2_and_i18n();
+    test_v087_rivals_ui_privacy_and_ranks();
     printf("rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

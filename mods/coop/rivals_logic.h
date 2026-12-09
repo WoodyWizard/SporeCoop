@@ -196,6 +196,17 @@ inline Stage next_stage(Stage s)
     }
 }
 
+// BUG-1692: Rivals fog-of-war helpers (arrows/minimap/RTS cursor/HP/economy visible only for self or allies).
+inline bool should_show_partner_locator(bool rivals_active, Relation rel)
+{
+    return !rivals_active || rel == Relation::Ally;
+}
+
+inline bool should_show_rival_stats(bool rivals_active, uint8_t viewer, uint8_t target, Relation rel)
+{
+    return !rivals_active || viewer == target || rel == Relation::Ally;
+}
+
 inline const char* stage_name(Stage s, bool ru = false)
 {
     switch (s) {
@@ -495,7 +506,9 @@ struct Relations {
                 set_ev("allied");
                 return "";
             }
-            if (!has_proposal(actor, target, ProposalKind::Ally) && (int)proposals.size() < kMaxProposals)
+            if (has_proposal(actor, target, ProposalKind::Ally))
+                return "alliance proposal already pending";
+            if ((int)proposals.size() < kMaxProposals)
                 proposals.push_back({actor, target, ProposalKind::Ally});
             set_ev("proposed_ally");
             return "";
@@ -560,7 +573,9 @@ struct Relations {
                 set_ev("peace");
                 return "";
             }
-            if (!has_proposal(actor, target, ProposalKind::Peace) && (int)proposals.size() < kMaxProposals)
+            if (has_proposal(actor, target, ProposalKind::Peace))
+                return "peace proposal already pending";
+            if ((int)proposals.size() < kMaxProposals)
                 proposals.push_back({actor, target, ProposalKind::Peace});
             set_ev("proposed_peace");
             return "";
@@ -796,6 +811,7 @@ struct Race {
     PlayerProgress players[kMaxPlayers] = {};
     uint8_t winner = 255;
     uint8_t finished_count = 0;
+    bool rank1_claimed = false; // BUG-1694: once #1 is claimed in a race, never recycle #1 even if #1 leaves
     bool catchup_active = false;
     bool stage_finished = false;
     double catchup_ends_at = 0;
@@ -810,6 +826,7 @@ struct Race {
         }
         winner = 255;
         finished_count = 0;
+        rank1_claimed = false;
         catchup_active = false;
         stage_finished = false;
         catchup_ends_at = 0;
@@ -824,8 +841,7 @@ struct Race {
         players[id] = p;
         players[id].player_id = id;
         players[id].present = true;
-        if (keep_rank > 0 && players[id].finish_rank == 0)
-            players[id].finish_rank = keep_rank;
+        players[id].finish_rank = keep_rank;
     }
 
     int present_count() const
@@ -873,32 +889,29 @@ struct Race {
         return check_all_finished(remaining_active_players);
     }
 
-    // CORE-03: clear a departed slot's progress/rank so a newcomer reusing that slot never inherits them.
+    // CORE-03 / BUG-1694: clear a departed slot's progress/rank so a newcomer reusing that slot never inherits them,
+    // without recycling #1 (once rank1_claimed is set, remaining finishers keep their original ranks).
     void clear_player(uint8_t id)
     {
         if (!valid_player(id))
             return;
-        uint8_t old_rank = players[id].finish_rank;
         players[id] = PlayerProgress{};
         players[id].player_id = id;
-        if (old_rank > 0) {
-            if (finished_count > 0)
-                finished_count--;
-            // Compact higher ranks so remaining finishers stay contiguous (1..finished_count)
-            for (int i = 0; i < kMaxPlayers; i++) {
-                if (players[i].finish_rank > old_rank)
-                    players[i].finish_rank--;
-            }
-        }
-        if (winner == id) {
-            winner = 255;
-            for (int i = 0; i < kMaxPlayers; i++) {
-                if (players[i].finish_rank == 1) {
-                    winner = (uint8_t)i;
-                    break;
+        uint8_t count = 0;
+        uint8_t best_id = 255;
+        uint8_t best_rank = 255;
+        for (int i = 0; i < kMaxPlayers; i++) {
+            if (players[i].finish_rank > 0) {
+                count++;
+                if (players[i].finish_rank < best_rank) {
+                    best_rank = players[i].finish_rank;
+                    best_id = (uint8_t)i;
                 }
             }
         }
+        finished_count = count;
+        if (winner == id)
+            winner = best_id;
         if (finished_count == 0) {
             winner = 255;
             catchup_active = false;
@@ -908,7 +921,7 @@ struct Race {
         }
     }
 
-    // Returns assigned rank (1..4), or 0 if invalid.
+    // Returns assigned rank (1..4), or 0 if invalid. Never assigns a duplicate rank or recycles #1 (BUG-1694).
     uint8_t report_complete(uint8_t id, int active_players, double catchup_secs, double now)
     {
         if (!valid_player(id))
@@ -917,11 +930,32 @@ struct Race {
         players[id].present = true;
         if (players[id].finish_rank > 0)
             return players[id].finish_rank;
-        if (finished_count >= kMaxPlayers)
+        uint8_t start_rank = rank1_claimed ? 2 : 1;
+        uint8_t rank = 0;
+        for (uint8_t cand = start_rank; cand <= kMaxPlayers; cand++) {
+            bool used = false;
+            for (int i = 0; i < kMaxPlayers; i++) {
+                if (players[i].finish_rank == cand) {
+                    used = true;
+                    break;
+                }
+            }
+            if (!used) {
+                rank = cand;
+                break;
+            }
+        }
+        if (rank == 0)
             return 0;
-        uint8_t rank = ++finished_count;
         players[id].finish_rank = rank;
-        if (rank == 1) {
+        uint8_t count = 0;
+        for (int i = 0; i < kMaxPlayers; i++)
+            if (players[i].finish_rank > 0)
+                count++;
+        finished_count = count;
+        if (rank == 1)
+            rank1_claimed = true;
+        if (rank == 1 || winner == 255) {
             winner = id;
             double dur = catchup_secs > 0.0 ? catchup_secs : 0.0;
             int target = std::max(active_players, present_count());

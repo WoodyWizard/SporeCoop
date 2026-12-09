@@ -28,6 +28,7 @@ struct UiRow {
     std::string button;             // "" = label only
     std::function<void()> on_click; // invoked outside the frame by coop_ui
     uint32_t color = 0;             // 0 = default white
+    std::string tooltip;            // BUG-1694: whole-row hover tooltip for both Host and Guest
 };
 
 // Stage modules (WP-R3..R6) register this callback to apply NPC relation shifts when influence is spent.

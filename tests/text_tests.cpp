@@ -242,6 +242,62 @@ static void test_tooltip_wrap()
     }
 }
 
+static void test_v087_toast_and_ellipsis()
+{
+    printf("v0.8.7: word-boundary fit_ellipsis, 3-line adaptive toasts, IP masking, dna_pace i18n (BUG-1692, BUG-1694)\n");
+    // Word-boundary ellipsis truncation: never emit mid-word stubs like "fr..." or "ar..."
+    {
+        std::string cut = tooltip_wrap::fit_ellipsis("You can jump to your friend's star system", 215.f);
+        CHECK(utf8::valid(cut));
+        CHECK(tooltip_wrap::measure(cut) <= 215.f);
+        CHECK(cut.size() >= 3 && cut.substr(cut.size() - 3) == "...");
+        // Must end on a whole word from the original string ("your..."), never a sliced prefix ("fr...")
+        std::string body = cut.substr(0, cut.size() - 3);
+        CHECK(body == "You can jump to your" || body == "You can jump to");
+
+        // Cyrillic word-boundary truncation
+        std::string ru_cut = tooltip_wrap::fit_ellipsis(
+            "\xD0\x94\xD1\x80\xD0\xB0\xD1\x84\xD1\x82 \xD0\xBD\xD0\xB0\xD1\x87\xD0\xB0\xD0\xBB\xD1\x81\xD1\x8F \xD1\x81\xD0\xBA\xD0\xBE\xD0\xBF\xD0\xB8\xD1\x80\xD1\x83\xD0\xB9\xD1\x82\xD0\xB5 \xD0\xBD\xD0\xB0\xD0\xB3\xD1\x80\xD0\xB0\xD0\xB4\xD1\x8B",
+            220.f);
+        CHECK(utf8::valid(ru_cut) && tooltip_wrap::measure(ru_cut) <= 220.f);
+        CHECK(ru_cut.size() >= 3 && ru_cut.substr(ru_cut.size() - 3) == "...");
+        CHECK(ru_cut.substr(0, ru_cut.size() - 3) == "\xD0\x94\xD1\x80\xD0\xB0\xD1\x84\xD1\x82 \xD0\xBD\xD0\xB0\xD1\x87\xD0\xB0\xD0\xBB\xD1\x81\xD1\x8F");
+    }
+
+    // 3-line adaptive toast wrapping and card height
+    {
+        std::string long_msg = "DERMOGEN proposed an alliance to you: open F9 -> Rivals to accept or decline before the catch-up timer finishes for everyone";
+        auto ls = notify_text::lines_of(long_msg);
+        CHECK(ls.size() == 3);
+        CHECK(notify_text::card_height_px(1) == 58.f);
+        CHECK(notify_text::card_height_px(2) == 58.f);
+        CHECK(notify_text::card_height_px(3) == 78.f);
+        for (const auto& ln : ls) {
+            CHECK(utf8::valid(ln));
+            CHECK(tooltip_wrap::measure(ln) <= notify_text::kLinePx);
+        }
+    }
+
+    // Streamer mode IP masking covers IPv4, IPv4:port, comma-separated interfaces, hostnames
+    {
+        CHECK(i18n::mask_ip_address("192.168.1.42:56890") == "***.***.***.***:56890");
+        CHECK(i18n::mask_ip_address("10.0.0.5:56890, 192.168.1.5:56890") == "***.***.***.***:56890");
+        CHECK(i18n::mask_ip_address("203.0.113.9") == "***.***.***.***");
+        CHECK(i18n::mask_ip_address("myhost.example.com:56890") == "***.***.***.***:56890");
+    }
+
+    // BUG-1694: Russian all.dna_pace label renamed and 1/N jargon removed across all 5 languages
+    {
+        std::string ru_lbl = i18n::setting_label("all.dna_pace", settings::kDefs[settings::kDnaPace].label, i18n::Lang::Ru);
+        CHECK(ru_lbl == "\xD0\x94\xD0\xB5\xD0\xBB\xD0\xB8\xD1\x82\xD1\x8C \xD0\x94\xD0\x9D\xD0\x9A \xD0\xB8 \xD0\xB5\xD0\xB4\xD1\x83 \xD0\xBC\xD0\xB5\xD0\xB6\xD0\xB4\xD1\x83 \xD0\xB8\xD0\xB3\xD1\x80\xD0\xBE\xD0\xBA\xD0\xB0\xD0\xBC\xD0\xB8");
+        const i18n::Lang langs[5] = {i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh};
+        for (i18n::Lang l : langs) {
+            std::string h = i18n::setting_help("all.dna_pace", settings::kDefs[settings::kDnaPace].help, l);
+            CHECK(h.find("1/N") == std::string::npos);
+        }
+    }
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--old")) {
@@ -258,6 +314,8 @@ int main(int argc, char** argv)
     test_trace_rate();
     test_locked_typing();
     test_tooltip_wrap();
+    if (notify_text::g_fix)
+        test_v087_toast_and_ellipsis();
     printf(g_fail ? "FAILED (%d)\n" : "ALL OK\n", g_fail);
     return g_fail ? 1 : 0;
 }

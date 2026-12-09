@@ -5689,6 +5689,41 @@ static void test_cell_warm_reconnect()
     }
 }
 
+// BUG-1691: Session::in_welcome() is true during initial MSG_WELCOME roster hydration and false on live MSG_PLAYER_JOIN.
+static void test_welcome_hydration_flag()
+{
+    printf("test_welcome_hydration_flag...\n");
+    Session h, g1, g2, g3;
+    std::string err;
+    CHECK(h.host(0, "Host", err));
+    std::string addr = "127.0.0.1:" + std::to_string(h.port());
+    CHECK(g1.join(addr, "Bob", err));
+    tick({&h, &g1}, 500);
+    CHECK(g1.connected());
+
+    int hydrated = 0, live = 0;
+    g2.cb.player_join = [&](const PlayerInfo& pi) {
+        if (g2.in_welcome())
+            hydrated++;
+        else
+            live++;
+        (void)pi;
+    };
+    CHECK(g2.join(addr, "Carol", err));
+    tick({&h, &g1, &g2}, 500);
+    CHECK(g2.connected() && !g2.in_welcome());
+    CHECK(hydrated == 2 && live == 0); // Host + Bob were already present in MSG_WELCOME
+
+    CHECK(g3.join(addr, "Dave", err));
+    tick({&h, &g1, &g2, &g3}, 500);
+    CHECK(g3.connected() && hydrated == 2 && live == 1); // Dave joined live after welcome
+
+    g3.leave();
+    g2.leave();
+    g1.leave();
+    h.leave();
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && std::string(argv[1]) == "--fakepeer-host")
@@ -5869,6 +5904,7 @@ int main(int argc, char** argv)
         {"test_recent_servers", test_recent_servers},
         {"test_bulk_bottleneck", test_bulk_bottleneck},
         {"test_cell_warm_reconnect", test_cell_warm_reconnect},
+        {"test_welcome_hydration_flag", test_welcome_hydration_flag},
     };
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {
         if (!run_this(tests[i].first, i))

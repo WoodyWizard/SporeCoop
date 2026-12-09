@@ -20,6 +20,7 @@
 #include "own_progress.h"
 #include "revive.h"
 #include "history.h"
+#include "i18n.h"
 #include "rivals.h"
 #include "designs.h"
 #include "share_logic.h"
@@ -178,7 +179,8 @@ void on_mode_change(uint32_t from, uint32_t to)
     if (to == modes::kLoad || to == modes::kMenu || (stage_mode(to) && to != modes::kTribe))
         g_last_editor_req = 0; // (BUG-0849: the end of Tribe is over; a Tribe game loaded later starts clean)
     if (to == modes::kMenu && stage_mode(from) && g_sess.role() == net::Role::Host && !g_remotes.empty())
-        feed("the others play on alone until you load a game again (they get its world)");
+        feed(i18n::tr("The others play on alone until you load a game again (they get its world)",
+                      "Остальные играют дальше, пока вы снова не загрузите мир"));
     bool editor = to == modes::kEdit || to == modes::kEditor;
     if (editor && stage_mode(from)) {
         g_was_in_editor = true;
@@ -222,7 +224,9 @@ void on_mode_change(uint32_t from, uint32_t to)
         g_space_load_shares++;
     if (evolved && tribe_graduating()) { // BUG-0849: no evolution; the Civ stage comes next and is shared then
         LOG("back from the editor %08X in the end of Tribe: no share (the Civilization stage is shared)", g_last_editor_req);
-        notice(g_name + " made a design for the Civilization stage: it comes next", -1);
+        notice(g_name + i18n::tr(" made a design for the Civilization stage: it comes next",
+                                 " создал(а) дизайн для этапа Цивилизации"),
+               -1);
         return;
     }
     if (share_logic::skip_space_editor_reload(world::space_editor_no_reload_fix(), to, evolved, new_stage, other_save)) {
@@ -246,20 +250,37 @@ void on_mode_change(uint32_t from, uint32_t to)
     g_share_due_at = H->time_seconds() + (evolved ? 3.0 : 0.0); // BUG-0019: its cinematic starts first
     if (new_stage && last == modes::kCreature && to == modes::kTribe)
         world::host_reload_after_share(); // BUG-0332: one ground for everybody (world.cpp)
-    notice(new_stage            ? g_name + " entered the " + modes::mode_name(to) + " stage: everybody follows"
-           : other_save         ? g_name + " loaded another game: everybody follows"
-           : design_stage(to) ? g_name + " changed a design: everybody gets the new designs"
-           // BUG-1156: the Tribal Outfitter: the tribe's new outfit, not a new body (designs.cpp sends it)
-           : designs::outfit_texts(to, g_last_editor_req) ? g_name + " made a new outfit for the tribe: everybody's tribe wears it"
-           // BUG-0588: the City Hall and vehicle editors of the end of Tribe are no evolution
-           : to == modes::kTribe && (tribe::stage_end() || tribe_civ_editor(g_last_editor_req)) ? g_name + " made a design for the Civilization stage: it comes next"
-           // BUG-1258: in Cell/Creature own-species mode (and any Rivals stage) each player evolves its own
-           // body: only creature.mode host (Together) gives everybody the host's new body
-           : evolve_own_text(to) ? g_name + (g_last_editor_req == kEditorLandfall ? " made its creature: every player makes its own"
-                                             : to == modes::kCell                 ? " evolved its cell"
-                                                                                  : " evolved its creature")
-                              : g_name + " evolved the species: everybody gets the new body",
-           -1);
+    const bool stage_rivals = rivals::active_in_mode(to);
+    if (designs::outfit_texts(to, g_last_editor_req)) {
+        // BUG-1156, BUG-1691: designs.cpp already notifies guests when the outfit applies; keep host toast local and Rivals-aware
+        std::string msg = g_name + (stage_rivals ? i18n::tr(" made a new outfit for its tribe", " обновил(а) наряд своего племени")
+                                                 : i18n::tr(" made a new outfit for the tribe", " обновил(а) наряд племени"));
+        feed(msg);
+        chat_log("* " + msg);
+    } else if (design_stage(to) && stage_rivals) {
+        std::string msg = g_name + i18n::tr(" updated a design", " обновил(а) дизайн");
+        feed(msg);
+        chat_log("* " + msg);
+    } else {
+        notice(new_stage            ? g_name + i18n::tr(" entered the ", " перешёл(ла) на этап: ") + i18n::tr(modes::mode_name(to))
+               : other_save         ? g_name + i18n::tr(" loaded another game: everybody follows", " загрузил(а) другой мир: все переходят")
+               : design_stage(to)   ? g_name + i18n::tr(" changed a design: everybody gets the new designs", " изменил(а) дизайн: все получают обновление")
+               // BUG-0588: the City Hall and vehicle editors of the end of Tribe are no evolution
+               : to == modes::kTribe && (tribe::stage_end() || tribe_civ_editor(g_last_editor_req))
+                   ? g_name + i18n::tr(" made a design for the Civilization stage: it comes next",
+                                       " создал(а) дизайн для этапа Цивилизации")
+               // BUG-1258: in Cell/Creature own-species mode (and any Rivals stage) each player evolves its own
+               // body: only creature.mode host (Together) gives everybody the host's new body
+               : evolve_own_text(to) ? g_name + (g_last_editor_req == kEditorLandfall
+                                                     ? i18n::tr(" made its creature: every player makes its own",
+                                                                " создал(а) своё существо: каждый создаёт своё")
+                                                     : to == modes::kCell
+                                                           ? i18n::tr(" evolved its cell", " развил(а) свою клетку")
+                                                           : i18n::tr(" evolved its creature", " развил(а) своё существо"))
+                                     : g_name + i18n::tr(" evolved the species: everybody gets the new body",
+                                                         " развил(а) вид: все получают новое тело"),
+               -1);
+    }
 }
 
 void evo_key_tick(double now)
@@ -354,7 +375,8 @@ void share_failed(uint8_t peer, uint32_t tag, bool planet_missing)
         r.share_tries = 0;
     }
     if (r.share_tries >= kShareRetries) {
-        feed("cannot share the world with " + r.name + ": use coop.share");
+        feed(std::string(i18n::tr("Cannot share the world with ", "Не удалось отправить мир игроку ")) + r.name +
+             i18n::tr(": use coop.share", ": используйте coop.share"));
         return;
     }
     r.share_tries++;
@@ -389,8 +411,8 @@ void share_wait_tick()
 {
     bool planet = g_sess.role() == net::Role::Host && world::share_waits_for_planet();
     if (planet && !g_planet_wait_told)
-        notice(g_name + "'s world goes to the others when " + g_name +
-                   "'s ship leaves the planet (the Space stage saves only in a solar system or the galaxy)",
+        notice(g_name + i18n::tr("'s world goes to the others when the ship leaves the planet (Space saves only in orbit or galaxy)",
+                                 ": мир отправится другим, когда корабль покинет планету"),
                -1);
     g_planet_wait_told = planet;
 }
@@ -583,7 +605,8 @@ void follow_phase(double now)
                         r.name.c_str(), g_evo_key_before, host_now,
                         g_evo_age_before, age, g_evo_migration_before, mig, (int)g_evo_cine);
                     if ((species_changed || g_mode != modes::kCreature) && !evolve_own_text(g_mode))
-                        feed(r.name + " gets your new body in place (no reload)");
+                        feed(r.name + i18n::tr(" gets your new body in place (no reload)",
+                                               " получает ваше новое тело без перезагрузки"));
                     continue;
                 }
                 LOG("evolved: %s gets the world (%s)", r.name.c_str(), why);
@@ -600,9 +623,9 @@ void follow_phase(double now)
             std::string err;
             if (world::share_with(id, err, g_save_on_share, r.join_serial)) {
                 spacerivals::on_peer_menu_or_share(id);
-                feed("sending the world to " + r.name);
+                feed(std::string(i18n::tr("Sending the world to ", "Отправка мира игроку ")) + r.name);
             } else {
-                feed("cannot share the world: " + err);
+                feed(std::string(i18n::tr("Cannot share the world: ", "Не удалось отправить мир: ")) + err);
                 share_failed(id, r.join_serial, false);
             }
             continue;
@@ -666,9 +689,12 @@ void follow_phase(double now)
         std::string err;
         if (world::share_with(id, err, g_save_on_share, r.join_serial)) {
             spacerivals::on_peer_menu_or_share(id);
-            feed((left_to_menu || other_world ? "back to the world: sending it to " : "next phase: sending the world to ") + r.name);
+            feed(std::string(left_to_menu || other_world
+                                 ? i18n::tr("Back to the world: sending it to ", "Возврат в мир: отправка игроку ")
+                                 : i18n::tr("Next phase: sending the world to ", "Следующий этап: отправка мира игроку ")) +
+                 r.name);
         } else {
-            feed("cannot share the world: " + err);
+            feed(std::string(i18n::tr("Cannot share the world: ", "Не удалось отправить мир: ")) + err);
             share_failed(id, r.join_serial, false);
         }
     }
@@ -972,7 +998,7 @@ void setup_callbacks()
         support::on_session_start();
         support::on_connected();
         pfind::on_connected(); // F2: the colour this player picked goes to the host
-        feed("connected to host");
+        feed_kind(i18n::tr("Connected to host", "Подключено к хосту"), "join");
         coop_ui::session_event(true, ""); // BUG-0104: "Connecting to ..." ends here
     };
     g_sess.cb.disconnected = [](const std::string& why) {
@@ -980,9 +1006,10 @@ void setup_callbacks()
         rejoin::clear(net::g_fix.join_seen); // the session ended (BUG-0235); kept for this host and name (BUG-1001)
         settings::on_disconnect();
         sreport::on_disconnect();
-        feed("disconnected: " + why);
-        coop_ui::session_event(false, why);
-        chat_log("* disconnected: " + why);
+        std::string wtr = i18n::tr(why.c_str());
+        feed_kind(std::string(i18n::tr("Disconnected: ", "Отключено: ")) + wtr, "leave");
+        coop_ui::session_event(false, wtr);
+        chat_log(std::string("* ") + i18n::tr("disconnected: ", "отключено: ") + wtr);
         g_ready.clear();
         g_lobby_rtt.clear();
         end_session(EndPath::Disconnect, true);
@@ -1035,8 +1062,10 @@ void setup_callbacks()
             if (p.version.substr(0, p.version.find(',')) != g_sess.version.substr(0, g_sess.version.find(',')))
                 feed_kind(net::compat::warn_text(p.name, p.version, g_sess.version), "info");
         }
-        feed_kind(p.name + " joined the pack", "join"); // a name like "Lost" is not danger (BUG-0129)
-        chat_log("* " + p.name + " joined");
+        if (!g_sess.in_welcome()) { // BUG-1691: suppress bogus join toasts during initial MSG_WELCOME roster hydration
+            feed_kind(p.name + i18n::tr(" joined the session", " вошёл в сессию"), "join"); // BUG-0129
+            chat_log("* " + p.name + i18n::tr(" joined", " вошёл"));
+        }
         g_lobby_dirty = true;
         bool own_worlds = g_adapter && g_adapter->own_worlds;
         bool playing = g_adapter && g_local && stage_mode(g_mode);
@@ -1045,7 +1074,8 @@ void setup_callbacks()
             // is a stale snapshot): send it when the host starts playing
             r.needs_world = true;
             r.cine_wait_since = 0;
-            feed(p.name + " waits for your world: load or start a game");
+            feed(p.name + i18n::tr(" waits for your world: load or start a game",
+                                   " ждёт ваш мир: загрузите или начните игру"));
         } else if (g_sess.role() == net::Role::Host && g_share_world && !own_worlds) {
             uint64_t receipt = 0;
             if (g_sess.peer_resume_receipt(p.id, receipt) && world::try_warm_resume(g_sess, p.id, receipt, p.name)) {
@@ -1054,7 +1084,8 @@ void setup_callbacks()
                 r.share_at_join = false;
                 r.needs_world = false;
                 cellsync::on_warm_resume_host(p.id);
-                feed(p.name + " reconnected to your Cell world (no reload)");
+                feed(p.name + i18n::tr(" reconnected to your Cell world (no reload)",
+                                       " переподключился к миру Клетки (без перезагрузки)"));
             } else {
                 std::string err;
                 bool save = g_save_on_share && g_adapter; // only while playing, not from menus
@@ -1062,11 +1093,11 @@ void setup_callbacks()
                 r.joined_phase = false;
                 r.share_at_join = true;
                 if (!world::share_with(p.id, err, save, r.join_serial)) {
-                    feed("cannot share the world: " + err);
+                    feed(std::string(i18n::tr("Cannot share the world: ", "Не удалось отправить мир: ")) + err);
                     share_failed(p.id, r.join_serial, false);
                 } else {
                     spacerivals::on_peer_menu_or_share(p.id);
-                    feed("sending the world to " + p.name);
+                    feed(std::string(i18n::tr("Sending the world to ", "Отправка мира игроку ")) + p.name);
                 }
             }
         }
@@ -1214,7 +1245,8 @@ void setup_callbacks()
             if (r.ok() && d > 0 && d < 10000 && add == dna_route::Add::Pay) {
                 dna_host_gain({dna_ledger::Cause::Earned, from, d}, game::dna());
                 game::dna_add_raw(d);
-                feed(g_sess.name_of(from) + " earned " + std::to_string((int)d) + " DNA");
+                feed(g_sess.name_of(from) + i18n::tr(" earned ", " получил(а) ") + std::to_string((int)d) +
+                     i18n::tr(" DNA", " ДНК"));
             } else if (r.ok() && d < 0 && d > -100000) { // BUG-0466: a guest's own spend
                 g_dna_spends_got++;
                 if (dna_own_wallet(from, net::Family::creature)) // WP-D (BUG-1291): its own DNA only, the host's game untouched
@@ -1307,7 +1339,8 @@ void setup_callbacks()
                 g_own_editor_arrivals++;
                 LOG("own editor: the first Creature editor's vote ended before this guest arrived (%s%s): it opens after the arrival (BUG-1240)",
                     modes::mode_name(g_mode), landing ? ", no avatar yet, BUG-1421" : "");
-                feed("evolution: your own editor opens when you have arrived in the Creature stage");
+                feed(i18n::tr("Evolution: your own editor opens when you arrive in the Creature stage",
+                              "Эволюция: ваш редактор откроется по прибытии на этап Существо"));
             }
             if (ended && g_vote.editor) {
                 civ_arrival_vote(g_vote.editor, g_mode);     // WP-X1 (BUG-1276): the host's end-of-Tribe editors
@@ -1526,8 +1559,8 @@ void setup_callbacks()
         auto it = g_remotes.find(id);
         if (it == g_remotes.end())
             return;
-        feed_kind(it->second.name + " left", "leave");
-        chat_log("* " + it->second.name + " left");
+        feed_kind(it->second.name + i18n::tr(" left", " вышел"), "leave");
+        chat_log("* " + it->second.name + i18n::tr(" left", " вышел"));
         g_ready.erase(id);
         g_lobby_dirty = true;
         cellsync::on_player_leave(id);
@@ -1582,8 +1615,8 @@ bool do_host(uint16_t port, std::string& err)
         return false;
     support::on_session_start();
     pfind::on_session_start(); // F2: the host takes its colour
-    feed("hosting on port " + std::to_string(g_sess.port()));
-    chat_log("* hosting on UDP port " + std::to_string(g_sess.port()));
+    feed_kind(std::string(i18n::tr("Hosting on port ", "Сервер запущен на порту ")) + std::to_string(g_sess.port()), "join");
+    chat_log(std::string("* ") + i18n::tr("hosting on UDP port ", "сервер на UDP-порту ") + std::to_string(g_sess.port()));
     g_lobby_dirty = true;
     return true;
 }
@@ -1597,11 +1630,16 @@ bool do_join(const std::string& addr, std::string& err)
     g_sess.resume_receipt = world::resume_receipt_for_join(addr);                 // BUG-0869
     if (!g_sess.join(addr, g_name, err))
         return false;
-    { // the chat log goes into problem reports: no public address there
-        net::Endpoint ep;
-        std::string e, name;
-        bool numeric = net::Endpoint::parse_numeric(addr, net::kDefaultPort, ep, e, &name);
-        chat_log("* joining " + (numeric ? ep.masked() : std::string("a host name")));
+    { // the chat log goes into problem reports: no public address there; streamer mode hides all IP octets (BUG-1692)
+        if (coop_ui::mask_ip_now()) {
+            chat_log(std::string("* ") + i18n::tr("joining ***.***.***.***", "подключение к ***.***.***.***"));
+        } else {
+            net::Endpoint ep;
+            std::string e, name;
+            bool numeric = net::Endpoint::parse_numeric(addr, net::kDefaultPort, ep, e, &name);
+            chat_log(std::string("* ") + i18n::tr("joining ", "подключение к ") +
+                     (numeric ? ep.masked() : std::string(i18n::tr("a host name", "адресу хоста"))));
+        }
     }
     return true;
 }
@@ -1623,6 +1661,9 @@ const char* role_name(uint8_t r)
 
 void set_role(uint8_t role)
 {
+    // BUG-1680: Together Civ governor roles are disabled in Civ Rivals
+    if (g_mode == modes::kCiv && rivals::stage_is_rivals(rivals::Stage::Civ))
+        return;
     g_roles[g_sess.my_id()] = role;
     if (g_sess.role() == net::Role::Client) {
         net::Writer w;
@@ -1630,7 +1671,11 @@ void set_role(uint8_t role)
         g_sess.send_reliable_to(0, net::MSG_ROLE, w);
     } else
         g_lobby_dirty = true;
-    notice(g_name + " governs as " + std::string(role_name(role)) + " now", -1);
+    const char* rn = role == 1 ? i18n::tr("military", "военная")
+                     : role == 2 ? i18n::tr("economic", "торговая")
+                     : role == 3 ? i18n::tr("religious", "религиозная")
+                                 : i18n::tr("none", "нет");
+    notice(g_name + i18n::tr(" governs as ", ": роль губернатора - ") + rn, -1);
 }
 
 void set_ready(bool on)
@@ -1658,7 +1703,8 @@ int share_all()
                 r.needs_world = true;
                 r.cine_wait_since = 0; // BUG-0232
             }
-        feed("the world goes to everyone when you load or start a game");
+        feed(i18n::tr("The world goes to everyone when you load or start a game",
+                      "Мир отправится всем, когда вы загрузите или начнёте игру"));
         return 0;
     }
     for (auto& p : g_sess.players()) {
@@ -1667,7 +1713,7 @@ int share_all()
             spacerivals::on_peer_menu_or_share(p.id);
             n++;
         } else if (p.id != 0)
-            feed("cannot share the world: " + err);
+            feed(std::string(i18n::tr("Cannot share the world: ", "Не удалось отправить мир: ")) + err);
     }
     return n;
 }

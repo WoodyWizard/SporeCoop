@@ -102,6 +102,8 @@ public:
     // or an older host), until leave(). The field stays where it is in Welcome (BUG-0231)
     uint32_t world = 0;
     uint32_t welcome_world() const { return welcome_world_; }
+    // BUG-1691: true while cb.player_join is hydrating already-present peers from MSG_WELCOME (not a live join)
+    bool in_welcome() const { return in_welcome_; }
     uint32_t timeout_ms = 30000; // the game can block for a long time while saving/loading
     // BUG-1420, host: what a guest dropped for silence is told (net.timeout_told): its game stood longer than
     // timeout_ms (an editor's load, a hang); it reads this when it goes on and ends its session, then it may join again
@@ -251,6 +253,7 @@ private:
     uint32_t lan_id_ = 0; // BUG-0210: DiscoverReply::host_id of the game hosted now
     uint8_t my_id_ = 0;
     bool welcomed_ = false;
+    bool in_welcome_ = false;
     uint32_t welcome_world_ = 0; // guest: Welcome::world of the host
     uint32_t join_started_ = 0;
     uint32_t last_poll_ms_ = 0; // BUG-0651: the previous update's socket read
