@@ -88,6 +88,7 @@ constexpr uint32_t kSpatialType = 0x01186577u;
 constexpr uint32_t kCreatureBaseType = 0xCE9F6639u;
 constexpr uint32_t kPowerupTypeA = 0x0175CDC9u;
 constexpr uint32_t kPowerupTypeB = 0x03A25119u;
+constexpr uint32_t kScenarioPowerupIface = 0x08367427u; // IScenarioPowerup interface expected by Explode/OpenGate (0x00F24910)
 constexpr uint32_t kGaPauseToken = 0x53434741u; // "SCGA" pause token for cGameTimeManager::Pause/Resume
 constexpr uintptr_t kBuildingCombatOff = 0x120;
 constexpr uintptr_t kScenarioMarkerOff = 0x18; // cGameData +0x18: cScenarioMarker*
@@ -2045,9 +2046,7 @@ static void apply_prop_event_native(const ext::PropEvent& ev)
         void* obj = find_scenario_object_near(ev.obj_id, ev.class_id, ev.pos);
         if (!obj)
             return;
-        void* pw = game::cast(obj, kPowerupTypeA);
-        if (!pw)
-            pw = game::cast(obj, kPowerupTypeB);
+        void* pw = game::cast(obj, kScenarioPowerupIface);
         if (pw && o_PowerupExplode) {
             o_PowerupExplode(pw, nullptr);
         } else {
@@ -2072,9 +2071,7 @@ static void apply_prop_event_native(const ext::PropEvent& ev)
     case ext::PROP_GATE_OPEN: {
         void* gate_obj = find_scenario_object_near(ev.obj_id, ev.class_id, ev.pos);
         if (gate_obj) {
-            void* pw = game::cast(gate_obj, kPowerupTypeA);
-            if (!pw)
-                pw = game::cast(gate_obj, kPowerupTypeB);
+            void* pw = game::cast(gate_obj, kScenarioPowerupIface);
             if (pw && a_OpenGate)
                 skg::cdecl_call<void>(a_OpenGate, pw);
             else
@@ -2103,8 +2100,9 @@ static void apply_prop_event_native(const ext::PropEvent& ev)
         if (!pup || !game::creature_listed(pup))
             return;
         void* item = find_scenario_object_near(ev.obj_id, ev.class_id, ev.pos);
-        if (item)
-            skg::thiscall<bool>(a_HoldObject, pup, item, 0u, true);
+        void* sp = item ? game::cast(item, kSpatialType) : nullptr;
+        if (sp)
+            skg::thiscall<bool>(a_HoldObject, pup, sp, 0u, true);
         break;
     }
     case ext::PROP_ITEM_DROP: {
