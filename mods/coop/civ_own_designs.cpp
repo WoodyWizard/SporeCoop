@@ -361,6 +361,28 @@ void own_designs_save(bool start)
 }
 
 // the session ends: every object of ours the culture's design again (this game plays on alone)
+void own_designs_invalidate_city(void* city)
+{
+    if (!city)
+        return;
+    auto clear_one = [](void* b) {
+        if (!b)
+            return;
+        auto it = g_own.find(b);
+        if (it != g_own.end()) {
+            const uint32_t* mk = model_key(b);
+            if (mk && mk[0] == it->second.ours)
+                set_key(b, it->second.orig);
+            g_own.erase(it);
+        }
+    };
+    if (skg::readable(city, 0x324))
+        clear_one(F<void*>(city, 0x320)); // City Hall
+    for (void* b : vec_of((uint8_t*)city + kCityBuildings))
+        clear_one(b);
+    g_sweep_at = -100;
+}
+
 void own_designs_session_end()
 {
     g_in_save = false;

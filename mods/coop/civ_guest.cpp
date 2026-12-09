@@ -45,31 +45,49 @@ static void reconcile_buildings(void* city, size_t n,
     std::vector<void*> ruin_now;
     std::vector<std::pair<void*, net::Vec3>> off_spot;
     int ruins = 0;
-    for (size_t i = 0; i < n; i++) {
-        uint32_t noun;
-        net::Vec3 p;
-        bool ruin;
-        host_b(i, noun, p, ruin);
-        bool found = false;
-        for (size_t k = 0; k < local.size() && !found; k++) {
-            net::Vec3 lp;
-            if (used[k] || game::noun_id(local[k]) != noun || !game::object_position(local[k], lp) ||
-                net::dist(lp, p) > 4.f)
+    // BUG-1690: two-pass matching prevents building slot scrambling on death/rebuild.
+    // Pass 1 matches exact-slot buildings (<= 1.5 m) first, Pass 2 matches nearby shifted buildings (<= 4.0 m).
+    std::vector<int> matched_host(n, -1);
+    auto try_match = [&](float max_dist) {
+        for (size_t i = 0; i < n; i++) {
+            if (matched_host[i] >= 0)
                 continue;
-            // BUG-0324: a ruin here that the host has whole again (rebuilt after the siege): not this
-            // building, so it goes as an extra and the host's comes back as a missing one
-            if (!ruin && F<int>(local[k], kBuildingState) == 2 && type_for_noun(noun))
-                continue;
-            used[k] = found = true;
-            if (net::dist(lp, p) > 1.f)
-                off_spot.push_back({local[k], p}); // BUG-0602: matched, but not where the host's stands
-            if (ruin && F<int>(local[k], kBuildingState) != 2)
-                ruin_now.push_back(local[k]);
-            ruins += ruin != (F<int>(local[k], kBuildingState) == 2);
+            uint32_t noun;
+            net::Vec3 p;
+            bool ruin;
+            host_b(i, noun, p, ruin);
+            int best_k = -1;
+            float best_d = max_dist;
+            for (size_t k = 0; k < local.size(); k++) {
+                net::Vec3 lp;
+                if (used[k] || game::noun_id(local[k]) != noun || !game::object_position(local[k], lp))
+                    continue;
+                // BUG-0324: a ruin here that the host has whole again (rebuilt after the siege): not this
+                // building, so it goes as an extra and the host's comes back as a missing one
+                if (!ruin && F<int>(local[k], kBuildingState) == 2 && type_for_noun(noun))
+                    continue;
+                float d = net::dist(lp, p);
+                if (d <= best_d) {
+                    best_d = d;
+                    best_k = (int)k;
+                }
+            }
+            if (best_k >= 0) {
+                used[(size_t)best_k] = true;
+                matched_host[i] = best_k;
+                if (best_d > 1.f)
+                    off_spot.push_back({local[(size_t)best_k], p}); // BUG-0602: matched, but not where the host's stands
+                if (ruin && F<int>(local[(size_t)best_k], kBuildingState) != 2)
+                    ruin_now.push_back(local[(size_t)best_k]);
+                ruins += ruin != (F<int>(local[(size_t)best_k], kBuildingState) == 2);
+            }
         }
-        if (!found)
+    };
+    try_match(1.5f);
+    try_match(4.f);
+    for (size_t i = 0; i < n; i++)
+        if (matched_host[i] < 0)
             missing.push_back(i);
-    }
     std::vector<void*> extra;
     for (size_t k = 0; k < local.size(); k++)
         if (!used[k] && type_for_noun(game::noun_id(local[k])))
@@ -86,8 +104,17 @@ static void reconcile_buildings(void* city, size_t n,
         }
         g_n.ruins_in++;
     }
-    for (auto& [b, p] : off_spot)
+    for (auto& [b, p] : off_spot) {
+        // BUG-1690: detach from stale layout slot (city +0x3EC) before moving & re-snapping so the building
+        // occupies Host's exact slot and never steals a slot from a rebuilt building.
+        if (a_LayoutClearObject && a_SnapToSlot) {
+            callguard::Hold applying(g_applying);
+            thiscall<void>(a_LayoutClearObject, (uint8_t*)city + 0x3EC, b);
+            to_host_spot(b, p);
+            thiscall<bool>(a_SnapToSlot, city, b, 0);
+        }
         to_host_spot(b, p);
+    }
     int& seen = g_bfix_seen[city];
     if (missing.empty() && extra.empty()) {
         seen = 0;
@@ -463,10 +490,26 @@ static bool guest_cities(net::Reader& r) // false: the list does not fit the mes
                        c0 + i);
         }
         else if (pol_of(c) != pol) { // captured on the host
+            // BUG-1690: invalidate g_bld_rekeyed and civ_own_designs for all buildings (including City Hall)
+            // and set +0x2E2=1 so ChangeOwner invokes City_SetPartsOwner for the new owner's culture models.
+            if (skg::readable(c, 0x324)) {
+                if (void* hall = F<void*>(c, 0x320))
+                    g_bld_rekeyed.erase(hall);
+            }
+            for (void* b : vec_of((uint8_t*)c + kCityBuildings))
+                g_bld_rekeyed.erase(b);
+            own_designs_invalidate_city(c);
             {
                 callguard::Hold applying(g_applying);
+                if (skg::readable(c, 0x2E3))
+                    F<uint8_t>(c, 0x2E2) = 1;
                 thiscall<void>(a_ChangeOwner, c, pol, 0, 0);
+                if (a_CitySetPartsOwner) {
+                    if (void* nc = thiscall<void*>(a_CivByPol, nm(), pol))
+                        thiscall<void>(a_CitySetPartsOwner, c, nc);
+                }
             }
+            own_designs_now();
             g_n.captures_in++;
         }
         // the siege meter: the guest's city is never hit (its mirrors do not shoot), so its own

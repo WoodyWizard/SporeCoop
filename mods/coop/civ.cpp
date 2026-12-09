@@ -22,7 +22,8 @@ static uintptr_t a_VehicleVt, a_PlannerAddBuildingRet, a_GrowthRetBudget, a_Grow
 
 uintptr_t a_GetAllCivs, a_GetAllCities, a_GetAllVehicles, a_CivByPol, a_PlayerCiv, a_GetMoney, a_SpendMoney,
     a_CreateVehicle, a_SlotsLeft, a_VehicleCost, a_DesignKey, a_DesignId, a_SpawnVehicle, a_AddBuilding,
-    a_SetBuildingModel, a_SnapToSlot, a_ChangeOwner, a_Capture, a_SetOrder, a_SetMoveOrder, a_OrderStamp, a_Die,
+    a_SetBuildingModel, a_SnapToSlot, a_LayoutClearObject, a_CitySetPartsOwner, a_PlaceTurretSlot, a_VehicleSellRet,
+    a_ChangeOwner, a_Capture, a_SetOrder, a_SetMoveOrder, a_OrderStamp, a_Die,
     a_SetSelected, a_PushEvent, a_BTTick, a_CreateInstance, a_UIMessage, a_CreateBuilding,
     a_NodeClaim, a_NodeUnclaim, a_SetCapture, a_SpawnNextCity, a_ExpansionGet, a_CinematicMgr, a_DestroyBuilding,
     a_CombatantDamage, a_AddMoney;
@@ -1517,23 +1518,41 @@ using SlotsLeft_t = int(SK_THISCALL*)(void*, int);
 static SlotsLeft_t o_SlotsLeft;
 static int SK_THISCALL h_SlotsLeft(void* civ, int purpose)
 {
-    if (g_fix_rivals_slots && is_host() && civ_rivals::active() && civ && civ_rivals::is_guest_nation(civ) &&
-        skg::readable(civ, 0x8A)) {
-        uint8_t prev = F<uint8_t>(civ, 0x89);
-        if (prev == 0) {
-            size_t mark = game::swap_open(game::swap_undo_u8, (uint8_t*)civ + 0x89, prev, "civ.rivals_slots");
-            F<uint8_t>(civ, 0x89) = 1;
-            int r = o_SlotsLeft(civ, purpose);
-            F<uint8_t>(civ, 0x89) = prev;
-            game::swap_close(mark);
-            return r;
+    // BUG-1581 / BUG-1690: spoof both mIsPlayer (+0x89 = 1) and mbIsSmallCiv (+0x8A = 0) so VehicleSlotsMax
+    // (0x00BF2110) grants the exact same +3 base slots and full city cap on Host and Guest.
+    if (g_fix_rivals_slots && civ_rivals::active() && civ && skg::readable(civ, 0x8B)) {
+        bool is_player_nation = is_host() ? civ_rivals::is_guest_nation(civ) : (civ == civ_rivals::my_civ());
+        if (is_player_nation) {
+            uint8_t prev_p = F<uint8_t>(civ, 0x89);
+            uint8_t prev_s = F<uint8_t>(civ, 0x8A);
+            if (prev_p == 0 || prev_s != 0) {
+                size_t m1 = 0, m2 = 0;
+                if (prev_p == 0) {
+                    m1 = game::swap_open(game::swap_undo_u8, (uint8_t*)civ + 0x89, prev_p, "civ.rivals_slots_p");
+                    F<uint8_t>(civ, 0x89) = 1;
+                }
+                if (prev_s != 0) {
+                    m2 = game::swap_open(game::swap_undo_u8, (uint8_t*)civ + 0x8A, prev_s, "civ.rivals_slots_s");
+                    F<uint8_t>(civ, 0x8A) = 0;
+                }
+                int r = o_SlotsLeft(civ, purpose);
+                if (prev_s != 0) {
+                    F<uint8_t>(civ, 0x8A) = prev_s;
+                    game::swap_close(m2);
+                }
+                if (prev_p == 0) {
+                    F<uint8_t>(civ, 0x89) = prev_p;
+                    game::swap_close(m1);
+                }
+                return r;
+            }
         }
     }
     return o_SlotsLeft(civ, purpose);
 }
 
-// BUG-1581: relay guest vehicle sell/disband (Vehicle_Remove 0xCAA7B0 with refund=true) to host so guests can sell
-// vehicles and receive the refund into their wealth / wallet.
+// BUG-1581 / BUG-1690: relay guest vehicle sell/disband (Vehicle_Remove 0xCAA7B0) ONLY from explicit UI sell
+// (world UI 0x00CF5BBE or City Planner drag-sell), never from stuck-vehicle auto-recycle (0x00BF74D0).
 static bool g_fix_sell_vehicle = true;
 COOP_FIX("civ.sell_vehicle", "BUG-1581", g_fix_sell_vehicle,
          "civ: relay guest vehicle sell/disband commands to host and refund the owner");
@@ -1541,7 +1560,9 @@ using VehicleRemove_t = void(SK_THISCALL*)(void*, int);
 static VehicleRemove_t o_VehicleRemove;
 static void SK_THISCALL h_VehicleRemove(void* v, int refund)
 {
-    if (g_fix_sell_vehicle && !g_applying && is_guest() && active() && refund && v) {
+    uintptr_t ret = (uintptr_t)__builtin_return_address(0);
+    bool from_world_ui = a_VehicleSellRet ? (ret == a_VehicleSellRet) : (refund != 0);
+    if (g_fix_sell_vehicle && !g_applying && is_guest() && active() && refund && from_world_ui && v) {
         if (GvRef it = gv_of(v); it && civlogic::owns(it.g->owner, C.sess->my_id())) {
             if (local_play())
                 say_host_away("selling your vehicle");
@@ -1549,7 +1570,7 @@ static void SK_THISCALL h_VehicleRemove(void* v, int refund)
             w.u8(civ_rivals_logic::kCmdSellVehicle);
             w.u16(it.id);
             send_cmd(w);
-            H->log(M, SK_INFO, "civ: guest selling vehicle #%u: sent to host (BUG-1581)", (unsigned)it.id);
+            H->log(M, SK_INFO, "civ: guest selling vehicle #%u: sent to host (BUG-1581/1690)", (unsigned)it.id);
             return;
         }
     }
@@ -2724,6 +2745,31 @@ void host_send_turrets(size_t ci, void* city, double now)
             C.sess->send_unreliable_to(pl.id, net::MSG_CIV_STATE, w);
     g_n.turret_tx++;
 }
+static int find_free_turret_slot_near(void* city, const net::Vec3& p)
+{
+    if (!city || !skg::readable((uint8_t*)city + 0x4B4 + 0x50, 8))
+        return -1;
+    uint8_t* sb = F<uint8_t*>(city, 0x4B4 + 0x50);
+    uint8_t* se = F<uint8_t*>(city, 0x4B4 + 0x54);
+    if (!sb || se <= sb || (se - sb) > 32 * 0x18)
+        return -1;
+    int n = (int)((se - sb) / 0x18);
+    int best = -1;
+    float best_d = 6.5f;
+    for (int i = 0; i < n; i++) {
+        uint8_t* slot = sb + i * 0x18;
+        if (!skg::readable(slot, 0x18) || slot[0] != 0)
+            continue;
+        net::Vec3 sp{F<float>(slot, 0x0C), F<float>(slot, 0x10), F<float>(slot, 0x14)};
+        float d = net::dist(sp, p);
+        if (d < best_d) {
+            best_d = d;
+            best = i;
+        }
+    }
+    return best;
+}
+
 static void guest_turrets(net::Reader& r)
 {
     uint8_t ci = r.u8(), n = r.u8();
@@ -2740,20 +2786,21 @@ static void guest_turrets(net::Reader& r)
         return;
     auto local = turrets_of(city);
     std::vector<bool> used(local.size(), false);
-    size_t missing = 0;
+    std::vector<net::Vec3> missing_pos;
     for (auto& p : hp) {
         bool found = false;
         for (size_t k = 0; k < local.size() && !found; k++)
             if (!used[k] && net::dist(local[k].second, p) < 6.f)
                 used[k] = found = true;
-        missing += !found;
+        if (!found)
+            missing_pos.push_back(p);
     }
     std::vector<void*> extra;
     for (size_t k = 0; k < local.size(); k++)
         if (!used[k])
             extra.push_back(local[k].first);
     int& seen = g_turret_seen[city];
-    if (!missing && extra.empty()) {
+    if (missing_pos.empty() && extra.empty()) {
         seen = 0;
         return;
     }
@@ -2765,9 +2812,17 @@ static void guest_turrets(net::Reader& r)
         thiscall<void>(a_RemoveTurret, city, t, 0);
         g_n.turrets_removed++;
     }
-    for (size_t i = 0; i < missing; i++) // the next free slot: the order the host's game fills them in
-        if (o_AddTurret(city))
+    // BUG-1690: place missing turrets into Host's exact wall slot index via CivCity_PlaceTurretSlot (0x00BE3AE0)
+    for (const auto& mp : missing_pos) {
+        int slot_idx = a_PlaceTurretSlot ? find_free_turret_slot_near(city, mp) : -1;
+        bool placed = false;
+        if (slot_idx >= 0 && a_PlaceTurretSlot)
+            placed = thiscall<uint32_t>(a_PlaceTurretSlot, city, slot_idx) != 0;
+        if (!placed)
+            placed = o_AddTurret(city) != 0;
+        if (placed)
             g_n.turrets_added++;
+    }
 }
 
 bool save_filter(void* o, uint32_t noun);
@@ -2867,6 +2922,10 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
         return false;
     H->hook_create(M, (void*)a_BTTick, (void*)h_BT, (void**)&o_BT);
     a_WriteCityData = H->sym("SporeCoop::City_WriteCityData"); // optional (BUG-0901, GOG 2024)
+    a_LayoutClearObject = H->sym("SporeCoop::Layout_ClearObject"); // optional (BUG-1690)
+    a_CitySetPartsOwner = H->sym("SporeCoop::City_SetPartsOwner"); // optional (BUG-1690)
+    a_PlaceTurretSlot = H->sym("SporeCoop::CivCity_PlaceTurretSlot"); // optional (BUG-1690)
+    a_VehicleSellRet = H->sym("SporeCoop::VehicleSell_WorldUI_Ret"); // optional (BUG-1690)
     if (a_WriteCityData)
         H->hook_create(M, (void*)a_WriteCityData, (void*)h_WriteCityData, (void**)&o_WriteCityData);
     a_PlannerMoneyAddRet = H->sym("SporeCoop::CommunityEditor_Money_AddRet"); // optional (BUG-1532, GOG 2024)

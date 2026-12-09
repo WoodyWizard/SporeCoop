@@ -37,6 +37,7 @@ bool is_reserved_nation(void* civ);
 bool is_reserved_city(void* city);
 bool is_player_capital(void* city, uint8_t* owner_out = nullptr);
 bool capital_softlock_fix_enabled();
+bool city_is_coastal(void* city);
 int my_capital_specialty();
 bool can_pick_my_specialty();
 std::string request_spec_pick(int target_spec);

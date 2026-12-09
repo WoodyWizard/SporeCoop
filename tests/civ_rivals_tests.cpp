@@ -928,6 +928,40 @@ static void test_expansion_sites_and_draft_defer_and_player_rel()
     assert(vehicle_design_specialty(0x4E3F7777u) == -1);
 }
 
+static void test_coastal_capital_and_air_unlock_guards()
+{
+    // BUG-1688: Air unlock gate & harbor coastal check
+    assert(!civ_air_unlocked_level(0));
+    assert(!civ_air_unlocked_level(2)); // 1..3 cities
+    assert(civ_air_unlocked_level(3));  // 4+ cities
+    assert(civ_air_unlocked_level(4));  // all cities
+    assert(is_air_vehicle_design(0x8F963DCBu));
+    assert(is_air_vehicle_design(0x1F2A25B6u));
+    assert(is_air_vehicle_design(0x2A5147A9u));
+    assert(!is_air_vehicle_design(0x7D433FADu));
+    assert(!is_air_vehicle_design(0x441CD3E6u));
+    assert(!harbor_pos_is_coastal({0.0f, 0.0f, 0.0f}));
+    assert(!harbor_pos_is_coastal({0.01f, 0.0f, 0.0f}));
+    assert(harbor_pos_is_coastal({120.0f, 45.0f, -80.0f}));
+
+    // BUG-1690: select_base_nation & filter_best_capital_tier prioritize !is_small -> is_coastal -> top slots
+    Vec3 host{0, 0, 0};
+    std::vector<BaseCandidate> cands = {
+        {10, {50, 0, 0}, 1, 6, true, true},    // small coastal (nearest)
+        {20, {100, 0, 0}, 1, 11, false, false}, // large landlocked
+        {30, {200, 0, 0}, 1, 11, false, true},  // large coastal
+        {40, {300, 0, 0}, 1, 8, false, true},   // large coastal but fewer slots
+    };
+    auto tier = filter_best_capital_tier(cands, {}, true);
+    assert(tier.size() == 1);
+    assert(tier[0].pol_id == 30);
+    assert(select_base_nation(host, cands, rivals::BaseDistance::Near, {}, true) == 30);
+    // When the best coastal city is taken, fall back to the next large coastal before landlocked
+    assert(select_base_nation(host, cands, rivals::BaseDistance::Near, {30}, true) == 40);
+    // When all coastal large cities are taken, pick large landlocked over small coastal
+    assert(select_base_nation(host, cands, rivals::BaseDistance::Near, {30, 40}, true) == 20);
+}
+
 int main()
 {
     test_base_distance_selection();
@@ -949,6 +983,7 @@ int main()
     test_wp3_rts_and_exp_fixes();
     test_wp_d3_offline_capital_and_victory_softlock();
     test_expansion_sites_and_draft_defer_and_player_rel();
+    test_coastal_capital_and_air_unlock_guards();
     printf("civ_rivals_tests: all passed\n");
     return 0;
 }

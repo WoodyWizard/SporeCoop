@@ -580,6 +580,9 @@ extern uintptr_t a_CreateInstance;
 extern uintptr_t a_DestroyInstance;
 extern uintptr_t a_SetBuildingModel;
 extern uintptr_t a_SnapToSlot;
+extern uintptr_t a_LayoutClearObject;
+extern uintptr_t a_CitySetPartsOwner;
+extern uintptr_t a_PlaceTurretSlot;
 extern uintptr_t a_SpendMoney;
 extern uintptr_t a_VehicleCost;
 bool building_model_ok(void* city, uint32_t type, uint32_t noun, uint32_t out_key[3] = nullptr,
@@ -632,6 +635,7 @@ void own_designs_tick(double now);
 void own_designs_now();
 void own_designs_save(bool start);
 void own_designs_session_end();
+void own_designs_invalidate_city(void* city);
 bool own_designs_holds(void* o);
 std::string own_designs_debug(const std::vector<std::string>& a);
 // WP-F2 (civ_influence.cpp, BUG-1285 / BUG-1286 / BUG-1287): the cities' religious and economic standing on the guests

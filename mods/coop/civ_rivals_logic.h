@@ -69,11 +69,72 @@ struct BaseCandidate {
     int city_count = 0;
     int building_slots = 0; // cCity building layout slot count (+0x43C, stride 0x18)
     bool is_small = false;  // cCity +0x519 (mbSmallCity): true = small city (fewer plots / lower cap)
+    bool is_coastal = false; // cCity +0x32C harbor Vec3 non-zero (can build ships, BUG-1690)
 };
 
+// Filters candidates down to the best city-quality tier (!is_small -> is_coastal -> top building_slots tier)
+// so guests never get forced into tiny landlocked NPC towns when large coastal cities exist (BUG-1581/BUG-1690).
+inline std::vector<BaseCandidate> filter_best_capital_tier(const std::vector<BaseCandidate>& candidates,
+                                                           const std::vector<uint32_t>& already_taken = {},
+                                                           bool prefer_large = true)
+{
+    std::vector<BaseCandidate> pool;
+    bool has_large = false;
+    for (const auto& c : candidates) {
+        if (!c.pol_id || c.city_count <= 0)
+            continue;
+        if (std::find(already_taken.begin(), already_taken.end(), c.pol_id) != already_taken.end())
+            continue;
+        pool.push_back(c);
+        if (!c.is_small)
+            has_large = true;
+    }
+    if (pool.empty() || !prefer_large)
+        return pool;
+    if (has_large) {
+        std::vector<BaseCandidate> large_only;
+        for (const auto& r : pool)
+            if (!r.is_small)
+                large_only.push_back(r);
+        if (!large_only.empty())
+            pool = std::move(large_only);
+    }
+    bool has_coastal = false;
+    for (const auto& r : pool)
+        if (r.is_coastal) {
+            has_coastal = true;
+            break;
+        }
+    if (has_coastal) {
+        std::vector<BaseCandidate> coastal_only;
+        for (const auto& r : pool)
+            if (r.is_coastal)
+                coastal_only.push_back(r);
+        if (!coastal_only.empty())
+            pool = std::move(coastal_only);
+    }
+    int pool_max = 0;
+    int pool_min = 0x7fffffff;
+    for (const auto& r : pool) {
+        if (r.building_slots > pool_max)
+            pool_max = r.building_slots;
+        if (r.building_slots < pool_min)
+            pool_min = r.building_slots;
+    }
+    if (pool_max > 0 && pool_max - pool_min >= 3) {
+        std::vector<BaseCandidate> top_tier;
+        for (const auto& r : pool)
+            if (r.building_slots >= pool_max - 2)
+                top_tier.push_back(r);
+        if (!top_tier.empty())
+            pool = std::move(top_tier);
+    }
+    return pool;
+}
+
 // Picks a free NPC civilization matching `dist` (Near / Middle / Far) from `host_cap`.
-// When `prefer_large` is true (BUG-1581), prefers non-small / larger-slot cities so guests are not stuck
-// in a 4-tank small coastal city when full-sized cities exist. Returns 0 if no free candidate is available.
+// When `prefer_large` is true (BUG-1581/BUG-1690), prefers non-small, coastal, larger-slot cities so guests are
+// not stuck in a tiny landlocked city when full-sized coastal cities exist. Returns 0 if no free candidate exists.
 inline uint32_t select_base_nation(const Vec3& host_cap, const std::vector<BaseCandidate>& candidates,
                                    rivals::BaseDistance dist, const std::vector<uint32_t>& already_taken = {},
                                    bool prefer_large = true)
@@ -81,52 +142,14 @@ inline uint32_t select_base_nation(const Vec3& host_cap, const std::vector<BaseC
     struct Ranked {
         uint32_t pol_id;
         float d;
-        int building_slots;
-        bool is_small;
     };
-    std::vector<Ranked> pool;
-    bool has_large = false;
-    int max_slots = 0;
-    for (const auto& c : candidates) {
-        if (!c.pol_id || c.city_count <= 0)
-            continue;
-        if (std::find(already_taken.begin(), already_taken.end(), c.pol_id) != already_taken.end())
-            continue;
-        pool.push_back({c.pol_id, dist3(host_cap, c.cap_pos), c.building_slots, c.is_small});
-        if (!c.is_small)
-            has_large = true;
-        if (c.building_slots > max_slots)
-            max_slots = c.building_slots;
-    }
-    if (pool.empty())
+    std::vector<BaseCandidate> filtered = filter_best_capital_tier(candidates, already_taken, prefer_large);
+    if (filtered.empty())
         return 0;
-    if (prefer_large) {
-        if (has_large) {
-            std::vector<Ranked> large_only;
-            for (const auto& r : pool)
-                if (!r.is_small)
-                    large_only.push_back(r);
-            if (!large_only.empty())
-                pool = std::move(large_only);
-        }
-        // Recompute max_slots within surviving pool; if slot counts vary meaningfully, prefer top tier.
-        int pool_max = 0;
-        int pool_min = 0x7fffffff;
-        for (const auto& r : pool) {
-            if (r.building_slots > pool_max)
-                pool_max = r.building_slots;
-            if (r.building_slots < pool_min)
-                pool_min = r.building_slots;
-        }
-        if (pool_max > 0 && pool_max - pool_min >= 3) {
-            std::vector<Ranked> top_tier;
-            for (const auto& r : pool)
-                if (r.building_slots >= pool_max - 2)
-                    top_tier.push_back(r);
-            if (!top_tier.empty())
-                pool = std::move(top_tier);
-        }
-    }
+    std::vector<Ranked> pool;
+    pool.reserve(filtered.size());
+    for (const auto& c : filtered)
+        pool.push_back({c.pol_id, dist3(host_cap, c.cap_pos)});
     std::sort(pool.begin(), pool.end(), [](const Ranked& a, const Ranked& b) {
         if (std::fabs(a.d - b.d) > 1e-3f)
             return a.d < b.d;
@@ -1035,6 +1058,20 @@ inline int vehicle_design_specialty(uint32_t design_id)
     default:
         return -1;
     }
+}
+
+// BUG-1688: Air vehicles unlock at civ level >= 3 (4+ cities in cCivilization::AddCity 0x00BF44B0).
+inline bool civ_air_unlocked_level(int civ_level) { return civ_level >= 3; }
+
+inline bool is_air_vehicle_design(uint32_t design_id)
+{
+    return design_id == 0x8F963DCBu || design_id == 0x1F2A25B6u || design_id == 0x2A5147A9u;
+}
+
+// BUG-1688 / BUG-1690: cCity +0x32C harbor Vec3 is non-zero iff the city is coastal (RolloverCivCity 0x00E2BC14).
+inline bool harbor_pos_is_coastal(const Vec3& harbor)
+{
+    return finite_vec3(harbor) && (harbor.x * harbor.x + harbor.y * harbor.y + harbor.z * harbor.z) > 0.01f;
 }
 
 inline const char* civ_specialty_name(int specialty)
