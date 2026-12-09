@@ -88,13 +88,19 @@ static uint32_t g_hook_calls, g_redirected[2], g_redirect_fails, g_seeded, g_dec
 static bool g_have;
 static wire::history::Record g_mine;
 static double g_guest_next, g_cell_next, g_space_since;
-static uint32_t g_cell_sent, g_rx, g_card_writes, g_progress_writes, g_cell_tx, g_local_calls, g_arch_calls, g_pick_tx;
+static uint32_t g_cell_sent, g_last_cell_card, g_prev_guest_mode;
+static uint32_t g_last_stage_mode, g_last_host_cards[kStages];
+static uint32_t g_rx, g_card_writes, g_progress_writes, g_cell_tx, g_local_calls, g_arch_calls, g_pick_tx;
 static uint32_t g_arch_applied; // the Space card whose archetype this world got (0: none yet)
 
 SESSION_STATE("history.session", nullptr, [] {
     g_have = false;
     g_mine = {};
     g_cell_sent = 0;
+    g_last_cell_card = 0;
+    g_prev_guest_mode = 0;
+    g_last_stage_mode = 0;
+    memset(g_last_host_cards, 0, sizeof g_last_host_cards);
     g_sent.clear();
     g_sent_at.clear();
 }, []() -> size_t { return (g_have ? 1 : 0) + g_sent.size(); });
@@ -105,7 +111,8 @@ WORLD_STATE("history.archetype", nullptr, [] {
 
 static bool is_host() { return S && S->role() == net::Role::Host; }
 static bool is_guest() { return S && S->connected() && S->role() == net::Role::Client; }
-static bool own_on() { return active(g_own_fix, host_creature_mode()); }
+// BUG-1679 (#2): enable per-player history/cards/philosophy in Rivals even under creature.mode host.
+static bool own_on() { return g_own_fix && (!host_creature_mode() || rivals::config().any_rivals()); }
 
 static void* cplayer()
 {
@@ -395,8 +402,11 @@ static void host_tick(double now)
     void* p = cplayer();
     const bool stage = stage_mode(game::mode_id()) && p;
     uint32_t host[kStages] = {};
-    if (stage)
+    if (stage) {
         read_cards(p, host);
+        g_last_stage_mode = game::mode_id();
+        memcpy(g_last_host_cards, host, sizeof host);
+    }
     for (auto& pl : S->players()) {
         if (pl.id == S->my_id())
             continue;
@@ -466,7 +476,8 @@ static bool guest_here(uint32_t m)
 
 bool guest_owns()
 {
-    return g_own_fix && is_guest() && g_have && (g_mine.flags & wire::history::kFlagOwn) && !host_creature_mode();
+    return g_own_fix && is_guest() && g_have && (g_mine.flags & wire::history::kFlagOwn) &&
+           (!host_creature_mode() || rivals::config().any_rivals());
 }
 
 bool midgame_pick_enabled() { return g_midgame_pick_fix && own_on(); }
@@ -579,27 +590,42 @@ static void guest_space(void* p, double now)
     LOG("history: our empire takes its own archetype %08X (index %d -> %d)", own, idx, empire_archetype());
 }
 
+static void send_cell_card_if_changed(uint32_t v)
+{
+    if (!v || v == g_cell_sent || !S || !is_guest() || !own_on() || !host_reads_history())
+        return;
+    net::Writer w;
+    w.u8(wire::history::K_CELL);
+    wire::history::Cell{v}.write(w);
+    if (S->send_reliable_to(0, net::MSG_PLAYER_HISTORY, w)) {
+        g_cell_sent = v;
+        g_cell_tx++;
+        LOG("history: our own Cell card now %08X (told the host)", v);
+    }
+}
+
 static void guest_tick(double now)
 {
+    const uint32_t m = game::mode_id();
+    // BUG-1687 (#1): capture Guest own_cell_card() promptly in kCell and flush immediately on kCell exit so
+    // fast Cell->Creature transitions never leave Guest with a blank or Host-overwritten Cell card.
+    if (m == modes::kCell && guest_here(m) && own_on() && host_reads_history()) {
+        if (now >= g_cell_next) {
+            g_cell_next = now + 0.25;
+            if (uint32_t v = own_cell_card()) {
+                g_last_cell_card = v;
+                send_cell_card_if_changed(v);
+            }
+        }
+    } else if (g_prev_guest_mode == modes::kCell) {
+        send_cell_card_if_changed(g_last_cell_card);
+    }
+    g_prev_guest_mode = m;
     if (now < g_guest_next)
         return;
     g_guest_next = now + 0.5;
-    const uint32_t m = game::mode_id();
     if (m != modes::kSpace)
         g_space_since = 0;
-    if (m == modes::kCell && now >= g_cell_next && guest_here(m) && own_on() && host_reads_history()) {
-        g_cell_next = now + 2;
-        if (uint32_t v = own_cell_card(); v && v != g_cell_sent) { // its own diet decides its Cell card
-            net::Writer w;
-            w.u8(wire::history::K_CELL);
-            wire::history::Cell{v}.write(w);
-            if (S->send_reliable_to(0, net::MSG_PLAYER_HISTORY, w)) {
-                g_cell_sent = v;
-                g_cell_tx++;
-                LOG("history: our own Cell card now %08X (told the host)", v);
-            }
-        }
-    }
     if (!guest_owns() || !guest_here(m))
         return;
     void* p = cplayer();
@@ -663,25 +689,45 @@ void on_message(uint8_t from, net::Reader& r)
         wire::history::Cell c;
         if (!c.read(r) || !valid_card(kCell, c.card) || !own_on() || own_world::peer_elsewhere(from))
             return;
-        if (Record* x = record_of(from, cplayer())) {
-            x->cell_own = c.card;
-            g_cell_rx++;
+        book_load();
+        Record* x = record_of(from, cplayer());
+        if (!x) {
+            std::string k = key_of(from);
+            x = &g_book.recs[k];
         }
+        bool had_own = valid_card(kCell, x->cell_own);
+        x->cell_own = c.card;
+        if (!valid_card(kCell, x->cards[kCell]) || !had_own || game::mode_id() == modes::kCell)
+            x->cards[kCell] = c.card;
+        g_cell_rx++;
+        g_host_next = 0;
     } else if (kind == wire::history::K_PICK && is_host() && from != 0) {
         wire::history::Pick pk;
         if (!pk.read(r) || !g_midgame_pick_fix || !own_on() || own_world::peer_elsewhere(from))
             return;
         void* p = cplayer();
         const uint32_t m = game::mode_id();
-        if (!p || !stage_mode(m))
+        // BUG-1681 (#5): accept and store Guest K_PICK even while Host is temporarily in an Editor.
+        const bool in_editor = (m == modes::kEditor || m == modes::kEdit);
+        const uint32_t eff_m = stage_mode(m) ? m : (in_editor ? g_last_stage_mode : 0u);
+        if (!eff_m || (!p && !in_editor))
             return;
         book_load();
-        Record* x = record_of(from, p);
-        if (!x)
-            return;
+        Record* x = p ? record_of(from, p) : nullptr;
+        if (!x) {
+            std::string k = key_of(from);
+            auto it = g_book.recs.find(k);
+            if (it != g_book.recs.end())
+                x = &it->second;
+            else
+                x = &(g_book.recs[k] = seed(g_last_host_cards, 0.f, 0.f));
+        }
         uint32_t host[kStages] = {};
-        read_cards(p, host);
-        const int cur_st = stage_index_of(m);
+        if (p)
+            read_cards(p, host);
+        else
+            memcpy(host, g_last_host_cards, sizeof host);
+        const int cur_st = stage_index_of(eff_m);
         bool accepted = false;
         unsigned ch = apply_midgame_pick(*x, host, pk.cards, cur_st, &accepted);
         if (!accepted) {
@@ -700,7 +746,7 @@ void on_message(uint8_t from, net::Reader& r)
         LOG("history: %s picked starting path -> cards %08X %08X %08X %08X %08X (mask=%X ch=%X)",
             S->name_of(from).c_str(), x->cards[0], x->cards[1], x->cards[2], x->cards[3], x->cards[4],
             (unsigned)x->picked_mask, ch);
-        if ((ch & (1u << kTribe)) && m == modes::kCiv)
+        if ((ch & (1u << kTribe)) && eff_m == modes::kCiv)
             civ_rivals::on_tribe_card_picked(from, x->cards[kTribe]);
         if (peer_reads_history(from)) {
             wire::history::Record rec;

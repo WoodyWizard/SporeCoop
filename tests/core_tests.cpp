@@ -21,6 +21,9 @@
 #include "net/snapshot_rx.h"
 #include "settings_core.h"
 #include "share_logic.h"
+#define SPORECOOP_WORLD_PORTABLE_ONLY
+#include "world.h"
+#undef SPORECOOP_WORLD_PORTABLE_ONLY
 #include "world_id.h"
 #include "worldobj_corn.h"
 #include "worldobj_orn.h"
@@ -1196,6 +1199,90 @@ int main()
         cur = custom;
         CHECK(on_world_open_sticky(true, true, stored_together, defaults, false, defaults, cur) == Opened::Pending);
         CHECK(cur == custom);
+    }
+    // BUG-1672 (#3): Guest console cheat guard policy
+    {
+        CHECK(world::cheat_first_word_lower("  MoreMoney 999999 ") == "moremoney");
+        CHECK(world::cheat_first_word_lower("\tSetConsequenceTrait space_knight") == "setconsequencetrait");
+        CHECK(world::cheat_first_word_lower("") == "");
+        CHECK(world::cheat_first_word_lower(nullptr) == "");
+
+        CHECK(world::cheat_blocked_for_guest("moreMoney"));
+        CHECK(world::cheat_blocked_for_guest("  ADDDNA 500 "));
+        CHECK(world::cheat_blocked_for_guest("spaceCreate"));
+        CHECK(world::cheat_blocked_for_guest("unlockSuperWeapons"));
+        CHECK(world::cheat_blocked_for_guest("refillMotives"));
+        CHECK(world::cheat_blocked_for_guest("setConsequenceTrait cell_carnivore"));
+        CHECK(world::cheat_blocked_for_guest("freedom on"));
+        CHECK(world::cheat_blocked_for_guest("levels -unlock"));
+        CHECK(world::cheat_blocked_for_guest("rename planet Foo"));
+
+        // Safe visual/camera/help cheats remain allowed for guests
+        CHECK(!world::cheat_blocked_for_guest("freeCam"));
+        CHECK(!world::cheat_blocked_for_guest("styleFilter -filmNoir"));
+        CHECK(!world::cheat_blocked_for_guest("help"));
+        CHECK(!world::cheat_blocked_for_guest("clear"));
+        CHECK(!world::cheat_blocked_for_guest("toggleCaptureUI"));
+        CHECK(!world::cheat_blocked_for_guest("capturePlanetGIF"));
+        CHECK(!world::cheat_blocked_for_guest(""));
+
+        CHECK(world::cheat_is_consequence_trait("setConsequenceTrait space_bard"));
+        CHECK(world::cheat_is_consequence_trait("  SETCONSEQUENCETRAIT  tribe_friendly"));
+        CHECK(!world::cheat_is_consequence_trait("moreMoney"));
+    }
+    // BUG-1672 (#5): Release-mode LoadGame forced world_id epoch bump on same-stage same-save reload
+    {
+        world_id::Tracker tr;
+        world_id::Id from;
+        world_id::Why why = world_id::Why::None;
+        world_id::Frame f{stage_epoch::kCiv, 1, 0x12345678u, (const void*)0x1000};
+        CHECK(!tr.step(f, &from, &why)); // initial record
+        CHECK(tr.cur.open());
+        uint32_t s1 = tr.cur.serial;
+        // Same frame: no change
+        CHECK(!tr.step(f, &from, &why));
+        // LoadGame hook arms tr.count = 0xFFFFFFFFu while open: next identical frame fires Why::Count
+        tr.count = 0xFFFFFFFFu;
+        CHECK(tr.step(f, &from, &why));
+        CHECK(why == world_id::Why::Count && tr.cur.serial == s1 + 1);
+        // Subsequent identical frame settles
+        CHECK(!tr.step(f, &from, &why));
+    }
+    // BUG-1655 / BUG-1690 / BUG-1670: busy_model host pause/planner classification
+    {
+        // Cell HUD P pause (cCellGame+0x515C bit 0 -> kReasonKeyP + time_stands)
+        busy_model::Reading rc{};
+        rc.mode = stage_epoch::kCell;
+        rc.time_stands = true;
+        rc.reasons.push_back({busy_model::kReasonKeyP, 1});
+        auto cc = busy_model::classify(rc);
+        CHECK(cc.state == busy_model::State::Paused && (cc.why & busy_model::kWhyKeyP));
+
+        // Cell Cellpedia/Help overlay (cCellGame+0x515C bit 1 -> kReasonModal + modal_window)
+        busy_model::Reading rm{};
+        rm.mode = stage_epoch::kCell;
+        rm.time_stands = true;
+        rm.modal_window = true;
+        rm.reasons.push_back({busy_model::kReasonModal, 1});
+        auto cm = busy_model::classify(rm);
+        CHECK(cm.state == busy_model::State::Paused && (cm.why & busy_model::kWhyModal));
+
+        // Civ City Planner open (editor + editor_coming in kCiv)
+        busy_model::Reading rpl{};
+        rpl.mode = stage_epoch::kCiv;
+        rpl.editor = true;
+        rpl.editor_coming = true;
+        rpl.time_stands = true;
+        auto cpl = busy_model::classify(rpl);
+        CHECK(cpl.state == busy_model::State::Editor);
+
+        // GA Play Mode pause (kReasonMenu in kScenario)
+        busy_model::Reading rga{};
+        rga.mode = stage_epoch::kScenario;
+        rga.time_stands = true;
+        rga.reasons.push_back({busy_model::kReasonMenu, 1});
+        auto cga = busy_model::classify(rga);
+        CHECK(cga.state == busy_model::State::Paused && (cga.why & busy_model::kWhyPauseMenu));
     }
     if (g_fail) {
         printf("core_tests: %d FAILED\n", g_fail);

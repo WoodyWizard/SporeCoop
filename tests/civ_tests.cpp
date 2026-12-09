@@ -629,6 +629,20 @@ static void test_space_planner_sync()
     CHECK(space_planner_hold_step(1, 1, kPlace, kPlace, 5.1, true, 20.0, 0.0) == SpaceHoldAction::Wait);
     CHECK(space_planner_hold_step(1, 1, kPlace, kPlace, 5.1, false, 20.0, 21.5) == SpaceHoldAction::Wait);
     CHECK(space_planner_hold_step(1, 1, kPlace, kPlace, 5.1, false, 22.0, 21.5) == SpaceHoldAction::Apply);
+
+    // BUG-1647 (#4): Host relay appends true Guest sender ID after SpacePlannerSyncMsg (Guest 1 -> Guest 2)
+    {
+        net::Writer rw;
+        write_space_planner_sync(rw, diff);
+        rw.u8(2); // Guest 2 origin ID appended by Host relay
+        net::Reader rr(rw.data.data(), rw.data.size());
+        CHECK(rr.u8() == kCmdSpacePlannerSync);
+        SpacePlannerSyncMsg out;
+        CHECK(read_space_planner_sync(rr, out));
+        CHECK(rr.left() == 1);
+        uint8_t origin = rr.u8();
+        CHECK(rr.ok() && origin == 2 && out.place == kPlace && out.added.size() == 1);
+    }
 }
 
 int main()

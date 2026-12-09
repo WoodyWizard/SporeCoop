@@ -9,6 +9,9 @@
 #include "own_world.h"
 #include "host_busy.h"
 #include "space_allies.h"
+#include "space_ext.h"
+#include "space_rivals.h"
+#include "species_line.h"
 
 namespace civ {
 
@@ -29,6 +32,209 @@ uintptr_t a_GetAllCivs, a_GetAllCities, a_GetAllVehicles, a_CivByPol, a_PlayerCi
     a_SetSelected, a_PushEvent, a_BTTick, a_CreateInstance, a_UIMessage, a_CreateBuilding,
     a_NodeClaim, a_NodeUnclaim, a_SetCapture, a_SpawnNextCity, a_ExpansionGet, a_CinematicMgr, a_DestroyBuilding,
     a_CombatantDamage, a_AddMoney;
+static uintptr_t a_CityMusicLoadState, a_GetPlayerEmpire, a_StrAssign; // BUG-1672
+static bool g_fix_name_anthem_sync = true;
+COOP_FIX("civ.name_anthem_sync", "BUG-1672", g_fix_name_anthem_sync,
+         "civ/space: sync live city/colony renames, civ/empire names, and anthem edits");
+constexpr uint8_t kNameAnthemChunk = 0xF5; // MSG_CIV_STATE chunk (chunks=0): city/civ name + anthem
+constexpr uint8_t kCmdNameAnthem = 24;     // MSG_CIV_CMD: sub 0=civ city/civ/anthem, 1=space colony name, 2=space empire name
+
+static std::string u16_to_utf8(const char16_t* s)
+{
+    if (!s || !*s)
+        return {};
+    size_t len = 0;
+    while (len < 64 && s[len])
+        len++;
+    int need = WideCharToMultiByte(CP_UTF8, 0, (const wchar_t*)s, (int)len, nullptr, 0, nullptr, nullptr);
+    if (need <= 0)
+        return {};
+    std::string out((size_t)need, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, (const wchar_t*)s, (int)len, out.data(), need, nullptr, nullptr);
+    return out;
+}
+static std::u16string utf8_to_u16(const std::string& s)
+{
+    if (s.empty())
+        return {};
+    int need = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    if (need <= 0)
+        return {};
+    std::u16string out((size_t)need, 0);
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), (wchar_t*)out.data(), need);
+    return out;
+}
+static std::string read_entity_name(void* obj)
+{
+    if (!obj || !skg::readable((uint8_t*)obj + 0x34, 4))
+        return {};
+    void* ent = (uint8_t*)obj + 0x34;
+    void* vt = *(void**)ent;
+    if (!vt || !skg::readable(vt, 8))
+        return {};
+    const char16_t* p = vcall<const char16_t*>(ent, 1); // INameableEntity::GetName (vt+0x04, verified 0x005C0701)
+    if (!p || !skg::readable(p, 2))
+        return {};
+    return u16_to_utf8(p);
+}
+static void write_entity_name(void* obj, const std::string& name)
+{
+    if (!obj || name.empty() || !skg::readable((uint8_t*)obj + 0x34, 4))
+        return;
+    if (read_entity_name(obj) == name)
+        return;
+    void* ent = (uint8_t*)obj + 0x34;
+    void* vt = *(void**)ent;
+    if (!vt || !skg::readable(vt, 8))
+        return;
+    std::u16string u16 = utf8_to_u16(name);
+    if (u16.empty())
+        return;
+    vcall<void>(ent, 0, u16.c_str()); // INameableEntity::SetName (vt+0x00, verified 0x005C071D)
+}
+struct AnthemBlob {
+    uint32_t drums = 0, bass = 0;
+    std::vector<int32_t> pitches;
+    std::vector<float> durs;
+    std::vector<int32_t> insts;
+    std::vector<uint32_t> extra;
+};
+static uint32_t anthem_hash(const AnthemBlob& a)
+{
+    uint32_t h = 2166136261u;
+    auto mix = [&](uint32_t v) { h = (h ^ v) * 16777619u; };
+    mix(a.drums);
+    mix(a.bass);
+    mix((uint32_t)a.pitches.size());
+    for (int32_t v : a.pitches) mix((uint32_t)v);
+    for (float f : a.durs) { uint32_t u = 0; memcpy(&u, &f, 4); mix(u); }
+    mix((uint32_t)a.insts.size());
+    for (int32_t v : a.insts) mix((uint32_t)v);
+    mix((uint32_t)a.extra.size());
+    for (uint32_t v : a.extra) mix(v);
+    return h;
+}
+static bool read_civ_anthem(void* civ, AnthemBlob& out)
+{
+    out = AnthemBlob{};
+    if (!civ || !skg::readable(civ, 0x278))
+        return false;
+    void* raw = F<void*>(civ, 0x274);
+    void* ant = raw ? game::cast(raw, 0x4223298u) : nullptr;
+    if (!ant || !skg::readable(ant, 0x1EC))
+        return false;
+    out.drums = F<uint32_t>(ant, 0x1C4);
+    out.bass = F<uint32_t>(ant, 0x1C8);
+    auto* pb = F<int32_t*>(ant, 0x1CC);
+    auto* pe = F<int32_t*>(ant, 0x1D0);
+    auto* db = F<float*>(ant, 0x1E0);
+    auto* de = F<float*>(ant, 0x1E4);
+    size_t pn = (pb && pe > pb && (size_t)(pe - pb) <= 64) ? (size_t)(pe - pb) : 0;
+    size_t dn = (db && de > db && (size_t)(de - db) <= 64) ? (size_t)(de - db) : 0;
+    if (!pn || pn != dn || !skg::readable(pb, pn * 4) || !skg::readable(db, dn * 4))
+        return false;
+    out.pitches.assign(pb, pe);
+    out.durs.assign(db, de);
+    uint8_t* sent = (uint8_t*)ant + 0x1B8;
+    void* node = F<void*>(ant, 0x1B8);
+    for (int guard = 0; node && node != sent && guard < 16; guard++) {
+        if (!skg::readable(node, 12))
+            break;
+        out.insts.push_back(F<int32_t>(node, 8));
+        node = F<void*>(node, 0);
+    }
+    auto* xb = F<uint32_t*>(ant, 0x198);
+    auto* xe = F<uint32_t*>(ant, 0x19C);
+    size_t xn = (xb && xe > xb && (size_t)(xe - xb) <= 32) ? (size_t)(xe - xb) : 0;
+    if (xn && skg::readable(xb, xn * 4))
+        out.extra.assign(xb, xe);
+    return true;
+}
+static bool apply_civ_anthem(void* civ, const AnthemBlob& in)
+{
+    if (!a_CityMusicLoadState || !civ || in.pitches.empty() || in.pitches.size() != in.durs.size() ||
+        !skg::readable(civ, 0x278))
+        return false;
+    void* raw = F<void*>(civ, 0x274);
+    void* ant = raw ? game::cast(raw, 0x4223298u) : nullptr;
+    if (!ant || !skg::readable(ant, 0x1EC))
+        return false;
+    AnthemBlob cur;
+    if (read_civ_anthem(civ, cur) && anthem_hash(cur) == anthem_hash(in))
+        return true;
+    uint8_t st[0x6C] = {};
+    *(uint32_t*)(st + 0x14) = in.drums;
+    *(uint32_t*)(st + 0x18) = in.bass;
+    *(const int32_t**)(st + 0x1C) = in.pitches.data();
+    *(const int32_t**)(st + 0x20) = in.pitches.data() + in.pitches.size();
+    *(const float**)(st + 0x30) = in.durs.data();
+    *(const float**)(st + 0x34) = in.durs.data() + in.durs.size();
+    static const int32_t kEmptyI = 0;
+    const int32_t* ib = in.insts.empty() ? &kEmptyI : in.insts.data();
+    *(const int32_t**)(st + 0x44) = ib;
+    *(const int32_t**)(st + 0x48) = ib + in.insts.size();
+    static const uint32_t kEmptyU = 0;
+    const uint32_t* xb = in.extra.empty() ? &kEmptyU : in.extra.data();
+    *(const uint32_t**)(st + 0x58) = xb;
+    *(const uint32_t**)(st + 0x5C) = xb + in.extra.size();
+    return thiscall<uint8_t>(a_CityMusicLoadState, ant, (const void*)st) != 0;
+}
+static void write_anthem_blob(net::Writer& w, const AnthemBlob& a)
+{
+    w.u32(a.drums);
+    w.u32(a.bass);
+    w.u8((uint8_t)std::min<size_t>(a.pitches.size(), 64));
+    for (size_t i = 0; i < std::min<size_t>(a.pitches.size(), 64); i++) {
+        w.u32((uint32_t)a.pitches[i]);
+        w.f32(a.durs[i]);
+    }
+    w.u8((uint8_t)std::min<size_t>(a.insts.size(), 16));
+    for (size_t i = 0; i < std::min<size_t>(a.insts.size(), 16); i++)
+        w.u32((uint32_t)a.insts[i]);
+    w.u8((uint8_t)std::min<size_t>(a.extra.size(), 32));
+    for (size_t i = 0; i < std::min<size_t>(a.extra.size(), 32); i++)
+        w.u32(a.extra[i]);
+}
+static bool read_anthem_blob(net::Reader& r, AnthemBlob& a)
+{
+    a = AnthemBlob{};
+    a.drums = r.u32();
+    a.bass = r.u32();
+    uint8_t pn = r.u8();
+    if (!r.ok() || pn == 0 || pn > 64)
+        return false;
+    a.pitches.resize(pn);
+    a.durs.resize(pn);
+    for (uint8_t i = 0; i < pn; i++) {
+        a.pitches[i] = (int32_t)r.u32();
+        a.durs[i] = r.f32();
+        if (!std::isfinite(a.durs[i]) || a.durs[i] < 0.0f || a.durs[i] > 32.0f)
+            return false;
+    }
+    uint8_t in_n = r.u8();
+    if (!r.ok() || in_n > 16)
+        return false;
+    a.insts.resize(in_n);
+    for (uint8_t i = 0; i < in_n; i++)
+        a.insts[i] = (int32_t)r.u32();
+    uint8_t xn = r.u8();
+    if (!r.ok() || xn > 32)
+        return false;
+    a.extra.resize(xn);
+    for (uint8_t i = 0; i < xn; i++)
+        a.extra[i] = r.u32();
+    return r.ok();
+}
+static std::unordered_map<void*, std::pair<uint32_t, double>> g_name_anthem_sent;
+struct HeldSpaceRename {
+    uint32_t world = 0;
+    uint32_t place = 0;
+    net::Vec3 city_pos{};
+    std::string name;
+};
+static std::vector<HeldSpaceRename> g_space_rename_held;
+static std::string g_empire_name_sent;
+static double g_empire_name_at = -10.0;
 
 
 Counters g_n;
@@ -949,6 +1155,9 @@ struct PlannerSnap {
     std::vector<T> turrets;
     std::vector<O> ornaments;
     uint32_t wall_style = 0;
+    std::string start_city_name;
+    std::string start_civ_name;
+    uint32_t start_anthem_hash = 0;
 };
 static PlannerSnap g_planner_snap;
 static std::unordered_map<void*, uint32_t> g_wall_style_by_city; // BUG-1664: city -> last chosen wall style
@@ -1127,6 +1336,11 @@ static void planner_capture_snap(void* city, double now)
             g_planner_snap.ornaments.push_back({orn, F<uint32_t>(orn, 0x22C), op});
     }
     g_planner_snap.wall_style = 0;
+    g_planner_snap.start_city_name = read_entity_name(city);
+    void* cciv = skg::readable(city, kCityCiv + 4) ? F<void*>(city, kCityCiv) : nullptr;
+    g_planner_snap.start_civ_name = cciv ? read_entity_name(cciv) : std::string{};
+    AnthemBlob ab;
+    g_planner_snap.start_anthem_hash = (cciv && read_civ_anthem(cciv, ab)) ? anthem_hash(ab) : 0u;
 }
 static void planner_out_tick(double now)
 {
@@ -1263,6 +1477,30 @@ static void planner_out_tick(double now)
                         send_build_cmd(snap.city, ab.noun, {ab.pos.x, ab.pos.y, ab.pos.z}, ab.price);
                         g_planner_sent_at[snap.city] = now;
                     }
+                }
+            }
+            // BUG-1672 (#1, #2): send City rename, Civ rename, and Anthem edits made in City Planner
+            if (g_fix_name_anthem_sync) {
+                std::string cur_city_name = read_entity_name(snap.city);
+                void* cciv = skg::readable(snap.city, kCityCiv + 4) ? F<void*>(snap.city, kCityCiv) : nullptr;
+                std::string cur_civ_name = cciv ? read_entity_name(cciv) : std::string{};
+                AnthemBlob cur_ant;
+                bool has_ant = cciv && read_civ_anthem(cciv, cur_ant);
+                uint32_t cur_ah = has_ant ? anthem_hash(cur_ant) : 0u;
+                bool city_ch = !cur_city_name.empty() && cur_city_name != snap.start_city_name;
+                bool civ_ch = !cur_civ_name.empty() && cur_civ_name != snap.start_civ_name;
+                bool ant_ch = has_ant && snap.start_anthem_hash != 0 && cur_ah != snap.start_anthem_hash;
+                if (city_ch || civ_ch || ant_ch) {
+                    net::Writer nw;
+                    nw.u8(kCmdNameAnthem);
+                    nw.u8(0); // sub 0: Civ city/civ/anthem
+                    nw.u8((uint8_t)ci);
+                    nw.u8((city_ch ? 1u : 0u) | (civ_ch ? 2u : 0u) | (ant_ch ? 4u : 0u));
+                    if (city_ch) nw.str8(cur_city_name);
+                    if (civ_ch) nw.str8(cur_civ_name);
+                    if (ant_ch) write_anthem_blob(nw, cur_ant);
+                    send_cmd(nw);
+                    g_planner_sent_at[snap.city] = now;
                 }
             }
         }
@@ -3058,6 +3296,66 @@ void host_send_turrets(size_t ci, void* city, double now)
             if (pl.id != 0)
                 C.sess->send_unreliable_to(pl.id, net::MSG_CIV_STATE, ow);
     }
+
+    // BUG-1672 (#1, #2): sync live City name, Civ name, and Anthem on change (or every 8 s)
+    if (g_fix_name_anthem_sync) {
+        std::string cname = read_entity_name(city);
+        void* cciv = skg::readable(city, kCityCiv + 4) ? F<void*>(city, kCityCiv) : nullptr;
+        uint32_t cpol = cciv ? pol_of(cciv) : 0u;
+        std::string vname = cciv ? read_entity_name(cciv) : std::string{};
+        AnthemBlob ab;
+        bool has_ant = cciv && read_civ_anthem(cciv, ab);
+        uint32_t nh = 2166136261u ^ cpol;
+        for (char c : cname) nh = (nh ^ (uint8_t)c) * 16777619u;
+        for (char c : vname) nh = (nh ^ (uint8_t)c) * 16777619u;
+        if (has_ant) nh = (nh ^ anthem_hash(ab)) * 16777619u;
+        auto& nlast = g_name_anthem_sent[city];
+        if ((!cname.empty() || !vname.empty() || has_ant) && (nlast.first != nh || now - nlast.second >= 8.0)) {
+            nlast = {nh, now};
+            net::Writer nw;
+            nw.u16(0); nw.u8(kNameAnthemChunk); nw.u8(0);
+            nw.u8((uint8_t)ci);
+            nw.u32(cpol);
+            nw.str8(cname);
+            nw.str8(vname);
+            nw.u8(has_ant ? 1u : 0u);
+            if (has_ant)
+                write_anthem_blob(nw, ab);
+            for (auto& pl : C.sess->players())
+                if (pl.id != 0)
+                    C.sess->send_unreliable_to(pl.id, net::MSG_CIV_STATE, nw);
+        }
+    }
+}
+
+static void guest_name_anthem(net::Reader& r)
+{
+    if (!g_fix_name_anthem_sync)
+        return;
+    uint8_t ci = r.u8();
+    uint32_t cpol = r.u32();
+    std::string cname = r.str8();
+    std::string vname = r.str8();
+    uint8_t has_ant = r.u8();
+    AnthemBlob ab;
+    if (has_ant && !read_anthem_blob(r, ab))
+        return;
+    if (!r.ok() || game::mode_id() != modes::kCiv || local_play())
+        return;
+    void* city = ci < g_host_cities.size() ? g_host_cities[ci] : nullptr;
+    if (!city || !city_listed(city) || planner_holds(city) || planner_send_holds(city))
+        return;
+    callguard::Hold applying(g_applying);
+    if (!cname.empty())
+        write_entity_name(city, cname);
+    void* cciv = cpol && a_CivByPol ? thiscall<void*>(a_CivByPol, nm(), cpol)
+                                    : (skg::readable(city, kCityCiv + 4) ? F<void*>(city, kCityCiv) : nullptr);
+    if (cciv) {
+        if (!vname.empty())
+            write_entity_name(cciv, vname);
+        if (has_ant)
+            apply_civ_anthem(cciv, ab);
+    }
 }
 
 static void guest_ornaments(net::Reader& r)
@@ -3346,6 +3644,9 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_CityRebuildWalls = H->sym("SporeCoop::City_RebuildWalls"); // optional (BUG-1664)
     a_TurretRepairCost = H->sym("SporeCoop::Turret_GetRepairCost"); // optional (BUG-1640)
     a_CityCaptureFromTalk = H->sym("SporeCoop::cCity_CaptureFromTalk"); // optional (BUG-1640)
+    a_CityMusicLoadState = H->sym("SporeCoop::CityMusic_LoadState"); // optional (BUG-1672)
+    a_GetPlayerEmpire = H->sym("Simulator::GetPlayerEmpire"); // optional (BUG-1672)
+    a_StrAssign = H->sym("wstring_copy"); // optional (BUG-1672)
     if (a_WriteCityData)
         H->hook_create(M, (void*)a_WriteCityData, (void*)h_WriteCityData, (void**)&o_WriteCityData);
     a_PlannerMoneyAddRet = H->sym("SporeCoop::CommunityEditor_Money_AddRet"); // optional (BUG-1532, GOG 2024)
@@ -3485,8 +3786,8 @@ void tick(double now)
     prune_gone();
     species_tick(now); // WP-C1 (BUG-1273)
     g_cmd_world = modes::current_world();
-    // BUG-0693: the commands that came while this game was away run once the stage settled again (a load, an editor)
-    g_held.tick(held_row(), true, modes::current_world(), now, [](const net::HeldCommands::Cmd& c) {
+    // BUG-0693 / BUG-1690: commands that came while away or while Host City Planner paused Civ run once settled
+    g_held.tick(held_row(), !planner_open(), modes::current_world(), now, [](const net::HeldCommands::Cmd& c) {
         net::Reader r(c.bytes.data(), c.bytes.size());
         H->log(M, SK_INFO, "civ: a command of player %u held while away runs now", c.from);
         if (!host_handle_extra_cmd(c.from, r))
@@ -3555,6 +3856,7 @@ struct SpacePlannerSnap {
     net::Vec3 city_pos{};
     std::vector<civlogic::SpaceSnapBuilding> buildings;
     std::vector<civlogic::SpaceSnapTurret> turrets;
+    std::string start_city_name;
 };
 struct HeldSpacePlannerSync {
     uint8_t from = 0;
@@ -3639,6 +3941,20 @@ static void apply_space_building_model(void* b, uint8_t from, const uint32_t mod
         if (dm.key.instance) {
             uint32_t k[3] = {dm.key.instance, dm.key.type, dm.key.group};
             set_building_key(b, k);
+        }
+    } else if (from != 0) {
+        // BUG-1647 (#4): resolve Guest 1's custom building design from species_line when relayed to Guest 2.
+        for (uint32_t did : species::design_ids(from)) {
+            creations::Key dk = species::design(from, did);
+            if (dk.instance && dk.type == kBuildingModelType) {
+                creations::Model dm = creations::ensure_model(dk, creations::kMkBuilding);
+                creations::Key target = dm.key.instance ? dm.key : dk;
+                if (target.instance) {
+                    uint32_t k[3] = {target.instance, target.type, target.group};
+                    set_building_key(b, k);
+                    break;
+                }
+            }
         }
     }
 }
@@ -3888,14 +4204,17 @@ static void space_tick(double now)
             host_buildings_tick(now);
         own_designs_tick(now);
     }
-    // BUG-1627: atomic Space colony city planner open snapshot & close diff (both Host and Guest).
-    if (g_fix_space_planner_sync && game::mode_id() == modes::kSpace && (place & 0x40000000u)) {
+    // BUG-1627 / BUG-1647 (#4): atomic Space colony city planner open snapshot & close diff (Together mode only;
+    // never leak building/turret diffs to rivals in Space Rivals).
+    const bool space_rivals = spaceext::rivals() || spacerivals::active();
+    if (g_fix_space_planner_sync && !space_rivals && game::mode_id() == modes::kSpace && (place & 0x40000000u)) {
         void* open = planner_city();
         if (open && g_space_planner_snap.city != open && city_listed(open)) {
             g_space_planner_snap = SpacePlannerSnap{};
             g_space_planner_snap.city = open;
             g_space_planner_snap.place = place;
             g_space_planner_snap.city_pos = city_pos(open);
+            g_space_planner_snap.start_city_name = read_entity_name(open);
             capture_space_city_state(open, g_space_planner_snap.buildings, g_space_planner_snap.turrets);
         } else if (g_space_planner_snap.city && open != g_space_planner_snap.city) {
             SpacePlannerSnap snap = std::move(g_space_planner_snap);
@@ -3922,10 +4241,69 @@ static void space_tick(double now)
                            snap.place, (unsigned)msg.removed.size(), (unsigned)msg.moved.size(),
                            (unsigned)msg.added.size(), (int)msg.turret_delta, (unsigned)msg.removed_turrets.size());
                 }
+                // BUG-1672 (#1): live Space Colony Planner rename sync (Together mode only)
+                if (g_fix_name_anthem_sync) {
+                    std::string after_name = read_entity_name(snap.city);
+                    if (!after_name.empty() && after_name != snap.start_city_name) {
+                        net::Writer nw;
+                        nw.u8(kCmdNameAnthem);
+                        nw.u8(1); // sub 1: Space colony rename
+                        nw.u32(snap.place);
+                        nw.f32(snap.city_pos.x); nw.f32(snap.city_pos.y); nw.f32(snap.city_pos.z);
+                        nw.str8(after_name);
+                        if (is_host())
+                            C.sess->broadcast_reliable(net::MSG_CIV_CMD, nw);
+                        else if (is_guest())
+                            C.sess->send_reliable_to(0, net::MSG_CIV_CMD, nw);
+                        space_write_city(snap.city);
+                    }
+                }
             }
         }
     } else if (g_space_planner_snap.city) {
         g_space_planner_snap = SpacePlannerSnap{};
+    }
+    // BUG-1672 (#1): apply held Space colony renames once on the target planet
+    if (g_fix_name_anthem_sync && !space_rivals && !g_space_rename_held.empty()) {
+        uint32_t world = modes::current_world();
+        for (size_t i = 0; i < g_space_rename_held.size();) {
+            auto& hr = g_space_rename_held[i];
+            if (hr.world != world) {
+                g_space_rename_held.erase(g_space_rename_held.begin() + i);
+                continue;
+            }
+            if (game::mode_id() == modes::kSpace && place == hr.place && now - g_space_place_since >= 5.0 &&
+                !planner_city()) {
+                void* city = local_city_near(hr.city_pos);
+                if (city && city_listed(city)) {
+                    write_entity_name(city, hr.name);
+                    space_write_city(city);
+                    g_space_rename_held.erase(g_space_rename_held.begin() + i);
+                    continue;
+                }
+            }
+            i++;
+        }
+    }
+    // BUG-1672 (#1): live Space Together Empire name sync (Host -> Guest, cEmpire+0x3C)
+    if (g_fix_name_anthem_sync && !space_rivals && is_host() && game::mode_id() == modes::kSpace &&
+        a_GetPlayerEmpire && now - g_empire_name_at >= 1.0) {
+        g_empire_name_at = now;
+        void* emp = skg::cdecl_call<void*>(a_GetPlayerEmpire);
+        if (emp && skg::readable((uint8_t*)emp + 0x3C, 8)) {
+            const char16_t* b = F<const char16_t*>(emp, 0x3C);
+            if (b && skg::readable(b, 2)) {
+                std::string ename = u16_to_utf8(b);
+                if (!ename.empty() && ename != g_empire_name_sent) {
+                    g_empire_name_sent = ename;
+                    net::Writer nw;
+                    nw.u8(kCmdNameAnthem);
+                    nw.u8(2); // sub 2: Space empire name
+                    nw.str8(ename);
+                    C.sess->broadcast_reliable(net::MSG_CIV_CMD, nw);
+                }
+            }
+        }
     }
     if (!g_space_planner_held.empty()) {
         uint32_t world = modes::current_world();
@@ -4371,6 +4749,46 @@ static bool host_handle_extra_cmd(uint8_t from, net::Reader& r)
         return true;
     }
 
+    if (kind == kCmdNameAnthem) {
+        r.u8();
+        uint8_t sub = r.u8();
+        if (sub != 0 || !g_fix_name_anthem_sync)
+            return true;
+        uint8_t ci = r.u8();
+        uint8_t mask = r.u8();
+        std::string cname = (mask & 1u) ? r.str8() : std::string{};
+        std::string vname = (mask & 2u) ? r.str8() : std::string{};
+        AnthemBlob ab;
+        if ((mask & 4u) && !read_anthem_blob(r, ab)) {
+            g_n.cmds_rejected++;
+            return true;
+        }
+        void* city = host_city(ci);
+        if (!r.ok() || !city || !city_listed(city)) {
+            g_n.cmds_rejected++;
+            return true;
+        }
+        uint32_t cpol = pol_of(city);
+        bool allowed = civ_rivals::active() ? (civ_rivals::player_of_pol(cpol) == from)
+                                            : (cpol != 0 && player_civ() && cpol == pol_of(player_civ()));
+        if (!allowed) {
+            g_n.cmds_rejected++;
+            return true;
+        }
+        if ((mask & 1u) && !cname.empty())
+            write_entity_name(city, cname);
+        void* cciv = skg::readable(city, kCityCiv + 4) ? F<void*>(city, kCityCiv) : nullptr;
+        if (cciv) {
+            if ((mask & 2u) && !vname.empty())
+                write_entity_name(cciv, vname);
+            if (mask & 4u)
+                apply_civ_anthem(cciv, ab);
+        }
+        g_name_anthem_sent.erase(city); // push immediately to all guests
+        g_n.cmds_done++;
+        return true;
+    }
+
     if (kind == civ_rivals_logic::kCmdSellVehicle) {
         r.u8();
         uint16_t vid = r.u16();
@@ -4600,15 +5018,55 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
 {
     if (!active() && type == net::MSG_CIV_CMD && g_ok && r.left()) {
         net::Reader peek = r;
-        if (peek.u8() == civlogic::kCmdSpacePlannerSync) {
+        uint8_t pk = peek.u8();
+        if (pk == kCmdNameAnthem && g_fix_name_anthem_sync) {
             r.u8();
+            uint8_t sub = r.u8();
+            if (spaceext::rivals() || spacerivals::active())
+                return;
+            if (sub == 1) { // Space colony rename
+                uint32_t place = r.u32();
+                net::Vec3 cp{r.f32(), r.f32(), r.f32()};
+                std::string nm_s = r.str8();
+                if (!r.ok() || nm_s.empty())
+                    return;
+                if (is_host() && from != 0) {
+                    net::Writer rw;
+                    rw.u8(kCmdNameAnthem); rw.u8(1);
+                    rw.u32(place);
+                    rw.f32(cp.x); rw.f32(cp.y); rw.f32(cp.z);
+                    rw.str8(nm_s);
+                    C.sess->broadcast_reliable(net::MSG_CIV_CMD, rw, from);
+                }
+                if (g_space_rename_held.size() >= 64)
+                    g_space_rename_held.erase(g_space_rename_held.begin());
+                g_space_rename_held.push_back({modes::current_world(), place, cp, std::move(nm_s)});
+            } else if (sub == 2 && is_guest() && from == 0) { // Space Together empire rename
+                std::string ename = r.str8();
+                if (r.ok() && !ename.empty() && a_GetPlayerEmpire && a_StrAssign && game::mode_id() == modes::kSpace) {
+                    void* emp = skg::cdecl_call<void*>(a_GetPlayerEmpire);
+                    if (emp && skg::readable((uint8_t*)emp + 0x3C, 12)) {
+                        std::u16string u16 = utf8_to_u16(ename);
+                        if (!u16.empty())
+                            thiscall<void>(a_StrAssign, (uint8_t*)emp + 0x3C, u16.c_str(), u16.c_str() + u16.size());
+                    }
+                }
+            }
+            return;
+        }
+        if (pk == civlogic::kCmdSpacePlannerSync) {
+            r.u8();
+            if (spaceext::rivals() || spacerivals::active())
+                return; // BUG-1647 (#4): never leak or apply Space Colony Planner diffs in Space Rivals
             civlogic::SpacePlannerSyncMsg msg;
             if (!civlogic::read_space_planner_sync(r, msg))
                 return;
+            uint8_t origin = (is_guest() && from == 0 && r.left() >= 1) ? r.u8() : from;
             g_n.space_planner_sync_in++;
             if (is_host() && from != 0) {
                 net::Writer rw;
                 civlogic::write_space_planner_sync(rw, msg);
+                rw.u8(from); // BUG-1647 (#4): preserve true Guest sender ID when relaying Guest 1 -> Guest 2
                 C.sess->broadcast_reliable(net::MSG_CIV_CMD, rw, from);
                 if (g_space_planner_held.size() >= 128)
                     g_space_planner_held.erase(g_space_planner_held.begin());
@@ -4616,7 +5074,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             } else if (is_guest() && from == 0) {
                 if (g_space_planner_held.size() >= 128)
                     g_space_planner_held.erase(g_space_planner_held.begin());
-                g_space_planner_held.push_back({0, modes::current_world(), std::move(msg), 0.0, 0.0});
+                g_space_planner_held.push_back({origin, modes::current_world(), std::move(msg), 0.0, 0.0});
             }
             return;
         }
@@ -4674,10 +5132,22 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             guest_sw_fx(peek);
         else if (peek.ok() && chunk == kOrnamentChunk && chunks == 0) // BUG-1664: city ornaments & wall style sync
             guest_ornaments(peek);
+        else if (peek.ok() && chunk == kNameAnthemChunk && chunks == 0) // BUG-1672: city/civ name & anthem sync
+            guest_name_anthem(peek);
         else if (!g_veh_hold) // (tests, BUG-0951: `coop.civ vehhold`)
             guest_state(r);
     }
     else if (type == net::MSG_CIV_CMD && is_host()) {
+        if (g_fix_cmd_hold && planner_open() && r.left()) {
+            // BUG-1690 (#1): Host City Planner pauses the Civ simulation; hold Guest unit/economy commands
+            // in g_held until Planner closes (planner syncs use g_held_planner_syncs directly).
+            net::Reader peek = r;
+            uint8_t cmd = peek.u8();
+            if (cmd != civlogic::kCmdSpacePlannerSync && cmd != civ_rivals_logic::kCmdPlannerSync) {
+                g_held.hold(held_row(), from, r.cur(), r.left(), g_cmd_world, H->time_seconds());
+                return;
+            }
+        }
         if (!host_handle_extra_cmd(from, r))
             host_command(from, r);
     }
@@ -4725,6 +5195,10 @@ static void clear_coop_tables(bool restore_speed)
     g_turret_sent.clear();
     g_turret_seen.clear();
     g_orn_sent.clear();
+    g_name_anthem_sent.clear();
+    g_space_rename_held.clear();
+    g_empire_name_sent.clear();
+    g_empire_name_at = -10.0;
     g_wall_style_by_city.clear();
     g_tribe_extra_seen.clear();
     g_repel_at.clear();
@@ -4750,6 +5224,10 @@ void on_session_end()
     g_turret_sent.clear();
     g_turret_seen.clear();
     g_orn_sent.clear();
+    g_name_anthem_sent.clear();
+    g_space_rename_held.clear();
+    g_empire_name_sent.clear();
+    g_empire_name_at = -10.0;
     g_wall_style_by_city.clear();
     g_tribe_extra_seen.clear();
     hv_clear();
@@ -4799,6 +5277,9 @@ void on_world_change()
     g_veh_claim.clear();
     g_cities_matched = g_vehs_matched = false;
     g_kept_key.clear();
+    g_name_anthem_sent.clear();
+    g_space_rename_held.clear();
+    g_empire_name_sent.clear();
     g_kept_at = H->time_seconds() + 3.0; // nothing is written over the kept owners before that
     g_city_short_since = -1;
     g_cities_waiting_told = 0;

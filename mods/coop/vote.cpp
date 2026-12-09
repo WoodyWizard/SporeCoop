@@ -6,6 +6,7 @@
 // session callbacks.
 #include "tribe_editors.h"
 #include "coop_state.h"
+#include "lifecycle.h"
 #include "own_progress.h"
 #include "revive.h"
 #include "arrival_rule.h"
@@ -404,6 +405,7 @@ bool SK_THISCALL h_StageMsg(void* self, uint32_t id, void* msg)
 // (docs/re/creations.md 7).
 bool g_own_editor = false; // the own editor was requested and the player has not left it yet
 bool g_own_editor_charge_due = false; // BUG-0466: the own editor opened; its result charges once
+static float g_own_editor_dna_before = -1.f; // BUG-1687 / vote.cpp: DNA at own-editor open so mid-editor gains are not charged
 // BUG-0811: a refused Submit cleared g_own_editor but left the price due (the next editor result without the evolution
 // tag was charged as the own editor's), and the session end reset neither (the next editor of a later session waived the
 // part-list error). The game's own Submit (0x5A92C0) always returns 1: only the mod's hook refuses (its test capture),
@@ -562,6 +564,7 @@ bool open_own_editor(uint32_t editor_id)
         callguard::Hold vote_bypass(g_vote_bypass);
         g_own_editor = true; // the editor loads the creature after Submit, on a later frame
         g_own_editor_charge_due = true; // BUG-0466: its result charges the price
+        g_own_editor_dna_before = game::dna(); // record pre-editor DNA so mid-editor gains are not subtracted
         r = skg::cdecl_call<bool>(submit, req);
     }
     if (!r) {
@@ -867,10 +870,14 @@ bool SK_THISCALL h_CreatureGameMsg(void* self, uint32_t id, void* data)
         LOG("own editor result: tag %08X remaining DNA %d cancelled %u, DNA here %.0f", tag, left, (unsigned)cancelled, now);
         if (tag != 0x64AA168u && tag != 0x12191CAu) {
             g_own_editor_charge_due = false;
-            if (!cancelled && left >= 0 && left < now) {
-                game::dna_add_raw((float)left - now); // the editor's price, as the evolution's return sets it
-                dna_spend_note((float)left - now); // a spend of ours: to the host (BUG-0466)
-                feed("your new parts cost " + std::to_string((int)(now - left)) + " DNA");
+            float base = g_own_editor_dna_before >= 0.f ? g_own_editor_dna_before : now;
+            g_own_editor_dna_before = -1.f;
+            float delta = (float)left - base;
+            if (!cancelled && left >= 0 && delta < -0.5f) {
+                float charge = std::max(delta, -now);
+                game::dna_add_raw(charge); // charge only the actual part cost relative to pre-editor DNA
+                dna_spend_note(charge); // a spend of ours: to the host (BUG-0466)
+                feed("your new parts cost " + std::to_string((int)std::lround(-charge)) + " DNA");
             }
         }
     }
@@ -965,6 +972,16 @@ bool SK_CDECL h_Submit(void* req)
         g_req_own_busy = game_busy() & (busy::kPaused | busy::kInputLock);
     if (req && mode == modes::kCell && g_sess.connected())
         cellsync::dna_note(g_vote_bypass ? "at the editor request (after the vote)" : "at the editor request");
+    if (!g_vote_bypass && req && g_sess.connected() &&
+        ((mode == modes::kCell && cellsync::downed()) || (mode == modes::kCreature && revive::down()))) {
+        // BUG-1685 (#2): block editor entry and stage advance while Knocked Out (prevents free self-revive).
+        g_evo_flag_refused = true;
+        if (req_stage_end)
+            clear_stage_end_flag(mode, "blocked while knocked out (BUG-1685)");
+        feed(i18n::tr("You cannot open the editor or evolve while knocked out!",
+                      "Нельзя открыть редактор или эволюционировать, пока вы без сознания!"));
+        return false;
+    }
     if (!g_vote_bypass && req && stage_mode(mode) && g_sess.connected() && g_sess.players().size() > 1) {
         uint32_t tag = skg::readable(req, 0x94) ? skg::field<uint32_t>(req, 0x90) : 0u;
         uint32_t editor = skg::field<uint32_t>(req, 0xC);
@@ -1141,7 +1158,9 @@ bool SK_CDECL h_Submit(void* req)
             return false;
         } else {
             offer_end("the own evolution"); // BUG-0516: this guest evolves on its own now
-            notice(g_name + (design_stage(mode) ? " edits a design" : " evolves its own creature"), -1);
+            notice(g_name + (design_stage(mode) ? " edits a design"
+                             : mode == modes::kCell ? " evolves its own cell"
+                                                    : " evolves its own creature"), -1);
             set_ready(true);
         }
     }
@@ -1372,6 +1391,12 @@ bool g_cellswitch_after_quit;    // tests (coop.cellswitch quit): h_SimMsg calls
 
 void SK_CDECL h_CellToCreature()
 {
+    if (g_sess.connected() && cellsync::downed() && !g_switch_go) {
+        // BUG-1685 (#2): block Cell->Creature stage advance while Knocked Out.
+        feed(i18n::tr("You cannot advance to Creature Stage while knocked out!",
+                      "Нельзя перейти на этап Существо, пока вы без сознания!"));
+        return;
+    }
     if (game::leaving_stage() && !g_switch_go) {
         LOG("the game's own switch to the Creature stage %s while the stage is left for the galaxy menu (from %p, BUG-1436)",
             g_quit_switch_fix ? "is not taken" : "goes through (world.quit_no_switch off)", __builtin_return_address(0));
@@ -1395,6 +1420,12 @@ void SK_CDECL h_CellToCreature()
 // BUG-1269: History's check (the end sequence); see above
 void SK_CDECL h_CellStageEnd()
 {
+    if (g_sess.connected() && cellsync::downed() && !g_end_go && !g_switch_go) {
+        // BUG-1685 (#2): block Cell stage-end sequence while Knocked Out.
+        feed(i18n::tr("You cannot advance to Creature Stage while knocked out!",
+                      "Нельзя перейти на этап Существо, пока вы без сознания!"));
+        return;
+    }
     if (own_end_hold(true))
         return;
     // BUG-1469, cell.end_click off (the twin): the order of 0.7.15 / PR #209's BUG-9266, the host's end sequence first
@@ -1949,3 +1980,15 @@ void own_editor_tick(double now)
 }
 
 } // namespace coop_core
+
+// BUG-1674 (#5): clear stale pending stage-transition flags on session end so a cancelled/ended session
+// cannot trigger an automatic arrival vote or bypass switch_hold in a subsequent session.
+SESSION_STATE("core.vote_switch", nullptr,
+              [] {
+                  coop_core::g_switch_passed_at = -1000;
+                  coop_core::g_switch_go = false;
+                  coop_core::g_end_go = false;
+              },
+              []() -> size_t {
+                  return (coop_core::g_switch_go || coop_core::g_end_go || coop_core::g_switch_passed_at > 0) ? 1 : 0;
+              });

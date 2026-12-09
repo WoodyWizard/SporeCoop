@@ -30,6 +30,7 @@
 #include "net/protocol.h"
 #include "net/validate.h"
 #include "player_life.h"
+#include "rivals.h"
 #include "store.h"
 #include "trace.h"
 
@@ -146,10 +147,13 @@ static Key creation_here(uint8_t pid, creations::Kind k)
                : Key{};
 }
 
+// BUG-1679 (#1): Rivals players keep distinct species/outfit/design lines even under creature.mode host.
+static bool line_allowed() { return own_mode() || rivals::config().any_rivals(); }
+
 static Resolved resolve(uint8_t pid)
 {
     Resolved r;
-    if (!active() || pid == 0 || !own_mode())
+    if (!active() || pid == 0 || !line_allowed())
         return r;
     r.k[(int)Stage::Cell] = creation_here(pid, creations::kCell);
     auto it = g_rows.find(pid);
@@ -334,7 +338,7 @@ Key own_design(uint32_t design_id)
     return it == g_own.designs.end() ? Key{} : key_of_ref(it->second);
 }
 
-bool own_ready() { return g_line_fix && is_guest() && own_mode() && g_stored_seen; }
+bool own_ready() { return g_line_fix && is_guest() && line_allowed() && g_stored_seen; }
 bool own_waiting() { return g_line_fix && is_guest() && !g_stored_seen; }
 bool host_took(const Key& own)
 {
@@ -370,7 +374,7 @@ static uint32_t own_pack(const Key& k)
 
 static bool may_set()
 {
-    if (!g_line_fix || !is_guest() || !own_mode()) {
+    if (!g_line_fix || !is_guest() || !line_allowed()) {
         g_sets_refused++;
         return false;
     }

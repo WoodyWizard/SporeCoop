@@ -41,8 +41,10 @@ void add_save_hooks(void (*start)(), void (*end)());
 // (the owner decision of 2026-11-18: the host's save holds the host's species only), whatever object holds it.
 using KeyFilter = bool (*)(uint32_t key[3]);
 void add_key_filter(KeyFilter fn);
-// SaveGame 0xB29000 (the hook in space_allies.cpp): true before the game writes, false after (the save hooks run
-// from here on, before the first key of the save's main stream)
+// SaveGame 0xB29000 (BUG-1675: hooked directly in savestrip.cpp so every stage gets SaveGame
+// stripping, store::after_save, and world::on_host_save even if Space symbols fail to resolve).
 void world_save(bool begin);
+bool save_game_hooked();
+void add_save_game_hooks(void (*before)(), void (*after)(bool wrote));
 
 } // namespace savestrip

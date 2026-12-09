@@ -10,6 +10,8 @@
 #include "npc.h"
 #include "savestrip_rule.h"
 #include "sporekit_game.hpp"
+#include "store.h"
+#include "world.h"
 #include "fixes.h"
 
 namespace savestrip {
@@ -40,8 +42,14 @@ static void* g_watch_ser;
 static uint32_t g_watch_frame;
 void set_write_watch(void (*f)()) { g_write_watch = f; }
 static std::vector<std::pair<void (*)(), void (*)()>> g_save_hooks;
+static std::vector<std::pair<void (*)(), void (*)(bool)>> g_save_game_hooks;
+static bool g_save_game_hooked = false;
 static bool g_hooks_ended = true;
+static bool g_world_save_hooks_ran = false; // BUG-1675: prevent mid-COMSerializer double start_hooks()
+static int g_world_save_depth = 0;
 void add_save_hooks(void (*start)(), void (*end)()) { g_save_hooks.push_back({start, end}); }
+void add_save_game_hooks(void (*before)(), void (*after)(bool wrote)) { g_save_game_hooks.push_back({before, after}); }
+bool save_game_hooked() { return g_save_game_hooked; }
 void set_enabled(bool on) { g_on = on; }
 
 // ---- BUG-1315: keys of ours in the save streams (savestrip.h add_key_filter) ----
@@ -274,13 +282,47 @@ void world_save(bool begin)
 {
     if (!game::on_main())
         return;
-    g_world_saving = begin;
-    // the save hooks before the main stream (its first keys come before the first object reference; BUG-1315). The
-    // first Write of the save runs them again (a new serializer: savestrip_rule.h); the end is the next frame's tick.
-    if (begin && g_on && g_key_fix)
-        start_hooks();
+    if (begin) {
+        if (g_world_save_depth++ == 0) {
+            g_world_saving = true;
+            // BUG-1315 / BUG-1675: run save hooks once at SaveGame entry before the main stream's first
+            // keys; h_Write checks g_world_save_hooks_ran so it never re-runs save_end -> save_start
+            // mid-COMSerializer::Write.
+            if (g_on && g_key_fix) {
+                start_hooks();
+                g_world_save_hooks_ran = true;
+            }
+        }
+    } else {
+        if (g_world_save_depth > 0 && --g_world_save_depth == 0) {
+            g_world_saving = false;
+            g_world_save_hooks_ran = false;
+        }
+    }
 }
 bool enabled() { return g_on; }
+
+// BUG-1675: host the global cGamePersistenceManager::SaveGame hook in savestrip.cpp so non-Space
+// stages (Cell/Creature/Tribe/Civ) do not depend on Space symbols to run save hooks and store::after_save.
+using SaveGame_t = void(SK_THISCALL*)(void*, const char16_t*, int);
+static SaveGame_t o_SaveGame;
+static void SK_THISCALL h_SaveGame(void* mgr, const char16_t* name, int flag)
+{
+    for (auto& h : g_save_game_hooks)
+        if (h.first)
+            h.first();
+    world_save(true);
+    o_SaveGame(mgr, name, flag);
+    world_save(false);
+    bool wrote = name && *name;
+    for (auto& h : g_save_game_hooks)
+        if (h.second)
+            h.second(wrote);
+    if (wrote) {
+        store::after_save(); // E1 (BUG-1149): per-player store follows every save of the game (any stage)
+        world::on_host_save(); // BUG-0869: invalidate older Cell warm reconnect receipts after any host save
+    }
+}
 
 // a herd made by CreateHerd(pos, species, 0, 0, 0, 0) for a puppet or a proxy: no archetype (+0x88),
 // no nest (+0x160), not the avatar's (+0x84). Every herd of the game has an archetype
@@ -316,6 +358,72 @@ static uint32_t g_empty_kept_game; // empty own-kind herds kept because they are
 static std::unordered_set<void*> g_herd_seen; // herds some creature of this save points at
 static bool g_unreadable;                     // a creature of this save could not be read
 static uint32_t g_empty_stripped;
+static uint32_t g_fallback_stripped;          // BUG-1675: fallback puppets stripped from avatar_herd
+
+// BUG-1675 (#6): fallback puppets spawned inside avatar_herd cannot be nulled in place (Herd_Update
+// faults on null members in +0x40..+0x44); temporarily compact them out of avatar_herd's member vector
+// around save (preserving refcounts and vector capacity) and mark them in g_ah_removed so creature_filter
+// strips any other reference to them during COMSerializer::Write.
+static void* g_ah_herd = nullptr;
+static std::unordered_set<void*> g_ah_removed;
+static std::vector<void*> g_ah_removed_vec;
+
+static void avatar_herd_save_start()
+{
+    g_ah_herd = nullptr;
+    g_ah_removed.clear();
+    g_ah_removed_vec.clear();
+    if (!g_on)
+        return;
+    void* av = game::avatar_field();
+    void* ah = game::avatar_herd();
+    if (!ah && av && !IsBadReadPtr(av, 0x1680))
+        ah = game::herd_of(av);
+    if (!ah || IsBadReadPtr((uint8_t*)ah + 0x40, 12))
+        return;
+    void** b = *(void***)((uint8_t*)ah + 0x40);
+    void**& e = *(void***)((uint8_t*)ah + 0x44);
+    if (!b || e <= b || IsBadWritePtr(b, (size_t)((uint8_t*)e - (uint8_t*)b)))
+        return;
+    void** w = b;
+    for (void** p = b; p != e; ++p) {
+        void* c = *p;
+        bool fallback_ours = c && c != av && !game::pack_member(c) &&
+                             (game::is_puppet(c) || (g_pending_fix && game::destroy_pending(c)));
+        if (fallback_ours) {
+            g_ah_removed.insert(c);
+            g_ah_removed_vec.push_back(c);
+        } else {
+            *w++ = c;
+        }
+    }
+    if (!g_ah_removed_vec.empty()) {
+        for (void** p = w; p != e; ++p)
+            *p = nullptr;
+        e = w;
+        g_ah_herd = ah;
+        g_fallback_stripped += (uint32_t)g_ah_removed_vec.size();
+    }
+}
+
+static void avatar_herd_save_end()
+{
+    if (g_ah_herd && !g_ah_removed_vec.empty()) {
+        if (!IsBadReadPtr((uint8_t*)g_ah_herd + 0x40, 12)) {
+            void** b = *(void***)((uint8_t*)g_ah_herd + 0x40);
+            void**& e = *(void***)((uint8_t*)g_ah_herd + 0x44);
+            void** cap = *(void***)((uint8_t*)g_ah_herd + 0x48);
+            if (b && e >= b && cap >= e && (size_t)(cap - e) >= g_ah_removed_vec.size() &&
+                !IsBadWritePtr(e, g_ah_removed_vec.size() * sizeof(void*))) {
+                for (void* p : g_ah_removed_vec)
+                    *e++ = p;
+            }
+        }
+    }
+    g_ah_herd = nullptr;
+    g_ah_removed.clear();
+    g_ah_removed_vec.clear();
+}
 
 static bool herd_members(void* h, bool& empty)
 {
@@ -359,6 +467,8 @@ static bool creature_filter(void* o, uint32_t noun)
     g_herd_seen.insert(game::herd_of(o)); // every creature, the avatar and the pack included
     if (o == game::avatar_field()) // (avatar() is null during the quit message's save, BUG-0264)
         return false;
+    if (g_ah_removed.count(o)) // BUG-1675 (#6): fallback puppet removed from avatar_herd for this save
+        return true;
     void* h = game::herd_of(o);
     if (!own_kind_herd(h))
         return false;
@@ -431,7 +541,11 @@ static bool SK_THISCALL h_Write(void* self, void* stream, void* obj)
     if (g_save_last_frame - g_save_first_frame > g_max_span)
         g_max_span = g_save_last_frame - g_save_first_frame;
     if (fresh) {
-        start_hooks();
+        if (!g_world_save_hooks_ran) {
+            start_hooks();
+            if (g_world_saving)
+                g_world_save_hooks_ran = true;
+        }
         rebuild();
         g_saves++;
         g_last_count = (uint32_t)g_ours.size();
@@ -489,12 +603,13 @@ void tick()
 
 std::string status()
 {
-    char b[420];
+    char b[460];
     snprintf(b, sizeof b,
              "savestrip=%d saves=%u last_ours=%u nulled=%u offthread=%u behavior_nulls_dropped=%u empty_herds_stripped=%u "
-             "empty_game_herds_kept=%u max_save_frames=%u keys=%d line_keys=%u rewritten=%u early=%u raw=%u events=%u kept_off=%u\n",
+             "empty_game_herds_kept=%u fallback_stripped=%u max_save_frames=%u keys=%d line_keys=%u rewritten=%u early=%u raw=%u events=%u kept_off=%u\n",
              (int)g_on, g_saves, g_last_count, g_nulled, g_offthread, g_bhv_nulls, g_empty_stripped, g_empty_kept_game,
-             g_max_span, (int)g_key_fix, g_key_seen, g_key_rewritten, g_key_early, g_key_raw, g_key_events, g_key_off);
+             g_fallback_stripped, g_max_span, (int)g_key_fix, g_key_seen, g_key_rewritten, g_key_early, g_key_raw,
+             g_key_events, g_key_off);
     return b;
 }
 
@@ -513,8 +628,15 @@ bool init(const SkHost* host, SkMod* mod)
     H = host;
     M = mod;
     add_filter(creature_filter);
+    add_save_hooks(avatar_herd_save_start, avatar_herd_save_end); // BUG-1675 (#6): strip fallback puppets from avatar_herd
     H->command_add(M, "coop.savestrip", "coop.savestrip [0|1] - keep our objects out of saves (tests: 0 = the old behaviour, BUG-0020)",
                    c_savestrip, nullptr, SK_CMD_MAIN_THREAD);
+    if (uintptr_t sg = H->sym("SporeCoop::cGamePersistenceManager_SaveGame")) { // BUG-1675 (#2)
+        if (H->hook_create(M, (void*)sg, (void*)&h_SaveGame, (void**)&o_SaveGame) == 0)
+            g_save_game_hooked = true;
+        else
+            H->log(M, SK_WARN, "savestrip: no hook on SaveGame");
+    }
     uintptr_t br = H->sym("SporeCoop::cGameBehaviorManager_Read");
     if (!br || H->hook_create(M, (void*)br, (void*)&h_BhvRead, (void**)&o_BhvRead) != 0) {
         H->log(M, SK_WARN, "savestrip: no hook on the behavior manager's Read: saves keep our objects");

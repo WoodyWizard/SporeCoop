@@ -99,6 +99,7 @@ static std::map<uint8_t, std::set<uint64_t>> g_peer_have;
 static std::set<uint8_t> g_have_sent_to;
 static std::map<uint64_t, std::set<uint8_t>> g_pending_wants; // CORE-05: wants held until host receives the PNG from another guest
 static std::map<uint64_t, uint8_t> g_session_origin_own;      // CORE-05: hashes owned by an active participant in this session
+static std::map<uint64_t, uint8_t> g_relay_asked;             // BUG-1654 (#1): hash -> holder peer Host asked for pass-through relay
 
 static bool enqueue_send(uint8_t peer, uint64_t hash)
 {
@@ -815,6 +816,7 @@ void library_shutdown()
     g_have_sent_to.clear();
     g_pending_wants.clear();
     g_session_origin_own.clear();
+    g_relay_asked.clear();
 }
 
 bool library_kind_on(uint8_t kind)
@@ -908,23 +910,45 @@ void library_message(uint8_t kind, uint8_t from, uint8_t owner, const std::vecto
             return;
         }
         if (m.subkind == kListWant) {
+            std::map<uint8_t, std::vector<uint64_t>> relay_wants;
             for (uint64_t h : m.want) {
                 if (g_own_pngs.count(h) || g_state.entries.count(h)) {
                     if (!enqueue_send(from, h))
                         break;
                 } else if (is_host()) {
-                    // CORE-05: host relayed Guest A's Have before Guest A's PNG arrived; retain Guest B's Want
-                    // and fulfill it as soon as the PNG reaches the host.
-                    bool another_has = g_session_origin_own.count(h) > 0;
-                    if (!another_has) {
+                    // CORE-05 / BUG-1654 (#1): Host relayed Guest A's Have to Guest B. Even if Host has
+                    // foreign=off and did not ask Guest A itself, forward kListWant(h) to Guest A so Guest A
+                    // uploads the PNG for pass-through relay to Guest B.
+                    uint8_t holder = 0;
+                    if (auto oit = g_session_origin_own.find(h); oit != g_session_origin_own.end() && oit->second != from)
+                        holder = oit->second;
+                    if (!holder) {
                         for (const auto& [pid, hs] : g_peer_have)
-                            if (pid != from && hs.count(h)) {
-                                another_has = true;
+                            if (pid != 0 && pid != from && hs.count(h)) {
+                                holder = pid;
                                 break;
                             }
                     }
-                    if (another_has && (g_pending_wants.count(h) || g_pending_wants.size() < kMaxPendingWants))
+                    if (holder && (g_pending_wants.count(h) || g_pending_wants.size() < kMaxPendingWants)) {
                         g_pending_wants[h].insert(from);
+                        if (!g_relay_asked.count(h) && peer_reads_lib(holder)) {
+                            g_relay_asked[h] = holder;
+                            relay_wants[holder].push_back(h);
+                        }
+                    }
+                }
+            }
+            for (auto& [holder, hashes] : relay_wants) {
+                ListMsg rw;
+                rw.subkind = kListWant;
+                for (uint64_t h : hashes) {
+                    if (rw.want.size() >= kMaxListItems)
+                        break;
+                    rw.want.push_back(h);
+                }
+                if (!rw.want.empty()) {
+                    std::vector<uint8_t> w = encode_list(rw);
+                    send_lib_payload(holder, library::kKindLibList, fnv(w.data(), w.size()), w);
                 }
             }
             return;
@@ -939,8 +963,22 @@ void library_message(uint8_t kind, uint8_t from, uint8_t owner, const std::vecto
         bool origin_own = (pm.flags & 1u) != 0;
         if (is_host() && from != 0 && origin_own)
             g_session_origin_own[pm.hash] = from;
-        if (!g_state.should_want(pm.hash, origin_own, g_allow_foreign))
+        g_relay_asked.erase(pm.hash);
+        if (!g_state.should_want(pm.hash, origin_own, g_allow_foreign)) {
+            // BUG-1654 (#1): Host has foreign=off so do not adopt/store this foreign PNG locally,
+            // but still relay it pass-through to any other Guest that requested it.
+            if (is_host() && C.sess) {
+                if (auto pw = g_pending_wants.find(pm.hash); pw != g_pending_wants.end()) {
+                    uint32_t wid = fnv(data.data(), data.size());
+                    for (uint8_t peer : pw->second) {
+                        if (peer != 0 && peer != from && peer_reads_lib(peer))
+                            send_lib_payload(peer, library::kKindLibPng, wid, data);
+                    }
+                    g_pending_wants.erase(pw);
+                }
+            }
             return;
+        }
         std::string sender = pm.sender.empty() && C.name_of ? C.name_of(owner) : pm.sender;
         std::string disp_name = g_lib_names_fix ? species::sanitize_creation_name(pm.name, pm.group, pm.hash) : pm.name;
         if (store_received_png(pm.hash, pm.group, origin_own, sender, disp_name, pm.png.data(), pm.png.size(), true)) {
@@ -997,6 +1035,12 @@ void library_leave(uint8_t id)
         else
             ++it;
     }
+    for (auto it = g_relay_asked.begin(); it != g_relay_asked.end();) {
+        if (it->second == id)
+            it = g_relay_asked.erase(it);
+        else
+            ++it;
+    }
     for (auto it = g_session_origin_own.begin(); it != g_session_origin_own.end();) {
         if (it->second == id)
             it = g_session_origin_own.erase(it);
@@ -1013,6 +1057,7 @@ void library_end()
     g_have_sent_to.clear();
     g_pending_wants.clear();
     g_session_origin_own.clear();
+    g_relay_asked.clear();
 }
 
 void library_on_partner_records(const std::string& sender, const std::string& creation_name, uint32_t group,

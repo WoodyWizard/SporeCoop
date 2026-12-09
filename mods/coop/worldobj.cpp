@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "civ_logic.h"
+#include "creature_rivals.h"
 #include "fields.h"
 #include "fixes.h"
 #include "game.h"
@@ -28,6 +29,7 @@
 #include "net/protocol.h"
 #include "sporekit_game.hpp"
 #include "tribe.h"
+#include "tribe_rivals.h"
 
 namespace wobj {
 
@@ -37,7 +39,7 @@ static const SkHost* H;
 static SkMod* M;
 static Ctx C;
 
-static uintptr_t a_FruitSetState, a_FloraGet, a_DropFruit, a_TreeVt, a_StrategyGet, a_ExecuteAction, a_OrnUsed, a_OrnFadeOut, a_RewardFind, a_RewardHandlerVt, a_HerdSetExtinct, a_HerdSetExtinctFlag;
+static uintptr_t a_FruitSetState, a_FloraGet, a_DropFruit, a_TreeRegrow, a_TreeVt, a_StrategyGet, a_ExecuteAction, a_OrnUsed, a_OrnFadeOut, a_RewardFind, a_RewardHandlerVt, a_HerdSetExtinct, a_HerdSetExtinctFlag;
 
 // ---------------------------------------------------------------- the kinds' common shape
 // One object of a kind in this game: its pointer (valid in this frame only), the id the host's game
@@ -235,9 +237,28 @@ static void tree_drop(void* t, uint32_t bits)
             thiscall<int>(a_DropFruit, fl, t, s, 1);
 }
 // a tree that runs out of fruit leaves the list: kGone = no fruit left
+// BUG-1661: sync both fruit removal (1 -> 0) and Refreshing Storm fruit regrowth (0 -> 1, restoring visual scale 1.0f).
 static uint32_t tree_mask(uint32_t s) { return s == kGone ? 0 : s; }
-static bool tree_behind(uint32_t local, uint32_t host) { return (tree_mask(local) & ~tree_mask(host)) != 0; }
-static void tree_apply(const Item& l, uint32_t host) { tree_drop(l.p, tree_mask(l.st) & ~tree_mask(host)); }
+static bool tree_behind(uint32_t local, uint32_t host) { return tree_mask(local) != tree_mask(host); }
+static void tree_apply(const Item& l, uint32_t host)
+{
+    uint32_t lm = tree_mask(l.st), hm = tree_mask(host);
+    if (uint32_t drop = lm & ~hm)
+        tree_drop(l.p, drop);
+    if (uint32_t grow = hm & ~lm; grow && is_tree(l.p)) {
+        if (a_TreeRegrow) {
+            // Temporarily set non-Host bits so native Tree_RegrowFruit (0x00B03310) only regrows and
+            // restores scale=1.0f for bits in (hm & ~lm), then write exact Host mask.
+            uint32_t prev_lo = field<uint32_t>(l.p, 0x48);
+            field<uint32_t>(l.p, 0x48) = prev_lo | ~hm;
+            ((void(__stdcall*)(void*))a_TreeRegrow)(l.p);
+            if (is_tree(l.p))
+                field<uint32_t>(l.p, 0x48) = (prev_lo | grow) & hm;
+        } else {
+            field<uint32_t>(l.p, 0x48) |= grow;
+        }
+    }
+}
 static bool tree_acted(uint32_t was, uint32_t now, uint32_t host) { return (tree_mask(was) & ~tree_mask(now) & tree_mask(host)) != 0; }
 static void tree_act(const Item& o, uint32_t now) { tree_drop(o.p, tree_mask(o.st) & ~tree_mask(now)); }
 
@@ -451,6 +472,9 @@ static void herd_collect(Items& out)
         [](void* o, uint32_t noun, void* p) {
             if (noun != game::kHerdNoun || !game::object_alive(o) || IsBadReadPtr(o, 0x220) || field<uint8_t>(o, 0x84))
                 return true;
+            // BUG-1682 (#5): never overwrite a rival player's home nest extinction flags in Creature Rivals.
+            if (creature_rivals::active() && creature_rivals::herd_owner(o) != 255)
+                return true;
             void* nest = field<void*>(o, 0x160);
             if (!nest || IsBadReadPtr(nest, 0x130))
                 return true; // only nests are on the map
@@ -461,18 +485,21 @@ static void herd_collect(Items& out)
         },
         &out);
 }
-// host state: bit 0 herd +0x190, bit 1 nest +0x120 (runtime, lane 9: a herd whose members the host's avatar killed had
-// +0x190 = 1 and its nest +0x120 = 0: +0x190 came first another way, so cHerd_SetExtinct did not touch the nest)
-static bool herd_behind(uint32_t local, uint32_t host) { return host != kGone && (host & ~local & 3) != 0; }
+// host state: bit 0 herd +0x190, bit 1 nest +0x120 (BUG-1682 #5: bidirectional 0->1 and 1->0 revert).
+static bool herd_behind(uint32_t local, uint32_t host) { return host != kGone && ((local & 3u) != (host & 3u)); }
 static void herd_apply(const Item& l, uint32_t host)
 {
-    if ((host & 2) && !(l.st & 1))
-        thiscall<void>(a_HerdSetExtinct, l.p); // both, as the species' extinction does
-    else if (host & 1)
-        thiscall<void>(a_HerdSetExtinctFlag, l.p, true);
+    if ((host & 1) && !(l.st & 1)) {
+        if (host & 2)
+            thiscall<void>(a_HerdSetExtinct, l.p); // both, as the species' extinction does
+        else
+            thiscall<void>(a_HerdSetExtinctFlag, l.p, true);
+    } else if (!(host & 1) && (l.st & 1)) {
+        thiscall<void>(a_HerdSetExtinctFlag, l.p, false);
+    }
     void* nest = field<void*>(l.p, 0x160);
-    if ((host & 2) && nest && !IsBadReadPtr(nest, 0x130))
-        field<uint8_t>(nest, 0x120) = 1; // what cHerd_SetExtinct writes
+    if (nest && !IsBadReadPtr(nest, 0x130))
+        field<uint8_t>(nest, 0x120) = (host & 2) ? 1 : 0;
 }
 static bool herd_acted(uint32_t, uint32_t, uint32_t) { return false; }
 static void herd_act(const Item&, uint32_t) {}
@@ -494,40 +521,187 @@ static void herd_act(const Item&, uint32_t) {}
 // palette does); the guest's copy is bound to it at the next snapshot. The food was paid in the guest's game
 // (the shared food ledger takes its change to the host).
 constexpr uint32_t kToolPlayer = 1u << 16;
-static uint32_t tool_state(int type, int tribe, bool player)
+constexpr uint32_t kToolHasYaw = 1u << 19; // BUG-1662 (#1): bits 20..31 carry quantized upright yaw (0..4095)
+static constexpr float kPiF = 3.14159265358979323846f;
+
+static void tool_tangent_frame(const net::Vec3& pos, net::Vec3& up, net::Vec3& east, net::Vec3& north)
 {
-    return (uint32_t)(type & 0xFF) | (uint32_t)(tribe & 0xFF) << 8 | (player ? kToolPlayer : 0);
+    float len = std::sqrt(pos.x * pos.x + pos.y * pos.y + pos.z * pos.z);
+    up = len > 1e-3f ? net::Vec3{pos.x / len, pos.y / len, pos.z / len} : net::Vec3{0.f, 0.f, 1.f};
+    net::Vec3 ref = std::fabs(up.y) < 0.9f ? net::Vec3{0.f, 1.f, 0.f} : net::Vec3{1.f, 0.f, 0.f};
+    east = {ref.y * up.z - ref.z * up.y, ref.z * up.x - ref.x * up.z, ref.x * up.y - ref.y * up.x};
+    float el = std::sqrt(east.x * east.x + east.y * east.y + east.z * east.z);
+    if (el > 1e-4f)
+        east = {east.x / el, east.y / el, east.z / el};
+    north = {up.y * east.z - up.z * east.y, up.z * east.x - up.x * east.z, up.x * east.y - up.y * east.x};
+}
+static bool tool_read_yaw(void* tool, const net::Vec3& pos, uint32_t& y12)
+{
+    void* sp = game::cast(tool, 0x1186577);
+    if (!sp)
+        return false;
+    const float* q = vcall<const float*>(sp, 0x30 / 4);
+    if (!q || IsBadReadPtr(q, 16))
+        return false;
+    float qx = q[0], qy = q[1], qz = q[2], qw = q[3];
+    if (!std::isfinite(qx) || !std::isfinite(qy) || !std::isfinite(qz) || !std::isfinite(qw))
+        return false;
+    net::Vec3 up, east, north;
+    tool_tangent_frame(pos, up, east, north);
+    net::Vec3 fwd{1.f - 2.f * (qy * qy + qz * qz), 2.f * (qx * qy + qw * qz), 2.f * (qx * qz - qw * qy)};
+    float fx = fwd.x * east.x + fwd.y * east.y + fwd.z * east.z;
+    float fy = fwd.x * north.x + fwd.y * north.y + fwd.z * north.z;
+    if (fx * fx + fy * fy < 1e-6f)
+        return false;
+    float yaw = std::atan2(fy, fx);
+    int bin = (int)std::lround((yaw + kPiF) / (2.f * kPiF) * 4096.f) & 0xFFF;
+    y12 = (uint32_t)bin;
+    return true;
+}
+static bool tool_apply_yaw(void* tool, const net::Vec3& pos, uint32_t st)
+{
+    if (!(st & kToolHasYaw))
+        return false;
+    void* sp = game::cast(tool, 0x1186577);
+    if (!sp)
+        return false;
+    const float* cur = vcall<const float*>(sp, 0x30 / 4);
+    if (!cur || IsBadReadPtr(cur, 16))
+        return false;
+    uint32_t cur_y12 = 0;
+    if (!tool_read_yaw(tool, pos, cur_y12))
+        return false;
+    uint32_t want_y12 = (st >> 20) & 0xFFFu;
+    int diff = (int)want_y12 - (int)cur_y12;
+    if (diff > 2048)
+        diff -= 4096;
+    if (diff < -2048)
+        diff += 4096;
+    if (std::abs(diff) <= 4)
+        return false;
+    float dyaw = (float)diff * (2.f * kPiF / 4096.f);
+    net::Vec3 up, east, north;
+    tool_tangent_frame(pos, up, east, north);
+    float s = std::sin(dyaw * 0.5f), c = std::cos(dyaw * 0.5f);
+    float rx = up.x * s, ry = up.y * s, rz = up.z * s, rw = c;
+    float bx = cur[0], by = cur[1], bz = cur[2], bw = cur[3];
+    float nq[4] = {
+        rw * bx + rx * bw + ry * bz - rz * by,
+        rw * by - rx * bz + ry * bw + rz * bx,
+        rw * bz + rx * by - ry * bx + rz * bw,
+        rw * bw - rx * bx - ry * by - rz * bz,
+    };
+    float nl = std::sqrt(nq[0] * nq[0] + nq[1] * nq[1] + nq[2] * nq[2] + nq[3] * nq[3]);
+    if (!(nl > 1e-4f))
+        return false;
+    for (float& v : nq)
+        v /= nl;
+    vcall<void>(sp, 0x3C / 4, (void*)nq);
+    return true;
+}
+static int tool_yaw_delta(uint32_t a, uint32_t b)
+{
+    if (!(a & kToolHasYaw) || !(b & kToolHasYaw))
+        return 0;
+    int d = (int)((a >> 20) & 0xFFFu) - (int)((b >> 20) & 0xFFFu);
+    if (d > 2048)
+        d -= 4096;
+    if (d < -2048)
+        d += 4096;
+    return std::abs(d);
+}
+static uint32_t tool_state(int type, int tribe, bool player, void* tool = nullptr, const net::Vec3* pos = nullptr)
+{
+    uint32_t st = (uint32_t)(type & 0xFF) | (uint32_t)(tribe & 0xFF) << 8 | (player ? kToolPlayer : 0);
+    uint32_t y12 = 0;
+    if (tool && pos && tool_read_yaw(tool, *pos, y12))
+        st |= kToolHasYaw | (y12 << 20);
+    return st;
 }
 static bool is_guest();
 // guest: the player tribe's tools this game had when the host's first snapshot came, and the copies it made: never a
 // purchase (a copy left from an earlier session or world is not bought again on the host)
 static std::set<std::pair<void*, uint32_t>> g_tool_base;
+static std::map<std::pair<void*, uint32_t>, net::Vec3> g_tool_last_pos; // BUG-1662: detect moved existing shacks
 static bool g_tool_base_done;
+static bool g_tool_prev_swapped; // BUG-1684 (#3): reset g_tool_base on Tribe Rivals perspective swap
 static void tool_collect(Items& out)
 {
+    bool swapped = tribe_rivals::perspective_swapped();
+    if (swapped != g_tool_prev_swapped) {
+        g_tool_prev_swapped = swapped;
+        g_tool_base.clear();
+        g_tool_last_pos.clear();
+        g_tool_base_done = false;
+    }
+    const bool riv = tribe_rivals::active();
     if (!g_tool_base_done && is_guest()) { // the first look after a reset (the first snapshot's reconcile)
         g_tool_base_done = true;
         tribe::for_each_tool(
-            false, [](void* t, int, int, bool, const net::Vec3&, void*) { g_tool_base.insert({t, game::object_serial(t)}); }, nullptr);
+            false,
+            [](void* t, int, int, bool, const net::Vec3& pos, void*) {
+                uint32_t ser = game::object_serial(t);
+                g_tool_base.insert({t, ser});
+                g_tool_last_pos[{t, ser}] = pos;
+            },
+            nullptr);
     }
+    struct CollectCtx {
+        Items* out;
+        bool guest_riv;
+        bool swapped;
+    } ctx{&out, is_guest() && riv, swapped};
     tribe::for_each_tool(
         true,
         [](void* t, int type, int ix, bool player, const net::Vec3& pos, void* u) {
-            ((Items*)u)->push_back(Item{t, game::object_serial(t), pos, tool_state(type, ix, player)});
+            auto* c = (CollectCtx*)u;
+            // BUG-1684 (#3): in Tribe Rivals on Guest, only treat Guest's swapped own tribe as kToolPlayer
+            // (never Host's orig_player_tribe() during pre-swap startup).
+            bool own_player = c->guest_riv ? (c->swapped && player) : player;
+            c->out->push_back(Item{t, game::object_serial(t), pos, tool_state(type, ix, own_player, t, &pos)});
         },
-        &out);
+        &ctx);
 }
 static uint32_t g_tools_removed, g_tool_buys_tx, g_tool_buys_rx, g_tool_buys_done;
-static bool tool_behind(uint32_t local, uint32_t host) { return host == kGone && local != kGone; }
+static bool tool_behind(uint32_t local, uint32_t host)
+{
+    if (host == kGone && local != kGone)
+        return true;
+    return host != kGone && local != kGone && tool_yaw_delta(local, host) > 8;
+}
 static void tool_apply(const Item& l, uint32_t host)
 {
-    if (host != kGone || !tribe::remove_tool(l.p))
+    if (host == kGone) {
+        if (!tribe::remove_tool(l.p))
+            return;
+        g_tools_removed++;
+        H->log(M, SK_INFO, "wobj: removed a tribe tool type %u the host has not at (%.1f %.1f %.1f)", l.st & 0xFF, l.pos.x, l.pos.y, l.pos.z);
         return;
-    g_tools_removed++;
-    H->log(M, SK_INFO, "wobj: removed a tribe tool type %u the host has not at (%.1f %.1f %.1f)", l.st & 0xFF, l.pos.x, l.pos.y, l.pos.z);
+    }
+    tool_apply_yaw(l.p, l.pos, host);
 }
-static bool tool_acted(uint32_t, uint32_t, uint32_t) { return false; }
-static void tool_act(const Item&, uint32_t) {}
+static bool tool_place(const Item& l, const net::Vec3& hp, uint32_t host_st)
+{
+    // BUG-1662 (#1): relocate only matching tool type & tribe index, and apply Host yaw orientation.
+    if ((l.st & 0xFFFFu) != (host_st & 0xFFFFu))
+        return false;
+    if (!game::set_object_position(l.p, hp))
+        return false;
+    g_tool_last_pos[{l.p, l.id}] = hp;
+    tool_apply_yaw(l.p, hp, host_st);
+    return true;
+}
+static bool tool_acted(uint32_t was, uint32_t now, uint32_t host)
+{
+    if (!(now & kToolPlayer) || host == kGone)
+        return false;
+    return tool_yaw_delta(was, now) > 8 && tool_yaw_delta(now, host) > 8;
+}
+static void tool_act(const Item& o, uint32_t now)
+{
+    if (now != kGone)
+        tool_apply_yaw(o.p, o.pos, now);
+}
 // 1 made, 0 failed (a try), -1 not now (no try counted)
 static int tool_make(const net::Vec3& pos, uint32_t host)
 {
@@ -540,15 +714,19 @@ static int tool_make(const net::Vec3& pos, uint32_t host)
     if (has != 0)
         return -1; // (-1: no such tribe here yet)
     void* t = tribe::make_tool(ix, type, pos);
-    if (t)
-        g_tool_base.insert({t, game::object_serial(t)});
+    if (t) {
+        uint32_t ser = game::object_serial(t);
+        g_tool_base.insert({t, ser});
+        g_tool_last_pos[{t, ser}] = pos;
+        tool_apply_yaw(t, pos, host);
+    }
     if (t)
         H->log(M, SK_INFO, "wobj: made the host's tribe tool type %d (tribe %d) at (%.1f %.1f %.1f)", type, ix, pos.x, pos.y, pos.z);
     return t ? 1 : 0;
 }
 static void send_act(int k, uint32_t id, const net::Vec3& pos, uint32_t now);
 static int tool_kind();
-// guest: its own tool without a host partner; true: keep it (a purchase on its way to the host)
+// guest: its own tool without a host partner; true: keep it (a purchase or planner move on its way to the host)
 struct ToolBuy {
     double first = 0, sent = -100;
 };
@@ -557,8 +735,13 @@ static bool tool_own(const Item& l, double now)
 {
     if (!(l.st & kToolPlayer))
         return false;
-    if (g_tool_base.count({l.p, l.id}))
-        return false; // not bought in this session: an own copy as any other
+    // BUG-1662 (#1): allow moved known shacks (when Guest repositioned an existing shack in Tribe Planner)
+    // instead of rejecting g_tool_base and reverting the shack to Host's old spot.
+    if (g_tool_base.count({l.p, l.id})) {
+        auto lp = g_tool_last_pos.find({l.p, l.id});
+        if (lp == g_tool_last_pos.end() || net::dist(l.pos, lp->second) <= 0.25f)
+            return false; // unmoved base tool: not a purchase or move
+    }
     ToolBuy& b = g_tool_buys[{l.p, l.id}];
     if (b.first == 0)
         b.first = now;
@@ -572,17 +755,79 @@ static bool tool_own(const Item& l, double now)
         b.sent = now;
         send_act(tool_kind(), 0, l.pos, l.st);
         g_tool_buys_tx++;
-        H->log(M, SK_INFO, "wobj: bought a tribe tool type %u at (%.1f %.1f %.1f): asking the host", l.st & 0xFF, l.pos.x, l.pos.y, l.pos.z);
+        H->log(M, SK_INFO, "wobj: bought/moved a tribe tool type %u at (%.1f %.1f %.1f): asking the host", l.st & 0xFF, l.pos.x, l.pos.y, l.pos.z);
     }
     return true;
 }
-// host: a guest's purchase
+// host: a guest's purchase or planner move/rotate
 static void tool_buy(uint8_t from, const net::Vec3& pos, uint32_t st)
 {
     g_tool_buys_rx++;
     if (!(st & kToolPlayer))
         return;
-    if (tribe::buy_player_tool_for(from, (int)(st & 0xFF), pos)) {
+    int type = (int)(st & 0xFF);
+    if (type < 1 || type > 10 || !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
+        return;
+    // BUG-1662 (#1): if the player's tribe already owns this tool type within village range, move & rotate
+    // it in place (works for moves <= 2 m too and charges 0 food) instead of failing or destroying/rebuilding.
+    struct FindExisting {
+        int type;
+        bool riv;
+        void* want_tribe;
+        net::Vec3 pos;
+        void* hit = nullptr;
+        float best = 60.f;
+    } q{type, tribe_rivals::active(), tribe_rivals::active() ? tribe_rivals::tribe_of_player(from) : nullptr, pos};
+    tribe::for_each_tool(
+        q.riv,
+        [](void* t, int tt, int, bool player, const net::Vec3& tp, void* u) {
+            auto* f = (FindExisting*)u;
+            if (tt != f->type)
+                return;
+            if (!f->riv && !player)
+                return;
+            if (f->riv && f->want_tribe) {
+                net::Vec3 trp{};
+                if (!game::object_position(f->want_tribe, trp) || net::dist(tp, trp) > 80.f)
+                    return;
+            }
+            float d = net::dist(tp, f->pos);
+            if (d < f->best) {
+                f->best = d;
+                f->hit = t;
+            }
+        },
+        &q);
+    if (q.hit) {
+        game::set_object_position(q.hit, pos);
+        tool_apply_yaw(q.hit, pos, st);
+        g_tool_buys_done++;
+        H->log(M, SK_INFO, "wobj: player %u moved/rotated tribe tool type %d to (%.1f %.1f %.1f)", from, type, pos.x, pos.y, pos.z);
+        return;
+    }
+    if (tribe::buy_player_tool_for(from, type, pos)) {
+        // Apply placement yaw orientation to the newly created shack as well (BUG-1662 #1).
+        struct FindNew {
+            int type;
+            net::Vec3 pos;
+            void* hit = nullptr;
+            float best = 3.f;
+        } fn{type, pos};
+        tribe::for_each_tool(
+            true,
+            [](void* t, int tt, int, bool, const net::Vec3& tp, void* u) {
+                auto* f = (FindNew*)u;
+                if (tt != f->type)
+                    return;
+                float d = net::dist(tp, f->pos);
+                if (d < f->best) {
+                    f->best = d;
+                    f->hit = t;
+                }
+            },
+            &fn);
+        if (fn.hit)
+            tool_apply_yaw(fn.hit, pos, st);
         g_tool_buys_done++;
         H->log(M, SK_INFO, "wobj: player %u bought a tribe tool type %u at (%.1f %.1f %.1f): placed here too", from, st & 0xFF, pos.x, pos.y, pos.z);
     }
@@ -720,21 +965,54 @@ static bool carried_left_alone(uint32_t cls)
 {
     return g_bundle_civ_fix && (cls & kBundleCarried) && game::mode_id() != modes::kTribe;
 }
-static bool bundle_behind(uint32_t, uint32_t host) { return host == kGone; }
+static float bundle_amt(uint32_t st)
+{
+    if (st == kGone)
+        return 0.f;
+    float a = 0.f;
+    memcpy(&a, &st, 4);
+    return (std::isfinite(a) && a >= 0.f && a <= 1000.f) ? a : 0.f;
+}
+// BUG-1682 (#5): sync partial food-bundle amount changes bidirectionally, not only full kGone removal.
+static bool bundle_behind(uint32_t local, uint32_t host)
+{
+    return host == kGone || std::fabs(bundle_amt(local) - bundle_amt(host)) > 0.25f;
+}
 static void bundle_apply(const Item& l, uint32_t host)
 {
-    if (host == kGone && carried_left_alone(l.cls)) {
-        g_bundles_left_alone++;
+    if (carried_left_alone(l.cls)) {
+        if (host == kGone)
+            g_bundles_left_alone++;
         return;
     }
-    if (host == kGone)
+    if (host == kGone) {
         bundle_remove(l.p);
+        return;
+    }
+    float ha = bundle_amt(host);
+    if (ha > 0.f && game::listed(l.p, kBundleNoun) && !IsBadReadPtr(l.p, 0x138) &&
+        !IsBadWritePtr((uint8_t*)l.p + 0x134, 4))
+        field<float>(l.p, 0x134) = ha;
 }
-static bool bundle_acted(uint32_t, uint32_t now, uint32_t host) { return now == kGone && host != kGone; }
+static bool bundle_acted(uint32_t was, uint32_t now, uint32_t host)
+{
+    if (now == kGone && host != kGone)
+        return true;
+    float na = bundle_amt(now), wa = bundle_amt(was), ha = bundle_amt(host);
+    return now != kGone && host != kGone && na + 0.25f < wa && na + 0.25f < ha;
+}
 static void bundle_act(const Item& o, uint32_t now)
 {
-    if (now == kGone && !(o.cls & kBundleCarried))
+    if (o.cls & kBundleCarried)
+        return;
+    if (now == kGone) {
         bundle_remove(o.p); // a player of the guest's game took it from the ground
+        return;
+    }
+    float na = bundle_amt(now);
+    if (na > 0.f && game::listed(o.p, kBundleNoun) && !IsBadReadPtr(o.p, 0x138) &&
+        na < field<float>(o.p, 0x134) && !IsBadWritePtr((uint8_t*)o.p + 0x134, 4))
+        field<float>(o.p, 0x134) = na;
 }
 // guest: a bundle its own creature carries stays (its member's own load: the host gets the food through the shared food)
 // BUG-0617 (docs/re/tribe.md#tribe-carried-bundles): a guest's copy of a carried bundle is carried by the guest's copy of
@@ -1372,8 +1650,10 @@ static Kind g_kinds[] = {
      .drop_own = false, .follow = citizen_follow, .every = 0.5, .drive = citizen_drive, .place = citizen_place, .relocate = kCitizenRelocate,
      .place_fix = &g_cit_rebind_fix, .pair_nearest = true,
      .fast_fix = &g_cit_lead_fix, .fast_every = 0.25, .fast_vel_dt = 0.15},
-    {"tribe_tool", nullptr, kStTribe, 2.0f, 150.f, 48, tool_collect, tool_behind, tool_apply, tool_acted, tool_act, false, true, nullptr, 0, tool_make,
-     tool_own, tool_buy},
+    {.name = "tribe_tool", .stages = kStTribe, .tol = 0.5f, .range = 3000.f, .max = 48,
+     .collect = tool_collect, .behind = tool_behind, .apply = tool_apply, .acted = tool_acted, .act = tool_act,
+     .gone_acted = false, .drop_own = true, .make = tool_make, .own = tool_own, .buy = tool_buy,
+     .place = tool_place, .relocate = 60.f, .place_eps = 0.25f},
     // BUG-0490 (new kinds at the end: an older guest drops a kind index it does not know)
     {.name = "space_citizen", .fix = &g_space_cit_fix, .stages = kStSpace, .tol = 30.f, .range = 400.f, .max = 56,
      .collect = citizen_collect, .behind = none_behind, .apply = none_apply, .acted = none_acted, .act = none_act,
@@ -1476,7 +1756,9 @@ static void guest_reset()
 {
     g_tool_buys.clear();
     g_tool_base.clear();
+    g_tool_last_pos.clear();
     g_tool_base_done = false;
+    g_tool_prev_swapped = false;
     g_cit_run.clear();
     g_cit_hold.clear();
     for (auto& g : g_g) {
@@ -1531,7 +1813,13 @@ static void host_tick(double now)
                 if (rc > 1.f && ro > 1.f && ro < rc)
                     c = {c.x * ro / rc, c.y * ro / rc, c.z * ro / rc};
             } else if (!C.player_pos || !C.player_pos(p.id, c) || (c.x == 0 && c.y == 0 && c.z == 0)) {
-                if (!(sb == kStTribe && C.stage_center && C.stage_center(c)) && !(sb == kStCiv && C.civ_center && C.civ_center(c)))
+                // BUG-1644 (#5): in Tribe Rivals, fall back to the Guest's own rival tribe center rather than Host's village.
+                bool got = false;
+                if (sb == kStTribe && tribe_rivals::active()) {
+                    if (void* gt = tribe_rivals::tribe_of_player(p.id))
+                        got = game::object_position(gt, c) && (c.x != 0 || c.y != 0 || c.z != 0);
+                }
+                if (!got && !(sb == kStTribe && C.stage_center && C.stage_center(c)) && !(sb == kStCiv && C.civ_center && C.civ_center(c)))
                     continue;
             }
             std::vector<std::pair<float, const Item*>> close;
@@ -2457,6 +2745,7 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
     a_FruitSetState = H->sym("SporeCoop::cFruit_SetState");
     a_FloraGet = H->sym("SporeCoop::Flora_Get");
     a_DropFruit = H->sym("SporeCoop::Flora_DropFruit");
+    a_TreeRegrow = H->sym("SporeCoop::Tree_RegrowFruit");
     a_TreeVt = H->sym("Simulator::cTreeData::vftable");
     a_StrategyGet = H->sym("App::cCreatureModeStrategy::Get");
     a_ExecuteAction = H->sym("App::cCreatureModeStrategy::ExecuteAction");

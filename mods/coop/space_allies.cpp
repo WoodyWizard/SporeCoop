@@ -72,7 +72,7 @@ enum Kind : uint8_t {
 static uintptr_t a_StarMgr, a_NextPol, a_GetEmpire, a_CreateEmpire, a_EmpireInit, a_AddStar, a_SetHomeStar,
     a_AddPlanet, a_SetSpecies, a_GetSpecies, a_PlanetTech, a_FillPlanet, a_MapErase, a_MapAt, a_HomeStarMap,
     a_RelMgr, a_RelMap, a_RelData, a_RelReset, a_EvIndex, a_AllyAdd, a_AllyRemove, a_EnemyAdd, a_EnemyRemove, a_StrAssign,
-    a_Save, a_Expand, a_PlayerEmpire, a_Color, a_NounMgr, a_GetData, a_MissionCb[4], a_SetState, a_StartRaid,
+    a_Expand, a_PlayerEmpire, a_Color, a_NounMgr, a_GetData, a_MissionCb[4], a_SetState, a_StartRaid,
     a_Context, a_ActivePlanet, a_RequirePlanets, a_AllCities, a_GetPlanets, a_AddCivData, a_GetPlayer, a_FlagsAt, a_AllUFOs, a_TakeDamage, a_PlayerUFO, a_SpacePlayerData,
     a_SpaceGame, a_NearRebuild, a_NearVt, a_TransferStar, a_GameAlloc, a_CityName, a_CityCtor, a_AddCityData,
     a_BuildingReserve, a_PickCreation, a_WriteCityData, a_PlaceColonyHit, a_ClearColonyArea, a_ColonySeqPtr,
@@ -1214,21 +1214,23 @@ static void unapply_all()
 // ---------------- the save: never with the mirror in it ----------------
 static Mirror* mirror_of_planet(uint32_t planet);
 static bool on_mirror_planet();
-using Save_t = void(SK_THISCALL*)(void*, const char16_t*, int);
-static Save_t o_Save;
-static void SK_THISCALL h_Save(void* mgr, const char16_t* name, int flag)
+struct LandedSaveStrip {
+    void* emp = nullptr;
+    bool had_ufo = false;
+    uint32_t ufo_prev[3] = {};
+    std::vector<std::pair<uint32_t*, std::array<uint32_t, 3>>> culture_prev;
+    std::vector<std::pair<void*, std::array<uint32_t, 3>>> star_prev;
+};
+static LandedSaveStrip g_landed_strip;
+static Mirror* g_landed_unapplied = nullptr;
+
+static void save_game_before()
 {
-    struct LandedSaveStrip {
-        void* emp = nullptr;
-        bool had_ufo = false;
-        uint32_t ufo_prev[3] = {};
-        std::vector<std::pair<uint32_t*, std::array<uint32_t, 3>>> culture_prev;
-        std::vector<std::pair<void*, std::array<uint32_t, 3>>> star_prev;
-    } landed_strip;
+    g_landed_strip = {};
+    g_landed_unapplied = nullptr;
     bool any = false;
     for (auto& [n, m] : g_m)
         any |= m.applied;
-    Mirror* landed_unapplied = nullptr;
     if (any) {
         if (spaceext::in_space() && on_mirror_planet()) {
             void* ap = active_planet_record();
@@ -1246,7 +1248,7 @@ static void SK_THISCALL h_Save(void* mgr, const char16_t* name, int flag)
                 // cCivData/cCityData alive without freeing them) and re-apply it immediately after o_Save returns so
                 // neither the synthetic cEmpire nor star/planet mutations leak into stars.db or .spo.
                 unapply(*landed);
-                landed_unapplied = landed;
+                g_landed_unapplied = landed;
                 unapplied_any = true;
             }
             if (unapplied_any) {
@@ -1254,16 +1256,16 @@ static void SK_THISCALL h_Save(void* mgr, const char16_t* name, int flag)
                 g_reapply_at = H->time_seconds() + 3.0;
             }
             // Fallback temp-key strip when allies.mirror_save_strip is off.
-            if (!landed_unapplied && landed && landed->emp) {
-                landed_strip.emp = landed->emp;
+            if (!g_landed_unapplied && landed && landed->emp) {
+                g_landed_strip.emp = landed->emp;
                 void* pe = player_empire();
                 uint32_t fallback_ufo[3] = {};
                 if (pe && readable((uint8_t*)pe + 0xB8, 12) && !is_temp_instance(F<uint32_t>(pe, 0xB8)))
                     memcpy(fallback_ufo, (uint8_t*)pe + 0xB8, 12);
                 if (readable((uint8_t*)landed->emp + 0xB8, 12) && is_temp_instance(F<uint32_t>(landed->emp, 0xB8))) {
-                    memcpy(landed_strip.ufo_prev, (uint8_t*)landed->emp + 0xB8, 12);
+                    memcpy(g_landed_strip.ufo_prev, (uint8_t*)landed->emp + 0xB8, 12);
                     memcpy((uint8_t*)landed->emp + 0xB8, fallback_ufo, 12);
-                    landed_strip.had_ufo = true;
+                    g_landed_strip.had_ufo = true;
                 }
                 if (a_PickCreation && readable((uint8_t*)landed->emp + 0x108, 0x20)) {
                     for (const auto& kv : landed->culture_set) {
@@ -1271,7 +1273,7 @@ static void SK_THISCALL h_Save(void* mgr, const char16_t* name, int flag)
                         uint32_t* slot = thiscall<uint32_t*>(a_PickCreation, (uint8_t*)landed->emp + 0x108, did);
                         if (!readable(slot, 12) || !is_temp_instance(slot[0]))
                             continue;
-                        landed_strip.culture_prev.push_back({slot, {slot[0], slot[1], slot[2]}});
+                        g_landed_strip.culture_prev.push_back({slot, {slot[0], slot[1], slot[2]}});
                         auto oit = landed->culture_orig.find(did);
                         if (oit != landed->culture_orig.end() && !is_temp_instance(oit->second[0])) {
                             slot[0] = oit->second[0];
@@ -1291,7 +1293,7 @@ static void SK_THISCALL h_Save(void* mgr, const char16_t* name, int flag)
                     if (!s || !readable((uint8_t*)s + 0x74, 12) || !is_temp_instance(F<uint32_t>(s, 0x74)))
                         continue;
                     std::array<uint32_t, 3> prev = {F<uint32_t>(s, 0x74), F<uint32_t>(s, 0x78), F<uint32_t>(s, 0x7C)};
-                    landed_strip.star_prev.push_back({s, prev});
+                    g_landed_strip.star_prev.push_back({s, prev});
                     const uint32_t* rep = (z.species[0] && !is_temp_instance(z.species[0])) ? z.species : fallback_sp;
                     memcpy((uint8_t*)s + 0x74, rep, 12);
                 }
@@ -1304,33 +1306,31 @@ static void SK_THISCALL h_Save(void* mgr, const char16_t* name, int flag)
     }
     g_saves++;
     spaceext::note_save();
-    savestrip::world_save(true); // BUG-1315: the save hooks and the key filter from the save's first byte on
-    o_Save(mgr, name, flag);
-    savestrip::world_save(false);
-    if (landed_unapplied) {
+}
+
+static void save_game_after(bool wrote)
+{
+    if (g_landed_unapplied) {
         callguard::Hold reapply_guard(g_reapplying_landed);
-        apply(*landed_unapplied);
+        apply(*g_landed_unapplied);
+        g_landed_unapplied = nullptr;
     }
-    if (landed_strip.emp) {
-        if (landed_strip.had_ufo && readable((uint8_t*)landed_strip.emp + 0xB8, 12))
-            memcpy((uint8_t*)landed_strip.emp + 0xB8, landed_strip.ufo_prev, 12);
-        for (const auto& [slot, prev] : landed_strip.culture_prev)
+    if (g_landed_strip.emp) {
+        if (g_landed_strip.had_ufo && readable((uint8_t*)g_landed_strip.emp + 0xB8, 12))
+            memcpy((uint8_t*)g_landed_strip.emp + 0xB8, g_landed_strip.ufo_prev, 12);
+        for (const auto& [slot, prev] : g_landed_strip.culture_prev)
             if (readable(slot, 12)) {
                 slot[0] = prev[0];
                 slot[1] = prev[1];
                 slot[2] = prev[2];
             }
-        for (const auto& [s, prev] : landed_strip.star_prev)
+        for (const auto& [s, prev] : g_landed_strip.star_prev)
             if (readable((uint8_t*)s + 0x74, 12))
                 memcpy((uint8_t*)s + 0x74, prev.data(), 12);
     }
-    // BUG-0225: the game wrote the file synchronously (<name>.tmp, then its own rename; the function
-    // returns nothing, docs/re/space.md#space-owed-refund-identity). An empty name writes nothing.
-    if (name && *name) {
+    g_landed_strip = {};
+    if (wrote)
         spaceext::note_saved();
-        store::after_save(); // E1 (BUG-1149): the per-player store follows every save of the game (any stage)
-        world::on_host_save(); // BUG-0869: invalidate older Cell warm reconnect receipts after any host save
-    }
 }
 
 // NPC empires grow (colonise more stars) on their own: not the mirror (it would leave stars behind)
@@ -2999,7 +2999,6 @@ static bool init(const SkHost* h, SkMod* m)
     a_EnemyAdd = S("SporeCoop::cEmpire_AddEnemy");
     a_EnemyRemove = S("SporeCoop::cEmpire_RemoveEnemy");
     a_StrAssign = S("wstring_copy");
-    a_Save = S("SporeCoop::cGamePersistenceManager_SaveGame");
     a_Expand = S("SporeCoop::cEmpireGrowth_Expand");
     a_PlayerEmpire = S("Simulator::GetPlayerEmpire");
     a_Color = S("Simulator::GetCachedColorFromId");
@@ -3044,18 +3043,19 @@ static bool init(const SkHost* h, SkMod* m)
     uintptr_t need[] = {a_StarMgr, a_NextPol, a_GetEmpire, a_CreateEmpire, a_EmpireInit, a_AddStar, a_SetHomeStar,
                         a_AddPlanet, a_SetSpecies, a_GetSpecies, a_PlanetTech, a_FillPlanet, a_MapErase, a_MapAt,
                         a_HomeStarMap, a_RelMgr, a_RelMap, a_RelData, a_RelReset, a_AllyAdd, a_AllyRemove,
-                        a_EnemyAdd, a_EnemyRemove, a_StrAssign, a_Save, a_Expand, a_PlayerEmpire, a_Color,
+                        a_EnemyAdd, a_EnemyRemove, a_StrAssign, a_Expand, a_PlayerEmpire, a_Color,
                         a_Context, a_ActivePlanet, a_GetPlanets, a_AddCivData, a_RequirePlanets, a_GetPlayer, a_FlagsAt, a_NounMgr};
     for (size_t i = 0; i < sizeof need / sizeof need[0]; i++)
         if (!need[i]) {
             H->log(M, SK_WARN, "space allies: symbol #%d missing", (int)i);
             return false;
         }
-    // the save hook is what keeps the saves clean: without it the feature stays off
-    if (H->hook_create(M, (void*)a_Save, (void*)&h_Save, (void**)&o_Save) != 0) {
+    // BUG-1675 (#2): SaveGame is hooked globally by savestrip::init; keep allies off if that hook is absent.
+    if (!savestrip::save_game_hooked()) {
         H->log(M, SK_WARN, "space allies: no save hook");
         return false;
     }
+    savestrip::add_save_game_hooks(save_game_before, save_game_after);
     H->hook_create(M, (void*)a_Expand, (void*)&h_Expand, (void**)&o_Expand);
     if (a_PlaceColonyHit)
         H->hook_create(M, (void*)a_PlaceColonyHit, (void*)&h_PlaceColonyHit, (void**)&o_PlaceColonyHit);

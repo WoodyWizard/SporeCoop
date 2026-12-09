@@ -17,6 +17,7 @@
 #include "game.h"
 #include "lifecycle.h"
 #include "modes.h"
+#include "rivals.h"
 #include "savestrip.h"
 #include "space_ext.h"
 #include "space_rivals.h"
@@ -97,9 +98,13 @@ static unsigned g_civ_set, g_civ_own_back, g_civ_own_line, g_veh_pending, g_spac
 static unsigned g_refused, g_rivals_skipped;
 static double g_told_at = -100;
 
-static bool tribe_rivals_on() { return g_rivals_isolate_fix && tribe_rivals::active(); }
-static bool civ_rivals_on() { return g_rivals_isolate_fix && civ_rivals::active(); }
-static bool space_rivals_on() { return g_rivals_isolate_fix && (spacerivals::active() || spaceext::rivals()); }
+static bool tribe_rivals_on() { return g_rivals_isolate_fix && (tribe_rivals::active() || rivals::active_in_mode(modes::kTribe)); }
+static bool civ_rivals_on() { return g_rivals_isolate_fix && (civ_rivals::active() || rivals::active_in_mode(modes::kCiv)); }
+// BUG-1680 (#1): scope space_rivals_on() to modes::kSpace so a sticky Space Rivals flag never skips Civ Together designs.
+static bool space_rivals_on()
+{
+    return g_rivals_isolate_fix && game::mode_id() == modes::kSpace && (spacerivals::active() || spaceext::rivals());
+}
 static bool rivals_stage_on(uint32_t mode)
 {
     if (!g_rivals_isolate_fix)
@@ -504,7 +509,8 @@ static std::vector<Val> g_host_culture;         // guest: cached Host culture se
 static std::map<uint32_t, std::array<uint32_t, 3>> g_host_inst_raw; // local remapped 0x7D inst -> host raw ResourceKey
 static void* g_emp_culture_emp = nullptr;
 static std::map<uint32_t, std::array<uint32_t, 3>> g_emp_culture_orig; // design id -> host raw key for save-strip
-static std::map<uint32_t, std::array<uint32_t, 3>> g_emp_culture_set;  // design id -> remapped key written to emp+0x108
+static std::map<uint32_t, std::array<uint32_t, 3>> g_emp_culture_set;
+static std::map<uint32_t, uint32_t> g_space_guest_own; // BUG-1669 (#7): Guest's own Space edited design per slot  // design id -> remapped key written to emp+0x108
 static std::vector<std::pair<uint32_t, std::array<uint32_t, 3>>> g_emp_save_prev;
 static bool g_emp_save_swapped = false;
 static double g_veh_until = 0, g_veh_at = 0;
@@ -587,6 +593,7 @@ static void emp_culture_session_end()
     g_emp_culture_emp = nullptr;
     g_emp_culture_orig.clear();
     g_emp_culture_set.clear();
+    g_space_guest_own.clear();
     g_emp_save_prev.clear();
     g_host_culture.clear();
     g_host_inst_raw.clear();
@@ -602,6 +609,7 @@ static int space_empire_culture_sync(const std::vector<Val>& want, bool apply)
         g_emp_culture_emp = emp;
         g_emp_culture_orig.clear();
         g_emp_culture_set.clear();
+        g_space_guest_own.clear();
     }
     int n = 0;
     for (const auto& w : want) {
@@ -623,6 +631,22 @@ static int space_empire_culture_sync(const std::vector<Val>& want, bool apply)
             g_civ_seen[w.key] = w.v[0];
             continue;
         }
+        // BUG-1669 (#7): in Space Together, if Host did not change this slot (g_civ_seen matches w.v[0]) and Guest
+        // edited/picked their own building or vehicle design locally, publish Guest's edit to species_line and
+        // preserve it instead of overwriting it back to Host's design.
+        auto seen_it = g_civ_seen.find(w.key);
+        if (seen_it != g_civ_seen.end() && seen_it->second == w.v[0] && cur && cur[0] != 0) {
+            auto own_it = g_space_guest_own.find(w.key);
+            if (own_it != g_space_guest_own.end() && own_it->second == cur[0])
+                continue;
+            if (species::own_ready() && species::set_design(w.key, {cur[0], cur[1], cur[2]})) {
+                g_space_guest_own[w.key] = cur[0];
+                H->log(M, SK_INFO, "designs: Space Together Guest edited design %08X -> %08X synced to species_line (BUG-1669)",
+                       w.key, cur[0]);
+                continue;
+            }
+        }
+        g_space_guest_own.erase(w.key);
         n++;
         if (!apply)
             continue;
@@ -754,6 +778,7 @@ static void civ_reset()
     g_emp_culture_emp = nullptr;
     g_emp_culture_orig.clear();
     g_emp_culture_set.clear();
+    g_space_guest_own.clear();
     g_emp_save_prev.clear();
     g_emp_save_swapped = false;
     g_veh_until = 0;
@@ -848,10 +873,9 @@ static void SK_THISCALL h_EditorReturn(void* ui)
                 g_oo_offline++; // BUG-1298: the session ended while the editor was open
             g_oo_result = {F<uint32_t>(res, 0x18), F<uint32_t>(res, 0x1C), F<uint32_t>(res, 0x20)};
             if (tribe_rivals_on()) {
-                // BUG-1562: in Tribe Rivals, player_tribe() on the guest is the guest's own rival tribe (R1 swap),
-                // so let native o_EditorReturn reload its species profile and rebuild its members directly.
-                if (!species::own_mode())
-                    g_oo_result = {};
+                // BUG-1562 / BUG-1662 (#2): in Tribe Rivals, player_tribe() on the guest is the guest's own rival tribe,
+                // so let native o_EditorReturn reload its species profile directly AND keep g_oo_result so species_line
+                // syncs the new outfit to Host and other Guests even under creature.mode host.
                 g_oo_result_at = H->time_seconds();
                 g_oo_try_at = -100;
                 H->log(M, SK_INFO, "designs: Tribe Rivals own outfit %08X/%08X/%08X: reloading guest rival tribe (BUG-1562)",
@@ -1086,7 +1110,7 @@ void init(const SkHost* host, SkMod* mod, net::Session* sess)
                        H->out_printf(out, "%s", debug(std::vector<std::string>(argv + 1, argv + argc)).c_str());
                        return 0;
                    },
-                   nullptr, 0);
+                   nullptr, SK_CMD_OUTSIDE_FRAME); // BUG-1673 (#5): touches game allocators/editors
 }
 
 } // namespace designs

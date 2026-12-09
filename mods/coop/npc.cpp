@@ -8,6 +8,7 @@
 #include "view_centres.h"
 #include "modes.h"
 #include "tribe.h"
+#include "tribe_rivals.h"
 #include "wire/tribe_anim.h"
 #include "settings.h"
 #include "teamplay.h"
@@ -3194,6 +3195,15 @@ static void host_tick(double now, const std::vector<void*>& creatures)
             relevance = kCivRelevance;
         } else if (rts) {
             gp = center;
+            // BUG-1644 (#5): in Tribe Rivals, center each Guest's RTS relevance around their own rival tribe
+            // rather than Host's village so Far-distance Guests never lose their village pets when moving camera.
+            if (tribe_rivals::active()) {
+                if (void* gt = tribe_rivals::tribe_of_player(p.id)) {
+                    net::Vec3 gtc{};
+                    if (game::object_position(gt, gtc) && (gtc.x != 0 || gtc.y != 0 || gtc.z != 0))
+                        gp = gtc;
+                }
+            }
             relevance = kRtsRelevance;
             has_view = views::of(p.id, game::mode_id(), now, view);
         } else if (!C.player_pos(p.id, gp)) {
@@ -4897,8 +4907,43 @@ bool damage_filter(void* c, float& damage, int type, void* attacker)
         return true;
     }
     if (is_host()) {
-        if (game::mode_id() == modes::kTribe)
+        if (game::mode_id() == modes::kTribe) {
+            // BUG-1644 (#5): enforce Tribe Rivals PvP gate for domesticated pets (cCreatureAnimal) so
+            // Host/Guest citizens and pets cannot kill a non-hostile or immune rival player's pets.
+            if (tribe_rivals::active() && c && attacker) {
+                auto tribe_owner_of = [](void* obj) -> uint8_t {
+                    if (!obj || !skg::readable(obj, 0x34))
+                        return 255;
+                    uint32_t noun = game::noun_id(obj);
+                    if (noun != kCreatureNoun && skg::readable((uint8_t*)obj + 0x1014, 4)) {
+                        uint8_t o = tribe_rivals::owner_of_tribe(skg::field<void*>(obj, 0x1014));
+                        if (rivals::valid_player(o))
+                            return o;
+                    }
+                    uint32_t pol = skg::field<uint32_t>(obj, 0x30);
+                    void* h = (noun == kCreatureNoun && skg::readable(obj, 0xB68)) ? game::herd_of(obj) : nullptr;
+                    for (uint8_t pid = 0; pid < rivals::kMaxPlayers; pid++) {
+                        void* t = tribe_rivals::tribe_of_player(pid);
+                        if (!t || !skg::readable(t, 0x34))
+                            continue;
+                        uint32_t tpol = skg::field<uint32_t>(t, 0x30);
+                        if (pol && tpol && pol == tpol)
+                            return pid;
+                        if (h && skg::readable((uint8_t*)t + 0x19CC, 4) && skg::field<void*>(t, 0x19CC) == h)
+                            return pid;
+                    }
+                    return 255;
+                };
+                uint8_t vo = tribe_owner_of(c);
+                uint8_t ao = tribe_owner_of(attacker);
+                if (rivals::valid_player(vo) && rivals::valid_player(ao)) {
+                    if (ao == vo || !rivals::at_war(ao, vo) || tribe_rivals::is_immune(vo))
+                        return false;
+                    tribe_rivals::note_pvp_aggression(ao, vo);
+                }
+            }
             tribe::note_animal_hit(c, attacker);
+        }
         // WP-D1 (BUG-1473): all.party_difficulty: an NPC's hit on a player, the host's hit on an NPC (party_difficulty.h)
         bool npc_attacker = attacker && attacker != av && !game::is_puppet(attacker);
         if (c == av) {
