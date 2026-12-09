@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+## [0.8.5.6] - 2026-12-09
+
+Space Stage and Galactic Adventures multiplayer update fixing guest colony visibility and rejoin placement, host Space colony building models, Space GA mission and NPC empire quest sync, Solar System orbital sync, Guest Captain Outfitter persistence, and Galactic Adventures NPC items, animations, and partner puppet movement (`creature` wire minor `1.6 -> 1.7`, `space` wire minor `1.8 -> 1.9`).
+
+### Fixed
+- **Space Guest Colony Visibility & Rejoin Placement (`mods/coop/space_map.cpp`, `mods/coop/space_allies.cpp`, `mods/coop/space_rivals.cpp`)**:
+  - Seeded `g_partner_cities` from host-saved guest colony blobs on rejoin/rehost, set native star ownership flags (`+0x4C = 5`, `+0x5C |= 0x100`) on claim, and applied late `K_KEPT_COLONY` blobs onto T0 planets where `FillPlanetDataForTechLevel` leaves 0 cities.
+  - Eliminated the `K_KEPT` vs `K_KEPT_COLONY` chunk race with wait/late-drain handling, flushed live city data via `City_WriteCityData` when reading freshly founded colonies, and stopped `sanitize_planet_cities` from overwriting valid non-zero `(pos, rot)` poses with `(150.3, 0, 54.8)`.
+- **Space Host Colony Building Models (`mods/coop/civ_guest.cpp`, `mods/coop/space_allies.cpp`)**:
+  - Rekeyed substituted buildings in Host-owned Space colonies against `designs::host_culture()` (`creations::host_design` + `ensure_model`) on guest landing so existing host buildings display their real designs instead of random Sporepedia creations, and replaced the `host_culture().size()` dirty check with a content hash.
+- **Space GA Mission Sync (`mods/coop/spacecoop.cpp`, `K_ADV_MISSION = 95`)**:
+  - Synchronized `cAdventureMission` acceptance across allied players in Space Together so both Host and Guest receive the exact same adventure mission, target planet, and scenario ID.
+- **Space NPC Empire Quest Completion & Anti-Duplicate Sync (`mods/coop/spacecoop.cpp`, `K_MISSION` ext, `K_MISSION_CLAIM = 96`)**:
+  - Extended `K_MISSION` with backwards-compatible `{owner_pol, source_planet, mission_flags}` and added `K_MISSION_CLAIM` + `HasMissionsAvailable` gating during ally claims and cooldowns.
+  - Closed matching active local `cMission` instances cleanly on ally completion (`RemoveCommEventPtr` + `Cleanup` + `SetState(1)`) without duplicate rewards or penalties, and updated `MarkMissionCompleted` / `AdvanceEmpireMissionIndex`.
+- **Space Solar System Orbital Sync (`mods/coop/space_planets.cpp`, `K_SOLAR_ORBITS = 84`)**:
+  - Added 2 Hz orbital planet position sync from the lowest player ID in the same solar system (Space Together and Rivals), shifting moons (`mParentLastPos`) and docked local UFOs by the planet delta so ships stay aligned with planets in Solar System view.
+- **Guest Captain Outfitter Persistence (`mods/coop/own_captain.cpp`, `mods/coop/creations_captain.cpp`)**:
+  - Preserved `own_captain` state across editors and adventures, refreshed `g_world` when zero, prioritized saved `[captain]` world notes (resolving host-shadowed keys), adopted local Outfitter edits cleanly (ignoring Host edits via `is_host_captain_key`), and enabled Captain persistence in Space Rivals.
+- **Galactic Adventures Held-Item Sync, NPC Animations, Movement & Act Transitions (`mods/coop/adventure.cpp`, `mods/coop/npc.cpp`, `mods/coop/driver.h`, `mods/coop/modes.cpp`, `mods/coop/puppets.cpp`, `mods/coop/game.cpp`, `mods/coop/coop.cpp`, `K_ACTOR_ANIMS = 10`)**:
+  - Synced NPC held-item state via `kActorFlagHoldingItem` and dropped released items on guests via `cCreatureBase_DropItem` (`0x00C15EB0`), prevented mid-act `UncreditGoal` and `JumpToAct` intermediate steps (`skip_setup` / `play+0xEC`) from resetting `run_id`, clamped goal counts, and isolated outcome hold bypass.
+  - Relayed scenario NPC behaviour animations in `K_ACTOR_ANIMS` batches and enabled world effect relay in `modes::kScenario`.
+  - Enabled Creature `walk_place`, jump/fall, and immediate stop paths in Galactic Adventures, added `cCreatureBase::WalkTo` strafe/backpedal driving when walking off-facing, and kept `scenario_local` active on the GA intro card while deferring partner puppet visibility and `sync-check` until play state 3.
+
 ## [0.8.5.5] - 2026-12-08
 
 Civilization Rivals hotfix resolving premature Civ -> Space victory while NPC cities are still spawning, stage-end cinematic collision during the winner draft, mismatched host/guest player diplomacy faces, and silent neutral attack rejections.
