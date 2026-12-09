@@ -66,7 +66,7 @@ enum Kind : uint8_t {
 // ---- symbols ----
 static uintptr_t a_StarMgr, a_NextPol, a_GetEmpire, a_CreateEmpire, a_EmpireInit, a_AddStar, a_SetHomeStar,
     a_AddPlanet, a_SetSpecies, a_GetSpecies, a_PlanetTech, a_FillPlanet, a_MapErase, a_MapAt, a_HomeStarMap,
-    a_RelMgr, a_RelMap, a_RelData, a_RelReset, a_ApplyRel, a_CalcRel, a_AllyAdd, a_AllyRemove, a_EnemyAdd, a_EnemyRemove, a_StrAssign,
+    a_RelMgr, a_RelMap, a_RelData, a_RelReset, a_EvIndex, a_AllyAdd, a_AllyRemove, a_EnemyAdd, a_EnemyRemove, a_StrAssign,
     a_Save, a_Expand, a_PlayerEmpire, a_Color, a_NounMgr, a_GetData, a_MissionCb[4], a_SetState, a_StartRaid,
     a_Context, a_ActivePlanet, a_RequirePlanets, a_AllCities, a_GetPlanets, a_AddCivData, a_GetPlayer, a_FlagsAt, a_AllUFOs, a_TakeDamage, a_PlayerUFO, a_SpacePlayerData,
     a_SpaceGame, a_NearRebuild, a_NearVt, a_TransferStar, a_GameAlloc, a_CityName, a_CityCtor, a_AddCityData,
@@ -371,21 +371,40 @@ static uint32_t* contact_flags(uint32_t pol)
 
 static void boost_ally_score(uint32_t m_pol, uint32_t mp)
 {
-    if (!g_keep_friendly_fix || !a_ApplyRel || !a_CalcRel || !a_RelMgr)
+    if (!g_keep_friendly_fix || !spaceext::in_space() || !a_EvIndex || !a_RelMgr || !a_RelMap || !a_RelData)
         return;
     void* rm = cdecl_call<void*>(a_RelMgr);
     if (!rm)
         return;
-    float score = thiscall<float>(a_CalcRel, rm, m_pol, mp, 0);
-    if (!should_boost_ally_score(g_keep_friendly_fix, true, score))
-        return;
-    static constexpr uint32_t kFriendly[4] = {0x0526E51Fu, 0x0526E4E5u, 0x0526E4F2u, 0x05B6CF09u};
-    for (int i = 0; i < 4 && should_boost_ally_score(g_keep_friendly_fix, true, score); i++) {
-        (void)thiscall<float>(a_ApplyRel, rm, m_pol, mp, kFriendly[i], 1.0f);
-        (void)thiscall<float>(a_ApplyRel, rm, mp, m_pol, kFriendly[i], 1.0f);
-        score = thiscall<float>(a_CalcRel, rm, m_pol, mp, 0);
+    // Write a positive diplomacy event directly into cRelationshipData::mEvents (+0x08) via RelEventMap_Index
+    // without calling ApplyRelationship or CalculateRelationship (both call cEmpire::GetWeaponryLevel, which
+    // faults on bare mirror empires or during Space exit).
+    constexpr uint32_t kAllyEv = 0x0526E51Fu;
+    bool boosted = false;
+    for (int dir = 0; dir < 2; dir++) {
+        uint32_t x = dir ? mp : m_pol, y = dir ? m_pol : mp;
+        void* map = thiscall<void*>(a_RelMap, rm, x, y);
+        void* d = map ? thiscall<void*>(a_RelData, rm, map, x, y) : nullptr;
+        if (!d) {
+            thiscall<void>(a_RelReset, rm, x, y);
+            map = thiscall<void*>(a_RelMap, rm, x, y);
+            d = map ? thiscall<void*>(a_RelData, rm, map, x, y) : nullptr;
+        }
+        if (!readable(d, 0x10))
+            continue;
+        float score = F<float>(d, 0);
+        if (!should_boost_ally_score(g_keep_friendly_fix, true, score))
+            continue;
+        uint32_t ev = kAllyEv;
+        float* v = thiscall<float*>(a_EvIndex, (uint8_t*)d + 8, &ev);
+        if (v) {
+            *v = 100.0f;
+            F<float>(d, 0) = 100.0f;
+            boosted = true;
+        }
     }
-    g_ally_rel_boosts++;
+    if (boosted)
+        g_ally_rel_boosts++;
 }
 
 static void set_relation(Mirror& m, bool on)
@@ -2643,8 +2662,7 @@ static bool init(const SkHost* h, SkMod* m)
     a_RelMap = S("RelationshipManager_GetRelationshipMap");
     a_RelData = S("RelationshipManager_GetRelationshipData");
     a_RelReset = S("Simulator::cRelationshipManager::ResetRelationship");
-    a_ApplyRel = S("Simulator::cRelationshipManager::ApplyRelationship");
-    a_CalcRel = S("Simulator::cRelationshipManager::CalculateRelationship");
+    a_EvIndex = S("SporeCoop::RelEventMap_Index");
     a_AllyAdd = S("SporeCoop::cEmpire_AddAlly");
     a_AllyRemove = S("SporeCoop::cEmpire_RemoveAlly");
     a_EnemyAdd = S("SporeCoop::cEmpire_AddEnemy");
