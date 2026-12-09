@@ -214,6 +214,15 @@ int main()
         CHECK(std::abs(cooldown_left(125.0, 160.0, true) - 35.0) < 1e-6);
         CHECK(cooldown_left(170.0, 160.0, true) == 0.0);
     }
+    // BUG-1685: War enemies and recent PvP/FF attackers cannot proximity-revive their victim
+    {
+        CHECK(!helper_allowed(1, 1, false, 100.0, -1.0)); // self cannot revive self
+        CHECK(!helper_allowed(0, 1, true, 100.0, -1.0));  // War rival blocked
+        CHECK(!helper_allowed(0, 1, false, 105.0, 100.0)); // recent FF attacker (< 15 s) blocked
+        CHECK(!helper_allowed(0, 1, false, 114.9, 100.0)); // still inside 15 s block window
+        CHECK(helper_allowed(0, 1, false, 115.0, 100.0));  // expired FF window allowed again
+        CHECK(helper_allowed(2, 1, false, 105.0, -1.0));   // non-hostile bystander allowed
+    }
     printf("revive_tests: %s\n", g_fail ? "FAIL" : "ok");
     return g_fail ? 1 : 0;
 }

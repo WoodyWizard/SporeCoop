@@ -13,6 +13,7 @@
 // docs/re/creature.md#creature-guest-mating.
 #include "coop_state.h"
 #include "drama.h"
+#include "revive.h"
 
 namespace coop_core {
 
@@ -52,7 +53,7 @@ void guest_mating_tick(double now)
     void* av = g_mode == modes::kCreature ? game::avatar() : nullptr;
     const uint32_t node = av ? avatar_node(av) : 0;
     const bool mating = node == kMating || node == kMatingAtNest;
-    if (!g_guest_mating_fix || !mating || g_sess.role() != net::Role::Client || !g_sess.connected()) {
+    if (!g_guest_mating_fix || !mating || revive::down() || g_sess.role() != net::Role::Client || !g_sess.connected()) {
         g_since = g_near_since = g_sent_at = -1;
         g_sent = 0;
         return;

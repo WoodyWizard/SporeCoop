@@ -55,6 +55,7 @@ constexpr uint8_t kSkProgress = 6;    // wire::rivals_faction::SK_PROGRESS
 constexpr uint8_t kSkDraftApply = 7;     // wire::rivals_faction::SK_DRAFT_APPLY
 constexpr uint8_t kSkChargeDna = 16;     // wire::rivals_faction::SK_STAGE_CUSTOM
 constexpr uint8_t kSkChargeDnaAck = 17;  // guest -> host ACK after applying kSkChargeDna (EARLY-13)
+constexpr uint8_t kSkNestMigrate = 18;   // guest -> host {f32 x, f32 y, f32 z}: guest migrated to new nest (BUG-1652)
 
 // Draft apply operations
 constexpr uint8_t kDraftOpUnlockPart = 1;
