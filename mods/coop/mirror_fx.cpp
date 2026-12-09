@@ -9,6 +9,7 @@
 #include <cstring>
 #include <map>
 
+#include "adventure_logic.h"
 #include "fixes.h"
 #include "lifecycle.h"
 #include "modes.h"
@@ -35,21 +36,28 @@ enum Kind : uint8_t {
     K_VOICE = 1,  // {u8 space, u16 id, u8 enter}: SporeCoop::CreatureSetSneaking (the start sound 0xC881120E / the end sound 0x529FEC69; BUG-0837)
     K_SPRINT = 2, // {u8 space, u16 id, u8 on}: SporeCoop::Creature_SetSprint (its Update makes the sprint effect E55DC391)
 };
-enum Space : uint8_t { S_NPC = 0, S_MEMBER = 1 };
+enum Space : uint8_t { S_NPC = 0, S_MEMBER = 1, S_ADV = 2 };
 
 static bool is_host() { return C.sess && C.sess->role() == net::Role::Host && C.sess->connected(); }
 static bool is_guest() { return C.sess && C.sess->role() == net::Role::Client && C.sess->connected(); }
 static bool stage_ok()
 {
     uint32_t m = game::mode_id();
-    return m == modes::kCreature || m == modes::kTribe;
+    return m == modes::kCreature || m == modes::kTribe || m == modes::kScenario;
 }
 
-// host: the creature's net id among the mirrored ones (a tribe member first, then an npc.cpp NPC)
+// host: the creature's net id among the mirrored ones (a scenario actor, a tribe member, or an npc.cpp NPC)
 static bool ident(void* c, uint8_t& space, uint16_t& id)
 {
     if (!c)
         return false;
+    if (game::mode_id() == modes::kScenario) {
+        if (adventure::fx_ident(c, id)) {
+            space = S_ADV;
+            return true;
+        }
+        return false;
+    }
     if (uint16_t m = tribe::id_of(c)) {
         space = S_MEMBER;
         id = m;
@@ -66,7 +74,8 @@ static bool ident(void* c, uint8_t& space, uint16_t& id)
 // guest: the mirror of the host's creature, alive and not dead
 static void* mirror(uint8_t space, uint16_t id)
 {
-    void* c = space == S_MEMBER ? tribe::mirror_of(id) : space == S_NPC ? npc::proxy(id) : nullptr;
+    void* c = space == S_MEMBER ? tribe::mirror_of(id)
+                                : (space == S_NPC ? npc::proxy(id) : (space == S_ADV ? adventure::fx_mirror(id) : nullptr));
     if (!c || !game::object_alive(c) || game::is_destroyed(c) || game::is_dead(c))
         return nullptr;
     return c;
