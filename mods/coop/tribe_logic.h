@@ -694,6 +694,23 @@ struct ConsCooldowns {
                 ready_at[p][s] = 0.0;
     }
 
+    // BUG-1674: Clear a disconnecting player's cooldown slots so a later rejoiner on the same ID starts clean.
+    void clear_player(uint8_t player)
+    {
+        if (player >= kPlayers)
+            return;
+        for (int s = 0; s < kConsAbilitySlots; s++)
+            ready_at[player][s] = 0.0;
+    }
+
+    double remaining(uint8_t player, int ab_type, double now) const
+    {
+        int s = consequence_ability_slot(ab_type);
+        if (player >= kPlayers || s < 0 || now >= ready_at[player][s])
+            return 0.0;
+        return ready_at[player][s] - now;
+    }
+
     bool on_cooldown(uint8_t player, int ab_type, double now) const
     {
         int s = consequence_ability_slot(ab_type);

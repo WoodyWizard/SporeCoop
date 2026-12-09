@@ -585,6 +585,8 @@ static void* resolve_target(const Target& t)
 // host: members of `from` change hands (a gift); owners travel with the snapshots
 void give_on_host(uint8_t from, uint8_t to, const std::vector<uint16_t>& ids)
 {
+    if (tribe_rivals::active()) // BUG-1680: no unit transfers in Tribe Rivals
+        return;
     void* pt = player_tribe();
     int n = 0;
     for (uint16_t id : ids) {

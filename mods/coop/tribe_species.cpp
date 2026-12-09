@@ -122,10 +122,18 @@ static creations::Key line_key(uint8_t pid, const creations::Key& slot)
         return {};
     return k;
 }
+// BUG-1675: On a Tribe Rivals guest whose player_tribe() was swapped to their assigned rival tribe,
+// world species and save-strip must still target the original world player tribe (Host's village).
+static void* real_player_tribe()
+{
+    void* orig = tribe_rivals::orig_player_tribe();
+    return orig ? orig : player_tribe();
+}
+
 // BUG-1315: the world's species of Tribe for the save's key filter: the player tribe's slot (the last pass's while the
 // game leaves Tribe)
 static bool g_world_reg = species::set_world_species(species::Stage::Tribe, []() -> creations::Key {
-    uint8_t* slot = game::mode_id() == modes::kTribe ? slot_profile(player_tribe()) : nullptr;
+    uint8_t* slot = game::mode_id() == modes::kTribe ? slot_profile(real_player_tribe()) : nullptr;
     if (slot)
         return {F<uint32_t>(slot, kProfKey), F<uint32_t>(slot, kProfKey + 4), F<uint32_t>(slot, kProfKey + 8)};
     return {g_sp_slot_key[0], g_sp_slot_key[1], g_sp_slot_key[2]};
@@ -142,14 +150,47 @@ static void* line_profile(const creations::Key& k)
     return p && skg::readable(p, kProfGen + 4) ? p : nullptr;
 }
 
+static std::vector<game::LiveRef> g_pending_tool_attaches;
+static bool g_tool_attach_queued = false;
+LIFECYCLE_STATE(
+    "tribe.species_tool_attach", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] {
+        g_pending_tool_attaches.clear();
+        g_tool_attach_queued = false;
+    },
+    []() -> size_t { return g_pending_tool_attaches.size(); });
+
+static void flush_tool_attaches_task(void*)
+{
+    g_tool_attach_queued = false;
+    if (game::mode_id() != modes::kTribe || !a_SpToolAttach || !a_SpUiGet) {
+        g_pending_tool_attaches.clear();
+        return;
+    }
+    auto refs = std::move(g_pending_tool_attaches);
+    g_pending_tool_attaches.clear();
+    void* ui = skg::cdecl_call<void*>(a_SpUiGet);
+    void* tool_ui = ui && skg::readable(ui, 0x244) ? F<void*>(ui, 0x240) : nullptr;
+    if (!tool_ui)
+        return;
+    for (const auto& ref : refs) {
+        if (game::alive(ref) && skg::readable((const uint8_t*)ref.p + kHeldToolOff, 4))
+            thiscall<void>(a_SpToolAttach, tool_ui, ref.p, F<int>(ref.p, kHeldToolOff));
+    }
+}
+
 // the game's own steps after a member's model was built again (the Tribal Outfitter's return 0xCDCC90 for every
 // member, designs.cpp rebuild_members): its tool in the hand and its hand's animation slot again
 static void after_rebuild(void* c)
 {
-    void* ui = a_SpUiGet ? skg::cdecl_call<void*>(a_SpUiGet) : nullptr;
-    void* tool_ui = ui && skg::readable(ui, 0x244) ? F<void*>(ui, 0x240) : nullptr;
-    if (tool_ui && a_SpToolAttach)
-        thiscall<void>(a_SpToolAttach, tool_ui, c, F<int>(c, kHeldToolOff));
+    // BUG-1674: Defer TribeToolUI_AttachTool outside Present so Present-thread callers never drive UI attachment.
+    if (c && a_SpToolAttach && a_SpUiGet && H) {
+        g_pending_tool_attaches.push_back(game::LiveRef{c, game::object_serial(c), 0x18EB4B7u});
+        if (!g_tool_attach_queued) {
+            g_tool_attach_queued = true;
+            H->run_outside_frame(flush_tool_attaches_task, nullptr);
+        }
+    }
     if (a_SpAnimFind && a_SpAnimSet)
         if (void* a = thiscall<void*>(a_SpAnimFind, c, F<int>(c, 0xFC4), (uint32_t*)nullptr))
             thiscall<void>(a_SpAnimSet, c, a);
@@ -317,7 +358,8 @@ static void sp_save_start()
         return;
     // (the quit's save may run while the game already left Tribe: the members are still listed, the tribe's key is
     // the last pass's then)
-    uint8_t* slot = game::mode_id() == modes::kTribe ? slot_profile(player_tribe()) : nullptr;
+    void* rpt = game::mode_id() == modes::kTribe ? real_player_tribe() : nullptr; // BUG-1675
+    uint8_t* slot = rpt ? slot_profile(rpt) : nullptr;
     const uint32_t* sk = slot ? &F<uint32_t>(slot, kProfKey) : g_sp_slot_key;
     if (!sk[0])
         return;
@@ -337,8 +379,8 @@ static void sp_save_start()
             strip(c, o.serial);
     // and any member of the player tribe that shows a key of a line without a record of ours (a guard: a guest's key
     // never reaches a save)
-    if (slot)
-        for (void* c : members(player_tribe())) {
+    if (slot && rpt)
+        for (void* c : members(rpt)) {
             uint32_t* k = &F<uint32_t>(c, kSpKey);
             if (!g_sp.count(c) && species::is_line_key({k[0], k[1], k[2]}))
                 strip(c, game::object_serial(c));

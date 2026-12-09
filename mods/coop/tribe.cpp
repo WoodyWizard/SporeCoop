@@ -129,16 +129,31 @@ void* player_tribe()
     return nm ? thiscall<void*>(a_GetPlayerTribe, nm) : nullptr;
 }
 
+static bool vtable_ok(const void* obj, size_t bytes)
+{
+    if (!obj || !skg::readable(obj, 4))
+        return false;
+    uintptr_t vt = *(const uintptr_t*)obj;
+    return vt >= 0x10000u && skg::readable((const void*)vt, bytes);
+}
+
 bool is_citizen(void* c) { return c && !IsBadReadPtr(c, 8) && *(uintptr_t*)c == a_CitizenVt; }
 
 std::vector<void*> members(void* t)
 {
     std::vector<void*> v;
+    if (!t || !skg::readable((const uint8_t*)t + kMembersOff, 8)) // BUG-1673
+        return v;
     void** b = F<void**>(t, kMembersOff);
     void** e = F<void**>(t, kMembersOff + 4);
-    for (void** it = b; it && it < e && v.size() < 256; ++it)
-        if (*it && game::object_alive(*it))
-            v.push_back(*it);
+    if (!b || !e || e <= b)
+        return v;
+    size_t n = std::min<size_t>((size_t)(e - b), 256u);
+    if (!skg::readable(b, n * sizeof(void*)))
+        return v;
+    for (size_t i = 0; i < n; ++i)
+        if (b[i] && game::object_alive(b[i]))
+            v.push_back(b[i]);
     return v;
 }
 
@@ -4064,7 +4079,7 @@ static int SK_CDECL h_ChooseAction(void* obj, const void* pos)
             }
         }
     }
-    if (r != 0 || !obj || !active() || !ff_on() || IsBadReadPtr(obj, 4))
+    if (r != 0 || !obj || !active() || !ff_on() || !vtable_ok(obj, 0x10)) // BUG-1673
         return r;
     void* gd = vcall<void*>(obj, 0xC / 4, (uint32_t)0x17F243Bu);
     if (!gd || !is_citizen(gd) || game::is_dead(gd))
@@ -4105,7 +4120,7 @@ static int SK_THISCALL h_CitizenTD(void* comb, float dmg, uint32_t pol, int type
         void* victim = (uint8_t*)comb - 0x5A8;
         void* pt = player_tribe();
         void* vt = F<void*>(victim, kOwnerTribeOff);
-        void* ac = att && !IsBadReadPtr(att, 4) ? vcall<void*>(att, 0xC / 4) : nullptr;
+        void* ac = vtable_ok(att, 0x10) ? vcall<void*>(att, 0xC / 4) : nullptr; // BUG-1673
         HEntry* ah = hm_of(ac);
         if (ac && !ah && is_epic_animal(ac)) {
             auto& b = g_epic_blows[ac];
@@ -4345,6 +4360,38 @@ COOP_FIX("tribe.guest_consequence", "BUG-1564", g_guest_cons_fix,
 static uint32_t g_cons_ab_tx = 0, g_cons_ab_rx = 0, g_cons_ab_ran = 0, g_cons_ab_denied = 0;
 static tribe_logic::ConsCooldowns g_cons_cd;       // host per-player guard cooldown
 static tribe_logic::ConsCooldowns g_guest_cons_cd; // guest local HUD feedback cooldown
+// BUG-1674: Clear per-player consequence cooldowns and active spoof slots on session/world reset and player leave.
+LIFECYCLE_STATE(
+    "tribe.cons_cd", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] {
+        g_cons_cd.clear();
+        g_guest_cons_cd.clear();
+    },
+    []() -> size_t {
+        size_t n = 0;
+        for (size_t p = 0; p < tribe_logic::ConsCooldowns::kPlayers; p++)
+            for (int s = 0; s < tribe_logic::kConsAbilitySlots; s++)
+                if (g_cons_cd.ready_at[p][s] > 0.0 || g_guest_cons_cd.ready_at[p][s] > 0.0)
+                    n++;
+        return n;
+    });
+PLAYER_STATE(
+    "tribe.cons_cd",
+    [](uint8_t id) {
+        g_cons_cd.clear_player(id);
+        g_guest_cons_cd.clear_player(id);
+        if (id < 8)
+            g_cons_active[id] = ActiveConsAbility{};
+    },
+    [](uint8_t id) -> size_t {
+        if (id >= 8)
+            return 0;
+        size_t n = (g_cons_active[id].chief || g_cons_active[id].tribe) ? 1 : 0;
+        for (int s = 0; s < tribe_logic::kConsAbilitySlots; s++)
+            if (g_cons_cd.ready_at[id][s] > 0.0)
+                n++;
+        return n;
+    });
 
 static uint32_t local_cplayer_card(int stage)
 {
@@ -5751,7 +5798,7 @@ static void village_caption_tick(double now)
         g_village_cine_since = now;
         g_village_cine_ending = false;
         H->log(M, SK_INFO, "tribe: the village cinematic %08X plays on the %s (BUG-0531)", id, host ? "host" : "guest");
-        if (host && guests && C.notice && !chained)
+        if (host && guests && C.notice && !chained && !tribe_rivals::active()) // BUG-1691
             C.notice(C.sess->name_of(C.sess->my_id()) + " watches a cinematic: the tribe waits for the OK" +
                      (g_conquer_caption_fix ? " (or " + std::to_string((int)kVillageCaptionWait) + " s)" : ""));
     }
@@ -5766,7 +5813,7 @@ static void village_caption_tick(double now)
                 !world::end_cinematic("in Tribe after 8 s with guests waiting (BUG-0531)"))
                 return;
             g_village_captions_closed++;
-            if (C.notice)
+            if (C.notice && !tribe_rivals::active()) // BUG-1691
                 C.notice("the caption closed by itself: the tribe goes on");
         }
              : +[](void*) { // BUG-0983: the guest's own game only (no notice: the host's tribe did not wait)
@@ -6484,7 +6531,8 @@ int own_selected()
 
 int give_selected(uint8_t to)
 {
-    if (!C.sess || !C.sess->connected() || game::mode_id() != modes::kTribe || to == C.sess->my_id())
+    if (!C.sess || !C.sess->connected() || game::mode_id() != modes::kTribe || to == C.sess->my_id() ||
+        tribe_rivals::active()) // BUG-1680: no unit transfers in Tribe Rivals
         return 0;
     uint8_t me = C.sess->my_id();
     std::vector<uint16_t> ids;

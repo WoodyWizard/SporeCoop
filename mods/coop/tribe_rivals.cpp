@@ -274,22 +274,61 @@ static uint32_t tribe_tools_mask(void* t)
     return mask;
 }
 
-static void unlock_tool_local(int kind, void* t)
+static bool vtable_ok(const void* obj, size_t bytes)
 {
-    if (kind < kMinToolKind || kind > kMaxToolKind)
+    if (!obj || !skg::readable(obj, 4))
+        return false;
+    uintptr_t vt = *(const uintptr_t*)obj;
+    return vt >= 0x10000u && skg::readable((const void*)vt, bytes);
+}
+
+static std::vector<int> g_pending_tool_ui_unlocks;
+static bool g_tool_ui_unlock_queued = false;
+LIFECYCLE_STATE(
+    "tribe_rivals.tool_ui_unlocks", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] {
+        g_pending_tool_ui_unlocks.clear();
+        g_tool_ui_unlock_queued = false;
+    },
+    []() -> size_t { return g_pending_tool_ui_unlocks.size(); });
+
+static void flush_tool_ui_unlocks_task(void*)
+{
+    g_tool_ui_unlock_queued = false;
+    if (game::mode_id() != modes::kTribe || g_pending_tool_ui_unlocks.empty()) {
+        g_pending_tool_ui_unlocks.clear();
         return;
-    if (t && a_SetToolPurchased && skg::readable(t, 0x19DC))
-        thiscall<void>(a_SetToolPurchased, t, kind);
+    }
+    auto kinds = std::move(g_pending_tool_ui_unlocks);
+    g_pending_tool_ui_unlocks.clear();
     void* ui = a_TribeUiGet ? skg::cdecl_call<void*>(a_TribeUiGet) : nullptr;
-    if (ui && a_ToolSetAt && skg::readable((uint8_t*)ui + 0xA8, 0x18)) {
-        // BUG-1625: call Tribe_UnlockToolNotify (0x00CD7280) BEFORE inserting into cTribeUI+0xA8,
-        // matching native Tribe_GrantEarnedTools (0x00CD989B); 0x00CD7070 early-returns if already present.
+    if (!ui || !a_ToolSetAt || !skg::readable((uint8_t*)ui + 0xA8, 0x18))
+        return;
+    for (int kind : kinds) {
+        if (kind < kMinToolKind || kind > kMaxToolKind)
+            continue;
+        // BUG-1625 / BUG-1674: call Tribe_UnlockToolNotify outside Present before inserting into cTribeUI+0xA8.
         if (a_UnlockToolNotify)
             skg::cdecl_call<void>(a_UnlockToolNotify, kind);
         int k = kind;
         int* slot = thiscall<int*>(a_ToolSetAt, (uint8_t*)ui + 0xA8, &k);
         if (slot)
             *slot = 1;
+    }
+}
+
+static void unlock_tool_local(int kind, void* t)
+{
+    if (kind < kMinToolKind || kind > kMaxToolKind)
+        return;
+    if (t && a_SetToolPurchased && skg::readable(t, 0x19DC))
+        thiscall<void>(a_SetToolPurchased, t, kind);
+    if (std::find(g_pending_tool_ui_unlocks.begin(), g_pending_tool_ui_unlocks.end(), kind) ==
+        g_pending_tool_ui_unlocks.end())
+        g_pending_tool_ui_unlocks.push_back(kind);
+    if (H && !g_tool_ui_unlock_queued) {
+        g_tool_ui_unlock_queued = true;
+        H->run_outside_frame(flush_tool_ui_unlocks_task, nullptr);
     }
 }
 
@@ -907,11 +946,14 @@ static void* tribe_of_bundle(void* gd)
 
 static void* resolve_tribe_from_obj(void* obj)
 {
-    if (!obj || IsBadReadPtr(obj, 4))
+    if (!obj || !skg::readable(obj, 4))
         return nullptr;
     void* gd = obj;
-    if (!game::listed(gd, 0))
+    if (!game::listed(gd, 0)) {
+        if (!vtable_ok(obj, 0x10)) // BUG-1673
+            return nullptr;
         gd = vcall<void*>(obj, 0xC / 4, (uint32_t)0x17F243Bu);
+    }
     if (!gd || !game::listed(gd, 0))
         return nullptr;
     uint32_t noun = game::noun_id(gd);
@@ -987,7 +1029,8 @@ using CommunityEditorSell_t = void(SK_THISCALL*)(void*, void*);
 static CommunityEditorSell_t o_CommunityEditorSell = nullptr;
 static void SK_THISCALL h_CommunityEditorSell(void* editor, void* spatial)
 {
-    if (g_tribe_082_fix && active() && is_guest() && spatial && !IsBadReadPtr(spatial, 4)) {
+    if (g_tribe_082_fix && active() && is_guest() &&
+        vtable_ok(spatial, g_tribe_sell_cast_fix ? 0xBC : 0x10)) { // BUG-1673
         void* gd = g_tribe_sell_cast_fix
                        ? vcall<void*>(spatial, kSpatialCastVtableSlot, kTribeToolTypeId)
                        : vcall<void*>(spatial, 0xC / 4, (uint32_t)0x17F243Bu);
@@ -1140,7 +1183,7 @@ bool filter_citizen_damage(void* victim, void* attacker)
 
 int override_choose_action(void* target_obj, int vanilla_action)
 {
-    if (!active() || !target_obj || IsBadReadPtr(target_obj, 4))
+    if (!active() || !vtable_ok(target_obj, 0x10)) // BUG-1673
         return 0;
     void* gd = vcall<void*>(target_obj, 0xC / 4, (uint32_t)0x17F243Bu);
     if (!gd || !game::listed(gd, 0))
@@ -1389,9 +1432,15 @@ static void set_cursor_tribe_list(void* t)
         thiscall<void>(a_CursorSetObjects, cur, (uint8_t*)t + 0x354);
 }
 
-static void rebuild_minimap()
+static bool g_minimap_rebuild_queued = false;
+LIFECYCLE_STATE(
+    "tribe_rivals.minimap_q", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] { g_minimap_rebuild_queued = false; }, []() -> size_t { return g_minimap_rebuild_queued ? 1 : 0; });
+
+static void rebuild_minimap_task(void*)
 {
-    if (!a_TribeUiGet || !a_MinimapRebuild)
+    g_minimap_rebuild_queued = false;
+    if (game::mode_id() != modes::kTribe || !a_TribeUiGet || !a_MinimapRebuild)
         return;
     void* ui = skg::cdecl_call<void*>(a_TribeUiGet);
     void* game_ui = ui && skg::readable(ui, 0x244) ? F<void*>(ui, 0x240) : nullptr;
@@ -1399,7 +1448,16 @@ static void rebuild_minimap()
         thiscall<void>(a_MinimapRebuild, game_ui);
 }
 
-static void restore_guest_perspective(const char* why)
+static void rebuild_minimap()
+{
+    // BUG-1674: Never invoke TribeGameUI_MinimapRebuild synchronously on Present or inside save hooks.
+    if (!a_TribeUiGet || !a_MinimapRebuild || !H || g_minimap_rebuild_queued)
+        return;
+    g_minimap_rebuild_queued = true;
+    H->run_outside_frame(rebuild_minimap_task, nullptr);
+}
+
+static void restore_guest_perspective(const char* why, bool ui_refresh = true)
 {
     if (!g_swapped)
         return;
@@ -1408,14 +1466,15 @@ static void restore_guest_perspective(const char* why)
     if (orig && nm && a_SetPlayerTribe && game::mode_id() == modes::kTribe) {
         thiscall<void>(a_SetPlayerTribe, nm, orig);
         set_cursor_tribe_list(orig);
-        rebuild_minimap();
+        if (ui_refresh)
+            rebuild_minimap();
         if (H && M)
             H->log(M, SK_INFO, "tribe_rivals: restored guest perspective to original tribe %p (%s)", orig, why);
     }
     g_swapped = false;
 }
 
-static void apply_guest_perspective()
+static void apply_guest_perspective(bool ui_refresh = true)
 {
     if (!active() || !is_guest() || !a_SetPlayerTribe || g_save_temp_unswapped)
         return;
@@ -1446,7 +1505,8 @@ static void apply_guest_perspective()
         if (nm) {
             thiscall<void>(a_SetPlayerTribe, nm, target);
             set_cursor_tribe_list(target);
-            rebuild_minimap();
+            if (ui_refresh)
+                rebuild_minimap();
             g_swapped = true;
             if (H && M)
                 H->log(M, SK_INFO, "tribe_rivals: guest perspective swapped to tribe %p (pol %08X, orig %p)", target,
@@ -2856,7 +2916,7 @@ static void save_start()
     g_saved_citizen_keys.clear();
     if (g_swapped) {
         g_save_temp_unswapped = true;
-        restore_guest_perspective("save_start");
+        restore_guest_perspective("save_start", false); // BUG-1674: never rebuild minimap inside save hooks
     }
     if (a_SpeciesSlot && a_SetSpeciesSlot) {
         for (int p = 1; p < rivals::kMaxPlayers; p++) {
@@ -2899,7 +2959,7 @@ static void save_end()
     g_saved_slots.clear();
     if (g_save_temp_unswapped) {
         g_save_temp_unswapped = false;
-        apply_guest_perspective();
+        apply_guest_perspective(false); // BUG-1674: never rebuild minimap inside save hooks
     }
 }
 
