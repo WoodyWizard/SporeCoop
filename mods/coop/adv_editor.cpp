@@ -114,6 +114,7 @@ static uintptr_t a_SelectionPtr;
 static uintptr_t a_PropertyListCtor;
 static uintptr_t a_PropertyListWrite;
 static uintptr_t a_PropertyListRead;
+static uintptr_t a_PropertyListSetParent;
 static uintptr_t a_MemoryStreamCtor;
 static uintptr_t a_MemoryStreamSetOption;
 static uintptr_t a_MemoryStreamGetData;
@@ -193,7 +194,7 @@ static wire::Key3 g_ed_presence_dk;
 static bool g_ed_presence_active = false;
 static double g_ed_last_presence = -1e9;
 static uint32_t g_blob_seq = 0;
-static adv_editor_ext::BlobAssembler g_blob_assembler;
+static adv_editor_ext::MultiBlobAssembler g_blob_assembler;
 
 // Diagnostics counters
 static uint32_t g_ops_tx = 0, g_ops_rx = 0, g_snaps_tx = 0, g_snaps_rx = 0;
@@ -536,6 +537,8 @@ static void write_marker_transform_native(void* data, void* marker, const float 
 {
     if (!data || !marker || !skg::readable(marker, kMarkerScaleOff + 4) || !o_SyncMarkerTransform)
         return;
+    if (!wire::adv_editor::valid_pos(pos) || !wire::adv_editor::valid_rot(rot) || !wire::adv_editor::valid_scale(scale))
+        return;
     for (int i = 0; i < 3; i++)
         skg::field<float>(marker, kMarkerPosOff + i * 4) = pos[i];
     for (int i = 0; i < 4; i++)
@@ -604,8 +607,19 @@ static void broadcast_editor_u8(uint8_t kind, const auto& payload, bool reliable
         }
         return;
     }
-    if (g_editor_full_fix && host_reads_editor())
-        send_to_peer_u8(0xFF, kind, payload, reliable);
+    if (g_editor_full_fix && host_reads_editor()) {
+        if (except == 0xFF) {
+            send_to_peer_u8(0xFF, kind, payload, reliable);
+        } else {
+            std::vector<uint8_t> ids;
+            const auto& pls = C.sess->players();
+            ids.reserve(pls.size());
+            for (const auto& p : pls)
+                ids.push_back(p.id);
+            for (uint8_t pid : adventure::guest_leader_relay_targets(ids, my_id(), except))
+                send_to_peer_u8(pid, kind, payload, reliable);
+        }
+    }
 }
 
 static void broadcast_editor(wire::adv_editor::Kind kind, const auto& payload, bool reliable = true,
@@ -684,7 +698,7 @@ static bool serialize_terraform_props(void* tf, std::vector<uint8_t>& out)
 }
 
 static void send_editor_blob(uint8_t blob_kind, const std::vector<uint8_t>& bytes, uint8_t target_peer = 0xFF,
-                             uint8_t except = 0xFF)
+                             uint8_t except = 0xFF, uint8_t origin_actor = 0xFF)
 {
     if (!g_editor_full_fix || bytes.empty() || bytes.size() > adv_editor_ext::kMaxBlobBytes)
         return;
@@ -699,7 +713,8 @@ static void send_editor_blob(uint8_t blob_kind, const std::vector<uint8_t>& byte
     uint32_t bid = ++g_blob_seq;
     if (bid == 0)
         bid = ++g_blob_seq;
-    auto chunks = adv_editor_ext::split_blob(hdr.draft_key, hdr.session_id, bid, blob_kind, my_id(), bytes);
+    uint8_t actor = (origin_actor != 0xFF) ? origin_actor : my_id();
+    auto chunks = adv_editor_ext::split_blob(hdr.draft_key, hdr.session_id, bid, blob_kind, actor, bytes);
     if (chunks.empty())
         return;
     for (const auto& c : chunks) {
@@ -772,10 +787,17 @@ static void apply_scenario_resource_blob(void* data, const std::vector<uint8_t>&
     if (!data || bytes.empty() || !a_ResourceRead || !a_FixedMemoryStreamCtor || !a_ClearScene ||
         !a_PrepareReload || !a_RebuildScene)
         return;
+    // Reject truncated/invalid blobs before calling ClearScene so we never wipe a live editor scene (BUG-1696).
+    if (!adv_editor_ext::valid_scenario_resource_header(bytes.data(), bytes.size()))
+        return;
     void* res = scenario_resource(data);
     void* sm = scenario_mode();
     if (!res || !sm || !skg::readable(sm, 0xD0))
         return;
+
+    // Backup current resource before ClearScene so a mid-stream ResourceRead failure can recover cleanly (BUG-1696).
+    std::vector<uint8_t> backup;
+    serialize_scenario_resource(data, backup);
 
     // Exact verified scene-reload sequence from EditHistory restore (0x00F46400)
     if (a_SelectionPtr && skg::readable((void*)a_SelectionPtr, 4)) {
@@ -789,11 +811,22 @@ static void apply_scenario_resource_blob(void* data, const std::vector<uint8_t>&
     skg::thiscall<void*>(a_FixedMemoryStreamCtor, fms, (void*)bytes.data(), (uint32_t)bytes.size());
     bool ok = skg::thiscall<bool>(a_ResourceRead, res, (void*)fms);
     skg::vcall<void>(fms, 0x00 / 4, 0u);
-    if (!ok)
-        return;
+    if (!ok) {
+        if (backup.empty())
+            return;
+        alignas(16) uint8_t bfms[0x18] = {};
+        skg::thiscall<void*>(a_FixedMemoryStreamCtor, bfms, (void*)backup.data(), (uint32_t)backup.size());
+        bool restored = skg::thiscall<bool>(a_ResourceRead, res, (void*)bfms);
+        skg::vcall<void>(bfms, 0x00 / 4, 0u);
+        if (!restored)
+            return;
+    }
 
     bool need_post = skg::thiscall<bool>(a_PrepareReload, data);
-    int act = native_current_act();
+    int raw_act = native_current_act();
+    int act = adv_editor_ext::clamp_editor_act(raw_act, native_num_acts(data), (int)wire::adv_editor::kMaxActs);
+    if (a_SetEditAct && act != raw_act)
+        skg::cdecl_call<void>(a_SetEditAct, act);
     int sub = skg::field<int>(sm, 0xCC);
     skg::thiscall<void>(a_RebuildScene, data, sub, act, true, true);
     if (a_UpdateModels) {
@@ -811,7 +844,8 @@ static void apply_scenario_resource_blob(void* data, const std::vector<uint8_t>&
             skg::vcall<void>(mm, 0x14 / 4, 0x072BDB11u, (void*)nullptr, (void*)nullptr);
     }
     rebind_markers_after_reload(data);
-    g_blobs_rx++;
+    if (ok)
+        g_blobs_rx++;
 }
 
 static void apply_terraform_props_blob(const std::vector<uint8_t>& bytes)
@@ -833,7 +867,20 @@ static void apply_terraform_props_blob(const std::vector<uint8_t>& bytes)
     bool ok = skg::thiscall<bool>(a_PropertyListRead, pl, (void*)fms);
     skg::vcall<void>(fms, 0x00 / 4, 0u);
     if (ok) {
+        // PropertyList::Read leaves pl->mpParent (+0x30) null, and ScenarioTerraform_LoadProps unconditionally calls
+        // SetParent(tf->mPropList, pl->mpParent). Save, AddRef, and restore the planet's base parent PropertyList (BUG-1696).
+        void* tf_pl = skg::field<void*>(tf, 0x0C);
+        void* orig_parent = (tf_pl && skg::readable(tf_pl, 0x38)) ? skg::field<void*>(tf_pl, 0x30) : nullptr;
+        if (orig_parent && !skg::readable(orig_parent, 4))
+            orig_parent = nullptr;
+        if (orig_parent)
+            skg::vcall<uint32_t>(orig_parent, 0x00 / 4); // AddRef so LoadProps->SetParent(null) cannot free it
         skg::thiscall<void>(a_TerraformLoadProps, tf, (void*)pl);
+        if (orig_parent) {
+            if (a_PropertyListSetParent && tf_pl && skg::readable(tf_pl, 0x38))
+                skg::thiscall<void>(a_PropertyListSetParent, tf_pl, orig_parent);
+            skg::vcall<uint32_t>(orig_parent, 0x04 / 4); // Release our guard ref
+        }
         skg::thiscall<void>(a_TerraformApplyChanges, tf);
         g_blobs_rx++;
     }
@@ -897,7 +944,7 @@ static void apply_op_native_now(void* data, const wire::adv_editor::OpApplied& a
             }
             unbind_uid(op.uid);
         }
-        if (!o_CreateMarker)
+        if (!o_CreateMarker || !valid_pos(op.pos) || !valid_rot(op.rot) || !valid_scale(op.scale))
             return;
         int32_t cid = resolve_or_create_class(data, op.class_id, op.key);
         if (cid < 0)
@@ -1103,6 +1150,9 @@ static void drain_native_jobs_task(void*)
             apply_op_native_now(data, job.applied);
             break;
         case NativeJobKind::ApplyPreview: {
+            if (!wire::adv_editor::valid_pos(job.preview.pos) || !wire::adv_editor::valid_rot(job.preview.rot) ||
+                !wire::adv_editor::valid_scale(job.preview.scale))
+                break;
             auto it = g_uid_to_slot.find(job.preview.uid);
             if (it != g_uid_to_slot.end()) {
                 if (void* m = find_native_marker_by_slot(data, it->second))
@@ -1756,6 +1806,17 @@ static void SK_THISCALL h_Undo(void* hist)
         return;
     if (route == UndoRoute::Native) {
         g_undo_router.consume_undo(UndoRoute::Native);
+        void* sm = scenario_mode();
+        void* tf = (g_editor_full_fix && sm && skg::readable(sm, 0x20)) ? skg::field<void*>(sm, 0x18) : nullptr;
+        uint32_t tf_crc_before = 0;
+        bool had_tf_before = false;
+        if (tf) {
+            std::vector<uint8_t> tf_before;
+            if (serialize_terraform_props(tf, tf_before)) {
+                tf_crc_before = adv_editor_ext::crc32_bytes(tf_before.data(), tf_before.size());
+                had_tf_before = true;
+            }
+        }
         g_applying = true;
         o_Undo(hist);
         void* data = scenario_data();
@@ -1766,6 +1827,14 @@ static void SK_THISCALL h_Undo(void* hist)
             std::vector<uint8_t> blob;
             if (serialize_scenario_resource(data, blob))
                 send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob);
+            if (tf) {
+                std::vector<uint8_t> tf_after;
+                if (serialize_terraform_props(tf, tf_after)) {
+                    uint32_t tf_crc_after = adv_editor_ext::crc32_bytes(tf_after.data(), tf_after.size());
+                    if (!had_tf_before || tf_crc_after != tf_crc_before)
+                        send_editor_blob(adv_editor_ext::BLOB_TERRAFORM, tf_after);
+                }
+            }
         }
         return;
     }
@@ -1797,6 +1866,17 @@ static void SK_THISCALL h_Redo(void* hist)
         return;
     if (route == UndoRoute::Native) {
         g_undo_router.consume_redo(UndoRoute::Native);
+        void* sm = scenario_mode();
+        void* tf = (g_editor_full_fix && sm && skg::readable(sm, 0x20)) ? skg::field<void*>(sm, 0x18) : nullptr;
+        uint32_t tf_crc_before = 0;
+        bool had_tf_before = false;
+        if (tf) {
+            std::vector<uint8_t> tf_before;
+            if (serialize_terraform_props(tf, tf_before)) {
+                tf_crc_before = adv_editor_ext::crc32_bytes(tf_before.data(), tf_before.size());
+                had_tf_before = true;
+            }
+        }
         g_applying = true;
         o_Redo(hist);
         void* data = scenario_data();
@@ -1807,6 +1887,14 @@ static void SK_THISCALL h_Redo(void* hist)
             std::vector<uint8_t> blob;
             if (serialize_scenario_resource(data, blob))
                 send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob);
+            if (tf) {
+                std::vector<uint8_t> tf_after;
+                if (serialize_terraform_props(tf, tf_after)) {
+                    uint32_t tf_crc_after = adv_editor_ext::crc32_bytes(tf_after.data(), tf_after.size());
+                    if (!had_tf_before || tf_crc_after != tf_crc_before)
+                        send_editor_blob(adv_editor_ext::BLOB_TERRAFORM, tf_after);
+                }
+            }
         }
         return;
     }
@@ -2067,15 +2155,18 @@ static void dispatch_editor_message(uint8_t from, uint8_t kind, net::Reader& r)
         } else if (is_ed_follower()) {
             if (from != ldr || !g_guest.synced || chunk.session_id != g_guest.state.session_id)
                 return;
+            if (adventure::is_self_echo(me, chunk.actor_id))
+                return;
         } else {
             return;
         }
+        uint8_t stream_owner = is_ed_leader() ? from : chunk.actor_id;
         std::vector<uint8_t> assembled;
-        if (!g_blob_assembler.push(chunk, assembled))
+        if (!g_blob_assembler.push(stream_owner, chunk, assembled))
             return;
         uint8_t bkind = chunk.blob_kind;
         if (is_ed_leader())
-            send_editor_blob(bkind, assembled, 0xFF, from);
+            send_editor_blob(bkind, assembled, 0xFF, from, from);
         NativeJob job;
         job.kind = (bkind == adv_editor_ext::BLOB_TERRAFORM) ? NativeJobKind::ApplyTerraformBlob
                                                              : NativeJobKind::ApplyResourceBlob;
@@ -2206,6 +2297,7 @@ LIFECYCLE_HOOK("adv_editor.session", lifecycle::kSessionEnd, -54, [](const lifec
 
 static void on_player_leave(uint8_t id)
 {
+    g_blob_assembler.erase_sender(id);
     if (is_host()) {
         wire::Key3 old_k;
         if (g_ed_election.leave(id, &old_k))
@@ -2355,6 +2447,7 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_PropertyListCtor = H->sym("SporeCoop::PropertyList_Ctor");
     a_PropertyListWrite = H->sym("SporeCoop::PropertyList_Write");
     a_PropertyListRead = H->sym("SporeCoop::PropertyList_Read");
+    a_PropertyListSetParent = H->sym("App::PropertyList::SetParent");
     a_MemoryStreamCtor = H->sym("SporeCoop::MemoryStream_Ctor");
     a_MemoryStreamSetOption = H->sym("SporeCoop::MemoryStream_SetOption");
     a_MemoryStreamGetData = H->sym("SporeCoop::MemoryStream_GetData");
@@ -2535,6 +2628,8 @@ std::string command(const std::vector<std::string>& args)
         float pos[3] = {(float)atof(args[2].c_str()), (float)atof(args[3].c_str()), (float)atof(args[4].c_str())};
         float rot[4] = {0.f, 0.f, 0.f, 1.f};
         float scale = args.size() >= 6 ? (float)atof(args[5].c_str()) : 1.f;
+        if (!wire::adv_editor::valid_pos(pos) || !wire::adv_editor::valid_scale(scale))
+            return status_line() + "invalid position or scale\n";
 
         if (!hooks_active()) {
             // Solo or fix-off: create natively without replication
@@ -2585,6 +2680,8 @@ std::string command(const std::vector<std::string>& args)
         float pos[3] = {(float)atof(args[2].c_str()), (float)atof(args[3].c_str()), (float)atof(args[4].c_str())};
         float rot[4] = {0.f, 0.f, 0.f, 1.f};
         float scale = args.size() >= 6 ? (float)atof(args[5].c_str()) : 1.f;
+        if (!wire::adv_editor::valid_pos(pos) || !wire::adv_editor::valid_scale(scale))
+            return status_line() + "invalid position or scale\n";
         if (st) {
             if (auto mit = st->markers.find(uid); mit != st->markers.end()) {
                 for (int i = 0; i < 4; i++)

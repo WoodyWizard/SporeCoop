@@ -36,6 +36,10 @@ constexpr uint32_t kScenarioObjectTypeCreature = 0xE34E8A60u; // cScenarioClass:
 constexpr uint32_t kGoalKindDefeat = 3;
 constexpr uint32_t kAdventureResourceType = 0x366A930Du;
 constexpr uint32_t kAdventureGroup = 0x408A0000u;
+// Spore registered "gameplay" pause token (slot 1, flags 3) for cGameTimeManager::Pause/Resume (BUG-1696).
+constexpr uint32_t kGaPauseToken = 0x04BF38A7u;
+// v0.8.7 shipped space minor 1.11 alongside GA play_full sub-kinds (v0.8.6 shipped space 1.10; BUG-1697).
+constexpr uint8_t kV087SpaceMinor = 11;
 
 // Deterministic FNV-1a 32-bit hash for scenario object signatures across machines
 inline uint32_t fnv1a_32(const void* data, size_t len, uint32_t h = 2166136261u)
@@ -150,6 +154,37 @@ inline uint32_t marker_sig(const void* marker_bytes_36, int32_t class_id)
 inline bool peer_supports(const std::vector<net::FamilyRev>& fams, bool has)
 {
     return net::compat::has_minor(fams, has, (uint8_t)net::Family::creature, 1, wire::adventure::kCreatureMinor);
+}
+
+// Gates v0.8.7+ GA play_full follower->leader sub-kinds (K_PROPOSE_DELTA, K_DEATH_DELTA, Uncredit) so v0.8.7.1
+// guests remain 100% compatible with v0.8.6 hosts without bumping messages.def (BUG-1697).
+inline bool peer_supports_play_full(const std::vector<net::FamilyRev>& fams, bool has, bool seen_v087_leader = false)
+{
+    if (seen_v087_leader)
+        return true;
+    return peer_supports(fams, has) &&
+           net::compat::has_minor(fams, has, (uint8_t)net::Family::space, 1, kV087SpaceMinor);
+}
+
+// Computes peer IDs that an elected Guest leader should relay to when excluding `except_id` (3-4p self-echo fix,
+// BUG-1697). Host (id 0), self, and `except_id` are never targeted.
+inline std::vector<uint8_t> guest_leader_relay_targets(const std::vector<uint8_t>& player_ids, uint8_t self_id,
+                                                       uint8_t except_id)
+{
+    std::vector<uint8_t> out;
+    out.reserve(player_ids.size());
+    for (uint8_t pid : player_ids) {
+        if (pid == 0 || pid == self_id || pid == except_id)
+            continue;
+        out.push_back(pid);
+    }
+    return out;
+}
+
+// Defense-in-depth receiver check for relayed events carrying an origin actor slot (BUG-1697).
+inline bool is_self_echo(uint8_t my_id, uint8_t origin_actor_id)
+{
+    return origin_actor_id != 0xFFu && origin_actor_id == my_id;
 }
 
 // Per-captain puppet scale in Galactic Adventures (BUG-0793):
@@ -1721,6 +1756,95 @@ struct BlobAssembler {
         if (assembled.size() != want_len || crc32_bytes(assembled.data(), assembled.size()) != want_crc)
             return false;
         out_blob = std::move(assembled);
+        return true;
+    }
+};
+
+// cScenarioResource binary header verification (ScenarioResource_Read 0x00F2FC40: magic 0xB523D4F9, version >= 3; BUG-1696).
+constexpr uint32_t kScenarioResourceMagic = 0xB523D4F9u;
+constexpr uint32_t kScenarioResourceMinVersion = 3u;
+
+inline bool valid_scenario_resource_header(const uint8_t* data, size_t len)
+{
+    if (!data || len < 8u)
+        return false;
+    uint32_t magic = (uint32_t)data[0] | ((uint32_t)data[1] << 8) | ((uint32_t)data[2] << 16) |
+                     ((uint32_t)data[3] << 24);
+    uint32_t ver = (uint32_t)data[4] | ((uint32_t)data[5] << 8) | ((uint32_t)data[6] << 16) |
+                   ((uint32_t)data[7] << 24);
+    return magic == kScenarioResourceMagic && ver >= kScenarioResourceMinVersion && ver <= 0x100u;
+}
+
+// Clamps current editor act index into [0, clamp(num_acts, 1, max_acts) - 1] before RebuildScene (BUG-1696).
+inline int clamp_editor_act(int act, int num_acts, int max_acts = 8)
+{
+    int clamped_count = std::clamp(num_acts, 1, std::max(1, max_acts));
+    return std::clamp(act, 0, clamped_count - 1);
+}
+
+// Bounded multi-stream blob reassembler keyed by (sender_slot, blob_kind) so 3-4p concurrent edits and
+// interleaved BLOB_RESOURCE / BLOB_TERRAFORM transfers never reset or corrupt each other (BUG-1697).
+struct MultiBlobAssembler {
+    static constexpr size_t kMaxStreams = 16;
+
+    struct StreamEntry {
+        BlobAssembler assembler;
+        uint64_t last_touch = 0;
+    };
+
+    std::map<uint16_t, StreamEntry> streams;
+    uint64_t touch_seq = 0;
+
+    static uint16_t stream_key(uint8_t sender_slot, uint8_t blob_kind)
+    {
+        return (uint16_t)(((uint16_t)sender_slot << 8) | (uint16_t)blob_kind);
+    }
+
+    void clear()
+    {
+        streams.clear();
+        touch_seq = 0;
+    }
+
+    void reset() { clear(); }
+
+    size_t active_streams() const { return streams.size(); }
+
+    void erase_sender(uint8_t sender_slot)
+    {
+        for (auto it = streams.begin(); it != streams.end();) {
+            if ((uint8_t)(it->first >> 8) == sender_slot)
+                it = streams.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    bool push(uint8_t sender_slot, const BlobChunk& c, std::vector<uint8_t>& out_blob)
+    {
+        out_blob.clear();
+        if (c.blob_id == 0 || (c.blob_kind != BLOB_RESOURCE && c.blob_kind != BLOB_TERRAFORM) ||
+            c.chunk_total == 0 || c.chunk_total > kMaxBlobChunks || c.chunk_idx >= c.chunk_total ||
+            c.total_bytes == 0 || c.total_bytes > kMaxBlobBytes || c.data.empty())
+            return false;
+
+        uint16_t key = stream_key(sender_slot, c.blob_kind);
+        auto it = streams.find(key);
+        if (it == streams.end()) {
+            if (streams.size() >= kMaxStreams) {
+                auto victim = streams.begin();
+                for (auto cur = streams.begin(); cur != streams.end(); ++cur) {
+                    if (cur->second.last_touch < victim->second.last_touch)
+                        victim = cur;
+                }
+                streams.erase(victim);
+            }
+            it = streams.emplace(key, StreamEntry{}).first;
+        }
+        it->second.last_touch = ++touch_seq;
+        if (!it->second.assembler.push(c, out_blob))
+            return false;
+        streams.erase(it);
         return true;
     }
 };
