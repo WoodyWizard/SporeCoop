@@ -282,8 +282,9 @@ inline bool sw_borrow_needed(bool same_civ, uint32_t dst_begin, uint32_t dst_end
     return !same_civ && !sw_vec_valid(dst_begin, dst_end, min_bytes) && sw_vec_valid(src_begin, src_end, min_bytes);
 }
 
-// ---------------- BUG-1581: Capital siege softlock guard & vanilla diplomatic gift validation ----------------
-constexpr uint32_t kEventCivDiplomaticGift = 0x0526E4FBu; // verified at SporeApp.exe 0x00DCA96C
+// ---------------- BUG-1581 / BUG-1639: Capital siege softlock guard & vanilla diplomatic gift validation ----------------
+constexpr uint32_t kEventCivDiplomaticGift = 0x0526E4F2u; // comm-screen Give Gift / Pay Tribute (FUN_00CFF010)
+constexpr uint32_t kEventCivBribeDerrick = 0x0526E4FBu;   // hostile spice-derrick bribe/steal (FUN_00DCA740)
 constexpr float kCapitalHallMinHpRatio = 0.25f;
 constexpr int kCapitalMinProtectedBuildings = 2;
 
@@ -994,6 +995,48 @@ inline const char* classify_civ_color(float r, float g, float b)
     return "Pink";
 }
 
+inline const char* classify_civ_color_ru(float r, float g, float b)
+{
+    const char* en = classify_civ_color(r, g, b);
+    if (!en || !en[0])
+        return "";
+    std::string s(en);
+    if (s == "Dark") return "Темная";
+    if (s == "White") return "Белая";
+    if (s == "Gray") return "Серая";
+    if (s == "Crimson") return "Багровая";
+    if (s == "Red") return "Красная";
+    if (s == "Brown") return "Коричневая";
+    if (s == "Orange") return "Оранжевая";
+    if (s == "Yellow") return "Желтая";
+    if (s == "Green") return "Зеленая";
+    if (s == "Teal") return "Бирюзовая";
+    if (s == "Blue") return "Синяя";
+    if (s == "Purple") return "Фиолетовая";
+    if (s == "Pink") return "Розовая";
+    return en;
+}
+
+inline int vehicle_design_specialty(uint32_t design_id)
+{
+    switch (design_id) {
+    case 0x7D433FADu: // Military Land
+    case 0x441CD3E6u: // Military Sea
+    case 0x8F963DCBu: // Military Air
+        return kCitySpecMilitary;
+    case 0x9AD7D4AAu: // Religious Land
+    case 0x449C040Fu: // Religious Sea
+    case 0x1F2A25B6u: // Religious Air
+        return kCitySpecReligious;
+    case 0xF670AA43u: // Economic Land
+    case 0x1A4E0708u: // Economic Sea
+    case 0x2A5147A9u: // Economic Air
+        return kCitySpecEconomic;
+    default:
+        return -1;
+    }
+}
+
 inline const char* civ_specialty_name(int specialty)
 {
     switch (specialty) {
@@ -1059,31 +1102,48 @@ struct CivNpcUiItem {
     bool can_smooth = false;
 };
 
-inline std::string format_civ_npc_label(const CivNpcSnapshot& s, int ordinal)
+inline std::string format_civ_npc_label_loc(const CivNpcSnapshot& s, int ordinal, bool ru)
 {
-    const char* col = s.has_color ? classify_civ_color(s.color_r, s.color_g, s.color_b) : "";
-    const char* spec = civ_specialty_name(s.specialty);
+    const char* col = s.has_color ? (ru ? classify_civ_color_ru(s.color_r, s.color_g, s.color_b)
+                                        : classify_civ_color(s.color_r, s.color_g, s.color_b))
+                                  : "";
+    const char* spec = ru ? civ_specialty_name_ru(s.specialty) : civ_specialty_name(s.specialty);
     std::string name;
     if (col[0] && spec[0])
         name = std::string(col) + " " + spec;
     else if (col[0])
-        name = std::string(col) + " Nation";
+        name = std::string(col) + (ru ? " нация" : " Nation");
     else if (spec[0])
-        name = std::string(spec) + " Nation #" + std::to_string(ordinal);
+        name = std::string(spec) + (ru ? " нация #" : " Nation #") + std::to_string(ordinal);
     else
-        name = "Nation #" + std::to_string(ordinal);
+        name = (ru ? "Нация #" : "Nation #") + std::to_string(ordinal);
 
     char tail[64];
     float rel = clamp_rel(s.viewer_rel);
     if (s.cities > 0) {
-        snprintf(tail, sizeof tail, " (%d %s, %+.1f)", s.cities, s.cities == 1 ? "city" : "cities", rel);
+        if (ru) {
+            const char* noun = (s.cities % 10 == 1 && s.cities % 100 != 11)
+                                   ? "город"
+                                   : ((s.cities % 10 >= 2 && s.cities % 10 <= 4 &&
+                                       (s.cities % 100 < 12 || s.cities % 100 > 14))
+                                          ? "города"
+                                          : "городов");
+            snprintf(tail, sizeof tail, " (%d %s, %+.1f)", s.cities, noun, rel);
+        } else {
+            snprintf(tail, sizeof tail, " (%d %s, %+.1f)", s.cities, s.cities == 1 ? "city" : "cities", rel);
+        }
     } else {
         snprintf(tail, sizeof tail, " (%+.1f)", rel);
     }
     return name + tail;
 }
 
-inline std::vector<CivNpcUiItem> build_civ_npc_ui_list(std::vector<CivNpcSnapshot> snaps, bool has_rival)
+inline std::string format_civ_npc_label(const CivNpcSnapshot& s, int ordinal)
+{
+    return format_civ_npc_label_loc(s, ordinal, false);
+}
+
+inline std::vector<CivNpcUiItem> build_civ_npc_ui_list(std::vector<CivNpcSnapshot> snaps, bool has_rival, bool ru = false)
 {
     std::sort(snaps.begin(), snaps.end(), [](const CivNpcSnapshot& a, const CivNpcSnapshot& b) {
         if (std::fabs(a.viewer_rel - b.viewer_rel) > 1e-3f)
@@ -1099,7 +1159,7 @@ inline std::vector<CivNpcUiItem> build_civ_npc_ui_list(std::vector<CivNpcSnapsho
         float rel = clamp_rel(s.viewer_rel);
         CivNpcUiItem item;
         item.npc_id = s.pol_id;
-        item.label = format_civ_npc_label(s, ord++);
+        item.label = format_civ_npc_label_loc(s, ord++, ru);
         item.allied = rel >= kNpcAllyThreshold;
         item.hostile = rel <= kNpcHostileThreshold;
         item.can_turn = has_rival && s.any_rival_turnable;
@@ -1160,11 +1220,13 @@ inline float player_relation_native_score(rivals::Relation r)
     return (r == rivals::Relation::Ally) ? 8.0f : (r == rivals::Relation::War ? -8.0f : 0.0f);
 }
 
-// Native Civ comm-screen hostility/war events (FUN_00cff010: insult, threaten, declare war)
-// that should unilaterally declare Rivals War when used against a Neutral rival player.
+// Native Civ comm-screen hostility/war events (FUN_00cff010: insult, demand tribute/threaten, declare war,
+// broken alliance, superweapon hostility 0x05776D99) that unilaterally declare Rivals War when used against a
+// Neutral rival player. Note: 0x0526E4E5 is Compliment (positive) and must never declare war (BUG-1639/BUG-1664).
 inline bool is_native_civ_war_event(uint32_t event_id)
 {
-    return event_id == 0x0526E4FEu || event_id == 0x0526E50Eu || event_id == 0x0526E4E5u;
+    return event_id == 0x0526E4FEu || event_id == 0x0526E50Eu || event_id == 0x0526E512u || event_id == 0x05ADB0AAu ||
+           event_id == 0x05776D99u;
 }
 
 inline StageWinEval evaluate_stage_win(const CityCounts& c)

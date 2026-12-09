@@ -4,6 +4,7 @@
 #include "civ_internal.h"
 #include "civ_rivals.h"
 #include "civ_wallet.h"
+#include "i18n.h"
 #include "net/compat.h"
 #include "own_world.h"
 #include "rivals.h"
@@ -589,7 +590,7 @@ static void movie_tick()
                     return;
                 thiscall<void>(end, cm);
                 g_n.captions_closed++;
-                if (C.notice)
+                if (C.notice && !civ_rivals::active())
                     C.notice("the caption closed by itself: the world goes on");
             },
             nullptr);
@@ -598,7 +599,7 @@ static void movie_tick()
         return;
     g_movie = on;
     g_movie_since = on ? now : 0;
-    if (on && C.notice)
+    if (on && C.notice && !civ_rivals::active())
         C.notice(C.sess->name_of(C.sess->my_id()) + " watches a cinematic: the world waits for the OK" +
                  (g_fix_caption && g_caption_armed > 0 && C.sess->players().size() >= 2 ? " (or " + std::to_string((int)g_caption_wait) + " s)" : ""));
 }
@@ -1137,21 +1138,22 @@ void* host_buy(void* city, int loco)
 {
     bool riv = civ_rivals::active();
     void* civ = (riv && city) ? F<void*>(city, kCityCiv) : player_civ();
-    g_buy_fail = "no such city";
+    g_buy_fail = i18n::tr("no such city", "город не найден");
     if (!civ || !city)
         return nullptr;
     bool direct_guest = riv && civ != player_civ(); // BUG-1555: guest civ has mIsPlayer==0 on host (SpendMoney refills NPC budget)
     int purpose = F<int>(city, kCitySpecialty);
-    g_buy_fail = "no vehicle slot left";
+    g_buy_fail = i18n::tr("no vehicle slot left", "нет свободных слотов техники");
     if (thiscall<int>(a_SlotsLeft, civ, purpose) <= 0)
         return nullptr;
     float cost = thiscall<float>(a_VehicleCost, civ, purpose, loco);
     civ_wallet::PayAs pay(riv ? -1 : g_pending_owner); // BUG-1468: Together own-money; Rivals uses the player's own cCivilization
-    g_buy_fail = (riv || pay.paying()) ? "not enough money of your own" : "not enough money";
+    g_buy_fail = (riv || pay.paying()) ? i18n::tr("not enough money of your own", "недостаточно спорлингов")
+                                       : i18n::tr("not enough money", "недостаточно спорлингов");
     float avail = direct_guest ? civ_rivals::civ_money(civ) : thiscall<float>(a_GetMoney, civ);
     if (!civlogic::can_pay(avail, cost))
         return nullptr;
-    g_buy_fail = "the city cannot build it";
+    g_buy_fail = i18n::tr("the city cannot build it", "город не может построить эту технику");
     uint32_t* key = thiscall<uint32_t*>(a_DesignKey, civ, skg::cdecl_call<int>(a_DesignId, purpose, loco));
     if (!key)
         return nullptr;
@@ -1528,7 +1530,7 @@ void host_command(uint8_t from, net::Reader& r)
             // the guest's button was enabled (its own count of vehicles may differ for a moment):
             // tell that player why nothing comes
             net::Writer nw;
-            nw.str8(std::string("no vehicle: ") + g_buy_fail);
+            nw.str8(std::string(i18n::tr("no vehicle: ", "техника не построена: ")) + g_buy_fail);
             C.sess->send_reliable_to(from, net::MSG_NOTICE, nw);
             g_n.buys_refused++;
             return reject();

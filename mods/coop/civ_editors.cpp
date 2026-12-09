@@ -28,9 +28,11 @@
 #include <deque>
 
 #include "civ_rivals.h"
+#include "civ_rivals_logic.h"
 #include "designs.h"
 #include "fixes.h"
 #include "game.h"
+#include "i18n.h"
 #include "lifecycle.h"
 #include "modes.h"
 #include "own_world.h"
@@ -181,6 +183,30 @@ bool take_editor(uint32_t id, const uint32_t key[3])
     return true;
 }
 
+static bool rivals_owns_vehicle_specialty(uint32_t did)
+{
+    int spec = civ_rivals_logic::vehicle_design_specialty(did);
+    if (spec < 0)
+        return true; // buildings / non-specialty design
+    void* mc = civ_rivals::my_civ();
+    if (!mc || !R(mc, 0xA4))
+        return true;
+    auto b = F<void**>(mc, 0x9C);
+    auto e = F<void**>(mc, 0xA0);
+    if (!b || e < b || (size_t)(e - b) > 64)
+        return true;
+    bool any_city = false;
+    for (void** p = b; p < e; ++p) {
+        void* city = *p;
+        if (!city || !R(city, 0x544))
+            continue;
+        any_city = true;
+        if (F<int>(city, 0x540) == spec)
+            return true;
+    }
+    return !any_city;
+}
+
 // ---- the planner's apply: the shared civilization's design entry (skipped for our own work)
 static void SK_THISCALL h_Apply(void* planner, uint32_t id, const uint32_t* key)
 {
@@ -188,14 +214,21 @@ static void SK_THISCALL h_Apply(void* planner, uint32_t id, const uint32_t* key)
         o_Apply(planner, id, key);
         return;
     }
-    // BUG-1581: in Civ Rivals, the guest controls its own rival cCivilization (not the host's shared one).
-    // Apply the design natively to the guest's own nation so vehicle buttons & previews stay populated, AND
-    // queue it to the species line (when own_mode is on) so the host applies the same design to the guest's nation.
+    // BUG-1581 / BUG-1679 / BUG-1690: in Civ Rivals, the guest controls its own rival cCivilization (not the host's
+    // shared one). Apply the design natively to the guest's own nation and queue for host sync even under
+    // creature.mode host; block vehicle design slots for specialties this nation does not own.
     if (civ_rivals_return()) {
+        if (!rivals_owns_vehicle_specialty(id)) {
+            H->log(M, SK_INFO, "civedit: Civ Rivals guest skipped mismatched vehicle specialty design %08X (BUG-1690)",
+                   id);
+            coop_core::feed(i18n::tr("That vehicle design does not match any of your cities' specialties.",
+                                     "Этот дизайн техники не подходит по специализации ни одному из ваших городов."));
+            return;
+        }
         o_Apply(planner, id, key);
-        if (key[0] && species::own_mode())
+        if (key[0])
             queue(false, id, key);
-        H->log(M, SK_INFO, "civedit: Civ Rivals guest applied own design %08X = %08X and queued for host sync (BUG-1581)",
+        H->log(M, SK_INFO, "civedit: Civ Rivals guest applied own design %08X = %08X and queued for host sync (BUG-1581/1679)",
                id, key[0]);
         return;
     }
@@ -260,10 +293,21 @@ static int SK_THISCALL h_PlannerMsg(void* planner, uint32_t msg, void* data)
         uint32_t mine[3] = {e.v[0], e.v[1], e.v[2]};
         uint32_t old[3] = {was ? was->v[0] : 0u, was ? was->v[1] : 0u, was ? was->v[2] : 0u};
         if (civ_rivals::active()) {
-            // BUG-1581: in Civ Rivals keep the guest's Sporepedia pick on its own rival nation and ship to host.
-            if (species::own_mode() && (mine[1] == kBuildingType || mine[1] == kVehicleType))
+            // BUG-1581 / BUG-1679 / BUG-1690: in Civ Rivals keep the guest's Sporepedia pick on its own rival nation
+            // and ship to host (even under creature.mode host), reverting mismatched vehicle specialty picks.
+            if (!rivals_owns_vehicle_specialty(e.key)) {
+                if (old[0])
+                    thiscall<void>(a_SetDesign, civ, e.key, (const uint32_t*)old);
+                else if (uint32_t* p = (uint32_t*)designs::civ_design(e.key))
+                    memset(p, 0, 12);
+                H->log(M, SK_INFO,
+                       "civedit: Civ Rivals guest reverted mismatched vehicle specialty pick %08X for design %08X (BUG-1690)",
+                       mine[0], e.key);
+                continue;
+            }
+            if (mine[1] == kBuildingType || mine[1] == kVehicleType)
                 queue(false, e.key, mine);
-            H->log(M, SK_INFO, "civedit: Civ Rivals guest Sporepedia pick %08X for design %08X kept & queued (BUG-1581)",
+            H->log(M, SK_INFO, "civedit: Civ Rivals guest Sporepedia pick %08X for design %08X kept & queued (BUG-1581/1679)",
                    mine[0], e.key);
             continue;
         }
@@ -291,7 +335,7 @@ static int SK_THISCALL h_CivMsg(void* listener, uint32_t msg, void* data)
         return o_CivMsg(listener, msg, data);
     uint8_t& cancelled = F<uint8_t>(data, 0x44);
     const uint32_t* k = &F<uint32_t>(data, 0x18);
-    if (!cancelled && k[0] && k[1] == kCreatureType && species::own_mode())
+    if (!cancelled && k[0] && k[1] == kCreatureType && (species::own_mode() || civ_rivals_return()))
         queue(true, 0, k);
     if (civ_rivals_return()) {
         // In Civ Rivals, do not cancel Guest's Civ Outfitter result; update Guest's own rival cCivilization
@@ -433,7 +477,7 @@ void tick(double now)
     }
     if (m != modes::kCiv)
         return; // (after the editor: the creation is in My Creations by then)
-    if (designs::g_own_offline_fix && !species::own_ready())
+    if (designs::g_own_offline_fix && !species::own_ready() && !civ_rivals_return())
         return; // BUG-1298: the host's stored row first (a set before it would make the line ignore it)
     g_held_told = 0;
     Take& t = g_takes.front();
@@ -448,12 +492,21 @@ void tick(double now)
         g_take_failed++;
     H->log(M, ok ? SK_INFO : SK_WARN, "civedit: our own %s %08X (design %08X) %s (BUG-1275)", t.outfit ? "Civ outfit" : "design",
            t.key.instance, t.id, ok ? "is in our species line" : "could not be taken: the line refused it");
-    if (ok)
-        coop_core::feed(t.outfit ? "your Civ outfit is yours: your cities' citizens wear it on every game"
-                                 : "your new design is yours: your cities and vehicles show it on every game "
-                                   "(the civilization's designs stay the host's)");
-    else
-        coop_core::feed("your design could not be shared with the other players");
+    if (ok) {
+        if (civ_rivals::active() || civ_rivals_return()) {
+            coop_core::feed(t.outfit
+                                ? i18n::tr("Your Civ outfit is saved to your nation.",
+                                           "Ваш костюм этапа Цивилизации сохранен для вашей нации.")
+                                : i18n::tr("Your new design is saved to your nation and synced to all players.",
+                                           "Ваш новый дизайн сохранен для вашей нации и отправлен всем игрокам."));
+        } else {
+            coop_core::feed(t.outfit ? "your Civ outfit is yours: your cities' citizens wear it on every game"
+                                     : "your new design is yours: your cities and vehicles show it on every game "
+                                       "(the civilization's designs stay the host's)");
+        }
+    } else
+        coop_core::feed(i18n::tr("Your design could not be shared with the other players.",
+                                 "Не удалось отправить ваш дизайн другим игрокам."));
     if (ok && designs::g_own_offline_fix)
         g_unacked.push_back(t);
     g_done.push_back({t.outfit, t.id, t.key, ok});

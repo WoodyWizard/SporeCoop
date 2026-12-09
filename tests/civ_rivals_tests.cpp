@@ -892,12 +892,40 @@ static void test_expansion_sites_and_draft_defer_and_player_rel()
     assert(player_relation_native_score(rivals::Relation::Neutral) == 0.0f);
     assert(player_relation_native_score(rivals::Relation::War) == -8.0f);
 
-    // 6. Native Civ comm-screen war/hostility event classifier.
-    assert(is_native_civ_war_event(0x0526E4FEu));
-    assert(is_native_civ_war_event(0x0526E50Eu));
-    assert(is_native_civ_war_event(0x0526E4E5u));
-    assert(!is_native_civ_war_event(0x0526E4FBu)); // diplomatic gift
+    // 6. Native Civ comm-screen war/hostility event classifier (BUG-1639 / BUG-1664).
+    assert(is_native_civ_war_event(0x0526E4FEu)); // insult
+    assert(is_native_civ_war_event(0x0526E50Eu)); // demand tribute / threaten
+    assert(is_native_civ_war_event(0x0526E512u)); // declare war
+    assert(is_native_civ_war_event(0x05ADB0AAu)); // broken alliance
+    assert(is_native_civ_war_event(0x05776D99u)); // superweapon hostility
+    assert(!is_native_civ_war_event(0x0526E4E5u)); // Compliment (positive, BUG-1639)
+    assert(!is_native_civ_war_event(kEventCivDiplomaticGift));
+    assert(!is_native_civ_war_event(kEventCivBribeDerrick));
+    assert(kEventCivDiplomaticGift == 0x0526E4F2u);
+    assert(kEventCivBribeDerrick == 0x0526E4FBu);
     assert(!is_native_civ_war_event(0x0530CF07u)); // raw delta
+
+    // 7. Localized RU NPC labels (BUG-1694) and vehicle design specialty mapping (BUG-1690).
+    CivNpcSnapshot ru_s;
+    ru_s.pol_id = 0x1234;
+    ru_s.specialty = kCitySpecMilitary;
+    ru_s.cities = 2;
+    ru_s.has_color = true;
+    ru_s.color_r = 0.9f;
+    ru_s.color_g = 0.1f;
+    ru_s.color_b = 0.1f;
+    ru_s.viewer_rel = 1.5f;
+    std::string ru_lbl = format_civ_npc_label_loc(ru_s, 1, true);
+    assert(ru_lbl.find("Красная") != std::string::npos);
+    assert(ru_lbl.find("Военная") != std::string::npos);
+    assert(ru_lbl.find("2 города") != std::string::npos);
+
+    assert(vehicle_design_specialty(0x7D433FADu) == kCitySpecMilitary);
+    assert(vehicle_design_specialty(0x441CD3E6u) == kCitySpecMilitary);
+    assert(vehicle_design_specialty(0x8F963DCBu) == kCitySpecMilitary);
+    assert(vehicle_design_specialty(0x9AD7D4AAu) == kCitySpecReligious);
+    assert(vehicle_design_specialty(0xF670AA43u) == kCitySpecEconomic);
+    assert(vehicle_design_specialty(0x4E3F7777u) == -1);
 }
 
 int main()

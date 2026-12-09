@@ -775,8 +775,8 @@ int SK_THISCALL h_VTakeDamage(void* s, float d, uint32_t pol, int t, const void*
                 }
             }
         }
-        // WP-D1 (BUG-1473): all.party_difficulty between the players' vehicles and the NPCs'
-        if (!is_ff_hit) {
+        // WP-D1 (BUG-1473) / BUG-1680: all.party_difficulty applies in Together only, never in Civ Rivals
+        if (!is_ff_hit && !civ_rivals::active()) {
             party::Side vs = !v ? party::Side::Other : v.h->owner < net::kMaxPlayers ? party::Side::Player : party::Side::Npc;
             party::Side as = ap < net::kMaxPlayers ? party::Side::Player : a ? party::Side::Npc : party::Side::Other;
             d = party::hit(d, vs, as);

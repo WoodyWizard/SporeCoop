@@ -1500,8 +1500,12 @@ static SpendMoney_t o_SpendMoney;
 static void SK_THISCALL h_SpendMoney(void* civ, float amount)
 {
     o_SpendMoney(civ, amount);
-    if (!g_applying && civ && amount > 0.0f && civ_rivals::active() && civ == civ_rivals::my_civ())
-        civ_rivals::note_local_spend(civ, amount);
+    if (!g_applying && civ && amount > 0.0f && civ_rivals::active()) {
+        if (civ == civ_rivals::my_civ())
+            civ_rivals::note_local_spend(civ, amount);
+        if (is_host() && civ_rivals::player_of_pol(pol_of(civ)) >= 0)
+            civ_rivals::host_mark_assign_dirty();
+    }
 }
 
 // BUG-1581: guest rival civilizations have mIsPlayer (+0x89) == 0 on host, which causes VehicleSlotsLeft (0x00BF2240 ->
@@ -1801,8 +1805,9 @@ static void SK_THISCALL h_CityBuy(void* city, uint32_t pol, float price)
                               own_world::elsewhere())) { // (BUG-1478, H5-2: also hold away city-buy as CMD_BUYCITY)
         int ci = host_index_of_city(city);
         if (ci < 0) {
-            if (C.notice)
-                C.notice("this city is not in the host's game: not bought");
+            if (C.feed)
+                C.feed(i18n::tr("this city is not in the host's game: not bought",
+                                "этого города нет в игре хоста: покупка отменена"));
             return;
         }
         if (local_play())
@@ -2044,8 +2049,13 @@ uint8_t player_of_combatant(void* att)
     return 0xFF;
 }
 
-// F3 (BUG-0768): civ.roles off: nobody has a role, no role bonus
-uint8_t role(uint8_t p) { return C.role_of && p != 0xFF && settings::on(settings::kCivRoles) ? C.role_of(p) : 0; }
+// F3 (BUG-0768) / BUG-1680: civ.roles off or Civ Rivals active: nobody has a Governor role, no role bonus
+uint8_t role(uint8_t p)
+{
+    if (civ_rivals::active())
+        return 0;
+    return C.role_of && p != 0xFF && settings::on(settings::kCivRoles) ? C.role_of(p) : 0;
+}
 
 // BUG-0899: Civ friendly fire (all.friendly_fire)
 bool g_fix_civ_ff = true;
@@ -2169,9 +2179,8 @@ static int b_damage(BTakeDamage_t orig, void* self, float dmg, uint32_t pol, int
         dmg *= 1.25f;
         g_n.military_hits++;
     }
-    // WP-D1 (BUG-1473): all.party_difficulty: a player's vehicle hits a building (the players share one nation: an NPC's).
-    // An NPC's hit on the players' buildings keeps the game's damage (the building's owner is not read here)
-    if (p < net::kMaxPlayers && !is_ff_hit)
+    // WP-D1 (BUG-1473) / BUG-1680: all.party_difficulty applies in Together only, never in Civ Rivals
+    if (p < net::kMaxPlayers && !is_ff_hit && !civ_rivals::active())
         dmg = party::player_hits_npc(dmg);
     uint8_t prev = g_hit_by;
     size_t mark = game::swap_open(game::swap_undo_u8, &g_hit_by, prev, "capture attribution"); // BUG-0110
@@ -4568,7 +4577,7 @@ int own_selected(bool* is_city)
 
 int give_selected(uint8_t to)
 {
-    if (!active() || to == C.sess->my_id())
+    if (!active() || civ_rivals::active() || to == C.sess->my_id())
         return 0;
     std::vector<uint16_t> v;
     int city;

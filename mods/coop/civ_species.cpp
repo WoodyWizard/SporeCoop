@@ -19,6 +19,7 @@
 // `creature.mode` host (F5) keeps today's behaviour (every city the civilization's species).
 // `coop.fix civ.own_species off`: every city the civilization's species (0.7.15).
 #include "civ_internal.h"
+#include "civ_rivals.h"
 #include "species_line.h"
 
 namespace civ {
@@ -90,12 +91,17 @@ static uint8_t city_owner_now(void* city)
 }
 
 static bool own_mode() { return g_fix_own_species && species::own_mode(); }
-// BUG-1315: the world's species of Civ for the save's key filter: the player civilization's
+// BUG-1315 / BUG-1675: the world's species of Civ for the save's key filter: always use the original
+// host civilization (orig_player_civ_ptr in Civ Rivals) so a Guest's swapped my_civ never leaks into saves.
 static bool g_world_reg = species::set_world_species(species::Stage::Civ, []() -> creations::Key {
-    void* pc = game::mode_id() == modes::kCiv ? player_civ() : nullptr;
-    if (!pc || IsBadReadPtr((uint8_t*)pc + kCivSpeciesKey, 12))
+    if (game::mode_id() != modes::kCiv)
         return {};
-    auto& k = F<skg::ResourceKey>(pc, kCivSpeciesKey);
+    const void* pc = civ_rivals::orig_player_civ_ptr();
+    if (!pc)
+        pc = player_civ();
+    if (!pc || IsBadReadPtr((const uint8_t*)pc + kCivSpeciesKey, 12))
+        return {};
+    auto& k = *(const skg::ResourceKey*)((const uint8_t*)pc + kCivSpeciesKey);
     return {k.instance, k.type, k.group};
 });
 // a change of a player's line: its profile is looked up again at the next check
@@ -269,8 +275,11 @@ static void species_save_start()
     if (g_fix_own_species_save && a_CitySpecies) {
         uint32_t m = game::mode_id();
         if (m == modes::kCiv) {
-            if (void* pc = player_civ())
-                world = F<skg::ResourceKey>(pc, kCivSpeciesKey);
+            const void* pc = civ_rivals::orig_player_civ_ptr();
+            if (!pc)
+                pc = player_civ();
+            if (pc && !IsBadReadPtr((const uint8_t*)pc + kCivSpeciesKey, 12))
+                world = *(const skg::ResourceKey*)((const uint8_t*)pc + kCivSpeciesKey);
         } else if (m == modes::kSpace) {
             static uintptr_t a_emp = H ? H->sym("Simulator::GetPlayerEmpire") : 0;
             static uintptr_t a_emp_sp = H ? H->sym("Simulator::cEmpire::GetSpeciesProfile") : 0;
