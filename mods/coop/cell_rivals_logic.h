@@ -27,6 +27,7 @@ constexpr uint8_t kSubPvpKill = 16;          // victim guest -> host: rival cell
 constexpr uint8_t kSubFoodRollback = 17;     // host -> guest: chunk already eaten first by someone else, refund food
 constexpr uint8_t kSubRestoreProgress = 18;  // host -> guest: restore persisted Cell Rivals food & unlocked parts after rejoin (BUG-1603)
 constexpr uint8_t kSubPayoutAck = 19;        // guest -> host: ACK after applying Cell draft Creature DNA payout (EARLY-03)
+constexpr uint8_t kSubPvpMeat = 20;          // host -> guests in solo pool: spawn rival PvP kill meat locally (BUG-1649)
 
 // Operations carried by wire::rivals_faction::SK_DRAFT_APPLY (7) for Stage::Cell.
 constexpr uint8_t kDraftOpUnlockPart = 1; // u32 part_idx (0..12)
@@ -180,14 +181,14 @@ inline bool allow_poison_cloud_pvp(bool cell_rivals_active, uint8_t victim_id, b
     return can_pvp_any_now;
 }
 
-// BUG-1552 / B10.3: during Cell Rivals when host and guest world scales diverge past 1 growth tier (>3.5x; Spore
-// scales worldScale ~3x per tier: 0.5 -> 1.5 -> 5.0 -> 15.0 ...), stop mirroring over-scaled host cells and let the
-// guest play its own size-tier local pool so small cells drop meat and giant host-tier predators do not hunt a tiny
-// guest, while 1-tier-apart players (~3x) can still PvP and share loot.
-constexpr float kScaleDivergeHigh = 3.5f;
-constexpr float kScaleDivergeLow = 0.28f;
-constexpr float kScaleConvergeHigh = 2.0f;
-constexpr float kScaleConvergeLow = 0.50f;
+// BUG-1552 / BUG-1686: during Cell Rivals when host and guest world scales diverge by a growth tier (>2.2x or <0.45x;
+// Spore scales worldScale ~3x per tier: 0.5 -> 1.5 -> 5.0 -> 15.0 ...), stop mirroring over-scaled host cells and let
+// the guest play its own size-tier local pool so small cells drop edible meat and giant host-tier chunks never cause
+// 0-DNA bites or late rollbacks, while same-tier scale lag (~1.37x) stays shared.
+constexpr float kScaleDivergeHigh = 2.2f;
+constexpr float kScaleDivergeLow = 0.45f;
+constexpr float kScaleConvergeHigh = 1.5f;
+constexpr float kScaleConvergeLow = 0.67f;
 
 inline bool scale_diverged(float host_scale, float own_scale)
 {
@@ -649,12 +650,14 @@ inline bool read_draft_apply(net::Reader& r, DraftApplyMsg& out)
 
 struct FoodRollbackMsg {
     int32_t delta = 0; // negative food refund (-999..-1)
+    bool plant = false; // BUG-1686: preserve diet axis on late food rollback
 };
 
-inline void write_food_rollback(net::Writer& w, int32_t delta)
+inline void write_food_rollback(net::Writer& w, int32_t delta, bool plant = false)
 {
     int32_t clamped = std::clamp(delta, -999, -1);
     w.u32((uint32_t)clamped);
+    w.u8(plant ? 1u : 0u);
 }
 
 inline bool read_food_rollback(net::Reader& r, FoodRollbackMsg& out)
@@ -663,6 +666,7 @@ inline bool read_food_rollback(net::Reader& r, FoodRollbackMsg& out)
     if (!r.ok() || d >= 0 || d < -999)
         return false;
     out.delta = d;
+    out.plant = (r.left() >= 1) ? (r.u8() != 0) : false;
     return true;
 }
 

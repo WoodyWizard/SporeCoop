@@ -1271,8 +1271,13 @@ void SK_CDECL h_SpawnLoot(void* res, void* key, void* query, void* pos, float si
         uint32_t after = pool_live();
         if (after > before)
             g_n.loot_cells += after - before;
-        if (guest_local_loot)
-            note_guest_local_loot(mine ? buf : out, mine ? n : (nout ? *nout : 0));
+        if (guest_local_loot) {
+            const uint32_t* spawned_cells = mine ? buf : out;
+            int spawned_n = mine ? n : (nout ? *nout : 0);
+            note_guest_local_loot(spawned_cells, spawned_n);
+            if (rivals_active())
+                note_rivals_local_loot(spawned_cells, spawned_n);
+        }
         double now = H->time_seconds();
         for (int i = 0; i < n && i < cap; i++)
             g_loot_recent.push_back({buf[i], now});

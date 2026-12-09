@@ -82,9 +82,19 @@ COOP_FIX("cell.mate_copy_safe", "BUG-1432", g_fix_mate_copy_safe,
 unsigned g_mate_copy_refused; // tests: attacks on a copy refused
 bool mate_copy_cell(const uint8_t* c)
 {
-    if (!g_fix_mate_copy_safe || !c || g_copies.empty() || !is_host() || !in_cell())
+    if (!g_fix_mate_copy_safe || !c || !in_cell())
         return false;
-    return is_mate_copy(F<uint32_t>((uint8_t*)c, 0));
+    uint32_t idx = F<uint32_t>((uint8_t*)c, 0);
+    if (is_host())
+        return !g_copies.empty() && is_mate_copy(idx);
+    if (is_guest()) {
+        auto it = g_host_of.find(idx);
+        if (it == g_host_of.end())
+            return false;
+        auto m = g_mirrors.find(it->second);
+        return m != g_mirrors.end() && m->second.mate;
+    }
+    return false;
 }
 bool mate_copy_refuse(const uint8_t* c)
 {
@@ -94,11 +104,125 @@ bool mate_copy_refuse(const uint8_t* c)
     return true;
 }
 
-// host: a guest's MSG_CELL_MATE (in Cell with an avatar)
+static void play_partner_call_wave(int pid)
+{
+    if (!in_cell())
+        return;
+    if (uint8_t* pc = puppet_cell(pid)) {
+        if (F<uint32_t>(pc, 0x248)) {
+            if (a_CellPlayAnim)
+                skg::cdecl_call<float>(a_CellPlayAnim, pc, 0, 0x43, F<int>(pc, 0x1B0));
+            F<uint8_t>(pc, 0x18B) = 1;
+        }
+    }
+    if (is_host()) {
+        if (uint32_t midx = mate_copy_of(pid))
+            if (uint8_t* mc = modes::cell_at(midx))
+                F<uint8_t>(mc, 0x18B) = 1;
+    }
+}
+
+void mate_send_call_wave()
+{
+    if (!C.sess || !C.sess->connected() || !in_cell())
+        return;
+    if (is_guest() && not_host_world())
+        return;
+    net::Writer w;
+    w.u8(2);
+    w.u8(C.sess->my_id());
+    if (is_host())
+        C.sess->broadcast_reliable(net::MSG_CELL_MATE, w);
+    else
+        C.sess->send_reliable_to(0, net::MSG_CELL_MATE, w);
+}
+
+void send_cell_interact(uint8_t sub_kind, uint32_t hidx, uint32_t part_a, uint32_t part_b,
+                        const float hit_pos[3], const float normal[3])
+{
+    if (!is_guest() || !C.sess || !C.sess->connected() || !in_cell() || not_host_world())
+        return;
+    net::Writer w;
+    w.u8(3);
+    w.u8(sub_kind);
+    w.u32(hidx);
+    w.u32(part_a);
+    w.u32(part_b);
+    for (int i = 0; i < 3; i++)
+        w.f32(hit_pos && std::isfinite(hit_pos[i]) ? hit_pos[i] : 0.f);
+    for (int i = 0; i < 3; i++)
+        w.f32(normal && std::isfinite(normal[i]) ? normal[i] : 0.f);
+    w.f32(world_scale());
+    C.sess->send_reliable_to(0, net::MSG_CELL_MATE, w);
+}
+
+// host/guest: MSG_CELL_MATE (kind 0/1: guest mate copy; kind 2: mating call heart wave; kind 3: ExecuteInteraction relay)
 void mate_in(int from, net::Reader& r)
 {
     uint8_t kind = r.u8();
-    if (!r.ok() || !is_host())
+    if (!r.ok())
+        return;
+    if (kind == 2) { // BUG-1656: mating call acoustic heart wave
+        uint8_t pid = r.u8();
+        if (!r.ok())
+            return;
+        if (is_host()) {
+            if (from == 0 || pid != (uint8_t)from)
+                return;
+            net::Writer w;
+            w.u8(2);
+            w.u8(pid);
+            C.sess->broadcast_reliable(net::MSG_CELL_MATE, w, from);
+            play_partner_call_wave(pid);
+        } else if (is_guest() && from == 0 && C.sess && pid != C.sess->my_id()) {
+            play_partner_call_wave(pid);
+        }
+        return;
+    }
+    if (kind == 3) { // BUG-1656: guest ExecuteInteraction relay (0x06 spike bud, 0x14 epic weak part, 0x15 special grab)
+        if (!is_host() || from <= 0 || !in_cell() || guest_knocked_out((uint32_t)from))
+            return;
+        uint8_t sub_kind = r.u8();
+        uint32_t hidx = r.u32();
+        uint32_t part_a = r.u32();
+        uint32_t part_b = r.u32();
+        float hit_pos[3], normal[3];
+        for (int i = 0; i < 3; i++)
+            hit_pos[i] = r.f32();
+        for (int i = 0; i < 3; i++)
+            normal[i] = r.f32();
+        float g_scale = r.f32();
+        if (!r.ok())
+            return;
+        if (g_fix_elsewhere_spend && own_world::peer_elsewhere((uint8_t)from))
+            return;
+        uint8_t* pc = puppet_cell(from);
+        uint8_t* vic = modes::cell_at(hidx);
+        if (!pc || !vic || vic == avatar() || modes::cell_is_puppet(vic) || mate_copy_refuse(vic) ||
+            (hidx && hidx == mate_idx()) || F<uint8_t>(vic, kDead) || F<uint8_t>(vic, kDying))
+            return;
+        float own_sc = world_scale();
+        if (cell_rivals_logic::scale_diverged(g_scale, own_sc))
+            return;
+        float k = (g_scale > 0.f && own_sc > 0.f && std::isfinite(g_scale)) ? (g_scale / own_sc) : 1.f;
+        for (int i = 0; i < 3; i++) {
+            if (std::isfinite(hit_pos[i]))
+                hit_pos[i] *= k;
+            else
+                hit_pos[i] = F<float>(vic, kPos + 4 * i);
+            if (!std::isfinite(normal[i]))
+                normal[i] = (i == 0) ? 1.f : 0.f;
+        }
+        if (sub_kind == 0x06 && a_SpikeBud) {
+            skg::cdecl_call<void>(a_SpikeBud, pc, vic, part_a, hit_pos, normal, 1.f / 30.f);
+        } else if (sub_kind == 0x14 && a_EpicWeakPart) {
+            skg::cdecl_call<void>(a_EpicWeakPart, pc, vic, part_a, part_b, normal);
+        } else if (sub_kind == 0x15 && a_SpecialGrab) {
+            skg::cdecl_call<bool>(a_SpecialGrab, pc, vic, part_a);
+        }
+        return;
+    }
+    if (!is_host())
         return;
     if (kind == 1 || !g_fix_partner_mate) {
         if (auto it = g_copies.find(from); it != g_copies.end()) {

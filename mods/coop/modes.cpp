@@ -1497,6 +1497,14 @@ void cell_forget()
     g_cell_pose.clear();
 }
 
+void cell_forget_one(void* c)
+{
+    if (!c)
+        return;
+    g_cell_ids.erase(c);
+    g_cell_pose.erase(c);
+}
+
 void cell_destroy(uint32_t idx)
 {
     // DestroyCell(idx, spawnLoot, float, int): the game's own removal (setting hp 0 does not remove)
@@ -1715,6 +1723,14 @@ static void cell_drive(void* cp, const net::PlayerState& s_in, drive::State&, do
     *(int*)(c + 0x220) = -1; // nor flee
     *(int*)(c + 0x244) = 6;
     *(bool*)(c + 0x111) = true;
+    // BUG-1686: clear stale dead/dying flags on active puppets so a revived/respawned partner never
+    // leaves a dead corpse behind; hide the puppet while remote PF_DEAD is set (vanilla Rivals death).
+    if (!(s.flags & net::PF_DEAD)) {
+        *(uint8_t*)(c + 0x112) = 0;
+        *(uint8_t*)(c + 0x113) = 0;
+    } else {
+        *(float*)(c + 0xA4) = 0.f;
+    }
 }
 
 static bool cell_alive(void* cp)

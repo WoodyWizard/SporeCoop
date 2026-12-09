@@ -669,6 +669,33 @@ int main(int argc, char** argv)
     CHECK(!ko_on_cooldown(10.0, 40.0, false));
     CHECK(std::abs(ko_cooldown_left(15.0, 40.0, true) - 25.0) < 1e-6);
     CHECK(ko_cooldown_left(45.0, 40.0, true) == 0.0);
+    // BUG-1649: state_flags bit 7 marks mate cells so guests protect host's mate and other guests' mate copies
+    CHECK((state_flags(false, false, false, false, true) & kStateFlagMate) != 0);
+    CHECK((state_flags(false, false, false, false, false) & kStateFlagMate) == 0);
+    CHECK((state_flags(true, false, true, true, true) & (1 | 4 | 8 | kStateFlagMate)) == (1 | 4 | 8 | kStateFlagMate));
+    // BUG-1685: killer / War / recent FF attacker excluded from proximity auto-revive
+    CHECK(can_partner_revive(true, false, false, 100.0, -1.0, true));
+    CHECK(!can_partner_revive(true, true, false, 100.0, -1.0, true));   // partner KO
+    CHECK(!can_partner_revive(true, false, true, 100.0, -1.0, true));   // at War
+    CHECK(!can_partner_revive(true, false, false, 100.0, 95.0, true));  // recent FF attacker (< 15 s)
+    CHECK(can_partner_revive(true, false, false, 120.0, 95.0, true));   // FF hit expired (> 15 s)
+    CHECK(can_partner_revive(true, false, false, 100.0, 95.0, false));  // fix off -> legacy allows
+    CHECK(can_partner_revive(false, false, true, 100.0, 95.0, true));   // non-helper distance query
+    // BUG-1685: KO blocks all aggressive ExecuteInteraction kinds except push (1) and incoming poison (0x11)
+    CHECK(ko_blocks_exec_inter(true, true, 6, true));
+    CHECK(ko_blocks_exec_inter(true, true, 9, true));
+    CHECK(ko_blocks_exec_inter(true, true, 0x14, true));
+    CHECK(ko_blocks_exec_inter(true, true, 0x15, true));
+    CHECK(!ko_blocks_exec_inter(true, true, 1, true));
+    CHECK(!ko_blocks_exec_inter(true, true, 0x11, true));
+    CHECK(!ko_blocks_exec_inter(true, false, 6, true));
+    CHECK(!ko_blocks_exec_inter(false, true, 6, true)); // legacy only blocked 9/10
+    // BUG-1686: preserve_plant_food keeps herbivore/omnivore diet axis intact on food total updates
+    CHECK(preserve_plant_food(100, 100, 300, false) == 300); // pure herbivore stays 100% plant
+    CHECK(preserve_plant_food(100, 50, 300, false) == 150);  // 50/50 omnivore stays 50% plant
+    CHECK(preserve_plant_food(100, 0, 300, false) == 0);     // pure carnivore stays 0% plant
+    CHECK(preserve_plant_food(0, 0, 200, true) == 200);      // empty food herbivore gets plant
+    CHECK(preserve_plant_food(0, 0, 200, false) == 0);       // empty food carnivore gets meat
     if (g_fail) {
         printf("cell_tests: %d FAILED\n", g_fail);
         return 1;

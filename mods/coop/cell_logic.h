@@ -180,6 +180,51 @@ inline double ko_cooldown_left(double now, double cd_until, bool fix)
     return ko_on_cooldown(now, cd_until, fix) ? (cd_until - now) : 0.0;
 }
 
+// BUG-1685: exclude knocked-out partners, War enemies, and recent friendly-fire attackers from acting
+// as proximity revive helpers (prevents killing a player in FF/Rivals melee from auto-reviving them).
+constexpr double kFfReviveBlockSec = 15.0;
+inline bool can_partner_revive(bool helper, bool partner_ko, bool at_war, double now, double last_ff_hit_at, bool fix)
+{
+    if (!helper)
+        return true;
+    if (partner_ko)
+        return false;
+    if (!fix)
+        return true;
+    if (at_war)
+        return false;
+    if (std::isfinite(now) && std::isfinite(last_ff_hit_at) && last_ff_hit_at > 0.0 &&
+        (now - last_ff_hit_at) >= 0.0 && (now - last_ff_hit_at) < kFfReviveBlockSec)
+        return false;
+    return true;
+}
+
+// BUG-1685: while Knocked Out, block all aggressive/interactive ExecuteInteraction kinds where avatar is actor
+// (downgraded to kind 1 contact push), keeping only kind 1 (push) and 0x11 (incoming poison tick).
+inline bool ko_blocks_exec_inter(bool fix, bool downed, uint32_t kind, bool actor_is_avatar)
+{
+    if (!downed || !actor_is_avatar)
+        return false;
+    if (!fix)
+        return kind == 9u || kind == 10u;
+    return kind != 1u && kind != 0x11u;
+}
+
+// BUG-1686: preserve the player's plant/meat diet ratio when adjusting total food via set_food_total,
+// instead of passing plant=false which shifts herbivores and omnivores toward Carnivore.
+inline int preserve_plant_food(int cur_food, int cur_plant, int new_food, bool herb_only = false)
+{
+    if (new_food <= 0)
+        return 0;
+    if (cur_food > 0) {
+        int clamped_plant = std::clamp(cur_plant, 0, cur_food);
+        double ratio = (double)clamped_plant / (double)cur_food;
+        int want = (int)std::lround(ratio * (double)new_food);
+        return std::clamp(want, 0, new_food);
+    }
+    return herb_only ? new_food : 0;
+}
+
 // BUG-0160: a rotation matrix (row-major 3x3, a cell's +0x5C) as a quaternion. A zero or degenerate
 // matrix (a cell whose rotation is not written yet) gave (0, 0, 0.5, 0): the other side's
 // quat_to_mat drew the cell squashed to half its size. Fixed: the result is normalized, identity
@@ -544,10 +589,13 @@ inline float partner_scale_k(float theirs, float own)
 }
 
 // BUG-1513 (CELL-13): the flags of one cell of MSG_CELL_STATE: 1 dying, 2 dead, 4 a player's product, 8 the receiver's
-// own product (an older guest reads only 1, 2, 4)
-inline uint8_t state_flags(bool dying, bool dead, bool product, bool own_product)
+// own product (an older guest reads only 1, 2, 4); bit 7 (0x80, BUG-1649) marks a player's mate cell so guests never
+// collide with, bite, chunk-eat or swallow another player's mate.
+constexpr uint8_t kStateFlagMate = 0x80u;
+inline uint8_t state_flags(bool dying, bool dead, bool product, bool own_product, bool is_mate = false)
 {
-    return (uint8_t)((dying ? 1 : 0) | (dead ? 2 : 0) | (product ? 4 : 0) | (product && own_product ? 8 : 0));
+    return (uint8_t)((dying ? 1 : 0) | (dead ? 2 : 0) | (product ? 4 : 0) | (product && own_product ? 8 : 0) |
+                     (is_mate ? kStateFlagMate : 0));
 }
 
 // BUG-1514 (CELL-14): EatFood's shrink in place (0xE7DFDB): level L -> L - 1, target size times sizes[L-1] / sizes[L];

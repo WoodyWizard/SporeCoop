@@ -25,6 +25,9 @@ static double g_last_tut_goldie_at = 0.0;
 static void* g_last_tut_goldie_res = nullptr;
 static net::Vec3 g_last_tut_goldie_pos{};
 static std::unordered_set<uint32_t> g_tut_loot;
+// BUG-1686: TTL-protected local loot spawned on a guest in Cell Rivals (local kills / solo PvP meat drops)
+// so stray purge on the next MSG_CELL_STATE does not immediately delete the guest's meat chunks.
+static std::unordered_map<uint32_t, double> g_rivals_local_loot;
 struct LocalBreakNote {
     void* res = nullptr;
     net::Vec3 pos{};
@@ -56,10 +59,12 @@ SESSION_STATE(
         g_last_tut_goldie_at = 0.0;
         g_last_tut_goldie_res = nullptr;
         g_tut_loot.clear();
+        g_rivals_local_loot.clear();
         g_local_break = LocalBreakNote{};
     },
     []() -> size_t {
-        return g_mirror_cloud_owner.size() + (g_scale_solo ? 1u : 0u) + g_mirror_smooth_rot.size() + g_tut_loot.size();
+        return g_mirror_cloud_owner.size() + (g_scale_solo ? 1u : 0u) + g_mirror_smooth_rot.size() +
+               g_tut_loot.size() + g_rivals_local_loot.size();
     });
 
 bool mirror_cloud_owner(uint32_t hidx, uint8_t* out_owner)
@@ -86,6 +91,8 @@ static void drop_mirrors_for_scale_solo()
     g_mirror_smooth_rot.clear();
     g_touched.clear();
     g_swallowed.clear();
+    g_chunk_cd.reset();
+    g_chunk_killed.reset();
     g_cycle_seen.clear();
     g_rounds.reset();
 }
@@ -249,6 +256,21 @@ void note_guest_local_loot(const uint32_t* cells, int n)
     }
 }
 
+void note_rivals_local_loot(const uint32_t* cells, int n, double ttl)
+{
+    if (!cells || n <= 0 || !H)
+        return;
+    double now = H->time_seconds();
+    double exp = now + std::clamp(ttl, 1.0, 120.0);
+    for (int i = 0; i < n; i++)
+        if (cells[i])
+            g_rivals_local_loot[cells[i]] = exp;
+    if (g_rivals_local_loot.size() > 128) {
+        for (auto it = g_rivals_local_loot.begin(); it != g_rivals_local_loot.end();)
+            it = (now < it->second && modes::cell_at(it->first)) ? std::next(it) : g_rivals_local_loot.erase(it);
+    }
+}
+
 void guest_state(net::Reader& r)
 {
     uint16_t cycle = r.u16();
@@ -325,6 +347,7 @@ void guest_state(net::Reader& r)
         m.pos = p; m.vel = v; m.rot = q; m.size = size; m.hp = hp; m.seen = now;
         m.product = (flags & 4) != 0; // BUG-0958
         m.own_product = (flags & 8) != 0; // BUG-1513
+        m.mate = (flags & cell_logic::kStateFlagMate) != 0; // BUG-1649: partner's mate copy or host's mate
         uint8_t cowner = 0;
         if (m.product && cell_rivals_logic::decode_cloud_owner_flags(flags, &cowner))
             g_mirror_cloud_owner[hidx] = cowner;
@@ -352,6 +375,8 @@ void guest_state(net::Reader& r)
         if (c) {
             F<uint8_t>(c, kAiLock) = 1;    // passive: no behaviour, the host decides
             F<uint8_t>(c, kKeepAlive) = 1; // we own the lifetime, not the tile streaming
+            if (m.mate)
+                F<uint8_t>(c, kInvuln) = 1; // BUG-1649: never hurt or eat another player's mate
             F<float>(c, kSize) = size;
             F<float>(c, kTargetSize) = size;
             F<int>(c, kHp) = hp;
@@ -415,10 +440,20 @@ void guest_state(net::Reader& r)
         for (auto it = g_tut_loot.begin(); it != g_tut_loot.end();)
             it = modes::cell_at(*it) ? std::next(it) : g_tut_loot.erase(it);
     }
+    if (!g_rivals_local_loot.empty()) {
+        for (auto it = g_rivals_local_loot.begin(); it != g_rivals_local_loot.end();)
+            it = (now < it->second && modes::cell_at(it->first)) ? std::next(it) : g_rivals_local_loot.erase(it);
+    }
     g_n.products_live = 0;
     for_each_cell([&](uint8_t* c, uint32_t idx) {
         if (!g_host_of.count(idx) && !modes::cell_is_puppet(c) && F<uint8_t>(c, 0x110))
             g_n.products_live++; // tests (BUG-0716): our poison clouds and the like
+        // BUG-1686: clean up dead/orphaned puppet corpses no longer owned by any active peer
+        if (modes::cell_is_puppet(c) && C.puppet_owner && C.puppet_owner(c) < 0) {
+            modes::cell_forget_one(c);
+            stray.push_back(idx);
+            return;
+        }
         if (g_fix_goldie_keep && !g_host_of.count(idx)) {
             int ct = 0, ai = 0;
             bool is_tut_token = (tok && idx == tok) || g_tut_loot.count(idx) || (res_types(c, &ct, &ai) && ct == 6);
@@ -427,6 +462,9 @@ void guest_state(net::Reader& r)
                 return;
             }
         }
+        // BUG-1686: protect guest's Rivals local loot (meat drops from local kills / solo PvP) until TTL expires
+        if (!g_host_of.count(idx) && g_rivals_local_loot.count(idx))
+            return;
         if (!g_host_of.count(idx) && !modes::cell_is_puppet(c) && idx != mate)
             stray.push_back(idx);
     });
@@ -713,6 +751,7 @@ void solo_reset()
     g_guest_rot_last = 0.0;
     g_post_solo_grace_until = 0.0;
     g_tut_loot.clear();
+    g_rivals_local_loot.clear();
     g_local_break = LocalBreakNote{};
     g_last_host_scale = 0.f;
     g_scale_solo = false;
@@ -745,6 +784,8 @@ static void solo_start()
     g_post_solo_grace_until = 0.0;
     g_touched.clear();
     g_swallowed.clear();
+    g_chunk_cd.reset();
+    g_chunk_killed.reset();
     g_cycle_seen.clear();
     g_rounds.reset();
     if (g_pend_food) { // not sent yet: kept with the rest
