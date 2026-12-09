@@ -180,6 +180,7 @@ struct DrivenActor {
     net::Quat last_rot{0.f, 0.f, 0.f, 1.f};
     double last_rx = -1e9;
     double last_drop_at = -1e9;
+    bool host_ever_held = false;
     bool death_mirrored = false;
 };
 static ActorPairing g_pairing;
@@ -1358,6 +1359,7 @@ static void seed_driven_actor(uint32_t host_key, uint32_t marker_hash, int32_t c
         d.buf.lead = true;
         d.buf.late_lead = true;
         d.buf.smooth_max = 8.f;
+        d.host_ever_held = false;
         d.death_mirrored = false;
     }
     if (ref && !game::alive(d.ref))
@@ -1365,6 +1367,8 @@ static void seed_driven_actor(uint32_t host_key, uint32_t marker_hash, int32_t c
     d.last_hp = hp;
     d.last_max_hp = max_hp;
     d.last_flags = flags;
+    if ((flags & wire::adventure::kActorFlagHoldingItem) != 0)
+        d.host_ever_held = true;
     d.last_pos = {pos[0], pos[1], pos[2]};
     d.last_rot = {rot[0], rot[1], rot[2], rot[3]};
     d.last_rx = now;
@@ -1411,8 +1415,8 @@ static void guest_drive_actors(double now, int32_t state, int32_t act)
                 g_unpaired_hosts.mark_paired(u.host_key);
                 auto rit = refs.find(lid);
                 game::LiveRef ref = (rit != refs.end()) ? rit->second : game::LiveRef{};
-                seed_driven_actor(u.host_key, u.marker_hash, u.class_id, ref, u.pos, u.rot, u.vel, u.hp, u.max_hp, 0,
-                                  u.time_ms, now);
+                seed_driven_actor(u.host_key, u.marker_hash, u.class_id, ref, u.pos, u.rot, u.vel, u.hp, u.max_hp,
+                                  u.flags, u.time_ms, now);
                 continue;
             }
             if (!data)
@@ -1456,7 +1460,7 @@ static void guest_drive_actors(double now, int32_t state, int32_t act)
             g_pairing.force_pair(u.host_key, lid);
             g_unpaired_hosts.mark_paired(u.host_key);
             game::LiveRef ref = game::live_ref(obj, kCreatureNoun);
-            seed_driven_actor(u.host_key, u.marker_hash, u.class_id, ref, pos, rot, u.vel, u.hp, u.max_hp, 0,
+            seed_driven_actor(u.host_key, u.marker_hash, u.class_id, ref, pos, rot, u.vel, u.hp, u.max_hp, u.flags,
                               u.time_ms, now);
 
             LocalCandidate nc;
@@ -1540,12 +1544,16 @@ static void guest_drive_actors(double now, int32_t state, int32_t act)
             if (d.last_hp > 0.f && std::fabs(game::health(c) - d.last_hp) > 0.05f)
                 game::set_health(c, d.last_hp);
         }
-        // Release held item on guest NPC if host already dropped/gave it (rate-limited per actor to 1 Hz).
-        if (!game::is_dead(c) && a_DropItem && !(d.last_flags & wire::adventure::kActorFlagHoldingItem) &&
+        // Release held item on guest NPC only after host confirmed holding it and then released/gave it.
+        if (!game::is_dead(c) && a_DropItem && should_drop_npc_held_item(d.host_ever_held, d.last_flags) &&
             (now - d.last_drop_at) >= 1.0) {
             if (void* held = creature_held_item(c)) {
                 skg::thiscall<bool>(a_DropItem, c, held, 0u, 0u);
                 d.last_drop_at = now;
+                if (creature_held_item(c) == nullptr)
+                    d.host_ever_held = false;
+            } else {
+                d.host_ever_held = false;
             }
         }
         ++it;

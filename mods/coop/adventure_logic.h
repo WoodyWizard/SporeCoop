@@ -739,6 +739,13 @@ struct ActorPairing {
     }
 };
 
+// Edge-triggered NPC held-item drop gate: only drop a guest NPC's held item after the host has confirmed holding it
+// and subsequently released it (prevents premature drops on pairing/spawn/act-start races).
+inline bool should_drop_npc_held_item(bool host_ever_held, uint8_t last_flags)
+{
+    return host_ever_held && (last_flags & wire::adventure::kActorFlagHoldingItem) == 0;
+}
+
 // Tracks live host actors that could not be paired on the guest. After remaining alive and unpaired for >= 1.0 s,
 // collect_ready() yields up to max_count actors per frame for native spawning, respecting a retry cooldown and
 // clearing entries as soon as they are paired, die, or leave the stream.
@@ -751,6 +758,7 @@ struct UnpairedHostActor {
     float vel[3] = {};
     float hp = 0.f;
     float max_hp = 0.f;
+    uint8_t flags = 0;
     uint32_t time_ms = 0;
     double first_seen = -1.0;
     double last_seen = -1.0;
@@ -795,6 +803,7 @@ struct UnpairedHostTracker {
             e.rot[i] = s.rot[i];
         e.hp = s.hp;
         e.max_hp = s.max_hp;
+        e.flags = s.flags;
         e.time_ms = time_ms;
         e.last_seen = now;
     }

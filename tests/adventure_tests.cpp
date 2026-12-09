@@ -674,6 +674,25 @@ static void test_actor_holding_flag_and_anim_batch()
         wa::ActorAnimBatch out;
         CHECK(!out.read(r));
     }
+
+    // Edge-triggered held-item drop gate and UnpairedHostTracker flag preservation
+    CHECK(!adventure::should_drop_npc_held_item(false, 0));
+    CHECK(!adventure::should_drop_npc_held_item(false, wa::kActorFlagHoldingItem));
+    CHECK(!adventure::should_drop_npc_held_item(true, wa::kActorFlagHoldingItem));
+    CHECK(adventure::should_drop_npc_held_item(true, 0));
+    {
+        adventure::UnpairedHostTracker tr;
+        wa::ActorSample s;
+        s.host_key = 501;
+        s.marker_hash = 0xCAFEu;
+        s.class_id = 3;
+        s.hp = 80.f;
+        s.max_hp = 100.f;
+        s.flags = wa::kActorFlagHoldingItem;
+        tr.note_unpaired(s, 900, 10.0);
+        auto ready = tr.collect_ready(11.5, 4);
+        CHECK(ready.size() == 1 && ready[0].flags == wa::kActorFlagHoldingItem);
+    }
     // Zero run_id rejected
     {
         wa::ActorAnimBatch bad;
