@@ -139,6 +139,14 @@ static uintptr_t a_RelNemesis = 0;
 static uintptr_t a_RelBorder = 0;
 static uintptr_t a_PickAttackTarget = 0;
 static uintptr_t a_PickNemesis = 0;
+static uintptr_t a_CivCommAction = 0;
+static uintptr_t a_CivRespondTrade = 0;
+static uintptr_t a_CivDismissComm = 0;
+static uintptr_t a_CivSetHiredTarget = 0;
+static uintptr_t a_CivRequestTrade = 0;
+static uintptr_t a_CityRemoveTradeByPol = 0;
+static uintptr_t a_CityCaptureFromTalk = 0;
+static uintptr_t a_CivFinishBuyCity = 0;
 
 constexpr uint32_t kRelDelta = 0x530CF07; // raw delta relationship event (wsync.cpp)
 constexpr uintptr_t kCivWealth = 0x98;
@@ -170,6 +178,8 @@ using CivRefreshUnlocks_t = void(SK_THISCALL*)(void*);
 using RelCalcFn_t = float(SK_THISCALL*)(void*, void*, void*);
 using PickAttackTarget_t = void(SK_THISCALL*)(void*, int);
 using PickNemesis_t = void(SK_THISCALL*)(void*);
+using CivCommAction_t = void(SK_CDECL*)(const uint32_t*, void*, void*);
+using CivRequestTrade_t = void(SK_THISCALL*)(void*, void*);
 
 static GetPlayerCiv_t o_GetPlayerCiv = nullptr;
 static GetPlayerPol_t o_GetPlayerPol = nullptr;
@@ -191,9 +201,31 @@ static RelCalcFn_t o_RelNemesis = nullptr;
 static RelCalcFn_t o_RelBorder = nullptr;
 static PickAttackTarget_t o_PickAttackTarget = nullptr;
 static PickNemesis_t o_PickNemesis = nullptr;
+static CivCommAction_t o_CivCommAction = nullptr;
+static CivRequestTrade_t o_CivRequestTrade = nullptr;
 static bool g_civ_dtor_hook_tried = false;
 static uint32_t g_guest_unlock_sig[3] = {0, 0, 0};
 static size_t g_guest_unlock_cities = 0;
+// BUG-1681: Host-in-Editor away-op queues so Rivals gifts, spends, comm actions, influence, draft picks,
+// and stage race ends are never dropped while Host visits an editor during an active Civ Rivals session.
+static bool g_in_civ_session = false;
+static uint8_t g_pending_race_winner = 255;
+struct AwayGift { uint8_t from; GiftMsg g; };
+struct AwayDiploGift { uint8_t from; DiploGiftMsg dg; };
+struct AwaySpecPick { uint8_t from; int spec; };
+struct AwayDiploSpend { uint8_t from; float amount; };
+struct AwayCommAction { uint8_t from; CommActionMsg ca; };
+struct AwayInfCharge { uint8_t actor; float cost; };
+struct AwayDraftPick { uint8_t actor; uint32_t item_id; uint8_t kind; std::string label; };
+struct AwayNpcInf { rivals::InfluenceAction action; uint8_t actor; uint32_t npc_id; uint8_t rival_id; };
+static std::vector<AwayGift> g_away_gifts;
+static std::vector<AwayDiploGift> g_away_diplo_gifts;
+static std::vector<AwaySpecPick> g_away_spec_picks;
+static std::vector<AwayDiploSpend> g_away_diplo_spends;
+static std::vector<AwayCommAction> g_away_comm_actions;
+static std::vector<AwayInfCharge> g_away_inf_charges;
+static std::vector<AwayDraftPick> g_away_draft_picks;
+static std::vector<AwayNpcInf> g_away_npc_infs;
 
 // ---- Runtime state ----
 static bool g_inited = false;
@@ -1564,6 +1596,16 @@ static void reset_state()
     g_civ_rivals_eval_start = -100.0;
     g_guest_unlock_sig[0] = g_guest_unlock_sig[1] = g_guest_unlock_sig[2] = 0;
     g_guest_unlock_cities = 0;
+    g_in_civ_session = false;
+    g_pending_race_winner = 255;
+    g_away_gifts.clear();
+    g_away_diplo_gifts.clear();
+    g_away_spec_picks.clear();
+    g_away_diplo_spends.clear();
+    g_away_comm_actions.clear();
+    g_away_inf_charges.clear();
+    g_away_draft_picks.clear();
+    g_away_npc_infs.clear();
 }
 
 static void on_lifecycle_event(const lifecycle::Ctx& c)
@@ -1723,8 +1765,8 @@ static void SK_THISCALL h_CivAI(void* civ)
                 thiscall<void>(a_CivIncomeTick, civ);
             return;
         }
-        if (is_guest() && pid >= 0 && pid < kMaxPlayers) {
-            // Guest never runs NPC AI on any player's nation.
+        if (is_guest()) {
+            // BUG-1640: Guest never runs NPC AI for ANY nation (eliminates phantom NPC comm popups and drift).
             g_st.ai_blocked++;
             return;
         }
@@ -2056,6 +2098,246 @@ static void SK_THISCALL h_PickNemesis(void* civ)
         return;
     }
     o_PickNemesis(civ);
+}
+
+static void rel_apply_event(uint32_t polA, uint32_t polB, uint32_t event_id, float scale)
+{
+    if (!a_RelMgrGet || !a_RelApply || !polA || !polB || polA == polB)
+        return;
+    void* rm = skg::cdecl_call<void*>(a_RelMgrGet);
+    if (!rm)
+        return;
+    thiscall<void>(a_RelApply, rm, polA, polB, event_id, scale);
+}
+
+static bool host_civ_rivals_away()
+{
+    uint32_t m = game::mode_id();
+    bool in_ed = (m == modes::kEditor || m == modes::kEdit);
+    return should_queue_host_away(g_fix_rivals_civ, g_in_civ_session, is_host(), sess_connected(),
+                                  rivals::stage_is_rivals(rivals::Stage::Civ), in_ed);
+}
+
+static void host_apply_comm_action(uint8_t from, const CommActionMsg& m)
+{
+    if (!active() || !is_host() || from == 0 || from >= kMaxPlayers)
+        return;
+    void* actor_civ = civ_of_player(from);
+    if (!actor_civ)
+        return;
+    uint32_t actor_pol = civ::pol_of(actor_civ);
+    void* speaker_civ = m.speaker_pol ? civ_by_pol(m.speaker_pol) : nullptr;
+    void* target_civ = m.target_pol ? civ_by_pol(m.target_pol) : nullptr;
+    int speaker_pid = m.speaker_pol ? player_of_pol(m.speaker_pol) : -1;
+    uint32_t act = m.action_id;
+
+    // 1. Hire Nation to Attack (-0x6EC79294)
+    if (act == 0x91386D6Cu) {
+        if (!speaker_civ || !target_civ || speaker_civ == actor_civ || target_civ == actor_civ || m.amount <= 0.0f)
+            return;
+        if (!host_charge_player(from, m.amount))
+            return;
+        if (speaker_pid >= 0 && speaker_pid < kMaxPlayers)
+            host_credit_player((uint8_t)speaker_pid, m.amount);
+        else if (civ::o_AddMoney)
+            civ::o_AddMoney(speaker_civ, m.amount, 0);
+        if (a_CivSetHiredTarget)
+            thiscall<void>(a_CivSetHiredTarget, speaker_civ, target_civ);
+        rel_apply_event(m.target_pol, m.speaker_pol, 0x0526E512u, 1.0f);
+        host_broadcast_assign(now_s(), -1);
+        if (H && M)
+            H->log(M, SK_INFO, "civ_rivals: P%u hired pol=0x%08X to attack pol=0x%08X for %.0f (BUG-1640)",
+                   (unsigned)from, (unsigned)m.speaker_pol, (unsigned)m.target_pol, m.amount);
+        return;
+    }
+
+    // 2. Accept NPC offers (-0x186886F9 +4000 cut trade, -0x60F00B35 +2000 ally & attack, -0x2AF5E593, 0x24E1525D)
+    if (act == 0xE7977907u || act == 0x9F0FF4CBu || act == 0xD50A1A6Du || act == 0x24E1525Du) {
+        if (!speaker_civ || speaker_pid >= 0)
+            return; // NPC offers only
+        if ((act == 0xE7977907u || act == 0xD50A1A6Du) && m.target_pol && a_CityRemoveTradeByPol) {
+            for (void* c : civ::vec_of((uint8_t*)actor_civ + civ::kCivCities))
+                if (c)
+                    thiscall<void*>(a_CityRemoveTradeByPol, c, m.target_pol);
+        }
+        if (act == 0xE7977907u) {
+            host_spend_civ_money(speaker_civ, 4000.0f);
+            host_credit_player(from, 4000.0f);
+            if (m.target_pol)
+                rel_apply_event(m.target_pol, actor_pol, 0x05ADB0AAu, 1.0f);
+        } else if (act == 0x9F0FF4CBu) {
+            host_spend_civ_money(speaker_civ, 2000.0f);
+            host_credit_player(from, 2000.0f);
+            rel_apply_event(m.speaker_pol, actor_pol, 0x0526E4F8u, 1.0f);
+            if (m.target_pol)
+                rel_apply_event(m.target_pol, actor_pol, 0x0526E512u, 1.0f);
+        } else if (act == 0xD50A1A6Du) {
+            rel_apply_event(m.speaker_pol, actor_pol, 0x0526E4F8u, 2.0f);
+            if (m.target_pol)
+                rel_apply_event(m.target_pol, actor_pol, 0x05ADB0AAu, 1.0f);
+        } else if (act == 0x24E1525Du) {
+            rel_apply_event(m.speaker_pol, actor_pol, 0x0526E4F8u, 5.0f);
+            if (m.target_pol)
+                rel_apply_event(m.target_pol, actor_pol, 0x0526E512u, 1.0f);
+        }
+        host_broadcast_assign(now_s(), -1);
+        g_npcrel_dirty = true;
+        return;
+    }
+
+    // 3. Accept NPC Surrender (0x3EF09234)
+    if (act == 0x3EF09234u) {
+        if (!speaker_civ || speaker_pid >= 0 || !a_CityCaptureFromTalk)
+            return;
+        int cap_type = 0;
+        auto acs = civ::vec_of((uint8_t*)actor_civ + civ::kCivCities);
+        if (!acs.empty() && skg::readable(acs[0], civ::kCitySpecialty + 4))
+            cap_type = F<int>(acs[0], civ::kCitySpecialty);
+        auto scs = civ::vec_of((uint8_t*)speaker_civ + civ::kCivCities);
+        int prev_cap = civ::g_capture_for;
+        civ::g_capture_for = from;
+        for (void* c : scs) {
+            if (c && !block_capture(c, actor_pol))
+                thiscall<void>(a_CityCaptureFromTalk, c, actor_pol, cap_type, 1, 1);
+        }
+        civ::g_capture_for = prev_cap;
+        host_broadcast_assign(now_s(), -1);
+        if (H && M)
+            H->log(M, SK_INFO, "civ_rivals: P%u accepted surrender of NPC pol=0x%08X (%u cities, BUG-1640)",
+                   (unsigned)from, (unsigned)m.speaker_pol, (unsigned)scs.size());
+        return;
+    }
+
+    // 4. Trade Route Accept / Decline / Dismiss (0xCADAC8A0, 0x1125D6A9, 0x6BA64250)
+    if (act == 0xCADAC8A0u || act == 0x1125D6A9u) {
+        if (!speaker_civ || !a_CivRespondTrade)
+            return;
+        void* tcity = (m.city_idx != 0xFF) ? civ::host_city(m.city_idx)
+                                           : (skg::readable(speaker_civ, 0x43C) ? F<void*>(speaker_civ, 0x438) : nullptr);
+        if (tcity) {
+            thiscall<void>(a_CivRespondTrade, speaker_civ, tcity, act == 0xCADAC8A0u ? 1 : 2);
+            if (H && M)
+                H->log(M, SK_INFO, "civ_rivals: P%u %s trade route from pol=0x%08X (BUG-1640)", (unsigned)from,
+                       act == 0xCADAC8A0u ? "accepted" : "declined", (unsigned)m.speaker_pol);
+        }
+        return;
+    }
+    if (act == 0x6BA64250u) {
+        if (speaker_civ && a_CivDismissComm)
+            thiscall<void>(a_CivDismissComm, speaker_civ);
+        return;
+    }
+
+    // 5. Guest -> NPC comm diplomacy (Compliment, Gift, Tribute, Insult, Threaten, City-Buy)
+    if (!speaker_civ || speaker_pid >= 0)
+        return;
+    if (act == 0x70C14C34u) {
+        rel_apply_event(m.speaker_pol, actor_pol, 0x0526E4E5u, 1.0f);
+    } else if (act == 0x410C4A65u || act == 0x5EA6D3EDu || act == 0xD648ED4Du || act == 0x23A2D684u) {
+        float amt = (act == 0x410C4A65u) ? 1000.0f : (act == 0x5EA6D3EDu ? 2000.0f : (act == 0xD648ED4Du ? 4000.0f : m.amount));
+        if (amt <= 0.0f || !host_charge_player(from, amt))
+            return;
+        if (civ::o_AddMoney)
+            civ::o_AddMoney(speaker_civ, amt, 0);
+        rel_apply_event(m.speaker_pol, actor_pol, 0x0526E4F2u, amt / 100.0f);
+        host_broadcast_assign(now_s(), -1);
+    } else if (act == 0x26B14441u) {
+        rel_apply_event(m.speaker_pol, actor_pol, 0x0526E4FEu, 1.0f);
+    } else if (act == 0x0764C336u || act == 0x764EA37Cu || act == 0x789418DCu) {
+        rel_apply_event(m.speaker_pol, actor_pol, 0x0526E50Eu, 1.0f);
+    } else if (act == 0x758330B8u || act == 0x758330BAu || act == 0x758330BBu || act == 0x758330BCu ||
+               act == 0x758330BDu) {
+        if (m.amount > 0.0f)
+            rel_apply_event(m.speaker_pol, actor_pol, 0x0526E4F5u, 2.0f);
+        else if (m.amount < 0.0f)
+            rel_apply_event(m.speaker_pol, actor_pol, 0x0526E50Au, m.amount);
+    } else if (act == 0x6668560Eu || act == 0x8650BD5Bu || act == 0xBF3B803Au || act == 0x96508A98u) {
+        bool ok = (act == 0x6668560Eu || act == 0x8650BD5Bu);
+        if (a_CivFinishBuyCity)
+            thiscall<void>(a_CivFinishBuyCity, actor_civ, ok);
+    }
+    g_npcrel_dirty = true;
+}
+
+static void SK_CDECL h_CivCommAction(const uint32_t* action_id_ptr, void* speaker, void* target)
+{
+    uint32_t act = (action_id_ptr && skg::readable(action_id_ptr, 4)) ? *action_id_ptr : 0u;
+    bool guest_civ = is_guest() && game::mode_id() == modes::kCiv && C.sess && C.sess->connected();
+    if (!guest_civ || !act || !is_relayed_civ_comm_action(act)) {
+        o_CivCommAction(action_id_ptr, speaker, target);
+        return;
+    }
+
+    // Together mode: relay Accept NPC Surrender (0x3EF09234) via MSG_CIV_CMD so Guest can accept surrender.
+    if (!active()) {
+        uint32_t sp_pol = speaker ? civ::pol_of(speaker) : 0u;
+        o_CivCommAction(action_id_ptr, speaker, target);
+        if (act == 0x3EF09234u && sp_pol) {
+            net::Writer w;
+            w.u8(kCmdCommSurrender);
+            w.u32(sp_pol);
+            C.sess->send_reliable_to(0, net::MSG_CIV_CMD, w);
+        }
+        return;
+    }
+
+    // Civ Rivals Guest: measure local spend, suppress phantom kSkDiploSpend, let native UI play, relay to Host!
+    void* mc = my_civ();
+    float before_w = mc ? civ_money(mc) : 0.0f;
+    uint32_t sp_pol = speaker ? civ::pol_of(speaker) : 0u;
+    uint32_t tg_pol = target ? civ::pol_of(target) : 0u;
+    int ci = target ? civ::host_index_of_city(target) : -1;
+    // Note: player-to-player Give Gift / Tribute is already relayed by on_rel_apply -> kSkDiploGift (BUG-1639)
+    bool p2p_gift = (act == 0x410C4A65u || act == 0x5EA6D3EDu || act == 0xD648ED4Du || act == 0x23A2D684u) &&
+                    player_of_pol(sp_pol) >= 0;
+    if (!p2p_gift)
+        suppress_local_spend();
+    o_CivCommAction(action_id_ptr, speaker, target);
+    if (p2p_gift)
+        return;
+    g_pending_diplo_spend = LocalSpend{};
+    float after_w = mc ? civ_money(mc) : before_w;
+    float amt = std::max(0.0f, before_w - after_w);
+    if (act == 0x758330B8u || act == 0x758330BAu || act == 0x758330BBu || act == 0x758330BCu || act == 0x758330BDu) {
+        if (mc && skg::readable(mc, 0x44C)) {
+            float offer = (float)F<int>(mc, 0x444);
+            float ask = F<float>(mc, 0x448);
+            amt = (offer >= ask + 1200.0f) ? 2.0f : (offer < ask - 1200.0f ? -3.0f : (offer < ask - 120.0f ? -1.0f : 0.0f));
+        }
+    }
+    CommActionMsg msg{act, sp_pol, tg_pol, (ci >= 0 && ci < 255) ? (uint8_t)ci : (uint8_t)0xFF, amt};
+    net::Writer w;
+    write_comm_action(w, msg);
+    rivals::send_faction_to(0, rivals::Stage::Civ, kSkCommAction, w);
+}
+
+static void SK_THISCALL h_CivRequestTrade(void* sender_civ, void* target_city)
+{
+    // BUG-1640: when an economic vehicle proposes a trade route to a Guest's city on Host, set the native pending
+    // request fields (+0x434=0, +0x438=target_city) and forward kSkTradePrompt to that Guest so Guest sees the
+    // native Accept/Decline dialog instead of NPC auto-decision.
+    if (active() && is_host() && sender_civ && target_city && skg::readable(sender_civ, 0x43C)) {
+        int pid = player_of_pol(civ::pol_of(target_city));
+        if (pid >= 1 && pid < kMaxPlayers) {
+            if (F<uint32_t>(sender_civ, 0x434) > 4 && F<void*>(sender_civ, 0x438) == nullptr) {
+                int ci = civ::host_index_of_city(target_city);
+                uint32_t sp_pol = civ::pol_of(sender_civ);
+                if (ci >= 0 && ci < 255 && sp_pol) {
+                    F<uint32_t>(sender_civ, 0x434) = 0;
+                    F<void*>(sender_civ, 0x438) = target_city;
+                    net::Writer w;
+                    write_trade_prompt(w, {sp_pol, (uint8_t)ci});
+                    rivals::send_faction_to((uint8_t)pid, rivals::Stage::Civ, kSkTradePrompt, w);
+                    if (H && M)
+                        H->log(M, SK_INFO, "civ_rivals: sent trade route prompt from pol=0x%08X to P%d city %d (BUG-1640)",
+                               (unsigned)sp_pol, pid, ci);
+                    return;
+                }
+            }
+            return;
+        }
+    }
+    o_CivRequestTrade(sender_civ, target_city);
 }
 
 static float SK_THISCALL h_TradeDelivery(void* city, uint32_t trader_pol, float cargo, void* veh)
@@ -3381,6 +3663,11 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         GiftMsg g;
         if (!read_gift(r, g))
             return;
+        if (host_civ_rivals_away()) {
+            if (g_away_gifts.size() < 64)
+                g_away_gifts.push_back({from, g});
+            return;
+        }
         host_apply_gift(from, g);
         return;
     }
@@ -3390,6 +3677,11 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         DiploGiftMsg dg;
         if (!read_diplo_gift(r, dg))
             return;
+        if (host_civ_rivals_away()) {
+            if (g_away_diplo_gifts.size() < 64)
+                g_away_diplo_gifts.push_back({from, dg});
+            return;
+        }
         void* src = civ_of_player(from);
         void* dst = civ_of_player(dg.target_pid);
         if (!src || !dst || !can_apply_diplo_gift(from, dg.target_pid, dg.amount, civ_money(src))) {
@@ -3416,6 +3708,11 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         SpecPickMsg sp;
         if (!read_spec_pick(r, sp))
             return;
+        if (host_civ_rivals_away()) {
+            if (g_away_spec_picks.size() < 16)
+                g_away_spec_picks.push_back({from, (int)sp.specialty});
+            return;
+        }
         host_apply_spec_pick(from, (int)sp.specialty);
         return;
     }
@@ -3425,6 +3722,11 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         DiploSpendMsg ds;
         if (!read_diplo_spend(r, ds))
             return;
+        if (host_civ_rivals_away()) {
+            if (g_away_diplo_spends.size() < 64)
+                g_away_diplo_spends.push_back({from, ds.amount});
+            return;
+        }
         void* src = civ_of_player(from);
         if (!src || !can_apply_diplo_spend(from, ds.amount, civ_money(src)))
             return;
@@ -3434,6 +3736,35 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
             if (H && M)
                 H->log(M, SK_INFO, "civ_rivals: charged player %u %.0f Sporebucks for vanilla diplomacy spend (BUG-1612)",
                        (unsigned)from, ds.amount);
+        }
+        return;
+    }
+    if (subkind == kSkCommAction) {
+        if (!is_host() || from == 0 || from >= kMaxPlayers)
+            return;
+        CommActionMsg ca;
+        if (!read_comm_action(r, ca))
+            return;
+        if (host_civ_rivals_away()) {
+            if (g_away_comm_actions.size() < 64)
+                g_away_comm_actions.push_back({from, ca});
+            return;
+        }
+        host_apply_comm_action(from, ca);
+        return;
+    }
+    if (subkind == kSkTradePrompt) {
+        if (!is_guest() || from != 0 || !active() || !o_CivRequestTrade)
+            return;
+        TradePromptMsg tp;
+        if (!read_trade_prompt(r, tp))
+            return;
+        void* sc = civ_by_pol(tp.sender_pol);
+        void* tc = civ::host_city(tp.city_idx);
+        if (sc && tc && skg::readable(sc, 0x43C)) {
+            F<uint32_t>(sc, 0x434) = 5;
+            F<void*>(sc, 0x438) = nullptr;
+            o_CivRequestTrade(sc, tc);
         }
         return;
     }
@@ -3478,8 +3809,16 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
 static bool on_npc_influence(rivals::Stage stage, rivals::InfluenceAction action, uint8_t actor, uint32_t npc_id,
                              uint8_t rival_id)
 {
-    if (stage != rivals::Stage::Civ || !active() || !is_host())
+    if (stage != rivals::Stage::Civ || !is_host())
         return false;
+    if (!active()) {
+        // BUG-1681: queue NPC influence actions while Host is temporarily in an Editor
+        if (host_civ_rivals_away() && g_npc_rels.has_npc(npc_id) && g_away_npc_infs.size() < 64) {
+            g_away_npc_infs.push_back({action, actor, npc_id, rival_id});
+            return true;
+        }
+        return false;
+    }
     if (!g_npc_rels.has_npc(npc_id))
         return false;
     if (action == rivals::InfluenceAction::TurnAgainst) {
@@ -3518,9 +3857,20 @@ static bool on_npc_influence(rivals::Stage stage, rivals::InfluenceAction action
 // ---- StageHooks: buy influence, draft pick, stage race end, F9 UI rows ----
 static bool hook_buy_influence(uint8_t actor, int32_t price, int32_t /*gain*/)
 {
-    if (!active() || !is_host())
-        return false; // RTS-11 / BUG-1580: never return true when inactive (would allow free influence in Civ Together)
+    if (!is_host())
+        return false;
     float cost = influence_buy_civ_cost(price);
+    if (!active()) {
+        // BUG-1681: while Host is in Editor, validate against cached nation wealth and queue actual debit
+        if (host_civ_rivals_away() && actor < kMaxPlayers && g_nations[actor].assigned &&
+            std::isfinite(cost) && cost >= 0.0f && g_nations[actor].wealth >= cost && g_away_inf_charges.size() < 64) {
+            g_nations[actor].wealth -= cost;
+            g_away_inf_charges.push_back({actor, cost});
+            g_st.inf_bought++;
+            return true;
+        }
+        return false; // RTS-11 / BUG-1580: never return true when inactive (would allow free influence in Civ Together)
+    }
     if (!host_charge_player(actor, cost))
         return false;
     g_st.inf_bought++;
@@ -3528,10 +3878,16 @@ static bool hook_buy_influence(uint8_t actor, int32_t price, int32_t /*gain*/)
     return true;
 }
 
-static void hook_draft_pick(uint8_t actor, uint32_t item_id, uint8_t /*kind*/, const std::string& label)
+static void hook_draft_pick(uint8_t actor, uint32_t item_id, uint8_t kind, const std::string& label)
 {
-    if (!active() || !is_host())
+    if (!is_host())
         return;
+    if (!active()) {
+        // BUG-1681: queue Guest draft picks arriving while Host is in an Editor
+        if (host_civ_rivals_away() && g_away_draft_picks.size() < 32)
+            g_away_draft_picks.push_back({actor, item_id, kind, label});
+        return;
+    }
     uint32_t key[3] = {0, 0, 0};
     if (g_draft_winner < kMaxPlayers) {
         if (void* wc = civ_of_player(g_draft_winner); wc && civ::a_DesignKey) {
@@ -3572,8 +3928,14 @@ static void host_try_show_planet_won()
 
 static void hook_stage_race_end(uint8_t winner)
 {
-    if (!active() || !is_host() || g_race_ended)
+    if (!is_host() || g_race_ended)
         return;
+    if (!active()) {
+        // BUG-1681: defer stage race end until Host exits Editor back into Civ so Civ Draft & ShowPlanetWon run cleanly
+        if (host_civ_rivals_away())
+            g_pending_race_winner = winner;
+        return;
+    }
     g_race_ended = true;
     g_draft_winner = winner;
     host_push_guest_civ_cities();
@@ -3739,6 +4101,14 @@ void init()
     a_RelBorder = H->sym("SporeCoop::RelCalc_BorderTension");
     a_PickAttackTarget = H->sym("SporeCoop::CivAI_PickAttackTarget");
     a_PickNemesis = H->sym("SporeCoop::CivAI_PickNemesis");
+    a_CivCommAction = H->sym("SporeCoop::CivCommAction_Apply");
+    a_CivRespondTrade = H->sym("SporeCoop::Civ_RespondTradeRoute");
+    a_CivDismissComm = H->sym("SporeCoop::Civ_DismissPendingComm");
+    a_CivSetHiredTarget = H->sym("SporeCoop::Civ_SetHiredAttackTarget");
+    a_CivRequestTrade = H->sym("SporeCoop::Civ_RequestTradeRoute");
+    a_CityRemoveTradeByPol = H->sym("SporeCoop::City_RemoveTradeRouteByPol");
+    a_CityCaptureFromTalk = H->sym("SporeCoop::cCity_CaptureFromTalk");
+    a_CivFinishBuyCity = H->sym("SporeCoop::cCivilization_FinishBuyCity");
 
     if (a_GetPlayerCiv)
         H->hook_create(M, (void*)a_GetPlayerCiv, (void*)h_GetPlayerCiv, (void**)&o_GetPlayerCiv);
@@ -3777,6 +4147,10 @@ void init()
         H->hook_create(M, (void*)a_PickAttackTarget, (void*)h_PickAttackTarget, (void**)&o_PickAttackTarget);
     if (a_PickNemesis)
         H->hook_create(M, (void*)a_PickNemesis, (void*)h_PickNemesis, (void**)&o_PickNemesis);
+    if (a_CivCommAction)
+        H->hook_create(M, (void*)a_CivCommAction, (void*)h_CivCommAction, (void**)&o_CivCommAction);
+    if (a_CivRequestTrade)
+        H->hook_create(M, (void*)a_CivRequestTrade, (void*)h_CivRequestTrade, (void**)&o_CivRequestTrade);
 
     savestrip::add_save_hooks(on_save_start, on_save_end);
 
@@ -3796,8 +4170,103 @@ void init()
            (int)(o_LaunchGlobalSW != nullptr), (int)(o_TradeDelivery != nullptr));
 }
 
+static void host_drain_away_ops()
+{
+    if (!active() || !is_host())
+        return;
+    bool drained = false;
+    if (!g_away_inf_charges.empty()) {
+        auto q = std::move(g_away_inf_charges);
+        g_away_inf_charges.clear();
+        for (const auto& c : q) {
+            host_charge_player(c.actor, c.cost);
+            drained = true;
+        }
+    }
+    if (!g_away_diplo_spends.empty()) {
+        auto q = std::move(g_away_diplo_spends);
+        g_away_diplo_spends.clear();
+        for (const auto& ds : q) {
+            if (void* src = civ_of_player(ds.from); src && can_apply_diplo_spend(ds.from, ds.amount, civ_money(src))) {
+                if (host_charge_player(ds.from, ds.amount)) {
+                    g_st.diplo_spends++;
+                    drained = true;
+                }
+            }
+        }
+    }
+    if (!g_away_diplo_gifts.empty()) {
+        auto q = std::move(g_away_diplo_gifts);
+        g_away_diplo_gifts.clear();
+        for (const auto& dg : q) {
+            void* src = civ_of_player(dg.from);
+            void* dst = civ_of_player(dg.dg.target_pid);
+            if (src && dst && can_apply_diplo_gift(dg.from, dg.dg.target_pid, dg.dg.amount, civ_money(src)) &&
+                host_charge_player(dg.from, dg.dg.amount)) {
+                host_credit_player(dg.dg.target_pid, dg.dg.amount);
+                g_st.diplo_gifts++;
+                drained = true;
+            }
+        }
+    }
+    if (!g_away_gifts.empty()) {
+        auto q = std::move(g_away_gifts);
+        g_away_gifts.clear();
+        for (const auto& ag : q) {
+            host_apply_gift(ag.from, ag.g);
+            drained = true;
+        }
+    }
+    if (!g_away_spec_picks.empty()) {
+        auto q = std::move(g_away_spec_picks);
+        g_away_spec_picks.clear();
+        for (const auto& sp : q) {
+            host_apply_spec_pick(sp.from, sp.spec);
+            drained = true;
+        }
+    }
+    if (!g_away_comm_actions.empty()) {
+        auto q = std::move(g_away_comm_actions);
+        g_away_comm_actions.clear();
+        for (const auto& ca : q) {
+            host_apply_comm_action(ca.from, ca.ca);
+            drained = true;
+        }
+    }
+    if (!g_away_npc_infs.empty()) {
+        auto q = std::move(g_away_npc_infs);
+        g_away_npc_infs.clear();
+        for (const auto& ni : q) {
+            on_npc_influence(rivals::Stage::Civ, ni.action, ni.actor, ni.npc_id, ni.rival_id);
+            drained = true;
+        }
+    }
+    if (!g_away_draft_picks.empty()) {
+        auto q = std::move(g_away_draft_picks);
+        g_away_draft_picks.clear();
+        for (const auto& dp : q) {
+            hook_draft_pick(dp.actor, dp.item_id, dp.kind, dp.label);
+            drained = true;
+        }
+    }
+    if (g_pending_race_winner < kMaxPlayers) {
+        uint8_t w = g_pending_race_winner;
+        g_pending_race_winner = 255;
+        hook_stage_race_end(w);
+        drained = true;
+    }
+    if (drained) {
+        g_assign_dirty = true;
+        if (H && M)
+            H->log(M, SK_INFO, "civ_rivals: drained queued Host-in-Editor away ops on return to Civ (BUG-1681)");
+    }
+}
+
 void tick_any_stage(double /*now*/)
 {
+    uint32_t m = game::mode_id();
+    if (m != modes::kCiv && m != modes::kEditor && m != modes::kEdit)
+        g_in_civ_session = false;
     // RTS-13: mode-exit perspective cleanup must run before civ::active() early return in civ::tick.
     if (!active() && g_swap_applied)
         restore_perspective();
@@ -3813,8 +4282,10 @@ void tick(double now)
             host_deliver_tribe_draft_payouts();
         return;
     }
+    g_in_civ_session = true;
     if (is_host()) {
         host_ensure_assignments(now);
+        host_drain_away_ops();
         host_sync_guest_designs(now);
         host_sync_host_species(now);
         host_deliver_tribe_draft_payouts();

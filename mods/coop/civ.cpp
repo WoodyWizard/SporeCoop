@@ -1,4 +1,5 @@
 #include "civ.h"
+#include "civ_editors.h"
 #include "civ_internal.h"
 #include "civ_rivals.h"
 #include "designs.h"
@@ -1768,6 +1769,60 @@ static void* SK_THISCALL h_PlannerSpawnVeh(void* planner, uint32_t design_id)
     return o_PlannerSpawnVeh(planner, design_id);
 }
 
+static uintptr_t a_TurretRepairCost = 0;
+static uintptr_t a_CityCaptureFromTalk = 0;
+static void* city_of_building(void* b);
+
+// BUG-1640: intercept Civ world-view pie commands (0x00CF3350) on Guest:
+// 0x037EAF27 CitySellBuilding, 0x039A6152 TurretRepair, 0x037EAF2A BuildingRepair,
+// 0x037EAF2B DemolishBuilding, and 0x037EAF29 CityEditBuilding (guarding civedit bypass).
+using CivPieCmd_t = uint32_t(SK_THISCALL*)(void*, uint32_t);
+static CivPieCmd_t o_CivPieCmd;
+static uint32_t SK_THISCALL h_CivPieCmd(void* ui, uint32_t cmd_id)
+{
+    if (!g_applying && is_guest() && active() && ui && skg::readable(ui, 0x11C)) {
+        using civ_rivals_logic::PieActionMsg;
+        using civ_rivals_logic::PieOp;
+        if (cmd_id == 0x037EAF29u && civedit::active()) {
+            if (C.feed)
+                C.feed(i18n::tr("Edit building designs from the City Planner so they sync to all players.",
+                                "Редактируйте дизайн зданий через планировщик города, чтобы они синхронизировались."));
+            return 0;
+        }
+        if (cmd_id == 0x037EAF27u || cmd_id == 0x037EAF2Au || cmd_id == 0x037EAF2Bu) {
+            void* bld = F<void*>(ui, 0x10C);
+            void* city = bld ? city_of_building(bld) : nullptr;
+            int ci = city ? host_index_of_city(city) : -1;
+            net::Vec3 bp{};
+            if (bld && city && ci >= 0 && game::object_position(bld, bp)) {
+                civ_rivals::suppress_local_spend();
+                PieOp op = cmd_id == 0x037EAF27u ? PieOp::SellBuilding
+                           : (cmd_id == 0x037EAF2Au ? PieOp::RepairBuilding : PieOp::DemolishBuilding);
+                net::Writer w;
+                civ_rivals_logic::write_pie_action(w, {op, (uint8_t)ci, game::noun_id(bld), {bp.x, bp.y, bp.z}});
+                send_cmd(w);
+                H->log(M, SK_INFO, "civ: guest pie cmd 0x%08X on city %d building %08X relayed to host (BUG-1640)",
+                       (unsigned)cmd_id, ci, (unsigned)game::noun_id(bld));
+                return 0;
+            }
+        } else if (cmd_id == 0x039A6152u) {
+            void* tur = F<void*>(ui, 0x118);
+            void* city = (tur && skg::readable(tur, 0x68C)) ? F<void*>(tur, 0x688) : nullptr;
+            int ci = city ? host_index_of_city(city) : -1;
+            net::Vec3 tp{};
+            if (tur && city && ci >= 0 && game::object_position(tur, tp)) {
+                civ_rivals::suppress_local_spend();
+                net::Writer w;
+                civ_rivals_logic::write_pie_action(w, {PieOp::RepairTurret, (uint8_t)ci, 0u, {tp.x, tp.y, tp.z}});
+                send_cmd(w);
+                H->log(M, SK_INFO, "civ: guest turret repair on city %d relayed to host (BUG-1640)", ci);
+                return 0;
+            }
+        }
+    }
+    return o_CivPieCmd(ui, cmd_id);
+}
+
 // BUG-1663: wrap City Planner vehicle drop/drag-sell (0x00D11730) so h_AddMoney blocks local refund
 // and h_VehicleRemove relays kCmdSellVehicle to Host.
 using PlannerDropVeh_t = int(SK_THISCALL*)(void*, uint32_t, uint32_t);
@@ -3289,6 +3344,8 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_CityPlaceInLayout = H->sym("SporeCoop::City_PlaceInLayout"); // optional (BUG-1664)
     a_OrnamentSetModel = H->sym("SporeCoop::cOrnament_SetModel"); // optional (BUG-1664)
     a_CityRebuildWalls = H->sym("SporeCoop::City_RebuildWalls"); // optional (BUG-1664)
+    a_TurretRepairCost = H->sym("SporeCoop::Turret_GetRepairCost"); // optional (BUG-1640)
+    a_CityCaptureFromTalk = H->sym("SporeCoop::cCity_CaptureFromTalk"); // optional (BUG-1640)
     if (a_WriteCityData)
         H->hook_create(M, (void*)a_WriteCityData, (void*)h_WriteCityData, (void**)&o_WriteCityData);
     a_PlannerMoneyAddRet = H->sym("SporeCoop::CommunityEditor_Money_AddRet"); // optional (BUG-1532, GOG 2024)
@@ -3383,6 +3440,8 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
         H->hook_create(M, (void*)ps, (void*)h_PlannerSpawnVeh, (void**)&o_PlannerSpawnVeh);
     if (uintptr_t pd = H->sym("SporeCoop::CommunityEditor_DropVehicle")) // BUG-1663: planner vehicle drag-sell
         H->hook_create(M, (void*)pd, (void*)h_PlannerDropVeh, (void**)&o_PlannerDropVeh);
+    if (uintptr_t pc = H->sym("SporeCoop::CivPie_HandleCommand")) // BUG-1640: world-view pie commands
+        H->hook_create(M, (void*)pc, (void*)h_CivPieCmd, (void**)&o_CivPieCmd);
     a_AddTradeRoute = H->sym("Simulator::cCity::AddTradeRoute"); // BUG-0494 (optional)
     if ((a_EditorUpdate = H->sym("SporeCoop::CommunityEditor_Update")))
         H->hook_create(M, (void*)a_EditorUpdate, (void*)h_EditorUpdate, (void**)&o_EditorUpdate);
@@ -4349,6 +4408,179 @@ static bool host_handle_extra_cmd(uint8_t from, net::Reader& r)
             H->log(M, SK_INFO, "civ: set vehicle #%u stance=%u for player %u (BUG-1663)", (unsigned)vid,
                    (unsigned)stance, (unsigned)from);
         }
+        return true;
+    }
+
+    if (kind == civ_rivals_logic::kCmdPieAction) {
+        r.u8();
+        civ_rivals_logic::PieActionMsg msg;
+        if (!civ_rivals_logic::read_pie_action(r, msg)) {
+            g_n.cmds_rejected++;
+            return true;
+        }
+        void* city = host_city(msg.ci);
+        bool riv = civ_rivals::active();
+        if (riv && city && civ_rivals::player_of_pol(pol_of(city)) == from)
+            g_city_owner[city] = from;
+        uint8_t co = city ? owner_of_city(city) : 0xFF;
+        if (!city || (co != from && co != kShared)) {
+            g_n.cmds_rejected++;
+            return true;
+        }
+        auto find_bld = [&](uint32_t noun, const civ_rivals_logic::Vec3& want) -> void* {
+            net::Vec3 wp{want.x, want.y, want.z};
+            void* best = nullptr;
+            float bd = 15.0f;
+            for (void* bl : vec_of((uint8_t*)city + kCityBuildings)) {
+                if (!bl || (noun && game::noun_id(bl) != noun))
+                    continue;
+                net::Vec3 bp{};
+                if (game::object_position(bl, bp)) {
+                    float d = net::dist(bp, wp);
+                    if (d < bd) {
+                        bd = d;
+                        best = bl;
+                    }
+                }
+            }
+            return best;
+        };
+        auto charge_player = [&](float cost) -> bool {
+            if (!std::isfinite(cost) || cost <= 0.0f)
+                return true;
+            if (riv)
+                return civ_rivals::host_charge_player(from, cost);
+            void* pc = player_civ();
+            if (!pc)
+                return false;
+            civ_wallet::PayAs pay(from);
+            float avail = thiscall<float>(a_GetMoney, pc);
+            if (!civlogic::can_pay(avail, cost))
+                return false;
+            thiscall<void>(a_SpendMoney, pc, cost);
+            return true;
+        };
+        auto credit_player = [&](float amt) {
+            if (!std::isfinite(amt) || amt <= 0.0f)
+                return;
+            if (riv) {
+                civ_rivals::host_credit_player(from, amt);
+                civ_rivals::host_broadcast_assign_now();
+            } else if (!civ_wallet::host_refund(from, amt)) {
+                if (void* pc = player_civ(); pc && o_AddMoney)
+                    o_AddMoney(pc, amt, 0);
+            }
+        };
+        using civ_rivals_logic::PieOp;
+        if (msg.op == PieOp::SellBuilding || msg.op == PieOp::DemolishBuilding) {
+            void* b = find_bld(msg.noun, msg.pos);
+            if (!b) {
+                g_n.cmds_rejected++;
+                return true;
+            }
+            float refund = 0.0f;
+            if (msg.op == PieOp::SellBuilding) {
+                float pr = vcall<float>(b, 0x5C / 4);
+                if (std::isfinite(pr) && pr > 0.0f)
+                    refund = std::min(pr, 100000.0f) * 0.5f;
+            }
+            {
+                callguard::Hold applying(g_applying);
+                thiscall<void>(a_DestroyBuilding, city, b);
+            }
+            if (refund > 0.0f)
+                credit_player(refund);
+            g_n.cmds_done++;
+            return true;
+        }
+        if (msg.op == PieOp::RepairBuilding) {
+            void* b = find_bld(msg.noun, msg.pos);
+            if (!b) {
+                g_n.cmds_rejected++;
+                return true;
+            }
+            float cost = vcall<float>(b, 0x60 / 4);
+            if (!std::isfinite(cost) || cost < 0.0f)
+                cost = 0.0f;
+            if (!charge_player(cost)) {
+                g_n.cmds_rejected++;
+                return true;
+            }
+            {
+                callguard::Hold applying(g_applying);
+                vcall<void>((uint8_t*)b + 0x120, 0x2C / 4, 0);
+            }
+            if (riv)
+                civ_rivals::host_broadcast_assign_now();
+            g_hp_sent.erase(city);
+            g_n.cmds_done++;
+            return true;
+        }
+        if (msg.op == PieOp::RepairTurret) {
+            net::Vec3 wp{msg.pos.x, msg.pos.y, msg.pos.z};
+            void* tur = nullptr;
+            float bd = 12.0f;
+            for (auto& [t, p] : turrets_of(city)) {
+                float d = net::dist(p, wp);
+                if (d < bd) {
+                    bd = d;
+                    tur = t;
+                }
+            }
+            if (!tur) {
+                g_n.cmds_rejected++;
+                return true;
+            }
+            float cost = a_TurretRepairCost ? thiscall<float>(a_TurretRepairCost, tur) : 0.0f;
+            if (!std::isfinite(cost) || cost < 0.0f)
+                cost = 0.0f;
+            if (!charge_player(cost)) {
+                g_n.cmds_rejected++;
+                return true;
+            }
+            {
+                callguard::Hold applying(g_applying);
+                vcall<void>((uint8_t*)tur + 0x588, 0x2C / 4, 0);
+            }
+            if (riv)
+                civ_rivals::host_broadcast_assign_now();
+            g_turret_sent.erase(city);
+            host_send_turrets(msg.ci, city, H->time_seconds());
+            g_n.cmds_done++;
+            return true;
+        }
+        return true;
+    }
+
+    if (kind == civ_rivals_logic::kCmdCommSurrender) {
+        r.u8();
+        uint32_t speaker_pol = r.u32();
+        if (!r.ok() || !speaker_pol || !a_CityCaptureFromTalk) {
+            g_n.cmds_rejected++;
+            return true;
+        }
+        void* sc = thiscall<void*>(a_CivByPol, nm(), speaker_pol);
+        void* pc = player_civ();
+        if (!sc || !pc || sc == pc || (civ_rivals::active() && civ_rivals::player_of_pol(speaker_pol) >= 0)) {
+            g_n.cmds_rejected++;
+            return true;
+        }
+        uint32_t actor_pol = pol_of(pc);
+        int cap_type = 0;
+        auto pcs = vec_of((uint8_t*)pc + kCivCities);
+        if (!pcs.empty() && skg::readable(pcs[0], kCitySpecialty + 4))
+            cap_type = F<int>(pcs[0], kCitySpecialty);
+        auto scs = vec_of((uint8_t*)sc + kCivCities);
+        int prev_cap = g_capture_for;
+        g_capture_for = from;
+        for (void* c : scs) {
+            if (c && !civ_rivals::block_capture(c, actor_pol))
+                thiscall<void>(a_CityCaptureFromTalk, c, actor_pol, cap_type, 1, 1);
+        }
+        g_capture_for = prev_cap;
+        g_n.cmds_done++;
+        H->log(M, SK_INFO, "civ: accepted NPC pol=0x%08X surrender for player %u (Together, BUG-1640)",
+               (unsigned)speaker_pol, (unsigned)from);
         return true;
     }
 

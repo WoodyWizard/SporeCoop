@@ -360,11 +360,15 @@ inline bool can_apply_diplo_gift(uint8_t from, uint8_t to, float amount, float s
 constexpr uint8_t kCmdPlannerSync = 9;
 constexpr uint8_t kCmdSellVehicle = 11;
 constexpr uint8_t kCmdVehicleStance = 13; // BUG-1663: u16 vid, u8 stance (0=Aggressive, 1=Passive)
+constexpr uint8_t kCmdPieAction = 14;     // BUG-1640: world-view pie commands (sell/repair/demolish)
+constexpr uint8_t kCmdCommSurrender = 15; // BUG-1640: Together-mode Accept NPC Surrender (0x3EF09234)
 constexpr uint32_t kPlannerOrnMagic = 0x4F524E31u; // "ORN1" optional backward-compatible ornament/wall tail
 constexpr uint8_t kSkDiploGift = 17; // MSG_RIVALS_FACTION subkind: vanilla diplomacy Sporebucks gift
 constexpr uint8_t kSkSpecPick = 18;  // MSG_RIVALS_FACTION subkind: guest starting specialty choice (BUG-1590)
 constexpr uint8_t kSkDiploSpend = 19; // MSG_RIVALS_FACTION subkind: vanilla diplomacy spend (mercenary/tribute/peace/NPC gift, BUG-1612)
 constexpr uint8_t kSkSwAck = 20;      // MSG_RIVALS_FACTION subkind: host -> guest ACK that CMD_SUPER fired (RTS-13)
+constexpr uint8_t kSkCommAction = 22;  // BUG-1640: guest -> host native FUN_00CFF010 comm action relay
+constexpr uint8_t kSkTradePrompt = 23; // BUG-1640: host -> guest native trade route Accept/Decline prompt
 constexpr float kDefaultTurretCost = 500.0f;
 constexpr float kMaxBuildingPrice = 100000.0f;
 
@@ -1655,6 +1659,141 @@ inline bool can_apply_diplo_spend(uint8_t from, float amount, float sender_wealt
     if (!std::isfinite(amount) || amount <= 0.0f || amount > kMaxGiftAmount)
         return false;
     return std::isfinite(sender_wealth) && sender_wealth >= 0.0f;
+}
+
+// ---------------- BUG-1640: Native Civ comm actions, trade route prompts, and pie commands ----------------
+enum class PieOp : uint8_t {
+    SellBuilding = 1,
+    RepairTurret = 2,
+    RepairBuilding = 3,
+    DemolishBuilding = 4,
+};
+
+struct PieActionMsg {
+    PieOp op = PieOp::SellBuilding;
+    uint8_t ci = 0;
+    uint32_t noun = 0;
+    Vec3 pos{};
+};
+
+inline void write_pie_action(net::Writer& w, const PieActionMsg& m)
+{
+    w.u8(kCmdPieAction);
+    w.u8((uint8_t)m.op);
+    w.u8(m.ci);
+    w.u32(m.noun);
+    w.f32(m.pos.x);
+    w.f32(m.pos.y);
+    w.f32(m.pos.z);
+}
+
+inline bool read_pie_action(net::Reader& r, PieActionMsg& out)
+{
+    uint8_t op = r.u8();
+    uint8_t ci = r.u8();
+    uint32_t noun = r.u32();
+    Vec3 pos{r.f32(), r.f32(), r.f32()};
+    if (!r.ok() || op < 1 || op > 4 || !finite_vec3(pos))
+        return false;
+    out = {(PieOp)op, ci, noun, pos};
+    return true;
+}
+
+// Classifier for FUN_00CFF010 (CivCommAction_Apply) hashes relayed from Guest to Host (BUG-1640).
+inline bool is_relayed_civ_comm_action(uint32_t act)
+{
+    switch (act) {
+    case 0x91386D6Cu: // -0x6EC79294 Hire Nation to Attack
+    case 0xE7977907u: // -0x186886F9 Accept NPC offer (+4000 cut trade)
+    case 0x9F0FF4CBu: // -0x60F00B35 Accept NPC offer (+2000 ally & attack)
+    case 0xD50A1A6Du: // -0x2AF5E593 Accept NPC offer (break trade favor)
+    case 0x24E1525Du: // Accept NPC offer (join war)
+    case 0x3EF09234u: // Accept NPC Surrender
+    case 0x70C14C34u: // Compliment
+    case 0x410C4A65u: // Gift 1000
+    case 0x5EA6D3EDu: // Gift 2000
+    case 0xD648ED4Du: // -0x29B712B3 Gift 4000
+    case 0x23A2D684u: // Pay Tribute
+    case 0x26B14441u: // Insult
+    case 0x0764C336u: // Threaten 1
+    case 0x764EA37Cu: // Threaten 2
+    case 0x789418DCu: // Threaten 3
+    case 0x758330B8u: // City-buy offer 0
+    case 0x758330BBu: // City-buy offer 1
+    case 0x758330BAu: // City-buy offer 2
+    case 0x758330BDu: // City-buy offer 3
+    case 0x758330BCu: // City-buy offer 4
+    case 0x6668560Eu: // City-buy accept 1
+    case 0x8650BD5Bu: // -0x79AF42A5 City-buy accept 2
+    case 0xBF3B803Au: // -0x40C47FC6 City-buy reject 1
+    case 0x96508A98u: // -0x69AF7568 City-buy reject 2
+    case 0xCADAC8A0u: // -0x35253760 Trade Route Accept
+    case 0x1125D6A9u: // Trade Route Decline
+    case 0x6BA64250u: // Dismiss Pending NPC Request
+        return true;
+    default:
+        return false;
+    }
+}
+
+struct CommActionMsg {
+    uint32_t action_id = 0;
+    uint32_t speaker_pol = 0;
+    uint32_t target_pol = 0;
+    uint8_t city_idx = 0xFF;
+    float amount = 0.0f;
+};
+
+inline void write_comm_action(net::Writer& w, const CommActionMsg& m)
+{
+    w.u32(m.action_id);
+    w.u32(m.speaker_pol);
+    w.u32(m.target_pol);
+    w.u8(m.city_idx);
+    w.f32(m.amount);
+}
+
+inline bool read_comm_action(net::Reader& r, CommActionMsg& out)
+{
+    uint32_t act = r.u32();
+    uint32_t sp = r.u32();
+    uint32_t tp = r.u32();
+    uint8_t ci = r.u8();
+    float amt = r.f32();
+    if (!r.ok() || !is_relayed_civ_comm_action(act) || !std::isfinite(amt) || amt < -kMaxGiftAmount ||
+        amt > kMaxGiftAmount)
+        return false;
+    out = {act, sp, tp, ci, amt};
+    return true;
+}
+
+struct TradePromptMsg {
+    uint32_t sender_pol = 0;
+    uint8_t city_idx = 0xFF;
+};
+
+inline void write_trade_prompt(net::Writer& w, const TradePromptMsg& m)
+{
+    w.u32(m.sender_pol);
+    w.u8(m.city_idx);
+}
+
+inline bool read_trade_prompt(net::Reader& r, TradePromptMsg& out)
+{
+    uint32_t sp = r.u32();
+    uint8_t ci = r.u8();
+    if (!r.ok() || !sp || ci == 0xFF)
+        return false;
+    out = {sp, ci};
+    return true;
+}
+
+// BUG-1681: Host temporarily inside an editor during an active Civ Rivals session queues incoming Rivals ops
+// instead of dropping them or letting Influence bypass payment.
+inline bool should_queue_host_away(bool fix_on, bool in_civ_session, bool is_host, bool connected,
+                                   bool stage_is_rivals, bool in_editor)
+{
+    return fix_on && in_civ_session && is_host && connected && stage_is_rivals && in_editor;
 }
 
 // Pure helper for Civ guest city catch-up stall detection (BUG-1612): if expansion claims founded >= host_total

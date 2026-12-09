@@ -1006,6 +1006,61 @@ static void test_planner_ornaments_and_stance_loco()
     assert(lout.wall_style == 0 && lout.added_ornaments.empty() && lout.removed_ornaments.empty());
 }
 
+static void test_comm_actions_pie_and_host_away()
+{
+    // BUG-1640: PieActionMsg round-trip & validation
+    {
+        PieActionMsg pm{PieOp::RepairTurret, 4, 0x0436F342u, {10.0f, -20.0f, 30.0f}};
+        net::Writer w;
+        write_pie_action(w, pm);
+        net::Reader r(w.data.data(), w.data.size());
+        assert(r.u8() == kCmdPieAction);
+        PieActionMsg out;
+        assert(read_pie_action(r, out));
+        assert(out.op == PieOp::RepairTurret && out.ci == 4 && out.noun == 0x0436F342u);
+        assert(out.pos.x == 10.0f && out.pos.y == -20.0f && out.pos.z == 30.0f);
+    }
+
+    // BUG-1640: CommActionMsg classifier & round-trip
+    assert(is_relayed_civ_comm_action(0x91386D6Cu)); // Hire Nation
+    assert(is_relayed_civ_comm_action(0xE7977907u)); // +4000 cut trade
+    assert(is_relayed_civ_comm_action(0x9F0FF4CBu)); // +2000 ally & attack
+    assert(is_relayed_civ_comm_action(0x3EF09234u)); // Accept NPC Surrender
+    assert(is_relayed_civ_comm_action(0xCADAC8A0u)); // Accept Trade Route
+    assert(is_relayed_civ_comm_action(0x1125D6A9u)); // Decline Trade Route
+    assert(is_relayed_civ_comm_action(0x6BA64250u)); // Dismiss pending comm
+    assert(is_relayed_civ_comm_action(0x70C14C34u)); // Compliment
+    assert(!is_relayed_civ_comm_action(0xDEADBEEFu));
+    {
+        CommActionMsg cm{0x91386D6Cu, 0x1111u, 0x2222u, 2, 1500.0f};
+        net::Writer w;
+        write_comm_action(w, cm);
+        net::Reader r(w.data.data(), w.data.size());
+        CommActionMsg out;
+        assert(read_comm_action(r, out));
+        assert(out.action_id == 0x91386D6Cu && out.speaker_pol == 0x1111u && out.target_pol == 0x2222u);
+        assert(out.city_idx == 2 && out.amount == 1500.0f);
+    }
+
+    // BUG-1640: TradePromptMsg round-trip
+    {
+        TradePromptMsg tp{0xABCD1234u, 5};
+        net::Writer w;
+        write_trade_prompt(w, tp);
+        net::Reader r(w.data.data(), w.data.size());
+        TradePromptMsg out;
+        assert(read_trade_prompt(r, out));
+        assert(out.sender_pol == 0xABCD1234u && out.city_idx == 5);
+    }
+
+    // BUG-1681: Host-in-Editor away queueing predicate
+    assert(should_queue_host_away(true, true, true, true, true, true));
+    assert(!should_queue_host_away(true, true, true, true, true, false));  // not in editor
+    assert(!should_queue_host_away(true, false, true, true, true, true));  // not in Civ session
+    assert(!should_queue_host_away(true, true, false, true, true, true));  // guest
+    assert(!should_queue_host_away(true, true, true, true, false, true));  // Together mode
+}
+
 int main()
 {
     test_base_distance_selection();
@@ -1029,6 +1084,7 @@ int main()
     test_expansion_sites_and_draft_defer_and_player_rel();
     test_coastal_capital_and_air_unlock_guards();
     test_planner_ornaments_and_stance_loco();
+    test_comm_actions_pie_and_host_away();
     printf("civ_rivals_tests: all passed\n");
     return 0;
 }
