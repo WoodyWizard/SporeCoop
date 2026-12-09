@@ -8,7 +8,7 @@ reported: 2026-12-09
 source: Post-v0.8.7 Static Cluster Audit (Auditor 4 - wire compat, 3-4p & lifecycle)
 role: both
 versions: 0.8.7
-fixed_in: unreleased
+fixed_in: 0.8.7.1
 branch: main
 commits: 4844f267
 tests: tests/adventure_tests.cpp, tests/adv_editor_tests.cpp, ga_lab, mixed
@@ -43,3 +43,4 @@ Shared global stream state and Host-only `except` filtering assumed 2-player Hos
 ## History
 - 2026-12-09: opened from post-v0.8.7 static cluster audit.
 - 2026-12-09: fixed in `4844f267` and verified via unit tests, GA Lab, and `mixed` SPORE-lab.
+- 2026-12-09: released in 0.8.7.1.

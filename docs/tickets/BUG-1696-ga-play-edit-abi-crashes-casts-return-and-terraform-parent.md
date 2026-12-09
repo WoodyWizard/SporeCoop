@@ -8,7 +8,7 @@ reported: 2026-12-09
 source: Post-v0.8.7 Ghidra ABI Audit (Auditor 2 - 76 symbols, 31 hooks against GOG 2024 SporeApp.exe)
 role: both
 versions: 0.8.7
-fixed_in: unreleased
+fixed_in: 0.8.7.1
 branch: main
 commits: 4844f267
 tests: tests/adventure_tests.cpp, tests/adv_editor_tests.cpp, ga_lab
@@ -47,3 +47,4 @@ Multiple-inheritance `cGameData*` vs `cSpatialObject*` / `cLocomotiveObject*` po
 ## History
 - 2026-12-09: opened from post-v0.8.7 Ghidra ABI audit.
 - 2026-12-09: fixed in `4844f267` and verified via unit tests + full GA Lab.
+- 2026-12-09: released in 0.8.7.1.

@@ -8,7 +8,7 @@ reported: 2026-12-09
 source: Post-v0.8.7 Ghidra ABI Audit (Auditor 1 - 35 symbols, 27 hooks against GOG 2024 SporeApp.exe)
 role: both
 versions: 0.8.7
-fixed_in: unreleased
+fixed_in: 0.8.7.1
 branch: main
 commits: 3dba71e9
 tests: tests/space_tests.cpp, tests/space_rivals_tests.cpp, space, rivals_space, space_fleet_leader, space_fleet_host_leaves, space_editor_colonies
@@ -44,3 +44,4 @@ Signature and struct-layout mismatches against `SporeApp.exe` introduced during 
 ## History
 - 2026-12-09: opened from post-v0.8.7 Ghidra ABI audit.
 - 2026-12-09: fixed in `3dba71e9` and verified via unit tests + SPORE-lab.
+- 2026-12-09: released in 0.8.7.1.

@@ -8,7 +8,7 @@ reported: 2026-12-09
 source: Post-v0.8.7 Static Cluster Audit (Auditor 4 - transitions, reconnect & 3-4p races)
 role: both
 versions: 0.8.7
-fixed_in: unreleased
+fixed_in: 0.8.7.1
 branch: main
 commits: 19b17ce0
 tests: tests/civ_tests.cpp, tests/library_tests.cpp, civ_away_ground, shared_library, rivals_civ
@@ -40,3 +40,4 @@ Over-broad `kLoad` reset in `civ_rivals.cpp` and missing cleanup/fallback paths 
 ## History
 - 2026-12-09: opened from post-v0.8.7 static cluster audit.
 - 2026-12-09: fixed in `19b17ce0` and verified via unit tests + SPORE-lab.
+- 2026-12-09: released in 0.8.7.1.

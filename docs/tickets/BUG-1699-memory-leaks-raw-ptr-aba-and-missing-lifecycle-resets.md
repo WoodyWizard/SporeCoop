@@ -8,7 +8,7 @@ reported: 2026-12-09
 source: Post-v0.8.7 Static Cluster Audit (Auditor 4 - 32-bit memory & lifecycle cluster)
 role: both
 versions: 0.8.7
-fixed_in: unreleased
+fixed_in: 0.8.7.1
 branch: main
 commits: 3dba71e9, 19b17ce0
 tests: tests/core_tests.cpp, tests/space_tests.cpp, tests/civ_tests.cpp, tests/tribe_tests.cpp
@@ -43,3 +43,4 @@ New v0.8.7 caches/queues were added without world-change resets, size bounds, or
 ## History
 - 2026-12-09: opened from post-v0.8.7 static cluster audit.
 - 2026-12-09: fixed in `3dba71e9` and `19b17ce0` and verified via unit tests + SPORE-lab.
+- 2026-12-09: released in 0.8.7.1.

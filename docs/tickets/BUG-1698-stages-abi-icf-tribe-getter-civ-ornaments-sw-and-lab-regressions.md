@@ -8,7 +8,7 @@ reported: 2026-12-09
 source: Post-v0.8.7 Ghidra ABI Audit (Auditor 3 - 162 symbols, 45 hooks) + SPORE-lab out/lab/20261209-153731
 role: both
 versions: 0.8.7
-fixed_in: unreleased
+fixed_in: 0.8.7.1
 branch: main
 commits: 19b17ce0
 tests: rivals_editor_drama, rivals_tribe_wipe, rivals_civ_spec_sw, tests/civ_tests.cpp, tests/tribe_tests.cpp, tests/tribe_rivals_tests.cpp
@@ -48,3 +48,4 @@ ICF symbol aliasing on `0x00BFC730`, wrong city layout offset (`0x3EC` vs `0x450
 ## History
 - 2026-12-09: opened from post-v0.8.7 Ghidra ABI audit and SPORE-lab `out/lab/20261209-153731`.
 - 2026-12-09: fixed in `19b17ce0` and verified GREEN in `out/lab/20261209-161752`.
+- 2026-12-09: released in 0.8.7.1.

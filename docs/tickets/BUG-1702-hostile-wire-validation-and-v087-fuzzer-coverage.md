@@ -8,7 +8,7 @@ reported: 2026-12-09
 source: Post-v0.8.7 Static Cluster Audit (Auditor 4 - wire parser safety & fuzzer coverage)
 role: both
 versions: 0.8.7
-fixed_in: unreleased
+fixed_in: 0.8.7.1
 branch: main
 commits: 3dba71e9, 19b17ce0
 tests: tests/fuzz_decoders.cpp, tests/space_tests.cpp, tests/civ_tests.cpp, tests/tribe_tests.cpp
@@ -38,3 +38,4 @@ Rapid v0.8.7 feature additions trusted peer-sent fields and omitted matching fuz
 ## History
 - 2026-12-09: opened from post-v0.8.7 static cluster audit.
 - 2026-12-09: fixed in `3dba71e9` and `19b17ce0` and verified via `unit-fuzz` + ASan/UBSan/TSan.
+- 2026-12-09: released in 0.8.7.1.

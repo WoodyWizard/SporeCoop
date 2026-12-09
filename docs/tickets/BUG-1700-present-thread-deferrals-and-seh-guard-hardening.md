@@ -8,7 +8,7 @@ reported: 2026-12-09
 source: Post-v0.8.7 Static Cluster Audit (Auditor 4 - Present/SEH safety cluster)
 role: both
 versions: 0.8.7
-fixed_in: unreleased
+fixed_in: 0.8.7.1
 branch: main
 commits: 3dba71e9, 19b17ce0
 tests: tests/core_tests.cpp, space, civ, tribe, rivals_civ, rivals_tribe
@@ -39,3 +39,4 @@ Direct invocation of simulation/UTFWin natives from `on_frame` and manual flag p
 ## History
 - 2026-12-09: opened from post-v0.8.7 static cluster audit.
 - 2026-12-09: fixed in `3dba71e9` and `19b17ce0` and verified via unit tests + SPORE-lab.
+- 2026-12-09: released in 0.8.7.1.
