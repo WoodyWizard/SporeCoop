@@ -43,5 +43,14 @@ std::string debug(const std::vector<std::string>& args);
 void frame_start(double session_t, bool clock_ok);
 // BUG-0677: a guest's hit whose attacker (a combatant) is a mirror of a host ship: a copied shot, it hurts nothing
 bool shot_is_cosmetic(void* attacker_combatant);
+// BUG-1645 / BUG-1647: true when this client is actively mirroring fleet leader `pid` in the current place.
+bool is_mirroring_leader(uint8_t pid);
+// BUG-1645: receive a partner's type==3 allied escort fleet (posse + Mini-U) snapshot (MSG_SPACE K_ESCORT_STATE).
+void on_escort_state(uint8_t origin, net::Reader& r);
+
+// BUG-1668: partner player weapon/shield FireTool visual replay on puppets.
+void replay_player_fx(uint8_t origin, uint32_t place, uint32_t tool_inst, const float aim[3], int dp, int a5);
+bool replaying_player_fx();
+void* puppet_of(uint8_t id);
 
 } // namespace squadron

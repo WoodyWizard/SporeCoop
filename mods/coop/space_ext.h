@@ -180,4 +180,23 @@ std::vector<Row> rows_all(); // the page's rows, grouped by feature
 std::string status_all();
 bool debug(const std::vector<std::string>& args, std::string& out); // false: not a feature's command
 
+// BUG-1665 / BUG-1669 (space_eco.cpp): allow player_flag==0 PlanetEco_AddPlant/AddAnimal during Genesis Device,
+// and force an immediate K_ECO broadcast after Eco Mutation (0x06116922) or Species Eradicator (0x00BBCC80).
+void set_genesis_eco_active(bool on);
+void sync_eco_active_planet_now();
+
+// BUG-1646 / BUG-1667 (space_diplomacy.cpp / space_rivals.cpp / space_allies.cpp / spacecoop.cpp):
+// Hook integration for star ownership transfers (CaptureSystem / TransferStarOwnership / Fanatical Frenzy / BuyStar)
+// and Raider Rally (0xD0E48980 -> mission 0xBE436935).
+bool star_transfer_pre(void* star, uint32_t new_pol);
+void star_transfer_post(void* star, uint32_t old_owner, uint32_t new_pol, uint8_t mode);
+void star_transfer_internal_push(bool on);
+void notify_raider_rally(uint32_t planet_id, const float pos[3]);
+void replay_raider_rally(uint32_t planet_id, const float pos[3]);
+
+// BUG-1668 (spacecoop.cpp / space_rivals.cpp / squadron.cpp):
+// Space player weapon damage to cities/buildings/turrets/creatures, Gravitation Wave DestroyCity, and player FX visuals.
+void notify_city_destroyed(void* city, uint32_t attacker_pol);
+void notify_player_fire_fx(uint32_t place, uint32_t tool_inst, const float aim[3], int dp, int a5);
+
 } // namespace spaceext

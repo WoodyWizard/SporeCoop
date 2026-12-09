@@ -678,9 +678,11 @@ static void SK_THISCALL h_DestroyPlanet(void* self)
 
 static void __cdecl h_CaptureSystem(void* star, uint32_t new_pol)
 {
+    uint32_t cur_owner = readable(star, 0x74) ? F<uint32_t>(star, 0x54) : 0u;
+    if (!spaceext::star_transfer_pre(star, new_pol))
+        return;
     if (g_space_rivals_fix && rivals::stage_is_rivals(rivals::Stage::Space) && readable(star, 0x74)) {
         uint32_t sid = F<uint32_t>(star, 0x70);
-        uint32_t cur_owner = F<uint32_t>(star, 0x54);
         bool block = g_r7_guard_fix
                          ? r7_should_block_star_transfer(g_homes.is_protected_star(sid), g_emigrating_guard,
                                                          world::cinematic_playing(), cur_owner, new_pol)
@@ -691,14 +693,19 @@ static void __cdecl h_CaptureSystem(void* star, uint32_t new_pol)
             return;
         }
     }
+    spaceext::star_transfer_internal_push(true);
     o_CaptureSystem(star, new_pol);
+    spaceext::star_transfer_internal_push(false);
+    spaceext::star_transfer_post(star, cur_owner, new_pol, 1);
 }
 
 static void __cdecl h_TransferStar(void* star, uint32_t new_pol)
 {
+    uint32_t cur_owner = readable(star, 0x74) ? F<uint32_t>(star, 0x54) : 0u;
+    if (!spaceext::star_transfer_pre(star, new_pol))
+        return;
     if (g_space_rivals_fix && rivals::stage_is_rivals(rivals::Stage::Space) && readable(star, 0x74)) {
         uint32_t sid = F<uint32_t>(star, 0x70);
-        uint32_t cur_owner = F<uint32_t>(star, 0x54);
         bool block = g_r7_guard_fix
                          ? r7_should_block_star_transfer(g_homes.is_protected_star(sid), g_emigrating_guard,
                                                          world::cinematic_playing(), cur_owner, new_pol)
@@ -710,6 +717,7 @@ static void __cdecl h_TransferStar(void* star, uint32_t new_pol)
         }
     }
     o_TransferStar(star, new_pol);
+    spaceext::star_transfer_post(star, cur_owner, new_pol, 0);
 }
 
 static void SK_THISCALL h_SetCaptureProgress(void* city, uint32_t pol, float pct)
@@ -744,6 +752,7 @@ static void SK_THISCALL h_DestroyCity(void* self, void* city, uint32_t attacker_
             return;
         }
     }
+    spaceext::notify_city_destroyed(city, attacker_pol);
     o_DestroyCity(self, city, attacker_pol);
 }
 
@@ -1992,9 +2001,70 @@ static void display_finale_summary()
     }
 }
 
+// BUG-1681: away queues for Guest-in-Editor/GA so OP_CHARGE_MONEY and NPCREL_TURN_AGAINST/SMOOTH_OVER
+// never drop silently when player_empire() is temporarily null during an editor or adventure visit.
+struct QueuedNpcShift {
+    uint32_t pol = 0;
+    uint8_t actor = 0;
+    bool hostile = false;
+    std::string ename;
+    uint32_t epoch = 0;
+};
+static std::vector<QueuedNpcShift> g_queued_npc_shifts;
+static int32_t g_queued_charge_money = 0;
+static uint32_t g_queued_charge_epoch = 0;
+static bool g_away_ops_pending = false;
+
+static void drain_away_ops_task(void*)
+{
+    g_away_ops_pending = false;
+    if (!spaceext::in_space())
+        return;
+    void* emp = player_empire();
+    if (!readable(emp, 0xD4))
+        return;
+    uint32_t cur_epoch = spaceext::world_epoch();
+    if (g_queued_charge_money > 0) {
+        int32_t pr = g_queued_charge_money;
+        uint32_t ep = g_queued_charge_epoch;
+        g_queued_charge_money = 0;
+        g_queued_charge_epoch = 0;
+        if ((!ep || !cur_epoch || ep == cur_epoch) && a_AddMoney) {
+            int32_t cur = F<int32_t>(emp, 0xD0);
+            int32_t deduct = std::min(cur > 0 ? cur : 0, pr);
+            if (deduct > 0)
+                thiscall<void>(a_AddMoney, emp, -deduct);
+        }
+    }
+    if (!g_queued_npc_shifts.empty()) {
+        auto shifts = std::move(g_queued_npc_shifts);
+        g_queued_npc_shifts.clear();
+        for (const auto& st : shifts) {
+            if (st.epoch && cur_epoch && st.epoch != cur_epoch)
+                continue;
+            std::string ename = st.ename;
+            void* nemp = empire_of(st.pol);
+            if (nemp && readable((uint8_t*)nemp + 0x3C, 12)) {
+                std::string loc = str16((uint8_t*)nemp + 0x3C);
+                if (!loc.empty())
+                    ename = std::move(loc);
+            }
+            if (ename.empty())
+                ename = "NPC";
+            std::string notice = st.hostile
+                                     ? (spaceext::name_of(st.actor) +
+                                        spaceext::tr(" turned ", " настроил(а) ") + ename +
+                                        spaceext::tr(" against you!", " против вас!"))
+                                     : (spaceext::tr("Smoothed over relations with ", "Отношения улучшены: ") + ename);
+            apply_local_npc_shift(st.pol, st.hostile, notice);
+        }
+    }
+}
+
 void on_core_entered(uint8_t player_id)
 {
-    if (!active() || !rivals::valid_player(player_id))
+    // BUG-1681: use stage_rivals_wanted() so Host in Editor or GA Adventure still records Rivals Core victory.
+    if (!stage_rivals_wanted() || !rivals::valid_player(player_id))
         return;
     if (spaceext::is_host()) {
         if (!g_finale.claim_first(player_id))
@@ -2136,35 +2206,12 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
             return;
         if ((op == NPCREL_TURN_AGAINST || op == NPCREL_SMOOTH_OVER) && from == 0 && !spaceext::is_host()) {
             bool hostile = (op == NPCREL_TURN_AGAINST);
-            struct ShiftTask {
-                uint32_t pol;
-                uint8_t actor;
-                bool hostile;
-                std::string ename;
-            };
-            auto* t = new ShiftTask{npc_pol, actor, hostile, txt};
-            H->run_outside_frame(
-                [](void* u) {
-                    auto* st = (ShiftTask*)u;
-                    std::string ename = st->ename;
-                    void* emp = empire_of(st->pol);
-                    if (emp && readable((uint8_t*)emp + 0x3C, 12)) {
-                        std::string loc = str16((uint8_t*)emp + 0x3C);
-                        if (!loc.empty())
-                            ename = std::move(loc);
-                    }
-                    if (ename.empty())
-                        ename = "NPC";
-                    std::string notice = st->hostile
-                                             ? (spaceext::name_of(st->actor) +
-                                                spaceext::tr(" turned ", " настроил(а) ") + ename +
-                                                spaceext::tr(" against you!", " против вас!"))
-                                             : (spaceext::tr("Smoothed over relations with ", "Отношения улучшены: ") +
-                                                ename);
-                    apply_local_npc_shift(st->pol, st->hostile, notice);
-                    delete st;
-                },
-                t);
+            if (g_queued_npc_shifts.size() < 64)
+                g_queued_npc_shifts.push_back({npc_pol, actor, hostile, txt, spaceext::world_epoch()});
+            if (spaceext::in_space() && !g_away_ops_pending) {
+                g_away_ops_pending = true;
+                H->run_outside_frame(drain_away_ops_task, nullptr);
+            }
         } else if (op == NPCREL_EARN_INF && spaceext::is_host() && rivals::valid_player(from) && from > 0 && val > 0 &&
                    val <= 100) {
             double now = now_s();
@@ -2206,18 +2253,13 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
             int32_t price = read_i32(r);
             if (!r.ok() || price <= 0)
                 return;
-            H->run_outside_frame(
-                [](void* u) {
-                    int32_t pr = (int32_t)(intptr_t)u;
-                    void* emp = player_empire();
-                    if (readable(emp, 0xD4) && a_AddMoney) {
-                        int32_t cur = F<int32_t>(emp, 0xD0);
-                        int32_t deduct = std::min(cur > 0 ? cur : 0, pr);
-                        if (deduct > 0)
-                            thiscall<void>(a_AddMoney, emp, -deduct);
-                    }
-                },
-                (void*)(intptr_t)price);
+            int64_t sum = (int64_t)g_queued_charge_money + price;
+            g_queued_charge_money = sum > kMaxSpaceMoney ? kMaxSpaceMoney : (int32_t)sum;
+            g_queued_charge_epoch = spaceext::world_epoch();
+            if (spaceext::in_space() && !g_away_ops_pending) {
+                g_away_ops_pending = true;
+                H->run_outside_frame(drain_away_ops_task, nullptr);
+            }
         } else if (op == OP_GRANT_MONEY && from == 0 && !spaceext::is_host()) {
             int32_t amt = read_i32(r);
             uint32_t seq = r.left() >= 4 ? r.u32() : 0u;
@@ -2578,6 +2620,13 @@ static void tick(double now)
         }
     }
 
+    // BUG-1681: drain Guest-in-Editor queued Space Rivals money charges and NPC shifts once back in Space.
+    if (!spaceext::is_host() && !g_away_ops_pending &&
+        (g_queued_charge_money > 0 || !g_queued_npc_shifts.empty()) && player_empire()) {
+        g_away_ops_pending = true;
+        H->run_outside_frame(drain_away_ops_task, nullptr);
+    }
+
     // Passive influence trickle from allied NPC empires (11.4: small amount over time while allied).
     if (g_last_trickle <= 0.0)
         g_last_trickle = now;
@@ -2629,6 +2678,10 @@ static void reset_world_state(const lifecycle::Ctx* ctx = nullptr)
         if (switched_to_other_stage || switched_save) {
             clear_campaign_home_state();
             g_active_space_world = switched_to_other_stage ? "" : wk;
+            g_queued_npc_shifts.clear();
+            g_queued_charge_money = 0;
+            g_queued_charge_epoch = 0;
+            g_away_ops_pending = false;
         }
     }
 }
@@ -2663,6 +2716,10 @@ static void on_session_end()
     g_applied_draft_seqs.clear();
     g_draft_payout_tracker.clear();
     g_draft_money_pending = false;
+    g_queued_npc_shifts.clear();
+    g_queued_charge_money = 0;
+    g_queued_charge_epoch = 0;
+    g_away_ops_pending = false;
     g_race_stats.clear();
     g_have_sent_stats = false;
     g_last_trickle = 0.0;

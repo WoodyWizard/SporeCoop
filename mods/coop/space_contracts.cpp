@@ -42,7 +42,7 @@ using spaceext::tr;
 
 namespace {
 
-enum Kind : uint8_t { K_STATE = 20, K_ACCEPT = 21, K_RESULT = 22 };
+enum Kind : uint8_t { K_STATE = 20, K_ACCEPT = 21, K_RESULT = 22, K_ARMADA_WAVE = 23 };
 enum Type : uint8_t { T_NONE = 0, T_ARMADA = 1, T_SURVEY = 2 };
 enum State : uint8_t { S_NONE = 0, S_OFFERED = 1, S_ACTIVE = 2, S_DONE = 3, S_FAILED = 4 };
 enum Reason : uint8_t { R_NONE = 0, R_TIMEOUT = 1, R_EXPIRED = 2, R_LEFT = 3, R_CANCELLED = 4, R_PLUNDERED = 5 };
@@ -945,6 +945,109 @@ bool start_raid(int bombers)
     return true;
 }
 
+// BUG-1647: Guest-to-Guest Armada contract wave delegation when Host is not on the target planet.
+// K_ARMADA_WAVE ops: 1 = Host -> Guest leader START (u32 cid, u8 leader, u32 planet, u8 wave, u8 bombers);
+//                    2 = Guest leader -> Host PROGRESS (u32 cid, u8 wave, u8 alive, u8 status: 0=run 1=won 2=lost 3=left).
+static uint8_t g_remote_armada_leader = 0xFF;
+static double g_remote_armada_start_t = 0.0;
+static bool g_guest_wave_on = false;
+static uint32_t g_guest_wave_cid = 0;
+static uint32_t g_guest_wave_planet = 0;
+static uint8_t g_guest_wave_num = 0;
+static double g_guest_wave_t = 0.0;
+static double g_guest_wave_last_alive = 0.0;
+static double g_guest_wave_last_report = 0.0;
+static bool g_guest_wave_ships = false;
+static int g_guest_wave_result = 0;
+
+static uint8_t armada_crew_leader(uint32_t target_place, int& present_count)
+{
+    present_count = 0;
+    uint8_t best = 0xFF;
+    for (uint8_t id : g.crew) {
+        if (place_of_player(id) == target_place) {
+            present_count++;
+            if (id < best)
+                best = id;
+        }
+    }
+    return best;
+}
+
+static void guest_armada_send_progress(uint8_t alive, uint8_t status)
+{
+    net::Writer w;
+    w.u8(2);
+    w.u32(g_guest_wave_cid);
+    w.u8(g_guest_wave_num);
+    w.u8(alive);
+    w.u8(status);
+    spaceext::send(K_ARMADA_WAVE, w);
+}
+
+static void guest_armada_tick(double t)
+{
+    if (!g_guest_wave_on)
+        return;
+    if (g.state != S_ACTIVE || g.type != T_ARMADA || g.id != g_guest_wave_cid || g.targets.empty()) {
+        g_guest_wave_on = false;
+        g_seen.clear();
+        g_alive.clear();
+        return;
+    }
+    uint32_t place = spaceext::in_space() ? my_place() : 0;
+    if (place != (g_guest_wave_planet | 0x40000000u)) {
+        g_guest_wave_on = false;
+        g_seen.clear();
+        g_alive.clear();
+        guest_armada_send_progress(0, 3); // left planet
+        return;
+    }
+    std::vector<void*> alive;
+    for (void* u : all_ufos()) {
+        if (!skg::readable(u, 0x808) || !armada_ship(u))
+            continue;
+        bool live = F<int>(u, kState) != 2 && F<float>(u, kHp) > 0;
+        auto it = g_seen.find(u);
+        if (it == g_seen.end() && live) {
+            uint64_t key = spacelogic::tough_key((uintptr_t)u, game::object_serial(u), g_wave_tough_fix);
+            if (!g_wave_fix || g_toughened.insert(key).second) {
+                F<float>(u, kMaxHp) *= kTough;
+                F<float>(u, kHp) = F<float>(u, kMaxHp);
+            }
+            it = g_seen.emplace(u, Seen{}).first;
+            g_guest_wave_ships = true;
+        }
+        if (it != g_seen.end() && live)
+            alive.push_back(u);
+    }
+    if (!alive.empty())
+        g_guest_wave_last_alive = t;
+    g_alive = alive;
+    uint8_t n = (uint8_t)std::min<size_t>(alive.size(), 255);
+    if (!g_guest_wave_ships && t - g_guest_wave_t > 30.0) {
+        if (g_wave_mission && raids_on_target().count(g_wave_mission) && a_SetState)
+            thiscall<void>(a_SetState, g_wave_mission, 7);
+        g_wave_mission = nullptr;
+        g_guest_wave_on = false;
+        guest_armada_send_progress(0, 3);
+        return;
+    }
+    if (g_guest_wave_result == 5 || g_guest_wave_result == 6 ||
+        (g_guest_wave_ships && alive.empty() && t - g_guest_wave_last_alive > 20.0)) {
+        bool won = g_guest_wave_result != 6;
+        g_guest_wave_on = false;
+        g_seen.clear();
+        g_alive.clear();
+        guest_armada_send_progress(0, won ? 1 : 2);
+        return;
+    }
+    if (t - g_guest_wave_last_report >= 1.0) {
+        g_guest_wave_last_report = t;
+        guest_armada_send_progress(n, 0);
+    }
+}
+
 void armada_tick(double t)
 {
     if (g.targets.empty())
@@ -952,6 +1055,36 @@ void armada_tick(double t)
     uint32_t place = spaceext::in_space() ? my_place() : 0;
     uint32_t target = g.targets[0].planet | 0x40000000u;
     bool changed = false;
+    // BUG-1647: if Host is not on the target planet, delegate Armada wave spawning to the lowest-ID Guest in g.crew there.
+    int target_crew = 0;
+    uint8_t crew_lead = armada_crew_leader(target, target_crew);
+    if (!g_wave_on && place != target && g_remote_armada_leader == 0xFF && crew_lead != 0xFF && crew_lead != 0 &&
+        target_crew >= g.needed && t >= g_next_wave) {
+        int bombers = std::min(4, 1 + (int)g.wave);
+        g_remote_armada_leader = crew_lead;
+        g_remote_armada_start_t = t;
+        net::Writer w;
+        w.u8(1);
+        w.u32(g.id);
+        w.u8(crew_lead);
+        w.u32(g.targets[0].planet);
+        w.u8(g.wave);
+        w.u8((uint8_t)bombers);
+        spaceext::send(K_ARMADA_WAVE, w);
+        H->log(M, SK_INFO, "contracts: delegated armada wave %u on %08X to guest %u (BUG-1647)", (unsigned)g.wave,
+               g.targets[0].planet, (unsigned)crew_lead);
+        publish();
+        return;
+    }
+    if (g_remote_armada_leader != 0xFF) {
+        if (place_of_player(g_remote_armada_leader) != target || t - g_remote_armada_start_t > 180.0) {
+            g_remote_armada_leader = 0xFF;
+            g.up = 0;
+            g_next_wave = t + 5.0;
+            publish();
+        }
+        return;
+    }
     if (g_wave_on) {
         if (place != g_wave_place) {
             // the host left the planet: the game runs the raid on without anybody there (off-screen
@@ -1150,6 +1283,11 @@ void reset_state()
     g = Contract{};
     g_sent = Contract{};
     g_wave_on = false;
+    g_remote_armada_leader = 0xFF;
+    g_guest_wave_on = false;
+    g_guest_wave_cid = 0;
+    g_guest_wave_planet = 0;
+    g_guest_wave_result = 0;
     g_seen.clear();
     g_wave_mission = nullptr;
     g_toughened.clear();
@@ -1263,6 +1401,10 @@ bool init(const SkHost* h, SkMod* m)
             place == (g.targets[0].planet | 0x40000000u) && state != 3 &&
             (!g_wave_fix || !g_wave_mission || mission == g_wave_mission)) // (BUG-0046: only the wave's raid)
             g_wave_result = state;
+        else if (!host() && g_guest_wave_on && g.state == S_ACTIVE && g.type == T_ARMADA &&
+                 place == (g_guest_wave_planet | 0x40000000u) && state != 3 &&
+                 (!g_wave_fix || !g_wave_mission || mission == g_wave_mission))
+            g_guest_wave_result = state;
         else if (g_wave_away_fix && g_wave_fix && host() && g.state == S_ACTIVE && g.type == T_ARMADA && !g_wave_on &&
                  g_wave_mission && mission == g_wave_mission && (state == 5 || state == 6)) {
             g_wave_away_result = state; // BUG-0227: the host is away from the colony
@@ -1297,8 +1439,17 @@ void tick(double t)
             return;
         last = t;
         host_tick(t);
-    } else if ((g.state == S_DONE || g.state == S_FAILED) && t > g.deadline + 10)
-        g = Contract{}; // the host's "none" got lost
+    } else {
+        if (g_guest_wave_on) {
+            static double glast;
+            if (t - glast >= 0.25) {
+                glast = t;
+                guest_armada_tick(t);
+            }
+        }
+        if ((g.state == S_DONE || g.state == S_FAILED) && t > g.deadline + 10)
+            g = Contract{}; // the host's "none" got lost
+    }
 }
 
 void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
@@ -1319,6 +1470,67 @@ void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         wire::space_contracts::Result m;
         if (m.read(r))
             on_result(m.id, m.ok, m.reason, m.money, m.tool, m.crew, m.type);
+    } else if (kind == K_ARMADA_WAVE) {
+        uint8_t op = r.u8();
+        uint32_t cid = r.u32();
+        if (!r.ok() || cid != g.id || g.state != S_ACTIVE || g.type != T_ARMADA)
+            return;
+        if (op == 1 && !host() && origin == 0) {
+            uint8_t leader = r.u8();
+            uint32_t planet = r.u32();
+            uint8_t wave = r.u8();
+            uint8_t bombers = r.u8();
+            if (!r.ok() || leader != spaceext::my_id() || !planet || g_guest_wave_on)
+                return;
+            if (!spaceext::in_space() || my_place() != (planet | 0x40000000u)) {
+                guest_armada_send_progress(0, 3);
+                return;
+            }
+            if (start_raid(std::max<int>(1, std::min<int>(6, bombers)))) {
+                g_guest_wave_on = true;
+                g_guest_wave_cid = cid;
+                g_guest_wave_planet = planet;
+                g_guest_wave_num = wave;
+                g_guest_wave_t = t;
+                g_guest_wave_last_alive = t;
+                g_guest_wave_last_report = 0.0;
+                g_guest_wave_ships = false;
+                g_guest_wave_result = 0;
+                g_seen.clear();
+                g_alive.clear();
+            }
+        } else if (op == 2 && host() && origin == g_remote_armada_leader) {
+            uint8_t wave = r.u8();
+            uint8_t alive_n = r.u8();
+            uint8_t st = r.u8();
+            if (!r.ok() || wave != g.wave)
+                return;
+            g_remote_armada_start_t = t;
+            if (st == 0) {
+                if (g.up != alive_n || g.left != alive_n) {
+                    g.up = g.left = alive_n;
+                    publish();
+                }
+            } else if (st == 1) {
+                g_remote_armada_leader = 0xFF;
+                g.up = g.left = 0;
+                if (g.wave >= g.waves) {
+                    finish(true, R_NONE);
+                } else {
+                    g.wave++;
+                    g_next_wave = t + 10.0;
+                    publish();
+                }
+            } else if (st == 2) {
+                g_remote_armada_leader = 0xFF;
+                finish(false, R_PLUNDERED);
+            } else if (st == 3) {
+                g_remote_armada_leader = 0xFF;
+                g.up = 0;
+                g_next_wave = t + 5.0;
+                publish();
+            }
+        }
     }
 }
 

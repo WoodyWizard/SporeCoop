@@ -162,7 +162,9 @@ static void on_slot_replaced(const std::string& dir)
 static bool g_rivals;
 static std::map<uint16_t, Relation> g_rel; // (low id << 8 | high id) -> relation
 
-bool rivals() { return g_rivals; }
+// BUG-1680: scope Space Rivals flag to Space stage (or Space editors/GA via space_open()) so visiting
+// Space Rivals never leaks into Cell, Creature, Tribe, or Civ Together worlds.
+bool rivals() { return g_rivals && (game::mode_id() == modes::kSpace || space_open()); }
 Relation relation(uint8_t a, uint8_t b)
 {
     if (!g_rivals || a == b)

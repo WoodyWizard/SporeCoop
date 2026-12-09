@@ -27,10 +27,12 @@
 #include <map>
 #include <set>
 
+#include "call_guard.h"
 #include "creations.h"
 #include "designs.h"
 #include "game.h"
 #include "modes.h"
+#include "rivals.h"
 #include "savestrip.h"
 #include "space_allies.h"
 #include "space_ext.h"
@@ -40,6 +42,7 @@
 #include "space_logic.h"
 #include "space_map.h"
 #include "space_rivals.h"
+#include "squadron.h"
 #include "sporekit_game.hpp"
 #include "wire/space_allies.h"
 #include "wire/space_map.h"
@@ -62,6 +65,7 @@ enum Kind : uint8_t {
     K_RAIDS = 60,        // u8 n, n x {u32 PlanetID, u8 bombers}: the raids on my colonies right now
     K_DEFENDED = 61,     // u8 owner id, u32 PlanetID: I beat the raid on your colony (in my galaxy)
     K_PLACE_COLONY = 62, // u32 PlanetID, f32 pos[3]: live Space Together colony pod placement on the active planet
+    K_KEPT_MIRRORS = 63, // host -> guests: offline/restoring kept guest colonies (BUG-1648)
 };
 
 // ---- symbols ----
@@ -886,6 +890,10 @@ static void add_planet_own(Mirror& m, void* rec)
 }
 
 static const char* kOwnStar = "your own star system";
+static bool g_reapplying_landed = false;
+static bool g_mirror_save_strip_fix = true;
+COOP_FIX("allies.mirror_save_strip", "BUG-1675", g_mirror_save_strip_fix,
+         "space: temporarily unapply a landed partner mirror empire around SaveGame so synthetic mirror state never leaks into saves");
 
 // why a partner's colony in my own star system can not be shown here ("" = it can)
 static std::string own_blocked(Mirror& m, uint32_t planet, void* rec)
@@ -896,7 +904,7 @@ static std::string own_blocked(Mirror& m, uint32_t planet, void* rec)
     if (!on && F<uint32_t>(rec, 0x194) >= 4)
         return "a colony or civilization here already"; // a colony we both have: shared
     void* ap = active_planet_record();
-    if (ap == rec && context() == 0 && !on)
+    if (ap == rec && context() == 0 && !on && !g_reapplying_landed)
         return "you are on this planet now (it changes when you leave)";
     return "";
 }
@@ -922,7 +930,7 @@ static std::string blocked(Mirror& m, uint32_t planet, void*& rec, void*& star)
     if (!on && !relinq && F<uint32_t>(rec, 0x194) >= 4)
         return "a civilization lives there";
     void* ap = active_planet_record();
-    if (ap == rec && context() == 0 && !on)
+    if (ap == rec && context() == 0 && !on && !g_reapplying_landed)
         return "you are on this planet now (it changes when you leave)";
     return "";
 }
@@ -939,7 +947,8 @@ static void* resolve_partner_species(uint8_t pid, bool& from_partner)
 {
     from_partner = false;
     if (pid < net::kMaxPlayers) {
-        if (species::own_mode()) {
+        // BUG-1679: also resolve partner's Civ/Space outfit in Rivals mode under creature.mode host.
+        if (species::own_mode() || spaceext::rivals() || spacerivals::active() || rivals::config().any_rivals()) {
             creations::Key sk = species::key(pid, species::Stage::Civ);
             if (sk.instance && creations::key_known(sk)) {
                 if (void* sp = game::species_by_key({sk.instance, sk.type, sk.group})) {
@@ -1219,10 +1228,9 @@ static void SK_THISCALL h_Save(void* mgr, const char16_t* name, int flag)
     bool any = false;
     for (auto& [n, m] : g_m)
         any |= m.applied;
+    Mirror* landed_unapplied = nullptr;
     if (any) {
         if (spaceext::in_space() && on_mirror_planet()) {
-            // SP-02: never unapply the currently landed mirror planet while live cCity objects
-            // reference its cCivData/cCityData (unapply other mirrors only).
             void* ap = active_planet_record();
             uint32_t ap_id = readable(ap, 0x188) ? F<uint32_t>(ap, 0x184) : 0;
             Mirror* landed = ap_id ? mirror_of_planet(ap_id) : nullptr;
@@ -1233,13 +1241,20 @@ static void SK_THISCALL h_Save(void* mgr, const char16_t* name, int flag)
                 unapply(m);
                 unapplied_any = true;
             }
+            if (g_mirror_save_strip_fix && landed && landed->applied) {
+                // BUG-1675: temporarily unapply the landed mirror around synchronous SaveGame (restore_planet keeps
+                // cCivData/cCityData alive without freeing them) and re-apply it immediately after o_Save returns so
+                // neither the synthetic cEmpire nor star/planet mutations leak into stars.db or .spo.
+                unapply(*landed);
+                landed_unapplied = landed;
+                unapplied_any = true;
+            }
             if (unapplied_any) {
                 g_hold = true;
                 g_reapply_at = H->time_seconds() + 3.0;
             }
-            // Strip temporary 0x7B/0x7C/0x7D keys from the landed mirror empire during SaveGame
-            // so no foreign creation keys leak into the save file.
-            if (landed && landed->emp) {
+            // Fallback temp-key strip when allies.mirror_save_strip is off.
+            if (!landed_unapplied && landed && landed->emp) {
                 landed_strip.emp = landed->emp;
                 void* pe = player_empire();
                 uint32_t fallback_ufo[3] = {};
@@ -1292,6 +1307,10 @@ static void SK_THISCALL h_Save(void* mgr, const char16_t* name, int flag)
     savestrip::world_save(true); // BUG-1315: the save hooks and the key filter from the save's first byte on
     o_Save(mgr, name, flag);
     savestrip::world_save(false);
+    if (landed_unapplied) {
+        callguard::Hold reapply_guard(g_reapplying_landed);
+        apply(*landed_unapplied);
+    }
     if (landed_strip.emp) {
         if (landed_strip.had_ufo && readable((uint8_t*)landed_strip.emp + 0xB8, 12))
             memcpy((uint8_t*)landed_strip.emp + 0xB8, landed_strip.ufo_prev, 12);
@@ -1565,12 +1584,89 @@ static void raids_tick(double now)
     }
 }
 
+static std::set<uint32_t> g_pending_host_shared_colonies; // BUG-1647: Guest-founded Together colonies queued for Host colonize_own
+static std::vector<spacemap::KeptMirrorInfo> g_guest_kept_mirrors; // BUG-1648: kept/offline guest colonies received from Host
+static double g_kept_mirrors_sent_at = -100;
+static uint32_t g_kept_mirrors_hash = 0;
+
+static std::map<void*, int> raid_ships();
+
+static uint32_t hash_kept_mirrors(const std::vector<spacemap::KeptMirrorInfo>& v)
+{
+    uint32_t h = 2166136261u;
+    for (const auto& k : v) {
+        for (unsigned char c : k.name)
+            h = (h ^ c) * 16777619u;
+        h = (h ^ (uint32_t)k.restoring) * 16777619u;
+        for (uint32_t p : k.planets)
+            h = (h ^ p) * 16777619u;
+    }
+    return h;
+}
+
+static void host_broadcast_kept_mirrors(double now)
+{
+    if (!spaceext::is_host() || !g_keep_mirror_fix || !spaceext::connected())
+        return;
+    auto list = spacemap::host_kept_colonies();
+    uint32_t h = hash_kept_mirrors(list);
+    if (h == g_kept_mirrors_hash && now - g_kept_mirrors_sent_at < 5.0)
+        return;
+    g_kept_mirrors_hash = h;
+    g_kept_mirrors_sent_at = now;
+    net::Writer w;
+    uint8_t n = (uint8_t)std::min<size_t>(list.size(), 16);
+    w.u8(n);
+    for (uint8_t i = 0; i < n; i++) {
+        const auto& k = list[i];
+        uint8_t nl = (uint8_t)std::min<size_t>(k.name.size(), 63);
+        w.u8(nl);
+        if (nl)
+            w.raw(k.name.data(), nl);
+        w.u8(k.restoring ? 1 : 0);
+        uint8_t pn = (uint8_t)std::min<size_t>(k.planets.size(), 64);
+        w.u8(pn);
+        for (uint8_t j = 0; j < pn; j++)
+            w.u32(k.planets[j]);
+    }
+    spaceext::send(K_KEPT_MIRRORS, w);
+}
+
+static void flush_host_shared_colonies(void*)
+{
+    if (!spaceext::is_host() || !spaceext::in_space() || spaceext::rivals() || spacerivals::active())
+        return;
+    for (auto it = g_pending_host_shared_colonies.begin(); it != g_pending_host_shared_colonies.end();) {
+        std::string why = spaceext::colonize_own(*it);
+        if (why == "wait") {
+            ++it;
+        } else {
+            if (why.empty())
+                H->log(M, SK_INFO, "space allies: host adopted Guest-founded shared colony %08X (BUG-1647)", *it);
+            it = g_pending_host_shared_colonies.erase(it);
+        }
+    }
+}
+
+bool own_raid_active_on(uint32_t planet_id)
+{
+    if (!planet_id || !spaceext::in_space())
+        return false;
+    for (auto& [rec, mi] : active_raids()) {
+        uint32_t id = readable(rec, 0x188) ? F<uint32_t>(rec, 0x184) : 0;
+        if (id == planet_id && !mirror_of_planet(id))
+            return true;
+    }
+    return false;
+}
+
 // helper: a raid of my own on the mirror colony I am on, while its owner's raid runs
 static void helper_raids()
 {
     void* ap = context() == 0 ? active_planet_record() : nullptr;
     uint32_t here = ap ? F<uint32_t>(ap, 0x184) : 0;
     auto act = active_raids(true);
+    auto ships = raid_ships();
     std::set<uint32_t> raided; // PlanetIDs (the raid's target record need not be the same object
                                // as the active planet's: compare ids)
     // a raid of mine on a mirror colony lives only while I am on that planet and the owner's raid
@@ -1580,7 +1676,8 @@ static void helper_raids()
         if (id)
             raided.insert(id);
         Mirror* m = mirror_of_planet(id);
-        if (m && (id != here || !m->raids.count(id)) && a_SetState) {
+        bool keep_live_fight = m && id == here && ships.count(mi) && ships[mi] > 0 && spaceext::is_host();
+        if (m && (id != here || (!m->raids.count(id) && !keep_live_fight)) && a_SetState) {
             thiscall<void>(a_SetState, mi, 7); // aborted
             g_aborted.insert(mi);
             g_last = "raid on " + m->name + "'s colony aborted (here " + hex(here) + ", owner's raid " +
@@ -1593,12 +1690,14 @@ static void helper_raids()
         if (!m.applied || !m.planets.count(here) || !m.planets[here].on || !m.raids.count(here))
             continue;
         const spacemap::Roster* r = m.online ? spacemap::roster_of(m.id) : nullptr;
-        // the owner fights it there itself (with me: squadron mirrors its ships to me)
+        // BUG-1645 / BUG-1647: only skip starting a helper raid when the raid owner is actually leading
+        // our squadron mirrors on this planet (Host always leads squadron, so Host must start the helper raid).
         bool owner_here = r && (r->place & 0x40000000u) && (r->place & 0x3FFFFFFFu) == here;
+        bool owner_leads = owner_here && !spaceext::is_host() && squadron::is_mirroring_leader(m.id);
         auto q = g_raid_quiet.find(here);
         if (q != g_raid_quiet.end() && H->time_seconds() < q->second)
             continue; // one ended just now (the owner's raid ends with my win's message)
-        if (!owner_here && !raided.count(here) && a_StartRaid) {
+        if (!owner_leads && !raided.count(here) && a_StartRaid) {
             int bombers = std::max(2, (int)m.raids[here]);
             thiscall<int>(a_StartRaid, nullptr, 0, ap, bombers); // the `raid -start` code: owner = star's empire
             g_raids_started++;
@@ -1720,11 +1819,13 @@ static void sync_from_rosters()
             m.wanted.push_back(c.planet);
         seen.insert(name);
     }
-    if (spaceext::is_host() && g_keep_mirror_fix) {
-        // BUG-1638: keep stored/restoring guest colonies mirrored on Host immediately after reload/rejoin so
-        // colonies stay visible and their stars are claimed before NPC empires can expand into them.
-        for (const auto& k : spacemap::host_kept_colonies()) {
-            if (k.name.empty() || k.planets.empty())
+    if (g_keep_mirror_fix) {
+        // BUG-1638 / BUG-1648: keep stored/restoring guest colonies mirrored on BOTH Host and Guests immediately
+        // after reload/rejoin so colonies stay visible and their stars are claimed before NPCs expand into them.
+        std::string my_name = spaceext::name_of(me);
+        const auto kept_list = spaceext::is_host() ? spacemap::host_kept_colonies() : g_guest_kept_mirrors;
+        for (const auto& k : kept_list) {
+            if (k.name.empty() || k.planets.empty() || k.name == my_name)
                 continue;
             if (seen.count(k.name)) {
                 if (!k.restoring)
@@ -1801,7 +1902,14 @@ static void tick(double now)
     if (spaceext::connected() && now >= g_next_raid_scan) {
         g_next_raid_scan = now + 1.0;
         raids_tick(now);
-        H->run_outside_frame([](void*) { watch_raids(); helper_raids(); flush_pending_defended(); }, nullptr);
+        host_broadcast_kept_mirrors(now);
+        H->run_outside_frame([](void*) {
+            watch_raids();
+            helper_raids();
+            flush_pending_defended();
+            if (!g_pending_host_shared_colonies.empty())
+                flush_host_shared_colonies(nullptr);
+        }, nullptr);
     }
     if (!g_hold && spaceext::connected() && now >= g_next_appearance_check) {
         g_next_appearance_check = now + 1.0;
@@ -1907,13 +2015,51 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
     } else if (kind == K_PLACE_COLONY) {
         wire::space_allies::PlaceColony msg;
         if (!msg.read(r) || origin == spaceext::my_id() || !g_place_colony_fix || spaceext::rivals() ||
-            spacerivals::active() || !spaceext::in_space())
+            spacerivals::active())
+            return;
+        // BUG-1647: when a Guest places a colony in Space Together while Host is off-planet (or in an editor),
+        // queue it for Host's colonize_own() so Host also shares ownership (enabling shared spice and planner sync).
+        void* ap = (spaceext::in_space() && context() == 0) ? active_planet_record() : nullptr;
+        uint32_t ap_id = readable(ap, 0x188) ? F<uint32_t>(ap, 0x184) : 0;
+        if (spaceext::is_host() && (!spaceext::in_space() || ap_id != msg.planet)) {
+            g_pending_host_shared_colonies.insert(msg.planet);
+            if (spaceext::in_space())
+                H->run_outside_frame(flush_host_shared_colonies, nullptr);
+            return;
+        }
+        if (!spaceext::in_space())
             return;
         g_pending_place_colonies.push_back(msg);
         if (!g_place_colony_queued) {
             g_place_colony_queued = true;
             H->run_outside_frame(flush_pending_place_colonies, nullptr);
         }
+    } else if (kind == K_KEPT_MIRRORS && !spaceext::is_host() && origin == 0) {
+        // BUG-1648: Host broadcasts offline/restoring kept guest colonies so Guests mirror them immediately too.
+        uint8_t n = r.u8();
+        if (!r.ok() || n > 16)
+            return;
+        std::vector<spacemap::KeptMirrorInfo> list;
+        for (uint8_t i = 0; i < n && r.ok(); i++) {
+            spacemap::KeptMirrorInfo k;
+            uint8_t nl = r.u8();
+            if (!r.ok() || nl > 63 || r.left() < nl)
+                return;
+            k.name.assign((const char*)r.cur(), nl);
+            r.skip(nl);
+            k.restoring = r.u8() != 0;
+            uint8_t pn = r.u8();
+            if (!r.ok() || pn > 64)
+                return;
+            for (uint8_t j = 0; j < pn && r.ok(); j++)
+                k.planets.push_back(r.u32());
+            if (!k.name.empty() && !k.planets.empty())
+                list.push_back(std::move(k));
+        }
+        if (!r.ok())
+            return;
+        g_guest_kept_mirrors = std::move(list);
+        g_next_sync = 0;
     }
 }
 
@@ -1946,6 +2092,9 @@ static void forget_all()
     g_pending_defended.clear();
     g_pending_place_colonies.clear();
     g_place_colony_queued = false;
+    g_pending_host_shared_colonies.clear();
+    g_guest_kept_mirrors.clear();
+    g_kept_mirrors_hash = 0;
 }
 
 // lifecycle-exempt: a Space feature (space_ext.h), run by spaceext::session_end_all from the spacecoop.session hook
@@ -1956,6 +2105,9 @@ static void on_session_end()
     g_pending_defended.clear();
     g_pending_place_colonies.clear();
     g_place_colony_queued = false;
+    g_pending_host_shared_colonies.clear();
+    g_guest_kept_mirrors.clear();
+    g_kept_mirrors_hash = 0;
 }
 
 // ---------------- the Space page ----------------
@@ -2107,7 +2259,9 @@ static std::string take_npc_star(void* star, uint32_t owner, uint32_t pol, uint3
     }
     // (an NPC's home or last star too: the guest conquered it in its own game, where that empire ended; seen in the lab:
     // the game ends the empire in that copy, no fault, docs/re/space.md#space-npc-star-colonies)
+    spaceext::star_transfer_internal_push(true);
     cdecl_call<void>(a_TransferStar, star, pol);
+    spaceext::star_transfer_internal_push(false);
     if (F<uint32_t>(star, 0x54) != pol)
         return "the game kept the star with its empire";
     g_npc_stars_taken++;

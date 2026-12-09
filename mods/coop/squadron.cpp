@@ -26,6 +26,7 @@
 #include "fixes.h"
 #include "creations.h"
 #include "savestrip.h"
+#include "space_allies.h"
 #include "space_ext.h"
 #include "wire/space_ufo.h"
 
@@ -42,12 +43,33 @@ static const SkHost* H;
 static SkMod* M;
 static Ctx C;
 static bool g_ok;
-static uintptr_t a_GetAllUFOs, a_TakeDamage, a_FireTool, a_SpawnUFO, a_PlayerUFOGet, a_PlayerEmpireID;
+static uintptr_t a_GetAllUFOs, a_TakeDamage, a_FireTool, a_SpawnUFO, a_PlayerUFOGet, a_PlayerEmpireID, a_ToolLoad;
+static bool g_player_fx_fix = true;
+COOP_FIX("fleet.player_fx", "BUG-1668", g_player_fx_fix,
+         "space: render partner player weapon and shield visuals on their ship puppet");
+static bool g_replaying_player_fx = false;
+CALL_GUARD("squadron.replaying_player_fx", g_replaying_player_fx);
+static std::unordered_map<uint32_t, void*> g_fx_tools;
+static double g_last_player_fx_at = -100.0;
+static uint32_t g_last_player_fx_tool = 0;
+[[maybe_unused]] static uint32_t g_player_fx_tx, g_player_fx_rx;
+
+static void clear_fx_tools(bool release)
+{
+    if (release) {
+        for (auto& [k, ptr] : g_fx_tools) {
+            if (ptr && !IsBadReadPtr(ptr, 4))
+                skg::vcall<uint32_t>(ptr, 1); // Release
+        }
+    }
+    g_fx_tools.clear();
+}
 
 // ---- cGameDataUFO (docs/re/space.md) ----
 // kNextPos / kDest are not read yet: kept as the known layout (A4: [[maybe_unused]])
 [[maybe_unused]] constexpr uintptr_t kLoco = 0x34, kPos = 0x38, kRot = 0x44, kCombat = 0x508, kMaxHp = 0x534, kState = 0x53C,
                     kHp = 0x540, kInvincible = 0x588, kType = 0x714, kNextPos = 0x718, kNextVel = 0x724,
+                    kMission = 0x800,
                     kNextRot = 0x730, kAtDest = 0x74C, kDest = 0x750, kModel = 0x780, kPol = 0x30;
 
 template <typename T>
@@ -357,21 +379,38 @@ static float party_hit(void* u, void* att, float dmg)
     return party::hit(dmg, side(u), side(att));
 }
 
+static std::unordered_set<void*> g_escort_mirror_of; // BUG-1645: visual mirrors of a guest's type==3 escort ships
+static bool g_escort_sync_fix = true;
+COOP_FIX("fleet.guest_escorts", "BUG-1645", g_escort_sync_fix,
+         "space: sync guest allied escort ships (posse + Mini-U) visually and forward their combat hits");
+
+static bool is_own_posse(void* u)
+{
+    return u && g_keep_posse && F<int>(u, kType) == 3 && !g_mirror_of.count(u) && !g_escort_mirror_of.count(u) &&
+           (!C.puppet_owner || C.puppet_owner(u) < 0) && !modes::space_retired(u);
+}
+
 static int SK_THISCALL h_TakeDamage(void* combat, float dmg, uint32_t pol, int type, const float* dir, void* attacker)
 {
+    if (g_replaying_player_fx)
+        return 0;
     void* u = (uint8_t*)combat - kCombat;
     if (in_space())
         dmg = party_hit(u, attacker ? (uint8_t*)attacker - kCombat : nullptr, dmg);
     if (in_space() && u == player_ufo()) // rescue: a lethal hit may only disable us
         dmg = spacecoop::filter_own_damage(u, dmg, type);
     if (!in_space() || g_applying || !C.sess || !C.sess->connected()) {
-        if (in_space() && (modes::space_puppet_ok(u) || modes::space_retired(u)))
-            return 0; // H6: never let reentrant/disconnect AoE hits damage partner or retired puppets
+        if (in_space() && (modes::space_puppet_ok(u) || modes::space_retired(u) || g_escort_mirror_of.count(u)))
+            return 0; // H6: never let reentrant/disconnect AoE hits damage partner, escort, or retired puppets
         return o_TakeDamage(combat, dmg, pol, type, dir, attacker);
     }
+    if (g_escort_mirror_of.count(u))
+        return 0; // BUG-1645: guest escort visual mirror takes damage on its owner's game
     void* me = player_ufo();
     void* att = attacker ? (uint8_t*)attacker - kCombat : nullptr;
-    if (is_guest() && g_shots_fix && att && g_mirror_of.count(att) && !g_mirror_of.count(u) && u != me) {
+    // BUG-1645: allow mirrored enemy shots to damage guest's local type==3 posse ships (they are simulated locally).
+    if (is_guest() && g_shots_fix && att && g_mirror_of.count(att) && !g_mirror_of.count(u) && u != me &&
+        !(g_escort_sync_fix && is_own_posse(u))) {
         g_shot_hits_dropped++; // BUG-0677: a mirror's copied shot hurts nothing here (before the rivalry relay)
         return 0;
     }
@@ -379,9 +418,10 @@ static int SK_THISCALL h_TakeDamage(void* combat, float dmg, uint32_t pol, int t
         return 0; // our hit on the ship of a player at war with us: its owner takes it (space_rivalry.cpp)
     if (is_guest()) {
         auto it = g_mirror_of.find(u);
-        if (it != g_mirror_of.end()) { // a mirror is hit: only our shots count, the host applies them
+        if (it != g_mirror_of.end()) { // a mirror is hit: our own shots and our escort fleet's shots count
             g_mirror_hits++;
-            if (me && att == me && type != 10) {
+            bool from_us = me && (att == me || (g_escort_sync_fix && is_own_posse(att)));
+            if (from_us && type != 10) {
                 if (g_role == squadron_logic::FleetRole::Mirror && guest_led()) // BUG-1288: to the leader, through the host
                     send_lead_hit(it->second, dmg, type, dir);
                 else {
@@ -398,7 +438,7 @@ static int SK_THISCALL h_TakeDamage(void* combat, float dmg, uint32_t pol, int t
         }
         if (u == me && att && g_mirror_of.count(att))
             return 0; // the host decides when its ships hit us (MSG_UFO_DAMAGE)
-        if (g_shots_fix && att && g_mirror_of.count(att)) { // BUG-0677: a copied shot hits a puppet or an escort
+        if (g_shots_fix && att && g_mirror_of.count(att) && !(g_escort_sync_fix && is_own_posse(u))) {
             g_shot_hits_dropped++;
             return 0;
         }
@@ -436,6 +476,30 @@ static int SK_THISCALL h_TakeDamage(void* combat, float dmg, uint32_t pol, int t
     return o_TakeDamage(combat, dmg, pol, type, dir, attacker);
 }
 
+// BUG-1673: verify that (target - kLoco) is actually a listed game object before calling virtual methods on it,
+// preventing misaligned memory dereferences when a Space NPC fires at a non-UFO target (city, building, turret, creature).
+static bool g_shot_target_listed_fix = true;
+COOP_FIX("fleet.shot_target_listed", "BUG-1673", g_shot_target_listed_fix,
+         "space: verify non-UFO shot targets are listed game objects before calling virtual methods");
+static bool shot_target_listed(void* t)
+{
+    if (!g_shot_target_listed_fix)
+        return !IsBadReadPtr(t, 0x40) && in_image(*(uintptr_t*)t);
+    static uint64_t frame = ~0ull;
+    static std::unordered_map<void*, bool> cache;
+    uint64_t f = H ? H->frame_index() : 0;
+    if (f != frame) {
+        frame = f;
+        cache.clear();
+    }
+    auto it = cache.find(t);
+    if (it != cache.end())
+        return it->second;
+    bool ok = !IsBadReadPtr(t, 0x40) && in_image(*(uintptr_t*)t) && game::listed(t);
+    cache[t] = ok;
+    return ok;
+}
+
 // BUG-0677 (host): a shot one of the listed NPC ships made
 static void ship_fired(void* tool, void* u, const float* aim, int dp, int a5, void* target)
 {
@@ -467,8 +531,7 @@ static void ship_fired(void* tool, void* u, const float* aim, int dp, int a5, vo
             s.tkind = 2;
             s.tid = (uint16_t)owner;
             s.tpos = pos_of(t);
-        } else if (!IsBadReadPtr(t, 0x40) && in_image(*(uintptr_t*)t) && game::object_alive(t) &&
-                   game::object_position(t, s.tpos)) {
+        } else if (shot_target_listed(t) && game::object_alive(t) && game::object_position(t, s.tpos)) {
             s.tkind = 3;
             s.tnoun = game::noun_id(t);
         } else
@@ -495,14 +558,30 @@ static int SK_THISCALL h_FireTool(void* mgr, void* tool, void* owner, const floa
     // the partners' ships here are Defender UFOs: their AI shot at every hostile ship in range on
     // its own (pirates near the guest's puppet died on the host while the guest did not fire);
     // only the partner's real shots count (MSG_UFO_HIT)
-    if (owner && in_space() &&
-        ((C.puppet_owner && C.puppet_owner((uint8_t*)owner - kLoco) >= 0) || modes::space_retired((uint8_t*)owner - kLoco))) {
+    if (owner && in_space() && !g_replaying_player_fx &&
+        ((C.puppet_owner && C.puppet_owner((uint8_t*)owner - kLoco) >= 0) || modes::space_retired((uint8_t*)owner - kLoco) ||
+         g_escort_mirror_of.count((uint8_t*)owner - kLoco))) {
         g_puppet_shots++;
         return 0;
     }
     int r = o_FireTool(mgr, tool, owner, aim, dp, a5, target, show);
-    if ((r & 0xFF) && owner) // BUG-0677
-        ship_fired(tool, (uint8_t*)owner - kLoco, aim, dp, a5, target);
+    if ((r & 0xFF) && owner) { // BUG-0677 / BUG-1668
+        void* u = (uint8_t*)owner - kLoco;
+        ship_fired(tool, u, aim, dp, a5, target);
+        if (g_player_fx_fix && !g_replaying_player_fx && u == player_ufo() && tool && aim && in_space() && C.sess &&
+            C.sess->connected() && !IsBadReadPtr(tool, 0x10) && !IsBadReadPtr(aim, 12) && net::finite3(aim)) {
+            const uint32_t* key = skg::vcall<const uint32_t*>(tool, 0x18 / 4);
+            uint32_t tid = (key && !IsBadReadPtr(key, 4)) ? key[0] : 0u;
+            double now = H->time_seconds();
+            uint32_t place = C.my_place ? C.my_place().world : 0u;
+            if (tid && place && (now - g_last_player_fx_at >= 0.065 || tid != g_last_player_fx_tool)) {
+                g_last_player_fx_at = now;
+                g_last_player_fx_tool = tid;
+                g_player_fx_tx++;
+                spaceext::notify_player_fire_fx(place, tid, aim, dp, a5);
+            }
+        }
+    }
     // BUG-0477: the host's Civ shots go to the guests; BUG-0530: FireTool's al tells whether a shot left
     civ::fire_observed(tool, owner, aim, target, (r & 0xFF) != 0);
     civ::fire_local(owner, (uintptr_t)__builtin_return_address(0), (r & 0xFF) != 0);
@@ -624,7 +703,7 @@ static void ufo_save_start()
         it = live_set.count(*it) ? std::next(it) : g_released_ufos.erase(it);
     void* me = player_ufo();
     for (void* u : ufos)
-        if (u != me && (g_mirror_of.count(u) || g_released_ufos.count(u) ||
+        if (u != me && (g_mirror_of.count(u) || g_escort_mirror_of.count(u) || g_released_ufos.count(u) ||
                         (C.puppet_owner && C.puppet_owner(u) >= 0) || modes::space_retired(u)))
             g_strip_ufos.insert(u);
     if (g_strip_ufos.empty())
@@ -656,6 +735,7 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_PlayerEmpireID = H->sym("Simulator::GetPlayerEmpireID");
     a_ToolMgrGet = H->sym("Simulator::cToolManager::Get");          // BUG-0677
     a_ToolMouseUp = H->sym("Simulator::cToolManager::OnMouseUp");
+    a_ToolLoad = H->sym("Simulator::cToolManager::LoadTool");       // BUG-1668
     g_ok = a_GetAllUFOs && a_TakeDamage && a_FireTool && a_SpawnUFO && a_PlayerUFOGet && a_PlayerEmpireID;
     if (!g_ok) {
         H->log(M, SK_WARN, "squadron: symbols missing, space co-op disabled");
@@ -709,7 +789,7 @@ static void leader_tick(double now)
     std::vector<void*> ships;
     for (void* u : all_ufos())
         if (u != me && F<int>(u, kType) != 0 && (!C.puppet_owner || C.puppet_owner(u) < 0) &&
-            !modes::space_retired(u)) // BUG-0218: a retired puppet is not one of our NPC ships
+            !modes::space_retired(u) && !g_escort_mirror_of.count(u)) // BUG-0218 / BUG-1645: skip retired puppets & escort mirrors
             ships.push_back(u);
     std::unordered_set<void*> alive(ships.begin(), ships.end());
     for (auto it = g_hid.begin(); it != g_hid.end();) {
@@ -1213,8 +1293,11 @@ static void guest_state(net::Reader& r, bool guest_led_body = false)
     // our own NPC ships in the host's place: the host's are the real ones
     void* me = player_ufo();
     uint32_t mine = (spaceext::rivals() && a_PlayerEmpireID) ? skg::cdecl_call<uint32_t>(a_PlayerEmpireID) : 0xFFFFFFFFu;
+    uint32_t cur_planet = (g_cur_place.world & 0x40000000u) ? (g_cur_place.world & 0x3FFFFFFFu) : 0;
+    // BUG-1645: while leader has 0 mirrored ships yet on our actively raided colony, never wipe our own raid pirates.
+    bool protect_own_raid = g_mirrors.empty() && cur_planet != 0 && spaceallies::own_raid_active_on(cur_planet);
     for (void* u : all_ufos()) {
-        if (u == me || F<int>(u, kType) == 0 || g_mirror_of.count(u))
+        if (u == me || F<int>(u, kType) == 0 || g_mirror_of.count(u) || g_escort_mirror_of.count(u))
             continue;
         // the mod's player puppets (Defenders) stay; the game's own Defenders (an empire's system, a
         // colony's) go like the other NPC ships: the host's come as mirrors (BUG-0111: every type 6
@@ -1229,6 +1312,8 @@ static void guest_state(net::Reader& r, bool guest_led_body = false)
             g_posse_kept++;
             continue;
         }
+        if (protect_own_raid && !IsBadReadPtr(u, 0x808) && F<void*>(u, kMission) != nullptr)
+            continue;
         if (mine != 0xFFFFFFFFu && F<uint32_t>(u, kPol) == mine)
             continue; // SP-07: in Space Rivals never destroy the guest's own empire defender/patrol ships
         destroy_mirror(u, false);
@@ -1275,9 +1360,10 @@ static void guest_tick(double now)
             continue;
         if (!here || now - m.seen > 3.0)
             continue;
-        if (g_war_hits_fix) { // BUG-1032: at War with the host its empire's ships are enemies here (our weapons hit them)
+        if (g_war_hits_fix) { // BUG-1032 / BUG-1647: at War with the active fleet leader, its empire's ships are enemies
+            uint8_t ld = guest_led() ? g_leader : 0;
             uint32_t mine = a_PlayerEmpireID ? skg::cdecl_call<uint32_t>(a_PlayerEmpireID) : 0xFFFFFFFFu;
-            uint32_t want = m.pol == mine && war_with(0) ? 0xFFFFFFFFu : m.pol;
+            uint32_t want = m.pol == mine && war_with(ld) ? 0xFFFFFFFFu : m.pol;
             if (F<uint32_t>(m.u, kPol) != want)
                 F<uint32_t>(m.u, kPol) = want; // cGameData::SetPoliticalID is this store (space_rivalry.cpp)
         }
@@ -1388,7 +1474,8 @@ static void host_leads_tick(double now)
     if (!is_host())
         return;
     auto peers = host_peers();
-    auto next = squadron_logic::step_leads(g_leads, peers, now, g_leader_fix && !spaceext::rivals());
+    // BUG-1647: allow guest fleet leadership in Space Rivals too when Host is not in that place.
+    auto next = squadron_logic::step_leads(g_leads, peers, now, g_leader_fix);
     bool changed = !squadron_logic::same_announced(g_leads, next);
     g_leads = std::move(next);
     auto rows = squadron_logic::announced(g_leads);
@@ -1455,6 +1542,190 @@ static void sync_role()
     g_cur_place = place;
 }
 
+// BUG-1645: guest escort fleet (type == 3 posse + Summon Mini-U 0x96531004) visual sync over K_ESCORT_STATE (102).
+struct EscortMirror {
+    void* u = nullptr;
+    uint32_t place = 0;
+    net::Vec3 pos;
+    net::Quat rot{0, 0, 0, 1};
+    double seen = 0;
+};
+static std::unordered_map<uint32_t, EscortMirror> g_escort_mirrors; // (origin << 16 | local_id) -> mirror
+static std::unordered_map<void*, uint16_t> g_own_escort_id;
+static uint16_t g_next_escort_id = 1;
+static double g_escort_last_send = -100;
+static constexpr uint8_t kKindEscortState = 102;
+
+static void clear_escort_mirrors(bool destroy)
+{
+    if (destroy) {
+        for (auto& [k, em] : g_escort_mirrors)
+            if (em.u)
+                destroy_mirror(em.u, false);
+    }
+    g_escort_mirrors.clear();
+    g_escort_mirror_of.clear();
+    g_own_escort_id.clear();
+}
+
+static void escort_tick(double now)
+{
+    if (!g_escort_sync_fix || !in_space() || !C.sess || !C.sess->connected())
+        return;
+    squadron_logic::Place pl = current_place();
+    uint32_t cur_w = pl.valid() ? pl.world : 0;
+    // Update & prune received guest escort mirrors
+    for (auto it = g_escort_mirrors.begin(); it != g_escort_mirrors.end();) {
+        auto& em = it->second;
+        if (em.u && !live(em.u)) {
+            g_escort_mirror_of.erase(em.u);
+            em.u = nullptr;
+        }
+        if (!cur_w || em.place != cur_w || now - em.seen > 2.5) {
+            if (em.u) {
+                g_escort_mirror_of.erase(em.u);
+                destroy_mirror(em.u, false);
+            }
+            it = g_escort_mirrors.erase(it);
+            continue;
+        }
+        if (em.u) {
+            float p[3] = {em.pos.x, em.pos.y, em.pos.z};
+            float q[4] = {em.rot.x, em.rot.y, em.rot.z, em.rot.w};
+            vcall<void>((uint8_t*)em.u + kLoco, 0x38 / 4, (const float*)p);
+            vcall<void>((uint8_t*)em.u + kLoco, 0x3C / 4, (const float*)q);
+            modes::space_pin(em.u, p, g_mirror_pin_fix);
+            auto& nv = F<float[3]>(em.u, kNextVel);
+            nv[0] = nv[1] = nv[2] = 0;
+            F<uint8_t>(em.u, kAtDest) = 1;
+            F<uint8_t>(em.u, kInvincible) = 1;
+        }
+        ++it;
+    }
+    // Non-leader guests broadcast their local type==3 posse ships (including Summon Mini-U) when partners are in place
+    if (leads_fleet() || !cur_w || now - g_escort_last_send < 0.15)
+        return;
+    g_escort_last_send = now;
+    bool peer_in_place = false;
+    if (C.peer_places) {
+        for (const auto& p : C.peer_places())
+            if (p.id != C.sess->my_id() && squadron_logic::in_place(p, pl)) {
+                peer_in_place = true;
+                break;
+            }
+    }
+    if (!peer_in_place)
+        return;
+    std::vector<void*> escorts;
+    for (void* u : all_ufos())
+        if (is_own_posse(u) && F<int>(u, kState) != 2 && escorts.size() < 8)
+            escorts.push_back(u);
+    std::unordered_set<void*> alive(escorts.begin(), escorts.end());
+    for (auto it = g_own_escort_id.begin(); it != g_own_escort_id.end();)
+        it = alive.count(it->first) ? std::next(it) : g_own_escort_id.erase(it);
+    net::Writer w;
+    w.u32(cur_w);
+    w.u8((uint8_t)escorts.size());
+    for (void* u : escorts) {
+        uint16_t eid = g_own_escort_id[u];
+        if (!eid) {
+            eid = g_next_escort_id++;
+            if (!eid)
+                eid = g_next_escort_id++;
+            g_own_escort_id[u] = eid;
+        }
+        net::Vec3 p = pos_of(u);
+        auto& q = F<float[4]>(u, kRot);
+        auto* key = &F<uint32_t>(u, kModel);
+        w.u16(eid);
+        w.u32(key[0]); w.u32(key[1]); w.u32(key[2]);
+        w.f32(p.x); w.f32(p.y); w.f32(p.z);
+        w.f32(q[0]); w.f32(q[1]); w.f32(q[2]); w.f32(q[3]);
+    }
+    spaceext::send(kKindEscortState, w);
+}
+
+void on_escort_state(uint8_t origin, net::Reader& r)
+{
+    if (!g_escort_sync_fix || !g_ok || !in_space() || !C.sess || !C.sess->connected() || origin == C.sess->my_id())
+        return;
+    uint32_t world = r.u32();
+    uint8_t n = r.u8();
+    if (!r.ok() || !world || n > 8)
+        return;
+    squadron_logic::Place pl = current_place();
+    if (!pl.valid() || pl.world != world)
+        return;
+    double now = H->time_seconds();
+    uint32_t mine = a_PlayerEmpireID ? skg::cdecl_call<uint32_t>(a_PlayerEmpireID) : 0xFFFFFFFFu;
+    std::unordered_set<uint32_t> seen;
+    for (uint8_t i = 0; i < n && r.ok(); i++) {
+        uint16_t eid = r.u16();
+        uint32_t key[3] = {r.u32(), r.u32(), r.u32()};
+        net::Vec3 p{r.f32(), r.f32(), r.f32()};
+        net::Quat q{r.f32(), r.f32(), r.f32(), r.f32()};
+        if (!r.ok() || !net::finite3(&p.x) || !std::isfinite(q.x) || !std::isfinite(q.y) || !std::isfinite(q.z) ||
+            !std::isfinite(q.w))
+            return;
+        uint32_t mk = ((uint32_t)origin << 16) | eid;
+        seen.insert(mk);
+        auto& em = g_escort_mirrors[mk];
+        em.place = world;
+        em.pos = p;
+        em.rot = q;
+        em.seen = now;
+        if (em.u && (!live(em.u) || F<int>(em.u, kState) == 2)) {
+            g_escort_mirror_of.erase(em.u);
+            em.u = nullptr;
+        }
+        if (!em.u) {
+            bool known = (key[0] | key[1] | key[2]) != 0 && creations::key_known({key[0], key[1], key[2]});
+            if (!known) {
+                creations::Key pk = creations::player_key(origin, creations::kUfo);
+                if (pk.instance && creations::key_known(pk)) {
+                    key[0] = pk.instance; key[1] = pk.type; key[2] = pk.group;
+                    known = true;
+                } else {
+                    known = pirate_model(key);
+                }
+            }
+            if (!known)
+                continue;
+            float pos[3] = {p.x, p.y, p.z};
+            uint32_t epol = war_with(origin) ? 0xFFFFFFFFu : mine;
+            void* u = skg::cdecl_call<void*>(a_SpawnUFO, 6, epol, pos, key, 0); // Defender visual mirror
+            if (u) {
+                F<uint8_t>(u, kInvincible) = 1;
+                F<uint8_t>(u, kAtDest) = 1;
+                em.u = u;
+                g_escort_mirror_of.insert(u);
+            }
+        }
+    }
+    for (auto it = g_escort_mirrors.begin(); it != g_escort_mirrors.end();) {
+        if ((it->first >> 16) == origin && !seen.count(it->first)) {
+            if (it->second.u) {
+                g_escort_mirror_of.erase(it->second.u);
+                destroy_mirror(it->second.u, false);
+            }
+            it = g_escort_mirrors.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+bool is_mirroring_leader(uint8_t pid)
+{
+    if (!in_space() || !C.sess || !C.sess->connected())
+        return false;
+    if (is_host())
+        return false;
+    if (g_role == squadron_logic::FleetRole::Mirror && guest_led())
+        return g_leader == pid && mirror_here();
+    return pid == 0 && C.with_host && C.with_host();
+}
+
 void tick(double now)
 {
     modes::space_retired_tick(); // BUG-0218 (reads the UFO list only, before it touches a ship)
@@ -1477,6 +1748,7 @@ void tick(double now)
         else
             g_ship_shots_in.clear();
     }
+    escort_tick(now); // BUG-1645: guest allied escort fleet sync
 }
 
 // a partner's hit on one of this game's (the leader's) NPC ships: MSG_UFO_HIT on the host, K_HIT on a guest leader
@@ -1493,7 +1765,8 @@ static void apply_hit(uint8_t from, uint16_t id, float dmg, int t, float dir[3])
     if (war && friendly(it->second))
         g_war_hits_in++;
     dmg = net::sane_damage(dmg, 100000.f); // a guest's report: finite and not negative
-    if (is_host() && !friendly(it->second))
+    // BUG-1645: apply party::player_hits_npc for any active fleet leader (Host or Guest leader).
+    if (leads_fleet() && !friendly(it->second))
         dmg = party::player_hits_npc(dmg); // WP-D1 (BUG-1473) / H9-B: a partner's hit on our NPC ship (skip friendly escorts)
     if (!net::finite3(dir))
         dir[0] = dir[1] = dir[2] = 0;
@@ -1709,8 +1982,76 @@ void on_session_end()
     g_released_ufos.clear(); // H4-2 / H15-3
     g_seen_models.clear();
     g_unknown_logged.clear();
+    clear_escort_mirrors(true);
+    clear_fx_tools(true);
+}
+static void on_world_change()
+{
+    // BUG-1674: clear raw UFO pointers on genuine world/stage change without calling destroy_mirror
+    // (old world objects may already be freed by the game).
+    g_mirrors.clear();
+    g_mirror_of.clear();
+    g_hid.clear();
+    g_hid_rev.clear();
+    g_ship_shots.clear();
+    g_shot_counts.clear();
+    g_ship_shots_in.clear();
+    g_hold_mirror = 0xFFFF;
+    g_stale_puppet = nullptr;
+    modes::space_retired_clear("world change");
+    g_cycle_ids.clear();
+    g_rx.reset();
+    g_drop_left = 0;
+    g_role = squadron_logic::FleetRole::None;
+    g_leader = squadron_logic::kNoLeader;
+    g_cur_place = {};
+    g_released_ufos.clear();
+    g_seen_models.clear();
+    g_unknown_logged.clear();
+    clear_escort_mirrors(false);
+    clear_fx_tools(false);
+}
+
+bool replaying_player_fx() { return g_replaying_player_fx; }
+void* puppet_of(uint8_t id) { return C.puppet_of ? C.puppet_of(id) : nullptr; }
+
+void replay_player_fx(uint8_t origin, uint32_t place, uint32_t tool_inst, const float aim[3], int dp, int a5)
+{
+    if (!g_player_fx_fix || !in_space() || !o_FireTool || !a_ToolMgrGet || !a_ToolLoad || !tool_inst || !aim ||
+        !net::finite3(aim))
+        return;
+    if (!C.my_place || C.my_place().world != place)
+        return;
+    void* pup = C.puppet_of ? C.puppet_of(origin) : nullptr;
+    if (!pup || !live(pup))
+        return;
+    void* mgr = skg::cdecl_call<void*>(a_ToolMgrGet);
+    if (!mgr)
+        return;
+    void* tool = nullptr;
+    auto it = g_fx_tools.find(tool_inst);
+    if (it != g_fx_tools.end()) {
+        tool = it->second;
+    } else if (g_fx_tools.size() < 64) {
+        uint32_t key[3] = {tool_inst, 0x00B1B104u, 0x30608F0Bu};
+        if (thiscall<uint8_t>(a_ToolLoad, mgr, key, &tool) && tool)
+            g_fx_tools[tool_inst] = tool;
+        else
+            tool = nullptr;
+    }
+    if (!tool || IsBadReadPtr(tool, 0x20))
+        return;
+    g_player_fx_rx++;
+    callguard::Hold fx(g_replaying_player_fx);
+    o_FireTool(mgr, tool, (uint8_t*)pup + kLoco, aim, dp, a5, nullptr, 1);
 }
 LIFECYCLE_HOOK("squadron.session", lifecycle::kSessionEnd, -42, [](const lifecycle::Ctx&) { on_session_end(); }, true); // C2 (BUG-1141): end_session
+LIFECYCLE_HOOK("squadron.world", lifecycle::kWorldChange, -42,
+               [](const lifecycle::Ctx& c) {
+                   if (c.from_stage >= 0)
+                       on_world_change();
+               },
+               true); // BUG-1674: drop raw UFO/mirror pointers across world loads
 SESSION_STATE(
     "squadron.cache", nullptr,
     [] {
