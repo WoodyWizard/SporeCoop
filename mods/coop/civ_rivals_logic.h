@@ -69,11 +69,72 @@ struct BaseCandidate {
     int city_count = 0;
     int building_slots = 0; // cCity building layout slot count (+0x43C, stride 0x18)
     bool is_small = false;  // cCity +0x519 (mbSmallCity): true = small city (fewer plots / lower cap)
+    bool is_coastal = false; // cCity +0x32C harbor Vec3 non-zero (can build ships, BUG-1690)
 };
 
+// Filters candidates down to the best city-quality tier (!is_small -> is_coastal -> top building_slots tier)
+// so guests never get forced into tiny landlocked NPC towns when large coastal cities exist (BUG-1581/BUG-1690).
+inline std::vector<BaseCandidate> filter_best_capital_tier(const std::vector<BaseCandidate>& candidates,
+                                                           const std::vector<uint32_t>& already_taken = {},
+                                                           bool prefer_large = true)
+{
+    std::vector<BaseCandidate> pool;
+    bool has_large = false;
+    for (const auto& c : candidates) {
+        if (!c.pol_id || c.city_count <= 0)
+            continue;
+        if (std::find(already_taken.begin(), already_taken.end(), c.pol_id) != already_taken.end())
+            continue;
+        pool.push_back(c);
+        if (!c.is_small)
+            has_large = true;
+    }
+    if (pool.empty() || !prefer_large)
+        return pool;
+    if (has_large) {
+        std::vector<BaseCandidate> large_only;
+        for (const auto& r : pool)
+            if (!r.is_small)
+                large_only.push_back(r);
+        if (!large_only.empty())
+            pool = std::move(large_only);
+    }
+    bool has_coastal = false;
+    for (const auto& r : pool)
+        if (r.is_coastal) {
+            has_coastal = true;
+            break;
+        }
+    if (has_coastal) {
+        std::vector<BaseCandidate> coastal_only;
+        for (const auto& r : pool)
+            if (r.is_coastal)
+                coastal_only.push_back(r);
+        if (!coastal_only.empty())
+            pool = std::move(coastal_only);
+    }
+    int pool_max = 0;
+    int pool_min = 0x7fffffff;
+    for (const auto& r : pool) {
+        if (r.building_slots > pool_max)
+            pool_max = r.building_slots;
+        if (r.building_slots < pool_min)
+            pool_min = r.building_slots;
+    }
+    if (pool_max > 0 && pool_max - pool_min >= 3) {
+        std::vector<BaseCandidate> top_tier;
+        for (const auto& r : pool)
+            if (r.building_slots >= pool_max - 2)
+                top_tier.push_back(r);
+        if (!top_tier.empty())
+            pool = std::move(top_tier);
+    }
+    return pool;
+}
+
 // Picks a free NPC civilization matching `dist` (Near / Middle / Far) from `host_cap`.
-// When `prefer_large` is true (BUG-1581), prefers non-small / larger-slot cities so guests are not stuck
-// in a 4-tank small coastal city when full-sized cities exist. Returns 0 if no free candidate is available.
+// When `prefer_large` is true (BUG-1581/BUG-1690), prefers non-small, coastal, larger-slot cities so guests are
+// not stuck in a tiny landlocked city when full-sized coastal cities exist. Returns 0 if no free candidate exists.
 inline uint32_t select_base_nation(const Vec3& host_cap, const std::vector<BaseCandidate>& candidates,
                                    rivals::BaseDistance dist, const std::vector<uint32_t>& already_taken = {},
                                    bool prefer_large = true)
@@ -81,52 +142,14 @@ inline uint32_t select_base_nation(const Vec3& host_cap, const std::vector<BaseC
     struct Ranked {
         uint32_t pol_id;
         float d;
-        int building_slots;
-        bool is_small;
     };
-    std::vector<Ranked> pool;
-    bool has_large = false;
-    int max_slots = 0;
-    for (const auto& c : candidates) {
-        if (!c.pol_id || c.city_count <= 0)
-            continue;
-        if (std::find(already_taken.begin(), already_taken.end(), c.pol_id) != already_taken.end())
-            continue;
-        pool.push_back({c.pol_id, dist3(host_cap, c.cap_pos), c.building_slots, c.is_small});
-        if (!c.is_small)
-            has_large = true;
-        if (c.building_slots > max_slots)
-            max_slots = c.building_slots;
-    }
-    if (pool.empty())
+    std::vector<BaseCandidate> filtered = filter_best_capital_tier(candidates, already_taken, prefer_large);
+    if (filtered.empty())
         return 0;
-    if (prefer_large) {
-        if (has_large) {
-            std::vector<Ranked> large_only;
-            for (const auto& r : pool)
-                if (!r.is_small)
-                    large_only.push_back(r);
-            if (!large_only.empty())
-                pool = std::move(large_only);
-        }
-        // Recompute max_slots within surviving pool; if slot counts vary meaningfully, prefer top tier.
-        int pool_max = 0;
-        int pool_min = 0x7fffffff;
-        for (const auto& r : pool) {
-            if (r.building_slots > pool_max)
-                pool_max = r.building_slots;
-            if (r.building_slots < pool_min)
-                pool_min = r.building_slots;
-        }
-        if (pool_max > 0 && pool_max - pool_min >= 3) {
-            std::vector<Ranked> top_tier;
-            for (const auto& r : pool)
-                if (r.building_slots >= pool_max - 2)
-                    top_tier.push_back(r);
-            if (!top_tier.empty())
-                pool = std::move(top_tier);
-        }
-    }
+    std::vector<Ranked> pool;
+    pool.reserve(filtered.size());
+    for (const auto& c : filtered)
+        pool.push_back({c.pol_id, dist3(host_cap, c.cap_pos)});
     std::sort(pool.begin(), pool.end(), [](const Ranked& a, const Ranked& b) {
         if (std::fabs(a.d - b.d) > 1e-3f)
             return a.d < b.d;
@@ -282,8 +305,9 @@ inline bool sw_borrow_needed(bool same_civ, uint32_t dst_begin, uint32_t dst_end
     return !same_civ && !sw_vec_valid(dst_begin, dst_end, min_bytes) && sw_vec_valid(src_begin, src_end, min_bytes);
 }
 
-// ---------------- BUG-1581: Capital siege softlock guard & vanilla diplomatic gift validation ----------------
-constexpr uint32_t kEventCivDiplomaticGift = 0x0526E4FBu; // verified at SporeApp.exe 0x00DCA96C
+// ---------------- BUG-1581 / BUG-1639: Capital siege softlock guard & vanilla diplomatic gift validation ----------------
+constexpr uint32_t kEventCivDiplomaticGift = 0x0526E4F2u; // comm-screen Give Gift / Pay Tribute (FUN_00CFF010)
+constexpr uint32_t kEventCivBribeDerrick = 0x0526E4FBu;   // hostile spice-derrick bribe/steal (FUN_00DCA740)
 constexpr float kCapitalHallMinHpRatio = 0.25f;
 constexpr int kCapitalMinProtectedBuildings = 2;
 
@@ -332,13 +356,19 @@ inline bool can_apply_diplo_gift(uint8_t from, uint8_t to, float amount, float s
     return true;
 }
 
-// ---------------- BUG-1581: Atomic guest city planner sync payload (buildings + turrets) ----------------
+// ---------------- BUG-1581 / BUG-1663 / BUG-1664: Atomic guest city planner sync & extended commands ----------------
 constexpr uint8_t kCmdPlannerSync = 9;
 constexpr uint8_t kCmdSellVehicle = 11;
+constexpr uint8_t kCmdVehicleStance = 13; // BUG-1663: u16 vid, u8 stance (0=Aggressive, 1=Passive)
+constexpr uint8_t kCmdPieAction = 14;     // BUG-1640: world-view pie commands (sell/repair/demolish)
+constexpr uint8_t kCmdCommSurrender = 15; // BUG-1640: Together-mode Accept NPC Surrender (0x3EF09234)
+constexpr uint32_t kPlannerOrnMagic = 0x4F524E31u; // "ORN1" optional backward-compatible ornament/wall tail
 constexpr uint8_t kSkDiploGift = 17; // MSG_RIVALS_FACTION subkind: vanilla diplomacy Sporebucks gift
 constexpr uint8_t kSkSpecPick = 18;  // MSG_RIVALS_FACTION subkind: guest starting specialty choice (BUG-1590)
 constexpr uint8_t kSkDiploSpend = 19; // MSG_RIVALS_FACTION subkind: vanilla diplomacy spend (mercenary/tribute/peace/NPC gift, BUG-1612)
 constexpr uint8_t kSkSwAck = 20;      // MSG_RIVALS_FACTION subkind: host -> guest ACK that CMD_SUPER fired (RTS-13)
+constexpr uint8_t kSkCommAction = 22;  // BUG-1640: guest -> host native FUN_00CFF010 comm action relay
+constexpr uint8_t kSkTradePrompt = 23; // BUG-1640: host -> guest native trade route Accept/Decline prompt
 constexpr float kDefaultTurretCost = 500.0f;
 constexpr float kMaxBuildingPrice = 100000.0f;
 
@@ -354,6 +384,11 @@ struct PlannerMoveItem {
     Vec3 to{};
 };
 
+struct PlannerOrnamentItem {
+    uint32_t prop_id = 0;
+    Vec3 pos{};
+};
+
 struct PlannerSyncMsg {
     uint8_t ci = 0;
     std::vector<PlannerBuildingItem> removed;
@@ -362,6 +397,10 @@ struct PlannerSyncMsg {
     int8_t turret_delta = 0; // net turrets added (>0) or removed (<0)
     std::vector<Vec3> removed_turrets;
     float net_spend = 0.0f;  // positive = player spent Sporebucks, negative = net refund
+    // Optional backward-compatible tail (BUG-1664): city ornaments & wall style
+    uint32_t wall_style = 0;
+    std::vector<Vec3> removed_ornaments;
+    std::vector<PlannerOrnamentItem> added_ornaments;
 };
 
 inline bool finite_vec3(const Vec3& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
@@ -408,6 +447,25 @@ inline void write_planner_sync(net::Writer& w, const PlannerSyncMsg& m)
         w.f32(m.removed_turrets[i].z);
     }
     w.f32(m.net_spend);
+    if (m.wall_style != 0 || !m.removed_ornaments.empty() || !m.added_ornaments.empty()) {
+        w.u32(kPlannerOrnMagic);
+        w.u32(m.wall_style);
+        uint8_t nro = (uint8_t)std::min<size_t>(m.removed_ornaments.size(), 32);
+        w.u8(nro);
+        for (uint8_t i = 0; i < nro; i++) {
+            w.f32(m.removed_ornaments[i].x);
+            w.f32(m.removed_ornaments[i].y);
+            w.f32(m.removed_ornaments[i].z);
+        }
+        uint8_t nao = (uint8_t)std::min<size_t>(m.added_ornaments.size(), 32);
+        w.u8(nao);
+        for (uint8_t i = 0; i < nao; i++) {
+            w.u32(m.added_ornaments[i].prop_id);
+            w.f32(m.added_ornaments[i].pos.x);
+            w.f32(m.added_ornaments[i].pos.y);
+            w.f32(m.added_ornaments[i].pos.z);
+        }
+    }
 }
 
 inline bool read_planner_sync(net::Reader& r, PlannerSyncMsg& out)
@@ -462,6 +520,32 @@ inline bool read_planner_sync(net::Reader& r, PlannerSyncMsg& out)
     out.net_spend = r.f32();
     if (!r.ok() || !std::isfinite(out.net_spend) || out.net_spend < -200000.0f || out.net_spend > 200000.0f)
         return false;
+    if (r.left() >= 4) {
+        net::Reader peek = r;
+        if (peek.u32() == kPlannerOrnMagic) {
+            r.u32();
+            out.wall_style = r.u32();
+            uint8_t nro = r.u8();
+            if (!r.ok() || nro > 32)
+                return false;
+            out.removed_ornaments.resize(nro);
+            for (uint8_t i = 0; i < nro; i++) {
+                out.removed_ornaments[i] = {r.f32(), r.f32(), r.f32()};
+                if (!r.ok() || !finite_vec3(out.removed_ornaments[i]))
+                    return false;
+            }
+            uint8_t nao = r.u8();
+            if (!r.ok() || nao > 32)
+                return false;
+            out.added_ornaments.resize(nao);
+            for (uint8_t i = 0; i < nao; i++) {
+                out.added_ornaments[i].prop_id = r.u32();
+                out.added_ornaments[i].pos = {r.f32(), r.f32(), r.f32()};
+                if (!r.ok() || !out.added_ornaments[i].prop_id || !finite_vec3(out.added_ornaments[i].pos))
+                    return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -994,6 +1078,72 @@ inline const char* classify_civ_color(float r, float g, float b)
     return "Pink";
 }
 
+inline const char* classify_civ_color_ru(float r, float g, float b)
+{
+    const char* en = classify_civ_color(r, g, b);
+    if (!en || !en[0])
+        return "";
+    std::string s(en);
+    if (s == "Dark") return "Темная";
+    if (s == "White") return "Белая";
+    if (s == "Gray") return "Серая";
+    if (s == "Crimson") return "Багровая";
+    if (s == "Red") return "Красная";
+    if (s == "Brown") return "Коричневая";
+    if (s == "Orange") return "Оранжевая";
+    if (s == "Yellow") return "Желтая";
+    if (s == "Green") return "Зеленая";
+    if (s == "Teal") return "Бирюзовая";
+    if (s == "Blue") return "Синяя";
+    if (s == "Purple") return "Фиолетовая";
+    if (s == "Pink") return "Розовая";
+    return en;
+}
+
+inline int vehicle_design_specialty(uint32_t design_id)
+{
+    switch (design_id) {
+    case 0x7D433FADu: // Military Land
+    case 0x441CD3E6u: // Military Sea
+    case 0x8F963DCBu: // Military Air
+        return kCitySpecMilitary;
+    case 0x9AD7D4AAu: // Religious Land
+    case 0x449C040Fu: // Religious Sea
+    case 0x1F2A25B6u: // Religious Air
+        return kCitySpecReligious;
+    case 0xF670AA43u: // Economic Land
+    case 0x1A4E0708u: // Economic Sea
+    case 0x2A5147A9u: // Economic Air
+        return kCitySpecEconomic;
+    default:
+        return -1;
+    }
+}
+
+inline int vehicle_design_loco(uint32_t design_id)
+{
+    switch (design_id) {
+    case 0x7D433FADu: case 0x9AD7D4AAu: case 0xF670AA43u: return 0; // Land
+    case 0x441CD3E6u: case 0x449C040Fu: case 0x1A4E0708u: return 1; // Sea
+    case 0x8F963DCBu: case 0x1F2A25B6u: case 0x2A5147A9u: return 2; // Air
+    default: return -1;
+    }
+}
+
+// BUG-1688: Air vehicles unlock at civ level >= 3 (4+ cities in cCivilization::AddCity 0x00BF44B0).
+inline bool civ_air_unlocked_level(int civ_level) { return civ_level >= 3; }
+
+inline bool is_air_vehicle_design(uint32_t design_id)
+{
+    return design_id == 0x8F963DCBu || design_id == 0x1F2A25B6u || design_id == 0x2A5147A9u;
+}
+
+// BUG-1688 / BUG-1690: cCity +0x32C harbor Vec3 is non-zero iff the city is coastal (RolloverCivCity 0x00E2BC14).
+inline bool harbor_pos_is_coastal(const Vec3& harbor)
+{
+    return finite_vec3(harbor) && (harbor.x * harbor.x + harbor.y * harbor.y + harbor.z * harbor.z) > 0.01f;
+}
+
 inline const char* civ_specialty_name(int specialty)
 {
     switch (specialty) {
@@ -1059,31 +1209,48 @@ struct CivNpcUiItem {
     bool can_smooth = false;
 };
 
-inline std::string format_civ_npc_label(const CivNpcSnapshot& s, int ordinal)
+inline std::string format_civ_npc_label_loc(const CivNpcSnapshot& s, int ordinal, bool ru)
 {
-    const char* col = s.has_color ? classify_civ_color(s.color_r, s.color_g, s.color_b) : "";
-    const char* spec = civ_specialty_name(s.specialty);
+    const char* col = s.has_color ? (ru ? classify_civ_color_ru(s.color_r, s.color_g, s.color_b)
+                                        : classify_civ_color(s.color_r, s.color_g, s.color_b))
+                                  : "";
+    const char* spec = ru ? civ_specialty_name_ru(s.specialty) : civ_specialty_name(s.specialty);
     std::string name;
     if (col[0] && spec[0])
         name = std::string(col) + " " + spec;
     else if (col[0])
-        name = std::string(col) + " Nation";
+        name = std::string(col) + (ru ? " нация" : " Nation");
     else if (spec[0])
-        name = std::string(spec) + " Nation #" + std::to_string(ordinal);
+        name = std::string(spec) + (ru ? " нация #" : " Nation #") + std::to_string(ordinal);
     else
-        name = "Nation #" + std::to_string(ordinal);
+        name = (ru ? "Нация #" : "Nation #") + std::to_string(ordinal);
 
     char tail[64];
     float rel = clamp_rel(s.viewer_rel);
     if (s.cities > 0) {
-        snprintf(tail, sizeof tail, " (%d %s, %+.1f)", s.cities, s.cities == 1 ? "city" : "cities", rel);
+        if (ru) {
+            const char* noun = (s.cities % 10 == 1 && s.cities % 100 != 11)
+                                   ? "город"
+                                   : ((s.cities % 10 >= 2 && s.cities % 10 <= 4 &&
+                                       (s.cities % 100 < 12 || s.cities % 100 > 14))
+                                          ? "города"
+                                          : "городов");
+            snprintf(tail, sizeof tail, " (%d %s, %+.1f)", s.cities, noun, rel);
+        } else {
+            snprintf(tail, sizeof tail, " (%d %s, %+.1f)", s.cities, s.cities == 1 ? "city" : "cities", rel);
+        }
     } else {
         snprintf(tail, sizeof tail, " (%+.1f)", rel);
     }
     return name + tail;
 }
 
-inline std::vector<CivNpcUiItem> build_civ_npc_ui_list(std::vector<CivNpcSnapshot> snaps, bool has_rival)
+inline std::string format_civ_npc_label(const CivNpcSnapshot& s, int ordinal)
+{
+    return format_civ_npc_label_loc(s, ordinal, false);
+}
+
+inline std::vector<CivNpcUiItem> build_civ_npc_ui_list(std::vector<CivNpcSnapshot> snaps, bool has_rival, bool ru = false)
 {
     std::sort(snaps.begin(), snaps.end(), [](const CivNpcSnapshot& a, const CivNpcSnapshot& b) {
         if (std::fabs(a.viewer_rel - b.viewer_rel) > 1e-3f)
@@ -1099,7 +1266,7 @@ inline std::vector<CivNpcUiItem> build_civ_npc_ui_list(std::vector<CivNpcSnapsho
         float rel = clamp_rel(s.viewer_rel);
         CivNpcUiItem item;
         item.npc_id = s.pol_id;
-        item.label = format_civ_npc_label(s, ord++);
+        item.label = format_civ_npc_label_loc(s, ord++, ru);
         item.allied = rel >= kNpcAllyThreshold;
         item.hostile = rel <= kNpcHostileThreshold;
         item.can_turn = has_rival && s.any_rival_turnable;
@@ -1160,11 +1327,13 @@ inline float player_relation_native_score(rivals::Relation r)
     return (r == rivals::Relation::Ally) ? 8.0f : (r == rivals::Relation::War ? -8.0f : 0.0f);
 }
 
-// Native Civ comm-screen hostility/war events (FUN_00cff010: insult, threaten, declare war)
-// that should unilaterally declare Rivals War when used against a Neutral rival player.
+// Native Civ comm-screen hostility/war events (FUN_00cff010: insult, demand tribute/threaten, declare war,
+// broken alliance, superweapon hostility 0x05776D99) that unilaterally declare Rivals War when used against a
+// Neutral rival player. Note: 0x0526E4E5 is Compliment (positive) and must never declare war (BUG-1639/BUG-1664).
 inline bool is_native_civ_war_event(uint32_t event_id)
 {
-    return event_id == 0x0526E4FEu || event_id == 0x0526E50Eu || event_id == 0x0526E4E5u;
+    return event_id == 0x0526E4FEu || event_id == 0x0526E50Eu || event_id == 0x0526E512u || event_id == 0x05ADB0AAu ||
+           event_id == 0x05776D99u;
 }
 
 inline StageWinEval evaluate_stage_win(const CityCounts& c)
@@ -1490,6 +1659,141 @@ inline bool can_apply_diplo_spend(uint8_t from, float amount, float sender_wealt
     if (!std::isfinite(amount) || amount <= 0.0f || amount > kMaxGiftAmount)
         return false;
     return std::isfinite(sender_wealth) && sender_wealth >= 0.0f;
+}
+
+// ---------------- BUG-1640: Native Civ comm actions, trade route prompts, and pie commands ----------------
+enum class PieOp : uint8_t {
+    SellBuilding = 1,
+    RepairTurret = 2,
+    RepairBuilding = 3,
+    DemolishBuilding = 4,
+};
+
+struct PieActionMsg {
+    PieOp op = PieOp::SellBuilding;
+    uint8_t ci = 0;
+    uint32_t noun = 0;
+    Vec3 pos{};
+};
+
+inline void write_pie_action(net::Writer& w, const PieActionMsg& m)
+{
+    w.u8(kCmdPieAction);
+    w.u8((uint8_t)m.op);
+    w.u8(m.ci);
+    w.u32(m.noun);
+    w.f32(m.pos.x);
+    w.f32(m.pos.y);
+    w.f32(m.pos.z);
+}
+
+inline bool read_pie_action(net::Reader& r, PieActionMsg& out)
+{
+    uint8_t op = r.u8();
+    uint8_t ci = r.u8();
+    uint32_t noun = r.u32();
+    Vec3 pos{r.f32(), r.f32(), r.f32()};
+    if (!r.ok() || op < 1 || op > 4 || !finite_vec3(pos))
+        return false;
+    out = {(PieOp)op, ci, noun, pos};
+    return true;
+}
+
+// Classifier for FUN_00CFF010 (CivCommAction_Apply) hashes relayed from Guest to Host (BUG-1640).
+inline bool is_relayed_civ_comm_action(uint32_t act)
+{
+    switch (act) {
+    case 0x91386D6Cu: // -0x6EC79294 Hire Nation to Attack
+    case 0xE7977907u: // -0x186886F9 Accept NPC offer (+4000 cut trade)
+    case 0x9F0FF4CBu: // -0x60F00B35 Accept NPC offer (+2000 ally & attack)
+    case 0xD50A1A6Du: // -0x2AF5E593 Accept NPC offer (break trade favor)
+    case 0x24E1525Du: // Accept NPC offer (join war)
+    case 0x3EF09234u: // Accept NPC Surrender
+    case 0x70C14C34u: // Compliment
+    case 0x410C4A65u: // Gift 1000
+    case 0x5EA6D3EDu: // Gift 2000
+    case 0xD648ED4Du: // -0x29B712B3 Gift 4000
+    case 0x23A2D684u: // Pay Tribute
+    case 0x26B14441u: // Insult
+    case 0x0764C336u: // Threaten 1
+    case 0x764EA37Cu: // Threaten 2
+    case 0x789418DCu: // Threaten 3
+    case 0x758330B8u: // City-buy offer 0
+    case 0x758330BBu: // City-buy offer 1
+    case 0x758330BAu: // City-buy offer 2
+    case 0x758330BDu: // City-buy offer 3
+    case 0x758330BCu: // City-buy offer 4
+    case 0x6668560Eu: // City-buy accept 1
+    case 0x8650BD5Bu: // -0x79AF42A5 City-buy accept 2
+    case 0xBF3B803Au: // -0x40C47FC6 City-buy reject 1
+    case 0x96508A98u: // -0x69AF7568 City-buy reject 2
+    case 0xCADAC8A0u: // -0x35253760 Trade Route Accept
+    case 0x1125D6A9u: // Trade Route Decline
+    case 0x6BA64250u: // Dismiss Pending NPC Request
+        return true;
+    default:
+        return false;
+    }
+}
+
+struct CommActionMsg {
+    uint32_t action_id = 0;
+    uint32_t speaker_pol = 0;
+    uint32_t target_pol = 0;
+    uint8_t city_idx = 0xFF;
+    float amount = 0.0f;
+};
+
+inline void write_comm_action(net::Writer& w, const CommActionMsg& m)
+{
+    w.u32(m.action_id);
+    w.u32(m.speaker_pol);
+    w.u32(m.target_pol);
+    w.u8(m.city_idx);
+    w.f32(m.amount);
+}
+
+inline bool read_comm_action(net::Reader& r, CommActionMsg& out)
+{
+    uint32_t act = r.u32();
+    uint32_t sp = r.u32();
+    uint32_t tp = r.u32();
+    uint8_t ci = r.u8();
+    float amt = r.f32();
+    if (!r.ok() || !is_relayed_civ_comm_action(act) || !std::isfinite(amt) || amt < -kMaxGiftAmount ||
+        amt > kMaxGiftAmount)
+        return false;
+    out = {act, sp, tp, ci, amt};
+    return true;
+}
+
+struct TradePromptMsg {
+    uint32_t sender_pol = 0;
+    uint8_t city_idx = 0xFF;
+};
+
+inline void write_trade_prompt(net::Writer& w, const TradePromptMsg& m)
+{
+    w.u32(m.sender_pol);
+    w.u8(m.city_idx);
+}
+
+inline bool read_trade_prompt(net::Reader& r, TradePromptMsg& out)
+{
+    uint32_t sp = r.u32();
+    uint8_t ci = r.u8();
+    if (!r.ok() || !sp || ci == 0xFF)
+        return false;
+    out = {sp, ci};
+    return true;
+}
+
+// BUG-1681: Host temporarily inside an editor during an active Civ Rivals session queues incoming Rivals ops
+// instead of dropping them or letting Influence bypass payment.
+inline bool should_queue_host_away(bool fix_on, bool in_civ_session, bool is_host, bool connected,
+                                   bool stage_is_rivals, bool in_editor)
+{
+    return fix_on && in_civ_session && is_host && connected && stage_is_rivals && in_editor;
 }
 
 // Pure helper for Civ guest city catch-up stall detection (BUG-1612): if expansion claims founded >= host_total

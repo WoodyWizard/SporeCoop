@@ -545,6 +545,12 @@ void guest_state(net::Reader& r);
 void guest_veh_kin(net::Reader& r);
 void reset_veh_kin();
 constexpr uint8_t kVehKinChunk = 0xF8; // MSG_CIV_STATE chunk index of 20 Hz moving-vehicle kinematics (chunks 0, civ 1.3+)
+constexpr uint8_t kSwFxChunk = 0xF7;   // BUG-1664: host -> guests superweapon visual FX replay (chunks 0)
+constexpr uint8_t kOrnamentChunk = 0xF6; // BUG-1664: host -> guests city ornaments & wall style sync (chunks 0)
+extern bool g_in_guest_sw_fx;
+void sw_fx_init();
+void guest_sw_fx(net::Reader& r);
+void note_planner_wall_style(uint32_t style_id);
 void host_buildings_session_end();
 constexpr uint32_t kFoundInstant = 1; // MSG_CIV_BUILD kNextCitySite noun: the host founded it instantly
 constexpr uint8_t kNextCitySite = 0xFF; // MSG_CIV_BUILD city index: "found the next city site", noun 0
@@ -580,6 +586,14 @@ extern uintptr_t a_CreateInstance;
 extern uintptr_t a_DestroyInstance;
 extern uintptr_t a_SetBuildingModel;
 extern uintptr_t a_SnapToSlot;
+extern uintptr_t a_LayoutClearObject;
+extern uintptr_t a_CitySetPartsOwner;
+extern uintptr_t a_PlaceTurretSlot;
+extern uintptr_t a_ClearOrders;
+extern uintptr_t a_CityAddOrnament;
+extern uintptr_t a_CityPlaceInLayout;
+extern uintptr_t a_OrnamentSetModel;
+extern uintptr_t a_CityRebuildWalls;
 extern uintptr_t a_SpendMoney;
 extern uintptr_t a_VehicleCost;
 bool building_model_ok(void* city, uint32_t type, uint32_t noun, uint32_t out_key[3] = nullptr,
@@ -632,6 +646,7 @@ void own_designs_tick(double now);
 void own_designs_now();
 void own_designs_save(bool start);
 void own_designs_session_end();
+void own_designs_invalidate_city(void* city);
 bool own_designs_holds(void* o);
 std::string own_designs_debug(const std::vector<std::string>& a);
 // WP-F2 (civ_influence.cpp, BUG-1285 / BUG-1286 / BUG-1287): the cities' religious and economic standing on the guests

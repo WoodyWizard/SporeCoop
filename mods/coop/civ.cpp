@@ -1,4 +1,5 @@
 #include "civ.h"
+#include "civ_editors.h"
 #include "civ_internal.h"
 #include "civ_rivals.h"
 #include "designs.h"
@@ -22,7 +23,9 @@ static uintptr_t a_VehicleVt, a_PlannerAddBuildingRet, a_GrowthRetBudget, a_Grow
 
 uintptr_t a_GetAllCivs, a_GetAllCities, a_GetAllVehicles, a_CivByPol, a_PlayerCiv, a_GetMoney, a_SpendMoney,
     a_CreateVehicle, a_SlotsLeft, a_VehicleCost, a_DesignKey, a_DesignId, a_SpawnVehicle, a_AddBuilding,
-    a_SetBuildingModel, a_SnapToSlot, a_ChangeOwner, a_Capture, a_SetOrder, a_SetMoveOrder, a_OrderStamp, a_Die,
+    a_SetBuildingModel, a_SnapToSlot, a_LayoutClearObject, a_CitySetPartsOwner, a_PlaceTurretSlot, a_VehicleSellRet,
+    a_ClearOrders, a_CityAddOrnament, a_CityPlaceInLayout, a_OrnamentSetModel, a_CityRebuildWalls,
+    a_ChangeOwner, a_Capture, a_SetOrder, a_SetMoveOrder, a_OrderStamp, a_Die,
     a_SetSelected, a_PushEvent, a_BTTick, a_CreateInstance, a_UIMessage, a_CreateBuilding,
     a_NodeClaim, a_NodeUnclaim, a_SetCapture, a_SpawnNextCity, a_ExpansionGet, a_CinematicMgr, a_DestroyBuilding,
     a_CombatantDamage, a_AddMoney;
@@ -937,10 +940,115 @@ struct PlannerSnap {
         void* ptr = nullptr;
         net::Vec3 pos{};
     };
+    struct O {
+        void* ptr = nullptr;
+        uint32_t prop_id = 0;
+        net::Vec3 pos{};
+    };
     std::vector<B> buildings;
     std::vector<T> turrets;
+    std::vector<O> ornaments;
+    uint32_t wall_style = 0;
 };
 static PlannerSnap g_planner_snap;
+static std::unordered_map<void*, uint32_t> g_wall_style_by_city; // BUG-1664: city -> last chosen wall style
+static std::unordered_map<void*, std::pair<uint32_t, double>> g_orn_sent;
+static bool g_in_planner_vehicle_drop = false;
+CALL_GUARD("civ.planner_veh_drop", g_in_planner_vehicle_drop);
+
+void note_planner_wall_style(uint32_t style_id)
+{
+    if (!style_id)
+        return;
+    void* city = planner_city();
+    if (!city)
+        return;
+    g_wall_style_by_city[city] = style_id;
+    if (g_planner_snap.city == city)
+        g_planner_snap.wall_style = style_id;
+    g_orn_sent.erase(city);
+}
+
+static bool ornament_pos(void* orn, net::Vec3& out)
+{
+    if (!orn || !skg::readable(orn, 0x230))
+        return false;
+    void* sp = (uint8_t*)orn + 0x70; // cOrnament cSpatialObject at +0x70 (0x00BD97B0)
+    if (!skg::readable(sp, 4))
+        return false;
+    const float* p = vcall<const float*>(sp, 0x2C / 4);
+    if (!p || !skg::readable(p, 12) || !std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]))
+        return false;
+    out = {p[0], p[1], p[2]};
+    return true;
+}
+
+static void apply_wall_style_on_city(void* city, uint32_t style_id)
+{
+    if (!city || !style_id || !skg::readable(city, 4))
+        return;
+    void* walls = vcall<void*>(city, 0x6C / 4);
+    if (!walls || !skg::readable(walls, 4))
+        return;
+    vcall<void>(walls, 0x60 / 4, style_id);
+    if (a_CityRebuildWalls)
+        thiscall<void>(a_CityRebuildWalls, city);
+    g_wall_style_by_city[city] = style_id;
+}
+
+static void* add_ornament_in_city(void* city, uint32_t prop_id, const net::Vec3& pos)
+{
+    if (!city || !prop_id || !a_CreateInstance || !a_OrnamentSetModel || !a_CityAddOrnament || !a_CityPlaceInLayout)
+        return nullptr;
+    void* orn = thiscall<void*>(a_CreateInstance, nm(), 0x018C88E4u); // cOrnament
+    if (!orn || !skg::readable(orn, 0x230))
+        return nullptr;
+    uint32_t pol = pol_of(city);
+    thiscall<void>(a_OrnamentSetModel, orn, 0x02AE5BA7u, pol, prop_id);
+    F<uint8_t>(orn, 0xDE) = 1;
+    float p[3] = {pos.x, pos.y, pos.z};
+    vcall<void>((uint8_t*)orn + 0x70, 0x38 / 4, (const float*)p);
+    thiscall<void>(a_CityAddOrnament, city, orn);
+    thiscall<uint32_t>(a_CityPlaceInLayout, city, orn);
+    return orn;
+}
+
+static bool remove_ornament_near(void* city, const net::Vec3& want)
+{
+    if (!city || !skg::readable((uint8_t*)city + 0x308, 12))
+        return false;
+    void** b = F<void**>(city, 0x308);
+    void** e = F<void**>(city, 0x30C);
+    if (!b || e <= b || (size_t)(e - b) > 128)
+        return false;
+    size_t best_i = (size_t)-1;
+    float bd = 12.0f;
+    for (size_t i = 0; i < (size_t)(e - b); i++) {
+        net::Vec3 op{};
+        if (b[i] && ornament_pos(b[i], op)) {
+            float d = net::dist(op, want);
+            if (d < bd) {
+                bd = d;
+                best_i = i;
+            }
+        }
+    }
+    if (best_i == (size_t)-1)
+        return false;
+    void* orn = b[best_i];
+    if (a_LayoutClearObject)
+        thiscall<void>(a_LayoutClearObject, (uint8_t*)city + 0x3EC, orn);
+    // Erase from city+0x308 vector and release/destroy cleanly
+    size_t count = (size_t)(e - b);
+    for (size_t i = best_i + 1; i < count; i++)
+        b[i - 1] = b[i];
+    F<void**>(city, 0x30C) = e - 1;
+    if (a_DestroyInstance)
+        thiscall<void>(a_DestroyInstance, nm(), orn);
+    if (skg::readable(orn, 4))
+        vcall<void>(orn, 4 / 4); // Release vector ref
+    return true;
+}
 static std::vector<PlannerOut> g_planner_out;
 static std::unordered_map<void*, double> g_planner_sent_at; // city -> when its planner changes went to the host
 static std::unordered_map<void*, double> g_turret_sent_at;  // city -> when its turret changes went to the host
@@ -1013,6 +1121,12 @@ static void planner_capture_snap(void* city, double now)
     }
     for (auto& [t, p] : turrets_of(city))
         g_planner_snap.turrets.push_back({t, p});
+    for (void* orn : vec_of((uint8_t*)city + 0x308)) {
+        net::Vec3 op{};
+        if (orn && ornament_pos(orn, op))
+            g_planner_snap.ornaments.push_back({orn, F<uint32_t>(orn, 0x22C), op});
+    }
+    g_planner_snap.wall_style = 0;
 }
 static void planner_out_tick(double now)
 {
@@ -1101,15 +1215,38 @@ static void planner_out_tick(double now)
             int tdelta = (int)cur_turrets.size() - (int)snap.turrets.size();
             msg.turret_delta = (int8_t)std::max(-32, std::min(32, tdelta));
 
+            // 4. Diff ornaments & wall style (BUG-1664)
+            auto cur_orns = vec_of((uint8_t*)snap.city + 0x308);
+            std::unordered_set<void*> snap_orn_ptrs;
+            for (const auto& oo : snap.ornaments) {
+                snap_orn_ptrs.insert(oo.ptr);
+                bool still_in = std::find(cur_orns.begin(), cur_orns.end(), oo.ptr) != cur_orns.end();
+                if (!still_in)
+                    msg.removed_ornaments.push_back({oo.pos.x, oo.pos.y, oo.pos.z});
+            }
+            for (void* orn : cur_orns) {
+                if (!orn || snap_orn_ptrs.count(orn))
+                    continue;
+                net::Vec3 op{};
+                if (ornament_pos(orn, op)) {
+                    uint32_t prop_id = F<uint32_t>(orn, 0x22C);
+                    if (prop_id)
+                        msg.added_ornaments.push_back({prop_id, {op.x, op.y, op.z}});
+                }
+            }
+            msg.wall_style = snap.wall_style;
+
             void* pc = player_civ();
             float cur_w = (pc && skg::readable(pc, 0x98 + 4)) ? F<float>(pc, 0x98) : snap.start_wealth;
             msg.net_spend = snap.start_wealth - cur_w;
 
             bool has_changes = !msg.removed.empty() || !msg.moved.empty() || !msg.added.empty() ||
-                               msg.turret_delta != 0 || !msg.removed_turrets.empty();
+                               msg.turret_delta != 0 || !msg.removed_turrets.empty() || msg.wall_style != 0 ||
+                               !msg.removed_ornaments.empty() || !msg.added_ornaments.empty();
             if (has_changes) {
                 bool use_atomic = civ_rivals::active() || !msg.removed.empty() || !msg.moved.empty() ||
-                                  msg.turret_delta != 0 || !msg.removed_turrets.empty();
+                                  msg.turret_delta != 0 || !msg.removed_turrets.empty() || msg.wall_style != 0 ||
+                                  !msg.removed_ornaments.empty() || !msg.added_ornaments.empty();
                 if (use_atomic) {
                     net::Writer w;
                     civ_rivals_logic::write_planner_sync(w, msg);
@@ -1451,6 +1588,12 @@ static void SK_THISCALL h_AddMoney(void* civ, float amount, int difficulty)
         // BUG-1532 / BUG-1581: allow city planner sell-back refunds (buildings & turrets) on guests in both Civ Rivals
         // and Together mode when atomic planner sync is enabled so local mWealth updates accurately (shared.cpp /
         // civ_wallet syncs it in Together mode; kCmdPlannerSync settles net_spend authoritatively on host in Rivals).
+        // BUG-1663: during City Planner vehicle drag-sell (0x00D11730), suppress local vehicle refund because
+        // Host authoritatively refunds via kCmdSellVehicle; allowing local AddMoney would double-refund or skew net_spend.
+        if (g_in_planner_vehicle_drop) {
+            g_n.income_blocked++;
+            return;
+        }
         bool ours_refund = g_fix_planner_closed && planner_refund_ours((void*)ret);
         bool sync_planner_refund = (civ_rivals::active() || g_fix_planner_sync) && a_PlannerMoneyAddRet &&
                                    ret == a_PlannerMoneyAddRet && planner_city() != nullptr;
@@ -1500,8 +1643,12 @@ static SpendMoney_t o_SpendMoney;
 static void SK_THISCALL h_SpendMoney(void* civ, float amount)
 {
     o_SpendMoney(civ, amount);
-    if (!g_applying && civ && amount > 0.0f && civ_rivals::active() && civ == civ_rivals::my_civ())
-        civ_rivals::note_local_spend(civ, amount);
+    if (!g_applying && civ && amount > 0.0f && civ_rivals::active()) {
+        if (civ == civ_rivals::my_civ())
+            civ_rivals::note_local_spend(civ, amount);
+        if (is_host() && civ_rivals::player_of_pol(pol_of(civ)) >= 0)
+            civ_rivals::host_mark_assign_dirty();
+    }
 }
 
 // BUG-1581: guest rival civilizations have mIsPlayer (+0x89) == 0 on host, which causes VehicleSlotsLeft (0x00BF2240 ->
@@ -1513,23 +1660,41 @@ using SlotsLeft_t = int(SK_THISCALL*)(void*, int);
 static SlotsLeft_t o_SlotsLeft;
 static int SK_THISCALL h_SlotsLeft(void* civ, int purpose)
 {
-    if (g_fix_rivals_slots && is_host() && civ_rivals::active() && civ && civ_rivals::is_guest_nation(civ) &&
-        skg::readable(civ, 0x8A)) {
-        uint8_t prev = F<uint8_t>(civ, 0x89);
-        if (prev == 0) {
-            size_t mark = game::swap_open(game::swap_undo_u8, (uint8_t*)civ + 0x89, prev, "civ.rivals_slots");
-            F<uint8_t>(civ, 0x89) = 1;
-            int r = o_SlotsLeft(civ, purpose);
-            F<uint8_t>(civ, 0x89) = prev;
-            game::swap_close(mark);
-            return r;
+    // BUG-1581 / BUG-1690: spoof both mIsPlayer (+0x89 = 1) and mbIsSmallCiv (+0x8A = 0) so VehicleSlotsMax
+    // (0x00BF2110) grants the exact same +3 base slots and full city cap on Host and Guest.
+    if (g_fix_rivals_slots && civ_rivals::active() && civ && skg::readable(civ, 0x8B)) {
+        bool is_player_nation = is_host() ? civ_rivals::is_guest_nation(civ) : (civ == civ_rivals::my_civ());
+        if (is_player_nation) {
+            uint8_t prev_p = F<uint8_t>(civ, 0x89);
+            uint8_t prev_s = F<uint8_t>(civ, 0x8A);
+            if (prev_p == 0 || prev_s != 0) {
+                size_t m1 = 0, m2 = 0;
+                if (prev_p == 0) {
+                    m1 = game::swap_open(game::swap_undo_u8, (uint8_t*)civ + 0x89, prev_p, "civ.rivals_slots_p");
+                    F<uint8_t>(civ, 0x89) = 1;
+                }
+                if (prev_s != 0) {
+                    m2 = game::swap_open(game::swap_undo_u8, (uint8_t*)civ + 0x8A, prev_s, "civ.rivals_slots_s");
+                    F<uint8_t>(civ, 0x8A) = 0;
+                }
+                int r = o_SlotsLeft(civ, purpose);
+                if (prev_s != 0) {
+                    F<uint8_t>(civ, 0x8A) = prev_s;
+                    game::swap_close(m2);
+                }
+                if (prev_p == 0) {
+                    F<uint8_t>(civ, 0x89) = prev_p;
+                    game::swap_close(m1);
+                }
+                return r;
+            }
         }
     }
     return o_SlotsLeft(civ, purpose);
 }
 
-// BUG-1581: relay guest vehicle sell/disband (Vehicle_Remove 0xCAA7B0 with refund=true) to host so guests can sell
-// vehicles and receive the refund into their wealth / wallet.
+// BUG-1581 / BUG-1690: relay guest vehicle sell/disband (Vehicle_Remove 0xCAA7B0) ONLY from explicit UI sell
+// (world UI 0x00CF5BBE or City Planner drag-sell), never from stuck-vehicle auto-recycle (0x00BF74D0).
 static bool g_fix_sell_vehicle = true;
 COOP_FIX("civ.sell_vehicle", "BUG-1581", g_fix_sell_vehicle,
          "civ: relay guest vehicle sell/disband commands to host and refund the owner");
@@ -1537,7 +1702,11 @@ using VehicleRemove_t = void(SK_THISCALL*)(void*, int);
 static VehicleRemove_t o_VehicleRemove;
 static void SK_THISCALL h_VehicleRemove(void* v, int refund)
 {
-    if (g_fix_sell_vehicle && !g_applying && is_guest() && active() && refund && v) {
+    uintptr_t ret = (uintptr_t)__builtin_return_address(0);
+    bool from_world_ui = a_VehicleSellRet ? (ret == a_VehicleSellRet) : (refund != 0);
+    bool from_planner_drop = g_in_planner_vehicle_drop;
+    if (g_fix_sell_vehicle && !g_applying && is_guest() && active() && v &&
+        ((refund && from_world_ui) || from_planner_drop)) {
         if (GvRef it = gv_of(v); it && civlogic::owns(it.g->owner, C.sess->my_id())) {
             if (local_play())
                 say_host_away("selling your vehicle");
@@ -1545,11 +1714,126 @@ static void SK_THISCALL h_VehicleRemove(void* v, int refund)
             w.u8(civ_rivals_logic::kCmdSellVehicle);
             w.u16(it.id);
             send_cmd(w);
-            H->log(M, SK_INFO, "civ: guest selling vehicle #%u: sent to host (BUG-1581)", (unsigned)it.id);
+            H->log(M, SK_INFO, "civ: guest selling vehicle #%u (%s): sent to host (BUG-1581/1663/1690)",
+                   (unsigned)it.id, from_planner_drop ? "planner" : "world-ui");
             return;
         }
     }
     o_VehicleRemove(v, refund);
+}
+
+// BUG-1663: relay guest vehicle stance toggles (Aggressive=0 / Passive=1, 0x00C9FC00) to Host
+using VehicleSetStance_t = void(SK_THISCALL*)(void*, int, bool);
+static VehicleSetStance_t o_VehicleSetStance;
+static void SK_THISCALL h_VehicleSetStance(void* v, int stance, bool silent)
+{
+    if (!g_applying && is_guest() && active() && v && (stance == 0 || stance == 1)) {
+        if (GvRef it = gv_of(v); it && civlogic::owns(it.g->owner, C.sess->my_id())) {
+            net::Writer w;
+            w.u8(civ_rivals_logic::kCmdVehicleStance);
+            w.u16(it.id);
+            w.u8((uint8_t)stance);
+            send_cmd(w);
+            H->log(M, SK_INFO, "civ: guest toggled vehicle #%u stance -> %d (BUG-1663)", (unsigned)it.id, stance);
+        }
+    }
+    o_VehicleSetStance(v, stance, silent);
+}
+
+// BUG-1663: intercept City Planner vehicle buy (0x00D09200) on Guest and route through request_buy()
+// instead of spawning a local ghost vehicle and corrupting PlannerSnap::net_spend.
+using PlannerSpawnVeh_t = void*(SK_THISCALL*)(void*, uint32_t);
+static PlannerSpawnVeh_t o_PlannerSpawnVeh;
+static void* SK_THISCALL h_PlannerSpawnVeh(void* planner, uint32_t design_id)
+{
+    if (!g_applying && is_guest() && active() && game::mode_id() == modes::kCiv) {
+        if (void* city = planner_city(); city && host_index_of_city(city) >= 0) {
+            int loco = civ_rivals_logic::vehicle_design_loco(design_id);
+            if (loco < 0 && a_DesignId && skg::readable(city, kCitySpecialty + 4)) {
+                int spec = F<int>(city, kCitySpecialty);
+                for (int l = 0; l <= 2; l++) {
+                    if ((uint32_t)skg::cdecl_call<int>(a_DesignId, spec, l) == design_id) {
+                        loco = l;
+                        break;
+                    }
+                }
+            }
+            if (loco >= 0) {
+                request_buy(city, loco);
+                H->log(M, SK_INFO, "civ: guest City Planner vehicle buy design=%08X loco=%d routed via CMD_BUY (BUG-1663)",
+                       (unsigned)design_id, loco);
+                return nullptr;
+            }
+        }
+    }
+    return o_PlannerSpawnVeh(planner, design_id);
+}
+
+static uintptr_t a_TurretRepairCost = 0;
+static uintptr_t a_CityCaptureFromTalk = 0;
+static void* city_of_building(void* b);
+
+// BUG-1640: intercept Civ world-view pie commands (0x00CF3350) on Guest:
+// 0x037EAF27 CitySellBuilding, 0x039A6152 TurretRepair, 0x037EAF2A BuildingRepair,
+// 0x037EAF2B DemolishBuilding, and 0x037EAF29 CityEditBuilding (guarding civedit bypass).
+using CivPieCmd_t = uint32_t(SK_THISCALL*)(void*, uint32_t);
+static CivPieCmd_t o_CivPieCmd;
+static uint32_t SK_THISCALL h_CivPieCmd(void* ui, uint32_t cmd_id)
+{
+    if (!g_applying && is_guest() && active() && ui && skg::readable(ui, 0x11C)) {
+        using civ_rivals_logic::PieActionMsg;
+        using civ_rivals_logic::PieOp;
+        if (cmd_id == 0x037EAF29u && civedit::active()) {
+            if (C.feed)
+                C.feed(i18n::tr("Edit building designs from the City Planner so they sync to all players.",
+                                "Редактируйте дизайн зданий через планировщик города, чтобы они синхронизировались."));
+            return 0;
+        }
+        if (cmd_id == 0x037EAF27u || cmd_id == 0x037EAF2Au || cmd_id == 0x037EAF2Bu) {
+            void* bld = F<void*>(ui, 0x10C);
+            void* city = bld ? city_of_building(bld) : nullptr;
+            int ci = city ? host_index_of_city(city) : -1;
+            net::Vec3 bp{};
+            if (bld && city && ci >= 0 && game::object_position(bld, bp)) {
+                civ_rivals::suppress_local_spend();
+                PieOp op = cmd_id == 0x037EAF27u ? PieOp::SellBuilding
+                           : (cmd_id == 0x037EAF2Au ? PieOp::RepairBuilding : PieOp::DemolishBuilding);
+                net::Writer w;
+                civ_rivals_logic::write_pie_action(w, {op, (uint8_t)ci, game::noun_id(bld), {bp.x, bp.y, bp.z}});
+                send_cmd(w);
+                H->log(M, SK_INFO, "civ: guest pie cmd 0x%08X on city %d building %08X relayed to host (BUG-1640)",
+                       (unsigned)cmd_id, ci, (unsigned)game::noun_id(bld));
+                return 0;
+            }
+        } else if (cmd_id == 0x039A6152u) {
+            void* tur = F<void*>(ui, 0x118);
+            void* city = (tur && skg::readable(tur, 0x68C)) ? F<void*>(tur, 0x688) : nullptr;
+            int ci = city ? host_index_of_city(city) : -1;
+            net::Vec3 tp{};
+            if (tur && city && ci >= 0 && game::object_position(tur, tp)) {
+                civ_rivals::suppress_local_spend();
+                net::Writer w;
+                civ_rivals_logic::write_pie_action(w, {PieOp::RepairTurret, (uint8_t)ci, 0u, {tp.x, tp.y, tp.z}});
+                send_cmd(w);
+                H->log(M, SK_INFO, "civ: guest turret repair on city %d relayed to host (BUG-1640)", ci);
+                return 0;
+            }
+        }
+    }
+    return o_CivPieCmd(ui, cmd_id);
+}
+
+// BUG-1663: wrap City Planner vehicle drop/drag-sell (0x00D11730) so h_AddMoney blocks local refund
+// and h_VehicleRemove relays kCmdSellVehicle to Host.
+using PlannerDropVeh_t = int(SK_THISCALL*)(void*, uint32_t, uint32_t);
+static PlannerDropVeh_t o_PlannerDropVeh;
+static int SK_THISCALL h_PlannerDropVeh(void* planner, uint32_t a1, uint32_t a2)
+{
+    if (is_guest() && active() && game::mode_id() == modes::kCiv) {
+        callguard::Hold drop(g_in_planner_vehicle_drop);
+        return o_PlannerDropVeh(planner, a1, a2);
+    }
+    return o_PlannerDropVeh(planner, a1, a2);
 }
 
 // BUG-1461: an NPC nation's AI update (Civilization_AI 0xBFBD30, every second) moves all of its money (+0x98) into its
@@ -1801,8 +2085,9 @@ static void SK_THISCALL h_CityBuy(void* city, uint32_t pol, float price)
                               own_world::elsewhere())) { // (BUG-1478, H5-2: also hold away city-buy as CMD_BUYCITY)
         int ci = host_index_of_city(city);
         if (ci < 0) {
-            if (C.notice)
-                C.notice("this city is not in the host's game: not bought");
+            if (C.feed)
+                C.feed(i18n::tr("this city is not in the host's game: not bought",
+                                "этого города нет в игре хоста: покупка отменена"));
             return;
         }
         if (local_play())
@@ -2044,8 +2329,13 @@ uint8_t player_of_combatant(void* att)
     return 0xFF;
 }
 
-// F3 (BUG-0768): civ.roles off: nobody has a role, no role bonus
-uint8_t role(uint8_t p) { return C.role_of && p != 0xFF && settings::on(settings::kCivRoles) ? C.role_of(p) : 0; }
+// F3 (BUG-0768) / BUG-1680: civ.roles off or Civ Rivals active: nobody has a Governor role, no role bonus
+uint8_t role(uint8_t p)
+{
+    if (civ_rivals::active())
+        return 0;
+    return C.role_of && p != 0xFF && settings::on(settings::kCivRoles) ? C.role_of(p) : 0;
+}
 
 // BUG-0899: Civ friendly fire (all.friendly_fire)
 bool g_fix_civ_ff = true;
@@ -2075,6 +2365,10 @@ static std::unordered_map<void*, double> g_repel_at; // BUG-1581: rate-limit NPC
 static int b_damage(BTakeDamage_t orig, void* self, float dmg, uint32_t pol, int type, const void* dir, void* att)
 {
     if (cosmetic_hit(att)) // BUG-0477: a relayed shot of the host's
+        return 0;
+    // BUG-1664: replayed superweapon visual FX on Guest must never deal local damage
+    if (is_guest() && game::mode_id() == modes::kCiv && !local_play() && !g_applying &&
+        (type == 0xC || type == 0xD || g_in_guest_sw_fx))
         return 0;
     uint8_t p = is_host() && active() ? player_of_combatant(att) : 0xFF;
     bool is_ff_hit = false;
@@ -2169,9 +2463,8 @@ static int b_damage(BTakeDamage_t orig, void* self, float dmg, uint32_t pol, int
         dmg *= 1.25f;
         g_n.military_hits++;
     }
-    // WP-D1 (BUG-1473): all.party_difficulty: a player's vehicle hits a building (the players share one nation: an NPC's).
-    // An NPC's hit on the players' buildings keeps the game's damage (the building's owner is not read here)
-    if (p < net::kMaxPlayers && !is_ff_hit)
+    // WP-D1 (BUG-1473) / BUG-1680: all.party_difficulty applies in Together only, never in Civ Rivals
+    if (p < net::kMaxPlayers && !is_ff_hit && !civ_rivals::active())
         dmg = party::player_hits_npc(dmg);
     uint8_t prev = g_hit_by;
     size_t mark = game::swap_open(game::swap_undo_u8, &g_hit_by, prev, "capture attribution"); // BUG-0110
@@ -2192,6 +2485,9 @@ static int SK_THISCALL h_HallTakeDamage(void* s, float d, uint32_t pol, int t, c
 static int SK_THISCALL h_TTakeDamage(void* s, float d, uint32_t pol, int t, const void* dir, void* a)
 {
     if (cosmetic_hit(a))
+        return 0;
+    if (is_guest() && game::mode_id() == modes::kCiv && !local_play() && !g_applying &&
+        (t == 0xC || t == 0xD || g_in_guest_sw_fx))
         return 0;
     if (is_host() && active() && s && civ_rivals::active()) {
         uint8_t* tur = (uint8_t*)s - 0x588;
@@ -2697,8 +2993,13 @@ void host_send_turrets(size_t ci, void* city, double now)
         return;
     auto ts = turrets_of(city);
     uint32_t h = 2166136261u + (uint32_t)ts.size();
-    for (auto& [t, p] : ts)
+    for (auto& [t, p] : ts) {
         h = (h ^ pos_key(p)) * 16777619u;
+        // BUG-1689: include quantized turret HP and ruin state (t+0x588+0x34 == 2) in hash so destroyed turrets sync immediately
+        int hp_q = skg::readable((uint8_t*)t + 0x588 + 0x38, 4) ? (int)std::lround(F<float>(t, 0x588 + 0x38)) : 0;
+        uint32_t ruin_b = (skg::readable((uint8_t*)t + 0x588 + 0x34, 4) && F<int>(t, 0x588 + 0x34) == 2) ? 1u : 0u;
+        h = (h ^ ((uint32_t)hp_q * 3u + ruin_b)) * 16777619u;
+    }
     auto& last = g_turret_sent[city];
     if (last.first == h && now - last.second < 3.0)
         return;
@@ -2710,11 +3011,129 @@ void host_send_turrets(size_t ci, void* city, double now)
     for (auto& [t, p] : ts) {
         w.f32(p.x); w.f32(p.y); w.f32(p.z);
     }
+    // BUG-1689: backward-compatible tail carrying turret HP + ruin state
+    w.u8(1);
+    for (auto& [t, p] : ts) {
+        (void)p;
+        float hp = skg::readable((uint8_t*)t + 0x588 + 0x38, 4) ? F<float>(t, 0x588 + 0x38) : 0.0f;
+        uint8_t ruined = (skg::readable((uint8_t*)t + 0x588 + 0x34, 4) && F<int>(t, 0x588 + 0x34) == 2) ? 1u : 0u;
+        w.f32(std::isfinite(hp) ? hp : 0.0f);
+        w.u8(ruined);
+    }
     for (auto& pl : C.sess->players())
         if (pl.id != 0)
             C.sess->send_unreliable_to(pl.id, net::MSG_CIV_STATE, w);
     g_n.turret_tx++;
+
+    // BUG-1664: also periodically sync city ornaments + wall style for this city when changed
+    auto orns = vec_of((uint8_t*)city + 0x308);
+    uint32_t ws = g_wall_style_by_city.count(city) ? g_wall_style_by_city[city] : 0u;
+    uint32_t oh = 2166136261u ^ ws ^ (uint32_t)orns.size();
+    struct OEntry { uint32_t prop; net::Vec3 pos; };
+    std::vector<OEntry> olist;
+    for (void* orn : orns) {
+        net::Vec3 op{};
+        if (orn && ornament_pos(orn, op)) {
+            uint32_t prop = F<uint32_t>(orn, 0x22C);
+            if (prop) {
+                oh = (oh ^ prop ^ pos_key(op)) * 16777619u;
+                if (olist.size() < 32)
+                    olist.push_back({prop, op});
+            }
+        }
+    }
+    auto& olast = g_orn_sent[city];
+    if (olast.first != oh || now - olast.second >= 6.0) {
+        olast = {oh, now};
+        net::Writer ow;
+        ow.u16(0); ow.u8(kOrnamentChunk); ow.u8(0);
+        ow.u8((uint8_t)ci);
+        ow.u32(ws);
+        ow.u8((uint8_t)olist.size());
+        for (const auto& oe : olist) {
+            ow.u32(oe.prop);
+            ow.f32(oe.pos.x); ow.f32(oe.pos.y); ow.f32(oe.pos.z);
+        }
+        for (auto& pl : C.sess->players())
+            if (pl.id != 0)
+                C.sess->send_unreliable_to(pl.id, net::MSG_CIV_STATE, ow);
+    }
 }
+
+static void guest_ornaments(net::Reader& r)
+{
+    uint8_t ci = r.u8();
+    uint32_t ws = r.u32();
+    uint8_t n = r.u8();
+    struct OEntry { uint32_t prop; net::Vec3 pos; };
+    std::vector<OEntry> want;
+    if (!r.ok() || n > 32)
+        return;
+    want.resize(n);
+    for (uint8_t i = 0; i < n; i++) {
+        want[i].prop = r.u32();
+        want[i].pos.x = r.f32(); want[i].pos.y = r.f32(); want[i].pos.z = r.f32();
+    }
+    if (!r.ok())
+        return;
+    void* city = ci < g_host_cities.size() ? g_host_cities[ci] : nullptr;
+    if (!city || !city_listed(city) || local_play() || planner_holds(city) || planner_send_holds(city) ||
+        game::mode_id() != modes::kCiv)
+        return;
+    callguard::Hold applying(g_applying);
+    if (ws && (!g_wall_style_by_city.count(city) || g_wall_style_by_city[city] != ws))
+        apply_wall_style_on_city(city, ws);
+    auto local = vec_of((uint8_t*)city + 0x308);
+    std::vector<bool> used(local.size(), false);
+    std::vector<OEntry> missing;
+    for (const auto& w : want) {
+        bool found = false;
+        for (size_t k = 0; k < local.size() && !found; k++) {
+            net::Vec3 lp{};
+            if (!used[k] && local[k] && ornament_pos(local[k], lp) && F<uint32_t>(local[k], 0x22C) == w.prop &&
+                net::dist(lp, w.pos) < 5.0f) {
+                used[k] = found = true;
+            }
+        }
+        if (!found)
+            missing.push_back(w);
+    }
+    std::vector<net::Vec3> extra_pos;
+    for (size_t k = 0; k < local.size(); k++) {
+        net::Vec3 lp{};
+        if (!used[k] && local[k] && ornament_pos(local[k], lp))
+            extra_pos.push_back(lp);
+    }
+    for (const auto& ep : extra_pos)
+        remove_ornament_near(city, ep);
+    for (const auto& m : missing)
+        add_ornament_in_city(city, m.prop, m.pos);
+}
+static int find_free_turret_slot_near(void* city, const net::Vec3& p)
+{
+    if (!city || !skg::readable((uint8_t*)city + 0x4B4 + 0x50, 8))
+        return -1;
+    uint8_t* sb = F<uint8_t*>(city, 0x4B4 + 0x50);
+    uint8_t* se = F<uint8_t*>(city, 0x4B4 + 0x54);
+    if (!sb || se <= sb || (se - sb) > 32 * 0x18)
+        return -1;
+    int n = (int)((se - sb) / 0x18);
+    int best = -1;
+    float best_d = 6.5f;
+    for (int i = 0; i < n; i++) {
+        uint8_t* slot = sb + i * 0x18;
+        if (!skg::readable(slot, 0x18) || slot[0] != 0)
+            continue;
+        net::Vec3 sp{F<float>(slot, 0x0C), F<float>(slot, 0x10), F<float>(slot, 0x14)};
+        float d = net::dist(sp, p);
+        if (d < best_d) {
+            best_d = d;
+            best = i;
+        }
+    }
+    return best;
+}
+
 static void guest_turrets(net::Reader& r)
 {
     uint8_t ci = r.u8(), n = r.u8();
@@ -2724,6 +3143,20 @@ static void guest_turrets(net::Reader& r)
     }
     if (!r.ok())
         return;
+    // BUG-1689: optional backward-compatible turret HP & ruin state tail
+    bool have_hp = false;
+    std::vector<float> hhp;
+    std::vector<uint8_t> hruin;
+    if (r.left() >= 1 && r.u8() == 1) {
+        hhp.resize(n);
+        hruin.resize(n);
+        for (uint8_t i = 0; i < n; i++) {
+            hhp[i] = r.f32();
+            hruin[i] = r.u8();
+        }
+        if (r.ok())
+            have_hp = true;
+    }
     g_n.turret_rx++;
     void* city = ci < g_host_cities.size() ? g_host_cities[ci] : nullptr;
     if (!a_AddTurret || !city || local_play() || planner_holds(city) || turret_send_holds(city) ||
@@ -2731,20 +3164,56 @@ static void guest_turrets(net::Reader& r)
         return;
     auto local = turrets_of(city);
     std::vector<bool> used(local.size(), false);
-    size_t missing = 0;
-    for (auto& p : hp) {
-        bool found = false;
-        for (size_t k = 0; k < local.size() && !found; k++)
-            if (!used[k] && net::dist(local[k].second, p) < 6.f)
-                used[k] = found = true;
-        missing += !found;
+    std::vector<net::Vec3> missing_pos;
+    static const float zero[3] = {0, 0, 0};
+    for (size_t i = 0; i < hp.size(); i++) {
+        const auto& p = hp[i];
+        int match_k = -1;
+        float best_d = 6.f;
+        for (size_t k = 0; k < local.size(); k++) {
+            if (used[k])
+                continue;
+            float d = net::dist(local[k].second, p);
+            if (d < best_d) {
+                best_d = d;
+                match_k = (int)k;
+            }
+        }
+        if (match_k >= 0) {
+            used[(size_t)match_k] = true;
+            // BUG-1689: reconcile turret HP & ruin state (t+0x588+0x34 == 2) immediately so destroyed turrets
+            // never remain as full-HP ghosts on Guest.
+            if (have_hp) {
+                void* t = local[(size_t)match_k].first;
+                if (t && skg::readable((uint8_t*)t + 0x588 + 0x3C, 4)) {
+                    int& state = F<int>(t, 0x588 + 0x34);
+                    float& cur_hp = F<float>(t, 0x588 + 0x38);
+                    bool want_ruin = hruin[i] != 0;
+                    if (want_ruin && state != 2 && a_CombatantDamage) {
+                        callguard::Hold applying(g_applying);
+                        thiscall<int>(a_CombatantDamage, (uint8_t*)t + 0x588, cur_hp + 10.f, 0xFFFFFFFFu, 0,
+                                      (const float*)zero, (void*)nullptr);
+                    } else if (!want_ruin && state == 2) {
+                        callguard::Hold applying(g_applying);
+                        vcall<void>((uint8_t*)t + 0x588, 0x2C / 4, 0); // native combatant repair (0x00CF3350)
+                        if (std::isfinite(hhp[i]) && hhp[i] > 0.0f)
+                            cur_hp = hhp[i];
+                    } else if (!want_ruin && std::isfinite(hhp[i]) && hhp[i] >= 0.0f &&
+                               std::fabs(cur_hp - hhp[i]) > 1.f) {
+                        cur_hp = hhp[i];
+                    }
+                }
+            }
+        } else {
+            missing_pos.push_back(p);
+        }
     }
     std::vector<void*> extra;
     for (size_t k = 0; k < local.size(); k++)
         if (!used[k])
             extra.push_back(local[k].first);
     int& seen = g_turret_seen[city];
-    if (!missing && extra.empty()) {
+    if (missing_pos.empty() && extra.empty()) {
         seen = 0;
         return;
     }
@@ -2756,9 +3225,17 @@ static void guest_turrets(net::Reader& r)
         thiscall<void>(a_RemoveTurret, city, t, 0);
         g_n.turrets_removed++;
     }
-    for (size_t i = 0; i < missing; i++) // the next free slot: the order the host's game fills them in
-        if (o_AddTurret(city))
+    // BUG-1690: place missing turrets into Host's exact wall slot index via CivCity_PlaceTurretSlot (0x00BE3AE0)
+    for (const auto& mp : missing_pos) {
+        int slot_idx = a_PlaceTurretSlot ? find_free_turret_slot_near(city, mp) : -1;
+        bool placed = false;
+        if (slot_idx >= 0 && a_PlaceTurretSlot)
+            placed = thiscall<uint32_t>(a_PlaceTurretSlot, city, slot_idx) != 0;
+        if (!placed)
+            placed = o_AddTurret(city) != 0;
+        if (placed)
             g_n.turrets_added++;
+    }
 }
 
 bool save_filter(void* o, uint32_t noun);
@@ -2858,6 +3335,17 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
         return false;
     H->hook_create(M, (void*)a_BTTick, (void*)h_BT, (void**)&o_BT);
     a_WriteCityData = H->sym("SporeCoop::City_WriteCityData"); // optional (BUG-0901, GOG 2024)
+    a_LayoutClearObject = H->sym("SporeCoop::Layout_ClearObject"); // optional (BUG-1690)
+    a_CitySetPartsOwner = H->sym("SporeCoop::City_SetPartsOwner"); // optional (BUG-1690)
+    a_PlaceTurretSlot = H->sym("SporeCoop::CivCity_PlaceTurretSlot"); // optional (BUG-1690)
+    a_VehicleSellRet = H->sym("SporeCoop::VehicleSell_WorldUI_Ret"); // optional (BUG-1690)
+    a_ClearOrders = H->sym("SporeCoop::Vehicle_ClearOrders"); // optional (BUG-1689)
+    a_CityAddOrnament = H->sym("SporeCoop::City_AddOrnament"); // optional (BUG-1664)
+    a_CityPlaceInLayout = H->sym("SporeCoop::City_PlaceInLayout"); // optional (BUG-1664)
+    a_OrnamentSetModel = H->sym("SporeCoop::cOrnament_SetModel"); // optional (BUG-1664)
+    a_CityRebuildWalls = H->sym("SporeCoop::City_RebuildWalls"); // optional (BUG-1664)
+    a_TurretRepairCost = H->sym("SporeCoop::Turret_GetRepairCost"); // optional (BUG-1640)
+    a_CityCaptureFromTalk = H->sym("SporeCoop::cCity_CaptureFromTalk"); // optional (BUG-1640)
     if (a_WriteCityData)
         H->hook_create(M, (void*)a_WriteCityData, (void*)h_WriteCityData, (void**)&o_WriteCityData);
     a_PlannerMoneyAddRet = H->sym("SporeCoop::CommunityEditor_Money_AddRet"); // optional (BUG-1532, GOG 2024)
@@ -2936,6 +3424,7 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
         H->hook_create(M, (void*)a_ToolMouseUp, (void*)h_ToolMouseUp, (void**)&o_ToolMouseUp);
     a_FireTool = H->sym("Simulator::cToolManager::FireTool"); // BUG-0477 (optional)
     a_ToolMgrGet = H->sym("Simulator::cToolManager::Get");
+    sw_fx_init(); // BUG-1664: broadcast all 12 superweapon visual FX to guests
     savestrip::add_filter(save_filter); // BUG-0470
     savestrip::add_save_hooks(save_start, save_end);
     own_designs_init(); // BUG-1274
@@ -2945,6 +3434,14 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_VehicleRemove = H->sym("SporeCoop::Vehicle_Remove");
     if (a_VehicleRemove) // BUG-1581: relay guest vehicle sell/disband commands to host
         H->hook_create(M, (void*)a_VehicleRemove, (void*)h_VehicleRemove, (void**)&o_VehicleRemove);
+    if (uintptr_t vs = H->sym("SporeCoop::Vehicle_SetStance")) // BUG-1663: vehicle stance sync
+        H->hook_create(M, (void*)vs, (void*)h_VehicleSetStance, (void**)&o_VehicleSetStance);
+    if (uintptr_t ps = H->sym("SporeCoop::CommunityEditor_SpawnVehicle")) // BUG-1663: planner vehicle buy
+        H->hook_create(M, (void*)ps, (void*)h_PlannerSpawnVeh, (void**)&o_PlannerSpawnVeh);
+    if (uintptr_t pd = H->sym("SporeCoop::CommunityEditor_DropVehicle")) // BUG-1663: planner vehicle drag-sell
+        H->hook_create(M, (void*)pd, (void*)h_PlannerDropVeh, (void**)&o_PlannerDropVeh);
+    if (uintptr_t pc = H->sym("SporeCoop::CivPie_HandleCommand")) // BUG-1640: world-view pie commands
+        H->hook_create(M, (void*)pc, (void*)h_CivPieCmd, (void**)&o_CivPieCmd);
     a_AddTradeRoute = H->sym("Simulator::cCity::AddTradeRoute"); // BUG-0494 (optional)
     if ((a_EditorUpdate = H->sym("SporeCoop::CommunityEditor_Update")))
         H->hook_create(M, (void*)a_EditorUpdate, (void*)h_EditorUpdate, (void**)&o_EditorUpdate);
@@ -3816,6 +4313,18 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
         }
     }
 
+    // 5. Apply cosmetic city ornaments & wall style (BUG-1664; free cosmetic edits)
+    if (!msg.removed_ornaments.empty() || !msg.added_ornaments.empty() || msg.wall_style != 0) {
+        callguard::Hold applying(g_applying);
+        for (const auto& ro : msg.removed_ornaments)
+            remove_ornament_near(city, {ro.x, ro.y, ro.z});
+        for (const auto& ao : msg.added_ornaments)
+            add_ornament_in_city(city, ao.prop_id, {ao.pos.x, ao.pos.y, ao.pos.z});
+        if (msg.wall_style != 0)
+            apply_wall_style_on_city(city, msg.wall_style);
+        g_orn_sent.erase(city);
+    }
+
     if (turrets_added_ok || turrets_removed_ok) {
         g_turret_sent.erase(city);
         host_send_turrets(msg.ci, city, H->time_seconds());
@@ -3881,6 +4390,197 @@ static bool host_handle_extra_cmd(uint8_t from, net::Reader& r)
             g_n.cmds_done++;
             H->log(M, SK_INFO, "civ: sold vehicle #%u for player %u (BUG-1581)", (unsigned)vid, (unsigned)from);
         }
+        return true;
+    }
+
+    if (kind == civ_rivals_logic::kCmdVehicleStance) {
+        r.u8();
+        uint16_t vid = r.u16();
+        uint8_t stance = r.u8();
+        HvRef x = hv_by_id(vid);
+        if (!r.ok() || stance > 1 || !x || !hv_live(x) || !civlogic::owns(x.h->owner, from)) {
+            g_n.cmds_rejected++;
+            return true;
+        }
+        if (o_VehicleSetStance) {
+            o_VehicleSetStance(x.v, (int)stance, false);
+            g_n.cmds_done++;
+            H->log(M, SK_INFO, "civ: set vehicle #%u stance=%u for player %u (BUG-1663)", (unsigned)vid,
+                   (unsigned)stance, (unsigned)from);
+        }
+        return true;
+    }
+
+    if (kind == civ_rivals_logic::kCmdPieAction) {
+        r.u8();
+        civ_rivals_logic::PieActionMsg msg;
+        if (!civ_rivals_logic::read_pie_action(r, msg)) {
+            g_n.cmds_rejected++;
+            return true;
+        }
+        void* city = host_city(msg.ci);
+        bool riv = civ_rivals::active();
+        if (riv && city && civ_rivals::player_of_pol(pol_of(city)) == from)
+            g_city_owner[city] = from;
+        uint8_t co = city ? owner_of_city(city) : 0xFF;
+        if (!city || (co != from && co != kShared)) {
+            g_n.cmds_rejected++;
+            return true;
+        }
+        auto find_bld = [&](uint32_t noun, const civ_rivals_logic::Vec3& want) -> void* {
+            net::Vec3 wp{want.x, want.y, want.z};
+            void* best = nullptr;
+            float bd = 15.0f;
+            for (void* bl : vec_of((uint8_t*)city + kCityBuildings)) {
+                if (!bl || (noun && game::noun_id(bl) != noun))
+                    continue;
+                net::Vec3 bp{};
+                if (game::object_position(bl, bp)) {
+                    float d = net::dist(bp, wp);
+                    if (d < bd) {
+                        bd = d;
+                        best = bl;
+                    }
+                }
+            }
+            return best;
+        };
+        auto charge_player = [&](float cost) -> bool {
+            if (!std::isfinite(cost) || cost <= 0.0f)
+                return true;
+            if (riv)
+                return civ_rivals::host_charge_player(from, cost);
+            void* pc = player_civ();
+            if (!pc)
+                return false;
+            civ_wallet::PayAs pay(from);
+            float avail = thiscall<float>(a_GetMoney, pc);
+            if (!civlogic::can_pay(avail, cost))
+                return false;
+            thiscall<void>(a_SpendMoney, pc, cost);
+            return true;
+        };
+        auto credit_player = [&](float amt) {
+            if (!std::isfinite(amt) || amt <= 0.0f)
+                return;
+            if (riv) {
+                civ_rivals::host_credit_player(from, amt);
+                civ_rivals::host_broadcast_assign_now();
+            } else if (!civ_wallet::host_refund(from, amt)) {
+                if (void* pc = player_civ(); pc && o_AddMoney)
+                    o_AddMoney(pc, amt, 0);
+            }
+        };
+        using civ_rivals_logic::PieOp;
+        if (msg.op == PieOp::SellBuilding || msg.op == PieOp::DemolishBuilding) {
+            void* b = find_bld(msg.noun, msg.pos);
+            if (!b) {
+                g_n.cmds_rejected++;
+                return true;
+            }
+            float refund = 0.0f;
+            if (msg.op == PieOp::SellBuilding) {
+                float pr = vcall<float>(b, 0x5C / 4);
+                if (std::isfinite(pr) && pr > 0.0f)
+                    refund = std::min(pr, 100000.0f) * 0.5f;
+            }
+            {
+                callguard::Hold applying(g_applying);
+                thiscall<void>(a_DestroyBuilding, city, b);
+            }
+            if (refund > 0.0f)
+                credit_player(refund);
+            g_n.cmds_done++;
+            return true;
+        }
+        if (msg.op == PieOp::RepairBuilding) {
+            void* b = find_bld(msg.noun, msg.pos);
+            if (!b) {
+                g_n.cmds_rejected++;
+                return true;
+            }
+            float cost = vcall<float>(b, 0x60 / 4);
+            if (!std::isfinite(cost) || cost < 0.0f)
+                cost = 0.0f;
+            if (!charge_player(cost)) {
+                g_n.cmds_rejected++;
+                return true;
+            }
+            {
+                callguard::Hold applying(g_applying);
+                vcall<void>((uint8_t*)b + 0x120, 0x2C / 4, 0);
+            }
+            if (riv)
+                civ_rivals::host_broadcast_assign_now();
+            g_hp_sent.erase(city);
+            g_n.cmds_done++;
+            return true;
+        }
+        if (msg.op == PieOp::RepairTurret) {
+            net::Vec3 wp{msg.pos.x, msg.pos.y, msg.pos.z};
+            void* tur = nullptr;
+            float bd = 12.0f;
+            for (auto& [t, p] : turrets_of(city)) {
+                float d = net::dist(p, wp);
+                if (d < bd) {
+                    bd = d;
+                    tur = t;
+                }
+            }
+            if (!tur) {
+                g_n.cmds_rejected++;
+                return true;
+            }
+            float cost = a_TurretRepairCost ? thiscall<float>(a_TurretRepairCost, tur) : 0.0f;
+            if (!std::isfinite(cost) || cost < 0.0f)
+                cost = 0.0f;
+            if (!charge_player(cost)) {
+                g_n.cmds_rejected++;
+                return true;
+            }
+            {
+                callguard::Hold applying(g_applying);
+                vcall<void>((uint8_t*)tur + 0x588, 0x2C / 4, 0);
+            }
+            if (riv)
+                civ_rivals::host_broadcast_assign_now();
+            g_turret_sent.erase(city);
+            host_send_turrets(msg.ci, city, H->time_seconds());
+            g_n.cmds_done++;
+            return true;
+        }
+        return true;
+    }
+
+    if (kind == civ_rivals_logic::kCmdCommSurrender) {
+        r.u8();
+        uint32_t speaker_pol = r.u32();
+        if (!r.ok() || !speaker_pol || !a_CityCaptureFromTalk) {
+            g_n.cmds_rejected++;
+            return true;
+        }
+        void* sc = thiscall<void*>(a_CivByPol, nm(), speaker_pol);
+        void* pc = player_civ();
+        if (!sc || !pc || sc == pc || (civ_rivals::active() && civ_rivals::player_of_pol(speaker_pol) >= 0)) {
+            g_n.cmds_rejected++;
+            return true;
+        }
+        uint32_t actor_pol = pol_of(pc);
+        int cap_type = 0;
+        auto pcs = vec_of((uint8_t*)pc + kCivCities);
+        if (!pcs.empty() && skg::readable(pcs[0], kCitySpecialty + 4))
+            cap_type = F<int>(pcs[0], kCitySpecialty);
+        auto scs = vec_of((uint8_t*)sc + kCivCities);
+        int prev_cap = g_capture_for;
+        g_capture_for = from;
+        for (void* c : scs) {
+            if (c && !civ_rivals::block_capture(c, actor_pol))
+                thiscall<void>(a_CityCaptureFromTalk, c, actor_pol, cap_type, 1, 1);
+        }
+        g_capture_for = prev_cap;
+        g_n.cmds_done++;
+        H->log(M, SK_INFO, "civ: accepted NPC pol=0x%08X surrender for player %u (Together, BUG-1640)",
+               (unsigned)speaker_pol, (unsigned)from);
         return true;
     }
 
@@ -3970,6 +4670,10 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             guest_influence(peek);
         else if (peek.ok() && chunk == kVehKinChunk && chunks == 0) // BUG-0438: 20 Hz moving-vehicle kinematics
             guest_veh_kin(r);
+        else if (peek.ok() && chunk == kSwFxChunk && chunks == 0) // BUG-1664: superweapon visual FX replay
+            guest_sw_fx(peek);
+        else if (peek.ok() && chunk == kOrnamentChunk && chunks == 0) // BUG-1664: city ornaments & wall style sync
+            guest_ornaments(peek);
         else if (!g_veh_hold) // (tests, BUG-0951: `coop.civ vehhold`)
             guest_state(r);
     }
@@ -4020,6 +4724,8 @@ static void clear_coop_tables(bool restore_speed)
     g_hp_sent.clear();
     g_turret_sent.clear();
     g_turret_seen.clear();
+    g_orn_sent.clear();
+    g_wall_style_by_city.clear();
     g_tribe_extra_seen.clear();
     g_repel_at.clear();
 }
@@ -4043,6 +4749,8 @@ void on_session_end()
     g_hp_sent.clear();
     g_turret_sent.clear();
     g_turret_seen.clear();
+    g_orn_sent.clear();
+    g_wall_style_by_city.clear();
     g_tribe_extra_seen.clear();
     hv_clear();
     gv_clear();
@@ -4568,7 +5276,7 @@ int own_selected(bool* is_city)
 
 int give_selected(uint8_t to)
 {
-    if (!active() || to == C.sess->my_id())
+    if (!active() || civ_rivals::active() || to == C.sess->my_id())
         return 0;
     std::vector<uint16_t> v;
     int city;

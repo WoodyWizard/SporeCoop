@@ -892,12 +892,173 @@ static void test_expansion_sites_and_draft_defer_and_player_rel()
     assert(player_relation_native_score(rivals::Relation::Neutral) == 0.0f);
     assert(player_relation_native_score(rivals::Relation::War) == -8.0f);
 
-    // 6. Native Civ comm-screen war/hostility event classifier.
-    assert(is_native_civ_war_event(0x0526E4FEu));
-    assert(is_native_civ_war_event(0x0526E50Eu));
-    assert(is_native_civ_war_event(0x0526E4E5u));
-    assert(!is_native_civ_war_event(0x0526E4FBu)); // diplomatic gift
+    // 6. Native Civ comm-screen war/hostility event classifier (BUG-1639 / BUG-1664).
+    assert(is_native_civ_war_event(0x0526E4FEu)); // insult
+    assert(is_native_civ_war_event(0x0526E50Eu)); // demand tribute / threaten
+    assert(is_native_civ_war_event(0x0526E512u)); // declare war
+    assert(is_native_civ_war_event(0x05ADB0AAu)); // broken alliance
+    assert(is_native_civ_war_event(0x05776D99u)); // superweapon hostility
+    assert(!is_native_civ_war_event(0x0526E4E5u)); // Compliment (positive, BUG-1639)
+    assert(!is_native_civ_war_event(kEventCivDiplomaticGift));
+    assert(!is_native_civ_war_event(kEventCivBribeDerrick));
+    assert(kEventCivDiplomaticGift == 0x0526E4F2u);
+    assert(kEventCivBribeDerrick == 0x0526E4FBu);
     assert(!is_native_civ_war_event(0x0530CF07u)); // raw delta
+
+    // 7. Localized RU NPC labels (BUG-1694) and vehicle design specialty mapping (BUG-1690).
+    CivNpcSnapshot ru_s;
+    ru_s.pol_id = 0x1234;
+    ru_s.specialty = kCitySpecMilitary;
+    ru_s.cities = 2;
+    ru_s.has_color = true;
+    ru_s.color_r = 0.9f;
+    ru_s.color_g = 0.1f;
+    ru_s.color_b = 0.1f;
+    ru_s.viewer_rel = 1.5f;
+    std::string ru_lbl = format_civ_npc_label_loc(ru_s, 1, true);
+    assert(ru_lbl.find("Красная") != std::string::npos);
+    assert(ru_lbl.find("Военная") != std::string::npos);
+    assert(ru_lbl.find("2 города") != std::string::npos);
+
+    assert(vehicle_design_specialty(0x7D433FADu) == kCitySpecMilitary);
+    assert(vehicle_design_specialty(0x441CD3E6u) == kCitySpecMilitary);
+    assert(vehicle_design_specialty(0x8F963DCBu) == kCitySpecMilitary);
+    assert(vehicle_design_specialty(0x9AD7D4AAu) == kCitySpecReligious);
+    assert(vehicle_design_specialty(0xF670AA43u) == kCitySpecEconomic);
+    assert(vehicle_design_specialty(0x4E3F7777u) == -1);
+}
+
+static void test_coastal_capital_and_air_unlock_guards()
+{
+    // BUG-1688: Air unlock gate & harbor coastal check
+    assert(!civ_air_unlocked_level(0));
+    assert(!civ_air_unlocked_level(2)); // 1..3 cities
+    assert(civ_air_unlocked_level(3));  // 4+ cities
+    assert(civ_air_unlocked_level(4));  // all cities
+    assert(is_air_vehicle_design(0x8F963DCBu));
+    assert(is_air_vehicle_design(0x1F2A25B6u));
+    assert(is_air_vehicle_design(0x2A5147A9u));
+    assert(!is_air_vehicle_design(0x7D433FADu));
+    assert(!is_air_vehicle_design(0x441CD3E6u));
+    assert(!harbor_pos_is_coastal({0.0f, 0.0f, 0.0f}));
+    assert(!harbor_pos_is_coastal({0.01f, 0.0f, 0.0f}));
+    assert(harbor_pos_is_coastal({120.0f, 45.0f, -80.0f}));
+
+    // BUG-1690: select_base_nation & filter_best_capital_tier prioritize !is_small -> is_coastal -> top slots
+    Vec3 host{0, 0, 0};
+    std::vector<BaseCandidate> cands = {
+        {10, {50, 0, 0}, 1, 6, true, true},    // small coastal (nearest)
+        {20, {100, 0, 0}, 1, 11, false, false}, // large landlocked
+        {30, {200, 0, 0}, 1, 11, false, true},  // large coastal
+        {40, {300, 0, 0}, 1, 8, false, true},   // large coastal but fewer slots
+    };
+    auto tier = filter_best_capital_tier(cands, {}, true);
+    assert(tier.size() == 1);
+    assert(tier[0].pol_id == 30);
+    assert(select_base_nation(host, cands, rivals::BaseDistance::Near, {}, true) == 30);
+    // When the best coastal city is taken, fall back to the next large coastal before landlocked
+    assert(select_base_nation(host, cands, rivals::BaseDistance::Near, {30}, true) == 40);
+    // When all coastal large cities are taken, pick large landlocked over small coastal
+    assert(select_base_nation(host, cands, rivals::BaseDistance::Near, {30, 40}, true) == 20);
+}
+
+static void test_planner_ornaments_and_stance_loco()
+{
+    // BUG-1663: vehicle design locomotion mapping
+    assert(vehicle_design_loco(0x7D433FADu) == 0);
+    assert(vehicle_design_loco(0x9AD7D4AAu) == 0);
+    assert(vehicle_design_loco(0xF670AA43u) == 0);
+    assert(vehicle_design_loco(0x441CD3E6u) == 1);
+    assert(vehicle_design_loco(0x449C040Fu) == 1);
+    assert(vehicle_design_loco(0x1A4E0708u) == 1);
+    assert(vehicle_design_loco(0x8F963DCBu) == 2);
+    assert(vehicle_design_loco(0x1F2A25B6u) == 2);
+    assert(vehicle_design_loco(0x2A5147A9u) == 2);
+    assert(vehicle_design_loco(0x4E3F7777u) == -1);
+
+    // BUG-1664: PlannerSyncMsg optional ornament & wall style tail round-trip + backward compatibility
+    PlannerSyncMsg m;
+    m.ci = 3;
+    m.wall_style = 0x12345678u;
+    m.removed_ornaments.push_back({10.0f, 20.0f, 30.0f});
+    m.added_ornaments.push_back({0xCAFEBABEu, {40.0f, 50.0f, 60.0f}});
+    net::Writer w;
+    write_planner_sync(w, m);
+    net::Reader r(w.data.data(), w.data.size());
+    assert(r.u8() == kCmdPlannerSync);
+    PlannerSyncMsg out;
+    assert(read_planner_sync(r, out));
+    assert(out.ci == 3);
+    assert(out.wall_style == 0x12345678u);
+    assert(out.removed_ornaments.size() == 1 && out.removed_ornaments[0].x == 10.0f);
+    assert(out.added_ornaments.size() == 1 && out.added_ornaments[0].prop_id == 0xCAFEBABEu);
+
+    // Empty ornaments/wall_style omits tail (exact backward compatibility with 0.8.6)
+    PlannerSyncMsg legacy;
+    legacy.ci = 2;
+    legacy.net_spend = 500.0f;
+    net::Writer lw;
+    write_planner_sync(lw, legacy);
+    net::Reader lr(lw.data.data(), lw.data.size());
+    assert(lr.u8() == kCmdPlannerSync);
+    PlannerSyncMsg lout;
+    assert(read_planner_sync(lr, lout));
+    assert(lout.wall_style == 0 && lout.added_ornaments.empty() && lout.removed_ornaments.empty());
+}
+
+static void test_comm_actions_pie_and_host_away()
+{
+    // BUG-1640: PieActionMsg round-trip & validation
+    {
+        PieActionMsg pm{PieOp::RepairTurret, 4, 0x0436F342u, {10.0f, -20.0f, 30.0f}};
+        net::Writer w;
+        write_pie_action(w, pm);
+        net::Reader r(w.data.data(), w.data.size());
+        assert(r.u8() == kCmdPieAction);
+        PieActionMsg out;
+        assert(read_pie_action(r, out));
+        assert(out.op == PieOp::RepairTurret && out.ci == 4 && out.noun == 0x0436F342u);
+        assert(out.pos.x == 10.0f && out.pos.y == -20.0f && out.pos.z == 30.0f);
+    }
+
+    // BUG-1640: CommActionMsg classifier & round-trip
+    assert(is_relayed_civ_comm_action(0x91386D6Cu)); // Hire Nation
+    assert(is_relayed_civ_comm_action(0xE7977907u)); // +4000 cut trade
+    assert(is_relayed_civ_comm_action(0x9F0FF4CBu)); // +2000 ally & attack
+    assert(is_relayed_civ_comm_action(0x3EF09234u)); // Accept NPC Surrender
+    assert(is_relayed_civ_comm_action(0xCADAC8A0u)); // Accept Trade Route
+    assert(is_relayed_civ_comm_action(0x1125D6A9u)); // Decline Trade Route
+    assert(is_relayed_civ_comm_action(0x6BA64250u)); // Dismiss pending comm
+    assert(is_relayed_civ_comm_action(0x70C14C34u)); // Compliment
+    assert(!is_relayed_civ_comm_action(0xDEADBEEFu));
+    {
+        CommActionMsg cm{0x91386D6Cu, 0x1111u, 0x2222u, 2, 1500.0f};
+        net::Writer w;
+        write_comm_action(w, cm);
+        net::Reader r(w.data.data(), w.data.size());
+        CommActionMsg out;
+        assert(read_comm_action(r, out));
+        assert(out.action_id == 0x91386D6Cu && out.speaker_pol == 0x1111u && out.target_pol == 0x2222u);
+        assert(out.city_idx == 2 && out.amount == 1500.0f);
+    }
+
+    // BUG-1640: TradePromptMsg round-trip
+    {
+        TradePromptMsg tp{0xABCD1234u, 5};
+        net::Writer w;
+        write_trade_prompt(w, tp);
+        net::Reader r(w.data.data(), w.data.size());
+        TradePromptMsg out;
+        assert(read_trade_prompt(r, out));
+        assert(out.sender_pol == 0xABCD1234u && out.city_idx == 5);
+    }
+
+    // BUG-1681: Host-in-Editor away queueing predicate
+    assert(should_queue_host_away(true, true, true, true, true, true));
+    assert(!should_queue_host_away(true, true, true, true, true, false));  // not in editor
+    assert(!should_queue_host_away(true, false, true, true, true, true));  // not in Civ session
+    assert(!should_queue_host_away(true, true, false, true, true, true));  // guest
+    assert(!should_queue_host_away(true, true, true, true, false, true));  // Together mode
 }
 
 int main()
@@ -921,6 +1082,9 @@ int main()
     test_wp3_rts_and_exp_fixes();
     test_wp_d3_offline_capital_and_victory_softlock();
     test_expansion_sites_and_draft_defer_and_player_rel();
+    test_coastal_capital_and_air_unlock_guards();
+    test_planner_ornaments_and_stance_loco();
+    test_comm_actions_pie_and_host_away();
     printf("civ_rivals_tests: all passed\n");
     return 0;
 }
