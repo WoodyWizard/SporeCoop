@@ -713,8 +713,15 @@ static int SK_THISCALL h_UIMessage(void* self, void* win, const uint8_t* msg)
             void* city = F<void*>(self, 0xA8);
             uint8_t owner = owner_of_city(city);
             if (owner != 0xFF && owner != kShared && owner != C.sess->my_id()) {
-                if (C.feed)
-                    C.feed("this city belongs to " + C.sess->name_of(owner));
+                static void* s_last_city = nullptr;
+                static double s_last_at = -100.0;
+                double now = H ? H->time_seconds() : 0.0;
+                if (C.feed && (city != s_last_city || now - s_last_at > 3.0)) {
+                    s_last_city = city;
+                    s_last_at = now;
+                    C.feed(i18n::tr("This city belongs to ") + C.sess->name_of(owner) +
+                           i18n::tr(" (owner can transfer it in F5)"));
+                }
                 return 1;
             }
             if (loco >= 0 && is_guest() && host_index_of_city(city) >= 0) {

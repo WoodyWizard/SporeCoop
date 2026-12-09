@@ -130,6 +130,27 @@ inline std::string city_claim(bool has_old, const std::string& old, bool old_abs
 // BUG-1418 (CIV-6 B): `coop.store adopt` gives the adopted player its claimed cities of the player civ at once, never the
 // capital (dealt by host_assign_cities)
 inline bool adopt_takes_city(bool listed, bool capital) { return listed && !capital; }
+// BUG-1634: in Civ Together mode, host_assign_cities() must never leave any present player with 0 usable cities
+// (e.g. after captures/recaptures when a free non-capital city is still owned by host and capital is not kShared).
+// Returns true if any present player has no city in `owners` and the capital is not kShared.
+inline bool any_player_cityless(const std::vector<uint8_t>& players, const std::vector<uint8_t>& owners)
+{
+    if (players.empty() || owners.empty())
+        return false;
+    if (owners[0] == kShared)
+        return false;
+    for (uint8_t p : players) {
+        bool has_any = false;
+        for (uint8_t o : owners)
+            if (o == p) {
+                has_any = true;
+                break;
+            }
+        if (!has_any)
+            return true;
+    }
+    return false;
+}
 // the waiting removals, once a frame: one the game removed first (not in its list, dead) is dropped, a held one waits
 inline bool pump_waits(bool listed, bool dead, bool held) { return listed && !dead && held; }
 inline bool pump_kills(bool listed, bool dead) { return listed && !dead; }

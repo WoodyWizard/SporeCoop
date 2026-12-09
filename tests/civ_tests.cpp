@@ -647,6 +647,17 @@ int main()
     test_friendly_fire();
     test_wp3_planner_turret_sell();
     test_space_planner_sync();
+    // BUG-1634: Civ Together city ownership lockout detection
+    {
+        CHECK(!any_player_cityless({0, 1}, {kShared, 0}));    // shared capital: guest can use it
+        CHECK(!any_player_cityless({0, 1}, {0, 1}));          // both own a city
+        CHECK(any_player_cityless({0, 1}, {0, 0}));           // host owns all cities, capital not shared -> resplit!
+        CHECK(any_player_cityless({0, 1}, {0, 0, 0}));        // 3 host cities, guest locked out -> resplit!
+        CHECK(any_player_cityless({0, 1, 2}, {0, 1, 0}));     // player 2 locked out -> resplit!
+        CHECK(!any_player_cityless({0, 1, 2}, {kShared, 0, 1})); // capital shared -> player 2 can build
+        CHECK(!any_player_cityless({0}, {0}));                // solo host
+        CHECK(!any_player_cityless({0, 1}, {}));              // no cities
+    }
     printf(g_fail ? "civ_tests: %d FAILED\n" : "civ_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

@@ -352,6 +352,18 @@ static void host_assign_cities(const std::vector<uint8_t>& players)
     }
     if (shared != (g_city_owner.count(cities[0]) && g_city_owner[cities[0]] == kShared))
         resplit = true;
+    // BUG-1634: if any present player currently has 0 usable cities (e.g. free cities still held by host
+    // after captures/recaptures while capital is not kShared), force a resplit so nobody is locked out.
+    if (!resplit && players.size() > 1) {
+        std::vector<uint8_t> cur_owners;
+        cur_owners.reserve(cities.size());
+        for (void* c : cities) {
+            auto it = g_city_owner.find(c);
+            cur_owners.push_back(it != g_city_owner.end() ? it->second : 0xFF);
+        }
+        if (civlogic::any_player_cityless(players, cur_owners))
+            resplit = true;
+    }
     size_t k = 0;
     auto next = [&]() -> uint8_t {
         size_t j = k++;
@@ -366,8 +378,8 @@ static void host_assign_cities(const std::vector<uint8_t>& players)
             g_city_owner[cities[i]] = (uint8_t)cl;
             continue;
         }
-        if (kept(cities[i]) && (i > 0 || g_city_gifted.count(cities[i])))
-            continue; // a gift (or a capture: capture_keeps) stays with its owner while that player is here
+        if (kept(cities[i]) && (i > 0 || (!shared && g_city_gifted.count(cities[i]))))
+            continue; // a gift (or a capture: capture_keeps) stays with its owner while that player is here (capital still shares if needed)
         g_city_owner[cities[i]] = i == 0 ? (shared ? kShared : 0) : next();
     }
 }
