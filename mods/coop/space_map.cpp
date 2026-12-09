@@ -674,6 +674,41 @@ static void roster_end()
 // `coop.fix space.keep_colonies off`: nothing kept, the colonies are gone after the rejoin (0.7.5).
 static bool g_keep_fix = true;
 COOP_FIX("space.keep_colonies", "BUG-0195", g_keep_fix, "space: a guest's own colonies come back when it rejoins (the host keeps them)");
+
+const std::vector<uint8_t>* partner_city_blob_by_name(const std::string& name, uint32_t planet)
+{
+    if (name.empty() || !planet)
+        return nullptr;
+    for (const auto& [key, e] : g_store.entries()) {
+        if (e.name != name)
+            continue;
+        auto cit = g_cities.find(key);
+        if (cit == g_cities.end())
+            continue;
+        auto pit = cit->second.find(planet);
+        if (pit != cit->second.end() && !pit->second.empty())
+            return &pit->second;
+    }
+    return nullptr;
+}
+
+std::vector<KeptMirrorInfo> host_kept_colonies()
+{
+    std::vector<KeptMirrorInfo> out;
+    if (!g_keep_fix || !spaceext::is_host())
+        return out;
+    for (const auto& [key, e] : g_store.entries()) {
+        if (e.name.empty() || e.value.empty())
+            continue;
+        KeptMirrorInfo info;
+        info.name = e.name;
+        info.id = e.id;
+        info.restoring = e.restoring;
+        info.planets = e.value;
+        out.push_back(std::move(info));
+    }
+    return out;
+}
 // The host's list per player key (spaceext::kept_key, BUG-1107) is g_store (space_kept.h, C5).
 static uint32_t g_kept_sent, g_kept_done, g_restored, g_restore_failed;
 // BUG-1488 (audit SPC-14 c): the guest applied the host's kept list (K_KEPT: its own colonies of the co-op galaxy) in
@@ -901,6 +936,8 @@ static void host_disk_sync()
             for (auto& [key, e] : g_store.entries())
                 if (e.id != spacekept::kNoId && !e.value.empty())
                     seed_partner_cities_for(key, e.id, e.value, false);
+            if (!g_store.entries().empty())
+                spaceallies::on_partner_cities_updated(0xFF, 0);
         }
     }
 }
@@ -1028,8 +1065,9 @@ static void kept_tick(double now)
                                                  g_restore_wait_until))
         return;
     std::vector<uint32_t> failed, wait;
+    std::set<uint32_t> restore_set(g_restore.begin(), g_restore.end());
     for (uint32_t p : g_restore) {
-        std::string why = spaceext::colonize_own(p);
+        std::string why = spaceext::colonize_own(p, &restore_set);
         if (why.empty() && g_restore_cities.count(p)) { // BUG-1151: its own cities, not the generated one
             why = spaceext::colony_cities_apply(p, g_restore_cities[p]);
             if (why != "wait") {

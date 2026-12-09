@@ -753,7 +753,7 @@ static void test_space_finale()
     golden("finale K_REACHED", f::Reached{}, "", nullptr);
 }
 
-// space_allies.cpp: K_RAIDS 60, K_DEFENDED 61
+// space_allies.cpp: K_RAIDS 60, K_DEFENDED 61, K_PLACE_COLONY 62
 static void test_space_allies()
 {
     namespace a = wire::space_allies;
@@ -777,6 +777,16 @@ static void test_space_allies()
         w.u8(1);
         w.u32(0x01000005);
         golden("allies K_DEFENDED", a::Defended{1, 0x01000005}, "01 05000001", &w);
+    }
+    {
+        a::PlaceColony pc{0x02000010u, {100.0f, -200.0f, 300.0f}};
+        auto bytes = enc(pc);
+        a::PlaceColony got{};
+        net::Reader r(bytes.data(), bytes.size());
+        CHECK(got.read(r) && got.planet == pc.planet && got.pos[0] == 100.0f && got.pos[1] == -200.0f &&
+                  got.pos[2] == 300.0f,
+              "allies K_PLACE_COLONY round-trip");
+        rejects<a::PlaceColony>("allies K_PLACE_COLONY cut", cut(bytes, 1));
     }
 }
 

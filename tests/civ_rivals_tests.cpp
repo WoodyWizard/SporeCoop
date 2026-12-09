@@ -891,6 +891,13 @@ static void test_expansion_sites_and_draft_defer_and_player_rel()
     assert(player_relation_native_score(rivals::Relation::Ally) == 8.0f);
     assert(player_relation_native_score(rivals::Relation::Neutral) == 0.0f);
     assert(player_relation_native_score(rivals::Relation::War) == -8.0f);
+
+    // 6. Native Civ comm-screen war/hostility event classifier.
+    assert(is_native_civ_war_event(0x0526E4FEu));
+    assert(is_native_civ_war_event(0x0526E50Eu));
+    assert(is_native_civ_war_event(0x0526E4E5u));
+    assert(!is_native_civ_war_event(0x0526E4FBu)); // diplomatic gift
+    assert(!is_native_civ_war_event(0x0530CF07u)); // raw delta
 }
 
 int main()

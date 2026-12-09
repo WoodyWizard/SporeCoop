@@ -1122,6 +1122,42 @@ int main()
         // Normal AI quest targeting another AI empire -> NEVER blocked
         CHECK(!spaceallies::should_block_ally_mission(true, false, false, false, false, 0x200u, 0x400u, 0x100u, false, false));
     }
+    // BUG-1638: live Space Together colony placement relay + NPC star takeover guard
+    {
+        CHECK(spaceallies::should_relay_live_colony_place(true, false, true, true, false, false, 0, 0x01000005u, 100.f,
+                                                          0.f, 0.f));
+        CHECK(!spaceallies::should_relay_live_colony_place(true, true, true, true, false, false, 0, 0x01000005u, 100.f,
+                                                           0.f, 0.f)); // re-entrancy guard
+        CHECK(!spaceallies::should_relay_live_colony_place(true, false, true, true, true, false, 0, 0x01000005u, 100.f,
+                                                           0.f, 0.f)); // rivals mode
+        CHECK(!spaceallies::should_relay_live_colony_place(true, false, true, true, false, true, 0, 0x01000005u, 100.f,
+                                                           0.f, 0.f)); // space rivals mode
+        CHECK(!spaceallies::should_relay_live_colony_place(true, false, true, true, false, false, 1, 0x01000005u, 100.f,
+                                                           0.f, 0.f)); // not landed on planet
+        CHECK(!spaceallies::should_relay_live_colony_place(true, false, true, true, false, false, 0, 0x01000005u, 0.f,
+                                                           0.f, 0.f)); // invalid zero position
+
+        // Receiver on exact same planet: unowned, own star, or unlanded mirror -> apply; NPC star / other planet / duplicate -> skip
+        CHECK(spaceallies::should_apply_live_colony_drop(true, true, false, false, 0, 0x01000005u, 0x01000005u,
+                                                         0xFFFFFFFFu, 0x100u, false, false, false));
+        CHECK(spaceallies::should_apply_live_colony_drop(true, true, false, false, 0, 0x01000005u, 0x01000005u,
+                                                         0x100u, 0x100u, false, false, false));
+        CHECK(spaceallies::should_apply_live_colony_drop(true, true, false, false, 0, 0x01000005u, 0x01000005u,
+                                                         0x200u, 0x100u, true, false, false));
+        CHECK(!spaceallies::should_apply_live_colony_drop(true, true, false, false, 0, 0x01000005u, 0x01000005u,
+                                                          0x200u, 0x100u, true, true, false)); // landed on mirror planet
+        CHECK(!spaceallies::should_apply_live_colony_drop(true, true, false, false, 0, 0x01000005u, 0x01000005u,
+                                                          0x300u, 0x100u, false, false, false)); // unrelated NPC star
+        CHECK(!spaceallies::should_apply_live_colony_drop(true, true, false, false, 0, 0x01000006u, 0x01000005u,
+                                                          0xFFFFFFFFu, 0x100u, false, false, false)); // different planet
+        CHECK(!spaceallies::should_apply_live_colony_drop(true, true, false, false, 0, 0x01000005u, 0x01000005u,
+                                                          0xFFFFFFFFu, 0x100u, false, false, true)); // city already near
+
+        // NPC star takeover guard: allow only when NPC has 0 other colonized planets on that star
+        CHECK(spaceallies::should_allow_npc_star_takeover(0));
+        CHECK(!spaceallies::should_allow_npc_star_takeover(1));
+        CHECK(!spaceallies::should_allow_npc_star_takeover(2));
+    }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

@@ -150,7 +150,7 @@ payload notes above `enum MsgType`) and in the modules' wire code.
 | cell (Cell) | 5 | 1.4 | Cell | `CELL_STATE`, `CELL_HIT`, `CELL_EAT`, `CELL_FOOD`, `CELL_KO`, `CELL_BITTEN`, `CELL_MATE` |
 | tribe (Tribe) | 6 | 1.3 | Tribe | `TRIBE_STATE`, `TRIBE_CMD`, `TRIBE_ANIM` |
 | civ (Civilization) | 7 | 1.4 | Civilization, Space | `CIV_STATE`, `CIV_CMD`, `CIV_BUILD`, `ROLE`, `CIV_ALARM`, `CIV_WALLET` |
-| space (Space) | 8 | 1.9 | Space | `UFO_STATE`, `UFO_HIT`, `UFO_DAMAGE`, `SPACE`, `UFO_LEAD` |
+| space (Space) | 8 | 1.10 | Space | `UFO_STATE`, `UFO_HIT`, `UFO_DAMAGE`, `SPACE`, `UFO_LEAD` |
 | shared (shared resources) | 9 | 1.0 | Tribe, Civilization, Space | `RES`, `RES_ADD` |
 | creations (creations) | 10 | 1.3 | every stage and the menus | `CREATION`, `SPECIES_LINE` |
 
@@ -193,6 +193,7 @@ payload notes above `enum MsgType`) and in the modules' wire code.
 | 57 | rivalry | `K_SET` | host |
 | 60 | allies | `K_RAIDS` | any |
 | 61 | allies | `K_DEFENDED` | any |
+| 62 | allies | `K_PLACE_COLONY` | any |
 | 70 | trade | `K_TOOL` | any |
 | 71 | trade | `K_TOOL_ACK` | any |
 | 72 | trade | `K_SELL` | any |

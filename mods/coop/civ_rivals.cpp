@@ -189,6 +189,8 @@ static double g_last_spawn_req = -100.0;
 static double g_last_rel_sync = -100.0;
 static double g_last_guest_rel_sync = -100.0;
 static double g_last_attack_block_notice = -100.0;
+static std::array<rivals::Relation, rivals::kRelPairs> g_last_synced_rels = {};
+static bool g_have_synced_rels = false;
 static bool g_race_ended = false;
 static bool g_draft_started = false;
 static bool g_transition_ready = false;
@@ -403,6 +405,9 @@ static void rel_set(uint32_t a, uint32_t b, float target)
     float abs_v = a_RelCalcAbs ? thiscall<float>(a_RelCalcAbs, mgr, a, b, 0) : cur;
     float base = std::isfinite(abs_v) ? abs_v : cur;
     thiscall<float>(a_RelApply, mgr, a, b, kRelDelta, target - base);
+    // Refresh cached cRelationshipData float (*rel_data) immediately so cached readers
+    // (0xD00BD0 / 0xAE2DA0 used by Civ city turrets in 0xAE4F50) never see a stale Neutral value.
+    (void)thiscall<float>(a_RelCalc, mgr, a, b, 0);
 }
 
 static uint32_t guest_my_pol()
@@ -1389,6 +1394,8 @@ static void reset_state()
     g_planet_won_shown = false;
     g_last_guest_rel_sync = -100.0;
     g_last_attack_block_notice = -100.0;
+    g_last_synced_rels.fill(rivals::Relation::Neutral);
+    g_have_synced_rels = false;
     g_draft_winner = 255;
     g_draft_applied_ids.clear();
     for (int i = 0; i < kMaxPlayers; i++)
@@ -1607,7 +1614,39 @@ static void host_broadcast_assign(double now, int only_peer);
 // to credit the recipient rival player's mWealth directly (or relay to host if initiated by guest).
 void on_rel_apply(uint32_t polA, uint32_t polB, uint32_t event_id, float /*value*/)
 {
-    if (!g_fix_civ_diplo_gift || !active() || event_id != kEventCivDiplomaticGift)
+    if (!active())
+        return;
+    // Bridge native Civ comm-screen war/hostility actions into Rivals War so players declaring war
+    // through Spore's diplomacy screen do not stay stuck in Neutral with blocked PvP damage.
+    if (is_native_civ_war_event(event_id)) {
+        int pa = player_of_pol(polA);
+        int pb = player_of_pol(polB);
+        uint8_t me = my_id();
+        if (pa >= 0 && pb >= 0 && pa < kMaxPlayers && pb < kMaxPlayers && pa != pb && pb == (int)me) {
+            rivals::Relation cur = rivals::relation((uint8_t)pb, (uint8_t)pa);
+            if (cur == rivals::Relation::Neutral) {
+                std::string err = rivals::request_relation((uint8_t)pa, rivals::RelAction::DeclareWar);
+                if (err.empty() && H && M)
+                    H->log(M, SK_INFO,
+                           "civ_rivals: native Civ diplomacy event 0x%08X promoted P%d -> P%d to Rivals War",
+                           event_id, pb, pa);
+            } else if (cur == rivals::Relation::Ally && C.notice && C.sess) {
+                double now = now_s();
+                if (now - g_last_attack_block_notice >= 4.0) {
+                    g_last_attack_block_notice = now;
+                    std::string nm = C.sess->name_of((uint8_t)pa);
+                    char buf[220];
+                    snprintf(buf, sizeof buf,
+                             i18n::tr("Rivals: you are Allied with %s. Break the alliance (F9 -> Rivals) before attacking.",
+                                      "Соперники: вы союзники с %s. Сначала разорвите союз (F9 -> Соперники)."),
+                             nm.c_str());
+                    C.notice(buf);
+                }
+            }
+        }
+        return;
+    }
+    if (!g_fix_civ_diplo_gift || event_id != kEventCivDiplomaticGift)
         return;
     double now = now_s();
     if (g_last_local_spend.amount <= 0.0f || !g_last_local_spend.civ || now - g_last_local_spend.at > 0.15)
@@ -2020,25 +2059,63 @@ static void host_ensure_assignments(double now)
     }
 }
 
+static bool player_rels_changed()
+{
+    if (!g_have_synced_rels)
+        return true;
+    for (int idx = 0; idx < rivals::kRelPairs; idx++) {
+        auto [a, b] = rivals::pair_from_index(idx);
+        if (rivals::relation(a, b) != g_last_synced_rels[idx])
+            return true;
+    }
+    return false;
+}
+
 static void sync_player_native_diplomacy()
 {
     // Keep native player-vs-player relations in cRelationshipManager aligned with rivals::relation on both Host and Guest.
+    for (int idx = 0; idx < rivals::kRelPairs; idx++) {
+        auto [a, b] = rivals::pair_from_index(idx);
+        g_last_synced_rels[idx] = rivals::relation(a, b);
+    }
+    g_have_synced_rels = true;
     for (int i = 0; i < kMaxPlayers; i++) {
         if (!g_nations[i].assigned)
             continue;
         for (int j = i + 1; j < kMaxPlayers; j++) {
             if (!g_nations[j].assigned)
                 continue;
-            float target = player_relation_native_score(rivals::relation((uint8_t)i, (uint8_t)j));
-            rel_set(g_nations[i].pol_id, g_nations[j].pol_id, target);
-            rel_set(g_nations[j].pol_id, g_nations[i].pol_id, target);
+            rivals::Relation r = rivals::relation((uint8_t)i, (uint8_t)j);
+            float target = player_relation_native_score(r);
+            uint32_t pi = g_nations[i].pol_id;
+            uint32_t pj = g_nations[j].pol_id;
+            void* ci = civ_by_pol(pi);
+            void* cj = civ_by_pol(pj);
+            // At War, clear any leftover NPC truce counter (+0x4B8) that forces CalculateRelationshipAbsolute to +3.0
+            // whenever the other nation has mIsPlayerOwned == 1 (which would stop city turrets from acquiring targets).
+            if (r == rivals::Relation::War) {
+                if (ci && skg::readable(ci, 0x4BC) && F<int>(ci, 0x4B8) > 0)
+                    F<int>(ci, 0x4B8) = 0;
+                if (cj && skg::readable(cj, 0x4BC) && F<int>(cj, 0x4B8) > 0)
+                    F<int>(cj, 0x4B8) = 0;
+            }
+            // CalculateRelationshipAbsolute(polA, polB) redirects to (polB, polA) whenever civ(polA)+0x89 != 0.
+            // Update the non-player -> player direction first so both directions converge cleanly in one pass.
+            bool ci_player = ci && skg::readable(ci, kCivIsPlayer + 1) && F<uint8_t>(ci, kCivIsPlayer) != 0;
+            if (ci_player) {
+                rel_set(pj, pi, target);
+                rel_set(pi, pj, target);
+            } else {
+                rel_set(pi, pj, target);
+                rel_set(pj, pi, target);
+            }
         }
     }
 }
 
 static void guest_sync_player_diplomacy(double now, bool force = false)
 {
-    if (!force && now - g_last_guest_rel_sync < 1.0)
+    if (!force && !player_rels_changed() && now - g_last_guest_rel_sync < 1.0)
         return;
     g_last_guest_rel_sync = now;
     sync_player_native_diplomacy();
@@ -2046,6 +2123,8 @@ static void guest_sync_player_diplomacy(double now, bool force = false)
 
 static void host_sync_native_diplomacy(double now)
 {
+    if (player_rels_changed())
+        sync_player_native_diplomacy();
     if (now - g_last_rel_sync < 1.0)
         return;
     g_last_rel_sync = now;

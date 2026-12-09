@@ -724,7 +724,8 @@ bool cosmetic_hit(void* att)
         IsBadReadPtr(*(void**)att, 0x60))
         return false;
     void* v = vcall<void*>(att, 0x5C / 4, 0x137E8E0u); // the vehicle behind a combatant
-    bool ours = gv_bound(v) || g_turret_shooters.count((uint8_t*)att - shooter_comb_off(3));
+    void* tur = v ? nullptr : vcall<void*>(att, 0x5C / 4, 0x0436F315u); // any city turret on guest is cosmetic
+    bool ours = gv_bound(v) || tur != nullptr || g_turret_shooters.count((uint8_t*)att - shooter_comb_off(3));
     if (ours)
         g_hits_dropped++;
     return ours;

@@ -2031,10 +2031,17 @@ uint8_t player_of_combatant(void* att)
     if (!att || IsBadReadPtr(att, 4))
         return 0xFF;
     void* v = vcall<void*>(att, 0x5C / 4, 0x137E8E0u); // the vehicle behind a combatant
-    if (!v)
-        return 0xFF;
-    HvRef it = hv_find(v);
-    return it ? it.h->owner : 0xFF;
+    if (v) {
+        HvRef it = hv_find(v);
+        return it ? it.h->owner : 0xFF;
+    }
+    // City turret combatant (cTurret Cast 0x0436F315, mCity at +0x688)
+    void* tur = vcall<void*>(att, 0x5C / 4, 0x0436F315u);
+    if (tur && skg::readable(tur, 0x68C)) {
+        if (void* city = F<void*>(tur, 0x688))
+            return owner_of_city(city);
+    }
+    return 0xFF;
 }
 
 // F3 (BUG-0768): civ.roles off: nobody has a role, no role bonus
@@ -2063,7 +2070,7 @@ static void* city_of_building(void* b)
 // building / city hall TakeDamage (this = building+0x120): a military governor's vehicles hit harder;
 // the player is remembered for the capture damage the original adds
 using BTakeDamage_t = int(SK_THISCALL*)(void*, float, uint32_t, int, const void*, void*);
-static BTakeDamage_t o_BTakeDamage, o_HallTakeDamage;
+static BTakeDamage_t o_BTakeDamage, o_HallTakeDamage, o_TTakeDamage;
 static std::unordered_map<void*, double> g_repel_at; // BUG-1581: rate-limit NPC retreat orders at protected capitals
 static int b_damage(BTakeDamage_t orig, void* self, float dmg, uint32_t pol, int type, const void* dir, void* att)
 {
@@ -2181,6 +2188,31 @@ static int SK_THISCALL h_BTakeDamage(void* s, float d, uint32_t pol, int t, cons
 static int SK_THISCALL h_HallTakeDamage(void* s, float d, uint32_t pol, int t, const void* dir, void* a)
 {
     return b_damage(o_HallTakeDamage, s, d, pol, t, dir, a);
+}
+static int SK_THISCALL h_TTakeDamage(void* s, float d, uint32_t pol, int t, const void* dir, void* a)
+{
+    if (cosmetic_hit(a))
+        return 0;
+    if (is_host() && active() && s && civ_rivals::active()) {
+        uint8_t* tur = (uint8_t*)s - 0x588;
+        void* city = skg::readable(tur, 0x68C) ? F<void*>(tur, 0x688) : nullptr;
+        if (city) {
+            uint8_t co = owner_of_city(city);
+            uint8_t att_p = player_of_combatant(a);
+            if (att_p >= net::kMaxPlayers) {
+                int pp = civ_rivals::player_of_pol(pol);
+                if (pp >= 0)
+                    att_p = (uint8_t)pp;
+            }
+            bool is_cap = civ_rivals::is_player_capital(city);
+            auto rg = civ_rivals::damage_gate(att_p, co, is_cap, t, civ_rivals::is_reserved_city(city));
+            if (rg == civ_rivals_logic::CombatGate::Block) {
+                g_n.ff_blocked++;
+                return 0;
+            }
+        }
+    }
+    return o_TTakeDamage(s, d, pol, t, dir, a);
 }
 void ff_deal_hall_hit(void* hall, void* attacker_veh, float dmg)
 {
@@ -2874,6 +2906,7 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     } opts[] = {
         {"Simulator::cBuilding::TakeDamage", (void*)h_BTakeDamage, (void**)&o_BTakeDamage},
         {"Simulator::cCityHall::TakeDamage", (void*)h_HallTakeDamage, (void**)&o_HallTakeDamage},
+        {"Simulator::cTurret::TakeDamage", (void*)h_TTakeDamage, (void**)&o_TTakeDamage},
         {"Simulator::cVehicle::TakeDamage", (void*)h_VTakeDamage, (void**)&o_VTakeDamage}, // BUG-0477
         {"Simulator::cCity::AddCaptureDamage", (void*)h_AddCapture, (void**)&o_AddCapture},
         {"Simulator::cCity::ConvertCitizens", (void*)h_Convert, (void**)&o_Convert},

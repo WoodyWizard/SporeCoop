@@ -1124,6 +1124,7 @@ struct RivalsFactionHdr {
     wire_dec<wire::space_finale::State>,
     // wire/space_allies.h
     wire_dec<wire::space_allies::Raids>, wire_dec<wire::space_allies::Defended>,
+    wire_dec<wire::space_allies::PlaceColony>,
     // wire/space_planets.h
     wire_dec<wire::space_planets::Spice>, wire_dec<wire::space_planets::SpiceTaken>, wire_dec<wire::space_planets::StarGen>,
     wire_dec<wire::space_planets::StarSpecies>, wire_dec<wire::space_planets::SolarOrbits>,
@@ -1287,6 +1288,8 @@ static void fuzz_wire_modules(Rng& R, int iters)
         return x;
     });
     fuzz_struct<a::Defended>("allies Defended", R, iters, [](Rng& R) { return a::Defended{R.u8(), R.u32()}; });
+    fuzz_struct<a::PlaceColony>("allies PlaceColony", R, iters,
+                                [](Rng& R) { return a::PlaceColony{R.u32(), {R.f32(), R.f32(), R.f32()}}; });
 
     namespace p = wire::space_planets;
     fuzz_struct<p::Spice>("planets Spice", R, iters, [](Rng& R) {

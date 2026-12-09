@@ -111,8 +111,8 @@ inline net::SpaceDir space_dir(uint8_t kind)
     case 50: case 52: case 57: return net::SpaceDir::Host;
     case 51: case 55: case 56: return net::SpaceDir::Guest;
     case 53: case 54: return net::SpaceDir::Any;
-    // space_allies: K_RAIDS 60, K_DEFENDED 61 (any)
-    case 60: case 61: return net::SpaceDir::Any;
+    // space_allies: K_RAIDS 60, K_DEFENDED 61, K_PLACE_COLONY 62 (any)
+    case 60: case 61: case 62: return net::SpaceDir::Any;
     // space_trade: K_TOOL .. K_OFFER_CANCEL 70..76 (any, addressed); K_INV 77, K_INV_DONE 79 (guest); K_INV_KEPT 78 (host)
     case 70: case 71: case 72: case 73: case 74: case 75: case 76: return net::SpaceDir::Any;
     case 77: case 79: return net::SpaceDir::Guest;

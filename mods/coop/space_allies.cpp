@@ -59,8 +59,9 @@ static T& F(void* p, uintptr_t off) { return *(T*)((uint8_t*)p + off); }
 static bool readable(const void* p, size_t n) { return p && !IsBadReadPtr(p, n); }
 
 enum Kind : uint8_t {
-    K_RAIDS = 60,     // u8 n, n x {u32 PlanetID, u8 bombers}: the raids on my colonies right now
-    K_DEFENDED = 61,  // u8 owner id, u32 PlanetID: I beat the raid on your colony (in my galaxy)
+    K_RAIDS = 60,        // u8 n, n x {u32 PlanetID, u8 bombers}: the raids on my colonies right now
+    K_DEFENDED = 61,     // u8 owner id, u32 PlanetID: I beat the raid on your colony (in my galaxy)
+    K_PLACE_COLONY = 62, // u32 PlanetID, f32 pos[3]: live Space Together colony pod placement on the active planet
 };
 
 // ---- symbols ----
@@ -70,7 +71,8 @@ static uintptr_t a_StarMgr, a_NextPol, a_GetEmpire, a_CreateEmpire, a_EmpireInit
     a_Save, a_Expand, a_PlayerEmpire, a_Color, a_NounMgr, a_GetData, a_MissionCb[4], a_SetState, a_StartRaid,
     a_Context, a_ActivePlanet, a_RequirePlanets, a_AllCities, a_GetPlanets, a_AddCivData, a_GetPlayer, a_FlagsAt, a_AllUFOs, a_TakeDamage, a_PlayerUFO, a_SpacePlayerData,
     a_SpaceGame, a_NearRebuild, a_NearVt, a_TransferStar, a_GameAlloc, a_CityName, a_CityCtor, a_AddCityData,
-    a_BuildingReserve, a_PickCreation, a_WriteCityData;
+    a_BuildingReserve, a_PickCreation, a_WriteCityData, a_PlaceColonyHit, a_ClearColonyArea, a_ColonySeqPtr,
+    a_SimSingletonName, a_ColonySeqCtor, a_ColonySeqStart, a_PlaceColonyCb;
 
 // ---- what each mirror changed (to undo it exactly) ----
 struct StarSnap {
@@ -157,6 +159,19 @@ static bool g_keep_friendly_fix = true;
 COOP_FIX("allies.keep_friendly", "BUG-1635", g_keep_friendly_fix,
          "space: maintain positive allied relationship score on partner mirror empires so they never turn hostile");
 static uint32_t g_ally_rel_boosts;
+// BUG-1638: in Space Together, when a partner places a Colony Incredi-Pak on the same planet we are landed on,
+// replay the native drop pod immediately instead of deferring mirroring until we leave the planet; also keep offline
+// and restoring kept colonies mirrored on Host so reload gaps never hide colonies or expose their stars to NPCs.
+static bool g_place_colony_fix = true;
+COOP_FIX("allies.live_place_colony", "BUG-1638", g_place_colony_fix,
+         "space: replay partner Colony Incredi-Pak drops live when both players are on the same planet in Space Together");
+static bool g_keep_mirror_fix = true;
+COOP_FIX("allies.keep_stored_mirrors", "BUG-1638", g_keep_mirror_fix,
+         "space: keep stored/restoring guest colonies mirrored on Host across reloads to preserve visibility and block NPC expansion");
+static uint32_t g_live_colonies_placed;
+static bool g_applying_place_colony = false;
+static std::vector<wire::space_allies::PlaceColony> g_pending_place_colonies;
+static bool g_place_colony_queued = false;
 static void end_all();
 static void forget_all();
 static std::map<uint32_t, double> g_raid_quiet; // PlanetID -> no new raid of mine there before
@@ -740,6 +755,15 @@ static bool add_star(Mirror& m, void* s)
     return true;
 }
 
+static const std::vector<uint8_t>* mirror_city_blob(const Mirror& m, uint32_t planet)
+{
+    if (m.id < net::kMaxPlayers) {
+        if (const auto* b = spacemap::partner_city_blob(m.id, planet))
+            return b;
+    }
+    return spacemap::partner_city_blob_by_name(m.name, planet);
+}
+
 static void add_planet(Mirror& m, void* rec)
 {
     uint32_t id = F<uint32_t>(rec, 0x184);
@@ -763,7 +787,7 @@ static void add_planet(Mirror& m, void* rec)
     cdecl_call<void>(a_PlanetTech, rec, 5);
     bool keep_host_home = (m.id == 0 && spacerivals::is_relinquished_host_home(id) && s.civ_before > 0);
     s.kept_host_home = keep_host_home;
-    const std::vector<uint8_t>* pblob = m.id < net::kMaxPlayers ? spacemap::partner_city_blob(m.id, id) : nullptr;
+    const std::vector<uint8_t>* pblob = mirror_city_blob(m, id);
     uint32_t pblob_hash = pblob ? blob_fnv1a(*pblob) : 0u;
     if (keep_host_home) {
         F<uint32_t>(rec, 0x2C) |= 0x40;
@@ -828,7 +852,7 @@ static void add_planet_own(Mirror& m, void* rec)
     s.flags = F<uint32_t>(rec, 0x2C);
     s.civ_before = ptr_vec((uint8_t*)rec + 0x15C, 64).size();
     cdecl_call<void>(a_PlanetTech, rec, 5);
-    const std::vector<uint8_t>* pblob = m.id < net::kMaxPlayers ? spacemap::partner_city_blob(m.id, id) : nullptr;
+    const std::vector<uint8_t>* pblob = mirror_city_blob(m, id);
     uint32_t pblob_hash = pblob ? blob_fnv1a(*pblob) : 0u;
     if (!s.civ.empty()) {
         for (void* c : s.civ)
@@ -1107,33 +1131,31 @@ static void apply(Mirror& m)
     for (void* rec : own_todo)
         add_planet_own(m, rec);
     // Apply updated partner city layouts off-planet so landing on an already-mirrored colony reflects latest buildings/turrets.
-    if (m.id < net::kMaxPlayers) {
-        for (auto& [pid, ps] : m.planets) {
-            if (!ps.on || !ps.rec || (ap && ap == ps.rec))
-                continue;
-            const std::vector<uint8_t>* pblob = spacemap::partner_city_blob(m.id, pid);
-            if (!pblob || pblob->empty())
-                continue;
-            uint32_t h = blob_fnv1a(*pblob);
-            auto civs = ptr_vec((uint8_t*)ps.rec + 0x15C, 64);
-            void* target_civ = nullptr;
-            uint32_t want_pol = ps.own ? my_pol() : m.pol;
-            for (void* cd : civs) {
-                if (readable(cd, 0x50) && F<uint32_t>(cd, 0x14) == want_pol) {
-                    target_civ = cd;
-                    break;
-                }
+    for (auto& [pid, ps] : m.planets) {
+        if (!ps.on || !ps.rec || (ap && ap == ps.rec))
+            continue;
+        const std::vector<uint8_t>* pblob = mirror_city_blob(m, pid);
+        if (!pblob || pblob->empty())
+            continue;
+        uint32_t h = blob_fnv1a(*pblob);
+        auto civs = ptr_vec((uint8_t*)ps.rec + 0x15C, 64);
+        void* target_civ = nullptr;
+        uint32_t want_pol = ps.own ? my_pol() : m.pol;
+        for (void* cd : civs) {
+            if (readable(cd, 0x50) && F<uint32_t>(cd, 0x14) == want_pol) {
+                target_civ = cd;
+                break;
             }
-            if (!target_civ && !civs.empty())
-                target_civ = ps.kept_host_home ? civs[0] : (civs.size() > ps.civ_before ? civs[ps.civ_before] : nullptr);
-            if (!target_civ)
-                continue;
-            size_t existing = ptr_vec((uint8_t*)target_civ + 0x3C, 64).size();
-            if (!should_reapply_partner_cities(h, ps.city_blob_hash, existing))
-                continue;
-            if (cities_apply_into(ps.rec, target_civ, *pblob, true, false).empty())
-                ps.city_blob_hash = h;
         }
+        if (!target_civ && !civs.empty())
+            target_civ = ps.kept_host_home ? civs[0] : (civs.size() > ps.civ_before ? civs[ps.civ_before] : nullptr);
+        if (!target_civ)
+            continue;
+        size_t existing = ptr_vec((uint8_t*)target_civ + 0x3C, 64).size();
+        if (!should_reapply_partner_cities(h, ps.city_blob_hash, existing))
+            continue;
+        if (cities_apply_into(ps.rec, target_civ, *pblob, true, false).empty())
+            ps.city_blob_hash = h;
     }
     // Apply partner's own species, spacecraft key (+0xB8), and building/vehicle designs (+0x108);
     // falls back to player_empire()'s species only until partner's species arrives.
@@ -1303,6 +1325,104 @@ static void SK_THISCALL h_Expand(void* self, uint32_t pol)
             return;
         }
     o_Expand(self, pol);
+}
+
+// Live Space Together Colony Incredi-Pak placement relay (BUG-1638):
+// When a player drops a colony pod on a planet while another player is landed on that exact same planet,
+// broadcast the drop coordinates so the partner sees the pod land and shares the colony immediately.
+using PlaceColonyHit_t = uint8_t(SK_THISCALL*)(void*, void*, const float*, int, int);
+static PlaceColonyHit_t o_PlaceColonyHit;
+static uint8_t SK_THISCALL h_PlaceColonyHit(void* self, void* tool, const float* pos, int hit, int a4)
+{
+    uint8_t ok = o_PlaceColonyHit(self, tool, pos, hit, a4);
+    if (!ok || !pos || !readable(pos, 12))
+        return ok;
+    void* ap = context() == 0 ? active_planet_record() : nullptr;
+    uint32_t pid = readable(ap, 0x188) ? F<uint32_t>(ap, 0x184) : 0;
+    if (should_relay_live_colony_place(g_place_colony_fix, g_applying_place_colony, spaceext::connected(),
+                                       spaceext::in_space(), spaceext::rivals(), spacerivals::active(), context(), pid,
+                                       pos[0], pos[1], pos[2])) {
+        wire::space_allies::PlaceColony msg;
+        msg.planet = pid;
+        msg.pos[0] = pos[0];
+        msg.pos[1] = pos[1];
+        msg.pos[2] = pos[2];
+        net::Writer w;
+        msg.write(w);
+        spaceext::send(K_PLACE_COLONY, w);
+        H->log(M, SK_INFO, "space allies: relayed live colony placement on %08X at (%.1f, %.1f, %.1f)", pid, pos[0],
+               pos[1], pos[2]);
+    }
+    return ok;
+}
+
+static bool has_live_city_near(const float pos[3], float radius)
+{
+    void* nm = a_NounMgr ? cdecl_call<void*>(a_NounMgr) : nullptr;
+    void* vec = nm && a_AllCities ? thiscall<void*>(a_AllCities, nm) : nullptr;
+    float r2 = radius * radius;
+    for (void* c : ptr_vec(vec, 256)) {
+        if (!readable(c, 0x134))
+            continue;
+        float dx = F<float>(c, 0x124) - pos[0];
+        float dy = F<float>(c, 0x128) - pos[1];
+        float dz = F<float>(c, 0x12C) - pos[2];
+        if (dx * dx + dy * dy + dz * dz < r2)
+            return true;
+    }
+    return false;
+}
+
+static void flush_pending_place_colonies(void*)
+{
+    g_place_colony_queued = false;
+    auto todo = std::move(g_pending_place_colonies);
+    g_pending_place_colonies.clear();
+    if (!g_ok || todo.empty() || !a_ClearColonyArea || !a_ColonySeqPtr || !a_ColonySeqStart || !a_PlaceColonyCb)
+        return;
+    for (const auto& msg : todo) {
+        if (!std::isfinite(msg.pos[0]) || !std::isfinite(msg.pos[1]) || !std::isfinite(msg.pos[2]))
+            continue;
+        void* ap = context() == 0 ? active_planet_record() : nullptr;
+        uint32_t ap_id = readable(ap, 0x188) ? F<uint32_t>(ap, 0x184) : 0;
+        void* star = spacecoop::star_record(msg.planet & 0xFFFFFFu);
+        if (!star || !readable(star, 0x60))
+            continue;
+        uint32_t owner = F<uint32_t>(star, 0x54);
+        uint32_t mp = my_pol();
+        Mirror* owner_mirror = nullptr;
+        for (auto& [n, m] : g_m) {
+            if (m.applied && m.emp && m.pol == owner) {
+                owner_mirror = &m;
+                break;
+            }
+        }
+        bool near_city = has_live_city_near(msg.pos, 25.0f);
+        if (!should_apply_live_colony_drop(g_place_colony_fix, spaceext::in_space(), spaceext::rivals(),
+                                           spacerivals::active(), context(), ap_id, msg.planet, owner, mp,
+                                           owner_mirror != nullptr, on_mirror_planet(), near_city))
+            continue;
+        if (owner_mirror)
+            unapply(*owner_mirror);
+        g_applying_place_colony = true;
+        cdecl_call<void>(a_ClearColonyArea, msg.pos, 100.0f);
+        void** seq_slot = (void**)a_ColonySeqPtr;
+        void* seq = seq_slot ? *seq_slot : nullptr;
+        if (!seq && seq_slot && a_GameAlloc && a_SimSingletonName && a_ColonySeqCtor) {
+            void* mem = cdecl_call<void*>(a_GameAlloc, 0xC8u, (void*)a_SimSingletonName, 0, 0, 0, 0);
+            if (mem)
+                seq = thiscall<void*>(a_ColonySeqCtor, mem);
+            *seq_slot = seq;
+        }
+        if (seq) {
+            thiscall<void*>(a_ColonySeqStart, seq, (void*)a_PlaceColonyCb, mp, msg.pos, 0u, 0xFD701F6Fu, 0u, 0u, 0u);
+            g_live_colonies_placed++;
+            g_last = "live colony pod dropped on " + hex(msg.planet);
+            H->log(M, SK_INFO, "space allies: replayed partner colony pod on %08X at (%.1f, %.1f, %.1f)", msg.planet,
+                   msg.pos[0], msg.pos[1], msg.pos[2]);
+        }
+        g_applying_place_colony = false;
+    }
 }
 
 // ---------------- raids ----------------
@@ -1600,6 +1720,33 @@ static void sync_from_rosters()
             m.wanted.push_back(c.planet);
         seen.insert(name);
     }
+    if (spaceext::is_host() && g_keep_mirror_fix) {
+        // BUG-1638: keep stored/restoring guest colonies mirrored on Host immediately after reload/rejoin so
+        // colonies stay visible and their stars are claimed before NPC empires can expand into them.
+        for (const auto& k : spacemap::host_kept_colonies()) {
+            if (k.name.empty() || k.planets.empty())
+                continue;
+            if (seen.count(k.name)) {
+                if (!k.restoring)
+                    continue;
+                Mirror& m = g_m[k.name];
+                for (uint32_t p : k.planets) {
+                    if (std::find(m.wanted.begin(), m.wanted.end(), p) == m.wanted.end())
+                        m.wanted.push_back(p);
+                }
+            } else {
+                Mirror& m = g_m[k.name];
+                m.name = k.name;
+                m.id = 0xFF;
+                m.online = false;
+                if (m.color == 0)
+                    m.color = 0xFF60C8FFu;
+                m.rel = spaceext::rivals() ? spaceext::Relation::Neutral : spaceext::Relation::Ally;
+                m.wanted = k.planets;
+                m.raids.clear();
+            }
+        }
+    }
     for (auto& [n, m] : g_m)
         if (!seen.count(n) && m.online && m.id != 0xFF) {
             m.online = false; // left: a frozen ally until the session ends (or the partner is back)
@@ -1757,6 +1904,16 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         }
         spaceext::notice(spaceext::name_of(origin) +
                          spaceext::tr(" beat the raid on your colony", " отбил налёт на вашу колонию"));
+    } else if (kind == K_PLACE_COLONY) {
+        wire::space_allies::PlaceColony msg;
+        if (!msg.read(r) || origin == spaceext::my_id() || !g_place_colony_fix || spaceext::rivals() ||
+            spacerivals::active() || !spaceext::in_space())
+            return;
+        g_pending_place_colonies.push_back(msg);
+        if (!g_place_colony_queued) {
+            g_place_colony_queued = true;
+            H->run_outside_frame(flush_pending_place_colonies, nullptr);
+        }
     }
 }
 
@@ -1787,6 +1944,8 @@ static void forget_all()
         g_aborted.clear();
     g_raid_quiet.clear();
     g_pending_defended.clear();
+    g_pending_place_colonies.clear();
+    g_place_colony_queued = false;
 }
 
 // lifecycle-exempt: a Space feature (space_ext.h), run by spaceext::session_end_all from the spacecoop.session hook
@@ -1795,6 +1954,8 @@ static void on_session_end()
     H->run_outside_frame([](void*) { end_all(); }, nullptr);
     g_my_raids_sent.clear();
     g_pending_defended.clear();
+    g_pending_place_colonies.clear();
+    g_place_colony_queued = false;
 }
 
 // ---------------- the Space page ----------------
@@ -1878,8 +2039,8 @@ static std::string status()
              (int)g_m.size(), ap, st, pl, (int)g_hold, g_saves, g_unmirrors, g_applies, g_growth_blocked,
              g_raids_started, g_raids_won, g_raids_completed, (int)g_end_pending, g_end_pending_done);
     return std::string(b) + " npc_stars_taken=" + std::to_string(g_npc_stars_taken) + " npc_stars_refused=" +
-           std::to_string(g_npc_stars_refused) + " rel_boosts=" + std::to_string(g_ally_rel_boosts) + " cities_read=" +
-           std::to_string(g_cities_read) + " cities_applied=" +
+           std::to_string(g_npc_stars_refused) + " rel_boosts=" + std::to_string(g_ally_rel_boosts) + " live_placed=" +
+           std::to_string(g_live_colonies_placed) + " cities_read=" + std::to_string(g_cities_read) + " cities_applied=" +
            std::to_string(g_cities_applied) + " cities_made=" + std::to_string(g_cities_made) + (g_last.empty() ? "" : " last='" + g_last + "'");
 }
 
@@ -1918,7 +2079,8 @@ static std::string str16(void* s)
 static bool g_npc_star_fix = true;
 COOP_FIX("space.npc_star_colonies", "BUG-1151", g_npc_star_fix,
          "space: a guest's own colony on a star an NPC empire owns in the host's world comes back (the guest's game takes the star)");
-static std::string take_npc_star(void* star, uint32_t owner, uint32_t pol)
+static std::string take_npc_star(void* star, uint32_t owner, uint32_t pol, uint32_t restoring_planet,
+                                 const std::set<uint32_t>* batch)
 {
     if (spaceext::is_host())
         return "the host's own world keeps its stars";
@@ -1928,6 +2090,21 @@ static std::string take_npc_star(void* star, uint32_t owner, uint32_t pol)
     void* old = empire_of(owner);
     if (!old || !empire_of(pol) || !a_TransferStar)
         return "no empire to take the star from";
+    size_t other_npc_tech5 = 0;
+    for (void* pr : planets_of(star)) {
+        if (!readable(pr, 0x1A4) || F<uint32_t>(pr, 0x194) != 5)
+            continue;
+        uint32_t pid = F<uint32_t>(pr, 0x184);
+        if (pid == restoring_planet || (batch && batch->count(pid)))
+            continue;
+        other_npc_tech5++;
+    }
+    if (!should_allow_npc_star_takeover(other_npc_tech5)) {
+        H->log(M, SK_INFO,
+               "space allies: refusing NPC star %u takeover (empire %08X has %u other colony planet(s) there)",
+               F<uint32_t>(star, 0x70), owner, (unsigned)other_npc_tech5);
+        return "another empire has other colonies in this star system";
+    }
     // (an NPC's home or last star too: the guest conquered it in its own game, where that empire ended; seen in the lab:
     // the game ends the empire in that copy, no fault, docs/re/space.md#space-npc-star-colonies)
     cdecl_call<void>(a_TransferStar, star, pol);
@@ -1939,7 +2116,7 @@ static std::string take_npc_star(void* star, uint32_t owner, uint32_t pol)
     return "";
 }
 
-static std::string colonize(uint32_t id, bool restore)
+static std::string colonize(uint32_t id, bool restore, const std::set<uint32_t>* batch = nullptr)
 {
     void* me = player_empire();
     void* rec = planet_record(id);
@@ -1952,7 +2129,7 @@ static std::string colonize(uint32_t id, bool restore)
     if (F<uint32_t>(star, 0x54) != 0xFFFFFFFFu && F<uint32_t>(star, 0x54) != pol) {
         if (!restore || !g_npc_star_fix)
             return "the star belongs to another empire";
-        std::string why = take_npc_star(star, F<uint32_t>(star, 0x54), pol); // BUG-1151
+        std::string why = take_npc_star(star, F<uint32_t>(star, 0x54), pol, id, batch); // BUG-1151
         if (!why.empty()) {
             g_npc_stars_refused++;
             return why;
@@ -2703,6 +2880,13 @@ static bool init(const SkHost* h, SkMod* m)
     a_BuildingReserve = S("SporeCoop::cCityData_BuildingReserve");
     a_PickCreation = S("Simulator::cCultureSet::PickCreation");
     a_WriteCityData = S("SporeCoop::City_WriteCityData");
+    a_PlaceColonyHit = S("Simulator::cPlaceColonyToolStrategy::OnHit");
+    a_ClearColonyArea = S("SporeCoop::PlaceColony_ClearArea");
+    a_ColonySeqPtr = S("SporeCoop::ColonySequencer_ptr");
+    a_SimSingletonName = S("SporeCoop::SimSingleton_AllocName");
+    a_ColonySeqCtor = S("SporeCoop::ColonySequencer_ctor");
+    a_ColonySeqStart = S("SporeCoop::ColonySequencer_StartDrop");
+    a_PlaceColonyCb = S("SporeCoop::PlaceColony_OnLanded");
     uintptr_t need[] = {a_StarMgr, a_NextPol, a_GetEmpire, a_CreateEmpire, a_EmpireInit, a_AddStar, a_SetHomeStar,
                         a_AddPlanet, a_SetSpecies, a_GetSpecies, a_PlanetTech, a_FillPlanet, a_MapErase, a_MapAt,
                         a_HomeStarMap, a_RelMgr, a_RelMap, a_RelData, a_RelReset, a_AllyAdd, a_AllyRemove,
@@ -2719,6 +2903,8 @@ static bool init(const SkHost* h, SkMod* m)
         return false;
     }
     H->hook_create(M, (void*)a_Expand, (void*)&h_Expand, (void**)&o_Expand);
+    if (a_PlaceColonyHit)
+        H->hook_create(M, (void*)a_PlaceColonyHit, (void*)&h_PlaceColonyHit, (void**)&o_PlaceColonyHit);
     g_ok = true;
     return true;
 }
@@ -2736,7 +2922,10 @@ static bool reg = spaceext::add({.name = "allies",
                                  .debug = debug});
 
 } // namespace spaceallies
-std::string spaceext::colonize_own(uint32_t planet) { return spaceallies::colonize(planet, true); }
+std::string spaceext::colonize_own(uint32_t planet, const std::set<uint32_t>* batch)
+{
+    return spaceallies::colonize(planet, true, batch);
+}
 std::vector<uint8_t> spaceext::colony_cities(uint32_t planet) { return spaceallies::cities_read(planet); }
 std::string spaceext::colony_cities_apply(uint32_t planet, const std::vector<uint8_t>& blob)
 {

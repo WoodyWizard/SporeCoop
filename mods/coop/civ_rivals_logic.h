@@ -1160,6 +1160,13 @@ inline float player_relation_native_score(rivals::Relation r)
     return (r == rivals::Relation::Ally) ? 8.0f : (r == rivals::Relation::War ? -8.0f : 0.0f);
 }
 
+// Native Civ comm-screen hostility/war events (FUN_00cff010: insult, threaten, declare war)
+// that should unilaterally declare Rivals War when used against a Neutral rival player.
+inline bool is_native_civ_war_event(uint32_t event_id)
+{
+    return event_id == 0x0526E4FEu || event_id == 0x0526E50Eu || event_id == 0x0526E4E5u;
+}
+
 inline StageWinEval evaluate_stage_win(const CityCounts& c)
 {
     StageWinEval out;

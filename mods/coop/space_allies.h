@@ -101,6 +101,42 @@ inline constexpr bool should_block_ally_mission(bool fix, bool is_raid, bool is_
     return false;
 }
 
+// Pure decision helper for live Space Together same-planet colony pod relay (K_PLACE_COLONY):
+// broadcast only when the local player places a colony in Space Together (not Rivals) on a valid planet position.
+inline bool should_relay_live_colony_place(bool fix, bool applying, bool connected, bool in_space, bool rivals,
+                                           bool space_rivals, int ctx, uint32_t planet_id, float x, float y, float z)
+{
+    if (!fix || applying || !connected || !in_space || rivals || space_rivals || ctx != 0 || planet_id == 0)
+        return false;
+    float p2 = x * x + y * y + z * z;
+    return std::isfinite(x) && std::isfinite(y) && std::isfinite(z) && std::isfinite(p2) && p2 >= 1.0f;
+}
+
+// Pure decision helper for receiving K_PLACE_COLONY in Space Together:
+// replay the native drop pod ONLY when landed on the exact same planet, the star is unowned, ours, or an unlanded
+// partner mirror (never steal an unrelated NPC star), and there is not already a live city at the drop point.
+inline constexpr bool should_apply_live_colony_drop(bool fix, bool in_space, bool rivals, bool space_rivals, int ctx,
+                                                    uint32_t active_planet, uint32_t msg_planet, uint32_t star_owner,
+                                                    uint32_t my_pol, bool owner_is_mirror, bool on_mirror_planet,
+                                                    bool has_city_near)
+{
+    if (!fix || !in_space || rivals || space_rivals || ctx != 0 || msg_planet == 0 || active_planet != msg_planet)
+        return false;
+    if (has_city_near)
+        return false;
+    if (star_owner == 0xFFFFFFFFu || star_owner == my_pol)
+        return true;
+    return owner_is_mirror && !on_mirror_planet;
+}
+
+// Pure decision helper for take_npc_star() during kept-colony restore:
+// allow taking over an NPC-owned star ONLY when the NPC has no other colonized (tech 5) planets on that star
+// outside the guest's restore list (prevents stealing an NPC's unrelated colonies when the NPC expanded into the star).
+inline constexpr bool should_allow_npc_star_takeover(size_t other_npc_tech5_planets)
+{
+    return other_npc_tech5_planets == 0;
+}
+
 // Runtime cross-TU notifications implemented in mods/coop/space_allies.cpp.
 void on_partner_cities_updated(uint8_t owner, uint32_t planet);
 std::string apply_shared_colony_cities(uint32_t planet, const std::vector<uint8_t>& blob);
@@ -110,8 +146,17 @@ bool is_ally_mirror_pol(uint32_t pol);
 
 namespace spacemap {
 
+struct KeptMirrorInfo {
+    std::string name;
+    uint8_t id = 0xFF;
+    bool restoring = false;
+    std::vector<uint32_t> planets;
+};
+
 // Implemented in mods/coop/space_map.cpp.
 const std::vector<uint8_t>* partner_city_blob(uint8_t owner, uint32_t planet);
+const std::vector<uint8_t>* partner_city_blob_by_name(const std::string& name, uint32_t planet);
+std::vector<KeptMirrorInfo> host_kept_colonies();
 void sync_colony_cities_now(uint32_t edited_planet = 0);
 
 } // namespace spacemap

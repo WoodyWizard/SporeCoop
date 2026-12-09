@@ -1,4 +1,4 @@
-// MSG_SPACE payloads of space_allies.cpp (kinds 60..61, partner colonies as an allied empire). Rules: wire/common.h.
+// MSG_SPACE payloads of space_allies.cpp (kinds 60..62, partner colonies as an allied empire). Rules: wire/common.h.
 #pragma once
 
 #include <utility>
@@ -50,6 +50,27 @@ struct Defended {
     {
         owner = r.u8();
         planet = r.u32();
+        return r.ok();
+    }
+};
+
+// K_PLACE_COLONY 62 (any): u32 PlanetID, f32 pos[3]: live Space Together colony pod placement on the active planet
+struct PlaceColony {
+    uint32_t planet = 0;
+    float pos[3] = {0.0f, 0.0f, 0.0f};
+    void write(net::Writer& w) const
+    {
+        w.u32(planet);
+        w.f32(pos[0]);
+        w.f32(pos[1]);
+        w.f32(pos[2]);
+    }
+    bool read(net::Reader& r)
+    {
+        planet = r.u32();
+        pos[0] = r.f32();
+        pos[1] = r.f32();
+        pos[2] = r.f32();
         return r.ok();
     }
 };
