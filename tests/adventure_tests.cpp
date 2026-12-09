@@ -967,6 +967,86 @@ static void test_ext_wire_codecs()
     }
 }
 
+static void test_v0871_pause_compat_echo_and_finiteness()
+{
+    printf("adventure: BUG-1696/BUG-1697 pause token, 0.8.6 compat gating, 3-4p guest-leader echo, NaN guards\n");
+    using namespace adventure;
+    using namespace adventure::ext;
+
+    // 1. Registered Spore "gameplay" pause token (0x04BF38A7), never unregistered "SCGA" (0x53434741)
+    CHECK(kGaPauseToken == 0x04BF38A7u);
+    CHECK(kGaPauseToken != 0x53434741u);
+
+    // 2. 0.8.6 <-> 0.8.7 play_full compat gating (without bumping messages.def)
+    std::vector<net::FamilyRev> v086_host = {
+        {(uint8_t)net::Family::creature, 1, 7},
+        {(uint8_t)net::Family::space, 1, 10},
+    };
+    std::vector<net::FamilyRev> v087_host = {
+        {(uint8_t)net::Family::creature, 1, 7},
+        {(uint8_t)net::Family::space, 1, 11},
+    };
+    std::vector<net::FamilyRev> pre_ga_host = {
+        {(uint8_t)net::Family::creature, 1, 3},
+        {(uint8_t)net::Family::space, 1, 11},
+    };
+    CHECK(peer_supports(v086_host, true));
+    CHECK(!peer_supports_play_full(v086_host, true, false));  // v0.8.6 host -> fall back to K_PROPOSE / K_DEATH
+    CHECK(peer_supports_play_full(v087_host, true, false));   // v0.8.7 host -> delta kinds enabled
+    CHECK(peer_supports_play_full(v086_host, true, true));    // explicit K_LEADER_INFO seen -> enabled
+    CHECK(!peer_supports_play_full(v087_host, false, false)); // no families negotiated -> false
+    CHECK(!peer_supports_play_full(pre_ga_host, true, false));
+
+    // 3. 3-4p elected Guest leader relay targets & self-echo suppression
+    {
+        // 3p: Host 0 (outside), Guest 1 (elected leader), Guest 2 (author) -> zero relay targets!
+        auto t3 = guest_leader_relay_targets({0, 1, 2}, /*self=*/1, /*except=*/2);
+        CHECK(t3.empty());
+
+        // 4p: Host 0, Guest 1 (leader), Guest 2 (author), Guest 3 (other) -> only Guest 3
+        auto t4 = guest_leader_relay_targets({0, 1, 2, 3}, /*self=*/1, /*except=*/2);
+        CHECK(t4.size() == 1 && t4[0] == 3);
+
+        // 4p broadcast with no exclusion (except=0xFF) -> Guests 2 and 3, never Host 0 or self 1
+        auto tb = guest_leader_relay_targets({0, 1, 2, 3}, /*self=*/1, /*except=*/0xFF);
+        CHECK(tb.size() == 2 && tb[0] == 2 && tb[1] == 3);
+
+        CHECK(is_self_echo(2, 2));
+        CHECK(!is_self_echo(2, 3));
+        CHECK(!is_self_echo(2, 0xFF));
+    }
+
+    // 4. Non-finite floats rejected on wire decoders
+    wire::Key3 m{{0x1234u, kAdventureResourceType, kAdventureGroup}};
+    wire::adventure::RunHeader hdr{m, 0x99u};
+    const float nan_f = std::numeric_limits<float>::quiet_NaN();
+    const float inf_f = std::numeric_limits<float>::infinity();
+    {
+        PropEvent ev{hdr, PROP_DAMAGE, 0x11u, 1, {nan_f, 0.f, 0.f}, 10.f, 100.f, 2, 0};
+        auto b = encode_msg(ev);
+        net::Reader r(b.data(), b.size());
+        PropEvent out;
+        CHECK(!out.read(r));
+    }
+    {
+        AbilityFx fx{hdr, AB_KNOCKBACK, 5u, 1, 0x1Fu, 0.f, 10.f, {inf_f, 0.f, 0.f}};
+        auto b = encode_msg(fx);
+        net::Reader r(b.data(), b.size());
+        AbilityFx out;
+        CHECK(!out.read(r));
+    }
+    {
+        VehicleBatch vb;
+        vb.hdr = hdr;
+        vb.time_ms = 100;
+        vb.vehicles.push_back({1u, 2u, 0, {0.f, nan_f, 0.f}, {0.f, 0.f, 0.f, 1.f}, 10.f, 100.f, 0});
+        auto b = encode_msg(vb);
+        net::Reader r(b.data(), b.size());
+        VehicleBatch out;
+        CHECK(!out.read(r));
+    }
+}
+
 int main()
 {
     test_marker_sig();
@@ -985,6 +1065,7 @@ int main()
     test_delta_goals_uncredit_and_deaths();
     test_guest_pause_abort_and_respawn();
     test_ext_wire_codecs();
+    test_v0871_pause_compat_echo_and_finiteness();
     printf(g_fail ? "adventure_tests: FAILED (%d)\n" : "adventure_tests: ALL OK\n", g_fail);
     return g_fail ? 1 : 0;
 }

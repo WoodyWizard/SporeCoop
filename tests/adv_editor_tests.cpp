@@ -766,6 +766,115 @@ static void test_editor_ext_blob_sync_and_wire()
     CHECK(split_blob(dk, 0x1111u, 5u, BLOB_RESOURCE, 0, huge).empty());
 }
 
+static void test_multi_blob_assembler_echo_and_hardening()
+{
+    using namespace adv_editor_ext;
+    wire::Key3 dk = mk_key(0x55443322u, 0x366A930Du, 0x408A0000u);
+
+    // 1. Concurrent 3-4p interleaved streams across (sender_slot, blob_kind) never corrupt each other (BUG-1697)
+    auto make_blob = [](size_t len, uint8_t seed) {
+        std::vector<uint8_t> v(len);
+        for (size_t i = 0; i < len; i++)
+            v[i] = (uint8_t)((i * 37u + seed) & 0xFFu);
+        return v;
+    };
+    auto p1_res = make_blob(2500, 0x11u);
+    auto p1_tf = make_blob(2100, 0x22u);
+    auto p2_res = make_blob(2600, 0x33u);
+    auto p3_tf = make_blob(2200, 0x44u);
+
+    auto c1_res = split_blob(dk, 0x7777u, 1u, BLOB_RESOURCE, 1, p1_res);
+    auto c1_tf = split_blob(dk, 0x7777u, 1u, BLOB_TERRAFORM, 1, p1_tf);
+    auto c2_res = split_blob(dk, 0x7777u, 1u, BLOB_RESOURCE, 2, p2_res);
+    auto c3_tf = split_blob(dk, 0x7777u, 1u, BLOB_TERRAFORM, 3, p3_tf);
+    CHECK(c1_res.size() == 3 && c1_tf.size() == 3 && c2_res.size() == 3 && c3_tf.size() == 3);
+
+    MultiBlobAssembler ma;
+    std::vector<uint8_t> out;
+    // Interleave chunk 0 from all 4 streams
+    CHECK(!ma.push(1, c1_res[0], out));
+    CHECK(!ma.push(1, c1_tf[0], out));
+    CHECK(!ma.push(2, c2_res[0], out));
+    CHECK(!ma.push(3, c3_tf[0], out));
+    CHECK(ma.active_streams() == 4);
+
+    // Interleave chunk 2 (out of order) from all 4 streams
+    CHECK(!ma.push(2, c2_res[2], out));
+    CHECK(!ma.push(3, c3_tf[2], out));
+    CHECK(!ma.push(1, c1_res[2], out));
+    CHECK(!ma.push(1, c1_tf[2], out));
+    CHECK(ma.active_streams() == 4);
+
+    // Finish each stream in different order and verify exact bytes
+    CHECK(ma.push(1, c1_tf[1], out) && out == p1_tf);
+    CHECK(ma.active_streams() == 3);
+    CHECK(ma.push(2, c2_res[1], out) && out == p2_res);
+    CHECK(ma.active_streams() == 2);
+    CHECK(ma.push(3, c3_tf[1], out) && out == p3_tf);
+    CHECK(ma.active_streams() == 1);
+    CHECK(ma.push(1, c1_res[1], out) && out == p1_res);
+    CHECK(ma.active_streams() == 0);
+
+    // 2. erase_sender and clear() cleanup on player leave / editor exit
+    CHECK(!ma.push(1, c1_res[0], out));
+    CHECK(!ma.push(2, c2_res[0], out));
+    CHECK(!ma.push(3, c3_tf[0], out));
+    CHECK(ma.active_streams() == 3);
+    ma.erase_sender(2);
+    CHECK(ma.active_streams() == 2);
+    ma.clear();
+    CHECK(ma.active_streams() == 0);
+
+    // 3. Bounded LRU eviction when more than kMaxStreams (16) streams arrive
+    auto small_blob = make_blob(1500, 0x55u); // 2 chunks
+    for (uint8_t s = 0; s < 18; s++) {
+        auto cs = split_blob(dk, 0x7777u, 10u + s, BLOB_RESOURCE, s, small_blob);
+        CHECK(cs.size() == 2);
+        CHECK(!ma.push(s, cs[0], out));
+    }
+    CHECK(ma.active_streams() == MultiBlobAssembler::kMaxStreams);
+    // Stream 0 and 1 were evicted (oldest), so pushing chunk 1 for sender 0 only starts an incomplete stream
+    auto s0 = split_blob(dk, 0x7777u, 10u, BLOB_RESOURCE, 0, small_blob);
+    CHECK(!ma.push(0, s0[1], out));
+    // Stream 17 (newest) is still intact and completes on chunk 1
+    auto s17 = split_blob(dk, 0x7777u, 27u, BLOB_RESOURCE, 17, small_blob);
+    CHECK(ma.push(17, s17[1], out) && out == small_blob);
+
+    // Malformed chunk cannot create a stream or evict active streams
+    size_t before_bad = ma.active_streams();
+    BlobChunk bad = s17[0];
+    bad.blob_kind = 99;
+    CHECK(!ma.push(200, bad, out));
+    CHECK(ma.active_streams() == before_bad);
+
+    // 4. Elected Guest leader relay target exclusion & origin actor self-echo check (BUG-1697)
+    auto targets_3p = adventure::guest_leader_relay_targets({0, 1, 2}, 1, 2);
+    CHECK(targets_3p.empty());
+    auto targets_4p = adventure::guest_leader_relay_targets({0, 1, 2, 3}, 1, 2);
+    CHECK(targets_4p.size() == 1 && targets_4p[0] == 3);
+    CHECK(adventure::is_self_echo(2, c2_res[0].actor_id));
+    CHECK(!adventure::is_self_echo(3, c2_res[0].actor_id));
+
+    // 5. Act clamping before RebuildScene & cScenarioResource header validation before ClearScene (BUG-1696)
+    CHECK(clamp_editor_act(-3, 3) == 0);
+    CHECK(clamp_editor_act(0, 3) == 0);
+    CHECK(clamp_editor_act(2, 3) == 2);
+    CHECK(clamp_editor_act(5, 3) == 2);
+    CHECK(clamp_editor_act(4, 0) == 0);
+    CHECK(clamp_editor_act(9, 20, kMaxActs) == (int)kMaxActs - 1);
+
+    uint8_t good_hdr[12] = {0xF9, 0xD4, 0x23, 0xB5, 0x11, 0x00, 0x00, 0x00, 0, 0, 0, 0};
+    CHECK(valid_scenario_resource_header(good_hdr, sizeof(good_hdr)));
+    uint8_t min_ver_hdr[8] = {0xF9, 0xD4, 0x23, 0xB5, 0x03, 0x00, 0x00, 0x00};
+    CHECK(valid_scenario_resource_header(min_ver_hdr, sizeof(min_ver_hdr)));
+    uint8_t bad_ver_hdr[8] = {0xF9, 0xD4, 0x23, 0xB5, 0x02, 0x00, 0x00, 0x00};
+    CHECK(!valid_scenario_resource_header(bad_ver_hdr, sizeof(bad_ver_hdr)));
+    uint8_t bad_magic[8] = {0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x00, 0x00, 0x00};
+    CHECK(!valid_scenario_resource_header(bad_magic, sizeof(bad_magic)));
+    CHECK(!valid_scenario_resource_header(good_hdr, 7));
+    CHECK(!valid_scenario_resource_header(nullptr, 12));
+}
+
 int main()
 {
     test_family_gating();
@@ -780,6 +889,7 @@ int main()
     test_playtest_then_save_as_accepts_new_draft_key();
     test_editor_leader_election_and_guest_to_guest();
     test_editor_ext_blob_sync_and_wire();
+    test_multi_blob_assembler_echo_and_hardening();
     printf("adv_editor_tests: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }
