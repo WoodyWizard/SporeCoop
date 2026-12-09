@@ -27,10 +27,12 @@
 #include <map>
 #include <set>
 
+#include "call_guard.h"
 #include "creations.h"
 #include "designs.h"
 #include "game.h"
 #include "modes.h"
+#include "rivals.h"
 #include "savestrip.h"
 #include "space_allies.h"
 #include "space_ext.h"
@@ -886,6 +888,10 @@ static void add_planet_own(Mirror& m, void* rec)
 }
 
 static const char* kOwnStar = "your own star system";
+static bool g_reapplying_landed = false;
+static bool g_mirror_save_strip_fix = true;
+COOP_FIX("allies.mirror_save_strip", "BUG-1675", g_mirror_save_strip_fix,
+         "space: temporarily unapply a landed partner mirror empire around SaveGame so synthetic mirror state never leaks into saves");
 
 // why a partner's colony in my own star system can not be shown here ("" = it can)
 static std::string own_blocked(Mirror& m, uint32_t planet, void* rec)
@@ -896,7 +902,7 @@ static std::string own_blocked(Mirror& m, uint32_t planet, void* rec)
     if (!on && F<uint32_t>(rec, 0x194) >= 4)
         return "a colony or civilization here already"; // a colony we both have: shared
     void* ap = active_planet_record();
-    if (ap == rec && context() == 0 && !on)
+    if (ap == rec && context() == 0 && !on && !g_reapplying_landed)
         return "you are on this planet now (it changes when you leave)";
     return "";
 }
@@ -922,7 +928,7 @@ static std::string blocked(Mirror& m, uint32_t planet, void*& rec, void*& star)
     if (!on && !relinq && F<uint32_t>(rec, 0x194) >= 4)
         return "a civilization lives there";
     void* ap = active_planet_record();
-    if (ap == rec && context() == 0 && !on)
+    if (ap == rec && context() == 0 && !on && !g_reapplying_landed)
         return "you are on this planet now (it changes when you leave)";
     return "";
 }
@@ -939,7 +945,8 @@ static void* resolve_partner_species(uint8_t pid, bool& from_partner)
 {
     from_partner = false;
     if (pid < net::kMaxPlayers) {
-        if (species::own_mode()) {
+        // BUG-1679: also resolve partner's Civ/Space outfit in Rivals mode under creature.mode host.
+        if (species::own_mode() || spaceext::rivals() || spacerivals::active() || rivals::config().any_rivals()) {
             creations::Key sk = species::key(pid, species::Stage::Civ);
             if (sk.instance && creations::key_known(sk)) {
                 if (void* sp = game::species_by_key({sk.instance, sk.type, sk.group})) {
@@ -1219,10 +1226,9 @@ static void SK_THISCALL h_Save(void* mgr, const char16_t* name, int flag)
     bool any = false;
     for (auto& [n, m] : g_m)
         any |= m.applied;
+    Mirror* landed_unapplied = nullptr;
     if (any) {
         if (spaceext::in_space() && on_mirror_planet()) {
-            // SP-02: never unapply the currently landed mirror planet while live cCity objects
-            // reference its cCivData/cCityData (unapply other mirrors only).
             void* ap = active_planet_record();
             uint32_t ap_id = readable(ap, 0x188) ? F<uint32_t>(ap, 0x184) : 0;
             Mirror* landed = ap_id ? mirror_of_planet(ap_id) : nullptr;
@@ -1233,13 +1239,20 @@ static void SK_THISCALL h_Save(void* mgr, const char16_t* name, int flag)
                 unapply(m);
                 unapplied_any = true;
             }
+            if (g_mirror_save_strip_fix && landed && landed->applied) {
+                // BUG-1675: temporarily unapply the landed mirror around synchronous SaveGame (restore_planet keeps
+                // cCivData/cCityData alive without freeing them) and re-apply it immediately after o_Save returns so
+                // neither the synthetic cEmpire nor star/planet mutations leak into stars.db or .spo.
+                unapply(*landed);
+                landed_unapplied = landed;
+                unapplied_any = true;
+            }
             if (unapplied_any) {
                 g_hold = true;
                 g_reapply_at = H->time_seconds() + 3.0;
             }
-            // Strip temporary 0x7B/0x7C/0x7D keys from the landed mirror empire during SaveGame
-            // so no foreign creation keys leak into the save file.
-            if (landed && landed->emp) {
+            // Fallback temp-key strip when allies.mirror_save_strip is off.
+            if (!landed_unapplied && landed && landed->emp) {
                 landed_strip.emp = landed->emp;
                 void* pe = player_empire();
                 uint32_t fallback_ufo[3] = {};
@@ -1292,6 +1305,10 @@ static void SK_THISCALL h_Save(void* mgr, const char16_t* name, int flag)
     savestrip::world_save(true); // BUG-1315: the save hooks and the key filter from the save's first byte on
     o_Save(mgr, name, flag);
     savestrip::world_save(false);
+    if (landed_unapplied) {
+        callguard::Hold reapply_guard(g_reapplying_landed);
+        apply(*landed_unapplied);
+    }
     if (landed_strip.emp) {
         if (landed_strip.had_ufo && readable((uint8_t*)landed_strip.emp + 0xB8, 12))
             memcpy((uint8_t*)landed_strip.emp + 0xB8, landed_strip.ufo_prev, 12);

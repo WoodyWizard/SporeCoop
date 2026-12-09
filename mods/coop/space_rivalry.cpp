@@ -37,7 +37,9 @@
 #include "call_guard.h"
 #include "fixes.h"
 #include "game.h"
+#include "lifecycle.h"
 #include "modes.h"
+#include "stage_epoch.h"
 #include "net/validate.h"
 #include "own_world.h"
 #include "rivals.h"
@@ -1078,13 +1080,17 @@ static void tick(double now)
         if (spaceext::rivals())
             g_state_world = store::world_name();
         if (g_kept_rivals && !spaceext::rivals() && g_state_world == store::world_name() && !g_state_world.empty()) {
-            // the last session of this world ended in Rivals mode: it goes on (no split: everybody's money is its own)
+            // BUG-1680: do not force Space Rivals back on when the Host explicitly configured Space as Together.
+            bool preset_blocks_resume = rivals::enabled() && !rivals::stage_is_rivals(rivals::Stage::Space);
             g_kept_rivals = false;
-            spaceext::set_rivals(true);
-            g_mode_resumed++;
-            host_broadcast();
-            spaceext::notice(spaceext::tr("Rivals mode goes on from the last session: every player is an empire of its own again",
-                                          "Режим соперников продолжается с прошлой сессии: каждый игрок снова своя империя"));
+            if (!preset_blocks_resume) {
+                // the last session of this world ended in Rivals mode: it goes on (no split: everybody's money is its own)
+                spaceext::set_rivals(true);
+                g_mode_resumed++;
+                host_broadcast();
+                spaceext::notice(spaceext::tr("Rivals mode goes on from the last session: every player is an empire of its own again",
+                                              "Режим соперников продолжается с прошлой сессии: каждый игрок снова своя империя"));
+            }
         }
     }
     // BUG-1555: retry sync_from_rivals() once money_ptr() becomes valid after early Space load.
@@ -1095,7 +1101,7 @@ static void tick(double now)
         g_rivals_sync_rels.clear();
         sync_from_rivals(want, rels);
     }
-    if (spaceext::is_host()) {
+    if (spaceext::is_host() && spaceext::in_space()) {
         auto r = roster();
         if (r != g_roster || now - g_last_state > 5.0) { // a player joined or left; and a safety net
             g_roster = r;
@@ -1444,6 +1450,19 @@ static bool init(const SkHost* h, SkMod* m)
     a_AddMoney = H->sym("Simulator::cEmpire::AddMoney");
     return a_TakeDamage && a_PlayerUFOGet && a_PlayerEmpire && a_PlayerEmpireID && a_AddMoney;
 }
+
+// BUG-1680: clear sticky Space Rivals flag when switching to a non-Space stage so Cell/Creature/Tribe/Civ
+// Together worlds never inherit spaceext::rivals() == true.
+LIFECYCLE_HOOK("space_rivalry.world", lifecycle::kWorldChange, -34,
+               [](const lifecycle::Ctx& c) {
+                   if (c.to_stage >= 0 && c.to_stage != stage_epoch::index_of(modes::kSpace)) {
+                       spaceext::set_rivals(false);
+                       g_kept_rivals = false;
+                       g_rivals_sync_pending = false;
+                       g_rivals_sync_rels.clear();
+                   }
+               },
+               false);
 
 static bool reg = spaceext::add({.name = "rivalry",
                                  .kind_lo = 50,

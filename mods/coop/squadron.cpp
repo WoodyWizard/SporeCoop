@@ -436,6 +436,30 @@ static int SK_THISCALL h_TakeDamage(void* combat, float dmg, uint32_t pol, int t
     return o_TakeDamage(combat, dmg, pol, type, dir, attacker);
 }
 
+// BUG-1673: verify that (target - kLoco) is actually a listed game object before calling virtual methods on it,
+// preventing misaligned memory dereferences when a Space NPC fires at a non-UFO target (city, building, turret, creature).
+static bool g_shot_target_listed_fix = true;
+COOP_FIX("fleet.shot_target_listed", "BUG-1673", g_shot_target_listed_fix,
+         "space: verify non-UFO shot targets are listed game objects before calling virtual methods");
+static bool shot_target_listed(void* t)
+{
+    if (!g_shot_target_listed_fix)
+        return !IsBadReadPtr(t, 0x40) && in_image(*(uintptr_t*)t);
+    static uint64_t frame = ~0ull;
+    static std::unordered_map<void*, bool> cache;
+    uint64_t f = H ? H->frame_index() : 0;
+    if (f != frame) {
+        frame = f;
+        cache.clear();
+    }
+    auto it = cache.find(t);
+    if (it != cache.end())
+        return it->second;
+    bool ok = !IsBadReadPtr(t, 0x40) && in_image(*(uintptr_t*)t) && game::listed(t);
+    cache[t] = ok;
+    return ok;
+}
+
 // BUG-0677 (host): a shot one of the listed NPC ships made
 static void ship_fired(void* tool, void* u, const float* aim, int dp, int a5, void* target)
 {
@@ -467,8 +491,7 @@ static void ship_fired(void* tool, void* u, const float* aim, int dp, int a5, vo
             s.tkind = 2;
             s.tid = (uint16_t)owner;
             s.tpos = pos_of(t);
-        } else if (!IsBadReadPtr(t, 0x40) && in_image(*(uintptr_t*)t) && game::object_alive(t) &&
-                   game::object_position(t, s.tpos)) {
+        } else if (shot_target_listed(t) && game::object_alive(t) && game::object_position(t, s.tpos)) {
             s.tkind = 3;
             s.tnoun = game::noun_id(t);
         } else
@@ -1710,7 +1733,37 @@ void on_session_end()
     g_seen_models.clear();
     g_unknown_logged.clear();
 }
+static void on_world_change()
+{
+    // BUG-1674: clear raw UFO pointers on genuine world/stage change without calling destroy_mirror
+    // (old world objects may already be freed by the game).
+    g_mirrors.clear();
+    g_mirror_of.clear();
+    g_hid.clear();
+    g_hid_rev.clear();
+    g_ship_shots.clear();
+    g_shot_counts.clear();
+    g_ship_shots_in.clear();
+    g_hold_mirror = 0xFFFF;
+    g_stale_puppet = nullptr;
+    modes::space_retired_clear("world change");
+    g_cycle_ids.clear();
+    g_rx.reset();
+    g_drop_left = 0;
+    g_role = squadron_logic::FleetRole::None;
+    g_leader = squadron_logic::kNoLeader;
+    g_cur_place = {};
+    g_released_ufos.clear();
+    g_seen_models.clear();
+    g_unknown_logged.clear();
+}
 LIFECYCLE_HOOK("squadron.session", lifecycle::kSessionEnd, -42, [](const lifecycle::Ctx&) { on_session_end(); }, true); // C2 (BUG-1141): end_session
+LIFECYCLE_HOOK("squadron.world", lifecycle::kWorldChange, -42,
+               [](const lifecycle::Ctx& c) {
+                   if (c.from_stage >= 0)
+                       on_world_change();
+               },
+               true); // BUG-1674: drop raw UFO/mirror pointers across world loads
 SESSION_STATE(
     "squadron.cache", nullptr,
     [] {

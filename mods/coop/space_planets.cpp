@@ -192,15 +192,30 @@ static void host_tick(double now)
 static bool g_away_fix = true;
 COOP_FIX("space.colony_spice_away", "BUG-0822", g_away_fix,
          "space: shared colony spice a guest collects while the host is in an editor is taken from the host's colony too");
+// BUG-1682: delta-based K_SPICE_TAKEN + Guest-to-Guest apply while Host is away in Editor/GA (prevents 2x-3x spice dupe
+// and concurrent absolute-value overwrites). Optional trailing tag 0xD1 + f32[n] taken deltas keeps wire compatibility.
+static bool g_spice_delta_fix = true;
+COOP_FIX("space.colony_spice_delta", "BUG-1682", g_spice_delta_fix,
+         "space: apply K_SPICE_TAKEN by delta and relay to other guests immediately even while the host is in an editor");
+static constexpr uint8_t kDeltaTag = 0xD1;
+
 struct Taken {
     uint8_t origin;
     uint32_t pol, id, epoch;
     std::vector<float> left;
+    bool has_delta = false;
+    std::vector<float> delta;
 };
 static std::vector<Taken> g_taken_wait;
 static uint32_t g_taken_queued, g_taken_late, g_taken_stale;
 
-static void apply_taken(const Taken& t)
+struct GuestColony {
+    std::vector<float> last;  // the cities' values after our last write or check
+    double pending_until = 0; // a collection was sent: only lower host values are written until then
+};
+static std::map<uint32_t, GuestColony> g_gc;
+
+static void apply_taken(const Taken& t, bool is_host_side = true)
 {
     if (t.pol != player_pol())
         return;
@@ -208,21 +223,35 @@ static void apply_taken(const Taken& t)
     uint32_t id = t.id;
     const std::vector<float>& left = t.left;
     g_taken_rx++;
-    for (auto& c : colonies(t.pol, true)) {
+    for (auto& c : colonies(t.pol, is_host_side)) {
         if (c.id != id || c.cities.size() != left.size())
             continue;
         float took = 0;
-        for (size_t i = 0; i < left.size(); i++)
-            if (std::isfinite(left[i]) && left[i] >= 0 && left[i] < *c.cities[i] - kEps) {
-                took += *c.cities[i] - left[i];
-                *c.cities[i] = left[i]; // the game's own pickup update follows (the active planet)
+        for (size_t i = 0; i < left.size(); i++) {
+            float cur = std::isfinite(*c.cities[i]) ? *c.cities[i] : 0.f;
+            if (g_spice_delta_fix && t.has_delta && i < t.delta.size() && std::isfinite(t.delta[i]) &&
+                t.delta[i] > kEps && t.delta[i] < 1e6f) {
+                float nxt = std::max(0.f, cur - t.delta[i]);
+                took += cur - nxt;
+                *c.cities[i] = nxt;
+            } else if (std::isfinite(left[i]) && left[i] >= 0 && left[i] < cur - kEps) {
+                took += cur - left[i];
+                *c.cities[i] = left[i]; // legacy peer fallback
             }
+        }
+        if (!is_host_side) {
+            auto& gc = g_gc[c.id];
+            gc.last.resize(c.cities.size());
+            for (size_t i = 0; i < c.cities.size(); i++)
+                gc.last[i] = *c.cities[i];
+        }
         if (took > 0) {
             g_taken_applied++;
             H->log(M, SK_INFO, "space planets: player %u collected %.0f spice of colony %08X: taken here too", origin, took, id);
         }
     }
-    g_last_send = -100; // the new values go out now
+    if (is_host_side)
+        g_last_send = -100; // the new values go out now
 }
 
 static bool read_taken(uint8_t origin, net::Reader& r, Taken& t)
@@ -234,6 +263,20 @@ static bool read_taken(uint8_t origin, net::Reader& r, Taken& t)
     t.pol = msg.pol;
     t.id = msg.id;
     t.left = std::move(msg.left);
+    t.has_delta = false;
+    t.delta.clear();
+    if (r.left() >= 1 + t.left.size() * 4) {
+        uint8_t tag = r.u8();
+        if (tag == kDeltaTag) {
+            t.delta.reserve(t.left.size());
+            for (size_t i = 0; i < t.left.size(); i++)
+                t.delta.push_back(r.f32());
+            if (r.ok())
+                t.has_delta = true;
+            else
+                t.delta.clear();
+        }
+    }
     t.epoch = spaceext::world_epoch();
     return true;
 }
@@ -251,16 +294,11 @@ static void taken_wait_tick()
             continue;
         }
         g_taken_late++;
-        apply_taken(t);
+        apply_taken(t, true);
     }
 }
 
 // ---- guest
-struct GuestColony {
-    std::vector<float> last;  // the cities' values after our last write or check
-    double pending_until = 0; // a collection was sent: only lower host values are written until then
-};
-static std::map<uint32_t, GuestColony> g_gc;
 static double g_last_check = -100;
 static uint32_t g_rx, g_written, g_taken_tx;
 // BUG-1039: g_gc lived for the whole session: after another Space world (a rejoin or a load of the host's save) or a
@@ -299,14 +337,23 @@ static void guest_check(double now, bool force = false)
         GuestColony& g = it->second;
         bool took = false;
         std::vector<float> v;
+        std::vector<float> deltas;
         for (size_t i = 0; i < c.cities.size(); i++) {
-            v.push_back(*c.cities[i]);
-            if (std::isfinite(v[i]) && v[i] < g.last[i] - 0.5f) // taken out by this game (not our write)
+            float cur = *c.cities[i];
+            v.push_back(cur);
+            float d = (std::isfinite(cur) && std::isfinite(g.last[i]) && cur < g.last[i] - 0.5f) ? (g.last[i] - cur) : 0.f;
+            deltas.push_back(d);
+            if (d > 0.f) // taken out by this game (not our write)
                 took = true;
         }
         if (took) {
             net::Writer w;
             wire::space_planets::SpiceTaken{pol, c.id, v}.write(w);
+            if (g_spice_delta_fix) {
+                w.u8(kDeltaTag);
+                for (float d : deltas)
+                    w.f32(d);
+            }
             spaceext::send(K_SPICE_TAKEN, w);
             g_taken_tx++;
             g.pending_until = now + kPendingHold;
@@ -616,7 +663,12 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
     else if (kind == K_SPICE_TAKEN && spaceext::is_host()) {
         Taken t;
         if (read_taken(origin, r, t))
-            apply_taken(t);
+            apply_taken(t, true);
+    } else if (kind == K_SPICE_TAKEN && !spaceext::is_host() && g_spice_delta_fix && origin != spaceext::my_id()) {
+        // BUG-1682: apply another guest's relayed K_SPICE_TAKEN immediately (prevents 2x-3x spice dupe while host is in editor).
+        Taken t;
+        if (read_taken(origin, r, t))
+            apply_taken(t, false);
     }
 }
 
