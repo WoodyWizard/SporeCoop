@@ -774,6 +774,199 @@ static void test_replay_detector_and_goal_clamp()
     CHECK(decoded.goal.count == wa::kMaxGoalCount);
 }
 
+static void test_peer_election_without_host()
+{
+    printf("adventure: deterministic PeerElection without Host & failover (BUG-1653)\n");
+    using namespace adventure;
+    PeerElection el;
+    wire::Key3 m1{{0x1111u, 0x366A930Du, 0x408A0000u}};
+    wire::Key3 m2{{0x2222u, 0x366A930Du, 0x408A0000u}};
+    wire::Key3 empty{{0, 0, 0}};
+
+    CHECK(el.join(1, empty) == kNoLeader);
+    CHECK(el.leader_of(m1) == kNoLeader);
+
+    // Guest 2 joins first, then Guest 1 joins -> lowest peer_id (1) deterministically wins without Host
+    CHECK(el.join(2, m1) == 2);
+    CHECK(el.join(1, m1) == 1);
+    CHECK(el.leader_of(m1) == 1);
+    auto mem = el.members_of(m1);
+    CHECK(mem.size() == 2 && mem[0] == 1 && mem[1] == 2);
+
+    // Host (0) joins same mission -> Host always takes priority
+    CHECK(el.join(0, m1) == 0);
+    CHECK(el.leader_of(m1) == 0);
+
+    // Host leaves -> Guest 1 deterministically regains leadership
+    wire::Key3 old_k;
+    CHECK(el.leave(0, &old_k) && old_k == m1);
+    CHECK(el.leader_of(m1) == 1);
+
+    // Guest 1 moves to mission m2 -> Guest 2 becomes leader of m1, Guest 1 leads m2
+    CHECK(el.join(1, m2) == 1);
+    CHECK(el.leader_of(m1) == 2);
+    CHECK(el.leader_of(m2) == 1);
+    wire::Key3 g1;
+    CHECK(el.group_of(1, g1) && g1 == m2);
+
+    // Guest 2 leaves m1 -> empty
+    CHECK(el.leave(2, &old_k) && old_k == m1);
+    CHECK(el.leader_of(m1) == kNoLeader);
+    CHECK(!el.leave(2));
+}
+
+static void test_delta_goals_uncredit_and_deaths()
+{
+    printf("adventure: delta goals, UncreditGoal, & concurrent same-obj_id deaths (BUG-1653/1670)\n");
+    using namespace adventure;
+    namespace wa = wire::adventure;
+
+    wire::Key3 mission{{0xBEEFu, 0x366A930Du, 0x408A0000u}};
+    HostJournal hj;
+    hj.start_run(mission, 0x1234u, 0);
+
+    // Two concurrent +1 goal credits on slot 0 (required 3) accumulate to 2 instead of collapsing to 1
+    wa::GoalData g0{0, 0, 1, 7, 0, 1, 0, 3};
+    const JournalEntry* e1 = hj.commit_goal_delta(g0, 1);
+    CHECK(e1 != nullptr && e1->seq == 1 && e1->kind == EntryKind::Goal && e1->goal.count == 1);
+    const JournalEntry* e2 = hj.commit_goal_delta(g0, 1);
+    CHECK(e2 != nullptr && e2->seq == 2 && e2->kind == EntryKind::Goal && e2->goal.count == 2);
+
+    // UncreditGoal (-1) decrements 2 -> 1 as EntryKind::GoalUncredit
+    const JournalEntry* e3 = hj.commit_goal_delta(g0, -1);
+    CHECK(e3 != nullptr && e3->seq == 3 && e3->kind == EntryKind::GoalUncredit && e3->goal.count == 1);
+
+    // Uncrediting below 0 clamps to 0 and second -1 is a no-op
+    const JournalEntry* e4 = hj.commit_goal_delta(g0, -1);
+    CHECK(e4 != nullptr && e4->seq == 4 && e4->kind == EntryKind::GoalUncredit && e4->goal.count == 0);
+    CHECK(hj.commit_goal_delta(g0, -1) == nullptr);
+
+    // Concurrent same-obj_id deaths accumulate via commit_death_delta
+    const JournalEntry* d1 = hj.commit_death_delta(0x9999u, 1);
+    CHECK(d1 != nullptr && d1->seq == 5 && d1->kind == EntryKind::Death && d1->deaths == 1);
+    const JournalEntry* d2 = hj.commit_death_delta(0x9999u, 1);
+    CHECK(d2 != nullptr && d2->seq == 6 && d2->kind == EntryKind::Death && d2->deaths == 2);
+
+    // GuestJournal replays Goal, Goal, GoalUncredit, GoalUncredit, Death, Death in strict seq order
+    GuestJournal gj;
+    CHECK(gj.on_welcome(mission, 0x1234u, 0, 3, 6));
+    for (const auto& entry : hj.entries_after(0))
+        gj.enqueue(entry);
+
+    auto a1 = gj.next_action(0, 3);
+    CHECK(a1.kind == GuestJournal::ActionKind::ApplyGoal && a1.entry.goal.count == 1);
+    auto a2 = gj.next_action(0, 3);
+    CHECK(a2.kind == GuestJournal::ActionKind::ApplyGoal && a2.entry.goal.count == 2);
+    auto a3 = gj.next_action(0, 3);
+    CHECK(a3.kind == GuestJournal::ActionKind::ApplyGoalUncredit && a3.entry.goal.count == 1);
+    auto a4 = gj.next_action(0, 3);
+    CHECK(a4.kind == GuestJournal::ActionKind::ApplyGoalUncredit && a4.entry.goal.count == 0);
+    auto a5 = gj.next_action(0, 3);
+    CHECK(a5.kind == GuestJournal::ActionKind::ApplyDeath && a5.entry.deaths == 1);
+    auto a6 = gj.next_action(0, 3);
+    CHECK(a6.kind == GuestJournal::ActionKind::ApplyDeath && a6.entry.deaths == 2);
+    CHECK(gj.next_action(0, 3).kind == GuestJournal::ActionKind::None);
+}
+
+static void test_guest_pause_abort_and_respawn()
+{
+    printf("adventure: Guest Pause Abort (4->6) & GuestRespawnState (BUG-1653/1670)\n");
+    using namespace adventure;
+
+    // Play-mode local failure (3 -> 6) is held while run active without leader outcome
+    CHECK(should_hold_guest_state_ex(3, 6, true, false));
+    // Pause-menu explicit Abort (4 -> 6) is NOT held so guest can exit cleanly
+    CHECK(!should_hold_guest_state_ex(4, 6, true, false));
+    // Leader outcome received -> never held
+    CHECK(!should_hold_guest_state_ex(3, 6, true, true));
+
+    // Teammate revive within 4 m after 0.5 s + 3 s grace window
+    GuestRespawnState rs;
+    float p[3] = {10.f, 20.f, 30.f};
+    CHECK(!rs.is_protected(10.0));
+    CHECK(rs.on_lethal_hit(10.0, p));
+    CHECK(!rs.on_lethal_hit(10.1, p)); // already downed
+    CHECK(rs.is_protected(10.2));
+    CHECK(rs.tick(10.3, 2.0f) == GuestRespawnState::Event::None); // < 0.5 s delay
+    CHECK(rs.tick(10.6, 5.0f) == GuestRespawnState::Event::None); // > 4 m away
+    CHECK(rs.tick(10.7, 3.5f) == GuestRespawnState::Event::RevivedByTeammate);
+    CHECK(!rs.downed);
+    CHECK(rs.is_protected(12.5));  // inside 3 s grace
+    CHECK(!rs.is_protected(14.0)); // grace expired
+
+    // Auto-respawn after 5 s when no teammate is near
+    CHECK(rs.on_lethal_hit(20.0, p));
+    CHECK(rs.tick(24.9, 50.f) == GuestRespawnState::Event::None);
+    CHECK(rs.tick(25.0, 50.f) == GuestRespawnState::Event::RespawnAtSpawn);
+    CHECK(!rs.downed && rs.is_protected(27.0) && !rs.is_protected(28.5));
+}
+
+static void test_ext_wire_codecs()
+{
+    printf("adventure: extended wire codecs (BUG-1653/1670)\n");
+    using namespace adventure::ext;
+    wire::Key3 mission{{0x12345678u, 0x366A930Du, 0x408A0000u}};
+    wire::adventure::RunHeader hdr{mission, 0xABCDu};
+
+    {
+        Presence pr{1, 3, mission, mission, "Test Adventure"};
+        check_roundtrip_and_prefixes(pr);
+    }
+    {
+        LeaderInfo li{mission, 1, 3};
+        check_roundtrip_and_prefixes(li);
+    }
+    {
+        RelayEnvelope env{2, 1, 17, 1, {0xDE, 0xAD, 0xBE, 0xEF}};
+        check_roundtrip_and_prefixes(env);
+    }
+    {
+        ProposeDelta pd{hdr, {0, 1, 1, 7, 0, 2, 0, 5}, -1};
+        check_roundtrip_and_prefixes(pd);
+        // Zero delta rejected
+        pd.delta = 0;
+        auto b = encode_msg(pd);
+        net::Reader r(b.data(), b.size());
+        ProposeDelta out;
+        CHECK(!out.read(r));
+    }
+    {
+        Uncredit uc{hdr, 7, {0, 1, 0, 7, 0, 1, 0, 5}};
+        check_roundtrip_and_prefixes(uc);
+    }
+    {
+        DeathDelta dd{hdr, 0x55AAu, 1, 1};
+        check_roundtrip_and_prefixes(dd);
+    }
+    {
+        PropEvent ev{hdr, PROP_GATE_OPEN, 0x1111u, 4, {1.f, 2.f, 3.f}, 50.f, 100.f, 2, 0x2222u};
+        check_roundtrip_and_prefixes(ev);
+    }
+    {
+        AbilityFx fx{hdr, AB_POISON_DOT, 777u, 3, 0x1Fu, 6.f, 12.f, {1.f, 0.f, 0.f}};
+        check_roundtrip_and_prefixes(fx);
+    }
+    {
+        TimeSync ts1{hdr, TIME_PAUSE, 1};
+        check_roundtrip_and_prefixes(ts1);
+        TimeSync ts2{hdr, TIME_SPEED, 2};
+        check_roundtrip_and_prefixes(ts2);
+        // Out-of-range speed rejected
+        TimeSync bad{hdr, TIME_SPEED, 5};
+        auto b = encode_msg(bad);
+        net::Reader r(b.data(), b.size());
+        TimeSync out;
+        CHECK(!out.read(r));
+    }
+    {
+        VehicleBatch vb;
+        vb.hdr = hdr;
+        vb.time_ms = 42000;
+        vb.vehicles.push_back({901u, 0xFACEu, 5, {10.f, 20.f, 30.f}, {0.f, 0.f, 0.f, 1.f}, 80.f, 100.f, 0});
+        check_roundtrip_and_prefixes(vb);
+    }
+}
+
 int main()
 {
     test_marker_sig();
@@ -788,6 +981,10 @@ int main()
     test_should_guest_restart_for_new_run();
     test_actor_holding_flag_and_anim_batch();
     test_replay_detector_and_goal_clamp();
+    test_peer_election_without_host();
+    test_delta_goals_uncredit_and_deaths();
+    test_guest_pause_abort_and_respawn();
+    test_ext_wire_codecs();
     printf(g_fail ? "adventure_tests: FAILED (%d)\n" : "adventure_tests: ALL OK\n", g_fail);
     return g_fail ? 1 : 0;
 }
