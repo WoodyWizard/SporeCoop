@@ -752,6 +752,7 @@ static void SK_THISCALL h_DestroyCity(void* self, void* city, uint32_t attacker_
             return;
         }
     }
+    spaceext::notify_city_destroyed(city, attacker_pol);
     o_DestroyCity(self, city, attacker_pol);
 }
 

@@ -194,4 +194,9 @@ void star_transfer_internal_push(bool on);
 void notify_raider_rally(uint32_t planet_id, const float pos[3]);
 void replay_raider_rally(uint32_t planet_id, const float pos[3]);
 
+// BUG-1668 (spacecoop.cpp / space_rivals.cpp / squadron.cpp):
+// Space player weapon damage to cities/buildings/turrets/creatures, Gravitation Wave DestroyCity, and player FX visuals.
+void notify_city_destroyed(void* city, uint32_t attacker_pol);
+void notify_player_fire_fx(uint32_t place, uint32_t tool_inst, const float aim[3], int dp, int a5);
+
 } // namespace spaceext

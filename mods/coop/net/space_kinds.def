@@ -99,6 +99,7 @@ KIND(95, spacecoop, ADV_MISSION,   Any)
 KIND(96, spacecoop, MISSION_CLAIM, Any)
 KIND(97, spacecoop, SUPERWEAPON,   Any)
 KIND(98, spacecoop, PLACE_OBJECT,  Any)
+KIND(99, spacecoop, WORLD_COMBAT,  Any)
 KIND(102, spacecoop, ESCORT_STATE, Any)
 
 #undef FEATURE

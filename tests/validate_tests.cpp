@@ -1483,7 +1483,8 @@ static void test_manifest()
         // K_SOLAR_ORBITS 84 / K_ADV_MISSION 95 / K_MISSION_CLAIM 96 (0.8.5.6), K_PLACE_COLONY 62 (0.8.6),
         // K_ARMADA_WAVE 23 / K_KEPT_MIRRORS 63 / K_ESCORT_STATE 102 (0.8.7)
         bool added = (t == 90 || t == 14 || t == 15 || t == 82 || t == 35 || t == 83 || t == 84 || t == 95 || t == 96 ||
-                      t == 62 || t == 23 || t == 63 || t == 97 || t == 98 || t == 102 || t == 36 || t == 37 || t == 38) &&
+                      t == 62 || t == 23 || t == 63 || t == 97 || t == 98 || t == 99 || t == 102 || t == 36 || t == 37 ||
+                      t == 38) &&
                      golden0714::space_dir(u) == SpaceDir::Unknown;
         if (space_dir(u) != golden0714::space_dir(u) && !added) {
             printf("  space kind %d: direction %d, 0.7.14 %d\n", t, (int)space_dir(u), (int)golden0714::space_dir(u));

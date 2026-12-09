@@ -43,7 +43,27 @@ static const SkHost* H;
 static SkMod* M;
 static Ctx C;
 static bool g_ok;
-static uintptr_t a_GetAllUFOs, a_TakeDamage, a_FireTool, a_SpawnUFO, a_PlayerUFOGet, a_PlayerEmpireID;
+static uintptr_t a_GetAllUFOs, a_TakeDamage, a_FireTool, a_SpawnUFO, a_PlayerUFOGet, a_PlayerEmpireID, a_ToolLoad;
+static bool g_player_fx_fix = true;
+COOP_FIX("fleet.player_fx", "BUG-1668", g_player_fx_fix,
+         "space: render partner player weapon and shield visuals on their ship puppet");
+static bool g_replaying_player_fx = false;
+CALL_GUARD("squadron.replaying_player_fx", g_replaying_player_fx);
+static std::unordered_map<uint32_t, void*> g_fx_tools;
+static double g_last_player_fx_at = -100.0;
+static uint32_t g_last_player_fx_tool = 0;
+[[maybe_unused]] static uint32_t g_player_fx_tx, g_player_fx_rx;
+
+static void clear_fx_tools(bool release)
+{
+    if (release) {
+        for (auto& [k, ptr] : g_fx_tools) {
+            if (ptr && !IsBadReadPtr(ptr, 4))
+                skg::vcall<uint32_t>(ptr, 1); // Release
+        }
+    }
+    g_fx_tools.clear();
+}
 
 // ---- cGameDataUFO (docs/re/space.md) ----
 // kNextPos / kDest are not read yet: kept as the known layout (A4: [[maybe_unused]])
@@ -372,6 +392,8 @@ static bool is_own_posse(void* u)
 
 static int SK_THISCALL h_TakeDamage(void* combat, float dmg, uint32_t pol, int type, const float* dir, void* attacker)
 {
+    if (g_replaying_player_fx)
+        return 0;
     void* u = (uint8_t*)combat - kCombat;
     if (in_space())
         dmg = party_hit(u, attacker ? (uint8_t*)attacker - kCombat : nullptr, dmg);
@@ -536,15 +558,30 @@ static int SK_THISCALL h_FireTool(void* mgr, void* tool, void* owner, const floa
     // the partners' ships here are Defender UFOs: their AI shot at every hostile ship in range on
     // its own (pirates near the guest's puppet died on the host while the guest did not fire);
     // only the partner's real shots count (MSG_UFO_HIT)
-    if (owner && in_space() &&
+    if (owner && in_space() && !g_replaying_player_fx &&
         ((C.puppet_owner && C.puppet_owner((uint8_t*)owner - kLoco) >= 0) || modes::space_retired((uint8_t*)owner - kLoco) ||
          g_escort_mirror_of.count((uint8_t*)owner - kLoco))) {
         g_puppet_shots++;
         return 0;
     }
     int r = o_FireTool(mgr, tool, owner, aim, dp, a5, target, show);
-    if ((r & 0xFF) && owner) // BUG-0677
-        ship_fired(tool, (uint8_t*)owner - kLoco, aim, dp, a5, target);
+    if ((r & 0xFF) && owner) { // BUG-0677 / BUG-1668
+        void* u = (uint8_t*)owner - kLoco;
+        ship_fired(tool, u, aim, dp, a5, target);
+        if (g_player_fx_fix && !g_replaying_player_fx && u == player_ufo() && tool && aim && in_space() && C.sess &&
+            C.sess->connected() && !IsBadReadPtr(tool, 0x10) && !IsBadReadPtr(aim, 12) && net::finite3(aim)) {
+            const uint32_t* key = skg::vcall<const uint32_t*>(tool, 0x18 / 4);
+            uint32_t tid = (key && !IsBadReadPtr(key, 4)) ? key[0] : 0u;
+            double now = H->time_seconds();
+            uint32_t place = C.my_place ? C.my_place().world : 0u;
+            if (tid && place && (now - g_last_player_fx_at >= 0.065 || tid != g_last_player_fx_tool)) {
+                g_last_player_fx_at = now;
+                g_last_player_fx_tool = tid;
+                g_player_fx_tx++;
+                spaceext::notify_player_fire_fx(place, tid, aim, dp, a5);
+            }
+        }
+    }
     // BUG-0477: the host's Civ shots go to the guests; BUG-0530: FireTool's al tells whether a shot left
     civ::fire_observed(tool, owner, aim, target, (r & 0xFF) != 0);
     civ::fire_local(owner, (uintptr_t)__builtin_return_address(0), (r & 0xFF) != 0);
@@ -698,6 +735,7 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_PlayerEmpireID = H->sym("Simulator::GetPlayerEmpireID");
     a_ToolMgrGet = H->sym("Simulator::cToolManager::Get");          // BUG-0677
     a_ToolMouseUp = H->sym("Simulator::cToolManager::OnMouseUp");
+    a_ToolLoad = H->sym("Simulator::cToolManager::LoadTool");       // BUG-1668
     g_ok = a_GetAllUFOs && a_TakeDamage && a_FireTool && a_SpawnUFO && a_PlayerUFOGet && a_PlayerEmpireID;
     if (!g_ok) {
         H->log(M, SK_WARN, "squadron: symbols missing, space co-op disabled");
@@ -1945,6 +1983,7 @@ void on_session_end()
     g_seen_models.clear();
     g_unknown_logged.clear();
     clear_escort_mirrors(true);
+    clear_fx_tools(true);
 }
 static void on_world_change()
 {
@@ -1970,6 +2009,41 @@ static void on_world_change()
     g_seen_models.clear();
     g_unknown_logged.clear();
     clear_escort_mirrors(false);
+    clear_fx_tools(false);
+}
+
+bool replaying_player_fx() { return g_replaying_player_fx; }
+void* puppet_of(uint8_t id) { return C.puppet_of ? C.puppet_of(id) : nullptr; }
+
+void replay_player_fx(uint8_t origin, uint32_t place, uint32_t tool_inst, const float aim[3], int dp, int a5)
+{
+    if (!g_player_fx_fix || !in_space() || !o_FireTool || !a_ToolMgrGet || !a_ToolLoad || !tool_inst || !aim ||
+        !net::finite3(aim))
+        return;
+    if (!C.my_place || C.my_place().world != place)
+        return;
+    void* pup = C.puppet_of ? C.puppet_of(origin) : nullptr;
+    if (!pup || !live(pup))
+        return;
+    void* mgr = skg::cdecl_call<void*>(a_ToolMgrGet);
+    if (!mgr)
+        return;
+    void* tool = nullptr;
+    auto it = g_fx_tools.find(tool_inst);
+    if (it != g_fx_tools.end()) {
+        tool = it->second;
+    } else if (g_fx_tools.size() < 64) {
+        uint32_t key[3] = {tool_inst, 0x00B1B104u, 0x30608F0Bu};
+        if (thiscall<uint8_t>(a_ToolLoad, mgr, key, &tool) && tool)
+            g_fx_tools[tool_inst] = tool;
+        else
+            tool = nullptr;
+    }
+    if (!tool || IsBadReadPtr(tool, 0x20))
+        return;
+    g_player_fx_rx++;
+    callguard::Hold fx(g_replaying_player_fx);
+    o_FireTool(mgr, tool, (uint8_t*)pup + kLoco, aim, dp, a5, nullptr, 1);
 }
 LIFECYCLE_HOOK("squadron.session", lifecycle::kSessionEnd, -42, [](const lifecycle::Ctx&) { on_session_end(); }, true); // C2 (BUG-1141): end_session
 LIFECYCLE_HOOK("squadron.world", lifecycle::kWorldChange, -42,

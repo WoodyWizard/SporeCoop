@@ -65,6 +65,7 @@ enum Kind : uint8_t {
     K_MISSION_CLAIM = 96,
     K_SUPERWEAPON = 97,
     K_PLACE_OBJECT = 98,
+    K_WORLD_COMBAT = 99,
     K_ESCORT_STATE = 102
 };
 
@@ -2684,6 +2685,97 @@ static std::unordered_map<uint32_t, std::vector<QueuedPlaceObj>> g_pending_place
 static std::unordered_map<uint32_t, std::array<float, 3>> g_pending_monoliths;
 [[maybe_unused]] static uint32_t g_sw_tx, g_sw_rx, g_po_tx, g_po_rx;
 
+// BUG-1668: Space player weapon damage to cities/buildings/turrets/creatures (via cCombatant::TakeDamage),
+// Gravitation Wave / lethal DestroyCity, and world-view colony ops (cSimulatorSpaceGame::HandleMessage 0x0100B730).
+enum WorldCombatOp : uint8_t { WC_DAMAGE = 1, WC_DESTROY_CITY = 2, WC_COLONY_OP = 3, WC_PLAYER_FX = 4 };
+static bool g_world_combat_fix = true;
+COOP_FIX("space.world_combat", "BUG-1668", g_world_combat_fix,
+         "space: sync player weapon damage to cities/buildings/turrets/creatures, DestroyCity, and world-view colony ops");
+using CombatantDamage_t = int(SK_THISCALL*)(void*, float, uint32_t, int, const float*, void*);
+using SpaceGameMsg_t = uint32_t(SK_THISCALL*)(void*, uint32_t, int*);
+static CombatantDamage_t o_CombatantDamage;
+static SpaceGameMsg_t o_SpaceGameMsg;
+static uintptr_t a_DestroyCity;
+static bool g_applying_combat = false;
+CALL_GUARD("spacecoop.applying_combat", g_applying_combat);
+[[maybe_unused]] static uint32_t g_wc_tx, g_wc_rx;
+static uint32_t active_planet_id_now();
+
+static int SK_THISCALL h_CombatantDamage(void* combat, float dmg, uint32_t pol, int type, const float* dir,
+                                         void* attacker)
+{
+    if (in_space() && connected() && squadron::replaying_player_fx())
+        return 0; // cosmetic partner FX never deals local damage
+    int ret = o_CombatantDamage(combat, dmg, pol, type, dir, attacker);
+    if (!g_world_combat_fix || g_applying_combat || !in_space() || !connected() || !(dmg > 0.f) || !std::isfinite(dmg))
+        return ret;
+    if (!combat || !skg::readable(combat, 0x40))
+        return ret;
+    void* obj = skg::vcall<void*>(combat, 0x0C / 4);
+    if (!obj || !skg::readable(obj, 0x28))
+        return ret;
+    uintptr_t off = (uintptr_t)combat - (uintptr_t)obj;
+    if (off == 0 || off > 0x800 || off == kCombat)
+        return ret; // kCombat (0x508) is cGameDataUFO, synced by squadron.cpp
+    void* u = my_ufo();
+    uint32_t me_pol = player_pol();
+    bool from_me = (attacker && u && (attacker == (uint8_t*)u + kCombat || attacker == u)) ||
+                   (!attacker && me_pol != 0xFFFFFFFFu && pol == me_pol);
+    if (!from_me)
+        return ret;
+    uint32_t pid = active_planet_id_now();
+    uint32_t noun = game::noun_id(obj);
+    net::Vec3 pos;
+    if (!pid || !noun || !game::object_position(obj, pos))
+        return ret;
+    float d3[3] = {0.f, 0.f, 0.f};
+    if (dir && skg::readable(dir, 12) && net::finite3(dir)) {
+        d3[0] = dir[0]; d3[1] = dir[1]; d3[2] = dir[2];
+    }
+    net::Writer w;
+    w.u8(WC_DAMAGE);
+    w.u32(pid);
+    w.u32(noun);
+    w.u16((uint16_t)off);
+    w.f32(pos.x); w.f32(pos.y); w.f32(pos.z);
+    w.f32(dmg);
+    w.u32((uint32_t)type);
+    w.f32(d3[0]); w.f32(d3[1]); w.f32(d3[2]);
+    send(K_WORLD_COMBAT, w);
+    g_wc_tx++;
+    return ret;
+}
+
+static uint32_t SK_THISCALL h_SpaceGameMsg(void* sg, uint32_t msg, int* data)
+{
+    bool is_col_op = (msg == 0x035DA7E9u || msg == 0x035EEE4Du || msg == 0x03E7DE8Fu || msg == 0x03E7DE95u);
+    uint32_t pid = 0, noun = 0;
+    net::Vec3 pos{};
+    bool captured = false;
+    if (is_col_op && g_world_combat_fix && !g_applying_combat && in_space() && connected() && sg &&
+        skg::readable(sg, 0x20)) {
+        void* target = F<void*>(sg, 0x18);
+        if (target && skg::readable(target, 0x28)) {
+            pid = active_planet_id_now();
+            noun = game::noun_id(target);
+            if (pid && noun && game::object_position(target, pos))
+                captured = true;
+        }
+    }
+    uint32_t res = o_SpaceGameMsg(sg, msg, data);
+    if (captured) {
+        net::Writer w;
+        w.u8(WC_COLONY_OP);
+        w.u32(pid);
+        w.u32(msg);
+        w.u32(noun);
+        w.f32(pos.x); w.f32(pos.y); w.f32(pos.z);
+        send(K_WORLD_COMBAT, w);
+        g_wc_tx++;
+    }
+    return res;
+}
+
 static void* active_high_lod()
 {
     void* sg = (a_SpaceGamePtr && skg::readable((void*)a_SpaceGamePtr, 4)) ? *(void**)a_SpaceGamePtr : nullptr;
@@ -3563,6 +3655,86 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         }
         break;
     }
+    case K_WORLD_COMBAT: {
+        uint8_t op = r.u8();
+        if (!r.ok() || !g_world_combat_fix || !in_space())
+            break;
+        if (op == WC_DAMAGE) {
+            uint32_t pid = r.u32(), noun = r.u32();
+            uint16_t off = r.u16();
+            net::Vec3 pos{r.f32(), r.f32(), r.f32()};
+            float dmg = r.f32();
+            int type = (int)r.u32();
+            float dir[3] = {r.f32(), r.f32(), r.f32()};
+            if (!r.ok() || !pid || !noun || off == 0 || off > 0x800 || off == kCombat || !(dmg > 0.f) ||
+                !std::isfinite(dmg) || !net::finite3(dir))
+                break;
+            if (spacerivals::is_protected_homeworld_planet(pid))
+                break;
+            uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
+            if (cur_pid != pid)
+                break;
+            void* target = game::find_object(noun, pos, 12.f);
+            if (!target)
+                break;
+            void* tc = (uint8_t*)target + off;
+            if (!skg::readable(tc, 0x40) || skg::vcall<void*>(tc, 0x0C / 4) != target)
+                break;
+            dmg = net::sane_damage(dmg, 100000.f);
+            void* pup = squadron::puppet_of(origin);
+            void* att = (pup && skg::readable(pup, kCombat + 0x40)) ? (uint8_t*)pup + kCombat : nullptr;
+            g_wc_rx++;
+            callguard::Hold cg(g_applying_combat);
+            skg::vcall<int>(tc, 0x18 / 4, dmg, player_pol(), type, dir, att);
+        } else if (op == WC_DESTROY_CITY) {
+            uint32_t pid = r.u32(), noun = r.u32();
+            net::Vec3 pos{r.f32(), r.f32(), r.f32()};
+            uint32_t apol = r.u32();
+            uint8_t is_pl = r.u8();
+            if (!r.ok() || !pid || !noun || !a_DestroyCity || spacerivals::is_protected_homeworld_planet(pid))
+                break;
+            uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
+            if (cur_pid != pid)
+                break;
+            void* hl = active_high_lod();
+            void* city = game::find_object(noun, pos, 25.f);
+            if (hl && city) {
+                g_wc_rx++;
+                callguard::Hold cg(g_applying_combat);
+                thiscall<void>(a_DestroyCity, hl, city, is_pl ? player_pol() : apol);
+            }
+        } else if (op == WC_COLONY_OP) {
+            uint32_t pid = r.u32(), msg = r.u32(), noun = r.u32();
+            net::Vec3 pos{r.f32(), r.f32(), r.f32()};
+            if (!r.ok() || !pid || !noun)
+                break;
+            uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
+            if (cur_pid != pid)
+                break;
+            void* target = game::find_object(noun, pos, 15.f);
+            if (!target)
+                break;
+            g_wc_rx++;
+            callguard::Hold cg(g_applying_combat);
+            if (msg == 0x03E7DE8Fu) { // repair City Hall
+                void* tc = (uint8_t*)target + 0x120;
+                if (skg::readable(tc, 0x40) && skg::vcall<void*>(tc, 0x0C / 4) == target) {
+                    float mhp = skg::vcall<float>(tc, 0x58 / 4);
+                    if (mhp > 0.f && std::isfinite(mhp))
+                        F<float>(tc, 0x38) = mhp;
+                }
+            } else if (msg == 0x035DA7E9u || msg == 0x035EEE4Du || msg == 0x03E7DE95u) {
+                game::destroy_instance(target);
+            }
+        } else if (op == WC_PLAYER_FX) {
+            uint32_t place = r.u32(), tid = r.u32();
+            float aim[3] = {r.f32(), r.f32(), r.f32()};
+            int dp = (int)r.u32(), a5 = (int)r.u32();
+            if (r.ok() && place && tid && net::finite3(aim))
+                squadron::replay_player_fx(origin, place, tid, aim, dp, a5);
+        }
+        break;
+    }
     case K_ESCORT_STATE:
         squadron::on_escort_state(origin, r);
         break;
@@ -3889,6 +4061,11 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
         H->hook_create(M, (void*)pb, (void*)h_PlaceBldg, (void**)&o_PlaceBldg);
     if (uintptr_t pu = S("SporeCoop::Planet_PlaceUberTurret"))
         H->hook_create(M, (void*)pu, (void*)h_PlaceUber, (void**)&o_PlaceUber);
+    a_DestroyCity = S("Simulator::cSimPlanetHighLOD::DestroyCity");
+    if (uintptr_t cd = S("Simulator::cCombatant::TakeDamage"))
+        H->hook_create(M, (void*)cd, (void*)h_CombatantDamage, (void**)&o_CombatantDamage);
+    if (uintptr_t sgm = S("SporeCoop::cSimulatorSpaceGame_HandleMessage"))
+        H->hook_create(M, (void*)sgm, (void*)h_SpaceGameMsg, (void**)&o_SpaceGameMsg);
     H->log(M, SK_INFO, "space co-op: rescue %s, jump %s, missions %s, terraform %s, cargo %s",
            a_AddHealth && a_Destroyed ? "on" : "off", a_TravelSystem && a_GetStarRecord ? "on" : "off",
            a_SetState ? "on" : "off", a_TerraA ? "on" : "off", a_CreateTrading && a_Trading ? "on" : "off");
@@ -4909,5 +5086,42 @@ void replay_raider_rally(uint32_t planet_id, const float pos[3])
         return;
     thiscall<void>(spacecoop::a_MissionSetTarget, m, rec);
     thiscall<void>(spacecoop::a_MissionAccept, m);
+}
+
+void notify_city_destroyed(void* city, uint32_t attacker_pol)
+{
+    if (!spacecoop::g_world_combat_fix || spacecoop::g_applying_combat || !spacecoop::in_space() ||
+        !spacecoop::connected() || !city || !skg::readable(city, 0x28))
+        return;
+    uint32_t pid = spacecoop::active_planet_id_now();
+    uint32_t noun = game::noun_id(city);
+    net::Vec3 pos;
+    if (!pid || !noun || !game::object_position(city, pos))
+        return;
+    uint32_t me_pol = spacecoop::player_pol();
+    net::Writer w;
+    w.u8(spacecoop::WC_DESTROY_CITY);
+    w.u32(pid);
+    w.u32(noun);
+    w.f32(pos.x); w.f32(pos.y); w.f32(pos.z);
+    w.u32(attacker_pol);
+    w.u8((me_pol != 0xFFFFFFFFu && attacker_pol == me_pol) ? 1u : 0u);
+    spacecoop::send(spacecoop::K_WORLD_COMBAT, w);
+    spacecoop::g_wc_tx++;
+}
+
+void notify_player_fire_fx(uint32_t place, uint32_t tool_inst, const float aim[3], int dp, int a5)
+{
+    if (!spacecoop::g_world_combat_fix || !spacecoop::in_space() || !spacecoop::connected() || !place || !tool_inst ||
+        !aim || !net::finite3(aim))
+        return;
+    net::Writer w;
+    w.u8(spacecoop::WC_PLAYER_FX);
+    w.u32(place);
+    w.u32(tool_inst);
+    w.f32(aim[0]); w.f32(aim[1]); w.f32(aim[2]);
+    w.u32((uint32_t)dp);
+    w.u32((uint32_t)a5);
+    spacecoop::send(spacecoop::K_WORLD_COMBAT, w);
 }
 } // namespace spaceext

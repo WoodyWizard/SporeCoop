@@ -222,6 +222,7 @@ payload notes above `enum MsgType`) and in the modules' wire code.
 | 96 | spacecoop | `K_MISSION_CLAIM` | any |
 | 97 | spacecoop | `K_SUPERWEAPON` | any |
 | 98 | spacecoop | `K_PLACE_OBJECT` | any |
+| 99 | spacecoop | `K_WORLD_COMBAT` | any |
 | 102 | spacecoop | `K_ESCORT_STATE` | any |
 
 Feature ranges: spacecoop 1..9, map 10..19, contracts 20..29, diplomacy 30..39, finale 40..49, rivalry 50..59, allies 60..69, trade 70..79, planets 80..84, badges 85..89, eco 90..94; 95..255 free.
