@@ -9,6 +9,8 @@
 #include <cmath>
 #include <cstdint>
 #include <map>
+#include <set>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -174,6 +176,168 @@ inline bool should_hold_guest_state(int32_t state, bool connected_in_run, bool h
     return connected_in_run && !host_outcome_received && state == 6;
 }
 
+// Extended guest state hold check (BUG-1653, BUG-1670):
+// Never hold an explicit Pause-menu Abort (prev_state == 4 -> state == 6) so a guest can leave the adventure cleanly.
+inline bool should_hold_guest_state_ex(int32_t prev_state, int32_t state, bool connected_in_run,
+                                       bool host_outcome_received)
+{
+    if (prev_state == 4 && state == 6)
+        return false;
+    return should_hold_guest_state(state, connected_in_run, host_outcome_received);
+}
+
+// Guest out-of-lives downed / respawn state machine in Galactic Adventures (BUG-1653):
+// Intercepts lethal damage on a follower captain while a shared run is active, holds the captain at 1 HP instead of
+// letting SetState(6) strand them dead, and either revives immediately when a teammate comes within 4 m or respawns
+// at full HP after 5 s with 3 s post-respawn invulnerability.
+struct GuestRespawnState {
+    static constexpr double kRespawnDelaySec = 5.0;
+    static constexpr double kProtectSec = 3.0;
+    static constexpr float kTeammateReviveDist = 4.0f;
+
+    bool downed = false;
+    double downed_at = -1e9;
+    double protect_until = -1e9;
+    float anchor_pos[3] = {};
+
+    enum class Event : uint8_t {
+        None = 0,
+        RevivedByTeammate = 1,
+        RespawnAtSpawn = 2,
+    };
+
+    void reset()
+    {
+        downed = false;
+        downed_at = -1e9;
+        protect_until = -1e9;
+        anchor_pos[0] = anchor_pos[1] = anchor_pos[2] = 0.f;
+    }
+
+    bool is_protected(double now) const { return downed || now < protect_until; }
+
+    bool on_lethal_hit(double now, const float pos[3])
+    {
+        if (downed)
+            return false;
+        downed = true;
+        downed_at = now;
+        anchor_pos[0] = pos[0];
+        anchor_pos[1] = pos[1];
+        anchor_pos[2] = pos[2];
+        return true;
+    }
+
+    Event tick(double now, float nearest_teammate_dist)
+    {
+        if (!downed)
+            return Event::None;
+        if (std::isfinite(nearest_teammate_dist) && nearest_teammate_dist >= 0.f &&
+            nearest_teammate_dist <= kTeammateReviveDist && (now - downed_at) >= 0.5) {
+            downed = false;
+            protect_until = now + kProtectSec;
+            return Event::RevivedByTeammate;
+        }
+        if ((now - downed_at) >= kRespawnDelaySec) {
+            downed = false;
+            protect_until = now + kProtectSec;
+            return Event::RespawnAtSpawn;
+        }
+        return Event::None;
+    }
+};
+
+// ---------------------------------------------------------------- Deterministic Leader Election (BUG-1653, BUG-1671)
+// Elects one authoritative leader per mission / draft among participating peers.
+// Lowest participating peer ID always wins: Host (id 0) wins whenever Host participates, keeping 100% existing
+// Host-authoritative behavior. When Host is outside the adventure/editor, the lowest participating Guest ID
+// (e.g. Guest 1 over Guest 2) is deterministically elected so Guest 1 <-> Guest 2 runs and editing work seamlessly.
+constexpr uint8_t kNoLeader = 0xFF;
+
+struct Key3Less {
+    bool operator()(const wire::Key3& a, const wire::Key3& b) const
+    {
+        for (int i = 0; i < 3; i++)
+            if (a.v[i] != b.v[i])
+                return a.v[i] < b.v[i];
+        return false;
+    }
+};
+
+struct PeerElection {
+    std::map<wire::Key3, std::set<uint8_t>, Key3Less> groups;
+    std::unordered_map<uint8_t, wire::Key3> peer_group;
+
+    void reset()
+    {
+        groups.clear();
+        peer_group.clear();
+    }
+
+    static bool is_empty_key(const wire::Key3& k) { return k.v[0] == 0 && k.v[1] == 0 && k.v[2] == 0; }
+
+    // Registers or moves `peer_id` into `key`. Returns the newly elected leader for `key` (or kNoLeader).
+    uint8_t join(uint8_t peer_id, const wire::Key3& key)
+    {
+        if (peer_id == kNoLeader || is_empty_key(key))
+            return kNoLeader;
+        auto pit = peer_group.find(peer_id);
+        if (pit != peer_group.end()) {
+            if (pit->second == key)
+                return leader_of(key);
+            leave(peer_id);
+        }
+        peer_group[peer_id] = key;
+        groups[key].insert(peer_id);
+        return leader_of(key);
+    }
+
+    // Removes `peer_id` from whichever group it belonged to. Writes the affected key to `out_old_key` if non-null.
+    bool leave(uint8_t peer_id, wire::Key3* out_old_key = nullptr)
+    {
+        auto pit = peer_group.find(peer_id);
+        if (pit == peer_group.end())
+            return false;
+        wire::Key3 old = pit->second;
+        if (out_old_key)
+            *out_old_key = old;
+        peer_group.erase(pit);
+        auto git = groups.find(old);
+        if (git != groups.end()) {
+            git->second.erase(peer_id);
+            if (git->second.empty())
+                groups.erase(git);
+        }
+        return true;
+    }
+
+    uint8_t leader_of(const wire::Key3& key) const
+    {
+        auto git = groups.find(key);
+        if (git == groups.end() || git->second.empty())
+            return kNoLeader;
+        return *git->second.begin(); // std::set is sorted ascending: 0 (Host) < 1 < 2 < 3
+    }
+
+    std::vector<uint8_t> members_of(const wire::Key3& key) const
+    {
+        std::vector<uint8_t> out;
+        auto git = groups.find(key);
+        if (git != groups.end())
+            out.assign(git->second.begin(), git->second.end());
+        return out;
+    }
+
+    bool group_of(uint8_t peer_id, wire::Key3& out_key) const
+    {
+        auto pit = peer_group.find(peer_id);
+        if (pit == peer_group.end())
+            return false;
+        out_key = pit->second;
+        return true;
+    }
+};
+
 // Guest must invoke native RestartPlayMode to align with a new host run when it is on the win/loss screen (5/6),
 // its avatar is dead (e.g. SetState(6) was held), its act is ahead of the host's act, or it already has completed
 // goals/acts (> 0) from a previous run.
@@ -207,6 +371,7 @@ enum class EntryKind : uint8_t {
     Act = 2,
     Outcome = 3,
     Death = 4,
+    GoalUncredit = 5,
 };
 
 struct JournalEntry {
@@ -319,6 +484,46 @@ struct HostJournal {
         return &entries.back();
     }
 
+    // Records a delta-based goal credit (+delta) or uncredit (-delta, BUG-1653, BUG-1670).
+    // Concurrent credits from multiple players add cleanly instead of dropping when both start from the same count.
+    // Negative deltas support UncreditGoal (0x00F199A0) for dropped Pick-Up items, left Move-To zones, or lost Allies.
+    const JournalEntry* commit_goal_delta(wire::adventure::GoalData g, int32_t delta)
+    {
+        if (!active() || outcome != 0 || delta == 0)
+            return nullptr;
+        if (g.act > wire::adventure::kMaxAct || g.slot > wire::adventure::kMaxGoalSlot)
+            return nullptr;
+        if (g.required > wire::adventure::kMaxGoalCount)
+            g.required = wire::adventure::kMaxGoalCount;
+        uint64_t k = goal_key(g.act, g.slot);
+        uint32_t& prev = goal_counts[k];
+        if (delta > 0) {
+            uint32_t add = (uint32_t)std::min<int32_t>(delta, (int32_t)wire::adventure::kMaxGoalCount);
+            uint32_t next = (prev >= wire::adventure::kMaxGoalCount - add) ? wire::adventure::kMaxGoalCount : prev + add;
+            if (next <= prev)
+                return nullptr;
+            prev = next;
+            g.count = prev;
+            JournalEntry e;
+            e.seq = ++next_seq;
+            e.kind = EntryKind::Goal;
+            e.goal = g;
+            entries.push_back(e);
+            return &entries.back();
+        }
+        uint32_t sub = (uint32_t)std::min<int64_t>(-(int64_t)delta, (int64_t)prev);
+        if (sub == 0)
+            return nullptr;
+        prev -= sub;
+        g.count = prev;
+        JournalEntry e;
+        e.seq = ++next_seq;
+        e.kind = EntryKind::GoalUncredit;
+        e.goal = g;
+        entries.push_back(e);
+        return &entries.back();
+    }
+
     // Records a monotonic death count for a non-creature scenario object (e.g. building).
     const JournalEntry* commit_death(uint32_t object_id, uint8_t deaths)
     {
@@ -333,6 +538,26 @@ struct HostJournal {
         e.kind = EntryKind::Death;
         e.object_id = object_id;
         e.deaths = deaths;
+        entries.push_back(e);
+        return &entries.back();
+    }
+
+    // Records a delta-based death increment for a non-creature scenario object (BUG-1653, BUG-1670).
+    // Two players simultaneously destroying two instances of the same obj_id increment 0 -> 1 -> 2 without dropping.
+    const JournalEntry* commit_death_delta(uint32_t object_id, uint8_t delta)
+    {
+        if (!active() || outcome != 0 || object_id == 0 || delta == 0)
+            return nullptr;
+        uint8_t& prev = object_deaths[object_id];
+        if (prev >= wire::adventure::kMaxDeaths)
+            return nullptr;
+        uint8_t next = (uint8_t)std::min<uint32_t>((uint32_t)prev + (uint32_t)delta, wire::adventure::kMaxDeaths);
+        prev = next;
+        JournalEntry e;
+        e.seq = ++next_seq;
+        e.kind = EntryKind::Death;
+        e.object_id = object_id;
+        e.deaths = prev;
         entries.push_back(e);
         return &entries.back();
     }
@@ -398,6 +623,7 @@ struct GuestJournal {
         ApplyGoal,
         ApplyDeath,
         ApplyOutcome,
+        ApplyGoalUncredit,
     };
 
     struct Action {
@@ -463,6 +689,28 @@ struct GuestJournal {
             {
                 Action a;
                 a.kind = ActionKind::ApplyGoal;
+                a.seq = e.seq;
+                a.entry = e;
+                return a;
+            }
+
+        case EntryKind::GoalUncredit:
+            if (e.goal.act > local_act) {
+                if (host_state != 3)
+                    return {};
+                Action a;
+                a.kind = ActionKind::JumpToAct;
+                a.seq = e.seq;
+                a.target_act = e.goal.act;
+                return a;
+            }
+            applied_seq = e.seq;
+            pending.erase(it);
+            if (e.goal.act < local_act)
+                return next_action(local_act, local_state);
+            {
+                Action a;
+                a.kind = ActionKind::ApplyGoalUncredit;
                 a.seq = e.seq;
                 a.entry = e;
                 return a;
@@ -849,4 +1097,632 @@ struct UnpairedHostTracker {
     }
 };
 
+// ---------------------------------------------------------------- Extended MSG_ADVENTURE Protocol (BUG-1653, BUG-1670)
+// Sub-kinds >= 11 live here so wire/adventure.h stays frozen for Wave 1 (older peers ignore unknown kinds).
+namespace ext {
+
+enum ExtKind : uint8_t {
+    K_PRESENCE = 11,      // peer -> host (R): announce Play-mode presence (mission, raw key, active, state, title)
+    K_LEADER_INFO = 12,   // host -> peers (R): deterministic leader_id for mission
+    K_RELAY = 13,         // peer -> host -> target/mission peers (R/U): guest-to-guest relay when host is outside
+    K_PROPOSE_DELTA = 14, // follower -> leader (R): delta-based goal credit (+1) or UncreditGoal (-1)
+    K_UNCREDIT = 15,      // leader -> followers (R): authoritative journaled goal uncredit (seq)
+    K_DEATH_DELTA = 16,   // follower -> leader (R): delta-based non-creature object death
+    K_PROP_EVENT = 17,    // any -> leader / leader -> followers (R): partial damage, explosion, powerup, gate, collect, item, pad FX
+    K_ABILITY_FX = 18,    // follower -> leader / leader -> followers (R): stun, knockback, charm, fear, heal, poison DoT, social, posse
+    K_TIME_SYNC = 19,     // any -> leader / leader -> followers (R): GA Pause (SetState 4/3) and Speed 1x/2x/3x (SetSpeed)
+    K_VEHICLES = 20,      // leader -> followers (U, 10 Hz): GA vehicle (0x018C6DE8) positions, rotations, HP
+};
+
+constexpr uint16_t kMaxRelayPayload = 1080;
+constexpr uint8_t kMaxVehiclesPerBatch = 16;
+
+enum PropEventType : uint8_t {
+    PROP_DAMAGE = 1,          // partial building/turret/crate/barrel/vehicle HP update
+    PROP_EXPLODE = 2,         // destructible crate/barrel/mine/grenade explosion & destruction
+    PROP_POWERUP = 3,         // 5 powerups: extra = 1 MedKit, 2 EnergyKit, 3 SpeedBoost, 4 DamageBoost, 5 ArmorBoost
+    PROP_GATE_OPEN = 4,       // gate opened (0x00F23AB0/0x00F238C0); extra = key obj_id
+    PROP_COLLECT_DESTROY = 5, // Goal Kind 7 Collect item destroyed (0x00F19480)
+    PROP_ITEM_PICKUP = 6,     // captain picked up scenario item (OnPickUp 0x00F1AED0)
+    PROP_ITEM_DROP = 7,       // captain dropped/delivered scenario item (OnDrop 0x00F1B060)
+    PROP_PAD_FX = 8,          // Jump Pad (extra=7) or Teleporter (extra=8) activation FX
+};
+
+enum AbilityOp : uint8_t {
+    AB_STUN = 1,           // Stun (vt+0x94)
+    AB_KNOCKBACK = 2,      // Knockback (ApplyImpulse 0x00C44830)
+    AB_CHARM = 3,          // Charm (0x49 -> PosseRecruit + charm flag)
+    AB_FEAR = 4,           // Fear / Roar stimulus
+    AB_ALLY_HEAL = 5,      // Ally Heal (0x1D)
+    AB_POISON_DOT = 6,     // Poison Blade DoT (0x00C20390 case 2 -> 0x00BCA980)
+    AB_SOCIAL_SUCCESS = 7, // Captain social abilities -> OnBefriend (0x00F1D310)
+    AB_POSSE_RECRUIT = 8,  // GA Posse recruitment (0x00D542E0 / OnAlly 0x00F1D3E0)
+    AB_POSSE_DISMISS = 9,  // GA Posse dismissal / loss (OnLoseAlly 0x00F1B470)
+};
+
+enum TimeOp : uint8_t {
+    TIME_PAUSE = 1, // value: 1 = paused (SetState 4), 0 = resumed (SetState 3)
+    TIME_SPEED = 2, // value: 0 = 1x, 1 = 2x, 2 = 3x (cGameTimeManager::SetSpeed)
+};
+
+struct Presence {
+    uint8_t active = 0;
+    uint8_t state = 0;
+    wire::Key3 raw_key;
+    wire::Key3 mission;
+    std::string title;
+
+    void write(net::Writer& w) const
+    {
+        w.u8(active ? 1u : 0u);
+        w.u8(state);
+        wire::put_key(w, raw_key);
+        wire::put_key(w, mission);
+        std::string t = title.size() > wire::adventure::kMaxTitleLen ? title.substr(0, wire::adventure::kMaxTitleLen) : title;
+        w.str8(t);
+    }
+    bool read(net::Reader& r)
+    {
+        active = r.u8();
+        state = r.u8();
+        raw_key = wire::get_key(r);
+        mission = wire::get_key(r);
+        title = r.str8();
+        return r.ok() && active <= 1u && state <= 10u && title.size() <= wire::adventure::kMaxTitleLen;
+    }
+};
+
+struct LeaderInfo {
+    wire::Key3 mission;
+    uint8_t leader_id = kNoLeader;
+    uint8_t active_count = 0;
+
+    void write(net::Writer& w) const
+    {
+        wire::put_key(w, mission);
+        w.u8(leader_id);
+        w.u8(active_count);
+    }
+    bool read(net::Reader& r)
+    {
+        mission = wire::get_key(r);
+        leader_id = r.u8();
+        active_count = r.u8();
+        return r.ok() && active_count <= 16u;
+    }
+};
+
+struct RelayEnvelope {
+    uint8_t target_peer = 0xFF; // 0xFF = broadcast to all other peers in same mission/draft
+    uint8_t orig_sender = 0xFF;
+    uint8_t inner_kind = 0;
+    uint8_t reliable = 1;
+    std::vector<uint8_t> payload;
+
+    void write(net::Writer& w) const
+    {
+        w.u8(target_peer);
+        w.u8(orig_sender);
+        w.u8(inner_kind);
+        w.u8(reliable ? 1u : 0u);
+        uint16_t n = (uint16_t)std::min<size_t>(payload.size(), kMaxRelayPayload);
+        w.u16(n);
+        if (n > 0)
+            w.raw(payload.data(), n);
+    }
+    bool read(net::Reader& r)
+    {
+        payload.clear();
+        target_peer = r.u8();
+        orig_sender = r.u8();
+        inner_kind = r.u8();
+        reliable = r.u8();
+        uint16_t n = r.u16();
+        if (!r.ok() || reliable > 1u || n > kMaxRelayPayload || r.left() < n)
+            return false;
+        payload.resize(n);
+        if (n > 0 && !r.raw(payload.data(), n)) {
+            payload.clear();
+            return false;
+        }
+        return true;
+    }
+};
+
+struct ProposeDelta {
+    wire::adventure::RunHeader hdr;
+    wire::adventure::GoalData goal;
+    int8_t delta = 1; // +1 for credit, -1 for UncreditGoal
+
+    void write(net::Writer& w) const
+    {
+        hdr.write(w);
+        goal.write(w);
+        w.u8((uint8_t)delta);
+    }
+    bool read(net::Reader& r)
+    {
+        if (!hdr.read(r) || !goal.read(r))
+            return false;
+        delta = (int8_t)r.u8();
+        return r.ok() && hdr.run_id != 0 && delta != 0 && delta >= -16 && delta <= 16;
+    }
+};
+
+struct Uncredit {
+    wire::adventure::RunHeader hdr;
+    uint32_t seq = 0;
+    wire::adventure::GoalData goal;
+
+    void write(net::Writer& w) const
+    {
+        hdr.write(w);
+        w.u32(seq);
+        goal.write(w);
+    }
+    bool read(net::Reader& r)
+    {
+        if (!hdr.read(r))
+            return false;
+        seq = r.u32();
+        return goal.read(r) && hdr.run_id != 0 && seq != 0;
+    }
+};
+
+struct DeathDelta {
+    wire::adventure::RunHeader hdr;
+    uint32_t object_id = 0;
+    uint8_t delta = 1;
+    uint8_t prop_kind = 0; // 0 = building/turret, 1 = prop/crate/barrel/mine/grenade, 2 = vehicle
+
+    void write(net::Writer& w) const
+    {
+        hdr.write(w);
+        w.u32(object_id);
+        w.u8(delta);
+        w.u8(prop_kind);
+    }
+    bool read(net::Reader& r)
+    {
+        if (!hdr.read(r))
+            return false;
+        object_id = r.u32();
+        delta = r.u8();
+        prop_kind = r.u8();
+        return r.ok() && hdr.run_id != 0 && object_id != 0 && delta >= 1 && delta <= 16 && prop_kind <= 4;
+    }
+};
+
+struct PropEvent {
+    wire::adventure::RunHeader hdr;
+    uint8_t subtype = 0; // PropEventType
+    uint32_t obj_id = 0;
+    int32_t class_id = -1;
+    float pos[3] = {};
+    float hp = 0.f;
+    float max_hp = 0.f;
+    uint8_t actor_id = 0;
+    uint32_t extra = 0;
+
+    void write(net::Writer& w) const
+    {
+        hdr.write(w);
+        w.u8(subtype);
+        w.u32(obj_id);
+        w.u32((uint32_t)class_id);
+        for (float f : pos)
+            w.f32(f);
+        w.f32(hp);
+        w.f32(max_hp);
+        w.u8(actor_id);
+        w.u32(extra);
+    }
+    bool read(net::Reader& r)
+    {
+        if (!hdr.read(r))
+            return false;
+        subtype = r.u8();
+        obj_id = r.u32();
+        class_id = (int32_t)r.u32();
+        for (float& f : pos)
+            f = r.f32();
+        hp = r.f32();
+        max_hp = r.f32();
+        actor_id = r.u8();
+        extra = r.u32();
+        return r.ok() && hdr.run_id != 0 && subtype >= PROP_DAMAGE && subtype <= PROP_PAD_FX &&
+               wire::finite3(pos) && std::isfinite(hp) && std::isfinite(max_hp) &&
+               hp >= 0.f && max_hp >= 0.f && hp <= wire::adventure::kMaxHealth && max_hp <= wire::adventure::kMaxHealth;
+    }
+};
+
+struct AbilityFx {
+    wire::adventure::RunHeader hdr;
+    uint8_t op = 0; // AbilityOp
+    uint32_t target_host_key = 0;
+    int32_t class_id = -1;
+    uint32_t ability_type = 0;
+    float duration = 0.f;
+    float magnitude = 0.f;
+    float dir[3] = {};
+
+    void write(net::Writer& w) const
+    {
+        hdr.write(w);
+        w.u8(op);
+        w.u32(target_host_key);
+        w.u32((uint32_t)class_id);
+        w.u32(ability_type);
+        w.f32(duration);
+        w.f32(magnitude);
+        for (float f : dir)
+            w.f32(f);
+    }
+    bool read(net::Reader& r)
+    {
+        if (!hdr.read(r))
+            return false;
+        op = r.u8();
+        target_host_key = r.u32();
+        class_id = (int32_t)r.u32();
+        ability_type = r.u32();
+        duration = r.f32();
+        magnitude = r.f32();
+        for (float& f : dir)
+            f = r.f32();
+        return r.ok() && hdr.run_id != 0 && op >= AB_STUN && op <= AB_POSSE_DISMISS &&
+               std::isfinite(duration) && duration >= 0.f && duration <= 600.f &&
+               std::isfinite(magnitude) && magnitude >= 0.f && magnitude <= wire::adventure::kMaxHitDamage &&
+               wire::finite3(dir);
+    }
+};
+
+struct TimeSync {
+    wire::adventure::RunHeader hdr;
+    uint8_t op = 0; // TimeOp
+    int32_t value = 0;
+
+    void write(net::Writer& w) const
+    {
+        hdr.write(w);
+        w.u8(op);
+        w.u32((uint32_t)value);
+    }
+    bool read(net::Reader& r)
+    {
+        if (!hdr.read(r))
+            return false;
+        op = r.u8();
+        value = (int32_t)r.u32();
+        if (!r.ok() || hdr.run_id == 0)
+            return false;
+        if (op == TIME_PAUSE)
+            return value == 0 || value == 1;
+        if (op == TIME_SPEED)
+            return value >= 0 && value <= 2;
+        return false;
+    }
+};
+
+struct VehicleSample {
+    uint32_t host_key = 0;
+    uint32_t marker_hash = 0;
+    int32_t class_id = -1;
+    float pos[3] = {};
+    float rot[4] = {0.f, 0.f, 0.f, 1.f};
+    float hp = 0.f;
+    float max_hp = 0.f;
+    uint8_t flags = 0; // bit 0 = dead
+
+    void write(net::Writer& w) const
+    {
+        w.u32(host_key);
+        w.u32(marker_hash);
+        w.u32((uint32_t)class_id);
+        for (float f : pos)
+            w.f32(f);
+        for (float f : rot)
+            w.f32(f);
+        w.f32(hp);
+        w.f32(max_hp);
+        w.u8(flags);
+    }
+    bool read(net::Reader& r)
+    {
+        host_key = r.u32();
+        marker_hash = r.u32();
+        class_id = (int32_t)r.u32();
+        for (float& f : pos)
+            f = r.f32();
+        for (float& f : rot)
+            f = r.f32();
+        hp = r.f32();
+        max_hp = r.f32();
+        flags = r.u8();
+        return r.ok() && host_key != 0 && class_id >= 0 && wire::finite3(pos) && wire::adventure::finite4(rot) &&
+               std::isfinite(hp) && std::isfinite(max_hp) && hp >= 0.f && max_hp >= 0.f &&
+               hp <= wire::adventure::kMaxHealth && max_hp <= wire::adventure::kMaxHealth && (flags & ~1u) == 0;
+    }
+};
+
+struct VehicleBatch {
+    wire::adventure::RunHeader hdr;
+    uint32_t time_ms = 0;
+    std::vector<VehicleSample> vehicles;
+
+    void write(net::Writer& w) const
+    {
+        hdr.write(w);
+        w.u32(time_ms);
+        uint8_t n = (uint8_t)std::min<size_t>(vehicles.size(), kMaxVehiclesPerBatch);
+        w.u8(n);
+        for (uint8_t i = 0; i < n; i++)
+            vehicles[i].write(w);
+    }
+    bool read(net::Reader& r)
+    {
+        vehicles.clear();
+        if (!hdr.read(r))
+            return false;
+        time_ms = r.u32();
+        uint8_t n = r.u8();
+        if (!r.ok() || hdr.run_id == 0 || n > kMaxVehiclesPerBatch)
+            return false;
+        vehicles.reserve(n);
+        for (uint8_t i = 0; i < n; i++) {
+            VehicleSample s;
+            if (!s.read(r)) {
+                vehicles.clear();
+                return false;
+            }
+            vehicles.push_back(s);
+        }
+        return true;
+    }
+};
+
+} // namespace ext
+
+// Cross-module mirror_fx bridge declarations (implemented in adventure.cpp, consumed by mirror_fx.cpp)
+bool fx_ident(void* creature, uint16_t& out_id);
+void* fx_mirror(uint16_t id);
+bool fx_is_leader();
+
 } // namespace adventure
+
+// ---------------------------------------------------------------- Extended MSG_ADV_EDITOR Protocol (BUG-1653, BUG-1671)
+// Sub-kinds >= 7 live here so wire/adv_editor.h stays frozen for Wave 1 (older peers ignore unknown kinds).
+namespace adv_editor_ext {
+
+enum ExtKind : uint8_t {
+    K_ED_PRESENCE = 7,    // peer -> host (R): announce Edit-mode presence (draft_key, active)
+    K_ED_LEADER = 8,      // host -> peers (R): deterministic leader_id for draft_key
+    K_ED_RELAY = 9,       // peer -> host -> target/draft peers (R/U): guest-to-guest editor relay without host
+    K_ED_BLOB_CHUNK = 10, // any -> leader / leader -> followers (R): chunked cScenarioResource / Terraform PropertyList blob
+    K_ED_TEST_PLAY = 11,  // leader -> followers (R): synchronized Test Play transition (0x00EF12D0)
+};
+
+enum BlobKind : uint8_t {
+    BLOB_RESOURCE = 1,  // cScenarioResource::Write/Read (acts, goals, cast stats/behaviors/renames/disguises/palettes/dialogues, waypoints, captain lock/HP/crew, metadata)
+    BLOB_TERRAFORM = 2, // App::PropertyList::Write/Read (terrain sculpt/paint, colors, themes, water/temp/atmo/sun sliders, flora, music/soundscape/sky FX/lighting)
+};
+
+constexpr uint16_t kMaxChunkData = 960;
+constexpr uint32_t kMaxBlobBytes = 2u * 1024u * 1024u; // 2 MiB hard cap
+constexpr uint16_t kMaxBlobChunks = (uint16_t)((kMaxBlobBytes + kMaxChunkData - 1) / kMaxChunkData);
+
+inline uint32_t crc32_bytes(const uint8_t* data, size_t len)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; b++)
+            crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)-(int32_t)(crc & 1u));
+    }
+    return ~crc;
+}
+
+struct EdPresence {
+    wire::Key3 draft_key;
+    uint8_t active = 0;
+
+    void write(net::Writer& w) const
+    {
+        wire::put_key(w, draft_key);
+        w.u8(active ? 1u : 0u);
+    }
+    bool read(net::Reader& r)
+    {
+        draft_key = wire::get_key(r);
+        active = r.u8();
+        return r.ok() && active <= 1u;
+    }
+};
+
+struct EdLeader {
+    wire::Key3 draft_key;
+    uint8_t leader_id = adventure::kNoLeader;
+    uint8_t active_count = 0;
+
+    void write(net::Writer& w) const
+    {
+        wire::put_key(w, draft_key);
+        w.u8(leader_id);
+        w.u8(active_count);
+    }
+    bool read(net::Reader& r)
+    {
+        draft_key = wire::get_key(r);
+        leader_id = r.u8();
+        active_count = r.u8();
+        return r.ok() && active_count <= 16u;
+    }
+};
+
+struct BlobChunk {
+    wire::Key3 draft_key;
+    uint32_t session_id = 0;
+    uint32_t blob_id = 0;
+    uint8_t blob_kind = 0;
+    uint8_t actor_id = 0;
+    uint16_t chunk_idx = 0;
+    uint16_t chunk_total = 0;
+    uint32_t total_bytes = 0;
+    uint32_t crc32 = 0;
+    std::vector<uint8_t> data;
+
+    void write(net::Writer& w) const
+    {
+        wire::put_key(w, draft_key);
+        w.u32(session_id);
+        w.u32(blob_id);
+        w.u8(blob_kind);
+        w.u8(actor_id);
+        w.u16(chunk_idx);
+        w.u16(chunk_total);
+        w.u32(total_bytes);
+        w.u32(crc32);
+        uint16_t n = (uint16_t)std::min<size_t>(data.size(), kMaxChunkData);
+        w.u16(n);
+        if (n > 0)
+            w.raw(data.data(), n);
+    }
+    bool read(net::Reader& r)
+    {
+        data.clear();
+        draft_key = wire::get_key(r);
+        session_id = r.u32();
+        blob_id = r.u32();
+        blob_kind = r.u8();
+        actor_id = r.u8();
+        chunk_idx = r.u16();
+        chunk_total = r.u16();
+        total_bytes = r.u32();
+        crc32 = r.u32();
+        uint16_t n = r.u16();
+        if (!r.ok() || session_id == 0 || blob_id == 0 || (blob_kind != BLOB_RESOURCE && blob_kind != BLOB_TERRAFORM) ||
+            chunk_total == 0 || chunk_total > kMaxBlobChunks || chunk_idx >= chunk_total ||
+            total_bytes == 0 || total_bytes > kMaxBlobBytes || n == 0 || n > kMaxChunkData || r.left() < n)
+            return false;
+        data.resize(n);
+        if (!r.raw(data.data(), n)) {
+            data.clear();
+            return false;
+        }
+        return true;
+    }
+};
+
+struct TestPlayMsg {
+    wire::Key3 draft_key;
+    uint32_t session_id = 0;
+    uint8_t entering_play = 1;
+
+    void write(net::Writer& w) const
+    {
+        wire::put_key(w, draft_key);
+        w.u32(session_id);
+        w.u8(entering_play ? 1u : 0u);
+    }
+    bool read(net::Reader& r)
+    {
+        draft_key = wire::get_key(r);
+        session_id = r.u32();
+        entering_play = r.u8();
+        return r.ok() && session_id != 0 && entering_play <= 1u;
+    }
+};
+
+// Splits a serialized editor blob into <= 960-byte wire chunks with CRC32 integrity metadata.
+inline std::vector<BlobChunk> split_blob(const wire::Key3& draft_key, uint32_t session_id, uint32_t blob_id,
+                                         uint8_t blob_kind, uint8_t actor_id, const std::vector<uint8_t>& bytes)
+{
+    std::vector<BlobChunk> out;
+    if (session_id == 0 || blob_id == 0 || bytes.empty() || bytes.size() > kMaxBlobBytes)
+        return out;
+    uint32_t crc = crc32_bytes(bytes.data(), bytes.size());
+    uint16_t total = (uint16_t)((bytes.size() + kMaxChunkData - 1) / kMaxChunkData);
+    out.reserve(total);
+    for (uint16_t i = 0; i < total; i++) {
+        size_t off = (size_t)i * kMaxChunkData;
+        size_t len = std::min<size_t>(kMaxChunkData, bytes.size() - off);
+        BlobChunk c;
+        c.draft_key = draft_key;
+        c.session_id = session_id;
+        c.blob_id = blob_id;
+        c.blob_kind = blob_kind;
+        c.actor_id = actor_id;
+        c.chunk_idx = i;
+        c.chunk_total = total;
+        c.total_bytes = (uint32_t)bytes.size();
+        c.crc32 = crc;
+        c.data.assign(bytes.begin() + (ptrdiff_t)off, bytes.begin() + (ptrdiff_t)(off + len));
+        out.push_back(std::move(c));
+    }
+    return out;
+}
+
+// Reassembles chunked editor blobs per (blob_kind) with CRC32 verification and automatic stale-blob replacement.
+struct BlobAssembler {
+    uint32_t active_blob_id = 0;
+    uint8_t active_kind = 0;
+    uint8_t active_actor = 0;
+    uint16_t expected_total = 0;
+    uint32_t expected_bytes = 0;
+    uint32_t expected_crc = 0;
+    std::map<uint16_t, std::vector<uint8_t>> chunks;
+
+    void reset()
+    {
+        active_blob_id = 0;
+        active_kind = 0;
+        active_actor = 0;
+        expected_total = 0;
+        expected_bytes = 0;
+        expected_crc = 0;
+        chunks.clear();
+    }
+
+    // Accepts a validated chunk. Returns true and populates `out_blob` when all chunks arrive and CRC32 matches.
+    bool push(const BlobChunk& c, std::vector<uint8_t>& out_blob)
+    {
+        out_blob.clear();
+        if (c.blob_id == 0 || c.chunk_total == 0 || c.chunk_idx >= c.chunk_total || c.total_bytes == 0 ||
+            c.total_bytes > kMaxBlobBytes || c.data.empty())
+            return false;
+        if (active_blob_id != c.blob_id || active_kind != c.blob_kind) {
+            // Only accept strictly newer blob_id if same kind, or fresh start
+            if (active_blob_id != 0 && active_kind == c.blob_kind && (int32_t)(c.blob_id - active_blob_id) < 0)
+                return false;
+            reset();
+            active_blob_id = c.blob_id;
+            active_kind = c.blob_kind;
+            active_actor = c.actor_id;
+            expected_total = c.chunk_total;
+            expected_bytes = c.total_bytes;
+            expected_crc = c.crc32;
+        } else if (expected_total != c.chunk_total || expected_bytes != c.total_bytes || expected_crc != c.crc32) {
+            return false;
+        }
+        chunks[c.chunk_idx] = c.data;
+        if (chunks.size() < expected_total)
+            return false;
+        std::vector<uint8_t> assembled;
+        assembled.reserve(expected_bytes);
+        for (uint16_t i = 0; i < expected_total; i++) {
+            auto it = chunks.find(i);
+            if (it == chunks.end())
+                return false;
+            assembled.insert(assembled.end(), it->second.begin(), it->second.end());
+        }
+        uint32_t want_crc = expected_crc;
+        uint32_t want_len = expected_bytes;
+        reset();
+        if (assembled.size() != want_len || crc32_bytes(assembled.data(), assembled.size()) != want_crc)
+            return false;
+        out_blob = std::move(assembled);
+        return true;
+    }
+};
+
+} // namespace adv_editor_ext
