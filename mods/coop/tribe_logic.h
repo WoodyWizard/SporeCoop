@@ -513,8 +513,12 @@ inline bool ufo_mirror_stage(bool fix, uint32_t mode_id)
 
 // ---------------- Tribe guest social befriending (BUG-1561) ----------------
 
-constexpr uint8_t kCmdSocialPlay = 5;   // MSG_TRIBE_CMD sub-kind: guest plays instrument slot 3/4/5 during social session
+constexpr uint8_t kCmdSocialPlay = 5;   // MSG_TRIBE_CMD sub-kind: guest plays instrument/weapon slot 0..5
 constexpr uint8_t kAnimTribeSocial = 22; // MSG_TRIBE_ANIM sub-kind: host -> guest Tribal social session state sync
+constexpr uint8_t kAnimPenEggs = 23;     // MSG_TRIBE_ANIM sub-kind: host -> guest domesticated pen + egg basket food (BUG-1660)
+constexpr uint8_t kAnimToolPose = 24;    // MSG_TRIBE_ANIM sub-kind: host -> guest tool shack move/rotate pose (BUG-1662)
+constexpr uint8_t kAnimTribeCombat = 25; // MSG_TRIBE_ANIM sub-kind: host -> guest combat weapon status & real cooldowns (BUG-1683, BUG-1643)
+constexpr uint8_t kAnimTribeTraps = 26;  // MSG_TRIBE_ANIM sub-kind: host -> guest visual trap positions (BUG-1643)
 
 // ChooseInputActionID (0xCCF130) returns 0x2B ("Select your Chieftain to socialize!") when clicking a neutral/friendly
 // NPC villager in Social Mode if playerTribe->mpLeader (+0x11C) is not selected. In Together co-op, the host owns the
@@ -528,10 +532,33 @@ inline int choose_social_override(bool fix, bool active, bool rivals, int raw_ac
     return raw_action;
 }
 
-// TribeAbilities (0x0169DE64) instrument slots 3/4/5 -> cTribeTool specialized tool types 4/5/6 (Didgeridoo/Maracas/Horn).
+// TribeAbilities (0x0169DE64) slots 0..5 -> cTribeTool specialized tool types 1..6:
+//   0..2 = weapons (Axe 1, Spear 2, Torch 3, BUG-1683)
+//   3..5 = instruments (Didgeridoo 4, Maracas 5, Horn 6, BUG-1561)
+inline int tribe_tool_for_ability_slot(uint32_t slot)
+{
+    return slot <= 5u ? (int)(slot + 1u) : 0;
+}
+
 inline int instrument_tool_for_slot(uint32_t slot)
 {
     return slot == 3 ? 4 : slot == 4 ? 5 : slot == 5 ? 6 : 0;
+}
+
+inline int weapon_tool_for_slot(uint32_t slot)
+{
+    return slot <= 2u ? (int)(slot + 1u) : 0;
+}
+
+// AbilityBar_Status (0xD49220 -> 0xD1FB30) return code for Tribe weapon slots 0..2 on a guest (BUG-1683):
+// 0 = usable (in combat with matching weapon & ready), 0xF = in combat on cooldown, 0xE = no member in combat with weapon.
+inline uint32_t tribe_weapon_ability_status(bool fix, bool has_in_combat_match, bool any_ready)
+{
+    if (!fix)
+        return 1;
+    if (!has_in_combat_match)
+        return 0xEu;
+    return any_ready ? 0u : 0xFu;
 }
 
 // AbilityBar_Status (0xD49220 -> 0xD1FB30) return code for Tribe instrument slots 3..5 on a guest during a synced
@@ -558,6 +585,30 @@ inline bool guest_mission_action(int action, bool social_fix)
 // ---------------- Tribe guest consequence abilities (BUG-1564) ----------------
 
 constexpr uint8_t kCmdConsequenceAbility = 6; // MSG_TRIBE_CMD sub-kind: guest activates Tribe consequence ability (types 52..57)
+constexpr uint8_t kCmdSellTool = 7;           // MSG_TRIBE_CMD sub-kind: Together guest sells tool shack (BUG-1642)
+constexpr uint8_t kCmdMoveTool = 8;           // MSG_TRIBE_CMD sub-kind: guest moves/rotates tool shack in Planner (BUG-1662)
+constexpr uint8_t kCmdStanceEmote = 9;        // MSG_TRIBE_CMD sub-kind: guest toggles stance cheer/threaten emote (BUG-1662)
+
+// BUG-1642 / BUG-1662: Valid Tribe tool shack kinds (1..9: Axe, Spear, Torch, Didgeridoo, Maracas, Horn, Healing, Fishing, Gathering).
+inline bool valid_tribe_tool_kind(int kind) { return kind >= 1 && kind <= 9; }
+
+// BUG-1662: Validate a tool shack move/rotate target position relative to its owning village center.
+inline bool valid_tool_move_pos(float tx, float ty, float tz, float nx, float ny, float nz, float max_radius = 150.0f)
+{
+    if (!std::isfinite(tx) || !std::isfinite(ty) || !std::isfinite(tz) || !std::isfinite(nx) || !std::isfinite(ny) ||
+        !std::isfinite(nz))
+        return false;
+    float dx = nx - tx, dy = ny - ty, dz = nz - tz;
+    return (dx * dx + dy * dy + dz * dz) <= (max_radius * max_radius);
+}
+
+// BUG-1660: Sanitize replicated egg basket food value (cTribe+0x2C0) before writing on Guest.
+inline float sanitize_pen_egg_food(float raw)
+{
+    if (!std::isfinite(raw) || raw < 0.0f)
+        return 0.0f;
+    return std::min(raw, 1000.0f);
+}
 
 // Native Tribe consequence ability types (cCreatureAbility +0x08, table 0x0169DE4C slots 0..5, verified GOG 2024):
 //   52 (0x34) Traps            <- Cell Carnivore  (0xCFB01B93)
@@ -694,6 +745,23 @@ struct ConsCooldowns {
                 ready_at[p][s] = 0.0;
     }
 
+    // BUG-1674: Clear a disconnecting player's cooldown slots so a later rejoiner on the same ID starts clean.
+    void clear_player(uint8_t player)
+    {
+        if (player >= kPlayers)
+            return;
+        for (int s = 0; s < kConsAbilitySlots; s++)
+            ready_at[player][s] = 0.0;
+    }
+
+    double remaining(uint8_t player, int ab_type, double now) const
+    {
+        int s = consequence_ability_slot(ab_type);
+        if (player >= kPlayers || s < 0 || now >= ready_at[player][s])
+            return 0.0;
+        return ready_at[player][s] - now;
+    }
+
     bool on_cooldown(uint8_t player, int ab_type, double now) const
     {
         int s = consequence_ability_slot(ab_type);
@@ -808,6 +876,39 @@ inline double consequence_guard_cooldown(float native_recharge_sec)
     if (std::isfinite(native_recharge_sec) && native_recharge_sec >= 2.0f)
         return std::min<double>((double)native_recharge_sec, 300.0);
     return ConsCooldowns::kMinGuardSec;
+}
+
+// BUG-1677 / BUG-1660 / BUG-1643: Citizen actions / BT nodes where a Guest rival tribe citizen on Host needs
+// IsPlayerOwned spoofed to its own tribe (never during knockout 0x05CA7FA7).
+inline bool should_spoof_rivals_citizen_bt(int active_action, uint32_t bt_node)
+{
+    if (bt_node == 0x05CA7FA7u) // chieftain knockout: never spoof
+        return false;
+    if (active_action == 22 || active_action == 9 || active_action == 15 || active_action == 7 ||
+        active_action == 10 || active_action == 27)
+        return true;
+    if (bt_node == 0x05218BB3u || bt_node == 0x0462855Eu) // BT_Combat / BT_GiftFood
+        return true;
+    return false;
+}
+
+// BUG-1677: Realign hut state decision comparing Host and Guest kFlDown bits.
+enum class HutRealignAction : uint8_t {
+    None = 0,
+    Fell = 1,       // Host down, Guest up -> fell hut (with neutral attacker in Tribe Rivals)
+    RevertUp = 2,   // Host up, Guest down -> restore hut combat state 0 + health (Host reloaded save)
+};
+
+inline HutRealignAction decide_hut_realign(bool fix_hut_fall, bool host_down, bool local_down, bool is_player_hut,
+                                           bool keep_own_hut)
+{
+    if (!fix_hut_fall)
+        return HutRealignAction::None;
+    if (host_down && !local_down)
+        return (is_player_hut && keep_own_hut) ? HutRealignAction::None : HutRealignAction::Fell;
+    if (!host_down && local_down)
+        return HutRealignAction::RevertUp;
+    return HutRealignAction::None;
 }
 
 } // namespace tribe_logic

@@ -20,6 +20,8 @@
 #include "realign_rule.h"
 #include "sporekit_game.hpp"
 #include "tribe.h"
+#include "tribe_logic.h"
+#include "tribe_rivals.h"
 
 namespace tribe {
 extern bool g_cycle_order_fix; // net.cycle_order (BUG-0612, BUG-0886)
@@ -119,11 +121,16 @@ static uint16_t health_of(void* o)
 // near the camera)
 static std::vector<Local> collect(uint8_t sb)
 {
+    // BUG-1677: On a Tribe Rivals guest whose player_tribe() was swapped to their own village,
+    // kFlPlayer must still match the original Host player tribe so Host and Guest flags agree.
+    void* world_pt = tribe_rivals::orig_player_tribe();
+    if (!world_pt)
+        world_pt = player_tribe();
     struct U {
         uint8_t sb;
         void* pt;
         std::vector<Local> out;
-    } u{sb, player_tribe(), {}};
+    } u{sb, world_pt, {}};
     game::for_each_object(
         [](void* o, uint32_t noun, void* up) {
             auto* u = (U*)up;
@@ -320,19 +327,42 @@ static void compare(double now)
                            l[li].x, l[li].y, l[li].z);
                 continue;
             }
-            if (k == kHut && g_fix_hut_fall && (h[hi].fl & kFlDown) && !(l[li].fl & kFlDown) && g_fix_own_hut &&
-                (l[li].fl & kFlPlayer)) { // BUG-1076: the health below keeps it at 1 hp at least
-                if (g_own_hut_kept++ < 8)
-                    H->log(M, SK_INFO, "realign: the players' hut at (%.0f %.0f %.0f) is dead in the host's game: it stands here, the "
-                           "host's game decides the defeat (BUG-1076)", l[li].x, l[li].y, l[li].z);
-            } else if (k == kHut && g_fix_hut_fall && (h[hi].fl & kFlDown) && !(l[li].fl & kFlDown)) { // BUG-0777
-                if (tribe::fell_hut(lp[li]->p) > 0 && g_huts_felled++ < 8)
-                    H->log(M, SK_INFO, "realign: the hut at (%.0f %.0f %.0f) fell in the host's game: it falls here (BUG-0777)", l[li].x,
-                           l[li].y, l[li].z);
+            if (k == kVillage && g_fix_hut_fall && !(h[hi].fl & kFlDown) && (l[li].fl & kFlDown)) { // BUG-1677: 1->0 revert
+                void* vo = lp[li]->p;
+                if (vo && skg::readable(vo, 0x557))
+                    field<uint8_t>(vo, 0x556) = 0;
                 continue;
             }
-            if (k == kHut && g_fix_hut_fall && (l[li].fl & kFlDown))
-                continue; // a dead hut takes no health (its fall is the game's; BUG-0879 when the host's still stands)
+            if (k == kHut && g_fix_hut_fall) {
+                auto act = tribe_logic::decide_hut_realign(true, (h[hi].fl & kFlDown) != 0, (l[li].fl & kFlDown) != 0,
+                                                           (l[li].fl & kFlPlayer) != 0, g_fix_own_hut);
+                if (act == tribe_logic::HutRealignAction::Fell) { // BUG-0777
+                    if (tribe::fell_hut(lp[li]->p) > 0 && g_huts_felled++ < 8)
+                        H->log(M, SK_INFO, "realign: the hut at (%.0f %.0f %.0f) fell in the host's game: it falls here (BUG-0777)",
+                               l[li].x, l[li].y, l[li].z);
+                    continue;
+                }
+                if (act == tribe_logic::HutRealignAction::RevertUp) { // BUG-1677: 1->0 hut revert on save reload
+                    void* ho = lp[li]->p;
+                    if (ho && skg::readable(ho, 0x160)) {
+                        field<int>(ho, 0x120 + 0x34) = 0;
+                        float mx = field<float>(ho, kMaxHp);
+                        if (mx > 0.f)
+                            field<float>(ho, kHp) = std::max(1.f, mx * std::max<uint16_t>(1, h[hi].st) / 1000.f);
+                        g_state_fixed[k]++;
+                        H->log(M, SK_INFO, "realign: reverted hut at (%.0f %.0f %.0f) back to standing (BUG-1677)",
+                               l[li].x, l[li].y, l[li].z);
+                    }
+                    continue;
+                }
+                if ((h[hi].fl & kFlDown) && !(l[li].fl & kFlDown) && g_fix_own_hut && (l[li].fl & kFlPlayer)) {
+                    if (g_own_hut_kept++ < 8)
+                        H->log(M, SK_INFO, "realign: the players' hut at (%.0f %.0f %.0f) is dead in the host's game: it stands here, the "
+                               "host's game decides the defeat (BUG-1076)", l[li].x, l[li].y, l[li].z);
+                }
+                if (l[li].fl & kFlDown)
+                    continue;
+            }
             if (!kDefs[k].health || !state_off(h[hi].st, l[li].st))
                 continue;
             rw.state_off++;

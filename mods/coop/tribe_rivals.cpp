@@ -123,6 +123,10 @@ static uintptr_t a_GetCursor = 0;
 static uintptr_t a_CursorSetObjects = 0;
 static uintptr_t a_MinimapRebuild = 0;
 static uintptr_t a_TribeUiGet = 0;
+static uintptr_t a_RemoveMemberCard = 0; // BUG-1684
+static uintptr_t a_AddMemberCard = 0;    // BUG-1684
+static uintptr_t a_BarPtr = 0;           // BUG-1684
+static uintptr_t a_BarRebuild = 0;       // BUG-1684
 static uintptr_t a_UnlockToolNotify = 0;
 static uintptr_t a_ToolSetAt = 0;
 static uintptr_t a_RelMgrGet = 0;
@@ -148,8 +152,9 @@ constexpr uint32_t kHutNoun = 0x1E4DAAEu;
 constexpr uint32_t kToolNoun = 0x18C8F0Cu;
 constexpr uint32_t kFoodMatNoun = 0x0629BAFEu; // BUG-1573: cTribe +0x260 mpFoodMat (action 0x21 RaidFood)
 constexpr uint32_t kGameBundleNoun = 0x018C431Cu; // cGameBundle food bundle on a tribe's food mat (container at +0x128)
-constexpr uint32_t kRelEventSocial = 0x0530CF07u;
-constexpr uint32_t kRelEventGift = 0x0530CF02u;
+constexpr uint32_t kRelEventSocial = kRelEventIdSocial;     // 0x0530CF07u
+constexpr uint32_t kRelEventGift = kRelEventIdGift;         // 0x0530CF06u (BUG-1644: was wrongly 0x0530CF02u RaidFood!)
+constexpr uint32_t kMsgFlyingFishDrop = 0x060C7AC7u;        // BUG-1661: Swarm effect 0x3F370771 fish drop callback
 constexpr uint32_t kMsgPopDestroyed = 0x05C80207u; // BUG-1571: TribeGame_GoalListener PopDestroyed -> TRG_PRE_PopDestroyed
 constexpr uint32_t kMsgHutDestroyed = 0x058BADDDu; // BUG-1571: TribeGame_GoalListener HutDestroyed -> TRG_PRE_HutDestroyed
 constexpr uintptr_t kProfKeyOff = 0x504;
@@ -166,11 +171,26 @@ static bool is_host() { return S && S->connected() && S->role() == net::Role::Ho
 static bool is_guest() { return S && S->connected() && S->role() == net::Role::Client; }
 static uint8_t my_id() { return S ? S->my_id() : 0; }
 
+static bool in_editor_or_load_mode()
+{
+    uint32_t m = game::mode_id();
+    return m == modes::kEditor || m == modes::kEdit || m == modes::kLoad;
+}
+
 bool enabled() { return g_rivals_tribe_fix && rivals::enabled(); }
 
 bool active()
 {
     return g_rivals_tribe_fix && rivals::active_in_stage() && game::mode_id() == modes::kTribe && S && S->connected();
+}
+
+static bool g_was_active_flag_ref(); // forward declared helper below
+bool active_in_mode()
+{
+    if (active())
+        return true;
+    return g_rivals_tribe_fix && g_was_active_flag_ref() && S && S->connected() &&
+           rivals::stage_is_rivals(rivals::Stage::Tribe) && in_editor_or_load_mode();
 }
 
 static uint32_t tribe_pol(void* t)
@@ -274,22 +294,61 @@ static uint32_t tribe_tools_mask(void* t)
     return mask;
 }
 
-static void unlock_tool_local(int kind, void* t)
+static bool vtable_ok(const void* obj, size_t bytes)
 {
-    if (kind < kMinToolKind || kind > kMaxToolKind)
+    if (!obj || !skg::readable(obj, 4))
+        return false;
+    uintptr_t vt = *(const uintptr_t*)obj;
+    return vt >= 0x10000u && skg::readable((const void*)vt, bytes);
+}
+
+static std::vector<int> g_pending_tool_ui_unlocks;
+static bool g_tool_ui_unlock_queued = false;
+LIFECYCLE_STATE(
+    "tribe_rivals.tool_ui_unlocks", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] {
+        g_pending_tool_ui_unlocks.clear();
+        g_tool_ui_unlock_queued = false;
+    },
+    []() -> size_t { return g_pending_tool_ui_unlocks.size(); });
+
+static void flush_tool_ui_unlocks_task(void*)
+{
+    g_tool_ui_unlock_queued = false;
+    if (game::mode_id() != modes::kTribe || g_pending_tool_ui_unlocks.empty()) {
+        g_pending_tool_ui_unlocks.clear();
         return;
-    if (t && a_SetToolPurchased && skg::readable(t, 0x19DC))
-        thiscall<void>(a_SetToolPurchased, t, kind);
+    }
+    auto kinds = std::move(g_pending_tool_ui_unlocks);
+    g_pending_tool_ui_unlocks.clear();
     void* ui = a_TribeUiGet ? skg::cdecl_call<void*>(a_TribeUiGet) : nullptr;
-    if (ui && a_ToolSetAt && skg::readable((uint8_t*)ui + 0xA8, 0x18)) {
-        // BUG-1625: call Tribe_UnlockToolNotify (0x00CD7280) BEFORE inserting into cTribeUI+0xA8,
-        // matching native Tribe_GrantEarnedTools (0x00CD989B); 0x00CD7070 early-returns if already present.
+    if (!ui || !a_ToolSetAt || !skg::readable((uint8_t*)ui + 0xA8, 0x18))
+        return;
+    for (int kind : kinds) {
+        if (kind < kMinToolKind || kind > kMaxToolKind)
+            continue;
+        // BUG-1625 / BUG-1674: call Tribe_UnlockToolNotify outside Present before inserting into cTribeUI+0xA8.
         if (a_UnlockToolNotify)
             skg::cdecl_call<void>(a_UnlockToolNotify, kind);
         int k = kind;
         int* slot = thiscall<int*>(a_ToolSetAt, (uint8_t*)ui + 0xA8, &k);
         if (slot)
             *slot = 1;
+    }
+}
+
+static void unlock_tool_local(int kind, void* t)
+{
+    if (kind < kMinToolKind || kind > kMaxToolKind)
+        return;
+    if (t && a_SetToolPurchased && skg::readable(t, 0x19DC))
+        thiscall<void>(a_SetToolPurchased, t, kind);
+    if (std::find(g_pending_tool_ui_unlocks.begin(), g_pending_tool_ui_unlocks.end(), kind) ==
+        g_pending_tool_ui_unlocks.end())
+        g_pending_tool_ui_unlocks.push_back(kind);
+    if (H && !g_tool_ui_unlock_queued) {
+        g_tool_ui_unlock_queued = true;
+        H->run_outside_frame(flush_tool_ui_unlocks_task, nullptr);
     }
 }
 
@@ -365,6 +424,8 @@ static std::string g_slot_key[rivals::kMaxPlayers];
 static GuestSpeciesState g_guest_sp[rivals::kMaxPlayers];
 static uint32_t g_assign_rev = 0;
 static bool g_was_active = false;
+static uint32_t g_rivals_world = 0; // BUG-1684: world ID when Tribe Rivals was last active
+static bool g_was_active_flag_ref() { return g_was_active; }
 static bool g_guest_npc_rels_rx = false;
 
 // Guest perspective swap state (R1)
@@ -412,12 +473,26 @@ struct SavedCitizenKey {
 };
 static std::vector<SavedCitizenKey> g_saved_citizen_keys;
 
-// Away-play preservation while host is temporarily in an editor (kEdit/kEditor):
-// queue guest SellTool / BuyMember / FoodDelta ops on host and preserve guest local food delta across host absence.
+// Away-play preservation while host is temporarily in an editor (kEdit/kEditor/kLoad, BUG-1681):
+// queue guest SellTool / BuyMember / FoodDelta / Gift / RaidFood / DraftPick / StageRaceEnd / NpcInfluence ops on host
+// and preserve guest local food delta across host absence.
+enum class AwayKind : uint8_t {
+    Custom = 0,
+    Gift = 1,
+    RaidFood = 2,
+    DraftPick = 3,
+    StageRaceEnd = 4,
+    NpcInfluenceSync = 5,
+};
 struct AwayOp {
+    AwayKind kind = AwayKind::Custom;
     uint8_t from = 0;
+    uint8_t to = 0;
     CustomOp op = CustomOp::FoodDelta;
+    GiftKind gift_kind = GiftKind::Food;
+    uint8_t inf_action = 0;
     int32_t value = 0;
+    uint32_t u32_arg = 0;
     uint32_t world = 0;
     double at = 0.0;
 };
@@ -484,7 +559,28 @@ static uint32_t g_wipes_recovered = 0;
 static uint32_t g_immune_blocked = 0;
 static uint32_t g_immune_broken = 0;
 static uint32_t g_foodmat_blocked = 0;
-static double g_last_hut_floor_notice = 0.0;
+static double g_last_hut_floor_notice[rivals::kMaxPlayers] = {};
+static double g_last_pvp_social_hint[rivals::kMaxPlayers] = {};
+
+static void host_send_local_hint(uint8_t pid, int32_t hint_id)
+{
+    if (!rivals::valid_player(pid))
+        return;
+    if (pid == 0) {
+        if (hint_id == 1)
+            local_notice(i18n::tr(
+                "To ally with another player in Rivals, use the Rivals Diplomacy panel.",
+                "Чтобы заключить союз с другим игроком в Соперниках, используйте панель дипломатии Rivals."));
+        else if (hint_id == 2)
+            local_notice(i18n::tr("Rival main hut is protected from destruction (attacks raid food instead)."));
+        return;
+    }
+    if (!is_host())
+        return;
+    net::Writer w;
+    write_food_sync(w, {CustomOp::LocalHint, pid, hint_id, 0});
+    rivals::send_faction_to(pid, rivals::Stage::Tribe, wire::rivals_faction::SK_STAGE_CUSTOM, w);
+}
 
 bool wipe_recovery_active() { return active() && g_wipe_recovery_fix; }
 
@@ -806,11 +902,11 @@ static int SK_THISCALL h_HutTD(void* comb, float dmg, uint32_t pol, int type, co
                 }
             }
             if (clamped <= 0.0f) {
-                if (g_tribe_polish_fix && war && rivals::valid_player(ao) && rivals::valid_player(vo) && ao == 0) {
+                if (g_tribe_polish_fix && war && rivals::valid_player(ao) && rivals::valid_player(vo)) { // BUG-1644: guests too
                     double now = H ? H->time_seconds() : 0.0;
-                    if (now - g_last_hut_floor_notice >= 30.0) {
-                        g_last_hut_floor_notice = now;
-                        local_notice(i18n::tr("Rival main hut is protected from destruction (attacks raid food instead)."));
+                    if (now - g_last_hut_floor_notice[ao] >= 30.0) {
+                        g_last_hut_floor_notice[ao] = now;
+                        host_send_local_hint(ao, 2);
                     }
                 }
                 return 0;
@@ -858,6 +954,13 @@ using GoalListener_t = bool(SK_THISCALL*)(void*, uint32_t, void*);
 static GoalListener_t o_TribeGoalListener = nullptr;
 static bool SK_THISCALL h_TribeGoalListener(void* self, uint32_t msg_id, void* data)
 {
+    // BUG-1661: Suppress Guest-side duplicate Flying Fish bundle spawns from Swarm effect 0x3F370771; Host spawns authoritatively.
+    if (msg_id == kMsgFlyingFishDrop) {
+        if (is_guest() && tribe::active() && !tribe::local_play())
+            return false;
+        if (is_host() && tribe::active())
+            tribe::note_host_flying_fish_drop();
+    }
     if (wipe_recovery_active() && (msg_id == kMsgPopDestroyed || msg_id == kMsgHutDestroyed)) {
         void* victim = (msg_id == kMsgHutDestroyed && data && skg::readable(data, 0x0C)) ? F<void*>(data, 0x08) : nullptr;
         bool victim_is_player =
@@ -907,11 +1010,14 @@ static void* tribe_of_bundle(void* gd)
 
 static void* resolve_tribe_from_obj(void* obj)
 {
-    if (!obj || IsBadReadPtr(obj, 4))
+    if (!obj || !skg::readable(obj, 4))
         return nullptr;
     void* gd = obj;
-    if (!game::listed(gd, 0))
+    if (!game::listed(gd, 0)) {
+        if (!vtable_ok(obj, 0x10)) // BUG-1673
+            return nullptr;
         gd = vcall<void*>(obj, 0xC / 4, (uint32_t)0x17F243Bu);
+    }
     if (!gd || !game::listed(gd, 0))
         return nullptr;
     uint32_t noun = game::noun_id(gd);
@@ -987,22 +1093,33 @@ using CommunityEditorSell_t = void(SK_THISCALL*)(void*, void*);
 static CommunityEditorSell_t o_CommunityEditorSell = nullptr;
 static void SK_THISCALL h_CommunityEditorSell(void* editor, void* spatial)
 {
-    if (g_tribe_082_fix && active() && is_guest() && spatial && !IsBadReadPtr(spatial, 4)) {
-        void* gd = g_tribe_sell_cast_fix
-                       ? vcall<void*>(spatial, kSpatialCastVtableSlot, kTribeToolTypeId)
-                       : vcall<void*>(spatial, 0xC / 4, (uint32_t)0x17F243Bu);
-        if (gd && game::listed(gd, kToolNoun) && skg::readable(gd, 0x1FC)) {
-            void* tt = F<void*>(gd, 0x1F8);
-            int kind = tribe::tool_type(gd);
-            if (tt == tribe_of_player(my_id()) && kind >= kMinToolKind && kind <= kMaxToolKind) {
-                net::Writer w;
-                write_food_sync(w, {CustomOp::SellTool, my_id(), kind, 0});
-                rivals::send_faction_to(0, rivals::Stage::Tribe, wire::rivals_faction::SK_STAGE_CUSTOM, w);
-                if (tribe::local_play())
-                    g_guest_away_food.offset += tool_sell_refund(kind); // avoid double-counting refund in FoodDelta
-                g_tools_sold++;
-                if (H && M)
-                    H->log(M, SK_INFO, "tribe_rivals: guest requested sell of tool hut kind=%d (BUG-1580/BUG-1586)", kind);
+    if (is_guest() && vtable_ok(spatial, g_tribe_sell_cast_fix ? 0xBC : 0x10)) { // BUG-1673
+        if (g_tribe_082_fix && active()) {
+            void* gd = g_tribe_sell_cast_fix
+                           ? vcall<void*>(spatial, kSpatialCastVtableSlot, kTribeToolTypeId)
+                           : vcall<void*>(spatial, 0xC / 4, (uint32_t)0x17F243Bu);
+            if (gd && game::listed(gd, kToolNoun) && skg::readable(gd, 0x1FC)) {
+                void* tt = F<void*>(gd, 0x1F8);
+                int kind = tribe::tool_type(gd);
+                if (tt == tribe_of_player(my_id()) && kind >= kMinToolKind && kind <= kMaxToolKind) {
+                    net::Writer w;
+                    write_food_sync(w, {CustomOp::SellTool, my_id(), kind, 0});
+                    rivals::send_faction_to(0, rivals::Stage::Tribe, wire::rivals_faction::SK_STAGE_CUSTOM, w);
+                    if (tribe::local_play())
+                        g_guest_away_food.offset += tool_sell_refund(kind); // avoid double-counting refund in FoodDelta
+                    g_tools_sold++;
+                    if (H && M)
+                        H->log(M, SK_INFO, "tribe_rivals: guest requested sell of tool hut kind=%d (BUG-1580/BUG-1586)", kind);
+                }
+            }
+        } else if (!active() && tribe::active() && !tribe::local_play()) {
+            // BUG-1642: Also relay tool shack sells in Tribe Together so Host removes the shack instead of respawning it.
+            void* gd = vcall<void*>(spatial, kSpatialCastVtableSlot, kTribeToolTypeId);
+            if (gd && game::listed(gd, kToolNoun) && skg::readable(gd, 0x1FC)) {
+                void* tt = F<void*>(gd, 0x1F8);
+                int kind = tribe::tool_type(gd);
+                if (tt == tribe::player_tribe() && kind >= kMinToolKind && kind <= kMaxToolKind)
+                    tribe::guest_relay_together_sell(kind);
             }
         }
     }
@@ -1076,35 +1193,50 @@ static void apply_rel_internal(void* mgr, uint32_t polA, uint32_t polB, NpcRel w
 }
 
 static void host_sync_npc_rels_to_guests();
-static double g_last_pvp_social_hint = 0.0;
+static void host_send_food(uint8_t pid, bool force = false);
 
 static float SK_THISCALL h_ApplyRel(void* mgr, uint32_t polA, uint32_t polB, uint32_t eventId, float scale)
 {
     float res = o_ApplyRel(mgr, polA, polB, eventId, scale);
-    if (!g_in_internal_rel && active() && is_host() && scale > 0.0f &&
-        (eventId == kRelEventSocial || eventId == kRelEventGift)) {
-        uint8_t actor = owner_of_pol(polB);
-        uint8_t target_owner = owner_of_pol(polA);
-        if (rivals::valid_player(actor) && target_owner == kNoOwner && polA != 0) {
-            int32_t gain = (eventId == kRelEventSocial) ? kInfluenceMusicGain : kInfluenceGiftGain;
-            rivals::grant_influence(actor, gain, eventId == kRelEventSocial ? "tribe music" : "tribe gift");
-            g_inf_earned++;
-            int lvl = rel_level_of(mgr, rel_value(mgr, polA, polB));
-            NpcRel prev = g_npc_rels.get(actor, polA);
-            NpcRel next = rel_from_game_level(lvl, false);
-            g_npc_rels.set(actor, polA, next);
-            if (actor != 0 && prev != NpcRel::Allied && next == NpcRel::Allied)
-                history::record_tribe_outcome(actor, true);
-            if (g_tribe_alliance_sync_fix && next != prev)
-                host_sync_npc_rels_to_guests();
-        } else if (g_tribe_alliance_sync_fix && rivals::valid_player(actor) && rivals::valid_player(target_owner) &&
-                   actor != target_owner && actor == 0 && !rivals::allied(actor, target_owner)) {
-            double now = H ? H->time_seconds() : 0.0;
-            if (now - g_last_pvp_social_hint >= 8.0) {
-                g_last_pvp_social_hint = now;
-                local_notice(i18n::tr(
-                    "To ally with another player in Rivals, use the Rivals Diplomacy panel.",
-                    "Чтобы заключить союз с другим игроком в Соперниках, используйте панель дипломатии Rivals."));
+    if (!g_in_internal_rel && active() && is_host()) {
+        // BUG-1644: Host or Guest food-mat RaidFood (0x0530CF02) against a rival player must break PvP shield
+        // and enforce kRaidFoodFloor so Host cannot raid food freely under shield or below the 10-food floor.
+        if (is_tribe_raid_food_event(eventId)) {
+            uint8_t actor = owner_of_pol(polB);
+            uint8_t target_owner = owner_of_pol(polA);
+            if (rivals::valid_player(actor) && rivals::valid_player(target_owner) && actor != target_owner) {
+                note_pvp_aggression(actor, target_owner);
+                if (g_wipe_recovery_fix) {
+                    if (void* vt = tribe_of_player(target_owner); vt && tribe_food(vt) < kRaidFoodFloor) {
+                        tribe_set_food(vt, kRaidFoodFloor);
+                        if (target_owner != 0)
+                            host_send_food(target_owner, true);
+                    }
+                }
+            }
+        }
+        if (scale > 0.0f && is_tribe_gift_or_social_event(eventId)) {
+            uint8_t actor = owner_of_pol(polB);
+            uint8_t target_owner = owner_of_pol(polA);
+            if (rivals::valid_player(actor) && target_owner == kNoOwner && polA != 0) {
+                int32_t gain = (eventId == kRelEventSocial) ? kInfluenceMusicGain : kInfluenceGiftGain;
+                rivals::grant_influence(actor, gain, eventId == kRelEventSocial ? "tribe music" : "tribe gift");
+                g_inf_earned++;
+                int lvl = rel_level_of(mgr, rel_value(mgr, polA, polB));
+                NpcRel prev = g_npc_rels.get(actor, polA);
+                NpcRel next = rel_from_game_level(lvl, false);
+                g_npc_rels.set(actor, polA, next);
+                if (actor != 0 && prev != NpcRel::Allied && next == NpcRel::Allied)
+                    history::record_tribe_outcome(actor, true);
+                if (g_tribe_alliance_sync_fix && next != prev)
+                    host_sync_npc_rels_to_guests();
+            } else if (g_tribe_alliance_sync_fix && rivals::valid_player(actor) && rivals::valid_player(target_owner) &&
+                       actor != target_owner && !rivals::allied(actor, target_owner)) { // BUG-1644: guests too
+                double now = H ? H->time_seconds() : 0.0;
+                if (now - g_last_pvp_social_hint[actor] >= 8.0) {
+                    g_last_pvp_social_hint[actor] = now;
+                    host_send_local_hint(actor, 1);
+                }
             }
         }
     }
@@ -1140,7 +1272,7 @@ bool filter_citizen_damage(void* victim, void* attacker)
 
 int override_choose_action(void* target_obj, int vanilla_action)
 {
-    if (!active() || !target_obj || IsBadReadPtr(target_obj, 4))
+    if (!active() || !vtable_ok(target_obj, 0x10)) // BUG-1673
         return 0;
     void* gd = vcall<void*>(target_obj, 0xC / 4, (uint32_t)0x17F243Bu);
     if (!gd || !game::listed(gd, 0))
@@ -1389,9 +1521,77 @@ static void set_cursor_tribe_list(void* t)
         thiscall<void>(a_CursorSetObjects, cur, (uint8_t*)t + 0x354);
 }
 
-static void rebuild_minimap()
+static bool g_minimap_rebuild_queued = false;
+static game::LiveRef g_persp_old_tribe;
+static game::LiveRef g_persp_new_tribe;
+static bool g_persp_ui_queued = false;
+LIFECYCLE_STATE(
+    "tribe_rivals.minimap_q", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] {
+        g_minimap_rebuild_queued = false;
+        g_persp_ui_queued = false;
+        g_persp_old_tribe = {};
+        g_persp_new_tribe = {};
+    },
+    []() -> size_t { return (g_minimap_rebuild_queued ? 1 : 0) + (g_persp_ui_queued ? 1 : 0); });
+
+static void clear_tribe_selection(void* t)
 {
-    if (!a_TribeUiGet || !a_MinimapRebuild)
+    if (!t)
+        return;
+    for (void* m : tribe::members(t)) {
+        if (m && skg::readable((uint8_t*)m + 0x12C, 1))
+            F<uint8_t>(m, 0x12C) = 0;
+    }
+}
+
+static void rebuild_perspective_ui_task(void*)
+{
+    g_persp_ui_queued = false;
+    game::LiveRef old_ref = g_persp_old_tribe;
+    game::LiveRef new_ref = g_persp_new_tribe;
+    g_persp_old_tribe = {};
+    g_persp_new_tribe = {};
+    if (game::mode_id() != modes::kTribe)
+        return;
+    void* ui = a_TribeUiGet ? skg::cdecl_call<void*>(a_TribeUiGet) : nullptr;
+    if (ui) {
+        if (a_RemoveMemberCard && game::alive(old_ref)) {
+            for (void* m : tribe::members(old_ref.p))
+                if (m && game::listed(m, kCitizenNoun))
+                    thiscall<void>(a_RemoveMemberCard, ui, m);
+        }
+        if (a_AddMemberCard && game::alive(new_ref)) {
+            for (void* m : tribe::members(new_ref.p))
+                if (m && game::listed(m, kCitizenNoun))
+                    thiscall<void>(a_AddMemberCard, ui, m);
+        }
+        void* game_ui = skg::readable(ui, 0x244) ? F<void*>(ui, 0x240) : nullptr;
+        if (a_MinimapRebuild && game_ui && skg::readable(game_ui, 0x100))
+            thiscall<void>(a_MinimapRebuild, game_ui);
+    }
+    if (a_BarRebuild && a_BarPtr && skg::readable((void*)a_BarPtr, 4)) {
+        uint8_t* bar = *(uint8_t**)a_BarPtr;
+        if (bar && skg::readable(bar, 0xD8))
+            skg::cdecl_call<void>(a_BarRebuild);
+    }
+}
+
+static void queue_perspective_ui_refresh(void* old_tribe, void* new_tribe)
+{
+    // BUG-1684: Rebuild Tribal roster cards, minimap, and ability bar outside frame after perspective switch.
+    g_persp_old_tribe = old_tribe ? game::LiveRef{old_tribe, game::object_serial(old_tribe), kTribeNoun} : game::LiveRef{};
+    g_persp_new_tribe = new_tribe ? game::LiveRef{new_tribe, game::object_serial(new_tribe), kTribeNoun} : game::LiveRef{};
+    if (H && !g_persp_ui_queued) {
+        g_persp_ui_queued = true;
+        H->run_outside_frame(rebuild_perspective_ui_task, nullptr);
+    }
+}
+
+static void rebuild_minimap_task(void*)
+{
+    g_minimap_rebuild_queued = false;
+    if (game::mode_id() != modes::kTribe || !a_TribeUiGet || !a_MinimapRebuild)
         return;
     void* ui = skg::cdecl_call<void*>(a_TribeUiGet);
     void* game_ui = ui && skg::readable(ui, 0x244) ? F<void*>(ui, 0x240) : nullptr;
@@ -1399,23 +1599,40 @@ static void rebuild_minimap()
         thiscall<void>(a_MinimapRebuild, game_ui);
 }
 
-static void restore_guest_perspective(const char* why)
+static void rebuild_minimap()
+{
+    // BUG-1674: Never invoke TribeGameUI_MinimapRebuild synchronously on Present or inside save hooks.
+    if (!a_TribeUiGet || !a_MinimapRebuild || !H || g_minimap_rebuild_queued)
+        return;
+    g_minimap_rebuild_queued = true;
+    H->run_outside_frame(rebuild_minimap_task, nullptr);
+}
+
+static void restore_guest_perspective(const char* why, bool ui_refresh = true)
 {
     if (!g_swapped)
         return;
     void* orig = orig_pt_live();
+    void* prev = tribe::player_tribe();
     void* nm = game::noun_manager();
     if (orig && nm && a_SetPlayerTribe && game::mode_id() == modes::kTribe) {
+        if (ui_refresh && prev && prev != orig)
+            clear_tribe_selection(prev);
         thiscall<void>(a_SetPlayerTribe, nm, orig);
         set_cursor_tribe_list(orig);
-        rebuild_minimap();
+        if (ui_refresh) {
+            if (prev && prev != orig)
+                queue_perspective_ui_refresh(prev, orig);
+            else
+                rebuild_minimap();
+        }
         if (H && M)
             H->log(M, SK_INFO, "tribe_rivals: restored guest perspective to original tribe %p (%s)", orig, why);
     }
     g_swapped = false;
 }
 
-static void apply_guest_perspective()
+static void apply_guest_perspective(bool ui_refresh = true)
 {
     if (!active() || !is_guest() || !a_SetPlayerTribe || g_save_temp_unswapped)
         return;
@@ -1441,12 +1658,16 @@ static void apply_guest_perspective()
         return;
     g_my_tribe = target;
     g_my_tribe_serial = game::object_serial(target);
-    if (tribe::player_tribe() != target) {
+    void* prev = tribe::player_tribe();
+    if (prev != target) {
         void* nm = game::noun_manager();
         if (nm) {
+            if (ui_refresh && prev)
+                clear_tribe_selection(prev); // BUG-1684: drop stale Together selection before swapping perspective
             thiscall<void>(a_SetPlayerTribe, nm, target);
             set_cursor_tribe_list(target);
-            rebuild_minimap();
+            if (ui_refresh)
+                queue_perspective_ui_refresh(prev, target); // BUG-1684: rebuild roster cards + minimap + ability bar
             g_swapped = true;
             if (H && M)
                 H->log(M, SK_INFO, "tribe_rivals: guest perspective swapped to tribe %p (pol %08X, orig %p)", target,
@@ -1507,7 +1728,7 @@ static void host_broadcast_assign()
     rivals::broadcast_faction(rivals::Stage::Tribe, wire::rivals_faction::SK_ASSIGN, w);
 }
 
-static void host_send_food(uint8_t pid, bool force = false)
+static void host_send_food(uint8_t pid, bool force)
 {
     if (!is_host() || !active() || pid == 0 || !rivals::valid_player(pid))
         return;
@@ -1663,12 +1884,41 @@ static void host_unlock_stage_advance()
         H->log(M, SK_INFO, "tribe_rivals: unlocked Tribe->Civ advance button (R3 forced transition)");
 }
 
+static bool host_in_editor_tribe_rivals();
+static void host_queue_away_op_ex(const AwayOp& op);
+
 // ---- Callbacks registered with rivals.cpp ----
 static bool on_npc_influence(rivals::Stage stage, rivals::InfluenceAction action, uint8_t actor, uint32_t npc_id,
                              uint8_t rival_id)
 {
-    if (stage != rivals::Stage::Tribe || !active() || !is_host())
+    if (stage != rivals::Stage::Tribe || !is_host())
         return false;
+    // BUG-1681: When Host is temporarily in Tribal Outfitter, update preserved g_npc_rels and queue native rel sync.
+    if (!active()) {
+        if (!host_in_editor_tribe_rivals() || !npc_id)
+            return false;
+        bool ok = false;
+        if (action == rivals::InfluenceAction::TurnAgainst)
+            ok = g_npc_rels.step_down(rival_id, npc_id);
+        else if (action == rivals::InfluenceAction::Protect)
+            ok = true;
+        else if (action == rivals::InfluenceAction::SmoothOver) {
+            NpcRel prev = g_npc_rels.get(actor, npc_id);
+            ok = g_npc_rels.step_up(actor, npc_id);
+            if (ok && actor != 0 && prev != NpcRel::Allied && g_npc_rels.get(actor, npc_id) == NpcRel::Allied)
+                history::record_tribe_outcome(actor, true);
+        }
+        if (ok) {
+            AwayOp op;
+            op.kind = AwayKind::NpcInfluenceSync;
+            op.from = actor;
+            op.to = rival_id;
+            op.inf_action = (uint8_t)action;
+            op.u32_arg = npc_id;
+            host_queue_away_op_ex(op);
+        }
+        return ok;
+    }
     void* npc = find_tribe_by_pol_or_pos(npc_id, 0, 0, 0);
     if (!npc || is_player_owned_tribe(npc))
         return false; // must target a remaining NPC tribe
@@ -1718,11 +1968,21 @@ static bool on_buy_influence(uint8_t actor, int32_t price, int32_t /*gain*/)
 
 static void on_draft_pick(uint8_t actor, uint32_t item_id, uint8_t /*kind*/, const std::string& /*label*/)
 {
-    if (!active() || !is_host())
+    if (!is_host())
         return;
     int tool = (int)item_id;
     if (tool < kMinToolKind || tool > kMaxToolKind)
         return;
+    if (!active()) {
+        if (host_in_editor_tribe_rivals()) { // BUG-1681: defer draft unlock until Host returns from editor
+            AwayOp op;
+            op.kind = AwayKind::DraftPick;
+            op.from = actor;
+            op.value = tool;
+            host_queue_away_op_ex(op);
+        }
+        return;
+    }
     void* t = tribe_of_player(actor);
     if (actor == 0) {
         unlock_tool_local(tool, t);
@@ -1739,8 +1999,17 @@ static void on_draft_pick(uint8_t actor, uint32_t item_id, uint8_t /*kind*/, con
 
 static void on_stage_race_end(uint8_t winner)
 {
-    if (!active() || !is_host() || g_race_end_handled)
+    if (!is_host() || g_race_end_handled)
         return;
+    if (!active()) {
+        if (host_in_editor_tribe_rivals()) { // BUG-1681: defer stage-race draft start until Host returns
+            AwayOp op;
+            op.kind = AwayKind::StageRaceEnd;
+            op.from = winner;
+            host_queue_away_op_ex(op);
+        }
+        return;
+    }
     g_race_end_handled = true;
     void* wt = tribe_of_player(winner);
     uint32_t mask = wt ? tribe_tools_mask(wt) : 0u;
@@ -1874,14 +2143,29 @@ static void host_apply_food_delta(uint8_t from, int32_t delta)
                (int)clamped, (int)tribe_food(gt));
 }
 
-static void host_queue_away_op(uint8_t from, CustomOp op, int32_t value)
+static void host_queue_away_op_ex(const AwayOp& in)
 {
+    AwayOp op = in;
+    op.world = modes::current_world();
+    if (!op.world)
+        op.world = g_rivals_world;
+    op.at = H ? H->time_seconds() : 0.0;
     if (g_away_ops.size() >= 64)
         g_away_ops.erase(g_away_ops.begin());
-    g_away_ops.push_back({from, op, value, modes::current_world(), H ? H->time_seconds() : 0.0});
+    g_away_ops.push_back(op);
     if (H && M)
-        H->log(M, SK_INFO, "tribe_rivals: queued guest %u op=%u val=%d while host is in editor (%zu queued)",
-               (unsigned)from, (unsigned)op, (int)value, g_away_ops.size());
+        H->log(M, SK_INFO, "tribe_rivals: queued away kind=%u from=%u op=%u val=%d while host is in editor (%zu queued)",
+               (unsigned)op.kind, (unsigned)op.from, (unsigned)op.op, (int)op.value, g_away_ops.size());
+}
+
+static void host_queue_away_op(uint8_t from, CustomOp op, int32_t value)
+{
+    AwayOp a;
+    a.kind = AwayKind::Custom;
+    a.from = from;
+    a.op = op;
+    a.value = value;
+    host_queue_away_op_ex(a);
 }
 
 static void host_drain_away_ops(double now)
@@ -1894,7 +2178,14 @@ static void host_drain_away_ops(double now)
             it = g_away_ops.erase(it);
             continue;
         }
-        if (!tribe_of_player(it->from)) {
+        bool needs_from_tribe =
+            (it->kind == AwayKind::Custom || it->kind == AwayKind::Gift || it->kind == AwayKind::RaidFood ||
+             it->kind == AwayKind::DraftPick);
+        if (needs_from_tribe && !tribe_of_player(it->from)) {
+            ++it;
+            continue;
+        }
+        if ((it->kind == AwayKind::Gift || it->kind == AwayKind::RaidFood) && !tribe_of_player(it->to)) {
             ++it;
             continue;
         }
@@ -1903,12 +2194,30 @@ static void host_drain_away_ops(double now)
         g_host_away_food_until = std::max(g_host_away_food_until, now + 5.0);
         if (cur_world)
             g_host_away_food_world = cur_world;
-        if (op.op == CustomOp::BuyMember)
-            handle_guest_baby(op.from, 0.f, 0.f, 0.f);
-        else if (op.op == CustomOp::SellTool && g_tribe_082_fix)
-            host_apply_sell_tool(op.from, op.value);
-        else if (op.op == CustomOp::FoodDelta)
-            host_apply_food_delta(op.from, op.value);
+        if (op.kind == AwayKind::Custom) {
+            if (op.op == CustomOp::BuyMember)
+                handle_guest_baby(op.from, 0.f, 0.f, 0.f);
+            else if (op.op == CustomOp::SellTool && g_tribe_082_fix)
+                host_apply_sell_tool(op.from, op.value);
+            else if (op.op == CustomOp::FoodDelta)
+                host_apply_food_delta(op.from, op.value);
+        } else if (op.kind == AwayKind::Gift) {
+            (void)host_apply_gift(op.from, op.to, op.gift_kind, op.value);
+        } else if (op.kind == AwayKind::RaidFood) {
+            host_try_war_food_raid(op.from, op.to, op.value);
+        } else if (op.kind == AwayKind::DraftPick) {
+            on_draft_pick(op.from, (uint32_t)op.value, 0, "");
+        } else if (op.kind == AwayKind::StageRaceEnd) {
+            on_stage_race_end(op.from);
+        } else if (op.kind == AwayKind::NpcInfluenceSync) {
+            void* mgr = rel_mgr();
+            uint8_t subject =
+                (op.inf_action == (uint8_t)rivals::InfluenceAction::TurnAgainst) ? op.to : op.from;
+            void* st = tribe_of_player(subject);
+            if (st && mgr && op.u32_arg)
+                apply_rel_internal(mgr, op.u32_arg, tribe_pol(st), g_npc_rels.get(subject, op.u32_arg));
+            host_sync_npc_rels_to_guests();
+        }
     }
 }
 
@@ -1982,7 +2291,17 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         GiftMsg m;
         if (!read_gift(r, m))
             return;
-        host_apply_gift(from, m.to_pid, m.kind, m.value);
+        if (host_in_editor_tribe_rivals()) { // BUG-1681
+            AwayOp op;
+            op.kind = AwayKind::Gift;
+            op.from = from;
+            op.to = m.to_pid;
+            op.gift_kind = m.kind;
+            op.value = m.value;
+            host_queue_away_op_ex(op);
+        } else {
+            host_apply_gift(from, m.to_pid, m.kind, m.value);
+        }
         return;
     }
     if (subkind == SK_PVP_HIT) {
@@ -1995,7 +2314,16 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             if (now - g_last_raid_at[from] >= 3.0) {
                 g_last_raid_at[from] = now;
                 int32_t want = std::max<int32_t>(1, std::min<int32_t>(10, (int32_t)std::lround(m.amount)));
-                host_try_war_food_raid(from, m.victim_pid, want);
+                if (host_in_editor_tribe_rivals()) { // BUG-1681
+                    AwayOp op;
+                    op.kind = AwayKind::RaidFood;
+                    op.from = from;
+                    op.to = m.victim_pid;
+                    op.value = want;
+                    host_queue_away_op_ex(op);
+                } else {
+                    host_try_war_food_raid(from, m.victim_pid, want);
+                }
             }
         } else if (is_guest() && from == 0 && m.kind == PvpHitKind::RaidFood) {
             g_raids_done++;
@@ -2071,6 +2399,14 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                        "tribe_rivals: rejected positive FoodDelta (%+d) from player %u outside editor/grace window (H13-2)",
                        (int)m.value, (unsigned)from);
             }
+        } else if (is_guest() && from == 0 && m.op == CustomOp::LocalHint && m.player_id == my_id()) {
+            // BUG-1644: Per-player local hint sent by Host for PvP social/main-hut floor feedback.
+            if (m.value == 1)
+                local_notice(i18n::tr(
+                    "To ally with another player in Rivals, use the Rivals Diplomacy panel.",
+                    "Чтобы заключить союз с другим игроком в Соперниках, используйте панель дипломатии Rivals."));
+            else if (m.value == 2)
+                local_notice(i18n::tr("Rival main hut is protected from destruction (attacks raid food instead)."));
         } else if (is_guest() && from == 0 && m.op == CustomOp::ChiefRespawn && rivals::valid_player(m.player_id)) {
             double now = H ? H->time_seconds() : 0.0;
             bool now_ko = (m.tools_mask & 1u) != 0 && m.value > 0;
@@ -2535,6 +2871,8 @@ static void host_ensure_assignments(double now)
     if (!pt || !S)
         return;
     // Host always owns player_tribe()
+    if (!g_owned[0].ptr || !tribe_alive(g_owned[0].ptr, g_owned[0].serial))
+        arm_wipe_grace(g_wipe[0], now); // BUG-1684: post-assignment / editor-return grace
     g_owned[0].ptr = pt;
     g_owned[0].serial = game::object_serial(pt);
     g_owned[0].pol = tribe_pol(pt);
@@ -2634,6 +2972,7 @@ static void host_ensure_assignments(double now)
         ot.pol = tribe_pol(picked);
         ot.pos = tribe::tribe_pos(picked);
         g_slot_key[pid] = pkey;
+        arm_wipe_grace(g_wipe[pid], now); // BUG-1684: 10s grace after assignment / mode-switch / editor return
         // H2-3: restore stashed NPC relations and pack pets by stable key (if rejoining); newcomer gets clean slot.
         g_npc_rels.restore_player(pid, pkey);
         g_pack_pets.restore_player(pid, pkey);
@@ -2856,7 +3195,7 @@ static void save_start()
     g_saved_citizen_keys.clear();
     if (g_swapped) {
         g_save_temp_unswapped = true;
-        restore_guest_perspective("save_start");
+        restore_guest_perspective("save_start", false); // BUG-1674: never rebuild minimap inside save hooks
     }
     if (a_SpeciesSlot && a_SetSpeciesSlot) {
         for (int p = 1; p < rivals::kMaxPlayers; p++) {
@@ -2899,7 +3238,7 @@ static void save_end()
     g_saved_slots.clear();
     if (g_save_temp_unswapped) {
         g_save_temp_unswapped = false;
-        apply_guest_perspective();
+        apply_guest_perspective(false); // BUG-1674: never rebuild minimap inside save hooks
     }
 }
 
@@ -3188,6 +3527,31 @@ static void host_wipe_recovery_tick(double now)
     }
 }
 
+// BUG-1684: Soft pointer-only reset across Tribal Outfitter visits on the same planet so assignments,
+// NPC relations, wipe shields, and race state survive editor round-trips intact.
+static void reset_live_pointers_for_editor()
+{
+    double now = H ? H->time_seconds() : 0.0;
+    g_swapped = false;
+    for (int i = 0; i < rivals::kMaxPlayers; i++) {
+        g_owned[i].ptr = nullptr;
+        g_owned[i].serial = 0;
+        g_owned[i].orig_slot = nullptr;
+        g_owned[i].species_swapped = false;
+        g_owned[i].members_swapped = false;
+        g_guest_sp[i] = GuestSpeciesState{};
+        arm_wipe_grace(g_wipe[i], now);
+    }
+    g_orig_pt = nullptr;
+    g_orig_pt_serial = 0;
+    g_my_tribe = nullptr;
+    g_my_tribe_serial = 0;
+    g_save_temp_unswapped = false;
+    g_last_assign_tx = 0.0;
+    g_last_food_tx = 0.0;
+    g_last_rel_tx = 0.0;
+}
+
 static void reset_runtime(bool restore_game)
 {
     if (restore_game) {
@@ -3213,7 +3577,10 @@ static void reset_runtime(bool restore_game)
     g_last_chief_ko_tx = 0.0;
     g_last_peace_ai_tick = 0.0;
     g_last_guest_sp_sync = 0.0;
-    g_last_hut_floor_notice = 0.0;
+    for (int i = 0; i < rivals::kMaxPlayers; i++) {
+        g_last_hut_floor_notice[i] = 0.0;
+        g_last_pvp_social_hint[i] = 0.0;
+    }
     g_guest_assign.clear();
     g_guest_npc_rels.clear();
     g_orig_pt = nullptr;
@@ -3225,6 +3592,7 @@ static void reset_runtime(bool restore_game)
     g_stage_won_reported = false;
     g_race_end_handled = false;
     g_was_active = false;
+    g_rivals_world = 0;
     g_last_guest_pvp_rel = 0.0;
     g_last_auto_form = 0.0;
     g_auto_form_count = 0;
@@ -3233,8 +3601,7 @@ static void reset_runtime(bool restore_game)
     g_last_win_needed = 1;
     g_guest_away_food.reset();
     g_guest_away_food_hold_until = -100.0;
-    uint32_t m = game::mode_id();
-    if (m != modes::kEditor && m != modes::kEdit && m != modes::kLoad)
+    if (!in_editor_or_load_mode())
         g_away_ops.clear();
 }
 
@@ -3252,6 +3619,14 @@ LIFECYCLE_HOOK("tribe_rivals.session", lifecycle::kSessionEnd, -5,
 LIFECYCLE_HOOK("tribe_rivals.world", lifecycle::kWorldChange, -5,
                [](const lifecycle::Ctx&) {
                    g_pack_pets.reset_spawned(); // preserve Creature pack species across Creature -> Tribe transition
+                   if (should_preserve_editor_world_change(g_was_active, in_editor_or_load_mode(),
+                                                           rivals::stage_is_rivals(rivals::Stage::Tribe),
+                                                           modes::current_world(), g_rivals_world)) {
+                       // BUG-1684: entering/exiting Tribal Outfitter on the same planet; keep stored assign,
+                       // NPC relations, wipe state, and slot keys intact.
+                       reset_live_pointers_for_editor();
+                       return;
+                   }
                    g_stored_assign.clear();
                    g_store_serial = 0;
                    reset_runtime(false);
@@ -3312,15 +3687,17 @@ void tick_any_stage(double now)
             record_pack_pets(g_pack_pets, pl.id, sps);
         }
     }
-    if (!active() && g_was_active)
-        reset_runtime(true);
+    if (should_reset_runtime_on_inactive(active(), g_was_active, in_editor_or_load_mode(),
+                                         rivals::stage_is_rivals(rivals::Stage::Tribe)))
+        reset_runtime(true); // BUG-1684: never wipe Tribe Rivals state while Host/Guest is in Tribal Outfitter
 }
 
 void tick(double now)
 {
     bool act = active();
     if (!act) {
-        if (g_was_active)
+        if (should_reset_runtime_on_inactive(false, g_was_active, in_editor_or_load_mode(),
+                                             rivals::stage_is_rivals(rivals::Stage::Tribe)))
             reset_runtime(true);
         // H16-3: deliver Creature-stage draft payouts even when Tribe is Together.
         if (is_host() && game::mode_id() == modes::kTribe)
@@ -3328,6 +3705,8 @@ void tick(double now)
         return;
     }
     g_was_active = true;
+    if (uint32_t w = modes::current_world())
+        g_rivals_world = w;
     store_load_if_opened();
 
     if (is_host()) {
@@ -3411,6 +3790,10 @@ void init(const SkHost* host, SkMod* mod, net::Session* sess)
     a_CursorSetObjects = H->sym("SporeCoop::cGameTerrainCursor_SetObjects");
     a_MinimapRebuild = H->sym("SporeCoop::TribeGameUI_MinimapRebuild");
     a_TribeUiGet = H->sym("SporeCoop::cTribeUI_Get");
+    a_RemoveMemberCard = H->sym("SporeCoop::TribeStage_RemoveMemberCard");
+    a_AddMemberCard = H->sym("SporeCoop::TribeStage_AddMemberCard");
+    a_BarPtr = H->sym("SporeCoop::AbilityBar_ptr");
+    a_BarRebuild = H->sym("SporeCoop::AbilityBar_Rebuild");
     a_UnlockToolNotify = H->sym("SporeCoop::Tribe_UnlockToolNotify");
     a_ToolSetAt = H->sym("SporeCoop::TribeToolSet_At");
     a_RelMgrGet = H->sym("Simulator::cRelationshipManager::Get");

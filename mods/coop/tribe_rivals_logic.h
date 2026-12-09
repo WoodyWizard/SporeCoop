@@ -416,6 +416,7 @@ inline SubjugationEval evaluate_stage_end(const std::vector<uint32_t>& npc_pols,
 // ---------------- R7: War PvP, Main Village Inviolability & BUG-1571 Wipe Recovery / Immunity ----------------
 constexpr double kDefaultWipeRespawnDelay = 15.0;      // s: respawn delay after full tribe wipe
 constexpr double kDefaultWipeImmunityDuration = 300.0; // s: 5-minute PvP shield after wipe / respawn
+constexpr double kDefaultWipeAssignGraceSec = 10.0;    // BUG-1684: post-assignment / editor-return grace window
 constexpr int32_t kWipeRecoveryMinFood = 15;           // food floor on respawn so babies can be bought right away
 constexpr int32_t kRaidFoodFloor = 10;                 // war raids leave >= 10 food so defender cannot softlock
 constexpr int kWipeRespawnAdults = 2;                  // chieftain + 1 villager on wipe recovery
@@ -424,8 +425,42 @@ struct PlayerWipeState {
     bool wiping = false;
     double wipe_at = 0.0;
     double immune_until = 0.0;
+    double grace_until = 0.0; // BUG-1684: suppress false wipe detection right after assignment / mode switch / editor return
     uint32_t wipes_count = 0;
 };
+
+// BUG-1684: Arm post-assignment / post-editor wipe grace window without shrinking an existing longer grace window.
+inline void arm_wipe_grace(PlayerWipeState& st, double now, double grace_sec = kDefaultWipeAssignGraceSec)
+{
+    if (grace_sec <= 0.0)
+        return;
+    double until = now + grace_sec;
+    if (until > st.grace_until)
+        st.grace_until = until;
+}
+
+// BUG-1684: Keep Tribe Rivals runtime state alive while Host/Guest visits Tribal Outfitter or loads back into Tribe.
+inline bool should_reset_runtime_on_inactive(bool active_now, bool was_active, bool in_editor_or_load,
+                                             bool stage_is_rivals)
+{
+    if (active_now || !was_active)
+        return false;
+    if (in_editor_or_load && stage_is_rivals)
+        return false;
+    return true;
+}
+
+// BUG-1684: On kWorldChange caused by entering/exiting Tribal Outfitter on the same planet, preserve assignments,
+// NPC relations, wipe state, and slot keys while clearing only stale live object pointers.
+inline bool should_preserve_editor_world_change(bool was_active, bool in_editor_or_load, bool stage_is_rivals,
+                                                uint32_t cur_world, uint32_t rivals_world)
+{
+    if (!was_active || !stage_is_rivals || !in_editor_or_load)
+        return false;
+    if (cur_world && rivals_world && cur_world != rivals_world)
+        return false;
+    return true;
+}
 
 struct WipeRecoveryDecision {
     bool started_wipe = false;
@@ -470,6 +505,11 @@ inline WipeRecoveryDecision step_wipe_recovery(PlayerWipeState& st, bool fix_on,
         d.immunity_changed = true;
     }
     if (live_members <= 0) {
+        if (st.grace_until > 0.0 && now < st.grace_until) { // BUG-1684: wait out post-assignment / editor grace
+            d.immune_now = is_player_immune(st, now);
+            d.immune_remaining = player_immune_remaining(st, now);
+            return d;
+        }
         if (!st.wiping) {
             st.wiping = true;
             st.wipe_at = now;
@@ -1228,7 +1268,23 @@ enum class CustomOp : uint8_t {
     Immunity = 5,     // host -> all (BUG-1571): player_id, value = remaining shield seconds (0 = none), tools_mask bit 0 = wiping
     SellTool = 6,     // guest -> host (BUG-1580): sell tool hut `value` (1..9) from own tribe and refund food
     ChiefRespawn = 7, // host -> guest (BUG-1580): player_id, value = remaining KO seconds (0 = recovered), tools_mask bit 0 = ko
+    LocalHint = 8,    // host -> guest (BUG-1644): per-player hint notice (1 = Rivals diplomacy, 2 = main hut protected)
 };
+
+// BUG-1644: Verified Spore Tribe relationship event IDs (Ghidra 2026-12-09 GOG 2024):
+//   0x0530CF07 = Social performance / Fireworks
+//   0x0530CF06 = GiftFood (food gift basket delivered or picked up in BT_GiftFood / BT_BundleNodeTick)
+//   0x0530CF02 = RaidFood (food stolen from food mat in BT_BundleNodeTick 0x00DBCEFC)
+constexpr uint32_t kRelEventIdSocial = 0x0530CF07u;
+constexpr uint32_t kRelEventIdGift = 0x0530CF06u;
+constexpr uint32_t kRelEventIdRaidFood = 0x0530CF02u;
+
+inline bool is_tribe_gift_or_social_event(uint32_t event_id)
+{
+    return event_id == kRelEventIdSocial || event_id == kRelEventIdGift;
+}
+
+inline bool is_tribe_raid_food_event(uint32_t event_id) { return event_id == kRelEventIdRaidFood; }
 
 struct FoodSyncMsg {
     CustomOp op = CustomOp::FoodTotal;

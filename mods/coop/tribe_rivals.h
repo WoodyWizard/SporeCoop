@@ -18,6 +18,8 @@ void tick(double now);
 // we are in Tribe stage, and Tribe stage mode is Rivals.
 bool enabled();
 bool active();
+// BUG-1681 / BUG-1684: True while Tribe Rivals is active OR temporarily suspended during Tribal Outfitter/load.
+bool active_in_mode();
 // BUG-1571: True when Tribe Rivals wipe recovery + PopDestroyed guard + PvP immunity is active.
 bool wipe_recovery_active();
 bool is_immune(uint8_t pid);
