@@ -94,12 +94,18 @@ struct PeerWant {
 };
 constexpr size_t kMaxSendQueue = kMaxListItems * 3u; // CORE-05: hold up to 3 guests x kMaxListItems without dropping
 constexpr size_t kMaxPendingWants = 512u;
+constexpr double kRelayAskTtlSec = 15.0; // BUG-1701: expire stalled foreign creation relay requests and fall back
+struct RelayAsk {
+    uint8_t holder = 0;
+    double asked_at = 0.0;
+    std::set<uint8_t> failed; // holders that disconnected or timed out for this hash
+};
 static std::deque<PeerWant> g_send_queue;
 static std::map<uint8_t, std::set<uint64_t>> g_peer_have;
 static std::set<uint8_t> g_have_sent_to;
 static std::map<uint64_t, std::set<uint8_t>> g_pending_wants; // CORE-05: wants held until host receives the PNG from another guest
 static std::map<uint64_t, uint8_t> g_session_origin_own;      // CORE-05: hashes owned by an active participant in this session
-static std::map<uint64_t, uint8_t> g_relay_asked;             // BUG-1654 (#1): hash -> holder peer Host asked for pass-through relay
+static std::map<uint64_t, RelayAsk> g_relay_asked;            // BUG-1654 / BUG-1701: hash -> active relay holder + TTL/fallback state
 
 static bool enqueue_send(uint8_t peer, uint64_t hash)
 {
@@ -856,6 +862,58 @@ void library_tick(double now)
             if (p.id != 0 && !g_have_sent_to.count(p.id) && peer_reads_lib(p.id))
                 announce_have_to(p.id);
         }
+        // BUG-1701: expire stalled foreign relay asks (> kRelayAskTtlSec) and fall back to another holder.
+        std::map<uint8_t, std::vector<uint64_t>> retry_wants;
+        for (auto it = g_relay_asked.begin(); it != g_relay_asked.end();) {
+            uint64_t h = it->first;
+            RelayAsk& ask = it->second;
+            auto pw = g_pending_wants.find(h);
+            if (pw == g_pending_wants.end() || pw->second.empty()) {
+                it = g_relay_asked.erase(it);
+                continue;
+            }
+            if (now - ask.asked_at < kRelayAskTtlSec) {
+                ++it;
+                continue;
+            }
+            ask.failed.insert(ask.holder);
+            uint8_t next_holder = 0;
+            if (auto oit = g_session_origin_own.find(h);
+                oit != g_session_origin_own.end() && oit->second != 0 && !ask.failed.count(oit->second) &&
+                !pw->second.count(oit->second) && peer_reads_lib(oit->second))
+                next_holder = oit->second;
+            if (!next_holder) {
+                for (const auto& [pid, hs] : g_peer_have) {
+                    if (pid != 0 && !ask.failed.count(pid) && !pw->second.count(pid) && hs.count(h) &&
+                        peer_reads_lib(pid)) {
+                        next_holder = pid;
+                        break;
+                    }
+                }
+            }
+            if (next_holder) {
+                ask.holder = next_holder;
+                ask.asked_at = now;
+                retry_wants[next_holder].push_back(h);
+                ++it;
+            } else {
+                g_pending_wants.erase(pw);
+                it = g_relay_asked.erase(it);
+            }
+        }
+        for (auto& [holder, hashes] : retry_wants) {
+            ListMsg rw;
+            rw.subkind = kListWant;
+            for (uint64_t h : hashes) {
+                if (rw.want.size() >= kMaxListItems)
+                    break;
+                rw.want.push_back(h);
+            }
+            if (!rw.want.empty()) {
+                std::vector<uint8_t> w = encode_list(rw);
+                send_lib_payload(holder, library::kKindLibList, fnv(w.data(), w.size()), w);
+            }
+        }
     } else if (!g_have_sent_to.count(0) && host_reads_lib()) {
         announce_have_to(0);
     }
@@ -932,7 +990,7 @@ void library_message(uint8_t kind, uint8_t from, uint8_t owner, const std::vecto
                     if (holder && (g_pending_wants.count(h) || g_pending_wants.size() < kMaxPendingWants)) {
                         g_pending_wants[h].insert(from);
                         if (!g_relay_asked.count(h) && peer_reads_lib(holder)) {
-                            g_relay_asked[h] = holder;
+                            g_relay_asked[h] = RelayAsk{holder, H ? H->time_seconds() : 0.0, {}};
                             relay_wants[holder].push_back(h);
                         }
                     }
@@ -1035,17 +1093,65 @@ void library_leave(uint8_t id)
         else
             ++it;
     }
-    for (auto it = g_relay_asked.begin(); it != g_relay_asked.end();) {
-        if (it->second == id)
-            it = g_relay_asked.erase(it);
-        else
-            ++it;
-    }
     for (auto it = g_session_origin_own.begin(); it != g_session_origin_own.end();) {
         if (it->second == id)
             it = g_session_origin_own.erase(it);
         else
             ++it;
+    }
+    // BUG-1701: when a chosen relay holder disconnects mid-transfer, immediately fall back to another
+    // connected holder that has the hash (or drop the pending want cleanly instead of stalling forever).
+    std::map<uint8_t, std::vector<uint64_t>> fallback_wants;
+    double now = H ? H->time_seconds() : 0.0;
+    for (auto it = g_relay_asked.begin(); it != g_relay_asked.end();) {
+        uint64_t h = it->first;
+        RelayAsk& ask = it->second;
+        if (ask.holder != id) {
+            ++it;
+            continue;
+        }
+        ask.failed.insert(id);
+        auto pw = g_pending_wants.find(h);
+        if (!is_host() || pw == g_pending_wants.end() || pw->second.empty()) {
+            it = g_relay_asked.erase(it);
+            continue;
+        }
+        uint8_t next_holder = 0;
+        if (auto oit = g_session_origin_own.find(h);
+            oit != g_session_origin_own.end() && oit->second != 0 && !ask.failed.count(oit->second) &&
+            !pw->second.count(oit->second) && peer_reads_lib(oit->second))
+            next_holder = oit->second;
+        if (!next_holder) {
+            for (const auto& [pid, hs] : g_peer_have) {
+                if (pid != 0 && !ask.failed.count(pid) && !pw->second.count(pid) && hs.count(h) &&
+                    peer_reads_lib(pid)) {
+                    next_holder = pid;
+                    break;
+                }
+            }
+        }
+        if (next_holder) {
+            ask.holder = next_holder;
+            ask.asked_at = now;
+            fallback_wants[next_holder].push_back(h);
+            ++it;
+        } else {
+            g_pending_wants.erase(pw);
+            it = g_relay_asked.erase(it);
+        }
+    }
+    for (auto& [holder, hashes] : fallback_wants) {
+        ListMsg rw;
+        rw.subkind = kListWant;
+        for (uint64_t h : hashes) {
+            if (rw.want.size() >= kMaxListItems)
+                break;
+            rw.want.push_back(h);
+        }
+        if (!rw.want.empty()) {
+            std::vector<uint8_t> w = encode_list(rw);
+            send_lib_payload(holder, library::kKindLibList, fnv(w.data(), w.size()), w);
+        }
     }
 }
 

@@ -824,14 +824,19 @@ static void guest_pack_untrack_id(uint16_t id, bool remove_from_game)
     g_guest_my_pack.erase(id);
     if (!remove_from_game || !c || !game::in_creature_stage() || !game::creature_listed(c))
         return;
-    // BUG-1674: defer UI/noun-manager posse mutations outside the frame to avoid re-entrant crashes.
-    auto do_remove = [c]() {
-        if (!game::in_creature_stage() || !game::creature_listed(c))
+    // BUG-1674 / BUG-1699: defer UI/noun-manager posse mutations outside the frame, capturing a LiveRef
+    // (never a raw void*) so a freed/reused creature address can never be passed to native removal.
+    game::LiveRef ref = game::live_ref(c, 0x18EB45Eu);
+    if (!ref)
+        return;
+    auto do_remove = [ref]() {
+        void* live_c = game::live(ref);
+        if (!game::in_creature_stage() || !live_c || !game::creature_listed(live_c))
             return;
         if (void* ui = creature_ui(); ui && a_UiRemovePosse)
-            skg::thiscall<void>(a_UiRemovePosse, ui, c);
+            skg::thiscall<void>(a_UiRemovePosse, ui, live_c);
         if (void* nm = game::noun_manager(); nm && a_NmRemovePosse)
-            skg::thiscall<void>(a_NmRemovePosse, nm, c);
+            skg::thiscall<void>(a_NmRemovePosse, nm, live_c);
     };
     if (H && H->run_outside_frame)
         H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
@@ -1349,25 +1354,29 @@ static void guest_pack_sync()
     for (uint16_t id : drop)
         guest_pack_untrack_id(id, true);
 
-    std::vector<void*> to_add;
+    std::vector<game::LiveRef> to_add;
     for (auto& [id, owner] : g_guest_pack_owners) {
         if (owner != my || g_guest_my_pack.count(id))
             continue;
         void* px = proxy(id);
         if (!px || game::is_dead(px) || !game::creature_listed(px))
             continue;
+        game::LiveRef ref = game::live_ref(px, 0x18EB45Eu);
+        if (!ref)
+            continue;
         g_guest_my_pack.insert(id);
         g_guest_pack_ptr[id] = px;
-        to_add.push_back(px);
+        to_add.push_back(ref);
     }
     if (!to_add.empty()) {
-        // BUG-1674: defer UI/noun-manager posse card additions outside the frame.
+        // BUG-1674 / BUG-1699: defer UI/noun-manager posse card additions outside the frame using LiveRef.
         auto do_add = [to_add = std::move(to_add)]() {
             if (!game::in_creature_stage())
                 return;
             void* nm = game::noun_manager();
             void* ui = creature_ui();
-            for (void* px : to_add) {
+            for (const game::LiveRef& ref : to_add) {
+                void* px = game::live(ref);
                 if (!px || !game::creature_listed(px) || game::is_dead(px))
                     continue;
                 if (nm && a_NmAddPosse)

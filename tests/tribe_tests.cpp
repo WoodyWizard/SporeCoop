@@ -760,6 +760,12 @@ static void v087_tribe_wave1_logic()
     CHECK(decide_hut_realign(true, false, true, true, true) == HutRealignAction::RevertUp);
     CHECK(decide_hut_realign(true, true, true, false, true) == HutRealignAction::None);
     CHECK(decide_hut_realign(true, false, false, false, true) == HutRealignAction::None);
+
+    // BUG-1702: Non-finite wire coordinates / egg food are rejected safely
+    CHECK(!valid_tool_move_pos(INFINITY, 0.f, 0.f, 0.f, 0.f, 0.f));
+    CHECK(!valid_tool_move_pos(0.f, 0.f, 0.f, 0.f, -INFINITY, 0.f));
+    CHECK(sanitize_pen_egg_food(INFINITY) == 0.0f);
+    CHECK(sanitize_pen_egg_food(-INFINITY) == 0.0f);
 }
 
 int main(int argc, char** argv)

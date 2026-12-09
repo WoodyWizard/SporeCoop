@@ -446,15 +446,12 @@ bool summon_for(void* puppet, uint8_t owner)
                         return true;
                     },
                     &dctx);
-                // BUG-1652: keep rival guest Summon Flock members inside Guest's own isolated pack
-                // (g_pack_owners) instead of stripping them from mPosseMembers so they fight for Guest.
+                // BUG-1698: Always detach rival guest Summon Flock members from Host's native mPosseMembers
+                // so a rival Guest's Summon Flock never steals Host's own pack slots. Keep g_flock_owners
+                // so the drama event still targets Guest's puppet.
                 for (void* c : dctx.added) {
-                    if (owner >= 1 && owner < 8 && npc::register_guest_flock_member(c, owner)) {
-                        assigned++;
-                    } else {
-                        skg::thiscall<void>(a_PosseRemove, posse, c, (uint32_t)0, (uint32_t)0);
-                        detached++;
-                    }
+                    skg::thiscall<void>(a_PosseRemove, posse, c, (uint32_t)0, (uint32_t)0);
+                    detached++;
                 }
             }
             if (g_last_event[8])
@@ -485,7 +482,7 @@ void* mate()
 
 std::string debug(const std::vector<std::string>& a)
 {
-    char b[256];
+    char b[512];
     if (a.size() >= 2 && a[0] == "mask") {
         g_mask = (unsigned)strtoul(a[1].c_str(), nullptr, 16);
     } else if (a.size() >= 2 && a[0] == "hold") {
@@ -553,12 +550,12 @@ std::string debug(const std::vector<std::string>& a)
         out += "\n";
     }
     snprintf(b, sizeof b, "drama: mask=%X guest=%d mode=%08X flock_relay=%d relayed=%u refused=%u updates=%u "
-             "flock_event=%p flock_owners=%zu forgotten=%u shared=%d host_sends=%d rivals_isolate=%d rivals_blocked=%u rivals_flock_isolated=%u\n",
+             "flock_event=%p forgotten=%u shared=%d host_sends=%d rivals_isolate=%d rivals_blocked=%u rivals_flock_isolated=%u flock_owners=%zu\n",
              g_mask, (int)is_guest(), game::mode_id(), (int)g_flock_relay, g_flock_relayed, g_flock_refused,
-             g_flock_updates, g_flock_owners.empty() ? nullptr : g_flock_owners.begin()->first, g_flock_owners.size(),
+             g_flock_updates, g_flock_owners.empty() ? nullptr : g_flock_owners.begin()->first,
              g_flock_forgotten, (int)g_shared_fix,
              (int)(is_guest() && player_rules::host_sends_drama()), (int)g_rivals_drama_fix,
-             g_rivals_blocked, g_rivals_flock_isolated); // BUG-1282, BUG-1566, BUG-1674
+             g_rivals_blocked, g_rivals_flock_isolated, g_flock_owners.size()); // BUG-1282, BUG-1566, BUG-1674, BUG-1698
     out += b;
     for (int k = 0; k < 9; k++) {
         const uint8_t* ev = (const uint8_t*)g_last_event[k];

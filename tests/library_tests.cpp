@@ -275,6 +275,16 @@ static void test_metadata_names_and_nonempty_fallback()
     CK(decode_index(raw.data(), raw.size(), out) && out.size() == 2);
     for (const auto& ie : out)
         CK(!ie.name.empty());
+
+    // BUG-1701: kListWant / kListHave codec preserves multi-holder announcements and rejects oversized/truncated lists
+    ListMsg have;
+    have.subkind = kListHave;
+    have.have.push_back({h1, 0x40626200u, 1u});
+    have.have.push_back({h2, 0x40636200u, 0u});
+    auto have_wire = encode_list(have);
+    ListMsg have_dec;
+    CK(decode_list(have_wire.data(), have_wire.size(), have_dec) && have_dec.have.size() == 2);
+    CK(!decode_list(have_wire.data(), have_wire.size() - 1, have_dec));
 }
 
 int main()

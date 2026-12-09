@@ -672,6 +672,25 @@ int main()
         CHECK(!any_player_cityless({0}, {0}));                // solo host
         CHECK(!any_player_cityless({0, 1}, {}));              // no cities
     }
+    // BUG-1701 / BUG-1702: Host-in-Editor away queue gating and non-finite ornament/space-planner rejection
+    {
+        CHECK(civ_rivals_logic::should_queue_host_away(true, true, true, true, true, true));
+        CHECK(!civ_rivals_logic::should_queue_host_away(true, false, true, true, true, true));
+        CHECK(!civ_rivals_logic::should_queue_host_away(true, true, true, false, true, true));
+        CHECK(!civ_rivals_logic::should_queue_host_away(true, true, true, true, true, false));
+
+        // Reject NaN ornament coordinates in PlannerSyncMsg
+        civ_rivals_logic::PlannerSyncMsg bad;
+        bad.ci = 0;
+        bad.wall_style = 0x12345678u;
+        bad.added_ornaments.push_back({0x11223344u, {NAN, 1.0f, 2.0f}});
+        net::Writer w;
+        civ_rivals_logic::write_planner_sync(w, bad);
+        net::Reader r(w.data.data(), w.data.size());
+        CHECK(r.u8() == civ_rivals_logic::kCmdPlannerSync);
+        civ_rivals_logic::PlannerSyncMsg out;
+        CHECK(!civ_rivals_logic::read_planner_sync(r, out));
+    }
     printf(g_fail ? "civ_tests: %d FAILED\n" : "civ_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

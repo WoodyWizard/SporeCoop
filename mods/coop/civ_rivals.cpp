@@ -1612,29 +1612,77 @@ static void reset_state()
 static void on_lifecycle_event(const lifecycle::Ctx& c)
 {
     if (c.event == lifecycle::kPlayerLeave) {
-        if (c.player >= 1 && c.player < kMaxPlayers && g_nations[c.player].assigned) {
-            if (is_host() && game::mode_id() == modes::kCiv) {
-                if (void* gc = civ_by_pol(g_nations[c.player].pol_id); gc && skg::readable(gc, kCivIsPlayer + 1))
-                    F<uint8_t>(gc, kCivIsPlayer) = 0;
-            }
-            // BUG-1581: persist player_key -> pol_id across disconnect/reconnect instead of forgetting the nation!
-            if (g_fix_civ_rejoin_nation) {
-                std::string pkey = !g_slot_key[c.player].empty() ? g_slot_key[c.player] : player_stable_key(c.player);
-                if (!pkey.empty() && g_nations[c.player].pol_id) {
-                    g_saved_nations.remember(pkey, g_nations[c.player].pol_id, g_nations[c.player].cap_pos,
-                                             g_nations[c.player].cap_specialty);
-                    if (H && M)
-                        H->log(M, SK_INFO,
-                               "civ_rivals: preserved nation pol=0x%08X for disconnected player %u (key=%s, BUG-1581)",
-                               (unsigned)g_nations[c.player].pol_id, (unsigned)c.player, pkey.c_str());
+        if (c.player >= 1 && c.player < kMaxPlayers) {
+            // BUG-1701: always drop queued away operations for a departing slot so a future player reusing
+            // this slot never inherits stale away ops.
+            uint8_t pid = c.player;
+            std::erase_if(g_away_gifts, [pid](const AwayGift& x) { return x.from == pid; });
+            std::erase_if(g_away_diplo_gifts, [pid](const AwayDiploGift& x) { return x.from == pid; });
+            std::erase_if(g_away_spec_picks, [pid](const AwaySpecPick& x) { return x.from == pid; });
+            std::erase_if(g_away_diplo_spends, [pid](const AwayDiploSpend& x) { return x.from == pid; });
+            std::erase_if(g_away_comm_actions, [pid](const AwayCommAction& x) { return x.from == pid; });
+            std::erase_if(g_away_inf_charges, [pid](const AwayInfCharge& x) { return x.actor == pid; });
+            std::erase_if(g_away_draft_picks, [pid](const AwayDraftPick& x) { return x.actor == pid; });
+            std::erase_if(g_away_npc_infs, [pid](const AwayNpcInf& x) { return x.actor == pid || x.rival_id == pid; });
+            if (g_pending_race_winner == pid)
+                g_pending_race_winner = 255;
+
+            if (g_nations[pid].assigned) {
+                uint32_t pol = g_nations[pid].pol_id;
+                if (is_host() && game::mode_id() == modes::kCiv && pol) {
+                    if (void* gc = civ_by_pol(pol)) {
+                        if (skg::readable(gc, kCivIsPlayer + 1))
+                            F<uint8_t>(gc, kCivIsPlayer) = 0;
+                        // BUG-1701: restore original species and designs onto the vacated nation before erasing records.
+                        if (auto sit = g_applied_species.find(pid); sit != g_applied_species.end()) {
+                            const auto& srec = sit->second;
+                            if (srec.pol == pol && srec.applied[0] && srec.orig[0] &&
+                                skg::readable(gc, kCivSpeciesKey + 12)) {
+                                uint32_t* sk = &F<uint32_t>(gc, kCivSpeciesKey);
+                                if (sk[0] == srec.applied[0]) {
+                                    if (a_CivSetSpeciesKey) {
+                                        skg::ResourceKey rk{srec.orig[0], srec.orig[1], srec.orig[2]};
+                                        thiscall<void>(a_CivSetSpeciesKey, gc, &rk);
+                                    } else {
+                                        memcpy(sk, srec.orig, 12);
+                                    }
+                                }
+                            }
+                        }
+                        if (civ::a_DesignKey) {
+                            for (const auto& [k, rec] : g_applied_designs) {
+                                if (k.first != pid || !rec.applied[0] || !rec.orig[0])
+                                    continue;
+                                uint32_t* slot = thiscall<uint32_t*>(civ::a_DesignKey, gc, (int)k.second);
+                                if (slot && skg::readable(slot, 12) && slot[0] == rec.applied[0]) {
+                                    if (a_CivSetDesign)
+                                        thiscall<void>(a_CivSetDesign, gc, k.second, rec.orig);
+                                    else
+                                        memcpy(slot, rec.orig, 12);
+                                }
+                            }
+                        }
+                    }
                 }
+                // BUG-1581: persist player_key -> pol_id across disconnect/reconnect instead of forgetting the nation!
+                if (g_fix_civ_rejoin_nation) {
+                    std::string pkey = !g_slot_key[pid].empty() ? g_slot_key[pid] : player_stable_key(pid);
+                    if (!pkey.empty() && pol) {
+                        g_saved_nations.remember(pkey, pol, g_nations[pid].cap_pos, g_nations[pid].cap_specialty);
+                        if (H && M)
+                            H->log(M, SK_INFO,
+                                   "civ_rivals: preserved nation pol=0x%08X for disconnected player %u (key=%s, BUG-1581)",
+                                   (unsigned)pol, (unsigned)pid, pkey.c_str());
+                    }
+                }
+                g_nations[pid] = PlayerNation{pid, 0, {}, 0.0f, false};
+                g_slot_key[pid].clear();
+                g_species_applied[pid] = creations::Key{};
+                g_applied_species.erase(pid);
+                for (auto it = g_applied_designs.begin(); it != g_applied_designs.end();)
+                    it = (it->first.first == pid) ? g_applied_designs.erase(it) : std::next(it);
+                g_assign_dirty = true;
             }
-            g_nations[c.player] = PlayerNation{c.player, 0, {}, 0.0f, false};
-            g_slot_key[c.player].clear();
-            g_species_applied[c.player] = creations::Key{};
-            for (auto it = g_applied_designs.begin(); it != g_applied_designs.end();)
-                it = (it->first.first == c.player) ? g_applied_designs.erase(it) : std::next(it);
-            g_assign_dirty = true;
         }
         return;
     }
@@ -2113,12 +2161,17 @@ static void rel_apply_event(uint32_t polA, uint32_t polB, uint32_t event_id, flo
     thiscall<void>(a_RelApply, rm, polA, polB, event_id, scale);
 }
 
+static bool is_civ_editor_or_load_mode(uint32_t m)
+{
+    return m == modes::kEditor || m == modes::kEdit || m == modes::kLoad;
+}
+
 static bool host_civ_rivals_away()
 {
-    uint32_t m = game::mode_id();
-    bool in_ed = (m == modes::kEditor || m == modes::kEdit);
+    // BUG-1701: keep Host-in-Editor queuing alive across kLoad transitions between Civ and Editors.
     return should_queue_host_away(g_fix_rivals_civ, g_in_civ_session, is_host(), sess_connected(),
-                                  rivals::stage_is_rivals(rivals::Stage::Civ), in_ed);
+                                  rivals::stage_is_rivals(rivals::Stage::Civ),
+                                  is_civ_editor_or_load_mode(game::mode_id()));
 }
 
 static void host_apply_comm_action(uint8_t from, const CommActionMsg& m)
@@ -4267,8 +4320,10 @@ static void host_drain_away_ops()
 
 void tick_any_stage(double /*now*/)
 {
+    // BUG-1701: Preserve g_in_civ_session across kLoad and editor modes so host_civ_rivals_away()
+    // remains active for the entire Host editor visit; clear on real non-Civ modes or disconnect.
     uint32_t m = game::mode_id();
-    if (m != modes::kCiv && m != modes::kEditor && m != modes::kEdit)
+    if (!sess_connected() || (m != modes::kCiv && !is_civ_editor_or_load_mode(m)))
         g_in_civ_session = false;
     // RTS-13: mode-exit perspective cleanup must run before civ::active() early return in civ::tick.
     if (!active() && g_swap_applied)

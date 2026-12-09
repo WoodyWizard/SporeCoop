@@ -6,6 +6,7 @@
 #include <vector>
 #include <windows.h>
 
+#include "call_guard.h"
 #include "game.h"
 #include "npc.h"
 #include "savestrip_rule.h"
@@ -47,6 +48,8 @@ static bool g_save_game_hooked = false;
 static bool g_hooks_ended = true;
 static bool g_world_save_hooks_ran = false; // BUG-1675: prevent mid-COMSerializer double start_hooks()
 static int g_world_save_depth = 0;
+CALL_GUARD("savestrip.world_save_hooks_ran", g_world_save_hooks_ran);
+CALL_GUARD_DEPTH("savestrip.world_save_depth", g_world_save_depth);
 void add_save_hooks(void (*start)(), void (*end)()) { g_save_hooks.push_back({start, end}); }
 void add_save_game_hooks(void (*before)(), void (*after)(bool wrote)) { g_save_game_hooks.push_back({before, after}); }
 bool save_game_hooked() { return g_save_game_hooked; }
@@ -61,6 +64,7 @@ COOP_FIX("savestrip.keys", "BUG-1315", g_key_fix,
          "saves: no key of a guest's species line goes into a save, whatever object holds it (the world's species instead)");
 static std::vector<KeyFilter> g_key_filters;
 static bool g_world_saving;     // inside SaveGame (main thread)
+CALL_GUARD("savestrip.world_saving", g_world_saving);
 static bool g_save_any_write;   // the save of this frame has written its first object reference
 static uint32_t g_key_raw, g_key_events;
 static uint32_t g_key_seen, g_key_rewritten, g_key_early, g_key_off, g_key_save_n, g_key_save_early, g_key_save_off;
@@ -311,9 +315,19 @@ static void SK_THISCALL h_SaveGame(void* mgr, const char16_t* name, int flag)
     for (auto& h : g_save_game_hooks)
         if (h.first)
             h.first();
-    world_save(true);
-    o_SaveGame(mgr, name, flag);
-    world_save(false);
+    // BUG-1700: RAII scope ensures world_save(false) runs on C++ unwind; CALL_GUARD + savestrip::tick()
+    // recover g_world_save_depth/g_world_saving/g_world_save_hooks_ran and avatar_herd_save_end() if a
+    // Win32 SEH fault unwinds past this frame.
+    struct WorldSaveScope {
+        WorldSaveScope() { world_save(true); }
+        ~WorldSaveScope() { world_save(false); }
+        WorldSaveScope(const WorldSaveScope&) = delete;
+        WorldSaveScope& operator=(const WorldSaveScope&) = delete;
+    };
+    {
+        WorldSaveScope save_scope;
+        o_SaveGame(mgr, name, flag);
+    }
     bool wrote = name && *name;
     for (auto& h : g_save_game_hooks)
         if (h.second)
@@ -593,12 +607,22 @@ static int SK_THISCALL h_BhvRead(void* mgr, void* stream)
 void tick()
 {
     g_frame++;
+    // BUG-1700: Top-of-frame recovery outside native SaveGame calls. If a Win32 SEH unwind skipped
+    // world_save(false), clear stuck depth/flag state so save-end hooks (including avatar_herd_save_end)
+    // always restore compacted vectors on the very next frame.
+    if (g_world_save_depth > 0 || g_world_saving || g_world_save_hooks_ran) {
+        g_world_save_depth = 0;
+        g_world_saving = false;
+        g_world_save_hooks_ran = false;
+    }
     if (!g_hooks_ended && !g_world_saving) {
         g_hooks_ended = true;
         for (auto& h : g_save_hooks)
             h.second();
         key_save_done();
     }
+    if (g_ah_herd)
+        avatar_herd_save_end();
 }
 
 std::string status()

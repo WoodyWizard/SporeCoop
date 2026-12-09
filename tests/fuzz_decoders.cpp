@@ -57,6 +57,13 @@
 #include "wire/space_rivalry.h"
 #include "wire/space_trade.h"
 #include "wire/space_ufo.h"
+#include "adventure_logic.h"
+#include "cell_rivals_logic.h"
+#include "civ_logic.h"
+#include "civ_rivals_logic.h"
+#include "creature_rivals_logic.h"
+#include "tribe_logic.h"
+#include "tribe_rivals_logic.h"
 
 using namespace net;
 
@@ -1151,6 +1158,49 @@ struct RivalsFactionHdr {
     wire_dec<wire::adv_editor::HelloSync>, wire_dec<wire::adv_editor::SnapshotChunk>, wire_dec<wire::adv_editor::OpReq>,
     wire_dec<wire::adv_editor::OpApplied>, wire_dec<wire::adv_editor::LeaseMsg>, wire_dec<wire::adv_editor::DragPreview>,
     wire_dec<wire::adv_editor::OpReject>,
+    // v0.8.7 GA Play & Editor extended codecs (adventure_logic.h, BUG-1702)
+    wire_dec<adventure::ext::Presence>, wire_dec<adventure::ext::LeaderInfo>, wire_dec<adventure::ext::RelayEnvelope>,
+    wire_dec<adventure::ext::ProposeDelta>, wire_dec<adventure::ext::Uncredit>, wire_dec<adventure::ext::DeathDelta>,
+    wire_dec<adventure::ext::PropEvent>, wire_dec<adventure::ext::AbilityFx>, wire_dec<adventure::ext::TimeSync>,
+    wire_dec<adventure::ext::VehicleSample>, wire_dec<adventure::ext::VehicleBatch>,
+    wire_dec<adv_editor_ext::EdPresence>, wire_dec<adv_editor_ext::EdLeader>, wire_dec<adv_editor_ext::BlobChunk>,
+    wire_dec<adv_editor_ext::TestPlayMsg>,
+    // v0.8.7 Civ/Space planner, ornaments, comm actions & Rivals codecs (BUG-1702)
+    +[](Reader& r) -> bool { civlogic::SpacePlannerSyncMsg x; return civlogic::read_space_planner_sync(r, x); },
+    +[](Reader& r) -> bool { civ_rivals_logic::PlannerSyncMsg x; return civ_rivals_logic::read_planner_sync(r, x); },
+    +[](Reader& r) -> bool { std::array<civ_rivals_logic::PlayerNation, civ_rivals_logic::kMaxPlayers> x{}; return civ_rivals_logic::read_assign(r, x); },
+    +[](Reader& r) -> bool { uint8_t p = 0; std::vector<std::pair<uint32_t, float>> rows; return civ_rivals_logic::read_npc_rels(r, p, rows); },
+    +[](Reader& r) -> bool { civ_rivals_logic::GiftMsg x; return civ_rivals_logic::read_gift(r, x); },
+    +[](Reader& r) -> bool { civ_rivals_logic::DraftApplyMsg x; return civ_rivals_logic::read_draft_apply(r, x); },
+    +[](Reader& r) -> bool { civ_rivals_logic::DiploGiftMsg x; return civ_rivals_logic::read_diplo_gift(r, x); },
+    +[](Reader& r) -> bool { civ_rivals_logic::SpecPickMsg x; return civ_rivals_logic::read_spec_pick(r, x); },
+    +[](Reader& r) -> bool { civ_rivals_logic::DiploSpendMsg x; return civ_rivals_logic::read_diplo_spend(r, x); },
+    +[](Reader& r) -> bool { civ_rivals_logic::SwAckMsg x; return civ_rivals_logic::read_sw_ack(r, x); },
+    +[](Reader& r) -> bool { civ_rivals_logic::PieActionMsg x; return civ_rivals_logic::read_pie_action(r, x); },
+    +[](Reader& r) -> bool { civ_rivals_logic::CommActionMsg x; return civ_rivals_logic::read_comm_action(r, x); },
+    +[](Reader& r) -> bool { civ_rivals_logic::TradePromptMsg x; return civ_rivals_logic::read_trade_prompt(r, x); },
+    +[](Reader& r) -> bool { civ_rivals_logic::NationMemory x; return civ_rivals_logic::read_saved_nations(r, x); },
+    // v0.8.7 Tribe Rivals, Cell Rivals, Creature Rivals codecs (BUG-1702)
+    +[](Reader& r) -> bool { uint32_t rev = 0; std::vector<tribe_rivals::AssignEntry> x; return tribe_rivals::read_assign(r, rev, x); },
+    +[](Reader& r) -> bool { uint8_t p = 0; std::vector<tribe_rivals::NpcRelEntry> x; return tribe_rivals::read_npc_rels(r, p, x); },
+    +[](Reader& r) -> bool { tribe_rivals::GiftMsg x; return tribe_rivals::read_gift(r, x); },
+    +[](Reader& r) -> bool { tribe_rivals::PvpHitMsg x; return tribe_rivals::read_pvp_hit(r, x); },
+    +[](Reader& r) -> bool { tribe_rivals::DraftApplyMsg x; return tribe_rivals::read_draft_apply(r, x); },
+    +[](Reader& r) -> bool { tribe_rivals::FoodSyncMsg x; return tribe_rivals::read_food_sync(r, x); },
+    +[](Reader& r) -> bool { cell_rivals_logic::ProgressMsg x; return cell_rivals_logic::read_progress(r, x); },
+    +[](Reader& r) -> bool { cell_rivals_logic::PvpHitMsg x; return cell_rivals_logic::read_pvp_hit(r, x); },
+    +[](Reader& r) -> bool { cell_rivals_logic::PvpKillMsg x; return cell_rivals_logic::read_pvp_kill(r, x); },
+    +[](Reader& r) -> bool { cell_rivals_logic::DraftApplyMsg x; return cell_rivals_logic::read_draft_apply(r, x); },
+    +[](Reader& r) -> bool { cell_rivals_logic::FoodRollbackMsg x; return cell_rivals_logic::read_food_rollback(r, x); },
+    +[](Reader& r) -> bool { cell_rivals_logic::RestoreProgressMsg x; return cell_rivals_logic::read_restore_progress(r, x); },
+    +[](Reader& r) -> bool { uint32_t d = 0; return cell_rivals_logic::read_payout_ack(r, d); },
+    +[](Reader& r) -> bool { float c = 0; uint32_t s = 0; return creature_rivals_logic::read_charge_dna(r, c, s); },
+    +[](Reader& r) -> bool { uint32_t s = 0; float d = 0; return creature_rivals_logic::read_charge_dna_ack(r, s, d); },
+    +[](Reader& r) -> bool { std::vector<creature_rivals_logic::AssignEntry> x; return creature_rivals_logic::read_assign(r, x); },
+    +[](Reader& r) -> bool { std::vector<creature_rivals_logic::SpeciesEntry> x; return creature_rivals_logic::read_npc_rels(r, x); },
+    +[](Reader& r) -> bool { creature_rivals_logic::ProgressMsg x; return creature_rivals_logic::read_progress(r, x); },
+    +[](Reader& r) -> bool { creature_rivals_logic::DraftApplyMsg x; return creature_rivals_logic::read_draft_apply(r, x); },
+    +[](Reader& r) -> bool { creature_rivals_logic::PvpHitMsg x; return creature_rivals_logic::read_pvp_hit(r, x); },
 };
 
 // fuzz_struct with a rule per prefix length instead of one base length (MSG_RES: the head alone is an older host's
@@ -1946,6 +1996,434 @@ static void fuzz_wire(uint64_t seed, int iters)
     });
 }
 
+// Generic helper for free-function write(Writer&, T) / read(Reader&, T) codecs (BUG-1702).
+template <class T, class WriteFn, class ReadFn>
+static void fuzz_codec(const char* name, Rng& R, int iters, const std::function<T(Rng&)>& gen, WriteFn write_fn,
+                       ReadFn read_fn, bool check_prefixes = true)
+{
+    CodecStats st;
+    std::vector<std::vector<uint8_t>> corpus;
+    for (int i = 0; i < 48; i++) {
+        T x = gen(R);
+        Writer w;
+        write_fn(w, x);
+        auto b = w.data;
+        Exact e(b);
+        Reader r(e.data(), e.n);
+        T y{};
+        CHECK(read_fn(r, y), "%s: valid encoding (%zu bytes) rejected", name, b.size());
+        CHECK(r.left() == 0, "%s: %zu bytes left after reading", name, r.left());
+        Writer w2;
+        write_fn(w2, y);
+        CHECK(w2.data == b, "%s: re-encoding differs", name);
+        st.roundtrips++;
+        if (check_prefixes) {
+            for (size_t k = 0; k < b.size(); k++) {
+                std::vector<uint8_t> pre(b.begin(), b.begin() + (long)k);
+                Exact ep(pre);
+                Reader rp(ep.data(), ep.n);
+                T z{};
+                CHECK(!read_fn(rp, z), "%s: strict prefix %zu/%zu accepted", name, k, b.size());
+                st.prefixes++;
+            }
+        }
+        corpus.push_back(std::move(b));
+    }
+    for (int i = 0; i < iters; i++) {
+        auto m = mutate(R, corpus[R.below((uint32_t)corpus.size())]);
+        Exact e(m);
+        Reader r(e.data(), e.n);
+        T y{};
+        st.mutations++;
+        if (!read_fn(r, y))
+            continue;
+        st.accepted++;
+        Writer w2;
+        write_fn(w2, y);
+        Exact e2(w2.data);
+        Reader r2(e2.data(), e2.n);
+        T z{};
+        CHECK(read_fn(r2, z) && r2.left() == 0, "%s: accepted mutation failed re-decode", name);
+    }
+    printf("  %-22s %3d round trips, %5d prefixes, %6d mutations (%d accepted)\n", name, st.roundtrips, st.prefixes,
+           st.mutations, st.accepted);
+}
+
+// BUG-1702: Full v0.8.7 decoder fuzz coverage across GA Play/Editor, Civ/Space Planner/Ornaments/Comm,
+// Tribe Rivals/Anim split, Cell Rivals, and Creature Rivals codecs.
+static void fuzz_v087_logic(uint64_t seed, int iters)
+{
+    printf("v0.8.7 logic codecs (%d mutations each)\n", iters);
+    Rng R(seed);
+    auto mk_run_hdr = [](Rng& R) {
+        wire::adventure::RunHeader h;
+        h.mission = key3(R);
+        h.run_id = R.u32() | 1u;
+        return h;
+    };
+    auto mk_goal = [](Rng& R) {
+        wire::adventure::GoalData g;
+        g.act = R.below(wire::adventure::kMaxAct + 1);
+        g.slot = R.below(wire::adventure::kMaxGoalSlot + 1);
+        g.kind = R.below(10);
+        g.target = R.u32();
+        g.secondary = R.u32();
+        g.required = 1u + R.below(10);
+        g.object_id = R.u32();
+        g.count = R.below(10);
+        return g;
+    };
+    auto fin = [](Rng& R, float lo = -500.f, float hi = 500.f) {
+        return lo + (hi - lo) * ((float)R.below(10001) / 10000.f);
+    };
+
+    // ---- GA Play & Editor extended codecs (adventure_logic.h) ----
+    namespace ae = adventure::ext;
+    namespace ed = adv_editor_ext;
+    fuzz_struct<ae::Presence>("ga Presence", R, iters, [&](Rng& R) {
+        ae::Presence x;
+        x.active = (uint8_t)R.below(2);
+        x.state = (uint8_t)R.below(11);
+        x.raw_key = key3(R);
+        x.mission = key3(R);
+        x.title = R.str(wire::adventure::kMaxTitleLen);
+        return x;
+    });
+    fuzz_struct<ae::LeaderInfo>("ga LeaderInfo", R, iters, [&](Rng& R) {
+        return ae::LeaderInfo{key3(R), (uint8_t)R.below(8), (uint8_t)R.below(17)};
+    });
+    fuzz_struct<ae::RelayEnvelope>("ga RelayEnv", R, iters, [&](Rng& R) {
+        ae::RelayEnvelope x;
+        x.target_peer = R.u8();
+        x.orig_sender = R.u8();
+        x.inner_kind = R.u8();
+        x.reliable = (uint8_t)R.below(2);
+        size_t n = R.below(64);
+        x.payload.resize(n);
+        for (auto& b : x.payload)
+            b = R.u8();
+        return x;
+    });
+    fuzz_struct<ae::ProposeDelta>("ga ProposeDelta", R, iters, [&](Rng& R) {
+        int8_t d = R.below(2) ? (int8_t)(1 + R.below(16)) : (int8_t)-(1 + (int)R.below(16));
+        return ae::ProposeDelta{mk_run_hdr(R), mk_goal(R), d};
+    });
+    fuzz_struct<ae::Uncredit>("ga Uncredit", R, iters, [&](Rng& R) {
+        return ae::Uncredit{mk_run_hdr(R), R.u32() | 1u, mk_goal(R)};
+    });
+    fuzz_struct<ae::DeathDelta>("ga DeathDelta", R, iters, [&](Rng& R) {
+        return ae::DeathDelta{mk_run_hdr(R), R.u32() | 1u, (uint8_t)(1 + R.below(16)), (uint8_t)R.below(5)};
+    });
+    fuzz_struct<ae::PropEvent>("ga PropEvent", R, iters, [&](Rng& R) {
+        ae::PropEvent x;
+        x.hdr = mk_run_hdr(R);
+        x.subtype = (uint8_t)(ae::PROP_DAMAGE + R.below(ae::PROP_PAD_FX - ae::PROP_DAMAGE + 1));
+        x.obj_id = R.u32();
+        x.class_id = (int32_t)R.below(64);
+        x.pos[0] = fin(R); x.pos[1] = fin(R); x.pos[2] = fin(R);
+        x.hp = fin(R, 0.f, 5000.f);
+        x.max_hp = fin(R, 0.f, 5000.f);
+        x.actor_id = (uint8_t)R.below(8);
+        x.extra = R.u32();
+        return x;
+    });
+    fuzz_struct<ae::AbilityFx>("ga AbilityFx", R, iters, [&](Rng& R) {
+        ae::AbilityFx x;
+        x.hdr = mk_run_hdr(R);
+        x.op = (uint8_t)(ae::AB_STUN + R.below(ae::AB_POSSE_DISMISS - ae::AB_STUN + 1));
+        x.target_host_key = R.u32();
+        x.class_id = (int32_t)R.below(64);
+        x.ability_type = R.u32();
+        x.duration = fin(R, 0.f, 600.f);
+        x.magnitude = fin(R, 0.f, 5000.f);
+        x.dir[0] = fin(R, -1.f, 1.f); x.dir[1] = fin(R, -1.f, 1.f); x.dir[2] = fin(R, -1.f, 1.f);
+        return x;
+    });
+    fuzz_struct<ae::TimeSync>("ga TimeSync", R, iters, [&](Rng& R) {
+        ae::TimeSync x;
+        x.hdr = mk_run_hdr(R);
+        x.op = R.below(2) ? (uint8_t)ae::TIME_PAUSE : (uint8_t)ae::TIME_SPEED;
+        x.value = x.op == ae::TIME_PAUSE ? (int32_t)R.below(2) : (int32_t)R.below(3);
+        return x;
+    });
+    fuzz_struct<ae::VehicleBatch>("ga VehicleBatch", R, iters / 2, [&](Rng& R) {
+        ae::VehicleBatch x;
+        x.hdr = mk_run_hdr(R);
+        x.time_ms = R.u32();
+        int n = (int)R.below(8);
+        for (int i = 0; i < n; i++) {
+            ae::VehicleSample s;
+            s.host_key = R.u32() | 1u;
+            s.marker_hash = R.u32();
+            s.class_id = (int32_t)R.below(64);
+            s.pos[0] = fin(R); s.pos[1] = fin(R); s.pos[2] = fin(R);
+            s.rot[0] = 0.f; s.rot[1] = 0.f; s.rot[2] = 0.f; s.rot[3] = 1.f;
+            s.hp = fin(R, 0.f, 5000.f);
+            s.max_hp = fin(R, 0.f, 5000.f);
+            s.flags = (uint8_t)R.below(2);
+            x.vehicles.push_back(s);
+        }
+        return x;
+    });
+    fuzz_struct<ed::EdPresence>("ed EdPresence", R, iters, [&](Rng& R) {
+        return ed::EdPresence{key3(R), (uint8_t)R.below(2)};
+    });
+    fuzz_struct<ed::EdLeader>("ed EdLeader", R, iters, [&](Rng& R) {
+        return ed::EdLeader{key3(R), (uint8_t)R.below(8), (uint8_t)R.below(17)};
+    });
+    fuzz_struct<ed::BlobChunk>("ed BlobChunk", R, iters / 2, [&](Rng& R) {
+        ed::BlobChunk c;
+        c.draft_key = key3(R);
+        c.session_id = R.u32() | 1u;
+        c.blob_id = R.u32() | 1u;
+        c.blob_kind = R.below(2) ? (uint8_t)ed::BLOB_RESOURCE : (uint8_t)ed::BLOB_TERRAFORM;
+        c.actor_id = (uint8_t)R.below(8);
+        c.chunk_total = (uint16_t)(1 + R.below(8));
+        c.chunk_idx = (uint16_t)R.below(c.chunk_total);
+        c.total_bytes = 1u + R.below(4096);
+        c.crc32 = R.u32();
+        size_t n = 1u + R.below(128);
+        c.data.resize(n);
+        for (auto& b : c.data)
+            b = R.u8();
+        return c;
+    });
+    fuzz_struct<ed::TestPlayMsg>("ed TestPlay", R, iters, [&](Rng& R) {
+        return ed::TestPlayMsg{key3(R), R.u32() | 1u, (uint8_t)R.below(2)};
+    });
+    // Also fuzz split_blob -> BlobAssembler round-trip + corrupted chunks
+    {
+        ed::BlobAssembler asm_;
+        for (int i = 0; i < 32; i++) {
+            std::vector<uint8_t> raw(1 + R.below(2500));
+            for (auto& b : raw)
+                b = R.u8();
+            auto chunks = ed::split_blob(key3(R), 1u, (uint32_t)(i + 1), ed::BLOB_RESOURCE, 1, raw);
+            std::vector<uint8_t> out;
+            bool done = false;
+            for (const auto& ch : chunks)
+                done = asm_.push(ch, out);
+            CHECK(done && out == raw, "ed BlobAssembler round-trip");
+        }
+    }
+
+    // ---- Civ & Space Planner / Ornaments / Comm / Rivals codecs ----
+    fuzz_codec<civlogic::SpacePlannerSyncMsg>(
+        "civ SpacePlanner", R, iters / 2,
+        [&](Rng& R) {
+            civlogic::SpacePlannerSyncMsg m;
+            m.place = R.u32() | 0x40000000u;
+            m.city_pos = {fin(R), fin(R), fin(R)};
+            int nr = (int)R.below(4);
+            for (int i = 0; i < nr; i++)
+                m.removed.push_back({R.u32(), {fin(R), fin(R), fin(R)}});
+            int nm = (int)R.below(4);
+            for (int i = 0; i < nm; i++)
+                m.moved.push_back({R.u32(), {fin(R), fin(R), fin(R)}, {fin(R), fin(R), fin(R)}});
+            int na = (int)R.below(4);
+            for (int i = 0; i < na; i++)
+                m.added.push_back({R.u32(), {fin(R), fin(R), fin(R)}, {R.u32(), R.u32(), R.u32()}});
+            int nrt = (int)R.below(4);
+            for (int i = 0; i < nrt; i++)
+                m.removed_turrets.push_back({fin(R), fin(R), fin(R)});
+            m.turret_delta = (int8_t)((int)R.below(17) - 8);
+            return m;
+        },
+        [](Writer& w, const civlogic::SpacePlannerSyncMsg& m) {
+            civlogic::write_space_planner_sync(w, m);
+        },
+        [](Reader& r, civlogic::SpacePlannerSyncMsg& out) {
+            if (r.u8() != civlogic::kCmdSpacePlannerSync || !r.ok())
+                return false;
+            return civlogic::read_space_planner_sync(r, out);
+        });
+
+    namespace crl = civ_rivals_logic;
+    fuzz_codec<crl::PlannerSyncMsg>(
+        "civ PlannerSync", R, iters / 2,
+        [&](Rng& R) {
+            crl::PlannerSyncMsg m;
+            m.ci = (uint8_t)R.below(16);
+            int nr = (int)R.below(3);
+            for (int i = 0; i < nr; i++)
+                m.removed.push_back({R.u32(), {fin(R), fin(R), fin(R)}, fin(R, 0.f, 5000.f)});
+            int nm = (int)R.below(3);
+            for (int i = 0; i < nm; i++)
+                m.moved.push_back({R.u32(), {fin(R), fin(R), fin(R)}, {fin(R), fin(R), fin(R)}});
+            int na = (int)R.below(3);
+            for (int i = 0; i < na; i++)
+                m.added.push_back({R.u32(), {fin(R), fin(R), fin(R)}, fin(R, 0.f, 5000.f)});
+            m.turret_delta = (int8_t)((int)R.below(11) - 5);
+            int nt = (int)R.below(3);
+            for (int i = 0; i < nt; i++)
+                m.removed_turrets.push_back({fin(R), fin(R), fin(R)});
+            m.net_spend = fin(R, -10000.f, 10000.f);
+            if (R.below(2)) {
+                m.wall_style = R.u32() | 1u;
+                int nro = (int)R.below(3);
+                for (int i = 0; i < nro; i++)
+                    m.removed_ornaments.push_back({fin(R), fin(R), fin(R)});
+                int nao = (int)R.below(3);
+                for (int i = 0; i < nao; i++)
+                    m.added_ornaments.push_back({R.u32() | 1u, {fin(R), fin(R), fin(R)}});
+            }
+            return m;
+        },
+        [](Writer& w, const crl::PlannerSyncMsg& m) { crl::write_planner_sync(w, m); },
+        [](Reader& r, crl::PlannerSyncMsg& out) {
+            if (r.u8() != crl::kCmdPlannerSync || !r.ok())
+                return false;
+            return crl::read_planner_sync(r, out);
+        },
+        /*check_prefixes=*/false); // optional ornament magic tail allows base prefix
+
+    fuzz_codec<crl::PieActionMsg>(
+        "civ PieAction", R, iters,
+        [&](Rng& R) {
+            return crl::PieActionMsg{(crl::PieOp)(1 + R.below(4)), R.u8(), R.u32(), {fin(R), fin(R), fin(R)}};
+        },
+        [](Writer& w, const crl::PieActionMsg& m) { crl::write_pie_action(w, m); },
+        [](Reader& r, crl::PieActionMsg& out) {
+            if (r.u8() != crl::kCmdPieAction || !r.ok())
+                return false;
+            return crl::read_pie_action(r, out);
+        });
+
+    fuzz_codec<crl::CommActionMsg>(
+        "civ CommAction", R, iters,
+        [&](Rng& R) {
+            static const uint32_t kActs[] = {0x91386D6Cu, 0xE7977907u, 0x3EF09234u, 0x70C14C34u,
+                                             0x410C4A65u, 0x26B14441u, 0xCADAC8A0u, 0x6BA64250u};
+            return crl::CommActionMsg{kActs[R.below(8)], R.u32(), R.u32(), R.u8(), fin(R, -5000.f, 5000.f)};
+        },
+        [](Writer& w, const crl::CommActionMsg& m) { crl::write_comm_action(w, m); },
+        [](Reader& r, crl::CommActionMsg& out) { return crl::read_comm_action(r, out); });
+
+    fuzz_codec<crl::TradePromptMsg>(
+        "civ TradePrompt", R, iters,
+        [](Rng& R) { return crl::TradePromptMsg{R.u32() | 1u, (uint8_t)R.below(20)}; },
+        [](Writer& w, const crl::TradePromptMsg& m) { crl::write_trade_prompt(w, m); },
+        [](Reader& r, crl::TradePromptMsg& out) { return crl::read_trade_prompt(r, out); });
+
+    fuzz_codec<crl::GiftMsg>(
+        "civ Gift", R, iters,
+        [&](Rng& R) {
+            return crl::GiftMsg{(uint8_t)R.below(crl::kMaxPlayers),
+                                R.below(2) ? crl::GiftKind::Money : crl::GiftKind::Spice, fin(R, 1.f, 5000.f)};
+        },
+        [](Writer& w, const crl::GiftMsg& m) { crl::write_gift(w, m); },
+        [](Reader& r, crl::GiftMsg& out) { return crl::read_gift(r, out); });
+
+    fuzz_codec<crl::DiploGiftMsg>(
+        "civ DiploGift", R, iters,
+        [&](Rng& R) { return crl::DiploGiftMsg{(uint8_t)R.below(crl::kMaxPlayers), fin(R, 1.f, 5000.f)}; },
+        [](Writer& w, const crl::DiploGiftMsg& m) { crl::write_diplo_gift(w, m); },
+        [](Reader& r, crl::DiploGiftMsg& out) { return crl::read_diplo_gift(r, out); });
+
+    fuzz_codec<crl::SwAckMsg>(
+        "civ SwAck", R, iters,
+        [](Rng& R) { return crl::SwAckMsg{(uint8_t)R.below(12)}; },
+        [](Writer& w, const crl::SwAckMsg& m) { crl::write_sw_ack(w, m); },
+        [](Reader& r, crl::SwAckMsg& out) { return crl::read_sw_ack(r, out); });
+
+    fuzz_codec<crl::NationMemory>(
+        "civ SavedNations", R, iters / 2,
+        [&](Rng& R) {
+            crl::NationMemory mem;
+            int n = (int)R.below(5);
+            for (int i = 0; i < n; i++)
+                mem.by_key["p" + std::to_string(i)] = {R.u32() | 1u, {fin(R), fin(R), fin(R)},
+                                                       (int8_t)(R.below(4) == 0 ? -1 : (int)R.below(3))};
+            return mem;
+        },
+        [](Writer& w, const crl::NationMemory& m) { crl::write_saved_nations(w, m); },
+        [](Reader& r, crl::NationMemory& out) { return crl::read_saved_nations(r, out); });
+
+    // ---- Tribe Rivals & Tribe anim split codecs ----
+    namespace trl = tribe_rivals;
+    fuzz_codec<trl::GiftMsg>(
+        "tribe Gift", R, iters,
+        [](Rng& R) {
+            return trl::GiftMsg{(uint8_t)R.below(rivals::kMaxPlayers), (uint8_t)R.below(rivals::kMaxPlayers),
+                                R.below(2) ? trl::GiftKind::Food : trl::GiftKind::Tool, (int32_t)R.below(100)};
+        },
+        [](Writer& w, const trl::GiftMsg& m) { trl::write_gift(w, m); },
+        [](Reader& r, trl::GiftMsg& out) { return trl::read_gift(r, out); });
+
+    fuzz_codec<trl::PvpHitMsg>(
+        "tribe PvpHit", R, iters,
+        [&](Rng& R) {
+            auto k = (trl::PvpHitKind)(1 + R.below(4));
+            float amt = k == trl::PvpHitKind::RaidFood ? fin(R, 1.f, 25.f) : fin(R, 1.f, 500.f);
+            return trl::PvpHitMsg{(uint8_t)R.below(rivals::kMaxPlayers), (uint8_t)R.below(rivals::kMaxPlayers), k,
+                                  R.u16(), amt};
+        },
+        [](Writer& w, const trl::PvpHitMsg& m) { trl::write_pvp_hit(w, m); },
+        [](Reader& r, trl::PvpHitMsg& out) { return trl::read_pvp_hit(r, out); });
+
+    fuzz_codec<trl::FoodSyncMsg>(
+        "tribe FoodSync", R, iters,
+        [](Rng& R) {
+            return trl::FoodSyncMsg{(trl::CustomOp)(1 + R.below(7)), (uint8_t)R.below(rivals::kMaxPlayers),
+                                    (int32_t)R.u32(), R.u32()};
+        },
+        [](Writer& w, const trl::FoodSyncMsg& m) { trl::write_food_sync(w, m); },
+        [](Reader& r, trl::FoodSyncMsg& out) { return trl::read_food_sync(r, out); });
+
+    // Fuzz tribe_logic::split_anim_payload on random/mutated payloads
+    for (int i = 0; i < iters / 4; i++) {
+        std::vector<uint8_t> raw(R.below(600));
+        for (auto& b : raw)
+            b = R.u8();
+        auto chunks = tribe_logic::split_anim_payload(raw.data(), raw.size(), 64);
+        CHECK(raw.empty() || !chunks.empty(), "tribe split_anim_payload empty output");
+    }
+
+    // ---- Cell Rivals & Creature Rivals codecs ----
+    namespace cel = cell_rivals_logic;
+    fuzz_codec<cel::PvpKillMsg>(
+        "cell PvpKill", R, iters,
+        [&](Rng& R) {
+            return cel::PvpKillMsg{(uint8_t)R.below(rivals::kMaxPlayers), fin(R), fin(R), fin(R),
+                                   fin(R, 0.1f, 50.f), (uint8_t)R.below(17)};
+        },
+        [](Writer& w, const cel::PvpKillMsg& m) { cel::write_pvp_kill(w, m); },
+        [](Reader& r, cel::PvpKillMsg& out) { return cel::read_pvp_kill(r, out); });
+
+    fuzz_codec<cel::FoodRollbackMsg>(
+        "cell FoodRollback", R, iters,
+        [](Rng& R) { return cel::FoodRollbackMsg{-(int32_t)(1 + R.below(50)), R.below(2) != 0}; },
+        [](Writer& w, const cel::FoodRollbackMsg& m) { cel::write_food_rollback(w, m.delta, m.plant); },
+        [](Reader& r, cel::FoodRollbackMsg& out) { return cel::read_food_rollback(r, out); },
+        /*check_prefixes=*/false); // optional trailing plant byte
+
+    namespace cre = creature_rivals_logic;
+    fuzz_codec<cre::ProgressMsg>(
+        "creature Progress", R, iters,
+        [&](Rng& R) {
+            cre::ProgressMsg m;
+            m.brain_level = (uint8_t)R.below(6);
+            m.dna = fin(R, 0.f, 5000.f);
+            m.evo_bar = fin(R, 0.f, 5000.f);
+            m.parts_total = (uint16_t)R.below(64);
+            int n = (int)R.below(6);
+            for (int i = 0; i < n; i++)
+                m.parts.push_back({R.u32(), R.u32()});
+            return m;
+        },
+        [](Writer& w, const cre::ProgressMsg& m) { cre::write_progress(w, m); },
+        [](Reader& r, cre::ProgressMsg& out) { return cre::read_progress(r, out); });
+
+    fuzz_codec<cre::PvpHitMsg>(
+        "creature PvpHit", R, iters,
+        [&](Rng& R) {
+            return cre::PvpHitMsg{(uint8_t)R.below(rivals::kMaxPlayers), (uint8_t)R.below(rivals::kMaxPlayers),
+                                  fin(R, 1.f, 500.f), (int32_t)R.below(8)};
+        },
+        [](Writer& w, const cre::PvpHitMsg& m) { cre::write_pvp_hit(w, m); },
+        [](Reader& r, cre::PvpHitMsg& out) { return cre::read_pvp_hit(r, out); });
+}
+
 #ifdef FUZZ_LIBFUZZER
 // make fuzz: one target for all decoders, the first byte picks the decoder
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
@@ -2017,6 +2495,7 @@ int main(int argc, char** argv)
     fuzz_sreport(seed + 29, iters);
     fuzz_library(seed + 37, iters);
     fuzz_wire(seed + 31, iters);
+    fuzz_v087_logic(seed + 41, iters);
     fuzz_pack(seed + 3, iters / 2);
     fuzz_connection(seed + 4, iters * 5);
     fuzz_session(seed + 5, iters * 2);
