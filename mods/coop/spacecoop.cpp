@@ -66,6 +66,8 @@ enum Kind : uint8_t {
     K_SUPERWEAPON = 97,
     K_PLACE_OBJECT = 98,
     K_WORLD_COMBAT = 99,
+    K_TOOL_FX = 100,
+    K_ENTITY_RENAME = 101,
     K_ESCORT_STATE = 102
 };
 
@@ -2639,6 +2641,8 @@ constexpr uint32_t kMsgSanctuary = 0x0643D5CB;     // BUG-1666: wildlife sanctua
 constexpr uint32_t kMsgMonolithUplift = 0x0643D5CC;// BUG-1646: monolith uplift
 constexpr uint32_t kMsgBusterFinish = 0x066605A6;  // BUG-1646: planet buster finish
 constexpr uint32_t kMsgBusterDetonate = 0x0668AF00;// BUG-1646: planet buster detonation
+constexpr uint32_t kMsgSupersizer = 0x06565534;    // BUG-1669: Supersizer / Epicize creature
+constexpr uint32_t kMsgBeamDown = 0x05E4F788;      // BUG-1669: Beam Down captain trigger
 constexpr uint32_t kPropWildlifeSanctuary = 0x405DC1DFu;
 constexpr double kSculptAfterHit = 5.0; // s after the own tool's hit in which a sculpting message is the player's
 using ToolMsg_t = bool(SK_THISCALL*)(void*, uint32_t, uint32_t*);
@@ -2774,6 +2778,368 @@ static uint32_t SK_THISCALL h_SpaceGameMsg(void* sg, uint32_t msg, int* data)
         g_wc_tx++;
     }
     return res;
+}
+
+// ---------------- BUG-1669: unhooked Space tools & BUG-1672: live planet/star renames ----------------
+enum ToolFxOp : uint8_t {
+    TFX_UFO_FLAG = 1,
+    TFX_SOOTHING_SONG = 2,
+    TFX_MIND_ERASE = 3,
+    TFX_ABDUCT = 4,
+    TFX_DROP_CARGO = 5,
+    TFX_AOE_REPAIR = 6,
+    TFX_RALLY_CALL = 7,
+    TFX_STATIC_CLING = 8,
+    TFX_SUPERSIZER = 9,
+    TFX_HOLOGRAM = 10,
+    TFX_CROP_CIRCLE = 11,
+    TFX_BEAM_DOWN = 12,
+    TFX_STORE_TRADE = 13,
+};
+static bool g_tools_sync_fix = true;
+COOP_FIX("space.tools_sync", "BUG-1669", g_tools_sync_fix,
+         "space: sync Cloak, Soothing Song, Mind Erase, Static Cling, Abduct, Drop Cargo, AOE Repair, Rally Call, Supersizer, Hologram, Crop Circles, and Beam Down");
+static bool g_rename_sync_fix = true;
+COOP_FIX("space.rename_sync", "BUG-1672", g_rename_sync_fix,
+         "space: sync live Planet and Star renames across partners");
+static bool g_applying_tool_fx = false;
+CALL_GUARD("spacecoop.applying_tool_fx", g_applying_tool_fx);
+static bool g_applying_rename = false;
+CALL_GUARD("spacecoop.applying_rename", g_applying_rename);
+[[maybe_unused]] static uint32_t g_tfx_tx, g_tfx_rx, g_rename_tx, g_rename_rx;
+
+using UFOSetFlag_t = void(SK_THISCALL*)(void*, uint32_t, uint8_t);
+using SoothingSong_t = void(SK_THISCALL*)(void*);
+using StrategyHit_t = uint8_t(SK_THISCALL*)(void*, void*, const float*, int, int);
+using StrategyFire_t = uint8_t(SK_THISCALL*)(void*, void*, const float*, int);
+using StoreCommit_t = void(SK_THISCALL*)(void*);
+using RecordSetName_t = void(SK_THISCALL*)(void*, const void*);
+static UFOSetFlag_t o_UFOSetFlag;
+static SoothingSong_t o_SoothingSong;
+static StrategyHit_t o_MindEraseHit, o_AbductHit, o_HologramHit, o_CropCircleHit;
+static StrategyFire_t o_GlobalMindEraseFire, o_DropCargoFire, o_RepairAOEFire, o_RallyCallFire;
+static StoreCommit_t o_StoreCommit;
+static RecordSetName_t o_PlanetSetName, o_StarSetName;
+static uintptr_t a_NounMgrSpace;
+static double g_last_aoe_repair_at = -100.0, g_last_rally_at = -100.0, g_last_drop_at = -100.0;
+
+static void SK_THISCALL h_UFOSetFlag(void* ufo, uint32_t bit, uint8_t on)
+{
+    o_UFOSetFlag(ufo, bit, on);
+    if (g_applying_tool_fx || !g_tools_sync_fix || !in_space() || !connected() || bit >= 10 || ufo != my_ufo())
+        return;
+    uint32_t place = C.my_place ? C.my_place() : 0u;
+    if (!place)
+        return;
+    net::Writer w;
+    w.u8(TFX_UFO_FLAG);
+    w.u32(place);
+    w.u8((uint8_t)bit);
+    w.u8(on ? 1u : 0u);
+    send(K_TOOL_FX, w);
+    g_tfx_tx++;
+}
+
+static void SK_THISCALL h_SoothingSong(void* player)
+{
+    o_SoothingSong(player);
+    if (g_applying_tool_fx || !g_tools_sync_fix || !in_space() || !connected() || space_rivals_active())
+        return;
+    net::Writer w;
+    w.u8(TFX_SOOTHING_SONG);
+    w.u32(active_planet_id_now());
+    send(K_TOOL_FX, w);
+    g_tfx_tx++;
+}
+
+static uint8_t SK_THISCALL h_MindEraseHit(void* strat, void* tool, const float* pos, int hit, int a4)
+{
+    uint8_t ok = o_MindEraseHit(strat, tool, pos, hit, a4);
+    if (ok && !g_applying_tool_fx && g_tools_sync_fix && in_space() && connected() && pos && skg::readable(pos, 12) &&
+        net::finite3(pos)) {
+        uint32_t pid = active_planet_id_now();
+        if (pid) {
+            net::Writer w;
+            w.u8(TFX_MIND_ERASE);
+            w.u32(pid);
+            w.u8(0); // local
+            w.f32(pos[0]); w.f32(pos[1]); w.f32(pos[2]);
+            send(K_TOOL_FX, w);
+            g_tfx_tx++;
+        }
+    }
+    return ok;
+}
+
+static uint8_t SK_THISCALL h_GlobalMindEraseFire(void* strat, void* tool, const float* aim, int dt)
+{
+    uint8_t ok = o_GlobalMindEraseFire(strat, tool, aim, dt);
+    if (ok && !g_applying_tool_fx && g_tools_sync_fix && in_space() && connected()) {
+        uint32_t pid = active_planet_id_now();
+        if (pid) {
+            net::Writer w;
+            w.u8(TFX_MIND_ERASE);
+            w.u32(pid);
+            w.u8(1); // global
+            w.f32(0.f); w.f32(0.f); w.f32(0.f);
+            send(K_TOOL_FX, w);
+            g_tfx_tx++;
+        }
+    }
+    return ok;
+}
+
+static uint8_t SK_THISCALL h_AbductHit(void* strat, void* tool, const float* pos, int hit, int a4)
+{
+    // Capture nearest non-UFO abductable object before OnHit removes/abducts it.
+    struct Cand {
+        net::Vec3 at;
+        void* ufo;
+        float best = 10.f;
+        void* obj = nullptr;
+        uint32_t noun = 0;
+        net::Vec3 opos{};
+    } cand{};
+    bool check = !g_applying_tool_fx && g_tools_sync_fix && in_space() && connected() && pos &&
+                 skg::readable(pos, 12) && net::finite3(pos);
+    if (check) {
+        cand.at = {pos[0], pos[1], pos[2]};
+        cand.ufo = my_ufo();
+        game::for_each_object(
+            [](void* o, uint32_t n, void* u) {
+                auto& c = *(Cand*)u;
+                if (o == c.ufo || n == 0x018C90E8u)
+                    return true;
+                net::Vec3 p;
+                if (skg::readable(o, 0x24) && !F<uint8_t>(o, 0x21) && game::object_position(o, p)) {
+                    float d = net::dist(p, c.at);
+                    if (d < c.best) {
+                        c.best = d;
+                        c.obj = o;
+                        c.noun = n;
+                        c.opos = p;
+                    }
+                }
+                return true;
+            },
+            &cand);
+    }
+    uint8_t ok = o_AbductHit(strat, tool, pos, hit, a4);
+    if (ok && check && cand.obj && cand.noun) {
+        bool gone = !skg::readable(cand.obj, 0x24) || F<uint8_t>(cand.obj, 0x21) != 0;
+        uint32_t pid = active_planet_id_now();
+        if (gone && pid) {
+            net::Writer w;
+            w.u8(TFX_ABDUCT);
+            w.u32(pid);
+            w.u32(cand.noun);
+            w.f32(cand.opos.x); w.f32(cand.opos.y); w.f32(cand.opos.z);
+            send(K_TOOL_FX, w);
+            g_tfx_tx++;
+        }
+    }
+    return ok;
+}
+
+static uint8_t SK_THISCALL h_DropCargoFire(void* strat, void* tool, const float* aim, int dt)
+{
+    uint8_t ok = o_DropCargoFire(strat, tool, aim, dt);
+    if (ok && !g_applying_tool_fx && g_tools_sync_fix && in_space() && connected()) {
+        double now = H->time_seconds();
+        if (now - g_last_drop_at >= 0.5) {
+            g_last_drop_at = now;
+            spaceext::sync_eco_active_planet_now();
+            uint32_t pid = active_planet_id_now();
+            if (pid && aim && skg::readable(aim, 12) && net::finite3(aim)) {
+                net::Writer w;
+                w.u8(TFX_DROP_CARGO);
+                w.u32(pid);
+                w.f32(aim[0]); w.f32(aim[1]); w.f32(aim[2]);
+                send(K_TOOL_FX, w);
+                g_tfx_tx++;
+            }
+        }
+    }
+    return ok;
+}
+
+static uint8_t SK_THISCALL h_RepairAOEFire(void* strat, void* tool, const float* aim, int dt)
+{
+    uint8_t ok = o_RepairAOEFire(strat, tool, aim, dt);
+    if (ok && !g_applying_tool_fx && g_tools_sync_fix && in_space() && connected()) {
+        double now = H->time_seconds();
+        uint32_t place = C.my_place ? C.my_place() : 0u;
+        void* u = my_ufo();
+        if (place && u && skg::readable(u, kPos + 12) && now - g_last_aoe_repair_at >= 0.25) {
+            g_last_aoe_repair_at = now;
+            net::Writer w;
+            w.u8(TFX_AOE_REPAIR);
+            w.u32(place);
+            w.f32(F<float>(u, kPos)); w.f32(F<float>(u, kPos + 4)); w.f32(F<float>(u, kPos + 8));
+            send(K_TOOL_FX, w);
+            g_tfx_tx++;
+        }
+    }
+    return ok;
+}
+
+static uint8_t SK_THISCALL h_RallyCallFire(void* strat, void* tool, const float* aim, int dt)
+{
+    uint8_t ok = o_RallyCallFire(strat, tool, aim, dt);
+    if (ok && !g_applying_tool_fx && g_tools_sync_fix && in_space() && connected()) {
+        double now = H->time_seconds();
+        uint32_t place = C.my_place ? C.my_place() : 0u;
+        void* u = my_ufo();
+        if (place && u && skg::readable(u, kPos + 12) && now - g_last_rally_at >= 0.5) {
+            g_last_rally_at = now;
+            net::Writer w;
+            w.u8(TFX_RALLY_CALL);
+            w.u32(place);
+            w.f32(F<float>(u, kPos)); w.f32(F<float>(u, kPos + 4)); w.f32(F<float>(u, kPos + 8));
+            send(K_TOOL_FX, w);
+            g_tfx_tx++;
+        }
+    }
+    return ok;
+}
+
+static uint8_t SK_THISCALL h_HologramHit(void* strat, void* tool, const float* pos, int hit, int a4)
+{
+    uint8_t ok = o_HologramHit(strat, tool, pos, hit, a4);
+    if (ok && !g_applying_tool_fx && g_tools_sync_fix && in_space() && connected() && pos && skg::readable(pos, 12) &&
+        net::finite3(pos)) {
+        uint32_t pid = active_planet_id_now();
+        if (pid) {
+            net::Writer w;
+            w.u8(TFX_HOLOGRAM);
+            w.u32(pid);
+            w.f32(pos[0]); w.f32(pos[1]); w.f32(pos[2]);
+            send(K_TOOL_FX, w);
+            g_tfx_tx++;
+        }
+    }
+    return ok;
+}
+
+static uint8_t SK_THISCALL h_CropCircleHit(void* strat, void* tool, const float* pos, int hit, int a4)
+{
+    uint8_t ok = o_CropCircleHit(strat, tool, pos, hit, a4);
+    if (ok && !g_applying_tool_fx && g_tools_sync_fix && in_space() && connected() && pos && skg::readable(pos, 12) &&
+        net::finite3(pos)) {
+        uint32_t pid = active_planet_id_now();
+        if (pid) {
+            net::Writer w;
+            w.u8(TFX_CROP_CIRCLE);
+            w.u32(pid);
+            w.f32(pos[0]); w.f32(pos[1]); w.f32(pos[2]);
+            send(K_TOOL_FX, w);
+            g_tfx_tx++;
+        }
+    }
+    return ok;
+}
+
+static void SK_THISCALL h_StoreCommit(void* store)
+{
+    o_StoreCommit(store);
+    if (g_applying_tool_fx || !g_tools_sync_fix || !in_space() || !connected() || space_rivals_active())
+        return;
+    uint32_t place = C.my_place ? C.my_place() : 0u;
+    uint32_t sid = star_of(place);
+    if (sid) {
+        net::Writer w;
+        w.u8(TFX_STORE_TRADE);
+        w.u32(sid);
+        send(K_TOOL_FX, w);
+        g_tfx_tx++;
+    }
+}
+
+static std::string read_eastl_u16_utf8(const void* str16)
+{
+    if (!str16 || !skg::readable(str16, 8))
+        return {};
+    const uint16_t* b = F<const uint16_t*>((void*)str16, 0);
+    const uint16_t* e = F<const uint16_t*>((void*)str16, 4);
+    if (!b || !e || e <= b || e - b > 64 || !skg::readable(b, (size_t)(e - b) * 2))
+        return {};
+    std::string out;
+    for (const uint16_t* p = b; p < e; p++) {
+        uint16_t c = *p;
+        if (c < 0x80)
+            out += (char)c;
+        else if (c < 0x800) {
+            out += (char)(0xC0 | (c >> 6));
+            out += (char)(0x80 | (c & 0x3F));
+        } else {
+            out += (char)(0xE0 | (c >> 12));
+            out += (char)(0x80 | ((c >> 6) & 0x3F));
+            out += (char)(0x80 | (c & 0x3F));
+        }
+    }
+    return out;
+}
+
+static std::u16string utf8_to_u16(const std::string& s)
+{
+    std::u16string out;
+    size_t i = 0;
+    while (i < s.size() && out.size() < 64) {
+        uint8_t c = (uint8_t)s[i];
+        uint32_t cp = 0;
+        if (c < 0x80) {
+            cp = c;
+            i += 1;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
+            cp = ((c & 0x1F) << 6) | ((uint8_t)s[i + 1] & 0x3F);
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
+            cp = ((c & 0x0F) << 12) | (((uint8_t)s[i + 1] & 0x3F) << 6) | ((uint8_t)s[i + 2] & 0x3F);
+            i += 3;
+        } else {
+            i += 1;
+            continue;
+        }
+        if (cp <= 0xFFFF)
+            out.push_back((char16_t)cp);
+    }
+    return out;
+}
+
+static void SK_THISCALL h_PlanetSetName(void* planet_rec, const void* str16)
+{
+    o_PlanetSetName(planet_rec, str16);
+    if (g_applying_rename || !g_rename_sync_fix || !in_space() || !connected() || !planet_rec ||
+        !skg::readable(planet_rec, 0x188))
+        return;
+    uint32_t pid = F<uint32_t>(planet_rec, 0x184);
+    std::string name = read_eastl_u16_utf8(str16);
+    if (!pid || name.empty())
+        return;
+    net::Writer w;
+    w.u8(0); // planet
+    w.u32(pid);
+    w.str8(name);
+    send(K_ENTITY_RENAME, w);
+    g_rename_tx++;
+}
+
+static void SK_THISCALL h_StarSetName(void* star_rec, const void* str16)
+{
+    o_StarSetName(star_rec, str16);
+    if (g_applying_rename || !g_rename_sync_fix || !in_space() || !connected() || !star_rec ||
+        !skg::readable(star_rec, 0x74))
+        return;
+    uint32_t sid = F<uint32_t>(star_rec, 0x70);
+    std::string name = read_eastl_u16_utf8(str16);
+    if (!sid || name.empty())
+        return;
+    net::Writer w;
+    w.u8(1); // star
+    w.u32(sid);
+    w.str8(name);
+    send(K_ENTITY_RENAME, w);
+    g_rename_tx++;
 }
 
 static void* active_high_lod()
@@ -2967,6 +3333,29 @@ static bool SK_THISCALL h_ToolMsg(void* self, uint32_t msg, uint32_t* m)
             send(K_PLACE_OBJECT, w);
             g_po_tx++;
         }
+    } else if (msg == kMsgSupersizer && !g_applying && !g_applying_world_tool && !g_applying_tool_fx &&
+               g_tools_sync_fix && m && !IsBadReadPtr(m, 0x2C)) {
+        const uint8_t* xf = (const uint8_t*)(uintptr_t)m[10];
+        uint32_t pid = active_planet_id_now();
+        if (pid && in_space() && connected() && xf && !IsBadReadPtr(xf, 0x38)) {
+            net::Writer w;
+            w.u8(TFX_SUPERSIZER);
+            w.u32(pid);
+            w.u32(m[0]);
+            w.raw(xf, 0x38);
+            send(K_TOOL_FX, w);
+            g_tfx_tx++;
+        }
+    } else if (msg == kMsgBeamDown && !g_applying && !g_applying_world_tool && !g_applying_tool_fx &&
+               g_tools_sync_fix && in_space() && connected()) {
+        uint32_t pid = active_planet_id_now();
+        if (pid) {
+            net::Writer w;
+            w.u8(TFX_BEAM_DOWN);
+            w.u32(pid);
+            send(K_TOOL_FX, w);
+            g_tfx_tx++;
+        }
     } else if ((msg == kMsgBusterDetonate || msg == kMsgBusterFinish || msg == kMsgMonolithUplift) &&
                !g_applying && !g_applying_world_tool && in_space() && connected()) {
         // BUG-1646: sync Planet Buster detonation/finish and Monolith uplift on non-protected planets.
@@ -3016,6 +3405,20 @@ static bool SK_THISCALL h_ToolHit(void* self, void* tool, const float* pos, int 
             uint32_t pid = active_planet_id_now();
             if (pid)
                 spaceext::notify_raider_rally(pid, pos);
+        } else if (tid == 0x431F65E5u && g_tools_sync_fix && !g_applying_tool_fx && net::finite3(pos)) {
+            // BUG-1669: Static Cling (0x431F65E5)
+            uint32_t pid = active_planet_id_now();
+            if (pid) {
+                net::Writer w;
+                w.u8(TFX_STATIC_CLING);
+                w.u32(pid);
+                w.f32(pos[0]); w.f32(pos[1]); w.f32(pos[2]);
+                send(K_TOOL_FX, w);
+                g_tfx_tx++;
+            }
+        } else if ((tid == 0x6A913B86u || tid == 0x957260CEu) && g_tools_sync_fix && !g_applying_tool_fx) {
+            // BUG-1669: Creature Tweaker / Create Creature
+            spaceext::sync_eco_active_planet_now();
         }
     }
     return ok;
@@ -3735,6 +4138,143 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         }
         break;
     }
+    case K_TOOL_FX: {
+        uint8_t op = r.u8();
+        if (!r.ok() || !g_tools_sync_fix || !in_space())
+            break;
+        g_tfx_rx++;
+        if (op == TFX_UFO_FLAG) {
+            uint32_t place = r.u32();
+            uint8_t bit = r.u8(), on = r.u8();
+            if (!r.ok() || bit >= 10 || !o_UFOSetFlag)
+                break;
+            if (C.my_place && C.my_place() == place) {
+                if (void* pup = squadron::puppet_of(origin)) {
+                    callguard::Hold g(g_applying_tool_fx);
+                    o_UFOSetFlag(pup, bit, on);
+                }
+            }
+        } else if (op == TFX_SOOTHING_SONG) {
+            uint32_t pid = r.u32();
+            (void)pid;
+            if (!r.ok() || space_rivals_active() || !o_SoothingSong || !a_NounMgrSpace)
+                break;
+            void* nm = cdecl_call<void*>(a_NounMgrSpace);
+            void* pl = (nm && skg::readable(nm, 0x78)) ? F<void*>(nm, 0x74) : nullptr;
+            if (pl) {
+                callguard::Hold g(g_applying_tool_fx);
+                o_SoothingSong(pl);
+            }
+        } else if (op == TFX_MIND_ERASE) {
+            uint32_t pid = r.u32();
+            uint8_t is_global = r.u8();
+            net::Vec3 pos{r.f32(), r.f32(), r.f32()};
+            if (!r.ok() || !pid)
+                break;
+            uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
+            if (cur_pid != pid)
+                break;
+            struct Wipe {
+                bool global;
+                net::Vec3 at;
+            } wipe{is_global != 0, pos};
+            game::for_each_object(
+                [](void* o, uint32_t n, void* u) {
+                    auto& wp = *(Wipe*)u;
+                    if (n != 0x02446194u && n != 0x018C90E8u)
+                        return true;
+                    net::Vec3 p;
+                    if (n == 0x02446194u && skg::readable(o, 0x2C4) &&
+                        (wp.global || (game::object_position(o, p) && net::dist(p, wp.at) < 45.f))) {
+                        F<uint32_t>(o, 0x2BC) = 0; // BUG-1669: clear city hostility memory
+                    }
+                    return true;
+                },
+                &wipe);
+        } else if (op == TFX_ABDUCT) {
+            uint32_t pid = r.u32(), noun = r.u32();
+            net::Vec3 pos{r.f32(), r.f32(), r.f32()};
+            if (!r.ok() || !pid || !noun)
+                break;
+            uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
+            if (cur_pid != pid)
+                break;
+            if (void* target = game::find_object(noun, pos, 10.f)) {
+                callguard::Hold g(g_applying_tool_fx);
+                game::destroy_instance(target);
+            }
+        } else if (op == TFX_AOE_REPAIR || op == TFX_RALLY_CALL) {
+            uint32_t place = r.u32();
+            net::Vec3 pos{r.f32(), r.f32(), r.f32()};
+            if (!r.ok() || !C.my_place || C.my_place() != place)
+                break;
+            bool ally = !space_rivals_active() || spaceext::relation(C.sess->my_id(), origin) == spaceext::Relation::Ally;
+            void* u = my_ufo();
+            if (ally && u && skg::readable(u, kPos + 12)) {
+                net::Vec3 myp{F<float>(u, kPos), F<float>(u, kPos + 4), F<float>(u, kPos + 8)};
+                if (net::dist(myp, pos) < 90.f) {
+                    callguard::Hold g(g_applying_tool_fx);
+                    if (op == TFX_AOE_REPAIR && a_AddHealth && skg::readable(u, kMaxHp + 4)) {
+                        float mhp = F<float>(u, kMaxHp);
+                        if (mhp > 0.f && std::isfinite(mhp))
+                            thiscall<void>(a_AddHealth, (uint8_t*)u + kCombat, mhp * 0.15f);
+                    } else if (op == TFX_RALLY_CALL && o_UFOSetFlag) {
+                        o_UFOSetFlag(u, 3, 1);
+                    }
+                }
+            }
+        } else if (op == TFX_SUPERSIZER) {
+            uint32_t pid = r.u32(), effect = r.u32();
+            uint8_t xf[0x38];
+            if (!r.ok() || !pid || r.left() < 0x38)
+                break;
+            memcpy(xf, r.cur(), 0x38);
+            r.skip(0x38);
+            uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
+            if (cur_pid == pid && g_tool_listener && o_ToolMsg) {
+                uint32_t msg_data[12] = {};
+                msg_data[0] = effect;
+                msg_data[10] = (uint32_t)(uintptr_t)xf;
+                callguard::Hold g(g_applying_tool_fx);
+                o_ToolMsg(g_tool_listener, kMsgSupersizer, msg_data);
+            }
+        } else if (op == TFX_BEAM_DOWN) {
+            uint32_t pid = r.u32();
+            if (r.ok() && pid && C.notice) {
+                std::string who = spaceext::name_of(origin);
+                C.notice(who + spaceext::tr(" beamed down to the planet surface", " высадился(лась) на поверхность планеты"));
+            }
+        } else if (op == TFX_HOLOGRAM) {
+            uint32_t pid = r.u32();
+            float pos[3] = {r.f32(), r.f32(), r.f32()};
+            (void)pos;
+            uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
+            if (r.ok() && cur_pid == pid && C.notice)
+                C.notice(spaceext::name_of(origin) + spaceext::tr(" deployed a Hologram Scout", " запустил(а) голограмму-разведчика"));
+        }
+        break;
+    }
+    case K_ENTITY_RENAME: {
+        uint8_t is_star = r.u8();
+        uint32_t id = r.u32();
+        std::string name = r.str8();
+        if (!r.ok() || !g_rename_sync_fix || !in_space() || !id || name.empty())
+            break;
+        std::u16string u16 = utf8_to_u16(name);
+        if (u16.empty())
+            break;
+        const char16_t* view[2] = {u16.data(), u16.data() + u16.size()};
+        g_rename_rx++;
+        callguard::Hold rg(g_applying_rename);
+        if (is_star && o_StarSetName) {
+            if (void* sr = star_record(id & 0xFFFFFFu))
+                o_StarSetName(sr, view);
+        } else if (!is_star && o_PlanetSetName) {
+            if (void* pr = planet_record_checked(id))
+                o_PlanetSetName(pr, view);
+        }
+        break;
+    }
     case K_ESCORT_STATE:
         squadron::on_escort_state(origin, r);
         break;
@@ -4066,6 +4606,33 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
         H->hook_create(M, (void*)cd, (void*)h_CombatantDamage, (void**)&o_CombatantDamage);
     if (uintptr_t sgm = S("SporeCoop::cSimulatorSpaceGame_HandleMessage"))
         H->hook_create(M, (void*)sgm, (void*)h_SpaceGameMsg, (void**)&o_SpaceGameMsg);
+    a_NounMgrSpace = S("Simulator::cGameNounManager::Get");
+    if (uintptr_t uf = S("SporeCoop::cGameDataUFO_SetFlag"))
+        H->hook_create(M, (void*)uf, (void*)h_UFOSetFlag, (void**)&o_UFOSetFlag);
+    if (uintptr_t ss = S("SporeCoop::cPlayer_StartSoothingSong"))
+        H->hook_create(M, (void*)ss, (void*)h_SoothingSong, (void**)&o_SoothingSong);
+    if (uintptr_t me = S("Simulator::cMindEraseToolStrategy::OnHit"))
+        H->hook_create(M, (void*)me, (void*)h_MindEraseHit, (void**)&o_MindEraseHit);
+    if (uintptr_t gme = S("Simulator::cGlobalMindEraseToolStrategy::WhileFiring"))
+        H->hook_create(M, (void*)gme, (void*)h_GlobalMindEraseFire, (void**)&o_GlobalMindEraseFire);
+    if (uintptr_t ab = S("Simulator::cAbductToolStrategy::OnHit"))
+        H->hook_create(M, (void*)ab, (void*)h_AbductHit, (void**)&o_AbductHit);
+    if (uintptr_t dc = S("Simulator::cDropCargoToolStrategy::WhileFiring"))
+        H->hook_create(M, (void*)dc, (void*)h_DropCargoFire, (void**)&o_DropCargoFire);
+    if (uintptr_t ar = S("Simulator::cRepairAOEToolStrategy::WhileFiring"))
+        H->hook_create(M, (void*)ar, (void*)h_RepairAOEFire, (void**)&o_RepairAOEFire);
+    if (uintptr_t rc = S("Simulator::cRallyCallToolStrategy::WhileFiring"))
+        H->hook_create(M, (void*)rc, (void*)h_RallyCallFire, (void**)&o_RallyCallFire);
+    if (uintptr_t hg = S("Simulator::cGetOutOfUFOToolStrategy::OnHit"))
+        H->hook_create(M, (void*)hg, (void*)h_HologramHit, (void**)&o_HologramHit);
+    if (uintptr_t cc = S("Simulator::cCropCirclesToolStrategy::OnHit"))
+        H->hook_create(M, (void*)cc, (void*)h_CropCircleHit, (void**)&o_CropCircleHit);
+    if (uintptr_t sc = S("SporeCoop::cNPCStore_CommitTrade"))
+        H->hook_create(M, (void*)sc, (void*)h_StoreCommit, (void**)&o_StoreCommit);
+    if (uintptr_t pn = S("SporeCoop::cPlanetRecord_SetName"))
+        H->hook_create(M, (void*)pn, (void*)h_PlanetSetName, (void**)&o_PlanetSetName);
+    if (uintptr_t sn = S("SporeCoop::cStarRecord_SetName"))
+        H->hook_create(M, (void*)sn, (void*)h_StarSetName, (void**)&o_StarSetName);
     H->log(M, SK_INFO, "space co-op: rescue %s, jump %s, missions %s, terraform %s, cargo %s",
            a_AddHealth && a_Destroyed ? "on" : "off", a_TravelSystem && a_GetStarRecord ? "on" : "off",
            a_SetState ? "on" : "off", a_TerraA ? "on" : "off", a_CreateTrading && a_Trading ? "on" : "off");

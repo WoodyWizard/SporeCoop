@@ -23,6 +23,7 @@
 #include <string>
 #include <vector>
 
+#include "call_guard.h"
 #include "fixes.h"
 #include "modes.h"
 #include "net/protocol.h"
@@ -42,11 +43,20 @@ enum Kind : uint8_t {
     K_BADGES = 85,      // guest -> host {to 0, serial, fresh u8, tables}: my badges now
     K_BADGES_KEPT = 86, // host -> guest {to, serial, have u8[, tables]}: your own badges, kept since you were here
     K_BADGES_DONE = 87, // guest -> host {to 0, serial}: written (or not needed)
+    K_BADGE_PROGRESS = 88, // BUG-1672: any -> all {i32 event_id, i32 delta} co-op badge credit in Space Together
 };
 
 static const SkHost* H;
 static SkMod* M;
 static uintptr_t a_SpaceGame, a_MapBadge, a_MapStage, a_MapEvent, a_FreeNodes, a_Next, a_Progress, a_Rank;
+using AddProgress_t = void(SK_THISCALL*)(void*, int, int);
+static AddProgress_t o_Progress;
+static bool g_applying_progress = false;
+CALL_GUARD("space_badges.applying_progress", g_applying_progress);
+static bool g_coop_badges_fix = true;
+COOP_FIX("space.coop_badges", "BUG-1672", g_coop_badges_fix,
+         "space: share co-op badge progress across partners in Space Together");
+[[maybe_unused]] static uint32_t g_prog_tx, g_prog_rx;
 
 static bool g_fix = true;
 COOP_FIX("space.keep_badges", "BUG-0786", g_fix, "space: a guest's own badges and captain rank come back when it rejoins or reloads (the host keeps them)");
@@ -129,8 +139,27 @@ static bool write_badges(const Badges& b)
     write_map(m, kStageMap, a_MapStage, b.stage);
     write_map(m, kEventMap, a_MapEvent, b.event);
     F<uint32_t>(m, kCard) = b.card;
-    thiscall<void>(a_Progress, m, 0xC, 0); // badge progress changed: the game's own refresh (message 0x38CF2FB)
+    {
+        callguard::Hold guard(g_applying_progress);
+        if (o_Progress)
+            o_Progress(m, 0xC, 0);
+        else
+            thiscall<void>(a_Progress, m, 0xC, 0); // badge progress changed: the game's own refresh (message 0x38CF2FB)
+    }
     return true;
+}
+
+static void SK_THISCALL h_AddProgress(void* mgr, int event_id, int delta)
+{
+    o_Progress(mgr, event_id, delta);
+    if (g_applying_progress || !g_coop_badges_fix || !spaceext::in_space() || !spaceext::connected() ||
+        spaceext::rivals() || own_world::space_other() || delta <= 0 || event_id == 0xC || mgr != manager())
+        return;
+    net::Writer w;
+    w.u32((uint32_t)event_id);
+    w.u32((uint32_t)delta);
+    spaceext::send(K_BADGE_PROGRESS, w);
+    g_prog_tx++;
 }
 
 static int rank()
@@ -318,6 +347,18 @@ static void host_message(uint8_t kind, uint8_t origin, net::Reader& r)
 // decode -> check -> apply (wire/space_badges.h)
 static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
 {
+    if (kind == K_BADGE_PROGRESS) {
+        int event_id = (int)r.u32(), delta = (int)r.u32();
+        if (!r.ok() || !g_coop_badges_fix || !spaceext::in_space() || spaceext::rivals() || own_world::space_other() ||
+            delta <= 0 || delta > 1000 || event_id == 0xC || !o_Progress)
+            return;
+        if (void* m = manager()) {
+            g_prog_rx++;
+            callguard::Hold guard(g_applying_progress);
+            o_Progress(m, event_id, delta);
+        }
+        return;
+    }
     net::Reader peek = r;
     bw::Head h;
     if (!h.read(peek))
@@ -426,6 +467,8 @@ static bool init(const SkHost* h, SkMod* m)
     a_Next = H->sym("SporeCoop::RbTree_Next");
     a_Progress = H->sym("Simulator::cBadgeManager::AddToBadgeProgress");
     a_Rank = H->sym("SporeCoop::BadgeManager_GetRank");
+    if (a_Progress)
+        H->hook_create(M, (void*)a_Progress, (void*)h_AddProgress, (void**)&o_Progress);
     return a_SpaceGame && a_MapBadge && a_MapStage && a_MapEvent && a_FreeNodes && a_Next && a_Progress && a_Rank;
 }
 

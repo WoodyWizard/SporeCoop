@@ -46,7 +46,8 @@ using skg::thiscall;
 namespace spaceeco {
 
 enum Kind : uint8_t {
-    K_ECO = 90, // any: a planet's plant and animal species (wire/space_eco.h)
+    K_ECO = 90,        // any: a planet's plant and animal species (wire/space_eco.h)
+    K_ECO_MUTATE = 91, // BUG-1669: Species Eradicator (0x45C3D5E9 / 0x00BBCC80)
 };
 
 namespace we = wire::space_eco;
@@ -55,7 +56,12 @@ static const SkHost* H;
 static SkMod* M;
 static uintptr_t a_ActivePlanet, a_StarMgr, a_GetPlanetRec, a_AddPlant, a_AddAnimal, a_EcoLevel, a_Insert, a_SpawnHerd,
     a_HerdMgr, a_TScore, a_PlayerUFOGet, a_PlantMgr, a_PlantFind, a_PlantClass, a_DropAnimal, a_SetDiscovered,
-    a_HomePlanet;
+    a_HomePlanet, a_Eradicate;
+using Eradicate_t = void(__stdcall*)(const uint32_t*, void*);
+static Eradicate_t o_Eradicate;
+static bool g_applying_eradicate = false;
+CALL_GUARD("space_eco.applying_eradicate", g_applying_eradicate);
+[[maybe_unused]] static uint32_t g_erad_tx, g_erad_rx;
 
 static bool g_fix = true;
 COOP_FIX("space.eco_sync", "BUG-1148", g_fix,
@@ -881,9 +887,42 @@ static void on_eco(const we::Eco& m)
     }
 }
 
+static void __stdcall h_Eradicate(const uint32_t* key, void* planet)
+{
+    o_Eradicate(key, planet);
+    if (g_applying_eradicate || !g_fix || !spaceext::in_space() || !spaceext::connected() || own_world::space_other() ||
+        !key || !skg::readable(key, 12))
+        return;
+    uint32_t place = my_place();
+    if (!(place & 0x40000000u))
+        return;
+    uint32_t pid = place & 0x3FFFFFFFu;
+    net::Writer w;
+    w.u32(pid);
+    w.u32(key[0]); w.u32(key[1]); w.u32(key[2]);
+    spaceext::send(K_ECO_MUTATE, w);
+    g_erad_tx++;
+    spaceext::sync_eco_active_planet_now();
+}
+
 static void on_message(uint8_t kind, uint8_t, net::Reader& r)
 {
-    if (kind != K_ECO || own_world::space_other())
+    if (own_world::space_other())
+        return;
+    if (kind == K_ECO_MUTATE) {
+        uint32_t pid = r.u32();
+        uint32_t key[3] = {r.u32(), r.u32(), r.u32()};
+        if (!r.ok() || !pid || !o_Eradicate || !spaceext::in_space())
+            return;
+        uint32_t place = my_place();
+        if ((place & 0x40000000u) && (place & 0x3FFFFFFFu) == pid) {
+            g_erad_rx++;
+            callguard::Hold guard(g_applying_eradicate);
+            o_Eradicate(key, nullptr);
+        }
+        return;
+    }
+    if (kind != K_ECO)
         return;
     we::Eco m;
     if (!m.read(r) || !(m.planet & 0xFFFFFFu)) {
@@ -1309,10 +1348,13 @@ static bool init(const SkHost* h, SkMod* m)
     a_DropAnimal = S("SporeCoop::PlanetEco_DropAnimal");
     a_SetDiscovered = S("SporeCoop::cPlanet_SetSpeciesDiscovered");
     a_HomePlanet = S("SporeCoop::GetPlayerHomePlanetRecord");
+    a_Eradicate = S("SporeCoop::PlanetEco_EradicateSpecies");
     if (a_AddPlant)
         H->hook_create(M, (void*)a_AddPlant, (void*)h_AddPlant, (void**)&o_AddPlant);
     if (a_AddAnimal)
         H->hook_create(M, (void*)a_AddAnimal, (void*)h_AddAnimal, (void**)&o_AddAnimal);
+    if (a_Eradicate)
+        H->hook_create(M, (void*)a_Eradicate, (void*)h_Eradicate, (void**)&o_Eradicate);
     return a_ActivePlanet && a_StarMgr && a_GetPlanetRec && o_AddPlant && o_AddAnimal && a_Insert;
 }
 
