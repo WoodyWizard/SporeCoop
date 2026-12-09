@@ -1,0 +1,39 @@
+---
+id: BUG-1682
+title: "Core & Sync: own_progress 3-4p Cell leave softlock (g_left_food) & g_bank leak, shared.cpp cross-world leak, rivals 300s leave softlock, 3-4p spice dupe, and wsync/worldobj gaps"
+status: open
+kind: desync
+stage: All
+reported: 2026-12-09
+source: Cluster C & D audits + YouTube VOD (-xqGYWL9n-Q 01:10:39 Cell softlock after Guest 2 disconnect)
+role: both
+versions: 0.8.6
+fixed_in:
+branch:
+commits:
+tests:
+switch:
+signature:
+docs:
+related: BUG-1567, BUG-1569, BUG-1603, BUG-1661
+---
+
+## Report
+Cross-world, disconnect, 3-4p race, and `wsync`/`worldobj` sync defects:
+1. **`own_progress.cpp` permanent 3-4p Cell level-cap softlock on Guest disconnect (`own_progress.cpp:144, 167, 614-618, 873-894, 913-919`):** Confirmed live on YouTube VOD after Guest 2 disconnected at `01:10:39`! `g_left_food[id]` has no expiration timeout and no `kWorldChange` cleanup, permanently capping all remaining players at Level 1. Also `g_bank` is never cleared in `on_session_end()` or `kWorldChange`, leaking banked Cell food into new saves.
+2. **`shared.cpp` lacks `kWorldChange` hook (`shared.cpp:153, 304-319, 367-376, 475`):** Unscoped Host `r.owed` and unreset Guest `r.led` leak Tribe food / Civ money / Space money across different saves.
+3. **`rivals::on_player_leave()` skips `race.on_player_leave()` when `rem_active < 2` (`rivals.cpp:1026-1031`, `rivals_logic.h:867-909`):** When the last Guest leaves after Host finished `#1`, `catchup_active` stays `true` for up to 300 s, blocking Host from advancing (`vote.cpp:1020, 1268`).
+4. **`space_planets.cpp` `K_SPICE_TAKEN` 3-4p spice duplication & concurrent absolute-value race (`space_planets.cpp:200-256, 603-620`):** When Host is in Editor/GA, Guest 1's `K_SPICE_TAKEN` is queued without notifying Guest 2/3 (2x-3x spice dupe), and concurrent pickups send absolute `left[i]` instead of deltas.
+5. **`wsync.cpp` & `worldobj.cpp` sync gaps:** `wsync` row 14 `herd_evo` packs `extinct` bit `0x200` (`wsync.cpp:1181`) but `s_herd_evo` (`1221-1255`) ignores it; `worldobj.cpp:448-478` `herd` lacks `creature_rivals::herd_owner()` exclusion and only syncs `0->1`; `wsync` `civ_money` (`774-807`) omits Host's rival wealth; `wsync` `g_spot_asked` (`1357`) leaks across loaded Tribe saves; `worldobj.cpp:723-738` `game_bundle` ignores partial food-bundle amount changes.
+
+## Root cause
+- Missing `kWorldChange` / timeout cleanups, `rem_active >= 2` gate in `rivals::on_player_leave`, absolute-value `K_SPICE_TAKEN`, and incomplete `wsync`/`worldobj` diffs.
+
+## Fix
+Pending.
+
+## Verification
+Pending.
+
+## History
+- 2026-12-09: opened from Cluster C/D audits and YouTube VOD `-xqGYWL9n-Q` verification.
