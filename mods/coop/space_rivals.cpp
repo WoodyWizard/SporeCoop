@@ -19,6 +19,7 @@
 #include "call_guard.h"
 #include "fixes.h"
 #include "game.h"
+#include "i18n.h"
 #include "lifecycle.h"
 #include "modes.h"
 #include "own_world.h"
@@ -607,11 +608,30 @@ static void restore_protected_city_hp(void* city)
         o_SetCaptureProgress(city, 0xFFFFFFFFu, 0.0f);
 }
 
+static int count_spice_items(void* inv)
+{
+    if (!inv || !readable(inv, 0x10))
+        return 0;
+    int n = vcall<int>(inv, 0x5C / 4);
+    int total = 0;
+    for (int i = 0; i < n && i < 256; i++) {
+        uint8_t* it = vcall<uint8_t*>(inv, 0x60 / 4, i);
+        if (it && readable(it, 0x18) && F<int>(it, 0x14) == 4)
+            total += std::max(0, F<int>(it, 0x10));
+    }
+    return total;
+}
+
+static double g_spice_drop_hint_at = -1000.0;
+
 static bool SK_THISCALL h_OnUseTool(void* mgr, void* tool, const float* aim_pos, int flags)
 {
-    if (active() && readable(tool, 0x10)) {
+    uint32_t inst = 0;
+    if (readable(tool, 0x10)) {
         const uint32_t* key = vcall<const uint32_t*>(tool, 0x18 / 4);
-        uint32_t inst = readable(key, 4) ? key[0] : 0;
+        inst = readable(key, 4) ? key[0] : 0;
+    }
+    if (active() && inst) {
         uint32_t ap = active_planet_id();
         if (g_homes.should_block_tool(inst, ap)) {
             if (inst == kToolPlanetBuster)
@@ -622,7 +642,25 @@ static bool SK_THISCALL h_OnUseTool(void* mgr, void* tool, const float* aim_pos,
             return false;
         }
     }
-    return o_OnUseTool(mgr, tool, aim_pos, flags);
+    int spice_before = -1;
+    void* inv_for_hint = nullptr;
+    if (!active() && inst == spacelogic::kToolDropCargo && spaceext::connected() && spaceext::in_space() &&
+        a_Context && cdecl_call<int>(a_Context) == 0 && a_SpaceGame && readable((void*)a_SpaceGame, 4)) {
+        void* sg = *(void**)a_SpaceGame;
+        if (readable(sg, 0x44)) {
+            inv_for_hint = F<void*>(sg, 0x40);
+            spice_before = count_spice_items(inv_for_hint);
+        }
+    }
+    bool ok = o_OnUseTool(mgr, tool, aim_pos, flags);
+    if (ok && spice_before > 0 && inv_for_hint && count_spice_items(inv_for_hint) < spice_before) {
+        double now = H ? H->time_seconds() : 0.0;
+        if (now - g_spice_drop_hint_at > 120.0) {
+            g_spice_drop_hint_at = now;
+            spaceext::notice(i18n::tr("Dropped spice is local: use the Co-op menu (F5 -> Space) to gift spice to partners"));
+        }
+    }
+    return ok;
 }
 
 static void SK_THISCALL h_DestroyPlanet(void* self)

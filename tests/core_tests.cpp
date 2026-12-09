@@ -753,6 +753,12 @@ static void busy_rows()
     CHECK(row_of(2)->hold_cmds && row_of(3)->hold_cmds && !row_of(0)->hold_cmds && !row_of(1)->hold_cmds);
     CHECK(row_of(3)->say_cmd_waits && !row_of(2)->say_cmd_waits);
     CHECK(std::string(row_of(4)->name) == "space");
+    // BUG-1636: Space guests are not frozen by host UI modals, Colony Planner, or Sporepedia
+    CHECK(space_hold_allowed(kWhyKeyP, true));
+    CHECK(space_hold_allowed(kWhyPauseMenu, true));
+    CHECK(!space_hold_allowed(kWhyModal, true));
+    CHECK(!space_hold_allowed(kWhySporepedia, true));
+    CHECK(space_hold_allowed(kWhyModal, false));
 }
 
 static void busy_pump()

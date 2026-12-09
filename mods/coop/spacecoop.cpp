@@ -13,11 +13,13 @@
 
 #include "creations.h"
 #include "game.h"
+#include "i18n.h"
 #include "modes.h"
 #include "net/utf8.h"
 #include "net/validate.h"
 #include "own_world.h"
 #include "rivals.h"
+#include "space_allies.h"
 #include "space_ext.h"
 #include "space_logic.h"
 #include "space_rivals.h"
@@ -1768,9 +1770,47 @@ static bool SK_THISCALL h_HasMissionsAvail(void* mm, void* emp, void* planetRec)
     return o_HasMissionsAvail(mm, emp, planetRec);
 }
 
+// BUG-1635: block AI combat/capture quests targeting an allied partner's mirror empire (and false eco-disaster
+// events originating from a partner's mirror empire).
+static bool g_ally_mission_guard_fix = true;
+COOP_FIX("space.ally_mission_guard", "BUG-1635", g_ally_mission_guard_fix,
+         "space: prevent AI missions from targeting an allied partner's mirror empire or firing false mirror events");
+// BUG-1637: sync free starter tools granted on Space mission acceptance (e.g. terraforming quest starter tools).
+static bool g_mission_starter_tools_fix = true;
+COOP_FIX("space.mission_starter_tools", "BUG-1637", g_mission_starter_tools_fix,
+         "space: sync free starter tools granted when a partner accepts a mission (e.g. terraforming quests)");
+static uint32_t g_ally_missions_blocked, g_starter_tools_sent;
+
+static std::vector<Key> snapshot_inventory_tools(void* inv)
+{
+    std::vector<Key> out;
+    if (!inv || !skg::readable(inv, 0x10))
+        return out;
+    int n = vcall<int>(inv, 0x5C / 4);
+    out.reserve((size_t)std::clamp(n, 0, 256));
+    for (int i = 0; i < n && i < 256; i++) {
+        uint8_t* it = vcall<uint8_t*>(inv, 0x60 / 4, i);
+        if (!it || F<int>(it, 0x14) != 2)
+            continue;
+        const uint32_t* k = vcall<const uint32_t*>(it, 0x18 / 4);
+        if (k && k[0]) {
+            Key kk;
+            memcpy(kk.v, k, 12);
+            out.push_back(kk);
+        }
+    }
+    return out;
+}
+
 static void SK_THISCALL h_SetState(void* m, int s)
 {
     int old = m ? F<int>(m, 0x84) : -1;
+    std::vector<Key> tools_before;
+    const bool track_accept_tools = g_mission_starter_tools_fix && m && old != 2 && s == 2 && !g_in_mission_sync &&
+                                    in_space() && connected() && !space_rivals_active() && !is_raid(m) &&
+                                    !is_adventure_mission(m);
+    if (track_accept_tools)
+        tools_before = snapshot_inventory_tools(inventory());
     o_SetState(m, s);
     if (!m || old == s || !in_space() || !connected())
         return;
@@ -1814,6 +1854,74 @@ static void SK_THISCALL h_SetState(void* m, int s)
         return;
     }
     bool is_adv = is_adventure_mission(m);
+    // BUG-1635: reject AI combat/capture quests targeting an allied partner's mirror empire, and suppress false
+    // vanilla eco-disaster/event alerts originating from a partner's mirror empire.
+    if (g_ally_mission_guard_fix && !g_in_mission_sync && !space_rivals_active() && (s == 2 || s == 3) &&
+        skg::readable(m, 0x134)) {
+        bool is_event = (F<uint32_t>(m, 0x130) & 1u) != 0;
+        uint32_t giver_pol = F<uint32_t>(m, 0x8C);
+        uint32_t tpid = mission_target_pid(m);
+        void* tstar = tpid ? star_record(tpid & 0xFFFFFFu) : nullptr;
+        uint32_t target_pol = (tstar && skg::readable(tstar, 0x58)) ? F<uint32_t>(tstar, 0x54) : 0xFFFFFFFFu;
+        bool giver_ally = spaceallies::is_ally_mirror_pol(giver_pol);
+        bool target_ally = spaceallies::is_ally_mirror_pol(target_pol);
+        if (spaceallies::should_block_ally_mission(g_ally_mission_guard_fix, false, is_adv, space_rivals_active(),
+                                                   is_event, giver_pol, target_pol, player_pol(), giver_ally,
+                                                   target_ally)) {
+            callguard::Hold sync(g_in_mission_sync);
+            void* comm_mgr = a_CommMgrGet ? cdecl_call<void*>(a_CommMgrGet) : nullptr;
+            if (skg::readable(m, 0x1E8)) {
+                void* ce = F<void*>(m, 0x1E4);
+                if (ce && comm_mgr && a_CommRemovePtr)
+                    thiscall<void>(a_CommRemovePtr, comm_mgr, ce);
+                ce = F<void*>(m, 0x1E4);
+                if (ce && skg::readable(ce, 4)) {
+                    F<void*>(m, 0x1E4) = nullptr;
+                    vcall<void>(ce, 1);
+                }
+            }
+            void* vt = *(void**)m;
+            if (vt && skg::readable(vt, 0x88))
+                vcall<void>(m, 0x84 / 4); // cMission::Cleanup
+            o_SetState(m, 1);             // clean removal (no penalty)
+            g_ally_missions_blocked++;
+            H->log(M, SK_INFO,
+                   "space: blocked invalid mission id=%08X (event=%d giver=%08X target=%08X) involving allied partner mirror empire (BUG-1635)",
+                   F<uint32_t>(m, 0x78), (int)is_event, giver_pol, target_pol);
+            return;
+        }
+    }
+    if (track_accept_tools && !(F<uint32_t>(m, 0x130) & 1u)) {
+        // BUG-1637: detect any free starter tools granted on mission accept (e.g. terraforming quests) and relay them.
+        std::vector<Key> tools_after = snapshot_inventory_tools(inventory());
+        wire::space_core::Mission msg;
+        msg.reward = 0.f;
+        msg.mission_id = 0;
+        msg.owner_pol = 0;
+        msg.source_planet = 0;
+        msg.mission_flags = 0;
+        for (const auto& k : tools_after) {
+            bool had = false;
+            for (const auto& b : tools_before)
+                if (b.v[0] == k.v[0] && b.v[1] == k.v[1] && b.v[2] == k.v[2]) {
+                    had = true;
+                    break;
+                }
+            if (!had && msg.tools.size() < 8) {
+                wire::Key3 k3;
+                memcpy(k3.v, k.v, sizeof k3.v);
+                msg.tools.push_back(k3);
+            }
+        }
+        if (!msg.tools.empty()) {
+            net::Writer w;
+            msg.write(w);
+            send(K_MISSION, w);
+            g_starter_tools_sent += (uint32_t)msg.tools.size();
+            H->log(M, SK_INFO, "space: relayed %u mission starter tool(s) granted on accept (mission id=%08X, BUG-1637)",
+                   (unsigned)msg.tools.size(), F<uint32_t>(m, 0x78));
+        }
+    }
     if (is_adv && g_adv_mission_fix && !g_in_mission_sync && !space_rivals_active() &&
         (s == 2 || s == 3) && skg::readable(m, 0x1F8) && !(F<uint32_t>(m, 0x130) & 1)) {
         wire::space_core::AdvMission am;
@@ -3028,10 +3136,17 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             got++;
         }
         g_tools_got += got;
-        if (C.notice)
-            C.notice(name(origin) + " completed a mission" +
-                     (got ? ": you get its reward tools too (" + std::to_string(got) + ")" : "") +
-                     (owed ? ": its reward tools (" + std::to_string(owed) + ") are yours when you are back in space" : ""));
+        const bool accept_tools_only = (msg.mission_id == 0 && msg.reward == 0.f && msg.owner_pol == 0);
+        if (C.notice && (!accept_tools_only || got > 0 || owed > 0)) {
+            if (accept_tools_only)
+                C.notice(name(origin) + " accepted a mission" +
+                         (got ? ": you get its starter tools too (" + std::to_string(got) + ")" : "") +
+                         (owed ? ": its starter tools (" + std::to_string(owed) + ") are yours when you are back in space" : ""));
+            else
+                C.notice(name(origin) + " completed a mission" +
+                         (got ? ": you get its reward tools too (" + std::to_string(got) + ")" : "") +
+                         (owed ? ": its reward tools (" + std::to_string(owed) + ") are yours when you are back in space" : ""));
+        }
         break;
     }
     case K_TERRA: {
@@ -3513,7 +3628,7 @@ std::string status()
              "partners_here=%u partners_down=%u bad_origin=%u disable_off=%u own_mirror_raids=%u terra_refused=%u "
              "down_jumps_refused=%u tut_sync_tx=%u tut_sync_rx=%u tut_flags_applied=%u tut_drive_granted=%u tut_starter_granted=%u "
              "star_gen_tx=%u star_gen_rx=%u star_gen_applied=%u star_species_tx=%u star_species_rx=%u star_species_applied=%u spices_seeded=%u names_seeded=%u "
-             "adv_tx=%u adv_rx=%u adv_applied=%u mclaim_tx=%u mclaim_rx=%u mcleaned=%u mblocked=%u\n",
+             "adv_tx=%u adv_rx=%u adv_applied=%u mclaim_tx=%u mclaim_rx=%u mcleaned=%u mblocked=%u ally_mblocked=%u mstarter_tools=%u\n",
              (int)g_down, g_rescues, g_lost, g_raids_seen, g_raids_told, g_raid_bonus, g_missions_sent, g_tools_got,
              g_terra_sent, g_terra_got, g_terra_enabled, g_terra_rec_sent, g_terra_rec_got, g_terra_rec_set, g_terra_rec_skipped, (unsigned)g_terra_pending.size(), g_terra_pended, g_terra_pend_applied, (unsigned)g_terra_kept.size(), g_terra_resent, g_gifts_sent, g_gifts_got, g_jumps, g_jump_rivals_blocked, g_planets_seeded, g_stores_seeded, g_galaxy_msgs_skipped, g_respawns_forced,
              (unsigned)partners_here().size(), (unsigned)g_partner_down.size(), g_bad_origin, g_disable_off, g_own_mirror_raids,
@@ -3521,7 +3636,7 @@ std::string status()
              g_tut_drive_granted, g_tut_starter_granted, g_star_gen_tx, g_star_gen_rx, g_star_gen_applied,
              g_star_species_tx, g_star_species_rx, g_star_species_applied, g_spices_seeded, g_names_seeded,
              g_adv_missions_tx, g_adv_missions_rx, g_adv_missions_applied, g_mission_claims_tx, g_mission_claims_rx,
-             g_missions_cleaned, g_missions_blocked);
+             g_missions_cleaned, g_missions_blocked, g_ally_missions_blocked, g_starter_tools_sent);
     return b + spaceext::status_all();
 }
 

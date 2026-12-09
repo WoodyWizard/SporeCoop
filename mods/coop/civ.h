@@ -57,6 +57,7 @@ void for_each_diag(void (*fn)(const char* key, const net::Vec3& p, void* user), 
 std::string list();
 std::string debug(const std::vector<std::string>& args);
 bool active();
+bool planner_open(); // true while a Civ City Planner or Space Colony Planner is currently open
 // owners for overlay tags
 void for_each_owned(void (*fn)(void* obj, const net::Vec3& pos, uint8_t owner, bool city, void* user), void* user);
 // test bots (coop.targets): every city ("city", host index, owner: player id, 253 shared, -1 other nation)

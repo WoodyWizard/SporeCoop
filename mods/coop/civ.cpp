@@ -39,6 +39,7 @@ bool g_fix_away = true;
 COOP_FIX("civ.away", "BUG-0151", g_fix_away, "civ: while the host is away the guest's vehicles run their own AI");
 bool local_play() { return civlogic::local_play(g_fix_away, is_guest(), C.host_away && C.host_away()); }
 bool active() { return g_ok && C.sess && C.sess->connected() && game::mode_id() == modes::kCiv; }
+bool planner_open() { return g_ok && planner_city() != nullptr; }
 // BUG-1478 (CIV-5): the guest plays the host's Civ world here; its hooks that hand the player civilization's income, the
 // NPC growth and founding, the AI's vehicles, captures, city purchases and superweapons to the host hold only then
 // (civlogic::guest_holds). A guest in another Civ world of its own plays it with its own game. Off: they hold in every

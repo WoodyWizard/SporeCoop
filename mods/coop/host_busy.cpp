@@ -17,6 +17,7 @@
 #include "lifecycle.h"
 #include "coop_state.h"
 #include "busy_model.h"
+#include "civ.h"
 #include "host_busy.h"
 #include "net/manifest.h"
 #include "rivals.h"
@@ -58,6 +59,9 @@ COOP_FIX("core.editor_long_wait", "BUG-1419", g_long_wait_fix,
 static bool g_resume_guard_fix = true;
 COOP_FIX("core.host_busy_resume_guard", "BUG-1605", g_resume_guard_fix,
          "core: do not call cGameTimeManager::Resume(0x4BF38A7) when the pause count is already 0 after a stage transition");
+static bool g_space_planner_fix = true;
+COOP_FIX("space.busy_planner", "BUG-1636", g_space_planner_fix,
+         "space: host Colony Planner, Sporepedia, and UI modals do not freeze Space guests");
 static uint32_t g_long_waits_told, g_underflows_prevented;
 static uint32_t g_normal_timeout_ms; // the session's own timeout (read once)
 
@@ -146,7 +150,7 @@ static busy_model::Reading reading(double now)
     unsigned b = game_busy();
     r.menu = r.mode == modes::kMenu;
     r.loading = (b & busy::kLoading) != 0;
-    r.editor = (b & busy::kEditor) != 0;
+    r.editor = (b & busy::kEditor) != 0 || (g_space_planner_fix && r.mode == modes::kSpace && civ::planner_open());
     r.time_stands = (b & busy::kPaused) != 0;
     r.cinematic = (b & busy::kCinematic) != 0;
     r.modal_window = coop_ui::game_modal_up();
@@ -264,7 +268,8 @@ static void guest_tick(double now)
     int stage = stage_epoch::index_of(g_mode);
     bool rivals_on = spaceext::rivals() || rivals::active_in_mode(g_mode);
     busy_model::Act a = busy_model::act(stage, e, rivals_on);
-    bool want = a == busy_model::Act::Wait && stage_on(stage) && in_host_world() && !game::leaving_stage();
+    bool want = a == busy_model::Act::Wait && stage_on(stage) && in_host_world() && !game::leaving_stage() &&
+                (stage != 4 || busy_model::space_hold_allowed(e.why, g_space_planner_fix));
     std::string host = g_sess.name_of(0);
     if (want && g_hold == Hold::None) {
         if (hold(true, stage, busy_model::state_name(e.to)))

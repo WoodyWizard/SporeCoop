@@ -66,7 +66,7 @@ enum Kind : uint8_t {
 // ---- symbols ----
 static uintptr_t a_StarMgr, a_NextPol, a_GetEmpire, a_CreateEmpire, a_EmpireInit, a_AddStar, a_SetHomeStar,
     a_AddPlanet, a_SetSpecies, a_GetSpecies, a_PlanetTech, a_FillPlanet, a_MapErase, a_MapAt, a_HomeStarMap,
-    a_RelMgr, a_RelMap, a_RelData, a_RelReset, a_AllyAdd, a_AllyRemove, a_EnemyAdd, a_EnemyRemove, a_StrAssign,
+    a_RelMgr, a_RelMap, a_RelData, a_RelReset, a_ApplyRel, a_CalcRel, a_AllyAdd, a_AllyRemove, a_EnemyAdd, a_EnemyRemove, a_StrAssign,
     a_Save, a_Expand, a_PlayerEmpire, a_Color, a_NounMgr, a_GetData, a_MissionCb[4], a_SetState, a_StartRaid,
     a_Context, a_ActivePlanet, a_RequirePlanets, a_AllCities, a_GetPlanets, a_AddCivData, a_GetPlayer, a_FlagsAt, a_AllUFOs, a_TakeDamage, a_PlayerUFO, a_SpacePlayerData,
     a_SpaceGame, a_NearRebuild, a_NearVt, a_TransferStar, a_GameAlloc, a_CityName, a_CityCtor, a_AddCityData,
@@ -151,6 +151,12 @@ static uint32_t g_end_pending_done;
 // mirror. Off: skipped (before).
 static bool g_own_star_fix = true;
 COOP_FIX("allies.own_star", "BUG-0543", g_own_star_fix, "space: a partner's colony in a star system of mine is a colony here too");
+// BUG-1635: set_relation() previously wrote only the Ally bit flag without any positive relationship score,
+// allowing partner mirror empires to drift into "not friends / hostile" relations and triggering hostile AI quests.
+static bool g_keep_friendly_fix = true;
+COOP_FIX("allies.keep_friendly", "BUG-1635", g_keep_friendly_fix,
+         "space: maintain positive allied relationship score on partner mirror empires so they never turn hostile");
+static uint32_t g_ally_rel_boosts;
 static void end_all();
 static void forget_all();
 static std::map<uint32_t, double> g_raid_quiet; // PlanetID -> no new raid of mine there before
@@ -363,6 +369,25 @@ static uint32_t* contact_flags(uint32_t pol)
     return thiscall<uint32_t*>(a_FlagsAt, (uint8_t*)pl + 0x11D8, &key);
 }
 
+static void boost_ally_score(uint32_t m_pol, uint32_t mp)
+{
+    if (!g_keep_friendly_fix || !a_ApplyRel || !a_CalcRel || !a_RelMgr)
+        return;
+    void* rm = cdecl_call<void*>(a_RelMgr);
+    if (!rm)
+        return;
+    float score = thiscall<float>(a_CalcRel, rm, m_pol, mp, 0);
+    if (!should_boost_ally_score(g_keep_friendly_fix, true, score))
+        return;
+    static constexpr uint32_t kFriendly[4] = {0x0526E51Fu, 0x0526E4E5u, 0x0526E4F2u, 0x05B6CF09u};
+    for (int i = 0; i < 4 && should_boost_ally_score(g_keep_friendly_fix, true, score); i++) {
+        (void)thiscall<float>(a_ApplyRel, rm, m_pol, mp, kFriendly[i], 1.0f);
+        (void)thiscall<float>(a_ApplyRel, rm, mp, m_pol, kFriendly[i], 1.0f);
+        score = thiscall<float>(a_CalcRel, rm, m_pol, mp, 0);
+    }
+    g_ally_rel_boosts++;
+}
+
 static void set_relation(Mirror& m, bool on)
 {
     void* me = player_empire();
@@ -380,8 +405,13 @@ static void set_relation(Mirror& m, bool on)
     if (on) {
         rel_flags(m.pol, mp, war ? 1 : ally ? 2 : 0, 3);
         if (ally) {
+            if (g_keep_friendly_fix) {
+                thiscall<void>(a_EnemyRemove, me, m.emp);
+                thiscall<void>(a_EnemyRemove, m.emp, me);
+            }
             thiscall<void>(a_AllyAdd, me, m.emp);
             thiscall<void>(a_AllyAdd, m.emp, me);
+            boost_ally_score(m.pol, mp);
         } else if (war) {
             thiscall<void>(a_EnemyAdd, me, m.emp);
             thiscall<void>(a_EnemyAdd, m.emp, me);
@@ -393,6 +423,16 @@ static void set_relation(Mirror& m, bool on)
         thiscall<void>(a_EnemyRemove, me, m.emp);
         thiscall<void>(a_EnemyRemove, m.emp, me);
     }
+}
+
+bool is_ally_mirror_pol(uint32_t pol)
+{
+    if (!pol || pol == 0xFFFFFFFFu)
+        return false;
+    for (const auto& [n, m] : g_m)
+        if (m.applied && m.pol == pol && m.rel == spaceext::Relation::Ally)
+            return true;
+    return false;
 }
 
 static std::string empire_name(const Mirror& m)
@@ -1089,6 +1129,20 @@ static void apply(Mirror& m)
         m.rel = want;
         set_relation(m, true);
         m.rel_on = want;
+    } else if (g_keep_friendly_fix && m.rel == spaceext::Relation::Ally) {
+        // BUG-1635: keep allied mirror empires friendly even if stray weapon splash or archetype decay tries to erode score
+        void* me = player_empire();
+        if (me && m.emp) {
+            uint32_t mp = F<uint32_t>(me, 0x84);
+            if (uint32_t* f = contact_flags(m.pol))
+                *f |= 0x6;
+            rel_flags(m.pol, mp, 2, 3);
+            thiscall<void>(a_EnemyRemove, me, m.emp);
+            thiscall<void>(a_EnemyRemove, m.emp, me);
+            thiscall<void>(a_AllyAdd, me, m.emp);
+            thiscall<void>(a_AllyAdd, m.emp, me);
+            boost_ally_score(m.pol, mp);
+        }
     }
     g_applies++;
 }
@@ -1805,7 +1859,8 @@ static std::string status()
              (int)g_m.size(), ap, st, pl, (int)g_hold, g_saves, g_unmirrors, g_applies, g_growth_blocked,
              g_raids_started, g_raids_won, g_raids_completed, (int)g_end_pending, g_end_pending_done);
     return std::string(b) + " npc_stars_taken=" + std::to_string(g_npc_stars_taken) + " npc_stars_refused=" +
-           std::to_string(g_npc_stars_refused) + " cities_read=" + std::to_string(g_cities_read) + " cities_applied=" +
+           std::to_string(g_npc_stars_refused) + " rel_boosts=" + std::to_string(g_ally_rel_boosts) + " cities_read=" +
+           std::to_string(g_cities_read) + " cities_applied=" +
            std::to_string(g_cities_applied) + " cities_made=" + std::to_string(g_cities_made) + (g_last.empty() ? "" : " last='" + g_last + "'");
 }
 
@@ -2588,6 +2643,8 @@ static bool init(const SkHost* h, SkMod* m)
     a_RelMap = S("RelationshipManager_GetRelationshipMap");
     a_RelData = S("RelationshipManager_GetRelationshipData");
     a_RelReset = S("Simulator::cRelationshipManager::ResetRelationship");
+    a_ApplyRel = S("Simulator::cRelationshipManager::ApplyRelationship");
+    a_CalcRel = S("Simulator::cRelationshipManager::CalculateRelationship");
     a_AllyAdd = S("SporeCoop::cEmpire_AddAlly");
     a_AllyRemove = S("SporeCoop::cEmpire_RemoveAlly");
     a_EnemyAdd = S("SporeCoop::cEmpire_AddEnemy");

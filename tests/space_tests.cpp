@@ -1101,6 +1101,27 @@ int main()
     test_partner_city_broadcast_and_restore_rules();
     test_kept_colony_restore_and_pose_rules();
     test_own_captain_outfitter_and_restore_rules();
+    // BUG-1635: partner mirror empire friendly score boost & AI mission guard
+    {
+        CHECK(spaceallies::should_boost_ally_score(true, true, 0.0f));
+        CHECK(spaceallies::should_boost_ally_score(true, true, -40.0f));
+        CHECK(spaceallies::should_boost_ally_score(true, true, 59.9f));
+        CHECK(!spaceallies::should_boost_ally_score(true, true, 80.0f));
+        CHECK(!spaceallies::should_boost_ally_score(true, false, -50.0f)); // rivals/war: never boost
+        CHECK(!spaceallies::should_boost_ally_score(false, true, -50.0f));
+        // Third-party AI empire combat/capture quest targeting an allied partner's mirror empire -> blocked
+        CHECK(spaceallies::should_block_ally_mission(true, false, false, false, false, 0x200u, 0x300u, 0x100u, false, true));
+        // False eco-disaster event from an allied partner's mirror empire -> blocked
+        CHECK(spaceallies::should_block_ally_mission(true, false, false, false, true, 0x300u, 0x300u, 0x100u, true, true));
+        // Legitimate raid on a partner's mirror colony -> NEVER blocked
+        CHECK(!spaceallies::should_block_ally_mission(true, true, false, false, true, 0x300u, 0x300u, 0x100u, true, true));
+        // Adventure mission -> NEVER blocked
+        CHECK(!spaceallies::should_block_ally_mission(true, false, true, false, false, 0x200u, 0x300u, 0x100u, false, true));
+        // Rivals mode -> NEVER blocked
+        CHECK(!spaceallies::should_block_ally_mission(true, false, false, true, false, 0x200u, 0x300u, 0x100u, false, true));
+        // Normal AI quest targeting another AI empire -> NEVER blocked
+        CHECK(!spaceallies::should_block_ally_mission(true, false, false, false, false, 0x200u, 0x400u, 0x100u, false, false));
+    }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

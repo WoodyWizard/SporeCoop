@@ -413,6 +413,15 @@ inline Act act(int stage, const Edge& host, bool rivals)
     return Act::On;
 }
 
+// BUG-1636: in Space, each player flies an independent ship; do not freeze a Space guest for host
+// UI modals, tutorials, Colony Planner, or Sporepedia (only explicit P / Pause menu holds same-place guests).
+inline bool space_hold_allowed(uint16_t why, bool fix)
+{
+    if (!fix)
+        return true;
+    return (why & (kWhyKeyP | kWhyPauseMenu)) != 0;
+}
+
 // the guest's note on an edge ("" none). The away texts are coop.cpp host_away_tick's.
 inline std::string note(const Edge& e, const std::string& host, Act now)
 {

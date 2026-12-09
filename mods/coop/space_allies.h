@@ -80,9 +80,31 @@ inline constexpr bool should_reapply_partner_cities(uint32_t blob_hash, uint32_t
     return blob_hash != 0 && (blob_hash != applied_hash || existing_cities == 0);
 }
 
+// BUG-1635: keep allied partner mirror empires from falling into bad/hostile relations or being chosen
+// as targets of third-party AI combat/capture missions (or emitting false mirror eco-disaster events).
+inline constexpr bool should_boost_ally_score(bool fix, bool is_ally, float score)
+{
+    return fix && is_ally && (!std::isfinite(score) || score < 60.0f);
+}
+
+inline constexpr bool should_block_ally_mission(bool fix, bool is_raid, bool is_adv, bool rivals, bool is_event,
+                                                uint32_t giver_pol, uint32_t target_pol, uint32_t my_pol,
+                                                bool giver_is_ally_mirror, bool target_is_ally_mirror)
+{
+    if (!fix || is_raid || is_adv || rivals)
+        return false;
+    if (is_event && giver_is_ally_mirror)
+        return true; // suppress false vanilla eco-disaster / event alerts from partner mirror empires
+    if (!is_event && target_is_ally_mirror && giver_pol != 0 && giver_pol != 0xFFFFFFFFu &&
+        giver_pol != target_pol && giver_pol != my_pol)
+        return true; // block AI empires from assigning war/capture quests targeting an allied partner's colonies
+    return false;
+}
+
 // Runtime cross-TU notifications implemented in mods/coop/space_allies.cpp.
 void on_partner_cities_updated(uint8_t owner, uint32_t planet);
 std::string apply_shared_colony_cities(uint32_t planet, const std::vector<uint8_t>& blob);
+bool is_ally_mirror_pol(uint32_t pol);
 
 } // namespace spaceallies
 
