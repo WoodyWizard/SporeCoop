@@ -697,6 +697,71 @@ static void bug1580_outfitter_anim_and_cons_cd()
     CHECK(consequence_guard_cooldown(0.0f) == ConsCooldowns::kMinGuardSec);
 }
 
+// BUG-1642 / BUG-1643 / BUG-1660 / BUG-1662 / BUG-1674 / BUG-1677 / BUG-1683
+static void v087_tribe_wave1_logic()
+{
+    using namespace tribe_logic;
+
+    // BUG-1674: ConsCooldowns::clear_player clears only the leaving player and preserves others; remaining() tracks seconds.
+    ConsCooldowns cd;
+    cd.mark_used(1, kConsAbilityTraps, 100.0, 45.0);
+    cd.mark_used(2, kConsAbilityFireworks, 100.0, 60.0);
+    CHECK(cd.on_cooldown(1, kConsAbilityTraps, 120.0));
+    CHECK(std::fabs(cd.remaining(1, kConsAbilityTraps, 120.0) - 25.0) < 1e-6);
+    CHECK(cd.remaining(1, kConsAbilityTraps, 150.0) == 0.0);
+    cd.clear_player(1);
+    CHECK(!cd.on_cooldown(1, kConsAbilityTraps, 120.0));
+    CHECK(cd.remaining(1, kConsAbilityTraps, 120.0) == 0.0);
+    CHECK(cd.on_cooldown(2, kConsAbilityFireworks, 120.0)); // player 2 untouched
+
+    // BUG-1642 / BUG-1660 / BUG-1662: tool kind, tool move bounds, and pen egg food sanitization.
+    CHECK(!valid_tribe_tool_kind(0));
+    CHECK(valid_tribe_tool_kind(1));
+    CHECK(valid_tribe_tool_kind(9));
+    CHECK(!valid_tribe_tool_kind(10));
+    CHECK(valid_tool_move_pos(0.f, 0.f, 0.f, 50.f, 50.f, 0.f));
+    CHECK(!valid_tool_move_pos(0.f, 0.f, 0.f, 200.f, 0.f, 0.f));
+    CHECK(!valid_tool_move_pos(0.f, 0.f, 0.f, NAN, 0.f, 0.f));
+    CHECK(sanitize_pen_egg_food(-5.0f) == 0.0f);
+    CHECK(sanitize_pen_egg_food(NAN) == 0.0f);
+    CHECK(sanitize_pen_egg_food(25.0f) == 25.0f);
+    CHECK(sanitize_pen_egg_food(5000.0f) == 1000.0f);
+
+    // BUG-1683: combat weapon slots 0..2 -> tools 1..3, instrument slots 3..5 -> tools 4..6, weapon ability bar status.
+    for (uint32_t s = 0; s <= 5; s++)
+        CHECK(tribe_tool_for_ability_slot(s) == (int)(s + 1));
+    CHECK(tribe_tool_for_ability_slot(6) == 0);
+    CHECK(weapon_tool_for_slot(0) == 1);
+    CHECK(weapon_tool_for_slot(1) == 2);
+    CHECK(weapon_tool_for_slot(2) == 3);
+    CHECK(weapon_tool_for_slot(3) == 0);
+    CHECK(tribe_weapon_ability_status(false, true, true) == 1u);
+    CHECK(tribe_weapon_ability_status(true, false, false) == 0xEu);
+    CHECK(tribe_weapon_ability_status(true, true, false) == 0xFu);
+    CHECK(tribe_weapon_ability_status(true, true, true) == 0u);
+
+    // BUG-1677 / BUG-1660 / BUG-1643: Rivals citizen BT spoof matrix (never during knockout 0x05CA7FA7).
+    CHECK(!should_spoof_rivals_citizen_bt(22, 0x05CA7FA7u));
+    CHECK(!should_spoof_rivals_citizen_bt(9, 0x05CA7FA7u));
+    CHECK(should_spoof_rivals_citizen_bt(22, 0u));           // consequence ability
+    CHECK(should_spoof_rivals_citizen_bt(9, 0u));            // BT_GiftFood
+    CHECK(should_spoof_rivals_citizen_bt(15, 0u));           // BT_AttackStructure
+    CHECK(should_spoof_rivals_citizen_bt(7, 0u));            // BT_Combat
+    CHECK(should_spoof_rivals_citizen_bt(27, 0u));           // BT_Harvest egg theft
+    CHECK(should_spoof_rivals_citizen_bt(-1, 0x05218BB3u));  // BT_Combat node active
+    CHECK(should_spoof_rivals_citizen_bt(-1, 0x0462855Eu));  // BT_GiftFood node active
+    CHECK(!should_spoof_rivals_citizen_bt(4, 0u));           // ordinary walk does not spoof
+
+    // BUG-1677: Realign hut 0->1 fell and 1->0 revert (Host save reload).
+    CHECK(decide_hut_realign(false, true, false, false, true) == HutRealignAction::None);
+    CHECK(decide_hut_realign(true, true, false, false, true) == HutRealignAction::Fell);
+    CHECK(decide_hut_realign(true, true, false, true, true) == HutRealignAction::None); // player hut kept up
+    CHECK(decide_hut_realign(true, false, true, false, true) == HutRealignAction::RevertUp);
+    CHECK(decide_hut_realign(true, false, true, true, true) == HutRealignAction::RevertUp);
+    CHECK(decide_hut_realign(true, true, true, false, true) == HutRealignAction::None);
+    CHECK(decide_hut_realign(true, false, false, false, true) == HutRealignAction::None);
+}
+
 int main(int argc, char** argv)
 {
     g_nofix = argc > 1 && !strcmp(argv[1], "--nofix");
@@ -719,6 +784,7 @@ int main(int argc, char** argv)
     epic_hostile_and_ufo_stage();
     guest_social_befriend();
     bug1580_outfitter_anim_and_cons_cd();
+    v087_tribe_wave1_logic();
     if (g_fail) {
         printf("tribe_tests: %d FAILED\n", g_fail);
         return 1;

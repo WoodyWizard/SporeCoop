@@ -1082,6 +1082,39 @@ int main()
     test_bug1620_guest_pop_cap_and_hut_tier();
     test_wp3_rts_exp_and_fuzz_fixes();
     test_wp_d3_softlock_slot_reuse_away_baby_and_wire_bounds();
+    // BUG-1644 / BUG-1681 / BUG-1684: Gift vs RaidFood event IDs, Outfitter state preservation, wipe assignment grace.
+    {
+        // GiftFood is 0x0530CF06; RaidFood is 0x0530CF02 (must never earn gift influence!).
+        CHECK(kRelEventIdGift == 0x0530CF06u);
+        CHECK(kRelEventIdRaidFood == 0x0530CF02u);
+        CHECK(is_tribe_gift_or_social_event(kRelEventIdGift));
+        CHECK(is_tribe_gift_or_social_event(kRelEventIdSocial));
+        CHECK(!is_tribe_gift_or_social_event(kRelEventIdRaidFood));
+        CHECK(is_tribe_raid_food_event(kRelEventIdRaidFood));
+        CHECK(!is_tribe_raid_food_event(kRelEventIdGift));
+
+        // BUG-1684: Entering Tribal Outfitter (editor/load) while Tribe Rivals is configured must NOT reset runtime.
+        CHECK(!should_reset_runtime_on_inactive(false, true, true, true));
+        CHECK(should_reset_runtime_on_inactive(false, true, false, true));  // leaving Tribe to Civ/Menu resets
+        CHECK(should_reset_runtime_on_inactive(false, true, true, false));  // switched to Together resets
+        CHECK(!should_reset_runtime_on_inactive(true, true, false, true));  // still active
+
+        // BUG-1684: kWorldChange during editor visit on same planet preserves stored state; new planet resets.
+        CHECK(should_preserve_editor_world_change(true, true, true, 42u, 42u));
+        CHECK(should_preserve_editor_world_change(true, true, true, 0u, 42u));
+        CHECK(!should_preserve_editor_world_change(true, true, true, 99u, 42u));
+        CHECK(!should_preserve_editor_world_change(true, false, true, 42u, 42u));
+        CHECK(!should_preserve_editor_world_change(false, true, true, 42u, 42u));
+
+        // BUG-1684: 10s post-assignment / post-editor grace suppresses false wipe detection while tribe loads.
+        PlayerWipeState ws;
+        arm_wipe_grace(ws, 100.0);
+        CHECK(ws.grace_until == 110.0);
+        auto d1 = step_wipe_recovery(ws, true, true, true, 0, 105.0);
+        CHECK(!d1.started_wipe && !d1.do_respawn && !ws.wiping);
+        auto d2 = step_wipe_recovery(ws, true, true, true, 0, 110.5);
+        CHECK(d2.started_wipe && ws.wiping);
+    }
     if (g_fail) {
         printf("tribe_rivals_tests: %d FAILED\n", g_fail);
         return 1;
