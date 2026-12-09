@@ -299,10 +299,13 @@ volatile bool g_social_hover_on;
 uint32_t g_social_hover_skipped; // tests (coop.partnerpass)
 void partner_pass_tick()
 {
-    bool creature = g_mode == modes::kCreature && g_sess.connected() && !(spaceext::rivals() || pfind::g_test_rivals);
+    // BUG-1680 / BUG-1685: allow Galactic Adventures (kScenario) for friendly-fire collision pass-through,
+    // and never gate Creature/GA on spaceext::rivals() (Space-only flag).
+    bool creature = g_mode == modes::kCreature && g_sess.connected() && !pfind::g_test_rivals;
+    bool scenario = g_mode == modes::kScenario && g_sess.connected() && !pfind::g_test_rivals;
     bool crivals = creature && creature_rivals::active();
     bool ff = settings::on(settings::kFriendlyFire);
-    bool pass_enabled = g_partner_pass_fix && creature && (crivals || !ff);
+    bool pass_enabled = g_partner_pass_fix && (creature || scenario) && (crivals || !ff);
     bool social = g_social_hover_fix && creature;
     uint8_t me = g_sess.my_id();
     size_t n_pass = 0, n_social = 0;
@@ -395,8 +398,12 @@ bool SK_CDECL h_HoverFilter(void** hit)
     if ((g_pass_on || g_social_hover_on) && hit && hit[0] && a_AbilityModeCore) {
         int mode = skg::cdecl_call<int>(a_AbilityModeCore); // 0 the social stance, 1 the combat stance
         if ((g_pass_on && mode != 0) || (g_social_hover_on && mode == 0)) {
-            void* owner = *(void**)((uint8_t*)hit[0] + 0x64);
-            void* obj = owner ? skg::vcall<void*>(owner, 0xC / 4, 0x17F243Bu) : nullptr; // the hover filter's own cast
+            // BUG-1673: validate hit[0]+0x64, owner, and owner vtable before dispatching virtual cast.
+            void* owner = skg::readable((uint8_t*)hit[0] + 0x64, 4) ? *(void**)((uint8_t*)hit[0] + 0x64) : nullptr;
+            void* vtbl = (owner && skg::readable(owner, 4)) ? *(void**)owner : nullptr;
+            void* obj = (vtbl && skg::readable((uint8_t*)vtbl + 0xC, 4))
+                            ? skg::vcall<void*>(owner, 0xC / 4, 0x17F243Bu)
+                            : nullptr; // the hover filter's own cast
             if (mode == 0 ? social_partner(obj) : pass_partner(obj)) {
                 (mode == 0 ? g_social_hover_skipped : g_pass_hover_skipped)++;
                 return false; // the next object along the ray (the animal behind the partner)
@@ -857,6 +864,10 @@ void drive_puppet(Remote& r, double now)
         views::note(r.id, view_pos(s), g_mode, now);
     else
         views::forget(r.id);
+    // BUG-1692: hide non-allied opponent 3D RTS cursors in Civ Rivals and Tribe Rivals for fog-of-war privacy.
+    if (visible && !r.echo && (g_mode == modes::kCiv || g_mode == modes::kTribe) && rivals::active_in_mode(g_mode) &&
+        !rivals::allied(g_sess.my_id(), r.id))
+        visible = false;
     if (r.puppet && !visible) // why a partner disappears (docs/stability/cell.md)
         LOG("%s hidden: flags=0x%X age=%.1f same_place=%d", r.name.c_str(), (unsigned)s.flags, r.buf.age(now),
             (int)same_place(s));

@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <set>
+#include <unordered_map>
 #include <vector>
 
 #include "creature_rivals.h"
@@ -19,6 +20,7 @@
 #include "fixes.h"
 #include "game.h"
 #include "modes.h"
+#include "npc.h"
 #include "player_rules.h"
 #include "sporekit_game.hpp"
 #include "tribe_rivals.h"
@@ -165,14 +167,26 @@ static void drop_stale_attack_tribe(void* ev, const char* why)
 
 static uintptr_t a_Get, a_StartKind;
 static uintptr_t a_PosseGet, a_PosseRemove;
-static void* g_flock_event;  // the summon event started for a puppet (host)
-static void* g_flock_puppet; // that puppet
-static void forget_flock(const char* why)
+// BUG-1674: per-event LiveRef puppet map (replaces single raw g_flock_event/g_flock_puppet pair) with lifecycle cleanup.
+struct FlockOwner {
+    game::LiveRef puppet;
+    uint8_t player = 0;
+};
+static std::unordered_map<void*, FlockOwner> g_flock_owners;
+LIFECYCLE_STATE("drama.flock_owners", lifecycle::kSession | lifecycle::kWorld, nullptr, [] { g_flock_owners.clear(); },
+                []() -> size_t { return g_flock_owners.size(); });
+LIFECYCLE_HOOK("drama.flock_owners_player", lifecycle::kPlayerLeave, 0,
+               [](const lifecycle::Ctx& c) {
+                   for (auto it = g_flock_owners.begin(); it != g_flock_owners.end();)
+                       it = it->second.player == c.player ? g_flock_owners.erase(it) : std::next(it);
+               },
+               false);
+static void forget_flock(void* ev, const char* why)
 {
-    g_flock_event = nullptr;
-    g_flock_puppet = nullptr;
-    g_flock_forgotten++;
-    H->log(M, SK_INFO, "drama: the summon event of a partner's creature is over: forgotten (%s, BUG-0800)", why);
+    if (g_flock_owners.erase(ev)) {
+        g_flock_forgotten++;
+        H->log(M, SK_INFO, "drama: the summon event %p of a partner's creature is over: forgotten (%s, BUG-0800)", ev, why);
+    }
 }
 
 // SporeCoop::DramaManager_StartEvent: thiscall(cDramaManager*, event*, int) ret 8: marks the event
@@ -223,8 +237,11 @@ static void SK_THISCALL h_Start(void* mgr, void* ev, int arg)
         g_flock_refused++; // BUG-0736: the host makes it (player_rules sent the ability)
         return;
     }
-    if (g_shared_fix && kind < 9 && ((kRelay | kHostOnly) >> kind & 1) && is_guest() && !g_from_host &&
-        game::mode_id() == modes::kCreature && player_rules::host_sends_drama()) { // BUG-1282
+    // BUG-1680: in Creature Rivals, host rain/meteor events are not relayed (BlockRelay), so allow guests their own rain/meteors.
+    bool block_shared =
+        (kHostOnly >> kind & 1) || ((kRelay >> kind & 1) && !(g_rivals_drama_fix && creature_rivals::active()));
+    if (g_shared_fix && kind < 9 && block_shared && is_guest() && !g_from_host &&
+        game::mode_id() == modes::kCreature && player_rules::host_sends_drama()) { // BUG-1282, BUG-1680
         if (g_refused[kind]++ < 5)
             H->log(M, SK_INFO, "drama: %s is an event of the host's world: not started on its own here (creature.shared_events)",
                    kKind[kind]);
@@ -236,8 +253,8 @@ static void SK_THISCALL h_Start(void* mgr, void* ev, int arg)
                                "its own (creature.guest_events)", kKind[kind]);
         return; // stays inactive: the manager tries again after the event's next wait
     }
-    if (kind == 8 && g_flock_forget && !g_in_summon_for && ev == g_flock_event) { // BUG-0800: the host's own summon
-        forget_flock("the game starts it for its own avatar");
+    if (kind == 8 && g_flock_forget && !g_in_summon_for && g_flock_owners.count(ev)) { // BUG-0800: the host's own summon
+        forget_flock(ev, "the game starts it for its own avatar");
     }
     if (kind == 7 && g_attack_target_fix && game::mode_id() == modes::kTribe)
         drop_stale_attack_tribe(ev, "its start"); // BUG-1078
@@ -298,11 +315,16 @@ static SummonUpdate_t o_SummonUpdate;
 static unsigned g_flock_updates;
 static void SK_THISCALL h_SummonUpdate(void* ev, uint32_t a)
 {
-    if (g_flock_forget && ev && ev == g_flock_event && !((const uint8_t*)ev)[0xC])
-        forget_flock("its update found it inactive"); // BUG-0800
-    void* nm = ev && ev == g_flock_event && g_flock_relay ? game::noun_manager() : nullptr;
-    void* pup = g_flock_puppet;
-    if (!nm || !pup || !game::is_puppet(pup) || !game::object_alive(pup)) {
+    auto it = ev ? g_flock_owners.find(ev) : g_flock_owners.end();
+    if (it != g_flock_owners.end() && g_flock_forget && skg::readable(ev, 0x10) && !((const uint8_t*)ev)[0xC]) {
+        forget_flock(ev, "its update found it inactive"); // BUG-0800
+        it = g_flock_owners.end();
+    }
+    void* nm = it != g_flock_owners.end() && g_flock_relay ? game::noun_manager() : nullptr;
+    void* pup = it != g_flock_owners.end() ? game::live(it->second.puppet) : nullptr;
+    if (!nm || !pup || !game::is_puppet(pup)) {
+        if (it != g_flock_owners.end() && !pup)
+            forget_flock(ev, "partner puppet is no longer live");
         o_SummonUpdate(ev, a);
         return;
     }
@@ -342,7 +364,7 @@ void init(const SkHost* host, SkMod* mod, const net::Session* sess)
         H->log(M, SK_WARN, "drama: SporeCoop::SummonEvent_Update missing: a flock summoned for a partner follows the host's avatar, not the partner");
 }
 
-bool summon_for(void* puppet)
+bool summon_for(void* puppet, uint8_t owner)
 {
     creature_rivals_logic::DramaQuery dq{};
     dq.fix_enabled = g_rivals_drama_fix;
@@ -394,7 +416,11 @@ bool summon_for(void* puppet)
     av = puppet;
     {
         callguard::Hold in_summon_for(g_in_summon_for);
+        if (isolate_flock && owner >= 1 && owner < 8)
+            npc::set_summon_flock_owner(owner);
         skg::thiscall<void>(a_StartKind, mgr, 8, 0);
+        if (isolate_flock && owner >= 1 && owner < 8)
+            npc::set_summon_flock_owner(0);
     }
     av = real;
     if (game::lend_ledger_on())
@@ -404,7 +430,7 @@ bool summon_for(void* puppet)
     bool ok = g_started[8] != before;
     if (isolate_flock) {
         g_rivals_flock_isolated++;
-        int detached = 0;
+        int detached = 0, assigned = 0;
         if (ok) {
             void* posse = skg::cdecl_call<void*>(a_PosseGet);
             if (posse) {
@@ -420,23 +446,28 @@ bool summon_for(void* puppet)
                         return true;
                     },
                     &dctx);
+                // BUG-1652: keep rival guest Summon Flock members inside Guest's own isolated pack
+                // (g_pack_owners) instead of stripping them from mPosseMembers so they fight for Guest.
                 for (void* c : dctx.added) {
-                    skg::thiscall<void>(a_PosseRemove, posse, c, (uint32_t)0, (uint32_t)0);
-                    detached++;
+                    if (owner >= 1 && owner < 8 && npc::register_guest_flock_member(c, owner)) {
+                        assigned++;
+                    } else {
+                        skg::thiscall<void>(a_PosseRemove, posse, c, (uint32_t)0, (uint32_t)0);
+                        detached++;
+                    }
                 }
             }
-            g_flock_event = g_last_event[8];
-            g_flock_puppet = puppet;
+            if (g_last_event[8])
+                g_flock_owners[g_last_event[8]] = {game::live_ref(puppet, 0x18EB45Eu), owner};
         }
         H->log(M, SK_INFO,
-               "drama: rival guest Summon Flock for puppet %p: %s (detached=%d from host pack, rivals.drama_isolate)",
-               puppet, ok ? "started" : "none idle", detached);
+               "drama: rival guest %u Summon Flock for puppet %p: %s (assigned=%d detached=%d, rivals.drama_isolate)",
+               (unsigned)owner, puppet, ok ? "started" : "none idle", assigned, detached);
         return ok;
     }
     g_flock_relayed += ok;
-    if (ok) {
-        g_flock_event = g_last_event[8];
-        g_flock_puppet = puppet;
+    if (ok && g_last_event[8]) {
+        g_flock_owners[g_last_event[8]] = {game::live_ref(puppet, 0x18EB45Eu), owner};
     }
     H->log(M, SK_INFO, "drama: summon event for a partner's creature: %s", ok ? "started" : "none idle");
     return ok;
@@ -522,11 +553,12 @@ std::string debug(const std::vector<std::string>& a)
         out += "\n";
     }
     snprintf(b, sizeof b, "drama: mask=%X guest=%d mode=%08X flock_relay=%d relayed=%u refused=%u updates=%u "
-             "flock_event=%p forgotten=%u shared=%d host_sends=%d rivals_isolate=%d rivals_blocked=%u rivals_flock_isolated=%u\n",
+             "flock_event=%p flock_owners=%zu forgotten=%u shared=%d host_sends=%d rivals_isolate=%d rivals_blocked=%u rivals_flock_isolated=%u\n",
              g_mask, (int)is_guest(), game::mode_id(), (int)g_flock_relay, g_flock_relayed, g_flock_refused,
-             g_flock_updates, g_flock_event, g_flock_forgotten, (int)g_shared_fix,
+             g_flock_updates, g_flock_owners.empty() ? nullptr : g_flock_owners.begin()->first, g_flock_owners.size(),
+             g_flock_forgotten, (int)g_shared_fix,
              (int)(is_guest() && player_rules::host_sends_drama()), (int)g_rivals_drama_fix,
-             g_rivals_blocked, g_rivals_flock_isolated); // BUG-1282, BUG-1566
+             g_rivals_blocked, g_rivals_flock_isolated); // BUG-1282, BUG-1566, BUG-1674
     out += b;
     for (int k = 0; k < 9; k++) {
         const uint8_t* ev = (const uint8_t*)g_last_event[k];

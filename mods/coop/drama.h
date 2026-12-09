@@ -20,7 +20,7 @@ void* mate();
 // BUG-0736: a guest's own Summon Flock (event kind 8) is the host's to make
 extern bool g_flock_relay;
 // host: the game's summon event started with a partner's puppet as the avatar (the flock comes to it); false: none
-bool summon_for(void* puppet);
+bool summon_for(void* puppet, uint8_t owner = 0);
 // BUG-1282: guest: the host started a meteor strike or a rain storm (player_rules K_DRAMA): the same kind starts here
 void from_host(uint8_t kind);
 

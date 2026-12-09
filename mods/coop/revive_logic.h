@@ -38,6 +38,7 @@ constexpr double kHoldS = 1.5;      // how long the partner stays that close
 constexpr float kUpHealth = 0.4f;   // a revived creature gets up with 40 % of its maximum health
 constexpr double kProtectS = 2.0;   // after a revive: no hit for this long (the attacker is usually still there)
 constexpr double kCooldownS = 60.0; // BUG-1632: after being revived, no second knockout for this long (prevents infinite chain-reviving)
+constexpr double kHostileBlockS = 15.0; // BUG-1685: recent PvP/friendly-fire attacker cannot auto-revive their victim
 constexpr double kWipeAfterS = 2.0; // everybody down this long: the party wipe (not one frame between two states)
 constexpr double kNoHostS = 10.0;   // a guest whose host never answered ends its own window this long after its end
 constexpr double kRequestS = 1.0;   // a downed guest repeats its request this often (the host may have missed it)
@@ -86,6 +87,17 @@ inline Catch catch_hit(const HitIn& in)
     if (in.revive && in.partner_here && in.host_reads && !in.on_cooldown)
         return Catch::Down;
     return Catch::Pass;
+}
+
+// BUG-1685: exclude War rivals and recent PvP/friendly-fire attackers from proximity auto-revive.
+inline bool helper_allowed(uint8_t helper, uint8_t victim, bool war, double now, double last_ff_hit_at)
+{
+    if (helper == victim || war)
+        return false;
+    if (std::isfinite(now) && std::isfinite(last_ff_hit_at) && last_ff_hit_at > 0.0 && now >= last_ff_hit_at &&
+        now - last_ff_hit_at < kHostileBlockS)
+        return false;
+    return true;
 }
 
 // ---- one knockout, as the host watches it
