@@ -3485,8 +3485,8 @@ void tick(double now)
     prune_gone();
     species_tick(now); // WP-C1 (BUG-1273)
     g_cmd_world = modes::current_world();
-    // BUG-0693: the commands that came while this game was away run once the stage settled again (a load, an editor)
-    g_held.tick(held_row(), true, modes::current_world(), now, [](const net::HeldCommands::Cmd& c) {
+    // BUG-0693 / BUG-1690: commands that came while away or while Host City Planner paused Civ run once settled
+    g_held.tick(held_row(), !planner_open(), modes::current_world(), now, [](const net::HeldCommands::Cmd& c) {
         net::Reader r(c.bytes.data(), c.bytes.size());
         H->log(M, SK_INFO, "civ: a command of player %u held while away runs now", c.from);
         if (!host_handle_extra_cmd(c.from, r))
@@ -4678,6 +4678,16 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             guest_state(r);
     }
     else if (type == net::MSG_CIV_CMD && is_host()) {
+        if (g_fix_cmd_hold && planner_open() && r.left()) {
+            // BUG-1690 (#1): Host City Planner pauses the Civ simulation; hold Guest unit/economy commands
+            // in g_held until Planner closes (planner syncs use g_held_planner_syncs directly).
+            net::Reader peek = r;
+            uint8_t cmd = peek.u8();
+            if (cmd != civlogic::kCmdSpacePlannerSync && cmd != civ_rivals_logic::kCmdPlannerSync) {
+                g_held.hold(held_row(), from, r.cur(), r.left(), g_cmd_world, H->time_seconds());
+                return;
+            }
+        }
         if (!host_handle_extra_cmd(from, r))
             host_command(from, r);
     }

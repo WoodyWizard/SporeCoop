@@ -11,8 +11,10 @@
 
 #include "modes.h"
 #include "net/shared_ledger.h"
+#include "rivals.h"
 #include "space_ext.h"
 #include "space_rivalry.h"
+#include "space_rivals.h"
 #include "tribe_rivals.h"
 #include "sporekit_game.hpp"
 #include "fixes.h"
@@ -151,6 +153,7 @@ struct Res {
     std::map<uint8_t, uint32_t> acked; // host: last change counted per guest (echoed in MSG_RES)
     bool ack_dirty = false;            // host: a change was counted, send the total with its ack
     double owed = 0;                   // host (BUG-0691): guests' changes acked while the game could not hold them
+    uint32_t owed_world = 0;           // host (BUG-1682 #2): world CRC that owns r.owed (never pay into another save)
     std::map<uint8_t, double> causes;  // host (BUG-0696): each player's change since the last total
     double applied = 0;                // host (BUG-0696): the guests' changes written into the game since then
     uint32_t epoch = 0;                // guest (BUG-0692): game::stage_epoch(mode) of the world the sync state is of
@@ -276,9 +279,11 @@ static uint32_t g_mode; // the game mode of the last tick: status / debug_add us
 // sends its own changes (civ.wallet_row); the host keeps sharing its money with a guest without a wallet (an older peer)
 static bool own_budget(const Res& r)
 {
-    return (r.mode == modes::kSpace && spaceext::rivals()) ||
-           (r.mode == modes::kCiv && (civ_wallet::guest_own_money() || civ_rivals::active())) ||
-           (r.mode == modes::kTribe && tribe_rivals::active());
+    // BUG-1680 (#7) / BUG-1681 (#1): check both Space Rivals flags and use rivals::active_in_mode() for
+    // Tribe/Civ so own_budget does not flip false while Host is temporarily in an Editor.
+    return (r.mode == modes::kSpace && (spaceext::rivals() || spacerivals::active())) ||
+           (r.mode == modes::kCiv && (civ_wallet::guest_own_money() || rivals::active_in_mode(modes::kCiv))) ||
+           (r.mode == modes::kTribe && rivals::active_in_mode(modes::kTribe));
 }
 
 void init(const SkHost* host, SkMod* mod)
@@ -311,12 +316,32 @@ void on_session_end()
         r.acked.clear();
         r.ack_dirty = false;
         r.owed = 0;
+        r.owed_world = 0;
         r.causes.clear();
         r.applied = 0;
         r.passive = 0;
     }
 }
 LIFECYCLE_HOOK("shared.session", lifecycle::kSessionEnd, -14, [](const lifecycle::Ctx&) { on_session_end(); }, false); // C2 (BUG-1141): end_session
+// BUG-1682 (#2): reset unscoped owed deltas and guest ledgers on world change so resources never leak across saves.
+WORLD_STATE("shared.world", &g_reset_fix,
+            [] {
+                for (auto& r : g_res) {
+                    r.have = false;
+                    r.led.reset();
+                    r.owed = 0;
+                    r.owed_world = 0;
+                    r.causes.clear();
+                    r.applied = 0;
+                    r.passive = 0;
+                }
+            },
+            []() -> size_t {
+                size_t n = 0;
+                for (auto& r : g_res)
+                    n += (r.owed != 0 ? 1 : 0) + r.led.in_flight.size() + (r.led.pending != 0 ? 1 : 0);
+                return n;
+            });
 
 void on_player_leave(uint8_t id)
 {
@@ -364,15 +389,27 @@ void tick(net::Session& s, uint32_t mode, double now, bool elsewhere)
             }
             continue;
         }
-        if (g_mode_keep_fix && s.role() == net::Role::Client && r.have && game::stage_epoch(r.mode) != r.epoch)
+        if (g_mode_keep_fix && s.role() == net::Role::Client && r.have && game::stage_epoch(r.mode) != r.epoch) {
             r.have = false; // another world of the stage: wait for the host's total
+            r.led.reset();  // BUG-1682 (#2): drop pending/in-flight deltas from the previous world
+        }
         if (s.role() == net::Role::Host && r.owed != 0 && !g_hold) { // BUG-0691: pay what was acked while away
-            r.applied += add_counted(r, v, r.owed); // BUG-1009: what the game took
-            H->log(M, SK_INFO, "shared %s %+.1f owed to the guests paid", r.name, r.owed);
-            r.owed = 0;
-            g_owed_paid++;
-            if (!r.get(v))
-                continue;
+            uint32_t cur_w = modes::current_world();
+            if (r.owed_world && cur_w && r.owed_world != cur_w) {
+                H->log(M, SK_INFO, "shared %s %+.1f owed dropped (world %08X -> %08X, BUG-1682)", r.name, r.owed,
+                       r.owed_world, cur_w);
+                r.owed = 0;
+                r.owed_world = 0;
+                r.causes.clear();
+            } else {
+                r.applied += add_counted(r, v, r.owed); // BUG-1009: what the game took
+                H->log(M, SK_INFO, "shared %s %+.1f owed to the guests paid", r.name, r.owed);
+                r.owed = 0;
+                r.owed_world = 0;
+                g_owed_paid++;
+                if (!r.get(v))
+                    continue;
+            }
         }
         if (g_hold) { // BUG-0231: another world: its value is not the pack's; the ledger waits
             r.have = false;
@@ -468,6 +505,14 @@ void on_message(net::Session& s, uint8_t type, uint8_t from, net::Reader& rd)
                 r.ack_dirty = true;
             }
             if (std::fabs(v) < 1e7) {
+                uint32_t w = modes::current_world();
+                if (r.owed == 0)
+                    r.owed_world = w;
+                else if (r.owed_world && w && r.owed_world != w) {
+                    r.owed = 0;
+                    r.causes.clear();
+                    r.owed_world = w;
+                }
                 r.owed += v;
                 r.causes[from] += v;
             }

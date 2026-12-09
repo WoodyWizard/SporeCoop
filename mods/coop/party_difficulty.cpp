@@ -5,7 +5,11 @@
 #include <cstring>
 
 #include "fixes.h"
+#include "game.h"
+#include "modes.h"
+#include "rivals.h"
 #include "settings.h"
+#include "space_ext.h"
 
 namespace party {
 
@@ -26,6 +30,10 @@ static double g_dealt_player = 0, g_game_player = 0;
 int percent_now()
 {
     if (!g_fix || !S || S->role() != net::Role::Host || !S->connected())
+        return 100;
+    // BUG-1680 (#2): no co-op party HP/damage scaling in Rivals stages.
+    const uint32_t m = game::mode_id();
+    if (rivals::active_in_mode(m) || (m == modes::kSpace && spaceext::rivals()))
         return 100;
     int pct = percent(settings::get(settings::kPartyDifficulty), (int)S->players().size());
     if (pct != g_logged && H) {

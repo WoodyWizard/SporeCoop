@@ -64,8 +64,14 @@ void* ui_winproc_new(SkMod* mod, SkUiMsgFn fn, void* user, int event_flags)
 
 void ui_winproc_disable(void* proc)
 {
-    if (proc)
-        ((UiProc*)proc)->fn = nullptr;
+    if (!proc)
+        return;
+    std::lock_guard<std::mutex> lk(g_mu);
+    for (auto* p : g_procs)
+        if (p == proc) {
+            p->fn = nullptr;
+            break;
+        }
 }
 
 void ui_winprocs_disable_mod(SkMod* mod)

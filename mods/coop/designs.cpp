@@ -17,6 +17,7 @@
 #include "game.h"
 #include "lifecycle.h"
 #include "modes.h"
+#include "rivals.h"
 #include "savestrip.h"
 #include "space_ext.h"
 #include "space_rivals.h"
@@ -97,9 +98,13 @@ static unsigned g_civ_set, g_civ_own_back, g_civ_own_line, g_veh_pending, g_spac
 static unsigned g_refused, g_rivals_skipped;
 static double g_told_at = -100;
 
-static bool tribe_rivals_on() { return g_rivals_isolate_fix && tribe_rivals::active(); }
-static bool civ_rivals_on() { return g_rivals_isolate_fix && civ_rivals::active(); }
-static bool space_rivals_on() { return g_rivals_isolate_fix && (spacerivals::active() || spaceext::rivals()); }
+static bool tribe_rivals_on() { return g_rivals_isolate_fix && (tribe_rivals::active() || rivals::active_in_mode(modes::kTribe)); }
+static bool civ_rivals_on() { return g_rivals_isolate_fix && (civ_rivals::active() || rivals::active_in_mode(modes::kCiv)); }
+// BUG-1680 (#1): scope space_rivals_on() to modes::kSpace so a sticky Space Rivals flag never skips Civ Together designs.
+static bool space_rivals_on()
+{
+    return g_rivals_isolate_fix && game::mode_id() == modes::kSpace && (spacerivals::active() || spaceext::rivals());
+}
 static bool rivals_stage_on(uint32_t mode)
 {
     if (!g_rivals_isolate_fix)
@@ -848,10 +853,9 @@ static void SK_THISCALL h_EditorReturn(void* ui)
                 g_oo_offline++; // BUG-1298: the session ended while the editor was open
             g_oo_result = {F<uint32_t>(res, 0x18), F<uint32_t>(res, 0x1C), F<uint32_t>(res, 0x20)};
             if (tribe_rivals_on()) {
-                // BUG-1562: in Tribe Rivals, player_tribe() on the guest is the guest's own rival tribe (R1 swap),
-                // so let native o_EditorReturn reload its species profile and rebuild its members directly.
-                if (!species::own_mode())
-                    g_oo_result = {};
+                // BUG-1562 / BUG-1662 (#2): in Tribe Rivals, player_tribe() on the guest is the guest's own rival tribe,
+                // so let native o_EditorReturn reload its species profile directly AND keep g_oo_result so species_line
+                // syncs the new outfit to Host and other Guests even under creature.mode host.
                 g_oo_result_at = H->time_seconds();
                 g_oo_try_at = -100;
                 H->log(M, SK_INFO, "designs: Tribe Rivals own outfit %08X/%08X/%08X: reloading guest rival tribe (BUG-1562)",
@@ -1086,7 +1090,7 @@ void init(const SkHost* host, SkMod* mod, net::Session* sess)
                        H->out_printf(out, "%s", debug(std::vector<std::string>(argv + 1, argv + argc)).c_str());
                        return 0;
                    },
-                   nullptr, 0);
+                   nullptr, SK_CMD_OUTSIDE_FRAME); // BUG-1673 (#5): touches game allocators/editors
 }
 
 } // namespace designs

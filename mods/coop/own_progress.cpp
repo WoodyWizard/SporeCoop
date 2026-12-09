@@ -18,6 +18,7 @@
 #include "net/protocol.h"
 #include "own_world.h"
 #include "revive_logic.h"
+#include "rivals.h"
 #include "settings.h"
 #include "store.h"
 #include "world.h"
@@ -87,8 +88,8 @@ static double g_table_got = -100;
 
 bool active()
 {
-    if (creature_rivals::use_own_progress())
-        return true; // WP-R3 (BUG-1547): Creature Rivals keeps each player's own DNA, evolution bar, and brain level
+    if (creature_rivals::use_own_progress() || cellsync::rivals_active())
+        return true; // WP-R3 (BUG-1547) / BUG-1679 (#3): Creature & Cell Rivals keep each player's own progress
     if (!C.sess || !C.sess->connected() || !wanted())
         return false;
     if (C.sess->role() == net::Role::Host)
@@ -139,9 +140,14 @@ struct Live {
     Values v;
     bool reported = false;
 };
+struct LeftFood {
+    int32_t food = 0;
+    double left_at = 0;
+};
+static constexpr double kLeftFoodTimeout = 90.0; // BUG-1682 (#1): expire disconnected Guest cap hold after 90 s
 static std::map<uint8_t, Live> g_live;
 static std::map<std::string, Record> g_recs; // stable key (or "id:N" without one: memory only) -> record
-static std::map<uint8_t, int32_t> g_left_food; // Cell: guests that left this session (the level line keeps them)
+static std::map<uint8_t, LeftFood> g_left_food; // Cell: guests that left this session (expires after 90 s)
 static uint32_t g_store_serial;
 static bool g_switch_due, g_due_at_end; // host, Cell: a click kept until every bar is full
 static EndGate g_gate;
@@ -600,23 +606,30 @@ static void notice_tick(double now)
 // ---- Cell levels together (own_progress_logic.h food_cap)
 static int cap_now(int* low_level = nullptr, std::string* who = nullptr)
 {
-    if (!g_level_fix || !active() || game::mode_id() != modes::kCell)
-        return INT_MAX;
+    if (!g_level_fix || !active() || game::mode_id() != modes::kCell || cellsync::rivals_active())
+        return INT_MAX; // BUG-1680 (#5): Cell Rivals has no shared level cap
     std::vector<int32_t> foods;
     std::vector<std::string> names;
     const uint8_t my = C.sess->my_id();
+    const double now = H ? H->time_seconds() : 0.0;
     if (is_host()) {
         for (auto& [id, l] : g_live)
             if (id != my && l.reported && l.v.mode == modes::kCell && !own_world::peer_elsewhere(id)) {
                 foods.push_back(l.v.food);
                 names.push_back(name_of(id));
             }
-        for (auto& [id, f] : g_left_food) // a partner who left keeps its level (it comes back to the same pool)
-            if (!g_live.count(id)) {
-                foods.push_back(f);
+        for (auto it = g_left_food.begin(); it != g_left_food.end();) {
+            if (now - it->second.left_at >= kLeftFoodTimeout) {
+                it = g_left_food.erase(it); // BUG-1682 (#1): prevent permanent 3-4p level-1 softlock on disconnect
+                continue;
+            }
+            if (!g_live.count(it->first)) {
+                foods.push_back(it->second.food);
                 names.push_back("your partner (away)");
             }
-    } else if (H->time_seconds() - g_table_got < 5) {
+            ++it;
+        }
+    } else if (now - g_table_got < 5) {
         for (auto& p : g_table)
             if (p.id != my && p.known && p.mode == modes::kCell) {
                 foods.push_back(p.food);
@@ -682,7 +695,7 @@ void tick(double now)
         host_tick(now);
     else if (is_guest() && active())
         guest_tick(now);
-    if (active() && !creature_rivals::use_own_progress())
+    if (active() && !creature_rivals::use_own_progress() && !cellsync::rivals_active())
         notice_tick(now);
     else
         g_switch_due = false;
@@ -690,7 +703,7 @@ void tick(double now)
 
 bool hold_stage_end(bool cell, bool at_end)
 {
-    if (!is_host() || !active() || creature_rivals::use_own_progress())
+    if (!is_host() || !active() || creature_rivals::use_own_progress() || cellsync::rivals_active())
         return false;
     std::string waiting;
     const bool all = all_full(&waiting);
@@ -778,7 +791,10 @@ void on_message(uint8_t from, net::Reader& r)
             g_asks++;
             recs_load();
             auto it = g_recs.find(key_of(from));
-            const bool eff = g_effective || creature_rivals::use_own_progress();
+            // BUG-1679 (#3) / BUG-1651 (#5): allow restore/report in Cell & Creature Rivals even while Host is in Editor.
+            const bool eff = g_effective || creature_rivals::use_own_progress() || cellsync::rivals_active() ||
+                             (mode == modes::kCreature && rivals::active_in_mode(modes::kCreature)) ||
+                             (mode == modes::kCell && rivals::active_in_mode(modes::kCell));
             const Values* v = g_restore_fix && eff ? restore_for(it == g_recs.end() ? nullptr : &it->second,
                                                                  world_now(), mode)
                                                    : nullptr;
@@ -799,8 +815,12 @@ void on_message(uint8_t from, net::Reader& r)
                    v ? "go back to it" : !g_restore_fix ? "are the world's (core.progress_restore off)" : "are the world's (none kept)");
         } else if (kind == kReport) {
             Values v;
-            const bool eff = g_effective || creature_rivals::use_own_progress();
-            if (!read_values(r, v) || !eff)
+            if (!read_values(r, v))
+                return;
+            const bool eff = g_effective || creature_rivals::use_own_progress() || cellsync::rivals_active() ||
+                             (v.mode == modes::kCreature && rivals::active_in_mode(modes::kCreature)) ||
+                             (v.mode == modes::kCell && rivals::active_in_mode(modes::kCell));
+            if (!eff)
                 return;
             g_reports_in++;
             Live& l = g_live[from];
@@ -891,8 +911,19 @@ static void on_session_end()
     g_notice_mode = 0;
     g_stage_since = -1;
     g_ask_at = -100;
+    g_bank = 0; // BUG-1682 (#1): never leak banked Cell food across sessions
+    g_level_told = -1;
+    g_level_told_at = -1e9;
 }
 LIFECYCLE_HOOK("own_progress.session", lifecycle::kSessionEnd, -10, [](const lifecycle::Ctx&) { on_session_end(); }, false);
+WORLD_STATE("own_progress.world", nullptr,
+            [] {
+                g_left_food.clear(); // BUG-1682 (#1): clear left-guest level holds and banked food on world change
+                g_bank = 0;
+                g_level_told = -1;
+                g_level_told_at = -1e9;
+            },
+            []() -> size_t { return g_left_food.size() + (g_bank > 0 ? 1 : 0); });
 // registered below (kPlayerJoin, BUG-1533); with core.player_events off session_glue.cpp's cb.player_join calls it
 void on_player_join(uint8_t id)
 {
@@ -914,7 +945,7 @@ void on_player_leave(uint8_t id)
 {
     auto it = g_live.find(id);
     if (it != g_live.end() && it->second.reported && it->second.v.mode == modes::kCell)
-        g_left_food[id] = it->second.v.food; // the level line keeps it (it comes back to the same pool)
+        g_left_food[id] = {it->second.v.food, H ? H->time_seconds() : 0.0}; // expires after kLeftFoodTimeout (BUG-1682)
     g_live.erase(id);
 }
 // BUG-1533: mod state only (no game call): runs inside the net callback as the hand calls did

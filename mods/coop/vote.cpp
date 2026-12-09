@@ -6,6 +6,7 @@
 // session callbacks.
 #include "tribe_editors.h"
 #include "coop_state.h"
+#include "lifecycle.h"
 #include "own_progress.h"
 #include "revive.h"
 #include "arrival_rule.h"
@@ -1949,3 +1950,15 @@ void own_editor_tick(double now)
 }
 
 } // namespace coop_core
+
+// BUG-1674 (#5): clear stale pending stage-transition flags on session end so a cancelled/ended session
+// cannot trigger an automatic arrival vote or bypass switch_hold in a subsequent session.
+SESSION_STATE("core.vote_switch", nullptr,
+              [] {
+                  coop_core::g_switch_passed_at = -1000;
+                  coop_core::g_switch_go = false;
+                  coop_core::g_end_go = false;
+              },
+              []() -> size_t {
+                  return (coop_core::g_switch_go || coop_core::g_end_go || coop_core::g_switch_passed_at > 0) ? 1 : 0;
+              });

@@ -19,6 +19,7 @@
 #include "busy_model.h"
 #include "civ.h"
 #include "host_busy.h"
+#include "i18n.h"
 #include "net/manifest.h"
 #include "rivals.h"
 #include "stage_epoch.h"
@@ -150,12 +151,22 @@ static busy_model::Reading reading(double now)
     unsigned b = game_busy();
     r.menu = r.mode == modes::kMenu;
     r.loading = (b & busy::kLoading) != 0;
-    r.editor = (b & busy::kEditor) != 0 || (g_space_planner_fix && r.mode == modes::kSpace && civ::planner_open());
+    // BUG-1636 / BUG-1690: treat both Space Colony Planner and Civ City Planner as an in-stage editor busy state
+    r.editor = (b & busy::kEditor) != 0 ||
+               (g_space_planner_fix && (r.mode == modes::kSpace || r.mode == modes::kCiv) && civ::planner_open());
     r.time_stands = (b & busy::kPaused) != 0;
     r.cinematic = (b & busy::kCinematic) != 0;
     r.modal_window = coop_ui::game_modal_up();
     r.editor_coming = editor_coming(now);
-    r.pause_menu_window = r.mode == modes::kCell && g_pause_menu_seen.load();
+    // BUG-1655: in Cell Stage, HUD Pause (P / backtick / button) sets cCellGame+0x515C bit 0, and
+    // Cellpedia/Help/Timeline overlays set bit 1; both freeze SimUpdate without setting cGameTimeManager reasons.
+    bool cell_paused = false;
+    if (r.mode == modes::kCell) {
+        uint8_t* cg = modes::cell_game();
+        if (cg && skg::readable(cg + 0x515C, 4))
+            cell_paused = (skg::field<uint32_t>(cg, 0x515C) & 3u) != 0;
+    }
+    r.pause_menu_window = r.mode == modes::kCell && (g_pause_menu_seen.load() || cell_paused);
     r.saving = g_save_fix && (world::save_busy() || world::saved_box_up());
     if (r.time_stands)
         r.reasons = world::pause_reasons();
@@ -266,18 +277,39 @@ static void guest_tick(double now)
     busy_model::Edge e = g_view.step(now, fb);
     g_edge = e;
     int stage = stage_epoch::index_of(g_mode);
-    bool rivals_on = spaceext::rivals() || rivals::active_in_mode(g_mode);
+    // BUG-1680: scope spaceext::rivals() strictly to modes::kSpace so a sticky Space Rivals flag never
+    // disables Host pause waiting in Cell/Creature/Tribe/Civ Together stages.
+    bool rivals_on = (g_mode == modes::kSpace && spaceext::rivals()) || rivals::active_in_mode(g_mode);
     busy_model::Act a = busy_model::act(stage, e, rivals_on);
-    bool want = a == busy_model::Act::Wait && stage_on(stage) && in_host_world() && !game::leaving_stage() &&
-                (stage != 4 || busy_model::space_hold_allowed(e.why, g_space_planner_fix));
+    // BUG-1690: in Civ (including Civ Rivals), Host opening City Planner freezes the shared Civ planet
+    // simulation; pause Guests synchronously and notify them until Host closes City Planner.
+    bool civ_planner_wait = g_space_planner_fix && g_civ_fix && g_mode == modes::kCiv && g_view.heard &&
+                            g_view.last.mode == modes::kCiv && g_view.last.state == busy_model::State::Editor &&
+                            in_host_world() && !game::leaving_stage();
+    // BUG-1670: in Galactic Adventures Play Mode (kScenario), stage_epoch::index_of returns -1; still
+    // mirror Host's explicit Pause menu / P pause cleanly when both peers are in GA Play Mode.
+    bool scenario_wait = g_space_fix && g_mode == modes::kScenario && modes::adventure_sub_mode() != 1 &&
+                         e.to == busy_model::State::Paused &&
+                         (e.why & (busy_model::kWhyPauseMenu | busy_model::kWhyKeyP)) != 0 &&
+                         in_host_world() && !game::leaving_stage();
+    bool want = civ_planner_wait || scenario_wait ||
+                (a == busy_model::Act::Wait && stage_on(stage) && in_host_world() && !game::leaving_stage() &&
+                 (stage != 4 || busy_model::space_hold_allowed(e.why, g_space_planner_fix)));
     std::string host = g_sess.name_of(0);
     if (want && g_hold == Hold::None) {
-        if (hold(true, stage, busy_model::state_name(e.to)))
-            feed(e.to == busy_model::State::Paused ? host + " paused the game: yours waits until " + host + " goes on"
-                                                    : host + "'s game stands: yours waits until it goes on");
+        if (hold(true, stage, civ_planner_wait ? "host city planner" : busy_model::state_name(e.to))) {
+            if (civ_planner_wait)
+                feed(host + i18n::tr(" opened City Planner: your game waits until ",
+                                     " открыл Планировщик города: ваша игра ждёт, пока ") +
+                     host + i18n::tr(" closes it", " его не закроет"));
+            else
+                feed(e.to == busy_model::State::Paused ? host + " paused the game: yours waits until " + host + " goes on"
+                                                       : host + "'s game stands: yours waits until it goes on");
+        }
     } else if (!want && g_hold != Hold::None) {
         hold(false, stage, busy_model::state_name(e.to));
-        if (e.to == busy_model::State::None)
+        if (e.to == busy_model::State::None ||
+            (g_mode == modes::kCiv && g_view.heard && g_view.last.state == busy_model::State::None))
             feed(host + " (host) goes on: so does your game");
     }
 }

@@ -390,12 +390,13 @@ static void goal_task(void*)
     uintptr_t set = S("SporeCoop::TribeMission_SetTargetTribe");
     void* t = g_goal_target;
     g_goal_target = nullptr;
-    if (!mgr || !set || !t || !game::object_alive(t) || game::mode_id() != modes::kTribe)
+    if (!mgr || !set || !t || game::mode_id() != modes::kTribe)
         return;
-    bool still = false; // the tribe is still in the game's list (not freed since the frame)
+    // BUG-1674 (#4): check npc_tribes() membership BEFORE probing object_alive(t) so a freed pointer is never dereferenced.
+    bool still = false;
     for (auto& x : npc_tribes())
         still |= x.t == t;
-    if (still)
+    if (still && game::object_alive(t))
         skg::thiscall<void>(set, mgr, t);
 }
 bool goal_target(void* tribe)
@@ -773,14 +774,20 @@ static std::string f_civ_rel(const Entry& e)
 
 static bool r_civ_money(Table& out)
 {
-    if (!player_civ())
+    void* pc = player_civ();
+    if (!pc)
         return false;
-    for (void* c : npc_civs()) {
+    auto push = [&](void* c) {
         Entry e;
         e.key = pol(c);
         e.v[0] = fbits(std::floor(F<float>(c, 0x98))); // cCivilization mWealth (GetMoney adds the NPC budgets +0x4AC / +0x4B0)
         out.push_back(e);
-    }
+    };
+    for (void* c : npc_civs())
+        push(c);
+    // BUG-1682 (#5): in Civ Rivals, Host's own player_civ() is a rival nation on Guests; include its wealth.
+    if (civ_rivals::active() && R(pc, 0x9C))
+        push(pc);
     return true;
 }
 static int s_civ_money(const Table& want, bool apply)
@@ -1065,7 +1072,9 @@ static bool r_tcolor(Table& out)
 {
     if (!player_tribe())
         return false;
-    for (auto& t : npc_tribes()) {
+    // BUG-1682 (#5): in Tribe Rivals, include Host's own player_tribe() too (it is a rival tribe on Guests).
+    auto list = tribe_rivals::active() ? all_tribes_ref() : npc_tribes();
+    for (auto& t : list) {
         if (!R(t.t, kTribeCachedColor + 12))
             continue;
         Entry e;
@@ -1078,7 +1087,7 @@ static bool r_tcolor(Table& out)
 }
 static int s_tcolor(const Table& want, bool apply)
 {
-    auto mine = npc_tribes();
+    auto mine = tribe_rivals::active() ? all_tribes_ref() : npc_tribes();
     int n = 0;
     for (auto& w : want) {
         const TribeRef* t = match(mine, w.key, bitsf(w.v[1]), bitsf(w.v[2]), bitsf(w.v[3]));
@@ -1158,17 +1167,18 @@ static std::vector<HerdRef> npc_herds()
 // bits changed in the last 3 s first, then a window of the others that moves on once a second (all of them within
 // ~5 s); a guest merges the entries by home (on_message), so it holds every nest the host sent.
 static uint64_t home_key(uint32_t x, uint32_t y, uint32_t z) { return ((uint64_t)x * 0x9E3779B1u) ^ ((uint64_t)y << 21) ^ z; }
+struct HerdEvoSeen {
+    uint32_t v3, key;
+    double changed;
+};
+static std::map<uint64_t, HerdEvoSeen> g_herd_evo_seen;
+WORLD_STATE("wsync.herd_evo_seen", nullptr, [] { g_herd_evo_seen.clear(); }, []() -> size_t { return g_herd_evo_seen.size(); });
 static bool r_herd_evo(Table& out)
 {
     if (!game::avatar())
         return false;
     auto hs = npc_herds();
     std::sort(hs.begin(), hs.end(), [](const HerdRef& p, const HerdRef& q) { return p.x != q.x ? p.x < q.x : p.z < q.z; });
-    struct Seen {
-        uint32_t v3, key;
-        double changed;
-    };
-    static std::map<uint64_t, Seen> seen;
     double now = H->time_seconds();
     std::vector<Entry> all, changed, rest;
     for (auto& r : hs) {
@@ -1181,12 +1191,12 @@ static bool r_herd_evo(Table& out)
         e.v[3] = (uint32_t)(F<int32_t>(r.h, 0xF0) & 0xFF) | (F<uint8_t>(r.h, 0x85) ? 0x100u : 0) | (F<uint8_t>(r.h, 0x190) ? 0x200u : 0);
         e.v[4] = F<uint32_t>(r.h, 0x94);
         e.v[5] = species_group(sp);
-        auto it = seen.find(home_key(e.v[0], e.v[1], e.v[2]));
-        if (it == seen.end())
-            seen[home_key(e.v[0], e.v[1], e.v[2])] = {e.v[3], e.key, -100};
+        auto it = g_herd_evo_seen.find(home_key(e.v[0], e.v[1], e.v[2]));
+        if (it == g_herd_evo_seen.end())
+            g_herd_evo_seen[home_key(e.v[0], e.v[1], e.v[2])] = {e.v[3], e.key, -100};
         else if (it->second.v3 != e.v[3] || it->second.key != e.key)
             it->second = {e.v[3], e.key, now};
-        bool recent = it != seen.end() && now - it->second.changed < 3.0;
+        bool recent = it != g_herd_evo_seen.end() && now - it->second.changed < 3.0;
         (recent ? changed : rest).push_back(e);
     }
     for (auto& e : changed)
@@ -1220,9 +1230,11 @@ static int s_herd_evo(const Table& want, bool apply)
             continue;
         int gen = (int)(w.v[3] & 0xFF);
         uint8_t evolve = (w.v[3] & 0x100) ? 1 : 0;
+        uint8_t extinct = (w.v[3] & 0x200) ? 1 : 0; // BUG-1682 (#5): apply extinct bit 0x200 bidirectionally
         void* sp = game::herd_species(h);
         bool species_differs = F<int32_t>(h, 0xF0) != gen || species_inst(sp) != w.key;
-        bool rest_differs = F<uint32_t>(h, 0x94) != w.v[4] || F<uint8_t>(h, 0x85) != evolve;
+        bool rest_differs = F<uint32_t>(h, 0x94) != w.v[4] || F<uint8_t>(h, 0x85) != evolve ||
+                            F<uint8_t>(h, 0x190) != extinct;
         if (!species_differs && !rest_differs)
             continue;
         n++;
@@ -1252,6 +1264,7 @@ static int s_herd_evo(const Table& want, bool apply)
         }
         *(uint32_t*)(p + 0x94) = w.v[4];
         p[0x85] = evolve;
+        p[0x190] = extinct;
     }
     return n;
 }
@@ -1365,6 +1378,9 @@ static uint32_t __cdecl cellid_hook(const float* pos, uint32_t make)
     }
     return id;
 }
+// BUG-1682 (#5): clear Tribe spot-record cache on world/session reset so markers never leak across saves.
+WORLD_STATE("wsync.spot_asked", nullptr, [] { g_spot_asked.clear(); }, []() -> size_t { return g_spot_asked.size(); });
+SESSION_STATE("wsync.spot_asked_sess", nullptr, [] { g_spot_asked.clear(); }, []() -> size_t { return g_spot_asked.size(); });
 constexpr size_t kMarkerRows = 12;
 static void* spot_marker(uint8_t* rec) { return R(rec, 0x2C) ? F<void*>(rec, 0x28) : nullptr; }
 static bool r_marker(Table& out)
