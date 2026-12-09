@@ -1,18 +1,18 @@
 ---
 id: BUG-1686
 title: "Cell Rivals: stray purge deletes Guest meat loot, hardcoded o_AddFood(diff, false) shifts plant eaters to Carnivore, cell body revert, dead puppet ghost, and infinite food bite"
-status: open
+status: fixed
 kind: desync
 stage: Cell
 reported: 2026-12-09
 source: YouTube VOD (-xqGYWL9n-Q 01:00:24, 01:09:10, 01:09:50, 01:10:29, 01:12:19, 01:19:31, 01:19:55) + cellsync audit
 role: guest
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: f5fb69af, 9331a44f, bcf3f675, f9f4b22c
+tests: cell_coop, rivals_cell, cell_rivals_wscale_fault, tests/cell_tests.cpp, tests/cell_rivals_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1649, BUG-1682
@@ -33,7 +33,9 @@ Five verified Cell Stage Guest/Rivals bugs from YouTube VOD `-xqGYWL9n-Q`:
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-144554 (cell_coop, cell_rivals_wscale_fault), out/lab/20261209-150122 (rivals_cell).
 
 ## History
 - 2026-12-09: opened from YouTube VOD `-xqGYWL9n-Q` and Cell cluster audit.

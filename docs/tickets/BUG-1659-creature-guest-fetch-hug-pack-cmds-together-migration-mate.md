@@ -1,18 +1,18 @@
 ---
 id: BUG-1659
 title: "Creature: Guest Play Fetch, Play/Hug Packmate, non-combat pack commands, Together nest migration, and Guest mating reaction"
-status: open
+status: fixed
 kind: desync
 stage: Creature
 reported: 2026-12-09
 source: Pass 3 exhaustive unhooked-actions census of CreatureClickObject (0x00D32FD0), 0x00D40C70, 0x00D52E40, 0x00D8ECB0
 role: guest
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: 87a24c3f, 9331a44f
+tests: creature, guest_pack_recruit, guest_befriend_creature, tests/creature_rivals_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1650, BUG-1652, BUG-1305
@@ -34,7 +34,9 @@ Five Creature Stage interactions are unhooked or Host-only:
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-143934 (creature), out/lab/20261209-144554 (guest_pack_recruit, guest_befriend_creature).
 
 ## History
 - 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.

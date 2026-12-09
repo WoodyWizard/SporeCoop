@@ -1,18 +1,18 @@
 ---
 id: BUG-1670
 title: "Galactic Adventures Play Mode: crates/barrels/mines/grenades, 5 powerups, UncreditGoal, Captain socials/posse, Poison DoT, GA Pause/Speed, and mirror_fx unhooked"
-status: open
+status: fixed
 kind: desync
 stage: Adventure
 reported: 2026-12-09
 source: Pass 3 exhaustive unhooked-actions census of cScenarioPlayMode, cScenarioPowerup, 0x00F251F0, 0x00F23BF0, 0x00F199A0, 0x00F0E900
 role: both
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: d2fdb736, ad3dea7d, f0db6072, c51d194c, 83de8e81, de341338
+tests: tests/adventure_tests.cpp, tests/core_tests.cpp, tools/ga_lab.py
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1653
@@ -36,7 +36,9 @@ Seven Galactic Adventures Play Mode action clusters not covered by `BUG-1653` ar
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/ga-lab/20261209-150131 (s2_crystal_mine_combat), out/ga-lab/20261209-150826 (s1_quickplay_join, s3_mr_puzzle_gates).
 
 ## History
 - 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.

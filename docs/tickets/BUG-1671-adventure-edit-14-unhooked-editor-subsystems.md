@@ -1,18 +1,18 @@
 ---
 id: BUG-1671
 title: "Galactic Adventures Edit Mode: 14 of 20 editor subsystems unhooked (terrain, planet colors/sliders/flora/music, acts, goals, cast stats/dialogue, waypoints, metadata, Test Play)"
-status: open
+status: fixed
 kind: desync
 stage: Adventure
 reported: 2026-12-09
 source: Pass 3 exhaustive unhooked-actions census of cScenarioEditMode, cScenarioTerraformMode, and adv_editor.cpp
 role: both
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: d2fdb736, f286d85f, f0db6072
+tests: tests/adv_editor_tests.cpp, tools/ga_lab.py
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1653
@@ -42,7 +42,9 @@ related: BUG-1653
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/ga-lab/20261209-150131 (s5_editor_create_and_play).
 
 ## History
 - 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.

@@ -1,18 +1,18 @@
 ---
 id: BUG-1654
 title: "Core & Lobby: foreign creations library stalls Guest 1 -> Guest 2 when Host has foreign=off, and F9 Jump lacks 3-4p target picker"
-status: open
+status: fixed
 kind: bug
 stage: All
 reported: 2026-12-09
 source: Pass 1 & Pass 2 forensic audit of mods/coop/creations_library.cpp, coop.cpp, coop_ui.cpp, spacecoop.cpp
 role: guest
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: c51d194c, 2e1e876c, bcf3f675, f9f4b22c
+tests: shared_library, space_coop, rivals_designs_jump, tests/library_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-0072, BUG-0075
@@ -30,7 +30,9 @@ related: BUG-0072, BUG-0075
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-143934 (space_coop), out/lab/20261209-144554 (shared_library), out/lab/20261209-145728 (rivals_designs_jump).
 
 ## History
 - 2026-12-09: opened from Pass 1 and Pass 2 forensic Core & Lobby audits.

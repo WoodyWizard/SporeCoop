@@ -1,18 +1,18 @@
 ---
 id: BUG-1652
 title: "Creature: Rivals guest nest migration, egg protection, enemy pack friendly cursors, Summon Flock pack loss, and concurrent social softlock"
-status: open
+status: fixed
 kind: desync
 stage: Creature
 reported: 2026-12-09
 source: Pass 1 & Pass 2 forensic audit of creature_rivals.cpp, nest.cpp, player_rules.cpp, npc.cpp, drama.cpp, social.cpp
 role: both
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: 87a24c3f, 9331a44f
+tests: creature, guest_befriend_creature, rivals_creature, tests/creature_rivals_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1624, BUG-1650
@@ -35,7 +35,9 @@ Several Creature Stage (Rivals and Together) state sync and cursor/AI asymmetrie
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-143934 (creature), out/lab/20261209-144554 (guest_befriend_creature, rivals_creature).
 
 ## History
 - 2026-12-09: opened from Pass 1 and Pass 2 forensic Creature audits.

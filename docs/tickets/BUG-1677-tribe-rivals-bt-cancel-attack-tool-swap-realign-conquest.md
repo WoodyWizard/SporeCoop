@@ -1,18 +1,18 @@
 ---
 id: BUG-1677
 title: "Tribe Rivals: BT_AttackStructure cancels Guest Action 15 on neutral huts (0x00DBAB8F), disables combat sprint, +0x550 auto-swaps tools (0x00DA9450), and realign credits wrong conqueror"
-status: open
+status: fixed
 kind: bug
 stage: Tribe
 reported: 2026-12-09
 source: Cluster B & C audit of SporeApp.exe (0x00DBAAF0, 0x00DB7120, 0x00DBD460, 0x00DA9450), realign.cpp:317, wsync.cpp:1064
 role: guest
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: 5f9bef23, ce416638, 81bb5617, 67b50d7e
+tests: rivals_tribe, rivals_tribe_abilities_pets, rivals_tribe_pop_cap, tests/tribe_rivals_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1580, BUG-1585, BUG-1620, BUG-1643, BUG-1660
@@ -32,7 +32,9 @@ Four verified Tribe Rivals ownership asymmetries uncovered across `SporeApp.exe`
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-144554 (rivals_tribe, rivals_tribe_pop_cap), out/lab/20261209-145728 (rivals_tribe_abilities_pets).
 
 ## History
 - 2026-12-09: opened from Cluster B and C Tribe Rivals expansion audits.

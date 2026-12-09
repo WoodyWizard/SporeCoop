@@ -1,18 +1,18 @@
 ---
 id: BUG-1680
 title: "Rivals/Together cross-leaks: sticky spaceext::g_rivals breaks 5 non-Space Together systems, party_difficulty nerfs Civ Rivals PvP, Governor roles/give/own_progress leak, and Roar fears Host pack"
-status: open
+status: fixed
 kind: bug
 stage: All
 reported: 2026-12-09
 source: Cluster C expansion audit of rivals.cpp, space_rivalry.cpp, party_difficulty.cpp, civ.cpp, drama.cpp, own_progress.cpp, player_rules.cpp
 role: both
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: 40ce8d97, 1c3a1842, f5fb69af, d6efb74c, c51d194c, 83de8e81
+tests: rivals_presets, rivals_core, host_pause_space, tests/validate_tests.cpp, tests/rivals_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1558, BUG-1566, BUG-1573, BUG-1579, BUG-1623, BUG-1625
@@ -35,7 +35,9 @@ Seven verified Rivals <-> Together cross-contamination bugs across all stages:
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-144554 (rivals_presets, host_pause_space), out/lab/20261209-150122 (rivals_core).
 
 ## History
 - 2026-12-09: opened from Cluster C Rivals/Together cross-contamination audit.

@@ -1,18 +1,18 @@
 ---
 id: BUG-1689
 title: "Civ: ghost full-HP destroyed turrets on Guests (turret HP/ruin state unsynced), Guest vehicles ignore direct right-click attack/capture orders from idle, and missing capture progress/beams"
-status: open
+status: fixed
 kind: bug
 stage: Civ
 reported: 2026-12-09
 source: YouTube VOD (-xqGYWL9n-Q 02:50:36, 03:10:57, 03:12:12, 03:26:20, 03:41:51, 03:50:50) + SporeApp.exe 0x00BD0660 / 0x00CAC1A0 disassembly
 role: guest
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: fe447ca2, ef65d895
+tests: civ_coop, civ_build_refund, rivals_civ, tests/civ_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1639, BUG-1640, BUG-1663, BUG-1690
@@ -34,7 +34,9 @@ Three major Civilization Guest combat & control bugs confirmed on YouTube VOD `-
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-143934 (civ_coop), out/lab/20261209-144554 (civ_build_refund), out/lab/20261209-145728 (rivals_civ).
 
 ## History
 - 2026-12-09: opened from YouTube VOD `-xqGYWL9n-Q` and `SporeApp.exe` disassembly.

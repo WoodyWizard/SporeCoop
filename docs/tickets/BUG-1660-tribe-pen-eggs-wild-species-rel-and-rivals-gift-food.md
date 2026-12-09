@@ -1,18 +1,18 @@
 ---
 id: BUG-1660
 title: "Tribe: domesticated pen egg collection (Action 13), wild species relations table, and Tribe Rivals Gift Food (Action 9)"
-status: open
+status: fixed
 kind: bug
 stage: Tribe
 reported: 2026-12-09
 source: Pass 3 exhaustive unhooked-actions census of DoActionGeneric (0x00CD0C20), 0x00C90080, 0x00DB00C0, 0x00DBB7D0, social.cpp
 role: guest
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: f6555875, 5f9bef23, ce416638, 81bb5617
+tests: tribe_coop, rivals_tribe, rivals_tribe_abilities_pets, tests/tribe_tests.cpp, tests/tribe_rivals_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1642, BUG-1644
@@ -38,7 +38,9 @@ Three Tribe Stage core interactions fail for Guests:
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-143934 (tribe_coop), out/lab/20261209-144554 (rivals_tribe), out/lab/20261209-145728 (rivals_tribe_abilities_pets).
 
 ## History
 - 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.

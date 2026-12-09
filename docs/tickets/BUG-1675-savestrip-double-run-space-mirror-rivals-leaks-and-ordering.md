@@ -1,18 +1,18 @@
 ---
 id: BUG-1675
 title: "Save-Strip: mid-COMSerializer double save_start/save_end, Space mirror planet save leak, Rivals herd/species/draft leaks, and save-hook ordering"
-status: open
+status: fixed
 kind: bug
 stage: All
 reported: 2026-12-09
 source: Cluster A & B expansion audit of save-stripping tickets (BUG-0255, BUG-0426, BUG-1315, BUG-1475, BUG-1522, BUG-1579, BUG-1625)
 role: both
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: 40ce8d97, 1c3a1842, d6efb74c, 83de8e81, f9f4b22c
+tests: save_hygiene, rivals_tribe, rivals_civ, rivals_space
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-0255, BUG-0426, BUG-1315, BUG-1475, BUG-1522, BUG-1579, BUG-1625
@@ -34,7 +34,9 @@ Six unfixed save-stripping hazards uncovered across `savestrip.cpp` and stage mo
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-144554 (save_hygiene, rivals_tribe), out/lab/20261209-145728 (rivals_civ, rivals_space).
 
 ## History
 - 2026-12-09: opened from Cluster A and B save-stripping expansion audits.

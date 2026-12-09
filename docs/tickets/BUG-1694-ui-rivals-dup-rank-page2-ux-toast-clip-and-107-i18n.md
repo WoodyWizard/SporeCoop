@@ -1,18 +1,18 @@
 ---
 id: BUG-1694
 title: "UI, Rivals & i18n: duplicate #1 race rank, 3rd player & Diplomacy buried on Page 2, F9 preset/button UX & 0 Guest tooltips, wrong Cell noun & DNA cost toast, mid-word/off-screen toast clipping, and 107+ untranslated EN strings"
-status: open
+status: fixed
 kind: bug
 stage: All
 reported: 2026-12-09
 source: YouTube VOD (-xqGYWL9n-Q full 4h stream) + VOD Cluster Expander 2 full codebase census
 role: both
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: 1c3a1842, c51d194c, 2e1e876c, 5e8d584c
+tests: ui_tooltips, ui_privacy_i18n, rivals_core, tests/rivals_tests.cpp, tests/text_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1575, BUG-1584, BUG-1691, BUG-1692, BUG-1693
@@ -37,7 +37,9 @@ Rivals scoreboard, F9 UX, toast rendering, and localization cluster verified on 
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-144554 (ui_tooltips, ui_privacy_i18n), out/lab/20261209-150122 (rivals_core).
 
 ## History
 - 2026-12-09: opened from YouTube VOD `-xqGYWL9n-Q` and VOD Cluster Expander 2 full audit.

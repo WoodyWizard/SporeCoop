@@ -1,18 +1,18 @@
 ---
 id: BUG-1650
 title: "Creature: PvP Charge Stun, Spit-interrupt, Air-Immunity, Pack Offense/Defense, and Siren Song fail for Guests"
-status: open
+status: fixed
 kind: bug
 stage: Creature
 reported: 2026-12-09
 source: Pass 1 & Pass 2 forensic audit of mods/coop/player_rules.cpp, npc.cpp, creature_hp.cpp
 role: both
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: 385318f7, 9331a44f
+tests: creature, guest_pack_recruit, rivals_creature, tests/creature_rivals_tests.cpp, tests/revive_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-0555
@@ -37,7 +37,9 @@ Six Creature Stage combat and ability mechanics work for Host -> Guest / Host ->
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-143934 (creature), out/lab/20261209-144554 (guest_pack_recruit, rivals_creature).
 
 ## History
 - 2026-12-09: opened from Pass 1 and Pass 2 forensic Creature audits.

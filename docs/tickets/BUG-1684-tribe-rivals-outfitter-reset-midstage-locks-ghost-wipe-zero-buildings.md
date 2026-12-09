@@ -1,18 +1,18 @@
 ---
 id: BUG-1684
 title: "Tribe Rivals: Host entering Outfitter wipes Guest tribe ownership (NPCs, 2 chieftains, Host species), mid-stage switch leaves locks/ghost wipe, and Host village shows 0 buildings"
-status: open
+status: fixed
 kind: bug
 stage: Tribe
 reported: 2026-12-09
 source: YouTube VOD (-xqGYWL9n-Q 00:12:36-00:31:10) + tribe_rivals.cpp / worldobj.cpp audit
 role: guest
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: 9c095bb6, ce416638, 81bb5617, 83de8e81, f9f4b22c
+tests: rivals_tribe, rivals_tribe_pop_cap, rivals_designs_jump, tests/tribe_rivals_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1662, BUG-1681
@@ -31,7 +31,9 @@ Confirmed live on YouTube VOD (`00:12:36` - `00:31:10`):
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-144554 (rivals_tribe, rivals_tribe_pop_cap), out/lab/20261209-145728 (rivals_designs_jump).
 
 ## History
 - 2026-12-09: opened from YouTube VOD `-xqGYWL9n-Q` and Tribe Rivals cluster expansion.

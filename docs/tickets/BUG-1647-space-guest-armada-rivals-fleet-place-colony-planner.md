@@ -1,18 +1,18 @@
 ---
 id: BUG-1647
 title: "Space: Guest-to-Guest Armada contracts, Rivals fleet sync, K_PLACE_COLONY without Host, and Colony Planner bugs"
-status: open
+status: fixed
 kind: bug
 stage: Space
 reported: 2026-12-09
 source: Pass 1 & Pass 2 forensic audit of space_contracts.cpp, squadron.cpp, space_allies.cpp, space_map.cpp, civ.cpp
 role: guest
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: d901576e, 476ccb62, bcf3f675, f9f4b22c
+tests: space_coop, space_editor_colonies, rivals_space, tests/space_tests.cpp, tests/civ_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1627, BUG-1638
@@ -38,7 +38,9 @@ Four Space Stage multiplayer features work Host <-> Guest but fail or desync bet
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-143934 (space_coop), out/lab/20261209-144554 (space_editor_colonies), out/lab/20261209-145728 (rivals_space).
 
 ## History
 - 2026-12-09: opened from Pass 1 and Pass 2 forensic Space audits.

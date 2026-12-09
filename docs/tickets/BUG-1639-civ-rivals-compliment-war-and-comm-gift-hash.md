@@ -1,18 +1,18 @@
 ---
 id: BUG-1639
 title: "Civ Rivals: Compliment (0x0526E4E5) declares War and comm-screen Give Gift (0x0526E4F2) burns guest money"
-status: open
+status: fixed
 kind: bug
 stage: Civ
 reported: 2026-12-09
 source: player report + forensic disassembly of FUN_00CFF010 / FUN_00DCA740 and Spore_Game.package RelationshipEvents (i=0x4E5855B9)
 role: both
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: 1c3a1842, ef65d895
+tests: civ_coop, rivals_civ, rivals_civ_spec_sw, tests/civ_tests.cpp, tests/civ_rivals_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1581, BUG-1612
@@ -39,7 +39,9 @@ Pending.
 - Stop treating hostile spice-derrick bribe (`0x0526E4FB`) as a player gift; mark `g_assign_dirty` on Host when `h_SpendMoney` charges any guest rival civilization.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-143934 (civ_coop), out/lab/20261209-144554 (rivals_civ_spec_sw), out/lab/20261209-145728 (rivals_civ).
 
 ## History
 - 2026-12-09: opened from player report and Pass 2 forensic audit of `FUN_00CFF010`, `FUN_00DCA740`, and `Spore_Game.package`.

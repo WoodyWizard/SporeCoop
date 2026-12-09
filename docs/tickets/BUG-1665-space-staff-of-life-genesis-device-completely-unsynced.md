@@ -1,18 +1,18 @@
 ---
 id: BUG-1665
 title: "Space: Staff of Life / Genesis Device (0x72E076A7) is 100% unsynced (bypasses terra hooks and drops all eco species)"
-status: open
+status: fixed
 kind: desync
 stage: Space
 reported: 2026-12-09
 source: Pass 3 exhaustive unhooked-actions census of cGenesisDeviceToolStrategy::OnHit (0x0105BF20 -> 0x00FF6300 -> 0x00FF73E0)
 role: both
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: 7b4224cd, 476ccb62
+tests: space_coop, space_play, rivals_space, tests/space_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1646, BUG-1648
@@ -32,7 +32,9 @@ Result: the user gets an instant T3 planet with 9 plants and 9 animals, while pa
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-143934 (space_coop, space_play), out/lab/20261209-145728 (rivals_space).
 
 ## History
 - 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.

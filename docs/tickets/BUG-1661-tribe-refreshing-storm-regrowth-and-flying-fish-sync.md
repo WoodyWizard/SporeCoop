@@ -1,18 +1,18 @@
 ---
 id: BUG-1661
 title: "Tribe: Refreshing Storm (53) tree fruit regrowth ignored by worldobj and Flying Fish (54) duplicates on Guest / culls on Host"
-status: open
+status: fixed
 kind: desync
 stage: Tribe
 reported: 2026-12-09
 source: Pass 3 exhaustive unhooked-actions census of 0x00DB9F90, 0x00B03310, 0x00DB3360, 0x00CD81F0, worldobj.cpp, effects.cpp
 role: both
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: 5f9bef23, 81bb5617, 83de8e81, f9f4b22c, 67b50d7e
+tests: tribe_coop, tribe_play, chaos_tribe, tests/tribe_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1643
@@ -34,7 +34,9 @@ The two Tribe consequence abilities not covered by `BUG-1643` also have distinct
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-143934 (tribe_coop, tribe_play, chaos_tribe).
 
 ## History
 - 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.

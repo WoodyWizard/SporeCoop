@@ -1,18 +1,18 @@
 ---
 id: BUG-1688
 title: "Civ Rivals: global Airplane unlock leak to 1-2 city Guests (ensure_civ_vehicle_designs) and 100% dead Guest superweapons (RefreshUnlocks missing + Host cPlayer cards)"
-status: open
+status: fixed
 kind: bug
 stage: Civ
 reported: 2026-12-09
 source: YouTube VOD (-xqGYWL9n-Q 02:42:26, 02:52:44, 03:46:20, 03:48:31, 03:53:59) + SporeApp.exe 0x00E2BF45 / 0x00BF2510 disassembly
 role: guest
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: 3ec3e930, ef65d895
+tests: rivals_civ, rivals_civ_spec_sw, tests/civ_rivals_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1641, BUG-1663, BUG-1664, BUG-1679
@@ -36,7 +36,9 @@ Two critical Civilization Rivals unlock bugs verified by both YouTube VOD `-xqGY
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-144554 (rivals_civ_spec_sw), out/lab/20261209-145728 (rivals_civ).
 
 ## History
 - 2026-12-09: opened from YouTube VOD `-xqGYWL9n-Q` and `SporeApp.exe` disassembly.

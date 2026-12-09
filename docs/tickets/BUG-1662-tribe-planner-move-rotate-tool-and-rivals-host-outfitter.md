@@ -1,18 +1,18 @@
 ---
 id: BUG-1662
 title: "Tribe: Planner move/rotate existing tool shack unsynced, Rivals Guest Outfitter broken in host mode, and stance emote dropped"
-status: open
+status: fixed
 kind: desync
 stage: Tribe
 reported: 2026-12-09
 source: Pass 3 exhaustive unhooked-actions census of 0x00D0FCC0, 0x00D10840, 0x00D0C1B0, worldobj.cpp:560, designs.cpp:853
 role: guest
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: f6555875, ce416638, 81bb5617, 83de8e81, f9f4b22c
+tests: tribe_coop, rivals_tribe, rivals_designs_jump, tests/tribe_tests.cpp, tests/tribe_rivals_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1642, BUG-1644
@@ -31,7 +31,9 @@ related: BUG-1642, BUG-1644
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-143934 (tribe_coop), out/lab/20261209-144554 (rivals_tribe), out/lab/20261209-145728 (rivals_designs_jump).
 
 ## History
 - 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.

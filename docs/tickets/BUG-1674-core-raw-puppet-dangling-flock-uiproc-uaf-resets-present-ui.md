@@ -1,18 +1,18 @@
 ---
 id: BUG-1674
 title: "Core & Lifetime: unvalidated raw puppet_of(), dangling drama mpAvatar, uiproc UAF, missing kWorldChange resets, and Present-thread UI calls"
-status: open
+status: fixed
 kind: crash
 stage: All
 reported: 2026-12-09
 source: Cluster A & D expansion audit of object-lifetime tickets (BUG-0426, BUG-0427, BUG-1059, BUG-1501, BUG-1567)
 role: both
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: 40ce8d97, ce416638, d6efb74c, c51d194c, 83de8e81, f9f4b22c
+tests: unit, creature, tribe_coop, select
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-0426, BUG-0427, BUG-1059, BUG-1501, BUG-1567
@@ -34,7 +34,9 @@ Cluster A and D expansion of object-lifetime and Present-thread rules found 7 un
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-143934 (creature, tribe_coop, select), out/lab/20261209-144554 (unit).
 
 ## History
 - 2026-12-09: opened from Cluster A and D object-lifetime expansion audits.

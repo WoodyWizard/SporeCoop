@@ -2,6 +2,51 @@
 
 ## [Unreleased]
 
+## [0.8.7] - 2026-12-09
+
+Massive milestone patch resolving 56 clustered issue reports (`BUG-1639` through `BUG-1694`) across every stage of the game (Cell, Creature, Tribe, Civilization, Space, and Galactic Adventures), Rivals & Together parity, Host-to-Guest and Guest-to-Guest symmetry, previously unhooked native actions, save-strip & crash hardening, fog-of-war privacy, HUD overlays, and 5-language localization (`space` wire minor `1.10 -> 1.11`).
+
+### Fixed
+- **Cell Stage Together & Rivals (`BUG-1649`, `BUG-1655`, `BUG-1656`, `BUG-1685`, `BUG-1686`)**:
+  - Synced Cell HUD Pause (`P` / button) and Cellpedia/Help/Timeline pause states (`cCellGame+0x515C`) via `MSG_HOST_BUSY` (`BUG-1655`).
+  - Added Guest mate protection, Rivals solo-pool PvP poison/meat chunk drops (including Guest-local `kSubPvpMeat` relay when Host is in Editor or scale-diverged), and physical meat chunk drop reliability (`BUG-1649`).
+  - Synced Cell spike/bud/epic weak-spot interactions, part grabs, and mating wave effects across partners (`BUG-1656`).
+  - Blocked mating and stage-advance votes while knocked out, prevented evolved Guest cell models from reverting on respawn/editor exit, captured Guest Cell history cards immediately on stage exit, and fixed Cell Rivals carnivore meat purge, diet shift, and ghost corpse artifacts (`BUG-1685`, `BUG-1686`).
+- **Creature Stage Together & Rivals (`BUG-1650`, `BUG-1651`, `BUG-1652`, `BUG-1657`, `BUG-1658`, `BUG-1659`, `BUG-1678`, `BUG-1685`, `BUG-1687`)**:
+  - Fixed Guest stun/spit/air/siren combat sync, pack sneak/sprint state leaks, puppet sprint VFX, and thrown rock/stick damage, stun, and fruit-carry sync (`BUG-1650`, `BUG-1657`, `BUG-1658`).
+  - Fixed Host-in-Editor breaking Guest revives, Rivals drafts, and `own_progress` DNA/food reports (`BUG-1651`).
+  - Synced Guest fetch/hug/pack commands, Together nest migration/mating, and Rivals migration, eggs, pack cursors, and independent social arcs (`BUG-1652`, `BUG-1659`, `BUG-1678`).
+  - Prevented pack kill-steal credit leaks, enforced PvP peace and species relation isolation in Creature Rivals, fixed blank Creature history cards, spawn/nest/hunt/evolve transitions, and safe Creature -> Tribe transition when a Guest is inside the Editor (`BUG-1678`, `BUG-1687`).
+- **Tribe Stage Together & Rivals (`BUG-1642`, `BUG-1643`, `BUG-1644`, `BUG-1660`, `BUG-1661`, `BUG-1662`, `BUG-1677`, `BUG-1683`, `BUG-1684`)**:
+  - Fixed Guest fishing (`Vector3` target), friendly animal taming (`DomesticateAnimal`), pen/egg basket creation, Together building sell, and Tribe Planner tool move/rotate (`BUG-1642`, `BUG-1660`, `BUG-1662`).
+  - Synced Tribe consequence abilities (Traps, Fireworks, Beastmaster, Refreshing Storm fruit regrowth via `Tree_RegrowFruit`, Flying Fish drops) with authoritative Host ownership spoofing for Guest tribes (`BUG-1643`, `BUG-1661`).
+  - Fixed Tribe Rivals gift food hash, ceasefire/concurrent social sessions, domesticated pet PvP gating, and Guest-centered RTS relevance (`BUG-1644`, `BUG-1660`).
+  - Fixed `IsPlayerOwned` spoofs (`Tribe`, `cTribeTool`, `cFoodMat`, `BT_NpcAutoGrabTool`), Guest weapon abilities and fake cooldowns, Tribal Outfitter state preservation, mid-stage locks, ghost wipe grace, and tool sync radius (`BUG-1677`, `BUG-1683`, `BUG-1684`).
+- **Civilization Stage Together & Rivals (`BUG-1639`, `BUG-1640`, `BUG-1641`, `BUG-1663`, `BUG-1664`, `BUG-1676`, `BUG-1688`, `BUG-1689`, `BUG-1690`)**:
+  - Fixed 0.8.6 regression where clicking **Compliment** (`0x0526E4E5`) on a Neutral rival declared War, and fixed native comm-screen money gifts (`Give Gift` / `Pay Tribute`) for Guest -> Host and Guest 1 -> Guest 2 without crediting spice-derrick bribes (`BUG-1639`).
+  - Relayed native Civ comm-screen diplomacy, trade route prompts, world pie commands, hired attacks, Guest-to-Guest species designs, and Host-in-Editor away queues (`BUG-1640`, `BUG-1641`, `BUG-1681`).
+  - Synced vehicle stances, City Planner buy/sell/ornaments/walls/anthem, live City/Civ renames, superweapon FX (`SW5`..`SW8`), turret HP/ruins, ignored orders, and religious capture/preach beams (`BUG-1663`, `BUG-1664`, `BUG-1672`, `BUG-1689`).
+  - Fixed Civ Rivals `IsPlayerOwned` parity, specialty overwrite, 16x AI relation penalty, airplane unlock leak, dead-guest superweapons, Planner pause/hold synchronization, slot scramble, and capital selection (`BUG-1676`, `BUG-1688`, `BUG-1690`).
+- **Space Stage Together & Rivals (`BUG-1645`, `BUG-1646`, `BUG-1647`, `BUG-1648`, `BUG-1665`, `BUG-1666`, `BUG-1667`, `BUG-1668`, `BUG-1669`, `BUG-1672`)**:
+  - Fixed Host raid wipe and Guest escort fleet 0-damage bug, blocked partner mirror comm-screen exploits and mission political ID leaks, and added Guest-to-Guest Space Colony Planner sync with custom building design resolution (`BUG-1645`, `BUG-1646`, `BUG-1647`).
+  - Fixed Host-only species/eco-disaster/mirror/trade-ACK asymmetry and bidirectional Space tutorial unlock sync without echoing stale pre-join saves (`BUG-1648`).
+  - Synced Staff of Life, Genesis Device, Monolith, all 8 planetary buildings and persistent terrain props, NPC star capture/purchase/trade routes/Cash Infusion/Raider Rally/Hire Attack (`BUG-1665`, `BUG-1666`, `BUG-1667`).
+  - Synced player weapon damage to Space cities/buildings/turrets/creatures, Gravitation Wave `DestroyCity`, world-view colony ops, player weapon FX, previously unhooked Space tools (Cloak, Eradicator, Mind Erase, Abduct, Drop Cargo, AOE Repair, Rally Call, Supersizer, Hologram, Crop Circles, Tweaker, Beam Down), co-op badges, live Planet/Star/Empire renames, `K_SPICE_TAKEN` deltas, and Space Together Guest Captain/design edits (`BUG-1668`, `BUG-1669`, `BUG-1672`).
+- **Galactic Adventures Play & Shared Editor (`BUG-1653`, `BUG-1670`, `BUG-1671`)**:
+  - Added Guest-to-Guest leader election in both Play Mode and Adventure Editor so adventures continue smoothly when the Host is not inside the adventure (`BUG-1653`).
+  - Synced delta goals/deaths, `UncreditGoal`, destructible crates/barrels/mines/powerups/gates/vehicles (with verified `IScenarioPowerup` and `cSpatialObject` casts), non-damage/social/posse/poison abilities, GA Pause & Speed, Guest respawn, and `mirror_fx` in `kScenario` (`BUG-1653`, `BUG-1670`).
+  - Expanded Shared Adventure Editor to full 14-subsystem blob sync and `Test Play` synchronization (`BUG-1671`).
+- **Core Stability, Save-Strip, Mode Gates & Global Actions (`BUG-1654`, `BUG-1672`, `BUG-1673`, `BUG-1674`, `BUG-1675`, `BUG-1679`, `BUG-1680`, `BUG-1681`, `BUG-1682`)**:
+  - Enabled Guest 1 -> Guest 2 foreign creation library relay even when Host has `foreign=off`, and added a 3-4 player F9 Space Jump target picker (`BUG-1654`).
+  - Hooked release-mode `cGamePersistenceManager::LoadGame` for clean world-epoch bumps on same-save reloads and guarded `App::cCheatManager::ProcessLine` against unauthorized Guest economy/world cheats (`BUG-1672`).
+  - Hardened `skg::ReadRegionScope` with TLS-backed storage so Win32 SEH frame unwinds can never leave dangling stack pointers, moved `coop.designs` to `SK_CMD_OUTSIDE_FRAME`, locked `ui_winproc_disable`, fixed stale vote-switch resets, fixed double `savestrip` cycles mid-`COMSerializer::Write`, moved the global `SaveGame` hook into `savestrip.cpp`, and stripped fallback puppets cleanly around save (`BUG-1673`, `BUG-1674`, `BUG-1675`).
+  - Fixed Rivals mode-gates under `creature.mode host` (species lines, history cards, philosophy, Cell restore), stopped Together/Rivals cross-leaks (sticky `spaceext::rivals`, `party_difficulty` scaling, Civ Governor role selector), fixed 3-4 player Cell disconnect softlock (`g_left_food` 90 s timeout), fixed 300 s Rivals leave softlock (`on_player_leave`), and aligned `shared.cpp` / `wsync.cpp` world-epoch resets (`BUG-1679`, `BUG-1680`, `BUG-1681`, `BUG-1682`).
+- **UI, Rivals UX, Privacy, Overlays & 5-Language Localization (`BUG-1691`, `BUG-1692`, `BUG-1693`, `BUG-1694`)**:
+  - Localized per-recipient Rivals Chronicle/diplomacy/draft toasts, unicast personal influence gains, suppressed bogus join toasts during initial `MSG_WELCOME` hydration, rejected duplicate pending alliance/peace proposals, and added 2.5 s chat/toast deduplication (`BUG-1691`).
+  - Enforced Rivals fog-of-war privacy across all 5 stages (hiding non-allied enemy locator arrows, RTS 3D cursors, and exact enemy economy/HP) and unified automatic streamer IP masking across every UI/status/log surface (`BUG-1692`).
+  - Added a unified overlay suppression gate (menus, F9 UI, modals, City Planner, loading screens, cutscenes), 110 px screen-space nametag clustering for Tribe/Civ crowds, 88 px Civ right-edge HUD/toast inset, and local player `[stage]` tag (`BUG-1693`).
+  - Fixed duplicate `#1` race ranks, reordered active-stage F9 Rivals UI so Draft/Diplomacy/Race Progress appear on Page 1, widened Rivals buttons to 320 px, clamped pagination, added whole-row hover tooltips for Host and Guest, fixed word-boundary tooltip truncation and 3-line adaptive toast snapping, clarified the Russian `all.dna_pace` setting label, and localized remaining English UI strings across EN/RU/HU/ES/ZH (`BUG-1694`).
+
 ## [0.8.6] - 2026-12-09
 
 Co-op gameplay, diplomacy, colony sync, and Galactic Adventures update across Cell, Creature, Civilization, Space, and Lobby (`space` wire minor `1.9 -> 1.10`).

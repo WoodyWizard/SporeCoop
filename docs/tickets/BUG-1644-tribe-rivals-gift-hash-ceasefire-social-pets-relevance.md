@@ -1,18 +1,18 @@
 ---
 id: BUG-1644
 title: "Tribe Rivals: food gift hash mismatch (0x0530CF02 vs 0x0530CF06), gift ceasefire, concurrent music, pet PvP, and relevance"
-status: open
+status: fixed
 kind: bug
 stage: Tribe
 reported: 2026-12-09
 source: Pass 1 & Pass 2 forensic audit of mods/coop/tribe*.cpp, npc.cpp, and SporeApp.exe
 role: both
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: 5f9bef23, ce416638, 81bb5617, c51d194c, 83de8e81, f9f4b22c
+tests: rivals_tribe, rivals_tribe_abilities_pets, guest_befriend_tribe, tests/tribe_tests.cpp, tests/tribe_rivals_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1587, BUG-1643
@@ -33,7 +33,9 @@ Multiple Tribe Rivals mechanics behave asymmetrically between Host and Guests:
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-144554 (rivals_tribe, guest_befriend_tribe), out/lab/20261209-145728 (rivals_tribe_abilities_pets).
 
 ## History
 - 2026-12-09: opened from Pass 1 and Pass 2 forensic Tribe audits.

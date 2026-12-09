@@ -1,18 +1,18 @@
 ---
 id: BUG-1682
 title: "Core & Sync: own_progress 3-4p Cell leave softlock (g_left_food) & g_bank leak, shared.cpp cross-world leak, rivals 300s leave softlock, 3-4p spice dupe, and wsync/worldobj gaps"
-status: open
+status: fixed
 kind: desync
 stage: All
 reported: 2026-12-09
 source: Cluster C & D audits + YouTube VOD (-xqGYWL9n-Q 01:10:39 Cell softlock after Guest 2 disconnect)
 role: both
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: d6efb74c, c51d194c, 83de8e81, f9f4b22c
+tests: rivals_core, rivals_cell, space_coop, tests/rivals_tests.cpp, tests/core_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1567, BUG-1569, BUG-1603, BUG-1661
@@ -33,7 +33,9 @@ Cross-world, disconnect, 3-4p race, and `wsync`/`worldobj` sync defects:
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-143934 (space_coop), out/lab/20261209-150122 (rivals_core, rivals_cell).
 
 ## History
 - 2026-12-09: opened from Cluster C/D audits and YouTube VOD `-xqGYWL9n-Q` verification.

@@ -1,18 +1,18 @@
 ---
 id: BUG-1666
 title: "Space: all 8 cPlaceObjectToolStrategy planetary buildings, cPlanetRecord+0x134 persistent objects, and Swarm 0x05E667A2 terrain props unhooked"
-status: open
+status: fixed
 kind: desync
 stage: Space
 reported: 2026-12-09
 source: Pass 3 exhaustive unhooked-actions census of cPlaceObjectToolStrategy::OnHit (0x0105BC40), 0x00FF8410, 0x0102B790, 0x01051860
 role: both
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: 7b4224cd, 476ccb62
+tests: space_coop, space_play, space_editor_colonies, tests/space_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1647, BUG-1648, BUG-1665
@@ -37,7 +37,9 @@ related: BUG-1647, BUG-1648, BUG-1665
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-143934 (space_coop, space_play), out/lab/20261209-144554 (space_editor_colonies).
 
 ## History
 - 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.

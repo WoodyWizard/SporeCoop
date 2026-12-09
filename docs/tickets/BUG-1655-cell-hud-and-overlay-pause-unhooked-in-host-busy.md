@@ -1,18 +1,18 @@
 ---
 id: BUG-1655
 title: "Cell: HUD Pause (P / backtick / button) and Cellpedia/Help/Timeline pause unhooked in host_busy"
-status: open
+status: fixed
 kind: desync
 stage: Cell
 reported: 2026-12-09
 source: Pass 3 exhaustive unhooked-actions census of SporeApp.exe (0x00E78E70, 0x00E818F0, 0x00E53640)
 role: host
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: 83de8e81, f9f4b22c
+tests: host_pause_cell, tests/core_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1649, BUG-1142
@@ -29,7 +29,9 @@ Because `host_busy.cpp:158` and `coop.cpp:1605` ONLY detect the Escape Pause Men
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-144554 (host_pause_cell).
 
 ## History
 - 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.

@@ -1,18 +1,18 @@
 ---
 id: BUG-1678
 title: "Creature: Guest pack-member kills steal 100% DNA/trait/extinction to Host, pack/family bypass Rivals peace, h_IsPlayerSpecies short-circuits Host family, and wild NPCs inherit Host attitude"
-status: open
+status: fixed
 kind: bug
 stage: Creature
 reported: 2026-12-09
 source: Cluster B & C audit of SporeApp.exe (0x00C07B76, 0x00D40AF0), npc.cpp:4629, creature_hp.cpp:297, creature_rivals.cpp:2106, 2218
 role: guest
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: 385318f7, 87a24c3f, 9331a44f
+tests: rivals_creature, guest_befriend_creature, tests/creature_rivals_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1471, BUG-1604, BUG-1606, BUG-1650, BUG-1652
@@ -33,7 +33,9 @@ Five Creature Stage ownership bugs found across `SporeApp.exe` and `mods/coop/`:
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-144554 (rivals_creature, guest_befriend_creature).
 
 ## History
 - 2026-12-09: opened from Cluster B and C Creature ownership expansion audits.

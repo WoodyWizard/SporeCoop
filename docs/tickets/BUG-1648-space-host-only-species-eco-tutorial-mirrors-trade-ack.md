@@ -1,18 +1,18 @@
 ---
 id: BUG-1648
 title: "Space: Host-only star species, initial eco, tutorial sync, offline mirrors, Rivals live terraforming, and trade hop-1 ACK"
-status: open
+status: fixed
 kind: desync
 stage: Space
 reported: 2026-12-09
 source: Pass 1 & Pass 2 forensic audit of spacecoop.cpp, space_planets.cpp, space_eco.cpp, space_allies.cpp, space_trade.cpp, space_diplomacy.cpp
 role: guest
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: d901576e, 476ccb62, b2d3e9d0
+tests: space_coop, space_starter_tools, space_play, tests/space_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1559, BUG-1570, BUG-1626, BUG-1638
@@ -34,7 +34,9 @@ Several Space Stage synchronization paths work Host -> Guest only or rely on Hos
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-143934 (space_coop, space_play), out/lab/20261209-145728 (space_starter_tools).
 
 ## History
 - 2026-12-09: opened from Pass 1 and Pass 2 forensic Space audits.

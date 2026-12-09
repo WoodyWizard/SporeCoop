@@ -1,18 +1,18 @@
 ---
 id: BUG-1656
 title: "Cell: ExecuteInteraction kinds 0x06 (spike bud), 0x14 (epic weak part), 0x15 (special grab), and mating call wave unhooked"
-status: open
+status: fixed
 kind: desync
 stage: Cell
 reported: 2026-12-09
 source: Pass 3 exhaustive unhooked-actions census of Simulator::Cell::ExecuteInteraction (0x00E7E7F0) and 0x00E76320
 role: guest
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: f5fb69af, 9331a44f
+tests: cell_coop, rivals_cell, tests/cell_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1649
@@ -33,7 +33,9 @@ Four Cell Stage player interactions in `SporeApp.exe` are unhooked in `mods/coop
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-144554 (cell_coop), out/lab/20261209-150122 (rivals_cell).
 
 ## History
 - 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.

@@ -1,18 +1,18 @@
 ---
 id: BUG-1641
 title: "Civ Rivals: Guest 1 misses Guest 2 nation species, converted-specialty vehicle designs, and draft picks"
-status: open
+status: fixed
 kind: desync
 stage: Civ
 reported: 2026-12-09
 source: Pass 1 Guest-to-Guest audit of mods/coop/civ_rivals.cpp
 role: guest
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: 1c3a1842, ef65d895
+tests: rivals_civ, rivals_designs_jump, tests/civ_tests.cpp, tests/civ_rivals_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1563, BUG-1590
@@ -35,7 +35,9 @@ Pending.
 - Broadcast `SK_DRAFT_APPLY` to all guests and apply to `civ_of_player(dm.target_pid)`.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-145728 (rivals_civ, rivals_designs_jump).
 
 ## History
 - 2026-12-09: opened from Pass 1 Guest-to-Guest audit of `mods/coop/civ_rivals.cpp`.

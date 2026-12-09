@@ -1,18 +1,18 @@
 ---
 id: BUG-1683
 title: "Tribe: Guest combat tool abilities (Axe/Spear/Torch slots 0..2) permanently greyed out mid-combat, plus fake 2s consequence HUD cooldown"
-status: open
+status: fixed
 kind: bug
 stage: Tribe
 reported: 2026-12-09
 source: YouTube VOD (-xqGYWL9n-Q 00:36:37-00:36:50, 720p frame 00:36:40) + SporeApp.exe 0x00D1FB30 disassembly
 role: guest
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: 5f9bef23, ce416638, 81bb5617
+tests: tribe_coop, tribe_play, rivals_tribe, tests/tribe_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1561, BUG-1587, BUG-1643, BUG-1661
@@ -30,7 +30,9 @@ Confirmed on YouTube VOD (`00:36:37`, 720p frame `00:36:40`): while a Guest's ci
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-143934 (tribe_coop, tribe_play), out/lab/20261209-144554 (rivals_tribe).
 
 ## History
 - 2026-12-09: opened from YouTube VOD `-xqGYWL9n-Q` and `0x00D1FB30` cluster expansion.

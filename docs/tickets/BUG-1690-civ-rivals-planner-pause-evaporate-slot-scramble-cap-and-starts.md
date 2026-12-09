@@ -1,18 +1,18 @@
 ---
 id: BUG-1690
 title: "Civ Rivals: Host City Planner freezes Guests & evaporates tanks on unpause, building slot scramble, Guest ship auto-sell on design sync, VehicleSlotsMax +3 mismatch (5/4, 8/7), nuked city owner leak, and unfair landlocked starts"
-status: open
+status: fixed
 kind: bug
 stage: Civ
 reported: 2026-12-09
 source: YouTube VOD (-xqGYWL9n-Q 02:31:42-03:51:37, 720p frame 03:24:35) + host_busy.cpp / civ_guest.cpp / civ_rivals.cpp / 0x00BF2110 audit
 role: guest
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: 3ec3e930, ef65d895, 83de8e81, f9f4b22c
+tests: host_pause_civ, rivals_civ, rp_rivals_planners, tests/core_tests.cpp, tests/civ_rivals_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1636, BUG-1641, BUG-1663, BUG-1688, BUG-1689
@@ -34,7 +34,9 @@ Six verified Civilization Rivals bugs from YouTube VOD `-xqGYWL9n-Q` still open 
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-144554 (host_pause_civ), out/lab/20261209-145728 (rivals_civ, rp_rivals_planners).
 
 ## History
 - 2026-12-09: opened from YouTube VOD `-xqGYWL9n-Q` and Civ cluster audit.

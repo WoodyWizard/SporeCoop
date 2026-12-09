@@ -1,18 +1,18 @@
 ---
 id: BUG-1676
 title: "Civ Rivals: mIsPlayer (+0x89) engine asymmetries overwrite Guest captured city specialty (0x00BE8BEA), add -3.0 NPC penalty (0x00D00A24), and give 16x NPC attack priority (0x00BFACFA)"
-status: open
+status: fixed
 kind: bug
 stage: Civ
 reported: 2026-12-09
 source: Cluster B disassembly audit of SporeApp.exe (0x00BE8A20, 0x00D009B0, 0x00D02090, 0x00BFA7A0, 0x00BF8580)
 role: guest
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: 3ec3e930, ef65d895
+tests: rivals_civ, rivals_civ_spec_sw, rp_rivals_planners, tests/civ_rivals_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1549, BUG-1581, BUG-1640
@@ -31,7 +31,9 @@ Because Guest nations on Host keep `cCivilization+0x89 (mIsPlayer) == 0` (`cCity
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-144554 (rivals_civ_spec_sw), out/lab/20261209-145728 (rivals_civ, rp_rivals_planners).
 
 ## History
 - 2026-12-09: opened from Cluster B engine ownership disassembly audit.

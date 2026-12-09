@@ -1,18 +1,18 @@
 ---
 id: BUG-1691
 title: "UI & Toasts: 7 personal C.notice() calls broadcast to all players (incl. self-neutrality toast), winner sees 'Copy items from <self>', bogus 'joined the pack' on connect, duplicate outfit/war toasts, and Rivals cinematic wait toast"
-status: open
+status: fixed
 kind: bug
 stage: All
 reported: 2026-12-09
 source: YouTube VOD (-xqGYWL9n-Q 00:44:48, 01:15:48, 01:36:12, 02:09:12, 02:21:12, 03:28:36, 03:38:36) + VOD Cluster Expander 2
 role: both
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: 40ce8d97, 1c3a1842, f5fb69af, c51d194c, 2e1e876c
+tests: rivals_core, ui_privacy_i18n, tests/rivals_tests.cpp, tests/net_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1692, BUG-1694
@@ -38,7 +38,9 @@ Broadcast-vs-unicast, self-target, and spurious toast cluster verified across `m
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-144554 (ui_privacy_i18n), out/lab/20261209-150122 (rivals_core).
 
 ## History
 - 2026-12-09: opened from YouTube VOD `-xqGYWL9n-Q` and VOD Cluster Expander 2 audit.

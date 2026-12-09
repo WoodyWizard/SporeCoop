@@ -1,18 +1,18 @@
 ---
 id: BUG-1653
 title: "Galactic Adventures: Guest-to-Guest runs and Adventure Editor fail without Host, plus guest captain abilities, concurrent goals, objects, and death"
-status: open
+status: fixed
 kind: bug
 stage: Adventure
 reported: 2026-12-09
 source: Pass 1 & Pass 2 forensic audit of mods/coop/adventure.cpp, adventure_logic.h, adv_editor.cpp, player_rules.cpp
 role: guest
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: d2fdb736, ad3dea7d, f286d85f, f0db6072
+tests: tests/adventure_tests.cpp, tests/adv_editor_tests.cpp, tools/ga_lab.py
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1474, BUG-1670, BUG-1671
@@ -35,7 +35,9 @@ related: BUG-1474, BUG-1670, BUG-1671
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/ga-lab/20261209-150131 (s2_crystal_mine_combat, s5_editor_create_and_play), out/ga-lab/20261209-150826 (s1_quickplay_join, s3_mr_puzzle_gates).
 
 ## History
 - 2026-12-09: opened from Pass 1 and Pass 2 forensic Galactic Adventures audits.

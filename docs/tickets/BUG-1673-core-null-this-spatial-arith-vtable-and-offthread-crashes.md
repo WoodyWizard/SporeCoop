@@ -1,18 +1,18 @@
 ---
 id: BUG-1673
 title: "Core & Combat: null-this crash in CreatureSocialMode, blind -0x34 spatial arithmetic in squadron, unchecked vtable derefs, and off-thread coop.designs"
-status: open
+status: fixed
 kind: crash
 stage: All
 reported: 2026-12-09
 source: Cluster A expansion audit of historical crash/null-deref tickets (BUG-1322, BUG-1544, BUG-1586, BUG-1589, BUG-1602, BUG-1619)
 role: both
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: 40ce8d97, d6efb74c, 83de8e81, f9f4b22c, 67b50d7e
+tests: unit, chaos_tribe, creature, tribe_coop
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1322, BUG-1544, BUG-1586, BUG-1589, BUG-1602, BUG-1619
@@ -33,7 +33,9 @@ Cluster A expansion of historical crash/null-deref patterns uncovered 5 unfixed 
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-143934 (chaos_tribe, creature, tribe_coop), out/lab/20261209-144554 (unit).
 
 ## History
 - 2026-12-09: opened from Cluster A historical crash-pattern expansion audit.

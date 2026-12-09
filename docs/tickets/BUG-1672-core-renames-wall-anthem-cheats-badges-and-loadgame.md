@@ -1,18 +1,18 @@
 ---
 id: BUG-1672
 title: "Core & Global: live entity renames (City, Planet, Star, Civ, Empire, Adventure), City Wall/Anthem, console cheats, co-op badge progress, and direct LoadGame unhooked"
-status: open
+status: fixed
 kind: desync
 stage: All
 reported: 2026-12-09
 source: Pass 3 exhaustive unhooked-actions census of 0x00D0E170, 0x00B8E540, 0x00BBA620, 0x0067EF80, 0x00FE52C0, 0x00B271D0
 role: both
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: 25c6fee2, 476ccb62, bcf3f675, f9f4b22c
+tests: civ_coop, space_coop, tests/core_tests.cpp, tests/civ_tests.cpp, tests/space_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1654, BUG-1664, BUG-1670, BUG-1671
@@ -33,7 +33,9 @@ Cross-stage and global player actions verified unhooked in `SporeApp.exe`:
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-143934 (civ_coop, space_coop).
 
 ## History
 - 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.

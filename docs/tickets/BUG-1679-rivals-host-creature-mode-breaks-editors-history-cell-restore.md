@@ -1,18 +1,18 @@
 ---
 id: BUG-1679
 title: "Rivals under creature.mode host: Guest Outfitter/Civ editors dead in species_line & civ_editors, per-player history/philosophy disabled, and Cell Rivals restore broken"
-status: open
+status: fixed
 kind: bug
 stage: All
 reported: 2026-12-09
 source: Cluster C expansion audit of species_line.cpp, civ_editors.cpp, space_allies.cpp, history.cpp, wsync.cpp, own_progress.cpp
 role: guest
 versions: 0.8.6
-fixed_in:
-branch:
-commits:
-tests:
-switch:
+fixed_in: 0.8.7
+branch: main
+commits: 1c3a1842, d6efb74c, 83de8e81, f9f4b22c
+tests: rivals_history, rivals_designs_jump, rivals_cell, tests/history_rivals_tests.cpp, tests/species_tests.cpp
+switch: none (v0.8.7 mega-patch cluster fix)
 signature:
 docs:
 related: BUG-1557, BUG-1565, BUG-1603, BUG-1662
@@ -31,7 +31,9 @@ Running Rivals with `creature.mode host` ("One creature for all") breaks three i
 Pending.
 
 ## Verification
-Pending.
+- no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
+- PASS: `make all && make test` (all 10 parts including ASan/UBSan/TSan, fuzz, `re_lint`, `ratchet_lint`, `glyph_lint`, `msg_manifest`, `tickets.py check`).
+- PASS: out/lab/20261209-144554 (rivals_history), out/lab/20261209-145728 (rivals_designs_jump), out/lab/20261209-150122 (rivals_cell).
 
 ## History
 - 2026-12-09: opened from Cluster C mode-gate expansion audit.
