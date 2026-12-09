@@ -1158,6 +1158,17 @@ int main()
         CHECK(!spaceallies::should_allow_npc_star_takeover(1));
         CHECK(!spaceallies::should_allow_npc_star_takeover(2));
     }
+    // BUG-1646: block ALL non-raid missions offered by partner mirror empires (even non-eco quests targeting NPCs)
+    {
+        // Partner mirror offering a generic quest targeting an unrelated NPC -> blocked
+        CHECK(spaceallies::should_block_ally_mission(true, false, false, false, false, 0x300u, 0x400u, 0x100u, true, false));
+        // Partner mirror offering an eco-disaster event targeting itself -> blocked
+        CHECK(spaceallies::should_block_ally_mission(true, false, false, false, true, 0x300u, 0x300u, 0x100u, true, true));
+        // Legitimate raid on partner mirror colony -> still allowed
+        CHECK(!spaceallies::should_block_ally_mission(true, true, false, false, false, 0x300u, 0x300u, 0x100u, true, true));
+        // Unrelated NPC offering a mission targeting another unrelated NPC -> still allowed
+        CHECK(!spaceallies::should_block_ally_mission(true, false, false, false, false, 0x400u, 0x500u, 0x100u, false, false));
+    }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }
