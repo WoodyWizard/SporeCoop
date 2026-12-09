@@ -180,4 +180,9 @@ std::vector<Row> rows_all(); // the page's rows, grouped by feature
 std::string status_all();
 bool debug(const std::vector<std::string>& args, std::string& out); // false: not a feature's command
 
+// BUG-1665 / BUG-1669 (space_eco.cpp): allow player_flag==0 PlanetEco_AddPlant/AddAnimal during Genesis Device,
+// and force an immediate K_ECO broadcast after Eco Mutation (0x06116922) or Species Eradicator (0x00BBCC80).
+void set_genesis_eco_active(bool on);
+void sync_eco_active_planet_now();
+
 } // namespace spaceext

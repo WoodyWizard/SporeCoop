@@ -446,10 +446,13 @@ static void evict_spot_tables(uint32_t keep_planet)
     }
 }
 
+static bool g_genesis_active = false;
+CALL_GUARD("space_eco.genesis", g_genesis_active);
+
 static void note_own(void* terrain, const uint32_t* key, const float* pos, int player)
 {
-    if (g_applying || !(player & 0xFF) || !g_fix || !spaceext::in_space() || !spaceext::connected() ||
-        own_world::space_other() || !valid_key(key))
+    if (g_applying || (!(player & 0xFF) && !g_genesis_active) || !g_fix || !spaceext::in_space() ||
+        !spaceext::connected() || own_world::space_other() || !valid_key(key))
         return;
     void* p = active_planet();
     if (!p || F<void*>(p, 0x154) != terrain)
@@ -1323,3 +1326,29 @@ static bool reg = spaceext::add({.name = "eco",
                                  .debug = debug});
 
 } // namespace spaceeco
+
+namespace spaceext {
+void set_genesis_eco_active(bool on) { spaceeco::g_genesis_active = on; }
+void sync_eco_active_planet_now()
+{
+    if (!spaceeco::g_fix || !spaceext::in_space() || !spaceext::connected() || own_world::space_other())
+        return;
+    void* p = spaceeco::active_planet();
+    void* rec = spaceeco::record_of(p);
+    uint32_t place = spaceeco::my_place();
+    if (!rec || !(place & 0x40000000u))
+        return;
+    uint32_t pid = place & 0x3FFFFFFFu;
+    if (spaceeco::F<uint32_t>(rec, 0x184) != pid)
+        return;
+    wire::space_eco::Eco m;
+    m.planet = pid;
+    m.plants = spaceeco::list_of(rec, 0xBC);
+    m.animals = spaceeco::list_of(rec, 0xD0);
+    for (const auto& a : m.animals)
+        creations::share_world_species(a.key.v);
+    spaceeco::send_eco(m);
+    if (spaceext::is_host())
+        spaceeco::g_kept[pid] = m;
+}
+} // namespace spaceext

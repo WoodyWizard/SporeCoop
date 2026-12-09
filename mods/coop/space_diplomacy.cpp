@@ -58,7 +58,14 @@ static T& F(void* p, uintptr_t off) { return *(T*)((uint8_t*)p + off); }
 static uintptr_t a_RelGet, a_Apply, a_ApplyEv, a_War, a_Ally, a_Peace, a_Break, a_Reset, a_Calc, a_EvIndex,
     a_StarMgr, a_GetEmpire, a_StarRec, a_Contact, a_Spoken, a_NounMgr, a_PlayerEmpire, a_PlayerPol,
     a_StartTribute, a_ClearTribute, a_ClearTributePayRet, a_ExpireTribute, a_GetHomeStar, a_RequireHomePlanet, a_GetPlanetID,
-    a_CommGet, a_CommRemove, a_CommCreate8;
+    a_CommGet, a_CommRemove, a_CommCreate8, a_CommAction;
+
+using CommAction_t = void(__cdecl*)(const uint32_t*, uint32_t, void*);
+static CommAction_t o_CommAction;
+static bool g_mirror_comm_guard_fix = true;
+COOP_FIX("diplomacy.mirror_comm_guard", "BUG-1646", g_mirror_comm_guard_fix,
+         "space: block native Space comm-screen actions (gifts, trade, buy star, war/ally, missions) on partner mirror empires");
+[[maybe_unused]] static uint32_t g_mirror_comm_blocked;
 
 using ApplyEv_t = float(SK_THISCALL*)(void*, void*, uint32_t, uint32_t, uint32_t, float);
 using State_t = void(SK_THISCALL*)(void*, void*, void*);
@@ -565,10 +572,44 @@ static uint32_t flags_with(void* e1, void* e2)
     return r ? F<uint32_t>(r, 4) & 3 : 0;
 }
 
+static void __cdecl h_CommAction(const uint32_t* action_key, uint32_t npc_pol, void* mission_obj)
+{
+    // BUG-1646: partner colonies are represented locally by synthetic mirror cEmpire objects.
+    // Intercept all native comm-screen actions targeting a mirror empire (Give Gift, Trade/Store,
+    // Buy Star, Trade Route, Declare War/Ally/Peace, Missions, Hire Attack) except dialog close/cancel.
+    if (g_mirror_comm_guard_fix && spaceext::connected() && spaceext::in_space() && local_mirror(npc_pol)) {
+        uint32_t act = (action_key && skg::readable(action_key, 4)) ? *action_key : 0u;
+        bool is_close = (act == 0x39A2E1BCu || act == 0xC049E8B5u);
+        if (!is_close) {
+            g_mirror_comm_blocked++;
+            static double last_notice = -100.0;
+            double now = now_s();
+            if (now - last_notice > 2.0) {
+                last_notice = now;
+                spaceext::notice(spaceext::tr(
+                    "Use the Co-op window (F9 -> Space) to gift, trade, or change diplomacy with a partner",
+                    "Используйте окно Co-op (F9 -> Космос) для подарков, торговли и дипломатии с напарником"));
+            }
+            return;
+        }
+    }
+    o_CommAction(action_key, npc_pol, mission_obj);
+}
+
 static void state_hook(State_t orig, uint8_t what, void* mgr, void* e1, void* e2)
 {
     void* me = my_empire();
     void* other = e2 ? e2 : me;
+    // BUG-1646: block native DeclareWar/DeclareAlliance/DeclarePeace/BreakAlliance on synthetic partner mirrors
+    // (space_allies updates mirror relations via rel_flags/AllyAdd/EnemyAdd directly, never via these hooks).
+    if (g_mirror_comm_guard_fix && !g_applying && spaceext::connected() && spaceext::in_space() && me &&
+        mgr == rel_mgr() && (e1 == me) != (other == me)) {
+        uint32_t npc = pol_of(e1 == me ? other : e1);
+        if (local_mirror(npc)) {
+            g_mirror_comm_blocked++;
+            return;
+        }
+    }
     bool watch = !g_applying && g_depth == 0 && sharing() && spaceext::in_space() && me && mgr == rel_mgr() &&
                  (e1 == me) != (other == me) && is_empire(pol_of(e1)) && is_empire(pol_of(other));
     uint32_t before = watch ? flags_with(e1, other) : 0;
@@ -1322,6 +1363,7 @@ static bool init(const SkHost* h, SkMod* m)
     a_CommGet = S("Simulator::cCommManager::Get");
     a_CommRemove = S("SporeCoop::cCommManager_RemoveCommEvent");
     a_CommCreate8 = S("SporeCoop::cCommManager_CreateSpaceCommEvent8");
+    a_CommAction = S("SporeCoop::SpaceComm_HandleAction");
     if (!(a_RelGet && a_Apply && a_ApplyEv && a_War && a_Ally && a_Peace && a_Break && a_StarMgr && a_GetEmpire &&
           a_PlayerEmpire && a_PlayerPol))
         return false;
@@ -1340,6 +1382,8 @@ static bool init(const SkHost* h, SkMod* m)
         ok = H->hook_create(M, (void*)a_ClearTribute, (void*)h_ClearTributeDemand, (void**)&o_ClearTribute) == 0 && ok;
     if (a_ExpireTribute)
         ok = H->hook_create(M, (void*)a_ExpireTribute, (void*)h_OnTributeExpired, (void**)&o_ExpireTribute) == 0 && ok;
+    if (a_CommAction)
+        ok = H->hook_create(M, (void*)a_CommAction, (void*)h_CommAction, (void**)&o_CommAction) == 0 && ok;
     return ok && o_ApplyEv && o_War && o_Ally && o_Peace && o_Break;
 }
 

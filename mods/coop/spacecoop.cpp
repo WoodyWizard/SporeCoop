@@ -63,6 +63,8 @@ enum Kind : uint8_t {
     K_TERRA_REC = 9,
     K_ADV_MISSION = 95,
     K_MISSION_CLAIM = 96,
+    K_SUPERWEAPON = 97,
+    K_PLACE_OBJECT = 98,
     K_ESCORT_STATE = 102
 };
 
@@ -1751,6 +1753,12 @@ using HasMissionsAvail_t = bool(SK_THISCALL*)(void*, void*, void*);
 static HasMissionsAvail_t o_HasMissionsAvail;
 static bool SK_THISCALL h_HasMissionsAvail(void* mm, void* emp, void* planetRec)
 {
+    // BUG-1646: partner mirror empires must NEVER offer missions (prevents leaking local synthetic mirror pol IDs).
+    if (connected() && in_space() && emp != nullptr && skg::readable(emp, 0x88)) {
+        uint32_t epol = F<uint32_t>(emp, 0x84);
+        if (spaceext::allies_mirror_pol(epol))
+            return false;
+    }
     if (g_mission_sync_fix && connected() && in_space() && !space_rivals_active() &&
         emp != nullptr && planetRec != nullptr) {
         void* me = a_PlayerEmpire ? cdecl_call<void*>(a_PlayerEmpire) : nullptr;
@@ -1933,6 +1941,8 @@ static void SK_THISCALL h_SetState(void* m, int s)
         wire::space_core::AdvMission am;
         am.mission_id = F<uint32_t>(m, 0x78);
         am.owner_empire = F<uint32_t>(m, 0x8C);
+        if (spaceext::allies_mirror_pol(am.owner_empire))
+            am.owner_empire = 0; // BUG-1646: never leak synthetic mirror pol ID
         if (am.owner_empire == 0xFFFFFFFFu)
             am.owner_empire = 0;
         am.owner_planet = mission_owner_pid(m);
@@ -1955,7 +1965,8 @@ static void SK_THISCALL h_SetState(void* m, int s)
         uint32_t owner_pol = F<uint32_t>(m, 0x8C);
         uint32_t my_pol = player_pol();
         uint32_t src_pl = mission_owner_pid(m);
-        if (owner_pol != 0 && owner_pol != 0xFFFFFFFFu && owner_pol != my_pol && src_pl != 0) {
+        if (owner_pol != 0 && owner_pol != 0xFFFFFFFFu && owner_pol != my_pol && src_pl != 0 &&
+            !spaceext::allies_mirror_pol(owner_pol)) {
             net::Writer w;
             wire::space_core::MissionClaim cl{owner_pol, src_pl, F<uint32_t>(m, 0x78), (uint8_t)(s == 2 ? 1u : 0u)};
             cl.write(w);
@@ -1964,6 +1975,9 @@ static void SK_THISCALL h_SetState(void* m, int s)
         }
     }
     if (s == 5 && !(F<uint32_t>(m, 0x130) & 1)) { // a mission (not an event) is completed
+        uint32_t chk_pol = skg::readable(m, 0x90) ? F<uint32_t>(m, 0x8C) : 0;
+        if (spaceext::allies_mirror_pol(chk_pol))
+            return; // BUG-1646: never broadcast synthetic mirror empire mission completion
         net::Writer w;
         std::vector<Key> keys;
         Key k;
@@ -2618,21 +2632,204 @@ static bool g_terra_sculpt_fix = true;
 COOP_FIX("space.terra_sculpt", "BUG-0763", g_terra_sculpt_fix,
          "space: terrain sculpting and planet colouring tools change the planet in the partners' games too");
 constexpr uint32_t kMsgSculpt = 0x04A32D09;
+constexpr uint32_t kMsgTerrainStamp = 0x05E667A2;  // BUG-1666: volcanoes, atmo/drought generators, ice storms, craters
+constexpr uint32_t kMsgEcoMutate = 0x06116922;     // BUG-1669: eco mutation tool
+constexpr uint32_t kMsgSanctuary = 0x0643D5CB;     // BUG-1666: wildlife sanctuary creation
+constexpr uint32_t kMsgMonolithUplift = 0x0643D5CC;// BUG-1646: monolith uplift
+constexpr uint32_t kMsgBusterFinish = 0x066605A6;  // BUG-1646: planet buster finish
+constexpr uint32_t kMsgBusterDetonate = 0x0668AF00;// BUG-1646: planet buster detonation
+constexpr uint32_t kPropWildlifeSanctuary = 0x405DC1DFu;
 constexpr double kSculptAfterHit = 5.0; // s after the own tool's hit in which a sculpting message is the player's
 using ToolMsg_t = bool(SK_THISCALL*)(void*, uint32_t, uint32_t*);
 using ToolHit_t = bool(SK_THISCALL*)(void*, void*, const float*, int, int);
 using SetColors_t = void(SK_THISCALL*)(void*, int, uint32_t, uint32_t);
+using GenesisHit_t = uint8_t(SK_THISCALL*)(void*, void*, const float*, int, int);
+using GenesisStart_t = void(SK_THISCALL*)(void*, const float*);
+using GenesisUpdate_t = void(SK_THISCALL*)(void*, uint32_t, uint32_t);
+using PlaceBldg_t = void(__cdecl*)(uint32_t, const float*, float);
+using PlaceUber_t = void(__cdecl*)(uint32_t, const float*);
+using StartMonolith_t = void(SK_THISCALL*)(void*, void*);
 static ToolMsg_t o_ToolMsg;
 static ToolHit_t o_ToolHit;
 static SetColors_t o_SetColors;
-static uintptr_t a_TerrainActive;
+static GenesisHit_t o_GenesisHit;
+static GenesisUpdate_t o_GenesisUpdate;
+static PlaceBldg_t o_PlaceBldg;
+static PlaceUber_t o_PlaceUber;
+static uintptr_t a_TerrainActive, a_StartGenesis, a_StartMonolith, a_SpaceGamePtr;
 static void* g_tool_listener;
 static int g_tool_hit_depth;  // inside a hit of the player's own tool
 CALL_GUARD_DEPTH("spacecoop.tool_hit_depth", g_tool_hit_depth); // BUG-1047
+static bool g_applying_world_tool = false;
+CALL_GUARD("spacecoop.applying_world_tool", g_applying_world_tool);
 static double g_own_hit_at = -100;
 static uint32_t g_sculpt_seen, g_sculpt_sent, g_sculpt_got, g_sculpt_applied, g_colour_seen, g_colour_sent,
     g_colour_got, g_colour_applied, g_own_hits;
 static float g_sculpt_last[3];
+
+// BUG-1646 / BUG-1665 / BUG-1666: Superweapons (Genesis, Planet Buster, Monolith, Frenzy) and
+// Planetary Buildings / Terrain Props / Wildlife Sanctuary replication.
+enum SuperweaponOp : uint8_t { SW_GENESIS = 1, SW_BUSTER_DET = 2, SW_BUSTER_FIN = 3, SW_MONOLITH = 4 };
+enum PlaceObjOp : uint8_t { PO_BUILDING = 1, PO_UBER_TURRET = 2, PO_TERRAIN_STAMP = 3, PO_SANCTUARY = 4 };
+
+struct QueuedPlaceObj {
+    uint8_t op = 0;
+    uint32_t planet = 0;
+    uint32_t prop_id = 0;
+    float pos[3] = {};
+    float scale = 1.0f;
+    uint8_t xf[0x38] = {};
+};
+static std::unordered_map<uint32_t, std::vector<QueuedPlaceObj>> g_pending_place_objs;
+static std::unordered_map<uint32_t, std::array<float, 3>> g_pending_monoliths;
+[[maybe_unused]] static uint32_t g_sw_tx, g_sw_rx, g_po_tx, g_po_rx;
+
+static void* active_high_lod()
+{
+    void* sg = (a_SpaceGamePtr && skg::readable((void*)a_SpaceGamePtr, 4)) ? *(void**)a_SpaceGamePtr : nullptr;
+    return (sg && skg::readable(sg, 0x58)) ? F<void*>(sg, 0x54) : nullptr;
+}
+
+static uint32_t active_planet_id_now()
+{
+    void* rec = active_planet_record();
+    return (rec && skg::readable(rec, 0x188)) ? F<uint32_t>(rec, 0x184) : 0u;
+}
+
+static uint8_t SK_THISCALL h_GenesisHit(void* self, void* tool, const float* pos, int hit, int a4)
+{
+    uint8_t ok = o_GenesisHit(self, tool, pos, hit, a4);
+    if (ok && !g_applying_world_tool && in_space() && connected() && pos && skg::readable(pos, 12)) {
+        uint32_t pid = active_planet_id_now();
+        if (pid && net::finite3(pos)) {
+            net::Writer w;
+            w.u8(SW_GENESIS);
+            w.u32(pid);
+            w.f32(pos[0]); w.f32(pos[1]); w.f32(pos[2]);
+            send(K_SUPERWEAPON, w);
+            g_sw_tx++;
+            // Kick K_TERRA_REC streaming immediately so off-planet partners receive the T3 terraforming too.
+            g_terra_rec_place = pid | 0x40000000u;
+            g_terra_rec_last[0] = g_terra_rec_last[1] = g_terra_rec_last[2] = -1.f;
+            g_terra_rec_until = H->time_seconds() + 30.0;
+        }
+    }
+    return ok;
+}
+
+static void SK_THISCALL h_GenesisUpdate(void* highLOD, uint32_t dtLo, uint32_t dtHi)
+{
+    // BUG-1665: during Genesis Device wave, allow space_eco.cpp to capture & sync PlanetEco_AddPlant/AddAnimal
+    // calls with player_flag == 0, and keep K_TERRA_REC streaming T3 atmo/temp to all partners.
+    bool sync = !g_applying_world_tool && in_space() && connected();
+    if (sync)
+        spaceext::set_genesis_eco_active(true);
+    o_GenesisUpdate(highLOD, dtLo, dtHi);
+    if (sync) {
+        spaceext::set_genesis_eco_active(false);
+        uint32_t pid = active_planet_id_now();
+        if (pid) {
+            g_terra_rec_place = pid | 0x40000000u;
+            g_terra_rec_until = H->time_seconds() + 30.0;
+        }
+    }
+}
+
+static void __cdecl h_PlaceBldg(uint32_t prop_id, const float* pos, float scale)
+{
+    o_PlaceBldg(prop_id, pos, scale);
+    if (g_applying_world_tool || !in_space() || !connected() || !pos || !skg::readable(pos, 12))
+        return;
+    uint32_t pid = active_planet_id_now();
+    if (!pid || !prop_id || !net::finite3(pos) || !std::isfinite(scale))
+        return;
+    net::Writer w;
+    w.u8(PO_BUILDING);
+    w.u32(pid);
+    w.u32(prop_id);
+    w.f32(pos[0]); w.f32(pos[1]); w.f32(pos[2]);
+    w.f32(scale);
+    send(K_PLACE_OBJECT, w);
+    g_po_tx++;
+}
+
+static void __cdecl h_PlaceUber(uint32_t prop_id, const float* pos)
+{
+    o_PlaceUber(prop_id, pos);
+    if (g_applying_world_tool || !in_space() || !connected() || !pos || !skg::readable(pos, 12))
+        return;
+    uint32_t pid = active_planet_id_now();
+    if (!pid || !prop_id || !net::finite3(pos))
+        return;
+    net::Writer w;
+    w.u8(PO_UBER_TURRET);
+    w.u32(pid);
+    w.u32(prop_id);
+    w.f32(pos[0]); w.f32(pos[1]); w.f32(pos[2]);
+    w.f32(1.0f);
+    send(K_PLACE_OBJECT, w);
+    g_po_tx++;
+}
+
+static void apply_place_obj_now(const QueuedPlaceObj& q)
+{
+    callguard::Hold guard(g_applying_world_tool);
+    if (q.op == PO_BUILDING && o_PlaceBldg) {
+        o_PlaceBldg(q.prop_id, q.pos, q.scale);
+        if (q.prop_id == kPropWildlifeSanctuary) {
+            if (void* rec = active_planet_record(); rec && skg::readable(rec, 0x30))
+                F<uint32_t>(rec, 0x2C) |= 0x800u;
+        }
+    } else if (q.op == PO_UBER_TURRET && o_PlaceUber) {
+        o_PlaceUber(q.prop_id, q.pos);
+    } else if (q.op == PO_TERRAIN_STAMP && o_ToolMsg && g_tool_listener) {
+        uint8_t xf[0x38];
+        memcpy(xf, q.xf, sizeof xf);
+        uint32_t m[11] = {};
+        m[0] = q.prop_id;
+        m[10] = (uint32_t)(uintptr_t)xf;
+        callguard::Hold app(g_applying);
+        o_ToolMsg(g_tool_listener, kMsgTerrainStamp, m);
+    } else if (q.op == PO_SANCTUARY) {
+        if (void* rec = active_planet_record(); rec && skg::readable(rec, 0x30))
+            F<uint32_t>(rec, 0x2C) |= 0x800u;
+        if (o_ToolMsg && g_tool_listener) {
+            uint8_t xf[0x38];
+            memcpy(xf, q.xf, sizeof xf);
+            uint32_t m[11] = {};
+            m[0] = q.prop_id;
+            m[10] = (uint32_t)(uintptr_t)xf;
+            callguard::Hold app(g_applying);
+            o_ToolMsg(g_tool_listener, kMsgSanctuary, m);
+        }
+    }
+}
+
+static void world_tools_tick()
+{
+    if (!in_space() || !connected())
+        return;
+    uint32_t pid = active_planet_id_now();
+    if (!pid || !a_Context || cdecl_call<int>(a_Context) != 0)
+        return;
+    auto pit = g_pending_place_objs.find(pid);
+    if (pit != g_pending_place_objs.end()) {
+        auto list = std::move(pit->second);
+        g_pending_place_objs.erase(pit);
+        for (const auto& q : list)
+            apply_place_obj_now(q);
+    }
+    auto mit = g_pending_monoliths.find(pid);
+    if (mit != g_pending_monoliths.end()) {
+        g_pending_monoliths.erase(mit);
+        void* sg = (a_SpaceGamePtr && skg::readable((void*)a_SpaceGamePtr, 4)) ? *(void**)a_SpaceGamePtr : nullptr;
+        void* p = a_ActivePlanet ? cdecl_call<void*>(a_ActivePlanet) : nullptr;
+        if (sg && p && a_StartMonolith) {
+            callguard::Hold guard(g_applying_world_tool);
+            thiscall<void>(a_StartMonolith, sg, p);
+        }
+    }
+}
 
 static uint32_t sculpt_place()
 {
@@ -2654,17 +2851,56 @@ static bool SK_THISCALL h_ToolMsg(void* self, uint32_t msg, uint32_t* m)
             bool own = g_tool_hit_depth > 0 || H->time_seconds() - g_own_hit_at < kSculptAfterHit;
             if (place && own && g_terra_sculpt_fix) {
                 net::Writer w;
-                wire::space_core::Sculpt msg;
-                msg.place = place;
-                msg.effect = m[0];
-                memcpy(msg.xf, xf, sizeof msg.xf);
-                msg.write(w);
+                wire::space_core::Sculpt sm;
+                sm.place = place;
+                sm.effect = m[0];
+                memcpy(sm.xf, xf, sizeof sm.xf);
+                sm.write(w);
                 send(K_SCULPT, w);
                 g_sculpt_sent++;
             }
         }
+    } else if ((msg == kMsgTerrainStamp || msg == kMsgSanctuary) && !g_applying && !g_applying_world_tool &&
+               m && !IsBadReadPtr(m, 0x2C)) {
+        // BUG-1666: sync persistent terrain stamp props (volcanoes, atmo/drought generators, ice storms, craters)
+        // and Wildlife Sanctuary creation message (0x0643D5CB).
+        const uint8_t* xf = (const uint8_t*)(uintptr_t)m[10];
+        uint32_t pid = active_planet_id_now();
+        if (pid && in_space() && connected() && xf && !IsBadReadPtr(xf, 0x38)) {
+            net::Writer w;
+            w.u8(msg == kMsgTerrainStamp ? PO_TERRAIN_STAMP : PO_SANCTUARY);
+            w.u32(pid);
+            w.u32(m[0]);
+            w.raw(xf, 0x38);
+            send(K_PLACE_OBJECT, w);
+            g_po_tx++;
+        }
+    } else if ((msg == kMsgBusterDetonate || msg == kMsgBusterFinish || msg == kMsgMonolithUplift) &&
+               !g_applying && !g_applying_world_tool && in_space() && connected()) {
+        // BUG-1646: sync Planet Buster detonation/finish and Monolith uplift on non-protected planets.
+        uint32_t pid = active_planet_id_now();
+        if (pid && !spacerivals::is_protected_homeworld_planet(pid)) {
+            uint8_t op = msg == kMsgBusterDetonate ? SW_BUSTER_DET
+                       : msg == kMsgBusterFinish   ? SW_BUSTER_FIN
+                                                   : SW_MONOLITH;
+            net::Writer w;
+            w.u8(op);
+            w.u32(pid);
+            float pos[3] = {0, 0, 0};
+            if (msg == kMsgMonolithUplift && m && !IsBadReadPtr(m, 0x2C)) {
+                const uint8_t* xf = (const uint8_t*)(uintptr_t)m[10];
+                if (xf && !IsBadReadPtr(xf, 0x10))
+                    memcpy(pos, xf + 4, 12);
+            }
+            w.f32(pos[0]); w.f32(pos[1]); w.f32(pos[2]);
+            send(K_SUPERWEAPON, w);
+            g_sw_tx++;
+        }
     }
-    return o_ToolMsg(self, msg, m);
+    bool r = o_ToolMsg(self, msg, m);
+    if (msg == kMsgEcoMutate && !g_applying && !g_applying_world_tool && in_space() && connected())
+        spaceext::sync_eco_active_planet_now(); // BUG-1669: Eco Mutation rewrites planetRec+0xBC/+0xD0
+    return r;
 }
 
 static bool SK_THISCALL h_ToolHit(void* self, void* tool, const float* pos, int hit, int x)
@@ -3230,6 +3466,92 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         }
         break;
     }
+    case K_SUPERWEAPON: {
+        uint8_t op = r.u8();
+        uint32_t pid = r.u32();
+        float pos[3] = {r.f32(), r.f32(), r.f32()};
+        if (!r.ok() || !pid || !net::finite3(pos) || spacerivals::is_protected_homeworld_planet(pid))
+            break;
+        g_sw_rx++;
+        uint32_t cur_pid = (in_space() && a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
+        if (op == SW_GENESIS) {
+            if (cur_pid == pid && a_StartGenesis) {
+                if (void* hl = active_high_lod()) {
+                    callguard::Hold guard(g_applying_world_tool);
+                    thiscall<void>(a_StartGenesis, hl, pos);
+                }
+            }
+        } else if (op == SW_BUSTER_DET || op == SW_BUSTER_FIN) {
+            if (cur_pid == pid && o_ToolMsg && g_tool_listener) {
+                callguard::Hold guard(g_applying_world_tool);
+                callguard::Hold app(g_applying);
+                uint32_t dummy[11] = {};
+                o_ToolMsg(g_tool_listener, op == SW_BUSTER_DET ? kMsgBusterDetonate : kMsgBusterFinish, dummy);
+            } else if (op == SW_BUSTER_FIN) {
+                void* rec = planet_record_checked(pid);
+                if (rec && skg::readable(rec, 0x30))
+                    F<uint32_t>(rec, 0x2C) |= 0x4u; // mark planet destroyed off-planet
+            }
+        } else if (op == SW_MONOLITH) {
+            void* star = star_record(pid & 0xFFFFFFu);
+            if (star && skg::readable(star, 0x60))
+                F<uint32_t>(star, 0x5C) |= 0x8u; // monolith flag on star
+            if (cur_pid == pid) {
+                void* sg = (a_SpaceGamePtr && skg::readable((void*)a_SpaceGamePtr, 4)) ? *(void**)a_SpaceGamePtr : nullptr;
+                void* p = a_ActivePlanet ? cdecl_call<void*>(a_ActivePlanet) : nullptr;
+                if (sg && p && a_StartMonolith) {
+                    callguard::Hold guard(g_applying_world_tool);
+                    thiscall<void>(a_StartMonolith, sg, p);
+                }
+            } else if (g_pending_monoliths.size() < 64) {
+                g_pending_monoliths[pid] = {pos[0], pos[1], pos[2]};
+            }
+        }
+        break;
+    }
+    case K_PLACE_OBJECT: {
+        QueuedPlaceObj q;
+        q.op = r.u8();
+        q.planet = r.u32();
+        q.prop_id = r.u32();
+        if (!r.ok() || !q.planet)
+            break;
+        if (q.op == PO_BUILDING || q.op == PO_UBER_TURRET) {
+            q.pos[0] = r.f32(); q.pos[1] = r.f32(); q.pos[2] = r.f32();
+            q.scale = r.f32();
+            if (!r.ok() || !net::finite3(q.pos) || !std::isfinite(q.scale))
+                break;
+            if (q.op == PO_BUILDING && q.prop_id == kPropWildlifeSanctuary) {
+                void* rec = planet_record_checked(q.planet);
+                if (rec && skg::readable(rec, 0x30))
+                    F<uint32_t>(rec, 0x2C) |= 0x800u; // immediately flag Wildlife Sanctuary off-planet too
+            }
+        } else if (q.op == PO_TERRAIN_STAMP || q.op == PO_SANCTUARY) {
+            if (r.left() < 0x38)
+                break;
+            memcpy(q.xf, r.cur(), 0x38);
+            r.skip(0x38);
+            if (!r.ok())
+                break;
+            if (q.op == PO_SANCTUARY) {
+                void* rec = planet_record_checked(q.planet);
+                if (rec && skg::readable(rec, 0x30))
+                    F<uint32_t>(rec, 0x2C) |= 0x800u;
+            }
+        } else {
+            break;
+        }
+        g_po_rx++;
+        uint32_t cur_pid = (in_space() && a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
+        if (cur_pid == q.planet) {
+            apply_place_obj_now(q);
+        } else {
+            auto& vec = g_pending_place_objs[q.planet];
+            if (vec.size() < 32 && g_pending_place_objs.size() < 128)
+                vec.push_back(q);
+        }
+        break;
+    }
     case K_ESCORT_STATE:
         squadron::on_escort_state(origin, r);
         break;
@@ -3374,6 +3696,7 @@ void tick(double now)
     terrain_hold_tick(now); // BUG-0900
     tut_sync_tick(now);     // BUG-1559
     adv_mission_tick();     // BUG-1630
+    world_tools_tick();     // BUG-1646 / BUG-1666: apply queued off-planet buildings/monoliths on landing
     for (auto it = g_partner_down.begin(); it != g_partner_down.end();)
         it = now > it->second + 2 ? g_partner_down.erase(it) : std::next(it);
     // a disabled partner here: a beacon on its ship
@@ -3425,6 +3748,8 @@ void on_session_end()
     g_star_species_cache.clear();
     g_star_species_pending.clear();
     g_star_species_epoch = 0;
+    g_pending_place_objs.clear();
+    g_pending_monoliths.clear();
     g_gifts_out.clear(); // unanswered gifts most likely arrived (only a failure is answered); g_gifts_owed stays
     g_gifts_held.clear();
     g_gift_hold = g_gift_noroom = false;
@@ -3542,6 +3867,17 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
         H->hook_create(M, (void*)th, (void*)h_ToolHit, (void**)&o_ToolHit);
     if (uintptr_t sc = S("Terrain::cTerrainSphere::SetColors"))
         H->hook_create(M, (void*)sc, (void*)h_SetColors, (void**)&o_SetColors);
+    a_SpaceGamePtr = S("Simulator::cSimulatorSpaceGame::ptr");
+    a_StartGenesis = S("SporeCoop::cSimPlanetHighLOD_StartGenesis");
+    a_StartMonolith = S("SporeCoop::cSimulatorSpaceGame_StartMonolithUplift");
+    if (uintptr_t gh = S("Simulator::cGenesisDeviceToolStrategy::OnHit"))
+        H->hook_create(M, (void*)gh, (void*)h_GenesisHit, (void**)&o_GenesisHit);
+    if (uintptr_t gu = S("SporeCoop::cSimPlanetHighLOD_UpdateGenesis"))
+        H->hook_create(M, (void*)gu, (void*)h_GenesisUpdate, (void**)&o_GenesisUpdate);
+    if (uintptr_t pb = S("SporeCoop::Planet_PlaceBuilding"))
+        H->hook_create(M, (void*)pb, (void*)h_PlaceBldg, (void**)&o_PlaceBldg);
+    if (uintptr_t pu = S("SporeCoop::Planet_PlaceUberTurret"))
+        H->hook_create(M, (void*)pu, (void*)h_PlaceUber, (void**)&o_PlaceUber);
     H->log(M, SK_INFO, "space co-op: rescue %s, jump %s, missions %s, terraform %s, cargo %s",
            a_AddHealth && a_Destroyed ? "on" : "off", a_TravelSystem && a_GetStarRecord ? "on" : "off",
            a_SetState ? "on" : "off", a_TerraA ? "on" : "off", a_CreateTrading && a_Trading ? "on" : "off");

@@ -91,10 +91,14 @@ inline constexpr bool should_block_ally_mission(bool fix, bool is_raid, bool is_
                                                 uint32_t giver_pol, uint32_t target_pol, uint32_t my_pol,
                                                 bool giver_is_ally_mirror, bool target_is_ally_mirror)
 {
-    if (!fix || is_raid || is_adv || rivals)
+    if (!fix || is_raid || is_adv)
         return false;
-    if (is_event && giver_is_ally_mirror)
-        return true; // suppress false vanilla eco-disaster / event alerts from partner mirror empires
+    // BUG-1635 / BUG-1646: never allow synthetic partner mirror empires to originate missions or events
+    // (prevents local mirror pol ID leaks over K_MISSION_CLAIM / K_MISSION and false eco-disaster alerts).
+    if (giver_is_ally_mirror)
+        return true;
+    if (rivals)
+        return false;
     if (!is_event && target_is_ally_mirror && giver_pol != 0 && giver_pol != 0xFFFFFFFFu &&
         giver_pol != target_pol && giver_pol != my_pol)
         return true; // block AI empires from assigning war/capture quests targeting an allied partner's colonies
