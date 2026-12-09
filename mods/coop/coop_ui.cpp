@@ -1390,13 +1390,13 @@ static void build_dialog()
             A.lineage_toggle();
         g_dirty = true;
     });
-    D.space_btn = add_button(L, "space", {580, 66, 720, 98}, T("Space >", "Космос >"), [] {
+    D.space_btn = add_button(L, "space", {520, 66, 720, 98}, T("Space >", "Космос >"), [] {
         g_space_page = true;
         g_rivals_page = false;
         g_dirty = true;
     });
-    // WP-R1 (BUG-0794): dedicated Rivals / Race page button in the lobby top bar (right of centered CO-OP LOBBY title)
-    D.rivals_btn = add_button(L, "rivals", {580, 66, 720, 98}, T("Rivals >", "Соперники >"), [] {
+    // WP-R1 (BUG-0794): dedicated Rivals / Race page button in the lobby top bar (200 px wide so RU "Соперники >" fits on one line)
+    D.rivals_btn = add_button(L, "rivals", {520, 66, 720, 98}, T("Rivals >", "Соперники >"), [] {
         g_rivals_page = true;
         g_space_page = false;
         g_settings_page = false;
@@ -3664,6 +3664,7 @@ void open_for_vote()
 }
 
 bool hide_ip() { return g_hide_ip; }
+bool mask_ip_now() { return g_hide_ip_fix && (g_hide_ip || g_vote_auto_open); }
 
 void set_hide_ip(bool on)
 {

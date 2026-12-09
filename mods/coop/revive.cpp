@@ -14,6 +14,7 @@
 #include "fixes.h"
 #include "game.h"
 #include "give_up.h"
+#include "i18n.h"
 #include "lifecycle.h"
 #include "modes.h"
 #include "net/interp.h"
@@ -38,6 +39,9 @@ COOP_FIX("creature.revive_hold", "BUG-1472", g_hold_fix,
 static bool g_own_price_fix = true;
 COOP_FIX("creature.revive_debt", "BUG-1472", g_own_price_fix,
          "creature, creature.revive: a downed player who is not revived pays its own price (10 % of its own DNA, or a debt on its bar under own progress), not the host");
+static bool g_cooldown_fix = true;
+COOP_FIX("creature.revive_cooldown", "BUG-1632", g_cooldown_fix,
+         "creature, creature.revive: after being revived, a per-player cooldown prevents infinite chain-reviving");
 
 static const SkHost* H;
 static SkMod* M;
@@ -49,7 +53,7 @@ static uint32_t g_serial;       // the knockout numbers of this game (counting u
 static uint32_t g_local_id;     // the knockout of g_body (kept after a death until the host's verdict)
 static net::Vec3 g_anchor;      // where it fell
 static net::Quat g_facing;
-static double g_local_start, g_last_request, g_protect_until, g_test_give_up, g_give_up_sent;
+static double g_local_start, g_last_request, g_protect_until, g_revive_cd_until, g_cd_note_at, g_test_give_up, g_give_up_sent;
 // PR #214's kill_retries: a verdict "not revived" while the game takes no damage (a caption that pauses the game, the
 // brain upgrade's: the lethal hit did nothing on its lane D, 2026-11-20): held still, the hit again every second
 static void* g_kill_body;
@@ -69,7 +73,7 @@ struct Remote {
 static std::vector<Remote> g_remote;
 // ---- tests (coop.revive)
 static uint32_t g_downs, g_revives, g_expired, g_gave_up, g_died_other, g_wipes, g_blows_held, g_requests, g_lines_sent,
-    g_lines_rx, g_lines_bad, g_results_rx, g_self_ended, g_kill_retries, g_old_refused;
+    g_lines_rx, g_lines_bad, g_results_rx, g_self_ended, g_kill_retries, g_old_refused, g_cd_skips;
 static Verdict g_last_verdict; // the last verdict on this game's own knockout
 static Price g_last_charge;    // host: the last price charged (anybody's)
 static std::string g_last = "-";
@@ -131,6 +135,8 @@ static void forget()
     g_body = nullptr;
     g_local_id = 0;
     g_protect_until = 0;
+    g_revive_cd_until = 0;
+    g_cd_note_at = 0;
     g_test_give_up = 0;
     g_kill_body = nullptr;
     g_kill_serial = 0;
@@ -215,12 +221,16 @@ static void resolve(const Verdict& v)
     if (!body || game::avatar() != body || !in_creature() || !alive(body))
         return; // (it died another way meanwhile: the game's death is done)
     if (v.result == R_REVIVED) {
+        const double now = H->time_seconds();
         game::set_health(body, std::max(1.f, game::max_health(body) * kUpHealth));
-        g_protect_until = H->time_seconds() + kProtectS;
+        g_protect_until = now + kProtectS;
+        if (g_cooldown_fix)
+            g_revive_cd_until = now + kCooldownS;
         if (C.feed)
-            C.feed("You are back on your feet.");
+            C.feed(i18n::tr("You are back on your feet."));
         return;
     }
+    g_revive_cd_until = 0; // actual death clears the cooldown for the fresh respawn
     game::apply_damage(body, 1e6f, 0, nullptr); // the game's own death: the caption, the respawn at the nest
     if (alive(body)) { // the game takes no damage now (a pausing caption): again until it does
         g_kill_body = body;
@@ -279,15 +289,25 @@ bool down_now(void* avatar, float& damage)
     in.lethal = lethal(damage, game::health(avatar));
     if (!in.lethal || !in_creature() || avatar != game::avatar()) // (the common case: no partner list below)
         return false;
+    const double now = H->time_seconds();
     in.revive = true;
     in.partner_here = C.peers && !C.peers().empty();
     in.host_reads = is_host() || host_reads();
+    in.on_cooldown = on_cooldown(now, g_revive_cd_until, g_cooldown_fix);
     if (catch_hit(in) != Catch::Down) {
         if (in.partner_here && !in.host_reads)
             g_old_refused++; // an older host: the game's death, as before
+        else if (in.partner_here && in.host_reads && in.on_cooldown) {
+            g_cd_skips++;
+            int left = std::max(1, (int)std::ceil(cooldown_left(now, g_revive_cd_until, g_cooldown_fix)));
+            if (C.feed && now - g_cd_note_at > 1.5) {
+                g_cd_note_at = now;
+                C.feed(i18n::tr("Revive is on cooldown (") + std::to_string(left) + i18n::tr(" s left)"));
+            }
+            g_revive_cd_until = 0; // actual death clears the cooldown for the fresh respawn
+        }
         return false;
     }
-    const double now = H->time_seconds();
     if (++g_serial == 0)
         ++g_serial;
     g_body = avatar;
@@ -306,7 +326,7 @@ bool down_now(void* avatar, float& damage)
              C.sess->name_of(me()).c_str(), (int)kWindowS);
     note(b, true);
     if (C.feed)
-        C.feed("You are down: a partner standing next to you revives you. Hold G to give up.");
+        C.feed(i18n::tr("You are down: a partner standing next to you revives you. Hold G to give up."));
     H->log(M, SK_INFO, "revive: own creature down (knockout %u, hit %.1f on %.1f health)", g_local_id, hit, hp);
     if (is_host()) {
         g_watch[me()] = {g_local_id, true, now, -1, false};
@@ -769,6 +789,11 @@ std::string command(const std::vector<std::string>& a)
         g_test_give_up = H->time_seconds() + 5;
         return "give up asked\n";
     }
+    if (a.size() >= 3 && a[1] == "cd") { // tests (BUG-1632): set/clear revive cooldown remaining (seconds)
+        double s = std::clamp(atof(a[2].c_str()), 0.0, 300.0);
+        g_revive_cd_until = s > 0 ? H->time_seconds() + s : 0;
+        return "revive cd set\n";
+    }
     if (a.size() >= 2 && a[1] == "down") { // tests: a lethal hit on the own creature through the game's damage path
         void* av = game::avatar();
         if (!av)
@@ -782,15 +807,16 @@ std::string command(const std::vector<std::string>& a)
     void* av = game::avatar();
     char b[700];
     snprintf(b, sizeof b,
-             "revive: setting=%d hold=%d own_price=%d window=%.0fs is_down=%d knockout=%u left=%.1fs game_hp=%.2f "
+             "revive: setting=%d hold=%d own_price=%d window=%.0fs cd=%.0fs is_down=%d knockout=%u left=%.1fs game_hp=%.2f "
              "game_dead=%d debt=%.1f\n  downs=%u revives=%u expired=%u gave_up=%u died_other=%u wipes=%u blows_held=%u "
              "requests=%u lines_sent=%u lines_rx=%u lines_bad=%u results_rx=%u self_ended=%u kill_retries=%u "
-             "old_refused=%u\n  last_result=%u last_price_kind=%u last_price=%.1f charged_kind=%u charged=%.1f\n  last: %s\n",
-             (int)on(), (int)g_hold_fix, (int)g_own_price_fix, kWindowS, (int)down(), g_local_id,
+             "old_refused=%u cd_skips=%u\n  last_result=%u last_price_kind=%u last_price=%.1f charged_kind=%u charged=%.1f\n  last: %s\n",
+             (int)on(), (int)g_hold_fix, (int)g_own_price_fix, kWindowS,
+             cooldown_left(now, g_revive_cd_until, g_cooldown_fix), (int)down(), g_local_id,
              g_body ? std::max(0.0, g_local_start + kWindowS - now) : 0.0, av ? game::health(av) : -1.f,
              av ? (int)game::is_dead(av) : -1, own_progress::local_debt(), g_downs, g_revives, g_expired, g_gave_up,
              g_died_other, g_wipes, g_blows_held, g_requests, g_lines_sent, g_lines_rx, g_lines_bad, g_results_rx,
-             g_self_ended, g_kill_retries, g_old_refused, (unsigned)g_last_verdict.result,
+             g_self_ended, g_kill_retries, g_old_refused, g_cd_skips, (unsigned)g_last_verdict.result,
              (unsigned)g_last_verdict.price.kind, g_last_verdict.price.amount, (unsigned)g_last_charge.kind,
              g_last_charge.amount, g_last.c_str());
     std::string out = b;

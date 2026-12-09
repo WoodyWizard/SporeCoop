@@ -1110,7 +1110,19 @@ void SK_CDECL h_ExecInter(uint32_t* in, float dt)
     // interaction here to a plain contact push (1); the partner's own machine decides and sends MSG_CELL_HIT.
     if (in && in_cell() && avatar() && in[1] == avatar_idx() && in[2] != 1) {
         uint8_t* att = modes::cell_at(in[0]);
-        if (att && modes::cell_is_puppet(att)) {
+        bool att_puppet = att && modes::cell_is_puppet(att);
+        if (att_puppet) {
+            uint32_t k = in[2];
+            in[2] = 1;
+            o_ExecInter(in, dt);
+            in[2] = k;
+            return;
+        }
+        // BUG-1630: large predators swallowing the player avatar whole (kinds 9 / 10) bypass DamageCell / KillCell.
+        // Route through go_down() so knockout triggers instead of instant death (normal death still runs if on cooldown / alone).
+        if (cell_logic::ko_victim_swallow_block(g_fix_ko_swallow_victim, true, in[2], true, att_puppet) &&
+            go_down(avatar())) {
+            g_n.ko_victim_swallows_blocked++;
             uint32_t k = in[2];
             in[2] = 1;
             o_ExecInter(in, dt);
@@ -1140,6 +1152,10 @@ void SK_CDECL h_Swallow(uint8_t* eater, uint8_t* food, int type)
         }
         if (food == avatar() && eater && C.puppet_owner(eater) >= 0)
             return;
+    }
+    if (g_fix_ko_swallow_victim && in_cell() && food && food == avatar() && go_down(food)) {
+        g_n.ko_victim_swallows_blocked++;
+        return; // BUG-1630: defense-in-depth if SwallowWhole is reached directly on a knockout-eligible avatar
     }
     if (food && eater && in_cell() && is_guest() && eater == avatar() && g_host_of.count(F<uint32_t>(food, 0))) {
         g_swallowed[F<uint32_t>(food, 0)] = H->time_seconds();

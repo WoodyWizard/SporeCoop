@@ -6,6 +6,7 @@
 #include "actor_scope.h"
 #include "fixes.h"
 #include "history.h"
+#include "i18n.h"
 #include "creations.h"
 
 #include <algorithm>
@@ -627,12 +628,21 @@ static void send_act(uint16_t id, uint32_t type, uint32_t key = 0xFFFFFFFFu, flo
 // a social ability next to the engaged mirror: the avatar performs it (the game does nothing
 // without an NPC session) and the host counts it as a round of the NPC's social game
 static double g_last_act = -100; // when an action was last sent (the key poll and the bar's hook)
+static double g_away_social_note_at = -100;
 static bool act_index(int idx)
 {
     void* av = game::avatar();
     void* px = g_engaged >= 0 ? npc::proxy((uint16_t)g_engaged) : nullptr;
     if (!av || !px || net::dist(game::position(av), game::position(px)) > kActRange)
         return false;
+    if (host_away()) {
+        double now = H->time_seconds();
+        if (C.feed && now - g_away_social_note_at > 4.0) {
+            g_away_social_note_at = now;
+            C.feed(i18n::tr("Host is in the editor: wait until they return to socialize"));
+        }
+        return false;
+    }
     if (idx < 0 || !play_ability(av, idx))
         return false; // no such ability, cooling down or no energy
     void* a = ability(av, idx);
@@ -1998,9 +2008,10 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             own_progress::take_gain(dna, "friend");
         bool recruited_mine = mine && ok && dna == 0.f && npc::pack_owner_of(id) == C.sess->my_id();
         if (mine && C.feed)
-            C.feed(recruited_mine ? "Recruited into your pack!"
-                   : ok ? "Impressed! +" + std::to_string((int)(dna + 0.5f)) + (own ? " DNA" : " DNA for the pack")
-                        : "It does not want to socialize now");
+            C.feed(recruited_mine ? i18n::tr("Recruited into your pack!")
+                   : ok ? i18n::tr("Impressed! +") + std::to_string((int)(dna + 0.5f)) +
+                              i18n::tr(own ? " DNA" : " DNA for the pack")
+                        : i18n::tr("It does not want to socialize now"));
         if (mine && ok && id == g_meter_npc)
             meter_task(2, id);
         if (mine && g_engaged == id)

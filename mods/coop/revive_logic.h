@@ -37,6 +37,7 @@ constexpr float kReachM = 6.f;      // a reviving partner's distance
 constexpr double kHoldS = 1.5;      // how long the partner stays that close
 constexpr float kUpHealth = 0.4f;   // a revived creature gets up with 40 % of its maximum health
 constexpr double kProtectS = 2.0;   // after a revive: no hit for this long (the attacker is usually still there)
+constexpr double kCooldownS = 60.0; // BUG-1632: after being revived, no second knockout for this long (prevents infinite chain-reviving)
 constexpr double kWipeAfterS = 2.0; // everybody down this long: the party wipe (not one frame between two states)
 constexpr double kNoHostS = 10.0;   // a guest whose host never answered ends its own window this long after its end
 constexpr double kRequestS = 1.0;   // a downed guest repeats its request this often (the host may have missed it)
@@ -66,14 +67,23 @@ struct HitIn {
     bool revive = false;     // creature.revive on, in a session, the Creature stage, the own creature
     bool partner_here = false; // a partner plays in the same world (its creature in it, fresh)
     bool host_reads = true;  // a guest: its host reads MSG_RESCUE (creature 1.3); the host itself: true
+    bool on_cooldown = false; // BUG-1632: player was recently revived and revive cooldown is still active
 };
+inline bool on_cooldown(double now, double cd_until, bool fix)
+{
+    return fix && std::isfinite(now) && std::isfinite(cd_until) && cd_until > 0.0 && now < cd_until;
+}
+inline double cooldown_left(double now, double cd_until, bool fix)
+{
+    return on_cooldown(now, cd_until, fix) ? (cd_until - now) : 0.0;
+}
 inline Catch catch_hit(const HitIn& in)
 {
     if (!in.lethal)
         return Catch::Pass;
     if (in.pack)
         return Catch::Pack;
-    if (in.revive && in.partner_here && in.host_reads)
+    if (in.revive && in.partner_here && in.host_reads && !in.on_cooldown)
         return Catch::Down;
     return Catch::Pass;
 }

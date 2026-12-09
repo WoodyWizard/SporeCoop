@@ -71,6 +71,7 @@ def main():
         time.sleep(4)  # (invulnerable for a moment after a revive)
 
         # 3. both guests knocked out side by side: nobody revives anybody
+        carol.call('coop.pool ko_cd 0')  # BUG-1631: clear Carol's post-revive cooldown for the simultaneous-KO check
         rb, rc = num(pool(bob), 'revives') or 0, num(pool(carol), 'revives') or 0
         carol.call(f'coop.pool tp 2 0 {bid}')
         time.sleep(1)

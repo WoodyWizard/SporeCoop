@@ -161,6 +161,25 @@ inline bool ko_stale(double now, double refreshed, double left, bool fix, bool g
     return now - refreshed > std::max(kKoStale, l + kKoGrace);
 }
 
+// BUG-1630: large predators swallowing the player avatar whole (ExecuteInteraction kinds 9 / 10 with
+// victim == avatar) bypassed DamageCell / KillCell and killed immediately without triggering knockout.
+inline bool ko_victim_swallow_block(bool fix, bool in_cell, uint32_t kind, bool victim_is_avatar, bool att_is_puppet)
+{
+    return fix && in_cell && (kind == 9u || kind == 10u) && victim_is_avatar && !att_is_puppet;
+}
+
+// BUG-1631: per-player knockout cooldown after being revived in Cell Together mode so players standing
+// side by side cannot chain infinite revives while face-tanking predators.
+constexpr double kKoCooldown = 30.0;
+inline bool ko_on_cooldown(double now, double cd_until, bool fix)
+{
+    return fix && std::isfinite(now) && std::isfinite(cd_until) && cd_until > 0.0 && now < cd_until;
+}
+inline double ko_cooldown_left(double now, double cd_until, bool fix)
+{
+    return ko_on_cooldown(now, cd_until, fix) ? (cd_until - now) : 0.0;
+}
+
 // BUG-0160: a rotation matrix (row-major 3x3, a cell's +0x5C) as a quaternion. A zero or degenerate
 // matrix (a cell whose rotation is not written yet) gave (0, 0, 0.5, 0): the other side's
 // quat_to_mat drew the cell squashed to half its size. Fixed: the result is normalized, identity

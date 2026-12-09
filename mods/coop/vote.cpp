@@ -299,7 +299,7 @@ void start_vote(void* req, const std::string& text)
         return;
     }
     g_vote_action = nullptr;
-    g_vote_done = design_stage(game::mode_id()) ? "the editor opens" : "evolution starts";
+    g_vote_done = design_stage(game::mode_id()) ? i18n::tr("the editor opens") : i18n::tr("evolution starts");
     if (req)
         skg::vcall<int>(req, 1); // AddRef: kept until the vote ends
     g_vote = Vote{true, req, H->time_seconds(), text, 60, req ? skg::field<uint32_t>(req, 0xC) : 0u,
@@ -1063,15 +1063,16 @@ bool SK_CDECL h_Submit(void* req)
                 if (stage_end) { // BUG-1085: a stage start keeps the vote
                     g_stage_end_votes++;
                     LOG("evolution: the end of the Creature stage waits for the vote (BUG-1085)");
-                    start_vote(req, g_name + " wants to move on to the Tribe stage");
+                    start_vote(req, g_name + i18n::tr(" wants to move on to the Tribe stage"));
                 } else if (designs::outfit_texts(mode, editor)) // BUG-1156: the outfitter is no evolution
-                    start_vote(req, g_name + " wants to change the tribe's outfit");
+                    start_vote(req, g_name + i18n::tr(" wants to change the tribe's outfit"));
                 else if (mode == modes::kTribe && tribe_civ_editor(editor)) // BUG-1551: Tribe -> Civ graduation
-                    start_vote(req, g_name + " wants to move on to the Civilization stage");
+                    start_vote(req, g_name + i18n::tr(" wants to move on to the Civilization stage"));
                 else if (mode == modes::kCiv && editor == designs::kShipEditor) // BUG-1531: Civ -> Space launch
-                    start_vote(req, g_name + " wants to move on to the Space stage");
+                    start_vote(req, g_name + i18n::tr(" wants to move on to the Space stage"));
                 else
-                    start_vote(req, g_name + (design_stage(mode) ? " wants to edit a design (" : " wants to evolve (") +
+                    start_vote(req, g_name +
+                                        i18n::tr(design_stage(mode) ? " wants to edit a design (" : " wants to evolve (") +
                                         modes::mode_name(mode) + ")");
             }
             return false; // runs when the vote is over
@@ -1472,7 +1473,7 @@ void finish_vote(const char* why)
     if (g_vote_opened_ui)
         coop_ui::open(false);
     g_vote_opened_ui = false;
-    notice(g_vote_done + " (" + why + ")", -1);
+    notice(g_vote_done + " (" + i18n::tr(why) + ")", -1);
     if (g_vote_action) {
         // BUG-0404: vote_action_tick runs it at the busy gate
         g_vote_action_due = std::move(g_vote_action);

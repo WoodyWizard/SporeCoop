@@ -197,6 +197,23 @@ int main()
     debt();
     wire();
     old_peers();
+    // BUG-1632: per-player revive cooldown blocks immediate chain-revives while still allowing pack rescue
+    {
+        HitIn in;
+        in.lethal = in.revive = in.partner_here = in.host_reads = true;
+        in.on_cooldown = true;
+        CHECK(catch_hit(in) == Catch::Pass);
+        in.pack = true;
+        CHECK(catch_hit(in) == Catch::Pack);
+        in.pack = false;
+        in.on_cooldown = false;
+        CHECK(catch_hit(in) == Catch::Down);
+        CHECK(on_cooldown(100.0, 160.0, true));
+        CHECK(!on_cooldown(160.0, 160.0, true));
+        CHECK(!on_cooldown(100.0, 160.0, false));
+        CHECK(std::abs(cooldown_left(125.0, 160.0, true) - 35.0) < 1e-6);
+        CHECK(cooldown_left(170.0, 160.0, true) == 0.0);
+    }
     printf("revive_tests: %s\n", g_fail ? "FAIL" : "ok");
     return g_fail ? 1 : 0;
 }

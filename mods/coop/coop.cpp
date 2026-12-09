@@ -2074,12 +2074,19 @@ std::string ui_session_line()
 {
     char b[256];
     if (g_sess.role() == net::Role::Host)
-        snprintf(b, sizeof b, "Hosting on UDP port %u  -  %d/%d players  -  %s", g_sess.port(), (int)g_sess.players().size(),
-                 g_sess.max_players, autosave::saved_line().c_str()); // E2: when the host's game last saved
-    else if (g_sess.connected())
-        snprintf(b, sizeof b, "Connected to %s (%s)", g_sess.name_of(0).c_str(), g_sess.host_address().c_str());
-    else
-        snprintf(b, sizeof b, "Connecting to %s ...", g_sess.host_address().c_str());
+        snprintf(b, sizeof b, "%s %u  -  %d/%d %s  -  %s", i18n::tr("Hosting on UDP port"), g_sess.port(),
+                 (int)g_sess.players().size(), g_sess.max_players, i18n::tr("players"),
+                 autosave::saved_line().c_str()); // E2: when the host's game last saved
+    else {
+        // BUG-1572 / BUG-1633: mask raw host IP in the lobby header whenever streamer mode or vote auto-open is active
+        std::string addr = g_sess.host_address();
+        if (coop_ui::mask_ip_now() && !addr.empty())
+            addr = i18n::mask_ip_address(addr);
+        if (g_sess.connected())
+            snprintf(b, sizeof b, "%s%s (%s)", i18n::tr("Connected to "), g_sess.name_of(0).c_str(), addr.c_str());
+        else
+            snprintf(b, sizeof b, "%s%s ...", i18n::tr("Connecting to "), addr.c_str());
+    }
     return b;
 }
 

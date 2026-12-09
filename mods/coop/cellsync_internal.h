@@ -132,6 +132,8 @@ struct Counters {
     uint32_t leave_writes = 0, leave_dropped = 0; // BUG-0308: our pool work while the stage was left (off) / skipped (on)
     uint32_t rescale_origin_holds = 0; // BUG-1394: WorldScaleStep calls whose camera >1000 m was held at origin
     uint32_t pvp_out = 0, pvp_in = 0, pvp_relayed = 0, pvp_refused = 0; // BUG-0899: Cell friendly fire
+    uint32_t ko_victim_swallows_blocked = 0; // BUG-1630: swallow-whole interactions diverted to knockout
+    uint32_t ko_cd_skips = 0;                // BUG-1631: lethal hits during knockout cooldown -> normal death
 };
 
 struct Mirror {
@@ -350,6 +352,9 @@ extern bool g_fix_bodylevel;
 extern bool g_fix_guestbite;
 float world_scale();
 extern bool g_fix_ko_no_swallow;
+extern bool g_fix_ko_swallow_victim;
+extern bool g_fix_ko_cooldown;
+extern double g_ko_cd_until;
 extern double g_kodrop_until;
 extern double g_statehold_until;
 extern bool g_test_away;

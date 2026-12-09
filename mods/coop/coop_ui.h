@@ -153,6 +153,7 @@ void open_lobby(); // open on the lobby page (not the settings / space page): a 
 bool is_open();
 // BUG-1572: streamer mode (hide IP addresses in lobby, host hint, LAN list, and recent servers; persisted in coop.ini)
 bool hide_ip();
+bool mask_ip_now(); // true when streamer mode is on or lobby auto-opened for a vote
 void set_hide_ip(bool on);
 // BUG-0599: the window covers (x, y) (screen pixels of the game window): hide it for `secs` so that a click of the
 // mod there reaches the game's window under it (the "game saved" box's OK); false = not open or not there

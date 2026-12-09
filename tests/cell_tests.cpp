@@ -655,6 +655,20 @@ int main(int argc, char** argv)
     dna_nonneg();
     rescale_origin();
     friendly_fire();
+    // BUG-1630: predator swallow-whole targeting our avatar is routed through knockout
+    CHECK(ko_victim_swallow_block(true, true, 9, true, false));
+    CHECK(ko_victim_swallow_block(true, true, 10, true, false));
+    CHECK(!ko_victim_swallow_block(true, true, 1, true, false));
+    CHECK(!ko_victim_swallow_block(true, true, 9, false, false));
+    CHECK(!ko_victim_swallow_block(true, true, 9, true, true)); // puppets handled separately
+    CHECK(!ko_victim_swallow_block(false, true, 9, true, false));
+    // BUG-1631: per-player knockout cooldown after revive
+    CHECK(!ko_on_cooldown(10.0, 0.0, true));
+    CHECK(ko_on_cooldown(10.0, 40.0, true));
+    CHECK(!ko_on_cooldown(40.0, 40.0, true));
+    CHECK(!ko_on_cooldown(10.0, 40.0, false));
+    CHECK(std::abs(ko_cooldown_left(15.0, 40.0, true) - 25.0) < 1e-6);
+    CHECK(ko_cooldown_left(45.0, 40.0, true) == 0.0);
     if (g_fail) {
         printf("cell_tests: %d FAILED\n", g_fail);
         return 1;

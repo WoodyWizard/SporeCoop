@@ -184,6 +184,14 @@ float world_scale()
 // pair of our knocked-out avatar as a plain contact (kind 1, the push the game uses when the swallow refuses).
 bool g_fix_ko_no_swallow = true;
 COOP_FIX("cell.ko_no_swallow", "BUG-0746", g_fix_ko_no_swallow, "cell: a knocked-out cell does not swallow meat or a plant whole (interaction kinds 9 / 10), so it does not eat while it is down");
+bool g_fix_ko_swallow_victim = true;
+COOP_FIX("cell.ko_swallow_victim", "BUG-1630", g_fix_ko_swallow_victim,
+         "cell: predator swallow-whole interactions targeting the player trigger knockout instead of instant death");
+bool g_fix_ko_cooldown = true;
+COOP_FIX("cell.ko_cooldown", "BUG-1631", g_fix_ko_cooldown,
+         "cell: after being revived from a knockout, a cooldown prevents infinite chain-reviving");
+double g_ko_cd_until;
+static double g_ko_cd_note_at = -100.0;
 double g_kodrop_until; // tests (`coop.pool kodrop <s>`): MSG_CELL_KO ignored until then
 double g_statehold_until; // tests (`coop.pool statehold <s>`): MSG_CELL_STATE dropped until then (a dead link, BUG-0480)
 bool g_test_away; // tests (`coop.pool away 1|0`, host): the Cell messages are handled as in an editor
@@ -661,10 +669,21 @@ bool go_down(uint8_t* c)
     if (!g_downed && !settings::on(settings::kCellKnockout))
         return false;
     if (!g_downed) {
+        const double now = H->time_seconds();
+        if (cell_logic::ko_on_cooldown(now, g_ko_cd_until, g_fix_ko_cooldown)) {
+            g_n.ko_cd_skips++;
+            if (C.notice && now - g_ko_cd_note_at > 1.5) {
+                g_ko_cd_note_at = now;
+                int left = std::max(1, (int)std::ceil(cell_logic::ko_cooldown_left(now, g_ko_cd_until, g_fix_ko_cooldown)));
+                C.notice(i18n::tr("Revive is on cooldown (") + std::to_string(left) + i18n::tr(" s left)"));
+            }
+            g_ko_cd_until = 0; // actual death clears the cooldown for the fresh respawn
+            return false;
+        }
         if (nearest_partner(1e9f, nullptr, nullptr, true).empty())
             return false; // alone in the pool: the vanilla death
         g_downed = true;
-        g_down_since = H->time_seconds();
+        g_down_since = now;
         g_hold = 0;
         g_down_pos = pos_of(c);
         g_down_scale = world_scale();
@@ -702,6 +721,8 @@ static void downed_tick(uint8_t* a, double now, double dt)
         F<int>(a, kHp) = 3;
         F<float>(a, kOpacity) = 1.f;
         g_invuln_until = now + 2.0;
+        if (g_fix_ko_cooldown)
+            g_ko_cd_until = now + cell_logic::kKoCooldown;
         g_n.revives++;
         effect(a, "cell_hatch_ice");
         send_ko(KO_REVIVED, 0, 1);
@@ -1098,6 +1119,7 @@ void reset_knockout()
     g_hold = 0;
     g_down_since = 0;
     g_invuln_until = 0;
+    g_ko_cd_until = 0;
     g_ko.clear();
 }
 
@@ -2173,9 +2195,13 @@ std::string status()
     char sc[160]; // BUG-0927
     snprintf(sc, sizeof sc, "cell_send_centres: fix=%d tile_pass_behind=%.1f max=%.1f tile_passes=%u\n", (int)g_fix_send_centres,
              g_send_centre_lag, g_send_centre_lag_max, g_n.tile_passes);
-    char c1[200]; // 0.7.13 C1 (BUG-0798, 0799, 0821, 0827, 0835, 0792)
-    snprintf(c1, sizeof c1, "cell_c1: down_scale=%.4g ko_clouds_blocked=%u kills_resent=%u swallows_marked=%u spawn_slot=%d\n",
-             g_downed ? g_down_scale : 0.f, g_n.ko_clouds_blocked, g_n.kills_resent, g_n.swallows_marked, g_spawn_slot);
+    char c1[260]; // 0.7.13 C1 (BUG-0798, 0799, 0821, 0827, 0835, 0792) + BUG-1630/1631
+    snprintf(c1, sizeof c1,
+             "cell_c1: down_scale=%.4g ko_clouds_blocked=%u kills_resent=%u swallows_marked=%u spawn_slot=%d "
+             "ko_victim_swallows=%u ko_cd=%.0f ko_cd_skips=%u\n",
+             g_downed ? g_down_scale : 0.f, g_n.ko_clouds_blocked, g_n.kills_resent, g_n.swallows_marked, g_spawn_slot,
+             g_n.ko_victim_swallows_blocked,
+             cell_logic::ko_cooldown_left(H ? H->time_seconds() : 0.0, g_ko_cd_until, g_fix_ko_cooldown), g_n.ko_cd_skips);
     char pp[320]; // BUG-0958
     snprintf(pp, sizeof pp, "cell_partner_poison: fix=%d hurt_each_other=%d refused=%u taken=%u partner_clouds=%u last_hit=%s\n",
              (int)g_fix_partner_poison, (int)players_hurt_each_other(), g_n.partner_poison_refused, g_n.partner_poison_taken,
