@@ -607,6 +607,154 @@ static void test_should_guest_restart_for_new_run()
     CHECK(!should_guest_restart_for_new_run(0, false, -1, 0, 0));
 }
 
+static void test_actor_holding_flag_and_anim_batch()
+{
+    printf("adventure: kActorFlagHoldingItem & K_ACTOR_ANIMS ActorAnimBatch codec\n");
+    namespace wa = wire::adventure;
+    wa::RunHeader hdr{{{0x22334455u, 0x366A930Du, 0x408A0000u}}, 0xFEEDFACEu};
+
+    // ActorSample with kActorFlagHoldingItem and combined flags round-trips cleanly
+    {
+        wa::ActorBatch batch;
+        batch.hdr = hdr;
+        batch.time_ms = 5555;
+        wa::ActorSample s1;
+        s1.host_key = 101;
+        s1.marker_hash = 0x1111u;
+        s1.class_id = 0;
+        s1.hp = 100.f;
+        s1.max_hp = 100.f;
+        s1.flags = wa::kActorFlagHoldingItem;
+        wa::ActorSample s2 = s1;
+        s2.host_key = 102;
+        s2.flags = wa::kActorFlagDead | wa::kActorFlagHoldingItem;
+        batch.actors = {s1, s2};
+        check_roundtrip_and_prefixes(batch);
+
+        auto bytes = encode_msg(batch);
+        net::Reader r(bytes.data(), bytes.size());
+        wa::ActorBatch out;
+        CHECK(out.read(r));
+        CHECK(out.actors.size() == 2);
+        CHECK(out.actors[0].flags == wa::kActorFlagHoldingItem);
+        CHECK(out.actors[1].flags == (wa::kActorFlagDead | wa::kActorFlagHoldingItem));
+    }
+    // Unknown flag bit (4) rejected
+    {
+        wa::ActorSample bad;
+        bad.host_key = 103;
+        bad.class_id = 1;
+        bad.hp = 10.f;
+        bad.max_hp = 10.f;
+        bad.flags = 4;
+        auto bytes = encode_msg(bad);
+        net::Reader r(bytes.data(), bytes.size());
+        wa::ActorSample out;
+        CHECK(!out.read(r));
+    }
+
+    // K_ACTOR_ANIMS = 10 round-trip and strict prefix truncation checks
+    CHECK(wa::K_ACTOR_ANIMS == 10);
+    {
+        wa::ActorAnimBatch ab;
+        ab.hdr = hdr;
+        ab.anims = {
+            {1001u, 0xB31EB92Cu, 0, 1, -1},
+            {1002u, 0x731EA3EAu, 1, 0, 2},
+            {1003u, 0x12345678u, 2, 1, 0},
+        };
+        check_roundtrip_and_prefixes(ab);
+    }
+    // Oversized count (> 64) rejected
+    {
+        net::Writer w;
+        hdr.write(w);
+        w.u8(wa::kMaxActorAnimsPerBatch + 1);
+        net::Reader r(w.data.data(), w.data.size());
+        wa::ActorAnimBatch out;
+        CHECK(!out.read(r));
+    }
+    // Zero run_id rejected
+    {
+        wa::ActorAnimBatch bad;
+        bad.hdr = {hdr.mission, 0};
+        bad.anims = {{1001u, 0x1111u, 0, 1, -1}};
+        auto bytes = encode_msg(bad);
+        net::Reader r(bytes.data(), bytes.size());
+        wa::ActorAnimBatch out;
+        CHECK(!out.read(r));
+    }
+    // Malformed entry (how > 2, anim == 0, host_key == 0) rejected
+    for (int tc = 0; tc < 3; tc++) {
+        wa::ActorAnimBatch bad;
+        bad.hdr = hdr;
+        wa::ActorAnim e{1001u, 0x1111u, 0, 1, -1};
+        if (tc == 0)
+            e.how = 3;
+        else if (tc == 1)
+            e.anim = 0;
+        else
+            e.host_key = 0;
+        bad.anims = {e};
+        auto bytes = encode_msg(bad);
+        net::Reader r(bytes.data(), bytes.size());
+        wa::ActorAnimBatch out;
+        CHECK(!out.read(r));
+    }
+    // Full batch (64 anims) fits within net::kMaxPacket (1200 B)
+    {
+        wa::ActorAnimBatch full;
+        full.hdr = hdr;
+        for (uint8_t i = 0; i < wa::kMaxActorAnimsPerBatch; i++)
+            full.anims.push_back({1000u + i, 0xAA0000u + i, 0, 1, -1});
+        auto bytes = encode_msg(full);
+        constexpr size_t kUdpFrameOverhead = 31 + 3 + 1;
+        CHECK(bytes.size() + kUdpFrameOverhead <= 1200);
+    }
+}
+
+static void test_replay_detector_and_goal_clamp()
+{
+    printf("adventure: is_completed_drop_replay & HostJournal goal clamping\n");
+    using namespace adventure;
+    namespace wa = wire::adventure;
+
+    // Mid-act UncreditGoal decrement (e.g. dropping an item) must NEVER trigger a replay reset
+    CHECK(!is_completed_drop_replay(0, 0, 1, 0, false));
+    CHECK(!is_completed_drop_replay(0, 1, 2, 0, false));
+    CHECK(!is_completed_drop_replay(1, 0, 1, 1, false));
+    CHECK(!is_completed_drop_replay(1, 1, 2, 1, false));
+    CHECK(!is_completed_drop_replay(2, 0, 3, 2, false));
+
+    // Actual replay: act == 0 && completed == 0 && (prev journal_act > 0 || from_end)
+    CHECK(is_completed_drop_replay(0, 0, 2, 1, false));
+    CHECK(is_completed_drop_replay(0, 0, 1, 2, false));
+    CHECK(is_completed_drop_replay(0, 0, 1, 0, true));
+
+    // Non-drop does not trigger even if act == 0 && journal_act > 0
+    CHECK(!is_completed_drop_replay(0, 0, 0, 1, false));
+    CHECK(!is_completed_drop_replay(0, 0, -1, 1, false));
+
+    // Goal count/required sentinel clamping before commit_goal (e.g. 0xFFFFFFFF -> kMaxGoalCount)
+    wire::Key3 mission{{0xAAAABBBBu, 0x366A930Du, 0x408A0000u}};
+    HostJournal hj;
+    hj.start_run(mission, 0x42u, 0);
+    wa::GoalData sentinel{0, 0, 2, 7, 0, 0xFFFFFFFFu, 0, 0xFFFFFFFFu};
+    const JournalEntry* e = hj.commit_goal(sentinel);
+    CHECK(e != nullptr);
+    CHECK(e->goal.required == wa::kMaxGoalCount);
+    CHECK(e->goal.count == wa::kMaxGoalCount);
+
+    // Clamped Commit encodes and decodes cleanly through wire::adventure::Commit::read
+    wa::Commit msg{{mission, hj.run_id}, e->seq, e->goal};
+    auto bytes = encode_msg(msg);
+    net::Reader r(bytes.data(), bytes.size());
+    wa::Commit decoded;
+    CHECK(decoded.read(r));
+    CHECK(decoded.goal.required == wa::kMaxGoalCount);
+    CHECK(decoded.goal.count == wa::kMaxGoalCount);
+}
+
 int main()
 {
     test_marker_sig();
@@ -619,6 +767,8 @@ int main()
     test_unpaired_host_tracker();
     test_guest_journal_host_state_gate();
     test_should_guest_restart_for_new_run();
+    test_actor_holding_flag_and_anim_batch();
+    test_replay_detector_and_goal_clamp();
     printf(g_fail ? "adventure_tests: FAILED (%d)\n" : "adventure_tests: ALL OK\n", g_fail);
     return g_fail ? 1 : 0;
 }

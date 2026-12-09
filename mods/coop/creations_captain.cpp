@@ -506,6 +506,32 @@ Key host_captain_orig(const Key& k)
     return h.instance && !is_remapped_host_key(h) ? h : Key{};
 }
 
+bool is_host_captain_key(const Key& k)
+{
+    if (!k.instance)
+        return false;
+    auto matches = [&](const Key& ref) -> bool {
+        if (!ref.instance)
+            return false;
+        if (k.instance == ref.instance)
+            return true;
+        Key loc = local_species(ref);
+        return loc.instance && k.instance == loc.instance;
+    };
+    if (matches(g_host_cap_last) || matches(g_host_cap_want) || matches(g_host_cap_orig))
+        return true;
+    if (g_host_cap_applied.instance && k.instance == g_host_cap_applied.instance)
+        return true;
+    if (is_remapped_host_key(k)) {
+        Key orig = host_captain_orig(k);
+        if (orig.instance && (matches(orig) || orig == g_host_cap_last || orig == g_host_cap_want))
+            return true;
+    }
+    if (auto it = g_copies.find(0); it != g_copies.end() && it->second.orig.instance && matches(it->second.orig))
+        return true;
+    return false;
+}
+
 static void apply_host_space_captain()
 {
     if (is_host() || g_host_cap_saving || game::mode_id() != modes::kSpace)

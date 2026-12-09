@@ -49,6 +49,9 @@ bool host_ai_targets_partners();
 // Called by npc.cpp damage_filter when in kScenario: returns false if damage was consumed/forwarded by adventure sync.
 bool damage_filter(void* creature, float& damage, int type, void* attacker);
 
+// Called by npc.cpp on_behaviour_anim: relays host scenario creature animations (e.g. attacks) to guests.
+void on_behaviour_anim(void* c, uint32_t anim, int how, int a, int b);
+
 // Console command handler for `coop.adventure` / `coop.adv`
 std::string command(const std::vector<std::string>& args);
 

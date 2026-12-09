@@ -1642,6 +1642,7 @@ static float g_anim_snap_quiet = 1.5f; // guest: no snapshot play this soon afte
 static void on_behaviour_anim(void* c, uint32_t anim, int how, int a, int b)
 {
     tribe::on_behaviour_anim(c, anim, how, a, b); // BUG-0569: a member's (its own checks)
+    adventure::on_behaviour_anim(c, anim, how, a, b);
     if (!is_host() || !npc_stage())
         return;
     HostNpc* it = hn_of(c);

@@ -20,6 +20,9 @@ constexpr uint8_t kMaxDeaths = 64;
 constexpr float kMaxHitDamage = 1000000.f;
 constexpr float kMaxHealth = 10000000.f;
 constexpr uint8_t kActorFlagDead = 1;
+constexpr uint8_t kActorFlagHoldingItem = 2;
+constexpr uint8_t kActorFlagsValid = kActorFlagDead | kActorFlagHoldingItem;
+constexpr uint8_t kMaxActorAnimsPerBatch = 64;
 
 enum Kind : uint8_t {
     K_HELLO = 0,   // guest -> host (R): announce presence in adventure + last applied journal seq
@@ -32,6 +35,7 @@ enum Kind : uint8_t {
     K_HIT = 7,      // guest -> host (R): guest captain hit on a paired host adventure creature
     K_ACTORS = 8,   // host -> guests (U): batch of host adventure creature states (<= 16, fits kMaxPacket 1200 B)
     K_HOST_ADV = 9, // host -> guests (R): host adventure invite/title for Quick Play join (BUG-1607)
+    K_ACTOR_ANIMS = 10, // host -> guests (U): batch of host adventure creature behaviour animations (<= 64)
 };
 
 constexpr size_t kMaxTitleLen = 96;
@@ -322,7 +326,7 @@ struct ActorSample {
         flags = r.u8();
         return r.ok() && host_key != 0 && class_id >= 0 && finite3(pos) && finite4(rot) && finite3(vel) &&
                std::isfinite(hp) && std::isfinite(max_hp) && hp >= 0.f && max_hp >= 0.f && hp <= kMaxHealth &&
-               max_hp <= kMaxHealth && (flags & ~kActorFlagDead) == 0;
+               max_hp <= kMaxHealth && (flags & ~kActorFlagsValid) == 0;
     }
 };
 
@@ -385,6 +389,67 @@ struct HostAdventure {
         mission = get_key(r);
         title = r.str8();
         return r.ok() && active <= 1u && title.size() <= kMaxTitleLen;
+    }
+};
+
+// One host adventure creature behaviour animation in K_ACTOR_ANIMS
+struct ActorAnim {
+    uint32_t host_key = 0;
+    uint32_t anim = 0;
+    uint8_t how = 0;
+    uint8_t a = 0;
+    int32_t b = 0;
+
+    void write(net::Writer& w) const
+    {
+        w.u32(host_key);
+        w.u32(anim);
+        w.u8(how);
+        w.u8(a);
+        w.u32((uint32_t)b);
+    }
+    bool read(net::Reader& r)
+    {
+        host_key = r.u32();
+        anim = r.u32();
+        how = r.u8();
+        a = r.u8();
+        b = (int32_t)r.u32();
+        return r.ok() && host_key != 0 && anim != 0 && how <= 2u;
+    }
+};
+
+// K_ACTOR_ANIMS (host -> guests, unreliable): batch of host adventure creature behaviour animations
+struct ActorAnimBatch {
+    RunHeader hdr;
+    std::vector<ActorAnim> anims;
+
+    void write(net::Writer& w) const
+    {
+        hdr.write(w);
+        uint8_t n = (uint8_t)(anims.size() < kMaxActorAnimsPerBatch ? anims.size() : kMaxActorAnimsPerBatch);
+        w.u8(n);
+        for (uint8_t i = 0; i < n; i++)
+            anims[i].write(w);
+    }
+    bool read(net::Reader& r)
+    {
+        anims.clear();
+        if (!hdr.read(r))
+            return false;
+        uint8_t n = r.u8();
+        if (!r.ok() || hdr.run_id == 0 || n > kMaxActorAnimsPerBatch)
+            return false;
+        anims.reserve(n);
+        for (uint8_t i = 0; i < n; i++) {
+            ActorAnim e;
+            if (!e.read(r)) {
+                anims.clear();
+                return false;
+            }
+            anims.push_back(e);
+        }
+        return true;
     }
 };
 

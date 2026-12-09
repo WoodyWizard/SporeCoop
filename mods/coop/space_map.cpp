@@ -623,6 +623,8 @@ void sync_colony_cities_now(uint32_t edited_planet)
 }
 static std::vector<uint32_t> g_restore;    // guest: the host's list, still to apply
 static bool g_restore_on;
+static double g_restore_wait_until = 0.0;
+static uint32_t g_restore_completed_epoch = 0;
 // guest (g_win.join): the Space world when it joined. The host's list arrives with the guest's first roster, which
 // may come from the guest's own world before the host's arrives (lab 20261104-100007: applied there, lost with
 // the load): it is applied once a world was loaded since the join (the host shares its world on every join)
@@ -641,6 +643,8 @@ static void roster_end()
     g_win.session_end(); // BUG-0195: the next session's join
     g_restore.clear();
     g_restore_on = false;
+    g_restore_wait_until = 0.0;
+    g_restore_completed_epoch = 0;
     g_restore_cities.clear(); // BUG-1151
     g_cities_sent_hash.clear();
     g_city_asm.clear();
@@ -778,17 +782,39 @@ SESSION_STATE("space_map_share_ser", nullptr, [] { g_kept_share_ser.clear(); },
               []() -> size_t { return g_kept_share_ser.size(); });
 
 // ---- the host keeps them in g_store, the guest restores in the window of g_win (space_kept.h, C5) ----
+static void seed_partner_cities_for(const std::string& key, uint8_t id, const std::vector<uint32_t>& planets,
+                                    bool overwrite)
+{
+    if (!spaceext::colony_cities_on() || key.empty() || id == 0 || id == spacekept::kNoId)
+        return;
+    auto it = g_cities.find(key);
+    if (it == g_cities.end())
+        return;
+    for (uint32_t p : planets) {
+        auto c = it->second.find(p);
+        if (c == it->second.end() || c->second.empty())
+            continue;
+        auto pit = g_partner_cities.find({id, p});
+        if (pit == g_partner_cities.end() || pit->second.empty() || (overwrite && pit->second != c->second)) {
+            g_partner_cities[{id, p}] = c->second;
+            spaceallies::on_partner_cities_updated(id, p);
+        }
+    }
+}
+
 static void send_kept(spacekept::Entry<std::vector<uint32_t>>& k)
 {
     if (spaceext::colony_cities_on()) // BUG-1151: each colony's cities first, so the restore has them
         for (auto& [key, e] : g_store.entries())
-            if (&e == &k)
+            if (&e == &k) {
+                seed_partner_cities_for(key, k.id, k.value, true);
                 if (auto it = g_cities.find(key); it != g_cities.end())
                     for (uint32_t p : k.value)
                         if (auto c = it->second.find(p); c != it->second.end()) {
                             send_cities(K_KEPT_COLONY, k.id, p, c->second);
                             g_cities_back++;
                         }
+            }
     wire::space_map::Kept m;
     m.to = k.id;
     m.planets = k.value;
@@ -810,6 +836,7 @@ static void kept_roster(uint8_t id)
         return;
     bool first = false;
     auto& k = g_store.bind(key, id, spaceext::name_of(id), true, &first);
+    seed_partner_cities_for(key, id, k.value, false);
     if (first && !k.value.empty()) { // this player's first roster since it joined/reloaded: its colonies back first
         g_kept_share_ser[id] = world::share_serial(id);
         send_kept(k);
@@ -871,6 +898,9 @@ static void host_disk_sync()
                             in.p += len;
                         }
                     }
+            for (auto& [key, e] : g_store.entries())
+                if (e.id != spacekept::kNoId && !e.value.empty())
+                    seed_partner_cities_for(key, e.id, e.value, false);
         }
     }
 }
@@ -927,10 +957,34 @@ static void kept_tick(double now)
         }
         return;
     }
-    g_win.joined(spaceext::in_space(), spaceext::world_epoch());
+    const uint32_t wep = spaceext::world_epoch();
+    g_win.joined(spaceext::in_space(), wep);
+    // Drain any late-arriving K_KEPT_COLONY blobs that finished assembling after K_KEPT restore finished.
+    if (spaceallies::should_drain_late_kept_cities(
+            g_restore_on, !g_restore_cities.empty(), spaceext::colony_cities_on(), spaceext::in_space(),
+            g_win.from_host(wep), g_restore_completed_epoch == wep && wep != 0,
+            g_keep_reload_fix && spacerivals::emigration_in_progress(),
+            g_restore_own_fix && own_world::space_other())) {
+        for (auto it = g_restore_cities.begin(); it != g_restore_cities.end();) {
+            uint32_t p = it->first;
+            std::string why = spaceext::colony_cities_apply(p, it->second);
+            if (why == "wait") {
+                ++it;
+                continue;
+            }
+            if (why.empty()) {
+                g_cities_applied++;
+                g_cities_sent_hash.erase(p);
+            } else {
+                g_cities_failed++;
+                H->log(M, SK_WARN, "space map: late cities of kept colony %08X not written: %s", p, why.c_str());
+            }
+            it = g_restore_cities.erase(it);
+        }
+    }
     // BUG-1151 / BUG-1578: my own colonies' cities (and Space Together shared colonies edited locally) to the host
     if (spaceext::colony_cities_on() && !g_restore_on && spaceext::in_space() &&
-        g_win.from_host(spaceext::world_epoch()) && now >= g_cities_next) {
+        g_win.from_host(wep) && now >= g_cities_next) {
         g_cities_next = now + 2.5;
         const Roster* me = roster_of(spaceext::my_id());
         const Roster* host = roster_of(0);
@@ -938,6 +992,8 @@ static void kept_tick(double now)
         bool shared_mode = !spaceext::rivals() && !spacerivals::active();
         if (me && host)
             for (auto& c : me->colonies) {
+                if (g_restore_cities.count(c.planet))
+                    continue;
                 bool is_host_col = std::any_of(host->colonies.begin(), host->colonies.end(),
                                                [&](const Colony& h) { return h.planet == c.planet; });
                 bool edited_shared = shared_mode && is_host_col && g_edited_shared_planets.count(c.planet) != 0;
@@ -954,7 +1010,7 @@ static void kept_tick(double now)
                     g_edited_shared_planets.erase(c.planet);
             }
     }
-    if (!g_restore_on || !spaceext::in_space() || spaceext::world_epoch() == g_win.join)
+    if (!g_restore_on || !spaceext::in_space() || wep == g_win.join)
         return;
     if (g_keep_reload_fix && spacerivals::emigration_in_progress())
         return; // BUG-1578: let Space Rivals finish homeworld emigration before restoring colonies & homeworld cities
@@ -962,6 +1018,15 @@ static void kept_tick(double now)
         g_restore_own_held++;
         return;
     }
+    bool any_missing_blob = false;
+    for (uint32_t p : g_restore)
+        if (!g_restore_cities.count(p)) {
+            any_missing_blob = true;
+            break;
+        }
+    if (spaceallies::should_wait_for_kept_cities(spaceext::colony_cities_on(), any_missing_blob, now,
+                                                 g_restore_wait_until))
+        return;
     std::vector<uint32_t> failed, wait;
     for (uint32_t p : g_restore) {
         std::string why = spaceext::colonize_own(p);
@@ -991,6 +1056,8 @@ static void kept_tick(double now)
     if (!g_restore.empty())
         return;
     g_restore_on = false;
+    g_restore_wait_until = 0.0;
+    g_restore_completed_epoch = wep;
     wire::space_map::KeptDone d;
     d.failed = std::move(failed);
     net::Writer w;
@@ -1019,6 +1086,7 @@ static void on_kept(uint8_t origin, net::Reader& r, bool done)
         return;
     g_restore = std::move(m.planets);
     g_restore_on = true;
+    g_restore_wait_until = H->time_seconds() + 2.5;
     g_cities_sent_hash.clear(); // BUG-1578: re-sync cities after restore completes
 }
 
@@ -1935,6 +2003,8 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
             } else if (g_keep_fix && m.to == spaceext::my_id()) {
                 if (take_part(0, m, blob))
                     g_restore_cities[m.planet] = std::move(blob);
+                else if (g_restore_on)
+                    g_restore_wait_until = std::max(g_restore_wait_until, H->time_seconds() + 1.5);
             }
         }
     }

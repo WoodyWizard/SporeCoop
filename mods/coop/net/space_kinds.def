@@ -20,7 +20,7 @@
 #define KIND(id, feature, name, dir)
 #endif
 
-FEATURE(spacecoop, 1, 9)    // rescue, raids, missions, terraforming, spice gifts
+FEATURE(spacecoop, 1, 9)    // rescue, raids, missions, terraforming, spice gifts (plus overflow 95..99)
 FEATURE(map, 10, 19)        // partner on the galaxy map, colonies roster
 FEATURE(contracts, 20, 29)  // co-op contracts
 FEATURE(diplomacy, 30, 39)  // shared relations with NPC empires
@@ -84,10 +84,13 @@ KIND(80, planets,   SPICE,         Host)
 KIND(81, planets,   SPICE_TAKEN,   Guest)
 KIND(82, planets,   STAR_GEN,      Any)
 KIND(83, planets,   STAR_SPECIES,  Host)
+KIND(84, planets,   SOLAR_ORBITS,  Any)
 KIND(85, badges,    BADGES,        Guest)
 KIND(86, badges,    BADGES_KEPT,   Host)
 KIND(87, badges,    BADGES_DONE,   Guest)
 KIND(90, eco,       ECO,           Any)
+KIND(95, spacecoop, ADV_MISSION,   Any)
+KIND(96, spacecoop, MISSION_CLAIM, Any)
 
 #undef FEATURE
 #undef KIND

@@ -37,6 +37,8 @@ struct State {
     double last_step = 0;  // BUG-0175: the time of the previous step (the nudge per second, not per frame)
     bool kinematic = false; // BUG-0360: a walking partner's puppet, walked and placed on its path (modes.cpp)
     net::Vec3 goal_dir;     // BUG-0360: the direction of the walk goal given to it
+    net::Vec3 goal_facing;  // facing direction last passed to game::walk_to (strafe/backpedal)
+    bool goal_was_walkto = false; // true when the last walk command targeted strafe/backpedal via game::walk_to
     PathTrack path;          // BUG-0361 / BUG-0394: path_update
     net::Vec3 placed_to;    // BUG-0361 (walk_place): where it was placed last frame
     uint32_t place_lost = 0; // BUG-0361: frames the game did not keep that place (a teleport with the mark then)
@@ -363,10 +365,40 @@ inline void walk_place(void* p, const net::Vec3& pos_in, const net::Quat& rot, c
         if (!o.speed_after_goal)
             game::set_speed(p, walk_sp);
         net::Vec3 hd{vel.x / sp, vel.y / sp, vel.z / sp};
+        // Creature local +Y forward axis from orientation quaternion (column 1 of rotation matrix).
+        net::Vec3 fwd{2.f * (rot.x * rot.y - rot.w * rot.z),
+                      1.f - 2.f * (rot.x * rot.x + rot.z * rot.z),
+                      2.f * (rot.y * rot.z + rot.w * rot.x)};
+        float fl = speed(fwd);
+        bool have_fwd = (fl > 1e-3f && std::isfinite(fl));
+        if (have_fwd) {
+            fwd = {fwd.x / fl, fwd.y / fl, fwd.z / fl};
+            float pr = speed(pos);
+            if (pr > 1.f) {
+                net::Vec3 up{pos.x / pr, pos.y / pr, pos.z / pr};
+                float fu = fwd.x * up.x + fwd.y * up.y + fwd.z * up.z;
+                net::Vec3 ft{fwd.x - fu * up.x, fwd.y - fu * up.y, fwd.z - fu * up.z};
+                float ftl = speed(ft);
+                if (ftl > 1e-3f)
+                    fwd = {ft.x / ftl, ft.y / ftl, ft.z / ftl};
+            }
+        }
+        float align = have_fwd ? (hd.x * fwd.x + hd.y * fwd.y + hd.z * fwd.z) : 1.f;
+        bool want_walkto = have_fwd && align < 0.7f;
         float dot = hd.x * ds.goal_dir.x + hd.y * ds.goal_dir.y + hd.z * ds.goal_dir.z;
-        if (!was || (now - ds.last_cmd > o.min_gap && dot < o.turn_dot) || now - ds.last_cmd > o.max_gap) {
-            game::move_to(p, {pos.x + hd.x * o.goal_ahead, pos.y + hd.y * o.goal_ahead, pos.z + hd.z * o.goal_ahead}, 0.3f);
+        float fdot = want_walkto
+                         ? (fwd.x * ds.goal_facing.x + fwd.y * ds.goal_facing.y + fwd.z * ds.goal_facing.z)
+                         : 1.f;
+        bool mode_changed = (want_walkto != ds.goal_was_walkto);
+        if (!was || mode_changed ||
+            (now - ds.last_cmd > o.min_gap && (dot < o.turn_dot || (want_walkto && fdot < o.turn_dot))) ||
+            now - ds.last_cmd > o.max_gap) {
+            net::Vec3 goal_pos{pos.x + hd.x * o.goal_ahead, pos.y + hd.y * o.goal_ahead, pos.z + hd.z * o.goal_ahead};
+            if (!want_walkto || !game::walk_to(p, goal_pos, fwd, 0.3f))
+                game::move_to(p, goal_pos, 0.3f);
             ds.goal_dir = hd;
+            ds.goal_facing = fwd;
+            ds.goal_was_walkto = want_walkto;
             ds.last_cmd = now;
             ds.goals++;
         }
@@ -446,6 +478,7 @@ inline void walk_end(void* p, const net::Vec3& pos, State& ds, double now)
     if (!ds.kinematic)
         return;
     ds.kinematic = false;
+    ds.goal_was_walkto = false;
     game::move_to(p, pos, 0.3f);
     ds.last_cmd = now;
 }

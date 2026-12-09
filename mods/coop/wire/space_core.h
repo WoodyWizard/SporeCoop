@@ -42,20 +42,30 @@ struct Raid {
 };
 
 // K_MISSION 3 (any): f32 the mission's money reward, u8 n, n x key: its reward tools, optional trailing u32 mission_id
-// (BUG-1539; older readers stop after the tools, older senders read as 0). Refused (as before): fewer bytes than the n
-// keys need.
+// (BUG-1539; older readers stop after the tools, older senders read as 0), and optional trailing u32 owner_pol,
+// u32 source_planet, u32 mission_flags (space 1.9: NPC empire quest completion sync; older 1.8 senders read as 0).
+// Refused (as before): fewer bytes than the n keys need.
 struct Mission {
     float reward = 0;
     std::vector<Key3> tools;
     uint32_t mission_id = 0;
+    uint32_t owner_pol = 0;
+    uint32_t source_planet = 0;
+    uint32_t mission_flags = 0;
     void write(net::Writer& w) const
     {
         w.f32(reward);
         w.u8((uint8_t)tools.size());
         for (auto& k : tools)
             put_key(w, k);
-        if (mission_id)
+        bool has_ext = (owner_pol != 0 || source_planet != 0 || mission_flags != 0);
+        if (mission_id || has_ext)
             w.u32(mission_id);
+        if (has_ext) {
+            w.u32(owner_pol);
+            w.u32(source_planet);
+            w.u32(mission_flags);
+        }
     }
     bool read(net::Reader& r)
     {
@@ -63,12 +73,20 @@ struct Mission {
         uint8_t n = r.u8();
         tools.clear();
         mission_id = 0;
+        owner_pol = 0;
+        source_planet = 0;
+        mission_flags = 0;
         if (!r.ok() || r.left() < (size_t)n * 12)
             return false; // cut: no notice, no tools
         for (int i = 0; i < n; i++)
             tools.push_back(get_key(r));
         if (r.ok() && r.left() >= 4)
             mission_id = r.u32();
+        if (r.ok() && r.left() >= 12) {
+            owner_pol = r.u32();
+            source_planet = r.u32();
+            mission_flags = r.u32();
+        }
         return r.ok();
     }
 };
@@ -152,6 +170,55 @@ struct Colour {
         a = r.u32();
         b = r.u32();
         return r.ok();
+    }
+};
+
+// K_ADV_MISSION 95 (any): Space Galactic Adventure mission (cAdventureMission) accepted from an NPC empire
+struct AdvMission {
+    uint32_t mission_id = 0;
+    uint32_t owner_empire = 0;
+    uint32_t owner_planet = 0;
+    uint32_t target_planet = 0;
+    uint32_t scenario_id = 0;
+    void write(net::Writer& w) const
+    {
+        w.u32(mission_id);
+        w.u32(owner_empire);
+        w.u32(owner_planet);
+        w.u32(target_planet);
+        w.u32(scenario_id);
+    }
+    bool read(net::Reader& r)
+    {
+        mission_id = r.u32();
+        owner_empire = r.u32();
+        owner_planet = r.u32();
+        target_planet = r.u32();
+        scenario_id = r.u32();
+        return r.ok() && mission_id != 0 && target_planet != 0 && scenario_id != 0;
+    }
+};
+
+// K_MISSION_CLAIM 96 (any): active NPC empire quest claim/release on source_planet so allies do not take duplicate quests
+struct MissionClaim {
+    uint32_t owner_pol = 0;
+    uint32_t source_planet = 0;
+    uint32_t mission_id = 0;
+    uint8_t claimed = 0;
+    void write(net::Writer& w) const
+    {
+        w.u32(owner_pol);
+        w.u32(source_planet);
+        w.u32(mission_id);
+        w.u8(claimed ? 1u : 0u);
+    }
+    bool read(net::Reader& r)
+    {
+        owner_pol = r.u32();
+        source_planet = r.u32();
+        mission_id = r.u32();
+        claimed = r.u8();
+        return r.ok() && owner_pol != 0 && source_planet != 0 && claimed <= 1u;
     }
 };
 

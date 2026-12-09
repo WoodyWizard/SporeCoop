@@ -101,9 +101,12 @@ static uintptr_t a_ScenarioObjectActSetup;
 static uintptr_t a_ScenarioModePtr;
 static uintptr_t a_ScenarioRequestReset;
 static uintptr_t a_StateManagerGet;
+static uintptr_t a_DropItem;
 
 static bool g_adv_applying = false;
 CALL_GUARD("adventure.applying", g_adv_applying);
+static bool g_adv_applying_outcome = false;
+CALL_GUARD("adventure.applying_outcome", g_adv_applying_outcome);
 static int g_in_set_act = 0;
 CALL_GUARD_DEPTH("adventure.set_act", g_in_set_act);
 static bool g_in_damage_mirror = false;
@@ -158,6 +161,7 @@ struct HostActorSent {
     double sent_at = -1e9;
 };
 static std::unordered_map<uint32_t, HostActorSent> g_host_actors_sent; // host_key -> last sent
+static std::vector<wire::adventure::ActorAnim> g_adv_anim_out;         // host: per-frame creature animations to relay
 static double g_last_actor_send = -1e9;
 static double g_last_actor_full = -1e9;
 
@@ -175,6 +179,7 @@ struct DrivenActor {
     net::Vec3 last_pos{};
     net::Quat last_rot{0.f, 0.f, 0.f, 1.f};
     double last_rx = -1e9;
+    double last_drop_at = -1e9;
     bool death_mirrored = false;
 };
 static ActorPairing g_pairing;
@@ -366,6 +371,27 @@ static bool is_scenario_creature(void* c, void* av, void* av_herd, uint32_t& mar
     return read_scenario_identity(c, marker_hash, class_id);
 }
 
+// Returns the first non-null held item pointer in cCreatureBase hand slot vector [+0xE40..+0xE44]
+// (stride 0x24, held item pointer at slot+0x20), or nullptr if none.
+static void* creature_held_item(void* c)
+{
+    if (!c || !skg::readable(c, 0xE48))
+        return nullptr;
+    uint8_t* beg = skg::field<uint8_t*>(c, 0xE40);
+    uint8_t* end = skg::field<uint8_t*>(c, 0xE44);
+    if (!beg || !end || end <= beg)
+        return nullptr;
+    uintptr_t bytes = (uintptr_t)(end - beg);
+    if (bytes % 0x24u != 0 || bytes > 0x24u * 32u || !skg::readable(beg, bytes))
+        return nullptr;
+    for (uint8_t* slot = beg; slot < end; slot += 0x24u) {
+        void* item = skg::field<void*>(slot, 0x20);
+        if (item)
+            return item;
+    }
+    return nullptr;
+}
+
 static uint32_t next_nonzero_nonce(uint32_t& counter)
 {
     uint32_t t = net::now_ms();
@@ -468,6 +494,7 @@ static void reset_adventure_state(const char* why)
     g_local_bldg_deaths.clear();
     g_mirrored_bldg_deaths.clear();
     g_host_actors_sent.clear();
+    g_adv_anim_out.clear();
     g_pairing.reset();
     g_driven.clear();
     g_unpaired_hosts.reset();
@@ -543,9 +570,9 @@ static bool read_goal_row(void* pm, void* goal, uint32_t act, wire::adventure::G
     out.kind = skg::field<uint32_t>(gp, 0x24);
     out.target = skg::field<uint32_t>(gp, 0x28);
     out.secondary = skg::field<uint32_t>(gp, 0x2C);
-    out.required = skg::field<uint32_t>(gp, 0x30);
+    out.required = std::min(skg::field<uint32_t>(gp, 0x30), wire::adventure::kMaxGoalCount);
     out.object_id = 0;
-    out.count = (uint32_t)std::max(0, skg::field<int32_t>(gp, 0x04));
+    out.count = std::min((uint32_t)std::max(0, skg::field<int32_t>(gp, 0x04)), wire::adventure::kMaxGoalCount);
     return true;
 }
 
@@ -656,6 +683,7 @@ static void host_start_fresh_run(void* pm, int32_t act, int32_t state, const cha
     g_host_journal.start_run(m, next_nonzero_nonce(g_run_nonce), act >= 0 ? (uint32_t)act : 0u);
     g_host_visitors.clear();
     g_host_actors_sent.clear();
+    g_adv_anim_out.clear();
     g_buildings.clear();
     g_local_bldg_deaths.clear();
     g_mirrored_bldg_deaths.clear();
@@ -758,7 +786,9 @@ static void SK_THISCALL h_CreditGoal(void* play, void* goal, void* spatial1, voi
             o_CreditGoal(play, goal, spatial1, spatial2);
         return;
     }
-    if (g_adv_applying || g_in_set_act > 0 || !shared_enabled() || !connected() || !in_scenario()) {
+    // JumpToAct (0x00F1F3C0) sets play+0xEC = 1 while re-stepping intermediate acts 0..target-1: pass through natively.
+    const bool jumping_to_act = skg::readable(play, 0xED) && skg::field<uint8_t>(play, 0xEC) != 0;
+    if (g_adv_applying || g_in_set_act > 0 || jumping_to_act || !shared_enabled() || !connected() || !in_scenario()) {
         o_CreditGoal(play, goal, spatial1, spatial2);
         return;
     }
@@ -781,7 +811,8 @@ static void SK_THISCALL h_CreditGoal(void* play, void* goal, void* spatial1, voi
         o_CreditGoal(play, goal, spatial1, spatial2);
         int32_t after = skg::field<int32_t>(goal, 0x04);
         if (after > before) {
-            gd.count = (uint32_t)after;
+            gd.required = std::min(gd.required, wire::adventure::kMaxGoalCount);
+            gd.count = std::min((uint32_t)after, wire::adventure::kMaxGoalCount);
             if (const JournalEntry* e = g_host_journal.commit_goal(gd)) {
                 g_goals_sent++;
                 send_journal_entry(0, *e, true);
@@ -814,7 +845,8 @@ static void SK_THISCALL h_CreditGoal(void* play, void* goal, void* spatial1, voi
         s_hold_count = cur_count;
 
         // Hold non-defeat local credit and propose it to host (deduped so continuous triggers do not flood).
-        gd.count = (uint32_t)(cur_count + 1);
+        gd.required = std::min(gd.required, wire::adventure::kMaxGoalCount);
+        gd.count = std::min((uint32_t)std::max(0, cur_count + 1), wire::adventure::kMaxGoalCount);
         static uint32_t s_prop_run = 0, s_prop_act = 0, s_prop_slot = 0, s_prop_cnt = 0;
         static double s_prop_t = -10.0;
         bool dup = (s_prop_run == g_guest_journal.run_id && s_prop_act == gd.act && s_prop_slot == gd.slot &&
@@ -860,7 +892,9 @@ static void SK_THISCALL h_SetCurrentAct(void* play, int act, bool skip_setup)
         return;
 
     if (is_host()) {
-        if (g_in_restart_playmode > 0)
+        // JumpToAct(act > 0) calls SetCurrentAct(0..target-1, /*skip_setup=*/true) as intermediate steps before the
+        // final SetCurrentAct(target, false): ignore intermediate skip_setup calls so they never reset the host run.
+        if (g_in_restart_playmode > 0 || skip_setup)
             return;
         // Fallback replay detector: native Play Again calls SetCurrentAct(0, false) while state is 0..3.
         if (state >= 0 && state <= 3 && act == 0 && g_host_journal.active() &&
@@ -902,7 +936,7 @@ static void SK_THISCALL h_SetState(void* play, int state)
             o_SetState(play, state);
         return;
     }
-    if (g_adv_applying || !shared_enabled() || !connected() || !in_scenario()) {
+    if (g_adv_applying_outcome || !shared_enabled() || !connected() || !in_scenario()) {
         o_SetState(play, state);
         return;
     }
@@ -1141,6 +1175,8 @@ static void host_stream_actors(double now, int32_t state)
             float hp = game::health(obj);
             float mhp = game::max_health(obj);
             uint8_t flags = game::is_dead(obj) ? wire::adventure::kActorFlagDead : 0;
+            if (creature_held_item(obj) != nullptr)
+                flags |= wire::adventure::kActorFlagHoldingItem;
             if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) || !std::isfinite(q.x) ||
                 !std::isfinite(q.y) || !std::isfinite(q.z) || !std::isfinite(q.w) || !std::isfinite(v.x) ||
                 !std::isfinite(v.y) || !std::isfinite(v.z))
@@ -1504,6 +1540,14 @@ static void guest_drive_actors(double now, int32_t state, int32_t act)
             if (d.last_hp > 0.f && std::fabs(game::health(c) - d.last_hp) > 0.05f)
                 game::set_health(c, d.last_hp);
         }
+        // Release held item on guest NPC if host already dropped/gave it (rate-limited per actor to 1 Hz).
+        if (!game::is_dead(c) && a_DropItem && !(d.last_flags & wire::adventure::kActorFlagHoldingItem) &&
+            (now - d.last_drop_at) >= 1.0) {
+            if (void* held = creature_held_item(c)) {
+                skg::thiscall<bool>(a_DropItem, c, held, 0u, 0u);
+                d.last_drop_at = now;
+            }
+        }
         ++it;
     }
 
@@ -1568,9 +1612,8 @@ static void guest_journal_tick(double now, void* pm, int32_t state, int32_t act)
             kill_building_by_id(a.entry.object_id, a.entry.deaths);
         } else if (a.kind == GuestJournal::ActionKind::ApplyOutcome) {
             if (o_SetState) {
-                g_adv_applying = true;
+                callguard::Hold applying_outcome(g_adv_applying_outcome);
                 o_SetState(pm, (int)a.entry.outcome_state);
-                g_adv_applying = false;
                 g_outcomes_applied++;
                 H->log(M, SK_INFO, "adventure: guest applied host outcome=%u (seq=%u)", a.entry.outcome_state, a.seq);
             }
@@ -1708,6 +1751,8 @@ void on_message(uint8_t from, net::Reader& r)
             return;
         if (msg.hdr.mission != m || msg.hdr.run_id != g_guest_journal.run_id)
             return;
+        g_guest_journal.host_state = 3;
+        g_guest_journal.host_act = std::max(g_guest_journal.host_act, msg.goal.act);
         JournalEntry e;
         e.seq = msg.seq;
         e.kind = EntryKind::Goal;
@@ -1721,6 +1766,8 @@ void on_message(uint8_t from, net::Reader& r)
             return;
         if (msg.hdr.mission != m || msg.hdr.run_id != g_guest_journal.run_id)
             return;
+        g_guest_journal.host_state = 3;
+        g_guest_journal.host_act = std::max(g_guest_journal.host_act, msg.act);
         JournalEntry e;
         e.seq = msg.seq;
         e.kind = EntryKind::Act;
@@ -1863,10 +1910,63 @@ void on_message(uint8_t from, net::Reader& r)
         }
         break;
     }
+    case wire::adventure::K_ACTOR_ANIMS: {
+        wire::adventure::ActorAnimBatch batch;
+        if (!is_guest() || from != 0 || !host_actors_enabled() || !batch.read(r))
+            return;
+        if (batch.hdr.mission != m || batch.hdr.run_id != g_guest_journal.run_id || state != 3)
+            return;
+        for (const auto& e : batch.anims) {
+            auto dit = g_driven.find(e.host_key);
+            if (dit == g_driven.end())
+                continue;
+            void* c = game::live(dit->second.ref);
+            if (!c || game::is_dead(c))
+                continue;
+            game::play_behaviour_anim(c, e.anim, e.how, e.a, e.b);
+        }
+        break;
+    }
     }
 }
 
 // ---------------- Cross-Module Hooks ----------------
+void on_behaviour_anim(void* c, uint32_t anim, int how, int a, int b)
+{
+    if (!c || anim == 0 || how < 0 || how > 2)
+        return;
+    if (!is_host() || !host_actors_enabled() || !connected() || !in_scenario() || !g_host_journal.active())
+        return;
+    if (!any_guest_reads_adv() || game::is_dead(c))
+        return;
+    void* av = game::avatar();
+    void* av_herd = game::avatar_herd();
+    uint32_t mh = 0;
+    int32_t cls = -1;
+    if (!is_scenario_creature(c, av, av_herd, mh, cls))
+        return;
+    uint32_t hk = game::object_serial(c);
+    if (!hk || g_adv_anim_out.size() >= 128)
+        return;
+    g_adv_anim_out.push_back({hk, anim, (uint8_t)how, (uint8_t)(a & 0xFF), (int32_t)b});
+}
+
+static void host_flush_actor_anims(int32_t state)
+{
+    if (g_adv_anim_out.empty())
+        return;
+    if (is_host() && host_actors_enabled() && state == 3 && g_host_journal.active() && any_guest_reads_adv()) {
+        wire::adventure::RunHeader hdr{g_host_journal.mission, g_host_journal.run_id};
+        for (size_t i = 0; i < g_adv_anim_out.size(); i += wire::adventure::kMaxActorAnimsPerBatch) {
+            wire::adventure::ActorAnimBatch batch;
+            batch.hdr = hdr;
+            size_t end = std::min(g_adv_anim_out.size(), i + (size_t)wire::adventure::kMaxActorAnimsPerBatch);
+            batch.anims.assign(g_adv_anim_out.begin() + (ptrdiff_t)i, g_adv_anim_out.begin() + (ptrdiff_t)end);
+            broadcast_adv(wire::adventure::K_ACTOR_ANIMS, batch, false);
+        }
+    }
+    g_adv_anim_out.clear();
+}
 bool should_skip_ai(void* creature)
 {
     if (!creature || !is_guest() || !host_actors_enabled() || !connected() || !in_scenario())
@@ -2074,8 +2174,9 @@ void tick(double now)
         // Fallback replay detector: catch completed count dropping or returning from win/loss (5/6) in any state 0..3
         // without clobbering g_last_completed prematurely in state 1 before checking.
         bool state_ok = (state >= 0 && state <= 3);
-        bool comp_dropped = (g_last_completed >= 0 && completed >= 0 && completed < g_last_completed);
         bool from_end = (g_last_play_state == 5 || g_last_play_state == 6);
+        bool comp_dropped =
+            is_completed_drop_replay(act, completed, g_last_completed, g_host_journal.current_act, from_end);
         if (g_last_playmode == pm && state_ok && (comp_dropped || from_end)) {
             host_start_fresh_run(pm, act >= 0 ? act : 0, state,
                                  comp_dropped ? "completed dropped" : "reentered from outcome");
@@ -2093,6 +2194,7 @@ void tick(double now)
 
         host_sync_body_sides();
         host_stream_actors(now, state);
+        host_flush_actor_anims(state);
         poll_building_deaths(now, state);
     } else if (is_guest() && shared_enabled()) {
         guest_journal_tick(now, pm, state, act);
@@ -2116,6 +2218,7 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_ScenarioModePtr = H->sym("App::cScenarioMode::ptr");
     a_ScenarioRequestReset = H->sym("SporeCoop::ScenarioRequest_Reset");
     a_StateManagerGet = H->sym("App::IStateManager::Get");
+    a_DropItem = H->sym("SporeCoop::cCreatureBase_DropItem");
     if (uintptr_t a = H->sym("SporeCoop::ScenarioCreditGoal"))
         H->hook_create(M, (void*)a, (void*)h_CreditGoal, (void**)&o_CreditGoal);
     if (uintptr_t a = H->sym("SporeCoop::ScenarioPlay_SetCurrentAct"))

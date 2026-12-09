@@ -528,8 +528,22 @@ static void test_space_core()
         CHECK(t.tools.empty() && t.mission_id == 0, "no tools, old peer omits mission_id");
         c::Mission mid = m;
         mid.mission_id = 0x398ACA5Eu;
-        auto m2 = accepts<c::Mission>("core K_MISSION with mission_id", enc(mid));
-        CHECK(m2.mission_id == 0x398ACA5Eu && m2.tools.size() == 2, "optional trailing mission_id");
+        auto m2 = accepts<c::Mission>("core K_MISSION with mission_id (legacy 1.8)", enc(mid));
+        CHECK(m2.mission_id == 0x398ACA5Eu && m2.tools.size() == 2 && m2.owner_pol == 0 && m2.source_planet == 0 &&
+                  m2.mission_flags == 0,
+              "optional trailing mission_id");
+        c::Mission ext = mid;
+        ext.owner_pol = 0x11223344u;
+        ext.source_planet = 0x02000042u;
+        ext.mission_flags = 0x00000088u;
+        golden("core K_MISSION (1.9 ext)", ext,
+               "0000c03f 02 01000000 02000000 03000000 10000000 20000000 30000000 5eca8a39 44332211 42000002 88000000",
+               nullptr);
+        c::Mission ext0 = m;
+        ext0.owner_pol = 0x11223344u;
+        auto m3 = accepts<c::Mission>("core K_MISSION ext with zero mission_id", enc(ext0));
+        CHECK(m3.mission_id == 0 && m3.owner_pol == 0x11223344u && m3.source_planet == 0 && m3.mission_flags == 0,
+              "optional trailing ext fields round-trip with mission_id=0");
     }
     {
         c::Terra t{0x01000009, {0.5f, -3.f, 10.f}};
@@ -585,6 +599,29 @@ static void test_space_core()
         w.u32(0xFF112233);
         w.u32(0xFF445566);
         golden("core K_COLOUR", c::Colour{0x01000001, 2, 0xFF112233, 0xFF445566}, "01000001 02000000 332211ff 665544ff", &w);
+    }
+    {
+        c::AdvMission am{0x11223344u, 0x55667788u, 0x01000010u, 0x02000020u, 0xAABBCCDDu};
+        golden("core K_ADV_MISSION", am, "44332211 88776655 10000001 20000002 ddccbbaa", nullptr);
+        rejects<c::AdvMission>("core K_ADV_MISSION cut", cut(enc(am), 1));
+        rejects<c::AdvMission>("core K_ADV_MISSION zero mission_id",
+                               enc(c::AdvMission{0u, am.owner_empire, am.owner_planet, am.target_planet, am.scenario_id}));
+        rejects<c::AdvMission>("core K_ADV_MISSION zero target_planet",
+                               enc(c::AdvMission{am.mission_id, am.owner_empire, am.owner_planet, 0u, am.scenario_id}));
+        rejects<c::AdvMission>("core K_ADV_MISSION zero scenario_id",
+                               enc(c::AdvMission{am.mission_id, am.owner_empire, am.owner_planet, am.target_planet, 0u}));
+    }
+    {
+        c::MissionClaim cl{0x11223344u, 0x02000042u, 0x398ACA5Eu, 1u};
+        golden("core K_MISSION_CLAIM", cl, "44332211 42000002 5eca8a39 01", nullptr);
+        rejects<c::MissionClaim>("core K_MISSION_CLAIM cut", cut(enc(cl), 1));
+        rejects<c::MissionClaim>("core K_MISSION_CLAIM zero owner_pol",
+                                 enc(c::MissionClaim{0u, cl.source_planet, cl.mission_id, 1u}));
+        rejects<c::MissionClaim>("core K_MISSION_CLAIM zero source_planet",
+                                 enc(c::MissionClaim{cl.owner_pol, 0u, cl.mission_id, 1u}));
+        auto bad_flag = enc(cl);
+        bad_flag.back() = 2u;
+        rejects<c::MissionClaim>("core K_MISSION_CLAIM bad claimed flag", bad_flag);
     }
 }
 
@@ -793,6 +830,32 @@ static void test_space_planets()
         rejects<p::StarSpecies>("planets K_STAR_SPECIES cut", cut(enc(ss), 1));
         rejects<p::StarSpecies>("planets K_STAR_SPECIES zero star", enc(p::StarSpecies{0u, ss.key}));
         rejects<p::StarSpecies>("planets K_STAR_SPECIES zero key", enc(p::StarSpecies{0x008AC027u, {{0u, 0u, 0u}}}));
+    }
+    {
+        p::SolarOrbits so{0x008AC027u, {{0x018AC027u, 1.f, -2.f, 0.5f}, {0x028AC027u, 0.f, 3.f, -0.5f}}};
+        golden("planets K_SOLAR_ORBITS", so,
+               "27c08a00 02 27c08a01 0000803f 000000c0 0000003f 27c08a02 00000000 00004040 000000bf", nullptr);
+        rejects<p::SolarOrbits>("planets K_SOLAR_ORBITS cut", cut(enc(so), 1));
+        rejects<p::SolarOrbits>("planets K_SOLAR_ORBITS zero star", enc(p::SolarOrbits{0u, so.planets}));
+        p::SolarOrbits zero_pl = so;
+        zero_pl.planets[0].planet = 0u;
+        rejects<p::SolarOrbits>("planets K_SOLAR_ORBITS zero planet", enc(zero_pl));
+        p::SolarOrbits nan_pos = so;
+        nan_pos.planets[0].y = NAN;
+        rejects<p::SolarOrbits>("planets K_SOLAR_ORBITS NaN pos", enc(nan_pos));
+        p::SolarOrbits inf_pos = so;
+        inf_pos.planets[1].z = INFINITY;
+        rejects<p::SolarOrbits>("planets K_SOLAR_ORBITS Inf pos", enc(inf_pos));
+        net::Writer over;
+        over.u32(0x008AC027u);
+        over.u8((uint8_t)(p::kMaxSolarPlanets + 1));
+        for (size_t i = 0; i <= p::kMaxSolarPlanets; i++) {
+            over.u32((uint32_t)(0x01000001u + i));
+            over.f32(1.f);
+            over.f32(2.f);
+            over.f32(3.f);
+        }
+        rejects<p::SolarOrbits>("planets K_SOLAR_ORBITS > 32 planets", over.data);
     }
 }
 

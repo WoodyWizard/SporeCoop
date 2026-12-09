@@ -45,14 +45,18 @@ enum Kind : uint8_t {
     K_SPICE_TAKEN = 81,  // guest -> host: u32 empire pol, u32 PlanetID, u8 cities, cities x f32 what is left in this game
     K_STAR_GEN = 82,     // any -> all (BUG-1614): u32 StarID, u8 flags, 3 x u32 mission planet template
     K_STAR_SPECIES = 83, // host -> all: u32 StarID, Key3 authoritative species key for tech 2..5 star
+    K_SOLAR_ORBITS = 84, // any -> all: u32 StarID, u8 n, n x {u32 PlanetID, f32 x, f32 y, f32 z}
 };
 
 static const SkHost* H;
 static SkMod* M;
-static uintptr_t a_Spd, a_PlayerEmpire;
+static uintptr_t a_Spd, a_PlayerEmpire, a_Context, a_PlayerUFOGet;
 static bool g_fix = true;
 COOP_FIX("space.colony_spice", "BUG-0537", g_fix,
          "space: a shared colony's stored spice is collected once (the host's colony cities, the same pickups on every planet)");
+static bool g_orbits_fix = true;
+COOP_FIX("space.solar_orbits", "BUG-1632", g_orbits_fix,
+         "space: sync solar-system planet orbital positions between players in the same star system so ships stay aligned with planets");
 
 template <typename T>
 static T& F(void* p, uintptr_t off) { return *(T*)((uint8_t*)p + off); }
@@ -345,9 +349,224 @@ static void guest_state(net::Reader& r, double now)
     }
 }
 
+// ---- solar system orbital sync (K_SOLAR_ORBITS = 84, active in both Space Together and Space Rivals)
+static double g_orbit_last_send = -100;
+static uint32_t g_orbit_last_star = 0;
+static uint64_t g_orbit_last_partners = 0;
+static uint32_t g_orbit_tx, g_orbit_rx, g_orbit_applied, g_orbit_ufo_shifted;
+
+static uint8_t solar_leader(uint32_t place, bool& has_partner, uint64_t& partner_mask)
+{
+    uint8_t leader = spaceext::my_id();
+    has_partner = false;
+    partner_mask = 0;
+    const auto& c = spaceext::ctx();
+    if (!place || !c.partners)
+        return leader;
+    for (const auto& p : c.partners()) {
+        if (p.place != place)
+            continue;
+        has_partner = true;
+        if (p.id < 64)
+            partner_mask |= (1ull << p.id);
+        if (p.id < leader)
+            leader = p.id;
+    }
+    return leader;
+}
+
+static bool solar_planet_span(void**& b, void**& e)
+{
+    b = e = nullptr;
+    if (!a_Spd || !skg::readable((void*)a_Spd, 4))
+        return false;
+    void* spd = *(void**)a_Spd;
+    if (!spd || !skg::readable(spd, 0x14))
+        return false;
+    void* star = F<void*>(spd, 0x08);
+    if (!star || !skg::readable(star, 0x44))
+        return false;
+    void* solar = F<void*>(star, 0x40);
+    if (!solar || !skg::readable(solar, 0x18))
+        return false;
+    void** sb = F<void**>(solar, 0x10);
+    void** se = F<void**>(solar, 0x14);
+    if (!sb || se <= sb || se - sb > 64 || !skg::readable(sb, (size_t)(se - sb) * sizeof(void*)))
+        return false;
+    b = sb;
+    e = se;
+    return true;
+}
+
+static void solar_orbits_tick(double now)
+{
+    if (!g_orbits_fix || !spaceext::connected() || !spaceext::in_space() || !a_Context || !a_Spd)
+        return;
+    if (cdecl_call<int>(a_Context) != 1) {
+        g_orbit_last_star = 0;
+        g_orbit_last_partners = 0;
+        return;
+    }
+    const auto& c = spaceext::ctx();
+    uint32_t place = c.my_place ? c.my_place() : 0;
+    if (!(place & 0x80000000u))
+        return;
+    uint32_t star_id = place & 0x7FFFFFFFu;
+    if (!star_id)
+        return;
+    bool has_partner = false;
+    uint64_t partner_mask = 0;
+    uint8_t leader = solar_leader(place, has_partner, partner_mask);
+    if (!has_partner || leader != spaceext::my_id()) {
+        g_orbit_last_star = star_id;
+        g_orbit_last_partners = partner_mask;
+        return;
+    }
+    bool immediate = (star_id != g_orbit_last_star) || ((partner_mask & ~g_orbit_last_partners) != 0);
+    if (!immediate && now - g_orbit_last_send < 0.5)
+        return;
+    void** b = nullptr;
+    void** e = nullptr;
+    if (!solar_planet_span(b, e))
+        return;
+    wire::space_planets::SolarOrbits msg;
+    msg.star = star_id;
+    for (void** it = b; it < e && msg.planets.size() < wire::space_planets::kMaxSolarPlanets; ++it) {
+        void* pl = *it;
+        if (!pl || !skg::readable(pl, 0x140))
+            continue;
+        void* rec = F<void*>(pl, 0x13C);
+        if (!rec || !skg::readable(rec, 0x188))
+            continue;
+        uint32_t pid = F<uint32_t>(rec, 0x184);
+        if (!pid)
+            continue;
+        const auto& pos = F<float[3]>(pl, 0x04);
+        if (!std::isfinite(pos[0]) || !std::isfinite(pos[1]) || !std::isfinite(pos[2]))
+            continue;
+        msg.planets.push_back({pid, pos[0], pos[1], pos[2]});
+    }
+    if (msg.planets.empty())
+        return;
+    net::Writer w;
+    msg.write(w);
+    spaceext::send(K_SOLAR_ORBITS, w);
+    g_orbit_tx++;
+    g_orbit_last_send = now;
+    g_orbit_last_star = star_id;
+    g_orbit_last_partners = partner_mask;
+}
+
+static void on_solar_orbits(uint8_t origin, const wire::space_planets::SolarOrbits& msg)
+{
+    if (!g_orbits_fix || !spaceext::connected() || !spaceext::in_space() || !a_Context || !a_Spd)
+        return;
+    if (cdecl_call<int>(a_Context) != 1)
+        return;
+    const auto& c = spaceext::ctx();
+    uint32_t place = c.my_place ? c.my_place() : 0;
+    if (!(place & 0x80000000u) || (place & 0x7FFFFFFFu) != msg.star)
+        return;
+    bool has_partner = false;
+    uint64_t partner_mask = 0;
+    uint8_t leader = solar_leader(place, has_partner, partner_mask);
+    if (!has_partner || leader == spaceext::my_id() || origin != leader)
+        return;
+    g_orbit_rx++;
+    void** b = nullptr;
+    void** e = nullptr;
+    if (!solar_planet_span(b, e))
+        return;
+    std::map<uint32_t, wire::space_planets::SolarPlanetPos> target_by_pid;
+    for (const auto& pp : msg.planets)
+        target_by_pid[pp.planet] = pp;
+    struct Moved {
+        float old_p[3];
+        float new_p[3];
+    };
+    std::map<void*, Moved> updated;
+    // Pass 1: update planets whose orbital position drifted beyond threshold
+    for (void** it = b; it < e && (size_t)(it - b) < wire::space_planets::kMaxSolarPlanets; ++it) {
+        void* pl = *it;
+        if (!pl || !skg::readable(pl, 0x1C4))
+            continue;
+        void* rec = F<void*>(pl, 0x13C);
+        if (!rec || !skg::readable(rec, 0x188))
+            continue;
+        uint32_t pid = F<uint32_t>(rec, 0x184);
+        auto fit = target_by_pid.find(pid);
+        if (fit == target_by_pid.end())
+            continue;
+        float old_p[3] = {F<float>(pl, 0x04), F<float>(pl, 0x08), F<float>(pl, 0x0C)};
+        const auto& tp = fit->second;
+        float dx = tp.x - old_p[0], dy = tp.y - old_p[1], dz = tp.z - old_p[2];
+        float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (!std::isfinite(d) || d <= 0.35f)
+            continue;
+        float new_p[3];
+        if (d > 1.5f) {
+            new_p[0] = tp.x;
+            new_p[1] = tp.y;
+            new_p[2] = tp.z;
+        } else {
+            new_p[0] = old_p[0] + 0.5f * dx;
+            new_p[1] = old_p[1] + 0.5f * dy;
+            new_p[2] = old_p[2] + 0.5f * dz;
+        }
+        void* vt = *(void**)pl;
+        if (!vt || !skg::readable(vt, 0x3C))
+            continue;
+        skg::vcall<void>(pl, 0x38 / 4, (const float*)new_p); // cPlanet::SetPosition
+        updated[pl] = {{old_p[0], old_p[1], old_p[2]}, {new_p[0], new_p[1], new_p[2]}};
+        g_orbit_applied++;
+    }
+    if (updated.empty())
+        return;
+    // Pass 2: sync moons' mParentLastPos (+0x148) so cSolarSystem::Update does not double-shift them
+    for (void** it = b; it < e && (size_t)(it - b) < wire::space_planets::kMaxSolarPlanets; ++it) {
+        void* pl = *it;
+        if (!pl || !skg::readable(pl, 0x1C4))
+            continue;
+        void* parent = F<void*>(pl, 0x1C0);
+        auto pit = parent ? updated.find(parent) : updated.end();
+        if (pit != updated.end()) {
+            F<float>(pl, 0x148) = pit->second.new_p[0];
+            F<float>(pl, 0x14C) = pit->second.new_p[1];
+            F<float>(pl, 0x150) = pit->second.new_p[2];
+        }
+    }
+    // Pass 3: shift docked local UFO with its target planet (mbAtDestination +0x74C, mpTargetPlanet +0x75C)
+    void* ufo_mgr = a_PlayerUFOGet ? cdecl_call<void*>(a_PlayerUFOGet) : nullptr;
+    void* u = (ufo_mgr && skg::readable(ufo_mgr, 0x44)) ? F<void*>(ufo_mgr, 0x40) : nullptr;
+    if (u && skg::readable(u, 0x760) && F<uint8_t>(u, 0x74C) != 0) {
+        void* target = F<void*>(u, 0x75C);
+        auto tit = target ? updated.find(target) : updated.end();
+        if (tit != updated.end()) {
+            float d[3] = {
+                tit->second.new_p[0] - tit->second.old_p[0],
+                tit->second.new_p[1] - tit->second.old_p[1],
+                tit->second.new_p[2] - tit->second.old_p[2],
+            };
+            float upos[3] = {F<float>(u, 0x38) + d[0], F<float>(u, 0x3C) + d[1], F<float>(u, 0x40) + d[2]};
+            void* loco = (uint8_t*)u + 0x34;
+            void* lvt = skg::readable(loco, 4) ? *(void**)loco : nullptr;
+            if (lvt && skg::readable(lvt, 0x3C))
+                skg::vcall<void>(loco, 0x38 / 4, (const float*)upos); // cSpatialObject::SetPosition
+            F<float>(u, 0x718) += d[0];
+            F<float>(u, 0x71C) += d[1];
+            F<float>(u, 0x720) += d[2];
+            F<float>(u, 0x750) += d[0];
+            F<float>(u, 0x754) += d[1];
+            F<float>(u, 0x758) += d[2];
+            g_orbit_ufo_shifted++;
+        }
+    }
+}
+
 // ---- feature
 static void tick(double now)
 {
+    solar_orbits_tick(now);
     if (!spaceext::is_host())
         gc_fresh(); // BUG-1039: a Rivals period or another world ends the last-known values
     if (!active())
@@ -372,6 +591,12 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         wire::space_planets::StarSpecies msg;
         if (spaceext::connected() && origin == 0 && !spaceext::is_host() && msg.read(r))
             spacecoop::on_star_species(origin, msg.star, msg.key.v);
+        return;
+    }
+    if (kind == K_SOLAR_ORBITS) {
+        wire::space_planets::SolarOrbits msg;
+        if (msg.read(r))
+            on_solar_orbits(origin, msg);
         return;
     }
     // BUG-0822: the host out of Space in a session (an editor, an adventure) keeps a guest's collection for later
@@ -404,16 +629,20 @@ static void on_session_end()
     g_last_send = -100;
     g_taken_wait.clear();
     g_old_cap = kMaxColonies;
+    g_orbit_last_send = -100;
+    g_orbit_last_star = 0;
+    g_orbit_last_partners = 0;
 }
 
 static std::string status()
 {
-    char b[320];
+    char b[420];
     snprintf(b, sizeof b,
              "colonyspice: fix=%d tx=%u taken_rx=%u taken=%u rx=%u written=%u taken_tx=%u queued=%u late=%u stale=%u cut=%u "
-             "mirrors_skipped=%u gc_dropped=%u",
+             "mirrors_skipped=%u gc_dropped=%u orbits_tx=%u orbits_rx=%u orbits_applied=%u orbits_ufo=%u",
              (int)g_fix, g_tx, g_taken_rx, g_taken_applied, g_rx, g_written, g_taken_tx, g_taken_queued, g_taken_late,
-             g_taken_stale, g_cut, g_mirror_skipped, g_gc_dropped);
+             g_taken_stale, g_cut, g_mirror_skipped, g_gc_dropped, g_orbit_tx, g_orbit_rx, g_orbit_applied,
+             g_orbit_ufo_shifted);
     return b;
 }
 
@@ -456,6 +685,8 @@ static bool init(const SkHost* h, SkMod* m)
     M = m;
     a_Spd = H->sym("Simulator::SpacePlayerData::ptr");
     a_PlayerEmpire = H->sym("Simulator::GetPlayerEmpire");
+    a_Context = H->sym("SporeCoop::Space_GetCurrentContext");
+    a_PlayerUFOGet = H->sym("Simulator::cSimulatorPlayerUFO::Get");
     return a_Spd && a_PlayerEmpire;
 }
 

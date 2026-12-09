@@ -48,12 +48,27 @@ constexpr uintptr_t kCombat = 0x508, kMaxHp = 0x534, kState = 0x53C, kHp = 0x540
 constexpr double kDownTime = 20.0, kRepairHold = 2.0;
 static float g_repair_dist = 60.f; // coop.space repairdist <m> (tests: 0 = nobody can repair)
 
-enum Kind : uint8_t { K_DOWN = 1, K_RAID = 2, K_MISSION = 3, K_TERRA = 4, K_GIFT = 5, K_GIFT_BACK = 6, K_SCULPT = 7, K_COLOUR = 8, K_TERRA_REC = 9 };
+enum Kind : uint8_t {
+    K_DOWN = 1,
+    K_RAID = 2,
+    K_MISSION = 3,
+    K_TERRA = 4,
+    K_GIFT = 5,
+    K_GIFT_BACK = 6,
+    K_SCULPT = 7,
+    K_COLOUR = 8,
+    K_TERRA_REC = 9,
+    K_ADV_MISSION = 95,
+    K_MISSION_CLAIM = 96
+};
 
 static uintptr_t a_PlayerUFOGet, a_Context, a_ActivePlanet, a_StarMgr, a_GetStarRecord, a_ModeSpace, a_EnterSystem,
     a_LeavePlanet, a_TravelSystem, a_PlanetCleanup, a_PlanetCleanupMgr, a_AddHealth, a_SetHealth, a_Destroyed,
     a_SetState, a_TerraA, a_TerraW, a_TerraT, a_TerraMgr, a_SpaceGame, a_AddItemByKey, a_Trading, a_CreateTrading,
-    a_AddMoney, a_PlayerEmpire, a_CinematicMgr, a_MessageMgr, a_MissionMgr, a_SetFlightSchool, a_SetMission201;
+    a_AddMoney, a_PlayerEmpire, a_CinematicMgr, a_MessageMgr, a_MissionMgr, a_SetFlightSchool, a_SetMission201,
+    a_CreateMission, a_MissionSetTarget, a_MissionAccept,
+    a_RequirePlanets, a_GetPlanetRecords, a_EmpireRequireHome, a_HomePlanetRec, a_CommMgrGet, a_CommRemovePtr,
+    a_MarkMissionCompleted, a_AdvanceEmpireMission, a_HasMissionsAvail;
 
 struct Key {
     uint32_t v[3];
@@ -110,6 +125,45 @@ static uint32_t g_rescues, g_lost, g_raids_seen, g_raids_told, g_raid_bonus, g_m
 static uint32_t g_bad_origin; // MSG_SPACE dropped: a header that does not fit its sender
 static std::unordered_map<uint8_t, uint32_t> g_last_star; // partner -> last known StarID
 static uint64_t g_tut_last_peers; // BUG-1559: peers in Space already sent the host's tutorial mask
+// Space Galactic Adventure mission sync & NPC empire quest completion/claim sync (0.8.5.6)
+static bool g_adv_mission_fix = true;
+COOP_FIX("space.adv_mission_sync", "BUG-1630", g_adv_mission_fix,
+         "space: sync Space Galactic Adventure missions (cAdventureMission) to allied partners so everyone gets the same planet and scenario");
+static bool g_mission_sync_fix = true;
+COOP_FIX("space.mission_sync", "BUG-1631", g_mission_sync_fix,
+         "space: sync NPC empire quest claims, completion cleanup, and planet mission cooldowns across allied players");
+static bool g_in_mission_sync;
+CALL_GUARD("spacecoop.in_mission_sync", g_in_mission_sync);
+struct AdvMissionKey {
+    uint32_t mission_id = 0, target_planet = 0, scenario_id = 0;
+    bool operator==(const AdvMissionKey& o) const
+    {
+        return mission_id == o.mission_id && target_planet == o.target_planet && scenario_id == o.scenario_id;
+    }
+};
+struct PendingAdvMission {
+    uint8_t origin = 0;
+    wire::space_core::AdvMission msg;
+    uint32_t epoch = 0;
+};
+struct PartnerMissionClaim {
+    uint8_t origin = 0;
+    uint32_t owner_pol = 0;
+    uint32_t mission_id = 0;
+};
+static std::vector<AdvMissionKey> g_adv_missions_sent;
+static std::vector<PendingAdvMission> g_pending_adv_missions;
+static std::unordered_map<uint32_t, double> g_partner_mission_cooldown;
+static std::unordered_map<uint32_t, PartnerMissionClaim> g_partner_mission_claimed;
+static uint32_t g_adv_missions_tx, g_adv_missions_rx, g_adv_missions_applied;
+static uint32_t g_mission_claims_tx, g_mission_claims_rx, g_missions_cleaned, g_missions_blocked;
+static void reset_mission_sync_state()
+{
+    g_adv_missions_sent.clear();
+    g_pending_adv_missions.clear();
+    g_partner_mission_cooldown.clear();
+    g_partner_mission_claimed.clear();
+}
 // BUG-0422: a newcomer under a departed player's id: Jump-to went to the departed player's star, a down timer
 // of the departed player kept the newcomer out of rescues
 PLAYER_STATE("spacecoop",
@@ -118,8 +172,16 @@ PLAYER_STATE("spacecoop",
                  g_last_star.erase(id);
                  if (id < 64)
                      g_tut_last_peers &= ~(1ull << id);
+                 for (auto it = g_partner_mission_claimed.begin(); it != g_partner_mission_claimed.end();)
+                     it = it->second.origin == id ? g_partner_mission_claimed.erase(it) : std::next(it);
              },
-             [](uint8_t id) -> size_t { return g_partner_down.count(id) + g_last_star.count(id); });
+             [](uint8_t id) -> size_t {
+                 size_t n = g_partner_down.count(id) + g_last_star.count(id);
+                 for (const auto& [pl, cl] : g_partner_mission_claimed)
+                     if (cl.origin == id)
+                         n++;
+                 return n;
+             });
 static bool g_applying;
 CALL_GUARD("spacecoop.applying", g_applying); // BUG-1047
 static float g_terra_acc[3];
@@ -1507,6 +1569,205 @@ static bool g_own_mirror_raid_fix = true;
 COOP_FIX("space.own_mirror_raids", "BUG-1487", g_own_mirror_raid_fix,
          "space: a raid on a partner's colony in my own star system gives no raid notice or bonus as if it were my colony");
 static uint32_t g_own_mirror_raids;
+
+static uint32_t player_pol()
+{
+    void* emp = a_PlayerEmpire ? cdecl_call<void*>(a_PlayerEmpire) : nullptr;
+    return emp && skg::readable(emp, 0x88) ? F<uint32_t>(emp, 0x84) : 0;
+}
+
+static bool is_adventure_mission(void* m)
+{
+    if (!m || !skg::readable(m, 0x1F8))
+        return false;
+    void* vt = *(void**)m;
+    if (!vt || !skg::readable(vt, 0x10))
+        return false;
+    return vcall<void*>(m, 0x0C / 4, 0x0463329Eu) != nullptr;
+}
+
+static uint32_t mission_owner_pid(void* m)
+{
+    if (!m || !skg::readable(m, 0xA0))
+        return 0;
+    void* pl = F<void*>(m, 0x9C);
+    void* rec = pl && skg::readable(pl, 0x140) ? F<void*>(pl, 0x13C) : nullptr;
+    return rec && skg::readable(rec, 0x188) ? F<uint32_t>(rec, 0x184) : 0;
+}
+
+static uint32_t mission_target_pid(void* m);
+
+static bool adv_mission_seen(const AdvMissionKey& k)
+{
+    return std::find(g_adv_missions_sent.begin(), g_adv_missions_sent.end(), k) != g_adv_missions_sent.end();
+}
+
+static void note_adv_mission(const AdvMissionKey& k)
+{
+    if (adv_mission_seen(k))
+        return;
+    if (g_adv_missions_sent.size() >= 128)
+        g_adv_missions_sent.erase(g_adv_missions_sent.begin());
+    g_adv_missions_sent.push_back(k);
+}
+
+static void* resolve_planet_record_gen(uint32_t pid)
+{
+    if (!pid || !a_StarMgr)
+        return nullptr;
+    void* star = star_record(pid & 0xFFFFFFu);
+    void* sm = cdecl_call<void*>(a_StarMgr);
+    if (!star || !sm || !skg::readable(star, 0xB0))
+        return nullptr;
+    if (!F<uint8_t>(star, 0xAC) && a_RequirePlanets)
+        thiscall<void>(a_RequirePlanets, sm, star, (void*)nullptr);
+    void* vec = a_GetPlanetRecords ? thiscall<void*>(a_GetPlanetRecords, star) : (uint8_t*)star + 0x84;
+    if (!skg::readable(vec, 8))
+        return nullptr;
+    void** beg = F<void**>(vec, 0);
+    void** end = F<void**>(vec, 4);
+    if (!beg || end <= beg || end - beg > 64 || !skg::readable(beg, (size_t)(end - beg) * sizeof(void*)))
+        return nullptr;
+    uint32_t idx = pid >> 24;
+    if (idx < (uint32_t)(end - beg) && beg[idx] && skg::readable(beg[idx], 0x188) &&
+        F<uint32_t>(beg[idx], 0x184) == pid)
+        return beg[idx];
+    for (void** it = beg; it < end; ++it)
+        if (*it && skg::readable(*it, 0x188) && F<uint32_t>(*it, 0x184) == pid)
+            return *it;
+    return nullptr;
+}
+
+static std::string planet_name_utf8(void* rec, uint32_t pid)
+{
+    if (rec && skg::readable(rec, 0x20)) {
+        const wchar_t* nb = F<const wchar_t*>(rec, 0x18);
+        const wchar_t* ne = F<const wchar_t*>(rec, 0x1C);
+        if (nb && ne > nb && ne - nb <= 64 && skg::readable(nb, (size_t)(ne - nb) * 2)) {
+            int n = WideCharToMultiByte(CP_UTF8, 0, nb, (int)(ne - nb), nullptr, 0, nullptr, nullptr);
+            if (n > 0 && n < 256) {
+                std::string out((size_t)n, '\0');
+                WideCharToMultiByte(CP_UTF8, 0, nb, (int)(ne - nb), &out[0], n, nullptr, nullptr);
+                return out;
+            }
+        }
+    }
+    char b[32];
+    snprintf(b, sizeof b, "%08X", pid);
+    return b;
+}
+
+static void adv_mission_tick()
+{
+    if (g_pending_adv_missions.empty())
+        return;
+    if (!g_adv_mission_fix || space_rivals_active()) {
+        g_pending_adv_missions.clear();
+        return;
+    }
+    if (!in_space() || !connected() || !a_MissionMgr || !a_CreateMission || !a_MissionSetTarget || !a_MissionAccept ||
+        !a_StarMgr)
+        return;
+    void* mm = cdecl_call<void*>(a_MissionMgr);
+    void* sm = cdecl_call<void*>(a_StarMgr);
+    if (!mm || !sm)
+        return;
+    uint32_t cur_epoch = spaceext::world_epoch();
+    auto pending = std::move(g_pending_adv_missions);
+    g_pending_adv_missions.clear();
+    for (const auto& p : pending) {
+        if (p.epoch != 0 && cur_epoch != 0 && p.epoch != cur_epoch)
+            continue;
+        bool dup = false;
+        for (void* m : spaceext::game_missions()) {
+            if (!is_adventure_mission(m))
+                continue;
+            int st = F<int>(m, 0x84);
+            if (st != 2 && st != 3)
+                continue;
+            if (F<uint32_t>(m, 0x78) == p.msg.mission_id && F<uint32_t>(m, 0x1F4) == p.msg.scenario_id &&
+                mission_target_pid(m) == p.msg.target_planet) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup)
+            continue;
+        void* target_rec = resolve_planet_record_gen(p.msg.target_planet);
+        if (!target_rec) {
+            H->log(M, SK_WARN, "space: adv mission sync skipped: target planet %08X not found", p.msg.target_planet);
+            continue;
+        }
+        void* owner_emp = nullptr;
+        if (p.msg.owner_empire != 0 && p.msg.owner_empire != 0xFFFFFFFFu && a_SmGetEmpire)
+            owner_emp = thiscall<void*>(a_SmGetEmpire, sm, p.msg.owner_empire);
+        if (!owner_emp && a_PlayerEmpire)
+            owner_emp = cdecl_call<void*>(a_PlayerEmpire);
+        void* owner_rec = p.msg.owner_planet ? resolve_planet_record_gen(p.msg.owner_planet) : nullptr;
+        if (!owner_rec && owner_emp && a_EmpireRequireHome)
+            owner_rec = thiscall<void*>(a_EmpireRequireHome, owner_emp);
+        if (!owner_rec && a_HomePlanetRec)
+            owner_rec = cdecl_call<void*>(a_HomePlanetRec);
+        if (!owner_rec || !owner_emp) {
+            H->log(M, SK_WARN, "space: adv mission sync skipped: missing owner empire/planet (%08X/%08X)",
+                   p.msg.owner_empire, p.msg.owner_planet);
+            continue;
+        }
+        note_adv_mission({p.msg.mission_id, p.msg.target_planet, p.msg.scenario_id});
+        void* created = nullptr;
+        {
+            callguard::Hold sync(g_in_mission_sync);
+            created = thiscall<void*>(a_CreateMission, mm, p.msg.mission_id, owner_rec, owner_emp, 0);
+            if (created && skg::readable(created, 0x1F8)) {
+                thiscall<void>(a_MissionSetTarget, created, target_rec);
+                F<uint32_t>(created, 0x1F4) = p.msg.scenario_id;
+                thiscall<void>(a_MissionAccept, created);
+            }
+        }
+        if (!created) {
+            H->log(M, SK_WARN, "space: adv mission CreateMission(%08X) returned null", p.msg.mission_id);
+            continue;
+        }
+        g_adv_missions_applied++;
+        std::string pname = planet_name_utf8(target_rec, p.msg.target_planet);
+        H->log(M, SK_INFO, "space: synced adventure mission id=%08X scenario=%08X target=%08X (%s) from %s",
+               p.msg.mission_id, p.msg.scenario_id, p.msg.target_planet, pname.c_str(), name(p.origin).c_str());
+        if (C.notice)
+            C.notice(name(p.origin) + spaceext::tr(" accepted an adventure mission on ",
+                                                   " принял(а) задание-приключение на планете ") +
+                     pname);
+    }
+}
+
+using HasMissionsAvail_t = bool(SK_THISCALL*)(void*, void*, void*);
+static HasMissionsAvail_t o_HasMissionsAvail;
+static bool SK_THISCALL h_HasMissionsAvail(void* mm, void* emp, void* planetRec)
+{
+    if (g_mission_sync_fix && connected() && in_space() && !space_rivals_active() &&
+        emp != nullptr && planetRec != nullptr) {
+        void* me = a_PlayerEmpire ? cdecl_call<void*>(a_PlayerEmpire) : nullptr;
+        if (emp != me && skg::readable(planetRec, 0x188)) {
+            uint32_t pid = F<uint32_t>(planetRec, 0x184);
+            if (pid != 0) {
+                double now = H->time_seconds();
+                auto cit = g_partner_mission_cooldown.find(pid);
+                if (cit != g_partner_mission_cooldown.end()) {
+                    if (now < cit->second) {
+                        g_missions_blocked++;
+                        return false;
+                    }
+                    g_partner_mission_cooldown.erase(cit);
+                }
+                if (g_partner_mission_claimed.count(pid)) {
+                    g_missions_blocked++;
+                    return false;
+                }
+            }
+        }
+    }
+    return o_HasMissionsAvail(mm, emp, planetRec);
+}
+
 static void SK_THISCALL h_SetState(void* m, int s)
 {
     int old = m ? F<int>(m, 0x84) : -1;
@@ -1552,6 +1813,42 @@ static void SK_THISCALL h_SetState(void* m, int s)
         }
         return;
     }
+    bool is_adv = is_adventure_mission(m);
+    if (is_adv && g_adv_mission_fix && !g_in_mission_sync && !space_rivals_active() &&
+        (s == 2 || s == 3) && skg::readable(m, 0x1F8) && !(F<uint32_t>(m, 0x130) & 1)) {
+        wire::space_core::AdvMission am;
+        am.mission_id = F<uint32_t>(m, 0x78);
+        am.owner_empire = F<uint32_t>(m, 0x8C);
+        if (am.owner_empire == 0xFFFFFFFFu)
+            am.owner_empire = 0;
+        am.owner_planet = mission_owner_pid(m);
+        am.target_planet = mission_target_pid(m);
+        am.scenario_id = F<uint32_t>(m, 0x1F4);
+        AdvMissionKey key{am.mission_id, am.target_planet, am.scenario_id};
+        if (am.mission_id && am.target_planet && am.scenario_id && !adv_mission_seen(key)) {
+            note_adv_mission(key);
+            net::Writer w;
+            am.write(w);
+            send(K_ADV_MISSION, w);
+            g_adv_missions_tx++;
+            H->log(M, SK_INFO,
+                   "space: broadcast adventure mission id=%08X emp=%08X owner_pl=%08X target_pl=%08X scenario=%08X (state=%d)",
+                   am.mission_id, am.owner_empire, am.owner_planet, am.target_planet, am.scenario_id, s);
+        }
+    }
+    if (g_mission_sync_fix && !g_in_mission_sync && !space_rivals_active() && !is_adv &&
+        (s == 2 || s == 6 || s == 7 || s == 8) && skg::readable(m, 0x134) && !(F<uint32_t>(m, 0x130) & 1)) {
+        uint32_t owner_pol = F<uint32_t>(m, 0x8C);
+        uint32_t my_pol = player_pol();
+        uint32_t src_pl = mission_owner_pid(m);
+        if (owner_pol != 0 && owner_pol != 0xFFFFFFFFu && owner_pol != my_pol && src_pl != 0) {
+            net::Writer w;
+            wire::space_core::MissionClaim cl{owner_pol, src_pl, F<uint32_t>(m, 0x78), (uint8_t)(s == 2 ? 1u : 0u)};
+            cl.write(w);
+            send(K_MISSION_CLAIM, w);
+            g_mission_claims_tx++;
+        }
+    }
     if (s == 5 && !(F<uint32_t>(m, 0x130) & 1)) { // a mission (not an event) is completed
         net::Writer w;
         std::vector<Key> keys;
@@ -1569,6 +1866,14 @@ static void SK_THISCALL h_SetState(void* m, int s)
         wire::space_core::Mission msg;
         msg.reward = F<float>(m, 0xA0);
         msg.mission_id = F<uint32_t>(m, 0x78); // BUG-1539: optional tail for tutorial mission completion
+        if (g_mission_sync_fix) {
+            uint32_t owner_pol = skg::readable(m, 0x90) ? F<uint32_t>(m, 0x8C) : 0;
+            if (owner_pol == 0xFFFFFFFFu)
+                owner_pol = 0;
+            msg.owner_pol = owner_pol;
+            msg.source_planet = mission_owner_pid(m);
+            msg.mission_flags = skg::readable(m, 0x134) ? F<uint32_t>(m, 0x130) : 0;
+        }
         for (auto& kk : keys) {
             wire::Key3 k3;
             memcpy(k3.v, kk.v, sizeof k3.v);
@@ -2642,6 +2947,69 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             break; // rivals mode: mission rewards are shared between allies only
         if (msg.mission_id == spacelogic::kColonizeTutorialId && !spaceext::rivals())
             g_partner_colonize_tut_epoch = spaceext::world_epoch(); // BUG-1539
+        if (g_mission_sync_fix && !space_rivals_active() && msg.owner_pol != 0 &&
+            msg.owner_pol != 0xFFFFFFFFu && msg.owner_pol != player_pol()) {
+            double cooldown_sec = 300.0;
+            uint8_t* mm = mission_mgr();
+            if (mm && skg::readable(mm, 0xE8)) {
+                uint32_t ms = F<uint32_t>(mm, 0xE4);
+                if (ms >= 1000u && ms <= 3600000u)
+                    cooldown_sec = (double)ms / 1000.0;
+            }
+            if (msg.source_planet != 0) {
+                g_partner_mission_claimed.erase(msg.source_planet);
+                if (g_partner_mission_cooldown.size() < 256 || g_partner_mission_cooldown.count(msg.source_planet))
+                    g_partner_mission_cooldown[msg.source_planet] = now + cooldown_sec;
+            }
+            if (in_space() && o_SetState) {
+                callguard::Hold sync(g_in_mission_sync);
+                void* comm_mgr = a_CommMgrGet ? cdecl_call<void*>(a_CommMgrGet) : nullptr;
+                for (void* m : spaceext::game_missions()) {
+                    if (!m || !skg::readable(m, 0x1EC))
+                        continue;
+                    int st = F<int>(m, 0x84);
+                    if (st != 2 && st != 3)
+                        continue;
+                    if (F<uint32_t>(m, 0x130) & 1)
+                        continue;
+                    uint32_t m_pol = F<uint32_t>(m, 0x8C);
+                    if (m_pol != msg.owner_pol)
+                        continue;
+                    uint32_t m_id = F<uint32_t>(m, 0x78);
+                    uint32_t m_src = mission_owner_pid(m);
+                    if (m_id != msg.mission_id && !(msg.source_planet && m_src == msg.source_planet))
+                        continue;
+                    // Match cMission::OnCompleted (0x00C46F29..0x00C46F5D): remove comm event ptr, then Release(vt[1])
+                    void* ce = F<void*>(m, 0x1E4);
+                    if (ce && comm_mgr && a_CommRemovePtr)
+                        thiscall<void>(a_CommRemovePtr, comm_mgr, ce);
+                    ce = F<void*>(m, 0x1E4);
+                    if (ce && skg::readable(ce, 4)) {
+                        F<void*>(m, 0x1E4) = nullptr;
+                        vcall<void>(ce, 1);
+                    }
+                    void* vt = *(void**)m;
+                    if (vt && skg::readable(vt, 0x88))
+                        vcall<void>(m, 0x84 / 4); // cMission::Cleanup
+                    o_SetState(m, 1);             // state 1 = clean removal via RemoveMission (no reward, no penalty)
+                    g_missions_cleaned++;
+                    H->log(M, SK_INFO,
+                           "space: cleaned duplicate NPC quest id=%08X emp=%08X planet=%08X completed by %s",
+                           m_id, m_pol, m_src, name(origin).c_str());
+                }
+            }
+            if ((msg.mission_flags & 0x08u) && msg.mission_id != 0 && mm && a_MarkMissionCompleted)
+                thiscall<void>(a_MarkMissionCompleted, mm, msg.mission_id);
+            if ((msg.mission_flags & 0x80u) && msg.mission_id != 0 && a_AdvanceEmpireMission && a_StarMgr &&
+                a_SmGetEmpire) {
+                void* sm = cdecl_call<void*>(a_StarMgr);
+                void* giver_emp = sm ? thiscall<void*>(a_SmGetEmpire, sm, msg.owner_pol) : nullptr;
+                void* nm = game::noun_manager();
+                void* player = nm && skg::readable(nm, 0x78) ? F<void*>(nm, 0x74) : nullptr;
+                if (giver_emp && player)
+                    thiscall<void>(a_AdvanceEmpireMission, player, giver_emp, msg.mission_id);
+            }
+        }
         void* inv = inventory();
         int got = 0, owed = 0;
         for (auto& k3 : msg.tools) {
@@ -2698,6 +3066,38 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         Key k;
         memcpy(k.v, msg.key.v, sizeof k.v);
         on_gift(kind, origin, k, msg.n);
+        break;
+    }
+    case K_ADV_MISSION: {
+        wire::space_core::AdvMission msg;
+        if (!msg.read(r))
+            break;
+        if (!g_adv_mission_fix || space_rivals_active() ||
+            spaceext::relation(C.sess->my_id(), origin) != spaceext::Relation::Ally)
+            break;
+        g_adv_missions_rx++;
+        if (g_pending_adv_missions.size() < 32)
+            g_pending_adv_missions.push_back({origin, msg, spaceext::world_epoch()});
+        break;
+    }
+    case K_MISSION_CLAIM: {
+        wire::space_core::MissionClaim msg;
+        if (!msg.read(r))
+            break;
+        if (!g_mission_sync_fix || space_rivals_active() ||
+            spaceext::relation(C.sess->my_id(), origin) != spaceext::Relation::Ally)
+            break;
+        if (msg.owner_pol == player_pol())
+            break;
+        g_mission_claims_rx++;
+        if (msg.claimed) {
+            if (g_partner_mission_claimed.size() < 256 || g_partner_mission_claimed.count(msg.source_planet))
+                g_partner_mission_claimed[msg.source_planet] = {origin, msg.owner_pol, msg.mission_id};
+        } else {
+            auto it = g_partner_mission_claimed.find(msg.source_planet);
+            if (it != g_partner_mission_claimed.end() && it->second.origin == origin)
+                g_partner_mission_claimed.erase(it);
+        }
         break;
     }
     default:
@@ -2840,6 +3240,7 @@ void tick(double now)
     terra_tick(now);
     terrain_hold_tick(now); // BUG-0900
     tut_sync_tick(now);     // BUG-1559
+    adv_mission_tick();     // BUG-1630
     for (auto it = g_partner_down.begin(); it != g_partner_down.end();)
         it = now > it->second + 2 ? g_partner_down.erase(it) : std::next(it);
     // a disabled partner here: a beacon on its ship
@@ -2902,9 +3303,12 @@ void on_session_end()
     g_tut_host_valid = false;
     g_tut_last_poll = 0;
     g_tut_guest_last_apply = 0;
+    reset_mission_sync_state();
     spaceext::session_end_all();
 }
 LIFECYCLE_HOOK("spacecoop.session", lifecycle::kSessionEnd, -40, [](const lifecycle::Ctx&) { on_session_end(); }, true); // C2 (BUG-1141): end_session (the Space features: spaceext::session_end_all)
+LIFECYCLE_HOOK("spacecoop.mission_world", lifecycle::kWorldChange, -38,
+               [](const lifecycle::Ctx&) { reset_mission_sync_state(); }, true);
 LIFECYCLE_HOOK("spacecoop.star_gen_join", lifecycle::kPlayerJoin, 10,
                [](const lifecycle::Ctx& c) {
                    replay_star_gen_to(c.player);
@@ -2948,9 +3352,23 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_MissionMgr = S("Simulator::cMissionManager::Get");
     a_SetFlightSchool = S("SporeCoop::MissionManager_SetFlightSchoolFinished");
     a_SetMission201 = S("SporeCoop::MissionManager_SetMission201Finished");
+    a_CreateMission = S("SporeCoop::cMissionManager_CreateMission");
+    a_MissionSetTarget = S("SporeCoop::cMission_SetTargetPlanet");
+    a_MissionAccept = S("SporeCoop::cMission_Accept");
+    a_RequirePlanets = S("Simulator::cStarManager::RequirePlanetsForStar");
+    a_GetPlanetRecords = S("Simulator::cStarRecord::GetPlanetRecords");
+    a_EmpireRequireHome = S("cEmpire_RequireHomePlanet");
+    a_HomePlanetRec = S("SporeCoop::GetPlayerHomePlanetRecord");
+    a_CommMgrGet = S("Simulator::cCommManager::Get");
+    a_CommRemovePtr = S("SporeCoop::cCommManager_RemoveCommEventPtr");
+    a_MarkMissionCompleted = S("SporeCoop::cMissionManager_MarkMissionCompleted");
+    a_AdvanceEmpireMission = S("SporeCoop::cPlayer_AdvanceEmpireMissionIndex");
+    a_HasMissionsAvail = S("Simulator::cMissionManager::HasMissionsAvailable");
     g_ok = a_PlayerUFOGet && a_Context && a_ActivePlanet;
     if (a_SetState)
         H->hook_create(M, (void*)a_SetState, (void*)h_SetState, (void**)&o_SetState);
+    if (a_HasMissionsAvail)
+        H->hook_create(M, (void*)a_HasMissionsAvail, (void*)h_HasMissionsAvail, (void**)&o_HasMissionsAvail);
     a_ColonizeFinish = S("SporeCoop::cMissionColonize_FinishObjective");
     if (uintptr_t cu = S("SporeCoop::cMissionColonize_Update"); cu && a_ColonizeFinish)
         H->hook_create(M, (void*)cu, (void*)h_ColonizeUpdate, (void**)&o_ColonizeUpdate);
@@ -3094,13 +3512,16 @@ std::string status()
              "tools_got=%u terra_sent=%u terra_got=%u terra_enabled=%u terra_rec_sent=%u terra_rec_got=%u terra_rec_set=%u terra_rec_skipped=%u terra_pending=%u terra_pended=%u terra_pend_applied=%u terra_kept=%u terra_resent=%u gifts_sent=%u gifts_got=%u jumps=%u jump_rivals_blocked=%u planets_seeded=%u stores_seeded=%u galaxy_msgs_skipped=%u respawns_forced=%u "
              "partners_here=%u partners_down=%u bad_origin=%u disable_off=%u own_mirror_raids=%u terra_refused=%u "
              "down_jumps_refused=%u tut_sync_tx=%u tut_sync_rx=%u tut_flags_applied=%u tut_drive_granted=%u tut_starter_granted=%u "
-             "star_gen_tx=%u star_gen_rx=%u star_gen_applied=%u star_species_tx=%u star_species_rx=%u star_species_applied=%u spices_seeded=%u names_seeded=%u\n",
+             "star_gen_tx=%u star_gen_rx=%u star_gen_applied=%u star_species_tx=%u star_species_rx=%u star_species_applied=%u spices_seeded=%u names_seeded=%u "
+             "adv_tx=%u adv_rx=%u adv_applied=%u mclaim_tx=%u mclaim_rx=%u mcleaned=%u mblocked=%u\n",
              (int)g_down, g_rescues, g_lost, g_raids_seen, g_raids_told, g_raid_bonus, g_missions_sent, g_tools_got,
              g_terra_sent, g_terra_got, g_terra_enabled, g_terra_rec_sent, g_terra_rec_got, g_terra_rec_set, g_terra_rec_skipped, (unsigned)g_terra_pending.size(), g_terra_pended, g_terra_pend_applied, (unsigned)g_terra_kept.size(), g_terra_resent, g_gifts_sent, g_gifts_got, g_jumps, g_jump_rivals_blocked, g_planets_seeded, g_stores_seeded, g_galaxy_msgs_skipped, g_respawns_forced,
              (unsigned)partners_here().size(), (unsigned)g_partner_down.size(), g_bad_origin, g_disable_off, g_own_mirror_raids,
              g_terra_refused, g_down_jumps_refused, g_tut_sync_tx, g_tut_sync_rx, g_tut_flags_applied,
              g_tut_drive_granted, g_tut_starter_granted, g_star_gen_tx, g_star_gen_rx, g_star_gen_applied,
-             g_star_species_tx, g_star_species_rx, g_star_species_applied, g_spices_seeded, g_names_seeded);
+             g_star_species_tx, g_star_species_rx, g_star_species_applied, g_spices_seeded, g_names_seeded,
+             g_adv_missions_tx, g_adv_missions_rx, g_adv_missions_applied, g_mission_claims_tx, g_mission_claims_rx,
+             g_missions_cleaned, g_missions_blocked);
     return b + spaceext::status_all();
 }
 

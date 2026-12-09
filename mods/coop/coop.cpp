@@ -1191,7 +1191,7 @@ static void frame_local_update(double now)
     // the effect hooks are installed once (game::init); this only gates their work to the played
     // stages (a hook removed at a stage change faulted the UI skinner's render thread, BUG-0451 review)
     game::set_world_relay(g_mode == modes::kCell || g_mode == modes::kCreature || g_mode == modes::kTribe
-                          || g_mode == modes::kCiv || g_mode == modes::kSpace);
+                          || g_mode == modes::kCiv || g_mode == modes::kSpace || g_mode == modes::kScenario);
     if (g_mode != prev_mode) {
         on_mode_change(prev_mode, g_mode);
         skg::invalidate_readable_cache(); // BUG-0791: stage teardown/load may release memory regions
@@ -1270,11 +1270,12 @@ static void frame_stage_ticks(double now)
 static void frame_send_state(double now)
 {
     // BUG-1093 (net.send_phase): every 0.05 s with the schedule's phase kept, a stop at once (net::state_due)
+    const bool creature_like = (g_mode == modes::kCreature || g_mode == modes::kScenario);
     float sp_now = 0;
-    if (g_sent_speed > 1.f && g_mode == modes::kCreature)
+    if (g_sent_speed > 1.f && creature_like)
         if (void* l = local_now())
             sp_now = drive::speed(game::velocity(l));
-    if (net::state_due(now, g_last_send, g_mode == modes::kCreature ? g_sent_speed : 0.f, sp_now)) {
+    if (net::state_due(now, g_last_send, creature_like ? g_sent_speed : 0.f, sp_now)) {
         net::PlayerState st = local_state();
         g_sent_speed = drive::speed(st.vel);
         if (g_sess.connected())
@@ -2630,7 +2631,11 @@ void support_init()
     p.chat_log = [](const std::string& t) { chat_log(t); };
     p.my_name = [] { return g_name; };
     p.entries = sync_all;
-    p.stands = [] { return (game_busy() & busy::kPaused) != 0; }; // BUG-1339
+    p.stands = [] {
+        if ((game_busy() & busy::kPaused) != 0)
+            return true;
+        return g_mode == modes::kScenario && !modes::scenario_play_ready();
+    }; // BUG-1339 + GA beam-down/intro deferral
     p.players_out = [] { // dead, respawning or not in a world: hidden on purpose (drive_puppet's rules)
         std::vector<uint8_t> v;
         double now = H->time_seconds();

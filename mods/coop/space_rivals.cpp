@@ -1005,7 +1005,7 @@ static void sanitize_city_pose(void* c, size_t idx)
     if (!readable(c, 0x20))
         return;
     float x = F<float>(c, 0x00), y = F<float>(c, 0x04), z = F<float>(c, 0x08);
-    bool bad_pos = !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || (x * x + y * y + z * z < 100.0f);
+    bool bad_pos = !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || (x * x + y * y + z * z < 1.0f);
     if (bad_pos) {
         // FillPlanetDataForTechLevel on unvisited planets leaves cCityData::pos at (0,0,0), which causes
         // 0/0 NaN cube-map projection faults at PlanetRecord_EcoLevel+0x858 (0x00BBD808) on landing (BUG-1555).

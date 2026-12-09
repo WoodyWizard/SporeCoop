@@ -6,6 +6,9 @@
 #include <map>
 #include <set>
 
+#include "captain_logic.h"
+#define OWN_CAPTAIN_PORTABLE_ONLY
+#include "own_captain.h"
 #include "rejoin_kept.h"
 #include "space_allies.h"
 #include "space_kept.h"
@@ -993,6 +996,86 @@ static void test_partner_city_broadcast_and_restore_rules()
     CHECK(!spaceallies::restore_planet_pol_needed(false));
 }
 
+static void test_kept_colony_restore_and_pose_rules()
+{
+    printf("kept colony restore wait/late-drain, pose sanitize, and T0 partner reapply\n");
+    using namespace spaceallies;
+
+    // Wait up to wait_until while K_KEPT_COLONY chunks are still arriving for K_KEPT planets.
+    CHECK(should_wait_for_kept_cities(true, true, 10.0, 12.5));
+    CHECK(!should_wait_for_kept_cities(true, false, 10.0, 12.5));  // all blobs arrived: proceed immediately
+    CHECK(!should_wait_for_kept_cities(true, true, 12.5, 12.5));   // deadline reached: proceed
+    CHECK(!should_wait_for_kept_cities(false, true, 10.0, 12.5));  // space.colony_cities off
+
+    // Late K_KEPT_COLONY drain only runs after K_KEPT restore finished for this world (so normal
+    // K_KEPT_COLONY-before-K_KEPT ordering is never discarded before colonize_own creates cCivData).
+    CHECK(should_drain_late_kept_cities(false, true, true, true, true, true, false, false));
+    CHECK(!should_drain_late_kept_cities(true, true, true, true, true, true, false, false));   // restore active
+    CHECK(!should_drain_late_kept_cities(false, false, true, true, true, true, false, false)); // nothing pending
+    CHECK(!should_drain_late_kept_cities(false, true, true, true, true, false, false, false)); // before K_KEPT done
+    CHECK(!should_drain_late_kept_cities(false, true, true, true, false, true, false, false)); // not from host world
+    CHECK(!should_drain_late_kept_cities(false, true, true, true, true, true, true, false));   // emigration in progress
+    CHECK(!should_drain_late_kept_cities(false, true, true, true, true, true, false, true));   // own Space save
+
+    // Never clobber real finite non-zero city positions/rotations; only sanitize zero/NaN poses.
+    CHECK(!city_pose_needs_sanitize(120.0f, -80.0f, 65.0f, 0.0f, 0.0f, 0.0f, 1.0f));
+    CHECK(!city_pose_needs_sanitize(2.0f, 0.0f, 0.0f, 0.5f, 0.5f, 0.5f, 0.5f));
+    CHECK(city_pose_needs_sanitize(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f));
+    CHECK(city_pose_needs_sanitize(NAN, 100.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f));
+    CHECK(city_pose_needs_sanitize(120.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+    CHECK(city_pose_needs_sanitize(120.0f, 0.0f, 0.0f, NAN, 0.0f, 0.0f, 1.0f));
+
+    // Reapply partner city blob whenever hash changed OR mirrored planet still has 0 cities (T0 planet).
+    CHECK(should_reapply_partner_cities(0x1234u, 0u, 1));
+    CHECK(should_reapply_partner_cities(0x1234u, 0x5678u, 1));
+    CHECK(!should_reapply_partner_cities(0x1234u, 0x1234u, 1));
+    CHECK(should_reapply_partner_cities(0x1234u, 0x1234u, 0)); // T0 planet had 0 cities: must reapply
+    CHECK(!should_reapply_partner_cities(0u, 0u, 0));
+}
+
+static void test_own_captain_outfitter_and_restore_rules()
+{
+    printf("own_captain outfitter adoption and restore eligibility\n");
+    using namespace own_captain;
+    using captain::Own;
+
+    // Visiting Space Captain Outfitter (kEditor / kEdit) or an adventure (kScenario) must preserve state.
+    CHECK(mode_keeps_captain_state(0x01654C05u));  // kSpace
+    CHECK(mode_keeps_captain_state(0x00DBDBA1u));  // kEditor (Captain Outfitter)
+    CHECK(mode_keeps_captain_state(0x01654C06u));  // kEdit
+    CHECK(mode_keeps_captain_state(0x01654C10u));  // kScenario
+    CHECK(!mode_keeps_captain_state(0x02CCD1D2u)); // kMenu
+    CHECK(!mode_keeps_captain_state(0x01654C04u)); // kCiv
+    CHECK(!mode_keeps_captain_state(0u));
+
+    constexpr uint32_t kHostCap1 = 0x10000001u;
+    constexpr uint32_t kHostCap2 = 0x10000002u;
+    constexpr uint32_t kGuestEdit = 0x20000099u;
+
+    // 1. Guest under creature.mode host (want=0, mine=0) before Outfitter edit: not eligible -> kNone.
+    bool elig = is_adopt_or_set_eligible(0, 0, true, kHostCap1, kHostCap1, true);
+    CHECK(!elig);
+    CHECK(captain::own_step(true, elig, 10.0, kHostCap1, 0, kHostCap1, 0) == Own::kNone);
+
+    // 2. Host edits Host's own captain and pushes kHostCap2 to Guest: tracked as new g_orig, never adopted.
+    CHECK(should_track_host_captain_update(false, true, kHostCap2, kHostCap1, true));
+    CHECK(!is_adopt_or_set_eligible(0, 0, true, kHostCap2, kHostCap1, true));
+    CHECK(!should_track_host_captain_update(true, true, kHostCap2, kHostCap1, true)); // already adopted guest cap
+
+    // 3. Guest edits captain in Captain Outfitter (want=0, mine=0, cur=kGuestEdit != orig, !host_cap): kAdopt!
+    CHECK(!should_track_host_captain_update(false, true, kGuestEdit, kHostCap2, false));
+    elig = is_adopt_or_set_eligible(0, 0, true, kGuestEdit, kHostCap2, false);
+    CHECK(elig);
+    CHECK(captain::own_step(true, elig, 10.0, kGuestEdit, 0, kHostCap2, 0) == Own::kAdopt);
+
+    // 4. After rehost/rejoin, saved world_note overrides creature.mode host / no lobby pick -> kSet restores kGuestEdit!
+    CHECK(note_overrides_mode_gates(kGuestEdit));
+    CHECK(!note_overrides_mode_gates(0));
+    elig = is_adopt_or_set_eligible(kGuestEdit, 0, true, kHostCap2, kHostCap2, true);
+    CHECK(elig);
+    CHECK(captain::own_step(true, elig, 10.0, kHostCap2, 0, kHostCap2, kGuestEdit) == Own::kSet);
+}
+
 int main()
 {
     test_jump_target();
@@ -1016,6 +1099,8 @@ int main()
     test_star_gen_sync();
     test_spice_and_name_seed();
     test_partner_city_broadcast_and_restore_rules();
+    test_kept_colony_restore_and_pose_rules();
+    test_own_captain_outfitter_and_restore_rules();
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

@@ -2,6 +2,7 @@
 // Pure portable Space allies/colonies helpers (safe to include from host unit tests)
 // plus narrow cross-TU runtime declarations between space_allies, space_map, and civ.
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -41,6 +42,43 @@ inline constexpr bool should_restore_host_home_civ(bool kept_host_home, uint8_t 
 // planet was originally owned by local player (never call SetPoliticalID(0xFFFFFFFFu), which runs
 // ConvertPlanetOwner and corrupts star+0x54 and civ[0]+0x14).
 inline constexpr bool restore_planet_pol_needed(bool own) { return own; }
+
+// Pure decision helper for space_map kept_tick(): wait up to wait_until while any planet in K_KEPT
+// is still waiting for its K_KEPT_COLONY city blob to finish arriving before calling colonize_own().
+inline constexpr bool should_wait_for_kept_cities(bool cities_on, bool any_missing_blob, double now, double wait_until)
+{
+    return cities_on && any_missing_blob && now < wait_until;
+}
+
+// Pure decision helper for space_map kept_tick(): drain late-arriving K_KEPT_COLONY blobs only after
+// K_KEPT restore has completed for the current world (so normal K_KEPT_COLONY-before-K_KEPT ordering
+// never drops blobs before colonize_own() creates the guest's cCivData).
+inline constexpr bool should_drain_late_kept_cities(bool restore_on, bool has_restore_cities, bool cities_on,
+                                                    bool in_space, bool from_host_world, bool restore_done_this_world,
+                                                    bool emig_in_progress, bool own_save)
+{
+    return !restore_on && has_restore_cities && cities_on && in_space && from_host_world && restore_done_this_world &&
+           !emig_in_progress && !own_save;
+}
+
+// Pure decision helper for space_allies cities_apply_into() / add_planet(): true only when a cCityData
+// entry has a non-finite or near-zero position or quaternion (never clobber valid real city poses).
+inline bool city_pose_needs_sanitize(float x, float y, float z, float qx, float qy, float qz, float qw)
+{
+    float p2 = x * x + y * y + z * z;
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(p2) || p2 < 1.0f)
+        return true;
+    float q2 = qx * qx + qy * qy + qz * qz + qw * qw;
+    return !std::isfinite(qx) || !std::isfinite(qy) || !std::isfinite(qz) || !std::isfinite(qw) ||
+           !std::isfinite(q2) || q2 < 0.01f;
+}
+
+// Pure decision helper for space_allies apply()/add_planet(): reapply partner city blob whenever
+// its hash changed or the mirrored planet's cCivData currently has 0 cities (e.g. T0 planets).
+inline constexpr bool should_reapply_partner_cities(uint32_t blob_hash, uint32_t applied_hash, size_t existing_cities)
+{
+    return blob_hash != 0 && (blob_hash != applied_hash || existing_cities == 0);
+}
 
 // Runtime cross-TU notifications implemented in mods/coop/space_allies.cpp.
 void on_partner_cities_updated(uint8_t owner, uint32_t planet);

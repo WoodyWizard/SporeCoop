@@ -70,7 +70,7 @@ static uintptr_t a_StarMgr, a_NextPol, a_GetEmpire, a_CreateEmpire, a_EmpireInit
     a_Save, a_Expand, a_PlayerEmpire, a_Color, a_NounMgr, a_GetData, a_MissionCb[4], a_SetState, a_StartRaid,
     a_Context, a_ActivePlanet, a_RequirePlanets, a_AllCities, a_GetPlanets, a_AddCivData, a_GetPlayer, a_FlagsAt, a_AllUFOs, a_TakeDamage, a_PlayerUFO, a_SpacePlayerData,
     a_SpaceGame, a_NearRebuild, a_NearVt, a_TransferStar, a_GameAlloc, a_CityName, a_CityCtor, a_AddCityData,
-    a_BuildingReserve, a_PickCreation;
+    a_BuildingReserve, a_PickCreation, a_WriteCityData;
 
 // ---- what each mirror changed (to undo it exactly) ----
 struct StarSnap {
@@ -114,7 +114,7 @@ struct Mirror {
     uint32_t species_key_seen = 0;
     uint32_t ufo_key_seen = 0;
     uint32_t ufo_set[3] = {};
-    size_t host_culture_seen = 0;
+    uint32_t host_culture_seen = 0;
     bool host_culture_pending = false;
     std::map<uint32_t, std::array<uint32_t, 3>> culture_orig;
     std::map<uint32_t, std::array<uint32_t, 3>> culture_set;
@@ -242,6 +242,40 @@ static uint32_t blob_fnv1a(const std::vector<uint8_t>& b)
         h *= 16777619u;
     }
     return h ? h : 1u;
+}
+
+static uint32_t hash_host_culture(const std::vector<designs::Val>& hc)
+{
+    if (hc.empty())
+        return 0;
+    uint32_t h = 2166136261u;
+    for (const auto& w : hc) {
+        uint32_t vals[4] = {w.key, w.v[0], w.v[1], w.v[2]};
+        for (uint32_t x : vals) {
+            h ^= x;
+            h *= 16777619u;
+        }
+    }
+    return h ? h : 1u;
+}
+
+static bool planet_needs_city_sanitize(void* rec)
+{
+    if (!readable(rec, 0x168))
+        return false;
+    for (void* civ : ptr_vec((uint8_t*)rec + 0x15C, 32)) {
+        if (!readable(civ, 0x48))
+            continue;
+        for (void* c : ptr_vec((uint8_t*)civ + 0x3C, 64)) {
+            if (!readable(c, 0x20))
+                continue;
+            if (spaceallies::city_pose_needs_sanitize(F<float>(c, 0x00), F<float>(c, 0x04), F<float>(c, 0x08),
+                                                      F<float>(c, 0x0C), F<float>(c, 0x10), F<float>(c, 0x14),
+                                                      F<float>(c, 0x18)))
+                return true;
+        }
+    }
+    return false;
 }
 
 static std::string cities_apply_into(void* rec, void* civ, const std::vector<uint8_t>& blob, bool check_active,
@@ -637,6 +671,10 @@ static bool add_star(Mirror& m, void* s)
     memcpy(z.species, (uint8_t*)s + 0x74, 12);
     m.stars[id] = z;
     F<uint32_t>(s, 0x54) = m.pol;
+    if (z.emp == 0xFFFFFFFFu) {
+        F<int>(s, 0x4C) = 5;
+        F<uint32_t>(s, 0x5C) |= 0x100u;
+    }
     thiscall<void>(a_AddStar, m.emp, s);
     if (F<uint32_t>(m.emp, 0xB0) == 0xFFFFFFFFu)
         thiscall<void>(a_SetHomeStar, m.emp, s);
@@ -679,18 +717,23 @@ static void add_planet(Mirror& m, void* rec)
         for (void* c : s.civ)
             thiscall<void>(a_AddCivData, rec, c);
         F<uint32_t>(rec, 0x2C) |= 0x40;
-        if (pblob && pblob_hash != s.city_blob_hash &&
+        size_t existing = readable(s.civ[0], 0x48) ? ptr_vec((uint8_t*)s.civ[0] + 0x3C, 64).size() : 0;
+        if (pblob && should_reapply_partner_cities(pblob_hash, s.city_blob_hash, existing) &&
             cities_apply_into(rec, s.civ[0], *pblob, true, false).empty())
             s.city_blob_hash = pblob_hash;
     } else {
         cdecl_call<void>(a_FillPlanet, rec, 5); // cCivData of the star's empire + its cCityData
+        bool applied_blob = false;
         if (pblob) {
             auto cnew = ptr_vec((uint8_t*)rec + 0x15C, 64);
             if (cnew.size() > s.civ_before &&
-                cities_apply_into(rec, cnew[s.civ_before], *pblob, false, false).empty())
+                cities_apply_into(rec, cnew[s.civ_before], *pblob, false, false).empty()) {
                 s.city_blob_hash = pblob_hash;
+                applied_blob = true;
+            }
         }
-        spacerivals::sanitize_planet_cities(rec); // BUG-1617: FillPlanetDataForTechLevel leaves pos=(0,0,0) -> 0x00BBD808
+        if (!applied_blob || planet_needs_city_sanitize(rec))
+            spacerivals::sanitize_planet_cities(rec); // BUG-1617: FillPlanetDataForTechLevel leaves pos=(0,0,0) -> 0x00BBD808
     }
     auto civ = ptr_vec((uint8_t*)rec + 0x15C, 64);
     for (size_t i = keep_host_home ? 0 : s.civ_before; i < civ.size(); i++)
@@ -732,18 +775,23 @@ static void add_planet_own(Mirror& m, void* rec)
         for (void* c : s.civ)
             thiscall<void>(a_AddCivData, rec, c);
         F<uint32_t>(rec, 0x2C) |= 0x40;
-        if (pblob && pblob_hash != s.city_blob_hash &&
+        size_t existing = readable(s.civ[0], 0x48) ? ptr_vec((uint8_t*)s.civ[0] + 0x3C, 64).size() : 0;
+        if (pblob && should_reapply_partner_cities(pblob_hash, s.city_blob_hash, existing) &&
             cities_apply_into(rec, s.civ[0], *pblob, true, false).empty())
             s.city_blob_hash = pblob_hash;
     } else {
         cdecl_call<void>(a_FillPlanet, rec, 5); // cCivData of the star's empire (mine) + its cCityData
+        bool applied_blob = false;
         if (pblob) {
             auto cnew = ptr_vec((uint8_t*)rec + 0x15C, 64);
             if (cnew.size() > s.civ_before &&
-                cities_apply_into(rec, cnew[s.civ_before], *pblob, false, false).empty())
+                cities_apply_into(rec, cnew[s.civ_before], *pblob, false, false).empty()) {
                 s.city_blob_hash = pblob_hash;
+                applied_blob = true;
+            }
         }
-        spacerivals::sanitize_planet_cities(rec); // BUG-1617: FillPlanetDataForTechLevel leaves pos=(0,0,0) -> 0x00BBD808
+        if (!applied_blob || planet_needs_city_sanitize(rec))
+            spacerivals::sanitize_planet_cities(rec); // BUG-1617: FillPlanetDataForTechLevel leaves pos=(0,0,0) -> 0x00BBD808
     }
     uint32_t pol = my_pol();
     auto civ = ptr_vec((uint8_t*)rec + 0x15C, 64);
@@ -891,7 +939,7 @@ static void apply_mirror_appearance(Mirror& m, bool force_species)
         // Host's building/vehicle designs come from wsync civ_design (designs::host_culture()), not species::design_ids(0).
         if (m.id == 0 && !spaceext::is_host()) {
             const auto hc = designs::host_culture();
-            m.host_culture_seen = hc.size();
+            m.host_culture_seen = hash_host_culture(hc);
             m.host_culture_pending = false;
             for (const auto& w : hc) {
                 if (!w.v[0] || active_dids.count(w.key))
@@ -1008,8 +1056,6 @@ static void apply(Mirror& m)
             if (!pblob || pblob->empty())
                 continue;
             uint32_t h = blob_fnv1a(*pblob);
-            if (h == ps.city_blob_hash)
-                continue;
             auto civs = ptr_vec((uint8_t*)ps.rec + 0x15C, 64);
             void* target_civ = nullptr;
             uint32_t want_pol = ps.own ? my_pol() : m.pol;
@@ -1021,7 +1067,12 @@ static void apply(Mirror& m)
             }
             if (!target_civ && !civs.empty())
                 target_civ = ps.kept_host_home ? civs[0] : (civs.size() > ps.civ_before ? civs[ps.civ_before] : nullptr);
-            if (target_civ && cities_apply_into(ps.rec, target_civ, *pblob, true, false).empty())
+            if (!target_civ)
+                continue;
+            size_t existing = ptr_vec((uint8_t*)target_civ + 0x3C, 64).size();
+            if (!should_reapply_partner_cities(h, ps.city_blob_hash, existing))
+                continue;
+            if (cities_apply_into(ps.rec, target_civ, *pblob, true, false).empty())
                 ps.city_blob_hash = h;
         }
     }
@@ -1540,7 +1591,8 @@ static void tick(double now)
             uint32_t ck = creations::player_key(m.id, creations::kCreature).instance;
             uint32_t uk = creations::player_key(m.id, creations::kUfo).instance;
             bool host_cult_dirty = m.id == 0 && !spaceext::is_host() &&
-                                   (designs::host_culture().size() != m.host_culture_seen || m.host_culture_pending);
+                                   (hash_host_culture(designs::host_culture()) != m.host_culture_seen ||
+                                    m.host_culture_pending);
             if ((!m.species_is_partner && ck) || ck != m.species_key_seen || (uk && uk != m.ufo_key_seen) ||
                 host_cult_dirty) {
                 g_next_sync = 0;
@@ -1836,11 +1888,17 @@ static std::string colonize(uint32_t id, bool restore)
         return F<uint32_t>(star, 0x54) == pol ? "" : "a colony of another empire";
     if (F<uint32_t>(rec, 0x194) >= 4 && restore)
         return "a civilization lives there";
+    uint32_t prev_emp = F<uint32_t>(star, 0x54);
     F<uint32_t>(star, 0x54) = pol;
+    if (prev_emp == 0xFFFFFFFFu) {
+        F<int>(star, 0x4C) = 5;
+        F<uint32_t>(star, 0x5C) |= 0x100u;
+    }
     thiscall<void>(a_AddStar, me, star);
     cdecl_call<void>(a_PlanetTech, rec, 5);
     cdecl_call<void>(a_FillPlanet, rec, 5);
-    spacerivals::sanitize_planet_cities(rec); // BUG-1617: FillPlanetDataForTechLevel leaves pos=(0,0,0) -> 0x00BBD808
+    if (planet_needs_city_sanitize(rec))
+        spacerivals::sanitize_planet_cities(rec); // BUG-1617: FillPlanetDataForTechLevel leaves pos=(0,0,0) -> 0x00BBD808
     thiscall<void>(a_AddPlanet, me, rec);
     planet_set_pol(rec, pol);
     return "";
@@ -1874,6 +1932,28 @@ static std::vector<uint8_t> cities_read(uint32_t id)
     void* civ = rec ? my_civ(rec) : nullptr;
     if (!civ)
         return {};
+    if (context() == 0 && active_planet_record() == rec && a_WriteCityData && a_NounMgr && a_AllCities) {
+        void* nm = cdecl_call<void*>(a_NounMgr);
+        void* vec = nm ? thiscall<void*>(a_AllCities, nm) : nullptr;
+        uint32_t mp = my_pol();
+        for (void* city : ptr_vec(vec, 256)) {
+            if (!readable(city, 0x348) || F<uint32_t>(city, 0x30) != mp)
+                continue;
+            void* cd = F<void*>(city, 0x2F0);
+            if (!readable(cd, 0xC4))
+                continue;
+            bool bad_pose = spaceallies::city_pose_needs_sanitize(F<float>(cd, 0x00), F<float>(cd, 0x04),
+                                                                  F<float>(cd, 0x08), F<float>(cd, 0x0C),
+                                                                  F<float>(cd, 0x10), F<float>(cd, 0x14),
+                                                                  F<float>(cd, 0x18));
+            uint8_t* cb = F<uint8_t*>(cd, 0x7C);
+            uint8_t* ce = F<uint8_t*>(cd, 0x80);
+            size_t cd_blds = (cb && ce > cb) ? (size_t)(ce - cb) / wire::space_map::kBuildingBytes : 0;
+            size_t live_blds = ptr_vec((uint8_t*)city + 0x340, 256).size();
+            if (bad_pose || (cd_blds == 0 && live_blds > 0))
+                thiscall<void>(a_WriteCityData, city);
+        }
+    }
     std::vector<wire::space_map::City> v;
     for (void* c : ptr_vec((uint8_t*)civ + 0x3C, wire::space_map::kCityMax)) {
         if (!readable(c, 0xC4))
@@ -1997,7 +2077,8 @@ static std::string cities_apply_into(void* rec, void* civ, const std::vector<uin
         if (fresh)
             thiscall<void>(a_AddCityData, civ, c);
     }
-    spacerivals::sanitize_planet_cities(rec); // BUG-1617: guard against zero/NaN city poses from wire blobs
+    if (planet_needs_city_sanitize(rec))
+        spacerivals::sanitize_planet_cities(rec); // BUG-1617: guard against zero/NaN city poses from wire blobs
     // the civilization's counts as AddCityData keeps them: turrets, and the size without the turrets
     int turrets = 0, buildings = 0;
     for (void* c : ptr_vec((uint8_t*)civ + 0x3C, 64))
@@ -2546,6 +2627,7 @@ static bool init(const SkHost* h, SkMod* m)
     a_AddCityData = S("SporeCoop::cCivData_AddCityData");
     a_BuildingReserve = S("SporeCoop::cCityData_BuildingReserve");
     a_PickCreation = S("Simulator::cCultureSet::PickCreation");
+    a_WriteCityData = S("SporeCoop::City_WriteCityData");
     uintptr_t need[] = {a_StarMgr, a_NextPol, a_GetEmpire, a_CreateEmpire, a_EmpireInit, a_AddStar, a_SetHomeStar,
                         a_AddPlanet, a_SetSpecies, a_GetSpecies, a_PlanetTech, a_FillPlanet, a_MapErase, a_MapAt,
                         a_HomeStarMap, a_RelMgr, a_RelMap, a_RelData, a_RelReset, a_AllyAdd, a_AllyRemove,

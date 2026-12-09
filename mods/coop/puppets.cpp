@@ -838,8 +838,9 @@ static bool cocoon_held(Remote& r, const net::PlayerState& s, double now)
 void drive_puppet(Remote& r, double now)
 {
     net::PlayerState s;
-    r.buf.jump_speed = g_mode == modes::kCreature ? modes::puppet_jump_speed() : 0.f; // BUG-0499
-    r.buf.interp_fall = g_mode == modes::kCreature; // BUG-0680 (drive.puppet_fall: the Creature puppets' stops)
+    const bool creature_like = (g_mode == modes::kCreature || g_mode == modes::kScenario);
+    r.buf.jump_speed = creature_like ? modes::puppet_jump_speed() : 0.f; // BUG-0499
+    r.buf.interp_fall = creature_like; // BUG-0680 (drive.puppet_fall: the Creature puppets' stops)
     if (!r.buf.sample(now, s))
         return;
     silent_tick(r, now);
@@ -847,9 +848,10 @@ void drive_puppet(Remote& r, double now)
     // the game's cocoon; once in it, also while its game is not back in the world yet (no avatar after the editor)
     if (cocoon_held(r, s, now))
         return;
-    // dead players are hidden until they respawn
+    // dead players are hidden until they respawn; GA partner puppets wait until local beam-down/intro finishes (state 3)
     bool visible = g_adapter && g_local && (s.flags & net::PF_IN_WORLD) && !(s.flags & net::PF_DEAD) &&
-                   r.buf.age(now) < 5.0 && (r.echo || same_place(s)) && now >= g_puppet_hide_until;
+                   r.buf.age(now) < 5.0 && (r.echo || same_place(s)) && now >= g_puppet_hide_until &&
+                   (g_mode != modes::kScenario || modes::scenario_play_ready());
     // BUG-0280: the host keeps its world simulated around every partner it shows in its own place
     if (visible && g_sess.role() == net::Role::Host)
         views::note(r.id, view_pos(s), g_mode, now);
@@ -1472,7 +1474,7 @@ COOP_FIX("creature.avatar_bhv_anims", "BUG-1253", g_avatar_bhv_fix, "creature: w
 uint32_t g_own_bhv_anims = 0, g_bhv_anims_played = 0; // tests (coop.status / coop.track)
 void on_own_behaviour_anim(void* creature, uint32_t anim, int a, int b)
 {
-    if (!g_avatar_bhv_fix || !creature || creature != game::avatar() || !game::in_creature_stage())
+    if (!g_avatar_bhv_fix || !creature || creature != game::avatar() || !game::in_creature_or_scenario())
         return;
     if (g_anim_log)
         LOG("avatar behaviour anim 0x%08X a=%d b=%d", anim, a, b);

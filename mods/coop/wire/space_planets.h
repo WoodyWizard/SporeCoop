@@ -1,6 +1,7 @@
-// MSG_SPACE payloads of space_planets.cpp (kinds 80..83: shared colony spice, star gen, star species). Rules: wire/common.h.
+// MSG_SPACE payloads of space_planets.cpp (kinds 80..84: shared colony spice, star gen, star species, solar orbits). Rules: wire/common.h.
 #pragma once
 
+#include <cmath>
 #include <utility>
 
 #include "common.h"
@@ -106,6 +107,53 @@ struct StarSpecies {
         star = r.u32();
         key = wire::get_key(r);
         return r.ok() && star != 0 && (key.v[0] != 0 || key.v[1] != 0 || key.v[2] != 0);
+    }
+};
+
+constexpr size_t kMaxSolarPlanets = 32;
+
+struct SolarPlanetPos {
+    uint32_t planet = 0;
+    float x = 0.f, y = 0.f, z = 0.f;
+};
+
+// K_SOLAR_ORBITS 84 (any): u32 StarID, u8 n (<= 32), n x {u32 PlanetID, f32 x, f32 y, f32 z}
+struct SolarOrbits {
+    uint32_t star = 0;
+    std::vector<SolarPlanetPos> planets;
+    void write(net::Writer& w) const
+    {
+        w.u32(star);
+        size_t n = planets.size() < kMaxSolarPlanets ? planets.size() : kMaxSolarPlanets;
+        w.u8((uint8_t)n);
+        for (size_t i = 0; i < n; i++) {
+            w.u32(planets[i].planet);
+            w.f32(planets[i].x);
+            w.f32(planets[i].y);
+            w.f32(planets[i].z);
+        }
+    }
+    bool read(net::Reader& r)
+    {
+        planets.clear();
+        star = r.u32();
+        uint8_t n = r.u8();
+        if (!r.ok() || star == 0 || n > kMaxSolarPlanets || r.left() < (size_t)n * 16)
+            return false;
+        planets.reserve(n);
+        for (uint8_t i = 0; i < n; i++) {
+            SolarPlanetPos p;
+            p.planet = r.u32();
+            p.x = r.f32();
+            p.y = r.f32();
+            p.z = r.f32();
+            if (!r.ok() || p.planet == 0 || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+                planets.clear();
+                return false;
+            }
+            planets.push_back(p);
+        }
+        return r.ok();
     }
 };
 

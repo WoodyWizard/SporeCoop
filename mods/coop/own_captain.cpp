@@ -29,6 +29,7 @@
 #include "savestrip.h"
 #include "space_ext.h"
 #include "space_rivals.h"
+#include "species_line_core.h"
 #include "sporekit_game.hpp"
 
 namespace creations {
@@ -51,6 +52,9 @@ struct K3 {
 };
 static K3 g_orig, g_mine;             // the world's captain, ours (instance 0: none set)
 static uint32_t g_epoch, g_world;     // the Space world they belong to
+static uint32_t g_note_world;         // world crc where g_adopted captain was last persisted
+static uint32_t g_note_remap_src;     // cached shadowed captain note instance -> unshadowed local key
+static creations::Key g_note_remap_dst;
 static double g_since, g_next;
 static bool g_saving;                 // the save hooks put the world's captain in
 static bool g_adopted;                // g_mine is a captain the game made for this player
@@ -83,9 +87,57 @@ static K3 unmap_host_captain(const K3& k)
 static bool guest() { return S && S->role() == net::Role::Client && S->connected(); }
 static bool space_rivals() { return spacerivals::active() || spaceext::rivals(); }
 
+// Resolve a saved per-world captain note (worlds.ini [captain]) to a loadable unshadowed key.
+static creations::Key resolve_saved_captain(uint32_t note)
+{
+    creations::Key n{note, captain::kCreatureType, captain::kCreatureGroup};
+    if (!creations::host_shadows(creations::kCreature, n))
+        return n;
+    if (creations::mine(creations::kCreature).key == n) {
+        creations::Key oh = creations::own_here(creations::kCreature);
+        if (oh.instance && !creations::host_shadows(creations::kCreature, oh))
+            return oh;
+    }
+    if (g_note_remap_src == note && g_note_remap_dst.instance && creations::key_known(g_note_remap_dst))
+        return g_note_remap_dst;
+    std::vector<uint8_t> data;
+    uint32_t content = 0;
+    if (creations::line_pack(n, data, content) && content) {
+        uint32_t shared = species::shared_instance(content);
+        creations::Key reg = creations::line_register(data, shared, "our own captain");
+        if (reg.instance) {
+            g_note_remap_src = note;
+            g_note_remap_dst = reg;
+            return reg;
+        }
+    }
+    return {};
+}
+
 // the creation this game would take as its captain now ({} with g_why: none)
 static K3 wanted()
 {
+    // Always check a per-world saved captain note FIRST, before creature.mode / plays_own gates:
+    // a guest who customized their captain in the Space Captain Outfitter keeps it across rehost/rejoin.
+    const uint32_t note = creations::world_note("captain", g_world);
+    if (note_overrides_mode_gates(note)) {
+        creations::Key nk = resolve_saved_captain(note);
+        if (nk.instance && !creations::host_shadows(creations::kCreature, nk) && creations::key_known(nk) &&
+            game::species_by_key({nk.instance, nk.type, nk.group})) {
+            g_why = "";
+            return {nk.instance, nk.type, nk.group};
+        }
+        if (creations::one_creature() || !creations::plays_own(creations::kCreature)) {
+            if (!nk.instance) {
+                g_shadowed++;
+                g_why = "saved captain key is shadowed by host world (BUG-0278)";
+            } else {
+                g_unknown++;
+                g_why = "saved captain is not loadable here yet";
+            }
+            return {};
+        }
+    }
     if (creations::one_creature()) {
         g_why = "creature.mode host";
         return {};
@@ -97,12 +149,6 @@ static K3 wanted()
     // Use own_here() so a guest creature whose raw key is shadowed by the host's world (BUG-0278)
     // resolves to its unshadowed remapped key instead of giving up.
     creations::Key k = creations::own_here(creations::kCreature);
-    if (uint32_t note = creations::world_note("captain", g_world)) { // the player's own captain of this world
-        creations::Key n{note, captain::kCreatureType, captain::kCreatureGroup};
-        if (creations::key_known(n) && !creations::host_shadows(creations::kCreature, n) &&
-            game::species_by_key({n.instance, n.type, n.group}))
-            k = n;
-    }
     if (!k.instance || !captain::is_creature(k.type, k.group)) {
         g_why = "no own creature key";
         return {};
@@ -124,12 +170,14 @@ static K3 wanted()
 // the world's captain back (session end, the switch turned off)
 static void put_back()
 {
-    uint8_t* e = g_mine.i ? empire() : nullptr;
+    uint8_t* e = g_mine.i && !space_rivals() ? empire() : nullptr;
     if (e && same(at(e), g_mine) && g_orig.i && !is_remapped_host_key(g_orig)) {
         write(e, g_orig);
         g_puts++;
     }
     g_mine = {};
+    g_note_remap_src = 0;
+    g_note_remap_dst = {};
 }
 
 void tick(double now)
@@ -140,41 +188,59 @@ void tick(double now)
     if (now < g_next)
         return;
     g_next = now + 0.5;
-    const bool space = game::mode_id() == modes::kSpace;
-    const uint32_t ep = space ? game::stage_epoch(modes::kSpace) : 0;
-    if (!space || ep != g_epoch) { // another world (or none): its own captain and empire
+    const uint32_t mode = game::mode_id();
+    const bool space = mode == modes::kSpace;
+    if (!mode_keeps_captain_state(mode)) {
+        g_epoch = 0;
+        g_world = 0;
+        g_note_world = 0;
+        g_since = now;
+        g_orig = g_mine = {};
+        g_adopted = g_orig_read = false;
+        return;
+    }
+    if (!space)
+        return; // keep g_epoch, g_world, g_orig, g_mine across Captain Outfitter / editor / adventure
+    const uint32_t ep = game::stage_epoch(modes::kSpace);
+    if (ep != g_epoch) { // another Space world: its own captain and empire
         g_epoch = ep;
         g_world = modes::current_world();
+        g_note_world = 0;
         g_since = now;
         g_orig = g_mine = {};
         g_adopted = g_orig_read = false;
     }
-    uint8_t* e = space ? empire() : nullptr;
+    if (g_world == 0)
+        g_world = modes::current_world();
+    if (g_adopted && g_mine.i && g_world != 0 && g_note_world != g_world) {
+        creations::world_note_set("captain", g_world, g_mine.i);
+        g_note_world = g_world;
+        H->log(M, SK_INFO, "own captain: saved adopted guest captain %08X for world %08X (BUG-1475)", g_mine.i, g_world);
+    }
+    uint8_t* e = empire();
     if (!e)
         return;
-    // In Space Rivals the guest owns its own empire and captain: never overwrite or revert mCaptainKey.
-    if (space_rivals()) {
-        g_mine = g_orig = {};
-        g_adopted = g_orig_read = false;
-        g_why = "space rivals";
-        return;
-    }
     if (!g_fix || !guest()) {
         if (g_mine.i)
             put_back();
         return;
     }
+    if (spacerivals::emigration_in_progress())
+        return;
     const K3 cur = at(e);
     if (now - g_since < captain::kSettle)
         return; // (the world's own start: its captain is set at the Space enter, "Name Your Captain" may ask)
     const bool cur_remapped = is_remapped_host_key(cur);
     const K3 cur_world = cur_remapped ? unmap_host_captain(cur) : cur;
+    const bool cur_is_host_cap = cur_remapped || creations::is_host_captain_key({cur.i, cur.t, cur.g});
     if (!g_orig_read) {
         if (cur_remapped && !cur_world.i)
             return; // never capture an unmapped 0x7D host remap key as the world's captain
         g_orig = cur_world;
         g_orig_read = true;
     }
+    if (should_track_host_captain_update(g_adopted, g_orig_read, cur_world.i, g_orig.i, cur_is_host_cap))
+        g_orig = cur_world;
     const K3 want = wanted();
     if (!want.i && g_mine.i && !g_adopted) { // no own creature any more (host mode, another choice): the world's
         put_back();
@@ -186,7 +252,9 @@ void tick(double now)
         g_sets++;
         return;
     }
-    switch (captain::own_step(true, want.i || g_mine.i, now - g_since, cur_world.i, g_mine.i, g_orig.i, want.i)) {
+    const bool eligible =
+        is_adopt_or_set_eligible(want.i, g_mine.i, g_orig_read, cur_world.i, g_orig.i, cur_is_host_cap);
+    switch (captain::own_step(true, eligible, now - g_since, cur_world.i, g_mine.i, g_orig.i, want.i)) {
     case captain::Own::kSet:
         write(e, want);
         g_mine = want;
@@ -195,13 +263,17 @@ void tick(double now)
                    g_orig.i);
         break;
     case captain::Own::kAdopt: // the game made a new captain for us (the outfitter): ours
-        if (cur_remapped)
-            break; // never adopt a 0x7D remapped host captain key as our own
+        if (cur_remapped || cur_is_host_cap)
+            break; // never adopt a host captain key (raw or 0x7D remapped) as our own
         g_mine = cur;
         g_adopted = true;
         g_adopts++;
-        creations::world_note_set("captain", g_world, cur.i);
-        H->log(M, SK_INFO, "own captain: the game gave us the captain %08X: kept as ours (BUG-1475)", cur.i);
+        if (g_world != 0) {
+            creations::world_note_set("captain", g_world, cur.i);
+            g_note_world = g_world;
+        }
+        H->log(M, SK_INFO, "own captain: guest's edited captain %08X adopted and saved for world %08X (BUG-1475)", cur.i,
+               g_world);
         break;
     case captain::Own::kHold:
         if (!g_mine.i && !cur_remapped)

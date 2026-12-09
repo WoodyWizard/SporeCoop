@@ -7,6 +7,7 @@
 #include "designs.h"
 
 namespace civ {
+uint8_t space_owner_of_pol(uint32_t pol, uint32_t planet_id);
 
 // ---------------- guest ----------------
 void* local_city_near(const net::Vec3& p)
@@ -659,38 +660,96 @@ static bool buildings_mode_ok()
         return true;
     return m == modes::kSpace && C.space_place && (C.space_place() & 0x40000000u);
 }
+static uint32_t space_building_did(void* b)
+{
+    switch (game::noun_id(b)) {
+    case 0x018EB106u: return 0x4E3F7777u; // House
+    case 0x018EA2CCu: return 0x47C10953u; // Factory
+    case 0x01A56ABAu: return 0x72C49181u; // Entertainment
+    case 0x018EA1EBu: return 0x99E92F05u; // City Hall
+    }
+    return 0;
+}
+
 void host_buildings_tick(double now)
 {
     if (!g_host_buildings_fix || !is_guest() || !buildings_mode_ok() || now - g_bld_sweep_at < 1.0)
         return;
     g_bld_sweep_at = now;
+    if (!nm())
+        return;
+    const bool in_space = game::mode_id() == modes::kSpace;
+    const uint32_t planet_id = (in_space && C.space_place) ? (C.space_place() & 0x3FFFFFFFu) : 0;
+    std::unordered_map<uint32_t, std::array<uint32_t, 3>> host_cult;
+    if (in_space) {
+        for (const auto& w : designs::host_culture())
+            if (w.v[0] && (w.v[1] == kBuildingModelType || w.key == 0x99E92F05u || w.key == 0x4E3F7777u ||
+                           w.key == 0x47C10953u || w.key == 0x72C49181u))
+                host_cult[w.key] = {w.v[0], w.v[1] ? w.v[1] : kBuildingModelType, w.v[2]};
+    }
     unsigned pending = 0;
-    for (void* b : city_buildings_all()) {
-        uint32_t* mk = &F<uint32_t>(b, kBModelKey);
-        if (!mk[0] || mk[0] == 0xFFFFFFFFu || mk[1] != kBuildingModelType)
-            continue;
-        auto it = g_bld_rekeyed.find(b);
-        if (it != g_bld_rekeyed.end() && it->second.ours == mk[0])
-            continue; // ours already
-        if (own_designs_holds(b))
-            continue; // BUG-1274: its owner's own design
-        bool wait = false;
-        creations::Key hk = creations::host_design({mk[0], mk[1], mk[2]}, creations::kMkBuilding, &wait);
-        if (wait) {
-            pending++;
-            continue;
+    for (void* city : all_cities()) {
+        const uint8_t city_owner = in_space ? space_owner_of_pol(pol_of(city), planet_id) : 0xFF;
+        for (void* b : vec_of((uint8_t*)city + kCityBuildings)) {
+            if (!b)
+                continue;
+            uint32_t* mk = &F<uint32_t>(b, kBModelKey);
+            if (!mk[0] || mk[0] == 0xFFFFFFFFu || mk[1] != kBuildingModelType)
+                continue;
+            auto it = g_bld_rekeyed.find(b);
+            if (it != g_bld_rekeyed.end() && it->second.ours == mk[0])
+                continue; // ours already (also protects custom keys applied by kCmdSpacePlannerSync)
+            if (own_designs_holds(b))
+                continue; // BUG-1274: its owner's own design
+            bool wait = false;
+            creations::Key hk = creations::host_design({mk[0], mk[1], mk[2]}, creations::kMkBuilding, &wait);
+            if (wait) {
+                pending++;
+                continue;
+            }
+            if (hk.instance != mk[0]) {
+                creations::Model m = creations::ensure_model(hk, creations::kMkBuilding);
+                if (!m.key.instance)
+                    continue; // cannot be built here: it keeps the model it has
+                BldRekey r{{mk[0], mk[1], mk[2]}, m.key.instance};
+                uint32_t k[3] = {m.key.instance, m.key.type, m.key.group};
+                set_building_key(b, k);
+                g_bld_rekeyed[b] = r;
+                g_n.bld_rekeys++;
+                H->log(M, SK_INFO, "civ: a building's model %08X is the host's own design: %08X here (BUG-0670)",
+                       r.orig[0], k[0]);
+                continue;
+            }
+            // In Space, PlanetCiv_FromRecord may substitute a random Sporepedia building when Host's
+            // building key was unknown on Guest. Rekey intact buildings in Host-owned Space cities to
+            // Host's actual culture design so existing colony buildings match Host immediately on landing.
+            if (!in_space || city_owner != 0 || host_cult.empty() || F<int>(b, kBuildingState) == 2)
+                continue;
+            uint32_t did = space_building_did(b);
+            auto cit = did ? host_cult.find(did) : host_cult.end();
+            if (cit == host_cult.end())
+                continue;
+            const auto& host_raw = cit->second;
+            bool wait2 = false;
+            creations::Key hk2 =
+                creations::host_design({host_raw[0], host_raw[1], host_raw[2]}, creations::kMkBuilding, &wait2);
+            if (wait2) {
+                pending++;
+                continue;
+            }
+            if (!hk2.instance)
+                continue;
+            creations::Model m2 = creations::ensure_model(hk2, creations::kMkBuilding);
+            if (!m2.key.instance || mk[0] == m2.key.instance)
+                continue;
+            BldRekey r{{host_raw[0], host_raw[1], host_raw[2]}, m2.key.instance};
+            uint32_t k[3] = {m2.key.instance, m2.key.type, m2.key.group};
+            set_building_key(b, k);
+            g_bld_rekeyed[b] = r;
+            g_n.bld_rekeys++;
+            H->log(M, SK_INFO, "civ: Space host colony building %08X (did %08X) rekeyed to host design %08X (raw %08X)",
+                   mk[0], did, k[0], host_raw[0]);
         }
-        if (hk.instance == mk[0])
-            continue; // not the host's own (a premade, a generated design): as it is
-        creations::Model m = creations::ensure_model(hk, creations::kMkBuilding);
-        if (!m.key.instance)
-            continue; // cannot be built here: it keeps the model it has
-        BldRekey r{{mk[0], mk[1], mk[2]}, m.key.instance};
-        uint32_t k[3] = {m.key.instance, m.key.type, m.key.group};
-        set_building_key(b, k);
-        g_bld_rekeyed[b] = r;
-        g_n.bld_rekeys++;
-        H->log(M, SK_INFO, "civ: a building's model %08X is the host's own design: %08X here (BUG-0670)", r.orig[0], k[0]);
     }
     g_n.bld_pending = pending;
 }

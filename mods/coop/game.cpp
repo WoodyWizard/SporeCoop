@@ -97,7 +97,7 @@ static int c_threads(void*, int argc, const char* const* argv, SkOut* out)
 }
 
 static uintptr_t a_NounGet, a_DestroyInstance, a_CreatureCreate, a_NPCTickAI, a_ModeMgrGet;
-static uintptr_t a_SpeciesMgrGet, a_GetSpecies, a_CreateHerd, a_CinematicGet;
+static uintptr_t a_SpeciesMgrGet, a_GetSpecies, a_CreateHerd, a_CinematicGet, a_WalkTo;
 
 typedef void(SK_CDECL* AddEvo_t)(float);
 static AddEvo_t o_AddEvo;
@@ -1587,6 +1587,7 @@ bool init(const SkHost* host, SkMod* mod)
     a_SpeciesMgrGet = H->sym("Editors::cSpeciesManager::Get");
     a_GetSpecies = H->sym("Editors::cSpeciesManager::GetSpeciesProfile");
     a_CreateHerd = H->sym("Simulator::cGameNounManager::CreateHerd");
+    a_WalkTo = H->sym("Simulator::cCreatureBase::WalkTo");
     a_PlayAnim = H->sym("Simulator::cCreatureBase::PlayAnimation");
     a_PlayAnimTo = H->sym("Simulator::cCreatureBase::PlayAnimationTo");
     if (a_PlayAnim)
@@ -1677,6 +1678,11 @@ uint32_t mode_id()
 }
 
 bool in_creature_stage() { return mode_id() == 0x1654C01; }
+bool in_creature_or_scenario()
+{
+    uint32_t m = mode_id();
+    return m == 0x1654C01 || m == 0x1654C10;
+}
 
 // BUG-0264: the game leaves a stage for the galaxy menu (the quit message 0x4715068: a received
 // world, coop.load, coop.menu) and tears the stage down while mode_id() still reads that stage: the
@@ -2424,6 +2430,19 @@ void move_to(void* c, const net::Vec3& dst, float stop_dist)
     Vector3 p{dst.x, dst.y, dst.z};
     // cLocomotiveObject::MoveTo(const Vector3&, float goalStop, float acceptableStop, bool)
     vcall<void>(spatial(c), 0xE0 / 4, &p, stop_dist, stop_dist * 2.f, 0);
+}
+
+bool walk_to(void* c, const net::Vec3& dst, const net::Vec3& facing, float stop_dist)
+{
+    if (!c || !a_WalkTo || pose_refused(&dst, nullptr))
+        return false;
+    if (!std::isfinite(facing.x) || !std::isfinite(facing.y) || !std::isfinite(facing.z))
+        return false;
+    Vector3 p{dst.x, dst.y, dst.z};
+    Vector3 f{facing.x, facing.y, facing.z};
+    // cCreatureBase::WalkTo(int gait /* 2 = walk */, const Vector3* dst, const Vector3* facing, float goalStop, float acceptableStop)
+    thiscall<void>(a_WalkTo, c, 2, &p, &f, stop_dist, stop_dist * 2.f);
+    return true;
 }
 
 void stop(void* c) { vcall<void>(spatial(c), 0xEC / 4); }

@@ -191,6 +191,15 @@ inline bool should_guest_restart_for_new_run(int32_t local_state, bool avatar_de
     return false;
 }
 
+// Detects whether a decrease in cScenarioPlayMode::mCompleted (+0x28) indicates an actual adventure replay rather
+// than a mid-act UncreditGoal (0x00F199A0, called when a player drops a bring-goal item).
+inline bool is_completed_drop_replay(int32_t act, int32_t completed, int32_t last_completed, uint32_t journal_act,
+                                     bool from_end)
+{
+    bool dropped = (last_completed >= 0 && completed >= 0 && completed < last_completed);
+    return dropped && act == 0 && completed == 0 && (journal_act > 0 || from_end);
+}
+
 // ---------------------------------------------------------------- E-A: Shared Run Journal
 
 enum class EntryKind : uint8_t {
@@ -253,10 +262,14 @@ struct HostJournal {
             return nullptr;
         if (g.act > wire::adventure::kMaxAct || g.slot > wire::adventure::kMaxGoalSlot)
             return nullptr;
+        if (g.required > wire::adventure::kMaxGoalCount)
+            g.required = wire::adventure::kMaxGoalCount;
+        if (g.count > wire::adventure::kMaxGoalCount)
+            g.count = wire::adventure::kMaxGoalCount;
         uint64_t k = goal_key(g.act, g.slot);
         uint32_t& prev = goal_counts[k];
         if (g.count == 0)
-            g.count = prev + 1;
+            g.count = std::min(prev + 1, wire::adventure::kMaxGoalCount);
         if (g.count <= prev)
             return nullptr;
         prev = g.count;

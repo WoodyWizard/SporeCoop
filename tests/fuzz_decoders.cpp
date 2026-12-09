@@ -1114,7 +1114,7 @@ struct RivalsFactionHdr {
     // wire/space_core.h
     wire_dec<wire::space_core::Down>, wire_dec<wire::space_core::Raid>, wire_dec<wire::space_core::Mission>,
     wire_dec<wire::space_core::Terra>, wire_dec<wire::space_core::Gift>, wire_dec<wire::space_core::Sculpt>,
-    wire_dec<wire::space_core::Colour>,
+    wire_dec<wire::space_core::Colour>, wire_dec<wire::space_core::AdvMission>, wire_dec<wire::space_core::MissionClaim>,
     // wire/space_contracts.h
     wire_dec<wire::space_contracts::State>, wire_dec<wire::space_contracts::Accept>, wire_dec<wire::space_contracts::Result>,
     // wire/space_diplomacy.h
@@ -1126,7 +1126,7 @@ struct RivalsFactionHdr {
     wire_dec<wire::space_allies::Raids>, wire_dec<wire::space_allies::Defended>,
     // wire/space_planets.h
     wire_dec<wire::space_planets::Spice>, wire_dec<wire::space_planets::SpiceTaken>, wire_dec<wire::space_planets::StarGen>,
-    wire_dec<wire::space_planets::StarSpecies>,
+    wire_dec<wire::space_planets::StarSpecies>, wire_dec<wire::space_planets::SolarOrbits>,
     // wire/space_eco.h
     wire_dec<wire::space_eco::Eco>,
     // wire/space_ufo.h (BUG-1288)
@@ -1140,7 +1140,7 @@ struct RivalsFactionHdr {
     wire_dec<wire::adventure::Hello>, wire_dec<wire::adventure::Welcome>, wire_dec<wire::adventure::Propose>,
     wire_dec<wire::adventure::Commit>, wire_dec<wire::adventure::ActChange>, wire_dec<wire::adventure::Outcome>,
     wire_dec<wire::adventure::Death>, wire_dec<wire::adventure::Hit>, wire_dec<wire::adventure::ActorBatch>,
-    wire_dec<wire::adventure::HostAdventure>,
+    wire_dec<wire::adventure::HostAdventure>, wire_dec<wire::adventure::ActorAnimBatch>,
     // wire/rivals.h (MSG_RIVALS, WP-R1 of 0.8.0) & wire/rivals_faction.h (MSG_RIVALS_FACTION)
     wire_dec<wire::rivals::Snapshot>, wire_dec<wire::rivals::RelReq>, wire_dec<wire::rivals::InfReq>,
     wire_dec<wire::rivals::DraftReq>, wire_dec<wire::rivals::Event>, wire_dec<RivalsFactionHdr>,
@@ -1219,8 +1219,15 @@ static void fuzz_wire_modules(Rng& R, int iters)
     fuzz_struct<c::Mission>("core Mission", R, iters, [](Rng& R) {
         c::Mission m; m.reward = R.f32();
         for (int n = (int)R.below(R.below(8) ? 9 : 40), i = 0; i < n; i++) m.tools.push_back(key3(R));
+        if (R.below(2))
+            m.mission_id = R.u32();
+        if (R.below(2)) {
+            m.owner_pol = R.u32();
+            m.source_planet = R.u32();
+            m.mission_flags = R.u32();
+        }
         return m;
-    });
+    }, [](const c::Mission& m) { return (size_t)5 + 12 * m.tools.size(); });
     fuzz_struct<c::Terra>("core Terra", R, iters, [](Rng& R) { return c::Terra{R.u32(), {R.f32(), R.f32(), R.f32()}}; });
     fuzz_struct<c::Gift>("core Gift", R, iters, [](Rng& R) { return c::Gift{R.u8(), key3(R), (int32_t)R.below(1200) - 100}; });
     fuzz_struct<c::Sculpt>("core Sculpt", R, iters, [](Rng& R) {
@@ -1229,6 +1236,12 @@ static void fuzz_wire_modules(Rng& R, int iters)
         return s;
     });
     fuzz_struct<c::Colour>("core Colour", R, iters, [](Rng& R) { return c::Colour{R.u32(), R.u32(), R.u32(), R.u32()}; });
+    fuzz_struct<c::AdvMission>("core AdvMission", R, iters, [](Rng& R) {
+        return c::AdvMission{R.u32() | 1u, R.u32(), R.u32(), R.u32() | 1u, R.u32() | 1u};
+    });
+    fuzz_struct<c::MissionClaim>("core MissionClaim", R, iters, [](Rng& R) {
+        return c::MissionClaim{R.u32() | 1u, R.u32() | 1u, R.u32(), (uint8_t)R.below(2)};
+    });
 
     namespace k = wire::space_contracts;
     fuzz_struct<k::State>("contracts State", R, iters, [](Rng& R) {
@@ -1298,6 +1311,18 @@ static void fuzz_wire_modules(Rng& R, int iters)
         if (!k.v[0] && !k.v[1] && !k.v[2])
             k.v[0] = R.u32() | 1u;
         return p::StarSpecies{R.u32() | 1u, k};
+    });
+    fuzz_struct<p::SolarOrbits>("planets SolarOrbits", R, iters, [](Rng& R) {
+        p::SolarOrbits so;
+        so.star = R.u32() | 1u;
+        size_t n = R.below(p::kMaxSolarPlanets + 1);
+        for (size_t i = 0; i < n; i++) {
+            float x = (float)((int)R.below(20001) - 10000) / 7.f;
+            float y = (float)((int)R.below(20001) - 10000) / 7.f;
+            float z = (float)((int)R.below(20001) - 10000) / 7.f;
+            so.planets.push_back({R.u32() | 1u, x, y, z});
+        }
+        return so;
     });
 
     namespace e = wire::space_eco;
@@ -1576,8 +1601,22 @@ static void fuzz_wire_adventure(Rng& R, int iters)
             for (float& f : s.vel) f = (float)((int)R.below(2001) - 1000) / 10.f;
             s.hp = (float)R.below(5000);
             s.max_hp = (float)R.below(5000);
-            s.flags = R.below(2) ? a::kActorFlagDead : 0;
+            s.flags = (uint8_t)((R.below(2) ? a::kActorFlagDead : 0) | (R.below(2) ? a::kActorFlagHoldingItem : 0));
             x.actors.push_back(s);
+        }
+        return x;
+    });
+    fuzz_struct<a::ActorAnimBatch>("adventure ActorAnimBatch", R, iters / 2, [&](Rng& R) {
+        a::ActorAnimBatch x; x.hdr = hdr(R);
+        int n = (int)R.below(a::kMaxActorAnimsPerBatch + 1);
+        for (int i = 0; i < n; i++) {
+            a::ActorAnim e;
+            e.host_key = R.u32() | 1u;
+            e.anim = R.u32() | 1u;
+            e.how = (uint8_t)R.below(3);
+            e.a = R.u8();
+            e.b = (int32_t)R.u32();
+            x.anims.push_back(e);
         }
         return x;
     });

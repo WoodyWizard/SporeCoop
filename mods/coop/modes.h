@@ -77,6 +77,7 @@ bool adventure_content_key(uint32_t out[3]);
 bool adventure_mission_key(uint32_t out[3]);
 // cScenarioPlayMode* (cScenarioMode +0x78) when in kScenario, else nullptr
 void* adventure_play_mode();
+bool scenario_play_ready();
 // cScenarioData* (cScenarioMode +0x74) when in kScenario, else nullptr
 void* adventure_data();
 // cScenarioMode +0xCC sub-mode when in kScenario (1 = Edit Mode, 2 = Play Mode), else 0

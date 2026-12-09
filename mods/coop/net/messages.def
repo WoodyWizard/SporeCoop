@@ -91,14 +91,17 @@
 // and 0x1000 flag sync, 17 bytes; older 1.6 peers ignore unknown kind 82).
 // 0.8.5.4: space 1.8 adds MSG_SPACE kind 35 K_TRIBUTE (any -> peers shared Space tribute demand/payment sync) and
 // kind 83 K_STAR_SPECIES (host -> guests authoritative tech 2..5 star species key sync); older 1.7 peers ignore them.
+// 0.8.5.6: creature 1.7 adds MSG_ADVENTURE kind 10 K_ACTOR_ANIMS and kActorFlagHoldingItem; space 1.9 appends optional
+// trailing owner_pol, source_planet, mission_flags to K_MISSION and adds MSG_SPACE kinds 84 K_SOLAR_ORBITS, 95
+// K_ADV_MISSION, and 96 K_MISSION_CLAIM; older peers ignore them.
 FAMILY(session,   1, 1, 5, STAGE_ALWAYS, "session", "net/protocol.h wire/history.h wire/rivals.h")
 FAMILY(world,     2, 1, 2, STAGE_ALWAYS, "world transfer", "world_resume.h")
-FAMILY(creature,  3, 1, 6, STAGE_CREATURE, "Creature", "wire/adventure.h wire/adv_editor.h")
+FAMILY(creature,  3, 1, 7, STAGE_CREATURE, "Creature", "wire/adventure.h wire/adv_editor.h")
 FAMILY(npc,       4, 1, 3, STAGE_CREATURE | STAGE_TRIBE | STAGE_CIV, "mirrored creature and world state", "wire/rivals_faction.h")
 FAMILY(cell,      5, 1, 4, STAGE_CELL, "Cell", "")
 FAMILY(tribe,     6, 1, 3, STAGE_TRIBE, "Tribe", "wire/tribe_anim.h")
 FAMILY(civ,       7, 1, 4, STAGE_CIV | STAGE_SPACE, "Civilization", "")
-FAMILY(space,     8, 1, 8, STAGE_SPACE, "Space", "wire/common.h wire/space_core.h wire/space_map.h wire/space_contracts.h wire/space_diplomacy.h wire/space_finale.h wire/space_rivalry.h wire/space_allies.h wire/space_trade.h wire/space_planets.h wire/space_badges.h wire/space_eco.h wire/space_ufo.h")
+FAMILY(space,     8, 1, 9, STAGE_SPACE, "Space", "wire/common.h wire/space_core.h wire/space_map.h wire/space_contracts.h wire/space_diplomacy.h wire/space_finale.h wire/space_rivalry.h wire/space_allies.h wire/space_trade.h wire/space_planets.h wire/space_badges.h wire/space_eco.h wire/space_ufo.h")
 FAMILY(shared,    9, 1, 0, STAGE_TRIBE | STAGE_CIV | STAGE_SPACE, "shared resources", "wire/common.h wire/shared_res.h")
 FAMILY(creations, 10, 1, 3, STAGE_ALWAYS, "creations", "species_line_core.h library_core.h")
 

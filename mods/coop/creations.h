@@ -74,6 +74,8 @@ void* player_species(uint8_t player);
 Key player_captain_key(uint8_t player);
 void captain_list_recheck(); // tests (BUG-1279, coop.captain plant): the host reads its captain's list again now
 void* player_captain_species(uint8_t player);
+// True if k matches the host's current Space captain key (raw or 0x7D...... remapped).
+bool is_host_captain_key(const Key& k);
 
 // Species of the host's world that a guest's game does not have (creatures of the host's own My
 // Creations or of its Sporepedia downloads live on its planet): the guest asks, the host sends the

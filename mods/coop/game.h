@@ -40,6 +40,7 @@ uint64_t off_main_calls(); // game calls through the skg helpers made off the ma
 bool ready();                              // symbols ok
 uint32_t mode_id();
 bool in_creature_stage();
+bool in_creature_or_scenario();
 // BUG-0119: a counter of creature worlds (entering the creature stage, another avatar in it; the
 // editors keep it). Identity of a world where the avatar's address is not enough (pooled objects).
 // Call once per frame at least (coop.cpp on_frame); 0 always with set_world_epoch_fix(false) (tests)
@@ -110,6 +111,7 @@ void place(void* c, const net::Vec3& pos, const net::Quat& rot);
 void set_position(void* c, const net::Vec3& pos);
 void set_orientation(void* c, const net::Quat& rot);
 void move_to(void* c, const net::Vec3& dst, float stop_dist);
+bool walk_to(void* c, const net::Vec3& dst, const net::Vec3& facing, float stop_dist = 0.3f);
 void stop(void* c);
 void set_speed(void* c, float speed);
 float scale(void* c);

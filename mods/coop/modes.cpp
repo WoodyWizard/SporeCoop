@@ -50,7 +50,7 @@ int g_puppet_air_variant = 0;     // tests (coop.track air <v>): 1 placed withou
 
 static bool own_airborne(void* av)
 {
-    return game::in_creature_stage() && !game::grounded(av) && !game::is_dead(av) &&
+    return game::in_creature_or_scenario() && !game::grounded(av) && !game::is_dead(av) &&
            drive::over_ground(game::position(av)) > kAirOver;
 }
 
@@ -201,7 +201,7 @@ COOP_FIX("creature.puppet_ground", "BUG-0366", g_puppet_ground_fix, "creature: t
 
 static void puppet_sneak(void* p, const net::PlayerState& s)
 {
-    if (!game::in_creature_stage())
+    if (!game::in_creature_or_scenario())
         return;
     bool want = (s.flags & net::PF_SNEAKING) && !(s.flags & net::PF_DEAD);
     if (want && skg::readable(p, 0xE5C) && skg::field<float>(p, 0xE58) < 1.f)
@@ -257,7 +257,7 @@ uint32_t g_puppets_ungrounded = 0;     // tests (coop.puppet agl)
 static void puppet_unground(void* p, const net::PlayerState& s_in, const net::Vec3& target, bool air, drive::State& ds,
                             double now)
 {
-    if (!game::in_creature_stage() || air || (s_in.flags & net::PF_DEAD) || drive::speed(s_in.vel) >= 0.3f) {
+    if (!game::in_creature_or_scenario() || air || (s_in.flags & net::PF_DEAD) || drive::speed(s_in.vel) >= 0.3f) {
         ds.under_since = -1;
         return;
     }
@@ -314,8 +314,8 @@ static void creature_drive(void* p, const net::PlayerState& s_in, drive::State& 
     ds.drawn = game::position(p);
     net::PlayerState s = s_in;
     // BUG-0376: the partner is off the ground: never onto this game's ground
-    const bool air = game::in_creature_stage() && (s.flags & net::PF_JUMPING) && !(s.flags & net::PF_DEAD);
-    if (g_puppet_ground_fix && game::in_creature_stage() && !air) {
+    const bool air = game::in_creature_or_scenario() && (s.flags & net::PF_JUMPING) && !(s.flags & net::PF_DEAD);
+    if (g_puppet_ground_fix && game::in_creature_or_scenario() && !air) {
         const float over = drive::over_ground(s.pos);
         if (over > kMoundMin && over <= drive::kOverGround) {
             // BUG-0435: a grounded partner this high stands on raised ground (a nest mound): kSink under its own height
@@ -325,7 +325,7 @@ static void creature_drive(void* p, const net::PlayerState& s_in, drive::State& 
             s.pos = drive::on_own_ground(s.pos);
         game::mound_hold(p, s.pos); // BUG-0434
     }
-    if (game::in_creature_stage())
+    if (game::in_creature_or_scenario())
         s.pos = drive::out_of_ground(s.pos, true); // BUG-0513: 3-15 m under this game's ground
     puppet_unground(p, s_in, s.pos, air, ds, now); // BUG-0683
     const bool jumped = ds.jump_have && net::dist(s.pos, ds.jump_from) > kJumpM;
@@ -354,7 +354,7 @@ static void creature_drive(void* p, const net::PlayerState& s_in, drive::State& 
     if (drive::speed(s.vel) <= 0.3f && !holding)
         s.vel = drive::path_velocity(ds);
     float sp = drive::speed(s.vel);
-    bool walk = game::in_creature_stage() && sp > 0.3f && net::dist(game::position(p), s.pos) < 8.f;
+    bool walk = game::in_creature_or_scenario() && sp > 0.3f && net::dist(game::position(p), s.pos) < 8.f;
     if (air) {
         // BUG-0376: in the air the puppet is where the partner is (walked on: its walk goes on after the landing),
         // not grounded, so the game's update lets it fall instead of putting it onto its terrain
@@ -455,12 +455,11 @@ COOP_FIX("adventure.puppet_captain", "BUG-1254", g_adventure_puppet_fix,
 static bool g_captain_scale_fix = true;
 COOP_FIX("adventure.captain_scale", "BUG-0793", g_captain_scale_fix,
          "adventure: partner captain puppets render at their true per-captain scale (1.0x) instead of the 1.15x Creature puppet factor");
-static bool scenario_play_ready()
+bool scenario_play_ready()
 {
-    // Wait until the local beam-down / intro cinematic finishes (play state == 3) before treating the captain
-    // as active for partner puppet spawning or sync-check. Spawning a puppet into avatar_herd during state 1/2
-    // stalls the beam-down cinematic indefinitely, and exposing g_local while scenario_spawn defers causes 60 Hz
-    // "failed to show" retries and transient sync-check mismatches.
+    // Wait until the local beam-down / intro cinematic finishes (play state == 3) before spawning partner puppets.
+    // Spawning a puppet into avatar_herd during state 1/2 stalls the beam-down cinematic indefinitely, while
+    // scenario_local() still exposes the captain during state 1 so coop.avatar and intro tests see it.
     if (void* pm = adventure_play_mode()) {
         if (skg::readable((uint8_t*)pm + 0x90, 4)) {
             int32_t st = *(int32_t*)((uint8_t*)pm + 0x90);
@@ -474,8 +473,6 @@ static void* scenario_local()
 {
     if (adventure_sub_mode() == 1)
         return nullptr; // BUG-0863: Adventure Editor has no playable avatar or partner puppets
-    if (!scenario_play_ready())
-        return nullptr;
     return creature_local();
 }
 static void* scenario_spawn(const net::PlayerState& s, void* av)
