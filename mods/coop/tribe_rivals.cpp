@@ -1064,23 +1064,33 @@ using CommunityEditorSell_t = void(SK_THISCALL*)(void*, void*);
 static CommunityEditorSell_t o_CommunityEditorSell = nullptr;
 static void SK_THISCALL h_CommunityEditorSell(void* editor, void* spatial)
 {
-    if (g_tribe_082_fix && active() && is_guest() &&
-        vtable_ok(spatial, g_tribe_sell_cast_fix ? 0xBC : 0x10)) { // BUG-1673
-        void* gd = g_tribe_sell_cast_fix
-                       ? vcall<void*>(spatial, kSpatialCastVtableSlot, kTribeToolTypeId)
-                       : vcall<void*>(spatial, 0xC / 4, (uint32_t)0x17F243Bu);
-        if (gd && game::listed(gd, kToolNoun) && skg::readable(gd, 0x1FC)) {
-            void* tt = F<void*>(gd, 0x1F8);
-            int kind = tribe::tool_type(gd);
-            if (tt == tribe_of_player(my_id()) && kind >= kMinToolKind && kind <= kMaxToolKind) {
-                net::Writer w;
-                write_food_sync(w, {CustomOp::SellTool, my_id(), kind, 0});
-                rivals::send_faction_to(0, rivals::Stage::Tribe, wire::rivals_faction::SK_STAGE_CUSTOM, w);
-                if (tribe::local_play())
-                    g_guest_away_food.offset += tool_sell_refund(kind); // avoid double-counting refund in FoodDelta
-                g_tools_sold++;
-                if (H && M)
-                    H->log(M, SK_INFO, "tribe_rivals: guest requested sell of tool hut kind=%d (BUG-1580/BUG-1586)", kind);
+    if (is_guest() && vtable_ok(spatial, g_tribe_sell_cast_fix ? 0xBC : 0x10)) { // BUG-1673
+        if (g_tribe_082_fix && active()) {
+            void* gd = g_tribe_sell_cast_fix
+                           ? vcall<void*>(spatial, kSpatialCastVtableSlot, kTribeToolTypeId)
+                           : vcall<void*>(spatial, 0xC / 4, (uint32_t)0x17F243Bu);
+            if (gd && game::listed(gd, kToolNoun) && skg::readable(gd, 0x1FC)) {
+                void* tt = F<void*>(gd, 0x1F8);
+                int kind = tribe::tool_type(gd);
+                if (tt == tribe_of_player(my_id()) && kind >= kMinToolKind && kind <= kMaxToolKind) {
+                    net::Writer w;
+                    write_food_sync(w, {CustomOp::SellTool, my_id(), kind, 0});
+                    rivals::send_faction_to(0, rivals::Stage::Tribe, wire::rivals_faction::SK_STAGE_CUSTOM, w);
+                    if (tribe::local_play())
+                        g_guest_away_food.offset += tool_sell_refund(kind); // avoid double-counting refund in FoodDelta
+                    g_tools_sold++;
+                    if (H && M)
+                        H->log(M, SK_INFO, "tribe_rivals: guest requested sell of tool hut kind=%d (BUG-1580/BUG-1586)", kind);
+                }
+            }
+        } else if (!active() && tribe::active() && !tribe::local_play()) {
+            // BUG-1642: Also relay tool shack sells in Tribe Together so Host removes the shack instead of respawning it.
+            void* gd = vcall<void*>(spatial, kSpatialCastVtableSlot, kTribeToolTypeId);
+            if (gd && game::listed(gd, kToolNoun) && skg::readable(gd, 0x1FC)) {
+                void* tt = F<void*>(gd, 0x1F8);
+                int kind = tribe::tool_type(gd);
+                if (tt == tribe::player_tribe() && kind >= kMinToolKind && kind <= kMaxToolKind)
+                    tribe::guest_relay_together_sell(kind);
             }
         }
     }

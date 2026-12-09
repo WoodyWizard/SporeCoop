@@ -678,6 +678,11 @@ int animal_rel_to_member(void* a, void* member);
 bool animal_is_hostile_to(void* a, void* member);
 bool domesticate_animal(void* a, void* pt);
 bool set_animal_species_rel(void* a, int rel);
+extern uintptr_t a_PropInitVec3; // BUG-1642: App::Property Vector3 stack init for Fishing Action 1
+bool host_sell_together_tool(uint8_t from, int kind);
+bool host_move_tool(uint8_t from, int kind, const net::Vec3& old_pos, const net::Vec3& new_pos, const net::Quat& rot);
+bool host_stance_emote(uint8_t from, int stance, const std::vector<uint16_t>& ids);
+void guest_relay_together_sell(int kind);
 
 uint16_t id_of(void* c);
 extern bool g_fix_chiefs;

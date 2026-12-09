@@ -711,6 +711,22 @@ void host_command(uint8_t from, net::Reader& r)
             g_cmds_rejected++;
         return;
     }
+    if (kind == tribe_logic::kCmdSellTool) { // BUG-1642: Together guest sells a tool shack
+        if (!host_sell_together_tool(from, action))
+            g_cmds_rejected++;
+        return;
+    }
+    if (kind == tribe_logic::kCmdMoveTool) { // BUG-1662: guest moves/rotates a tool shack in Tribe Planner
+        net::Quat rot{r.f32(), r.f32(), r.f32(), r.f32()};
+        if (!r.ok() || !host_move_tool(from, action, tgt.pos, pos, rot))
+            g_cmds_rejected++;
+        return;
+    }
+    if (kind == tribe_logic::kCmdStanceEmote) { // BUG-1662: guest stance toggle cheer/threaten emote
+        if (!host_stance_emote(from, action, ids))
+            g_cmds_rejected++;
+        return;
+    }
     // CitizenAction values of the game's own orders are 0..28 (docs/re/tribe.md 2)
     if (kind == CMD_ACTION && (action < 0 || action > 28)) {
         g_cmds_rejected++;
@@ -752,6 +768,23 @@ void host_command(uint8_t from, net::Reader& r)
         tribe_rivals::is_hostile_citizen_action(action) && rivals::valid_player(target_owner) && target_owner != from)
         tribe_rivals::note_pvp_aggression(from, target_owner);
 
+    // BUG-1642: DoActionGeneric (0x00CD13F2) calls DomesticateAnimal(animal, tribe) BEFORE issuing Action 25;
+    // Action 25 itself never calls DomesticateAnimal, so do it here on Host for friendly wild animals.
+    if (kind == CMD_ACTION && action == 25 && target && sender_tribe && game::noun_id(target) == 0x18EB45Eu &&
+        !is_domesticated_animal(target, sender_tribe)) {
+        (void)domesticate_animal(target, sender_tribe);
+    }
+
+    // BUG-1642: Reconstruct stack App::Property Vector3 (type 0x31) for Fishing Action 1 hotspot.
+    uint8_t fish_prop[0x18] = {};
+    void* action_prop = nullptr;
+    if (kind == CMD_ACTION && action == 1 && a_PropInitVec3 && std::isfinite(pos.x) && std::isfinite(pos.y) &&
+        std::isfinite(pos.z) && (pos.x != 0.f || pos.y != 0.f || pos.z != 0.f)) {
+        float pv[3] = {pos.x, pos.y, pos.z};
+        thiscall<void*>(a_PropInitVec3, fish_prop, (const float*)pv);
+        action_prop = fish_prop;
+    }
+
     int ran = 0;
     for (uint16_t id : ids) {
         HEntry* hm = g_host.members.find(id);
@@ -776,9 +809,9 @@ void host_command(uint8_t from, net::Reader& r)
             continue;
         } else if (order_dec == tribe_rivals::OrderDecision::RunFriendlyFire) {
             if (!ff_try_order(id, hm->data.owner, target, action))
-                thiscall<void*>(a_DoAction, c, action, target, (void*)nullptr);
+                thiscall<void*>(a_DoAction, c, action, target, action_prop);
         } else {
-            thiscall<void*>(a_DoAction, c, action, target, (void*)nullptr);
+            thiscall<void*>(a_DoAction, c, action, target, action_prop);
         }
         g_cmds_done++;
         ran++;

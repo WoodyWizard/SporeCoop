@@ -513,8 +513,10 @@ inline bool ufo_mirror_stage(bool fix, uint32_t mode_id)
 
 // ---------------- Tribe guest social befriending (BUG-1561) ----------------
 
-constexpr uint8_t kCmdSocialPlay = 5;   // MSG_TRIBE_CMD sub-kind: guest plays instrument slot 3/4/5 during social session
+constexpr uint8_t kCmdSocialPlay = 5;   // MSG_TRIBE_CMD sub-kind: guest plays instrument/weapon slot 0..5
 constexpr uint8_t kAnimTribeSocial = 22; // MSG_TRIBE_ANIM sub-kind: host -> guest Tribal social session state sync
+constexpr uint8_t kAnimPenEggs = 23;     // MSG_TRIBE_ANIM sub-kind: host -> guest domesticated pen + egg basket food (BUG-1660)
+constexpr uint8_t kAnimToolPose = 24;    // MSG_TRIBE_ANIM sub-kind: host -> guest tool shack move/rotate pose (BUG-1662)
 
 // ChooseInputActionID (0xCCF130) returns 0x2B ("Select your Chieftain to socialize!") when clicking a neutral/friendly
 // NPC villager in Social Mode if playerTribe->mpLeader (+0x11C) is not selected. In Together co-op, the host owns the
@@ -558,6 +560,30 @@ inline bool guest_mission_action(int action, bool social_fix)
 // ---------------- Tribe guest consequence abilities (BUG-1564) ----------------
 
 constexpr uint8_t kCmdConsequenceAbility = 6; // MSG_TRIBE_CMD sub-kind: guest activates Tribe consequence ability (types 52..57)
+constexpr uint8_t kCmdSellTool = 7;           // MSG_TRIBE_CMD sub-kind: Together guest sells tool shack (BUG-1642)
+constexpr uint8_t kCmdMoveTool = 8;           // MSG_TRIBE_CMD sub-kind: guest moves/rotates tool shack in Planner (BUG-1662)
+constexpr uint8_t kCmdStanceEmote = 9;        // MSG_TRIBE_CMD sub-kind: guest toggles stance cheer/threaten emote (BUG-1662)
+
+// BUG-1642 / BUG-1662: Valid Tribe tool shack kinds (1..9: Axe, Spear, Torch, Didgeridoo, Maracas, Horn, Healing, Fishing, Gathering).
+inline bool valid_tribe_tool_kind(int kind) { return kind >= 1 && kind <= 9; }
+
+// BUG-1662: Validate a tool shack move/rotate target position relative to its owning village center.
+inline bool valid_tool_move_pos(float tx, float ty, float tz, float nx, float ny, float nz, float max_radius = 150.0f)
+{
+    if (!std::isfinite(tx) || !std::isfinite(ty) || !std::isfinite(tz) || !std::isfinite(nx) || !std::isfinite(ny) ||
+        !std::isfinite(nz))
+        return false;
+    float dx = nx - tx, dy = ny - ty, dz = nz - tz;
+    return (dx * dx + dy * dy + dz * dz) <= (max_radius * max_radius);
+}
+
+// BUG-1660: Sanitize replicated egg basket food value (cTribe+0x2C0) before writing on Guest.
+inline float sanitize_pen_egg_food(float raw)
+{
+    if (!std::isfinite(raw) || raw < 0.0f)
+        return 0.0f;
+    return std::min(raw, 1000.0f);
+}
 
 // Native Tribe consequence ability types (cCreatureAbility +0x08, table 0x0169DE4C slots 0..5, verified GOG 2024):
 //   52 (0x34) Traps            <- Cell Carnivore  (0xCFB01B93)
