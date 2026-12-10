@@ -9,6 +9,8 @@
 <p align="center">
   <!-- support:top:start -->
   <a href="https://buymeacoffee.com/chamomilewoods"><img src="https://img.shields.io/badge/Support%20the%20author-Coffee-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=FFDD00&labelColor=1a1240" alt="Support the author - Buy me a coffee" height="35"></a>
+  &nbsp;
+  <a href="https://nowpayments.io/donation/chamomilewoods"><img src="https://img.shields.io/badge/Donate-Crypto-F7931A?style=for-the-badge&logo=bitcoin&logoColor=white&labelColor=1a1240" alt="Support the author - Donate with Crypto" height="35"></a>
   <!-- support:top:end -->
   &nbsp;
   <a href="https://github.com/WoodyWizard/SporeCoop/releases/latest"><img src="https://img.shields.io/github/v/release/WoodyWizard/SporeCoop?style=for-the-badge&label=Download&color=2fd6b5&labelColor=1a1240&logo=github&logoColor=white" alt="Download SporeCoop (latest release)" height="35"></a>
@@ -519,7 +521,10 @@ Licensed under the [MIT license](LICENSE).
 
 If SporeCoop brings back great memories with friends, you can support ongoing development here - it really helps keep
 the project going:
-**https://buymeacoffee.com/chamomilewoods**
+- Buy Me a Coffee: **https://buymeacoffee.com/chamomilewoods**
+- Crypto (NOWPayments): **https://nowpayments.io/donation/chamomilewoods**
 
 <a href="https://buymeacoffee.com/chamomilewoods"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" height="50"></a>
+&nbsp;
+<a href="https://nowpayments.io/donation/chamomilewoods"><img src="https://nowpayments.io/images/embeds/donation-button-black.svg" alt="Donate with Crypto via NOWPayments" height="50"></a>
 <!-- support:bottom:end -->
