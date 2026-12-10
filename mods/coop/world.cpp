@@ -108,6 +108,8 @@ static bool safe_rel(const std::string& rel) { return world_path::safe_rel(rel, 
 static std::deque<Out> g_out;
 static std::function<void(uint8_t, const std::vector<const std::vector<uint8_t>*>&)> g_share_hook;
 void set_share_hook(std::function<void(uint8_t, const std::vector<const std::vector<uint8_t>*>&)> f) { g_share_hook = std::move(f); }
+static std::function<bool(uint8_t)> g_species_busy;
+void set_species_busy_probe(std::function<bool(uint8_t)> f) { g_species_busy = std::move(f); }
 static bool g_auto_load = true;
 static In g_in;
 
@@ -2853,6 +2855,10 @@ void tick(net::Session& s)
             o.header_sent = true;
             s.link_of(o.peer, o.l0);
         }
+        // BUG-1704: let paced world_species_out bundles drain ahead of world chunks & MSG_WORLD_DONE
+        // so guest species are registered before load without bursting >10,000 chunks into rel_out_.
+        if (g_species_busy && g_species_busy(o.peer))
+            continue;
         // flow control: keep a bounded number of reliable messages in flight
         // a LAN / local peer (short round trip) gets a much bigger window
         int rtt = s.rtt_of(o.peer);

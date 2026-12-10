@@ -753,6 +753,10 @@ static bool add_star(Mirror& m, void* s)
     if (z.emp == 0xFFFFFFFFu) {
         F<int>(s, 0x4C) = 5;
         F<uint32_t>(s, 0x5C) |= 0x100u;
+        // BUG-1703: populate star species key immediately from mirror's active profile so no intermediate
+        // cStarRecord_GetSpeciesProfile call before apply_mirror_appearance sees a tech-5 star with {0,0,0}.
+        if (F<uint32_t>(s, 0x74) == 0 && m.species_set && readable((uint8_t*)m.species_set + 0x504, 12))
+            memcpy((uint8_t*)s + 0x74, (uint8_t*)m.species_set + 0x504, 12);
     }
     thiscall<void>(a_AddStar, m.emp, s);
     if (F<uint32_t>(m.emp, 0xB0) == 0xFFFFFFFFu)

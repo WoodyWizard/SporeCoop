@@ -136,4 +136,26 @@ inline bool skip_space_editor_reload(bool space_fix, uint32_t stage_mode, bool e
     return space_fix && stage_mode == kSpaceMode && evolved && !new_stage && !other_save;
 }
 
+// BUG-1704: pace host->guest world_species_out bundles against the peer's reliable window (matching world::tick)
+// instead of dumping 100+ creature bundles (~11 MB, >10,000 chunks) synchronously in one frame before MSG_WORLD_OFFER.
+constexpr size_t kSpeciesLanWindow = 600;
+constexpr size_t kSpeciesWanWindow = 160;
+constexpr int kSpeciesLanRttMs = 40;
+constexpr int kSpeciesTickBundles = 8;
+constexpr int kSpeciesTickScan = 64;
+
+inline size_t species_pace_window(int rtt_ms)
+{
+    return (rtt_ms >= 0 && rtt_ms < kSpeciesLanRttMs) ? kSpeciesLanWindow : kSpeciesWanWindow;
+}
+
+inline bool species_can_send_more(bool pace_fix, size_t pending_reliable, int rtt_ms, int sent_bundles,
+                                  int scanned_keys)
+{
+    if (!pace_fix)
+        return true;
+    return sent_bundles < kSpeciesTickBundles && scanned_keys < kSpeciesTickScan &&
+           pending_reliable < species_pace_window(rtt_ms);
+}
+
 } // namespace share_logic

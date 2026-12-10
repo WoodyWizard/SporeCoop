@@ -5,6 +5,7 @@
 #include "gamefixes.h"
 #include "lineage_cells.h"
 #include "savestrip.h"
+#include "share_logic.h"
 #include "space_ext.h"
 #include "space_rivals.h"
 #include "species_line_core.h"
@@ -2626,18 +2627,36 @@ static bool collect_species_bundle(const Key& k, Bundle& b)
             merge_recs(tmp);
     }
 
-    bool ok = false;
-    for (const auto& r : b.recs)
+    bool ok = false, have_model = false, have_cd = false;
+    for (const auto& r : b.recs) {
         if (r.key.type != kMeta && r.key.type != kPng)
             ok = true;
-    if (!ok) {
+        if (r.key.type == kBem || r.key.type == k.type)
+            have_model = true;
+        if (r.key.type == kCreatureData)
+            have_cd = true;
+    }
+    // BUG-0370 / BUG-1704: if the replaced player creation's package was unregistered, a stray cached
+    // creaturedata (without its crt/bem model) can still answer records_from_game; merge g_old_recs
+    // whenever the live bundle is missing its model or creaturedata record.
+    if (!ok || !have_model || !have_cd) {
         auto old = g_old_recs.find(k.instance);
         if (old != g_old_recs.end() && !old->second.empty()) {
-            b.recs = old->second; // BUG-0370: a player's replaced creature
-            g_old_served++;
-            H->log(M, SK_INFO, "creations: species %08X is a player's earlier creature (no longer registered): sent from "
-                   "its kept records", k.instance);
-            ok = true;
+            bool added = false;
+            for (const auto& r : old->second) {
+                if (!r.data.empty() && !has_rec(r.key)) {
+                    b.recs.push_back(r);
+                    added = true;
+                }
+            }
+            if (added || !ok) {
+                g_old_served++;
+                H->log(M, SK_INFO,
+                       "creations: species %08X is a player's earlier creature (no longer registered): sent from "
+                       "its kept records",
+                       k.instance);
+                ok = true;
+            }
         }
     }
     return ok;
@@ -2886,15 +2905,106 @@ void host_species_out(uint8_t peer, const Key& k)
            (unsigned)b.recs.size(), has_cd ? "" : ", no creaturedata", peer);
 }
 
+static bool g_pace_world_species_fix = true;
+COOP_FIX("creations.pace_world_species", "BUG-1704", g_pace_world_species_fix,
+         "creations: pace world_species_out bundles against the peer's reliable send window instead of bursting all species in one frame");
+
+struct WorldSpeciesQueue {
+    std::deque<uint32_t> order;
+    std::set<uint32_t> queued;
+};
+static std::map<uint8_t, WorldSpeciesQueue> g_world_species_q;
+
+static void drain_world_species_peer(uint8_t peer)
+{
+    if (!is_host() || !C.sess || !C.sess->connected())
+        return;
+    auto it = g_world_species_q.find(peer);
+    if (it == g_world_species_q.end())
+        return;
+    auto& q = it->second;
+    int rtt = C.sess->rtt_of(peer);
+    int sent = 0, scanned = 0;
+    while (!q.order.empty() &&
+           share_logic::species_can_send_more(g_pace_world_species_fix, C.sess->pending_to(peer), rtt, sent, scanned)) {
+        uint32_t inst = q.order.front();
+        q.order.pop_front();
+        q.queued.erase(inst);
+        scanned++;
+        if (g_own_sent[peer].count(inst))
+            continue;
+        size_t before = C.sess->pending_to(peer);
+        host_species_out(peer, {inst, kInfo[kCreature].type, kInfo[kCreature].group});
+        if (C.sess->pending_to(peer) > before)
+            sent++;
+    }
+    if (q.order.empty())
+        g_world_species_q.erase(it);
+}
+
+static void drain_world_species_q()
+{
+    if (g_world_species_q.empty())
+        return;
+    if (!is_host() || !C.sess || !C.sess->connected()) {
+        g_world_species_q.clear();
+        return;
+    }
+    auto players = C.sess->players();
+    auto here = [&](uint8_t id) {
+        for (const auto& p : players)
+            if (p.id == id)
+                return true;
+        return false;
+    };
+    std::vector<uint8_t> peers;
+    for (auto it = g_world_species_q.begin(); it != g_world_species_q.end();) {
+        if (!here(it->first))
+            it = g_world_species_q.erase(it);
+        else {
+            peers.push_back(it->first);
+            ++it;
+        }
+    }
+    for (uint8_t peer : peers)
+        drain_world_species_peer(peer);
+}
+
+bool world_species_busy(uint8_t peer)
+{
+    if (!is_host() || !g_pace_world_species_fix)
+        return false;
+    auto it = g_world_species_q.find(peer);
+    return it != g_world_species_q.end() && !it->second.order.empty();
+}
+
 void world_species_out(uint8_t peer, const std::vector<const std::vector<uint8_t>*>& files)
 {
-    if (!is_host())
+    if (!is_host() || peer == 0)
         return;
     std::vector<uint32_t> keys;
     for (auto* f : files)
         dbpf::find_keys(*f, kInfo[kCreature].type, kInfo[kCreature].group, keys);
-    for (uint32_t inst : keys)
-        host_species_out(peer, {inst, kInfo[kCreature].type, kInfo[kCreature].group});
+    if (!g_pace_world_species_fix) {
+        for (uint32_t inst : keys)
+            host_species_out(peer, {inst, kInfo[kCreature].type, kInfo[kCreature].group});
+        return;
+    }
+    auto& q = g_world_species_q[peer];
+    const auto& sent = g_own_sent[peer];
+    for (uint32_t inst : keys) {
+        if (!inst || sent.count(inst) || q.queued.count(inst))
+            continue;
+        q.order.push_back(inst);
+        q.queued.insert(inst);
+    }
+    drain_world_species_peer(peer);
+    auto it = g_world_species_q.find(peer);
+    if (it != g_world_species_q.end() && !it->second.order.empty()) {
+        H->log(M, SK_INFO,
+               "creations: pacing %u remaining world species for player %u (pending=%u, rtt=%d ms, BUG-1704)",
+               (unsigned)it->second.order.size(), peer, (unsigned)C.sess->pending_to(peer), C.sess->rtt_of(peer));
+    }
 }
 
 // guest: a creation of the host's own My Creations that its world uses: registered under a key of
@@ -4322,6 +4432,7 @@ void tick(double now)
     library_tick(now); // BUG-0873: persistent shared creations library (disk load, tab sync, and retries also run offline)
     if (!C.sess || !C.sess->connected())
         return;
+    drain_world_species_q(); // BUG-1704: pace world_species_out against reliable send window
     bool adopting = adopt_after_editor(now);
     late_tick(now); // BUG-1289
     if (!adopting)
@@ -4483,6 +4594,7 @@ void on_player_join(uint8_t id)
     if (!is_host())
         return;
     g_own_sent.erase(id); // a new guest under this id: it has none of our creations yet
+    g_world_species_q.erase(id); // BUG-1704
     g_design_sent.erase(id);
     lineage_cells::on_player_join(id); // BUG-1477
     for (auto& [ok, data] : g_store)
@@ -4511,6 +4623,7 @@ void on_player_leave(uint8_t id)
     // package of the same content is found again by path if that player comes back
     owned(g_applied);
     g_own_sent.erase(id);
+    g_world_species_q.erase(id); // BUG-1704
     captain_leave(id); // BUG-1279, BUG-1262 (a partner's captain goes with it)
     library_leave(id); // BUG-0873
 }
@@ -4553,6 +4666,7 @@ void on_session_end()
     g_peer_species_asked.clear();
     g_world_missing.clear();
     g_own_sent.clear();
+    g_world_species_q.clear(); // BUG-1704
     alias_restore(); // BUG-0200 (before the remap goes)
     g_remap.clear(); // (their packages stay registered: the same world may come back)
     g_designs.clear(); // BUG-0647 (the next host's designs are other creations under the same ids)

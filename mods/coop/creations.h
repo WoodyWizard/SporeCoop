@@ -97,6 +97,7 @@ bool avatar_swap_settling(double now); // BUG-0318: the own avatar got a new bod
 // under both keys (docs/re/creature.md 15).
 void host_species_out(uint8_t peer, const Key& k); // host: before an NPC of species k goes to peer
 void world_species_out(uint8_t peer, const std::vector<const std::vector<uint8_t>*>& files); // host: before a world share
+bool world_species_busy(uint8_t peer); // host: true while paced world_species_out bundles are still draining for peer (BUG-1704)
 Key local_species(const Key& k); // guest: the host's key of a species -> the key its NPCs use here
 Key host_species(const Key& k);  // guest: ours -> the host's
 

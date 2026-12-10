@@ -152,6 +152,8 @@ std::string status();
 // host: called with the files of a share before its offer goes out (creations: the species of the
 // host's own creations first)
 void set_share_hook(std::function<void(uint8_t peer, const std::vector<const std::vector<uint8_t>*>& files)> f);
+// host: returns true while paced world_species_out bundles are still draining for peer (BUG-1704)
+void set_species_busy_probe(std::function<bool(uint8_t peer)> f);
 // guest: a world transfer in progress (bytes so far / total)
 bool progress(uint32_t& got, uint32_t& total);
 void set_auto_load(bool on);

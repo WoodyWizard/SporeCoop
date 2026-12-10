@@ -2994,6 +2994,7 @@ static void init_world_share()
     world::set_share_hook([](uint8_t peer, const std::vector<const std::vector<uint8_t>*>& files) {
         creations::world_species_out(peer, files);
     });
+    world::set_species_busy_probe([](uint8_t peer) { return creations::world_species_busy(peer); });
     shared::init(H, M);
     {
         own_progress::Ctx oc; // WP-P1 / P2 of 0.7.17 (BUG-1469)

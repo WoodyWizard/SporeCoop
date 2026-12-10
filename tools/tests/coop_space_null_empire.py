@@ -100,6 +100,16 @@ def main():
     ck(g2 >= g1 + 1, f'cEmpire::IsContactedByPlayer guard fired on system enter ({st2})')
     ck(ui_g >= 1, f'SpaceGameUI empire badge guard fired on system update ({st2})')
 
+    # 3. BUG-1703: Space orphaned tech-5 planet load null cSpeciesProfile* / GetSpeciesName / Civ_SetSpeciesKey guards
+    sg_st = host.call('coop.speciesguard')['out'].strip()
+    print('  speciesguard:', sg_st, flush=True)
+    ck('planet_hook=1' in sg_st and 'name_hook=1' in sg_st and 'key_hook=1' in sg_st,
+       f'BUG-1703 hooks active ({sg_st})')
+    sg_probe = host.call('coop.speciesguard probe')['out'].strip()
+    print('  speciesguard probe:', sg_probe, flush=True)
+    ck('GetSpeciesName_null=ok' in sg_probe and 'Civ_SetSpeciesKey_504=ok' in sg_probe,
+       f'BUG-1703 null GetSpeciesName & 0x504 Civ_SetSpeciesKey guards survived probe ({sg_probe})')
+
     ck.faults(host=host, guest=guest)
     return ck.result()
 

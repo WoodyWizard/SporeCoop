@@ -1169,6 +1169,8 @@ using SpeciesProfile_t = void*(SK_THISCALL*)(void*);
 static SpeciesProfile_t o_SpeciesProfile;
 static void* SK_THISCALL h_SpeciesProfile(void* star)
 {
+    if (!star) // BUG-1703: defense-in-depth against null cStarRecord* callers
+        return nullptr;
     GenState& g = gen();
     uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
     gen_unwind(g, sp); // BUG-1074

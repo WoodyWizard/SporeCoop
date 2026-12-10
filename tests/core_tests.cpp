@@ -1153,6 +1153,45 @@ int main()
         CHECK(!skip_space_editor_reload(true, kSpace, true, true, false));  // Civ -> Space transition
         CHECK(!skip_space_editor_reload(true, kSpace, true, false, true));  // Host loaded another Space save
     }
+    // BUG-1704: Paced world_species_out flow control against reliable send window
+    {
+        using namespace share_logic;
+        CHECK(species_pace_window(-1) == kSpeciesWanWindow);
+        CHECK(species_pace_window(0) == kSpeciesLanWindow);
+        CHECK(species_pace_window(39) == kSpeciesLanWindow);
+        CHECK(species_pace_window(40) == kSpeciesWanWindow);
+        CHECK(species_pace_window(120) == kSpeciesWanWindow);
+        // Switch off restores unbounded synchronous draining
+        CHECK(species_can_send_more(false, 10000, 150, 100, 500));
+        // On WAN (120 ms), stops once pending reaches 160 or per-tick bundle/scan cap is hit
+        CHECK(species_can_send_more(true, 0, 120, 0, 0));
+        CHECK(species_can_send_more(true, 159, 120, kSpeciesTickBundles - 1, kSpeciesTickScan - 1));
+        CHECK(!species_can_send_more(true, 160, 120, 0, 0));
+        CHECK(!species_can_send_more(true, 0, 120, kSpeciesTickBundles, 0));
+        CHECK(!species_can_send_more(true, 0, 120, 0, kSpeciesTickScan));
+        // On LAN (10 ms), allows up to 600 pending reliable packets
+        CHECK(species_can_send_more(true, 599, 10, 0, 0));
+        CHECK(!species_can_send_more(true, 600, 10, 0, 0));
+        // Simulate 124 bundles of 80 chunks each on WAN (draining 40 chunks per tick):
+        // pending backlog never approaches the old 10,050-packet / 11.2 MB burst.
+        size_t remaining = 124, pending = 0, peak_pending = 0;
+        int ticks = 0;
+        while (remaining > 0 && ticks < 500) {
+            int sent = 0, scanned = 0;
+            while (remaining > 0 && species_can_send_more(true, pending, 100, sent, scanned)) {
+                remaining--;
+                pending += 80;
+                sent++;
+                scanned++;
+                if (pending > peak_pending)
+                    peak_pending = pending;
+            }
+            pending = pending > 40 ? pending - 40 : 0;
+            ticks++;
+        }
+        CHECK(remaining == 0);
+        CHECK(peak_pending <= kSpeciesWanWindow + 80);
+    }
     // BUG-1579: Sticky Rivals lobby preset across 2+ new worlds without contaminating existing Together saves
     {
         using namespace settings;

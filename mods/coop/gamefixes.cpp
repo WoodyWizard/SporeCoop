@@ -2425,6 +2425,125 @@ static const uint32_t* __fastcall empire_spawn_visitor_guard(void* emp, void*)
     return g_empire_spawn_visitor_orig(emp);
 }
 
+// BUG-1703 (Discord crash-20261210-164620): landing on an orphaned tech-5 planet whose star record has no
+// species key/empire causes cPlanet::GetSpeciesProfile (0x00C70A00 -> 0x00BBA670) to return nullptr.
+// cSimPlanetHighLOD_Load (0x00FF981E) stores that null profile and passes it as arg2 to PlanetCiv_FromRecord
+// (0x00FF6900), which then crashes in Simulator::cSpeciesProfile::GetSpeciesName (0x004DA3AF reading [0x520])
+// and 160 bytes later passes arg2+0x504 (0x00000504) unchecked to Civ_SetSpeciesKey (0x00BEBF20).
+using PlanetSpeciesProfileFn = void*(__thiscall*)(void*);
+using SpeciesNameFn = void(__thiscall*)(void*, void*);
+using CivSetSpeciesKeyFn = void(__thiscall*)(void*, const uint32_t*);
+using PlayerEmpireFn = void*(__cdecl*)();
+using EmpireSpeciesProfileFn = void*(__thiscall*)(void*);
+
+static PlanetSpeciesProfileFn g_planet_species_orig;
+static SpeciesNameFn g_species_name_orig;
+static CivSetSpeciesKeyFn g_civ_species_key_orig;
+static PlayerEmpireFn g_player_empire_fn;
+static EmpireSpeciesProfileFn g_empire_species_fn;
+static uintptr_t g_planet_species_load_ra;
+static uintptr_t g_planet_species_civ_ra;
+static uintptr_t g_species_name_addr;
+static uintptr_t g_civ_species_key_addr;
+static std::atomic<unsigned> g_planet_species_null_guarded{0};
+static std::atomic<unsigned> g_species_name_null_guarded{0};
+static std::atomic<unsigned> g_civ_species_key_guarded{0};
+
+static bool g_null_species_land_fix = true;
+COOP_FIX_UNSAFE("space.null_species_land", "BUG-1703", g_null_species_land_fix,
+                "gamefixes: orphaned tech-5 planet load guards null cPlanet::GetSpeciesProfile / GetSpeciesName / Civ_SetSpeciesKey");
+
+static void* __fastcall planet_species_profile_guard(void* planet, void*)
+{
+    void* prof = g_planet_species_orig(planet);
+    if (!prof && g_null_species_land_fix) {
+        uintptr_t ra = (uintptr_t)__builtin_return_address(0);
+        if ((g_planet_species_load_ra && ra == g_planet_species_load_ra) ||
+            (g_planet_species_civ_ra && ra == g_planet_species_civ_ra)) {
+            void* fb = nullptr;
+            if (g_player_empire_fn && g_empire_species_fn) {
+                if (void* emp = g_player_empire_fn())
+                    fb = g_empire_species_fn(emp);
+            }
+            if (fb) {
+                unsigned n = ++g_planet_species_null_guarded;
+                if (n <= 8)
+                    H->log(M, SK_WARN,
+                           "game fixes: guarded null cPlanet::GetSpeciesProfile on planet load (planet=%p, fallback=%p, BUG-1703, #%u)",
+                           planet, fb, n);
+                return fb;
+            }
+        }
+    }
+    return prof;
+}
+
+static void __fastcall species_name_guard(void* self, void*, void* out_str)
+{
+    if (g_null_species_land_fix && (!self || !readable(self, 0x528))) {
+        unsigned n = ++g_species_name_null_guarded;
+        if (n <= 8)
+            H->log(M, SK_WARN,
+                   "game fixes: guarded null cSpeciesProfile::GetSpeciesName (self=%p, out=%p, BUG-1703, #%u)",
+                   self, out_str, n);
+        return;
+    }
+    g_species_name_orig(self, out_str);
+}
+
+static void __fastcall civ_species_key_guard(void* civ, void*, const uint32_t* key)
+{
+    if (g_null_species_land_fix && (!key || !readable(key, 12))) {
+        static const uint32_t kZeroKey[3] = {0, 0, 0};
+        unsigned n = ++g_civ_species_key_guarded;
+        if (n <= 8)
+            H->log(M, SK_WARN,
+                   "game fixes: guarded bad key in Civ_SetSpeciesKey (civ=%p, key=%p, BUG-1703, #%u)",
+                   civ, (const void*)key, n);
+        g_civ_species_key_orig(civ, kZeroKey);
+        return;
+    }
+    g_civ_species_key_orig(civ, key);
+}
+
+static int c_speciesguard(void*, int argc, const char* const* argv, SkOut* out)
+{
+    if (argc >= 2 && strcmp(argv[1], "probe") == 0) {
+        unsigned n0 = g_species_name_null_guarded.load();
+        unsigned k0 = g_civ_species_key_guarded.load();
+        bool name_ok = false, key_ok = false;
+        if (g_species_name_addr && g_species_name_orig) {
+            uint16_t empty[2] = {0, 0};
+            uint32_t fake_str[4] = {(uint32_t)(uintptr_t)empty, (uint32_t)(uintptr_t)empty,
+                                    (uint32_t)(uintptr_t)(empty + 1), 0};
+            ((SpeciesNameFn)g_species_name_addr)(nullptr, fake_str);
+            name_ok = g_species_name_null_guarded.load() > n0;
+        }
+        if (g_civ_species_key_addr && g_civ_species_key_orig) {
+            alignas(16) uint8_t fake_civ[0x280] = {};
+            memset(fake_civ + 0x268, 0xAA, 12);
+            ((CivSetSpeciesKeyFn)g_civ_species_key_addr)(fake_civ, (const uint32_t*)(uintptr_t)0x504);
+            uint32_t wrote[3] = {};
+            memcpy(wrote, fake_civ + 0x268, 12);
+            key_ok = g_civ_species_key_guarded.load() > k0 && wrote[0] == 0 && wrote[1] == 0 && wrote[2] == 0;
+        }
+        H->out_printf(out,
+                      "speciesguard probe: GetSpeciesName_null=%s Civ_SetSpeciesKey_504=%s (planet=%u name=%u key=%u)\n",
+                      name_ok ? "ok" : "fail", key_ok ? "ok" : "fail",
+                      g_planet_species_null_guarded.load(), g_species_name_null_guarded.load(),
+                      g_civ_species_key_guarded.load());
+        return (name_ok && key_ok) ? 0 : 1;
+    }
+    H->out_printf(out,
+                  "speciesguard: fix=%d planet_hook=%d name_hook=%d key_hook=%d load_ra=%08X civ_ra=%08X guarded=%u/%u/%u\n",
+                  (int)g_null_species_land_fix, (int)(g_planet_species_orig != nullptr),
+                  (int)(g_species_name_orig != nullptr), (int)(g_civ_species_key_orig != nullptr),
+                  (unsigned)g_planet_species_load_ra, (unsigned)g_planet_species_civ_ra,
+                  g_planet_species_null_guarded.load(), g_species_name_null_guarded.load(),
+                  g_civ_species_key_guarded.load());
+    return 0;
+}
+
 // tests (BUG-1544): `coop.empirecontact` status; `coop.empirecontact orphan <planet_hex>` marks a planet on an unowned
 // star as tech 5 (reproducing GitHub #222's save state); `coop.empirecontact probe <planet_hex>` calls
 // Simulator::GetMainSpeciesImageKey on that planet record.
@@ -3411,6 +3530,42 @@ void init(const SkHost* host, SkMod* mod)
     H->log(M, SK_INFO,
            "game fixes: Space null-empire rollover guard %s (ra=%08X), LeavePlanet culture=%s visitor=%s (BUG-1626)",
            rollover_ok ? "on" : "off", (unsigned)g_planet_rollover_ra, ecc_ok ? "on" : "off", esv_ok ? "on" : "off");
+    // BUG-1703: Space orphaned tech-5 planet load null cSpeciesProfile* / GetSpeciesName / Civ_SetSpeciesKey guards.
+    g_player_empire_fn = (PlayerEmpireFn)H->sym("Simulator::GetPlayerEmpire");
+    g_empire_species_fn = (EmpireSpeciesProfileFn)H->sym("Simulator::cEmpire::GetSpeciesProfile");
+    uintptr_t psp = H->sym("SporeCoop::cPlanet_GetSpeciesProfile");
+    uintptr_t high_load = H->sym("SporeCoop::cSimPlanetHighLOD_Load");
+    uintptr_t civ_from_rec = H->sym("SporeCoop::PlanetCiv_FromRecord");
+    if (psp && high_load && verify_rel32_call(high_load + 0x16E, psp))
+        g_planet_species_load_ra = high_load + 0x173;
+    if (psp && civ_from_rec && verify_rel32_call(civ_from_rec + 0xD6, psp))
+        g_planet_species_civ_ra = civ_from_rec + 0xDB;
+    bool psp_ok = psp && (g_planet_species_load_ra || g_planet_species_civ_ra) &&
+                  H->hook_create(M, (void*)psp, (void*)&planet_species_profile_guard,
+                                 (void**)&g_planet_species_orig) == 0;
+    if (!psp_ok)
+        g_planet_species_orig = nullptr;
+    uintptr_t sname = H->sym("Simulator::cSpeciesProfile::GetSpeciesName");
+    g_species_name_addr = sname;
+    bool sname_ok = sname &&
+                    H->hook_create(M, (void*)sname, (void*)&species_name_guard,
+                                   (void**)&g_species_name_orig) == 0;
+    if (!sname_ok)
+        g_species_name_orig = nullptr;
+    uintptr_t csk = H->sym("SporeCoop::Civ_SetSpeciesKey");
+    g_civ_species_key_addr = csk;
+    bool csk_ok = csk &&
+                  H->hook_create(M, (void*)csk, (void*)&civ_species_key_guard,
+                                 (void**)&g_civ_species_key_orig) == 0;
+    if (!csk_ok)
+        g_civ_species_key_orig = nullptr;
+    H->log(M, SK_INFO,
+           "game fixes: Space null-species landing guards planet=%s (load_ra=%08X civ_ra=%08X) name=%s key=%s (BUG-1703)",
+           psp_ok ? "on" : "off", (unsigned)g_planet_species_load_ra, (unsigned)g_planet_species_civ_ra,
+           sname_ok ? "on" : "off", csk_ok ? "on" : "off");
+    H->command_add(M, "coop.speciesguard",
+                   "coop.speciesguard [probe] - null cPlanet::GetSpeciesProfile / GetSpeciesName / Civ_SetSpeciesKey guards (BUG-1703)",
+                   c_speciesguard, nullptr, SK_CMD_MAIN_THREAD);
     H->command_add(M, "coop.empirecontact",
                    "coop.empirecontact [orphan <planet_hex> | probe <planet_hex>] - null empire IsContactedByPlayer / Galaxy / UpdateAndGetColor guards (BUG-1544, BUG-1567)",
                    c_empirecontact, nullptr, SK_CMD_MAIN_THREAD);
@@ -3569,7 +3724,10 @@ std::string status()
            std::to_string(g_planet_ui_guarded.load()) + ", rollover " +
            std::to_string(g_rollover_null_empire_guarded.load()) + ", leave culture/visitor " +
            std::to_string(g_culture_copy_null_guarded.load()) + "/" +
-           std::to_string(g_spawn_visitor_null_guarded.load()) + "), creature bone nulls guarded " +
+           std::to_string(g_spawn_visitor_null_guarded.load()) + ", planet species/name/key " +
+           std::to_string(g_planet_species_null_guarded.load()) + "/" +
+           std::to_string(g_species_name_null_guarded.load()) + "/" +
+           std::to_string(g_civ_species_key_guarded.load()) + "), creature bone nulls guarded " +
            std::to_string(g_bone_xf_guarded.load()) + "/" + std::to_string(g_bone_attach_guarded.load()) +
            ", city walls nulls guarded " + std::to_string(g_city_radius_guarded.load()) +
            ", null UILayouts guarded " + std::to_string(g_uilayout_find_guarded.load()) +
