@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [0.8.7.2] - 2026-12-10
+
+Hotfix addressing two Space Stage issues reported on `0.8.7.1` (`BUG-1703`, `BUG-1704`) plus a replaced-species bundle regression caught during live `SPORE-lab` verification. Fully wire-compatible with `0.8.6`, `0.8.7`, and `0.8.7.1`.
+
+### Fixed
+- **Space Orphaned Tech-5 Planet Landing Crash (`BUG-1703`)**:
+  - Fixed `0xC0000005` crash in `Simulator::cSpeciesProfile::GetSpeciesName+0x1F` (`0x004DA3AF`, reading `[this + 0x520]`) and follow-on crash in `Civ_SetSpeciesKey` (`0x00BEBF20`, reading `[0x00000504]`) when landing on an orphaned tech-5 planet whose star record has no empire/species (`cPlanet::GetSpeciesProfile` returning `nullptr` in `cSimPlanetHighLOD_Load` / `PlanetCiv_FromRecord`).
+  - Added 3-layer defense-in-depth in `mods/coop/gamefixes.cpp` (switch `space.null_species_land`, default on) with player-species fallback at the verified planet-load call sites plus universal null/unreadable guards on `GetSpeciesName` and `Civ_SetSpeciesKey`, null-`star` guard in `spacecoop.cpp` (`cStarRecord_GetSpeciesProfile`), and immediate mirror star species-key copy in `space_allies.cpp` (`add_star`).
+- **Space Reconnect Reliable Queue Flood & Session-Report Timeout (`BUG-1704`)**:
+  - Replaced the synchronous 120+ creature bundle burst (~11 MB, >10,000 reliable packets in 60 ms) in `creations::world_species_out` with a deduplicated, backpressure-paced per-peer queue (switch `creations.pace_world_species`, default on) matching `world::tick`'s congestion window (`600` on LAN `< 40 ms` RTT, `160` on WAN, capped at 8 bundles per tick).
+  - Coordinated `world::tick()` to send `MSG_WORLD_OFFER` right away while yielding world file chunks and `MSG_WORLD_DONE` until the paced species queue drains, preventing WAN router buffer overflow (31.6% loss / ~1 s RTT), world transfer stalls, `net.queue_cap` danger, and session-report timeouts on Space reconnects.
+  - Fixed `collect_species_bundle` in `mods/coop/creations.cpp` so replaced player creations whose package was unregistered still merge kept `g_old_recs` whenever a stray cached `creaturedata` record lacks its `crt`/`bem` model (`old_species`).
+
 ## [0.8.7.1] - 2026-12-09
 
 Post-0.8.7 hotfix resolving 30 findings across 8 tickets (`BUG-1695` through `BUG-1702`) uncovered by a full Ghidra ABI audit of all new v0.8.7 native hooks/calls, static cluster audits (32-bit memory leaks, wire security & fuzzing, `Present`/SEH thread safety, 3-4 player & transition races), and live multi-instance `SPORE-lab` / `ga_lab` testing. Fully wire-compatible with `0.8.6` and `0.8.7`.
