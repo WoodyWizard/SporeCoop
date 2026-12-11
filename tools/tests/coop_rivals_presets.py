@@ -79,7 +79,7 @@ RIVALS_EXPECTED = {
     'space.diplomacy': 0,
     'space.allies': 0,
     'space.finale': 0,
-    'adventure.shared': 0,
+    'adventure.shared': 1,  # DESIGN-04: GA co-op stays enabled in Rivals
     'all.max_players': 3,
 }
 

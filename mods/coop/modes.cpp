@@ -1683,13 +1683,10 @@ static void* cell_spawn(const net::PlayerState& s, void* local)
     skg::Quaternion q{rot.x, rot.y, rot.z, rot.w};
     void* query = *(void**)(g + 0x40FC);
     void* res = *(void**)(me + 0x108);
-    // the avatar's own mScale is -1 ("player"); other cells with -1 are not drawn: use the remote
-    // player's own level when known (Rivals/OwnProgress), else the level this player is at.
+    // the avatar's own mScale is -1 ("player"); other cells with -1 are not drawn: use the local
+    // pool's current level so spike/jaw PvP collisions and NPC hunting stay at compatible scale.
     int scale = 1;
-    int rl = cellsync::remote_level_for(s.id);
-    if (rl >= 0 && rl < 32) {
-        scale = rl;
-    } else if (uintptr_t adv = S("Simulator::Cell::GetCurrentAdvectInfo")) {
+    if (uintptr_t adv = S("Simulator::Cell::GetCurrentAdvectInfo")) {
         int lvl = -1;
         float a, b, c;
         skg::cdecl_call<uint32_t>(adv, &lvl, &a, &b, &c);
@@ -1797,11 +1794,9 @@ static void cell_drive(void* cp, const net::PlayerState& s_in, drive::State&, do
     uint8_t* g = cell_game();
     uint8_t* av = g ? cell_at(*(uint32_t*)(g + 0x411C)) : nullptr;
     // `coop.fix cell.puppet_level off`: the level of the moment the puppet was made (play_cell's hunt trial, BUG-0910)
-    // BUG-1771 (EARLY-03): in Rivals/OwnProgress use the remote player's actual Cell level before GetScaleDifference.
-    int rl = cellsync::remote_level_for(s.id);
-    if (rl >= 0 && rl < 32) {
-        *(int*)(c + 0x358) = rl;
-    } else if (uintptr_t diff = S("Simulator::Cell::GetScaleDifference"); av && av != c && diff && g_fix_puppet_level) {
+    // Keep the local puppet's +0x358 aligned with this game's avatar level so spike/jaw PvP collisions and NPC hunting
+    // work even when Cell Rivals players are at different food levels (ACT_GONE swallow validation uses remote_level_for).
+    if (uintptr_t diff = S("Simulator::Cell::GetScaleDifference"); av && av != c && diff && g_fix_puppet_level) {
         int d = skg::cdecl_call<int>(diff, av, c); // clamped to 0..4: converges within a few frames
         int lvl = *(int*)(c + 0x358) + 2 - d;
         if (d != 2 && lvl >= 0 && lvl < 32)

@@ -13,10 +13,12 @@
 #include <cstdio>
 #include <map>
 
+#include "cell_rivals_logic.h"
 #include "coop_ui.h"
 #include "fixes.h"
 #include "i18n.h"
 #include "modes.h"
+#include "rivals.h"
 #include "net/diagmsg.h"
 
 namespace support {
@@ -700,6 +702,11 @@ static void on_digest(uint8_t from, const dg::Digest& gd, size_t bytes)
         c.other_place = true; // BUG-0588
     if (g_share_quiet_fix && g_P.since_share && g_P.since_share(from) < kShareQuiet)
         c.other_place = true; // BUG-0754
+    // BUG-1552 / BUG-1771: in Cell Rivals when world_scale diverges (>= 1.8x), the guest intentionally switches
+    // to its own local Cell pool instead of mirroring host cells; skip false `c: missing on the guest` mismatches.
+    if (hd.mode == modes::kCell && gd.mode == modes::kCell && rivals::active_in_mode(modes::kCell) &&
+        cell_rivals_logic::scale_diverged(hd.scale, gd.scale))
+        c.other_place = true;
     // BUG-1339 (diag.guest_stands): a guest whose own game time stands (its pause menu, a planner, a wait) runs no world:
     // a city the host founded meanwhile and its vehicles come there when it goes on (BUG-0335; the campaign's own
     // compare and census skip such a guest the same way). Lab 20261119-214823 campaign_tc2: Carol's game stood 4.5 min,

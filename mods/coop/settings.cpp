@@ -375,14 +375,15 @@ bool set(Id id, int value, bool force, std::string* why)
     return true;
 }
 
-int apply_mode_preset(bool rivals_mode)
+int apply_mode_preset(bool rivals_mode, bool force)
 {
     if (is_client())
         return -1;
     if (!g_rivals_preset_fix)
         return 0;
-    // BUG-1797 (DESIGN-02): never rewrite Scope::Session preset settings once a world/session has started.
-    if (started()) {
+    // BUG-1797 (DESIGN-02): never rewrite Scope::Session preset settings from UI once a world/session has started
+    // (console/lab commands pass force=true).
+    if (!force && started()) {
         H->log(M, SK_INFO, "settings: refused %s mode preset mid-session (Scope::Session settings are locked)",
                rivals_mode ? "Rivals" : "Together");
         return -2;
@@ -484,7 +485,7 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
             SAY("unknown preset '%s' (use rivals or together)", argv[2]);
             return 1;
         }
-        int n = apply_mode_preset(riv);
+        int n = apply_mode_preset(riv, true);
         if (n < 0) {
             SAY("refused: preset: %s", refusal_text(n == -2 ? Refusal::SessionStarted : Refusal::Guest));
             return 1;

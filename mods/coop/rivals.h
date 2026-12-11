@@ -92,9 +92,10 @@ bool lobby_any_rivals(); // BUG-1579: lobby preset configured for new worlds (pr
 Preset lobby_preset();
 BaseDistance base_distance();
 
-// Host-only config mutations (broadcasts snapshot and syncs Space rivalry when in Space)
-bool set_stage_mode(Stage s, StageMode m);
-bool set_preset(Preset p);
+// Host-only config mutations (broadcasts snapshot and syncs Space rivalry when in Space).
+// UI callers pass force=false (enforcing mid-session Scope::Session lock); console/lab commands pass force=true.
+bool set_stage_mode(Stage s, StageMode m, bool force = false);
+bool set_preset(Preset p, bool force = false);
 bool set_catchup_secs(uint16_t secs);
 bool set_draft_picks(uint8_t picks);
 bool set_base_distance(BaseDistance d);

@@ -2,6 +2,7 @@
 // BUG-1164).
 #include "civ_internal.h"
 #include "civ_rivals.h"
+#include "civ_rivals_logic.h"
 
 namespace civ {
 
@@ -395,13 +396,57 @@ std::string debug(const std::vector<std::string>& a)
     }
     if (a.size() >= 2 && a[0] == "super") { // super <type> [x y z]: fire a superweapon (through the vote)
         // BUG-0222: always a target, as the game's own callers pass one: FireSuperweapon reads it without
-        // a null check (GOG 2024 0xBF8BB0: compares it with the zero vector 0x168C514 = untargeted)
+        // a null check (GOG 2024 0xBF8BB0: compares it with the zero vector 0x168C514 = untargeted).
+        // BUG-1780 (CIV-03): targeted superweapons reject near-zero targets; when console `coop.civ super <type>`
+        // omits [x y z], pick a safe non-zero planet surface point away from all cities so lab tests never hit
+        // rival capitals or crash GetNearestCity at (0,0,0).
         void* pc = player_civ();
+        int sw_type = atoi(a[1].c_str());
         float t[3] = {0, 0, 0};
-        if (a.size() >= 5)
+        if (a.size() >= 5) {
             for (int i = 0; i < 3; i++)
                 t[i] = (float)atof(a[2 + i].c_str());
-        return pc ? std::string("fired -> ") + (h_FireSW(pc, atoi(a[1].c_str()), t) ? "1" : "0") : "no civ";
+        } else if (pc && !civ_rivals_logic::is_global_superweapon(sw_type)) {
+            float radius = 200.f;
+            std::vector<net::Vec3> cpos;
+            if (nm() && a_GetAllCivs) {
+                for (void* c : vec_of(thiscall<void*>(a_GetAllCivs, nm()))) {
+                    for (void* ct : vec_of((uint8_t*)c + kCivCities)) {
+                        net::Vec3 p = city_pos(ct);
+                        if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z)) {
+                            float l = std::sqrt(p.x * p.x + p.y * p.y + p.z * p.z);
+                            if (l > 50.f) {
+                                radius = l;
+                                cpos.push_back(p);
+                            }
+                        }
+                    }
+                }
+            }
+            const float cand[6][3] = {
+                {radius, 0.f, 0.f},  {-radius, 0.f, 0.f}, {0.f, radius, 0.f},
+                {0.f, -radius, 0.f}, {0.f, 0.f, radius},  {0.f, 0.f, -radius},
+            };
+            float best_d = -1.f;
+            int best_i = 0;
+            for (int i = 0; i < 6; i++) {
+                float md = 1e9f;
+                for (const auto& cp : cpos) {
+                    float dx = cand[i][0] - cp.x, dy = cand[i][1] - cp.y, dz = cand[i][2] - cp.z;
+                    float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    if (d < md)
+                        md = d;
+                }
+                if (md > best_d) {
+                    best_d = md;
+                    best_i = i;
+                }
+            }
+            t[0] = cand[best_i][0];
+            t[1] = cand[best_i][1];
+            t[2] = cand[best_i][2];
+        }
+        return pc ? std::string("fired -> ") + (h_FireSW(pc, sw_type, t) ? "1" : "0") : "no civ";
     }
     if (!a.empty() && a[0] == "boosts") { // the boosted vehicles (tests read the game's +0x218 speed, BUG-0222)
         std::string out;

@@ -1354,15 +1354,16 @@ bool lobby_any_rivals() { return g_rivals_core_fix && g_lobby_config.any_rivals(
 Preset lobby_preset() { return g_lobby_config.preset(); }
 BaseDistance base_distance() { return g_state.config.base_distance; }
 
-bool set_stage_mode(Stage s, StageMode m)
+bool set_stage_mode(Stage s, StageMode m, bool force)
 {
     if (!g_rivals_core_fix || !valid_stage(s))
         return false;
     if (connected() && !is_host())
         return false;
     const bool started = settings::started();
-    // BUG-1797 (DESIGN-02): lock active and past stages once a world/session has started.
-    if (stage_locked_mid_session(s, current_stage(), started))
+    // BUG-1797 (DESIGN-02): lock active and past stages in UI once a world/session has started
+    // (console/lab commands pass force=true to configure loaded fixture worlds).
+    if (!force && stage_locked_mid_session(s, current_stage(), started))
         return false;
     g_together_save_suppressed = false;
     Preset prev_preset = g_state.config.preset();
@@ -1376,7 +1377,7 @@ bool set_stage_mode(Stage s, StageMode m)
     // BUG-1797 (DESIGN-15): before start, toggling all 5 stages individually into AllRivals or AllTogether syncs the preset.
     if (!started && new_preset != prev_preset &&
         (new_preset == Preset::AllRivals || new_preset == Preset::AllTogether))
-        settings::apply_mode_preset(new_preset == Preset::AllRivals);
+        settings::apply_mode_preset(new_preset == Preset::AllRivals, force);
     if (is_host()) {
         host_broadcast(true);
         std::string msg = std::string("Stage ") + stage_name(s) + " set to " + mode_name(m);
@@ -1387,21 +1388,24 @@ bool set_stage_mode(Stage s, StageMode m)
     return true;
 }
 
-bool set_preset(Preset p)
+bool set_preset(Preset p, bool force)
 {
     if (!g_rivals_core_fix || (connected() && !is_host()))
         return false;
-    // BUG-1797 (DESIGN-02): never rewrite Scope::Session settings or locked active/past stages mid-session.
-    if (settings::started())
+    const bool started = settings::started();
+    // BUG-1797 (DESIGN-02): never rewrite Scope::Session settings or locked active/past stages from UI mid-session
+    // (console/lab commands pass force=true).
+    if (!force && started)
         return false;
     g_together_save_suppressed = false;
     g_state.config.apply_preset(p);
-    g_lobby_config.apply_preset(p);
+    if (!started)
+        g_lobby_config.apply_preset(p);
     if (g_together_relations_guard && !g_state.config.any_rivals())
         g_state.rel.reset(); // BUG-1623: switching preset to All together clears stale War/proposals
     // BUG-1558: automatically apply matching default Settings preset for All rivals / All together (never Custom)
     if (p == Preset::AllRivals || p == Preset::AllTogether)
-        settings::apply_mode_preset(p == Preset::AllRivals);
+        settings::apply_mode_preset(p == Preset::AllRivals, force);
     if (is_host()) {
         host_broadcast(true);
         std::string msg = std::string("Rivals preset: ") + preset_name(p);
@@ -1811,7 +1815,7 @@ std::vector<UiRow> ui_rows()
         bool all_riv = g_state.config.preset() == Preset::AllRivals;
         bool can_preset = host && !started;
         snprintf(buf, sizeof buf, "%s: %s%s", tr("Stage modes preset", "Пресет режимов"),
-                 tr_preset(g_state.config.preset()), started ? tr(" [locked]", " [закрыто]") : "");
+                 tr_preset(g_state.config.preset()), (host && started) ? tr(" [locked]", " [закрыто]") : "");
         rows.push_back({buf,
                         can_preset ? (all_riv ? tr("Set: All together", "Вкл: Все вместе")
                                               : tr("Set: All rivals", "Вкл: Все соперники"))
@@ -1833,7 +1837,7 @@ std::vector<UiRow> ui_rows()
             bool locked = stage_locked_mid_session(s, cur_st, started);
             bool can_toggle = host && !locked;
             snprintf(buf, sizeof buf, "  %s: %s%s", tr_stage(s), tr_mode(g_state.config.stages[i]),
-                     locked ? tr(" [locked]", " [закрыто]") : "");
+                     (host && locked) ? tr(" [locked]", " [закрыто]") : "");
             rows.push_back({buf,
                             can_toggle ? (riv ? tr("-> Together", "-> Вместе") : tr("-> Rivals", "-> Соперники")) : "",
                             can_toggle ? std::function<void()>([s, riv] {
@@ -2446,10 +2450,8 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
         }
         std::string mv = argv[3];
         StageMode m = (mv == "rivals" || mv == "1") ? StageMode::Rivals : StageMode::Together;
-        if (!set_stage_mode(s, m)) {
-            say(stage_locked_mid_session(s, current_stage(), settings::started())
-                    ? "cannot change mode of active or past stage after start\n"
-                    : "only the host can change stage modes\n");
+        if (!set_stage_mode(s, m, true)) {
+            say("only the host can change stage modes\n");
             return 0;
         }
         say(std::string("stage ") + stage_name(s) + " = " + mode_name(m) + "\n");
@@ -2458,9 +2460,8 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
     if (sub == "preset" && argc >= 3) {
         std::string pv = argv[2];
         Preset p = (pv == "all_rivals" || pv == "rivals") ? Preset::AllRivals : Preset::AllTogether;
-        if (!set_preset(p)) {
-            say(settings::started() ? "preset cannot be changed after the world has started\n"
-                                    : "only the host can change preset\n");
+        if (!set_preset(p, true)) {
+            say("only the host can change preset\n");
             return 0;
         }
         say(std::string("preset = ") + preset_name(p) + "\n");
