@@ -71,6 +71,8 @@ void set_fake_model(uint32_t idx, uint32_t inst);
 
 bool food_total(int& food); // the own game's food total S+0x1C (support sync-check); false outside Cell
 bool set_food_total(int food, int plant = -1); // BUG-1469 / BUG-1706: the own food to `food` (and optional exact `plant`)
+bool set_food_and_spent(int food, int spent, int plant = -1); // BUG-1771 (EARLY-02): restore food and apply spent inside food_in_step right after o_AddFood
+int remote_level_for(uint8_t id); // BUG-1771 (EARLY-03): actual Cell level (+0x358) of remote player `id` in Rivals/OwnProgress (-1 = use Host's level)
 uint32_t forget_mate();           // BUG-1245: the mate G+0x51D4 is no longer the mate (its index, 0: none); the cell stays
 bool restore_mate(uint32_t idx);  // BUG-1245: ... the mate again (still alive, no new mate called meanwhile)
 // BUG-1249: a guest's own cell editor's spend (cell.guest_spend)

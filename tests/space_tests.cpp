@@ -15,6 +15,7 @@
 #include "space_allies.h"
 #include "space_kept.h"
 #include "space_logic.h"
+#include "space_rivals_logic.h"
 #include "squadron_logic.h"
 #include "wire/space_core.h"
 #include "wire/space_diplomacy.h"
@@ -1401,6 +1402,61 @@ int main()
             CHECK(spacelogic::is_valid_dip_snap_counts(512));
             CHECK(!spacelogic::is_valid_dip_snap_counts(513));
         }
+    }
+    // BUG-1769 / BUG-1785 / BUG-1787 / BUG-1788: StarType 4..16, Guest-leader editor exit, EpochSet buster ledger,
+    // KeptStore::session_end, and RestoreWindow none-completion for K_BADGES_KEPT
+    {
+        // SPACE-11: StarType filter rejects core (1), black hole (2), proto-disk (3), >16; accepts single (4..6) & binary (7..16)
+        spacerivals::CandidatePlanet cp;
+        cp.star_id = 100;
+        cp.planet_id = 0x01000064u;
+        cp.planet_type = 3; // T1 planet
+        cp.tech_level = 0;
+        cp.dist_from_host = 25.0f;
+        std::set<uint32_t> empty_res;
+        for (int st : {0, 1, 2, 3, 17, 99, -1}) {
+            cp.star_type = st;
+            CHECK(!spacerivals::is_suitable_emigration_planet(cp, 1, empty_res));
+        }
+        for (int st : {4, 5, 6, 7, 8, 12, 16}) {
+            cp.star_type = st;
+            CHECK(spacerivals::is_suitable_emigration_planet(cp, 1, empty_res));
+        }
+
+        // SPACE-13: Guest Leader entering editor causes Mirror(1) -> None/Leader(2) with drop_mirrors=true in same place
+        squadron_logic::Place pl{squadron_logic::kSpaceMode, 0x40000042u};
+        auto tr1 = squadron_logic::step_role(squadron_logic::FleetRole::Mirror, 1, pl,
+                                             squadron_logic::FleetRole::None, squadron_logic::kNoLeader, pl);
+        CHECK(tr1.changed && tr1.drop_mirrors);
+        auto tr2 = squadron_logic::step_role(squadron_logic::FleetRole::Mirror, 1, pl,
+                                             squadron_logic::FleetRole::Leader, 2, pl);
+        CHECK(tr2.changed && tr2.drop_mirrors && tr2.clear_leader);
+
+        // SPACE-02: Destroyed planet EpochSet deduplicates, bounds, and drops across world epochs
+        spacelogic::EpochSet destroyed;
+        CHECK(destroyed.insert(5, 0x01000010u, 2));
+        CHECK(!destroyed.insert(5, 0x01000010u, 2)); // duplicate
+        CHECK(destroyed.insert(5, 0x02000010u, 2));
+        CHECK(!destroyed.insert(5, 0x03000010u, 2)); // cap=2
+        CHECK(destroyed.items.size() == 2);
+        CHECK(destroyed.drop_if_stale(6) && destroyed.empty());
+
+        // SPACE-18: KeptStore::session_end() unbinds peer IDs and clears restoring while keeping persisted entries
+        spacekept::KeptStore<std::vector<uint32_t>> ks;
+        auto& e = ks.bind("player_a", 1, "Alice", false);
+        ks.keep(e, std::vector<uint32_t>{0x01000005u});
+        ks.begin(e, 10.0);
+        CHECK(e.restoring && e.id == 1);
+        ks.session_end();
+        CHECK(!e.restoring && e.id == spacekept::kNoId && e.have);
+
+        // SPACE-12: RestoreWindow::pending() closes when K_BADGES_KEPT(have=false) marks win.none = epoch
+        spacekept::RestoreWindow rw;
+        rw.joined(true, 1);
+        rw.sent(2, true, 10.0);
+        CHECK(rw.pending(2, 12.0, 20.0));
+        rw.none = 2;
+        CHECK(!rw.pending(2, 12.0, 20.0));
     }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;

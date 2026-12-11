@@ -5,7 +5,9 @@
 // the frame, the away state is coop.cpp's host_away_tick.
 #include "coop_state.h"
 #include "actor_scope.h"
+#include "creature_rivals.h"
 #include "dna_own.h"
+#include "nest.h"
 #include "net/validate.h"
 #include "own_progress.h"
 #include "store.h"
@@ -158,6 +160,11 @@ void dna_pace_heard(int div) { g_pace_heard = std::clamp(div, 1, 255); }
 
 bool on_dna(float& delta)
 {
+    // BUG-1772 (EARLY-06): drop duplicate +50 migration DNA when applying a relayed Together nest migration.
+    if (nest::in_relayed_migrate() && delta > 0.f) {
+        LOG("dna: dropped duplicate relayed migration DNA +%.0f (EARLY-06)", delta);
+        return false;
+    }
     bool guest = g_sess.role() == net::Role::Client && g_sess.connected();
     if (own_progress::active()) { // BUG-1469: this game's own DNA and bar (each game pays its own goal card too)
         if (g_sess.role() == net::Role::Host && delta > 0 && g_mode == modes::kCreature) {
@@ -412,6 +419,31 @@ float dna_own_budget(uint8_t id)
     }
     return b;
 }
+// BUG-1771 (EARLY-01): Host credits a Guest's Cell Draft Creature DNA payout into Host's authoritative ledger
+// (own wallet g_book when all.shared_dna == 0, or shared pool when all.shared_dna == 1) in Creature Together so
+// Host's periodic MSG_DNA does not overwrite the Guest's payout.
+void dna_credit_guest_bonus(uint8_t pid, float amt)
+{
+    if (g_sess.role() != net::Role::Host || !g_sess.connected() || pid == 0 || pid >= 8 || !(amt > 0.f) || amt > 10000.f)
+        return;
+    if (own_progress::active() || creature_rivals::use_own_progress())
+        return;
+    if (dna_own_wallet(pid, net::Family::creature)) {
+        float before = dna_own_budget(pid);
+        float after = g_book.add(dna_wallet_key(pid), wallet_world(), amt, game::dna());
+        LOG("dna: credited +%.0f bonus to %s's own Creature wallet: %.0f -> %.0f (EARLY-01)", amt,
+            g_sess.name_of(pid).c_str(), before, after);
+    } else if (game::mode_id() == modes::kCreature && game::avatar()) {
+        game::dna_set_raw(game::dna() + amt);
+        LOG("dna: credited +%.0f guest %u bonus to shared Creature pool (now %.0f) (EARLY-01)", amt,
+            (unsigned)pid, game::dna());
+    } else {
+        g_dna_owed += amt;
+        LOG("dna: queued +%.0f guest %u bonus for shared Creature pool while host away (EARLY-01)", amt,
+            (unsigned)pid);
+    }
+}
+
 // host: a guest's own spend (d < 0): its wallet only
 void dna_own_spend(uint8_t id, float d)
 {

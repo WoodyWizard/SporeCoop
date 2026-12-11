@@ -157,6 +157,7 @@ std::string guest_pack_status();
 // BUG-1650 / BUG-1652 / BUG-1657 / BUG-1659: pack isolation, Guest stance/command relay, Rivals Summon Flock & proxy owner
 void with_host_posse_only(const std::function<void()>& fn);
 void set_guest_pack_stance(uint8_t owner, bool sprint, bool on);
+void on_player_state(const net::PlayerState& s); // BUG-1770 (EARLY-18): drive Guest pack stance from PF_SNEAKING/PF_RUNNING
 void relay_guest_pack_cmd(uint8_t owner, uint32_t lo, uint32_t hi, uint16_t target_npc, uint8_t target_player);
 void set_summon_flock_owner(uint8_t owner);
 bool register_guest_flock_member(void* c, uint8_t owner);

@@ -32,7 +32,7 @@ static bool module_return_address(uint32_t v)
     MEMORY_BASIC_INFORMATION mbi;
     if (v < 0x10000 || !VirtualQuery((const void*)(uintptr_t)(v - 7), &mbi, sizeof mbi) || mbi.State != MEM_COMMIT ||
         mbi.Type != MEM_IMAGE || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) ||
-        !(mbi.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE | PAGE_EXECUTE_READWRITE)) ||
+        !(mbi.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) ||
         (uintptr_t)mbi.BaseAddress + mbi.RegionSize < (uintptr_t)v ||
         mbi.AllocationBase == (void*)GetModuleHandleW(nullptr))
         return false;

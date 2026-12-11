@@ -671,12 +671,18 @@ static void on_message(uint8_t kind, uint8_t from, net::Reader& r)
             p.told_near = p.told_gate = false;
         // a partner who entered the core before we joined (or we missed K_REACHED). A guest joins
         // with a copy of the host's save and inherits the host's flag: the host does not count a
-        // guest with the flag while it has the flag itself
-        if ((flags & F_ENTERED) && !p.told_entered && !has_flag(kFlagEnteredCore)) {
+        // guest with the flag while it has the flag itself (except in Rivals, where each empire races).
+        bool rivals_mode = spacerivals::stage_rivals_wanted() || spaceext::rivals();
+        if ((flags & F_ENTERED) && !p.told_entered && (!has_flag(kFlagEnteredCore) || rivals_mode)) {
             p.told_entered = true;
             g_reached_by[from] = who;
-            if (first && !has_flag(kFlagCoreTools))
+            if (rivals_mode) {
+                // BUG-1786 (SPACE-22): credit Chronicle on Host if K_REACHED was missed; suppress non-Chronicle notice.
+                if (spaceext::is_host())
+                    spacerivals::on_core_entered(from);
+            } else if (first && !has_flag(kFlagCoreTools) && can_alert) {
                 spaceext::notice(who + spaceext::tr(" has reached the galactic core.", " уже достиг(ла) ядра галактики."));
+            }
         }
         return;
     }

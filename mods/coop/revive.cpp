@@ -172,6 +172,8 @@ void on_player_leave(uint8_t id)
     }
 }
 
+static bool g_pvp_damage_now = false; // BUG-1773 (EARLY-10): true while applying PvP damage to local avatar
+
 void note_pvp_damage(uint8_t attacker, uint8_t victim)
 {
     if (!H || attacker >= kMaxPlayers || victim >= kMaxPlayers || attacker == victim)
@@ -179,11 +181,48 @@ void note_pvp_damage(uint8_t attacker, uint8_t victim)
     g_pvp_hit_at[attacker][victim] = H->time_seconds();
 }
 
+bool pvp_damage_now() { return g_pvp_damage_now; }
+void set_pvp_damage_now(bool on) { g_pvp_damage_now = on; }
+
 static bool can_revive_pair(uint8_t helper, uint8_t victim, double now)
 {
     bool war = creature_rivals::active() && rivals::at_war(helper, victim);
     double last_hit = (helper < kMaxPlayers && victim < kMaxPlayers) ? g_pvp_hit_at[helper][victim] : -1.0;
     return helper_allowed(helper, victim, war, now, last_hit);
+}
+
+bool is_down(uint8_t player)
+{
+    if (C.sess && C.sess->connected() && player == me())
+        return down();
+    if (is_host())
+        return player < kMaxPlayers && g_watch[player].active;
+    return seconds_left_of(player) > 0.f;
+}
+
+bool recent_pvp_attacker(uint8_t attacker, uint8_t victim)
+{
+    if (!H || attacker >= kMaxPlayers || victim >= kMaxPlayers || attacker == victim)
+        return false;
+    double last_hit = g_pvp_hit_at[attacker][victim];
+    if (last_hit <= 0.0)
+        return false;
+    return !helper_allowed(attacker, victim, false, H->time_seconds(), last_hit);
+}
+
+bool partner_can_help_name(const std::string& name)
+{
+    if (!C.sess || !C.sess->connected() || name.empty())
+        return true;
+    const uint8_t my = me();
+    const double now = H ? H->time_seconds() : 0.0;
+    for (const auto& pl : C.sess->players()) {
+        if (pl.id == my || pl.name != name)
+            continue;
+        if (is_down(pl.id) || !can_revive_pair(pl.id, my, now))
+            return false;
+    }
+    return true;
 }
 // BUG-1533: mod state only (no game call)
 LIFECYCLE_HOOK("revive.player", lifecycle::kPlayerLeave, 10, [](const lifecycle::Ctx& c) { on_player_leave(c.player); }, false);
@@ -323,8 +362,8 @@ bool down_now(void* avatar, float& damage)
     if (C.peers) {
         const uint8_t my = me();
         for (const auto& p : C.peers()) {
-            // BUG-1708 (CRE-13): require a standing partner so a lethal hit does not enter a doomed 2 s wipe
-            if (p.id != my && standing(p) && can_revive_pair(p.id, my, now)) {
+            // BUG-1708 (CRE-13) / BUG-1773 (EARLY-11): require a standing, non-downed partner so a lethal hit does not enter a doomed 2 s wipe
+            if (p.id != my && standing(p) && !is_down(p.id) && can_revive_pair(p.id, my, now)) {
                 in.partner_here = true;
                 break;
             }

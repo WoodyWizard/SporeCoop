@@ -719,10 +719,12 @@ void host_command(uint8_t from, net::Reader& r)
             g_cmds_rejected++;
         return;
     }
-    if (kind == tribe_logic::kCmdMoveTool) { // BUG-1662 / BUG-1718: guest moves/rotates a tool shack in Tribe Planner
+    if (kind == tribe_logic::kCmdMoveTool) { // BUG-1662 / BUG-1718 / BUG-1778 (TRIBE-14): guest moves/rotates a tool shack
         net::Quat rot{r.f32(), r.f32(), r.f32(), r.f32()};
+        bool is_final = r.left() >= 1 ? (r.u8() != 0) : false;
         bool rot_ok = std::isfinite(rot.x) && std::isfinite(rot.y) && std::isfinite(rot.z) && std::isfinite(rot.w);
-        if (!r.ok() || !rot_ok || !host_move_tool(from, action, tgt.pos, pos, rot))
+        extern bool host_move_tool_ex(uint8_t, int, const net::Vec3&, const net::Vec3&, const net::Quat&, bool);
+        if (!r.ok() || !rot_ok || !host_move_tool_ex(from, action, tgt.pos, pos, rot, is_final))
             g_cmds_rejected++;
         return;
     }
@@ -805,8 +807,9 @@ void host_command(uint8_t from, net::Reader& r)
         valid_members.push_back({id, hm->data.owner, c});
     }
 
-    // BUG-1642 / BUG-1718: DoActionGeneric (0x00CD13F2) calls DomesticateAnimal(animal, tribe) BEFORE issuing
-    // Action 25; gate on at least one live owned citizen within order range, !is_epic_animal, and friendly rel >= 4.
+    // BUG-1642 / BUG-1718 / BUG-1777 (TRIBE-07): DoActionGeneric (0x00CD13F2) calls DomesticateAnimal(animal, tribe)
+    // BEFORE issuing Action 25; require species_rel == 4 || species_rel == 6 (never 5 = Hostile!) and !is_epic_animal.
+    // When min_citizen_dist > 80 m, allow DoAction(25) walk-to-tame without prematurely calling domesticate_animal.
     if (kind == CMD_ACTION && action == 25 && target && sender_tribe && game::noun_id(target) == 0x18EB45Eu &&
         !is_domesticated_animal(target, sender_tribe)) {
         size_t live_n = 0;
@@ -818,12 +821,15 @@ void host_command(uint8_t from, net::Reader& r)
                 min_d = std::min(min_d, net::dist(game::position(vm.c), tpos));
             }
         }
-        if (!tribe_logic::can_domesticate_target(live_n, is_epic_animal(target), animal_species_rel(target), min_d)) {
+        auto dom_dec = tribe_logic::decide_domesticate_order(live_n, is_epic_animal(target),
+                                                             animal_species_rel(target), min_d);
+        if (dom_dec == tribe_logic::DomesticateAction::Reject) {
             g_cmds_rejected++;
-            g_last_cmd += " rejected: domesticate preconditions failed (BUG-1718)";
+            g_last_cmd += " rejected: domesticate preconditions failed (BUG-1718/BUG-1777)";
             return;
         }
-        (void)domesticate_animal(target, sender_tribe);
+        if (dom_dec == tribe_logic::DomesticateAction::DomesticateNow)
+            (void)domesticate_animal(target, sender_tribe);
     }
 
     int ran = 0;

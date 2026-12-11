@@ -755,6 +755,31 @@ int main(int argc, char** argv)
         rt.idx.clear();
         CHECK(!rt.has(0x00010005u));
     }
+    // BUG-1771 (EARLY-02, EARLY-03, EARLY-04): scale_diff_levels for diverged Guest Cell level,
+    // clamp_spent post-food restore, and helper exclusion for KO / recent FF / War partners.
+    {
+        // EARLY-03: Host at level 1 (food 0), Guest at level 5 (food 400) swallows a level 4 prey
+        int guest_lvl = level_of_food(400);
+        int host_lvl = level_of_food(0);
+        CHECK(guest_lvl == 5 && host_lvl == 1);
+        int sdiff_guest = scale_diff_levels(guest_lvl, 4);
+        int sdiff_host = scale_diff_levels(host_lvl, 4);
+        CHECK(sdiff_guest == 1 && sdiff_host == 4);
+        CHECK(act_gone_target_valid(true, false, false, 2, 0x1006, sdiff_guest, 5));
+        CHECK(!act_gone_target_valid(true, false, false, 2, 0x1006, sdiff_host, 5));
+        CHECK(scale_diff_levels(10, 1) == 0);
+        CHECK(scale_diff_levels(1, 10) == 4);
+
+        // EARLY-02: clamping spent against 0 food zeroes it; clamping after food restore preserves spent
+        CHECK(clamp_spent(150, 0, true) == 0);
+        CHECK(clamp_spent(150, 200, true) == 150);
+
+        // EARLY-04: KO'd, War, or recent FF partner cannot be a helper (symbiosis / respawn anchor)
+        CHECK(!can_partner_revive(true, true, false, 100.0, -1.0, true));
+        CHECK(!can_partner_revive(true, false, true, 100.0, -1.0, true));
+        CHECK(!can_partner_revive(true, false, false, 100.0, 95.0, true));
+        CHECK(can_partner_revive(true, false, false, 100.0, 50.0, true));
+    }
     if (g_fail) {
         printf("cell_tests: %d FAILED\n", g_fail);
         return 1;

@@ -2810,9 +2810,10 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         uint8_t me = my_id();
         for (const auto& e : entries) {
             net::Vec3 host_pos{e.nest_x, e.nest_y, e.nest_z};
-            // BUG-1711 (CRE-07): also compare against local nest_pos so a rejected kSkNestMigrate reverts cleanly
-            bool host_moved = !g_nests[e.player_id].assigned || !g_nests[e.player_id].has_host_assign_pos ||
-                              net::dist(g_nests[e.player_id].last_host_assign_pos, host_pos) > 5.0f ||
+            // BUG-1711 (CRE-07) / BUG-1772 (EARLY-07): compare host_pos against local nest_pos (not stale
+            // last_host_assign_pos), so Host confirming Guest's already-migrated nest only updates
+            // last_host_assign_pos without reverting, while a rejected migration (host_pos != nest_pos) still reverts.
+            bool host_moved = !g_nests[e.player_id].assigned ||
                               net::dist(g_nests[e.player_id].nest_pos, host_pos) > 5.0f;
             if (host_moved && e.player_id == me)
                 restore_nest_herd(g_nests[e.player_id]);

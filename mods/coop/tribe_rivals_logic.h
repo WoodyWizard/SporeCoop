@@ -329,9 +329,32 @@ struct NpcRelations {
     {
         if (!rivals::valid_player(conqueror_pid) || npc_pol == 0)
             return;
+        // BUG-1776 (TRIBE-04): Clear all non-conqueror players' (online and offline) relations for this dead NPC
+        // so an allied rival cannot double-count a conquered NPC toward the win threshold or see it in F9 Influence.
+        for (int p = 0; p < rivals::kMaxPlayers; p++) {
+            if ((uint8_t)p != conqueror_pid)
+                per_player[p].erase(npc_pol);
+        }
+        for (auto& [k, m] : offline_by_key) {
+            (void)k;
+            m.erase(npc_pol);
+        }
         set(conqueror_pid, npc_pol, NpcRel::Conquered);
     }
 };
+
+// BUG-1776 (TRIBE-06): Decide whether a live cRelationshipManager level change should update tracked per-player
+// NPC relations. Never overwrites Conquered; accepts direct ApplyRel updates and native drops/Allied promotions.
+inline bool should_sync_npc_rel_level(NpcRel cur, NpcRel live, bool tribe_is_conquered, bool from_apply_rel)
+{
+    if (tribe_is_conquered || cur == NpcRel::Conquered || live == NpcRel::Conquered)
+        return false;
+    if (live == cur)
+        return false;
+    if (from_apply_rel)
+        return true;
+    return live == NpcRel::Allied || (uint8_t)live < (uint8_t)cur;
+}
 
 // ---------------- 11.3.3 & 11.5: Stage end (>50% NPC tribes) ----------------
 struct SubjugationEval {
@@ -354,9 +377,10 @@ inline SubjugationEval evaluate_stage_end(const std::vector<uint32_t>& npc_pols,
     ev.win_needed = ev.total_npc / 2 + 1;
     ev.free_npc = 0;
     for (uint32_t npc : npc_pols) {
-        // H12-C1: dead ruins conquered by any player (including disconnected/offline players)
-        // can never be subjugated again, so exclude them from free_npc to avoid victory softlocks.
-        bool any_sub = rels.is_offline_conquered(npc);
+        // H12-C1 & BUG-1776 (TRIBE-04): Dead ruins conquered by any player (online or offline)
+        // can never be subjugated again and must never simultaneously count as Allied for another player.
+        bool conquered_by_any = rels.is_conquered_by_any(npc);
+        bool any_sub = conquered_by_any;
         for (int p = 0; p < rivals::kMaxPlayers; p++) {
             NpcRel r = rels.get((uint8_t)p, npc);
             if (!present[p]) {
@@ -364,7 +388,7 @@ inline SubjugationEval evaluate_stage_end(const std::vector<uint32_t>& npc_pols,
                     any_sub = true;
                 continue;
             }
-            if (r == NpcRel::Allied) {
+            if (r == NpcRel::Allied && !conquered_by_any) {
                 ev.allied[p]++;
                 ev.subjugated[p]++;
                 any_sub = true;
@@ -658,21 +682,22 @@ inline OrderDecision decide_host_order(bool rivals_active, int action, uint8_t s
     return OrderDecision::AllowNative;
 }
 
-// ---------------- BUG-1554: Guest tool/hut purchase routing & food cost ----------------
+// ---------------- BUG-1554 & BUG-1777 (TRIBE-08): Guest tool/hut purchase routing & food cost ----------------
+// Verified stock Spore costs: weapons (1..3) and instruments (4..6) cost 25 food; gathering/fishing/healing (7..9) cost 20 food.
 inline int32_t tool_buy_cost(int tool_type, bool replacing)
 {
     if (replacing)
         return 0; // moving an existing tool hut is free
     switch (tool_type) {
-    case 1: return 15; // Stone Axe Hut
-    case 2: return 20; // Throwing Spears Hut
-    case 3: return 25; // Torch Hut
-    case 4: return 15; // Wooden Horn Hut
-    case 5: return 20; // Maracas Hut
-    case 6: return 25; // Didgeridoo Hut
-    case 7: return 15; // Fishing Spear Hut
-    case 8: return 15; // Gathering Cane Hut
-    case 9: return 20; // Healing Staff Hut
+    case 1: return 25; // Flaming Torches
+    case 2: return 25; // Stone Axes
+    case 3: return 25; // Throwing Spears
+    case 4: return 25; // Wooden Horns
+    case 5: return 25; // Maracas
+    case 6: return 25; // Didgeridoos
+    case 7: return 20; // Gathering Canes
+    case 8: return 20; // Fishing Spears
+    case 9: return 20; // Healing Rods
     case 10: return 0; // Fire Pit
     default: return -1;
     }
@@ -1012,19 +1037,19 @@ inline GiftCheck validate_gift(bool rivals_active, bool allied, uint8_t from_pid
     return {false, "unknown gift kind"};
 }
 
-// ---------------- 11.6 & R6: Tribe Draft items ----------------
+// ---------------- 11.6 & R6 & BUG-1777 (TRIBE-08): Tribe Draft items ----------------
 inline const char* tribe_tool_name(int kind)
 {
     switch (kind) {
-    case 1: return "Stone Axe Hut";
-    case 2: return "Throwing Spears Hut";
-    case 3: return "Torch Hut";
-    case 4: return "Wooden Horn Hut";
-    case 5: return "Maracas Hut";
-    case 6: return "Didgeridoo Hut";
-    case 7: return "Fishing Spear Hut";
-    case 8: return "Gathering Cane Hut";
-    case 9: return "Healing Staff Hut";
+    case 1: return "Flaming Torches";
+    case 2: return "Stone Axes";
+    case 3: return "Throwing Spears";
+    case 4: return "Wooden Horns";
+    case 5: return "Maracas";
+    case 6: return "Didgeridoos";
+    case 7: return "Gathering Canes";
+    case 8: return "Fishing Spears";
+    case 9: return "Healing Rods";
     default: return "Tribe Tool";
     }
 }

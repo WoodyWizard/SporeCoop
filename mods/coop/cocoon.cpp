@@ -118,6 +118,8 @@ void* effect_at(const net::Vec3& at, uint32_t id, float scale)
         v /= rl;
     const float fw[3] = {u[1] * r[2] - u[2] * r[1], u[2] * r[0] - u[0] * r[2], u[0] * r[1] - u[1] * r[0]};
     uint8_t xf[0x44] = {};
+    // BUG-1774 (VIS-02): Transform.flags bits 0..2 = hasOffset | hasScale | hasRotation; leaving 0 makes Spore ignore rotation & scale.
+    *(uint16_t*)xf = 7;
     float* f = (float*)(xf + 4);
     f[0] = at.x, f[1] = at.y, f[2] = at.z;
     f[3] = scale;

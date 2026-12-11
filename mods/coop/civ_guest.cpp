@@ -154,14 +154,18 @@ static void reconcile_buildings(void* city, size_t n,
     }
 }
 
-// BUG-0529: the host's hit points of one city's buildings (chunk kHpChunk)
+// BUG-0529 / BUG-1782 (CIV-07) / BUG-1783 (CIV-15): host building hit points & optional orientations (chunk kHpChunk)
 void guest_building_hp(net::Reader& r)
 {
     uint8_t ci = r.u8(), n = r.u8();
+    if (!r.ok() || n > 64)
+        return;
     struct Row {
         uint32_t noun;
         net::Vec3 p;
         float hp;
+        civ_rivals_logic::Quat4 rot{};
+        bool has_rot = false;
     };
     std::vector<Row> rows(n);
     for (auto& b : rows) {
@@ -171,15 +175,37 @@ void guest_building_hp(net::Reader& r)
     }
     if (!r.ok())
         return;
+    // Optional backward-compatible building orientation tail (BUG-1782 / CIV-07: ROT1 + n * 4 * i16)
+    if (r.left() >= 4 + (size_t)n * 8) {
+        net::Reader peek = r;
+        if (peek.u32() == civ_rivals_logic::kPlannerRotMagic) {
+            r.u32();
+            for (auto& b : rows) {
+                int16_t qx = (int16_t)r.u16(), qy = (int16_t)r.u16(), qz = (int16_t)r.u16(), qw = (int16_t)r.u16();
+                if (!r.ok())
+                    break;
+                float x = (float)qx / 32767.0f, y = (float)qy / 32767.0f, z = (float)qz / 32767.0f,
+                      w = (float)qw / 32767.0f;
+                float norm = std::sqrt(x * x + y * y + z * z + w * w);
+                if (std::isfinite(norm) && norm > 0.5f) {
+                    b.rot = {x / norm, y / norm, z / norm, w / norm};
+                    b.has_rot = civ_rivals_logic::finite_quat(b.rot);
+                }
+            }
+        }
+    }
     g_n.hp_rx++;
     void* city = ci < g_host_cities.size() ? g_host_cities[ci] : nullptr;
-    if (!city || local_play() || planner_holds(city) || game::mode_id() != modes::kCiv)
+    if (!city || !city_listed(city) || local_play() || planner_holds(city) || game::mode_id() != modes::kCiv)
         return;
+    bool hold_rot = planner_send_holds(city);
     auto local = vec_of((uint8_t*)city + kCityBuildings);
     std::vector<bool> used(local.size(), false);
     static const float zero[3] = {0, 0, 0};
     for (auto& b : rows) {
-        if (!std::isfinite(b.hp) || b.hp <= 0.f)
+        if (!std::isfinite(b.p.x) || !std::isfinite(b.p.y) || !std::isfinite(b.p.z))
+            continue;
+        if ((!std::isfinite(b.hp) || b.hp <= 0.f) && !b.has_rot)
             continue; // a ruin: reconcile_buildings makes it
         void* best = nullptr;
         size_t bk = 0;
@@ -200,6 +226,17 @@ void guest_building_hp(net::Reader& r)
             continue;
         }
         used[bk] = true;
+        if (b.has_rot && !hold_rot && skg::readable(best, kVRot + 16) && skg::readable((uint8_t*)best + kVSpatial, 4)) {
+            auto& cq = F<float[4]>(best, kVRot);
+            civ_rivals_logic::Quat4 cur_rot{cq[0], cq[1], cq[2], cq[3]};
+            if (!civ_rivals_logic::finite_quat(cur_rot) || civ_rivals_logic::quat_changed(cur_rot, b.rot)) {
+                float q[4] = {b.rot.x, b.rot.y, b.rot.z, b.rot.w};
+                callguard::Hold applying(g_applying);
+                vcall<void>((uint8_t*)best + kVSpatial, 0x3C / 4, (const float*)q);
+            }
+        }
+        if (!std::isfinite(b.hp) || b.hp <= 0.f)
+            continue; // a ruin: reconcile_buildings makes it
         if (F<int>(best, kBuildingState) == 2)
             continue; // ruined here, whole there: reconcile_buildings (BUG-0324)
         float& hp = F<float>(best, kBuildingState + 4);
@@ -1248,6 +1285,8 @@ void guest_build(net::Reader& r)
     net::Vec3 p;
     p.x = r.f32(); p.y = r.f32(); p.z = r.f32();
     if (r.ok() && ci == kNextCitySite && (noun == 0 || noun == kFoundInstant)) { // the host's planet grew a new city: the same site here
+        if (local_play() || game::mode_id() != modes::kCiv)
+            return;
         if (void* ex = skg::cdecl_call<void*>(a_ExpansionGet)) {
             bool ok{};
             {
@@ -1262,7 +1301,8 @@ void guest_build(net::Reader& r)
         return;
     }
     void* city = ci < g_host_cities.size() ? g_host_cities[ci] : nullptr;
-    if (!r.ok() || !city)
+    if (!r.ok() || !city || !city_listed(city) || local_play() || game::mode_id() != modes::kCiv ||
+        type_for_noun(noun) == 0 || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
         return;
     if (planner_holds(city)) { // BUG-0493: the snapshots' reconciliation builds it after the planner
         g_n.planner_held++;

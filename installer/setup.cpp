@@ -193,6 +193,8 @@ std::string code_sha(const std::vector<uint8_t>& d, bool data = false) { return 
 bool game_running()
 {
     HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (s == INVALID_HANDLE_VALUE)
+        return false;
     PROCESSENTRY32W e{sizeof e};
     bool found = false;
     for (BOOL ok = Process32FirstW(s, &e); ok; ok = Process32NextW(s, &e))
@@ -316,6 +318,60 @@ void rebuild_versions()
     g_selected_ver = g_ver_values[(size_t)sel];
 }
 
+// BUG-1792 (CORE-17): cache SporeApp.exe SHA-256 and build classification by (path, size, mtime)
+// so refresh() on the UI thread hashes at most once instead of 3-5x per keystroke.
+struct ExeBuildCache {
+    bool valid = false;
+    std::wstring path;
+    uint64_t size = 0;
+    uint64_t mtime = 0;
+    std::wstring label;
+    bool unsupported = false;
+} g_exe_cache;
+
+void classify_spore_exe(const std::wstring& exe_path, std::wstring& game, bool& unsupported)
+{
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    bool have_stat = GetFileAttributesExW(exe_path.c_str(), GetFileExInfoStandard, &fa) != FALSE &&
+                     !(fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+    uint64_t sz = have_stat ? (((uint64_t)fa.nFileSizeHigh << 32) | fa.nFileSizeLow) : 0;
+    uint64_t mt = have_stat ? (((uint64_t)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime) : 0;
+    if (have_stat && g_exe_cache.valid && g_exe_cache.path == exe_path &&
+        g_exe_cache.size == sz && g_exe_cache.mtime == mt) {
+        game = g_exe_cache.label;
+        unsupported = g_exe_cache.unsupported;
+        return;
+    }
+    std::vector<uint8_t> exe = read_file(exe_path);
+    std::string sha = upd::sha256_hex(exe);
+    unsupported = false;
+    if (sha == inst::kGog2016Sha) {
+        game = L"Game: Spore Galactic Adventures, GOG 2016 build: this game version is not supported. Please update "
+               L"to the current GOG or Steam version of Spore.";
+        unsupported = true;
+    } else if (sha == kGog2024Sha) {
+        game = L"Game: Spore Galactic Adventures, GOG 2024 build (supported)";
+    } else if (code_sha(exe) == kGog2024Code) {
+        game = L"Game: Spore Galactic Adventures, same code as the GOG 2024 build (should work, not tested)";
+    } else if (sha == kSteamSha) {
+        game = L"Game: Spore Galactic Adventures, Steam build (supported)";
+    } else if (code_sha(exe, true) == kGog2024Data) {
+        game = L"Game: Spore Galactic Adventures, the GOG 2024 build under Steam's DRM (should work)";
+    } else {
+        game = L"Game: Spore Galactic Adventures, a build SporeCoop has not been tested with yet";
+    }
+    if (have_stat && !exe.empty()) {
+        g_exe_cache.valid = true;
+        g_exe_cache.path = exe_path;
+        g_exe_cache.size = sz;
+        g_exe_cache.mtime = mt;
+        g_exe_cache.label = game;
+        g_exe_cache.unsupported = unsupported;
+    } else {
+        g_exe_cache.valid = false;
+    }
+}
+
 void refresh()
 {
     std::string note; // BUG-0391: "Galactic Adventures is installed in ...\Spore 24720: using that folder."
@@ -324,22 +380,8 @@ void refresh()
     bool unsupported = false;
     if (!is_game(root))
         game = upd::widen("Game: " + inst::folder_problem(root));
-    else if (std::vector<uint8_t> exe = read_file(root + L"\\SporebinEP1\\SporeApp.exe");
-             upd::sha256_hex(exe) == inst::kGog2016Sha) {
-        game = L"Game: Spore Galactic Adventures, GOG 2016 build: this game version is not supported. Please update "
-               L"to the current GOG or Steam version of Spore.";
-        unsupported = true;
-    }
-    else if (upd::sha256_hex(exe) == kGog2024Sha)
-        game = L"Game: Spore Galactic Adventures, GOG 2024 build (supported)";
-    else if (code_sha(exe) == kGog2024Code)
-        game = L"Game: Spore Galactic Adventures, same code as the GOG 2024 build (should work, not tested)";
-    else if (upd::sha256_hex(exe) == kSteamSha)
-        game = L"Game: Spore Galactic Adventures, Steam build (supported)";
-    else if (code_sha(exe, true) == kGog2024Data)
-        game = L"Game: Spore Galactic Adventures, the GOG 2024 build under Steam's DRM (should work)";
     else
-        game = L"Game: Spore Galactic Adventures, a build SporeCoop has not been tested with yet";
+        classify_spore_exe(root + L"\\SporebinEP1\\SporeApp.exe", game, unsupported);
     if (!note.empty())
         game = upd::widen(note) + L"\n" + game;
     SetWindowTextW(g_game, game.c_str());

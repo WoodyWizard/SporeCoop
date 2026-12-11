@@ -26,7 +26,7 @@ static spacerivals::CandidatePlanet make_cand(uint32_t star, uint32_t planet, fl
     spacerivals::CandidatePlanet c;
     c.star_id = star;
     c.planet_id = planet;
-    c.star_type = 3;
+    c.star_type = 4; // G-type (SPACE-11: valid 4..16; 3 is Proto-Planetary Disk)
     c.planet_type = ptype;
     c.tech_level = 0;
     c.is_moon = moon;
@@ -582,7 +582,7 @@ static void test_wp4_space_fixes()
     CandidatePlanet c1;
     c1.star_id = 200;
     c1.planet_id = 0x010000C8u;
-    c1.star_type = 3;
+    c1.star_type = 4;
     c1.planet_type = 5;
     c1.dist_from_host = 28.0f;
     c1.atmo = 0.5f;

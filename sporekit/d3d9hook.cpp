@@ -62,9 +62,15 @@ static std::string module_text(const void* p)
 static bool readable(const void* p, size_t n)
 {
     MEMORY_BASIC_INFORMATION mbi;
-    if (!p || !VirtualQuery(p, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+    if (!p || !VirtualQuery(p, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD))
         return false;
-    return (uintptr_t)p + n <= (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+    DWORD pr = mbi.Protect & 0xFF;
+    if (pr != PAGE_READONLY && pr != PAGE_READWRITE && pr != PAGE_WRITECOPY &&
+        pr != PAGE_EXECUTE_READ && pr != PAGE_EXECUTE_READWRITE && pr != PAGE_EXECUTE_WRITECOPY)
+        return false;
+    uintptr_t a = (uintptr_t)p;
+    uintptr_t end = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+    return a >= (uintptr_t)mbi.BaseAddress && a <= end && end - a >= n;
 }
 
 // where a function's first instruction jumps when it starts with one (another program's hook placed before ours)
@@ -246,7 +252,7 @@ static void font_ensure()
                                  L"Arial", &g_font))) {
         g_font_failed = true;
         g_font = nullptr;
-        SKLOG(SK_WARN, "overlay: D3DXCreateFontW unavailable, overlay disabled");
+        SKLOG(SK_WARN, "overlay: D3DXCreateFontW unavailable, overlay text disabled");
     }
 }
 
@@ -276,10 +282,44 @@ void overlay_text(int x, int y, uint32_t argb, const char* utf8)
 // after each call, so the game's next frame and the D3DX font see the states they had.
 static int g_bb_w, g_bb_h;
 static IDirect3DStateBlock9* g_tri_sb;
+static IDirect3DStateBlock9* g_ov_sb; // BUG-1791 (VIS-06): saves/restores Spore's state around the overlay pass
+static bool g_ov_sb_failed;
+static bool g_ov_sb_saved;
 static bool g_tri_failed;
 static bool g_tri_fail_test;  // tests (kit.test.trifail): the next CreateStateBlock is taken as failed (BUG-1026)
 static uint32_t g_tri_drawn;  // overlay_tris calls that drew (tests)
 static int g_tri_test_frames; // tests (kit.test.tri): SporeKit draws a test triangle for this many frames
+
+static void refresh_bb_size(IDirect3DSurface9* bb)
+{
+    if (!bb)
+        return;
+    D3DSURFACE_DESC d{};
+    if (SUCCEEDED(bb->GetDesc(&d)) && d.Width > 0 && d.Height > 0) {
+        g_bb_w = (int)d.Width;
+        g_bb_h = (int)d.Height;
+    }
+}
+
+static void refresh_bb_size_dev(IDirect3DDevice9* dev)
+{
+    if (!dev)
+        return;
+    IDirect3DSurface9* bb = nullptr;
+    if (SUCCEEDED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) {
+        refresh_bb_size(bb);
+        bb->Release();
+    }
+}
+
+static void ov_sb_release()
+{
+    if (g_ov_sb) {
+        g_ov_sb->Release();
+        g_ov_sb = nullptr;
+    }
+    g_ov_sb_saved = false;
+}
 
 static void tri_release()
 {
@@ -329,6 +369,7 @@ void overlay_tris(const float* xy, int n, uint32_t argb)
     g_dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
     g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
     g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    g_dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
     g_dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
     g_dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
     g_dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
@@ -336,7 +377,7 @@ void overlay_tris(const float* xy, int n, uint32_t argb)
     g_dev->SetRenderState(D3DRS_LIGHTING, FALSE);
     g_dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
     g_dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
-    g_dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    g_dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0x0Fu);
     g_dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
     g_dev->SetRenderState(D3DRS_FILLMODE, D3DFILL_SOLID);
     g_dev->SetRenderState(D3DRS_SHADEMODE, D3DSHADE_GOURAUD);
@@ -493,7 +534,7 @@ static uint32_t g_overlay_cuts;
 
 static void overlay_cut_off()
 {
-    if (!g_ov_bb && !g_ov_rt && !g_ov_scene)
+    if (!g_ov_bb && !g_ov_rt && !g_ov_scene && !g_ov_sb_saved)
         return;
     g_overlay_cuts++;
     SKLOG(SK_WARN, "overlay: the overlay pass was cut off by a fault (%u so far): its surfaces are released (BUG-1024)",
@@ -501,6 +542,9 @@ static void overlay_cut_off()
     // the scene is still open (the game's own BeginScene inside it fails and the game then skips its EndScene: the
     // overlay pass never began a scene again in the lab) and the render target is still the back buffer: as at the
     // pass's end. This runs at the start of the next frame, on the device's thread, before the original Present.
+    if (g_ov_sb_saved && g_ov_sb)
+        g_ov_sb->Apply();
+    g_ov_sb_saved = false;
     if (g_ov_scene && g_dev)
         g_dev->EndScene();
     if (g_dev && (g_ov_rt || g_ov_bb))
@@ -625,11 +669,12 @@ static void on_frame_begin_present()
     interval_tick();
     frame_common();
 
-    // overlay pass
-    font_ensure();
-    if (g_font) {
+    // overlay pass (BUG-1791 VIS-05: skip while device is lost; VIS-06: run even if !g_font so overlay_tris still work)
+    if (g_dev && g_dev->TestCooperativeLevel() == D3D_OK) {
+        font_ensure();
         IDirect3DSurface9 *bb = nullptr, *old_rt = nullptr;
         if (SUCCEEDED(g_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) {
+            refresh_bb_size(bb);
             g_dev->GetRenderTarget(0, &old_rt);
             bool keep = fixed(g_fix_presentunwind);
             if (keep) { // BUG-1024: released by overlay_cut_off when a fault cuts this pass off
@@ -639,6 +684,24 @@ static void on_frame_begin_present()
             g_dev->SetRenderTarget(0, bb);
             if (SUCCEEDED(g_dev->BeginScene())) {
                 g_ov_scene = keep;
+                if (!g_ov_sb && !g_ov_sb_failed) {
+                    if (FAILED(g_dev->CreateStateBlock(D3DSBT_ALL, &g_ov_sb))) {
+                        g_ov_sb = nullptr;
+                        g_ov_sb_failed = true;
+                    }
+                }
+                bool ov_saved = false;
+                if (g_ov_sb && SUCCEEDED(g_ov_sb->Capture())) {
+                    ov_saved = true;
+                    g_ov_sb_saved = keep;
+                    if (g_bb_w > 0 && g_bb_h > 0) {
+                        D3DVIEWPORT9 vp = {0, 0, (DWORD)g_bb_w, (DWORD)g_bb_h, 0.f, 1.f};
+                        g_dev->SetViewport(&vp);
+                    }
+                    g_dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+                    g_dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+                    g_dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0x0Fu);
+                }
                 drawn_view_measure();
                 g_overlay_active = true;
                 present_fault_test(2);
@@ -651,6 +714,10 @@ static void on_frame_begin_present()
                     overlay_tris(xy, 1, 0xFFFF00FFu);
                 }
                 g_overlay_active = false;
+                if (ov_saved) {
+                    g_ov_sb->Apply();
+                    g_ov_sb_saved = false;
+                }
                 g_dev->EndScene();
                 g_ov_scene = false;
             }
@@ -787,12 +854,15 @@ static HRESULT WINAPI h_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp)
     vsync_apply(pp);
     overlay_cut_off(); // BUG-1756: release any backbuffer left held by an SK_EV_OVERLAY SEH unwind before Reset
     fire(SK_EV_DEVICE_LOST, dev);
+    ov_sb_release();
     tri_release(); // a state block holds no D3DPOOL_DEFAULT resource, but is made anew after a Reset anyway
     if (g_font)
         ((HRESULT(WINAPI*)(void*))vt(g_font)[16])(g_font); // OnLostDevice
     if (g_font_cjk)
         ((HRESULT(WINAPI*)(void*))vt(g_font_cjk)[16])(g_font_cjk);
     HRESULT hr = o_Reset(dev, pp);
+    if (SUCCEEDED(hr))
+        g_ov_sb_failed = false;
     if (SUCCEEDED(hr) && fixed(g_fix_trireset) && g_tri_failed) { // BUG-1026: the shapes get another try
         g_tri_failed = false;
         SKLOG(SK_INFO, "overlay: the shapes are tried again after the Reset (BUG-1026)");
@@ -800,6 +870,8 @@ static HRESULT WINAPI h_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp)
     if (SUCCEEDED(hr) && pp) {
         g_bb_w = pp->BackBufferWidth;
         g_bb_h = pp->BackBufferHeight;
+        if (g_bb_w <= 0 || g_bb_h <= 0)
+            refresh_bb_size_dev(dev);
         borderless_video_mode(pp->Windowed != 0); // BUG-0865
     }
     if (g_font && SUCCEEDED(hr))
@@ -860,12 +932,16 @@ static HRESULT WINAPI h_CreateDevice(IDirect3D9* d3d, UINT ad, D3DDEVTYPE t, HWN
             g_bb_w = pp->BackBufferWidth;
             g_bb_h = pp->BackBufferHeight;
         }
+        if (g_bb_w <= 0 || g_bb_h <= 0)
+            refresh_bb_size_dev(g_dev);
         g_hwnd = cand_hwnd;
         focus_attach_window(g_hwnd);
         if (pp)
             borderless_video_mode(pp->Windowed != 0); // BUG-0865
         font_release();
         g_font_failed = false;
+        ov_sb_release();
+        g_ov_sb_failed = false;
         if (fixed(g_fix_trireset)) { // BUG-1026: the state block belonged to the old device
             tri_release();
             g_tri_failed = false;

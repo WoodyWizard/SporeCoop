@@ -615,9 +615,10 @@ bool apply_pack(const std::wstring& root, const Pack& p, std::string& err, int* 
         }
     }
     struct Step {
-        std::wstring target, staged, fresh, old;
+        std::wstring target, staged, fresh, fresh_old, old;
         std::string rel;
         bool only_if_missing = false, had = false, moved_old = false, placed = false, deferred = false;
+        bool promoted_fresh = false, had_old_fresh = false;
     };
     std::vector<Step> steps;
     std::string later; // relative paths that wait for the next start
@@ -735,16 +736,33 @@ bool apply_pack(const std::wstring& root, const Pack& p, std::string& err, int* 
             goto rollback;
         }
         for (auto& s : steps) {
-            if (s.deferred && !MoveFileExW(s.staged.c_str(), s.fresh.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            if (!s.deferred)
+                continue;
+            // BUG-1792 (CORE-09): back up any pre-existing .new so rollback restores it instead of leaving mixed versions
+            if (exists(s.fresh)) {
+                s.fresh_old = s.fresh + L".sporecoop-old";
+                if (!MoveFileExW(s.fresh.c_str(), s.fresh_old.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                    err = why("cannot back up", s.fresh);
+                    DeleteFileW(list_tmp.c_str());
+                    goto rollback;
+                }
+                s.had_old_fresh = true;
+            }
+            if (!MoveFileExW(s.staged.c_str(), s.fresh.c_str(), MOVEFILE_REPLACE_EXISTING)) {
                 err = why("cannot stage", s.fresh);
                 DeleteFileW(list_tmp.c_str());
                 goto rollback;
             }
+            s.promoted_fresh = true;
         }
         if (!MoveFileExW(list_tmp.c_str(), list.c_str(), MOVEFILE_REPLACE_EXISTING)) {
             err = why("cannot write", list);
             DeleteFileW(list_tmp.c_str());
             goto rollback;
+        }
+        for (auto& s : steps) {
+            if (s.had_old_fresh)
+                DeleteFileW(s.fresh_old.c_str());
         }
     }
     sc_update_unlock(lock);
@@ -761,6 +779,11 @@ rollback:
             MoveFileExW(s.old.c_str(), s.target.c_str(), MOVEFILE_REPLACE_EXISTING);
         else if (s.placed)
             DeleteFileW(s.target.c_str());
+        // BUG-1792 (CORE-09): roll back any promoted .new files and restore pre-existing .new backups
+        if (s.had_old_fresh)
+            MoveFileExW(s.fresh_old.c_str(), s.fresh.c_str(), MOVEFILE_REPLACE_EXISTING);
+        else if (s.promoted_fresh)
+            DeleteFileW(s.fresh.c_str());
         DeleteFileW(s.staged.c_str());
         s.deferred = false;
     }

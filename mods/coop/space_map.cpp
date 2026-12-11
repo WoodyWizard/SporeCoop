@@ -688,6 +688,7 @@ static void roster_end()
     g_requested = false;
     g_force_send = false;
     g_win.session_end(); // BUG-0195: the next session's join
+    g_store.session_end(); // BUG-1787 (SPACE-18): clear stale peer bindings in kept-colony store on session end
     g_restore.clear();
     g_restore_on = false;
     g_restore_wait_until = 0.0;
@@ -1013,19 +1014,20 @@ static void kept_tick(double now)
         }
         g_store.tick(now, [&](uint8_t id) { return here.count(id) != 0; },
                      [](spacekept::Entry<std::vector<uint32_t>>& k) { send_kept(k); }); // no answer: again
-        // BUG-1736: drain paced unicast K_KEPT_COLONY queue (per-peer replies to K_ROSTER_REQ).
+        // BUG-1736 / BUG-1787 (SPACE-15): drain paced unicast K_KEPT_COLONY queue skipping backpressured peers.
         if (!g_city_send_q.empty() && spaceext::colony_cities_on()) {
             size_t sent_now = 0;
-            while (!g_city_send_q.empty() && sent_now < 2) {
-                auto& item = g_city_send_q.front();
-                if (!here.count(item.peer)) {
-                    g_city_send_q.pop_front();
+            for (auto it = g_city_send_q.begin(); it != g_city_send_q.end() && sent_now < 2;) {
+                if (!here.count(it->peer)) {
+                    it = g_city_send_q.erase(it);
                     continue;
                 }
-                if (spaceext::ctx().sess && spaceext::ctx().sess->pending_to(item.peer) > 256u * 1024u)
-                    break;
-                PendingCitySend s = std::move(item);
-                g_city_send_q.pop_front();
+                if (spaceext::ctx().sess && spaceext::ctx().sess->pending_to(it->peer) > 256u * 1024u) {
+                    ++it;
+                    continue;
+                }
+                PendingCitySend s = std::move(*it);
+                it = g_city_send_q.erase(it);
                 send_cities_to(s.peer, s.kind, s.to, s.planet, s.blob);
                 g_partner_cities_sent++;
                 sent_now++;
@@ -1405,10 +1407,11 @@ static void draw_map()
     int sw = 0, sh = 0;
     H->screen_size(&sw, &sh);
     uint8_t me = spaceext::my_id();
+    bool rivals_fow = spaceext::rivals() || spacerivals::active();
     // colonies first (the partners' tags go on top): a hollow diamond around each colony star,
     // the owner's name next to it while few are on the screen (zoomed in), else at the home star
     for (uint8_t id : roster_ids()) {
-        if (id == me)
+        if (id == me || (rivals_fow && !spacerivals::can_jump_to_partner(id))) // BUG-1786 (DESIGN-01)
             continue;
         const Roster* r = roster_of(id);
         uint32_t col = player_color(id);
@@ -1451,7 +1454,7 @@ static void draw_map()
     }
     // the partners: "▼ Bob" above their star (or ship), an arrow on the screen edge when off screen
     for (uint8_t id : roster_ids()) {
-        if (id == me)
+        if (id == me || (rivals_fow && !spacerivals::can_jump_to_partner(id))) // BUG-1786 (DESIGN-01)
             continue;
         Where w;
         if (!where_is(id, w))
@@ -1736,8 +1739,9 @@ static std::vector<spaceext::Row> rows()
         return v;
     uint8_t me = spaceext::my_id();
     uint32_t here = star_of(spaceext::ctx().my_place ? spaceext::ctx().my_place() : 0);
+    bool rivals_fow = spaceext::rivals() || spacerivals::active();
     for (uint8_t id : roster_ids()) {
-        if (id == me)
+        if (id == me || (rivals_fow && !spacerivals::can_jump_to_partner(id))) // BUG-1786 (DESIGN-01)
             continue;
         const Roster* r = roster_of(id);
         std::string nm = spaceext::name_of(id);
@@ -2135,17 +2139,20 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
                     const Roster* mr = roster_of(spaceext::my_id());
                     bool is_shared = mr && std::any_of(mr->colonies.begin(), mr->colonies.end(),
                                                        [&](const Colony& c) { return c.planet == m.planet; });
-                    auto prev = g_host_shared_layout_hash.find(m.planet);
-                    bool changed_after_join = (prev != g_host_shared_layout_hash.end() && prev->second != lh);
-                    bool first_sighting_diff =
-                        (prev == g_host_shared_layout_hash.end() &&
-                         (owner != 0 || (spaceext::in_space() && lh != layout_hash(spaceext::colony_cities(m.planet)))));
-                    g_host_shared_layout_hash[m.planet] = lh;
-                    if (is_shared && (changed_after_join || first_sighting_diff)) {
-                        queue_shared_apply(m.planet, owner, std::move(blob));
-                        if (!g_shared_apply_queued && spaceext::in_space()) {
-                            g_shared_apply_queued = true;
-                            H->run_outside_frame(flush_shared_cities, nullptr);
+                    if (is_shared) {
+                        auto prev = g_host_shared_layout_hash.find(m.planet);
+                        bool changed_after_join = (prev != g_host_shared_layout_hash.end() && prev->second != lh);
+                        bool first_sighting_diff =
+                            (prev == g_host_shared_layout_hash.end() &&
+                             (owner != 0 || (spaceext::in_space() && lh != layout_hash(spaceext::colony_cities(m.planet)))));
+                        // BUG-1787 (SPACE-07): only record shared layout hash when is_shared is true.
+                        g_host_shared_layout_hash[m.planet] = lh;
+                        if (changed_after_join || first_sighting_diff) {
+                            queue_shared_apply(m.planet, owner, std::move(blob));
+                            if (!g_shared_apply_queued && spaceext::in_space()) {
+                                g_shared_apply_queued = true;
+                                H->run_outside_frame(flush_shared_cities, nullptr);
+                            }
                         }
                     }
                 }

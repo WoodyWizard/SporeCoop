@@ -85,7 +85,6 @@ static K3 unmap_host_captain(const K3& k)
 }
 
 static bool guest() { return S && S->role() == net::Role::Client && S->connected(); }
-static bool space_rivals() { return spacerivals::active() || spaceext::rivals(); }
 
 // Resolve a saved per-world captain note (worlds.ini [captain]) to a loadable unshadowed key.
 static creations::Key resolve_saved_captain(uint32_t note)
@@ -170,7 +169,9 @@ static K3 wanted()
 // the world's captain back (session end, the switch turned off)
 static void put_back()
 {
-    uint8_t* e = g_mine.i && !space_rivals() ? empire() : nullptr;
+    // BUG-1786 (SPACE-19): only unified Space Rivals (spacerivals::active()) has an emigrated own empire;
+    // legacy F9 Rivals shares the host save and must still restore g_orig on save / session end.
+    uint8_t* e = g_mine.i && !spacerivals::active() ? empire() : nullptr;
     if (e && same(at(e), g_mine) && g_orig.i && !is_remapped_host_key(g_orig)) {
         write(e, g_orig);
         g_puts++;
@@ -287,7 +288,7 @@ void tick(double now)
 // savestrip's save hooks (main thread): the world's captain for the save, ours after it
 static void save_start()
 {
-    if (space_rivals())
+    if (spacerivals::active()) // BUG-1786 (SPACE-19)
         return;
     uint8_t* e = g_mine.i && g_orig.i && !is_remapped_host_key(g_orig) ? empire() : nullptr;
     if (e && same(at(e), g_mine)) {

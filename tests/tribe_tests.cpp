@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "tribe_logic.h"
+#include "tribe_rivals_logic.h"
 #include "drive_plan.h"
 #include "bone_rules.h"
 #include "tribe_editors.h"
@@ -805,16 +806,22 @@ static void bug1716_to_1721_tribe_audit_fixes()
     auto t3 = decide_trap_sync(0, had_any);
     CHECK(!t3.send && !had_any);
 
-    // BUG-1718 (TRIBE-04): Action 25 DomesticateAnimal preconditions
+    // BUG-1718 & BUG-1777 (TRIBE-07): Action 25 DomesticateAnimal preconditions
     CHECK(can_domesticate_target(1, false, 4, 15.f));
     CHECK(can_domesticate_target(2, false, 6, 80.f));
     CHECK(!can_domesticate_target(0, false, 6, 5.f));           // no valid owned live citizens
     CHECK(!can_domesticate_target(1, true, 6, 5.f));            // Epic creature rejected
     CHECK(!can_domesticate_target(1, false, 3, 5.f));           // non-friendly species rejected
+    CHECK(!can_domesticate_target(1, false, 5, 5.f));           // BUG-1777 (TRIBE-07): 5 = Hostile rejected!
     CHECK(!can_domesticate_target(1, false, 0, 5.f));           // neutral/hostile rejected
     CHECK(!can_domesticate_target(1, false, 6, 85.f));          // out of order range
     CHECK(!can_domesticate_target(1, false, 6, NAN));           // NaN distance rejected
     CHECK(!can_domesticate_target(1, false, 6, INFINITY));      // Inf distance rejected
+    CHECK(decide_domesticate_order(1, false, 4, 20.f) == DomesticateAction::DomesticateNow);
+    CHECK(decide_domesticate_order(1, false, 6, 120.f) == DomesticateAction::WalkOnly); // >80m still walks to tame
+    CHECK(decide_domesticate_order(1, false, 5, 10.f) == DomesticateAction::Reject);    // Hostile rejected
+    CHECK(decide_domesticate_order(1, true, 6, 10.f) == DomesticateAction::Reject);     // Epic rejected
+    CHECK(decide_domesticate_order(0, false, 6, 10.f) == DomesticateAction::Reject);    // no live citizens rejected
 
     // BUG-1719 (TRIBE-10): Together chief rescue requires live partner with positive HP within 15 m
     CHECK(can_rescue_chief(1, 0, false, 50.f, 10.f));
@@ -831,6 +838,91 @@ static void bug1716_to_1721_tribe_audit_fixes()
     CHECK(should_send_rotate_pose(10.12, 10.00, 0.10f, 1.0f));  // pos moved enough
     CHECK(should_send_rotate_pose(10.12, 10.00, 0.0f, 0.99f));  // rot changed enough
     CHECK(!should_send_rotate_pose(10.50, 10.00, NAN, 0.5f));   // NaN rejected
+}
+
+static void bug1775_to_1779_tribe_wave1b_fixes()
+{
+    printf("tribe: BUG-1775..1779 wave 1B fixes\n");
+    // BUG-1775 (TRIBE-02): Temporary tribe+0x11C leadership guard against tool 1..6 and OOB cooldown vector
+    CHECK(!can_temp_lead_for_consequence(1, 5, 12));  // weapon tool 1..3 forbidden
+    CHECK(!can_temp_lead_for_consequence(6, 5, 12));  // instrument tool 4..6 forbidden
+    CHECK(!can_temp_lead_for_consequence(0, 12, 12)); // OOB cooldown index forbidden
+    CHECK(!can_temp_lead_for_consequence(0, -1, 12)); // invalid index forbidden
+    CHECK(can_temp_lead_for_consequence(0, 11, 12));  // unequipped with valid cooldown slot allowed
+    CHECK(can_temp_lead_for_consequence(9, 11, 12));  // healing rod (9) allowed if slot in bounds
+    CHECK(can_temp_lead_for_consequence(0xB, 11, 12)); // chieftain staff (0xB) allowed if slot in bounds
+
+    // BUG-1776 (TRIBE-04): mark_conquered clears rivals' Allied/non-Neutral entries (online + offline)
+    {
+        tribe_rivals::NpcRelations rels;
+        rels.set(0, 0x101u, tribe_rivals::NpcRel::Allied);
+        rels.set(1, 0x101u, tribe_rivals::NpcRel::Allied);
+        rels.set(2, 0x101u, tribe_rivals::NpcRel::Friendly);
+        rels.stash_player(2, "guest2");
+        rels.mark_conquered(0, 0x101u);
+        CHECK(rels.get(0, 0x101u) == tribe_rivals::NpcRel::Conquered);
+        CHECK(rels.get(1, 0x101u) == tribe_rivals::NpcRel::Neutral);
+        rels.restore_player(2, "guest2");
+        CHECK(rels.get(2, 0x101u) == tribe_rivals::NpcRel::Neutral);
+        bool present[rivals::kMaxPlayers] = {true, true, true, false};
+        auto ev = tribe_rivals::evaluate_stage_end({0x101u, 0x102u, 0x103u}, present, rels);
+        CHECK(ev.subjugated[0] == 1 && ev.conquered[0] == 1);
+        CHECK(ev.subjugated[1] == 0 && ev.allied[1] == 0);
+        CHECK(ev.free_npc == 2);
+    }
+
+    // BUG-1776 (TRIBE-06): Negative NPC relationship drops sync cleanly
+    using tribe_rivals::NpcRel;
+    using tribe_rivals::should_sync_npc_rel_level;
+    CHECK(should_sync_npc_rel_level(NpcRel::Neutral, NpcRel::Annoyed, false, false));
+    CHECK(should_sync_npc_rel_level(NpcRel::Neutral, NpcRel::Hostile, false, false));
+    CHECK(should_sync_npc_rel_level(NpcRel::Allied, NpcRel::Friendly, false, false));
+    CHECK(should_sync_npc_rel_level(NpcRel::Neutral, NpcRel::Allied, false, false));
+    CHECK(should_sync_npc_rel_level(NpcRel::Hostile, NpcRel::Neutral, false, true)); // direct ApplyRel
+    CHECK(!should_sync_npc_rel_level(NpcRel::Neutral, NpcRel::Hostile, true, true)); // conquered tribe ignored
+    CHECK(!should_sync_npc_rel_level(NpcRel::Conquered, NpcRel::Hostile, false, true)); // Conquered never overwritten
+
+    // BUG-1777 (TRIBE-08): Stock Spore tool buy costs, sell refunds, and tool names
+    for (int k = 1; k <= 6; k++) {
+        CHECK(tribe_rivals::tool_buy_cost(k, false) == 25);
+        CHECK(tribe_rivals::tool_sell_refund(k) == 25);
+        CHECK(tribe_rivals::tool_buy_cost(k, true) == 0);
+    }
+    for (int k = 7; k <= 9; k++) {
+        CHECK(tribe_rivals::tool_buy_cost(k, false) == 20);
+        CHECK(tribe_rivals::tool_sell_refund(k) == 20);
+        CHECK(tribe_rivals::tool_buy_cost(k, true) == 0);
+    }
+    CHECK(tribe_rivals::tool_buy_cost(10, false) == 0);
+    CHECK(tribe_rivals::tool_sell_refund(10) == 0);
+    CHECK(!strcmp(tribe_rivals::tribe_tool_name(1), "Flaming Torches"));
+    CHECK(!strcmp(tribe_rivals::tribe_tool_name(2), "Stone Axes"));
+    CHECK(!strcmp(tribe_rivals::tribe_tool_name(3), "Throwing Spears"));
+    CHECK(!strcmp(tribe_rivals::tribe_tool_name(4), "Wooden Horns"));
+    CHECK(!strcmp(tribe_rivals::tribe_tool_name(5), "Maracas"));
+    CHECK(!strcmp(tribe_rivals::tribe_tool_name(6), "Didgeridoos"));
+    CHECK(!strcmp(tribe_rivals::tribe_tool_name(7), "Gathering Canes"));
+    CHECK(!strcmp(tribe_rivals::tribe_tool_name(8), "Fishing Spears"));
+    CHECK(!strcmp(tribe_rivals::tribe_tool_name(9), "Healing Rods"));
+
+    // BUG-1778 (TRIBE-14): kCmdMoveTool final Drop bypasses 50ms intermediate Rotate throttle
+    CHECK(!allow_move_tool_rx(10.02, 10.00, false)); // Rotate within 50ms throttled
+    CHECK(allow_move_tool_rx(10.06, 10.00, false));  // Rotate after 50ms allowed
+    CHECK(allow_move_tool_rx(10.01, 10.00, true));   // Final Drop bypasses 50ms throttle
+
+    // BUG-1779 (VIS-12): Tribe own_species bake gate with timeout fallback
+    CHECK(!species_bake_ready(0, 0.0));
+    CHECK(!species_bake_ready(0, 9.9));
+    CHECK(species_bake_ready(0, 10.0));  // timeout fallback
+    CHECK(species_bake_ready(1, 0.0));   // baked
+    CHECK(species_bake_ready(-1, 0.0));  // no bake manager
+
+    // BUG-1779 (VIS-17 / TRIBE-19): Rivals Guest fire-pit party audio filtering
+    CHECK(allow_rivals_party_audio(1, 1, false));  // own village allowed
+    CHECK(allow_rivals_party_audio(1, 0, true));   // allied rival allowed
+    CHECK(!allow_rivals_party_audio(1, 0, false)); // unallied rival filtered
+    CHECK(!allow_rivals_party_audio(1, 2, false)); // neutral/war rival filtered
+    CHECK(!allow_rivals_party_audio(1, 0xFE, true)); // NPC filtered
 }
 
 int main(int argc, char** argv)
@@ -857,6 +949,7 @@ int main(int argc, char** argv)
     bug1580_outfitter_anim_and_cons_cd();
     v087_tribe_wave1_logic();
     bug1716_to_1721_tribe_audit_fixes();
+    bug1775_to_1779_tribe_wave1b_fixes();
     if (g_fail) {
         printf("tribe_tests: %d FAILED\n", g_fail);
         return 1;

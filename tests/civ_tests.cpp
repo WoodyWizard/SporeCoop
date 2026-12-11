@@ -353,6 +353,7 @@ static void test_guest_ship_editor()
     constexpr uint32_t kCiv = 0x01654C04u, kTribe = 0x01654C02u;
 
     // Guards: fix off, host, elsewhere, wrong mode, wrong editor id
+    constexpr uint32_t kEditor = kModeEditor, kEdit = kModeEdit, kLoad = kModeLoad;
     State s;
     CHECK(!s.on_vote_end(kShipEditor, kCiv, kCiv, true, false, false, 10.0));   // fix off
     CHECK(!s.on_vote_end(kShipEditor, kCiv, kCiv, false, false, true, 10.0));   // host
@@ -360,6 +361,29 @@ static void test_guest_ship_editor()
     CHECK(!s.on_vote_end(kShipEditor, kTribe, kCiv, true, false, true, 10.0));  // wrong mode
     CHECK(!s.on_vote_end(0x99E92F05u, kCiv, kCiv, true, false, true, 10.0));    // City Hall, not ship
     CHECK(s.phase == Phase::Idle && s.votes == 0);
+
+    // BUG-1784 (CIV-13): vote passing while guest is in Editor/Edit/Load queues pending ship editor
+    // and waits through Editor + Load until Civ settles, rather than skipping it permanently.
+    {
+        for (uint32_t m : {kEditor, kEdit, kLoad}) {
+            State se;
+            CHECK(se.on_vote_end(kShipEditor, m, kCiv, true, false, true, 10.0, kEditor, kEdit, kLoad));
+            CHECK(se.phase == Phase::Pending && se.started_in_editor && se.held());
+            // Waiting while still in the vehicle/building editor must NOT drop
+            CHECK(se.step_pending(true, true, true, false, true, false, false, false, false, false, 11.0, 1.0) ==
+                  StepAction::Wait);
+            CHECK(se.phase == Phase::Pending);
+            // Loading back into Civ waits
+            CHECK(se.step_pending(true, true, true, false, false, true, false, false, false, false, 12.0, 1.0) ==
+                  StepAction::Wait);
+            // Back in Civ: settles 0.5 s then opens Spaceship Editor
+            CHECK(se.step_pending(true, true, true, true, false, false, false, false, false, false, 12.2, 0.2) ==
+                  StepAction::Wait);
+            CHECK(!se.started_in_editor);
+            CHECK(se.step_pending(true, true, true, true, false, false, false, false, false, false, 12.8, 0.6) ==
+                  StepAction::Open);
+        }
+    }
 
     // Happy path: vote passes -> settles 0.5 s -> opens -> editor seen -> result captured -> returns to Civ
     CHECK(s.on_vote_end(kShipEditor, kCiv, kCiv, true, false, true, 10.0));
@@ -766,6 +790,109 @@ int main()
         CHECK(out2.added.size() == 1 && out2.added[0].has_rot &&
               std::fabs(out2.added[0].rot.w - 1.0f) < 1e-4f);
         CHECK(out2.added_ornaments.size() == 1 && out2.added_ornaments[0].prop_id == 0x11223344u);
+    }
+    // BUG-1780..1784: NPC comm offers & surrender, targeted SW zero-pos guard, allied trade cap, Together comm block,
+    // away cached wealth debit, enemy wealth masking, and TUR1 added turret positions round-trip
+    {
+        using namespace civ_rivals_logic;
+        // CIV-01: NPC surrender allows <= 3 cities for dominant player or pressure surrender
+        CHECK(npc_surrender_eligible(6, 3, 10, false));
+        CHECK(!npc_surrender_eligible(1, 1, 6, false));
+        CHECK(!npc_surrender_eligible(3, 1, 6, false));
+        CHECK(npc_surrender_eligible(3, 1, 8, false, -6.0f, false)); // hostile war pressure
+        CHECK(npc_surrender_eligible(3, 2, 8, false, 0.0f, true));   // active siege pressure
+        CHECK(npc_surrender_eligible(3, 2, 8, false, 4.0f, false));  // allied diplomatic surrender
+        CHECK(!npc_surrender_eligible(2, 2, 8, false, -6.0f, true)); // not stronger than NPC
+
+        // CIV-01: 4 NPC comm offers validated against live state + 60s cooldown
+        CHECK(npc_comm_offer_allowed(0xE7977907u, false, 2, 5000.f, 0.f, -2.f, true, true, 100.0, -100.0));
+        CHECK(!npc_comm_offer_allowed(0xE7977907u, false, 2, 5000.f, 0.f, -2.f, true, false, 100.0, -100.0)); // no trade
+        CHECK(!npc_comm_offer_allowed(0xE7977907u, false, 2, 3000.f, 0.f, -2.f, true, true, 100.0, -100.0));  // poor NPC
+        CHECK(!npc_comm_offer_allowed(0xE7977907u, false, 2, 5000.f, 0.f, -2.f, true, true, 130.0, 100.0));   // cooldown
+        CHECK(npc_comm_offer_allowed(0xE7977907u, false, 2, 5000.f, 0.f, -2.f, true, true, 160.0, 100.0));    // after 60s
+        CHECK(npc_comm_offer_allowed(0x9F0FF4CBu, false, 2, 2500.f, 1.f, -3.f, true, false, 100.0, -100.0));
+        CHECK(!npc_comm_offer_allowed(0x9F0FF4CBu, false, 2, 2500.f, 1.f, 2.f, true, false, 100.0, -100.0));  // friendly target
+        CHECK(!npc_comm_offer_allowed(0x9F0FF4CBu, false, 2, 2500.f, -6.f, -3.f, true, false, 100.0, -100.0)); // at war with actor
+        CHECK(npc_comm_offer_allowed(0xD50A1A6Du, false, 1, 0.f, 0.f, -1.f, true, true, 100.0, -100.0));
+        CHECK(npc_comm_offer_allowed(0x24E1525Du, false, 1, 0.f, 2.f, -4.f, true, false, 100.0, -100.0));
+
+        // CIV-03: targeted superweapon rejects near-zero target vectors; global (2/5/8) allows (0,0,0)
+        float z0[3] = {0.f, 0.f, 0.f};
+        float zsmall[3] = {0.5f, 0.5f, 0.5f};
+        float zok[3] = {100.f, 20.f, -30.f};
+        float znan[3] = {NAN, 10.f, 20.f};
+        CHECK(!valid_superweapon_target(4, z0));
+        CHECK(!valid_superweapon_target(0, zsmall));
+        CHECK(valid_superweapon_target(4, zok));
+        CHECK(valid_superweapon_target(2, z0));
+        CHECK(valid_superweapon_target(5, z0));
+        CHECK(valid_superweapon_target(8, z0));
+        CHECK(!valid_superweapon_target(2, znan));
+        CHECK(!valid_superweapon_target(-1, zok));
+        CHECK(!valid_superweapon_target(12, zok));
+
+        // CIV-05: allied trade Influence cooldown cap (30s)
+        CHECK(allied_trade_grants_influence(30.0, -100.0));
+        CHECK(!allied_trade_grants_influence(59.5, 30.0));
+        CHECK(allied_trade_grants_influence(60.0, 30.0));
+
+        // CIV-06: Together guest comm blocking
+        CHECK(together_guest_comm_blocked(0x410C4A65u));  // Gift 1000 blocked
+        CHECK(together_guest_comm_blocked(0x91386D6Cu));  // Hire Attack blocked
+        CHECK(together_guest_comm_blocked(0x70C14C34u));  // Compliment blocked
+        CHECK(!together_guest_comm_blocked(0x3EF09234u)); // Surrender allowed
+        CHECK(!together_guest_comm_blocked(0x6668560Eu)); // City-buy accept allowed
+        CHECK(!together_guest_comm_blocked(0xBF3B803Au)); // City-buy reject allowed
+        CHECK(!together_guest_comm_blocked(0x6BA64250u)); // Dismiss allowed
+
+        // CIV-11: away spend estimation & cached wealth debit
+        CHECK(away_comm_spend_cost(0x410C4A65u, 0.f) == 1000.f);
+        CHECK(away_comm_spend_cost(0x91386D6Cu, 500.f) == kMinHireAttackCost);
+        float cw = 1500.f;
+        CHECK(debit_cached_wealth(cw, 1000.f) && std::fabs(cw - 500.f) < 1e-3f);
+        CHECK(!debit_cached_wealth(cw, 600.f) && std::fabs(cw - 500.f) < 1e-3f);
+
+        // CIV-12: enemy wealth masked for non-allies on wire and UI
+        CHECK(can_see_player_wealth(1, 1, false));
+        CHECK(can_see_player_wealth(1, 2, true));
+        CHECK(!can_see_player_wealth(1, 0, false));
+        std::array<PlayerNation, kMaxPlayers> nats{};
+        nats[0] = {0, 0x1001u, {1, 2, 3}, 9000.f, true, 0};
+        nats[1] = {1, 0x1002u, {4, 5, 6}, 3500.f, true, 1};
+        nats[2] = {2, 0x1003u, {7, 8, 9}, 7200.f, true, 2};
+        std::array<bool, kMaxPlayers> allied{false, false, true, false};
+        auto masked = mask_assign_for_peer(nats, 1, allied);
+        net::Writer aw;
+        write_assign(aw, masked);
+        net::Reader ar(aw.data.data(), aw.data.size());
+        std::array<PlayerNation, kMaxPlayers> parsed{};
+        CHECK(read_assign(ar, parsed));
+        CHECK(parsed[0].wealth == 0.f);    // non-allied Host masked
+        CHECK(parsed[1].wealth == 3500.f); // self visible
+        CHECK(parsed[2].wealth == 7200.f); // allied peer visible
+
+        // CIV-16: PlannerSyncMsg TUR1 added turret positions round-trip + NaN rejection
+        PlannerSyncMsg tm;
+        tm.ci = 2;
+        tm.turret_delta = 2;
+        tm.added_turrets.push_back({10.f, 20.f, 30.f});
+        tm.added_turrets.push_back({40.f, 50.f, 60.f});
+        net::Writer tw;
+        write_planner_sync(tw, tm);
+        net::Reader tr(tw.data.data(), tw.data.size());
+        CHECK(tr.u8() == kCmdPlannerSync);
+        PlannerSyncMsg tm_out;
+        CHECK(read_planner_sync(tr, tm_out));
+        CHECK(tm_out.added_turrets.size() == 2 && std::fabs(tm_out.added_turrets[1].y - 50.f) < 1e-4f);
+
+        PlannerSyncMsg tm_bad = tm;
+        tm_bad.added_turrets[0].z = NAN;
+        net::Writer tbw;
+        write_planner_sync(tbw, tm_bad);
+        net::Reader tbr(tbw.data.data(), tbw.data.size());
+        CHECK(tbr.u8() == kCmdPlannerSync);
+        PlannerSyncMsg tm_bad_out;
+        CHECK(!read_planner_sync(tbr, tm_bad_out));
     }
     printf(g_fail ? "civ_tests: %d FAILED\n" : "civ_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;

@@ -1,6 +1,8 @@
 #include "tribe.h"
 #include "tribe_internal.h"
 #include "tribe_logic.h"
+#include "rivals.h"
+#include "tribe_rivals.h"
 #include "call_guard.h"
 #include "lifecycle.h"
 #include "mirror_registry.h"
@@ -700,11 +702,28 @@ static void theme_end_slot(uint8_t slot, bool session_end)
     }
     local = 0;
 }
+static void host_emit_theme_stops()
+{
+    // BUG-1779 (VIS-17 / TRIBE-19): Emit kind-6 stops for any active host theme slots BEFORE clearing on kWorldChange.
+    if (g_theme_host_slots && g_ok && C.sess && C.sess->connected() && is_host()) {
+        uint32_t slots = g_theme_host_slots;
+        g_theme_host_slots = 0;
+        for (uint8_t slot = 1; slot < 24; slot++) {
+            if (slots & (1u << slot)) {
+                net::Writer w;
+                w.u8(6); w.u8(slot);
+                theme_send(6, w);
+            }
+        }
+    } else {
+        g_theme_host_slots = 0;
+    }
+}
 void theme_forget() // a world change: the slots were the old theme manager's
 {
+    host_emit_theme_stops();
     memset(g_theme_local, 0, sizeof g_theme_local);
     memset(g_theme_later, 0, sizeof g_theme_later);
-    g_theme_host_slots = 0;
 }
 void theme_session_end()
 {
@@ -792,19 +811,39 @@ static StopAudio_t o_StopAudio;
 static uintptr_t a_AudioGet;
 static bool g_party_relaying;            // guest: our own call of the game's functions
 CALL_GUARD("tribe.party_relaying", g_party_relaying); // BUG-1047
-static std::unordered_set<uint32_t> g_party_host_tracks; // BUG-1720: support concurrent Rivals fire-pit parties
-static uint32_t g_party_rx_track, g_party_local; // guest: the host's track and this game's track for it
-static uint32_t g_party_own;             // guest: a party music track its own game plays
+static constexpr size_t kMaxPartyTracks = 16;
+static std::unordered_set<uint32_t> g_party_host_tracks;          // BUG-1720: support concurrent Rivals fire-pit parties
+static std::unordered_map<uint32_t, uint32_t> g_party_local_tracks; // BUG-1779 (VIS-17): guest host_track -> local_track
+static uint32_t g_party_own;                                      // guest: a party music track its own game plays
+
+static void party_send(uint8_t kind, uint32_t track, uint32_t sound, float x, float y, float z);
+static void party_stop_local();
+static void host_emit_party_stops()
+{
+    // BUG-1779 (VIS-17 / TRIBE-19): Emit kind-8 stops for active host fire-pit parties BEFORE clearing on kWorldChange.
+    if (!g_party_host_tracks.empty() && g_ok && g_party_fix && C.sess && C.sess->connected() && is_host()) {
+        auto tracks = std::move(g_party_host_tracks);
+        g_party_host_tracks.clear();
+        for (uint32_t track : tracks)
+            party_send(8, track, 0, 0, 0, 0);
+    } else {
+        g_party_host_tracks.clear();
+    }
+}
 
 LIFECYCLE_STATE(
     "tribe.anims_state", lifecycle::kSession | lifecycle::kWorld, nullptr,
     [] {
         g_air_last.clear();
         g_member_anim_out.clear();
-        g_theme_host_slots = 0;
-        g_party_host_tracks.clear();
+        host_emit_theme_stops();
+        host_emit_party_stops();
+        party_stop_local();
+        g_party_own = 0;
     },
-    []() -> size_t { return g_air_last.size() + g_member_anim_out.size() + g_party_host_tracks.size(); });
+    []() -> size_t {
+        return g_air_last.size() + g_member_anim_out.size() + g_party_host_tracks.size() + g_party_local_tracks.size();
+    });
 
 static bool party_host() { return g_ok && g_party_fix && C.sess && is_host() && game::mode_id() == modes::kTribe; }
 // BUG-0890: "the fire-dance music plays on on the guest". The host sent the stop only while its own game was in Tribe and
@@ -866,20 +905,43 @@ void party_hooks_install()
 }
 static void party_stop_local()
 {
-    if (g_party_local && o_StopAudio) {
-        {
-            callguard::Hold party_relaying(g_party_relaying);
-            o_StopAudio(g_party_local, 0);
+    if (o_StopAudio && !g_party_local_tracks.empty()) {
+        callguard::Hold party_relaying(g_party_relaying);
+        for (const auto& [ht, lt] : g_party_local_tracks) {
+            (void)ht;
+            if (lt) {
+                o_StopAudio(lt, 0);
+                g_anim.party_stopped++;
+            }
         }
-        g_anim.party_stopped++;
     }
-    g_party_local = g_party_rx_track = 0;
+    g_party_local_tracks.clear();
 }
 void party_forget()
 {
+    host_emit_party_stops();
     party_stop_local(); // (the audio system outlives the world: a track left playing would play on)
-    g_party_host_tracks.clear();
     g_party_own = 0;
+}
+static bool guest_party_allowed_at(float x, float y, float z)
+{
+    if (!tribe_rivals::active() || !C.sess)
+        return true;
+    uint8_t me = C.sess->my_id();
+    net::Vec3 p{x, y, z};
+    void* best_t = nullptr;
+    float best_d = 45.0f;
+    for (void* t : all_tribes()) {
+        float d = net::dist(tribe_pos(t), p);
+        if (d < best_d) {
+            best_d = d;
+            best_t = t;
+        }
+    }
+    if (!best_t)
+        return false;
+    uint8_t owner = tribe_rivals::owner_of_tribe(best_t);
+    return tribe_logic::allow_rivals_party_audio(me, owner, rivals::valid_player(owner) && rivals::allied(me, owner));
 }
 void on_party(uint8_t kind, net::Reader& r)
 {
@@ -896,13 +958,32 @@ void on_party(uint8_t kind, net::Reader& r)
     if (!g_party_fix || !o_PlayProc)
         return;
     if (kind == 8) {
-        if (track == g_party_rx_track)
-            party_stop_local();
+        auto it = g_party_local_tracks.find(track);
+        if (it != g_party_local_tracks.end()) {
+            if (it->second && o_StopAudio) {
+                callguard::Hold party_relaying(g_party_relaying);
+                o_StopAudio(it->second, 0);
+                g_anim.party_stopped++;
+            }
+            g_party_local_tracks.erase(it);
+        }
         return;
     }
     if (sound != kPartyMusic || g_party_own) // only the party music; its own game plays it already
         return;
-    party_stop_local();
+    if (!guest_party_allowed_at(x, y, z)) // BUG-1779 (VIS-17): filter unallied Rivals villages
+        return;
+    auto existing = g_party_local_tracks.find(track);
+    if (existing != g_party_local_tracks.end()) {
+        if (existing->second && o_StopAudio) {
+            callguard::Hold party_relaying(g_party_relaying);
+            o_StopAudio(existing->second, 0);
+            g_anim.party_stopped++;
+        }
+        g_party_local_tracks.erase(existing);
+    }
+    if (g_party_local_tracks.size() >= kMaxPartyTracks)
+        return;
     void* as = skg::cdecl_call<void*>(a_AudioGet);
     if (!as)
         return;
@@ -913,8 +994,7 @@ void on_party(uint8_t kind, net::Reader& r)
         callguard::Hold party_relaying(g_party_relaying);
         o_PlayProc(sound, mine, x, y, z);
     }
-    g_party_local = mine;
-    g_party_rx_track = track;
+    g_party_local_tracks[track] = mine;
     g_anim.party_played++;
 }
 

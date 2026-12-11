@@ -1019,12 +1019,14 @@ static void on_message(uint8_t kind, uint8_t, net::Reader& r)
     if (kind == K_ECO_MUTATE) {
         uint32_t pid = r.u32();
         uint32_t key[3] = {r.u32(), r.u32(), r.u32()};
-        if (!r.ok() || !pid || !(key[0] | key[1] | key[2]) || !spaceext::in_space())
+        // BUG-1785 (SPACE-17): accept K_ECO_MUTATE while off-Space (editor/adventure) and queue in g_pending_erad_by_planet.
+        if (!r.ok() || !pid || !(key[0] | key[1] | key[2]))
             return;
         if (spacerivals::is_protected_homeworld_planet(pid))
             return;
-        uint32_t place = my_place();
-        if (o_Eradicate && (place & 0x40000000u) && (place & 0x3FFFFFFFu) == pid && active_planet()) {
+        uint32_t place = spaceext::in_space() ? my_place() : 0;
+        if (spaceext::in_space() && o_Eradicate && (place & 0x40000000u) && (place & 0x3FFFFFFFu) == pid &&
+            active_planet()) {
             PendingEradicate pe{pid, {key[0], key[1], key[2]}};
             g_pending_eradicates.push(spaceext::world_epoch(), pe, kPendingEradicateMax);
             if (!g_eradicate_queued && H) {
@@ -1071,17 +1073,19 @@ static void resend_tick()
                 g_resend_q.emplace_back(p.id, id);
     }
     g_partner_star = now;
-    // Drain at most 2 unicast eco packets per 0.5 s tick (backpressure-aware) to avoid reliable queue spikes.
+    // Drain at most 2 unicast eco packets per 0.5 s tick (backpressure-aware), skipping stalled peers (BUG-1787 SPACE-15).
     size_t sent_now = 0;
-    while (!g_resend_q.empty() && sent_now < 2) {
-        auto [peer, pid] = g_resend_q.front();
+    for (auto it = g_resend_q.begin(); it != g_resend_q.end() && sent_now < 2;) {
+        auto [peer, pid] = *it;
         if (!now.count(peer)) {
-            g_resend_q.pop_front();
+            it = g_resend_q.erase(it);
             continue;
         }
-        if (spaceext::ctx().sess && spaceext::ctx().sess->pending_to(peer) > 256u * 1024u)
-            break;
-        g_resend_q.pop_front();
+        if (spaceext::ctx().sess && spaceext::ctx().sess->pending_to(peer) > 256u * 1024u) {
+            ++it;
+            continue;
+        }
+        it = g_resend_q.erase(it);
         auto kit = g_kept.find(pid);
         if (kit == g_kept.end())
             continue;
@@ -1326,11 +1330,23 @@ static void tick(double now)
     if (g_last_active_planet && g_last_active_planet != cur_pid)
         g_done.erase(g_last_active_planet);
     g_last_active_planet = cur_pid;
-    // BUG-1731: drain queued off-planet Species Eradicator removals.
+    // BUG-1731 / BUG-1785 (SPACE-17): drain queued off-planet and live cur_pid Species Eradicator removals.
     if (spaceext::in_space() && !g_pending_erad_by_planet.empty()) {
         for (auto it = g_pending_erad_by_planet.begin(); it != g_pending_erad_by_planet.end();) {
             if (it->first == cur_pid) {
-                ++it;
+                if (active_planet() && o_Eradicate) {
+                    for (const auto& k : it->second) {
+                        PendingEradicate pe{cur_pid, {k.v[0], k.v[1], k.v[2]}};
+                        g_pending_eradicates.push(ep, pe, kPendingEradicateMax);
+                    }
+                    if (!g_eradicate_queued && H) {
+                        g_eradicate_queued = true;
+                        H->run_outside_frame(flush_eradicates, nullptr);
+                    }
+                    it = g_pending_erad_by_planet.erase(it);
+                } else {
+                    ++it;
+                }
                 continue;
             }
             bool all_ok = true;

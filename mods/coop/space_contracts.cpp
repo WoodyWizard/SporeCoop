@@ -590,9 +590,61 @@ void publish()
     spaceext::send(K_STATE, w);
 }
 
-// every machine: the reward of a finished contract, once
-void on_result(uint32_t id, bool ok, uint8_t reason, uint32_t money_, uint32_t tool, const std::vector<uint8_t>& crew,
-               uint8_t type)
+struct PendingContractResult {
+    uint32_t epoch = 0;
+    uint32_t id = 0;
+    bool ok = false;
+    uint8_t reason = 0;
+    uint32_t money = 0;
+    uint32_t tool = 0;
+    std::vector<uint8_t> crew;
+    uint8_t type = 0;
+};
+static std::vector<PendingContractResult> g_pending_results; // BUG-1785 (SPACE-03): defer reward mutations out of Present
+static bool g_results_queued = false;
+static std::vector<std::pair<uint32_t, void*>> g_pending_aborts; // (epoch, cMission*) deferred SetState(7)
+static bool g_aborts_queued = false;
+struct PendingHostRaid {
+    bool valid = false;
+    uint32_t epoch = 0;
+    uint32_t cid = 0;
+    uint32_t place = 0;
+    int bombers = 1;
+};
+static PendingHostRaid g_pending_host_raid;
+static bool g_host_raid_queued = false;
+
+static void on_result_now(uint32_t id, bool ok, uint8_t reason, uint32_t money_, uint32_t tool,
+                          const std::vector<uint8_t>& crew, uint8_t type);
+
+static void flush_pending_results(void*)
+{
+    g_results_queued = false;
+    auto list = std::move(g_pending_results);
+    g_pending_results.clear();
+    uint32_t cur_ep = spaceext::world_epoch();
+    for (const auto& pr : list) {
+        if (pr.ok && pr.epoch && cur_ep && pr.epoch != cur_ep)
+            continue;
+        on_result_now(pr.id, pr.ok, pr.reason, pr.money, pr.tool, pr.crew, pr.type);
+    }
+}
+
+static void on_result(uint32_t id, bool ok, uint8_t reason, uint32_t money_, uint32_t tool,
+                      const std::vector<uint8_t>& crew, uint8_t type)
+{
+    if (g_pending_results.size() >= 16)
+        return;
+    g_pending_results.push_back({spaceext::world_epoch(), id, ok, reason, money_, tool, crew, type});
+    if (!g_results_queued && H) {
+        g_results_queued = true;
+        H->run_outside_frame(flush_pending_results, nullptr);
+    }
+}
+
+// every machine: the reward of a finished contract, once (runs outside Present via flush_pending_results)
+static void on_result_now(uint32_t id, bool ok, uint8_t reason, uint32_t money_, uint32_t tool,
+                          const std::vector<uint8_t>& crew, uint8_t type)
 {
     bool mine = std::find(crew.begin(), crew.end(), spaceext::my_id()) != crew.end();
     if (!ok) {
@@ -926,6 +978,34 @@ static std::set<void*> raids_on_target()
     return r;
 }
 
+static void flush_pending_aborts(void*)
+{
+    g_aborts_queued = false;
+    auto list = std::move(g_pending_aborts);
+    g_pending_aborts.clear();
+    if (!a_SetState || !spaceext::in_space())
+        return;
+    uint32_t cur_ep = spaceext::world_epoch();
+    auto live_raids = raids_on_target();
+    for (const auto& [ep, m] : list) {
+        if (ep == cur_ep && m && live_raids.count(m)) {
+            thiscall<void>(a_SetState, m, 7); // aborted
+            n_aborted++;
+        }
+    }
+}
+
+static void defer_abort_mission(void* m)
+{
+    if (!m || !a_SetState || !H)
+        return;
+    g_pending_aborts.emplace_back(spaceext::world_epoch(), m);
+    if (!g_aborts_queued) {
+        g_aborts_queued = true;
+        H->run_outside_frame(flush_pending_aborts, nullptr);
+    }
+}
+
 bool start_raid(int bombers)
 {
     void* rec = g.targets.empty() ? nullptr : planet_record(g.targets[0].planet);
@@ -1029,6 +1109,28 @@ static void flush_guest_armada_start(void*)
     }
 }
 
+static void flush_host_armada_start(void*)
+{
+    g_host_raid_queued = false;
+    if (!g_pending_host_raid.valid)
+        return;
+    PendingHostRaid hr = g_pending_host_raid;
+    g_pending_host_raid = {};
+    if (!host() || !connected() || g_wave_on || hr.epoch != spaceext::world_epoch() || hr.cid != g.id ||
+        g.state != S_ACTIVE || g.type != T_ARMADA || !spaceext::in_space() || my_place() != hr.place)
+        return;
+    if (start_raid(hr.bombers)) {
+        double t = now();
+        g_wave_on = true;
+        g_wave_ships = false;
+        g_wave_t = g_last_alive = t;
+        g_wave_place = hr.place;
+        g_wave_result = 0;
+        g_seen.clear();
+        publish();
+    }
+}
+
 static void guest_armada_tick(double t)
 {
     if (!g_guest_wave_on)
@@ -1039,14 +1141,21 @@ static void guest_armada_tick(double t)
         g_alive.clear();
         return;
     }
+    uint32_t target_place = g_guest_wave_planet | 0x40000000u;
     uint32_t place = spaceext::in_space() ? my_place() : 0;
-    if (place != (g_guest_wave_planet | 0x40000000u)) {
+    // BUG-1787 (SPACE-09): if Host arrived on the target planet, abort our delegated local raid cleanly
+    // so Host takes over without squadron wiping our wave and triggering a bogus win.
+    if (place != target_place || place_of_player(0) == target_place) {
         uint32_t cid = g_guest_wave_cid;
         uint8_t wave = g_guest_wave_num;
+        if (g_wave_mission) {
+            defer_abort_mission(g_wave_mission);
+            g_wave_mission = nullptr;
+        }
         g_guest_wave_on = false;
         g_seen.clear();
         g_alive.clear();
-        guest_armada_send_progress(cid, wave, 0, 3); // left planet
+        guest_armada_send_progress(cid, wave, 0, 3); // left planet or Host took over
         return;
     }
     std::vector<void*> alive;
@@ -1078,8 +1187,8 @@ static void guest_armada_tick(double t)
     g_alive = alive;
     uint8_t n = (uint8_t)std::min<size_t>(alive.size(), 255);
     if (!g_guest_wave_ships && t - g_guest_wave_t > 30.0) {
-        if (g_wave_mission && raids_on_target().count(g_wave_mission) && a_SetState)
-            thiscall<void>(a_SetState, g_wave_mission, 7);
+        if (g_wave_mission)
+            defer_abort_mission(g_wave_mission);
         g_wave_mission = nullptr;
         uint32_t cid = g_guest_wave_cid;
         uint8_t wave = g_guest_wave_num;
@@ -1133,6 +1242,23 @@ void armada_tick(double t)
         return;
     }
     if (g_remote_armada_leader != 0xFF) {
+        // BUG-1787 (SPACE-09): if Host arrived on the target planet, cancel the delegated guest wave cleanly
+        // so Host takes over instead of locking g_remote_armada_leader while Guest's ships vanish.
+        if (place == target) {
+            net::Writer w;
+            w.u8(3); // Host -> Guest leader CANCEL (Host takeover)
+            w.u32(g.id);
+            w.u8(g_remote_armada_leader);
+            w.u8(g.wave);
+            spaceext::send(K_ARMADA_WAVE, w);
+            H->log(M, SK_INFO, "contracts: host arrived on %08X, taking over armada wave %u from guest %u (SPACE-09)",
+                   g.targets[0].planet, (unsigned)g.wave, (unsigned)g_remote_armada_leader);
+            g_remote_armada_leader = 0xFF;
+            g.up = 0;
+            g_next_wave = t + 3.0;
+            publish();
+            return;
+        }
         if (place_of_player(g_remote_armada_leader) != target || t - g_remote_armada_start_t > 180.0) {
             g_remote_armada_leader = 0xFF;
             g.up = 0;
@@ -1199,12 +1325,9 @@ void armada_tick(double t)
                 H->log(M, SK_WARN, "contracts: the raid of wave %d brought no ships in 30 s: again", g.wave);
                 g_wave_on = false; // started again below
                 if ((g_wave_resume_fix && g_wave_resumed) || g_wave_empty_fix) {
-                    // BUG-0227: end the old raid first (found in the live list this tick), or the
-                    // next ready tick would resume it again, or start a second raid next to it
-                    if (g_wave_mission && raids_on_target().count(g_wave_mission) && a_SetState) {
-                        thiscall<void>(a_SetState, g_wave_mission, 7); // aborted
-                        n_aborted++;
-                    }
+                    // BUG-0227 / BUG-1785 (SPACE-03): defer mission SetState(7) out of Present.
+                    if (g_wave_mission)
+                        defer_abort_mission(g_wave_mission);
                     g_wave_mission = nullptr;
                     g_wave_resumed = false;
                 }
@@ -1279,14 +1402,11 @@ void armada_tick(double t)
             g_wave_resumed = true;
         }
         changed = true;
-    } else if (ready && t - g_stable_since >= 3 && start_raid((int)g.crew.size() + g.wave - 1)) {
-        g_wave_on = true;
-        g_wave_ships = false;
-        g_wave_t = g_last_alive = t;
-        g_wave_place = place;
-        g_wave_result = 0;
-        g_seen.clear();
-        changed = true;
+    } else if (ready && t - g_stable_since >= 3 && !g_host_raid_queued && H) {
+        // BUG-1785 (SPACE-03): defer Host start_raid() out of Present onto the game's main loop.
+        g_pending_host_raid = {true, spaceext::world_epoch(), g.id, place, (int)g.crew.size() + g.wave - 1};
+        g_host_raid_queued = true;
+        H->run_outside_frame(flush_host_armada_start, nullptr);
     }
     if (changed)
         publish();
@@ -1347,6 +1467,9 @@ void reset_state()
     g_guest_wave_result = 0;
     g_pending_armada = {};
     g_armada_start_queued = false;
+    g_pending_host_raid = {};
+    g_host_raid_queued = false;
+    g_pending_aborts.clear();
     g_seen.clear();
     g_wave_mission = nullptr;
     g_toughened.clear();
@@ -1582,6 +1705,20 @@ void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
                 g_next_wave = t + 5.0;
                 publish();
             }
+        } else if (op == 3 && !host() && origin == 0) {
+            // BUG-1787 (SPACE-09): Host arrived on the target planet and cancelled our delegated wave.
+            uint8_t leader = r.u8();
+            uint8_t wave = r.u8();
+            if (!r.ok() || leader != spaceext::my_id() || wave != g.wave)
+                return;
+            g_pending_armada = {};
+            if (g_wave_mission) {
+                defer_abort_mission(g_wave_mission);
+                g_wave_mission = nullptr;
+            }
+            g_guest_wave_on = false;
+            g_seen.clear();
+            g_alive.clear();
         }
     }
 }

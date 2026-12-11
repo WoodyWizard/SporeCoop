@@ -505,10 +505,11 @@ static void apply_values(const Values& want)
         return;
     g_applied++;
     if (want.mode == modes::kCell) {
-        if (want.spent != cur.spent)
-            cellsync::set_spent_dna(want.spent);
-        if (want.food != cur.food)
-            cellsync::set_food_total(want.food);
+        // BUG-1771 (EARLY-02): in Cell Rivals, cell_rivals::kSubRestoreProgress owns Cell rejoin restore with exact plant & spent.
+        if (cellsync::rivals_active())
+            return;
+        if (want.food != cur.food || want.spent != cur.spent)
+            cellsync::set_food_and_spent(want.food, want.spent);
         H->log(M, SK_INFO, "own progress: own Cell values back: food %d -> %d, spent %d -> %d", cur.food, want.food,
                cur.spent, want.spent);
         return;
@@ -881,7 +882,7 @@ void on_message(uint8_t from, net::Reader& r)
         g_synced_world = modes::current_world();
         g_report_at = -100;
         g_last_report = {};
-        if (has)
+        if (has && !(mode == modes::kCell && cellsync::rivals_active()))
             feed("Your own DNA and evolution bar are back (" + std::to_string(percent(v)) + " % of this stage)");
     } else if (kind == kDebt) { // WP-R1 (BUG-1472): the host's word on our revive debt
         const uint8_t op = r.u8();
@@ -971,6 +972,16 @@ void resync()
 {
     g_synced = false;
     g_ask_at = -100;
+}
+
+int live_cell_food(uint8_t id)
+{
+    if (!is_host())
+        return -1;
+    auto it = g_live.find(id);
+    if (it != g_live.end() && it->second.reported && it->second.v.mode == modes::kCell)
+        return it->second.v.food;
+    return -1;
 }
 
 bool guest_synced()

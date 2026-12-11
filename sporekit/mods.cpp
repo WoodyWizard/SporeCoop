@@ -69,8 +69,8 @@ static void teardown_module(SkMod* m, bool call_on_unload)
             logf(m, SK_WARN, "unload: %s; the old image stays mapped (BUG-1018)", why.c_str());
         }
     }
-    if (call_on_unload && m->info && m->info->on_unload)
-        m->info->on_unload();
+    // BUG-1791 (CORE-02): disconnect hooks, subscriptions, diag callbacks, UI window procs, and queued tasks
+    // before on_unload() tears down mod state so concurrent threads/callbacks cannot observe destroyed state.
     int hooks = hooks_remove_all(m);
     unsubscribe_all(m);
     diag_context_remove(m);
@@ -78,16 +78,23 @@ static void teardown_module(SkMod* m, bool call_on_unload)
     commands_remove_all(m);
     ui_winprocs_disable_mod(m);
     // a game worker thread may still be inside one of the mod's detours (they are no longer entered:
-    // the original bytes are back): give it time to return before the DLL's code is unmapped
-    // (BUG-0132). Not a guarantee for a detour that blocks, only for short ones (RandomInt).
+    // the original bytes are back): give it time to return before on_unload() or unmapping (BUG-0132).
+    // Not a guarantee for a detour that blocks, only for short ones (RandomInt).
     if (hooks && fixed(g_fix_hookkeep))
         Sleep(kUnloadGraceMs);
+    auto base = (uintptr_t)m->module;
+    auto* nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+    uintptr_t img_end = base + nt->OptionalHeader.SizeOfImage;
     {
         // tasks the mod queued and that have not run: their code goes with the image (BUG-0060 / BUG-1755)
-        auto base = (uintptr_t)m->module;
-        auto* nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
-        if (size_t n = drop_tasks_in(base, base + nt->OptionalHeader.SizeOfImage))
+        if (size_t n = drop_tasks_in(base, img_end))
             logf(m, SK_INFO, "dropped %u queued task(s) of the old image", (unsigned)n);
+    }
+    // Skip on_unload() when keep_image is true so live any-thread console commands cannot UAF torn-down state.
+    if (call_on_unload && !keep_image && m->info && m->info->on_unload) {
+        m->info->on_unload();
+        if (size_t n = drop_tasks_in(base, img_end))
+            logf(m, SK_INFO, "dropped %u queued task(s) from on_unload", (unsigned)n);
     }
     if (!keep_image) {
         FreeLibrary(m->module);

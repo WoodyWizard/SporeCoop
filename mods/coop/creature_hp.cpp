@@ -481,8 +481,8 @@ void pack_defend(void* puppet, void* attacker, uint8_t victim_pid)
 {
     if (!g_pack_defends || !a_CmdStim || !a_CanDefend || !puppet || !attacker || !game::in_creature_stage())
         return;
-    if (game::is_puppet(attacker) && game::sneaking(attacker))
-        return; // invisible sneaking player does not trigger pack defend aggro
+    if ((attacker == game::avatar() || game::is_puppet(attacker)) && game::sneaking(attacker))
+        return; // BUG-1770 (EARLY-17): invisible sneaking player (Host or Guest) does not trigger pack defend aggro
     bool crivals = creature_rivals::active();
     if (crivals) {
         if (!rivals::valid_player(victim_pid))
@@ -512,6 +512,10 @@ void pack_defend(void* puppet, void* attacker, uint8_t victim_pid)
             continue;
         uint8_t c_owner = rivals_pack_member_owner(c);
         if (crivals) {
+            // BUG-1770 (EARLY-17): Spore's native cPosseSimulator already defends Host (victim_pid == 0) with Host's own pack;
+            // only allied Guest packs (c_owner >= 1) need manual defend stimuli when Host is attacked.
+            if (victim_pid == 0 && c_owner == 0)
+                continue;
             // EARLY-05: only victim_pid's own pack (or an allied player's pack) defends victim_pid,
             // and never against the pack member's own owner or a non-hostile rival.
             if (c_owner != victim_pid && !rivals::allied(c_owner, victim_pid))

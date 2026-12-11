@@ -38,7 +38,8 @@ void* orig_player_tribe();
 
 // War PvP & neutral/ally damage gate for cCreatureCitizen::TakeDamage (host).
 // Returns false to block damage completely; returns true to allow (possibly untouched).
-bool filter_citizen_damage(void* victim_citizen, void* attacker_citizen);
+// BUG-1776 (TRIBE-03): attacker_pol resolves Traps/Fire Bombs/projectiles/Beastmaster damage when attacker_citizen is null or non-citizen.
+bool filter_citizen_damage(void* victim_citizen, void* attacker_citizen, uint32_t attacker_pol = 0);
 
 // War right-click action override for cTribeInputStrategy::ChooseInputActionID.
 // Returns >0 action override (0x0A attack citizen, 0x0C raid hut/tool), -1 to force block (0),

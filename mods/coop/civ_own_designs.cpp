@@ -233,11 +233,12 @@ static void sweep()
     }
     for (void* city : all_cities()) {
         uint8_t o = in_space_planet ? space_owner_of_pol(pol_of(city), planet_id) : owner_of_city(city);
-        bool skip = o == 0xFF || o == 0xFE || planner_holds_city(city);
+        bool held = planner_holds_city(city);
         for (void* b : vec_of((uint8_t*)city + kCityBuildings)) {
             if (!b)
                 continue;
             seen.insert(b);
+            bool skip = held || ((o == 0xFF || o == 0xFE) && !g_own.count(b));
             if (!skip && F<int>(b, kBuildingState) != 2)
                 reconcile(b, o, building_did(b), true);
         }

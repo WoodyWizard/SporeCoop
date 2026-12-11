@@ -40,6 +40,20 @@ void tick(double now);                      // every frame
 void on_message(uint8_t from, net::Reader& r); // MSG_RESCUE
 void on_player_leave(uint8_t id);           // a player left (session_glue: its window ends without a price)
 void note_pvp_damage(uint8_t attacker, uint8_t victim); // BUG-1685: recent PvP attacker cannot proximity-revive victim
+bool is_down(uint8_t player);                          // BUG-1773 (EARLY-10/11): true if player is currently downed
+bool recent_pvp_attacker(uint8_t attacker, uint8_t victim); // BUG-1773 (EARLY-10): true if attacker recently PvP-damaged victim
+bool partner_can_help_name(const std::string& name);   // BUG-1773 (EARLY-10): excludes downed / recent-FF / war partners
+bool pvp_damage_now();                                 // BUG-1773 (EARLY-10): true while applying a PvP hit on local avatar
+void set_pvp_damage_now(bool on);
+struct PvpDamageScope {
+    bool prev;
+    explicit PvpDamageScope(bool active = true) : prev(pvp_damage_now())
+    {
+        if (active)
+            set_pvp_damage_now(true);
+    }
+    ~PvpDamageScope() { set_pvp_damage_now(prev); }
+};
 bool down();                                // this game's own creature is down
 bool pending();                             // a window is open (no world save then)
 // a partner's creature is down here: the seconds it has left (0: not down)

@@ -1383,6 +1383,8 @@ static uint8_t SK_THISCALL h_PlaceColonyHit(void* self, void* tool, const float*
         net::Writer w;
         msg.write(w);
         spaceext::send(K_PLACE_COLONY, w);
+        // BUG-1787 (SPACE-06): mark planet edited so Guest 1 still uploads its real city layout after Host adopts it.
+        spacemap::sync_colony_cities_now(pid);
         H->log(M, SK_INFO, "space allies: relayed live colony placement on %08X at (%.1f, %.1f, %.1f)", pid, pos[0],
                pos[1], pos[2]);
     }
@@ -1650,17 +1652,30 @@ static void host_broadcast_kept_mirrors(double now)
 
 static void flush_host_shared_colonies(void*)
 {
-    if (!spaceext::is_host() || !spaceext::in_space() || spaceext::rivals() || spacerivals::active())
+    // BUG-1787 (SPACE-06): both Host and off-planet Together Guests adopt partner-founded shared colonies.
+    if (!spaceext::in_space() || spaceext::rivals() || spacerivals::active())
         return;
     if (g_pending_host_shared_colonies.drop_if_stale(spaceext::world_epoch()))
         return;
     for (auto it = g_pending_host_shared_colonies.items.begin(); it != g_pending_host_shared_colonies.items.end();) {
-        std::string why = spaceext::colonize_own(*it);
+        uint32_t pid = *it;
+        std::string why = spaceext::colonize_own(pid);
         if (why == "wait") {
             ++it;
         } else {
-            if (why.empty())
-                H->log(M, SK_INFO, "space allies: host adopted Guest-founded shared colony %08X (BUG-1647)", *it);
+            if (why.empty()) {
+                H->log(M, SK_INFO, "space allies: adopted partner-founded shared colony %08X (SPACE-06)", pid);
+                // If partner's city layout already arrived, apply it immediately so it matches the founder's placement.
+                uint8_t me = spaceext::my_id();
+                for (uint8_t id : spacemap::roster_ids()) {
+                    if (id == me)
+                        continue;
+                    if (const auto* blob = spacemap::partner_city_blob(id, pid); blob && !blob->empty()) {
+                        apply_shared_colony_cities(pid, *blob);
+                        break;
+                    }
+                }
+            }
             it = g_pending_host_shared_colonies.items.erase(it);
         }
     }
@@ -1694,8 +1709,9 @@ static void helper_raids()
         if (id)
             raided.insert(id);
         Mirror* m = mirror_of_planet(id);
-        bool keep_live_fight = m && id == here && ships.count(mi) && ships[mi] > 0 && spaceext::is_host();
-        if (m && (id != here || (!m->raids.count(id) && !keep_live_fight)) && a_SetState) {
+        bool allied = m && spacerivals::can_jump_to_partner(m->id);
+        bool keep_live_fight = allied && id == here && ships.count(mi) && ships[mi] > 0 && spaceext::is_host();
+        if (m && (!allied || id != here || (!m->raids.count(id) && !keep_live_fight)) && a_SetState) {
             thiscall<void>(a_SetState, mi, 7); // aborted
             g_aborted.insert(mi);
             g_last = "raid on " + m->name + "'s colony aborted (here " + hex(here) + ", owner's raid " +
@@ -1705,7 +1721,8 @@ static void helper_raids()
     if (!ap)
         return;
     for (auto& [n, m] : g_m) {
-        if (!m.applied || !m.planets.count(here) || !m.planets[here].on || !m.raids.count(here))
+        if (!m.applied || !spacerivals::can_jump_to_partner(m.id) || !m.planets.count(here) || !m.planets[here].on ||
+            !m.raids.count(here))
             continue;
         const spacemap::Roster* r = m.online ? spacemap::roster_of(m.id) : nullptr;
         // BUG-1645 / BUG-1647: only skip starting a helper raid when the raid owner is actually leading
@@ -1781,7 +1798,8 @@ static void watch_raids()
         bool left = ships.count(it->first) && ships[it->first] > 0;
         it = g_watch.erase(it);
         Mirror* m = mirror_of_planet(w.planet);
-        if (aborted || left || !w.had_ships || !m || !m->raids.count(w.planet))
+        if (aborted || left || !w.had_ships || !m || !spacerivals::can_jump_to_partner(m->id) ||
+            !m->raids.count(w.planet))
             continue;
         net::Writer wr;
         wire::space_allies::Defended{m->id, w.planet}.write(wr);
@@ -2009,6 +2027,13 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         wire::space_allies::Raids msg;
         if (!msg.read(r))
             return; // a cut list: keep the raids we know
+        // BUG-1786 (SPACE-05): ignore raid lists/alerts from Neutral/War rivals.
+        if (!spacerivals::can_jump_to_partner(origin)) {
+            for (auto& [nm, m] : g_m)
+                if (m.online && m.id == origin)
+                    m.raids.clear();
+            return;
+        }
         std::map<uint32_t, uint8_t> raids;
         for (auto& [p, b] : msg.raids)
             raids[p] = b;
@@ -2022,7 +2047,7 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
             }
     } else if (kind == K_DEFENDED) {
         wire::space_allies::Defended msg;
-        if (!msg.read(r) || msg.owner != spaceext::my_id())
+        if (!msg.read(r) || msg.owner != spaceext::my_id() || !spacerivals::can_jump_to_partner(origin))
             return;
         uint32_t planet = msg.planet;
         uint32_t ep = spaceext::world_epoch();
@@ -2038,11 +2063,11 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         if (!msg.read(r) || origin == spaceext::my_id() || !g_place_colony_fix || spaceext::rivals() ||
             spacerivals::active())
             return;
-        // BUG-1647: when a Guest places a colony in Space Together while Host is off-planet (or in an editor),
-        // queue it for Host's colonize_own() so Host also shares ownership (enabling shared spice and planner sync).
+        // BUG-1647 / BUG-1787 (SPACE-06): when a partner places a colony in Space Together while we (Host or
+        // another Guest) are off-planet or in an editor, queue it for colonize_own() so everyone shares ownership.
         void* ap = (spaceext::in_space() && context() == 0) ? active_planet_record() : nullptr;
         uint32_t ap_id = readable(ap, 0x188) ? F<uint32_t>(ap, 0x184) : 0;
-        if (spaceext::is_host() && (!spaceext::in_space() || ap_id != msg.planet)) {
+        if (!spaceext::in_space() || ap_id != msg.planet) {
             g_pending_host_shared_colonies.insert(spaceext::world_epoch(), msg.planet, kPendingHostColoniesMax);
             if (spaceext::in_space())
                 H->run_outside_frame(flush_host_shared_colonies, nullptr);
@@ -2301,6 +2326,19 @@ static std::string colonize(uint32_t id, bool restore, const std::set<uint32_t>*
     uint32_t pol = F<uint32_t>(me, 0x84);
     if (restore && context() == 0 && active_planet_record() == rec) // (only while landed on the planet; BUG-1578)
         return "wait";
+    // BUG-1787 (SPACE-06): in Space Together, if our own ally mirror temporarily owns this star, unapply
+    // that mirror first so Host/Guest can reclaim the star cleanly into the shared empire.
+    if (restore && !spaceext::rivals() && !spacerivals::active()) {
+        uint32_t cur_owner = F<uint32_t>(star, 0x54);
+        if (cur_owner != 0xFFFFFFFFu && cur_owner != pol) {
+            for (auto& [n, m] : g_m) {
+                if (m.applied && m.emp && m.pol == cur_owner) {
+                    unapply(m);
+                    break;
+                }
+            }
+        }
+    }
     if (F<uint32_t>(star, 0x54) != 0xFFFFFFFFu && F<uint32_t>(star, 0x54) != pol) {
         if (!restore || !g_npc_star_fix)
             return "the star belongs to another empire";

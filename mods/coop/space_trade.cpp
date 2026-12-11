@@ -563,7 +563,10 @@ static std::vector<Col> colonies_at(uint32_t star)
         return v;
     uint8_t me = spaceext::my_id();
     for (uint8_t id : spacemap::roster_ids()) {
-        const spacemap::Roster* r = id == me ? nullptr : spacemap::roster_of(id);
+        // BUG-1786 (SPACE-04): in Space Rivals only allied partner colonies can be traded with.
+        if (id == me || !spacerivals::can_jump_to_partner(id))
+            continue;
+        const spacemap::Roster* r = spacemap::roster_of(id);
         if (!r)
             continue;
         for (auto& c : r->colonies)
@@ -663,6 +666,8 @@ static std::string give_tool(const Key& key, int n, uint8_t to)
         return "not in space";
     if (!partner_here(to))
         return "no such partner";
+    if (!spacerivals::can_jump_to_partner(to)) // BUG-1786 (SPACE-04)
+        return "not allied with that partner";
     std::string nm;
     for (auto& t : tools())
         if (t.key == key)
@@ -698,6 +703,8 @@ static std::string sell(int n_max = kSaleStep)
     std::string why;
     if (!best_deal(d, &why))
         return why.empty() ? "no partner colony here buys spice" : why;
+    if (!spacerivals::can_jump_to_partner(d.col.owner)) // BUG-1786 (SPACE-04)
+        return "not allied with that colony";
     int n = std::min(d.n, n_max);
     if (!take_spice(d.spice.key, n))
         return "the spice is gone";
@@ -898,33 +905,92 @@ static void pay_owed()
     }
 }
 
+struct PendingTradeMsg {
+    uint32_t epoch = 0;
+    uint8_t kind = 0;
+    uint8_t origin = 0;
+    bool from_waiting = false;
+    std::vector<uint8_t> payload;
+};
+static std::vector<PendingTradeMsg> g_pending_trade; // BUG-1785 (SPACE-03): defer inventory/money mutations out of Present
+static bool g_pending_trade_scheduled = false;
+
 static void inv_message(uint8_t kind, uint8_t origin, net::Reader& r);
 static void handle(uint8_t kind, uint8_t origin, net::Reader& r);
+static bool hold_incoming_trade()
+{
+    return g_wait_restore_fix && (inv_restore_pending() || spaceext::hold_grants());
+}
+
+static void flush_pending_trade(void*)
+{
+    g_pending_trade_scheduled = false;
+    auto q = std::move(g_pending_trade);
+    g_pending_trade.clear();
+    uint32_t cur_ep = spaceext::world_epoch();
+    bool conn = spaceext::connected();
+    for (auto& pm : q) {
+        if (!conn && !pm.from_waiting)
+            continue;
+        if (pm.kind == K_INV_KEPT && pm.epoch != cur_ep)
+            continue;
+        if ((pm.kind == K_TOOL || pm.kind == K_SELL) && hold_incoming_trade() &&
+            g_waiting.hold(pm.kind, pm.origin, pm.payload.data(), pm.payload.size())) {
+            H->log(M, SK_INFO, "trade: deferred %s from %s waits for the own hold's restore (BUG-1788)",
+                   pm.kind == K_TOOL ? "gift" : "sale", spaceext::name_of(pm.origin).c_str());
+            continue;
+        }
+        net::Reader r(pm.payload.data(), pm.payload.size());
+        handle(pm.kind, pm.origin, r);
+    }
+}
+
+static void defer_trade_msg(uint8_t kind, uint8_t origin, const uint8_t* data, size_t n, bool from_waiting = false)
+{
+    if (g_pending_trade.size() >= 128)
+        return;
+    PendingTradeMsg pm;
+    pm.epoch = spaceext::world_epoch();
+    pm.kind = kind;
+    pm.origin = origin;
+    pm.from_waiting = from_waiting;
+    pm.payload.assign(data, data + n);
+    g_pending_trade.push_back(std::move(pm));
+    if (!g_pending_trade_scheduled && H) {
+        g_pending_trade_scheduled = true;
+        H->run_outside_frame(flush_pending_trade, nullptr);
+    }
+}
+
 static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
 {
     net::Reader peek = r; // the header first: the rest is read by the kind's struct (wire/space_trade.h)
     tw::Head h;
     if (!h.read(peek) || h.to != spaceext::my_id())
         return;
-    // BUG-1034: not into the hold the restore is about to replace
-    if ((kind == K_TOOL || kind == K_SELL) && g_wait_restore_fix && inv_restore_pending() &&
+    // BUG-1034 / BUG-1788 (SPACE-12): not into the hold the restore is about to replace
+    if ((kind == K_TOOL || kind == K_SELL) && hold_incoming_trade() &&
         g_waiting.hold(kind, origin, r.cur(), r.left())) {
         H->log(M, SK_INFO, "trade: %s from %s waits for the own hold's restore (BUG-1034)", kind == K_TOOL ? "a gift" : "a sale",
                spaceext::name_of(origin).c_str());
         return;
     }
+    // BUG-1785 (SPACE-03): defer heavy inventory/money mutations out of Present onto the main loop.
+    if (kind == K_TOOL || kind == K_TOOL_ACK || kind == K_SELL || kind == K_SELL_ACK || kind == K_OFFER_ACK ||
+        kind == K_INV_KEPT) {
+        defer_trade_msg(kind, origin, r.cur(), r.left());
+        return;
+    }
     handle(kind, origin, r);
 }
 
-// BUG-1034: the gifts and sales that waited for the restore, once it is done (or the session ended)
+// BUG-1034 / BUG-1788 (SPACE-12): the gifts and sales that waited for the restore, once it is done (or the session ended)
 static void handle_waiting()
 {
-    if (g_waiting.empty() || inv_restore_pending())
+    if (g_waiting.empty() || inv_restore_pending() || spaceext::hold_grants())
         return;
-    for (auto& w : g_waiting.take()) {
-        net::Reader r(w.payload.data(), w.payload.size());
-        handle(w.kind, w.origin, r);
-    }
+    for (auto& w : g_waiting.take())
+        defer_trade_msg(w.kind, w.origin, w.payload.data(), w.payload.size(), true);
 }
 
 // decode -> check -> apply: every kind's payload is its struct of wire/space_trade.h
@@ -942,6 +1008,17 @@ static void handle(uint8_t kind, uint8_t origin, net::Reader& r)
         uint32_t id = m.id;
         if (g_hold == 1)
             return; // tests: the answer is still on its way
+        if (!spacerivals::can_jump_to_partner(origin)) { // BUG-1786 (SPACE-04): refund unauthorized rival tool gifts
+            tw::ToolAck a;
+            a.to = origin;
+            a.id = id;
+            a.got = 0;
+            a.back = n;
+            net::Writer w;
+            a.write(w);
+            spaceext::send(K_TOOL_ACK, w);
+            break;
+        }
         bool is_new = false;
         int got = spaceext::in_space() ? add_charges(k, n, is_new) : 0;
         g_gifts_got++;
@@ -987,8 +1064,8 @@ static void handle(uint8_t kind, uint8_t origin, net::Reader& r)
         tw::Sell m;
         if (!m.read(r))
             return;
-        if (spaceext::rivals()) {
-            // SP-17: in Space Rivals players have separate budgets (K_OFFER is used instead of K_SELL).
+        if (spaceext::rivals() || !spacerivals::can_jump_to_partner(origin)) {
+            // SP-17 / BUG-1786 (SPACE-04): in Space Rivals players have separate budgets and non-allies cannot trade.
             tw::SellAck a;
             a.to = origin;
             a.id = m.id;
@@ -1055,6 +1132,10 @@ static void handle(uint8_t kind, uint8_t origin, net::Reader& r)
         if (!m.read(r))
             return;
         uint32_t id = m.id, planet = m.planet;
+        if (!spacerivals::can_jump_to_partner(origin)) { // BUG-1786 (SPACE-04): decline & refund non-allied rival offers
+            decline_offer(origin, id);
+            return;
+        }
         const Key& k = m.key;
         int n = m.n, price = m.price;
         const std::string& nm = m.name;
@@ -1957,6 +2038,7 @@ static void on_session_end()
             refund(o, o.n, ""); // outside Space: owed until we are back
     }
     g_offers.clear();
+    g_pending_trade.clear();
     g_sel_to = 0xFF;
     inv_session_end();
 }
@@ -1965,7 +2047,13 @@ static void on_session_end()
 static std::vector<spacecoop::Partner> gift_partners()
 {
     auto& c = spaceext::ctx();
-    return c.partners ? c.partners() : std::vector<spacecoop::Partner>{};
+    std::vector<spacecoop::Partner> out;
+    if (!c.partners)
+        return out;
+    for (auto& p : c.partners())
+        if (spacerivals::can_jump_to_partner(p.id)) // BUG-1786 (SPACE-04)
+            out.push_back(p);
+    return out;
 }
 
 static std::vector<spaceext::Row> rows()

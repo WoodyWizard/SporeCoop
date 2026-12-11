@@ -902,7 +902,8 @@ static bool host_pick_emigration_for(uint8_t guest_id, EmigrationRecord& out)
                     if (F<uint32_t>(st, 0x5C) & 7u)
                         continue;
                     int32_t stype = F<int32_t>(st, 0x48);
-                    if (stype < 2 || stype > 6)
+                    // BUG-1788 (SPACE-11): StarType 4..16 are real single/binary stars (1=core, 2=black hole, 3=proto-disk).
+                    if (stype < 4 || stype > 16)
                         continue;
                     float* p = &F<float>(st, 0x3C);
                     float dx = p[0] - hp[0], dy = p[1] - hp[1], dz = p[2] - hp[2];
@@ -2708,9 +2709,9 @@ LIFECYCLE_HOOK("space_rivals.world", lifecycle::kWorldChange, -35,
 // lifecycle-exempt: a Space feature (space_ext.h), run by spaceext::session_end_all from the spacecoop.session hook
 static void on_session_end()
 {
-    g_emig_store.by_key.clear();
-    g_emig_store_world.clear();
-    g_emig_store_serial = 0;
+    // BUG-1788 (SPACE-10): preserve g_emig_store, g_emig_store_world, and g_emig_store_serial across
+    // on_session_end() so Host's subsequent Spore save (disk_save) persists Rivals guest homeworlds;
+    // disk_load_if_opened() clears/reloads them when the world or store serial actually switches.
     g_emig_by_id.clear();
     g_guest_civ_cities.clear();
     g_my_emig = EmigrationRecord{};

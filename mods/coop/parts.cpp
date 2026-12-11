@@ -20,6 +20,11 @@
 #include "net/protocol.h"
 #include "sporekit_game.hpp"
 
+namespace coop_core {
+extern bool g_host_away;
+extern uint32_t g_stage_world;
+} // namespace coop_core
+
 namespace parts {
 
 using namespace skg;
@@ -231,7 +236,7 @@ static void host_tick(double now)
         g_announced_world = world;
         g_last_full = -100;
     }
-    if (!g_pending.empty()) { // the guests' finds
+    if (!g_pending.empty() && C.items && C.items() && a_UnlockPart) { // the guests' finds
         std::set<Key> want;
         for (auto& [k, o] : g_pending)
             want.insert(k);
@@ -304,7 +309,8 @@ static void guest_tick(double now)
             return;
     }
     std::vector<Key> extra; // found here, not in the host's set yet: sent until the host's set has them
-    if (now - g_last_found_tx < kResend)
+    // BUG-1772 (EARLY-09): pause sending and retry increments while Host is away (e.g. in Creature Editor)
+    if (coop_core::g_host_away || now - g_last_found_tx < kResend)
         return;
     for (auto& k : mine)
         if (!g_host_set.count(k) && g_found_tries[k] < kMaxTries)
@@ -580,8 +586,15 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         return; // the Creature parts (BUG-0998: below the Cell kinds; BUG-1547: own parts in Creature Rivals)
     if (is_host() && kind == kKindFound && from != 0) {
         g_rx_found++;
-        // BUG-1762: accept kKindFound only in Creature mode for our active world, and bound g_pending
-        if (game::mode_id() != modes::kCreature || world == 0 || world != (C.world ? C.world() : 0)) {
+        // BUG-1762 / BUG-1772 (EARLY-09): accept kKindFound in Creature mode OR while Host is temporarily
+        // in Creature Editor for the same active stage world, queuing into g_pending until returning to Creature.
+        const uint32_t m = game::mode_id();
+        const bool ok_mode = (m == modes::kCreature) || (m == modes::kEditor) || (m == modes::kEdit);
+        const uint32_t cur_world = C.world ? C.world() : 0;
+        const uint32_t stage_world = coop_core::g_stage_world;
+        const bool world_ok = (world != 0) && ((cur_world != 0 && world == cur_world) ||
+                                               (stage_world != 0 && world == stage_world));
+        if (!ok_mode || !world_ok) {
             g_stale++;
             return;
         }
@@ -679,14 +692,15 @@ std::string dump(const std::string& what)
     }
     std::vector<std::pair<Key, uint8_t>> st;
     void* items = C.items ? C.items() : nullptr;
-    if (!states(items, st))
+    // BUG-1774 (CORE-16): guard readable(items, 0x10) and a_IsUnlocked != 0 before dereferencing/calling.
+    if (!items || !readable(items, 0x10) || !states(items, st))
         return "no collected parts\n";
     std::sort(st.begin(), st.end());
     snprintf(b, sizeof b, "states=%zu default(+0xC)=%u\n", st.size(), (unsigned)field<uint8_t>(items, 0xC));
     s = b;
     for (auto& [k, v] : st) {
-        snprintf(b, sizeof b, "%08X:%08X=%X%s ", k.first, k.second, v,
-                 thiscall<bool>(a_IsUnlocked, items, k.first, k.second) ? "u" : "");
+        bool unlocked = a_IsUnlocked != 0 && thiscall<bool>(a_IsUnlocked, items, k.first, k.second);
+        snprintf(b, sizeof b, "%08X:%08X=%X%s ", k.first, k.second, v, unlocked ? "u" : "");
         s += b;
     }
     return s + "\n";

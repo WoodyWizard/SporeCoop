@@ -139,7 +139,7 @@ bool thread_snapshot(DWORD tid, ThreadSnap& s, std::string* why, void (*while_su
         s.vq_suspended++;
         const uint32_t* p = sp + s.n;
         if (!VirtualQuery(p, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT ||
-            (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || !mbi.Protect)
+            (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || (mbi.Protect & 0xFF) == PAGE_EXECUTE || !mbi.Protect)
             break;
         const uint32_t* end = (const uint32_t*)((const uint8_t*)mbi.BaseAddress + mbi.RegionSize);
         while (p < end && s.n < cap)
@@ -176,7 +176,8 @@ static void dump_thread_stack(DWORD tid, const char* why)
             uint32_t v = snap.words[i];
             MEMORY_BASIC_INFORMATION vm;
             if (VirtualQuery((void*)(uintptr_t)v, &vm, sizeof vm) && vm.State == MEM_COMMIT &&
-                vm.Type == MEM_IMAGE && (vm.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE | PAGE_EXECUTE_READWRITE))) {
+                vm.Type == MEM_IMAGE && !(vm.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
+                (vm.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
                 snprintf(b, sizeof b, "  [esp+%04X] %08X ", i * 4, v);
                 out += b + describe(v) + "\n";
                 found++;
@@ -255,7 +256,7 @@ void watchdog_stack_here()
         MEMORY_BASIC_INFORMATION vm;
         if (v < 0x10000 || !VirtualQuery((void*)(uintptr_t)v, &vm, sizeof vm) || vm.State != MEM_COMMIT || vm.Type != MEM_IMAGE ||
             (vm.Protect & (PAGE_NOACCESS | PAGE_GUARD)) ||
-            !(vm.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE | PAGE_EXECUTE_READWRITE)) || v - 6 < (uintptr_t)vm.BaseAddress)
+            !(vm.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) || v - 6 < (uintptr_t)vm.BaseAddress)
             continue;
         const uint8_t* c = (const uint8_t*)(uintptr_t)v; // after a call instruction only (text and data words look like addresses too)
         if (c[-5] != 0xE8 && c[-6] != 0xFF && c[-3] != 0xFF && c[-2] != 0xFF)

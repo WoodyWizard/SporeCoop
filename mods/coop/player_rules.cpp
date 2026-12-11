@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "creature_hp.h"
 #include "creature_rivals.h"
 #include "drama.h"
 #include "fixes.h"
@@ -86,6 +87,33 @@ bool in_throw_contact() { return g_in_throw_contact; }
 
 static bool g_air_hit_fwd(); // BUG-0555 (below)
 static void* g_hit_attacker_fwd(); // the attacker of the ability hit running now (CreatureAttackTarget), or null
+static bool ranged_type(uint32_t t);
+static uint8_t puppet_player(void* c);
+static bool g_sent_pack_sneak = false;  // BUG-1770 (EARLY-18): Guest authoritative sneak/sprint edge tracking
+static bool g_sent_pack_sprint = false;
+
+// BUG-1773 (EARLY-12): unified Host-side PvP / party-peace / Rivals gate for Host-originated stun and spit on Guest puppets.
+static bool host_attacker_may_affect_player(void* attacker, uint8_t target_pid, bool throw_hit = false)
+{
+    if (attacker == game::avatar() || throw_hit)
+        return pvp_allowed(0, target_pid);
+    if (!attacker)
+        return true; // wild/environmental source
+    if (puppet_player(attacker) != 0xFF)
+        return false; // another Guest puppet's attack is validated on that Guest's own game
+    if (!game::creature_listed(attacker))
+        return true;
+    if (creature_rivals::active()) {
+        uint8_t po = npc::pack_owner_of_creature(attacker);
+        uint8_t att_owner = (po < rivals::kMaxPlayers) ? po : creature_rivals::creature_family_owner(attacker);
+        if (att_owner != 255)
+            return att_owner != target_pid && creature_rivals::allow_pvp_damage(att_owner, target_pid, true);
+        return true;
+    }
+    if (creature_hp::host_party(attacker) || npc::pack_owner_of_creature(attacker) < 8)
+        return false; // Together party peace: Host pack/family never stuns or spits on partners
+    return true;
+}
 typedef void(SK_THISCALL* Stun_t)(void*, float);
 static Stun_t o_Stun;
 static uint32_t g_stun_sent_player, g_stun_sent_npc, g_stun_got_player, g_stun_got_npc, g_stun_bad;
@@ -137,13 +165,19 @@ static void SK_THISCALL h_Stun(void* c, float secs)
             if (p != 0xFF && g_air_hit_fwd())
                 return; // BUG-0555: no stun from a hit the partner's creature in the air does not take
             if (p != 0xFF) { // the partner's creature: its own game stuns it (its puppet mirrors it, no AI here)
-                // BUG-1658 / BUG-1650: Host avatar charge/thrown-object stun on Guest puppet requires PvP permission.
-                if ((g_hit_attacker_fwd() == game::avatar() || g_in_throw_contact) && !pvp_allowed(0, p))
+                // BUG-1658 / BUG-1650 / BUG-1773 (EARLY-12): gate Host avatar, thrown object, and Host/rival pack & family stuns.
+                void* att = g_hit_attacker_fwd();
+                if (!host_attacker_may_affect_player(att, p, g_in_throw_contact))
                     return;
+                uint32_t ab = g_in_throw_contact ? 0u : hit_ability_type();
+                uint8_t melee = (ab != 0 && !ranged_type(ab)) ? 1u : 0u;
+                uint8_t att_id = (att == game::avatar() || g_in_throw_contact) ? 0u : 0xFFu;
                 net::Writer w;
                 w.u8(K_STUN_PLAYER);
                 w.u8(p);
                 w.f32(secs);
+                w.u8(melee);
+                w.u8(att_id);
                 C.sess->send_reliable_to(p, net::MSG_PLAYER_RULE, w);
                 g_stun_sent_player++;
                 g_stun_last = secs;
@@ -164,10 +198,14 @@ static void SK_THISCALL h_Stun(void* c, float secs)
             uint8_t tp = puppet_player(c);
             if (tp != 0xFF) {
                 if (local_cause && pvp_allowed(own_id_early(), tp)) {
+                    uint32_t ab = g_in_throw_contact ? 0u : hit_ability_type();
+                    uint8_t melee = (ab != 0 && !ranged_type(ab)) ? 1u : 0u;
                     net::Writer w;
                     w.u8(K_STUN_PLAYER);
                     w.u8(tp);
                     w.f32(secs);
+                    w.u8(melee);
+                    w.u8(own_id_early());
                     C.sess->send_reliable_to(0, net::MSG_PLAYER_RULE, w);
                     g_stun_sent_player++;
                     g_stun_last = secs;
@@ -334,8 +372,8 @@ static void spit_after_hit(void* attacker, void* victim, uint32_t idx)
     net::Writer w;
     if (is_host()) {
         uint8_t p = puppet_player(victim);
-        if (p == 0xFF || puppet_player(attacker) != 0xFF)
-            return; // (a partner's spit on a puppet is that partner's game's)
+        if (p == 0xFF || !host_attacker_may_affect_player(attacker, p, false))
+            return; // BUG-1773 (EARLY-12): enforce pvp_allowed / party peace / Rivals host-side
         w.u8(K_SPIT_PLAYER);
         w.u8(p);
         w.f32(secs);
@@ -536,8 +574,13 @@ static bool roar_one(void* o, uint32_t noun, void* u)
         if ((game::avatar_herd() && game::herd_of(o) == game::avatar_herd()) || game::pack_member(o))
             return true;
     } else {
-        // In Creature Rivals, skip the caller's own home family herd and own recruited pack.
-        if (creature_rivals::creature_family_owner(o) == q->from || npc::pack_owner_of_creature(o) == q->from)
+        // BUG-1773 (EARLY-14 / DESIGN-10): in Creature Rivals, skip the caller's own AND any non-hostile
+        // (Neutral / Allied) rival's home family herd and recruited pack members.
+        uint8_t po = npc::pack_owner_of_creature(o);
+        uint8_t owner = (po < rivals::kMaxPlayers) ? po : creature_rivals::creature_family_owner(o);
+        if (owner == 255 && game::avatar_herd() && game::herd_of(o) == game::avatar_herd())
+            owner = 0;
+        if (owner != 255 && (owner == q->from || !creature_rivals::allow_pvp_damage(q->from, owner, true)))
             return true;
     }
     uint32_t roarer_sp = *(uint32_t*)((uint8_t*)q->roarer + 0xB20);
@@ -759,6 +802,10 @@ static void SK_CDECL h_AbilityUse(void* c, int idx)
         o_AbilityUse(c, idx);
         bool on = is_sneak ? game::sneaking(c)
                            : (skg::readable(c, 0xFA8) && ((skg::field<uint32_t>(c, 0xFA4) & 0x20u) != 0));
+        if (is_sneak)
+            g_sent_pack_sneak = on;
+        else
+            g_sent_pack_sprint = on;
         net::Writer w;
         w.u8(K_PACK_STANCE);
         w.u8(is_sprint ? 1 : 0);
@@ -1239,6 +1286,32 @@ void tick(double now)
 {
     if (!g_thrown.empty() || !g_puts.empty() || !g_carried.empty() || !g_synced.empty())
         carry_tick(now);
+    // BUG-1770 (EARLY-18): sync Guest Sneak/Sprint transitions (including natural exit on energy/combat/death/editor)
+    if (is_guest()) {
+        void* av = game::in_creature_stage() ? game::avatar() : nullptr;
+        const bool live = av && !game::is_dead(av) && !revive::down();
+        const bool sneak = live && game::sneaking(av);
+        const bool sprint = live && skg::readable(av, 0xFA8) && ((skg::field<uint32_t>(av, 0xFA4) & 0x20u) != 0);
+        if (sneak != g_sent_pack_sneak) {
+            g_sent_pack_sneak = sneak;
+            net::Writer w;
+            w.u8(K_PACK_STANCE);
+            w.u8(0);
+            w.u8(sneak ? 1 : 0);
+            C.sess->send_reliable_to(0, net::MSG_PLAYER_RULE, w);
+        }
+        if (sprint != g_sent_pack_sprint) {
+            g_sent_pack_sprint = sprint;
+            net::Writer w;
+            w.u8(K_PACK_STANCE);
+            w.u8(1);
+            w.u8(sprint ? 1 : 0);
+            C.sess->send_reliable_to(0, net::MSG_PLAYER_RULE, w);
+        }
+    } else if (g_sent_pack_sneak || g_sent_pack_sprint) {
+        g_sent_pack_sneak = false;
+        g_sent_pack_sprint = false;
+    }
     if (is_host() && ufo_stage() && now - g_ufo_tx_at >= 0.1) {
         g_ufo_tx_at = now;
         struct Q {
@@ -1311,17 +1384,23 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         float secs = r.f32();
         if (!r.ok())
             return;
+        // BUG-1773 (EARLY-13): optional backwards-compat melee flag + attacker player id
+        const uint8_t melee = r.left() >= 1 ? r.u8() : 0u;
+        const uint8_t att_id = r.left() >= 1 ? r.u8() : (from == 0 ? 0xFFu : from);
         if (!std::isfinite(secs) || secs <= 0 || secs > 30) {
             g_stun_bad++;
             return;
         }
-        // BUG-1650 / BUG-1685: Guest -> Host PvP stun (Charge or thrown rock/stick) validated and applied/relayed by Host.
+        // BUG-1650 / BUG-1685 / BUG-1773 (EARLY-13): Guest -> Host PvP stun validated and applied/relayed by Host.
         if (is_host() && from != 0) {
             if (p == from || p >= 8 || !pvp_allowed(from, p))
                 return;
             if (p == 0) {
                 void* av = game::avatar();
                 if (!o_Stun || !av || !stun_stage_ok() || game::is_dead(av))
+                    return;
+                void* att_pup = relay_puppet(from);
+                if (melee && att_pup && guest_drops_air_hit(av, att_pup, kChargeType))
                     return;
                 o_Stun(av, secs);
                 g_stun_got_player++;
@@ -1331,6 +1410,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 w.u8(K_STUN_PLAYER);
                 w.u8(p);
                 w.f32(secs);
+                w.u8(melee);
+                w.u8(from);
                 C.sess->send_reliable_to(p, net::MSG_PLAYER_RULE, w);
                 g_stun_sent_player++;
                 g_stun_last = secs;
@@ -1342,6 +1423,11 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         void* av = game::avatar();
         if (!o_Stun || !av || !stun_stage_ok() || game::is_dead(av))
             return;
+        if (melee && att_id < 8) {
+            void* att_pup = relay_puppet(att_id);
+            if (att_pup && guest_drops_air_hit(av, att_pup, kChargeType))
+                return;
+        }
         o_Stun(av, secs); // the game's own stun of the avatar (its avatar scaling, the stimulus, the stars)
         g_stun_got_player++;
         g_stun_last = secs;
@@ -1357,6 +1443,18 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         void* c = npc::host_npc(id);
         if (!o_Stun || !c || !stun_stage_ok() || game::is_dead(c))
             return;
+        // BUG-1773 (EARLY-12 / DESIGN-09): require live non-dead sender puppet in range + enforce party/Rivals peace
+        void* sender = relay_puppet(from);
+        if (!sender || game::is_dead(sender) || net::dist(game::position(sender), game::position(c)) > 80.f)
+            return;
+        if (creature_rivals::active()) {
+            uint8_t po = npc::pack_owner_of_creature(c);
+            uint8_t owner = (po < rivals::kMaxPlayers) ? po : creature_rivals::creature_family_owner(c);
+            if (owner != 255 && (owner == from || !creature_rivals::allow_pvp_damage(from, owner, true)))
+                return;
+        } else if (creature_hp::drop_partner_hit(c) || npc::pack_owner_of_creature(c) < 8) {
+            return;
+        }
         o_Stun(c, secs);
         g_stun_got_npc++;
         g_stun_last = secs;
@@ -1408,8 +1506,22 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             return;
         if (to_player && from == 0 && is_guest() && p == C.sess->my_id())
             spit_rx(game::avatar(), secs);
-        else if (!to_player && from != 0 && is_host())
-            spit_rx(npc::host_npc(id), secs, id);
+        else if (!to_player && from != 0 && is_host()) {
+            void* c = npc::host_npc(id);
+            void* sender = relay_puppet(from);
+            if (!c || game::is_dead(c) || !sender || game::is_dead(sender) ||
+                net::dist(game::position(sender), game::position(c)) > 80.f)
+                return;
+            if (creature_rivals::active()) {
+                uint8_t po = npc::pack_owner_of_creature(c);
+                uint8_t owner = (po < rivals::kMaxPlayers) ? po : creature_rivals::creature_family_owner(c);
+                if (owner != 255 && (owner == from || !creature_rivals::allow_pvp_damage(from, owner, true)))
+                    return;
+            } else if (creature_hp::drop_partner_hit(c) || npc::pack_owner_of_creature(c) < 8) {
+                return;
+            }
+            spit_rx(c, secs, id);
+        }
     } else if (kind == K_HOLD || kind == K_DROP || kind == K_PUT) {
         carry_rx(kind, from, r);
     } else if (kind == K_UFO) {

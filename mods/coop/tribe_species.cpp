@@ -62,9 +62,10 @@ static std::vector<Kept> g_sp_kept; // a save is being written: the members' own
 static uint32_t g_sp_epoch;
 static uint32_t g_sp_slot_key[3]; // the slot's key of the last pass (a save while the game leaves Tribe: no tribe then)
 static double g_sp_epoch_at = -100, g_sp_scan_at = -100;
-static uint32_t g_sp_applied, g_sp_reverted, g_sp_wait_cine, g_sp_wait_key, g_sp_saves, g_sp_stripped, g_sp_back;
+static uint32_t g_sp_applied, g_sp_reverted, g_sp_wait_cine, g_sp_wait_key, g_sp_wait_bake, g_sp_saves, g_sp_stripped, g_sp_back;
 static uint32_t g_sp_pending; // members that need a change now (last pass)
-static uintptr_t a_SpSetSpecies, a_SpToolAttach, a_SpUiGet, a_SpAnimFind, a_SpAnimSet;
+static uintptr_t a_SpSetSpecies, a_SpToolAttach, a_SpUiGet, a_SpFxFind, a_SpFxStop, a_SpAnimFind, a_SpAnimSet;
+static std::unordered_map<uint32_t, double> g_sp_bake_asked; // BUG-1779 (VIS-12): key instance -> first bake request time
 
 static bool g_birth_fix = true;
 COOP_FIX("tribe.birth_species", "BUG-1299", g_birth_fix,
@@ -110,6 +111,7 @@ WORLD_STATE("tribe.own_species", &g_own_species_fix, [] {
     g_sp.clear();
     g_sp_seen.clear();
     g_sp_kept.clear();
+    g_sp_bake_asked.clear();
     g_birth_tribe = nullptr;
     g_birth_prof = nullptr;
     g_birth_key = 0;
@@ -181,6 +183,7 @@ LIFECYCLE_STATE(
         g_tool_attach_queued = false;
         g_pending_species_swap = PendingSpeciesSwap{};
         g_species_swap_queued = false;
+        g_sp_bake_asked.clear();
         g_birth_tribe = nullptr;
         g_birth_prof = nullptr;
         g_birth_key = 0;
@@ -188,54 +191,80 @@ LIFECYCLE_STATE(
     },
     []() -> size_t { return g_pending_tool_attaches.size() + (g_species_swap_queued ? 1u : 0u); });
 
+// BUG-1779 (VIS-12): Exact Tribal Outfitter return sequence (0xCDCC90 / designs.cpp rebuild_members):
+// attach held tool, remove stale kind-5 hand-bone modifiers, and only THEN restart hand animation slot.
+static void apply_after_rebuild_now(void* c, void* tool_ui)
+{
+    if (!c || !game::listed(c, kMemberNoun))
+        return;
+    if (tool_ui && a_SpToolAttach && skg::readable((const uint8_t*)c + kHeldToolOff, 4))
+        thiscall<void>(a_SpToolAttach, tool_ui, c, F<int>(c, kHeldToolOff));
+    if (a_SpFxFind && a_SpFxStop && skg::readable((const uint8_t*)c + 0xB48, 4)) {
+        if (void* slots = F<void*>(c, 0xB48)) {
+            for (int n = 0; n < 4; n++) {
+                int idx = thiscall<int>(a_SpFxFind, slots, 5, 0, c, 0);
+                if (idx == -1)
+                    break;
+                thiscall<void>(a_SpFxStop, slots, idx);
+            }
+        }
+    }
+    if (a_SpAnimFind && a_SpAnimSet && skg::readable((const uint8_t*)c + 0xFC4, 4))
+        if (void* a = thiscall<void*>(a_SpAnimFind, c, F<int>(c, 0xFC4), (uint32_t*)nullptr))
+            thiscall<void>(a_SpAnimSet, c, a);
+}
+
 static void flush_tool_attaches_task(void*)
 {
     g_tool_attach_queued = false;
-    if (game::mode_id() != modes::kTribe || !a_SpToolAttach || !a_SpUiGet) {
+    if (game::mode_id() != modes::kTribe) {
         g_pending_tool_attaches.clear();
         return;
     }
     auto refs = std::move(g_pending_tool_attaches);
     g_pending_tool_attaches.clear();
-    void* ui = skg::cdecl_call<void*>(a_SpUiGet);
+    void* ui = a_SpUiGet ? skg::cdecl_call<void*>(a_SpUiGet) : nullptr;
     void* tool_ui = ui && skg::readable(ui, 0x244) ? F<void*>(ui, 0x240) : nullptr;
-    if (!tool_ui)
-        return;
     for (const auto& ref : refs) {
-        if (game::alive(ref) && skg::readable((const uint8_t*)ref.p + kHeldToolOff, 4))
-            thiscall<void>(a_SpToolAttach, tool_ui, ref.p, F<int>(ref.p, kHeldToolOff));
+        if (game::alive(ref))
+            apply_after_rebuild_now(ref.p, tool_ui);
     }
 }
 
 // the game's own steps after a member's model was built again (the Tribal Outfitter's return 0xCDCC90 for every
-// member, designs.cpp rebuild_members): its tool in the hand and its hand's animation slot again
-static void after_rebuild(void* c)
+// member, designs.cpp rebuild_members): its tool in the hand, stale kind-5 modifier removal, and its hand's anim slot
+static void after_rebuild(void* c, bool outside_frame)
 {
-    // BUG-1674: Defer TribeToolUI_AttachTool outside Present so Present-thread callers never drive UI attachment.
-    if (c && a_SpToolAttach && a_SpUiGet && H) {
+    if (!c)
+        return;
+    if (outside_frame) {
+        void* ui = a_SpUiGet ? skg::cdecl_call<void*>(a_SpUiGet) : nullptr;
+        void* tool_ui = ui && skg::readable(ui, 0x244) ? F<void*>(ui, 0x240) : nullptr;
+        apply_after_rebuild_now(c, tool_ui);
+        return;
+    }
+    // BUG-1674 / BUG-1779 (VIS-12): Defer the entire attach -> remove kind-5 -> restart anim sequence outside Present.
+    if (H) {
         g_pending_tool_attaches.push_back(game::LiveRef{c, game::object_serial(c), 0x18EB4B7u});
         if (!g_tool_attach_queued) {
             g_tool_attach_queued = true;
             H->run_outside_frame(flush_tool_attaches_task, nullptr);
         }
     }
-    if (a_SpAnimFind && a_SpAnimSet)
-        if (void* a = thiscall<void*>(a_SpAnimFind, c, F<int>(c, 0xFC4), (uint32_t*)nullptr))
-            thiscall<void>(a_SpAnimSet, c, a);
 }
 
 // BUG-1573: exported so tribe_rivals::swap_tribe_species re-attaches chieftain staff / tools to the new species' hand bone
 void rebuild_member_hand(void* c)
 {
     if (c && game::listed(c, 0x18EB4B7u))
-        after_rebuild(c);
+        after_rebuild(c, false);
 }
 
 static void set_species(void* c, void* prof, bool revert)
 {
     float hp0 = game::health(c), max0 = game::max_health(c);
     thiscall<bool>(a_SpSetSpecies, c, prof, F<int>(c, kAgeOff), true);
-    after_rebuild(c);
+    after_rebuild(c, true); // set_species always runs inside flush_species_swap_task (outside frame)
     float max1 = game::max_health(c); // the share of health over the change (BUG-0928's rule for the avatar)
     if (!game::is_dead(c) && hp0 > 0 && max0 > 0 && max1 > 0 && max1 != max0)
         game::set_health(c, std::max(1.f, std::min(1.f, hp0 / max0) * max1));
@@ -276,8 +305,12 @@ void birth_begin(void* t, uint8_t owner)
     if (!slot)
         return;
     creations::Key sk{F<uint32_t>(slot, kProfKey), F<uint32_t>(slot, kProfKey + 4), F<uint32_t>(slot, kProfKey + 8)};
-    void* lp = line_profile(line_key(owner, sk));
+    creations::Key lk = line_key(owner, sk);
+    void* lp = line_profile(lk);
     if (!lp)
+        return;
+    // BUG-1779 (VIS-12): Do not birth a member into an unbaked species (request bake and let species_tick swap once baked).
+    if (lk.instance && game::model_baked({lk.instance, lk.type, lk.group}, true) == 0)
         return;
     // BUG-1719: Lend-ledger guard ensures SEH unwind inside SpawnMember/CreateCitizen/o_BabyBorn resets g_birth_*.
     g_birth_swap_mark = game::swap_open(undo_birth_state, &g_birth_prof, 0, "tribe.birth_species");
@@ -313,6 +346,18 @@ static void flush_species_swap_task(void*)
         return;
     if (g_kid_fix && F<int>(req.ref.p, kAgeOff) != 1)
         return;
+    if (!req.revert && req.key.instance) {
+        // BUG-1779 (VIS-12): Wait for IBakeManager to finish baking the species model before SetSpecies (with timeout fallback).
+        int st = game::model_baked({req.key.instance, req.key.type, req.key.group}, true);
+        double now = H ? H->time_seconds() : 0.0;
+        auto it = g_sp_bake_asked.find(req.key.instance);
+        if (it == g_sp_bake_asked.end())
+            it = g_sp_bake_asked.emplace(req.key.instance, now).first;
+        if (!tribe_logic::species_bake_ready(st, now - it->second)) {
+            g_sp_wait_bake++;
+            return;
+        }
+    }
     void* prof = req.revert ? (void*)slot_profile(player_tribe()) : line_profile(req.key);
     if (!prof)
         return;
@@ -478,6 +523,8 @@ void species_init()
     a_SpSetSpecies = H->sym("Simulator::cCreatureAnimal::SetSpecies");
     a_SpToolAttach = H->sym("SporeCoop::TribeToolUI_AttachTool");
     a_SpUiGet = H->sym("SporeCoop::cTribeUI_Get");
+    a_SpFxFind = H->sym("SporeCoop::cModifiers_Find");
+    a_SpFxStop = H->sym("SporeCoop::CreatureModifiers_Remove");
     a_SpAnimFind = H->sym("SporeCoop::Creature_FindAnimSlot");
     a_SpAnimSet = H->sym("SporeCoop::Creature_RestartAnimSlot");
     if (!a_SpSetSpecies)
@@ -492,9 +539,9 @@ std::string species_status()
     char b[340];
     snprintf(b, sizeof b,
              "own species: fix=%d changed=%zu applied=%u reverted=%u pending=%u waits_cinematic=%u waits_key=%u "
-             "saves=%u stripped=%u back=%u births=%u birth_answers=%u waits_kid=%u adopted=%u\n",
+             "waits_bake=%u saves=%u stripped=%u back=%u births=%u birth_answers=%u waits_kid=%u adopted=%u\n",
              (int)g_own_species_fix, g_sp.size(), g_sp_applied, g_sp_reverted, g_sp_pending, g_sp_wait_cine, g_sp_wait_key,
-             g_sp_saves, g_sp_stripped, g_sp_back, g_births, g_birth_answers, g_sp_wait_kid, g_sp_adopted);
+             g_sp_wait_bake, g_sp_saves, g_sp_stripped, g_sp_back, g_births, g_birth_answers, g_sp_wait_kid, g_sp_adopted);
     return b;
 }
 

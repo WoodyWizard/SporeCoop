@@ -125,12 +125,15 @@ static int stub_hook(SkMod* mod, void* target, void* detour, void** original)
 struct Gate {
     std::atomic<uintptr_t> entry{0};
     std::atomic<uintptr_t> trampoline{0};
-    std::atomic<uint32_t> active{0}; // 0 = free, 2 = updating, 1 = active while 0xCC is patched
+    std::atomic<uint32_t> active{0}; // 0 = free, 1 = active (0xCC patched), 2 = updating, 3 = draining (grace window)
     std::atomic<uint32_t> seq{0};    // odd while entry/trampoline are being updated
+    std::atomic<DWORD> drain_ms{0};  // GetTickCount() when 0xCC was restored (BUG-1791 CORE-07)
 };
 static const int kGates = 4096;
 static const DWORD kGateWindowMs = 50;
+static const DWORD kGateDrainMs = 1000; // >= 500 ms grace for threads already in kernel/VEH after 0xCC restore
 static Gate g_gates[kGates];
+static std::mutex g_gate_claim_mu;
 static std::atomic<LONG> g_ngates{0};
 static std::atomic<uint32_t> g_live_writes{0}, g_live_traps{0}, g_live_fails{0};
 
@@ -141,17 +144,25 @@ static LONG CALLBACK gate_veh(EXCEPTION_POINTERS* ep)
     uintptr_t a = (uintptr_t)ep->ExceptionRecord->ExceptionAddress, ip = ep->ContextRecord->Eip;
     LONG n = g_ngates.load(std::memory_order_acquire);
     for (LONG i = 0; i < n && i < kGates; i++) {
-        if (g_gates[i].active.load(std::memory_order_acquire) != 1)
-            continue;
         uint32_t s1 = g_gates[i].seq.load(std::memory_order_acquire);
         if (s1 & 1u)
             continue;
+        uint32_t st = g_gates[i].active.load(std::memory_order_acquire);
+        if (st != 1 && st != 3)
+            continue;
         uintptr_t e = g_gates[i].entry.load(std::memory_order_relaxed);
         uintptr_t tr = g_gates[i].trampoline.load(std::memory_order_relaxed);
+        DWORD dm = g_gates[i].drain_ms.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
         if (g_gates[i].seq.load(std::memory_order_relaxed) != s1)
             continue;
         if ((a == e || ip == e || ip == e + 1) && tr) {
+            if (st == 3) {
+                if ((DWORD)(GetTickCount() - dm) >= kGateDrainMs)
+                    continue;
+                if (*(const uint8_t*)e == 0xCC)
+                    continue; // debugger breakpoint installed after our restore: never hijack
+            }
             ep->ContextRecord->Eip = (DWORD)tr;
             g_live_traps++;
             return EXCEPTION_CONTINUE_EXECUTION;
@@ -173,13 +184,18 @@ static BOOL WINAPI live_writer(LPVOID dst, const UINT8* bytes, SIZE_T n, LPVOID 
     std::call_once(veh_once, [] {
         AddVectoredExceptionHandler(1, gate_veh); // before SporeKit's fault logger: no log per trap
     });
-    // Claim an inactive slot (reusing deactivated slots so gates never accumulate or hijack debugger int3s)
+    // Claim a free slot or recycle a draining slot whose grace window has elapsed (BUG-1791 CORE-07)
     LONG slot = -1;
-    for (LONG i = 0; i < kGates; i++) {
-        uint32_t expected = 0;
-        if (g_gates[i].active.compare_exchange_strong(expected, 2, std::memory_order_acq_rel)) {
-            slot = i;
-            break;
+    {
+        std::lock_guard<std::mutex> clk(g_gate_claim_mu);
+        DWORD now = GetTickCount();
+        for (LONG i = 0; i < kGates; i++) {
+            uint32_t st = g_gates[i].active.load(std::memory_order_acquire);
+            if (st == 0 || (st == 3 && (DWORD)(now - g_gates[i].drain_ms.load(std::memory_order_acquire)) >= kGateDrainMs)) {
+                g_gates[i].active.store(2, std::memory_order_release);
+                slot = i;
+                break;
+            }
         }
     }
     if (slot < 0) {
@@ -189,6 +205,7 @@ static BOOL WINAPI live_writer(LPVOID dst, const UINT8* bytes, SIZE_T n, LPVOID 
     g_gates[slot].seq.fetch_add(1, std::memory_order_acq_rel); // odd: update in progress
     g_gates[slot].entry.store((uintptr_t)entry, std::memory_order_relaxed);
     g_gates[slot].trampoline.store((uintptr_t)trampoline, std::memory_order_relaxed);
+    g_gates[slot].drain_ms.store(0, std::memory_order_relaxed);
     g_gates[slot].seq.fetch_add(1, std::memory_order_release); // even: coherent
     LONG cur_n = g_ngates.load(std::memory_order_acquire);
     while (slot + 1 > cur_n && !g_ngates.compare_exchange_weak(cur_n, slot + 1, std::memory_order_release))
@@ -207,8 +224,10 @@ static BOOL WINAPI live_writer(LPVOID dst, const UINT8* bytes, SIZE_T n, LPVOID 
     FlushInstructionCache(GetCurrentProcess(), dst, n);
     d[ei] = bytes[ei];
     FlushInstructionCache(GetCurrentProcess(), dst, n);
-    Sleep(1); // grace for any thread that just trapped on 0xCC before d[ei] was restored
-    g_gates[slot].active.store(0, std::memory_order_release);
+    // Keep slot draining for kGateDrainMs (>= 500 ms) so any thread already in kernel/VEH dispatch
+    // for our 0xCC still redirects cleanly instead of crashing with STATUS_BREAKPOINT.
+    g_gates[slot].drain_ms.store(GetTickCount(), std::memory_order_release);
+    g_gates[slot].active.store(3, std::memory_order_release);
     g_live_writes++;
     return TRUE;
 }

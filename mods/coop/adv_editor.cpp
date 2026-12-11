@@ -52,6 +52,12 @@ constexpr uintptr_t kMarkerRotOff = 0x10;
 constexpr uintptr_t kMarkerScaleOff = 0x20;
 constexpr uintptr_t kMarkerSlotIdxOff = 0x228;
 
+// cScenarioClass::mActs (verified in SporeApp.exe 0x00F45F3D / 0x00C07113):
+// +0x70 begin, +0x74 end, stride 0x4E0; act row +0x00 is uint8_t mVisible.
+constexpr uintptr_t kClassActsBeginOff = 0x70;
+constexpr uintptr_t kClassActsEndOff = 0x74;
+constexpr uintptr_t kClassActStride = 0x4E0;
+
 constexpr double kHelloPeriodSec = 1.0;
 constexpr double kLeaseRenewPeriodSec = 2.0;
 constexpr double kTransformFlushIdleSec = 0.18;
@@ -196,6 +202,7 @@ static bool g_ed_presence_active = false;
 static double g_ed_last_presence = -1e9;
 static uint32_t g_blob_seq = 0;
 static bool g_terraform_dirty = false; // not a lab switch: tracks whether terrain/planet props changed in current draft
+static void* g_last_terraform_data = nullptr;
 static adv_editor_ext::MultiBlobAssembler g_blob_assembler;
 static adv_editor_ext::PacedBlobQueue g_blob_out_queues;
 constexpr size_t kBlobPendingWindow = 64;
@@ -447,10 +454,37 @@ struct NativeMarkerInfo {
     uint32_t slot_idx = 0;
     int32_t class_id = -1;
     wire::Key3 class_key;
+    uint8_t act = 0;
     float pos[3] = {};
     float rot[4] = {0.f, 0.f, 0.f, 1.f};
     float scale = 1.f;
 };
+
+// Reads the first act in which `class_id` is visible (cScenarioClass::mActs[a].mVisible != 0),
+// falling back to clamped `fallback_act` if unavailable (BUG-1790 GAW-09).
+static uint8_t native_class_first_visible_act(void* data, int32_t class_id, int fallback_act)
+{
+    int n_acts = native_num_acts(data);
+    uint8_t fb = (uint8_t)std::clamp(fallback_act, 0, std::max(0, n_acts - 1));
+    if (!data || class_id < 0 || !a_GetClass)
+        return fb;
+    void* cls = skg::thiscall<void*>(a_GetClass, data, (int)class_id);
+    if (!cls || !skg::readable(cls, kClassActsEndOff + 4))
+        return fb;
+    uint8_t* beg = skg::field<uint8_t*>(cls, kClassActsBeginOff);
+    uint8_t* end = skg::field<uint8_t*>(cls, kClassActsEndOff);
+    if (!beg || !end || end <= beg)
+        return fb;
+    size_t count = std::min<size_t>((size_t)(end - beg) / kClassActStride, (size_t)wire::adv_editor::kMaxActs);
+    for (size_t a = 0; a < count; a++) {
+        uint8_t* row = beg + a * kClassActStride;
+        if (!skg::readable(row, 1))
+            break;
+        if (*row != 0)
+            return (uint8_t)a;
+    }
+    return fb;
+}
 
 static bool read_marker_info(void* data, void* marker, NativeMarkerInfo& out)
 {
@@ -463,6 +497,7 @@ static bool read_marker_info(void* data, void* marker, NativeMarkerInfo& out)
     out.class_id = cid;
     out.slot_idx = skg::field<uint32_t>(marker, kMarkerSlotIdxOff);
     out.class_key = native_class_key(data, cid);
+    out.act = native_class_first_visible_act(data, cid, native_current_act());
     for (int i = 0; i < 3; i++)
         out.pos[i] = skg::field<float>(marker, kMarkerPosOff + i * 4);
     for (int i = 0; i < 4; i++)
@@ -702,7 +737,7 @@ static bool serialize_terraform_props(void* tf, std::vector<uint8_t>& out)
     return ok && !out.empty();
 }
 
-static void drain_outgoing_blobs()
+static void drain_outgoing_blobs(bool flush_all = false)
 {
     if (!g_editor_full_fix || !connected() || !C.sess || g_blob_out_queues.empty())
         return;
@@ -712,9 +747,13 @@ static void drain_outgoing_blobs()
         peers.push_back(peer);
     for (uint8_t peer : peers) {
         uint8_t wire_peer = is_host() ? peer : 0u;
+        size_t max_chunks = flush_all ? (size_t)adv_editor_ext::kMaxBlobChunks * 2u : kBlobMaxChunksPerTick;
         g_blob_out_queues.drain_peer(
-            peer, kBlobMaxChunksPerTick,
-            [&]() { return C.sess && C.sess->pending_to(wire_peer) < kBlobPendingWindow; },
+            peer, max_chunks,
+            [&]() {
+                return flush_all ? (C.sess != nullptr)
+                                 : (C.sess && C.sess->pending_to(wire_peer) < kBlobPendingWindow);
+            },
             [&](const adv_editor_ext::BlobChunk& c) {
                 send_to_peer_u8(peer, adv_editor_ext::K_ED_BLOB_CHUNK, c, true);
             });
@@ -807,7 +846,7 @@ static void rebind_markers_after_reload(void* data)
             best_uid = next_id++;
             if (best_uid == 0)
                 best_uid = next_id++;
-            preserved_act = fallback_act;
+            preserved_act = std::min<uint8_t>(info.act, (uint8_t)std::max(0, (int)stp->num_acts - 1));
         }
         used_uid[best_uid] = true;
         wire::adv_editor::MarkerRec r;
@@ -893,8 +932,9 @@ static void apply_scenario_resource_blob(void* data, const std::vector<uint8_t>&
     if (ok) {
         g_blobs_rx++;
         // Broadcast authoritative K_SNAPSHOT from leader so followers converge on exact marker UIDs & acts (BUG-1739).
+        // BUG-1790 (GAW-10): Clear op_log on out-of-band rev bump so ops_since never returns non-contiguous deltas.
         if (is_ed_leader() && g_host.active() && connected()) {
-            g_host.state.rev++;
+            g_host.bump_rev_snapshot_only();
             auto snap_chunks = g_host.build_snapshot_chunks();
             for (const auto& c : snap_chunks)
                 broadcast_editor(wire::adv_editor::K_SNAPSHOT, c, true);
@@ -946,32 +986,36 @@ static void apply_terraform_props_blob(const std::vector<uint8_t>& bytes)
         }
         skg::thiscall<void>(a_TerraformApplyChanges, tf);
         g_terraform_dirty = true;
+        g_last_terraform_data = scenario_data();
         g_blobs_rx++;
     }
     skg::vcall<void>(pl, 0x08 / 4, 0u);
 }
 
-static void send_snapshot_to_peer(uint8_t peer)
+static void send_snapshot_to_peer(uint8_t peer, bool force_terraform = false)
 {
     auto chunks = g_host.build_snapshot_chunks();
     for (const auto& c : chunks)
         send_to_peer(peer, wire::adv_editor::K_SNAPSHOT, c, true);
     if (!chunks.empty())
         g_snaps_tx++;
-    // BUG-1671 / BUG-1739: Also send full cScenarioResource and Terraform PropertyList blobs so late joiners
-    // receive terrain, paint, sky, flora, music, goals, cast, dialogues, and metadata.
+    // BUG-1671 / BUG-1739 / BUG-1790 (GAW-11): Also send full cScenarioResource and Terraform PropertyList blobs
+    // so late joiners and Test Play returners receive terrain, paint, sky, flora, music, goals, cast, and metadata.
     if (g_editor_full_fix) {
         if (void* data = scenario_data()) {
             std::vector<uint8_t> blob;
             if (serialize_scenario_resource(data, blob))
                 send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob, peer);
         }
-        if (g_terraform_dirty && scenario_loader_ready()) {
+        if (scenario_loader_ready()) {
             if (void* sm = scenario_mode(); sm && skg::readable(sm, 0x20)) {
                 if (void* tf = skg::field<void*>(sm, 0x18)) {
-                    std::vector<uint8_t> tf_blob;
-                    if (serialize_terraform_props(tf, tf_blob))
-                        send_editor_blob(adv_editor_ext::BLOB_TERRAFORM, tf_blob, peer);
+                    bool tf_native_dirty = skg::readable(tf, 0x1C0) && skg::field<uint8_t>(tf, 0x1BA) != 0;
+                    if (g_terraform_dirty || force_terraform || tf_native_dirty) {
+                        std::vector<uint8_t> tf_blob;
+                        if (serialize_terraform_props(tf, tf_blob))
+                            send_editor_blob(adv_editor_ext::BLOB_TERRAFORM, tf_blob, peer);
+                    }
                 }
             }
         }
@@ -1182,13 +1226,20 @@ static void reconcile_snapshot_native_now(void* data)
             o_DeleteMarker(data, info.marker);
     }
 
-    // Pass D: create missing markers from host snapshot
+    // Pass D: create missing markers from host snapshot in each marker's owning act (BUG-1790 GAW-09)
+    int prev_act = native_current_act();
+    int cur_act = prev_act;
+    int n_acts = native_num_acts(data);
     for (const auto& [uid, m] : st.markers) {
         if (new_uid_to_slot.count(uid) || !o_CreateMarker)
             continue;
         int32_t cid = resolve_or_create_class(data, m.class_id, m.class_key);
         if (cid < 0)
             continue;
+        if (a_SetEditAct && n_acts > 0 && (int)m.act < n_acts && cur_act >= 0 && (int)m.act != cur_act) {
+            skg::cdecl_call<void>(a_SetEditAct, (int)m.act);
+            cur_act = (int)m.act;
+        }
         void* created = o_CreateMarker(data, (int)cid, m.pos, m.rot, m.scale);
         if (created && skg::readable(created, kMarkerSlotIdxOff + 4)) {
             uint32_t slot = skg::field<uint32_t>(created, kMarkerSlotIdxOff);
@@ -1197,6 +1248,8 @@ static void reconcile_snapshot_native_now(void* data)
             write_marker_transform_native(data, created, m.pos, m.rot, m.scale, true);
         }
     }
+    if (a_SetEditAct && prev_act >= 0 && cur_act != prev_act)
+        skg::cdecl_call<void>(a_SetEditAct, prev_act);
 
     g_uid_to_slot = std::move(new_uid_to_slot);
     g_slot_to_uid = std::move(new_slot_to_uid);
@@ -1251,6 +1304,7 @@ static void drain_native_jobs_task(void*)
             apply_terraform_props_blob(job.blob);
             break;
         case NativeJobKind::EnterTestPlay: {
+            drain_outgoing_blobs(true);
             if (o_SwitchToPlayMode) {
                 if (void* sm = scenario_mode()) {
                     o_SwitchToPlayMode(sm, 0u);
@@ -1314,7 +1368,15 @@ static void guest_send_hello_sync(const wire::Key3& local_dk)
     send_to_peer(ed_leader_peer(), wire::adv_editor::K_HELLO_SYNC, hs, true);
 }
 
-static void clear_local_editor_bindings()
+static bool has_pending_test_play_job()
+{
+    for (const auto& j : g_native_jobs)
+        if (j.kind == NativeJobKind::EnterTestPlay)
+            return true;
+    return false;
+}
+
+static void clear_local_editor_bindings(bool preserve_test_play_jobs = false, bool preserve_terraform_dirty = false)
 {
     g_uid_to_slot.clear();
     g_slot_to_uid.clear();
@@ -1324,16 +1386,31 @@ static void clear_local_editor_bindings()
     g_drag_leases.clear();
     g_undo_router.clear();
     g_blob_assembler.reset();
-    g_native_jobs.clear();
+    // BUG-1790 (GAW-07): Keep pending blob-apply + EnterTestPlay jobs intact across a session_id==0 reset
+    // when Test Play is already queued so followers still apply the final resource blob and enter Play Mode.
+    if (preserve_test_play_jobs && has_pending_test_play_job()) {
+        std::deque<NativeJob> kept;
+        for (auto& j : g_native_jobs) {
+            if (j.kind == NativeJobKind::ApplyResourceBlob || j.kind == NativeJobKind::ApplyTerraformBlob ||
+                j.kind == NativeJobKind::EnterTestPlay)
+                kept.push_back(std::move(j));
+        }
+        g_native_jobs = std::move(kept);
+    } else {
+        g_native_jobs.clear();
+    }
     g_blob_out_queues.clear();
-    g_terraform_dirty = false;
+    if (!preserve_terraform_dirty) {
+        g_terraform_dirty = false;
+        g_last_terraform_data = nullptr;
+    }
 }
 
 static bool guest_handle_session_reset(const wire::adv_editor::DraftHeader& hdr, const wire::Key3& local_dk)
 {
     if (!g_guest.on_session_reset(hdr, local_dk))
         return false;
-    clear_local_editor_bindings();
+    clear_local_editor_bindings(hdr.session_id == 0, false);
     g_last_hello_sent = -1e9;
     H->log(M, SK_INFO, "adv_editor: follower session reset (new_session=%08X draft=%08X)", hdr.session_id,
            hdr.draft_key.v[0]);
@@ -1342,7 +1419,7 @@ static bool guest_handle_session_reset(const wire::adv_editor::DraftHeader& hdr,
     return true;
 }
 
-static void reset_state(const char* why, bool notify_peers = true)
+static void reset_state(const char* why, bool notify_peers = true, bool preserve_terraform_dirty = false)
 {
     if (notify_peers && is_ed_leader() && g_host.active() && connected())
         broadcast_session_reset(g_host.state.draft_key, 0);
@@ -1350,7 +1427,7 @@ static void reset_state(const char* why, bool notify_peers = true)
         H->log(M, SK_INFO, "adv_editor: reset (%s)", why);
     g_host.reset();
     g_guest.reset();
-    clear_local_editor_bindings();
+    clear_local_editor_bindings(false, preserve_terraform_dirty);
     g_ed_leader_id = adventure::kNoLeader;
     g_last_data = nullptr;
     g_last_local_dk = {};
@@ -1362,8 +1439,12 @@ static void host_ensure_session(void* data, uint8_t skip_reset_peer = 0xFF)
     if (g_host.active() && g_last_data == data && g_host.state.draft_key == dk)
         return;
     bool same_draft_save = (g_last_data == data);
-    if (!same_draft_save)
+    bool had_active = g_host.active();
+    wire::Key3 prev_dk = had_active ? g_host.state.draft_key : wire::Key3{};
+    if (!same_draft_save && data != g_last_terraform_data) {
         g_terraform_dirty = false;
+        g_last_terraform_data = nullptr;
+    }
     uint32_t prev_sid = g_host.state.session_id;
     g_uid_to_slot.clear();
     g_slot_to_uid.clear();
@@ -1381,7 +1462,7 @@ static void host_ensure_session(void* data, uint8_t skip_reset_peer = 0xFF)
         r.uid = next_id++;
         r.class_id = info.class_id;
         r.class_key = info.class_key;
-        r.act = (uint8_t)std::clamp(native_current_act(), 0, (int)wire::adv_editor::kMaxActs - 1);
+        r.act = info.act;
         for (int i = 0; i < 3; i++)
             r.pos[i] = info.pos[i];
         for (int i = 0; i < 4; i++)
@@ -1407,6 +1488,24 @@ static void host_ensure_session(void* data, uint8_t skip_reset_peer = 0xFF)
             host_broadcast_ed_leader_for(ek);
             H->log(M, SK_INFO, "adv_editor: host session %08X migrated draft (%08X -> %08X, markers=%zu acts=%u)",
                    sid, prev_k.v[0], ek.v[0], recs.size(), g_host.state.num_acts);
+            return;
+        }
+    } else if (is_guest() && is_ed_leader() && g_editor_full_fix && same_draft_save && had_active &&
+               host_reads_editor()) {
+        // BUG-1790 (GAW-08): Elected Guest Leader saved / Save-As'd the shared draft; send K_ED_PRESENCE with
+        // prev_draft_key so Host migrates the entire election group prev_ek -> ek before relaying session reset.
+        wire::Key3 prev_ek = election_key_for(prev_dk);
+        wire::Key3 ek = election_key_for(dk);
+        if (prev_ek != ek) {
+            g_ed_presence_active = true;
+            g_ed_presence_dk = ek;
+            g_ed_last_presence = g_now;
+            adv_editor_ext::EdPresence p{dk, 1u, true, prev_dk};
+            send_direct_u8(0, adv_editor_ext::K_ED_PRESENCE, p, true);
+            broadcast_session_reset(dk, sid, skip_reset_peer);
+            H->log(M, SK_INFO,
+                   "adv_editor: guest leader session %08X migrated draft (%08X -> %08X, markers=%zu acts=%u)",
+                   sid, prev_ek.v[0], ek.v[0], recs.size(), g_host.state.num_acts);
             return;
         }
     }
@@ -1699,6 +1798,12 @@ static void SK_THISCALL h_SyncMarkerTransform(void* data, void* marker, bool sna
 
     o_SyncMarkerTransform(data, marker, snap);
 
+    // BUG-1790 (GAW-12): Re-read marker transform AFTER o_SyncMarkerTransform so terrain-snapped
+    // coordinates (not pre-snap coords) are stored in g_dirty_xforms and sent in K_DRAG_PREVIEW.
+    NativeMarkerInfo post_info;
+    if (read_marker_info(data, marker, post_info))
+        info = post_info;
+
     if (auto mit = st.markers.find(uid); mit != st.markers.end()) {
         const auto& m = mit->second;
         bool same = std::fabs(m.pos[0] - info.pos[0]) < 1e-4f && std::fabs(m.pos[1] - info.pos[1]) < 1e-4f &&
@@ -1840,6 +1945,7 @@ static void SK_THISCALL h_TerraformCommitHistory(void* tf)
         return;
     g_undo_router.on_native_commit();
     g_terraform_dirty = true;
+    g_last_terraform_data = scenario_data();
     if (!g_editor_full_fix)
         return;
     std::vector<uint8_t> blob;
@@ -1847,7 +1953,8 @@ static void SK_THISCALL h_TerraformCommitHistory(void* tf)
         send_editor_blob(adv_editor_ext::BLOB_TERRAFORM, blob);
 }
 
-// BUG-1671: Sync Test Play transition (SwitchToPlayMode 0x00EF12D0) so both editors enter Play test together.
+// BUG-1671 / BUG-1790 (GAW-07): Sync Test Play transition (SwitchToPlayMode 0x00EF12D0) so both editors enter
+// Play test together without truncating >15 KB resource blobs in g_blob_out_queues.
 static void SK_THISCALL h_SwitchToPlayMode(void* sm, uint32_t arg1)
 {
     if (game::on_main() && hooks_active() && g_editor_full_fix) {
@@ -1858,6 +1965,7 @@ static void SK_THISCALL h_SwitchToPlayMode(void* sm, uint32_t arg1)
                     send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob);
             }
         }
+        drain_outgoing_blobs(true);
         wire::adv_editor::DraftHeader hdr =
             is_ed_leader() ? wire::adv_editor::DraftHeader{g_host.state.draft_key, g_host.state.session_id}
                            : wire::adv_editor::DraftHeader{g_guest.state.draft_key, g_guest.state.session_id};
@@ -1908,6 +2016,19 @@ static void SK_THISCALL h_Undo(void* hist)
         g_undo_router.consume_undo(UndoRoute::Native);
         void* sm = scenario_mode();
         void* tf = (g_editor_full_fix && sm && skg::readable(sm, 0x20)) ? skg::field<void*>(sm, 0x18) : nullptr;
+        uint32_t res_crc_before = 0;
+        size_t res_size_before = 0;
+        bool had_res_before = false;
+        if (g_editor_full_fix) {
+            if (void* data_before = scenario_data()) {
+                std::vector<uint8_t> res_before;
+                if (serialize_scenario_resource(data_before, res_before)) {
+                    res_crc_before = adv_editor_ext::crc32_bytes(res_before.data(), res_before.size());
+                    res_size_before = res_before.size();
+                    had_res_before = true;
+                }
+            }
+        }
         uint32_t tf_crc_before = 0;
         bool had_tf_before = false;
         if (tf) {
@@ -1926,15 +2047,21 @@ static void SK_THISCALL h_Undo(void* hist)
                 reconcile_snapshot_native_now(data);
         }
         if (g_editor_full_fix && data) {
+            // BUG-1790 (GAW-12): Only send BLOB_RESOURCE when scenario resource bytes actually changed
+            // (so pure Terraform undo does not trigger a needless full scene reload on peers).
             std::vector<uint8_t> blob;
-            if (serialize_scenario_resource(data, blob))
-                send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob);
+            if (serialize_scenario_resource(data, blob)) {
+                uint32_t res_crc_after = adv_editor_ext::crc32_bytes(blob.data(), blob.size());
+                if (!had_res_before || blob.size() != res_size_before || res_crc_after != res_crc_before)
+                    send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob);
+            }
             if (tf) {
                 std::vector<uint8_t> tf_after;
                 if (serialize_terraform_props(tf, tf_after)) {
                     uint32_t tf_crc_after = adv_editor_ext::crc32_bytes(tf_after.data(), tf_after.size());
                     if (!had_tf_before || tf_crc_after != tf_crc_before) {
                         g_terraform_dirty = true;
+                        g_last_terraform_data = data;
                         send_editor_blob(adv_editor_ext::BLOB_TERRAFORM, tf_after);
                     }
                 }
@@ -1972,6 +2099,19 @@ static void SK_THISCALL h_Redo(void* hist)
         g_undo_router.consume_redo(UndoRoute::Native);
         void* sm = scenario_mode();
         void* tf = (g_editor_full_fix && sm && skg::readable(sm, 0x20)) ? skg::field<void*>(sm, 0x18) : nullptr;
+        uint32_t res_crc_before = 0;
+        size_t res_size_before = 0;
+        bool had_res_before = false;
+        if (g_editor_full_fix) {
+            if (void* data_before = scenario_data()) {
+                std::vector<uint8_t> res_before;
+                if (serialize_scenario_resource(data_before, res_before)) {
+                    res_crc_before = adv_editor_ext::crc32_bytes(res_before.data(), res_before.size());
+                    res_size_before = res_before.size();
+                    had_res_before = true;
+                }
+            }
+        }
         uint32_t tf_crc_before = 0;
         bool had_tf_before = false;
         if (tf) {
@@ -1990,15 +2130,20 @@ static void SK_THISCALL h_Redo(void* hist)
                 reconcile_snapshot_native_now(data);
         }
         if (g_editor_full_fix && data) {
+            // BUG-1790 (GAW-12): Only send BLOB_RESOURCE when scenario resource bytes actually changed.
             std::vector<uint8_t> blob;
-            if (serialize_scenario_resource(data, blob))
-                send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob);
+            if (serialize_scenario_resource(data, blob)) {
+                uint32_t res_crc_after = adv_editor_ext::crc32_bytes(blob.data(), blob.size());
+                if (!had_res_before || blob.size() != res_size_before || res_crc_after != res_crc_before)
+                    send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob);
+            }
             if (tf) {
                 std::vector<uint8_t> tf_after;
                 if (serialize_terraform_props(tf, tf_after)) {
                     uint32_t tf_crc_after = adv_editor_ext::crc32_bytes(tf_after.data(), tf_after.size());
                     if (!had_tf_before || tf_crc_after != tf_crc_before) {
                         g_terraform_dirty = true;
+                        g_last_terraform_data = data;
                         send_editor_blob(adv_editor_ext::BLOB_TERRAFORM, tf_after);
                     }
                 }
@@ -2078,7 +2223,7 @@ static void dispatch_editor_message(uint8_t from, uint8_t kind, net::Reader& r)
             for (const auto& a : delta)
                 send_to_peer(from, K_OP_APPLIED, a, true);
         } else {
-            send_snapshot_to_peer(from);
+            send_snapshot_to_peer(from, msg.hdr.draft_key != g_host.state.draft_key);
         }
         break;
     }
@@ -2279,6 +2424,14 @@ static void dispatch_editor_message(uint8_t from, uint8_t kind, net::Reader& r)
         if (!g_editor_full_fix || !tp.read(r) || !tp.entering_play)
             return;
         if (is_ed_leader() && from != me && g_host.active() && tp.session_id == g_host.state.session_id) {
+            // BUG-1790 (GAW-07): On follower-initiated Test Play, Leader serializes and flushes the
+            // authoritative BLOB_RESOURCE to peers before relaying K_ED_TEST_PLAY and entering Play Mode.
+            if (data) {
+                std::vector<uint8_t> blob;
+                if (serialize_scenario_resource(data, blob))
+                    send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob);
+            }
+            drain_outgoing_blobs(true);
             broadcast_editor_u8(adv_editor_ext::K_ED_TEST_PLAY, tp, true, from);
             NativeJob job;
             job.kind = NativeJobKind::EnterTestPlay;
@@ -2312,10 +2465,18 @@ void on_message(uint8_t from, net::Reader& r)
         if (msg.active) {
             wire::Key3 ek = election_key_for(msg.draft_key);
             bool had_prev = g_ed_election.group_of(from, prev_k);
-            g_ed_election.join(from, ek);
-            if (had_prev && prev_k != ek)
-                host_broadcast_ed_leader_for(prev_k);
-            host_broadcast_ed_leader_for(ek);
+            // BUG-1790 (GAW-08): When an elected Guest Leader saves / Save-As's a shared draft,
+            // migrate the whole election group prev_k -> ek so 3-4p followers never split off.
+            if (msg.has_prev_draft_key && had_prev && prev_k != ek &&
+                election_key_for(msg.prev_draft_key) == prev_k && g_ed_election.leader_of(prev_k) == from) {
+                g_ed_election.migrate_group(prev_k, ek);
+                host_broadcast_ed_leader_for(ek);
+            } else {
+                g_ed_election.join(from, ek);
+                if (had_prev && prev_k != ek)
+                    host_broadcast_ed_leader_for(prev_k);
+                host_broadcast_ed_leader_for(ek);
+            }
         } else {
             if (g_ed_election.leave(from, &prev_k))
                 host_broadcast_ed_leader_for(prev_k);
@@ -2328,29 +2489,34 @@ void on_message(uint8_t from, net::Reader& r)
             return;
         wire::Key3 local_dk = current_draft_key();
         wire::Key3 eff_ek = election_key_for(g_guest.effective_draft_key(local_dk));
+        bool leader_migration = g_guest.accepts_draft_key(info.draft_key, local_dk) &&
+                                (info.leader_id == 0 || info.leader_id == g_ed_leader_id);
         if (!in_edit_mode() ||
-            (eff_ek != info.draft_key && election_key_for(local_dk) != info.draft_key &&
-             !(g_guest.accepts_draft_key(info.draft_key, local_dk) && info.leader_id == 0)))
+            (eff_ek != info.draft_key && election_key_for(local_dk) != info.draft_key && !leader_migration))
             return;
+        if (leader_migration && info.leader_id != my_id() && info.draft_key != wire::Key3{0xED000001u, 0u, 0u} &&
+            eff_ek != info.draft_key)
+            g_guest.adopt_draft_key_if_needed(info.draft_key, local_dk);
         bool was_leader = is_ed_leader();
         uint8_t prev_ldr = g_ed_leader_id;
         g_ed_leader_id = info.leader_id;
         void* data = scenario_data();
         if (data) {
+            bool keep_tp = has_pending_test_play_job();
             if (!was_leader && is_ed_leader()) {
                 g_guest.reset();
-                clear_local_editor_bindings();
+                clear_local_editor_bindings(keep_tp, false);
                 host_ensure_session(data);
                 H->log(M, SK_INFO, "adv_editor: guest %u elected as Adventure Editor leader (members=%u)",
                        my_id(), (unsigned)info.active_count);
             } else if (was_leader && !is_ed_leader()) {
                 g_host.reset();
                 g_guest.reset();
-                clear_local_editor_bindings();
+                clear_local_editor_bindings(keep_tp, false);
                 guest_send_hello_sync(local_dk);
             } else if (is_ed_follower() && prev_ldr != g_ed_leader_id) {
                 g_guest.reset();
-                clear_local_editor_bindings();
+                clear_local_editor_bindings(keep_tp, false);
                 guest_send_hello_sync(local_dk);
                 H->log(M, SK_INFO, "adv_editor: follower switched to new editor leader %u", (unsigned)g_ed_leader_id);
             }
@@ -2430,6 +2596,11 @@ void tick(double now)
         g_in_create_depth = 0;
     }
     if (!g_shared_editor_fix || !connected() || !in_edit_mode()) {
+        bool leaving_for_test_play =
+            g_shared_editor_fix && connected() && game::mode_id() == modes::kScenario &&
+            modes::adventure_sub_mode() == 2;
+        if (leaving_for_test_play && !g_blob_out_queues.empty())
+            drain_outgoing_blobs(true);
         if (connected() && is_host()) {
             wire::Key3 prev_k;
             if (g_ed_election.leave(0, &prev_k))
@@ -2445,8 +2616,11 @@ void tick(double now)
         if (g_host.active() || g_guest.synced || !g_uid_to_slot.empty() ||
             g_ed_leader_id != adventure::kNoLeader || !g_native_jobs.empty() ||
             g_blob_assembler.active_streams() > 0 || !g_blob_out_queues.empty())
-            reset_state(!connected() ? "disconnected" : (!g_shared_editor_fix ? "fix off" : "left edit mode"),
-                        connected());
+            reset_state(!connected()
+                            ? "disconnected"
+                            : (!g_shared_editor_fix ? "fix off"
+                                                    : (leaving_for_test_play ? "entered test play" : "left edit mode")),
+                        connected() && !leaving_for_test_play, leaving_for_test_play);
         return;
     }
 
@@ -2474,10 +2648,15 @@ void tick(double now)
         }
     } else if (is_guest() && g_editor_full_fix && host_reads_editor()) {
         if (!g_ed_presence_active || g_ed_presence_dk != ek || (now - g_ed_last_presence) >= 5.0) {
+            adv_editor_ext::EdPresence p{eff_dk, 1u};
+            if (is_ed_leader() && g_ed_presence_active && g_ed_presence_dk != ek && g_last_data == data &&
+                g_host.active()) {
+                p.has_prev_draft_key = true;
+                p.prev_draft_key = g_host.state.draft_key;
+            }
             g_ed_presence_active = true;
             g_ed_presence_dk = ek;
             g_ed_last_presence = now;
-            adv_editor_ext::EdPresence p{eff_dk, 1u};
             send_direct_u8(0, adv_editor_ext::K_ED_PRESENCE, p, true);
         }
     }

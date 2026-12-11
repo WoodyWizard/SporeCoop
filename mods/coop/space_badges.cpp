@@ -261,12 +261,25 @@ static bool apply(const Badges& b, uint32_t e, const char* from)
     return true;
 }
 
+static void maybe_schedule_badge_progress();
+
+static bool badge_restore_pending()
+{
+    if (!g_fix || !spaceext::connected() || spaceext::is_host() || !spaceext::in_space() || own_save())
+        return false;
+    uint32_t e = spaceext::world_epoch();
+    if (!g_win.open(e))
+        return false;
+    return g_win.pending(e, H ? H->time_seconds() : 0.0, 20.0);
+}
+
 static void tick(double now)
 {
     if (!g_fix)
         return; // off: nothing read, sent or kept (0.7.12)
     if (!spaceext::connected())
         return;
+    maybe_schedule_badge_progress();
     if (spaceext::is_host()) {
         bool emptied = g_store.world(spaceext::world_epoch()); // another Space world: the badges kept were of the old one
         if (g_disk_fix)
@@ -357,6 +370,9 @@ constexpr size_t kPendingBadgeProgMax = 64;
 static void flush_badge_progress(void*)
 {
     g_badge_prog_queued = false;
+    // BUG-1788 (SPACE-12): hold badge progress flush until K_BADGES_KEPT restore & hold_grants settle.
+    if (badge_restore_pending() || spaceext::hold_grants())
+        return;
     auto todo = g_pending_badge_prog.take_if_epoch(spaceext::world_epoch());
     if (todo.empty() || !g_coop_badges_fix || !spaceext::in_space() || spaceext::rivals() || own_world::space_other() ||
         !o_Progress)
@@ -368,6 +384,15 @@ static void flush_badge_progress(void*)
         g_prog_rx++;
         callguard::Hold guard(g_applying_progress);
         o_Progress(m, item.event_id, item.delta);
+    }
+}
+
+static void maybe_schedule_badge_progress()
+{
+    if (!g_pending_badge_prog.empty() && !g_badge_prog_queued && !badge_restore_pending() && !spaceext::hold_grants() &&
+        H) {
+        g_badge_prog_queued = true;
+        H->run_outside_frame(flush_badge_progress, nullptr);
     }
 }
 
@@ -405,6 +430,7 @@ static void flush_badges_kept(void*)
     net::Writer w;
     d.write(w);
     spaceext::send(K_BADGES_DONE, w);
+    maybe_schedule_badge_progress();
 }
 
 // decode -> check -> apply (wire/space_badges.h)
@@ -416,10 +442,7 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
             delta <= 0 || delta > 1000 || !spacelogic::is_syncable_badge_event((uint32_t)event_id) || !o_Progress)
             return;
         g_pending_badge_prog.push(spaceext::world_epoch(), {event_id, delta}, kPendingBadgeProgMax);
-        if (!g_badge_prog_queued && H) {
-            g_badge_prog_queued = true;
-            H->run_outside_frame(flush_badge_progress, nullptr);
-        }
+        maybe_schedule_badge_progress();
         return;
     }
     net::Reader peek = r;
@@ -434,8 +457,15 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
     if (kind != K_BADGES_KEPT || spaceext::is_host() || h.to != spaceext::my_id())
         return;
     bw::Kept m;
-    if (!m.read(r) || !m.have)
-        return; // (nothing kept for me: the badges of this world are mine)
+    if (!m.read(r))
+        return;
+    if (!m.have) { // nothing kept for me: the badges of this world are mine
+        uint32_t e = spaceext::world_epoch();
+        if (e && e == g_win.fresh)
+            g_win.none = e;
+        maybe_schedule_badge_progress();
+        return;
+    }
     // BUG-1735: defer write_badges / o_Progress out of Present onto the main loop with world_epoch check.
     g_pending_kept.valid = true;
     g_pending_kept.epoch = spaceext::world_epoch();

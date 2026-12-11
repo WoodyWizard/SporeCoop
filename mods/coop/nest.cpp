@@ -98,7 +98,8 @@ constexpr float kEggRelevance = 110.f; // m around a guest (the NPCs' relevance)
 constexpr float kEggRelevanceTribe = 400.f;
 constexpr double kSnapInterval = 1.0, kStale = 3.5;
 
-static uintptr_t a_NounGet, a_CreateInstance, a_DestroyInstance, a_SetState, a_Snap, a_Surface, a_PlanetGet, a_PostStim;
+static uintptr_t a_NounGet, a_CreateInstance, a_DestroyInstance, a_SetState, a_Snap, a_Surface, a_PlanetGet, a_PostStim,
+    a_RelMgrGet, a_RelEvent;
 
 // BUG-1652 / BUG-1685: cEgg::SetState hook blocks Host from eating Neutral/Allied Guest home-nest eggs in Rivals
 // and blocks eating eggs while knocked out.
@@ -155,6 +156,7 @@ typedef bool(SK_CDECL* JoinNestHerd_t)(void*);
 static JoinNestHerd_t o_JoinNestHerd;
 static bool g_in_join_nest = false;
 CALL_GUARD("nest.join_nest", g_in_join_nest);
+bool in_relayed_migrate() { return g_in_join_nest; }
 
 static void send_migrate(const net::Vec3& pos, int except = -1)
 {
@@ -762,6 +764,28 @@ static void on_eat(uint8_t from, net::Reader& r)
             }
             call_set_state(o, 4); // what the game's eat node does to the egg
             g_eats_applied++;
+            // BUG-1772 (EARLY-16): eating a wild species' egg applies diplomatic penalty (event 7) for the eating Guest.
+            if (herd && skg::readable(herd, 0xA8)) {
+                void* sp = game::herd_species(herd);
+                if (sp && skg::readable((const uint8_t*)sp + 0x504, 12)) {
+                    uint32_t sp_key[3] = {field<uint32_t>(sp, 0x504), field<uint32_t>(sp, 0x508), field<uint32_t>(sp, 0x50C)};
+                    if (sp_key[0] != 0) {
+                        if (creature_rivals::active()) {
+                            if (creature_rivals::herd_owner(herd) == 255)
+                                creature_rivals::handle_host_rel_event(7, sp_key, nullptr, from);
+                        } else if (!e.family && a_RelMgrGet && a_RelEvent) {
+                            void* av = game::avatar();
+                            uint32_t own_inst = av ? game::species_key(av).instance : 0;
+                            if (sp_key[0] != own_inst) {
+                                if (void* mgr = cdecl_call<void*>(a_RelMgrGet)) {
+                                    actor::Scope act(from);
+                                    thiscall<void>(a_RelEvent, mgr, 7, sp_key, (void*)nullptr);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             H->log(M, SK_INFO, "nest: player %u ate egg %u", from, id);
             return;
         }
@@ -875,7 +899,14 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             send_migrate(pos, from); // relay to other Guests only after validating nestObj
         if (nh != game::avatar_herd()) {
             callguard::Hold guard(g_in_join_nest);
-            o_JoinNestHerd(nestObj);
+            // BUG-1772 (EARLY-06): wrap Host relayed migration in actor::Scope(0) so side effects stay Host-owned
+            // while dna.cpp drops duplicate migration DNA via nest::in_relayed_migrate().
+            if (is_host()) {
+                actor::Scope act(0);
+                o_JoinNestHerd(nestObj);
+            } else {
+                o_JoinNestHerd(nestObj);
+            }
             if (H && M)
                 H->log(M, SK_INFO, "nest: applied Together nest migration from player %u at (%.1f %.1f %.1f) (BUG-1659)",
                        (unsigned)from, pos.x, pos.y, pos.z);
@@ -1265,6 +1296,8 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
     a_Surface = H->sym("SporeCoop::cPlanetModel_SurfacePoint");
     a_PlanetGet = H->sym("Simulator::cPlanetModel::Get");
     a_PostStim = H->sym("SporeCoop::BT_PostStimulus");
+    a_RelMgrGet = H->sym("Simulator::cSpeciesRelationshipManager::Get");
+    a_RelEvent = H->sym("Simulator::cSpeciesRelationshipManager::ApplyEvent");
     if (a_SetState)
         H->hook_create(M, (void*)a_SetState, (void*)h_SetState, (void**)&o_SetState);
     if (uintptr_t a = H->sym("SporeCoop::CreatureGame_JoinNestHerd"))

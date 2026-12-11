@@ -152,10 +152,13 @@ static uintptr_t a_ApplyImpulse;
 static uintptr_t a_CreatureStun;
 static uintptr_t a_OnBefriend;
 static uintptr_t a_PosseGet;
+static uintptr_t a_PosseRemove;
 static uintptr_t a_OnAlly;
 static uintptr_t a_TimeManagerGet;
 static uintptr_t a_TimeManagerPause;
 static uintptr_t a_TimeManagerResume;
+static uintptr_t a_TimeManagerPauseCount;
+static uint32_t g_lose_ally_calls = 0;
 
 static bool g_adv_applying = false;
 CALL_GUARD("adventure.applying", g_adv_applying);
@@ -756,10 +759,14 @@ static void set_remote_time_pause(bool paused)
     if (!tm)
         return;
     callguard::Hold sync(g_in_time_sync);
-    if (paused && a_TimeManagerPause)
+    if (paused && a_TimeManagerPause) {
         skg::thiscall<void>(a_TimeManagerPause, tm, kGaPauseToken);
-    else if (!paused && a_TimeManagerResume)
-        skg::thiscall<void>(a_TimeManagerResume, tm, kGaPauseToken);
+    } else if (!paused && a_TimeManagerResume) {
+        // BUG-1789 (GAW-03): Guard Resume with GetPauseCount > 0 so stage/mode resets never underflow count to -1.
+        int cnt = a_TimeManagerPauseCount ? skg::thiscall<int>(a_TimeManagerPauseCount, tm, kGaPauseToken) : 1;
+        if (cnt > 0)
+            skg::thiscall<void>(a_TimeManagerResume, tm, kGaPauseToken);
+    }
 }
 
 // ---------------- Reset & Lifecycle ----------------
@@ -849,6 +856,38 @@ static void on_session_end()
 }
 LIFECYCLE_HOOK("adventure.session", lifecycle::kSessionEnd, -55, [](const lifecycle::Ctx&) { on_session_end(); }, false);
 
+// Populates or clears Host's local Quick Play invite state when Host is outside kScenario (BUG-1789 GAW-04).
+static void host_set_local_invite(const PeerInviteInfo* src, uint8_t origin_peer)
+{
+    if (!src || !src->raw_key.v[0]) {
+        g_host_adv = {};
+        return;
+    }
+    bool changed = !g_host_adv.active || g_host_adv.raw_key != src->raw_key || g_host_adv.mission != src->mission ||
+                   g_host_adv.title != src->title;
+    g_host_adv.active = true;
+    g_host_adv.raw_key = src->raw_key;
+    g_host_adv.mission = src->mission;
+    g_host_adv.title = src->title;
+    g_host_adv.have_local = has_local_adventure(src->raw_key);
+    if (changed && !in_scenario() && C.feed) {
+        std::string partner = C.sess ? C.sess->name_of(origin_peer) : "Partner";
+        std::string nm = g_host_adv.title.empty() ? (is_ru() ? "Приключение" : "Adventure") : g_host_adv.title;
+        if (g_host_adv.have_local) {
+            C.feed(is_ru() ? (partner + " начал приключение \"" + nm + "\" - нажмите F9 -> Войти в приключение")
+                           : (partner + " started adventure \"" + nm + "\" - press F9 -> Join Adventure"));
+        } else {
+            C.feed(is_ru() ? (partner + " начал приключение \"" + nm + "\" - откройте его в Быстрой игре")
+                           : (partner + " started adventure \"" + nm + "\" - open the same adventure in Quick Play"));
+        }
+        if (H)
+            H->log(M, SK_INFO,
+                   "adventure: host received guest(%u) invite raw=%08X/%08X mission=%08X/%08X title='%s' have_local=%d",
+                   (unsigned)origin_peer, g_host_adv.raw_key.v[0], g_host_adv.raw_key.v[2], g_host_adv.mission.v[0],
+                   g_host_adv.mission.v[2], g_host_adv.title.c_str(), (int)g_host_adv.have_local);
+    }
+}
+
 // When Host is outside kScenario, broadcasts the next active guest invite in g_peer_invites
 // (sending active=0 to that invite's owner), or broadcasts active=0 to all guests if none remain (BUG-1741).
 static void host_broadcast_fallback_invite()
@@ -864,6 +903,9 @@ static void host_broadcast_fallback_invite()
         inv.raw_key = next.raw_key;
         inv.mission = next.mission;
         inv.title = next.title;
+        host_set_local_invite(&next, skip_owner);
+    } else {
+        host_set_local_invite(nullptr, 0xFF);
     }
     wire::adventure::HostAdventure clear_inv;
     clear_inv.active = 0u;
@@ -1103,7 +1145,22 @@ static void host_start_fresh_run(void* pm, int32_t act, int32_t state, const cha
     wire::Key3 m = current_mission();
     if (!m.v[0] && !m.v[1] && !m.v[2])
         return;
-    g_host_journal.start_run(m, next_nonzero_nonce(g_run_nonce), act >= 0 ? (uint32_t)act : 0u);
+    uint32_t uact = act >= 0 ? (uint32_t)act : 0u;
+    g_host_journal.start_run(m, next_nonzero_nonce(g_run_nonce), uact);
+    // BUG-1789 (GAW-02): Seed goal_counts from live native act goal slots so mid-act leader handoff
+    // continues from actual progress (e.g. 2/3 -> 3/3) instead of starting from 0 and softlocking.
+    if (pm && act >= 0 && uact <= wire::adventure::kMaxAct) {
+        uint32_t slot_count = 0;
+        (void)goal_slot_ptr(pm, 0, &slot_count);
+        uint32_t limit = std::min<uint32_t>(slot_count, wire::adventure::kMaxGoalSlot + 1u);
+        for (uint32_t slot = 0; slot < limit; ++slot) {
+            if (uint8_t* gp = goal_slot_ptr(pm, slot)) {
+                int32_t cnt = skg::field<int32_t>(gp, 0x04);
+                if (cnt > 0)
+                    g_host_journal.seed_goal_count(uact, slot, (uint32_t)cnt);
+            }
+        }
+    }
     g_host_visitors.clear();
     g_host_actors_sent.clear();
     g_adv_anim_out.clear();
@@ -1780,6 +1837,7 @@ static bool SK_THISCALL h_PosseAddMember(void* posse, void* creature)
 
 static void SK_THISCALL h_OnLoseAlly(void* play, void* creature)
 {
+    g_lose_ally_calls++;
     if (o_OnLoseAlly)
         o_OnLoseAlly(play, creature);
     if (game::on_main() && !g_in_ability_mirror && play_full_enabled() && connected() && in_scenario() && creature) {
@@ -1992,15 +2050,39 @@ static void* scenario_object_combatant(void* obj, uint32_t noun, uint8_t& out_ki
     return nullptr;
 }
 
+// BUG-1789 (GAW-01): Mark a mirrored kill/destruction in g_buildings & g_local_bldg_deaths before
+// applying lethal damage or destroying the object so poll_building_deaths never echoes K_DEATH_DELTA(+1).
+static void mark_mirrored_object_dead(void* obj, uint32_t obj_id)
+{
+    if (obj) {
+        uint32_t ser = game::object_serial(obj);
+        if (ser) {
+            auto it = g_buildings.find(ser);
+            if (it != g_buildings.end()) {
+                it->second.dead_counted = true;
+                it->second.hp = 0.f;
+                if (obj_id == 0)
+                    obj_id = it->second.obj_id;
+            }
+        }
+    }
+    if (obj_id != 0) {
+        uint8_t& d = g_local_bldg_deaths[obj_id];
+        if (d < wire::adventure::kMaxDeaths)
+            d++;
+    }
+}
+
 static void kill_building_by_id(uint32_t obj_id, uint8_t want_deaths)
 {
     uint8_t& done = g_mirrored_bldg_deaths[obj_id];
     while (done < want_deaths) {
         struct Pick {
             uint32_t obj_id;
+            void* obj;
             void* comb;
             float hp;
-        } pick{obj_id, nullptr, 0.f};
+        } pick{obj_id, nullptr, nullptr, 0.f};
         game::for_each_object(
             [](void* obj, uint32_t noun, void* u) {
                 auto* p = static_cast<Pick*>(u);
@@ -2014,6 +2096,7 @@ static void kill_building_by_id(uint32_t obj_id, uint8_t want_deaths)
                     return true;
                 float hp = skg::field<float>(comb, 0x38);
                 if (hp > 0.f) {
+                    p->obj = obj;
                     p->comb = comb;
                     p->hp = hp;
                     return false;
@@ -2023,6 +2106,7 @@ static void kill_building_by_id(uint32_t obj_id, uint8_t want_deaths)
             &pick);
         if (!pick.comb)
             break;
+        mark_mirrored_object_dead(pick.obj, obj_id);
         callguard::Hold mirroring(g_in_prop_mirror);
         skg::Vector3 zero{0.f, 0.f, 0.f};
         skg::vcall<void>(pick.comb, 0x18 / 4, pick.hp + 100000.f, 0xFFFFFFFFu, 0, &zero, (void*)nullptr);
@@ -2263,6 +2347,7 @@ static void apply_prop_event_native(const ext::PropEvent& ev)
         void* obj = find_scenario_object_near(ev.obj_id, ev.class_id, ev.pos);
         if (!obj)
             return;
+        mark_mirrored_object_dead(obj, ev.obj_id);
         void* pw = game::cast(obj, kScenarioPowerupIface);
         if (pw && o_PowerupExplode) {
             o_PowerupExplode(pw, nullptr);
@@ -2281,8 +2366,10 @@ static void apply_prop_event_native(const ext::PropEvent& ev)
     }
     case ext::PROP_POWERUP: {
         void* obj = find_scenario_object_near(ev.obj_id, ev.class_id, ev.pos);
-        if (obj)
+        if (obj) {
+            mark_mirrored_object_dead(obj, ev.obj_id);
             game::destroy_instance(obj);
+        }
         break;
     }
     case ext::PROP_GATE_OPEN: {
@@ -2482,9 +2569,17 @@ static void apply_ability_fx_native(void* pm, const ext::AbilityFx& fx)
     }
     case ext::AB_POSSE_DISMISS: {
         void* target = find_creature_for_fx(fx.target_host_key, fx.class_id);
-        if (target && pm && o_OnLoseAlly) {
+        if (target) {
             callguard::Hold applying(g_adv_applying);
-            o_OnLoseAlly(pm, target);
+            // BUG-1789 (GAW-05): Remove target from local cPosseSimulator (posse list, pack flag, UI card)
+            // before/alongside OnLoseAlly so the dismissed ally does not leak in the local posse.
+            uint32_t before = g_lose_ally_calls;
+            if (a_PosseGet && a_PosseRemove && game::pack_member(target)) {
+                if (void* posse = skg::cdecl_call<void*>(a_PosseGet))
+                    skg::thiscall<void>(a_PosseRemove, posse, target, 1u, 0u);
+            }
+            if (g_lose_ally_calls == before && pm && o_OnLoseAlly)
+                o_OnLoseAlly(pm, target);
         }
         break;
     }
@@ -3064,6 +3159,10 @@ static void drain_adv_jobs_task(void*)
             if (comb && skg::readable(comb, 0x40)) {
                 float cur = skg::field<float>(comb, 0x38);
                 if (cur > 0.f) {
+                    uint32_t mh = 0;
+                    int32_t cls = -1;
+                    read_scenario_identity(obj, mh, cls);
+                    mark_mirrored_object_dead(obj, mh);
                     callguard::Hold mirroring(g_in_prop_mirror);
                     skg::Vector3 zero{0.f, 0.f, 0.f};
                     skg::vcall<void>(comb, 0x18 / 4, cur + 100000.f, 0xFFFFFFFFu, 0, &zero, (void*)nullptr);
@@ -3338,8 +3437,10 @@ static void host_relay_guest_invite(uint8_t origin_peer, const ext::Presence& ms
     if (!is_host() || !g_quick_join_fix || !g_guest_leader_fix || !C.sess)
         return;
     if (msg.active && msg.raw_key.v[0]) {
-        g_peer_invites[origin_peer] = {msg.raw_key, msg.mission, msg.title};
+        PeerInviteInfo& entry = g_peer_invites[origin_peer];
+        entry = {msg.raw_key, msg.mission, msg.title};
         if (!in_scenario()) {
+            host_set_local_invite(&entry, origin_peer);
             wire::adventure::HostAdventure inv;
             inv.active = 1u;
             inv.raw_key = msg.raw_key;
@@ -4110,7 +4211,8 @@ bool host_invite(std::string& title, bool& can_join)
 {
     title.clear();
     can_join = false;
-    if (!g_quick_join_fix || !connected() || !is_guest() || !g_host_adv.active)
+    // BUG-1789 (GAW-04): Allow Host (outside kScenario) as well as Guests to see and accept active partner invites.
+    if (!g_quick_join_fix || !connected() || in_scenario() || !g_host_adv.active)
         return false;
     title = g_host_adv.title;
     can_join = (game::mode_id() == modes::kMenu) && g_host_adv.have_local && a_ScenarioRequestReset && a_StateManagerGet;
@@ -4133,7 +4235,7 @@ bool join_host_adventure(std::string& err)
         err = "disabled by adventure.quick_join";
         return false;
     }
-    if (!connected() || !is_guest() || !g_host_adv.active) {
+    if (!connected() || !g_host_adv.active) {
         err = is_ru() ? "Никто сейчас не в приключении" : "No partner is currently in an adventure";
         return false;
     }
@@ -4263,6 +4365,8 @@ void tick(double now)
     }
 
     if (is_host() && g_quick_join_fix) {
+        if (g_host_adv.active)
+            g_host_adv = {};
         if (rk.v[0] && (!g_host_adv_sent.active || g_host_adv_sent.raw_key != rk || g_host_adv_sent.mission != mk)) {
             g_host_adv_sent.active = true;
             g_host_adv_sent.raw_key = rk;
@@ -4335,10 +4439,12 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_CreatureStun = H->sym("SporeCoop::CreatureStun");
     a_OnBefriend = H->sym("SporeCoop::ScenarioPlay_OnBefriend");
     a_PosseGet = H->sym("SporeCoop::cPosseSimulator_Get");
+    a_PosseRemove = H->sym("SporeCoop::cPosseSimulator_RemoveMember");
     a_OnAlly = H->sym("SporeCoop::ScenarioPlay_OnAlly");
     a_TimeManagerGet = H->sym("Simulator::cGameTimeManager::Get");
     a_TimeManagerPause = H->sym("Simulator::cGameTimeManager::Pause");
     a_TimeManagerResume = H->sym("Simulator::cGameTimeManager::Resume");
+    a_TimeManagerPauseCount = H->sym("Simulator::cGameTimeManager::GetPauseCount");
 
     if (uintptr_t a = H->sym("SporeCoop::ScenarioCreditGoal"))
         H->hook_create(M, (void*)a, (void*)h_CreditGoal, (void**)&o_CreditGoal);

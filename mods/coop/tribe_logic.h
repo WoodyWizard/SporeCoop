@@ -984,14 +984,72 @@ inline TrapSyncDecision decide_trap_sync(size_t live_count, bool& had_any)
     return {false, false};
 }
 
-// BUG-1718: Preconditions for Host Action 25 DomesticateAnimal validation.
+// BUG-1718 & BUG-1777 (TRIBE-07): Preconditions for Host Action 25 DomesticateAnimal validation.
+// Stock Spore species relation values: 4 = Friendly, 5 = Hostile (NEVER tameable!), 6 = Allied.
 constexpr float kMaxDomesticateOrderDist = 80.0f;
+inline bool is_domesticate_species_rel_ok(int species_rel)
+{
+    return species_rel == 4 || species_rel == 6;
+}
 inline bool can_domesticate_target(size_t valid_citizens, bool is_epic, int species_rel, float min_citizen_dist,
                                    float max_dist = kMaxDomesticateOrderDist)
 {
-    if (valid_citizens == 0 || is_epic || species_rel < 4)
+    if (valid_citizens == 0 || is_epic || !is_domesticate_species_rel_ok(species_rel))
         return false;
     return std::isfinite(min_citizen_dist) && min_citizen_dist >= 0.0f && min_citizen_dist <= max_dist;
+}
+enum class DomesticateAction : uint8_t {
+    Reject = 0,
+    WalkOnly = 1,       // >80m: allow DoAction(25) walk-to-tame without calling DomesticateAnimal yet
+    DomesticateNow = 2, // <=80m: call DomesticateAnimal and issue DoAction(25)
+};
+inline DomesticateAction decide_domesticate_order(size_t valid_citizens, bool is_epic, int species_rel,
+                                                  float min_citizen_dist,
+                                                  float max_dist = kMaxDomesticateOrderDist)
+{
+    if (valid_citizens == 0 || is_epic || !is_domesticate_species_rel_ok(species_rel) ||
+        !std::isfinite(min_citizen_dist) || min_citizen_dist < 0.0f)
+        return DomesticateAction::Reject;
+    return min_citizen_dist <= max_dist ? DomesticateAction::DomesticateNow : DomesticateAction::WalkOnly;
+}
+
+// BUG-1775 (TRIBE-02): A non-leader citizen can only safely take temporary tribe+0x11C leadership
+// if it is not holding a weapon/instrument tool (1..6, which triggers Citizen_GetAbility NULL+8)
+// and its +0xC28 cooldown vector already contains slot `ab_idx` (otherwise PlayAbility writes OOB).
+inline bool can_temp_lead_for_consequence(int held_tool, int ab_idx, size_t cd_vec_count)
+{
+    if (held_tool >= 1 && held_tool <= 6)
+        return false;
+    if (ab_idx < 0 || (size_t)ab_idx >= cd_vec_count)
+        return false;
+    return true;
+}
+
+// BUG-1778 (TRIBE-14): kCmdMoveTool rate gate: bypass 50ms intermediate Rotate throttle on final Drop (`is_final`).
+inline bool allow_move_tool_rx(double now, double last_rx, bool is_final, double min_gap = 0.05)
+{
+    if (is_final)
+        return true;
+    return !(now > 0.0 && now - last_rx < min_gap);
+}
+
+// BUG-1779 (VIS-12): Gate Tribe own_species SetSpecies swaps on model_baked == 1 (or -1 = no bake mgr),
+// falling back after `timeout_sec` so a species that never reports baked cannot stall forever.
+constexpr double kSpeciesBakeTimeoutSec = 10.0;
+inline bool species_bake_ready(int bake_state, double waited_sec, double timeout_sec = kSpeciesBakeTimeoutSec)
+{
+    if (bake_state != 0)
+        return true;
+    return std::isfinite(waited_sec) && waited_sec >= timeout_sec;
+}
+
+// BUG-1779 (VIS-17 / TRIBE-19): In Tribe Rivals, a Guest only hears relayed fire-pit party music
+// for their own village or an allied player's village (filtering unallied rivals and distant NPCs).
+inline bool allow_rivals_party_audio(uint8_t me, uint8_t village_owner, bool allied_with_owner)
+{
+    if (village_owner >= 4)
+        return false;
+    return village_owner == me || allied_with_owner;
 }
 
 // BUG-1719: Together-mode chief rescue requires a live partner member with positive health within 15 m.

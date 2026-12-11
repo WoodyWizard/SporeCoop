@@ -399,7 +399,7 @@ static void trade_tick(double now)
     g_last_trade = now;
     std::vector<std::pair<void*, uint8_t>> owned;
     for (auto& [city, o] : g_city_owner)
-        if (o != kShared && o != 0xFF)
+        if (city && o != kShared && o != 0xFF && game::listed(city))
             owned.push_back({city, o});
     int pairs = 0, gain = 0;
     auto economic = [](uint8_t p) { return role(p) == 2; };
@@ -408,8 +408,13 @@ static void trade_tick(double now)
     for (size_t i = 0; i < owned.size(); i++)
         for (size_t j = i + 1; j < owned.size() && pairs < 8; j++)
             if (owned[i].second != owned[j].second) {
-                if (riv && !rivals::allied(owned[i].second, owned[j].second))
-                    continue; // Rivals: only allied players earn cross-player trade payouts
+                if (riv) {
+                    if (!rivals::allied(owned[i].second, owned[j].second))
+                        continue; // Rivals: only allied players earn cross-player trade payouts
+                    // BUG-1781 (CIV-05): require a real live trade route (city+0x55C) in Civ Rivals
+                    if (!has_route(owned[i].first, owned[j].first) && !has_route(owned[j].first, owned[i].first))
+                        continue;
+                }
                 pairs++;
                 // an economic governor at either end doubles the pair (both: triple)
                 int g = kTradePerPair * (1 + economic(owned[i].second) + economic(owned[j].second));
@@ -604,9 +609,34 @@ static void movie_tick()
                  (g_fix_caption && g_caption_armed > 0 && C.sess->players().size() >= 2 ? " (or " + std::to_string((int)g_caption_wait) + " s)" : ""));
 }
 
-// BUG-0493: a guest's building for the city the host's own planner edits (a shared capital) is built
-// when that planner closes
-std::vector<HeldBuild> g_held_builds;
+// BUG-0493 / BUG-1783 (CIV-14): a guest's building for the city the host's own planner edits (a shared capital)
+// is built when that planner closes; stored with LiveRef + stage_epoch and purged on kPlayerLeave.
+std::vector<HeldBuild> g_held_builds; // kept for civ_internal.h linkage; active entries live in g_held_builds_safe
+struct HeldBuildSafe {
+    uint8_t from = 0;
+    game::LiveRef city_ref{};
+    uint32_t epoch = 0;
+    uint32_t noun = 0;
+    net::Vec3 pos{};
+    float paid = 0.0f;
+};
+static std::vector<HeldBuildSafe> g_held_builds_safe;
+void clear_held_builds()
+{
+    g_held_builds.clear();
+    g_held_builds_safe.clear();
+}
+size_t held_builds_count() { return g_held_builds_safe.size(); }
+PLAYER_STATE("civ.held_builds",
+             [](uint8_t id) {
+                 std::erase_if(g_held_builds_safe, [id](const HeldBuildSafe& h) { return h.from == id; });
+             },
+             [](uint8_t id) -> size_t {
+                 size_t n = 0;
+                 for (const auto& h : g_held_builds_safe)
+                     n += (h.from == id);
+                 return n;
+             });
 // BUG-0807: "the money is gone and the building disappears". A guest pays a building in its own planner (the shared
 // money), and the host builds the same one (CMD_BUILD). When the host's game cannot build it (no free slot left: the
 // host's own building took it in the same moment; the city is another player's now; its model is missing here), the
@@ -687,15 +717,39 @@ static bool hp_building(void* bl)
     uint32_t n = game::noun_id(bl);
     return type_for_noun(n) || n == kCityHallNoun;
 }
+static int16_t pack_quat_comp(float v)
+{
+    if (!std::isfinite(v))
+        return 0;
+    float c = std::max(-1.0f, std::min(1.0f, v));
+    return (int16_t)std::lround(c * 32767.0f);
+}
 static void host_send_building_hp(size_t ci, void* city, double now)
 {
     std::vector<void*> blds;
     for (void* bl : vec_of((uint8_t*)city + kCityBuildings))
         if (hp_building(bl) && blds.size() < 40)
             blds.push_back(bl);
+    std::vector<std::array<int16_t, 4>> rots(blds.size(), {0, 0, 0, 0});
     uint32_t h = 2166136261u;
-    for (void* bl : blds)
+    for (size_t i = 0; i < blds.size(); i++) {
+        void* bl = blds[i];
         h = (h ^ (uint32_t)(int)std::lround(F<float>(bl, kBuildingState + 4))) * 16777619u;
+        if (skg::readable(bl, kVRot + 16)) {
+            auto& q = F<float[4]>(bl, kVRot);
+            civ_rivals_logic::Quat4 rq{q[0], q[1], q[2], q[3]};
+            if (civ_rivals_logic::finite_quat(rq)) {
+                float norm = std::sqrt(rq.x * rq.x + rq.y * rq.y + rq.z * rq.z + rq.w * rq.w);
+                if (norm > 1e-4f) {
+                    float s = (rq.w < 0.0f) ? (-1.0f / norm) : (1.0f / norm);
+                    rots[i] = {pack_quat_comp(rq.x * s), pack_quat_comp(rq.y * s), pack_quat_comp(rq.z * s),
+                               pack_quat_comp(rq.w * s)};
+                    h = (h ^ (uint32_t)(uint16_t)rots[i][0] ^ ((uint32_t)(uint16_t)rots[i][1] << 16)) * 16777619u;
+                    h = (h ^ (uint32_t)(uint16_t)rots[i][2] ^ ((uint32_t)(uint16_t)rots[i][3] << 16)) * 16777619u;
+                }
+            }
+        }
+    }
     auto& last = g_hp_sent[city];
     if (last.first == h && now - last.second < 3.0)
         return;
@@ -710,6 +764,16 @@ static void host_send_building_hp(size_t ci, void* city, double now)
         w.u32(game::noun_id(bl));
         w.f32(bp.x); w.f32(bp.y); w.f32(bp.z);
         w.f32(F<float>(bl, kBuildingState + 4));
+    }
+    // BUG-1782 (CIV-07): optional backward-compatible building orientation tail (ROT1 + n * 4 * i16)
+    if (!blds.empty() && w.size() + 4 + blds.size() * 8 <= g_chunk_budget) {
+        w.u32(civ_rivals_logic::kPlannerRotMagic);
+        for (const auto& rq : rots) {
+            w.u16((uint16_t)rq[0]);
+            w.u16((uint16_t)rq[1]);
+            w.u16((uint16_t)rq[2]);
+            w.u16((uint16_t)rq[3]);
+        }
     }
     for (auto& pl : C.sess->players())
         if (pl.id != 0)
@@ -852,17 +916,21 @@ LIFECYCLE_STATE("civ.hv_birth", lifecycle::kSession | lifecycle::kWorld, nullptr
 
 void host_tick(double now)
 {
-    if (!g_held_builds.empty() && !planner_city()) {
-        auto held = std::move(g_held_builds);
-        g_held_builds.clear();
-        auto cities = all_cities();
+    if (!g_held_builds_safe.empty() && !planner_city()) {
+        auto held = std::move(g_held_builds_safe);
+        g_held_builds_safe.clear();
+        uint32_t cur_epoch = game::stage_epoch(modes::kCiv);
         for (auto& h : held) {
-            bool listed = std::find(cities.begin(), cities.end(), h.city) != cities.end();
+            void* live_city = (h.epoch == cur_epoch) ? game::live(h.city_ref) : nullptr;
+            bool listed = live_city && city_listed(live_city);
             void* b = nullptr;
             if (listed) {
-                g_build_from = h.from;
-                b = build_in_city(h.city, h.noun, h.pos, false);
-                g_build_from = -1;
+                uint8_t co = owner_of_city(live_city);
+                if (co == h.from || co == kShared) {
+                    g_build_from = h.from;
+                    b = build_in_city(live_city, h.noun, h.pos, false);
+                    g_build_from = -1;
+                }
             }
             if (!b && listed && type_for_noun(h.noun) != 0) {
                 float cap = civ_rivals_logic::catalog_max_building_cost(h.noun);
@@ -1638,7 +1706,9 @@ void host_command(uint8_t from, net::Reader& r)
             civ_rivals::host_broadcast_assign_now();
         } else {
             if (planner_holds(city)) {
-                g_held_builds.push_back({from, city, noun, p, safe_paid});
+                game::LiveRef cref = game::live_ref(city, 0x018C43E8u);
+                if (cref && g_held_builds_safe.size() < 64)
+                    g_held_builds_safe.push_back({from, cref, game::stage_epoch(modes::kCiv), noun, p, safe_paid});
                 g_n.planner_held++;
                 g_n.cmds_done++;
                 return;
@@ -1719,8 +1789,10 @@ void host_command(uint8_t from, net::Reader& r)
         if (kind == 6 && direct_guest && !civlogic::can_pay(civ_rivals::civ_money(pc), real_price)) {
             refused = true;
         } else {
+            extern void* g_buy_capture_city;
             civ_wallet::PayAs pay((kind == 6 && !riv) ? from : -1); // BUG-1468: Together own-money; Rivals uses pc directly
             float money = direct_guest ? civ_rivals::civ_money(pc) : thiscall<float>(a_GetMoney, pc);
+            g_buy_capture_city = nullptr;
             {
                 CaptureForHold cap_hold(from); // BUG-1728: SEH-safe CALL_GUARD-paired g_capture_for hold
                 if (kind == 6)
@@ -1728,18 +1800,22 @@ void host_command(uint8_t from, net::Reader& r)
                 else
                     h_Capture(city, pol_of(pc), type, 0, 0, 0);
             }
+            bool bought = (pol_of(city) == pol_of(pc)) || (g_buy_capture_city == city);
+            g_buy_capture_city = nullptr;
             if (kind == 6 && direct_guest) {
                 float after = civ_rivals::civ_money(pc);
-                if (pol_of(city) == pol_of(pc)) {
-                    // BUG-1555: native SpendMoney refills NPC budgets on mIsPlayer==0 civs; deduct mWealth directly.
+                if (bought) {
+                    // BUG-1555 / BUG-1780 (CIV-02): native SpendMoney refills NPC budgets on mIsPlayer==0 civs and
+                    // cinematic City-Buy delays ChangeOwner; charge mWealth immediately when h_Capture accepted it.
                     if (after >= money - 0.5f && real_price > 0.0f)
                         civ_rivals::host_spend_civ_money(pc, real_price);
+                    civ_rivals::host_broadcast_assign_now();
                 } else {
                     refused = after >= money - 0.5f;
                 }
             } else {
                 // (the owner changes when the capture's cinematic ends: a purchase that took spent the money)
-                refused = kind == 6 && pol_of(city) != pol_of(pc) && thiscall<float>(a_GetMoney, pc) >= money;
+                refused = kind == 6 && !bought && thiscall<float>(a_GetMoney, pc) >= money;
             }
         }
         if (refused) {

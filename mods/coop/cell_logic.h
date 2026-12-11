@@ -393,6 +393,12 @@ inline const char* kill_word(bool again, bool alive, bool knocked_out)
 // tiles are tiny: thousands of entries, the stack is overwritten up to its top (0xC0000005 at 0x00E5FA50).
 // `vb`: Simulator::Cell::ViewBoxes (12 floats), `sizes`: the game's tile size table (>= 16 levels).
 inline int level_of_food(int food) { return food >= 1000 ? 10 : food < 0 ? 1 : 1 + food / 100; }
+// BUG-1771 (EARLY-03): GetScaleDifference (0xE57400) formula clamp(other_level - self_level + 2, 0, 4).
+inline int scale_diff_levels(int self_level, int other_level)
+{
+    int d = other_level - self_level + 2;
+    return d < 0 ? 0 : d > 4 ? 4 : d;
+}
 inline double active_tiles(int base, int food, float world_scale, const float* vb, const float* sizes, int n_sizes)
 {
     if (!vb || !sizes || !(world_scale > 0.f) || !std::isfinite(world_scale))

@@ -89,8 +89,13 @@ static void SK_THISCALL h_LaunchSuperweapon(void* city, int sw_type, const float
     if (ci < 0)
         return;
     net::Vec3 pt = target ? net::Vec3{target[0], target[1], target[2]} : city_pos(city);
-    if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z))
+    float ptf[3] = {pt.x, pt.y, pt.z};
+    if (!civ_rivals_logic::valid_superweapon_target(sw_type, ptf)) {
         pt = city_pos(city);
+        ptf[0] = pt.x; ptf[1] = pt.y; ptf[2] = pt.z;
+        if (!civ_rivals_logic::valid_superweapon_target(sw_type, ptf))
+            return;
+    }
     net::Writer w;
     w.u16(0); w.u8(kSwFxChunk); w.u8(0);
     w.u8((uint8_t)ci);
@@ -131,7 +136,7 @@ void guest_sw_fx(net::Reader& r)
 {
     uint8_t ci = r.u8(), sw_type = r.u8();
     float pt[3] = {r.f32(), r.f32(), r.f32()};
-    if (!r.ok() || sw_type > 11 || !std::isfinite(pt[0]) || !std::isfinite(pt[1]) || !std::isfinite(pt[2]))
+    if (!r.ok() || !civ_rivals_logic::valid_superweapon_target((int)sw_type, pt))
         return;
     if (!is_guest() || local_play() || game::mode_id() != modes::kCiv)
         return;
@@ -736,12 +741,22 @@ static void release_copy(Shot& s)
     g_n.shot_released++;
 }
 
+void clear_shots_in()
+{
+    if (game::mode_id() == modes::kCiv && nm() && a_ToolMouseUp && a_ToolMgrGet) {
+        for (auto& [k, s] : g_shots_in)
+            if (!s.released)
+                release_copy(s);
+    }
+    g_shots_in.clear();
+}
+
 void guest_fire(double now)
 {
     shots_log(now);
     tribe_count_log(now);
     if (!a_FireTool || !a_ToolMgrGet || local_play()) {
-        g_shots_in.clear();
+        clear_shots_in();
         return;
     }
     std::vector<Shot*> due;

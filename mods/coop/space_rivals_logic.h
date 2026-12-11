@@ -129,7 +129,8 @@ inline bool is_suitable_emigration_planet(const CandidatePlanet& c, uint32_t hos
         return false;
     if (c.star_owned || c.star_is_home)
         return false;
-    if (c.star_type < 2 || c.star_type > 6) // reject black hole (0), galactic core (1), proto-disks
+    // BUG-1788 (SPACE-11): StarType 4..16 are real stars (incl. binary stars 7..12); reject core (1), black hole (2), proto-disk (3).
+    if (c.star_type < 4 || c.star_type > 16)
         return false;
     if (c.planet_type < 2) // reject asteroid belts (0) and gas giants (1)
         return false;

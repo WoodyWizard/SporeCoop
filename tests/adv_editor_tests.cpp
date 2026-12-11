@@ -1031,6 +1031,93 @@ static void test_v0873_bug1739_1740_editor_hardening()
     }
 }
 
+static void test_v0875_bug1790_ops_since_contiguity_and_testplay_flush()
+{
+    using namespace adv_editor;
+    using namespace wire::adv_editor;
+    using namespace adv_editor_ext;
+
+    wire::Key3 dk = mk_key(0x55667788u, 0x030BDEE3u, 0x408A0000u);
+
+    // 1. BUG-1790 (GAW-10): HostEditor::bump_rev_snapshot_only & strict ops_since contiguity
+    {
+        HostEditor h;
+        h.start_session(dk, 0x99u, 2, 0, mk_key(1, 2, 3), {});
+
+        OpData op;
+        op.kind = OP_SET_CAPTAIN;
+        OpApplied applied;
+        OpReject reject;
+        for (uint32_t i = 1; i <= 3; i++) {
+            op.key = mk_key(100 + i, 2, 3);
+            CHECK(h.apply_op(0, i, op, 1.0 + i, applied, reject));
+        }
+        CHECK(h.state.rev == 3u);
+
+        std::vector<OpApplied> delta;
+        CHECK(h.ops_since(1, delta));
+        CHECK(delta.size() == 2 && delta[0].rev == 2 && delta[1].rev == 3);
+        CHECK(h.ops_since(3, delta) && delta.empty());
+
+        // Out-of-band rev bump (resource blob reload) clears op_log -> forces full snapshot
+        h.bump_rev_snapshot_only();
+        CHECK(h.state.rev == 4u && h.op_log.empty());
+        CHECK(!h.ops_since(3, delta));
+        CHECK(h.ops_since(4, delta) && delta.empty());
+
+        // Subsequent op at rev=5 allows delta from rev=4, still rejects pre-bump rev=3
+        op.key = mk_key(105, 2, 3);
+        CHECK(h.apply_op(0, 5, op, 6.0, applied, reject));
+        CHECK(h.state.rev == 5u);
+        CHECK(h.ops_since(4, delta) && delta.size() == 1 && delta[0].rev == 5u);
+        CHECK(!h.ops_since(3, delta));
+
+        // Direct contiguity guard: rev hole in op_log ([1, 2, 4] with state.rev=4) must fail and clear out
+        HostEditor h2;
+        h2.start_session(dk, 0x9Au, 1, 0, mk_key(1, 2, 3), {});
+        for (uint32_t i = 1; i <= 3; i++) {
+            op.key = mk_key(200 + i, 2, 3);
+            CHECK(h2.apply_op(0, i, op, 1.0 + i, applied, reject));
+        }
+        h2.state.rev = 4; // simulate out-of-band bump that left a hole
+        OpApplied a4 = applied;
+        a4.rev = 4;
+        h2.op_log.push_back(a4);
+        h2.op_log.erase(h2.op_log.begin() + 2); // now revs are [1, 2, 4]
+        CHECK(!h2.ops_since(1, delta) && delta.empty());
+
+        // Truncated tail ([1, 2] while state.rev == 4) must also fail and clear out
+        h2.op_log.pop_back();
+        CHECK(!h2.ops_since(1, delta) && delta.empty());
+    }
+
+    // 2. BUG-1790 (GAW-07): >15 KB BLOB_RESOURCE flushes completely on Test Play without truncation
+    {
+        PacedBlobQueue q;
+        std::vector<uint8_t> big(40u * 1024u); // 40 KiB (> 42 chunks at 960 B each)
+        for (size_t i = 0; i < big.size(); i++)
+            big[i] = (uint8_t)((i * 31u + 7u) & 0xFFu);
+        auto chunks = split_blob(dk, 0x77u, 1u, BLOB_RESOURCE, 0u, big);
+        CHECK(chunks.size() > 16u);
+        q.enqueue(1u, chunks);
+
+        // Unbounded Test Play flush sends ALL chunks in one pass
+        std::vector<BlobChunk> flushed;
+        size_t n = q.drain_peer(
+            1u, (size_t)kMaxBlobChunks * 2u, []() { return true; },
+            [&](const BlobChunk& c) { flushed.push_back(c); });
+        CHECK(n == chunks.size() && q.empty());
+
+        MultiBlobAssembler rx;
+        std::vector<uint8_t> out;
+        bool done = false;
+        for (const auto& c : flushed)
+            if (rx.push(0u, c, out))
+                done = true;
+        CHECK(done && out == big);
+    }
+}
+
 int main()
 {
     test_family_gating();
@@ -1047,6 +1134,7 @@ int main()
     test_editor_ext_blob_sync_and_wire();
     test_multi_blob_assembler_echo_and_hardening();
     test_v0873_bug1739_1740_editor_hardening();
+    test_v0875_bug1790_ops_since_contiguity_and_testplay_flush();
     printf("adv_editor_tests: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

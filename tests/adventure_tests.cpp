@@ -1193,6 +1193,97 @@ static void test_v0873_bug1737_1738_1740_ga_play()
     }
 }
 
+static void test_v0875_bug1789_1790_ga_and_editor_ext()
+{
+    using namespace adventure;
+    wire::Key3 mission = {{0xAA11BB22u, 0x030BDEE3u, 0x408A0000u}};
+
+    // 1. BUG-1789 (GAW-02): HostJournal::seed_goal_count prevents mid-act leader handoff goal softlock
+    {
+        HostJournal hj;
+        // Inactive journal ignores seed
+        hj.seed_goal_count(1, 0, 2);
+        CHECK(hj.goal_counts.empty());
+
+        hj.start_run(mission, 0x777u, 1);
+        hj.seed_goal_count(1, 0, 2);
+        hj.seed_goal_count(1, 0, 1); // never downgrades higher seeded count
+        CHECK(hj.goal_counts[HostJournal::goal_key(1, 0)] == 2u);
+
+        // Out-of-bounds act/slot ignored, oversized count clamped
+        hj.seed_goal_count(wire::adventure::kMaxAct + 1, 0, 1);
+        hj.seed_goal_count(1, wire::adventure::kMaxGoalSlot + 1, 1);
+        hj.seed_goal_count(1, 2, wire::adventure::kMaxGoalCount + 50);
+        CHECK(hj.goal_counts[HostJournal::goal_key(1, 2)] == wire::adventure::kMaxGoalCount);
+
+        // Delta +1 on seeded 2/3 completes to 3/3 instead of stalling at 1/3
+        wire::adventure::GoalData g;
+        g.act = 1;
+        g.slot = 0;
+        g.required = 3;
+        const JournalEntry* e1 = hj.commit_goal_delta(g, 1);
+        CHECK(e1 != nullptr && e1->goal.count == 3u);
+        // Further +1 past required=3 is ignored
+        CHECK(hj.commit_goal_delta(g, 1) == nullptr);
+        // Uncredit (-1) drops cleanly from 3 -> 2
+        const JournalEntry* e2 = hj.commit_goal_delta(g, -1);
+        CHECK(e2 != nullptr && e2->kind == EntryKind::GoalUncredit && e2->goal.count == 2u);
+    }
+
+    // 2. BUG-1790 (GAW-08): EdPresence optional trailing prev_draft_key wire compatibility & migration
+    {
+        wire::Key3 old_dk = {{0x00000000u, 0x00000000u, 0x00000000u}};
+        wire::Key3 new_dk = {{0x12345678u, 0x030BDEE3u, 0x408A0000u}};
+
+        // Legacy 13-byte EdPresence (no trailing prev_draft_key)
+        adv_editor_ext::EdPresence legacy;
+        legacy.draft_key = new_dk;
+        legacy.active = 1u;
+        net::Writer w_old;
+        legacy.write(w_old);
+        CHECK(w_old.data.size() == 13u);
+
+        adv_editor_ext::EdPresence decoded_old;
+        net::Reader r_old(w_old.data.data(), w_old.data.size());
+        CHECK(decoded_old.read(r_old));
+        CHECK(decoded_old.draft_key == new_dk && decoded_old.active == 1u && !decoded_old.has_prev_draft_key);
+
+        // New 25-byte EdPresence carrying prev_draft_key migration hint
+        adv_editor_ext::EdPresence mig;
+        mig.draft_key = new_dk;
+        mig.active = 1u;
+        mig.has_prev_draft_key = true;
+        mig.prev_draft_key = old_dk;
+        net::Writer w_mig;
+        mig.write(w_mig);
+        CHECK(w_mig.data.size() == 25u);
+
+        adv_editor_ext::EdPresence decoded_mig;
+        net::Reader r_mig(w_mig.data.data(), w_mig.data.size());
+        CHECK(decoded_mig.read(r_mig));
+        CHECK(decoded_mig.draft_key == new_dk && decoded_mig.active == 1u);
+        CHECK(decoded_mig.has_prev_draft_key && decoded_mig.prev_draft_key == old_dk);
+
+        // Older 0.8.7.4 decoder reading only first 13 bytes still succeeds cleanly
+        net::Reader r_compat(w_mig.data.data(), w_mig.data.size());
+        wire::Key3 compat_dk = wire::get_key(r_compat);
+        uint8_t compat_active = r_compat.u8();
+        CHECK(r_compat.ok() && compat_dk == new_dk && compat_active == 1u);
+
+        // 3-4p Guest Leader Save migration keeps all guests in one group under Guest Leader 1
+        PeerElection el;
+        wire::Key3 unsaved_ek = {{0xED000001u, 0u, 0u}};
+        el.join(1, unsaved_ek);
+        el.join(2, unsaved_ek);
+        el.join(3, unsaved_ek);
+        CHECK(el.leader_of(unsaved_ek) == 1);
+        el.migrate_group(unsaved_ek, new_dk);
+        CHECK(el.members_of(unsaved_ek).empty());
+        auto members = el.members_of(new_dk);
+        CHECK(members.size() == 3 && el.leader_of(new_dk) == 1);
+    }
+}
+
 int main()
 {
     test_marker_sig();
@@ -1213,6 +1304,7 @@ int main()
     test_ext_wire_codecs();
     test_v0871_pause_compat_echo_and_finiteness();
     test_v0873_bug1737_1738_1740_ga_play();
+    test_v0875_bug1789_1790_ga_and_editor_ext();
     printf(g_fail ? "adventure_tests: FAILED (%d)\n" : "adventure_tests: ALL OK\n", g_fail);
     return g_fail ? 1 : 0;
 }

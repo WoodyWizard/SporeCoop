@@ -810,6 +810,10 @@ static void tool_buy(uint8_t from, const net::Vec3& pos, uint32_t st)
             if (!f->riv && !player)
                 return;
             if (f->riv && f->want_tribe) {
+                // BUG-1777 (TRIBE-10): Require tool shack to belong to sender's own tribe (+0x1F8 == want_tribe)
+                // so neighboring NPC/rival shacks within 80 m are never hijacked/teleported for 0 food.
+                if (!skg::readable(t, 0x1FC) || field<void*>(t, 0x1F8) != f->want_tribe)
+                    return;
                 net::Vec3 trp{};
                 if (!game::object_position(f->want_tribe, trp) || net::dist(tp, trp) > 80.f)
                     return;
@@ -970,8 +974,11 @@ static void bundle_remove(void* b)
 {
     if (!a_RemoveBundles || IsBadReadPtr(b, 0x138) || game::noun_id(b) != kBundleNoun || !game::object_alive(b))
         return;
+    void* mgr = bundle_mgr();
+    if (!mgr)
+        return; // CORE-11: guard null cBundleManager before RemoveBundles thiscall
     float amt = field<float>(b, 0x134);
-    thiscall<float>(a_RemoveBundles, bundle_mgr(), amt > 0 ? amt : 1.f, (void*)nullptr, b); // the bundle alone: destroyed
+    thiscall<float>(a_RemoveBundles, mgr, amt > 0 ? amt : 1.f, (void*)nullptr, b); // the bundle alone: destroyed
     g_bundles_removed++;
 }
 // BUG-0684 (docs/re/tribe.md#tribe-carried-bundles): the carried-bundle rules below assume that the guest's tribe members are

@@ -570,8 +570,18 @@ struct HostEditor {
         return chunks;
     }
 
-    // If `last_rev` is reachable in `op_log`, returns the exact delta ops after `last_rev`; else returns false (caller
-    // should send a full chunked snapshot).
+    // Bumps rev out-of-band (e.g. after full cScenarioResource blob reload) and clears op_log so
+    // ops_since never returns non-contiguous deltas across the reload boundary (BUG-1790).
+    void bump_rev_snapshot_only()
+    {
+        if (!active())
+            return;
+        state.rev++;
+        op_log.clear();
+    }
+
+    // If `last_rev` is reachable contiguously in `op_log` up to `state.rev`, returns the exact delta ops
+    // after `last_rev`; else returns false (caller should send a full chunked snapshot).
     bool ops_since(uint32_t last_rev, std::vector<wire::adv_editor::OpApplied>& out) const
     {
         out.clear();
@@ -583,9 +593,21 @@ struct HostEditor {
             return false;
         if (op_log.front().rev > last_rev + 1)
             return false;
-        for (const auto& a : op_log)
-            if (a.rev > last_rev)
-                out.push_back(a);
+        uint32_t expected_rev = last_rev + 1;
+        for (const auto& a : op_log) {
+            if (a.rev <= last_rev)
+                continue;
+            if (a.rev != expected_rev) {
+                out.clear();
+                return false;
+            }
+            out.push_back(a);
+            expected_rev++;
+        }
+        if (expected_rev != state.rev + 1) {
+            out.clear();
+            return false;
+        }
         return true;
     }
 

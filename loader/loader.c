@@ -54,6 +54,11 @@ static void apply_pending(void)
     while (n > 0 && seps < 2) /* ...\SPORE\SporebinEP1\steam_api.dll -> ...\SPORE */
         if (root[--n] == L'\\' || root[n] == L'/')
             seps++;
+    if (seps < 2)
+        return;
+    /* BUG-1792 (CORE-08): D:\SporebinEP1\steam_api.dll -> D:\ so sc_lock_name() matches autoupdate.cpp / setup */
+    if (n == 2 && root[1] == L':')
+        root[n++] = L'\\';
     root[n] = 0;
     sc_apply_pending(root, 1);
 }

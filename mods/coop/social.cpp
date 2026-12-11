@@ -1486,9 +1486,9 @@ static void host_engage(uint8_t from, uint16_t id, int pack_limit)
         for (auto it = g_games.begin(); it != g_games.end();)
             it = (it->first.first == from && it->first.second != id) ? g_games.erase(it) : std::next(it);
     }
-    // BUG-1652: prevent two players socializing on the same NPC from fighting over animations/prompts or softlocking.
+    // BUG-1652 / BUG-1772 (EARLY-05): prevent two players socializing on the same NPC from fighting over animations/prompts or softlocking.
     for (const auto& [k, og] : g_games) {
-        if (k.second == id && k.first != from && !og.prompts.empty() && now - og.last < kEngageTime) {
+        if (k.second == id && k.first != from && now - og.last < kEngageTime) {
             send_result(id, from, false, 0, 0);
             return;
         }
@@ -1612,10 +1612,23 @@ static void host_act(uint8_t from, uint16_t id, uint32_t type, uint32_t guest_ke
         send_result(id, from, false, 0, 0);
         return;
     }
+    double now = H->time_seconds();
+    // BUG-1772 (EARLY-05): enforce Host native social lock and 3-4p Guest mutex in host_act too.
+    if (host_is_socializing_with(c, now)) {
+        g_refused++;
+        send_result(id, from, false, 0, 0);
+        return;
+    }
+    for (const auto& [k, og] : g_games) {
+        if (k.second == id && k.first != from && now - og.last < kEngageTime) {
+            g_refused++;
+            send_result(id, from, false, 0, 0);
+            return;
+        }
+    }
     int pi = pup ? ability_by_type(pup, type) : -1;
     if (pup) // the host sees the guest perform it
         play_ability(pup, pi);
-    double now = H->time_seconds();
     auto gi = g_games.find({from, id});
     if (gi != g_games.end() && !gi->second.prompts.empty()) { // BUG-0525: an answer to a prompt
         Game& g = gi->second;
@@ -1656,6 +1669,12 @@ static void host_act(uint8_t from, uint16_t id, uint32_t type, uint32_t guest_ke
         if (g_pending.empty())
             H->run_outside_frame(pending_task, nullptr);
         g_pending.push_back({from, id, won_recruit});
+        return;
+    }
+    // BUG-1772 (EARLY-05): refuse promptless fallback unless this creature genuinely has no prompts (must K_ENGAGE first).
+    if (!pick_prompts(c).empty()) {
+        g_refused++;
+        send_result(id, from, false, 0, 0);
         return;
     }
     Game& g = g_games[{from, id}];

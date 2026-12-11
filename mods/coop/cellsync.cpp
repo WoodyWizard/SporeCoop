@@ -13,7 +13,12 @@ int dna_own_cell_spend(uint8_t id, int spent, int host_spent, int max_spent);
 void feed(const std::string& s);
 }
 
+namespace own_progress {
+int live_cell_food(uint8_t id); // BUG-1771 (EARLY-03)
+}
+
 namespace cellsync {
+int rivals_reported_food(uint8_t id); // cell_rivals.cpp (BUG-1771 EARLY-03)
 
 const SkHost* H;
 SkMod* M;
@@ -551,7 +556,17 @@ bool spawn_spot(net::Vec3* at, float* dist, bool helper, float old_dx, float old
 {
     uint8_t* a = avatar();
     uint8_t* hc = g_fix_spawn_slots && is_guest() && C.sess ? puppet_cell(0) : nullptr;
-    if (a && hc && !(helper && guest_knocked_out(0))) {
+    bool host_helper_ok = true;
+    if (helper && hc && C.sess) {
+        // BUG-1771 (EARLY-04): exclude Host anchor when Host is KO'd, at War, or a recent FF attacker.
+        double now = H ? H->time_seconds() : 0.0;
+        auto ff_it = g_recent_ff_attacker.find(0);
+        double ff_at = ff_it != g_recent_ff_attacker.end() ? ff_it->second : -1.0;
+        host_helper_ok = cell_logic::can_partner_revive(true, guest_knocked_out(0),
+                                                        rivals::at_war(C.sess->my_id(), 0), now, ff_at,
+                                                        g_fix_ko_revive_filter);
+    }
+    if (a && hc && host_helper_ok) {
         net::Vec3 h = pos_of(hc);
         float dx, dy;
         cell_logic::player_spawn_offset(C.sess->my_id(), 4.f, &dx, &dy);
@@ -1146,9 +1161,9 @@ static void symbiosis_tick(double now)
     g_last_regen = now;
     int hp = F<int>(a, kHp);
     // the session setting cell.regen (live, the host's): off = no health from a partner nearby, as in a solo game
-    // WP-R2 (BUG-1546, 11.1 / 11.3.1): Symbiosis proximity regen is Together-only
+    // WP-R2 (BUG-1546, 11.1 / 11.3.1) / BUG-1771 (EARLY-04): Symbiosis proximity regen is Together-only and requires a helper (non-KO, non-FF) partner
     if (!rivals_active() && (!g_regen_setting || settings::on(settings::kCellRegen)) && hp > 0 && hp < 6 &&
-        !nearest_partner(12.f).empty()) {
+        !nearest_partner(12.f, nullptr, nullptr, true).empty()) {
         F<int>(a, kHp) = hp + 1;
         if (a_Rollover && F<uint32_t>(a, 0x248))
             skg::cdecl_call<void>(a_Rollover, a, hp);
@@ -1991,8 +2006,13 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             } else if (c && alive) {
                 int ct = -1, ait = -1;
                 if (res_types(c, &ct, &ait)) {
-                    int sdiff = (pc && a_ScaleDiff) ? skg::cdecl_call<int>(a_ScaleDiff, pc, c)
-                                                    : (F<int>(c, kLevel) - (pc ? F<int>(pc, kLevel) : 0) + 2);
+                    // BUG-1771 (EARLY-03): use Guest's actual Cell level in Cell Rivals / Own Progress so Host does not
+                    // reject legal swallows when Guest's level differs from Host's puppet level.
+                    int remote_lvl = remote_level_for(from);
+                    int sdiff = (remote_lvl >= 0)
+                                    ? cell_logic::scale_diff_levels(remote_lvl, F<int>(c, kLevel))
+                                    : ((pc && a_ScaleDiff) ? skg::cdecl_call<int>(a_ScaleDiff, pc, c)
+                                                           : cell_logic::scale_diff_levels(pc ? F<int>(pc, kLevel) : 0, F<int>(c, kLevel)));
                     gone_ok = cell_logic::act_gone_target_valid(alive, F<uint8_t>(c, kInvuln) != 0,
                                                                 F<uint8_t>(c, 0x17C) != 0, ct, ait, sdiff, F<int>(c, kHp));
                 }
@@ -2423,14 +2443,29 @@ bool food_total(int& food)
     return true;
 }
 
-// BUG-1469 (own progress, from PR #209): a guest's own food back after a copy of the host's world opened, or banked meals
-// released (cell.level_together). Through the game's AddFoodPoints by the difference (the level changes run as for a
-// meal), in the cell step, not counted as an own meal (the food guard: not paced, not clipped, not sent)
-bool set_food_total(int food, int plant)
+// BUG-1771 (EARLY-03): remote player's actual Cell level (+0x358) in Rivals / Own Progress (-1 = use Host's level).
+int remote_level_for(uint8_t id)
+{
+    if (!in_cell() || id >= 8)
+        return -1;
+    if (rivals_active()) {
+        int food = rivals_reported_food(id);
+        return food >= 0 ? cell_logic::level_of_food(food) : -1;
+    }
+    if (own_progress::active()) {
+        int food = own_progress::live_cell_food(id);
+        return food >= 0 ? cell_logic::level_of_food(food) : -1;
+    }
+    return -1;
+}
+
+// BUG-1469 / BUG-1771 (EARLY-02): restore Cell food total and optional spent DNA atomically inside food_in_step
+// right after o_AddFood so DNAForFood(food) matches the restored food when clamping spent (no 0-food clamp dupe).
+bool set_food_and_spent(int food, int spent, int plant)
 {
     if (!(in_cell() && S() && avatar()))
         return false;
-    food_in_step([food, plant] {
+    food_in_step([food, spent, plant] {
         uint8_t* s = S();
         if (!s)
             return;
@@ -2459,11 +2494,22 @@ bool set_food_total(int food, int plant)
             }
         }
         F<int32_t>(s, 0x20) = std::clamp(want_plant, 0, std::max(0, F<int32_t>(s, 0x1C)));
-        if (diff != 0 || F<int32_t>(s, 0x20) != cur_plant)
-            H->log(M, SK_INFO, "cell: own food set to %d plant=%d (%+d, own progress BUG-1469/BUG-1686/BUG-1706)",
-                   F<int32_t>(s, 0x1C), F<int32_t>(s, 0x20), diff);
+        if (spent >= 0) {
+            int next = cell_logic::clamp_spent(spent, dna_for_food_now(), g_fix_dna_nonneg);
+            if (next != spent)
+                g_dna_clamped++;
+            F<int32_t>(s, 0x2C) = next;
+        }
+        if (diff != 0 || F<int32_t>(s, 0x20) != cur_plant || spent >= 0)
+            H->log(M, SK_INFO, "cell: own food set to %d plant=%d spent=%d (%+d, BUG-1469/BUG-1706/BUG-1771)",
+                   F<int32_t>(s, 0x1C), F<int32_t>(s, 0x20), F<int32_t>(s, 0x2C), diff);
     });
     return true;
+}
+
+bool set_food_total(int food, int plant)
+{
+    return set_food_and_spent(food, -1, plant);
 }
 
 // BUG-0351 diagnostics: what the cell editor's DNA budget is made of. The game's request (0xE59800)

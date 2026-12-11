@@ -1212,7 +1212,7 @@ static void send_snapshot(uint8_t reply_to)
 
 static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
 {
-    if (spaceext::rivals()) {
+    if (spaceext::rivals() || spacerivals::active()) { // BUG-1786 (SPACE-20)
         g_skipped_rivals++;
         return;
     }
@@ -1393,7 +1393,7 @@ static void tick(double now)
     }
     if (g_kept_away && (!g_in.empty() || !g_ops_in.empty()) && !g_in_task)
         schedule(); // back in Space: the partners' changes kept meanwhile (BUG-0544 / BUG-1733)
-    if (spaceext::rivals()) {
+    if (spaceext::rivals() || spacerivals::active()) { // BUG-1786 (SPACE-20)
         g_out.clear();
         return;
     }
@@ -1452,7 +1452,7 @@ static std::vector<spaceext::Row> rows()
         return v;
     bool ru = spaceext::russian();
     spaceext::Row r;
-    if (spaceext::rivals()) {
+    if (spaceext::rivals() || spacerivals::active()) { // BUG-1786 (SPACE-20)
         r.text = ru ? "Дипломатия: у каждого своя (режим соперников)" : "Diplomacy: your own (rivals mode)";
         v.push_back(r);
         return v;

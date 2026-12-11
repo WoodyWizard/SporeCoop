@@ -884,9 +884,11 @@ static void ship_open_task(void*)
 void civ_ship_editor_vote(uint32_t editor, uint32_t mode)
 {
     bool is_guest = g_sess.connected() && g_sess.role() == net::Role::Client;
-    if (!g_ship.on_vote_end(editor, mode, modes::kCiv, is_guest, guest_elsewhere(), g_ship_fix, H->time_seconds()))
+    if (!g_ship.on_vote_end(editor, mode, modes::kCiv, is_guest, guest_elsewhere(), g_ship_fix, H->time_seconds(),
+                            modes::kEditor, modes::kEdit, modes::kLoad))
         return;
-    LOG("civ ship editor: Civ -> Space vote passed (editor %08X): guest spaceship editor queued (BUG-1531)", editor);
+    LOG("civ ship editor: Civ -> Space vote passed (editor %08X, mode %08X): guest spaceship editor queued (BUG-1531/1784)",
+        editor, mode);
     feed("Space: your spaceship editor opens in a moment");
 }
 

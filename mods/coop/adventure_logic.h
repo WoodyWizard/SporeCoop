@@ -555,6 +555,18 @@ struct HostJournal {
         current_act = initial_act;
     }
 
+    // Seeds an existing native goal counter after a mid-act leader handoff so subsequent
+    // delta credits continue from current progress instead of restarting from 0 (BUG-1789).
+    void seed_goal_count(uint32_t act, uint32_t slot, uint32_t count)
+    {
+        if (!active() || count == 0 || act > wire::adventure::kMaxAct || slot > wire::adventure::kMaxGoalSlot)
+            return;
+        uint32_t clamped = std::min(count, wire::adventure::kMaxGoalCount);
+        uint32_t& cur = goal_counts[goal_key(act, slot)];
+        if (clamped > cur)
+            cur = clamped;
+    }
+
     bool active() const { return run_id != 0; }
 
     // Records a goal credit; returns pointer to new entry or nullptr if duplicate/already satisfied/sealed.
@@ -1686,17 +1698,34 @@ inline uint32_t crc32_bytes(const uint8_t* data, size_t len)
 struct EdPresence {
     wire::Key3 draft_key;
     uint8_t active = 0;
+    // Optional trailing migration hint (0.8.7.5+, backwards-compatible with 0.8.6..0.8.7.4):
+    // when an elected Guest Leader saves / Save-As's a shared draft, carries the previous draft key
+    // so Host migrates the entire election group prev -> new without split-brain (BUG-1790).
+    bool has_prev_draft_key = false;
+    wire::Key3 prev_draft_key;
 
     void write(net::Writer& w) const
     {
         wire::put_key(w, draft_key);
         w.u8(active ? 1u : 0u);
+        if (has_prev_draft_key)
+            wire::put_key(w, prev_draft_key);
     }
     bool read(net::Reader& r)
     {
         draft_key = wire::get_key(r);
         active = r.u8();
-        return r.ok() && active <= 1u;
+        has_prev_draft_key = false;
+        prev_draft_key = {};
+        if (!r.ok() || active > 1u)
+            return false;
+        if (r.left() >= 12) {
+            prev_draft_key = wire::get_key(r);
+            if (!r.ok())
+                return false;
+            has_prev_draft_key = true;
+        }
+        return true;
     }
 };
 

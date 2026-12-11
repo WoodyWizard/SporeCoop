@@ -92,7 +92,10 @@ static bool self_reads()
 }
 
 // guest: the wallet runs (asks, applies the host's K_SET / K_ADD, reports)
-static bool guest_runs() { return guest() && civwallet::guest_runs(setting(), host_reads() && self_reads()); }
+static bool guest_runs()
+{
+    return guest() && !civ_rivals::active() && civwallet::guest_runs(setting(), host_reads() && self_reads());
+}
 
 bool guest_own_money() { return guest() && !civwallet::guest_takes_shared(g_row_fix, guest_runs()); }
 
@@ -158,7 +161,7 @@ double host_income(void* civ, double gain)
     g_n.income += gain;
     std::multiset<uint8_t> owners;
     for (auto& [city, owner] : civ::g_city_owner)
-        if (city && civ::pol_of(city) == civ::pol_of(civ))
+        if (city && game::listed(city) && skg::readable(city, 0x34) && civ::pol_of(city) == civ::pol_of(civ))
             owners.insert(owner);
     auto parts = civwallet::split_income(gain, owners, C.sess->my_id(), wallets());
     double out = 0;

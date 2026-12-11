@@ -364,6 +364,7 @@ constexpr uint8_t kCmdPieAction = 14;     // BUG-1640: world-view pie commands (
 constexpr uint8_t kCmdCommSurrender = 15; // BUG-1640: Together-mode Accept NPC Surrender (0x3EF09234)
 constexpr uint32_t kPlannerOrnMagic = 0x4F524E31u; // "ORN1" optional backward-compatible ornament/wall tail
 constexpr uint32_t kPlannerRotMagic = 0x524F5431u; // "ROT1" optional backward-compatible building rotation tail (BUG-1726)
+constexpr uint32_t kPlannerTurretMagic = 0x54555231u; // "TUR1" optional backward-compatible added turret positions tail (BUG-1782)
 constexpr uint8_t kSkDiploGift = 17; // MSG_RIVALS_FACTION subkind: vanilla diplomacy Sporebucks gift
 constexpr uint8_t kSkSpecPick = 18;  // MSG_RIVALS_FACTION subkind: guest starting specialty choice (BUG-1590)
 constexpr uint8_t kSkDiploSpend = 19; // MSG_RIVALS_FACTION subkind: vanilla diplomacy spend (mercenary/tribute/peace/NPC gift, BUG-1612)
@@ -376,6 +377,8 @@ constexpr float kBuildingSellRefundRatio = 0.5f; // BUG-1724: native Spore 50% s
 constexpr float kMinGiftAmount = 100.0f;         // BUG-1723: minimum alliance gift amount
 constexpr float kMinGiftInfluenceAmount = 500.0f; // BUG-1723: minimum gift amount to earn Influence
 constexpr double kGiftInfluenceCooldown = 30.0;  // BUG-1723: per-sender Influence cooldown (seconds)
+constexpr double kNpcOfferCooldown = 60.0;       // BUG-1780 (CIV-01): per-(actor, npc) comm offer cooldown
+constexpr double kAlliedTradeInfluenceCooldown = 30.0; // BUG-1781 (CIV-05): per-player allied trade Influence cap window
 constexpr float kMinHireAttackCost = 2000.0f;    // BUG-1723: minimum authoritative Hire Attack cost
 
 struct Quat4 {
@@ -445,15 +448,79 @@ inline bool gift_grants_influence(float amount, double now, double last_grant_at
            (last_grant_at < 0.0 || now - last_grant_at >= kGiftInfluenceCooldown);
 }
 
-// BUG-1723: verify NPC nation surrender eligibility on Host before annexing.
-inline bool npc_surrender_eligible(int actor_cities, int npc_cities, int total_cities, bool has_pending_offer)
+// BUG-1723 / BUG-1780 (CIV-01): verify NPC nation surrender eligibility on Host before annexing.
+inline bool npc_surrender_eligible(int actor_cities, int npc_cities, int total_cities, bool has_pending_offer,
+                                   float rel = 0.0f, bool npc_under_siege = false)
 {
     if (npc_cities <= 0 || actor_cities <= 0)
         return false;
     if (has_pending_offer)
         return true;
-    return npc_cities <= 2 && actor_cities >= 4 && actor_cities >= npc_cities * 2 &&
-           actor_cities * 2 >= total_cities;
+    if (npc_cities <= 3 && actor_cities >= 4 && actor_cities >= npc_cities * 2 &&
+        actor_cities * 2 >= total_cities)
+        return true;
+    // Allow surrender under military/diplomatic pressure when NPC has <= 3 cities and actor is stronger.
+    if (npc_cities <= 3 && actor_cities >= 2 && actor_cities > npc_cities &&
+        (npc_under_siege || rel <= -5.0f || rel >= kNpcAllyThreshold))
+        return true;
+    return false;
+}
+
+// BUG-1780 (CIV-01): validate the 4 NPC comm offers against live NPC state/relations + per-(actor, npc) cooldown
+// so Guests can accept valid NPC offers even when g_pending_npc_offers is not tracking Host-side popups.
+inline bool npc_comm_offer_allowed(uint32_t action_id, bool has_pending_offer, int speaker_cities,
+                                   float speaker_money, float rel_speaker_actor, float rel_speaker_target,
+                                   bool target_alive, bool actor_has_trade_with_target, double now,
+                                   double last_offer_at)
+{
+    if (speaker_cities <= 0)
+        return false;
+    float reward = (action_id == 0xE7977907u) ? 4000.0f : (action_id == 0x9F0FF4CBu ? 2000.0f : 0.0f);
+    if (reward > 0.0f && (!std::isfinite(speaker_money) || speaker_money < reward))
+        return false;
+    if (has_pending_offer)
+        return true;
+    if (last_offer_at >= 0.0 && now - last_offer_at < kNpcOfferCooldown)
+        return false;
+    if (!target_alive || rel_speaker_actor <= -5.0f)
+        return false;
+    if (action_id == 0xE7977907u || action_id == 0xD50A1A6Du)
+        return actor_has_trade_with_target;
+    if (action_id == 0x9F0FF4CBu || action_id == 0x24E1525Du)
+        return rel_speaker_target <= 0.0f;
+    return false;
+}
+
+// BUG-1781 (CIV-05): cap allied trade Influence grants per player to once per 30 s tick window.
+inline bool allied_trade_grants_influence(double now, double last_grant_at)
+{
+    return last_grant_at < 0.0 || now - last_grant_at >= kAlliedTradeInfluenceCooldown;
+}
+
+// BUG-1781 (CIV-11): estimated spend for away-queued comm actions so cached wealth is debited consistently.
+inline float away_comm_spend_cost(uint32_t action_id, float wire_amount)
+{
+    float w = (std::isfinite(wire_amount) && wire_amount > 0.0f) ? std::min(wire_amount, kMaxGiftAmount) : 0.0f;
+    switch (action_id) {
+    case 0x410C4A65u: return 1000.0f;
+    case 0x5EA6D3EDu: return 2000.0f;
+    case 0xD648ED4Du: return 4000.0f;
+    case 0x23A2D684u: return w;
+    case 0x91386D6Cu: return std::max(kMinHireAttackCost, w);
+    case 0x6668560Eu:
+    case 0x8650BD5Bu: return w;
+    default: return 0.0f;
+    }
+}
+
+inline bool debit_cached_wealth(float& cached_wealth, float cost)
+{
+    if (!std::isfinite(cost) || cost <= 0.0f)
+        return true;
+    if (!std::isfinite(cached_wealth) || cached_wealth < cost)
+        return false;
+    cached_wealth = std::max(0.0f, cached_wealth - cost);
+    return true;
 }
 
 struct PlannerBuildingItem {
@@ -489,6 +556,8 @@ struct PlannerSyncMsg {
     uint32_t wall_style = 0;
     std::vector<Vec3> removed_ornaments;
     std::vector<PlannerOrnamentItem> added_ornaments;
+    // Optional backward-compatible tail (BUG-1782 / CIV-16): placed turret positions
+    std::vector<Vec3> added_turrets;
 };
 
 inline bool finite_vec3(const Vec3& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
@@ -582,6 +651,16 @@ inline void write_planner_sync(net::Writer& w, const PlannerSyncMsg& m)
                 w.f32(m.added[i].rot.z);
                 w.f32(m.added[i].rot.w);
             }
+        }
+    }
+    if (!m.added_turrets.empty()) {
+        uint8_t nat = (uint8_t)std::min<size_t>(m.added_turrets.size(), 32);
+        w.u32(kPlannerTurretMagic);
+        w.u8(nat);
+        for (uint8_t i = 0; i < nat; i++) {
+            w.f32(m.added_turrets[i].x);
+            w.f32(m.added_turrets[i].y);
+            w.f32(m.added_turrets[i].z);
         }
     }
 }
@@ -697,6 +776,21 @@ inline bool read_planner_sync(net::Reader& r, PlannerSyncMsg& out)
                     out.added[i].rot = q;
                     out.added[i].has_rot = true;
                 }
+            }
+        }
+    }
+    if (r.left() >= 4) {
+        net::Reader peek = r;
+        if (peek.u32() == kPlannerTurretMagic) {
+            r.u32();
+            uint8_t nat = r.u8();
+            if (!r.ok() || nat > 32)
+                return false;
+            out.added_turrets.resize(nat);
+            for (uint8_t i = 0; i < nat; i++) {
+                out.added_turrets[i] = {r.f32(), r.f32(), r.f32()};
+                if (!r.ok() || !finite_vec3(out.added_turrets[i]))
+                    return false;
             }
         }
     }
@@ -847,6 +941,22 @@ inline bool is_global_superweapon(int sw_type)
 {
     // Spore Civ global superweapons (docs/re/civ.md section F): 2, 5, 8
     return sw_type == 2 || sw_type == 5 || sw_type == 8;
+}
+
+// BUG-1780 (CIV-03): Reject targeted superweapons (not 2/5/8) with near-zero target vectors (< 1.0f len^2)
+// that crash Spore in cPlanetModel::GetNearestCity+0x1B7.
+inline bool valid_superweapon_target(int sw_type, const float pos[3])
+{
+    if (sw_type < 0 || sw_type > 11 || !pos)
+        return false;
+    if (!std::isfinite(pos[0]) || !std::isfinite(pos[1]) || !std::isfinite(pos[2]))
+        return false;
+    if (sw_type != 2 && sw_type != 5 && sw_type != 8) {
+        float len2 = pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2];
+        if (!std::isfinite(len2) || len2 < 1.0f)
+            return false;
+    }
+    return true;
 }
 
 inline bool is_capital_city_pos(const Vec3& city_pos, const std::array<PlayerNation, kMaxPlayers>& nations,
@@ -1591,6 +1701,26 @@ inline std::vector<rivals::Draft::Item> build_civ_draft_items(const std::vector<
     return items;
 }
 
+// BUG-1784 (CIV-12): Mask enemy wealth on the wire and in F9 UI for non-self, non-allied viewers.
+inline bool can_see_player_wealth(uint8_t viewer, uint8_t target, bool allied)
+{
+    return viewer == target || allied;
+}
+
+inline std::array<PlayerNation, kMaxPlayers> mask_assign_for_peer(
+    const std::array<PlayerNation, kMaxPlayers>& nations, uint8_t peer,
+    const std::array<bool, kMaxPlayers>& allied_with_peer)
+{
+    auto masked = nations;
+    for (int i = 0; i < kMaxPlayers; i++) {
+        if (!masked[i].assigned)
+            continue;
+        if (!can_see_player_wealth(peer, (uint8_t)i, allied_with_peer[i]))
+            masked[i].wealth = 0.0f;
+    }
+    return masked;
+}
+
 // ---------------- Wire payloads inside MSG_RIVALS_FACTION (Stage::Civ) ----------------
 // SK_ASSIGN (1): u8 count, count * {u8 pid, u32 pol_id, f32 cap_x, f32 cap_y, f32 cap_z, f32 wealth},
 // followed by optional count * u8 cap_specialty (0=Mil, 1=Rel, 2=Eco, 0xFF=unknown; BUG-1563).
@@ -1882,6 +2012,25 @@ inline bool is_relayed_civ_comm_action(uint32_t act)
         return true;
     default:
         return false;
+    }
+}
+
+// BUG-1781 (CIV-06): In Together mode, block Guest Comm Screen diplomacy actions before o_CivCommAction
+// so Guests never burn Sporebucks with zero Host effect (keep Surrender, City-Buy, and Dismiss allowed).
+inline bool together_guest_comm_blocked(uint32_t act)
+{
+    if (!is_relayed_civ_comm_action(act))
+        return false;
+    switch (act) {
+    case 0x3EF09234u: // Accept NPC Surrender (relayed via kCmdCommSurrender)
+    case 0x6668560Eu: // City-buy accept 1 (relayed via h_CityBuy -> CMD_BUYCITY)
+    case 0x8650BD5Bu: // City-buy accept 2 (relayed via h_CityBuy -> CMD_BUYCITY)
+    case 0xBF3B803Au: // City-buy reject 1
+    case 0x96508A98u: // City-buy reject 2
+    case 0x6BA64250u: // Dismiss Pending NPC Request
+        return false;
+    default:
+        return true;
     }
 }
 

@@ -316,10 +316,15 @@ static std::string where(uintptr_t a)
 static bool readable(const void* p, size_t n)
 {
     MEMORY_BASIC_INFORMATION mbi;
-    if (!VirtualQuery(p, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT ||
-        (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+    if (!p || !VirtualQuery(p, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD))
         return false;
-    return (uintptr_t)p + n <= (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+    DWORD pr = mbi.Protect & 0xFF;
+    if (pr != PAGE_READONLY && pr != PAGE_READWRITE && pr != PAGE_WRITECOPY &&
+        pr != PAGE_EXECUTE_READ && pr != PAGE_EXECUTE_READWRITE && pr != PAGE_EXECUTE_WRITECOPY)
+        return false;
+    uintptr_t a = (uintptr_t)p;
+    uintptr_t end = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+    return a >= (uintptr_t)mbi.BaseAddress && a <= end && end - a >= n;
 }
 
 // executable code of a loaded module just before v: a likely return address
@@ -327,7 +332,8 @@ static bool code_return(uint32_t v)
 {
     MEMORY_BASIC_INFORMATION mbi;
     if (v < 0x10000 || !VirtualQuery((void*)(uintptr_t)v, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT ||
-        mbi.Type != MEM_IMAGE || !(mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)))
+        mbi.Type != MEM_IMAGE || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) ||
+        !(mbi.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
         return false;
     const uint8_t* c = (const uint8_t*)(uintptr_t)v;
     if (!readable(c - 7, 7))
@@ -551,19 +557,40 @@ static std::vector<std::wstring> files_in(const std::wstring& dir, const wchar_t
 static std::vector<uint8_t> redacted_ini(const std::vector<uint8_t>& d)
 {
     std::string s = skini::to_utf8_text(std::string(d.begin(), d.end())), out; // UTF-16 since BUG-0142
+    // BUG-1791 (CORE-12): strip leading UTF-8 BOM on line 1 so key matching works on BOM-prefixed INI files
+    if (s.size() >= 3 && (unsigned char)s[0] == 0xEF && (unsigned char)s[1] == 0xBB && (unsigned char)s[2] == 0xBF)
+        s.erase(0, 3);
+    auto should_redact_key = [](const std::string& raw_key) {
+        size_t a = 0, b = raw_key.size();
+        while (a < b && (raw_key[a] == ' ' || raw_key[a] == '\t' || raw_key[a] == '\r' ||
+                         raw_key[a] == '\v' || raw_key[a] == '\f'))
+            a++;
+        while (b > a && (raw_key[b - 1] == ' ' || raw_key[b - 1] == '\t' || raw_key[b - 1] == '\r' ||
+                         raw_key[b - 1] == '\v' || raw_key[b - 1] == '\f'))
+            b--;
+        std::string k;
+        k.reserve(b - a);
+        for (size_t j = a; j < b; j++) {
+            unsigned char c = (unsigned char)raw_key[j];
+            k.push_back((char)(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c));
+        }
+        if (k == "last_address" || k == "password")
+            return true;
+        if (k.size() > 6 && k.compare(0, 6, "server") == 0) {
+            for (size_t j = 6; j < k.size(); j++)
+                if (k[j] < '0' || k[j] > '9')
+                    return false;
+            return true;
+        }
+        return false;
+    };
     size_t i = 0;
     while (i < s.size()) {
         size_t e = s.find('\n', i);
         std::string line = s.substr(i, e == std::string::npos ? std::string::npos : e - i + 1);
-        if (line.rfind("last_address=", 0) == 0)
-            line = "last_address=(hidden in reports)\n";
-        else if (line.rfind("password=", 0) == 0)
-            line = "password=(hidden in reports)\n";
-        else if (line.size() > 7 && line.rfind("server", 0) == 0 && line[6] >= '0' && line[6] <= '9') {
-            size_t eq = line.find('=');
-            if (eq != std::string::npos)
-                line = line.substr(0, eq + 1) + "(hidden in reports)\n";
-        }
+        size_t eq = line.find('=');
+        if (eq != std::string::npos && should_redact_key(line.substr(0, eq)))
+            line = line.substr(0, eq + 1) + "(hidden in reports)\n";
         out += line;
         if (e == std::string::npos)
             break;
@@ -1074,12 +1101,16 @@ static void wait_for_update()
     if (!fixed(g_fix_exitwait))
         return;
     std::wstring root = mods_dirw();
+    while (root.size() > 3 && (root.back() == L'\\' || root.back() == L'/'))
+        root.pop_back();
     for (int i = 0; i < 2; i++) {
         size_t k = root.find_last_of(L"\\/");
         if (k == std::wstring::npos)
             return;
         root.resize(k);
     }
+    if (root.size() == 2 && root[1] == L':')
+        root += L'\\'; // BUG-1792 (CORE-08): D:\SporebinEP1\mods -> D:\ (matches autoupdate.cpp / setup)
     wchar_t name[160];
     if (!sc_lock_name(L"SporeCoopUpdate-", root.c_str(), name, 160))
         return;

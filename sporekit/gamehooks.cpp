@@ -384,9 +384,17 @@ std::string drawn_view_text(bool reset)
 
 int world_to_screen_drawn(const float* w, float* out)
 {
-    if (!g_drawn_ok)
+    GameView view;
+    bool ok;
+    {
+        std::lock_guard<std::mutex> lk(g_drawn_mu);
+        ok = g_drawn_ok;
+        if (ok)
+            view = g_drawn;
+    }
+    if (!ok)
         return world_to_screen_game(w, out);
-    return project_view(g_drawn, w, out);
+    return project_view(view, w, out);
 }
 
 bool cheat_exec(const char* line)

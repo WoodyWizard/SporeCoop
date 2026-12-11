@@ -1507,18 +1507,27 @@ static void planner_out_tick(double now)
                 }
             }
 
-            // 3. Diff turrets (added or removed in planner)
+            // 3. Diff turrets (added, moved, or removed in planner; BUG-1782 / CIV-16: record added turret positions)
+            std::unordered_set<void*> snap_turret_ptrs;
             for (const auto& ot : snap.turrets) {
+                snap_turret_ptrs.insert(ot.ptr);
                 bool still_in = false;
                 for (const auto& [tp, pos] : cur_turrets) {
-                    (void)pos;
                     if (tp == ot.ptr) {
                         still_in = true;
+                        if (net::dist(pos, ot.pos) > 1.0f) {
+                            msg.removed_turrets.push_back({ot.pos.x, ot.pos.y, ot.pos.z});
+                            msg.added_turrets.push_back({pos.x, pos.y, pos.z});
+                        }
                         break;
                     }
                 }
                 if (!still_in)
                     msg.removed_turrets.push_back({ot.pos.x, ot.pos.y, ot.pos.z});
+            }
+            for (const auto& [tp, pos] : cur_turrets) {
+                if (tp && !snap_turret_ptrs.count(tp))
+                    msg.added_turrets.push_back({pos.x, pos.y, pos.z});
             }
             int tdelta = (int)cur_turrets.size() - (int)snap.turrets.size();
             msg.turret_delta = (int8_t)std::max(-32, std::min(32, tdelta));
@@ -2258,6 +2267,56 @@ struct PendingSpecPrompt {
     double expires_at = 0.0;
 };
 static std::unordered_map<uint32_t, PendingSpecPrompt> g_pending_spec_prompts; // BUG-1723: city serial -> pending Keep/Convert prompt
+struct DeferredRivalsSpec {
+    uint8_t pid = 0xFF;
+    uint32_t pol = 0;
+    int type = -1;
+    int prev_spec = -1;
+    double expires_at = 0.0;
+};
+static std::unordered_map<uint32_t, DeferredRivalsSpec> g_deferred_rivals_spec; // BUG-1781 (CIV-04): wait for ChangeOwner
+void* g_buy_capture_city = nullptr; // BUG-1780 (CIV-02): set by h_Capture during Host CMD_BUYCITY cinematic capture
+
+static void send_rivals_specialty_prompt(void* city, uint8_t pid, int type, int prev_spec)
+{
+    if (!city || !C.sess || !net::is_player(*C.sess, pid) || type < 0 || type > 2)
+        return;
+    int ci = host_index_of_city(city);
+    if (ci < 0) {
+        g_host_cities = all_cities();
+        ci = host_index_of_city(city);
+    }
+    if (ci < 0)
+        return;
+    if (uint32_t cser = game::object_serial(city))
+        g_pending_spec_prompts[cser] = {pid, type, H->time_seconds() + 300.0};
+    net::Writer w;
+    w.u8(kCmdSpecialty);
+    w.u8((uint8_t)ci);
+    w.u32((uint32_t)type);
+    C.sess->send_reliable_to(pid, net::MSG_CIV_CMD, w);
+    g_n.spec_asked++;
+    H->log(M, SK_INFO,
+           "civ: rivals specialty question of city %d (specialty %d, taken as %d) sent to player %u (BUG-1581/1781)",
+           ci, prev_spec, type, (unsigned)pid);
+}
+
+void on_rivals_city_owner_changed(void* city, uint32_t new_pol)
+{
+    if (!is_host() || !civ_rivals::active() || !city)
+        return;
+    uint32_t cser = game::object_serial(city);
+    if (!cser)
+        return;
+    auto it = g_deferred_rivals_spec.find(cser);
+    if (it == g_deferred_rivals_spec.end())
+        return;
+    DeferredRivalsSpec ds = it->second;
+    g_deferred_rivals_spec.erase(it);
+    if (ds.pol != new_pol || H->time_seconds() > ds.expires_at)
+        return;
+    send_rivals_specialty_prompt(city, ds.pid, ds.type, ds.prev_spec);
+}
 static uint8_t capture_credit(void* city); // (below the siege)
 // BUG-0878: a capture the guest's own game makes while the host is away (local play: the guest's vehicles fight
 // in its game) went nowhere: the game showed "won", Capture was refused here and the host never knew. It goes to
@@ -2301,6 +2360,7 @@ int SK_THISCALL h_Capture(void* city, uint32_t pol, int type, int a3, int a4, in
                         : -1;
     int r = o_Capture(city, pol, type, a3, a4, a5);
     if (is_host() && game::mode_id() == modes::kCiv) {
+        g_buy_capture_city = city; // BUG-1780 (CIV-02): signal o_CityBuy that capture was accepted
         caption_arm(); // every capture the host's game runs may show a caption that waits for OK
         if (civ_rivals::active()) {
             civ_rivals::on_city_captured(city, pol);
@@ -2313,27 +2373,14 @@ int SK_THISCALL h_Capture(void* city, uint32_t pol, int type, int a3, int a4, in
                     autosave::milestone("a city captured");
                 }
             }
-            // BUG-1581: ask guest rival whether to keep or convert specialty when capturing a different-specialty city
+            // BUG-1581 / BUG-1781 (CIV-04): ask guest rival whether to keep or convert specialty once ChangeOwner flips pol_of(city)
             if (g_fix_specialty_buyer && new_pid >= 1 && prev_pol != pol && C.sess &&
                 net::is_player(*C.sess, (uint8_t)new_pid) && type >= 0 && type <= 2 &&
                 prev_spec >= 0 && prev_spec <= 2 && type != prev_spec) {
-                int ci = host_index_of_city(city);
-                if (ci < 0) {
-                    g_host_cities = all_cities();
-                    ci = host_index_of_city(city);
-                }
-                if (ci >= 0) {
-                    if (uint32_t cser = game::object_serial(city))
-                        g_pending_spec_prompts[cser] = {(uint8_t)new_pid, type, H->time_seconds() + 300.0};
-                    net::Writer w;
-                    w.u8(kCmdSpecialty);
-                    w.u8((uint8_t)ci);
-                    w.u32((uint32_t)type);
-                    C.sess->send_reliable_to((uint8_t)new_pid, net::MSG_CIV_CMD, w);
-                    g_n.spec_asked++;
-                    H->log(M, SK_INFO,
-                           "civ: rivals specialty question of city %d (specialty %d, taken as %d) sent to player %d (BUG-1581)",
-                           ci, prev_spec, type, new_pid);
+                if (pol_of(city) == pol) {
+                    send_rivals_specialty_prompt(city, (uint8_t)new_pid, type, prev_spec);
+                } else if (uint32_t cser = game::object_serial(city)) {
+                    g_deferred_rivals_spec[cser] = {(uint8_t)new_pid, pol, type, prev_spec, H->time_seconds() + 60.0};
                 }
             }
             return r;
@@ -2528,8 +2575,12 @@ LIFECYCLE_STATE("civ.specialty_questions", lifecycle::kSession | lifecycle::kWor
                     g_spec_took_at = nullptr;
                     g_spec_released = 0;
                     g_pending_spec_prompts.clear();
+                    g_deferred_rivals_spec.clear();
                 },
-                []() -> size_t { return g_spec_queue.size() + (g_spec_open >= 0) + g_pending_spec_prompts.size(); });
+                []() -> size_t {
+                    return g_spec_queue.size() + (g_spec_open >= 0) + g_pending_spec_prompts.size() +
+                           g_deferred_rivals_spec.size();
+                });
 
 static bool __cdecl h_NeedsSpecialty()
 {
@@ -2662,7 +2713,10 @@ void host_specialty_answer(uint8_t from, net::Reader& r)
     auto pit = cser ? g_pending_spec_prompts.find(cser) : g_pending_spec_prompts.end();
     bool prompt_ok = pit != g_pending_spec_prompts.end() && pit->second.owner == from && pit->second.type == type &&
                      H->time_seconds() <= pit->second.expires_at;
-    if (!r.ok() || !city || !pc || pol_of(city) != pol_of(pc) || !owned || !prompt_ok || type < 0 || type > 2) {
+    bool cap_pending = city && g_capture_by.count(city) && g_capture_by[city].owner == from;
+    bool pol_ok = city && pc && (pol_of(city) == pol_of(pc) || (prompt_ok && cap_pending));
+    if (!r.ok() || !city || !pc || !pol_ok || !(owned || (prompt_ok && cap_pending)) || !prompt_ok || type < 0 ||
+        type > 2) {
         g_n.spec_rejected++;
         H->log(M, SK_INFO, "civ: a specialty answer of player %u for city %u not taken (%s)", (unsigned)from,
                (unsigned)ci, !prompt_ok ? "no pending specialty prompt" : "not that player's city");
@@ -2705,11 +2759,11 @@ uint8_t role(uint8_t p)
     return C.role_of && p != 0xFF && settings::on(settings::kCivRoles) ? C.role_of(p) : 0;
 }
 
-// BUG-0899: Civ friendly fire (all.friendly_fire)
+// BUG-0899 / BUG-1781 (CIV-10): Civ friendly fire (Together only; never active in Civ Rivals)
 bool g_fix_civ_ff = true;
 COOP_FIX("civ.friendly_fire", "BUG-0899", g_fix_civ_ff,
          "civ: with all.friendly_fire on, players' military vehicles can attack and damage other players' vehicles and cities");
-bool ff_on() { return g_fix_civ_ff && settings::on(settings::kFriendlyFire); }
+bool ff_on() { return g_fix_civ_ff && settings::on(settings::kFriendlyFire) && !civ_rivals::active(); }
 
 static void* city_of_building(void* b)
 {
@@ -2859,25 +2913,49 @@ static int SK_THISCALL h_TTakeDamage(void* s, float d, uint32_t pol, int t, cons
         (t == 0xC || t == 0xD || g_in_guest_sw_fx ||
          (H && guest_sw_fx_recent(H->time_seconds()) && (d < 0.0f || !a || t != 0))))
         return 0;
-    if (is_host() && active() && s && civ_rivals::active()) {
+    // BUG-1784 (CIV-19): mirror b_damage's Together FF gate, Military Governor bonus, and Party Difficulty scaling.
+    uint8_t p = is_host() && active() ? player_of_combatant(a) : 0xFF;
+    bool is_ff_hit = false;
+    if (is_host() && active() && s) {
         uint8_t* tur = (uint8_t*)s - 0x588;
         void* city = skg::readable(tur, 0x68C) ? F<void*>(tur, 0x688) : nullptr;
         if (city) {
             uint8_t co = owner_of_city(city);
-            uint8_t att_p = player_of_combatant(a);
-            if (att_p >= net::kMaxPlayers) {
-                int pp = civ_rivals::player_of_pol(pol);
-                if (pp >= 0)
-                    att_p = (uint8_t)pp;
-            }
-            bool is_cap = civ_rivals::is_player_capital(city);
-            auto rg = civ_rivals::damage_gate(att_p, co, is_cap, t, civ_rivals::is_reserved_city(city));
-            if (rg == civ_rivals_logic::CombatGate::Block) {
-                g_n.ff_blocked++;
-                return 0;
+            if (civ_rivals::active()) {
+                uint8_t att_p = p;
+                if (att_p >= net::kMaxPlayers) {
+                    int pp = civ_rivals::player_of_pol(pol);
+                    if (pp >= 0)
+                        att_p = (uint8_t)pp;
+                }
+                bool is_cap = civ_rivals::is_player_capital(city);
+                auto rg = civ_rivals::damage_gate(att_p, co, is_cap, t, civ_rivals::is_reserved_city(city));
+                if (rg == civ_rivals_logic::CombatGate::Block) {
+                    g_n.ff_blocked++;
+                    return 0;
+                }
+                if (rg == civ_rivals_logic::CombatGate::Allow)
+                    is_ff_hit = true;
+            } else if (p < net::kMaxPlayers) {
+                auto gate = civlogic::ff_damage_gate(ff_on(), p, co, (uint8_t)net::kMaxPlayers);
+                if (gate == civlogic::FfGate::Block) {
+                    g_n.ff_blocked++;
+                    return 0;
+                }
+                if (gate == civlogic::FfGate::Allow) {
+                    pol = 0xFFFFFFFFu;
+                    g_n.ff_hits++;
+                    is_ff_hit = true;
+                }
             }
         }
     }
+    if (p != 0xFF && role(p) == 1) {
+        d *= 1.25f;
+        g_n.military_hits++;
+    }
+    if (p < net::kMaxPlayers && !is_ff_hit && !civ_rivals::active())
+        d = party::player_hits_npc(d);
     return o_TTakeDamage(s, d, pol, t, dir, a);
 }
 void ff_deal_hall_hit(void* hall, void* attacker_veh, float dmg)
@@ -3143,15 +3221,16 @@ static bool fire_sw_impl(void* civ, int type, const float* target)
         if (civ_rivals::block_superweapon(att_pid, type, target))
             return false;
         if (is_host()) {
+            float pos[3] = {target ? target[0] : 0.f, target ? target[1] : 0.f, target ? target[2] : 0.f};
+            if (!civ_rivals_logic::valid_superweapon_target(type, pos))
+                return false;
             bool ok = fire_sw_checked(civ, type, target);
             civ_rivals::host_broadcast_assign_now();
             return ok;
         }
         if (is_guest()) {
-            if (type < 0 || type > 11)
-                return false;
             float pos[3] = {target ? target[0] : 0.f, target ? target[1] : 0.f, target ? target[2] : 0.f};
-            if (!net::finite3(pos))
+            if (!civ_rivals_logic::valid_superweapon_target(type, pos))
                 return false;
             net::Writer w;
             w.u8(5 /* CMD_SUPER */);
@@ -3171,6 +3250,8 @@ static bool fire_sw_impl(void* civ, int type, const float* target)
     float pos[3] = {target ? target[0] : 0, target ? target[1] : 0, target ? target[2] : 0};
     if (is_guest() && !guest_holds()) // BUG-1478: a guest in another Civ world of its own fires its own
         return fire_sw_checked(civ, type, target);
+    if (!civ_rivals_logic::valid_superweapon_target(type, pos))
+        return false;
     if (is_guest()) { // the host asks everybody
         net::Writer w;
         w.u8(5 /* CMD_SUPER */);
@@ -3237,8 +3318,8 @@ void host_superweapon_request(uint8_t from, net::Reader& r)
     int type = (int)r.u32();
     float pos[3] = {r.f32(), r.f32(), r.f32()};
     void* pc = civ_rivals::active() ? civ_rivals::civ_of_player(from) : player_civ();
-    // the game's superweapon types are 0..11 (GetSuperweaponCost, docs/re/civ.md)
-    if (!r.ok() || !pc || type < 0 || type > 11 || !net::finite3(pos))
+    // the game's superweapon types are 0..11 (GetSuperweaponCost, docs/re/civ.md); BUG-1780 (CIV-03) rejects near-zero targeted pos
+    if (!r.ok() || !pc || !civ_rivals_logic::valid_superweapon_target(type, pos))
         return;
     if (civ_rivals::active()) {
         if (civ_rivals::block_superweapon(from, type, pos)) {
@@ -3556,7 +3637,7 @@ static void guest_ornaments(net::Reader& r)
             for (size_t k = 0; k < local.size() && !found; k++) {
                 net::Vec3 lp{};
                 if (!used[k] && local[k] && ornament_pos(local[k], lp) && F<uint32_t>(local[k], 0x22C) == w.prop &&
-                    net::dist(lp, w.pos) < 5.0f) {
+                    net::dist(lp, w.pos) < 0.5f) {
                     used[k] = found = true;
                 }
             }
@@ -4163,6 +4244,17 @@ static void capture_space_city_state(void* city, std::vector<civlogic::SpaceSnap
         turrets.push_back({(uintptr_t)t, {p.x, p.y, p.z}});
 }
 
+static uint32_t space_building_did(void* b)
+{
+    switch (game::noun_id(b)) {
+    case 0x018EB106u: return 0x4E3F7777u; // House
+    case 0x018EA2CCu: return 0x47C10953u; // Factory
+    case 0x01A56ABAu: return 0x72C49181u; // Entertainment
+    case 0x018EA1EBu: return 0x99E92F05u; // City Hall
+    }
+    return 0;
+}
+
 static void apply_space_building_model(void* b, uint8_t from, const uint32_t model_key[3])
 {
     if (!b || !model_key[0] || model_key[1] != kBuildingModelType)
@@ -4190,17 +4282,15 @@ static void apply_space_building_model(void* b, uint8_t from, const uint32_t mod
             set_building_key(b, k);
         }
     } else if (from != 0) {
-        // BUG-1647 (#4): resolve Guest 1's custom building design from species_line when relayed to Guest 2.
-        for (uint32_t did : species::design_ids(from)) {
-            creations::Key dk = species::design(from, did);
-            if (dk.instance && dk.type == kBuildingModelType) {
-                creations::Model dm = creations::ensure_model(dk, creations::kMkBuilding);
-                creations::Key target = dm.key.instance ? dm.key : dk;
-                if (target.instance) {
-                    uint32_t k[3] = {target.instance, target.type, target.group};
-                    set_building_key(b, k);
-                    break;
-                }
+        // BUG-1647 (#4) / BUG-1782 (VIS-03): resolve Guest's custom building design matching this building's exact design id.
+        uint32_t did = space_building_did(b);
+        creations::Key dk = did ? species::design(from, did) : creations::Key{};
+        if (dk.instance && dk.type == kBuildingModelType) {
+            creations::Model dm = creations::ensure_model(dk, creations::kMkBuilding);
+            creations::Key target = dm.key.instance ? dm.key : dk;
+            if (target.instance) {
+                uint32_t k[3] = {target.instance, target.type, target.group};
+                set_building_key(b, k);
             }
         }
     }
@@ -4706,6 +4796,16 @@ struct HeldPlannerSync {
     civ_rivals_logic::PlannerSyncMsg msg;
 };
 static std::vector<HeldPlannerSync> g_held_planner_syncs;
+PLAYER_STATE("civ.held_planner_syncs",
+             [](uint8_t id) {
+                 std::erase_if(g_held_planner_syncs, [id](const HeldPlannerSync& h) { return h.from == id; });
+             },
+             [](uint8_t id) -> size_t {
+                 size_t n = 0;
+                 for (const auto& h : g_held_planner_syncs)
+                     n += (h.from == id);
+                 return n;
+             });
 
 static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_logic::PlannerSyncMsg& msg, bool from_held)
 {
@@ -4766,7 +4866,12 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
         return best ? best : fb;
     };
 
-    std::vector<const civ_rivals_logic::PlannerMoveItem*> to_rebuild;
+    struct PendingMoveRebuild {
+        const civ_rivals_logic::PlannerMoveItem* mv = nullptr;
+        float hp = -1.0f;
+        bool ruined = false;
+    };
+    std::vector<PendingMoveRebuild> to_rebuild;
     float applied_add_cost = 0.0f, applied_rem_refund = 0.0f;
     int blds_removed_ok = 0, blds_moved_ok = 0, blds_added_ok = 0;
     int turrets_removed_ok = 0, turrets_added_ok = 0;
@@ -4784,19 +4889,45 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
                 blds_removed_ok++;
             }
         }
-        // Destroy all moved buildings before rebuilding at new spots so slot swaps succeed
+        // BUG-1782 (CIV-07): rotate in place when dist(from, to) <= 1.0f; preserve HP/ruin state on real moves.
         for (const auto& mv : msg.moved) {
             if (void* b = find_bld(mv.noun, mv.from)) {
+                if (civ_rivals_logic::dist3(mv.from, mv.to) <= 1.0f) {
+                    if (mv.has_rot)
+                        apply_bld_rot(b, mv.rot);
+                    blds_moved_ok++;
+                    continue;
+                }
+                bool ruined = skg::readable(b, kBuildingState + 4) && F<int>(b, kBuildingState) == 2;
+                float hp = skg::readable(b, kBuildingState + 8) ? F<float>(b, kBuildingState + 4) : -1.0f;
                 thiscall<void>(a_DestroyBuilding, city, b);
-                to_rebuild.push_back(&mv);
+                to_rebuild.push_back({&mv, hp, ruined});
             }
         }
     }
+    static const float zero_dir[3] = {0.f, 0.f, 0.f};
     g_build_from = from;
-    for (const auto* mv : to_rebuild) {
+    for (const auto& pm : to_rebuild) {
+        const auto* mv = pm.mv;
         if (void* b = build_in_city(city, mv->noun, {mv->to.x, mv->to.y, mv->to.z}, false)) {
             if (mv->has_rot)
                 apply_bld_rot(b, mv->rot); // BUG-1726: apply building rotation
+            if (pm.ruined && a_CombatantDamage && skg::readable(b, kBuildingState + 8)) {
+                callguard::Hold applying(g_applying);
+                thiscall<int>(a_CombatantDamage, (uint8_t*)b + 0x120, F<float>(b, kBuildingState + 4) + 1.f,
+                              0xFFFFFFFFu, 0, (const float*)zero_dir, (void*)nullptr);
+            } else if (!pm.ruined && std::isfinite(pm.hp) && pm.hp > 0.0f && skg::readable(b, kBuildingState + 8)) {
+                float& cur_hp = F<float>(b, kBuildingState + 4);
+                if (pm.hp < cur_hp - 0.5f) {
+                    if (a_CombatantDamage) {
+                        callguard::Hold applying(g_applying);
+                        thiscall<int>(a_CombatantDamage, (uint8_t*)b + 0x120, cur_hp - pm.hp, 0xFFFFFFFFu, 0,
+                                      (const float*)zero_dir, (void*)nullptr);
+                    }
+                    if (F<int>(b, kBuildingState) != 2 && std::fabs(cur_hp - pm.hp) > 0.5f)
+                        cur_hp = pm.hp;
+                }
+            }
             blds_moved_ok++;
         } else {
             build_in_city(city, mv->noun, {mv->from.x, mv->from.y, mv->from.z}, false);
@@ -4901,7 +5032,16 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
             }
             callguard::Hold applying(g_applying);
             for (int i = 0; i < want_add_turrets; i++) {
-                if (o_AddTurret(city))
+                bool placed = false;
+                if ((size_t)i < msg.added_turrets.size() && a_PlaceTurretSlot) {
+                    net::Vec3 tp{msg.added_turrets[i].x, msg.added_turrets[i].y, msg.added_turrets[i].z};
+                    int slot_idx = find_free_turret_slot_near(city, tp);
+                    if (slot_idx >= 0)
+                        placed = thiscall<uint8_t>(a_PlaceTurretSlot, city, slot_idx) != 0;
+                }
+                if (!placed)
+                    placed = o_AddTurret(city);
+                if (placed)
                     turrets_added_ok++;
                 else
                     break;
@@ -4989,6 +5129,8 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
             do_cosmetics();
     }
 
+    if (blds_moved_ok || blds_added_ok)
+        g_hp_sent.erase(city); // BUG-1782 (CIV-07): push updated building orientations promptly
     if (turrets_added_ok || turrets_removed_ok) {
         g_turret_sent.erase(city);
         host_send_turrets(msg.ci, city, H->time_seconds());
@@ -5069,8 +5211,10 @@ static bool host_handle_extra_cmd(uint8_t from, net::Reader& r)
         } else if (cpol != 0 && player_civ() && cpol == pol_of(player_civ())) {
             uint8_t co = owner_of_city(city);
             bool city_ok = (co == from || co == kShared);
-            bool only_city = (mask & (2u | 4u)) == 0;
-            allowed = (from == 0) || (city_ok && only_city);
+            // BUG-1782 (CIV-17): in Together mode strip only civ-name/anthem bits for non-host senders so city rename applies.
+            if (from != 0)
+                mask &= ~(2u | 4u);
+            allowed = (from == 0) || (city_ok && (mask & 1u) != 0);
         }
         if (!allowed) {
             g_n.cmds_rejected++;
@@ -5520,6 +5664,10 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     }
 }
 
+extern void clear_held_builds();
+extern size_t held_builds_count();
+extern void clear_shots_in();
+
 // the tables keyed by game pointers that only the co-op mechanics use (BUG-0040, BUG-0059): a new
 // session or world must not inherit them (a city or vehicle at a reused address)
 static void clear_coop_tables(bool restore_speed)
@@ -5542,10 +5690,11 @@ static void clear_coop_tables(bool restore_speed)
     g_capture_toast_at.clear();
     g_bfix_seen.clear();
     g_ui_city = nullptr;
-    g_held_builds.clear();
+    g_buy_capture_city = nullptr;
+    clear_held_builds();
     g_held_planner_syncs.clear();
     g_shots.clear(); // BUG-0477
-    g_shots_in.clear();
+    clear_shots_in();
     g_turret_shooters.clear();
     g_hp_sent.clear();
     g_turret_sent.clear();
@@ -5579,7 +5728,7 @@ void on_session_end()
     caption_disarm(); // BUG-0224
     clear_coop_tables(true);
     g_shots.clear();
-    g_shots_in.clear();
+    clear_shots_in();
     g_turret_shooters.clear();
     g_hp_sent.clear();
     g_turret_sent.clear();
@@ -5826,7 +5975,7 @@ std::string status()
     char pl[260];
     snprintf(pl, sizeof pl, "planner: open=%d held=%u kills_held=%u kills_waiting=%u picks_refused=%u builds_held=%u build_orphans=%u save_stripped=%u cards_skipped=%u owner_unknown=%u met=%d build_refunds=%u/%.0f\n",
              planner_city() ? 1 : 0, g_n.planner_held, g_n.planner_kills_held, (unsigned)kill_waiting_count(),
-             g_n.planner_picks_refused, (unsigned)g_held_builds.size(), g_n.build_orphans, g_n.save_stripped, g_n.cards_skipped, g_n.owner_unknown, g_met,
+             g_n.planner_picks_refused, (unsigned)held_builds_count(), g_n.build_orphans, g_n.save_stripped, g_n.cards_skipped, g_n.owner_unknown, g_met,
              g_n.build_refunds, g_build_refunded);
     char sh[320];
     snprintf(sh, sizeof sh, "shots: seen=%u tx=%u rx=%u active=%u fired=%u no_mirror=%u no_tool=%u hits_dropped=%u hits=%u no_attacker=%u att_vt=%08X targets=%u/%u no_target=%u counted=%d tried=%u refused=%u stops=%u released=%u\n",

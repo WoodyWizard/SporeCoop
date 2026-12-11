@@ -24,6 +24,7 @@ void tick(double now);                                // every frame
 void on_message(uint8_t type, uint8_t from, net::Reader& r);
 void on_session_end();
 void on_world_change();
+bool in_relayed_migrate(); // BUG-1772 (EARLY-06): true while applying relayed Together nest migration
 std::string status();
 
 } // namespace nest

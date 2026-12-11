@@ -19,6 +19,9 @@ constexpr uint32_t kShipEditor = 0x96B24187u; // spaceship editor (SporeApp.exe 
 constexpr uint32_t kNativeTag = 0x0116D51Du;  // host's native Civ -> Space tag (0x00CF5A86)
 constexpr uint32_t kOwnShipTag = 0x0C0B1531u; // guest's own request tag (unused in SporeApp.exe)
 constexpr uint32_t kUfoDesign = 0x98E03C0Du;  // planner UFO design slot (civ_editors.cpp)
+constexpr uint32_t kModeEditor = 0x00DBDBA1u; // modes::kEditor
+constexpr uint32_t kModeEdit = 0x01654C06u;   // modes::kEdit
+constexpr uint32_t kModeLoad = 0x01654C08u;   // modes::kLoad
 
 constexpr double kSettleS = 0.5;            // brief settle in Civ before opening after the vote
 constexpr double kPendingLimit = 90.0;      // max unpaused wait in Civ before dropping
@@ -50,6 +53,7 @@ struct State {
     double settle_since = 0; // start of uninterrupted quiet Civ window
     double opened_at = 0;    // wall time when Submit succeeded
     bool editor_seen = false;
+    bool started_in_editor = false; // BUG-1784 (CIV-13): vote passed while guest was in an Editor/Load mode
     Result res{};
     const char* why = "";
 
@@ -62,9 +66,11 @@ struct State {
     unsigned waits = 0;
 
     // Called when MSG_VOTE(on=0) ends a passed vote on a client.
-    bool on_vote_end(uint32_t editor, uint32_t mode, uint32_t kCiv, bool is_guest, bool elsewhere, bool fix_on, double now)
+    bool on_vote_end(uint32_t editor, uint32_t mode, uint32_t kCiv, bool is_guest, bool elsewhere, bool fix_on, double now,
+                     uint32_t kEditor = kModeEditor, uint32_t kEdit = kModeEdit, uint32_t kLoad = kModeLoad)
     {
-        if (!fix_on || !is_guest || elsewhere || editor != kShipEditor || mode != kCiv)
+        bool mode_ok = (mode == kCiv || mode == kEditor || mode == kEdit || mode == kLoad);
+        if (!fix_on || !is_guest || elsewhere || editor != kShipEditor || !mode_ok)
             return false;
         if (phase == Phase::Pending || phase == Phase::Opening || phase == Phase::Open)
             return false;
@@ -72,6 +78,7 @@ struct State {
         arm_at = arm_real = settle_since = now;
         opened_at = 0;
         editor_seen = false;
+        started_in_editor = (mode == kEditor || mode == kEdit || mode == kLoad);
         res = Result{};
         why = "";
         votes++;
@@ -86,15 +93,32 @@ struct State {
             return StepAction::Wait;
         if (!fix_on || !connected || !is_guest) {
             phase = Phase::Idle;
+            started_in_editor = false;
             why = !connected ? "the session ended" : !fix_on ? "civ.guest_ship_editor off" : "not a guest";
             dropped++;
             return StepAction::Drop;
         }
         if (in_editor) {
-            phase = Phase::Done;
-            why = "editor already open";
-            return StepAction::Drop;
+            if (!started_in_editor) {
+                phase = Phase::Done;
+                why = "editor already open";
+                return StepAction::Drop;
+            }
+            if (dt > 0 && dt < 5.0)
+                arm_at += dt;
+            if (now - arm_real > kPendingHardLimit) {
+                phase = Phase::Idle;
+                started_in_editor = false;
+                why = "the Civ stage did not settle";
+                dropped++;
+                return StepAction::Drop;
+            }
+            settle_since = now;
+            waits++;
+            return StepAction::Wait;
         }
+        if (in_civ && !loading)
+            started_in_editor = false;
         if (elsewhere || (!in_civ && !loading)) {
             phase = Phase::Idle;
             why = "left the host's Civ world";

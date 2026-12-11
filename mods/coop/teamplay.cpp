@@ -85,6 +85,9 @@ static std::string nearest_partner(void* avatar, float max_dist, float* out_dist
     std::string best;
     float bd = max_dist;
     for (auto& [name, p] : C.partners()) {
+        // BUG-1773 (EARLY-10): exclude already-downed partners and recent FF/PvP attackers from rescue & pack regen.
+        if (!revive::partner_can_help_name(name))
+            continue;
         float d = net::dist(me, p);
         if (d <= bd) {
             bd = d;
@@ -113,7 +116,8 @@ float on_own_damage(void* avatar, float damage)
 // BUG-0099: a lethal hit next to a partner leaves 40 % health, once a minute; true: it saved us (damage changed)
 bool pack_rescue(void* avatar, float& damage)
 {
-    if (!g_on || !avatar || damage <= 0 || !settings::on(settings::kPackRescue) || creature_rivals::active())
+    if (!g_on || !avatar || damage <= 0 || !settings::on(settings::kPackRescue) || creature_rivals::active() ||
+        revive::pvp_damage_now())
         return false;
     float hp = game::health(avatar);
     if (hp <= 0 || hp - damage > 0)

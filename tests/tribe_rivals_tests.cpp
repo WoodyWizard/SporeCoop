@@ -263,11 +263,11 @@ static void test_guest_tool_buy_routing()
     auto tog = plan_tool_buy(false, 1, 1, 20.f, false, 0, true);
     CHECK(tog.ok && tog.target_owner == 0 && tog.food_cost == 0);
 
-    // Tribe Rivals: guest buys Stone Axe (1, cost 15) near own hut with sufficient food
+    // Tribe Rivals: guest buys Flaming Torches (1, cost 25) near own hut with sufficient food
     auto g_ok = plan_tool_buy(true, 1, 1, 25.f, false, 30, true);
-    CHECK(g_ok.ok && g_ok.target_owner == 1 && g_ok.food_cost == 15);
+    CHECK(g_ok.ok && g_ok.target_owner == 1 && g_ok.food_cost == 25);
 
-    // Tribe Rivals: guest buys Torch (3, cost 25) with insufficient food -> rejected
+    // Tribe Rivals: guest buys Throwing Spears (3, cost 25) with insufficient food -> rejected
     auto g_poor = plan_tool_buy(true, 1, 3, 25.f, false, 20, true);
     CHECK(!g_poor.ok && g_poor.food_cost == 25);
 
@@ -675,8 +675,8 @@ static void test_bug1580_alliance_buy_influence_sell_and_ko()
     CHECK(can_buy_influence(true, true, true, 10, 10));
     CHECK(can_buy_influence(true, true, true, 50, 15));
 
-    // Tool sell refund
-    CHECK(tool_sell_refund(1) == 15);
+    // Tool sell refund (TRIBE-08: stock Spore costs 25 for tools 1..6, 20 for 7..9)
+    CHECK(tool_sell_refund(1) == 25);
     CHECK(tool_sell_refund(3) == 25);
     CHECK(tool_sell_refund(9) == 20);
     CHECK(tool_sell_refund(0) == 0);

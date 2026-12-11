@@ -88,6 +88,16 @@ static uint32_t g_split_epoch; // SP-03: Space world_epoch when g_split_pending 
 static int g_split_delta, g_merge_credit;
 static double g_last_report;
 static int g_last_reported = -1;
+static std::map<uint8_t, double> g_own_emp_hit_at; // BUG-1769 (SPACE-08): rate-limit own-empire posse/turret War hits
+struct PendingPvpHit {
+    uint32_t epoch = 0;
+    uint8_t origin = 0;
+    float dmg = 0.f;
+    int type = 0;
+    float dir[3] = {0.f, 0.f, 1.f};
+};
+static std::vector<PendingPvpHit> g_pending_pvp_hits; // BUG-1785 (SPACE-03): defer TakeDamage out of Present
+static bool g_pvp_hit_flush_scheduled = false;
 static double g_last_attacked;
 static uint32_t g_hits_sent, g_hits_got, g_pvp_deaths, g_splits, g_merges, g_enemy_puppets;
 static float g_dmg_got;
@@ -701,47 +711,77 @@ static void on_state(net::Reader& r)
     apply_pending_money(); // at once: before shared.cpp's next total overwrites the money
 }
 
+static void apply_pending_pvp_hits(void*)
+{
+    g_pvp_hit_flush_scheduled = false;
+    auto hits = std::move(g_pending_pvp_hits);
+    g_pending_pvp_hits.clear();
+    if (!spaceext::connected() || !spaceext::in_space() || !spaceext::rivals() || !a_TakeDamage)
+        return;
+    uint32_t cur_epoch = spaceext::world_epoch();
+    for (const auto& h : hits) {
+        if (h.epoch != cur_epoch || spaceext::relation(me(), h.origin) != Relation::War)
+            continue;
+        void* u = my_ufo();
+        if (!u || F<int>(u, kState) == 2)
+            continue;
+        // the shooter must be here (a late hit after a jump is dropped); its puppet is the attacker
+        void* att = nullptr;
+        bool here = false;
+        uint32_t mine = spaceext::ctx().my_place ? spaceext::ctx().my_place() : 0;
+        if (spaceext::ctx().partners)
+            for (auto& p : spaceext::ctx().partners())
+                if (p.id == h.origin && mine && p.place == mine) {
+                    here = true;
+                    if (p.puppet && modes::space_puppet_ok(p.puppet)) // (BUG-0111)
+                        att = p.puppet;
+                }
+        if (!here)
+            continue;
+        float hp0 = F<float>(u, kHp);
+        // through the hooked TakeDamage: squadron's hook runs the rescue filter (an enemy never
+        // rescues), then the game itself: damage, the native death cinematic and respawn.
+        // Hold remote_action_depth so is_cosmetic_player_fx_hit never drops this authoritative War hit.
+        {
+            callguard::Depth ra(spaceext::remote_action_depth());
+            skg::thiscall<int>(a_TakeDamage, (uint8_t*)u + kCombat, h.dmg, kEnemyPol, h.type, (const float*)h.dir,
+                               att ? (uint8_t*)att + kCombat : nullptr);
+        }
+        g_hits_got++;
+        g_dmg_got += std::max(0.f, hp0 - F<float>(u, kHp));
+        double now = H->time_seconds();
+        if (F<int>(u, kState) == 2) {
+            g_pvp_deaths++;
+            spaceext::notice(spaceext::name_of(h.origin) + spaceext::tr(" destroyed your ship", " уничтожает ваш корабль"));
+        } else if (now - g_last_attacked > 15) {
+            spaceext::notice(spaceext::name_of(h.origin) + spaceext::tr(" is attacking you!", " атакует вас!"));
+        }
+        g_last_attacked = now;
+    }
+}
+
 static void on_hit_msg(uint8_t origin, net::Reader& r)
 {
     wire::space_rivalry::Hit m; // (read: the damage above 0 and at most 1e6)
     if (!m.read(r) || m.victim != me() || !spaceext::rivals() || spaceext::relation(me(), origin) != Relation::War)
         return;
-    float dmg = m.dmg;
-    int type = m.type;
-    float dir[3] = {m.dir[0], m.dir[1], m.dir[2]};
-    void* u = my_ufo();
-    if (!u || F<int>(u, kState) == 2)
+    float dmg = net::sane_damage(m.dmg, 100000.f);
+    if (!(dmg > 0.f))
         return;
-    // the shooter must be here (a late hit after a jump is dropped); its puppet is the attacker
-    void* att = nullptr;
-    bool here = false;
-    uint32_t mine = spaceext::ctx().my_place ? spaceext::ctx().my_place() : 0;
-    if (spaceext::ctx().partners)
-        for (auto& p : spaceext::ctx().partners())
-            if (p.id == origin && mine && p.place == mine) {
-                here = true;
-                if (p.puppet && modes::space_puppet_ok(p.puppet)) // (BUG-0111)
-                    att = p.puppet;
-            }
-    if (!here)
-        return;
-    if (!std::isfinite(dir[0]) || !std::isfinite(dir[1]) || !std::isfinite(dir[2]))
-        dir[0] = dir[1] = 0, dir[2] = 1;
-    float hp0 = F<float>(u, kHp);
-    // through the hooked TakeDamage: squadron's hook runs the rescue filter (an enemy never
-    // rescues), then the game itself: damage, the native death cinematic and respawn
-    skg::thiscall<int>(a_TakeDamage, (uint8_t*)u + kCombat, dmg, kEnemyPol, type, (const float*)dir,
-                       att ? (uint8_t*)att + kCombat : nullptr);
-    g_hits_got++;
-    g_dmg_got += std::max(0.f, hp0 - F<float>(u, kHp));
-    double now = H->time_seconds();
-    if (F<int>(u, kState) == 2) {
-        g_pvp_deaths++;
-        spaceext::notice(spaceext::name_of(origin) + spaceext::tr(" destroyed your ship", " уничтожает ваш корабль"));
-    } else if (now - g_last_attacked > 15) {
-        spaceext::notice(spaceext::name_of(origin) + spaceext::tr(" is attacking you!", " атакует вас!"));
+    PendingPvpHit h;
+    h.epoch = spaceext::world_epoch();
+    h.origin = origin;
+    h.dmg = dmg;
+    h.type = m.type;
+    if (std::isfinite(m.dir[0]) && std::isfinite(m.dir[1]) && std::isfinite(m.dir[2])) {
+        h.dir[0] = m.dir[0]; h.dir[1] = m.dir[1]; h.dir[2] = m.dir[2];
     }
-    g_last_attacked = now;
+    if (g_pending_pvp_hits.size() < 64)
+        g_pending_pvp_hits.push_back(h);
+    if (!g_pvp_hit_flush_scheduled && H) {
+        g_pvp_hit_flush_scheduled = true;
+        H->run_outside_frame(apply_pending_pvp_hits, nullptr);
+    }
 }
 
 static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
@@ -883,23 +923,40 @@ bool on_hit(void* ufo, void* attacker, float dmg, int type, const float* dir)
 {
     if (!spaceext::connected() || !spaceext::rivals() || !spaceext::ctx().partners)
         return false;
+    void* me_u = my_ufo();
+    uint32_t my_pol = a_PlayerEmpireID ? skg::cdecl_call<uint32_t>(a_PlayerEmpireID) : 0xFFFFFFFFu;
     for (auto& p : spaceext::ctx().partners()) {
         if (p.puppet != ufo)
             continue;
         g_puppet_hits++; // (tests: any hit on a partner's ship here, also by NPCs or with no attacker)
         g_last_hit_type = type;
-        g_last_hit_att = attacker == my_ufo() ? 1 : attacker ? 2 : 0;
-        if (type == 10 || !attacker || attacker != my_ufo())
+        bool from_me = attacker && attacker == me_u;
+        // BUG-1769 (SPACE-08): relay War hits from our own empire's posse/defenders/colony turrets too.
+        bool from_own_emp = !from_me && attacker && my_pol != 0xFFFFFFFFu && my_pol != 0 &&
+                            skg::readable(attacker, kPol + 4) && F<uint32_t>(attacker, kPol) == my_pol;
+        g_last_hit_att = from_me ? 1 : attacker ? 2 : 0;
+        if (type == 10 || (!from_me && !from_own_emp))
             return false;
         if (spaceext::relation(me(), p.id) != Relation::War)
             return false; // allies and neutrals: the game drops it (same political id, invincible puppet)
+        dmg = net::sane_damage(dmg, 100000.f);
+        if (!(dmg > 0.f))
+            return false;
+        if (from_own_emp) {
+            double now = H ? H->time_seconds() : 0.0;
+            double& last = g_own_emp_hit_at[p.id];
+            if (now - last < 0.05)
+                return true; // rate-limited, still drop local damage on puppet
+            last = now;
+            dmg = std::min(dmg, 5000.f);
+        }
         wire::space_rivalry::Hit h;
         h.victim = p.id;
         h.dmg = dmg;
         h.type = type;
-        h.dir[0] = dir ? dir[0] : 0;
-        h.dir[1] = dir ? dir[1] : 0;
-        h.dir[2] = dir ? dir[2] : 1;
+        h.dir[0] = dir && std::isfinite(dir[0]) ? dir[0] : 0;
+        h.dir[1] = dir && std::isfinite(dir[1]) ? dir[1] : 0;
+        h.dir[2] = dir && std::isfinite(dir[2]) ? dir[2] : 1;
         net::Writer w;
         h.write(w);
         spaceext::send(K_HIT, w);
@@ -1198,6 +1255,8 @@ static void session_end()
     g_hold_set_until = 0;
     g_rivals_sync_pending = false;
     g_rivals_sync_rels.clear();
+    g_own_emp_hit_at.clear();
+    g_pending_pvp_hits.clear();
 }
 
 // ---------------- the Space page ----------------
