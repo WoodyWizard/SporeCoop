@@ -1,0 +1,37 @@
+---
+id: BUG-1780
+title: "Civ Critical: Empty g_pending_npc_offers breaking all 4 Rivals NPC Comm Offers (CIV-01), double-sent $0 free Guest City-Buy (CIV-02), and (0,0,0) targeted Superweapon crash (CIV-03)"
+status: open
+kind: crash
+stage: Civ
+reported: 2026-12-11
+source: Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (4fa2cad9) (CIV-01, CIV-02, CIV-03)
+role: both
+versions: 0.8.7.4
+fixed_in:
+branch: main
+commits:
+tests:
+switch:
+signature:
+docs:
+related:
+---
+
+## Report
+1. CIV-01 (`civ_rivals.cpp:342,2240,2333`): `g_pending_npc_offers` is never populated anywhere, rejecting all 4 NPC comm offers and genuine surrenders for Guests.
+2. CIV-02 (`civ_rivals.cpp:2519-2544`, `civ_host.cpp:1726-1751`): Guest City-Buy sends both `CMD_BUYCITY` and `kSkCommAction`, emits a false refusal notice, and grants the city for $0 during cinematic capture.
+3. CIV-03 (`civ.cpp:3153,3241`, `civ_shots.cpp:134`): targeted superweapons (esp. type 4) at `(0,0,0)` crash Spore in `cPlanetModel::GetNearestCity+0x1B7`.
+
+## Root cause
+Verified directly in SporeCoop HEAD `4fa2cad9` (`v0.8.7.4`) source, design specs (`docs/03-gameplay.md`, `docs/07-modes.md`, `docs/08-ui.md`, `docs/09-coop-design.md`, `docs/11-rivals.md`), GOG 2024 `SporeApp.exe` disassembly, and live `SPORE-lab` run `20261211-002953`.
+
+## Fix
+Validate NPC comm offers against live NPC state/relations + cooldown (and record incoming offers when seen); skip duplicate `kSkCommAction` for accepted City-Buy and charge `host_spend_civ_money` when capture starts; reject near-zero target vectors `< 1.0f` for targeted superweapon types.
+
+## Verification
+- Unit tests (`make -j$(nproc) all && make -j$(nproc) test`) covering all state/wire/logic fixes under ASan, UBSan, TSan, and fuzz decoders.
+- Live multi-instance `SPORE-lab` verification across affected stages.
+
+## History
+- 2026-12-11: opened from Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (`4fa2cad9`).
