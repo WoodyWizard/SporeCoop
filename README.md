@@ -30,7 +30,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
-  <a href="#whats-new-in-085">What's new</a> ·
+  <a href="#whats-new-in-088">What's new</a> ·
   <a href="#two-ways-to-play-together-vs-rivals">Together vs Rivals</a> ·
   <a href="#every-stage-together-and-as-rivals">Every stage</a> ·
   <a href="#features-and-quality-of-life">Features</a> ·
@@ -68,36 +68,37 @@
 
 ---
 
-## What's new in 0.8.5
+## What's new in 0.8.8
 
 The **0.8 line** brings full **Rivals mode** across all five stages, **co-op Galactic Adventures** with a **Shared
-Adventure Editor**, and independent per-player evolution. The latest updates (**`v0.8.3` through `v0.8.5`**) focus on
-**native Windows performance**, **seamless gameplay while the host edits**, **cross-stage creation & Rivals
-reliability**, and **polished 5-language UI**.
+Adventure Editor**, independent per-player evolution, native Windows performance optimizations, and 5-language UI. The
+latest releases (**`v0.8.6` through `v0.8.8.1`**) deliver **full stage action & Guest-to-Guest parity**, **Rivals
+Fog-of-War privacy**, **100% 5-language UI coverage**, and **400+ independently verified stability, ABI, and security
+fixes**.
 
-### Latest highlights (`0.8.3` - `0.8.5`)
-- **⚡ Native Windows Host & Guest FPS Overhaul:** added a stack-scoped `VirtualQuery` region cache (`ReadRegionCache`,
-  256 regions) across frame ticks, simulation updates, overlays, and destroy guards, eliminated per-bucket memory probes
-  in `parts::census`, replaced hot `for_each_object` scans in Creature Rivals / NPC AI / Civ Rivals with O(1) caches,
-  and bounded long-session caches against 32-bit memory leaks. Eliminates the ~20 FPS host drops and 1-second stutter
-  storms on native Windows.
-- **📋 Settings Dropdown Menus (#227), Saved Co-op Worlds Picker & UI Polish:** multi-option Settings rows (*DNA and
-  progress*, *Players who can join*, *Difficulty for 3-4 players*, *Host autosave*, *Frame rate cap*, *Third-person
-  FOV*, *Language*) now open a Spore-styled dropdown list with outside-click and `Escape` dismissal. Saved co-op worlds
-  in `Game1..GameN` are accessible straight from the **Co-op** screen (with one-click return to `Game0` and a persistent
-  host creation cache so reopened saves keep their species without `?` placeholders). Also adds `Escape` to close
-  **F9**, opaque wrapped 9-slice hover tooltips, a dark HUD backdrop, clustered Civ vehicle nameplates, and toast
-  deduplication.
-- **🌍 5-Language UI & Streamer Mode:** full interface localization in **English, Russian, Hungarian, Spanish, and
-  Chinese** (`Auto` or manual selection in Settings), plus **Hide IP (streamer mode)** to mask host addresses across the
-  lobby, Join field, Recent servers, connection status, and automatic vote popups.
-- **🎨 All-Stage Creation Integrity & Seamless Away-Play:** guests keep playing, fighting, befriending, and buying
-  units/babies/vehicles smoothly while the host is in an editor, with clean resync on return. Hardened creation,
-  building, vehicle, UFO, and Galactic Adventures captain sync (including automatic missing-part / Creepy & Cute
-  substitution, clean save stripping, deterministic Space planet spice & names, and Quick Play adventure matching).
-- **🛡️ Deep Rivals & Stability Sweep:** resolved Tribe/Civ Rivals victory softlocks on disconnected rivals, 3-4 player
-  slot-reuse state protection, Host City Planner guards, Space `left_to_menu` re-emigration, Cell warm-reconnect tier
-  checks, Creature Rivals guest mating/pack/scale/stealth fixes, and Rivals catch-up/draft gates.
+### Latest highlights (`0.8.6` - `0.8.8.1`)
+- **🌍 Full Stage Action & Guest-to-Guest Parity (`0.8.6` - `0.8.7`):** bridged native Civilization comm-screen
+  diplomacy & money gifts (Host <-> Guest and Guest <-> Guest), live Space Colony Incredi-Pak placement and
+  bidirectional Space Colony Planner sync, Solar System orbital sync, Space GA mission / NPC quest / tribute /
+  terraforming fauna sync, all major Space tools (Staff of Life, Genesis Device, Monolith, Cloak, Eradicator, Mind
+  Erase, Abduct, Drop Cargo, AOE Repair, Rally Call, Supersizer, Hologram, Crop Circles, Tweaker, Beam Down), Tribe
+  consequence abilities & animal taming, Cell/Creature revive cooldowns (30 s / 60 s), and Guest-to-Guest leader
+  election with 14-subsystem Shared Adventure Editor `Test Play`.
+- **🛡️ Deep ABI, Security & Playtest-Hardened Stability (`0.8.7.1` - `0.8.8.1`):** resolved over 400 verified issues
+  across native hooks, 32-bit memory bounds, wire fuzzing, updater/installer safety, and a ~7-hour all-stage automated
+  playtest marathon. Includes Space null-empire / Drop Cargo / emigration crash guards, paced Space reconnect species
+  transfers, Civ `Editor -> Civ` black-screen recovery, instant guest unfreeze when the host moves from City Planner to
+  Building/Vehicle Editor, 10-minute queued Civ command retention, and persistent Space Together guest UFOs & captains
+  across rejoins.
+- **🕵️ Rivals Fog-of-War Privacy, HUD Polish & 100% 5-Language UI (`0.8.7` - `0.8.8`):** enforces Rivals Fog-of-War
+  across all 5 stages (hiding non-allied enemy locator arrows, 3D RTS cursors, Galaxy Map details, and enemy
+  economy/HP), unifies overlay suppression with 110 px crowd nametag clustering, locks mid-stage Rivals presets cleanly
+  without affecting Together saves, masks host IPs across every UI/status/log surface in streamer mode, and completes
+  **100% 5-language localization** (**EN / RU / HU / ES / ZH**, 1,100+ strings, 0 missing keys).
+- **⚡ Native Windows Performance & Seamless UX (`0.8.3` - `0.8.5`):** stack/TLS-scoped `ReadRegionCache` and O(1)
+  simulation caches eliminate host FPS drops and stutter storms on native Windows; Settings dropdown menus (#227),
+  Saved Co-op Worlds picker (`Game1..GameN` with one-click return to `Game0`), `Escape` to close **F9**, wrapped
+  9-slice hover tooltips, and seamless guest play while the host visits editors.
 
 ### Core `0.8` pillars
 - **⚔️ Rivals mode across all 5 stages:** own nest & herd, tribe village, civilization nation, and emigrated Space
@@ -107,8 +108,8 @@ reliability**, and **polished 5-language UI**.
   Tribe consequence abilities, Creature-to-Tribe pack pets, and Space philosophy - or pick prior-stage cards / any of
   the **10 Space philosophies** from **F9 -> Rivals** when joining mid-campaign.
 - **🌟 Co-op Galactic Adventures & Shared Adventure Editor:** play adventures together with synced goals, acts,
-  host-simulated enemies, and your own captains, or build adventures collaboratively with 2-4 players in real time
-  (live drag preview, per-marker leases, per-player Undo/Redo).
+  held items, NPC animations, host-simulated enemies, Guest-to-Guest leader election, and your own captains - or build
+  and `Test Play` adventures collaboratively with 2-4 players in real time.
 
 Full history: [CHANGELOG.md](CHANGELOG.md) · Downloads & release notes: [Releases](https://github.com/WoodyWizard/SporeCoop/releases).
 
@@ -139,12 +140,12 @@ Full Rivals specification: **[docs/11-rivals.md](docs/11-rivals.md)**.
 
 | Stage | 🤝 Together (Co-op) | ⚔️ Rivals (Own Bases) |
 |---|---|---|
-| 🦠 **Cell** | **Symbiosis:** shared tide pool, nearby regeneration, lethal bites knock you out for 10 s so a partner can revive you (or you respawn small beside them). Optional wild cells from players' *My Creations*. | **Race to land:** shared tide pool and physical food, independent DNA and evolution bars, war-gated PvP bites dropping meat chunks, first-to-full-bar win + part draft. |
-| 🦎 **Creature** | **Pack:** hunt together for +25 % damage, pack rescue & 60 s partner revive, nearby healing, guest pack recruitment, cocoon animation while editing, and guest befriending. | **Rival species:** own nest and family herd, isolated DNA/brain/parts, per-player wild species relations & Influence, war family PvP, uninterrupted play while rivals edit. |
-| 🔥 **Tribe** | **Chiefs:** members split across players (wearing each player's own species & tribal outfit), chief +20 % aura, +50 % *pincer* bonus, duet befriending, 80-food co-op epic creature, and guest consequence abilities. | **Rival villages:** each player takes over an NPC tribe with Creature-stage pack pets transferred as domesticated animals, own food/huts/tools, war raids, alliance gifts, and >50 % subjugation win. |
-| 🏙️ **Civilization** | **Governors:** own cities, vehicles, buildings, and citizens in your own designs; Military / Economic / Religious roles; +50 % joint siege; city attack beacons; superweapon votes; optional separate money. | **Rival nations:** own nation with guaranteed capital specialty conversion matching your Tribe path, own treasury & superweapons, city captures (inviolable capitals), alliance trade, and >50 % city win. |
-| 🚀 **Space** | **A galaxy together:** partners on the galaxy map with one-click jumps, allied colonies, spice & tool trading, deterministic planet spice & names, co-op contracts, shared NPC diplomacy, 20 s disabled-ship rescue, own captains, and the Galactic Core together. | **Rival empires:** guests emigrate to a nearby matching homeworld with their own Space philosophy & archetype tool, Ally-only jumps, mutual empire mirrors, inviolable homeworlds, and a Chronicle race to the Core. |
-| 🌟 **Galactic Adventures** | **Shared adventures:** automatic Quick Play adventure matching, synced goals, act transitions, win/fail outcomes, host-simulated enemies, and each player's own captain with synced GA gear. | **Shared Adventure Editor:** 2-4 players build an adventure together in real time with synced markers, acts, captain assets, live drag preview, per-marker leases, and per-player Undo/Redo. |
+| 🦠 **Cell** | **Symbiosis:** shared tide pool, nearby regeneration, lethal bites & swallows knock you out for 10 s (30 s KO cooldown) so a partner can revive you, synced spike/bud/epic weak spots, and optional wild cells from players' *My Creations*. | **Race to land:** shared tide pool and physical food, independent DNA and evolution bars, war-gated PvP bites & poison dropping meat chunks, first-to-full-bar win + part draft. |
+| 🦎 **Creature** | **Pack:** hunt together for +25 % damage, pack rescue & 60 s partner revive (60 s cooldown), nearby healing, guest pack recruitment, cocoon animation while editing, rock/stick/fruit carry sync, and guest befriending. | **Rival species:** own nest and family herd, isolated DNA/brain/parts, per-player wild species relations & Influence, war family PvP, Fog-of-War stealth/nametag privacy, and uninterrupted play while rivals edit. |
+| 🔥 **Tribe** | **Chiefs:** members split across players (wearing each player's own species & tribal outfit), chief +20 % aura, +50 % *pincer* bonus, duet befriending, 80-food co-op epic creature, fishing, animal taming, and synced consequence abilities (Traps, Fireworks, Beastmaster, Refreshing Storm, Flying Fish). | **Rival villages:** each player takes over an NPC tribe with Creature-stage pack pets transferred as domesticated animals, own food/huts/tools, Fog-of-War hidden cursors, war raids, alliance gifts, and >50 % subjugation win. |
+| 🏙️ **Civilization** | **Governors:** own cities, vehicles, buildings, turrets, ornaments, walls, and live renames in your own designs; Military / Economic / Religious roles; +50 % joint siege; city attack beacons; superweapon votes; native comm-screen money gifts; optional separate money; 10-minute queued commands while host edits. | **Rival nations:** own nation with guaranteed capital specialty conversion matching your Tribe path, native comm-screen war/diplomacy & gifts, own treasury & superweapons, Fog-of-War privacy, inviolable capitals, alliance trade, and >50 % city win. |
+| 🚀 **Space** | **A galaxy together:** partners on the galaxy map with 3-4p jump picker, live Colony Incredi-Pak placement & bidirectional Space Colony Planner, Solar System orbital sync, synced Space tools & terraforming fauna, shared NPC diplomacy/tribute/GA missions/quests, 20 s disabled-ship rescue, persistent own UFO & captain on rejoin, and the Galactic Core together. | **Rival empires:** guests emigrate to a nearby matching homeworld with their own Space philosophy & archetype tool, Ally-only jumps, Galaxy Map Fog-of-War, mutual empire mirrors, inviolable homeworlds, and a Chronicle race to the Core. |
+| 🌟 **Galactic Adventures** | **Shared adventures:** automatic Quick Play matching, Guest-to-Guest leader election, synced goals, acts, Play Again resets, props/crates/powerups/held items, NPC animations, host-simulated enemies, and each player's own captain with synced GA gear. | **Shared Adventure Editor:** 2-4 players build and `Test Play` an adventure together in real time with 14-subsystem blob sync, synced markers, acts, terraform, captain assets, live drag preview, per-marker leases, and per-player Undo/Redo. |
 
 <table>
   <tr>
@@ -303,9 +304,10 @@ SporeCoop runs Galactic Adventures (`SporebinEP1\SporeApp.exe`).
 | **Steam** (Spore + Galactic Adventures) | ✅ | ✅ |
 | **EA app / Origin / Disc / GOG 2016** | ❌ | ❌ |
 
-GOG and Steam players play together seamlessly; every player needs the same `0.8.x` SporeCoop version. Older GOG 2016
-and EA app/disc builds are detected safely (the game still launches normally, co-op stays off). Build hashes and full
-test matrix: [INSTALL.md, compatibility details](docs/INSTALL.md#compatibility-details).
+GOG and Steam players play together seamlessly; every player should install the same SporeCoop release (`0.8.6` through
+`0.8.8.1` are wire-compatible). Older GOG 2016 and EA app/disc builds are detected safely (the game still launches
+normally, co-op stays off). Build hashes and full test matrix:
+[INSTALL.md, compatibility details](docs/INSTALL.md#compatibility-details).
 
 ---
 
@@ -344,7 +346,7 @@ test matrix: [INSTALL.md, compatibility details](docs/INSTALL.md#compatibility-d
 **Example: two friends over the internet**
 
 ```text
-Alice (GOG) and Bob (Steam) install Tailscale and the same SporeCoop 0.8.5 version.
+Alice (GOG) and Bob (Steam) install Tailscale and the same SporeCoop 0.8.8.1 version.
 Alice: Co-op -> "Alice" -> Host a game -> picks "All rivals" (or "All together") -> Host -> loads her planet.
        The lobby shows: Friends connect to: 100.64.12.7:47810
 Bob:   Co-op -> "Bob" -> Join a game -> enters 100.64.12.7 -> Join.
@@ -376,10 +378,10 @@ Yes. Every player needs their own copy of Spore + Galactic Adventures (GOG or St
 <details>
 <summary><b>Why is my FPS low or capped at 30/60?</b></summary>
 
-Make sure every player is updated to **`v0.8.5`** (press **F9 -> Update**), which includes the native Windows Host &
-Guest CPU/FPS optimizations (`ReadRegionCache` + O(1) simulation caches). Then open **F9 -> Settings -> Display ->
-Frame rate cap** and pick a fixed limit such as **`60`**, **`120`**, or **`144 fps`** instead of **`Auto`** so
-SporeKit replaces Spore's coarse stock 16 ms frame limiter with a high-resolution timer.
+Make sure every player is updated to the latest **`v0.8.8.1`** release (press **F9 -> Update**), which includes the
+native Windows Host & Guest CPU/FPS optimizations (`ReadRegionCache` + O(1) simulation caches). Then open **F9 ->
+Settings -> Display -> Frame rate cap** and pick a fixed limit such as **`60`**, **`120`**, or **`144 fps`** instead of
+**`Auto`** so SporeKit replaces Spore's coarse stock 16 ms frame limiter with a high-resolution timer.
 
 </details>
 
@@ -435,15 +437,17 @@ per-connection SHA-256 challenge, and downloads updates exclusively from this re
 
 ## Status and roadmap
 
-**Current release: `v0.8.5.2`** ([latest release](https://github.com/WoodyWizard/SporeCoop/releases/latest)) - full
+**Current release: `v0.8.8.1`** ([latest release](https://github.com/WoodyWizard/SporeCoop/releases/latest)) - full
 2-4 player co-op **and** Rivals mode across Cell, Creature, Tribe, Civilization, Space, and Galactic Adventures (plus
-the Shared Adventure Editor), with 5-language UI and native Windows performance optimizations.
+the Shared Adventure Editor), with 100% 5-language UI coverage, Rivals Fog-of-War privacy, and native Windows
+performance optimizations.
 
 Verified automatically on real game instances in a parallel Linux/Wine test lab:
-- **820+ scenario test scripts** (+ regression twins, pixel-checked `ui_golden` snapshots, and bad-network proxies)
-  covering real UI clicks, editors, bad networks, and rejoins
-- **4-player full Cell-to-Galactic-Core bot campaigns** for both **Together** and **Rivals** modes
-- **1,618+ resolved bug & feature tickets**, each tracked with repros and regression checks
+- **1,580+ scenario test scripts** (+ regression twins, pixel-checked `ui_golden` snapshots, bad-network proxies, and
+  ASan/UBSan/TSan + wire-fuzzer unit tests) covering real UI clicks, editors, bad networks, and rejoins
+- **4-player full Cell-to-Galactic-Core bot campaigns** and **multi-hour AI-driven all-stage playtest marathons** for
+  both **Together** and **Rivals** modes
+- **1,660+ resolved bug & feature tickets**, each tracked with repros and regression checks
   ([docs/tickets](docs/tickets/README.md))
 
 Known issues: [docs/known-issues.md](docs/known-issues.md) · Early stability methodology:
@@ -451,11 +455,12 @@ Known issues: [docs/known-issues.md](docs/known-issues.md) · Early stability me
 Found a bug? Type `/bug <what happened>` in co-op chat and follow [docs/REPORTING.md](docs/REPORTING.md).
 
 **Roadmap:**
-- [x] **Co-op Galactic Adventures & Shared Adventure Editor** (shipped in `0.7.99` / `0.8.0`)
+- [x] **Co-op Galactic Adventures & Shared Adventure Editor** (shipped in `0.7.99` / `0.8.0`, expanded to 14 subsystems & `Test Play` in `0.8.7`)
 - [x] **Rivals mode across all 5 stages** with diplomacy, Influence, drafts, Chronicle & independent evolution (shipped
   in `0.8.0` - `0.8.1`)
-- [x] **5-language UI (EN / RU / HU / ES / ZH), Streamer Mode & Settings dropdowns** (shipped in `0.8.1.2` - `0.8.5`)
+- [x] **5-language UI (EN / RU / HU / ES / ZH), Streamer Mode & Settings dropdowns** (shipped in `0.8.1.2` - `0.8.5`, 100% string coverage in `0.8.8`)
 - [x] **Native Windows Host & Guest FPS overhaul & seamless guest away-play** (shipped in `0.8.3` - `0.8.5`)
+- [x] **Full stage action parity, Rivals Fog-of-War privacy & deep ABI/security hardening** (shipped in `0.8.6` - `0.8.8.1`)
 - [ ] Easier internet play (built-in NAT traversal / relay without VPN or manual port forwarding)
 - [ ] Testing and support for the EA app build, plus Steam online overlay verification
 - [ ] Expanded 4-player stress tests for co-op Galactic Adventures and cross-stage mixed Together/Rivals campaigns
@@ -493,8 +498,8 @@ tools/package.sh                      # out/dist/SporeCoop-<version>.zip
 | `SporeKit` | In-game runtime: symbols, hooks, console, input, hot reload, frame limiter, crash & hang logs | [`sporekit/`](sporekit/), [`sdk/`](sdk/include/) |
 | `coop` | Multiplayer mod: sessions, world sharing, Together & Rivals modules per stage, Shared Adventure Editor, 5-language native UI | [`mods/coop/`](mods/coop/) |
 | `installer` / `updater` | `SporeCoopSetup.exe` GUI installer (with version selector) and in-game HTTPS updater | [`installer/`](installer/), [`updater/`](updater/) |
-| `symbols` | Game function addresses for GOG 2024 / Steam (2,413 ModAPI ported + 1,330 verified overrides) | [`data/symbols/`](data/symbols/) |
-| `tests` | Scenario tests, 4-player campaign bots, chaos bot, bad-network proxy, and parallel test lab | [`tools/tests/`](tools/tests/), [`tools/lab.py`](tools/lab.py) |
+| `symbols` | Game function addresses for GOG 2024 / Steam (2,413 ModAPI ported + 1,487 verified overrides) | [`data/symbols/`](data/symbols/) |
+| `tests` | Scenario tests, 4-player campaign bots, AI playtest runner, chaos bot, bad-network proxy, and parallel test lab | [`tools/tests/`](tools/tests/), [`tools/lab.py`](tools/lab.py), [`tools/ai_playtest.py`](tools/ai_playtest.py) |
 
 Developer docs: [architecture](docs/01-architecture.md) · [netcode](docs/04-netcode.md) ·
 [reverse engineering](docs/05-re-notes.md) & [per-stage notes](docs/re/) · [Rivals design](docs/11-rivals.md) ·
