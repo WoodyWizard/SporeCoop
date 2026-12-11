@@ -89,6 +89,7 @@ static TerraformCommitHistory_t o_TerraformCommitHistory;
 static SwitchToPlayMode_t o_SwitchToPlayMode;
 
 static uintptr_t a_ScenarioModePtr;
+static uintptr_t a_ScenarioLoaderState;
 static uintptr_t a_SwitchToEditMode;
 static uintptr_t a_ScenarioRequestReset;
 static uintptr_t a_StateManagerGet;
@@ -194,6 +195,7 @@ static wire::Key3 g_ed_presence_dk;
 static bool g_ed_presence_active = false;
 static double g_ed_last_presence = -1e9;
 static uint32_t g_blob_seq = 0;
+static bool g_terraform_dirty = false; // not a lab switch: tracks whether terrain/planet props changed in current draft
 static adv_editor_ext::MultiBlobAssembler g_blob_assembler;
 static adv_editor_ext::PacedBlobQueue g_blob_out_queues;
 constexpr size_t kBlobPendingWindow = 64;
@@ -902,6 +904,13 @@ static void apply_scenario_resource_blob(void* data, const std::vector<uint8_t>&
     }
 }
 
+static bool scenario_loader_ready()
+{
+    if (!a_ScenarioLoaderState || !skg::readable((void*)a_ScenarioLoaderState, 4))
+        return true;
+    return *(const uint32_t*)a_ScenarioLoaderState == 4u;
+}
+
 static void apply_terraform_props_blob(const std::vector<uint8_t>& bytes)
 {
     if (bytes.empty() || !a_PropertyListCtor || !a_PropertyListRead || !a_FixedMemoryStreamCtor ||
@@ -936,6 +945,7 @@ static void apply_terraform_props_blob(const std::vector<uint8_t>& bytes)
             skg::vcall<uint32_t>(orig_parent, 0x04 / 4); // Release our guard ref
         }
         skg::thiscall<void>(a_TerraformApplyChanges, tf);
+        g_terraform_dirty = true;
         g_blobs_rx++;
     }
     skg::vcall<void>(pl, 0x08 / 4, 0u);
@@ -956,11 +966,13 @@ static void send_snapshot_to_peer(uint8_t peer)
             if (serialize_scenario_resource(data, blob))
                 send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob, peer);
         }
-        if (void* sm = scenario_mode(); sm && skg::readable(sm, 0x20)) {
-            if (void* tf = skg::field<void*>(sm, 0x18)) {
-                std::vector<uint8_t> tf_blob;
-                if (serialize_terraform_props(tf, tf_blob))
-                    send_editor_blob(adv_editor_ext::BLOB_TERRAFORM, tf_blob, peer);
+        if (g_terraform_dirty && scenario_loader_ready()) {
+            if (void* sm = scenario_mode(); sm && skg::readable(sm, 0x20)) {
+                if (void* tf = skg::field<void*>(sm, 0x18)) {
+                    std::vector<uint8_t> tf_blob;
+                    if (serialize_terraform_props(tf, tf_blob))
+                        send_editor_blob(adv_editor_ext::BLOB_TERRAFORM, tf_blob, peer);
+                }
             }
         }
     }
@@ -1197,6 +1209,10 @@ static void drain_native_jobs_task(void*)
         g_native_jobs.clear();
         return;
     }
+    // Wait until ScenarioLoader (0x015ACC30) finishes initial async model baking (state == 4) before running
+    // ClearScene / RebuildScene / TerraformApplyChanges, otherwise 0x00EF01C0 dereferences freed objects (BUG-1739).
+    if (!scenario_loader_ready())
+        return;
     void* data = scenario_data();
     if (!data)
         return;
@@ -1250,7 +1266,7 @@ static void drain_native_jobs_task(void*)
 static void queue_native_job(NativeJob job)
 {
     g_native_jobs.push_back(std::move(job));
-    if (!g_native_drain_queued && H) {
+    if (!g_native_drain_queued && scenario_loader_ready() && H) {
         g_native_drain_queued = true;
         H->run_outside_frame(drain_native_jobs_task, nullptr);
     }
@@ -1310,6 +1326,7 @@ static void clear_local_editor_bindings()
     g_blob_assembler.reset();
     g_native_jobs.clear();
     g_blob_out_queues.clear();
+    g_terraform_dirty = false;
 }
 
 static bool guest_handle_session_reset(const wire::adv_editor::DraftHeader& hdr, const wire::Key3& local_dk)
@@ -1345,6 +1362,8 @@ static void host_ensure_session(void* data, uint8_t skip_reset_peer = 0xFF)
     if (g_host.active() && g_last_data == data && g_host.state.draft_key == dk)
         return;
     bool same_draft_save = (g_last_data == data);
+    if (!same_draft_save)
+        g_terraform_dirty = false;
     uint32_t prev_sid = g_host.state.session_id;
     g_uid_to_slot.clear();
     g_slot_to_uid.clear();
@@ -1820,6 +1839,7 @@ static void SK_THISCALL h_TerraformCommitHistory(void* tf)
     if (!game::on_main() || !hooks_active() || !tf)
         return;
     g_undo_router.on_native_commit();
+    g_terraform_dirty = true;
     if (!g_editor_full_fix)
         return;
     std::vector<uint8_t> blob;
@@ -1913,8 +1933,10 @@ static void SK_THISCALL h_Undo(void* hist)
                 std::vector<uint8_t> tf_after;
                 if (serialize_terraform_props(tf, tf_after)) {
                     uint32_t tf_crc_after = adv_editor_ext::crc32_bytes(tf_after.data(), tf_after.size());
-                    if (!had_tf_before || tf_crc_after != tf_crc_before)
+                    if (!had_tf_before || tf_crc_after != tf_crc_before) {
+                        g_terraform_dirty = true;
                         send_editor_blob(adv_editor_ext::BLOB_TERRAFORM, tf_after);
+                    }
                 }
             }
         }
@@ -1975,8 +1997,10 @@ static void SK_THISCALL h_Redo(void* hist)
                 std::vector<uint8_t> tf_after;
                 if (serialize_terraform_props(tf, tf_after)) {
                     uint32_t tf_crc_after = adv_editor_ext::crc32_bytes(tf_after.data(), tf_after.size());
-                    if (!had_tf_before || tf_crc_after != tf_crc_before)
+                    if (!had_tf_before || tf_crc_after != tf_crc_before) {
+                        g_terraform_dirty = true;
                         send_editor_blob(adv_editor_ext::BLOB_TERRAFORM, tf_after);
+                    }
                 }
             }
         }
@@ -2459,6 +2483,10 @@ void tick(double now)
     }
 
     drain_outgoing_blobs();
+    if (!g_native_jobs.empty() && !g_native_drain_queued && scenario_loader_ready() && H) {
+        g_native_drain_queued = true;
+        H->run_outside_frame(drain_native_jobs_task, nullptr);
+    }
 
     if (is_ed_leader()) {
         host_ensure_session(data);
@@ -2510,6 +2538,7 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     C = std::move(ctx);
 
     a_ScenarioModePtr = H->sym("App::cScenarioMode::ptr");
+    a_ScenarioLoaderState = H->sym("SporeCoop::ScenarioLoader_State");
     a_SwitchToEditMode = H->sym("SporeCoop::ScenarioMode_SwitchToEditMode");
     a_ScenarioRequestReset = H->sym("SporeCoop::ScenarioRequest_Reset");
     a_StateManagerGet = H->sym("App::IStateManager::Get");
@@ -2671,11 +2700,13 @@ std::string command(const std::vector<std::string>& args)
                 std::vector<uint8_t> blob;
                 if (serialize_scenario_resource(data, blob))
                     send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob);
-                if (void* sm = scenario_mode(); sm && skg::readable(sm, 0x20)) {
-                    if (void* tf = skg::field<void*>(sm, 0x18)) {
-                        std::vector<uint8_t> tf_blob;
-                        if (serialize_terraform_props(tf, tf_blob))
-                            send_editor_blob(adv_editor_ext::BLOB_TERRAFORM, tf_blob);
+                if (g_terraform_dirty && scenario_loader_ready()) {
+                    if (void* sm = scenario_mode(); sm && skg::readable(sm, 0x20)) {
+                        if (void* tf = skg::field<void*>(sm, 0x18)) {
+                            std::vector<uint8_t> tf_blob;
+                            if (serialize_terraform_props(tf, tf_blob))
+                                send_editor_blob(adv_editor_ext::BLOB_TERRAFORM, tf_blob);
+                        }
                     }
                 }
             }

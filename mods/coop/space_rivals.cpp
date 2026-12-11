@@ -1764,8 +1764,12 @@ static void apply_guest_emigration_task(void*)
             F<float>(new_rec, 0xB8) = 0.5f;
         }
 
-        // BUG-1732: promote new_rec to tech 5 BEFORE a_AddStar so AddStarOwnership sees a tech-5 planet
+        // BUG-1732: assign star empire ID BEFORE tech-5 promotion so FillPlanetDataForTechLevel(5)
+        // resolves GetEmpire(new_star+0x54) == emp (avoiding null this in cEmpire_RequireHomePlanet),
+        // then promote new_rec to tech 5 BEFORE a_AddStar so AddStarOwnership sees a tech-5 planet
         // and runs ConvertPlanetOwner on the first call, and set star+0x4C = 5 and star+0x5C |= 0x105 (kStarFlagColonized).
+        F<uint32_t>(new_star, 0x54) = mp;
+        F<uint32_t>(new_star, 0x4C) = 5u;
         if (F<int32_t>(new_rec, 0x194) != 5) {
             cdecl_call<void>(a_PlanetTech, new_rec, 5);
             cdecl_call<void>(a_FillPlanet, new_rec, 5);
@@ -1776,8 +1780,6 @@ static void apply_guest_emigration_task(void*)
             if (readable(cd, 0x18))
                 F<uint32_t>(cd, 0x14) = mp;
         ensure_city_count(new_rec, mp, g_my_emig.target_cities);
-        F<uint32_t>(new_star, 0x54) = mp;
-        F<uint32_t>(new_star, 0x4C) = 5u;
         thiscall<void>(a_AddStar, emp, new_star);
         thiscall<void>(a_AddPlanet, emp, new_rec);
         thiscall<void>(a_SetHomePlanet, emp, new_rec);
