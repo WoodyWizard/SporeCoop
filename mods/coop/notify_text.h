@@ -3,6 +3,7 @@
 // a CJK one ended inside a character) and the panel kind was guessed from English words in it.
 #pragma once
 
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -93,21 +94,94 @@ inline std::vector<std::string> lines_of(const std::string& s, float max_px = kL
     return {a, b};
 }
 
-// The kind of a notice without one given by its code (system texts of the mod, in English): the
-// panel colour, icon and time. Player chat always has its kind given ("chat") and is never guessed.
+// The kind of a notice without one given by its code (system texts of the mod, in all 5 supported
+// languages: EN/RU/HU/ES/ZH; BUG-1799 DESIGN-14): the panel colour, icon and time. Player chat always
+// has its kind given ("chat") and is never guessed.
 inline const char* kind_of(const std::string& s)
 {
     auto has = [&](const char* w) { return s.find(w) != std::string::npos; };
+    auto any = [&](std::initializer_list<const char*> ws) {
+        for (const char* w : ws)
+            if (has(w))
+                return true;
+        return false;
+    };
     if (has("knocked out") || has("lost") || has("under attack") || has("failed") ||
         has("running out of memory") || has("Мало памяти"))
         return "danger";
+    if (g_fix && any({"not revived", "You are down", "declared war", "now at war", "wiped out", "Warning:",
+                      "cannot advance", "cannot open the editor",
+                      // RU
+                      "не хватает памяти", "в нокауте", "без сознания", "не успели оживить", "под атакой",
+                      "атакует вас", "объявляет войну", "началась война", "уничтожено", "Не удалось",
+                      "Ошибка", "Внимание:", "Нельзя перейти", "Нельзя открыть",
+                      // HU
+                      "kifogy a memóriából", "kiütve", "Földre kerültél", "nem lett időben újraélesztve",
+                      "támadás alatt", "hadat üzent", "kitört a háború", "megsemmisült", "sikertelen",
+                      "Nem sikerült", "Figyelem:",
+                      // ES
+                      "sin memoria", "inconsciente", "derribado", "no fue revivido", "bajo ataque",
+                      "declaró la guerra", "ahora en guerra", "aniquilada", "No se pudo", "Aviso:",
+                      // ZH
+                      "内存即将耗尽", "已昏迷", "已倒地", "你已倒下", "未能及时被复活", "遭到攻击",
+                      "宣战", "现在开战", "被全灭", "失败", "无法", "警告:"}))
+        return "danger";
     if (has("revived") || has("saved") || has("respawned") || has("evolved"))
+        return "good";
+    if (g_fix && any({"are now allies", "signed peace", "recovered", "Recruited", "back on your feet",
+                      // RU
+                      "оживил", "сохранён", "сохранен", "возродил", "эволюционировал", "теперь союзники",
+                      "заключили мир", "пришёл в себя", "Принят в вашу стаю", "снова на ногах",
+                      // HU
+                      "újraéleszt", "mentve", "újraéled", "fejlődött", "mostantól szövetségesek",
+                      "békét köt", "felépült", "Felvéve", "Újra talpon",
+                      // ES
+                      "revivió", "reanim", "guardado", "reapareció", "reaparecida", "evolucionó",
+                      "ahora son aliados", "firmaron la paz", "recuperado", "Reclutado", "vuelto a ponerte en pie",
+                      // ZH
+                      "复活了", "已保存", "已重生", "以小体型重生", "现在是盟友", "签署了和平",
+                      "恢复行动", "已招募", "重新站起来"}))
         return "good";
     if (has(" left") || has("disconnected") || has("timeout") || has("closed"))
         return "leave";
+    if (g_fix && any({"Disconnected",
+                      // RU
+                      " вышел", " покинул", "отключ", "Отключ", "таймаут", "закрыт",
+                      // HU
+                      " kilépett", "szétkapcsol", "Szétkapcsol", "időtúllépés", "bezár",
+                      // ES
+                      " salió", "desconect", "Desconect", "tiempo agotado", "cerrad",
+                      // ZH
+                      " 离开", "已断开", "超时", "已关闭"}))
+        return "leave";
     if (has("joined") || has("appeared") || has("connected") || has("hosting"))
         return "join";
+    if (g_fix && any({"Connected", "Hosting",
+                      // RU
+                      " вошёл", "присоединил", "появил", "подключ", "Подключ", "Сервер запущен", "сервер на UDP",
+                      // HU
+                      "csatlakoz", "Csatlakoz", "megjelent", "Szerver indítva", "szerver az UDP",
+                      // ES
+                      "se unió", "apareció", "conectado", "Conectado", "alojando", "Alojando",
+                      // ZH
+                      "加入了", "出现了", "已连接", "正在端口托管", "正在 UDP 端口托管"}))
+        return "join";
     if (has("evolve") || has("ready") || has("vote"))
+        return "vote";
+    if (g_fix && any({"superweapon", "wants to move on", "wants to edit", "proposed an alliance",
+                      "proposed peace", "Draft started",
+                      // RU
+                      "эволюц", "готов", "голос", "супероружие", "хочет перейти", "хочет открыть редактор",
+                      "предлагает вам союз", "предлагает вам мир", "Драфт начался",
+                      // HU
+                      "fejlőd", "kész", "Kész", "szavaz", "szuperfegyver", "tovább akar lépni",
+                      "szövetséget ajánlott", "békét ajánlott", "Draft elindult",
+                      // ES
+                      "evolucion", "listo", "votac", "superarma", "quiere pasar", "te propuso",
+                      "Comenzó el draft",
+                      // ZH
+                      "准备就绪", "投票", "超级武器", "想进入", "想进行进化", "提议结盟",
+                      "提议和平", "选秀开始"}))
         return "vote";
     if (!g_fix && has(": ")) // system lines with a colon were styled as chat (BUG-0129)
         return "chat";

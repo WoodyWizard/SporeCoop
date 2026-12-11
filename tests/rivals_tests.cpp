@@ -946,7 +946,7 @@ static void test_wave_de_h2_and_i18n()
               "H2-1: clearing sole finisher resets catchup_active/ends_at/remaining/stage_finished");
         CHECK(!race.tick(500.0), "H2-1: subsequent race tick does not fire stage race end with winner=255");
 
-        // Multi-finisher case (BUG-1694): clearing #1 when #2 remains preserves #2's rank (never recycles #1)
+        // Multi-finisher case (BUG-1798 / DESIGN-11): clearing #1 when #2 remains promotes #2 -> #1 so winner holds #1
         race.reset(rivals::Stage::Creature);
         race.players[0].present = true;
         race.players[1].present = true;
@@ -954,9 +954,9 @@ static void test_wave_de_h2_and_i18n()
         CHECK(race.report_complete(1, 3, 180.0, 100.0) == 1, "H2-1 multi: P1 finishes #1");
         CHECK(race.report_complete(2, 3, 180.0, 110.0) == 2, "H2-1 multi: P2 finishes #2");
         race.clear_player(1);
-        CHECK(race.finished_count == 1 && race.winner == 2 && race.players[2].finish_rank == 2 &&
+        CHECK(race.finished_count == 1 && race.winner == 2 && race.players[2].finish_rank == 1 &&
                   race.rank1_claimed && race.catchup_active,
-              "H2-1 multi: clearing #1 keeps catch-up active with winner P2 and never recycles #1");
+              "H2-1 multi: clearing #1 keeps catch-up active and promotes P2 to #1");
     }
 
     // H2-2: clear_player_slot clears draft.pending_payout and draft.pending_payout_stage for departed slot only
@@ -1021,7 +1021,7 @@ static void test_v087_rivals_ui_privacy_and_ranks()
 {
     printf("rivals: v0.8.7 no duplicate #1 rank, rem_active<2 leave, dup diplomacy reject, fog-of-war, i18n\n");
 
-    // BUG-1694: #1 rank is never recycled once claimed in a race, even if #1 disconnects and rejoins
+    // BUG-1798 (DESIGN-11): if #1 disconnects during catch-up with no other finishers, rank1_claimed resets so next winner gets #1
     {
         rivals::Race race;
         race.reset(rivals::Stage::Cell);
@@ -1030,14 +1030,15 @@ static void test_v087_rivals_ui_privacy_and_ranks()
         race.players[2].present = true;
         CHECK(race.report_complete(1, 3, 300.0, 10.0) == 1, "P1 claims #1");
         race.clear_player(1);
-        CHECK(race.rank1_claimed && race.finished_count == 0, "rank1_claimed stays true after #1 leaves");
+        CHECK(!race.rank1_claimed && race.finished_count == 0 && race.winner == 255,
+              "DESIGN-11: rank1_claimed resets when sole #1 disconnects");
         uint8_t r0 = race.report_complete(0, 2, 300.0, 20.0);
-        CHECK(r0 == 2, "P0 gets #2 instead of a duplicate #1");
+        CHECK(r0 == 1 && race.winner == 0 && race.rank1_claimed, "DESIGN-11: P0 gets #1 instead of being demoted to #2");
         uint8_t r2 = race.report_complete(2, 2, 300.0, 30.0);
-        CHECK(r2 == 3, "P2 gets #3");
-        // Rejoining player in slot 1 gets #4, never #1
+        CHECK(r2 == 2, "DESIGN-11: P2 gets #2");
+        // Rejoining player in slot 1 gets #3, never a duplicate #1
         uint8_t r1_re = race.report_complete(1, 3, 300.0, 40.0);
-        CHECK(r1_re == 4, "rejoined P1 gets #4, never duplicate #1");
+        CHECK(r1_re == 3, "DESIGN-11: rejoined P1 gets #3, never duplicate #1");
     }
 
     // BUG-1682: on_player_leave with rem_active == 1 ends catch-up immediately instead of 300 s Host softlock
@@ -1120,6 +1121,122 @@ static void test_v087_rivals_ui_privacy_and_ranks()
     }
 }
 
+static void test_bug1797_1798_1799_design_fixes()
+{
+    printf("rivals: DESIGN-02 mid-session stage lock, DESIGN-07/CIV-12 privacy, DESIGN-11 rank promotion, DESIGN-16 i18n\n");
+
+    // DESIGN-02: mid-session stage lock (active & past stages locked, future stages unlocked; pre-start all unlocked)
+    {
+        for (int i = 0; i < rivals::kStages; i++)
+            CHECK(!rivals::stage_locked_mid_session((rivals::Stage)i, rivals::Stage::None, false),
+                  "DESIGN-02: pre-start lobby unlocks all stages");
+        CHECK(rivals::stage_locked_mid_session(rivals::Stage::Cell, rivals::Stage::Cell, true),
+              "DESIGN-02: active Cell stage locked");
+        CHECK(!rivals::stage_locked_mid_session(rivals::Stage::Creature, rivals::Stage::Cell, true),
+              "DESIGN-02: future Creature stage unlocked from Cell");
+        CHECK(rivals::stage_locked_mid_session(rivals::Stage::Cell, rivals::Stage::Tribe, true) &&
+                  rivals::stage_locked_mid_session(rivals::Stage::Creature, rivals::Stage::Tribe, true) &&
+                  rivals::stage_locked_mid_session(rivals::Stage::Tribe, rivals::Stage::Tribe, true),
+              "DESIGN-02: past and active stages locked in Tribe");
+        CHECK(!rivals::stage_locked_mid_session(rivals::Stage::Civ, rivals::Stage::Tribe, true) &&
+                  !rivals::stage_locked_mid_session(rivals::Stage::Space, rivals::Stage::Tribe, true),
+              "DESIGN-02: future Civ/Space stages unlocked in Tribe");
+        CHECK(rivals::stage_locked_mid_session(rivals::Stage::Space, rivals::Stage::Space, true),
+              "DESIGN-02: Space locked when active");
+        CHECK(rivals::stage_locked_mid_session(rivals::Stage::Civ, rivals::Stage::None, true),
+              "DESIGN-02: started session with unknown stage locks stages");
+    }
+
+    // DESIGN-07 & CIV-12: Influence notice recipient privacy, protection timer visibility, and rival wealth masking
+    {
+        // Buy / Protect / SmoothOver: strictly actor only
+        for (auto act : {rivals::InfluenceAction::Buy, rivals::InfluenceAction::Protect, rivals::InfluenceAction::SmoothOver}) {
+            CHECK(rivals::should_receive_influence_event(act, 1, 255, 1), "DESIGN-07: actor receives own Buy/Protect/Smooth");
+            CHECK(!rivals::should_receive_influence_event(act, 1, 255, 0), "DESIGN-07: non-actor host does not receive");
+            CHECK(!rivals::should_receive_influence_event(act, 1, 255, 2), "DESIGN-07: uninvolved rival does not receive");
+            CHECK(!rivals::should_receive_influence_event(act, 1, 255, 3), "DESIGN-07: 4th rival does not receive");
+        }
+        // TurnAgainst(actor=1, target=2): ONLY actor=1 and rival=2 receive it, never 0 or 3
+        CHECK(rivals::should_receive_influence_event(rivals::InfluenceAction::TurnAgainst, 1, 2, 1),
+              "DESIGN-07: TurnAgainst actor receives notice");
+        CHECK(rivals::should_receive_influence_event(rivals::InfluenceAction::TurnAgainst, 1, 2, 2),
+              "DESIGN-07: TurnAgainst target rival receives notice");
+        CHECK(!rivals::should_receive_influence_event(rivals::InfluenceAction::TurnAgainst, 1, 2, 0),
+              "DESIGN-07: uninvolved player 0 does not receive TurnAgainst");
+        CHECK(!rivals::should_receive_influence_event(rivals::InfluenceAction::TurnAgainst, 1, 2, 3),
+              "DESIGN-07: uninvolved player 3 does not receive TurnAgainst");
+
+        // Protection timer visibility
+        CHECK(rivals::should_show_protection_timer(1, 1, rivals::Relation::Neutral), "DESIGN-07: owner sees timer");
+        CHECK(rivals::should_show_protection_timer(0, 1, rivals::Relation::Ally), "DESIGN-07: ally sees timer");
+        CHECK(!rivals::should_show_protection_timer(0, 1, rivals::Relation::Neutral), "DESIGN-07: neutral hides timer");
+        CHECK(!rivals::should_show_protection_timer(0, 1, rivals::Relation::War), "DESIGN-07: war hides timer");
+
+        // CIV-12: Civ Rivals $wealth masking on wire / scoreboard
+        CHECK(std::fabs(rivals::mask_rival_progress_secondary(true, 1, 1, rivals::Relation::Neutral, 9500.0f) - 9500.0f) < 1e-3f,
+              "CIV-12: self wealth visible");
+        CHECK(std::fabs(rivals::mask_rival_progress_secondary(true, 1, 2, rivals::Relation::Ally, 9500.0f) - 9500.0f) < 1e-3f,
+              "CIV-12: ally wealth visible");
+        CHECK(std::fabs(rivals::mask_rival_progress_secondary(true, 1, 2, rivals::Relation::Neutral, 9500.0f)) < 1e-6f,
+              "CIV-12: neutral rival wealth masked to 0");
+        CHECK(std::fabs(rivals::mask_rival_progress_secondary(true, 1, 2, rivals::Relation::War, 9500.0f)) < 1e-6f,
+              "CIV-12: war rival wealth masked to 0");
+        CHECK(std::fabs(rivals::mask_rival_progress_secondary(false, 1, 2, rivals::Relation::Neutral, 9500.0f) - 9500.0f) < 1e-3f,
+              "CIV-12: Together mode preserves secondary");
+    }
+
+    // DESIGN-11: 4-player #1 disconnect promotes #2 -> #1 and #3 -> #2; #2 disconnect leaves #1 intact
+    {
+        rivals::Race race;
+        race.reset(rivals::Stage::Civ);
+        for (int i = 0; i < 4; i++)
+            race.players[i].present = true;
+        CHECK(race.report_complete(1, 4, 300.0, 10.0) == 1, "DESIGN-11 4p: P1 #1");
+        CHECK(race.report_complete(2, 4, 300.0, 20.0) == 2, "DESIGN-11 4p: P2 #2");
+        CHECK(race.report_complete(3, 4, 300.0, 30.0) == 3, "DESIGN-11 4p: P3 #3");
+        race.clear_player(1);
+        CHECK(race.winner == 2 && race.rank1_claimed && race.players[2].finish_rank == 1 &&
+                  race.players[3].finish_rank == 2 && race.finished_count == 2,
+              "DESIGN-11 4p: P1 disconnect promotes P2->#1, P3->#2");
+        CHECK(race.report_complete(0, 3, 300.0, 40.0) == 3 && race.stage_finished,
+              "DESIGN-11 4p: P0 finishes #3 and completes race");
+
+        // Clearing #2 while #1 stays does not touch #1
+        race.reset(rivals::Stage::Tribe);
+        for (int i = 0; i < 3; i++)
+            race.players[i].present = true;
+        CHECK(race.report_complete(0, 3, 300.0, 10.0) == 1, "DESIGN-11 #2 leave: P0 #1");
+        CHECK(race.report_complete(1, 3, 300.0, 20.0) == 2, "DESIGN-11 #2 leave: P1 #2");
+        race.clear_player(1);
+        CHECK(race.winner == 0 && race.rank1_claimed && race.players[0].finish_rank == 1 && race.finished_count == 1,
+              "DESIGN-11 #2 leave: P0 stays #1");
+        CHECK(race.report_complete(2, 2, 300.0, 30.0) == 2 && race.stage_finished,
+              "DESIGN-11 #2 leave: P2 takes vacated #2");
+    }
+
+    // DESIGN-16: newly added Rivals/Vote/UI strings present in all 5 languages
+    {
+        const char* kKeys[] = {
+            "Near",
+            " [locked]",
+            "rivals",
+            "off in Rivals",
+            "Disabled during an active Rivals stage",
+            "Disabled in Rivals mode (always Off during an active Rivals stage).",
+            "Cell Rivals: waiting for the host to advance everyone to the Creature stage",
+            "The host moves everyone on to the Creature stage",
+            "Locked: stage mode cannot be changed once this stage has started.",
+            "Session mode preset is locked while a world is running (future stages can still be toggled below).",
+        };
+        const i18n::Lang kLangs[4] = {i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh};
+        for (const char* k : kKeys) {
+            CHECK(i18n::string_map().count(k) == 1, "DESIGN-16: key present in i18n::kStrings");
+            for (i18n::Lang l : kLangs)
+                CHECK(std::string(i18n::tr_lang(l, k)) != k, "DESIGN-16: translated in all non-EN languages");
+        }
+    }
+}
+
 int main()
 {
     test_stage_modes_and_config();
@@ -1138,6 +1255,7 @@ int main()
     test_core02_core03_early04_rts11();
     test_wave_de_h2_and_i18n();
     test_v087_rivals_ui_privacy_and_ranks();
+    test_bug1797_1798_1799_design_fixes();
     printf("rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

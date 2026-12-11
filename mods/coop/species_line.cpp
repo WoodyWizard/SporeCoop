@@ -73,6 +73,7 @@ struct HostBundle {
 static std::map<uint32_t, HostBundle> g_bundles;          // shared -> the owner's bundle (for newcomers)
 static std::map<uint8_t, std::vector<uint8_t>> g_row_sent; // the resolved row last broadcast per player
 static std::set<uint8_t> g_offered;                       // guests that got their kStored answer
+static uint32_t g_store_serial = 0;                       // BUG-1793 (GAW-17): store serial when g_offered was last valid
 // ---- receiving bundles ----
 static std::map<uint8_t, net::ChunkRx> g_rx; // per sender: one bundle at a time (reliable, in order)
 // the host: line creations a guest had registered here in this session (a cap: each is a package on the host's disk)
@@ -621,11 +622,29 @@ static void own_tick(double now)
 }
 
 // the host: a row changed: into the store (its memory; the file is written after the game's next save)
+static void sync_store_serial()
+{
+    pstore::Store* st = store::world();
+    if (!st)
+        return;
+    uint32_t ser = store::serial();
+    if (ser != g_store_serial) {
+        // BUG-1793 (GAW-17): a world store opened or switched (e.g. Host left Galaxy Menu and loaded
+        // a save, or switched worlds): clear g_offered so every present guest gets this world's stored
+        // outfits/designs instead of staying stuck on a menu-time empty kStored reply.
+        g_store_serial = ser;
+        g_offered.clear();
+        g_seen_at.clear();
+    }
+}
 static void store_put(uint8_t pid)
 {
+    sync_store_serial();
     pstore::Store* s = store::world();
     std::string k = store::key_of(pid);
     if (!s || k.empty() || k == "host")
+        return;
+    if (!g_offered.count(pid) && s->get(k, kStoreFeature))
         return;
     auto it = g_rows.find(pid);
     std::vector<uint8_t> d = it == g_rows.end() || it->second.empty() ? std::vector<uint8_t>{} : encode(it->second);
@@ -636,9 +655,13 @@ static void store_save(pstore::Store& s, int64_t now)
 {
     if (!g_line_fix || !is_host() || &s != store::world())
         return;
+    sync_store_serial();
     for (auto& [pid, row] : g_rows) {
         std::string k = store::key_of(pid);
         if (k.empty() || k == "host")
+            continue;
+        // BUG-1793 (GAW-17): never overwrite an existing stored line before offering it to this guest.
+        if (!g_offered.count(pid) && s.get(k, kStoreFeature))
             continue;
         if (s.put(k, S->name_of(pid), kStoreFeature, kStoreVersion, row.empty() ? std::vector<uint8_t>{} : encode(row),
                   now, true))
@@ -651,7 +674,8 @@ static bool g_store_reg = store::add({kStoreFeature, store_save, [](const std::s
                                               for (auto& p : S->players())
                                                   if (p.id != 0 && store::key_of(p.id) == to)
                                                       g_offered.erase(p.id);
-                                      }});
+                                      },
+                                      sync_store_serial});
 
 static bool host_known(uint32_t shared) { return registered(shared).instance != 0; }
 
@@ -675,6 +699,7 @@ static void host_tick()
     // a guest's stored row, once per session, as soon as the host's world (its store) is open
     // (no store after 10 s: a world without one, or no key for the player: the answer is "nothing kept")
     double now = H->time_seconds();
+    sync_store_serial();
     pstore::Store* st = store::world();
     for (uint8_t pid : here) {
         if (g_offered.count(pid))
@@ -834,6 +859,8 @@ static void take_row(uint8_t kind, uint8_t from, net::Reader& r)
             g_own.civ = row.civ;
             g_own.designs = row.designs;
             g_own_bundles.clear();
+            g_own_bundles_sent.clear();
+            g_own_sent_any = false;
             g_stored_taken++;
             H->log(M, SK_INFO, "species: the host kept our line: taken (tribe %08X, civ %08X, %u designs)", row.tribe.own,
                    row.civ.own, (unsigned)row.designs.size());
@@ -946,6 +973,7 @@ static void session_reset()
     g_bundles.clear();
     g_row_sent.clear();
     g_offered.clear();
+    g_store_serial = 0;
     g_rx.clear();
     g_reg_by.clear();
     g_seen_at.clear();

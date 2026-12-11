@@ -1999,8 +1999,14 @@ void* package_for(std::wstring path, const std::vector<dbpf::Record>& recs, int 
         g_pkg_renames++; // (BUG-0996: the old file of that name is still open)
     }
     void* db = register_package(path, priority);
-    if (db)
+    if (db) {
         g_pkgs[path] = db;
+        // VIS-04: evict stale g_model_use cache verdicts for any newly registered creation instance
+        for (const auto& r : recs) {
+            for (uint8_t mk = 0; mk < (uint8_t)kMkKinds; ++mk)
+                g_model_use.erase({mk, r.key.instance});
+        }
+    }
     if (db && used)
         *used = path;
     return db;
@@ -2228,8 +2234,13 @@ Model ensure_model(const Key& model, ModelKind kind, bool allow_copy)
         return remember(Model{}); // kRefused, {}
     };
     if (!key_exists(model)) {
-        H->log(M, SK_INFO, "creations: content: %s model %08X is not in this game", name, model.instance);
-        return refuse();
+        // VIS-04: do NOT cache kRefused when !key_exists (the creation package may still be arriving
+        // over the network); log once per (kind, instance) and let future calls re-check cleanly.
+        if (g_model_logged.insert({((uint64_t)kind << 32) | model.instance, 0u}).second) {
+            g_models_refused++;
+            H->log(M, SK_INFO, "creations: content: %s model %08X is not in this game", name, model.instance);
+        }
+        return Model{};
     }
     std::vector<dbpf::Record> recs;
     bool have_model = records_from_game(model, recs);
@@ -3375,8 +3386,11 @@ Key host_design(const Key& k, ModelKind kind, bool* pending)
         return k;
     double now = H->time_seconds();
     if (d.not_own_until > 0) {
-        if (now < d.not_own_until)
+        if (now < d.not_own_until) {
+            if (pending)
+                *pending = true; // VIS-04: keep callers waiting during transient kDesignNotOwn retry cooldown
             return k;
+        }
         d.not_own_until = 0;
         d.first = now;
         d.asked = -100;
@@ -3495,6 +3509,8 @@ static void apply_own_design(uint8_t kind, const std::vector<uint8_t>& data)
     d.ours = ours;
     d.not_own = false;
     d.not_own_until = 0;
+    for (uint8_t mk = 0; mk < (uint8_t)kMkKinds; ++mk)
+        g_model_use.erase({mk, b.key.instance}); // VIS-04: evict any cached verdict for the raw host key too
     g_design_in++;
     {
         std::vector<dbpf::Record> orig_recs;
@@ -3875,6 +3891,7 @@ static bool g_prebake_fix = true;
 COOP_FIX("creations.own_prebake", "BUG-1237", g_prebake_fix,
          "creations: the own creature's model is baked before the swap, so it is not drawn plain green for seconds");
 static Key g_pre_key;
+static uint32_t g_pre_replace_gen;
 static double g_pre_since, g_pre_next;
 static int g_pre_bake = -2, g_swap_bake = -3;
 static bool g_pre_queued;
@@ -3890,10 +3907,12 @@ static void prebake_task(void*)
     g_pre_bake = game::model_baked({k.instance, k.type, k.group}, g_prebake_fix);
     g_pre_asks += g_prebake_fix && g_pre_bake == 0;
 }
-static void prebake_tick(const Key& k, double now, double seen_for)
+static void prebake_tick(const Key& k, double now, double seen_for, uint32_t replace_gen)
 {
-    if (!(k == g_pre_key)) {
+    if (!(k == g_pre_key) || replace_gen != g_pre_replace_gen) {
+        // VIS-18: force a fresh bake check when Save & Replace updates an existing creature key in-place
         g_pre_key = k;
+        g_pre_replace_gen = replace_gen;
         g_pre_since = now;
         g_pre_bake = -2;
         g_pre_next = now;
@@ -3945,8 +3964,8 @@ static void apply_own_avatar()
         g_new_avatar_at = now; // BUG-0318: a new avatar's body is still being built
         g_new_avatar_frame = H->frame_index();
     }
-    if (!(avatar_species_key() == k) || g_replace_pending[kCreature]) // BUG-1237: the bake asked during the settle wait (and on a change)
-        prebake_tick(k, now, now - g_seen_since);
+    if (!(avatar_species_key() == k) || g_replace_pending[kCreature]) // BUG-1237, VIS-18: bake during settle wait and on Save & Replace
+        prebake_tick(k, now, now - g_seen_since, g_replace_gen[kCreature]);
     if (now - g_seen_since < 3.0)
         return;
     if (game::is_dead(av))
@@ -4106,6 +4125,7 @@ static bool g_ufo_was_in_space = false;
 static bool g_ufo_in_editor = false;
 static bool g_ufo_adopt_after_editor = false;
 static bool g_ufo_restore_orig = false;
+static bool g_ufo_apply_force = false; // VIS-18: force Empire_SetSpacecraftKey re-apply on Save & Replace
 static bool g_ufo_guest_together = false; // BUG-1746: captured at apply time because on_session_end runs after g_sess.leave()
 
 static bool ufo_is_guest_together()
@@ -4118,6 +4138,8 @@ static void ufo_apply_task(void*)
     g_ufo_apply_queued = false;
     bool restore = g_ufo_restore_orig;
     g_ufo_restore_orig = false;
+    bool force = g_ufo_apply_force;
+    g_ufo_apply_force = false;
     if (g_ufo_saving || !g_ufo_apply_want.instance || game::mode_id() != modes::kSpace ||
         !C.sess || !C.sess->connected())
         return;
@@ -4125,7 +4147,7 @@ static void ufo_apply_task(void*)
     if (!emp)
         return;
     Key cur = ufo_key();
-    if (cur == g_ufo_apply_want) {
+    if (!force && cur == g_ufo_apply_want) {
         g_ufo_applied = restore ? Key{} : g_ufo_apply_want;
         g_ufo_guest_together = !restore && ufo_is_guest_together();
         return;
@@ -4139,11 +4161,13 @@ static void ufo_apply_task(void*)
         thiscall<void>(a_SetSpacecraft, emp, (const uint32_t*)rk);
     else
         memcpy(emp + 0xB8, rk, 12);
+    if (!restore)
+        g_replace_pending[kUfo] = false;
     g_ufo_applied = restore ? Key{} : g_ufo_apply_want;
     g_ufo_guest_together = !restore && ufo_is_guest_together();
-    H->log(M, SK_INFO, "creations: %s spaceship %08X/%08X/%08X on cEmpire::mUFOKey (orig %08X)",
+    H->log(M, SK_INFO, "creations: %s spaceship %08X/%08X/%08X on cEmpire::mUFOKey (orig %08X%s)",
            restore ? "restored original" : "applied chosen", g_ufo_apply_want.instance, g_ufo_apply_want.type,
-           g_ufo_apply_want.group, g_ufo_orig.instance);
+           g_ufo_apply_want.group, g_ufo_orig.instance, force ? ", replace" : "");
 }
 
 static void apply_own_ufo(double now)
@@ -4194,6 +4218,7 @@ static void apply_own_ufo(double now)
             g_chosen[kUfo] = false;
             g_choice[kUfo] = {};
             g_ufo_applied = {};
+            g_replace_pending[kUfo] = false;
             g_ufo_adopt_after_editor = false;
             g_last_check = 0;
             H->log(M, SK_INFO, "creations: Space editor saved ship %08X; cleared previous explicit UFO choice",
@@ -4206,11 +4231,13 @@ static void apply_own_ufo(double now)
     }
     if (now - g_ufo_since < 2.0)
         return;
-    if (!explicitly_chosen(kUfo)) {
+    bool force_replace = g_replace_pending[kUfo]; // VIS-18: honor Save & Replace on UFOs
+    if (!explicitly_chosen(kUfo) && !force_replace) {
         if (g_ufo_applied.instance) {
             if (cur == g_ufo_applied && g_ufo_orig.instance && !(cur == g_ufo_orig) && key_exists(g_ufo_orig)) {
                 g_ufo_apply_want = g_ufo_orig;
                 g_ufo_restore_orig = true;
+                g_ufo_apply_force = false;
                 g_ufo_apply_queued = true;
                 H->run_outside_frame(ufo_apply_task, nullptr);
             } else {
@@ -4219,16 +4246,17 @@ static void apply_own_ufo(double now)
         }
         return;
     }
-    Key want = own_key_here(kUfo);
+    Key want = explicitly_chosen(kUfo) ? own_key_here(kUfo) : cur;
     if (!want.instance || !key_exists(want))
         return;
-    if (cur == want) {
+    if (!force_replace && cur == want) {
         g_ufo_applied = want;
         g_ufo_guest_together = ufo_is_guest_together();
         return;
     }
     g_ufo_apply_want = want;
     g_ufo_restore_orig = false;
+    g_ufo_apply_force = force_replace;
     g_ufo_apply_queued = true;
     H->run_outside_frame(ufo_apply_task, nullptr);
 }
@@ -4880,7 +4908,9 @@ void on_session_end()
         it = g_applied.erase(it);
     g_swapped_avatar = nullptr;
     g_pre_key = {}; // BUG-1237
+    g_pre_replace_gen = 0;
     g_pre_bake = -2;
+    g_ufo_apply_force = false;
     g_cell_set = {};
     g_cell_rebuilding = false;
     g_was_in_editor = false;

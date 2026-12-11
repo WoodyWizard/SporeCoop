@@ -71,12 +71,12 @@ static bool ident(void* c, uint8_t& space, uint16_t& id)
     }
     return false;
 }
-// guest: the mirror of the host's creature, alive and not dead
-static void* mirror(uint8_t space, uint16_t id)
+// guest: the mirror of the host's creature (VIS-21: allow_dead lets stops, sneak-off, sprint-off, and death VFX run on a dead non-destroyed mirror)
+static void* mirror(uint8_t space, uint16_t id, bool allow_dead = false)
 {
     void* c = space == S_MEMBER ? tribe::mirror_of(id)
                                 : (space == S_NPC ? npc::proxy(id) : (space == S_ADV ? adventure::fx_mirror(id) : nullptr));
-    if (!c || !game::object_alive(c) || game::is_destroyed(c) || game::is_dead(c))
+    if (!c || !game::object_alive(c) || game::is_destroyed(c) || (!allow_dead && game::is_dead(c)))
         return nullptr;
     return c;
 }
@@ -303,7 +303,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         }
         if (stop && g_rx_stops.size() < 512)
             g_rx_stops[((uint64_t)s << 48) | ((uint64_t)id << 32) | key]++; // tests (BUG-1049)
-        void* c = mirror(s, id);
+        void* c = mirror(s, id, stop != 0 || pool == 3); // VIS-21: allow stops and one-shot death/hit VFX on dead mirrors
         if (!c) {
             g_nomirror++;
             return;
@@ -324,7 +324,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         g_bad++;
         return;
     }
-    void* c = mirror(s, id);
+    void* c = mirror(s, id, on == 0); // VIS-21: allow sneak-off / sprint-off on dead or dying mirrors
     if (!c) {
         g_nomirror++;
         return;
@@ -391,7 +391,7 @@ static int c_status(void*, int argc, const char* const* argv, SkOut* out)
         return 0;
     }
     if (argc > 3 && !strcmp(argv[1], "has")) {
-        void* c = mirror(S_MEMBER, (uint16_t)atoi(argv[2]));
+        void* c = mirror(S_MEMBER, (uint16_t)atoi(argv[2]), true);
         uint32_t key = (uint32_t)strtoul(argv[3], nullptr, 0);
         void* fx = c ? game::effect_from_pools(c, key) : nullptr;
         auto it = g_rx_stops.find(((uint64_t)S_MEMBER << 48) | ((uint64_t)(uint16_t)atoi(argv[2]) << 32) | key);

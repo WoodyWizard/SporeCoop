@@ -416,6 +416,8 @@ static void* attacker_object(void* attacker)
 
 static int SK_THISCALL h_TakeDamage(void* combatant, float dmg, uint32_t pol, int type, const void* pos, void* attacker)
 {
+    if (!combatant || !o_TakeDamage)
+        return 0;
     void* self = (uint8_t*)combatant - kCombatOff;
     void* att = attacker_object(attacker);
     uintptr_t ret = (uintptr_t)__builtin_return_address(0);
@@ -431,7 +433,7 @@ void set_damage_filter(DamageFilter fn) { g_damage_filter = fn; }
 
 void apply_damage(void* c, float dmg, int type, void* attacker)
 {
-    if (!o_TakeDamage)
+    if (!c || !o_TakeDamage)
         return;
     // the vector is the hit's push (knockback): the game passes (0,0,0) for bites and strikes.
     // It used to be the creature's position (|v| ~ 505): every forwarded hit threw the creature,
@@ -617,6 +619,8 @@ void* find_object(uint32_t noun, const net::Vec3& pos, float max_dist)
 
 void hit(void* c, float dmg, int type, void* attacker)
 {
+    if (!c || !o_TakeDamage)
+        return;
     Vector3 push{}; // no knockback, like a bite (see apply_damage)
     h_TakeDamage((uint8_t*)c + kCombatOff, dmg, attacker ? political_id(attacker) : 0xFFFFFFFFu, type, &push,
                  attacker ? (uint8_t*)attacker + kCombatOff : nullptr);
@@ -624,12 +628,16 @@ void hit(void* c, float dmg, int type, void* attacker)
 
 void hit_by_combatant(void* c, float dmg, int type, void* attacker_combatant, uint32_t pol)
 {
+    if (!c || !o_TakeDamage)
+        return;
     Vector3 push{};
     h_TakeDamage((uint8_t*)c + kCombatOff, dmg, pol, type, &push, attacker_combatant);
 }
 
 void hit_push(void* c, float dmg, int type, void* attacker, const net::Vec3& p)
 {
+    if (!c || !o_TakeDamage)
+        return;
     Vector3 push{p.x, p.y, p.z};
     h_TakeDamage((uint8_t*)c + kCombatOff, dmg, attacker ? political_id(attacker) : 0xFFFFFFFFu, type, &push,
                  attacker ? (uint8_t*)attacker + kCombatOff : nullptr);
@@ -674,6 +682,8 @@ void set_anim_listener(AnimListener fn) { g_anim_listener = fn; }
 
 int play_animation(void* c, uint32_t anim_id, int block, bool disable_blend)
 {
+    if (!c || !o_PlayAnim)
+        return 0;
     callguard::Hold puppet(g_in_puppet_anim);
     return o_PlayAnim(c, anim_id, block, disable_blend ? 1 : 0);
 }

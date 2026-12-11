@@ -205,8 +205,8 @@ static void host_tick(double now)
     }
 }
 
-// the guest plays the host's world (same stage, not elsewhere; in Space also the same planet/star):
-// only then does the host's pause hold it
+// the guest plays the host's world (same stage, not elsewhere; in Space also the same planet/star;
+// in kScenario Play Mode also the exact same adventure): only then does the host's pause hold it
 static bool in_host_world()
 {
     if (!g_view.heard || g_view.last.mode != g_mode)
@@ -223,7 +223,25 @@ static bool in_host_world()
         }
         return true;
     }
+    if (g_mode == modes::kScenario) {
+        // BUG-1789 (GAW-03): never freeze a guest in Shared Adventure Editor (sub == 1) or playing
+        // a different adventure than the host.
+        if (modes::adventure_sub_mode() == 1)
+            return false;
+        auto it = g_remotes.find(0);
+        if (it == g_remotes.end() || it->second.buf.empty())
+            return false;
+        const auto& ls = it->second.buf.latest();
+        return ls.mode == modes::kScenario && (ls.flags & net::PF_IN_WORLD) != 0 && same_place(ls);
+    }
     return !guest_elsewhere();
+}
+
+static bool ga_play_coop_enabled()
+{
+    const fix::Info* sh = fix::find("adventure.shared");
+    const fix::Info* pf = fix::find("adventure.play_full");
+    return (!sh || !sh->on || *sh->on) && (!pf || !pf->on || *pf->on);
 }
 
 static bool any_guest_loading()
@@ -288,9 +306,11 @@ static void guest_tick(double now)
     bool civ_planner_wait = g_space_planner_fix && g_civ_fix && g_mode == modes::kCiv && g_view.heard &&
                             g_view.last.mode == modes::kCiv && g_view.last.state == busy_model::State::Editor &&
                             in_host_world() && !game::leaving_stage();
-    // BUG-1670: in Galactic Adventures Play Mode (kScenario), stage_epoch::index_of returns -1; still
-    // mirror Host's explicit Pause menu / P pause cleanly when both peers are in GA Play Mode.
-    bool scenario_wait = g_space_fix && g_mode == modes::kScenario && modes::adventure_sub_mode() != 1 &&
+    // BUG-1670 / BUG-1789 (GAW-03): in Galactic Adventures Play Mode (kScenario), stage_epoch::index_of
+    // returns -1; mirror Host's explicit Pause menu / P pause only when both peers are in the same active
+    // co-op Play-mode adventure (not Edit Mode, not solo/unmatched GA, and GA co-op play_full enabled).
+    bool scenario_wait = g_space_fix && ga_play_coop_enabled() && g_mode == modes::kScenario &&
+                         modes::adventure_sub_mode() != 1 && modes::scenario_play_ready() &&
                          e.to == busy_model::State::Paused &&
                          (e.why & (busy_model::kWhyPauseMenu | busy_model::kWhyKeyP)) != 0 &&
                          in_host_world() && !game::leaving_stage();

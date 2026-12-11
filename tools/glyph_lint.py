@@ -35,9 +35,13 @@ def literals(line):
 
 def main():
     bad = 0
+    cjk_files = {
+        os.path.join('mods', 'coop', 'i18n.h'),
+        os.path.join('mods', 'coop', 'notify_text.h'),
+    }
     for f in sorted(glob.glob(os.path.join(ROOT, 'mods/coop/*.cpp')) + glob.glob(os.path.join(ROOT, 'mods/coop/*.h'))):
         rel = os.path.relpath(f, ROOT)
-        ok_set = (ALLOWED | ALLOWED_CJK) if rel == os.path.join('mods', 'coop', 'i18n.h') else ALLOWED
+        ok_set = (ALLOWED | ALLOWED_CJK) if rel in cjk_files else ALLOWED
         with open(f, encoding='utf-8') as fh:
             for n, line in enumerate(fh, 1):
                 for lit in literals(line):

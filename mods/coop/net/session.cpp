@@ -1087,6 +1087,9 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
     }
 
     // ---- client ----
+    // BUG-1801 (CORE-05): reject any reordered or spoofed host message until MSG_WELCOME completes handshake
+    if (!welcomed_ && type != MSG_WELCOME && type != MSG_REJECT)
+        return;
     switch (type) {
     case MSG_WELCOME: {
         // BUG-1743: ignore duplicate MSG_WELCOME once already welcomed

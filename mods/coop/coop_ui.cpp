@@ -277,6 +277,7 @@ COOP_FIX("core.window_recenter", "BUG-0113", g_recenter_fix, "ui: the co-op wind
 // BUG-1759: prefer UTFWin's real_area(main_window()) and compact the footer when viewport height < kH (e.g. 800x600).
 static int g_placed_w = -1, g_placed_h = -1;
 static bool g_compact_footer = false;
+static float g_dlg_h = kH; // BUG-1799 (DESIGN-13): actual dialog height (<= kH; e.g. 600 at 800x600)
 static void apply_footer_layout();
 static void place_window(Win root)
 {
@@ -303,11 +304,13 @@ static void place_window(Win root)
     g_placed_h = sh;
     bool compact = sh < (int)kH;
     float dlg_h = std::min(kH, (float)sh);
+    g_dlg_h = dlg_h;
     float x = std::max(0.f, (sw - kW) / 2.f), y = std::max(0.f, (sh - dlg_h) / 2.f);
     sui::set_area(root, Rect{x, y, x + kW, y + dlg_h});
     if (compact != g_compact_footer) {
         g_compact_footer = compact;
         apply_footer_layout();
+        g_dirty = true;
     }
 }
 static bool in_menu() { return A.mode && A.mode() == modes::kMenu; }
@@ -1203,9 +1206,42 @@ static std::string format_footer_version(std::string s)
     return s;
 }
 
-static int active_setting_default(int id)
+// BUG-1797 (DESIGN-12): off_in_rivals settings (e.g. creature.pack_heal) are forced Off during an active Rivals stage.
+static bool setting_masked_by_rivals(int id)
 {
-    if (rivals::enabled() && rivals::config().any_rivals()) {
+    if (id < 0 || id >= settings::kCount || !settings::kDefs[id].off_in_rivals)
+        return false;
+    bool sp_riv = A.mode && A.mode() == modes::kSpace && spaceext::rivals();
+    return sp_riv || rivals::active_in_stage();
+}
+
+// BUG-1797 (DESIGN-15): Determine whether the active Settings baseline is Rivals or Together.
+// In Custom mixed Rivals, compare against whichever preset base matches the current preset-managed values
+// so toggling 1..4 stages individually never inflates the modified badge to Settings (26).
+static bool active_base_is_rivals()
+{
+    if (!rivals::enabled())
+        return false;
+    rivals::Preset p = rivals::config().preset();
+    if (p == rivals::Preset::AllRivals)
+        return true;
+    if (p == rivals::Preset::AllTogether)
+        return false;
+    int diff_together = 0, diff_rivals = 0;
+    for (int i = 0; i < settings::kCount; i++) {
+        int rv = settings::rivals_preset_value((settings::Id)i);
+        if (rv < 0 || setting_masked_by_rivals(i))
+            continue;
+        int cur = settings::get((settings::Id)i);
+        diff_together += (cur != settings::kDefs[i].def);
+        diff_rivals += (cur != settings::clamp_value(i, rv));
+    }
+    return diff_rivals < diff_together;
+}
+
+static int active_setting_default(int id, bool rivals_base)
+{
+    if (rivals_base) {
         int rv = settings::rivals_preset_value((settings::Id)id);
         if (rv >= 0)
             return settings::clamp_value(id, rv);
@@ -1414,7 +1450,7 @@ static void build_dialog()
     D.rec_hdr = add_label(J, {40, 424, 590, 448}, "", kDim);
     g_named["rechdr"] = D.rec_hdr;
     D.rec_more = add_button(J, "recmore", {600, 420, 720, 450}, T("More >", "Ещё >"), [] {
-        g_rec_first += 3;
+        g_rec_first += (g_compact_footer ? 2 : 3);
         g_dirty = true;
     });
     for (int i = 0; i < 3; i++) {
@@ -1816,7 +1852,7 @@ static void build_dialog()
     // Settings dropdown overlay for >2-option rows (GitHub #227): all elements are direct children of D.root
     // with kFlagAlwaysInFront so WinButton ancestors never intercept clicks meant for D.dd_opt[i]; open_dropdown
     // brings dd_catch -> dd_bg -> dd_opt[0..n-1] to front in z-order.
-    D.dd_catch = sui::label(D.root, {0, 0, kW, kH}, "", D.font_body, 0, sui::kAlignLeft);
+    D.dd_catch = sui::label(D.root, {0, 0, kW, g_dlg_h > 100.f ? g_dlg_h : kH}, "", D.font_body, 0, sui::kAlignLeft);
     if (D.dd_catch) {
         skg::vcall<void>(D.dd_catch, 0xAC / 4, 0x48000000u); // subtle modal dim behind open dropdown
         sui::set_flag(D.dd_catch, sui::kFlagIgnoreMouse, false);
@@ -1951,9 +1987,10 @@ static void refresh_connect()
         }
         show(D.lan_rows[i], have && scanning);
     }
-    // BUG-0867: recently joined server addresses (up to 8 persisted in coop.ini [recent], pages of 3)
+    // BUG-0867 / BUG-1799 (DESIGN-13): recently joined server addresses (pages of 3, or 2 in compact 800x600 so row 2 never overlaps footer)
     auto recs = A.recent_servers ? A.recent_servers() : std::vector<std::string>{};
-    bool rec_pages = recs.size() > 3;
+    const int rec_per_page = g_compact_footer ? 2 : 3;
+    bool rec_pages = (int)recs.size() > rec_per_page;
     if (!rec_pages || g_rec_first >= (int)recs.size() || g_rec_first < 0)
         g_rec_first = 0;
     show(D.rec_hdr, scanning && !recs.empty());
@@ -1962,7 +1999,7 @@ static void refresh_connect()
         if (rec_pages) {
             char b[160];
             snprintf(b, sizeof b, T("Recent servers: %d-%d of %d (click to fill)", "Недавние серверы: %d-%d из %d (нажмите)"),
-                     g_rec_first + 1, std::min(g_rec_first + 3, (int)recs.size()), (int)recs.size());
+                     g_rec_first + 1, std::min(g_rec_first + rec_per_page, (int)recs.size()), (int)recs.size());
             text(D.rec_hdr, b);
         } else {
             text(D.rec_hdr, T("Recent servers (click to fill address):", "Недавние серверы (нажмите, чтобы подставить):"));
@@ -1970,7 +2007,7 @@ static void refresh_connect()
     }
     for (int i = 0; i < 3; i++) {
         int k = g_rec_first + i;
-        bool have = k < (int)recs.size();
+        bool have = i < rec_per_page && k < (int)recs.size();
         if (have) {
             text(D.rec_rows[i], mask_addr_text(recs[k]));
             D.rec_addr[i] = recs[k];
@@ -2351,9 +2388,10 @@ static void refresh_lobby()
         addr = g_demo_addr;
     text(D.address, format_address_line(host, addr));
     // the settings button says how many settings differ from the active mode's preset defaults (F3: the lobby shows it)
+    const bool rivals_base = active_base_is_rivals();
     int changed = 0;
     for (int i = 0; i < settings::kCount; i++)
-        changed += settings::get((settings::Id)i) != active_setting_default(i);
+        changed += !setting_masked_by_rivals(i) && settings::get((settings::Id)i) != active_setting_default(i, rivals_base);
     char sb[80];
     if (changed && g_layout_fix) // BUG-0904: the long caption wrapped out of the button; the page marks them with *
         snprintf(sb, sizeof sb, T("Settings (%d)", "Настройки (%d)"), changed);
@@ -2601,10 +2639,13 @@ static void open_dropdown(int row, int id)
     constexpr float kItemH = 26.f;
     constexpr float kStepH = 28.f;
     float ph = (float)n * kStepH + 10.f;
+    const float dlg_h = g_dlg_h > 100.f ? g_dlg_h : kH;
     float px1 = std::max(24.f, std::min(kW - 24.f - pw, br.x2 + 6.f - pw));
     float py1 = br.y2 + 2.f;
-    if (py1 + ph > kH - 18.f)
+    if (py1 + ph > dlg_h - 18.f)
         py1 = std::max(44.f, br.y1 - ph - 2.f);
+    if (py1 + ph > dlg_h - 12.f)
+        py1 = std::max(44.f, dlg_h - 12.f - ph);
     g_dd_open = true;
     g_dd_want_close = false;
     g_dd_mode = 1;
@@ -2613,7 +2654,7 @@ static void open_dropdown(int row, int id)
     D.dd_worlds.clear();
     D.dd_game0_idx = -1;
     D.dd_count = n;
-    sui::set_area(D.dd_catch, {0, 0, kW, kH});
+    sui::set_area(D.dd_catch, {0, 0, kW, dlg_h});
     sui::bring_to_front(D.root, D.dd_catch);
     sui::set_visible(D.dd_catch, true);
     sui::set_area(D.dd_bg, {px1, py1, px1 + pw, py1 + ph});
@@ -2685,17 +2726,20 @@ static void open_worlds_dropdown(Win anchor, const std::vector<SavedWorld>& worl
     constexpr float kItemH = 26.f;
     constexpr float kStepH = 28.f;
     float ph = (float)n * kStepH + 10.f;
+    const float dlg_h = g_dlg_h > 100.f ? g_dlg_h : kH;
     float px1 = std::max(24.f, std::min(kW - 24.f - pw, br.x1));
     float py1 = br.y2 + 2.f;
-    if (py1 + ph > kH - 18.f)
+    if (py1 + ph > dlg_h - 18.f)
         py1 = std::max(44.f, br.y1 - ph - 2.f);
+    if (py1 + ph > dlg_h - 12.f)
+        py1 = std::max(44.f, dlg_h - 12.f - ph);
     g_dd_open = true;
     g_dd_want_close = false;
     g_dd_mode = 2;
     g_dd_row = -1;
     g_dd_id = -1;
     D.dd_count = n;
-    sui::set_area(D.dd_catch, {0, 0, kW, kH});
+    sui::set_area(D.dd_catch, {0, 0, kW, dlg_h});
     sui::bring_to_front(D.root, D.dd_catch);
     sui::set_visible(D.dd_catch, true);
     sui::set_area(D.dd_bg, {px1, py1, px1 + pw, py1 + ph});
@@ -2762,6 +2806,14 @@ static void do_set_click(int row)
         return;
     }
     if (!is_local_setting(id)) {
+        // BUG-1797 (DESIGN-12): off_in_rivals settings (e.g. creature.pack_heal) are masked Off during active Rivals stages.
+        if (setting_masked_by_rivals(id)) {
+            close_dropdown();
+            g_set_line = T("Disabled during an active Rivals stage", "Отключено на активном этапе в режиме Соперников");
+            g_set_line_color = kDim;
+            g_dirty = true;
+            return;
+        }
         auto r = set_refusal(id);
         if (r != settings::Refusal::None) {
             close_dropdown();
@@ -2800,6 +2852,7 @@ static void refresh_settings()
     if (g_set_first >= n)
         g_set_first = (pages - 1) * kSetRows;
     bool guest = A.role() == 2, started = settings::started();
+    const bool rivals_base = active_base_is_rivals();
     std::string note = guest ? T("The host decides these settings: you see them here.",
                                  "Эти настройки выбирает хост, здесь они видны вам.")
                        : started ? T("Live settings change now; the others are locked in play.",
@@ -2895,20 +2948,22 @@ static void refresh_settings()
         }
         const auto& d = settings::kDefs[id];
         int v = settings::get((settings::Id)id);
-        bool differs = v != active_setting_default(id);
+        bool masked = setting_masked_by_rivals(id);
+        bool differs = !masked && v != active_setting_default(id, rivals_base);
         text(D.set_label[i], std::string(i18n::setting_label(d.key, d.label)) + (differs ? " *" : ""));
-        color(D.set_label[i], differs ? kYellow : kWhite);
+        color(D.set_label[i], masked ? kDim : (differs ? kYellow : kWhite));
         std::string bcap = value_label(id, v);
         text(D.set_btn[i], bcap);
         fit_set_btn(i, bcap);
         auto r = set_refusal(id);
-        enable(D.set_btn[i], r == settings::Refusal::None);
+        enable(D.set_btn[i], !masked && r == settings::Refusal::None);
         bool live = settings::is_live((settings::Id)id);
         bool locked = !live && started; // (a guest too: the host's started flag)
-        text(D.set_tag[i], locked                                   ? T("locked", "закрыто")
-                           : live                                   ? T("live", "на лету")
-                                                                    : T("session", "до старта"));
-        color(D.set_tag[i], locked ? kRed : live ? kGreen : kDim);
+        text(D.set_tag[i], masked ? T("rivals", "соперники")
+                           : locked ? T("locked", "закрыто")
+                           : live   ? T("live", "на лету")
+                                    : T("session", "до старта"));
+        color(D.set_tag[i], masked ? kDim : locked ? kRed : live ? kGreen : kDim);
     }
     text(D.set_line, !g_set_line.empty() ? g_set_line
                      : T("* differs from the default. Live: the host can change it in play.",
@@ -2922,7 +2977,8 @@ static void refresh_settings()
     text(D.set_pageno, std::to_string(g_set_first / kSetRows + 1) + "/" + std::to_string(pages));
     if (g_dd_open) {
         bool still_ok = g_dd_row >= 0 && g_dd_row < kSetRows && D.set_id[g_dd_row] == g_dd_id &&
-                        (is_local_setting(g_dd_id) || set_refusal(g_dd_id) == settings::Refusal::None);
+                        (is_local_setting(g_dd_id) ||
+                         (!setting_masked_by_rivals(g_dd_id) && set_refusal(g_dd_id) == settings::Refusal::None));
         if (!still_ok)
             close_dropdown();
     }
@@ -3377,14 +3433,24 @@ static std::string tooltip_for(const std::string& name)
             const auto& d = settings::kDefs[id];
             bool live = settings::is_live((settings::Id)id);
             bool locked = !live && settings::started();
+            bool masked = setting_masked_by_rivals(id);
             title = i18n::setting_label(d.key, d.label);
-            scope = locked ? T("locked", "закрыто") : live ? T("live", "на лету") : T("session", "до старта");
+            scope = masked ? T("off in Rivals", "выкл. в Соперниках")
+                    : locked ? T("locked", "закрыто")
+                    : live   ? T("live", "на лету")
+                             : T("session", "до старта");
             if (i18n::lang() == i18n::Lang::En && !strcmp(d.key, "all.shared_dna"))
                 help = "own wallet: shared evolution bar, each player spends only their own DNA in the editor; "
                        "shared: one DNA pool for the party; own progress: separate evolution bar and wallet per player "
                        "(in Rivals each player always has their own evolution bar and wallet)";
             else
                 help = i18n::setting_help(d.key, d.help);
+            if (masked) {
+                if (!help.empty())
+                    help += "\n";
+                help += T("Disabled in Rivals mode (always Off during an active Rivals stage).",
+                          "Отключено в режиме Соперников (всегда Выкл на активном этапе Соперников).");
+            }
         }
         if (help.empty())
             return {};
@@ -3553,6 +3619,7 @@ static void refresh_tooltip()
                       (g_tip_shown_text.find('\n') != std::string::npos ||
                        tip_text_width(g_tip_shown_text) + 44.f > kTipMaxW);
     std::vector<std::string> lines = want_multi ? tooltip_wrap::wrap(g_tip_shown_text, wrap_px, kTipMaxLines) : std::vector<std::string>{};
+    const float dlg_h = g_dlg_h > 100.f ? g_dlg_h : kH;
     if (lines.size() <= 1) {
         hide_tip_lines();
         float tw = std::min(kTipMaxW, std::max(140.f, std::round(tip_text_width(g_tip_shown_text) + 44.f)));
@@ -3562,9 +3629,11 @@ static void refresh_tooltip()
         // BUG-1623: for lobby creation/give row buttons directly below the chat log (y=338..429), place the tooltip
         // below the button so it does not cover chat lines.
         bool lobby_below_chat = !g_settings_page && !g_space_page && !g_rivals_page && A.role() != 0 &&
-                                br.y1 >= 400.f && br.y1 <= 470.f && (br.y2 + th + 6.f <= kH - 12.f);
+                                br.y1 >= 400.f && br.y1 <= 470.f && (br.y2 + th + 6.f <= dlg_h - 12.f);
         if (ty < 40.f || lobby_below_chat)
             ty = br.y2 + 6.f;
+        if (ty + th > dlg_h - 12.f)
+            ty = std::max(40.f, dlg_h - 12.f - th);
         show_tip_bg(tx, ty, tw, th);
         sui::set_area(D.tip_win, {tx, ty, tx + tw, ty + th});
         sui::set_caption(D.tip_win, g_tip_shown_text);
@@ -3586,8 +3655,8 @@ static void refresh_tooltip()
     float ty = br.y1 - th - 6.f;
     if (ty < 108.f)
         ty = br.y2 + 6.f;
-    if (ty + th > kH - 12.f)
-        ty = std::max(44.f, kH - 12.f - th);
+    if (ty + th > dlg_h - 12.f)
+        ty = std::max(44.f, dlg_h - 12.f - th);
     show_tip_bg(tx, ty, tw, th);
     sui::set_area(D.tip_win, {tx, ty, tx + tw, ty + th});
     sui::set_caption(D.tip_win, "");

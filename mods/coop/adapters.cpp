@@ -252,6 +252,7 @@ static EXCEPTION_RECORD g_er;
 
 [[noreturn]] __attribute__((noinline, used)) static void landing()
 {
+    asm volatile("cld" ::: "cc"); // BUG-1800 (CORE-01): restore x86 ABI DF=0 if faulted in reverse rep movs
     asm volatile("movl %0, %%fs:0" : : "r"(g_seh_top) : "memory"); // drop the abandoned SEH frames
     g_in_call = false;
     nsi_unlock(); // (this thread owns it)
@@ -286,6 +287,7 @@ static LONG CALLBACK guard(EXCEPTION_POINTERS* ep)
     g_in_call = false;
     memcpy(&g_er, ep->ExceptionRecord, sizeof g_er);
     CONTEXT* c = ep->ContextRecord;
+    c->EFlags &= ~0x400u;                  // BUG-1800 (CORE-01): clear x86 Direction Flag (DF=0)
     c->Esp = ((c->Esp - 256) & ~0xFu) - 4; // below the faulting frame, as after a call
     c->Ebp = 0;
     c->Eip = (DWORD)(uintptr_t)&landing;

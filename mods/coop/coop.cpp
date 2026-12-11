@@ -1734,7 +1734,7 @@ COOP_FIX("core.status_wrap", "BUG-1219", g_status_wrap_fix,
 // centre in the planet stages, 0 where the world has no such centre (Cell's plane, Space)
 static float find_ref_radius(const float me[3])
 {
-    if (g_mode != modes::kCreature && g_mode != modes::kTribe && g_mode != modes::kCiv)
+    if (g_mode != modes::kCreature && g_mode != modes::kTribe && g_mode != modes::kCiv && g_mode != modes::kScenario)
         return 0.f;
     return std::sqrt(me[0] * me[0] + me[1] * me[1] + me[2] * me[2]);
 }
@@ -1758,6 +1758,22 @@ static bool rivals_partner_visible(uint8_t peer_id)
     return true;
 }
 
+// BUG-1796 (VIS-09): true when a partner is sneaking (Creature/GA) or cloaked (Space UFO+0x7DC bit 1).
+static bool partner_stealthed(const Remote& r)
+{
+    if (!r.buf.empty() && (r.buf.latest().flags & net::PF_SNEAKING))
+        return true;
+    if (r.puppet && r.puppet_adapter) {
+        if ((r.puppet_adapter->mode == modes::kCreature || r.puppet_adapter->mode == modes::kScenario) &&
+            game::sneaking(r.puppet))
+            return true;
+        if (r.puppet_adapter->mode == modes::kSpace && skg::readable(r.puppet, 0x7E0) &&
+            (skg::field<uint32_t>(r.puppet, 0x7DC) & (1u << 1)) != 0)
+            return true;
+    }
+    return false;
+}
+
 bool mode_switch_pending(); // defined in vote.cpp
 
 // F2 (BUG-0764): where every partner is in this stage, for the arrows and the minimap. Cell, Creature, Space: its
@@ -1767,7 +1783,9 @@ static std::vector<pfind::Target> find_targets(float me[3], bool& has_me)
 {
     std::vector<pfind::Target> v;
     has_me = false;
-    if (!g_local || !g_sess.connected() || !stage_mode(g_mode) || (g_local_flags & net::PF_DEAD) ||
+    // BUG-1796 (VIS-08): include Galactic Adventures Play Mode (sub-mode != 1) alongside core stages
+    const bool in_play_mode = stage_mode(g_mode) || (g_mode == modes::kScenario && modes::adventure_sub_mode() != 1);
+    if (!g_local || !g_sess.connected() || !in_play_mode || (g_local_flags & net::PF_DEAD) ||
         (g_mode == modes::kCreature && !game::avatar()))
         return v;
     net::Vec3 mp = modes::entity_pos(g_adapter, g_local);
@@ -1864,7 +1882,7 @@ static std::vector<pfind::Target> find_targets(float me[3], bool& has_me)
 void on_overlay(void*, int, void*)
 {
     skg::reset_readable_cache_root();
-    skg::ReadRegionScope readable_scope; // cache readable regions across all overlay draws/queries
+    skg::ReadRegionScope readable_scope(g_readable_cache_fix); // BUG-1800 (CORE-18): respect core.readable_cache switch
     game::LiveScope live_scope;          // avoid duplicate for_each_object walks in draw_*_tags + find_targets
     modes::CellScope cell_scope;         // BUG-0271
     if (!g_overlay)
@@ -1947,6 +1965,9 @@ void on_overlay(void*, int, void*)
         // BUG-1692: suppress enemy RTS cursor nametags in Civ Rivals
         if (ad->mode == modes::kCiv && !rivals_partner_visible(id))
             continue;
+        // BUG-1796 (VIS-09): hide floating nametags for non-allied Rivals enemies while sneaking or cloaked
+        if (!rivals_partner_visible(id) && partner_stealthed(r))
+            continue;
         net::Vec3 p = modes::entity_pos(ad, r.puppet);
         if (pfind::g_placed_fix && !find_placed(p, 0.f)) // BUG-0939: a pointer never put on the planet has no name
             continue;
@@ -1958,10 +1979,16 @@ void on_overlay(void*, int, void*)
             w[0] = p.x;
             w[1] = p.y + h; // cell world: screen up is +y on the plane
             w[2] = p.z;
+        } else if (ad->mode == modes::kSpace && g_world != 0 && !(g_world & 0x40000000u)) {
+            // BUG-1796 (VIS-14): Space solar-system orbital plane is XY with +Z up (not radial from star)
+            w[0] = p.x;
+            w[1] = p.y;
+            w[2] = p.z + h;
         }
         if (H->world_to_screen(w, sc)) {
             std::string tag = r.name;
-            if (ad->mode == modes::kCreature && !r.buf.empty() && rivals_partner_visible(id)) // BUG-1526, BUG-1692: hide enemy exact HP in Rivals
+            if ((ad->mode == modes::kCreature || ad->mode == modes::kScenario) && !r.buf.empty() &&
+                rivals_partner_visible(id)) // BUG-1526, BUG-1692, BUG-1796 (VIS-08): show Creature/GA HP; hide enemy HP in Rivals
                 tag = tag_hp(tag, r.buf.latest());
             float at[3] = {p.x, p.y, p.z};
             pfind::tag("player", id, tag, sc[0], sc[1], at, 0); // F2 colour, BUG-0949
@@ -2241,8 +2268,10 @@ std::string ui_world_line()
         if (rivals::enabled() && ns < rivals::kStages) {
             rivals::Stage s = (rivals::Stage)ns;
             snprintf(b, sizeof b, "%s [%s: %s] - ready %d/%d - %d s", g_vote.text.c_str(),
-                     rivals::stage_name(s, coop_ui::russian()),
-                     rivals::mode_name(rivals::config().stage_mode(s), coop_ui::russian()), ready, n, g_vote.left);
+                     i18n::tr(rivals::stage_name(s, false), rivals::stage_name(s, true)),
+                     i18n::tr(rivals::mode_name(rivals::config().stage_mode(s), false),
+                              rivals::mode_name(rivals::config().stage_mode(s), true)),
+                     ready, n, g_vote.left);
         } else {
             snprintf(b, sizeof b, "%s - ready %d/%d - %d s", g_vote.text.c_str(), ready, n, g_vote.left);
         }
@@ -2261,28 +2290,53 @@ std::string ui_world_line()
     if (host_mode == modes::kEdit || host_mode == modes::kEditor) // BUG-1258: in Creature each its own creature
         return evolve_own_text(g_mode) ? g_sess.name_of(0) + " is in the editor"
                                        : g_sess.name_of(0) + " is evolving the species in the editor: everybody gets the new body";
-    // BUG-1607: clear Galactic Adventures Quick Play guidance instead of "Waiting for the host's world..."
-    if (g_sess.role() == net::Role::Client && g_sess.connected() && g_mode != modes::kScenario) {
+    // BUG-1607, BUG-1789 (GAW-04): clear Galactic Adventures Quick Play guidance for both Guest and Host outside kScenario
+    if (g_sess.connected() && g_mode != modes::kScenario) {
         std::string adv_title;
         bool can_join = false;
-        if (adventure::host_invite(adv_title, can_join) || host_mode == modes::kScenario) {
-            bool ru = coop_ui::russian();
-            std::string hname = g_sess.name_of(0);
-            std::string nm = adv_title.empty() ? (ru ? "Приключение" : "Adventure") : adv_title;
-            if (can_join)
-                return ru ? (hname + " в приключении \"" + nm + "\" - нажмите В приключение")
-                          : (hname + " is playing adventure \"" + nm + "\" - click Join Adventure");
-            return ru ? (hname + " в приключении \"" + nm + "\" - откройте его в Быстрой игре")
-                      : (hname + " is playing adventure \"" + nm + "\" - open the same adventure in Quick Play");
+        const bool have_invite = adventure::host_invite(adv_title, can_join);
+        const bool client_host_adv = g_sess.role() == net::Role::Client && host_mode == modes::kScenario;
+        if (have_invite || client_host_adv) {
+            std::string pname;
+            if (g_sess.role() == net::Role::Client && host_mode == modes::kScenario) {
+                pname = g_sess.name_of(0);
+            } else {
+                for (const auto& [rid, rem] : g_remotes) {
+                    if (rid != g_sess.my_id() && !rem.echo && !rem.buf.empty() && rem.buf.latest().mode == modes::kScenario) {
+                        pname = !rem.name.empty() ? rem.name : g_sess.name_of(rid);
+                        break;
+                    }
+                }
+                if (pname.empty())
+                    pname = g_sess.role() == net::Role::Client ? g_sess.name_of(0)
+                                                               : std::string(i18n::tr("Partner", "Партнёр"));
+            }
+            std::string nm = adv_title.empty() ? std::string(i18n::tr("Adventure", "Приключение")) : adv_title;
+            char b[256];
+            if (can_join) {
+                snprintf(b, sizeof b,
+                         i18n::tr("%s is playing adventure \"%s\" - click Join Adventure",
+                                  "%s в приключении \"%s\" - нажмите В приключение"),
+                         pname.c_str(), nm.c_str());
+                return b;
+            }
+            snprintf(b, sizeof b,
+                     i18n::tr("%s is playing adventure \"%s\" - open the same adventure in Quick Play",
+                              "%s в приключении \"%s\" - откройте его в Быстрой игре"),
+                     pname.c_str(), nm.c_str());
+            return b;
         }
     }
     if (g_sess.role() == net::Role::Host && g_mode == modes::kScenario && g_sess.players().size() > 1) {
-        bool ru = coop_ui::russian();
         std::string nm = adventure::own_title();
         if (nm.empty())
-            nm = ru ? "Приключение" : "Adventure";
-        return ru ? ("Приключение \"" + nm + "\" - гости могут войти через F9 или Быструю игру")
-                  : ("Playing adventure \"" + nm + "\" - guests can join via F9 or Quick Play");
+            nm = i18n::tr("Adventure", "Приключение");
+        char b[256];
+        snprintf(b, sizeof b,
+                 i18n::tr("Playing adventure \"%s\" - guests can join via F9 or Quick Play",
+                          "Приключение \"%s\" - гости могут войти через F9 или Быструю игру"),
+                 nm.c_str());
+        return b;
     }
     if (g_sess.role() == net::Role::Host && g_sess.players().size() > 1 && !(g_adapter && g_local))
         return "Load or start a game: the guests get your world automatically";
@@ -2613,16 +2667,17 @@ void init_ui()
         if (idx == cur)
             idx = (idx + 1) % findx::kColors;
         s_try = idx;
-        bool ru = coop_ui::russian();
         const auto& c = findx::kPalette[idx];
+        const char* cname = i18n::tr(c.en, c.ru);
         std::string why;
         if (!pfind::request_color(idx, &why)) {
-            line = std::string(ru ? c.ru : c.en) + (ru ? ": этот цвет у другого игрока" : ": another player has this colour");
+            line = std::string(cname) + i18n::tr(": another player has this colour", ": этот цвет у другого игрока");
             return false;
         }
         s_try = -1;
-        line = g_sess.role() == net::Role::Client ? std::string(ru ? "Цвет запрошен у хоста: " : "Asked the host for ") + (ru ? c.ru : c.en)
-                                                  : std::string(ru ? "Ваш цвет: " : "Your colour: ") + (ru ? c.ru : c.en);
+        line = g_sess.role() == net::Role::Client
+                   ? std::string(i18n::tr("Asked the host for ", "Цвет запрошен у хоста: ")) + cname
+                   : std::string(i18n::tr("Your colour: ", "Ваш цвет: ")) + cname;
         return true;
     };
     a.world_line = ui_world_line;
@@ -2640,8 +2695,9 @@ void init_ui()
         if (!rivals::enabled() || ns >= rivals::kStages)
             return false;
         rivals::Stage s = (rivals::Stage)ns;
-        bool ru = coop_ui::russian();
-        label = std::string(rivals::stage_name(s, ru)) + ": " + rivals::mode_name(rivals::config().stage_mode(s), ru);
+        label = std::string(i18n::tr(rivals::stage_name(s, false), rivals::stage_name(s, true))) + ": " +
+                i18n::tr(rivals::mode_name(rivals::config().stage_mode(s), false),
+                         rivals::mode_name(rivals::config().stage_mode(s), true));
         return true;
     };
     a.vote_toggle_next_stage = [] {
@@ -2915,8 +2971,12 @@ void support_init()
             s += (s.empty() ? "" : " ") + ss;
         return s;
     };
-    p.describe = [](const std::string& key) { // BUG-0381: the object's line of coop.npc list / coop.tribe
+    p.describe = [](const std::string& key) { // BUG-0381, BUG-1800 (CORE-18): the object's line of coop.npc list / coop.tribe
+        if (key.size() < 2)
+            return std::string();
         std::string all = key[0] == 'n' ? npc::list() : key[0] == 't' ? tribe::list() : std::string();
+        if (all.empty())
+            return std::string();
         std::string want = "#" + key.substr(1) + " ";
         size_t at = 0;
         while ((at = all.find(want, at)) != std::string::npos) {
@@ -3602,6 +3662,7 @@ static void init_civ_and_space()
     };
     spacecoop::init(H, M, std::move(spc));
     apply_startup_off(); // tests: switches that must be off before the game starts (fixes_off.txt)
+    gamefixes::set_readable_cache_flag(&g_readable_cache_fix); // BUG-1800 (CORE-18)
     gamefixes::init(H, M);
     fov::init(H, M, feed); // BUG-0866: wider third-person FOV in Creature and Galactic Adventures
     creationprops::init(H, M); // BUG-1328

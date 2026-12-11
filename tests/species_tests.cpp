@@ -236,6 +236,38 @@ static void test_creature_starter_filtering()
     CHECK(select_clean_creature_starter(only_civ, 10.0f) == 0);
 }
 
+static void test_store_reoffer_guard()
+{
+    printf("store re-offer preservation across world open (BUG-1793 GAW-17)\n");
+    pstore::Store s;
+    s.reset("game1/alpha.spo");
+    std::string alice = pstore::stable_key(9, "t:alice");
+    Row saved;
+    saved.creature = 0x1111;
+    saved.tribe = tribe_ref(saved, 0x2222, kCrt, kCrtG, shared_instance(0xCC));
+    saved.designs[0x4E3F7777] = {0x3333, kVeh, kVehG, shared_instance(0xDD), 0};
+    CHECK(s.put(alice, "Alice", kStoreFeature, kStoreVersion, encode(saved), 100));
+
+    // Simulate Host opening save after menu-time empty offer: until re-offered, existing store entry must stay intact
+    std::set<uint8_t> offered; // cleared on store::serial() change
+    Row empty_menu_row;
+    empty_menu_row.creature = 0x1111;
+    if (offered.count(1) || !s.get(alice, kStoreFeature))
+        s.put(alice, "Alice", kStoreFeature, kStoreVersion, encode(empty_menu_row), 200, true);
+    const pstore::Record* rec = s.get(alice, kStoreFeature);
+    Row got;
+    CHECK(rec && rec->ver == kStoreVersion && decode(rec->data, got) && got == saved);
+
+    // Once offered and guest updates its row, saving updates the store normally
+    offered.insert(1);
+    Row updated = saved;
+    updated.civ = civ_ref(updated, 0x4444, kCrt, kCrtG, shared_instance(0xEE));
+    if (offered.count(1) || !s.get(alice, kStoreFeature))
+        CHECK(s.put(alice, "Alice", kStoreFeature, kStoreVersion, encode(updated), 300, true));
+    rec = s.get(alice, kStoreFeature);
+    CHECK(rec && decode(rec->data, got) && got == updated);
+}
+
 int main()
 {
     test_rules();
@@ -244,6 +276,7 @@ int main()
     test_format();
     test_store();
     test_creature_starter_filtering();
+    test_store_reoffer_guard();
     if (g_fail) {
         printf("species_tests: %d FAILED\n", g_fail);
         return 1;

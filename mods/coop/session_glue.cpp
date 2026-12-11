@@ -1578,8 +1578,11 @@ void setup_callbacks()
         r.id = s.id;
         if (r.name.empty())
             r.name = g_sess.name_of(s.id);
-        if (g_sess.role() == net::Role::Host && s.mode == modes::kMenu)
-            spacerivals::on_peer_menu_or_share(s.id);
+        if (g_sess.role() == net::Role::Host) {
+            if (s.mode == modes::kMenu)
+                spacerivals::on_peer_menu_or_share(s.id);
+            npc::on_player_state(s); // BUG-1770 (EARLY-18): drive Guest pack sneak/sprint from authoritative PlayerState
+        }
         r.buf.push(s, H->time_seconds());
     };
     g_sess.cb.chat = [](uint8_t id, const std::string& t) {

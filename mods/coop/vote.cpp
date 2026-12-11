@@ -152,6 +152,29 @@ COOP_FIX("rivals.no_outfitter_vote", "BUG-1579", g_rivals_no_outfitter_vote_fix,
          "vote: never start or force a shared Outfitter or in-stage evolution vote in Rivals stages");
 unsigned g_stage_end_flags_cleared = 0;
 static bool g_vote_stage_end = false;
+// BUG-1798 (DESIGN-08): explicit per-vote flag so Civ superweapon votes skip peers in editors in ALL locales
+// (instead of checking English substring "superweapon" in localized g_vote.text during vote_tick).
+static bool g_vote_skip_editors = false;
+
+static bool is_superweapon_vote_text(uint32_t mode, const std::string& text, const std::string& done)
+{
+    if (mode != modes::kCiv)
+        return false;
+    if (text.find("superweapon") != std::string::npos)
+        return true;
+    static constexpr i18n::Lang kLangs[5] = {
+        i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh
+    };
+    for (i18n::Lang l : kLangs) {
+        const char* wt = i18n::tr_lang(l, " wants to fire a superweapon");
+        if (wt && *wt && text.find(wt) != std::string::npos)
+            return true;
+        const char* dt = i18n::tr_lang(l, "the superweapon fires");
+        if (dt && *dt && done == dt)
+            return true;
+    }
+    return false;
+}
 
 static uint8_t* stage_end_flag_ptr(uint32_t mode)
 {
@@ -295,6 +318,7 @@ bool start_action_vote(const std::string& text, const std::string& done, std::fu
         return false;
     g_vote = Vote{true, nullptr, H->time_seconds(), text, 60, 0u, game::mode_id(), modes::current_world()};
     g_vote_next_stage = (uint8_t)rivals::Stage::None;
+    g_vote_skip_editors = is_superweapon_vote_text(g_vote.mode, text, done);
     g_vote_action = std::move(action);
     g_vote_done = done;
     trace::line("vote", "start (action) '%s' players=%d", text.c_str(), (int)g_sess.players().size());
@@ -318,6 +342,7 @@ void start_vote(void* req, const std::string& text)
         return;
     }
     g_vote_action = nullptr;
+    g_vote_skip_editors = false;
     g_vote_done = design_stage(game::mode_id()) ? i18n::tr("the editor opens") : i18n::tr("evolution starts");
     if (req)
         skg::vcall<int>(req, 1); // AddRef: kept until the vote ends
@@ -764,8 +789,8 @@ void submit_tick(double now)
                 g_submits_after_cine++;
                 LOG("the editor waits: the game is busy (%s)", busy::names(b).c_str());
                 if (b)
-                    feed(b & busy::kPaused ? "your editor opens when the game goes on"
-                                           : "your editor opens when the cinematic is over");
+                    feed(b & busy::kPaused ? i18n::tr("your editor opens when the game goes on")
+                                           : i18n::tr("your editor opens when the cinematic is over"));
             }
             g_submit_busy_told = true;
             return;
@@ -902,7 +927,8 @@ bool SK_THISCALL h_CreatureGameMsg(void* self, uint32_t id, void* data)
                 float charge = std::max(delta, -now);
                 game::dna_add_raw(charge); // charge only the actual part cost relative to pre-editor DNA
                 dna_spend_note(charge); // a spend of ours: to the host (BUG-0466)
-                feed("your new parts cost " + std::to_string((int)std::lround(-charge)) + " DNA");
+                feed(std::string(i18n::tr("your new parts cost ")) + std::to_string((int)std::lround(-charge)) +
+                     i18n::tr(" DNA"));
             }
         }
     }
@@ -1076,10 +1102,10 @@ bool SK_CDECL h_Submit(void* req)
             return false;
         } else if (one_host && g_sess.role() == net::Role::Host) {
             LOG("evolution: creature.mode host: the host's editor opens at once, every player gets the result");
-            notice(g_name + " evolves the creature of everybody", -1);
+            notice(g_name + i18n::tr(" evolves the creature of everybody"), -1);
         } else if (one_guest && g_sess.role() != net::Role::Host) {
             LOG("evolution: creature.mode host: this guest's editor request is refused (the host evolves)");
-            feed("the host evolves the creature for everybody (session setting: one creature for everyone)");
+            feed(i18n::tr("the host evolves the creature for everybody (session setting: one creature for everyone)"));
             g_evo_flag_refused = true; // BUG-0920: the game sets its "editor pending" flag after this call
             g_refused_mate_due = g_refused_mate_fix && mode == modes::kCell; // BUG-1265
             if (req_stage_end)
@@ -1088,12 +1114,12 @@ bool SK_CDECL h_Submit(void* req)
         } else if (cell_now) {
             g_cell_now++;
             LOG("evolution: the host's Cell editor opens at once, the others get a notice (cell.editor_now, BUG-1263)");
-            notice(g_name + " evolves its cell", -1);
+            notice(g_name + i18n::tr(" evolves its cell"), -1);
         } else if (now_ok) { // BUG-0516: the host's evolution goes on now, the guests get an offer
             uint32_t id = skg::field<uint32_t>(req, 0xC);
             LOG("evolution: the host's editor opens at once, the others get an offer (core.editor_now)");
-            broadcast_offer(id, g_name + " evolves now: press Evolve now (F9) to evolve yours too");
-            notice(g_name + " evolves now (the others may evolve too)", -1);
+            broadcast_offer(id, g_name + i18n::tr(" evolves now: press Evolve now (F9) to evolve yours too"));
+            notice(g_name + i18n::tr(" evolves now (the others may evolve too)"), -1);
         } else if (g_sess.role() == net::Role::Host) {
             if (!g_vote.active) {
                 if (stage_end && own_progress::hold_stage_end(false, false)) { // BUG-1469: every player's own bar first
@@ -1162,7 +1188,7 @@ bool SK_CDECL h_Submit(void* req)
         } else if (designs::own_outfitter(req, mode, editor, host_world_now() != host_world::HostWorld::Same)) {
             // BUG-1272 (WP-T2): creature.mode own: the guest's own outfitter is for its own species line (designs.cpp)
             LOG("evolution: this guest's own Tribal Outfitter opens for its own species (BUG-1272)");
-            notice(g_name + " changes the outfit of its tribe members", -1);
+            notice(g_name + i18n::tr(" changes the outfit of its tribe members"), -1);
         } else if (std::string why = designs::refuse_own_editor(mode, editor, host_world_now() != host_world::HostWorld::Same,
                                                                  g_sess.name_of(0));
                    !why.empty()) {
@@ -1181,7 +1207,7 @@ bool SK_CDECL h_Submit(void* req)
             // and that editor has no red cross. It gets the own editor instead (open_own_editor, as after a vote:
             // the cross, the waiver, no evolution of the world's species), when the stage has settled
             offer_end("the own evolution");
-            notice(g_name + " evolves its own creature", -1);
+            notice(g_name + i18n::tr(" evolves its own creature"), -1);
             set_ready(true);
             g_own_mating_rerouted++;
             g_evo_flag_refused = true; // BUG-0920: the game sets its "editor pending" flag after this call
@@ -1191,16 +1217,16 @@ bool SK_CDECL h_Submit(void* req)
             return false;
         } else {
             offer_end("the own evolution"); // BUG-0516: this guest evolves on its own now
-            notice(g_name + (design_stage(mode) ? " edits a design"
-                             : mode == modes::kCell ? " evolves its own cell"
-                                                    : " evolves its own creature"), -1);
+            notice(g_name + i18n::tr(design_stage(mode) ? " edits a design"
+                                     : mode == modes::kCell ? " evolves its own cell"
+                                                            : " evolves its own creature"), -1);
             set_ready(true);
         }
     }
     if (!g_vote_bypass && req && creations::avatar_swap_settling(H->time_seconds())) {
         hold_submit(req); // BUG-0318: after the new body is built (submit_tick)
         LOG("the editor waits until the avatar's new body is built");
-        feed("your editor opens in a moment (your creature is still being built)");
+        feed(i18n::tr("your editor opens in a moment (your creature is still being built)"));
         return false;
     }
     if (!g_vote_bypass && req && g_sess.role() == net::Role::Host && share_save_due()) {
@@ -1242,21 +1268,33 @@ unsigned switch_end_held_count() { return g_switch_end_held; }
 static bool switch_hold(bool at_end, void* from)
 {
     bool multi = g_sess.connected() && g_sess.players().size() > 1;
-    if (!g_switch_vote_fix || !settings::on(settings::kSwitchVote) || game::mode_id() != modes::kCell || !multi)
+    if (!g_switch_vote_fix || game::mode_id() != modes::kCell || !multi)
         return false;
     if (g_sess.role() == net::Role::Client) {
+        // BUG-1798 (DESIGN-05): always block a Cell guest from advancing to Creature locally while in HostWorld::Same,
+        // even in Cell Rivals or when core.switch_vote is off: the host moves everyone to Creature cleanly.
         if (host_world_now() != host_world::HostWorld::Same) // the guest's own world: its own switch
             return false;
         g_switch_guest_held++;
         if (g_vote.active) {
             LOG("the Creature stage: this guest's click on History's check is its I'm ready (BUG-0315)");
             set_ready(true);
+        } else if (cellsync::rivals_active()) {
+            LOG("the Creature stage: Cell Rivals guest switch held for host transition (DESIGN-05)");
+            feed(i18n::tr("Cell Rivals: waiting for the host to advance everyone to the Creature stage",
+                          "Соперники (Клетка): ожидание перехода хоста на этап Существо для всех"));
+        } else if (!settings::on(settings::kSwitchVote)) {
+            LOG("the Creature stage: guest switch held while core.switch_vote is off, host advances everyone (DESIGN-05)");
+            feed(i18n::tr("The host moves everyone on to the Creature stage",
+                          "Хост переведёт всех на этап Существо"));
         } else {
             LOG("the Creature stage: a guest's own switch is not taken, the host starts it for everybody (BUG-0315)");
-            feed("the host moves everybody on to the Creature stage (after a vote)");
+            feed(i18n::tr("the host moves everybody on to the Creature stage (after a vote)"));
         }
         return true;
     }
+    if (!settings::on(settings::kSwitchVote))
+        return false;
     g_switch_held++;
     if (at_end)
         g_switch_end_held++;
@@ -1264,12 +1302,13 @@ static bool switch_hold(bool at_end, void* from)
         from, (int)world::cinematic_playing());
     if (g_vote.active) {
         LOG("the Creature stage waits: a vote runs ('%s')", g_vote.text.c_str());
-        feed("the Creature stage: wait until the vote is over, then click History's check again");
+        feed(i18n::tr("the Creature stage: wait until the vote is over, then click History's check again"));
         return true;
     }
     LOG("the Creature stage waits for a vote (BUG-0315, core.switch_vote%s)", at_end ? "; before the end sequence, BUG-1269" : "");
     g_switch_votes++;
-    if (start_action_vote(g_name + " wants to move on to the Creature stage", "the Creature stage starts", [at_end] {
+    if (start_action_vote(g_name + i18n::tr(" wants to move on to the Creature stage"),
+                          i18n::tr("the Creature stage starts"), [at_end] {
         if (game::mode_id() != modes::kCell) {
             LOG("the Creature stage: the vote passed out of the Cell stage, nothing to start");
             return;
@@ -1522,6 +1561,7 @@ void finish_vote(const char* why)
     bool was_stage_end = g_vote_stage_end || vote_next_stage() != (uint8_t)rivals::Stage::None;
     g_vote.active = false;
     g_vote_stage_end = false;
+    g_vote_skip_editors = false;
     g_vote_next_stage = (uint8_t)rivals::Stage::None;
     if (was_stage_end && g_sess.role() == net::Role::Host)
         history::host_sync_now();
@@ -1606,7 +1646,7 @@ void offer_take()
     offer_end("taken");
     g_own_editor_due = id;
     g_own_editor_due_at = g_own_editor_due_first = H->time_seconds();
-    feed("evolution: your editor opens in a moment");
+    feed(i18n::tr("evolution: your editor opens in a moment"));
 }
 
 void offer_tick(double now)
@@ -1620,7 +1660,7 @@ void offer_tick(double now)
     if (now > g_offer_until) {
         g_offers_expired++;
         offer_end("time is up");
-        feed("evolution: you can evolve your creature at your nest later");
+        feed(i18n::tr("evolution: you can evolve your creature at your nest later"));
     }
 }
 
@@ -1640,6 +1680,7 @@ void drop_vote(const char* why)
     bool dropped_stage_end = g_vote_stage_end;
     g_vote = Vote{};
     g_vote_stage_end = false;
+    g_vote_skip_editors = false;
     g_vote_next_stage = (uint8_t)rivals::Stage::None;
     g_vote_action = nullptr;
     if (dropped_stage_end)
@@ -1732,7 +1773,8 @@ static bool vote_kick_stuck(uint8_t id, double now)
     LOG("vote: player %u (%s) sent no state for %.1f s (mode %08X): removed from the session, it may join again "
         "(BUG-1420)", (unsigned)id, name.c_str(), age, m);
     trace::line("vote", "player %u stuck %.1f s: removed (BUG-1420)", (unsigned)id, age);
-    notice(name + "'s game stood " + std::to_string((int)age) + " s: removed from the session (it can join again)", -1);
+    notice(name + i18n::tr("'s game stood ") + std::to_string((int)age) +
+           i18n::tr(" s: removed from the session (it can join again)"), -1);
     return true;
 }
 void vote_tick(double now)
@@ -1742,7 +1784,7 @@ void vote_tick(double now)
     if (g_vote_scope_fix) {
         uint32_t w = modes::current_world();
         if (game::mode_id() != g_vote.mode || (g_vote.world && w && w != g_vote.world)) {
-            notice(g_vote.text + ": cancelled (the stage was left)", -1);
+            notice(g_vote.text + i18n::tr(": cancelled (the stage was left)"), -1);
             drop_vote("the stage was left");
             return;
         }
@@ -1788,9 +1830,8 @@ void vote_tick(double now)
             onway++; // BUG-1245: on its way, it opens its own editor when it arrives (BUG-1240): not waited for
             continue;
         }
-        bool civ_superweapon = g_vote_action && g_vote.mode == modes::kCiv &&
-                               g_vote.text.find("superweapon") != std::string::npos;
-        if (p.id != 0 && g_vote_editor_fix && (!(g_vote_editor_evo_fix && g_vote_action) || civ_superweapon) &&
+        // BUG-1798 (DESIGN-08): explicit per-vote skip-editors flag set at vote creation (works in all 5 locales).
+        if (p.id != 0 && g_vote_editor_fix && (!(g_vote_editor_evo_fix && g_vote_action) || g_vote_skip_editors) &&
             !(g_ready.count(p.id) && g_ready[p.id]) && peer_in_editor((uint8_t)p.id)) {
             editing++; // BUG-1239: in its own editor, it cannot answer: not waited for
             continue;
@@ -1914,7 +1955,7 @@ void evo_flag_tick(double now)
             g_refused_mates++;
             LOG("cell: the mate %08X does not meet our cell (creature.mode host: the host evolves, %s, BUG-1265)", m,
                 refused ? "after a refused request" : "at the mating call");
-            feed("the host evolves the cell for everybody (session setting: one creature for everyone)");
+            feed(i18n::tr("the host evolves the cell for everybody (session setting: one creature for everyone)"));
         }
     }
     bool refused = g_evo_flag_refused;
@@ -1970,7 +2011,7 @@ void own_editor_tick(double now)
             g_own_editor_arriving = false;
             g_own_editor_due = 0;
             LOG("own editor not opened: this guest did not arrive in the Creature stage (BUG-1240)");
-            feed("evolution: your editor did not open; evolve at your nest later");
+            feed(i18n::tr("evolution: your editor did not open; evolve at your nest later"));
             return;
         } else {
             g_own_editor_waits++;
@@ -1983,7 +2024,7 @@ void own_editor_tick(double now)
     if (now - g_own_editor_due_at > 90.0 || now - g_own_editor_due_first > 300.0 ||
         (g_mode != modes::kCreature && stage_mode(g_mode))) {
         LOG("own editor not opened: the stage did not settle (or was left)");
-        feed("evolution: your editor did not open; evolve at your nest later");
+        feed(i18n::tr("evolution: your editor did not open; evolve at your nest later"));
         g_own_editor_due = 0;
         return;
     }

@@ -214,7 +214,7 @@ inline const Def kDefs[kCount] = {
      2, 0, 5, Scope::Live, "autosave", false, "off|5 min|10 min|15 min|30 min|60 min"},
     {"adventure.shared", "Adventure", "Shared adventure run",
      "on: Galactic Adventures share goals, act changes, outcome, and host-simulated enemies across players; off: each game plays its own copy with captain puppets only",
-     1, 0, 1, Scope::Session, nullptr, true},
+     1, 0, 1, Scope::Session, nullptr, false},
 };
 
 // all.autosave (E2): the minutes of a choice (0 = off)
@@ -443,6 +443,45 @@ inline Opened on_world_open_sticky(bool pending, bool has_stored, const Values& 
     return Opened::Defaults;
 }
 
+// BUG-1797 (DESIGN-03): Selective pending overlay so editing 1 lobby setting after previewing a Rivals preset
+// never stamps all 25 Rivals preset defaults onto an existing Together save.
+// - Existing world with stored settings (`has_stored`): starts from `stored` and overlays ONLY keys explicitly
+//   edited by the user in the lobby (`pending_keys[i] == true`).
+// - New world (`!has_stored`): starts from `sticky_lobby ? lobby_defaults : defaults` and overlays `pending_keys`.
+inline Opened on_world_open_selective(const bool (&pending_keys)[kCount], const Values& pending_vals,
+                                      bool has_stored, const Values& stored, const Values& defaults,
+                                      bool sticky_lobby, const Values& lobby_defaults, Values& cur)
+{
+    bool any_pending = false;
+    for (int i = 0; i < kCount; i++)
+        any_pending |= pending_keys[i];
+    if (has_stored) {
+        cur = stored;
+        if (any_pending) {
+            for (int i = 0; i < kCount; i++)
+                if (pending_keys[i])
+                    cur.v[i] = pending_vals.v[i];
+            return Opened::Pending;
+        }
+        return Opened::Stored;
+    }
+    if (sticky_lobby) {
+        cur = lobby_defaults;
+        for (int i = 0; i < kCount; i++)
+            if (pending_keys[i])
+                cur.v[i] = pending_vals.v[i];
+        return Opened::Pending;
+    }
+    cur = defaults;
+    if (any_pending) {
+        for (int i = 0; i < kCount; i++)
+            if (pending_keys[i])
+                cur.v[i] = pending_vals.v[i];
+        return Opened::Pending;
+    }
+    return Opened::Defaults;
+}
+
 // the settings that differ from the defaults, "key=value ..." ("" when none): the support report and the lobby
 inline std::string diff_text(const Values& v, const Values& defaults)
 {
@@ -485,7 +524,6 @@ inline int rivals_preset_value(Id id)
     case kSpaceDiplomacy:
     case kSpaceAllies:
     case kSpaceFinale:
-    case kAdventureShared:
         return 0;
     default:
         return -1;

@@ -22,10 +22,12 @@ static Ctx C;
 static Values g_defaults;       // a new world's values: the built-in defaults, coop.ini's keys over them
 static Values g_cur;            // the host's / a player's alone values in force
 static Values g_lobby_defaults; // BUG-1579: sticky lobby defaults (active mode preset + lobby tweaks for new worlds)
+static Values g_pending_vals;   // BUG-1797 (DESIGN-03): per-key lobby edits to overlay on the next opened world
+static bool g_pending_key[kCount] = {};
 static bool g_lobby_rivals = false;
 static bool g_lobby_edited = false;
 static bool g_lobby_sticky = false;
-static bool g_pending = false;  // set while no world was open (the lobby): the next world takes them
+static bool g_pending = false;  // set while no world was open (the lobby): the next world takes edited keys
 static std::string g_open;      // the world whose values g_cur are ("" = none open)
 static bool g_was_client = false;
 
@@ -67,6 +69,9 @@ SESSION_STATE(
     "settings.lobby_preset", &g_sticky_preset_fix,
     [] {
         g_lobby_defaults = g_defaults;
+        g_pending_vals = g_defaults;
+        memset(g_pending_key, 0, sizeof g_pending_key);
+        g_pending = false;
         g_lobby_rivals = false;
         g_lobby_edited = false;
         g_lobby_sticky = false;
@@ -160,6 +165,9 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
             g_defaults.v[i] = clamp_value(i, H->config_int(M, "coop", kDefs[i].ini, kDefs[i].def));
     g_cur = g_defaults;
     g_lobby_defaults = g_defaults;
+    g_pending_vals = g_defaults;
+    memset(g_pending_key, 0, sizeof g_pending_key);
+    g_pending = false;
     g_lobby_rivals = false;
     g_lobby_edited = false;
     g_lobby_sticky = false;
@@ -208,11 +216,14 @@ void tick()
         Values lobby_vals = g_lobby_defaults;
         if (!g_lobby_rivals && rivals::enabled() && rivals::lobby_preset() == rivals::Preset::AllRivals)
             apply_mode_preset_values(lobby_vals, g_defaults, true);
-        o = on_world_open_sticky(g_pending, has, stored, g_defaults, sticky, lobby_vals, g_cur);
+        // BUG-1797 (DESIGN-03): overlay ONLY settings explicitly edited by the user in the lobby,
+        // never bulk-stamping previewed Rivals preset defaults onto an existing Together save.
+        o = on_world_open_selective(g_pending_key, g_pending_vals, has, stored, g_defaults, sticky, lobby_vals, g_cur);
     } else {
         o = on_world_open(g_pending, has, stored, g_defaults, g_cur);
     }
     g_pending = false;
+    memset(g_pending_key, 0, sizeof g_pending_key);
     g_open = k;
     if (o == Opened::Stored)
         g_loaded++;
@@ -348,7 +359,9 @@ bool set(Id id, int value, bool force, std::string* why)
     int old = g_cur.v[id];
     g_cur.v[id] = value;
     if (g_open.empty()) {
-        g_pending = true; // the next world takes it
+        g_pending = true; // the next world takes this explicitly edited key
+        g_pending_key[id] = true;
+        g_pending_vals.v[id] = value;
         if (g_sticky_preset_fix) {
             g_lobby_defaults.v[id] = value;
             g_lobby_edited = true;
@@ -368,9 +381,28 @@ int apply_mode_preset(bool rivals_mode)
         return -1;
     if (!g_rivals_preset_fix)
         return 0;
+    // BUG-1797 (DESIGN-02): never rewrite Scope::Session preset settings once a world/session has started.
+    if (started()) {
+        H->log(M, SK_INFO, "settings: refused %s mode preset mid-session (Scope::Session settings are locked)",
+               rivals_mode ? "Rivals" : "Together");
+        return -2;
+    }
     if (g_sticky_preset_fix) {
         g_lobby_rivals = rivals_mode;
         apply_mode_preset_values(g_lobby_defaults, g_defaults, rivals_mode);
+        // BUG-1797 (DESIGN-03): switching presets resets preset-managed keys; drop stale pending flags for them
+        // while preserving any explicit user edits to non-preset keys (e.g. max_players, autosave).
+        bool any_key = false;
+        bool any_non_preset_edit = false;
+        for (int i = 0; i < kCount; i++) {
+            if (rivals_preset_value((Id)i) >= 0)
+                g_pending_key[i] = false;
+            else if (g_lobby_defaults.v[i] != g_defaults.v[i])
+                any_non_preset_edit = true;
+            any_key |= g_pending_key[i];
+        }
+        g_pending = any_key;
+        g_lobby_edited = any_non_preset_edit;
         g_lobby_sticky = g_lobby_rivals || g_lobby_edited;
     }
     int changed = apply_mode_preset_values(g_cur, g_defaults, rivals_mode);
@@ -454,7 +486,7 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
         }
         int n = apply_mode_preset(riv);
         if (n < 0) {
-            SAY("refused: preset: %s", refusal_text(Refusal::Guest));
+            SAY("refused: preset: %s", refusal_text(n == -2 ? Refusal::SessionStarted : Refusal::Guest));
             return 1;
         }
         SAY("preset %s: %d settings changed%s", riv ? "rivals" : "together", n,

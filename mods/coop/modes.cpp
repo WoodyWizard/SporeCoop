@@ -11,9 +11,11 @@
 
 #include "adventure_logic.h"
 #include "cell_logic.h"
+#include "cellsync.h"
 #include "creations.h"
 #include "creature_hp.h"
 #include "game.h"
+#include "gamefixes.h"
 #include "lifecycle.h"
 #include "sporekit.h"
 #include "sporekit_game.hpp"
@@ -618,6 +620,15 @@ static uint32_t g_adventure_forced = 0;
 static bool g_content_identity_fix = true;
 COOP_FIX("adventure.content_identity", "BUG-0963", g_content_identity_fix,
          "adventure: match Play-mode adventures by immutable blueprint content signature so Quick Play copies with different local instance IDs share place & sync");
+// BUG-1793 (GAW-06): track adventure_content_key() cache validity across Edit -> Test Play cycles.
+static bool g_adv_key_valid = false;
+static int g_adv_last_sub = 0;
+LIFECYCLE_HOOK("modes.adv_content_key", lifecycle::kWorldChange | lifecycle::kSessionEnd, 0,
+               [](const lifecycle::Ctx&) {
+                   g_adv_key_valid = false;
+                   g_adv_last_sub = 0;
+               },
+               true);
 
 void adventure_force_place(uint32_t id) { g_adventure_forced = id; }
 
@@ -657,11 +668,15 @@ bool adventure_key(uint32_t& inst, uint32_t& group)
 
 bool adventure_content_key(uint32_t out[3])
 {
-    if (adventure_sub_mode() == 1)
+    if (adventure_sub_mode() == 1) {
+        g_adv_key_valid = false;
         return false; // Edit Mode modifies markers/acts live and uses the raw draft key (adv_editor.cpp)
+    }
     uint8_t* res = adventure_resource_ptr();
-    if (!res || !skg::readable(res, 0x2C2C))
+    if (!res || !skg::readable(res, 0x2C2C)) {
+        g_adv_key_valid = false;
         return false;
+    }
     uint32_t raw_inst = *(uint32_t*)(res + 8);
     uint32_t raw_grp = *(uint32_t*)(res + 16);
 
@@ -688,13 +703,16 @@ bool adventure_content_key(uint32_t out[3])
     size_t mrk_slots = (mb && me && me >= mb) ? std::min<size_t>((size_t)(me - mb) / kMrkStride, 1024u) : 0u;
 
     // Cache per loaded cScenarioResource blueprint so the scan runs once on adventure load and stays immutable during play.
+    // BUG-1793 (GAW-06): invalidated whenever entering/leaving Edit Mode (sub == 1), sub-mode changes, play mode instance
+    // changes, or on world change / session end.
+    void* play_mode = adventure_play_mode();
     static uint8_t* s_res = nullptr;
+    static void* s_play_mode = nullptr;
     static uint32_t s_raw_inst = 0, s_raw_grp = 0, s_acts = 0, s_cls = 0;
     static size_t s_slots = 0;
     static uint32_t s_key[3] = {};
-    static bool s_ok = false;
-    if (res == s_res && raw_inst == s_raw_inst && raw_grp == s_raw_grp && num_acts == s_acts && num_classes == s_cls &&
-        mrk_slots == s_slots && s_ok) {
+    if (g_adv_key_valid && res == s_res && play_mode == s_play_mode && raw_inst == s_raw_inst &&
+        raw_grp == s_raw_grp && num_acts == s_acts && num_classes == s_cls && mrk_slots == s_slots) {
         out[0] = s_key[0];
         out[1] = s_key[1];
         out[2] = s_key[2];
@@ -726,6 +744,7 @@ bool adventure_content_key(uint32_t out[3])
         return false;
     auto mk = adventure::content_mission_key(lo, hi);
     s_res = res;
+    s_play_mode = play_mode;
     s_raw_inst = raw_inst;
     s_raw_grp = raw_grp;
     s_acts = num_acts;
@@ -734,7 +753,7 @@ bool adventure_content_key(uint32_t out[3])
     s_key[0] = mk.v[0];
     s_key[1] = mk.v[1];
     s_key[2] = mk.v[2];
-    s_ok = true;
+    g_adv_key_valid = true;
     out[0] = mk.v[0];
     out[1] = mk.v[1];
     out[2] = mk.v[2];
@@ -781,13 +800,18 @@ void* adventure_data()
 }
 int adventure_sub_mode()
 {
-    if (game::mode_id() != kScenario)
-        return 0;
-    uintptr_t p = S2("App::cScenarioMode::ptr");
-    uint8_t* sm = p ? *(uint8_t**)p : nullptr;
-    if (!sm || !skg::readable(sm, 0xD0))
-        return 0;
-    return *(int32_t*)(sm + 0xCC);
+    int sub = 0;
+    if (game::mode_id() == kScenario) {
+        uintptr_t p = S2("App::cScenarioMode::ptr");
+        uint8_t* sm = p ? *(uint8_t**)p : nullptr;
+        if (sm && skg::readable(sm, 0xD0))
+            sub = *(int32_t*)(sm + 0xCC);
+    }
+    if (sub == 1 || sub != g_adv_last_sub) {
+        g_adv_key_valid = false;
+        g_adv_last_sub = sub;
+    }
+    return sub;
 }
 static uint32_t adventure_place()
 {
@@ -857,6 +881,10 @@ static void space_fill(void* u, net::PlayerState& st)
         st.flags |= net::PF_MOVING;
     st.health = skg::field<float>(u, kUfoCombat + 0x38);
     st.max_health = skg::field<float>(u, kUfoCombat + 0x2C);
+    // BUG-1796 (VIS-10): mark destroyed player UFOs as PF_DEAD (cCombatant state +0x53C == 2 or HP <= 0)
+    // so remote peers hide the puppet instead of leaving a hovering ghost ship until respawn.
+    if (skg::field<int>(u, kUfoCombat + 0x34) == 2 || (st.max_health > 0.f && st.health <= 0.f))
+        st.flags |= net::PF_DEAD;
 }
 
 bool ufo_ident_fix = true;
@@ -1382,7 +1410,7 @@ static void __cdecl h_SimUpdate(float dt)
     // Cache the Cell pool VirtualQuery check and skg::readable regions for the entire simulation step
     // (cuts 2,500-7,500+ raw VirtualQuery syscalls/frame in h_ContactSolve/h_PairSafe/h_PickTargets to ~1).
     CellScope cell_scope;
-    skg::ReadRegionScope readable_scope;
+    skg::ReadRegionScope readable_scope(gamefixes::readable_cache_enabled()); // BUG-1800 (CORE-18): respect core.readable_cache switch
     o_SimUpdate(dt);
     if (cell_leaving())
         return;
@@ -1639,13 +1667,29 @@ static void* cell_spawn(const net::PlayerState& s, void* local)
     uintptr_t create = S("Simulator::Cell::CreateCellObject");
     if (!g || !me || !create || !cell_sap_room())
         return nullptr;
-    skg::Vector3 p{s.pos.x, s.pos.y, s.pos.z};
+    // BUG-1796 (VIS-22): convert initial position/size into our world scale and pass initial
+    // quaternion so a freshly spawned puppet never flashes unscaled/unrotated for 1 frame.
+    float k = 1.f;
+    if (net::SnapshotBuffer::scale_lerp && std::isfinite(s.scale) && s.scale > 0.f && s.scale < 1e4f) {
+        float own = *(float*)(g + 0x514C);
+        if (own > 0.f && std::isfinite(own))
+            k = s.scale / own;
+    }
+    skg::Vector3 p{s.pos.x * k, s.pos.y * k, s.pos.z * k};
+    net::Quat rot = s.rot;
+    float qlen2 = rot.x * rot.x + rot.y * rot.y + rot.z * rot.z + rot.w * rot.w;
+    if (!std::isfinite(qlen2) || qlen2 < 1e-6f)
+        rot = {0.f, 0.f, 0.f, 1.f};
+    skg::Quaternion q{rot.x, rot.y, rot.z, rot.w};
     void* query = *(void**)(g + 0x40FC);
     void* res = *(void**)(me + 0x108);
-    // the avatar's own mScale is -1 ("player"); other cells with -1 are not drawn: use the level the
-    // player is at (GetCurrentAdvectInfo reports the current CellStageScale; cell_drive corrects it)
+    // the avatar's own mScale is -1 ("player"); other cells with -1 are not drawn: use the remote
+    // player's own level when known (Rivals/OwnProgress), else the level this player is at.
     int scale = 1;
-    if (uintptr_t adv = S("Simulator::Cell::GetCurrentAdvectInfo")) {
+    int rl = cellsync::remote_level_for(s.id);
+    if (rl >= 0 && rl < 32) {
+        scale = rl;
+    } else if (uintptr_t adv = S("Simulator::Cell::GetCurrentAdvectInfo")) {
         int lvl = -1;
         float a, b, c;
         skg::cdecl_call<uint32_t>(adv, &lvl, &a, &b, &c);
@@ -1660,7 +1704,7 @@ static void* cell_spawn(const net::PlayerState& s, void* local)
     if (!model_known(forced)) // (the own avatar's model: known; else the game's own choice for the resource)
         g_key.instance = 0;
     g_force_key = o_GetModelKey && g_key.instance != 0;
-    uint32_t idx = skg::cdecl_call<uint32_t>(create, query, &p, 0.f, res, scale, 1.f, 1.f, 1, (void*)nullptr, 0);
+    uint32_t idx = skg::cdecl_call<uint32_t>(create, query, &p, 0.f, res, scale, 1.f, 1.f, 1, (void*)&q, 0);
     g_force_key = false;
     uint8_t* c = cell_at(idx);
     if (!c)
@@ -1671,6 +1715,21 @@ static void* cell_spawn(const net::PlayerState& s, void* local)
     g_cell_ids[c] = idx;
     *(bool*)(c + 0x111) = true; // invulnerable: nobody eats a friend
     *(uint8_t*)(c + 0x354) = 1; // we own the lifetime: not removed outside the local active area
+    quat_to_mat(rot, (float*)(c + 0x5C));
+    *(uint16_t*)(c + 0x48) |= 2; // rotation dirty
+    skg::field<skg::Quaternion>(c, 0x14) = q; // mTargetOrientation
+    float size = 0.f;
+    memcpy(&size, &s.species, 4);
+    if (std::isfinite(size) && size > 0.01f && size < 1000.f) {
+        float scaled = size * k;
+        if (std::isfinite(scaled) && scaled > 0.01f && scaled < 1000.f) {
+            *(float*)(c + 0x58) = scaled;
+            *(float*)(c + 0xB4) = scaled; // mTargetSize
+        }
+    }
+    CellPose& pose = g_cell_pose[c];
+    pose.pos = {p.x, p.y, p.z};
+    memcpy(pose.rot, c + 0x5C, sizeof pose.rot);
     return c;
 }
 
@@ -1738,7 +1797,11 @@ static void cell_drive(void* cp, const net::PlayerState& s_in, drive::State&, do
     uint8_t* g = cell_game();
     uint8_t* av = g ? cell_at(*(uint32_t*)(g + 0x411C)) : nullptr;
     // `coop.fix cell.puppet_level off`: the level of the moment the puppet was made (play_cell's hunt trial, BUG-0910)
-    if (uintptr_t diff = S("Simulator::Cell::GetScaleDifference"); av && av != c && diff && g_fix_puppet_level) {
+    // BUG-1771 (EARLY-03): in Rivals/OwnProgress use the remote player's actual Cell level before GetScaleDifference.
+    int rl = cellsync::remote_level_for(s.id);
+    if (rl >= 0 && rl < 32) {
+        *(int*)(c + 0x358) = rl;
+    } else if (uintptr_t diff = S("Simulator::Cell::GetScaleDifference"); av && av != c && diff && g_fix_puppet_level) {
         int d = skg::cdecl_call<int>(diff, av, c); // clamped to 0..4: converges within a few frames
         int lvl = *(int*)(c + 0x358) + 2 - d;
         if (d != 2 && lvl >= 0 && lvl < 32)
@@ -1748,11 +1811,13 @@ static void cell_drive(void* cp, const net::PlayerState& s_in, drive::State&, do
     *(int*)(c + 0x220) = -1; // nor flee
     *(int*)(c + 0x244) = 6;
     *(bool*)(c + 0x111) = true;
-    // BUG-1686: clear stale dead/dying flags on active puppets so a revived/respawned partner never
-    // leaves a dead corpse behind; hide the puppet while remote PF_DEAD is set (vanilla Rivals death).
+    // BUG-1686 / BUG-1793 (GAW-18): clear stale dead/dying flags on active puppets and restore opacity
+    // if zeroed by PF_DEAD (without clobbering Together KO translucency >= 0.35f); hide while PF_DEAD.
     if (!(s.flags & net::PF_DEAD)) {
         *(uint8_t*)(c + 0x112) = 0;
         *(uint8_t*)(c + 0x113) = 0;
+        if (!(*(float*)(c + 0xA4) >= 0.05f))
+            *(float*)(c + 0xA4) = 1.f;
     } else {
         *(float*)(c + 0xA4) = 0.f;
     }
@@ -1889,8 +1954,7 @@ static void* rts_local()
 static bool mouse_on_planet(net::Vec3& out)
 {
     net::Vec3 anchor;
-    bool civ = false;
-    if (!rts_anchor(anchor, &civ))
+    if (!rts_anchor(anchor))
         return false;
     HWND w = (HWND)g_host_for_modes->game_window();
     POINT pt;
@@ -1902,8 +1966,8 @@ static bool mouse_on_planet(net::Vec3& out)
         if (!w)
             return false;
         if (!mouse::last_move(mx, my)) {
-            RECT rc; // BUG-1457 (civ.pointer_view): no move yet: the centre of the window, where the camera looks
-            if (!civ || !g_civ_pointer_view_fix || !GetClientRect(w, &rc) || rc.right <= 0 || rc.bottom <= 0)
+            RECT rc; // BUG-1457 (civ.pointer_view) / BUG-1796 (VIS-07): no move yet: centre of the window (Civ and Tribe)
+            if (!g_civ_pointer_view_fix || !GetClientRect(w, &rc) || rc.right <= 0 || rc.bottom <= 0)
                 return false;
             mx = rc.right / 2;
             my = rc.bottom / 2;
@@ -1916,8 +1980,39 @@ static bool mouse_on_planet(net::Vec3& out)
     void* viewer = mm ? skg::vcall<void*>(mm, 0x58 / 4) : nullptr;
     if (!viewer || !ray)
         return false;
+    // BUG-1796 (VIS-07): scale client window coordinates to the render viewport (borderless / scaled windows).
+    float sx = (float)pt.x, sy = (float)pt.y;
+    RECT rc{};
+    if (GetClientRect(w, &rc) && rc.right > 0 && rc.bottom > 0) {
+        float vpx = 0.f, vpy = 0.f, vpw = 0.f, vph = 0.f;
+        uint8_t* cam = skg::readable((uint8_t*)viewer + 0x170, 4) ? skg::field<uint8_t*>(viewer, 0x170) : nullptr;
+        if (cam && skg::readable(cam, 0x88)) {
+            uint32_t x = *(uint32_t*)(cam + 0x78);
+            uint32_t y = *(uint32_t*)(cam + 0x7C);
+            uint32_t vw = *(uint32_t*)(cam + 0x80);
+            uint32_t vh = *(uint32_t*)(cam + 0x84);
+            if (vw > 0 && vh > 0 && vw <= 16384 && vh <= 16384) {
+                vpx = (float)x;
+                vpy = (float)y;
+                vpw = (float)vw;
+                vph = (float)vh;
+            }
+        }
+        if (vpw <= 0.f || vph <= 0.f) {
+            int sw = 0, sh = 0;
+            g_host_for_modes->screen_size(&sw, &sh);
+            if (sw > 0 && sh > 0) {
+                vpw = (float)sw;
+                vph = (float)sh;
+            }
+        }
+        if (vpw > 0.f && vph > 0.f) {
+            sx = vpx + sx * vpw / (float)rc.right;
+            sy = vpy + sy * vph / (float)rc.bottom;
+        }
+    }
     skg::Vector3 o{}, d{};
-    if (!skg::thiscall<bool>(ray, viewer, (float)pt.x, (float)pt.y, &o, &d))
+    if (!skg::thiscall<bool>(ray, viewer, sx, sy, &o, &d))
         return false;
     float dl = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
     if (dl < 1e-6f)

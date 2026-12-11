@@ -1331,11 +1331,15 @@ void reset_shares()
 // after a Leave the player's own game was quit and the old host's world loaded once the editor closed.
 // The player's own coop.load stays. (g_deferred and g_via_menu are defined further down.)
 static void drop_share_loads();
+static void refresh_slot_watch_base();
 
 void on_session_end()
 {
     g_cheat_is_guest = false;
     g_cheat_is_host = false;
+    // BUG-1793 (GAW-14): refresh g_sw.base on session end so a co-op save completed just before
+    // leaving is never misclassified as a new solo own save on the next 1s slot_tick.
+    refresh_slot_watch_base();
     drop_share_loads();
 }
 LIFECYCLE_HOOK("world.session", lifecycle::kSessionEnd, -12, [](const lifecycle::Ctx&) { on_session_end(); }, false); // C2 (BUG-1141): end_session
@@ -1969,6 +1973,14 @@ bool post_quit_to_menu(std::string& err)
     return true;
 }
 
+// BUG-1793 (GAW-13): treat Shared Adventure Editor (kScenario sub == 1) as an editor mode for
+// incoming world-load deferral so an incoming host save never destroys an open adventure draft.
+static bool in_editor_mode(uint32_t mode)
+{
+    return mode == modes::kEditor || mode == modes::kEdit ||
+           (mode == modes::kScenario && modes::adventure_sub_mode() == 1);
+}
+
 static void via_menu_tick()
 {
     double now = H->time_seconds();
@@ -2007,7 +2019,7 @@ static void via_menu_tick()
     // BUG-0157: an editor that opened after the load was queued (the player's own, or the own
     // editor after a vote): loading under an open editor crashed the game (see finish). The
     // received world waits like one that arrives in the editor: 2 s after the editor is left.
-    if (g_editor_load_fix && (mode == modes::kEditor || mode == modes::kEdit)) {
+    if (g_editor_load_fix && in_editor_mode(mode)) {
         g_deferred = Deferred{true, g_via_menu.slot, g_via_menu.planet, g_via_menu.share ? g_via_menu.host : "", 0};
         g_via_menu = ViaMenu{};
         g_loads_held++;
@@ -2090,7 +2102,7 @@ static void deferred_tick()
         return;
     uint32_t mode = game::mode_id();
     double now = H->time_seconds();
-    if (mode == modes::kEditor || mode == modes::kEdit || mode == modes::kLoad || g_via_menu.on ||
+    if (in_editor_mode(mode) || mode == modes::kLoad || g_via_menu.on ||
         game::leaving_stage() || save_busy()) {
         g_deferred.back_since = 0;
         return;
@@ -2172,6 +2184,8 @@ static struct SlotWatch {
     uint64_t base = 0; // the newest planet file write seen while a guest or at the first sight
     double next = 0;
     int old_planets = 0; // planet files of the copy other than its marker's planet (0 in a share of one planet)
+    bool was_guest = false;
+    bool grace_save = false;
 } g_sw;
 static unsigned g_own_marks; // tests: copies marked as the player's own this run
 static std::wstring g_mode_warned_slot; // H1: slot already warned about Rivals/Own-Progress host state reset on role swap
@@ -2303,18 +2317,42 @@ static void queue_slot_cache_sync(const slotfs::Marker& m)
         nullptr);
 }
 
+static void refresh_slot_watch_base()
+{
+    std::wstring db = current_db_dir(false);
+    if (!db.empty() && db == g_sw.slot) {
+        g_sw.base = std::max(g_sw.base, newest_planet_write(db));
+    } else if (!g_sw.slot.empty()) {
+        g_sw.base = std::max(g_sw.base, newest_planet_write(g_sw.slot));
+    }
+}
+
 void slot_tick(bool guest)
 {
     g_cheat_is_guest = guest;
     if (guest)
         g_cheat_is_host = false;
     double now = H->time_seconds();
+    // BUG-1793 (GAW-14): refresh g_sw.base immediately whenever guest role flips (and while any
+    // save started as guest is still finishing) so a co-op save never triggers a false own-mark.
+    if (guest != g_sw.was_guest) {
+        if (g_sw.was_guest && !guest && save_busy())
+            g_sw.grace_save = true;
+        g_sw.was_guest = guest;
+        refresh_slot_watch_base();
+    }
+    if (g_sw.grace_save) {
+        refresh_slot_watch_base();
+        if (!save_busy())
+            g_sw.grace_save = false;
+    }
     if (now < g_sw.next)
         return;
     g_sw.next = now + 1.0;
     std::wstring db = current_db_dir(false);
     if (db != g_sw.slot) {
-        g_sw = SlotWatch{db, db.empty() ? slotfs::Marker{} : slotfs::marker(db), db.empty() ? 0 : newest_planet_write(db), now + 1.0};
+        g_sw = SlotWatch{db, db.empty() ? slotfs::Marker{} : slotfs::marker(db), db.empty() ? 0 : newest_planet_write(db),
+                         now + 1.0, 0, guest, false};
         if (g_sw.m.coop) {
             g_sw.old_planets = share_logic::other_planets(planet_files(db), g_sw.m.planet);
             if (guest)
@@ -3233,7 +3271,7 @@ static void finish(const std::string& host_name, const std::string& host_addr, u
     // a player in its own editor (everybody evolves its own creature) loads it when it is back:
     // loading a world under an open editor crashed the game
     uint32_t mode = game::mode_id();
-    if (g_auto_load && !planet.empty() && (mode == modes::kEditor || mode == modes::kEdit)) {
+    if (g_auto_load && !planet.empty() && in_editor_mode(mode)) {
         g_deferred = Deferred{true, slot, planet, host_name, 0};
         arm_receipt();
         g_feed(std::string(i18n::tr("the world of ", "Мир ")) + host_name +

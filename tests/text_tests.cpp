@@ -391,6 +391,81 @@ static void test_i18n_integrity_and_privacy()
     }
 }
 
+// BUG-1797 (DESIGN-03/04) & BUG-1799 (DESIGN-14): selective lobby pending overlay, adventure.shared in Rivals,
+// and 5-language notification kind classification.
+static void test_bug1797_1799_settings_and_notify_kind()
+{
+    printf("settings selective pending, adventure.shared in Rivals, 5-lang notify kind_of (DESIGN-03/04/14)\n");
+
+    // DESIGN-04: adventure.shared stays enabled in Rivals (off_in_rivals == false, not disabled by Rivals preset)
+    {
+        using namespace settings;
+        CHECK(!kDefs[kAdventureShared].off_in_rivals);
+        CHECK(rivals_preset_value(kAdventureShared) == -1);
+        Values defs;
+        Values cur = defs;
+        CHECK(apply_mode_preset_values(cur, defs, true) > 0);
+        CHECK(cur.v[kAdventureShared] == 1);
+    }
+
+    // DESIGN-03: editing 1 unrelated setting after previewing All rivals must NOT stamp Rivals preset onto a Together save
+    {
+        using namespace settings;
+        Values defs;
+        Values stored_together = defs;
+        stored_together.v[kFriendlyFire] = 0;
+        stored_together.v[kSwitchVote] = 1;
+        stored_together.v[kCivOwnMoney] = 0;
+        stored_together.v[kPlayerLimit] = 4;
+
+        Values lobby_rivals = defs;
+        apply_mode_preset_values(lobby_rivals, defs, true);
+        lobby_rivals.v[kPlayerLimit] = 3; // user tweaked 1 unrelated lobby setting
+
+        bool pending_key[kCount] = {};
+        Values pending_vals = defs;
+        pending_key[kPlayerLimit] = true;
+        pending_vals.v[kPlayerLimit] = 3;
+
+        // Opening an existing Together save overlays ONLY kPlayerLimit=3; all 25 Together settings stay intact!
+        Values cur = lobby_rivals;
+        Opened o = on_world_open_selective(pending_key, pending_vals, true, stored_together, defs, true, lobby_rivals, cur);
+        CHECK(o == Opened::Pending);
+        CHECK(cur.v[kPlayerLimit] == 3);
+        CHECK(cur.v[kFriendlyFire] == 0 && cur.v[kSwitchVote] == 1 && cur.v[kCivOwnMoney] == 0 &&
+              cur.v[kPackRescue] == 1 && cur.v[kSpaceContracts] == 1);
+
+        // Opening a brand-new world (!has_stored) applies sticky lobby_rivals + kPlayerLimit=3 cleanly!
+        cur = defs;
+        o = on_world_open_selective(pending_key, pending_vals, false, stored_together, defs, true, lobby_rivals, cur);
+        CHECK(o == Opened::Pending);
+        CHECK(cur.v[kPlayerLimit] == 3 && cur.v[kFriendlyFire] == 1 && cur.v[kCivOwnMoney] == 1 &&
+              cur.v[kSwitchVote] == 0 && cur.v[kAdventureShared] == 1);
+    }
+
+    // DESIGN-14: 5-language notify_text::kind_of() classifies danger/good/leave/join/vote in EN/RU/HU/ES/ZH
+    {
+        const i18n::Lang langs[5] = {i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh};
+        for (i18n::Lang l : langs) {
+            CHECK(std::string(notify_text::kind_of(i18n::tr_lang(l, "Game is running out of memory (32-bit): save and restart soon"))) == "danger");
+            CHECK(std::string(notify_text::kind_of(i18n::tr_lang(l, "%s declared war on %s!"))) == "danger");
+            CHECK(std::string(notify_text::kind_of(i18n::tr_lang(l, " was not revived in time"))) == "danger");
+            CHECK(std::string(notify_text::kind_of(i18n::tr_lang(l, "You are down: a partner standing next to you revives you. Hold G to give up."))) == "danger");
+            CHECK(std::string(notify_text::kind_of(i18n::tr_lang(l, " revived "))) == "good");
+            CHECK(std::string(notify_text::kind_of(i18n::tr_lang(l, "%s and %s are now allies"))) == "good");
+            CHECK(std::string(notify_text::kind_of(i18n::tr_lang(l, " left"))) == "leave");
+            CHECK(std::string(notify_text::kind_of(i18n::tr_lang(l, "Disconnected: "))) == "leave");
+            CHECK(std::string(notify_text::kind_of(i18n::tr_lang(l, " joined the session"))) == "join");
+            CHECK(std::string(notify_text::kind_of(i18n::tr_lang(l, "Connected to host"))) == "join");
+            CHECK(std::string(notify_text::kind_of(i18n::tr_lang(l, " wants to fire a superweapon"))) == "vote");
+            CHECK(std::string(notify_text::kind_of(i18n::tr_lang(l, " wants to move on to the Tribe stage"))) == "vote");
+            CHECK(std::string(notify_text::kind_of(i18n::tr_lang(l, "%s proposed an alliance to you (F9 -> Rivals)"))) == "vote");
+        }
+        CHECK(notify_text::life_of("danger") == 10.0);
+        CHECK(notify_text::life_of("vote") == 10.0);
+    }
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--old")) {
@@ -410,6 +485,7 @@ int main(int argc, char** argv)
     if (notify_text::g_fix) {
         test_v087_toast_and_ellipsis();
         test_i18n_integrity_and_privacy();
+        test_bug1797_1799_settings_and_notify_kind();
     }
     printf(g_fail ? "FAILED (%d)\n" : "ALL OK\n", g_fail);
     return g_fail ? 1 : 0;

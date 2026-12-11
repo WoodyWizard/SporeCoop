@@ -6030,6 +6030,204 @@ static void test_bug1743_handshake_roster_and_nan_state()
     }
 }
 
+// BUG-1801 (CORE-05, CORE-14): Client drops pre-WELCOME host messages; ClockAns/ClockSync/Digest reject NaN/Inf.
+static void test_bug1801_pre_welcome_and_diag_nan()
+{
+    printf("test_bug1801_pre_welcome_and_diag_nan...\n");
+    // 1. CORE-05: Client before MSG_WELCOME drops CHAT, PLAYER_JOIN, PLAYER_STATE, BYE, and custom messages,
+    //    then accepts MSG_WELCOME and delivers subsequent messages normally.
+    {
+        FakeNet fn;
+        Session cli;
+        cli.set_transport(&fn);
+        cli.clock = fake_ms;
+        std::string err;
+        g_fake_ms = 70000;
+        int conn_n = 0, join_n = 0, chat_n = 0, state_n = 0, custom_n = 0, disc_n = 0;
+        cli.cb.connected = [&] { conn_n++; };
+        cli.cb.player_join = [&](const PlayerInfo&) { join_n++; };
+        cli.cb.chat = [&](uint8_t, const std::string&) { chat_n++; };
+        cli.cb.player_state = [&](const PlayerState&) { state_n++; };
+        cli.cb.custom = [&](uint8_t, uint8_t, Reader&) { custom_n++; };
+        cli.cb.disconnected = [&](const std::string&) { disc_n++; };
+        CHECK(cli.join("10.0.0.1:47810", "Bob", err));
+        cli.update();
+        CHECK(!fn.out.empty());
+        uint32_t cid = Connection::peek_conn(fn.out[0].second.data(), fn.out[0].second.size());
+        Endpoint host_ep = ep4(10, 0, 0, 1, 47810);
+
+        Connection hc;
+        hc.conn_id = cid;
+        hc.peer_split = true;
+        auto send_rel = [&](uint8_t type, const Writer& w) {
+            hc.send_reliable(type, w);
+            std::vector<uint8_t> pkt;
+            while (hc.build_packet(g_fake_ms, pkt))
+                fn.in.push_back({host_ep, pkt});
+            cli.update();
+        };
+        auto send_unrel = [&](uint8_t type, const Writer& w) {
+            hc.send_unreliable(type, w);
+            std::vector<uint8_t> pkt;
+            while (hc.build_packet(g_fake_ms, pkt))
+                fn.in.push_back({host_ep, pkt});
+            cli.update();
+        };
+
+        // Pre-WELCOME host packets must all be dropped
+        {
+            Chat c{0, "early chat"};
+            Writer w;
+            c.write(w);
+            send_rel(MSG_CHAT, w);
+        }
+        {
+            PlayerJoin pj;
+            pj.p = {2, "EarlyCarol", ""};
+            Writer w;
+            pj.write(w);
+            send_rel(MSG_PLAYER_JOIN, w);
+        }
+        {
+            PlayerState st;
+            st.id = 0;
+            st.pos = {1.f, 2.f, 3.f};
+            Writer w;
+            st.write(w);
+            send_unrel(MSG_PLAYER_STATE, w);
+        }
+        {
+            Writer w;
+            w.u8(diag::kDigestReq);
+            w.u32(1);
+            send_rel(MSG_DIAG, w);
+        }
+        {
+            Writer w;
+            send_rel(MSG_BYE, w);
+        }
+        CHECK(conn_n == 0 && join_n == 0 && chat_n == 0 && state_n == 0 && custom_n == 0 && disc_n == 0);
+        CHECK(cli.role() == Role::Client && !cli.connected() && cli.players().empty());
+
+        // Now deliver MSG_WELCOME: handshake completes and subsequent messages work
+        Welcome wl;
+        wl.your_id = 1;
+        wl.players = {{0, "Host", ""}, {1, "Bob", ""}};
+        wl.families = compat::my_families();
+        Writer ww;
+        wl.write(ww);
+        send_rel(MSG_WELCOME, ww);
+        CHECK(conn_n == 1 && join_n == 1 && cli.connected() && cli.my_id() == 1);
+
+        Chat c{0, "after welcome"};
+        Writer cw;
+        c.write(cw);
+        send_rel(MSG_CHAT, cw);
+        CHECK(chat_n == 1);
+        cli.leave();
+    }
+    // 2. CORE-05: MSG_REJECT before MSG_WELCOME is still accepted and ends the join cleanly
+    {
+        FakeNet fn;
+        Session cli;
+        cli.set_transport(&fn);
+        cli.clock = fake_ms;
+        std::string err, why;
+        g_fake_ms = 75000;
+        cli.cb.disconnected = [&](const std::string& r) { why = r; };
+        CHECK(cli.join("10.0.0.1:47810", "Bob", err));
+        cli.update();
+        uint32_t cid = Connection::peek_conn(fn.out[0].second.data(), fn.out[0].second.size());
+        Connection hc;
+        hc.conn_id = cid;
+        Reject rej;
+        rej.text = "full";
+        Writer rw;
+        rej.write(rw);
+        hc.send_reliable(MSG_REJECT, rw);
+        std::vector<uint8_t> pkt;
+        CHECK(hc.build_packet(g_fake_ms, pkt));
+        fn.in.push_back({ep4(10, 0, 0, 1, 47810), pkt});
+        cli.update();
+        CHECK(cli.role() == Role::None && why.find("full") != std::string::npos);
+    }
+    // 3. CORE-14: ClockReq/ClockAns/ClockSync reject NaN and Inf
+    {
+        const double dnan = std::numeric_limits<double>::quiet_NaN();
+        const double dinf = std::numeric_limits<double>::infinity();
+        {
+            diag::ClockReq bad{1, dnan}, out;
+            Writer w;
+            bad.write(w);
+            Reader r(w.data.data() + 1, w.size() - 1);
+            CHECK(!out.read(r));
+        }
+        {
+            diag::ClockAns bad1{1, dnan, 10.0}, bad2{1, 1.0, dinf}, out;
+            Writer w1, w2;
+            bad1.write(w1);
+            bad2.write(w2);
+            Reader r1(w1.data.data() + 1, w1.size() - 1);
+            Reader r2(w2.data.data() + 1, w2.size() - 1);
+            CHECK(!out.read(r1));
+            CHECK(!out.read(r2));
+        }
+        diag::ClockSync cs;
+        cs.add(dnan, 1.0, 10.0);
+        cs.add(1.0, dnan, 10.0);
+        cs.add(1.0, 1.1, dnan);
+        cs.add(1.0, 1.1, dinf);
+        cs.add(-dinf, 1.0, 10.0);
+        CHECK(!cs.valid() && cs.samples() == 0);
+        cs.add(10.0, 10.04, 100.02);
+        cs.add(dnan, dnan, dnan);
+        cs.add(20.0, 20.02, 110.01);
+        CHECK(cs.valid() && cs.samples() == 2);
+        CHECK(std::isfinite(cs.rtt()) && std::fabs(cs.rtt() - 0.02) < 1e-6);
+        CHECK(std::isfinite(cs.offset()) && std::fabs(cs.offset() - 90.0) < 1e-6);
+    }
+    // 4. CORE-14: Digest::read rejects non-finite totals and Digest::compare never reports OK on NaN/Inf totals
+    {
+        const float fnan = std::numeric_limits<float>::quiet_NaN();
+        const float finf = std::numeric_limits<float>::infinity();
+        diag::Digest wire_bad;
+        wire_bad.seq = 1;
+        wire_bad.totals = {{diag::kTotalDna, fnan}};
+        Writer w;
+        wire_bad.write(w);
+        diag::Digest parsed;
+        Reader r(w.data.data() + 1, w.size() - 1);
+        CHECK(!parsed.read(r));
+
+        diag::Digest wire_inf;
+        wire_inf.seq = 2;
+        wire_inf.totals = {{diag::kTotalDna, finf}};
+        Writer wi;
+        wire_inf.write(wi);
+        Reader ri(wi.data.data() + 1, wi.size() - 1);
+        CHECK(!parsed.read(ri));
+
+        diag::Digest h, g;
+        h.mode = g.mode = 0x1654C00u;
+        h.world = g.world = 0x12345u;
+        h.totals = {{diag::kTotalDna, 100.f}};
+        g.totals = {{diag::kTotalDna, fnan}};
+        std::vector<std::pair<uint8_t, float>> recent = {{diag::kTotalDna, 100.f}, {diag::kTotalDna, fnan}};
+        auto c1 = diag::compare(h, g, {}, &recent);
+        CHECK(!c1.issues.empty());
+
+        h.totals = {{diag::kTotalDna, fnan}};
+        g.totals = {{diag::kTotalDna, fnan}};
+        auto c2 = diag::compare(h, g, {}, &recent);
+        CHECK(!c2.issues.empty());
+
+        h.totals = {{diag::kTotalDna, 100.f}};
+        g.totals = {{diag::kTotalDna, 100.f}, {diag::kTotalCellFood, finf}};
+        auto c3 = diag::compare(h, g);
+        CHECK(!c3.issues.empty());
+    }
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && std::string(argv[1]) == "--fakepeer-host")
@@ -6213,6 +6411,7 @@ int main(int argc, char** argv)
         {"test_welcome_hydration_flag", test_welcome_hydration_flag},
         {"test_bug1742_session_reentrancy_and_relay_cap", test_bug1742_session_reentrancy_and_relay_cap},
         {"test_bug1743_handshake_roster_and_nan_state", test_bug1743_handshake_roster_and_nan_state},
+        {"test_bug1801_pre_welcome_and_diag_nan", test_bug1801_pre_welcome_and_diag_nan},
     };
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {
         if (!run_this(tests[i].first, i))

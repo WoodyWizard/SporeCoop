@@ -177,17 +177,52 @@ static void book_load()
 {
     pstore::Store* s = store::world();
     uint32_t ser = store::serial();
-    if (!s || ser == g_book_serial)
+    if (!s) {
+        // BUG-1793 (GAW-16): when returning to Galaxy Menu (no open world), drop World A's in-memory
+        // history so a newly created unsaved world never inherits or flushes World A's records.
+        if (game::mode_id() == modes::kMenu && (!g_book.recs.empty() || !g_book.world.empty() || g_book_serial)) {
+            g_book.recs.clear();
+            g_book.world.clear();
+            g_book_serial = 0;
+            g_sent.clear();
+            g_sent_at.clear();
+        }
+        return;
+    }
+    std::string w = store::world_name();
+    if (ser == g_book_serial && g_book.world == w)
         return;
     g_book_serial = ser;
-    int n = g_book.load(*s, store::world_name());
+    std::string prev_world = g_book.world;
+    int n = g_book.load(*s, w);
+    if (!prev_world.empty() && prev_world != w) {
+        g_sent.clear();
+        g_sent_at.clear();
+    }
     g_loaded += (uint32_t)n;
     if (n)
-        LOG("history: the own stage history of %d players read from the store of %s", n, store::world_name().c_str());
+        LOG("history: the own stage history of %d players read from the store of %s", n, w.c_str());
+}
+static void book_opened()
+{
+    // BUG-1793 (GAW-16): store::after_save() opened a world's store before host_tick() ran; load it
+    // now so World A's records are cleared before book_save(), while preserving records earned on a
+    // brand-new unsaved world (g_book.world empty) at its very first save.
+    pstore::Store* s = store::world();
+    if (!s)
+        return;
+    std::string w = store::world_name();
+    if (g_book.world.empty() && !w.empty())
+        g_book.world = w;
+    book_load();
 }
 static void book_save(pstore::Store& s, int64_t now)
 {
     if (!g_own_fix || !is_host())
+        return;
+    // BUG-1793 (GAW-16): refuse to flush into another world's store or before the store is bound.
+    if (&s != store::world() || !g_book_serial || g_book_serial != store::serial() || g_book.world.empty() ||
+        g_book.world != s.world)
         return;
     for (auto& [k, r] : g_book.recs) {
         if (k.rfind("s:", 0) != 0 || r == Record{})
@@ -200,7 +235,8 @@ static void book_save(pstore::Store& s, int64_t now)
     }
 }
 static bool g_store_reg = store::add({kStoreFeature, book_save,
-                                      [](const std::string& from, const std::string& to) { g_book.adopt(from, to); }});
+                                      [](const std::string& from, const std::string& to) { g_book.adopt(from, to); },
+                                      book_opened});
 
 // host: the record of a present guest, made on first sight from the host's cPlayer (`p`)
 static Record* record_of(uint8_t id, void* p)

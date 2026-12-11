@@ -51,5 +51,8 @@ unsigned destroy_nulls(uintptr_t* from); // BUG-1325: destroys of a null object 
 bool destroy_hooked(); // the DestroyInstance hook is in (game::listed keeps its frame's list exact through it)
 // BUG-1616: whether EditorRigblock::Load missing-part runtime substitution guard is active
 bool rigblock_part_guard_active();
+// BUG-1800 (CORE-18): respect core.readable_cache switch in gamefixes::destroy_guard and modes::h_SimUpdate
+void set_readable_cache_flag(const bool* enabled);
+bool readable_cache_enabled();
 
 } // namespace gamefixes

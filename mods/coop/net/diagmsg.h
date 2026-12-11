@@ -43,14 +43,20 @@ struct ClockReq {
     uint32_t seq = 0;
     double t_local = 0;
     void write(Writer& w) const { w.u8(kClockReq); w.u32(seq); w.f64(t_local); }
-    bool read(Reader& r) { seq = r.u32(); t_local = r.f64(); return r.ok(); }
+    bool read(Reader& r) { seq = r.u32(); t_local = r.f64(); return r.ok() && std::isfinite(t_local); }
 };
 
 struct ClockAns {
     uint32_t seq = 0;
     double t_echo = 0, t_session = 0;
     void write(Writer& w) const { w.u8(kClockAns); w.u32(seq); w.f64(t_echo); w.f64(t_session); }
-    bool read(Reader& r) { seq = r.u32(); t_echo = r.f64(); t_session = r.f64(); return r.ok(); }
+    bool read(Reader& r)
+    {
+        seq = r.u32();
+        t_echo = r.f64();
+        t_session = r.f64();
+        return r.ok() && std::isfinite(t_echo) && std::isfinite(t_session);
+    }
 };
 
 // The guest's estimate of the host's session clock: the sample with the shortest round trip of the
@@ -61,9 +67,14 @@ public:
     // sent at t_send, answered at t_recv (local seconds), the host's session time in the answer
     void add(double t_send, double t_recv, double host_t)
     {
-        if (t_recv < t_send || t_recv - t_send > 5.0)
-            return; // a stale answer
-        s_.push_back({t_recv - t_send, host_t - (t_send + t_recv) / 2});
+        // BUG-1801 (CORE-14): reject non-finite inputs so NaN/Inf never poisons RTT/offset or breaks StrictWeakOrdering
+        if (!std::isfinite(t_send) || !std::isfinite(t_recv) || !std::isfinite(host_t))
+            return;
+        double rtt = t_recv - t_send;
+        double off = host_t - (t_send + t_recv) / 2;
+        if (!std::isfinite(rtt) || !std::isfinite(off) || rtt < 0.0 || rtt > 5.0)
+            return; // a stale or overflowing answer
+        s_.push_back({rtt, off});
         if (s_.size() > kKeep)
             s_.pop_front();
     }
@@ -215,6 +226,8 @@ struct Digest {
         for (int i = 0; i < nt && r.ok(); i++) {
             uint8_t id = r.u8();
             float v = r.f32();
+            if (!std::isfinite(v))
+                return false; // BUG-1801 (CORE-14): reject non-finite totals on the wire
             totals.push_back({id, v});
         }
         size_t n = r.u16();
@@ -437,8 +450,8 @@ inline Compared compare(const Digest& host, const Digest& guest, const Limits& l
                         const std::vector<std::pair<uint8_t, float>>* recent = nullptr, const Late& late = {})
 {
     auto had = [&](const std::vector<std::pair<uint8_t, float>>* v, uint8_t id, float gv) {
-        return v && std::any_of(v->begin(), v->end(), [&](const std::pair<uint8_t, float>& r) {
-                   return r.first == id && std::fabs(r.second - gv) <= lim.total;
+        return std::isfinite(gv) && v && std::any_of(v->begin(), v->end(), [&](const std::pair<uint8_t, float>& r) {
+                   return r.first == id && std::isfinite(r.second) && std::fabs(r.second - gv) <= lim.total;
                });
     };
     Compared c;
@@ -455,17 +468,35 @@ inline Compared compare(const Digest& host, const Digest& guest, const Limits& l
         snprintf(b, sizeof b, "vote editor: host %08X, guest %08X", host.vote_editor, guest.vote_editor);
         c.issues.push_back({"vote_editor", "vote", "", 0, b});
     }
+    std::set<uint8_t> bad_total_ids;
     for (auto& [id, hv] : host.totals)
         for (auto& [gid, gv] : guest.totals)
-            if (gid == id && std::fabs(hv - gv) > lim.total) {
-                if (had(recent, id, gv)) {
+            if (gid == id) {
+                const bool bad_num = !std::isfinite(hv) || !std::isfinite(gv);
+                if (!bad_num && std::fabs(hv - gv) <= lim.total)
+                    continue;
+                if (!bad_num && had(recent, id, gv)) {
                     if (late.fresh && !had(late.fresh, id, gv))
                         c.late_totals++; // the host left that value more than a moment ago: late (BUG-0430)
                     continue;
                 }
+                if (bad_num)
+                    bad_total_ids.insert(id);
                 snprintf(b, sizeof b, "%s: host %.1f, guest %.1f", total_name(id), hv, gv);
-                c.issues.push_back({"total:" + std::to_string(id), "total", total_name(id), std::fabs(hv - gv), b});
+                c.issues.push_back({"total:" + std::to_string(id), "total", total_name(id),
+                                    bad_num ? 0.f : std::fabs(hv - gv), b});
             }
+    // BUG-1801 (CORE-14): never report OK when any total (even unmatched) is non-finite
+    for (auto& [id, hv] : host.totals)
+        if (!std::isfinite(hv) && bad_total_ids.insert(id).second) {
+            snprintf(b, sizeof b, "%s: host %.1f (non-finite)", total_name(id), hv);
+            c.issues.push_back({"total:" + std::to_string(id), "total", total_name(id), 0.f, b});
+        }
+    for (auto& [id, gv] : guest.totals)
+        if (!std::isfinite(gv) && bad_total_ids.insert(id).second) {
+            snprintf(b, sizeof b, "%s: guest %.1f (non-finite)", total_name(id), gv);
+            c.issues.push_back({"total:" + std::to_string(id), "total", total_name(id), 0.f, b});
+        }
     std::set<uint32_t> skip; // players out of the world on either side
     for (auto* d : {&host, &guest})
         for (uint8_t id : d->out)

@@ -13,8 +13,10 @@
 #include "net/compat.h"
 #include "species_line_core.h"
 
+#include <atomic>
 #include <deque>
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
 #include <vector>
@@ -71,6 +73,9 @@ static bool g_loaded_disk = false;
 static bool g_tab_state = false;
 static bool g_tab_dirty = true;
 static double g_next_tab_retry = 0.0;
+static int g_tab_found_roots = 0;
+static uint32_t g_tab_last_mode = 0;
+static uint8_t g_tab_partial_retries = 0;
 static bool g_import_queued = false;
 static bool g_feed_sync_queued = false;
 static std::wstring g_lib_dir;
@@ -86,6 +91,23 @@ static std::map<uint64_t, OwnPng> g_own_pngs;
 static ULONGLONG g_es_stamp = 0;
 static double g_last_es_scan = -100.0;
 static double g_last_send_at = -100.0;
+
+// VIS-22: asynchronous background EditorSaves.package scanner so D3D9 Present never stalls hashing up to 128 MB
+struct OwnScanResult {
+    ULONGLONG stamp = 0;
+    std::set<uint64_t> hashes;
+    std::set<AssetKey> keys;
+    std::map<uint64_t, OwnPng> found;
+    bool valid = false;
+};
+static HANDLE g_scan_thread = nullptr;
+static std::mutex g_scan_mu;
+static std::atomic<bool> g_scan_running{false};
+static std::atomic<bool> g_scan_stop{false};
+static std::wstring g_scan_path;
+static ULONGLONG g_scan_stamp = 0;
+static bool g_scan_names_fix = false;
+static OwnScanResult g_scan_done;
 
 // Per-session peer sync state (cleared on session end, NOT touching persistent g_state!)
 struct PeerWant {
@@ -411,31 +433,21 @@ static void load_from_disk()
            (unsigned)g_state.imported_keys.size(), slotfs::narrow(g_lib_dir).c_str());
 }
 
-// Scan EditorSaves.package for local player's own creations (for dedup, My Creations protection, and offering to partners).
-static void scan_own_creations(double now, bool force = false)
+// Pure CPU/disk scan of EditorSaves.package (safe to run on a background worker thread; touches no game state).
+static bool run_own_scan(const std::wstring& es_path, ULONGLONG stamp, bool names_fix, OwnScanResult& out,
+                         const std::atomic<bool>* stop_flag)
 {
-    if (!force && now - g_last_es_scan < 10.0)
-        return;
-    g_last_es_scan = now;
-    if (!ensure_lib_dir())
-        return;
-
-    std::wstring es_path = g_dir.substr(0, g_dir.find_last_of(L"\\/")) + L"\\EditorSaves.package";
-    WIN32_FILE_ATTRIBUTE_DATA fad{};
-    if (!GetFileAttributesExW(es_path.c_str(), GetFileExInfoStandard, &fad))
-        return;
-    ULONGLONG stamp = ((ULONGLONG)fad.ftLastWriteTime.dwHighDateTime << 32) | fad.ftLastWriteTime.dwLowDateTime;
-    stamp ^= ((ULONGLONG)fad.nFileSizeLow << 13);
-    if (!force && stamp == g_es_stamp && !g_own_pngs.empty())
-        return;
-    g_es_stamp = stamp;
-
+    out = OwnScanResult{};
+    if (stop_flag && stop_flag->load(std::memory_order_acquire))
+        return false;
     std::vector<uint8_t> raw;
     if (!read_file_bytes(es_path, raw, 128u << 20))
-        return;
+        return false;
+    if (stop_flag && stop_flag->load(std::memory_order_acquire))
+        return false;
     dbpf::Package pk;
     if (!pk.load(raw))
-        return;
+        return false;
 
     std::set<uint64_t> hashes;
     std::set<AssetKey> keys;
@@ -444,6 +456,8 @@ static void scan_own_creations(double now, bool force = false)
     // Collect keys that have a real BEM model in EditorSaves.package
     std::set<std::pair<uint32_t, uint32_t>> has_bem;
     for (const auto& e : pk.entries()) {
+        if (stop_flag && stop_flag->load(std::memory_order_acquire))
+            return false;
         if (e.key.type == kBem && is_creation_group(e.key.group)) {
             has_bem.insert({e.key.group, e.key.instance});
             // Record the creation key under its resource type for My Creations protection
@@ -462,6 +476,8 @@ static void scan_own_creations(double now, bool force = false)
     }
 
     for (const auto& e : pk.entries()) {
+        if (stop_flag && stop_flag->load(std::memory_order_acquire))
+            return false;
         if (e.key.type != kPng || !is_creation_group(e.key.group) || e.size > kMaxPngBytes)
             continue;
         if (!has_bem.count({e.key.group, e.key.instance}))
@@ -476,12 +492,12 @@ static void scan_own_creations(double now, bool force = false)
         if (const dbpf::Entry* me = pk.find({e.key.instance, kMeta, e.key.group})) {
             std::vector<uint8_t> m;
             if (pk.read(*me, m)) {
-                if (!dbpf::metadata_names(m, author, cname) && g_lib_names_fix)
+                if (!dbpf::metadata_names(m, author, cname) && names_fix)
                     species::extract_metadata_name(m.data(), m.size(), author, cname);
             }
         }
         if (cname.empty())
-            cname = g_lib_names_fix ? species::fallback_creation_name(e.key.group, e.key.instance) : hex(e.key.instance);
+            cname = names_fix ? species::fallback_creation_name(e.key.group, e.key.instance) : hex(e.key.instance);
 
         OwnPng op;
         op.hash = h;
@@ -492,19 +508,116 @@ static void scan_own_creations(double now, bool force = false)
         found[h] = std::move(op);
     }
 
-    bool changed = found.size() != g_own_pngs.size();
+    out.stamp = stamp;
+    out.hashes = std::move(hashes);
+    out.keys = std::move(keys);
+    out.found = std::move(found);
+    out.valid = true;
+    return true;
+}
+
+static DWORD WINAPI own_scan_worker(LPVOID)
+{
+    std::wstring path;
+    ULONGLONG stamp = 0;
+    bool names_fix = false;
+    {
+        std::lock_guard<std::mutex> lk(g_scan_mu);
+        path = g_scan_path;
+        stamp = g_scan_stamp;
+        names_fix = g_scan_names_fix;
+    }
+    OwnScanResult res;
+    if (run_own_scan(path, stamp, names_fix, res, &g_scan_stop)) {
+        std::lock_guard<std::mutex> lk(g_scan_mu);
+        g_scan_done = std::move(res);
+    }
+    g_scan_running.store(false, std::memory_order_release);
+    return 0;
+}
+
+static void apply_own_scan_result(OwnScanResult& res)
+{
+    if (!res.valid)
+        return;
+    g_es_stamp = res.stamp;
+    bool changed = res.found.size() != g_own_pngs.size();
     if (!changed) {
-        for (const auto& [h, _] : found) {
+        for (const auto& [h, _] : res.found) {
             if (!g_own_pngs.count(h)) {
                 changed = true;
                 break;
             }
         }
     }
-    g_own_pngs = std::move(found);
-    g_state.set_own(std::move(hashes), std::move(keys));
+    g_own_pngs = std::move(res.found);
+    g_state.set_own(std::move(res.hashes), std::move(res.keys));
     if (changed)
         g_have_sent_to.clear(); // re-announce new creations to connected peers
+    res = OwnScanResult{};
+}
+
+static void harvest_own_scan()
+{
+    if (g_scan_running.load(std::memory_order_acquire))
+        return;
+    if (g_scan_thread) {
+        WaitForSingleObject(g_scan_thread, 0);
+        CloseHandle(g_scan_thread);
+        g_scan_thread = nullptr;
+    }
+    OwnScanResult ready;
+    {
+        std::lock_guard<std::mutex> lk(g_scan_mu);
+        if (g_scan_done.valid)
+            ready = std::move(g_scan_done);
+        g_scan_done = OwnScanResult{};
+    }
+    if (ready.valid)
+        apply_own_scan_result(ready);
+}
+
+// Scan EditorSaves.package for local player's own creations (for dedup, My Creations protection, and offering to partners).
+// VIS-22: on normal Present ticks (force == false), run disk I/O and PNG hashing on a background worker thread.
+static void scan_own_creations(double now, bool force = false)
+{
+    harvest_own_scan();
+    if (!force && now - g_last_es_scan < 10.0)
+        return;
+    if (g_scan_running.load(std::memory_order_acquire))
+        return;
+    g_last_es_scan = now;
+    if (!ensure_lib_dir())
+        return;
+
+    std::wstring es_path = g_dir.substr(0, g_dir.find_last_of(L"\\/")) + L"\\EditorSaves.package";
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(es_path.c_str(), GetFileExInfoStandard, &fad))
+        return;
+    ULONGLONG stamp = ((ULONGLONG)fad.ftLastWriteTime.dwHighDateTime << 32) | fad.ftLastWriteTime.dwLowDateTime;
+    stamp ^= ((ULONGLONG)fad.nFileSizeLow << 13);
+    if (!force && stamp == g_es_stamp && !g_own_pngs.empty())
+        return;
+
+    if (force) {
+        OwnScanResult res;
+        if (run_own_scan(es_path, stamp, g_lib_names_fix, res, nullptr))
+            apply_own_scan_result(res);
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_scan_mu);
+        g_scan_path = std::move(es_path);
+        g_scan_stamp = stamp;
+        g_scan_names_fix = g_lib_names_fix;
+        g_scan_done = OwnScanResult{};
+    }
+    g_scan_stop.store(false, std::memory_order_release);
+    g_scan_running.store(true, std::memory_order_release);
+    g_scan_thread = CreateThread(nullptr, 0, own_scan_worker, nullptr, 0, nullptr);
+    if (!g_scan_thread)
+        g_scan_running.store(false, std::memory_order_release);
 }
 
 // ---- Sporepedia tab registration (outside Present) ----
@@ -560,16 +673,25 @@ static void sync_feed_lists_task(void*)
         }
         vcall<uint32_t>(pl, 0x04 / 4); // IPropertyList::Release
     }
+    g_tab_found_roots = found_roots;
     if (g_lib_names_fix && found_roots == 0) {
         // Feed lists are not loaded yet (early boot): keep dirty and retry shortly (BUG-1583).
         g_next_tab_retry = (H ? H->time_seconds() : 0.0) + 2.0;
         return;
     }
     g_tab_state = want;
-    g_tab_dirty = false;
+    // VIS-22: if fewer than all 3 roots (default + 2 GA Scenario roots) existed on first check,
+    // keep retrying with bounded backoff so the GA Sporepedia Shared Creations tab is not missed.
+    if (found_roots < 3 && g_tab_partial_retries < 12) {
+        g_tab_partial_retries++;
+        g_next_tab_retry = (H ? H->time_seconds() : 0.0) + 5.0;
+        g_tab_dirty = true;
+    } else {
+        g_tab_dirty = false;
+    }
     if (updated > 0)
-        H->log(M, SK_INFO, "library: Sporepedia Shared Creations tab %s (%d feed list(s))",
-               want ? "registered" : "removed", updated);
+        H->log(M, SK_INFO, "library: Sporepedia Shared Creations tab %s (%d feed list(s), roots=%d/3)",
+               want ? "registered" : "removed", updated, found_roots);
 }
 
 // ---- FeedItem_GetAssetKeys hook (0x00668D60) ----
@@ -669,6 +791,9 @@ static void import_one_task(void*)
     AssetKey imported{};
     if (import_png_now(path, imported)) {
         g_state.mark_imported(h, imported);
+        // VIS-04: evict any cached ensure_model verdict for the newly imported creation instance
+        for (uint8_t mk = 0; mk < (uint8_t)kMkKinds; ++mk)
+            g_model_use.erase({mk, imported.instance});
         if (g_lib_names_fix && it->second.name.empty())
             it->second.name = species::fallback_creation_name(imported.group, h);
         g_import_ok++;
@@ -827,6 +952,17 @@ void library_init()
 
 void library_shutdown()
 {
+    g_scan_stop.store(true, std::memory_order_release);
+    if (g_scan_thread) {
+        WaitForSingleObject(g_scan_thread, 5000);
+        CloseHandle(g_scan_thread);
+        g_scan_thread = nullptr;
+    }
+    g_scan_running.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(g_scan_mu);
+        g_scan_done = OwnScanResult{};
+    }
     g_send_queue.clear();
     g_peer_have.clear();
     g_have_sent_to.clear();
@@ -844,6 +980,19 @@ void library_tick(double now)
 {
     if (!H)
         return;
+
+    // VIS-22: re-dirty Sporepedia feed list registration when entering GA Scenario if GA roots were missing
+    uint32_t cur_mode = game::mode_id();
+    if (cur_mode != g_tab_last_mode) {
+        if (cur_mode == modes::kScenario && g_tab_found_roots < 3) {
+            g_tab_dirty = true;
+            g_tab_partial_retries = 0;
+            g_next_tab_retry = 0.0;
+        }
+        g_tab_last_mode = cur_mode;
+    }
+    if (g_tab_state != g_lib_fix)
+        g_tab_partial_retries = 0;
 
     // Keep Sporepedia feed lists synchronized with g_lib_fix toggle
     if ((g_tab_dirty || g_tab_state != g_lib_fix) && !g_feed_sync_queued && now >= g_next_tab_retry) {

@@ -1627,7 +1627,8 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx);
 
 static void reset_world_state()
 {
-    // BUG-1748: clear marker/goal/nest auxiliary state on both session end and world change
+    // BUG-1748 / BUG-1793 (GAW-15): clear marker/goal/nest auxiliary state and host/guest row caches
+    // on both session end and world change so World A values and merged herd_evo nests never leak onto World B.
     g_marker_jobs.clear();
     g_marker_tries.clear();
     g_marker_mine.clear();
@@ -1635,17 +1636,17 @@ static void reset_world_state()
     g_goal_target = nullptr;
     g_gone_mission = nullptr;
     g_nest_pending_since = -1;
+    for (auto& g : g_guest)
+        g = GuestRow{};
+    for (auto& h : g_host)
+        h = HostRow{};
+    g_force = true;
 }
 
 void on_session_end()
 {
     designs::on_session_end(); // E4: no key of ours left in the guest's tribe profile
     reset_world_state();
-    for (auto& g : g_guest)
-        g = GuestRow{};
-    for (auto& h : g_host)
-        h = HostRow{};
-    g_force = true;
 }
 LIFECYCLE_HOOK("wsync.session", lifecycle::kSessionEnd, -13, [](const lifecycle::Ctx&) { on_session_end(); }, true); // C2 (BUG-1141): end_session
 LIFECYCLE_HOOK("wsync.world", lifecycle::kWorldChange, 0, [](const lifecycle::Ctx&) { reset_world_state(); }, true); // BUG-1748

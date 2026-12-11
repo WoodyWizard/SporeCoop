@@ -34,17 +34,20 @@ struct PuppetModel {
 };
 static std::map<uint8_t, PuppetModel> g_puppet_models;
 static std::map<uint8_t, double> g_puppet_reconcile_at;
+static std::map<uint8_t, std::pair<creations::Key, uint8_t>> g_fallback_tries;
 static std::map<uint8_t, double> g_fail_feed_at;
+static constexpr uint8_t kMaxFallbackTries = 6;
 
 static void clear_puppet_models()
 {
     g_puppet_models.clear();
     g_puppet_reconcile_at.clear();
+    g_fallback_tries.clear();
     g_fail_feed_at.clear();
 }
 static size_t held_puppet_models()
 {
-    return g_puppet_models.size() + g_puppet_reconcile_at.size() + g_fail_feed_at.size();
+    return g_puppet_models.size() + g_puppet_reconcile_at.size() + g_fallback_tries.size() + g_fail_feed_at.size();
 }
 LIFECYCLE_STATE("puppets.models", lifecycle::kSession | lifecycle::kWorld, nullptr, clear_puppet_models,
                 held_puppet_models);
@@ -52,10 +55,12 @@ PLAYER_STATE("puppets.models",
              [](uint8_t id) {
                  g_puppet_models.erase(id);
                  g_puppet_reconcile_at.erase(id);
+                 g_fallback_tries.erase(id);
                  g_fail_feed_at.erase(id);
              },
              [](uint8_t id) -> size_t {
-                 return g_puppet_models.count(id) + g_puppet_reconcile_at.count(id) + g_fail_feed_at.count(id);
+                 return g_puppet_models.count(id) + g_puppet_reconcile_at.count(id) + g_fallback_tries.count(id) +
+                        g_fail_feed_at.count(id);
              });
 
 static bool desired_puppet_model(uint8_t id, uint32_t mode, creations::Key& out)
@@ -110,8 +115,13 @@ static void record_puppet_model(const Remote& r)
             matched = game::species_instance(r.puppet) == want.instance;
         else if (g_mode == modes::kCell)
             matched = *(uint32_t*)((uint8_t*)r.puppet + 0xFC) == want.instance;
+        else if (g_mode == modes::kSpace)
+            matched = game::ufo_listed(r.puppet) && skg::readable((uint8_t*)r.puppet + 0x780, 4) &&
+                      *(uint32_t*)((uint8_t*)r.puppet + 0x780) == want.instance; // VIS-10: Space UFO mDesiredModelKey
         pm.key = matched ? want : creations::Key{};
         pm.fallback = !matched;
+        if (matched)
+            g_fallback_tries.erase(r.id);
     } else {
         pm.fallback = true;
     }
@@ -127,24 +137,43 @@ static bool puppet_needs_reconcile(const Remote& r, double now)
         return false;
     auto it = g_puppet_models.find(r.id);
     bool mismatch = false;
+    bool fallback_retry = false;
+    double min_cooldown = 1.5;
     if (it == g_puppet_models.end() || it->second.puppet != r.puppet || it->second.mode != g_mode) {
         mismatch = true;
     } else if (!(it->second.attempted == want)) {
         // Partner's real creation/captain just became ready or changed since this puppet was spawned.
+        g_fallback_tries.erase(r.id);
         mismatch = true;
-    } else if (!it->second.fallback) {
-        // Same puppet & attempted key: detect live drift (e.g. GA Act rebuild reverting puppet model).
+    } else if (it->second.fallback) {
+        // VIS-10: retry fallback puppets with bounded backoff (2.5s..5.0s, up to kMaxFallbackTries)
+        // so puppets spawned before baking completes upgrade to the real partner creation.
+        auto& ft = g_fallback_tries[r.id];
+        if (!(ft.first == want))
+            ft = {want, 0};
+        if (ft.second < kMaxFallbackTries) {
+            min_cooldown = 2.5 + 0.5 * (double)ft.second;
+            fallback_retry = true;
+            mismatch = true;
+        }
+    } else {
+        // Same puppet & attempted key: detect live drift (e.g. GA Act rebuild or Space UFO model reset).
         if (g_mode == modes::kCreature || g_mode == modes::kScenario)
             mismatch = game::species_instance(r.puppet) != want.instance;
         else if (g_mode == modes::kCell)
             mismatch = *(uint32_t*)((uint8_t*)r.puppet + 0xFC) != want.instance;
+        else if (g_mode == modes::kSpace)
+            mismatch = !game::ufo_listed(r.puppet) || !skg::readable((uint8_t*)r.puppet + 0x780, 4) ||
+                       *(uint32_t*)((uint8_t*)r.puppet + 0x780) != want.instance;
     }
     if (!mismatch)
         return false;
     auto rt = g_puppet_reconcile_at.find(r.id);
-    if (rt != g_puppet_reconcile_at.end() && now - rt->second < 1.5)
+    if (rt != g_puppet_reconcile_at.end() && now - rt->second < min_cooldown)
         return false;
     g_puppet_reconcile_at[r.id] = now;
+    if (fallback_retry)
+        g_fallback_tries[r.id].second++;
     LOG("puppet of %s reconciled in mode %08X (want %08X, fallback=%d): respawning", r.name.c_str(), g_mode,
         want.instance, it != g_puppet_models.end() ? (int)it->second.fallback : 1);
     return true;
@@ -156,6 +185,10 @@ static void clear_all_pass_puppets();
 void despawn(Remote& r)
 {
     g_puppet_models.erase(r.id);
+    if (!r.relook) {
+        g_fallback_tries.erase(r.id);
+        g_puppet_reconcile_at.erase(r.id);
+    }
     if (r.puppet)
         clear_pass_puppet(r.puppet); // BUG-1715 (CRE-36): clear dangling pass/social hover pointers immediately
     cocoon::puppet_gone(r.id, r.puppet, r.relook); // WP-K: its cocoon ends with it (a new look: the new body goes in)
@@ -1529,9 +1562,10 @@ void on_anim(void* creature, uint32_t anim, int block, bool disable_blend, bool 
         ev.write(w);
         g_sess.send_event(net::MSG_ANIM, w);
     }
-    if (g_echo) { // loopback test: replay on the echo puppet
+    if (g_echo && frame_world_now()) { // loopback test: replay on the echo puppet
         auto it = g_remotes.find(200);
-        if (it != g_remotes.end() && it->second.puppet)
+        if (it != g_remotes.end() && it->second.puppet && creature_puppet(it->second.puppet_adapter) &&
+            game::creature_listed(it->second.puppet))
             game::play_animation(it->second.puppet, anim, block, disable_blend);
     }
 }
@@ -1575,11 +1609,21 @@ uint32_t g_anims_not_creature = 0;
 void on_remote_anim(const net::AnimEvent& ev)
 {
     g_anims_rx++;
+    const bool to_target = (ev.flags & 2) != 0;
     if (g_anim_log)
-        LOG("remote %u anim 0x%08X", ev.id, ev.anim);
+        LOG("remote %u anim 0x%08X%s", ev.id, ev.anim, to_target ? " (to)" : "");
+    // VIS-22: reject animations arriving between frames during a mode/world teardown or stage leave
+    if (g_frame_fix && !frame_world_now()) {
+        g_anims_dropped++;
+        return;
+    }
     auto it = g_remotes.find(ev.id);
     if (it == g_remotes.end() || !it->second.puppet)
         return;
+    if (g_frame_fix && (it->second.puppet_world != g_world || game::is_destroyed(it->second.puppet))) {
+        g_anims_dropped++;
+        return;
+    }
     // BUG-0796: a partner's animation is a creature's (cCreatureBase::PlayAnimation reads the animated creature at
     // +0xB54): around a stage switch the puppet can be a Cell cell (a pool slot) or a Tribe marker (a heap object of
     // 40 bytes), and the reliable MSG_ANIM still comes. Dropped unless the puppet is a live Creature one.
@@ -1613,8 +1657,20 @@ void on_remote_anim(const net::AnimEvent& ev)
     if (ev.flags & 4) { // BUG-1253: the partner's behaviour play, the same call (CreaturePlayAnim(anim, a, b))
         game::play_behaviour_anim(it->second.puppet, ev.anim, 0, (ev.flags & 8) ? 1 : 0, ev.block);
         g_bhv_anims_played++;
-    } else
+    } else if (to_target) {
+        // VIS-22: PlayAnimationTo (targeted animation) - align puppet immediately to the partner's latest
+        // facing direction so targeted attacks/socials face the target without interpolation lag, then
+        // route through play_behaviour_anim(how=2).
+        if (!it->second.buf.empty()) {
+            const auto& rot = it->second.buf.latest().rot;
+            const float n2 = rot.x * rot.x + rot.y * rot.y + rot.z * rot.z + rot.w * rot.w;
+            if (std::isfinite(n2) && n2 > 0.01f)
+                game::set_orientation(it->second.puppet, rot);
+        }
+        game::play_behaviour_anim(it->second.puppet, ev.anim, 2, (ev.flags & 1) ? 1 : 0, ev.block);
+    } else {
         game::play_animation(it->second.puppet, ev.anim, ev.block, ev.flags & 1);
+    }
     g_anims_played++;
     it->second.anims++;
     it->second.anim_last = ev.anim;

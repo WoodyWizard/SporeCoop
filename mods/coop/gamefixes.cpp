@@ -177,19 +177,30 @@ static void __fastcall next_adapter_guard(void* app, void*)
 using HoverFn = void*(__thiscall*)(void*, void*, int);
 static HoverFn g_hover_orig;
 static std::atomic<unsigned> g_dead_modal{0};
-static uintptr_t g_code_lo, g_code_hi; // the game's image (no VirtualQuery for its addresses)
+static uintptr_t g_code_lo, g_code_hi; // the game's image (vtable bounds for in_image)
+static uintptr_t g_text_lo, g_text_hi; // the game's executable .text section (BUG-1800 CORE-04)
+static const bool* g_readable_cache_flag = nullptr; // BUG-1800 (CORE-18): core.readable_cache switch
 static uintptr_t g_test_vt[0x100 / 4]; // tests: a vtable as the destroyed object's (slots past the code)
 static uintptr_t g_test_obj[4];
+
+void set_readable_cache_flag(const bool* enabled) { g_readable_cache_flag = enabled; }
+bool readable_cache_enabled() { return !g_readable_cache_flag || *g_readable_cache_flag; }
 
 // code of the game or of a DLL (a window class of another mod): executable committed memory
 static bool executable(uintptr_t a)
 {
-    if (a >= g_code_lo && a < g_code_hi)
+    if (g_text_hi && a >= g_text_lo && a < g_text_hi)
         return true;
     MEMORY_BASIC_INFORMATION mbi;
     if (a < 0x10000 || !VirtualQuery((const void*)a, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT)
         return false;
-    return (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+    if (mbi.Protect & PAGE_GUARD)
+        return false;
+    DWORD pr = mbi.Protect & 0xFF;
+    if (pr == PAGE_NOACCESS)
+        return false;
+    return pr == PAGE_EXECUTE || pr == PAGE_EXECUTE_READ || pr == PAGE_EXECUTE_READWRITE ||
+           pr == PAGE_EXECUTE_WRITECOPY;
 }
 
 static bool modal_alive(const void* w)
@@ -993,7 +1004,8 @@ static void __fastcall destroy_guard(void* nm, void*, void* obj)
                    (unsigned)g_destroy_null_from);
         return;
     }
-    skg::ReadRegionScope readable_scope; // avoid 150-450 unscoped VirtualQuery syscalls in forget_sender/forget_last_attacker
+    const bool use_cache = !g_readable_cache_flag || *g_readable_cache_flag;
+    skg::ReadRegionScope readable_scope(use_cache); // avoid 150-450 unscoped VirtualQuery syscalls in forget_sender/forget_last_attacker
     const uint32_t noun = (obj && readable(obj, 0x30)) ? game::noun_id(obj) : 0;
     if (g_staleref_on && noun == kAnimalNoun)
         g_destroyed[g_destroyed_n++ % 8] = {(uint8_t*)obj, H->time_seconds(), game::is_puppet(obj), game::object_serial(obj)};
@@ -1483,7 +1495,7 @@ using OwnerXfFn = void(__thiscall*)(void*, void*);
 static OwnerFn g_fx_dist_orig;
 static OwnerXfFn g_fx_xf_orig;
 static std::atomic<unsigned> g_model_fx_dropped{0};
-static uintptr_t g_text_lo, g_text_hi, g_fx_vt, g_fx_start;
+static uintptr_t g_fx_vt, g_fx_start;
 static uint8_t* g_fxcut_owner; // tests (coop.fxcut): the planted effect's list owner, entry index, effect
 static int g_fxcut_entry = -1, g_fxcut_stage;
 static uint8_t* g_fxcut_fx;
@@ -3405,6 +3417,35 @@ static void __fastcall settings_build_guard(void* self, void*, void* a, void* b,
     g_settings_orig(self, a, b, c);
 }
 
+struct HookSpec {
+    uintptr_t target;
+    void* detour;
+    void** orig;
+};
+
+static bool install_hook_group(const HookSpec* specs, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        if (!specs[i].target)
+            return false;
+    size_t installed = 0;
+    for (; installed < n; installed++) {
+        if (H->hook_create(M, (void*)specs[installed].target, specs[installed].detour, specs[installed].orig) != 0)
+            break;
+    }
+    if (installed == n)
+        return true;
+    // BUG-1800 (CORE-03): remove every hook that succeeded before nulling its trampoline pointer
+    for (size_t i = installed; i-- > 0;) {
+        if (H->hook_remove)
+            H->hook_remove(M, (void*)specs[i].target);
+        *specs[i].orig = nullptr;
+    }
+    for (size_t i = installed; i < n; i++)
+        *specs[i].orig = nullptr;
+    return false;
+}
+
 void init(const SkHost* host, SkMod* mod)
 {
     H = host;
@@ -3419,8 +3460,11 @@ void init(const SkHost* host, SkMod* mod)
     }
     H->log(M, SK_INFO, "game fixes: planet texture job guard %s", ok ? "on" : "off (unknown code)");
     uintptr_t la = H->sym("SporeCoop::SimCamera_LookAt"), cu = H->sym("SporeCoop::SimCamera_Update");
-    bool cam = la && cu && H->hook_create(M, (void*)la, (void*)&lookat_guard, (void**)&g_lookat_orig) == 0 &&
-               H->hook_create(M, (void*)cu, (void*)&camupd_guard, (void**)&g_camupd_orig) == 0;
+    const HookSpec cam_hooks[] = {
+        {la, (void*)&lookat_guard, (void**)&g_lookat_orig},
+        {cu, (void*)&camupd_guard, (void**)&g_camupd_orig},
+    };
+    bool cam = install_hook_group(cam_hooks, 2);
     H->log(M, SK_INFO, "game fixes: tribe camera guard %s", cam ? "on" : "off");
     uintptr_t pc = H->sym("SporeCoop::cSimPlanetHighLOD_EndRespawnCaption");
     bool planet = pc && H->hook_create(M, (void*)pc, (void*)&planet_clear_guard, (void**)&g_planet_clear_orig) == 0;
@@ -3434,6 +3478,15 @@ void init(const SkHost* host, SkMod* mod)
         auto* nt = (IMAGE_NT_HEADERS*)((uint8_t*)exe + dos->e_lfanew);
         g_code_lo = (uintptr_t)exe;
         g_code_hi = g_code_lo + nt->OptionalHeader.SizeOfImage;
+        // BUG-1800 (CORE-04): cache the executable .text section bounds separately from full PE image
+        auto* sec = IMAGE_FIRST_SECTION(nt);
+        for (WORD i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++) {
+            if (sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) {
+                g_text_lo = (uintptr_t)exe + sec->VirtualAddress;
+                g_text_hi = g_text_lo + sec->Misc.VirtualSize;
+                break;
+            }
+        }
     }
     uintptr_t uh = H->sym("UTFWin::cWindowManager::UpdateHover");
     bool hover = uh && g_code_hi && H->hook_create(M, (void*)uh, (void*)&hover_guard, (void**)&g_hover_orig) == 0;
@@ -3491,16 +3544,21 @@ void init(const SkHost* host, SkMod* mod)
     H->log(M, SK_INFO, "game fixes: missing save area guard %s (startup hook %s)", areas ? "on" : "off",
            g_areas_init_orig ? "on" : "off");
     uintptr_t um = H->sym("SporeCoop::UfoGfx_SetModel"), uv = H->sym("SporeCoop::UfoGfx_SetVisible");
-    bool ufo = um && uv && H->hook_create(M, (void*)um, (void*)&ufo_set_model_guard, (void**)&g_ufo_model_orig) == 0 &&
-               H->hook_create(M, (void*)uv, (void*)&ufo_set_visible_guard, (void**)&g_ufo_visible_orig) == 0;
+    const HookSpec ufo_hooks[] = {
+        {um, (void*)&ufo_set_model_guard, (void**)&g_ufo_model_orig},
+        {uv, (void*)&ufo_set_visible_guard, (void**)&g_ufo_visible_orig},
+    };
+    bool ufo = install_hook_group(ufo_hooks, 2);
     H->log(M, SK_INFO, "game fixes: ship model guard %s", ufo ? "on" : "off");
     uintptr_t ugc = H->sym("SporeCoop::UfoGfx_Create"), ugm = H->sym("SporeCoop::UfoGfx_HandleMessage");
     g_ufo_ctor = (UfoGfxCtorFn)H->sym("SporeCoop::UfoGfx_ctor");
     g_game_new = (NewFn)H->sym("GeneralAllocator::new_");
     g_game_mode = (ModeFn)H->sym("Simulator_GetCurrentGameMode");
-    bool ufo_gfx = ugc && ugm && g_ufo_ctor && g_game_new && g_game_mode &&
-                   H->hook_create(M, (void*)ugc, (void*)&ufo_gfx_create_guard, (void**)&g_ufo_create_orig) == 0 &&
-                   H->hook_create(M, (void*)ugm, (void*)&ufo_gfx_msg_guard, (void**)&g_ufo_msg_orig) == 0;
+    const HookSpec ufo_gfx_hooks[] = {
+        {ugc, (void*)&ufo_gfx_create_guard, (void**)&g_ufo_create_orig},
+        {ugm, (void*)&ufo_gfx_msg_guard, (void**)&g_ufo_msg_orig},
+    };
+    bool ufo_gfx = g_ufo_ctor && g_game_new && g_game_mode && install_hook_group(ufo_gfx_hooks, 2);
     H->log(M, SK_INFO, "game fixes: ship gfx null model guard %s (BUG-0686)", ufo_gfx ? "on" : "off");
     uintptr_t cs = H->sym("SporeCoop::CreatureDisplay_Show");
     bool portrait = cs && H->hook_create(M, (void*)cs, (void*)&creature_show_guard, (void**)&g_creature_show_orig) == 0;
@@ -3528,21 +3586,16 @@ void init(const SkHost* host, SkMod* mod)
                    "world's species (BUG-1111); tests: open the captain screen as the game's Space update does, point the "
                    "player species at another instance and back; plant: the captain gets a captain's property list "
                    "(tests, BUG-1279)", c_captain, nullptr, SK_CMD_OUTSIDE_FRAME);
-    if (HMODULE exe = GetModuleHandleW(nullptr)) { // the game's code section (the vtable slot checks of BUG-0575)
-        auto* nt = (IMAGE_NT_HEADERS*)((uint8_t*)exe + ((IMAGE_DOS_HEADER*)exe)->e_lfanew);
-        auto* sec = IMAGE_FIRST_SECTION(nt);
-        g_text_lo = (uintptr_t)exe + sec->VirtualAddress;
-        g_text_hi = g_text_lo + sec->Misc.VirtualSize;
-    }
     uintptr_t fd = H->sym("SporeCoop::SpatialEffects_UpdateByDistance"), fs = H->sym("SporeCoop::SpatialEffects_SetTransform");
     g_fx_vt = H->sym("SporeCoop::VisualEffect_vftable");
     g_fx_start = H->sym("SporeCoop::VisualEffect_Start");
-    bool fxok = fd && fs && g_fx_vt && g_fx_start && g_text_hi && in_image(g_fx_vt) &&
+    const HookSpec fx_hooks[] = {
+        {fd, (void*)&fx_dist_guard, (void**)&g_fx_dist_orig},
+        {fs, (void*)&fx_xf_guard, (void**)&g_fx_xf_orig},
+    };
+    bool fxok = g_fx_vt && g_fx_start && g_text_hi && in_image(g_fx_vt) &&
                 ((const uintptr_t*)g_fx_vt)[2] == g_fx_start && // the vtable is the one this build's Start is in
-                H->hook_create(M, (void*)fd, (void*)&fx_dist_guard, (void**)&g_fx_dist_orig) == 0 &&
-                H->hook_create(M, (void*)fs, (void*)&fx_xf_guard, (void**)&g_fx_xf_orig) == 0;
-    if (!fxok)
-        g_fx_dist_orig = nullptr;
+                install_hook_group(fx_hooks, 2);
     H->log(M, SK_INFO, "game fixes: model attached effect guard %s", fxok ? "on" : "off");
     uintptr_t tf_ = H->sym("SporeCoop::Flora_TakeFruitForDrop");
     g_fruit_vt = H->sym("SporeCoop::cFruit_vftable");
@@ -3576,21 +3629,15 @@ void init(const SkHost* host, SkMod* mod)
     g_cell_fluid_obj = H->sym("SporeCoop::CellFluid_obj");
     g_cell_fluid_bounds = H->sym("SporeCoop::CellFluid_bounds");
     g_cell_fluid_alive.store(game::mode_id() == modes::kCell, std::memory_order_release);
-    bool cell_fluid = ca && cw && cd && fc && fa && fs_ &&
-                      H->hook_create(M, (void*)ca, (void*)&cell_fluid_alloc_guard, (void**)&g_cell_fluid_alloc_orig) == 0 &&
-                      H->hook_create(M, (void*)cw, (void*)&cell_world_shut_guard, (void**)&g_cell_world_shut_orig) == 0 &&
-                      H->hook_create(M, (void*)cd, (void*)&cell_game_dtor_guard, (void**)&g_cell_dtor_orig) == 0 &&
-                      H->hook_create(M, (void*)fc, (void*)&cell_fluid_contains_guard, (void**)&g_cell_fluid_contains_orig) == 0 &&
-                      H->hook_create(M, (void*)fa, (void*)&cell_fluid_apply_guard, (void**)&g_cell_fluid_apply_orig) == 0 &&
-                      H->hook_create(M, (void*)fs_, (void*)&cell_fluid_sample_guard, (void**)&g_cell_fluid_sample_orig) == 0;
-    if (!cell_fluid) {
-        g_cell_fluid_alloc_orig = nullptr;
-        g_cell_world_shut_orig = nullptr;
-        g_cell_dtor_orig = nullptr;
-        g_cell_fluid_contains_orig = nullptr;
-        g_cell_fluid_apply_orig = nullptr;
-        g_cell_fluid_sample_orig = nullptr;
-    }
+    const HookSpec cell_fluid_hooks[] = {
+        {ca, (void*)&cell_fluid_alloc_guard, (void**)&g_cell_fluid_alloc_orig},
+        {cw, (void*)&cell_world_shut_guard, (void**)&g_cell_world_shut_orig},
+        {cd, (void*)&cell_game_dtor_guard, (void**)&g_cell_dtor_orig},
+        {fc, (void*)&cell_fluid_contains_guard, (void**)&g_cell_fluid_contains_orig},
+        {fa, (void*)&cell_fluid_apply_guard, (void**)&g_cell_fluid_apply_orig},
+        {fs_, (void*)&cell_fluid_sample_guard, (void**)&g_cell_fluid_sample_orig},
+    };
+    bool cell_fluid = install_hook_group(cell_fluid_hooks, 6);
     H->log(M, SK_INFO, "game fixes: Cell fluid-field lifetime guard %s (BUG-1536)", cell_fluid ? "on" : "off");
     H->command_add(M, "coop.cellfluid", "coop.cellfluid [probe] - Cell fluid-field lifetime guard status / probe (BUG-1536)",
                    c_cellfluid, nullptr, SK_CMD_MAIN_THREAD);

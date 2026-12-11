@@ -16,6 +16,7 @@
 #include "fixes.h"
 #include "i18n.h"
 #include "modes.h"
+#include "sporekit_game.hpp"
 
 namespace support {
 
@@ -535,10 +536,18 @@ static const wchar_t* rtss_dll()
 // kFrameLimitMS now (AppProperties id 44; docs/02-modkit.md#modkit-frame-limit), -1 when not readable
 static int frame_limit_ms()
 {
+    if (!g_H)
+        return -1;
     uintptr_t p = g_H->sym("App::FrameLimit_ptr");
-    uint8_t* app = p ? *(uint8_t**)p : nullptr;
-    uint8_t* cfg = app ? *(uint8_t**)(app + 0x3C) : nullptr;
-    return cfg ? *(int*)(cfg + 0xB0) : -1;
+    if (!p || !skg::readable((const void*)p, sizeof(uint8_t*)))
+        return -1;
+    uint8_t* app = *(uint8_t**)p;
+    if (!app || !skg::readable(app + 0x3C, sizeof(uint8_t*)))
+        return -1;
+    uint8_t* cfg = *(uint8_t**)(app + 0x3C);
+    if (!cfg || !skg::readable(cfg + 0xB0, sizeof(int)))
+        return -1;
+    return *(int*)(cfg + 0xB0);
 }
 
 static void env_second(double now)

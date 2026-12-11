@@ -361,10 +361,8 @@ static void host_broadcast(bool bump_rev = true, int only_peer = -1)
         g_state.rev++;
     sync_persisted_from_state();
     double now = now_s();
-    wire::rivals::Snapshot sn = wire::rivals::Snapshot::from_state(g_state, now);
-    net::Writer w;
-    w.u8(wire::rivals::K_SNAPSHOT);
-    sn.write(w);
+    wire::rivals::Snapshot base_sn = wire::rivals::Snapshot::from_state(g_state, now);
+    const bool race_rivals = stage_is_rivals(g_state.race.stage);
     for (const auto& p : C.sess->players()) {
         if (p.id == 0)
             continue;
@@ -372,6 +370,22 @@ static void host_broadcast(bool bump_rev = true, int only_peer = -1)
             continue;
         if (!peer_reads_rivals(p.id))
             continue;
+        // BUG-1798 (DESIGN-07 / CIV-12): sanitize per-peer Snapshot so non-allied rivals never receive
+        // enemy exact economy ($wealth / food / DNA) or exact NPC protection countdown seconds over the wire.
+        wire::rivals::Snapshot peer_sn = base_sn;
+        if (valid_player(p.id)) {
+            for (int i = 0; i < kMaxPlayers; i++) {
+                peer_sn.progress[i].secondary = mask_rival_progress_secondary(
+                    race_rivals, p.id, (uint8_t)i, g_state.rel.get(p.id, (uint8_t)i), peer_sn.progress[i].secondary);
+            }
+            for (auto& pr : peer_sn.protections) {
+                if (!should_show_protection_timer(p.id, pr.owner, g_state.rel.get(p.id, pr.owner)))
+                    pr.remaining_tenths = 100; // constant 10.0 s sentinel (> 5 s broadcast cadence)
+            }
+        }
+        net::Writer w;
+        w.u8(wire::rivals::K_SNAPSHOT);
+        peer_sn.write(w);
         C.sess->send_reliable_to(p.id, net::MSG_RIVALS, w);
         g_tx++;
     }
@@ -901,7 +915,6 @@ static std::string host_apply_influence(uint8_t actor, InfluenceAction action, u
     std::string err;
     uint8_t ev_b = rival_id;
     int32_t ev_val = (int32_t)npc_id;
-    bool unicast_actor = false;
     int32_t cost_out = 0;
     switch (action) {
     case InfluenceAction::Buy: {
@@ -920,7 +933,6 @@ static std::string host_apply_influence(uint8_t actor, InfluenceAction action, u
             return "buy failed";
         ev_b = 252;
         ev_val = stage_influence_buy_price(st, cost_out);
-        unicast_actor = true; // BUG-1691 / BUG-1692: personal economy purchase is unicast to buyer only
         break;
     }
     case InfluenceAction::TurnAgainst: {
@@ -991,16 +1003,19 @@ static std::string host_apply_influence(uint8_t actor, InfluenceAction action, u
         return "unknown influence action";
     }
     host_broadcast();
-    std::string msg = render_rivals_event(unicast_actor ? actor : 0, wire::rivals::E_INFLUENCE, actor, ev_b, ev_val, "");
-    if (!msg.empty()) {
-        if (unicast_actor) {
-            if (actor == 0)
+    // BUG-1798 (DESIGN-07): deliver Influence notices strictly to involved players
+    // (Buy/Protect/SmoothOver -> actor only; TurnAgainst -> actor + rival_id, never uninvolved rivals).
+    if (C.sess) {
+        for (const auto& p : C.sess->players()) {
+            if (!should_receive_influence_event(action, actor, rival_id, p.id))
+                continue;
+            std::string msg = render_rivals_event(p.id, wire::rivals::E_INFLUENCE, actor, ev_b, ev_val, "");
+            if (msg.empty())
+                continue;
+            if (p.id == 0)
                 emit_notice(msg);
             else
-                send_event_to(actor, wire::rivals::E_INFLUENCE, actor, ev_b, ev_val, msg);
-        } else {
-            emit_notice(msg);
-            send_event_to_guests(wire::rivals::E_INFLUENCE, actor, ev_b, ev_val, msg);
+                send_event_to(p.id, wire::rivals::E_INFLUENCE, actor, ev_b, ev_val, msg);
         }
     }
     return "";
@@ -1244,6 +1259,9 @@ void on_player_leave(uint8_t id)
             }
         }
         g_state.clear_player_slot(id);
+        // BUG-1798 (DESIGN-11): if departing player was the race winner, promote race_winner to the newly promoted #1.
+        if (race_winner == id)
+            race_winner = g_state.race.winner;
     }
     host_broadcast(true);
     if (race_ended && valid_player(race_winner)) {
@@ -1342,12 +1360,23 @@ bool set_stage_mode(Stage s, StageMode m)
         return false;
     if (connected() && !is_host())
         return false;
+    const bool started = settings::started();
+    // BUG-1797 (DESIGN-02): lock active and past stages once a world/session has started.
+    if (stage_locked_mid_session(s, current_stage(), started))
+        return false;
     g_together_save_suppressed = false;
+    Preset prev_preset = g_state.config.preset();
     g_state.config.set_stage_mode(s, m);
-    g_lobby_config.set_stage_mode(s, m);
-    if (g_together_relations_guard &&
-        (!g_state.config.any_rivals() || (s == current_stage() && m == StageMode::Together)))
-        g_state.rel.reset(); // BUG-1623: switching to Together clears stale War/proposals
+    if (!started)
+        g_lobby_config.set_stage_mode(s, m);
+    Preset new_preset = g_state.config.preset();
+    // BUG-1797 (DESIGN-02): only reset cross-stage relations when no Rivals stages remain.
+    if (g_together_relations_guard && !g_state.config.any_rivals())
+        g_state.rel.reset();
+    // BUG-1797 (DESIGN-15): before start, toggling all 5 stages individually into AllRivals or AllTogether syncs the preset.
+    if (!started && new_preset != prev_preset &&
+        (new_preset == Preset::AllRivals || new_preset == Preset::AllTogether))
+        settings::apply_mode_preset(new_preset == Preset::AllRivals);
     if (is_host()) {
         host_broadcast(true);
         std::string msg = std::string("Stage ") + stage_name(s) + " set to " + mode_name(m);
@@ -1361,6 +1390,9 @@ bool set_stage_mode(Stage s, StageMode m)
 bool set_preset(Preset p)
 {
     if (!g_rivals_core_fix || (connected() && !is_host()))
+        return false;
+    // BUG-1797 (DESIGN-02): never rewrite Scope::Session settings or locked active/past stages mid-session.
+    if (settings::started())
         return false;
     g_together_save_suppressed = false;
     g_state.config.apply_preset(p);
@@ -1772,38 +1804,50 @@ std::vector<UiRow> ui_rows()
     uint32_t kGold = 0xFFF2D479, kGreen = 0xFF7BE882, kRed = 0xFFE86A6A, kYellow = 0xFFF2C85B, kDim = 0xFFB0BEC8;
     char buf[192];
 
+    Stage cur_st = current_stage();
+    const bool started = settings::started();
     auto append_config_rows = [&] {
         // Section: Stage Mode Table & Settings (11.2)
         bool all_riv = g_state.config.preset() == Preset::AllRivals;
-        snprintf(buf, sizeof buf, "%s: %s", tr("Stage modes preset", "Пресет режимов"),
-                 tr_preset(g_state.config.preset()));
+        bool can_preset = host && !started;
+        snprintf(buf, sizeof buf, "%s: %s%s", tr("Stage modes preset", "Пресет режимов"),
+                 tr_preset(g_state.config.preset()), started ? tr(" [locked]", " [закрыто]") : "");
         rows.push_back({buf,
-                        host ? (all_riv ? tr("Set: All together", "Вкл: Все вместе")
-                                        : tr("Set: All rivals", "Вкл: Все соперники"))
-                             : "",
-                        host ? std::function<void()>([all_riv] {
+                        can_preset ? (all_riv ? tr("Set: All together", "Вкл: Все вместе")
+                                              : tr("Set: All rivals", "Вкл: Все соперники"))
+                                   : "",
+                        can_preset ? std::function<void()>([all_riv] {
                             set_preset(all_riv ? Preset::AllTogether : Preset::AllRivals);
                         })
-                             : nullptr,
+                                   : nullptr,
                         kGold,
-                        tr("Session mode preset: Together (shared co-op) or Rivals (competitive race, independent empires, diplomacy). Only the host can switch presets.",
-                           "Пресет режимов сессии: Вместе (совместная игра) или Соперники (гонка, отдельные империи, дипломатия). Меняет только хост.")});
+                        started
+                            ? tr("Session mode preset is locked while a world is running (future stages can still be toggled below).",
+                                 "Пресет режимов закрыт во время игры в мире (будущие этапы можно переключать ниже).")
+                            : tr("Session mode preset: Together (shared co-op) or Rivals (competitive race, independent empires, diplomacy). Only the host can switch presets.",
+                                 "Пресет режимов сессии: Вместе (совместная игра) или Соперники (гонка, отдельные империи, дипломатия). Меняет только хост.")});
 
         for (int i = 0; i < kStages; i++) {
             Stage s = (Stage)i;
             bool riv = g_state.config.stage_is_rivals(s);
-            snprintf(buf, sizeof buf, "  %s: %s", tr_stage(s), tr_mode(g_state.config.stages[i]));
+            bool locked = stage_locked_mid_session(s, cur_st, started);
+            bool can_toggle = host && !locked;
+            snprintf(buf, sizeof buf, "  %s: %s%s", tr_stage(s), tr_mode(g_state.config.stages[i]),
+                     locked ? tr(" [locked]", " [закрыто]") : "");
             rows.push_back({buf,
-                            host ? (riv ? tr("-> Together", "-> Вместе") : tr("-> Rivals", "-> Соперники")) : "",
-                            host ? std::function<void()>([s, riv] {
+                            can_toggle ? (riv ? tr("-> Together", "-> Вместе") : tr("-> Rivals", "-> Соперники")) : "",
+                            can_toggle ? std::function<void()>([s, riv] {
                                 set_stage_mode(s, riv ? StageMode::Together : StageMode::Rivals);
                             })
-                                 : nullptr,
-                            riv ? kYellow : 0,
-                            riv ? tr("This stage runs in Rivals mode: independent progress, race to finish, diplomacy, and PvP at war.",
-                                     "Этот этап идёт в режиме Соперники: раздельный прогресс, гонка за победу, дипломатия и PvP в войне.")
-                                : tr("This stage runs in Together mode: shared co-op teamwork with no rival race.",
-                                     "Этот этап идёт в режиме Вместе: классический совместный кооператив без соперничества.")});
+                                       : nullptr,
+                            locked ? kDim : (riv ? kYellow : 0),
+                            locked
+                                ? tr("Locked: stage mode cannot be changed once this stage has started.",
+                                     "Закрыто: режим этапа нельзя менять после его начала.")
+                                : (riv ? tr("This stage runs in Rivals mode: independent progress, race to finish, diplomacy, and PvP at war.",
+                                            "Этот этап идёт в режиме Соперники: раздельный прогресс, гонка за победу, дипломатия и PvP в войне.")
+                                       : tr("This stage runs in Together mode: shared co-op teamwork with no rival race.",
+                                            "Этот этап идёт в режиме Вместе: классический совместный кооператив без соперничества."))});
         }
 
         snprintf(buf, sizeof buf, "%s: %u %s", tr("Catch-up timer", "Таймер догона"),
@@ -1845,7 +1889,6 @@ std::vector<UiRow> ui_rows()
                            "Стартовая дистанция между гнёздами, деревнями или столицами соперников на планете (Близко, Средне, Далеко).")});
     };
 
-    Stage cur_st = current_stage();
     const bool active_stage_first = connected() && valid_stage(cur_st);
     if (!active_stage_first)
         append_config_rows();
@@ -2268,8 +2311,14 @@ std::vector<UiRow> ui_rows()
                             double rprot = prot_rem(rid, nid);
                             std::string rname = name_of(rid);
                             if (rprot > 0.0) {
-                                snprintf(buf, sizeof buf, "    %s %s (%s %.0f %s)", tr("Turn vs", "Ссора с"),
-                                         rname.c_str(), tr("Protected", "Защита"), rprot, tr("s", "с"));
+                                // BUG-1798 (DESIGN-07): hide exact protection countdown seconds for non-allied rivals.
+                                bool show_secs = should_show_protection_timer(me, rid, g_state.rel.get(me, rid));
+                                if (show_secs)
+                                    snprintf(buf, sizeof buf, "    %s %s (%s %.0f %s)", tr("Turn vs", "Ссора с"),
+                                             rname.c_str(), tr("Protected", "Защита"), rprot, tr("s", "с"));
+                                else
+                                    snprintf(buf, sizeof buf, "    %s %s (%s)", tr("Turn vs", "Ссора с"),
+                                             rname.c_str(), tr("Protected", "Защита"));
                                 rows.push_back({buf, "", nullptr, kDim,
                                                 tr("This rival's bond with the NPC is currently protected by Influence.",
                                                    "Союз соперника с этим NPC сейчас защищён Влиянием.")});
@@ -2398,7 +2447,9 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
         std::string mv = argv[3];
         StageMode m = (mv == "rivals" || mv == "1") ? StageMode::Rivals : StageMode::Together;
         if (!set_stage_mode(s, m)) {
-            say("only the host can change stage modes\n");
+            say(stage_locked_mid_session(s, current_stage(), settings::started())
+                    ? "cannot change mode of active or past stage after start\n"
+                    : "only the host can change stage modes\n");
             return 0;
         }
         say(std::string("stage ") + stage_name(s) + " = " + mode_name(m) + "\n");
@@ -2408,7 +2459,8 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
         std::string pv = argv[2];
         Preset p = (pv == "all_rivals" || pv == "rivals") ? Preset::AllRivals : Preset::AllTogether;
         if (!set_preset(p)) {
-            say("only the host can change preset\n");
+            say(settings::started() ? "preset cannot be changed after the world has started\n"
+                                    : "only the host can change preset\n");
             return 0;
         }
         say(std::string("preset = ") + preset_name(p) + "\n");

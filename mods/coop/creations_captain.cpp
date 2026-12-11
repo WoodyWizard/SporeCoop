@@ -148,7 +148,7 @@ static bool build_captain_bundle(const Key& ck, std::vector<uint8_t>& out_data, 
 }
 
 static void space_captain_broadcast(const Key& cap, const std::vector<uint8_t>& data, uint32_t hash);
-static void note_host_space_captain(const Key& cap);
+static void note_host_space_captain(const Key& cap, uint32_t content_hash = 0, bool is_list = false);
 static void apply_host_space_captain();
 
 // =============================================================== BUG-1279: the host captain's property list
@@ -341,7 +341,6 @@ static void take_list(const std::vector<uint8_t>& data)
         g_list_refused++;
         return;
     }
-    note_host_space_captain(b.key);
     Key pk{b.key.instance, captain::kPropType, captain::prop_group(b.key.group)};
     dbpf::Record& r = b.recs[0];
     std::vector<uint8_t> clean;
@@ -358,6 +357,7 @@ static void take_list(const std::vector<uint8_t>& data)
     }
     uint32_t h = fnv(clean.data(), clean.size());
     h = h ? h : 1;
+    note_host_space_captain(b.key, h, true);
     Key local = local_species(b.key);
     bool remapped = !(local == b.key) && is_remapped_host_key(local);
     bool own_coll = whose(b.key) == 3;
@@ -438,17 +438,35 @@ struct Copy {
     std::string name;
     bool unusable = false;
     int bake = -2;
+    uint8_t bake_neg_tries = 0; // VIS-19: bounded backoff retries when IBakeManager transiently returns -1
+    double bake_next = 0;
     bool shown = false;
 };
+static constexpr uint8_t kMaxBakeNegTries = 6;
 static std::map<uint8_t, Copy> g_copies;                        // the partners' captains here
 static std::map<uint8_t, std::vector<uint8_t>> g_cap_store;     // host: owner -> its captain's bundle
 static Key g_cap_sent;
 static uint32_t g_cap_sent_id, g_cap_mode;
 static double g_cap_next, g_bake_at;
 static Key g_host_cap_last, g_host_cap_want;    // guest: host's Space captain key tracking (post-outfitter live update)
+static uint32_t g_host_cap_last_hash = 0;       // VIS-19: content hash of last host Space captain bundle
+static uint32_t g_host_cap_last_list_hash = 0;  // VIS-19: content hash of last host Space captain prop list
+static double g_host_cap_edit_until = 0.0;      // VIS-19: grace window for host_species_out remap on same-key edit
 static Key g_host_cap_orig, g_host_cap_applied; // guest: original world captain & applied 0x7D remapped key (savestrip)
 static uint32_t g_host_cap_epoch = 0;
 static bool g_host_cap_saving = false;
+
+// VIS-19: reset transient bake == -1 failures on world change so GA captains retry baking in new worlds
+LIFECYCLE_HOOK("creations.captain_world", lifecycle::kWorldChange, 0,
+               [](const lifecycle::Ctx&) {
+                   for (auto& [owner, cp] : g_copies) {
+                       if (cp.bake == -1)
+                           cp.bake = -2;
+                       cp.bake_neg_tries = 0;
+                       cp.bake_next = 0;
+                   }
+               },
+               false);
 static unsigned g_cap_tries, g_cap_out, g_cap_in, g_cap_waits, g_cap_baked, g_cap_shown;
 static bool g_bake_queued;
 static uint32_t g_look_due; // owners (bits) whose puppet is rebuilt in the next tick
@@ -560,12 +578,15 @@ static void space_captain_broadcast(const Key& cap, const std::vector<uint8_t>& 
     }
 }
 
-static void note_host_space_captain(const Key& cap)
+static void note_host_space_captain(const Key& cap, uint32_t content_hash, bool is_list)
 {
     if (is_host() || !cap.instance || !captain::is_creature(cap.type, cap.group))
         return;
+    uint32_t& last_h = is_list ? g_host_cap_last_list_hash : g_host_cap_last_hash;
     if (!g_host_cap_last.instance) {
         g_host_cap_last = cap;
+        if (content_hash)
+            last_h = content_hash;
         // If the initial Space captain key collides with a creation in this guest's EditorSaves.package,
         // queue it immediately so apply_host_space_captain() remaps cEmpire +0xC4 to the 0x7D...... copy
         // without waiting for a later Space Outfitter edit.
@@ -573,8 +594,21 @@ static void note_host_space_captain(const Key& cap)
             g_host_cap_want = cap;
         return;
     }
-    if (!(cap == g_host_cap_last))
+    const bool key_changed = !(cap == g_host_cap_last);
+    const bool hash_changed = !key_changed && content_hash && last_h && content_hash != last_h;
+    if (content_hash && !last_h && !key_changed)
+        last_h = content_hash;
+    if (key_changed || hash_changed) {
         g_host_cap_want = cap;
+        if (key_changed) {
+            g_host_cap_last_hash = is_list ? 0 : content_hash;
+            g_host_cap_last_list_hash = is_list ? content_hash : 0;
+            g_host_cap_edit_until = 0.0;
+        } else {
+            last_h = content_hash;
+            g_host_cap_edit_until = (H ? H->time_seconds() : 0.0) + 5.0; // VIS-19: detect same-key in-place Space edits
+        }
+    }
 }
 
 // Unmap a 0x7D...... remapped host captain key back to the original world captain key so
@@ -655,9 +689,13 @@ static void apply_host_space_captain()
     if (!remapped && whose(g_host_cap_want) == 3)
         return;
     if (cur == local) {
+        // VIS-19: on a same-key in-place Space captain edit, host_species_out's new 0x7D remap may still be in flight
+        if (g_host_cap_edit_until > 0.0 && H && H->time_seconds() < g_host_cap_edit_until)
+            return;
         // Already updated to the resolved (or collision-free) local key.
         g_host_cap_last = g_host_cap_want;
         g_host_cap_want = {};
+        g_host_cap_edit_until = 0.0;
         return;
     }
     if (!key_known(local))
@@ -681,6 +719,7 @@ static void apply_host_space_captain()
            g_host_cap_last.instance, local.instance, g_host_cap_want.instance);
     g_host_cap_last = g_host_cap_want;
     g_host_cap_want = {};
+    g_host_cap_edit_until = 0.0;
 }
 
 // savestrip hooks: never let a 0x7D...... remapped host captain key reach a guest's Space save
@@ -751,7 +790,7 @@ static void take_captain(uint8_t owner, uint32_t id, const std::vector<uint8_t>&
         return;
     }
     if (owner == 0 && game::mode_id() == modes::kSpace)
-        note_host_space_captain(b.key);
+        note_host_space_captain(b.key, id, false);
     auto& cp = g_copies[owner];
     if (cp.id == id && (cp.key.instance || cp.unusable))
         return;
@@ -811,14 +850,27 @@ static void bake_task(void*)
     g_bake_queued = false;
     if (!g_partner_captain_fix || game::mode_id() != modes::kScenario)
         return;
+    double now = H ? H->time_seconds() : 0.0;
     for (auto& [owner, cp] : g_copies) {
-        if (cp.unusable || !cp.key.instance || cp.bake == 1 || cp.bake == -1 || !key_known(cp.key))
+        if (cp.unusable || !cp.key.instance || cp.bake == 1 || !key_known(cp.key))
+            continue;
+        if (cp.bake == -1 && (cp.bake_neg_tries >= kMaxBakeNegTries || now < cp.bake_next))
             continue;
         cp.bake = game::model_baked({cp.key.instance, cp.key.type, cp.key.group}, true);
         if (cp.bake == 1) {
+            cp.bake_neg_tries = 0;
+            cp.bake_next = 0;
             g_cap_baked++;
             g_look_due |= 1u << (owner & 31);
             H->log(M, SK_INFO, "creations: player %u's captain %08X is baked here (BUG-1262)", owner, cp.key.instance);
+        } else if (cp.bake == -1) {
+            // VIS-19: bounded exponential backoff instead of permanently disabling GA captain baking
+            cp.bake_neg_tries++;
+            double wait = std::min(30.0, 2.0 * (double)(1u << std::min<uint8_t>(cp.bake_neg_tries - 1, 4)));
+            cp.bake_next = now + wait;
+        } else {
+            cp.bake_neg_tries = 0;
+            cp.bake_next = 0;
         }
     }
 }
@@ -965,7 +1017,8 @@ void captain_tick(double now)
     if (g_bake_queued || now - g_bake_at < captain::kAskEvery)
         return;
     for (auto& [owner, cp] : g_copies)
-        if (!cp.unusable && cp.key.instance && cp.bake != 1 && cp.bake != -1) {
+        if (!cp.unusable && cp.key.instance && cp.bake != 1 &&
+            !(cp.bake == -1 && (cp.bake_neg_tries >= kMaxBakeNegTries || now < cp.bake_next))) {
             g_bake_at = now;
             g_bake_queued = true;
             H->run_outside_frame(bake_task, nullptr);
@@ -1028,6 +1081,9 @@ void captain_end()
         }
     }
     g_host_cap_last = {};
+    g_host_cap_last_hash = 0;
+    g_host_cap_last_list_hash = 0;
+    g_host_cap_edit_until = 0.0;
     g_host_cap_want = {};
     g_host_cap_orig = {};
     g_host_cap_applied = {};

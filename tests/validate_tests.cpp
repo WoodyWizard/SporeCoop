@@ -699,7 +699,7 @@ static void test_settings()
               rivals_preset_value(kSwitchVote) == 0 && rivals_preset_value(kCellRegen) == 0 &&
               rivals_preset_value(kPackRescue) == 0 && rivals_preset_value(kTribePincer) == 0 &&
               rivals_preset_value(kCivRoles) == 0 && rivals_preset_value(kSpaceContracts) == 0 &&
-              rivals_preset_value(kAdventureShared) == 0);
+              rivals_preset_value(kAdventureShared) == -1); // DESIGN-04: GA co-op stays enabled in Rivals
         CHECK(rivals_preset_value(kPlayerLimit) == -1 && rivals_preset_value(kAutosave) == -1 &&
               rivals_preset_value(kNameTags) == -1 && rivals_preset_value(kLateJoin) == -1 &&
               rivals_preset_value(kPartnerMap) == -1 && rivals_preset_value(kSharedDna) == -1 &&
@@ -728,7 +728,7 @@ static void test_settings()
               m.v[kTribeDuet] == 0 && m.v[kTribeEpic] == 0 && m.v[kCivRoles] == 0 && m.v[kCivSiege] == 0 &&
               m.v[kCivSwVote] == 0 && m.v[kSpaceDisable] == 0 && m.v[kSpaceContracts] == 0 &&
               m.v[kSpaceDiplomacy] == 0 && m.v[kSpaceAllies] == 0 && m.v[kSpaceFinale] == 0 &&
-              m.v[kAdventureShared] == 0);
+              m.v[kAdventureShared] == 1); // DESIGN-04: GA co-op stays enabled in Rivals
         // Preserved user settings untouched
         CHECK(m.v[kPlayerLimit] == 3 && m.v[kAutosave] == 4 && m.v[kNameTags] == 0);
         // Applying Rivals again is idempotent (0 changes)

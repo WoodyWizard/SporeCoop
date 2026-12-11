@@ -449,6 +449,45 @@ static void test_midgame_persistence_and_wire()
     CHECK(!pk3.read(trunc));
 }
 
+static void test_book_world_isolation()
+{
+    printf("Book::load cross-world isolation and first-save binding (BUG-1793 GAW-16)\n");
+    std::string alice = pstore::stable_key(42, "t:alice");
+    std::string bob = pstore::stable_key(42, "t:bob");
+
+    // World A has Alice's history
+    pstore::Store sa;
+    sa.reset("slotA/WorldA.spo");
+    Record ra;
+    ra.cards[kCell] = kCellCarnivore;
+    ra.cards[kCreature] = kCreatureAggressive;
+    ra.combat = 75.f;
+    CHECK(sa.put(alice, "Alice", kStoreFeature, kStoreVersion, encode(ra), 100));
+
+    Book book;
+    CHECK(book.load(sa, "slotA/WorldA.spo") == 1);
+    CHECK(book.world == "slotA/WorldA.spo" && book.recs.count(alice) == 1);
+
+    // Switching to World B (empty store) MUST drop World A's records so saving World B never leaks World A
+    pstore::Store sb;
+    sb.reset("slotB/WorldB.spo");
+    CHECK(book.load(sb, "slotB/WorldB.spo") == 0);
+    CHECK(book.world == "slotB/WorldB.spo" && book.recs.empty());
+
+    // Brand-new unsaved world (book.world empty) accumulating Bob's record before first save:
+    // binding book.world to the newly opened empty store preserves Bob's record through book.load()
+    Book fresh;
+    Record rb;
+    rb.cards[kCell] = kCellHerbivore;
+    rb.social = 40.f;
+    fresh.recs[bob] = rb;
+    pstore::Store sc;
+    sc.reset("slotC/NewWorld.spo");
+    fresh.world = "slotC/NewWorld.spo";
+    CHECK(fresh.load(sc, "slotC/NewWorld.spo") == 0);
+    CHECK(fresh.recs.size() == 1 && fresh.recs.count(bob) == 1 && fresh.recs[bob] == rb);
+}
+
 int main()
 {
     test_tribe_card_for();
@@ -459,6 +498,7 @@ int main()
     test_midgame_philosophy_presets();
     test_midgame_pick_rules_and_update();
     test_midgame_persistence_and_wire();
+    test_book_world_isolation();
     if (g_fails) {
         fprintf(stderr, "history_rivals_tests: %d FAILED\n", g_fails);
         return 1;

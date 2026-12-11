@@ -2,6 +2,7 @@
 #include "effects.h"
 #include "player_life.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -10,13 +11,18 @@
 #include <set>
 #include <utility>
 
+#include "cellsync.h"
+#include "civ.h"
 #include "fixes.h"
 #include "game.h"
 #include "mirror_fx.h"
 #include "modes.h"
 #include "net/protocol.h"
 #include "net/validate.h"
+#include "rivals.h"
+#include "space_ext.h"
 #include "sporekit_game.hpp"
+#include "tribe.h"
 #include "tribe_rivals.h"
 
 namespace effects {
@@ -110,7 +116,7 @@ static double g_tokens = 20.0;
 static double g_tokens_at = 0;
 
 static uint32_t g_sent, g_rx, g_played, g_stopped, g_skipped, g_failed, g_dropped;
-static uint32_t g_far_rx, g_space_blocked_tx, g_space_blocked_rx, g_space_dedup;
+static uint32_t g_far_rx, g_space_blocked_tx, g_space_blocked_rx, g_space_dedup, g_rivals_fow_rx, g_cell_scaled_rx;
 static constexpr float kCreatureFxMaxDist = 120.0f; // m: skip far Creature partner effects (planet-wide mating call)
 // why a world effect the hooks queued was not sent (coop.effects: the frame-time and test diagnosis)
 static uint32_t g_w_no_pos, g_w_relayed, g_w_far, g_w_seen, g_w_rate;
@@ -285,6 +291,7 @@ struct Live {
     double at = 0;
     uint8_t player = 0xFF;
     uint32_t id = 0;
+    net::Vec3 pos{};
 };
 static constexpr size_t kLiveMax = 64;
 static constexpr double kLiveSec = 8.0;
@@ -313,6 +320,7 @@ void set_world_start_observer(WorldStartFn fn) { g_world_start = fn; }
 static void make_transform(uint8_t* xf, const net::Vec3& p)
 {
     memset(xf, 0, 0x44);
+    *(uint16_t*)xf = 7; // VIS-02: position | scale | rotation flags so effects render scaled and rotated
     float* f = (float*)(xf + 4);
     f[0] = p.x;
     f[1] = p.y;
@@ -819,6 +827,11 @@ static void process_world(void* fx, uint32_t id)
     w.u32(0);
     w.raw(xf, 0x44);
     w.f32(sender_agl(p)); // BUG-0608: its height over this game's ground
+    if (game::mode_id() == modes::kCell) {
+        float sc = cellsync::scale_now();
+        if (sc > 0.f && std::isfinite(sc))
+            w.f32(sc); // VIS-20: optional sender Cell world scale
+    }
     C.sess->send_event(net::MSG_EFFECT, w);
 }
 
@@ -832,38 +845,21 @@ static void live_forget(void* fx, bool release)
         g_live_released++;
 }
 
-static void live_add(void* fx, double t, uint8_t player = 0xFF, uint32_t id = 0)
-{
-    if (!fx)
-        return;
-    if (g_live_n >= kLiveMax) { // more than 64 live: stop and forget the oldest
-        if (game::effect_active(g_live[0].fx) && game::stop_world_effect(g_live[0].fx))
-            g_live_stopped++;
-        live_forget(g_live[0].fx, true);
-        memmove(g_live, g_live + 1, (g_live_n - 1) * sizeof g_live[0]);
-        g_live_n--;
-    }
-    g_live[g_live_n++] = {fx, t, player, id};
-}
-
-static void* live_find_active(uint8_t player, uint32_t id)
-{
-    if (!g_live_init || game::mode_id() != g_live_mode || (C.world ? C.world() : 0) != g_live_world)
-        return nullptr;
-    for (size_t i = 0; i < g_live_n; i++) {
-        if (g_live[i].player == player && g_live[i].id == id && game::effect_active(g_live[i].fx))
-            return g_live[i].fx;
-    }
-    return nullptr;
-}
-
-static void live_tick(double t, uint32_t mode, uint32_t world)
+// VIS-01: keep g_live synchronized with the current mode/world before reading or appending entries
+// (on_message runs during g_sess.update() before effects::tick(), so stale pointers from a torn-down
+// world must be dropped without touching them and fresh effects must not be dropped later by tick()).
+static bool live_sync_world(uint32_t mode, uint32_t world)
 {
     if (!g_live_init || mode != g_live_mode || world != g_live_world) {
         // Stage / world change: the game's effect manager tore its effects down. Do NOT call into
         // them (Stop, IsActive or Release: the world may have destroyed their internals already),
         // just drop the pointers; the references we held stay with those objects (the game's
         // teardown path; never Release here, BUG-0451 review item 7).
+        if (g_live_init) {
+            q_clear();
+            world_sent_clear();
+            g_sent_n = 0;
+        }
         g_live_dropped += (uint32_t)g_live_n;
         g_live_n = 0;
         g_watch_own_snap = WatchSnap{};
@@ -871,8 +867,141 @@ static void live_tick(double t, uint32_t mode, uint32_t world)
         g_live_mode = mode;
         g_live_world = world;
         g_live_init = true;
-        return;
+        return true;
     }
+    return false;
+}
+
+static bool set_world_effect_transform(void* fx, const void* xf)
+{
+    if (!fx || !xf || !skg::readable(fx, 4))
+        return false;
+    void** vt = *(void***)fx;
+    if (!vt || !skg::readable(vt, 0x20))
+        return false;
+    skg::vcall<void>(fx, 0x18 / 4, xf); // IVisualEffect::SetTransform
+    return true;
+}
+
+static void live_add(void* fx, double t, uint8_t player = 0xFF, uint32_t id = 0, const net::Vec3& pos = {})
+{
+    if (!fx)
+        return;
+    live_sync_world(game::mode_id(), C.world ? C.world() : 0);
+    if (g_live_n >= kLiveMax) { // more than 64 live: stop and forget the oldest
+        if (game::effect_active(g_live[0].fx) && game::stop_world_effect(g_live[0].fx))
+            g_live_stopped++;
+        live_forget(g_live[0].fx, true);
+        memmove(g_live, g_live + 1, (g_live_n - 1) * sizeof g_live[0]);
+        g_live_n--;
+    }
+    g_live[g_live_n++] = {fx, t, player, id, pos};
+}
+
+// VIS-15: only dedup continuous / high-rate Space loops (re-emitted within 0.25s and within 8 m of the
+// existing active effect) so rapid-fire discrete shots and moved weapon/beam targets are never dropped.
+static constexpr double kSpaceDedupWindowSec = 0.25;
+static constexpr float kSpaceDedupMaxDist = 8.0f;
+static Live* live_find_space_dedup(uint8_t player, uint32_t id, const net::Vec3& pos, double t)
+{
+    if (!g_live_init || game::mode_id() != g_live_mode || (C.world ? C.world() : 0) != g_live_world)
+        return nullptr;
+    for (size_t i = g_live_n; i > 0; i--) {
+        Live& e = g_live[i - 1];
+        if (e.player == player && e.id == id && (t - e.at) < kSpaceDedupWindowSec &&
+            net::dist(e.pos, pos) <= kSpaceDedupMaxDist && game::effect_active(e.fx))
+            return &e;
+    }
+    return nullptr;
+}
+
+static bool rivals_unallied(uint8_t player)
+{
+    if (!C.sess || !C.sess->connected())
+        return false;
+    const uint8_t me = C.sess->my_id();
+    if (player == me)
+        return false;
+    if (rivals::active_in_stage())
+        return !rivals::allied(me, player);
+    if (game::mode_id() == modes::kSpace && spaceext::rivals())
+        return spaceext::relation(me, player) != spaceext::Relation::Ally;
+    return false;
+}
+
+// VIS-09: filter distant Fog-of-War and stealth VFX from unallied Rivals peers across all 5 stages
+// while allowing local combat VFX happening right in front of our avatar, tribe, civ, or UFO.
+static bool rivals_fx_visible(uint8_t player, uint8_t pool, void* puppet, const uint8_t* xf)
+{
+    if (!rivals_unallied(player))
+        return true;
+    net::Vec3 fx_pos{};
+    bool have_pos = false;
+    if (pool == 5) {
+        const float* f = (const float*)(xf + 4);
+        fx_pos = {f[0], f[1], f[2]};
+        have_pos = true;
+    } else if (puppet && game::creature_listed(puppet)) {
+        fx_pos = game::position(puppet);
+        have_pos = true;
+    }
+    if (!have_pos)
+        return false;
+    const uint32_t m = game::mode_id();
+    if (m == modes::kCreature) {
+        void* av = game::avatar();
+        if (!av)
+            return false;
+        const bool sneak = (pool != 5 && puppet && game::creature_listed(puppet) && game::sneaking(puppet));
+        const float max_d = sneak ? 20.0f : 65.0f;
+        return net::dist(game::position(av), fx_pos) <= max_d;
+    }
+    if (m == modes::kTribe) {
+        if (tribe::near_member(fx_pos, 50.0f))
+            return true;
+        net::Vec3 tc{};
+        return tribe::center(tc) && net::dist(tc, fx_pos) <= 60.0f;
+    }
+    if (m == modes::kCiv) {
+        if (civ::near_vehicle(fx_pos, 55.0f))
+            return true;
+        struct NearOwn {
+            uint8_t me;
+            net::Vec3 p;
+            bool found;
+        } ctx{C.sess ? C.sess->my_id() : (uint8_t)0xFF, fx_pos, false};
+        civ::for_each_owned(
+            [](void*, const net::Vec3& pos, uint8_t owner, bool, void* user) {
+                auto* q = (NearOwn*)user;
+                if (!q->found && owner == q->me && net::dist(pos, q->p) <= 65.0f)
+                    q->found = true;
+            },
+            &ctx);
+        return ctx.found;
+    }
+    if (m == modes::kSpace) {
+        if (!C.local_pos)
+            return false;
+        net::Vec3 lp = C.local_pos();
+        if (lp.x == 0.f && lp.y == 0.f && lp.z == 0.f)
+            return false;
+        return net::dist(lp, fx_pos) <= 150.0f;
+    }
+    if (m == modes::kCell) {
+        if (!C.local_pos)
+            return false;
+        net::Vec3 lp = C.local_pos();
+        if (lp.x == 0.f && lp.y == 0.f && lp.z == 0.f)
+            return false;
+        return net::dist(lp, fx_pos) <= 55.0f;
+    }
+    return true;
+}
+
+static void live_tick(double t, uint32_t mode, uint32_t world)
+{
+    if (live_sync_world(mode, world))
+        return;
     const double max_sec = (mode == modes::kSpace) ? kSpaceLiveSec : kLiveSec;
     size_t w = 0;
     for (size_t i = 0; i < g_live_n; i++) {
@@ -1036,8 +1165,7 @@ void tick(double)
     }
     double t1 = H ? H->time_seconds() : 0;
     uint32_t cur_mode = game::mode_id(), cur_world = C.world ? C.world() : 0;
-    if (g_live_init && (cur_mode != g_live_mode || cur_world != g_live_world))
-        q_clear(); // BUG-1761: discard raw pointers queued from the previous mode/world before processing
+    live_sync_world(cur_mode, cur_world); // VIS-01 / BUG-1761: drop stale g_live & queued raw pointers on mode/world change
     Pending p;
     uint64_t rx = 0;
     while (q_pop(p)) {
@@ -1110,6 +1238,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     uint32_t id = r.u32(), key = r.u32();
     uint8_t xf[0x44];
     float agl = net::kNoAgl;
+    float cell_scale = 0.f;
     if (r.ok() && pool == 5) {
         if (r.left() < sizeof xf) {
             g_bad_short++;
@@ -1120,6 +1249,11 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             agl = r.f32();
             if (!std::isfinite(agl) || std::fabs(agl) > kGroundAglMax)
                 agl = net::kNoAgl;
+        }
+        if (r.ok() && r.left() >= 4) { // VIS-20: optional trailing sender Cell world scale
+            float sc = r.f32();
+            if (std::isfinite(sc) && sc > 1e-6f && sc < 1e9f)
+                cell_scale = sc;
         }
     }
     if (!r.ok()) {
@@ -1175,6 +1309,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         if (pool == 5) {
             w.raw(xf, sizeof xf); // the world effect's transform, or guest 3+ never gets the position
             w.f32(agl);           // BUG-0608
+            if (cell_scale > 0.f)
+                w.f32(cell_scale); // VIS-20
         }
         C.sess->broadcast_reliable(net::MSG_EFFECT, w, from);
         if (pool == 3 && !stop && g_bone_local_fix)
@@ -1189,6 +1325,28 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         if (g_log)
             H->log(M, SK_INFO, "effect: from %u skipped, not in this place (id %08X pool %u)", player, id, pool);
         return;
+    }
+    // VIS-20: scale incoming Cell world effects from sender's Cell world scale into our local Cell world scale
+    if (!stop && pool == 5 && game::mode_id() == modes::kCell && cell_scale > 0.f) {
+        float own = cellsync::scale_now();
+        if (own > 1e-6f && std::isfinite(own)) {
+            float ratio = cell_scale / own;
+            if (std::isfinite(ratio) && ratio > 0.f && std::fabs(ratio - 1.f) > 1e-3f) {
+                float sc_k = std::clamp(ratio, 0.2f, 5.0f);
+                float* f = (float*)(xf + 4);
+                float nx = f[0] * ratio, ny = f[1] * ratio, nz = f[2] * ratio;
+                if (std::isfinite(nx) && std::isfinite(ny) && std::isfinite(nz) &&
+                    std::fabs(nx) <= kPosMax && std::fabs(ny) <= kPosMax && std::fabs(nz) <= kPosMax) {
+                    f[0] = nx;
+                    f[1] = ny;
+                    f[2] = nz;
+                }
+                float ns = f[3] * sc_k;
+                if (std::isfinite(ns) && ns > 0.f && ns <= 1000.f)
+                    f[3] = ns;
+                g_cell_scaled_rx++;
+            }
+        }
     }
     void* puppet = pool == 5 ? reinterpret_cast<void*>(1) : partner_puppet(player);
     if (!puppet && pool != 5 && g_puppet_live_fix && C.puppet_of && C.puppet_of(player)) {
@@ -1207,6 +1365,12 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         g_bad_bone++; // the game indexes the model's bone array with it unchecked (CreateEffect 0xC150D0)
         if (g_log)
             H->log(M, SK_INFO, "effect: from %u dropped, bone %u not on its puppet here (id %08X)", player, key, id);
+        return;
+    }
+    if (!stop && !rivals_fx_visible(player, pool, puppet, xf)) {
+        g_rivals_fow_rx++;
+        if (g_log)
+            H->log(M, SK_INFO, "effect: from %u skipped, Rivals fog-of-war (id %08X pool %u)", player, id, pool);
         return;
     }
     if (!stop && game::mode_id() == modes::kCreature) {
@@ -1245,18 +1409,28 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             g_failed++; // the partner's game had no such effect (yet): nothing to stop
         }
     } else {
+        live_sync_world(game::mode_id(), C.world ? C.world() : 0); // VIS-01: drop stale g_live before reuse/create
         void* fx = nullptr;
         bool reused = false;
-        if (pool == 5 && game::mode_id() == modes::kSpace) {
-            if (void* existing = live_find_active(player, id)) {
-                fx = existing;
-                reused = true;
-                g_space_dedup++;
+        double t_now = now();
+        net::Vec3 req_pos{};
+        if (pool == 5) {
+            if (onto_own_ground(xf, agl))
+                g_ground_moved++;
+            const float* f = (const float*)(xf + 4);
+            req_pos = {f[0], f[1], f[2]};
+            if (game::mode_id() == modes::kSpace) {
+                if (Live* existing = live_find_space_dedup(player, id, req_pos, t_now)) {
+                    set_world_effect_transform(existing->fx, xf); // VIS-15: refresh transform on dedup hit
+                    existing->pos = req_pos;
+                    existing->at = t_now;
+                    fx = existing->fx;
+                    reused = true;
+                    g_space_dedup++;
+                }
             }
         }
         if (!fx) {
-            if (pool == 5 && onto_own_ground(xf, agl))
-                g_ground_moved++;
             fx = pool == 5 ? game::create_world_effect(id, xf)
                : pool == 3 ? game::create_creature_effect(puppet, (int)key, id)
                            : game::start_effect(puppet, ev);
@@ -1268,7 +1442,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             last.active = game::effect_active(fx);
             if (pool == 5) {
                 if (!reused)
-                    live_add(fx, now(), player, id);
+                    live_add(fx, t_now, player, id, req_pos);
                 if (g_watch_id && id == g_watch_id)
                     capture_watch(g_watch_rx_snap, fx);
                 // where the game put it (its transform at effect +0x9C, BUG-0608), else what was sent
@@ -1337,7 +1511,7 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
     g_tokens = 20.0;
     g_tokens_at = 0;
     g_sent = g_rx = g_played = g_stopped = g_skipped = g_failed = g_dropped = g_puppet_gone = 0;
-    g_far_rx = g_space_blocked_tx = g_space_blocked_rx = g_space_dedup = 0;
+    g_far_rx = g_space_blocked_tx = g_space_blocked_rx = g_space_dedup = g_rivals_fow_rx = g_cell_scaled_rx = 0;
     g_w_no_pos = g_w_relayed = g_w_far = g_w_seen = g_w_rate = 0;
     g_elsewhere_tx = g_elsewhere_rx = 0;
     g_w_foreign = g_w_foreign_near = g_rx_foreign = 0;
@@ -1397,6 +1571,24 @@ void on_session_end()
     g_live_n = 0;
 }
 LIFECYCLE_HOOK("effects.session", lifecycle::kSessionEnd, -78, [](const lifecycle::Ctx&) { on_session_end(); }, true); // C2 (BUG-1141): end_session
+// VIS-01: drop g_live and queued raw pointers immediately on world change (never Stop/Release freed effects)
+static void on_world_change(const lifecycle::Ctx&)
+{
+    q_clear();
+    world_sent_clear();
+    g_sent_n = 0;
+    g_live_dropped += (uint32_t)g_live_n;
+    g_live_n = 0;
+    g_watch_own_snap = WatchSnap{};
+    g_watch_rx_snap = WatchSnap{};
+    g_live_mode = game::mode_id();
+    g_live_world = C.world ? C.world() : 0;
+    g_live_init = true;
+    g_lload_n = 0;
+    g_lload_mode = g_live_mode;
+    g_lload_world = g_live_world;
+}
+LIFECYCLE_HOOK("effects.world", lifecycle::kWorldChange, -78, on_world_change, false);
 
 bool set_log(bool on)
 {
@@ -1594,8 +1786,8 @@ std::string status()
     snprintf(b, sizeof b, "effects elsewhere: not sent=%u not played=%u other_stages=%d space=%d stage_skipped=%u\n",
              g_elsewhere_tx, g_elsewhere_rx, (int)g_other_stages, (int)g_space, g_stage_skipped);
     s += b;
-    snprintf(b, sizeof b, "effects filters: creature_far=%u space_blocked_tx=%u space_blocked_rx=%u space_dedup=%u\n",
-             g_far_rx, g_space_blocked_tx, g_space_blocked_rx, g_space_dedup);
+    snprintf(b, sizeof b, "effects filters: creature_far=%u space_blocked_tx=%u space_blocked_rx=%u space_dedup=%u rivals_fow=%u cell_scaled=%u\n",
+             g_far_rx, g_space_blocked_tx, g_space_blocked_rx, g_space_dedup, g_rivals_fow_rx, g_cell_scaled_rx);
     s += b;
     snprintf(b, sizeof b,
              "effects foreign world: created=%u last=%08X queued=%u near=%u not played=%u known ids=%u\n",

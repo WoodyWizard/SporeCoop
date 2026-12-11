@@ -207,6 +207,46 @@ inline bool should_show_rival_stats(bool rivals_active, uint8_t viewer, uint8_t 
     return !rivals_active || viewer == target || rel == Relation::Ally;
 }
 
+// BUG-1797 (DESIGN-02): once a session/world has started, lock active and past stages in Rivals config
+// while allowing future stages to remain configurable for upcoming transitions.
+inline bool stage_locked_mid_session(Stage target, Stage cur_stage, bool session_started)
+{
+    if (!valid_stage(target))
+        return true;
+    if (!session_started)
+        return false;
+    if (!valid_stage(cur_stage))
+        return true;
+    return (uint8_t)target <= (uint8_t)cur_stage;
+}
+
+// BUG-1798 (DESIGN-07): Privacy filter for Influence event notices.
+// Buy, Protect, and SmoothOver are private to the actor; TurnAgainst notifies only the actor and targeted rival.
+inline bool should_receive_influence_event(InfluenceAction action, uint8_t actor, uint8_t rival_id, uint8_t recipient)
+{
+    if (!valid_player(recipient) || !valid_player(actor))
+        return false;
+    if (recipient == actor)
+        return true;
+    if (action == InfluenceAction::TurnAgainst && valid_player(rival_id) && recipient == rival_id)
+        return true;
+    return false;
+}
+
+// BUG-1798 (DESIGN-07): Only the owner or an allied peer may see exact NPC protection countdown seconds.
+inline bool should_show_protection_timer(uint8_t viewer, uint8_t owner, Relation rel)
+{
+    return viewer == owner || rel == Relation::Ally;
+}
+
+// BUG-1798 / CIV-12: Mask rival secondary resource (Civ/Space $wealth, Tribe food, Cell/Creature DNA)
+// for non-allied peers on the wire and in the Rivals scoreboard.
+inline float mask_rival_progress_secondary(bool rivals_active, uint8_t viewer, uint8_t target, Relation rel,
+                                           float secondary)
+{
+    return should_show_rival_stats(rivals_active, viewer, target, rel) ? secondary : 0.0f;
+}
+
 inline const char* stage_name(Stage s, bool ru = false)
 {
     switch (s) {
@@ -889,20 +929,31 @@ struct Race {
         return check_all_finished(remaining_active_players);
     }
 
-    // CORE-03 / BUG-1694: clear a departed slot's progress/rank so a newcomer reusing that slot never inherits them,
-    // without recycling #1 (once rank1_claimed is set, remaining finishers keep their original ranks).
+    // CORE-03 / BUG-1798 (DESIGN-11): clear a departed slot's progress/rank so a newcomer reusing that slot never
+    // inherits them; if the #1 winner disconnects during catch-up, promote remaining finishers (#2 -> #1, #3 -> #2)
+    // or reset rank1_claimed = false when no finished players remain so the next winner is never demoted to #2.
     void clear_player(uint8_t id)
     {
         if (!valid_player(id))
             return;
+        uint8_t cleared_rank = players[id].finish_rank;
         players[id] = PlayerProgress{};
         players[id].player_id = id;
+        if (cleared_rank == 1) {
+            for (int i = 0; i < kMaxPlayers; i++) {
+                if (players[i].finish_rank > 1)
+                    players[i].finish_rank--;
+            }
+        }
         uint8_t count = 0;
         uint8_t best_id = 255;
         uint8_t best_rank = 255;
+        bool has_rank1 = false;
         for (int i = 0; i < kMaxPlayers; i++) {
             if (players[i].finish_rank > 0) {
                 count++;
+                if (players[i].finish_rank == 1)
+                    has_rank1 = true;
                 if (players[i].finish_rank < best_rank) {
                     best_rank = players[i].finish_rank;
                     best_id = (uint8_t)i;
@@ -910,10 +961,12 @@ struct Race {
             }
         }
         finished_count = count;
+        rank1_claimed = has_rank1;
         if (winner == id)
             winner = best_id;
         if (finished_count == 0) {
             winner = 255;
+            rank1_claimed = false;
             catchup_active = false;
             catchup_ends_at = 0.0;
             catchup_remaining_secs = 0.0;
