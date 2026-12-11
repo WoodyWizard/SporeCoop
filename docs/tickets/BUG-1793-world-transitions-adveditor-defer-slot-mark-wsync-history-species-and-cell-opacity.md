@@ -8,7 +8,7 @@ reported: 2026-12-11
 source: Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (4fa2cad9) (GAW-06, GAW-13, GAW-14, GAW-15, GAW-16, GAW-17, GAW-18)
 role: both
 versions: 0.8.7.4
-fixed_in: unreleased
+fixed_in: 0.8.8
 branch: main
 commits: 2810c387
 tests: make test, adv_editor, adventure_duo, rivals_cell, rivals_history, old_species, creations_rejoin

@@ -8,7 +8,7 @@ reported: 2026-12-11
 source: Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (4fa2cad9) (TRIBE-01, TRIBE-02, TRIBE-05)
 role: both
 versions: 0.8.7.4
-fixed_in: unreleased
+fixed_in: 0.8.8
 branch: main
 commits: f7014190
 tests: make test, tribe_coop, tribe_play, chaos_tribe, rivals_tribe, rivals_tribe_wipe

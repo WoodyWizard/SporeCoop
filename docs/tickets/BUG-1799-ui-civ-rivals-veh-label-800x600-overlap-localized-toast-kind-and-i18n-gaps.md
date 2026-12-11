@@ -8,7 +8,7 @@ reported: 2026-12-11
 source: Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (4fa2cad9) (DESIGN-06, DESIGN-13, DESIGN-14, DESIGN-16)
 role: both
 versions: 0.8.7.4
-fixed_in: unreleased
+fixed_in: 0.8.8
 branch: main
 commits: 2810c387
 tests: make test, ui, rivals_core, rivals_civ

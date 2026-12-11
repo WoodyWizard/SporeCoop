@@ -8,7 +8,7 @@ reported: 2026-12-11
 source: Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (4fa2cad9) (LIVE-01 (space_coop FAIL), SPACE-01, SPACE-08, SPACE-13, SPACE-14)
 role: both
 versions: 0.8.7.4
-fixed_in: unreleased
+fixed_in: 0.8.8
 branch: main
 commits: f7014190
 tests: make test, space_coop, space_play, space_page, space_allies, rivals_space

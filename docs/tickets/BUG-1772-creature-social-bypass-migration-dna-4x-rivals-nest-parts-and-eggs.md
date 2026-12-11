@@ -8,7 +8,7 @@ reported: 2026-12-11
 source: Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (4fa2cad9) (EARLY-05, EARLY-06, EARLY-07, EARLY-09, EARLY-16)
 role: both
 versions: 0.8.7.4
-fixed_in: unreleased
+fixed_in: 0.8.8
 branch: main
 commits: f7014190
 tests: make test, creature, team, rivals_creature, rivals_editor_drama

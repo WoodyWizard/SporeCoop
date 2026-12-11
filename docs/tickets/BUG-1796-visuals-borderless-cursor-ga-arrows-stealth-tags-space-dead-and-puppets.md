@@ -8,7 +8,7 @@ reported: 2026-12-11
 source: Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (4fa2cad9) (VIS-07, VIS-08, VIS-09 (coop.cpp), VIS-10, VIS-14, VIS-22 (modes.cpp, puppets.cpp))
 role: both
 versions: 0.8.7.4
-fixed_in: unreleased
+fixed_in: 0.8.8
 branch: main
 commits: 2810c387, 32a8a87e
 tests: make test, smoke, adventure_duo, rivals_cell, rivals_creature, rivals_space

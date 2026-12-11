@@ -8,7 +8,7 @@ reported: 2026-12-11
 source: Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (4fa2cad9) (VIS-01, VIS-02 (effects.cpp), VIS-09 (effects.cpp), VIS-15, VIS-20, VIS-21)
 role: both
 versions: 0.8.7.4
-fixed_in: unreleased
+fixed_in: 0.8.8
 branch: main
 commits: 2810c387
 tests: make test, smoke, rivals_cell, rivals_creature, rivals_tribe, rivals_civ, rivals_space
