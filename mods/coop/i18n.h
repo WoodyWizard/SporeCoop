@@ -1512,6 +1512,17 @@ inline const Entry kStrings[] = {
     {"your game in ", "Ваша игра в ", "A játékod itt: ", "Tu partida en ", "你的存档位于 "},
     {"your new parts cost ", "Новые части стоили ", "Az új részek ára ", "Tus nuevas partes costaron ", "你的新部件花费了 "},
     {"your own progress in the old copy of ", "Ваш прогресс из старой копии мира ", "Saját haladásod a régi másolatban: ", "Tu progreso en la copia antigua de ", "你在旧副本中的个人进度: "},
+    {" waits: ", " ждёт: ", " várakozik: ", " espera: ", " 正在等待: "},
+    {" (host) is in City Planner, it is done when the host closes it",
+     " (хост) в Планировщике города, действие выполнится после закрытия",
+     " (szerver) a Várostervezőben van, bezárás után végrehajtódik",
+     " (anfitrión) está en el Planificador urbano, se aplicará al cerrarlo",
+     " (房主) 正在城市规划器中，关闭后将自动执行"},
+    {"your queued action expired while host was away",
+     "ваше отложенное действие устарело, пока хост отсутствовал",
+     "a sorba állított műveleted lejárt, amíg a szerver távol volt",
+     "tu acción en cola expiró mientras el anfitrión estaba ausente",
+     "房主离开期间，你排队的操作已过期"},
     {"zoom out to the galaxy view first", "сначала отдалите камеру до карты галактики", "előbb távolíts ki a galaxis nézetre", "aléjate primero a la vista galáctica", "请先缩小镜头至星系视图"},
 };
 

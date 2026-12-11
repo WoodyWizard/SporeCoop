@@ -4248,8 +4248,13 @@ std::string debug_state()
             s += "chat '" + sui::caption(D.chat_lines[i]) + "'\n";
     if (D.session)
         s += "session '" + sui::caption(D.session) + "'\n";
-    if (D.world)
-        s += "world '" + sui::caption(D.world) + "'\n";
+    if (D.world) {
+        // BUG-1805: refresh() returns early while F9 is closed, leaving stale text on D.world; read live world_line.
+        std::string wl = (!g_want_open && A.world_line) ? A.world_line() : sui::caption(D.world);
+        if (!g_want_open && wl.empty())
+            wl = g_status;
+        s += "world '" + wl + "'\n";
+    }
     if (D.creation)
         s += "creation '" + sui::caption(D.creation) + "'\n";
     if (D.lan_hdr)

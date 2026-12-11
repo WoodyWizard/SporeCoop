@@ -80,6 +80,8 @@ enum : uint16_t {
     // BUG-1419 (PR #216 by IltonBJSilva): the host's main thread is about to stand for long (an editor's first load:
     // 30-60 s on a busy PC), told just before; its guests wait up to kLongWaitMs for its packets, not the session's 30 s
     kWhyLongWait = 1u << 8,
+    // BUG-1802: Host is inside an in-stage City / Colony Planner (still in kCiv / kSpace, not a separate Editor mode)
+    kWhyPlanner = 1u << 9,
 };
 
 // what the host's game shows this frame (the game glue fills it: game::mode_id, busy.h readings, world::pause_reasons,
@@ -88,7 +90,8 @@ struct Reading {
     uint32_t mode = 0;
     bool menu = false;       // modes::kMenu (the galaxy menu)
     bool loading = false;    // kLoad, a mode switch pending or a load queued (busy.h kLoading)
-    bool editor = false;     // kEdit / kEditor
+    bool editor = false;     // kEdit / kEditor (or in-stage City / Colony Planner)
+    bool planner = false;    // in-stage City / Colony Planner (still in kCiv / kSpace, BUG-1802)
     bool time_stands = false; // cGameTimeManager +0x48 bit 0
     bool cinematic = false;  // cCinematicManager +0x2C
     bool modal_window = false; // a modal window of the game (UTFWin +0x82C)
@@ -129,6 +132,8 @@ inline Classified classify(const Reading& r)
     }
     if (r.editor) {
         c.state = State::Editor;
+        if (r.planner)
+            c.why |= kWhyPlanner;
         return c;
     }
     if (r.pause_menu_window) // (Cell: no time manager pause; the other stages count its reason below too)
@@ -215,22 +220,25 @@ inline bool decode(const uint8_t* p, size_t n, Msg& m)
 struct Announcer {
     static constexpr double kPauseHold = 1.0; // s an explicit pause must stand before it is told (BUG-1086)
     Classified sent;        // the last state told
+    uint32_t sent_mode = 0; // the last host mode told (BUG-1802: emit on kCiv planner -> kEditor mode change)
     bool told = false;      // something was told in this session
     double pending_since = 0; // the classified state differs from `sent` since (0: it does not)
     Classified pending;
+    uint32_t pending_mode = 0;
     uint16_t seq = 0;
     uint32_t sends = 0;
 
     // this frame's classified state; true when a message is due now (then *out is it)
     bool step(double now, const Classified& c, uint32_t mode, uint32_t world, Msg* out)
     {
-        bool same = c.state == sent.state && c.why == sent.why;
+        bool same = c.state == sent.state && c.why == sent.why && mode == sent_mode;
         if (told && same) {
             pending_since = 0;
             return false;
         }
-        if (!(c.state == pending.state && c.why == pending.why) || !pending_since) {
+        if (!(c.state == pending.state && c.why == pending.why && mode == pending_mode) || !pending_since) {
             pending = c;
+            pending_mode = mode;
             pending_since = now;
         }
         // a pause (and a caption stand) counts after kPauseHold; the end of one, and every other state, at once (the
@@ -240,6 +248,7 @@ struct Announcer {
             return false;
         // a short flicker of the caption bit alone is not worth a message when nothing else changed
         sent = c;
+        sent_mode = mode;
         told = true;
         pending_since = 0;
         if (out)
@@ -251,6 +260,7 @@ struct Announcer {
     Msg announce(const Classified& c, uint32_t mode, uint32_t world)
     {
         sent = c;
+        sent_mode = mode;
         told = true;
         pending_since = 0;
         sends++;
@@ -458,8 +468,8 @@ struct HeldPump {
     }
     // host, every tick: `active` (the stage runs now); the held commands of this world run once the stage ran
     // r.settle s again (a load, an editor: its world settles first). Returns how many ran.
-    template <class Run>
-    size_t tick(const Row& r, bool active, uint32_t world, double now, Run&& run)
+    template <class Run, class OnDrop>
+    size_t tick(const Row& r, bool active, uint32_t world, double now, Run&& run, OnDrop&& on_drop)
     {
         if (!active)
             return 0;
@@ -469,8 +479,13 @@ struct HeldPump {
         if (q.q.empty() || now - active_since <= r.settle)
             return 0;
         uint32_t before = q.run;
-        q.drain(world, now, run);
+        q.drain(world, now, run, on_drop);
         return q.run - before;
+    }
+    template <class Run>
+    size_t tick(const Row& r, bool active, uint32_t world, double now, Run&& run)
+    {
+        return tick(r, active, world, now, run, [](const net::HeldCommands::Cmd&, bool) {});
     }
     // guest: say "your command waits" now? (at most every kSayEvery s; only rows that say it)
     bool say_due(const Row& r, double now)

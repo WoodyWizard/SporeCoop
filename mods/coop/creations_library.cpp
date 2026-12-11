@@ -1006,8 +1006,8 @@ void library_tick(double now)
     load_from_disk();
     scan_own_creations(now);
 
-    // Queue at most one ImportPNG outside Present at a time
-    if (!g_import_queued && !g_state.due_imports(now).empty()) {
+    // Queue at most one ImportPNG outside Present at a time (BUG-1805: wait until mode_id != 0 / PostInit)
+    if (cur_mode != 0 && !g_import_queued && !g_state.due_imports(now).empty()) {
         g_import_queued = true;
         H->run_outside_frame(import_one_task, nullptr);
     }

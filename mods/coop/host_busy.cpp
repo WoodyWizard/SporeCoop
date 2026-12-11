@@ -151,9 +151,11 @@ static busy_model::Reading reading(double now)
     unsigned b = game_busy();
     r.menu = r.mode == modes::kMenu;
     r.loading = (b & busy::kLoading) != 0;
-    // BUG-1636 / BUG-1690: treat both Space Colony Planner and Civ City Planner as an in-stage editor busy state
-    r.editor = (b & busy::kEditor) != 0 ||
-               (g_space_planner_fix && (r.mode == modes::kSpace || r.mode == modes::kCiv) && civ::planner_open());
+    // BUG-1636 / BUG-1690 / BUG-1802: treat both Space Colony Planner and Civ City Planner as an in-stage editor
+    // busy state, distinguished by kWhyPlanner so entering Building/Vehicle Editor emits a fresh MSG_HOST_BUSY.
+    bool in_planner = g_space_planner_fix && (r.mode == modes::kSpace || r.mode == modes::kCiv) && civ::planner_open();
+    r.editor = (b & busy::kEditor) != 0 || in_planner;
+    r.planner = in_planner && (b & busy::kEditor) == 0;
     r.time_stands = (b & busy::kPaused) != 0;
     r.cinematic = (b & busy::kCinematic) != 0;
     r.modal_window = coop_ui::game_modal_up();
@@ -199,7 +201,8 @@ static void host_tick(double now)
     g_host_now = busy_model::classify(reading(now));
     busy_model::Msg m;
     if (g_ann.step(now, g_host_now, game::mode_id(), host_world_crc(), &m)) {
-        LOG("host busy: %s (why %04X) told the guests (seq %u, BUG-1142)", busy_model::state_name(m.state), m.why, m.seq);
+        LOG("host busy: %s (why %04X, mode %08X) told the guests (seq %u, BUG-1142)",
+            busy_model::state_name(m.state), m.why, m.mode, m.seq);
         if (g_sess.players().size() > 1)
             send_to(0xFF, m);
     }
@@ -301,11 +304,14 @@ static void guest_tick(double now)
     // disables Host pause waiting in Cell/Creature/Tribe/Civ Together stages.
     bool rivals_on = (g_mode == modes::kSpace && spaceext::rivals()) || rivals::active_in_mode(g_mode);
     busy_model::Act a = busy_model::act(stage, e, rivals_on);
-    // BUG-1690: in Civ (including Civ Rivals), Host opening City Planner freezes the shared Civ planet
-    // simulation; pause Guests synchronously and notify them until Host closes City Planner.
+    // BUG-1690 / BUG-1802: in Civ (including Civ Rivals), Host opening City Planner freezes the shared Civ planet
+    // simulation; pause Guests synchronously until Host closes City Planner or leaves Civ for an external Editor.
+    bool host_live_civ = true;
+    if (auto it = g_remotes.find(0); it != g_remotes.end() && !it->second.buf.empty() && it->second.buf.age(now) < 5.0)
+        host_live_civ = it->second.buf.latest().mode == modes::kCiv;
     bool civ_planner_wait = g_space_planner_fix && g_civ_fix && g_mode == modes::kCiv && g_view.heard &&
                             g_view.last.mode == modes::kCiv && g_view.last.state == busy_model::State::Editor &&
-                            in_host_world() && !game::leaving_stage();
+                            !g_host_away && host_live_civ && in_host_world() && !game::leaving_stage();
     // BUG-1670 / BUG-1789 (GAW-03): in Galactic Adventures Play Mode (kScenario), stage_epoch::index_of
     // returns -1; mirror Host's explicit Pause menu / P pause only when both peers are in the same active
     // co-op Play-mode adventure (not Edit Mode, not solo/unmatched GA, and GA co-op play_full enabled).

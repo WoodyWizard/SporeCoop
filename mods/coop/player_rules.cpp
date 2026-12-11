@@ -1085,7 +1085,11 @@ static void carry_rx(uint8_t kind, uint8_t from, net::Reader& r)
             g_hold_done++;
         } else {
             g_hold_nocopy++;
-            H->log(M, SK_WARN, "rules: player %u picked up a %08X at (%.1f %.1f %.1f): no copy held here (object %p, puppet %p)",
+            // BUG-1805: fruits and far-away pickups legitimately have no local physics copy; keep as SK_INFO.
+            bool quiet = noun == kFruitNoun || !pup || !game::avatar() ||
+                         net::dist(game::position(game::avatar()), p) > 40.0f;
+            H->log(M, quiet ? SK_INFO : SK_WARN,
+                   "rules: player %u picked up a %08X at (%.1f %.1f %.1f): no copy held here (object %p, puppet %p)",
                    player, noun, p.x, p.y, p.z, o, pup);
         }
     } else if (kind == K_DROP) {

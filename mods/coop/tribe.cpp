@@ -4002,8 +4002,8 @@ void make_npc_tribes(const uint8_t* p, size_t len, const std::vector<std::pair<n
         use_marker_at(hp); // BUG-0741
         net::Vec3 lp = tribe_pos(t);
         H->log(M, SK_INFO,
-               "tribe: the host's NPC tribe %u at (%.0f %.0f %.0f) is not in this game: made it (species %08X, archetype %d) at "
-               "%.1f m",
+               "tribe: the host's NPC tribe %u at (%.0f %.0f %.0f) is not in this game: made it (species %08X, archetype %d) "
+               "(%.1f m from host)",
                (unsigned)i, hp.x, hp.y, hp.z, k.instance, arch == 0xFF ? -1 : (int)arch, net::dist(lp, hp));
     }
     if (g_npc_tribe_tried.size() > 256)

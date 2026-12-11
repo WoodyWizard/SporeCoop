@@ -29,9 +29,11 @@
 // picks its creature in the co-op window first, BUG-1289; the editors come at its next arrival). Off: only the vote
 // path above.
 #include "coop_state.h"
+#include "civ.h"
 #include "civ_editors.h"
 #include "civ_rivals.h"
 #include "designs.h"
+#include "host_busy.h"
 #include "ship_editor_logic.h"
 #include "space_ext.h"
 #include "space_rivals.h"
@@ -160,6 +162,13 @@ static int g_modal_at_open = 0;              // its count when our editor was re
 static double g_unpause_due_at = -1;         // our editor returned to Civ at
 static int g_civ_state = -1;                 // cGameModeCiv +0xB4 at the last look (status)
 static unsigned g_unpaused, g_unpause_skipped;
+// BUG-1803: also watch regular Editor -> Civ returns (Host & Guest, e.g. Building/Vehicle Editor from City Planner):
+// if CivGame_EditorReturn reaches state 10 without reopening City Planner or a modal, resume leaked 0x4BF38A7 once.
+static bool g_last_stage_civ = false;
+static bool g_editor_from_civ = false;
+static int g_civ_modal_base = 0;
+static double g_gen_unpause_due_at = -1.0;
+static double g_gen_state10_since = -1.0;
 
 static int modal_pauses()
 {
@@ -171,13 +180,78 @@ static int modal_pauses()
 
 static void unpause_tick(double now)
 {
-    if (g_unpause_due_at < 0)
-        return;
-    if (game::mode_id() != modes::kCiv || now - g_unpause_due_at > 20.0) {
-        g_unpause_skipped++;
-        LOG("civ arrival: the Civ return's pause was not looked at (mode %08X, %.0f s, state %d, BUG-1323)",
-            game::mode_id(), now - g_unpause_due_at, g_civ_state);
+    uint32_t cur_mode = game::mode_id();
+    if (cur_mode == modes::kCiv) {
+        if (g_editor_from_civ) {
+            g_editor_from_civ = false;
+            if (g_unpause_fix && g_unpause_due_at < 0) {
+                g_gen_unpause_due_at = now;
+                g_gen_state10_since = -1.0;
+            }
+        }
+        g_last_stage_civ = true;
+        if (g_gen_unpause_due_at < 0 && g_unpause_due_at < 0 && !civ::planner_open() && !coop_ui::game_modal_up()) {
+            int cur = modal_pauses() - (host_busy::waiting() ? 1 : 0);
+            g_civ_modal_base = cur > 0 ? cur : 0;
+        }
+    } else if (cur_mode == modes::kEditor || cur_mode == modes::kEdit) {
+        if (g_last_stage_civ)
+            g_editor_from_civ = true;
+    } else if (cur_mode != modes::kLoad) {
+        g_last_stage_civ = false;
+        g_editor_from_civ = false;
+        g_gen_unpause_due_at = -1.0;
+        g_gen_state10_since = -1.0;
+    }
+
+    if (g_unpause_due_at >= 0) {
+        g_gen_unpause_due_at = -1.0;
+        g_gen_state10_since = -1.0;
+        if (cur_mode != modes::kCiv || now - g_unpause_due_at > 20.0) {
+            g_unpause_skipped++;
+            LOG("civ arrival: the Civ return's pause was not looked at (mode %08X, %.0f s, state %d, BUG-1323)",
+                cur_mode, now - g_unpause_due_at, g_civ_state);
+            g_unpause_due_at = -1;
+            return;
+        }
+        static uintptr_t civ_get = H->sym("SporeCoop::GameCiv_Get");
+        void* gc = civ_get ? skg::cdecl_call<void*>(civ_get) : nullptr;
+        if (!gc || !skg::readable((char*)gc + 0xB4, 4))
+            return;
+        g_civ_state = skg::field<int>(gc, 0xB4);
+        if (g_civ_state != 10)
+            return; // (its return still runs)
         g_unpause_due_at = -1;
+        int n = modal_pauses();
+        if (n <= g_modal_at_open)
+            return;
+        static uintptr_t tm_get = H->sym("Simulator::cGameTimeManager::Get"),
+                         resume = H->sym("Simulator::cGameTimeManager::Resume");
+        void* tm = tm_get ? skg::cdecl_call<void*>(tm_get) : nullptr;
+        if (!tm || !resume)
+            return;
+        skg::thiscall<int>(resume, tm, kModalPause);
+        g_unpaused++;
+        LOG("civ arrival: back from our own editor the Civ return left the game paused (0x4BF38A7 %d, %d before the editor): "
+            "resumed (BUG-1323)", n, g_modal_at_open);
+        return;
+    }
+
+    if (g_gen_unpause_due_at < 0)
+        return;
+    if (!g_unpause_fix || cur_mode != modes::kCiv || now - g_gen_unpause_due_at > 20.0) {
+        g_gen_unpause_due_at = -1.0;
+        g_gen_state10_since = -1.0;
+        return;
+    }
+    if (civ::planner_open()) {
+        // City Planner reopened cleanly after Editor return; planner owns the return transition.
+        g_gen_unpause_due_at = -1.0;
+        g_gen_state10_since = -1.0;
+        return;
+    }
+    if (coop_ui::game_modal_up() || world::cinematic_playing()) {
+        g_gen_state10_since = -1.0;
         return;
     }
     static uintptr_t civ_get = H->sym("SporeCoop::GameCiv_Get");
@@ -185,12 +259,25 @@ static void unpause_tick(double now)
     if (!gc || !skg::readable((char*)gc + 0xB4, 4))
         return;
     g_civ_state = skg::field<int>(gc, 0xB4);
-    if (g_civ_state != 10)
-        return; // (its return still runs)
-    g_unpause_due_at = -1;
-    int n = modal_pauses();
-    if (n <= g_modal_at_open)
+    if (g_civ_state != 10) {
+        g_gen_state10_since = -1.0;
         return;
+    }
+    int n = modal_pauses();
+    int effective = n - (host_busy::waiting() ? 1 : 0);
+    if (effective <= g_civ_modal_base) {
+        g_gen_unpause_due_at = -1.0;
+        g_gen_state10_since = -1.0;
+        return;
+    }
+    if (g_gen_state10_since < 0.0) {
+        g_gen_state10_since = now;
+        return;
+    }
+    if (now - g_gen_state10_since < 0.75)
+        return;
+    g_gen_unpause_due_at = -1.0;
+    g_gen_state10_since = -1.0;
     static uintptr_t tm_get = H->sym("Simulator::cGameTimeManager::Get"),
                      resume = H->sym("Simulator::cGameTimeManager::Resume");
     void* tm = tm_get ? skg::cdecl_call<void*>(tm_get) : nullptr;
@@ -198,8 +285,8 @@ static void unpause_tick(double now)
         return;
     skg::thiscall<int>(resume, tm, kModalPause);
     g_unpaused++;
-    LOG("civ arrival: back from our own editor the Civ return left the game paused (0x4BF38A7 %d, %d before the editor): "
-        "resumed (BUG-1323)", n, g_modal_at_open);
+    LOG("civ arrival: Editor -> Civ return leaked modal pause (0x4BF38A7 %d, base %d, planner=0, state=10): resumed (BUG-1803)",
+        n, g_civ_modal_base);
 }
 
 // session_glue (the host's vote ended on this guest): `editor` the editor of that vote, `mode` this game's stage
@@ -585,6 +672,9 @@ static void reset()
     g_late = g_late_checked = g_was_here = false; // BUG-1290: the next session's first arrival is looked at
     g_late_world = 0;
     g_unpause_due_at = -1; // BUG-1727: never carry stale unpause timer across sessions
+    g_gen_unpause_due_at = -1.0;
+    g_gen_state10_since = -1.0;
+    g_editor_from_civ = false;
     if (g_phase == kOpen && designs::g_own_offline_fix && g_fix)
         return; // BUG-1298: our open editor is followed to its end (civ_arrival_tick)
     g_phase = kNone;
@@ -594,7 +684,13 @@ static void reset()
 static size_t held() { return g_phase != kNone && g_phase != kDone ? 1 : 0; }
 SESSION_STATE("core.own_civ_arrival", &g_fix, reset, held);
 LIFECYCLE_HOOK("core.own_civ_arrival_world", lifecycle::kWorldChange, 0,
-               [](const lifecycle::Ctx&) { g_unpause_due_at = -1; }, false);
+               [](const lifecycle::Ctx&) {
+                   g_unpause_due_at = -1;
+                   g_gen_unpause_due_at = -1.0;
+                   g_gen_state10_since = -1.0;
+                   g_editor_from_civ = false;
+               },
+               false);
 
 // ---- BUG-1531: a guest of the shared nation opens its own spaceship editor after the Civ -> Space vote ----
 // On the host, capturing the last city triggers PlanetWon -> Launch -> EditorRequest(0x96B24187, tag 0x0116D51D)

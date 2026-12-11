@@ -16,7 +16,7 @@ namespace net {
 
 struct HeldCommands {
     static constexpr size_t kMax = 32;     // commands held at most (the oldest goes first)
-    static constexpr double kMaxAge = 120; // s: a command older than this is not run any more
+    static constexpr double kMaxAge = 600; // s: a command older than this is not run any more (BUG-1804: covers long editor visits)
     static constexpr double kSettle = 3;   // s in the stage before they run (right after a load its cities are not known)
     struct Cmd {
         uint8_t from;
@@ -36,20 +36,27 @@ struct HeldCommands {
         q.push_back({from, world, now, std::vector<uint8_t>(p, p + n)});
         held++;
     }
-    // the stage is back: run every command of this world not older than kMaxAge, in order
-    template <typename F>
-    void drain(uint32_t world, double now, F&& run_one)
+    // the stage is back: run every command of this world not older than kMaxAge, in order; on_drop(cmd, wrong_world)
+    template <typename F, typename OnDrop>
+    void drain(uint32_t world, double now, F&& run_one, OnDrop&& on_drop)
     {
         while (!q.empty()) {
             Cmd c = std::move(q.front());
             q.pop_front();
-            if (c.world != world || now - c.at > kMaxAge) {
+            bool wrong_world = c.world != world;
+            if (wrong_world || now - c.at > kMaxAge) {
                 dropped++;
+                on_drop(c, wrong_world);
                 continue;
             }
             run++;
             run_one(c);
         }
+    }
+    template <typename F>
+    void drain(uint32_t world, double now, F&& run_one)
+    {
+        drain(world, now, run_one, [](const Cmd&, bool) {});
     }
     void forget(uint8_t from)
     {

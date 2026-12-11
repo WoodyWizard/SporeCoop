@@ -776,9 +776,10 @@ Target read_target(net::Reader& r)
 
 static void say_host_away(const char* what); // BUG-0693
 bool local_play();
+static bool host_holding_cmds() { return local_play() || host_busy::waiting(); }
 void send_cmd(net::Writer& w)
 {
-    if (local_play())
+    if (host_holding_cmds())
         say_host_away("your command");
     C.sess->send_reliable_to(0, net::MSG_CIV_CMD, w);
     g_n.cmds_sent++;
@@ -904,12 +905,17 @@ static void say_host_away(const char* what)
     double t = H ? H->time_seconds() : 0;
     if (!g_fix_cmd_hold || !C.feed || !g_held.say_due(held_row(), t))
         return;
-    C.feed(std::string(what) + " waits: " + C.sess->name_of(0) + " (host) is away, it is done when the host is back");
+    if (!local_play() && host_busy::waiting())
+        C.feed(std::string(what) + i18n::tr(" waits: ", " ждёт: ") + C.sess->name_of(0) +
+               i18n::tr(" (host) is in City Planner, it is done when the host closes it",
+                        " (хост) в Планировщике города, действие выполнится после закрытия"));
+    else
+        C.feed(std::string(what) + " waits: " + C.sess->name_of(0) + " (host) is away, it is done when the host is back");
 }
 
 void request_buy(void* city, int loco)
 {
-    if (local_play())
+    if (host_holding_cmds())
         say_host_away("your purchase");
     net::Writer w;
     w.u8(CMD_BUY);
@@ -2062,7 +2068,7 @@ static void SK_THISCALL h_VehicleRemove(void* v, int refund)
     if (g_fix_sell_vehicle && !g_applying && is_guest() && active() && v &&
         ((refund && from_world_ui) || from_planner_drop)) {
         if (GvRef it = gv_of(v); it && civlogic::owns(it.g->owner, C.sess->my_id())) {
-            if (local_play())
+            if (host_holding_cmds())
                 say_host_away("selling your vehicle");
             net::Writer w;
             w.u8(civ_rivals_logic::kCmdSellVehicle);
@@ -2496,7 +2502,7 @@ static void SK_THISCALL h_CityBuy(void* city, uint32_t pol, float price)
                                 "этого города нет в игре хоста: покупка отменена"));
             return;
         }
-        if (local_play())
+        if (host_holding_cmds())
             say_host_away("your purchase of the city");
         net::Writer w;
         w.u8(6 /* CMD_BUYCITY */);
@@ -4111,14 +4117,26 @@ void tick(double now)
     prune_gone();
     species_tick(now); // WP-C1 (BUG-1273)
     g_cmd_world = modes::current_world();
-    // BUG-0693 / BUG-1690: commands that came while away or while Host City Planner paused Civ run once settled
-    g_held.tick(held_row(), !planner_open(), modes::current_world(), now, [now](const net::HeldCommands::Cmd& c) {
-        g_host_away_handover_until = std::max(g_host_away_handover_until, now + 15.0);
-        net::Reader r(c.bytes.data(), c.bytes.size());
-        H->log(M, SK_INFO, "civ: a command of player %u held while away runs now", c.from);
-        if (!host_handle_extra_cmd(c.from, r))
-            host_command(c.from, r);
-    });
+    // BUG-0693 / BUG-1690 / BUG-1804: commands that came while away or while Host City Planner paused Civ run once settled
+    std::unordered_set<uint8_t> expired_notified;
+    g_held.tick(
+        held_row(), !planner_open(), modes::current_world(), now,
+        [now](const net::HeldCommands::Cmd& c) {
+            g_host_away_handover_until = std::max(g_host_away_handover_until, now + 15.0);
+            net::Reader r(c.bytes.data(), c.bytes.size());
+            H->log(M, SK_INFO, "civ: a command of player %u held while away runs now", c.from);
+            if (!host_handle_extra_cmd(c.from, r))
+                host_command(c.from, r);
+        },
+        [now, &expired_notified](const net::HeldCommands::Cmd& c, bool wrong_world) {
+            H->log(M, SK_INFO, "civ: dropped held command of player %u (%s, age %.0f s, BUG-1804)",
+                   (unsigned)c.from, wrong_world ? "world changed" : "expired", now - c.at);
+            if (!wrong_world && C.sess && expired_notified.insert(c.from).second) {
+                net::Writer nw;
+                nw.str8("your queued action expired while host was away");
+                C.sess->send_reliable_to(c.from, net::MSG_NOTICE, nw);
+            }
+        });
     if (is_host()) {
         host_drain_held_planner_syncs();
         host_tick(now);
@@ -5645,6 +5663,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             uint8_t cmd = peek.u8();
             if (cmd != civlogic::kCmdSpacePlannerSync && cmd != civ_rivals_logic::kCmdPlannerSync) {
                 g_held.hold(held_row(), from, r.cur(), r.left(), g_cmd_world, H->time_seconds());
+                H->log(M, SK_INFO, "civ: holding command %u of player %u while host City Planner is open (queued=%u, BUG-1804)",
+                       (unsigned)cmd, (unsigned)from, (unsigned)g_held.q.q.size());
                 return;
             }
         }

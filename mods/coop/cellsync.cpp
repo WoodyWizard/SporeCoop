@@ -293,7 +293,8 @@ CALL_GUARD("cellsync.guest_attack", g_in_guest_attack); // BUG-1047
 // Off: 0.7.9.
 bool g_fix_eat_once = true;
 COOP_FIX("cell.eat_once", "BUG-0636", g_fix_eat_once, "cell: a cell the guest ate is not mirrored again from a state sent before the host removed it (it was eaten twice)");
-cell_logic::Once g_eaten(5.0);
+// BUG-0636 / BUG-1805: keep eaten tombstone 2.5 s (>10x RTT, shorter than sync-check's 3.0 s recheck interval).
+cell_logic::Once g_eaten(2.5);
 cell_logic::Once g_chunk_cd(0.35);     // BUG-1686: rate-limit repeated chunk bites on a mirror
 cell_logic::Once g_chunk_killed(2.0);  // BUG-1686: tombstone mirror after lethal chunk bite until host removes it
 std::unordered_map<uint32_t, uint32_t> g_gone_sends; // tests: ACT_GONE sends per host index (last 512)
@@ -2384,8 +2385,12 @@ std::vector<syncdbg::Entry> sync_entries()
     };
     if (is_host()) {
         for_each_cell([&](uint8_t* c, uint32_t idx) {
-            if (!modes::cell_is_puppet(c) && !is_mate_copy(idx)) // BUG-1246: a guest's mate is its own game's
-                entry(c, idx);
+            if (modes::cell_is_puppet(c) || is_mate_copy(idx) || !F<void*>(c, kRes)) // BUG-1246, BUG-1805
+                return;
+            net::Vec3 p = pos_of(c);
+            if (g_fix_finite && !pose_finite(p, F<float>(c, kVel), F<float>(c, kVel + 4), F<float>(c, kSize)))
+                return;
+            entry(c, idx);
         });
     } else {
         for (auto& [h, m] : g_mirrors)

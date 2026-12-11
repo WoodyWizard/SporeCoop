@@ -52,7 +52,7 @@ RE_ADDR_USED = re.compile(
 )
 RE_HITCH = re.compile(r'perf:\s*hitch (\d+) ms \(([^)]+)\)')
 RE_TRACE = re.compile(
-    r'trace:\s*(host|guest)\s+id=(\d+)\s+players=(\d+)\s+(.+?)\s+world=([0-9A-Fa-f]{8})\b(.*)'
+    r'trace:\s*(host|guest)\s+id=(\d+)\s+players=(\d+)\s+(.+?)\s+world=([0-9A-Fa-f]{8}|-)(?=\s|$)(.*)'
 )
 RE_VERSION = re.compile(r'(?:version=coop\s+|loaded coop v|SporeCoop\s+)([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?)')
 RE_CIV_SUMMARY = re.compile(r'civ\((host|guest)\):\s*(.+)')
@@ -194,7 +194,7 @@ def analyze_single_log(label, path):
             info['cutoffs'].append(f'L{idx}: {line[:200]}')
 
         ms = RE_SKIPPED_MODEL.search(line)
-        if ms and len(info['skipped_models']) < 25:
+        if ms and ': made it' not in line and len(info['skipped_models']) < 25:
             info['skipped_models'].append(f'L{idx}: {line[:200]}')
 
         mg = RE_GUARDED.search(line)
@@ -327,8 +327,16 @@ def analyze_single_log(label, path):
         blocks = [s[2] for s in samples if s[2] >= 0]
         min_block = min(blocks) if blocks else -1
         drop_mb = start_free - end_free
-        # Skip sample[0] (pre-planet boot baseline ~4000 MB) when checking steady-state leaks.
-        steady_base = samples[1][0] if len(samples) >= 4 else start_free
+        # Skip early boot and planet-load warmup samples when checking steady-state memory leaks
+        # (sample[0] is pre-planet ~4000 MB; sample[1..2] can still be mid-load before planet textures settle).
+        if len(samples) >= 6:
+            steady_base = samples[3][0]
+        elif len(samples) >= 5:
+            steady_base = samples[2][0]
+        elif len(samples) >= 4:
+            steady_base = samples[1][0]
+        else:
+            steady_base = start_free
         steady_drop_mb = steady_base - end_free
         info['mem_summary'] = {
             'start_free_mb': start_free,
@@ -399,7 +407,11 @@ def analyze_log_files(log_map):
 
     stages = {lbl: d['last_stage'] for lbl, d in per_player.items() if d['last_stage']}
     all_space = bool(stages) and all(s == 'Space' for s in stages.values())
-    worlds = {lbl: d['last_world'] for lbl, d in per_player.items() if d['last_world'] and d['last_world'] != 'BDBE3B52'}
+    worlds = {
+        lbl: d['last_world']
+        for lbl, d in per_player.items()
+        if d['last_world'] and d['last_world'] not in ('BDBE3B52', '-')
+    }
     if not all_space and len(set(worlds.values())) > 1:
         cross_flags.append(f'Final active world IDs differ across peers: {worlds}')
 

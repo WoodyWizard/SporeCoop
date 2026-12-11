@@ -362,6 +362,30 @@ def test_mcp_protocol_and_tools():
         assert ai_playtest.main(['--audit-logs', audit_dir, '--mock']) == 0
         assert os.path.isfile(os.path.join(audit_dir, 'log_audit.md'))
 
+        # BUG-1806: Space world=- updates last_stage, 6-sample boot+load plateau is not a leak,
+        # and Tribe NPC spawn info ('is not in this game: made it') is not counted as skipped_models.
+        space_dir = os.path.join(tmp, 'audit_space_ok', 'game_logs')
+        os.makedirs(space_dir, exist_ok=True)
+        for lbl, role, pid in (('host', 'host', 0), ('guest1', 'guest', 1)):
+            with open(os.path.join(space_dir, f'{lbl}.log'), 'w', encoding='utf-8') as f:
+                f.write(
+                    f'12:00:01.000 [INF] coop: loaded coop v0.8.8.1 (gen 1)\n'
+                    f'12:00:05.000 [INF] coop: perf: fps avg 60 min 55 | address space 4000 of 4095 MB free, largest free block 2000 MB | Menu\n'
+                    f'12:01:05.000 [INF] coop: perf: fps avg 60 min 55 | address space 3636 of 4095 MB free, largest free block 1800 MB | Space\n'
+                    f'12:02:05.000 [INF] coop: perf: fps avg 60 min 55 | address space 3300 of 4095 MB free, largest free block 1600 MB | Space\n'
+                    f'12:03:05.000 [INF] coop: perf: fps avg 60 min 55 | address space 3240 of 4095 MB free, largest free block 1550 MB | Space\n'
+                    f'12:04:05.000 [INF] coop: perf: fps avg 60 min 55 | address space 3220 of 4095 MB free, largest free block 1520 MB | Space\n'
+                    f'12:05:05.000 [INF] coop: perf: fps avg 60 min 55 | address space 3200 of 4095 MB free, largest free block 1500 MB | Space\n'
+                    f'12:05:10.000 [INF] coop: tribe: the host\'s NPC tribe 1 at (1 2 3) is not in this game: made it (species 12345678, archetype 0) (0.0 m from host)\n'
+                    f'12:05:15.000 [INF] coop: trace: {role} id={pid} players=2 Loading world=4A30CE10 \'Test.spo\'\n'
+                    f'12:05:25.000 [INF] coop: trace: {role} id={pid} players=2 Space world=- \'Test.spo\' (galaxy)\n'
+                )
+        sp_audit, _ = log_audit.audit_directory(os.path.join(tmp, 'audit_space_ok'), run_llm=False)
+        assert sp_audit['total_flags'] == 0, f'unexpected Space audit flags: {sp_audit}'
+        assert sp_audit['per_player']['host']['last_stage'] == 'Space'
+        assert sp_audit['per_player']['guest1']['last_stage'] == 'Space'
+        assert len(sp_audit['per_player']['host']['skipped_models']) == 0
+
         # 9. Visual & frame-pair auditor (black frame, frozen streak, host-vs-guest contact sheet)
         if visual_audit.HAS_PIL:
             from PIL import Image as _PILImage

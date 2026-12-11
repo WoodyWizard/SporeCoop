@@ -2872,9 +2872,14 @@ void support_init()
         for (auto& [id, r] : g_remotes) {
             if (r.echo)
                 continue;
+            // BUG-1804: non-allied rival RTS cursors are hidden for fog-of-war privacy (puppets.cpp BUG-1692),
+            // so exclude them from sync-check player comparisons too (allied rivals are still compared).
+            bool rival_cursor_hidden = (g_mode == modes::kCiv || g_mode == modes::kTribe) &&
+                                       rivals::active_in_mode(g_mode) && !rivals::allied(g_sess.my_id(), id);
             if (r.buf.empty() || r.buf.age(now) >= 5.0 || (r.buf.latest().flags & net::PF_DEAD) ||
                 !(r.buf.latest().flags & net::PF_IN_WORLD) ||
-                modes::rts_marker_moving(r.puppet_adapter, puppet_now(r), kCursorStill))
+                modes::rts_marker_moving(r.puppet_adapter, puppet_now(r), kCursorStill) ||
+                rival_cursor_hidden)
                 v.push_back(id);
         }
         return v;

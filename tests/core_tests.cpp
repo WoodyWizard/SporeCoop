@@ -629,7 +629,20 @@ static void busy_announcer()
     CHECK(!a.step(3.0, p, 1, 2, &m));
     CHECK(!a.step(3.5, none, 1, 2, &m));
     // an editor at once (the guests keep their own 4 s wait)
-    CHECK(a.step(4.0, Classified{State::Editor, 0}, 1, 2, &m) && m.state == State::Editor);
+    CHECK(a.step(4.0, Classified{State::Editor, 0}, 0x1654C04, 2, &m) && m.state == State::Editor && m.mode == 0x1654C04);
+    // BUG-1802: mode change (Civ City Planner -> Building Editor) must emit even if state & why are identical
+    CHECK(a.step(4.1, Classified{State::Editor, 0}, 0xDBDBA1, 2, &m) && m.state == State::Editor && m.mode == 0xDBDBA1);
+    CHECK(!a.step(4.2, Classified{State::Editor, 0}, 0xDBDBA1, 2, &m));
+    // BUG-1802: classify() tags in-stage planner with kWhyPlanner
+    {
+        Reading pr;
+        pr.mode = 0x1654C04;
+        pr.editor = true;
+        pr.planner = true;
+        Classified pc = classify(pr);
+        CHECK(pc.state == State::Editor && (pc.why & kWhyPlanner) != 0);
+        CHECK(a.step(4.3, pc, 0x1654C04, 2, &m) && m.mode == 0x1654C04 && (m.why & kWhyPlanner) != 0);
+    }
     // a guest that joins now gets the state as last told
     Msg j = a.current(1, 2);
     CHECK(j.state == State::Editor && j.seq == a.seq);

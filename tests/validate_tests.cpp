@@ -72,11 +72,21 @@ static void test_held_cmds()
     h.drain(5, 20.0, [&](const HeldCommands::Cmd& c) { ran.push_back(c.bytes[0]); });
     CHECK(ran.size() == 2 && ran[0] == 2 && ran[1] == 3 && h.q.empty() && h.run == 2);
     h.push(1, a, sizeof a, 5, 0.0);   // another world when back: dropped
-    h.push(1, a, sizeof a, 6, 0.0);   // too old: dropped
-    h.push(3, b, sizeof b, 6, 100.0); // the same world, in time: runs
+    h.push(1, a, sizeof a, 6, 0.0);   // too old: dropped (past kMaxAge)
+    h.push(2, a, sizeof a, 6, 300.0); // BUG-1804: 5-min editor visit still runs (within kMaxAge = 600 s)
+    h.push(3, b, sizeof b, 6, HeldCommands::kMaxAge - 20.0); // the same world, in time: runs
     ran.clear();
-    h.drain(6, 150.0, [&](const HeldCommands::Cmd& c) { ran.push_back(c.from); });
-    CHECK(ran.size() == 1 && ran[0] == 3 && h.dropped == 2);
+    int drop_world = 0, drop_age = 0;
+    h.drain(
+        6, HeldCommands::kMaxAge + 30.0,
+        [&](const HeldCommands::Cmd& c) { ran.push_back(c.from); },
+        [&](const HeldCommands::Cmd&, bool wrong_world) {
+            if (wrong_world)
+                drop_world++;
+            else
+                drop_age++;
+        });
+    CHECK(ran.size() == 2 && ran[0] == 2 && ran[1] == 3 && h.dropped == 2 && drop_world == 1 && drop_age == 1);
     for (int i = 0; i < 40; i++)
         h.push(1, a, sizeof a, 1, 0.0);
     CHECK(h.q.size() == HeldCommands::kMax && h.dropped == 2 + 8);
