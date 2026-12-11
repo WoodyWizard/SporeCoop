@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <map>
 
+#include "call_guard.h"
 #include "coop_ui.h"
 #include "fixes.h"
 #include "settings.h"
@@ -162,12 +163,12 @@ static void on_slot_replaced(const std::string& dir)
 static bool g_rivals;
 static std::map<uint16_t, Relation> g_rel; // (low id << 8 | high id) -> relation
 
-// BUG-1680: scope Space Rivals flag to Space stage (or Space editors/GA via space_open()) so visiting
-// Space Rivals never leaks into Cell, Creature, Tribe, or Civ Together worlds.
+// BUG-1680 / BUG-1732: scope Space Rivals flag and relations to Space stage (or Space editors/GA via space_open())
+// so visiting Space Rivals never leaks into Cell, Creature, Tribe, or Civ Together worlds.
 bool rivals() { return g_rivals && (game::mode_id() == modes::kSpace || space_open()); }
 Relation relation(uint8_t a, uint8_t b)
 {
-    if (!g_rivals || a == b)
+    if (!rivals() || a == b)
         return Relation::Ally;
     auto it = g_rel.find(a < b ? (uint16_t)(a << 8 | b) : (uint16_t)(b << 8 | a));
     return it == g_rel.end() ? Relation::Neutral : it->second;
@@ -195,6 +196,43 @@ void send(uint8_t kind, const net::Writer& body)
     else
         C->sess->send_reliable_to(0, net::MSG_SPACE, w);
 }
+
+void send_unreliable(uint8_t kind, const net::Writer& body)
+{
+    if (!connected())
+        return;
+    net::Writer w;
+    w.u8(kind);
+    w.u8(C->sess->my_id());
+    w.raw(body.data.data(), body.data.size());
+    if (C->sess->role() == net::Role::Host) {
+        for (const auto& pl : C->sess->players())
+            if (pl.id != 0)
+                C->sess->send_unreliable_to(pl.id, net::MSG_SPACE, w);
+    } else {
+        C->sess->send_unreliable_to(0, net::MSG_SPACE, w);
+    }
+}
+
+void send_to(uint8_t peer, uint8_t kind, const net::Writer& body)
+{
+    if (!connected())
+        return;
+    net::Writer w;
+    w.u8(kind);
+    w.u8(C->sess->my_id());
+    w.raw(body.data.data(), body.data.size());
+    if (C->sess->role() == net::Role::Host) {
+        if (peer != 0)
+            C->sess->send_reliable_to(peer, net::MSG_SPACE, w);
+    } else {
+        C->sess->send_reliable_to(0, net::MSG_SPACE, w);
+    }
+}
+
+static int g_remote_action_depth = 0;
+CALL_GUARD_DEPTH("spaceext.remote_action_depth", g_remote_action_depth);
+int& remote_action_depth() { return g_remote_action_depth; }
 
 void init_all(const SkHost* h, SkMod* m, const spacecoop::Ctx* c)
 {

@@ -11,6 +11,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <vector>
@@ -250,6 +251,32 @@ inline const char* social_kind_name(uint32_t key)
     case 4: return "Pose";
     default: return "";
     }
+}
+
+// BUG-1712 (CRE-28): Encode social meter progress (score, needed) into two wire bytes (done, needed)
+// without independent clamping to 255, which previously corrupted high-tier Alphas (needed=300..350 -> 255/255 at 25.5).
+inline void encode_progress_bytes(float score, float needed, bool won, uint8_t& out_done, uint8_t& out_needed)
+{
+    int n_raw = std::max(1, (int)std::lround(needed * 10.f));
+    int d_raw = std::clamp((int)std::lround(score * 10.f), 0, n_raw);
+    if (n_raw <= 255) {
+        out_needed = (uint8_t)n_raw;
+        out_done = won ? out_needed : (uint8_t)std::min(d_raw, std::max(0, n_raw - 1));
+        return;
+    }
+    out_needed = 255;
+    if (won) {
+        out_done = 255;
+        return;
+    }
+    int scaled = (int)std::lround((double)d_raw * 255.0 / (double)n_raw);
+    out_done = (uint8_t)std::clamp(scaled, 0, 254);
+}
+
+// BUG-1712 (CRE-30): Validate Guest K_RESULT DNA payload (reject NaN/Inf/negative/oversized).
+inline bool sane_result_dna(float dna)
+{
+    return std::isfinite(dna) && dna >= 0.f && dna < 10000.f;
 }
 
 } // namespace social_logic

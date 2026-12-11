@@ -95,6 +95,41 @@ static bool g_mirror_grow_fix = true;
 COOP_FIX("tribe.mirror_grow", "BUG-0857", g_mirror_grow_fix, "tribe: a guest's mirror of a baby member grows up when the host's member does, also when it was made later than the host's baby");
 uint32_t g_mirrors_grown;
 
+static std::vector<std::pair<uint16_t, game::LiveRef>> g_pending_mirror_grows;
+static bool g_mirror_grow_queued = false;
+LIFECYCLE_STATE(
+    "tribe.mirror_grows", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] {
+        g_pending_mirror_grows.clear();
+        g_mirror_grow_queued = false;
+    },
+    []() -> size_t { return g_pending_mirror_grows.size(); });
+
+static void flush_mirror_grows_task(void*)
+{
+    g_mirror_grow_queued = false;
+    if (game::mode_id() != modes::kTribe) {
+        g_pending_mirror_grows.clear();
+        return;
+    }
+    auto list = std::move(g_pending_mirror_grows);
+    g_pending_mirror_grows.clear();
+    for (const auto& item : list) {
+        uint16_t id = item.first;
+        const auto& ref = item.second;
+        if (!game::alive(ref) || game::is_dead(ref.p) || !skg::readable(ref.p, 4))
+            continue;
+        uintptr_t vt = *(const uintptr_t*)ref.p;
+        if (vt < 0x10000u || !skg::readable((const void*)vt, 0x7C))
+            continue;
+        if (F<uint8_t>(ref.p, kAgeOff) != 0)
+            continue;
+        vcall<void>(ref.p, 0x78 / 4); // BUG-0857 / BUG-1720: GrowUp outside SK_EV_FRAME
+        g_mirrors_grown++;
+        MIRROR_LOG("tribe: mirror #%u grew up with the host's member (BUG-0857)", id);
+    }
+}
+
 void* spawn_member(void* t, uint8_t age, uint8_t owner)
 {
     if (player_tribe_out(t)) {
@@ -102,7 +137,7 @@ void* spawn_member(void* t, uint8_t age, uint8_t owner)
         g_spawn_fail = "the player tribe is out (tribe.gameover guard: no member with health, input lock up)";
         return nullptr;
     }
-    birth_begin(t, owner); // BUG-1299: born in its owner's line species
+    ScopedBirth birth(t, owner); // BUG-1299 / BUG-1719: RAII + lend-ledger guard around SpawnMember/CreateCitizen
     // SpawnMember (vt 0x98) returns null at the population cap: then create + add directly
     void* c = vcall<void*>(t, 0x98 / 4, (int)age);
     if (!c) {
@@ -112,7 +147,7 @@ void* spawn_member(void* t, uint8_t age, uint8_t owner)
         else
             g_spawn_fail = "the game made no citizen (SpawnMember and CreateCitizen null)";
     }
-    birth_end({c});
+    birth.finish({c});
     return c;
 }
 
@@ -177,11 +212,15 @@ void guest_state(net::Reader& r)
     if (!g_guest.snap.begin(cycle, chunk, chunks))
         return; // a bad header or a late chunk of an older cycle
     auto cut = [] { g_guest.snap.end(false); }; // a chunk read only in part counts for nothing
+    auto v3_ok = [](const net::Vec3& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
     std::vector<std::pair<net::Vec3, bool>> htribes;
     for (int i = 0; i < nt && r.ok(); i++) {
         net::Vec3 p;
         p.x = r.f32(); p.y = r.f32(); p.z = r.f32();
-        htribes.push_back({p, r.u8() != 0});
+        bool is_pt = r.u8() != 0;
+        if (!v3_ok(p)) // BUG-1718: reject non-finite host tribe coordinates
+            return cut();
+        htribes.push_back({p, is_pt});
     }
     if (!r.ok())
         return cut();
@@ -236,6 +275,10 @@ void guest_state(net::Reader& r)
         m.hp = r.f32();
         if (!r.ok())
             return cut();
+        // BUG-1718: Skip member entries carrying non-finite pos, rot, or hp so NaN never poisons SnapshotBuffer or transforms.
+        bool rot_ok = std::isfinite(m.rot.x) && std::isfinite(m.rot.y) && std::isfinite(m.rot.z) && std::isfinite(m.rot.w);
+        if (!v3_ok(m.pos) || !rot_ok || !std::isfinite(m.hp))
+            continue;
         if (!g_test_gone.empty() && g_test_gone.count(id))
             continue; // tests (BUG-1522): the host's state as if it no longer had this member
         g_guest.snap.saw(id);
@@ -274,10 +317,23 @@ void guest_state(net::Reader& r)
             g.air = false;
             c = nullptr;
         }
-        if (c && tribe_logic::grow_up(g_mirror_grow_fix, m.age, m.body, F<uint8_t>(c, kAgeOff), game::is_dead(c))) {
-            vcall<void>(c, 0x78 / 4); // BUG-0857: the citizen's own GrowUp (vt 0x78, plain ret)
-            g_mirrors_grown++;
-            MIRROR_LOG("tribe: mirror #%u grew up with the host's member (BUG-0857)", id);
+        if (c && tribe_logic::grow_up(g_mirror_grow_fix, m.age, m.body, F<uint8_t>(c, kAgeOff), game::is_dead(c)) && H) {
+            // BUG-1720: Defer cCreatureCitizen::GrowUp outside SK_EV_FRAME with LiveRef validation.
+            game::LiveRef ref = game::live_ref(c, kMemberNoun);
+            if (ref) {
+                bool dup = false;
+                for (const auto& item : g_pending_mirror_grows)
+                    if (item.second.p == ref.p && item.second.serial == ref.serial) {
+                        dup = true;
+                        break;
+                    }
+                if (!dup && g_pending_mirror_grows.size() < 64)
+                    g_pending_mirror_grows.push_back({id, ref});
+                if (!g_mirror_grow_queued) {
+                    g_mirror_grow_queued = true;
+                    H->run_outside_frame(flush_mirror_grows_task, nullptr);
+                }
+            }
         }
         if (!tribe_logic::make_mirror(c != nullptr, m.body, g_join_body_fix)) // (no new mirror for a body before BUG-0665)
             continue;

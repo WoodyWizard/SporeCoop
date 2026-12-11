@@ -888,6 +888,30 @@ int main()
         std::string shown = format_player_nest_row("Ally", false, "Sporeling", 120.0f, 1, false);
         assert(shown.find("120 m") != std::string::npos);
     }
+    // BUG-1711 (CRE-22, CRE-23, CRE-35): preserved nest protection, brain scale rescaling, raised kMaxReportedParts
+    {
+        assert(kPreservedNestOwner == 254);
+        assert(!allow_creature_damage(true, true, 0, kPreservedNestOwner, TargetKind::PlayerFamily, true));
+        assert(!allow_creature_damage(true, false, 1, kPreservedNestOwner, TargetKind::PlayerFamily, false));
+        assert(std::fabs(brain_scale_factor(0) - 1.0f) < 1e-5f);
+        assert(std::fabs(brain_scale_factor(4) - 1.4f) < 1e-5f);
+        assert(std::fabs(rescale_rival_family_scale(1.4f, 0, 4) - 1.0f) < 1e-4f);
+        assert(std::fabs(rescale_rival_family_scale(1.0f, 3, 0) - 1.3f) < 1e-4f);
+
+        assert(kMaxReportedParts == 255);
+        ProgressMsg pm{};
+        pm.brain_level = 2;
+        pm.dna = 100.f;
+        pm.evo_bar = 50.f;
+        for (uint32_t i = 1; i <= 120; ++i)
+            pm.parts.push_back({i, i + 1000});
+        pm.parts_total = (uint16_t)pm.parts.size();
+        net::Writer w;
+        write_progress(w, pm);
+        net::Reader r(w.data.data(), w.data.size());
+        ProgressMsg out{};
+        assert(read_progress(r, out) && out.parts.size() == 120);
+    }
     std::printf("creature_rivals_tests: all passed\n");
     return 0;
 }

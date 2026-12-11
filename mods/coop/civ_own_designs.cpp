@@ -189,8 +189,8 @@ static void reconcile(void* o, uint8_t owner, uint32_t did, bool building)
         r.building = building;
         memcpy(r.orig, mk, 12);
         auto hb = building ? g_bld_rekeyed.find(o) : g_bld_rekeyed.end();
-        if (hb != g_bld_rekeyed.end() && hb->second.ours == mk[0]) // a guest: the host's design under a key of ours
-            memcpy(r.orig, hb->second.orig, 12);                     // (BUG-0670): its culture key is the host's
+        if (hb != g_bld_rekeyed.end() && hb->second.serial == serial && hb->second.ours == mk[0]) // a guest: the host's design under a key of ours
+            memcpy(r.orig, hb->second.orig, 12);                     // (BUG-0670 / BUG-1727): its culture key is the host's
     }
     uint32_t k[3] = {w.instance, w.type, w.group};
     set_key(o, k);
@@ -395,7 +395,9 @@ void own_designs_session_end()
             g_back++;
         }
     };
-    for (void* v : (game::mode_id() == modes::kSpace ? all_vehicles() : player_vehicles()))
+    // BUG-1727: always iterate all_vehicles() here; g_sess.leave() runs before kSessionEnd so
+    // civ_rivals::active() is already false and player_vehicles() would miss Guest Rival vehicles.
+    for (void* v : all_vehicles())
         each(v);
     for (void* city : all_cities())
         for (void* b : vec_of((uint8_t*)city + kCityBuildings))

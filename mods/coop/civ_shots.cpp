@@ -71,6 +71,11 @@ static bool g_in_guest_fire;
 CALL_GUARD("civ.guest_fire", g_in_guest_fire); // BUG-1047
 bool g_in_guest_sw_fx = false;
 CALL_GUARD("civ.guest_sw_fx", g_in_guest_sw_fx);
+static double g_guest_sw_fx_until = -100.0; // BUG-1726: suppress delayed local SW detonation/heal/debuff side effects
+LIFECYCLE_STATE("civ.guest_sw_fx_window", lifecycle::kSession | lifecycle::kWorld, &g_fix_shot_fired,
+                [] { g_guest_sw_fx_until = -100.0; },
+                []() -> size_t { return g_guest_sw_fx_until > 0.0 ? 1 : 0; });
+bool guest_sw_fx_recent(double now) { return now <= g_guest_sw_fx_until; }
 using LaunchSw_t = void(SK_THISCALL*)(void*, int, const float*);
 static LaunchSw_t o_LaunchSuperweapon;
 static uintptr_t a_LaunchTargetedSW, a_CivGetSwTool;
@@ -139,6 +144,7 @@ void guest_sw_fx(net::Reader& r)
     civ_rivals::SwToolsBorrow borrow(civ);
     if (!civ_has_sw_tool(civ, (int)sw_type))
         return;
+    g_guest_sw_fx_until = H->time_seconds() + 15.0; // BUG-1726: cover delayed detonation/healing/conversion/debuff window
     callguard::Hold fx_hold(g_in_guest_sw_fx);
     callguard::Hold fire_hold(g_in_guest_fire);
     if (sw_type == 2 || sw_type == 5 || sw_type == 8) {
@@ -158,6 +164,18 @@ void guest_sw_fx(net::Reader& r)
             thiscall<int>(a_FireTool, mgr, tool, (uint8_t*)city + 0x120, (const float*)aim, -1, 0,
                           (uint8_t*)fc + 0x120, 0);
         }
+    } else if (sw_type == 1) {
+        // BUG-1726: Gadget Bomb (SW 1) inside a_LaunchTargetedSW (0x00BDC412) runs an unhooked planet-wide
+        // ApplyRelationship(other_pol, launcher_pol, 0x05776D99, 1.0f) loop. Fire its visual tool directly instead.
+        if (!a_FireTool || !a_ToolMgrGet || !a_CivGetSwTool)
+            return;
+        void* mgr = skg::cdecl_call<void*>(a_ToolMgrGet);
+        void* tool = thiscall<void*>(a_CivGetSwTool, civ, (int)sw_type);
+        if (!mgr || !tool)
+            return;
+        void* hall = skg::readable(city, 0x324) ? F<void*>(city, 0x320) : nullptr;
+        void* owner_sp = hall ? (uint8_t*)hall + kVSpatial : (uint8_t*)city + 0x120;
+        thiscall<int>(a_FireTool, mgr, tool, owner_sp, (const float*)pt, -1, 0, (void*)nullptr, 1);
     } else if (a_LaunchTargetedSW) {
         thiscall<void>(a_LaunchTargetedSW, city, (int)sw_type, (const float*)pt);
     }
@@ -228,6 +246,7 @@ static void shots_log(double now) // BUG-0530 (diagnostics): the shots by weapon
     }
     H->log(M, SK_INFO, "civ: shots by weapon (%s):%s", is_host() ? "host, fired" : "guest, copies fired", t.c_str());
 }
+static bool shot_obj_ok(void* o, void* spatial);
 void fire_local(void* owner, uintptr_t ret, bool fired)
 {
     if (g_in_guest_fire || !is_guest() || game::mode_id() != modes::kCiv || !owner)
@@ -238,9 +257,12 @@ void fire_local(void* owner, uintptr_t ret, bool fired)
     void* o = (uint8_t*)owner - kVSpatial;
     if (!e.owner_vt && !IsBadReadPtr(o, 4))
         e.owner_vt = *(uintptr_t*)o;
-    if (fired && e.fired == 1 && g_local_fire.size() <= 16)
+    if (fired && e.fired == 1 && g_local_fire.size() <= 16) {
+        // BUG-1722: validate spatial-kVSpatial via shot_obj_ok (game::listed) before calling game::noun_id(o).
+        uint32_t noun = (!IsBadReadPtr(o, 0x40) && shot_obj_ok(o, owner)) ? game::noun_id(o) : 0u;
         H->log(M, SK_INFO, "civ: this guest's game fired a tool itself: FireTool from 0x%08X (owner vtable %08X, noun %08X)",
-               (unsigned)ret, (unsigned)e.owner_vt, e.owner_vt && vtable_in_game(o) ? game::noun_id(o) : 0u);
+               (unsigned)ret, (unsigned)e.owner_vt, noun);
+    }
 }
 
 // BUG-1322: FireTool's owner and target are spatials; fire_observed took the object at spatial - 0x34 (kVSpatial) and,
@@ -446,8 +468,10 @@ void guest_shots(net::Reader& r, bool counted)
             flags = r.u8();
         }
         s.stopped = (flags & 1) != 0;
-        if (!r.ok() || (s.kind != 1 && s.kind != 3) || !std::isfinite(s.aim.x) || !std::isfinite(s.aim.y) ||
-            !std::isfinite(s.aim.z) || !std::isfinite(s.at.x))
+        if (!r.ok() || (s.kind != 1 && s.kind != 3) ||
+            !std::isfinite(s.aim.x) || !std::isfinite(s.aim.y) || !std::isfinite(s.aim.z) ||
+            !std::isfinite(s.at.x) || !std::isfinite(s.at.y) || !std::isfinite(s.at.z) ||
+            !std::isfinite(s.tpos.x) || !std::isfinite(s.tpos.y) || !std::isfinite(s.tpos.z))
             return;
         auto key = std::make_pair(s.id, s.kind == 3 ? pos_key(s.at) : 0u);
         auto found = g_shots_in.find(key);
@@ -619,7 +643,7 @@ int SK_THISCALL h_ToolMouseUp(void* mgr, void* tool)
         if (it) {
             key = {it.id, 0u};
             known = true;
-        } else if (o && !IsBadReadPtr(o, 0x40) && vtable_in_game(o) && game::noun_id(o) == kTurretNoun) {
+        } else if (o && !IsBadReadPtr(o, 0x40) && shot_obj_ok(o, owner) && game::noun_id(o) == kTurretNoun) {
             net::Vec3 at;
             if (game::object_position(o, at)) {
                 key = {0, pos_key(at)};
@@ -863,9 +887,10 @@ int SK_THISCALL h_VTakeDamage(void* s, float d, uint32_t pol, int t, const void*
 {
     if (cosmetic_hit(a))
         return 0;
-    // BUG-1664: replayed superweapon visual FX on Guest must never deal local damage
+    // BUG-1664 / BUG-1726: replayed superweapon visual FX on Guest must never deal local damage, healing, or debuffs
     if (is_guest() && game::mode_id() == modes::kCiv && !local_play() && !g_applying &&
-        (t == 0xC || t == 0xD || g_in_guest_sw_fx))
+        (t == 0xC || t == 0xD || g_in_guest_sw_fx ||
+         (H && guest_sw_fx_recent(H->time_seconds()) && (d < 0.0f || !a || t != 0))))
         return 0;
     if (is_host() && active()) {
         HvRef v = hv_find((uint8_t*)s - kVCombatant);

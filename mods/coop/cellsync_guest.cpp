@@ -3,6 +3,7 @@
 // 0.7.15, BUG-1183).
 #include "cellsync_internal.h"
 #include "cell_rivals_logic.h"
+#include "own_progress.h"
 #include "rivals.h"
 
 namespace cellsync {
@@ -806,8 +807,8 @@ static void solo_start()
 void solo_send()
 {
     g_solo_owed = false;
-    if (rivals_active()) {
-        // Cell Rivals tracks each player's food independently via SK_PROGRESS; never flush solo meals into host food.
+    if (rivals_active() || own_progress::active()) {
+        // Cell Rivals and Own Progress track each player's food independently; never flush solo meals into host food.
         g_solo_food[0] = g_solo_food[1] = 0;
         return;
     }

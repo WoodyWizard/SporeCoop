@@ -35,6 +35,7 @@ static std::vector<Probe*> g_probes;
 
 extern "C" void __cdecl sk_probe_record(Probe* p, uint32_t* regs)
 {
+    DWORD saved_err = GetLastError();
     // regs: pushad block (EDI ESI EBP ESP EBX EDX ECX EAX), followed by [ret][args...]
     uint32_t* stack = regs + 8;
     ProbeCall c{};
@@ -56,45 +57,81 @@ extern "C" void __cdecl sk_probe_record(Probe* p, uint32_t* regs)
     }
     c.tid = GetCurrentThreadId();
     c.frame = frame_index();
-    std::lock_guard<std::mutex> lk(g_mu);
-    p->last[p->hits % 8] = c;
-    p->hits++;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        p->last[p->hits % 8] = c;
+        p->hits++;
+    }
+    SetLastError(saved_err);
 }
 
 static uint8_t* make_stub(Probe* p)
 {
-    uint8_t* s = (uint8_t*)VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    uint8_t* s = (uint8_t*)VirtualAlloc(nullptr, 256, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     if (!s)
         return nullptr;
     uint8_t* w = s;
     *w++ = 0x60; // pushad
     *w++ = 0x9C; // pushfd
-    // lea eax,[esp+4] -> pushad block
+    // lea eax,[esp+4] -> pushad block (before allocating XMM save area)
     *w++ = 0x8D; *w++ = 0x44; *w++ = 0x24; *w++ = 0x04;
-    *w++ = 0x50; // push eax
+    // sub esp, 0x80 -> save XMM0..XMM7 so C++ sk_probe_record cannot clobber SSE registers
+    *w++ = 0x81; *w++ = 0xEC; *(uint32_t*)w = 0x80; w += 4;
+    for (int i = 0; i < 8; i++) {
+        // movdqu [esp + i*16], xmm{i}
+        *w++ = 0xF3; *w++ = 0x0F; *w++ = 0x7F;
+        if (i == 0) {
+            *w++ = 0x04; *w++ = 0x24;
+        } else {
+            *w++ = (uint8_t)(0x44 | (i << 3)); *w++ = 0x24; *w++ = (uint8_t)(i * 16);
+        }
+    }
+    *w++ = 0x50; // push eax (regs)
     *w++ = 0x68; *(uint32_t*)w = (uint32_t)(uintptr_t)p; w += 4; // push p
     *w++ = 0xE8; // call sk_probe_record
     *(int32_t*)w = (int32_t)((uint8_t*)&sk_probe_record - (w + 4)); w += 4;
     *w++ = 0x83; *w++ = 0xC4; *w++ = 0x08; // add esp,8
+    for (int i = 0; i < 8; i++) {
+        // movdqu xmm{i}, [esp + i*16]
+        *w++ = 0xF3; *w++ = 0x0F; *w++ = 0x6F;
+        if (i == 0) {
+            *w++ = 0x04; *w++ = 0x24;
+        } else {
+            *w++ = (uint8_t)(0x44 | (i << 3)); *w++ = 0x24; *w++ = (uint8_t)(i * 16);
+        }
+    }
+    // add esp, 0x80
+    *w++ = 0x81; *w++ = 0xC4; *(uint32_t*)w = 0x80; w += 4;
     *w++ = 0x9D; // popfd
     *w++ = 0x61; // popad
     *w++ = 0xFF; *w++ = 0x25; *(uint32_t*)w = (uint32_t)(uintptr_t)&p->trampoline; w += 4; // jmp [tramp]
+    FlushInstructionCache(GetCurrentProcess(), s, (SIZE_T)(w - s));
     return s;
 }
 
 std::string probe_add(uintptr_t addr)
 {
-    std::lock_guard<std::mutex> lk(g_mu);
-    for (auto* p : g_probes)
-        if (p->target == addr)
-            return "already probed";
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (auto* p : g_probes)
+            if (p->target == addr)
+                return "already probed";
+    }
     auto* p = new Probe{};
     p->target = addr;
     p->stub = make_stub(p);
-    if (!p->stub || hook_create(&g_kit_mod, (void*)addr, p->stub, &p->trampoline) != 0) {
+    if (!p->stub) {
         delete p;
         return "hook failed";
     }
+    // Never hold g_mu across hook_create(): once enabled, another thread entering the probed
+    // function immediately calls sk_probe_record() and acquires g_mu.
+    if (hook_create(&g_kit_mod, (void*)addr, p->stub, &p->trampoline) != 0) {
+        VirtualFree(p->stub, 0, MEM_RELEASE);
+        delete p;
+        return "hook failed";
+    }
+    std::lock_guard<std::mutex> lk(g_mu);
     g_probes.push_back(p);
     return "probe installed";
 }
@@ -128,10 +165,13 @@ std::string probe_report(bool clear)
 
 void probe_clear_all()
 {
-    std::lock_guard<std::mutex> lk(g_mu);
-    for (auto* p : g_probes)
+    std::vector<Probe*> old;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        old.swap(g_probes);
+    }
+    for (auto* p : old)
         hook_remove(&g_kit_mod, (void*)p->target); // stub memory is kept (a thread may be inside)
-    g_probes.clear();
 }
 
 } // namespace sk

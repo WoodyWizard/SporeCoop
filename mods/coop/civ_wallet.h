@@ -34,6 +34,8 @@ double host_income(void* civ, double gain);
 double host_trade_pair(uint8_t a, uint8_t b, double gain);
 // host: a refund for guest `player` (a building the host's game could not make): true when it went to its wallet
 bool host_refund(uint8_t player, double amount);
+// host: record a host-verified local credit (e.g. planner sell refund in Together mode) for K_REPORT validation (BUG-1724)
+void host_note_local_credit(uint8_t player, double amount);
 // host: guest `player` has a wallet now
 bool host_has_wallet(uint8_t player);
 

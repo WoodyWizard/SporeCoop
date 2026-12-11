@@ -138,8 +138,8 @@ static void keep_previous(const std::wstring& path)
 
 void log_init(const std::wstring& path)
 {
-    std::lock_guard<std::mutex> lk(g_mu);
     ThreadFlag tf(SK_TF_IN_LOG);
+    std::lock_guard<std::mutex> lk(g_mu);
     if (g_file)
         fclose(g_file);
     init_masks();
@@ -171,8 +171,8 @@ void logv(SkMod* mod, int level, const char* fmt, va_list ap)
     char line[2300];
     snprintf(line, sizeof line, "%02d:%02d:%02d.%03d %s[%s] %s: %s", st.wHour, st.wMinute,
              st.wSecond, st.wMilliseconds, sclock, lv[level & 3], mod ? mod->name.c_str() : "?", m.c_str());
-    std::lock_guard<std::mutex> lk(g_mu);
     ThreadFlag tf(SK_TF_IN_LOG);
+    std::lock_guard<std::mutex> lk(g_mu);
     if (g_file) {
         fputs(line, g_file);
         fputc('\n', g_file);
@@ -193,8 +193,8 @@ void logf(SkMod* mod, int level, const char* fmt, ...)
 
 std::vector<std::string> log_tail(size_t n)
 {
-    std::lock_guard<std::mutex> lk(g_mu);
     ThreadFlag tf(SK_TF_IN_LOG);
+    std::lock_guard<std::mutex> lk(g_mu);
     std::vector<std::string> out;
     size_t start = g_ring.size() > n ? g_ring.size() - n : 0;
     for (size_t i = start; i < g_ring.size(); i++)
@@ -208,8 +208,8 @@ std::vector<std::string> log_tail(size_t n)
 void log_fault_test()
 {
     volatile uint8_t* page = (volatile uint8_t*)test_fault_page();
-    std::lock_guard<std::mutex> lk(g_mu);
     ThreadFlag tf(SK_TF_IN_LOG);
+    std::lock_guard<std::mutex> lk(g_mu);
     page[0] = 1;
 }
 

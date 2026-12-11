@@ -597,6 +597,7 @@ static bool g_theme_relaying; // guest: our own call of the game's functions
 CALL_GUARD("tribe.theme_relaying", g_theme_relaying); // BUG-1047
 static double g_theme_moved_at[24];
 static int g_theme_local[24]; // guest: host slot -> this game's slot (0 none)
+static uint32_t g_theme_host_slots = 0; // BUG-1720: bitmask of Host theme slots relayed so stops fire even outside kTribe
 
 static void theme_send(uint8_t kind, const net::Writer& w)
 {
@@ -614,6 +615,7 @@ static int SK_THISCALL h_ThemePlay(void* mgr, uint32_t sound, float x, float y, 
 {
     int slot = o_ThemePlay(mgr, sound, x, y, z);
     if (slot > 0 && slot < 24 && !g_theme_relaying && theme_host()) {
+        g_theme_host_slots |= (1u << slot);
         net::Writer w;
         w.u8(4); w.u8((uint8_t)slot); w.u32(sound); w.f32(x); w.f32(y); w.f32(z);
         theme_send(4, w);
@@ -637,10 +639,15 @@ static void SK_THISCALL h_ThemeMove(void* mgr, int slot, float x, float y, float
 static void SK_THISCALL h_ThemeStop(void* mgr, int slot)
 {
     o_ThemeStop(mgr, slot);
-    if (slot > 0 && slot < 24 && !g_theme_relaying && theme_host()) {
-        net::Writer w;
-        w.u8(6); w.u8((uint8_t)slot);
-        theme_send(6, w);
+    if (slot > 0 && slot < 24 && !g_theme_relaying) {
+        bool was_relayed = (g_theme_host_slots & (1u << slot)) != 0;
+        g_theme_host_slots &= ~(1u << slot);
+        // BUG-1720: Relay theme stops even after Host leaves kTribe (Outfitter or Civ transition).
+        if (theme_host() || (was_relayed && g_ok && C.sess && is_host())) {
+            net::Writer w;
+            w.u8(6); w.u8((uint8_t)slot);
+            theme_send(6, w);
+        }
     }
 }
 void theme_hooks_install()
@@ -697,12 +704,14 @@ void theme_forget() // a world change: the slots were the old theme manager's
 {
     memset(g_theme_local, 0, sizeof g_theme_local);
     memset(g_theme_later, 0, sizeof g_theme_later);
+    g_theme_host_slots = 0;
 }
 void theme_session_end()
 {
     for (uint8_t slot = 1; slot < 24; slot++)
         theme_end_slot(slot, true);
     memset(g_theme_local, 0, sizeof g_theme_local);
+    g_theme_host_slots = 0;
 }
 void theme_stop_outside(net::Reader& r) // guest, kind 6 while this game is not in Tribe
 {
@@ -738,6 +747,8 @@ void on_theme(uint8_t kind, net::Reader& r)
     uint32_t sound = kind == 4 ? r.u32() : 0;
     if (kind != 6) {
         x = r.f32(); y = r.f32(); z = r.f32();
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) // BUG-1718: reject non-finite audio coords
+            return;
     }
     if (!r.ok() || slot == 0 || slot >= 24)
         return;
@@ -781,9 +792,19 @@ static StopAudio_t o_StopAudio;
 static uintptr_t a_AudioGet;
 static bool g_party_relaying;            // guest: our own call of the game's functions
 CALL_GUARD("tribe.party_relaying", g_party_relaying); // BUG-1047
-static uint32_t g_party_host_track;      // host: the party music's track now (0 none)
+static std::unordered_set<uint32_t> g_party_host_tracks; // BUG-1720: support concurrent Rivals fire-pit parties
 static uint32_t g_party_rx_track, g_party_local; // guest: the host's track and this game's track for it
 static uint32_t g_party_own;             // guest: a party music track its own game plays
+
+LIFECYCLE_STATE(
+    "tribe.anims_state", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] {
+        g_air_last.clear();
+        g_member_anim_out.clear();
+        g_theme_host_slots = 0;
+        g_party_host_tracks.clear();
+    },
+    []() -> size_t { return g_air_last.size() + g_member_anim_out.size() + g_party_host_tracks.size(); });
 
 static bool party_host() { return g_ok && g_party_fix && C.sess && is_host() && game::mode_id() == modes::kTribe; }
 // BUG-0890: "the fire-dance music plays on on the guest". The host sent the stop only while its own game was in Tribe and
@@ -811,7 +832,8 @@ static void SK_CDECL h_PlayProc(uint32_t sound, uint32_t track, float x, float y
     if (sound != kPartyMusic || g_party_relaying || !g_ok)
         return;
     if (party_host()) {
-        g_party_host_track = track;
+        if (g_party_host_tracks.size() < 16)
+            g_party_host_tracks.insert(track);
         party_send(7, track, sound, x, y, z);
     } else if (is_guest()) {
         g_party_own = track;
@@ -822,8 +844,7 @@ static void SK_CDECL h_StopAudio(uint32_t track, int how)
     o_StopAudio(track, how);
     if (!track || g_party_relaying || !g_ok)
         return;
-    if (track == g_party_host_track) {
-        g_party_host_track = 0;
+    if (g_party_host_tracks.erase(track) > 0) {
         if (party_host())
             party_send(8, track, 0, 0, 0, 0);
         else if (g_party_stop_fix && g_party_fix && C.sess && is_host()) { // BUG-0890: relayed before, stopped outside Tribe
@@ -857,7 +878,8 @@ static void party_stop_local()
 void party_forget()
 {
     party_stop_local(); // (the audio system outlives the world: a track left playing would play on)
-    g_party_host_track = g_party_own = 0;
+    g_party_host_tracks.clear();
+    g_party_own = 0;
 }
 void on_party(uint8_t kind, net::Reader& r)
 {
@@ -865,6 +887,8 @@ void on_party(uint8_t kind, net::Reader& r)
     float x = 0, y = 0, z = 0;
     if (kind == 7) {
         sound = r.u32(); x = r.f32(); y = r.f32(); z = r.f32();
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) // BUG-1718: reject non-finite audio coords
+            return;
     }
     if (!r.ok() || !track)
         return;

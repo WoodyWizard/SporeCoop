@@ -73,7 +73,8 @@ uintptr_t image_base();
 uintptr_t rebase(uintptr_t va);
 std::string exe_sha256();
 std::string symbols_build(); // exe_sha256 of the build whose symbol files are loaded
-const char* symbols_file_name();
+const char* symbols_build_cstr(); // stable pointer for SkHost::symbols_build ("" when no symbols loaded)
+std::string symbols_file_name();
 size_t symbols_count();
 std::vector<std::pair<std::string, uintptr_t>> symbols_find(const std::string& needle,
                                                             size_t limit);
@@ -92,6 +93,7 @@ int subscribe(SkMod* mod, int event, SkEventFn fn, void* user);
 void unsubscribe(SkMod* mod, int event, SkEventFn fn, void* user);
 void unsubscribe_all(SkMod* mod);
 void fire(int event, void* arg);
+void events_cut_off(uintptr_t sp); // BUG-1758: unwind recovery for SEH cut-off inside fire()
 
 // tasks / main thread (console.cpp)
 void run_on_main(std::function<void()> fn);

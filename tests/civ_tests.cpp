@@ -691,6 +691,71 @@ int main()
         civ_rivals_logic::PlannerSyncMsg out;
         CHECK(!civ_rivals_logic::read_planner_sync(r, out));
     }
+    // BUG-1723..1728: wallet bounds/cross-world guard, building sell/catalog caps, order gating, planner rot/ornament
+    {
+        using namespace civwallet;
+        // BUG-1724: K_REPORT rejects applied > last_sent (e.g. 0xFFFFFFFF erasing charges) and spoofed balance jumps
+        Ledger l;
+        l.set(10, 1000.0);
+        l.op(11, -300.0);
+        CHECK(!l.report(0xFFFFFFFFu, 99999999.0)); // future seq & money print rejected
+        CHECK(l.value() == 700.0 && l.sent.size() == 1);
+        CHECK(!l.report(11, 5000.0)); // spoofed positive jump above expected (700) rejected
+        CHECK(l.value() == 700.0 && l.sent.size() == 1);
+        CHECK(!l.report(11, -50.0)); // negative balance rejected
+        CHECK(l.report(11, 700.0));  // exact expected accepted
+        CHECK(l.value() == 700.0 && l.sent.empty());
+        // Verified local planner sell credit allows exact rise once and cannot be replayed
+        l.note_local_credit(400.0);
+        CHECK(l.report(11, 1100.0));
+        CHECK(l.value() == 1100.0);
+        CHECK(!l.report(11, 1500.0)); // budget consumed; second jump rejected
+        // Cross-world store switch must not flush World A guest balances into World B's g_kept
+        CHECK(flush_guests_into_kept(false));
+        CHECK(!flush_guests_into_kept(true));
+
+        // BUG-1724: City Hall exclusion, 50% sell multiplier, ruined building $0 refund, catalog cap
+        CHECK(civ_rivals_logic::catalog_max_building_cost(0x018EA1EBu) == 0.0f); // City Hall
+        CHECK(civ_rivals_logic::catalog_max_building_cost(0xDEADBEEFu) == 0.0f); // unknown noun
+        CHECK(civ_rivals_logic::catalog_max_building_cost(0x018EB106u) > 0.0f);  // House
+        CHECK(civ_rivals_logic::catalog_max_building_cost(0x018EA2CCu) > 0.0f);  // Factory
+        CHECK(civ_rivals_logic::catalog_max_building_cost(0x01A56ABAu) > 0.0f);  // Entertainment
+        CHECK(std::fabs(civ_rivals_logic::building_sell_refund(1000.0f, false) - 500.0f) < 1e-3f);
+        CHECK(civ_rivals_logic::building_sell_refund(1000.0f, true) == 0.0f); // ruined building -> $0
+
+        // BUG-1725 / BUG-1728: order type validation and type 8 hostile gating
+        CHECK(civ_rivals_logic::valid_vehicle_order_type(0) && civ_rivals_logic::valid_vehicle_order_type(8) &&
+              civ_rivals_logic::valid_vehicle_order_type(11));
+        CHECK(!civ_rivals_logic::valid_vehicle_order_type(-1) && !civ_rivals_logic::valid_vehicle_order_type(12));
+        CHECK(civ_rivals_logic::is_hostile_vehicle_order(1) && civ_rivals_logic::is_hostile_vehicle_order(2) &&
+              civ_rivals_logic::is_hostile_vehicle_order(3) && civ_rivals_logic::is_hostile_vehicle_order(8));
+        CHECK(!civ_rivals_logic::is_hostile_vehicle_order(0));
+
+        // BUG-1726: ornament move detection (> 0.5 m) and building rotation ROT1 round-trip
+        CHECK(!civ_rivals_logic::ornament_moved({10.f, 0.f, 0.f}, {10.3f, 0.f, 0.f}));
+        CHECK(civ_rivals_logic::ornament_moved({10.f, 0.f, 0.f}, {10.8f, 0.f, 0.f}));
+        civ_rivals_logic::Quat4 q0{0.f, 0.f, 0.f, 1.f};
+        civ_rivals_logic::Quat4 q90{0.f, 0.70710678f, 0.f, 0.70710678f};
+        CHECK(!civ_rivals_logic::quat_changed(q0, q0));
+        CHECK(civ_rivals_logic::quat_changed(q0, q90));
+
+        civ_rivals_logic::PlannerSyncMsg msg;
+        msg.ci = 1;
+        msg.moved.push_back({0x018EB106u, {1.f, 2.f, 3.f}, {4.f, 5.f, 6.f}, q90, true});
+        msg.added.push_back({0x018EA2CCu, {7.f, 8.f, 9.f}, 800.f, q0, true});
+        msg.added_ornaments.push_back({0x11223344u, {2.f, 3.f, 4.f}});
+        net::Writer rw;
+        civ_rivals_logic::write_planner_sync(rw, msg);
+        net::Reader rr(rw.data.data(), rw.data.size());
+        CHECK(rr.u8() == civ_rivals_logic::kCmdPlannerSync);
+        civ_rivals_logic::PlannerSyncMsg out2;
+        CHECK(civ_rivals_logic::read_planner_sync(rr, out2));
+        CHECK(out2.moved.size() == 1 && out2.moved[0].has_rot &&
+              std::fabs(out2.moved[0].rot.y - q90.y) < 1e-4f);
+        CHECK(out2.added.size() == 1 && out2.added[0].has_rot &&
+              std::fabs(out2.added[0].rot.w - 1.0f) < 1e-4f);
+        CHECK(out2.added_ornaments.size() == 1 && out2.added_ornaments[0].prop_id == 0x11223344u);
+    }
     printf(g_fail ? "civ_tests: %d FAILED\n" : "civ_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

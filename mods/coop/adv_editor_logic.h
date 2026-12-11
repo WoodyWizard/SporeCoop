@@ -334,6 +334,14 @@ struct UndoRouter {
         return kind;
     }
 
+    // Called when a native-only history commit happens outside ScenarioData_CommitHistory
+    // (e.g. ScenarioTerraform_CommitHistory 0x00F34400 writes directly to cScenarioEditHistory, BUG-1739).
+    void on_native_commit()
+    {
+        pending_synced_gesture = false;
+        push_undo(UndoRoute::Native);
+    }
+
     // Called when a synced op is submitted outside CommitHistory (e.g. console command)
     // so top-of-stack reflects the synced op without misclassifying a subsequent native CommitHistory.
     void on_synced_op_committed_directly()
@@ -772,6 +780,8 @@ struct HostEditor {
 // ---------------------------------------------------------------- Guest Reconciliation
 
 struct GuestEditor {
+    static constexpr size_t kMaxPendingOps = 512;
+
     DraftState state;
     LeaseTable leases;
     bool synced = false;
@@ -928,7 +938,8 @@ struct GuestEditor {
         state.markers.clear();
         for (const auto& [idx, vec] : snap_chunks)
             for (const auto& m : vec)
-                state.markers[m.uid] = m;
+                if (m.uid != 0 && state.markers.size() < wire::adv_editor::kMaxMarkers)
+                    state.markers[m.uid] = m;
         clear_snap();
         synced = true;
         last_synced_draft_key = state.draft_key;
@@ -951,6 +962,13 @@ struct GuestEditor {
             return;
         if (a.rev <= state.rev)
             return;
+        if (pending_ops.count(a.rev))
+            return;
+        if (pending_ops.size() >= kMaxPendingOps) {
+            if (a.rev >= pending_ops.rbegin()->first)
+                return;
+            pending_ops.erase(std::prev(pending_ops.end()));
+        }
         pending_ops[a.rev] = a;
         while (true) {
             auto it = pending_ops.find(state.rev + 1);

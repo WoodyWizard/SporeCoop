@@ -974,15 +974,59 @@ static uint8_t armada_crew_leader(uint32_t target_place, int& present_count)
     return best;
 }
 
-static void guest_armada_send_progress(uint8_t alive, uint8_t status)
+static void guest_armada_send_progress(uint32_t cid, uint8_t wave, uint8_t alive, uint8_t status)
 {
     net::Writer w;
     w.u8(2);
-    w.u32(g_guest_wave_cid);
-    w.u8(g_guest_wave_num);
+    w.u32(cid);
+    w.u8(wave);
     w.u8(alive);
     w.u8(status);
     spaceext::send(K_ARMADA_WAVE, w);
+}
+
+struct PendingGuestArmada {
+    bool valid = false;
+    uint32_t epoch = 0;
+    uint32_t cid = 0;
+    uint32_t planet = 0;
+    uint8_t wave = 0;
+    uint8_t bombers = 1;
+};
+static PendingGuestArmada g_pending_armada;
+static bool g_armada_start_queued = false;
+
+static void flush_guest_armada_start(void*)
+{
+    g_armada_start_queued = false;
+    if (!g_pending_armada.valid)
+        return;
+    PendingGuestArmada pa = g_pending_armada;
+    g_pending_armada = {};
+    if (host() || !connected() || g_guest_wave_on || pa.epoch != spaceext::world_epoch() ||
+        pa.cid != g.id || g.state != S_ACTIVE || g.type != T_ARMADA)
+        return;
+    if (!spaceext::in_space() || my_place() != (pa.planet | 0x40000000u)) {
+        guest_armada_send_progress(pa.cid, pa.wave, 0, 3);
+        return;
+    }
+    if (start_raid(std::max<int>(1, std::min<int>(6, (int)pa.bombers)))) {
+        double t = now();
+        g_guest_wave_on = true;
+        g_guest_wave_cid = pa.cid;
+        g_guest_wave_planet = pa.planet;
+        g_guest_wave_num = pa.wave;
+        g_guest_wave_t = t;
+        g_guest_wave_last_alive = t;
+        g_guest_wave_last_report = 0.0;
+        g_guest_wave_ships = false;
+        g_guest_wave_result = 0;
+        g_seen.clear();
+        g_alive.clear();
+    } else {
+        // BUG-1733: report failure (status=3) instead of stalling Host for 180 s.
+        guest_armada_send_progress(pa.cid, pa.wave, 0, 3);
+    }
 }
 
 static void guest_armada_tick(double t)
@@ -997,19 +1041,25 @@ static void guest_armada_tick(double t)
     }
     uint32_t place = spaceext::in_space() ? my_place() : 0;
     if (place != (g_guest_wave_planet | 0x40000000u)) {
+        uint32_t cid = g_guest_wave_cid;
+        uint8_t wave = g_guest_wave_num;
         g_guest_wave_on = false;
         g_seen.clear();
         g_alive.clear();
-        guest_armada_send_progress(0, 3); // left planet
+        guest_armada_send_progress(cid, wave, 0, 3); // left planet
         return;
     }
     std::vector<void*> alive;
+    std::set<void*> live_set;
     for (void* u : all_ufos()) {
-        if (!skg::readable(u, 0x808) || !armada_ship(u))
+        if (!game::listed(u, spacelogic::kUfoNoun) || !skg::readable(u, 0x808) || !armada_ship(u))
             continue;
         bool live = F<int>(u, kState) != 2 && F<float>(u, kHp) > 0;
+        if (!live)
+            continue;
+        live_set.insert(u);
         auto it = g_seen.find(u);
-        if (it == g_seen.end() && live) {
+        if (it == g_seen.end()) {
             uint64_t key = spacelogic::tough_key((uintptr_t)u, game::object_serial(u), g_wave_tough_fix);
             if (!g_wave_fix || g_toughened.insert(key).second) {
                 F<float>(u, kMaxHp) *= kTough;
@@ -1018,9 +1068,11 @@ static void guest_armada_tick(double t)
             it = g_seen.emplace(u, Seen{}).first;
             g_guest_wave_ships = true;
         }
-        if (it != g_seen.end() && live)
-            alive.push_back(u);
+        alive.push_back(u);
     }
+    // BUG-1733: prune dead/despawned UFOs from g_seen so freed pointers never accumulate.
+    for (auto it = g_seen.begin(); it != g_seen.end();)
+        it = live_set.count(it->first) ? std::next(it) : g_seen.erase(it);
     if (!alive.empty())
         g_guest_wave_last_alive = t;
     g_alive = alive;
@@ -1029,22 +1081,26 @@ static void guest_armada_tick(double t)
         if (g_wave_mission && raids_on_target().count(g_wave_mission) && a_SetState)
             thiscall<void>(a_SetState, g_wave_mission, 7);
         g_wave_mission = nullptr;
+        uint32_t cid = g_guest_wave_cid;
+        uint8_t wave = g_guest_wave_num;
         g_guest_wave_on = false;
-        guest_armada_send_progress(0, 3);
+        guest_armada_send_progress(cid, wave, 0, 3);
         return;
     }
     if (g_guest_wave_result == 5 || g_guest_wave_result == 6 ||
         (g_guest_wave_ships && alive.empty() && t - g_guest_wave_last_alive > 20.0)) {
         bool won = g_guest_wave_result != 6;
+        uint32_t cid = g_guest_wave_cid;
+        uint8_t wave = g_guest_wave_num;
         g_guest_wave_on = false;
         g_seen.clear();
         g_alive.clear();
-        guest_armada_send_progress(0, won ? 1 : 2);
+        guest_armada_send_progress(cid, wave, 0, won ? 1 : 2);
         return;
     }
     if (t - g_guest_wave_last_report >= 1.0) {
         g_guest_wave_last_report = t;
-        guest_armada_send_progress(n, 0);
+        guest_armada_send_progress(g_guest_wave_cid, g_guest_wave_num, n, 0);
     }
 }
 
@@ -1287,7 +1343,10 @@ void reset_state()
     g_guest_wave_on = false;
     g_guest_wave_cid = 0;
     g_guest_wave_planet = 0;
+    g_guest_wave_num = 0;
     g_guest_wave_result = 0;
+    g_pending_armada = {};
+    g_armada_start_queued = false;
     g_seen.clear();
     g_wave_mission = nullptr;
     g_toughened.clear();
@@ -1483,21 +1542,14 @@ void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
             if (!r.ok() || leader != spaceext::my_id() || !planet || g_guest_wave_on)
                 return;
             if (!spaceext::in_space() || my_place() != (planet | 0x40000000u)) {
-                guest_armada_send_progress(0, 3);
+                guest_armada_send_progress(cid, wave, 0, 3);
                 return;
             }
-            if (start_raid(std::max<int>(1, std::min<int>(6, bombers)))) {
-                g_guest_wave_on = true;
-                g_guest_wave_cid = cid;
-                g_guest_wave_planet = planet;
-                g_guest_wave_num = wave;
-                g_guest_wave_t = t;
-                g_guest_wave_last_alive = t;
-                g_guest_wave_last_report = 0.0;
-                g_guest_wave_ships = false;
-                g_guest_wave_result = 0;
-                g_seen.clear();
-                g_alive.clear();
+            // BUG-1735: defer start_raid() out of Present onto the game's main loop with world_epoch check.
+            g_pending_armada = {true, spaceext::world_epoch(), cid, planet, wave, bombers};
+            if (!g_armada_start_queued && H) {
+                g_armada_start_queued = true;
+                H->run_outside_frame(flush_guest_armada_start, nullptr);
             }
         } else if (op == 2 && host() && origin == g_remote_armada_leader) {
             uint8_t wave = r.u8();

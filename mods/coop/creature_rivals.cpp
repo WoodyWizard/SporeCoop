@@ -78,6 +78,7 @@ static uintptr_t a_HerdSetBestFriends = 0;
 static uintptr_t a_CreatureSetSpecies = 0;
 static uintptr_t a_CreatureSetSpeciesProfile = 0;
 static uintptr_t a_MakeExtinct = 0;
+static uintptr_t a_HerdSetExtinct = 0; // BUG-1711 (CRE-05): SporeCoop::cHerd_SetExtinct (0x00C6AED0)
 static uintptr_t a_StrategyGet = 0;
 static uintptr_t a_StageEndAdvance = 0;
 static uintptr_t a_ConsequenceTrait = 0;
@@ -170,6 +171,8 @@ static GuestProgress g_guest_prog[rivals::kMaxPlayers];
 static PendingDnaCharges g_dna_charges[rivals::kMaxPlayers];
 static std::string g_slot_key[rivals::kMaxPlayers];
 static std::map<std::string, SavedPlayerState> g_saved_players; // EARLY-10: preserved by player_key within world
+static std::set<uint32_t> g_pending_p0_writes;                    // BUG-1711 (CRE-06): player-0 native table writes queued while Host in Editor
+static std::map<uint8_t, net::Vec3> g_pending_migrations;         // BUG-1711 (CRE-06): Guest kSkNestMigrate queued while Host in Editor
 static std::vector<PartKey> g_draft_keys; // index (item_id - 1) -> parts::Key
 static uint32_t g_last_world_epoch = 0;
 static void* g_cached_herd[rivals::kMaxPlayers] = {}; // O(1) per-frame herd pointers for hot h_SpecRelGet/herd_owner
@@ -274,6 +277,8 @@ static void reset_state()
         g_cached_herd[i] = nullptr;
     }
     g_saved_players.clear();
+    g_pending_p0_writes.clear(); // BUG-1711 (CRE-06)
+    g_pending_migrations.clear();
     g_tables.reset();
     g_known_wild_keys.clear();
     g_proxy_family_owner.clear();
@@ -338,6 +343,7 @@ PLAYER_STATE(
             g_slot_key[id].clear();
             g_tables.by_player[id].clear();
             g_tables.set_home_species(id, 0);
+            g_pending_migrations.erase(id); // BUG-1711 (CRE-06)
         }
     },
     [](uint8_t id) -> size_t {
@@ -422,6 +428,14 @@ uint8_t herd_owner(void* herd)
             g_cached_herd[i] = herd;
             return i;
         }
+    }
+    // BUG-1711 (CRE-22): protect disconnected players' preserved nests in g_saved_players (sentinel 254)
+    for (const auto& [pkey, sp] : g_saved_players) {
+        (void)pkey;
+        if (!sp.nest.assigned)
+            continue;
+        if (game::live(sp.nest.herd) == herd || (have_np && net::dist(np, sp.nest.nest_pos) < 5.0f))
+            return kPreservedNestOwner;
     }
     return 255;
 }
@@ -623,6 +637,14 @@ uint8_t creature_family_owner(void* creature)
             for (uint8_t p = 0; p < rivals::kMaxPlayers; p++) {
                 if (species_matches_player_home(p, sp)) {
                     matched = p;
+                    count++;
+                }
+            }
+            // BUG-1711 (CRE-22): also match preserved disconnected players' home species
+            for (const auto& [pkey, saved] : g_saved_players) {
+                (void)pkey;
+                if (saved.nest.assigned && saved.nest.species_key[0] != 0 && saved.nest.species_key[0] == sp) {
+                    matched = kPreservedNestOwner;
                     count++;
                 }
             }
@@ -1493,6 +1515,61 @@ static void guest_apply_perspective()
 
 // Keep guest's own rival nest herd species profile (+0xA4) synchronized whenever the avatar's species changes
 // (after apply_own_avatar() settles, F9 choice change, or guest Creature Editor evolution).
+// BUG-1711 (CRE-07): Permanently restore an abandoned rival nest herd's original wild species, evolution flags,
+// and scale before reassigning `nest` to a newly migrated nest (prevents Host/Guest solo save corruption).
+static void restore_nest_herd(PlayerNest& nest)
+{
+    if (nest.assigned && (nest.species_swapped || nest.saved_evo || nest.saved_scale)) {
+        void* herd = game::live(nest.herd);
+        if (!herd && finite3(nest.nest_pos.x, nest.nest_pos.y, nest.nest_pos.z))
+            herd = find_herd_near(nest.nest_pos, 10.0f);
+        if (herd && (!is_host() || herd != game::avatar_herd()) && readable(herd, 0x220)) {
+            uint32_t okey[3] = {
+                nest.orig_species_key[0] ? nest.orig_species_key[0] : nest.orig_species_inst,
+                nest.orig_species_key[1] ? nest.orig_species_key[1] : 0x2B978C46u,
+                nest.orig_species_key[2] ? nest.orig_species_key[2] : 0x40626200u,
+            };
+            void* orig_sp = nest.orig_species_profile;
+            if (!orig_sp && okey[0] != 0)
+                orig_sp = game::species_by_key({okey[0], okey[1], okey[2]});
+            if (orig_sp && game::herd_species(herd) != orig_sp)
+                field<void*>(herd, 0xA4) = orig_sp;
+            if (nest.saved_evo) {
+                field<uint8_t>(herd, 0x85) = nest.orig_should_evolve;
+                field<float>(herd, 0x94) = nest.orig_evo_threshold;
+            }
+            if (nest.saved_scale && readable((const uint8_t*)herd + 0x150, 4))
+                field<float>(herd, 0x150) = nest.orig_herd_scale;
+            if (okey[0] != 0) {
+                void* av = game::avatar_field();
+                void** mb = field<void**>(herd, 0x40);
+                void** me = field<void**>(herd, 0x44);
+                int cnt = (mb && me > mb && (me - mb) <= 64 && readable(mb, (size_t)(me - mb) * sizeof(void*)))
+                              ? (int)(me - mb)
+                              : 0;
+                for (int i = 0; i < cnt; i++) {
+                    void* m = mb[i];
+                    if (!m || m == av || game::is_puppet(m) || !game::listed(m, 0x18EB45Eu) ||
+                        !readable(m, game::kSpeciesKeyOff + 12))
+                        continue;
+                    uint32_t* mk = &field<uint32_t>(m, game::kSpeciesKeyOff);
+                    mk[0] = okey[0];
+                    mk[1] = okey[1];
+                    mk[2] = okey[2];
+                    if (orig_sp)
+                        field<void*>(m, game::kSpeciesOff) = orig_sp;
+                }
+            }
+        }
+    }
+    nest.species_swapped = false;
+    nest.orig_species_profile = nullptr;
+    nest.orig_species_inst = 0;
+    nest.orig_species_key[0] = nest.orig_species_key[1] = nest.orig_species_key[2] = 0;
+    nest.saved_evo = false;
+    nest.saved_scale = false;
+}
+
 static void guest_sync_own_herd_species()
 {
     if (!is_guest() || !active())
@@ -1514,6 +1591,8 @@ static void guest_sync_own_herd_species()
         net::Vec3 ah_pos{};
         if (cur_ah && cur_ah != prev_h && herd_nest_pos(cur_ah, ah_pos) &&
             (!g_nests[0].assigned || net::dist(ah_pos, g_nests[0].nest_pos) > 10.0f)) {
+            // BUG-1711 (CRE-07): restore old nest's wild metadata and reset orig_species_profile before adopting Nest 2
+            restore_nest_herd(g_nests[me]);
             g_nests[me].herd = game::live_ref(cur_ah, game::kHerdNoun);
             g_nests[me].nest_pos = ah_pos;
             // BUG-1652: sync Guest nest migration to Host (who updates R7/family & broadcasts kSkAssign to Guest 2).
@@ -1769,6 +1848,38 @@ static bool wild_species_nests_empty(uint32_t sp_inst, void* dying)
     return eq.saw_herd && !eq.any_alive;
 }
 
+// BUG-1711 (CRE-05): mark every herd of `species_inst` extinct via o_MakeExtinct(creature) when available,
+// or cHerd_SetExtinct (0x00C6AED0) on matching herds when creature == nullptr (e.g. social K_SOLO extinction).
+static void mark_species_herds_extinct(uint32_t species_inst, void* creature)
+{
+    if (o_MakeExtinct && creature) {
+        o_MakeExtinct(creature);
+        return;
+    }
+    if (!a_HerdSetExtinct || species_inst == 0)
+        return;
+    struct ExtCtx {
+        uint32_t inst;
+        std::vector<void*> herds;
+    } ctx{species_inst, {}};
+    game::for_each_object(
+        [](void* o, uint32_t noun, void* u) {
+            auto* ctx = (ExtCtx*)u;
+            if (noun != game::kHerdNoun || !game::listed(o, game::kHerdNoun) || !readable(o, 0x220))
+                return true;
+            if (field<uint8_t>(o, 0x190) != 0)
+                return true; // already extinct
+            void* sp = game::herd_species(o);
+            uint32_t k[3] = {};
+            if (sp && species_key_of_profile(sp, k) && k[0] == ctx->inst)
+                ctx->herds.push_back(o);
+            return true;
+        },
+        &ctx);
+    for (void* h : ctx.herds)
+        skg::thiscall<void>(a_HerdSetExtinct, h);
+}
+
 // Hooked from social.cpp h_RelEvent on host when creature_rivals::active().
 // Returns true if creature_rivals handled/swallowed the event (do NOT call o_RelEvent on host's native table).
 bool handle_host_rel_event(int event, const uint32_t key[3], void* creature, uint8_t actor)
@@ -1794,10 +1905,12 @@ bool handle_host_rel_event(int event, const uint32_t key[3], void* creature, uin
             if (!ko.became_extinct && !ko.blocked_home && wild_species_nests_empty(key[0], creature)) {
                 g_tables.mark_extinct(key);
                 ko.became_extinct = true;
-                if (o_MakeExtinct && creature)
-                    o_MakeExtinct(creature);
             }
+            // BUG-1711 (CRE-05): on shared-kill extinction (where Guest dealt earlier kills swallowed from Host's
+            // native table and Host dealt the final kill), explicitly update Host's native table and mark herds extinct.
             if (ko.became_extinct) {
+                host_write_player0_entry(key[0]);
+                mark_species_herds_extinct(key[0], creature);
                 for (const auto& p : C.sess->players())
                     if (p.id != 0)
                         host_send_rels_to(p.id);
@@ -1832,8 +1945,7 @@ bool handle_host_rel_event(int event, const uint32_t key[3], void* creature, uin
                 if (p.id != 0)
                     host_send_rels_to(p.id);
             host_write_player0_entry(key[0]);
-            if (o_MakeExtinct && creature)
-                o_MakeExtinct(creature); // mark herd/nest extinct without running o_RelEvent as Host (player0)
+            mark_species_herds_extinct(key[0], creature); // BUG-1711 (CRE-05): handles creature == nullptr too
             return true;
         }
         return true; // do NOT pollute host's own table with guest's non-extinct kill
@@ -2436,6 +2548,8 @@ static bool on_npc_influence(rivals::Stage stage, rivals::InfluenceAction action
         if (rival_id == 0) {
             if (game::in_creature_stage())
                 host_write_player0_entry(key[0]);
+            else
+                g_pending_p0_writes.insert(key[0]); // BUG-1711 (CRE-06): flush on Editor exit before native sync
         } else
             host_send_rels_to(rival_id);
         return true;
@@ -2451,6 +2565,8 @@ static bool on_npc_influence(rivals::Stage stage, rivals::InfluenceAction action
         if (actor == 0) {
             if (game::in_creature_stage())
                 host_write_player0_entry(key[0]);
+            else
+                g_pending_p0_writes.insert(key[0]); // BUG-1711 (CRE-06)
         } else
             host_send_rels_to(actor);
         return true;
@@ -2638,6 +2754,49 @@ static std::vector<rivals::NpcUiEntry> on_npc_ui_list(uint8_t viewer)
     return out;
 }
 
+// BUG-1711 (CRE-07): Host validates and applies a Guest's kSkNestMigrate (also used when flushing queued
+// migrations after Host exits Creature Editor). Restores old nest herd, rejects epics/extinct/saved-player nests,
+// stores canonical herd_nest_pos(nh), and always broadcasts kSkAssign (so rejected Guests revert cleanly).
+static bool host_apply_nest_migration(uint8_t from, const net::Vec3& npos)
+{
+    if (!is_host() || from == 0 || !rivals::valid_player(from) || !game::in_creature_stage())
+        return false;
+    void* nh = find_herd_near(npos, 18.0f);
+    net::Vec3 actual_pos{};
+    if (!nh || nh == game::avatar_herd() || !readable(nh, 0x220) || is_epic_herd(nh) ||
+        field<uint8_t>(nh, 0x190) != 0 || !herd_nest_pos(nh, actual_pos)) {
+        host_broadcast_assignments(); // revert Guest to authoritative nest
+        return false;
+    }
+    for (uint8_t p = 0; p < rivals::kMaxPlayers; p++) {
+        if (p != from && g_nests[p].assigned &&
+            (game::live(g_nests[p].herd) == nh || net::dist(actual_pos, g_nests[p].nest_pos) < 5.0f)) {
+            host_broadcast_assignments();
+            return false;
+        }
+    }
+    for (const auto& [pkey, sp] : g_saved_players) {
+        (void)pkey;
+        if (sp.nest.assigned &&
+            (game::live(sp.nest.herd) == nh || net::dist(actual_pos, sp.nest.nest_pos) < 5.0f)) {
+            host_broadcast_assignments();
+            return false;
+        }
+    }
+    restore_nest_herd(g_nests[from]);
+    g_nests[from].herd = game::live_ref(nh, game::kHerdNoun);
+    g_nests[from].nest_pos = actual_pos; // canonical herd_nest_pos, never raw wire npos
+    g_nests[from].assigned = true;
+    g_cached_herd[from] = nh;
+    if (void* gsp = creations::player_species(from))
+        swap_herd_species(nh, gsp, from);
+    host_broadcast_assignments();
+    if (H && M)
+        H->log(M, SK_INFO, "creature_rivals: synced guest %u nest migration to herd %p at (%.1f %.1f %.1f) (BUG-1652/BUG-1711)",
+               (unsigned)from, nh, actual_pos.x, actual_pos.y, actual_pos.z);
+    return true;
+}
+
 // ---------------- MSG_RIVALS_FACTION (Stage::Creature) Handler ----------------
 static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
 {
@@ -2648,10 +2807,15 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         if (!read_assign(r, entries))
             return;
         g_assigns_rx++;
+        uint8_t me = my_id();
         for (const auto& e : entries) {
             net::Vec3 host_pos{e.nest_x, e.nest_y, e.nest_z};
+            // BUG-1711 (CRE-07): also compare against local nest_pos so a rejected kSkNestMigrate reverts cleanly
             bool host_moved = !g_nests[e.player_id].assigned || !g_nests[e.player_id].has_host_assign_pos ||
-                              net::dist(g_nests[e.player_id].last_host_assign_pos, host_pos) > 5.0f;
+                              net::dist(g_nests[e.player_id].last_host_assign_pos, host_pos) > 5.0f ||
+                              net::dist(g_nests[e.player_id].nest_pos, host_pos) > 5.0f;
+            if (host_moved && e.player_id == me)
+                restore_nest_herd(g_nests[e.player_id]);
             g_nests[e.player_id].assigned = (e.flags & 1u) != 0;
             g_nests[e.player_id].species_swapped = (e.flags & 2u) != 0;
             g_nests[e.player_id].has_host_assign_pos = true;
@@ -2749,33 +2913,20 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         }
         return;
     }
-    // BUG-1652: Guest migrated to a new nest in Creature Rivals; update Host's nest ownership, R7 protection,
-    // swap the new herd to Guest's species, and broadcast updated kSkAssign to all Guests.
-    if (subkind == kSkNestMigrate && is_host() && from != 0 && rivals::valid_player(from) && game::in_creature_stage()) {
+    // BUG-1652 / BUG-1711 (CRE-06, CRE-07): Guest migrated to a new nest in Creature Rivals; queue while Host is in Editor
+    if (subkind == kSkNestMigrate && is_host() && from != 0 && rivals::valid_player(from)) {
         float nx = r.f32(), ny = r.f32(), nz = r.f32();
         if (!r.ok() || !finite3(nx, ny, nz))
             return;
         net::Vec3 npos{nx, ny, nz};
-        void* nh = find_herd_near(npos, 18.0f);
-        if (!nh || nh == game::avatar_herd())
+        if (!game::in_creature_stage()) {
+            g_pending_migrations[from] = npos;
+            if (H && M)
+                H->log(M, SK_INFO, "creature_rivals: queued guest %u nest migration while Host in Editor (BUG-1711)",
+                       (unsigned)from);
             return;
-        for (uint8_t p = 0; p < rivals::kMaxPlayers; p++)
-            if (p != from && g_nests[p].assigned && game::live(g_nests[p].herd) == nh)
-                return;
-        g_nests[from].herd = game::live_ref(nh, game::kHerdNoun);
-        g_nests[from].nest_pos = npos;
-        g_nests[from].assigned = true;
-        g_nests[from].species_swapped = false;
-        g_nests[from].orig_species_profile = nullptr;
-        g_nests[from].orig_species_inst = 0;
-        g_nests[from].saved_evo = false;
-        g_nests[from].saved_scale = false;
-        if (void* gsp = creations::player_species(from))
-            swap_herd_species(nh, gsp, from);
-        host_broadcast_assignments();
-        if (H && M)
-            H->log(M, SK_INFO, "creature_rivals: synced guest %u nest migration to herd %p at (%.1f %.1f %.1f) (BUG-1652)",
-                   (unsigned)from, nh, npos.x, npos.y, npos.z);
+        }
+        host_apply_nest_migration(from, npos);
         return;
     }
 }
@@ -2837,6 +2988,30 @@ bool trigger_native_tribe_transition()
     return true;
 }
 
+// BUG-1711 (CRE-06): keep Guest Brain-4 Race win detection and Draft start running while Host is in Creature Editor
+static void host_tick_guest_race_progress(double now)
+{
+    if (!C.sess)
+        return;
+    for (const auto& p : C.sess->players()) {
+        if (p.id == 0 || !rivals::valid_player(p.id) || !g_guest_prog[p.id].known)
+            continue;
+        const auto& gp = g_guest_prog[p.id];
+        rivals::PlayerProgress pp{};
+        pp.player_id = p.id;
+        pp.present = true;
+        pp.primary = (float)gp.brain_level;
+        pp.secondary = g_dna_charges[p.id].effective_dna(gp.dna, now);
+        g_tables.count_stats(p.id, pp.stat_a, pp.stat_b);
+        pp.extra = (float)kMaxBrainLevel;
+        rivals::set_player_progress(p.id, pp);
+        if (reached_tribe_threshold((int)gp.brain_level) && rivals::race_state().players[p.id].finish_rank == 0) {
+            if (rivals::report_stage_complete(p.id) > 0)
+                g_wins_detected++;
+        }
+    }
+}
+
 // ---------------- Frame Tick ----------------
 void tick(double now)
 {
@@ -2844,11 +3019,7 @@ void tick(double now)
         return;
     if (!connected()) {
         if (g_map_clear_due && !g_map_queued) {
-            if (!game::in_creature_stage())
-        return; // BUG-1651: Host in Creature Editor keeps active() true for PvP/Draft/Influence, skips world tick
-    g_map_clear_due = false;
-    for (int i = 0; i < rivals::kMaxPlayers; i++)
-        g_cached_herd[i] = g_nests[i].assigned ? game::live(g_nests[i].herd) : nullptr;
+            g_map_clear_due = false;
             g_map_queued = true;
             H->run_outside_frame(minimap_task, nullptr);
         }
@@ -2856,19 +3027,21 @@ void tick(double now)
     }
     if (!active()) {
         if ((g_last_minimap || g_map_clear_due) && !g_map_queued && (g_map_clear_due || now >= g_next_map_sync)) {
-            if (!game::in_creature_stage())
-        return; // BUG-1651: Host in Creature Editor keeps active() true for PvP/Draft/Influence, skips world tick
-    g_map_clear_due = false;
-    for (int i = 0; i < rivals::kMaxPlayers; i++)
-        g_cached_herd[i] = g_nests[i].assigned ? game::live(g_nests[i].herd) : nullptr;
+            g_map_clear_due = false;
             g_next_map_sync = now + 1.0;
             g_map_queued = true;
             H->run_outside_frame(minimap_task, nullptr);
         }
         return;
     }
-    if (!game::in_creature_stage())
+    if (!game::in_creature_stage()) {
+        // BUG-1711 (CRE-06): Host in Creature Editor must still detect Guest Brain-4 Race wins and start Draft
+        if (is_host() && now >= g_next_prog_tx) {
+            g_next_prog_tx = now + 1.0;
+            host_tick_guest_race_progress(now);
+        }
         return; // BUG-1651: Host in Creature Editor keeps active() true for PvP/Draft/Influence, skips world tick
+    }
     g_map_clear_due = false;
     for (int i = 0; i < rivals::kMaxPlayers; i++)
         g_cached_herd[i] = g_nests[i].assigned ? game::live(g_nests[i].herd) : nullptr;
@@ -2898,6 +3071,18 @@ void tick(double now)
     }
 
     if (is_host()) {
+        // BUG-1711 (CRE-06): flush player-0 native table writes & Guest nest migrations queued while Host was in Editor
+        if (!g_pending_p0_writes.empty()) {
+            for (uint32_t sp_inst : g_pending_p0_writes)
+                host_write_player0_entry(sp_inst);
+            g_pending_p0_writes.clear();
+        }
+        if (!g_pending_migrations.empty()) {
+            auto pending = std::move(g_pending_migrations);
+            g_pending_migrations.clear();
+            for (const auto& [pid, npos] : pending)
+                host_apply_nest_migration(pid, npos);
+        }
         // R2: Assign nests & swap herd species (throttled: scan immediately on distance change or first unassigned,
         // otherwise >= 1.0 s cooldown; lightweight maintenance when all connected players already have live nests).
         bool dist_changed = (g_last_assigned_dist != rivals::base_distance());
@@ -2941,23 +3126,7 @@ void tick(double now)
                     g_wins_detected++;
             }
             // Guests
-            for (const auto& p : C.sess->players()) {
-                if (p.id == 0 || !rivals::valid_player(p.id) || !g_guest_prog[p.id].known)
-                    continue;
-                const auto& gp = g_guest_prog[p.id];
-                rivals::PlayerProgress pp{};
-                pp.player_id = p.id;
-                pp.present = true;
-                pp.primary = (float)gp.brain_level;
-                pp.secondary = g_dna_charges[p.id].effective_dna(gp.dna, now);
-                g_tables.count_stats(p.id, pp.stat_a, pp.stat_b);
-                pp.extra = (float)kMaxBrainLevel;
-                rivals::set_player_progress(p.id, pp);
-                if (reached_tribe_threshold((int)gp.brain_level) && rivals::race_state().players[p.id].finish_rank == 0) {
-                    if (rivals::report_stage_complete(p.id) > 0)
-                        g_wins_detected++;
-                }
-            }
+            host_tick_guest_race_progress(now);
         }
 
         // R3: Notify host once catch-up and draft have both finished (never forcibly yank into Tribal Stage;
@@ -3232,6 +3401,7 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_CreatureSetSpecies = H->sym("Simulator::cCreatureAnimal::SetSpecies");
     a_CreatureSetSpeciesProfile = H->sym("SporeCoop::CreatureBase_SetSpeciesProfile");
     a_MakeExtinct = H->sym("SporeCoop::SpeciesRel_MakeExtinct");
+    a_HerdSetExtinct = H->sym("SporeCoop::cHerd_SetExtinct"); // BUG-1711 (CRE-05)
     a_StrategyGet = H->sym("App::cCreatureModeStrategy::Get");
     a_StageEndAdvance = H->sym("SporeCoop::Creature_StageEndAdvance");
     a_ConsequenceTrait = H->sym("SporeCoop::Creature_GetConsequenceTrait");

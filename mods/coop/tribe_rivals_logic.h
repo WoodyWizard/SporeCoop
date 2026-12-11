@@ -1314,7 +1314,7 @@ inline bool read_food_sync(net::Reader& r, FoodSyncMsg& out)
     out.tools_mask = r.u32();
     if (!r.ok() || !rivals::valid_player(out.player_id))
         return false;
-    if (op < (uint8_t)CustomOp::FoodTotal || op > (uint8_t)CustomOp::ChiefRespawn)
+    if (op < (uint8_t)CustomOp::FoodTotal || op > (uint8_t)CustomOp::LocalHint)
         return false;
     out.op = (CustomOp)op;
     return true;
@@ -1592,5 +1592,94 @@ inline bool host_chief_ko_state(bool has_chief, bool chief_ko, int live_members,
     (void)prev_ko;
     return false;
 }
+
+// BUG-1717 (TRIBE-08): Food conservation when clamping victim food back up to kRaidFoodFloor after a native
+// BT_BundleNodeTick RaidFood steal (0x0530CF02). Any food restored to the victim is deducted first from the
+// raider's stolen bundle and any remainder from the raider's tribe food, so net food is never conjured.
+struct RaidFloorConservation {
+    int32_t victim_restore = 0;
+    int32_t bundle_deduct = 0;
+    int32_t raider_tribe_deduct = 0;
+};
+inline RaidFloorConservation conserve_raid_floor_food(int32_t victim_food_after, int32_t bundle_food,
+                                                      int32_t raider_tribe_food, int32_t floor = kRaidFoodFloor)
+{
+    RaidFloorConservation r{};
+    if (victim_food_after >= floor)
+        return r;
+    r.victim_restore = floor - victim_food_after;
+    int32_t rem = r.victim_restore;
+    if (bundle_food > 0) {
+        r.bundle_deduct = std::min(bundle_food, rem);
+        rem -= r.bundle_deduct;
+    }
+    if (rem > 0 && raider_tribe_food > 0) {
+        r.raider_tribe_deduct = std::min(raider_tribe_food, rem);
+        rem -= r.raider_tribe_deduct;
+    }
+    return r;
+}
+
+// BUG-1717 (TRIBE-12): Per-player cumulative positive FoodDelta budget during Host Tribal Outfitter visits
+// and the 5 s post-editor grace window. Prevents queuing 64 x +500 (+32,000) or flooding unlimited +500 packets.
+constexpr int32_t kAwayFoodVisitCap = 150;
+constexpr int32_t kAwayFoodGraceCap = 50;
+constexpr double kAwayFoodWindowSec = 5.0;
+struct AwayFoodBudget {
+    int32_t visit_used[rivals::kMaxPlayers] = {};
+    int32_t grace_used[rivals::kMaxPlayers] = {};
+    double grace_win_start[rivals::kMaxPlayers] = {};
+    bool in_visit = false;
+
+    void clear()
+    {
+        for (size_t i = 0; i < rivals::kMaxPlayers; i++) {
+            visit_used[i] = 0;
+            grace_used[i] = 0;
+            grace_win_start[i] = 0.0;
+        }
+        in_visit = false;
+    }
+    void clear_player(uint8_t pid)
+    {
+        if (pid < rivals::kMaxPlayers) {
+            visit_used[pid] = 0;
+            grace_used[pid] = 0;
+            grace_win_start[pid] = 0.0;
+        }
+    }
+    void begin_visit()
+    {
+        if (!in_visit) {
+            for (size_t i = 0; i < rivals::kMaxPlayers; i++)
+                visit_used[i] = 0;
+            in_visit = true;
+        }
+    }
+    void end_visit() { in_visit = false; }
+
+    // Clamps a positive delta to the remaining budget (visit cap + optional 5 s grace window cap).
+    // Negative deltas always pass through unchanged (spends are never capped here).
+    int32_t consume(uint8_t pid, int32_t delta, double now, bool is_grace_window)
+    {
+        if (pid >= rivals::kMaxPlayers)
+            return 0;
+        if (delta <= 0)
+            return delta;
+        int32_t rem_visit = std::max<int32_t>(0, kAwayFoodVisitCap - visit_used[pid]);
+        int32_t allowed = std::min(delta, rem_visit);
+        if (is_grace_window) {
+            if (now - grace_win_start[pid] >= kAwayFoodWindowSec) {
+                grace_win_start[pid] = now;
+                grace_used[pid] = 0;
+            }
+            int32_t rem_grace = std::max<int32_t>(0, kAwayFoodGraceCap - grace_used[pid]);
+            allowed = std::min(allowed, rem_grace);
+            grace_used[pid] += allowed;
+        }
+        visit_used[pid] += allowed;
+        return allowed;
+    }
+};
 
 } // namespace tribe_rivals

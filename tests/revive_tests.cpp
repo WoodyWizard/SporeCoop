@@ -223,6 +223,29 @@ int main()
         CHECK(helper_allowed(0, 1, false, 115.0, 100.0));  // expired FF window allowed again
         CHECK(helper_allowed(2, 1, false, 105.0, -1.0));   // non-hostile bystander allowed
     }
+    // BUG-1708 (CRE-01, CRE-12, CRE-13): Host-in-Editor peer matching, leave reset, and non-wipe during Editor/respawn
+    {
+        CHECK(peer_matches_revive_world(false, true, true, true, 0x1234u, 0x1234u));   // Host in Editor matches Creature Guest
+        CHECK(!peer_matches_revive_world(false, true, true, true, 0x1234u, 0x9999u));  // different world rejected
+        CHECK(!peer_matches_revive_world(false, true, true, true, 0u, 0u));            // world 0 rejected
+        CHECK(!peer_matches_revive_world(false, false, true, true, 0x1234u, 0x1234u)); // Guest in Editor does not match
+        CHECK(peer_matches_revive_world(true, false, false, true, 0x1234u, 0x1234u));  // same_place always matches
+
+        // CRE-12: resetting inactive Watch on player leave allows newcomer starting at serial 1
+        Watch w{5, false, 10.0, -1.0, false};
+        CHECK(!begin_ok(w, 1)); // before leave reset, serial 1 was rejected
+        w = {};                 // unconditional reset on leave
+        CHECK(begin_ok(w, 1));  // newcomer's first knockout succeeds
+
+        // CRE-13: Host alive in Editor or brief nest-respawn grace prevents false 2 s wipe of downed Guest
+        CHECK(host_counts_standing(false, true, false));
+        CHECK(host_counts_standing(false, false, true));
+        CHECK(!host_counts_standing(false, false, false));
+        double since = -1.0;
+        CHECK(!wipe_due(since, true, host_counts_standing(false, true, false), 10.0));
+        CHECK(!wipe_due(since, true, host_counts_standing(false, true, false), 15.0));
+        CHECK(since < 0.0);
+    }
     printf("revive_tests: %s\n", g_fail ? "FAIL" : "ok");
     return g_fail ? 1 : 0;
 }

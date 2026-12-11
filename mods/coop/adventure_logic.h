@@ -205,6 +205,74 @@ inline bool should_pass_credit_natively(uint32_t goal_kind, bool has_spatial)
     return goal_kind == kGoalKindDefeat && has_spatial;
 }
 
+// Computes how many native o_CreditGoal steps are needed to advance a goal slot from `have` to `target_count`
+// (capped at 16 per apply, matching apply_goal_uncredit_native, BUG-1737).
+inline int credit_goal_steps(uint8_t done, int32_t have, uint32_t target_count)
+{
+    if (done != 0 || (target_count > 0 && have >= (int32_t)target_count))
+        return 0;
+    if (target_count == 0)
+        return 1;
+    return std::min<int>((int32_t)target_count - have, 16);
+}
+
+// Deduplicates follower K_PROPOSE_DELTA goal proposals by (goal, spatial1) so rapid pickups of distinct items
+// within 0.75 s are never suppressed while repeated callbacks for the same item/trigger are throttled (BUG-1737).
+struct FollowerProposalDedup {
+    static constexpr size_t kMaxRecent = 16;
+    static constexpr double kSameSpatialWindowSec = 0.75;
+
+    struct Entry {
+        uint32_t run_id = 0;
+        uint32_t act = 0;
+        uint32_t slot = 0;
+        uintptr_t spatial = 0;
+        double at = -1e9;
+    };
+
+    uint32_t last_run = 0;
+    std::vector<Entry> recent;
+
+    void reset()
+    {
+        last_run = 0;
+        recent.clear();
+    }
+
+    // Returns true if this proposal should be sent, false if it is a duplicate to suppress.
+    bool accept(uint32_t run_id, uint32_t act, uint32_t slot, uintptr_t spatial, uint32_t required, double now)
+    {
+        if (run_id != last_run) {
+            last_run = run_id;
+            recent.clear();
+        }
+        // Prune stale entries older than the dedup window.
+        for (auto it = recent.begin(); it != recent.end();) {
+            if ((now - it->at) >= kSameSpatialWindowSec)
+                it = recent.erase(it);
+            else
+                ++it;
+        }
+        for (const auto& e : recent) {
+            if (e.act != act || e.slot != slot || e.spatial != spatial)
+                continue;
+            // Exact same (goal, spatial1) in the same tick is always a duplicate.
+            if (e.at == now)
+                return false;
+            // Same non-null spatial object (e.g. avatar in Move-To zone or same item) is suppressed within 0.75 s.
+            if (spatial != 0)
+                return false;
+            // Single-count goal with null spatial is suppressed within 0.75 s while waiting for K_COMMIT.
+            if (required <= 1)
+                return false;
+        }
+        if (recent.size() >= kMaxRecent)
+            recent.erase(recent.begin());
+        recent.push_back({run_id, act, slot, spatial, now});
+        return true;
+    }
+};
+
 // Guest suppresses its own local failure (SetState 6) while connected to an active shared run without a host outcome.
 inline bool should_hold_guest_state(int32_t state, bool connected_in_run, bool host_outcome_received)
 {
@@ -371,11 +439,35 @@ struct PeerElection {
         out_key = pit->second;
         return true;
     }
+
+    bool has_member(const wire::Key3& key, uint8_t peer_id) const
+    {
+        auto git = groups.find(key);
+        return git != groups.end() && git->second.count(peer_id) != 0;
+    }
+
+    // Moves all members of `from_key` into `to_key` (used on Host Save / Save-As draft-key change, BUG-1739).
+    bool migrate_group(const wire::Key3& from_key, const wire::Key3& to_key)
+    {
+        if (is_empty_key(from_key) || is_empty_key(to_key) || from_key == to_key)
+            return false;
+        auto git = groups.find(from_key);
+        if (git == groups.end() || git->second.empty())
+            return false;
+        std::set<uint8_t> moved = std::move(git->second);
+        groups.erase(git);
+        auto& dst = groups[to_key];
+        for (uint8_t pid : moved) {
+            dst.insert(pid);
+            peer_group[pid] = to_key;
+        }
+        return true;
+    }
 };
 
 // Guest must invoke native RestartPlayMode to align with a new host run when it is on the win/loss screen (5/6),
-// its avatar is dead (e.g. SetState(6) was held), its act is ahead of the host's act, or it already has completed
-// goals/acts (> 0) from a previous run.
+// its avatar is dead (e.g. SetState(6) was held), its act is ahead of the host's act, or the host started a fresh
+// act-0 run while the guest still has completed goals/acts (> 0) from a previous run (BUG-1738).
 inline bool should_guest_restart_for_new_run(int32_t local_state, bool avatar_dead, int32_t local_act,
                                              int32_t local_completed, uint32_t host_act)
 {
@@ -385,7 +477,7 @@ inline bool should_guest_restart_for_new_run(int32_t local_state, bool avatar_de
         return true;
     if (local_act >= 0 && (uint32_t)local_act > host_act)
         return true;
-    if (local_completed > 0)
+    if (host_act == 0 && local_completed > 0)
         return true;
     return false;
 }
@@ -420,6 +512,8 @@ struct JournalEntry {
 };
 
 struct HostJournal {
+    static constexpr size_t kMaxEntries = 4096;
+
     wire::Key3 mission;
     uint32_t run_id = 0;
     uint32_t next_seq = 0;
@@ -432,6 +526,14 @@ struct HostJournal {
     std::unordered_map<uint32_t, uint8_t> object_deaths;
 
     static uint64_t goal_key(uint32_t act, uint32_t slot) { return ((uint64_t)act << 32) | slot; }
+
+    const JournalEntry* append_entry(const JournalEntry& e)
+    {
+        if (entries.size() >= kMaxEntries)
+            entries.erase(entries.begin());
+        entries.push_back(e);
+        return &entries.back();
+    }
 
     void reset()
     {
@@ -477,8 +579,7 @@ struct HostJournal {
         e.seq = ++next_seq;
         e.kind = EntryKind::Goal;
         e.goal = g;
-        entries.push_back(e);
-        return &entries.back();
+        return append_entry(e);
     }
 
     enum class ActResult { Ignored, Committed, ResetNeeded };
@@ -499,9 +600,9 @@ struct HostJournal {
         e.seq = ++next_seq;
         e.kind = EntryKind::Act;
         e.act = act;
-        entries.push_back(e);
+        const JournalEntry* added = append_entry(e);
         if (out_entry)
-            *out_entry = &entries.back();
+            *out_entry = added;
         return ActResult::Committed;
     }
 
@@ -515,8 +616,7 @@ struct HostJournal {
         e.seq = ++next_seq;
         e.kind = EntryKind::Outcome;
         e.outcome_state = state;
-        entries.push_back(e);
-        return &entries.back();
+        return append_entry(e);
     }
 
     // Records a delta-based goal credit (+delta) or uncredit (-delta, BUG-1653, BUG-1670).
@@ -533,8 +633,11 @@ struct HostJournal {
         uint64_t k = goal_key(g.act, g.slot);
         uint32_t& prev = goal_counts[k];
         if (delta > 0) {
-            uint32_t add = (uint32_t)std::min<int32_t>(delta, (int32_t)wire::adventure::kMaxGoalCount);
-            uint32_t next = (prev >= wire::adventure::kMaxGoalCount - add) ? wire::adventure::kMaxGoalCount : prev + add;
+            uint32_t cap = wire::adventure::kMaxGoalCount;
+            if (g.required > 0 && g.required < cap)
+                cap = g.required;
+            uint32_t add = (uint32_t)std::min<int32_t>(delta, (int32_t)cap);
+            uint32_t next = (prev >= cap - add) ? cap : prev + add;
             if (next <= prev)
                 return nullptr;
             prev = next;
@@ -543,8 +646,7 @@ struct HostJournal {
             e.seq = ++next_seq;
             e.kind = EntryKind::Goal;
             e.goal = g;
-            entries.push_back(e);
-            return &entries.back();
+            return append_entry(e);
         }
         uint32_t sub = (uint32_t)std::min<int64_t>(-(int64_t)delta, (int64_t)prev);
         if (sub == 0)
@@ -555,8 +657,7 @@ struct HostJournal {
         e.seq = ++next_seq;
         e.kind = EntryKind::GoalUncredit;
         e.goal = g;
-        entries.push_back(e);
-        return &entries.back();
+        return append_entry(e);
     }
 
     // Records a monotonic death count for a non-creature scenario object (e.g. building).
@@ -573,8 +674,7 @@ struct HostJournal {
         e.kind = EntryKind::Death;
         e.object_id = object_id;
         e.deaths = deaths;
-        entries.push_back(e);
-        return &entries.back();
+        return append_entry(e);
     }
 
     // Records a delta-based death increment for a non-creature scenario object (BUG-1653, BUG-1670).
@@ -593,8 +693,7 @@ struct HostJournal {
         e.kind = EntryKind::Death;
         e.object_id = object_id;
         e.deaths = prev;
-        entries.push_back(e);
-        return &entries.back();
+        return append_entry(e);
     }
 
     std::vector<JournalEntry> entries_after(uint32_t seq) const
@@ -608,6 +707,8 @@ struct HostJournal {
 };
 
 struct GuestJournal {
+    static constexpr size_t kMaxPending = 512;
+
     wire::Key3 mission;
     uint32_t run_id = 0;
     uint32_t applied_seq = 0;
@@ -648,6 +749,11 @@ struct GuestJournal {
             return false;
         if (pending.count(e.seq))
             return false;
+        if (pending.size() >= kMaxPending) {
+            if (e.seq >= pending.rbegin()->first)
+                return false;
+            pending.erase(std::prev(pending.end()));
+        }
         pending[e.seq] = e;
         return true;
     }
@@ -668,9 +774,51 @@ struct GuestJournal {
         JournalEntry entry;
     };
 
+    static bool host_state_allows_act_jump(uint32_t hs) { return hs == 3 || hs == 4 || hs == 5 || hs == 6; }
+
+    bool find_contiguous_outcome(uint32_t& out_seq, JournalEntry& out_entry) const
+    {
+        for (uint32_t s = applied_seq + 1;; ++s) {
+            auto it = pending.find(s);
+            if (it == pending.end())
+                return false;
+            if (it->second.kind == EntryKind::Outcome) {
+                out_seq = s;
+                out_entry = it->second;
+                return true;
+            }
+        }
+    }
+
+    Action try_fast_forward_outcome_or_jump(uint32_t seq, uint32_t target_act)
+    {
+        uint32_t out_seq = 0;
+        JournalEntry out_e;
+        if ((host_state == 5 || host_state == 6) && find_contiguous_outcome(out_seq, out_e)) {
+            for (uint32_t s = applied_seq + 1; s <= out_seq; ++s)
+                pending.erase(s);
+            applied_seq = out_seq;
+            if (outcome_applied != 0)
+                return {};
+            outcome_applied = out_e.outcome_state;
+            Action a;
+            a.kind = ActionKind::ApplyOutcome;
+            a.seq = out_seq;
+            a.entry = out_e;
+            return a;
+        }
+        if (!host_state_allows_act_jump(host_state))
+            return {};
+        Action a;
+        a.kind = ActionKind::JumpToAct;
+        a.seq = seq;
+        a.target_act = target_act;
+        return a;
+    }
+
     // Inspects and pops (or requests JumpToAct for) the next ordered entry when the guest is playing (state == 3).
     // Strictly enforces sequence ordering: never skips over missing sequence numbers, and applies Outcome only after
-    // all earlier entries have been applied.
+    // all earlier entries have been applied (or fast-forwards contiguous entries to Outcome when host finished, BUG-1738).
     Action next_action(uint32_t local_act, uint32_t local_state)
     {
         if (run_id == 0 || local_state != 3)
@@ -679,8 +827,8 @@ struct GuestJournal {
         auto it = pending.find(applied_seq + 1);
         if (it == pending.end()) {
             // If no pending entries, check if late-join welcome act is ahead of local_act (e.g., host jumped with no
-            // journal entries yet, or initial act > 0). Only jump while host is actively playing (host_state == 3).
-            if (pending.empty() && host_state == 3 && host_act > local_act) {
+            // journal entries yet, or initial act > 0). Only jump while host is actively playing or paused (3 or 4).
+            if (pending.empty() && (host_state == 3 || host_state == 4) && host_act > local_act) {
                 Action a;
                 a.kind = ActionKind::JumpToAct;
                 a.target_act = host_act;
@@ -692,31 +840,16 @@ struct GuestJournal {
         const JournalEntry e = it->second;
         switch (e.kind) {
         case EntryKind::Act:
-            if (e.act > local_act) {
-                if (host_state != 3)
-                    return {};
-                // Keep entry in pending until local_act actually reaches e.act
-                Action a;
-                a.kind = ActionKind::JumpToAct;
-                a.seq = e.seq;
-                a.target_act = e.act;
-                return a;
-            }
+            if (e.act > local_act)
+                return try_fast_forward_outcome_or_jump(e.seq, e.act);
             // Already at or past e.act: consume it and continue on next call
             applied_seq = e.seq;
             pending.erase(it);
             return next_action(local_act, local_state);
 
         case EntryKind::Goal:
-            if (e.goal.act > local_act) {
-                if (host_state != 3)
-                    return {};
-                Action a;
-                a.kind = ActionKind::JumpToAct;
-                a.seq = e.seq;
-                a.target_act = e.goal.act;
-                return a;
-            }
+            if (e.goal.act > local_act)
+                return try_fast_forward_outcome_or_jump(e.seq, e.goal.act);
             applied_seq = e.seq;
             pending.erase(it);
             if (e.goal.act < local_act)
@@ -730,15 +863,8 @@ struct GuestJournal {
             }
 
         case EntryKind::GoalUncredit:
-            if (e.goal.act > local_act) {
-                if (host_state != 3)
-                    return {};
-                Action a;
-                a.kind = ActionKind::JumpToAct;
-                a.seq = e.seq;
-                a.target_act = e.goal.act;
-                return a;
-            }
+            if (e.goal.act > local_act)
+                return try_fast_forward_outcome_or_jump(e.seq, e.goal.act);
             applied_seq = e.seq;
             pending.erase(it);
             if (e.goal.act < local_act)
@@ -1705,6 +1831,7 @@ struct BlobAssembler {
     uint16_t expected_total = 0;
     uint32_t expected_bytes = 0;
     uint32_t expected_crc = 0;
+    uint32_t received_bytes = 0;
     std::map<uint16_t, std::vector<uint8_t>> chunks;
 
     void reset()
@@ -1715,6 +1842,7 @@ struct BlobAssembler {
         expected_total = 0;
         expected_bytes = 0;
         expected_crc = 0;
+        received_bytes = 0;
         chunks.clear();
     }
 
@@ -1723,7 +1851,7 @@ struct BlobAssembler {
     {
         out_blob.clear();
         if (c.blob_id == 0 || c.chunk_total == 0 || c.chunk_idx >= c.chunk_total || c.total_bytes == 0 ||
-            c.total_bytes > kMaxBlobBytes || c.data.empty())
+            c.total_bytes > kMaxBlobBytes || c.data.empty() || c.data.size() > c.total_bytes)
             return false;
         if (active_blob_id != c.blob_id || active_kind != c.blob_kind) {
             // Only accept strictly newer blob_id if same kind, or fresh start
@@ -1739,9 +1867,20 @@ struct BlobAssembler {
         } else if (expected_total != c.chunk_total || expected_bytes != c.total_bytes || expected_crc != c.crc32) {
             return false;
         }
+        uint32_t prev_sz = 0;
+        if (auto it = chunks.find(c.chunk_idx); it != chunks.end())
+            prev_sz = (uint32_t)it->second.size();
+        uint64_t next_bytes = (uint64_t)received_bytes - (uint64_t)prev_sz + (uint64_t)c.data.size();
+        if (next_bytes > (uint64_t)expected_bytes)
+            return false;
+        received_bytes = (uint32_t)next_bytes;
         chunks[c.chunk_idx] = c.data;
         if (chunks.size() < expected_total)
             return false;
+        if (received_bytes != expected_bytes) {
+            reset();
+            return false;
+        }
         std::vector<uint8_t> assembled;
         assembled.reserve(expected_bytes);
         for (uint16_t i = 0; i < expected_total; i++) {
@@ -1783,9 +1922,10 @@ inline int clamp_editor_act(int act, int num_acts, int max_acts = 8)
 }
 
 // Bounded multi-stream blob reassembler keyed by (sender_slot, blob_kind) so 3-4p concurrent edits and
-// interleaved BLOB_RESOURCE / BLOB_TERRAFORM transfers never reset or corrupt each other (BUG-1697).
+// interleaved BLOB_RESOURCE / BLOB_TERRAFORM transfers never reset or corrupt each other (BUG-1697, BUG-1740).
 struct MultiBlobAssembler {
     static constexpr size_t kMaxStreams = 16;
+    static constexpr size_t kMaxCompletedHistory = 64;
 
     struct StreamEntry {
         BlobAssembler assembler;
@@ -1793,6 +1933,7 @@ struct MultiBlobAssembler {
     };
 
     std::map<uint16_t, StreamEntry> streams;
+    std::map<uint16_t, uint32_t> last_completed_blob_id;
     uint64_t touch_seq = 0;
 
     static uint16_t stream_key(uint8_t sender_slot, uint8_t blob_kind)
@@ -1803,6 +1944,7 @@ struct MultiBlobAssembler {
     void clear()
     {
         streams.clear();
+        last_completed_blob_id.clear();
         touch_seq = 0;
     }
 
@@ -1818,6 +1960,12 @@ struct MultiBlobAssembler {
             else
                 ++it;
         }
+        for (auto it = last_completed_blob_id.begin(); it != last_completed_blob_id.end();) {
+            if ((uint8_t)(it->first >> 8) == sender_slot)
+                it = last_completed_blob_id.erase(it);
+            else
+                ++it;
+        }
     }
 
     bool push(uint8_t sender_slot, const BlobChunk& c, std::vector<uint8_t>& out_blob)
@@ -1825,10 +1973,14 @@ struct MultiBlobAssembler {
         out_blob.clear();
         if (c.blob_id == 0 || (c.blob_kind != BLOB_RESOURCE && c.blob_kind != BLOB_TERRAFORM) ||
             c.chunk_total == 0 || c.chunk_total > kMaxBlobChunks || c.chunk_idx >= c.chunk_total ||
-            c.total_bytes == 0 || c.total_bytes > kMaxBlobBytes || c.data.empty())
+            c.total_bytes == 0 || c.total_bytes > kMaxBlobBytes || c.data.empty() || c.data.size() > c.total_bytes)
             return false;
 
         uint16_t key = stream_key(sender_slot, c.blob_kind);
+        if (auto lit = last_completed_blob_id.find(key); lit != last_completed_blob_id.end()) {
+            if ((int32_t)(c.blob_id - lit->second) <= 0)
+                return false;
+        }
         auto it = streams.find(key);
         if (it == streams.end()) {
             if (streams.size() >= kMaxStreams) {
@@ -1844,8 +1996,61 @@ struct MultiBlobAssembler {
         it->second.last_touch = ++touch_seq;
         if (!it->second.assembler.push(c, out_blob))
             return false;
+        if (last_completed_blob_id.size() >= kMaxCompletedHistory && !last_completed_blob_id.count(key))
+            last_completed_blob_id.erase(last_completed_blob_id.begin());
+        last_completed_blob_id[key] = c.blob_id;
         streams.erase(it);
         return true;
+    }
+};
+
+// Per-peer paced outgoing K_ED_BLOB_CHUNK queue with stale-kind superseding (BUG-1740).
+struct PacedBlobQueue {
+    std::map<uint8_t, std::vector<BlobChunk>> queues;
+
+    void clear() { queues.clear(); }
+    bool empty() const { return queues.empty(); }
+
+    size_t pending_chunks() const
+    {
+        size_t n = 0;
+        for (const auto& [peer, q] : queues)
+            n += q.size();
+        return n;
+    }
+
+    void erase_peer(uint8_t peer) { queues.erase(peer); }
+
+    // Appends chunks for `peer`, first discarding any unsent queued chunks of the same `blob_kind`.
+    void enqueue(uint8_t peer, const std::vector<BlobChunk>& chunks)
+    {
+        if (chunks.empty())
+            return;
+        uint8_t kind = chunks[0].blob_kind;
+        auto& q = queues[peer];
+        q.erase(std::remove_if(q.begin(), q.end(), [kind](const BlobChunk& c) { return c.blob_kind == kind; }),
+                q.end());
+        q.insert(q.end(), chunks.begin(), chunks.end());
+    }
+
+    // Pops up to `max_chunks` from `peer`'s queue while `can_send()` returns true.
+    template <class CanSendFn, class EmitFn>
+    size_t drain_peer(uint8_t peer, size_t max_chunks, CanSendFn&& can_send, EmitFn&& emit)
+    {
+        auto it = queues.find(peer);
+        if (it == queues.end())
+            return 0;
+        auto& q = it->second;
+        size_t sent = 0;
+        while (sent < max_chunks && sent < q.size() && can_send()) {
+            emit(q[sent]);
+            sent++;
+        }
+        if (sent > 0)
+            q.erase(q.begin(), q.begin() + (ptrdiff_t)sent);
+        if (q.empty())
+            queues.erase(it);
+        return sent;
     }
 };
 

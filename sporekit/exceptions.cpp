@@ -31,7 +31,8 @@ static bool module_return_address(uint32_t v)
 {
     MEMORY_BASIC_INFORMATION mbi;
     if (v < 0x10000 || !VirtualQuery((const void*)(uintptr_t)(v - 7), &mbi, sizeof mbi) || mbi.State != MEM_COMMIT ||
-        mbi.Type != MEM_IMAGE || !(mbi.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE | PAGE_EXECUTE_READWRITE)) ||
+        mbi.Type != MEM_IMAGE || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) ||
+        !(mbi.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE | PAGE_EXECUTE_READWRITE)) ||
         (uintptr_t)mbi.BaseAddress + mbi.RegionSize < (uintptr_t)v ||
         mbi.AllocationBase == (void*)GetModuleHandleW(nullptr))
         return false;
@@ -50,7 +51,7 @@ static bool exe_return_address(uint32_t v)
         lo = (uintptr_t)base + sec->VirtualAddress;
         hi = lo + sec->Misc.VirtualSize;
     }
-    if (v < lo + 6 || v >= hi)
+    if (v < lo + 7 || v >= hi)
         return false;
     const uint8_t* c = (const uint8_t*)v;
     return c[-5] == 0xE8 || (c[-6] == 0xFF && (c[-5] & 0x38) == 0x10) || (c[-2] == 0xFF && (c[-1] & 0xF8) == 0xD0) ||
@@ -75,8 +76,8 @@ bool exceptions_last(EXCEPTION_RECORD* er, CONTEXT* ctx, double* t, DWORD* tid)
     }
     if (g_last_t.load() < 0)
         return false;
-    std::lock_guard<std::mutex> lk(g_mu);
     ThreadFlag tf(SK_TF_IN_EXC);
+    std::lock_guard<std::mutex> lk(g_mu);
     *er = g_last_er;
     *ctx = g_last_ctx;
     *t = g_last_t.load();
@@ -85,7 +86,8 @@ bool exceptions_last(EXCEPTION_RECORD* er, CONTEXT* ctx, double* t, DWORD* tid)
     return true;
 }
 // a fault inside SporeKit or a mod (a DLL under mods\): told to the mods at the next frame
-static std::atomic<bool> g_mod_fault{false};
+// 3-state atomic handshake: 0 = idle, 1 = writing, 2 = ready
+static std::atomic<int> g_mod_fault_state{0};
 static char g_mod_fault_text[256];
 
 static bool in_our_code(uintptr_t eip, std::string& name)
@@ -106,15 +108,16 @@ static std::atomic<uint32_t> g_total{0};
 // A stack overflow (BUG-0056): the faulting thread has about one page of stack left. The handler
 // only copies into these statics (no lock, no allocation, no log) and the crash report thread
 // formats them on its own stack (diag.cpp).
-static volatile LONG g_so_taken;
+static std::atomic<int> g_so_taken{0};
+static std::atomic<bool> g_so_ready{false};
 static EXCEPTION_RECORD g_so_er;
 static CONTEXT g_so_ctx;
-static volatile DWORD g_so_tid;
-static volatile double g_so_t = -1;
+static DWORD g_so_tid;
+static double g_so_t = -1;
 
 bool exceptions_stack_overflow(EXCEPTION_RECORD* er, CONTEXT* ctx, DWORD* tid, double* t)
 {
-    if (g_so_t < 0)
+    if (!g_so_ready.load(std::memory_order_acquire))
         return false;
     *er = g_so_er;
     *ctx = g_so_ctx;
@@ -220,11 +223,13 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS* ep)
         code != EXCEPTION_PRIV_INSTRUCTION)
         return EXCEPTION_CONTINUE_SEARCH;
     if (code == EXCEPTION_STACK_OVERFLOW && fixed(g_fix_stackov)) {
-        if (InterlockedCompareExchange(&g_so_taken, 1, 0) == 0) {
+        int expected = 0;
+        if (g_so_taken.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
             memcpy(&g_so_er, ep->ExceptionRecord, sizeof g_so_er);
             memcpy(&g_so_ctx, ep->ContextRecord, sizeof g_so_ctx);
             g_so_tid = GetCurrentThreadId();
             g_so_t = now_seconds();
+            g_so_ready.store(true, std::memory_order_release);
         }
         g_total++;
         return EXCEPTION_CONTINUE_SEARCH;
@@ -265,14 +270,20 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS* ep)
         for (int i = 0; i < words; i++)
             r.stack[i] = sp[i];
         // the call chain (roughly): return addresses within 2 KB of the stack, same committed region
-        const uint32_t* end = (const uint32_t*)((const uint8_t*)mbi.BaseAddress + mbi.RegionSize);
+        uintptr_t end_addr = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
         int n = 0, m = 0;
-        for (const uint32_t* q = sp; q < end && q < sp + 512 && (n < 10 || m < 8); q++)
-            if (exe_return_address(*q)) {
+        for (int i = 0; i < 512 && (n < 10 || m < 8); i++) {
+            uintptr_t qa = (uintptr_t)sp + (uintptr_t)i * sizeof(uint32_t);
+            if (qa < (uintptr_t)sp || qa > end_addr || end_addr - qa < sizeof(uint32_t))
+                break;
+            uint32_t val = 0;
+            memcpy(&val, (const void*)qa, sizeof val);
+            if (exe_return_address(val)) {
                 if (n < 10)
-                    r.rets[n++] = *q;
-            } else if (m < 8 && module_return_address(*q))
-                r.mrets[m++] = *q;
+                    r.rets[n++] = val;
+            } else if (m < 8 && module_return_address(val))
+                r.mrets[m++] = val;
+        }
     }
     bool seen = false; // a place seen before, or the 64 places full: not logged again
     {
@@ -322,9 +333,12 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS* ep)
                 x.where = r.where;
     }
     std::string mod;
-    if (!g_mod_fault.load() && in_our_code(eip, mod)) {
-        snprintf(g_mod_fault_text, sizeof g_mod_fault_text, "0x%08X %s", (unsigned)eip, r.where.c_str());
-        g_mod_fault = true;
+    if (g_mod_fault_state.load(std::memory_order_acquire) == 0 && in_our_code(eip, mod)) {
+        int expected = 0;
+        if (g_mod_fault_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+            snprintf(g_mod_fault_text, sizeof g_mod_fault_text, "0x%08X %s", (unsigned)eip, r.where.c_str());
+            g_mod_fault_state.store(2, std::memory_order_release);
+        }
     }
     // logging takes the log mutex only (and drops the lines when this thread already holds it)
     logf(&g_kit_mod, SK_ERROR,
@@ -369,8 +383,8 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS* ep)
 void exceptions_fault_test()
 {
     volatile uint8_t* page = (volatile uint8_t*)test_fault_page();
-    std::lock_guard<std::mutex> lk(g_mu);
     ThreadFlag tf(SK_TF_IN_EXC);
+    std::lock_guard<std::mutex> lk(g_mu);
     page[0] = 1;
 }
 
@@ -459,6 +473,7 @@ std::string exceptions_edge_test()
     g_edge_tid = 0;
     bool recorded;
     {
+        ThreadFlag tf(SK_TF_IN_EXC);
         std::lock_guard<std::mutex> lk(g_mu);
         recorded = g_last_tid == tid && (uintptr_t)g_last_er.ExceptionAddress == (uintptr_t)sk_edge_fault_at;
     }
@@ -486,8 +501,8 @@ static void storm_check()
     since = now;
     char text[320] = "";
     {
-        std::lock_guard<std::mutex> lk(g_mu);
         ThreadFlag tf(SK_TF_IN_EXC);
+        std::lock_guard<std::mutex> lk(g_mu);
         for (auto& r : g_recs) {
             uint32_t n = r.count - r.mark;
             r.mark = r.count;
@@ -509,10 +524,12 @@ void exceptions_pump()
 {
     if (fixed(g_fix_faultstorm))
         storm_check();
-    if (!g_mod_fault.exchange(false))
+    if (g_mod_fault_state.load(std::memory_order_acquire) != 2)
         return;
     char t[256];
     memcpy(t, g_mod_fault_text, sizeof t);
+    t[sizeof(t) - 1] = '\0';
+    g_mod_fault_state.store(0, std::memory_order_release);
     logf(&g_kit_mod, SK_WARN, "a fault in SporeKit / mod code was caught: %s (the mods are told)", t);
     fire(SK_EV_FAULT, t);
 }
@@ -524,10 +541,10 @@ void exceptions_install()
 
 std::string exceptions_report()
 {
-    std::lock_guard<std::mutex> lk(g_mu);
     ThreadFlag tf(SK_TF_IN_EXC);
+    std::lock_guard<std::mutex> lk(g_mu);
     std::string s = "total faults: " + std::to_string(g_total.load()) + "\n";
-    if (g_so_t >= 0) {
+    if (g_so_ready.load(std::memory_order_acquire)) {
         char b[160];
         snprintf(b, sizeof b, "0xC00000FD stack overflow at 0x%08X tid=%lu%s esp=%08X\n", (unsigned)g_so_ctx.Eip,
                  g_so_tid, g_so_tid == main_thread_id() ? " (main)" : "", (unsigned)g_so_ctx.Esp);
@@ -556,8 +573,8 @@ std::string exceptions_report()
 
 void exceptions_clear()
 {
-    std::lock_guard<std::mutex> lk(g_mu);
     ThreadFlag tf(SK_TF_IN_EXC);
+    std::lock_guard<std::mutex> lk(g_mu);
     g_recs.clear();
     g_total = 0;
 }

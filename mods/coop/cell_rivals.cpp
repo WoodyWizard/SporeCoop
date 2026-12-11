@@ -38,6 +38,7 @@ struct RivalPlayer {
     int32_t dna = 0;
     uint16_t parts_mask = 0;
     uint16_t kills = 0;
+    int32_t plant = -1; // BUG-1706: saved plant food for omnivore rejoin diet preservation
     bool reported = false;
 };
 
@@ -89,6 +90,7 @@ static int32_t g_queued_creature_dna = 0;
 static int32_t g_paid_creature_dna = 0;
 static cell_rivals_logic::DraftPayoutLedger g_payout_ledger;
 static double g_war_pvp_last_hit[rivals::kMaxPlayers] = {};
+static cell_logic::HostPvpCooldown g_rivals_host_pvp_cd; // BUG-1705 (CELL-03): Host per-(from, victim) cooldown
 static double g_last_war_hint_at = 0.0;
 
 static void rivals_reset_world(bool clear_payouts)
@@ -101,6 +103,7 @@ static void rivals_reset_world(bool clear_payouts)
         g_host_prog_dirty[i] = false;
         g_war_pvp_last_hit[i] = 0.0;
     }
+    g_rivals_host_pvp_cd.clear();
     g_saved_prog.clear();
     g_last_prog_send = -100.0;
     g_last_sent_prog = {};
@@ -228,6 +231,8 @@ static bool read_local_progress(cell_rivals_logic::ProgressMsg& out)
     out.food = std::clamp(food, 0, cell_rivals_logic::kMaxFood);
     out.dna = std::clamp(dna, 0, cell_rivals_logic::kMaxDna);
     out.parts_mask = mask;
+    uint8_t* s = S();
+    out.plant = s ? std::clamp(F<int32_t>(s, 0x20), 0, out.food) : -1;
     return true;
 }
 
@@ -539,7 +544,7 @@ void rivals_on_late_food(uint8_t from, int food, bool plant)
     if (!is_host() || !rivals_active() || from == 0 || food <= 0)
         return;
     if (g_fix_cell_rejoin_progress && from < rivals::kMaxPlayers && !g_slot_key[from].empty())
-        g_saved_prog.apply_rollback(g_slot_key[from], food);
+        g_saved_prog.apply_rollback(g_slot_key[from], food, plant);
     net::Writer w;
     cell_rivals_logic::write_food_rollback(w, -food, plant);
     if (rivals::send_faction_to(from, rivals::Stage::Cell, cell_rivals_logic::kSubFoodRollback, w))
@@ -641,9 +646,11 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                 if (now <= g_rejoin_window_until[from] && (saved->food > pm.food || missing_parts != 0)) {
                     int32_t target_food = std::max(saved->food, pm.food);
                     uint16_t target_parts = (uint16_t)(saved->parts_mask | pm.parts_mask);
+                    int32_t target_plant = (saved->food >= pm.food) ? saved->plant : pm.plant;
                     rp.food = target_food;
                     rp.dna = pm.dna;
                     rp.parts_mask = target_parts;
+                    rp.plant = target_plant;
                     rp.kills = std::max(rp.kills, saved->kills);
                     rp.reported = true;
                     g_host_prog_dirty[from] = true;
@@ -651,12 +658,13 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                     if (now - g_last_restore_tx[from] >= 1.5) {
                         g_last_restore_tx[from] = now;
                         net::Writer rw;
-                        write_restore_progress(rw, {target_food, target_parts});
+                        write_restore_progress(rw, {target_food, target_parts, target_plant});
                         if (rivals::send_faction_to(from, rivals::Stage::Cell, kSubRestoreProgress, rw)) {
                             g_rv.rejoin_restores_sent++;
                             H->log(M, SK_INFO,
-                                   "cell_rivals: restoring rejoined guest %u (%s) progress food %d -> %d parts=0x%04X (BUG-1603)",
-                                   (unsigned)from, pkey.c_str(), (int)pm.food, (int)target_food, (unsigned)target_parts);
+                                   "cell_rivals: restoring rejoined guest %u (%s) progress food %d -> %d plant=%d parts=0x%04X (BUG-1603/BUG-1706)",
+                                   (unsigned)from, pkey.c_str(), (int)pm.food, (int)target_food, (int)target_plant,
+                                   (unsigned)target_parts);
                         }
                     }
                     if (!rivals::race_state().stage_finished && bar_is_full(rp.food) &&
@@ -670,9 +678,11 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         rp.food = pm.food;
         rp.dna = pm.dna;
         rp.parts_mask = pm.parts_mask;
+        if (pm.plant >= 0)
+            rp.plant = pm.plant;
         rp.reported = true;
         if (g_fix_cell_rejoin_progress && !pkey.empty())
-            g_saved_prog.remember(pkey, rp.food, rp.parts_mask, rp.kills);
+            g_saved_prog.remember(pkey, rp.food, rp.parts_mask, rp.kills, rp.plant);
         if (changed) {
             g_host_prog_dirty[from] = true;
             push_player_progress_host(from);
@@ -690,7 +700,8 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             bool vic_present = hm.victim > 0 && net::is_player(*C.sess, hm.victim);
             bool war = rivals::at_war(from, hm.victim);
             auto act = route_war_pvp_hit(rivals_active(), war, from, hm.attacker, hm.victim, vic_present);
-            if (act == WarHitAction::Refuse) {
+            double now = H ? H->time_seconds() : 0.0;
+            if (act == WarHitAction::Refuse || !g_rivals_host_pvp_cd.ready_and_stamp(from, hm.victim, now)) {
                 g_rv.pvp_blocked++;
                 g_n.pvp_refused++;
                 trace::ev("pvp", "rivals refused", "from %u -> %u dmg=%u (war=%d)", (unsigned)from, (unsigned)hm.victim,
@@ -846,7 +857,7 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             return;
         bool restored = false;
         if (rm.food > cur.food) {
-            set_food_total(rm.food);
+            set_food_total(rm.food, rm.plant);
             restored = true;
         }
         uint16_t missing = (uint16_t)(rm.parts_mask & ~cur.parts_mask);
@@ -952,24 +963,39 @@ static std::vector<rivals::UiRow> on_cell_extra_ui_rows()
     if (!rivals_active())
         return rows;
     uint32_t kGold = 0xFFF2D479, kGreen = 0xFF7BE882, kDim = 0xFFB0BEC8;
-    rows.push_back({"Cell Rivals (war PvP, no KO, no NPC diplomacy)", "", nullptr, kGold});
+    rows.push_back({i18n::tr("Cell Rivals (war PvP, no KO, no NPC diplomacy)",
+                             "Соперники (Клетка): PvP в войне, без нокаута, без дипломатии NPC"),
+                    "", nullptr, kGold});
     if (C.sess) {
+        uint8_t me = C.sess->my_id();
         const auto& race = rivals::race_state();
         for (const auto& p : C.sess->players()) {
             if (!rivals::valid_player(p.id))
                 continue;
             const auto& pr = race.players[p.id];
             int pct = (int)std::round(std::clamp(pr.primary, 0.0f, 1.0f) * 100.0f);
-            int food = (int)std::round(pr.extra);
-            char b[192];
-            snprintf(b, sizeof b, "  %s: bar %d%% (%d/1000) DNA %.0f parts=%u kills=%u", p.name.c_str(), pct, food,
-                     pr.secondary, (unsigned)pr.stat_a, (unsigned)pr.stat_b);
+            bool show_private = cell_rivals_logic::show_private_ui_fields(me, p.id, rivals::allied(me, p.id));
+            char b[224];
+            if (show_private) {
+                int food = (int)std::round(pr.extra);
+                snprintf(b, sizeof b,
+                         i18n::tr("  %s: bar %d%% (%d/1000) DNA %.0f parts=%u kills=%u",
+                                  "  %s: шкала %d%% (%d/1000) ДНК %.0f части=%u убийства=%u"),
+                         p.name.c_str(), pct, food, pr.secondary, (unsigned)pr.stat_a, (unsigned)pr.stat_b);
+            } else {
+                // BUG-1706 (CELL-04): hide exact food, DNA, and part count for non-allied rivals
+                snprintf(b, sizeof b, i18n::tr("  %s: bar %d%% kills=%u", "  %s: шкала %d%% убийства=%u"),
+                         p.name.c_str(), pct, (unsigned)pr.stat_b);
+            }
             rows.push_back({b, "", nullptr, pr.finish_rank == 1 ? kGreen : 0});
         }
     }
     if (g_queued_creature_dna > 0) {
-        char b[128];
-        snprintf(b, sizeof b, "  Queued Creature DNA draft payout: +%d", (int)g_queued_creature_dna);
+        char b[160];
+        snprintf(b, sizeof b,
+                 i18n::tr("  Queued Creature DNA draft payout: +%d",
+                          "  Ожидаемая выплата драфта ДНК Существа: +%d"),
+                 (int)g_queued_creature_dna);
         rows.push_back({b, "", nullptr, kDim});
     }
     return rows;
@@ -1004,13 +1030,14 @@ void rivals_on_player_leave(int id)
         if (g_fix_cell_rejoin_progress && g_rp[id].reported) {
             std::string pkey = !g_slot_key[id].empty() ? g_slot_key[id] : cell_player_key((uint8_t)id);
             if (!pkey.empty()) {
-                g_saved_prog.remember(pkey, g_rp[id].food, g_rp[id].parts_mask, g_rp[id].kills);
+                g_saved_prog.remember(pkey, g_rp[id].food, g_rp[id].parts_mask, g_rp[id].kills, g_rp[id].plant);
                 if (H && M)
                     H->log(M, SK_INFO,
-                           "cell_rivals: saved leaving player %d (%s) progress food=%d parts=0x%04X for rejoin (BUG-1603)",
-                           id, pkey.c_str(), (int)g_rp[id].food, (unsigned)g_rp[id].parts_mask);
+                           "cell_rivals: saved leaving player %d (%s) progress food=%d plant=%d parts=0x%04X for rejoin (BUG-1603/BUG-1706)",
+                           id, pkey.c_str(), (int)g_rp[id].food, (int)g_rp[id].plant, (unsigned)g_rp[id].parts_mask);
             }
         }
+        g_rivals_host_pvp_cd.clear_player((uint8_t)id); // BUG-1705
         g_rp[id] = RivalPlayer{};
         g_slot_key[id].clear();
         g_rejoin_window_until[id] = H ? H->time_seconds() + 45.0 : 45.0;

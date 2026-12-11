@@ -776,6 +776,24 @@ static void test_wave_de_fixes()
         CHECK(!tr.on_ack(1, seq3), "duplicate ACK ignored");
         CHECK(tr.inflight.empty(), "inflight empty after ACK");
     }
+    // BUG-1732: OP_HOMES_SYNC rebuild prunes stale active & offline protected homeworlds from prior saves/emigrations
+    {
+        HomeProtectionTable ht;
+        ht.set(0, 100, 1001);
+        ht.set(1, 200, 2001);
+        ht.add_offline(300, 3001);
+        CHECK(ht.is_protected_planet(2001) && ht.is_protected_planet(3001), "old homes protected before rebuild");
+
+        std::vector<ProtectedHome> active_new = {{0, 100, 1001}, {1, 250, 2501}};
+        std::vector<std::pair<uint32_t, uint32_t>> offline_new = {{400, 4001}};
+        ht.rebuild(active_new, offline_new);
+
+        CHECK(ht.is_protected_planet(1001) && ht.is_protected_planet(2501), "new active homes protected");
+        CHECK(ht.is_protected_planet(4001), "new offline home protected");
+        CHECK(!ht.is_protected_planet(2001), "stale emigrated home pruned");
+        CHECK(!ht.is_protected_planet(3001), "stale offline home pruned");
+        CHECK(!ht.is_protected_star(200) && !ht.is_protected_star(300), "stale home stars pruned");
+    }
 }
 
 int main()

@@ -493,7 +493,7 @@ static int add_charges(const Key& key, int n, bool& is_new)
 {
     is_new = false;
     void* inv = inventory();
-    if (!inv || n <= 0 || !a_AddAmmo)
+    if (!inv || n <= 0 || !a_AddAmmo || gift_denied(key.v[0]))
         return 0;
     void* t = as_tool(vcall<void*>(inv, 0x68 / 4, key.v)); // GetTool
     if (t) {
@@ -507,9 +507,16 @@ static int add_charges(const Key& key, int n, bool& is_new)
     if (!a_AddItemByKey)
         return 0;
     thiscall<void>(a_AddItemByKey, inv, key.v);
-    t = as_tool(vcall<void*>(inv, 0x68 / 4, key.v));
+    void* item = vcall<void*>(inv, 0x68 / 4, key.v);
+    t = as_tool(item);
     if (!t)
         return 0;
+    if (!(F<uint32_t>(t, kFlags) & 0x20)) {
+        // BUG-1734: reject non-ammo permanent unlock tools arriving via K_TOOL AddItemByKey.
+        vcall<bool>(inv, 0x78 / 4, item); // RemoveItem
+        refresh_palettes();
+        return 0;
+    }
     is_new = true;
     set_charges(t, std::min(n, std::max(1, F<int>(t, kMaxAmmo))));
     refresh_palettes();
@@ -1220,6 +1227,8 @@ static void* make_cargo(uint8_t type, const Key& k, int n)
     void* out = nullptr;
     if ((type == 1 || type == 6) && a_AnimalCargo && a_AnimalMgr) {
         void* mgr = cdecl_call<void*>(a_AnimalMgr);
+        if (!mgr)
+            return nullptr;
         thiscall<void>(a_AnimalCargo, mgr, &out, k.v, n, type == 6);
     } else if (type == 0 && a_PlantMgr && a_PlantFind) {
         void* mgr = cdecl_call<void*>(a_PlantMgr);
@@ -1860,6 +1869,25 @@ static void tick_pending(double now)
         }
         Out o = g_out[i];
         g_out.erase(g_out.begin() + i);
+        // BUG-1733: match on_session_end() BUG-0542 rule; never refund already-delivered K_TOOL/K_SELL
+        // when the receiver disconnects before K_ACK (prevents deterministic item/spice duplication).
+        if (!spacelogic::should_refund_on_peer_leave(g_delivered_fix, o.delivered, o.kind == K_OFFER)) {
+            g_kept_at_end++;
+            H->log(M, SK_INFO, "trade: %d x %s reached %s before they left: not given back", o.n, o.name.c_str(),
+                   spaceext::name_of(o.to).c_str());
+            bool other_world = g_sale_pay_world_fix && spaceext::owed_id() && o.tag.epoch != spaceext::world_epoch();
+            if (o.kind == K_SELL && here() && !other_world) {
+                int total = o.n * o.price;
+                add_money(total);
+                g_sales++;
+                g_sold += o.n;
+                g_earned += total;
+            } else if (o.kind == K_SELL && g_sale_owed_fix) {
+                g_owed_sales.push_back({o.n * o.price, o.n, o.name, o.tag});
+                g_sales_owed++;
+            }
+            continue;
+        }
         refund(o, o.n, spaceext::name_of(o.to) + spaceext::tr(" left", " вышел(а)"));
     }
 }

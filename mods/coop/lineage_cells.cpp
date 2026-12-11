@@ -256,6 +256,9 @@ void on_bundle(uint8_t owner, uint8_t from, uint32_t id, std::vector<uint8_t>&& 
     if (is_host()) {
         if (owner != from || !setting())
             return; // a guest offers only its own, and only while the host plays the setting
+        // BUG-1706 (CELL-09): never let a guest overwrite a shared id already owned by another player (e.g. host)
+        if (auto it = g_store.find(id); it != g_store.end() && it->second.first != owner)
+            return;
         if (g_store.size() >= lineage::kMaxPool && !g_store.count(id))
             return;
         if (!register_bundle(data, id, "player " + std::to_string(owner) + "'s old cell").instance)

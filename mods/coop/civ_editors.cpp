@@ -143,13 +143,13 @@ void own_opened()
     g_own_open_at = H->time_seconds();
     g_own_back_at = -1;
 }
-// the return paths: in Civ, or in an editor started from Civ (the result message comes while the editor closes)
+// the return paths: in Civ, or in an editor/load transition started from Civ (the result message comes while the editor closes)
 static bool active_return()
 {
     if (!guest_own() && !offline_own())
         return false;
     uint32_t m = game::mode_id();
-    return m == modes::kCiv || ((m == modes::kEditor || m == modes::kEdit) && g_last_stage_civ);
+    return m == modes::kCiv || ((m == modes::kEditor || m == modes::kEdit || m == modes::kLoad) && g_last_stage_civ);
 }
 
 bool allows(uint32_t) { return guest_own(); }
@@ -437,7 +437,8 @@ void tick(double now)
     uint32_t m = game::mode_id();
     if (m == modes::kCiv)
         g_last_stage_civ = true;
-    else if (m != modes::kEditor && m != modes::kEdit) {
+    else if (m != modes::kEditor && m != modes::kEdit && m != modes::kLoad) {
+        // BUG-1727: preserve g_last_stage_civ and g_rivals_pending_outfit across kLoad editor transitions.
         g_last_stage_civ = false;
         g_rivals_pending_outfit = {};
     }
@@ -464,8 +465,8 @@ void tick(double now)
                 g_own_back_at = now;
             else if (now - g_own_back_at > 10.0)
                 g_own_open = false;
-        } else if (m != modes::kCiv || now - g_own_open_at > 30.0)
-            g_own_open = false; // (another stage, a load; or the editor never opened)
+        } else if ((m != modes::kCiv && m != modes::kLoad) || now - g_own_open_at > 30.0)
+            g_own_open = false; // (another stage; or the editor never opened; BUG-1727: survive kLoad)
     }
     bool keep = designs::g_own_offline_fix && g_fix && !(S && S->connected());
     if (designs::g_own_offline_fix && !g_unacked.empty()) { // until the host's row names them

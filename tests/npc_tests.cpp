@@ -1072,6 +1072,38 @@ static void test_social_logic()
         CHECK(std::string(social_kind_name(4)) == "Pose");
         CHECK(std::string(social_kind_name(0)).empty());
     }
+    // BUG-1712 (CRE-28, CRE-30): Alpha social meter proportional scaling & K_RESULT DNA finite bounds
+    {
+        uint8_t d = 0, n = 0;
+        encode_progress_bytes(25.5f, 35.0f, false, d, n);
+        CHECK(n == 255 && d > 0 && d < 255); // ~73% (186/255), NOT 255/255!
+        encode_progress_bytes(35.0f, 35.0f, true, d, n);
+        CHECK(n == 255 && d == 255);
+        encode_progress_bytes(10.0f, 10.0f, false, d, n);
+        CHECK(n == 100 && d == 99); // never shows full before win
+        CHECK(sane_result_dna(0.f) && sane_result_dna(25.f));
+        CHECK(!sane_result_dna(-1.f) && !sane_result_dna(10000.f) && !sane_result_dna(NAN) && !sane_result_dna(INFINITY));
+    }
+    // BUG-1713 (CRE-11): NPC spawn/state/damage wire validation and MSG_NPC_RESYNC rate limit
+    {
+        using namespace npc_logic;
+        CHECK(sane_npc_spawn(1.f, 2.f, 3.f, 0.f, 0.f, 0.f, 1.f, 1.f, 10.f, 10.f));
+        CHECK(!sane_npc_spawn(NAN, 2.f, 3.f, 0.f, 0.f, 0.f, 1.f, 1.f, 10.f, 10.f));
+        CHECK(!sane_npc_spawn(1.f, 2.f, 3.f, 0.f, 0.f, 0.f, INFINITY, 1.f, 10.f, 10.f));
+        CHECK(!sane_npc_spawn(1.f, 2.f, 3.f, 0.f, 0.f, 0.f, 1.f, -1.f, 10.f, 10.f));
+        CHECK(!sane_npc_spawn(1.f, 2.f, 3.f, 0.f, 0.f, 0.f, 1.f, 1.f, NAN, 10.f));
+        CHECK(sane_npc_state(1.f, 2.f, 3.f, 0.f, 0.f, 0.f, 1.f, 5.f));
+        CHECK(!sane_npc_state(1e6f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.f, 5.f));
+        CHECK(!sane_npc_state(0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.f, -1.f));
+        CHECK(sane_wire_damage(10.f, kMaxPvpHitDmg));
+        CHECK(!sane_wire_damage(0.f, kMaxPvpHitDmg));
+        CHECK(!sane_wire_damage(-5.f, kMaxPvpHitDmg));
+        CHECK(!sane_wire_damage(NAN, kMaxPvpHitDmg));
+        CHECK(!sane_wire_damage(10000.f, kMaxPvpHitDmg));
+        CHECK(resync_rate_ok(10.0, 0.0));
+        CHECK(!resync_rate_ok(10.2, 10.0));
+        CHECK(resync_rate_ok(10.6, 10.0));
+    }
 }
 
 int main(int argc, char** argv)

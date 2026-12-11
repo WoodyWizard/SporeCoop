@@ -298,6 +298,8 @@ struct RunningCmd {
     uint64_t id;
     uintptr_t sp;
     std::string name;
+    SkMod* mod = nullptr;
+    bool held = false;
     std::function<void(const std::string&)> answer;
 };
 static std::vector<RunningCmd> g_running; // innermost last; the main thread only
@@ -307,10 +309,15 @@ static uint32_t g_cmds_cut;
 static void running_cut(RunningCmd& r)
 {
     g_cmds_cut++;
+    if (r.held) {
+        cmd_release(r.mod, true);
+        r.held = false;
+    }
     SKLOG(SK_WARN, "console: the command '%s' was cut off by a fault the game's handler caught (%u so far); "
                    "it is answered with an error (BUG-0966)", r.name.c_str(), g_cmds_cut);
-    r.answer("error: '" + r.name + "' was cut off by a fault the game's handler caught (the exception is in the "
-             "SporeKit log); the game goes on");
+    if (r.answer)
+        r.answer("error: '" + r.name + "' was cut off by a fault the game's handler caught (the exception is in the "
+                 "SporeKit log); the game goes on");
 }
 
 void command_tasks_cut_off(uintptr_t sp)
@@ -324,13 +331,18 @@ void command_tasks_cut_off(uintptr_t sp)
     }
 }
 
-static uint64_t running_begin(uintptr_t sp, const std::string& name, std::function<void(const std::string&)> answer)
+static uint64_t running_begin(uintptr_t sp, const std::string& name, SkMod* mod, bool& held_flag,
+                              std::function<void(const std::string&)> answer)
 {
     if (!fixed(g_fix_taskcut) || GetCurrentThreadId() != g_main_tid)
         return 0;
     uint64_t id = ++g_running_ids;
+    // Transfer the CmdHeld release responsibility into RunningCmd so both normal return (running_end)
+    // and Win32 SEH unwind (running_cut, where DWARF2 skips ~CmdHeld) release g_busy[mod].main once.
+    bool take = held_flag;
+    held_flag = false;
     // sp: the task's own frame (a pump or game loop pass later at or above it is not nested inside it)
-    g_running.push_back({id, sp, name, std::move(answer)});
+    g_running.push_back({id, sp, name, mod, take, std::move(answer)});
     return id;
 }
 
@@ -339,11 +351,32 @@ static void running_end(uint64_t id)
     while (id && !g_running.empty()) {
         RunningCmd r = std::move(g_running.back());
         g_running.pop_back();
-        if (r.id == id)
+        if (r.id == id) {
+            if (r.held) {
+                cmd_release(r.mod, true);
+                r.held = false;
+            }
             return;
+        }
         running_cut(r); // a task nested inside this one that a fault cut off
     }
 }
+
+struct RunningGuard {
+    uint64_t id = 0;
+    explicit RunningGuard(uint64_t id_) : id(id_) {}
+    void finish()
+    {
+        if (id) {
+            uint64_t cur = id;
+            id = 0;
+            running_end(cur);
+        }
+    }
+    ~RunningGuard() { finish(); }
+    RunningGuard(const RunningGuard&) = delete;
+    RunningGuard& operator=(const RunningGuard&) = delete;
+};
 
 static int run_cmd(const Cmd& c, const std::vector<std::string>& args, std::string& out)
 {
@@ -385,18 +418,31 @@ int command_exec_line(const std::string& line, std::string& out, bool from_main)
                "(the cheat console): use the devkit console (tools/sporectl.py)";
         return 1;
     }
-    if (from_main || (c.flags & SK_CMD_ANY_THREAD))
-        return run_cmd(c, args, out);
+    if (from_main || (c.flags & SK_CMD_ANY_THREAD)) {
+        RunningGuard rg(running_begin((uintptr_t)__builtin_frame_address(0), args[0], held.mod, held.held, nullptr));
+        int rc = run_cmd(c, args, out);
+        rg.finish();
+        return rc;
+    }
 
     struct Req {
-        HANDLE ev;
+        HANDLE ev = nullptr;
         std::string out;
         int rc = -1;
         std::vector<std::string> args;
         std::string name;
+        ~Req()
+        {
+            if (ev)
+                CloseHandle(ev);
+        }
     };
     auto req = std::make_shared<Req>();
     req->ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!req->ev) {
+        out += "error: CreateEvent failed";
+        return 1;
+    }
     req->args = args;
     req->name = args[0];
     auto post = (c.flags & SK_CMD_OUTSIDE_FRAME) ? run_outside_frame
@@ -417,23 +463,23 @@ int command_exec_line(const std::string& line, std::string& out, bool from_main)
             h = cmd_hold_locked(cc);
         }
         CmdHeld held{cc.mod, h};
-        // BUG-0966: answered with an error if a caught fault cuts the command off
-        uint64_t id = running_begin((uintptr_t)__builtin_frame_address(0), req->name, [req](const std::string& t) {
-            req->out = t;
-            req->rc = 1;
-            SetEvent(req->ev);
-        });
+        // BUG-0966 / BUG-1758: answered with an error and CmdHeld released if a caught fault cuts the command off
+        RunningGuard rg(running_begin((uintptr_t)__builtin_frame_address(0), req->name, held.mod, held.held,
+                                      [req](const std::string& t) {
+                                          req->out = t;
+                                          req->rc = 1;
+                                          SetEvent(req->ev);
+                                      }));
         req->rc = run_cmd(cc, req->args, req->out);
-        running_end(id);
+        rg.finish();
         SetEvent(req->ev);
     });
     DWORD w = WaitForSingleObject(req->ev, 60000);
     if (w != WAIT_OBJECT_0) {
         out += "timeout: main thread did not run the command within 60s (game loading or "
                "no frames yet)";
-        return 2; // req stays alive via shared_ptr in the queued lambda
+        return 2; // req (and its ev handle) stays alive until the queued lambda drops it
     }
-    CloseHandle(req->ev);
     out += req->out;
     return req->rc;
 }
@@ -528,15 +574,17 @@ static void start_next(Client& c)
             }
             CmdHeld held{cc.mod, h};
             std::string o;
-            // BUG-0966: answered with an error if a caught fault cuts the command off
-            uint64_t id = ok ? running_begin((uintptr_t)__builtin_frame_address(0), name, [out, rc, done](const std::string& t) {
-                std::lock_guard<std::mutex> lk(g_done_mu);
-                *out = t;
-                *rc = 1;
-                *done = true;
-            }) : 0;
+            // BUG-0966 / BUG-1758: answered with an error and CmdHeld released if a caught fault cuts the command off
+            RunningGuard rg(ok ? running_begin((uintptr_t)__builtin_frame_address(0), name, held.mod, held.held,
+                                               [out, rc, done](const std::string& t) {
+                                                   std::lock_guard<std::mutex> lk(g_done_mu);
+                                                   *out = t;
+                                                   *rc = 1;
+                                                   *done = true;
+                                               })
+                               : 0);
             int r = ok ? run_cmd(cc, args, o) : 1;
-            running_end(id);
+            rg.finish();
             std::lock_guard<std::mutex> lk(g_done_mu);
             *out = ok ? o : "command vanished";
             *rc = r;

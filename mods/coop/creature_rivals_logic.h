@@ -23,7 +23,8 @@ constexpr int32_t kInfPerImpress = 10;
 constexpr int32_t kInfPerAlly = 25;
 constexpr float kMinNestSeparation = 25.0f; // m: avoid overlapping host home nest when farther nests exist
 constexpr size_t kMaxSpeciesRecords = 512;
-constexpr size_t kMaxReportedParts = 64;
+constexpr size_t kMaxReportedParts = 255; // BUG-1711 (CRE-35): raised from 64 to max u8 (255) so Guest Draft part lists are not truncated
+constexpr uint8_t kPreservedNestOwner = 254; // BUG-1711 (CRE-22): disconnected player's preserved nest sentinel
 
 // Species relationship table values (cSpeciesRelationshipManager::GetRelationship, 0x00BA40E0;
 // verified in docs/re/creature.md#creature-npc-aggression, BUG-1553):
@@ -589,6 +590,9 @@ inline bool allow_creature_damage(bool rivals_active, bool friendly_fire_setting
 {
     if (kind == TargetKind::WildNpc)
         return true;
+    // BUG-1711 (CRE-22): disconnected player's preserved nest/family is always protected
+    if (attacker_player == kPreservedNestOwner || target_player == kPreservedNestOwner)
+        return false;
     if (attacker_player == target_player)
         return false;
     if (!rivals_active) {
@@ -1126,7 +1130,7 @@ inline bool read_progress(net::Reader& r, ProgressMsg& out)
     out.evo_bar = r.f32();
     out.parts_total = r.u16();
     uint8_t n = r.u8();
-    if (!r.ok() || n > kMaxReportedParts || out.brain_level > 10 ||
+    if (!r.ok() || (size_t)n > kMaxReportedParts || out.brain_level > 10 ||
         !std::isfinite(out.dna) || out.dna < 0.0f || out.dna > 1e7f ||
         !std::isfinite(out.evo_bar) || out.evo_bar < -1e7f || out.evo_bar > 1e7f)
         return false;
@@ -1276,6 +1280,26 @@ inline bool should_replace_rivals_starter(bool explicit_choice, float total_hp, 
     if (!is_known_outfit && !has_outfitter_parts && total_hp <= 16.0f && bonus_hp <= 6.0f)
         return false;
     return true;
+}
+
+// BUG-1711 (CRE-23): Spore's BrainScaleFactor (0x00C0B5A0, table at 0x0150C8E4: 1.0..1.5 by brain level 0..6).
+// When Creature_ComputeScale runs on a rival family member with PlayerSpecies overridden, Spore multiplies by
+// Host's avatar brain level scale; rescale by guest_brain / host_brain so rival families match Guest's brain level.
+inline float brain_scale_factor(int brain_level)
+{
+    static constexpr float kTable[7] = {1.0f, 1.1f, 1.2f, 1.3f, 1.4f, 1.5f, 1.5f};
+    return kTable[std::clamp(brain_level, 0, 6)];
+}
+
+inline float rescale_rival_family_scale(float scale, int guest_brain, int host_brain)
+{
+    if (!std::isfinite(scale) || scale <= 0.f)
+        return scale;
+    float hf = brain_scale_factor(host_brain);
+    float gf = brain_scale_factor(guest_brain);
+    if (!(hf > 0.f))
+        return scale;
+    return scale * (gf / hf);
 }
 
 } // namespace creature_rivals_logic

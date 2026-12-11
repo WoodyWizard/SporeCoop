@@ -584,6 +584,7 @@ static void reset()
 {
     g_late = g_late_checked = g_was_here = false; // BUG-1290: the next session's first arrival is looked at
     g_late_world = 0;
+    g_unpause_due_at = -1; // BUG-1727: never carry stale unpause timer across sessions
     if (g_phase == kOpen && designs::g_own_offline_fix && g_fix)
         return; // BUG-1298: our open editor is followed to its end (civ_arrival_tick)
     g_phase = kNone;
@@ -592,6 +593,8 @@ static void reset()
 }
 static size_t held() { return g_phase != kNone && g_phase != kDone ? 1 : 0; }
 SESSION_STATE("core.own_civ_arrival", &g_fix, reset, held);
+LIFECYCLE_HOOK("core.own_civ_arrival_world", lifecycle::kWorldChange, 0,
+               [](const lifecycle::Ctx&) { g_unpause_due_at = -1; }, false);
 
 // ---- BUG-1531: a guest of the shared nation opens its own spaceship editor after the Civ -> Space vote ----
 // On the host, capturing the last city triggers PlanetWon -> Launch -> EditorRequest(0x96B24187, tag 0x0116D51D)

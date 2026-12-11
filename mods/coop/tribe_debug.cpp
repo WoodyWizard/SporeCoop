@@ -1214,12 +1214,12 @@ std::string debug(const std::vector<std::string>& a)
             return "no fruit there";
         std::vector<void*> sel;
         g_guest.mirrors.for_each([&](GEntry& e_) {
-            if (e_.ref.p && F<uint8_t>(e_.ref.p, kSelectedOff))
+            if (mirror_ok(e_) && F<uint8_t>(e_.ref.p, kSelectedOff)) // BUG-1721: check liveness
                 sel.push_back((uint8_t*)e_.ref.p + 0xC0);
         });
         g_host.members.for_each([&](HEntry& e_) {
             void* const c = e_.ref.p;
-            if (F<uint8_t>(c, kSelectedOff))
+            if (hm_ok(e_) && F<uint8_t>(c, kSelectedOff)) // BUG-1721: check liveness
                 sel.push_back((uint8_t*)c + 0xC0);
         });
         void* vec[3] = {sel.data(), sel.data() + sel.size(), sel.data() + sel.size()};
@@ -1276,12 +1276,12 @@ std::string debug(const std::vector<std::string>& a)
             return "action needs a tool or a hut";
         std::vector<void*> sel;
         g_guest.mirrors.for_each([&](GEntry& e_) {
-            if (e_.ref.p && F<uint8_t>(e_.ref.p, kSelectedOff))
+            if (mirror_ok(e_) && F<uint8_t>(e_.ref.p, kSelectedOff)) // BUG-1721: check liveness
                 sel.push_back((uint8_t*)e_.ref.p + 0xC0);
         });
         g_host.members.for_each([&](HEntry& e_) {
             void* const c = e_.ref.p;
-            if (F<uint8_t>(c, kSelectedOff))
+            if (hm_ok(e_) && F<uint8_t>(c, kSelectedOff)) // BUG-1721: check liveness
                 sel.push_back((uint8_t*)c + 0xC0);
         });
         void* vec[3] = {sel.data(), sel.data() + sel.size(), sel.data() + sel.size()};
@@ -1301,15 +1301,15 @@ std::string debug(const std::vector<std::string>& a)
         void* pt = player_tribe();
         void* pit = nullptr;
         if (pt)
-            for (void** it = F<void**>(pt, kToolsOff); it && it < F<void**>(pt, kToolsOff + 4); ++it)
-                if (*it && tool_type(*it) == 10)
-                    pit = *it;
+            for (void* tool : tribe_tools(pt)) // BUG-1721: bounded via tribe_tools()
+                if (tool && tool_type(tool) == 10)
+                    pit = tool;
         if (!pit)
             return "no fire pit";
         std::vector<void*> sel;
         g_host.members.for_each([&](HEntry& e_) {
             void* const c = e_.ref.p;
-            if (F<uint8_t>(c, kSelectedOff))
+            if (hm_ok(e_) && F<uint8_t>(c, kSelectedOff)) // BUG-1721: check liveness before kSelectedOff read
                 sel.push_back((uint8_t*)c + 0xC0);
         });
         void* vec[3] = {sel.data(), sel.data() + sel.size(), sel.data() + sel.size()};
@@ -1332,12 +1332,12 @@ std::string debug(const std::vector<std::string>& a)
             return "action " + std::to_string(action) + " needs a tool or a hut, not a member (attack a member: 7)";
         std::vector<void*> sel;
         g_guest.mirrors.for_each([&](GEntry& e_) {
-            if (e_.ref.p && F<uint8_t>(e_.ref.p, kSelectedOff))
+            if (mirror_ok(e_) && F<uint8_t>(e_.ref.p, kSelectedOff)) // BUG-1721: check liveness
                 sel.push_back((uint8_t*)e_.ref.p + 0xC0);
         });
         g_host.members.for_each([&](HEntry& e_) {
             void* const c = e_.ref.p;
-            if (F<uint8_t>(c, kSelectedOff))
+            if (hm_ok(e_) && F<uint8_t>(c, kSelectedOff)) // BUG-1721: check liveness
                 sel.push_back((uint8_t*)c + 0xC0);
         });
         void* vec[3] = {sel.data(), sel.data() + sel.size(), sel.data() + sel.size()};

@@ -696,6 +696,65 @@ int main(int argc, char** argv)
     CHECK(preserve_plant_food(100, 0, 300, false) == 0);     // pure carnivore stays 0% plant
     CHECK(preserve_plant_food(0, 0, 200, true) == 200);      // empty food herbivore gets plant
     CHECK(preserve_plant_food(0, 0, 200, false) == 0);       // empty food carnivore gets meat
+    // BUG-1705 (CELL-01): epic_weak_part_valid & sanitize_interact_vectors
+    {
+        int r14 = 1, r18 = 2, other = 3;
+        CHECK(epic_weak_part_valid(&r14, &r14, &r18, 6));
+        CHECK(epic_weak_part_valid(&r14, &r14, &r18, 7));
+        CHECK(!epic_weak_part_valid(&r14, &r14, &r18, 8));
+        CHECK(epic_weak_part_valid(&r18, &r14, &r18, 8));
+        CHECK(epic_weak_part_valid(&r18, &r14, &r18, 13));
+        CHECK(!epic_weak_part_valid(&r18, &r14, &r18, 14));
+        CHECK(!epic_weak_part_valid(&other, &r14, &r18, 6));
+        CHECK(!epic_weak_part_valid(nullptr, &r14, &r18, 6));
+
+        float hp[3] = {1e9f, NAN, -2e6f};
+        float nm[3] = {0.f, 0.f, 0.f};
+        float fb[3] = {1.f, 2.f, 3.f};
+        sanitize_interact_vectors(hp, nm, fb, 2.f);
+        CHECK(hp[0] == 1e5f && hp[1] == 2.f && hp[2] == -1e5f);
+        CHECK(nm[0] == 1.f && nm[1] == 0.f && nm[2] == 0.f);
+        float nm2[3] = {3.f, 4.f, 0.f};
+        sanitize_interact_vectors(hp, nm2, fb, 1.f);
+        CHECK(std::fabs(nm2[0] - 0.6f) < 1e-4f && std::fabs(nm2[1] - 0.8f) < 1e-4f);
+    }
+    // BUG-1705 (CELL-02, CELL-03, CELL-07): ACT_GONE target validation, FF cap + Host cooldown, MSG_CELL_KO validation
+    {
+        CHECK(act_gone_target_valid(true, false, false, 3, 0, 2, 1));        // plant
+        CHECK(act_gone_target_valid(true, false, false, 2, 0, 2, 1));        // meat
+        CHECK(act_gone_target_valid(true, false, false, 6, 0, 2, 1));        // part
+        CHECK(act_gone_target_valid(true, false, false, 2, 0x1006, 1, 5));   // small prey
+        CHECK(!act_gone_target_valid(false, false, false, 3, 0, 1, 1));      // dead/dying
+        CHECK(!act_gone_target_valid(true, true, false, 3, 0, 1, 1));        // invulnerable
+        CHECK(!act_gone_target_valid(true, false, true, 2, 0x1006, 1, 5));   // locked17c
+        CHECK(!act_gone_target_valid(true, false, false, 1, 0, 1, 1));       // rock
+        CHECK(!act_gone_target_valid(true, false, false, 5, 0, 1, 1));       // poison
+        CHECK(!act_gone_target_valid(true, false, false, 2, 0x1006, 3, 5));  // giant predator/epic
+        CHECK(!act_gone_target_valid(true, false, false, 2, 0x1006, 1, 99)); // high-HP epic
+
+        CHECK(pvp_ff_damage(-5) == 1 && pvp_ff_damage(0) == 1 && pvp_ff_damage(7) == 7 && pvp_ff_damage(255) == 10);
+        HostPvpCooldown cd;
+        CHECK(cd.ready_and_stamp(1, 0, 10.0));
+        CHECK(!cd.ready_and_stamp(1, 0, 10.2));  // blocked within 0.45 s cooldown
+        CHECK(cd.ready_and_stamp(1, 2, 10.2));   // separate target allowed
+        CHECK(cd.ready_and_stamp(1, 0, 10.5));   // allowed after 0.45 s
+        cd.clear_player(1);
+        CHECK(cd.ready_and_stamp(1, 0, 10.55));  // reset after player leave
+
+        CHECK(cell_ko_msg_valid(false, true, 1, 1, 1, 4));
+        CHECK(!cell_ko_msg_valid(true, true, 1, 1, 1, 4));  // rejected in Rivals
+        CHECK(!cell_ko_msg_valid(false, true, 1, 2, 1, 4)); // guest spoofing another id
+        CHECK(!cell_ko_msg_valid(false, false, 0, 4, 1, 4)); // out-of-range id on Guest
+        CHECK(!cell_ko_msg_valid(false, false, 0, 1, 4, 4)); // invalid state > KO_RESPAWNED
+    }
+    // BUG-1707 (CELL-06): RefusedTiles reset across worlds
+    {
+        RefusedTiles rt;
+        rt.on_populated(0x00010005u, true);
+        CHECK(rt.has(0x00010005u));
+        rt.idx.clear();
+        CHECK(!rt.has(0x00010005u));
+    }
     if (g_fail) {
         printf("cell_tests: %d FAILED\n", g_fail);
         return 1;

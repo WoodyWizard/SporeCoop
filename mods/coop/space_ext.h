@@ -136,6 +136,15 @@ void notice(const std::string& text); // a local toast + chat log line
 // to everybody (the host relays a guest's message to the other guests); a message for one
 // player carries its id in the payload and the others ignore it
 void send(uint8_t kind, const net::Writer& body);
+// Unreliable MSG_SPACE broadcast/relay (BUG-1730 / BUG-1736: ephemeral weapon FX and escort poses).
+void send_unreliable(uint8_t kind, const net::Writer& body);
+// Unicast reliable MSG_SPACE to a specific guest (Host -> peer) or Host (Guest -> 0) for paced join replays (BUG-1736).
+void send_to(uint8_t peer, uint8_t kind, const net::Writer& body);
+// Depth counter for applying remote Space actions (missions, trade, stars, terraforming, colonies, combat):
+// SEH-safe via CALL_GUARD_DEPTH; suppresses redundant badge re-broadcasts and lets cosmetic-hit filters distinguish
+// real relayed damage from cosmetic partner FX (BUG-1730 / BUG-1734).
+int& remote_action_depth();
+inline bool applying_remote_action() { return remote_action_depth() > 0; }
 
 // ---- allies mirrors (owned by space_allies.cpp) ----
 // a political id of a mirror empire of this copy (a partner's colonies): local to each copy, never

@@ -4,11 +4,25 @@
 
 #include <cstdio>
 #include <malloc.h>
+#include <memory>
 #include <mutex>
 
 #include "../sdk/include/sporekit_game.hpp"
 
 namespace sk {
+
+// Shared RAII kernel Event wrapper so timeouts never leak or UAF a HANDLE captured by a queued task.
+struct SharedEvent {
+    HANDLE h = nullptr;
+    explicit SharedEvent(HANDLE handle) : h(handle) {}
+    ~SharedEvent()
+    {
+        if (h)
+            CloseHandle(h);
+    }
+    SharedEvent(const SharedEvent&) = delete;
+    SharedEvent& operator=(const SharedEvent&) = delete;
+};
 
 // BUG-0388: a command's printf output (SkHost::out_printf, outf) went through an 8 KB buffer and was cut there
 // without a word: a test reading 300 track rows got the first 97 (coop.fleet track dump), and every other long
@@ -98,7 +112,7 @@ static int c_info(void*, int, const char* const*, SkOut* o)
     uint32_t mode = game_mode_id();
     outf(o, "sporekit %s instance=%d pid=%lu\n", SK_VERSION, instance_id(), GetCurrentProcessId());
     outf(o, "exe sha256=%s base=0x%08X\n", exe_sha256().c_str(), (unsigned)image_base());
-    outf(o, "symbols=%u files=%s\n", (unsigned)symbols_count(), symbols_file_name());
+    outf(o, "symbols=%u files=%s\n", (unsigned)symbols_count(), symbols_file_name().c_str());
     if (symbols_count() && symbols_build() != exe_sha256())
         outf(o, "symbols of build %s (same code as this exe)\n", symbols_build().c_str());
     outf(o, "frame=%llu fps=%.1f device=%p hwnd=%p\n", (unsigned long long)frame_index(), fps(),
@@ -160,7 +174,7 @@ static int c_sym_reload(void*, int, const char* const*, SkOut* o)
 {
     bool ok = symbols_load();
     outf(o, "%u symbols from %s (mods resolve symbols at load: mod.reload them)", (unsigned)symbols_count(),
-         symbols_file_name());
+         symbols_file_name().c_str());
     return ok ? 0 : 1;
 }
 
@@ -336,18 +350,18 @@ static int c_shot(void*, int argc, const char* const* argv, SkOut* o)
         path = mods_dirw() + b;
     }
     if (!d3d_device()) { outf(o, "no D3D device yet"); return 1; }
-    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    auto ev = std::make_shared<SharedEvent>(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!ev->h) { outf(o, "CreateEvent failed"); return 1; }
     auto res = std::make_shared<std::pair<bool, std::string>>(false, "");
     request_screenshot(path, [ev, res](bool ok, std::string msg) {
         res->first = ok;
         res->second = msg;
-        SetEvent(ev);
+        SetEvent(ev->h);
     });
-    if (WaitForSingleObject(ev, 15000) != WAIT_OBJECT_0) {
+    if (WaitForSingleObject(ev->h, 15000) != WAIT_OBJECT_0) {
         outf(o, "timeout (no frames?)");
         return 1;
     }
-    CloseHandle(ev);
     outf(o, "%s", res->second.c_str());
     return res->first ? 0 : 1;
 }
@@ -682,17 +696,18 @@ static int c_test_stackheap(void*, int argc, const char* const* argv, SkOut* o)
 {
     bool hang = argc > 1 && !strcmp(argv[1], "hangdump");
     int hold = argc > 2 ? atoi(argv[2]) : 3000;
-    HANDLE held = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    auto held = std::make_shared<SharedEvent>(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!held->h) { outf(o, "CreateEvent failed"); return 1; }
     HANDLE heaps[2] = {(HANDLE)_get_heap_handle(), GetProcessHeap()};
     run_on_main([held, hold, heaps] {
         for (HANDLE h : heaps)
             HeapLock(h);
-        SetEvent(held);
+        SetEvent(held->h);
         Sleep(hold); // nothing allocates here: the heaps stay locked until the end
         for (HANDLE h : heaps)
             HeapUnlock(h);
     });
-    if (WaitForSingleObject(held, 30000) != WAIT_OBJECT_0) {
+    if (WaitForSingleObject(held->h, 30000) != WAIT_OBJECT_0) {
         outf(o, "the main thread did not take the heap locks");
         return 1;
     }
@@ -708,7 +723,6 @@ static int c_test_stackheap(void*, int argc, const char* const* argv, SkOut* o)
         answer = sub.text;
     }
     DWORD dt = GetTickCount() - t0;
-    CloseHandle(held);
     outf(o, "%s answered after %lu ms (heaps held %d ms): %d bytes\n", hang ? "hangdump" : "stack", dt, hold,
          (int)answer.size());
     return 0;
@@ -725,11 +739,12 @@ static int c_test_stackvm(void*, int argc, const char* const* argv, SkOut* o)
     static ThreadSnap snap;
     static std::mutex mu;
     std::lock_guard<std::mutex> lk(mu);
-    HANDLE started = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    auto started = std::make_shared<SharedEvent>(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!started->h) { outf(o, "CreateEvent failed"); return 1; }
     static volatile LONG allocs;
     allocs = 0;
     run_on_main([started, ms] {
-        SetEvent(started);
+        SetEvent(started->h);
         DWORD t0 = GetTickCount();
         while (GetTickCount() - t0 < (DWORD)ms) {
             void* p = VirtualAlloc(nullptr, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -741,12 +756,10 @@ static int c_test_stackvm(void*, int argc, const char* const* argv, SkOut* o)
             InterlockedIncrement(&allocs);
         }
     });
-    if (WaitForSingleObject(started, 30000) != WAIT_OBJECT_0) {
-        CloseHandle(started);
+    if (WaitForSingleObject(started->h, 30000) != WAIT_OBJECT_0) {
         outf(o, "the main thread did not start the allocation loop");
         return 1;
     }
-    CloseHandle(started);
     DWORD worst = 0;
     int done = 0, vq = 0, nmin = 1 << 30, nmax = 0;
     for (int i = 0; i < rounds; i++) {

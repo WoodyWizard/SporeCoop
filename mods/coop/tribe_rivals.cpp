@@ -304,13 +304,23 @@ static bool vtable_ok(const void* obj, size_t bytes)
 
 static std::vector<int> g_pending_tool_ui_unlocks;
 static bool g_tool_ui_unlock_queued = false;
+struct PendingRivalsSpecies {
+    game::LiveRef ref;
+    creations::Key key{};
+};
+static std::vector<PendingRivalsSpecies> g_pending_rivals_species;
+static bool g_rivals_species_queued = false;
+static AwayFoodBudget g_away_food_budget;
 LIFECYCLE_STATE(
     "tribe_rivals.tool_ui_unlocks", lifecycle::kSession | lifecycle::kWorld, nullptr,
     [] {
         g_pending_tool_ui_unlocks.clear();
         g_tool_ui_unlock_queued = false;
+        g_pending_rivals_species.clear();
+        g_rivals_species_queued = false;
+        g_away_food_budget.clear();
     },
-    []() -> size_t { return g_pending_tool_ui_unlocks.size(); });
+    []() -> size_t { return g_pending_tool_ui_unlocks.size() + g_pending_rivals_species.size(); });
 
 static void flush_tool_ui_unlocks_task(void*)
 {
@@ -846,9 +856,10 @@ static TakeDamage_t o_ToolTD = nullptr;
 
 static uint8_t attacker_owner_of(void* att_comb, uint32_t att_pol)
 {
-    if (att_comb && !IsBadReadPtr(att_comb, 4)) {
+    // BUG-1719: Validate full vtable readability before calling cCombatant::GetOwnerObject (vt 0x0C / 4).
+    if (vtable_ok(att_comb, 0x10)) {
         void* obj = vcall<void*>(att_comb, 0x0C / 4);
-        if (obj && tribe::is_citizen(obj)) {
+        if (obj && tribe::is_citizen(obj) && skg::readable((const uint8_t*)obj + 0x1014, 4)) {
             void* at = F<void*>(obj, 0x1014);
             uint8_t o = owner_of_tribe(at);
             if (rivals::valid_player(o))
@@ -950,16 +961,54 @@ static int SK_THISCALL h_ToolTD(void* comb, float dmg, uint32_t pol, int type, c
 // for every conquered NPC village before checking victim->IsPlayerOwned(); pass NPC villages through so destroying an NPC
 // hut conquers it, awards totem progress, spawns subsequent waves, and advances Tribe stage!
 static uint8_t g_conquer_hint_owner = kNoOwner;
+struct ScopedConquerHint { // BUG-1719: RAII + lend-ledger guard for g_conquer_hint_owner across o_TribeGoalListener
+    uint8_t prev = kNoOwner;
+    size_t mark = 0;
+    bool active = false;
+    ScopedConquerHint(uint8_t next, bool enable)
+    {
+        if (!enable)
+            return;
+        prev = g_conquer_hint_owner;
+        mark = game::swap_open(game::swap_undo_u8, &g_conquer_hint_owner, (uintptr_t)prev,
+                               "tribe_rivals.conquer_hint");
+        g_conquer_hint_owner = next;
+        active = true;
+    }
+    ~ScopedConquerHint()
+    {
+        if (!active)
+            return;
+        g_conquer_hint_owner = prev;
+        game::swap_close(mark);
+    }
+    ScopedConquerHint(const ScopedConquerHint&) = delete;
+    ScopedConquerHint& operator=(const ScopedConquerHint&) = delete;
+};
 using GoalListener_t = bool(SK_THISCALL*)(void*, uint32_t, void*);
 static GoalListener_t o_TribeGoalListener = nullptr;
 static bool SK_THISCALL h_TribeGoalListener(void* self, uint32_t msg_id, void* data)
 {
-    // BUG-1661: Suppress Guest-side duplicate Flying Fish bundle spawns from Swarm effect 0x3F370771; Host spawns authoritatively.
+    // BUG-1661 / BUG-1716: Suppress Guest-side duplicate Flying Fish bundle spawns from Swarm effect 0x3F370771;
+    // on Host extract the effect transform position so note_host_flying_fish_drop only matches the nearest cast.
     if (msg_id == kMsgFlyingFishDrop) {
         if (is_guest() && tribe::active() && !tribe::local_play())
             return false;
-        if (is_host() && tribe::active())
-            tribe::note_host_flying_fish_drop();
+        if (is_host() && tribe::active()) {
+            net::Vec3 drop_pos{};
+            void* fx = (data && skg::readable(data, 0x14)) ? F<void*>(data, 0x10) : nullptr;
+            if (fx && vtable_ok(fx, 0x24)) {
+                uint8_t xform[0x40] = {};
+                vcall<void>(fx, 0x20 / 4, (void*)xform);
+                float px = 0.f, py = 0.f, pz = 0.f;
+                memcpy(&px, xform + 4, 4);
+                memcpy(&py, xform + 8, 4);
+                memcpy(&pz, xform + 12, 4);
+                if (std::isfinite(px) && std::isfinite(py) && std::isfinite(pz))
+                    drop_pos = {px, py, pz};
+            }
+            tribe::note_host_flying_fish_drop(drop_pos);
+        }
     }
     if (wipe_recovery_active() && (msg_id == kMsgPopDestroyed || msg_id == kMsgHutDestroyed)) {
         void* victim = (msg_id == kMsgHutDestroyed && data && skg::readable(data, 0x0C)) ? F<void*>(data, 0x08) : nullptr;
@@ -973,16 +1022,15 @@ static bool SK_THISCALL h_TribeGoalListener(void* self, uint32_t msg_id, void* d
             return false;
         }
         // NPC hut destruction: preserve exact attacker tribe owner for h_SetConquered attribution
-        uint8_t prev_hint = g_conquer_hint_owner;
+        uint8_t hint_owner = kNoOwner;
         if (msg_id == kMsgHutDestroyed && data && skg::readable(data, 0x1C)) {
             void* att_tribe = F<void*>(data, 0x18);
             uint8_t ao = owner_of_tribe(att_tribe);
             if (rivals::valid_player(ao))
-                g_conquer_hint_owner = ao;
+                hint_owner = ao;
         }
-        bool res = o_TribeGoalListener(self, msg_id, data);
-        g_conquer_hint_owner = prev_hint;
-        return res;
+        ScopedConquerHint hint_guard(hint_owner, hint_owner != kNoOwner);
+        return o_TribeGoalListener(self, msg_id, data);
     }
     return o_TribeGoalListener(self, msg_id, data);
 }
@@ -1199,18 +1247,64 @@ static float SK_THISCALL h_ApplyRel(void* mgr, uint32_t polA, uint32_t polB, uin
 {
     float res = o_ApplyRel(mgr, polA, polB, eventId, scale);
     if (!g_in_internal_rel && active() && is_host()) {
-        // BUG-1644: Host or Guest food-mat RaidFood (0x0530CF02) against a rival player must break PvP shield
-        // and enforce kRaidFoodFloor so Host cannot raid food freely under shield or below the 10-food floor.
+        // BUG-1644 / BUG-1717: Host or Guest food-mat RaidFood (0x0530CF02) against a rival player must break PvP shield
+        // and enforce kRaidFoodFloor while conserving food (deducting the restored deficit from the raider's stolen bundle
+        // or tribe food so raiding below the floor cannot conjure free food out of thin air).
         if (is_tribe_raid_food_event(eventId)) {
             uint8_t actor = owner_of_pol(polB);
             uint8_t target_owner = owner_of_pol(polA);
             if (rivals::valid_player(actor) && rivals::valid_player(target_owner) && actor != target_owner) {
                 note_pvp_aggression(actor, target_owner);
                 if (g_wipe_recovery_fix) {
-                    if (void* vt = tribe_of_player(target_owner); vt && tribe_food(vt) < kRaidFoodFloor) {
-                        tribe_set_food(vt, kRaidFoodFloor);
-                        if (target_owner != 0)
-                            host_send_food(target_owner, true);
+                    if (void* vt = tribe_of_player(target_owner); vt) {
+                        int32_t vf = tribe_food(vt);
+                        if (vf < kRaidFoodFloor) {
+                            void* at = tribe_of_player(actor);
+                            void* best_bundle = nullptr;
+                            int32_t best_bundle_food = 0;
+                            if (at) {
+                                net::Vec3 vpos = tribe::tribe_pos(vt);
+                                float best_d = 35.0f;
+                                for (void* m : tribe::members(at)) {
+                                    if (!m || game::is_dead(m) || !skg::readable((const uint8_t*)m + 0x38, 8))
+                                        continue;
+                                    float d = net::dist(game::position(m), vpos);
+                                    if (d >= best_d)
+                                        continue;
+                                    void** bb = F<void**>(m, 0x38);
+                                    void** be = F<void**>(m, 0x3C);
+                                    if (!bb || !be || be <= bb || (be - bb) > 16 ||
+                                        !skg::readable(bb, (size_t)(be - bb) * sizeof(void*)))
+                                        continue;
+                                    for (void** it = bb; it < be; ++it) {
+                                        void* b = *it;
+                                        if (b && skg::readable((const uint8_t*)b + 0x134, 4)) {
+                                            float amt = F<float>(b, 0x134);
+                                            if (std::isfinite(amt) && amt > 0.0f) {
+                                                best_d = d;
+                                                best_bundle = b;
+                                                best_bundle_food = (int32_t)std::lround(amt);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            int32_t raider_food = at ? tribe_food(at) : 0;
+                            auto cons = conserve_raid_floor_food(vf, best_bundle_food, raider_food);
+                            tribe_set_food(vt, vf + cons.victim_restore);
+                            if (target_owner != 0)
+                                host_send_food(target_owner, true);
+                            if (cons.bundle_deduct > 0 && best_bundle &&
+                                skg::readable((const uint8_t*)best_bundle + 0x134, 4)) {
+                                float cur_b = F<float>(best_bundle, 0x134);
+                                F<float>(best_bundle, 0x134) = std::max(0.0f, cur_b - (float)cons.bundle_deduct);
+                            }
+                            if (cons.raider_tribe_deduct > 0 && at) {
+                                tribe_add_food(at, -cons.raider_tribe_deduct);
+                                if (actor != 0)
+                                    host_send_food(actor, true);
+                            }
+                        }
                     }
                 }
             }
@@ -1369,6 +1463,37 @@ static void* species_profile_of(const creations::Key& k)
     return p && skg::readable(p, kProfGenOff + 4) ? p : nullptr;
 }
 
+static void flush_rivals_species_task(void*)
+{
+    g_rivals_species_queued = false;
+    if (game::mode_id() != modes::kTribe || world::cinematic_playing()) {
+        g_pending_rivals_species.clear();
+        return;
+    }
+    auto reqs = std::move(g_pending_rivals_species);
+    g_pending_rivals_species.clear();
+    for (const auto& req : reqs) {
+        if (!game::alive(req.ref) || game::is_dead(req.ref.p) || F<int>(req.ref.p, 0xB34) != 1)
+            continue;
+        if (F<uint32_t>(req.ref.p, kSpKeyOff) == req.key.instance)
+            continue;
+        void* prof = game::species_by_key({req.key.instance, req.key.type, req.key.group});
+        if (!prof)
+            continue;
+        void* c = req.ref.p;
+        float hp0 = game::health(c), max0 = game::max_health(c);
+        if (a_SetSpecies)
+            thiscall<bool>(a_SetSpecies, c, prof, 1, true);
+        else if (a_SetSpeciesProfile)
+            thiscall<void>(a_SetSpeciesProfile, c, prof);
+        if (g_tribe_polish_fix)
+            tribe::rebuild_member_hand(c); // BUG-1573: re-attach chieftain staff/held tool to new species bones
+        float max1 = game::max_health(c);
+        if (!game::is_dead(c) && hp0 > 0.f && max0 > 0.f && max1 > 0.f && max1 != max0)
+            game::set_health(c, std::max(1.f, std::min(1.f, hp0 / max0) * max1));
+    }
+}
+
 static bool swap_tribe_species_ex(void* t, uint32_t serial, void*& orig_slot, uint32_t swapped_key[3],
                                   bool& species_swapped, bool& members_swapped, void* prof, bool ensure_chief)
 {
@@ -1416,22 +1541,32 @@ static bool swap_tribe_species_ex(void* t, uint32_t serial, void*& orig_slot, ui
         did_work = true;
     }
     if (plan.swap_members && !world::cinematic_playing()) {
+        // BUG-1720: Defer cCreatureAnimal::SetSpecies / SetSpeciesProfile outside SK_EV_FRAME with LiveRef validation.
+        bool queued_any = false;
+        creations::Key skey{pk[0], pk[1], pk[2]};
         for (void* c : ms) {
             if (!c || game::is_dead(c) || F<int>(c, 0xB34) != 1) // skip babies (BUG-1313)
                 continue;
             if (F<uint32_t>(c, kSpKeyOff) == want_key)
                 continue;
-            float hp0 = game::health(c), max0 = game::max_health(c);
-            if (a_SetSpecies)
-                thiscall<bool>(a_SetSpecies, c, prof, 1, true);
-            else if (a_SetSpeciesProfile)
-                thiscall<void>(a_SetSpeciesProfile, c, prof);
-            if (g_tribe_polish_fix)
-                tribe::rebuild_member_hand(c); // BUG-1573: re-attach chieftain staff/held tool to new species bones
-            float max1 = game::max_health(c);
-            if (!game::is_dead(c) && hp0 > 0.f && max0 > 0.f && max1 > 0.f && max1 != max0)
-                game::set_health(c, std::max(1.f, std::min(1.f, hp0 / max0) * max1));
+            game::LiveRef ref = game::live_ref(c, 0x18EB4B7u);
+            if (!ref)
+                continue;
+            bool dup = false;
+            for (const auto& q : g_pending_rivals_species)
+                if (q.ref.p == ref.p && q.ref.serial == ref.serial) {
+                    dup = true;
+                    break;
+                }
+            if (!dup && g_pending_rivals_species.size() < 64) {
+                g_pending_rivals_species.push_back({ref, skey});
+                queued_any = true;
+            }
             did_work = true;
+        }
+        if (queued_any && H && !g_rivals_species_queued) {
+            g_rivals_species_queued = true;
+            H->run_outside_frame(flush_rivals_species_task, nullptr);
         }
     }
     if (plan.mark_members_done && !world::cinematic_playing()) {
@@ -2130,17 +2265,47 @@ static void host_apply_sell_tool(uint8_t from, int kind)
     host_send_food(from, true);
 }
 
-static void host_apply_food_delta(uint8_t from, int32_t delta)
+static bool host_has_live_citizen_near_hut(uint8_t att, uint8_t vic, float max_dist = 12.0f)
+{
+    void* at = tribe_of_player(att);
+    void* vt = tribe_of_player(vic);
+    if (!at || !vt)
+        return false;
+    net::Vec3 hut_pos = tribe::tribe_pos(vt);
+    if (skg::readable((const uint8_t*)vt + 0x268, 4)) {
+        void* hut = F<void*>(vt, 0x268);
+        net::Vec3 hp{};
+        if (hut && game::object_position(hut, hp))
+            hut_pos = hp;
+    }
+    for (void* c : tribe::members(at)) {
+        if (c && game::listed(c, 0x18EB4B7u) && !game::is_dead(c) && game::health(c) > 0.0f &&
+            net::dist(game::position(c), hut_pos) <= max_dist)
+            return true;
+    }
+    return false;
+}
+
+static void host_apply_food_delta(uint8_t from, int32_t delta, double now, bool is_grace_window)
 {
     void* gt = tribe_of_player(from);
     if (!gt || !delta)
         return;
     int32_t clamped = std::max<int32_t>(-500, std::min<int32_t>(500, delta));
-    tribe_add_food(gt, clamped);
+    // BUG-1717: Enforce cumulative per-player positive FoodDelta budget across editor visits & grace window.
+    int32_t allowed = g_away_food_budget.consume(from, clamped, now, is_grace_window);
+    if (!allowed) {
+        if (H && M)
+            H->log(M, SK_WARN,
+                   "tribe_rivals: capped guest %u positive FoodDelta (%+d) at away budget limit (BUG-1717)",
+                   (unsigned)from, (int)clamped);
+        return;
+    }
+    tribe_add_food(gt, allowed);
     host_send_food(from, true);
     if (H && M)
-        H->log(M, SK_INFO, "tribe_rivals: applied guest %u away food delta %+d (food now %d)", (unsigned)from,
-               (int)clamped, (int)tribe_food(gt));
+        H->log(M, SK_INFO, "tribe_rivals: applied guest %u away food delta %+d (requested %+d, food now %d)",
+               (unsigned)from, (int)allowed, (int)clamped, (int)tribe_food(gt));
 }
 
 static void host_queue_away_op_ex(const AwayOp& in)
@@ -2200,11 +2365,12 @@ static void host_drain_away_ops(double now)
             else if (op.op == CustomOp::SellTool && g_tribe_082_fix)
                 host_apply_sell_tool(op.from, op.value);
             else if (op.op == CustomOp::FoodDelta)
-                host_apply_food_delta(op.from, op.value);
+                host_apply_food_delta(op.from, op.value, now, false);
         } else if (op.kind == AwayKind::Gift) {
             (void)host_apply_gift(op.from, op.to, op.gift_kind, op.value);
         } else if (op.kind == AwayKind::RaidFood) {
-            host_try_war_food_raid(op.from, op.to, op.value);
+            if (host_has_live_citizen_near_hut(op.from, op.to, 12.0f))
+                host_try_war_food_raid(op.from, op.to, op.value);
         } else if (op.kind == AwayKind::DraftPick) {
             on_draft_pick(op.from, (uint32_t)op.value, 0, "");
         } else if (op.kind == AwayKind::StageRaceEnd) {
@@ -2309,21 +2475,20 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         if (!read_pvp_hit(r, m))
             return;
         if (is_host() && from != 0 && m.kind == PvpHitKind::RaidFood) {
+            // BUG-1717: Require a live citizen of `from` within 12 m of `victim`'s main hut (reject remote/editor raid packets).
+            if (host_in_editor_tribe_rivals() || !host_has_live_citizen_near_hut(from, m.victim_pid, 12.0f)) {
+                if (H && M)
+                    H->log(M, SK_WARN,
+                           "tribe_rivals: rejected remote RaidFood SK_PVP_HIT from player %u against %u (no live citizen near hut, BUG-1717)",
+                           (unsigned)from, (unsigned)m.victim_pid);
+                return;
+            }
             double now = H ? H->time_seconds() : 0.0;
             // H13-1: enforce the same 3.0 s per-attacker raid cooldown as h_HutTD and clamp amount to [1, 10].
             if (now - g_last_raid_at[from] >= 3.0) {
                 g_last_raid_at[from] = now;
                 int32_t want = std::max<int32_t>(1, std::min<int32_t>(10, (int32_t)std::lround(m.amount)));
-                if (host_in_editor_tribe_rivals()) { // BUG-1681
-                    AwayOp op;
-                    op.kind = AwayKind::RaidFood;
-                    op.from = from;
-                    op.to = m.victim_pid;
-                    op.value = want;
-                    host_queue_away_op_ex(op);
-                } else {
-                    host_try_war_food_raid(from, m.victim_pid, want);
-                }
+                host_try_war_food_raid(from, m.victim_pid, want);
             }
         } else if (is_guest() && from == 0 && m.kind == PvpHitKind::RaidFood) {
             g_raids_done++;
@@ -2386,14 +2551,16 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             double now = H ? H->time_seconds() : 0.0;
             uint32_t cur_world = modes::current_world();
             if (host_in_editor_tribe_rivals()) {
+                g_away_food_budget.begin_visit();
                 g_host_away_food_until = now + 5.0;
                 if (cur_world)
                     g_host_away_food_world = cur_world;
                 host_queue_away_op(from, m.op, m.value);
-            } else if (m.value < 0 ||
-                       (now <= g_host_away_food_until &&
-                        (!g_host_away_food_world || !cur_world || g_host_away_food_world == cur_world))) {
-                host_apply_food_delta(from, m.value);
+            } else if (m.value < 0) {
+                host_apply_food_delta(from, m.value, now, false);
+            } else if (now <= g_host_away_food_until &&
+                       (!g_host_away_food_world || !cur_world || g_host_away_food_world == cur_world)) {
+                host_apply_food_delta(from, m.value, now, true);
             } else if (H && M) {
                 H->log(M, SK_WARN,
                        "tribe_rivals: rejected positive FoodDelta (%+d) from player %u outside editor/grace window (H13-2)",
@@ -3370,7 +3537,7 @@ static void host_tribe_ai_and_peace_tick(double now)
             if (first && first != head && skg::readable(first, 0x50)) {
                 int act = *(int*)(first + 8);
                 void* tgt = *(void**)(first + 8 + 0x28);
-                if (is_hostile_citizen_action(act) && tgt) {
+                if (is_hostile_citizen_action(act) && tgt && game::listed(tgt)) {
                     void* tt = resolve_tribe_from_obj(tgt);
                     uint8_t to = owner_of_tribe(tt);
                     if (rivals::valid_player(to) && to != (uint8_t)p &&
@@ -3380,13 +3547,16 @@ static void host_tribe_ai_and_peace_tick(double now)
             }
             if (!cancel_hostile && skg::readable((uint8_t*)c + 0xE7C, 4)) {
                 void* comb = F<void*>(c, 0xE7C);
-                if (comb && skg::readable(comb, 4) && skg::readable(*(void**)comb, 0x10)) {
+                // BUG-1719: Verify combatant vtable and live target object before dereferencing.
+                if (vtable_ok(comb, 0x10)) {
                     void* obj = vcall<void*>(comb, 0x0C / 4);
-                    void* tt = resolve_tribe_from_obj(obj);
-                    uint8_t to = owner_of_tribe(tt);
-                    if (rivals::valid_player(to) && to != (uint8_t)p &&
-                        (!rivals::at_war((uint8_t)p, to) || is_immune(to)))
-                        cancel_hostile = true;
+                    if (obj && game::listed(obj)) {
+                        void* tt = resolve_tribe_from_obj(obj);
+                        uint8_t to = owner_of_tribe(tt);
+                        if (rivals::valid_player(to) && to != (uint8_t)p &&
+                            (!rivals::at_war((uint8_t)p, to) || is_immune(to)))
+                            cancel_hostile = true;
+                    }
                 }
             }
             if (cancel_hostile) {
@@ -3710,6 +3880,10 @@ void tick(double now)
     store_load_if_opened();
 
     if (is_host()) {
+        // BUG-1719 / BUG-1717: Top-of-tick safety reset for conquer hint and away food visit budget.
+        g_conquer_hint_owner = kNoOwner;
+        if (now > g_host_away_food_until)
+            g_away_food_budget.end_visit();
         host_ensure_assignments(now);
         host_drain_away_ops(now);
         host_spawn_pack_pets();

@@ -427,15 +427,17 @@ inline bool is_tutorial_sync_mission_id(uint32_t mission_id, uint8_t& out_mask)
     return true;
 }
 
-// Guest side: decide which monotonic tutorial unlocks, starter drives, and Flight School starter tools
-// to apply. Never downgrades flags (1 -> 0) and never removes tools. Respects elsewhere / space_other
+// Decide which monotonic tutorial unlocks, starter drives, and Flight School starter tools
+// to apply from a peer's mask (bidirectional in Space Together: BUG-1648 / BUG-1731).
+// Never downgrades flags (1 -> 0) and never removes tools. Respects elsewhere / space_other
 // and delays tool grants while space_trade is restoring a rejoined guest's kept cargo hold (hold_grants).
 inline TutorialApply tutorial_sync_decide(bool fix, bool is_host, bool in_space, bool connected, bool elsewhere,
                                           bool space_other, bool hold_grants, bool has_mission_mgr, bool has_inventory,
                                           uint8_t host_mask, const TutorialState& guest, bool starter_fix = true)
 {
+    (void)is_host;
     TutorialApply out;
-    if (!fix || is_host || !in_space || !connected || elsewhere || space_other)
+    if (!fix || !in_space || !connected || elsewhere || space_other)
         return out;
     TutorialState host = tutorial_unpack(host_mask);
     if (has_mission_mgr) {
@@ -503,6 +505,37 @@ inline uint32_t rival_puppet_pol(bool fix, bool rivals_on, bool at_war, uint32_t
     if (fix && rival_mirror_pol != 0 && rival_mirror_pol != 0xFFFFFFFFu && rival_mirror_pol != my_pol)
         return rival_mirror_pol;
     return enemy_fallback;
+}
+
+// BUG-1730: Resolve attacker political ID when replaying a remote player's damage/city destruction on
+// NPCs or colonies. In Space Rivals, never attribute a rival's attack to our own empire (`my_pol`): use
+// the sender's local rival mirror empire ID if known, else 0xFFFFFFFFu (except on pirate victims whose own
+// political ID is 0xFFFFFFFFu, where Spore drops -1 vs -1 hits).
+inline uint32_t remote_attack_pol(bool rivals_on, uint32_t my_pol, uint32_t rival_mirror_pol, uint32_t victim_pol,
+                                  bool at_war = false)
+{
+    if (!rivals_on)
+        return (at_war && victim_pol == my_pol) ? 0xFFFFFFFFu : my_pol;
+    if (rival_mirror_pol != 0 && rival_mirror_pol != 0xFFFFFFFFu && rival_mirror_pol != my_pol &&
+        rival_mirror_pol != victim_pol)
+        return rival_mirror_pol;
+    if (victim_pol == 0xFFFFFFFFu)
+        return (my_pol != 0 && my_pol != 0xFFFFFFFFu) ? my_pol : 0xFFFFFFFEu;
+    return 0xFFFFFFFFu;
+}
+
+// BUG-1730: Weapon strategies that can deal delayed null-attacker AoE/splash damage after FireTool returns.
+inline bool is_aoe_player_fx_strategy(uint32_t strategy_id)
+{
+    switch (strategy_id) {
+    case 0x6CB0B689u: // cDefaultAoETool
+    case 0x8A8B6F35u: // cArtilleryWeaponStrategy
+    case 0x0EB54070u: // cDragInputProjectileToolStrategy
+    case 0x68ECCB0Au: // cDeepSpaceProjectileToolStrategy
+        return true;
+    default:
+        return false;
+    }
 }
 
 // BUG-1614: Space star generation inputs that a mission/tutorial caller of RequirePlanetsForStar
@@ -859,5 +892,162 @@ struct EpochSet {
         return true;
     }
 };
+
+// BUG-1734: Whitelist of valid, non-cheat, non-duplicated Space cBadgeManager event IDs safe to sync
+// across Space Together co-op partners over K_BADGE_PROGRESS.
+// Strictly excludes 0x1D (Joker cheat flag), 0x0C (BadgePoints derived from GiveBadge), out-of-range
+// keys that would corrupt mEventCounts, and side-effect events already fired locally when synced
+// colonies, terraforming, diplomacy, missions, trade routes, or star transfers apply.
+inline bool is_syncable_badge_event(uint32_t event_id)
+{
+    if (event_id > 0x27u)
+        return false;
+    switch (event_id) {
+    case 0x00u: // PlanetsColonized (synced via colony placement/star owner)
+    case 0x01u: // PlanetsTerraformed (synced via K_TERRA/K_TERRA_REC)
+    case 0x03u: // EmpiresMet (synced via K_REL_EVENT/K_REL_SNAP)
+    case 0x04u: // MissionsCompleted (synced via K_MISSION)
+    case 0x05u: // TradeRoutesEstablished (synced via K_TRADE_ROUTE)
+    case 0x07u: // AlliancesFormed (synced via K_REL_EVENT)
+    case 0x08u: // WarsStarted (synced via K_REL_EVENT)
+    case 0x09u: // PlanetsConquered (synced via K_STAR_OWNER)
+    case 0x0Au: // SystemsBought (synced via K_STAR_OWNER)
+    case 0x0Cu: // BadgePoints (derived from GiveBadge)
+    case 0x1Du: // Joker cheat lock (NEVER sync!)
+        return false;
+    default:
+        return true;
+    }
+}
+
+// BUG-1731: Safe LRU eviction for space_eco g_kept / g_kept_t that never dereferences g_kept_t.end()
+// even if g_kept and g_kept_t ever get out of sync.
+template <typename MapVal>
+inline void eco_lru_evict(std::map<uint32_t, MapVal>& kept, std::map<uint32_t, double>& kept_t, size_t max_entries)
+{
+    while (kept.size() > max_entries) {
+        if (kept_t.empty()) {
+            kept.erase(kept.begin());
+            continue;
+        }
+        auto old = std::min_element(kept_t.begin(), kept_t.end(),
+                                    [](const auto& a, const auto& b) { return a.second < b.second; });
+        uint32_t k = old->first;
+        kept_t.erase(old);
+        kept.erase(k);
+    }
+}
+
+// BUG-1733: On partner disconnect before K_ACK, never refund already-delivered K_TOOL / K_SELL offers
+// (matches on_session_end BUG-0542 rule and prevents deterministic item/spice duplication).
+inline bool should_refund_on_peer_leave(bool delivered_fix, bool delivered, bool is_offer)
+{
+    return !delivered_fix || !delivered || is_offer;
+}
+
+// BUG-1734: Bounded colony city-blob reassembler with 128-bit chunk deduplication and TTL eviction.
+// Prevents unbounded 60 KB/packet OOM in g_city_asm and duplicate-offset half-zeroed assembly corruption.
+struct CityAsmTable {
+    static constexpr size_t kMaxEntries = 64;
+    static constexpr size_t kPartBytes = 900;
+    static constexpr size_t kBlobMax = 60000;
+    static constexpr double kTtlSec = 30.0;
+
+    struct Entry {
+        uint32_t hash = 0;
+        uint16_t total = 0;
+        uint16_t chunks_needed = 0;
+        uint16_t chunks_got = 0;
+        uint64_t mask_lo = 0;
+        uint64_t mask_hi = 0;
+        double updated = 0.0;
+        std::vector<uint8_t> d;
+    };
+
+    std::map<std::pair<uint32_t, uint32_t>, Entry> entries;
+
+    void clear() { entries.clear(); }
+    size_t size() const { return entries.size(); }
+
+    static uint32_t fnv1a(const std::vector<uint8_t>& d)
+    {
+        uint32_t h = 0x811C9DC5u;
+        for (uint8_t c : d)
+            h = (h ^ c) * 0x01000193u;
+        return h;
+    }
+
+    void evict_expired(double now)
+    {
+        for (auto it = entries.begin(); it != entries.end();) {
+            if (now - it->second.updated > kTtlSec)
+                it = entries.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    bool take(uint32_t asm_key, uint32_t planet, uint32_t hash, uint16_t total, uint16_t offset,
+              const uint8_t* bytes, size_t n, double now, std::vector<uint8_t>& out)
+    {
+        if (!total || total > kBlobMax || !bytes || !n || (size_t)offset + n > total)
+            return false;
+        if ((offset % kPartBytes) != 0)
+            return false;
+        size_t expected_n = std::min<size_t>(kPartBytes, (size_t)total - offset);
+        if (n != expected_n)
+            return false;
+        uint16_t idx = (uint16_t)(offset / kPartBytes);
+        uint16_t needed = (uint16_t)((total + kPartBytes - 1) / kPartBytes);
+        if (idx >= 128 || needed == 0 || needed > 128 || idx >= needed)
+            return false;
+
+        evict_expired(now);
+        std::pair<uint32_t, uint32_t> k{asm_key, planet};
+        auto it = entries.find(k);
+        if (it == entries.end()) {
+            while (entries.size() >= kMaxEntries) {
+                auto old = std::min_element(entries.begin(), entries.end(),
+                                            [](const auto& a, const auto& b) { return a.second.updated < b.second.updated; });
+                entries.erase(old);
+            }
+            it = entries.emplace(k, Entry{}).first;
+        }
+        auto& a = it->second;
+        if (a.hash != hash || a.total != total || a.d.size() != total) {
+            a = Entry{};
+            a.hash = hash;
+            a.total = total;
+            a.chunks_needed = needed;
+            a.d.assign(total, 0);
+        }
+        a.updated = now;
+        uint64_t& word = (idx < 64) ? a.mask_lo : a.mask_hi;
+        uint64_t bit = 1ull << (idx & 63);
+        if ((word & bit) == 0) {
+            std::memcpy(a.d.data() + offset, bytes, n);
+            word |= bit;
+            a.chunks_got++;
+        }
+        if (a.chunks_got < a.chunks_needed)
+            return false;
+        bool ok = fnv1a(a.d) == a.hash;
+        if (ok)
+            out = std::move(a.d);
+        entries.erase(it);
+        return ok;
+    }
+};
+
+// BUG-1734: Validate SetColors (K_COLOUR) arguments: ramp 0..64 or -1 (keep), colour indices 0..15 or -1 (keep).
+inline bool is_valid_planet_colour(uint32_t ramp, uint32_t a, uint32_t b)
+{
+    return (ramp == 0xFFFFFFFFu || ramp <= 64u) && (a == 0xFFFFFFFFu || a < 16u) && (b == 0xFFFFFFFFu || b < 16u);
+}
+
+// BUG-1734: Validate diplomacy Event/Snap float values and record/event counts at receiver boundary.
+inline bool is_valid_dip_event_scale(float scale) { return std::isfinite(scale); }
+
+inline bool is_valid_dip_snap_counts(size_t rec_count, size_t max_recs = 512) { return rec_count <= max_recs; }
 
 } // namespace spacelogic

@@ -815,10 +815,15 @@ static void test_multi_blob_assembler_echo_and_hardening()
     CHECK(ma.push(1, c1_res[1], out) && out == p1_res);
     CHECK(ma.active_streams() == 0);
 
-    // 2. erase_sender and clear() cleanup on player leave / editor exit
+    // 2. Replaying already-completed blob_id 1 is rejected (BUG-1740); fresh blob_id 2 works and erase_sender/clear clean up
     CHECK(!ma.push(1, c1_res[0], out));
-    CHECK(!ma.push(2, c2_res[0], out));
-    CHECK(!ma.push(3, c3_tf[0], out));
+    CHECK(ma.active_streams() == 0);
+    auto c1_res2 = split_blob(dk, 0x7777u, 2u, BLOB_RESOURCE, 1, p1_res);
+    auto c2_res2 = split_blob(dk, 0x7777u, 2u, BLOB_RESOURCE, 2, p2_res);
+    auto c3_tf2 = split_blob(dk, 0x7777u, 2u, BLOB_TERRAFORM, 3, p3_tf);
+    CHECK(!ma.push(1, c1_res2[0], out));
+    CHECK(!ma.push(2, c2_res2[0], out));
+    CHECK(!ma.push(3, c3_tf2[0], out));
     CHECK(ma.active_streams() == 3);
     ma.erase_sender(2);
     CHECK(ma.active_streams() == 2);
@@ -875,6 +880,157 @@ static void test_multi_blob_assembler_echo_and_hardening()
     CHECK(!valid_scenario_resource_header(nullptr, 12));
 }
 
+static void test_v0873_bug1739_1740_editor_hardening()
+{
+    using namespace adv_editor_ext;
+    wire::Key3 unsaved = mk_key(0xED000001u, 0u, 0u);
+    wire::Key3 saved = mk_key(0x778899AAu, 0x366A930Du, 0x408A0000u);
+
+    // 1. BUG-1739: UndoRouter::on_native_commit routes Ctrl+Z to Native terraform stroke even after synced marker edits
+    {
+        UndoRouter ur;
+        ur.mark_synced_gesture();
+        CHECK(ur.on_commit_history() == UndoRoute::Synced);
+        ur.on_native_commit(); // h_TerraformCommitHistory
+        CHECK(ur.peek_undo(/*shared_undo_depth=*/1, /*native_can_undo=*/true) == UndoRoute::Native);
+        // Even with shared_undo_depth == 0, terraform stroke stays undoable
+        CHECK(ur.peek_undo(/*shared_undo_depth=*/0, /*native_can_undo=*/true) == UndoRoute::Native);
+        ur.consume_undo(UndoRoute::Native);
+        CHECK(ur.peek_undo(/*shared_undo_depth=*/1, /*native_can_undo=*/true) == UndoRoute::Synced);
+        CHECK(ur.peek_redo(/*shared_redo_depth=*/0, /*native_can_redo=*/true) == UndoRoute::Native);
+    }
+
+    // 2. BUG-1739: PeerElection::migrate_group moves all peers atomically on Host Save / Save-As
+    {
+        adventure::PeerElection el;
+        el.join(0, unsaved);
+        el.join(1, unsaved);
+        el.join(2, unsaved);
+        CHECK(el.leader_of(unsaved) == 0);
+        CHECK(el.migrate_group(unsaved, saved));
+        CHECK(el.leader_of(unsaved) == adventure::kNoLeader);
+        CHECK(el.members_of(unsaved).empty());
+        CHECK(el.leader_of(saved) == 0);
+        CHECK(el.has_member(saved, 0) && el.has_member(saved, 1) && el.has_member(saved, 2));
+        wire::Key3 g1k;
+        CHECK(el.group_of(1, g1k) && g1k == saved);
+    }
+
+    // 3. BUG-1740: GuestEditor::pending_ops capped at 512 and snapshot skips uid==0 / caps at kMaxMarkers
+    {
+        GuestEditor ge;
+        ge.my_id = 1;
+        SnapshotChunk sc;
+        sc.hdr = {saved, 100u};
+        sc.rev = 1;
+        sc.num_acts = 1;
+        sc.chunk_idx = 0;
+        sc.chunk_total = 1;
+        MarkerRec zero_m;
+        zero_m.uid = 0;
+        zero_m.class_id = 1;
+        MarkerRec good_m;
+        good_m.uid = 7;
+        good_m.class_id = 1;
+        sc.markers = {zero_m, good_m};
+        CHECK(ge.on_snapshot_chunk(sc));
+        CHECK(ge.state.markers.size() == 1 && ge.state.markers.count(7) == 1 && ge.state.markers.count(0) == 0);
+
+        std::vector<OpApplied> ready;
+        for (uint32_t rev = 3; rev <= GuestEditor::kMaxPendingOps + 30; rev++) {
+            OpApplied a;
+            a.hdr = {saved, 100u};
+            a.rev = rev;
+            a.actor_id = 0;
+            a.op.kind = OP_SET_CAPTAIN;
+            a.op.key = mk_key(rev, 1, 2);
+            ge.on_op_applied(a, ready);
+            CHECK(ready.empty());
+        }
+        CHECK(ge.pending_ops.size() == GuestEditor::kMaxPendingOps);
+        // Contiguous rev=2 arrives -> evicts highest (514) and drains 2..513 (512 ops) cleanly
+        OpApplied a2;
+        a2.hdr = {saved, 100u};
+        a2.rev = 2;
+        a2.actor_id = 0;
+        a2.op.kind = OP_SET_CAPTAIN;
+        a2.op.key = mk_key(2, 1, 2);
+        ge.on_op_applied(a2, ready);
+        CHECK(ready.size() == GuestEditor::kMaxPendingOps);
+        CHECK(ge.pending_ops.empty());
+    }
+
+    // 4. BUG-1740: BlobAssembler rejects cumulative bytes > expected_bytes & MultiBlobAssembler rejects stale single-chunk replay
+    {
+        BlobAssembler ba;
+        std::vector<uint8_t> out;
+        BlobChunk c0;
+        c0.draft_key = saved;
+        c0.session_id = 1;
+        c0.blob_id = 1;
+        c0.blob_kind = BLOB_TERRAFORM;
+        c0.chunk_idx = 0;
+        c0.chunk_total = 2;
+        c0.total_bytes = 100;
+        c0.crc32 = 0x12345678u;
+        c0.data.assign(80, 0x11u);
+        CHECK(!ba.push(c0, out));
+        BlobChunk c1 = c0;
+        c1.chunk_idx = 1;
+        c1.data.assign(50, 0x22u); // 80 + 50 = 130 > expected_bytes (100)
+        CHECK(!ba.push(c1, out));
+        CHECK(ba.chunks.size() == 1);
+
+        // Single-chunk stale blob replay rejected after newer blob completed
+        MultiBlobAssembler ma;
+        std::vector<uint8_t> old_b(64, 0xAAu), new_b(64, 0xBBu);
+        auto old_chunks = split_blob(saved, 1u, 5u, BLOB_TERRAFORM, 1, old_b);
+        auto new_chunks = split_blob(saved, 1u, 6u, BLOB_TERRAFORM, 1, new_b);
+        CHECK(old_chunks.size() == 1 && new_chunks.size() == 1);
+        CHECK(ma.push(1, new_chunks[0], out) && out == new_b);
+        CHECK(!ma.push(1, old_chunks[0], out)); // delayed lower blob_id must be dropped
+        CHECK(!ma.push(1, new_chunks[0], out)); // duplicate same blob_id must be dropped
+        // After erase_sender (peer reconnect), blob_id 1 is accepted again
+        ma.erase_sender(1);
+        auto fresh_chunks = split_blob(saved, 2u, 1u, BLOB_TERRAFORM, 1, old_b);
+        CHECK(ma.push(1, fresh_chunks[0], out) && out == old_b);
+    }
+
+    // 5. BUG-1740: PacedBlobQueue paces per-peer sends and supersedes stale queued chunks of the same blob_kind
+    {
+        PacedBlobQueue q;
+        std::vector<uint8_t> tf1(3000, 0x11u), tf2(2000, 0x22u), res1(2000, 0x33u);
+        auto c_tf1 = split_blob(saved, 1u, 1u, BLOB_TERRAFORM, 0, tf1); // 4 chunks
+        auto c_res1 = split_blob(saved, 1u, 2u, BLOB_RESOURCE, 0, res1); // 3 chunks
+        auto c_tf2 = split_blob(saved, 1u, 3u, BLOB_TERRAFORM, 0, tf2); // 3 chunks
+        q.enqueue(1, c_tf1);
+        q.enqueue(1, c_res1);
+        CHECK(q.pending_chunks() == c_tf1.size() + c_res1.size());
+        // Superseding BLOB_TERRAFORM replaces tf1 (4) with tf2 (3) while keeping res1 (3) intact
+        q.enqueue(1, c_tf2);
+        CHECK(q.pending_chunks() == c_res1.size() + c_tf2.size());
+
+        std::vector<BlobChunk> sent;
+        size_t window = 2;
+        size_t n1 = q.drain_peer(
+            1, 16, [&]() { return sent.size() < window; }, [&](const BlobChunk& c) { sent.push_back(c); });
+        CHECK(n1 == 2 && q.pending_chunks() == c_res1.size() + c_tf2.size() - 2);
+        // Drain the rest once window opens
+        window = 100;
+        size_t n2 = q.drain_peer(
+            1, 16, [&]() { return sent.size() < window; }, [&](const BlobChunk& c) { sent.push_back(c); });
+        CHECK(n2 == c_res1.size() + c_tf2.size() - 2 && q.empty());
+        // Verify none of the superseded blob_id=1 chunks were sent
+        for (const auto& c : sent)
+            CHECK(c.blob_id != 1u);
+
+        q.enqueue(2, c_tf2);
+        CHECK(!q.empty());
+        q.erase_peer(2);
+        CHECK(q.empty());
+    }
+}
+
 int main()
 {
     test_family_gating();
@@ -890,6 +1046,7 @@ int main()
     test_editor_leader_election_and_guest_to_guest();
     test_editor_ext_blob_sync_and_wire();
     test_multi_blob_assembler_echo_and_hardening();
+    test_v0873_bug1739_1740_editor_hardening();
     printf("adv_editor_tests: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

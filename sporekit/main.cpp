@@ -2,6 +2,7 @@
 #include "core.h"
 #include "inifile.h"
 
+#include <atomic>
 #include <cstdio>
 
 namespace sk {
@@ -157,8 +158,7 @@ static const char* h_logs_dir()
 
 static const char* h_symbols_build()
 {
-    static std::string h = symbols_count() ? symbols_build() : std::string();
-    return h.c_str();
+    return symbols_build_cstr();
 }
 
 static int h_frame_target_get() { return frame_target_now(); }
@@ -213,7 +213,7 @@ using namespace sk;
 // makes (__security_init_cookie: GetSystemTimeAsFileTime; GetStartupInfoW as a second chance),
 // coming from .text, is after the unpacking and before anything of the game runs: the symbols
 // are checked and loaded there, then the lifecycle hooks and the mods (docs/05-re-notes.md 5.1.2).
-static bool g_late_done;
+static std::atomic<bool> g_late_done{false};
 static uintptr_t g_text_lo, g_text_hi;
 using GetSystemTimeAsFileTime_t = void(WINAPI*)(LPFILETIME);
 using GetStartupInfoW_t = void(WINAPI*)(LPSTARTUPINFOW);
@@ -222,9 +222,10 @@ static GetStartupInfoW_t o_GetStartupInfoW;
 
 static void late_boot(uintptr_t caller)
 {
-    if (g_late_done || caller < g_text_lo || caller >= g_text_hi)
+    if (g_late_done.load(std::memory_order_acquire) || caller < g_text_lo || caller >= g_text_hi)
         return;
-    g_late_done = true;
+    if (g_late_done.exchange(true, std::memory_order_acq_rel))
+        return;
     SKLOG(SK_INFO, "the game's code runs (first call from 0x%08X): the game-specific boot", (unsigned)caller);
     watchdog_mark("symbols");
     if (symbols_pending())
@@ -262,9 +263,16 @@ static bool late_boot_install()
     HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
     void* a = k32 ? (void*)GetProcAddress(k32, "GetSystemTimeAsFileTime") : nullptr;
     void* b = k32 ? (void*)GetProcAddress(k32, "GetStartupInfoW") : nullptr;
-    bool ok = g_text_lo && a && b &&
-              hook_create(&g_kit_mod, a, (void*)h_GetSystemTimeAsFileTime, (void**)&o_GetSystemTimeAsFileTime) == 0 &&
-              hook_create(&g_kit_mod, b, (void*)h_GetStartupInfoW, (void**)&o_GetStartupInfoW) == 0;
+    bool ok = false;
+    if (g_text_lo && a && b) {
+        if (hook_create(&g_kit_mod, a, (void*)h_GetSystemTimeAsFileTime, (void**)&o_GetSystemTimeAsFileTime) == 0) {
+            if (hook_create(&g_kit_mod, b, (void*)h_GetStartupInfoW, (void**)&o_GetStartupInfoW) == 0) {
+                ok = true;
+            } else {
+                hook_remove(&g_kit_mod, a);
+            }
+        }
+    }
     SKLOG(ok ? SK_INFO : SK_ERROR, "late boot: %s (game code 0x%08X..0x%08X)",
           ok ? "waiting for the game's first call" : "cannot watch for the game's code", (unsigned)g_text_lo,
           (unsigned)g_text_hi);
@@ -280,10 +288,12 @@ extern "C" __declspec(dllexport) int __cdecl sporekit_boot(HMODULE loader)
     booted = true;
     set_main_thread();
 
-    wchar_t exe[MAX_PATH];
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    g_game_dir = exe;
-    g_game_dir.resize(g_game_dir.find_last_of(L"\\/"));
+    wchar_t exe[MAX_PATH] = L"";
+    DWORD exe_len = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    g_game_dir = (exe_len > 0 && exe_len < MAX_PATH) ? std::wstring(exe, exe_len) : std::wstring();
+    size_t slash = g_game_dir.find_last_of(L"\\/");
+    if (slash != std::wstring::npos)
+        g_game_dir.resize(slash);
     g_mods_dir = g_game_dir + L"\\mods";
     g_mods_dir_utf8 = narrow(g_mods_dir);
     CreateDirectoryW(g_mods_dir.c_str(), nullptr);
@@ -336,6 +346,7 @@ extern "C" __declspec(dllexport) int __cdecl sporekit_boot(HMODULE loader)
         SKLOG(SK_INFO, "boot complete (the game-specific part waits for the game's code)");
         return 0;
     }
+    g_late_done.store(true, std::memory_order_release);
     if (late)
         gamehooks_install();
     watchdog_mark("mods");

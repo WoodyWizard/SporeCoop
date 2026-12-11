@@ -153,8 +153,9 @@ static bool write_badges(const Badges& b)
 static void SK_THISCALL h_AddProgress(void* mgr, int event_id, int delta)
 {
     o_Progress(mgr, event_id, delta);
-    if (g_applying_progress || !g_coop_badges_fix || !spaceext::in_space() || !spaceext::connected() ||
-        spaceext::rivals() || own_world::space_other() || delta <= 0 || event_id == 0xC || mgr != manager())
+    if (g_applying_progress || spaceext::applying_remote_action() || !g_coop_badges_fix || !spaceext::in_space() ||
+        !spaceext::connected() || spaceext::rivals() || own_world::space_other() || delta <= 0 ||
+        !spacelogic::is_syncable_badge_event((uint32_t)event_id) || mgr != manager())
         return;
     net::Writer w;
     w.u32((uint32_t)event_id);
@@ -370,13 +371,49 @@ static void flush_badge_progress(void*)
     }
 }
 
+struct PendingBadgesKept {
+    bool valid = false;
+    uint32_t epoch = 0;
+    uint32_t serial = 0;
+    Badges b;
+};
+static PendingBadgesKept g_pending_kept;
+static bool g_kept_apply_queued = false;
+
+static void flush_badges_kept(void*)
+{
+    g_kept_apply_queued = false;
+    if (!g_pending_kept.valid)
+        return;
+    PendingBadgesKept p = std::move(g_pending_kept);
+    g_pending_kept = {};
+    if (!spaceext::connected() || spaceext::is_host())
+        return;
+    uint32_t e = spaceext::world_epoch();
+    if (!e || e != p.epoch)
+        return;
+    if (own_save())
+        g_own_held++;
+    else if (g_fix && spaceext::in_space() && g_win.may_apply(e)) {
+        if (!apply(p.b, e, "the host"))
+            return; // no manager now: the host sends it again
+    } else if (e != g_win.applied && g_fix)
+        return; // not in this world yet: the host sends it again
+    bw::Done d;
+    d.to = 0;
+    d.serial = p.serial;
+    net::Writer w;
+    d.write(w);
+    spaceext::send(K_BADGES_DONE, w);
+}
+
 // decode -> check -> apply (wire/space_badges.h)
 static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
 {
     if (kind == K_BADGE_PROGRESS) {
         int event_id = (int)r.u32(), delta = (int)r.u32();
         if (!r.ok() || !g_coop_badges_fix || !spaceext::in_space() || spaceext::rivals() || own_world::space_other() ||
-            delta <= 0 || delta > 1000 || event_id == 0xC || !o_Progress)
+            delta <= 0 || delta > 1000 || !spacelogic::is_syncable_badge_event((uint32_t)event_id) || !o_Progress)
             return;
         g_pending_badge_prog.push(spaceext::world_epoch(), {event_id, delta}, kPendingBadgeProgMax);
         if (!g_badge_prog_queued && H) {
@@ -399,20 +436,15 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
     bw::Kept m;
     if (!m.read(r) || !m.have)
         return; // (nothing kept for me: the badges of this world are mine)
-    uint32_t e = spaceext::world_epoch();
-    if (own_save())
-        g_own_held++;
-    else if (g_fix && spaceext::in_space() && g_win.may_apply(e)) {
-        if (!apply(m.b, e, "the host"))
-            return; // no manager now: the host sends it again
-    } else if (e != g_win.applied && g_fix)
-        return; // not in this world yet: the host sends it again
-    bw::Done d;
-    d.to = 0;
-    d.serial = m.serial;
-    net::Writer w;
-    d.write(w);
-    spaceext::send(K_BADGES_DONE, w);
+    // BUG-1735: defer write_badges / o_Progress out of Present onto the main loop with world_epoch check.
+    g_pending_kept.valid = true;
+    g_pending_kept.epoch = spaceext::world_epoch();
+    g_pending_kept.serial = m.serial;
+    g_pending_kept.b = std::move(m.b);
+    if (!g_kept_apply_queued && H) {
+        g_kept_apply_queued = true;
+        H->run_outside_frame(flush_badges_kept, nullptr);
+    }
 }
 
 // lifecycle-exempt: a Space feature (space_ext.h), run by spaceext::session_end_all from the spacecoop.session hook
@@ -424,6 +456,8 @@ static void on_session_end()
     g_next = 0;
     g_pending_badge_prog.clear();
     g_badge_prog_queued = false;
+    g_pending_kept = {};
+    g_kept_apply_queued = false;
 }
 
 static std::string status()

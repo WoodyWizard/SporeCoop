@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -232,6 +233,8 @@ static GuestRespawnState g_guest_respawn;
 static bool g_remote_paused = false;
 static double g_last_vehicle_send = -1e9;
 static std::unordered_map<uint32_t, game::LiveRef> g_paired_vehicles; // host_key -> local vehicle LiveRef
+static std::unordered_map<uint32_t, uint32_t> g_vehicle_local_to_host; // local vehicle serial -> host_key (BUG-1738)
+static FollowerProposalDedup g_proposal_dedup;                         // follower goal proposal dedup (BUG-1737)
 struct ActiveDot {
     uint32_t run_id = 0;
     game::LiveRef target;
@@ -276,6 +279,51 @@ static ActorPairing g_pairing;
 static std::unordered_map<uint32_t, DrivenActor> g_driven; // host_key -> driven state
 static UnpairedHostTracker g_unpaired_hosts;
 static double g_now = 0.0;
+
+// Deferred outside-frame native simulation queue (BUG-1740: never run spawns/explosions/UTFWin/SetState inside Present)
+enum class AdvJobKind : uint8_t {
+    CreditGoal = 1,
+    UncreditGoal = 2,
+    KillBuilding = 3,
+    ApplyOutcome = 4,
+    PropEvent = 5,
+    AbilityFx = 6,
+    SpawnMissingActor = 7,
+    DestroyExtraCreature = 8,
+    DropNpcItem = 9,
+    VehicleKill = 10,
+};
+struct AdvNativeJob {
+    AdvJobKind kind = AdvJobKind::CreditGoal;
+    uint32_t run_id = 0;
+    wire::adventure::GoalData goal;
+    uint32_t obj_id = 0;
+    uint8_t deaths = 0;
+    uint8_t outcome_state = 0;
+    ext::PropEvent prop;
+    ext::AbilityFx ability;
+    UnpairedHostActor spawn_actor;
+    int32_t spawn_act = 0;
+    game::LiveRef target_ref;
+    uint32_t local_id = 0;
+};
+constexpr size_t kMaxAdvNativeJobs = 256;
+static std::deque<AdvNativeJob> g_adv_jobs;
+static bool g_adv_drain_queued = false;
+static void drain_adv_jobs_task(void*);
+static void queue_adv_job(AdvNativeJob job)
+{
+    if (g_adv_jobs.size() >= kMaxAdvNativeJobs) {
+        if (job.kind != AdvJobKind::ApplyOutcome)
+            return;
+        g_adv_jobs.pop_front();
+    }
+    g_adv_jobs.push_back(std::move(job));
+    if (!g_adv_drain_queued && H) {
+        g_adv_drain_queued = true;
+        H->run_outside_frame(drain_adv_jobs_task, nullptr);
+    }
+}
 
 // Diagnostics counters
 static uint32_t g_goals_sent = 0, g_goals_applied = 0, g_acts_sent = 0, g_acts_applied = 0;
@@ -722,6 +770,9 @@ static void reset_guest_run_state(void* pm, bool reset_journal)
     g_pairing.reset();
     g_driven.clear();
     g_paired_vehicles.clear();
+    g_vehicle_local_to_host.clear();
+    g_proposal_dedup.reset();
+    g_adv_jobs.clear();
     g_buildings.clear();
     g_local_bldg_deaths.clear();
     g_mirrored_bldg_deaths.clear();
@@ -752,6 +803,9 @@ static void reset_adventure_state(const char* why)
     g_pairing.reset();
     g_driven.clear();
     g_paired_vehicles.clear();
+    g_vehicle_local_to_host.clear();
+    g_proposal_dedup.reset();
+    g_adv_jobs.clear();
     g_unpaired_hosts.reset();
     g_guest_respawn.reset();
     g_active_dots.clear();
@@ -795,6 +849,34 @@ static void on_session_end()
 }
 LIFECYCLE_HOOK("adventure.session", lifecycle::kSessionEnd, -55, [](const lifecycle::Ctx&) { on_session_end(); }, false);
 
+// When Host is outside kScenario, broadcasts the next active guest invite in g_peer_invites
+// (sending active=0 to that invite's owner), or broadcasts active=0 to all guests if none remain (BUG-1741).
+static void host_broadcast_fallback_invite()
+{
+    if (!is_host() || !g_quick_join_fix || !C.sess || in_scenario())
+        return;
+    wire::adventure::HostAdventure inv;
+    uint8_t skip_owner = 0xFF;
+    if (g_guest_leader_fix && !g_peer_invites.empty()) {
+        skip_owner = g_peer_invites.begin()->first;
+        const auto& next = g_peer_invites.begin()->second;
+        inv.active = 1u;
+        inv.raw_key = next.raw_key;
+        inv.mission = next.mission;
+        inv.title = next.title;
+    }
+    wire::adventure::HostAdventure clear_inv;
+    clear_inv.active = 0u;
+    for (const auto& p : C.sess->players()) {
+        if (p.id == 0 || !peer_reads_adv(p.id))
+            continue;
+        if (inv.active && p.id == skip_owner)
+            send_direct(p.id, (uint8_t)wire::adventure::K_HOST_ADV, clear_inv, true);
+        else
+            send_direct(p.id, (uint8_t)wire::adventure::K_HOST_ADV, inv, true);
+    }
+}
+
 static void on_player_leave(uint8_t id)
 {
     g_host_visitors.erase(id);
@@ -803,23 +885,9 @@ static void on_player_leave(uint8_t id)
         wire::Key3 old_m;
         if (g_host_election.leave(id, &old_m))
             host_broadcast_leader_for(old_m);
-        // Clear or advance Quick Play "Join Adventure" banner when the announcing guest leaves (BUG-1697).
-        if (had_invite && !in_scenario() && g_quick_join_fix && C.sess) {
-            wire::adventure::HostAdventure inv;
-            uint8_t skip_owner = 0xFF;
-            if (!g_peer_invites.empty()) {
-                skip_owner = g_peer_invites.begin()->first;
-                const auto& next = g_peer_invites.begin()->second;
-                inv.active = 1u;
-                inv.raw_key = next.raw_key;
-                inv.mission = next.mission;
-                inv.title = next.title;
-            }
-            for (const auto& p : C.sess->players()) {
-                if (p.id != 0 && p.id != skip_owner && peer_reads_adv(p.id))
-                    send_direct(p.id, (uint8_t)wire::adventure::K_HOST_ADV, inv, true);
-            }
-        }
+        // Clear or advance Quick Play "Join Adventure" banner when the announcing guest leaves (BUG-1697, BUG-1741).
+        if (had_invite && !in_scenario())
+            host_broadcast_fallback_invite();
     } else if (id == 0 || id == my_id()) {
         clear_invite_state();
     }
@@ -880,10 +948,15 @@ static void apply_goal_credit_native(void* pm, const wire::adventure::GoalData& 
         return;
     uint8_t done = skg::field<uint8_t>(gp, 0x00);
     int32_t have = skg::field<int32_t>(gp, 0x04);
-    if (done != 0 || (gd.count > 0 && have >= (int32_t)gd.count))
+    int steps = credit_goal_steps(done, have, gd.count);
+    if (steps <= 0)
         return; // already satisfied locally
     callguard::Hold applying(g_adv_applying);
-    o_CreditGoal(pm, gp, nullptr, nullptr);
+    for (int i = 0; i < steps; i++) {
+        if (skg::field<uint8_t>(gp, 0x00) != 0)
+            break;
+        o_CreditGoal(pm, gp, nullptr, nullptr);
+    }
     g_goals_applied++;
 }
 
@@ -1038,6 +1111,8 @@ static void host_start_fresh_run(void* pm, int32_t act, int32_t state, const cha
     g_local_bldg_deaths.clear();
     g_mirrored_bldg_deaths.clear();
     g_paired_vehicles.clear();
+    g_vehicle_local_to_host.clear();
+    g_adv_jobs.clear();
     g_active_dots.clear();
     g_last_playmode = pm;
     if (H)
@@ -1186,32 +1261,26 @@ static void SK_THISCALL h_CreditGoal(void* play, void* goal, void* spatial1, voi
             return;
         }
         // Infinite-loop guard: callers such as ScenarioPlay_JumpToAct loop until goal->done/count advances within a
-        // single frame. If the exact same (goal, count) is re-entered within the same tick, pass through natively.
+        // single frame. If the exact same (goal, spatial1, count) is re-entered within the same tick, pass through natively.
         int32_t cur_count = skg::field<int32_t>(goal, 0x04);
         static double s_hold_t = -1.0;
         static void* s_hold_goal = nullptr;
+        static void* s_hold_spatial = nullptr;
         static int32_t s_hold_count = -1;
-        if (s_hold_goal == goal && s_hold_count == cur_count && s_hold_t == g_now) {
+        if (s_hold_goal == goal && s_hold_spatial == spatial1 && s_hold_count == cur_count && s_hold_t == g_now) {
             o_CreditGoal(play, goal, spatial1, spatial2);
             return;
         }
         s_hold_t = g_now;
         s_hold_goal = goal;
+        s_hold_spatial = spatial1;
         s_hold_count = cur_count;
 
-        // Hold non-defeat local credit and propose delta (+1) to leader so concurrent multi-count goals never drop (BUG-1653).
+        // Hold non-defeat local credit and propose delta (+1) to leader so concurrent multi-count goals never drop
+        // (BUG-1653, BUG-1737: dedup by (goal, spatial1) so rapid pickups of distinct items never softlock).
         gd.required = std::min(gd.required, wire::adventure::kMaxGoalCount);
         gd.count = std::min((uint32_t)std::max(0, cur_count + 1), wire::adventure::kMaxGoalCount);
-        static uint32_t s_prop_run = 0, s_prop_act = 0, s_prop_slot = 0, s_prop_cnt = 0;
-        static double s_prop_t = -10.0;
-        bool dup = (s_prop_run == g_guest_journal.run_id && s_prop_act == gd.act && s_prop_slot == gd.slot &&
-                    s_prop_cnt == gd.count && (g_now - s_prop_t) < 0.75);
-        if (!dup) {
-            s_prop_run = g_guest_journal.run_id;
-            s_prop_act = gd.act;
-            s_prop_slot = gd.slot;
-            s_prop_cnt = gd.count;
-            s_prop_t = g_now;
+        if (g_proposal_dedup.accept(g_guest_journal.run_id, gd.act, gd.slot, (uintptr_t)spatial1, gd.required, g_now)) {
             if (play_full_enabled() && leader_supports_play_full()) {
                 ext::ProposeDelta msg{{g_guest_journal.mission, g_guest_journal.run_id}, gd, 1};
                 send_to_peer_u8(run_leader_peer(), ext::K_PROPOSE_DELTA, msg, true);
@@ -1473,14 +1542,74 @@ static void SK_THISCALL h_OnDrop(void* play, void* creature, void* item)
     send_run_prop_event(ev);
 }
 
-// BUG-1653 & BUG-1670: Non-damage captain abilities (Stun, Knockback 0x1F, Charm 0x49, Fear, Ally Heal 0x1D)
+// Snapshots a creature's stun stimulus (AI +0xB4C) and timed modifier goal-slot state (+0xB48) so
+// h_CreatureAbilityHit only relays Stun/Poison when the proc actually landed (BUG-1737).
+static bool snapshot_creature_stun(void* c, uint32_t& out_sig)
+{
+    out_sig = 0;
+    if (!c || !skg::readable(c, 0xB50))
+        return false;
+    uint8_t* ai = skg::field<uint8_t*>(c, 0xB4C);
+    if (!ai || !skg::readable(ai, 0x1C8))
+        return false;
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < 8; i++) {
+        uint8_t* s = ai + 8 + i * 0x38;
+        uint32_t lo = *(const uint32_t*)s;
+        if ((lo & 0x1000u) != 0) {
+            uint32_t words[4] = {(uint32_t)i, lo, *(const uint32_t*)(s + 8), *(const uint32_t*)(s + 0x10)};
+            h = fnv1a_32(words, sizeof(words), h);
+        }
+    }
+    out_sig = h;
+    return true;
+}
+
+static bool snapshot_creature_goals(void* c, uint32_t& out_sig)
+{
+    out_sig = 0;
+    if (!c || !skg::readable(c, 0xB50))
+        return false;
+    uint8_t* g = skg::field<uint8_t*>(c, 0xB48);
+    if (!g || !skg::readable(g, 0x230))
+        return false;
+    uint32_t h = 2166136261u;
+    uint32_t mask = *(const uint32_t*)(g + 0x22C);
+    h = fnv1a_32(&mask, sizeof(mask), h);
+    for (int i = 0; i < 8; i++) {
+        uint8_t* sl = g + i * 0x44;
+        int32_t tmpl = *(const int32_t*)(sl + 0x24);
+        if (tmpl != -1) {
+            uint32_t words[4] = {(uint32_t)i, *(const uint32_t*)(sl + 0x20), (uint32_t)tmpl,
+                                 *(const uint32_t*)(sl + 0x2C)};
+            h = fnv1a_32(words, sizeof(words), h);
+        }
+    }
+    out_sig = h;
+    return true;
+}
+
+// BUG-1653, BUG-1670, BUG-1737: Non-damage captain abilities (Stun, Knockback 0x1F, Charm 0x49, Fear, Ally Heal 0x1D)
 // and Poison Blade DoT (0x00C20390 case 2 -> 0x00BCA980).
 static bool SK_THISCALL h_CreatureAbilityHit(void* attacker, void* target_combatant, uint32_t ability_idx, uint32_t arg3)
 {
+    bool want_track = game::on_main() && !g_in_ability_mirror && play_full_enabled() && connected() && in_scenario() &&
+                      attacker && target_combatant;
+    void* pre_target_c = nullptr;
+    game::LiveRef pre_target_ref;
+    bool had_stun_before = false, had_goals_before = false;
+    uint32_t stun_before = 0, goals_before = 0;
+    if (want_track && skg::readable(target_combatant, 4)) {
+        pre_target_c = skg::vcall<void*>(target_combatant, 0x5C / 4, kCreatureBaseType);
+        if (pre_target_c) {
+            pre_target_ref = game::live_ref(pre_target_c, kCreatureNoun);
+            had_stun_before = snapshot_creature_stun(pre_target_c, stun_before);
+            had_goals_before = snapshot_creature_goals(pre_target_c, goals_before);
+        }
+    }
+
     bool res = o_CreatureAbilityHit ? o_CreatureAbilityHit(attacker, target_combatant, ability_idx, arg3) : false;
-    if (!game::on_main() || g_in_ability_mirror || !play_full_enabled() || !connected() || !in_scenario())
-        return res;
-    if (!attacker || !target_combatant)
+    if (!res || !want_track)
         return res;
     void* av = game::avatar();
     void* av_herd = game::avatar_herd();
@@ -1512,10 +1641,8 @@ static bool SK_THISCALL h_CreatureAbilityHit(void* attacker, void* target_combat
     if (!std::isfinite(tick_dmg) || tick_dmg < 0.f)
         tick_dmg = 0.f;
 
-    // Resolve target creature via combatant Cast(0xCE9F6639) at vt+0x5C
-    void* target_c = skg::readable(target_combatant, 4)
-                         ? skg::vcall<void*>(target_combatant, 0x5C / 4, kCreatureBaseType)
-                         : nullptr;
+    // Resolve live target creature after hit
+    void* target_c = pre_target_ref ? game::live(pre_target_ref) : nullptr;
     uint32_t target_hk = 0;
     int32_t target_cls = -1;
     if (target_c) {
@@ -1547,8 +1674,14 @@ static bool SK_THISCALL h_CreatureAbilityHit(void* attacker, void* target_combat
 
     float zero_dir[3] = {0.f, 0.f, 0.f};
     if (ab_type == 0x1Du) {
-        // Ally Heal (0x1D)
-        emit(ext::AB_ALLY_HEAL, duration, power > 0.f ? power : 50.f, zero_dir);
+        // Ally Heal (0x1D): Spore invokes CreatureAbilityHit once per healed ally, so debounce per cast (BUG-1737).
+        static uint32_t s_heal_run = 0;
+        static double s_heal_t = -10.0;
+        if (s_heal_run != hdr.run_id || (g_now - s_heal_t) >= 0.25) {
+            s_heal_run = hdr.run_id;
+            s_heal_t = g_now;
+            emit(ext::AB_ALLY_HEAL, duration, power > 0.f ? power : 50.f, zero_dir);
+        }
     } else if (ab_type == 0x1Fu && target_c && target_hk) {
         // Knockback / Charge impulse (0x1F)
         net::Vec3 pa = game::position(attacker);
@@ -1566,18 +1699,34 @@ static bool SK_THISCALL h_CreatureAbilityHit(void* attacker, void* target_combat
         emit(ext::AB_FEAR, duration > 0.f ? duration : 6.f, 0.f, zero_dir);
     }
 
-    // Inspect ability effect table [+0xB8..+0xBC] for Stun (kind 1) and Poison Blade DoT (kind 2)
+    // Inspect ability effect table [+0xB8..+0xBC] and proc probabilities [+0xCC..+0xD0] for Stun (1) and Poison DoT (2).
     uint32_t* eff_beg = skg::field<uint32_t*>(ab, 0xB8);
     uint32_t* eff_end = skg::field<uint32_t*>(ab, 0xBC);
+    float* ch_beg = skg::field<float*>(ab, 0xCC);
+    float* ch_end = skg::field<float*>(ab, 0xD0);
+    size_t ch_cnt = (ch_beg && ch_end && ch_end > ch_beg) ? std::min<size_t>((size_t)(ch_end - ch_beg), 8u) : 0u;
     if (target_c && target_hk && eff_beg && eff_end && eff_end > eff_beg) {
         size_t cnt = std::min<size_t>((size_t)(eff_end - eff_beg), 8u);
+        uint32_t stun_after = 0, goals_after = 0;
+        bool has_stun_after = had_stun_before && snapshot_creature_stun(target_c, stun_after);
+        bool has_goals_after = had_goals_before && snapshot_creature_goals(target_c, goals_after);
         if (skg::readable(eff_beg, cnt * 4u)) {
             for (size_t i = 0; i < cnt; i++) {
+                if (i < ch_cnt && skg::readable(ch_beg + i, 4u)) {
+                    float chance = ch_beg[i];
+                    if (!std::isfinite(chance) || chance <= 0.f)
+                        continue;
+                }
                 uint32_t kind = eff_beg[i];
-                if (kind == 1u && duration > 0.f)
+                if (kind == 1u && duration > 0.f) {
+                    if (has_stun_after && stun_after == stun_before)
+                        continue;
                     emit(ext::AB_STUN, duration, 0.f, zero_dir);
-                else if (kind == 2u)
+                } else if (kind == 2u) {
+                    if (has_goals_after && goals_after == goals_before)
+                        continue;
                     emit(ext::AB_POISON_DOT, duration > 0.f ? duration : 6.f, tick_dmg > 0.f ? tick_dmg : 5.f, zero_dir);
+                }
             }
         }
     }
@@ -1684,9 +1833,10 @@ static void SK_THISCALL h_SetCurrentAct(void* play, int act, bool skip_setup)
     // in cCreatureAnimal::NPCTickAI -> Creature_LocoReset ~2 ms later; puppets::tick respawns cleanly next frame.
     if (C.clear_puppets && in_scenario())
         C.clear_puppets();
-    ++g_in_set_act;
-    o_SetCurrentAct(play, act, skip_setup);
-    --g_in_set_act;
+    {
+        callguard::Depth in_act(g_in_set_act);
+        o_SetCurrentAct(play, act, skip_setup);
+    }
 
     if (!shared_enabled() || !connected() || !in_scenario())
         return;
@@ -1758,7 +1908,7 @@ static void SK_THISCALL h_SetState(void* play, int state)
                 ext::TimeSync ts{{g_host_journal.mission, g_host_journal.run_id}, ext::TIME_PAUSE, 1};
                 broadcast_adv_u8(ext::K_TIME_SYNC, ts, true);
                 g_time_syncs++;
-            } else if (prev_state == 4 && state == 3) {
+            } else if (prev_state == 4 && state != 4) {
                 ext::TimeSync ts{{g_host_journal.mission, g_host_journal.run_id}, ext::TIME_PAUSE, 0};
                 broadcast_adv_u8(ext::K_TIME_SYNC, ts, true);
                 g_time_syncs++;
@@ -1983,7 +2133,8 @@ static void poll_building_deaths(double now, int32_t state)
 }
 
 // ---------------- Native Appliers for Props, Abilities, Time, & Vehicles (BUG-1653 / BUG-1670) ----------------
-static void* find_scenario_object_near(uint32_t obj_id, int32_t class_id, const float pos[3], uint32_t want_noun = 0)
+static void* find_scenario_object_near(uint32_t obj_id, int32_t class_id, const float pos[3], uint32_t want_noun = 0,
+                                       const std::unordered_map<uint32_t, uint32_t>* exclude_serials = nullptr)
 {
     struct Q {
         uint32_t obj_id;
@@ -1991,10 +2142,11 @@ static void* find_scenario_object_near(uint32_t obj_id, int32_t class_id, const 
         float pos[3];
         uint32_t want_noun;
         bool has_pos;
+        const std::unordered_map<uint32_t, uint32_t>* exclude_serials;
         float best_d2;
         void* best;
     } q{obj_id, class_id, {pos[0], pos[1], pos[2]}, want_noun,
-        (pos[0] != 0.f || pos[1] != 0.f || pos[2] != 0.f), 1e30f, nullptr};
+        (pos[0] != 0.f || pos[1] != 0.f || pos[2] != 0.f), exclude_serials, 1e30f, nullptr};
     game::for_each_object(
         [](void* obj, uint32_t noun, void* u) {
             auto* q = static_cast<Q*>(u);
@@ -2002,6 +2154,11 @@ static void* find_scenario_object_near(uint32_t obj_id, int32_t class_id, const 
                 return true;
             if (noun == kCreatureNoun)
                 return true;
+            if (q->exclude_serials) {
+                uint32_t ser = game::object_serial(obj);
+                if (ser && q->exclude_serials->count(ser))
+                    return true;
+            }
             uint32_t mh = 0;
             int32_t cls = -1;
             if (!read_scenario_identity(obj, mh, cls))
@@ -2260,17 +2417,19 @@ static void apply_ability_fx_native(void* pm, const ext::AbilityFx& fx)
         void* target = find_creature_for_fx(fx.target_host_key, fx.class_id);
         if (!target || game::is_dead(target))
             return;
+        callguard::Hold applying(g_adv_applying);
         game::set_impressed(target, true);
         if (void* av = game::avatar()) {
             uint32_t pol = game::political_id(av);
             if (pol && pol != 0xFFFFFFFFu)
                 game::set_political_id(target, pol);
         }
+        bool added = false;
         if (is_run_leader() && a_PosseGet && o_PosseAddMember) {
             if (void* posse = skg::cdecl_call<void*>(a_PosseGet))
-                o_PosseAddMember(posse, target);
+                added = o_PosseAddMember(posse, target);
         }
-        if (pm && a_OnAlly)
+        if (!added && pm && a_OnAlly)
             skg::thiscall<void>(a_OnAlly, pm, target);
         break;
     }
@@ -2301,6 +2460,7 @@ static void apply_ability_fx_native(void* pm, const ext::AbilityFx& fx)
         void* target = find_creature_for_fx(fx.target_host_key, fx.class_id);
         if (!target || game::is_dead(target))
             return;
+        callguard::Hold applying(g_adv_applying);
         game::set_impressed(target, true);
         if (pm && a_OnBefriend)
             skg::thiscall<void>(a_OnBefriend, pm, target);
@@ -2310,18 +2470,22 @@ static void apply_ability_fx_native(void* pm, const ext::AbilityFx& fx)
         void* target = find_creature_for_fx(fx.target_host_key, fx.class_id);
         if (!target || game::is_dead(target))
             return;
+        callguard::Hold applying(g_adv_applying);
+        bool added = false;
         if (a_PosseGet && o_PosseAddMember) {
             if (void* posse = skg::cdecl_call<void*>(a_PosseGet))
-                o_PosseAddMember(posse, target);
+                added = o_PosseAddMember(posse, target);
         }
-        if (pm && a_OnAlly)
+        if (!added && pm && a_OnAlly)
             skg::thiscall<void>(a_OnAlly, pm, target);
         break;
     }
     case ext::AB_POSSE_DISMISS: {
         void* target = find_creature_for_fx(fx.target_host_key, fx.class_id);
-        if (target && pm && o_OnLoseAlly)
+        if (target && pm && o_OnLoseAlly) {
+            callguard::Hold applying(g_adv_applying);
             o_OnLoseAlly(pm, target);
+        }
         break;
     }
     default:
@@ -2421,6 +2585,7 @@ static void leader_stream_vehicles(double now, int32_t state)
         return;
     ext::VehicleBatch batch;
     batch.hdr = {g_host_journal.mission, g_host_journal.run_id};
+    batch.time_ms = net::now_ms();
     batch.vehicles = std::move(g.list);
     broadcast_adv_u8(ext::K_VEHICLES, batch, false);
     g_vehicle_batches++;
@@ -2429,6 +2594,15 @@ static void leader_stream_vehicles(double now, int32_t state)
 static void follower_apply_vehicles(const ext::VehicleBatch& batch)
 {
     g_vehicle_batches++;
+    // Prune dead paired vehicles so local serials can be reused cleanly and never alias (BUG-1738).
+    for (auto it = g_paired_vehicles.begin(); it != g_paired_vehicles.end();) {
+        if (!game::live(it->second)) {
+            g_vehicle_local_to_host.erase(it->second.serial);
+            it = g_paired_vehicles.erase(it);
+        } else {
+            ++it;
+        }
+    }
     for (const auto& s : batch.vehicles) {
         if (!wire::finite3(s.pos) || !wire::adventure::finite4(s.rot) || !std::isfinite(s.hp))
             continue;
@@ -2437,9 +2611,14 @@ static void follower_apply_vehicles(const ext::VehicleBatch& batch)
         if (it != g_paired_vehicles.end())
             obj = game::live(it->second);
         if (!obj) {
-            obj = find_scenario_object_near(s.marker_hash, s.class_id, s.pos, kVehicleNoun);
-            if (obj)
-                g_paired_vehicles[s.host_key] = game::live_ref(obj, kVehicleNoun);
+            obj = find_scenario_object_near(s.marker_hash, s.class_id, s.pos, kVehicleNoun, &g_vehicle_local_to_host);
+            if (obj) {
+                uint32_t lser = game::object_serial(obj);
+                if (lser) {
+                    g_paired_vehicles[s.host_key] = game::live_ref(obj, kVehicleNoun);
+                    g_vehicle_local_to_host[lser] = s.host_key;
+                }
+            }
         }
         if (!obj)
             continue;
@@ -2454,9 +2633,11 @@ static void follower_apply_vehicles(const ext::VehicleBatch& batch)
         if (comb && skg::readable(comb, 0x40)) {
             float cur = skg::field<float>(comb, 0x38);
             if ((s.flags & wire::adventure::kActorFlagDead) != 0 && cur > 0.f) {
-                callguard::Hold mirroring(g_in_prop_mirror);
-                skg::Vector3 zero{0.f, 0.f, 0.f};
-                skg::vcall<void>(comb, 0x18 / 4, cur + 100000.f, 0xFFFFFFFFu, 0, &zero, (void*)nullptr);
+                AdvNativeJob job;
+                job.kind = AdvJobKind::VehicleKill;
+                job.run_id = batch.hdr.run_id;
+                job.target_ref = game::live_ref(obj, kVehicleNoun);
+                queue_adv_job(std::move(job));
             } else if (s.hp > 0.f && std::fabs(cur - s.hp) > 0.5f) {
                 skg::field<float>(comb, 0x38) = s.hp;
             }
@@ -2690,7 +2871,8 @@ static bool guest_has_pending_act_ahead(int32_t local_act)
 {
     if (local_act < 0)
         return true;
-    if (g_guest_journal.host_state == 3 && g_guest_journal.host_act > (uint32_t)local_act)
+    if ((g_guest_journal.host_state == 3 || g_guest_journal.host_state == 4) &&
+        g_guest_journal.host_act > (uint32_t)local_act)
         return true;
     for (const auto& kv : g_guest_journal.pending) {
         if (kv.second.kind == EntryKind::Act && kv.second.act > (uint32_t)local_act)
@@ -2739,54 +2921,81 @@ static void seed_driven_actor(uint32_t host_key, uint32_t marker_hash, int32_t c
     d.buf.push(ps, now);
 }
 
-static void guest_drive_actors(double now, int32_t state, int32_t act)
+// Drains deferred GA Play native mutations outside D3D9 Present (BUG-1740).
+static void drain_adv_jobs_task(void*)
 {
-    if (!is_run_follower() || !host_actors_enabled() || state != 3 || g_guest_journal.run_id == 0)
+    g_adv_drain_queued = false;
+    if (!in_scenario() || !connected()) {
+        g_adv_jobs.clear();
         return;
-
-    std::vector<LocalCandidate> cands;
-    std::unordered_map<uint32_t, game::LiveRef> refs;
-    gather_local_candidates(cands, refs);
-
-    std::unordered_set<uint32_t> live_ids;
-    live_ids.reserve(cands.size());
-    for (const auto& c : cands)
-        live_ids.insert(c.local_id);
-    g_pairing.prune_dead_locals(live_ids);
-
-    // Spawn missing live host creature actors that remained unpaired for >= 1.0 s (max 2 spawns per frame).
-    if (g_pairing.stream_active(now) && act >= 0 && g_jump_queued_act < 0 && !guest_has_pending_act_ahead(act) &&
-        a_GetClass && a_GetObjectType && a_CreateObjectInstance && a_ScenarioObjectActSetup &&
-        g_unpaired_hosts.size() > 0) {
-        auto ready = g_unpaired_hosts.collect_ready(now, 2);
-        void* data = ready.empty() ? nullptr : modes::adventure_data();
-        for (const auto& u : ready) {
+    }
+    while (!g_adv_jobs.empty()) {
+        AdvNativeJob job = std::move(g_adv_jobs.front());
+        g_adv_jobs.pop_front();
+        if (!in_scenario() || !connected()) {
+            g_adv_jobs.clear();
+            return;
+        }
+        void* pm = nullptr;
+        int32_t state = -1, act = -1, completed = -1;
+        if (!play_info(pm, state, act, completed))
+            continue;
+        uint32_t cur_run = is_run_leader() ? g_host_journal.run_id : g_guest_journal.run_id;
+        if (job.run_id != 0 && job.run_id != cur_run)
+            continue;
+        switch (job.kind) {
+        case AdvJobKind::CreditGoal:
+            if (state == 3 && act >= 0 && (uint32_t)act == job.goal.act)
+                apply_goal_credit_native(pm, job.goal);
+            break;
+        case AdvJobKind::UncreditGoal:
+            if (state == 3 && act >= 0 && (uint32_t)act == job.goal.act)
+                apply_goal_uncredit_native(pm, job.goal);
+            break;
+        case AdvJobKind::KillBuilding:
+            if (state == 3)
+                kill_building_by_id(job.obj_id, job.deaths);
+            break;
+        case AdvJobKind::ApplyOutcome:
+            set_remote_time_pause(false);
+            if (state == 3 && o_SetState) {
+                callguard::Hold applying_outcome(g_adv_applying_outcome);
+                o_SetState(pm, (int)job.outcome_state);
+                g_outcomes_applied++;
+                H->log(M, SK_INFO, "adventure: follower applied leader outcome=%u", job.outcome_state);
+            }
+            break;
+        case AdvJobKind::PropEvent:
+            if (state == 3)
+                apply_prop_event_native(job.prop);
+            break;
+        case AdvJobKind::AbilityFx:
+            if (state == 3)
+                apply_ability_fx_native(pm, job.ability);
+            break;
+        case AdvJobKind::SpawnMissingActor: {
+            if (state != 3 || !is_run_follower() || act != job.spawn_act)
+                break;
+            const auto& u = job.spawn_actor;
             if (g_pairing.local_for_host(u.host_key) != 0) {
                 g_unpaired_hosts.mark_paired(u.host_key);
-                continue;
+                break;
             }
-            // Final fallback pair check against current live locals before spawning a new creature.
-            if (uint32_t lid = g_pairing.pair(u.host_key, u.marker_hash, u.class_id, u.pos, cands, kPairFallbackDist)) {
-                g_unpaired_hosts.mark_paired(u.host_key);
-                auto rit = refs.find(lid);
-                game::LiveRef ref = (rit != refs.end()) ? rit->second : game::LiveRef{};
-                seed_driven_actor(u.host_key, u.marker_hash, u.class_id, ref, u.pos, u.rot, u.vel, u.hp, u.max_hp,
-                                  u.flags, u.time_ms, now);
-                continue;
-            }
+            if (!a_GetClass || !a_GetObjectType || !a_CreateObjectInstance || !a_ScenarioObjectActSetup)
+                break;
+            void* data = modes::adventure_data();
             if (!data)
-                continue;
+                break;
             void* cls = skg::thiscall<void*>(a_GetClass, data, u.class_id);
             if (!cls)
-                continue;
-            // Strictly spawn creature classes only (never props, buildings, gates, or vehicles).
+                break;
             uint32_t obj_type = skg::cdecl_call<uint32_t>(a_GetObjectType, cls);
             if (obj_type != kScenarioObjectTypeCreature) {
                 g_unpaired_hosts.mark_dead(u.host_key);
-                continue;
+                break;
             }
             if (!std::isfinite(u.pos[0]) || !std::isfinite(u.pos[1]) || !std::isfinite(u.pos[2]))
-                continue;
+                break;
             float pos[3] = {u.pos[0], u.pos[1], u.pos[2]};
             float rot[4] = {u.rot[0], u.rot[1], u.rot[2], u.rot[3]};
             float rn2 = rot[0] * rot[0] + rot[1] * rot[1] + rot[2] * rot[2] + rot[3] * rot[3];
@@ -2802,35 +3011,110 @@ static void guest_drive_actors(double now, int32_t state, int32_t act)
             void* obj = skg::cdecl_call<void*>(a_CreateObjectInstance, cls, pos, rot, scale, (uint32_t)0, u.class_id,
                                                mk, (void*)nullptr, act);
             if (!obj)
-                continue;
+                break;
             skg::cdecl_call<void>(a_ScenarioObjectActSetup, obj, u.class_id);
             uint32_t lid = game::object_serial(obj);
             if (!lid || game::is_dead(obj))
-                continue;
-
+                break;
             game::place(obj, {pos[0], pos[1], pos[2]}, {rot[0], rot[1], rot[2], rot[3]});
             if (u.hp > 0.f && std::isfinite(u.hp))
                 game::set_health(obj, u.hp);
-
             g_pairing.force_pair(u.host_key, lid);
             g_unpaired_hosts.mark_paired(u.host_key);
             game::LiveRef ref = game::live_ref(obj, kCreatureNoun);
+            double now = H ? H->time_seconds() : g_now;
             seed_driven_actor(u.host_key, u.marker_hash, u.class_id, ref, pos, rot, u.vel, u.hp, u.max_hp, u.flags,
                               u.time_ms, now);
-
-            LocalCandidate nc;
-            nc.local_id = lid;
-            nc.marker_hash = u.marker_hash;
-            nc.class_id = u.class_id;
-            nc.pos[0] = pos[0]; nc.pos[1] = pos[1]; nc.pos[2] = pos[2];
-            nc.dead = false;
-            cands.push_back(nc);
-            refs[lid] = ref;
-            live_ids.insert(lid);
             g_missing_spawned++;
             H->log(M, SK_INFO,
                    "adventure: spawned missing host creature host_key=%u local=%u class=%d marker=%08X pos=(%.1f %.1f %.1f)",
                    u.host_key, lid, u.class_id, u.marker_hash, pos[0], pos[1], pos[2]);
+            break;
+        }
+        case AdvJobKind::DestroyExtraCreature: {
+            if (state != 3 || !is_run_follower())
+                break;
+            if (g_pairing.is_local_paired(job.local_id))
+                break;
+            void* c = game::live(job.target_ref);
+            if (c && !game::is_dead(c)) {
+                game::destroy_creature(c);
+                g_pairing.unpaired_since.erase(job.local_id);
+                g_extras_removed++;
+            }
+            break;
+        }
+        case AdvJobKind::DropNpcItem: {
+            if (state != 3 || !a_DropItem)
+                break;
+            void* c = game::live(job.target_ref);
+            if (c && !game::is_dead(c)) {
+                if (void* held = creature_held_item(c))
+                    skg::thiscall<bool>(a_DropItem, c, held, 0u, 0u);
+            }
+            break;
+        }
+        case AdvJobKind::VehicleKill: {
+            if (state != 3)
+                break;
+            void* obj = game::live(job.target_ref);
+            if (!obj)
+                break;
+            void* comb = game::cast(obj, kCombatantType);
+            if (comb && skg::readable(comb, 0x40)) {
+                float cur = skg::field<float>(comb, 0x38);
+                if (cur > 0.f) {
+                    callguard::Hold mirroring(g_in_prop_mirror);
+                    skg::Vector3 zero{0.f, 0.f, 0.f};
+                    skg::vcall<void>(comb, 0x18 / 4, cur + 100000.f, 0xFFFFFFFFu, 0, &zero, (void*)nullptr);
+                }
+            }
+            break;
+        }
+        }
+    }
+}
+
+static void guest_drive_actors(double now, int32_t state, int32_t act)
+{
+    if (!is_run_follower() || !host_actors_enabled() || state != 3 || g_guest_journal.run_id == 0)
+        return;
+
+    std::vector<LocalCandidate> cands;
+    std::unordered_map<uint32_t, game::LiveRef> refs;
+    gather_local_candidates(cands, refs);
+
+    std::unordered_set<uint32_t> live_ids;
+    live_ids.reserve(cands.size());
+    for (const auto& c : cands)
+        live_ids.insert(c.local_id);
+    g_pairing.prune_dead_locals(live_ids);
+
+    // Queue spawns for missing live host creature actors unpaired for >= 1.0 s (max 2 per frame, run outside Present, BUG-1740).
+    if (g_pairing.stream_active(now) && act >= 0 && g_jump_queued_act < 0 && !guest_has_pending_act_ahead(act) &&
+        a_GetClass && a_GetObjectType && a_CreateObjectInstance && a_ScenarioObjectActSetup &&
+        g_unpaired_hosts.size() > 0) {
+        auto ready = g_unpaired_hosts.collect_ready(now, 2);
+        for (const auto& u : ready) {
+            if (g_pairing.local_for_host(u.host_key) != 0) {
+                g_unpaired_hosts.mark_paired(u.host_key);
+                continue;
+            }
+            // Final fallback pair check against current live locals before spawning a new creature.
+            if (uint32_t lid = g_pairing.pair(u.host_key, u.marker_hash, u.class_id, u.pos, cands, kPairFallbackDist)) {
+                g_unpaired_hosts.mark_paired(u.host_key);
+                auto rit = refs.find(lid);
+                game::LiveRef ref = (rit != refs.end()) ? rit->second : game::LiveRef{};
+                seed_driven_actor(u.host_key, u.marker_hash, u.class_id, ref, u.pos, u.rot, u.vel, u.hp, u.max_hp,
+                                  u.flags, u.time_ms, now);
+                continue;
+            }
+            AdvNativeJob job;
+            job.kind = AdvJobKind::SpawnMissingActor;
+            job.run_id = g_guest_journal.run_id;
+            job.spawn_actor = u;
+            job.spawn_act = act;
+            queue_adv_job(std::move(job));
         }
     }
 
@@ -2862,10 +3146,11 @@ static void guest_drive_actors(double now, int32_t state, int32_t act)
             if (!game::is_dead(c)) {
                 game::place(c, d.last_pos, d.last_rot);
                 float hp = game::health(c);
-                g_in_damage_mirror = true;
-                if (hp > 0.f)
-                    game::apply_damage(c, hp + 100.f, 0, game::avatar());
-                g_in_damage_mirror = false;
+                {
+                    callguard::Hold dm(g_in_damage_mirror);
+                    if (hp > 0.f)
+                        game::apply_damage(c, hp + 100.f, 0, game::avatar());
+                }
                 if (!game::is_dead(c))
                     game::play_death(c);
                 if (!d.death_mirrored) {
@@ -2899,14 +3184,16 @@ static void guest_drive_actors(double now, int32_t state, int32_t act)
             if (d.last_hp > 0.f && std::fabs(game::health(c) - d.last_hp) > 0.05f)
                 game::set_health(c, d.last_hp);
         }
-        // Release held item on guest NPC only after host confirmed holding it and then released/gave it.
+        // Release held item on guest NPC only after host confirmed holding it and then released/gave it (outside Present).
         if (!game::is_dead(c) && a_DropItem && should_drop_npc_held_item(d.host_ever_held, d.last_flags) &&
             (now - d.last_drop_at) >= 1.0) {
-            if (void* held = creature_held_item(c)) {
-                skg::thiscall<bool>(a_DropItem, c, held, 0u, 0u);
+            if (creature_held_item(c)) {
+                AdvNativeJob job;
+                job.kind = AdvJobKind::DropNpcItem;
+                job.run_id = g_guest_journal.run_id;
+                job.target_ref = d.ref;
+                queue_adv_job(std::move(job));
                 d.last_drop_at = now;
-                if (creature_held_item(c) == nullptr)
-                    d.host_ever_held = false;
             } else {
                 d.host_ever_held = false;
             }
@@ -2914,16 +3201,20 @@ static void guest_drive_actors(double now, int32_t state, int32_t act)
         ++it;
     }
 
-    // E-B guest_extras: remove unpaired guest leftover creatures after 5 s
+    // E-B guest_extras: remove unpaired guest leftover creatures after 5 s (deferred outside Present, BUG-1740).
     if (g_guest_extras_fix) {
         auto expired = g_pairing.collect_expired_unpaired(now, cands, kUnpairedExpirySec);
         for (uint32_t lid : expired) {
             auto rit = refs.find(lid);
             void* c = rit != refs.end() ? game::live(rit->second) : nullptr;
             if (c && !game::is_dead(c)) {
-                game::destroy_creature(c);
+                AdvNativeJob job;
+                job.kind = AdvJobKind::DestroyExtraCreature;
+                job.run_id = g_guest_journal.run_id;
+                job.target_ref = rit->second;
+                job.local_id = lid;
+                queue_adv_job(std::move(job));
                 g_pairing.unpaired_since.erase(lid);
-                g_extras_removed++;
             }
         }
     }
@@ -3011,18 +3302,31 @@ static void guest_journal_tick(double now, void* pm, int32_t state, int32_t act)
             break;
         }
         if (a.kind == GuestJournal::ActionKind::ApplyGoal) {
-            apply_goal_credit_native(pm, a.entry.goal);
+            AdvNativeJob job;
+            job.kind = AdvJobKind::CreditGoal;
+            job.run_id = g_guest_journal.run_id;
+            job.goal = a.entry.goal;
+            queue_adv_job(std::move(job));
         } else if (a.kind == GuestJournal::ActionKind::ApplyGoalUncredit) {
-            apply_goal_uncredit_native(pm, a.entry.goal);
+            AdvNativeJob job;
+            job.kind = AdvJobKind::UncreditGoal;
+            job.run_id = g_guest_journal.run_id;
+            job.goal = a.entry.goal;
+            queue_adv_job(std::move(job));
         } else if (a.kind == GuestJournal::ActionKind::ApplyDeath) {
-            kill_building_by_id(a.entry.object_id, a.entry.deaths);
+            AdvNativeJob job;
+            job.kind = AdvJobKind::KillBuilding;
+            job.run_id = g_guest_journal.run_id;
+            job.obj_id = a.entry.object_id;
+            job.deaths = a.entry.deaths;
+            queue_adv_job(std::move(job));
         } else if (a.kind == GuestJournal::ActionKind::ApplyOutcome) {
-            if (o_SetState) {
-                callguard::Hold applying_outcome(g_adv_applying_outcome);
-                o_SetState(pm, (int)a.entry.outcome_state);
-                g_outcomes_applied++;
-                H->log(M, SK_INFO, "adventure: follower applied leader outcome=%u (seq=%u)", a.entry.outcome_state, a.seq);
-            }
+            set_remote_time_pause(false);
+            AdvNativeJob job;
+            job.kind = AdvJobKind::ApplyOutcome;
+            job.run_id = g_guest_journal.run_id;
+            job.outcome_state = a.entry.outcome_state;
+            queue_adv_job(std::move(job));
             break;
         }
     }
@@ -3047,15 +3351,9 @@ static void host_relay_guest_invite(uint8_t origin_peer, const ext::Presence& ms
             }
         }
     } else {
-        g_peer_invites.erase(origin_peer);
-        if (!in_scenario() && g_peer_invites.empty()) {
-            wire::adventure::HostAdventure inv;
-            inv.active = 0u;
-            for (const auto& p : C.sess->players()) {
-                if (p.id != 0 && peer_reads_adv(p.id))
-                    send_direct(p.id, (uint8_t)wire::adventure::K_HOST_ADV, inv, true);
-            }
-        }
+        bool had = (g_peer_invites.erase(origin_peer) > 0);
+        if (had && !in_scenario())
+            host_broadcast_fallback_invite();
     }
 }
 
@@ -3166,7 +3464,11 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
             return;
         if (const JournalEntry* e = g_host_journal.commit_goal(msg.goal)) {
             g_goals_sent++;
-            apply_goal_credit_native(pm, e->goal);
+            AdvNativeJob job;
+            job.kind = AdvJobKind::CreditGoal;
+            job.run_id = g_host_journal.run_id;
+            job.goal = e->goal;
+            queue_adv_job(std::move(job));
             send_journal_entry(0, *e, true);
             H->log(M, SK_INFO, "adventure: leader accepted peer %u goal act=%u slot=%u count=%u (seq=%u)",
                    from, e->goal.act, e->goal.slot, e->goal.count, e->seq);
@@ -3182,13 +3484,17 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
         if (state != 3 || act < 0 || msg.goal.act != (uint32_t)act)
             return;
         if (const JournalEntry* e = g_host_journal.commit_goal_delta(msg.goal, msg.delta)) {
+            AdvNativeJob job;
+            job.run_id = g_host_journal.run_id;
+            job.goal = e->goal;
             if (e->kind == EntryKind::GoalUncredit) {
                 g_uncredits_sent++;
-                apply_goal_uncredit_native(pm, e->goal);
+                job.kind = AdvJobKind::UncreditGoal;
             } else {
                 g_goals_sent++;
-                apply_goal_credit_native(pm, e->goal);
+                job.kind = AdvJobKind::CreditGoal;
             }
+            queue_adv_job(std::move(job));
             send_journal_entry(0, *e, true);
             H->log(M, SK_INFO, "adventure: leader accepted peer %u goal delta %+d act=%u slot=%u count=%u (seq=%u)",
                    from, (int)msg.delta, e->goal.act, e->goal.slot, e->goal.count, e->seq);
@@ -3244,6 +3550,7 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
             return;
         if (msg.hdr.mission != m || msg.hdr.run_id != g_guest_journal.run_id)
             return;
+        g_guest_journal.host_state = msg.state;
         JournalEntry e;
         e.seq = msg.seq;
         e.kind = EntryKind::Outcome;
@@ -3257,7 +3564,12 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
             return;
         if (is_run_leader() && from != me && g_host_journal.active() && msg.hdr.run_id == g_host_journal.run_id) {
             if (const JournalEntry* e = g_host_journal.commit_death(msg.object_id, msg.deaths)) {
-                kill_building_by_id(e->object_id, e->deaths);
+                AdvNativeJob job;
+                job.kind = AdvJobKind::KillBuilding;
+                job.run_id = g_host_journal.run_id;
+                job.obj_id = e->object_id;
+                job.deaths = e->deaths;
+                queue_adv_job(std::move(job));
                 send_journal_entry(0, *e, true);
             }
         } else if (is_run_follower() && from == ldr && msg.hdr.run_id == g_guest_journal.run_id) {
@@ -3277,7 +3589,12 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
         if (msg.hdr.mission != g_host_journal.mission || msg.hdr.run_id != g_host_journal.run_id)
             return;
         if (const JournalEntry* e = g_host_journal.commit_death_delta(msg.object_id, msg.delta)) {
-            kill_building_by_id(e->object_id, e->deaths);
+            AdvNativeJob job;
+            job.kind = AdvJobKind::KillBuilding;
+            job.run_id = g_host_journal.run_id;
+            job.obj_id = e->object_id;
+            job.deaths = e->deaths;
+            queue_adv_job(std::move(job));
             send_journal_entry(0, *e, true);
         }
         break;
@@ -3292,10 +3609,19 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
         if (is_run_leader() && from != me) {
             ev.actor_id = from;
             broadcast_adv_u8(ext::K_PROP_EVENT, ev, true, from);
-            apply_prop_event_native(ev);
+            AdvNativeJob job;
+            job.kind = AdvJobKind::PropEvent;
+            job.run_id = hdr.run_id;
+            job.prop = std::move(ev);
+            queue_adv_job(std::move(job));
         } else if (is_run_follower() && from == ldr) {
-            if (!is_self_echo(me, ev.actor_id))
-                apply_prop_event_native(ev);
+            if (!is_self_echo(me, ev.actor_id)) {
+                AdvNativeJob job;
+                job.kind = AdvJobKind::PropEvent;
+                job.run_id = hdr.run_id;
+                job.prop = std::move(ev);
+                queue_adv_job(std::move(job));
+            }
         }
         break;
     }
@@ -3307,12 +3633,20 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
         if (!active_run_hdr(hdr) || fx.hdr.run_id != hdr.run_id)
             return;
         if (is_run_leader() && from != me) {
-            apply_ability_fx_native(pm, fx);
             if (fx.op == ext::AB_ALLY_HEAL || fx.op == ext::AB_SOCIAL_SUCCESS ||
                 fx.op == ext::AB_POSSE_RECRUIT || fx.op == ext::AB_POSSE_DISMISS || fx.op == ext::AB_CHARM)
                 broadcast_adv_u8(ext::K_ABILITY_FX, fx, true, from);
+            AdvNativeJob job;
+            job.kind = AdvJobKind::AbilityFx;
+            job.run_id = hdr.run_id;
+            job.ability = std::move(fx);
+            queue_adv_job(std::move(job));
         } else if (is_run_follower() && from == ldr) {
-            apply_ability_fx_native(pm, fx);
+            AdvNativeJob job;
+            job.kind = AdvJobKind::AbilityFx;
+            job.run_id = hdr.run_id;
+            job.ability = std::move(fx);
+            queue_adv_job(std::move(job));
         }
         break;
     }
@@ -3539,7 +3873,8 @@ void on_message(uint8_t from, net::Reader& r)
                     if (pid != 0 && pid != from && peer_reads_adv(pid))
                         send_direct(pid, ext::K_RELAY, env, rel);
                 }
-            } else if (env.target_peer != 0 && env.target_peer != from && peer_reads_adv(env.target_peer)) {
+            } else if (env.target_peer != 0 && env.target_peer != from && peer_reads_adv(env.target_peer) &&
+                       g_host_election.has_member(m, env.target_peer)) {
                 send_direct(env.target_peer, ext::K_RELAY, env, rel);
             }
             return;
@@ -3592,7 +3927,33 @@ void* fx_mirror(uint16_t id)
         }
         return nullptr;
     }
-    return find_creature_for_fx((uint32_t)id, -1);
+    // Leader: match low 16 bits of scenario creature serial (matching fx_ident's 16-bit ID, BUG-1740).
+    void* av = game::avatar();
+    void* av_herd = game::avatar_herd();
+    struct Q {
+        uint16_t id;
+        void* av;
+        void* av_herd;
+        void* found;
+    } q{id, av, av_herd, nullptr};
+    game::for_each_object(
+        [](void* obj, uint32_t noun, void* u) {
+            auto* q = static_cast<Q*>(u);
+            if (noun != kCreatureNoun)
+                return true;
+            uint32_t mh = 0;
+            int32_t cls = -1;
+            if (!is_scenario_creature(obj, q->av, q->av_herd, mh, cls))
+                return true;
+            uint32_t ser = game::object_serial(obj);
+            if (ser && (uint16_t)(ser & 0xFFFFu) == q->id) {
+                q->found = obj;
+                return false;
+            }
+            return true;
+        },
+        &q);
+    return q.found;
 }
 
 void on_behaviour_anim(void* c, uint32_t anim, int how, int a, int b)
@@ -3830,6 +4191,17 @@ bool join_host_adventure(std::string& err)
 void tick(double now)
 {
     g_now = now;
+    if (!callguard::state().armed) {
+        g_adv_applying = false;
+        g_adv_applying_outcome = false;
+        g_in_set_act = 0;
+        g_in_damage_mirror = false;
+        g_adv_restarting = false;
+        g_in_restart_playmode = 0;
+        g_in_prop_mirror = false;
+        g_in_ability_mirror = false;
+        g_in_time_sync = false;
+    }
     if (!connected() || !in_scenario()) {
         if (!connected() && (g_host_adv.active || g_host_adv_sent.active || g_adv_join_queued))
             clear_invite_state();
@@ -3839,7 +4211,7 @@ void tick(double now)
                 host_broadcast_leader_for(prev_m);
             if (g_host_adv_sent.active) {
                 g_host_adv_sent = {};
-                send_host_adv_to(0xFF, false);
+                host_broadcast_fallback_invite();
             }
         } else if (connected() && is_guest() && g_presence_sent_active) {
             g_presence_sent_active = false;
@@ -3851,7 +4223,8 @@ void tick(double now)
             }
         }
         if (g_host_journal.active() || g_guest_journal.run_id != 0 || !g_driven.empty() ||
-            g_unpaired_hosts.size() > 0 || g_guest_finished_run != 0 || g_last_playmode != nullptr)
+            g_unpaired_hosts.size() > 0 || g_guest_finished_run != 0 || g_last_playmode != nullptr ||
+            g_leader_id != kNoLeader || !g_adv_jobs.empty() || g_remote_paused)
             reset_adventure_state("left scenario");
         return;
     }
@@ -4117,12 +4490,8 @@ std::string command(const std::vector<std::string>& args)
                 void* pm2 = modes::adventure_play_mode();
                 if (!pm2)
                     return;
-                bool apply_guard = is_run_follower();
-                if (apply_guard)
-                    g_adv_applying = true;
+                callguard::Hold applying(g_adv_applying, is_run_follower());
                 skg::thiscall<void>(a_JumpToAct, pm2, s_act);
-                if (apply_guard)
-                    g_adv_applying = false;
             },
             nullptr);
         return std::string(head) + "jump to act " + std::to_string(s_act) + " queued\n";

@@ -52,6 +52,52 @@ static SkMod* find_mod(const std::string& name)
     return nullptr;
 }
 
+static void teardown_module(SkMod* m, bool call_on_unload)
+{
+    if (!m->module)
+        return;
+    // BUG-1018: a console command of the mod running on another thread (any-thread commands, coop.sample) would come
+    // back into unmapped code: no new call starts once its commands are gone, the running ones are waited for before
+    // the mod tears down its state; one that does not return in time keeps the old image mapped (a leak of one DLL
+    // copy in a dev path, not a crash)
+    bool keep_image = false;
+    if (fixed(g_fix_cmdkeep)) {
+        commands_remove_all(m);
+        std::string why;
+        if (!commands_wait_idle(m, kCmdWaitMs, why)) {
+            keep_image = true;
+            logf(m, SK_WARN, "unload: %s; the old image stays mapped (BUG-1018)", why.c_str());
+        }
+    }
+    if (call_on_unload && m->info && m->info->on_unload)
+        m->info->on_unload();
+    int hooks = hooks_remove_all(m);
+    unsubscribe_all(m);
+    diag_context_remove(m);
+    diag_headline(m, nullptr);
+    commands_remove_all(m);
+    ui_winprocs_disable_mod(m);
+    // a game worker thread may still be inside one of the mod's detours (they are no longer entered:
+    // the original bytes are back): give it time to return before the DLL's code is unmapped
+    // (BUG-0132). Not a guarantee for a detour that blocks, only for short ones (RandomInt).
+    if (hooks && fixed(g_fix_hookkeep))
+        Sleep(kUnloadGraceMs);
+    {
+        // tasks the mod queued and that have not run: their code goes with the image (BUG-0060 / BUG-1755)
+        auto base = (uintptr_t)m->module;
+        auto* nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+        if (size_t n = drop_tasks_in(base, base + nt->OptionalHeader.SizeOfImage))
+            logf(m, SK_INFO, "dropped %u queued task(s) of the old image", (unsigned)n);
+    }
+    if (!keep_image) {
+        FreeLibrary(m->module);
+        DeleteFileW(m->live_path.c_str());
+    }
+    m->module = nullptr;
+    m->info = nullptr;
+    mods_line_update();
+}
+
 static bool load_into(SkMod* m, std::string& err)
 {
     CreateDirectoryW(shadow_dir().c_str(), nullptr);
@@ -73,20 +119,14 @@ static bool load_into(SkMod* m, std::string& err)
     if (!main_fn) {
         err = "export sporekit_mod_main missing";
         FreeLibrary(m->module);
+        DeleteFileW(m->live_path.c_str());
         m->module = nullptr;
         return false;
     }
     m->info = main_fn(&g_host, m);
     if (!m->info) {
         err = "mod refused to initialise (returned NULL)";
-        hooks_remove_all(m);
-        unsubscribe_all(m);
-        diag_context_remove(m);
-        diag_headline(m, nullptr);
-        commands_remove_all(m);
-        ui_winprocs_disable_mod(m);
-        FreeLibrary(m->module);
-        m->module = nullptr;
+        teardown_module(m, false);
         return false;
     }
     logf(m, SK_INFO, "loaded %s v%s (gen %d)", m->info->name, m->info->version, m->generation);
@@ -98,46 +138,7 @@ static void unload_from(SkMod* m)
 {
     if (!m->module)
         return;
-    // BUG-1018: a console command of the mod running on another thread (any-thread commands, coop.sample) would come
-    // back into unmapped code: no new call starts once its commands are gone, the running ones are waited for before
-    // the mod tears down its state; one that does not return in time keeps the old image mapped (a leak of one DLL
-    // copy in a dev path, not a crash)
-    bool keep_image = false;
-    if (fixed(g_fix_cmdkeep)) {
-        commands_remove_all(m);
-        std::string why;
-        if (!commands_wait_idle(m, kCmdWaitMs, why)) {
-            keep_image = true;
-            logf(m, SK_WARN, "unload: %s; the old image stays mapped (BUG-1018)", why.c_str());
-        }
-    }
-    if (m->info && m->info->on_unload)
-        m->info->on_unload();
-    int hooks = hooks_remove_all(m);
-    unsubscribe_all(m);
-    diag_context_remove(m);
-    diag_headline(m, nullptr);
-    commands_remove_all(m);
-    ui_winprocs_disable_mod(m);
-    // a game worker thread may still be inside one of the mod's detours (they are no longer entered:
-    // the original bytes are back): give it time to return before the DLL's code is unmapped
-    // (BUG-0132). Not a guarantee for a detour that blocks, only for short ones (RandomInt).
-    if (hooks && fixed(g_fix_hookkeep))
-        Sleep(kUnloadGraceMs);
-    {
-        // tasks the mod queued and that have not run: their code goes with the image (BUG-0060)
-        auto base = (uintptr_t)m->module;
-        auto* nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
-        if (size_t n = drop_tasks_in(base, base + nt->OptionalHeader.SizeOfImage))
-            logf(m, SK_INFO, "dropped %u queued task(s) of the old image", (unsigned)n);
-    }
-    if (!keep_image) {
-        FreeLibrary(m->module);
-        DeleteFileW(m->live_path.c_str());
-    }
-    m->module = nullptr;
-    m->info = nullptr;
-    mods_line_update();
+    teardown_module(m, true);
     logf(m, SK_INFO, "unloaded");
 }
 

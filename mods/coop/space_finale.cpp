@@ -26,6 +26,7 @@
 
 #include "fixes.h"
 #include "game.h"
+#include "lifecycle.h"
 #include "modes.h"
 #include "own_world.h"
 #include "space_ext.h"
@@ -78,6 +79,7 @@ static std::map<uint8_t, std::string> g_reached_by; // who entered the core in t
 PLAYER_STATE("space_finale", [](uint8_t id) { g_peer.erase(id); g_reached_by.erase(id); }, // BUG-0422
              [](uint8_t id) -> size_t { return g_peer.count(id) + g_reached_by.count(id); });
 static uint32_t g_core;                              // StarID of the core (0 = not found yet)
+static uint32_t g_core_epoch;                        // BUG-1736: world_epoch when g_core was resolved
 static double g_core_scan;
 static uint8_t g_zone, g_flags, g_sent_zone = 0xFF, g_sent_flags = 0xFF;
 static uint32_t g_star, g_prev; // active star, the last one that was not the core
@@ -181,10 +183,13 @@ static void* core_record()
 {
     if (!spaceext::in_space())
         return nullptr;
-    if (g_core)
+    uint32_t ep = spaceext::world_epoch();
+    if (g_core && g_core_epoch == ep)
         if (void* r = spacecoop::star_record(g_core))
-            return r;
+            if (!IsBadReadPtr(r, 0x74) && F<int>(r, 0x48) == kStarCore)
+                return r;
     g_core = 0;
+    g_core_epoch = ep;
     double now = H->time_seconds();
     if (now < g_core_scan || !a_StarMgr)
         return nullptr;
@@ -204,6 +209,7 @@ static void* core_record()
         for (void** r = rb; r < re; r++)
             if (*r && !IsBadReadPtr(*r, 0x74) && F<int>(*r, 0x48) == kStarCore) {
                 g_core = F<uint32_t>(*r, 0x70);
+                g_core_epoch = ep;
                 H->log(M, SK_INFO, "finale: the galactic core is star %u at (%.1f, %.1f)", g_core, F<float>(*r, 0x3C),
                        F<float>(*r, 0x40));
                 return *r;
@@ -635,10 +641,10 @@ static void on_message(uint8_t kind, uint8_t from, net::Reader& r)
 {
     std::string who = spaceext::name_of(from);
     if (kind == K_STATE) {
-        Peer& p = g_peer[from]; // (also for a cut message, as before)
         wire::space_finale::State msg;
-        if (!msg.read(r))
+        if (!msg.read(r) || msg.zone > Z_GATE || !std::isfinite(msg.dist) || msg.dist < 0.f)
             return;
+        Peer& p = g_peer[from];
         uint8_t zone = msg.zone, flags = msg.flags;
         uint32_t star = msg.star, prev = msg.prev;
         float dist = msg.dist;
@@ -736,6 +742,9 @@ static void session_end()
 {
     g_peer.clear();
     g_reached_by.clear();
+    g_core = 0;
+    g_core_epoch = 0;
+    g_core_scan = 0;
     g_waiting = g_alone = g_go = g_waited_all = false;
     g_enter_at = 0;
     g_reward_next = 0;
@@ -743,6 +752,14 @@ static void session_end()
     g_fly = Fly();
     g_sent_zone = g_sent_flags = 0xFF;
 }
+
+LIFECYCLE_HOOK("space_finale.world", lifecycle::kWorldChange, -35,
+               [](const lifecycle::Ctx&) {
+                   g_core = 0;
+                   g_core_epoch = 0;
+                   g_core_scan = 0;
+               },
+               true);
 
 // ---------------- the Space page ----------------
 static std::vector<spaceext::Row> rows()

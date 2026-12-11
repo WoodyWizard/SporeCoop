@@ -113,10 +113,15 @@ inline DepthLimits compute_limits(float base_depth, float part_scale)
     return {-max_in, max_out};
 }
 
-inline Vec3 handle_world_pos(Vec3 part_pos, Vec3 normal, float part_scale)
+inline float handle_world_offset(float part_scale)
 {
     float s = (std::isfinite(part_scale) && part_scale > 0.05f) ? part_scale : 1.0f;
-    return part_pos + normal * (0.18f * s);
+    return 0.18f * s;
+}
+
+inline Vec3 handle_world_pos(Vec3 part_pos, Vec3 normal, float part_scale)
+{
+    return part_pos + normal * handle_world_offset(part_scale);
 }
 
 // Creature editor symmetry plane is X = 0.

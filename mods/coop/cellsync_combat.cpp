@@ -56,7 +56,7 @@ void send_act(uint32_t hidx, uint8_t kind, uint8_t arg, int food, bool plant)
     w.u8(arg);
     w.u32((uint32_t)food);
     w.u8(plant ? 1 : 0);
-    uint32_t meal = g_meals.sent(food);
+    uint32_t meal = (own_progress::active() || rivals_active()) ? 0 : g_meals.sent(food); // BUG-1707 (CELL-05)
     w.u32(meal); // the meal number the host echoes in its total (BUG-0051)
     C.sess->send_reliable_to(0, net::MSG_CELL_EAT, w);
     static const char* kinds[] = {"gone", "kill", "break", "shrink"};
@@ -68,7 +68,7 @@ void flush_food()
 {
     if (!g_pend_food)
         return;
-    if (is_guest()) {
+    if (is_guest() && !own_progress::active() && !rivals_active()) { // BUG-1707 (CELL-05)
         net::Writer w;
         w.u32((uint32_t)g_pend_food);
         w.u8(g_pend_plant ? 1 : 0);
@@ -474,7 +474,8 @@ void SK_CDECL h_Zap(uint8_t* att, uint32_t a2, uint32_t* first)
     if (track_puppets) {
         for (auto& p : C.puppets()) {
             uint8_t* pc = (uint8_t*)p.cell;
-            if (!pc || !is_pvp_puppet_damageable(pc) || net::dist(pos_of(pc), me) >= 60.f)
+            if (!pc || !is_pvp_puppet_damageable(pc) || rivals_wscale_puppet_unsafe(pc) ||
+                net::dist(pos_of(pc), me) >= 60.f) // BUG-1706 (CELL-08)
                 continue;
             puppets.push_back({p.id, pc, F<int>(pc, kHp), F<uint8_t>(pc, kInvuln)});
             F<uint8_t>(pc, kInvuln) = 0;

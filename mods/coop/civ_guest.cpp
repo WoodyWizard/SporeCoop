@@ -470,7 +470,7 @@ static bool guest_cities(net::Reader& r) // false: the list does not fit the mes
         uint8_t owner = r.u8();
         float capture = r.f32();
         uint32_t capture_by = r.u32();
-        if (!r.ok())
+        if (!r.ok() || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
             return false;
         void* c = local_city_near(p);
         g_host_cities[c0 + i] = c;
@@ -501,6 +501,9 @@ static bool guest_cities(net::Reader& r) // false: the list does not fit the mes
             own_designs_invalidate_city(c);
             {
                 callguard::Hold applying(g_applying);
+                // BUG-1725: update Civ Rivals own-city cache BEFORE a_ChangeOwner so h_CityIsPlayer returns true
+                // during native cCity::ChangeOwner on newly captured cities.
+                civ_rivals::note_guest_city_owner(c, pol);
                 if (skg::readable(c, 0x2E3))
                     F<uint8_t>(c, 0x2E2) = 1;
                 thiscall<void>(a_ChangeOwner, c, pol, 0, 0);
@@ -530,7 +533,7 @@ static void guest_nodes_and_buildings(net::Reader& r)
         net::Vec3 p;
         p.x = r.f32(); p.y = r.f32(); p.z = r.f32();
         uint32_t pol = r.u32();
-        if (!r.ok())
+        if (!r.ok() || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
             return;
         void* node = game::find_object(kNodeNoun, p, 5.f);
         if (!node || pol_of(node) == pol)
@@ -731,17 +734,26 @@ void host_buildings_tick(double now)
                 host_cult[w.key] = {w.v[0], w.v[1] ? w.v[1] : kBuildingModelType, w.v[2]};
     }
     unsigned pending = 0;
+    std::unordered_set<void*> live_blds; // BUG-1727: prune destroyed buildings from g_bld_rekeyed
     for (void* city : all_cities()) {
         const uint8_t city_owner = in_space ? space_owner_of_pol(pol_of(city), planet_id) : 0xFF;
         for (void* b : vec_of((uint8_t*)city + kCityBuildings)) {
             if (!b)
                 continue;
+            live_blds.insert(b);
             uint32_t* mk = &F<uint32_t>(b, kBModelKey);
             if (!mk[0] || mk[0] == 0xFFFFFFFFu || mk[1] != kBuildingModelType)
                 continue;
+            uint32_t bserial = game::object_serial(b);
             auto it = g_bld_rekeyed.find(b);
-            if (it != g_bld_rekeyed.end() && it->second.ours == mk[0])
-                continue; // ours already (also protects custom keys applied by kCmdSpacePlannerSync)
+            if (it != g_bld_rekeyed.end()) {
+                if (it->second.serial != bserial) {
+                    g_bld_rekeyed.erase(it); // BUG-1727: ABA pointer reuse
+                    it = g_bld_rekeyed.end();
+                } else if (it->second.ours == mk[0]) {
+                    continue; // ours already (also protects custom keys applied by kCmdSpacePlannerSync)
+                }
+            }
             if (own_designs_holds(b))
                 continue; // BUG-1274: its owner's own design
             bool wait = false;
@@ -754,7 +766,7 @@ void host_buildings_tick(double now)
                 creations::Model m = creations::ensure_model(hk, creations::kMkBuilding);
                 if (!m.key.instance)
                     continue; // cannot be built here: it keeps the model it has
-                BldRekey r{{mk[0], mk[1], mk[2]}, m.key.instance};
+                BldRekey r{{mk[0], mk[1], mk[2]}, m.key.instance, bserial};
                 uint32_t k[3] = {m.key.instance, m.key.type, m.key.group};
                 set_building_key(b, k);
                 g_bld_rekeyed[b] = r;
@@ -785,7 +797,7 @@ void host_buildings_tick(double now)
             creations::Model m2 = creations::ensure_model(hk2, creations::kMkBuilding);
             if (!m2.key.instance || mk[0] == m2.key.instance)
                 continue;
-            BldRekey r{{host_raw[0], host_raw[1], host_raw[2]}, m2.key.instance};
+            BldRekey r{{host_raw[0], host_raw[1], host_raw[2]}, m2.key.instance, bserial};
             uint32_t k[3] = {m2.key.instance, m2.key.type, m2.key.group};
             set_building_key(b, k);
             g_bld_rekeyed[b] = r;
@@ -794,6 +806,8 @@ void host_buildings_tick(double now)
                    mk[0], did, k[0], host_raw[0]);
         }
     }
+    for (auto it = g_bld_rekeyed.begin(); it != g_bld_rekeyed.end();)
+        it = live_blds.count(it->first) ? std::next(it) : g_bld_rekeyed.erase(it);
     g_n.bld_pending = pending;
 }
 // Temporarily strip 0x7D...... remapped building keys on a single city around City_WriteCityData so
@@ -806,11 +820,16 @@ void host_buildings_strip_city(void* city, std::vector<std::pair<void*, uint32_t
         if (!b)
             continue;
         uint32_t* mk = &F<uint32_t>(b, kBModelKey);
+        uint32_t bserial = game::object_serial(b);
         auto it = g_bld_rekeyed.find(b);
+        if (it != g_bld_rekeyed.end() && it->second.serial != bserial) {
+            g_bld_rekeyed.erase(it);
+            it = g_bld_rekeyed.end();
+        }
         if (it == g_bld_rekeyed.end()) {
             uint32_t raw[3] = {0, 0, 0};
             if (mk[1] == kBuildingModelType && designs::unremap_host_design(mk[0], raw))
-                it = g_bld_rekeyed.emplace(b, BldRekey{{raw[0], raw[1], raw[2]}, mk[0]}).first;
+                it = g_bld_rekeyed.emplace(b, BldRekey{{raw[0], raw[1], raw[2]}, mk[0], bserial}).first;
             else
                 continue;
         }
@@ -824,7 +843,8 @@ void host_buildings_unstrip_city(const std::vector<std::pair<void*, uint32_t>>& 
 {
     for (const auto& [b, ours] : saved) {
         auto it = g_bld_rekeyed.find(b);
-        if (it != g_bld_rekeyed.end() && F<uint32_t>(b, kBModelKey) == it->second.orig[0])
+        if (it != g_bld_rekeyed.end() && it->second.serial == game::object_serial(b) &&
+            F<uint32_t>(b, kBModelKey) == it->second.orig[0])
             F<uint32_t>(b, kBModelKey) = ours;
     }
 }
@@ -835,11 +855,16 @@ static void host_buildings_keys(bool own)
         return;
     for (void* b : city_buildings_all()) {
         uint32_t* mk = &F<uint32_t>(b, kBModelKey);
+        uint32_t bserial = game::object_serial(b);
         auto it = g_bld_rekeyed.find(b);
+        if (it != g_bld_rekeyed.end() && it->second.serial != bserial) {
+            g_bld_rekeyed.erase(it);
+            it = g_bld_rekeyed.end();
+        }
         if (own && it == g_bld_rekeyed.end()) {
             uint32_t raw[3] = {0, 0, 0};
             if (mk[1] == kBuildingModelType && designs::unremap_host_design(mk[0], raw))
-                it = g_bld_rekeyed.emplace(b, BldRekey{{raw[0], raw[1], raw[2]}, mk[0]}).first;
+                it = g_bld_rekeyed.emplace(b, BldRekey{{raw[0], raw[1], raw[2]}, mk[0], bserial}).first;
         }
         if (it == g_bld_rekeyed.end())
             continue;
@@ -858,8 +883,9 @@ void host_buildings_session_end()
     }
     for (void* b : city_buildings_all()) { // the guest's game plays on alone: its own designs
         uint32_t* mk = &F<uint32_t>(b, kBModelKey);
+        uint32_t bserial = game::object_serial(b);
         auto it = g_bld_rekeyed.find(b);
-        if (it != g_bld_rekeyed.end() && mk[0] == it->second.ours) {
+        if (it != g_bld_rekeyed.end() && it->second.serial == bserial && mk[0] == it->second.ours) {
             set_building_key(b, it->second.orig);
         } else {
             uint32_t raw[3] = {0, 0, 0};
@@ -900,6 +926,7 @@ static bool g_fix_wait_design_kept = true;
 COOP_FIX("civ.wait_design_kept", "BUG-1481", g_fix_wait_design_kept,
          "civ: a guest's vehicle waiting for the host's design answer is bound later, not removed and made again");
 static std::unordered_set<void*> g_wait_design; // guest: this cycle's candidates waiting for the design answer
+void clear_guest_wait_design() { g_wait_design.clear(); }
 
 // BUG-0438: guest burst-loss tracking and 20 Hz moving-vehicle kinematics receiver (kVehKinChunk 0xF8).
 static double g_burst_until = -100.0;
@@ -948,7 +975,8 @@ void guest_veh_kin(net::Reader& r)
         if (!r.ok())
             return;
         if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z) ||
-            !std::isfinite(rot.x) || !std::isfinite(rot.y) || !std::isfinite(rot.z) || !std::isfinite(rot.w))
+            !std::isfinite(rot.x) || !std::isfinite(rot.y) || !std::isfinite(rot.z) || !std::isfinite(rot.w) ||
+            !std::isfinite(vel.x) || !std::isfinite(vel.y) || !std::isfinite(vel.z))
             continue;
         GvRef x = gv_find(id);
         if (!x)
@@ -1006,7 +1034,10 @@ void guest_state(net::Reader& r)
         m.pos.x = r.f32(); m.pos.y = r.f32(); m.pos.z = r.f32();
         m.rot.x = r.f32(); m.rot.y = r.f32(); m.rot.z = r.f32(); m.rot.w = r.f32();
         m.hp = r.f32();
-        if (!r.ok())
+        if (!r.ok() || m.purpose > 2 || m.loco > 2 ||
+            !std::isfinite(m.pos.x) || !std::isfinite(m.pos.y) || !std::isfinite(m.pos.z) ||
+            !std::isfinite(m.rot.x) || !std::isfinite(m.rot.y) || !std::isfinite(m.rot.z) || !std::isfinite(m.rot.w) ||
+            !std::isfinite(m.hp))
             return;
         g_rx.saw(id);
         GvRef x = gv_at(id);

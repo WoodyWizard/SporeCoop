@@ -911,4 +911,105 @@ inline HutRealignAction decide_hut_realign(bool fix_hut_fall, bool host_down, bo
     return HutRealignAction::None;
 }
 
+// BUG-1716: Project 4 Flying Fish bundle offsets onto an orthonormal tangent basis around normalize(center)
+// so bundles spawn along the planet surface rather than raw world XY (buried or floating).
+struct FishPos3 {
+    float x = 0.f, y = 0.f, z = 0.f;
+};
+inline std::vector<FishPos3> flying_fish_ring_positions(float cx, float cy, float cz, float radius = 2.5f)
+{
+    std::vector<FishPos3> out;
+    out.reserve(4);
+    float len = std::sqrt(cx * cx + cy * cy + cz * cz);
+    if (!std::isfinite(len) || len < 1e-3f) {
+        for (int k = 0; k < 4; k++) {
+            float ang = (float)k * 1.5707963f;
+            out.push_back({cx + std::cos(ang) * radius, cy + std::sin(ang) * radius, cz});
+        }
+        return out;
+    }
+    float nx = cx / len, ny = cy / len, nz = cz / len;
+    // Reference axis least aligned with normal
+    float ax = 0.f, ay = 0.f, az = 1.f;
+    if (std::fabs(nz) >= 0.9f) {
+        ax = 1.f;
+        ay = 0.f;
+        az = 0.f;
+    }
+    // u = normalize(cross(n, a))
+    float ux = ny * az - nz * ay;
+    float uy = nz * ax - nx * az;
+    float uz = nx * ay - ny * ax;
+    float ulen = std::sqrt(ux * ux + uy * uy + uz * uz);
+    if (ulen > 1e-6f) {
+        ux /= ulen;
+        uy /= ulen;
+        uz /= ulen;
+    }
+    // v = cross(n, u)
+    float vx = ny * uz - nz * uy;
+    float vy = nz * ux - nx * uz;
+    float vz = nx * uy - ny * ux;
+    for (int k = 0; k < 4; k++) {
+        float ang = (float)k * 1.5707963f;
+        float ca = std::cos(ang) * radius;
+        float sa = std::sin(ang) * radius;
+        out.push_back({cx + ux * ca + vx * sa, cy + uy * ca + vy * sa, cz + uz * ca + vz * sa});
+    }
+    return out;
+}
+
+// BUG-1716: Beastmaster 4-animal cap per player.
+constexpr size_t kMaxBeastmasterAnimals = 4;
+inline size_t beastmaster_cap_room(size_t existing_live, size_t max_animals = kMaxBeastmasterAnimals)
+{
+    return existing_live < max_animals ? (max_animals - existing_live) : 0;
+}
+
+// BUG-1716: Trap sync sends n=0 reliably once when transitioning from non-empty to empty so Guests clear proxies.
+struct TrapSyncDecision {
+    bool send = false;
+    bool reliable = false;
+};
+inline TrapSyncDecision decide_trap_sync(size_t live_count, bool& had_any)
+{
+    if (live_count > 0) {
+        had_any = true;
+        return {true, false};
+    }
+    if (had_any) {
+        had_any = false;
+        return {true, true};
+    }
+    return {false, false};
+}
+
+// BUG-1718: Preconditions for Host Action 25 DomesticateAnimal validation.
+constexpr float kMaxDomesticateOrderDist = 80.0f;
+inline bool can_domesticate_target(size_t valid_citizens, bool is_epic, int species_rel, float min_citizen_dist,
+                                   float max_dist = kMaxDomesticateOrderDist)
+{
+    if (valid_citizens == 0 || is_epic || species_rel < 4)
+        return false;
+    return std::isfinite(min_citizen_dist) && min_citizen_dist >= 0.0f && min_citizen_dist <= max_dist;
+}
+
+// BUG-1719: Together-mode chief rescue requires a live partner member with positive health within 15 m.
+inline bool can_rescue_chief(uint8_t rescuer_owner, uint8_t chief_owner, bool rescuer_dead, float rescuer_hp, float dist)
+{
+    return rescuer_owner < kNobody && rescuer_owner != chief_owner && !rescuer_dead &&
+           std::isfinite(rescuer_hp) && rescuer_hp > 0.f && std::isfinite(dist) && dist < 15.f;
+}
+
+// BUG-1720: Rate-limit + epsilon-gate for Tribe Planner drag-rotation pose sends.
+inline bool should_send_rotate_pose(double now, double last_sent, float pos_delta, float abs_rot_dot,
+                                    double min_gap = 0.10, float pos_eps = 0.05f, float rot_dot_eps = 0.9995f)
+{
+    if (!std::isfinite(pos_delta) || !std::isfinite(abs_rot_dot))
+        return false;
+    if (now - last_sent < min_gap)
+        return false;
+    return pos_delta > pos_eps || abs_rot_dot < rot_dot_eps;
+}
+
 } // namespace tribe_logic

@@ -363,6 +363,7 @@ constexpr uint8_t kCmdVehicleStance = 13; // BUG-1663: u16 vid, u8 stance (0=Agg
 constexpr uint8_t kCmdPieAction = 14;     // BUG-1640: world-view pie commands (sell/repair/demolish)
 constexpr uint8_t kCmdCommSurrender = 15; // BUG-1640: Together-mode Accept NPC Surrender (0x3EF09234)
 constexpr uint32_t kPlannerOrnMagic = 0x4F524E31u; // "ORN1" optional backward-compatible ornament/wall tail
+constexpr uint32_t kPlannerRotMagic = 0x524F5431u; // "ROT1" optional backward-compatible building rotation tail (BUG-1726)
 constexpr uint8_t kSkDiploGift = 17; // MSG_RIVALS_FACTION subkind: vanilla diplomacy Sporebucks gift
 constexpr uint8_t kSkSpecPick = 18;  // MSG_RIVALS_FACTION subkind: guest starting specialty choice (BUG-1590)
 constexpr uint8_t kSkDiploSpend = 19; // MSG_RIVALS_FACTION subkind: vanilla diplomacy spend (mercenary/tribute/peace/NPC gift, BUG-1612)
@@ -371,17 +372,104 @@ constexpr uint8_t kSkCommAction = 22;  // BUG-1640: guest -> host native FUN_00C
 constexpr uint8_t kSkTradePrompt = 23; // BUG-1640: host -> guest native trade route Accept/Decline prompt
 constexpr float kDefaultTurretCost = 500.0f;
 constexpr float kMaxBuildingPrice = 100000.0f;
+constexpr float kBuildingSellRefundRatio = 0.5f; // BUG-1724: native Spore 50% sell multiplier
+constexpr float kMinGiftAmount = 100.0f;         // BUG-1723: minimum alliance gift amount
+constexpr float kMinGiftInfluenceAmount = 500.0f; // BUG-1723: minimum gift amount to earn Influence
+constexpr double kGiftInfluenceCooldown = 30.0;  // BUG-1723: per-sender Influence cooldown (seconds)
+constexpr float kMinHireAttackCost = 2000.0f;    // BUG-1723: minimum authoritative Hire Attack cost
+
+struct Quat4 {
+    float x = 0.0f, y = 0.0f, z = 0.0f, w = 1.0f;
+};
+
+inline bool finite_quat(const Quat4& q)
+{
+    if (!std::isfinite(q.x) || !std::isfinite(q.y) || !std::isfinite(q.z) || !std::isfinite(q.w))
+        return false;
+    float n2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    return n2 > 0.25f && n2 < 4.0f;
+}
+
+inline bool quat_changed(const Quat4& a, const Quat4& b)
+{
+    float dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    return std::fabs(dot) < 0.9995f;
+}
+
+inline bool ornament_moved(const Vec3& a, const Vec3& b) { return dist3(a, b) > 0.5f; }
+
+inline float building_sell_refund(float native_cost, bool ruined)
+{
+    if (ruined || !std::isfinite(native_cost) || native_cost <= 0.0f)
+        return 0.0f;
+    return std::min(native_cost, kMaxBuildingPrice) * kBuildingSellRefundRatio;
+}
+
+inline float catalog_max_building_cost(uint32_t noun)
+{
+    switch (noun) {
+    case 0x018EB106u: // house
+    case 0x018EA2CCu: // factory
+    case 0x01A56ABAu: // entertainment
+        return 4000.0f;
+    default:
+        return 0.0f;
+    }
+}
+
+inline bool valid_vehicle_order_type(int type) { return type >= 0 && type <= 11; }
+
+// BUG-1725: include type 8 (derrick/target capture/raid order) alongside 1, 2, 3 in Civ Rivals attack gating.
+inline bool is_hostile_vehicle_order(int type) { return type == 1 || type == 2 || type == 3 || type == 8; }
+
+// BUG-1725: native Civ comm Tribute (0x23A2D684) and Gift (0x410C4A65/0x5EA6D3ED/0xD648ED4D) war-aware divisors.
+inline float comm_gift_rel_scale(uint32_t action_id, float amount, bool at_war)
+{
+    if (!std::isfinite(amount) || amount <= 0.0f)
+        return 0.0f;
+    if (action_id == 0x23A2D684u)
+        return amount / (at_war ? 800.0f : 400.0f);
+    return amount / (at_war ? 300.0f : 100.0f);
+}
+
+inline float authoritative_hire_attack_cost(float wire_amount, int target_cities)
+{
+    float floor_cost = std::max(kMinHireAttackCost, (float)std::max(1, target_cities) * 1000.0f);
+    float w = (std::isfinite(wire_amount) && wire_amount > 0.0f) ? std::min(wire_amount, kMaxGiftAmount) : floor_cost;
+    return std::min(kMaxGiftAmount, std::max(floor_cost, w));
+}
+
+inline bool gift_grants_influence(float amount, double now, double last_grant_at)
+{
+    return std::isfinite(amount) && amount >= kMinGiftInfluenceAmount &&
+           (last_grant_at < 0.0 || now - last_grant_at >= kGiftInfluenceCooldown);
+}
+
+// BUG-1723: verify NPC nation surrender eligibility on Host before annexing.
+inline bool npc_surrender_eligible(int actor_cities, int npc_cities, int total_cities, bool has_pending_offer)
+{
+    if (npc_cities <= 0 || actor_cities <= 0)
+        return false;
+    if (has_pending_offer)
+        return true;
+    return npc_cities <= 2 && actor_cities >= 4 && actor_cities >= npc_cities * 2 &&
+           actor_cities * 2 >= total_cities;
+}
 
 struct PlannerBuildingItem {
     uint32_t noun = 0;
     Vec3 pos{};
     float price = 0.0f;
+    Quat4 rot{};
+    bool has_rot = false;
 };
 
 struct PlannerMoveItem {
     uint32_t noun = 0;
     Vec3 from{};
     Vec3 to{};
+    Quat4 rot{};
+    bool has_rot = false;
 };
 
 struct PlannerOrnamentItem {
@@ -466,6 +554,36 @@ inline void write_planner_sync(net::Writer& w, const PlannerSyncMsg& m)
             w.f32(m.added_ornaments[i].pos.z);
         }
     }
+    bool any_rot = false;
+    for (uint8_t i = 0; i < nm && !any_rot; i++)
+        any_rot = m.moved[i].has_rot && finite_quat(m.moved[i].rot);
+    for (uint8_t i = 0; i < na && !any_rot; i++)
+        any_rot = m.added[i].has_rot && finite_quat(m.added[i].rot);
+    if (any_rot) {
+        w.u32(kPlannerRotMagic);
+        w.u8(nm);
+        for (uint8_t i = 0; i < nm; i++) {
+            bool ok = m.moved[i].has_rot && finite_quat(m.moved[i].rot);
+            w.u8(ok ? 1u : 0u);
+            if (ok) {
+                w.f32(m.moved[i].rot.x);
+                w.f32(m.moved[i].rot.y);
+                w.f32(m.moved[i].rot.z);
+                w.f32(m.moved[i].rot.w);
+            }
+        }
+        w.u8(na);
+        for (uint8_t i = 0; i < na; i++) {
+            bool ok = m.added[i].has_rot && finite_quat(m.added[i].rot);
+            w.u8(ok ? 1u : 0u);
+            if (ok) {
+                w.f32(m.added[i].rot.x);
+                w.f32(m.added[i].rot.y);
+                w.f32(m.added[i].rot.z);
+                w.f32(m.added[i].rot.w);
+            }
+        }
+    }
 }
 
 inline bool read_planner_sync(net::Reader& r, PlannerSyncMsg& out)
@@ -543,6 +661,42 @@ inline bool read_planner_sync(net::Reader& r, PlannerSyncMsg& out)
                 out.added_ornaments[i].pos = {r.f32(), r.f32(), r.f32()};
                 if (!r.ok() || !out.added_ornaments[i].prop_id || !finite_vec3(out.added_ornaments[i].pos))
                     return false;
+            }
+        }
+    }
+    if (r.left() >= 4) {
+        net::Reader peek = r;
+        if (peek.u32() == kPlannerRotMagic) {
+            r.u32();
+            uint8_t rnm = r.u8();
+            if (!r.ok() || rnm != nm)
+                return false;
+            for (uint8_t i = 0; i < rnm; i++) {
+                uint8_t has = r.u8();
+                if (!r.ok() || has > 1)
+                    return false;
+                if (has) {
+                    Quat4 q{r.f32(), r.f32(), r.f32(), r.f32()};
+                    if (!r.ok() || !finite_quat(q))
+                        return false;
+                    out.moved[i].rot = q;
+                    out.moved[i].has_rot = true;
+                }
+            }
+            uint8_t rna = r.u8();
+            if (!r.ok() || rna != na)
+                return false;
+            for (uint8_t i = 0; i < rna; i++) {
+                uint8_t has = r.u8();
+                if (!r.ok() || has > 1)
+                    return false;
+                if (has) {
+                    Quat4 q{r.f32(), r.f32(), r.f32(), r.f32()};
+                    if (!r.ok() || !finite_quat(q))
+                        return false;
+                    out.added[i].rot = q;
+                    out.added[i].has_rot = true;
+                }
             }
         }
     }
@@ -1286,7 +1440,7 @@ inline bool can_send_gift(uint8_t from, uint8_t to, bool is_allied, GiftKind kin
         return false;
     if (kind != GiftKind::Money && kind != GiftKind::Spice)
         return false;
-    if (!std::isfinite(amount) || amount <= 0.0f || amount > kMaxGiftAmount)
+    if (!std::isfinite(amount) || amount < kMinGiftAmount || amount > kMaxGiftAmount)
         return false;
     if (!std::isfinite(sender_wealth) || sender_wealth < amount)
         return false;
@@ -1718,11 +1872,6 @@ inline bool is_relayed_civ_comm_action(uint32_t act)
     case 0x0764C336u: // Threaten 1
     case 0x764EA37Cu: // Threaten 2
     case 0x789418DCu: // Threaten 3
-    case 0x758330B8u: // City-buy offer 0
-    case 0x758330BBu: // City-buy offer 1
-    case 0x758330BAu: // City-buy offer 2
-    case 0x758330BDu: // City-buy offer 3
-    case 0x758330BCu: // City-buy offer 4
     case 0x6668560Eu: // City-buy accept 1
     case 0x8650BD5Bu: // -0x79AF42A5 City-buy accept 2
     case 0xBF3B803Au: // -0x40C47FC6 City-buy reject 1

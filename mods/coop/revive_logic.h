@@ -137,6 +137,23 @@ inline double seconds_left(const Watch& w, double now, double window)
     return w.active ? std::max(0.0, w.begin + window - now) : 0.0;
 }
 
+// BUG-1708 (CRE-01): Host in Creature Editor (kEditor/kEdit) matches Creature-stage guests in the same world.
+inline bool peer_matches_revive_world(bool same_place, bool is_host, bool host_in_editor, bool peer_in_creature,
+                                      uint32_t peer_world, uint32_t host_world)
+{
+    if (same_place)
+        return true;
+    return is_host && host_in_editor && peer_in_creature && host_world != 0 && peer_world == host_world;
+}
+
+// BUG-1708 (CRE-13): Host in Creature Editor or brief nest-respawn grace counts as standing for wipe_due()
+// so a downed Guest is not falsely party-wiped after 2 s while Host is alive in Editor or respawning.
+constexpr double kHostRespawnGraceS = 15.0;
+inline bool host_counts_standing(bool host_standing, bool host_in_editor, bool host_respawn_grace)
+{
+    return host_standing || host_in_editor || host_respawn_grace;
+}
+
 // ---- the party wipe: since = when nobody stood any more (-1: someone stands or nobody is down); true once: end every
 // window now
 inline bool wipe_due(double& since, bool any_down, bool anyone_standing, double now)

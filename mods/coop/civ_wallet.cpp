@@ -198,6 +198,15 @@ bool host_refund(uint8_t player, double amount)
     return true;
 }
 
+void host_note_local_credit(uint8_t player, double amount)
+{
+    if (!active() || !host() || player == C.sess->my_id())
+        return;
+    auto it = g_guests.find(player);
+    if (it != g_guests.end() && it->second.have)
+        it->second.led.note_local_credit(amount);
+}
+
 PayAs::PayAs(int player)
 {
     if (!active() || !host() || player < 0 || player == C.sess->my_id())
@@ -241,6 +250,14 @@ static void host_store_tick()
     pstore::Store* w = store::world();
     if (!w || store::serial() == g_store_serial)
         return;
+    // BUG-1724: store switched worlds (World A -> World B). Flush World A's active guest wallets into World A's
+    // g_kept is no longer valid after switching g_store_serial; clear guest `have` flags and align g_host_epoch
+    // so World A balances are never written into World B's persisted wallet store.
+    if (g_store_serial != 0) {
+        for (auto& [p, g] : g_guests)
+            g.have = false;
+        g_host_epoch = game::stage_epoch(modes::kCiv);
+    }
     g_store_serial = store::serial();
     g_kept.clear();
     g_kept_name.clear();
@@ -450,18 +467,24 @@ LIFECYCLE_HOOK("civ.wallet", lifecycle::kSessionEnd, -43, [](const lifecycle::Ct
 void tick(double now)
 {
     if (!C.sess || C.sess->role() != net::Role::Client) { // the host, or alone
+        // BUG-1724: detect Civ epoch change BEFORE switching store serials so World A balances are flushed to
+        // World A only when still on the same store serial, never overwriting World B's g_kept.
+        bool store_changed = store::world() && store::serial() != g_store_serial;
+        if (host() && active()) {
+            uint32_t e = game::stage_epoch(modes::kCiv);
+            if (e != g_host_epoch) {
+                g_host_epoch = e;
+                for (auto& [p, g] : g_guests) {
+                    if (civwallet::flush_guests_into_kept(store_changed))
+                        keep(g);
+                    g.have = false;
+                }
+            }
+        }
         host_store_tick();
         host_store_settle();
         if (!host() || !active())
             return;
-        uint32_t e = game::stage_epoch(modes::kCiv);
-        if (e != g_host_epoch) { // another Civ world (a load): the wallets are given again there (each guest asks)
-            g_host_epoch = e;
-            for (auto& [p, g] : g_guests) {
-                keep(g);
-                g.have = false;
-            }
-        }
         for (auto& [p, g] : g_guests)
             if (g.have && own_world::peer_elsewhere(p)) { // it plays a world of its own: its money there is not this one
                 keep(g);

@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 #include "../sdk/include/sporekit_game.hpp"
 
@@ -303,6 +304,7 @@ int world_to_screen_game(const float* w, float* out)
 // the viewer to the next camera step before Present, so the viewer read in the overlay pass is one step ahead of the
 // picture. The viewer is copied at the game's first SetTransform(VIEW) after a Present (d3d9hook.cpp), and the overlay
 // pass projects with that copy. `kit.fix drawncam 0`: the viewer at Present, as before.
+static std::mutex g_drawn_mu;
 static GameView g_drawn;
 static bool g_drawn_ok;
 static uint64_t g_drawn_takes, g_drawn_frames, g_drawn_moved;
@@ -310,33 +312,48 @@ static float g_drawn_last_px, g_drawn_max_px;
 
 void drawn_view_take()
 {
-    g_drawn_ok = read_view(g_drawn);
+    GameView v;
+    bool ok = read_view(v);
+    std::lock_guard<std::mutex> lk(g_drawn_mu);
+    if (ok)
+        g_drawn = v;
+    g_drawn_ok = ok;
     g_drawn_takes++;
 }
-void drawn_view_drop() { g_drawn_ok = false; }
+void drawn_view_drop()
+{
+    std::lock_guard<std::mutex> lk(g_drawn_mu);
+    g_drawn_ok = false;
+}
 
 // at the overlay pass: how far the viewer at Present is from the copy (kit.cam): a point 10 m ahead of the copy and off
 // its middle (the orbit camera looks at the avatar: a point straight ahead stays in the middle), projected with both
 void drawn_view_measure()
 {
-    if (!g_drawn_ok)
-        return;
+    GameView drawn;
+    {
+        std::lock_guard<std::mutex> lk(g_drawn_mu);
+        if (!g_drawn_ok)
+            return;
+        drawn = g_drawn;
+    }
     GameView now;
     if (!read_view(now))
         return;
-    g_drawn_frames++;
-    const float* V = g_drawn.V;
+    const float* V = drawn.V;
     float p[3], a[2] = {0, 0}, b[2] = {0, 0};
     for (int i = 0; i < 3; i++)
         p[i] = V[12 + i] + V[4 + i] * 10.f + V[i] * 3.f + V[8 + i] * 2.f;
-    project_view(g_drawn, p, a);
-    if (!project_view(now, p, b) && memcmp(now.V, g_drawn.V, sizeof now.V)) {
+    project_view(drawn, p, a);
+    bool jumped = !project_view(now, p, b) && memcmp(now.V, drawn.V, sizeof now.V);
+    float d = jumped ? 1e4f : std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]));
+    std::lock_guard<std::mutex> lk(g_drawn_mu);
+    g_drawn_frames++;
+    g_drawn_last_px = d;
+    if (jumped) {
         g_drawn_moved++;
-        g_drawn_last_px = 1e4f;
         return;
     }
-    float d = std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]));
-    g_drawn_last_px = d;
     if (d > 0.5f)
         g_drawn_moved++;
     g_drawn_max_px = std::max(g_drawn_max_px, d);
@@ -344,12 +361,24 @@ void drawn_view_measure()
 
 std::string drawn_view_text(bool reset)
 {
+    uint64_t takes, frames, moved;
+    float last_px, max_px;
+    bool have;
+    {
+        std::lock_guard<std::mutex> lk(g_drawn_mu);
+        takes = g_drawn_takes;
+        frames = g_drawn_frames;
+        moved = g_drawn_moved;
+        last_px = g_drawn_last_px;
+        max_px = g_drawn_max_px;
+        have = g_drawn_ok;
+        if (reset)
+            g_drawn_frames = g_drawn_moved = 0, g_drawn_max_px = 0;
+    }
     char b[320];
     snprintf(b, sizeof b, "drawncam fix=%d copies=%llu overlay_frames=%llu moved=%llu last_px=%.1f max_px=%.1f have=%d",
-             (int)fixed(g_fix_drawncam), (unsigned long long)g_drawn_takes, (unsigned long long)g_drawn_frames,
-             (unsigned long long)g_drawn_moved, g_drawn_last_px, g_drawn_max_px, (int)g_drawn_ok);
-    if (reset)
-        g_drawn_frames = g_drawn_moved = 0, g_drawn_max_px = 0;
+             (int)fixed(g_fix_drawncam), (unsigned long long)takes, (unsigned long long)frames,
+             (unsigned long long)moved, last_px, max_px, (int)have);
     return b;
 }
 

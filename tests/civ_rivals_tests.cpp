@@ -1059,6 +1059,30 @@ static void test_comm_actions_pie_and_host_away()
     assert(!should_queue_host_away(true, false, true, true, true, true));  // not in Civ session
     assert(!should_queue_host_away(true, true, false, true, true, true));  // guest
     assert(!should_queue_host_away(true, true, true, true, false, true));  // Together mode
+
+    // BUG-1723: micro-gift rejection, Influence threshold + cooldown, Hire Attack cost floor, NPC surrender gate
+    assert(!can_send_gift(0, 1, true, GiftKind::Money, 0.01f, 5000.0f));
+    assert(!can_send_gift(0, 1, true, GiftKind::Money, 99.99f, 5000.0f));
+    assert(can_send_gift(0, 1, true, GiftKind::Money, 100.0f, 5000.0f));
+    assert(!gift_grants_influence(100.0f, 100.0, -100.0));  // below 500 Influence floor
+    assert(gift_grants_influence(500.0f, 100.0, -100.0));   // >= 500 and off cooldown
+    assert(!gift_grants_influence(500.0f, 110.0, 100.0));   // still on 30 s cooldown
+    assert(gift_grants_influence(500.0f, 130.0, 100.0));    // cooldown expired
+    assert(std::fabs(authoritative_hire_attack_cost(0.01f, 1) - 2000.0f) < 1e-3f);
+    assert(std::fabs(authoritative_hire_attack_cost(0.01f, 3) - 3000.0f) < 1e-3f);
+    assert(!npc_surrender_eligible(1, 1, 6, false)); // minute-1 annexation rejected
+    assert(!npc_surrender_eligible(3, 1, 6, false)); // < 4 cities rejected
+    assert(npc_surrender_eligible(4, 1, 6, false));  // dominant player vs 1-city NPC allowed
+    assert(npc_surrender_eligible(2, 1, 6, true));   // explicit Host pending surrender offer allowed
+
+    // BUG-1725: Tribute & Gift war-aware divisors, bogus 0x758330B8..BD no longer relayed
+    assert(std::fabs(comm_gift_rel_scale(0x23A2D684u, 800.0f, false) - 2.0f) < 1e-4f);  // Tribute peace: /400
+    assert(std::fabs(comm_gift_rel_scale(0x23A2D684u, 800.0f, true) - 1.0f) < 1e-4f);   // Tribute war: /800
+    assert(std::fabs(comm_gift_rel_scale(0x410C4A65u, 1000.0f, false) - 10.0f) < 1e-4f); // Gift peace: /100
+    assert(std::fabs(comm_gift_rel_scale(0x410C4A65u, 3000.0f, true) - 10.0f) < 1e-4f);  // Gift war: /300
+    assert(!is_relayed_civ_comm_action(0x758330B8u));
+    assert(!is_relayed_civ_comm_action(0x758330BDu));
+    assert(is_relayed_civ_comm_action(0x6668560Eu)); // City-buy accept still relayed
 }
 
 int main()

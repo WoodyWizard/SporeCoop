@@ -304,7 +304,21 @@ static void save_end()
     g_saving = false;
 }
 
-LIFECYCLE_HOOK("own_captain.session", lifecycle::kSessionEnd, -47, [](const lifecycle::Ctx&) { put_back(); }, true);
+static void on_session_end()
+{
+    put_back();
+    g_orig = {};
+    g_orig_read = false;
+    g_adopted = false;
+    g_epoch = 0;
+    g_world = 0;
+    g_note_world = 0;
+    g_saving = false;
+    g_since = 0.0;
+    g_next = 0.0;
+}
+
+LIFECYCLE_HOOK("own_captain.session", lifecycle::kSessionEnd, -47, [](const lifecycle::Ctx&) { on_session_end(); }, true);
 
 std::string status()
 {

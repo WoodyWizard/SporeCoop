@@ -70,7 +70,7 @@ std::string debug(const std::vector<std::string>& args);
 void set_fake_model(uint32_t idx, uint32_t inst);
 
 bool food_total(int& food); // the own game's food total S+0x1C (support sync-check); false outside Cell
-bool set_food_total(int food); // BUG-1469: the own food to `food` (AddFoodPoints by the difference, in the step)
+bool set_food_total(int food, int plant = -1); // BUG-1469 / BUG-1706: the own food to `food` (and optional exact `plant`)
 uint32_t forget_mate();           // BUG-1245: the mate G+0x51D4 is no longer the mate (its index, 0: none); the cell stays
 bool restore_mate(uint32_t idx);  // BUG-1245: ... the mate again (still alive, no new mate called meanwhile)
 // BUG-1249: a guest's own cell editor's spend (cell.guest_spend)
@@ -90,5 +90,6 @@ extern unsigned g_partner_scaled; // tests (BUG-1512, coop.cpp partners()): part
 bool rivals_active(); // WP-R2 (BUG-1546): Cell stage Rivals mode is active on this connected session
 bool downed();        // BUG-1685: local player is currently Knocked Out in Cell stage
 bool borrow_active(); // true while `coop.pool borrow <part>` has temporarily swapped/grafted the avatar cell model
+void set_special_res_sym(uintptr_t addr); // BUG-1705 (CELL-01): wire SporeCoop::Cell_GetSpecialRes (0x00E4CC90)
 
 } // namespace cellsync

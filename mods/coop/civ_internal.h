@@ -245,8 +245,9 @@ struct SpaceBuild {
     net::Vec3 cp, p;
     double tried = 0;    // the first time it found no free plot here (0 = not yet)
     double next_try = 0; // then the next try
+    bool relayed = false; // BUG-1733: already relayed to other guests while host was away
 };
-using AddTurret_t = int(__fastcall*)(void*);
+using AddTurret_t = bool(__fastcall*)(void*); // BUG-1722: City_AddTurret returns bool in AL (upper 24 bits of EAX dirty)
 
 using ToolMouseUp_t = int(SK_THISCALL*)(void*, void*);
 
@@ -280,6 +281,7 @@ using SpawnNextCity_t = bool(SK_THISCALL*)(void*, int, void*);
 struct BldRekey {
     uint32_t orig[3];
     uint32_t ours;
+    uint32_t serial = 0; // BUG-1727: cGameData::mID serial to prevent raw-pointer ABA reuse
 };
 
 using AddMoney_t = void(SK_THISCALL*)(void*, float, int);
@@ -547,11 +549,15 @@ void reset_veh_kin();
 constexpr uint8_t kVehKinChunk = 0xF8; // MSG_CIV_STATE chunk index of 20 Hz moving-vehicle kinematics (chunks 0, civ 1.3+)
 constexpr uint8_t kSwFxChunk = 0xF7;   // BUG-1664: host -> guests superweapon visual FX replay (chunks 0)
 constexpr uint8_t kOrnamentChunk = 0xF6; // BUG-1664: host -> guests city ornaments & wall style sync (chunks 0)
+constexpr uint8_t kSpecialtyChunk = 0xF4; // BUG-1726: host -> guests all-city specialty sync (chunks 0, backward-compat)
 extern bool g_in_guest_sw_fx;
+bool guest_sw_fx_recent(double now); // BUG-1726: delayed local SW detonation/heal/debuff suppression window
 void sw_fx_init();
 void guest_sw_fx(net::Reader& r);
 void note_planner_wall_style(uint32_t style_id);
 void host_buildings_session_end();
+void clear_guest_wait_design(); // BUG-1727: clear g_wait_design on session/world reset
+void clear_host_offslot_seen(); // BUG-1727: clear g_host_offslot_seen on session/world reset
 constexpr uint32_t kFoundInstant = 1; // MSG_CIV_BUILD kNextCitySite noun: the host founded it instantly
 constexpr uint8_t kNextCitySite = 0xFF; // MSG_CIV_BUILD city index: "found the next city site", noun 0
 constexpr uint32_t kNodeNoun = 0x403DF5C;
@@ -596,6 +602,8 @@ extern uintptr_t a_OrnamentSetModel;
 extern uintptr_t a_CityRebuildWalls;
 extern uintptr_t a_SpendMoney;
 extern uintptr_t a_VehicleCost;
+extern uintptr_t a_CanBuyCity;
+extern uintptr_t a_GetBuyPrice;
 bool building_model_ok(void* city, uint32_t type, uint32_t noun, uint32_t out_key[3] = nullptr,
                        uint32_t out_orig[3] = nullptr);
 void caption_disarm();
@@ -603,6 +611,26 @@ extern int g_build_from;
 extern float g_build_refunded;
 extern std::unordered_map<void*, PendingCapture> g_capture_by;
 extern int g_capture_for;
+extern bool g_capture_for_active; // BUG-1728: CALL_GUARD-registered bool paired with g_capture_for for SEH recovery
+struct CaptureForHold {
+    int prev;
+    bool prev_active;
+    explicit CaptureForHold(int who) : prev(g_capture_for), prev_active(g_capture_for_active)
+    {
+        g_capture_for = who;
+        g_capture_for_active = true;
+    }
+    ~CaptureForHold()
+    {
+        if (!callguard::unwound(&g_capture_for_active)) {
+            g_capture_for = prev;
+            g_capture_for_active = prev_active;
+        }
+    }
+    CaptureForHold(const CaptureForHold&) = delete;
+    CaptureForHold& operator=(const CaptureForHold&) = delete;
+};
+bool host_away_capture_window(double now); // BUG-1723: active Host-away handover window for CMD_CAPTURE
 extern std::vector<claims::Spot> g_city_spots;
 extern uint16_t g_cycle;
 extern bool g_fix_away_capture;

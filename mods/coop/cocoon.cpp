@@ -214,6 +214,9 @@ void wrap(uint8_t id, void* p, Cocoon& c, double now, bool fresh)
         g_new_bodies++;
         game::teleport(p, c.spot, c.rot); // (a new body is made where the partner is now: into the same cocoon)
     }
+    // BUG-1714 (CRE-20): release pose hold on any previous puppet before replacing c.puppet
+    if (c.puppet && c.puppet != p)
+        game::hold_pose(c.puppet, false);
     c.puppet = p;
     if (fresh) {
         c.size = 0; // captured from the unshrunk body in shrink()
@@ -279,6 +282,33 @@ void release(uint8_t id, bool grow)
     g_c.erase(it);
 }
 
+void release_session_fx()
+{
+    // BUG-1714 (CRE-19): on kSessionEnd in the same Creature world, stop and release live COM world effects
+    // (c.glow and g_once shell/hatch effects) before reset_all() clears the containers.
+    for (auto& [id, c] : g_c) {
+        fx_end(c.glow, true);
+        if (c.puppet)
+            game::hold_pose(c.puppet, false);
+    }
+    for (auto& f : g_once)
+        fx_end(f, true);
+    g_dropped += (uint32_t)g_c.size();
+    g_c.clear();
+    g_once.clear();
+    g_last.clear();
+}
+void on_player_leave_hook(uint8_t id)
+{
+    // BUG-1714 (CRE-20): leaving player must never leave an orphaned cocoon entry behind for a slot-reusing newcomer
+    auto it = g_c.find(id);
+    if (it == g_c.end())
+        return;
+    fx_end(it->second.glow, true);
+    if (it->second.puppet)
+        game::hold_pose(it->second.puppet, false);
+    g_c.erase(it);
+}
 void reset_all()
 {
     // lifecycle reset: mod state only (no game calls): the effects went with the world or the session's puppets
@@ -291,6 +321,8 @@ void reset_all()
     g_last.clear();
 }
 size_t held_n() { return g_c.size() + g_once.size(); }
+LIFECYCLE_HOOK("cocoon.session_end_fx", lifecycle::kSessionEnd, -50, [](const lifecycle::Ctx&) { release_session_fx(); }, true);
+LIFECYCLE_HOOK("cocoon.player_leave", lifecycle::kPlayerLeave, 0, [](const lifecycle::Ctx& c) { on_player_leave_hook(c.player); }, true);
 LIFECYCLE_STATE("cocoon.partners", lifecycle::kSession | lifecycle::kWorld, nullptr, reset_all, held_n);
 
 } // namespace

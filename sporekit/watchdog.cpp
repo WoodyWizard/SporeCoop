@@ -42,6 +42,8 @@ static std::string module_of(uintptr_t a, uintptr_t* base_out)
     if (!dir.VirtualAddress)
         return b == (uint8_t*)GetModuleHandleW(nullptr) ? "SporeApp.exe" : "?";
     auto* exp = (IMAGE_EXPORT_DIRECTORY*)(b + dir.VirtualAddress);
+    if (!exp->Name)
+        return b == (uint8_t*)GetModuleHandleW(nullptr) ? "SporeApp.exe" : "?";
     return (const char*)(b + exp->Name);
 }
 
@@ -114,7 +116,13 @@ bool thread_snapshot(DWORD tid, ThreadSnap& s, std::string* why, void (*while_su
     }
     memset(&s.c, 0, sizeof s.c);
     s.c.ContextFlags = CONTEXT_FULL;
-    GetThreadContext(t, &s.c);
+    if (!GetThreadContext(t, &s.c)) {
+        ResumeThread(t);
+        CloseHandle(t);
+        if (why)
+            *why = "GetThreadContext failed";
+        return false;
+    }
     s.esp = s.c.Esp;
     const uint32_t* sp = (const uint32_t*)s.esp;
     const int cap = (int)(sizeof s.words / sizeof s.words[0]);
@@ -246,6 +254,7 @@ void watchdog_stack_here()
         uint32_t v = *p;
         MEMORY_BASIC_INFORMATION vm;
         if (v < 0x10000 || !VirtualQuery((void*)(uintptr_t)v, &vm, sizeof vm) || vm.State != MEM_COMMIT || vm.Type != MEM_IMAGE ||
+            (vm.Protect & (PAGE_NOACCESS | PAGE_GUARD)) ||
             !(vm.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE | PAGE_EXECUTE_READWRITE)) || v - 6 < (uintptr_t)vm.BaseAddress)
             continue;
         const uint8_t* c = (const uint8_t*)(uintptr_t)v; // after a call instruction only (text and data words look like addresses too)
@@ -360,6 +369,11 @@ static DWORD WINAPI watchdog_thread(void*)
             }
         }
         if (!dumped && now - stall_from > limit) {
+            if (frame_index() > 0) {
+                HWND w = (HWND)game_window();
+                if (!w || IsIconic(w) || GetForegroundWindow() != w)
+                    continue;
+            }
             dump_main_stack(frame_index() == 0 ? "no boot progress" : "no frames");
             dumped = true;
             if (frame_index() > 0)

@@ -69,7 +69,8 @@ static int stub_hook(SkMod* mod, void* target, void* detour, void** original)
         if (s->owner)
             return MH_ERROR_ALREADY_CREATED;
         s->owner = mod;
-        *original = s->trampoline;
+        if (original)
+            *original = s->trampoline;
         std::atomic_signal_fence(std::memory_order_seq_cst); // the store above is not moved below
         s->cur = detour; // no code written: a thread in the function's first bytes is not hurt
         return 0;
@@ -83,24 +84,27 @@ static int stub_hook(SkMod* mod, void* target, void* detour, void** original)
     s->code[1] = 0x25;
     void* volatile* slot = &s->cur;
     memcpy(s->code + 2, &slot, 4);
-    void* before = *original;
+    void* before = original ? *original : nullptr;
     if (!first)
         s->cur = detour; // the old order: the detour is reachable before *original is set
     MH_STATUS st = MH_CreateHook(target, s->code, &s->trampoline);
     if (st == MH_OK && first) {
         // the jmp is not written yet: nothing reaches the stub until MH_EnableHook
-        *original = s->trampoline;
+        if (original)
+            *original = s->trampoline;
         std::atomic_signal_fence(std::memory_order_seq_cst);
         s->cur = detour;
     }
     if (st == MH_OK && (st = MH_EnableHook(target)) != MH_OK)
         MH_RemoveHook(target);
     if (st != MH_OK) {
-        *original = before;
+        if (original)
+            *original = before;
         delete s; // its 8 bytes of code stay unused
         return (int)st;
     }
-    *original = s->trampoline;
+    if (original)
+        *original = s->trampoline;
     g_stubs.push_back(s);
     return 0;
 }
@@ -119,13 +123,15 @@ static int stub_hook(SkMod* mod, void* target, void* detour, void** original)
 // Left: a thread preempted inside the first bytes and not run again for the whole window.
 // `kit.fix hookfirst 0` = MinHook's plain stores at any time.
 struct Gate {
-    uintptr_t entry;
-    uintptr_t trampoline;
+    std::atomic<uintptr_t> entry{0};
+    std::atomic<uintptr_t> trampoline{0};
+    std::atomic<uint32_t> active{0}; // 0 = free, 2 = updating, 1 = active while 0xCC is patched
+    std::atomic<uint32_t> seq{0};    // odd while entry/trampoline are being updated
 };
 static const int kGates = 4096;
 static const DWORD kGateWindowMs = 50;
 static Gate g_gates[kGates];
-static volatile LONG g_ngates;
+static std::atomic<LONG> g_ngates{0};
 static std::atomic<uint32_t> g_live_writes{0}, g_live_traps{0}, g_live_fails{0};
 
 static LONG CALLBACK gate_veh(EXCEPTION_POINTERS* ep)
@@ -133,11 +139,20 @@ static LONG CALLBACK gate_veh(EXCEPTION_POINTERS* ep)
     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_BREAKPOINT)
         return EXCEPTION_CONTINUE_SEARCH;
     uintptr_t a = (uintptr_t)ep->ExceptionRecord->ExceptionAddress, ip = ep->ContextRecord->Eip;
-    LONG n = g_ngates;
+    LONG n = g_ngates.load(std::memory_order_acquire);
     for (LONG i = 0; i < n && i < kGates; i++) {
-        uintptr_t e = g_gates[i].entry;
-        if (a == e || ip == e || ip == e + 1) {
-            ep->ContextRecord->Eip = (DWORD)g_gates[i].trampoline;
+        if (g_gates[i].active.load(std::memory_order_acquire) != 1)
+            continue;
+        uint32_t s1 = g_gates[i].seq.load(std::memory_order_acquire);
+        if (s1 & 1u)
+            continue;
+        uintptr_t e = g_gates[i].entry.load(std::memory_order_relaxed);
+        uintptr_t tr = g_gates[i].trampoline.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (g_gates[i].seq.load(std::memory_order_relaxed) != s1)
+            continue;
+        if ((a == e || ip == e || ip == e + 1) && tr) {
+            ep->ContextRecord->Eip = (DWORD)tr;
             g_live_traps++;
             return EXCEPTION_CONTINUE_EXECUTION;
         }
@@ -154,19 +169,31 @@ static BOOL WINAPI live_writer(LPVOID dst, const UINT8* bytes, SIZE_T n, LPVOID 
             d[i] = bytes[i]; // MinHook's plain stores
         return TRUE;
     }
-    static bool veh = false;
-    if (!veh) {
+    static std::once_flag veh_once;
+    std::call_once(veh_once, [] {
         AddVectoredExceptionHandler(1, gate_veh); // before SporeKit's fault logger: no log per trap
-        veh = true;
+    });
+    // Claim an inactive slot (reusing deactivated slots so gates never accumulate or hijack debugger int3s)
+    LONG slot = -1;
+    for (LONG i = 0; i < kGates; i++) {
+        uint32_t expected = 0;
+        if (g_gates[i].active.compare_exchange_strong(expected, 2, std::memory_order_acq_rel)) {
+            slot = i;
+            break;
+        }
     }
-    LONG g = g_ngates;
-    if (g >= kGates) {
+    if (slot < 0) {
         g_live_fails++;
         return FALSE;
     }
-    g_gates[g].entry = (uintptr_t)entry;
-    g_gates[g].trampoline = (uintptr_t)trampoline;
-    InterlockedIncrement(&g_ngates); // the gate is complete before the handler can read it
+    g_gates[slot].seq.fetch_add(1, std::memory_order_acq_rel); // odd: update in progress
+    g_gates[slot].entry.store((uintptr_t)entry, std::memory_order_relaxed);
+    g_gates[slot].trampoline.store((uintptr_t)trampoline, std::memory_order_relaxed);
+    g_gates[slot].seq.fetch_add(1, std::memory_order_release); // even: coherent
+    LONG cur_n = g_ngates.load(std::memory_order_acquire);
+    while (slot + 1 > cur_n && !g_ngates.compare_exchange_weak(cur_n, slot + 1, std::memory_order_release))
+        ;
+    g_gates[slot].active.store(1, std::memory_order_release); // gate live before 0xCC is written
     d[ei] = 0xCC;
     FlushInstructionCache(GetCurrentProcess(), dst, n);
     // a thread between the first instructions when the int3 landed leaves them within a few
@@ -180,6 +207,8 @@ static BOOL WINAPI live_writer(LPVOID dst, const UINT8* bytes, SIZE_T n, LPVOID 
     FlushInstructionCache(GetCurrentProcess(), dst, n);
     d[ei] = bytes[ei];
     FlushInstructionCache(GetCurrentProcess(), dst, n);
+    Sleep(1); // grace for any thread that just trapped on 0xCC before d[ei] was restored
+    g_gates[slot].active.store(0, std::memory_order_release);
     g_live_writes++;
     return TRUE;
 }

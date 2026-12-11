@@ -768,6 +768,71 @@ static void v087_tribe_wave1_logic()
     CHECK(sanitize_pen_egg_food(-INFINITY) == 0.0f);
 }
 
+static void bug1716_to_1721_tribe_audit_fixes()
+{
+    printf("BUG-1716..1721: Flying Fish tangent ring, Beastmaster cap, Trap n=0 sync, Domesticate, Chief rescue, Rotate pace\n");
+
+    // BUG-1716 (TRIBE-09): Flying Fish offsets lie in planet surface tangent plane at exact radius, never raw world XY
+    const FishPos3 centers[] = {{500.f, 0.f, 0.f}, {0.f, 0.f, 500.f}, {300.f, 400.f, 0.f}, {200.f, -300.f, 350.f}};
+    for (const auto& c : centers) {
+        auto ring = flying_fish_ring_positions(c.x, c.y, c.z, 2.5f);
+        CHECK(ring.size() == 4);
+        float clen = std::sqrt(c.x * c.x + c.y * c.y + c.z * c.z);
+        float nx = c.x / clen, ny = c.y / clen, nz = c.z / clen;
+        for (size_t i = 0; i < ring.size(); i++) {
+            float dx = ring[i].x - c.x, dy = ring[i].y - c.y, dz = ring[i].z - c.z;
+            float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+            float radial_dot = std::fabs(dx * nx + dy * ny + dz * nz);
+            CHECK(std::fabs(dist - 2.5f) < 1e-3f);
+            CHECK(radial_dot < 1e-3f);
+        }
+    }
+
+    // BUG-1716 (TRIBE-02): Beastmaster 4-animal cap per player
+    CHECK(beastmaster_cap_room(0) == 4);
+    CHECK(beastmaster_cap_room(2) == 2);
+    CHECK(beastmaster_cap_room(4) == 0);
+    CHECK(beastmaster_cap_room(7) == 0);
+
+    // BUG-1716 (TRIBE-05): Trap sync transitions send n=0 reliably once to clear final ghost traps on Guests
+    bool had_any = false;
+    auto t0 = decide_trap_sync(0, had_any);
+    CHECK(!t0.send && !had_any);
+    auto t1 = decide_trap_sync(3, had_any);
+    CHECK(t1.send && !t1.reliable && had_any);
+    auto t2 = decide_trap_sync(0, had_any);
+    CHECK(t2.send && t2.reliable && !had_any); // final despawn sent reliably once
+    auto t3 = decide_trap_sync(0, had_any);
+    CHECK(!t3.send && !had_any);
+
+    // BUG-1718 (TRIBE-04): Action 25 DomesticateAnimal preconditions
+    CHECK(can_domesticate_target(1, false, 4, 15.f));
+    CHECK(can_domesticate_target(2, false, 6, 80.f));
+    CHECK(!can_domesticate_target(0, false, 6, 5.f));           // no valid owned live citizens
+    CHECK(!can_domesticate_target(1, true, 6, 5.f));            // Epic creature rejected
+    CHECK(!can_domesticate_target(1, false, 3, 5.f));           // non-friendly species rejected
+    CHECK(!can_domesticate_target(1, false, 0, 5.f));           // neutral/hostile rejected
+    CHECK(!can_domesticate_target(1, false, 6, 85.f));          // out of order range
+    CHECK(!can_domesticate_target(1, false, 6, NAN));           // NaN distance rejected
+    CHECK(!can_domesticate_target(1, false, 6, INFINITY));      // Inf distance rejected
+
+    // BUG-1719 (TRIBE-10): Together chief rescue requires live partner with positive HP within 15 m
+    CHECK(can_rescue_chief(1, 0, false, 50.f, 10.f));
+    CHECK(!can_rescue_chief(1, 0, true, 50.f, 5.f));            // dead member cannot rescue
+    CHECK(!can_rescue_chief(1, 0, false, 0.f, 5.f));            // 0 HP KO member cannot rescue
+    CHECK(!can_rescue_chief(1, 0, false, NAN, 5.f));            // NaN HP cannot rescue
+    CHECK(!can_rescue_chief(0, 0, false, 50.f, 5.f));           // same owner cannot rescue
+    CHECK(!can_rescue_chief(kNobody, 0, false, 50.f, 5.f));     // NPC cannot rescue
+    CHECK(!can_rescue_chief(1, 0, false, 50.f, 15.f));          // >= 15 m too far
+
+    // BUG-1720 (TRIBE-11): Rotate pose throttling and epsilon gate
+    CHECK(!should_send_rotate_pose(10.05, 10.00, 1.0f, 0.5f));  // < 100 ms since last send
+    CHECK(!should_send_rotate_pose(10.20, 10.00, 0.01f, 0.9999f)); // below both pos & rot epsilons
+    CHECK(should_send_rotate_pose(10.12, 10.00, 0.10f, 1.0f));  // pos moved enough
+    CHECK(should_send_rotate_pose(10.12, 10.00, 0.0f, 0.99f));  // rot changed enough
+    CHECK(!should_send_rotate_pose(10.50, 10.00, NAN, 0.5f));   // NaN rejected
+}
+
 int main(int argc, char** argv)
 {
     g_nofix = argc > 1 && !strcmp(argv[1], "--nofix");
@@ -791,6 +856,7 @@ int main(int argc, char** argv)
     guest_social_befriend();
     bug1580_outfitter_anim_and_cons_cd();
     v087_tribe_wave1_logic();
+    bug1716_to_1721_tribe_audit_fixes();
     if (g_fail) {
         printf("tribe_tests: %d FAILED\n", g_fail);
         return 1;

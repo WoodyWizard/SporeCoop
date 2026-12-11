@@ -520,6 +520,7 @@ struct ProgressMsg {
     int32_t food = 0;
     int32_t dna = 0;
     uint16_t parts_mask = 0;
+    int32_t plant = -1; // BUG-1706: optional trailing plant food count (-1 if omitted by older peer)
 };
 
 inline void write_progress(net::Writer& w, const ProgressMsg& m)
@@ -527,6 +528,8 @@ inline void write_progress(net::Writer& w, const ProgressMsg& m)
     w.u32((uint32_t)std::clamp(m.food, 0, kMaxFood));
     w.u32((uint32_t)std::clamp(m.dna, 0, kMaxDna));
     w.u16((uint16_t)(m.parts_mask & ((1u << kCellParts) - 1u)));
+    if (m.plant >= 0)
+        w.u32((uint32_t)std::clamp(m.plant, 0, kMaxFood));
 }
 
 inline bool read_progress(net::Reader& r, ProgressMsg& out)
@@ -536,9 +539,17 @@ inline bool read_progress(net::Reader& r, ProgressMsg& out)
     uint16_t mask = r.u16();
     if (!r.ok() || food < 0 || food > kMaxFood || dna < 0 || dna > kMaxDna)
         return false;
+    int32_t plant = -1;
+    if (r.left() >= 4) {
+        int32_t p = (int32_t)r.u32();
+        if (!r.ok() || p < 0 || p > kMaxFood)
+            return false;
+        plant = std::min(p, food);
+    }
     out.food = food;
     out.dna = dna;
     out.parts_mask = (uint16_t)(mask & ((1u << kCellParts) - 1u));
+    out.plant = plant;
     return true;
 }
 
@@ -670,11 +681,12 @@ inline bool read_food_rollback(net::Reader& r, FoodRollbackMsg& out)
     return true;
 }
 
-// ---- BUG-1603: Per-player Cell Rivals rejoin progress persistence ----
+// ---- BUG-1603 / BUG-1706: Per-player Cell Rivals rejoin progress persistence ----
 struct SavedCellEntry {
     int32_t food = 0;
     uint16_t parts_mask = 0;
     uint16_t kills = 0;
+    int32_t plant = -1; // BUG-1706: saved plant food (-1 if unknown from older peer)
 };
 
 struct CellProgressMemory {
@@ -682,14 +694,18 @@ struct CellProgressMemory {
 
     void clear() { by_key.clear(); }
 
-    void remember(const std::string& key, int32_t food, uint16_t parts_mask, uint16_t kills)
+    void remember(const std::string& key, int32_t food, uint16_t parts_mask, uint16_t kills, int32_t plant = -1)
     {
         if (key.empty())
             return;
         auto& e = by_key[key];
         int32_t clamped = std::clamp(food, 0, kCellFullFood);
-        if (clamped > e.food)
+        if (clamped > e.food) {
             e.food = clamped;
+            e.plant = (plant >= 0) ? std::clamp(plant, 0, clamped) : -1;
+        } else if (clamped == e.food && plant >= 0) {
+            e.plant = std::clamp(plant, 0, clamped);
+        }
         e.parts_mask = (uint16_t)((e.parts_mask | parts_mask) & ((1u << kCellParts) - 1u));
         if (kills > e.kills)
             e.kills = kills;
@@ -704,7 +720,7 @@ struct CellProgressMemory {
     }
 
     // Legitimate host-authoritative food rollback (rival ate chunk first) lowers the saved floor too.
-    void apply_rollback(const std::string& key, int32_t amount)
+    void apply_rollback(const std::string& key, int32_t amount, bool is_plant = false)
     {
         if (key.empty() || amount <= 0)
             return;
@@ -712,18 +728,27 @@ struct CellProgressMemory {
         if (it == by_key.end())
             return;
         it->second.food = std::max(0, it->second.food - amount);
+        if (it->second.plant >= 0) {
+            if (is_plant)
+                it->second.plant = std::max(0, it->second.plant - amount);
+            it->second.plant = std::min(it->second.plant, it->second.food);
+        }
     }
 };
 
 struct RestoreProgressMsg {
     int32_t food = 0;
     uint16_t parts_mask = 0;
+    int32_t plant = -1; // BUG-1706: optional trailing plant count (-1 if omitted by older host)
 };
 
 inline void write_restore_progress(net::Writer& w, const RestoreProgressMsg& m)
 {
-    w.u32((uint32_t)std::clamp(m.food, 0, kCellFullFood));
+    int32_t clamped = std::clamp(m.food, 0, kCellFullFood);
+    w.u32((uint32_t)clamped);
     w.u16((uint16_t)(m.parts_mask & ((1u << kCellParts) - 1u)));
+    if (m.plant >= 0)
+        w.u32((uint32_t)std::clamp(m.plant, 0, clamped));
 }
 
 inline bool read_restore_progress(net::Reader& r, RestoreProgressMsg& out)
@@ -732,9 +757,23 @@ inline bool read_restore_progress(net::Reader& r, RestoreProgressMsg& out)
     uint16_t mask = r.u16();
     if (!r.ok() || food < 0 || food > kCellFullFood)
         return false;
+    int32_t plant = -1;
+    if (r.left() >= 4) {
+        int32_t p = (int32_t)r.u32();
+        if (!r.ok() || p < 0 || p > kCellFullFood)
+            return false;
+        plant = std::min(p, food);
+    }
     out.food = food;
     out.parts_mask = (uint16_t)(mask & ((1u << kCellParts) - 1u));
+    out.plant = plant;
     return true;
+}
+
+// BUG-1706 (CELL-04): Fog-of-war privacy gate for Cell Rivals F9 UI panel rows.
+inline bool show_private_ui_fields(uint8_t viewer_id, uint8_t target_id, bool allied)
+{
+    return viewer_id == target_id || allied;
 }
 
 // ---- EARLY-03: Stable-keyed Creature DNA draft payout ledger (survives disconnect/rejoin until ACKed) ----

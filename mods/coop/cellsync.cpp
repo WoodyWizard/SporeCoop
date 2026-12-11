@@ -22,7 +22,9 @@ static bool g_ok;
 uintptr_t a_Wipe, a_Cine, a_Pair, a_GetData, a_DamageCell, a_KillCell, a_Break, a_Destroy, a_AddFood, a_Populate, a_Rollover, a_GetDamage,
     a_RefCreate, a_Serializer, a_S, a_Fnv, a_Effect, a_TargetParams, a_IsPrey, a_IsThreat, a_ScaleDiff, a_NoAttack, a_Alert, a_React, a_Rest,
     a_Soft, a_ChunkA, a_ChunkB, a_Bite, a_SpawnLoot, a_EatFood, a_ModelData, a_CellUI, a_DnaFor,
-    a_CellPlayAnim, a_SpikeBud, a_EpicWeakPart, a_SpecialGrab;
+    a_CellPlayAnim, a_SpikeBud, a_EpicWeakPart, a_SpecialGrab, a_GetSpecialRes;
+void set_special_res_sym(uintptr_t addr) { a_GetSpecialRes = addr; }
+static cell_logic::HostPvpCooldown g_host_pvp_cd; // BUG-1705: Host-authoritative per-(from, target) FF PvP cooldown
 
 
 
@@ -838,6 +840,18 @@ int ai_type(uint8_t* c)
 // a host total or a partner's meal of the last frame of a session or a Cell world is not applied after it
 LIFECYCLE_STATE("cell.food_queue", lifecycle::kSession | lifecycle::kWorld, &g_fix_session_reset, [] { g_food_q.clear(); },
                 []() -> size_t { return g_food_q.size(); });
+// BUG-1707 (CELL-05): clear guest meal acks and host food tx caches on Cell world change
+LIFECYCLE_HOOK("cell.meals.world", lifecycle::kWorldChange, 0,
+               [](const lifecycle::Ctx&) {
+                   g_meals.reset();
+                   g_food_ack.clear();
+                   g_food_tx.clear();
+                   g_pend_food = 0;
+                   g_pend_plant = false;
+                   g_food_sent = g_plant_sent = -1;
+                   g_host_pvp_cd.clear();
+               },
+               false);
 
 
 
@@ -1218,6 +1232,7 @@ void on_player_leave(int id)
     rivals_on_player_leave(id); // WP-R2 (BUG-1546)
     g_food_tx.erase(id);
     g_recent_ff_attacker.erase((uint8_t)id); // BUG-1685
+    g_host_pvp_cd.clear_player((uint8_t)id); // BUG-1705
     pace_forget(id); // BUG-1309
     if (!g_fix_kostale)
         return;
@@ -1737,7 +1752,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                   from, type == net::MSG_CELL_EAT ? e.meal : f.meal);
         return;
     }
-    if (!cell && !(type == net::MSG_CELL_KO && g_fix_kostale) && !(type == net::MSG_CELL_HIT && is_host()))
+    if (!cell && !(type == net::MSG_CELL_KO && g_fix_kostale) && !(type == net::MSG_CELL_HIT && is_host()) &&
+        !(type == net::MSG_CELL_MATE && is_host()))
         return;
     if (type == net::MSG_CELL_HIT && is_guest()) {
         uint32_t idx = r.u32();
@@ -1757,8 +1773,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         if (g_kodrop_until > 0 && H->time_seconds() < g_kodrop_until)
             return; // tests: a refresh that comes late (coop.pool kodrop)
         uint8_t id = r.u8(), state = r.u8(), left = r.u8(), hold = r.u8();
-        if (!r.ok() || (is_host() && id != from))
-            return; // a guest tells only about its own cell
+        if (!r.ok() || !cell_logic::cell_ko_msg_valid(rivals_active(), is_host(), from, id, state, (uint8_t)net::kMaxPlayers))
+            return; // BUG-1705: reject KO in Rivals, out-of-range id/state, or spoofed guest id
         if (is_host() && from != 0) { // relay to the other guests
             net::Writer w;
             w.u8(id); w.u8(state); w.u8(left); w.u8(hold);
@@ -1773,11 +1789,18 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         int dmg = r.u8(), t = r.u8();
         uint8_t pvp_target = 0;
         if (r.ok() && cell_logic::decode_pvp_target(idx, &pvp_target)) { // BUG-0899 / BUG-1546: guest PvP hit
+            // BUG-1705 (CELL-03): Rivals PvP must route exclusively through SK_PVP_HIT (with meat drops & kill credit).
+            if (rivals_active()) {
+                g_n.pvp_refused++;
+                trace::ev("pvp", "refused", "from %u -> %u MSG_CELL_HIT PvP rejected in Rivals", from, (unsigned)pvp_target);
+                return;
+            }
             bool ko = guest_knocked_out(from);
             bool present = pvp_target > 0 && net::is_player(*C.sess, pvp_target);
-            bool allow = rivals_active() ? rivals::at_war(from, pvp_target) : cell_ff_on();
+            bool allow = cell_ff_on();
             auto route = cell_logic::route_pvp_hit(allow, ko, from, pvp_target, present);
-            if (route == cell_logic::PvpRoute::Refuse) {
+            if (route == cell_logic::PvpRoute::Refuse ||
+                !g_host_pvp_cd.ready_and_stamp(from, pvp_target, H->time_seconds())) {
                 if (ko)
                     g_n.ko_hits_refused++;
                 else
@@ -1785,7 +1808,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 trace::ev("pvp", "refused", "from %u -> %u dmg=%d refused", from, (unsigned)pvp_target, dmg);
                 return;
             }
-            int d = cell_logic::pvp_damage(dmg);
+            int d = cell_logic::pvp_ff_damage(dmg);
             if (route == cell_logic::PvpRoute::HurtHost) {
                 if (!cell)
                     return; // Host in Cell Editor: skip hurting host avatar
@@ -1874,12 +1897,12 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         }
         return;
     }
-    if (!cell)
-        return;
-    if (type == net::MSG_CELL_MATE) { // BUG-1246: a guest's mate
+    if (type == net::MSG_CELL_MATE) { // BUG-1246 / BUG-1706: guest mate & kind 2 call wave relay (even in Editor)
         mate_in(from, r);
         return;
     }
+    if (!cell)
+        return;
     if (g_solo && is_guest() && (type == net::MSG_CELL_STATE || type == net::MSG_CELL_FOOD))
         return; // BUG-0205: our own pool until the host's away state ends (a state of the host's pool comes then)
     if (g_solo_owed && is_guest() && (type == net::MSG_CELL_STATE || type == net::MSG_CELL_FOOD))
@@ -1916,7 +1939,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         bool plant = e.plant;
         if (e.has_meal) // applied (or refused, eaten first) now: its total goes back with this number
             ack_meal(from, e.meal); // (BUG-1431: once its food below is applied in the step)
-        if (food <= -1000 || food >= 1000)
+        if (food <= 0 || food >= 1000) // BUG-1705 (CELL-02): reject negative / oversized guest food
             food = 0;
         uint8_t* c = modes::cell_at(idx);
         if (c && (modes::cell_is_puppet(c) || c == avatar() || mate_copy_refuse(c) || (idx != 0 && idx == mate_idx()))) // BUG-1432 / BUG-1649
@@ -1924,17 +1947,22 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         uint8_t* pc = puppet_cell(from);
         const char* what = c ? kind_of(c) : "-";
         bool alive = c && !F<uint8_t>(c, kDying) && !F<uint8_t>(c, kDead);
-        if (kind == ACT_SHRINK) { // BUG-1514: the guest's bite shrank the plant one level in its game
-            if (c && alive) {
+        bool sender_ko = guest_knocked_out(from);
+        if (kind == ACT_SHRINK) { // BUG-1514 / BUG-1705: the guest's bite shrank the plant one level in its game
+            bool shrunk = false;
+            if (sender_ko) {
+                g_n.ko_hits_refused++;
+                trace::ev("eat", "from shrink ko", "from %u shrink c%u refused: player is knocked out", from, idx);
+            } else if (c && alive) {
                 int ct = -1, ait = -1;
                 bool is_plant = g_fix_plant_shrink && res_types(c, &ct, &ait) && ct == 3;
-                if (is_plant)
-                    shrink_plant(c, arg);
+                shrunk = is_plant && shrink_plant(c, arg);
                 trace::ev("eat", "from shrink", "from %u shrink c%u (%s) to level %d food=%d: %s", from, idx, what, (int)arg,
-                          food, is_plant ? "applied" : !g_fix_plant_shrink ? "cell.plant_shrink off" : "not a plant");
-                if (food && !own_progress::active() && !rivals_active()) // (the bite's points, as ACT_GONE's)
+                          food, shrunk ? "applied" : !g_fix_plant_shrink ? "cell.plant_shrink off" : is_plant ? "refused" : "not a plant");
+                if (shrunk && food && !own_progress::active() && !rivals_active())
                     food_in_step([food, plant = e.plant] { o_AddFood(food, plant); });
-            } else if (food) { // eaten first: no points for it (our next total takes them back)
+            }
+            if (!shrunk && food) { // eaten/shrunk first or refused: no points for it (rollback)
                 g_n.eats_late++;
                 if (rivals_active())
                     rivals_on_late_food(from, food, e.plant);
@@ -1955,30 +1983,44 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         if (again)
             g_n.kills_dup_refused++;
         // BUG-0714 / BUG-0509: a kill of a knocked-out guest is refused below
-        bool ko = kind != ACT_GONE && alive && !again && g_fix_guest_hit_game && guest_knocked_out(from);
-        if (kind == ACT_GONE)
-            trace::ev("eat", c ? "from applied" : food ? "from late" : "from gone", "from %u gone c%u (%s) food=%d %s meal=%u: %s",
-                      from, idx, what, food, plant ? "plant" : "meat", e.meal,
-                      c ? "applied" : food ? "refused (eaten first / not here): points taken back" : "not here, no points");
-        else
-            trace::ev("eat", ko && g_fix_ko_trace ? "from kill ko" : "from kill", "from %u kill c%u (%s): %s", from, idx, what,
-                      cell_logic::kill_word(again, alive, ko && g_fix_ko_trace));
+        bool ko = kind != ACT_GONE && alive && !again && g_fix_guest_hit_game && sender_ko;
         if (kind == ACT_GONE) {
-            if (c) {
+            bool gone_ok = false;
+            if (sender_ko) {
+                g_n.ko_hits_refused++;
+            } else if (c && alive) {
+                int ct = -1, ait = -1;
+                if (res_types(c, &ct, &ait)) {
+                    int sdiff = (pc && a_ScaleDiff) ? skg::cdecl_call<int>(a_ScaleDiff, pc, c)
+                                                    : (F<int>(c, kLevel) - (pc ? F<int>(pc, kLevel) : 0) + 2);
+                    gone_ok = cell_logic::act_gone_target_valid(alive, F<uint8_t>(c, kInvuln) != 0,
+                                                                F<uint8_t>(c, 0x17C) != 0, ct, ait, sdiff, F<int>(c, kHp));
+                }
+            }
+            trace::ev("eat", gone_ok ? "from applied" : food ? "from late" : "from gone",
+                      "from %u gone c%u (%s) food=%d %s meal=%u: %s", from, idx, what, food, plant ? "plant" : "meat",
+                      e.meal,
+                      gone_ok ? "applied"
+                              : sender_ko ? "refused (knocked out)"
+                              : food ? "refused (eaten first / invalid): points taken back"
+                                     : "not here / invalid, no points");
+            if (gone_ok) {
                 g_n.eats_in++;
                 o_Destroy(idx, arg & 1, 0.f, 0); // with the loot the game asked for on the guest
                 if (food && !own_progress::active() && !rivals_active()) // BUG-1469 / BUG-1546: guest's meal is its own food
                     food_in_step([food, plant] { o_AddFood(food, plant); });
             } else if (food) {
-                // somebody ate it first: no points for it. The guest already counted them: our total
-                // goes out again and takes them back (MSG_CELL_FOOD -> its AddFoodPoints(diff))
+                // somebody ate it first (or refused): no points for it. Roll back.
                 g_n.eats_late++;
                 if (rivals_active())
                     rivals_on_late_food(from, food, plant);
                 else
                     g_food_sent = -1;
             }
-        } else if (ko) {
+        } else {
+            trace::ev("eat", ko && g_fix_ko_trace ? "from kill ko" : "from kill", "from %u kill c%u (%s): %s", from, idx, what,
+                      cell_logic::kill_word(again, alive, ko && g_fix_ko_trace));
+        if (ko) {
             g_n.ko_hits_refused++; // BUG-0714: a lethal bite or kill of a knocked-out guest, as MSG_CELL_HIT (BUG-0509)
             trace::ev("bite", "refused ko", "from %u kill c%u refused: that player is knocked out", from, idx);
         } else if (alive && !again) {
@@ -2001,13 +2043,15 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                                        st2 == 7 || st2 == 8 || st2 == 9))
                 g_kill_applied.first(idx, H->time_seconds(), g_fix_kill_once);
         }
+        }
     } else if (type == net::MSG_CELL_FOOD) {
         if (is_host()) { // a guest ate something: add it to the shared progress
             FoodMsg f = read_food(r);
             if (f.has_spent)
                 spend_in(from, f.spent, f.meal, true); // BUG-1249
-            if (f.valid && f.amount > -1000 && f.amount < 1000 && !(f.has_spent && f.amount == 0) &&
-                !own_progress::active() && !rivals_active()) // BUG-1469 / BUG-1546: guest's meal is its own food
+            // BUG-1705 (CELL-02): reject negative food values on Guest-to-Host MSG_CELL_FOOD
+            bool food_ok = f.valid && f.amount > 0 && f.amount < 1000;
+            if (food_ok && !own_progress::active() && !rivals_active()) // BUG-1469 / BUG-1546: guest's meal is its own food
                 food_in_step([from, f] {
                     uint8_t* s0 = S();
                     int before = s0 ? F<int32_t>(s0, 0x1C) : 0;
@@ -2016,7 +2060,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                         C.food_cause(from, before, f.amount);
                 });
             trace::ev("eat", "from food", "from %u food +%d %s meal=%u: %s", from, f.amount, f.plant ? "plant" : "meat", f.meal,
-                      f.valid && f.amount > -1000 && f.amount < 1000 ? "applied" : "refused (bad message)");
+                      food_ok ? "applied" : (f.valid && f.has_spent && f.amount == 0) ? "spend-only" : "refused (bad message)");
             if (f.has_meal)
                 ack_meal(from, f.meal); // BUG-1431: after the food queued above
         } else if (is_guest()) {
@@ -2084,6 +2128,7 @@ void on_session_end()
     g_meals.reset();
     g_food_ack.clear();
     g_food_tx.clear();
+    g_host_pvp_cd.clear(); // BUG-1705
     pace_reset(); // BUG-1309
     spend_reset(); // BUG-1249
     mate_session_end(); // BUG-1246
@@ -2168,7 +2213,7 @@ static void draw_ko(uint8_t* c, const std::string& name, float left, float hold,
 
 void draw_overlay()
 {
-    if (!in_cell() || !C.sess || !C.sess->connected())
+    if (!in_cell() || !C.sess || !C.sess->connected() || rivals_active()) // BUG-1705: no KO overlay in Cell Rivals
         return;
     int sw = 0, sh = 0;
     H->screen_size(&sw, &sh);
@@ -2182,7 +2227,9 @@ void draw_overlay()
         auto it = g_ko.find(p.id);
         if (it == g_ko.end() || it->second.state != KO_OUT)
             continue;
-        draw_ko((uint8_t*)p.cell, p.name, it->second.left, it->second.hold, now, sw, sh);
+        // BUG-1705 (CELL-07): resolve live puppet via puppet_cell(p.id) instead of raw p.cell
+        if (uint8_t* pc = puppet_cell(p.id))
+            draw_ko(pc, p.name, it->second.left, it->second.hold, now, sw, sh);
     }
 }
 
@@ -2379,11 +2426,11 @@ bool food_total(int& food)
 // BUG-1469 (own progress, from PR #209): a guest's own food back after a copy of the host's world opened, or banked meals
 // released (cell.level_together). Through the game's AddFoodPoints by the difference (the level changes run as for a
 // meal), in the cell step, not counted as an own meal (the food guard: not paced, not clipped, not sent)
-bool set_food_total(int food)
+bool set_food_total(int food, int plant)
 {
     if (!(in_cell() && S() && avatar()))
         return false;
-    food_in_step([food] {
+    food_in_step([food, plant] {
         uint8_t* s = S();
         if (!s)
             return;
@@ -2391,23 +2438,30 @@ bool set_food_total(int food)
         int cur_plant = F<int32_t>(s, 0x20);
         int clamped = std::clamp(food, 0, 1000);
         int diff = clamped - cur_food;
-        if (!diff)
-            return;
-        bool herb_only = false;
-        if (uint8_t* av = avatar(); av && a_ModelData) {
-            auto* k = (uint32_t*)(av + kModelKey);
-            if (uint8_t* md = k[0] ? skg::cdecl_call<uint8_t*>(a_ModelData, k[0], k[1], k[2]) : nullptr)
-                herb_only = !md[0x1250] && md[0x1251];
+        int want_plant = 0;
+        if (plant >= 0) {
+            // BUG-1706 (CELL-09): exact saved plant count restores omnivore diet accurately on 0-food rejoin
+            want_plant = std::clamp(plant, 0, clamped);
+        } else {
+            bool herb_only = false;
+            if (uint8_t* av = avatar(); av && a_ModelData) {
+                auto* k = (uint32_t*)(av + kModelKey);
+                if (uint8_t* md = k[0] ? skg::cdecl_call<uint8_t*>(a_ModelData, k[0], k[1], k[2]) : nullptr)
+                    herb_only = !md[0x1250] && md[0x1251];
+            }
+            want_plant = cell_logic::preserve_plant_food(cur_food, cur_plant, clamped, herb_only);
         }
-        int want_plant = cell_logic::preserve_plant_food(cur_food, cur_plant, clamped, herb_only);
-        bool is_plant = want_plant != cur_plant;
-        {
-            callguard::Hold food_guard(g_food_guard);
-            o_AddFood(diff, is_plant); // BUG-1686: preserve diet axis instead of forcing meat (false)
+        if (diff != 0) {
+            bool is_plant = want_plant != cur_plant;
+            {
+                callguard::Hold food_guard(g_food_guard);
+                o_AddFood(diff, is_plant); // BUG-1686: preserve diet axis instead of forcing meat (false)
+            }
         }
         F<int32_t>(s, 0x20) = std::clamp(want_plant, 0, std::max(0, F<int32_t>(s, 0x1C)));
-        H->log(M, SK_INFO, "cell: own food set to %d plant=%d (%+d, own progress BUG-1469/BUG-1686)", F<int32_t>(s, 0x1C),
-               F<int32_t>(s, 0x20), diff);
+        if (diff != 0 || F<int32_t>(s, 0x20) != cur_plant)
+            H->log(M, SK_INFO, "cell: own food set to %d plant=%d (%+d, own progress BUG-1469/BUG-1686/BUG-1706)",
+                   F<int32_t>(s, 0x1C), F<int32_t>(s, 0x20), diff);
     });
     return true;
 }

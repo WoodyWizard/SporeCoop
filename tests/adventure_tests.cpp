@@ -532,22 +532,26 @@ static void test_unpaired_host_tracker()
 
 static void test_guest_journal_host_state_gate()
 {
-    printf("adventure: GuestJournal::next_action requires host_state == 3 before jumping acts\n");
+    printf("adventure: GuestJournal::next_action host_state gate & finish/pause catch-up (BUG-1738)\n");
     using namespace adventure;
     wire::Key3 mission{{0x12345678u, 0x366A930Du, 0x408A0000u}};
 
-    // Case 1: Late-join welcome ahead of local_act with host_state != 3 (intro state 1 or ended state 6)
+    // Case 1: Late-join welcome ahead of local_act with empty pending: intro (1) and ended (6) do not jump;
+    // playing (3) and paused (4) allow JumpToAct.
     GuestJournal gj;
     CHECK(gj.on_welcome(mission, 0x201u, 2, 1, 0));
     CHECK(gj.next_action(0, 3).kind == GuestJournal::ActionKind::None);
     CHECK(!gj.on_welcome(mission, 0x201u, 2, 6, 0));
     CHECK(gj.next_action(0, 3).kind == GuestJournal::ActionKind::None);
-    // Once host enters playing state 3, JumpToAct fires
+    CHECK(!gj.on_welcome(mission, 0x201u, 2, 4, 0));
+    auto jp = gj.next_action(0, 3);
+    CHECK(jp.kind == GuestJournal::ActionKind::JumpToAct && jp.target_act == 2);
     CHECK(!gj.on_welcome(mission, 0x201u, 2, 3, 0));
     auto j1 = gj.next_action(0, 3);
     CHECK(j1.kind == GuestJournal::ActionKind::JumpToAct && j1.target_act == 2);
 
-    // Case 2: Pending Act entry and Goal entry ahead of local_act blocked while host_state != 3
+    // Case 2: Pending Act entry and Goal entry ahead of local_act blocked while host_state is intro (0/1/2),
+    // allowed while host_state is playing (3), paused (4), or finished (5/6) so follower never deadlocks (BUG-1738).
     GuestJournal gj2;
     CHECK(gj2.on_welcome(mission, 0x202u, 0, 1, 0));
     JournalEntry act_e;
@@ -561,18 +565,27 @@ static void test_guest_journal_host_state_gate()
     goal_e.goal = {2, 0, 2, 5, 0, 1, 0, 1};
     CHECK(gj2.enqueue(goal_e));
 
-    // Host state 1 -> blocked
+    // Host state 1 (intro) -> blocked
     CHECK(gj2.next_action(0, 3).kind == GuestJournal::ActionKind::None);
-    // Host state 5 -> blocked
+    // Host state 4 (paused) -> Act jump allowed (no pause deadlock)
+    gj2.on_welcome(mission, 0x202u, 1, 4, 2);
+    auto j_pause = gj2.next_action(0, 3);
+    CHECK(j_pause.kind == GuestJournal::ActionKind::JumpToAct && j_pause.target_act == 1);
+    // Host state 5 (win) without Outcome yet -> Act jump allowed (no win deadlock)
     gj2.on_welcome(mission, 0x202u, 1, 5, 2);
-    CHECK(gj2.next_action(0, 3).kind == GuestJournal::ActionKind::None);
+    auto j_win = gj2.next_action(0, 3);
+    CHECK(j_win.kind == GuestJournal::ActionKind::JumpToAct && j_win.target_act == 1);
     // Host state 3 -> Act jump allowed
     gj2.on_welcome(mission, 0x202u, 1, 3, 2);
     auto j2 = gj2.next_action(0, 3);
     CHECK(j2.kind == GuestJournal::ActionKind::JumpToAct && j2.target_act == 1);
-    // After reaching act 1, seq 1 is consumed and seq 2 (goal in act 2) needs JumpToAct(2); verify host_state != 3 blocks it too
-    gj2.on_welcome(mission, 0x202u, 2, 6, 2);
+    // After reaching act 1, seq 1 is consumed and seq 2 (goal in act 2) needs JumpToAct(2);
+    // verify intro state 2 blocks it while state 6 (loss) and state 3 allow it.
+    gj2.on_welcome(mission, 0x202u, 2, 2, 2);
     CHECK(gj2.next_action(1, 3).kind == GuestJournal::ActionKind::None);
+    gj2.on_welcome(mission, 0x202u, 2, 6, 2);
+    auto j_loss = gj2.next_action(1, 3);
+    CHECK(j_loss.kind == GuestJournal::ActionKind::JumpToAct && j_loss.target_act == 2);
     gj2.on_welcome(mission, 0x202u, 2, 3, 2);
     auto j3 = gj2.next_action(1, 3);
     CHECK(j3.kind == GuestJournal::ActionKind::JumpToAct && j3.target_act == 2);
@@ -826,7 +839,7 @@ static void test_delta_goals_uncredit_and_deaths()
     hj.start_run(mission, 0x1234u, 0);
 
     // Two concurrent +1 goal credits on slot 0 (required 3) accumulate to 2 instead of collapsing to 1
-    wa::GoalData g0{0, 0, 1, 7, 0, 1, 0, 3};
+    wa::GoalData g0{0, 0, 1, 7, 0, 3, 0, 1};
     const JournalEntry* e1 = hj.commit_goal_delta(g0, 1);
     CHECK(e1 != nullptr && e1->seq == 1 && e1->kind == EntryKind::Goal && e1->goal.count == 1);
     const JournalEntry* e2 = hj.commit_goal_delta(g0, 1);
@@ -1047,6 +1060,139 @@ static void test_v0871_pause_compat_echo_and_finiteness()
     }
 }
 
+static void test_v0873_bug1737_1738_1740_ga_play()
+{
+    printf("adventure: BUG-1737/1738/1740 multi-step credit, rapid pickups, outcome catch-up, mid-run handoff, caps\n");
+    using namespace adventure;
+    namespace wa = wire::adventure;
+
+    // 1. BUG-1737: credit_goal_steps advances multiple steps up to 16
+    CHECK(credit_goal_steps(0, 0, 3) == 3);
+    CHECK(credit_goal_steps(0, 2, 5) == 3);
+    CHECK(credit_goal_steps(0, 0, 30) == 16);
+    CHECK(credit_goal_steps(0, 0, 0) == 1);
+    CHECK(credit_goal_steps(0, 3, 3) == 0);
+    CHECK(credit_goal_steps(1, 0, 5) == 0);
+
+    // 2. BUG-1737: FollowerProposalDedup allows rapid distinct-item pickups within 0.75 s
+    FollowerProposalDedup dedup;
+    CHECK(dedup.accept(10, 0, 1, 0x1001u, 5, 100.0));
+    // Distinct item collected in same tick and 0.1 s later must NOT be dropped
+    CHECK(dedup.accept(10, 0, 1, 0x1002u, 5, 100.0));
+    CHECK(dedup.accept(10, 0, 1, 0x1003u, 5, 100.1));
+    // Same item pointer within 0.75 s IS suppressed, then accepted after 0.75 s
+    CHECK(!dedup.accept(10, 0, 1, 0x1001u, 5, 100.2));
+    CHECK(dedup.accept(10, 0, 1, 0x1001u, 5, 100.8));
+    // Null spatial: same tick suppressed, distinct tick allowed for required > 1, throttled for required == 1
+    CHECK(dedup.accept(10, 0, 2, 0u, 5, 101.0));
+    CHECK(!dedup.accept(10, 0, 2, 0u, 5, 101.0));
+    CHECK(dedup.accept(10, 0, 2, 0u, 5, 101.05));
+    CHECK(dedup.accept(10, 0, 3, 0u, 1, 102.0));
+    CHECK(!dedup.accept(10, 0, 3, 0u, 1, 102.2));
+    // New run_id resets history immediately
+    CHECK(dedup.accept(11, 0, 3, 0u, 1, 102.2));
+
+    // 3. BUG-1738: GuestJournal fast-forwards contiguous Act + Outcome directly to ApplyOutcome on win/loss
+    wire::Key3 mission{{0xAABBCCDDu, kAdventureResourceType, kAdventureGroup}};
+    {
+        GuestJournal gj;
+        CHECK(gj.on_welcome(mission, 0x301u, 1, 5, 2));
+        JournalEntry e1;
+        e1.seq = 1;
+        e1.kind = EntryKind::Act;
+        e1.act = 1;
+        JournalEntry e2;
+        e2.seq = 2;
+        e2.kind = EntryKind::Outcome;
+        e2.outcome_state = 5;
+        CHECK(gj.enqueue(e1));
+        CHECK(gj.enqueue(e2));
+        auto a = gj.next_action(0, 3);
+        CHECK(a.kind == GuestJournal::ActionKind::ApplyOutcome && a.seq == 2 && a.entry.outcome_state == 5);
+        CHECK(gj.applied_seq == 2 && gj.pending.empty() && gj.outcome_applied == 5);
+    }
+    // With a missing sequence gap before Outcome, GuestJournal does NOT skip seq 2; it still emits JumpToAct(1)
+    {
+        GuestJournal gj;
+        CHECK(gj.on_welcome(mission, 0x302u, 1, 6, 3));
+        JournalEntry e1;
+        e1.seq = 1;
+        e1.kind = EntryKind::Act;
+        e1.act = 1;
+        JournalEntry e3;
+        e3.seq = 3;
+        e3.kind = EntryKind::Outcome;
+        e3.outcome_state = 6;
+        CHECK(gj.enqueue(e1));
+        CHECK(gj.enqueue(e3));
+        auto a = gj.next_action(0, 3);
+        CHECK(a.kind == GuestJournal::ActionKind::JumpToAct && a.target_act == 1);
+    }
+
+    // 4. BUG-1738: should_guest_restart_for_new_run does NOT restart surviving followers on mid-run leader handoff
+    CHECK(!should_guest_restart_for_new_run(3, false, 1, 1, 1));
+    CHECK(!should_guest_restart_for_new_run(3, false, 1, 2, 2));
+    CHECK(should_guest_restart_for_new_run(3, false, 2, 2, 1));  // act ahead -> restart
+    CHECK(should_guest_restart_for_new_run(3, false, 0, 1, 0));  // fresh act-0 run with completed -> restart
+
+    // 5. BUG-1740: HostJournal positive delta cap by g.required & entries cap (4096)
+    {
+        HostJournal hj;
+        hj.start_run(mission, 0x401u, 0);
+        wa::GoalData g{0, 0, 7, 1, 0, 2, 0, 0};
+        CHECK(hj.commit_goal_delta(g, 1) != nullptr);
+        CHECK(hj.commit_goal_delta(g, 1) != nullptr);
+        // Already at required (2/2): further +1 must be rejected
+        CHECK(hj.commit_goal_delta(g, 1) == nullptr);
+
+        // Entries cap at kMaxEntries (4096) via alternating +1 / -1 deltas
+        for (size_t i = 0; i < HostJournal::kMaxEntries + 100; i++) {
+            int32_t d = (i % 2 == 0) ? -1 : 1;
+            hj.commit_goal_delta(g, d);
+        }
+        CHECK(hj.entries.size() == HostJournal::kMaxEntries);
+    }
+
+    // 6. BUG-1740: GuestJournal::pending capped at kMaxPending (512) and prioritizes lower seqs
+    {
+        GuestJournal gj;
+        CHECK(gj.on_welcome(mission, 0x402u, 0, 3, 0));
+        for (uint32_t s = 2; s <= GuestJournal::kMaxPending + 20; s++) {
+            JournalEntry e;
+            e.seq = s;
+            e.kind = EntryKind::Death;
+            e.object_id = s;
+            e.deaths = 1;
+            gj.enqueue(e);
+        }
+        CHECK(gj.pending.size() == GuestJournal::kMaxPending);
+        // Seq 1 (the next needed entry!) must still be accepted by evicting the highest-seq entry
+        JournalEntry e1;
+        e1.seq = 1;
+        e1.kind = EntryKind::Death;
+        e1.object_id = 1;
+        e1.deaths = 1;
+        CHECK(gj.enqueue(e1));
+        CHECK(gj.pending.size() == GuestJournal::kMaxPending);
+        auto a = gj.next_action(0, 3);
+        CHECK(a.kind == GuestJournal::ActionKind::ApplyDeath && a.seq == 1);
+    }
+
+    // 7. BUG-1740: PeerElection::has_member verifies unicast relay target membership
+    {
+        PeerElection el;
+        wire::Key3 mA{{1u, 2u, 3u}}, mB{{4u, 5u, 6u}};
+        el.join(1, mA);
+        el.join(2, mA);
+        el.join(3, mB);
+        CHECK(el.has_member(mA, 1));
+        CHECK(el.has_member(mA, 2));
+        CHECK(!el.has_member(mA, 3));
+        CHECK(el.has_member(mB, 3));
+        CHECK(!el.has_member(mB, 1));
+    }
+}
+
 int main()
 {
     test_marker_sig();
@@ -1066,6 +1212,7 @@ int main()
     test_guest_pause_abort_and_respawn();
     test_ext_wire_codecs();
     test_v0871_pause_compat_echo_and_finiteness();
+    test_v0873_bug1737_1738_1740_ga_play();
     printf(g_fail ? "adventure_tests: FAILED (%d)\n" : "adventure_tests: ALL OK\n", g_fail);
     return g_fail ? 1 : 0;
 }

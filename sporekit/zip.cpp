@@ -2,20 +2,26 @@
 // the archive is a few MB of logs and small minidumps), CRC-32, DOS times, UTF-8 names.
 #include "core.h"
 
+#include <array>
 #include <cstdio>
 
 namespace sk {
 
+static constexpr std::array<uint32_t, 256> make_crc32_table()
+{
+    std::array<uint32_t, 256> t{};
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; k++)
+            c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+        t[i] = c;
+    }
+    return t;
+}
+
 static uint32_t crc32(const uint8_t* p, size_t n)
 {
-    static uint32_t table[256];
-    if (!table[1])
-        for (uint32_t i = 0; i < 256; i++) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; k++)
-                c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-            table[i] = c;
-        }
+    static constexpr auto table = make_crc32_table();
     uint32_t c = 0xFFFFFFFFu;
     for (size_t i = 0; i < n; i++)
         c = table[(c ^ p[i]) & 0xFF] ^ (c >> 8);

@@ -130,4 +130,50 @@ inline bool standing_replace(ReplaceTrack& tr, const Vec3& target, const Vec3& v
     return false;
 }
 
+// BUG-1713 (CRE-11): Wire validation helpers for MSG_NPC_SPAWN, MSG_NPC_STATE, MSG_DAMAGE, and MSG_NPC_RESYNC.
+constexpr float kMaxCoord = 1e5f;
+constexpr float kMaxNpcHealth = 1e7f;
+constexpr float kMaxNpcScale = 1e4f;
+constexpr float kMaxPvpHitDmg = 250.f;
+constexpr double kResyncMinIntervalS = 0.5;
+constexpr size_t kResyncMaxUniqueIds = 64;
+
+inline bool finite_vec3(float x, float y, float z, float max_abs = kMaxCoord)
+{
+    return std::isfinite(x) && std::isfinite(y) && std::isfinite(z) && std::fabs(x) <= max_abs &&
+           std::fabs(y) <= max_abs && std::fabs(z) <= max_abs;
+}
+
+inline bool finite_quat(float x, float y, float z, float w)
+{
+    return std::isfinite(x) && std::isfinite(y) && std::isfinite(z) && std::isfinite(w) &&
+           (x * x + y * y + z * z + w * w) <= 100.f;
+}
+
+inline bool sane_npc_spawn(float px, float py, float pz, float rx, float ry, float rz, float rw, float scale,
+                           float health, float max_health)
+{
+    return finite_vec3(px, py, pz) && finite_quat(rx, ry, rz, rw) && std::isfinite(scale) && scale > 0.f &&
+           scale <= kMaxNpcScale && std::isfinite(health) && health >= 0.f && health <= kMaxNpcHealth &&
+           std::isfinite(max_health) && max_health >= 0.f && max_health <= kMaxNpcHealth;
+}
+
+inline bool sane_npc_state(float px, float py, float pz, float rx, float ry, float rz, float rw, float health)
+{
+    return finite_vec3(px, py, pz) && finite_quat(rx, ry, rz, rw) && std::isfinite(health) && health >= 0.f &&
+           health <= kMaxNpcHealth;
+}
+
+inline bool sane_wire_damage(float dmg, float max_dmg)
+{
+    return std::isfinite(dmg) && dmg > 0.f && dmg <= max_dmg;
+}
+
+inline bool resync_rate_ok(double now, double last_rx_at)
+{
+    if (!std::isfinite(now))
+        return false;
+    return last_rx_at <= 0.0 || (now - last_rx_at) >= kResyncMinIntervalS;
+}
+
 } // namespace npc_logic

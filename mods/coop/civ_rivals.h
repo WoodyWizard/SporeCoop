@@ -87,6 +87,8 @@ bool block_capture_damage(void* city, uint8_t attacker_pid, uint32_t attacker_po
 bool block_convert(void* city, uint32_t converter_pol);
 bool block_superweapon(uint8_t attacker_pid, int sw_type, const float* target);
 void on_city_captured(void* city, uint32_t new_pol);
+void note_guest_city_owner(void* city, uint32_t new_pol); // BUG-1725: keep g_my_city_ptrs fresh across ChangeOwner
+bool host_npc_surrender_allowed(void* speaker_civ, void* actor_civ, uint8_t from); // BUG-1723: verify NPC surrender eligibility
 void on_allied_trade(uint8_t a, uint8_t b, int gain);
 void on_rel_apply(uint32_t polA, uint32_t polB, uint32_t event_id, float value);
 

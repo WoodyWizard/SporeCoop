@@ -112,6 +112,10 @@ static void test_drag_and_tracker()
     // Drag along projected screen axis: axis (50, 0) for 0.25 world units -> +25 px = +0.125 world units
     NEAR(drag_delta(25.0f, 10.0f, 50.0f, 0.0f, 0.25f), 0.125f, 1e-4f);
     NEAR(drag_delta(-50.0f, 0.0f, 50.0f, 0.0f, 0.25f), -0.25f, 1e-4f);
+    // Fallback axis uses handle_world_offset(scale) = 0.18 * scale instead of hardcoded 0.25 (BUG-1741)
+    NEAR(handle_world_offset(2.0f), 0.36f, 1e-5f);
+    NEAR(handle_world_offset(0.0f), 0.18f, 1e-5f);
+    NEAR(drag_delta(50.0f, 0.0f, 50.0f, 0.0f, handle_world_offset(2.0f)), 0.36f, 1e-4f);
     // Degenerate projected axis (< 2 px) returns 0
     NEAR(drag_delta(30.0f, 30.0f, 0.5f, 0.5f, 0.25f), 0.0f, 1e-5f);
 

@@ -98,6 +98,13 @@ static std::map<std::string, std::array<float, 3>> g_pos; // planet:species key 
 static std::deque<std::string> g_pos_order;               // FIFO eviction order for g_pos (capped at kPosMax)
 static std::map<uint32_t, we::Eco> g_kept;     // host: the latest lists of each planet (PlanetID)
 static std::map<uint32_t, double> g_kept_t;
+static std::set<uint32_t> g_synced_planets;    // BUG-1731: per-epoch planets already synced (prevents Guest overwrite)
+static uint32_t g_guest_land_pid = 0;
+static double g_guest_land_at = 0.0;
+static uint32_t g_last_active_planet = 0;      // BUG-1736: clear g_done[pid] on planet leave to prevent terrain ptr ABA
+static std::deque<std::pair<uint8_t, uint32_t>> g_resend_q; // BUG-1736: paced unicast (peer, planet) join/star queue
+static std::map<uint32_t, std::vector<wire::Key3>> g_pending_erad_by_planet; // BUG-1731: off-planet eradications
+constexpr size_t kSyncedPlanetsMax = 512, kResendQueueMax = 256, kPendingEradPlanetsMax = 64, kPendingEradKeysMax = 16;
 static std::map<uint32_t, we::Eco> g_pending;  // lists for a planet not generated here yet / outside Space
 static std::map<uint32_t, double> g_pending_since; // first-seen timestamp per pending planet (for animal fallback)
 static std::map<uint8_t, uint32_t> g_partner_star; // host: the star each partner was last seen in (0 = galaxy)
@@ -520,19 +527,30 @@ static void keep(const we::Eco& m)
     if (!spaceext::is_host())
         return;
     g_kept[m.planet] = m;
-    g_kept_t[m.planet] = H->time_seconds();
-    while (g_kept.size() > kKeptMax) { // the oldest goes
-        auto old = std::min_element(g_kept_t.begin(), g_kept_t.end(),
-                                    [](auto& a, auto& b) { return a.second < b.second; });
-        g_kept.erase(old->first);
-        g_kept_t.erase(old);
-    }
+    g_kept_t[m.planet] = H ? H->time_seconds() : 0.0;
+    spacelogic::eco_lru_evict(g_kept, g_kept_t, kKeptMax);
+}
+static void note_synced_planet(uint32_t pid)
+{
+    if (!pid)
+        return;
+    if (g_synced_planets.size() >= kSyncedPlanetsMax && !g_synced_planets.count(pid))
+        g_synced_planets.erase(g_synced_planets.begin());
+    g_synced_planets.insert(pid);
 }
 static void send_eco(const we::Eco& m)
 {
     net::Writer w;
     m.write(w);
     spaceext::send(K_ECO, w);
+    g_tx++;
+    note_synced_planet(m.planet);
+}
+static void send_eco_to(uint8_t peer, const we::Eco& m)
+{
+    net::Writer w;
+    m.write(w);
+    spaceext::send_to(peer, K_ECO, w);
     g_tx++;
 }
 
@@ -820,19 +838,37 @@ static bool try_apply(const we::Eco& m_in, double now, double pending_since)
     bool preserve_local = spaceext::rivals() || spacerivals::active() ||
                           spacerivals::is_protected_homeworld_planet(m.planet);
     if (preserve_local && (!had_p.empty() || !had.empty())) {
-        next_p = had_p;
-        for (const auto& s : m.plants)
-            if (next_p.size() < we::kMaxSpecies && !has(next_p, s.key))
+        auto er_it = g_pending_erad_by_planet.find(m.planet);
+        auto is_eradicated = [&](const wire::Key3& k) {
+            if (er_it == g_pending_erad_by_planet.end())
+                return false;
+            for (const auto& ek : er_it->second)
+                if (ek == k)
+                    return true;
+            return false;
+        };
+        next_p.clear();
+        for (const auto& s : had_p)
+            if (!is_eradicated(s.key))
                 next_p.push_back(s);
-        next_a = had;
+        for (const auto& s : m.plants)
+            if (next_p.size() < we::kMaxSpecies && !has(next_p, s.key) && !is_eradicated(s.key))
+                next_p.push_back(s);
+        next_a.clear();
+        for (const auto& s : had)
+            if (!is_eradicated(s.key))
+                next_a.push_back(s);
         for (const auto& s : m.animals)
-            if (next_a.size() < we::kMaxSpecies && !has(next_a, s.key))
+            if (next_a.size() < we::kMaxSpecies && !has(next_a, s.key) && !is_eradicated(s.key))
                 next_a.push_back(s);
         if (same_keys(had_p, next_p) && same_keys(had, next_a))
             return true;
     }
-    if (set_list(rec, 0xBC, next_p) && set_list(rec, 0xD0, next_a))
-        g_set++;
+    {
+        callguard::Depth ra(spaceext::remote_action_depth());
+        if (set_list(rec, 0xBC, next_p) && set_list(rec, 0xD0, next_a))
+            g_set++;
+    }
     // the game makes no herd of a species it did not see placed (the planet entry 0xFF96B0 spawns only planet objects
     // and, with 2 % chance, one random species): the new ones get a herd when this game is on that planet (one with a
     // spot gets it there, BUG-1224)
@@ -874,6 +910,7 @@ static void on_eco(const we::Eco& m)
     g_rx++;
     if (!g_fix)
         return;
+    note_synced_planet(m.planet);
     keep(m);
     double now = H ? H->time_seconds() : 0.0;
     double since = g_pending_since.count(m.planet) ? g_pending_since[m.planet] : now;
@@ -936,6 +973,45 @@ static void flush_eradicates(void*)
     }
 }
 
+static bool apply_offplanet_eradicate(uint32_t pid, const wire::Key3& k)
+{
+    void* rec = record_checked(pid);
+    if (!rec)
+        return false;
+    auto remove_key = [&](std::vector<we::Species>& list) -> bool {
+        size_t before = list.size();
+        list.erase(std::remove_if(list.begin(), list.end(), [&](const we::Species& s) { return s.key == k; }), list.end());
+        return list.size() != before;
+    };
+    auto pl = list_of(rec, 0xBC);
+    auto an = list_of(rec, 0xD0);
+    bool ch_p = remove_key(pl);
+    bool ch_a = remove_key(an);
+    if (ch_p || ch_a) {
+        callguard::Depth ra(spaceext::remote_action_depth());
+        if (ch_p)
+            set_list(rec, 0xBC, pl);
+        if (ch_a)
+            set_list(rec, 0xD0, an);
+        g_set++;
+    }
+    if (auto it = g_spot_list.find(pid); it != g_spot_list.end()) {
+        it->second.erase(std::remove_if(it->second.begin(), it->second.end(),
+                                        [&](const Spot& sp) { return sp.s.key == k; }),
+                         it->second.end());
+    }
+    if (auto it = g_owed.find(pid); it != g_owed.end()) {
+        it->second.erase(std::remove_if(it->second.begin(), it->second.end(),
+                                        [&](const we::Species& s) { return s.key == k; }),
+                         it->second.end());
+    }
+    if (auto it = g_kept.find(pid); it != g_kept.end()) {
+        remove_key(it->second.plants);
+        remove_key(it->second.animals);
+    }
+    return true;
+}
+
 static void on_message(uint8_t kind, uint8_t, net::Reader& r)
 {
     if (own_world::space_other())
@@ -943,15 +1019,26 @@ static void on_message(uint8_t kind, uint8_t, net::Reader& r)
     if (kind == K_ECO_MUTATE) {
         uint32_t pid = r.u32();
         uint32_t key[3] = {r.u32(), r.u32(), r.u32()};
-        if (!r.ok() || !pid || !o_Eradicate || !spaceext::in_space())
+        if (!r.ok() || !pid || !(key[0] | key[1] | key[2]) || !spaceext::in_space())
+            return;
+        if (spacerivals::is_protected_homeworld_planet(pid))
             return;
         uint32_t place = my_place();
-        if ((place & 0x40000000u) && (place & 0x3FFFFFFFu) == pid && active_planet()) {
+        if (o_Eradicate && (place & 0x40000000u) && (place & 0x3FFFFFFFu) == pid && active_planet()) {
             PendingEradicate pe{pid, {key[0], key[1], key[2]}};
             g_pending_eradicates.push(spaceext::world_epoch(), pe, kPendingEradicateMax);
             if (!g_eradicate_queued && H) {
                 g_eradicate_queued = true;
                 H->run_outside_frame(flush_eradicates, nullptr);
+            }
+        } else {
+            // BUG-1731: queue off-planet Species Eradicator removals so Rivals/merge-mode K_ECO never resurrects them.
+            wire::Key3 k;
+            memcpy(k.v, key, 12);
+            if (g_pending_erad_by_planet.count(pid) || g_pending_erad_by_planet.size() < kPendingEradPlanetsMax) {
+                auto& v = g_pending_erad_by_planet[pid];
+                if (std::find(v.begin(), v.end(), k) == v.end() && v.size() < kPendingEradKeysMax)
+                    v.push_back(k);
             }
         }
         return;
@@ -966,7 +1053,7 @@ static void on_message(uint8_t kind, uint8_t, net::Reader& r)
     on_eco(m);
 }
 
-// host: what a partner that joined or entered a star system has to know
+// host: what a partner that joined or entered a star system has to know (BUG-1736: paced unicast per peer)
 static void resend_tick()
 {
     if (!spaceext::is_host() || !spaceext::ctx().partners)
@@ -980,14 +1067,30 @@ static void resend_tick()
         if (!joined && it->second == s)
             continue;
         for (auto& [id, m] : g_kept)
-            if (joined || (s && (id & 0xFFFFFFu) == s)) {
-                for (const auto& a : m.animals)
-                    creations::share_world_species(a.key.v);
-                send_eco(m);
-                g_resent++;
-            }
+            if ((joined || (s && (id & 0xFFFFFFu) == s)) && g_resend_q.size() < kResendQueueMax)
+                g_resend_q.emplace_back(p.id, id);
     }
     g_partner_star = now;
+    // Drain at most 2 unicast eco packets per 0.5 s tick (backpressure-aware) to avoid reliable queue spikes.
+    size_t sent_now = 0;
+    while (!g_resend_q.empty() && sent_now < 2) {
+        auto [peer, pid] = g_resend_q.front();
+        if (!now.count(peer)) {
+            g_resend_q.pop_front();
+            continue;
+        }
+        if (spaceext::ctx().sess && spaceext::ctx().sess->pending_to(peer) > 256u * 1024u)
+            break;
+        g_resend_q.pop_front();
+        auto kit = g_kept.find(pid);
+        if (kit == g_kept.end())
+            continue;
+        for (const auto& a : kit->second.animals)
+            creations::share_world_species(a.key.v);
+        send_eco_to(peer, kit->second);
+        g_resent++;
+        sent_now++;
+    }
 }
 
 // B9b: planet-entry / world-load plant sync from Host to Guest, and Guest local fallback for
@@ -1051,7 +1154,7 @@ static void entry_sync_tick(double now)
                 if (!m.plants.empty() || !m.animals.empty()) {
                     for (const auto& a : m.animals)
                         creations::share_world_species(a.key.v);
-                    send_eco(m);
+                    send_eco_to(pt.id, m);
                     g_entry_tx++;
                 }
             }
@@ -1061,21 +1164,27 @@ static void entry_sync_tick(double now)
     }
 
     // Guest: verify active planet's plant and animal lists resolve locally after landing,
-    // and (BUG-1648) if landing on an unvisited planet not yet synced by Host, broadcast its initial
-    // ecosystem so Guest 2 and Host see the same flora/fauna when Host has not visited that star yet.
+    // and (BUG-1648 / BUG-1731) after a brief settle window, only broadcast if Host has NOT already synced
+    // this planet in the current epoch (g_synced_planets), so Guests never overwrite Host's authoritative eco.
     if (!(place & 0x40000000u) || !rec || F<uint32_t>(rec, 0x184) != (place & 0x3FFFFFFFu)) {
         g_guest_checked_planet = 0;
         g_guest_animals_planet = 0;
         g_host_synced_planet = 0;
+        g_guest_land_pid = 0;
+        g_guest_land_at = 0.0;
         return;
     }
     {
         uint32_t pid = place & 0x3FFFFFFFu;
-        if (pid != g_host_synced_planet) {
+        if (pid != g_guest_land_pid) {
+            g_guest_land_pid = pid;
+            g_guest_land_at = now;
+        }
+        if (pid != g_host_synced_planet && now - g_guest_land_at >= 1.5) {
             g_host_synced_planet = pid;
             bool protected_hw = (spaceext::rivals() || spacerivals::active()) &&
                                 spacerivals::is_protected_homeworld_planet(pid);
-            if (!g_kept.count(pid) && !protected_hw) {
+            if (!g_synced_planets.count(pid) && !protected_hw) {
                 we::Eco m;
                 m.planet = pid;
                 m.plants = list_of(rec, 0xBC);
@@ -1175,6 +1284,12 @@ static void clear_all()
     g_pos_order.clear();
     g_kept.clear();
     g_kept_t.clear();
+    g_synced_planets.clear();
+    g_guest_land_pid = 0;
+    g_guest_land_at = 0.0;
+    g_last_active_planet = 0;
+    g_resend_q.clear();
+    g_pending_erad_by_planet.clear();
     g_pending.clear();
     g_pending_since.clear();
     g_partner_star.clear();
@@ -1205,6 +1320,33 @@ static void tick(double now)
     }
     if (!g_fix || !spaceext::connected())
         return;
+    // BUG-1736: clear g_done[pid] whenever leaving a planet so revisited terrain pointers never suffer ABA.
+    uint32_t cur_place = spaceext::in_space() ? my_place() : 0;
+    uint32_t cur_pid = (cur_place & 0x40000000u) ? (cur_place & 0x3FFFFFFFu) : 0;
+    if (g_last_active_planet && g_last_active_planet != cur_pid)
+        g_done.erase(g_last_active_planet);
+    g_last_active_planet = cur_pid;
+    // BUG-1731: drain queued off-planet Species Eradicator removals.
+    if (spaceext::in_space() && !g_pending_erad_by_planet.empty()) {
+        for (auto it = g_pending_erad_by_planet.begin(); it != g_pending_erad_by_planet.end();) {
+            if (it->first == cur_pid) {
+                ++it;
+                continue;
+            }
+            bool all_ok = true;
+            for (const auto& k : it->second)
+                if (!apply_offplanet_eradicate(it->first, k)) {
+                    all_ok = false;
+                    break;
+                }
+            if (all_ok) {
+                g_erad_rx++;
+                it = g_pending_erad_by_planet.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
     send_tick(now);
     for (auto it = g_pending.begin(); it != g_pending.end();) {
         double since = g_pending_since.count(it->first) ? g_pending_since[it->first] : now;
@@ -1426,7 +1568,6 @@ void sync_eco_active_planet_now()
     for (const auto& a : m.animals)
         creations::share_world_species(a.key.v);
     spaceeco::send_eco(m);
-    if (spaceext::is_host())
-        spaceeco::g_kept[pid] = m;
+    spaceeco::keep(m); // BUG-1731: always keep g_kept and g_kept_t synchronized for LRU eviction
 }
 } // namespace spaceext

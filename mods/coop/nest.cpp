@@ -1,4 +1,5 @@
 #include "nest.h"
+#include "actor_scope.h"
 #include "call_guard.h"
 #include "creature_rivals.h"
 #include "drama.h"
@@ -125,14 +126,23 @@ static void SK_THISCALL h_SetState(void* egg, int state)
     if (!g_in_egg_set && state == 4 && egg && skg::readable(egg, kEggHerd + 4)) {
         if (revive::down())
             return; // BUG-1685: knocked-out player cannot eat/break eggs
-        // BUG-1652: protect Neutral/Allied Guest home-nest eggs from Host eating them natively in Creature Rivals.
-        if (is_host() && creature_rivals::active() && game::in_creature_stage()) {
+        // BUG-1652 / BUG-1710 (CRE-10): protect Neutral/Allied/preserved rival home-nest eggs and Together
+        // family eggs on BOTH Host and Guest so Guests cannot locally eat protected eggs for food.
+        if ((is_host() || is_guest()) && game::in_creature_stage()) {
             void* herd = field<void*>(egg, kEggHerd);
-            uint8_t owner = herd ? creature_rivals::herd_owner(herd) : 255;
-            if (owner >= 1 && owner < 8 && !creature_rivals::allow_pvp_damage(0, owner, true)) {
+            if (creature_rivals::active()) {
+                uint8_t me = C.sess ? C.sess->my_id() : 0;
+                uint8_t owner = herd ? creature_rivals::herd_owner(herd) : 255;
+                if (owner != 255 && (owner == me || !creature_rivals::allow_pvp_damage(me, owner, true))) {
+                    if (H && M)
+                        H->log(M, SK_INFO,
+                               "nest: blocked player %u eating protected player %u home-nest egg (BUG-1652/BUG-1710)",
+                               (unsigned)me, (unsigned)owner);
+                    return;
+                }
+            } else if (is_guest() && herd && skg::readable(herd, 0x88) && field<uint8_t>(herd, 0x84) != 0) {
                 if (H && M)
-                    H->log(M, SK_INFO, "nest: blocked Host eating Neutral/Allied player %u home-nest egg (BUG-1652)",
-                           (unsigned)owner);
+                    H->log(M, SK_INFO, "nest: blocked Guest eating Together family egg locally (BUG-1710)");
                 return;
             }
         }
@@ -166,7 +176,15 @@ static void send_migrate(const net::Vec3& pos, int except = -1)
 
 static bool SK_CDECL h_JoinNestHerd(void* nestObj)
 {
-    bool ok = o_JoinNestHerd(nestObj);
+    // BUG-1713 (CRE-14): scope Host's own nest migration (+50 DNA) with actor::Scope(0) so it is never
+    // misattributed to a pending Guest hunt credit.
+    bool ok = false;
+    if (is_host() && !g_in_join_nest) {
+        actor::Scope act(0);
+        ok = o_JoinNestHerd(nestObj);
+    } else {
+        ok = o_JoinNestHerd(nestObj);
+    }
     if (ok && !g_in_join_nest && nestObj && game::in_creature_stage() && !creature_rivals::active() &&
         (is_host() || is_guest())) {
         net::Vec3 pos{};
@@ -180,22 +198,29 @@ static bool SK_CDECL h_JoinNestHerd(void* nestObj)
     return ok;
 }
 
-// BUG-1659 / BUG-1685: BT_MatingCallTick (0x00D8ECB0) hook blocks Mating Call while knocked out and relays
-// Guest mating call to Host so Host's nest mate reacts with hearts & approaches Guest's puppet.
+// BUG-1659 / BUG-1685 / BUG-1710 (CRE-03): BT_MatingCallTick (0x00D8ECB0) hook blocks Mating Call while
+// knocked out and relays Guest mating call to Host on state[0] == 0 (start phase, not state[1] mouth capability).
 typedef int(SK_CDECL* MatingCallTick_t)(void*, uint32_t, uint32_t, uint8_t, uint32_t, int*);
 static MatingCallTick_t o_MatingCallTick;
+static double g_last_mate_call_tx = -100.0;
+static double g_mate_call_rx[8] = {};
+constexpr double kMateCallCooldownS = 1.0;
 static int SK_CDECL h_MatingCallTick(void* c, uint32_t a2, uint32_t a3, uint8_t a4, uint32_t a5, int* state)
 {
     if (c && c == game::avatar() && revive::down())
         return 0; // BUG-1685: knocked-out player cannot trigger Mating Call
-    if (is_guest() && c && c == game::avatar() && state && state[1] == 0 && game::in_creature_stage() && C.sess) {
-        net::Vec3 p = game::position(c);
-        net::Writer w;
-        w.u8(kKindMateCall);
-        w.f32(p.x);
-        w.f32(p.y);
-        w.f32(p.z);
-        C.sess->send_reliable_to(0, net::MSG_NEST, w);
+    if (is_guest() && c && c == game::avatar() && state && state[0] == 0 && game::in_creature_stage() && C.sess && H) {
+        double now = H->time_seconds();
+        if (now - g_last_mate_call_tx >= kMateCallCooldownS) {
+            g_last_mate_call_tx = now;
+            net::Vec3 p = game::position(c);
+            net::Writer w;
+            w.u8(kKindMateCall);
+            w.f32(p.x);
+            w.f32(p.y);
+            w.f32(p.z);
+            C.sess->send_reliable_to(0, net::MSG_NEST, w);
+        }
     }
     return o_MatingCallTick(c, a2, a3, a4, a5, state);
 }
@@ -230,6 +255,7 @@ struct HostEgg {
     float scale;
     net::Vec3 home; // its herd's home (+0x34 mInitialPosition, the same on every game: the save's)
     bool family = false; // BUG-0660: an egg of the avatar family's herd
+    void* herd = nullptr; // BUG-1710 (CRE-25): host-side herd pointer for per-recipient Rivals kFamilyBit
 };
 
 // host: the eggs of the NPC herds (not the avatar's family eggs, not ours)
@@ -256,6 +282,7 @@ static std::vector<std::pair<void*, HostEgg>> host_eggs()
             const float* hp = &field<float>(herd, 0x34);
             e.home = {hp[0], hp[1], hp[2]};
             e.family = family;
+            e.herd = herd;
             v->push_back({o, e});
             return true;
         },
@@ -419,8 +446,14 @@ static void drop_old_mirror(Mirror& m)
 
 static void clear_mirrors()
 {
-    for (auto& [id, m] : g_mirrors)
-        remove_mirror(m);
+    // BUG-1715 (CRE-26): if world_epoch advanced right before disconnect, use drop_old_mirror so COM refs are released
+    const bool same_epoch = (g_epoch == game::world_epoch());
+    for (auto& [id, m] : g_mirrors) {
+        if (same_epoch)
+            remove_mirror(m);
+        else
+            drop_old_mirror(m);
+    }
     g_mirrors.clear();
 }
 
@@ -498,8 +531,13 @@ static void host_tick(double now)
             w.f32(e->pos.x);
             w.f32(e->pos.y);
             w.f32(e->pos.z);
-            w.u8(e->state | (e->family ? kFamilyBit : 0)); // BUG-0660 (older guests skip a state over 16)
-            g_family_tx += e->family;
+            // BUG-1710 (CRE-25): in Creature Rivals, mark kFamilyBit per recipient when the egg belongs to
+            // recipient p.id's own home nest so Guest binds its local family eggs instead of spawning duplicate mirrors.
+            bool fam_for_peer = creature_rivals::active()
+                                    ? (e->herd && creature_rivals::herd_owner(e->herd) == p.id)
+                                    : e->family;
+            w.u8(e->state | (fam_for_peer ? kFamilyBit : 0)); // BUG-0660 (older guests skip a state over 16)
+            g_family_tx += fam_for_peer;
             w.f32(e->scale);
             w.f32(e->home.x);
             w.f32(e->home.y);
@@ -664,6 +702,16 @@ static void on_snapshot(net::Reader& r, double now)
             if (field<int>(m.egg, kEggState) != e.state)
                 call_set_state(m.egg, (int)e.state);
             m.state = e.state;
+        } else if (m.state == 4 && (e.state == 5 || e.state == 6)) {
+            // BUG-1710 (CRE-10): Host refused Guest's kKindEat and reports the egg is still whole -> restore mirror egg
+            remove_mirror(m);
+            Mirror fresh;
+            if (make_mirror(e, fresh)) {
+                fresh.seen = now;
+                m = fresh;
+            } else {
+                g_mirrors.erase(it);
+            }
         }
     }
     for (auto it = g_own.begin(); it != g_own.end();)
@@ -814,25 +862,57 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         net::Vec3 pos{r.f32(), r.f32(), r.f32()};
         if (!r.ok() || !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
             return;
-        if (is_host() && from != 0)
-            send_migrate(pos, from); // relay to other Guests
-        else if (!is_host() && from != 0)
+        if (!is_host() && from != 0)
             return;
+        // BUG-1713 (CRE-11): verify a real nest exists at `pos` BEFORE relaying kKindMigrate to other Guests
         void* nestObj = game::find_object(kNestNoun, pos, 15.f);
-        if (nestObj && skg::readable(nestObj, 0x12C)) {
-            void* nh = field<void*>(nestObj, 0x128);
-            if (nh && nh != game::avatar_herd()) {
-                callguard::Hold guard(g_in_join_nest);
-                o_JoinNestHerd(nestObj);
-                if (H && M)
-                    H->log(M, SK_INFO, "nest: applied Together nest migration from player %u at (%.1f %.1f %.1f) (BUG-1659)",
-                           (unsigned)from, pos.x, pos.y, pos.z);
-            }
+        if (!nestObj || !skg::readable(nestObj, 0x12C))
+            return;
+        void* nh = field<void*>(nestObj, 0x128);
+        if (!nh)
+            return;
+        if (is_host() && from != 0)
+            send_migrate(pos, from); // relay to other Guests only after validating nestObj
+        if (nh != game::avatar_herd()) {
+            callguard::Hold guard(g_in_join_nest);
+            o_JoinNestHerd(nestObj);
+            if (H && M)
+                H->log(M, SK_INFO, "nest: applied Together nest migration from player %u at (%.1f %.1f %.1f) (BUG-1659)",
+                       (unsigned)from, pos.x, pos.y, pos.z);
         }
-    } else if (kind == kKindMateCall && is_host() && from != 0 && game::in_creature_stage()) {
+    } else if (kind == kKindMateCall && is_host() && from != 0 && from < 8 && game::in_creature_stage()) {
         net::Vec3 pos{r.f32(), r.f32(), r.f32()};
         if (!r.ok() || !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
             return;
+        // BUG-1713 (CRE-11): rate-limit kKindMateCall per sender
+        double now = H ? H->time_seconds() : 0.0;
+        if (now - g_mate_call_rx[from] < kMateCallCooldownS)
+            return;
+        // BUG-1710 (CRE-24) & BUG-1713 (CRE-11): resolve `from`'s own puppet directly and validate proximity to `pos`
+        void* sender = nullptr;
+        if (C.puppet_of) {
+            void* p = C.puppet_of(from);
+            if (p && game::creature_listed(p) && !game::is_dead(p))
+                sender = p;
+        } else {
+            net::Vec3 ppos{};
+            bool have_ppos = C.player_pos && C.player_pos(from, ppos) && !(ppos.x == 0 && ppos.y == 0 && ppos.z == 0);
+            float best_pd = 20.f;
+            for (void* p : game::puppets()) {
+                if (!p || !game::creature_listed(p) || game::is_dead(p))
+                    continue;
+                net::Vec3 pp = game::position(p);
+                float d = have_ppos ? net::dist(pp, ppos) : net::dist(pp, pos);
+                if (d < best_pd) {
+                    best_pd = d;
+                    sender = p;
+                }
+            }
+        }
+        if (!sender || net::dist(game::position(sender), pos) > 25.f)
+            return;
+        g_mate_call_rx[from] = now;
+        pos = game::position(sender);
         // BUG-1659: Guest mating call triggers heart VFX & stimulus 0x800 on Host's nest mate / nearest family creature.
         void* mate = drama::mate();
         void* target_herd = creature_rivals::active() ? creature_rivals::player_herd(from) : game::avatar_herd();
@@ -860,13 +940,6 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             }
         }
         if (best && skg::readable(best, 0xB50)) {
-            // Find Guest's puppet near `pos` as the stimulus sender so the mate turns/walks to Guest.
-            void* sender = nullptr;
-            for (void* p : game::puppets())
-                if (p && game::creature_listed(p) && net::dist(game::position(p), pos) < 20.f) {
-                    sender = p;
-                    break;
-                }
             uint8_t* ai = field<uint8_t*>(best, 0xB4C);
             if (ai && a_PostStim)
                 skg::thiscall<void>(a_PostStim, ai + 8, 0x800u, 0u, 10.0f, sender);
@@ -875,12 +948,25 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     }
 }
 
-void on_session_end() { clear_mirrors(); }
+static void reset_nest_caches()
+{
+    g_still.clear();
+    g_sent_eggs.clear();
+    g_last_mate_call_tx = -100.0;
+    for (double& t : g_mate_call_rx)
+        t = 0.0;
+}
+
+void on_session_end()
+{
+    reset_nest_caches();
+    clear_mirrors();
+}
 LIFECYCLE_HOOK("nest.session", lifecycle::kSessionEnd, -88, [](const lifecycle::Ctx&) { on_session_end(); }, true); // C2 (BUG-1141): end_session
 
 void on_world_change()
 {
-    g_still.clear();
+    reset_nest_caches();
     for (auto& [id, m] : g_mirrors)
         drop_old_mirror(m); // BUG-0833 (off: forgotten, "freed with the world")
     g_mirrors.clear();

@@ -678,8 +678,11 @@ void host_command(uint8_t from, net::Reader& r)
     Target tgt = read_target(r);
     net::Vec3 pos;
     pos.x = r.f32(); pos.y = r.f32(); pos.z = r.f32();
-    if (!r.ok())
+    auto v3_ok = [](const net::Vec3& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
+    if (!r.ok() || !v3_ok(pos) || !v3_ok(tgt.pos)) { // BUG-1718: reject non-finite wire coordinates
+        g_cmds_rejected++;
         return;
+    }
     if (kind == CMD_BABY) { // BUG-0671
         if (g_guest_baby_fix && from != 0 && game::mode_id() == modes::kTribe)
             baby_on_host(from, pos);
@@ -716,9 +719,10 @@ void host_command(uint8_t from, net::Reader& r)
             g_cmds_rejected++;
         return;
     }
-    if (kind == tribe_logic::kCmdMoveTool) { // BUG-1662: guest moves/rotates a tool shack in Tribe Planner
+    if (kind == tribe_logic::kCmdMoveTool) { // BUG-1662 / BUG-1718: guest moves/rotates a tool shack in Tribe Planner
         net::Quat rot{r.f32(), r.f32(), r.f32(), r.f32()};
-        if (!r.ok() || !host_move_tool(from, action, tgt.pos, pos, rot))
+        bool rot_ok = std::isfinite(rot.x) && std::isfinite(rot.y) && std::isfinite(rot.z) && std::isfinite(rot.w);
+        if (!r.ok() || !rot_ok || !host_move_tool(from, action, tgt.pos, pos, rot))
             g_cmds_rejected++;
         return;
     }
@@ -768,13 +772,6 @@ void host_command(uint8_t from, net::Reader& r)
         tribe_rivals::is_hostile_citizen_action(action) && rivals::valid_player(target_owner) && target_owner != from)
         tribe_rivals::note_pvp_aggression(from, target_owner);
 
-    // BUG-1642: DoActionGeneric (0x00CD13F2) calls DomesticateAnimal(animal, tribe) BEFORE issuing Action 25;
-    // Action 25 itself never calls DomesticateAnimal, so do it here on Host for friendly wild animals.
-    if (kind == CMD_ACTION && action == 25 && target && sender_tribe && game::noun_id(target) == 0x18EB45Eu &&
-        !is_domesticated_animal(target, sender_tribe)) {
-        (void)domesticate_animal(target, sender_tribe);
-    }
-
     // BUG-1642: Reconstruct stack App::Property Vector3 (type 0x31) for Fishing Action 1 hotspot.
     uint8_t fish_prop[0x18] = {};
     void* action_prop = nullptr;
@@ -785,7 +782,14 @@ void host_command(uint8_t from, net::Reader& r)
         action_prop = fish_prop;
     }
 
-    int ran = 0;
+    // BUG-1718: Validate owned live citizens BEFORE running Action 25 DomesticateAnimal.
+    struct ValidOrderMember {
+        uint16_t id;
+        uint8_t owner;
+        void* c;
+    };
+    std::vector<ValidOrderMember> valid_members;
+    valid_members.reserve(ids.size());
     for (uint16_t id : ids) {
         HEntry* hm = g_host.members.find(id);
         void* c = hm ? hm->ref.p : nullptr;
@@ -798,6 +802,34 @@ void host_command(uint8_t from, net::Reader& r)
             g_cmds_rejected++;
             continue;
         }
+        valid_members.push_back({id, hm->data.owner, c});
+    }
+
+    // BUG-1642 / BUG-1718: DoActionGeneric (0x00CD13F2) calls DomesticateAnimal(animal, tribe) BEFORE issuing
+    // Action 25; gate on at least one live owned citizen within order range, !is_epic_animal, and friendly rel >= 4.
+    if (kind == CMD_ACTION && action == 25 && target && sender_tribe && game::noun_id(target) == 0x18EB45Eu &&
+        !is_domesticated_animal(target, sender_tribe)) {
+        size_t live_n = 0;
+        float min_d = 1e9f;
+        net::Vec3 tpos = game::position(target);
+        for (const auto& vm : valid_members) {
+            if (!game::is_dead(vm.c)) {
+                live_n++;
+                min_d = std::min(min_d, net::dist(game::position(vm.c), tpos));
+            }
+        }
+        if (!tribe_logic::can_domesticate_target(live_n, is_epic_animal(target), animal_species_rel(target), min_d)) {
+            g_cmds_rejected++;
+            g_last_cmd += " rejected: domesticate preconditions failed (BUG-1718)";
+            return;
+        }
+        (void)domesticate_animal(target, sender_tribe);
+    }
+
+    int ran = 0;
+    for (const auto& vm : valid_members) {
+        uint16_t id = vm.id;
+        void* c = vm.c;
         if (kind == CMD_WALK) {
             ff_cancel_member(id);
             void* rec = thiscall<void*>(a_DoAction, c, 4, (void*)nullptr, (void*)nullptr);
@@ -808,7 +840,7 @@ void host_command(uint8_t from, net::Reader& r)
             g_cmds_rejected++;
             continue;
         } else if (order_dec == tribe_rivals::OrderDecision::RunFriendlyFire) {
-            if (!ff_try_order(id, hm->data.owner, target, action))
+            if (!ff_try_order(id, vm.owner, target, action))
                 thiscall<void*>(a_DoAction, c, action, target, action_prop);
         } else {
             thiscall<void*>(a_DoAction, c, action, target, action_prop);

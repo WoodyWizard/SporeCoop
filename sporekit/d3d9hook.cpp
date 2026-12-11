@@ -5,9 +5,11 @@
 #include <d3d9.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <vector>
 
 namespace sk {
@@ -35,7 +37,7 @@ static uint64_t g_frame;
 static double g_fps, g_last_t;
 static bool g_in_frame;
 static bool g_view_copied;    // BUG-0948: the viewer was copied for this frame (its first SetTransform(VIEW))
-static uint32_t g_view_sets;  // the game's SetTransform(VIEW) calls (kit.cam)
+static std::atomic<uint32_t> g_view_sets{0};  // the game's SetTransform(VIEW) calls (kit.cam)
 
 // ---- BUG-0779: what the player's device and its hooks are, and how far apart the frames are shown ----
 // the module a code address lives in ("d3d9.dll (game folder)", "d3d9.dll (system)", ...)
@@ -393,39 +395,49 @@ static void capture_if_requested()
     IDirect3DSurface9 *bb = nullptr, *rt = nullptr, *sys = nullptr;
     std::string err;
     bool ok = false;
+    bool locked = false;
     D3DSURFACE_DESC d{};
-    do {
-        if (FAILED(g_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) { err = "GetBackBuffer"; break; }
-        bb->GetDesc(&d);
-        IDirect3DSurface9* src = bb;
-        if (d.MultiSampleType != D3DMULTISAMPLE_NONE) {
-            if (FAILED(g_dev->CreateRenderTarget(d.Width, d.Height, d.Format, D3DMULTISAMPLE_NONE,
-                                                 0, FALSE, &rt, nullptr))) { err = "CreateRenderTarget"; break; }
-            if (FAILED(g_dev->StretchRect(bb, nullptr, rt, nullptr, D3DTEXF_NONE))) { err = "StretchRect"; break; }
-            src = rt;
-        }
-        if (FAILED(g_dev->CreateOffscreenPlainSurface(d.Width, d.Height, d.Format, D3DPOOL_SYSTEMMEM,
-                                                      &sys, nullptr))) { err = "CreateOffscreenPlainSurface"; break; }
-        if (FAILED(g_dev->GetRenderTargetData(src, sys))) { err = "GetRenderTargetData"; break; }
-        D3DLOCKED_RECT lr;
-        if (FAILED(sys->LockRect(&lr, nullptr, D3DLOCK_READONLY))) { err = "LockRect"; break; }
-        std::vector<uint8_t> rgb((size_t)d.Width * d.Height * 3);
-        bool fmt_ok = d.Format == D3DFMT_X8R8G8B8 || d.Format == D3DFMT_A8R8G8B8;
-        for (UINT y = 0; y < d.Height && fmt_ok; y++) {
-            const uint8_t* row = (const uint8_t*)lr.pBits + (size_t)y * lr.Pitch;
-            uint8_t* o = &rgb[(size_t)y * d.Width * 3];
-            for (UINT x = 0; x < d.Width; x++) {
-                o[x * 3 + 0] = row[x * 4 + 2];
-                o[x * 3 + 1] = row[x * 4 + 1];
-                o[x * 3 + 2] = row[x * 4 + 0];
+    try {
+        do {
+            if (FAILED(g_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) { err = "GetBackBuffer"; break; }
+            bb->GetDesc(&d);
+            bool fmt_ok = d.Format == D3DFMT_X8R8G8B8 || d.Format == D3DFMT_A8R8G8B8;
+            if (!fmt_ok) { err = "unsupported backbuffer format " + std::to_string((int)d.Format); break; }
+            std::vector<uint8_t> rgb((size_t)d.Width * d.Height * 3);
+            IDirect3DSurface9* src = bb;
+            if (d.MultiSampleType != D3DMULTISAMPLE_NONE) {
+                if (FAILED(g_dev->CreateRenderTarget(d.Width, d.Height, d.Format, D3DMULTISAMPLE_NONE,
+                                                     0, FALSE, &rt, nullptr))) { err = "CreateRenderTarget"; break; }
+                if (FAILED(g_dev->StretchRect(bb, nullptr, rt, nullptr, D3DTEXF_NONE))) { err = "StretchRect"; break; }
+                src = rt;
             }
-        }
-        sys->UnlockRect();
-        if (!fmt_ok) { err = "unsupported backbuffer format " + std::to_string((int)d.Format); break; }
-        ok = png_write_rgb(path, (int)d.Width, (int)d.Height, rgb.data());
-        if (!ok)
-            err = "png write failed: " + narrow(path);
-    } while (false);
+            if (FAILED(g_dev->CreateOffscreenPlainSurface(d.Width, d.Height, d.Format, D3DPOOL_SYSTEMMEM,
+                                                          &sys, nullptr))) { err = "CreateOffscreenPlainSurface"; break; }
+            if (FAILED(g_dev->GetRenderTargetData(src, sys))) { err = "GetRenderTargetData"; break; }
+            D3DLOCKED_RECT lr;
+            if (FAILED(sys->LockRect(&lr, nullptr, D3DLOCK_READONLY))) { err = "LockRect"; break; }
+            locked = true;
+            for (UINT y = 0; y < d.Height; y++) {
+                const uint8_t* row = (const uint8_t*)lr.pBits + (size_t)y * lr.Pitch;
+                uint8_t* o = &rgb[(size_t)y * d.Width * 3];
+                for (UINT x = 0; x < d.Width; x++) {
+                    o[x * 3 + 0] = row[x * 4 + 2];
+                    o[x * 3 + 1] = row[x * 4 + 1];
+                    o[x * 3 + 2] = row[x * 4 + 0];
+                }
+            }
+            sys->UnlockRect();
+            locked = false;
+            ok = png_write_rgb(path, (int)d.Width, (int)d.Height, rgb.data());
+            if (!ok)
+                err = "png write failed: " + narrow(path);
+        } while (false);
+    } catch (const std::bad_alloc&) {
+        err = "out of memory";
+    } catch (...) {
+        err = "screenshot capture failed";
+    }
+    if (locked && sys) sys->UnlockRect();
     if (sys) sys->Release();
     if (rt) rt->Release();
     if (bb) bb->Release();
@@ -663,6 +675,7 @@ void frame_from_game_loop()
     present_cut_off(sp); // BUG-1024: after App::Canvas::Tick no Present of this thread is running
     if (fixed(g_fix_taskcut))
         command_tasks_cut_off(sp); // BUG-0966: no console task of this thread is running here either
+    events_cut_off(sp); // BUG-1758: no event dispatch of this thread is running here either
     if ((g_in_frame || g_in_loop_frame) && !g_present_depth)
         frame_cut_off(sp);
     if (!g_dev || g_in_frame || g_in_loop_frame || g_present_depth)
@@ -710,7 +723,7 @@ void set_frame_source_mode(bool loop) { g_frames_mode = loop ? 1 : 0; }
 static HRESULT WINAPI h_SetTransform(IDirect3DDevice9* dev, D3DTRANSFORMSTATETYPE t, const D3DMATRIX* m)
 {
     if (t == D3DTS_VIEW && dev == g_dev && !g_in_frame && !g_present_depth) {
-        g_view_sets++;
+        g_view_sets.fetch_add(1, std::memory_order_relaxed);
         if (!g_view_copied && GetCurrentThreadId() == main_thread_id()) {
             g_view_copied = true;
             drawn_view_take();
@@ -722,7 +735,7 @@ static HRESULT WINAPI h_SetTransform(IDirect3DDevice9* dev, D3DTRANSFORMSTATETYP
 std::string drawn_cam_command(const char* arg)
 {
     bool reset = arg && !strcmp(arg, "reset");
-    return drawn_view_text(reset) + " view_sets=" + std::to_string(g_view_sets) +
+    return drawn_view_text(reset) + " view_sets=" + std::to_string(g_view_sets.load(std::memory_order_relaxed)) +
            (o_SetTransform ? "" : " (SetTransform not hooked)");
 }
 
@@ -750,11 +763,11 @@ static HRESULT WINAPI h_SwapPresent(IDirect3DSwapChain9* sc, const RECT* a, cons
     if (g_present_depth == 0) {
         IDirect3DDevice9* dev = nullptr;
         if (SUCCEEDED(sc->GetDevice(&dev))) {
-            ours = dev == g_dev;
-            if (ours)
-                on_frame_begin_present();
+            ours = (dev == g_dev);
             dev->Release();
         }
+        if (ours)
+            on_frame_begin_present();
     }
     present_enter((uintptr_t)__builtin_frame_address(0));
     if (ours)
@@ -768,8 +781,11 @@ static HRESULT WINAPI h_SwapPresent(IDirect3DSwapChain9* sc, const RECT* a, cons
 
 static HRESULT WINAPI h_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp)
 {
+    if (dev != g_dev)
+        return o_Reset(dev, pp);
     log_pp("device Reset asks for", pp);
     vsync_apply(pp);
+    overlay_cut_off(); // BUG-1756: release any backbuffer left held by an SK_EV_OVERLAY SEH unwind before Reset
     fire(SK_EV_DEVICE_LOST, dev);
     tri_release(); // a state block holds no D3DPOOL_DEFAULT resource, but is made anew after a Reset anyway
     if (g_font)
@@ -790,7 +806,8 @@ static HRESULT WINAPI h_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp)
         ((HRESULT(WINAPI*)(void*))vt(g_font)[17])(g_font); // OnResetDevice
     if (g_font_cjk && SUCCEEDED(hr))
         ((HRESULT(WINAPI*)(void*))vt(g_font_cjk)[17])(g_font_cjk);
-    fire(SK_EV_DEVICE_RESET, dev);
+    if (SUCCEEDED(hr))
+        fire(SK_EV_DEVICE_RESET, dev);
     SKLOG(SK_INFO, "device Reset -> 0x%08lX (%ux%u)", hr, pp ? pp->BackBufferWidth : 0,
           pp ? pp->BackBufferHeight : 0);
     return hr;
@@ -821,19 +838,29 @@ static void hook_device(IDirect3DDevice9* dev)
 static HRESULT WINAPI h_CreateDevice(IDirect3D9* d3d, UINT ad, D3DDEVTYPE t, HWND w, DWORD f,
                                      D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out)
 {
+    HWND cand_hwnd = w ? w : (pp ? pp->hDeviceWindow : nullptr);
+    bool ignore_probe = g_dev && g_hwnd && IsWindow(g_hwnd) && IsWindowVisible(g_hwnd) &&
+                        (!pp || pp->BackBufferWidth < 64 || pp->BackBufferHeight < 64 ||
+                         (cand_hwnd && cand_hwnd != g_hwnd && !IsWindowVisible(cand_hwnd)));
     log_pp("CreateDevice asks for", pp);
-    vsync_apply(pp);
+    if (!ignore_probe)
+        vsync_apply(pp);
     HRESULT hr = o_CreateDevice(d3d, ad, t, w, f, pp, out);
     SKLOG(SK_INFO, "CreateDevice hwnd=%p flags=0x%lX %ux%u windowed=%d -> 0x%08lX", w, f,
           pp ? pp->BackBufferWidth : 0, pp ? pp->BackBufferHeight : 0, pp ? pp->Windowed : -1, hr);
     if (SUCCEEDED(hr) && out && *out) {
+        if (ignore_probe) {
+            SKLOG(SK_INFO, "CreateDevice: ignoring secondary/probe device %p (hwnd=%p %ux%u); keeping g_dev=%p",
+                  (void*)*out, cand_hwnd, pp ? pp->BackBufferWidth : 0, pp ? pp->BackBufferHeight : 0, (void*)g_dev);
+            return hr;
+        }
         g_dev = *out;
         g_last_present_t = now_seconds(); // the frame source fallback counts from here
         if (pp) {
             g_bb_w = pp->BackBufferWidth;
             g_bb_h = pp->BackBufferHeight;
         }
-        g_hwnd = w ? w : (pp ? pp->hDeviceWindow : nullptr);
+        g_hwnd = cand_hwnd;
         focus_attach_window(g_hwnd);
         if (pp)
             borderless_video_mode(pp->Windowed != 0); // BUG-0865

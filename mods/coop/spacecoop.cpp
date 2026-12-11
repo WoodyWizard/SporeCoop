@@ -4,12 +4,16 @@
 #include "player_life.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <limits>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "creations.h"
 #include "game.h"
@@ -286,6 +290,39 @@ static void send(uint8_t kind, const net::Writer& body)
         C.sess->broadcast_reliable(net::MSG_SPACE, w);
     else
         C.sess->send_reliable_to(0, net::MSG_SPACE, w);
+}
+
+static void send_unreliable(uint8_t kind, const net::Writer& body)
+{
+    if (!connected())
+        return;
+    net::Writer w;
+    w.u8(kind);
+    w.u8(C.sess->my_id());
+    w.raw(body.data.data(), body.data.size());
+    if (C.sess->role() == net::Role::Host) {
+        for (const auto& pl : C.sess->players())
+            if (pl.id != 0)
+                C.sess->send_unreliable_to(pl.id, net::MSG_SPACE, w);
+    } else {
+        C.sess->send_unreliable_to(0, net::MSG_SPACE, w);
+    }
+}
+
+static void send_to(uint8_t peer, uint8_t kind, const net::Writer& body)
+{
+    if (!connected())
+        return;
+    net::Writer w;
+    w.u8(kind);
+    w.u8(C.sess->my_id());
+    w.raw(body.data.data(), body.data.size());
+    if (C.sess->role() == net::Role::Host) {
+        if (peer != 0)
+            C.sess->send_reliable_to(peer, net::MSG_SPACE, w);
+    } else {
+        C.sess->send_reliable_to(0, net::MSG_SPACE, w);
+    }
 }
 
 static std::string name(uint8_t id) { return C.sess ? C.sess->name_of(id) : "?"; }
@@ -1046,14 +1083,19 @@ static std::unordered_map<uint32_t, wire::Key3> g_star_species_pending;
 static double g_star_species_last_tick = 0;
 static uint32_t g_star_species_tx, g_star_species_rx, g_star_species_applied;
 
-static void star_species_sync_epoch()
+static std::mutex g_star_gen_mtx; // BUG-1735: protects g_star_species_*, g_star_gen, and worker-thread outbound queues
+static std::atomic<uint32_t> g_cached_world_epoch{0};
+static std::vector<std::pair<uint32_t, wire::Key3>> g_star_species_out_q;
+static std::vector<wire::Key3> g_star_species_want_q;
+static std::vector<spacelogic::StarGenParams> g_star_gen_out_q;
+
+static void star_species_sync_epoch_locked(uint32_t ep)
 {
-    uint32_t ep = spaceext::world_epoch();
-    if (g_star_species_epoch == 0 && ep > 0 && (!g_star_species_cache.empty() || !g_star_species_pending.empty())) {
-        g_star_species_epoch = ep;
-        return;
-    }
     if (ep != g_star_species_epoch) {
+        if (g_star_species_epoch == 0 && ep > 0 && (!g_star_species_cache.empty() || !g_star_species_pending.empty())) {
+            g_star_species_epoch = ep;
+            return;
+        }
         g_star_species_cache.clear();
         g_star_species_pending.clear();
         g_star_species_epoch = ep;
@@ -1077,22 +1119,12 @@ static void send_star_species_to(uint8_t peer, uint32_t star_id, const wire::Key
         return;
     net::Writer body;
     wire::space_planets::StarSpecies{star_id, key}.write(body);
-    net::Writer w;
-    w.u8(kKindStarSpecies);
-    w.u8(C.sess->my_id());
-    w.raw(body.data.data(), body.data.size());
-    C.sess->send_reliable_to(peer, net::MSG_SPACE, w);
+    send_to(peer, kKindStarSpecies, body);
     g_star_species_tx++;
 }
 
-void replay_star_species_to(uint8_t peer)
-{
-    if (!connected() || !g_star_species_fix || C.sess->role() != net::Role::Host || peer == 0)
-        return;
-    star_species_sync_epoch();
-    for (const auto& [sid, k] : g_star_species_cache)
-        send_star_species_to(peer, sid, k);
-}
+static void enqueue_star_species_replay(uint8_t peer);
+void replay_star_species_to(uint8_t peer) { enqueue_star_species_replay(peer); }
 
 static bool apply_star_species(uint32_t star_id, const wire::Key3& key)
 {
@@ -1132,16 +1164,22 @@ void on_star_species(uint8_t origin, uint32_t star_id, const uint32_t key[3])
 {
     if (!g_star_species_fix || !star_id || !key || !key[0])
         return;
-    star_species_sync_epoch();
-    // BUG-1648: Host wins ties if Host already cached a species for this star; otherwise adopt first visitor's species.
-    if (origin != 0 && g_star_species_cache.count(star_id))
-        return;
+    uint32_t ep = spaceext::world_epoch();
     wire::Key3 k;
     memcpy(k.v, key, 12);
-    g_star_species_rx++;
-    if (g_star_species_cache.size() < 2048 || g_star_species_cache.count(star_id))
-        g_star_species_cache[star_id] = k;
-    if (!apply_star_species(star_id, k)) {
+    {
+        std::lock_guard<std::mutex> lk(g_star_gen_mtx);
+        star_species_sync_epoch_locked(ep);
+        // BUG-1648: Host wins ties if Host already cached a species for this star; otherwise adopt first visitor's species.
+        if (origin != 0 && g_star_species_cache.count(star_id))
+            return;
+        g_star_species_rx++;
+        if (g_star_species_cache.size() < 2048 || g_star_species_cache.count(star_id))
+            g_star_species_cache[star_id] = k;
+    }
+    bool applied = apply_star_species(star_id, k);
+    std::lock_guard<std::mutex> lk(g_star_gen_mtx);
+    if (!applied) {
         if (g_star_species_pending.size() < 2048 || g_star_species_pending.count(star_id))
             g_star_species_pending[star_id] = k;
     } else {
@@ -1149,19 +1187,56 @@ void on_star_species(uint8_t origin, uint32_t star_id, const uint32_t key[3])
     }
 }
 
+static void send_star_gen(const spacelogic::StarGenParams& sg);
+
+static void flush_star_worker_queues()
+{
+    std::vector<std::pair<uint32_t, wire::Key3>> sp_out;
+    std::vector<wire::Key3> sp_want;
+    std::vector<spacelogic::StarGenParams> sg_out;
+    {
+        std::lock_guard<std::mutex> lk(g_star_gen_mtx);
+        sp_out.swap(g_star_species_out_q);
+        sp_want.swap(g_star_species_want_q);
+        sg_out.swap(g_star_gen_out_q);
+    }
+    for (const auto& k : sp_want) {
+        creations::want_species({k.v[0], k.v[1], k.v[2]});
+        creations::want_peer_species(k.v);
+    }
+    for (const auto& [sid, k] : sp_out) {
+        send_star_species(sid, k);
+        creations::share_world_species(k.v);
+    }
+    for (const auto& sg : sg_out)
+        send_star_gen(sg);
+}
+
 static void star_species_tick(double now)
 {
+    g_cached_world_epoch.store(spaceext::world_epoch(), std::memory_order_relaxed);
+    flush_star_worker_queues();
     if (now - g_star_species_last_tick < 1.0)
         return;
     g_star_species_last_tick = now;
-    star_species_sync_epoch();
-    if (!g_star_species_fix || !connected() || !in_space() || g_star_species_pending.empty())
-        return;
-    for (auto it = g_star_species_pending.begin(); it != g_star_species_pending.end();) {
-        if (apply_star_species(it->first, it->second))
-            it = g_star_species_pending.erase(it);
-        else
-            ++it;
+    uint32_t ep = spaceext::world_epoch();
+    std::vector<std::pair<uint32_t, wire::Key3>> pending_copy;
+    {
+        std::lock_guard<std::mutex> lk(g_star_gen_mtx);
+        star_species_sync_epoch_locked(ep);
+        if (!g_star_species_fix || !connected() || !in_space() || g_star_species_pending.empty())
+            return;
+        pending_copy.assign(g_star_species_pending.begin(), g_star_species_pending.end());
+    }
+    std::vector<uint32_t> done;
+    for (const auto& [sid, k] : pending_copy) {
+        if (apply_star_species(sid, k))
+            done.push_back(sid);
+    }
+    if (!done.empty()) {
+        std::lock_guard<std::mutex> lk(g_star_gen_mtx);
+        for (uint32_t sid : done)
+            g_star_species_pending.erase(sid);
     }
 }
 
@@ -1177,8 +1252,10 @@ static void* SK_THISCALL h_SpeciesProfile(void* star)
     if (!g.in_profile++)
         g.profile_sp = sp;
 
+    bool on_main = game::on_main();
     bool guest_active = g_star_species_fix && connected() && in_space() && C.sess->role() == net::Role::Client;
     bool host_active = g_star_species_fix && connected() && in_space() && C.sess->role() == net::Role::Host;
+    uint32_t ep = on_main ? spaceext::world_epoch() : g_cached_world_epoch.load(std::memory_order_relaxed);
     uint32_t star_id = 0, tech = 0;
     if ((guest_active || host_active) && star && !IsBadReadPtr(star, 0x84)) {
         star_id = F<uint32_t>(star, 0x70);
@@ -1186,26 +1263,44 @@ static void* SK_THISCALL h_SpeciesProfile(void* star)
     }
 
     if (guest_active && star_id) {
-        star_species_sync_epoch();
-        auto it = g_star_species_cache.find(star_id);
-        if (it != g_star_species_cache.end()) {
-            const wire::Key3& want = it->second;
-            void* prof = game::species_by_key({want.v[0], want.v[1], want.v[2]});
+        wire::Key3 want{};
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lk(g_star_gen_mtx);
+            star_species_sync_epoch_locked(ep);
+            auto it = g_star_species_cache.find(star_id);
+            if (it != g_star_species_cache.end()) {
+                want = it->second;
+                found = true;
+            }
+        }
+        if (found) {
+            void* prof = on_main ? game::species_by_key({want.v[0], want.v[1], want.v[2]}) : nullptr;
             if (prof && !IsBadWritePtr((uint8_t*)star + 0x74, 0x10)) {
                 memcpy((uint8_t*)star + 0x74, want.v, 12);
                 F<void*>(star, 0x80) = prof;
             } else if (!prof) {
-                creations::want_species({want.v[0], want.v[1], want.v[2]});
-                creations::want_peer_species(want.v);
+                if (on_main) {
+                    creations::want_species({want.v[0], want.v[1], want.v[2]});
+                    creations::want_peer_species(want.v);
+                }
+                std::lock_guard<std::mutex> lk(g_star_gen_mtx);
+                if (!on_main && g_star_species_want_q.size() < 256)
+                    g_star_species_want_q.push_back(want);
                 if (g_star_species_pending.size() < 2048 || g_star_species_pending.count(star_id))
                     g_star_species_pending[star_id] = want;
             }
         } else if (tech >= 2 && tech <= 5) {
             wire::Key3 cur;
             memcpy(cur.v, (uint8_t*)star + 0x74, 12);
-            if (cur.v[0] && !game::species_by_key({cur.v[0], cur.v[1], cur.v[2]})) {
-                creations::want_species({cur.v[0], cur.v[1], cur.v[2]});
-                creations::want_peer_species(cur.v);
+            if (cur.v[0] && (!on_main || !game::species_by_key({cur.v[0], cur.v[1], cur.v[2]}))) {
+                if (on_main) {
+                    creations::want_species({cur.v[0], cur.v[1], cur.v[2]});
+                    creations::want_peer_species(cur.v);
+                }
+                std::lock_guard<std::mutex> lk(g_star_gen_mtx);
+                if (!on_main && g_star_species_want_q.size() < 256)
+                    g_star_species_want_q.push_back(cur);
                 if (g_star_species_pending.size() < 2048 || g_star_species_pending.count(star_id))
                     g_star_species_pending[star_id] = cur;
             }
@@ -1218,12 +1313,20 @@ static void* SK_THISCALL h_SpeciesProfile(void* star)
         wire::Key3 k;
         memcpy(k.v, (uint8_t*)star + 0x74, 12);
         if (k.v[0]) {
-            star_species_sync_epoch();
-            auto it = g_star_species_cache.find(star_id);
-            bool should_broadcast = (it == g_star_species_cache.end() && g_star_species_cache.size() < 2048) ||
-                                    (host_active && it != g_star_species_cache.end() && it->second != k);
-            if (should_broadcast) {
-                g_star_species_cache[star_id] = k;
+            bool should_broadcast = false;
+            {
+                std::lock_guard<std::mutex> lk(g_star_gen_mtx);
+                star_species_sync_epoch_locked(ep);
+                auto it = g_star_species_cache.find(star_id);
+                should_broadcast = (it == g_star_species_cache.end() && g_star_species_cache.size() < 2048) ||
+                                   (host_active && it != g_star_species_cache.end() && it->second != k);
+                if (should_broadcast) {
+                    g_star_species_cache[star_id] = k;
+                    if (!on_main && g_star_species_out_q.size() < 256)
+                        g_star_species_out_q.emplace_back(star_id, k);
+                }
+            }
+            if (should_broadcast && on_main) {
                 send_star_species(star_id, k);
                 creations::share_world_species(k.v);
             }
@@ -1307,23 +1410,12 @@ static void send_star_gen_to(uint8_t peer, const spacelogic::StarGenParams& sg)
     net::Writer body;
     wire::space_planets::StarGen msg{sg.star, sg.flags, {sg.tpl[0], sg.tpl[1], sg.tpl[2]}};
     msg.write(body);
-    net::Writer w;
-    w.u8(kKindStarGen);
-    w.u8(C.sess->my_id());
-    w.raw(body.data.data(), body.data.size());
-    C.sess->send_reliable_to(peer, net::MSG_SPACE, w);
+    send_to(peer, kKindStarGen, body);
     g_star_gen_tx++;
 }
 
-static void replay_star_gen_to(uint8_t peer)
-{
-    if (!connected() || !g_star_gen_sync_fix || C.sess->role() != net::Role::Host || peer == 0)
-        return;
-    uint32_t ep = spaceext::world_epoch();
-    g_star_gen.sync_epoch(ep);
-    for (const auto& [sid, sg] : g_star_gen.entries)
-        send_star_gen_to(peer, sg);
-}
+static void enqueue_star_gen_replay(uint8_t peer);
+static void replay_star_gen_to(uint8_t peer) { enqueue_star_gen_replay(peer); }
 
 void on_star_gen(uint8_t origin, uint32_t star, uint8_t flags, const uint32_t tpl[3])
 {
@@ -1331,7 +1423,12 @@ void on_star_gen(uint8_t origin, uint32_t star, uint8_t flags, const uint32_t tp
         return;
     spacelogic::StarGenParams sg{star, (uint8_t)(flags & 3u), {tpl[0], tpl[1], tpl[2]}};
     g_star_gen_rx++;
-    if (g_star_gen.note(spaceext::world_epoch(), sg))
+    bool noted = false;
+    {
+        std::lock_guard<std::mutex> lk(g_star_gen_mtx);
+        noted = g_star_gen.note(spaceext::world_epoch(), sg);
+    }
+    if (noted)
         H->log(M, SK_INFO, "space: cached peer %u star gen params for %08X (flags=0x%X tpl=[%08X %08X %08X], BUG-1614)",
                origin, star, sg.flags, sg.tpl[0], sg.tpl[1], sg.tpl[2]);
 }
@@ -1487,17 +1584,23 @@ static void SK_THISCALL h_RequirePlanets(void* sm, void* star, void* p3)
     uint32_t tpl[3] = {0, 0, 0};
     void* eff_p3 = p3;
     bool applied_from_peer = false;
+    bool on_main = game::on_main();
+    uint32_t cur_ep = on_main ? spaceext::world_epoch() : g_cached_world_epoch.load(std::memory_order_relaxed);
     if (p3 && !IsBadReadPtr(p3, 12)) {
         memcpy(tpl, p3, 12);
     } else if (g_star_gen_sync_fix && connected() && in_space()) {
-        uint32_t ep = spaceext::world_epoch();
-        // SP-14: promote pre-Space-entry K_STAR_GEN replay (received while epoch == 0) onto the new Space epoch.
-        if (g_star_gen.epoch == 0 && ep > 0 && !g_star_gen.entries.empty())
-            g_star_gen.epoch = ep;
         uint32_t synced_flags = flags0;
         uint32_t synced_tpl[3] = {0, 0, 0};
         bool use_tpl = false;
-        if (g_star_gen.apply_to_call(ep, star_id, false, synced_flags, synced_tpl, use_tpl)) {
+        bool applied = false;
+        {
+            std::lock_guard<std::mutex> lk(g_star_gen_mtx);
+            // SP-14: promote pre-Space-entry K_STAR_GEN replay (received while epoch == 0) onto the new Space epoch.
+            if (g_star_gen.epoch == 0 && cur_ep > 0 && !g_star_gen.entries.empty())
+                g_star_gen.epoch = cur_ep;
+            applied = g_star_gen.apply_to_call(cur_ep, star_id, false, synced_flags, synced_tpl, use_tpl);
+        }
+        if (applied) {
             if (!IsBadWritePtr((uint8_t*)star + 0x5C, 4))
                 F<uint32_t>(star, 0x5C) = synced_flags;
             flags0 = synced_flags;
@@ -1523,13 +1626,20 @@ static void SK_THISCALL h_RequirePlanets(void* sm, void* star, void* p3)
     g_planets_seeded++;
     bool has_p3 = (p3 && !IsBadReadPtr(p3, 12));
     bool cleared_1000 = ((flags0 & 0x1000u) == 0);
-    // SP-14: send K_STAR_GEN whenever p3 is supplied OR bit 0x1000 was cleared without p3.
+    // SP-14 / BUG-1735: record K_STAR_GEN under mutex; flush outbound send on main thread if off-main.
     if (g_star_gen_sync_fix && connected() && in_space() && !applied_from_peer && (has_p3 || cleared_1000) &&
         F<uint8_t>(star, 0xAC) > 0) {
         uint8_t sg_flags = (uint8_t)((has_p3 ? 1u : 0u) | ((flags0 & 0x1000u) ? 2u : 0u));
         spacelogic::StarGenParams sg{star_id, sg_flags,
                                      {has_p3 ? tpl[0] : 0u, has_p3 ? tpl[1] : 0u, has_p3 ? tpl[2] : 0u}};
-        if (g_star_gen.note(spaceext::world_epoch(), sg))
+        bool noted = false;
+        {
+            std::lock_guard<std::mutex> lk(g_star_gen_mtx);
+            noted = g_star_gen.note(cur_ep, sg);
+            if (noted && !on_main && g_star_gen_out_q.size() < 256)
+                g_star_gen_out_q.push_back(sg);
+        }
+        if (noted && on_main)
             send_star_gen(sg);
     }
     H->log(M, SK_INFO,
@@ -2185,6 +2295,9 @@ static void tut_sync_apply_guest()
 {
     if (!g_tut_host_valid)
         return;
+    // BUG-1731: In Space Together, Host also accepts Guest tutorial unlocks; in Space Rivals, Host stays authoritative.
+    if (spaceext::is_host() && space_rivals_active())
+        return;
     spacelogic::TutorialState st;
     bool has_mm = false, has_inv = false;
     read_tutorial_state(st, has_mm, has_inv);
@@ -2567,6 +2680,110 @@ static void send_terra_rec(uint32_t planet, const TerraVals& t)
     send(K_TERRA_REC, w);
     g_terra_resent++;
 }
+static void send_terra_rec_to(uint8_t peer, uint32_t planet, const TerraVals& t)
+{
+    net::Writer w;
+    wire::space_core::TerraRec{planet | 0x40000000u, {t.v[0], t.v[1], t.v[2]}}.write(w);
+    send_to(peer, K_TERRA_REC, w);
+    g_terra_resent++;
+}
+
+// BUG-1736: Consolidated, deduplicated, paced per-peer unicast replay queue for K_STAR_SPECIES, K_STAR_GEN,
+// and K_TERRA_REC on guest join/rejoin so 3-4p joins never burst thousands of reliable packets synchronously.
+struct PeerReplayState {
+    std::deque<std::pair<uint32_t, wire::Key3>> species;
+    std::deque<spacelogic::StarGenParams> star_gen;
+    std::deque<std::pair<uint32_t, TerraVals>> terra;
+    bool species_queued = false;
+    bool star_gen_queued = false;
+    bool terra_queued = false;
+};
+static std::unordered_map<uint8_t, PeerReplayState> g_peer_replay;
+static double g_peer_replay_last = 0.0;
+
+static void enqueue_star_species_replay(uint8_t peer)
+{
+    if (!connected() || !g_star_species_fix || C.sess->role() != net::Role::Host || peer == 0)
+        return;
+    auto& pr = g_peer_replay[peer];
+    if (pr.species_queued)
+        return;
+    pr.species_queued = true;
+    uint32_t ep = spaceext::world_epoch();
+    std::lock_guard<std::mutex> lk(g_star_gen_mtx);
+    star_species_sync_epoch_locked(ep);
+    for (const auto& [sid, k] : g_star_species_cache)
+        pr.species.emplace_back(sid, k);
+}
+
+static void enqueue_star_gen_replay(uint8_t peer)
+{
+    if (!connected() || !g_star_gen_sync_fix || C.sess->role() != net::Role::Host || peer == 0)
+        return;
+    auto& pr = g_peer_replay[peer];
+    if (pr.star_gen_queued)
+        return;
+    pr.star_gen_queued = true;
+    uint32_t ep = spaceext::world_epoch();
+    std::lock_guard<std::mutex> lk(g_star_gen_mtx);
+    g_star_gen.sync_epoch(ep);
+    for (const auto& [sid, sg] : g_star_gen.entries)
+        pr.star_gen.push_back(sg);
+}
+
+static void enqueue_terra_replay(uint8_t peer, uint32_t star_only)
+{
+    if (!connected() || !g_terra_late_fix || C.sess->role() != net::Role::Host || peer == 0)
+        return;
+    auto& pr = g_peer_replay[peer];
+    if (!star_only) {
+        if (pr.terra_queued)
+            return;
+        pr.terra_queued = true;
+    }
+    for (const auto& [id, t] : g_terra_kept)
+        if (!star_only || (id & 0xFFFFFFu) == star_only)
+            pr.terra.emplace_back(id, t);
+}
+
+static void peer_replay_tick(double now)
+{
+    if (!connected() || C.sess->role() != net::Role::Host || g_peer_replay.empty())
+        return;
+    if (now - g_peer_replay_last < 0.1)
+        return;
+    g_peer_replay_last = now;
+    std::unordered_set<uint8_t> alive_peers;
+    for (const auto& pl : C.sess->players())
+        if (pl.id != 0)
+            alive_peers.insert(pl.id);
+    for (auto it = g_peer_replay.begin(); it != g_peer_replay.end();) {
+        uint8_t peer = it->first;
+        if (!alive_peers.count(peer)) {
+            it = g_peer_replay.erase(it);
+            continue;
+        }
+        auto& pr = it->second;
+        if (C.sess->pending_to(peer) < 256u * 1024u) {
+            for (int i = 0; i < 4 && !pr.star_gen.empty(); i++) {
+                send_star_gen_to(peer, pr.star_gen.front());
+                pr.star_gen.pop_front();
+            }
+            for (int i = 0; i < 4 && !pr.terra.empty(); i++) {
+                auto [pid, tv] = pr.terra.front();
+                pr.terra.pop_front();
+                send_terra_rec_to(peer, pid, tv);
+            }
+            for (int i = 0; i < 8 && !pr.species.empty(); i++) {
+                auto [sid, k] = pr.species.front();
+                pr.species.pop_front();
+                send_star_species_to(peer, sid, k);
+            }
+        }
+        ++it;
+    }
+}
+
 // BUG-1155: pending records once the planet exists here; the host's kept records for a partner that joins (all) or
 // enters a star system (that star's)
 static void terra_late_tick(double now)
@@ -2579,6 +2796,7 @@ static void terra_late_tick(double now)
         g_terra_kept.clear();
         g_terra_pending.clear();
         g_terra_partner_star.clear();
+        g_peer_replay.clear();
         g_terra_epoch = ep;
     }
     if (!g_terra_late_fix || !connected())
@@ -2602,25 +2820,39 @@ static void terra_late_tick(double now)
         bool joined = it == g_terra_partner_star.end();
         if (!joined && it->second == s)
             continue;
-        for (auto& [id, t] : g_terra_kept)
-            if (joined || (s && (id & 0xFFFFFFu) == s))
-                send_terra_rec(id, t);
-        if (joined && g_star_gen_sync_fix)
-            replay_star_gen_to(p.id);
-        if (joined && g_star_species_fix)
-            replay_star_species_to(p.id);
+        if (joined) {
+            enqueue_terra_replay(p.id, 0);
+            if (g_star_gen_sync_fix)
+                replay_star_gen_to(p.id);
+            if (g_star_species_fix)
+                replay_star_species_to(p.id);
+        } else if (s) {
+            enqueue_terra_replay(p.id, s);
+        }
         if (s && g_star_species_fix && in_space()) {
-            star_species_sync_epoch();
-            auto sp_it = g_star_species_cache.find(s);
-            if (sp_it != g_star_species_cache.end()) {
-                send_star_species_to(p.id, s, sp_it->second);
+            wire::Key3 cached{};
+            bool have_cached = false;
+            {
+                std::lock_guard<std::mutex> lk(g_star_gen_mtx);
+                star_species_sync_epoch_locked(ep);
+                auto sp_it = g_star_species_cache.find(s);
+                if (sp_it != g_star_species_cache.end()) {
+                    cached = sp_it->second;
+                    have_cached = true;
+                }
+            }
+            if (have_cached) {
+                send_star_species_to(p.id, s, cached);
             } else if (void* sr = star_record(s); sr && !IsBadReadPtr(sr, 0x84)) {
                 uint32_t tech = F<uint32_t>(sr, 0x4C);
                 wire::Key3 k;
                 memcpy(k.v, (uint8_t*)sr + 0x74, 12);
                 if (tech >= 2 && tech <= 5 && k.v[0]) {
-                    if (g_star_species_cache.size() < 2048)
-                        g_star_species_cache[s] = k;
+                    {
+                        std::lock_guard<std::mutex> lk(g_star_gen_mtx);
+                        if (g_star_species_cache.size() < 2048)
+                            g_star_species_cache[s] = k;
+                    }
                     send_star_species_to(p.id, s, k);
                     creations::share_world_species(k.v);
                 }
@@ -2671,6 +2903,24 @@ static PlaceBldg_t o_PlaceBldg;
 static PlaceUber_t o_PlaceUber;
 static uintptr_t a_TerrainActive, a_StartGenesis, a_StartMonolith, a_SpaceGamePtr;
 static void* g_tool_listener;
+static uintptr_t a_MsgMgr;
+static bool g_probing_tool_listener = false;
+CALL_GUARD("spacecoop.probing_tool_listener", g_probing_tool_listener);
+static uint32_t g_tool_listener_probed_epoch = 0;
+static spacelogic::EpochSet g_pending_busters; // BUG-1731: off-planet SW_BUSTER_FIN for ungenerated planets / Editor visits
+constexpr size_t kPendingBustersMax = 64;
+
+static void probe_tool_listener()
+{
+    if (g_tool_listener || !in_space() || !a_MsgMgr || !o_ToolMsg)
+        return;
+    void* mm = cdecl_call<void*>(a_MsgMgr);
+    if (!mm)
+        return;
+    uint32_t dummy[12] = {};
+    callguard::Hold probe(g_probing_tool_listener);
+    vcall<void>(mm, 0x14 / 4, kMsgSculpt, (void*)dummy, (void*)nullptr); // MessageSend -> captures g_tool_listener safely
+}
 static int g_tool_hit_depth;  // inside a hit of the player's own tool
 CALL_GUARD_DEPTH("spacecoop.tool_hit_depth", g_tool_hit_depth); // BUG-1047
 static bool g_applying_world_tool = false;
@@ -2786,8 +3036,8 @@ static uint32_t active_planet_id_now();
 static int SK_THISCALL h_CombatantDamage(void* combat, float dmg, uint32_t pol, int type, const float* dir,
                                          void* attacker)
 {
-    if (in_space() && connected() && squadron::replaying_player_fx())
-        return 0; // cosmetic partner FX never deals local damage
+    if (in_space() && connected() && !g_applying_combat && squadron::is_cosmetic_player_fx_hit(attacker))
+        return 0; // BUG-1668 / BUG-1730: cosmetic partner weapon FX (incl. deferred projectiles/AoE/beams) never deals local damage
     int ret = o_CombatantDamage(combat, dmg, pol, type, dir, attacker);
     if (!g_world_combat_fix || g_applying_combat || !in_space() || !connected() || !(dmg > 0.f) || !std::isfinite(dmg))
         return ret;
@@ -3320,6 +3570,7 @@ static void __cdecl h_PlaceUber(uint32_t prop_id, const float* pos)
 
 static void apply_place_obj_now(const QueuedPlaceObj& q)
 {
+    callguard::Depth ra(spaceext::remote_action_depth());
     callguard::Hold guard(g_applying_world_tool);
     if (q.op == PO_BUILDING && o_PlaceBldg) {
         o_PlaceBldg(q.prop_id, q.pos, q.scale);
@@ -3329,7 +3580,11 @@ static void apply_place_obj_now(const QueuedPlaceObj& q)
         }
     } else if (q.op == PO_UBER_TURRET && o_PlaceUber) {
         o_PlaceUber(q.prop_id, q.pos);
-    } else if (q.op == PO_TERRAIN_STAMP && o_ToolMsg && g_tool_listener) {
+    } else if (q.op == PO_TERRAIN_STAMP && o_ToolMsg) {
+        if (!g_tool_listener)
+            probe_tool_listener();
+        if (!g_tool_listener)
+            return;
         uint8_t xf[0x38];
         memcpy(xf, q.xf, sizeof xf);
         uint32_t m[11] = {};
@@ -3340,7 +3595,11 @@ static void apply_place_obj_now(const QueuedPlaceObj& q)
     } else if (q.op == PO_SANCTUARY) {
         if (void* rec = active_planet_record(); rec && skg::readable(rec, 0x30))
             F<uint32_t>(rec, 0x2C) |= 0x800u;
-        if (o_ToolMsg && g_tool_listener) {
+        if (o_ToolMsg) {
+            if (!g_tool_listener)
+                probe_tool_listener();
+            if (!g_tool_listener)
+                return;
             uint8_t xf[0x38];
             memcpy(xf, q.xf, sizeof xf);
             uint32_t m[11] = {};
@@ -3356,6 +3615,26 @@ static void world_tools_tick()
 {
     if (!in_space() || !connected())
         return;
+    uint32_t ep = spaceext::world_epoch();
+    // BUG-1731: proactively resolve SpaceToolListener once per Space world epoch so partners who
+    // have not used a tool locally still receive PO_TERRAIN_STAMP, PO_SANCTUARY, SW_BUSTER, TFX_SUPERSIZER.
+    if (!g_tool_listener && ep && g_tool_listener_probed_epoch != ep) {
+        g_tool_listener_probed_epoch = ep;
+        defer_world_op([]() { probe_tool_listener(); });
+    }
+    // BUG-1731: drain queued off-planet SW_BUSTER_FIN destructions once planet records exist / back in Space.
+    if (!g_pending_busters.empty()) {
+        g_pending_busters.drop_if_stale(ep);
+        for (auto it = g_pending_busters.items.begin(); it != g_pending_busters.items.end();) {
+            void* rec = planet_record_checked(*it);
+            if (rec && skg::readable(rec, 0x30)) {
+                F<uint32_t>(rec, 0x2C) |= 0x4u;
+                it = g_pending_busters.items.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
     uint32_t pid = active_planet_id_now();
     if (!pid || !a_Context || cdecl_call<int>(a_Context) != 0)
         return;
@@ -3397,6 +3676,8 @@ static uint32_t sculpt_place()
 static bool SK_THISCALL h_ToolMsg(void* self, uint32_t msg, uint32_t* m)
 {
     g_tool_listener = self;
+    if (g_probing_tool_listener)
+        return false; // BUG-1731: proactive SpaceToolListener discovery without running o_ToolMsg
     if (msg == kMsgSculpt && !g_applying && m && !IsBadReadPtr(m, 0x2C)) {
         const uint8_t* xf = (const uint8_t*)(uintptr_t)m[10];
         if (xf && !IsBadReadPtr(xf, 0x38)) {
@@ -3650,17 +3931,28 @@ static void apply_sculpt(uint32_t place, uint32_t effect, const uint8_t xf_in[0x
 static void apply_colour(uint32_t place, int ramp, uint32_t a, uint32_t b)
 {
     g_colour_got++;
-    if (terrain_hold_if_away(place, true, (uint32_t)ramp, a, b, nullptr))
+    // BUG-1734: reject out-of-range SetColors arguments (ramp 0..64 or -1, colour indices 0..15 or -1).
+    uint32_t ur = (uint32_t)ramp;
+    if ((ur != 0xFFFFFFFFu && ur > 64u) || (a != 0xFFFFFFFFu && a >= 16u) || (b != 0xFFFFFFFFu && b >= 16u))
+        return;
+    if (terrain_hold_if_away(place, true, ur, a, b, nullptr))
         return;
     uint32_t mine = C.my_place ? C.my_place() : 0;
-    void* t = active_terrain();
-    if (mine != place || !in_space() || !o_SetColors || !t)
+    if (mine != place || !in_space() || !o_SetColors || !active_terrain())
         return;
-    {
-        callguard::Hold applying(g_applying);
-        o_SetColors(t, ramp, a, b);
-    }
-    g_colour_applied++;
+    // BUG-1735: defer o_SetColors out of Present onto the game's main loop with world_epoch check.
+    defer_world_op([place, ramp, a, b]() {
+        uint32_t now_place = C.my_place ? C.my_place() : 0;
+        void* t = active_terrain();
+        if (now_place != place || !in_space() || !o_SetColors || !t)
+            return;
+        {
+            callguard::Depth ra(spaceext::remote_action_depth());
+            callguard::Hold applying(g_applying);
+            o_SetColors(t, ramp, a, b);
+        }
+        g_colour_applied++;
+    });
 }
 
 static std::string colours_text()
@@ -3850,7 +4142,17 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     if (host) { // relay to the other guests
         net::Writer w;
         w.raw(body, body_n);
-        C.sess->broadcast_reliable(net::MSG_SPACE, w, from);
+        // BUG-1730 / BUG-1736: relay ephemeral WC_PLAYER_FX and non-empty K_ESCORT_STATE poses unreliably
+        // so cosmetic weapon fire and escort telemetry never bloat the reliable queue.
+        bool unrel = (kind == K_WORLD_COMBAT && body_n >= 3 && body[2] == WC_PLAYER_FX) ||
+                     (kind == K_ESCORT_STATE && body_n >= 7 && body[6] > 0);
+        if (unrel) {
+            for (const auto& pl : C.sess->players())
+                if (pl.id != 0 && pl.id != from)
+                    C.sess->send_unreliable_to(pl.id, net::MSG_SPACE, w);
+        } else {
+            C.sess->broadcast_reliable(net::MSG_SPACE, w, from);
+        }
     }
     if (origin == C.sess->my_id())
         return;
@@ -4019,15 +4321,15 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             on_terra_rec(msg.place, msg.v);
         break;
     }
-    case K_SCULPT: { // BUG-0763
+    case K_SCULPT: { // BUG-0763 / BUG-1734
         wire::space_core::Sculpt msg;
-        if (msg.read(r))
+        if (msg.read(r) && spacelogic::finite_transform(msg.xf))
             apply_sculpt(msg.place, msg.effect, msg.xf);
         break;
     }
-    case K_COLOUR: { // BUG-0763
+    case K_COLOUR: { // BUG-0763 / BUG-1734
         wire::space_core::Colour msg;
-        if (msg.read(r))
+        if (msg.read(r) && spacelogic::is_valid_planet_colour(msg.ramp, msg.a, msg.b))
             apply_colour(msg.place, (int)msg.ramp, msg.a, msg.b);
         break;
     }
@@ -4094,20 +4396,27 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 });
             }
         } else if (op == SW_BUSTER_DET || op == SW_BUSTER_FIN) {
-            if (cur_pid == pid && o_ToolMsg && g_tool_listener) {
+            if (cur_pid == pid && o_ToolMsg) {
                 defer_world_op([pid, op]() {
-                    if (!a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid || !o_ToolMsg ||
-                        !g_tool_listener)
+                    if (!a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid || !o_ToolMsg)
                         return;
+                    if (!g_tool_listener)
+                        probe_tool_listener();
+                    if (!g_tool_listener)
+                        return;
+                    callguard::Depth ra(spaceext::remote_action_depth());
                     callguard::Hold guard(g_applying_world_tool);
                     callguard::Hold app(g_applying);
                     uint32_t dummy[11] = {};
                     o_ToolMsg(g_tool_listener, op == SW_BUSTER_DET ? kMsgBusterDetonate : kMsgBusterFinish, dummy);
                 });
             } else if (op == SW_BUSTER_FIN) {
-                void* rec = planet_record_checked(pid);
+                void* rec = in_space() ? planet_record_checked(pid) : nullptr;
                 if (rec && skg::readable(rec, 0x30))
                     F<uint32_t>(rec, 0x2C) |= 0x4u; // mark planet destroyed off-planet
+                else
+                    // BUG-1731: queue off-planet SW_BUSTER_FIN in bounded EpochSet until star planets exist / back in Space.
+                    g_pending_busters.insert(spaceext::world_epoch(), pid, kPendingBustersMax);
             }
         } else if (op == SW_MONOLITH) {
             void* star = star_record(pid & 0xFFFFFFu);
@@ -4209,9 +4518,13 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                     return;
                 void* pup = squadron::puppet_of(origin);
                 void* att = (pup && skg::readable(pup, kCombat + 0x40)) ? (uint8_t*)pup + kCombat : nullptr;
+                uint32_t vpol = skg::readable(target, 0x34) ? F<uint32_t>(target, 0x30) : 0xFFFFFFFFu;
+                uint32_t apol = spacelogic::remote_attack_pol(space_rivals_active(), player_pol(),
+                                                              spaceallies::mirror_pol_of(origin), vpol);
                 g_wc_rx++;
+                callguard::Depth ra(spaceext::remote_action_depth());
                 callguard::Hold cg(g_applying_combat);
-                skg::vcall<int>(tc, 0x18 / 4, dmg, player_pol(), type, dir.data(), att);
+                skg::vcall<int>(tc, 0x18 / 4, dmg, apol, type, dir.data(), att);
             });
         } else if (op == WC_DESTROY_CITY) {
             uint32_t pid = r.u32(), noun = r.u32();
@@ -4224,16 +4537,22 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
             if (cur_pid != pid)
                 break;
-            defer_world_op([pid, pos, apol, is_pl]() {
+            defer_world_op([origin, pid, pos, apol, is_pl]() {
                 if (!g_world_combat_fix || !a_DestroyCity || !a_Context || cdecl_call<int>(a_Context) != 0 ||
                     active_planet_id_now() != pid || spacerivals::is_protected_homeworld_planet(pid))
                     return;
                 void* hl = active_high_lod();
                 void* city = game::find_object(spacelogic::kCityNoun, pos, 25.f);
                 if (hl && city) {
+                    uint32_t cpol = skg::readable(city, 0x34) ? F<uint32_t>(city, 0x30) : 0xFFFFFFFFu;
+                    uint32_t eff_pol =
+                        is_pl ? spacelogic::remote_attack_pol(space_rivals_active(), player_pol(),
+                                                              spaceallies::mirror_pol_of(origin), cpol)
+                              : apol;
                     g_wc_rx++;
+                    callguard::Depth ra(spaceext::remote_action_depth());
                     callguard::Hold cg(g_applying_combat);
-                    thiscall<void>(a_DestroyCity, hl, city, is_pl ? player_pol() : apol);
+                    thiscall<void>(a_DestroyCity, hl, city, eff_pol);
                 }
             });
         } else if (op == WC_COLONY_OP) {
@@ -4241,15 +4560,21 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             net::Vec3 pos{r.f32(), r.f32(), r.f32()};
             if (!r.ok() || !pid || !spacelogic::is_valid_colony_op(msg, noun) || !net::finite3(&pos.x))
                 break;
+            // BUG-1734: WC_COLONY_OP is Space Together only (shared colonies); never allow rivals to sell/demolish
+            // or destroy halls on a victim's colony, and never touch protected homeworlds.
+            if (space_rivals_active() || spacerivals::is_protected_homeworld_planet(pid))
+                break;
             uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
             if (cur_pid != pid)
                 break;
             defer_world_op([pid, msg, noun, pos]() {
-                if (!g_world_combat_fix || !a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid)
+                if (!g_world_combat_fix || space_rivals_active() || spacerivals::is_protected_homeworld_planet(pid) ||
+                    !a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid)
+                    return;
+                uint32_t mp = player_pol();
+                if (mp == 0 || mp == 0xFFFFFFFFu)
                     return;
                 if (msg == spacelogic::kColonyOpDemolish) {
-                    if (spacerivals::is_protected_homeworld_planet(pid))
-                        return;
                     void* city = nullptr;
                     if (noun == spacelogic::kCityNoun) {
                         city = game::find_object(spacelogic::kCityNoun, pos, 25.f);
@@ -4261,17 +4586,19 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                         if (!city)
                             city = game::find_object(spacelogic::kCityNoun, pos, 25.f);
                     }
-                    if (city) {
+                    if (city && skg::readable(city, 0x34) && F<uint32_t>(city, 0x30) == mp) {
                         g_wc_rx++;
+                        callguard::Depth ra(spaceext::remote_action_depth());
                         callguard::Hold cg(g_applying_combat);
                         game::destroy_instance(city);
                     }
                     return;
                 }
                 void* target = game::find_object(noun, pos, 15.f);
-                if (!target)
+                if (!target || !skg::readable(target, 0x34) || F<uint32_t>(target, 0x30) != mp)
                     return;
                 g_wc_rx++;
+                callguard::Depth ra(spaceext::remote_action_depth());
                 callguard::Hold cg(g_applying_combat);
                 if (msg == spacelogic::kColonyOpRepairHall) {
                     void* tc = (uint8_t*)target + 0x120;
@@ -4372,17 +4699,47 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             net::Vec3 pos{r.f32(), r.f32(), r.f32()};
             if (!r.ok() || !pid || !spacelogic::is_abductable_noun(noun) || !net::finite3(&pos.x))
                 break;
+            // BUG-1734: protect homeworlds and enforce Space Rivals ownership/war rules on TFX_ABDUCT.
+            if (spacerivals::is_protected_homeworld_planet(pid))
+                break;
+            if (space_rivals_active()) {
+                void* sr = star_record(pid & 0xFFFFFFu);
+                uint32_t owner = (sr && skg::readable(sr, 0x58)) ? F<uint32_t>(sr, 0x54) : 0xFFFFFFFFu;
+                uint32_t mp = player_pol();
+                bool at_war = spaceext::relation(C.sess->my_id(), origin) == spaceext::Relation::War;
+                if (owner == mp && !at_war)
+                    break;
+            }
             uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
             if (cur_pid != pid)
                 break;
-            defer_world_op([pid, noun, pos]() {
-                if (!g_tools_sync_fix || !a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid)
+            defer_world_op([origin, pid, noun, pos]() {
+                if (!g_tools_sync_fix || spacerivals::is_protected_homeworld_planet(pid) || !a_Context ||
+                    cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid)
                     return;
+                if (space_rivals_active()) {
+                    void* sr = star_record(pid & 0xFFFFFFu);
+                    uint32_t owner = (sr && skg::readable(sr, 0x58)) ? F<uint32_t>(sr, 0x54) : 0xFFFFFFFFu;
+                    if (owner == player_pol() &&
+                        spaceext::relation(C.sess->my_id(), origin) != spaceext::Relation::War)
+                        return;
+                }
                 if (void* target = game::find_object(noun, pos, 10.f)) {
+                    callguard::Depth ra(spaceext::remote_action_depth());
                     callguard::Hold g(g_applying_tool_fx);
                     game::destroy_instance(target);
                 }
             });
+        } else if (op == TFX_DROP_CARGO) {
+            uint32_t pid = r.u32();
+            float pos[3] = {r.f32(), r.f32(), r.f32()};
+            if (!r.ok() || !pid || !net::finite3(pos))
+                break;
+            // BUG-1731: acknowledge partner cargo drop on same planet (ecosystem drop itself is synced via K_ECO).
+            uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
+            if (cur_pid == pid && H && M)
+                H->log(M, SK_DEBUG, "space: partner %u dropped cargo on %08X at (%.1f, %.1f, %.1f)", origin, pid,
+                       pos[0], pos[1], pos[2]);
         } else if (op == TFX_AOE_REPAIR || op == TFX_RALLY_CALL) {
             uint32_t place = r.u32();
             net::Vec3 pos{r.f32(), r.f32(), r.f32()};
@@ -4396,6 +4753,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 if (ally && u && skg::readable(u, kPos + 12)) {
                     net::Vec3 myp{F<float>(u, kPos), F<float>(u, kPos + 4), F<float>(u, kPos + 8)};
                     if (net::dist(myp, pos) < 90.f) {
+                        callguard::Depth ra(spaceext::remote_action_depth());
                         callguard::Hold g(g_applying_tool_fx);
                         if (op == TFX_AOE_REPAIR && a_AddHealth && skg::readable(u, kMaxHp + 4)) {
                             float mhp = F<float>(u, kMaxHp);
@@ -4406,6 +4764,33 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                         }
                     }
                 }
+            });
+        } else if (op == TFX_STATIC_CLING) {
+            uint32_t pid = r.u32();
+            net::Vec3 pos{r.f32(), r.f32(), r.f32()};
+            if (!r.ok() || !pid || !net::finite3(&pos.x))
+                break;
+            uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
+            if (cur_pid != pid)
+                break;
+            // BUG-1731: halt nearby non-player creatures on the same planet when a partner fires Static Cling.
+            defer_world_op([pid, pos]() {
+                if (!g_tools_sync_fix || !a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid)
+                    return;
+                struct Cling {
+                    net::Vec3 at;
+                } cling{pos};
+                game::for_each_object(
+                    [](void* o, uint32_t n, void* u) {
+                        auto& cl = *(Cling*)u;
+                        if (n != spacelogic::kCreatureNoun && n != spacelogic::kCitizenNoun)
+                            return true;
+                        net::Vec3 p;
+                        if (game::object_position(o, p) && net::dist(p, cl.at) < 35.f)
+                            game::stop(o);
+                        return true;
+                    },
+                    &cling);
             });
         } else if (op == TFX_SUPERSIZER) {
             uint32_t pid = r.u32();
@@ -4418,7 +4803,11 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 break;
             defer_world_op([pid, key, pos]() {
                 if (!g_tools_sync_fix || !a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid ||
-                    !g_tool_listener || !o_ToolMsg || !skg::readable(g_tool_listener, 0x1C))
+                    !o_ToolMsg)
+                    return;
+                if (!g_tool_listener)
+                    probe_tool_listener();
+                if (!g_tool_listener || !skg::readable(g_tool_listener, 0x1C))
                     return;
                 uint32_t saved_key[3] = {F<uint32_t>(g_tool_listener, 0x04), F<uint32_t>(g_tool_listener, 0x08),
                                          F<uint32_t>(g_tool_listener, 0x0C)};
@@ -4429,6 +4818,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 F<float>(g_tool_listener, 0x14) = pos[1];
                 F<float>(g_tool_listener, 0x18) = pos[2];
                 {
+                    callguard::Depth ra(spaceext::remote_action_depth());
                     callguard::Hold g(g_applying_tool_fx);
                     o_ToolMsg(g_tool_listener, kMsgSupersizer, nullptr);
                 }
@@ -4436,6 +4826,20 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 F<uint32_t>(g_tool_listener, 0x08) = saved_key[1];
                 F<uint32_t>(g_tool_listener, 0x0C) = saved_key[2];
             });
+        } else if (op == TFX_CROP_CIRCLE) {
+            uint32_t pid = r.u32();
+            float pos[3] = {r.f32(), r.f32(), r.f32()};
+            if (!r.ok() || !pid || !net::finite3(pos))
+                break;
+            uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
+            if (cur_pid == pid && C.notice)
+                C.notice(spaceext::name_of(origin) + spaceext::tr(" drew a crop circle nearby", " нарисовал(а) круги на полях"));
+        } else if (op == TFX_STORE_TRADE) {
+            uint32_t sid = r.u32();
+            if (!r.ok() || !sid || space_rivals_active())
+                break;
+            if (H && M)
+                H->log(M, SK_DEBUG, "space: partner %u committed NPC store trade in star %08X", origin, sid);
         } else if (op == TFX_BEAM_DOWN) {
             uint32_t pid = r.u32();
             if (r.ok() && pid && C.notice) {
@@ -4457,21 +4861,36 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         uint8_t is_star = r.u8();
         uint32_t id = r.u32();
         std::string name = r.str8();
-        if (!r.ok() || !g_rename_sync_fix || !in_space() || !id || name.empty())
+        if (!r.ok() || !g_rename_sync_fix || !in_space() || !id || name.empty() || name.size() > 64)
             break;
         std::u16string u16 = utf8_to_u16(name);
         if (u16.empty())
             break;
-        const char16_t* view[2] = {u16.data(), u16.data() + u16.size()};
-        g_rename_rx++;
-        callguard::Hold rg(g_applying_rename);
-        if (is_star && o_StarSetName) {
-            if (void* sr = star_record(id & 0xFFFFFFu))
-                o_StarSetName(sr, view);
-        } else if (!is_star && o_PlanetSetName) {
-            if (void* pr = planet_record_checked(id))
-                o_PlanetSetName(pr, view);
-        }
+        // BUG-1734 / BUG-1735: in Space Rivals restrict renames to stars/planets owned by origin's mirror empire,
+        // and defer o_StarSetName / o_PlanetSetName out of Present onto the main loop with world_epoch check.
+        defer_world_op([origin, is_star, id, u16 = std::move(u16)]() {
+            if (!g_rename_sync_fix || !in_space())
+                return;
+            uint32_t sid = id & 0xFFFFFFu;
+            if (space_rivals_active()) {
+                void* sr = star_record(sid);
+                uint32_t owner = (sr && skg::readable(sr, 0x58)) ? F<uint32_t>(sr, 0x54) : 0xFFFFFFFFu;
+                uint32_t origin_pol = spaceallies::mirror_pol_of(origin);
+                if (!origin_pol || origin_pol == 0xFFFFFFFFu || owner != origin_pol)
+                    return;
+            }
+            const char16_t* view[2] = {u16.data(), u16.data() + u16.size()};
+            g_rename_rx++;
+            callguard::Depth ra(spaceext::remote_action_depth());
+            callguard::Hold rg(g_applying_rename);
+            if (is_star && o_StarSetName) {
+                if (void* sr = star_record(sid))
+                    o_StarSetName(sr, view);
+            } else if (!is_star && o_PlanetSetName) {
+                if (void* pr = planet_record_checked(id))
+                    o_PlanetSetName(pr, view);
+            }
+        });
         break;
     }
     case K_ESCORT_STATE:
@@ -4606,6 +5025,7 @@ void tick(double now)
     gift_owed_tick();        // BUG-0226
     terra_late_tick(now);    // BUG-1155
     star_species_tick(now);  // BUG-1626
+    peer_replay_tick(now);   // BUG-1736: paced per-peer unicast join replays
     if (!in_space() || !connected())
         return;
     if (C.partners)
@@ -4666,10 +5086,18 @@ void on_session_end()
     g_terra_kept.clear();  // BUG-1155
     g_terra_pending.clear();
     g_terra_partner_star.clear();
-    g_star_gen.clear();    // BUG-1614
-    g_star_species_cache.clear();
-    g_star_species_pending.clear();
-    g_star_species_epoch = 0;
+    g_peer_replay.clear();
+    g_pending_busters.clear();
+    {
+        std::lock_guard<std::mutex> lk(g_star_gen_mtx);
+        g_star_gen.clear(); // BUG-1614
+        g_star_species_cache.clear();
+        g_star_species_pending.clear();
+        g_star_species_out_q.clear();
+        g_star_species_want_q.clear();
+        g_star_gen_out_q.clear();
+        g_star_species_epoch = 0;
+    }
     g_pending_place_objs.clear();
     g_pending_monoliths.clear();
     g_deferred_world_ops.clear();
@@ -4694,15 +5122,20 @@ LIFECYCLE_HOOK("spacecoop.mission_world", lifecycle::kWorldChange, -38,
                    reset_mission_sync_state();
                    g_pending_place_objs.clear();
                    g_pending_monoliths.clear();
+                   g_pending_busters.clear();
                    g_deferred_world_ops.clear();
                    g_deferred_world_ops_queued = false;
+                   g_tool_listener = nullptr;
+                   g_tool_listener_probed_epoch = 0;
+                   g_peer_replay.clear();
                },
                true);
 LIFECYCLE_HOOK("spacecoop.star_gen_join", lifecycle::kPlayerJoin, 10,
                [](const lifecycle::Ctx& c) {
+                   g_peer_replay.erase(c.player);
                    replay_star_gen_to(c.player);
                    replay_star_species_to(c.player);
-               }, false); // SP-14 / BUG-1626: replay cached K_STAR_GEN and K_STAR_SPECIES on guest join
+               }, false); // SP-14 / BUG-1626 / BUG-1736: paced unicast replay on guest join
 
 bool init(const SkHost* host, SkMod* mod, Ctx ctx)
 {
@@ -4714,6 +5147,7 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_Context = S("SporeCoop::Space_GetCurrentContext");
     a_ActivePlanet = S("SporeCoop::Space_GetActivePlanet");
     a_StarMgr = S("Simulator::cStarManager::Get");
+    a_MsgMgr = S("App::IMessageManager::Get");
     a_GetStarRecord = S("Simulator::cStarManager::GetStarRecord");
     a_ModeSpace = S("Simulator::cAppModeSpace::ptr");
     a_EnterSystem = S("Simulator::cAppModeSpace::EnterSolarSystem");
@@ -5903,6 +6337,6 @@ void notify_player_fire_fx(uint32_t place, uint32_t tool_inst, const float aim[3
     w.f32(aim[0]); w.f32(aim[1]); w.f32(aim[2]);
     w.u32((uint32_t)dp);
     w.u32((uint32_t)a5);
-    spacecoop::send(spacecoop::K_WORLD_COMBAT, w);
+    spacecoop::send_unreliable(spacecoop::K_WORLD_COMBAT, w); // BUG-1730: unreliable delivery for cosmetic weapon FX
 }
 } // namespace spaceext

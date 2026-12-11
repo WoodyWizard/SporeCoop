@@ -736,14 +736,124 @@ inline bool decode_pvp_target(uint32_t idx, uint8_t* out_player)
     return true;
 }
 
+constexpr int kMaxPvpFfDmg = 10;
+
 inline int pvp_damage(int raw)
 {
     return std::clamp(raw <= 0 ? 1 : raw, 1, 255);
 }
 
+// BUG-1705: Host-authoritative cap for Together friendly-fire MSG_CELL_HIT damage.
+inline int pvp_ff_damage(int raw)
+{
+    return std::clamp(raw <= 0 ? 1 : raw, 1, kMaxPvpFfDmg);
+}
+
 inline bool pvp_hit_ready(double now, double last_hit)
 {
     return last_hit <= 0.0 || (now - last_hit) >= kPvpCooldown;
+}
+
+// BUG-1705: Host-authoritative per-(attacker, target) PvP cooldown enforcement so spammed
+// MSG_CELL_HIT / SK_PVP_HIT packets cannot one-shot a peer in a single frame.
+struct HostPvpCooldown {
+    double last[8][8] = {};
+
+    bool ready_and_stamp(uint8_t attacker, uint8_t target, double now)
+    {
+        if (attacker >= 8 || target >= 8 || !std::isfinite(now))
+            return false;
+        if (!pvp_hit_ready(now, last[attacker][target]))
+            return false;
+        last[attacker][target] = now;
+        return true;
+    }
+
+    void clear_player(uint8_t id)
+    {
+        if (id >= 8)
+            return;
+        for (int i = 0; i < 8; i++) {
+            last[id][i] = 0.0;
+            last[i][id] = 0.0;
+        }
+    }
+
+    void clear()
+    {
+        for (int i = 0; i < 8; i++)
+            for (int j = 0; j < 8; j++)
+                last[i][j] = 0.0;
+    }
+};
+
+// BUG-1705 (CELL-01): Spore's Cell_EpicWeakPart (0x00E732D0 -> 0x00E69F90) dereferences NULL
+// unless vic+0x108 matches GetSpecialRes(0x14) with part_b in {6,7} or GetSpecialRes(0x18) with part_b in {8..13}.
+inline bool epic_weak_part_valid(const void* vic_res, const void* res14, const void* res18, uint32_t part_b)
+{
+    if (!vic_res)
+        return false;
+    if (res14 && vic_res == res14 && (part_b == 6u || part_b == 7u))
+        return true;
+    if (res18 && vic_res == res18 && part_b >= 8u && part_b <= 13u)
+        return true;
+    return false;
+}
+
+// BUG-1705 (CELL-01): Clamp scaled hit_pos to [-1e5, 1e5] and normalize normal for MSG_CELL_MATE kind 3.
+inline void sanitize_interact_vectors(float hit_pos[3], float normal[3], const float fallback_pos[3], float scale_ratio)
+{
+    constexpr float kMaxHitCoord = 1e5f;
+    float k = (std::isfinite(scale_ratio) && scale_ratio > 0.f && scale_ratio < 1e4f) ? scale_ratio : 1.f;
+    for (int i = 0; i < 3; i++) {
+        float v = (std::isfinite(hit_pos[i])) ? (hit_pos[i] * k) : (fallback_pos && std::isfinite(fallback_pos[i]) ? fallback_pos[i] : 0.f);
+        if (!std::isfinite(v))
+            v = fallback_pos && std::isfinite(fallback_pos[i]) ? fallback_pos[i] : 0.f;
+        hit_pos[i] = std::clamp(v, -kMaxHitCoord, kMaxHitCoord);
+        if (!std::isfinite(normal[i]))
+            normal[i] = 0.f;
+    }
+    float n2 = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
+    if (!std::isfinite(n2) || n2 < 1e-8f) {
+        normal[0] = 1.f;
+        normal[1] = 0.f;
+        normal[2] = 0.f;
+    } else {
+        float inv = 1.f / std::sqrt(n2);
+        normal[0] *= inv;
+        normal[1] *= inv;
+        normal[2] *= inv;
+    }
+}
+
+// BUG-1705 (CELL-02): Validate ACT_GONE targets on Host (alive, not invulnerable, edible or swallowable non-epic).
+// cell_type: 1=rock, 2=solid (ai==0 meat, ai!=0 creature), 3=plant, 4=bubble, 5=poison, 6=part, 7=nanite.
+inline bool act_gone_target_valid(bool alive, bool invuln, bool locked17c, int cell_type, int ai_type, int scale_diff, int hp)
+{
+    if (!alive || invuln || locked17c)
+        return false;
+    if (cell_type == 3 || cell_type == 6 || cell_type == 7)
+        return true;
+    if (cell_type == 2) {
+        if (ai_type == 0)
+            return true; // meat
+        return scale_diff <= 2 && hp <= 20; // small swallowable non-epic creature
+    }
+    return false;
+}
+
+// BUG-1705 (CELL-07): Validate MSG_CELL_KO wire header on Host and Guest.
+inline bool cell_ko_msg_valid(bool rivals_on, bool is_host, uint8_t from, uint8_t id, uint8_t state, uint8_t max_players)
+{
+    if (rivals_on)
+        return false;
+    if (id >= max_players)
+        return false;
+    if (state > 3u) // KO_RESPAWNED == 3
+        return false;
+    if (is_host && id != from)
+        return false;
+    return true;
 }
 
 enum class PvpRoute : uint8_t { Refuse = 0, HurtHost = 1, ForwardGuest = 2 };

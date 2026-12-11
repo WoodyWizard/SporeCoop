@@ -1084,8 +1084,12 @@ static void inbox_task(void*)
         uint32_t ep = spaceext::world_epoch();
         if (g_ops_in.epoch != ep || !g_keep_fix || !sharing())
             g_ops_in.clear();
-        if (g_keep_fix && sharing() && !g_in.empty() && g_in_epoch == ep) {
-            g_kept_away = (uint32_t)g_in.size(); // the same Space world: replayed when we are back (tick)
+        if (g_keep_fix && sharing() && ((!g_in.empty() && g_in_epoch == ep) || (!g_ops_in.empty() && g_ops_in.epoch == ep))) {
+            if (g_in_epoch != ep) {
+                g_dropped_away += (uint32_t)g_in.size();
+                g_in.clear();
+            }
+            g_kept_away = (uint32_t)(g_in.size() + g_ops_in.size()); // the same Space world: replayed when we are back (tick)
             g_snap_in.clear();
             g_snap_ready = false;
             return;
@@ -1105,6 +1109,7 @@ static void inbox_task(void*)
     g_kept_away = 0;
     auto in = std::move(g_in);
     g_in.clear();
+    callguard::Depth ra(spaceext::remote_action_depth());
     callguard::Hold applying(g_applying);
     for (auto& [from, m] : in) {
         if (m.kind == K_EVENT)
@@ -1221,7 +1226,7 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         Out m{kind, 0, 0, 0, 0, {}};
         if (kind == K_EVENT) {
             wire::space_diplomacy::Event e;
-            if (!e.read(r))
+            if (!e.read(r) || !spacelogic::is_valid_dip_event_scale(e.scale))
                 return;
             m = Out{kind, e.npc, e.first, e.ev, e.scale, std::move(e.name)};
         } else {
@@ -1235,7 +1240,7 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         if (spaceext::is_host())
             return;
         wire::space_diplomacy::Snap msg;
-        if (!msg.read(r)) { // a cut chunk: the table is incomplete, wait for the next one
+        if (!msg.read(r) || !spacelogic::is_valid_dip_snap_counts(msg.recs.size())) { // a cut or oversized chunk
             if (!g_snap_ready)
                 g_snap_in.clear();
             return;
@@ -1244,14 +1249,28 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         uint8_t reply_to = msg.reply_to;
         std::vector<Rec> part;
         for (auto& m : msg.recs) {
+            if (m.ev.size() > wire::space_diplomacy::kMaxEvents)
+                continue;
             Rec h{m.npc, m.flags & (3 | kMet | kContacted), {}};
-            for (auto& e : m.ev)
+            bool bad_float = false;
+            for (auto& e : m.ev) {
+                if (!std::isfinite(e.second)) {
+                    bad_float = true;
+                    break;
+                }
                 h.ev.push_back({e.first, e.second});
+            }
+            if (bad_float)
+                continue;
             std::sort(h.ev.begin(), h.ev.end());
             part.push_back(std::move(h));
         }
-        for (auto& h : part)
+        constexpr size_t kMaxSnapIn = 512;
+        for (auto& h : part) {
+            if (g_snap_in.size() >= kMaxSnapIn)
+                break;
             g_snap_in.push_back(std::move(h));
+        }
         if (last) {
             g_snap_ready = true;
             g_snap_asked = reply_to == spaceext::my_id();
@@ -1329,7 +1348,7 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
                     o_TrCancel(tm, s1);
             } else if (sub == 2 && o_TrSetProgress) {
                 if (is_empire(pol1) && !local_mirror(pol1))
-                    o_TrSetProgress(tm, s1_id, pol1, prog);
+                    o_TrSetProgress(tm, s1_id, pol1, std::clamp(prog, 0.f, 1.f));
             }
         });
     } else if (kind == K_HIRED_RAID) {
@@ -1372,8 +1391,8 @@ static void tick(double now)
         g_out.clear();
         return;
     }
-    if (g_kept_away && !g_in.empty() && !g_in_task)
-        schedule(); // back in Space: the partners' changes kept meanwhile (BUG-0544)
+    if (g_kept_away && (!g_in.empty() || !g_ops_in.empty()) && !g_in_task)
+        schedule(); // back in Space: the partners' changes kept meanwhile (BUG-0544 / BUG-1733)
     if (spaceext::rivals()) {
         g_out.clear();
         return;
@@ -1549,6 +1568,8 @@ static std::string debug(const std::vector<std::string>& a)
         size_t n = a.size() > 1 ? (size_t)atoi(a[1].c_str()) : 8;
         for (size_t i = 0; i < d.size() && i < n; i++) {
             void* e = empire_of(d[i].second);
+            if (!e)
+                continue;
             snprintf(b, sizeof b, "near %08X '%s' home=%u (%08X) dist=%.2f rel=%.2f contact=%u\n", d[i].second,
                      empire_name(e).c_str(), F<uint32_t>(e, 0xB0), F<uint32_t>(e, 0xB0), d[i].first,
                      relation(d[i].second), contact_of(d[i].second));

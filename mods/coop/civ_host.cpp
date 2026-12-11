@@ -644,6 +644,7 @@ int slot_of(void* city, void* b, const net::Vec3& p, float* nearest, void** occ)
     return in;
 }
 static std::unordered_set<void*> g_host_offslot_seen;
+void clear_host_offslot_seen() { g_host_offslot_seen.clear(); }
 void* build_in_city(void* city, uint32_t noun, const net::Vec3& pos, bool pay);
 // BUG-0602: a building the host's game has off the layout slot this game gives it (SnapBuildingToSlot takes the
 // free slot nearest the host's spot, 8-9 m away in campaign_space): the reconciliation found no building within
@@ -863,8 +864,12 @@ void host_tick(double now)
                 b = build_in_city(h.city, h.noun, h.pos, false);
                 g_build_from = -1;
             }
-            if (!b)
-                refund_build(h.from, h.paid, listed ? g_build_fail : "the city is gone"); // BUG-0807
+            if (!b && listed && type_for_noun(h.noun) != 0) {
+                float cap = civ_rivals_logic::catalog_max_building_cost(h.noun);
+                float safe_paid = (std::isfinite(h.paid) && h.paid > 0.f) ? std::min(h.paid, cap) : 0.f;
+                if (safe_paid > 0.f)
+                    refund_build(h.from, safe_paid, g_build_fail); // BUG-0807 / BUG-1724
+            }
         }
     }
     trade_tick(now);
@@ -1131,6 +1136,35 @@ void host_tick(double now)
         host_send_building_hp(bci, g_host_cities[bci], now); // BUG-0529
         host_send_turrets(bci, g_host_cities[bci], now);     // BUG-0484
     }
+    // BUG-1726: sync every city's specialty (cCity + 0x540) via backward-compatible kSpecialtyChunk (0xF5, chunks=0)
+    // so non-capital specialty conversions reach all Guests without altering MSG_CIV_STATE main chunk layout.
+    {
+        static uint32_t s_spec_hash = 0;
+        static double s_spec_sent_at = -100.0;
+        uint32_t sh = 2166136261u ^ (uint32_t)ncity;
+        std::vector<uint8_t> specs(ncity, 0xFF);
+        for (size_t i = 0; i < ncity; i++) {
+            void* city = g_host_cities[i];
+            if (city && skg::readable(city, kCitySpecialty + 4)) {
+                int sp = F<int>(city, kCitySpecialty);
+                if (sp >= 0 && sp <= 2)
+                    specs[i] = (uint8_t)sp;
+            }
+            sh = (sh ^ specs[i]) * 16777619u;
+        }
+        if (ncity > 0 && (sh != s_spec_hash || now - s_spec_sent_at >= 3.0)) {
+            s_spec_hash = sh;
+            s_spec_sent_at = now;
+            net::Writer sw;
+            sw.u16(0); sw.u8(kSpecialtyChunk); sw.u8(0);
+            sw.u8((uint8_t)ncity);
+            for (size_t i = 0; i < ncity; i++)
+                sw.u8(specs[i]);
+            for (auto& pl : C.sess->players())
+                if (pl.id != 0)
+                    C.sess->send_unreliable_to(pl.id, net::MSG_CIV_STATE, sw);
+        }
+    }
 }
 
 static const char* g_buy_fail = "";
@@ -1206,7 +1240,7 @@ void* build_in_city(void* city, uint32_t noun, const net::Vec3& pos, bool pay)
         return nullptr;
     if (remapped[0]) {
         vcall<void>((uint8_t*)b + 0x34, 0x94 / 4, (const uint32_t*)remapped);
-        g_bld_rekeyed[b] = {{orig_key[0], orig_key[1], orig_key[2]}, remapped[0]};
+        g_bld_rekeyed[b] = {{orig_key[0], orig_key[1], orig_key[2]}, remapped[0], game::object_serial(b)};
         g_n.bld_rekeys++;
     } else
         thiscall<void>(a_SetBuildingModel, city, b, type);
@@ -1469,6 +1503,10 @@ void host_command(uint8_t from, net::Reader& r)
         uint16_t id = r.u16();
         int type = (int)r.u32(), flag = (int)r.u32();
         Target t = read_target(r);
+        // BUG-1728: validate wire order type range and finite target coordinates before any native call.
+        if (!r.ok() || !civ_rivals_logic::valid_vehicle_order_type(type) ||
+            !std::isfinite(t.pos.x) || !std::isfinite(t.pos.y) || !std::isfinite(t.pos.z))
+            return reject();
         void* v = own_vehicle(id);
         void* target = resolve_target(t);
         if (v && t.kind && !target) // BUG-0325 diagnostics: the order's target is not in the host's game
@@ -1497,7 +1535,7 @@ void host_command(uint8_t from, net::Reader& r)
                    (unsigned)id, t.noun, t.pos.x, t.pos.y, t.pos.z,
                    std::sqrt((tp.x - t.pos.x) * (tp.x - t.pos.x) + (tp.y - t.pos.y) * (tp.y - t.pos.y) +
                              (tp.z - t.pos.z) * (tp.z - t.pos.z)));
-        if (civ_rivals::active() && (type == 1 || type == 2 || type == 3) &&
+        if (civ_rivals::active() && civ_rivals_logic::is_hostile_vehicle_order(type) &&
             civ_rivals::block_attack_order(from, target)) {
             snprintf(why, sizeof why, " (Civ Rivals: not at war with target player)");
             return reject();
@@ -1515,7 +1553,8 @@ void host_command(uint8_t from, net::Reader& r)
         float x = r.f32(), y = r.f32(), z = r.f32();
         int flag = (int)r.u32();
         void* v = own_vehicle(id);
-        if (!r.ok() || !v)
+        // BUG-1728: reject non-finite move coordinates before passing to o_SetMoveOrder.
+        if (!r.ok() || !v || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
             return reject();
         ff_cancel_vehicle(id);
         o_SetMoveOrder(v, x, y, z, flag);
@@ -1562,14 +1601,16 @@ void host_command(uint8_t from, net::Reader& r)
         void* city = host_city(ci); // (BUG-1053)
         uint8_t co = city ? owner_of_city(city) : 0xFF;
         float paid = r.ok() && r.left() >= 4 ? r.f32() : 0.f; // BUG-0807 (an older guest: nothing)
+        float max_catalog = civ_rivals_logic::catalog_max_building_cost(noun);
         if (!r.ok() || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) || !std::isfinite(paid) ||
-            paid < 0.0f)
+            paid < 0.0f || type_for_noun(noun) == 0 || max_catalog <= 0.0f)
             return reject();
+        // BUG-1724: never refund invalid city indices, unowned cities, or unwhitelisted nouns; cap refundable
+        // price to authoritative building catalog maximum.
+        float safe_paid = std::min(paid, max_catalog);
         if (!city || (co != from && co != kShared)) {
             if (civ_rivals::active())
                 civ_rivals::host_mark_assign_dirty();
-            else
-                refund_build(from, paid, !city ? "the city is not in the host's game" : "the city belongs to another player now");
             return reject();
         }
         if (civ_rivals::active()) {
@@ -1597,7 +1638,7 @@ void host_command(uint8_t from, net::Reader& r)
             civ_rivals::host_broadcast_assign_now();
         } else {
             if (planner_holds(city)) {
-                g_held_builds.push_back({from, city, noun, p, paid});
+                g_held_builds.push_back({from, city, noun, p, safe_paid});
                 g_n.planner_held++;
                 g_n.cmds_done++;
                 return;
@@ -1606,7 +1647,7 @@ void host_command(uint8_t from, net::Reader& r)
             void* b = build_in_city(city, noun, p, false); // the guest paid in its planner (shared money)
             g_build_from = -1;
             if (!b) {
-                refund_build(from, paid, g_build_fail);
+                refund_build(from, safe_paid, g_build_fail);
                 return reject();
             }
         }
@@ -1615,16 +1656,49 @@ void host_command(uint8_t from, net::Reader& r)
         return;
     } else if (kind == 6 /* CMD_BUYCITY, BUG-0877 */ || kind == 7 /* CMD_CAPTURE, BUG-0878 */) {
         uint8_t ci = r.u8();
-        float price = kind == 6 ? r.f32() : 0.f;
+        float wire_price = kind == 6 ? r.f32() : 0.f;
         int type = kind == 7 ? r.u8() : 2;
         void* city = host_city(ci); // (BUG-1053)
         bool riv = civ_rivals::active();
         void* pc = riv ? civ_rivals::civ_of_player(from) : player_civ();
         bool on = kind == 6 ? g_fix_buy_city && o_CityBuy : g_fix_away_capture;
-        if (!r.ok() || !on || !city || !pc || pol_of(city) == pol_of(pc) || !std::isfinite(price) || price < 0 ||
-            type < 0 || type > 2 || (riv && civ_rivals::block_capture(city, pol_of(pc)))) {
+        if (!r.ok() || !on || !city || !pc || pol_of(city) == pol_of(pc) || !std::isfinite(wire_price) ||
+            wire_price < 0 || type < 0 || type > 2 || (riv && civ_rivals::block_capture(city, pol_of(pc)))) {
             snprintf(why, sizeof why, " (city %u: %s)", (unsigned)ci, !city ? "not in the host's game" : "refused");
             return reject();
+        }
+        // BUG-1723: CMD_CAPTURE is strictly restricted to an active Host-away handover window or a city whose
+        // authoritative Host capture/convert/buy progress is already at capture threshold.
+        if (kind == 7) {
+            uint32_t pc_pol = pol_of(pc);
+            bool host_near_cap = skg::readable(city, 0x760) &&
+                                 ((F<float>(city, kCityCapture) >= 95.0f && F<uint32_t>(city, kCityCapture + 4) == pc_pol) ||
+                                  (F<float>(city, 0x750) >= 190.0f && F<uint32_t>(city, 0x754) == pc_pol));
+            if (!host_away_capture_window(H->time_seconds()) && !host_near_cap) {
+                snprintf(why, sizeof why, " (city %u: unsolicited capture outside away handover)", (unsigned)ci);
+                return reject();
+            }
+        }
+        // BUG-1723: CMD_BUYCITY ignores client-supplied price; verify CanBuyCity and compute GetBuyPrice on Host.
+        float real_price = 0.0f;
+        if (kind == 6) {
+            if (!a_CanBuyCity || !a_GetBuyPrice || !thiscall<bool>(a_CanBuyCity, city, pol_of(pc))) {
+                net::Writer nw;
+                nw.str8("the city was not bought: not enough money or no trade route in the host's game");
+                C.sess->send_reliable_to(from, net::MSG_NOTICE, nw);
+                g_n.city_buys_refused++;
+                snprintf(why, sizeof why, " (city %u: CanBuyCity false on host)", (unsigned)ci);
+                return reject();
+            }
+            real_price = thiscall<float>(a_GetBuyPrice, city, pol_of(pc));
+            if (!std::isfinite(real_price) || real_price <= 0.0f) {
+                net::Writer nw;
+                nw.str8("the city was not bought: not enough money or no trade route in the host's game");
+                C.sess->send_reliable_to(from, net::MSG_NOTICE, nw);
+                g_n.city_buys_refused++;
+                snprintf(why, sizeof why, " (city %u: invalid GetBuyPrice %.1f)", (unsigned)ci, real_price);
+                return reject();
+            }
         }
         // H12-B: never mutate city ownership under Host's open cCityPlanner (matches CMD_BUILD guard).
         if (planner_holds(city)) {
@@ -1642,23 +1716,24 @@ void host_command(uint8_t from, net::Reader& r)
         }
         bool refused = false;
         bool direct_guest = riv && pc != player_civ();
-        if (kind == 6 && direct_guest && !civlogic::can_pay(civ_rivals::civ_money(pc), price)) {
+        if (kind == 6 && direct_guest && !civlogic::can_pay(civ_rivals::civ_money(pc), real_price)) {
             refused = true;
         } else {
             civ_wallet::PayAs pay((kind == 6 && !riv) ? from : -1); // BUG-1468: Together own-money; Rivals uses pc directly
             float money = direct_guest ? civ_rivals::civ_money(pc) : thiscall<float>(a_GetMoney, pc);
-            g_capture_for = from;
-            if (kind == 6)
-                o_CityBuy(city, pol_of(pc), price);
-            else
-                h_Capture(city, pol_of(pc), type, 0, 0, 0);
-            g_capture_for = -1;
+            {
+                CaptureForHold cap_hold(from); // BUG-1728: SEH-safe CALL_GUARD-paired g_capture_for hold
+                if (kind == 6)
+                    o_CityBuy(city, pol_of(pc), real_price);
+                else
+                    h_Capture(city, pol_of(pc), type, 0, 0, 0);
+            }
             if (kind == 6 && direct_guest) {
                 float after = civ_rivals::civ_money(pc);
                 if (pol_of(city) == pol_of(pc)) {
                     // BUG-1555: native SpendMoney refills NPC budgets on mIsPlayer==0 civs; deduct mWealth directly.
-                    if (after >= money - 0.5f && price > 0.0f)
-                        civ_rivals::host_spend_civ_money(pc, price);
+                    if (after >= money - 0.5f && real_price > 0.0f)
+                        civ_rivals::host_spend_civ_money(pc, real_price);
                 } else {
                     refused = after >= money - 0.5f;
                 }

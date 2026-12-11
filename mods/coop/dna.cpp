@@ -162,11 +162,15 @@ bool on_dna(float& delta)
     if (own_progress::active()) { // BUG-1469: this game's own DNA and bar (each game pays its own goal card too)
         if (g_sess.role() == net::Role::Host && delta > 0 && g_mode == modes::kCreature) {
             // the game paid our avatar for a guest's deed: inside an Actor scope (WP-H1: a guest's hit landing as ours, a
-            // guest's social win) or within the hunt credit of a guest's kill (npc.cpp)
+            // guest's social win) or within the per-kill consuming hunt credit of a guest's kill (npc.cpp, BUG-1713).
             uint8_t who = actor::current();
             uint8_t cause = own_progress::kGainActor;
-            if (who == actor::kNone) {
-                auto part = dna_ledger::g_credit.gain(delta, H->time_seconds());
+            const double now = H->time_seconds();
+            if (who != actor::kNone) {
+                if (who != g_sess.my_id())
+                    dna_ledger::g_credit.consume_for(who, now); // synchronous kill DNA consumed its credit
+            } else {
+                auto part = dna_ledger::g_credit.consume_gain(delta, now);
                 if (part.cause == dna_ledger::Cause::Hunt)
                     who = part.player, cause = own_progress::kGainHunt;
             }
@@ -207,8 +211,19 @@ bool on_dna(float& delta)
     if (g == dna_route::Gain::Local) {
         if (g_sess.role() == net::Role::Host && delta > 0 && g_mode == modes::kCreature)
             delta = dna_pace_gain(delta); // BUG-0510: the host's own gain (after the goal card: those stay whole)
-        if (g_sess.role() == net::Role::Host && delta != 0 && g_mode == modes::kCreature)
-            dna_host_gain(dna_ledger::g_credit.gain(delta, H->time_seconds()), game::dna());
+        if (g_sess.role() == net::Role::Host && delta != 0 && g_mode == modes::kCreature) {
+            const double now = H->time_seconds();
+            uint8_t who = actor::current();
+            dna_ledger::Part part;
+            if (who != actor::kNone) {
+                if (who != 0)
+                    dna_ledger::g_credit.consume_for(who, now);
+                part = {who == 0 ? dna_ledger::Cause::Host : dna_ledger::Cause::Hunt, who, delta};
+            } else {
+                part = dna_ledger::g_credit.consume_gain(delta, now);
+            }
+            dna_host_gain(part, game::dna());
+        }
         return true;
     }
     if (g_host_away) { // core.away_dna off: the old order (a goal card's reward went to the host)
@@ -370,6 +385,19 @@ std::string dna_wallet_key(uint8_t id)
     std::string k = store::key_of(id);
     return k.empty() ? "id:" + std::to_string(id) : k; // (no stable key: kept in memory only)
 }
+// BUG-1713 (CRE-14): clear pending hunt credits on session end / world change
+LIFECYCLE_STATE("dna.credit", lifecycle::kSession | lifecycle::kWorld, nullptr, [] { dna_ledger::g_credit.reset(); },
+                []() -> size_t { return dna_ledger::g_credit.pending(); });
+// BUG-1715 (CRE-36): erase fallback ephemeral "id:<n>" wallets on leave and session end so slot-reusing peers
+// without stable keys never inherit a departed player's wallet.
+LIFECYCLE_HOOK("dna.ephemeral_wallet_leave", lifecycle::kPlayerLeave, 0,
+               [](const lifecycle::Ctx& c) { g_book.w.erase("id:" + std::to_string(c.player)); }, false);
+LIFECYCLE_HOOK("dna.ephemeral_wallet_session", lifecycle::kSessionEnd, 0,
+               [](const lifecycle::Ctx&) {
+                   for (auto it = g_book.w.begin(); it != g_book.w.end();)
+                       it = (it->first.rfind("id:", 0) == 0) ? g_book.w.erase(it) : std::next(it);
+               },
+               false);
 // host: the world of the stage played (an editor keeps it)
 static uint32_t wallet_world() { return g_stage_world ? g_stage_world : g_world; }
 

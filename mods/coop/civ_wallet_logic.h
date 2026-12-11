@@ -101,22 +101,52 @@ inline double merge_back(double host_money, const std::vector<double>& kept)
 struct Ledger {
     double reported = 0;
     uint32_t acked = 0;                           // the last host operation the guest applied
+    uint32_t last_sent = 0;                       // BUG-1724: highest seq ever sent by host to this ledger
+    double local_credit_budget = 0;               // BUG-1724: host-verified local planner sell refund credit
     std::deque<std::pair<uint32_t, double>> sent; // host operations (seq, +credit / -charge) not confirmed yet
 
     void set(uint32_t seq, double v)
     {
         reported = clamp_money(v);
         acked = seq;
+        last_sent = seq;
+        local_credit_budget = 0;
         sent.clear();
     }
-    void op(uint32_t seq, double amount) { sent.push_back({seq, amount}); }
-    // a report: false (ignored) when it is older than the last one or not a sane amount
+    void op(uint32_t seq, double amount)
+    {
+        if (seq > last_sent)
+            last_sent = seq;
+        sent.push_back({seq, amount});
+    }
+    // BUG-1724: record a host-verified local credit (e.g. planner building/turret sell refund in Together mode)
+    // so the guest's next K_REPORT may legitimately rise by up to that verified amount.
+    void note_local_credit(double amount)
+    {
+        if (amount_ok(amount) && amount > 0.0)
+            local_credit_budget = clamp_money(local_credit_budget + amount);
+    }
+    // a report: false (ignored) when it is older than the last one, exceeds last_sent, is not a sane amount,
+    // or attempts to jump above host-known expected balance + verified local credits (BUG-1724).
     bool report(uint32_t applied, double money)
     {
-        if (!amount_ok(money) || applied < acked)
+        if (!amount_ok(money) || money < 0.0 || applied < acked || applied > last_sent)
             return false;
+        double expected = reported;
+        for (const auto& s : sent) {
+            if (s.first <= applied)
+                expected = clamp_money(expected + s.second);
+        }
+        double clamped = clamp_money(money);
+        double max_allowed = clamp_money(expected + local_credit_budget);
+        if (clamped > max_allowed + 1.0)
+            return false;
+        if (clamped > expected) {
+            double used = clamped - expected;
+            local_credit_budget = used >= local_credit_budget ? 0.0 : (local_credit_budget - used);
+        }
         acked = applied;
-        reported = clamp_money(money);
+        reported = clamped;
         while (!sent.empty() && sent.front().first <= applied)
             sent.pop_front();
         return true;
@@ -129,6 +159,11 @@ struct Ledger {
         return clamp_money(v);
     }
 };
+
+// BUG-1724: cross-world store switch helper. Before switching g_store_serial from World A to World B,
+// flush World A's active guest wallets ONLY into World A's kept map (when store_serial has not changed yet);
+// when switching to a new store_serial, clear guest `have` flags WITHOUT copying World A balances into World B.
+inline bool flush_guests_into_kept(bool store_changed) { return !store_changed; }
 
 // ---- who has a wallet ----
 // the host gives guest a wallet: the setting is on, the guest's mod reads MSG_CIV_WALLET (civ minor kMinor or newer, the

@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <stdexcept>
@@ -24,21 +25,44 @@
 namespace sk {
 
 // ---------------- the game build ----------------
-const char* build_name()
+static std::string build_name_str()
 {
-    static std::string name;
     std::string b = symbols_build(), e = exe_sha256();
     if (*unsupported_build_text())
-        name = "GOG 2016 (not supported: co-op off)";
-    else if (b.rfind("dc04aee5", 0) == 0)
-        name = e.rfind("dc04aee5", 0) == 0   ? "GOG 2024"
+        return "GOG 2016 (not supported: co-op off)";
+    if (b.rfind("dc04aee5", 0) == 0)
+        return e.rfind("dc04aee5", 0) == 0   ? "GOG 2024"
                : e.rfind("3010a413", 0) == 0 ? "Steam (the GOG 2024 code)"
                                              : "the GOG 2024 code (" + e.substr(0, 8) + ")";
-    else if (symbols_pending())
-        name = "a packed exe (waiting for its code)";
-    else
-        name = "unknown build " + e.substr(0, 8) + " (co-op off)";
-    return name.c_str();
+    if (symbols_pending())
+        return "a packed exe (waiting for its code)";
+    return "unknown build " + e.substr(0, 8) + " (co-op off)";
+}
+
+static std::mutex g_build_name_mu;
+static std::vector<std::unique_ptr<std::string>> g_build_name_pool;
+static std::atomic<const char*> g_build_name_cached{"unknown build"};
+
+const char* build_name()
+{
+    std::string s = build_name_str();
+    if (g_build_name_mu.try_lock()) {
+        const char* out = nullptr;
+        for (auto& p : g_build_name_pool) {
+            if (*p == s) {
+                out = p->c_str();
+                break;
+            }
+        }
+        if (!out) {
+            g_build_name_pool.push_back(std::make_unique<std::string>(std::move(s)));
+            out = g_build_name_pool.back()->c_str();
+        }
+        g_build_name_cached.store(out, std::memory_order_release);
+        g_build_name_mu.unlock();
+        return out;
+    }
+    return g_build_name_cached.load(std::memory_order_acquire);
 }
 
 // ---------------- the environment ----------------
@@ -80,12 +104,24 @@ static std::string memory_text()
     return b;
 }
 
+static std::mutex g_gpu_mu;
 static std::string g_gpu; // read once on the main thread (a report from another thread must not call D3D)
+
+static std::string gpu_cached()
+{
+    std::unique_lock<std::mutex> lk(g_gpu_mu, std::try_to_lock);
+    if (!lk.owns_lock() || g_gpu.empty())
+        return "GPU: not read yet";
+    return g_gpu;
+}
 
 static std::string gpu_text()
 {
-    if (!g_gpu.empty())
-        return g_gpu;
+    {
+        std::lock_guard<std::mutex> lk(g_gpu_mu);
+        if (!g_gpu.empty())
+            return g_gpu;
+    }
     auto* dev = (IDirect3DDevice9*)d3d_device();
     if (!dev)
         return "GPU: no device yet";
@@ -103,8 +139,10 @@ static std::string gpu_text()
     snprintf(b, sizeof b, "GPU %s (driver %s %u.%u.%u.%u), %dx%d", id.Description, id.Driver,
              HIWORD(id.DriverVersion.HighPart), LOWORD(id.DriverVersion.HighPart), HIWORD(id.DriverVersion.LowPart),
              LOWORD(id.DriverVersion.LowPart), w, h);
-    if (GetCurrentThreadId() == main_thread_id())
+    if (GetCurrentThreadId() == main_thread_id()) {
+        std::lock_guard<std::mutex> lk(g_gpu_mu);
         g_gpu = b;
+    }
     return b;
 }
 
@@ -181,7 +219,7 @@ std::string foreign_hooks()
 std::string diag_env()
 {
     std::string s;
-    s += "SporeKit " SK_VERSION ", game " + std::string(build_name()) + " (exe " + exe_sha256().substr(0, 16) +
+    s += "SporeKit " SK_VERSION ", game " + build_name_str() + " (exe " + exe_sha256().substr(0, 16) +
          "), frames from " + frame_source() + "\n";
     s += os_text() + "\n";
     // which game wrote it (BUG-0249: the lab tells a test game on lane 1 from the owner's own Spore);
@@ -190,7 +228,7 @@ std::string diag_env()
          (wcsstr(GetCommandLineW(), L"-sporekit-profile:") ? "set" : "own") + ", pid " +
          std::to_string(GetCurrentProcessId()) + "\n";
     s += memory_text() + "\n";
-    s += (g_gpu.empty() ? std::string("GPU: not read yet") : g_gpu) + "\n";
+    s += gpu_cached() + "\n";
     std::string fh = foreign_hooks();
     s += "other hooks: " + fh + "\n";
     // BUG-0782: crashes at start reported with RivaTuner / MSI Afterburner running: the report says what to try
@@ -337,14 +375,19 @@ static void write_text(const std::wstring& path, const std::string& s)
     CloseHandle(f);
 }
 
+// Preloaded in diag_install() so write_minidump() never calls LoadLibraryW (Loader Lock) during a crash.
+typedef BOOL(WINAPI* MiniDumpWriteDump_t)(HANDLE, DWORD, HANDLE, int, void*, void*, void*);
+static HMODULE g_dbghelp = nullptr;
+static MiniDumpWriteDump_t g_minidump_fn = nullptr;
+static std::mutex g_minidump_mu;
+
 // tid: the thread that faulted (the crash report is written by a thread of its own)
 static bool write_minidump(const std::wstring& path, EXCEPTION_POINTERS* ep, DWORD tid)
 {
-    typedef BOOL(WINAPI * Dump_t)(HANDLE, DWORD, HANDLE, int, void*, void*, void*);
-    HMODULE dh = LoadLibraryW(L"dbghelp.dll");
-    auto dump = dh ? (Dump_t)(void*)GetProcAddress(dh, "MiniDumpWriteDump") : nullptr;
+    MiniDumpWriteDump_t dump = g_minidump_fn;
     if (!dump)
         return false;
+    std::lock_guard<std::mutex> lk(g_minidump_mu);
     HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE)
         return false;
@@ -816,7 +859,7 @@ static std::string bundle_for_problem(const char* why, const std::string& report
 static constexpr double kFaultExitSec = 15.0;
 static void exit_report(UINT code, const char* how)
 {
-    if (g_crashed.load())
+    if (g_crashed.load(std::memory_order_acquire))
         return;
     EXCEPTION_RECORD er;
     CONTEXT ctx;
@@ -825,7 +868,9 @@ static void exit_report(UINT code, const char* how)
     bool fault = exceptions_last(&er, &ctx, &t, &ftid) && now_seconds() - t < kFaultExitSec;
     if (!fault && !code)
         return;
-    g_crashed++;
+    int expected = 0;
+    if (!g_crashed.compare_exchange_strong(expected, 1, std::memory_order_acq_rel))
+        return;
     char why[160];
     snprintf(why, sizeof why, "the game ends (%s %u)%s", how, code,
              fault ? ", seconds after a fault: the report shows that fault" : "");
@@ -937,10 +982,11 @@ static DWORD WINAPI so_report_thread(void*)
         DWORD code = g_so_job.ep->ExceptionRecord->ExceptionCode;
         uintptr_t eip = g_so_job.ep->ContextRecord->Eip;
         char b[512];
+        std::string bname = build_name_str();
         snprintf(b, sizeof b,
                  "SporeCoop crash %s (short: the full report is being written over this file)\n"
                  "SporeKit " SK_VERSION ", game %s\nexception 0x%08lX %s at 0x%08X %s (thread %lu)\n",
-                 g_so_job.base.c_str(), build_name(), code, code_name(code), (unsigned)eip, where(eip).c_str(),
+                 g_so_job.base.c_str(), bname.c_str(), code, code_name(code), (unsigned)eip, where(eip).c_str(),
                  g_so_job.tid);
         CreateDirectoryW(logs_dir().c_str(), nullptr);
         write_text(logs_dir() + L"\\" + widen(g_so_job.base) + L".txt", b);
@@ -992,10 +1038,11 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep)
         job_take(job, ep); // BUG-1020
         job.tid = GetCurrentThreadId();
         char b[512];
+        std::string bname = build_name_str();
         snprintf(b, sizeof b,
                  "SporeCoop crash %s (short: the full report is being written over this file)\n"
                  "SporeKit " SK_VERSION ", game %s\nexception 0x%08lX %s at 0x%08X %s\n",
-                 job.base.c_str(), build_name(), code, code_name(code), (unsigned)eip, w.c_str());
+                 job.base.c_str(), bname.c_str(), code, code_name(code), (unsigned)eip, w.c_str());
         CreateDirectoryW(logs_dir().c_str(), nullptr);
         write_text(logs_dir() + L"\\" + widen(job.base) + L".txt", b);
         logf(&g_kit_mod, SK_ERROR, "the game crashed: exception 0x%08lX at 0x%08X %s", code, (unsigned)eip, w.c_str());
@@ -1220,6 +1267,9 @@ void diag_install()
     if (void* e = k32 ? (void*)GetProcAddress(k32, "TerminateProcess") : nullptr)
         hook_create(&g_kit_mod, e, (void*)h_TerminateProcess, (void**)&o_TerminateProcess);
     logf(&g_kit_mod, SK_INFO, "%s; %s", os_text().c_str(), memory_text().c_str());
+    // Preload dbghelp.dll once at boot so write_minidump() never takes the Loader Lock during a crash (BUG-1757).
+    g_dbghelp = LoadLibraryW(L"dbghelp.dll");
+    g_minidump_fn = g_dbghelp ? (MiniDumpWriteDump_t)(void*)GetProcAddress(g_dbghelp, "MiniDumpWriteDump") : nullptr;
     // BUG-0056: the stack overflow reporter waits from now on; the game's main thread keeps 64 KB
     // for the exception dispatch and the filter after an overflow (Windows; Wine may ignore it)
     g_so_go = CreateEventW(nullptr, TRUE, FALSE, nullptr);

@@ -613,7 +613,11 @@ static void* g_bt_current_tribe = nullptr;
 
 // BUG-1700: RAII + lend-ledger (game::swap_open) guard for tribe spoof pointers so neither C++
 // exceptions nor Win32 SEH unwinds inside native calls can leave spoof globals stuck.
-static void undo_tribe_ptr_slot(void* p, uintptr_t v) { *(void**)p = (void*)v; }
+static void undo_tribe_ptr_slot(void* p, uintptr_t v)
+{
+    if (p && skg::readable(p, 4))
+        *(void**)p = (void*)v;
+}
 struct ScopedTribePtr {
     void** slot = nullptr;
     void* prev = nullptr;
@@ -738,9 +742,51 @@ static std::vector<PendingFishSpawn> g_pending_fish_spawns;
 
 struct BeastmasterState {
     std::vector<game::LiveRef> animals;
+    game::LiveRef chief;
+    game::LiveRef tribe;
     double expires_at = 0.0;
 };
 static BeastmasterState g_beastmaster[8];
+static std::vector<game::LiveRef> g_pending_bm_unenchant;
+static std::vector<game::LiveRef> g_pending_bm_chief_fx;
+static bool g_bm_unenchant_queued = false;
+static bool g_traps_had_any = false;
+static std::vector<net::Vec3> g_pending_fish_tasks;
+static bool g_fish_task_queued = false;
+
+static void* g_bm_stashed_ui = nullptr;
+static std::vector<void*> g_bm_stashed_host;
+static float g_bm_stashed_timer = 0.0f;
+
+static void undo_bm_ui_stash(void* ui, uintptr_t)
+{
+    if (!ui || ui != g_bm_stashed_ui)
+        return;
+    g_bm_stashed_ui = nullptr;
+    if (skg::readable(ui, 0x1A4)) {
+        void** new_b = F<void**>(ui, 0x94);
+        void** new_e = F<void**>(ui, 0x98);
+        if (new_b && new_e && new_e > new_b && (size_t)(new_e - new_b) <= 64 &&
+            skg::readable(new_b, (size_t)(new_e - new_b) * sizeof(void*))) {
+            for (void** it = new_b; it < new_e; ++it) {
+                if (*it && vtable_ok(*it, 0x08))
+                    vcall<void>(*it, 1);
+                *it = nullptr;
+            }
+            F<void**>(ui, 0x98) = new_b;
+        }
+        void** cur_b = F<void**>(ui, 0x94);
+        void** cur_cap = F<void**>(ui, 0x9C);
+        if (cur_b && cur_cap && (size_t)(cur_cap - cur_b) >= g_bm_stashed_host.size()) {
+            for (size_t i = 0; i < g_bm_stashed_host.size(); i++)
+                cur_b[i] = g_bm_stashed_host[i];
+            F<void**>(ui, 0x98) = cur_b + g_bm_stashed_host.size();
+        }
+        F<float>(ui, 0x1A0) = g_bm_stashed_timer;
+    }
+    g_bm_stashed_host.clear();
+    g_bm_stashed_timer = 0.0f;
+}
 
 LIFECYCLE_STATE(
     "tribe.rivals_abilities_state", lifecycle::kSession | lifecycle::kWorld, nullptr,
@@ -751,12 +797,25 @@ LIFECYCLE_STATE(
         g_recent_fireworks.clear();
         g_recent_gift_drops.clear();
         g_pending_fish_spawns.clear();
+        g_pending_fish_tasks.clear();
+        g_fish_task_queued = false;
+        g_traps_had_any = false;
         for (auto& b : g_beastmaster)
             b = BeastmasterState{};
+        g_pending_bm_unenchant.clear();
+        g_pending_bm_chief_fx.clear();
+        g_bm_unenchant_queued = false;
+        g_bm_stashed_ui = nullptr;
+        g_bm_stashed_host.clear();
+        g_bm_stashed_timer = 0.0f;
     },
     []() -> size_t {
+        size_t bm_n = g_pending_bm_unenchant.size() + g_pending_bm_chief_fx.size();
+        for (const auto& b : g_beastmaster)
+            bm_n += b.animals.size();
         return g_social_snaps.size() + g_trap_owners.size() + g_guest_trap_proxies.size() +
-               g_recent_fireworks.size() + g_recent_gift_drops.size() + g_pending_fish_spawns.size();
+               g_recent_fireworks.size() + g_recent_gift_drops.size() + g_pending_fish_spawns.size() +
+               g_pending_fish_tasks.size() + bm_n;
     });
 
 static void record_recent_tribe_event(std::vector<RecentTribeEvent>& list, void* tribe, const net::Vec3& pos,
@@ -819,18 +878,34 @@ static void SK_THISCALL h_TribeTrapTrigger(void* trap)
     if (is_guest() && active() && !local_play())
         return;
     void* spoof = nullptr;
+    bool erase_after = false;
+    uint32_t expected_serial = 0;
     if (is_host() && tribe_rivals::active() && trap) {
         auto it = g_trap_owners.find(trap);
         if (it != g_trap_owners.end()) {
-            if (game::alive(game::LiveRef{it->second.tribe, it->second.tribe_serial, kTribeNoun}) &&
-                it->second.tribe != player_tribe())
-                spoof = it->second.tribe;
-            g_trap_owners.erase(it);
+            uint32_t cur_serial = game::object_serial(trap);
+            if (cur_serial != 0 && cur_serial == it->second.trap_serial) {
+                if (game::alive(game::LiveRef{it->second.tribe, it->second.tribe_serial, kTribeNoun}) &&
+                    it->second.tribe != player_tribe())
+                    spoof = it->second.tribe;
+                erase_after = true;
+                expected_serial = cur_serial;
+            } else {
+                // BUG-1716: Stale ABA pointer entry; discard without spoofing.
+                g_trap_owners.erase(it);
+            }
         }
     }
-    ScopedTribePtr pt_guard(g_spoof_get_player_tribe, spoof, spoof != nullptr, "tribe.trap_pt");
-    ScopedTribePtr own_guard(g_spoof_player_tribe, spoof, spoof != nullptr, "tribe.trap_own");
-    o_TribeTrapTrigger(trap);
+    {
+        ScopedTribePtr pt_guard(g_spoof_get_player_tribe, spoof, spoof != nullptr, "tribe.trap_pt");
+        ScopedTribePtr own_guard(g_spoof_player_tribe, spoof, spoof != nullptr, "tribe.trap_own");
+        o_TribeTrapTrigger(trap);
+    }
+    if (erase_after) {
+        auto it = g_trap_owners.find(trap);
+        if (it != g_trap_owners.end() && it->second.trap_serial == expected_serial)
+            g_trap_owners.erase(it);
+    }
 }
 
 using BTCallback_t = int(SK_CDECL*)(void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
@@ -852,14 +927,15 @@ static int SK_CDECL h_BTFireworksReaction(void* c, uint32_t a1, uint32_t a2, uin
 static BTCallback_t o_BTBundleNodeTick = nullptr;
 static int SK_CDECL h_BTBundleNodeTick(void* c, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5)
 {
-    // BUG-1644: When an NPC picks up a dropped gift basket in BT_BundleNodeTick, spoof GetPlayerTribe to the Guest giver.
+    // BUG-1644 / BUG-1717: When any other tribe's citizen (NPC, Guest 2, or Host) picks up a dropped gift basket
+    // in BT_BundleNodeTick, spoof GetPlayerTribe to the Guest giver (giver != recipient ct && giver != player_tribe()).
     void* spoof = nullptr;
     if (is_host() && tribe_rivals::active() && is_citizen(c) && !g_recent_gift_drops.empty()) {
         void* ct = skg::readable((const uint8_t*)c + kOwnerTribeOff, 4) ? F<void*>(c, kOwnerTribeOff) : nullptr;
-        if (ct && !tribe_rivals::is_player_owned_tribe(ct)) {
+        if (ct) {
             double now = H ? H->time_seconds() : 0.0;
             void* giver = find_recent_tribe_event(g_recent_gift_drops, game::position(c), now, 25.0f);
-            if (giver && giver != player_tribe())
+            if (giver && giver != ct && giver != player_tribe())
                 spoof = giver;
         }
     }
@@ -868,12 +944,33 @@ static int SK_CDECL h_BTBundleNodeTick(void* c, uint32_t a1, uint32_t a2, uint32
     return o_BTBundleNodeTick(c, a1, a2, a3, a4, a5);
 }
 
+static void unenchant_beastmaster_animal(void* a, void* guest_tribe)
+{
+    if (!a || !game::listed(a, 0x18EB45Eu) || !skg::readable(a, 0xE40))
+        return;
+    if (F<uint8_t>(a, 0x135) == 0 || game::is_dead(a))
+        return;
+    // Replicate cTribeUI::Update (0x00CDF840..0x00CDF8C1) expiry cleanup.
+    if (a_BTTerminate)
+        skg::cdecl_call<void>(a_BTTerminate, a);
+    void* dom_h = (guest_tribe && skg::readable((const uint8_t*)guest_tribe + 0x19CC, 4))
+                      ? F<void*>(guest_tribe, 0x19CC)
+                      : nullptr;
+    void* ah = game::herd_of(a);
+    if (!dom_h || ah != dom_h)
+        game::set_political_id(a, 0xFFFFFFFFu);
+    F<uint32_t>(a, 0xB58) &= ~0x4000u;
+    F<int>(a, 0xE3C) = -1;
+    game::idle_refresh(a, true);
+    game::stop_effect(a, 0x0ADFF412u);
+}
+
 static BTCallback_t o_BTBeastmaster = nullptr;
 static uintptr_t a_TribeUIGet_early = 0;
 static int SK_CDECL h_BTBeastmaster(void* c, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5)
 {
-    // BUG-1643: Isolate Guest Beastmaster enchanted animal vector (TribeUI+0x94) and timer (+0x1A0) from Host's list
-    // without swapping foreign-allocator vector buffers: temporarily stash Host's live pointers during Guest execution.
+    // BUG-1643 / BUG-1716: Isolate Guest Beastmaster enchanted animal vector (TribeUI+0x94) and timer (+0x1A0)
+    // from Host's list under an RAII/lend-ledger guard and enforce the native 4-animal cap per owner.
     if (!is_host() || !tribe_rivals::active() || !is_citizen(c) || !a_TribeUIGet_early)
         return o_BTBeastmaster(c, a1, a2, a3, a4, a5);
     void* ct = skg::readable((const uint8_t*)c + kOwnerTribeOff, 4) ? F<void*>(c, kOwnerTribeOff) : nullptr;
@@ -883,63 +980,121 @@ static int SK_CDECL h_BTBeastmaster(void* c, uint32_t a1, uint32_t a2, uint32_t 
     void* ui = skg::cdecl_call<void*>(a_TribeUIGet_early);
     if (!ui || !skg::readable((const uint8_t*)ui + 0x94, 12) || !skg::readable((const uint8_t*)ui + 0x1A0, 4))
         return o_BTBeastmaster(c, a1, a2, a3, a4, a5);
+
+    // Prune dead/destroyed animals from this Guest's active Beastmaster list before enforcing cap.
+    auto& bm = g_beastmaster[owner];
+    bm.animals.erase(
+        std::remove_if(bm.animals.begin(), bm.animals.end(),
+                       [](const game::LiveRef& ref) { return !game::alive(ref) || game::is_dead(ref.p); }),
+        bm.animals.end());
+
     void** vec_b = F<void**>(ui, 0x94);
     void** vec_e = F<void**>(ui, 0x98);
-    float saved_timer = F<float>(ui, 0x1A0);
-    std::vector<void*> saved_host;
+    g_bm_stashed_host.clear();
     if (vec_b && vec_e && vec_e > vec_b && (size_t)(vec_e - vec_b) <= 64 &&
         skg::readable(vec_b, (size_t)(vec_e - vec_b) * sizeof(void*))) {
-        saved_host.assign(vec_b, vec_e);
-        F<void**>(ui, 0x98) = vec_b; // clear count without freeing Spore's capacity
+        g_bm_stashed_host.assign(vec_b, vec_e);
     }
+    g_bm_stashed_timer = F<float>(ui, 0x1A0);
+    g_bm_stashed_ui = ui;
+
+    size_t mark = game::swap_open(undo_bm_ui_stash, ui, 0, "tribe.bm_ui");
+    struct BmGuard {
+        void* ui = nullptr;
+        size_t mark = 0;
+        bool committed = false;
+        ~BmGuard()
+        {
+            if (!committed)
+                undo_bm_ui_stash(ui, 0);
+            game::swap_close(mark);
+        }
+    } bm_guard{ui, mark, false};
+
+    if (!g_bm_stashed_host.empty())
+        F<void**>(ui, 0x98) = vec_b; // clear count without freeing Spore's capacity
     F<float>(ui, 0x1A0) = 0.0f;
+
     int r = 0;
     {
         ScopedTribePtr pt_guard(g_spoof_get_player_tribe, ct, true, "tribe.bm_pt");
         ScopedTribePtr own_guard(g_spoof_player_tribe, ct, true, "tribe.bm_own");
         r = o_BTBeastmaster(c, a1, a2, a3, a4, a5);
     }
-    // Capture any animals newly added by Guest's Beastmaster cast and restore Host's vector & timer cleanly.
+
+    // Capture newly added animals up to the native 4-animal cap, un-enchanting any overflow immediately.
     void** new_b = F<void**>(ui, 0x94);
     void** new_e = F<void**>(ui, 0x98);
     if (new_b && new_e && new_e > new_b && (size_t)(new_e - new_b) <= 64 &&
         skg::readable(new_b, (size_t)(new_e - new_b) * sizeof(void*))) {
         double now = H ? H->time_seconds() : 0.0;
-        g_beastmaster[owner].animals.clear();
         for (void** it = new_b; it < new_e; ++it) {
-            if (*it) {
-                g_beastmaster[owner].animals.push_back(game::LiveRef{*it, game::object_serial(*it), 0x18EB45Eu});
+            void* a = *it;
+            if (a) {
+                uint32_t ser = game::object_serial(a);
+                bool already = false;
+                for (const auto& existing : bm.animals) {
+                    if (existing.p == a && existing.serial == ser) {
+                        already = true;
+                        break;
+                    }
+                }
+                if (!already) {
+                    if (tribe_logic::beastmaster_cap_room(bm.animals.size()) > 0) {
+                        bm.animals.push_back(game::LiveRef{a, ser, 0x18EB45Eu});
+                    } else {
+                        // BUG-1716: Enforce native 4-animal cap; un-enchant overflow animal immediately.
+                        unenchant_beastmaster_animal(a, ct);
+                    }
+                }
                 // BUG-1698: Release each popped intrusive_ptr<cCreatureAnimal> (Object::Release = vt slot 1)
                 // before rewinding cTribeUI+0x98 mpEnd so enchanted creatures never leak refs.
-                if (vtable_ok(*it, 0x08))
-                    vcall<void>(*it, 1);
+                if (vtable_ok(a, 0x08))
+                    vcall<void>(a, 1);
                 *it = nullptr;
             }
         }
         float nt = F<float>(ui, 0x1A0);
-        g_beastmaster[owner].expires_at = now + ((std::isfinite(nt) && nt > 1.0f) ? (double)nt : 30.0);
+        bm.chief = game::live_ref(c, kMemberNoun);
+        bm.tribe = game::live_ref(ct, kTribeNoun);
+        bm.expires_at = now + ((std::isfinite(nt) && nt > 1.0f) ? (double)nt : 30.0);
         F<void**>(ui, 0x98) = new_b;
     }
-    // Restore Host's saved entries into whatever buffer is now at ui+0x94 (capacity >= saved_host.size()).
+
+    // Restore Host's saved entries and timer cleanly.
     void** cur_b = F<void**>(ui, 0x94);
     void** cur_cap = F<void**>(ui, 0x9C);
-    if (cur_b && cur_cap && (size_t)(cur_cap - cur_b) >= saved_host.size()) {
-        for (size_t i = 0; i < saved_host.size(); i++)
-            cur_b[i] = saved_host[i];
-        F<void**>(ui, 0x98) = cur_b + saved_host.size();
+    if (cur_b && cur_cap && (size_t)(cur_cap - cur_b) >= g_bm_stashed_host.size()) {
+        for (size_t i = 0; i < g_bm_stashed_host.size(); i++)
+            cur_b[i] = g_bm_stashed_host[i];
+        F<void**>(ui, 0x98) = cur_b + g_bm_stashed_host.size();
     }
-    F<float>(ui, 0x1A0) = saved_timer;
+    F<float>(ui, 0x1A0) = g_bm_stashed_timer;
+    g_bm_stashed_ui = nullptr;
+    g_bm_stashed_host.clear();
+    g_bm_stashed_timer = 0.0f;
+    bm_guard.committed = true;
     return r;
 }
 
 static BTCallback_t o_BTFlyingFish = nullptr;
 static int SK_CDECL h_BTFlyingFish(void* c, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5)
 {
+    int st_before = (a5 && skg::readable((const uint8_t*)a5 + 4, 4)) ? *(const int*)((const uint8_t*)a5 + 4) : -1;
     int r = o_BTFlyingFish(c, a1, a2, a3, a4, a5);
-    // BUG-1661: Track Flying Fish casts on Host so off-camera Swarm particle culling still spawns fish bundles.
-    if (is_host() && active() && is_citizen(c)) {
+    int st_after = (a5 && skg::readable((const uint8_t*)a5 + 4, 4)) ? *(const int*)((const uint8_t*)a5 + 4) : -1;
+    // BUG-1661 / BUG-1716: Only state 3 spawns Swarm effect 0x3F370771; track only when state[1] leaves 3 so
+    // walk/windup (states 0..2) and cancelled casts never cause double or phantom fish bundles.
+    if (is_host() && active() && is_citizen(c) && st_before == 3 && st_after != 3) {
         double now = H ? H->time_seconds() : 0.0;
         net::Vec3 p = game::position(c);
+        if (a5 && skg::readable((const uint8_t*)a5 + 8, 12)) {
+            net::Vec3 sp{*(const float*)((const uint8_t*)a5 + 8), *(const float*)((const uint8_t*)a5 + 12),
+                         *(const float*)((const uint8_t*)a5 + 16)};
+            if (std::isfinite(sp.x) && std::isfinite(sp.y) && std::isfinite(sp.z) &&
+                (sp.x * sp.x + sp.y * sp.y + sp.z * sp.z) > 1.0f)
+                p = sp;
+        }
         bool exists = false;
         for (const auto& pf : g_pending_fish_spawns)
             if (net::dist(pf.pos, p) < 20.0f && now < pf.trigger_at + 10.0) {
@@ -952,10 +1107,24 @@ static int SK_CDECL h_BTFlyingFish(void* c, uint32_t a1, uint32_t a2, uint32_t a
     return r;
 }
 
-void note_host_flying_fish_drop()
+void note_host_flying_fish_drop(const net::Vec3& pos)
 {
-    for (auto& pf : g_pending_fish_spawns)
-        pf.spawned = true;
+    if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
+        return;
+    // BUG-1716: Match only the nearest non-spawned entry within 25 m so concurrent rival casts are not cancelled.
+    PendingFishSpawn* best = nullptr;
+    float best_d = 25.0f;
+    for (auto& pf : g_pending_fish_spawns) {
+        if (pf.spawned)
+            continue;
+        float d = net::dist(pf.pos, pos);
+        if (d < best_d) {
+            best_d = d;
+            best = &pf;
+        }
+    }
+    if (best)
+        best->spawned = true;
 }
 
 using TribeAllianceCelebration_t = void(SK_CDECL*)(void*);
@@ -969,33 +1138,57 @@ static void SK_CDECL h_TribeAllianceCelebration(void* target_tribe)
     o_TribeAllianceCelebration(target_tribe);
 }
 
+// BUG-1719: RAII + lend-ledger guard for shared TribeGameUI social meter (+0x68 progress, +0x7C fail flag).
+struct ScopedSocialUi {
+    void* ui = nullptr;
+    uint32_t saved_prog_bits = 0;
+    uint8_t saved_fail = 0;
+    size_t mark = 0;
+    bool active = false;
+    ScopedSocialUi(void* target_ui, bool enable, const char* what)
+    {
+        if (!enable || !target_ui || !skg::readable(target_ui, 0x80))
+            return;
+        ui = target_ui;
+        saved_prog_bits = F<uint32_t>(ui, 0x68);
+        saved_fail = F<uint8_t>(ui, 0x7C);
+        mark = game::swap_open(game::swap_undo_u32, (uint8_t*)ui + 0x68, (uintptr_t)saved_prog_bits, what);
+        game::swap_open(game::swap_undo_u8, (uint8_t*)ui + 0x7C, (uintptr_t)saved_fail, what);
+        active = true;
+    }
+    ~ScopedSocialUi()
+    {
+        if (!active)
+            return;
+        if (skg::readable(ui, 0x80)) {
+            F<uint32_t>(ui, 0x68) = saved_prog_bits;
+            F<uint8_t>(ui, 0x7C) = saved_fail;
+        }
+        game::swap_close(mark, 2);
+    }
+    ScopedSocialUi(const ScopedSocialUi&) = delete;
+    ScopedSocialUi& operator=(const ScopedSocialUi&) = delete;
+};
+
 using SocialSessionInit_t = void(SK_THISCALL*)(void*, void*, void*, void*, void*);
 static SocialSessionInit_t o_SocialSessionInit = nullptr;
 static void* tribe_social_ui();
 static void SK_THISCALL h_SocialSessionInit(void* session, void* perf_tribe, void* target_tribe, void* target_chief,
                                             void* actor)
 {
-    // BUG-1644: Preserve Host's live social UI progress when a Guest rival tribe concurrently opens a SocialSession.
+    // BUG-1644 / BUG-1719: Preserve Host's live social UI progress under RAII/lend-ledger guard when a Guest rival tribe opens a SocialSession.
     void* ui = (is_host() && tribe_rivals::active() && perf_tribe && perf_tribe != player_tribe()) ? tribe_social_ui() : nullptr;
-    float saved_prog = 0.0f;
-    uint8_t saved_fail = 0;
-    if (ui && skg::readable(ui, 0x80)) {
-        saved_prog = F<float>(ui, 0x68);
-        saved_fail = F<uint8_t>(ui, 0x7C);
-    }
+    ScopedSocialUi ui_guard(ui, ui != nullptr, "tribe.soc_init");
     o_SocialSessionInit(session, perf_tribe, target_tribe, target_chief, actor);
     if (is_host() && session)
         put_social_snap(session, {0.0f, 0, perf_tribe, H ? H->time_seconds() : 0.0});
-    if (ui && skg::readable(ui, 0x80)) {
-        F<float>(ui, 0x68) = saved_prog;
-        F<uint8_t>(ui, 0x7C) = saved_fail;
-    }
 }
 
 struct ActiveConsAbility {
-    void* chief = nullptr;
-    void* tribe = nullptr;
+    game::LiveRef chief;
+    game::LiveRef tribe;
     double until = 0.0;
+    bool together = false;
 };
 static ActiveConsAbility g_cons_active[8];
 LIFECYCLE_STATE("tribe.cons_active", lifecycle::kSession | lifecycle::kWorld, nullptr,
@@ -1039,7 +1232,8 @@ static void* cons_spoof_tribe_for_citizen(void* c)
         return t;
     double now = H ? H->time_seconds() : 0.0;
     for (const auto& ac : g_cons_active) {
-        if (ac.chief == c && ac.tribe == t && now < ac.until)
+        if (!ac.together && ac.chief.p == c && ac.tribe.p == t && now < ac.until && game::alive(ac.chief) &&
+            game::alive(ac.tribe))
             return t;
     }
     return nullptr;
@@ -1072,15 +1266,31 @@ static int SK_CDECL h_BTTick(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                          ? F<void*>((void*)self, kOwnerTribeOff)
                          : nullptr;
     void* st = cons_spoof_tribe_for_citizen((void*)self);
+    // BUG-1716: In Together mode, temporarily point target_tribe+0x11C at Guest's co-chieftain during its BT tick
+    // while its consequence ability is active so Citizen_IsLeader / Citizen_GetAbility never return nullptr.
+    void* together_swap_tribe = nullptr;
+    if (is_host() && !tribe_rivals::active() && bt_tribe && skg::readable(bt_tribe, 0x120) &&
+        F<void*>(bt_tribe, 0x11C) != (void*)self) {
+        double now = H ? H->time_seconds() : 0.0;
+        for (const auto& ac : g_cons_active) {
+            if (ac.together && ac.chief.p == (void*)self && ac.tribe.p == bt_tribe && now < ac.until &&
+                game::alive(ac.chief) && game::alive(ac.tribe)) {
+                together_swap_tribe = bt_tribe;
+                break;
+            }
+        }
+    }
     int r = 0;
     {
+        void* dummy_chief = nullptr;
+        void*& chief_slot = together_swap_tribe ? F<void*>(together_swap_tribe, 0x11C) : dummy_chief;
+        ScopedTribePtr together_chief_guard(chief_slot, (void*)self, together_swap_tribe != nullptr,
+                                            "tribe.bt_together_chief");
         ScopedTribePtr bt_guard(g_bt_current_tribe, bt_tribe, bt_tribe != nullptr, "tribe.bt_tribe");
         ScopedTribePtr spoof_guard(g_spoof_player_tribe, st, st != nullptr, "tribe.bt_spoof");
-        // BUG-1644: Isolate concurrent SocialSession progress on the shared [TribeGameUI+0x50] meter in Tribe Rivals.
+        // BUG-1644 / BUG-1719: Isolate concurrent SocialSession progress on the shared [TribeGameUI+0x50] meter in Tribe Rivals.
         void* soc_ss = nullptr;
         void* soc_ui = nullptr;
-        float soc_saved_prog = 0.0f;
-        uint8_t soc_saved_fail = 0;
         bool soc_swap_ui = false;
         if (is_host() && tribe_rivals::active() && a_SessionGet && is_citizen((void*)self) &&
             skg::readable((const uint8_t*)self + 0xB4C, 4)) {
@@ -1094,26 +1304,29 @@ static int SK_CDECL h_BTTick(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                         if (ui && skg::readable(ui, 0x80)) {
                             soc_ss = ss;
                             soc_ui = ui;
-                            soc_saved_prog = F<float>(ui, 0x68);
-                            soc_saved_fail = F<uint8_t>(ui, 0x7C);
-                            auto it = g_social_snaps.find(ss);
-                            if (it != g_social_snaps.end()) {
-                                F<float>(ui, 0x68) = it->second.progress;
-                                F<uint8_t>(ui, 0x7C) = it->second.failed;
-                            }
                             soc_swap_ui = (g_bt_current_tribe && g_bt_current_tribe != player_tribe());
                         }
                     }
                 }
             }
         }
-        r = o_BTTick(a0, a1, a2, a3, self, a5, a6, a7, a8);
-        if (soc_ss && soc_ui && skg::readable(soc_ui, 0x80)) {
-            put_social_snap(soc_ss, {F<float>(soc_ui, 0x68), F<uint8_t>(soc_ui, 0x7C), g_bt_current_tribe,
-                                     H ? H->time_seconds() : 0.0});
-            if (soc_swap_ui) {
-                F<float>(soc_ui, 0x68) = soc_saved_prog;
-                F<uint8_t>(soc_ui, 0x7C) = soc_saved_fail;
+        {
+            ScopedSocialUi soc_ui_guard(soc_ui, soc_swap_ui, "tribe.bt_soc_ui");
+            if (soc_ss && soc_ui && skg::readable(soc_ui, 0x80)) {
+                auto it = g_social_snaps.find(soc_ss);
+                if (it != g_social_snaps.end()) {
+                    F<float>(soc_ui, 0x68) = it->second.progress;
+                    F<uint8_t>(soc_ui, 0x7C) = it->second.failed;
+                } else if (soc_swap_ui) {
+                    // BUG-1719: Zero shared social UI before ticking an unseen Guest session so Host progress never leaks.
+                    F<float>(soc_ui, 0x68) = 0.0f;
+                    F<uint8_t>(soc_ui, 0x7C) = 0;
+                }
+            }
+            r = o_BTTick(a0, a1, a2, a3, self, a5, a6, a7, a8);
+            if (soc_ss && soc_ui && skg::readable(soc_ui, 0x80)) {
+                put_social_snap(soc_ss, {F<float>(soc_ui, 0x68), F<uint8_t>(soc_ui, 0x7C), g_bt_current_tribe,
+                                         H ? H->time_seconds() : 0.0});
             }
         }
     }
@@ -3166,13 +3379,13 @@ static std::vector<void*> baby_call(void* stage, const net::Vec3& p, uint8_t own
     std::vector<void*> out;
     void* pt = player_tribe();
     auto before = pt ? members(pt) : std::vector<void*>{};
-    birth_begin(pt, owner);
+    ScopedBirth birth(pt, owner); // BUG-1719: RAII + lend-ledger guard around o_BabyBorn
     o_BabyBorn(stage, p.x, p.y, p.z);
     if (pt)
         for (void* c : members(pt))
             if (std::find(before.begin(), before.end(), c) == before.end())
                 out.push_back(c);
-    birth_end(out);
+    birth.finish(out);
     return out;
 }
 // BUG-0824: "a member the host buys is given to the guest". Every game makes a baby for every purchase: the hut
@@ -4501,7 +4714,7 @@ static bool near_own_chief(void* c, uint8_t owner)
 using CTD_t = int(SK_THISCALL*)(void*, float, uint32_t, int, const void*, void*);
 static CTD_t o_CitizenTD;
 std::unordered_map<void*, EpicBlows> g_epic_blows; // BUG-0515 (diagnostics): an epic -> its blows on members
-static bool is_epic_animal(void* a)
+bool is_epic_animal(void* a)
 {
     static uintptr_t is_epic = H->sym("SporeCoop::cCreatureAnimal_IsEpic");
     return a && is_epic && !IsBadReadPtr(a, 8) && game::noun_id(a) == 0x18EB45E && thiscall<bool>(is_epic, a);
@@ -4620,9 +4833,10 @@ static int SK_THISCALL h_CitizenTD(void* comb, float dmg, uint32_t pol, int type
         // WP-R4 (BUG-1548): Tribe Rivals war/neutral damage gate between rival player tribes
         if (tribe_rivals::active() && !tribe_rivals::filter_citizen_damage(victim, ac))
             return 0;
-        // BUG-0899: friendly fire between two different players' members inside the shared player tribe
+        // BUG-0899 / BUG-1719: friendly fire between two different players' members inside the shared player tribe
         bool is_ff_hit = false;
-        if (vt == pt && pt && ac && F<void*>(ac, kOwnerTribeOff) == pt) {
+        if (vt == pt && pt && ac && is_citizen(ac) && skg::readable((const uint8_t*)ac + kOwnerTribeOff, 4) &&
+            F<void*>(ac, kOwnerTribeOff) == pt) {
             uint8_t vo = owner_of(victim);
             auto gate = tribe_logic::ff_damage_gate(ff_on(), ao, vo);
             if (gate == tribe_logic::FfGate::Block) {
@@ -4676,7 +4890,9 @@ static int SK_THISCALL h_CitizenTD(void* comb, float dmg, uint32_t pol, int type
             if (dmg >= hp && mx > 0 && now - g_chief_saved[victim] > 60) {
                 for (void* m : members(pt)) {
                     uint8_t mo = owner_of(m);
-                    if (mo < 0xFE && mo != o && net::dist(game::position(m), game::position(victim)) < 15.f) {
+                    // BUG-1719: Dead or KO partner members cannot rescue chiefs.
+                    if (tribe_logic::can_rescue_chief(mo, o, game::is_dead(m), game::health(m),
+                                                      net::dist(game::position(m), game::position(victim)))) {
                         dmg = std::max(0.f, hp - mx * 0.3f);
                         g_chief_saved[victim] = now;
                         g_chief_rescues++;
@@ -4735,16 +4951,22 @@ static bool SK_CDECL h_HealTick(void* healer, void* a2, void* a3, void* a4, void
                                 void* a9, void* a10, void* a11, void* a12)
 {
     void* pat = nullptr;
+    game::LiveRef pat_ref;
     float hp0 = 0, mx = 0;
     if (is_host() && active() && target && a_PatientOf) {
         pat = skg::cdecl_call<void*>(a_PatientOf, *target);
-        if (pat) {
+        // BUG-1719: Verify patient is listed, readable, and has a valid cCombatant vtable before dereferencing.
+        if (pat && game::listed(pat) && skg::readable(pat, 0x5E4) && vtable_ok((uint8_t*)pat + 0x5A8, 0x28)) {
+            pat_ref = game::live_ref(pat);
             hp0 = F<float>(pat, 0x5E0);
             mx = g_fix_heal_max ? game::max_health(pat) : F<float>(pat, 0x5D4);
+        } else {
+            pat = nullptr;
         }
     }
     bool r = o_HealTick(healer, a2, a3, a4, a5, target, a7, a8, a9, a10, a11, a12);
-    if (!tribe_rivals::active() && pat && mx > 0 && hp0 < mx && F<float>(pat, 0x5E0) >= mx) {
+    if (!tribe_rivals::active() && pat && game::alive(pat_ref) && skg::readable(pat, 0x5E4) && mx > 0 && hp0 < mx &&
+        F<float>(pat, 0x5E0) >= mx) {
         uint8_t ho = owner_of(healer), po = owner_of(pat);
         if (ho < 0xFE && po < 0xFE && ho != po) {
             bonus_food(5);
@@ -5002,9 +5224,9 @@ bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& /*pos*
     if (target_tribe && skg::readable(target_tribe, 0x120)) {
         orig_tribe_chief = F<void*>(target_tribe, 0x11C);
         if (!rivals_on) {
-            // BUG-1643 / BUG-1661: In Tribe Together, do NOT hijack Host's chieftain or Host's native cooldown.
+            // BUG-1643 / BUG-1661 / BUG-1716: In Tribe Together, do NOT hijack Host's chieftain or Host's native cooldown.
             // Pick Guest `from`'s own chief (g_chief[from] or an adult owned by `from`) and temporarily point
-            // tribe+0x11C at it only for Ability_Use so Host's chieftain stays undisturbed.
+            // tribe+0x11C at it via ScopedTribePtr during Ability_Use (and in h_BTTick while active).
             auto it = g_chief.find(from);
             if (it != g_chief.end() && it->second && game::listed(it->second, kMemberNoun) &&
                 !game::is_dead(it->second) && F<void*>(it->second, kOwnerTribeOff) == target_tribe)
@@ -5020,10 +5242,8 @@ bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& /*pos*
             }
             if (!chief)
                 chief = orig_tribe_chief; // fallback if guest has no adult yet
-            if (chief && chief != orig_tribe_chief) {
-                F<void*>(target_tribe, 0x11C) = chief;
+            if (chief && chief != orig_tribe_chief)
                 temp_swap_chief = true;
-            }
         } else {
             chief = orig_tribe_chief;
             if (!chief || !game::listed(chief, kMemberNoun) || game::is_dead(chief)) {
@@ -5040,6 +5260,12 @@ bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& /*pos*
             }
         }
     }
+    void* dummy_chief_slot = nullptr;
+    void*& tribe_chief_slot = (temp_swap_chief && target_tribe && skg::readable(target_tribe, 0x120))
+                                  ? F<void*>(target_tribe, 0x11C)
+                                  : dummy_chief_slot;
+    ScopedTribePtr chief_swap_guard(tribe_chief_slot, chief, temp_swap_chief && target_tribe != nullptr,
+                                    "tribe.cons_chief");
     int ab_idx = chieftain_ability_index_for_type(chief, ab_type);
     double now = H ? H->time_seconds() : 0.0;
     // In Together mode, gate strictly by Guest's own g_cons_cd (independent from Host's native cooldown).
@@ -5049,8 +5275,6 @@ bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& /*pos*
                                                          target_tribe != nullptr, chief != nullptr && ab_idx >= 0,
                                                          on_cd);
     if (res != tribe_logic::ConsAbilityResult::Allow || !a_AbilityUse) {
-        if (temp_swap_chief && target_tribe && skg::readable(target_tribe, 0x120))
-            F<void*>(target_tribe, 0x11C) = orig_tribe_chief;
         g_cons_ab_denied++;
         H->log(M, SK_INFO,
                "tribe: denied guest %u consequence ability %d (%s): reason=%u cards=(%08X,%08X) tribe=%p chief=%p idx=%d (BUG-1564)",
@@ -5059,7 +5283,8 @@ bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& /*pos*
         return false;
     }
     if (from < 8)
-        g_cons_active[from] = {chief, target_tribe, now + 15.0};
+        g_cons_active[from] = {game::live_ref(chief, kMemberNoun), game::live_ref(target_tribe, kTribeNoun),
+                               now + 20.0, !rivals_on};
     if (ab_type == tribe_logic::kConsAbilityFireworks && target_tribe && chief) // BUG-1643
         record_recent_tribe_event(g_recent_fireworks, target_tribe, game::position(chief), now, 25.0);
     {
@@ -5068,8 +5293,6 @@ bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& /*pos*
         skg::cdecl_call<void>(a_AbilityUse, chief, ab_idx);
     }
     double cd_sec = tribe_logic::consequence_guard_cooldown(chieftain_ability_recharge_sec(chief, ab_idx));
-    if (temp_swap_chief && target_tribe && skg::readable(target_tribe, 0x120))
-        F<void*>(target_tribe, 0x11C) = orig_tribe_chief;
     g_cons_cd.mark_used(from, ab_type, now, cd_sec);
     g_cons_ab_ran++;
     host_send_combat_and_cd(from, now); // BUG-1643 / BUG-1683: sync real cooldown immediately to Guest HUD
@@ -5468,12 +5691,20 @@ static void tribe_social_send_for_tribe(double now, void* pt, uint8_t target_pid
         w.u8(p.tool);
         w.u8(p.ready);
     }
+    // BUG-1720: Keep reliable for state edge transitions; send periodic 10 Hz ticks unreliably.
     if (rivals_on) {
-        C.sess->send_reliable_to(target_pid, net::MSG_TRIBE_ANIM, w);
+        if (edge)
+            C.sess->send_reliable_to(target_pid, net::MSG_TRIBE_ANIM, w);
+        else
+            C.sess->send_unreliable_to(target_pid, net::MSG_TRIBE_ANIM, w);
     } else {
         for (auto& pl : C.sess->players())
-            if (pl.id != 0)
-                C.sess->send_reliable_to(pl.id, net::MSG_TRIBE_ANIM, w);
+            if (pl.id != 0) {
+                if (edge)
+                    C.sess->send_reliable_to(pl.id, net::MSG_TRIBE_ANIM, w);
+                else
+                    C.sess->send_unreliable_to(pl.id, net::MSG_TRIBE_ANIM, w);
+            }
     }
     g_guest_social_tx++;
 }
@@ -6728,8 +6959,23 @@ static bool tool_set_pose(void* tool, const net::Vec3& pos, const net::Quat& rot
     return true;
 }
 
+static double g_last_rotate_tx = -10.0;
+static net::Vec3 g_last_rotate_pos{};
+static net::Quat g_last_rotate_rot{};
+static double g_move_tool_rx_at[8] = {};
+LIFECYCLE_STATE(
+    "tribe.tool_move_pace", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] {
+        g_last_rotate_tx = -10.0;
+        g_last_rotate_pos = {};
+        g_last_rotate_rot = {};
+        for (double& t : g_move_tool_rx_at)
+            t = 0.0;
+    },
+    []() -> size_t { return 0; });
+
 static void host_broadcast_tool_pose(void* tribe, int kind, const net::Vec3& old_pos, const net::Vec3& new_pos,
-                                     const net::Quat& rot, uint8_t skip_pid = 0xFF)
+                                     const net::Quat& rot, uint8_t skip_pid = 0xFF, bool reliable = true)
 {
     if (!is_host() || !active() || !tribe)
         return;
@@ -6742,8 +6988,12 @@ static void host_broadcast_tool_pose(void* tribe, int kind, const net::Vec3& old
     w.f32(new_pos.x); w.f32(new_pos.y); w.f32(new_pos.z);
     w.f32(rot.x); w.f32(rot.y); w.f32(rot.z); w.f32(rot.w);
     for (const auto& pl : C.sess->players()) {
-        if (pl.id != C.sess->my_id() && pl.id != skip_pid)
-            C.sess->send_reliable_to(pl.id, net::MSG_TRIBE_ANIM, w);
+        if (pl.id != C.sess->my_id() && pl.id != skip_pid) {
+            if (reliable)
+                C.sess->send_reliable_to(pl.id, net::MSG_TRIBE_ANIM, w);
+            else
+                C.sess->send_unreliable_to(pl.id, net::MSG_TRIBE_ANIM, w);
+        }
     }
 }
 
@@ -6800,7 +7050,7 @@ static void* planner_held_tool(void* editor)
     return (gd && game::listed(gd, kToolNoun) && skg::readable(gd, 0x1FC)) ? gd : nullptr;
 }
 
-static void relay_or_broadcast_tool_move(void* tool, const net::Vec3& old_pos)
+static void relay_or_broadcast_tool_move(void* tool, const net::Vec3& old_pos, bool reliable = true)
 {
     if (!active() || game::mode_id() != modes::kTribe || !tool || !game::listed(tool, kToolNoun))
         return;
@@ -6813,7 +7063,7 @@ static void relay_or_broadcast_tool_move(void* tool, const net::Vec3& old_pos)
     if (!tool_get_pose(tool, new_pos, rot))
         return;
     if (is_host()) {
-        host_broadcast_tool_pose(tt, kind, old_pos, new_pos, rot);
+        host_broadcast_tool_pose(tt, kind, old_pos, new_pos, rot, 0xFF, reliable);
     } else if (is_guest() && !local_play()) {
         void* my_t = tribe_rivals::active() ? tribe_rivals::tribe_of_player(C.sess->my_id()) : player_tribe();
         if (tt != my_t)
@@ -6829,7 +7079,10 @@ static void relay_or_broadcast_tool_move(void* tool, const net::Vec3& old_pos)
         write_target(w, tgt);
         w.f32(new_pos.x); w.f32(new_pos.y); w.f32(new_pos.z);
         w.f32(rot.x); w.f32(rot.y); w.f32(rot.z); w.f32(rot.w);
-        C.sess->send_reliable_to(0, net::MSG_TRIBE_CMD, w);
+        if (reliable)
+            C.sess->send_reliable_to(0, net::MSG_TRIBE_CMD, w);
+        else
+            C.sess->send_unreliable_to(0, net::MSG_TRIBE_CMD, w);
         g_cmds_sent++;
     }
 }
@@ -6845,7 +7098,7 @@ static int SK_THISCALL h_CommunityEditorDrop(void* editor, int a1, int a2)
     bool had = tool && tool_get_pose(tool, old_pos, old_rot);
     int res = o_CommunityEditorDrop(editor, a1, a2);
     if (had && game::alive(game::LiveRef{tool, ser, kToolNoun}))
-        relay_or_broadcast_tool_move(tool, old_pos);
+        relay_or_broadcast_tool_move(tool, old_pos, true);
     return res;
 }
 
@@ -6859,8 +7112,23 @@ static int SK_THISCALL h_CommunityEditorRotate(void* editor, int a1, int a2)
     net::Quat old_rot{};
     bool had = tool && tool_get_pose(tool, old_pos, old_rot);
     int res = o_CommunityEditorRotate(editor, a1, a2);
-    if (had && game::alive(game::LiveRef{tool, ser, kToolNoun}))
-        relay_or_broadcast_tool_move(tool, old_pos);
+    if (had && game::alive(game::LiveRef{tool, ser, kToolNoun})) {
+        // BUG-1720: Throttle drag-rotation pose updates to ~10 Hz + epsilon and send unreliably (Drop sends reliable).
+        net::Vec3 cur_pos{};
+        net::Quat cur_rot{};
+        double now = H ? H->time_seconds() : 0.0;
+        if (tool_get_pose(tool, cur_pos, cur_rot)) {
+            float pd = net::dist(cur_pos, g_last_rotate_pos);
+            float dot = std::fabs(cur_rot.x * g_last_rotate_rot.x + cur_rot.y * g_last_rotate_rot.y +
+                                  cur_rot.z * g_last_rotate_rot.z + cur_rot.w * g_last_rotate_rot.w);
+            if (tribe_logic::should_send_rotate_pose(now, g_last_rotate_tx, pd, dot)) {
+                g_last_rotate_tx = now;
+                g_last_rotate_pos = cur_pos;
+                g_last_rotate_rot = cur_rot;
+                relay_or_broadcast_tool_move(tool, old_pos, false);
+            }
+        }
+    }
     return res;
 }
 
@@ -6898,8 +7166,13 @@ bool host_sell_together_tool(uint8_t from, int kind)
 
 bool host_move_tool(uint8_t from, int kind, const net::Vec3& old_pos, const net::Vec3& new_pos, const net::Quat& rot)
 {
-    if (!is_host() || !active() || from == 0 || !tribe_logic::valid_tribe_tool_kind(kind))
+    if (!is_host() || !active() || from == 0 || from >= 8 || !tribe_logic::valid_tribe_tool_kind(kind))
         return false;
+    // BUG-1720: Per-player rate limit on kCmdMoveTool (20 Hz ceiling; drops reliable-flood spam).
+    double now = H ? H->time_seconds() : 0.0;
+    if (now > 0.0 && now - g_move_tool_rx_at[from] < 0.05)
+        return false;
+    g_move_tool_rx_at[from] = now;
     void* owner_tribe = tribe_rivals::active() ? tribe_rivals::tribe_of_player(from) : player_tribe();
     if (!owner_tribe)
         return false;
@@ -6924,7 +7197,7 @@ bool host_move_tool(uint8_t from, int kind, const net::Vec3& old_pos, const net:
         return false;
     if (!tool_set_pose(best, new_pos, rot))
         return false;
-    host_broadcast_tool_pose(owner_tribe, kind, old_pos, new_pos, rot, from);
+    host_broadcast_tool_pose(owner_tribe, kind, old_pos, new_pos, rot, from, true);
     return true;
 }
 
@@ -6985,10 +7258,124 @@ LIFECYCLE_STATE(
     },
     []() -> size_t { return g_pending_guest_traps.size(); });
 
+static void flush_bm_unenchant_task(void*)
+{
+    g_bm_unenchant_queued = false;
+    if (!is_host() || game::mode_id() != modes::kTribe) {
+        g_pending_bm_unenchant.clear();
+        g_pending_bm_chief_fx.clear();
+        return;
+    }
+    auto animals = std::move(g_pending_bm_unenchant);
+    auto chiefs = std::move(g_pending_bm_chief_fx);
+    g_pending_bm_unenchant.clear();
+    g_pending_bm_chief_fx.clear();
+    for (const auto& cref : chiefs) {
+        if (game::alive(cref))
+            game::stop_effect(cref.p, 0x1D491515u);
+    }
+    // If cTribeUI+0x94 is currently empty and already has capacity, hand non-domesticated animals to Spore's
+    // native cTribeUI::Update expiry pass (which also calls ReselectBT 0x00C04440); otherwise un-enchant directly.
+    void* ui = a_TribeUIGet_early ? skg::cdecl_call<void*>(a_TribeUIGet_early) : nullptr;
+    void** vec_b = (ui && skg::readable((const uint8_t*)ui + 0x94, 12) && skg::readable((const uint8_t*)ui + 0x1A0, 4))
+                       ? F<void**>(ui, 0x94)
+                       : nullptr;
+    void** vec_e = vec_b ? F<void**>(ui, 0x98) : nullptr;
+    void** vec_cap = vec_b ? F<void**>(ui, 0x9C) : nullptr;
+    size_t ui_cap = (vec_b && vec_e == vec_b && vec_cap && vec_cap > vec_b) ? (size_t)(vec_cap - vec_b) : 0;
+    size_t ui_pushed = 0;
+    for (const auto& aref : animals) {
+        if (!game::alive(aref) || game::is_dead(aref.p))
+            continue;
+        bool is_dom = false;
+        if (skg::readable((const uint8_t*)aref.p + 0xB65, 1) && F<uint8_t>(aref.p, 0xB65) != 0)
+            is_dom = true;
+        if (!is_dom && ui_pushed < ui_cap && vtable_ok(aref.p, 0x08)) {
+            vcall<void>(aref.p, 0); // AddRef for intrusive_ptr in cTribeUI+0x94
+            vec_b[ui_pushed++] = aref.p;
+        } else {
+            unenchant_beastmaster_animal(aref.p, nullptr);
+        }
+    }
+    if (ui_pushed > 0 && ui && vec_b) {
+        F<void**>(ui, 0x98) = vec_b + ui_pushed;
+        F<float>(ui, 0x1A0) = 0.0f; // expires on the very next native cTribeUI::Update tick
+    }
+}
+
+static void beastmaster_host_tick(double now)
+{
+    if (!is_host() || !active() || !tribe_rivals::active())
+        return;
+    bool queued_any = false;
+    for (size_t owner = 1; owner < 8; owner++) {
+        auto& bm = g_beastmaster[owner];
+        if (bm.animals.empty() && bm.expires_at <= 0.0)
+            continue;
+        bm.animals.erase(
+            std::remove_if(bm.animals.begin(), bm.animals.end(),
+                           [](const game::LiveRef& r) { return !game::alive(r) || game::is_dead(r.p); }),
+            bm.animals.end());
+        bool chief_dead = !game::alive(bm.chief) || game::is_dead(bm.chief.p);
+        if (now >= bm.expires_at || chief_dead || bm.animals.empty()) {
+            for (const auto& r : bm.animals)
+                g_pending_bm_unenchant.push_back(r);
+            if (game::alive(bm.chief))
+                g_pending_bm_chief_fx.push_back(bm.chief);
+            bm = BeastmasterState{};
+            queued_any = true;
+        }
+    }
+    if (queued_any && H && !g_bm_unenchant_queued &&
+        (!g_pending_bm_unenchant.empty() || !g_pending_bm_chief_fx.empty())) {
+        g_bm_unenchant_queued = true;
+        H->run_outside_frame(flush_bm_unenchant_task, nullptr);
+    }
+}
+
+static void flush_flying_fish_task(void*)
+{
+    g_fish_task_queued = false;
+    if (!is_host() || game::mode_id() != modes::kTribe || !a_BundleMgrGet || !a_BundleCreate) {
+        g_pending_fish_tasks.clear();
+        return;
+    }
+    auto centers = std::move(g_pending_fish_tasks);
+    g_pending_fish_tasks.clear();
+    void* bmgr = skg::cdecl_call<void*>(a_BundleMgrGet);
+    void* ground = (bmgr && skg::readable((const uint8_t*)bmgr + 0x1C, 4)) ? F<void*>(bmgr, 0x1C) : nullptr;
+    void* cont = ground ? (uint8_t*)ground + 0x34 : nullptr;
+    if (!cont)
+        return;
+    for (const auto& center : centers) {
+        // BUG-1716: Project 4 bundle offsets onto planet surface tangent basis and snap to ground_radius.
+        auto ring = tribe_logic::flying_fish_ring_positions(center.x, center.y, center.z, 2.5f);
+        for (const auto& rp : ring) {
+            void* b = thiscall<void*>(a_BundleCreate, bmgr, 5.0f, cont, 1); // type 1 = fish bundle
+            if (!b)
+                continue;
+            net::Vec3 bp{rp.x, rp.y, rp.z};
+            float gr = game::ground_radius(bp);
+            float blen = std::sqrt(bp.x * bp.x + bp.y * bp.y + bp.z * bp.z);
+            if (gr > 1.0f && blen > 1.0f) {
+                float s = gr / blen;
+                bp = {bp.x * s, bp.y * s, bp.z * s};
+            }
+            if (void* sp = game::cast(b, 0x1186577u); sp && vtable_ok(sp, 0x40)) {
+                float p[3] = {bp.x, bp.y, bp.z};
+                vcall<void>(sp, 0x38 / 4, (const float*)p);
+            }
+        }
+        H->log(M, SK_INFO, "tribe: deterministic off-camera Flying Fish spawn at (%.1f,%.1f,%.1f) (BUG-1661/BUG-1716)",
+               center.x, center.y, center.z);
+    }
+}
+
 static void flying_fish_host_tick(double now)
 {
     if (!is_host() || !active() || g_pending_fish_spawns.empty())
         return;
+    bool queued_any = false;
     for (auto it = g_pending_fish_spawns.begin(); it != g_pending_fish_spawns.end();) {
         if (it->spawned) {
             it = g_pending_fish_spawns.erase(it);
@@ -6998,28 +7385,16 @@ static void flying_fish_host_tick(double now)
             ++it;
             continue;
         }
-        // Swarm particles were culled off-camera on Host: deterministically spawn fish bundles on Host ground container.
-        if (a_BundleMgrGet && a_BundleCreate) {
-            void* bmgr = skg::cdecl_call<void*>(a_BundleMgrGet);
-            void* ground = (bmgr && skg::readable((const uint8_t*)bmgr + 0x1C, 4)) ? F<void*>(bmgr, 0x1C) : nullptr;
-            void* cont = ground ? (uint8_t*)ground + 0x34 : nullptr;
-            if (cont) {
-                for (int k = 0; k < 4; k++) {
-                    void* b = thiscall<void*>(a_BundleCreate, bmgr, 5.0f, cont, 1); // type 1 = fish bundle
-                    if (b) {
-                        float ang = (float)k * 1.5707963f;
-                        net::Vec3 bp{it->pos.x + std::cos(ang) * 2.5f, it->pos.y + std::sin(ang) * 2.5f, it->pos.z};
-                        if (void* sp = game::cast(b, 0x1186577u); sp && vtable_ok(sp, 0x40)) {
-                            float p[3] = {bp.x, bp.y, bp.z};
-                            vcall<void>(sp, 0x38 / 4, (const float*)p);
-                        }
-                    }
-                }
-                H->log(M, SK_INFO, "tribe: deterministic off-camera Flying Fish spawn at (%.1f,%.1f,%.1f) (BUG-1661)",
-                       it->pos.x, it->pos.y, it->pos.z);
-            }
+        // BUG-1720: Defer a_BundleCreate outside SK_EV_FRAME (Present thread).
+        if (g_pending_fish_tasks.size() < 8) {
+            g_pending_fish_tasks.push_back(it->pos);
+            queued_any = true;
         }
         it = g_pending_fish_spawns.erase(it);
+    }
+    if (queued_any && H && !g_fish_task_queued) {
+        g_fish_task_queued = true;
+        H->run_outside_frame(flush_flying_fish_task, nullptr);
     }
 }
 
@@ -7039,7 +7414,9 @@ static void traps_host_tick(double now)
             positions.push_back(p);
         ++it;
     }
-    if (positions.empty())
+    // BUG-1716: Send n=0 reliably once when transitioning from non-empty to empty so Guests destroy final ghost traps.
+    auto dec = tribe_logic::decide_trap_sync(positions.size(), g_traps_had_any);
+    if (!dec.send)
         return;
     net::Writer w;
     w.u8(tribe_logic::kAnimTribeTraps);
@@ -7050,8 +7427,12 @@ static void traps_host_tick(double now)
         w.f32(p.z);
     }
     for (const auto& pl : C.sess->players())
-        if (pl.id != C.sess->my_id())
-            C.sess->send_unreliable_to(pl.id, net::MSG_TRIBE_ANIM, w);
+        if (pl.id != C.sess->my_id()) {
+            if (dec.reliable)
+                C.sess->send_reliable_to(pl.id, net::MSG_TRIBE_ANIM, w);
+            else
+                C.sess->send_unreliable_to(pl.id, net::MSG_TRIBE_ANIM, w);
+        }
 }
 
 static void flush_guest_traps_task(void*)
@@ -7063,11 +7444,29 @@ static void flush_guest_traps_task(void*)
     }
     auto want = std::move(g_pending_guest_traps);
     g_pending_guest_traps.clear();
-    // Prune dead proxies
-    g_guest_trap_proxies.erase(
-        std::remove_if(g_guest_trap_proxies.begin(), g_guest_trap_proxies.end(),
-                       [](const game::LiveRef& r) { return !game::alive(r); }),
-        g_guest_trap_proxies.end());
+    // Prune dead proxies and destroy live proxies absent from Host's authoritative `want` list (BUG-1716).
+    for (auto it = g_guest_trap_proxies.begin(); it != g_guest_trap_proxies.end();) {
+        if (!game::alive(*it)) {
+            it = g_guest_trap_proxies.erase(it);
+            continue;
+        }
+        net::Vec3 lp;
+        bool matched = false;
+        if (game::object_position(it->p, lp)) {
+            for (const auto& wp : want) {
+                if (net::dist(lp, wp) < 3.0f) {
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched) {
+            game::destroy_instance(it->p);
+            it = g_guest_trap_proxies.erase(it);
+            continue;
+        }
+        ++it;
+    }
     for (const auto& wp : want) {
         bool found = false;
         for (const auto& ref : g_guest_trap_proxies) {
@@ -7129,8 +7528,9 @@ static void coop_tick(double now)
         tribe_social_host_tick(now); // BUG-1561
         tribe_combat_host_tick(now); // BUG-1683 / BUG-1643
         pen_eggs_host_tick(now);     // BUG-1642 / BUG-1660
-        flying_fish_host_tick(now);  // BUG-1661
-        traps_host_tick(now);        // BUG-1643
+        beastmaster_host_tick(now);  // BUG-1716
+        flying_fish_host_tick(now);  // BUG-1661 / BUG-1716
+        traps_host_tick(now);        // BUG-1643 / BUG-1716
         epic_tick(now);
     }
 }
@@ -7540,6 +7940,28 @@ void on_world_change()
     g_npc_tribe_tried.clear();
     g_host.dealt = 0;
 }
+
+// BUG-1721: Reset cumulative NPC mirror cap and clear raw-pointer/world tracking tables on session end & world change.
+LIFECYCLE_STATE(
+    "tribe.lifecycle_tables", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] {
+        g_npc_tribes_made = 0;
+        g_hold_seen.clear();
+        g_bt_frozen.clear();
+        g_bt_freeze_at.clear();
+        g_ours_c.clear();
+        g_ours_t.clear();
+        g_hand_repair.clear();
+        g_unmapped_since.clear();
+        g_conq_seen.clear();
+        g_stack_since.clear();
+        g_grab_watch.clear();
+    },
+    []() -> size_t {
+        return g_hold_seen.size() + g_bt_frozen.size() + g_bt_freeze_at.size() + g_ours_c.size() + g_ours_t.size() +
+               g_hand_repair.size() + g_unmapped_since.size() + g_conq_seen.size() + g_stack_since.size() +
+               g_grab_watch.size();
+    });
 
 // BUG-0217: which Tribe world is open. Before, any frame without the stage's local entity (every
 // editor: no adapter) counted as a world change, so an editor visit dropped the live co-op epic

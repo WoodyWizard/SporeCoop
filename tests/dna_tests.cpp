@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 
+#include "dna_ledger.h"
 #include "dna_own.h"
 #include "own_progress_logic.h"
 
@@ -316,6 +317,32 @@ static void progress_wire()
     CHECK(a.up == 0 && std::isnan(a.bar_write) && a.level == -1);
 }
 
+static void credit_queue()
+{
+    // BUG-1713 (CRE-14): FIFO per-kill consuming credit queue prevents Host DNA theft and 3-4p Guest overwrite
+    dna_ledger::Credit c;
+    c.kill(1, 10.0);
+    c.kill(2, 10.2);
+    CHECK(c.pending() == 2);
+    auto p1 = c.consume_gain(15.f, 10.5);
+    CHECK(p1.cause == dna_ledger::Cause::Hunt && p1.player == 1 && near(p1.amount, 15.f));
+    auto p2 = c.consume_gain(20.f, 10.6);
+    CHECK(p2.cause == dna_ledger::Cause::Hunt && p2.player == 2 && near(p2.amount, 20.f));
+    // Subsequent Host gain within 2.5 s is NOT stolen!
+    auto h = c.consume_gain(50.f, 10.7);
+    CHECK(h.cause == dna_ledger::Cause::Host && h.player == 0 && near(h.amount, 50.f));
+    // Synchronous kill consumed by actor::Scope(who) via consume_for leaves nothing behind for Host
+    c.kill(1, 20.0);
+    c.consume_for(1, 20.0);
+    CHECK(c.pending() == 0);
+    auto h2 = c.consume_gain(25.f, 20.1);
+    CHECK(h2.cause == dna_ledger::Cause::Host && h2.player == 0);
+    // Expired credit is pruned
+    c.kill(3, 30.0);
+    auto exp = c.consume_gain(10.f, 33.0);
+    CHECK(exp.cause == dna_ledger::Cause::Host && exp.player == 0 && c.pending() == 0);
+}
+
 int main()
 {
     who();
@@ -328,6 +355,7 @@ int main()
     progress_full();
     progress_levels();
     progress_wire();
+    credit_queue();
     if (g_fail) {
         printf("dna_tests: %d FAILED\n", g_fail);
         return 1;

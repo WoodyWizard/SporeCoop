@@ -449,6 +449,19 @@ struct HomeProtectionTable {
         offline_homes.clear();
     }
 
+    // BUG-1732: Full-table rebuild from Host OP_HOMES_SYNC so stale homeworlds from prior saves/emigrations
+    // are pruned instead of staying R7-protected forever.
+    void rebuild(const std::vector<ProtectedHome>& active_list,
+                 const std::vector<std::pair<uint32_t, uint32_t>>& offline_list)
+    {
+        homes.clear();
+        offline_homes.clear();
+        for (const auto& h : active_list)
+            set(h.player_id, h.star_id, h.planet_id);
+        for (const auto& [sid, plid] : offline_list)
+            add_offline(sid, plid);
+    }
+
     void add_offline(uint32_t star_id, uint32_t planet_id)
     {
         if (star_id == 0 || planet_id == 0)

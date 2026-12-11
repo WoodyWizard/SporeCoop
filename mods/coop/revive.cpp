@@ -66,6 +66,7 @@ static std::array<Watch, kMaxPlayers> g_watch;
 static std::array<net::Vec3, kMaxPlayers> g_watch_pos{};
 static std::array<std::array<double, kMaxPlayers>, kMaxPlayers> g_pvp_hit_at{}; // BUG-1685: [attacker][victim]
 static double g_wipe_since = -1, g_lines_next;
+static double g_host_no_avatar_since = -1; // BUG-1708 (CRE-13): brief nest-respawn grace when Host has no avatar
 static bool g_lines_open;
 // ---- guest: the host's lines
 struct Remote {
@@ -146,6 +147,7 @@ static void forget()
     g_watch = {};
     g_pvp_hit_at = {};
     g_wipe_since = -1;
+    g_host_no_avatar_since = -1;
     g_lines_open = false;
     g_remote.clear();
 }
@@ -159,11 +161,14 @@ void on_player_leave(uint8_t id)
             g_pvp_hit_at[id][i] = 0;
             g_pvp_hit_at[i][id] = 0;
         }
-    }
-    if (id < kMaxPlayers && g_watch[id].active) {
-        H->log(M, SK_INFO, "revive: player %u left: its window ends without a price", id);
+        // BUG-1708 (CRE-12): unconditionally reset g_watch[id] (including inactive w.id) so a newcomer
+        // reusing slot id starting at g_serial=0 is never locked out by the departed player's old w.id.
+        const bool was_active = g_watch[id].active;
         g_watch[id] = {};
-        g_lines_next = 0;
+        if (was_active) {
+            H->log(M, SK_INFO, "revive: player %u left: its window ends without a price", id);
+            g_lines_next = 0;
+        }
     }
 }
 
@@ -318,7 +323,8 @@ bool down_now(void* avatar, float& damage)
     if (C.peers) {
         const uint8_t my = me();
         for (const auto& p : C.peers()) {
-            if (p.id != my && can_revive_pair(p.id, my, now)) {
+            // BUG-1708 (CRE-13): require a standing partner so a lethal hit does not enter a doomed 2 s wipe
+            if (p.id != my && standing(p) && can_revive_pair(p.id, my, now)) {
                 in.partner_here = true;
                 break;
             }
@@ -467,7 +473,8 @@ static void send_free_expire(uint8_t v, uint32_t id)
     C.sess->send_reliable_to(v, net::MSG_RESCUE, o);
 }
 
-static void host_tick(double now, void* avatar, const std::vector<net::PlayerState>& peers)
+static void host_tick(double now, void* avatar, const std::vector<net::PlayerState>& peers,
+                      bool host_in_editor = false, bool host_respawn_grace = false)
 {
     // H10-C: when revive is disabled (setting off or Rivals active), close every active watch and clear remote tags
     if (!on()) {
@@ -503,7 +510,7 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
             H->log(M, SK_INFO, "revive: player %u's window ends: it is not in this world any more", v);
         }
     const bool host_standing = avatar && !g_watch[my].active && alive(avatar);
-    bool any = false, standing_any = host_standing;
+    bool any = false, standing_any = host_counts_standing(host_standing, host_in_editor, host_respawn_grace);
     for (const auto& w : g_watch)
         any |= w.active;
     for (const auto& p : peers)
@@ -635,7 +642,7 @@ void tick(double now)
         g_kill_serial = 0;
         g_kill_was_baby = false;
         const std::vector<net::PlayerState> peers = C.peers ? C.peers() : std::vector<net::PlayerState>{};
-        host_tick(now, nullptr, peers);
+        host_tick(now, nullptr, peers, true, false); // BUG-1708 (CRE-13): host alive in Editor does not trigger party wipe
         return;
     }
     // Host momentarily without an avatar in Creature stage (e.g. nest respawn): keep host_tick running for guests.
@@ -649,10 +656,14 @@ void tick(double now)
         g_kill_body = nullptr;
         g_kill_serial = 0;
         g_kill_was_baby = false;
+        if (g_host_no_avatar_since < 0)
+            g_host_no_avatar_since = now;
+        const bool respawn_grace = (now - g_host_no_avatar_since) < kHostRespawnGraceS;
         const std::vector<net::PlayerState> peers = C.peers ? C.peers() : std::vector<net::PlayerState>{};
-        host_tick(now, nullptr, peers);
+        host_tick(now, nullptr, peers, false, respawn_grace); // BUG-1708 (CRE-13): brief nest-respawn grace
         return;
     }
+    g_host_no_avatar_since = -1;
     if (!in_creature() || !avatar) {
         if (is_host()) {
             const uint8_t my = me();

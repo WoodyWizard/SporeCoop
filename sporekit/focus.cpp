@@ -7,13 +7,16 @@
 
 #include <atomic>
 #include <cstdio>
+#include <mutex>
+
+#include "../sdk/include/sporekit_game.hpp"
 
 namespace sk {
 
 // BUG-1016: written by the console thread (`bg`), read by the window hooks on the game's threads
 static std::atomic<bool> g_background{true};
 static bool g_test_run; // started with a test profile or as instance 2+
-static WNDPROC o_WndProc;
+static std::atomic<WNDPROC> o_WndProc{nullptr};
 static HWND g_sub_hwnd;
 
 std::atomic<bool> g_vcursor_active{false};
@@ -108,7 +111,10 @@ static LRESULT CALLBACK h_WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp)
             break;
         }
     }
-    return CallWindowProcW(o_WndProc, w, m, wp, lp);
+    WNDPROC orig = o_WndProc.load(std::memory_order_acquire);
+    if (!orig || orig == h_WndProc)
+        return DefWindowProcW(w, m, wp, lp);
+    return CallWindowProcW(orig, w, m, wp, lp);
 }
 
 void focus_install_hooks()
@@ -140,12 +146,13 @@ void focus_install_hooks()
 // `kit.fix framelimit 0`: the value of the first frame is written back, as before (0.3.15).
 static int g_forced = -2; // -2: not read yet, -1: automatic
 static int g_menu_ms = -1;
-static int g_game_ms = 33; // the game's own value, read before the first change
-static int g_last_seen = -1; // the value after SporeKit's last look / write (-1: never)
-static unsigned g_others = 0; // changes by someone else seen
+static std::atomic<int> g_game_ms{33};       // the game's own value, read before the first change
+static std::atomic<int> g_last_seen{-1};     // the value after SporeKit's last look / write (-1: never)
+static std::atomic<unsigned> g_others{0};    // changes by someone else seen
 
 // BUG-0865: live 1-360 fps cap with high-resolution waitable timer pacing and borderless windowed mode
-static int g_frame_target = -1; // -1: unread from sporekit.ini, 0: auto (game default), 1..360: fps cap
+static std::atomic<int> g_frame_target{-1}; // -1: unread from sporekit.ini, 0: auto (game default), 1..360: fps cap
+static std::once_flag g_frame_target_once;
 static skdisp::PacerState g_pacer{};
 static HANDLE g_pace_timer = nullptr;
 static bool g_pace_timer_tried = false;
@@ -154,12 +161,13 @@ static LARGE_INTEGER g_qpc_freq{};
 
 static void frame_target_ensure_loaded()
 {
-    if (g_frame_target >= 0)
-        return;
-    int v = ini_int(mods_dirw() + L"\\sporekit.ini", "sporekit", "frame_target", 0);
-    g_frame_target = skdisp::clamp_fps(v);
-    if (g_frame_target > 0)
-        SKLOG(SK_INFO, "frame target: loaded %d fps from sporekit.ini", g_frame_target);
+    std::call_once(g_frame_target_once, [] {
+        int v = ini_int(mods_dirw() + L"\\sporekit.ini", "sporekit", "frame_target", 0);
+        int clamped = skdisp::clamp_fps(v);
+        int expected = -1;
+        if (g_frame_target.compare_exchange_strong(expected, clamped, std::memory_order_acq_rel) && clamped > 0)
+            SKLOG(SK_INFO, "frame target: loaded %d fps from sporekit.ini", clamped);
+    });
 }
 
 static int64_t qpc_now_ns()
@@ -211,14 +219,14 @@ const char* frame_target_timer_kind()
 int frame_target_now()
 {
     frame_target_ensure_loaded();
-    return g_frame_target;
+    return g_frame_target.load(std::memory_order_acquire);
 }
 
 int set_frame_target(int fps, bool persist)
 {
     frame_target_ensure_loaded();
     fps = skdisp::clamp_fps(fps);
-    g_frame_target = fps;
+    g_frame_target.store(fps, std::memory_order_release);
     g_pacer.next_ns = 0;
     if (persist)
         ini_set_str(mods_dirw() + L"\\sporekit.ini", "sporekit", "frame_target", std::to_string(fps).c_str());
@@ -231,12 +239,13 @@ int set_frame_target(int fps, bool persist)
 void pace_frame_target()
 {
     frame_target_ensure_loaded();
-    if (!fixed(g_fix_frametarget) || g_frame_target <= 0) {
+    int target = g_frame_target.load(std::memory_order_acquire);
+    if (!fixed(g_fix_frametarget) || target <= 0) {
         g_pacer.next_ns = 0;
         return;
     }
     int64_t now = qpc_now_ns();
-    int64_t wait_ns = skdisp::pace_step(g_pacer, g_frame_target, now);
+    int64_t wait_ns = skdisp::pace_step(g_pacer, target, now);
     if (wait_ns <= 0)
         return;
     int64_t deadline = now + wait_ns;
@@ -268,9 +277,15 @@ void set_frame_limit(int ms)
 static int* frame_limit_field()
 {
     uintptr_t p = sym("App::FrameLimit_ptr");
-    uint8_t* app = p ? *(uint8_t**)p : nullptr;
-    uint8_t* cfg = app ? *(uint8_t**)(app + 0x3C) : nullptr;
-    return cfg ? (int*)(cfg + 0xB0) : nullptr;
+    if (!p || !skg::readable((const void*)p, sizeof(void*)))
+        return nullptr;
+    uint8_t* app = *(uint8_t**)p;
+    if (!app || !skg::readable(app + 0x3C, sizeof(void*)))
+        return nullptr;
+    uint8_t* cfg = *(uint8_t**)(app + 0x3C);
+    if (!cfg || !skg::readable(cfg + 0xB0, sizeof(int)))
+        return nullptr;
+    return (int*)(cfg + 0xB0);
 }
 
 void apply_frame_limit()
@@ -288,27 +303,32 @@ void apply_frame_limit()
         return;
     static bool read_own;
     int cur = *f;
+    int last_seen = g_last_seen.load(std::memory_order_acquire);
+    int game_ms = g_game_ms.load(std::memory_order_acquire);
     if (!read_own) {
-        g_game_ms = cur;
+        game_ms = cur;
+        g_game_ms.store(cur, std::memory_order_release);
         read_own = true;
         SKLOG(SK_INFO, "frame limit: the game's own %d ms (kFrameLimitMS) at frame %llu%s", cur,
               (unsigned long long)frame_index(), cur == 0 ? " (no limit: the frame rate is not capped)" : "");
-    } else if (g_last_seen >= 0 && cur != g_last_seen) {
-        g_others++;
+    } else if (last_seen >= 0 && cur != last_seen) {
+        unsigned others = g_others.fetch_add(1, std::memory_order_relaxed) + 1;
         if (fixed(g_fix_framelimit)) {
             SKLOG(SK_INFO, "frame limit: set to %d ms by another program or the game (was %d ms): kept as the "
-                           "game's own (BUG-0779)%s", cur, g_last_seen, g_forced >= 0 ? "; frame.limit / frame_ms still wins" : "");
-            g_game_ms = cur;
-        } else if (g_others <= 5)
+                           "game's own (BUG-0779)%s", cur, last_seen, g_forced >= 0 ? "; frame.limit / frame_ms still wins" : "");
+            game_ms = cur;
+            g_game_ms.store(cur, std::memory_order_release);
+        } else if (others <= 5)
             SKLOG(SK_INFO, "frame limit: set to %d ms by another program or the game; written back to %d ms "
-                           "(kit.fix framelimit 0)", cur, g_game_ms);
+                           "(kit.fix framelimit 0)", cur, game_ms);
     }
     uint32_t mode = game_mode_id();
     bool menu = mode == 0 || mode == 0x2CCD1D2; // startup / GalaxyGameEntry
-    int want = skdisp::desired_frame_ms(g_frame_target, fixed(g_fix_frametarget), g_forced, g_menu_ms, menu, g_game_ms);
+    int want = skdisp::desired_frame_ms(g_frame_target.load(std::memory_order_acquire), fixed(g_fix_frametarget),
+                                        g_forced, g_menu_ms, menu, game_ms);
     if (*f != want)
         *f = want;
-    g_last_seen = want;
+    g_last_seen.store(want, std::memory_order_release);
 }
 
 // ---- Borderless windowed mode (BUG-0865) ----
@@ -461,20 +481,43 @@ std::string borderless_status()
 
 int frame_limit_now()
 {
+    // Off the main thread (console `frame` command), return the cached value instead of dereferencing game pointers.
+    if (GetCurrentThreadId() != main_thread_id())
+        return g_last_seen.load(std::memory_order_acquire);
     int* f = frame_limit_field();
     return f ? *f : -1;
 }
 
-int frame_limit_own() { return g_game_ms; }
-unsigned frame_limit_changes() { return g_others; }
+int frame_limit_own() { return g_game_ms.load(std::memory_order_acquire); }
+unsigned frame_limit_changes() { return g_others.load(std::memory_order_relaxed); }
 
 // called once the game window is known (device creation)
 void focus_attach_window(void* hwnd)
 {
-    if (!hwnd || g_sub_hwnd == hwnd)
+    HWND target = (HWND)hwnd;
+    if (!target || !IsWindow(target) || g_sub_hwnd == target)
         return;
-    g_sub_hwnd = (HWND)hwnd;
-    o_WndProc = (WNDPROC)SetWindowLongPtrW(g_sub_hwnd, GWLP_WNDPROC, (LONG_PTR)h_WndProc);
+    if (g_sub_hwnd) {
+        WNDPROC prev = o_WndProc.load(std::memory_order_acquire);
+        if (IsWindow(g_sub_hwnd) && prev && prev != h_WndProc &&
+            (WNDPROC)GetWindowLongPtrW(g_sub_hwnd, GWLP_WNDPROC) == h_WndProc) {
+            SetWindowLongPtrW(g_sub_hwnd, GWLP_WNDPROC, (LONG_PTR)prev);
+        }
+        g_sub_hwnd = nullptr;
+        o_WndProc.store(nullptr, std::memory_order_release);
+    }
+    WNDPROC cur = (WNDPROC)GetWindowLongPtrW(target, GWLP_WNDPROC);
+    if (!cur || cur == h_WndProc)
+        return;
+    o_WndProc.store(cur, std::memory_order_release);
+    WNDPROC prev = (WNDPROC)SetWindowLongPtrW(target, GWLP_WNDPROC, (LONG_PTR)h_WndProc);
+    if (!prev) {
+        o_WndProc.store(nullptr, std::memory_order_release);
+        return;
+    }
+    if (prev != cur && prev != h_WndProc)
+        o_WndProc.store(prev, std::memory_order_release);
+    g_sub_hwnd = target;
     SKLOG(SK_INFO, "window %p subclassed (background mode %s)", hwnd, g_background.load() ? "on" : "off");
 }
 

@@ -150,9 +150,14 @@ static bool puppet_needs_reconcile(const Remote& r, double now)
     return true;
 }
 
+static void clear_pass_puppet(void* p);
+static void clear_all_pass_puppets();
+
 void despawn(Remote& r)
 {
     g_puppet_models.erase(r.id);
+    if (r.puppet)
+        clear_pass_puppet(r.puppet); // BUG-1715 (CRE-36): clear dangling pass/social hover pointers immediately
     cocoon::puppet_gone(r.id, r.puppet, r.relook); // WP-K: its cocoon ends with it (a new look: the new body goes in)
     if (r.puppet && r.puppet_adapter) {
         if (creature_puppet(r.puppet_adapter) && !game::creature_listed(r.puppet)) {
@@ -178,7 +183,16 @@ double g_puppet_hide_until = 0; // tests (coop.puppet respawn <s>): partners' pu
 void* g_local = nullptr; // entity the local player controls (adapter specific)
 
 std::vector<Stray> g_strays;
+static std::vector<uint32_t> g_stray_serials; // BUG-1714 (CRE-32): parallel object_serial table against pointer-reuse ABA
 uint32_t g_strays_removed = 0;
+SESSION_STATE(
+    "puppets.strays", nullptr,
+    [] {
+        g_strays.clear();
+        g_stray_serials.clear();
+        clear_all_pass_puppets();
+    },
+    []() -> size_t { return g_strays.size(); });
 
 // BUG-1055: every module's session and world state registered in lifecycle.h is reset on every session end and on
 // every new world (the stage counters moved), and `coop.lifecycle held` lists what a reset left. Off: each module's
@@ -188,15 +202,18 @@ COOP_FIX("core.lifecycle_reset", "BUG-1055", g_lifecycle_fix, "core: the session
 void forget_puppets() // world changed or the local player left it (editor, load)
 {
     const modes::Adapter* creature = modes::for_mode(modes::kCreature);
+    clear_all_pass_puppets(); // BUG-1715 (CRE-36)
     for (auto& [id, r] : g_remotes) {
         cocoon::puppet_gone(id, r.puppet, false); // WP-K
         if (r.puppet) {
             game::puppet_unregister(r.puppet);
             if (g_lifecycle_fix)
                 creature_hp::forget_puppet(r.puppet); // BUG-1055: no reported health kept for this address
-            if (r.puppet_adapter == creature && game::creature_listed(r.puppet))
+            if (r.puppet_adapter == creature && game::creature_listed(r.puppet)) {
                 g_strays.push_back({r.puppet, game::herd_of(r.puppet), game::species_instance(r.puppet), r.puppet_world,
                                     H->time_seconds()});
+                g_stray_serials.push_back(game::object_serial(r.puppet)); // BUG-1714 (CRE-32)
+            }
         }
         r.puppet = nullptr;
         r.puppet_adapter = nullptr;
@@ -214,10 +231,12 @@ void remove_strays(double now)
 {
     if (g_strays.empty() || g_mode != modes::kCreature || !g_local)
         return;
-    for (auto& s : g_strays) {
-        // the same creature (pointer still listed, same herd), the same world, not ours again, not
-        // destroyed already (npc.cpp remove_saved_strays meets it too: untuned, in a herd like ours)
+    for (size_t i = 0; i < g_strays.size(); ++i) {
+        auto& s = g_strays[i];
+        uint32_t want_ser = (i < g_stray_serials.size()) ? g_stray_serials[i] : 0;
+        // BUG-1714 (CRE-32): verify object_serial matches so an ABA-reallocated nestmate/baby is never destroyed
         if (s.world == g_world && now - s.since < 3600 && game::creature_listed(s.c) && !game::is_destroyed(s.c) &&
+            (want_ser == 0 || game::object_serial(s.c) == want_ser) &&
             game::herd_of(s.c) == s.herd &&
             game::species_instance(s.c) == s.species && !game::is_puppet(s.c) && s.c != game::avatar()) {
             LOG("a puppet left over from before (%p, herd %p) removed", s.c, s.herd);
@@ -226,6 +245,7 @@ void remove_strays(double now)
         }
     }
     g_strays.clear();
+    g_stray_serials.clear();
 }
 
 
@@ -297,16 +317,38 @@ static bool g_social_hover_fix = true;
 COOP_FIX("creature.partner_social_hover", "BUG-1250", g_social_hover_fix, "creature: in the social stance a partner's creature gets no green ring or name plate under the cursor (it cannot be befriended)");
 volatile bool g_social_hover_on;
 uint32_t g_social_hover_skipped; // tests (coop.partnerpass)
+static void clear_pass_puppet(void* p)
+{
+    if (!p)
+        return;
+    for (size_t i = 0; i < 8; ++i) {
+        if (g_pass_puppets[i] == p)
+            g_pass_puppets[i] = nullptr;
+        if (g_social_puppets[i] == p)
+            g_social_puppets[i] = nullptr;
+    }
+}
+static void clear_all_pass_puppets()
+{
+    for (size_t i = 0; i < 8; ++i) {
+        g_pass_puppets[i] = nullptr;
+        g_social_puppets[i] = nullptr;
+    }
+    g_pass_avatar = nullptr;
+    g_pass_on = false;
+    g_social_hover_on = false;
+}
+
 void partner_pass_tick()
 {
-    // BUG-1680 / BUG-1685: allow Galactic Adventures (kScenario) for friendly-fire collision pass-through,
-    // and never gate Creature/GA on spaceext::rivals() (Space-only flag).
+    // BUG-1680 / BUG-1685 / BUG-1714 (CRE-31): allow Galactic Adventures (kScenario) for both
+    // friendly-fire collision pass-through and social hover ring suppression.
     bool creature = g_mode == modes::kCreature && g_sess.connected() && !pfind::g_test_rivals;
     bool scenario = g_mode == modes::kScenario && g_sess.connected() && !pfind::g_test_rivals;
     bool crivals = creature && creature_rivals::active();
     bool ff = settings::on(settings::kFriendlyFire);
     bool pass_enabled = g_partner_pass_fix && (creature || scenario) && (crivals || !ff);
-    bool social = g_social_hover_fix && creature;
+    bool social = g_social_hover_fix && (creature || scenario);
     uint8_t me = g_sess.my_id();
     size_t n_pass = 0, n_social = 0;
     if (pass_enabled || social)
@@ -874,6 +916,9 @@ void drive_puppet(Remote& r, double now)
     if (r.puppet && r.puppet_adapter && r.puppet_adapter->alive && !r.puppet_adapter->alive(r.puppet)) {
         LOG("puppet of %s removed by the game itself (mode %08X, place %08X): shown again", r.name.c_str(), g_mode,
             g_world);
+        // BUG-1714 (CRE-20) & BUG-1715 (CRE-36): notify cocoon (releasing hold_pose) and clear pass arrays BEFORE nulling r.puppet
+        clear_pass_puppet(r.puppet);
+        cocoon::puppet_gone(r.id, r.puppet, visible);
         g_puppet_models.erase(r.id);
         r.puppet = nullptr; // removed by the game itself: show it again
         r.puppet_adapter = nullptr;
@@ -966,6 +1011,20 @@ bool g_trace_dead = false;
 std::string g_trace_body_line;
 std::map<uint8_t, uint8_t> g_trace_rdead; // partner id -> PF_DEAD of its last state seen here
 std::map<uint8_t, uint32_t> g_trace_rspecies; // partner id -> the species its Creature state reported
+// BUG-1715 (CRE-36): clear per-partner trace caches on session end and player leave
+SESSION_STATE(
+    "puppets.trace_remote", nullptr,
+    [] {
+        g_trace_rdead.clear();
+        g_trace_rspecies.clear();
+    },
+    []() -> size_t { return g_trace_rdead.size() + g_trace_rspecies.size(); });
+LIFECYCLE_HOOK("puppets.trace_player", lifecycle::kPlayerLeave, 0,
+               [](const lifecycle::Ctx& c) {
+                   g_trace_rdead.erase(c.player);
+                   g_trace_rspecies.erase(c.player);
+               },
+               false);
 
 const char* role_str()
 {

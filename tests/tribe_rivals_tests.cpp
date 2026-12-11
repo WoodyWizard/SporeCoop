@@ -1126,6 +1126,66 @@ int main()
         CHECK(d_wipe.started_wipe && live_ws.wiping && d_wipe.immunity_changed && d_wipe.immune_now);
         CHECK(std::fabs(d_wipe.immune_remaining - kDefaultWipeImmunityDuration) < 1e-6);
     }
+    // BUG-1717: LocalHint wire round-trip, RaidFood floor conservation, and away FoodDelta budget cap
+    {
+        printf("BUG-1717: LocalHint round-trip, kRaidFoodFloor food conservation, and AwayFoodBudget cap\n");
+        // TRIBE-03: CustomOp::LocalHint (8) must round-trip cleanly; op 9 remains rejected.
+        {
+            net::Writer w;
+            write_food_sync(w, {CustomOp::LocalHint, 2, 1, 0u});
+            net::Reader r(w.data.data(), w.data.size());
+            FoodSyncMsg out;
+            CHECK(read_food_sync(r, out));
+            CHECK(out.op == CustomOp::LocalHint && out.player_id == 2 && out.value == 1);
+
+            net::Writer wbad;
+            wbad.u8(9);
+            wbad.u8(1);
+            wbad.u32(1);
+            wbad.u32(0);
+            net::Reader rbad(wbad.data.data(), wbad.data.size());
+            FoodSyncMsg bad;
+            CHECK(!read_food_sync(rbad, bad));
+        }
+
+        // TRIBE-08: kRaidFoodFloor restoration conserves total food (victim + bundle + raider unchanged)
+        {
+            auto c0 = conserve_raid_floor_food(15, 10, 50);
+            CHECK(c0.victim_restore == 0 && c0.bundle_deduct == 0 && c0.raider_tribe_deduct == 0);
+
+            // Victim dropped from 12 -> 2 (bundle = 10): restore 8 to victim, deduct 8 from bundle -> net 0 conjured
+            auto c1 = conserve_raid_floor_food(2, 10, 50);
+            CHECK(c1.victim_restore == 8 && c1.bundle_deduct == 8 && c1.raider_tribe_deduct == 0);
+            CHECK((2 + c1.victim_restore) + (10 - c1.bundle_deduct) + (50 - c1.raider_tribe_deduct) == 2 + 10 + 50);
+
+            // Victim dropped to 0, bundle only 4, raider tribe has 20: deduct 4 from bundle + 6 from raider tribe
+            auto c2 = conserve_raid_floor_food(0, 4, 20);
+            CHECK(c2.victim_restore == 10 && c2.bundle_deduct == 4 && c2.raider_tribe_deduct == 6);
+            CHECK((0 + c2.victim_restore) + (4 - c2.bundle_deduct) + (20 - c2.raider_tribe_deduct) == 0 + 4 + 20);
+        }
+
+        // TRIBE-12: AwayFoodBudget caps positive deltas per editor visit (150) and per 5 s grace window (50)
+        {
+            AwayFoodBudget b;
+            b.begin_visit();
+            // Queued editor ops: up to 150 total positive per player, never +32,000
+            CHECK(b.consume(1, 100, 10.0, false) == 100);
+            CHECK(b.consume(1, 100, 10.0, false) == 50);
+            CHECK(b.consume(1, 100, 10.0, false) == 0);
+            // Negative spend deltas always pass through
+            CHECK(b.consume(1, -20, 10.0, false) == -20);
+            // Other player has independent budget
+            CHECK(b.consume(2, 30, 10.0, true) == 30);
+            CHECK(b.consume(2, 30, 11.0, true) == 20); // grace window cap = 50 per 5 s
+            CHECK(b.consume(2, 30, 12.0, true) == 0);
+            // Next 5 s window allows another 50 (up to visit cap 150)
+            CHECK(b.consume(2, 60, 16.0, true) == 50);
+            // New visit resets visit cap
+            b.end_visit();
+            b.begin_visit();
+            CHECK(b.consume(1, 40, 30.0, false) == 40);
+        }
+    }
     if (g_fail) {
         printf("tribe_rivals_tests: %d FAILED\n", g_fail);
         return 1;

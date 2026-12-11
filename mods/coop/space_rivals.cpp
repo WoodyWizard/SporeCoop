@@ -657,7 +657,7 @@ static bool SK_THISCALL h_OnUseTool(void* mgr, void* tool, const float* aim_pos,
         double now = H ? H->time_seconds() : 0.0;
         if (now - g_spice_drop_hint_at > 120.0) {
             g_spice_drop_hint_at = now;
-            spaceext::notice(i18n::tr("Dropped spice is local: use the Co-op menu (F5 -> Space) to gift spice to partners"));
+            spaceext::notice(i18n::tr("Dropped spice is local: use the Co-op menu (F9 -> Space) to gift spice to partners"));
         }
     }
     return ok;
@@ -1090,7 +1090,8 @@ static void sanitize_city_pose(void* c, size_t idx)
 
 static void sanitize_planet_city_poses(void* rec)
 {
-    if (!g_city_orient_fix || !readable(rec, 0x188) ||
+    // BUG-1732: never skip on !g_city_orient_fix so sanitize_city_pose()'s BUG-1555 (0,0,0) NaN-crash fallback still runs.
+    if (!readable(rec, 0x188) ||
         (context() == 0 && active_planet_id() == F<uint32_t>(rec, 0x184)))
         return;
     for (void* civ : ptr_vec((uint8_t*)rec + 0x15C, 32)) {
@@ -1763,9 +1764,8 @@ static void apply_guest_emigration_task(void*)
             F<float>(new_rec, 0xB8) = 0.5f;
         }
 
-        // Claim the new star & colonize the new homeworld at tech 5 with target_cities.
-        F<uint32_t>(new_star, 0x54) = mp;
-        thiscall<void>(a_AddStar, emp, new_star);
+        // BUG-1732: promote new_rec to tech 5 BEFORE a_AddStar so AddStarOwnership sees a tech-5 planet
+        // and runs ConvertPlanetOwner on the first call, and set star+0x4C = 5 and star+0x5C |= 0x105 (kStarFlagColonized).
         if (F<int32_t>(new_rec, 0x194) != 5) {
             cdecl_call<void>(a_PlanetTech, new_rec, 5);
             cdecl_call<void>(a_FillPlanet, new_rec, 5);
@@ -1776,9 +1776,13 @@ static void apply_guest_emigration_task(void*)
             if (readable(cd, 0x18))
                 F<uint32_t>(cd, 0x14) = mp;
         ensure_city_count(new_rec, mp, g_my_emig.target_cities);
+        F<uint32_t>(new_star, 0x54) = mp;
+        F<uint32_t>(new_star, 0x4C) = 5u;
+        thiscall<void>(a_AddStar, emp, new_star);
         thiscall<void>(a_AddPlanet, emp, new_rec);
         thiscall<void>(a_SetHomePlanet, emp, new_rec);
-        F<uint32_t>(new_star, 0x5C) |= 0x05u;
+        F<uint32_t>(new_star, 0x4C) = 5u;
+        F<uint32_t>(new_star, 0x5C) |= 0x105u;
 
         g_homes.set(spaceext::my_id(), g_my_emig.new_home_star, g_my_emig.new_home_planet);
         g_homes.set(0, g_my_emig.orig_home_star, g_my_emig.orig_home_planet);
@@ -2315,26 +2319,32 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
             uint8_t n = r.u8();
             if (!r.ok() || n > 4)
                 return;
+            std::vector<ProtectedHome> active_list;
+            active_list.reserve(n);
             for (uint8_t i = 0; i < n; i++) {
                 uint8_t pid = r.u8();
                 uint32_t sid = r.u32();
                 uint32_t plid = r.u32();
                 if (!r.ok())
                     return;
-                g_homes.set(pid, sid, plid);
+                active_list.push_back({pid, sid, plid});
             }
+            std::vector<std::pair<uint32_t, uint32_t>> offline_list;
             if (r.left() >= 1) {
                 uint8_t noff = r.u8();
-                if (r.ok() && noff <= kMaxOfflineProtectedHomes) {
-                    for (uint8_t i = 0; i < noff; i++) {
-                        uint32_t sid = r.u32();
-                        uint32_t plid = r.u32();
-                        if (!r.ok())
-                            return;
-                        g_homes.add_offline(sid, plid);
-                    }
+                if (!r.ok() || noff > kMaxOfflineProtectedHomes)
+                    return;
+                offline_list.reserve(noff);
+                for (uint8_t i = 0; i < noff; i++) {
+                    uint32_t sid = r.u32();
+                    uint32_t plid = r.u32();
+                    if (!r.ok())
+                        return;
+                    offline_list.push_back({sid, plid});
                 }
             }
+            // BUG-1732: rebuild g_homes cleanly so stale homeworlds from prior saves/emigrations are pruned.
+            g_homes.rebuild(active_list, offline_list);
         } else if (op == OP_CORE_ENTERED && spaceext::is_host()) {
             uint8_t pid = r.u8();
             if (!r.ok() || pid != from)

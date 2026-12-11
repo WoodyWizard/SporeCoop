@@ -720,6 +720,43 @@ int main()
     test_rejoin_progress_persistence();
     test_draft_payout_ledger_and_ack();
     test_pvp_hit_dmg_cap_and_warm_resume_tier();
+    // BUG-1706 (CELL-04, CELL-09): F9 privacy gate & omnivore rejoin plant food wire/memory preservation
+    {
+        using namespace cell_rivals_logic;
+        CHECK(show_private_ui_fields(0, 0, false), "self sees own private fields");
+        CHECK(show_private_ui_fields(0, 1, true), "ally sees allied private fields");
+        CHECK(!show_private_ui_fields(0, 1, false), "non-ally rival hides exact food/DNA/parts");
+
+        net::Writer pw;
+        write_progress(pw, {400, 120, 0x0015u, 200});
+        net::Reader pr(pw.data.data(), pw.data.size());
+        ProgressMsg pout{};
+        CHECK(read_progress(pr, pout) && pout.food == 400 && pout.plant == 200, "ProgressMsg round-trips plant");
+
+        // Legacy peer omitting trailing plant byte still decodes cleanly with plant == -1
+        net::Writer pw_old;
+        pw_old.u32(400);
+        pw_old.u32(120);
+        pw_old.u16(0x0015u);
+        net::Reader pr_old(pw_old.data.data(), pw_old.data.size());
+        ProgressMsg pold{};
+        CHECK(read_progress(pr_old, pold) && pold.food == 400 && pold.plant == -1, "legacy ProgressMsg compat");
+
+        CellProgressMemory mem;
+        mem.remember("omni", 400, 0x0015u, 2, 200);
+        const auto* e = mem.find("omni");
+        CHECK(e && e->food == 400 && e->plant == 200, "CellProgressMemory saves omnivore plant");
+        mem.apply_rollback("omni", 25, true);
+        e = mem.find("omni");
+        CHECK(e && e->food == 375 && e->plant == 175, "rollback lowers plant food when plant chunk rolled back");
+
+        net::Writer rw;
+        write_restore_progress(rw, {e->food, e->parts_mask, e->plant});
+        net::Reader rr(rw.data.data(), rw.data.size());
+        RestoreProgressMsg rout{};
+        CHECK(read_restore_progress(rr, rout) && rout.food == 375 && rout.plant == 175,
+              "RestoreProgressMsg round-trips plant");
+    }
     printf("cell_rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -174,6 +174,7 @@ COOP_FIX("allies.keep_stored_mirrors", "BUG-1638", g_keep_mirror_fix,
          "space: keep stored/restoring guest colonies mirrored on Host across reloads to preserve visibility and block NPC expansion");
 static uint32_t g_live_colonies_placed;
 static bool g_applying_place_colony = false;
+CALL_GUARD("space_allies.applying_place_colony", g_applying_place_colony); // BUG-1735: SEH recovery
 static spacelogic::EpochQueue<wire::space_allies::PlaceColony> g_pending_place_colonies;
 constexpr size_t kPendingPlaceColoniesMax = 64;
 static bool g_place_colony_queued = false;
@@ -472,6 +473,14 @@ bool is_ally_mirror_pol(uint32_t pol)
         if (m.applied && m.pol == pol && m.rel == spaceext::Relation::Ally)
             return true;
     return false;
+}
+
+uint32_t mirror_pol_of(uint8_t player_id)
+{
+    for (const auto& [n, m] : g_m)
+        if (m.online && m.id == player_id && m.applied && m.pol && m.pol != 0xFFFFFFFFu)
+            return m.pol;
+    return 0xFFFFFFFFu;
 }
 
 static std::string empire_name(const Mirror& m)
@@ -1427,24 +1436,26 @@ static void flush_pending_place_colonies(void*)
             continue;
         if (owner_mirror)
             unapply(*owner_mirror);
-        g_applying_place_colony = true;
-        cdecl_call<void>(a_ClearColonyArea, msg.pos, 100.0f);
-        void** seq_slot = (void**)a_ColonySeqPtr;
-        void* seq = seq_slot ? *seq_slot : nullptr;
-        if (!seq && seq_slot && a_GameAlloc && a_SimSingletonName && a_ColonySeqCtor) {
-            void* mem = cdecl_call<void*>(a_GameAlloc, 0xC8u, (void*)a_SimSingletonName, 0, 0, 0, 0);
-            if (mem)
-                seq = thiscall<void*>(a_ColonySeqCtor, mem);
-            *seq_slot = seq;
+        {
+            callguard::Depth ra(spaceext::remote_action_depth());
+            callguard::Hold placing(g_applying_place_colony);
+            cdecl_call<void>(a_ClearColonyArea, msg.pos, 100.0f);
+            void** seq_slot = (void**)a_ColonySeqPtr;
+            void* seq = seq_slot ? *seq_slot : nullptr;
+            if (!seq && seq_slot && a_GameAlloc && a_SimSingletonName && a_ColonySeqCtor) {
+                void* mem = cdecl_call<void*>(a_GameAlloc, 0xC8u, (void*)a_SimSingletonName, 0, 0, 0, 0);
+                if (mem)
+                    seq = thiscall<void*>(a_ColonySeqCtor, mem);
+                *seq_slot = seq;
+            }
+            if (seq) {
+                thiscall<void*>(a_ColonySeqStart, seq, (void*)a_PlaceColonyCb, mp, msg.pos, 0u, 0xFD701F6Fu, 0u, 0u, 0u);
+                g_live_colonies_placed++;
+                g_last = "live colony pod dropped on " + hex(msg.planet);
+                H->log(M, SK_INFO, "space allies: replayed partner colony pod on %08X at (%.1f, %.1f, %.1f)", msg.planet,
+                       msg.pos[0], msg.pos[1], msg.pos[2]);
+            }
         }
-        if (seq) {
-            thiscall<void*>(a_ColonySeqStart, seq, (void*)a_PlaceColonyCb, mp, msg.pos, 0u, 0xFD701F6Fu, 0u, 0u, 0u);
-            g_live_colonies_placed++;
-            g_last = "live colony pod dropped on " + hex(msg.planet);
-            H->log(M, SK_INFO, "space allies: replayed partner colony pod on %08X at (%.1f, %.1f, %.1f)", msg.planet,
-                   msg.pos[0], msg.pos[1], msg.pos[2]);
-        }
-        g_applying_place_colony = false;
     }
 }
 
@@ -1719,10 +1730,11 @@ static void helper_raids()
 // a failed one sends them away alive.
 struct Watch {
     uint32_t planet = 0;
+    uint32_t serial = 0;    // BUG-1736: cGameData::mID to detect mission pointer address reuse (ABA)
     int ships = 0;          // its living ships at the last look
     bool had_ships = false;
 };
-static std::map<void*, Watch> g_watch; // my raids on mirror colonies (pointers only compared)
+static std::map<void*, Watch> g_watch; // my raids on mirror colonies (serial-checked against ABA)
 
 static std::map<void*, int> raid_ships()
 {
@@ -1746,8 +1758,15 @@ static void watch_raids()
         if (!mirror_of_planet(id))
             continue;
         now.insert(mi);
+        uint32_t ser = game::object_serial(mi);
         Watch& w = g_watch[mi];
+        if (w.serial && ser && w.serial != ser) {
+            // Address was recycled for a new raid mission: reset Watch & drop stale abort mark (BUG-1736).
+            w = Watch{};
+            g_aborted.erase(mi);
+        }
         w.planet = id;
+        w.serial = ser;
         w.ships = ships.count(mi) ? ships[mi] : 0;
         w.had_ships |= w.ships > 0;
     }
@@ -1778,15 +1797,24 @@ static void watch_raids()
 }
 
 // Queued K_DEFENDED completions that arrived while this game was temporarily outside Space
-// (e.g. in an editor) or before active_raids() exposed the raid mission; flushed once in Space.
-static std::map<uint32_t, double> g_pending_defended;
+// (e.g. in an editor) or before active_raids() exposed the raid mission; tagged with world_epoch (BUG-1736).
+struct PendingDefended {
+    uint32_t epoch = 0;
+    double at = 0.0;
+};
+static std::map<uint32_t, PendingDefended> g_pending_defended;
 static void flush_pending_defended()
 {
     if (g_pending_defended.empty() || !spaceext::in_space() || !a_SetState)
         return;
     double now = H->time_seconds();
+    uint32_t cur_ep = spaceext::world_epoch();
     auto raids = active_raids();
     for (auto it = g_pending_defended.begin(); it != g_pending_defended.end();) {
+        if (!it->second.epoch || it->second.epoch != cur_ep) {
+            it = g_pending_defended.erase(it);
+            continue;
+        }
         bool matched = false;
         for (auto& [rec, mi] : raids)
             if (F<uint32_t>(rec, 0x184) == it->first) {
@@ -1794,7 +1822,7 @@ static void flush_pending_defended()
                 g_raids_completed++;
                 matched = true;
             }
-        if (matched || now - it->second > 300.0)
+        if (matched || now - it->second.at > 300.0)
             it = g_pending_defended.erase(it);
         else
             ++it;
@@ -1997,26 +2025,12 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         if (!msg.read(r) || msg.owner != spaceext::my_id())
             return;
         uint32_t planet = msg.planet;
-        // Queue if we are temporarily outside Space (e.g. in an editor) or the raid is not yet visible,
-        // and flush once back in Space so a partner's raid defense is never silently dropped.
-        if (!spaceext::in_space()) {
-            g_pending_defended[planet] = H->time_seconds();
-        } else {
-            H->run_outside_frame(
-                [](void* u) {
-                    uint32_t planet = (uint32_t)(uintptr_t)u;
-                    bool matched = false;
-                    for (auto& [rec, mi] : active_raids())
-                        if (F<uint32_t>(rec, 0x184) == planet && a_SetState) {
-                            thiscall<void>(a_SetState, mi, 5); // completed: the native "defended" path
-                            g_raids_completed++;
-                            matched = true;
-                        }
-                    if (!matched)
-                        g_pending_defended[planet] = H->time_seconds();
-                },
-                (void*)(uintptr_t)planet);
-        }
+        uint32_t ep = spaceext::world_epoch();
+        // BUG-1736: always tag with world_epoch and recheck in_space()/epoch inside flush_pending_defended().
+        if (ep)
+            g_pending_defended[planet] = {ep, H->time_seconds()};
+        if (spaceext::in_space() && H)
+            H->run_outside_frame([](void*) { flush_pending_defended(); }, nullptr);
         spaceext::notice(spaceext::name_of(origin) +
                          spaceext::tr(" beat the raid on your colony", " отбил налёт на вашу колонию"));
     } else if (kind == K_PLACE_COLONY) {

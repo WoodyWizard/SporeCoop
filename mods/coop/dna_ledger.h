@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -56,23 +57,100 @@ inline std::string causes_text(const std::vector<Part>& parts)
 }
 
 // host: a guest's lethal hit was credited to the host's avatar; the game's DNA for that kill comes in
-// the same frame or a little later (the death), so gains within kCreditSec count as that guest's hunt
-// (inferred from coop_team.py: the host's total rose within 1.5 s of the kill)
+// the same frame or a little later (the death), so gains within kCreditSec count as that guest's hunt.
+// BUG-1713 (CRE-14): FIFO per-kill consuming queue so a Guest's kill cannot steal subsequent Host DNA
+// (own kills, social wins, migrations, bone piles) or overwrite another Guest's pending kill in 3-4p.
 constexpr double kCreditSec = 2.5;
+constexpr size_t kMaxPendingCredits = 16;
 struct Credit {
-    uint8_t player = 0;
+    struct Entry {
+        uint8_t player = 0;
+        double until = -1;
+    };
+    uint8_t player = 0; // legacy view of latest entry
     double until = -1;
+    std::deque<Entry> entries;
+
+    void prune(double now)
+    {
+        while (!entries.empty() && now > entries.front().until)
+            entries.pop_front();
+        if (entries.empty()) {
+            player = 0;
+            until = -1;
+        } else {
+            player = entries.front().player;
+            until = entries.front().until;
+        }
+    }
+
     void kill(uint8_t p, double now)
     {
-        player = p;
-        until = now + kCreditSec;
+        prune(now);
+        if (p == 0)
+            return;
+        if (entries.size() >= kMaxPendingCredits)
+            entries.pop_front();
+        entries.push_back({p, now + kCreditSec});
+        player = entries.front().player;
+        until = entries.front().until;
     }
-    // the cause of a gain of the host's own game at `now`
+
+    // Called when actor::current() == p already attributed a synchronous kill DNA gain inside on_dna,
+    // so the queued credit does not linger to steal Host's next unrelated DNA gain.
+    void consume_for(uint8_t p, double now)
+    {
+        prune(now);
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            if (it->player == p) {
+                entries.erase(it);
+                break;
+            }
+        }
+        if (entries.empty()) {
+            player = 0;
+            until = -1;
+        } else {
+            player = entries.front().player;
+            until = entries.front().until;
+        }
+    }
+
+    // Consuming gain attribution: pops the oldest unexpired Guest kill credit (one kill -> one DNA award).
+    Part consume_gain(float amount, double now)
+    {
+        prune(now);
+        if (!entries.empty()) {
+            uint8_t p = entries.front().player;
+            entries.pop_front();
+            if (entries.empty()) {
+                player = 0;
+                until = -1;
+            } else {
+                player = entries.front().player;
+                until = entries.front().until;
+            }
+            return {Cause::Hunt, p, amount};
+        }
+        return {Cause::Host, 0, amount};
+    }
+
+    // Non-mutating peek of the front unexpired credit (preserved for read-only callers/tests).
     Part gain(float amount, double now) const
     {
-        if (now <= until && player != 0)
-            return {Cause::Hunt, player, amount};
+        for (const auto& e : entries)
+            if (now <= e.until && e.player != 0)
+                return {Cause::Hunt, e.player, amount};
         return {Cause::Host, 0, amount};
+    }
+
+    size_t pending() const { return entries.size(); }
+
+    void reset()
+    {
+        entries.clear();
+        player = 0;
+        until = -1;
     }
 };
 inline Credit g_credit; // the host's (npc.cpp sets it, coop.cpp reads it)

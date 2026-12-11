@@ -16,6 +16,7 @@ struct Ctx {
     std::function<bool(uint8_t id)> in_place;                   // host: guest `id` plays our world
     std::function<bool()> host_away;                            // guest: its own game runs its NPCs
     std::function<bool(net::Vec3& pos)> stage_center;           // Tribe: the player tribe's place (BUG-0474)
+    std::function<void*(uint8_t id)> puppet_of;                 // BUG-1710: host: live Creature puppet of guest `id`
 };
 
 void init(const SkHost* host, SkMod* mod, const Ctx& ctx);

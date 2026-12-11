@@ -299,6 +299,7 @@ extern uintptr_t a_CellPlayAnim;
 extern uintptr_t a_SpikeBud;
 extern uintptr_t a_EpicWeakPart;
 extern uintptr_t a_SpecialGrab;
+extern uintptr_t a_GetSpecialRes;
 extern Counters g_n;
 bool is_host();
 bool is_guest();

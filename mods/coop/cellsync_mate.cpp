@@ -205,17 +205,31 @@ void mate_in(int from, net::Reader& r)
         if (cell_rivals_logic::scale_diverged(g_scale, own_sc))
             return;
         float k = (g_scale > 0.f && own_sc > 0.f && std::isfinite(g_scale)) ? (g_scale / own_sc) : 1.f;
-        for (int i = 0; i < 3; i++) {
-            if (std::isfinite(hit_pos[i]))
-                hit_pos[i] *= k;
-            else
-                hit_pos[i] = F<float>(vic, kPos + 4 * i);
-            if (!std::isfinite(normal[i]))
-                normal[i] = (i == 0) ? 1.f : 0.f;
-        }
+        float vic_pos[3] = {F<float>(vic, kPos), F<float>(vic, kPos + 4), F<float>(vic, kPos + 8)};
+        cell_logic::sanitize_interact_vectors(hit_pos, normal, vic_pos, k);
+        void* vres = F<void*>(vic, kRes);
+        if (!vres)
+            return;
         if (sub_kind == 0x06 && a_SpikeBud) {
+            // BUG-1705 (CELL-01): Cell_SpikeBud reads [GetData(vic+kRes)+0xCC] without NULL check.
+            if (!a_GetData)
+                return;
+            void* holder = nullptr;
+            uint8_t* res = skg::cdecl_call<uint8_t*>(a_GetData, vres, &holder);
+            if (holder)
+                --F<int>(holder, 0xC);
+            if (!res || F<uint32_t>(res, 0xCC) == 0)
+                return;
             skg::cdecl_call<void>(a_SpikeBud, pc, vic, part_a, hit_pos, normal, 1.f / 30.f);
         } else if (sub_kind == 0x14 && a_EpicWeakPart) {
+            // BUG-1705 (CELL-01): Cell_EpicWeakPart -> 0x00E69F90 dereferences NULL unless vic+kRes matches
+            // GetSpecialRes(0x14) with part_b in {6,7} or GetSpecialRes(0x18) with part_b in {8..13}.
+            if (!a_GetSpecialRes)
+                return;
+            void* res14 = skg::cdecl_call<void*>(a_GetSpecialRes, 0x14);
+            void* res18 = skg::cdecl_call<void*>(a_GetSpecialRes, 0x18);
+            if (!cell_logic::epic_weak_part_valid(vres, res14, res18, part_b))
+                return;
             skg::cdecl_call<void>(a_EpicWeakPart, pc, vic, part_a, part_b, normal);
         } else if (sub_kind == 0x15 && a_SpecialGrab) {
             skg::cdecl_call<bool>(a_SpecialGrab, pc, vic, part_a);
@@ -231,7 +245,7 @@ void mate_in(int from, net::Reader& r)
         }
         return;
     }
-    if (kind != 0)
+    if (kind != 0 || !in_cell())
         return;
     if (g_fix_elsewhere_spend && own_world::peer_elsewhere((uint8_t)from)) { // BUG-1507: its mate is in its own world
         g_mate_elsewhere_refused++;

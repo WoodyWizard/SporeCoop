@@ -76,6 +76,7 @@ struct ActiveHandle {
     float screen_y = 0.0f;
     float axis_dx = 0.0f;
     float axis_dy = 0.0f;
+    float axis_world_step = 0.25f;
     float hit_radius = 14.0f;
     bool projected = false;
 };
@@ -90,6 +91,7 @@ static float g_drag_start_my = 0.0f;
 static float g_drag_start_offset = 0.0f;
 static float g_drag_axis_dx = 0.0f;
 static float g_drag_axis_dy = 0.0f;
+static float g_drag_world_step = 0.25f;
 static Vec3 g_drag_normal{};
 static DepthLimits g_drag_limits{};
 static void* g_drag_rigblock = nullptr;
@@ -330,9 +332,11 @@ static void refresh_handle()
         if (H->world_to_screen(ws, sc_step)) {
             g_cur.axis_dx = sc_step[0] - sc_p[0];
             g_cur.axis_dy = sc_step[1] - sc_p[1];
+            g_cur.axis_world_step = 0.25f;
         } else {
             g_cur.axis_dx = sc_h[0] - sc_p[0];
             g_cur.axis_dy = sc_h[1] - sc_p[1];
+            g_cur.axis_world_step = handle_world_offset(g_cur.scale);
         }
         float mx = *(float*)((uint8_t*)ed + 0x28);
         float my = *(float*)((uint8_t*)ed + 0x2C);
@@ -369,6 +373,7 @@ static bool SK_THISCALL h_OnMouseDown(void* ed, int button, float mx, float my, 
             g_drag_start_offset = g_tracker.offset;
             g_drag_axis_dx = g_cur.axis_dx;
             g_drag_axis_dy = g_cur.axis_dy;
+            g_drag_world_step = g_cur.axis_world_step;
             g_drag_normal = g_cur.normal;
             g_drag_limits = g_cur.limits;
             return true; // swallow so the part stays selected
@@ -382,7 +387,8 @@ static bool SK_THISCALL h_OnMouseMove(void* ed, float mx, float my, int state)
     if (g_depth_fix && g_dragging && ed == g_cur.editor) {
         refresh_handle();
         if (g_dragging && g_cur.visible && g_cur.rigblock == g_drag_rigblock) {
-            float delta = drag_delta(mx - g_drag_start_mx, my - g_drag_start_my, g_drag_axis_dx, g_drag_axis_dy, 0.25f);
+            float delta = drag_delta(mx - g_drag_start_mx, my - g_drag_start_my, g_drag_axis_dx, g_drag_axis_dy,
+                                     g_drag_world_step);
             float target = g_drag_start_offset + delta;
             if (apply_depth_offset(g_cur.editor, g_cur.model, g_cur.rigblock, g_cur.twin, target, g_drag_normal,
                                    g_drag_limits, false)) {

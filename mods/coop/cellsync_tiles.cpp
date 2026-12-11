@@ -38,6 +38,14 @@ static int g_tile_depth;                   // inside PopulateTile (h_PopTile)
 CALL_GUARD_DEPTH("cellsync.tile_depth", g_tile_depth);
 static bool g_tile_refused;                // a gameplay marker of the tile being populated was refused
 static bool g_refill_due;                  // guest: the own pool started without the host's cells: refill g_refused
+// BUG-1707 (CELL-06): clear refused tiles across worlds/sessions to avoid generation-1 tile-pool ABA double population
+LIFECYCLE_STATE(
+    "cell.refused_tiles", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] {
+        g_refused.idx.clear();
+        g_refill_due = false;
+    },
+    []() -> size_t { return g_refused.idx.size() + (g_refill_due ? 1 : 0); });
 static uint32_t g_refilled, g_refill_passes, g_refill_starts;
 
 Populate_t o_Populate;
@@ -761,6 +769,8 @@ void partner_tiles_reset(bool drain)
     g_views.clear();
     g_view_boxes.clear();
     g_union = false;
+    g_refused.idx.clear(); // BUG-1707 (CELL-06)
+    g_refill_due = false;
 }
 
 // debug: every tile object is in exactly one list (the host's or one of ours); log the first step

@@ -144,11 +144,16 @@ static void* attack_tribe(void* ev)
 // hut (vt 0xAC); null: the start would fault
 static void* attack_place(void* tribe)
 {
+    // BUG-1715 (CRE-36): validate tribe vtable and tools[0] array before dereferencing
     if (!tribe || !skg::readable(tribe, 0x370))
+        return nullptr;
+    void* vt = *(void**)tribe;
+    if (!vt || !skg::readable(vt, 0xC0))
         return nullptr;
     void* hut = skg::vcall<void*>(tribe, 0xAC / 4);
     void** tools = skg::vcall<void**>(tribe, 0xBC / 4);
-    if (tools && skg::readable(tools, 8) && (void**)tools[1] - (void**)tools[0] > 1)
+    if (tools && skg::readable(tools, 8) && tools[0] && (void**)tools[1] - (void**)tools[0] > 1 &&
+        skg::readable(tools[0], 2 * sizeof(void*)))
         return ((void**)tools[0])[1];
     return hut;
 }
@@ -213,12 +218,18 @@ static void SK_THISCALL h_Start(void* mgr, void* ev, int arg)
     auto ract = creature_rivals_logic::evaluate_rivals_drama(dq);
     if (ract == creature_rivals_logic::DramaAction::BlockEvent) {
         if (kind == 8) {
-            g_flock_refused++;
-            g_rivals_flock_isolated++;
-            g_rivals_blocked++;
-            if (g_rivals_flock_isolated <= 5)
-                H->log(M, SK_INFO, "drama: rival guest Summon Flock blocked locally (rivals.drama_isolate, BUG-1566)");
-            return;
+            // BUG-1714 (CRE-34): when Host is in Creature Editor (host_away), Host drops K_FLOCK;
+            // allow local Summon Flock fallback on Guest so energy and cooldown are not wasted.
+            if (is_guest() && host_away()) {
+                H->log(M, SK_INFO, "drama: host away in Editor -> allowing local rival guest Summon Flock fallback (BUG-1714)");
+            } else {
+                g_flock_refused++;
+                g_rivals_flock_isolated++;
+                g_rivals_blocked++;
+                if (g_rivals_flock_isolated <= 5)
+                    H->log(M, SK_INFO, "drama: rival guest Summon Flock blocked locally (rivals.drama_isolate, BUG-1566)");
+                return;
+            }
         }
         if (kind == 7) {
             if (is_host()) {
@@ -340,6 +351,17 @@ static void SK_THISCALL h_SummonUpdate(void* ev, uint32_t a)
     g_flock_updates++;
 }
 
+// BUG-1710 (CRE-15): DramaManager_IsMateCandidate (0x00D4B2A0) must never pick a partner's puppet as mpMate
+// (prevents mating softlock if avatar_herd fallback ever places a puppet in avatar_herd).
+using IsMateCand_t = bool(SK_THISCALL*)(void*, void*);
+static IsMateCand_t o_IsMateCand;
+static bool SK_THISCALL h_IsMateCand(void* mgr, void* c)
+{
+    if (c && game::is_puppet(c))
+        return false;
+    return o_IsMateCand(mgr, c);
+}
+
 void init(const SkHost* host, SkMod* mod, const net::Session* sess)
 {
     H = host;
@@ -362,6 +384,8 @@ void init(const SkHost* host, SkMod* mod, const net::Session* sess)
         H->hook_create(M, (void*)u, (void*)h_SummonUpdate, (void**)&o_SummonUpdate);
     else
         H->log(M, SK_WARN, "drama: SporeCoop::SummonEvent_Update missing: a flock summoned for a partner follows the host's avatar, not the partner");
+    if (uintptr_t mc = H->sym("SporeCoop::DramaManager_IsMateCandidate"))
+        H->hook_create(M, (void*)mc, (void*)h_IsMateCand, (void**)&o_IsMateCand);
 }
 
 bool summon_for(void* puppet, uint8_t owner)
@@ -407,12 +431,24 @@ bool summon_for(void* puppet, uint8_t owner)
             &prev_pack);
     }
     // (a puppet of the partner's own creature has no archetype tuning: it borrows the avatar's, as in the AI swap)
+    // BUG-1714 (CRE-33): register &tun in swap_open alongside &av so an SEH fault restores tun=nullptr too.
     void*& tun = skg::field<void*>(puppet, 0xE84);
     void* lent = !tun ? skg::field<void*>(real, 0xE84) : nullptr;
+    unsigned before = g_started[8];
+    size_t mark = 0;
+    size_t own = 0;
+    if (game::lend_ledger_on()) {
+        if (lent) {
+            mark = game::swap_open(game::swap_undo_ptr_if, &tun, (uintptr_t)lent, "flock tuning");
+            own++;
+        }
+        size_t m2 = game::swap_open(game::swap_undo_u32, &av, (uintptr_t)real, "flock avatar");
+        if (own == 0)
+            mark = m2;
+        own++;
+    }
     if (lent)
         tun = lent;
-    unsigned before = g_started[8];
-    size_t mark = game::lend_ledger_on() ? game::swap_open(game::swap_undo_u32, &av, (uintptr_t)real, "flock avatar") : 0;
     av = puppet;
     {
         callguard::Hold in_summon_for(g_in_summon_for);
@@ -423,10 +459,10 @@ bool summon_for(void* puppet, uint8_t owner)
             npc::set_summon_flock_owner(0);
     }
     av = real;
-    if (game::lend_ledger_on())
-        game::swap_close(mark);
     if (lent && tun == lent)
         tun = nullptr;
+    if (game::lend_ledger_on() && own > 0)
+        game::swap_close(mark, own);
     bool ok = g_started[8] != before;
     if (isolate_flock) {
         g_rivals_flock_isolated++;

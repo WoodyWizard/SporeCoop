@@ -168,6 +168,12 @@ static void SK_THISCALL h_PreachTick(void* city, int slot, int preachers)
 // ---------------------------------------------------------------- guest
 static bool g_host_relays = false; // a chunk came from this host (a host before 0.7.16 sends none)
 static double g_rx_at = -100;
+LIFECYCLE_STATE("civ.influence_rx", lifecycle::kSession | lifecycle::kWorld, &g_religious_fix,
+                [] {
+                    g_host_relays = false;
+                    g_rx_at = -100;
+                },
+                []() -> size_t { return g_host_relays ? 1 : 0; });
 bool guest_converts_blocked()
 {
     if (!g_religious_fix || !is_guest() || local_play() || !g_host_relays || H->time_seconds() - g_rx_at > 10.0)
@@ -215,14 +221,22 @@ void guest_influence(net::Reader& r)
         x.ci = r.u8();
         x.conv = r.u32();
         uint8_t nf = r.u8();
-        for (int j = 0; j < nf && j < 64 && r.ok(); j++) {
+        if (!r.ok() || nf > 64) { // BUG-1728: reject oversized follower count instead of desyncing Reader
+            g_in.bad++;
+            return;
+        }
+        for (int j = 0; j < nf && r.ok(); j++) {
             uint32_t p = r.u32();
             x.fol.push_back({p, (int)r.u32()});
         }
         x.buy = r.f32();
         x.buyer = r.u32();
         uint8_t np = r.u8();
-        for (int j = 0; j < np && j < 64 && r.ok(); j++) {
+        if (!r.ok() || np > 64) { // BUG-1728: reject oversized price count instead of desyncing Reader
+            g_in.bad++;
+            return;
+        }
+        for (int j = 0; j < np && r.ok(); j++) {
             uint32_t p = r.u32();
             x.pri.push_back({p, r.f32()});
         }

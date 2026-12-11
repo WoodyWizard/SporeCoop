@@ -406,6 +406,26 @@ std::string species_status();
 // the tribe. birth_end notes the new members as changed by the mod (they go back to the slot like the others)
 void birth_begin(void* t, uint8_t owner);
 void birth_end(const std::vector<void*>& made);
+struct ScopedBirth { // BUG-1719: RAII guard for birth_begin / birth_end
+    bool finished = false;
+    ScopedBirth(void* t, uint8_t owner) { birth_begin(t, owner); }
+    void finish(const std::vector<void*>& made)
+    {
+        if (!finished) {
+            finished = true;
+            birth_end(made);
+        }
+    }
+    ~ScopedBirth()
+    {
+        if (!finished) {
+            finished = true;
+            birth_end({});
+        }
+    }
+    ScopedBirth(const ScopedBirth&) = delete;
+    ScopedBirth& operator=(const ScopedBirth&) = delete;
+};
 void rebuild_member_hand(void* c); // BUG-1573: re-attach held staff/tool to new species' hand bone
 std::string species_list();
 extern uint32_t g_item_holds_ended;
@@ -673,6 +693,7 @@ constexpr uint32_t kDomesticatedArchetype = 0xD77DC235u;
 constexpr int32_t kDomesticatedPersonality = 7;
 
 bool is_domesticated_animal(void* a, void* pt);
+bool is_epic_animal(void* a);
 int animal_species_rel(void* a);
 int animal_rel_to_member(void* a, void* member);
 bool animal_is_hostile_to(void* a, void* member);

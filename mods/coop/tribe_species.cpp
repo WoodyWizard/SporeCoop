@@ -95,11 +95,25 @@ static SpeciesSlot_t o_SpeciesSlot;
 static void* g_birth_tribe;
 static void* g_birth_prof;
 static uint32_t g_birth_key, g_births, g_birth_answers;
+static size_t g_birth_swap_mark = 0;
+static bool g_birth_swap_open = false;
+
+static void undo_birth_state(void*, uintptr_t)
+{
+    g_birth_tribe = nullptr;
+    g_birth_prof = nullptr;
+    g_birth_key = 0;
+    g_birth_swap_open = false;
+}
 
 WORLD_STATE("tribe.own_species", &g_own_species_fix, [] {
     g_sp.clear();
     g_sp_seen.clear();
     g_sp_kept.clear();
+    g_birth_tribe = nullptr;
+    g_birth_prof = nullptr;
+    g_birth_key = 0;
+    g_birth_swap_open = false;
 }, []() -> size_t { return g_sp.size(); });
 
 static bool sp_alive(void* c, uint32_t serial) { return kept_alive(c, serial, kMemberNoun); }
@@ -150,6 +164,14 @@ static void* line_profile(const creations::Key& k)
     return p && skg::readable(p, kProfGen + 4) ? p : nullptr;
 }
 
+struct PendingSpeciesSwap {
+    game::LiveRef ref;
+    creations::Key key{};
+    bool revert = false;
+};
+static PendingSpeciesSwap g_pending_species_swap;
+static bool g_species_swap_queued = false;
+
 static std::vector<game::LiveRef> g_pending_tool_attaches;
 static bool g_tool_attach_queued = false;
 LIFECYCLE_STATE(
@@ -157,8 +179,14 @@ LIFECYCLE_STATE(
     [] {
         g_pending_tool_attaches.clear();
         g_tool_attach_queued = false;
+        g_pending_species_swap = PendingSpeciesSwap{};
+        g_species_swap_queued = false;
+        g_birth_tribe = nullptr;
+        g_birth_prof = nullptr;
+        g_birth_key = 0;
+        g_birth_swap_open = false;
     },
-    []() -> size_t { return g_pending_tool_attaches.size(); });
+    []() -> size_t { return g_pending_tool_attaches.size() + (g_species_swap_queued ? 1u : 0u); });
 
 static void flush_tool_attaches_task(void*)
 {
@@ -235,6 +263,10 @@ static void* SK_THISCALL h_SpeciesSlot(void* t, int i)
 
 void birth_begin(void* t, uint8_t owner)
 {
+    if (g_birth_swap_open) {
+        game::swap_close(g_birth_swap_mark);
+        g_birth_swap_open = false;
+    }
     g_birth_tribe = nullptr, g_birth_prof = nullptr, g_birth_key = 0;
     if (!g_birth_fix || !g_own_species_fix || !o_SpeciesSlot || !t || t != player_tribe() || !C.sess ||
         !C.sess->connected() || game::mode_id() != modes::kTribe || owner >= 0xFE || world::cinematic_playing() ||
@@ -247,6 +279,9 @@ void birth_begin(void* t, uint8_t owner)
     void* lp = line_profile(line_key(owner, sk));
     if (!lp)
         return;
+    // BUG-1719: Lend-ledger guard ensures SEH unwind inside SpawnMember/CreateCitizen/o_BabyBorn resets g_birth_*.
+    g_birth_swap_mark = game::swap_open(undo_birth_state, &g_birth_prof, 0, "tribe.birth_species");
+    g_birth_swap_open = true;
     g_birth_tribe = t, g_birth_prof = lp, g_birth_key = F<uint32_t>(lp, kProfKey);
 }
 void birth_end(const std::vector<void*>& made)
@@ -260,10 +295,39 @@ void birth_end(const std::vector<void*>& made)
                        (int)owner_of(c), g_birth_key);
             }
     g_birth_tribe = nullptr, g_birth_prof = nullptr, g_birth_key = 0;
+    if (g_birth_swap_open) {
+        g_birth_swap_open = false;
+        game::swap_close(g_birth_swap_mark);
+    }
+}
+
+static void flush_species_swap_task(void*)
+{
+    g_species_swap_queued = false;
+    PendingSpeciesSwap req = g_pending_species_swap;
+    g_pending_species_swap = PendingSpeciesSwap{};
+    if (!g_ok || game::mode_id() != modes::kTribe || tribe_rivals::active() || !a_SpSetSpecies ||
+        world::cinematic_playing())
+        return;
+    if (!game::alive(req.ref) || game::is_dead(req.ref.p) || !has_body(req.ref.p))
+        return;
+    if (g_kid_fix && F<int>(req.ref.p, kAgeOff) != 1)
+        return;
+    void* prof = req.revert ? (void*)slot_profile(player_tribe()) : line_profile(req.key);
+    if (!prof)
+        return;
+    set_species(req.ref.p, prof, req.revert);
 }
 
 void species_tick(double now)
 {
+    // BUG-1719: Top-of-tick safety reset outside native birth calls.
+    if (g_birth_prof || g_birth_tribe) {
+        g_birth_tribe = nullptr;
+        g_birth_prof = nullptr;
+        g_birth_key = 0;
+        g_birth_swap_open = false;
+    }
     if (!g_ok || game::mode_id() != modes::kTribe || !a_SpSetSpecies)
         return;
     // BUG-1580: In Tribe Rivals each player owns a distinct cTribe whose species slot + members are managed by
@@ -292,7 +356,7 @@ void species_tick(double now)
     g_sp_slot_key[0] = sk.instance, g_sp_slot_key[1] = sk.type, g_sp_slot_key[2] = sk.group;
     bool settled = now - g_sp_epoch_at >= kWorldSettle && !stage_end();
     void* todo = nullptr;
-    void* todo_prof = nullptr;
+    creations::Key todo_key{};
     bool todo_revert = false;
     uint32_t pending = 0;
     std::map<uint32_t, void*> profs; // (this pass: one lookup per key)
@@ -337,17 +401,24 @@ void species_tick(double now)
         if (todo || !settled || now - seen->second.second < kSeenMin || game::is_dead(c) || !has_body(c))
             continue;
         todo = c;
-        todo_prof = act == tribe_logic::SpeciesAct::Revert ? (void*)slot : lp;
+        todo_key = act == tribe_logic::SpeciesAct::Revert ? sk : lk;
         todo_revert = act == tribe_logic::SpeciesAct::Revert;
     }
     g_sp_pending = pending;
-    if (!todo)
+    if (!todo || g_species_swap_queued)
         return;
     if (world::cinematic_playing()) { // BUG-1173: SetSpecies under a cinematic left it playing for good
         g_sp_wait_cine++;
         return;
     }
-    set_species(todo, todo_prof, todo_revert);
+    // BUG-1720: Defer cCreatureAnimal::SetSpecies outside Present (SK_EV_FRAME) with LiveRef validation.
+    if (H) {
+        g_pending_species_swap = {game::live_ref(todo, kMemberNoun), todo_key, todo_revert};
+        if (g_pending_species_swap.ref) {
+            g_species_swap_queued = true;
+            H->run_outside_frame(flush_species_swap_task, nullptr);
+        }
+    }
 }
 
 // ---- saves: the slot's key in every member the mod changed while the save is written

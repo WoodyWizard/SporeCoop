@@ -1390,14 +1390,31 @@ static std::string debug(const std::vector<std::string>& a)
 
 void sync_from_rivals(bool space_rivals, const std::vector<std::tuple<uint8_t, uint8_t, Relation>>& rels)
 {
-    if (!spaceext::connected() || !spaceext::in_space())
+    if (!spaceext::connected())
         return;
     if (spaceext::is_host()) {
-        if (!money_ptr()) {
-            // BUG-1555: during early Space load money_ptr() can still be null; defer and retry in tick().
+        // BUG-1732: while Host is in a Space Editor (!in_space()) or before money_ptr() is ready,
+        // still update g_rel_names and queue g_rivals_sync_pending so 3-4p Guest1<->Guest2 War/Ally
+        // transitions are never dropped and clobbered back to Neutral when Host returns to Space.
+        if (!spaceext::in_space() || !money_ptr()) {
             g_rivals_sync_pending = true;
             g_rivals_sync_want = space_rivals;
             g_rivals_sync_rels = rels;
+            if (space_rivals) {
+                for (const auto& [a, b, rel] : rels) {
+                    if (a == b)
+                        continue;
+                    std::string na = spaceext::name_of(a), nb = spaceext::name_of(b);
+                    if (!na.empty() && !nb.empty()) {
+                        auto k = key(na, nb);
+                        if (!g_rel_names.count(k) || g_rel_names[k] != rel) {
+                            g_rel_names[k] = rel;
+                            drop_props(na, nb);
+                        }
+                    }
+                    spaceext::set_relation(a, b, rel);
+                }
+            }
             return;
         }
         g_rivals_sync_pending = false;

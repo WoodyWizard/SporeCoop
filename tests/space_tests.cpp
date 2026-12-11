@@ -16,6 +16,8 @@
 #include "space_kept.h"
 #include "space_logic.h"
 #include "squadron_logic.h"
+#include "wire/space_core.h"
+#include "wire/space_diplomacy.h"
 #include "worldobj_space.h"
 #include <string>
 
@@ -756,8 +758,11 @@ static void test_tutorial_drive_sync()
     auto a_off = tutorial_sync_decide(false, false, true, true, false, false, false, true, true, m_full, guest_empty);
     CHECK(!a_off.any());
 
-    // Host / outside Space / disconnected / elsewhere / space_other -> no-op
-    CHECK(!tutorial_sync_decide(true, true, true, true, false, false, false, true, true, m_full, guest_empty).any());
+    // BUG-1731: Host ALSO applies received peer tutorial unlocks in Space Together (bidirectional sync)
+    auto a_host = tutorial_sync_decide(true, true, true, true, false, false, false, true, true, m_full, guest_empty);
+    CHECK(a_host.set_first_comm && a_host.set_flight_school && a_host.set_mission201);
+    CHECK(a_host.grant_interstellar && a_host.grant_interplanetary && a_host.grant_scan);
+    // Outside Space / disconnected / elsewhere / space_other -> no-op
     CHECK(!tutorial_sync_decide(true, false, false, true, false, false, false, true, true, m_full, guest_empty).any());
     CHECK(!tutorial_sync_decide(true, false, true, false, false, false, false, true, true, m_full, guest_empty).any());
     CHECK(!tutorial_sync_decide(true, false, true, true, true, false, false, true, true, m_full, guest_empty).any());
@@ -1280,6 +1285,122 @@ int main()
         CHECK(es.empty());
         CHECK(es.insert(2, 300u, 2));
         CHECK(!es.drop_if_stale(2) && es.size() == 1);
+    }
+    // BUG-1730 / BUG-1731 / BUG-1733 / BUG-1734: Rivals attack pol, AoE FX strategy, eco LRU desync safety,
+    // trade leave refund guard, badge whitelist, bounded CityAsmTable, and Space wire decoder bounds.
+    {
+        using namespace spacelogic;
+        constexpr uint32_t kMyPol = 0x80000001u;
+        constexpr uint32_t kRivalMirror = 0x80000022u;
+        constexpr uint32_t kNpcPol = 0x80000099u;
+        constexpr uint32_t kPirate = 0xFFFFFFFFu;
+
+        // BUG-1730: remote_attack_pol never blames receiver's empire in Space Rivals
+        CHECK(remote_attack_pol(false, kMyPol, kRivalMirror, kNpcPol, false) == kMyPol);
+        CHECK(remote_attack_pol(false, kMyPol, kRivalMirror, kMyPol, true) == kPirate);
+        CHECK(remote_attack_pol(true, kMyPol, kRivalMirror, kNpcPol, false) == kRivalMirror);
+        CHECK(remote_attack_pol(true, kMyPol, kRivalMirror, kMyPol, true) == kRivalMirror);
+        CHECK(remote_attack_pol(true, kMyPol, kPirate, kNpcPol, false) == kPirate);
+        CHECK(remote_attack_pol(true, kMyPol, 0u, kMyPol, true) == kPirate);
+        CHECK(remote_attack_pol(true, kMyPol, kPirate, kPirate, false) == kMyPol); // pirates: avoid -1 vs -1 drop
+        CHECK(remote_attack_pol(true, kMyPol, kRivalMirror, kPirate, false) == kRivalMirror);
+
+        // BUG-1730: AoE player FX strategies
+        CHECK(is_aoe_player_fx_strategy(0x6CB0B689u)); // DefaultAoETool
+        CHECK(is_aoe_player_fx_strategy(0x8A8B6F35u)); // ArtilleryWeaponStrategy
+        CHECK(!is_aoe_player_fx_strategy(0xFC20C32Du)); // DefaultBeamTool
+
+        // BUG-1731: eco_lru_evict handles empty/desynchronized g_kept_t without dereferencing end()
+        std::map<uint32_t, int> kept;
+        std::map<uint32_t, double> kept_t;
+        for (uint32_t i = 1; i <= 70; i++)
+            kept[i] = (int)i;
+        kept_t[1] = 1.0;
+        kept_t[2] = 2.0; // deliberately fewer timestamps than kept entries
+        eco_lru_evict(kept, kept_t, 64);
+        CHECK(kept.size() == 64);
+        CHECK(kept.count(1) == 0 && kept.count(2) == 0);
+        // Empty kept_t still evicts cleanly
+        kept_t.clear();
+        eco_lru_evict(kept, kept_t, 10);
+        CHECK(kept.size() == 10);
+
+        // BUG-1733: tick_pending refund guard matches on_session_end BUG-0542
+        CHECK(!should_refund_on_peer_leave(true, true, false));  // delivered K_TOOL / K_SELL -> NO refund
+        CHECK(should_refund_on_peer_leave(true, true, true));    // K_OFFER -> refund (waited for click)
+        CHECK(should_refund_on_peer_leave(true, false, false));  // undelivered -> refund
+        CHECK(should_refund_on_peer_leave(false, true, false));  // fix off -> legacy refund
+
+        // BUG-1734: K_BADGE_PROGRESS whitelist excludes Joker (0x1D), BadgePoints (0x0C), OOB, and synced side-effects
+        CHECK(!is_syncable_badge_event(0x1Du)); // Joker cheat flag!
+        CHECK(!is_syncable_badge_event(0x0Cu)); // BadgePoints
+        CHECK(!is_syncable_badge_event(0x00u)); // Colonize (synced)
+        CHECK(!is_syncable_badge_event(0x01u)); // Terraform (synced)
+        CHECK(!is_syncable_badge_event(0x03u)); // EmpiresMet (synced)
+        CHECK(!is_syncable_badge_event(0x04u)); // MissionsCompleted (synced)
+        CHECK(!is_syncable_badge_event(0x05u)); // TradeRoutes (synced)
+        CHECK(!is_syncable_badge_event(0x07u)); // Alliances (synced)
+        CHECK(!is_syncable_badge_event(0x08u)); // Wars (synced)
+        CHECK(!is_syncable_badge_event(0x09u)); // Conquered (synced)
+        CHECK(!is_syncable_badge_event(0x0Au)); // SystemsBought (synced)
+        CHECK(!is_syncable_badge_event(0x28u)); // out of range
+        CHECK(!is_syncable_badge_event(0xFFFFFFFFu));
+        CHECK(is_syncable_badge_event(0x02u));  // StarsExplored
+        CHECK(is_syncable_badge_event(0x0Bu));  // RaresFound
+        CHECK(is_syncable_badge_event(0x10u));  // valid combat/exploration event
+
+        // BUG-1734: CityAsmTable cap (64), TTL (30s), duplicate chunk dedup, and hash check
+        CityAsmTable tbl;
+        std::vector<uint8_t> blob(2000);
+        for (size_t i = 0; i < blob.size(); i++)
+            blob[i] = (uint8_t)(i * 37u + 11u);
+        uint32_t bh = CityAsmTable::fnv1a(blob);
+        std::vector<uint8_t> out;
+        // Sending chunk 0 three times must NOT complete the 3-chunk blob (duplicate offset dedup!)
+        CHECK(!tbl.take(1, 0x100, bh, 2000, 0, blob.data(), 900, 10.0, out));
+        CHECK(!tbl.take(1, 0x100, bh, 2000, 0, blob.data(), 900, 10.1, out));
+        CHECK(!tbl.take(1, 0x100, bh, 2000, 0, blob.data(), 900, 10.2, out));
+        // Unaligned offset rejected
+        CHECK(!tbl.take(1, 0x100, bh, 2000, 450, blob.data() + 450, 900, 10.3, out));
+        // Out-of-order chunk 2 then chunk 1 completes cleanly
+        CHECK(!tbl.take(1, 0x100, bh, 2000, 1800, blob.data() + 1800, 200, 10.4, out));
+        CHECK(tbl.take(1, 0x100, bh, 2000, 900, blob.data() + 900, 900, 10.5, out));
+        CHECK(out == blob && tbl.size() == 0);
+        // Cap at 64 entries under flood + TTL eviction
+        for (uint32_t p = 1; p <= 100; p++)
+            CHECK(!tbl.take(2, p, bh, 2000, 0, blob.data(), 900, 20.0 + (double)p * 0.01, out));
+        CHECK(tbl.size() == CityAsmTable::kMaxEntries);
+        tbl.evict_expired(100.0);
+        CHECK(tbl.size() == 0);
+
+        // BUG-1734: Space wire validation helpers for K_SCULPT, K_COLOUR, K_EVENT, and K_SNAP
+        {
+            wire::space_core::Sculpt sc;
+            sc.place = 0x40000001u;
+            sc.effect = 0x12345678u;
+            float nanv = std::numeric_limits<float>::quiet_NaN();
+            std::memcpy(sc.xf + 4, &nanv, 4);
+            net::Writer w;
+            sc.write(w);
+            net::Reader rd(w.data.data(), w.data.size());
+            wire::space_core::Sculpt sc2;
+            CHECK(sc2.read(rd) && !spacelogic::finite_transform(sc2.xf)); // NaN in transform rejected at receive
+        }
+        {
+            CHECK(spacelogic::is_valid_planet_colour(12u, 3u, 0xFFFFFFFFu));
+            CHECK(spacelogic::is_valid_planet_colour(0xFFFFFFFFu, 0u, 15u));
+            CHECK(spacelogic::is_valid_planet_colour(64u, 0u, 0u));
+            CHECK(!spacelogic::is_valid_planet_colour(65u, 0u, 0u));  // ramp > 64 rejected
+            CHECK(!spacelogic::is_valid_planet_colour(1u, 16u, 0u));  // colour index >= 16 rejected
+            CHECK(!spacelogic::is_valid_planet_colour(1u, 0u, 99u));  // colour index >= 16 rejected
+        }
+        {
+            CHECK(spacelogic::is_valid_dip_event_scale(1.0f));
+            CHECK(!spacelogic::is_valid_dip_event_scale(std::numeric_limits<float>::infinity()));
+            CHECK(!spacelogic::is_valid_dip_event_scale(std::numeric_limits<float>::quiet_NaN()));
+            CHECK(spacelogic::is_valid_dip_snap_counts(512));
+            CHECK(!spacelogic::is_valid_dip_snap_counts(513));
+        }
     }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;

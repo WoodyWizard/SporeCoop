@@ -61,7 +61,8 @@ void guest_mating_tick(double now)
     if (g_since < 0)
         g_since = now;
     void* mate = drama::mate();
-    if (!mate || !npc::is_proxy(mate)) // (a mate of this game's own runs its own AI: the game's pairing)
+    // BUG-1710 (CRE-15): accept game::is_puppet(mate) as defense-in-depth alongside DramaManager_IsMateCandidate hook
+    if (!mate || (!npc::is_proxy(mate) && !game::is_puppet(mate))) // (a mate of this game's own runs its own AI)
         return;
     const float d = net::dist(game::position(av), game::position(mate));
     if (d <= kNear) {

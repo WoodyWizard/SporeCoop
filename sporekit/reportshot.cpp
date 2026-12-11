@@ -306,6 +306,7 @@ void report_shot_on_present(void* devp)
     double t0 = now_seconds();
     std::string err;
     IDirect3DSurface9 *bb = nullptr, *res = nullptr, *rt = nullptr, *sys = nullptr;
+    bool locked = false;
     Job* j = nullptr;
     try {
         j = new Job;
@@ -355,18 +356,21 @@ void report_shot_on_present(void* devp)
             if (FAILED(dev->CreateOffscreenPlainSurface(sw, sh, src == rt ? D3DFMT_X8R8G8B8 : d.Format, D3DPOOL_SYSTEMMEM,
                                                         &sys, nullptr))) { err = "CreateOffscreenPlainSurface"; break; }
             if (FAILED(dev->GetRenderTargetData(src, sys))) { err = "GetRenderTargetData"; break; }
-            D3DLOCKED_RECT lr;
-            if (FAILED(sys->LockRect(&lr, nullptr, D3DLOCK_READONLY))) { err = "LockRect"; break; }
             j->w = (int)sw;
             j->h = (int)sh;
             j->bgrx.resize((size_t)sw * sh * 4);
+            D3DLOCKED_RECT lr;
+            if (FAILED(sys->LockRect(&lr, nullptr, D3DLOCK_READONLY))) { err = "LockRect"; break; }
+            locked = true;
             for (UINT y = 0; y < sh; y++)
                 memcpy(&j->bgrx[(size_t)y * sw * 4], (const uint8_t*)lr.pBits + (size_t)y * lr.Pitch, (size_t)sw * 4);
             sys->UnlockRect();
+            locked = false;
         } while (false);
     } catch (...) {
         err = "out of memory";
     }
+    if (locked && sys) sys->UnlockRect();
     if (sys) sys->Release();
     if (rt) rt->Release();
     if (res) res->Release();

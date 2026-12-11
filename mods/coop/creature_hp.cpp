@@ -63,6 +63,7 @@ static uintptr_t a_SpeciesMgrGet, a_PlayerSpecies, a_LevelHealth;
 
 struct PuppetHp {
     float hp = 0, max = 0;
+    uint32_t serial = 0; // BUG-1715 (CRE-26): object_serial prevents ABA stale max_hp on reused address
 };
 static std::unordered_map<void*, PuppetHp> g_puppets;
 // BUG-1055: the reported health of a puppet address ends with the session and the world (h_GetMaxHp answered the
@@ -200,12 +201,38 @@ static float SK_THISCALL h_Scale(void* c, uint32_t arg)
         return o_Scale(c, arg);
     bool is_avatar = (skg::field<uint32_t>(c, game::kFlagsOff) & kAvatarBit) != 0;
     bool is_rival_fam = false;
+    uint8_t rival_fam_owner = 255;
     if (!is_avatar && creature_rivals::active()) {
         uint8_t fam = creature_rivals::creature_family_owner(c);
-        is_rival_fam = (fam >= 1 && fam < rivals::kMaxPlayers);
+        if (fam >= 1 && fam < rivals::kMaxPlayers) {
+            is_rival_fam = true;
+            rival_fam_owner = fam;
+        }
     }
     if (!is_avatar && !is_rival_fam)
         return o_Scale(c, arg);
+    auto adjust_rival_brain_scale = [&](float val) -> float {
+        if (!is_rival_fam)
+            return val;
+        // BUG-1711 (CRE-23): ComputeScale multiplies player-species creatures by BrainScaleFactor(host_brain).
+        // Rescale rival family creatures to match their owning Guest's brain level instead of Host's.
+        void* av = game::avatar();
+        int host_brain = av ? std::clamp(brain_level(av), 0, 5) : 0;
+        int guest_brain = -1;
+        void* c_sp = skg::readable((uint8_t*)c + game::kSpeciesOff, 4) ? skg::field<void*>(c, game::kSpeciesOff) : nullptr;
+        if (av && c_sp && skg::readable((uint8_t*)av + game::kSpeciesOff, 4) &&
+            skg::field<void*>(av, game::kSpeciesOff) == c_sp) {
+            guest_brain = host_brain; // on the guest's own machine, av IS the guest's avatar
+        }
+        if (guest_brain < 0) {
+            const auto& race = rivals::race_state();
+            if (race.stage == rivals::Stage::Creature && race.players[rival_fam_owner].present)
+                guest_brain = std::clamp((int)std::lround(race.players[rival_fam_owner].primary), 0, 5);
+        }
+        if (guest_brain < 0)
+            guest_brain = 0;
+        return creature_rivals_logic::rescale_rival_family_scale(val, guest_brain, host_brain);
+    };
     // In Creature Rivals, a guest's avatar and family occupy a taken-over wild nest herd whose +0x150
     // scale multiplier may differ from 1.0 (causing giant starter creatures). Neutralize it during ComputeScale.
     void* herd = game::herd_of(c);
@@ -226,6 +253,8 @@ static float SK_THISCALL h_Scale(void* c, uint32_t arg)
         float r = o_Scale(c, arg);
         if (herd_scale_ptr)
             *herd_scale_ptr = keep_herd_scale;
+        if (sp && ps && sp == ps)
+            r = adjust_rival_brain_scale(r);
         return r;
     }
     float keep = g_norm_global ? *g_norm_global : 0.f;
@@ -245,7 +274,7 @@ static float SK_THISCALL h_Scale(void* c, uint32_t arg)
         *herd_scale_ptr = keep_herd_scale;
     if (g_test_scale_unwind) { // tests (BUG-0882, `coop.hp scaleunwind`): as if a fault unwound past us
         g_test_scale_unwind = false;
-        return r;
+        return adjust_rival_brain_scale(r);
     }
     g_ps_override = nullptr;
     if (views::lend_ledger_on())
@@ -253,7 +282,7 @@ static float SK_THISCALL h_Scale(void* c, uint32_t arg)
     if (g_norm_global)
         *g_norm_global = keep;
     g_own_scales++;
-    return r;
+    return adjust_rival_brain_scale(r);
 }
 
 static float SK_THISCALL h_GetMaxHp(void* combatant)
@@ -261,7 +290,8 @@ static float SK_THISCALL h_GetMaxHp(void* combatant)
     if (g_partner_hp && !g_puppets.empty()) {
         void* c = (uint8_t*)combatant - game::kCombatOff;
         auto it = g_puppets.find(c);
-        if (it != g_puppets.end() && it->second.max > 0 && game::is_puppet(c))
+        if (it != g_puppets.end() && it->second.max > 0 && game::is_puppet(c) &&
+            (it->second.serial == 0 || game::object_serial(c) == it->second.serial))
             return it->second.max;
     }
     return o_GetMaxHp(combatant);
@@ -383,6 +413,7 @@ bool drive_puppet(void* p, float health, float max_health)
     auto& e = g_puppets[p];
     e.max = max_health;
     e.hp = std::clamp(health, 0.01f * max_health, max_health);
+    e.serial = game::object_serial(p); // BUG-1715 (CRE-26)
     game::set_health(p, e.hp);
     g_puppet_sets++;
     return true;
@@ -419,12 +450,10 @@ LIFECYCLE_STATE("creature_hp.defend_at", lifecycle::kSession | lifecycle::kWorld
 
 static uint8_t rivals_pack_member_owner(void* c)
 {
-    int hid = npc::host_id(c);
-    if (hid >= 0) {
-        uint8_t po = npc::pack_owner_of((uint16_t)hid);
-        if (po >= 1 && po < rivals::kMaxPlayers)
-            return po;
-    }
+    // BUG-1711 (CRE-35): use pack_owner_of_creature so g_pack_rebind members are also resolved accurately
+    uint8_t po = npc::pack_owner_of_creature(c);
+    if (po >= 1 && po < rivals::kMaxPlayers)
+        return po;
     return 0; // In host cPosseSimulator and not in guest pack owners -> host's own pack
 }
 
@@ -442,14 +471,9 @@ static uint8_t rivals_attacker_owner(void* attacker)
         }
         return 255;
     }
-    int hid = npc::host_id(attacker);
-    if (hid >= 0) {
-        uint8_t po = npc::pack_owner_of((uint16_t)hid);
-        if (po >= 1 && po < rivals::kMaxPlayers)
-            return po;
-    }
-    if (skg::readable(attacker, game::kFlagsOff + 4) && (skg::field<uint32_t>(attacker, game::kFlagsOff) & kPackBit))
-        return 0;
+    uint8_t po = npc::pack_owner_of_creature(attacker);
+    if (po < rivals::kMaxPlayers)
+        return po;
     return creature_rivals::creature_family_owner(attacker);
 }
 
@@ -486,10 +510,10 @@ void pack_defend(void* puppet, void* attacker, uint8_t victim_pid)
         void* c = *m;
         if (!c || c == attacker || IsBadReadPtr(c, 0x1680) || game::is_dead(c) || net::dist(game::position(c), at) > kDefendRange)
             continue;
+        uint8_t c_owner = rivals_pack_member_owner(c);
         if (crivals) {
             // EARLY-05: only victim_pid's own pack (or an allied player's pack) defends victim_pid,
             // and never against the pack member's own owner or a non-hostile rival.
-            uint8_t c_owner = rivals_pack_member_owner(c);
             if (c_owner != victim_pid && !rivals::allied(c_owner, victim_pid))
                 continue;
             if (att_owner != 255 &&
@@ -498,7 +522,30 @@ void pack_defend(void* puppet, void* attacker, uint8_t victim_pid)
                 continue;
         }
         uint8_t* ai = skg::field<uint8_t*>(c, 0xB4C);
-        if (!ai || IsBadReadPtr(ai, 0x200) || !skg::cdecl_call<bool>(a_CanDefend, c))
+        if (!ai || IsBadReadPtr(ai, 0x200))
+            continue;
+        // BUG-1709 (CRE-02): PosseMemberCanDefend (0x00D7D0E0) checks distance to GetAvatar() (Host).
+        // For Guest-owned pack members, swap mpAvatar to owner's live puppet across a_CanDefend(c)
+        // so packs > 50 m away from Host still defend their Guest owner.
+        bool can_def = false;
+        if (c_owner >= 1 && nm) {
+            void* owner_pup = live_puppet(c_owner);
+            if (!owner_pup)
+                owner_pup = puppet;
+            void*& av_slot = skg::field<void*>(nm, game::kNounAvatarOff);
+            void* real_av = av_slot;
+            size_t mark = game::lend_ledger_on()
+                              ? game::swap_open(game::swap_undo_u32, &av_slot, (uintptr_t)real_av, "pack defend avatar")
+                              : 0;
+            av_slot = owner_pup;
+            can_def = skg::cdecl_call<bool>(a_CanDefend, c);
+            av_slot = real_av;
+            if (game::lend_ledger_on())
+                game::swap_close(mark);
+        } else {
+            can_def = skg::cdecl_call<bool>(a_CanDefend, c);
+        }
+        if (!can_def)
             continue;
         // as cPosseSimulator 0xD52E40 does for the avatar's attacker (case 0x400)
         skg::thiscall<void*>(a_CmdStim, c, 0x10u, 0u, 0x20030030u, 0x40040000u, 0x7F7FFFFFu, 0x100000u, 0u, 0u, 0u,
@@ -515,6 +562,9 @@ void pack_defend(void* puppet, void* attacker, uint8_t victim_pid)
                 void* c = *m;
                 if (!c || c == attacker || c == puppet || !game::creature_listed(c) || game::is_dead(c) ||
                     game::pack_member(c) || net::dist(game::position(c), at) > kDefendRange)
+                    continue;
+                // BUG-1711 (CRE-35): never order baby nestmates (+0xB34 != 1) to attack
+                if (!skg::readable(c, 0xB38) || skg::field<int>(c, 0xB34) != 1)
                     continue;
                 if (att_owner != 255 &&
                     (att_owner == victim_pid || rivals::allied(victim_pid, att_owner) ||
