@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.8.7.4] - 2026-12-10
+
+Urgent Space Stage hotfix resolving an instant crash when deploying creatures, plants, or spice from the ship's cargo hold in Space Together (`BUG-1768`, GitHub #228) and persisting the guest's chosen spaceship across crash/restart rejoins. Fully wire-compatible with `0.8.6` through `0.8.7.3`.
+
+### Fixed
+- **Space Together Drop Cargo Crash (`BUG-1768`, GitHub #228)**:
+  - Fixed instant `0xC0000005` crash in `spacerivals::count_spice_items` <- `spacerivals::h_OnUseTool` (`mods/coop/space_rivals.cpp`) whenever using the Drop Cargo tool (`kToolDropCargo`) in Space Together: `a_SpaceGame` resolves `Simulator::cSimulatorSpaceGame::Get` (a function pointer), so calling `cdecl_call<void*>(a_SpaceGame)` replaces the invalid `*(void**)a_SpaceGame` dereference; also added a vtable readability check in `count_spice_items`.
+- **Space Together Guest Spaceship Persistence on Rejoin (`BUG-1768`, GitHub #228)**:
+  - Persisted the guest's chosen Space Together spaceship per world in `worlds.ini [guest_ufo]` (`mods/coop/civ_arrival.cpp`, `mods/coop/ship_editor_logic.h`) when designed in the Civ -> Space ship editor or changed in a Space editor, automatically restoring it on crash/restart rejoin instead of reverting to the host's spaceship.
+
 ## [0.8.7.3] - 2026-12-10
 
 Massive stabilization and security hardening release resolving **63 independently verified audit tickets (`BUG-1705` through `BUG-1767`, 257 unique bugs)** across every game stage, SporeKit, loader, netcode, world/creation transfers, game-crash guards, UI/i18n, FX, diagnostics, updater, and installer. Fully wire-compatible with `0.8.6`, `0.8.7`, `0.8.7.1`, and `0.8.7.2`.
