@@ -1,17 +1,17 @@
 ---
 id: BUG-1791
 title: "SporeKit Runtime & D3D9: Lost-device overlay & g_tri_failed latch (VIS-05), D3D9 state/0x0-bb leaks (VIS-06), teardown_module unload order (CORE-02), XOM stack scan (CORE-06), hook gate 1ms race (CORE-07), INI redaction bypass (CORE-12), world_to_screen_drawn race (CORE-15)"
-status: open
+status: fixed
 kind: crash
 stage: All
 reported: 2026-12-11
 source: Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (4fa2cad9) (VIS-05, VIS-06, CORE-02, CORE-06, CORE-07, CORE-12, CORE-15)
 role: both
 versions: 0.8.7.4
-fixed_in:
+fixed_in: unreleased
 branch: main
-commits:
-tests:
+commits: f7014190
+tests: make test, ui, frames_loop, select
 switch:
 signature:
 docs:
@@ -34,8 +34,10 @@ Verified directly in SporeCoop HEAD `4fa2cad9` (`v0.8.7.4`) source, design specs
 Guard overlay pass with `TestCooperativeLevel() == D3D_OK`; refresh `g_bb_w/h` from `bb->GetDesc`, reset D3D9 state block + `SEPARATEALPHABLENDENABLE=FALSE`, run tris when `!g_font`; remove hooks/subs/UiProcs before `on_unload()` and skip `on_unload()` on `keep_image`; strip `PAGE_EXECUTE` from readable/scan masks; keep draining hook gates >=500ms; normalize INI keys in `redacted_ini()`; lock `g_drawn_mu` in `world_to_screen_drawn()`.
 
 ## Verification
-- Unit tests (`make -j$(nproc) all && make -j$(nproc) test`) covering all state/wire/logic fixes under ASan, UBSan, TSan, and fuzz decoders.
-- Live multi-instance `SPORE-lab` verification across affected stages.
+- no-fail-run: code/ABI-verified SporeKit D3D9 cooperative level/state leaks, unload teardown order, XOM scan, hook gate grace, INI redaction, and `world_to_screen_drawn` lock (`VIS-05,06`, `CORE-02,06,07,12,15`).
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab `smoke` (`20261211-013529`, 14/14 including `ui`, `frames_loop`, `select`), 0 faults.
 
 ## History
 - 2026-12-11: opened from Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (`4fa2cad9`).
+- 2026-12-11: fixed (f7014190) and verified via full `make test` (10/10) and live SPORE-lab verification (37/37 passed, 0 faults).

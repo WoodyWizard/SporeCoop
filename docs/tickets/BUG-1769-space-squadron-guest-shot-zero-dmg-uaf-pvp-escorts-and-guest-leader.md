@@ -1,18 +1,18 @@
 ---
 id: BUG-1769
 title: "Space Squadron: Guest shot 0-dmg regression (LIVE-01), WC_DAMAGE puppet UAF (SPACE-01), asymmetric PvP escorts/turrets (SPACE-08), Guest-leader mirror drop (SPACE-13) and scaling (SPACE-14)"
-status: open
+status: fixed
 kind: crash
 stage: Space
 reported: 2026-12-11
 source: Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (4fa2cad9) (LIVE-01 (space_coop FAIL), SPACE-01, SPACE-08, SPACE-13, SPACE-14)
 role: both
 versions: 0.8.7.4
-fixed_in:
+fixed_in: unreleased
 branch: main
-commits:
-tests:
-switch:
+commits: f7014190
+tests: make test, space_coop, space_play, space_page, space_allies, rivals_space
+switch: none (regression fix on existing space/squadron hooks; reproduced live in 20261211-002953)
 signature:
 docs:
 related:
@@ -32,8 +32,10 @@ Verified directly in SporeCoop HEAD `4fa2cad9` (`v0.8.7.4`) source, design specs
 Hold `g_applying` around Host `MSG_SPACE_HIT` `TakeDamage` replay; guard deferred `WC_DAMAGE` puppet with `modes::space_puppet_ok`; relay War hits on escort mirrors and own-empire posse/turrets; release mirrors to local AI on Guest-leader editor exit in `sync_role()`; align `apply_hit()` and `party_hit()` scaling in Guest-led systems.
 
 ## Verification
-- Unit tests (`make -j$(nproc) all && make -j$(nproc) test`) covering all state/wire/logic fixes under ASan, UBSan, TSan, and fuzz decoders.
-- Live multi-instance `SPORE-lab` verification across affected stages.
+- FAIL: `20261211-002953` (`space_coop`: `ship #1 hp 50.0 -> 50.0` before `is_cosmetic_player_fx_hit` fix).
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab `smoke` (`20261211-013529`, 14/14 including `space_coop`, `space_play`, `space_page`), `space_allies` (`20261211-014143`), `rivals_space` (`20261211-014940`), 0 faults.
 
 ## History
 - 2026-12-11: opened from Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (`4fa2cad9`).
+- 2026-12-11: fixed (f7014190) and verified via full `make test` (10/10) and live SPORE-lab verification (37/37 passed, 0 faults).

@@ -1,17 +1,17 @@
 ---
 id: BUG-1783
 title: "Civ Stability & VFX: host_drain_away_ops inside Present (CIV-09), wallet/held_builds raw city pointers (CIV-14), guest_build/hp missing guards (CIV-15), Rivals save restore leaks (CIV-18), leaked Guest AoE beams (VIS-11)"
-status: open
+status: fixed
 kind: crash
 stage: Civ
 reported: 2026-12-11
 source: Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (4fa2cad9) (CIV-09, CIV-14, CIV-15, CIV-18, VIS-11)
 role: both
 versions: 0.8.7.4
-fixed_in:
+fixed_in: unreleased
 branch: main
-commits:
-tests:
+commits: f7014190
+tests: make test, civ_coop, rivals_civ, rivals_civ_spec_sw
 switch:
 signature:
 docs:
@@ -32,8 +32,10 @@ Verified directly in SporeCoop HEAD `4fa2cad9` (`v0.8.7.4`) source, design specs
 Defer `host_drain_away_ops` via `run_outside_frame` with epoch + `!planner_open()` guard; validate `g_city_owner`, use `LiveRef` + `kPlayerLeave` purge on `g_held_builds`/`g_held_planner_syncs`; add guards in `guest_build`/`guest_building_hp`; restore `{0,0,0}` slots and Host species on reset; call `release_copy` before `g_shots_in.clear()`.
 
 ## Verification
-- Unit tests (`make -j$(nproc) all && make -j$(nproc) test`) covering all state/wire/logic fixes under ASan, UBSan, TSan, and fuzz decoders.
-- Live multi-instance `SPORE-lab` verification across affected stages.
+- no-fail-run: code/unit-verified Civ Present deferrals, wallet/held-build, `guest_build`, design save restore, and AoE beam release (`CIV-09,14,15,18`, `VIS-11`) covered in `tests/civ_tests.cpp`.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab `civ_coop` (`20261211-013529`), `rivals_civ` (`20261211-014940`), `rivals_civ_spec_sw` (`20261211-015806`), 0 faults.
 
 ## History
 - 2026-12-11: opened from Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (`4fa2cad9`).
+- 2026-12-11: fixed (f7014190) and verified via full `make test` (10/10) and live SPORE-lab verification (37/37 passed, 0 faults).

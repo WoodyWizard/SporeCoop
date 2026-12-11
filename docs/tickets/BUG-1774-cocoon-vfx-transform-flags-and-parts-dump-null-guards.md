@@ -1,17 +1,17 @@
 ---
 id: BUG-1774
 title: "Creature Visuals & Parts Diag: Cocoon VFX rendered sideways/unscaled due to Transform.flags == 0 (VIS-02) and parts::dump unchecked a_IsUnlocked/readable (CORE-16)"
-status: open
+status: fixed
 kind: bug
 stage: Creature
 reported: 2026-12-11
 source: Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (4fa2cad9) (VIS-02 (cocoon.cpp), CORE-16 (parts.cpp))
 role: both
 versions: 0.8.7.4
-fixed_in:
+fixed_in: unreleased
 branch: main
-commits:
-tests:
+commits: f7014190
+tests: make test, creature, team
 switch:
 signature:
 docs:
@@ -29,8 +29,10 @@ Verified directly in SporeCoop HEAD `4fa2cad9` (`v0.8.7.4`) source, design specs
 Set `*(uint16_t*)xf = 7` in `cocoon.cpp:effect_at()`, and guard `readable(items, 0x10)` and `a_IsUnlocked != 0` in `parts.cpp:dump()`.
 
 ## Verification
-- Unit tests (`make -j$(nproc) all && make -j$(nproc) test`) covering all state/wire/logic fixes under ASan, UBSan, TSan, and fuzz decoders.
-- Live multi-instance `SPORE-lab` verification across affected stages.
+- no-fail-run: code/ABI-verified audit fixes (`VIS-02` cocoon Transform flags, `CORE-16` parts dump null/readable guards).
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab `creature`, `team` (`20261211-013529`), 0 faults.
 
 ## History
 - 2026-12-11: opened from Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (`4fa2cad9`).
+- 2026-12-11: fixed (f7014190) and verified via full `make test` (10/10) and live SPORE-lab verification (37/37 passed, 0 faults).

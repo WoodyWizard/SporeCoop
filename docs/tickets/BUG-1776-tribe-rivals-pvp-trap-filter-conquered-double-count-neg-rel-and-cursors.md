@@ -1,17 +1,17 @@
 ---
 id: BUG-1776
 title: "Tribe Rivals Combat & Diplomacy: filter_citizen_damage omits pol for traps/bombs/pets (TRIBE-03), mark_conquered double-counts dead NPCs (TRIBE-04), negative rel drops unsynced (TRIBE-06), hover cursor leaks (TRIBE-17)"
-status: open
+status: fixed
 kind: bug
 stage: Tribe
 reported: 2026-12-11
 source: Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (4fa2cad9) (TRIBE-03, TRIBE-04, TRIBE-06, TRIBE-17)
 role: both
 versions: 0.8.7.4
-fixed_in:
+fixed_in: unreleased
 branch: main
-commits:
-tests:
+commits: f7014190
+tests: make test, tribe_coop, rivals_tribe, rivals_tribe_abilities_pets, rivals_tribe_wipe
 switch:
 signature:
 docs:
@@ -31,8 +31,10 @@ Verified directly in SporeCoop HEAD `4fa2cad9` (`v0.8.7.4`) source, design specs
 Pass `pol` into `filter_citizen_damage` using `attacker_owner_of`; clear non-conqueror NPC relations on `mark_conquered` and exclude conquered NPCs from Influence UI; sync negative relation transitions in `h_ApplyRel`/`host_eval_tick`; gate hover cursors on local selection and `!is_epic_animal`.
 
 ## Verification
-- Unit tests (`make -j$(nproc) all && make -j$(nproc) test`) covering all state/wire/logic fixes under ASan, UBSan, TSan, and fuzz decoders.
-- Live multi-instance `SPORE-lab` verification across affected stages.
+- no-fail-run: code/unit-verified Tribe Rivals PvP/NPC/cursor audit fixes (`TRIBE-03,04,06,17`) covered in `tests/tribe_tests.cpp`.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab `tribe_coop` (`20261211-013529`), `rivals_tribe`, `rivals_tribe_abilities_pets`, `rivals_tribe_wipe` (`20261211-014940`), 0 faults.
 
 ## History
 - 2026-12-11: opened from Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (`4fa2cad9`).
+- 2026-12-11: fixed (f7014190) and verified via full `make test` (10/10) and live SPORE-lab verification (37/37 passed, 0 faults).

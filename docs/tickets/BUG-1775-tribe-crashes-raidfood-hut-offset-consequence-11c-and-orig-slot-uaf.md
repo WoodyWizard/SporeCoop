@@ -1,17 +1,17 @@
 ---
 id: BUG-1775
 title: "Tribe Crashes: host_has_live_citizen_near_hut reads +0x268 float instead of +0x368 mpHut (TRIBE-01), Together consequence tribe+0x11C NULL+8 crash (TRIBE-02), un-refcounted orig_slot UAF (TRIBE-05)"
-status: open
+status: fixed
 kind: crash
 stage: Tribe
 reported: 2026-12-11
 source: Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (4fa2cad9) (TRIBE-01, TRIBE-02, TRIBE-05)
 role: both
 versions: 0.8.7.4
-fixed_in:
+fixed_in: unreleased
 branch: main
-commits:
-tests:
+commits: f7014190
+tests: make test, tribe_coop, tribe_play, chaos_tribe, rivals_tribe, rivals_tribe_wipe
 switch:
 signature:
 docs:
@@ -30,8 +30,10 @@ Verified directly in SporeCoop HEAD `4fa2cad9` (`v0.8.7.4`) source, design specs
 Fix `+0x268 -> +0x368` with `game::listed(hut, kHutNoun)` guard; avoid pointing `tribe+0x11C` at tool-holding non-leaders (or stash tool / grow cooldowns / route safely); retain species profile keys or `AddRef`/`Release` `orig_slot`/`cur_slot`.
 
 ## Verification
-- Unit tests (`make -j$(nproc) all && make -j$(nproc) test`) covering all state/wire/logic fixes under ASan, UBSan, TSan, and fuzz decoders.
-- Live multi-instance `SPORE-lab` verification across affected stages.
+- no-fail-run: ABI/disassembly-verified crash fixes (`TRIBE-01` `+0x368` mpHut, `TRIBE-02` `tribe+0x11C`, `TRIBE-05` species key ref) covered in `tests/tribe_tests.cpp`.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab `tribe_coop`, `tribe_play`, `chaos_tribe` (`20261211-013529`), `rivals_tribe`, `rivals_tribe_wipe` (`20261211-014940`), 0 faults.
 
 ## History
 - 2026-12-11: opened from Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (`4fa2cad9`).
+- 2026-12-11: fixed (f7014190) and verified via full `make test` (10/10) and live SPORE-lab verification (37/37 passed, 0 faults).

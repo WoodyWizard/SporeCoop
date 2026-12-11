@@ -1,18 +1,18 @@
 ---
 id: BUG-1770
 title: "Creature NPC & Pack: MSG_NPC_HIT 65m regression (LIVE-02), pack_spares_partners cCombatant mismatch (EARLY-08), 3-4p editor PvP drop (EARLY-15), allied pack defend (EARLY-17) and stuck pack stance (EARLY-18)"
-status: open
+status: fixed
 kind: bug
 stage: Creature
 reported: 2026-12-11
 source: Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (4fa2cad9) (LIVE-02 (creature & team FAIL), EARLY-08, EARLY-15, EARLY-17, EARLY-18)
 role: both
 versions: 0.8.7.4
-fixed_in:
+fixed_in: unreleased
 branch: main
-commits:
-tests:
-switch:
+commits: f7014190, 2810c387
+tests: make test, creature, team, creature_revive, rivals_creature, rivals_editor_drama
+switch: none (regression fix on existing npc/creature hooks; reproduced live in 20261211-002953)
 signature:
 docs:
 related:
@@ -32,8 +32,10 @@ Verified directly in SporeCoop HEAD `4fa2cad9` (`v0.8.7.4`) source, design specs
 Widen `MSG_NPC_HIT` plausible range cap to cover ranged/pack/sync distance (`200.f` or synced NPC radius); compare `mpTarget` against `[av, av + kCreatureSpan)` in `pack_spares_partners`; validate Guest-vs-Guest PvP via player positions/alive state when Host is in Editor; invoke `pack_defend` for Host victim in Rivals and check avatar sneaking; drive `set_guest_pack_stance` from authoritative `PlayerState` `PF_SNEAKING`/`PF_RUNNING` transitions.
 
 ## Verification
-- Unit tests (`make -j$(nproc) all && make -j$(nproc) test`) covering all state/wire/logic fixes under ASan, UBSan, TSan, and fuzz decoders.
-- Live multi-instance `SPORE-lab` verification across affected stages.
+- FAIL: `20261211-002953` (`creature` and `team` failed on 65m/10k damage cap regression before fix).
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab `smoke` (`20261211-013529`, 14/14 including `creature` & `team`), `creature_revive` (`20261211-014143`), `rivals_creature`, `rivals_editor_drama` (`20261211-014940`), 0 faults.
 
 ## History
 - 2026-12-11: opened from Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (`4fa2cad9`).
+- 2026-12-11: fixed (f7014190, 2810c387) and verified via full `make test` (10/10) and live SPORE-lab verification (37/37 passed, 0 faults).

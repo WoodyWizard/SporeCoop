@@ -1,17 +1,17 @@
 ---
 id: BUG-1792
 title: "Loader, Updater & Installer: Drive-root lock path mismatch in loader/diag (CORE-08), apply_pack rollback leaks .new files (CORE-09), installer UI-thread 100MB SHA-256 freeze & snapshot guard (CORE-17)"
-status: open
+status: fixed
 kind: bug
 stage: All
 reported: 2026-12-11
 source: Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (4fa2cad9) (CORE-08, CORE-09, CORE-17)
 role: both
 versions: 0.8.7.4
-fixed_in:
+fixed_in: unreleased
 branch: main
-commits:
-tests:
+commits: f7014190
+tests: make test, unit
 switch:
 signature:
 docs:
@@ -30,8 +30,10 @@ Verified directly in SporeCoop HEAD `4fa2cad9` (`v0.8.7.4`) source, design specs
 Normalize 2-char drive roots to `D:\` (and check `seps >= 2`) in `loader.c` and `diag.cpp`; back up & roll back promoted `.new` files in `upd::apply_pack()`; cache `SporeApp.exe` SHA-256/classification by `(path, size, mtime)` and check `INVALID_HANDLE_VALUE` in `setup.cpp`.
 
 ## Verification
-- Unit tests (`make -j$(nproc) all && make -j$(nproc) test`) covering all state/wire/logic fixes under ASan, UBSan, TSan, and fuzz decoders.
-- Live multi-instance `SPORE-lab` verification across affected stages.
+- no-fail-run: code/unit-verified Loader drive-root lock, Updater `.new` rollback cleanup, and Installer SHA-256 cache & snapshot guard (`CORE-08,09,17`).
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: `make test` (all 10 parts) and SPORE-lab `unit` (`20261211-013529`), 0 faults.
 
 ## History
 - 2026-12-11: opened from Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (`4fa2cad9`).
+- 2026-12-11: fixed (f7014190) and verified via full `make test` (10/10) and live SPORE-lab verification (37/37 passed, 0 faults).

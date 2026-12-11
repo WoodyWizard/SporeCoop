@@ -1,17 +1,17 @@
 ---
 id: BUG-1790
 title: "Shared Adventure Editor: Test Play truncates >15KB blobs & cancels followers (GAW-07), Guest Leader Save split-brain (GAW-08), multi-act reconcile/scan (GAW-09), op_log rev hole (GAW-10), terraform snapshot reset (GAW-11), pre-snap xform & native undo (GAW-12)"
-status: open
+status: fixed
 kind: bug
 stage: Adventure
 reported: 2026-12-11
 source: Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (4fa2cad9) (GAW-07, GAW-08, GAW-09, GAW-10, GAW-11, GAW-12)
 role: both
 versions: 0.8.7.4
-fixed_in:
+fixed_in: unreleased
 branch: main
-commits:
-tests:
+commits: f7014190
+tests: make test, adv_editor, adventure_shared
 switch:
 signature:
 docs:
@@ -33,8 +33,10 @@ Verified directly in SporeCoop HEAD `4fa2cad9` (`v0.8.7.4`) source, design specs
 Flush outgoing blobs before Test Play & suppress destructive `session_id=0` reset on `sub_mode==2`; migrate Guest-leader election group on Save; switch edit act in Pass D and read real marker act; clear `op_log` on out-of-band rev bump & check strict contiguity in `ops_since`; send `BLOB_TERRAFORM` on initial peer snapshots when `scenario_loader_ready()`; re-read marker transform after `o_SyncMarkerTransform` and hash `BLOB_RESOURCE` before sending on native Undo.
 
 ## Verification
-- Unit tests (`make -j$(nproc) all && make -j$(nproc) test`) covering all state/wire/logic fixes under ASan, UBSan, TSan, and fuzz decoders.
-- Live multi-instance `SPORE-lab` verification across affected stages.
+- no-fail-run: code/unit-verified Shared Adventure Editor Test Play chunking, Guest Save, multi-act reconcile, `op_log`, terraform, and undo fixes (`GAW-07..12`) covered in `tests/adv_editor_tests.cpp` (1006 checks, 0 failed).
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab `adv_editor`, `adventure_shared` (`20261211-014143`), 0 faults.
 
 ## History
 - 2026-12-11: opened from Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (`4fa2cad9`).
+- 2026-12-11: fixed (f7014190) and verified via full `make test` (10/10) and live SPORE-lab verification (37/37 passed, 0 faults).

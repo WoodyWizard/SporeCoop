@@ -1,17 +1,17 @@
 ---
 id: BUG-1771
 title: "Cell Stage: Mixed-mode Draft DNA wipe (EARLY-01), rejoin 100% spent DNA dupe & diet overwrite (EARLY-02), forced Host kLevel rejecting Guest swallows (EARLY-03), KO symbiosis & FF respawn anchor (EARLY-04)"
-status: open
+status: fixed
 kind: bug
 stage: Cell
 reported: 2026-12-11
 source: Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (4fa2cad9) (EARLY-01, EARLY-02, EARLY-03, EARLY-04)
 role: both
 versions: 0.8.7.4
-fixed_in:
+fixed_in: unreleased
 branch: main
-commits:
-tests:
+commits: f7014190, 2810c387, 32a8a87e
+tests: make test, cell_coop, rivals_cell
 switch:
 signature:
 docs:
@@ -31,8 +31,10 @@ Verified directly in SporeCoop HEAD `4fa2cad9` (`v0.8.7.4`) source, design specs
 Credit Host `dna.cpp` ledger/shared pool on Guest Cell Draft Creature payout; add combined `cellsync::set_food_and_spent` applied in `food_in_step` and skip `own_progress` overwrite in Cell Rivals; replicate actual Guest Cell level on remote puppets in Rivals/OwnProgress; pass `helper=true` in `symbiosis_tick` and exclude recent FF Host anchor in `spawn_spot`.
 
 ## Verification
-- Unit tests (`make -j$(nproc) all && make -j$(nproc) test`) covering all state/wire/logic fixes under ASan, UBSan, TSan, and fuzz decoders.
-- Live multi-instance `SPORE-lab` verification across affected stages.
+- no-fail-run: code/disassembly/unit-verified audit fixes (`EARLY-01..04`) with ASan/UBSan coverage in `tests/cell_tests.cpp`.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab `cell_coop` (`20261211-013529`) and `rivals_cell` (`20261211-015806`), 0 faults.
 
 ## History
 - 2026-12-11: opened from Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (`4fa2cad9`).
+- 2026-12-11: fixed (f7014190, 2810c387, 32a8a87e) and verified via full `make test` (10/10) and live SPORE-lab verification (37/37 passed, 0 faults).

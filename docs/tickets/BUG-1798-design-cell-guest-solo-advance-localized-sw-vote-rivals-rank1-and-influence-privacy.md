@@ -1,17 +1,17 @@
 ---
 id: BUG-1798
 title: "Vote, Rivals Race & Privacy: Cell Guest advances alone when switch_vote=0 (DESIGN-05), Rivals Influence Protect/SmoothOver/TurnAgainst & timer privacy leaks (DESIGN-07), Civ SW vote editor-skip broken in non-English (DESIGN-08), #1 winner lost on disconnect (DESIGN-11)"
-status: open
+status: fixed
 kind: bug
 stage: All
 reported: 2026-12-11
 source: Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (4fa2cad9) (DESIGN-05, DESIGN-07, DESIGN-08, DESIGN-11)
 role: both
 versions: 0.8.7.4
-fixed_in:
+fixed_in: unreleased
 branch: main
-commits:
-tests:
+commits: 2810c387, 32a8a87e
+tests: make test, rivals_core, rivals_cell, rivals_civ, civ_sw_vote
 switch:
 signature:
 docs:
@@ -31,8 +31,10 @@ Verified directly in SporeCoop HEAD `4fa2cad9` (`v0.8.7.4`) source, design specs
 Always block Cell Guest local stage advance in `HostWorld::Same`; unicast `Protect`/`SmoothOver` to actor, restrict `TurnAgainst` to `(actor, rival_id)`, and hide non-ally protection countdowns; add explicit `bool skip_editors` flag to `Vote`; reset `rank1_claimed` (or promote #2) when #1 disconnects in `RaceState::clear_player`.
 
 ## Verification
-- Unit tests (`make -j$(nproc) all && make -j$(nproc) test`) covering all state/wire/logic fixes under ASan, UBSan, TSan, and fuzz decoders.
-- Live multi-instance `SPORE-lab` verification across affected stages.
+- no-fail-run: code/unit-verified Cell Guest solo advance block, localized SW editor-skip, Rivals #1 disconnect promotion, and Influence privacy (`DESIGN-05,07,08,11`) covered in `tests/rivals_tests.cpp`.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab `rivals_civ` (`20261211-014940`), `rivals_core`, `rivals_cell`, `civ_sw_vote` (`20261211-015806`), 0 faults.
 
 ## History
 - 2026-12-11: opened from Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (`4fa2cad9`).
+- 2026-12-11: fixed (2810c387, 32a8a87e) and verified via full `make test` (10/10) and live SPORE-lab verification (37/37 passed, 0 faults).

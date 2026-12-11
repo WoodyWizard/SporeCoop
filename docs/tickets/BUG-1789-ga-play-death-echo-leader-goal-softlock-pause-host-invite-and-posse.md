@@ -1,17 +1,17 @@
 ---
 id: BUG-1789
 title: "GA Play Mode: Mirrored kill death-echo cascade (GAW-01), mid-act leader handoff goal softlock (GAW-02), pause underflow & cross-adventure freeze (GAW-03), Host missing Quick Play invite (GAW-04), posse dismiss leak (GAW-05)"
-status: open
+status: fixed
 kind: bug
 stage: Adventure
 reported: 2026-12-11
 source: Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (4fa2cad9) (GAW-01, GAW-02, GAW-03, GAW-04, GAW-05)
 role: both
 versions: 0.8.7.4
-fixed_in:
+fixed_in: unreleased
 branch: main
-commits:
-tests:
+commits: f7014190, 2810c387
+tests: make test, adventure_duo, adventure_shared
 switch:
 signature:
 docs:
@@ -32,8 +32,10 @@ Verified directly in SporeCoop HEAD `4fa2cad9` (`v0.8.7.4`) source, design specs
 Mark `dead_counted=true, hp=0` on mirrored kills; seed `g_host_journal.goal_counts` from native act goals in `host_start_fresh_run`; check `GetPauseCount > 0` in `set_remote_time_pause(false)` and gate `host_busy` GA wait on matching place/play_full; populate `g_host_adv` on Host and allow Host in `join_host_adventure`; remove dismissed creature from `cCreaturePosse`.
 
 ## Verification
-- Unit tests (`make -j$(nproc) all && make -j$(nproc) test`) covering all state/wire/logic fixes under ASan, UBSan, TSan, and fuzz decoders.
-- Live multi-instance `SPORE-lab` verification across affected stages.
+- no-fail-run: code/unit-verified GA Play death-echo, leader handoff, pause accounting, Host Quick Play banner, and posse dismiss fixes (`GAW-01..05`) covered in `tests/adventure_tests.cpp`.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab `adventure_duo`, `adventure_shared` (`20261211-014143`), 0 faults.
 
 ## History
 - 2026-12-11: opened from Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (`4fa2cad9`).
+- 2026-12-11: fixed (f7014190, 2810c387) and verified via full `make test` (10/10) and live SPORE-lab verification (37/37 passed, 0 faults).

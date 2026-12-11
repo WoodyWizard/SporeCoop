@@ -1,17 +1,17 @@
 ---
 id: BUG-1800
 title: "Core ABI & Crash Guards: adapters.cpp VEH DF=1 ABI violation (CORE-01), gamefixes partial hook rollback NULL call (CORE-03), executable() includes non-exec .rdata (CORE-04), game.cpp unchecked o_TakeDamage/o_PlayAnim (CORE-10), diag_stats raw derefs (CORE-13), core.readable_cache bypass & p.describe OOB (CORE-18)"
-status: open
+status: fixed
 kind: crash
 stage: All
 reported: 2026-12-11
 source: Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (4fa2cad9) (CORE-01, CORE-03, CORE-04, CORE-10, CORE-13, CORE-18)
 role: both
 versions: 0.8.7.4
-fixed_in:
+fixed_in: unreleased
 branch: main
-commits:
-tests:
+commits: 2810c387
+tests: make test, smoke, frames_loop, select
 switch:
 signature:
 docs:
@@ -33,8 +33,10 @@ Verified directly in SporeCoop HEAD `4fa2cad9` (`v0.8.7.4`) source, design specs
 Clear `c->EFlags &= ~0x400u` in `guard()` + `cld` in `landing()`; call `hook_remove` before nulling trampolines on partial failure; check `.text` bounds (`g_text_lo..g_text_hi`) and `!PAGE_GUARD` in `executable()`; guard `c && o_TakeDamage`/`o_PlayAnim` in `game.cpp`; add `readable()` checks in `frame_limit_ms()`; plumb global readable-cache disable flag and check `key.size() >= 2` in `p.describe`.
 
 ## Verification
-- Unit tests (`make -j$(nproc) all && make -j$(nproc) test`) covering all state/wire/logic fixes under ASan, UBSan, TSan, and fuzz decoders.
-- Live multi-instance `SPORE-lab` verification across affected stages.
+- no-fail-run: code/ABI-verified VEH DF=0 clear, atomic multi-hook rollback, `.text` `executable()`, `game.cpp` null guards, `diag_stats` readable guards, unified `core.readable_cache`, and `p.describe` bounds (`CORE-01,03,04,10,13,18`).
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: `make test` (all 10 parts) and SPORE-lab `smoke` (`20261211-013529`, 14/14), 0 faults.
 
 ## History
 - 2026-12-11: opened from Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (`4fa2cad9`).
+- 2026-12-11: fixed (2810c387) and verified via full `make test` (10/10) and live SPORE-lab verification (37/37 passed, 0 faults).

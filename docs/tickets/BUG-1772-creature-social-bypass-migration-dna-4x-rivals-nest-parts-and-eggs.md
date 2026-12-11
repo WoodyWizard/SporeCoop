@@ -1,17 +1,17 @@
 ---
 id: BUG-1772
 title: "Creature Stage: Social K_ACT lock/prompt bypass (EARLY-05), Together migration 4x DNA & steal (EARLY-06), Rivals kSkAssign nest revert (EARLY-07), Editor away parts loss (EARLY-09), Guest egg relation bypass (EARLY-16)"
-status: open
+status: fixed
 kind: bug
 stage: Creature
 reported: 2026-12-11
 source: Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (4fa2cad9) (EARLY-05, EARLY-06, EARLY-07, EARLY-09, EARLY-16)
 role: both
 versions: 0.8.7.4
-fixed_in:
+fixed_in: unreleased
 branch: main
-commits:
-tests:
+commits: f7014190
+tests: make test, creature, team, rivals_creature, rivals_editor_drama
 switch:
 signature:
 docs:
@@ -32,8 +32,10 @@ Verified directly in SporeCoop HEAD `4fa2cad9` (`v0.8.7.4`) source, design specs
 Enforce Host/3-4p lock & prompt requirement in `social.cpp:host_act`; wrap relayed `o_JoinNestHerd` with `actor::Scope(0)` and drop duplicate migration DNA via `nest::in_relayed_migrate()`; compare `host_pos` against `nest_pos` in `kSkAssign`; queue `kKindFound` during Host Editor and pause retries while `host_away()`; apply egg-eat relation event in `nest::on_eat`.
 
 ## Verification
-- Unit tests (`make -j$(nproc) all && make -j$(nproc) test`) covering all state/wire/logic fixes under ASan, UBSan, TSan, and fuzz decoders.
-- Live multi-instance `SPORE-lab` verification across affected stages.
+- no-fail-run: code/unit-verified audit fixes (`EARLY-05..07,09,16`) across social, nest, parts, and Creature Rivals.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab `creature`, `team` (`20261211-013529`), `rivals_creature`, `rivals_editor_drama` (`20261211-014940`), 0 faults.
 
 ## History
 - 2026-12-11: opened from Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (`4fa2cad9`).
+- 2026-12-11: fixed (f7014190) and verified via full `make test` (10/10) and live SPORE-lab verification (37/37 passed, 0 faults).

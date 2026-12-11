@@ -1,17 +1,17 @@
 ---
 id: BUG-1796
 title: "Puppets & Overlays Visuals: Borderless 3D cursor misalignment (VIS-07), GA missing partner arrows/blips/HP (VIS-08), Rivals sneak/cloak nametag leak (VIS-09), Space UFO missing PF_DEAD & fallback puppet no-retry (VIS-10), solar-system nametag offset (VIS-14), Cell spawn flash & on_remote_anim guard (VIS-22)"
-status: open
+status: fixed
 kind: bug
 stage: All
 reported: 2026-12-11
 source: Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (4fa2cad9) (VIS-07, VIS-08, VIS-09 (coop.cpp), VIS-10, VIS-14, VIS-22 (modes.cpp, puppets.cpp))
 role: both
 versions: 0.8.7.4
-fixed_in:
+fixed_in: unreleased
 branch: main
-commits:
-tests:
+commits: 2810c387, 32a8a87e
+tests: make test, smoke, adventure_duo, rivals_cell, rivals_creature, rivals_space
 switch:
 signature:
 docs:
@@ -33,8 +33,10 @@ Verified directly in SporeCoop HEAD `4fa2cad9` (`v0.8.7.4`) source, design specs
 Scale client coords to viewport in `mouse_on_planet` (+ Tribe fallback); include `kScenario` Play in `find_targets()` and nametag HP; hide Rivals enemy nametags when sneaking/cloaked; set `PF_DEAD` in `space_fill`, check `+0x780` in `puppets.cpp`, and retry fallback reconciliation with backoff; offset solar-system tags along `+Z`; apply scale/quat in `cell_spawn` and guard `on_remote_anim`.
 
 ## Verification
-- Unit tests (`make -j$(nproc) all && make -j$(nproc) test`) covering all state/wire/logic fixes under ASan, UBSan, TSan, and fuzz decoders.
-- Live multi-instance `SPORE-lab` verification across affected stages.
+- no-fail-run: code-verified borderless cursor scaling, GA arrows/HP, stealth/cloak nametag hide, Space `PF_DEAD` & fallback retry, solar-system tag `+Z`, and Cell spawn/anim guards (`VIS-07..10,14,22`).
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab `smoke` (`20261211-013529`, 14/14), `adventure_duo` (`20261211-014143`), `rivals_creature`, `rivals_space` (`20261211-014940`), `rivals_cell` (`20261211-015806`), 0 faults.
 
 ## History
 - 2026-12-11: opened from Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (`4fa2cad9`).
+- 2026-12-11: fixed (2810c387, 32a8a87e) and verified via full `make test` (10/10) and live SPORE-lab verification (37/37 passed, 0 faults).

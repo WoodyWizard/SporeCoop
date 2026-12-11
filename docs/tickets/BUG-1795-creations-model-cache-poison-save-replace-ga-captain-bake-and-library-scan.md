@@ -1,17 +1,17 @@
 ---
 id: BUG-1795
 title: "Creations & Shared Library: Permanent g_model_use refusal cache poisoning (VIS-04), Save & Replace ignored for UFOs/creature prebake (VIS-18), permanent GA captain bake==-1 & same-key Space edit drop (VIS-19), missing GA Sporepedia tab & Present-thread 128MB library scan (VIS-22)"
-status: open
+status: fixed
 kind: bug
 stage: All
 reported: 2026-12-11
 source: Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (4fa2cad9) (VIS-04, VIS-18, VIS-19, VIS-22 (creations_library.cpp))
 role: both
 versions: 0.8.7.4
-fixed_in:
+fixed_in: unreleased
 branch: main
-commits:
-tests:
+commits: 2810c387
+tests: make test, creations_rejoin, old_species, adv_editor, adventure_duo, space_coop
 switch:
 signature:
 docs:
@@ -31,8 +31,10 @@ Verified directly in SporeCoop HEAD `4fa2cad9` (`v0.8.7.4`) source, design specs
 Do not cache `kRefused` when `!key_exists` and evict `g_model_use` on package register; honor `g_replace_pending` in `apply_own_ufo` and `prebake_tick`; reset/retry `cp.bake == -1` on world change/backoff and track content hash in `note_host_space_captain`; re-dirty Sporepedia tabs when `found_roots < 3` / entering `kScenario` and run `scan_own_creations()` off `Present`.
 
 ## Verification
-- Unit tests (`make -j$(nproc) all && make -j$(nproc) test`) covering all state/wire/logic fixes under ASan, UBSan, TSan, and fuzz decoders.
-- Live multi-instance `SPORE-lab` verification across affected stages.
+- no-fail-run: code/unit-verified Creations refusal cache, Save & Replace, GA captain bake retry/hash, and off-Present library scan (`VIS-04,18,19,22`) covered in `tests/library_tests.cpp`.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab `space_coop` (`20261211-013529`), `creations_rejoin`, `old_species`, `adv_editor`, `adventure_duo` (`20261211-014143`), 0 faults.
 
 ## History
 - 2026-12-11: opened from Deep 151-Bug Multi-Dimensional Audit on v0.8.7.4 (`4fa2cad9`).
+- 2026-12-11: fixed (2810c387) and verified via full `make test` (10/10) and live SPORE-lab verification (37/37 passed, 0 faults).
