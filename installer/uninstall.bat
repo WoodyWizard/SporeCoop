@@ -10,7 +10,7 @@ for %%I in ("%~dp0..") do set "SCROOT=%%~fI"
 rem BUG-0851: the setup removes SporeCoop safely (the update lock, only SporeCoop's files, errors named)
 if not exist SporeCoopSetup.exe goto nosetup
 if exist mods\sporecoop-uninstall.log del mods\sporecoop-uninstall.log
-start "" /wait SporeCoopSetup.exe /S /uninstall "/dir:%SCROOT%" "/log:%~dp0mods\sporecoop-uninstall.log"
+start "" /wait SporeCoopSetup.exe /S /uninstall "/dir:%SCROOT%\." "/log:%~dp0mods\sporecoop-uninstall.log"
 if errorlevel 1 goto setupfailed
 echo SporeCoop removed. The mods folder with your settings and logs was kept.
 pause
@@ -46,10 +46,26 @@ pause
 exit /b 1
 
 :files
-for %%f in (sporekit.dll mods\coop.dll ..\Data\SporeCoop.package mods\sporekit\symbols\gog2016_922af7c7.sym mods\sporekit\symbols\march2017_dc04aee5.sym mods\sporekit\symbols\overrides_922af7c7.sym mods\sporekit\symbols\overrides_dc04aee5.sym mods\sporecoop.version) do (
+for %%f in (sporekit.dll mods\coop.dll ..\Data\SporeCoop.package mods\sporekit\symbols\gog2016_922af7c7.sym mods\sporekit\symbols\march2017_dc04aee5.sym mods\sporekit\symbols\overrides_922af7c7.sym mods\sporekit\symbols\overrides_dc04aee5.sym) do (
   if exist "%%f" del /q "%%f" >nul 2>nul
   if exist "%%f" (
     echo Could not remove %%f: close Spore and run uninstall.bat again.
+    set SCLEFT=1
+  )
+)
+rem BUG-1767: clean deferred update queue, .new files, and .sporecoop-old backups
+if exist mods\sporecoop.pending del /q mods\sporecoop.pending >nul 2>nul
+for %%f in (steam_api.dll.new sporekit.dll.new mods\coop.dll.new mods\coop.ini.new mods\sporecoop.version.new ..\Data\SporeCoop.package.new) do (
+  if exist "%%f" del /q "%%f" >nul 2>nul
+)
+if exist mods\sporekit\symbols\*.sym.new del /q mods\sporekit\symbols\*.sym.new >nul 2>nul
+for %%d in (. mods mods\sporekit\symbols ..\Data) do (
+  if exist "%%d\*.sporecoop-old" del /q "%%d\*.sporecoop-old" >nul 2>nul
+)
+if "%SCLEFT%"=="0" if exist mods\sporecoop.version (
+  del /q mods\sporecoop.version >nul 2>nul
+  if exist mods\sporecoop.version (
+    echo Could not remove mods\sporecoop.version: close Spore and run uninstall.bat again.
     set SCLEFT=1
   )
 )

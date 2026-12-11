@@ -406,6 +406,17 @@ uint16_t local_ui_pause_why()
 }
 } // namespace host_busy
 
-// the session's end: what the host told and the guest heard was that session's
-SESSION_STATE("core.host_busy", nullptr, [] { coop_core::g_view.reset(); coop_core::g_ann.reset(); coop_core::g_edge = {}; },
-              []() -> size_t { return coop_core::g_view.heard ? 1 : 0; });
+// the session's end: what the host told and the guest heard was that session's;
+// BUG-1751: also release any active wait pause / Cell hold so mod unload never leaves the game paused
+SESSION_STATE(
+    "core.host_busy", nullptr,
+    [] {
+        if (coop_core::g_hold != coop_core::Hold::None)
+            coop_core::hold(false, -1, "session end");
+        coop_core::g_view.reset();
+        coop_core::g_ann.reset();
+        coop_core::g_edge = {};
+    },
+    []() -> size_t {
+        return (coop_core::g_view.heard ? 1 : 0) + (coop_core::g_hold != coop_core::Hold::None ? 1 : 0);
+    });

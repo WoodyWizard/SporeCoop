@@ -5,6 +5,7 @@
 // are never touched (BUG-0114).
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <string>
 #include <vector>
@@ -22,7 +23,7 @@ constexpr const char* kLatestUrl = "https://api.github.com/repos/WoodyWizard/Spo
 
 using Progress = std::function<void(uint64_t got, uint64_t total)>;
 bool http_get(const std::string& url, std::vector<uint8_t>& out, std::string& err, const Progress& progress = {},
-              uint32_t max_bytes = 96u << 20);
+              uint32_t max_bytes = 96u << 20, const std::atomic<bool>* cancel = nullptr);
 
 // http_get and http_location retry transient failures (BUG-0755: HTTP 5xx, 429, a dropped or timed
 // out connection, a broken-off body) up to 3 attempts, 1 s and 3 s apart; err then names the last
@@ -32,17 +33,25 @@ extern int g_retry_unit_ms; // tests: the backoff unit (1000)
 extern void (*g_log)(const std::string&); // coop.dll: sporekit.log; the setup: its /log: file
 
 // the target of url's redirect (not followed); false when it answers neither a redirect nor a 200
-bool http_location(const std::string& url, std::string& location, std::string& err);
+bool http_location(const std::string& url, std::string& location, std::string& err,
+                   const std::atomic<bool>* cancel = nullptr);
 
 // the newest release from the GitHub API; when the API fails (BUG-0392: 403 / 429 rate limit) from
 // the redirect of the release page web_latest_url(api_url) (out.from_web)
-bool latest_release(const std::string& api_url, Release& out, std::string& err);
+bool latest_release(const std::string& api_url, Release& out, std::string& err,
+                    const std::atomic<bool>* cancel = nullptr);
 // BUG-1545: available releases for the setup's version picker (GitHub /releases?per_page=30,
 // falling back to releases.atom when the API refuses, then latest_release)
-bool list_releases(const std::string& api_url, std::vector<Release>& out, std::string& err);
+bool list_releases(const std::string& api_url, std::vector<Release>& out, std::string& err,
+                   const std::atomic<bool>* cancel = nullptr);
 // download the release's pack, check it against SHA256SUMS.txt of the same release, parse it
-bool download_pack(const Release& r, Pack& out, std::string& err, const Progress& progress = {});
+bool download_pack(const Release& r, Pack& out, std::string& err, const Progress& progress = {},
+                   const std::atomic<bool>* cancel = nullptr);
 bool read_pack_file(const std::wstring& path, Pack& out, std::string& err);
+// BUG-1766: read only the version string from a .pack file header ("" if unreadable or invalid)
+std::string read_pack_version(const std::wstring& path);
+// BUG-1763: return <target>.sporecoop-old when free/deletable, else <target>.<pid>-<n>.sporecoop-old
+std::wstring unique_old_path(const std::wstring& target);
 
 // game_root = the folder with SporebinEP1 and Data. Installs every file of the pack (files with
 // kOnlyIfMissing only when absent); on any failure everything replaced so far is put back.

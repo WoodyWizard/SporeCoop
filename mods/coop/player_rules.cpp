@@ -19,6 +19,7 @@
 #include "game.h"
 #include "modes.h"
 #include "net/compat.h"
+#include "net/validate.h"
 #include "npc.h"
 #include "revive.h"
 #include "rivals.h"
@@ -1005,6 +1006,9 @@ static void carry_rx(uint8_t kind, uint8_t from, net::Reader& r)
         p = {r.f32(), r.f32(), r.f32()};
     if (!r.ok() || !is_carry_noun(noun))
         return;
+    // BUG-1750: reject non-finite or out-of-planet coordinates before relaying or queuing Teleport
+    if (kind != K_DROP && (!net::finite3(&p.x) || p.x * p.x + p.y * p.y + p.z * p.z > 1e8f))
+        return;
     // BUG-1651: Host relays Guest carry/throw messages to other Guests even while Host is in Creature Editor.
     if (is_host()) {
         if (player != from) // a guest speaks for its own creature only
@@ -1019,8 +1023,10 @@ static void carry_rx(uint8_t kind, uint8_t from, net::Reader& r)
     callguard::Hold in_relay(g_in_relay);
     if (kind == K_HOLD) {
         g_hold_rx++;
-        if (cr.held && cr.obj && pup && obj_listed(cr.obj, cr.noun))
-            o_Release(pup, game::cast(cr.obj, 0x1186577), 0, 0);
+        if (cr.held && cr.obj && pup && obj_listed(cr.obj, cr.noun)) {
+            if (void* sp = game::cast(cr.obj, 0x1186577))
+                o_Release(pup, sp, 0, 0);
+        }
         cr = Carried{};
         void* o = game::find_object(noun, p, 6.0f); // (the copy may have rolled a few m after its last rest point)
         void* sp = o ? game::cast(o, 0x1186577) : nullptr;
@@ -1041,8 +1047,10 @@ static void carry_rx(uint8_t kind, uint8_t from, net::Reader& r)
     } else if (kind == K_PUT) {
         g_put_rx++;
         if (cr.held && cr.dropped && cr.obj && obj_listed(cr.obj, cr.noun)) {
-            if (pup)
-                o_Release(pup, game::cast(cr.obj, 0x1186577), 0, 0);
+            if (pup) {
+                if (void* sp = game::cast(cr.obj, 0x1186577))
+                    o_Release(pup, sp, 0, 0);
+            }
             cr.held = false;
         }
         if (cr.obj && !cr.held && obj_listed(cr.obj, cr.noun)) { // (the copy stays the player's for the next rest point)

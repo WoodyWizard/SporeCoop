@@ -4,6 +4,7 @@
 #define COOP_VERSION "0.8.7.2"
 #endif
 
+#include "revive_logic.h" // before <windows.h> (minwindef.h defines `near`)
 #include <winsock2.h>
 #include "lifecycle.h"
 #include "call_guard.h"
@@ -3169,6 +3170,7 @@ static void init_player_modules()
         nc.in_place = ctx.in_place;
         nc.host_away = ctx.host_away;
         nc.stage_center = ctx.stage_center;
+        nc.puppet_of = [](uint8_t id) { return creature_puppet_live(id); }; // BUG-1710
         nest::init(H, M, nc);
     }
     { // BUG-0419 G2: replicated fields (the modules register their kinds in their init)
@@ -3323,7 +3325,10 @@ static void init_creature_hooks()
             if (r.echo || id >= net::kMaxPlayers || r.buf.empty() || r.buf.age(now) > 2.0)
                 continue;
             net::PlayerState st = r.buf.latest();
-            if (same_place(st) && (st.flags & net::PF_IN_WORLD)) {
+            if (revive::peer_matches_revive_world(same_place(st), g_sess.role() == net::Role::Host,
+                                                  g_mode == modes::kEditor || g_mode == modes::kEdit,
+                                                  st.mode == modes::kCreature, st.world, g_world) &&
+                (st.flags & net::PF_IN_WORLD)) {
                 st.id = id;
                 v.push_back(st);
             }
@@ -3483,6 +3488,7 @@ static void init_cell()
     };
     cc.host_away = [] { return g_host_away; }; // BUG-0205
     cellsync::init(H, M, std::move(cc));
+    cellsync::set_special_res_sym(H->sym("SporeCoop::Cell_GetSpecialRes")); // BUG-1705
 }
 
 // sporekit_mod_main, phase: Civ, the census, the squadron, Space, the start-up switches, the game fixes, the updater

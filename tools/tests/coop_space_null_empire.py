@@ -110,6 +110,15 @@ def main():
     ck('GetSpeciesName_null=ok' in sg_probe and 'Civ_SetSpeciesKey_504=ok' in sg_probe,
        f'BUG-1703 null GetSpeciesName & 0x504 Civ_SetSpeciesKey guards survived probe ({sg_probe})')
 
+    # 4. BUG-1752: SpaceGameUI tech-5 null GetEmpire loops, ToggleComm null planet/empire, UpdateAndGetColor null species
+    ck('comm_hook=1' in st2 and 'loop1_ra=00000000' not in st2 and 'loop2_ra=00000000' not in st2,
+       f'BUG-1752 SpaceGameUI loop RAs and ToggleComm hook active ({st2})')
+    p1752 = host.call(f'coop.empirecontact probe1752 {star}')['out'].strip()
+    print('  probe1752:', p1752, flush=True)
+    ck('loops=ok' in p1752 and 'comm_null_planet=ok' in p1752 and
+       'comm_null_empire=ok' in p1752 and 'color_null_species=ok' in p1752,
+       f'BUG-1752 live probes passed ({p1752})')
+
     ck.faults(host=host, guest=guest)
     return ck.result()
 

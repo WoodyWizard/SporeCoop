@@ -763,7 +763,7 @@ static std::string render_rivals_event(uint8_t viewer, uint8_t code, uint8_t a, 
         Stage st = g_state.race.stage != Stage::None ? g_state.race.stage : current_stage();
         if (b == 1) {
             if (value > 0) {
-                if (st == Stage::Tribe) {
+                if (st == Stage::Tribe && valid_player(a)) {
                     const auto& wp = g_state.race.players[a];
                     int need = wp.extra >= 1.0f ? (int)wp.extra : std::max(1, (int)wp.stat_b / 2 + 1);
                     snprintf(buf, sizeof buf, "%s %s %s (%.0f/%d, >50%% NPC)! %d %s", name_of(a).c_str(),

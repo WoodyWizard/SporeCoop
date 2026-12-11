@@ -368,6 +368,9 @@ void on_session_end()
 }
 static void out_reset()
 {
+    // BUG-1748: never leave g_save_swapped latched across a world reset
+    if (g_save_swapped)
+        save_end();
     g_out = Applied{};
     g_out_wait_key = 0;
     g_out_wait_since = -1;

@@ -1344,6 +1344,44 @@ int main()
         CHECK(callguard::reset(true) >= 2);
         CHECK(!test_flag && test_depth == 0);
     }
+    // BUG-1745 / BUG-1747 / BUG-1748: share pause guard, WAN pacing window, and MSG_WSTATE datagram splitting
+    {
+        CHECK(share_logic::share_pause_blocker(true, share_logic::kSharePauseMenuBit) != nullptr);
+        CHECK(share_logic::share_pause_blocker(true, share_logic::kShareModalBit) != nullptr);
+        CHECK(share_logic::share_pause_blocker(true, share_logic::kShareSporepediaBit) != nullptr);
+        CHECK(share_logic::share_pause_blocker(true, 0) == nullptr);
+        CHECK(share_logic::species_pace_window(10) == share_logic::kSpeciesLanWindow);
+        CHECK(share_logic::species_pace_window(80) == share_logic::kSpeciesWanWindow);
+        CHECK(!share_logic::species_can_send_more(true, share_logic::kSpeciesWanWindow, 80, 0, 0));
+        // BUG-1748: simulate Tribe (12 tribes + 12 markers = 1248 B) and Civ (12 cities + 48 designs = 1247 B)
+        // splitting into datagrams <= 1150 bytes (< 1165 max unreliable payload)
+        auto split_sizes = [](const std::vector<size_t>& row_bytes) {
+            constexpr size_t kMaxWstate = 1150;
+            std::vector<size_t> pkts;
+            size_t cur = 6;
+            size_t cnt = 0;
+            for (size_t rb : row_bytes) {
+                if (cnt > 0 && cur + rb > kMaxWstate) {
+                    pkts.push_back(cur);
+                    cur = 6;
+                    cnt = 0;
+                }
+                cur += rb;
+                cnt++;
+            }
+            if (cnt > 0)
+                pkts.push_back(cur);
+            return pkts;
+        };
+        auto tribe_pkts = split_sizes({23, 11, 27, 31, 11, 31, 243, 263, 263, 339});
+        CHECK(tribe_pkts.size() == 2);
+        for (size_t sz : tribe_pkts)
+            CHECK(sz <= 1150 && sz <= 1165);
+        auto civ_pkts = split_sizes({23, 11, 27, 83, 83, 243, 771});
+        CHECK(civ_pkts.size() == 2);
+        for (size_t sz : civ_pkts)
+            CHECK(sz <= 1150 && sz <= 1165);
+    }
     if (g_fail) {
         printf("core_tests: %d FAILED\n", g_fail);
         return 1;

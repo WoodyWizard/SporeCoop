@@ -185,13 +185,21 @@ struct Last {
 static Last g_last_tx;
 static std::map<uint8_t, Last> g_last_rx;
 static std::map<uint8_t, Last> g_last_rx_start; // the last start per player (a stop may follow)
-PLAYER_STATE("effects", [](uint8_t id) { g_last_rx.erase(id); g_last_rx_start.erase(id); }, // BUG-0422
-             [](uint8_t id) -> size_t { return g_last_rx.count(id) + g_last_rx_start.count(id); });
+static uint8_t g_last_rx_from = 0xFF;
+PLAYER_STATE("effects",
+             [](uint8_t id) {
+                 g_last_rx.erase(id);
+                 g_last_rx_start.erase(id);
+                 if (g_last_rx_from == id)
+                     g_last_rx_from = 0xFF;
+             }, // BUG-0422, BUG-1761
+             [](uint8_t id) -> size_t {
+                 return g_last_rx.count(id) + g_last_rx_start.count(id) + (g_last_rx_from == id ? 1 : 0);
+             });
 // the pool keys we sent a start for: a stop is sent once, not on every frame the game stops a key.
 // A fixed array: this is filled from inside the game's effect creation (no allocation there).
 static uint32_t g_sent_keys[64];
 static size_t g_sent_n;
-static uint8_t g_last_rx_from = 0xFF;
 // tests (BUG-1243): the last world effects sent and played here, with where the local player was then
 struct Recent {
     char dir = 0; // 's' sent, 'p' played, 'm' made by this game (any world effect with a place)
@@ -386,11 +394,33 @@ static bool copy_transform(uint8_t* xf, void* fx, const net::Vec3& p)
     return true;
 }
 
-// tests (BUG-0465): the last effect of a watched id this game made (its own) or played (a partner's), with its transform
+// tests (BUG-0465, BUG-1761): value snapshot of the last effect of a watched id this game made or played.
+// Captured synchronously while fx is live so effects::watch() never dereferences a freed effect pointer (UAF).
+struct WatchSnap {
+    bool valid = false;
+    void* fx = nullptr; // logged address only, never dereferenced
+    double at = 0;
+    bool active = false;
+    uint16_t flags = 0;
+    float f[13] = {};
+};
 static uint32_t g_watch_id;
-static void* g_watch_own;
-static void* g_watch_rx;
-static double g_watch_own_at, g_watch_rx_at;
+static WatchSnap g_watch_own_snap;
+static WatchSnap g_watch_rx_snap;
+
+static void capture_watch(WatchSnap& dst, void* fx)
+{
+    dst = WatchSnap{};
+    if (!fx || !skg::readable((uint8_t*)fx + 0x9C, 0x38))
+        return;
+    const uint8_t* t = (const uint8_t*)fx + 0x9C;
+    dst.valid = true;
+    dst.fx = fx;
+    dst.at = now();
+    dst.active = game::effect_active(fx);
+    dst.flags = *(const uint16_t*)t;
+    memcpy(dst.f, t + 4, sizeof dst.f);
+}
 
 static bool take_token(double t)
 {
@@ -459,6 +489,15 @@ static bool q_pop(Pending& p)
     }
     g_qlock.clear(std::memory_order_release);
     return ok;
+}
+
+// BUG-1761: discard queued raw fx/creature pointers across session end or mode/world teardown
+static void q_clear()
+{
+    while (g_qlock.test_and_set(std::memory_order_acquire)) {
+    }
+    g_qh = g_qt = 0;
+    g_qlock.clear(std::memory_order_release);
 }
 
 static void on_local_effect(void* creature, const game::EffectEvent& ev)
@@ -626,35 +665,41 @@ static void process_local(void* creature, const game::EffectEvent& ev)
         g_elsewhere_tx++;
         return;
     }
+    double t = now();
     if (ev.stop) { // a stop only for a start the partner got: the game stops some keys every frame
         size_t i = 0;
         while (i < g_sent_n && g_sent_keys[i] != ev.key)
             i++;
         if (i == g_sent_n)
             return;
+        // BUG-1252: a stop is never dropped by the rate limit (when g_stop_always_fix is on).
+        if (!take_token(t)) {
+            if (g_stop_always_fix) {
+                g_stops_unlimited++;
+            } else {
+                g_dropped++;
+                if (g_log)
+                    H->log(M, SK_INFO, "effect: dropped by the rate limit: id %08X key %08X pool %u stop 1",
+                           ev.id, ev.key, ev.pool);
+                return;
+            }
+        }
         g_sent_keys[i] = g_sent_keys[--g_sent_n];
-    } else if (ev.pool == 1 || ev.pool == 2) {
-        bool have = false;
-        for (size_t i = 0; i < g_sent_n; i++)
-            have |= g_sent_keys[i] == ev.key;
-        if (!have && g_sent_n < 64)
-            g_sent_keys[g_sent_n++] = ev.key;
-    }
-    double t = now();
-    // BUG-1252: a stop is never dropped by the rate limit. Its key has just left g_sent_keys, so a dropped stop was
-    // never sent again and the partner's puppet kept the effect for good (the hunger bubble after the creature ate,
-    // a pool effect of an ability): in a burst of effects (a fight, `coop.effects load`) the bucket is empty for
-    // seconds. A stop is at most one per started key: it costs a token when there is one and goes anyway.
-    // `coop.fix effects.stop_always off`: a stop is dropped like a start (0.7.15).
-    if (!take_token(t)) {
-        if (ev.stop && g_stop_always_fix) {
-            g_stops_unlimited++;
-        } else {
+    } else {
+        // BUG-1761: check rate limit BEFORE mutating g_sent_keys so dropped starts do not pollute active keys
+        if (!take_token(t)) {
             g_dropped++;
             if (g_log)
-                H->log(M, SK_INFO, "effect: dropped by the rate limit: id %08X key %08X pool %u stop %d",
-                       ev.id, ev.key, ev.pool, ev.stop ? 1 : 0);
+                H->log(M, SK_INFO, "effect: dropped by the rate limit: id %08X key %08X pool %u stop 0",
+                       ev.id, ev.key, ev.pool);
             return;
+        }
+        if (ev.pool == 1 || ev.pool == 2) {
+            bool have = false;
+            for (size_t i = 0; i < g_sent_n; i++)
+                have |= g_sent_keys[i] == ev.key;
+            if (!have && g_sent_n < 64)
+                g_sent_keys[g_sent_n++] = ev.key;
         }
     }
 
@@ -717,10 +762,8 @@ static void process_world(void* fx, uint32_t id)
         g_space_blocked_tx++;
         return;
     }
-    if (g_watch_id && id == g_watch_id) {
-        g_watch_own = fx;
-        g_watch_own_at = now();
-    }
+    if (g_watch_id && id == g_watch_id)
+        capture_watch(g_watch_own_snap, fx);
     if (g_world_start)
         g_world_start(C.sess->my_id(), id, fx, p);
     // RTS-02: in Tribe Rivals, guest Add Baby uses CMD_BABY -> tribe_rivals::handle_guest_baby;
@@ -823,6 +866,8 @@ static void live_tick(double t, uint32_t mode, uint32_t world)
         // teardown path; never Release here, BUG-0451 review item 7).
         g_live_dropped += (uint32_t)g_live_n;
         g_live_n = 0;
+        g_watch_own_snap = WatchSnap{};
+        g_watch_rx_snap = WatchSnap{};
         g_live_mode = mode;
         g_live_world = world;
         g_live_init = true;
@@ -990,6 +1035,9 @@ void tick(double)
         load_tick(t0);
     }
     double t1 = H ? H->time_seconds() : 0;
+    uint32_t cur_mode = game::mode_id(), cur_world = C.world ? C.world() : 0;
+    if (g_live_init && (cur_mode != g_live_mode || cur_world != g_live_world))
+        q_clear(); // BUG-1761: discard raw pointers queued from the previous mode/world before processing
     Pending p;
     uint64_t rx = 0;
     while (q_pop(p)) {
@@ -1002,7 +1050,7 @@ void tick(double)
             process_local(p.creature, p.ev);
     }
     double t2 = H ? H->time_seconds() : 0;
-    live_tick(t0, game::mode_id(), C.world ? C.world() : 0);
+    live_tick(t0, cur_mode, cur_world);
     double t3 = H ? H->time_seconds() : 0;
     world_sent_clear();
     game::clear_effect_table();
@@ -1094,6 +1142,29 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                    from, player, stop, pool, id, key);
         return;
     }
+    g_rx++;
+    // BUG-1761: filter blocked/foreign world effect IDs BEFORE host relay so skin-painter and blocked IDs
+    // are never forwarded to other guests.
+    if (!stop && pool == 5 && g_own_only_fix && own_only(id)) { // BUG-1243: an older partner's hatch
+        g_own_only_held_rx++;
+        return;
+    }
+    if (!stop && pool == 5 && game::mode_id() == modes::kSpace && space_loop_blocked(id)) {
+        g_space_blocked_rx++;
+        return;
+    }
+    if (!stop && pool == 5 && id == 0xDB6F2233u && tribe_rivals::active())
+        return; // RTS-02: never relay or play foreign kHutBuyFx in Tribe Rivals
+    if (!stop && pool == 5 && g_held_fix && held_id(id) && game::mode_id() == modes::kCell) { // BUG-1266: an older partner's
+        g_held_rx++;
+        return;
+    }
+    if (!stop && pool == 5 && foreign_id(id)) {
+        g_rx_foreign++;
+        if (g_log)
+            H->log(M, SK_INFO, "effect: from %u world id %08X not played/relayed: a skin painter effect here", player, id);
+        return;
+    }
     if (C.sess && role == net::Role::Host && from != 0) { // relay to the other guests
         net::Writer w;
         w.u8(player);
@@ -1109,7 +1180,6 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         if (pool == 3 && !stop && g_bone_local_fix)
             g_relayed_unchecked++;
     }
-    g_rx++;
     if (!g_fix)
         return;
     if (!stop && stage_off())
@@ -1118,26 +1188,6 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         g_elsewhere_rx++;
         if (g_log)
             H->log(M, SK_INFO, "effect: from %u skipped, not in this place (id %08X pool %u)", player, id, pool);
-        return;
-    }
-    if (!stop && pool == 5 && g_own_only_fix && own_only(id)) { // BUG-1243: an older partner's hatch
-        g_own_only_held_rx++;
-        return;
-    }
-    if (!stop && pool == 5 && game::mode_id() == modes::kSpace && space_loop_blocked(id)) {
-        g_space_blocked_rx++;
-        return;
-    }
-    if (!stop && pool == 5 && id == 0xDB6F2233u && tribe_rivals::active())
-        return; // RTS-02: never play relayed foreign kHutBuyFx in Tribe Rivals
-    if (!stop && pool == 5 && g_held_fix && held_id(id) && game::mode_id() == modes::kCell) { // BUG-1266: an older partner's
-        g_held_rx++;
-        return;
-    }
-    if (!stop && pool == 5 && foreign_id(id)) {
-        g_rx_foreign++;
-        if (g_log)
-            H->log(M, SK_INFO, "effect: from %u world id %08X not played: a skin painter effect here", player, id);
         return;
     }
     void* puppet = pool == 5 ? reinterpret_cast<void*>(1) : partner_puppet(player);
@@ -1219,10 +1269,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             if (pool == 5) {
                 if (!reused)
                     live_add(fx, now(), player, id);
-                if (g_watch_id && id == g_watch_id) {
-                    g_watch_rx = fx;
-                    g_watch_rx_at = now();
-                }
+                if (g_watch_id && id == g_watch_id)
+                    capture_watch(g_watch_rx_snap, fx);
                 // where the game put it (its transform at effect +0x9C, BUG-0608), else what was sent
                 const float* p = skg::readable((uint8_t*)fx + 0xA0, 12) ? (const float*)((uint8_t*)fx + 0xA0)
                                                                          : (const float*)(xf + 4);
@@ -1300,6 +1348,9 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
     g_last_rx_start.clear();
     g_last_rx_from = 0xFF;
     g_sent_n = 0;
+    q_clear();
+    g_watch_own_snap = WatchSnap{};
+    g_watch_rx_snap = WatchSnap{};
     world_sent_clear();
     g_world_sent_probes = 0;
     g_world = 0;
@@ -1328,6 +1379,9 @@ void on_session_end()
     g_last_rx_start.clear();
     g_last_rx_from = 0xFF;
     g_sent_n = 0;
+    q_clear();
+    g_watch_own_snap = WatchSnap{};
+    g_watch_rx_snap = WatchSnap{};
     world_sent_clear();
     // the session ends: stop and release what the relay holds, but only while the world those effects
     // live in is still the one being played (a session can end during a world teardown: then the list
@@ -1451,27 +1505,28 @@ std::string probe(uint32_t key)
 
 std::string watch(uint32_t id)
 {
-    if (id)
-        g_watch_id = id, g_watch_own = g_watch_rx = nullptr;
+    if (id) {
+        g_watch_id = id;
+        g_watch_own_snap = WatchSnap{};
+        g_watch_rx_snap = WatchSnap{};
+    }
     std::string out;
     char b[300];
-    auto one = [&](const char* who, void* fx, double at) {
-        if (!fx || now() - at > 30.0 || !skg::readable((uint8_t*)fx + 0x9C, 0x38)) {
+    auto one = [&](const char* who, const WatchSnap& s) {
+        if (!s.valid || now() - s.at > 30.0) {
             snprintf(b, sizeof b, "%s none\n", who);
             out += b;
             return;
         }
-        const uint8_t* t = (const uint8_t*)fx + 0x9C;
-        const float* f = (const float*)(t + 4);
         snprintf(b, sizeof b, "%s fx=%p age=%.1f active=%d flags=%04X pos=(%.2f %.2f %.2f) scale=%.3f rot=(%.3f %.3f %.3f | %.3f %.3f "
-                 "%.3f | %.3f %.3f %.3f)\n", who, fx, now() - at, (int)game::effect_active(fx), *(const uint16_t*)t, f[0], f[1],
-                 f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12]);
+                 "%.3f | %.3f %.3f %.3f)\n", who, s.fx, now() - s.at, (int)s.active, s.flags, s.f[0], s.f[1],
+                 s.f[2], s.f[3], s.f[4], s.f[5], s.f[6], s.f[7], s.f[8], s.f[9], s.f[10], s.f[11], s.f[12]);
         out += b;
     };
     snprintf(b, sizeof b, "watch %08X xform sent=%u bad=%u\n", g_watch_id, g_xform_sent, g_xform_bad);
     out += b;
-    one("own", g_watch_own, g_watch_own_at);
-    one("rx", g_watch_rx, g_watch_rx_at);
+    one("own", g_watch_own_snap);
+    one("rx", g_watch_rx_snap);
     return out;
 }
 
@@ -1581,8 +1636,8 @@ std::string status()
             s += b;
         }
     }
-    if (g_last_rx_from != 0xFF) {
-        const Last& l = g_last_rx[g_last_rx_from];
+    if (auto it = g_last_rx.find(g_last_rx_from); g_last_rx_from != 0xFF && it != g_last_rx.end()) {
+        const Last& l = it->second;
         snprintf(b, sizeof b, "effects received last from %u: id=%08X key=%08X pool=%u stop=%d game=%d active=%d age=%.1fs%s\n",
                  g_last_rx_from, l.id, l.key, l.pool, l.stop ? 1 : 0, l.game ? 1 : 0, l.active ? 1 : 0, now() - l.at,
                  l.has_pos ? "" : " at none");

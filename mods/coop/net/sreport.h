@@ -25,6 +25,7 @@
 #include <cctype>
 #include <cstring>
 #include <functional>
+#include <new>
 #include <set>
 #include <string>
 #include <vector>
@@ -442,7 +443,12 @@ struct Round {
             return refuse(*g, Why::Malformed, "announced " + std::to_string(a.size) + " bytes");
         g->st = State::Receiving;
         g->size = a.size;
-        g->data.reserve(a.size);
+        try {
+            // BUG-1744: cap initial pre-allocation; grow incrementally as pieces arrive
+            g->data.reserve(std::min<size_t>(a.size, 65536));
+        } catch (const std::bad_alloc&) {
+            return refuse(*g, Why::TooBig, "out of memory");
+        }
         return Why::None;
     }
     Why on_piece(uint8_t gid, const Piece& p, double now)
@@ -457,7 +463,11 @@ struct Round {
             return refuse(*g, Why::Order, "piece at " + std::to_string(p.offset) + ", have " + std::to_string(g->data.size()));
         if ((uint64_t)p.offset + p.n > g->size || (uint64_t)p.offset + p.n > cap) // stopped at the size, never above the cap
             return refuse(*g, Why::TooBig, "more than the " + std::to_string(g->size) + " bytes announced");
-        g->data.insert(g->data.end(), p.data, p.data + p.n);
+        try {
+            g->data.insert(g->data.end(), p.data, p.data + p.n);
+        } catch (const std::bad_alloc&) {
+            return refuse(*g, Why::TooBig, "out of memory");
+        }
         return Why::None;
     }
     Why on_done(uint8_t gid, const Done& d, double now)

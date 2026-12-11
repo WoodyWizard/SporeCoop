@@ -11,6 +11,7 @@
 
 #include "modes.h"
 #include "net/shared_ledger.h"
+#include "own_world.h"
 #include "rivals.h"
 #include "space_ext.h"
 #include "space_rivalry.h"
@@ -256,6 +257,8 @@ static uint32_t g_held_totals; // tests: host totals ignored while held
 // the game's AddMoney clamps to 0..99 999 999; raw writes of a total do the same (BUG-0106)
 static double money_clamp(double v)
 {
+    if (!std::isfinite(v))
+        return 0;
     if (!g_floor_fix)
         return v;
     return v < 0 ? 0 : v > 99999999.0 ? 99999999.0 : v;
@@ -273,6 +276,12 @@ static Res g_res[] = {
 };
 
 static uint32_t g_mode; // the game mode of the last tick: status / debug_add use its resources
+static uint32_t g_last_stage_mode; // BUG-1750: last stage mode seen (for owed deltas during editor/load)
+
+static bool is_stage_mode(uint32_t m)
+{
+    return m == modes::kCell || m == modes::kCreature || m == modes::kTribe || m == modes::kCiv || m == modes::kSpace;
+}
 
 // rivals mode (space_rivalry.cpp): every player has its own Space budget, nothing is shared
 // BUG-1468: a guest with its own Civ wallet (civ.own_money, civ_wallet.cpp) neither takes the host's Civ money total nor
@@ -310,6 +319,7 @@ void on_session_end()
 {
     if (!g_reset_fix)
         return;
+    g_last_stage_mode = 0;
     for (auto& r : g_res) {
         r.have = false;
         r.led.reset();
@@ -326,6 +336,7 @@ LIFECYCLE_HOOK("shared.session", lifecycle::kSessionEnd, -14, [](const lifecycle
 // BUG-1682 (#2): reset unscoped owed deltas and guest ledgers on world change so resources never leak across saves.
 WORLD_STATE("shared.world", &g_reset_fix,
             [] {
+                g_last_stage_mode = 0;
                 for (auto& r : g_res) {
                     r.have = false;
                     r.led.reset();
@@ -355,6 +366,8 @@ void tick(net::Session& s, uint32_t mode, double now, bool elsewhere)
     if (now < g_away_until)
         mode = modes::kEditor; // tests: an editor visit as the tick sees it
     g_mode = mode;
+    if (is_stage_mode(mode))
+        g_last_stage_mode = mode;
     g_hold = g_elsewhere_fix && elsewhere && s.role() == net::Role::Client;
     if (s.role() == net::Role::None) {
         on_session_end(); // nothing changed offline is ever reported to a host (BUG-0049)
@@ -487,11 +500,23 @@ void on_message(net::Session& s, uint8_t type, uint8_t from, net::Reader& rd)
         return;
     uint8_t id = is_res ? res.id : add.id;
     double v = is_res ? res.v : add.v;
+    // BUG-1750: reject NaN/Inf on both MSG_RES and MSG_RES_ADD before touching game state or r.spent/r.gained
+    if (!std::isfinite(v))
+        return;
     for (auto& r : g_res) {
         if (r.id != id)
             continue;
         if (own_budget(r))
             return; // a total or a change sent before the switch to rivals mode: not shared any more
+        if (type == net::MSG_RES_ADD && s.role() == net::Role::Host) {
+            // BUG-1750: require matching stage mode (or same-stage editor/load for owed) and sender in host's world
+            const bool mode_ok = is_stage_mode(g_mode)
+                                     ? (r.mode == g_mode)
+                                     : ((g_mode == modes::kEditor || g_mode == modes::kEdit || g_mode == modes::kLoad) &&
+                                        r.mode == g_last_stage_mode);
+            if (!mode_ok || own_world::peer_elsewhere(from))
+                return;
+        }
         if (r.mode == modes::kSpace && type == net::MSG_RES && s.role() == net::Role::Client && rivalry::merge_pending())
             return; // BUG-1414: our own budget merges first (space_rivalry.cpp); the host sends its total again within 2 s
         double cur;
@@ -515,8 +540,8 @@ void on_message(net::Session& s, uint8_t type, uint8_t from, net::Reader& rd)
                 }
                 r.owed += v;
                 r.causes[from] += v;
+                (v > 0 ? r.gained : r.spent) += v;
             }
-            (v > 0 ? r.gained : r.spent) += v;
             H->log(M, SK_INFO, "shared %s %+.1f from player %u owed (the game cannot hold it now)", r.name, v, from);
             return;
         }
@@ -580,8 +605,8 @@ void on_message(net::Session& s, uint8_t type, uint8_t from, net::Reader& rd)
                 r.applied += d;
                 r.causes[from] += d;
                 say_cause(s, r, from, d); // BUG-0696: on the host at once
+                (v > 0 ? r.gained : r.spent) += v; // tests: what the guests changed
             }
-            (v > 0 ? r.gained : r.spent) += v; // tests: what the guests changed
             H->log(M, SK_INFO, "shared %s %+.1f from player %u", r.name, v, from);
         }
         return;

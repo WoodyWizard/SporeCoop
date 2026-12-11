@@ -2494,6 +2494,37 @@ int main(int argc, char** argv)
     fuzz_partprops(seed + 23, iters);
     fuzz_sreport(seed + 29, iters);
     fuzz_library(seed + 37, iters);
+    // BUG-1744: untrusted wire pre-allocation regression checks (64 MiB RefPack header, 25 MiB sreport answer, 8 MiB trailing chunk)
+    {
+        uint8_t rp_64m[6] = {0x90, 0xFB, 0x04, 0x00, 0x00, 0x00}; // 4-byte BE size = 64 MiB
+        std::vector<uint8_t> out;
+        CHECK(!dbpf::refpack_decode(rp_64m, sizeof rp_64m, out) && out.capacity() <= 65536,
+              "refpack_decode 64 MiB header pre-allocated %zu", out.capacity());
+
+        sreport::Round rd;
+        rd.id = 1;
+        rd.guests.push_back(sreport::Guest{1, "Guest"});
+        sreport::Answer ans{1, true, sreport::kMaxReport};
+        CHECK(rd.on_answer(1, ans, 1.0) == sreport::Why::None && rd.guests[0].data.capacity() <= 65536,
+              "sreport::on_answer 25 MiB pre-allocated %zu", rd.guests[0].data.capacity());
+
+        ChunkRx rx;
+        uint8_t one = 0x5A;
+        // 1-byte trailing chunk claiming 8 MiB total must be dropped with zero allocation
+        CHECK(chunk_add(rx, 9, 8u << 20, (8u << 20) - 1, &one, 1, 900, 8u << 20) == Chunk::Drop && !rx.started &&
+                  rx.data.capacity() == 0,
+              "chunk_add 8 MiB trailing chunk allocated %zu", rx.data.capacity());
+        // Sequential >64 KiB buffer grows incrementally and completes cleanly
+        const uint32_t big = 100000;
+        std::vector<uint8_t> payload(big, 0x3C);
+        Chunk last = Chunk::Partial;
+        for (uint32_t off = 0; off < big; off += 900) {
+            size_t n = std::min<size_t>(900, big - off);
+            last = chunk_add(rx, 10, big, off, payload.data() + off, n, 900, 8u << 20);
+        }
+        CHECK(last == Chunk::Complete && rx.data.size() == big && rx.data == payload,
+              "chunk_add >64 KiB sequential failed");
+    }
     fuzz_wire(seed + 31, iters);
     fuzz_v087_logic(seed + 41, iters);
     fuzz_pack(seed + 3, iters / 2);

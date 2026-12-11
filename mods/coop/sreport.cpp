@@ -103,6 +103,7 @@ static std::string g_ui_line;             // its short form for the lobby's stat
 static std::string g_last_zip;            // the last session zip written (tests)
 static std::vector<std::string> g_last_entries;
 static bool g_writing;                    // the session zip is being written outside the frame
+static uint64_t g_session_epoch = 1;      // BUG-1762: incremented on every session end to isolate in-flight WriteJobs
 static uint32_t g_round_seq;
 static unsigned g_rounds, g_refused, g_stops_sent;
 static double g_stall_wait = kStallWait;  // tests (coop.sreport stallwait <s>): the host's wait for the next piece
@@ -141,6 +142,7 @@ struct WriteJob {
     std::string host_zip, host_name, dir;
     std::string versions; // B6 (BUG-1137): the versions and message families of every player, taken on the main thread
     i18n::Lang lang = i18n::Lang::En; // BUG-1579: captured on main thread for thread-safe localization
+    uint64_t epoch = 0;   // BUG-1762: session epoch when this job started
     int delay_ms = 0;
     // results (read on the main thread)
     std::string line, ui_line, path, log, err;
@@ -190,7 +192,7 @@ static void do_write(WriteJob& j)
             text += "(no file)  " + rr.line_of(g) + "\n";
     }
     if (entries.empty()) {
-        j.line = "No report came: " + summary_line(rr);
+        j.line = std::string(i18n::tr_lang(j.lang, "No report came: ")) + summary_line(rr);
         j.ui_line = i18n::tr_lang(j.lang, "No report came (see the chat)");
         j.log = "session report: round " + std::to_string(rr.id) + ": nothing to write (" + summary_line(rr) + ")";
     } else {
@@ -233,7 +235,7 @@ static void do_write(WriteJob& j)
                     " entries, " + std::to_string(z.bytes() >> 10) + " KB): " + summary_line(rr);
         } else {
             DeleteFileW(widen(part).c_str()); // no partial file
-            j.line = "The session report could not be written (" + summary_line(rr) + ")";
+            j.line = std::string(i18n::tr_lang(j.lang, "The session report could not be written (")) + summary_line(rr) + ")";
             j.ui_line = i18n::tr_lang(j.lang, "The session report could not be written (see the chat)");
             j.err = "session report: cannot write " + path;
         }
@@ -255,14 +257,21 @@ static void finish_write(WriteJob* j, const char* where)
         g_last_zip = j->path;
         g_last_entries = j->names;
     }
-    g_ui_line = j->ui_line;
     trace::line("report", "round %u done: %s", j->r->id, summary_line(*j->r).c_str());
-    g_line = j->line;
     g_writing = false;
-    if (C.feed)
-        C.feed(j->line);
-    if (C.chat_log)
-        C.chat_log("* " + j->line);
+    g_host_zip.clear();
+    // BUG-1762: suppress UI/chat pollution if the session already ended while write_worker ran
+    if (j->epoch == g_session_epoch) {
+        g_ui_line = j->ui_line;
+        g_line = j->line;
+        if (C.feed)
+            C.feed(j->line);
+        if (C.chat_log)
+            C.chat_log("* " + j->line);
+    } else {
+        LOG("session report: round %u finished after session ended (epoch %llu != %llu); suppressing UI/chat",
+            j->r->id, (unsigned long long)j->epoch, (unsigned long long)g_session_epoch);
+    }
     delete j;
 }
 
@@ -303,6 +312,7 @@ static void start_write()
         }
     }
     j->lang = i18n::lang();
+    j->epoch = g_session_epoch;
     j->delay_ms = g_write_delay_ms;
     g_writing = true;
     if (g_write_worker_fix && net::g_spawn_thread && net::g_spawn_thread(write_worker, j)) {
@@ -326,17 +336,21 @@ static void take_written()
 std::string ask(const std::string& host_zip)
 {
     if (!is_host())
-        return "Only the host can ask for the reports";
+        return i18n::tr("Only the host can ask for the reports");
     if (!g_fix) {
         LOG("session report: asking the players is switched off (core.session_report)");
-        return host_zip.empty() ? "Asking the players for their reports is switched off" : "";
+        return host_zip.empty() ? i18n::tr("Asking the players for their reports is switched off") : "";
     }
+    if (g_writing && !g_round)
+        return i18n::tr("Still saving the previous session report");
     if (g_round || g_writing) {
         int n = 0;
-        for (auto& g : g_round ? g_round->guests : std::vector<Guest>{})
-            n += final_state(g.st);
-        return "Already asking the players: " + std::to_string(n) + " of " +
-               std::to_string(g_round ? g_round->guests.size() : 0) + " answered";
+        if (g_round)
+            for (auto& g : g_round->guests)
+                n += final_state(g.st);
+        return std::string(i18n::tr("Already asking the players: ")) + std::to_string(n) +
+               i18n::tr(" of ", " из ") + std::to_string(g_round ? g_round->guests.size() : 0) +
+               i18n::tr(" answered", " ответили");
     }
     auto r = std::make_unique<Round>();
     r->id = (++g_round_seq << 16) ^ (GetTickCount() & 0xFFFF);
@@ -353,7 +367,7 @@ std::string ask(const std::string& host_zip)
         }
     if (r->guests.empty()) {
         LOG("session report: nobody to ask");
-        return host_zip.empty() ? "Nobody to ask: no player has joined" : "";
+        return host_zip.empty() ? i18n::tr("Nobody to ask: no player has joined") : "";
     }
     Ask a;
     a.round = r->id;
@@ -366,7 +380,8 @@ std::string ask(const std::string& host_zip)
     r->stall_wait = g_stall_wait;
     g_round = std::move(r);
     g_rounds++;
-    g_line = "Asking " + std::to_string(g_round->guests.size()) + " player(s) for their reports...";
+    g_line = std::string(i18n::tr("Asking ")) + std::to_string(g_round->guests.size()) +
+             i18n::tr(" player(s) for their reports...");
     LOG("session report: round %u: asking %u guests (%s the host's report)", g_round->id, (unsigned)g_round->guests.size(),
         host_zip.empty() ? "without" : "with");
     trace::line("report", "round %u asks %u guests", g_round->id, (unsigned)g_round->guests.size());
@@ -448,6 +463,7 @@ static std::vector<uint8_t> g_out; // the zip being sent
 static uint32_t g_out_size;        // announced (tests may send more)
 static size_t g_out_off;
 static std::string g_guest_line;
+static bool g_guest_refused = false; // BUG-1760: explicit error flag for red status coloring across all locales
 static std::string g_test = "none"; // tests: none | big | overrun | badname | junk | stall
 static uint32_t g_stall_round;      // tests (stall): the round whose upload stops halfway (once)
 static unsigned g_asks, g_sent_reports, g_declined, g_stopped, g_reasked;
@@ -531,11 +547,13 @@ void answer(bool send)
         send_answer(false, 0);
         g_gs = GState::Done;
         g_declined++;
+        g_guest_refused = false;
         g_guest_line = i18n::tr("You did not send your report");
         LOG("session report: I did not send my report");
         return;
     }
     g_gs = GState::Making;
+    g_guest_refused = false;
     g_guest_line = i18n::tr("Making your report zip...");
     int s = C.shot ? C.shot() : 0;
     g_make_until = s > 0 ? now_s() + 4.0 : 0; // its screenshot first, as "Report a problem" takes one
@@ -554,6 +572,8 @@ int guest_prompt(std::string& line)
                : g_guest_line;
     return 0;
 }
+
+bool guest_refused() { return g_guest_refused; }
 
 static void guest_message(uint8_t kind, net::Reader& r)
 {
@@ -590,6 +610,7 @@ static void guest_message(uint8_t kind, net::Reader& r)
         g_ask_host = ask_host(a.host);
         g_ask_at = now_s();
         g_gs = GState::Asked;
+        g_guest_refused = false;
         g_guest_line.clear();
         LOG("session report: the host asks for my report (round %u)", a.round);
         trace::line("report", "asked by the host (round %u)", a.round);
@@ -605,7 +626,8 @@ static void guest_message(uint8_t kind, net::Reader& r)
         g_stopped++;
         std::vector<uint8_t>().swap(g_out);
         g_gs = GState::Done;
-        g_guest_line = std::string("The host refused your report (") + why_text(s.why) + ")";
+        g_guest_refused = true;
+        g_guest_line = std::string(i18n::tr("The host refused your report (")) + why_text(s.why) + ")";
         LOG("session report: the host refused my report: %s", why_text(s.why));
     }
 }
@@ -709,25 +731,31 @@ void on_player_leave(uint8_t id)
 
 void on_disconnect()
 {
-    if (g_gs != GState::Idle && g_gs != GState::Done)
+    if (g_gs != GState::Idle && g_gs != GState::Done) {
+        g_guest_refused = false;
         g_guest_line = i18n::tr("The session ended before your report was sent");
+    }
     g_gs = g_gs == GState::Idle ? GState::Idle : GState::Done;
     std::vector<uint8_t>().swap(g_out);
     g_out_off = 0;
 }
 
-// BUG-0770: every session end (end_session in coop.cpp, every path; it may run inside the network update: state only,
-// no sends). The guest's question or upload ends as on a disconnect; the host's round is dropped unless its zip is
-// being written (the write job owns it), its own report of that round forgotten.
+// BUG-0770 / BUG-1762: every session end (end_session in coop.cpp, every path; it may run inside the network update:
+// state only, no sends). The guest's question or upload ends as on a disconnect; the host's round is dropped unless
+// its zip is being written (the write job owns it), and g_session_epoch increments so any in-flight WriteJob cannot
+// pollute the next session's UI or chat.
 void on_session_end()
 {
+    g_session_epoch++;
+    g_guest_refused = false;
     on_disconnect();
     if (g_round && !g_writing) {
         LOG("session report: round %u dropped: the session ended", g_round->id);
         trace::line("report", "round %u dropped at the session end", g_round->id);
         g_round.reset();
-        g_line = g_ui_line = "";
     }
+    g_line.clear();
+    g_ui_line.clear();
     if (!g_writing)
         g_host_zip.clear();
 }

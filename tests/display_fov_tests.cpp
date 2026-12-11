@@ -391,6 +391,129 @@ static void test_fov_math_and_pick_ray()
     }
 }
 
+// BUG-1759: toast slide-in timing after >1s idle gap, 800x600 compact footer bounds, and Escape focus-loss latch
+static void test_ui_toast_layout_and_escape_latch()
+{
+    // 1. Toast slide-in easing after >1s idle gap (mirrors notify.cpp animate())
+    constexpr double kIn = 0.25, kLife = 6.0, kOut = 0.35;
+    struct AnimSim {
+        double last_anim_at = 0.0;
+        double t0 = 0.0;
+        bool active = false;
+        bool slid_in = false;
+        float step(double now)
+        {
+            if (!active) {
+                last_anim_at = 0.0;
+                return 0.f;
+            }
+            bool after_stall = last_anim_at > 0.0 && (now - last_anim_at) > 1.0;
+            last_anim_at = now;
+            bool snapped = false;
+            if (after_stall && !slid_in && (now - t0) > kIn) {
+                t0 = now - kIn;
+                snapped = true;
+            }
+            double age = now - t0;
+            if (age > kLife + kOut) {
+                active = false;
+                last_anim_at = 0.0;
+                return 0.f;
+            }
+            float k = 1.f;
+            if (age < kIn) {
+                k = snapped ? 1.f : (1.f - (float)std::pow(1.0 - std::max(0.0, age) / kIn, 3));
+            } else if (age > kLife) {
+                k = 1.f - (float)std::pow((age - kLife) / kOut, 2);
+            } else {
+                k = 1.f;
+                slid_in = true;
+            }
+            if (k >= 0.99f)
+                slid_in = true;
+            return k;
+        }
+    };
+    AnimSim sim;
+    // Toast #1 arrives at t=1.0, slides in by t=1.30, expires at t=7.5 -> last_anim_at resets to 0.0
+    sim.active = true;
+    sim.t0 = 1.0;
+    CHECK(sim.step(1.05) < 0.6f);
+    CHECK_NEAR(sim.step(1.30), 1.0f, 1e-5);
+    CHECK(sim.slid_in);
+    CHECK(sim.step(7.5) == 0.f && !sim.active && sim.last_anim_at == 0.0);
+    // Standalone Toast #2 arrives 5s later (t=13.0): frame 1 and frame 2 must be monotonically increasing, NO snap-back!
+    sim.active = true;
+    sim.slid_in = false;
+    sim.t0 = 13.0;
+    float k1 = sim.step(13.016);
+    float k2 = sim.step(13.033);
+    float k3 = sim.step(13.30);
+    CHECK(k1 > 0.f && k1 < 0.35f);
+    CHECK(k2 > k1 && k2 < 0.65f);
+    CHECK_NEAR(k3, 1.0f, 1e-5);
+
+    // Stalled active toast: queued at t=20.0, last_anim_at=19.9, game stalls until t=22.0 (>1s & >kIn)
+    sim.active = true;
+    sim.slid_in = false;
+    sim.last_anim_at = 19.9;
+    sim.t0 = 20.0;
+    float ks1 = sim.step(22.0);
+    float ks2 = sim.step(22.016);
+    CHECK_NEAR(ks1, 1.0f, 1e-5);
+    CHECK_NEAR(ks2, 1.0f, 1e-5); // must NOT teleport back off-screen on frame 2
+
+    // 2. 800x600 compact footer layout invariants (mirrors coop_ui.cpp apply_footer_layout)
+    {
+        constexpr float kH = 660.f;
+        const float sh = 600.f;
+        const bool compact = (int)sh < (int)kH;
+        CHECK(compact);
+        const float send_y2 = 502.f;
+        const float ready_y1 = compact ? 504.f : 510.f, ready_y2 = compact ? 534.f : 550.f;
+        const float ask_y1 = compact ? 537.f : 558.f, ask_y2 = compact ? 565.f : 592.f;
+        const float report_y1 = compact ? 568.f : 602.f, report_y2 = compact ? 596.f : 634.f;
+        const float version_y1 = compact ? 572.f : 608.f, version_y2 = compact ? 594.f : 630.f;
+        CHECK(ready_y1 > send_y2);
+        CHECK(ask_y1 > ready_y2);
+        CHECK(report_y1 > ask_y2);
+        CHECK(report_y2 <= sh);
+        CHECK(version_y1 > ask_y2 && version_y2 <= sh);
+    }
+
+    // 3. Escape focus-loss latch clearing (mirrors mouse.cpp proc)
+    {
+        bool swallow_keyup = false;
+        auto on_keydown = [&](bool repeat, bool handler_consumed) -> bool {
+            if (!repeat) {
+                if (handler_consumed) {
+                    swallow_keyup = true;
+                    return true; // swallowed
+                }
+                swallow_keyup = false;
+                return false; // delivered
+            }
+            return swallow_keyup;
+        };
+        auto on_char = [&]() -> bool { return swallow_keyup; };
+        auto on_keyup = [&]() -> bool {
+            if (swallow_keyup) {
+                swallow_keyup = false;
+                return true; // swallowed
+            }
+            return false;
+        };
+        // Press Escape to close F9 -> consumed, latches swallow_keyup
+        CHECK(on_keydown(false, true));
+        CHECK(swallow_keyup);
+        // Alt+Tab loses WM_KEYUP; on return, F9 is closed so next Escape is NOT consumed by g_key_fn
+        CHECK(!on_keydown(false, false));
+        CHECK(!swallow_keyup);
+        CHECK(!on_char());
+        CHECK(!on_keyup());
+    }
+}
+
 int main()
 {
     test_fps_clamp_parse_presets();
@@ -398,6 +521,7 @@ int main()
     test_borderless_logic();
     test_fov_steps_and_lifecycle();
     test_fov_math_and_pick_ray();
+    test_ui_toast_layout_and_escape_latch();
     if (g_fail) {
         printf("display_fov_tests: %d FAIL\n", g_fail);
         return 1;

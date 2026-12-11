@@ -50,6 +50,7 @@ struct ConnStats {
     uint32_t joined = 0;    // reliable messages received in pieces and joined
     uint32_t frag_lost = 0; // received pieces thrown away (a message above kMaxReliable, or a peer that never split)
     uint32_t too_big_old = 0; // reliable messages not sent: above one packet for a peer that cannot join pieces
+    uint32_t rel_overflow = 0; // BUG-1742: reliable messages dropped because rel_out_ reached kMaxRelOut
     // BUG-0612 (oversize part): unreliable messages that can never fit a packet (they were dropped without a word);
     // the size and type of the last one, for the session's log line
     uint32_t unrel_too_big = 0, unrel_too_big_logged = 0;
@@ -69,6 +70,9 @@ constexpr unsigned kLostAfter = 32;
 // largest reliable message (BUG-0034): bigger ones are split into pieces of one packet each and
 // joined by the receiver; this caps what a receiver collects for one message
 constexpr size_t kMaxReliable = 1u << 20;
+// BUG-1742: hard ceiling on unacknowledged reliable messages in rel_out_ (strictly < 65536 - kRelWindow)
+// so 16-bit next_rel_id_ can never wrap onto an unacknowledged entry in rel_out_
+constexpr size_t kMaxRelOut = 32768;
 
 class Connection {
 public:

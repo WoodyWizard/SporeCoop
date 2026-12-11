@@ -15,6 +15,7 @@
 
 #include "coop_ui.h"
 #include "fixes.h"
+#include "i18n.h"
 #include "modes.h"
 #include "net/diagmsg.h"
 
@@ -157,6 +158,10 @@ void report_shots_forget()
 }
 
 // ---------------- bug marks ----------------
+// BUG-1762: per-sender rate limit on incoming remote dg::kMark messages to prevent chat/screenshot disk floods
+static constexpr double kMarkCooldownSec = 5.0;
+static std::map<uint8_t, double> g_mark_last;
+
 static std::string clean(std::string s)
 {
     for (auto& c : s)
@@ -189,12 +194,12 @@ static void log_mark(const dg::Mark& m, bool own)
     bool shot = report_shot("mark", cap) > 0;
     if (own) {
         if (g_P.chat_log)
-            g_P.chat_log("* marked for the report: " + m.text);
+            g_P.chat_log(std::string("* ") + i18n::tr("marked for the report: ") + m.text);
         if (g_P.feed)
-            g_P.feed(shot ? "Marked for the report with a screenshot (F9, \"Report a problem\" makes the file to send)"
-                          : "Marked for the report (F9, \"Report a problem\" makes the file to send)");
+            g_P.feed(shot ? i18n::tr("Marked for the report with a screenshot (F9, \"Report a problem\" makes the file to send)")
+                          : i18n::tr("Marked for the report (F9, \"Report a problem\" makes the file to send)"));
     } else if (g_P.chat_log)
-        g_P.chat_log("* " + who + " marked a problem for the report: " + m.text);
+        g_P.chat_log("* " + who + i18n::tr(" marked a problem for the report: ") + m.text);
 }
 
 void mark(const std::string& text)
@@ -928,6 +933,7 @@ void sync_on_session_end()
 {
     g_guests.clear();
     g_host_totals.clear();
+    g_mark_last.clear();
     g_guest_told_place = 0;
     g_host_t0 = -1;
     g_clock.clear();
@@ -965,6 +971,14 @@ void sync_on_message(uint8_t from, net::Reader& r)
         dg::Mark m;
         if (!m.read(r))
             break;
+        if (!host && from != 0)
+            break;
+        double now = g_H ? g_H->time_seconds() : 0.0;
+        uint8_t sender = host ? from : m.origin;
+        auto it = g_mark_last.find(sender);
+        if (it != g_mark_last.end() && now - it->second < kMarkCooldownSec)
+            break;
+        g_mark_last[sender] = now;
         if (host) {
             m.origin = from; // never trust the id from the wire
             m.name = name_of(from);

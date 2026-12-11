@@ -313,8 +313,12 @@ static bool g_store_reg = store::add({pstore::kRecProgress, recs_save, recs_adop
 static void host_record(uint8_t player, const Values& v)
 {
     Record& r = g_recs[key_of(player)];
-    r.world = world_now();
-    r.v = v; // (the debt column stays: WP-R1)
+    uint32_t w = world_now();
+    // BUG-1751: zero Creature revive DNA debt when switching to a different world
+    if (r.world != 0 && w != 0 && r.world != w)
+        r.debt = 0.f;
+    r.world = w;
+    r.v = v; // (the debt column stays within the same world: WP-R1)
 }
 
 // ---- WP-R1 (BUG-1472): the revive's progress debt
@@ -333,7 +337,10 @@ static Record& host_own_record()
     Record& r = g_recs[kHostKey];
     Values v;
     if (local_values(v) && sane(v)) { // (a record that is not a stage's own values does not decode: never written)
-        r.world = world_now();
+        uint32_t w = world_now();
+        if (r.world != 0 && w != 0 && r.world != w)
+            r.debt = 0.f; // BUG-1751
+        r.world = w;
         r.v = v;
     }
     return r;
@@ -377,8 +384,13 @@ void charge_debt(uint8_t player, float amount)
         return;
     const uint8_t me = C.sess->my_id();
     Record& r = player == me ? host_own_record() : g_recs[key_of(player)];
+    uint32_t w = world_now();
+    if (r.world != 0 && w != 0 && r.world != w) {
+        r.debt = 0.f; // BUG-1751: never add new world's debt on top of another world's debt
+        r.world = w;
+    }
     if (player != me && r.world == 0) { // (a guest that never reported: its record starts here)
-        r.world = world_now();
+        r.world = w;
         if (auto it = g_live.find(player); it != g_live.end() && it->second.reported)
             r.v = it->second.v;
     }
@@ -892,6 +904,8 @@ void on_message(uint8_t from, net::Reader& r)
 
 static void on_session_end()
 {
+    g_recs.clear();      // BUG-1751: never leak non-stable "id:N" records or debt across sessions
+    g_store_serial = 0;  // BUG-1751: force re-hydration from per-world store on next hosted session
     g_live.clear();
     g_left_food.clear();
     g_switch_due = false;

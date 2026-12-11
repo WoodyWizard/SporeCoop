@@ -18,7 +18,11 @@ struct Options {
     bool downgrade = false;     // /downgrade or the player said yes: a version older than the installed one is fine
 };
 
+// BUG-1125 / BUG-1766: the GOG 2016 build is no longer supported (enforced in both GUI and /S)
+constexpr const char* kGog2016Sha = "922af7c7908af2614b9caca2ffb1ec2353442022fd124866105724acaa24c26e";
+
 bool is_game(const std::wstring& root); // root\SporebinEP1\SporeApp.exe exists
+bool is_gog2016(const std::wstring& root); // root\SporebinEP1\SporeApp.exe matches kGog2016Sha
 
 // BUG-0391: Spore without Galactic Adventures: a SporeBin folder and no SporebinEP1\SporeApp.exe
 // (Steam: the base game without the Galactic Adventures DLC)

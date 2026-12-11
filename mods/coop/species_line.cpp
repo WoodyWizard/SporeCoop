@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <deque>
 #include <map>
 #include <set>
 #include <string>
@@ -27,6 +28,7 @@
 #include "lifecycle.h"
 #include "modes.h"
 #include "savestrip.h"
+#include "share_logic.h"
 #include "net/protocol.h"
 #include "net/validate.h"
 #include "player_life.h"
@@ -112,6 +114,16 @@ static std::vector<Sub>& subs()
 
 static unsigned g_rows_in, g_rows_out, g_rows_refused, g_bundles_in, g_bundles_out, g_bundles_dropped, g_stored_out,
     g_stored_taken, g_changes, g_store_puts, g_sets, g_sets_refused;
+
+// BUG-1745: paced per-peer FIFO send queue (preserves bundle-before-row ordering)
+struct OutItem {
+    bool is_bundle = false;
+    uint8_t owner = 0; // bundle owner or row pid
+    uint8_t kind = 0;  // kRow / kStored
+    uint32_t shared = 0;
+    std::vector<uint8_t> data;
+};
+static std::map<uint8_t, std::deque<OutItem>> g_out_q;
 
 static bool is_host() { return S && S->role() == net::Role::Host; }
 static bool is_guest() { return S && S->role() == net::Role::Client && S->connected(); }
@@ -480,6 +492,94 @@ static void send_row(int to, uint8_t kind, uint8_t pid, const std::vector<uint8_
         S->send_reliable_to((uint8_t)to, net::MSG_SPECIES_LINE, w);
 }
 
+static void drain_out_peer(uint8_t peer)
+{
+    if (!S || !S->connected())
+        return;
+    auto it = g_out_q.find(peer);
+    if (it == g_out_q.end())
+        return;
+    auto& q = it->second;
+    const size_t win = share_logic::species_pace_window(S->rtt_of(peer));
+    int sent_bundles = 0;
+    while (!q.empty()) {
+        if (q.front().is_bundle && (sent_bundles >= 4 || S->pending_to(peer) >= win))
+            break;
+        OutItem item = std::move(q.front());
+        q.pop_front();
+        if (item.is_bundle) {
+            send_bundle(peer, item.owner, item.shared, item.data);
+            sent_bundles++;
+        } else {
+            send_row(peer, item.kind, item.owner, item.data);
+        }
+    }
+    if (q.empty())
+        g_out_q.erase(it);
+}
+
+static void drain_out_q()
+{
+    if (g_out_q.empty())
+        return;
+    if (!S || !S->connected()) {
+        g_out_q.clear();
+        return;
+    }
+    std::vector<uint8_t> peers;
+    if (is_host()) {
+        auto players = S->players();
+        auto here = [&](uint8_t id) {
+            for (const auto& p : players)
+                if (p.id == id)
+                    return true;
+            return false;
+        };
+        for (auto it = g_out_q.begin(); it != g_out_q.end();) {
+            if (!here(it->first))
+                it = g_out_q.erase(it);
+            else {
+                peers.push_back(it->first);
+                ++it;
+            }
+        }
+    } else {
+        for (auto& [peer, q] : g_out_q)
+            peers.push_back(peer);
+    }
+    for (uint8_t peer : peers)
+        drain_out_peer(peer);
+}
+
+static void queue_bundle(uint8_t peer, uint8_t owner, uint32_t shared, const std::vector<uint8_t>& data)
+{
+    auto& q = g_out_q[peer];
+    for (const auto& e : q)
+        if (e.is_bundle && e.shared == shared)
+            return;
+    if (q.size() >= 128)
+        return;
+    q.push_back({true, owner, 0, shared, data});
+}
+
+static void queue_row(uint8_t peer, uint8_t kind, uint8_t pid, const std::vector<uint8_t>& bytes)
+{
+    auto& q = g_out_q[peer];
+    if (q.empty()) {
+        send_row(peer, kind, pid, bytes);
+        return;
+    }
+    if (q.size() < 160)
+        q.push_back({false, pid, kind, 0, bytes});
+}
+
+static void broadcast_row_ordered(uint8_t kind, uint8_t pid, const std::vector<uint8_t>& bytes)
+{
+    for (auto& p : S->players())
+        if (p.id != 0)
+            queue_row(p.id, kind, pid, bytes);
+}
+
 // the owner: its bundles, then its row (after the host's kStored answer)
 static void own_tick(double now)
 {
@@ -500,7 +600,7 @@ static void own_tick(double now)
             f.shared = sh;
         }
         if (!g_own_bundles_sent.count(f.shared)) {
-            send_bundle(0, S->my_id(), f.shared, g_own_bundles[f.shared]);
+            queue_bundle(0, S->my_id(), f.shared, g_own_bundles[f.shared]);
             g_own_bundles_sent.insert(f.shared);
         }
     };
@@ -511,12 +611,13 @@ static void own_tick(double now)
         it = it->second.set() ? std::next(it) : g_own.designs.erase(it);
     }
     std::vector<uint8_t> bytes = encode(g_own);
-    if (g_own_sent_any && bytes == g_own_sent)
-        return;
-    send_row(0, kRow, S->my_id(), bytes);
-    g_own_sent = bytes;
-    g_own_sent_any = true;
-    g_rows_out++;
+    if (!g_own_sent_any || bytes != g_own_sent) {
+        queue_row(0, kRow, S->my_id(), bytes);
+        g_own_sent = bytes;
+        g_own_sent_any = true;
+        g_rows_out++;
+    }
+    drain_out_peer(0);
 }
 
 // the host: a row changed: into the store (its memory; the file is written after the game's next save)
@@ -600,7 +701,7 @@ static void host_tick()
         auto it = g_row_sent.find(pid);
         if (it != g_row_sent.end() && it->second == bytes)
             continue;
-        send_row(-1, kRow, pid, bytes);
+        broadcast_row_ordered(kRow, pid, bytes);
         g_row_sent[pid] = bytes;
         g_rows_out++;
     }
@@ -610,7 +711,7 @@ static void host_tick()
         for (auto& [pid, sent] : g_row_sent) {
             if (sent.empty() || g_rows.count(pid) || !here.count(pid))
                 continue;
-            send_row(-1, kRow, pid, {});
+            broadcast_row_ordered(kRow, pid, {});
             sent.clear();
             g_rows_out++;
             g_rows_cleared_out++;
@@ -622,6 +723,7 @@ void on_player_join(uint8_t id)
 {
     if (!g_line_fix || !is_host() || id == 0)
         return;
+    g_out_q.erase(id);
     // the bundles of every row first (reliable, in order), then the rows: the newcomer can resolve each key it gets
     std::set<uint32_t> sent;
     for (auto& [pid, row] : g_rows) {
@@ -630,14 +732,15 @@ void on_player_join(uint8_t id)
         auto out = [&](const Ref& f) {
             auto b = f.shared ? g_bundles.find(f.shared) : g_bundles.end();
             if (b != g_bundles.end() && sent.insert(f.shared).second)
-                send_bundle(id, b->second.owner, f.shared, b->second.data);
+                queue_bundle(id, b->second.owner, f.shared, b->second.data);
         };
         out(row.tribe);
         out(row.civ);
         for (auto& [d, f] : row.designs)
             out(f);
-        send_row(id, kRow, pid, encode(resolved(row, host_known)));
+        queue_row(id, kRow, pid, encode(resolved(row, host_known)));
     }
+    drain_out_peer(id);
 }
 
 // the host keeps only the bundles some row names
@@ -695,8 +798,10 @@ static void take_bundle(uint8_t from, net::Reader& r)
     }
     if (is_host() && g_reg.count(shared)) { // (one the host cannot build goes nowhere: its rows go out without it)
         for (auto& p : S->players())
-            if (p.id != 0 && p.id != owner)
-                send_bundle(p.id, owner, shared, data);
+            if (p.id != 0 && p.id != owner) {
+                queue_bundle(p.id, owner, shared, data);
+                drain_out_peer(p.id);
+            }
         g_bundles[shared] = {owner, std::move(data)};
         unsigned mine = 0;
         for (auto& [sh, b] : g_bundles)
@@ -822,6 +927,7 @@ void tick(double now)
     if (g_line_fix && S->connected()) {
         own_tick(now);
         host_tick();
+        drain_out_q();
     }
     resolve_tick(now, false);
 }
@@ -844,11 +950,12 @@ static void session_reset()
     g_reg_by.clear();
     g_seen_at.clear();
     g_reg_failed.clear();
+    g_out_q.clear();
     g_res_next = 0; // (g_res stays: the next tick sees every line go and tells the packages)
 }
 SESSION_STATE("species.line", nullptr, session_reset, []() -> size_t {
     return g_rows.size() + g_own_bundles.size() + g_bundles.size() + g_offered.size() + g_rx.size() +
-           (g_own.empty() ? 0 : 1);
+           g_out_q.size() + (g_own.empty() ? 0 : 1);
 });
 PLAYER_STATE("species.line", [](uint8_t id) {
         g_rows.erase(id);
@@ -857,6 +964,7 @@ PLAYER_STATE("species.line", [](uint8_t id) {
         g_rx.erase(id);
         g_reg_by.erase(id);
         g_seen_at.erase(id);
+        g_out_q.erase(id);
         host_prune();
         g_res_next = 0;
     },

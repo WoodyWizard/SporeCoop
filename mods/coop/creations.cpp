@@ -733,6 +733,9 @@ constexpr size_t kMaxDescBytes = 256u << 10;      // per bundle
 static bool g_design_descs_fix = true;
 COOP_FIX("content.design_lookalike", "BUG-0725", g_design_descs_fix, "creations: a part a host's vehicle, building or ship design names and this game lacks is shown as the most similar part this game has (the design's part descriptions go with it), not as one fixed part");
 std::map<uint32_t, std::vector<uint8_t>> g_rx_descs; // part id -> its sender's description (this session)
+static size_t g_rx_descs_bytes = 0;                  // BUG-1746: total bytes stored in g_rx_descs
+constexpr size_t kMaxPartDescEntry = 16384u;         // BUG-1746: matches sender cap at add_part_descs
+constexpr size_t kMaxRxDescBytes = 4u << 20;         // BUG-1746: 4 MiB total cap per session
 // BUG-0726: a model with a part this game lacks was refused for a caller that cannot pass another key to the game
 // (a building: cCity::SetBuildingModel reads the civ's design key itself) and the host's building was left out of
 // the guest's city. Since BUG-0469 (review) the copy with the substitutes answers the model's OWN key (above every
@@ -955,10 +958,18 @@ static std::map<uint32_t, std::vector<uint8_t>> take_part_descs(std::vector<dbpf
     std::map<uint32_t, std::vector<uint8_t>> out;
     for (auto it = recs.begin(); it != recs.end();) {
         if (it->key.group == kPartDescGroup) {
-            if (it->key.type == kPartProp && g_rx_descs.size() < 4096)
-                g_rx_descs[it->key.instance] = it->data; // BUG-0725: for every model of the session
-            if (it->key.type == kPartProp && out.size() < 512)
-                out[it->key.instance] = std::move(it->data);
+            if (it->key.type == kPartProp && it->data.size() <= kMaxPartDescEntry) {
+                // BUG-1746: cap per-entry size (16 KiB) and total session bytes (4 MiB)
+                auto cur = g_rx_descs.find(it->key.instance);
+                size_t old_sz = cur == g_rx_descs.end() ? 0 : cur->second.size();
+                if ((cur != g_rx_descs.end() || g_rx_descs.size() < 4096) &&
+                    g_rx_descs_bytes - old_sz + it->data.size() <= kMaxRxDescBytes) {
+                    g_rx_descs_bytes = g_rx_descs_bytes - old_sz + it->data.size();
+                    g_rx_descs[it->key.instance] = it->data; // BUG-0725: for every model of the session
+                }
+                if (out.size() < 512)
+                    out[it->key.instance] = std::move(it->data);
+            }
             g_desc_in++;
             it = recs.erase(it);
         } else
@@ -1966,6 +1977,9 @@ static void keep_records(uint32_t inst, const std::vector<dbpf::Record>& recs)
 void* package_for(std::wstring path, const std::vector<dbpf::Record>& recs, int priority,
                          std::wstring* used)
 {
+    // BUG-1746: never write or register a 0-record DBPF package
+    if (recs.empty())
+        return nullptr;
     auto it = g_pkgs.find(path);
     if (it != g_pkgs.end()) {
         if (used)
@@ -2662,23 +2676,147 @@ static bool collect_species_bundle(const Key& k, Bundle& b)
     return ok;
 }
 
+// BUG-1745: per-peer rate limit, short negative-lookup cache around records_from_game, and paced bundle queue
+struct PacedBundle {
+    uint8_t owner = 0;
+    uint8_t kind = 0;
+    uint32_t id = 0;
+    std::vector<uint8_t> data;
+};
+static std::map<uint8_t, std::deque<PacedBundle>> g_bundle_out_q;
+static std::map<uint8_t, std::map<uint32_t, double>> g_world_species_sent; // guest -> instance -> last send time
+static std::map<std::tuple<uint32_t, uint32_t, uint32_t>, double> g_neg_lookup;
+static std::map<uint8_t, std::pair<double, unsigned>> g_ask_rate;
+constexpr double kDesignResendCooldown = 25.0; // BUG-1745: > guest 5 s retry, stops WAN re-blast storms
+constexpr double kNegLookupTtl = 4.0;          // BUG-1745: < guest 5 s retry, stops main-thread DBPF scan storms
+constexpr unsigned kMaxAsksPerSec = 16;
+
+static bool ask_rate_allow(uint8_t peer)
+{
+    double now = H ? H->time_seconds() : 0.0;
+    auto& st = g_ask_rate[peer];
+    if (now - st.first >= 1.0) {
+        st.first = now;
+        st.second = 0;
+    }
+    return ++st.second <= kMaxAsksPerSec;
+}
+
+static bool neg_lookup_cached(const Key& k)
+{
+    double now = H ? H->time_seconds() : 0.0;
+    auto it = g_neg_lookup.find({k.instance, k.type, k.group});
+    if (it == g_neg_lookup.end())
+        return false;
+    if (now - it->second < kNegLookupTtl)
+        return true;
+    g_neg_lookup.erase(it);
+    return false;
+}
+
+static void note_neg_lookup(const Key& k)
+{
+    double now = H ? H->time_seconds() : 0.0;
+    if (g_neg_lookup.size() >= 256)
+        g_neg_lookup.erase(g_neg_lookup.begin());
+    g_neg_lookup[{k.instance, k.type, k.group}] = now;
+}
+
+static void drain_bundle_out_peer(uint8_t peer)
+{
+    if (!is_host() || !C.sess || !C.sess->connected())
+        return;
+    auto it = g_bundle_out_q.find(peer);
+    if (it == g_bundle_out_q.end())
+        return;
+    auto& q = it->second;
+    const size_t win = share_logic::species_pace_window(C.sess->rtt_of(peer));
+    int sent = 0;
+    while (!q.empty() && sent < share_logic::kSpeciesTickBundles && C.sess->pending_to(peer) < win) {
+        PacedBundle item = std::move(q.front());
+        q.pop_front();
+        send_bundle(peer, item.owner, (Kind)item.kind, item.id, item.data);
+        sent++;
+    }
+    if (q.empty())
+        g_bundle_out_q.erase(it);
+}
+
+static void drain_bundle_out_q()
+{
+    if (g_bundle_out_q.empty())
+        return;
+    if (!is_host() || !C.sess || !C.sess->connected()) {
+        g_bundle_out_q.clear();
+        return;
+    }
+    auto players = C.sess->players();
+    auto here = [&](uint8_t id) {
+        for (const auto& p : players)
+            if (p.id == id)
+                return true;
+        return false;
+    };
+    std::vector<uint8_t> peers;
+    for (auto it = g_bundle_out_q.begin(); it != g_bundle_out_q.end();) {
+        if (!here(it->first))
+            it = g_bundle_out_q.erase(it);
+        else {
+            peers.push_back(it->first);
+            ++it;
+        }
+    }
+    for (uint8_t peer : peers)
+        drain_bundle_out_peer(peer);
+}
+
+static void queue_paced_bundle(uint8_t peer, uint8_t owner, Kind kind, uint32_t id, const std::vector<uint8_t>& data)
+{
+    if (!is_host() || peer == 0 || data.empty())
+        return;
+    auto& q = g_bundle_out_q[peer];
+    for (auto& e : q) {
+        if (e.owner == owner && e.kind == (uint8_t)kind && e.id == id) {
+            e.data = data;
+            drain_bundle_out_peer(peer);
+            return;
+        }
+    }
+    if (q.size() >= 128)
+        return;
+    q.push_back({owner, (uint8_t)kind, id, data});
+    drain_bundle_out_peer(peer);
+}
+
 // host: a guest asks for a species of our world
 static void serve_species(uint8_t guest, uint32_t instance)
 {
+    if (!instance || !ask_rate_allow(guest))
+        return;
+    double now = H ? H->time_seconds() : 0.0;
+    auto& sent_map = g_world_species_sent[guest];
+    if (auto sit = sent_map.find(instance); sit != sent_map.end() && now - sit->second < kDesignResendCooldown)
+        return;
     Key k{instance, kInfo[kCreature].type, kInfo[kCreature].group};
+    if (neg_lookup_cached(k))
+        return;
     if (in_my_creations(k) && !g_own_sent[guest].count(instance)) {
         host_species_out(guest, k);
-        if (g_own_sent[guest].count(instance))
+        if (g_own_sent[guest].count(instance)) {
+            sent_map[instance] = now;
             return;
+        }
     }
     Bundle b;
     if (!collect_species_bundle(k, b)) {
+        note_neg_lookup(k);
         g_species_missing++;
         H->log(M, SK_WARN, "creations: player %u asks for species %08X: not found here", guest, instance);
         return;
     }
+    sent_map[instance] = now;
     std::vector<uint8_t> data = pack(b);
-    send_bundle(guest, 0, (Kind)kWorldSpecies, instance, data);
+    queue_paced_bundle(guest, 0, (Kind)kWorldSpecies, instance, data);
     g_species_sent++;
     H->log(M, SK_INFO, "creations: species %08X (%u records, %u bytes) to player %u", instance, (unsigned)b.recs.size(),
            (unsigned)data.size(), guest);
@@ -3163,10 +3301,22 @@ static void apply_own_species(const std::vector<uint8_t>& data)
         g_last_error = "cannot write a species package";
         return;
     }
+    // BUG-1746: Save & Replace on Host sends a new content hash (ours) for the same b.key.instance;
+    // erase the stale g_unmap[old_ours] and drop the old g_species_db package so the replacement takes effect.
+    bool replaced = (it != g_remap.end() && it->second != ours);
+    if (replaced) {
+        g_unmap.erase(it->second);
+        if (auto dit = g_species_db.find(b.key.instance); dit != g_species_db.end()) {
+            if (dit->second)
+                drop_package(dit->second);
+            g_species_db.erase(dit);
+        }
+    }
     // a guest that has nothing under the host's key gets the host's records there too (as for an
     // unknown species, apply_species): whatever still names the species by that key finds it
-    if (!key_exists(b.key) && !g_species_db.count(b.key.instance)) {
-        std::wstring kp = g_dir + L"\\species_" + std::to_wstring(b.key.instance) + L".package";
+    if ((replaced || !key_exists(b.key)) && !g_species_db.count(b.key.instance)) {
+        std::wstring kp = g_dir + L"\\species_" + std::to_wstring(b.key.instance) +
+                          (replaced ? L"_" + std::to_wstring(ours) : L"") + L".package";
         if (void* db = package_for(kp, b.recs, kPrioWorld))
             g_species_db[b.key.instance] = db;
     }
@@ -3205,7 +3355,7 @@ struct DesignState {
     uint32_t ours = 0;        // the key of ours its records are registered under
 };
 static std::map<std::pair<uint8_t, uint32_t>, DesignState> g_designs; // guest: (model kind, instance)
-static std::map<uint8_t, std::set<std::pair<uint8_t, uint32_t>>> g_design_sent; // host: guest -> answered
+static std::map<uint8_t, std::map<std::pair<uint8_t, uint32_t>, double>> g_design_sent; // host: guest -> (kind,inst) -> sent_at (BUG-1745)
 // BUG-0422: designs answered to a departed guest were not sent again to a newcomer under its id
 PLAYER_STATE("creations.designs", [](uint8_t id) { g_design_sent.erase(id); },
              [](uint8_t id) -> size_t { auto it = g_design_sent.find(id); return it == g_design_sent.end() ? 0 : it->second.size(); });
@@ -3261,9 +3411,19 @@ Key host_design(const Key& k, ModelKind kind, bool* pending)
 // host: a guest asks for a design key its mirrors need
 static void serve_design(uint8_t guest, uint32_t inst, uint32_t kind)
 {
-    if (kind >= kMkKinds || !inst)
+    if (kind >= kMkKinds || !inst || !ask_rate_allow(guest))
         return;
+    double now = H ? H->time_seconds() : 0.0;
+    auto dk = std::make_pair((uint8_t)kind, inst);
+    // BUG-1745: actually consult g_design_sent[guest] with a cooldown so 5 s kAskDesign retries on WAN
+    // never re-read disk and re-blast in-flight bundles into rel_out_
+    if (auto git = g_design_sent.find(guest); git != g_design_sent.end()) {
+        if (auto dit = git->second.find(dk); dit != git->second.end() && now - dit->second < kDesignResendCooldown)
+            return;
+    }
     Key k{inst, kModelInfo[kind].type, kModelInfo[kind].group};
+    if (neg_lookup_cached(k))
+        return;
     std::wstring loc;
     bool have_loc = record_db_location(k, loc);
     bool mine = in_my_creations(k);
@@ -3271,7 +3431,7 @@ static void serve_design(uint8_t guest, uint32_t inst, uint32_t kind)
     // skip base-game premades (Spore_Content, Spore_EP1_Content, etc.) every install already has.
     bool sendable = mine || (have_loc && !is_base_game_package(loc));
     if (!sendable) {
-        g_design_sent[guest].insert({(uint8_t)kind, inst});
+        g_design_sent[guest][dk] = now;
         net::Writer w;
         w.u8(0);
         w.u8(kDesignNotOwn);
@@ -3285,15 +3445,16 @@ static void serve_design(uint8_t guest, uint32_t inst, uint32_t kind)
     Bundle b;
     b.key = k;
     if (!records_from_game(k, b.recs) || b.recs.empty()) {
+        note_neg_lookup(k);
         // Disk flush race: in_my_creations / Pollination not flushed to disk yet. Do not send permanent kDesignNotOwn;
-        // the guest's 5 s retry in host_design() will ask again cleanly.
+        // the guest's 5 s retry in host_design() will ask again cleanly once kNegLookupTtl (4 s) expires.
         H->log(M, SK_INFO, "creations: %s design %08X is not on disk yet: will retry on next ask",
                kModelInfo[kind].name, inst);
         return;
     }
-    g_design_sent[guest].insert({(uint8_t)kind, inst});
+    g_design_sent[guest][dk] = now;
     std::vector<uint8_t> data = pack(b);
-    send_bundle(guest, (uint8_t)kind, (Kind)kOwnDesign, inst, data);
+    queue_paced_bundle(guest, (uint8_t)kind, (Kind)kOwnDesign, inst, data);
     g_design_out++;
     H->log(M, SK_INFO, "creations: own %s design %08X (%u records, %u bytes) to player %u", kModelInfo[kind].name, inst,
            (unsigned)b.recs.size(), (unsigned)data.size(), guest);
@@ -3320,6 +3481,10 @@ static void apply_own_design(uint8_t kind, const std::vector<uint8_t>& data)
         recs.push_back(r);
         recs.back().key.instance = ours;
         patch_meta_instance(recs.back(), b.key.instance, ours);
+    }
+    if (recs.empty()) {
+        d.not_own = true;
+        return;
     }
     std::wstring path = g_dir + L"\\own_design_" + std::to_wstring(ours) + L".package";
     if (!package_for(path, recs, kPrioWorld)) {
@@ -3941,6 +4106,12 @@ static bool g_ufo_was_in_space = false;
 static bool g_ufo_in_editor = false;
 static bool g_ufo_adopt_after_editor = false;
 static bool g_ufo_restore_orig = false;
+static bool g_ufo_guest_together = false; // BUG-1746: captured at apply time because on_session_end runs after g_sess.leave()
+
+static bool ufo_is_guest_together()
+{
+    return C.sess && C.sess->role() == net::Role::Client && !spaceext::rivals() && !spacerivals::active();
+}
 
 static void ufo_apply_task(void*)
 {
@@ -3956,6 +4127,7 @@ static void ufo_apply_task(void*)
     Key cur = ufo_key();
     if (cur == g_ufo_apply_want) {
         g_ufo_applied = restore ? Key{} : g_ufo_apply_want;
+        g_ufo_guest_together = !restore && ufo_is_guest_together();
         return;
     }
     if (!restore && !g_ufo_orig_read && cur.instance) {
@@ -3968,6 +4140,7 @@ static void ufo_apply_task(void*)
     else
         memcpy(emp + 0xB8, rk, 12);
     g_ufo_applied = restore ? Key{} : g_ufo_apply_want;
+    g_ufo_guest_together = !restore && ufo_is_guest_together();
     H->log(M, SK_INFO, "creations: %s spaceship %08X/%08X/%08X on cEmpire::mUFOKey (orig %08X)",
            restore ? "restored original" : "applied chosen", g_ufo_apply_want.instance, g_ufo_apply_want.type,
            g_ufo_apply_want.group, g_ufo_orig.instance);
@@ -4051,6 +4224,7 @@ static void apply_own_ufo(double now)
         return;
     if (cur == want) {
         g_ufo_applied = want;
+        g_ufo_guest_together = ufo_is_guest_together();
         return;
     }
     g_ufo_apply_want = want;
@@ -4064,8 +4238,7 @@ static void ufo_save_start()
     if (!g_ufo_applied.instance || !g_ufo_orig.instance || g_ufo_applied == g_ufo_orig)
         return;
     bool remapped = (g_ufo_applied.instance & 0xFF000000u) == 0x7C000000u;
-    bool guest_together = C.sess && C.sess->role() == net::Role::Client &&
-                          !spaceext::rivals() && !spacerivals::active();
+    bool guest_together = g_ufo_guest_together || ufo_is_guest_together();
     if (!remapped && !guest_together)
         return;
     uint8_t* emp = player_empire();
@@ -4292,6 +4465,11 @@ static bool adopt_after_editor(double now)
             if (hash_changed) {
                 g_sent_id[g_adopt_kind] = 0;
                 g_last_check = 0;
+                // BUG-1746: invalidate host per-peer send caches so Save & Replace re-syncs
+                for (auto& [pid, sent] : g_own_sent)
+                    sent.erase(a.instance);
+                for (auto& [pid, sent] : g_world_species_sent)
+                    sent.erase(a.instance);
                 H->log(M, SK_INFO, "creations: host replaced %s %08X in editor: re-sharing",
                        kInfo[g_adopt_kind].name, a.instance);
             }
@@ -4433,6 +4611,7 @@ void tick(double now)
     if (!C.sess || !C.sess->connected())
         return;
     drain_world_species_q(); // BUG-1704: pace world_species_out against reliable send window
+    drain_bundle_out_q();    // BUG-1745: pace join/relay/design/species bundles against reliable send window
     bool adopting = adopt_after_editor(now);
     late_tick(now); // BUG-1289
     if (!adopting)
@@ -4474,9 +4653,10 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     }
     if (r.ok() && kind == kKindPeerSpeciesAsk) {
         Key k{id, total ? total : kInfo[kCreature].type, off ? off : kInfo[kCreature].group};
-        if (id && is_crt(k)) {
+        if (id && is_crt(k) && (!is_host() || ask_rate_allow(from))) {
             if (is_host()) {
-                if (owner == from && !serve_peer_species(from, k)) {
+                if (owner == from && !neg_lookup_cached(k) && !serve_peer_species(from, k)) {
+                    note_neg_lookup(k);
                     net::Writer w;
                     w.u8(owner);
                     w.u8(kKindPeerSpeciesAsk);
@@ -4574,17 +4754,17 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         if (is_host()) {
             for (auto& p : C.sess->players())
                 if (p.id != 0 && p.id != owner)
-                    send_bundle(p.id, owner, (Kind)kKindPeerSpecies, id, data);
+                    queue_paced_bundle(p.id, owner, (Kind)kKindPeerSpecies, id, data);
         }
         if (owner != C.sess->my_id())
             apply_peer_species(data);
         return;
     }
-    if (is_host()) { // keep it for players joining later and pass it on
+    if (is_host()) { // keep it for players joining later and pass it on (paced, BUG-1745)
         g_store[{owner, kind}] = data;
         for (auto& p : C.sess->players())
             if (p.id != 0 && p.id != owner)
-                send_bundle(p.id, owner, (Kind)kind, id, data);
+                queue_paced_bundle(p.id, owner, (Kind)kind, id, data);
     }
     apply(owner, (Kind)kind, id, data);
 }
@@ -4595,11 +4775,14 @@ void on_player_join(uint8_t id)
         return;
     g_own_sent.erase(id); // a new guest under this id: it has none of our creations yet
     g_world_species_q.erase(id); // BUG-1704
+    g_bundle_out_q.erase(id);    // BUG-1745
+    g_world_species_sent.erase(id);
+    g_ask_rate.erase(id);
     g_design_sent.erase(id);
     lineage_cells::on_player_join(id); // BUG-1477
     for (auto& [ok, data] : g_store)
         if (ok.first != id)
-            send_bundle(id, ok.first, (Kind)ok.second, fnv(data.data(), data.size()), data);
+            queue_paced_bundle(id, ok.first, (Kind)ok.second, fnv(data.data(), data.size()), data);
     captain_join(id); // BUG-1279, BUG-1262
     library_join(id); // BUG-0873
 }
@@ -4624,6 +4807,10 @@ void on_player_leave(uint8_t id)
     owned(g_applied);
     g_own_sent.erase(id);
     g_world_species_q.erase(id); // BUG-1704
+    g_bundle_out_q.erase(id);    // BUG-1745
+    g_world_species_sent.erase(id);
+    g_ask_rate.erase(id);
+    g_design_sent.erase(id);
     captain_leave(id); // BUG-1279, BUG-1262 (a partner's captain goes with it)
     library_leave(id); // BUG-0873
 }
@@ -4658,6 +4845,8 @@ void on_session_end()
             drop_package(db);
     g_line_pkgs.clear();
     g_part_desc_cache.clear();
+    g_rx_descs.clear(); // BUG-1746: do not leak peer part descriptions across sessions
+    g_rx_descs_bytes = 0;
     g_model_use.clear();
     g_model_logged.clear();
     g_line_orig_to_shared.clear();
@@ -4667,6 +4856,10 @@ void on_session_end()
     g_world_missing.clear();
     g_own_sent.clear();
     g_world_species_q.clear(); // BUG-1704
+    g_bundle_out_q.clear();    // BUG-1745
+    g_world_species_sent.clear();
+    g_neg_lookup.clear();
+    g_ask_rate.clear();
     alias_restore(); // BUG-0200 (before the remap goes)
     g_remap.clear(); // (their packages stay registered: the same world may come back)
     g_designs.clear(); // BUG-0647 (the next host's designs are other creations under the same ids)
@@ -4694,9 +4887,8 @@ void on_session_end()
     g_adopt_until = 0;
     if (g_ufo_applied.instance && g_ufo_orig.instance && !(g_ufo_applied == g_ufo_orig)) {
         bool remapped = (g_ufo_applied.instance & 0xFF000000u) == 0x7C000000u;
-        bool guest_together = C.sess && C.sess->role() == net::Role::Client &&
-                              !spaceext::rivals() && !spacerivals::active();
-        if (remapped || guest_together) {
+        // BUG-1746: use flag captured at apply time because g_sess.leave() already reset role to None
+        if (remapped || g_ufo_guest_together) {
             if (uint8_t* emp = player_empire(); emp && ufo_key() == g_ufo_applied) {
                 uint32_t rk[3] = {g_ufo_orig.instance, g_ufo_orig.type, g_ufo_orig.group};
                 memcpy(emp + 0xB8, rk, 12);
@@ -4714,6 +4906,7 @@ void on_session_end()
     g_ufo_in_editor = false;
     g_ufo_adopt_after_editor = false;
     g_ufo_restore_orig = false;
+    g_ufo_guest_together = false;
 }
 // BUG-1289: a choice made outside a world waits for the world of this session only
 static void late_reset()
@@ -5050,6 +5243,10 @@ Key line_register(const std::vector<uint8_t>& bundle, uint32_t shared, const std
         dbpf::Record& n = recs.back();
         n.key.instance = shared;
         patch_meta_instance(n, b.key.instance, shared);
+    }
+    if (recs.empty()) {
+        g_line_refused++;
+        return {};
     }
     std::wstring path = g_dir + L"\\line_" + std::to_wstring(shared) + L".package";
     void* db = package_for(path, recs, kPrioPlayer);

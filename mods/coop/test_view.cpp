@@ -49,16 +49,20 @@ static void* viewer()
 
 static float* cam_of(void* v)
 {
-    float* c = v ? *(float**)((uint8_t*)v + 0x170) : nullptr;
-    return c && !IsBadReadPtr(c, 0x88) ? c : nullptr;
+    if (!v || !skg::readable(v, 0x174))
+        return nullptr;
+    float* c = *(float**)((uint8_t*)v + 0x170);
+    return c && skg::readable(c, 0x88) ? c : nullptr;
 }
 
-static void norm(float* a)
+static bool norm(float* a)
 {
     float l = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
-    if (l > 1e-6f)
-        for (int i = 0; i < 3; i++)
-            a[i] /= l;
+    if (!(l > 1e-6f))
+        return false;
+    for (int i = 0; i < 3; i++)
+        a[i] /= l;
+    return true;
 }
 
 static void cross(const float* a, const float* b, float* o)
@@ -84,16 +88,30 @@ static bool apply()
         return false;
     float* m = (float*)v; // camera-to-world: rows right, forward, up, position (sporekit gamehooks.cpp)
     float f[3] = {g_at[0] - g_eye[0], g_at[1] - g_eye[1], g_at[2] - g_eye[2]};
-    norm(f);
+    if (!norm(f))
+        return false; // BUG-1762: eye == at would produce a zero rotation matrix
     float up[3] = {g_up[0], g_up[1], g_up[2]};
-    if (!g_up_set) { // on a planet: away from its centre at the eye
+    if (!g_up_set) // on a planet: away from its centre at the eye
         memcpy(up, g_eye, sizeof up);
-        norm(up);
+    if (!norm(up)) {
+        up[0] = 0.f;
+        up[1] = 0.f;
+        up[2] = 1.f;
     }
     float r[3], u[3];
     cross(f, up, r);
-    norm(r);
+    if (!norm(r)) { // BUG-1762: f parallel to up; pick an orthogonal fallback up vector
+        float alt[3] = {0.f, 0.f, 1.f};
+        if (std::fabs(f[2]) >= 0.9f) {
+            alt[1] = 1.f;
+            alt[2] = 0.f;
+        }
+        cross(f, alt, r);
+        if (!norm(r))
+            return false;
+    }
     cross(r, f, u);
+    norm(u);
     if (det_rows(m) < 0) // the game's own rows are left-handed: the same handedness for ours
         for (float& x : r)
             x = -x;

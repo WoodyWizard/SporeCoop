@@ -26,8 +26,48 @@
 /* tests (BUG-0150): 0 = the old behaviour (the list is deleted whatever the swaps did) */
 static int sc_pending_keep_failed = 1;
 
+/* append unsigned integer in base 10 to dst (no CRT: kernel32-only loader) */
+static void sc_append_u32(wchar_t *dst, DWORD v)
+{
+    wchar_t rev[16];
+    int n = 0, len = lstrlenW(dst);
+    do {
+        rev[n++] = (wchar_t)(L'0' + (v % 10));
+        v /= 10;
+    } while (v && n < 16);
+    while (n > 0)
+        dst[len++] = rev[--n];
+    dst[len] = 0;
+}
+
+/* pick <target>.sporecoop-old when free/deletable, else <target>.<pid>-<n>.sporecoop-old (BUG-1763) */
+static void sc_pick_old_path(const wchar_t *target, wchar_t *old_out)
+{
+    static DWORD counter = 0;
+    DWORD pid;
+    int tries;
+    lstrcpyW(old_out, target);
+    lstrcatW(old_out, SC_OLD_SUFFIX);
+    if (GetFileAttributesW(old_out) == INVALID_FILE_ATTRIBUTES || DeleteFileW(old_out))
+        return;
+    pid = GetCurrentProcessId();
+    for (tries = 0; tries < 256; tries++) {
+        counter++;
+        lstrcpyW(old_out, target);
+        lstrcatW(old_out, L".");
+        sc_append_u32(old_out, pid);
+        lstrcatW(old_out, L"-");
+        sc_append_u32(old_out, counter);
+        lstrcatW(old_out, SC_OLD_SUFFIX);
+        if (GetFileAttributesW(old_out) == INVALID_FILE_ATTRIBUTES)
+            return;
+    }
+    lstrcpyW(old_out, target);
+    lstrcatW(old_out, SC_OLD_SUFFIX);
+}
+
 /* applies the list in <root>\SporebinEP1\mods\sporecoop.pending; returns how many entries wait
- * for a later start (-1: no list) */
+ * for a later start (-1: no list or read error) */
 static int sc_apply_pending_unlocked(const wchar_t *root, int delete_old)
 {
     wchar_t list[MAX_PATH * 2];
@@ -35,7 +75,7 @@ static int sc_apply_pending_unlocked(const wchar_t *root, int delete_old)
     DWORD size, got = 0, kept_len = 0, written;
     char *buf, *kept, *line;
     int left = 0;
-    if (lstrlenW(root) > MAX_PATH)
+    if (!root || !*root || lstrlenW(root) > MAX_PATH)
         return -1;
     lstrcpyW(list, root);
     lstrcatW(list, L"\\SporebinEP1\\mods\\sporecoop.pending");
@@ -57,15 +97,19 @@ static int sc_apply_pending_unlocked(const wchar_t *root, int delete_old)
             HeapFree(GetProcessHeap(), 0, kept);
         return -1;
     }
-    if (!ReadFile(f, buf, size, &got, NULL))
-        got = 0;
+    if (size > 0 && (!ReadFile(f, buf, size, &got, NULL) || got != size)) {
+        CloseHandle(f);
+        HeapFree(GetProcessHeap(), 0, buf);
+        HeapFree(GetProcessHeap(), 0, kept);
+        return -1; /* BUG-1763: never delete sporecoop.pending on read failure or short read */
+    }
     CloseHandle(f);
     buf[got] = 0;
     line = buf;
     while (*line) {
         char *end = line, *p, c;
         int bad, k, waits = 0;
-        wchar_t target[MAX_PATH * 2], fresh[MAX_PATH * 2], old[MAX_PATH * 2];
+        wchar_t target[MAX_PATH * 2 + 64], fresh[MAX_PATH * 2 + 64], old[MAX_PATH * 2 + 64];
         while (*end && *end != '\n' && *end != '\r')
             end++;
         c = *end;
@@ -84,8 +128,7 @@ static int sc_apply_pending_unlocked(const wchar_t *root, int delete_old)
             target[k] = 0;
             lstrcpyW(fresh, target);
             lstrcatW(fresh, L".new");
-            lstrcpyW(old, target);
-            lstrcatW(old, SC_OLD_SUFFIX);
+            sc_pick_old_path(target, old);
             if (GetFileAttributesW(fresh) != INVALID_FILE_ATTRIBUTES) {
                 int had = GetFileAttributesW(target) != INVALID_FILE_ATTRIBUTES;
                 if (had && !MoveFileExW(target, old, MOVEFILE_REPLACE_EXISTING)) {
@@ -110,10 +153,24 @@ static int sc_apply_pending_unlocked(const wchar_t *root, int delete_old)
         line = end + 1;
     }
     if (left && sc_pending_keep_failed) {
-        f = CreateFileW(list, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        /* BUG-1763: rewrite sporecoop.pending atomically via temp file + rename */
+        wchar_t tmp[MAX_PATH * 2];
+        int wrote = 0;
+        lstrcpyW(tmp, list);
+        lstrcatW(tmp, L".sporecoop-tmp");
+        f = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
         if (f != INVALID_HANDLE_VALUE) {
-            WriteFile(f, kept, kept_len, &written, NULL);
+            if (WriteFile(f, kept, kept_len, &written, NULL) && written == kept_len) {
+                FlushFileBuffers(f);
+                wrote = 1;
+            }
             CloseHandle(f);
+            if (wrote) {
+                if (!MoveFileExW(tmp, list, MOVEFILE_REPLACE_EXISTING))
+                    DeleteFileW(tmp);
+            } else {
+                DeleteFileW(tmp);
+            }
         }
     } else {
         DeleteFileW(list);

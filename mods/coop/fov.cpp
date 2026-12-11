@@ -17,6 +17,7 @@
 #include <cstring>
 
 #include "fixes.h"
+#include "i18n.h"
 #include "mouse.h"
 #include "sporekit_game.hpp"
 
@@ -217,11 +218,11 @@ static void notify_step(int step)
 {
     if (!g_feed)
         return;
-    char b[64];
+    char b[128];
     if (step == 0)
-        snprintf(b, sizeof b, "Camera FOV: default");
+        snprintf(b, sizeof b, "%s", i18n::tr("Camera FOV: default"));
     else
-        snprintf(b, sizeof b, "Camera FOV: +%d deg (%d/%d)", (int)fov_logic::extra_deg(step), step,
+        snprintf(b, sizeof b, i18n::tr("Camera FOV: +%d deg (%d/%d)"), (int)fov_logic::extra_deg(step), step,
                  fov_logic::kMaxStep);
     g_feed(b);
 }

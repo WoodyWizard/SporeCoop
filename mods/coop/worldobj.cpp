@@ -798,6 +798,9 @@ static void tool_buy(uint8_t from, const net::Vec3& pos, uint32_t st)
         void* hit = nullptr;
         float best = 60.f;
     } q{type, tribe_rivals::active(), tribe_rivals::active() ? tribe_rivals::tribe_of_player(from) : nullptr, pos};
+    // BUG-1750: in Tribe Rivals, never match/relocate another tribe's tool if sender has no assigned tribe yet
+    if (q.riv && !q.want_tribe)
+        return;
     tribe::for_each_tool(
         q.riv,
         [](void* t, int tt, int, bool player, const net::Vec3& tp, void* u) {
@@ -2207,7 +2210,9 @@ static void on_snap(net::Reader& r, double now)
     net::Vec3 c{r.f32(), r.f32(), r.f32()};
     float rad = r.f32();
     uint8_t n = r.u8();
-    if (!r.ok() || k >= kKinds || n > g_kinds[k].max || !std::isfinite(rad) || rad < 0 || rad > 5000.f) // (Space vehicles: the whole planet, 2500 m)
+    if (!r.ok() || k >= kKinds || n > g_kinds[k].max ||
+        !std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.z) ||
+        !std::isfinite(rad) || rad < 0 || rad > 5000.f) // (Space vehicles: the whole planet, 2500 m)
         return;
     Snap s;
     s.c = c;
@@ -2225,6 +2230,8 @@ static void on_snap(net::Reader& r, double now)
             return;
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) || p.x * p.x + p.y * p.y + p.z * p.z > 1e8f)
             continue;
+        if (k < kKinds && g_kinds[k].aux && (!std::isfinite(aux.x) || !std::isfinite(aux.y) || !std::isfinite(aux.z)))
+            continue;
         s.objs[id] = {p, st, cls, aux};
     }
     Kind& K = g_kinds[k];
@@ -2241,10 +2248,11 @@ static void on_act(uint8_t from, net::Reader& r)
     uint32_t id = r.u32();
     net::Vec3 p{r.f32(), r.f32(), r.f32()};
     uint32_t now = r.u32();
-    if (!r.ok() || k >= kKinds)
+    if (!r.ok() || k >= kKinds || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
         return;
     Kind& K = g_kinds[k];
-    if (!kind_on(K) || !kind_in_stage(K, stage_bit()))
+    // BUG-1750: require sender to be in the host's world for BOTH existing-object actions and K.buy
+    if (!kind_on(K) || !kind_in_stage(K, stage_bit()) || (C.in_place && !C.in_place(from)))
         return;
     g_st[k].req_rx++;
     Items all;
@@ -2254,7 +2262,7 @@ static void on_act(uint8_t from, net::Reader& r)
         if (it.id == id && net::dist(it.pos, p) < K.tol * 4 + 5.f)
             hit = &it;
     if (!hit) {
-        if (id == 0 && K.buy && (!C.in_place || C.in_place(from)))
+        if (id == 0 && K.buy)
             K.buy(from, p, now); // a guest made one this game has not (BUG-0524)
         return; // gone already (eaten here too, or out of the game)
     }

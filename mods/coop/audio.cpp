@@ -47,6 +47,8 @@ static std::vector<Event> g_events;             // since the last mark (at most 
 static std::map<uint32_t, Event> g_playing;     // track -> its last play (removed by a stop)
 static uint32_t g_submits, g_plays, g_stops, g_dropped;
 static constexpr size_t kMax = 20000;
+static constexpr size_t kMaxPlaying = 4096;     // BUG-1762: cap active track map
+static uintptr_t g_img_lo, g_img_hi;            // BUG-1762: ASLR-safe game image range
 static bool g_on;
 // players' games: the hooks only pass through until a test asks (coop.audio), no stack scan or lock per command
 static volatile bool g_rec;
@@ -75,10 +77,16 @@ static void SK_THISCALL h_Begin(void* self, uint32_t cmd)
     t_cur = Cmd{};
     t_cur.cmd = cmd;
     // who asked: the first return addresses into the game's code on the stack (RE of the callers; no frame pointers)
+    // BUG-1762: bound stack walk to TEB StackBase and check against ASLR-aware game image range.
     const uint32_t* sp = (const uint32_t*)__builtin_frame_address(0);
+    const NT_TIB* tib = (const NT_TIB*)NtCurrentTeb();
+    uintptr_t stack_top = tib ? (uintptr_t)tib->StackBase : 0;
     for (int k = 0, f = 0; k < 96 && f < 4; k++) {
+        uintptr_t addr = (uintptr_t)(sp + k);
+        if (stack_top && (addr < (uintptr_t)sp || addr + sizeof(uint32_t) > stack_top))
+            break;
         uint32_t v = sp[k];
-        if (v > 0x401000 && v < 0x1300000)
+        if (g_img_lo && v > g_img_lo && v < g_img_hi)
             t_cur.from[f++] = v;
     }
     o_Begin(self, cmd);
@@ -130,7 +138,7 @@ static void SK_THISCALL h_Submit(void* self)
         g_events.push_back(e);
         if (c.cmd == kPlay) {
             g_plays++;
-            if (c.track)
+            if (c.track && (g_playing.size() < kMaxPlaying || g_playing.count(c.track)))
                 g_playing[c.track] = e;
         } else if (c.cmd == kStop) {
             g_stops++;
@@ -148,15 +156,32 @@ static bool install()
 {
     if (g_on)
         return true;
+    uintptr_t base = H ? H->image_base() : 0;
+    if (base) {
+        uintptr_t size = 0x1000000u;
+        if (skg::readable((const void*)base, sizeof(IMAGE_DOS_HEADER))) {
+            const auto* dos = (const IMAGE_DOS_HEADER*)base;
+            if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 && dos->e_lfanew < 0x1000 &&
+                skg::readable((const uint8_t*)base + dos->e_lfanew, sizeof(IMAGE_NT_HEADERS32))) {
+                const auto* nt = (const IMAGE_NT_HEADERS32*)((const uint8_t*)base + dos->e_lfanew);
+                if (nt->Signature == IMAGE_NT_SIGNATURE && nt->OptionalHeader.SizeOfImage > 0x1000)
+                    size = nt->OptionalHeader.SizeOfImage;
+            }
+        }
+        g_img_lo = base + 0x1000u;
+        g_img_hi = base + size;
+    }
     uintptr_t b = H->sym("SporeCoop::AudioSystem_BeginCommand"), i = H->sym("SporeCoop::AudioSystem_SetInt"),
               s = H->sym("SporeCoop::AudioSystem_Submit");
     if (!b || !i || !s)
         return false; // (a build without these symbols)
-    H->hook_create(M, (void*)b, (void*)h_Begin, (void**)&o_Begin);
-    H->hook_create(M, (void*)i, (void*)h_SetInt, (void**)&o_SetInt);
-    H->hook_create(M, (void*)s, (void*)h_Submit, (void**)&o_Submit);
+    if (H->hook_create(M, (void*)b, (void*)h_Begin, (void**)&o_Begin) != 0 ||
+        H->hook_create(M, (void*)i, (void*)h_SetInt, (void**)&o_SetInt) != 0 ||
+        H->hook_create(M, (void*)s, (void*)h_Submit, (void**)&o_Submit) != 0)
+        return false;
     if (uintptr_t f = H->sym("SporeCoop::AudioSystem_SetFloat"))
-        H->hook_create(M, (void*)f, (void*)h_SetFloat, (void**)&o_SetFloat);
+        if (H->hook_create(M, (void*)f, (void*)h_SetFloat, (void**)&o_SetFloat) != 0)
+            o_SetFloat = nullptr;
     g_on = true;
     return true;
 }

@@ -259,32 +259,39 @@ int UdpSocket::recv_from(Endpoint& from, void* buf, size_t cap)
 {
     if (fd_ == -1)
         return -1;
-    sockaddr_in a{};
-    socklen_t al = sizeof a;
+    // BUG-1743: retry boundedly on WSAECONNRESET (ICMP Port Unreachable) so one closed peer
+    // never stalls the rest of Session::update()'s datagram drain loop
+    for (int tries = 0; tries < 16; tries++) {
+        sockaddr_in a{};
+        socklen_t al = sizeof a;
 #ifdef _WIN32
-    int r = (int)recvfrom((decltype(socket(0, 0, 0)))fd_, (char*)buf, (int)cap, 0, (sockaddr*)&a, &al);
+        int r = (int)recvfrom((decltype(socket(0, 0, 0)))fd_, (char*)buf, (int)cap, 0, (sockaddr*)&a, &al);
 #else
-    // MSG_TRUNC: the real length of a datagram that did not fit (the native tests see what Windows reports)
-    int r = (int)recvfrom((decltype(socket(0, 0, 0)))fd_, (char*)buf, cap, MSG_TRUNC, (sockaddr*)&a, &al);
-    if (r > (int)cap)
-        return -2; // BUG-1007: as WSAEMSGSIZE below
+        // MSG_TRUNC: the real length of a datagram that did not fit (the native tests see what Windows reports)
+        int r = (int)recvfrom((decltype(socket(0, 0, 0)))fd_, (char*)buf, cap, MSG_TRUNC, (sockaddr*)&a, &al);
+        if (r > (int)cap)
+            return -2; // BUG-1007: as WSAEMSGSIZE below
 #endif
-    if (r < 0) {
+        if (r < 0) {
 #ifdef _WIN32
-        int e = WSAGetLastError();
-        if (e == WSAEWOULDBLOCK || e == WSAECONNRESET)
-            return 0;
-        if (e == WSAEMSGSIZE)
-            return -2; // BUG-1007: this datagram was too big for `buf` and is gone; the next ones are still there
+            int e = WSAGetLastError();
+            if (e == WSAECONNRESET)
+                continue;
+            if (e == WSAEWOULDBLOCK)
+                return 0;
+            if (e == WSAEMSGSIZE)
+                return -2; // BUG-1007: this datagram was too big for `buf` and is gone; the next ones are still there
 #else
-        if (errno == EAGAIN || errno == EWOULDBLOCK)
-            return 0;
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                return 0;
 #endif
-        return -1;
+            return -1;
+        }
+        from.ip = a.sin_addr.s_addr;
+        from.port = ntohs(a.sin_port);
+        return r;
     }
-    from.ip = a.sin_addr.s_addr;
-    from.port = ntohs(a.sin_port);
-    return r;
+    return 0;
 }
 
 bool UdpSocket::enable_broadcast()

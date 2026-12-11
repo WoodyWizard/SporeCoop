@@ -25,6 +25,7 @@
 #include "designs.h"
 #include "share_logic.h"
 #include "net/compat.h"
+#include "net/ipmask.h"
 #include "net/manifest.h"
 #include "recent_servers.h"
 
@@ -1002,11 +1003,14 @@ void setup_callbacks()
         coop_ui::session_event(true, ""); // BUG-0104: "Connecting to ..." ends here
     };
     g_sess.cb.disconnected = [](const std::string& why) {
-        support::on_disconnected(why);
+        // BUG-1760: never leak raw host/IP in support logs or streamer-mode Hide IP feed/chat on DNS failure
+        const std::string safe_why = net::redact_resolve_error(why);
+        support::on_disconnected(safe_why);
         rejoin::clear(net::g_fix.join_seen); // the session ended (BUG-0235); kept for this host and name (BUG-1001)
         settings::on_disconnect();
         sreport::on_disconnect();
-        std::string wtr = i18n::tr(why.c_str());
+        const std::string shown = coop_ui::mask_ip_now() ? safe_why : why;
+        std::string wtr = i18n::tr(shown.c_str());
         feed_kind(std::string(i18n::tr("Disconnected: ", "Отключено: ")) + wtr, "leave");
         coop_ui::session_event(false, wtr);
         chat_log(std::string("* ") + i18n::tr("disconnected: ", "отключено: ") + wtr);

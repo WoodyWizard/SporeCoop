@@ -136,6 +136,88 @@ inline std::string mask_ip_address(const std::string& raw)
     return std::string("***.***.***.***") + port;
 }
 
+// BUG-1760: Redact raw IP addresses and typed hostnames from error/status lines when streamer mode (Hide IP) is active.
+inline std::string redact_ip_error(const std::string& msg, const std::string& raw_addr = {})
+{
+    if (msg.empty())
+        return {};
+    std::string out = msg;
+    auto replace_all = [](std::string& s, const std::string& from, const std::string& to) {
+        if (from.empty())
+            return;
+        for (size_t pos = 0; (pos = s.find(from, pos)) != std::string::npos; pos += to.size())
+            s.replace(pos, from.size(), to);
+    };
+    if (!raw_addr.empty()) {
+        std::string trimmed = raw_addr;
+        while (!trimmed.empty() && std::isspace((unsigned char)trimmed.front()))
+            trimmed.erase(trimmed.begin());
+        while (!trimmed.empty() && std::isspace((unsigned char)trimmed.back()))
+            trimmed.pop_back();
+        if (!trimmed.empty()) {
+            replace_all(out, trimmed, mask_ip_address(trimmed));
+            std::string host = trimmed;
+            size_t colon = host.rfind(':');
+            size_t rbr = host.rfind(']');
+            if (colon != std::string::npos && (rbr == std::string::npos || colon > rbr))
+                host.resize(colon);
+            if (host.size() >= 2 && host.front() == '[' && host.back() == ']')
+                host = host.substr(1, host.size() - 2);
+            if (host.size() >= 2)
+                replace_all(out, host, "***.***.***.***");
+        }
+    }
+    // Redact "cannot resolve <host>" regardless of whether raw_addr was passed
+    const std::string pfx = "cannot resolve ";
+    for (size_t pos = 0; (pos = out.find(pfx, pos)) != std::string::npos;) {
+        size_t start = pos + pfx.size();
+        size_t end = start;
+        while (end < out.size() && !std::isspace((unsigned char)out[end]) && out[end] != ')' && out[end] != ',')
+            end++;
+        if (end > start) {
+            out.replace(start, end - start, "***.***.***.***");
+            pos = start + 15;
+        } else {
+            pos = start;
+        }
+    }
+    // Redact any literal IPv4 dotted-quad (preserving an optional :port suffix)
+    for (size_t i = 0; i < out.size();) {
+        if (!std::isdigit((unsigned char)out[i]) || (i > 0 && (std::isalnum((unsigned char)out[i - 1]) || out[i - 1] == '.'))) {
+            i++;
+            continue;
+        }
+        size_t p = i;
+        int octets = 0;
+        bool ok = true;
+        while (octets < 4) {
+            size_t d0 = p;
+            int val = 0;
+            while (p < out.size() && std::isdigit((unsigned char)out[p]) && p - d0 < 3)
+                val = val * 10 + (out[p++] - '0');
+            if (p == d0 || val > 255) {
+                ok = false;
+                break;
+            }
+            octets++;
+            if (octets < 4) {
+                if (p >= out.size() || out[p] != '.') {
+                    ok = false;
+                    break;
+                }
+                p++;
+            }
+        }
+        if (ok && (p == out.size() || (!std::isalnum((unsigned char)out[p]) && out[p] != '.'))) {
+            out.replace(i, p - i, "***.***.***.***");
+            i += 15;
+        } else {
+            i++;
+        }
+    }
+    return out;
+}
+
 struct Entry {
     const char* en;
     const char* ru;
@@ -672,14 +754,14 @@ inline const Entry kStrings[] = {
     {"the host started it", "хост запустил досрочно", "a szerver elindította", "el anfitrión lo inició", "房主已启动"},
     {"This city belongs to ", "Этот город принадлежит игроку ", "Ez a város hozzá tartozik: ", "Esta ciudad pertenece a ",
      "这座城市属于 "},
-    {" (owner can transfer it in F5)", " (владелец может передать его в F5)",
-     " (a tulajdonos átadhatja az F5 menüben)", " (el dueño puede transferirla en F5)",
-     " (所有者可在 F5 菜单中转让)"},
-    {"Dropped spice is local: use the Co-op menu (F5 -> Space) to gift spice to partners",
-     "Выброшенная пряность не видна напарникам: передавайте пряность через меню F5 -> Космос",
-     "A ledobott fűszer helyi: ajándékozz fűszert a partnereknek az F5 -> Űr menüből",
-     "La especia soltada es local: usa el menú F5 -> Espacio para regalarla a aliados",
-     "丢弃的香料仅本地可见: 请通过 F5 -> 太空 菜单向队友赠送香料"},
+    {" (owner can transfer it in F9)", " (владелец может передать его в F9)",
+     " (a tulajdonos átadhatja az F9 menüben)", " (el dueño puede transferirla en F9)",
+     " (所有者可在 F9 菜单中转让)"},
+    {"Dropped spice is local: use the Co-op menu (F9 -> Space) to gift spice to partners",
+     "Выброшенная пряность не видна напарникам: передавайте пряность через меню F9 -> Космос",
+     "A ledobott fűszer helyi: ajándékozz fűszert a partnereknek az F9 -> Űr menüből",
+     "La especia soltada es local: usa el menú F9 -> Espacio para regalarla a aliados",
+     "丢弃的香料仅本地可见: 请通过 F9 -> 太空 菜单向队友赠送香料"},
     // BUG-1691 / BUG-1692 / BUG-1694: Rivals events, errors, UI buttons, session/settings/jump notices
     {"alliance proposal already pending", "предложение союза уже отправлено", "a szövetségi ajánlat már függőben van",
      "la propuesta de alianza ya está pendiente", "结盟提议已在等待回复"},
@@ -738,12 +820,7 @@ inline const Entry kStrings[] = {
     {"-> Together", "-> Вместе", "-> Együtt", "-> Juntos", "-> 合作"},
     {"-> Rivals", "-> Соперники", "-> Rivális", "-> Rivales", "-> 对手"},
     {"Start war with", "Начать войну с", "Háború indítása:", "Iniciar guerra con", "向其宣战:"},
-    {"Declare war", "Объявить войну", "Hadüzenet", "Declarar guerra", "宣战"},
-    {"Propose ally", "Предложить союз", "Szövetség ajánlása", "Proponer alianza", "提议结盟"},
-    {"Break ally", "Разорвать союз", "Szövetség bontása", "Romper alianza", "解除盟约"},
-    {"Propose peace", "Предложить мир", "Béke ajánlása", "Proponer paz", "提议和平"},
     {"Alliance offer from", "Предложение союза от", "Szövetségi ajánlat:", "Oferta de alianza de", "结盟提议来自"},
-    {"Peace offer from", "Предложение мира от", "Békeajánlat:", "Oferta de paz de", "和平提议来自"},
     {"Decline alliance with", "Отклонить союз с", "Szövetség elutasítása:", "Rechazar alianza con", "拒绝结盟:"},
     {"Decline peace with", "Отклонить мир с", "Béke elutasítása:", "Rechazar paz con", "拒绝和平:"},
     {"cities", "гор.", "város", "ciud.", "城"},
@@ -850,6 +927,208 @@ inline const Entry kStrings[] = {
     {"nation allied", "союз с нацией", "nemzeti szövetség", "nación aliada", "国家结盟"},
     {"species allied", "союз с видом", "faj szövetség", "especie aliada", "物种结盟"},
     {"species extinct", "истребление вида", "faj kipusztítva", "especie extinta", "物种灭绝"},
+
+    // ---- BUG-1760 / BUG-1762: complete coop_ui, rivals, sreport, fov, diag, and parts localization ----
+    {"  (game cells: ", "  (клетки игры: ", "  (játék sejtek: ", "  (células del juego: ", "  (游戏预设细胞: "},
+    {"  (in My Creations: ", "  (своих: ", "  (Saját alkotások: ", "  (en Mis creaciones: ", "  (我的造物中: "},
+    {" (make one in an editor to pick it)", " (создайте своё в редакторе)", " (készíts egyet a szerkesztőben)",
+     " (crea una en el editor para elegirla)", " (在编辑器中创建一个以供选择)"},
+    {" (the folder is not opened while the game is in full screen)",
+     " (в полноэкранном режиме папка не открывается)",
+     " (teljes képernyőn a mappa nem nyílik meg)",
+     " (la carpeta no se abre en pantalla completa)",
+     " (全屏模式下不会自动打开文件夹)"},
+    {" (the host evolves it for everybody)", " (хост развивает его для всех)", " (a szerver fejleszti mindenkinek)",
+     " (el anfitrión la evoluciona para todos)", " (由房主为所有人进化)"},
+    {" - asking the players for theirs: the session report follows",
+     " - у игроков запрошены их отчёты: общий отчёт сессии будет готов следом",
+     " - a játékosoktól is kérve: a munkamenet-jelentés hamarosan elkészül",
+     " - pidiendo los informes a los jugadores: el informe de sesión vendrá después",
+     " - 已向其他玩家请求报告: 完整会话报告将在稍后生成"},
+    {" - attach it to an issue on GitHub; the other players should send theirs too",
+     " - приложите его к обращению на GitHub; остальные игроки тоже пусть пришлют свои",
+     " - csatold egy GitHub hibajegyhez; a többi játékos is küldje el a sajátját",
+     " - adjúntalo a un reporte en GitHub; los demás jugadores también deberían enviar el suyo",
+     " - 请将其附加到 GitHub 问题单中，其他玩家也应提交各自的报告"},
+    {" if you are not sure)", ", если не уверены)", " ha nem vagy biztos benne)",
+     " si no estás seguro)", " 如不确定请保持默认)"},
+    {", e.g. 192.168.1.5)", ", например 192.168.1.5)", ", pl. 192.168.1.5)",
+     ", ej. 192.168.1.5)", "，例如 192.168.1.5)"},
+    {". A screenshot of the game is included (coop.ini [report] screenshot=0 turns it off)",
+     ". Снимок экрана включён (coop.ini [report] screenshot=0 отключает его)",
+     ". Képernyőkép mellékelve (coop.ini [report] screenshot=0 kikapcsolja)",
+     ". Se incluye una captura de pantalla (coop.ini [report] screenshot=0 la desactiva)",
+     "。已包含游戏截图 (可在 coop.ini [report] 中设 screenshot=0 关闭)"},
+    {"Cannot host: ", "Не удалось создать игру: ", "Nem sikerült szervert indítani: ", "No se puede crear partida: ", "无法创建房间: "},
+    {"Cannot join: ", "Не удалось подключиться: ", "Nem sikerült csatlakozni: ", "No se puede unir: ", "无法加入房间: "},
+    {"Choose the name the other players will see.", "Выберите имя, которое увидят другие игроки.",
+     "Válaszd ki a nevet, amelyet a többi játékos lát.", "Elige el nombre que verán los demás jugadores.", "选择其他玩家将看到的昵称。"},
+    {"Connecting to ", "Подключение к ", "Csatlakozás ide: ", "Conectando a ", "正在连接到 "},
+    {"Everyone needs SporeCoop and Spore with Galactic Adventures.",
+     "Всем нужны SporeCoop и Spore с Galactic Adventures.",
+     "Mindenkinek szükséges a SporeCoop és a Spore Galactic Adventures.",
+     "Todos necesitan SporeCoop y Spore con Aventuras Galácticas.",
+     "所有玩家均需安装 SporeCoop 及 Spore 银河大冒险扩展包。"},
+    {"Friends on your network find your game in their list.",
+     "Друзья в вашей сети увидят игру в списке.",
+     "A helyi hálózaton lévő barátok látják a játékodat a listában.",
+     "Los amigos en tu red verán tu partida en su lista.",
+     "同一局域网内的好友可在列表中直接找到你的房间。"},
+    {"Games on your network: searching...", "Игры в вашей сети: поиск...",
+     "Hálózati játékok: keresés...", "Partidas en tu red: buscando...", "局域网房间: 搜索中..."},
+    {"IP or host name (default port ", "IP или имя хоста (порт по умолчанию ",
+     "IP vagy kiszolgálónév (alapértelmezett port: ", "IP o nombre de host (puerto por defecto ", "IP 或主机名 (默认端口 "},
+    {"Leave the session to change your name", "Чтобы сменить имя, выйдите из игры",
+     "A név megváltoztatásához lépj ki a játékból", "Sal de la sesión para cambiar tu nombre", "请先离开当前房间再修改昵称"},
+    {"Making the report...", "Создание отчёта...", "Jelentés készítése...", "Creando el informe...", "正在生成报告..."},
+    {"No spice in cargo to give", "В трюме нет специи", "Nincs fűszer a raktérben", "No hay especia en la carga para dar", "货舱中没有可赠送的香料"},
+    {"Over the internet: forward the UDP port on your router,",
+     "Через интернет: откройте UDP-порт на роутере",
+     "Interneten át: irányítsd át az UDP portot a routeren,",
+     "Por internet: abre el puerto UDP en tu router,",
+     "公网联机: 请在路由器上转发该 UDP 端口，"},
+    {"Play in a friend's world", "Игра в мире друга", "Játék barát világában", "Juega en el mundo de un amigo", "加入好友的世界游玩"},
+    {"Play your world, friends join you", "Ваш мир, друзья входят к вам", "Saját világod, barátok csatlakoznak",
+     "Juega en tu mundo, tus amigos se unen", "游玩你的世界，好友加入你"},
+    {"Report saved in SporebinEP1\\mods\\logs: ", "Отчёт сохранён в SporebinEP1\\mods\\logs: ",
+     "Jelentés mentve (SporebinEP1\\mods\\logs): ", "Informe guardado en SporebinEP1\\mods\\logs: ", "报告已保存至 SporebinEP1\\mods\\logs: "},
+    {"Report saved: ", "Отчёт сохранён: ", "Jelentés mentve: ", "Informe guardado: ", "报告已保存: "},
+    {"Select your units to give them to a partner", "Выделите свои юниты, чтобы отдать напарнику",
+     "Jelöld ki egységeidet a partnernek való átadáshoz", "Selecciona tus unidades para darlas a un compañero", "选中你的单位即可移交给队友"},
+    {"Selected ", "Выбран ", "Kiválasztva: ", "Seleccionado: ", "已选择 "},
+    {"Spice in cargo: ", "Специи в трюме: ", "Fűszer a raktérben: ", "Especia en carga: ", "货舱香料: "},
+    {"Start or load a game now: friends can join any time",
+     "Начните или загрузите игру: друзья войдут когда угодно",
+     "Indíts vagy tölts be egy játékot: barátaid bármikor beléphetnek",
+     "Inicia o carga una partida ahora: tus amigos pueden unirse cuando quieran",
+     "现在即可开始或读取游戏: 好友可随时加入"},
+    {"This SporeKit cannot write reports (update SporeCoop)",
+     "Эта версия SporeKit не умеет писать отчёты (обновите SporeCoop)",
+     "Ez a SporeKit verzió nem tud jelentést írni (frissítsd a SporeCoop-ot)",
+     "Este SporeKit no puede crear informes (actualiza SporeCoop)",
+     "当前 SporeKit 版本不支持生成报告 (请更新 SporeCoop)"},
+    {"This server requires a password - enter it below and click Join",
+     "Для входа нужен пароль - введите его ниже и нажмите Подключиться",
+     "A szerverhez jelszó kell - írd be alul és kattints a Csatlakozásra",
+     "Este servidor requiere contraseña - escríbela abajo y pulsa Unirse",
+     "该服务器需要密码 - 请在下方输入后点击加入"},
+    {"Type the name the other players will see", "Введите имя, которое увидят другие игроки",
+     "Írd be a nevet, amelyet a többiek látnak", "Escribe el nombre que verán los demás", "请输入其他玩家将看到的昵称"},
+    {"You can change it later.", "Его можно сменить позже.", "Később megváltoztathatod.",
+     "Puedes cambiarlo más tarde.", "之后可以随时修改。"},
+    {"Your name: ", "Ваше имя: ", "Neved: ", "Tu nombre: ", "你的昵称: "},
+    {"or play over a VPN (ZeroTier, Tailscale, Radmin VPN).",
+     "или играйте через VPN (ZeroTier, Tailscale, Radmin VPN).",
+     "vagy játssz VPN-en keresztül (ZeroTier, Tailscale, Radmin VPN).",
+     "o juega mediante VPN (ZeroTier, Tailscale, Radmin VPN).",
+     "或通过虚拟局域网游玩 (ZeroTier, Tailscale, Radmin VPN)。"},
+    {"selected tribe members: ", "выбрано жителей: ", "kijelölt törzstagok: ", "aldeanos seleccionados: ", "已选族人: "},
+    {"selected vehicles: ", "выбрано машин: ", "kijelölt járművek: ", "vehículos seleccionados: ", "已选载具: "},
+    {"the city whose menu you opened", "город, меню которого открыто", "a város, amelynek menüjét megnyitottad",
+     "la ciudad cuyo menú abriste", "当前打开菜单的城市"},
+    {"the host's species", "вид хоста", "a szerver faja", "la especie del anfitrión", "房主的物种"},
+    {"your empire's ship", "корабль вашей империи", "birodalmad hajója", "la nave de tu imperio", "你帝国的飞船"},
+    {"your world's species", "вид вашего мира", "világod faja", "la especie de tu mundo", "你世界的物种"},
+    {"Military", "Военная", "Katonai", "Militar", "军事"},
+    {"Religious", "Религиозная", "Vallási", "Religioso", "宗教"},
+    {"Economic", "Торговая", "Gazdasági", "Económico", "经济"},
+    {"  Military (tanks / conquer)", "  Военная (танки / захват)", "  Katonai (tankok / hódítás)",
+     "  Militar (tanques / conquista)", "  军事 (坦克 / 征服)"},
+    {"  Religious (convert cities)", "  Религиозная (обращение городов)", "  Vallási (városok térítése)",
+     "  Religiosa (convertir ciudades)", "  宗教 (转化城市)"},
+    {"  Economic (trade / buy cities)", "  Торговая (торговля / выкуп)", "  Gazdasági (kereskedelem / vásárlás)",
+     "  Económica (comercio / comprar ciudades)", "  经济 (贸易 / 收购城市)"},
+    {"Civ", "Цивилизация", "Civilizáció", "Civilización", "文明"},
+    {"Carnivore", "Плотоядный", "Húsevő", "Carnívoro", "肉食"},
+    {"Herbivore", "Травоядный", "Növényevő", "Herbívoro", "草食"},
+    {"Omnivore", "Всеядный", "Mindenevő", "Omnívoro", "杂食"},
+    {"Predator", "Хищник", "Ragadozó", "Depredador", "掠食者"},
+    {"Social", "Дружелюбный", "Barátságos", "Social", "社交"},
+    {"Adaptable", "Адаптивный", "Alkalmazkodó", "Adaptable", "适应"},
+    {"Aggressive", "Агрессивный", "Agresszív", "Agresivo", "好战"},
+    {"Friendly", "Дружелюбный", "Barátságos", "Amistoso", "友好"},
+    {"Industrious", "Трудолюбивый", "Szorgalmas", "Industrioso", "勤劳"},
+    {"Warrior", "Воин", "Harcos", "Guerrero", "战士"},
+    {"Trader", "Торговец", "Kereskedő", "Comerciante", "商人"},
+    {"Scientist", "Учёный", "Tudós", "Científico", "科学家"},
+    {"Shaman", "Шаман", "Sámán", "Chamán", "萨满"},
+    {"Bard", "Бард", "Bárd", "Bardo", "吟游诗人"},
+    {"Zealot", "Фанатик", "Fanatikus", "Fanático", "狂热者"},
+    {"Diplomat", "Дипломат", "Diplomata", "Diplomático", "外交官"},
+    {"Ecologist", "Эколог", "Ökológus", "Ecologista", "生态学家"},
+    {"Knight", "Рыцарь", "Lovag", "Caballero", "骑士"},
+    {"Wanderer", "Странник", "Vándor", "Errante", "流浪者"},
+    {"Launch and join the host's active Galactic Adventure",
+     "Запустить и присоединиться к активному приключению хоста",
+     "A szerver aktív Galaktikus Kalandjának elindítása és csatlakozás",
+     "Iniciar y unirse a la Aventura Galáctica activa del anfitrión",
+     "启动并加入房主当前正在进行的银河冒险"},
+    {"Start the pending evolution or stage transition now",
+     "Запустить ожидающую эволюцию или переход этапа сейчас",
+     "A függőben lévő fejlődés vagy szakaszváltás azonnali indítása",
+     "Iniciar ahora la evolución o el cambio de fase pendiente",
+     "立即开始等待中的进化或阶段切换"},
+    {"Load and resume your last co-op world",
+     "Загрузить и продолжить ваш последний кооп-мир",
+     "Az utolsó co-op világ betöltése és folytatása",
+     "Cargar y continuar tu último mundo cooperativo",
+     "加载并继续你上次游玩的联机世界"},
+    {"Could not save setting: ", "Не удалось сохранить настройку: ", "Nem sikerült menteni a beállítást: ",
+     "No se pudo guardar el ajuste: ", "无法保存设置: "},
+    {", try again", ", попробуйте ещё раз", ", próbáld újra", ", inténtalo de nuevo", "，请重试"},
+    {"No report came: ", "Отчёты не поступили: ", "Nem érkezett jelentés: ", "No llegó ningún informe: ", "未收到报告: "},
+    {"The session report could not be written (", "Не удалось записать отчёт сессии (",
+     "Nem sikerült kiírni a munkamenet-jelentést (", "No se pudo escribir el informe de sesión (", "无法写入会话报告 ("},
+    {"Only the host can ask for the reports", "Запросить отчёты может только хост",
+     "Csak a szerver kérhet jelentéseket", "Solo el anfitrión puede pedir los informes", "只有房主可以请求报告"},
+    {"Asking the players for their reports is switched off", "Запрос отчётов у игроков отключён",
+     "A játékosoktól való jelentéskérés ki van kapcsolva", "Pedir informes a los jugadores está desactivado", "向玩家请求报告功能已关闭"},
+    {"Still saving the previous session report", "Предыдущий отчёт сессии ещё сохраняется",
+     "Az előző munkamenet-jelentés mentése még folyamatban van", "Aún se está guardando el informe de la sesión anterior", "仍在保存上一次会话的报告"},
+    {"Already asking the players: ", "Отчёты уже запрашиваются: ", "Már kérve a játékosoktól: ",
+     "Ya se están pidiendo los informes: ", "正在向玩家请求报告: "},
+    {"Nobody to ask: no player has joined", "Не у кого запрашивать: никто не подключён",
+     "Nincs kitől kérni: egyetlen játékos sem csatlakozott", "No hay nadie a quien pedirle: ningún jugador se ha unido", "无人可请求: 当前没有其他玩家加入"},
+    {"Asking ", "Запрос отчётов у ", "Jelentés kérése ", "Pidiendo informes a ", "正在向 "},
+    {" player(s) for their reports...", " игрок(ов)...", " játékostól...", " jugador(es)...", " 名玩家请求报告..."},
+    {"The host refused your report (", "Хост отклонил ваш отчёт (", "A szerver elutasította a jelentésedet (",
+     "El anfitrión rechazó tu informe (", "房主拒绝了你的报告 ("},
+    {"Camera FOV: default", "Угол обзора (FOV): обычный", "Kamera FOV: alapértelmezett",
+     "FOV de cámara: normal", "镜头视野 (FOV): 默认"},
+    {"Camera FOV: +%d deg (%d/%d)", "Угол обзора (FOV): +%d° (%d/%d)", "Kamera FOV: +%d fok (%d/%d)",
+     "FOV de cámara: +%d deg (%d/%d)", "镜头视野 (FOV): +%d° (%d/%d)"},
+    {"RivaTuner / MSI Afterburner is hooked into Spore. If Spore crashes at start, set \"Application detection level\" to None for SporeApp.exe in RivaTuner, or close it",
+     "В Spore внедрён RivaTuner / MSI Afterburner. Если Spore вылетает при запуске, поставьте для SporeApp.exe уровень обнаружения None в RivaTuner или закройте его",
+     "A RivaTuner / MSI Afterburner rácsatlakozott a Spore-ra. Ha indításkor összeomlik, állítsd None-ra a SporeApp.exe észlelését a RivaTunerben, vagy zárd be",
+     "RivaTuner / MSI Afterburner está inyectado en Spore. Si Spore falla al iniciar, pon el nivel de detección en None para SporeApp.exe o ciérralo",
+     "检测到 RivaTuner / MSI Afterburner 已注入 Spore。如启动崩溃，请在 RivaTuner 中将 SporeApp.exe 检测级别设为 None 或关闭它"},
+    {"Spore runs at %d fps without its frame cap (another mod or program lifted it). If the picture tears, turn on vsync in mods\\sporekit.ini (vsync=1) or a frame cap in that program",
+     "Spore работает на %d FPS без ограничения кадров (его снял другой мод или программа). При разрывах картинки включите vsync=1 в mods\\sporekit.ini или задайте лимит FPS",
+     "A Spore %d FPS-sel fut keretkorlát nélkül (egy másik mod vagy program levette). Ha szakad a kép, kapcsold be a vsync=1 opciót a mods\\sporekit.ini fájlban",
+     "Spore corre a %d FPS sin límite de cuadros (otro mod o programa lo quitó). Si hay tearing, activa vsync=1 en mods\\sporekit.ini o fija un límite de FPS",
+     "Spore 正以 %d FPS 无帧率上限运行 (被其他模组或软件解除)。如画面撕裂，请在 mods\\sporekit.ini 中启用 vsync=1 或设置帧率上限"},
+    {"marked for the report: ", "отмечено для отчёта: ", "megjelölve a jelentéshez: ",
+     "marcado para el informe: ", "已标记到报告: "},
+    {"Marked for the report with a screenshot (F9, \"Report a problem\" makes the file to send)",
+     "Отмечено для отчёта со снимком экрана (F9 -> «Сообщить об ошибке» создаст архив)",
+     "Megjelölve a jelentéshez képernyőképpel (F9 -> \"Hiba jelentése\" elkészíti a fájlt)",
+     "Marcado para el informe con captura (F9, \"Reportar problema\" crea el archivo)",
+     "已带截图标记到报告 (按 F9 点击「报告问题」即可生成文件)"},
+    {"Marked for the report (F9, \"Report a problem\" makes the file to send)",
+     "Отмечено для отчёта (F9 -> «Сообщить об ошибке» создаст архив)",
+     "Megjelölve a jelentéshez (F9 -> \"Hiba jelentése\" elkészíti a fájlt)",
+     "Marcado para el informe (F9, \"Reportar problema\" crea el archivo)",
+     "已标记到报告 (按 F9 点击「报告问题」即可生成文件)"},
+    {" marked a problem for the report: ", " отметил(а) проблему для отчёта: ", " problémát jelölt meg a jelentéshez: ",
+     " marcó un problema para el informe: ", " 标记了一个问题到报告: "},
+    {" found ", " нашёл ", " talált: ", " encontró ", " 发现了 "},
+    {"a new creature part", "новую часть существа", "egy új lény alkatrészt", "una nueva parte de criatura", "一个新生物部件"},
+    {" new creature parts", " новых частей существа", " új lény alkatrészt", " nuevas partes de criatura", " 个新生物部件"},
+    {"a new cell part", "новую часть клетки", "egy új sejt alkatrészt", "una nueva parte de célula", "一个新细胞部件"},
+    {" new cell parts", " новых частей клетки", " új sejt alkatrészt", " nuevas partes de célula", " 个新细胞部件"},
+    {": it is in your editor too", ": она уже есть и в вашем редакторе", ": a te szerkesztődben is elérhető",
+     ": también está en tu editor", ": 你的编辑器中也已解锁"},
+    {"Your partner", "Ваш напарник", "A partnered", "Tu compañero", "你的队友"},
 };
 
 struct SettingTr {

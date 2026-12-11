@@ -38,6 +38,8 @@
 #include "history_logic.h"
 #include "wire/history.h"
 #include "../../sporekit/task_drop.h"
+#include "../updater/sha256.cpp"
+#include "../updater/pack.cpp"
 
 using namespace net;
 
@@ -1736,6 +1738,132 @@ static void test_i18n_and_privacy()
     }
 }
 
+static void test_updater_security_and_semver()
+{
+    printf("updater: SemVer prereleases, JSON/Atom hardening, URL pinning, PE bounds (BUG-1764/1766)\n");
+    // 1. SemVer prerelease ordering
+    CHECK(upd::compare_versions("0.9.0-alpha.1", "0.9.0-beta.1") == -1);
+    CHECK(upd::compare_versions("0.9.0-beta.1", "0.9.0-beta.2") == -1);
+    CHECK(upd::compare_versions("0.9.0-beta.2", "0.9.0-beta.10") == -1);
+    CHECK(upd::compare_versions("0.9.0-beta.1", "0.9.0-rc1") == -1);
+    CHECK(upd::compare_versions("0.9.0-rc1", "0.9.0-rc2") == -1);
+    CHECK(upd::compare_versions("0.9.0-rc1", "0.9.0") == -1);
+    CHECK(upd::compare_versions("0.9.0", "0.9.0-rc1") == 1);
+    CHECK(upd::compare_versions("v0.9.0-RC1", "0.9.0-rc1") == 0);
+    CHECK(upd::compare_versions("0.9.0-rc", "0.9.0-rc.1") == -1);
+    CHECK(upd::compare_versions("0.9.0-1", "0.9.0-alpha") == -1);
+    CHECK(upd::compare_versions("0.9.0+build1", "0.9.0+build2") == 0);
+    CHECK(upd::pick_pack({"SporeCoop-0.9.0-rc1.pack", "SporeCoop-0.9.0.pack"}) == "SporeCoop-0.9.0.pack");
+    CHECK(upd::pick_pack({"SporeCoop-0.9.0-alpha.1.pack", "SporeCoop-0.9.0-rc1.pack"}) == "SporeCoop-0.9.0-rc1.pack");
+
+    // 2. JSON state-machine parsing: null values, escaped quotes, body injection, nesting
+    const std::string gh_api = "https://api.github.com/repos/WoodyWizard/SporeCoop/releases/latest";
+    upd::Release r;
+    CHECK(!upd::parse_release(R"({"tag_name": null, "name": "v9.9.9"})", r, gh_api));
+    const char* injected = R"({
+      "tag_name": "v0.9.0",
+      "prerelease": false,
+      "html_url": "https://github.com/WoodyWizard/SporeCoop/releases/tag/v0.9.0",
+      "assets": [
+        {"browser_download_url": "https://github.com/WoodyWizard/SporeCoop/releases/download/v0.9.0/SporeCoop-0.9.0.pack"},
+        {"browser_download_url": "https://github.com/WoodyWizard/SporeCoop/releases/download/v0.9.0/SHA256SUMS.txt"},
+        {"browser_download_url": "https://github.com/OtherOwner/OtherRepo/releases/download/v0.9.0/SporeCoop-0.9.0.pack"},
+        {"browser_download_url": "http://127.0.0.1:8080/SporeCoop-0.9.0.pack"}
+      ],
+      "body": "Notes with \"browser_download_url\":\"https://github.com/WoodyWizard/SporeCoop/releases/download/v0.9.0/evil.pack\" and \"tag_name\":\"v9.9.9\""
+    })";
+    CHECK(upd::parse_release(injected, r, gh_api));
+    CHECK(r.version == "0.9.0" && !r.prerelease);
+    CHECK(r.pack_url == "https://github.com/WoodyWizard/SporeCoop/releases/download/v0.9.0/SporeCoop-0.9.0.pack");
+    CHECK(r.sums_url == "https://github.com/WoodyWizard/SporeCoop/releases/download/v0.9.0/SHA256SUMS.txt");
+
+    // Body-only fake download URL must not produce any pack_url
+    const char* body_only = R"({
+      "tag_name": "v0.9.0",
+      "assets": [],
+      "body": "\"browser_download_url\": \"https://github.com/WoodyWizard/SporeCoop/releases/download/v0.9.0/SporeCoop-0.9.0.pack\""
+    })";
+    CHECK(upd::parse_release(body_only, r, gh_api) && r.pack_url.empty());
+
+    // Deep nesting must not crash
+    std::string deep = "{\"tag_name\":\"v1.0\",\"x\":" + std::string(200, '[') + std::string(200, ']') + "}";
+    upd::parse_release(deep, r, gh_api);
+
+    // 3. URL origin pinning
+    CHECK(upd::download_url_prefix(gh_api) == "https://github.com/WoodyWizard/SporeCoop/releases/download/");
+    CHECK(upd::download_url_prefix("http://127.0.0.1:47999/repos/o/r/releases/latest") == "http://127.0.0.1:47999/");
+    CHECK(upd::download_url_prefix("http://127.0.0.1:47999/latest") == "http://127.0.0.1:47999/");
+    CHECK(upd::download_url_prefix("https://evil.example/repos/a/b/releases/latest").empty());
+    CHECK(upd::allowed_download_url("https://github.com/WoodyWizard/SporeCoop/releases/download/v1/a.pack", gh_api));
+    CHECK(!upd::allowed_download_url("https://github.com/Evil/Repo/releases/download/v1/a.pack", gh_api));
+    CHECK(!upd::allowed_download_url("http://127.0.0.1:47999/a.pack", gh_api));
+    CHECK(!upd::allowed_download_url("http://127.0.0.1:47999/a.pack"));
+    CHECK(upd::allowed_download_url("http://127.0.0.1:47999/download/a.pack", "http://127.0.0.1:47999/latest"));
+    CHECK(!upd::allowed_download_url("http://127.0.0.1:48000/download/a.pack", "http://127.0.0.1:47999/latest"));
+
+    // 4. Atom <content> filtering & redirect repo validation
+    const std::string web = "https://github.com/WoodyWizard/SporeCoop/releases/latest";
+    const char* atom = R"(<?xml version="1.0"?><feed>
+      <entry>
+        <link rel="alternate" href="https://github.com/WoodyWizard/SporeCoop/releases/tag/v0.9.0-rc1"/>
+        <content type="html">See https://github.com/Other/Repo/releases/tag/v9.9.9 and https://github.com/WoodyWizard/SporeCoop/releases/tag/v0.0.1</content>
+        <summary>Also https://github.com/WoodyWizard/SporeCoop/releases/tag/v0.0.2</summary>
+      </entry>
+      <entry>
+        <link rel="alternate" href="https://github.com/Other/Repo/releases/tag/v8.8.8"/>
+        <link rel="alternate" href="https://evil.example/WoodyWizard/SporeCoop/releases/tag/v7.7.7"/>
+      </entry>
+      <entry>
+        <link rel="alternate" href="https://github.com/WoodyWizard/SporeCoop/releases/tag/v0.8.7.2"/>
+      </entry>
+    </feed>)";
+    std::vector<upd::Release> atom_rels;
+    CHECK(upd::parse_releases_atom(web, atom, atom_rels));
+    CHECK(atom_rels.size() == 2 && atom_rels[0].version == "0.9.0-rc1" && atom_rels[1].version == "0.8.7.2");
+    CHECK(!upd::release_from_redirect(web, "https://github.com/Other/Repo/releases/tag/v1.0", r));
+    CHECK(!upd::release_from_redirect(web, "/Other/Repo/releases/tag/v1.0", r));
+    CHECK(!upd::release_from_redirect(web, "/releases/tag/v1.0", r));
+    CHECK(upd::release_from_redirect(web, "/WoodyWizard/SporeCoop/releases/tag/v0.9.0-rc1", r) && r.version == "0.9.0-rc1");
+
+    // 5. Pack path safety
+    CHECK(!upd::allowed_path("SporebinEP1/mods/coop.dll.sporecoop-tmp"));
+    CHECK(!upd::allowed_path("SporebinEP1/mods/coop.dll.sporecoop-old"));
+    CHECK(!upd::allowed_path("SporebinEP1/mods/coop.dll.new"));
+    CHECK(!upd::allowed_path("SporebinEP1/mods/sporecoop.pending"));
+    CHECK(upd::allowed_path("SporebinEP1/mods/coop.dll"));
+
+    // 6. PE pe_code_sha() overflow safety (BUG-1766)
+    auto put32 = [](std::vector<uint8_t>& v, size_t o, uint32_t x) {
+        for (int k = 0; k < 4; k++)
+            v[o + k] = (uint8_t)(x >> (8 * k));
+    };
+    auto put16 = [](std::vector<uint8_t>& v, size_t o, uint16_t x) {
+        v[o] = (uint8_t)x;
+        v[o + 1] = (uint8_t)(x >> 8);
+    };
+    // Build minimal PE32 with 1 section whose raw+n overflows 32-bit unsigned
+    std::vector<uint8_t> bad_pe(0x200, 0);
+    put16(bad_pe, 0, 0x5A4D);     // MZ
+    put32(bad_pe, 0x3C, 0x80);    // pe offset
+    put32(bad_pe, 0x80, 0x4550);  // PE\0\0
+    put16(bad_pe, 0x80 + 6, 1);   // nsec = 1
+    put16(bad_pe, 0x80 + 20, 96); // opt_sz = 96
+    put16(bad_pe, 0x80 + 24, 0x10B); // PE32 magic
+    size_t sec = 0x80 + 24 + 96;
+    memcpy(&bad_pe[sec], ".text\0\0\0", 8);
+    put32(bad_pe, sec + 8, 0x20);        // vsize
+    put32(bad_pe, sec + 16, 0x20);       // rsize
+    put32(bad_pe, sec + 20, 0xFFFFFFF0); // raw -> raw + n wraps 32-bit!
+    CHECK(upd::pe_code_sha(bad_pe).empty());
+    // Valid section returns 64-hex SHA-256
+    put32(bad_pe, sec + 20, 0x180);
+    std::string sha = upd::pe_code_sha(bad_pe);
+    CHECK(sha.size() == 64);
+    // Overflowing pe offset
+    put32(bad_pe, 0x3C, 0xFFFFFFF0);
+    CHECK(upd::pe_code_sha(bad_pe).empty());
+}
+
 int main(int argc, char** argv)
 {
     g_nofix = argc > 1 && std::string(argv[1]) == "--nofix";
@@ -1767,6 +1895,7 @@ int main(int argc, char** argv)
     test_task_drop();
     test_model_paint_runs();
     test_model_paint_run_after();
+    test_updater_security_and_semver();
     if (g_fail) {
         printf("%d FAILED\n", g_fail);
         return 1;

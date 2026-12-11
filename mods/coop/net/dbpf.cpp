@@ -1,6 +1,8 @@
 #include "dbpf.h"
 
+#include <algorithm>
 #include <cstring>
+#include <new>
 
 #include "../fix_switch.h"
 
@@ -134,51 +136,57 @@ bool refpack_decode(const uint8_t* src, size_t n, std::vector<uint8_t>& out)
     }
     if (size > (64u << 20))
         return false;
-    out.reserve(size);
-    // untrusted input (creations come over the network): never grow past the declared size
-    auto lit = [&](size_t k) {
-        if (o + k > n || out.size() + k > size)
-            return false;
-        out.insert(out.end(), src + o, src + o + k);
-        o += k;
-        return true;
-    };
-    auto copy = [&](size_t off, size_t len) {
-        if (off == 0 || off > out.size() || out.size() + len > size)
-            return false;
-        size_t from = out.size() - off;
-        for (size_t i = 0; i < len; i++)
-            out.push_back(out[from + i]);
-        return true;
-    };
-    while (o < n) {
-        uint8_t c0 = src[o];
-        if (c0 < 0x80) {
-            if (o + 2 > n) return false;
-            uint8_t c1 = src[o + 1];
-            o += 2;
-            if (!lit(c0 & 3) || !copy(((c0 & 0x60) << 3) + c1 + 1, ((c0 & 0x1C) >> 2) + 3)) return false;
-        } else if (c0 < 0xC0) {
-            if (o + 3 > n) return false;
-            uint8_t c1 = src[o + 1], c2 = src[o + 2];
-            o += 3;
-            if (!lit((c1 & 0xC0) >> 6) || !copy(((c1 & 0x3F) << 8) + c2 + 1, (c0 & 0x3F) + 4)) return false;
-        } else if (c0 < 0xE0) {
-            if (o + 4 > n) return false;
-            uint8_t c1 = src[o + 1], c2 = src[o + 2], c3 = src[o + 3];
-            o += 4;
-            if (!lit(c0 & 3) || !copy(((c0 & 0x10) << 12) + (c1 << 8) + c2 + 1, ((c0 & 0x0C) << 6) + c3 + 5))
+    try {
+        // BUG-1744: cap initial pre-allocation so a 6-byte header cannot OOM 32-bit VA space
+        out.reserve(std::min<size_t>(size, 65536));
+        // untrusted input (creations come over the network): never grow past the declared size
+        auto lit = [&](size_t k) {
+            if (o + k > n || out.size() + k > size)
                 return false;
-        } else if (c0 < 0xFC) {
-            o++;
-            if (!lit(((c0 & 0x1F) << 2) + 4)) return false;
-        } else {
-            o++;
-            if (!lit(c0 & 3)) return false;
-            break;
+            out.insert(out.end(), src + o, src + o + k);
+            o += k;
+            return true;
+        };
+        auto copy = [&](size_t off, size_t len) {
+            if (off == 0 || off > out.size() || out.size() + len > size)
+                return false;
+            size_t from = out.size() - off;
+            for (size_t i = 0; i < len; i++)
+                out.push_back(out[from + i]);
+            return true;
+        };
+        while (o < n) {
+            uint8_t c0 = src[o];
+            if (c0 < 0x80) {
+                if (o + 2 > n) return false;
+                uint8_t c1 = src[o + 1];
+                o += 2;
+                if (!lit(c0 & 3) || !copy(((c0 & 0x60) << 3) + c1 + 1, ((c0 & 0x1C) >> 2) + 3)) return false;
+            } else if (c0 < 0xC0) {
+                if (o + 3 > n) return false;
+                uint8_t c1 = src[o + 1], c2 = src[o + 2];
+                o += 3;
+                if (!lit((c1 & 0xC0) >> 6) || !copy(((c1 & 0x3F) << 8) + c2 + 1, (c0 & 0x3F) + 4)) return false;
+            } else if (c0 < 0xE0) {
+                if (o + 4 > n) return false;
+                uint8_t c1 = src[o + 1], c2 = src[o + 2], c3 = src[o + 3];
+                o += 4;
+                if (!lit(c0 & 3) || !copy(((c0 & 0x10) << 12) + (c1 << 8) + c2 + 1, ((c0 & 0x0C) << 6) + c3 + 5))
+                    return false;
+            } else if (c0 < 0xFC) {
+                o++;
+                if (!lit(((c0 & 0x1F) << 2) + 4)) return false;
+            } else {
+                o++;
+                if (!lit(c0 & 3)) return false;
+                break;
+            }
         }
+        return out.size() == size;
+    } catch (const std::bad_alloc&) {
+        out.clear();
+        return false;
     }
-    return out.size() == size;
 }
 
 std::vector<uint8_t> write(const std::vector<Record>& records)

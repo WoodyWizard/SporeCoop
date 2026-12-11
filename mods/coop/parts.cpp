@@ -14,6 +14,7 @@
 #include "cellsync.h"
 #include "fixes.h"
 #include "game.h"
+#include "i18n.h"
 #include "lifecycle.h"
 #include "modes.h"
 #include "net/protocol.h"
@@ -54,6 +55,8 @@ constexpr uint8_t kKindNews = 1; // host -> guests: parts newly unlocked, found 
 constexpr uint8_t kKindFound = 2; // guest -> host: parts this guest has that the host's set lacks
 constexpr int kChunk = 100;       // keys per message (8 bytes each: well under one packet)
 constexpr int kMaxKeys = 4096;    // a received message with more is refused
+constexpr size_t kMaxPending = 1024; // BUG-1762: cap host pending queue against wire OOM flood
+constexpr size_t kMaxHostSet = 2048; // BUG-1762: cap guest host-set mirror
 constexpr double kPoll = 1.0, kFullEvery = 10.0, kResend = 3.0;
 
 static uintptr_t a_IsUnlocked, a_UnlockPart, a_StrategyGet, a_ExecuteAction;
@@ -211,7 +214,11 @@ static void host_send(uint8_t kind, uint8_t origin, const std::vector<Key>& keys
     } while (at < keys.size());
 }
 
-static std::string count_text(size_t n) { return n == 1 ? "a new creature part" : std::to_string(n) + " new creature parts"; }
+static std::string count_text(size_t n)
+{
+    return n == 1 ? std::string(i18n::tr("a new creature part"))
+                  : std::to_string(n) + i18n::tr(" new creature parts");
+}
 
 static void host_tick(double now)
 {
@@ -254,7 +261,8 @@ static void host_tick(double now)
             H->log(M, SK_INFO, "parts: %zu new part(s) found by player %u, %zu in the party's set", keys.size(), origin,
                    g_announced.size());
             if (origin != 0 && C.feed)
-                C.feed(C.sess->name_of(origin) + " found " + count_text(keys.size()) + ": it is in your editor too");
+                C.feed(C.sess->name_of(origin) + i18n::tr(" found ") + count_text(keys.size()) +
+                       i18n::tr(": it is in your editor too"));
         }
     if (changed || now - g_last_full >= kFullEvery) {
         g_last_full = now;
@@ -396,9 +404,11 @@ static void cell_collect_now(void*)
     if (got) {
         H->log(M, SK_INFO, "parts: %d Cell part(s) of the party collected here (found by player %u)", got, from);
         if (C.feed && C.sess)
-            C.feed((from && from != C.sess->my_id() ? C.sess->name_of(from) : std::string("Your partner")) + " found " +
-                   (got == 1 ? std::string("a new cell part") : std::to_string(got) + " new cell parts") +
-                   ": it is in your editor too");
+            C.feed((from && from != C.sess->my_id() ? C.sess->name_of(from) : std::string(i18n::tr("Your partner"))) +
+                   i18n::tr(" found ") +
+                   (got == 1 ? std::string(i18n::tr("a new cell part"))
+                             : std::to_string(got) + i18n::tr(" new cell parts")) +
+                   i18n::tr(": it is in your editor too"));
     }
 }
 
@@ -570,12 +580,16 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         return; // the Creature parts (BUG-0998: below the Cell kinds; BUG-1547: own parts in Creature Rivals)
     if (is_host() && kind == kKindFound && from != 0) {
         g_rx_found++;
-        if (world == 0 || world != (C.world ? C.world() : 0)) { // found in another world than ours
+        // BUG-1762: accept kKindFound only in Creature mode for our active world, and bound g_pending
+        if (game::mode_id() != modes::kCreature || world == 0 || world != (C.world ? C.world() : 0)) {
             g_stale++;
             return;
         }
-        for (auto& k : keys)
+        for (auto& k : keys) {
+            if (g_pending.size() >= kMaxPending)
+                break;
             g_pending.emplace(k, from); // applied by the next poll in Creature
+        }
         return;
     }
     if (is_guest() && from == 0 && (kind == kKindSet || kind == kKindNews)) {
@@ -586,9 +600,14 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             g_host_world = world;
         }
         g_have_set = true;
-        g_host_set.insert(keys.begin(), keys.end());
+        for (const auto& k : keys) {
+            if (g_host_set.size() >= kMaxHostSet)
+                break;
+            g_host_set.insert(k);
+        }
         if (kind == kKindNews && origin != C.sess->my_id() && C.feed && !keys.empty())
-            C.feed(C.sess->name_of(origin) + " found " + count_text(keys.size()) + ": it is in your editor too");
+            C.feed(C.sess->name_of(origin) + i18n::tr(" found ") + count_text(keys.size()) +
+                   i18n::tr(": it is in your editor too"));
     }
 }
 

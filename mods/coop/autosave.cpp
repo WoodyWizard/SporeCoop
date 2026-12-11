@@ -50,6 +50,11 @@ static void try_task(void*)
     std::string why = g_clock.due(now);
     if (why.empty() || !hosting())
         return;
+    // BUG-1747: never fire an autosave while Pause Menu, Sporepedia, or Save & Exit modal is up
+    if (const char* pwhy = world::share_pause_block_reason()) {
+        g_clock.tried(now, false, pwhy);
+        return;
+    }
     std::string err;
     bool ok = world::save_game(err);
     g_clock.tried(now, ok, err);
@@ -95,10 +100,10 @@ void tick()
     if (g_task || g_clock.due(now).empty())
         return;
     // the game's own moments that a save must not break; save_game refuses the others (editors, loads, a planet)
-    const char* wait = world::cinematic_playing() ? "a cinematic plays"
-                       : world::save_busy()       ? "a world share's save is being written"
-                       : world::saved_box_up()    ? "the last save's box is up"
-                                                  : nullptr;
+    const char* wait = world::cinematic_playing()      ? "a cinematic plays"
+                       : world::save_busy()            ? "a world share's save is being written"
+                       : world::saved_box_up()         ? "the last save's box is up"
+                       : world::share_pause_block_reason();
     if (wait) {
         g_clock.tried(now, false, wait);
         return;

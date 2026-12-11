@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <vector>
 
 namespace net {
@@ -31,25 +32,41 @@ inline Chunk chunk_add(ChunkRx& rx, uint32_t id, uint32_t total, uint32_t off, c
     size_t want = total - off < chunk ? total - off : chunk;
     if (n != want || (total && off == total))
         return Chunk::Drop;
-    if (!rx.started || rx.id != id) {
-        rx = ChunkRx{};
-        rx.started = true;
-        rx.id = id;
-        rx.total = total;
-        rx.data.assign(total, 0);
-        rx.got.assign((total + chunk - 1) / chunk + 1, false);
-    } else if (rx.total != total)
+    // BUG-1744: avoid eager multi-MiB zero-fill on a single trailing chunk; for buffers above 64 KiB
+    // require offsets to stay within a 64 KiB window of bytes actually received and grow incrementally
+    constexpr uint32_t kEagerCap = 65536;
+    const bool fresh = !rx.started || rx.id != id;
+    if (!fresh && rx.total != total)
         return Chunk::Drop; // the same buffer with another size: not from our sender
-    size_t ci = off / chunk;
-    if (ci >= rx.got.size() || (uint64_t)off + n > rx.data.size())
+    const uint32_t have_now = fresh ? 0u : rx.have;
+    if (total > kEagerCap && off > have_now + kEagerCap)
         return Chunk::Drop;
-    if (!rx.got[ci]) {
-        if (n)
-            memcpy(rx.data.data() + off, p, n);
-        rx.got[ci] = true;
-        rx.have += (uint32_t)n;
+    try {
+        if (fresh) {
+            rx = ChunkRx{};
+            rx.started = true;
+            rx.id = id;
+            rx.total = total;
+            if (total <= kEagerCap)
+                rx.data.assign(total, 0);
+            rx.got.assign((total + chunk - 1) / chunk + 1, false);
+        }
+        size_t ci = off / chunk;
+        if (ci >= rx.got.size() || (uint64_t)off + n > rx.total)
+            return Chunk::Drop;
+        if ((uint64_t)off + n > rx.data.size())
+            rx.data.resize(off + n, 0);
+        if (!rx.got[ci]) {
+            if (n)
+                memcpy(rx.data.data() + off, p, n);
+            rx.got[ci] = true;
+            rx.have += (uint32_t)n;
+        }
+        return rx.have >= rx.total ? Chunk::Complete : Chunk::Partial;
+    } catch (const std::bad_alloc&) {
+        rx = ChunkRx{};
+        return Chunk::Drop;
     }
-    return rx.have >= rx.total ? Chunk::Complete : Chunk::Partial;
 }
 
 // ---- snapshots sent in chunks of one cycle (tribe, civ guest_state) ----

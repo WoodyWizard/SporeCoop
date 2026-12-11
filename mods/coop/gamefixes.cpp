@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "call_guard.h"
 #include "creations.h"
 #include "fixes.h"
 #include "game.h"
@@ -940,6 +941,7 @@ struct ResetStat {
 static ResetStat g_reset_cur, g_reset_last;
 static unsigned g_resets;
 static bool g_in_sim_reset;
+CALL_GUARD("gamefixes.in_sim_reset", g_in_sim_reset); // BUG-1753 (GAME-04)
 using SimReset_t = void(SK_CDECL*)();
 static SimReset_t g_sim_reset_orig;
 static double qpc_now()
@@ -956,15 +958,16 @@ static void SK_CDECL sim_reset_guard()
         skg::invalidate_readable_cache(); // BUG-0791: world teardown may free memory regions
         return;
     }
-    g_in_sim_reset = true;
-    g_reset_cur = {};
-    LONG rc0 = skg::readable_calls;
-    double t0 = qpc_now();
-    g_sim_reset_orig();
-    skg::invalidate_readable_cache(); // BUG-0791: world teardown may free memory regions
-    g_reset_cur.secs = qpc_now() - t0;
-    g_reset_cur.readable = skg::readable_calls - rc0;
-    g_in_sim_reset = false;
+    {
+        callguard::Hold reset_hold(g_in_sim_reset);
+        g_reset_cur = {};
+        LONG rc0 = skg::readable_calls;
+        double t0 = qpc_now();
+        g_sim_reset_orig();
+        skg::invalidate_readable_cache(); // BUG-0791: world teardown may free memory regions
+        g_reset_cur.secs = qpc_now() - t0;
+        g_reset_cur.readable = skg::readable_calls - rc0;
+    }
     g_reset_last = g_reset_cur;
     g_resets++;
     H->log(M, SK_INFO, "game fixes: the world reset took %.2f s: %u creature(s) destroyed, %u walked (%.2f s), %u not "
@@ -1497,24 +1500,29 @@ static bool in_image(uintptr_t p) { return p >= g_code_lo && p < g_code_hi; }
 static bool in_text(uintptr_t p) { return p >= g_text_lo && p < g_text_hi; }
 static bool vt_ok(uintptr_t obj, int slot_a, int slot_b)
 {
-    if (!heap_ptr(obj))
+    if (slot_a < 0 || slot_b < 0 || !heap_ptr(obj) || !readable((const void*)obj, sizeof(uintptr_t)))
         return false;
     uintptr_t vt = *(const uintptr_t*)obj;
-    return in_image(vt) && !(vt & 3) && in_text(((const uintptr_t*)vt)[slot_a]) && in_text(((const uintptr_t*)vt)[slot_b]);
+    int max_slot = slot_a > slot_b ? slot_a : slot_b;
+    size_t vt_bytes = (size_t)(max_slot + 1) * sizeof(uintptr_t);
+    if (!in_image(vt) || (vt & 3) || vt > g_code_hi - vt_bytes || !readable((const void*)vt, vt_bytes))
+        return false;
+    return in_text(((const uintptr_t*)vt)[slot_a]) && in_text(((const uintptr_t*)vt)[slot_b]);
 }
 
 // the listed effect is one the loops may call (Start / Stop / IsRunning / SetTransform)
 static bool model_fx_ok(uintptr_t fx)
 {
-    if (!vt_ok(fx, 2, 3) || !in_text(((const uintptr_t*)*(const uintptr_t*)fx)[4]) ||
-        !in_text(((const uintptr_t*)*(const uintptr_t*)fx)[6]))
+    if (!vt_ok(fx, 2, 3) || !vt_ok(fx, 4, 6))
         return false;
     if (*(const uintptr_t*)fx != g_fx_vt) // another effect class: its components are not known
         return true;
+    if (!readable((const void*)fx, 0x14C))
+        return false;
     uintptr_t b = at<uintptr_t>((void*)fx, 0x144), e = at<uintptr_t>((void*)fx, 0x148);
     if (!b && !e)
         return true;
-    if (!heap_ptr(b) || e < b || (e - b) % 0x5C || (e - b) / 0x5C > 512)
+    if (!heap_ptr(b) || e < b || (e - b) % 0x5C || (e - b) / 0x5C > 512 || !readable((const void*)b, (size_t)(e - b)))
         return false;
     for (uintptr_t c = b; c < e; c += 0x5C)
         if (!vt_ok(at<uintptr_t>((void*)c, 0x38), 2, 3))
@@ -1524,17 +1532,18 @@ static bool model_fx_ok(uintptr_t fx)
 
 static void model_fx_scrub(void* owner, const char* where)
 {
-    if (!owner || !g_text_hi)
+    if (!owner || !g_text_hi || !readable(owner, 0xC8))
         return;
     uintptr_t b = at<uintptr_t>(owner, 0xC0), e = at<uintptr_t>(owner, 0xC4);
-    if (b == e || !heap_ptr(b) || e < b || (e - b) % 0x3C || (e - b) / 0x3C > 256)
+    if (b == e || !heap_ptr(b) || e < b || (e - b) % 0x3C || (e - b) / 0x3C > 256 ||
+        !readable((const void*)b, (size_t)(e - b)))
         return;
     for (uintptr_t ent = b; ent < e; ent += 0x3C) {
         uintptr_t fx = at<uintptr_t>((void*)ent, 0x38);
         if (!fx || model_fx_ok(fx))
             continue;
         *(uintptr_t*)(ent + 0x38) = 0; // the loops skip (or make again) an entry without an effect
-        if ((uint8_t*)fx == g_fxcut_fx) { // tests: the planted parts go, the real effect is whole again (leaked)
+        if ((uint8_t*)fx == g_fxcut_fx && readable((const void*)fx, 0x14C)) { // tests: the planted parts go, the real effect is whole again (leaked)
             *(uint32_t*)(fx + 0x144) = g_fxcut_saved[0];
             *(uint32_t*)(fx + 0x148) = g_fxcut_saved[1];
             g_fxcut_fx = nullptr;
@@ -1554,24 +1563,30 @@ static void model_fx_scrub(void* owner, const char* where)
 // home camera jump) and calls through null in VisualEffect_Start, unless the guard drops it first.
 static uint8_t* fxcut_entry(void* owner, int i)
 {
+    if (!owner || !readable(owner, 0xC8))
+        return nullptr;
     uintptr_t b = at<uintptr_t>(owner, 0xC0), e = at<uintptr_t>(owner, 0xC4);
-    if (!heap_ptr(b) || e < b || (e - b) % 0x3C || i < 0 || b + (i + 1) * 0x3C > e)
+    if (!heap_ptr(b) || e < b || (e - b) % 0x3C || i < 0 || b + (i + 1) * 0x3C > e ||
+        !readable((const void*)b, (size_t)(e - b)))
         return nullptr;
     return (uint8_t*)b + i * 0x3C;
 }
 
 static void fxcut_step(void* owner)
 {
+    if (!owner || !readable(owner, 0xC8))
+        return;
     if (g_fxcut_stage == 1) { // find an owner and an entry
         uintptr_t b = at<uintptr_t>(owner, 0xC0), e = at<uintptr_t>(owner, 0xC4);
-        if (b == e || !heap_ptr(b) || e < b || (e - b) % 0x3C || (e - b) / 0x3C > 256)
+        if (b == e || !heap_ptr(b) || e < b || (e - b) % 0x3C || (e - b) / 0x3C > 256 ||
+            !readable((const void*)b, (size_t)(e - b)))
             return;
         int i = 0;
         for (uintptr_t ent = b; ent < e; ent += 0x3C, i++) {
             uintptr_t fx = at<uintptr_t>((void*)ent, 0x38);
-            if (!fx || *(const uintptr_t*)fx != g_fx_vt || !at<uint8_t>((void*)ent, 8) ||
-                !(at<uint8_t>((void*)ent, 9) | at<uint8_t>((void*)ent, 0xA)) || !model_fx_ok(fx) ||
-                !skg::vcall<bool>((void*)fx, 0x10 / 4))
+            if (!fx || !readable((const void*)fx, sizeof(uintptr_t)) || *(const uintptr_t*)fx != g_fx_vt ||
+                !at<uint8_t>((void*)ent, 8) || !(at<uint8_t>((void*)ent, 9) | at<uint8_t>((void*)ent, 0xA)) ||
+                !model_fx_ok(fx) || !skg::vcall<bool>((void*)fx, 0x10 / 4))
                 continue;
             g_fxcut_owner = (uint8_t*)owner;
             g_fxcut_entry = i;
@@ -1719,15 +1734,20 @@ constexpr size_t kFreeFruit = 0x1B8F44, kLooseFruit = 0x1B905C;
 
 static unsigned fruit_vec_scrub(uint8_t* flora, size_t off)
 {
+    if (!flora || !readable(flora + off, 8))
+        return 0;
     uintptr_t* b = at<uintptr_t*>(flora, off);
     uintptr_t* e = at<uintptr_t*>(flora, off + 4);
-    if (!b || !heap_ptr((uintptr_t)b) || e < b || e - b > 100000)
+    if (!b || !heap_ptr((uintptr_t)b) || e < b || e - b > 100000 ||
+        !readable(b, (size_t)(e - b) * sizeof(uintptr_t)))
         return 0;
+    const size_t need = (off == kFreeFruit) ? 12u : sizeof(uintptr_t);
     unsigned n = 0;
     for (uintptr_t* p = b; p < e;) {
         // a free fruit whose only reference is the pool's is freed by the take's pop (it releases the pool's
         // reference and its own): it leaves the pool without a Release (kept alive, a few hundred bytes lost)
-        if (heap_ptr(*p) && *(const uintptr_t*)*p == g_fruit_vt && (off != kFreeFruit || at<uint32_t>((void*)*p, 8) > 1)) {
+        if (heap_ptr(*p) && readable((const void*)*p, need) && *(const uintptr_t*)*p == g_fruit_vt &&
+            (off != kFreeFruit || at<uint32_t>((void*)*p, 8) > 1)) {
             p++;
             continue;
         }
@@ -2243,16 +2263,30 @@ static bool __fastcall planet_owned_guard(void* planet, void*)
 using SmGetFn = void*(__cdecl*)();
 using SmGetEmpireFn = void*(__thiscall*)(void*, uint32_t);
 using SmGetStarFn = void*(__thiscall*)(void*, uint32_t);
+using StarSpeciesProfileFn = void*(__thiscall*)(void*);
 using EmpireUpdateColorFn = void*(__thiscall*)(void*, void*);
+using SpaceUiToggleCommFn = bool(__thiscall*)(void*);
 
 static SmGetFn g_sm_get_fn;
 static SmGetEmpireFn g_sm_get_empire_orig;
 static SmGetStarFn g_sm_get_star_fn;
+static StarSpeciesProfileFn g_star_species_fn;
 static EmpireUpdateColorFn g_update_color_orig;
+static uintptr_t g_update_color_addr;
+static SpaceUiToggleCommFn g_space_ui_toggle_comm_orig;
+static uintptr_t g_space_ui_toggle_comm_addr;
+static uintptr_t g_space_active_planet_addr;
+static uintptr_t g_comm_mgr_get_fn;
+static uintptr_t g_comm_screen_active_fn;
 static uintptr_t g_galaxy_cursor_ra;
 static uintptr_t g_galaxy_click_ra;
+static uintptr_t g_space_ui_loop1_ra; // BUG-1752 (C2-1): 0x01073433
+static uintptr_t g_space_ui_loop2_ra; // BUG-1752 (C2-1): 0x01073563
 static std::atomic<unsigned> g_galaxy_null_empire_guarded{0};
+static std::atomic<unsigned> g_space_ui_comm_guarded{0};
 static std::atomic<unsigned> g_empire_color_guarded{0};
+static bool g_comm_probe_null_planet = false;
+static bool g_comm_probe_null_empire = false;
 
 static bool g_galaxy_null_empire_fix = true;
 COOP_FIX_UNSAFE("space.null_empire_galaxy", "BUG-1567", g_galaxy_null_empire_fix,
@@ -2293,16 +2327,63 @@ static void* __fastcall sm_get_empire_guard(void* sm, void*, uint32_t eid)
     void* emp = g_sm_get_empire_orig(sm, eid);
     if (!emp && g_galaxy_null_empire_fix) {
         uintptr_t ra = (uintptr_t)__builtin_return_address(0);
-        if ((g_galaxy_cursor_ra && ra == g_galaxy_cursor_ra) || (g_galaxy_click_ra && ra == g_galaxy_click_ra)) {
+        if ((g_galaxy_cursor_ra && ra == g_galaxy_cursor_ra) || (g_galaxy_click_ra && ra == g_galaxy_click_ra) ||
+            (g_space_ui_loop1_ra && ra == g_space_ui_loop1_ra) || (g_space_ui_loop2_ra && ra == g_space_ui_loop2_ra)) {
             unsigned n = ++g_galaxy_null_empire_guarded;
             if (n <= 8)
                 H->log(M, SK_WARN,
-                       "game fixes: guarded null cStarManager::GetEmpire(0x%08X) in Galaxy view (ra=%08X, BUG-1567, #%u)",
+                       "game fixes: guarded null cStarManager::GetEmpire(0x%08X) in Space UI (ra=%08X, BUG-1567/BUG-1752, #%u)",
                        eid, (unsigned)ra, n);
             return g_null_empire_sentinel;
         }
     }
     return emp;
+}
+
+// BUG-1752 (C2-2): SpaceGameUI_ToggleComm (0x01067B70) calls GetActivePlanet (0x01067C1D) and
+// cPlanet::GetEmpire (0x01067C2C) then unconditionally dereferences [planet+0x13C] (0x01067C31) and
+// [emp+0x84] (0x01067C37) when no comm screen is open. Allow closing an active comm screen normally;
+// otherwise return true when active planet or its empire is null.
+static bool __fastcall space_ui_toggle_comm_guard(void* ui, void*)
+{
+    if (g_galaxy_null_empire_fix) {
+        bool comm_open = false;
+        if (!g_comm_probe_null_planet && !g_comm_probe_null_empire && g_comm_mgr_get_fn && g_comm_screen_active_fn) {
+            if (void* cm = skg::cdecl_call<void*>(g_comm_mgr_get_fn))
+                comm_open = skg::thiscall<bool>(g_comm_screen_active_fn, cm);
+        }
+        if (!comm_open) {
+            alignas(16) uint8_t fake_planet[0x150] = {};
+            void* planet = g_comm_probe_null_planet
+                               ? nullptr
+                               : (g_comm_probe_null_empire
+                                      ? (void*)fake_planet
+                                      : (g_space_active_planet_addr
+                                             ? skg::cdecl_call<void*>(g_space_active_planet_addr)
+                                             : nullptr));
+            void* emp = (planet && readable(planet, 0x140) && g_planet_empire_fn) ? g_planet_empire_fn(planet) : nullptr;
+            if (!planet || !readable(planet, 0x140) || !emp || !readable(emp, 0x88)) {
+                unsigned n = ++g_space_ui_comm_guarded;
+                if (n <= 8 || (n & 0x3Fu) == 0)
+                    H->log(M, SK_WARN,
+                           "game fixes: skipped SpaceGameUI_ToggleComm with %s (planet=%p emp=%p, BUG-1752, #%u)",
+                           (!planet || !readable(planet, 0x140)) ? "null active planet" : "null planet empire",
+                           planet, emp, n);
+                return true;
+            }
+        }
+    }
+    return g_space_ui_toggle_comm_orig(ui);
+}
+
+static bool star_has_species_profile(void* star)
+{
+    if (!star || !readable(star, 0x84))
+        return false;
+    if (!g_star_species_fn)
+        return true;
+    void* prof = g_star_species_fn(star);
+    return prof != nullptr && readable(prof, 0x4F8);
 }
 
 static void* __fastcall empire_update_color_guard(void* emp, void*, void* out_color)
@@ -2315,7 +2396,7 @@ static void* __fastcall empire_update_color_guard(void* emp, void*, void* out_co
             void* home_star = (sm && g_sm_get_star_fn && home_sid != 0xFFFFFFFFu)
                                   ? g_sm_get_star_fn(sm, home_sid)
                                   : nullptr;
-            if (!home_star) {
+            if (!home_star || !star_has_species_profile(home_star)) {
                 uint32_t fallback_sid = 0xFFFFFFFFu;
                 void** sb = *(void***)((uint8_t*)emp + 0x88);
                 void** se = *(void***)((uint8_t*)emp + 0x8C);
@@ -2323,9 +2404,12 @@ static void* __fastcall empire_update_color_guard(void* emp, void*, void* out_co
                     for (void** it = sb; it < se; ++it) {
                         if (readable(*it, 0x74)) {
                             uint32_t sid = *(uint32_t*)((uint8_t*)(*it) + 0x70);
-                            if (sid && sid != 0xFFFFFFFFu && sm && g_sm_get_star_fn && g_sm_get_star_fn(sm, sid)) {
-                                fallback_sid = sid;
-                                break;
+                            if (sid && sid != 0xFFFFFFFFu && sm && g_sm_get_star_fn) {
+                                void* cand = g_sm_get_star_fn(sm, sid);
+                                if (cand && star_has_species_profile(cand)) {
+                                    fallback_sid = sid;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -2334,18 +2418,25 @@ static void* __fastcall empire_update_color_guard(void* emp, void*, void* out_co
                 if (fallback_sid != 0xFFFFFFFFu) {
                     if (n <= 8)
                         H->log(M, SK_WARN,
-                               "game fixes: cEmpire::UpdateAndGetColor had unset mHomeStarID=%08X; using owned star %u (BUG-1567, #%u)",
+                               "game fixes: cEmpire::UpdateAndGetColor had %s (mHomeStarID=%08X); using owned star %u (BUG-1567/BUG-1752, #%u)",
+                               home_star ? "null home-star species profile" : "unset mHomeStarID",
                                home_sid, fallback_sid, n);
-                    *(uint32_t*)((uint8_t*)emp + 0xB0) = fallback_sid;
+                    void* slot = (uint8_t*)emp + 0xB0;
+                    bool ledger = game::on_main();
+                    size_t mark = ledger ? game::swap_open(game::swap_undo_u32, slot, home_sid, "empire_color_home") : 0;
+                    *(uint32_t*)slot = fallback_sid;
                     void* ret = g_update_color_orig(emp, out_color);
-                    *(uint32_t*)((uint8_t*)emp + 0xB0) = home_sid;
+                    *(uint32_t*)slot = home_sid;
+                    if (ledger)
+                        game::swap_close(mark);
                     return ret;
                 }
                 uint32_t pol = *(uint32_t*)((uint8_t*)emp + 0x84);
                 uint32_t pal = 0x53DBCF3u + (pol % 12u);
                 if (n <= 8)
                     H->log(M, SK_WARN,
-                           "game fixes: cEmpire::UpdateAndGetColor had unset mHomeStarID=%08X and no owned stars; using palette %08X (BUG-1567, #%u)",
+                           "game fixes: cEmpire::UpdateAndGetColor had %s (mHomeStarID=%08X) and no star with species profile; using palette %08X (BUG-1567/BUG-1752, #%u)",
+                           home_star ? "null home-star species profile" : "unset mHomeStarID",
                            home_sid, pal, n);
                 *(uint32_t*)((uint8_t*)emp + 0x10) = pal;
             }
@@ -2581,17 +2672,71 @@ static int c_empirecontact(void*, int argc, const char* const* argv, SkOut* out)
                       g_planet_ui_guarded.load());
         return 0;
     }
-    bool galaxy_hooked = g_sm_get_empire_orig != nullptr && (g_galaxy_cursor_ra != 0 || g_galaxy_click_ra != 0);
+    if (argc > 1 && !strcmp(argv[1], "probe1752")) {
+        bool loops_ok = g_sm_get_empire_orig != nullptr && g_space_ui_loop1_ra != 0 && g_space_ui_loop2_ra != 0;
+        bool comm_planet_ok = false, comm_emp_ok = false, color_species_ok = false;
+        if (g_space_ui_toggle_comm_addr && g_space_ui_toggle_comm_orig) {
+            alignas(16) uint8_t dummy_ui[0x240] = {};
+            unsigned c0 = g_space_ui_comm_guarded.load();
+            g_comm_probe_null_planet = true;
+            bool r1 = skg::thiscall<bool>(g_space_ui_toggle_comm_addr, (void*)dummy_ui);
+            g_comm_probe_null_planet = false;
+            comm_planet_ok = r1 && g_space_ui_comm_guarded.load() > c0;
+            unsigned c1 = g_space_ui_comm_guarded.load();
+            g_comm_probe_null_empire = true;
+            bool r2 = skg::thiscall<bool>(g_space_ui_toggle_comm_addr, (void*)dummy_ui);
+            g_comm_probe_null_empire = false;
+            comm_emp_ok = r2 && g_space_ui_comm_guarded.load() > c1;
+        }
+        if (g_update_color_addr && g_update_color_orig && g_sm_get_fn && g_sm_get_star_fn && g_star_species_fn) {
+            void* sm = g_sm_get_fn();
+            uint32_t sid = argc > 2 ? (uint32_t)strtoul(argv[2], nullptr, 0) : 0;
+            void* star = (sm && sid) ? g_sm_get_star_fn(sm, sid) : nullptr;
+            if (star && readable(star, 0x84)) {
+                uint32_t saved_type = *(uint32_t*)((uint8_t*)star + 0x4C);
+                uint32_t saved_key[4] = {};
+                memcpy(saved_key, (uint8_t*)star + 0x74, sizeof saved_key); // +0x74..+0x83 (key + cached profile)
+                *(uint32_t*)((uint8_t*)star + 0x4C) = 0;
+                memset((uint8_t*)star + 0x74, 0, sizeof saved_key);
+                alignas(16) uint8_t fake_emp[0x100] = {};
+                *(uint32_t*)(fake_emp + 0x10) = 0x53DBCF1u;
+                *(uint32_t*)(fake_emp + 0x50) = 0x40u;
+                *(uint32_t*)(fake_emp + 0x84) = 0x12345u;
+                *(uint32_t*)(fake_emp + 0xB0) = sid;
+                float rgb[3] = {-1.f, -1.f, -1.f};
+                unsigned g0 = g_empire_color_guarded.load();
+                skg::thiscall<void*>(g_update_color_addr, (void*)fake_emp, (void*)rgb);
+                *(uint32_t*)((uint8_t*)star + 0x4C) = saved_type;
+                memcpy((uint8_t*)star + 0x74, saved_key, sizeof saved_key);
+                uint32_t want_pal = 0x53DBCF3u + (0x12345u % 12u);
+                color_species_ok = g_empire_color_guarded.load() > g0 && *(uint32_t*)(fake_emp + 0x10) == want_pal;
+            }
+        }
+        H->out_printf(out,
+                      "empirecontact probe1752: loops=%s (loop1_ra=%08X loop2_ra=%08X) comm_null_planet=%s "
+                      "comm_null_empire=%s color_null_species=%s comm_guarded=%u color_guarded=%u\n",
+                      loops_ok ? "ok" : "fail", (unsigned)g_space_ui_loop1_ra, (unsigned)g_space_ui_loop2_ra,
+                      comm_planet_ok ? "ok" : "fail", comm_emp_ok ? "ok" : "fail",
+                      color_species_ok ? "ok" : "fail", g_space_ui_comm_guarded.load(),
+                      g_empire_color_guarded.load());
+        return (loops_ok && comm_planet_ok && comm_emp_ok && color_species_ok) ? 0 : 1;
+    }
+    bool galaxy_hooked = g_sm_get_empire_orig != nullptr &&
+                         (g_galaxy_cursor_ra != 0 || g_galaxy_click_ra != 0 ||
+                          g_space_ui_loop1_ra != 0 || g_space_ui_loop2_ra != 0);
     bool color_hooked = g_update_color_orig != nullptr;
     bool rollover_hooked = g_planet_tech_orig != nullptr && g_planet_rollover_ra != 0;
     bool leave_hooked = g_empire_culture_copy_orig != nullptr && g_empire_spawn_visitor_orig != nullptr;
     H->out_printf(out,
                   "empirecontact: hooked=%d fix=%d guarded=%u ui_guarded=%u galaxy_hooked=%d galaxy_fix=%d "
-                  "galaxy_guarded=%u color_hooked=%d color_fix=%d color_guarded=%u "
+                  "galaxy_guarded=%u loop1_ra=%08X loop2_ra=%08X comm_hook=%d comm_guarded=%u "
+                  "color_hooked=%d color_fix=%d color_guarded=%u "
                   "rollover_hooked=%d rollover_fix=%d rollover_guarded=%u "
                   "leave_hooked=%d leave_fix=%d culture_guarded=%u visitor_guarded=%u\n",
                   (int)hooked, (int)g_empire_contact_fix, g_empire_contact_guarded.load(), g_planet_ui_guarded.load(),
                   (int)galaxy_hooked, (int)g_galaxy_null_empire_fix, g_galaxy_null_empire_guarded.load(),
+                  (unsigned)g_space_ui_loop1_ra, (unsigned)g_space_ui_loop2_ra,
+                  (int)(g_space_ui_toggle_comm_orig != nullptr), g_space_ui_comm_guarded.load(),
                   (int)color_hooked, (int)g_empire_color_homestar_fix, g_empire_color_guarded.load(),
                   (int)rollover_hooked, (int)g_null_empire_rollover_fix, g_rollover_null_empire_guarded.load(),
                   (int)leave_hooked, (int)g_null_empire_leave_fix, g_culture_copy_null_guarded.load(),
@@ -2629,10 +2774,14 @@ static bool creature_bone_slot_ok(const void* creature, int bone_idx, bool check
     if (!mdl || !readable(mdl, 0x2EC))
         return false;
     const uint8_t* bones = *(const uint8_t* const*)((const uint8_t*)mdl + 0x2E4);
-    if (!bones)
+    const uint8_t* bones_end = *(const uint8_t* const*)((const uint8_t*)mdl + 0x2E8);
+    if (!bones || !bones_end || bones_end <= bones)
+        return false;
+    const size_t span = (size_t)(bones_end - bones);
+    if (span % 0x2BCu != 0 || (size_t)bone_idx >= span / 0x2BCu)
         return false;
     const uint8_t* slot = bones + (size_t)bone_idx * 0x2BCu;
-    if (!readable(slot, 0x20))
+    if (!readable(slot, 0x2BC))
         return false;
     if (check_entry_ptr) {
         const void* bone_obj = *(const void* const*)slot;
@@ -2895,9 +3044,13 @@ static void __fastcall spatial_bbox_guard(void* self, void*, const float* bbox, 
         void* model = *(void**)(bytes + 0x9C);
         uint8_t flags = bytes[0x50];
         if ((flags & 0x40u) && (!model || !readable(model, 0x70))) {
+            bool ledger = game::on_main();
+            size_t mark = ledger ? game::swap_open(game::swap_undo_or32, bytes + 0x50, 0x40u, "spatial_bbox_flag") : 0;
             bytes[0x50] = (uint8_t)(flags & ~0x40u);
             g_spatial_bbox_orig(self, bbox, scale);
             bytes[0x50] |= 0x40u;
+            if (ledger)
+                game::swap_close(mark);
             unsigned n = ++g_spatial_bbox_guarded;
             if (n <= 8 || (n & 0xFFu) == 0)
                 H->log(M, SK_WARN,
@@ -3082,7 +3235,6 @@ static MissionHomeCheckFn g_mission_home_orig = nullptr;
 static EmpireExpandStarFn g_empire_expand_orig = nullptr;
 static uintptr_t g_mission_home_addr = 0;
 static uintptr_t g_empire_expand_addr = 0;
-static uintptr_t g_space_active_planet_addr = 0;
 static std::atomic<unsigned> g_mission_home_guarded{0};
 static std::atomic<unsigned> g_empire_expand_guarded{0};
 static bool g_mission_probe_null_planet = false;
@@ -3455,14 +3607,18 @@ void init(const SkHost* host, SkMod* mod)
         g_planet_owned_orig = nullptr;
     H->log(M, SK_INFO, "game fixes: null empire contact guard %s, SpaceGameUI badge guard %s (BUG-1544)",
            emp_contact ? "on" : "off", planet_ui ? "on" : "off");
-    // BUG-1567: Galaxy-view null cStarManager::GetEmpire guard (0x0106CA9F / 0x00FDC5FD) and
-    // cEmpire::UpdateAndGetColor unset-mHomeStarID guard (0x00BB0F22).
+    // BUG-1567 & BUG-1752: Space null cStarManager::GetEmpire guards (0x0106CA9F, 0x00FDC5FD, 0x01073433, 0x01073563),
+    // SpaceGameUI_ToggleComm null active-planet / empire guard (0x01067C31 / 0x01067C37), and
+    // cEmpire::UpdateAndGetColor unset-mHomeStarID / null-GetSpeciesProfile guard (0x00BB0F22 / 0x00C32EC0 / 0x00C3308F).
     memset(g_null_empire_sentinel, 0, sizeof g_null_empire_sentinel);
     g_null_empire_sentinel[0x84 / 4] = 0xFFFFFFFEu;
     g_sm_get_fn = (SmGetFn)H->sym("Simulator::cStarManager::Get");
     g_sm_get_star_fn = (SmGetStarFn)H->sym("Simulator::cStarManager::GetStarRecord");
+    g_star_species_fn = (StarSpeciesProfileFn)H->sym("cStarRecord_GetSpeciesProfile");
+    g_space_active_planet_addr = H->sym("SporeCoop::Space_GetActivePlanet");
     uintptr_t sm_get_emp = H->sym("Simulator::cStarManager::GetEmpire");
     uintptr_t on_gal_enter = H->sym("SporeCoop::cAppModeSpace_OnGalaxyEntered");
+    uintptr_t space_ui_msg = H->sym("SporeCoop::SpaceGameUI_HandleUIMessage");
     if (sm_get_emp && g_space_ui_update) {
         uintptr_t cur_fn = follow_rel32_call(g_space_ui_update + 0xA9); // 0x01074479 -> 0x0106C960
         if (cur_fn && verify_rel32_call(cur_fn + 0x137, sm_get_emp) &&
@@ -3477,11 +3633,41 @@ void init(const SkHost* host, SkMod* mod)
             memcmp((const void*)(call_site + 0xA), "\x8B\x8F\x84\x00\x00\x00", 6) == 0)
             g_galaxy_click_ra = call_site + 5; // 0x00FDC5F8
     }
-    bool gal_null_emp = sm_get_emp && (g_galaxy_cursor_ra || g_galaxy_click_ra) &&
+    if (sm_get_emp && space_ui_msg) {
+        uintptr_t loop1_call = space_ui_msg + 0x6BE; // 0x0107342E
+        if (verify_rel32_call(loop1_call, sm_get_emp) &&
+            readable((const void*)(loop1_call + 5), 6) &&
+            memcmp((const void*)(loop1_call + 5), "\x8B\xB0\x84\x00\x00\x00", 6) == 0)
+            g_space_ui_loop1_ra = loop1_call + 5; // 0x01073433
+        uintptr_t loop2_call = space_ui_msg + 0x7EE; // 0x0107355E
+        if (verify_rel32_call(loop2_call, sm_get_emp) &&
+            readable((const void*)(loop2_call + 5), 8) &&
+            memcmp((const void*)(loop2_call + 5), "\x8B\xF0\x8B\xBE\x84\x00\x00\x00", 8) == 0)
+            g_space_ui_loop2_ra = loop2_call + 5; // 0x01073563
+    }
+    bool gal_null_emp = sm_get_emp &&
+                        (g_galaxy_cursor_ra || g_galaxy_click_ra || g_space_ui_loop1_ra || g_space_ui_loop2_ra) &&
                         H->hook_create(M, (void*)sm_get_emp, (void*)&sm_get_empire_guard,
                                        (void**)&g_sm_get_empire_orig) == 0;
     if (!gal_null_emp)
         g_sm_get_empire_orig = nullptr;
+    uintptr_t toggle_comm = H->sym("SporeCoop::SpaceGameUI_ToggleComm");
+    g_space_ui_toggle_comm_addr = toggle_comm;
+    bool toggle_comm_sig = toggle_comm && g_space_active_planet_addr && g_planet_empire_fn &&
+                           verify_rel32_call(toggle_comm + 0xAD, g_space_active_planet_addr) &&
+                           verify_rel32_call(toggle_comm + 0xBC, (uintptr_t)g_planet_empire_fn) &&
+                           readable((const void*)(toggle_comm + 0xC1), 12) &&
+                           memcmp((const void*)(toggle_comm + 0xC1),
+                                  "\x8B\x8E\x3C\x01\x00\x00\x8B\xB0\x84\x00\x00\x00", 12) == 0;
+    if (toggle_comm_sig) {
+        g_comm_mgr_get_fn = follow_rel32_call(toggle_comm + 0x8D);
+        g_comm_screen_active_fn = follow_rel32_call(toggle_comm + 0x94);
+    }
+    bool toggle_comm_ok = toggle_comm_sig &&
+                          H->hook_create(M, (void*)toggle_comm, (void*)&space_ui_toggle_comm_guard,
+                                         (void**)&g_space_ui_toggle_comm_orig) == 0;
+    if (!toggle_comm_ok)
+        g_space_ui_toggle_comm_orig = nullptr;
     uintptr_t upd_col = 0;
     if (uintptr_t add_star = H->sym("Simulator::cEmpire::AddStarOwnership")) {
         // Verified call chain: AddStarOwnership+0x11F (0xC3441F) -> ConvertPlanetOwner (0xC73940) -> +0x9E (0xC739DE) -> UpdateAndGetColor (0xC32E30).
@@ -3492,15 +3678,18 @@ void init(const SkHost* host, SkMod* mod)
             memcmp((const void*)(cand + 0x0A), "\x8B\x45\x10\x8D\x88\x0D\x43\xC2\xFA", 9) == 0)
             upd_col = cand;
     }
+    g_update_color_addr = upd_col;
     bool emp_col_home = upd_col && g_sm_get_fn && g_sm_get_star_fn &&
                         H->hook_create(M, (void*)upd_col, (void*)&empire_update_color_guard,
                                        (void**)&g_update_color_orig) == 0;
     if (!emp_col_home)
         g_update_color_orig = nullptr;
     H->log(M, SK_INFO,
-           "game fixes: Galaxy null-empire guard %s (cursor_ra=%08X click_ra=%08X), UpdateAndGetColor homestar guard %s (BUG-1567)",
+           "game fixes: Space null-empire guard %s (cursor_ra=%08X click_ra=%08X loop1_ra=%08X loop2_ra=%08X), "
+           "ToggleComm guard %s (ra=%08X), UpdateAndGetColor guard %s (BUG-1567/BUG-1752)",
            gal_null_emp ? "on" : "off", (unsigned)g_galaxy_cursor_ra, (unsigned)g_galaxy_click_ra,
-           emp_col_home ? "on" : "off");
+           (unsigned)g_space_ui_loop1_ra, (unsigned)g_space_ui_loop2_ra, toggle_comm_ok ? "on" : "off",
+           toggle_comm_sig ? (unsigned)(toggle_comm + 0xC1) : 0u, emp_col_home ? "on" : "off");
     // BUG-1626 (GitHub #228): SpaceGameUI_UpdatePlanetRollover null-empire guard (0x0106BF0B) and
     // LeavePlanet null cEmpire::GetCultureSetCopy / SpawnVisitorUFO guards (0x00AF0CE5 / 0x00C32810).
     uintptr_t ptl = H->sym("SporeCoop::cPlanet_GetTechLevel");
@@ -3567,7 +3756,7 @@ void init(const SkHost* host, SkMod* mod)
                    "coop.speciesguard [probe] - null cPlanet::GetSpeciesProfile / GetSpeciesName / Civ_SetSpeciesKey guards (BUG-1703)",
                    c_speciesguard, nullptr, SK_CMD_MAIN_THREAD);
     H->command_add(M, "coop.empirecontact",
-                   "coop.empirecontact [orphan <planet_hex> | probe <planet_hex>] - null empire IsContactedByPlayer / Galaxy / UpdateAndGetColor guards (BUG-1544, BUG-1567)",
+                   "coop.empirecontact [orphan <planet_hex> | probe <planet_hex> | probe1752 [star_id]] - null empire IsContactedByPlayer / Space UI / ToggleComm / UpdateAndGetColor guards (BUG-1544, BUG-1567, BUG-1752)",
                    c_empirecontact, nullptr, SK_CMD_MAIN_THREAD);
     uintptr_t bxf = H->sym("SporeCoop::Creature_GetBoneTransform");
     uintptr_t batt = H->sym("SporeCoop::Creature_AttachToBone");
@@ -3721,7 +3910,8 @@ std::string status()
            std::to_string(g_menu_dropped.load()) + "), Cell fluid calls guarded " +
            std::to_string(g_cell_fluid_guarded.load()) + ", null empire contacts guarded " +
            std::to_string(g_empire_contact_guarded.load()) + " (SpaceGameUI badges " +
-           std::to_string(g_planet_ui_guarded.load()) + ", rollover " +
+           std::to_string(g_planet_ui_guarded.load()) + ", comm " +
+           std::to_string(g_space_ui_comm_guarded.load()) + ", rollover " +
            std::to_string(g_rollover_null_empire_guarded.load()) + ", leave culture/visitor " +
            std::to_string(g_culture_copy_null_guarded.load()) + "/" +
            std::to_string(g_spawn_visitor_null_guarded.load()) + ", planet species/name/key " +

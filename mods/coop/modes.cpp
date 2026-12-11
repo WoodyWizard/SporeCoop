@@ -14,6 +14,7 @@
 #include "creations.h"
 #include "creature_hp.h"
 #include "game.h"
+#include "lifecycle.h"
 #include "sporekit.h"
 #include "sporekit_game.hpp"
 #include "fixes.h"
@@ -883,6 +884,9 @@ struct UfoIdent {
     uint32_t serial;
 };
 static std::unordered_map<void*, UfoIdent> g_ufo_ident;
+// BUG-1736 / BUG-1751: clear stale Space partner puppet UFO pointers on session end and world change
+LIFECYCLE_HOOK("modes.ufo_ident", lifecycle::kSessionEnd | lifecycle::kWorldChange, 0,
+               [](const lifecycle::Ctx&) { g_ufo_ident.clear(); }, true);
 // BUG-0218: the identity is the object serial, not the flags. Our puppet whose invincible byte the
 // game cleared gets it back; our puppet that a game mission took (owner mission +0x800) is retired
 // (held still, never sent or fired, destroyed once the mission lets go). Off: the 0.7.3.0 check
@@ -1680,7 +1684,8 @@ static void cell_drive(void* cp, const net::PlayerState& s_in, drive::State&, do
     // ~3.5 s at its own moment (docs/re/cell.md#cell-world-scale): draw it in ours (as the mirrors,
     // BUG-0511)
     float k = 1.f;
-    if (net::SnapshotBuffer::scale_lerp && s_in.scale > 0)
+    // BUG-1750: reject +Inf / huge scale so pos/vel multiplication cannot produce NaN/Inf
+    if (net::SnapshotBuffer::scale_lerp && std::isfinite(s_in.scale) && s_in.scale > 0 && s_in.scale < 1e4f)
         if (uint8_t* g0 = cell_game()) {
             float own = *(float*)(g0 + 0x514C);
             if (own > 0 && std::isfinite(own))

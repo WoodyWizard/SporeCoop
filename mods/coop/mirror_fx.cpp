@@ -117,10 +117,10 @@ static bool g_stops_fix = true;
 COOP_FIX("mirror.fx_stops", "BUG-1516", g_stops_fix, "tribe / creature: the end of an effect, sneak or sprint of a host's animal or member always reaches the guest's mirror (a burst of effects dropped it)");
 static uint32_t g_ends_unlimited; // ends sent past the empty limit
 
-// end: a stop / an off edge (BUG-1516)
-static void send(Kind k, const net::Writer& w, bool reliable, bool end = false)
+// end: a stop / an off edge (BUG-1516); token_paid: caller already took a token before mutating g_keys (BUG-1761)
+static void send(Kind k, const net::Writer& w, bool reliable, bool end = false, bool token_paid = false)
 {
-    if (!take_token()) {
+    if (!token_paid && !take_token()) {
         if (!end || !g_stops_fix) {
             g_dropped++;
             return;
@@ -149,8 +149,12 @@ static size_t g_keys_n;
 static uint32_t g_keys_seq, g_keys_evicted, g_keys_lost;
 static bool g_keys_fix = true;
 COOP_FIX("mirror.fx_keys", "BUG-1049", g_keys_fix, "tribe / creature: the host's keyed effect table ends with the session and the world, and a full table stops its oldest effect on the guest instead of losing it");
-LIFECYCLE_STATE("mirror_fx.keys", lifecycle::kSession | lifecycle::kWorld, &g_keys_fix, [] { g_keys_n = 0; },
-                []() -> size_t { return g_keys_n; });
+LIFECYCLE_STATE("mirror_fx.keys", lifecycle::kSession | lifecycle::kWorld, &g_keys_fix,
+                [] {
+                    g_keys_n = 0;
+                    g_rx_stops.clear();
+                },
+                []() -> size_t { return g_keys_n + g_rx_stops.size(); });
 static bool key_take(uint8_t s, uint16_t id, uint32_t key)
 {
     for (size_t i = 0; i < g_keys_n; i++)
@@ -182,7 +186,8 @@ static bool key_put(uint8_t s, uint16_t id, uint32_t key, KeyOn* out)
     g_keys[g_keys_n++] = {s, id, key, ++g_keys_seq};
     return evicted;
 }
-static void send_effect(uint8_t s, uint16_t id, bool stop, uint8_t pool, uint32_t eid, uint32_t key);
+static void send_effect(uint8_t s, uint16_t id, bool stop, uint8_t pool, uint32_t eid, uint32_t key,
+                        bool token_paid = false);
 // a keyed start the host relays: remembered, and the oldest one's stop sent when the table is full
 static void key_start(uint8_t s, uint16_t id, uint32_t key)
 {
@@ -193,11 +198,11 @@ static void key_start(uint8_t s, uint16_t id, uint32_t key)
     }
 }
 
-static void send_effect(uint8_t s, uint16_t id, bool stop, uint8_t pool, uint32_t eid, uint32_t key)
+static void send_effect(uint8_t s, uint16_t id, bool stop, uint8_t pool, uint32_t eid, uint32_t key, bool token_paid)
 {
     net::Writer w;
     w.u8(K_EFFECT); w.u8(s); w.u16(id); w.u8(stop ? 1 : 0); w.u8(pool); w.u32(eid); w.u32(key);
-    send(K_EFFECT, w, pool != 3, stop); // a one-shot is worth nothing late; starts and stops are a pair
+    send(K_EFFECT, w, pool != 3, stop, token_paid); // a one-shot is worth nothing late; starts and stops are a pair
 }
 
 void on_creature_effect(void* c, const game::EffectEvent& ev)
@@ -211,13 +216,19 @@ void on_creature_effect(void* c, const game::EffectEvent& ev)
     if (ev.stop) {
         if (!ev.key || !key_take(s, id, ev.key))
             return;
-    } else {
-        if (!ev.id || (ev.pool != 1 && ev.pool != 2 && ev.pool != 3))
-            return;
-        if (ev.pool != 3)
-            key_start(s, id, ev.key);
+        send_effect(s, id, true, 0, ev.id, ev.key, false);
+        return;
     }
-    send_effect(s, id, ev.stop, ev.stop ? 0 : ev.pool, ev.id, ev.key);
+    if (!ev.id || (ev.pool != 1 && ev.pool != 2 && ev.pool != 3))
+        return;
+    // BUG-1761: check rate limit BEFORE mutating g_keys / evicting an active key for a start that will be dropped
+    if (!take_token()) {
+        g_dropped++;
+        return;
+    }
+    if (ev.pool != 3)
+        key_start(s, id, ev.key);
+    send_effect(s, id, false, ev.pool, ev.id, ev.key, true);
 }
 
 // SporeCoop::CreatureSetSneaking 0xC1B030: thiscall(creature, bool on, bool force) ret 8; its byte +0xBB1 says whether

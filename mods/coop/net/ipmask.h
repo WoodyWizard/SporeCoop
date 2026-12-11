@@ -69,4 +69,17 @@ inline std::string mask_ip(uint32_t ip, uint16_t port)
     return r;
 }
 
+// BUG-1760: redact raw host/IP embedded in "cannot resolve <host>..." DNS errors when streamer Hide IP is on
+inline std::string redact_resolve_error(const std::string& msg)
+{
+    static constexpr const char kPrefix[] = "cannot resolve ";
+    constexpr size_t kPrefixLen = sizeof(kPrefix) - 1;
+    if (msg.rfind(kPrefix, 0) != 0)
+        return msg;
+    size_t sp = msg.find(" (", kPrefixLen);
+    if (sp != std::string::npos)
+        return std::string(kPrefix) + "<hidden>" + msg.substr(sp);
+    return std::string(kPrefix) + "<hidden>";
+}
+
 } // namespace net

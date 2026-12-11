@@ -1110,6 +1110,14 @@ static void test_v087_rivals_ui_privacy_and_ranks()
                 CHECK(std::string(i18n::tr_lang(l, k)) != k, "v0.8.7 i18n key translated");
         }
     }
+
+    // BUG-1749: out-of-range player ids (4, 255) rejected by valid_player() before indexing race.players[4]
+    {
+        CHECK(!rivals::valid_player(4), "BUG-1749: player id 4 rejected");
+        CHECK(!rivals::valid_player(255), "BUG-1749: player id 255 rejected");
+        for (uint8_t id = 0; id < 4; id++)
+            CHECK(rivals::valid_player(id), "BUG-1749: player id 0..3 accepted");
+    }
 }
 
 int main()

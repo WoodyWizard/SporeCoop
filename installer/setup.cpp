@@ -12,7 +12,9 @@
 #include <shlobj.h>
 #include <tlhelp32.h>
 
+#include <algorithm>
 #include <atomic>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -31,43 +33,60 @@ constexpr const char* kGog2024Sha = "dc04aee5a3debc3f1ad4c1a937460e99a29b9bd3bc2
 constexpr const char* kGog2024Code = "5a8267b23a1b916d7e920942d8375ea7fdb2d10a12aca0e603168a8a649f5f8f"; // code_sha256
 constexpr const char* kSteamSha = "3010a413f9a4a05ee9c4de24756c1c94c7fb218f70cad29bcf5bc0b4abfa2466";
 constexpr const char* kGog2024Data = "ae1f385a50edee3b3159289eb7074556756b8f6d60a76d111172aba836f1eda9"; // data_sha256
-// BUG-1125: the GOG 2016 build, no longer supported (0.7.8; its symbols are gone since 0.7.15): named, not installed
-constexpr const char* kGog2016Sha = "922af7c7908af2614b9caca2ffb1ec2353442022fd124866105724acaa24c26e";
-constexpr UINT WM_DONE = WM_APP + 1, WM_INFO = WM_APP + 2;
+constexpr UINT WM_DONE = WM_APP + 1, WM_INFO = WM_APP + 2, WM_PROGRESS = WM_APP + 3;
 
 struct Options {
     bool silent = false, uninstall = false;
     std::wstring dir, log;
     inst::Options inst;
 } g_opt;
+wchar_t g_log_path[MAX_PATH * 2] = {}; // POD copy for log() so background threads never touch g_opt on exit (BUG-1767)
 
 HWND g_wnd, g_dir, g_game, g_inst, g_latest, g_ver, g_status, g_install, g_remove, g_close;
 HFONT g_font, g_bold;
 // BUG-1545: versions shown in g_ver (empty string = placeholder such as "Checking GitHub...")
 std::vector<std::string> g_ver_values;
 std::string g_selected_ver;
-// BUG-0077: the release check's result, shared by the check thread, the window and the install job
-// (each copies it under the box's lock; the job never writes a global the others read)
-upd::ReleaseBox g_rel;
+bool g_user_selected_ver = false; // BUG-1766: true only when /version: CLI arg or user CBN_SELCHANGE chose a version
+// BUG-0077 / BUG-1767: shared_ptr keeps ReleaseBox alive if check_thread outlives wWinMain exit
+std::shared_ptr<upd::ReleaseBox> g_rel = std::make_shared<upd::ReleaseBox>();
+std::shared_ptr<std::atomic<bool>> g_check_cancel = std::make_shared<std::atomic<bool>>(false);
+HANDLE g_check = nullptr;
 std::atomic<bool> g_busy{false};
-HANDLE g_job; // BUG-0139: the running job's thread (waited for before the setup ends)
+HANDLE g_job = nullptr; // BUG-0139: the running job's thread (waited for before the setup ends)
 
 using inst::is_game;
 
 std::wstring trim_slash(std::wstring p)
 {
-    while (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/'))
-        p.pop_back();
+    for (;;) {
+        if (p.size() >= 2 && p.back() == L'.' && (p[p.size() - 2] == L'\\' || p[p.size() - 2] == L'/')) {
+            p.pop_back(); // BUG-1767: normalize "D:\." -> "D:\" and "C:\Spore\." -> "C:\Spore\"
+            continue;
+        }
+        if (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/')) {
+            p.pop_back();
+            continue;
+        }
+        break;
+    }
     return p;
 }
 
 std::wstring reg_str(HKEY root, const wchar_t* key, const wchar_t* value)
 {
-    wchar_t b[MAX_PATH * 2] = {};
-    DWORD sz = sizeof b;
-    for (REGSAM view : {KEY_WOW64_32KEY, KEY_WOW64_64KEY})
-        if (RegGetValueW(root, key, value, RRF_RT_REG_SZ | view, nullptr, b, &sz) == ERROR_SUCCESS)
+    // BUG-1766: open subkey with KEY_WOW64_* view and reset buffer size on each iteration
+    for (REGSAM view : {KEY_WOW64_32KEY, KEY_WOW64_64KEY}) {
+        HKEY h = nullptr;
+        if (RegOpenKeyExW(root, key, 0, KEY_READ | view, &h) != ERROR_SUCCESS)
+            continue;
+        wchar_t b[MAX_PATH * 2] = {};
+        DWORD sz = sizeof b;
+        LONG r = RegGetValueW(h, nullptr, value, RRF_RT_REG_SZ, nullptr, b, &sz);
+        RegCloseKey(h);
+        if (r == ERROR_SUCCESS)
             return b;
+    }
     return {};
 }
 
@@ -157,7 +176,10 @@ std::vector<uint8_t> read_file(const std::wstring& path)
     if (f == INVALID_HANDLE_VALUE)
         return {};
     LARGE_INTEGER sz{};
-    GetFileSizeEx(f, &sz);
+    if (!GetFileSizeEx(f, &sz) || sz.QuadPart <= 0 || sz.QuadPart > (256ll << 20)) {
+        CloseHandle(f);
+        return {};
+    }
     std::vector<uint8_t> b((size_t)sz.QuadPart);
     DWORD got = 0;
     ReadFile(f, b.data(), (DWORD)b.size(), &got, nullptr);
@@ -166,46 +188,7 @@ std::vector<uint8_t> read_file(const std::wstring& path)
     return b;
 }
 
-// code_sha256 (the definition is in sporekit/sha256.cpp and tools/exe_info.py): ImageBase,
-// AddressOfEntryPoint, then every section but .rsrc (name, address, size, raw bytes).
-// data: data_sha256 instead (no entry point, no .text and no .bind: a packed exe, Steam's DRM)
-std::string code_sha(const std::vector<uint8_t>& d, bool data = false)
-{
-    auto u16 = [&](size_t o) -> uint32_t { return o + 2 <= d.size() ? d[o] | d[o + 1] << 8 : 0; };
-    auto u32 = [&](size_t o) -> uint32_t { return o + 4 <= d.size() ? u16(o) | u16(o + 2) << 16 : 0; };
-    if (d.size() < 0x40 || u16(0) != 0x5A4D)
-        return {};
-    size_t pe = u32(0x3C);
-    if (u32(pe) != 0x00004550 || u16(pe + 24) != 0x10B)
-        return {};
-    size_t nsec = u16(pe + 6), opt = pe + 24, sec = opt + u16(pe + 20);
-    std::vector<uint8_t> m;
-    auto put32 = [&](uint32_t v) {
-        for (int i = 0; i < 4; i++)
-            m.push_back((uint8_t)(v >> (8 * i)));
-    };
-    put32(u32(opt + 28)); // ImageBase
-    if (!data)
-        put32(u32(opt + 16)); // AddressOfEntryPoint
-    for (size_t i = 0; i < nsec; i++) {
-        size_t o = sec + i * 40;
-        if (o + 40 > d.size())
-            return {};
-        if (memcmp(&d[o], ".rsrc\0\0\0", 8) == 0)
-            continue;
-        if (data && (!memcmp(&d[o], ".text\0\0\0", 8) || !memcmp(&d[o], ".bind\0\0\0", 8)))
-            continue;
-        uint32_t vsize = u32(o + 8), va = u32(o + 12), rsize = u32(o + 16), raw = u32(o + 20);
-        uint32_t n = vsize < rsize ? vsize : rsize;
-        if ((size_t)raw + n > d.size())
-            return {};
-        m.insert(m.end(), d.begin() + o, d.begin() + o + 8);
-        put32(va);
-        put32(vsize);
-        m.insert(m.end(), d.begin() + raw, d.begin() + raw + n);
-    }
-    return upd::sha256_hex(m);
-}
+std::string code_sha(const std::vector<uint8_t>& d, bool data = false) { return upd::pe_code_sha(d, data); }
 
 bool game_running()
 {
@@ -221,15 +204,26 @@ bool game_running()
 
 void log(const std::string& s)
 {
-    if (g_opt.log.empty())
+    if (!g_log_path[0])
         return;
-    HANDLE f = CreateFileW(g_opt.log.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, 0, nullptr);
+    HANDLE f = CreateFileW(g_log_path, FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE)
         return;
     std::string l = s + "\r\n";
     DWORD w;
     WriteFile(f, l.data(), (DWORD)l.size(), &w, nullptr);
     CloseHandle(f);
+}
+
+std::string local_pack_version(const inst::Options& opt)
+{
+    std::wstring lp = inst::local_pack(opt);
+    if (lp.empty())
+        return {};
+    std::string v = upd::pack_version_of(upd::narrow(lp));
+    if (v.empty() && !opt.pack.empty()) // BUG-1766: read pack header version for custom /pack: filenames
+        v = upd::read_pack_version(lp);
+    return v;
 }
 
 std::wstring self_dir()
@@ -262,8 +256,8 @@ void rebuild_versions()
         EnableWindow(g_ver, FALSE);
         return;
     }
-    upd::ReleaseInfo ri = g_rel.get();
-    std::string lp_ver = upd::pack_version_of(upd::narrow(inst::local_pack(g_opt.inst)));
+    upd::ReleaseInfo ri = g_rel->get();
+    std::string lp_ver = local_pack_version(g_opt.inst);
     auto add_item = [&](const std::string& label, const std::string& val) {
         SendMessageW(g_ver, CB_ADDSTRING, 0, (LPARAM)upd::widen(label).c_str());
         g_ver_values.push_back(val);
@@ -308,7 +302,10 @@ void rebuild_versions()
                 return (int)i;
         return -1;
     };
-    int sel = find_idx(g_selected_ver);
+    // BUG-1766: preserve g_selected_ver only when the user explicitly chose it (/version: or CBN_SELCHANGE)
+    int sel = g_user_selected_ver ? find_idx(g_selected_ver) : -1;
+    if (sel < 0 && !g_opt.inst.pack.empty() && !lp_ver.empty())
+        sel = find_idx(lp_ver);
     if (sel < 0 && !lp_ver.empty() && (!ri.ok || upd::compare_versions(lp_ver, ri.rel.version) >= 0))
         sel = find_idx(lp_ver);
     if (sel < 0 && ri.ok)
@@ -328,7 +325,7 @@ void refresh()
     if (!is_game(root))
         game = upd::widen("Game: " + inst::folder_problem(root));
     else if (std::vector<uint8_t> exe = read_file(root + L"\\SporebinEP1\\SporeApp.exe");
-             upd::sha256_hex(exe) == kGog2016Sha) {
+             upd::sha256_hex(exe) == inst::kGog2016Sha) {
         game = L"Game: Spore Galactic Adventures, GOG 2016 build: this game version is not supported. Please update "
                L"to the current GOG or Steam version of Spore.";
         unsupported = true;
@@ -348,7 +345,7 @@ void refresh()
     SetWindowTextW(g_game, game.c_str());
     std::string v = is_game(root) ? upd::installed_version(root) : "";
     SetWindowTextW(g_inst, upd::widen("Installed: " + (v.empty() ? std::string("not installed") : "SporeCoop " + v)).c_str());
-    upd::ReleaseInfo ri = g_rel.get();
+    upd::ReleaseInfo ri = g_rel->get();
     std::string latest = ri.ok ? "Newest release: SporeCoop " + ri.rel.version +
                                      (ri.rel.from_web ? " (from the release page)" : "")
                          : !ri.done ? "Newest release: checking GitHub..."
@@ -358,7 +355,7 @@ void refresh()
     // the pack next to the setup / GitHub's newest release
     std::string next = (inst::g_version_pick_fix && !g_selected_ver.empty())
                            ? g_selected_ver
-                           : upd::pack_version_of(upd::narrow(inst::local_pack(g_opt.inst)));
+                           : local_pack_version(g_opt.inst);
     if ((!inst::g_version_pick_fix || g_selected_ver.empty()) && ri.ok &&
         (next.empty() || upd::compare_versions(ri.rel.version, next) > 0))
         next = ri.rel.version;
@@ -378,11 +375,21 @@ void refresh()
         EnableWindow(g_close, !g_busy);
 }
 
-DWORD WINAPI check_thread(void*)
+// BUG-1767: owns all state needed by check_thread so early window close never races CRT global destructors
+struct CheckCtx {
+    std::shared_ptr<upd::ReleaseBox> rel;
+    std::string api;
+    bool version_pick = true;
+    HWND wnd = nullptr;
+    std::shared_ptr<std::atomic<bool>> cancel;
+};
+
+DWORD WINAPI check_thread(void* p)
 {
+    std::unique_ptr<CheckCtx> ctx((CheckCtx*)p);
     upd::ReleaseInfo ri;
-    if (inst::g_version_pick_fix) {
-        ri.ok = upd::list_releases(g_opt.inst.api, ri.releases, ri.err);
+    if (ctx->version_pick) {
+        ri.ok = upd::list_releases(ctx->api, ri.releases, ri.err, ctx->cancel.get());
         if (ri.ok) {
             if (const upd::Release* def = inst::default_release(ri.releases))
                 ri.rel = *def;
@@ -390,13 +397,14 @@ DWORD WINAPI check_thread(void*)
                 ri.ok = false;
         }
     } else {
-        ri.ok = upd::latest_release(g_opt.inst.api, ri.rel, ri.err);
+        ri.ok = upd::latest_release(ctx->api, ri.rel, ri.err, ctx->cancel.get());
     }
     ri.done = true;
     if (ri.ok)
         ri.err.clear();
-    g_rel.merge(ri); // an install job may have fetched it already (one lock: BUG-0244)
-    PostMessageW(g_wnd, WM_INFO, 0, 0);
+    ctx->rel->merge(ri); // an install job may have fetched it already (one lock: BUG-0244)
+    if (!ctx->cancel->load() && ctx->wnd)
+        PostMessageW(ctx->wnd, WM_INFO, 0, 0);
     return 0;
 }
 
@@ -404,8 +412,10 @@ struct Job {
     bool uninstall;
     std::wstring root;
     inst::Options opt;
+    std::shared_ptr<upd::ReleaseBox> rel;
+    HWND wnd = nullptr;
     std::string msg;
-    bool ok;
+    bool ok = false;
     inst::Result res = inst::Result::Failed;
     std::string older, installed; // res == Older
 };
@@ -418,18 +428,21 @@ DWORD WINAPI job_thread(void* p)
     if (j->uninstall)
         j->ok = inst::do_uninstall(j->root, j->msg);
     else {
-        j->res = inst::do_install(j->root, j->opt, g_rel, j->msg, [](uint64_t got, uint64_t total) {
-            if (g_status && total) {
-                wchar_t b[96];
-                swprintf(b, 96, L"Downloading SporeCoop... %u %%", (unsigned)(got * 100 / total));
-                SetWindowTextW(g_status, b);
-            }
-        }, &j->older, &j->installed);
+        j->res = inst::do_install(
+            j->root, j->opt, *j->rel, j->msg,
+            [wnd = j->wnd](uint64_t got, uint64_t total) {
+                // BUG-1767: post progress to UI thread instead of synchronous cross-thread SetWindowTextW
+                if (wnd && total) {
+                    unsigned pct = (unsigned)std::min<uint64_t>(100, got * 100 / total);
+                    PostMessageW(wnd, WM_PROGRESS, (WPARAM)pct, 0);
+                }
+            },
+            &j->older, &j->installed);
         j->ok = j->res == inst::Result::Ok;
     }
     if (g_done_delay_ms > 0) // tests (BUG-0853): the files are in place, the window hears of it later
         Sleep((DWORD)g_done_delay_ms);
-    PostMessageW(g_wnd, WM_DONE, 0, (LPARAM)j);
+    PostMessageW(j->wnd, WM_DONE, 0, (LPARAM)j);
     return 0;
 }
 
@@ -446,22 +459,74 @@ void start_job(bool uninstall, bool downgrade = false)
     g_busy = true;
     SetWindowTextW(g_status, uninstall ? L"Removing SporeCoop..." : L"Installing SporeCoop...");
     refresh();
-    auto* j = new Job{uninstall, chosen_root(), g_opt.inst, {}, false};
+    auto* j = new Job{uninstall, chosen_root(), g_opt.inst, g_rel, g_wnd, {}, false};
     j->opt.downgrade = j->opt.downgrade || downgrade;
-    if (inst::g_version_pick_fix && !g_selected_ver.empty())
-        j->opt.version = g_selected_ver;
-    if (g_job)
+    if (inst::g_version_pick_fix && !g_selected_ver.empty()) {
+        // BUG-1766: honor explicit /pack: unless the user explicitly picked a different version in the dropdown
+        std::string lp_ver = local_pack_version(g_opt.inst);
+        if (!j->opt.pack.empty() && g_user_selected_ver && !lp_ver.empty() &&
+            upd::compare_versions(g_selected_ver, lp_ver) != 0) {
+            j->opt.pack.clear();
+            j->opt.version = g_selected_ver;
+        } else if (j->opt.pack.empty()) {
+            j->opt.version = g_selected_ver;
+        }
+    }
+    if (g_job) {
         CloseHandle(g_job);
+        g_job = nullptr;
+    }
     g_job = CreateThread(nullptr, 0, job_thread, j, 0, nullptr);
+    if (!g_job) {
+        // BUG-1767: recover cleanly if CreateThread fails instead of freezing the window and leaking j
+        delete j;
+        g_busy = false;
+        SetWindowTextW(g_status, L"Cannot start the installer thread.");
+        refresh();
+    }
+}
+
+// Win32 CommandLineToArgvW-compatible argument quoting (BUG-1767: doubles trailing backslashes before ")
+std::wstring quote_arg(const std::wstring& s)
+{
+    std::wstring out = L"\"";
+    size_t bs = 0;
+    for (wchar_t c : s) {
+        if (c == L'\\') {
+            bs++;
+        } else if (c == L'"') {
+            out.append(bs * 2 + 1, L'\\');
+            out += L'"';
+            bs = 0;
+        } else {
+            if (bs) {
+                out.append(bs, L'\\');
+                bs = 0;
+            }
+            out += c;
+        }
+    }
+    if (bs)
+        out.append(bs * 2, L'\\');
+    out += L'"';
+    return out;
 }
 
 void elevate()
 {
     wchar_t self[MAX_PATH];
     GetModuleFileNameW(nullptr, self, MAX_PATH);
-    std::wstring args = L"\"/dir:" + chosen_root() + L"\"";
+    std::wstring args = quote_arg(L"/dir:" + chosen_root());
+    if (!g_opt.inst.pack.empty())
+        args += L" " + quote_arg(L"/pack:" + g_opt.inst.pack);
     if (inst::g_version_pick_fix && !g_selected_ver.empty())
-        args += L" \"/version:" + upd::widen(g_selected_ver) + L"\"";
+        args += L" " + quote_arg(L"/version:" + upd::widen(g_selected_ver));
+    if (!g_opt.inst.api.empty() && g_opt.inst.api != upd::kLatestUrl)
+        args += L" " + quote_arg(L"/api:" + upd::widen(g_opt.inst.api));
+    if (g_opt.inst.downgrade)
+        args += L" /downgrade";
+    if (!g_opt.log.empty())
+        args += L" " + quote_arg(L"/log:" + g_opt.log);
     if ((INT_PTR)ShellExecuteW(g_wnd, L"runas", self, args.c_str(), nullptr, SW_SHOWNORMAL) > 32)
         PostQuitMessage(0);
 }
@@ -482,6 +547,7 @@ LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
     case WM_CREATE: {
         g_wnd = w;
         g_selected_ver = g_opt.inst.version;
+        g_user_selected_ver = !g_opt.inst.version.empty();
         NONCLIENTMETRICSW nm{sizeof nm};
         SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof nm, &nm, 0);
         g_font = CreateFontIndirectW(&nm.lfMessageFont);
@@ -510,7 +576,10 @@ LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
             394, 520, 18);
         rebuild_versions();
         refresh();
-        CloseHandle(CreateThread(nullptr, 0, check_thread, nullptr, 0, nullptr));
+        auto* ctx = new CheckCtx{g_rel, g_opt.inst.api, inst::g_version_pick_fix, w, g_check_cancel};
+        g_check = CreateThread(nullptr, 0, check_thread, ctx, 0, nullptr);
+        if (!g_check)
+            delete ctx;
         return 0;
     }
     case WM_COMMAND:
@@ -542,8 +611,10 @@ LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         case ID_VERSION:
             if (HIWORD(wp) == CBN_SELCHANGE) {
                 LRESULT sel = SendMessageW(g_ver, CB_GETCURSEL, 0, 0);
-                if (sel >= 0 && (size_t)sel < g_ver_values.size())
+                if (sel >= 0 && (size_t)sel < g_ver_values.size()) {
                     g_selected_ver = g_ver_values[(size_t)sel];
+                    g_user_selected_ver = true;
+                }
                 refresh();
             }
             return 0;
@@ -567,11 +638,19 @@ LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         refresh();
         // BUG-0392: GitHub did not answer (API and release page) and there is no pack next to the
         // setup: say how to install without the setup before the player presses Install
-        upd::ReleaseInfo ri = g_rel.get();
+        upd::ReleaseInfo ri = g_rel->get();
         wchar_t st[8] = {};
         GetWindowTextW(g_status, st, 8);
         if (inst::g_ga_fix && ri.done && !ri.ok && !g_busy && !st[0] && inst::local_pack(g_opt.inst).empty())
             SetWindowTextW(g_status, upd::widen(std::string("GitHub does not answer. ") + inst::kManualInstall).c_str());
+        return 0;
+    }
+    case WM_PROGRESS: {
+        if (g_busy && g_status) {
+            wchar_t b[96];
+            swprintf(b, 96, L"Downloading SporeCoop... %u %%", (unsigned)wp);
+            SetWindowTextW(g_status, b);
+        }
         return 0;
     }
     case WM_DONE: {
@@ -609,6 +688,7 @@ LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         DestroyWindow(w);
         return 0;
     case WM_DESTROY:
+        g_check_cancel->store(true);
         PostQuitMessage(0);
         return 0;
     }
@@ -655,8 +735,11 @@ void parse_args()
             g_opt.inst.pack = val(L"/pack:");
         else if (!val(L"/api:").empty())
             g_opt.inst.api = upd::narrow(val(L"/api:"));
-        else if (!val(L"/log:").empty())
+        else if (!val(L"/log:").empty()) {
             g_opt.log = val(L"/log:");
+            wcsncpy(g_log_path, g_opt.log.c_str(), MAX_PATH * 2 - 1);
+            g_log_path[MAX_PATH * 2 - 1] = L'\0';
+        }
     }
     LocalFree(a);
 }
@@ -685,7 +768,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show)
             log(note);
         std::string msg;
         bool ok = g_opt.uninstall ? inst::do_uninstall(root, msg)
-                                  : inst::do_install(root, g_opt.inst, g_rel, msg) == inst::Result::Ok;
+                                  : inst::do_install(root, g_opt.inst, *g_rel, msg) == inst::Result::Ok;
         log(std::string(ok ? "OK: " : "FAILED: ") + msg);
         return ok ? 0 : 1;
     }
@@ -714,7 +797,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show)
             DispatchMessageW(&msg);
         }
     }
+    g_check_cancel->store(true);
     if (g_job && inst::g_fix) // BUG-0139: never end the process under a running job
         WaitForSingleObject(g_job, INFINITE);
+    if (g_job) {
+        CloseHandle(g_job);
+        g_job = nullptr;
+    }
+    if (g_check) {
+        WaitForSingleObject(g_check, 500);
+        CloseHandle(g_check);
+        g_check = nullptr;
+    }
     return 0;
 }

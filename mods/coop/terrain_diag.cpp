@@ -248,8 +248,8 @@ int c_terrain(void*, int argc, const char* const* argv, SkOut* out)
         if (t && pm && skg::readable((uint8_t*)t + 0x770, 8)) {
             uint8_t* bg = *(uint8_t**)((uint8_t*)t + 0x770);
             uint8_t* en = *(uint8_t**)((uint8_t*)t + 0x774);
-            for (uint8_t* e = bg; bg && e + 0xAC <= en && !found; e += 0xAC)
-                if (*(uint32_t*)(e + 0xA8) == want) {
+            for (uint8_t* e = bg; bg && en > bg && e + 0xAC <= en && !found; e += 0xAC)
+                if (skg::readable(e, 0xAC) && *(uint32_t*)(e + 0xA8) == want) {
                     memcpy(xf, e, 0x38);
                     found = true;
                 }

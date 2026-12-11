@@ -207,6 +207,8 @@ static int s_tod(const Table& want, bool apply)
         return 0;
     const Entry& w = want[0];
     float wx = bitsf(w.v[0]), wy = bitsf(w.v[1]), wz = bitsf(w.v[2]), ww = bitsf(w.v[3]);
+    if (!std::isfinite(wx) || !std::isfinite(wy) || !std::isfinite(wz) || !std::isfinite(ww))
+        return 0;
     float dot = std::fabs(q.x * wx + q.y * wy + q.z * wz + q.w * ww);
     // 1e-4: about 0.03 rad of the day (30 s of a 16 min day); the host's sends are 1 s apart
     if (1.f - dot <= 1e-4f)
@@ -241,7 +243,7 @@ static int s_day(const Table& want, bool apply)
     if (want.empty() || !t)
         return 0;
     float w = bitsf(want[0].v[0]);
-    if (!(w > 1.f) || std::fabs(F<float>(t, 0x24) - w) < 0.01f)
+    if (!std::isfinite(w) || !(w > 1.f) || std::fabs(F<float>(t, 0x24) - w) < 0.01f)
         return 0;
     if (apply && set)
         skg::thiscall<void>(set, t, w);
@@ -954,6 +956,7 @@ static bool r_nest(Table& out)
     return true;
 }
 constexpr float kSameNest = 30.f; // m: one nest (nests lie hundreds of metres apart)
+static double g_nest_pending_since = -1; // BUG-1748: promoted to file scope so session/world resets clear it
 static int s_nest(const Table& want, bool apply)
 {
     if (!tribe_rivals::wsync_policy(false, creature_rivals::active()).apply_creature_nest)
@@ -965,29 +968,30 @@ static int s_nest(const Table& want, bool apply)
         return 0;
     int st = migration_state(p);
     net::Vec3 host{bitsf(want[0].v[1]), bitsf(want[0].v[2]), bitsf(want[0].v[3])};
+    if (!std::isfinite(host.x) || !std::isfinite(host.y) || !std::isfinite(host.z))
+        return 0;
     uint32_t hst = want[0].v[0];
-    static double pending_since = -1;
     if (st == 1 && hst != 1) {
         // pending here while the host's goal is set (or claimed): a world saved during the host's CRG_SpeciesMigrate
         // left this game's creature a hatchling (age 0) that never turns the pending migration into the goal
         // (docs/re/creature.md 16): after 15 s the goal state, so the claim on arrival works
         double now = H->time_seconds();
-        if (pending_since < 0)
-            pending_since = now;
-        if (now - pending_since < 15)
+        if (g_nest_pending_since < 0)
+            g_nest_pending_since = now;
+        if (now - g_nest_pending_since < 15)
             return 0;
         if (apply) {
             uintptr_t set = S("SporeCoop::Player_SetProperty");
             if (set)
                 skg::thiscall<void>(set, p, kMigrationProp, 2u);
-            pending_since = -1;
+            g_nest_pending_since = -1;
             g_mig_started++;
             H->log(M, SK_INFO, "wsync: this game's migration stayed pending while the host's went on (state %u): goal state "
                    "set (BUG-0640)", hst);
         }
         return 1;
     }
-    pending_since = -1;
+    g_nest_pending_since = -1;
     if (st != 0)
         return 0; // this game migrates already (its own or started here): its NestTick goes on
     bool same_home = nest_dist(mine, host) < kSameNest;
@@ -1479,13 +1483,18 @@ static int s_marker(const Table& want, bool apply)
     int n = 0;
     bool queued = false;
     for (auto& w : want) {
+        float px = bitsf(w.v[0]), py = bitsf(w.v[1]), pz = bitsf(w.v[2]);
+        float ax = bitsf(w.v[3]), ay = bitsf(w.v[4]), az = bitsf(w.v[5]);
+        if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz) ||
+            !std::isfinite(ax) || !std::isfinite(ay) || !std::isfinite(az))
+            continue;
         uint8_t* rec = has(w.key);
         if (rec && spot_marker(rec))
             continue;
         n++;
         if (apply && g_marker_tries[w.key] < 2 && g_marker_jobs.size() < 64) {
             g_marker_tries[w.key]++;
-            MarkerJob j{w.key, false, {bitsf(w.v[0]), bitsf(w.v[1]), bitsf(w.v[2])}, {bitsf(w.v[3]), bitsf(w.v[4]), bitsf(w.v[5])}};
+            MarkerJob j{w.key, false, {px, py, pz}, {ax, ay, az}};
             g_marker_jobs.push_back(j);
             queued = true;
         }
@@ -1616,9 +1625,22 @@ constexpr double kRefresh = 1.0, kRead = 0.25, kCheck = 0.5, kForget = 6.0;
 
 void init(const SkHost* host, SkMod* mod, const Ctx& ctx);
 
+static void reset_world_state()
+{
+    // BUG-1748: clear marker/goal/nest auxiliary state on both session end and world change
+    g_marker_jobs.clear();
+    g_marker_tries.clear();
+    g_marker_mine.clear();
+    g_marker_tab_was = 0;
+    g_goal_target = nullptr;
+    g_gone_mission = nullptr;
+    g_nest_pending_since = -1;
+}
+
 void on_session_end()
 {
     designs::on_session_end(); // E4: no key of ours left in the guest's tribe profile
+    reset_world_state();
     for (auto& g : g_guest)
         g = GuestRow{};
     for (auto& h : g_host)
@@ -1626,6 +1648,7 @@ void on_session_end()
     g_force = true;
 }
 LIFECYCLE_HOOK("wsync.session", lifecycle::kSessionEnd, -13, [](const lifecycle::Ctx&) { on_session_end(); }, true); // C2 (BUG-1141): end_session
+LIFECYCLE_HOOK("wsync.world", lifecycle::kWorldChange, 0, [](const lifecycle::Ctx&) { reset_world_state(); }, true); // BUG-1748
 
 void on_player_join() { g_force = true; }
 
@@ -1667,17 +1690,49 @@ static void host_tick(double now)
     }
     if (!due)
         return;
+    // BUG-1748: split MSG_WSTATE across multiple datagrams when active rows exceed 1150 bytes
+    // (Connection::send_unreliable drops > 1165 bytes). Only commit g_host[i].sent when sent.
+    constexpr size_t kMaxWstateBytes = 1150;
+    const auto players = C.sess->players();
+    bool has_guests = false;
+    for (const auto& p : players)
+        if (p.id != 0)
+            has_guests = true;
     net::Writer w;
-    w.u8(0);
-    w.u32(mode);
-    int n = 0;
-    for (int i = 0; i < kNRows; i++)
-        n += have[i];
-    w.u8((uint8_t)n);
+    std::vector<int> batch_rows;
+    auto begin_batch = [&] {
+        w.data.clear();
+        w.u8(0);
+        w.u32(mode);
+        w.u8(0); // placeholder for row count
+        batch_rows.clear();
+    };
+    auto flush_batch = [&] {
+        if (batch_rows.empty())
+            return;
+        w.data[5] = (uint8_t)batch_rows.size();
+        bool delivered = !has_guests;
+        if (w.size() <= 1165) {
+            for (const auto& p : players)
+                if (p.id != 0 && C.sess->send_unreliable_to(p.id, net::MSG_WSTATE, w))
+                    delivered = true;
+        }
+        if (delivered) {
+            for (int idx : batch_rows)
+                g_host[idx].sent = cur[idx];
+        }
+        batch_rows.clear();
+    };
+    begin_batch();
     for (int i = 0; i < kNRows; i++) {
         if (!have[i])
             continue;
         const Row& r = kRows[i];
+        const size_t row_bytes = 3 + cur[i].size() * (4 + 4 * (size_t)r.nv);
+        if (!batch_rows.empty() && w.size() + row_bytes > kMaxWstateBytes) {
+            flush_batch();
+            begin_batch();
+        }
         w.u8(r.id);
         w.u8(r.nv);
         w.u8((uint8_t)cur[i].size());
@@ -1686,11 +1741,9 @@ static void host_tick(double now)
             for (int j = 0; j < r.nv; j++)
                 w.u32(e.v[j]);
         }
-        g_host[i].sent = cur[i];
+        batch_rows.push_back(i);
     }
-    for (auto& p : C.sess->players())
-        if (p.id != 0)
-            C.sess->send_unreliable_to(p.id, net::MSG_WSTATE, w);
+    flush_batch();
     g_send_at = now;
     g_force = false;
 }

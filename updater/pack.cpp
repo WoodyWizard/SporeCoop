@@ -293,122 +293,372 @@ std::string pick_pack(const std::vector<std::string>& names)
     return best;
 }
 
+static bool all_ascii_digits(const std::string& s)
+{
+    if (s.empty())
+        return false;
+    for (unsigned char c : s)
+        if (!isdigit(c))
+            return false;
+    return true;
+}
+
+static int compare_numeric_id(const std::string& a, const std::string& b)
+{
+    size_t ia = 0, ib = 0;
+    while (ia + 1 < a.size() && a[ia] == '0')
+        ia++;
+    while (ib + 1 < b.size() && b[ib] == '0')
+        ib++;
+    size_t la = a.size() - ia, lb = b.size() - ib;
+    if (la != lb)
+        return la < lb ? -1 : 1;
+    int c = a.compare(ia, la, b, ib, lb);
+    return c < 0 ? -1 : c > 0 ? 1 : 0;
+}
+
+static int compare_ascii_ci(const std::string& a, const std::string& b)
+{
+    size_t n = a.size() < b.size() ? a.size() : b.size();
+    for (size_t i = 0; i < n; i++) {
+        int ca = tolower((unsigned char)a[i]);
+        int cb = tolower((unsigned char)b[i]);
+        if (ca != cb)
+            return ca < cb ? -1 : 1;
+    }
+    return a.size() < b.size() ? -1 : a.size() > b.size() ? 1 : 0;
+}
+
+static std::vector<std::string> split_dots(const std::string& s)
+{
+    std::vector<std::string> out;
+    size_t i = 0;
+    while (i <= s.size()) {
+        size_t dot = s.find('.', i);
+        if (dot == std::string::npos) {
+            out.push_back(s.substr(i));
+            break;
+        }
+        out.push_back(s.substr(i, dot - i));
+        i = dot + 1;
+    }
+    return out;
+}
+
 int compare_versions(const std::string& a, const std::string& b)
 {
-    auto parts = [](std::string s) {
+    struct Parsed {
+        uint64_t num[4] = {0, 0, 0, 0};
+        std::string pre;
+    };
+    auto parse = [](std::string s) {
+        Parsed out;
         if (!s.empty() && (s[0] == 'v' || s[0] == 'V'))
             s.erase(0, 1);
-        std::vector<long> v;
-        size_t i = 0;
-        while (i < s.size() && v.size() < 4) {
-            long n = 0;
+        size_t plus = s.find('+');
+        if (plus != std::string::npos)
+            s.resize(plus); // SemVer build metadata does not affect precedence
+        size_t dash = s.find('-');
+        std::string core = dash == std::string::npos ? s : s.substr(0, dash);
+        if (dash != std::string::npos && dash + 1 < s.size())
+            out.pre = s.substr(dash + 1);
+        size_t i = 0, idx = 0;
+        while (i < core.size() && idx < 4) {
+            uint64_t n = 0;
             bool any = false;
-            while (i < s.size() && isdigit((unsigned char)s[i])) {
-                n = n * 10 + (s[i++] - '0');
+            while (i < core.size() && isdigit((unsigned char)core[i])) {
+                if (n < 1000000000ull)
+                    n = n * 10 + (uint64_t)(core[i] - '0');
+                i++;
                 any = true;
-                if (n > 1000000)
-                    break;
             }
-            v.push_back(any ? n : 0);
-            if (i < s.size() && s[i] == '.')
+            out.num[idx++] = any ? n : 0;
+            if (i < core.size() && core[i] == '.')
                 i++;
             else
                 break;
         }
-        while (v.size() < 4)
-            v.push_back(0);
-        return v;
+        return out;
     };
-    auto x = parts(a), y = parts(b);
+    Parsed x = parse(a), y = parse(b);
     for (int i = 0; i < 4; i++)
-        if (x[i] != y[i])
-            return x[i] < y[i] ? -1 : 1;
-    return 0;
+        if (x.num[i] != y.num[i])
+            return x.num[i] < y.num[i] ? -1 : 1;
+    if (x.pre.empty() && y.pre.empty())
+        return 0;
+    if (x.pre.empty() != y.pre.empty())
+        return x.pre.empty() ? 1 : -1; // final release > prerelease
+    std::vector<std::string> px = split_dots(x.pre), py = split_dots(y.pre);
+    size_t n = px.size() < py.size() ? px.size() : py.size();
+    for (size_t i = 0; i < n; i++) {
+        bool dx = all_ascii_digits(px[i]), dy = all_ascii_digits(py[i]);
+        int c = 0;
+        if (dx && dy)
+            c = compare_numeric_id(px[i], py[i]);
+        else if (dx != dy)
+            c = dx ? -1 : 1; // SemVer: numeric identifiers have lower precedence than non-numeric
+        else
+            c = compare_ascii_ci(px[i], py[i]);
+        if (c != 0)
+            return c;
+    }
+    return px.size() < py.size() ? -1 : px.size() > py.size() ? 1 : 0;
 }
 
 namespace {
 
-// the string value after "key": in a JSON text, starting at `from` (enough for the GitHub answer:
-// the values we read never hold escaped quotes)
-std::string json_str(const std::string& j, const std::string& key, size_t from, size_t* at = nullptr)
+constexpr const char* kDefaultDownloadPrefix = "https://github.com/WoodyWizard/SporeCoop/releases/download/";
+
+bool ieq_ascii(const std::string& a, const std::string& b)
 {
-    std::string k = "\"" + key + "\"";
-    size_t p = j.find(k, from);
-    if (p == std::string::npos)
-        return {};
-    p = j.find(':', p + k.size());
-    if (p == std::string::npos)
-        return {};
-    p = j.find('"', p);
-    if (p == std::string::npos)
-        return {};
-    size_t e = j.find('"', p + 1);
-    if (e == std::string::npos)
-        return {};
-    if (at)
-        *at = e;
-    return j.substr(p + 1, e - p - 1);
+    if (a.size() != b.size())
+        return false;
+    for (size_t i = 0; i < a.size(); i++)
+        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i]))
+            return false;
+    return true;
 }
 
-bool github_download(const std::string& url)
+bool ieq_ascii_n(const std::string& s, size_t pos, const std::string& pat)
 {
-    return url.rfind("https://github.com/", 0) == 0 || url.rfind("http://127.0.0.1:", 0) == 0;
+    if (pos > s.size() || s.size() - pos < pat.size())
+        return false;
+    for (size_t i = 0; i < pat.size(); i++)
+        if (tolower((unsigned char)s[pos + i]) != tolower((unsigned char)pat[i]))
+            return false;
+    return true;
+}
+
+bool valid_repo_slug(const std::string& repo)
+{
+    size_t slash = repo.find('/');
+    if (slash == std::string::npos || slash == 0 || slash + 1 >= repo.size() ||
+        repo.find('/', slash + 1) != std::string::npos)
+        return false;
+    for (char c : repo)
+        if (!isalnum((unsigned char)c) && c != '-' && c != '_' && c != '.' && c != '/')
+            return false;
+    return true;
+}
+
+void skip_ws(const std::string& j, size_t& i)
+{
+    while (i < j.size() && (j[i] == ' ' || j[i] == '\t' || j[i] == '\r' || j[i] == '\n'))
+        i++;
+}
+
+int hex_val(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F')
+        return 10 + (c - 'A');
+    return -1;
+}
+
+bool read_json_string(const std::string& j, size_t& i, std::string& out)
+{
+    out.clear();
+    if (i >= j.size() || j[i] != '"')
+        return false;
+    i++;
+    while (i < j.size()) {
+        char c = j[i++];
+        if (c == '"')
+            return true;
+        if (c == '\\') {
+            if (i >= j.size())
+                return false;
+            char e = j[i++];
+            switch (e) {
+            case '"':
+            case '\\':
+            case '/':
+                out.push_back(e);
+                break;
+            case 'b':
+                out.push_back('\b');
+                break;
+            case 'f':
+                out.push_back('\f');
+                break;
+            case 'n':
+                out.push_back('\n');
+                break;
+            case 'r':
+                out.push_back('\r');
+                break;
+            case 't':
+                out.push_back('\t');
+                break;
+            case 'u': {
+                if (j.size() - i < 4)
+                    return false;
+                int h0 = hex_val(j[i]), h1 = hex_val(j[i + 1]), h2 = hex_val(j[i + 2]), h3 = hex_val(j[i + 3]);
+                if (h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0)
+                    return false;
+                unsigned cp = (unsigned)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+                i += 4;
+                if (cp < 0x80)
+                    out.push_back((char)cp);
+                else if (cp < 0x800) {
+                    out.push_back((char)(0xC0 | (cp >> 6)));
+                    out.push_back((char)(0x80 | (cp & 0x3F)));
+                } else {
+                    out.push_back((char)(0xE0 | (cp >> 12)));
+                    out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+                    out.push_back((char)(0x80 | (cp & 0x3F)));
+                }
+                break;
+            }
+            default:
+                out.push_back(e);
+                break;
+            }
+        } else {
+            out.push_back(c);
+        }
+    }
+    return false;
+}
+
+bool skip_json_value(const std::string& j, size_t& i, int depth)
+{
+    if (depth > 64)
+        return false;
+    skip_ws(j, i);
+    if (i >= j.size())
+        return false;
+    char c = j[i];
+    if (c == '"') {
+        std::string tmp;
+        return read_json_string(j, i, tmp);
+    }
+    if (c == '{') {
+        i++;
+        skip_ws(j, i);
+        if (i < j.size() && j[i] == '}') {
+            i++;
+            return true;
+        }
+        while (i < j.size()) {
+            skip_ws(j, i);
+            std::string k;
+            if (!read_json_string(j, i, k))
+                return false;
+            skip_ws(j, i);
+            if (i >= j.size() || j[i] != ':')
+                return false;
+            i++;
+            if (!skip_json_value(j, i, depth + 1))
+                return false;
+            skip_ws(j, i);
+            if (i >= j.size())
+                return false;
+            if (j[i] == ',') {
+                i++;
+                continue;
+            }
+            if (j[i] == '}') {
+                i++;
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+    if (c == '[') {
+        i++;
+        skip_ws(j, i);
+        if (i < j.size() && j[i] == ']') {
+            i++;
+            return true;
+        }
+        while (i < j.size()) {
+            if (!skip_json_value(j, i, depth + 1))
+                return false;
+            skip_ws(j, i);
+            if (i >= j.size())
+                return false;
+            if (j[i] == ',') {
+                i++;
+                continue;
+            }
+            if (j[i] == ']') {
+                i++;
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+    size_t start = i;
+    while (i < j.size()) {
+        char p = j[i];
+        if (p == ' ' || p == '\t' || p == '\r' || p == '\n' || p == ',' || p == '}' || p == ']')
+            break;
+        i++;
+    }
+    return i > start;
+}
+
+bool read_json_bool(const std::string& j, size_t& i, bool& val)
+{
+    skip_ws(j, i);
+    if (j.compare(i, 4, "true") == 0) {
+        size_t e = i + 4;
+        if (e == j.size() || j[e] == ' ' || j[e] == '\t' || j[e] == '\r' || j[e] == '\n' || j[e] == ',' ||
+            j[e] == '}' || j[e] == ']') {
+            val = true;
+            i = e;
+            return true;
+        }
+    }
+    if (j.compare(i, 5, "false") == 0) {
+        size_t e = i + 5;
+        if (e == j.size() || j[e] == ' ' || j[e] == '\t' || j[e] == '\r' || j[e] == '\n' || j[e] == ',' ||
+            j[e] == '}' || j[e] == ']') {
+            val = false;
+            i = e;
+            return true;
+        }
+    }
+    return false;
 }
 
 // true when a top-level JSON key of `obj` (a single "{ ... }" object) has boolean value `true`
 bool json_top_bool(const std::string& obj, const std::string& key)
 {
-    int depth = 0;
-    bool in_str = false, esc = false;
-    for (size_t i = 0; i < obj.size(); i++) {
-        char c = obj[i];
-        if (in_str) {
-            if (esc)
-                esc = false;
-            else if (c == '\\')
-                esc = true;
-            else if (c == '"')
-                in_str = false;
-            continue;
+    size_t i = 0;
+    skip_ws(obj, i);
+    if (i >= obj.size() || obj[i] != '{')
+        return false;
+    i++;
+    skip_ws(obj, i);
+    if (i < obj.size() && obj[i] == '}')
+        return false;
+    while (i < obj.size()) {
+        skip_ws(obj, i);
+        std::string k;
+        if (!read_json_string(obj, i, k))
+            return false;
+        skip_ws(obj, i);
+        if (i >= obj.size() || obj[i] != ':')
+            return false;
+        i++;
+        skip_ws(obj, i);
+        if (k == key) {
+            bool b = false;
+            return read_json_bool(obj, i, b) && b;
         }
-        if (c == '{' || c == '[') {
-            depth++;
-            continue;
-        }
-        if (c == '}' || c == ']') {
-            depth--;
-            continue;
-        }
-        if (c != '"')
-            continue;
-        size_t s = i + 1;
-        in_str = true;
-        size_t j = s;
-        for (; j < obj.size(); j++) {
-            if (esc)
-                esc = false;
-            else if (obj[j] == '\\')
-                esc = true;
-            else if (obj[j] == '"') {
-                in_str = false;
-                break;
-            }
-        }
-        if (in_str)
+        if (!skip_json_value(obj, i, 1))
+            return false;
+        skip_ws(obj, i);
+        if (i >= obj.size() || obj[i] != ',')
             break;
-        bool match = depth == 1 && (j - s) == key.size() && obj.compare(s, key.size(), key) == 0;
-        i = j;
-        if (!match)
-            continue;
-        size_t p = j + 1;
-        while (p < obj.size() && (obj[p] == ' ' || obj[p] == '\t' || obj[p] == '\r' || obj[p] == '\n'))
-            p++;
-        if (p >= obj.size() || obj[p] != ':')
-            continue;
-        p++;
-        while (p < obj.size() && (obj[p] == ' ' || obj[p] == '\t' || obj[p] == '\r' || obj[p] == '\n'))
-            p++;
-        return obj.compare(p, 4, "true") == 0;
+        i++;
     }
     return false;
 }
@@ -425,53 +675,201 @@ bool plain_numeric_ver(const std::string& v)
     return digit;
 }
 
-bool ieq_ascii(const std::string& a, const std::string& b)
+// Extract the path portion after scheme://host[:port] from an http(s) URL (e.g. "/O/R/releases")
+std::string url_path_of(const std::string& u)
 {
-    if (a.size() != b.size())
-        return false;
-    for (size_t i = 0; i < a.size(); i++)
-        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i]))
-            return false;
-    return true;
+    size_t p = std::string::npos;
+    if (u.rfind("https://", 0) == 0)
+        p = u.find('/', 8);
+    else if (u.rfind("http://", 0) == 0)
+        p = u.find('/', 7);
+    if (p == std::string::npos)
+        return {};
+    return u.substr(p);
 }
 
 } // namespace
 
-bool parse_release(const std::string& json, Release& out)
+std::string download_url_prefix(const std::string& api_url)
+{
+    if (api_url.rfind("http://127.0.0.1:", 0) == 0) {
+        size_t i = 17;
+        while (i < api_url.size() && isdigit((unsigned char)api_url[i]))
+            i++;
+        if (i == 17 || (i < api_url.size() && api_url[i] != '/'))
+            return {};
+        return api_url.substr(0, i) + "/";
+    }
+    const std::string gh = "https://api.github.com/repos/";
+    if (api_url.rfind(gh, 0) == 0) {
+        size_t rel_pos = api_url.find("/releases", gh.size());
+        if (rel_pos == std::string::npos)
+            return {};
+        size_t after = rel_pos + 9;
+        if (after < api_url.size() && api_url[after] != '/' && api_url[after] != '?')
+            return {};
+        std::string repo = api_url.substr(gh.size(), rel_pos - gh.size());
+        if (!valid_repo_slug(repo))
+            return {};
+        return "https://github.com/" + repo + "/releases/download/";
+    }
+    return {};
+}
+
+bool allowed_download_url(const std::string& url, const std::string& api_url)
+{
+    if (url.empty() || url.find("..") != std::string::npos)
+        return false;
+    for (unsigned char c : url)
+        if (c <= 0x20 || c >= 0x7F)
+            return false;
+    std::string prefix = api_url.empty() ? std::string(kDefaultDownloadPrefix) : download_url_prefix(api_url);
+    if (prefix.empty() || url.size() <= prefix.size())
+        return false;
+    if (prefix.rfind("http://127.0.0.1:", 0) == 0)
+        return url.compare(0, prefix.size(), prefix) == 0;
+    // https://github.com/<O>/<R>/releases/download/: exact scheme+host, case-insensitive repo slug
+    const std::string host = "https://github.com/";
+    if (prefix.rfind(host, 0) != 0 || url.rfind(host, 0) != 0)
+        return false;
+    return ieq_ascii_n(url, host.size(), prefix.substr(host.size()));
+}
+
+bool parse_release(const std::string& json, Release& out, const std::string& api_url)
 {
     out = Release{};
-    out.tag = json_str(json, "tag_name", 0);
-    out.page_url = json_str(json, "html_url", 0);
-    out.prerelease = json_top_bool(json, "prerelease");
+    size_t i = 0;
+    skip_ws(json, i);
+    if (i >= json.size() || json[i] != '{')
+        return false;
+    i++;
+    skip_ws(json, i);
+    if (i < json.size() && json[i] == '}')
+        return false;
+    while (i < json.size()) {
+        skip_ws(json, i);
+        std::string key;
+        if (!read_json_string(json, i, key))
+            break;
+        skip_ws(json, i);
+        if (i >= json.size() || json[i] != ':')
+            break;
+        i++;
+        skip_ws(json, i);
+        if (i >= json.size())
+            break;
+        if (key == "tag_name" && json[i] == '"') {
+            if (!read_json_string(json, i, out.tag))
+                break;
+        } else if (key == "html_url" && json[i] == '"') {
+            if (!read_json_string(json, i, out.page_url))
+                break;
+        } else if (key == "prerelease") {
+            bool b = false;
+            if (read_json_bool(json, i, b))
+                out.prerelease = b;
+            else if (!skip_json_value(json, i, 1))
+                break;
+        } else if (key == "assets" && json[i] == '[') {
+            i++;
+            skip_ws(json, i);
+            if (i < json.size() && json[i] == ']') {
+                i++;
+            } else {
+                while (i < json.size()) {
+                    skip_ws(json, i);
+                    if (i < json.size() && json[i] == '{') {
+                        i++;
+                        skip_ws(json, i);
+                        if (i < json.size() && json[i] == '}') {
+                            i++;
+                        } else {
+                            while (i < json.size()) {
+                                skip_ws(json, i);
+                                std::string ak;
+                                if (!read_json_string(json, i, ak))
+                                    goto done_parse;
+                                skip_ws(json, i);
+                                if (i >= json.size() || json[i] != ':')
+                                    goto done_parse;
+                                i++;
+                                skip_ws(json, i);
+                                if (ak == "browser_download_url" && i < json.size() && json[i] == '"') {
+                                    std::string url;
+                                    if (!read_json_string(json, i, url))
+                                        goto done_parse;
+                                    if (allowed_download_url(url, api_url)) {
+                                        size_t sl = url.find_last_of('/');
+                                        std::string name = sl == std::string::npos ? url : url.substr(sl + 1);
+                                        if (name.size() > 5 && name.compare(name.size() - 5, 5, ".pack") == 0)
+                                            out.pack_url = url;
+                                        else if (name == "SHA256SUMS.txt")
+                                            out.sums_url = url;
+                                        else if (name == "SporeCoopSetup.exe")
+                                            out.setup_url = url;
+                                    }
+                                } else {
+                                    if (!skip_json_value(json, i, 2))
+                                        goto done_parse;
+                                }
+                                skip_ws(json, i);
+                                if (i >= json.size())
+                                    goto done_parse;
+                                if (json[i] == ',') {
+                                    i++;
+                                    continue;
+                                }
+                                if (json[i] == '}') {
+                                    i++;
+                                    break;
+                                }
+                                goto done_parse;
+                            }
+                        }
+                    } else if (!skip_json_value(json, i, 2)) {
+                        goto done_parse;
+                    }
+                    skip_ws(json, i);
+                    if (i >= json.size())
+                        goto done_parse;
+                    if (json[i] == ',') {
+                        i++;
+                        continue;
+                    }
+                    if (json[i] == ']') {
+                        i++;
+                        break;
+                    }
+                    goto done_parse;
+                }
+            }
+        } else {
+            if (!skip_json_value(json, i, 1))
+                break;
+        }
+        skip_ws(json, i);
+        if (i >= json.size())
+            break;
+        if (json[i] == ',') {
+            i++;
+            continue;
+        }
+        if (json[i] == '}')
+            break;
+        break;
+    }
+done_parse:
     if (out.tag.empty())
         return false;
     out.version = out.tag[0] == 'v' || out.tag[0] == 'V' ? out.tag.substr(1) : out.tag;
-    size_t pos = 0;
-    for (;;) {
-        size_t at = 0;
-        std::string url = json_str(json, "browser_download_url", pos, &at);
-        if (url.empty())
-            break;
-        pos = at;
-        if (!github_download(url)) // assets come from github.com (or the local test server)
-            continue;
-        std::string name = url.substr(url.find_last_of('/') + 1);
-        if (name.size() > 5 && name.compare(name.size() - 5, 5, ".pack") == 0)
-            out.pack_url = url;
-        else if (name == "SHA256SUMS.txt")
-            out.sums_url = url;
-        else if (name == "SporeCoopSetup.exe")
-            out.setup_url = url;
-    }
     return !out.version.empty();
 }
 
-bool parse_releases(const std::string& json, std::vector<Release>& out)
+bool parse_releases(const std::string& json, std::vector<Release>& out, const std::string& api_url)
 {
     out.clear();
     size_t i = 0;
-    while (i < json.size() && (json[i] == ' ' || json[i] == '\t' || json[i] == '\r' || json[i] == '\n'))
-        i++;
+    skip_ws(json, i);
     if (i >= json.size() || json[i] != '[')
         return false;
     int arr_depth = 0, obj_depth = 0;
@@ -511,7 +909,7 @@ bool parse_releases(const std::string& json, std::vector<Release>& out)
                 if (json_top_bool(obj, "draft"))
                     continue;
                 Release r;
-                if (!parse_release(obj, r) || r.pack_url.empty() || r.sums_url.empty())
+                if (!parse_release(obj, r, api_url) || r.pack_url.empty() || r.sums_url.empty())
                     continue;
                 bool dup = false;
                 for (const auto& x : out)
@@ -544,35 +942,147 @@ std::string web_releases_atom_url(const std::string& api_url)
     return web.substr(0, web.size() - tail.size()) + ".atom";
 }
 
+// Find next occurrence of ASCII case-insensitive needle in hay starting at pos
+static size_t find_ci(const std::string& hay, const std::string& needle, size_t pos)
+{
+    if (needle.empty() || pos >= hay.size() || hay.size() - pos < needle.size())
+        return std::string::npos;
+    for (size_t i = pos; i + needle.size() <= hay.size(); i++)
+        if (ieq_ascii_n(hay, i, needle))
+            return i;
+    return std::string::npos;
+}
+
+static bool tag_boundary(char c)
+{
+    return c == '>' || c == '/' || c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
 bool parse_releases_atom(const std::string& web_latest, const std::string& atom_xml, std::vector<Release>& out)
 {
     out.clear();
-    const std::string mark = "/releases/tag/";
+    const std::string latest = "/latest";
+    if (web_latest.size() <= latest.size() ||
+        web_latest.compare(web_latest.size() - latest.size(), latest.size(), latest) != 0)
+        return false;
+    std::string base = web_latest.substr(0, web_latest.size() - latest.size()); // ".../O/R/releases"
+    std::string repo_path = url_path_of(base);
+    if (repo_path.empty())
+        return false;
+    std::string origin = base.substr(0, base.size() - repo_path.size());
+    std::string abs_tag_rest = repo_path + "/tag/";
+
     size_t pos = 0;
     while (pos < atom_xml.size() && out.size() < 64) {
-        size_t k = atom_xml.find(mark, pos);
-        if (k == std::string::npos)
+        size_t es = find_ci(atom_xml, "<entry", pos);
+        if (es == std::string::npos)
             break;
-        size_t s = k;
-        while (s > 0 && atom_xml[s - 1] != '"' && atom_xml[s - 1] != '\'' && atom_xml[s - 1] != '<' &&
-               atom_xml[s - 1] != ' ' && atom_xml[s - 1] != '\t' && atom_xml[s - 1] != '\n' && atom_xml[s - 1] != '\r')
-            s--;
-        size_t e = k + mark.size();
-        while (e < atom_xml.size() && atom_xml[e] != '"' && atom_xml[e] != '\'' && atom_xml[e] != '<' &&
-               atom_xml[e] != '>' && atom_xml[e] != ' ' && atom_xml[e] != '\t' && atom_xml[e] != '\n' && atom_xml[e] != '\r')
-            e++;
-        pos = e;
-        Release r;
-        if (!release_from_redirect(web_latest, atom_xml.substr(s, e - s), r))
+        size_t after_tag = es + 6;
+        if (after_tag >= atom_xml.size() || !tag_boundary(atom_xml[after_tag])) {
+            pos = after_tag;
             continue;
-        bool dup = false;
-        for (const auto& x : out)
-            if (ieq_ascii(x.version, r.version)) {
-                dup = true;
+        }
+        size_t open_end = atom_xml.find('>', after_tag);
+        if (open_end == std::string::npos)
+            break;
+        size_t ee = find_ci(atom_xml, "</entry>", open_end + 1);
+        if (ee == std::string::npos)
+            break;
+        // Scan tags strictly inside this <entry>, skipping <content> and <summary> blocks (BUG-1764)
+        size_t p = open_end + 1;
+        while (p < ee && out.size() < 64) {
+            size_t lt = atom_xml.find('<', p);
+            if (lt == std::string::npos || lt >= ee)
                 break;
+            if (atom_xml.compare(lt, 4, "<!--") == 0) {
+                size_t ce = atom_xml.find("-->", lt + 4);
+                p = (ce == std::string::npos || ce >= ee) ? ee : ce + 3;
+                continue;
             }
-        if (!dup)
-            out.push_back(std::move(r));
+            if (atom_xml.compare(lt, 9, "<![CDATA[") == 0) {
+                size_t ce = atom_xml.find("]]>", lt + 9);
+                p = (ce == std::string::npos || ce >= ee) ? ee : ce + 3;
+                continue;
+            }
+            if (ieq_ascii_n(atom_xml, lt, "<content") && lt + 8 < ee && tag_boundary(atom_xml[lt + 8])) {
+                size_t ce = find_ci(atom_xml, "</content>", lt + 8);
+                p = (ce == std::string::npos || ce >= ee) ? ee : ce + 10;
+                continue;
+            }
+            if (ieq_ascii_n(atom_xml, lt, "<summary") && lt + 8 < ee && tag_boundary(atom_xml[lt + 8])) {
+                size_t ce = find_ci(atom_xml, "</summary>", lt + 8);
+                p = (ce == std::string::npos || ce >= ee) ? ee : ce + 10;
+                continue;
+            }
+            // Find end of this tag, respecting quoted attributes
+            size_t gt = lt + 1;
+            char q = 0;
+            while (gt < ee) {
+                char c = atom_xml[gt];
+                if (q) {
+                    if (c == q)
+                        q = 0;
+                } else if (c == '"' || c == '\'') {
+                    q = c;
+                } else if (c == '>') {
+                    break;
+                }
+                gt++;
+            }
+            if (gt >= ee)
+                break;
+            if (ieq_ascii_n(atom_xml, lt, "<link") && lt + 5 < gt && tag_boundary(atom_xml[lt + 5])) {
+                // Parse href attribute inside <link ...>
+                size_t a = lt + 5;
+                while (a < gt) {
+                    while (a < gt && (atom_xml[a] == ' ' || atom_xml[a] == '\t' || atom_xml[a] == '\r' ||
+                                      atom_xml[a] == '\n' || atom_xml[a] == '/'))
+                        a++;
+                    size_t ns = a;
+                    while (a < gt && atom_xml[a] != '=' && atom_xml[a] != ' ' && atom_xml[a] != '\t' &&
+                           atom_xml[a] != '\r' && atom_xml[a] != '\n' && atom_xml[a] != '/')
+                        a++;
+                    std::string aname = atom_xml.substr(ns, a - ns);
+                    while (a < gt && (atom_xml[a] == ' ' || atom_xml[a] == '\t' || atom_xml[a] == '\r' || atom_xml[a] == '\n'))
+                        a++;
+                    std::string aval;
+                    if (a < gt && atom_xml[a] == '=') {
+                        a++;
+                        while (a < gt && (atom_xml[a] == ' ' || atom_xml[a] == '\t' || atom_xml[a] == '\r' || atom_xml[a] == '\n'))
+                            a++;
+                        if (a < gt && (atom_xml[a] == '"' || atom_xml[a] == '\'')) {
+                            char aq = atom_xml[a++];
+                            size_t vs = a;
+                            while (a < gt && atom_xml[a] != aq)
+                                a++;
+                            aval = atom_xml.substr(vs, a - vs);
+                            if (a < gt)
+                                a++;
+                        }
+                    }
+                    if (ieq_ascii(aname, "href") && !aval.empty()) {
+                        bool same_repo =
+                            (aval.compare(0, origin.size(), origin) == 0 && ieq_ascii_n(aval, origin.size(), abs_tag_rest)) ||
+                            ieq_ascii_n(aval, 0, abs_tag_rest);
+                        if (same_repo) {
+                            Release r;
+                            if (release_from_redirect(web_latest, aval, r)) {
+                                bool dup = false;
+                                for (const auto& x : out)
+                                    if (ieq_ascii(x.version, r.version)) {
+                                        dup = true;
+                                        break;
+                                    }
+                                if (!dup)
+                                    out.push_back(std::move(r));
+                            }
+                        }
+                    }
+                }
+            }
+            p = gt + 1;
+        }
+        pos = ee + 8;
     }
     return !out.empty();
 }
@@ -621,12 +1131,8 @@ std::string web_latest_url(const std::string& api_url)
     if (rest.size() <= tail.size() + 1 || rest.compare(rest.size() - tail.size(), tail.size(), tail) != 0)
         return {};
     std::string repo = rest.substr(1, rest.size() - tail.size() - 1); // "O/R"
-    size_t slash = repo.find('/');
-    if (slash == std::string::npos || slash == 0 || slash + 1 >= repo.size() || repo.find('/', slash + 1) != std::string::npos)
+    if (!valid_repo_slug(repo))
         return {};
-    for (char c : repo)
-        if (!isalnum((unsigned char)c) && c != '-' && c != '_' && c != '.' && c != '/')
-            return {};
     if (origin == "https://api.github.com")
         origin = "https://github.com";
     return origin + rest;
@@ -640,11 +1146,21 @@ bool release_from_redirect(const std::string& web_latest, const std::string& loc
         web_latest.compare(web_latest.size() - latest.size(), latest.size(), latest) != 0)
         return false;
     std::string base = web_latest.substr(0, web_latest.size() - latest.size()); // ".../O/R/releases"
-    const std::string mark = "/releases/tag/";
-    size_t k = location.find(mark);
-    if (k == std::string::npos)
+    std::string repo_path = url_path_of(base);
+    if (repo_path.empty())
         return false;
-    std::string tag = location.substr(k + mark.size());
+    std::string loc_path;
+    if (!location.empty() && location[0] == '/')
+        loc_path = location;
+    else
+        loc_path = url_path_of(location);
+    if (loc_path.empty())
+        return false;
+    // BUG-1764: require the redirect path to match the expected repo's /<O>/<R>/releases/tag/
+    std::string want_prefix = repo_path + "/tag/";
+    if (!ieq_ascii_n(loc_path, 0, want_prefix))
+        return false;
+    std::string tag = loc_path.substr(want_prefix.size());
     size_t end = tag.find_first_of("?#");
     if (end != std::string::npos)
         tag.resize(end);
@@ -688,6 +1204,59 @@ std::string sums_lookup(const std::string& sums, const std::string& file)
         p = e + 1;
     }
     return {};
+}
+
+// code_sha256 (the definition is in sporekit/sha256.cpp and tools/exe_info.py): ImageBase,
+// AddressOfEntryPoint, then every section but .rsrc (name, address, size, raw bytes).
+// data: data_sha256 instead (no entry point, no .text and no .bind: a packed exe, Steam's DRM)
+// BUG-1766: subtraction-based bounds checks prevent 32-bit size_t wraparound on malformed PEs.
+std::string pe_code_sha(const std::vector<uint8_t>& d, bool data)
+{
+    auto u16 = [&](size_t o) -> uint32_t {
+        return o <= d.size() && d.size() - o >= 2 ? (uint32_t)d[o] | ((uint32_t)d[o + 1] << 8) : 0;
+    };
+    auto u32 = [&](size_t o) -> uint32_t {
+        return o <= d.size() && d.size() - o >= 4 ? u16(o) | (u16(o + 2) << 16) : 0;
+    };
+    if (d.size() < 0x40 || u16(0) != 0x5A4D)
+        return {};
+    size_t pe = u32(0x3C);
+    if (pe > d.size() || d.size() - pe < 24 + 32)
+        return {};
+    if (u32(pe) != 0x00004550 || u16(pe + 24) != 0x10B)
+        return {};
+    size_t nsec = u16(pe + 6), opt = pe + 24, opt_sz = u16(pe + 20);
+    if (opt_sz > d.size() - opt)
+        return {};
+    size_t sec = opt + opt_sz;
+    std::vector<uint8_t> m;
+    auto put32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; i++)
+            m.push_back((uint8_t)(v >> (8 * i)));
+    };
+    put32(u32(opt + 28)); // ImageBase
+    if (!data)
+        put32(u32(opt + 16)); // AddressOfEntryPoint
+    for (size_t i = 0; i < nsec; i++) {
+        if (i > (d.size() - sec) / 40)
+            return {};
+        size_t o = sec + i * 40;
+        if (o > d.size() || d.size() - o < 40)
+            return {};
+        if (memcmp(&d[o], ".rsrc\0\0\0", 8) == 0)
+            continue;
+        if (data && (!memcmp(&d[o], ".text\0\0\0", 8) || !memcmp(&d[o], ".bind\0\0\0", 8)))
+            continue;
+        uint32_t vsize = u32(o + 8), va = u32(o + 12), rsize = u32(o + 16), raw = u32(o + 20);
+        uint32_t n = vsize < rsize ? vsize : rsize;
+        if (raw > d.size() || n > d.size() - raw)
+            return {};
+        m.insert(m.end(), d.begin() + o, d.begin() + o + 8);
+        put32(va);
+        put32(vsize);
+        m.insert(m.end(), d.begin() + raw, d.begin() + raw + n);
+    }
+    return sha256_hex(m);
 }
 
 } // namespace upd

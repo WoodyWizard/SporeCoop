@@ -11,8 +11,11 @@
 #include "captain_logic.h"
 #include "net/compat.h"
 #include "savestrip.h"
+#include "share_logic.h"
 #include "space_ext.h"
 #include "space_rivals.h"
+
+#include <deque>
 
 namespace creations {
 
@@ -449,14 +452,94 @@ static bool g_host_cap_saving = false;
 static unsigned g_cap_tries, g_cap_out, g_cap_in, g_cap_waits, g_cap_baked, g_cap_shown;
 static bool g_bake_queued;
 static uint32_t g_look_due; // owners (bits) whose puppet is rebuilt in the next tick
+
+// BUG-1741 / BUG-1745: paced per-peer outgoing captain bundle queue gated on pending_to(peer)
+struct CapOut {
+    uint8_t owner = 0;
+    uint32_t id = 0;
+    std::vector<uint8_t> data;
+};
+static std::map<uint8_t, std::deque<CapOut>> g_cap_out_q;
+static void forget_copy(uint8_t owner);
+
+static void drain_captain_out_peer(uint8_t peer)
+{
+    if (!is_host() || !C.sess || !C.sess->connected())
+        return;
+    auto it = g_cap_out_q.find(peer);
+    if (it == g_cap_out_q.end())
+        return;
+    auto& q = it->second;
+    const size_t win = share_logic::species_pace_window(C.sess->rtt_of(peer));
+    int sent = 0;
+    while (!q.empty() && sent < 2 && C.sess->pending_to(peer) < win) {
+        CapOut item = std::move(q.front());
+        q.pop_front();
+        if (peer_reads(peer)) {
+            send_bundle(peer, item.owner, (Kind)kKindCaptain, item.id, item.data);
+            sent++;
+        }
+    }
+    if (q.empty())
+        g_cap_out_q.erase(it);
+}
+
+static void drain_captain_out()
+{
+    if (g_cap_out_q.empty())
+        return;
+    if (!is_host() || !C.sess || !C.sess->connected()) {
+        g_cap_out_q.clear();
+        return;
+    }
+    auto players = C.sess->players();
+    auto here = [&](uint8_t id) {
+        for (const auto& p : players)
+            if (p.id == id)
+                return true;
+        return false;
+    };
+    std::vector<uint8_t> peers;
+    for (auto it = g_cap_out_q.begin(); it != g_cap_out_q.end();) {
+        if (!here(it->first))
+            it = g_cap_out_q.erase(it);
+        else {
+            peers.push_back(it->first);
+            ++it;
+        }
+    }
+    for (uint8_t peer : peers)
+        drain_captain_out_peer(peer);
+}
+
+static void queue_captain_send(uint8_t peer, uint8_t owner, uint32_t id, const std::vector<uint8_t>& data)
+{
+    if (!is_host() || peer == 0 || !peer_reads(peer) || data.empty())
+        return;
+    auto& q = g_cap_out_q[peer];
+    for (auto& e : q) {
+        if (e.owner == owner) {
+            e.id = id;
+            e.data = data;
+            drain_captain_out_peer(peer);
+            return;
+        }
+    }
+    if (q.size() >= 8)
+        q.pop_front();
+    q.push_back({owner, id, data});
+    drain_captain_out_peer(peer);
+}
+
 PLAYER_STATE("creations.captains",
              [](uint8_t id) {
                  if (id) {
                      g_cap_store.erase(id);
-                     g_copies.erase(id);
+                     g_cap_out_q.erase(id);
+                     forget_copy(id);
                  }
              },
-             [](uint8_t id) -> size_t { return id ? g_cap_store.count(id) + g_copies.count(id) : 0; });
+             [](uint8_t id) -> size_t { return id ? g_cap_store.count(id) + g_copies.count(id) + g_cap_out_q.count(id) : 0; });
 
 static void space_captain_broadcast(const Key& cap, const std::vector<uint8_t>& data, uint32_t hash)
 {
@@ -729,7 +812,7 @@ static void bake_task(void*)
     if (!g_partner_captain_fix || game::mode_id() != modes::kScenario)
         return;
     for (auto& [owner, cp] : g_copies) {
-        if (cp.unusable || !cp.key.instance || cp.bake == 1 || !key_known(cp.key))
+        if (cp.unusable || !cp.key.instance || cp.bake == 1 || cp.bake == -1 || !key_known(cp.key))
             continue;
         cp.bake = game::model_baked({cp.key.instance, cp.key.type, cp.key.group}, true);
         if (cp.bake == 1) {
@@ -802,11 +885,17 @@ void captain_message(uint8_t kind, uint8_t owner, uint32_t id, const std::vector
     }
     if (kind != kKindCaptain || !g_partner_captain_fix)
         return;
+    // BUG-1741: validate captain bundle BEFORE storing in g_cap_store or relaying to Guests
+    Bundle check_b;
+    if (!unpack(data, check_b) || !is_crt(check_b.key) || !has_model(check_b)) {
+        H->log(M, SK_WARN, "creations: player %u's captain bundle failed validation: not stored or relayed (BUG-1741)", owner);
+        return;
+    }
     if (is_host()) {
         g_cap_store[owner] = data;
         for (auto& p : C.sess->players())
             if (p.id != 0 && p.id != owner && peer_reads(p.id))
-                send_bundle(p.id, owner, (Kind)kKindCaptain, id, data);
+                queue_captain_send(p.id, owner, id, data);
     }
     take_captain(owner, id, data);
 }
@@ -821,7 +910,7 @@ static double g_guest_space_cap_next;
 
 static void guest_space_captain_tick(double now)
 {
-    if (!g_partner_captain_fix || !C.sess || !C.sess->connected() || is_host()) {
+    if (!g_partner_captain_fix || !C.sess || !C.sess->connected() || is_host() || !host_reads()) {
         g_guest_space_cap_key = {};
         g_guest_space_cap_hash = 0;
         g_guest_space_cap_mode = 0;
@@ -858,6 +947,7 @@ static void guest_space_captain_tick(double now)
 void captain_tick(double now)
 {
     lists_tick(now);
+    drain_captain_out();
     guest_space_captain_tick(now);
     apply_host_space_captain();
     send_captain(now);
@@ -875,7 +965,7 @@ void captain_tick(double now)
     if (g_bake_queued || now - g_bake_at < captain::kAskEvery)
         return;
     for (auto& [owner, cp] : g_copies)
-        if (!cp.unusable && cp.key.instance && cp.bake != 1) {
+        if (!cp.unusable && cp.key.instance && cp.bake != 1 && cp.bake != -1) {
             g_bake_at = now;
             g_bake_queued = true;
             H->run_outside_frame(bake_task, nullptr);
@@ -889,24 +979,26 @@ void captain_join(uint8_t id)
 {
     g_list_sent.erase(id);
     g_space_cap_sent.erase(id);
+    g_cap_out_q.erase(id);
     if (!g_partner_captain_fix || !peer_reads(id))
         return;
     for (auto& [owner, data] : g_cap_store)
         if (owner != id)
-            send_bundle(id, owner, (Kind)kKindCaptain, fnv(data.data(), data.size()) ? fnv(data.data(), data.size()) : 1,
-                        data);
+            queue_captain_send(id, owner, fnv(data.data(), data.size()) ? fnv(data.data(), data.size()) : 1, data);
 }
 
 void captain_leave(uint8_t id)
 {
     g_list_sent.erase(id);
     g_space_cap_sent.erase(id);
+    g_cap_out_q.erase(id);
     g_cap_store.erase(id);
     forget_copy(id);
 }
 
 void captain_end()
 {
+    g_cap_out_q.clear();
     for (auto& [k, l] : g_lists) {
         if (l.db)
             drop_package(l.db);

@@ -199,13 +199,19 @@ static std::vector<void*> g_our_herds; // made by create_herd (puppets, proxies)
 // empty-herd rule (BUG-0255) strips only these. Herds are never destroyed by the game; a world change frees them and a
 // new object at the same address has another serial.
 static std::unordered_map<void*, uint32_t> g_our_herd_serial;
+LIFECYCLE_STATE("game.our_herds", lifecycle::kWorld | lifecycle::kSession, nullptr,
+                [] { g_our_herd_serial.clear(); },
+                []() -> size_t { return g_our_herd_serial.size(); });
 static void note_our_herd(void* h)
 {
     if (!h || !skg::readable(h, 0x28))
         return;
     if (g_our_herd_serial.size() > 1024) // (stale entries of older worlds)
         for (auto it = g_our_herd_serial.begin(); it != g_our_herd_serial.end();)
-            it = !object_alive(it->first) || object_serial(it->first) != it->second ? g_our_herd_serial.erase(it) : std::next(it);
+            it = (!skg::readable(it->first, 0x28) || !listed(it->first, kHerdNoun) ||
+                  object_serial(it->first) != it->second)
+                     ? g_our_herd_serial.erase(it)
+                     : std::next(it);
     g_our_herd_serial[h] = object_serial(h);
 }
 bool our_herd(void* h)
@@ -718,18 +724,47 @@ static int SK_THISCALL h_CreaturePlayAnim(void* self, uint32_t id, int a, int b)
     return r;
 }
 
-// WP-K (BUG-1303): creatures whose pose the mod holds (a partner's puppet in the game's cocoon): their idle refresh
-// does not run, so the cocoon animation the mod played stays instead of the idle / walk choice
-static std::vector<void*> g_held_poses;
+// WP-K (BUG-1303, BUG-1754): creatures whose pose the mod holds (a partner's puppet in the game's cocoon): their idle
+// refresh does not run, so the cocoon animation the mod played stays instead of the idle / walk choice. Tracked with
+// object serial and cleared across world/session boundaries so heap address reuse never inherits a stale hold (ABA).
+struct HeldPose {
+    void* c = nullptr;
+    uint32_t serial = 0;
+};
+static std::vector<HeldPose> g_held_poses;
+LIFECYCLE_STATE("game.held_poses", lifecycle::kSession | lifecycle::kWorld, nullptr,
+                [] { g_held_poses.clear(); },
+                []() -> size_t { return g_held_poses.size(); });
 void hold_pose(void* c, bool on)
 {
-    auto it = std::find(g_held_poses.begin(), g_held_poses.end(), c);
-    if (on && c && it == g_held_poses.end())
-        g_held_poses.push_back(c);
-    if (!on && it != g_held_poses.end())
-        g_held_poses.erase(it);
+    if (!c)
+        return;
+    for (size_t i = 0; i < g_held_poses.size(); i++)
+        if (g_held_poses[i].c == c) {
+            if (on)
+                g_held_poses[i].serial = skg::readable(c, 0x28) ? object_serial(c) : 0;
+            else
+                g_held_poses.erase(g_held_poses.begin() + i);
+            return;
+        }
+    if (on)
+        g_held_poses.push_back({c, skg::readable(c, 0x28) ? object_serial(c) : 0});
 }
-bool pose_held(void* c) { return c && std::find(g_held_poses.begin(), g_held_poses.end(), c) != g_held_poses.end(); }
+bool pose_held(void* c)
+{
+    if (!c || g_held_poses.empty())
+        return false;
+    for (size_t i = 0; i < g_held_poses.size(); i++) {
+        if (g_held_poses[i].c != c)
+            continue;
+        if (!skg::readable(c, 0x28) || (g_held_poses[i].serial && object_serial(c) != g_held_poses[i].serial)) {
+            g_held_poses.erase(g_held_poses.begin() + i);
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
 size_t poses_held() { return g_held_poses.size(); }
 
 static void SK_THISCALL h_IdleRefresh(void* self, int force)
@@ -1458,9 +1493,14 @@ static uint32_t g_guards_reset;
 // (`coop.fix core.call_guard_reset off`): the modules' guards stay set (0.7.13).
 static bool g_call_guard_fix = true;
 COOP_FIX("core.call_guard_reset", "BUG-1047", g_call_guard_fix, "core: a module's call guard (g_applying and the like) left set by a fault the game caught is cleared on the next frame, the module's relay goes on");
+static int live_scope_enter_guard_reset(bool& in_root_live);
+static void live_scope_leave_guard_reset(bool in_root_live, int leaked_live, bool reset_on);
 static void reset_call_guards()
 {
+    bool in_root_live = false;
+    int leaked_live = live_scope_enter_guard_reset(in_root_live);
     callguard::reset(g_call_guard_fix);
+    live_scope_leave_guard_reset(in_root_live, leaked_live, g_call_guard_fix);
     // WP-H1 (actor_scope.h): an Actor scope a caught fault unwound past ends here, so a guest is never credited for the
     // host's own acts of the next frames (core.call_guard_reset, as the modules' guards)
     if (g_call_guard_fix && actor::reset())
@@ -1484,7 +1524,8 @@ void swap_guard_tick()
     void* real = g_swap_real;
     if (nm && field<void*>(nm, kNounAvatarOff) == g_swap_puppet)
         field<void*>(nm, kNounAvatarOff) = real;
-    if (g_swap_lent && g_swap_puppet && field<void*>(g_swap_puppet, 0xE84) == g_swap_lent)
+    if (g_swap_lent && g_swap_puppet && creature_listed(g_swap_puppet) && skg::readable(g_swap_puppet, 0xE88) &&
+        field<void*>(g_swap_puppet, 0xE84) == g_swap_lent)
         field<void*>(g_swap_puppet, 0xE84) = nullptr;
     g_swaps_restored++;
     H->log(M, SK_WARN, "creature AI: an NPC tick with a partner as the player did not return (a fault?): "
@@ -1743,7 +1784,7 @@ void* avatar_field()
 // a creature whose object and combatant vtables are still the game's (a freed one read 0x01)
 static bool creature_vtables_ok(void* c)
 {
-    return c && in_exe(*(void**)c) && in_exe(*(void**)((uint8_t*)c + kCombatOff));
+    return c && skg::readable(c, kCombatOff + 4) && in_exe(*(void**)c) && in_exe(*(void**)((uint8_t*)c + kCombatOff));
 }
 
 void* avatar()
@@ -1912,7 +1953,9 @@ bool drawn_state(void* c, net::Vec3* drawn, uint32_t* anim)
 // cCombatant::GetMaxHitPoints (vtable 0x58); the +0x2C field holds 1.0 for avatars in this build
 float max_health(void* c)
 {
-    float m = c ? skg::vcall<float>((uint8_t*)c + kCombatOff, 0x58 / 4) : 0.f;
+    if (!c)
+        return 0.f;
+    float m = skg::vcall<float>((uint8_t*)c + kCombatOff, 0x58 / 4);
     return m > 0 ? m : field<float>(c, kMaxHpOff);
 }
 bool is_dead(void* c) { return field<uint8_t>(c, kDeadOff) != 0; }
@@ -2334,13 +2377,15 @@ void air_hold(void* c, bool on, const net::Vec3& pos, const net::Quat& rot, cons
 {
     for (size_t i = 0; i < g_air.size(); i++)
         if (g_air[i].c == c) {
-            if (on) // (the serial stays the one of the creature the hold was made for: BUG-0995)
-                g_air[i] = {c, field<void*>(c, 0xB54), pos, vel, rot, g_air[i].serial};
-            else
+            if (on) { // BUG-1754: refresh serial on update so address reuse does not leave a stale serial
+                if (c && skg::readable(c, 0xB58))
+                    g_air[i] = {c, field<void*>(c, 0xB54), pos, vel, rot, object_serial(c)};
+            } else {
                 g_air.erase(g_air.begin() + i);
+            }
             return;
         }
-    if (on && g_air.size() < 64) // (BUG-0550: NPC proxies in the air too)
+    if (on && c && skg::readable(c, 0xB58) && g_air.size() < 64) // (BUG-0550: NPC proxies in the air too)
         g_air.push_back({c, field<void*>(c, 0xB54), pos, vel, rot, object_serial(c)});
 }
 
@@ -2834,6 +2879,25 @@ static uint64_t g_live_frame = ~0ull;
 static uint32_t g_live_counter = 0, g_live_epoch = ~0u;
 static bool g_live_dirty = true;
 static int g_live_scope; // LiveScope depth: inside the mod's frame tick
+CALL_GUARD_DEPTH("game.live_scope", g_live_scope); // BUG-1754 (GAME-01)
+static uint64_t g_live_scope_frame = ~0ull;
+static int live_scope_enter_guard_reset(bool& in_root_live)
+{
+    // swap_guard_tick() runs inside on_frame()'s root LiveScope (coop.cpp:1359), so depth 1 on the current frame is
+    // the active frame's own LiveScope. Subtract 1 around callguard::reset() so normal frames do not falsely clear
+    // game.live_scope, while any leaked depth from an SEH unwind is caught, counted, and cleared.
+    in_root_live = (g_live_scope > 0 && H && g_live_scope_frame == H->frame_index());
+    if (in_root_live)
+        g_live_scope--;
+    return g_live_scope;
+}
+static void live_scope_leave_guard_reset(bool in_root_live, int leaked_live, bool reset_on)
+{
+    if (leaked_live > 0 && reset_on)
+        g_live_dirty = true;
+    if (in_root_live)
+        g_live_scope++;
+}
 static uint32_t g_live_walks, g_live_rewalks, g_live_destroys, g_live_hits, g_live_misses;
 static const uint32_t* serial_counter()
 {
@@ -2906,7 +2970,7 @@ bool listed(const void* obj, uint32_t noun)
         return false;
     }
     // listed in this frame and not destroyed through the hook since: its memory is the object's
-    if ((noun && it->second != noun) || field<uint8_t>((void*)obj, 0x21)) {
+    if ((noun && it->second != noun) || !skg::readable(obj, 0x28) || field<uint8_t>((void*)obj, 0x21)) {
         g_live_misses++;
         return false;
     }
@@ -2930,14 +2994,22 @@ void note_destroyed(void* obj)
         g_live_destroys++;
     if (g_air_live_fix && !g_air.empty())
         air_hold(obj, false); // CORE-04: drop air hold immediately on DestroyInstance
+    if (!g_held_poses.empty())
+        hold_pose(obj, false); // BUG-1754: drop held pose immediately on DestroyInstance
 }
 void note_created() { g_live_dirty = true; }
 LiveScope::LiveScope()
 {
+    if (H)
+        g_live_scope_frame = H->frame_index();
     if (!g_live_scope++)
         g_live_dirty = true; // (a game update ran since the last scope: walk again on the first question)
 }
-LiveScope::~LiveScope() { g_live_scope--; }
+LiveScope::~LiveScope()
+{
+    if (!callguard::unwound(&g_live_scope) && g_live_scope > 0)
+        g_live_scope--;
+}
 bool listed_exact() { return g_listed_frame_fix && gamefixes::destroy_hooked(); }
 std::string live_status()
 {

@@ -4,6 +4,8 @@
 
 #include <vector>
 
+#include "../updater/sha256.h"
+
 namespace inst {
 
 bool g_fix = true;
@@ -20,7 +22,35 @@ const upd::Release* default_release(const std::vector<upd::Release>& list)
 
 static bool exists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
 
-bool is_game(const std::wstring& root) { return !root.empty() && exists(root + L"\\SporebinEP1\\SporeApp.exe"); }
+static std::wstring join_root(const std::wstring& root, const wchar_t* rel)
+{
+    if (!root.empty() && (root.back() == L'\\' || root.back() == L'/'))
+        return root + (rel[0] == L'\\' ? rel + 1 : rel);
+    return root + (rel[0] == L'\\' ? std::wstring(rel) : L"\\" + std::wstring(rel));
+}
+
+bool is_game(const std::wstring& root) { return !root.empty() && exists(join_root(root, L"\\SporebinEP1\\SporeApp.exe")); }
+
+bool is_gog2016(const std::wstring& root)
+{
+    if (root.empty())
+        return false;
+    std::wstring exe = join_root(root, L"\\SporebinEP1\\SporeApp.exe");
+    HANDLE f = CreateFileW(exe.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0,
+                           nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return false;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(f, &sz) || sz.QuadPart <= 0 || sz.QuadPart > (256ll << 20)) {
+        CloseHandle(f);
+        return false;
+    }
+    std::vector<uint8_t> b((size_t)sz.QuadPart);
+    DWORD got = 0;
+    bool ok = ReadFile(f, b.data(), (DWORD)b.size(), &got, nullptr) && got == b.size();
+    CloseHandle(f);
+    return ok && upd::sha256_hex(b) == kGog2016Sha;
+}
 
 bool g_ga_fix = true; // not a lab switch: setup only
 bool g_ga_dir_fix = true; // not a lab switch: setup only
@@ -31,8 +61,17 @@ const char* const kManualInstall =
 
 static std::wstring trim_slash(std::wstring p)
 {
-    while (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/'))
-        p.pop_back();
+    for (;;) {
+        if (p.size() >= 2 && p.back() == L'.' && (p[p.size() - 2] == L'\\' || p[p.size() - 2] == L'/')) {
+            p.pop_back(); // BUG-1767: normalize "D:\." -> "D:\" and "C:\Spore\." -> "C:\Spore\"
+            continue;
+        }
+        if (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/')) {
+            p.pop_back();
+            continue;
+        }
+        break;
+    }
     return p;
 }
 
@@ -232,66 +271,80 @@ Result do_install(const std::wstring& root, const Options& opt, upd::ReleaseBox&
         msg = g_ga_fix ? folder_problem(root) : "SporeApp.exe is not in " + upd::narrow(root) + "\\SporebinEP1";
         return Result::Failed;
     }
+    // BUG-1125 / BUG-1766: enforce GOG 2016 unsupported-build block in both GUI and /S silent mode
+    if (is_gog2016(root)) {
+        msg = "Spore Galactic Adventures, GOG 2016 build: this game version is not supported. "
+              "Please update to the current GOG or Steam version of Spore.";
+        return Result::Failed;
+    }
     upd::apply_pending(root); // an in-game update left files for the next start
     upd::Pack pack;
     std::string err;
-    std::wstring lp = local_pack(opt);
-    bool have_local = !lp.empty() && upd::read_pack_file(lp, pack, err);
-    upd::ReleaseInfo ri = box.get(); // BUG-0077: a copy; the check thread may set the box meanwhile
-    if (g_version_pick_fix && !opt.version.empty()) {
-        // BUG-1545: install the specific version the user chose (from a matching local pack or GitHub's release list)
-        std::string want = opt.version;
-        if (!want.empty() && (want[0] == 'v' || want[0] == 'V'))
-            want.erase(0, 1);
-        upd::Release local_r;
-        local_r.version = have_local ? pack.version : std::string();
-        upd::Release matched_local;
-        bool use_local = have_local && upd::find_release({local_r}, want, matched_local);
-        if (!use_local) {
-            upd::Release target;
-            bool found = upd::find_release(ri.releases, want, target) ||
-                         (ri.ok && upd::find_release({ri.rel}, want, target));
-            if (!found) {
-                std::vector<upd::Release> list;
-                std::string list_err;
-                if (upd::list_releases(opt.api, list, list_err)) {
-                    ri.releases = list;
-                    if (!ri.ok)
-                        if (const upd::Release* def = default_release(list))
-                            ri.rel = *def;
-                    ri.ok = ri.done = true;
-                    ri.err.clear();
-                    box.merge(ri);
-                    found = upd::find_release(list, want, target);
-                } else {
-                    err = list_err;
+    if (!opt.pack.empty()) {
+        // BUG-1766: explicit /pack:<file> must succeed and must never fall back to or be overridden by GitHub
+        if (!upd::read_pack_file(opt.pack, pack, err)) {
+            msg = "cannot use " + upd::narrow(opt.pack) + ": " + err;
+            return Result::Failed;
+        }
+    } else {
+        std::wstring lp = local_pack(opt);
+        bool have_local = !lp.empty() && upd::read_pack_file(lp, pack, err);
+        upd::ReleaseInfo ri = box.get(); // BUG-0077: a copy; the check thread may set the box meanwhile
+        if (g_version_pick_fix && !opt.version.empty()) {
+            // BUG-1545: install the specific version the user chose (from a matching local pack or GitHub's release list)
+            std::string want = opt.version;
+            if (!want.empty() && (want[0] == 'v' || want[0] == 'V'))
+                want.erase(0, 1);
+            upd::Release local_r;
+            local_r.version = have_local ? pack.version : std::string();
+            upd::Release matched_local;
+            bool use_local = have_local && upd::find_release({local_r}, want, matched_local);
+            if (!use_local) {
+                upd::Release target;
+                bool found = upd::find_release(ri.releases, want, target) ||
+                             (ri.ok && upd::find_release({ri.rel}, want, target));
+                if (!found) {
+                    std::vector<upd::Release> list;
+                    std::string list_err;
+                    if (upd::list_releases(opt.api, list, list_err)) {
+                        ri.releases = list;
+                        if (!ri.ok)
+                            if (const upd::Release* def = default_release(list))
+                                ri.rel = *def;
+                        ri.ok = ri.done = true;
+                        ri.err.clear();
+                        box.merge(ri);
+                        found = upd::find_release(list, want, target);
+                    } else {
+                        err = list_err;
+                    }
+                }
+                if (!found) {
+                    if (!ri.releases.empty())
+                        msg = "SporeCoop " + want + " was not found among the available GitHub releases. " + kManualInstall;
+                    else
+                        msg = "cannot get SporeCoop " + want + " from GitHub: " + err + ". " + kManualInstall;
+                    return Result::Failed;
+                }
+                if (!upd::download_pack(target, pack, err, progress)) {
+                    msg = "download failed: " + err + ". " + kManualInstall;
+                    return Result::Failed;
                 }
             }
-            if (!found) {
-                if (!ri.releases.empty())
-                    msg = "SporeCoop " + want + " was not found among the available GitHub releases. " + kManualInstall;
-                else
-                    msg = "cannot get SporeCoop " + want + " from GitHub: " + err + ". " + kManualInstall;
-                return Result::Failed;
+        } else if (!have_local || (ri.ok && upd::compare_versions(ri.rel.version, pack.version) > 0)) {
+            if (!ri.ok) {
+                if (!upd::latest_release(opt.api, ri.rel, err)) {
+                    msg = "cannot get SporeCoop from GitHub: " + err + ". " + kManualInstall;
+                    return Result::Failed;
+                }
+                ri.ok = ri.done = true;
+                ri.err.clear();
+                box.set(ri);
             }
-            if (!upd::download_pack(target, pack, err, progress)) {
+            if (!upd::download_pack(ri.rel, pack, err, progress)) {
                 msg = "download failed: " + err + ". " + kManualInstall;
                 return Result::Failed;
             }
-        }
-    } else if (!have_local || (ri.ok && upd::compare_versions(ri.rel.version, pack.version) > 0)) {
-        if (!ri.ok) {
-            if (!upd::latest_release(opt.api, ri.rel, err)) {
-                msg = "cannot get SporeCoop from GitHub: " + err + ". " + kManualInstall;
-                return Result::Failed;
-            }
-            ri.ok = ri.done = true;
-            ri.err.clear();
-            box.set(ri);
-        }
-        if (!upd::download_pack(ri.rel, pack, err, progress)) {
-            msg = "download failed: " + err + ". " + kManualInstall;
-            return Result::Failed;
         }
     }
     // BUG-0094: never an older version over a newer one without the player's yes
@@ -316,12 +369,21 @@ Result do_install(const std::wstring& root, const Options& opt, upd::ReleaseBox&
 
 bool has_sporecoop(const std::wstring& root)
 {
-    std::wstring bin = root + L"\\SporebinEP1";
+    if (root.empty())
+        return false;
+    std::wstring bin = join_root(root, L"\\SporebinEP1");
     if (!upd::installed_version(root).empty())
         return true;
-    // BUG-0851: a half removed install (the version file gone, the loader or coop.dll still there)
-    return g_uninstall_fix && (upd::is_loader(bin + L"\\steam_api.dll") || exists(bin + L"\\mods\\coop.dll") ||
-                               exists(bin + L"\\sporekit.dll"));
+    if (!g_uninstall_fix)
+        return false;
+    // BUG-0851 / BUG-1767: a half removed install (the version file gone, or package/symbols still there)
+    if (upd::is_loader(bin + L"\\steam_api.dll") || exists(bin + L"\\mods\\coop.dll") ||
+        exists(bin + L"\\sporekit.dll") || exists(join_root(root, L"\\Data\\SporeCoop.package")))
+        return true;
+    for (const char* n : upd::kSymbolFiles)
+        if (exists(bin + L"\\mods\\sporekit\\symbols\\" + upd::widen(n)))
+            return true;
+    return false;
 }
 
 // the old uninstall (before BUG-0851): no lock, steam_api.dll only when it is the loader, a file that
@@ -383,7 +445,7 @@ bool do_uninstall(const std::wstring& root, std::string& msg)
         return false;
     }
     upd::apply_pending(root); // the same thread holds the lock: the swaps an in-game update left run now
-    std::wstring bin = root + L"\\SporebinEP1";
+    std::wstring bin = join_root(root, L"\\SporebinEP1");
     if (exists(bin + L"\\mods\\sporecoop.pending")) {
         msg = "An in-game update is still waiting for files the game holds open: close Spore, then press "
               "Uninstall again. Nothing was changed.";
@@ -407,8 +469,8 @@ bool do_uninstall(const std::wstring& root, std::string& msg)
             return false;
         }
         if (sa_there) {
-            std::wstring old = sa + SC_OLD_SUFFIX;
-            DeleteFileW(old.c_str());
+            // BUG-1763: unique .sporecoop-old backup name if prior .sporecoop-old is mapped in running Spore
+            std::wstring old = upd::unique_old_path(sa);
             bool moved = MoveFileExW(sa.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
             if (moved && upd::g_swap_delay_ms > 0) // tests (BUG-0139): a wide window between the two moves
                 Sleep((DWORD)upd::g_swap_delay_ms);
@@ -427,17 +489,24 @@ bool do_uninstall(const std::wstring& root, std::string& msg)
         }
     }
     // only SporeCoop's own files (BUG-0851: every *.sym was deleted, also a player's or another mod's)
-    std::vector<std::wstring> files = {bin + L"\\sporekit.dll", bin + L"\\mods\\coop.dll", root + L"\\Data\\SporeCoop.package"};
+    std::vector<std::wstring> files = {bin + L"\\sporekit.dll", bin + L"\\mods\\coop.dll",
+                                       join_root(root, L"\\Data\\SporeCoop.package")};
     for (const char* n : upd::kSymbolFiles)
         files.push_back(bin + L"\\mods\\sporekit\\symbols\\" + upd::widen(n));
-    files.push_back(bin + L"\\mods\\sporecoop.version"); // last: the setup still offers Uninstall after a failure
+    size_t prefix_len = root.size() + ((!root.empty() && (root.back() == L'\\' || root.back() == L'/')) ? 0 : 1);
     std::string failed;
-    for (auto& f : files)
+    auto try_delete = [&](const std::wstring& f) {
         if (!DeleteFileW(f.c_str())) {
             DWORD e = GetLastError();
             if (e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND)
-                failed += (failed.empty() ? "" : ", ") + upd::narrow(f.substr(root.size() + 1));
+                failed += (failed.empty() ? "" : ", ") + upd::narrow(f.size() > prefix_len ? f.substr(prefix_len) : f);
         }
+    };
+    for (auto& f : files)
+        try_delete(f);
+    // BUG-1767: delete sporecoop.version ONLY when all earlier deletions succeeded so Uninstall stays enabled
+    if (failed.empty())
+        try_delete(bin + L"\\mods\\sporecoop.version");
     upd::cleanup_old(root);
     if (!failed.empty()) {
         msg = "The game's steam_api.dll is back, but these files could not be removed (in use? is Spore closed?): " +

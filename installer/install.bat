@@ -48,6 +48,12 @@ for %%f in (SporeCoop\mods\*.ini) do if not exist "mods\%%~nxf" copy /y "%%f" "m
 if "%SCFAIL%"=="1" goto copyfailed
 copy /y SporeCoop\SporeCoop.package ..\Data\SporeCoop.package >nul
 if errorlevel 1 goto copyfailed
+rem BUG-1767: drop any deferred files from an earlier in-game update so the loader does not overwrite this install
+if exist mods\sporecoop.pending del /q mods\sporecoop.pending >nul 2>nul
+for %%f in (steam_api.dll.new sporekit.dll.new mods\coop.dll.new mods\coop.ini.new mods\sporecoop.version.new ..\Data\SporeCoop.package.new) do (
+  if exist "%%f" del /q "%%f" >nul 2>nul
+)
+if exist mods\sporekit\symbols\*.sym.new del /q mods\sporekit\symbols\*.sym.new >nul 2>nul
 echo SporeCoop installed. Start SPORE as usual.
 echo Main menu: "Co-op" - host a game or join a friend. In game F9 opens the co-op window.
 pause

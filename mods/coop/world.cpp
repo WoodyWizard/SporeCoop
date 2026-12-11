@@ -15,6 +15,8 @@
 #include <atomic>
 #include <deque>
 #include <map>
+#include <memory>
+#include <new>
 
 #include "cellsync.h"
 #include "civ_rivals.h"
@@ -75,6 +77,13 @@ struct Out {
     net::Session::Link l0;          // the link's counters at the offer (BUG-0405: resends of the transfer)
 };
 
+// BUG-1744: release Out::files immediately whenever a transfer completes, cancels, or is replaced
+static void release_out(Out& o)
+{
+    o.done = true;
+    std::vector<File>().swap(o.files);
+}
+
 // BUG-0405: a queued transfer is watched until the guest has acknowledged all of it, then one log
 // line says how many packets it took and how many of them were resends
 struct Drain {
@@ -89,6 +98,7 @@ struct In {
     bool active = false;
     net::WorldOffer offer;
     std::map<uint16_t, File> files;
+    std::map<uint16_t, uint32_t> expected; // BUG-1744: declared wf.size per file; grow data incrementally
     uint32_t received = 0;
     uint64_t t0 = GetTickCount64(); // support log: the offer arrived (In{} is made at each offer)
 };
@@ -911,6 +921,11 @@ bool save_game(std::string& err)
         err = why;
         return false;
     }
+    // BUG-1747: never post an automatic/periodic save while Pause Menu, Sporepedia, or Save & Exit modal is up
+    if (const char* pwhy = share_pause_block_reason()) {
+        err = pwhy;
+        return false;
+    }
     // BUG-0846: the previous save's box is still up: a new save would take it for its own confirmation
     if (g_saved_box_fix && g_saved_box_visible) {
         err = "waiting for the previous save's \"game saved\" box to close";
@@ -1449,7 +1464,7 @@ bool share_now(uint8_t peer, std::string& err)
     // the new offer; whatever of the old transfer is already on the way arrives before it.
     for (auto& q : g_out)
         if (q.peer == peer && !q.done) {
-            q.done = true;
+            release_out(q);
             H->log(M, SK_INFO, "world: the transfer to player %u is replaced by a newer one", peer);
         }
     g_out.push_back(std::move(o));
@@ -2020,20 +2035,21 @@ static void via_menu_tick()
             return;
         }
         // switching the save folder and starting the load reads files and builds UI: outside the
-        // frame (this tick runs inside Present)
-        static ViaMenu v;
-        v = g_via_menu;
+        // frame (this tick runs inside Present). Heap-own the payload so a second queued load
+        // never overwrites an in-flight static ViaMenu (BUG-1744).
+        auto* vp = new ViaMenu(g_via_menu);
         g_via_menu = ViaMenu{};
         g_menu_since = 0; // a newer request settles again (the mode switches to the load later)
         H->log(M, SK_INFO, "world: loading from %s %.1f s after the request", other ? modes::mode_name(mode) : "the galaxy menu",
-               now - v.since);
+               now - vp->since);
         H->run_outside_frame(
-            [](void*) {
+            [](void* ctx) {
+                std::unique_ptr<ViaMenu> v(static_cast<ViaMenu*>(ctx));
                 std::string err;
-                if (!load_now(v.slot, v.planet, err))
+                if (!load_now(v->slot, v->planet, err))
                     g_feed(std::string(i18n::tr("the world could not be loaded: ", "Не удалось загрузить мир: ")) + err);
             },
-            nullptr);
+            vp);
         return;
     }
     if (in_stage(mode) && !g_via_menu.posted) {
@@ -2616,7 +2632,7 @@ void tick(net::Session& s)
             }
         for (auto& o : g_out)
             if (!o.done && !here(o.peer))
-                o.done = true;
+                release_out(o);
         for (auto it = g_peer_last_share.begin(); it != g_peer_last_share.end();) {
             if (!here(it->first))
                 it = g_peer_last_share.erase(it);
@@ -2848,7 +2864,7 @@ void tick(net::Session& s)
             net::Writer w;
             off.write(w);
             if (!s.send_reliable_to(o.peer, net::MSG_WORLD_OFFER, w)) {
-                o.done = true; // peer gone
+                release_out(o); // peer gone
                 continue;
             }
             g_world_offers_sent++;
@@ -2876,11 +2892,11 @@ void tick(net::Session& s)
                 net::Writer w;
                 done.write(w);
                 s.send_reliable_to(o.peer, net::MSG_WORLD_DONE, w);
-                o.done = true;
                 uint64_t ms = GetTickCount64() - o.t0;
                 size_t bytes = 0;
                 for (auto& f : o.files)
                     bytes += f.data.size();
+                release_out(o);
                 H->log(M, SK_INFO, "world: transfer to %u queued completely (%u KB in %.1f s, %.0f KB/s, rtt %d ms)", o.peer,
                        (unsigned)(bytes >> 10), ms / 1000.0, ms ? (bytes / 1024.0) / (ms / 1000.0) : 0.0, s.rtt_of(o.peer));
                 g_drain.push_back({o.peer, o.t0, bytes >> 10, o.l0});
@@ -2911,8 +2927,8 @@ void tick(net::Session& s)
             }
         }
     }
-    while (!g_out.empty() && g_out.front().done)
-        g_out.pop_front();
+    // BUG-1744: erase finished/cancelled transfers anywhere in g_out so a slow front peer never pins dead buffers
+    g_out.erase(std::remove_if(g_out.begin(), g_out.end(), [](const Out& o) { return o.done; }), g_out.end());
     for (size_t i = 0; i < g_drain.size();) {
         Drain& d = g_drain[i];
         net::Session::Link l;
@@ -3104,9 +3120,14 @@ static void finish(const std::string& host_name, const std::string& host_addr, u
     }
     // BUG-0847: every file of the offer, in full (the checksum covers only what arrived)
     uint64_t got = 0;
-    for (auto& [i, f] : g_in.files)
+    bool sizes_ok = true;
+    for (auto& [i, f] : g_in.files) {
         got += f.data.size();
-    if (slotfs::g_collect_fix && (g_in.files.size() != g_in.offer.file_count || got != g_in.offer.total_size)) {
+        auto eit = g_in.expected.find(i);
+        if (eit == g_in.expected.end() || f.data.size() != eit->second)
+            sizes_ok = false;
+    }
+    if (slotfs::g_collect_fix && (!sizes_ok || g_in.files.size() != g_in.offer.file_count || got != g_in.offer.total_size)) {
         H->log(M, SK_WARN, "world: the world from %s is incomplete: %u of %u files, %llu of %u bytes", host_name.c_str(),
                (unsigned)g_in.files.size(), (unsigned)g_in.offer.file_count, (unsigned long long)got, g_in.offer.total_size);
         g_feed(i18n::tr("world transfer failed: the world is incomplete",
@@ -3250,9 +3271,9 @@ void on_message(uint8_t type, net::Reader& r, const std::string& host_name, cons
         net::WorldFile wf;
         if (g_in.active && wf.read(r)) {
             uint64_t sum = wf.size;
-            for (auto& [i, f] : g_in.files)
+            for (auto& [i, sz] : g_in.expected)
                 if (i != wf.index)
-                    sum += f.data.size();
+                    sum += sz;
             if (!safe_rel(wf.path) || wf.index >= g_in.offer.file_count || sum > g_in.offer.total_size) {
                 H->log(M, SK_WARN, "world: rejected file %u '%s' (%u bytes) from %s", wf.index,
                        utf8::clean_text(wf.path, 200).c_str(), wf.size, host_name.c_str()); // BUG-0774: a refused name may hold anything
@@ -3262,9 +3283,17 @@ void on_message(uint8_t type, net::Reader& r, const std::string& host_name, cons
                 g_in = In{};
                 break;
             }
-            File& f = g_in.files[wf.index];
-            f.rel = wf.path;
-            f.data.resize(wf.size);
+            // BUG-1744: do not pre-allocate up to 128 MiB before chunks arrive; reserve <= 64 KiB and grow on chunks
+            try {
+                g_in.expected[wf.index] = wf.size;
+                File& f = g_in.files[wf.index];
+                f.rel = wf.path;
+                f.data.clear();
+                f.data.reserve(std::min<size_t>(wf.size, 65536));
+            } catch (const std::bad_alloc&) {
+                H->log(M, SK_WARN, "world: out of memory allocating file %u (%u bytes)", wf.index, wf.size);
+                g_in = In{};
+            }
         }
         break;
     }
@@ -3272,9 +3301,22 @@ void on_message(uint8_t type, net::Reader& r, const std::string& host_name, cons
         net::WorldChunk ch;
         if (g_in.active && ch.read(r)) {
             auto it = g_in.files.find(ch.index);
-            if (it != g_in.files.end() && (uint64_t)ch.offset + ch.data.size() <= it->second.data.size()) {
-                memcpy(it->second.data.data() + ch.offset, ch.data.data(), ch.data.size());
-                g_in.received += (uint32_t)ch.data.size();
+            auto eit = g_in.expected.find(ch.index);
+            if (it != g_in.files.end() && eit != g_in.expected.end() &&
+                (uint64_t)ch.offset + ch.data.size() <= eit->second &&
+                ch.offset <= it->second.data.size() + 65536) {
+                try {
+                    size_t end = (size_t)ch.offset + ch.data.size();
+                    if (end > it->second.data.size())
+                        it->second.data.resize(end, 0);
+                    if (!ch.data.empty())
+                        memcpy(it->second.data.data() + ch.offset, ch.data.data(), ch.data.size());
+                    g_in.received += (uint32_t)ch.data.size();
+                } catch (const std::bad_alloc&) {
+                    H->log(M, SK_WARN, "world: out of memory growing file %u to %zu bytes", ch.index,
+                           (size_t)ch.offset + ch.data.size());
+                    g_in = In{};
+                }
             }
         }
         break;

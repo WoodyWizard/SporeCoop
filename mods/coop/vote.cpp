@@ -19,19 +19,36 @@
 
 namespace coop_core {
 
-// WP-R1 (BUG-0794, docs/11-rivals.md 11.2): target stage of an active stage-transition vote (rivals::Stage::None if none).
+// WP-R1 (BUG-0794 / BUG-1749): target stage of an active stage-transition vote (rivals::Stage::None if none).
+// Host sets g_vote_next_stage directly from mode/editor so non-English locales never break the F9 toggle.
+static uint8_t g_vote_next_stage = (uint8_t)rivals::Stage::None;
+bool tribe_civ_editor(uint32_t id);
+
 uint8_t vote_next_stage()
 {
     if (!g_vote.active)
         return (uint8_t)rivals::Stage::None;
-    const std::string& t = g_vote.text;
-    if (t.find("Creature stage") != std::string::npos)
-        return (uint8_t)rivals::Stage::Creature;
-    if (t.find("Tribe stage") != std::string::npos)
-        return (uint8_t)rivals::Stage::Tribe;
-    if (t.find("Civilization stage") != std::string::npos || t.find("evolve (Tribe)") != std::string::npos)
+    if (g_vote_next_stage != (uint8_t)rivals::Stage::None)
+        return g_vote_next_stage;
+    if (g_mode == modes::kTribe && tribe_civ_editor(g_vote.editor))
         return (uint8_t)rivals::Stage::Civ;
-    if (t.find("Space stage") != std::string::npos)
+    if (g_mode == modes::kCiv && g_vote.editor == designs::kShipEditor)
+        return (uint8_t)rivals::Stage::Space;
+    const std::string& t = g_vote.text;
+    auto has = [&](const char* en) {
+        if (t.find(en) != std::string::npos)
+            return true;
+        const char* loc = i18n::tr(en);
+        return loc && *loc && t.find(loc) != std::string::npos;
+    };
+    if (has(" wants to move on to the Creature stage") || t.find("Creature stage") != std::string::npos)
+        return (uint8_t)rivals::Stage::Creature;
+    if (has(" wants to move on to the Tribe stage") || t.find("Tribe stage") != std::string::npos)
+        return (uint8_t)rivals::Stage::Tribe;
+    if (has(" wants to move on to the Civilization stage") || t.find("Civilization stage") != std::string::npos ||
+        t.find("evolve (Tribe)") != std::string::npos)
+        return (uint8_t)rivals::Stage::Civ;
+    if (has(" wants to move on to the Space stage") || t.find("Space stage") != std::string::npos)
         return (uint8_t)rivals::Stage::Space;
     return (uint8_t)rivals::Stage::None;
 }
@@ -277,6 +294,7 @@ bool start_action_vote(const std::string& text, const std::string& done, std::fu
     if (g_vote.active)
         return false;
     g_vote = Vote{true, nullptr, H->time_seconds(), text, 60, 0u, game::mode_id(), modes::current_world()};
+    g_vote_next_stage = (uint8_t)rivals::Stage::None;
     g_vote_action = std::move(action);
     g_vote_done = done;
     trace::line("vote", "start (action) '%s' players=%d", text.c_str(), (int)g_sess.players().size());
@@ -307,9 +325,14 @@ void start_vote(void* req, const std::string& text)
                   game::mode_id(), modes::current_world()};
     {
         uint32_t vtag = req && skg::readable(req, 0x94) ? skg::field<uint32_t>(req, 0x90) : 0u;
-        g_vote_stage_end = (g_vote.mode == modes::kCreature && vtag == kTagStageEnd) ||
-                           (g_vote.mode == modes::kTribe && tribe_civ_editor(g_vote.editor)) ||
-                           (g_vote.mode == modes::kCiv && g_vote.editor == designs::kShipEditor);
+        g_vote_next_stage = (uint8_t)rivals::Stage::None;
+        if (g_vote.mode == modes::kCreature && vtag == kTagStageEnd)
+            g_vote_next_stage = (uint8_t)rivals::Stage::Tribe;
+        else if (g_vote.mode == modes::kTribe && tribe_civ_editor(g_vote.editor))
+            g_vote_next_stage = (uint8_t)rivals::Stage::Civ;
+        else if (g_vote.mode == modes::kCiv && g_vote.editor == designs::kShipEditor)
+            g_vote_next_stage = (uint8_t)rivals::Stage::Space;
+        g_vote_stage_end = g_vote_next_stage != (uint8_t)rivals::Stage::None;
     }
     // BUG-0315: the first Creature editor right after a passed switch vote: everybody voted for it already
     g_vote.arrival = g_switch_vote_fix && settings::on(settings::kSwitchVote) && req && g_vote.mode == modes::kCreature &&
@@ -816,6 +839,8 @@ const char* save_blocker()
             LOG("no world save in the end of Tribe (City Hall built, Civilization next): the world is sent in Civ");
         return "the Tribe stage is ending (Civilization comes next): the world is sent in the Civilization stage";
     }
+    if (const char* pwhy = world::share_pause_block_reason()) // BUG-1747
+        return pwhy;
     return nullptr;
 }
 
@@ -1093,8 +1118,8 @@ bool SK_CDECL h_Submit(void* req)
                                         modes::mode_name(mode) + ")");
             }
             return false; // runs when the vote is over
-        } else if (stage_end && host_world_now() == host_world::HostWorld::Same) {
-            // BUG-1085 (docs/09-coop-design.md 9.3): a guest cannot change the stage alone; its press is its I'm ready
+        } else if (req_stage_end && host_world_now() == host_world::HostWorld::Same) {
+            // BUG-1085 / BUG-1749: a guest cannot change the stage alone (Creature->Tribe, Tribe->Civ, or Civ->Space)
             g_stage_end_guest_refused++;
             g_evo_flag_refused = true; // BUG-0920: the game sets its "editor pending" flag after this call
             clear_stage_end_flag(mode, "guest stage-end request refused");
@@ -1118,12 +1143,20 @@ bool SK_CDECL h_Submit(void* req)
                     feed(i18n::tr("Rivals: wait for the host to start the next stage transition",
                                   "Соперники: дождитесь, пока хост начнёт переход на следующий этап"));
                 }
-            } else if (own_progress::active()) { // BUG-1469: told who still fills a bar
+            } else if (mode == modes::kCreature && own_progress::active()) { // BUG-1469: told who still fills a bar
                 LOG("evolution: this guest's stage-end request waits for every player's bar and the host's vote (BUG-1469)");
                 own_progress::tell_wait(false);
             } else {
-                LOG("evolution: this guest's stage-end request is not taken: the host moves everybody on (BUG-1085)");
-                feed("the host moves everybody on to the Tribe stage (after a vote)");
+                LOG("evolution: this guest's stage-end request is not taken: the host moves everybody on (BUG-1085/BUG-1749)");
+                if (mode == modes::kTribe)
+                    feed(i18n::tr("the host moves everybody on to the Civilization stage (after a vote)",
+                                  "Хост переводит всех на этап «Цивилизация» (после голосования)"));
+                else if (mode == modes::kCiv)
+                    feed(i18n::tr("the host moves everybody on to the Space stage (after a vote)",
+                                  "Хост переводит всех на этап «Космос» (после голосования)"));
+                else
+                    feed(i18n::tr("the host moves everybody on to the Tribe stage (after a vote)",
+                                  "Хост переводит всех на этап «Племя» (после голосования)"));
             }
             return false;
         } else if (designs::own_outfitter(req, mode, editor, host_world_now() != host_world::HostWorld::Same)) {
@@ -1236,7 +1269,7 @@ static bool switch_hold(bool at_end, void* from)
     }
     LOG("the Creature stage waits for a vote (BUG-0315, core.switch_vote%s)", at_end ? "; before the end sequence, BUG-1269" : "");
     g_switch_votes++;
-    start_action_vote(g_name + " wants to move on to the Creature stage", "the Creature stage starts", [at_end] {
+    if (start_action_vote(g_name + " wants to move on to the Creature stage", "the Creature stage starts", [at_end] {
         if (game::mode_id() != modes::kCell) {
             LOG("the Creature stage: the vote passed out of the Cell stage, nothing to start");
             return;
@@ -1259,7 +1292,8 @@ static bool switch_hold(bool at_end, void* from)
             LOG("the Creature stage: the end sequence did not start (state %d): the switch at once", state);
             h_CellToCreature();
         }
-    });
+    }))
+        g_vote_next_stage = (uint8_t)rivals::Stage::Creature; // BUG-1749
     return true;
 }
 
@@ -1488,6 +1522,7 @@ void finish_vote(const char* why)
     bool was_stage_end = g_vote_stage_end || vote_next_stage() != (uint8_t)rivals::Stage::None;
     g_vote.active = false;
     g_vote_stage_end = false;
+    g_vote_next_stage = (uint8_t)rivals::Stage::None;
     if (was_stage_end && g_sess.role() == net::Role::Host)
         history::host_sync_now();
     g_held_mate = 0; // BUG-1245: the editor follows (its return rebuilds the pool)
@@ -1605,6 +1640,7 @@ void drop_vote(const char* why)
     bool dropped_stage_end = g_vote_stage_end;
     g_vote = Vote{};
     g_vote_stage_end = false;
+    g_vote_next_stage = (uint8_t)rivals::Stage::None;
     g_vote_action = nullptr;
     if (dropped_stage_end)
         clear_stage_end_flag(dropped_mode, "stage-end vote dropped");

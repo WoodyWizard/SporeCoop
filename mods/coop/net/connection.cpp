@@ -47,6 +47,11 @@ void Connection::send_reliable(uint8_t type, const Writer& w)
             stats.too_big_old++;
             return;
         }
+        size_t pieces = (w.data.size() + kRelPiece - 1) / kRelPiece;
+        if (rel_out_.size() + pieces > kMaxRelOut) {
+            stats.rel_overflow++;
+            return;
+        }
         stats.split++;
         for (size_t off = 0; off < w.data.size(); off += kRelPiece) {
             size_t n = std::min(kRelPiece, w.data.size() - off);
@@ -58,6 +63,10 @@ void Connection::send_reliable(uint8_t type, const Writer& w)
             rel_out_bytes_ += m.payload.size();
             rel_out_.push_back(std::move(m));
         }
+        return;
+    }
+    if (rel_out_.size() >= kMaxRelOut) {
+        stats.rel_overflow++;
         return;
     }
     OutMsg m;

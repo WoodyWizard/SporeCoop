@@ -46,6 +46,7 @@ static std::vector<std::pair<void (*)(), void (*)()>> g_save_hooks;
 static std::vector<std::pair<void (*)(), void (*)(bool)>> g_save_game_hooks;
 static bool g_save_game_hooked = false;
 static bool g_hooks_ended = true;
+static bool g_save_game_hooks_ended = true; // not a lab switch: SEH-unwind recovery latch for g_save_game_hooks (BUG-1747)
 static bool g_world_save_hooks_ran = false; // BUG-1675: prevent mid-COMSerializer double start_hooks()
 static int g_world_save_depth = 0;
 CALL_GUARD("savestrip.world_save_hooks_ran", g_world_save_hooks_ran);
@@ -272,11 +273,23 @@ static void key_save_done()
     g_save_any_write = false;
 }
 
+static void avatar_herd_save_end();
+
+static void end_hooks()
+{
+    if (!g_hooks_ended) {
+        g_hooks_ended = true;
+        for (auto& h : g_save_hooks)
+            h.second();
+        key_save_done();
+    }
+    avatar_herd_save_end();
+}
+
 static void start_hooks()
 {
     if (!g_hooks_ended) // a second save in the same frame: the first one's objects back first
-        for (auto& h : g_save_hooks)
-            h.second();
+        end_hooks();
     for (auto& h : g_save_hooks)
         h.first();
     g_hooks_ended = false;
@@ -301,6 +314,9 @@ void world_save(bool begin)
         if (g_world_save_depth > 0 && --g_world_save_depth == 0) {
             g_world_saving = false;
             g_world_save_hooks_ran = false;
+            // BUG-1747: synchronously restore save hooks and avatar_herd before g_save_game_hooks.second(),
+            // store::after_save(), world::on_host_save(), UI, and Herd_Update run on the save frame
+            end_hooks();
         }
     }
 }
@@ -312,6 +328,13 @@ using SaveGame_t = void(SK_THISCALL*)(void*, const char16_t*, int);
 static SaveGame_t o_SaveGame;
 static void SK_THISCALL h_SaveGame(void* mgr, const char16_t* name, int flag)
 {
+    if (!g_save_game_hooks_ended) {
+        g_save_game_hooks_ended = true;
+        for (auto& h : g_save_game_hooks)
+            if (h.second)
+                h.second(false);
+    }
+    g_save_game_hooks_ended = false;
     for (auto& h : g_save_game_hooks)
         if (h.first)
             h.first();
@@ -329,6 +352,7 @@ static void SK_THISCALL h_SaveGame(void* mgr, const char16_t* name, int flag)
         o_SaveGame(mgr, name, flag);
     }
     bool wrote = name && *name;
+    g_save_game_hooks_ended = true;
     for (auto& h : g_save_game_hooks)
         if (h.second)
             h.second(wrote);
@@ -615,14 +639,17 @@ void tick()
         g_world_saving = false;
         g_world_save_hooks_ran = false;
     }
-    if (!g_hooks_ended && !g_world_saving) {
-        g_hooks_ended = true;
-        for (auto& h : g_save_hooks)
-            h.second();
-        key_save_done();
-    }
-    if (g_ah_herd)
+    if (!g_hooks_ended && !g_world_saving)
+        end_hooks();
+    else if (g_ah_herd)
         avatar_herd_save_end();
+    // BUG-1747: recover g_save_game_hooks (e.g. space_allies::save_game_after) if SEH unwound past h_SaveGame
+    if (!g_save_game_hooks_ended && !g_world_saving) {
+        g_save_game_hooks_ended = true;
+        for (auto& h : g_save_game_hooks)
+            if (h.second)
+                h.second(false);
+    }
 }
 
 std::string status()

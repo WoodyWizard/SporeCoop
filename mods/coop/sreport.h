@@ -43,6 +43,7 @@ bool round_running();
 std::string host_line();
 std::string host_ui_line(); // its short form (one line of the co-op window; the chat has the list)
 int guest_prompt(std::string& line);
+bool guest_refused(); // BUG-1760: explicit error flag instead of English-only substring matching
 void answer(bool send); // the guest's click
 
 std::string status(); // tests, coop.sreport

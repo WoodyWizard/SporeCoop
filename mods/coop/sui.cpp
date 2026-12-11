@@ -455,6 +455,8 @@ static void obj_release(void* o) { if (o) vcall<int>(o, 1); }
 static void* copy_info(void* src, void* icon)
 {
     uint8_t* d = (uint8_t*)utf_new(0x98);
+    if (!d)
+        return nullptr;
     thiscall<void*>(a_info_ctor, d);
     void* old_bg = *(void**)(d + 0xC);
     void* old_icon = *(void**)(d + 0x10);
@@ -472,6 +474,8 @@ void* std_drawable_with_icon(void* src, void* icon)
     if (!src || *(uintptr_t*)src != H->sym("UTFWin::SporeStdDrawable::vftable")) // must be a SporeStdDrawable
         return nullptr;
     uint8_t* d = (uint8_t*)utf_new(0x160);
+    if (!d)
+        return nullptr;
     thiscall<void*>(a_std_ctor, d);
     uint8_t* s = (uint8_t*)src;
     // StdDrawable: images[8] +0x10, values, hit mask +0x4C, values up to +0x7C
@@ -507,7 +511,9 @@ void* std_drawable_with_icon(void* src, void* icon)
     for (int i = 0; i < 8; i++) {
         void* si = *(void**)(s + 0x114 + i * 4);
         void** slot = (void**)(d + 0x114 + i * 4);
-        void* mine = (si && si != s + 0x7C) ? copy_info(si, icon) : (void*)(d + 0x7C);
+        void* mine = (si && si != s + 0x7C) ? copy_info(si, icon) : nullptr;
+        if (!mine)
+            mine = (void*)(d + 0x7C);
         vcall<int>(mine, 0); // the slot's reference
         void* old = *slot;
         *slot = mine;
@@ -550,9 +556,13 @@ static int tramp(void* user, void* window, const void* msg)
 
 void* add_handler(Win w, std::function<bool(Win, const Msg&)> fn)
 {
+    if (!w)
+        return nullptr;
     // the box is never freed: after a hot reload the old handler is disabled, not deleted
     auto* box = new HandlerBox{std::move(fn)};
     void* p = H->ui_winproc(M, tramp, box, 0);
+    if (!p)
+        return nullptr;
     vcall<void>(w, 0x104 / 4, p);
     if (g_release_fix && refs(p) >= 2) { // the window holds its own (AddWinProc): ours is not needed (BUG-1025)
         vcall<int>(p, 1);

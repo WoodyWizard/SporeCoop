@@ -5724,6 +5724,312 @@ static void test_welcome_hydration_flag()
     h.leave();
 }
 
+// BUG-1742: session re-entrancy on drop_peer/timeout, deferred leave in handle_msg, first-frame relay budget,
+// and 16-bit reliable queue wraparound ceiling (kMaxRelOut).
+static void test_bug1742_session_reentrancy_and_relay_cap()
+{
+    printf("test_bug1742_session_reentrancy_and_relay_cap...\n");
+    // 1. cb.player_leave calling leave() during Host timeout loop and NAT replacement
+    {
+        FakeNet fn;
+        Session h;
+        h.set_transport(&fn);
+        h.clock = fake_ms;
+        std::string err;
+        g_fake_ms = 10000;
+        h.timeout_ms = 500;
+        CHECK(h.host(47810, "Host", err));
+        Endpoint ep = ep4(10, 0, 0, 2, 40001);
+        fn.in.push_back({ep, hello_datagram(100, "Bob", 0)});
+        h.update();
+        CHECK(h.players().size() == 2);
+        int leaves = 0;
+        h.cb.player_leave = [&](uint8_t, uint8_t) {
+            leaves++;
+            h.leave("reentrant-timeout");
+        };
+        g_fake_ms += 1000; // trigger host timeout
+        h.update();
+        CHECK(leaves == 1 && h.role() == Role::None);
+    }
+    {
+        FakeNet fn;
+        Session h;
+        h.set_transport(&fn);
+        h.clock = fake_ms;
+        std::string err;
+        g_fake_ms = 20000;
+        CHECK(h.host(47810, "Host", err));
+        Endpoint ep = ep4(10, 0, 0, 3, 40002);
+        fn.in.push_back({ep, hello_datagram(200, "Bob", 0)});
+        h.update();
+        CHECK(h.players().size() == 2);
+        int leaves = 0;
+        h.cb.player_leave = [&](uint8_t, uint8_t) {
+            leaves++;
+            h.leave("reentrant-nat");
+        };
+        g_fake_ms += 3000; // >2s silent so NAT replacement drops old peer
+        fn.in.push_back({ep, hello_datagram(201, "Bob", 0)});
+        h.update();
+        CHECK(leaves == 1 && h.role() == Role::None);
+    }
+    // 2. cb.connected calling leave() inside MSG_WELCOME aborts remaining cb.player_join / cb.old_peer
+    {
+        Session h, g1, g2;
+        std::string err;
+        h.send_caps = false; // would trigger cb.old_peer if MSG_WELCOME kept running after leave()
+        CHECK(h.host(0, "Host", err));
+        std::string addr = "127.0.0.1:" + std::to_string(h.port());
+        CHECK(g1.join(addr, "Bob", err));
+        tick({&h, &g1}, 400);
+        CHECK(g1.connected());
+
+        int joins = 0, old_peers = 0, conn = 0;
+        g2.cb.connected = [&] {
+            conn++;
+            g2.leave("abort-on-connect");
+        };
+        g2.cb.player_join = [&](const PlayerInfo&) { joins++; };
+        g2.cb.old_peer = [&](uint8_t, const std::string&) { old_peers++; };
+        CHECK(g2.join(addr, "Carol", err));
+        tick({&h, &g1, &g2}, 400);
+        CHECK(conn == 1 && joins == 0 && old_peers == 0 && g2.role() == Role::None);
+        g1.leave();
+        h.leave();
+    }
+    // 3. Same-frame MSG_HELLO + relayed burst exceeding relay_burst triggers relay_drops == 1 on frame 1
+    if (g_fix.relay_budget) {
+        FakeNet fn;
+        Session h;
+        h.set_transport(&fn);
+        h.clock = fake_ms;
+        h.relay_burst = 100;
+        h.relay_rate = 10;
+        std::string err;
+        g_fake_ms = 30000;
+        CHECK(h.host(47810, "Host", err));
+        Endpoint ep1 = ep4(10, 0, 0, 10, 40010);
+        fn.in.push_back({ep1, hello_datagram(300, "Anchor", 0)});
+        h.update();
+        CHECK(h.players().size() == 2);
+
+        Endpoint ep2 = ep4(10, 0, 0, 11, 40011);
+        Connection c2;
+        c2.conn_id = 301;
+        c2.peer_split = true;
+        Hello hl;
+        hl.name = "Burster";
+        hl.families = compat::my_families();
+        Writer hw;
+        hl.write(hw);
+        c2.send_reliable(MSG_HELLO, hw);
+        std::vector<uint8_t> pkt;
+        CHECK(c2.build_packet(g_fake_ms, pkt));
+        fn.in.push_back({ep2, pkt});
+        // Queue 30 MSG_ANIM messages in the very same host update() frame as MSG_HELLO
+        for (int i = 0; i < 30; i++) {
+            AnimEvent ev;
+            ev.id = 0;
+            ev.anim = (uint32_t)(100 + i);
+            Writer aw;
+            ev.write(aw);
+            c2.send_reliable(MSG_ANIM, aw);
+        }
+        while (c2.build_packet(g_fake_ms, pkt))
+            fn.in.push_back({ep2, pkt});
+        h.update();
+        CHECK(h.limit_stats().relay_drops == 1);
+    }
+    // 4. Connection::send_reliable() caps rel_out_ at kMaxRelOut so 16-bit rel_id never wraps onto unacked entries
+    {
+        Connection c;
+        c.peer_split = true;
+        Writer w;
+        w.u32(42);
+        for (size_t i = 0; i < kMaxRelOut + 50; i++)
+            c.send_reliable(MSG_CHAT, w);
+        CHECK(c.pending_reliable() == kMaxRelOut);
+        CHECK(c.stats.rel_overflow == 50);
+        CHECK(c.next_rel_id() == (uint16_t)kMaxRelOut);
+    }
+}
+
+// BUG-1743 / BUG-1750 / BUG-1760: HELLO rel_id!=0, pre-eviction compat check, client welcome/roster bounds,
+// non-finite PlayerState drop, and DNS error redaction.
+static void test_bug1743_handshake_roster_and_nan_state()
+{
+    printf("test_bug1743_handshake_roster_and_nan_state...\n");
+    // 1. MSG_HELLO with rel_id != 0 must not pass carries_hello or open a half-open peer
+    if (g_fix.halfopen_cap) {
+        FakeNet fn;
+        Session h;
+        h.set_transport(&fn);
+        h.clock = fake_ms;
+        std::string err;
+        g_fake_ms = 40000;
+        CHECK(h.host(47810, "Host", err));
+        Connection c;
+        c.conn_id = 400;
+        Writer dummy;
+        dummy.u8(1);
+        c.send_reliable(MSG_PING, dummy); // rel_id = 0
+        std::vector<uint8_t> drop_pkt;
+        CHECK(c.build_packet(g_fake_ms, drop_pkt)); // consume rel_id = 0 into a packet we do NOT send
+        Hello hl;
+        hl.name = "BadRelId";
+        Writer hw;
+        hl.write(hw);
+        c.send_reliable(MSG_HELLO, hw); // rel_id = 1!
+        std::vector<uint8_t> pkt;
+        CHECK(c.build_packet(g_fake_ms + 50, pkt));
+        fn.in.push_back({ep4(10, 0, 0, 20, 40020), pkt});
+        h.update();
+        CHECK(h.players().size() == 1); // never admitted or held
+    }
+    // 2. Incompatible build HELLO on NAT endpoint replacement must NOT evict live accepted peer
+    {
+        FakeNet fn;
+        Session h;
+        h.set_transport(&fn);
+        h.clock = fake_ms;
+        h.build = 0x11111111u;
+        std::string err;
+        g_fake_ms = 50000;
+        CHECK(h.host(47810, "Host", err));
+        Endpoint ep = ep4(10, 0, 0, 21, 40021);
+        fn.in.push_back({ep, hello_datagram(500, "Alice", 0x11111111u)});
+        h.update();
+        CHECK(h.players().size() == 2);
+        int leaves = 0;
+        h.cb.player_leave = [&](uint8_t, uint8_t) { leaves++; };
+        g_fake_ms += 3000; // >2s silent
+        fn.in.push_back({ep, hello_datagram(501, "BadBuild", 0x22222222u)});
+        h.update();
+        CHECK(leaves == 0 && h.players().size() == 2);
+    }
+    // 3. Duplicate MSG_WELCOME ignored, invalid your_id rejected, MSG_PLAYER_JOIN deduplicated & bounded
+    {
+        FakeNet fn;
+        Session cli;
+        cli.set_transport(&fn);
+        cli.clock = fake_ms;
+        std::string err;
+        g_fake_ms = 60000;
+        int conn_n = 0, join_n = 0;
+        cli.cb.connected = [&] { conn_n++; };
+        cli.cb.player_join = [&](const PlayerInfo&) { join_n++; };
+        CHECK(cli.join("10.0.0.1:47810", "Bob", err));
+        cli.update();
+        CHECK(!fn.out.empty());
+        uint32_t cid = Connection::peek_conn(fn.out[0].second.data(), fn.out[0].second.size());
+        Endpoint host_ep = ep4(10, 0, 0, 1, 47810);
+
+        Connection hc;
+        hc.conn_id = cid;
+        hc.peer_split = true;
+        auto send_from_host = [&](uint8_t type, const Writer& w) {
+            hc.send_reliable(type, w);
+            std::vector<uint8_t> pkt;
+            while (hc.build_packet(g_fake_ms, pkt))
+                fn.in.push_back({host_ep, pkt});
+            cli.update();
+        };
+        Welcome wl;
+        wl.your_id = 1;
+        wl.players = {{0, "Host", ""}, {1, "Bob", ""}};
+        wl.families = compat::my_families();
+        Writer ww;
+        wl.write(ww);
+        send_from_host(MSG_WELCOME, ww);
+        CHECK(conn_n == 1 && join_n == 1 && cli.players().size() == 2);
+        // Duplicate MSG_WELCOME must be ignored
+        send_from_host(MSG_WELCOME, ww);
+        CHECK(conn_n == 1 && join_n == 1 && cli.players().size() == 2);
+        // Invalid player id >= kMaxPlayers must be ignored
+        PlayerJoin pj;
+        pj.p = {(uint8_t)kMaxPlayers, "OOB", ""};
+        Writer pw;
+        pj.write(pw);
+        send_from_host(MSG_PLAYER_JOIN, pw);
+        CHECK(cli.players().size() == 2);
+        // Valid player join id=2, then duplicate id=2 updates in place without duplicating
+        pj.p = {2, "Carol", ""};
+        pw.data.clear();
+        pj.write(pw);
+        send_from_host(MSG_PLAYER_JOIN, pw);
+        CHECK(cli.players().size() == 3 && join_n == 2);
+        pj.p = {2, "Carol2", ""};
+        pw.data.clear();
+        pj.write(pw);
+        send_from_host(MSG_PLAYER_JOIN, pw);
+        CHECK(cli.players().size() == 3 && join_n == 2 && cli.name_of(2) == "Carol2");
+        cli.leave();
+    }
+    { // Invalid your_id == 0 in MSG_WELCOME must leave cleanly
+        FakeNet fn;
+        Session cli;
+        cli.set_transport(&fn);
+        cli.clock = fake_ms;
+        std::string err;
+        g_fake_ms = 65000;
+        CHECK(cli.join("10.0.0.1:47810", "Bob", err));
+        cli.update();
+        uint32_t cid = Connection::peek_conn(fn.out[0].second.data(), fn.out[0].second.size());
+        Connection hc;
+        hc.conn_id = cid;
+        Welcome wl;
+        wl.your_id = 0; // collides with Host
+        wl.players = {{0, "Host", ""}};
+        wl.families = compat::my_families();
+        Writer ww;
+        wl.write(ww);
+        hc.send_reliable(MSG_WELCOME, ww);
+        std::vector<uint8_t> pkt;
+        CHECK(hc.build_packet(g_fake_ms, pkt));
+        fn.in.push_back({ep4(10, 0, 0, 1, 47810), pkt});
+        cli.update();
+        CHECK(cli.role() == Role::None);
+    }
+    // 4. BUG-1750: NaN / +Inf PlayerState is dropped by Session (neither delivered nor relayed)
+    {
+        Session h, g1, g2;
+        std::string err;
+        int host_got = 0, g2_got = 0;
+        h.cb.player_state = [&](const PlayerState&) { host_got++; };
+        g2.cb.player_state = [&](const PlayerState& st) { if (st.id != 0) g2_got++; };
+        CHECK(h.host(0, "Host", err));
+        std::string addr = "127.0.0.1:" + std::to_string(h.port());
+        CHECK(g1.join(addr, "Bob", err) && g2.join(addr, "Carol", err));
+        tick({&h, &g1, &g2}, 400);
+        CHECK(g1.connected() && g2.connected());
+        PlayerState bad_nan;
+        bad_nan.pos.x = std::numeric_limits<float>::quiet_NaN();
+        g1.send_state(bad_nan);
+        PlayerState bad_inf;
+        bad_inf.scale = std::numeric_limits<float>::infinity();
+        g1.send_state(bad_inf);
+        tick({&h, &g1, &g2}, 250);
+        CHECK(host_got == 0 && g2_got == 0);
+        PlayerState good;
+        good.pos = {1.f, 2.f, 3.f};
+        good.scale = 1.f;
+        g1.send_state(good);
+        tick({&h, &g1, &g2}, 250);
+        CHECK(host_got > 0 && g2_got > 0);
+        g2.leave();
+        g1.leave();
+        h.leave();
+    }
+    // 5. BUG-1760: redact_resolve_error masks raw host/IP and preserves timeout suffix
+    {
+        CHECK(redact_resolve_error("cannot resolve 203.0.113.5") == "cannot resolve <hidden>");
+        CHECK(redact_resolve_error("cannot resolve my.home.dns (the name server does not answer)") ==
+              "cannot resolve <hidden> (the name server does not answer)");
+        CHECK(redact_resolve_error("connection to host lost (timeout)") == "connection to host lost (timeout)");
+    }
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && std::string(argv[1]) == "--fakepeer-host")
@@ -5905,6 +6211,8 @@ int main(int argc, char** argv)
         {"test_bulk_bottleneck", test_bulk_bottleneck},
         {"test_cell_warm_reconnect", test_cell_warm_reconnect},
         {"test_welcome_hydration_flag", test_welcome_hydration_flag},
+        {"test_bug1742_session_reentrancy_and_relay_cap", test_bug1742_session_reentrancy_and_relay_cap},
+        {"test_bug1743_handshake_roster_and_nan_state", test_bug1743_handshake_roster_and_nan_state},
     };
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {
         if (!run_this(tests[i].first, i))

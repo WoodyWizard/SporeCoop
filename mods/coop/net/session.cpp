@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -631,17 +632,21 @@ void Session::limits(uint32_t now)
             p.relay_tokens = relay_burst;
             p.relay_t = now;
         } else {
-            p.relay_tokens = std::min<double>(relay_burst, p.relay_tokens + (double)relay_rate * (now - p.relay_t) / 1000.0);
-            p.relay_t = now;
+            int32_t dt = (int32_t)(now - p.relay_t);
+            if (dt > 0) {
+                p.relay_tokens = std::min<double>(relay_burst, p.relay_tokens + (double)relay_rate * dt / 1000.0);
+                p.relay_t = now;
+            }
         }
         std::string text;
         if (p.drop_asked) {
             lim_.kicks++;
             logf(cb, "player %u (%s) removed by the host", p.id, p.name.c_str());
             text = p.drop_text;
-        } else if (g_fix.queue_cap && q > queue_cap) {
+        } else if (g_fix.queue_cap && (q > queue_cap || p.conn.stats.rel_overflow > 0)) {
             lim_.queue_drops++;
-            logf(cb, "player %u (%s) dropped: %zu bytes wait for it (limit %zu)", p.id, p.name.c_str(), q, queue_cap);
+            logf(cb, "player %u (%s) dropped: %zu bytes wait for it (limit %zu, overflow %u)", p.id, p.name.c_str(), q,
+                 queue_cap, p.conn.stats.rel_overflow);
             text = "the host closed the connection: too much data was waiting for this game";
         } else if (g_fix.relay_budget && p.relay_tokens < 0) {
             lim_.relay_drops++;
@@ -789,11 +794,21 @@ bool Session::rejoin_known(const Peer& p, const Hello& h, bool by_token) const
            !live([&](const Peer& o) { return o.hello_name == h.name; });
 }
 
+// BUG-1750: reject NaN/Inf wire floats in MSG_PLAYER_STATE before delivering or relaying
+static bool player_state_finite(const PlayerState& st)
+{
+    return std::isfinite(st.pos.x) && std::isfinite(st.pos.y) && std::isfinite(st.pos.z) &&
+           std::isfinite(st.rot.x) && std::isfinite(st.rot.y) && std::isfinite(st.rot.z) && std::isfinite(st.rot.w) &&
+           std::isfinite(st.vel.x) && std::isfinite(st.vel.y) && std::isfinite(st.vel.z) &&
+           std::isfinite(st.health) && std::isfinite(st.max_health) &&
+           std::isfinite(st.scale) && std::isfinite(st.agl) && std::isfinite(st.body);
+}
+
 void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
 {
     const uint32_t g0 = gen_;
-    // BUG-0861: a callback started a new session: nothing more of this message for the old one
-    auto restarted = [&] { return g_fix.restart_gen && gen_ != g0; };
+    // BUG-0861 / BUG-1742: a callback started a new session or deferred leave(): nothing more of this message
+    auto restarted = [&] { return leave_pending_ || (g_fix.restart_gen && gen_ != g0); };
     if (role_ == Role::Host) {
         // BUG-1108: what the host sends while it handles a joined guest's message is charged to that guest
         struct Charge {
@@ -842,13 +857,12 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
                     return;
                 }
             }
-            // BUG-0235: the same game after a crash (its HELLO carries the token of the old entry,
-            // which has been silent for 2 s) replaces that entry now, before the full check (a crash
-            // rejoin into 4/4 was refused) and before WELCOME (its roster held its own old entry).
-            // A busy player of the same name (loading, saving) keeps its entry: the token differs
+            // BUG-0235 / BUG-1743: validate wire-family compatibility BEFORE dropping a live peer by token
             const bool by_token = unique_names && rejoin_by_name && g_fix.rejoin_token;
+            const compat::Conflict fam_conflict = compat::conflict(families, h.families, h.has_families, mode);
+            const bool compat_ok = !(g_fix.family_check && fam_conflict.any);
             bool dropped_by_token = false;
-            if (by_token && h.has_token && h.proto == kProtoVersion && !(build && h.build && h.build != build))
+            if (by_token && h.has_token && h.proto == kProtoVersion && !(build && h.build && h.build != build) && compat_ok)
                 for (size_t k = 0; k < peers_.size(); k++) {
                     Peer* o = peers_[k].get();
                     if (o != &p && o->accepted && !o->bye && o->has_token && o->token == h.token &&
@@ -867,8 +881,8 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
             } else if (build && h.build && h.build != build) {
                 rej.reason = REJ_BUILD;
                 rej.text = "different SporeApp.exe build";
-            } else if (compat::Conflict c = compat::conflict(families, h.families, h.has_families, mode);
-                       g_fix.family_check && c.any) {
+            } else if (!compat_ok) {
+                const compat::Conflict& c = fam_conflict;
                 // B6 (BUG-1137): another revision of a message family the host's stage uses. REJ_VERSION: every 0.7.x
                 // guest shows the text
                 rej.reason = REJ_VERSION;
@@ -950,6 +964,10 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
                     p.name = base + " " + std::to_string(k);
             }
             p.accepted = true;
+            // BUG-1742: arm relay token bucket immediately so same-frame burst datagrams cannot bypass net.relay_budget
+            p.relay_started = true;
+            p.relay_tokens = relay_burst;
+            p.relay_t = last_poll_ms_ ? last_poll_ms_ : this->now();
             if (std::find(seen_names_.begin(), seen_names_.end(), p.name) == seen_names_.end())
                 seen_names_.push_back(p.name);
             p.caps = h.caps;
@@ -1011,11 +1029,13 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
         switch (type) {
         case MSG_PLAYER_STATE: {
             PlayerState st;
-            if (!st.read(r))
+            if (!st.read(r) || !player_state_finite(st))
                 return;
             st.id = p.id; // never trust the id from the wire
             if (cb.player_state)
                 cb.player_state(st);
+            if (restarted())
+                return;
             Writer w;
             st.write(w);
             for (auto& o : peers_)
@@ -1030,6 +1050,8 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
             c.id = p.id;
             if (cb.chat)
                 cb.chat(c.id, c.text);
+            if (restarted())
+                return;
             for (auto& o : peers_)
                 if (o->accepted && o->id != p.id)
                     send_chat_to(*o, c);
@@ -1067,9 +1089,19 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
     // ---- client ----
     switch (type) {
     case MSG_WELCOME: {
+        // BUG-1743: ignore duplicate MSG_WELCOME once already welcomed
+        if (welcomed_)
+            return;
         Welcome wl;
         if (!wl.read(r))
             return;
+        if (wl.your_id == 0 || wl.your_id >= kMaxPlayers) {
+            logf(cb, "rejected: host assigned invalid player id %u", wl.your_id);
+            if (!leave_pending_)
+                pending_disc_ = "rejected: invalid player id from host";
+            leave("invalid welcome");
+            return;
+        }
         if (g_fix.name_clean) // BUG-0774 (again below: the conflict text names the host's version)
             wl.host_version = utf8::clean_text(wl.host_version, kVersionMax);
         // BUG-1281: a host running the Lineages fork: leave before anything of it is used (nothing after its WELCOME is
@@ -1116,7 +1148,17 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
                 clean_info(pl);
         }
         p.version = wl.host_version;
-        roster_ = wl.players;
+        roster_.clear();
+        for (auto& pl : wl.players) {
+            if (pl.id >= kMaxPlayers)
+                continue;
+            auto it = std::find_if(roster_.begin(), roster_.end(),
+                                   [&](const PlayerInfo& x) { return x.id == pl.id; });
+            if (it != roster_.end())
+                *it = pl;
+            else if (roster_.size() < (size_t)kMaxPlayers)
+                roster_.push_back(pl);
+        }
         for (auto& pl : roster_) {
             if (pl.id == 0)
                 p.name = pl.name;
@@ -1164,8 +1206,19 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
         PlayerJoin pj;
         if (!pj.read(r))
             return;
+        // BUG-1743: validate player id, deduplicate in-place, and bound roster_ to kMaxPlayers
+        if (pj.p.id >= kMaxPlayers)
+            return;
         if (g_fix.name_clean)
             clean_info(pj.p); // BUG-0774
+        auto it = std::find_if(roster_.begin(), roster_.end(),
+                               [&](const PlayerInfo& x) { return x.id == pj.p.id; });
+        if (it != roster_.end()) {
+            *it = pj.p;
+            return;
+        }
+        if (roster_.size() >= (size_t)kMaxPlayers)
+            return;
         roster_.push_back(pj.p);
         logf(cb, "player %u '%s' joined: %s", pj.p.id, pj.p.name.c_str(),
              pj.p.version.empty() ? "version unknown (pre-0.7.4 or an older host)" : pj.p.version.c_str());
@@ -1186,7 +1239,7 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
     }
     case MSG_PLAYER_STATE: {
         PlayerState st;
-        if (!st.read(r) || st.id == my_id_ || !cb.player_state)
+        if (!st.read(r) || !player_state_finite(st) || st.id == my_id_ || !cb.player_state)
             break;
         // BUG-0109: the host relays a leaving guest's last state unreliably, behind the frame's
         // snapshot chunks, so it can arrive after the reliable PLAYER_LEAVE: it made a ghost
@@ -1330,11 +1383,13 @@ bool Session::carries_hello(const uint8_t* data, size_t n, Hello* out)
     for (int i = 0; i < count && r.ok(); i++) {
         uint8_t type = r.u8(), flags = r.u8();
         uint16_t len = r.u16();
+        uint16_t rel_id = 0;
         if (flags & 1)
-            r.u16();
+            rel_id = r.u16();
         if (!r.ok() || r.left() < len)
             return false;
-        if (type == MSG_HELLO && (flags & 1) && !(flags & 2)) {
+        // BUG-1743: a valid initial HELLO must be rel_id == 0 (never occupy a half-open slot with rel_id != 0)
+        if (type == MSG_HELLO && (flags & 1) && !(flags & 2) && rel_id == 0) {
             Reader hr(r.cur(), len);
             Hello h;
             if (h.read(hr)) {
@@ -1455,11 +1510,25 @@ void Session::update()
             if (p && p->accepted) {
                 Hello nh;
                 bool hello = carries_hello(buf, (size_t)n, &nh);
+                if (hello && g_fix.name_clean)
+                    nh.version = utf8::clean_text(nh.version, kVersionMax);
                 bool pw_ok = !g_fix.session_password || password.empty() ||
                              (hello && nh.has_join_proof && proof_equal(nh.join_proof, join_proof(conn, password)));
                 if (!pw_ok) { // BUG-1551: an unauthenticated HELLO with a wrong password must never evict an active peer
                     if (replace_refused_++ < 5 || replace_refused_ % 100 == 0)
                         logf(cb, "a new connection from %s rejected: wrong password (player %u stays live, %u so far)",
+                             from.masked().c_str(), p->id, replace_refused_);
+                    continue;
+                }
+                // BUG-1743: validate HELLO rel_id==0 (via carries_hello), fork, proto, build, and family compat
+                // BEFORE evicting an active peer on NAT endpoint replacement
+                bool compat_ok = hello && nh.proto == kProtoVersion && !(build && nh.build && nh.build != build) &&
+                                 !(g_fix.refuse_fork && compat::is_fork(nh.version, nh.caps, nh.has_families)) &&
+                                 !(g_fix.family_check &&
+                                   compat::conflict(families, nh.families, nh.has_families, mode).any);
+                if (!compat_ok) {
+                    if (replace_refused_++ < 5 || replace_refused_ % 100 == 0)
+                        logf(cb, "a new connection from %s rejected: incompatible HELLO (player %u stays live, %u so far)",
                              from.masked().c_str(), p->id, replace_refused_);
                     continue;
                 }
@@ -1485,6 +1554,8 @@ void Session::update()
                         drop_peer(k, 0);
                         break;
                     }
+                if (role_ != Role::Host || gen_ != frame_gen)
+                    return; // BUG-1742: cb.player_leave left or restarted the session
                 p = nullptr;
             }
         }
@@ -1530,7 +1601,7 @@ void Session::update()
                 cb.disconnected("connection to host lost (timeout)");
             return;
         }
-    } else {
+    } else if (role_ == Role::Host) {
         for (size_t i = 0; i < peers_.size();) {
             auto& p = peers_[i];
             bool dead = p->bye || (p->accepted ? now - p->conn.last_recv_ms > timeout_ms
@@ -1540,13 +1611,17 @@ void Session::update()
                 // on and ends its session at once (it may join again), not after its own timeout on a dead link
                 timeouts_told_++;
                 drop_told(i, kTimeoutText, 1);
-            } else if (dead)
+                if (role_ != Role::Host || gen_ != frame_gen)
+                    return; // BUG-1742: cb.player_leave left or restarted the session
+            } else if (dead) {
                 drop_peer(i, p->bye ? 0 : 1);
-            else
+                if (role_ != Role::Host || gen_ != frame_gen)
+                    return; // BUG-1742: cb.player_leave left or restarted the session
+            } else
                 i++;
         }
         limits(now);
-        if (role_ == Role::None)
+        if (role_ != Role::Host || gen_ != frame_gen)
             return;
     }
     flush(now);

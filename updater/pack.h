@@ -46,8 +46,18 @@ extern bool g_dup_fix; // tests: false = the old behaviour (duplicates accepted)
 bool parse_pack(const std::vector<uint8_t>& bytes, Pack& out, std::string& err);
 std::vector<uint8_t> write_pack(const Pack& p); // tests (the release pack is made by tools/mkpack.py)
 
-// "0.5.1" vs "0.5.0": -1, 0, 1 (a leading "v" is ignored; missing parts are 0)
+// "0.5.1" vs "0.5.0": -1, 0, 1 (a leading "v" is ignored; missing parts are 0;
+// BUG-1764: SemVer prerelease suffixes after '-' sort before final releases)
 int compare_versions(const std::string& a, const std::string& b);
+
+// BUG-1764: expected download URL prefix derived from api_url:
+//   "https://api.github.com/repos/O/R/releases/..." -> "https://github.com/O/R/releases/download/"
+//   "http://127.0.0.1:<port>/..."                   -> "http://127.0.0.1:<port>/"
+// empty when api_url is not a recognized GitHub or loopback API address.
+std::string download_url_prefix(const std::string& api_url);
+// true when an asset download URL belongs to the expected origin/repo for api_url
+// (empty api_url defaults to https://github.com/WoodyWizard/SporeCoop/releases/download/)
+bool allowed_download_url(const std::string& url, const std::string& api_url = {});
 
 // the latest release from the GitHub API answer (/repos/<owner>/<repo>/releases/latest)
 struct Release {
@@ -57,10 +67,10 @@ struct Release {
     bool from_web = false;             // BUG-0392: found through the release page, not the API
     bool prerelease = false;           // BUG-1545: marked prerelease on GitHub
 };
-bool parse_release(const std::string& json, Release& out);
+bool parse_release(const std::string& json, Release& out, const std::string& api_url = {});
 // BUG-1545: list of installable releases (those with a .pack and SHA256SUMS.txt, drafts skipped)
 // from GitHub's /repos/<O>/<R>/releases JSON array, newest first
-bool parse_releases(const std::string& json, std::vector<Release>& out);
+bool parse_releases(const std::string& json, std::vector<Release>& out, const std::string& api_url = {});
 // /repos/<O>/<R>/releases/latest -> /repos/<O>/<R>/releases?per_page=30 ("" if not a releases/latest url)
 std::string releases_api_url(const std::string& api_url);
 // /repos/<O>/<R>/releases/latest -> https://github.com/<O>/<R>/releases.atom (or local test server twin)
@@ -160,5 +170,8 @@ private:
 
 // the hash of `file` in a SHA256SUMS.txt ("<hex>  <name>" lines), "" if absent
 std::string sums_lookup(const std::string& sums, const std::string& file);
+
+// code_sha256 / data_sha256 of a PE32 executable (BUG-1766: overflow-safe bounds checks)
+std::string pe_code_sha(const std::vector<uint8_t>& d, bool data = false);
 
 } // namespace upd

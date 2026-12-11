@@ -553,8 +553,8 @@ static void env_second(double now)
                   "detection level None, or close RTSS (docs/INSTALL.md#install-rtss) (BUG-0782)", d);
             if (g_fix_rtss_note && g_P.feed) {
                 g_env_notes++;
-                g_P.feed("RivaTuner / MSI Afterburner is hooked into Spore. If Spore crashes at start, set "
-                         "\"Application detection level\" to None for SporeApp.exe in RivaTuner, or close it");
+                g_P.feed(i18n::tr("RivaTuner / MSI Afterburner is hooked into Spore. If Spore crashes at start, set "
+                                  "\"Application detection level\" to None for SporeApp.exe in RivaTuner, or close it"));
             }
         }
     }
@@ -576,10 +576,10 @@ static void env_minute(int avg_fps)
           avg_fps, ms);
     if (g_fix_uncapped_note && g_P.feed) {
         g_env_notes++;
-        char b[300];
+        char b[512];
         snprintf(b, sizeof b,
-                 "Spore runs at %d fps without its frame cap (another mod or program lifted it). If the picture "
-                 "tears, turn on vsync in mods\\sporekit.ini (vsync=1) or a frame cap in that program",
+                 i18n::tr("Spore runs at %d fps without its frame cap (another mod or program lifted it). If the picture "
+                          "tears, turn on vsync in mods\\sporekit.ini (vsync=1) or a frame cap in that program"),
                  avg_fps);
         g_P.feed(b);
     }

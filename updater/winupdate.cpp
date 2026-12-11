@@ -23,29 +23,46 @@ FIX_SWITCH(g_web_fallback_fix); // update.web_fallback, BUG-0392: the release pa
 // the whole list (up to 1 MB, as pending.h reads it), ended by a newline, without lines that are there already.
 FIX_SWITCH(g_pending_whole_fix);
 
-// BUG-0243: the update lock of a game folder, made so that a game run by the player and a setup run
-// as administrator can open each other's (a NULL DACL); waits at most wait_ms. nullptr: not taken
-// (another update holds it that long) or it cannot be made: the update goes on without it.
-static HANDLE take_update_lock(const std::wstring& root, DWORD wait_ms)
+// BUG-0243 / BUG-1763: tri-state update lock per game folder, made so that a game run by the
+// player and a setup run as administrator can open each other's (a NULL DACL); waits at most wait_ms.
+enum class LockResult { Acquired, Disabled, Contended, Denied };
+
+static LockResult acquire_update_lock(const std::wstring& root, DWORD wait_ms, HANDLE& out)
 {
+    out = nullptr;
     sc_update_lock_fix = g_lock_fix ? 1 : 0;
+    if (!g_lock_fix)
+        return LockResult::Disabled;
     wchar_t name[160];
-    if (!g_lock_fix || !sc_lock_name(L"SporeCoopUpdate-", root.c_str(), name, 160))
-        return nullptr;
+    if (root.empty() || !sc_lock_name(L"SporeCoopUpdate-", root.c_str(), name, 160))
+        return LockResult::Disabled;
     SECURITY_DESCRIPTOR sd;
     SECURITY_ATTRIBUTES sa{sizeof sa, &sd, FALSE};
     bool sd_ok = InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) &&
                  SetSecurityDescriptorDacl(&sd, TRUE, nullptr, FALSE);
-    HANDLE h = CreateMutexW(sd_ok ? &sa : nullptr, FALSE, name);
-    if (!h)
-        h = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, name);
-    if (!h)
-        return nullptr;
-    DWORD r = WaitForSingleObject(h, wait_ms);
-    if (r == WAIT_OBJECT_0 || r == WAIT_ABANDONED)
-        return h;
-    CloseHandle(h);
-    return nullptr;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        HANDLE h = CreateMutexW(sd_ok ? &sa : nullptr, FALSE, name);
+        DWORD ce = h ? 0 : GetLastError();
+        if (!h) {
+            h = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, name);
+            if (!h) {
+                DWORD oe = GetLastError();
+                if (oe == ERROR_FILE_NOT_FOUND && attempt == 0)
+                    continue; // BUG-1763: holder closed mutex between CreateMutexW and OpenMutexW; retry
+                if (ce == ERROR_ACCESS_DENIED || oe == ERROR_ACCESS_DENIED)
+                    return LockResult::Denied;
+                return LockResult::Disabled;
+            }
+        }
+        DWORD r = WaitForSingleObject(h, wait_ms);
+        if (r == WAIT_OBJECT_0 || r == WAIT_ABANDONED) {
+            out = h;
+            return LockResult::Acquired;
+        }
+        CloseHandle(h);
+        return LockResult::Contended;
+    }
+    return LockResult::Denied;
 }
 
 std::wstring widen(const std::string& s)
@@ -100,11 +117,16 @@ bool transient_error(DWORD e)
 // one GET. follow = false: a redirect is not followed, its target goes to *location (the release
 // page's redirect, BUG-0392); a 200 then also tells the address it ended at
 static bool request_once(const std::string& url, bool follow, std::vector<uint8_t>* out, std::string* location,
-                         std::string& err, const Progress& progress, uint32_t max_bytes, Attempt& at_)
+                         std::string& err, const Progress& progress, uint32_t max_bytes, Attempt& at_,
+                         const std::atomic<bool>* cancel)
 {
     at_ = Attempt{};
     if (out)
         out->clear();
+    if (cancel && cancel->load()) {
+        err = "cancelled";
+        return false;
+    }
     std::wstring wurl = widen(url);
     URL_COMPONENTS uc{};
     uc.dwStructSize = sizeof uc;
@@ -141,8 +163,10 @@ static bool request_once(const std::string& url, bool follow, std::vector<uint8_
         // is asked for as a browser does (with an Accept of JSON github.com answers it differently)
         const wchar_t* hdr = follow ? L"Accept: application/vnd.github+json, application/octet-stream\r\n"
                                     : L"Accept: text/html\r\n";
-        if (WinHttpSendRequest(r, hdr, (DWORD)-1, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-            WinHttpReceiveResponse(r, nullptr)) {
+        if (cancel && cancel->load()) {
+            err = "cancelled";
+        } else if (WinHttpSendRequest(r, hdr, (DWORD)-1, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                   WinHttpReceiveResponse(r, nullptr)) {
             DWORD status = 0, len = sizeof status;
             WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
                                 &status, &len, WINHTTP_NO_HEADER_INDEX);
@@ -180,6 +204,11 @@ static bool request_once(const std::string& url, bool follow, std::vector<uint8_
             } else {
                 ok = true;
                 for (;;) {
+                    if (cancel && cancel->load()) {
+                        ok = false;
+                        err = "cancelled";
+                        break;
+                    }
                     DWORD avail = 0;
                     if (!WinHttpQueryDataAvailable(r, &avail)) {
                         ok = false;
@@ -236,7 +265,7 @@ static bool request_once(const std::string& url, bool follow, std::vector<uint8_
 // and no new attempt starts later than kMaxTotalMs after the first. A 4xx other than 429 is final.
 // Off (update.retry off): one attempt, as before.
 static bool request(const std::string& url, bool follow, std::vector<uint8_t>* out, std::string* location,
-                    std::string& err, const Progress& progress, uint32_t max_bytes)
+                    std::string& err, const Progress& progress, uint32_t max_bytes, const std::atomic<bool>* cancel)
 {
     constexpr int kAttempts = 3;
     constexpr int kMaxRetryAfterS = 10;
@@ -244,12 +273,16 @@ static bool request(const std::string& url, bool follow, std::vector<uint8_t>* o
     static const int kBackoff[kAttempts - 1] = {1, 3};
     DWORD start = GetTickCount();
     for (int n = 1;; n++) {
+        if (cancel && cancel->load()) {
+            err = "cancelled";
+            return false;
+        }
         Attempt a;
-        if (request_once(url, follow, out, location, err, progress, max_bytes, a)) {
+        if (request_once(url, follow, out, location, err, progress, max_bytes, a, cancel)) {
             err.clear(); // an earlier attempt's error is not the answer
             return true;
         }
-        if (!g_retry_fix || !a.transient)
+        if ((cancel && cancel->load()) || !g_retry_fix || !a.transient)
             return false;
         int wait_ms = n < kAttempts ? kBackoff[n - 1] * g_retry_unit_ms : 0;
         bool too_late = a.retry_after_s > kMaxRetryAfterS;
@@ -265,39 +298,51 @@ static bool request(const std::string& url, bool follow, std::vector<uint8_t>* o
         if (g_log)
             g_log("update: " + err + "; attempt " + std::to_string(n + 1) + " of " + std::to_string(kAttempts) +
                   " in " + std::to_string(wait_ms) + " ms");
-        Sleep((DWORD)wait_ms);
+        if (cancel) {
+            for (int slept = 0; slept < wait_ms; slept += 50) {
+                if (cancel->load()) {
+                    err = "cancelled";
+                    return false;
+                }
+                Sleep((DWORD)std::min(50, wait_ms - slept));
+            }
+        } else {
+            Sleep((DWORD)wait_ms);
+        }
     }
 }
 
 bool http_get(const std::string& url, std::vector<uint8_t>& out, std::string& err, const Progress& progress,
-              uint32_t max_bytes)
+              uint32_t max_bytes, const std::atomic<bool>* cancel)
 {
-    return request(url, true, &out, nullptr, err, progress, max_bytes);
+    return request(url, true, &out, nullptr, err, progress, max_bytes, cancel);
 }
 
-bool http_location(const std::string& url, std::string& location, std::string& err)
+bool http_location(const std::string& url, std::string& location, std::string& err, const std::atomic<bool>* cancel)
 {
     location.clear();
-    return request(url, false, nullptr, &location, err, {}, 0);
+    return request(url, false, nullptr, &location, err, {}, 0, cancel);
 }
 
-bool latest_release(const std::string& api_url, Release& out, std::string& err)
+bool latest_release(const std::string& api_url, Release& out, std::string& err, const std::atomic<bool>* cancel)
 {
     std::vector<uint8_t> body;
     std::string api_err;
-    if (http_get(api_url, body, api_err, {}, 4u << 20)) {
-        if (parse_release(std::string(body.begin(), body.end()), out))
+    if (http_get(api_url, body, api_err, {}, 4u << 20, cancel)) {
+        if (parse_release(std::string(body.begin(), body.end()), out, api_url))
             return true;
         api_err = "no release found";
     }
     err = api_err;
+    if (cancel && cancel->load())
+        return false;
     // BUG-0392: the API refused (403 / 429: 60 calls an hour per IP without a login, shared IPs and
     // VPNs hit it) or failed: the release page's redirect names the newest tag without the API
     std::string web = g_web_fallback_fix ? web_latest_url(api_url) : std::string();
     if (web.empty())
         return false;
     std::string loc, web_err;
-    if (!http_location(web, loc, web_err)) {
+    if (!http_location(web, loc, web_err, cancel)) {
         err = api_err + "; the release page: " + web_err;
         return false;
     }
@@ -308,19 +353,24 @@ bool latest_release(const std::string& api_url, Release& out, std::string& err)
     return true;
 }
 
-bool list_releases(const std::string& api_url, std::vector<Release>& out, std::string& err)
+bool list_releases(const std::string& api_url, std::vector<Release>& out, std::string& err,
+                   const std::atomic<bool>* cancel)
 {
     out.clear();
     std::string api_err;
     if (std::string list_url = releases_api_url(api_url); !list_url.empty()) {
         std::vector<uint8_t> body;
-        if (http_get(list_url, body, api_err, {}, 8u << 20)) {
-            if (parse_releases(std::string(body.begin(), body.end()), out)) {
+        if (http_get(list_url, body, api_err, {}, 8u << 20, cancel)) {
+            if (parse_releases(std::string(body.begin(), body.end()), out, api_url)) {
                 err.clear();
                 return true;
             }
             api_err = "no installable releases found";
         }
+    }
+    if (cancel && cancel->load()) {
+        err = "cancelled";
+        return false;
     }
     if (g_web_fallback_fix) {
         std::string atom_url = web_releases_atom_url(api_url);
@@ -328,16 +378,32 @@ bool list_releases(const std::string& api_url, std::vector<Release>& out, std::s
         if (!atom_url.empty() && !web.empty()) {
             std::vector<uint8_t> body;
             std::string atom_err;
-            if (http_get(atom_url, body, atom_err, {}, 4u << 20) &&
+            if (http_get(atom_url, body, atom_err, {}, 4u << 20, cancel) &&
                 parse_releases_atom(web, std::string(body.begin(), body.end()), out)) {
+                // BUG-1764: releases.atom does not carry prerelease flags; query /releases/latest
+                // redirect so newer prereleases are marked prerelease and not promoted as (latest)
+                std::string loc, loc_err;
+                Release latest_rel;
+                if (http_location(web, loc, loc_err, cancel) && release_from_redirect(web, loc, latest_rel)) {
+                    for (auto& r : out) {
+                        if (compare_versions(r.version, latest_rel.version) > 0 ||
+                            (r.version.find('-') != std::string::npos &&
+                             compare_versions(r.version, latest_rel.version) != 0))
+                            r.prerelease = true;
+                    }
+                }
                 err.clear();
                 return true;
             }
         }
     }
+    if (cancel && cancel->load()) {
+        err = "cancelled";
+        return false;
+    }
     Release rel;
     std::string latest_err;
-    if (latest_release(api_url, rel, latest_err)) {
+    if (latest_release(api_url, rel, latest_err, cancel)) {
         out.push_back(std::move(rel));
         err.clear();
         return true;
@@ -346,15 +412,21 @@ bool list_releases(const std::string& api_url, std::vector<Release>& out, std::s
     return false;
 }
 
-bool download_pack(const Release& r, Pack& out, std::string& err, const Progress& progress)
+bool download_pack(const Release& r, Pack& out, std::string& err, const Progress& progress,
+                   const std::atomic<bool>* cancel)
 {
     if (r.pack_url.empty() || r.sums_url.empty()) {
         err = "the release " + r.tag + " has no update pack";
         return false;
     }
     std::vector<uint8_t> sums, pack;
-    if (!http_get(r.sums_url, sums, err, {}, 1u << 20) || !http_get(r.pack_url, pack, err, progress))
+    if (!http_get(r.sums_url, sums, err, {}, 1u << 20, cancel) ||
+        !http_get(r.pack_url, pack, err, progress, 96u << 20, cancel))
         return false;
+    if (cancel && cancel->load()) {
+        err = "cancelled";
+        return false;
+    }
     std::string name = r.pack_url.substr(r.pack_url.find_last_of('/') + 1);
     std::string want = sums_lookup(std::string(sums.begin(), sums.end()), name);
     if (want.empty() || sha256_hex(pack) != want) {
@@ -380,10 +452,14 @@ bool read_pack_file(const std::wstring& path, Pack& out, std::string& err)
         return false;
     }
     LARGE_INTEGER sz{};
-    GetFileSizeEx(f, &sz);
-    std::vector<uint8_t> b((size_t)std::min<LONGLONG>(sz.QuadPart, 96 << 20));
+    if (!GetFileSizeEx(f, &sz) || sz.QuadPart < 0 || sz.QuadPart > (96ll << 20)) {
+        CloseHandle(f);
+        err = "cannot read " + narrow(path);
+        return false;
+    }
+    std::vector<uint8_t> b((size_t)sz.QuadPart);
     DWORD got = 0;
-    bool ok = ReadFile(f, b.data(), (DWORD)b.size(), &got, nullptr) && got == b.size();
+    bool ok = b.empty() || (ReadFile(f, b.data(), (DWORD)b.size(), &got, nullptr) && got == b.size());
     CloseHandle(f);
     if (!ok) {
         err = "cannot read " + narrow(path);
@@ -392,11 +468,38 @@ bool read_pack_file(const std::wstring& path, Pack& out, std::string& err)
     return parse_pack(b, out, err);
 }
 
+std::string read_pack_version(const std::wstring& path)
+{
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return {};
+    uint8_t hdr[256] = {};
+    DWORD got = 0;
+    BOOL ok = ReadFile(f, hdr, sizeof hdr, &got, nullptr);
+    CloseHandle(f);
+    if (!ok || got < 10 || memcmp(hdr, "SCUP", 4) != 0)
+        return {};
+    uint32_t fmt = hdr[4] | ((uint32_t)hdr[5] << 8) | ((uint32_t)hdr[6] << 16) | ((uint32_t)hdr[7] << 24);
+    if (fmt != 1)
+        return {};
+    uint16_t n = (uint16_t)(hdr[8] | ((uint16_t)hdr[9] << 8));
+    if (n == 0 || (DWORD)(10 + n) > got)
+        return {};
+    return std::string((const char*)hdr + 10, n);
+}
+
+static std::wstring join_root(const std::wstring& root, const wchar_t* rel)
+{
+    if (!root.empty() && (root.back() == L'\\' || root.back() == L'/'))
+        return root + (rel[0] == L'\\' ? rel + 1 : rel);
+    return root + (rel[0] == L'\\' ? std::wstring(rel) : L"\\" + std::wstring(rel));
+}
+
 static std::wstring native(const std::wstring& root, const std::string& rel)
 {
-    std::wstring p = root + L"\\" + widen(rel);
-    std::replace(p.begin(), p.end(), L'/', L'\\');
-    return p;
+    std::wstring w = widen(rel);
+    std::replace(w.begin(), w.end(), L'/', L'\\');
+    return join_root(root, w.c_str());
 }
 
 static bool exists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
@@ -414,10 +517,34 @@ static bool write_all(const std::wstring& p, const std::vector<uint8_t>& d)
     if (f == INVALID_HANDLE_VALUE)
         return false;
     DWORD w = 0;
-    bool ok = WriteFile(f, d.data(), (DWORD)d.size(), &w, nullptr) && w == d.size();
+    bool ok = d.empty() || (WriteFile(f, d.data(), (DWORD)d.size(), &w, nullptr) && w == d.size());
     ok = FlushFileBuffers(f) && ok;
+    DWORD e = ok ? 0 : GetLastError();
     CloseHandle(f);
+    if (!ok) {
+        DeleteFileW(p.c_str()); // BUG-1763: never leave partial files on write failure
+        SetLastError(e);
+    }
     return ok;
+}
+
+std::wstring unique_old_path(const std::wstring& target)
+{
+    if (!g_old_suffix_fix)
+        return target + L".old";
+    std::wstring base = target + SC_OLD_SUFFIX;
+    if (!exists(base) || DeleteFileW(base.c_str()))
+        return base;
+    // BUG-1763: existing .sporecoop-old is mapped in running Spore (ERROR_ACCESS_DENIED); use a unique name
+    static std::atomic<uint32_t> counter{0};
+    DWORD pid = GetCurrentProcessId();
+    for (int tries = 0; tries < 1000; tries++) {
+        uint32_t c = ++counter;
+        std::wstring cand = target + L"." + std::to_wstring(pid) + L"-" + std::to_wstring(c) + SC_OLD_SUFFIX;
+        if (!exists(cand))
+            return cand;
+    }
+    return base;
 }
 
 static std::string why(const char* what, const std::wstring& p)
@@ -435,57 +562,87 @@ static std::string why(const char* what, const std::wstring& p)
 
 bool apply_pack(const std::wstring& root, const Pack& p, std::string& err, int* pending)
 {
-    std::string later; // relative paths that wait for the next start
+    if (root.empty()) {
+        err = "cannot find the game folder";
+        return false;
+    }
     if (std::string d = g_dup_fix ? duplicate_path(p.files) : std::string(); !d.empty()) {
         err = "the pack lists a file twice: " + d; // BUG-0089 (packs built in memory too)
         return false;
     }
-    // the game's own steam_api.dll is kept as steam_api_orig.dll (the loader forwards to it)
-    // before the loader takes its place
-    std::wstring sa = root + L"\\SporebinEP1\\steam_api.dll", orig = root + L"\\SporebinEP1\\steam_api_orig.dll";
-    if (!exists(orig)) {
-        if (!exists(sa) || is_loader(sa)) {
-            err = "the game's steam_api.dll is missing: reinstall the game files first";
-            return false;
-        }
-        if (!CopyFileW(sa.c_str(), orig.c_str(), TRUE)) {
-            err = why("cannot keep the original", sa);
-            return false;
-        }
-    }
-    struct Step {
-        std::wstring target, fresh, old;
-        std::string rel;
-        bool had = false, moved_old = false, placed = false, deferred = false;
-    };
-    std::vector<Step> steps;
-    // 1. every new file next to its target
     for (auto& f : p.files) {
         if (!allowed_path(f.path)) {
             err = "refusing to write " + f.path;
             return false;
         }
+    }
+    // BUG-0243 / BUG-1763: acquire the update lock BEFORE any existence check, backup, or staging
+    HANDLE lock = nullptr;
+    LockResult lr = acquire_update_lock(root, 10000, lock);
+    if (lr == LockResult::Contended) {
+        err = "another SporeCoop update is running in this game folder: try again after it finishes";
+        return false;
+    }
+    if (lr == LockResult::Denied) {
+        err = "cannot take the update lock (access denied: run as administrator?)";
+        return false;
+    }
+    // the game's own steam_api.dll is kept as steam_api_orig.dll (the loader forwards to it)
+    // before the loader takes its place; BUG-1763: also check that an existing steam_api_orig.dll is not our loader
+    std::wstring sa = join_root(root, L"\\SporebinEP1\\steam_api.dll");
+    std::wstring orig = join_root(root, L"\\SporebinEP1\\steam_api_orig.dll");
+    bool orig_ok = false;
+    if (exists(orig)) {
+        bool orig_loader = true;
+        if (!inspect_loader(orig, orig_loader)) {
+            err = why("cannot read", orig);
+            sc_update_unlock(lock);
+            return false;
+        }
+        orig_ok = !orig_loader;
+    }
+    if (!orig_ok) {
+        bool sa_loader = true;
+        if (!exists(sa) || !inspect_loader(sa, sa_loader) || sa_loader) {
+            err = "the game's steam_api.dll is missing: reinstall the game files first";
+            sc_update_unlock(lock);
+            return false;
+        }
+        if (!CopyFileW(sa.c_str(), orig.c_str(), exists(orig) ? FALSE : TRUE)) {
+            err = why("cannot keep the original", sa);
+            sc_update_unlock(lock);
+            return false;
+        }
+    }
+    struct Step {
+        std::wstring target, staged, fresh, old;
+        std::string rel;
+        bool only_if_missing = false, had = false, moved_old = false, placed = false, deferred = false;
+    };
+    std::vector<Step> steps;
+    std::string later; // relative paths that wait for the next start
+    // 1. stage every new file to <target>.sporecoop-tmp (never clobbering a prior deferred .new: BUG-1763)
+    for (auto& f : p.files) {
         Step s;
         s.rel = f.path;
         s.target = native(root, f.path);
+        s.only_if_missing = (f.flags & kOnlyIfMissing) != 0;
         s.had = exists(s.target);
-        if ((f.flags & kOnlyIfMissing) && s.had)
+        if (s.only_if_missing && s.had)
             continue;
+        s.staged = s.target + L".sporecoop-tmp";
         s.fresh = s.target + L".new";
-        // our own suffix (BUG-0114): "<file>.old" may be the player's own backup
-        s.old = s.target + (g_old_suffix_fix ? SC_OLD_SUFFIX : L".old");
         make_dirs(s.target);
-        if (!write_all(s.fresh, f.data)) {
-            err = why("cannot write", s.fresh);
+        if (!write_all(s.staged, f.data)) {
+            err = why("cannot write", s.staged);
             for (auto& d : steps)
-                DeleteFileW(d.fresh.c_str());
+                DeleteFileW(d.staged.c_str());
+            sc_update_unlock(lock);
             return false;
         }
-        steps.push_back(s);
+        steps.push_back(std::move(s));
     }
-    // 2. swap them in: the current file becomes *.old (a loaded DLL can be renamed, not overwritten).
-    // Under the update lock (BUG-0243): only file operations until it is released
-    HANDLE lock = take_update_lock(root, 10000);
+    // 2. swap them in: the current file becomes *.sporecoop-old (a loaded DLL can be renamed, not overwritten).
     int swap_no = 0;
     for (auto& s : steps) {
         if (g_fail_swap_at > 0 && ++swap_no == g_fail_swap_at) { // test hook: fails like "cannot replace"
@@ -493,7 +650,7 @@ bool apply_pack(const std::wstring& root, const Pack& p, std::string& err, int* 
             goto rollback;
         }
         if (s.had) {
-            DeleteFileW(s.old.c_str());
+            s.old = unique_old_path(s.target);
             if (!MoveFileExW(s.target.c_str(), s.old.c_str(), MOVEFILE_REPLACE_EXISTING)) {
                 if (GetLastError() == ERROR_SHARING_VIOLATION) { // open in the game: next start
                     s.deferred = true;
@@ -507,14 +664,21 @@ bool apply_pack(const std::wstring& root, const Pack& p, std::string& err, int* 
             if (g_swap_delay_ms > 0 && (g_swap_delay_file.empty() || g_swap_delay_file == s.rel))
                 Sleep((DWORD)g_swap_delay_ms); // tests (BUG-0139): the target is gone until the next move
         }
-        if (!MoveFileExW(s.fresh.c_str(), s.target.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        // BUG-1763: omit MOVEFILE_REPLACE_EXISTING for kOnlyIfMissing so a concurrently created user config stays
+        DWORD move_flags = s.only_if_missing ? 0 : MOVEFILE_REPLACE_EXISTING;
+        if (!MoveFileExW(s.staged.c_str(), s.target.c_str(), move_flags)) {
+            if (s.only_if_missing && GetLastError() == ERROR_ALREADY_EXISTS) {
+                DeleteFileW(s.staged.c_str());
+                continue;
+            }
             err = why("cannot install", s.target);
             goto rollback;
         }
         s.placed = true;
     }
     if (!later.empty()) {
-        std::wstring list = root + L"\\SporebinEP1\\mods\\sporecoop.pending";
+        std::wstring list = join_root(root, L"\\SporebinEP1\\mods\\sporecoop.pending");
+        std::wstring list_tmp = list + L".sporecoop-tmp";
         std::vector<uint8_t> old;
         HANDLE f = CreateFileW(list.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
         if (f != INVALID_HANDLE_VALUE && !g_pending_whole_fix) { // keep entries of an earlier update (0.7.13: 4 KB)
@@ -528,9 +692,13 @@ bool apply_pack(const std::wstring& root, const Pack& p, std::string& err, int* 
             if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart <= (1 << 20)) {
                 old.resize((size_t)size.QuadPart);
                 DWORD got = 0;
-                if (!ReadFile(f, old.data(), (DWORD)old.size(), &got, nullptr))
-                    got = 0;
-                old.resize(got);
+                if (!ReadFile(f, old.data(), (DWORD)old.size(), &got, nullptr) || got != old.size()) {
+                    DWORD re = GetLastError();
+                    CloseHandle(f);
+                    SetLastError(re);
+                    err = why("cannot read", list);
+                    goto rollback;
+                }
             }
             CloseHandle(f);
         }
@@ -561,8 +729,21 @@ bool apply_pack(const std::wstring& root, const Pack& p, std::string& err, int* 
                 }
         } else
             old.insert(old.end(), later.begin(), later.end());
-        if (!write_all(list, old)) {
+        // BUG-1763: stage pending list atomically first, then promote deferred .sporecoop-tmp -> .new, then swap list
+        if (!write_all(list_tmp, old)) {
             err = why("cannot write", list);
+            goto rollback;
+        }
+        for (auto& s : steps) {
+            if (s.deferred && !MoveFileExW(s.staged.c_str(), s.fresh.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                err = why("cannot stage", s.fresh);
+                DeleteFileW(list_tmp.c_str());
+                goto rollback;
+            }
+        }
+        if (!MoveFileExW(list_tmp.c_str(), list.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            err = why("cannot write", list);
+            DeleteFileW(list_tmp.c_str());
             goto rollback;
         }
     }
@@ -575,11 +756,12 @@ bool apply_pack(const std::wstring& root, const Pack& p, std::string& err, int* 
     return true;
 rollback:
     for (auto& s : steps) {
-        if (s.placed)
-            DeleteFileW(s.target.c_str());
+        // BUG-1763: never DeleteFileW(s.target) before restoring s.old; only delete newly created targets
         if (s.moved_old)
             MoveFileExW(s.old.c_str(), s.target.c_str(), MOVEFILE_REPLACE_EXISTING);
-        DeleteFileW(s.fresh.c_str());
+        else if (s.placed)
+            DeleteFileW(s.target.c_str());
+        DeleteFileW(s.staged.c_str());
         s.deferred = false;
     }
     sc_update_unlock(lock);
@@ -588,6 +770,8 @@ rollback:
 
 void apply_pending(const std::wstring& root)
 {
+    if (root.empty())
+        return;
     sc_pending_keep_failed = g_keep_failed_fix ? 1 : 0;
     sc_update_lock_fix = g_lock_fix ? 1 : 0;
     sc_apply_pending(root.c_str(), 0); // the replaced files: cleanup_old
@@ -622,6 +806,8 @@ static void cleanup_old_unlocked(const std::wstring& root);
 
 void cleanup_old(const std::wstring& root)
 {
+    if (root.empty())
+        return;
     // BUG-0243: an update running in this folder (an old image's thread after a hot reload, another
     // instance) still needs its backups for a rollback: they go at the next start
     sc_update_lock_fix = g_lock_fix ? 1 : 0;
@@ -636,7 +822,7 @@ static void cleanup_old_unlocked(const std::wstring& root)
 {
     for (const wchar_t* dir : {L"\\SporebinEP1", L"\\SporebinEP1\\mods", L"\\SporebinEP1\\mods\\sporekit\\symbols",
                                L"\\Data"}) {
-        std::wstring d = root + dir;
+        std::wstring d = join_root(root, dir);
         WIN32_FIND_DATAW fd;
         HANDLE h = FindFirstFileW((d + L"\\*").c_str(), &fd);
         if (h == INVALID_HANDLE_VALUE)
@@ -660,7 +846,9 @@ static void cleanup_old_unlocked(const std::wstring& root)
 
 std::string installed_version(const std::wstring& root)
 {
-    HANDLE f = CreateFileW((root + L"\\SporebinEP1\\mods\\sporecoop.version").c_str(), GENERIC_READ,
+    if (root.empty())
+        return {};
+    HANDLE f = CreateFileW(join_root(root, L"\\SporebinEP1\\mods\\sporecoop.version").c_str(), GENERIC_READ,
                            FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE)
         return {};
@@ -701,22 +889,13 @@ bool is_loader(const std::wstring& dll)
 bool try_update_lock(const std::wstring& root, void** held)
 {
     *held = nullptr;
-    if (!g_lock_fix)
-        return true;
-    HANDLE h = take_update_lock(root, 0);
-    if (h) {
+    HANDLE h = nullptr;
+    LockResult lr = acquire_update_lock(root, 0, h);
+    if (lr == LockResult::Acquired) {
         *held = h;
         return true;
     }
-    // not taken: held by another update, or it cannot be made at all (then nobody else has it either)
-    wchar_t name[160];
-    if (!sc_lock_name(L"SporeCoopUpdate-", root.c_str(), name, 160))
-        return true;
-    HANDLE o = OpenMutexW(SYNCHRONIZE, FALSE, name);
-    if (!o)
-        return GetLastError() != ERROR_ACCESS_DENIED; // no such lock: nobody holds it
-    CloseHandle(o);
-    return false;
+    return lr == LockResult::Disabled;
 }
 
 void release_update_lock(void* held)

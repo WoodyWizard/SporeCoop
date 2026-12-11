@@ -147,6 +147,7 @@ static void build(void*)
     sui::Win root = sui::main_window();
     if (root != g_root) { // another main window (should not happen): forget the old panels
         g_toasts.clear();
+        g_last_anim_at = 0.0;
         g_root = root;
     }
     if (!root)
@@ -223,20 +224,27 @@ static void build(void*)
 static void animate(void*)
 {
     g_anim_queued = false;
-    if (g_closed || !g_root || g_toasts.empty() || !frames_running())
+    if (g_closed || !g_root || g_toasts.empty() || !frames_running()) {
+        if (g_toasts.empty())
+            g_last_anim_at = 0.0;
         return;
+    }
     float sw, sh;
     screen(sw, sh, g_root);
     double now = H->time_seconds();
-    // BUG-1694: after a long load/freeze stall, snap cards cleanly into place instead of sliding sluggishly or dying off-screen.
+    // BUG-1694 / BUG-1759: after a long load/freeze stall while toasts were already active, snap cards whose slide-in
+    // window elapsed instead of sliding sluggishly or dying off-screen. Standalone toasts after idle reset g_last_anim_at.
     bool after_stall = g_last_anim_at > 0.0 && (now - g_last_anim_at) > 1.0;
     g_last_anim_at = now;
     float card_w = card_width(sw);
     float x_in = std::max(kMargin, sw - card_w - right_margin_px()), x_out = sw + 10.f;
     for (size_t i = 0; i < g_toasts.size();) {
         Toast& t = g_toasts[i];
-        if (after_stall && !t.slid_in && (now - t.t0) > kIn)
+        bool snapped = false;
+        if (after_stall && !t.slid_in && (now - t.t0) > kIn) {
             t.t0 = now - kIn;
+            snapped = true;
+        }
         double age = now - t.t0;
         if (age > t.life + kOut) {
             remove(t);
@@ -245,7 +253,7 @@ static void animate(void*)
         }
         float k; // 0 = out of the screen, 1 = in place (ease out / ease in)
         if (age < kIn) {
-            k = after_stall ? 1.f : (1.f - (float)std::pow(1.0 - age / kIn, 3));
+            k = snapped ? 1.f : (1.f - (float)std::pow(1.0 - std::max(0.0, age) / kIn, 3));
         } else if (age > t.life) {
             k = 1.f - (float)std::pow((age - t.life) / kOut, 2);
         } else {
@@ -266,6 +274,8 @@ static void animate(void*)
         sui::set_area(t.w, {x, t.y, x + card_w, t.y + t.h});
         i++;
     }
+    if (g_toasts.empty())
+        g_last_anim_at = 0.0;
 }
 
 void init(const SkHost* host, SkMod*, std::function<uint32_t()> font)
@@ -343,6 +353,7 @@ void shutdown()
     for (auto& t : g_toasts)
         remove(t);
     g_toasts.clear();
+    g_last_anim_at = 0.0;
 }
 
 std::string status()

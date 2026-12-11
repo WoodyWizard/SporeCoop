@@ -30,13 +30,19 @@ static void (*g_feed)(const std::string&) = nullptr;
 
 static std::wstring game_root()
 {
+    if (!H)
+        return {};
     std::wstring m = upd::widen(H->mods_dir()); // ...\SporebinEP1\mods
+    while (m.size() > 3 && (m.back() == L'\\' || m.back() == L'/'))
+        m.pop_back();
     for (int i = 0; i < 2; i++) {
         size_t k = m.find_last_of(L"\\/");
         if (k == std::wstring::npos)
             return {};
         m.resize(k);
     }
+    if (m.size() == 2 && m[1] == L':')
+        m += L'\\'; // BUG-1765: D:\SporebinEP1\mods -> D:\ (matches SporeCoopSetup.exe)
     return m;
 }
 
@@ -115,9 +121,13 @@ static void set_final(State s, const std::string& err = {})
 static void check_work()
 {
     upd::Release r;
-    std::string err;
+    std::string err, url;
+    {
+        std::lock_guard<std::mutex> l(g_mu);
+        url = g_url; // BUG-1765: local copy under g_mu avoids race/UAF with coop.update url
+    }
     set(Checking);
-    if (!upd::latest_release(g_url, r, err)) {
+    if (!upd::latest_release(url, r, err, &g_unloaded)) {
         if (!g_unloaded)
             H->log(M, SK_INFO, "update check: %s", err.c_str());
         set_final(Idle); // offline is normal: no message
@@ -153,19 +163,35 @@ static void apply_work()
     set(Downloading);
     if (g_test_apply_delay_ms > 0)
         Sleep((DWORD)g_test_apply_delay_ms); // tests: the line before the first progress callback
+    if (g_unloaded.load()) {
+        set_final(Failed, "cancelled");
+        return;
+    }
     upd::Pack p;
     std::string err;
-    bool ok = upd::download_pack(r, p, err, [](uint64_t got, uint64_t total) {
-        g_got = (uint32_t)got;
-        g_total = (uint32_t)total;
-    });
+    bool ok = upd::download_pack(
+        r, p, err,
+        [](uint64_t got, uint64_t total) {
+            g_got = (uint32_t)got;
+            g_total = (uint32_t)total;
+        },
+        &g_unloaded);
     if (ok && upd::compare_versions(p.version, g_version) <= 0) {
         ok = false;
         err = "the release pack is not newer";
     }
+    if (g_unloaded.load()) { // BUG-1765: never swap game files after unload or shutdown
+        set_final(Failed, "cancelled");
+        return;
+    }
+    std::wstring root = game_root();
+    if (ok && root.empty()) {
+        ok = false;
+        err = "cannot find the game folder";
+    }
     int later = 0;
     if (ok)
-        ok = upd::apply_pack(game_root(), p, err, &later); // files the game holds open: next start
+        ok = upd::apply_pack(root, p, err, &later); // files the game holds open: next start
     if (!g_unloaded)
         H->log(M, ok ? SK_INFO : SK_WARN, "update to %s: %s", r.version.c_str(), ok ? "installed" : err.c_str());
     set_final(ok ? Ready : Failed, err);
@@ -193,8 +219,13 @@ void init(const SkHost* host, SkMod* mod, const char* version)
     g_enabled = H->config_int(M, "update", "check", 1) != 0;
     char b[512];
     H->config_str(M, "update", "url", upd::kLatestUrl, b, sizeof b);
-    g_url = b;
-    upd::cleanup_old(game_root()); // the files an update replaced last time
+    {
+        std::lock_guard<std::mutex> l(g_mu);
+        g_url = b;
+    }
+    std::wstring root = game_root();
+    if (!root.empty())
+        upd::cleanup_old(root); // the files an update replaced last time
     if (g_enabled && !g_busy.exchange(true))
         if (!start_thread(check_thread))
             g_busy = false;
@@ -292,8 +323,13 @@ std::string command(const std::string& arg, const std::string& val)
     if (arg == "check") {
         if (!g_busy.exchange(true))
             if (!start_thread(check_thread))
-            g_busy = false;
-        return "checking " + g_url;
+                g_busy = false;
+        std::string url;
+        {
+            std::lock_guard<std::mutex> l(g_mu);
+            url = g_url;
+        }
+        return "checking " + url;
     }
     if (arg == "apply") {
         start_update();

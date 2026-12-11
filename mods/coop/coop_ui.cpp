@@ -19,7 +19,9 @@
 #include "notify.h"
 #include "net/protocol.h"
 #include "net/udp.h"
+#include "net/utf8.h"
 #include "notify_text.h"
+#include "sreport.h"
 #include "space_ext.h"
 #include "history.h"
 #include "history_logic.h"
@@ -46,7 +48,6 @@ static const SkHost* H;
 static SkMod* M;
 static Api A;
 static bool g_ok;      // Spore UI available
-static bool g_ru;      // Russian captions (kept in sync with i18n::g_lang == Lang::Ru)
 static uint32_t g_lang_rev = 0, g_lang_applied_rev = 0; // BUG-1575: live UI refresh on language change
 // BUG-1572: mask host/peer IP addresses during vote auto-open and when streamer mode (Hide IP) is enabled
 static bool g_hide_ip_fix = true;
@@ -273,17 +274,41 @@ COOP_FIX("core.window_recenter", "BUG-0113", g_recenter_fix, "ui: the co-op wind
 
 // The window is centred on the screen it opens on (BUG-0113: it is kept for the whole run, and was
 // centred once; after a smaller resolution in the options its bottom row was off the screen).
+// BUG-1759: prefer UTFWin's real_area(main_window()) and compact the footer when viewport height < kH (e.g. 800x600).
 static int g_placed_w = -1, g_placed_h = -1;
+static bool g_compact_footer = false;
+static void apply_footer_layout();
 static void place_window(Win root)
 {
-    int sw = 0, sh = 0;
-    H->screen_size(&sw, &sh);
+    float sw_f = 0.f, sh_f = 0.f;
+    if (Win main = sui::main_window()) {
+        Rect mr = sui::real_area(main);
+        if (mr.w() < 100.f || mr.h() < 100.f)
+            mr = sui::area(main);
+        if (mr.w() >= 100.f && mr.h() >= 100.f) {
+            sw_f = mr.w();
+            sh_f = mr.h();
+        }
+    }
+    if (sw_f < 100.f || sh_f < 100.f) {
+        int iw = 0, ih = 0;
+        H->screen_size(&iw, &ih);
+        sw_f = (float)iw;
+        sh_f = (float)ih;
+    }
+    int sw = (int)std::round(sw_f), sh = (int)std::round(sh_f);
     if (sw <= 0 || sh <= 0 || (sw == g_placed_w && sh == g_placed_h))
         return;
     g_placed_w = sw;
     g_placed_h = sh;
-    float x = std::max(0.f, (sw - kW) / 2), y = std::max(0.f, (sh - kH) / 2);
-    sui::set_area(root, Rect{x, y, x + kW, y + kH});
+    bool compact = sh < (int)kH;
+    float dlg_h = std::min(kH, (float)sh);
+    float x = std::max(0.f, (sw - kW) / 2.f), y = std::max(0.f, (sh - dlg_h) / 2.f);
+    sui::set_area(root, Rect{x, y, x + kW, y + dlg_h});
+    if (compact != g_compact_footer) {
+        g_compact_footer = compact;
+        apply_footer_layout();
+    }
 }
 static bool in_menu() { return A.mode && A.mode() == modes::kMenu; }
 static void* g_menu_drawable;
@@ -333,9 +358,15 @@ static void ensure_menu_button()
         else if (sui::g_release_fix)
             sui::release(icon); // BUG-1025: GetImage's reference is ours; the drawable's slots took their own
     }
-    if (g_menu_drawable)
+    if (g_menu_drawable) {
         sui::set_drawable(b, g_menu_drawable);
+        if (sui::g_release_fix && sui::refs(g_menu_drawable) >= 2)
+            sui::release(g_menu_drawable); // BUG-1759: b holds its own ref; release ours if ctor started at >= 1
+        g_menu_drawable = nullptr;
+    }
     sui::add_child(menu, b);
+    if (sui::g_release_fix)
+        sui::release(b); // BUG-1759: menu holds its own ref (add_child); release ours from button_like()
     sui::add_handler(b, [](Win, const sui::Msg& m) {
         if (g_log_msgs && m.type != 8 && m.type != 0xC && m.type != 0xD)
             H->log(M, SK_DEBUG, "ui msg 0x%X src=%p %08X %08X %08X %08X", m.type, m.source, m.a, m.b, m.c, m.d);
@@ -446,8 +477,63 @@ struct Dialog {
     Win rivals_text[kRivalsRows] = {}, rivals_button[kRivalsRows] = {};
     std::function<void()> rivals_action[kRivalsRows];
     std::string rivals_tip[kRivalsRows]; // BUG-1694: whole-row tooltips for both Host and Guest
+    // BUG-1760: static labels & Lobby column headers refreshed on live language switch
+    struct StaticLabel {
+        Win w = nullptr;
+        std::function<std::string()> text_fn;
+    };
+    std::vector<StaticLabel> static_labels;
 };
 static Dialog D;
+enum class ShareBtnMode { SendWorld, JoinAdventure, StartNow, ContinueWorld };
+static ShareBtnMode g_share_mode = ShareBtnMode::SendWorld;
+
+static void set_box_y(Win w, float y1, float y2)
+{
+    if (!w)
+        return;
+    Rect r = sui::area(w);
+    if (std::abs(r.y1 - y1) > 0.5f || std::abs(r.y2 - y2) > 0.5f) {
+        r.y1 = y1;
+        r.y2 = y2;
+        sui::set_area(w, r);
+    }
+    auto it = g_cache.find(w);
+    if (it != g_cache.end()) {
+        it->second.box.y1 = y1;
+        it->second.box.y2 = y2;
+        if (it->second.left)
+            fit(w, it->second);
+    }
+}
+
+static void apply_footer_layout()
+{
+    if (!D.root)
+        return;
+    const bool c = g_compact_footer;
+    set_box_y(D.version, c ? 572.f : 608.f, c ? 594.f : 630.f);
+    set_box_y(D.report_btn, c ? 568.f : 602.f, c ? 596.f : 634.f);
+    set_box_y(D.status, c ? 535.f : 548.f, c ? 563.f : 576.f);
+    set_box_y(D.update_btn, c ? 533.f : 544.f, c ? 565.f : 580.f);
+    set_box_y(D.ready_btn, c ? 504.f : 510.f, c ? 534.f : 550.f);
+    set_box_y(D.share_btn, c ? 504.f : 510.f, c ? 534.f : 550.f);
+    set_box_y(D.share_more, c ? 504.f : 510.f, c ? 534.f : 550.f);
+    set_box_y(D.leave_btn, c ? 504.f : 510.f, c ? 534.f : 550.f);
+    set_box_y(D.ask_btn, c ? 537.f : 558.f, c ? 565.f : 592.f);
+    set_box_y(D.rask, c ? 539.f : 562.f, c ? 563.f : 590.f);
+    set_box_y(D.rline, c ? 539.f : 562.f, c ? 563.f : 590.f);
+    set_box_y(D.rsend, c ? 537.f : 558.f, c ? 565.f : 592.f);
+    set_box_y(D.rnosend, c ? 537.f : 558.f, c ? 565.f : 592.f);
+    set_box_y(D.lineage_btn, c ? 537.f : 558.f, c ? 565.f : 590.f);
+    set_box_y(D.vote_mode_btn, c ? 537.f : 558.f, c ? 565.f : 592.f);
+    set_box_y(D.set_line, c ? 510.f : 514.f, c ? 532.f : 538.f);
+    for (Win w : {D.set_back, D.set_prev, D.set_next, D.space_back, D.space_prev, D.space_next,
+                  D.rivals_back, D.rivals_prev, D.rivals_next})
+        set_box_y(w, c ? 535.f : 548.f, c ? 565.f : 588.f);
+    for (Win w : {D.set_pageno, D.space_pageno, D.rivals_pageno})
+        set_box_y(w, c ? 539.f : 554.f, c ? 563.f : 582.f);
+}
 static bool g_dd_open = false;
 static bool g_dd_want_close = false;
 static int g_dd_mode = 0; // 0 none, 1 setting, 2 saved co-op worlds
@@ -468,6 +554,24 @@ static Win add_label(std::vector<Win>& page, const Rect& r, const std::string& t
     if (c.left)
         fit(w, c);
     g_cache[w] = c;
+    return w;
+}
+
+static Win add_static_label(std::vector<Win>& page, const Rect& r, const char* en, const char* ru, uint32_t argb,
+                            int align = sui::kAlignLeft)
+{
+    Win w = add_label(page, r, T(en, ru), argb, align);
+    if (w)
+        D.static_labels.push_back({w, [en, ru]() -> std::string { return T(en, ru); }});
+    return w;
+}
+
+static Win add_static_label_fn(std::vector<Win>& page, const Rect& r, std::function<std::string()> fn, uint32_t argb,
+                               int align = sui::kAlignLeft)
+{
+    Win w = add_label(page, r, fn(), argb, align);
+    if (w)
+        D.static_labels.push_back({w, std::move(fn)});
     return w;
 }
 
@@ -569,7 +673,8 @@ static void locked_click_tick(bool clicked)
         auto n = g_btn_native.find(w);
         if (n != g_btn_native.end() && n->second >= g_locked_at - 0.05)
             g_locked_native++; // the game delivered it after all: no second press
-        else if (f != g_btn_fn.end() && D.root && sui::visible(D.root) && sui::visible(w)) {
+        else if (f != g_btn_fn.end() && D.root && sui::visible(D.root) && sui::visible(w) &&
+                 (sui::flags(w) & sui::kFlagEnabled)) {
             g_locked_clicks++;
             std::string nm;
             for (auto& [n, win] : g_named)
@@ -590,7 +695,7 @@ static void locked_click_tick(bool clicked)
     if (g_dd_open) {
         for (int i = 0; i < D.dd_count && i < Dialog::kDropdownMax; i++) {
             Win w = D.dd_opt[i];
-            if (!w || !sui::visible(w))
+            if (!w || !sui::visible(w) || !(sui::flags(w) & sui::kFlagEnabled))
                 continue;
             Rect r = sui::screen_rect(w);
             if (cx >= r.x1 && cx < r.x2 && cy >= r.y1 && cy < r.y2) {
@@ -607,7 +712,7 @@ static void locked_click_tick(bool clicked)
         return;
     }
     for (auto& [w, fn] : g_btn_fn) {
-        if (!sui::visible(w))
+        if (!sui::visible(w) || !(sui::flags(w) & sui::kFlagEnabled))
             continue;
         Rect r = sui::screen_rect(w);
         if (cx >= r.x1 && cx < r.x2 && cy >= r.y1 && cy < r.y2) {
@@ -688,11 +793,11 @@ static void locked_edit_tick(bool clicked)
         clicked = false; // the mod confirmed the game's box: the player goes on typing
     if (clicked) {
         g_locked_edit = nullptr;
-        if (mouse::g_fix && g_want_open && D.root && sui::visible(D.root) && clicks_locked()) {
+        if (mouse::g_fix && g_want_open && !g_dd_open && D.root && sui::visible(D.root) && clicks_locked()) {
             int cx = 0, cy = 0;
             mouse::last_click(cx, cy);
             for (auto& [w, n] : g_edit_max) {
-                if (!sui::visible(w))
+                if (!sui::visible(w) || !(sui::flags(w) & sui::kFlagEnabled))
                     continue;
                 Rect r = sui::screen_rect(w);
                 if (cx >= r.x1 && cx < r.x2 && cy >= r.y1 && cy < r.y2) {
@@ -732,14 +837,18 @@ static void set_status(const std::string& s, uint32_t c, double ttl = 0)
 // BUG-0104: "Connecting to ..." stayed for the whole session (the lobby showed it as the world line)
 // and hid the update line on the connect page for good; the end of the join or of the session now
 // replaces it
+static std::string g_join_addr; // BUG-1760: last typed join address for streamer-mode redaction
+
 void session_event(bool connected, const std::string& why)
 {
     if (!g_status_fix || !g_ok)
         return;
     if (connected)
         set_status("", kYellow);
-    else
-        set_status(std::string(T("Disconnected: ", "Отключено: ")) + why, kRed, 30);
+    else {
+        std::string shown = mask_ip_now() ? i18n::redact_ip_error(why, g_join_addr) : why;
+        set_status(std::string(T("Disconnected: ", "Отключено: ")) + shown, kRed, 30);
+    }
 }
 
 void flash_status(const std::string& text, bool error, double ttl)
@@ -754,7 +863,9 @@ static void save_str(const char* section, const char* key, const std::string& v)
     // BUG-0245: SporeKit refuses a value that is not ASCII when the file could not be made Unicode
     // (it became "????" before): say so instead of losing the typed text silently at the next start
     if (H->config_set_str && H->config_set_str(M, section, key, v.c_str()) != 0)
-        notify::show(std::string("could not save the ") + key + ", try again", "danger");
+        notify::show(std::string(T("Could not save setting: ", "Не удалось сохранить настройку: ")) + key +
+                         T(", try again", ", попробуйте ещё раз"),
+                     "danger");
 }
 static std::string load_str(const char* section, const char* key, const char* def)
 {
@@ -820,9 +931,11 @@ static void do_join(const std::string& address)
     }
     if (net::g_fix.session_password && A.set_password && D.join_pw_edit)
         A.set_password(sui::edit_text(D.join_pw_edit));
+    g_join_addr = addr;
     std::string err;
     if (!A.join(addr, err)) {
-        set_status(std::string(T("Cannot join: ", "Не удалось подключиться: ")) + err, kRed, g_status_fix ? 30 : 0);
+        std::string shown_err = mask_ip_now() ? i18n::redact_ip_error(err, addr) : err;
+        set_status(std::string(T("Cannot join: ", "Не удалось подключиться: ")) + shown_err, kRed, g_status_fix ? 30 : 0);
         return;
     }
     save_str("ui", "last_address", addr);
@@ -1165,11 +1278,11 @@ static void build_dialog()
 
     // ---- step 1: the name (first start) ----
     auto& N = D.page_name;
-    add_label(N, {40, 116, 720, 144}, T("Welcome to SporeCoop!", "Добро пожаловать в SporeCoop!"), kGold);
-    add_label(N, {40, 156, 720, 182}, T("Choose the name the other players will see.", "Выберите имя, которое увидят другие игроки."),
-              kWhite);
-    add_label(N, {40, 184, 720, 210}, T("You can change it later.", "Его можно сменить позже."), kDim);
-    add_label(N, {40, 240, 225, 268}, T("Your name", "Ваше имя"), kWhite);
+    add_static_label(N, {40, 116, 720, 144}, "Welcome to SporeCoop!", "Добро пожаловать в SporeCoop!", kGold);
+    add_static_label(N, {40, 156, 720, 182}, "Choose the name the other players will see.",
+                     "Выберите имя, которое увидят другие игроки.", kWhite);
+    add_static_label(N, {40, 184, 720, 210}, "You can change it later.", "Его можно сменить позже.", kDim);
+    add_static_label(N, {40, 240, 225, 268}, "Your name", "Ваше имя", kWhite);
     D.name_edit = add_edit(N, "name", {230, 236, 520, 268}, A.name(), 24);
     D.name_ok = add_button(N, "nameok", {540, 232, 720, 272}, T("Continue", "Далее"), do_name_ok);
 
@@ -1181,7 +1294,7 @@ static void build_dialog()
         sui::set_edit_text(D.name_edit, A.name());
         set_status("", kYellow);
     });
-    add_label(C, {40, 176, 720, 204}, T("What would you like to do?", "Что вы хотите сделать?"), kGold);
+    add_static_label(C, {40, 176, 720, 204}, "What would you like to do?", "Что вы хотите сделать?", kGold);
     add_button(C, "gohost", {40, 214, 360, 264}, T("Host a game", "Создать игру"), [] {
         g_step = kStepHost;
         set_status("", kYellow);
@@ -1191,11 +1304,10 @@ static void build_dialog()
         g_lan_first = 0;
         set_status("", kYellow);
     });
-    add_label(C, {40, 272, 360, 296}, T("Play your world, friends join you", "Ваш мир, друзья входят к вам"), kDim);
-    add_label(C, {400, 272, 720, 296}, T("Play in a friend's world", "Игра в мире друга"), kDim);
-    add_label(C, {40, 330, 720, 354}, T("Everyone needs SporeCoop and Spore with Galactic Adventures.",
-                                        "Всем нужны SporeCoop и Spore с Galactic Adventures."),
-              kDim);
+    add_static_label(C, {40, 272, 360, 296}, "Play your world, friends join you", "Ваш мир, друзья входят к вам", kDim);
+    add_static_label(C, {400, 272, 720, 296}, "Play in a friend's world", "Игра в мире друга", kDim);
+    add_static_label(C, {40, 330, 720, 354}, "Everyone needs SporeCoop and Spore with Galactic Adventures.",
+                     "Всем нужны SporeCoop и Spore с Galactic Adventures.", kDim);
     // Saved co-op worlds in Game1..GameN (or return to Game0): shown on Choose only when non-Game0 saves exist
     {
         std::vector<Win> saves_dyn;
@@ -1220,13 +1332,17 @@ static void build_dialog()
 
     // ---- step 3a: Host ----
     auto& HP = D.page_host;
-    add_label(HP, {200, 108, 720, 134}, T("Host a game", "Создать игру"), kGold);
-    add_label(HP, {40, 170, 225, 198}, T("Port (UDP)", "Порт (UDP)"), kWhite);
+    add_static_label(HP, {200, 108, 720, 134}, "Host a game", "Создать игру", kGold);
+    add_static_label(HP, {40, 170, 225, 198}, "Port (UDP)", "Порт (UDP)", kWhite);
     D.port_edit = add_edit(HP, "port", {230, 166, 330, 198},
                            load_str("ui", "host_port", std::to_string(A.default_port).c_str()), 5);
-    add_label(HP, {340, 170, 720, 198},
-              (std::string(T("(", "(")) + std::to_string(net::kDefaultPort) + T(" if you are not sure)", ", если не уверены)")),
-              kDim);
+    add_static_label_fn(
+        HP, {340, 170, 720, 198},
+        []() {
+            return std::string("(") + std::to_string(net::kDefaultPort) +
+                   T(" if you are not sure)", ", если не уверены)");
+        },
+        kDim);
     D.host_pw_lbl = add_label(HP, {40, 216, 225, 244}, T("Password", "Пароль"), kWhite);
     D.host_pw_edit = add_edit(HP, "hostpw", {230, 212, 520, 244}, "", 64);
     if (D.host_pw_edit)
@@ -1238,20 +1354,17 @@ static void build_dialog()
         g_dirty = true;
     });
     D.host_btn = add_button(HP, "host", {540, 258, 720, 298}, T("Host", "Создать"), do_host);
-    add_label(HP, {40, 314, 720, 338}, T("Friends on your network find your game in their list.",
-                                         "Друзья в вашей сети увидят игру в списке."),
-              kDim);
-    add_label(HP, {40, 340, 720, 364}, T("Over the internet: forward the UDP port on your router,",
-                                         "Через интернет: откройте UDP-порт на роутере"),
-              kDim);
-    add_label(HP, {40, 366, 720, 390}, T("or play over a VPN (ZeroTier, Tailscale, Radmin VPN).",
-                                         "или играйте через VPN (ZeroTier, Tailscale)."),
-              kDim);
+    add_static_label(HP, {40, 314, 720, 338}, "Friends on your network find your game in their list.",
+                     "Друзья в вашей сети увидят игру в списке.", kDim);
+    add_static_label(HP, {40, 340, 720, 364}, "Over the internet: forward the UDP port on your router,",
+                     "Через интернет: откройте UDP-порт на роутере", kDim);
+    add_static_label(HP, {40, 366, 720, 390}, "or play over a VPN (ZeroTier, Tailscale, Radmin VPN).",
+                     "или играйте через VPN (ZeroTier, Tailscale, Radmin VPN).", kDim);
     D.host_hint = add_label(HP, {40, 406, 720, 432}, "", kWhite);
 
     // ---- step 3b: Join ----
     auto& J = D.page_join;
-    add_label(J, {200, 108, 720, 134}, T("Join a game", "Подключиться к игре"), kGold);
+    add_static_label(J, {200, 108, 720, 134}, "Join a game", "Подключиться к игре", kGold);
     D.lan_hdr = add_label(J, {40, 144, 590, 168}, "", kDim);
     D.lan_more = add_button(J, "lanmore", {600, 140, 720, 170}, T("More >", "Ещё >"), [] {
         g_lan_first += 3; // refresh_connect wraps it to the first page
@@ -1274,8 +1387,8 @@ static void build_dialog()
             }
         });
     }
-    add_label(J, {40, 286, 720, 310}, T("Or type the host's address", "Или введите адрес хоста"), kGold);
-    add_label(J, {40, 320, 225, 348}, T("Address", "Адрес"), kWhite);
+    add_static_label(J, {40, 286, 720, 310}, "Or type the host's address", "Или введите адрес хоста", kGold);
+    add_static_label(J, {40, 320, 225, 348}, "Address", "Адрес", kWhite);
     D.addr_edit = add_edit(J, "address", {230, 316, 520, 348}, load_str("ui", "last_address", ""), 64);
     if (D.addr_edit)
         sui::set_edit_password(D.addr_edit, mask_ip_now()); // CORE-06, BUG-1692: mask visible IP in streamer mode
@@ -1291,10 +1404,13 @@ static void build_dialog()
             sui::set_edit_password(D.join_pw_edit, !g_join_pw_show);
         g_dirty = true;
     });
-    add_label(J, {40, 396, 720, 418},
-              std::string(T("IP or host name (default port ", "IP или имя хоста (порт по умолчанию ")) +
-                  std::to_string(net::kDefaultPort) + T(", e.g. 192.168.1.5)", ", например 192.168.1.5)"),
-              kDim);
+    add_static_label_fn(
+        J, {40, 396, 720, 418},
+        []() {
+            return std::string(T("IP or host name (default port ", "IP или имя хоста (порт по умолчанию ")) +
+                   std::to_string(net::kDefaultPort) + T(", e.g. 192.168.1.5)", ", например 192.168.1.5)");
+        },
+        kDim);
     D.rec_hdr = add_label(J, {40, 424, 590, 448}, "", kDim);
     g_named["rechdr"] = D.rec_hdr;
     D.rec_more = add_button(J, "recmore", {600, 420, 720, 450}, T("More >", "Ещё >"), [] {
@@ -1334,11 +1450,11 @@ static void build_dialog()
         g_dirty = true;
     });
     D.session = add_label(L, {40, 104, 720, 130}, "", kWhite);
-    add_label(L, {40, 138, 280, 162}, T("Player", "Игрок"), kDim);
-    add_label(L, {280, 138, 345, 162}, T("Colour", "Цвет"), kDim);
+    add_static_label(L, {40, 138, 280, 162}, "Player", "Игрок", kDim);
+    add_static_label(L, {280, 138, 345, 162}, "Colour", "Цвет", kDim);
     D.stage_hdr = add_label(L, {345, 138, 540, 162}, T("Stage", "Этап"), kDim);
-    add_label(L, {540, 138, 620, 162}, T("Ping", "Пинг"), kDim);
-    add_label(L, {620, 138, 720, 162}, T("Ready", "Готов"), kDim);
+    add_static_label(L, {540, 138, 620, 162}, "Ping", "Пинг", kDim);
+    add_static_label(L, {620, 138, 720, 162}, "Ready", "Готов", kDim);
     for (int i = 0; i < 4; i++) {
         float y = 166.f + i * 28;
         D.row_name[i] = add_label(L, {40, y, 280, y + 26}, "", kWhite);
@@ -1754,6 +1870,8 @@ static void build_dialog()
     }
     for (Win w : common)
         (void)w;
+    if (g_compact_footer)
+        apply_footer_layout();
     sui::set_visible(root, false);
     g_cache[root] = Cache{"", 0, 0};
     H->log(M, SK_INFO, "ui: co-op dialog ready");
@@ -1772,8 +1890,6 @@ static void refresh_connect()
     show(D.join_pw_edit, scanning && pw_on);
     show(D.join_pw_eye, scanning && pw_on);
     text(D.join_pw_eye, g_join_pw_show ? T("Hide", "Скрыть") : T("Show", "Показать"));
-    if (D.addr_edit)
-        sui::set_edit_password(D.addr_edit, g_hide_ip_fix && g_hide_ip);
     bool choose_step = A.role() == 0 && g_step == kStepChoose && in_menu();
     if (D.saves_btn) {
         auto worlds = choose_step && A.coop_worlds ? A.coop_worlds() : std::vector<SavedWorld>{};
@@ -1785,8 +1901,8 @@ static void refresh_connect()
             std::string cap;
             if (worlds.size() == 1 && !non_def) {
                 std::string pl = worlds[0].planet;
-                if (pl.size() > 18)
-                    pl = pl.substr(0, 17) + ".";
+                if (utf8::count(pl) > 18)
+                    pl = utf8::head(pl, 17) + ".";
                 cap = std::string(T("Continue ", "Продолжить ")) + pl + " (" + worlds[0].slot + ")";
             } else if (!worlds.empty()) {
                 cap = std::string(T("Saved co-op worlds (", "Сохранённые кооп-миры (")) +
@@ -1914,14 +2030,20 @@ static void refresh_lobby()
             }
         }
     }
-    // BUG-1579: keep the host lobby header on a single line so it never wraps over the column headers at y=138.
+    // BUG-1579 / BUG-1760: keep the host lobby header on a single line across all 5 languages.
     {
         std::string sline = A.session_line();
         if (caption_width(sline) + 30.f > 680.f) {
-            if (sline.rfind("Hosting on UDP port ", 0) == 0)
+            std::string host_pfx = std::string(i18n::tr("Hosting on UDP port")) + " ";
+            if (sline.rfind(host_pfx, 0) == 0)
+                sline.replace(0, host_pfx.size(), T("Host UDP ", "Сервер UDP "));
+            else if (sline.rfind("Hosting on UDP port ", 0) == 0)
                 sline.replace(0, 20, T("Host UDP ", "Сервер UDP "));
-            size_t pl = sline.find(" players");
+            std::string pl_tok = std::string(" ") + i18n::tr("players");
+            size_t pl = sline.find(pl_tok);
             if (pl != std::string::npos && caption_width(sline) + 30.f > 680.f)
+                sline.replace(pl, pl_tok.size(), T(" pl.", " игр."));
+            else if ((pl = sline.find(" players")) != std::string::npos && caption_width(sline) + 30.f > 680.f)
                 sline.replace(pl, 8, T(" pl.", " игр."));
             static const char kRuAutoFull[] = " (\xD0\xB0\xD0\xB2\xD1\x82\xD0\xBE\xD1\x81\xD0\xBE\xD1\x85\xD1\x80\xD0\xB0\xD0\xBD\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5)";
             size_t as = sline.find(kRuAutoFull);
@@ -2157,20 +2279,26 @@ static void refresh_lobby()
         show_more = worlds.size() > 1 || non_def;
     }
     if (D.share_btn) {
-        Rect want = show_more ? Rect{260, 510, 442, 550} : Rect{260, 510, 480, 550};
+        const float sy1 = g_compact_footer ? 504.f : 510.f, sy2 = g_compact_footer ? 534.f : 550.f;
+        Rect want = show_more ? Rect{260, sy1, 442, sy2} : Rect{260, sy1, 480, sy2};
         Rect cur = sui::area(D.share_btn);
-        if (std::abs(cur.x2 - want.x2) > 0.5f)
+        if (std::abs(cur.x2 - want.x2) > 0.5f || std::abs(cur.y1 - want.y1) > 0.5f || std::abs(cur.y2 - want.y2) > 0.5f)
             sui::set_area(D.share_btn, want);
     }
     if (D.share_more)
         show(D.share_more, show_more);
-    if (can_resume && resume.size() > 14)
-        resume = resume.substr(0, 13) + ".";
+    if (can_resume && utf8::count(resume) > 14)
+        resume = utf8::head(resume, 13) + ".";
     enable(D.share_btn, guest_join_adv || !share_why || can_resume);
-    text(D.share_btn, guest_join_adv                  ? T("Join Adventure", "В приключение")
-                      : A.vote_active && A.vote_active() ? T("Start now", "Начать сейчас")
-                      : can_resume                    ? std::string(T("Continue ", "Продолжить ")) + resume
-                                                      : T("Send my world", "Отправить мир"));
+    bool vote_now = A.vote_active && A.vote_active();
+    g_share_mode = guest_join_adv ? ShareBtnMode::JoinAdventure
+                   : vote_now     ? ShareBtnMode::StartNow
+                   : can_resume   ? ShareBtnMode::ContinueWorld
+                                  : ShareBtnMode::SendWorld;
+    text(D.share_btn, guest_join_adv ? T("Join Adventure", "В приключение")
+                      : vote_now     ? T("Start now", "Начать сейчас")
+                      : can_resume   ? std::string(T("Continue ", "Продолжить ")) + resume
+                                     : T("Send my world", "Отправить мир"));
     text(D.leave_btn, host ? T("Close session", "Закрыть сессию") : T("Leave", "Выйти"));
     std::string vm_label;
     bool show_vm = host && rivals::enabled() && A.vote_next_stage_mode && A.vote_next_stage_mode(vm_label);
@@ -2187,11 +2315,21 @@ static void refresh_lobby()
     show(D.rnosend, asked);
     if (asked)
         text(D.rask, rq);
+    { // BUG-1477 / BUG-1759: hide guest lineage checkbox while a host report prompt occupies y=558..592
+        const int lb = A.lineage_box ? A.lineage_box() : -1;
+        const bool in_space = A.mode && A.mode() == modes::kSpace;
+        show(D.lineage_btn, !in_space && !asked && lb >= 0);
+        if (lb >= 0) {
+            text(D.lineage_btn, lb ? T("[x] My old cells as wild species", "[x] Мои старые клетки как дикие виды")
+                                   : T("[ ] My old cells as wild species", "[ ] Мои старые клетки как дикие виды"));
+        }
+    }
     enable(D.ask_btn, !round);
     show(D.rline, round); // the answers while the round runs ("Reports: 1 of 3 answered"); the status keeps "Report saved"
     show(D.vote_mode_btn, show_vm);
     if (show_vm) {
-        sui::set_area(D.vote_mode_btn, round ? Rect{40, 558, 440, 592} : Rect{450, 558, 720, 592});
+        const float vy1 = g_compact_footer ? 537.f : 558.f, vy2 = g_compact_footer ? 565.f : 592.f;
+        sui::set_area(D.vote_mode_btn, round ? Rect{40, vy1, 440, vy2} : Rect{450, vy1, 720, vy2});
         text(D.vote_mode_btn, vm_label);
     }
     std::string rl = host ? (A.report_line ? A.report_line() : "")
@@ -2202,8 +2340,10 @@ static void refresh_lobby()
         text(D.rline, rl);
     else if (rl != g_report_seen) {
         g_report_seen = rl;
-        if (!rl.empty())
-            set_status(rl, asked ? kWhite : rl.find("refused") != std::string::npos ? kRed : kGreen, asked ? 0 : 60);
+        if (!rl.empty()) {
+            bool is_err = !host && sreport::guest_refused();
+            set_status(rl, asked ? kWhite : is_err ? kRed : kGreen, asked ? 0 : 60);
+        }
     }
     // the address to give to friends (the host) or the host's (a guest)
     std::string addr = A.host_address ? A.host_address() : "";
@@ -2522,11 +2662,11 @@ static void open_worlds_dropdown(Win anchor, const std::vector<SavedWorld>& worl
         const auto& w = worlds[i];
         D.dd_worlds.push_back(w);
         std::string pl = w.planet;
-        if (pl.size() > 20)
-            pl = pl.substr(0, 19) + ".";
+        if (utf8::count(pl) > 20)
+            pl = utf8::head(pl, 19) + ".";
         std::string lb = pl + " (" + w.slot;
         if (!w.host.empty())
-            lb += ", " + (w.host.size() > 12 ? w.host.substr(0, 11) + "." : w.host);
+            lb += ", " + (utf8::count(w.host) > 12 ? utf8::head(w.host, 11) + "." : w.host);
         lb += ")";
         labels.push_back(std::move(lb));
     }
@@ -2854,11 +2994,12 @@ static void refresh_rivals()
     // (available while the guest still owns only their starting capital; zero impact on lobby/Together/host).
     if (A.role() == 2 && civ_rivals::can_pick_my_specialty()) {
         int cur = civ_rivals::my_capital_specialty();
-        const char* cur_lbl = g_ru ? civ_rivals_logic::civ_specialty_name_ru(cur)
-                                   : civ_rivals_logic::civ_specialty_name(cur);
+        const char* cur_en = civ_rivals_logic::civ_specialty_name(cur);
+        const char* cur_ru = civ_rivals_logic::civ_specialty_name_ru(cur);
+        const char* cur_lbl = cur_en[0] ? T(cur_en, cur_ru) : T("None", "Нет");
         std::string hdr = std::string(T("Starting Specialty (before 2nd city): ",
                                         "Стартовая специализация (до 2-го города): ")) +
-                          (cur_lbl[0] ? cur_lbl : T("None", "Нет"));
+                          cur_lbl;
         std::vector<rivals::UiRow> top;
         top.push_back({hdr, "", nullptr, kGold});
         static const char* const kSpecEn[3] = {
@@ -2873,7 +3014,7 @@ static void refresh_rivals()
         };
         for (int sp = 0; sp <= 2; sp++) {
             bool active_sp = (cur == sp);
-            top.push_back({g_ru ? kSpecRu[sp] : kSpecEn[sp],
+            top.push_back({T(kSpecEn[sp], kSpecRu[sp]),
                            active_sp ? "" : T("Choose", "Выбрать"),
                            active_sp ? std::function<void()>(nullptr) : std::function<void()>([sp] {
                                std::string err = civ_rivals::request_spec_pick(sp);
@@ -2897,15 +3038,16 @@ static void refresh_rivals()
             if (cur_st == history::kSpace) {
                 const uint32_t sp = history::guest_card(history::kSpace);
                 std::string label = std::string(T("Space Philosophy: ", "Философия в Космосе: ")) +
-                                    history::card_label(history::kSpace, sp, g_ru);
+                                    T(history::card_label(history::kSpace, sp, false),
+                                      history::card_label(history::kSpace, sp, true));
                 rows.push_back({label, T("Next >", "Далее >"), [] { history::cycle_philosophy(); }, kWhite});
             }
             static const char* const kStageEn[4] = {"Cell", "Creature", "Tribe", "Civ"};
             static const char* const kStageRu[4] = {"Клетка", "Существо", "Племя", "Цивилизация"};
             for (int st = 0; st < cur_st && st < 4; st++) {
                 const uint32_t c = history::guest_card(st);
-                std::string label = std::string(g_ru ? kStageRu[st] : kStageEn[st]) + ": " +
-                                    history::card_label(st, c, g_ru);
+                std::string label = std::string(T(kStageEn[st], kStageRu[st])) + ": " +
+                                    T(history::card_label(st, c, false), history::card_label(st, c, true));
                 rows.push_back({label, T("Change", "Сменить"), [st] { history::cycle_stage_card(st); }, kDim});
             }
         }
@@ -2984,6 +3126,7 @@ constexpr uint32_t kIdPauseMenu = 0x064C23F8, kIdPauseReport = 0xC00F0002, kIdPa
 static bool g_pause_report_fix = true;
 COOP_FIX("core.ui_pause_report", "BUG-0765", g_pause_report_fix, "ui: \"Report a problem\" in the game's pause menu");
 static Win g_pause_mine; // the button this mod instance made (compared only, never used across refreshes)
+static uint32_t g_pause_lang_rev = 0; // BUG-1760: refresh Pause Menu report button caption on live language switch
 static unsigned g_pause_clicks; // tests: clicks on it
 
 static bool shown_chain(Win w)
@@ -3044,6 +3187,10 @@ static void pause_menu_tick()
     Rect r{t.x1 + off.x1, t.y1 + off.y1, t.x2 + off.x2, t.y2 + off.y2}; // ours: the real place
     if (mine) {
         place(mine, r);
+        if (g_pause_lang_rev != g_lang_rev + 1) {
+            g_pause_lang_rev = g_lang_rev + 1;
+            sui::set_caption(mine, T("Report a problem", "Сообщить об ошибке"));
+        }
         return;
     }
     Win like = nullptr;
@@ -3067,7 +3214,10 @@ static void pause_menu_tick()
         return false;
     });
     sui::add_child(pm, b);
+    if (sui::g_release_fix)
+        sui::release(b); // BUG-1759: pm holds its own ref (add_child); release ours from button_like()
     g_pause_mine = b;
+    g_pause_lang_rev = g_lang_rev + 1;
     H->log(M, SK_INFO, "ui: \"Report a problem\" added to the pause menu (%d buttons, pitch %.1f)", n, pitch);
 }
 
@@ -3137,8 +3287,22 @@ static std::string tooltip_for(const std::string& name)
         return T("View or change session rules and display options", "Правила сессии и настройки экрана");
     if (name == "ready")
         return T("Mark yourself ready for stage transitions and votes", "Отметить готовность к переходам и голосованиям");
-    if (name == "share")
-        return T("Send your current world save to all joined players", "Отправить сохранение мира всем игрокам");
+    if (name == "share") {
+        switch (g_share_mode) {
+        case ShareBtnMode::JoinAdventure:
+            return T("Launch and join the host's active Galactic Adventure",
+                     "Запустить и присоединиться к активному приключению хоста");
+        case ShareBtnMode::StartNow:
+            return T("Start the pending evolution or stage transition now",
+                     "Запустить ожидающую эволюцию или переход этапа сейчас");
+        case ShareBtnMode::ContinueWorld:
+            return T("Load and resume your last co-op world",
+                     "Загрузить и продолжить ваш последний кооп-мир");
+        default:
+            return T("Send your current world save to all joined players",
+                     "Отправить сохранение мира всем игрокам");
+        }
+    }
     if (name == "leave")
         return T("Close this session or disconnect from the host", "Закрыть сессию или отключиться от хоста");
     if (name == "askreports")
@@ -3501,8 +3665,11 @@ static void refresh_static_labels()
         text(it->second, T("Host a game", "Создать игру"));
     if (auto it = g_named.find("gojoin"); it != g_named.end())
         text(it->second, T("Join a game", "Подключиться к игре"));
-    if (g_menu_btn)
-        text(g_menu_btn, T("Co-op", "Кооператив"));
+    for (const auto& sl : D.static_labels)
+        if (sl.w && sl.text_fn)
+            text(sl.w, sl.text_fn());
+    if (g_menu_btn && in_menu())
+        sui::set_caption(g_menu_btn, T("Co-op", "Кооператив"));
 }
 
 static void refresh()
@@ -3626,14 +3793,6 @@ static void refresh()
             sui::set_area(D.space_btn, {580, 66, 720, 98});
         }
     }
-    { // BUG-1477
-        const int lb = A.lineage_box ? A.lineage_box() : -1;
-        show(D.lineage_btn, lobby && !g_space_page && !sett && !rpage && !space && lb >= 0);
-        if (lb >= 0) {
-            text(D.lineage_btn, lb ? T("[x] My old cells as wild species", "[x] Мои старые клетки как дикие виды")
-                                   : T("[ ] My old cells as wild species", "[ ] Мои старые клетки как дикие виды"));
-        }
-    }
     if (!lobby || g_space_page || sett || rpage) {
         show(D.chat_up, false);
         show(D.chat_down, false);
@@ -3739,6 +3898,12 @@ void set_hide_ip(bool on)
 {
     g_hide_ip = on;
     save_str("ui", "hide_ip", on ? "1" : "0");
+    if (mask_ip_now()) {
+        if (!g_status.empty())
+            g_status = i18n::redact_ip_error(g_status, g_join_addr);
+        if (!g_join_line.empty())
+            g_join_line = i18n::redact_ip_error(g_join_line, g_join_addr);
+    }
     if (D.addr_edit)
         sui::set_edit_password(D.addr_edit, mask_ip_now());
     if (D.address && A.host_address)
@@ -4020,8 +4185,10 @@ std::string debug_state()
         s += "creation '" + sui::caption(D.creation) + "'\n";
     if (D.lan_hdr)
         s += "lan '" + sui::caption(D.lan_hdr) + "'\n";
-    s += "status '" + g_status + "'\n";
-    s += "joinline '" + g_join_line + "'\n";
+    std::string dbg_status = mask_ip_now() ? i18n::redact_ip_error(g_status, g_join_addr) : g_status;
+    std::string dbg_join = mask_ip_now() ? i18n::redact_ip_error(g_join_line, g_join_addr) : g_join_line;
+    s += "status '" + dbg_status + "'\n";
+    s += "joinline '" + dbg_join + "'\n";
     s += "spage first=" + std::to_string(g_space_first) + " rows=" + std::to_string(kSpaceRows) + "\n";
     if (g_space_page) {
         for (int i = 0; i < kSpaceRows; i++)
@@ -4093,7 +4260,6 @@ bool russian() { return i18n::is_ru(); }
 void set_russian(bool ru)
 {
     i18n::set_lang(ru ? i18n::Lang::Ru : i18n::Lang::En, false);
-    g_ru = i18n::is_ru();
     g_lang_rev++;
     tooltip_clear();
     if (g_dd_open)
@@ -4110,7 +4276,6 @@ bool set_lang(const std::string& code)
     if (is_auto)
         l = i18n::lang_from_win_primary((uint16_t)PRIMARYLANGID(GetUserDefaultUILanguage()));
     i18n::set_lang(l, is_auto);
-    g_ru = i18n::is_ru();
     g_lang_rev++;
     tooltip_clear();
     if (g_dd_open)

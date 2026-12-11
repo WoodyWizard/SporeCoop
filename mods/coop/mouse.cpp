@@ -54,17 +54,19 @@ static LRESULT CALLBACK proc(int code, WPARAM wp, LPARAM lp)
         }
         if ((m->message == WM_KEYDOWN || m->message == WM_SYSKEYDOWN) && m->wParam < 256 && ours(m->hwnd)) {
             bool repeat = (m->lParam & (1 << 30)) != 0;
-            if (!repeat && g_key_fn && g_key_fn((int)m->wParam, true)) {
-                g_swallow_keyup[m->wParam] = true;
-                ((MSG*)lp)->message = WM_NULL;
-                return CallNextHookEx(g_hook, code, wp, lp);
-            }
-            if (repeat && g_swallow_keyup[m->wParam]) {
-                ((MSG*)lp)->message = WM_NULL;
-                return CallNextHookEx(g_hook, code, wp, lp);
-            }
-            if (!repeat)
+            if (!repeat) {
+                if (g_key_fn && g_key_fn((int)m->wParam, true)) {
+                    g_swallow_keyup[m->wParam] = true;
+                    ((MSG*)lp)->message = WM_NULL;
+                    return CallNextHookEx(g_hook, code, wp, lp);
+                }
+                // BUG-1759: clear any stale latch left behind by focus loss before WM_KEYUP arrived
+                g_swallow_keyup[m->wParam] = false;
                 g_key_presses[m->wParam] = g_key_presses[m->wParam] + 1;
+            } else if (g_swallow_keyup[m->wParam]) {
+                ((MSG*)lp)->message = WM_NULL;
+                return CallNextHookEx(g_hook, code, wp, lp);
+            }
         }
         if ((m->message == WM_KEYUP || m->message == WM_SYSKEYUP) && m->wParam < 256 && ours(m->hwnd) &&
             g_swallow_keyup[m->wParam]) {
@@ -100,8 +102,10 @@ static LRESULT CALLBACK proc(int code, WPARAM wp, LPARAM lp)
 
 void install(const void* game_window)
 {
+    if (!game_window)
+        return;
     g_wnd = (HWND)game_window;
-    if (g_hook || !g_wnd)
+    if (g_hook)
         return;
     g_hook = SetWindowsHookExW(WH_GETMESSAGE, proc, nullptr, GetCurrentThreadId());
 }

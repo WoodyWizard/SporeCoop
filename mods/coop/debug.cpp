@@ -10,9 +10,11 @@
 #include <vector>
 #include <windows.h>
 
+#include "call_guard.h"
 #include "cell_logic.h"
 #include "cellsync.h"
 #include "dna_pace.h"
+CALL_GUARD("dna_pace.bypass", dna_pace::g_bypass); // BUG-1762
 namespace coop_core {
 std::string own_dna_status(); // dna.cpp (WP-D)
 void dna_send_spend(float amount); // dna.cpp (tests, BUG-1506)
@@ -113,9 +115,17 @@ static int SK_THISCALL h_TimeResume(void* tm, uint32_t reason)
 int c_pauses(void*, int argc, const char* const* argv, SkOut* out)
 {
     if (argc > 1 && !strcmp(argv[1], "trace")) {
-        if (!o_TimePause) {
-            H->hook_create(g_self, (void*)H->sym("Simulator::cGameTimeManager::Pause"), (void*)h_TimePause, (void**)&o_TimePause);
-            H->hook_create(g_self, (void*)H->sym("Simulator::cGameTimeManager::Resume"), (void*)h_TimeResume, (void**)&o_TimeResume);
+        if (!o_TimePause || !o_TimeResume) {
+            uintptr_t a_p = H->sym("Simulator::cGameTimeManager::Pause");
+            uintptr_t a_r = H->sym("Simulator::cGameTimeManager::Resume");
+            if (a_p && a_r) {
+                if (!o_TimePause &&
+                    H->hook_create(g_self, (void*)a_p, (void*)h_TimePause, (void**)&o_TimePause) != 0)
+                    o_TimePause = nullptr;
+                if (!o_TimeResume &&
+                    H->hook_create(g_self, (void*)a_r, (void*)h_TimeResume, (void**)&o_TimeResume) != 0)
+                    o_TimeResume = nullptr;
+            }
         }
         SAY("pause trace %s", o_TimePause && o_TimeResume ? "on" : "failed");
         return o_TimePause && o_TimeResume ? 0 : 1;
@@ -745,8 +755,13 @@ int c_cell(void*, int argc, const char* const* argv, SkOut* out)
         SAY("not in the cell stage");
         return 1;
     }
+    if (!skg::readable(g, 0x51E0)) {
+        SAY("cell pool header unreadable");
+        return 1;
+    }
     uint8_t* data = *(uint8_t**)(g + 0x1C);
     uint32_t n = *(uint32_t*)(g + 0x1C + 0x10);
+    uint32_t cap = *(uint32_t*)(g + 0x1C + 0x18);
     uint32_t av = *(uint32_t*)(g + 0x411C);
     if (argc >= 2 && !strcmp(argv[1], "pool")) {
         // the pool header G+0x1C .. +0x18, the avatar index, the rebuild flag G+0x51D8 and the
@@ -754,6 +769,7 @@ int c_cell(void*, int argc, const char* const* argv, SkOut* out)
         const uint32_t* h = (const uint32_t*)(g + 0x1C);
         uint32_t slot = av & 0xFFFF;
         uint8_t* a = data && av && cell_logic::slot_in_pool(slot, n, h[6], true) &&
+                             skg::readable(data + slot * 0x398, 0x398) &&
                              *(uint32_t*)(data + slot * 0x398) == av ? data + slot * 0x398 : nullptr;
         SAY("pool data=%08X free=%08X gen=%u live=%u high=%u size=%X cap=%u avatar=%08X rebuild=%u "
             "av_ptr=%p av_invuln=%d av_fc=%08X\n", h[0], h[1], h[2], h[3], h[4], h[5], h[6], av,
@@ -761,8 +777,15 @@ int c_cell(void*, int argc, const char* const* argv, SkOut* out)
         return 0;
     }
     if (argc < 2 || !strcmp(argv[1], "list")) {
-        for (uint32_t i = 1; i < n && i < 4096; i++) { // [1, highWater): BUG-0083, BUG-0093
+        if (!data || cap == 0) {
+            SAY("no cell pool");
+            return 1;
+        }
+        uint32_t lim = std::min({n, cap, 4096u});
+        for (uint32_t i = 1; i < lim; i++) { // [1, min(highWater, cap)): BUG-0083, BUG-0093, BUG-1762
             uint8_t* c = data + i * 0x398;
+            if (!skg::readable(c, 0x398))
+                break;
             if ((*(uint32_t*)c & 0xFFFF) != i)
                 continue;
             float* p = (float*)(c + 0x4C);
@@ -1007,10 +1030,9 @@ int c_dna(void*, int argc, const char* const* argv, SkOut* out)
         return 1;
     if (argc > 2 && !strcmp(argv[1], "add")) {
         // simulate a gain as the game would report it (goes through the coop hook), exactly N: test
-        // setups (not scaled by the party's pace, BUG-0510)
-        dna_pace::g_bypass = true;
+        // setups (not scaled by the party's pace, BUG-0510; RAII guard BUG-1762)
+        callguard::Hold bypass(dna_pace::g_bypass);
         skg::cdecl_call<void>(H->sym("Simulator::cCreatureGameData::AddEvolutionPoints"), (float)atof(argv[2]));
-        dna_pace::g_bypass = false;
     }
     if (argc > 2 && !strcmp(argv[1], "gain")) // a reward of the game (a kill, a friend): the party's pace applies (BUG-0510)
         skg::cdecl_call<void>(H->sym("Simulator::cCreatureGameData::AddEvolutionPoints"), (float)atof(argv[2]));
@@ -1053,12 +1075,16 @@ std::string str16(const void* s)
 
 bool SK_THISCALL h_LoadGame(void* self, const void* params)
 {
-    H->log(g_self, SK_INFO, "LoadGame name='%s' star='%s' f20='%s'", str16(params).c_str(),
-           str16((const uint8_t*)params + 0x10).c_str(), str16((const uint8_t*)params + 0x20).c_str());
-    const uint32_t* p = (const uint32_t*)params;
-    for (int i = 0; i < 0xB4 / 4; i += 8)
-        H->log(g_self, SK_INFO, "  +%02X: %08X %08X %08X %08X %08X %08X %08X %08X", i * 4, p[i], p[i + 1], p[i + 2],
-               p[i + 3], p[i + 4], p[i + 5], p[i + 6], p[i + 7]);
+    if (params && skg::readable(params, 0xB4)) {
+        H->log(g_self, SK_INFO, "LoadGame name='%s' star='%s' f20='%s'", str16(params).c_str(),
+               str16((const uint8_t*)params + 0x10).c_str(), str16((const uint8_t*)params + 0x20).c_str());
+        const uint32_t* p = (const uint32_t*)params;
+        for (int i = 0; i < 0xB4 / 4; i += 8)
+            H->log(g_self, SK_INFO, "  +%02X: %08X %08X %08X %08X %08X %08X %08X %08X", i * 4, p[i], p[i + 1], p[i + 2],
+                   p[i + 3], p[i + 4], p[i + 5], p[i + 6], p[i + 7]);
+    } else {
+        H->log(g_self, SK_WARN, "LoadGame params=%p unreadable", params);
+    }
     return o_LoadGame(self, params);
 }
 
@@ -1138,7 +1164,7 @@ int c_loadhook(void*, int, const char* const*, SkOut* out)
     return 0;
 }
 // memfind <hex dword> [max]: every aligned dword in committed read-write memory equal to the value
-// (who points at an object: RE of containers at runtime)
+// (who points at an object: RE of containers at runtime; BUG-1762: full LAA range + ReadProcessMemory race protection)
 int c_memfind(void*, int argc, const char* const* argv, SkOut* out)
 {
     if (argc < 2) {
@@ -1147,21 +1173,38 @@ int c_memfind(void*, int argc, const char* const* argv, SkOut* out)
     }
     uint32_t v = (uint32_t)strtoul(argv[1], nullptr, 16);
     int max = argc > 2 ? atoi(argv[2]) : 20, n = 0;
-    MEMORY_BASIC_INFORMATION mi;
-    for (uint8_t* a = (uint8_t*)0x10000; a < (uint8_t*)0x7FFF0000 && VirtualQuery(a, &mi, sizeof mi) == sizeof mi;
-         a = (uint8_t*)mi.BaseAddress + mi.RegionSize) {
-        if (mi.State != MEM_COMMIT || (mi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) ||
-            !(mi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE)))
-            continue;
-        uint32_t* p = (uint32_t*)mi.BaseAddress;
-        uint32_t* e = (uint32_t*)((uint8_t*)mi.BaseAddress + mi.RegionSize);
-        for (; p < e && n < max; p++)
-            if (*p == v) {
-                SAY("%p\n", (void*)p);
-                n++;
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    uintptr_t lo = (uintptr_t)si.lpMinimumApplicationAddress;
+    uintptr_t hi = (uintptr_t)si.lpMaximumApplicationAddress;
+    if (lo < 0x10000u)
+        lo = 0x10000u;
+    HANDLE self_proc = GetCurrentProcess();
+    std::vector<uint32_t> buf(16384); // 64 KB chunks
+    MEMORY_BASIC_INFORMATION mi{};
+    for (uintptr_t a = lo; a < hi && VirtualQuery((const void*)a, &mi, sizeof mi) == sizeof mi;) {
+        uintptr_t base = (uintptr_t)mi.BaseAddress;
+        uintptr_t next = base + mi.RegionSize;
+        if (mi.RegionSize == 0 || next <= a)
+            break;
+        if (mi.State == MEM_COMMIT && !(mi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) &&
+            (mi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE))) {
+            for (uintptr_t off = 0; off < mi.RegionSize && n < max; off += buf.size() * 4) {
+                size_t want = std::min<size_t>(buf.size() * 4, (size_t)(mi.RegionSize - off));
+                SIZE_T got = 0;
+                if (!ReadProcessMemory(self_proc, (const void*)(base + off), buf.data(), want, &got) || got < 4)
+                    continue;
+                size_t cnt = got / 4;
+                for (size_t i = 0; i < cnt && n < max; i++)
+                    if (buf[i] == v) {
+                        SAY("%p\n", (void*)(base + off + i * 4));
+                        n++;
+                    }
             }
+        }
         if (n >= max)
             break;
+        a = next;
     }
     SAY("%d found", n);
     return 0;

@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <unordered_set>
 
 #include "i18n.h"
 #include "net/buffer.h"
@@ -298,6 +299,98 @@ static void test_v087_toast_and_ellipsis()
     }
 }
 
+// BUG-1760 / BUG-1762: i18n table integrity (zero duplicate keys, zero em dashes, all 5 languages valid UTF-8),
+// F9 hotkey consistency, Hide IP DNS/error redaction, and UTF-8 safe planet/host truncation.
+static void test_i18n_integrity_and_privacy()
+{
+    printf("i18n integrity, F9 hotkeys, Hide IP DNS redaction, UTF-8 safe truncation (BUG-1760, BUG-1762)\n");
+    std::unordered_set<std::string> seen;
+    for (const auto& e : i18n::kStrings) {
+        CHECK(e.en && *e.en);
+        CHECK(e.ru && *e.ru);
+        CHECK(e.hu && *e.hu);
+        CHECK(e.es && *e.es);
+        CHECK(e.zh && *e.zh);
+        bool inserted = seen.insert(e.en).second;
+        if (!inserted)
+            printf("  duplicate i18n key: '%s'\n", e.en);
+        CHECK(inserted);
+        for (const char* s : {e.en, e.ru, e.hu, e.es, e.zh}) {
+            std::string sv = s ? s : "";
+            CHECK(utf8::valid(sv));
+            CHECK(sv.find("\xE2\x80\x94") == std::string::npos); // zero U+2014 em dashes
+        }
+    }
+    for (const auto& st : i18n::kSettingsTr) {
+        for (int i = 0; i < 4; i++) {
+            std::string l = st.label[i] ? st.label[i] : "";
+            std::string h = st.help[i] ? st.help[i] : "";
+            CHECK(utf8::valid(l) && l.find("\xE2\x80\x94") == std::string::npos);
+            CHECK(utf8::valid(h) && h.find("\xE2\x80\x94") == std::string::npos);
+        }
+    }
+
+    // F9 hotkey fix in all 5 languages (no leftover F5 references)
+    const i18n::Lang langs[5] = {i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh};
+    for (i18n::Lang l : langs) {
+        std::string city = i18n::tr_lang(l, " (owner can transfer it in F9)");
+        std::string spice = i18n::tr_lang(l, "Dropped spice is local: use the Co-op menu (F9 -> Space) to gift spice to partners");
+        CHECK(city.find("F9") != std::string::npos && city.find("F5") == std::string::npos);
+        CHECK(spice.find("F9") != std::string::npos && spice.find("F5") == std::string::npos);
+        if (l != i18n::Lang::En) {
+            CHECK(std::string(i18n::tr_lang(l, "Cannot join: ")) != "Cannot join: ");
+            CHECK(std::string(i18n::tr_lang(l, "Your name: ")) != "Your name: ");
+            CHECK(std::string(i18n::tr_lang(l, "Still saving the previous session report")) != "Still saving the previous session report");
+            CHECK(std::string(i18n::tr_lang(l, "The host refused your report (")) != "The host refused your report (");
+            CHECK(std::string(i18n::tr_lang(l, "Camera FOV: default")) != "Camera FOV: default");
+            CHECK(std::string(i18n::tr_lang(l, "a new creature part")) != "a new creature part");
+            CHECK(std::string(i18n::tr_lang(l, "Launch and join the host's active Galactic Adventure")) !=
+                  "Launch and join the host's active Galactic Adventure");
+            CHECK(std::string(i18n::tr_lang(l, "Warrior")) != "Warrior");
+        }
+    }
+
+    // Hide IP error & DNS failure redaction
+    {
+        std::string r1 = i18n::redact_ip_error("cannot resolve secret.home.dyndns.org", "secret.home.dyndns.org:56890");
+        CHECK(r1 == "cannot resolve ***.***.***.***");
+        CHECK(r1.find("secret") == std::string::npos);
+
+        std::string r2 = i18n::redact_ip_error("cannot resolve 192.168.1.42");
+        CHECK(r2 == "cannot resolve ***.***.***.***");
+        CHECK(r2.find("192.168") == std::string::npos);
+
+        std::string r3 = i18n::redact_ip_error("cannot resolve bad-private-host");
+        CHECK(r3 == "cannot resolve ***.***.***.***");
+
+        std::string r4 = i18n::redact_ip_error("Connecting to 203.0.113.9:56890...");
+        CHECK(r4 == "Connecting to ***.***.***.***:56890...");
+
+        std::string r5 = i18n::redact_ip_error("Connecting to my.vpn.host:56890...", "my.vpn.host:56890");
+        CHECK(r5 == "Connecting to ***.***.***.***:56890...");
+
+        std::string r6 = i18n::redact_ip_error("session full");
+        CHECK(r6 == "session full");
+    }
+
+    // UTF-8 safe planet and host name truncation (never splits Cyrillic/CJK/accented sequences)
+    {
+        const std::string samples[] = {
+            "\xD0\x9F\xD0\xBB\xD0\xB0\xD0\xBD\xD0\xB5\xD1\x82\xD0\xB0\xD0\xA1\xD0\xBE\xD0\xB4\xD1\x80\xD1\x83\xD0\xB6\xD0\xB5\xD1\x81\xD1\x82\xD0\xB2\xD0\xBE\xD0\x94\xD0\xBB\xD0\xB8\xD0\xBD\xD0\xBD\xD0\xB0\xD1\x8F",
+            "\xE8\xB6\x85\xE7\xBA\xA7\xE6\x97\xA0\xE6\x95\x8C\xE9\x95\xBF\xE5\x90\x8D\xE5\xAD\x97\xE8\xA1\x8C\xE6\x98\x9F\xE4\xB8\x96\xE7\x95\x8C\xE6\xB5\x8B\xE8\xAF\x95\xE6\x98\x9F\xE7\x90\x83",
+            "Magyarorsz\xC3\xA1gBolyg\xC3\xB3Hossz\xC3\xBA\xC3\x89kezetesN\xC3\xA9v",
+        };
+        for (const auto& s : samples) {
+            for (size_t lim : {size_t(11), size_t(13), size_t(17), size_t(19)}) {
+                std::string cut = utf8::count(s) > lim + 1 ? utf8::head(s, lim) + "." : s;
+                CHECK(utf8::valid(cut));
+                CHECK(cut.find("\xEF\xBF\xBD") == std::string::npos);
+                CHECK(utf8::count(cut) <= lim + 1);
+            }
+        }
+    }
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--old")) {
@@ -314,8 +407,10 @@ int main(int argc, char** argv)
     test_trace_rate();
     test_locked_typing();
     test_tooltip_wrap();
-    if (notify_text::g_fix)
+    if (notify_text::g_fix) {
         test_v087_toast_and_ellipsis();
+        test_i18n_integrity_and_privacy();
+    }
     printf(g_fail ? "FAILED (%d)\n" : "ALL OK\n", g_fail);
     return g_fail ? 1 : 0;
 }
