@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [0.8.8.1] - 2026-12-11
+
+Follow-up stabilization hotfix resolving every real issue uncovered during the 6 h 47 min overnight 10-session all-stage playtest marathon on `v0.8.8` (`BUG-1802` through `BUG-1806`). Fully wire-compatible with `0.8.6` through `0.8.8`.
+
+### Fixed
+- **Civ Guest Freeze During Host Building/Vehicle Editor (`BUG-1802`)**:
+  - Tracked host `mode` in `busy_model::Announcer` and tagged in-stage City/Colony Planner with `kWhyPlanner` (`mods/coop/busy_model.h`, `mods/coop/host_busy.cpp`), plus cross-checked Host's live `PlayerState` mode and `!g_host_away` on guests. Entering the Building or Vehicle Editor directly from City Planner now immediately emits a fresh `MSG_HOST_BUSY` and unfreezes guests instead of holding them paused (`0x4BF38A7`) for the entire editor visit.
+- **Civ Permanent Black Screen on `Editor -> Civ` Return (`BUG-1803`)**:
+  - Generalized `unpause_tick()` in `mods/coop/civ_arrival.cpp` to watch all `Civ -> Editor -> Civ` transitions on both Host and Guest: if `CivGame_EditorReturn` reaches state 10 without reopening City Planner, a modal, or a cinematic while `0x4BF38A7` leaked above its pre-editor baseline, SporeCoop resumes the leaked modal pause once instead of leaving a permanent black screen with no HUD.
+- **Tribe/Civ Rivals `sync-check` & Held Civ Commands (`BUG-1804`)**:
+  - Excluded fog-of-war hidden non-allied rival RTS cursors from `p.players_out` in `mods/coop/coop.cpp`, eliminating persistent `p0`/`pN` `sync-check` mismatches in Tribe Rivals and Civ Rivals while keeping allied cursor checks intact.
+  - Extended `net::HeldCommands::kMaxAge` from 120 s to 600 s so guest Civ commands survive long Building/Vehicle Editor visits, added expiry logging and a throttled 5-language `MSG_NOTICE` if a queued command ever expires, and showed immediate guest toast feedback (`say_host_away`) while Host has City Planner open (`mods/coop/net/held_cmds.h`, `mods/coop/civ.cpp`, `mods/coop/i18n.h`).
+- **Core UI, Creations Startup, Cell `sync-check` & Log Clarity (`BUG-1805`)**:
+  - Read live `A.world_line()` in `coop_ui::debug_state()` while F9 is closed so stale vote banner text is never reported; deferred `creations_library` `import_one_task` until `game::mode_id() != 0` to eliminate frame-1 `ImportPNG failed` startup warnings; aligned `cellsync::sync_entries()` with `cellsync_host` `kRes`/finite guards and tightened `g_eaten` tombstone TTL to 2.5 s; filtered live recycled unherded `(0,0,0)` NPCs in `npc.cpp`, downgraded far/fruit `carry_rx` misses to `SK_INFO` in `player_rules.cpp`, and clarified Tribe NPC spawn distance logs (`(%.1f m from host)`).
+- **Paired-Log Auditor Tooling (`BUG-1806`)**:
+  - Fixed `tools/log_audit.py` to parse Space galaxy-view traces (`world=-`), skip early boot/planet-load warmup samples when evaluating steady-state memory deltas, and exclude successful Tribe NPC spawn logs (`: made it`) from `skipped_models`.
+
 ## [0.8.8] - 2026-12-11
 
 Massive stabilization, visual polish, privacy, and design-alignment release resolving **33 audited issue clusters (`BUG-1769` through `BUG-1801`, 151 independently verified bugs)** across every game stage, graphics/VFX/D3D9 overlay, Rivals Fog-of-War & diplomacy, 5-language localization, core ABI/gamefixes, netcode, SporeKit, loader, updater, and installer. Fully wire-compatible with `0.8.6` through `0.8.7.4`.
