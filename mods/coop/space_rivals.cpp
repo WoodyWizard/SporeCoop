@@ -612,6 +612,9 @@ static int count_spice_items(void* inv)
 {
     if (!inv || !readable(inv, 0x10))
         return 0;
+    void* vt = *(void**)inv;
+    if (!vt || !readable(vt, 0x64))
+        return 0;
     int n = vcall<int>(inv, 0x5C / 4);
     int total = 0;
     for (int i = 0; i < n && i < 256; i++) {
@@ -645,8 +648,9 @@ static bool SK_THISCALL h_OnUseTool(void* mgr, void* tool, const float* aim_pos,
     int spice_before = -1;
     void* inv_for_hint = nullptr;
     if (!active() && inst == spacelogic::kToolDropCargo && spaceext::connected() && spaceext::in_space() &&
-        a_Context && cdecl_call<int>(a_Context) == 0 && a_SpaceGame && readable((void*)a_SpaceGame, 4)) {
-        void* sg = *(void**)a_SpaceGame;
+        a_Context && cdecl_call<int>(a_Context) == 0 && a_SpaceGame) {
+        // BUG-1768: a_SpaceGame is Simulator::cSimulatorSpaceGame::Get (function pointer), not ::ptr.
+        void* sg = cdecl_call<void*>(a_SpaceGame);
         if (readable(sg, 0x44)) {
             inv_for_hint = F<void*>(sg, 0x40);
             spice_before = count_spice_items(inv_for_hint);

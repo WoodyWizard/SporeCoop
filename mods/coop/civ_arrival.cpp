@@ -618,9 +618,12 @@ struct GuestUfoKey {
     uint32_t i = 0, t = 0, g = 0;
 };
 static bool ufo_same(const GuestUfoKey& a, const GuestUfoKey& b) { return a.i == b.i && a.t == b.t && a.g == b.g; }
+static constexpr const char* kGuestUfoNote = "guest_ufo"; // BUG-1768: worlds.ini [guest_ufo] <world_crc> = <inst>
 static GuestUfoKey g_pending_guest_ufo{};
 static GuestUfoKey g_guest_ufo_orig{};
 static uint32_t g_guest_ufo_epoch = 0;
+static uint32_t g_guest_ufo_world = 0;
+static uint32_t g_guest_ufo_note_world = 0;
 static double g_guest_ufo_since = 0;
 static double g_guest_ufo_next = 0;
 static bool g_guest_ufo_orig_read = false;
@@ -717,11 +720,31 @@ static void guest_ufo_tick(double now)
         g_guest_ufo_since = now;
     } else if (ep != g_guest_ufo_epoch) {
         g_guest_ufo_epoch = ep;
+        g_guest_ufo_world = modes::current_world();
+        g_guest_ufo_note_world = 0;
         g_guest_ufo_since = now;
         g_guest_ufo_orig = {};
         g_guest_ufo_orig_read = false;
         g_guest_ufo_applied = false;
         g_guest_adopt_after_editor = false;
+    }
+    if (g_guest_ufo_world == 0)
+        g_guest_ufo_world = modes::current_world();
+    const bool in_rivals = spaceext::rivals() || spacerivals::active();
+    // BUG-1768: restore persisted guest spaceship for this world after crash/restart rejoin in Space Together.
+    if (!g_pending_guest_ufo.i && g_guest_ufo_world != 0 && g_guest_ufo_note_world != g_guest_ufo_world && !in_rivals) {
+        uint32_t saved = creations::world_note(kGuestUfoNote, g_guest_ufo_world);
+        g_guest_ufo_note_world = g_guest_ufo_world;
+        if (ship_editor::should_restore_saved_guest_ufo(g_pending_guest_ufo.i, g_guest_ufo_world, in_rivals, saved)) {
+            g_pending_guest_ufo = {saved, 0x476A98C7u, 0x40656200u};
+            LOG("civ ship editor: restored saved guest spaceship %08X for world %08X (BUG-1768)", saved, g_guest_ufo_world);
+        }
+    }
+    if (g_pending_guest_ufo.i && g_guest_ufo_world != 0 && g_guest_ufo_note_world != g_guest_ufo_world && !in_rivals &&
+        ship_editor::is_persistable_guest_ufo(g_pending_guest_ufo.i)) {
+        creations::world_note_set(kGuestUfoNote, g_guest_ufo_world, g_pending_guest_ufo.i);
+        g_guest_ufo_note_world = g_guest_ufo_world;
+        LOG("civ ship editor: saved guest spaceship %08X for world %08X (BUG-1768)", g_pending_guest_ufo.i, g_guest_ufo_world);
     }
     uint8_t* e = guest_player_empire();
     if (!e)
@@ -732,11 +755,16 @@ static void guest_ufo_tick(double now)
         g_guest_ufo_orig_read = true;
     }
     if (g_guest_adopt_after_editor) {
-        if (cur.i && !ufo_same(cur, g_pending_guest_ufo) && !ufo_same(cur, g_guest_ufo_orig)) {
+        if (cur.i && !ufo_same(cur, g_pending_guest_ufo) && !ufo_same(cur, g_guest_ufo_orig) &&
+            ship_editor::is_persistable_guest_ufo(cur.i)) {
             g_pending_guest_ufo = cur;
             g_guest_ufo_applied = true;
             g_guest_adopt_after_editor = false;
-            LOG("civ ship editor: adopted guest's edited Space ship %08X/%08X/%08X (world's %08X, BUG-1531)",
+            if (g_guest_ufo_world != 0 && !in_rivals) {
+                creations::world_note_set(kGuestUfoNote, g_guest_ufo_world, cur.i);
+                g_guest_ufo_note_world = g_guest_ufo_world;
+            }
+            LOG("civ ship editor: adopted guest's edited Space ship %08X/%08X/%08X (world's %08X, BUG-1531, BUG-1768)",
                 cur.i, cur.t, cur.g, g_guest_ufo_orig.i);
             return;
         }
@@ -751,6 +779,8 @@ static void guest_ufo_tick(double now)
             // Guest returned from Space editor with the original world ship selected: do not revert it.
             g_pending_guest_ufo = {};
             g_guest_ufo_applied = false;
+            if (g_guest_ufo_world != 0 && !in_rivals)
+                creations::world_note_set(kGuestUfoNote, g_guest_ufo_world, 0);
             return;
         }
     }
@@ -764,9 +794,13 @@ static void guest_ufo_tick(double now)
     }
     // If our ship was already applied in this epoch and the game changed mUFOKey to a third key,
     // adopt the guest's newer Space ship (e.g. Spaceship Outfitter) instead of reverting it.
-    if (g_guest_ufo_applied && cur.i && !ufo_same(cur, g_guest_ufo_orig)) {
+    if (g_guest_ufo_applied && cur.i && !ufo_same(cur, g_guest_ufo_orig) && ship_editor::is_persistable_guest_ufo(cur.i)) {
         g_pending_guest_ufo = cur;
-        LOG("civ ship editor: adopted guest's newer Space ship %08X/%08X/%08X (BUG-1531)", cur.i, cur.t, cur.g);
+        if (g_guest_ufo_world != 0 && !in_rivals) {
+            creations::world_note_set(kGuestUfoNote, g_guest_ufo_world, cur.i);
+            g_guest_ufo_note_world = g_guest_ufo_world;
+        }
+        LOG("civ ship editor: adopted guest's newer Space ship %08X/%08X/%08X (BUG-1531, BUG-1768)", cur.i, cur.t, cur.g);
         return;
     }
     if (!creations::key_known({g_pending_guest_ufo.i, g_pending_guest_ufo.t, g_pending_guest_ufo.g}))
@@ -873,8 +907,14 @@ void civ_ship_editor_result(const void* data)
         g_guest_ufo_orig_read = false;
         g_guest_ufo_applied = false;
         g_guest_ufo_epoch = 0;
+        g_guest_ufo_note_world = 0;
         g_guest_in_space_editor = false;
         g_guest_adopt_after_editor = false;
+        if (uint32_t w = modes::current_world();
+            w != 0 && !spaceext::rivals() && !spacerivals::active() && ship_editor::is_persistable_guest_ufo(key[0])) {
+            creations::world_note_set(kGuestUfoNote, w, key[0]);
+            g_guest_ufo_note_world = w;
+        }
     }
     LOG("civ ship editor: result type=%08X key=%08X/%08X/%08X cancelled=%d (BUG-1531)", type_id, key[0], key[1], key[2],
         (int)cancelled);
@@ -956,6 +996,8 @@ static void ship_reset()
     g_guest_ufo_applied = false;
     g_guest_ufo_saving = false;
     g_guest_ufo_epoch = 0;
+    g_guest_ufo_world = 0;
+    g_guest_ufo_note_world = 0;
     g_guest_was_in_space = false;
     g_guest_in_space_editor = false;
     g_guest_adopt_after_editor = false;

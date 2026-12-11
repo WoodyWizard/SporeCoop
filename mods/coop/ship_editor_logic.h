@@ -210,4 +210,13 @@ struct State {
     bool held() const { return phase == Phase::Pending || phase == Phase::Opening || phase == Phase::Open; }
 };
 
+// Space Together guest spaceship persistence helpers (BUG-1768):
+// Reject 0 and remapped host keys (0x7Dxxxxxx) so only real guest UFO instances are persisted per world.
+inline bool is_persistable_guest_ufo(uint32_t inst) { return inst != 0 && (inst & 0xFF000000u) != 0x7D000000u; }
+
+inline bool should_restore_saved_guest_ufo(uint32_t pending_inst, uint32_t world_crc, bool rivals, uint32_t saved_inst)
+{
+    return pending_inst == 0 && world_crc != 0 && !rivals && is_persistable_guest_ufo(saved_inst);
+}
+
 } // namespace ship_editor

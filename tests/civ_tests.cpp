@@ -417,6 +417,17 @@ static void test_guest_ship_editor()
     for (int i = 1; i <= 305; i++)
         s4.step_pending(true, true, true, true, false, false, false, false, true, false, 100.0 + i, 1.0);
     CHECK(s4.phase == Phase::Idle && s4.dropped == 1);
+
+    // Space Together guest spaceship per-world persistence helpers (BUG-1768)
+    CHECK(!is_persistable_guest_ufo(0));
+    CHECK(!is_persistable_guest_ufo(0x7DC273DBu)); // remapped host UFO must never be persisted as guest's own
+    CHECK(is_persistable_guest_ufo(0x294539E2u));
+    CHECK(should_restore_saved_guest_ufo(0, 0x9F4D4804u, false, 0x294539E2u));
+    CHECK(!should_restore_saved_guest_ufo(0x11223344u, 0x9F4D4804u, false, 0x294539E2u)); // already have pending UFO
+    CHECK(!should_restore_saved_guest_ufo(0, 0, false, 0x294539E2u));                      // no world CRC
+    CHECK(!should_restore_saved_guest_ufo(0, 0x9F4D4804u, true, 0x294539E2u));             // Space Rivals owns own empire
+    CHECK(!should_restore_saved_guest_ufo(0, 0x9F4D4804u, false, 0x7D000001u));            // remapped host key rejected
+    CHECK(!should_restore_saved_guest_ufo(0, 0x9F4D4804u, false, 0));                      // empty note
 }
 
 // BUG-1231 (civ.citizen_gesture): standing city citizen gestures follow the host's animation
