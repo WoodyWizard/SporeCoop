@@ -1,17 +1,17 @@
 ---
 id: BUG-1752
 title: "Space GameFixes: Guard Null cStarManager::GetEmpire, cPlanet::GetEmpire / GetActivePlanet, and Null GetSpeciesProfile in UpdateAndGetColor"
-status: open
+status: fixed
 kind: crash
 stage: Space
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, UI, i18n, GameFixes, SporeKit, Loader & Updater, Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 74d67ba3
+tests: make test, space_null_empire, rivals_space, space_rivals_rejoin_jump
 switch:
 signature:
 docs:
@@ -42,9 +42,13 @@ Spore's Space UI and empire color lookup assume every tech-5 planet and empire h
 3. In `empire_update_color_guard()` (`mods/coop/gamefixes.cpp:2310-2355`), verify not only `home_star != nullptr` but also `cStarRecord::GetSpeciesProfile(home_star) != nullptr` (and require non-null `GetSpeciesProfile` when choosing `fallback_sid`); if no owned star has a valid species profile, assign the deterministic fallback palette `0x53DBCF3u + (pol % 12u)` at `emp + 0x10` before invoking `g_update_color_orig`.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (space_null_empire with probe1752=ok (20261210-200837); rivals_space, space_rivals_rejoin_jump (20261210-201856), 0 faults).
 - Verify call-site return addresses (`0x01073433`, `0x01073563`, `0x01067C31`) via `verify_rel32_call` diagnostics on startup.
 - Extend `tools/tests/coop_space_null_empire.py` and add a live probe command exercising null `cStarManager::GetEmpire`, null `cPlanet::GetEmpire`, and `UpdateAndGetColor` on an empire whose home star has `{0,0,0}` species key with 0 faults.
 - Run `make -j$(nproc) all && make -j$(nproc) test` plus Space lab tests (`space_null_empire`, `rivals_space`, `space_allies`).
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

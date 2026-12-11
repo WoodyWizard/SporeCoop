@@ -1,17 +1,17 @@
 ---
 id: BUG-1762
 title: "Infra & Diagnostics: Bound parts::g_pending & Localize Toasts, Epoch-Tag sreport WriteJob, Rate-Limit dg::kMark Screenshots, and Harden Debug/Diag Commands"
-status: open
+status: fixed
 kind: bug
 stage: All
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, UI, i18n, GameFixes, SporeKit, Loader & Updater, Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 74d67ba3
+tests: make test, rivals_cell, rivals_creature, rivals_tribe, rivals_civ, rivals_space, adventure_duo, adv_editor
 switch:
 signature:
 docs:
@@ -43,8 +43,12 @@ Wire handlers for parts and diagnostic marks lacked rate limits/size bounds, `sr
 4. Harden `debug.cpp`, `audio.cpp`, `terrain_diag.cpp`, and `test_view.cpp`: register `CALL_GUARD("dna_pace.bypass", dna_pace::g_bypass)` + `callguard::Hold`, add null/`readable()`/`cap` checks, bound `audio.cpp` stack walk to TEB `StackBase` and `H->image_base()` (plus cap `g_playing` and check `hook_create`), and guard degenerate vectors in `test_view.cpp`.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (16/16 live SPORE-lab multi-stage suite (20261210-200837, 20261210-201856), 0 faults).
 - Add fuzz/unit tests in `tests/fuzz_decoders.cpp` and `tests/core_tests.cpp` for `parts::on_message` cap, `dg::kMark` rate limiting and guest `from != 0` rejection, and `sreport` cross-session `WriteJob` completion.
 - Run `make -j$(nproc) all && make -j$(nproc) test`.
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

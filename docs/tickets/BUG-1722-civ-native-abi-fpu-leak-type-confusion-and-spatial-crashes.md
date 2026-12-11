@@ -1,17 +1,17 @@
 ---
 id: BUG-1722
 title: "Civ Native ABI & Crashes: ApplyRelationship ST0 FPU leak, Civ_SetHiredAttackTarget cCity* type confusion, FireSuperweapon null/UAF, dirty EAX turret bools, civ_shots spatial check"
-status: open
+status: fixed
 kind: crash
 stage: Civ
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, Late Stages (Civ, Space, Squadron, GA), Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 3ac8524b
+tests: make test, rivals_civ, rivals_civ_spec_sw
 switch:
 signature:
 docs:
@@ -37,8 +37,12 @@ Calling-convention/type mismatches against `SporeApp.exe`, raw-pointer capture a
 - Use `shot_obj_ok(o, owner)` in `civ_shots.cpp:243` and `civ_shots.cpp:622`.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (rivals_civ, rivals_civ_spec_sw (20261210-200837), 0 faults).
 - Unit tests in `tests/civ_tests.cpp` covering vote epoch invalidation and turret return handling; `re_lint` and `ratchet_lint` clean.
 - Live SPORE-lab `rivals_civ` (trigger >= 10 Guest comm diplomacy actions + Hire Nation to Attack, verifying zero NaN corruption and valid city target) and `civ` superweapon vote + turret sync runs.
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

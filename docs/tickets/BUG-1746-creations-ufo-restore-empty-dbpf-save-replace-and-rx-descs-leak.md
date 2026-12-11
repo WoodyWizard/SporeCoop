@@ -1,17 +1,17 @@
 ---
 id: BUG-1746
 title: "Creations: Dead Space Together UFO Restore on Session End, Empty 0-Record DBPF Registration, Save & Replace Stale Caches, and Leaked/Uncapped g_rx_descs"
-status: open
+status: fixed
 kind: bug
 stage: All
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, Core, Netcode, World, Creations & Save-Strip, Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 74d67ba3
+tests: make test, rivals_cell, rivals_creature, rivals_tribe, rivals_civ, rivals_space, adventure_duo, adv_editor
 switch:
 signature:
 docs:
@@ -36,8 +36,12 @@ Session-end UFO cleanup queried post-teardown `C.sess->role()` instead of a flag
 - Clear `g_rx_descs` in `creations::on_session_end()` and enforce `it->data.size() <= 16384` (plus a total byte cap, e.g. `4 MiB`) in `take_part_descs()` at L958.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (16/16 live SPORE-lab multi-stage suite (20261210-200837, 20261210-201856), 0 faults).
 - Unit tests in `tests/core_tests.cpp` covering empty-record DBPF rejection, `g_rx_descs` size cap and session-end clear, and Save & Replace remap/unmap update.
 - Live SPORE-lab check of Space Together guest F9 UFO swap + clean leave verifying original `cEmpire::mUFOKey` is restored.
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

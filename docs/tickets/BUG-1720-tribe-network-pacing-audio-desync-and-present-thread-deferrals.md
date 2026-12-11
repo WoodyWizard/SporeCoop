@@ -1,17 +1,17 @@
 ---
 id: BUG-1720
 title: "Tribe networking, audio & Present-thread: h_CommunityEditorRotate & social reliable flood, h_ThemeStop/concurrent party audio desync, and SetSpecies/GrowUp/BundleCreate deferrals"
-status: open
+status: fixed
 kind: bug
 stage: Tribe
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, Early Stages (Cell, Creature, Tribe), Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 3ac8524b
+tests: make test, rivals_tribe, rivals_tribe_abilities_pets, rivals_tribe_wipe
 switch:
 signature:
 docs:
@@ -32,7 +32,11 @@ Unthrottled reliable hooks added in `BUG-1662`, incomplete `BUG-0890` audio-stop
 - Defer `SetSpecies`, `GrowUp`, and `a_BundleCreate` via `H->run_outside_frame` capturing `game::LiveRef`.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (rivals_tribe, rivals_tribe_abilities_pets, rivals_tribe_wipe (20261210-200837), 0 faults).
 - Unit tests + SPORE-lab: `tribe`, `rivals_tribe`, `tribe_planner` (tool rotation, Outfitter transition audio, species swap).
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

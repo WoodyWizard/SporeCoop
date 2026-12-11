@@ -1,17 +1,17 @@
 ---
 id: BUG-1736
 title: "Space Pacing & Lifetime: join/escort reliable queue floods, space_finale g_core cross-save cache, fx_tools leak, g_released_ufos/Done::terrain/g_watch ABA & g_ufo_ident reset"
-status: open
+status: fixed
 kind: bug
 stage: Space
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, Late Stages (Civ, Space, Squadron, GA), Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 3ac8524b
+tests: make test, space_null_empire, rivals_space, space_rivals_rejoin_jump
 switch:
 signature:
 docs:
@@ -41,7 +41,11 @@ Unpaced synchronous join-replay hooks, reliable delivery for ephemeral telemetry
 - Key `g_released_ufos` by `object_serial` (pruning in `tick()`), clear `g_done[pid]` on planet leave, tag `g_pending_defended` with `world_epoch` + recheck `in_space()`/`world_epoch` in deferred lambda, and clear `g_ufo_ident` on `kSessionEnd | kWorldChange`.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (space_null_empire (20261210-200837); rivals_space, space_rivals_rejoin_jump (20261210-201856), 0 faults).
 - Unit tests in `tests/space_tests.cpp`; `ratchet_lint` clean; live SPORE-lab `space` and 3-4p join/rejoin WAN soak checking reliable queue depth (`pending_to`).
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

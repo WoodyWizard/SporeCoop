@@ -1,17 +1,17 @@
 ---
 id: BUG-1705
 title: "Cell wire safety: MSG_CELL_MATE Epic NULL-deref crash, MSG_CELL_EAT food dupe/drain, PvP cap/cooldown bypass, and KO validation"
-status: open
+status: fixed
 kind: crash
 stage: Cell
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, Early Stages (Cell, Creature, Tribe), Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 3ac8524b, 74d67ba3
+tests: make test, rivals_cell
 switch:
 signature:
 docs:
@@ -37,8 +37,12 @@ Post-v0.8.7 Cell wire handlers (`MSG_CELL_MATE` kind 3, `ACT_SHRINK`, Cell Rival
 - In `cellsync.cpp`: resolve `puppet_cell(p.id)` in `draw_overlay()` (skipping when `rivals_active()`), and validate `!rivals_active()`, `state <= KO_RESPAWNED`, and `id < net::kMaxPlayers` in `MSG_CELL_KO`.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (rivals_cell (20261210-200837), 0 faults).
 - Unit tests in `tests/cell_tests.cpp`, `tests/cell_rivals_tests.cpp`, and `tests/fuzz_decoders.cpp` covering invalid `part_b`/`vic`, duplicate `ACT_SHRINK`, negative `MSG_CELL_EAT`/`MSG_CELL_FOOD`, Host PvP cooldown/Rivals bypass, and invalid `MSG_CELL_KO`.
 - SPORE-lab: `cell`, `rivals_cell`, `cell_ko`.
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

@@ -1,17 +1,17 @@
 ---
 id: BUG-1724
 title: "Civ Economy & Planner Integrity: City Hall destruction crash, ruined-building sell & 100% Rivals refund, wallet K_REPORT/build-refund printers, cross-world wallet leak"
-status: open
+status: fixed
 kind: crash
 stage: Civ
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, Late Stages (Civ, Space, Squadron, GA), Wave 1 + Wave 2 Verified)
 role: host
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 3ac8524b
+tests: make test, rivals_civ, rivals_civ_spec_sw
 switch:
 signature:
 docs:
@@ -38,8 +38,12 @@ Missing City Hall/ruin/sell-multiplier invariants in planner/pie handlers, blind
 - In `civ_wallet.cpp`: flush `keep(g)` for World A BEFORE switching `g_store_serial` to World B, and reset `g_host_epoch` + clear `g.have` without writing World A balances into World B's `g_kept`.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (rivals_civ, rivals_civ_spec_sw (20261210-200837), 0 faults).
 - Unit tests in `tests/civ_tests.cpp` covering City Hall exclusion, 50% sell multiplier, ruined-building `$0` refund, `civ_wallet_logic` `applied` bounds, and cross-world `civ_wallet` switch.
 - Live SPORE-lab `civ` and `rivals_civ` runs.
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

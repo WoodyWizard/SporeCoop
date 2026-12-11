@@ -1,17 +1,17 @@
 ---
 id: BUG-1732
 title: "Space Rivals Integrity: emigration AddStarOwnership/tech5/0x100 ordering, Host-in-Editor 3-4p diplomacy clobber, OP_HOMES_SYNC pruning & NaN guard, spaceext::relation scoping"
-status: open
+status: fixed
 kind: bug
 stage: Space
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, Late Stages (Civ, Space, Squadron, GA), Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 3ac8524b, 017e5ed4
+tests: make test, space_null_empire, rivals_space, space_rivals_rejoin_jump
 switch:
 signature:
 docs:
@@ -35,8 +35,12 @@ Inverted native call order in Guest emigration, overly strict `!in_space()` drop
 - Change `space_ext.cpp:170` to `if (!rivals() || a == b)`.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (space_null_empire (20261210-200837); rivals_space, space_rivals_rejoin_jump (20261210-201856), 0 faults).
 - Unit tests in `tests/space_rivals_tests.cpp` for `g_homes` full-rebuild, `spaceext::relation` non-Space scoping, and Host-in-Editor relation preservation.
 - Live SPORE-lab `rivals_space` run verifying Guest home star `mTechLevel == 5` & `0x100` flag and 3-player Editor diplomacy retention.
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

@@ -1,17 +1,17 @@
 ---
 id: BUG-1715
 title: "Creature lifecycle & cleanup: g_meat/g_herd_serial/g_audit resets, missing forget_puppet & serial check, nest epoch COM release, and residual social/puppet/dna resets"
-status: open
+status: fixed
 kind: bug
 stage: Creature
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, Early Stages (Cell, Creature, Tribe), Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 3ac8524b
+tests: make test, creature_revive, rivals_creature, rivals_editor_drama
 switch:
 signature:
 docs:
@@ -39,7 +39,11 @@ Omissions in `BUG-1699` lifecycle reset sweep and raw-pointer table hygiene acro
 - Reset `social.cpp` prompt/meter fields and `g_pending` on `kWorldChange`; null matching entries in `g_pass_puppets`/`g_social_puppets` on despawn and reset `g_trace_*`; erase `"id:<id>"` wallets on leave/session-end in `dna.cpp`; add `skg::readable` guards in `drama::attack_place()`.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (creature_revive, rivals_creature, rivals_editor_drama (20261210-200837), 0 faults).
 - Unit tests + `coop.lifecycle held` assertions after session end and world reload in SPORE-lab (`creature`, `rivals_creature`).
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

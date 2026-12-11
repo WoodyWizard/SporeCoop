@@ -1,17 +1,17 @@
 ---
 id: BUG-1734
 title: "Space Wire Security: K_BADGE_PROGRESS Joker contagion & double-count, unbounded g_city_asm OOM, WC_COLONY_OP/TFX_ABDUCT/K_ENTITY_RENAME Rivals guards, decoder bounds"
-status: open
+status: fixed
 kind: bug
 stage: Space
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, Late Stages (Civ, Space, Squadron, GA), Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 3ac8524b
+tests: make test, space_null_empire, rivals_space, space_rivals_rejoin_jump
 switch:
 signature:
 docs:
@@ -36,7 +36,11 @@ New v0.8.7 Space features trusted peer-supplied IDs/opcodes without Rivals isola
 - Add all bounds/finite/cap/`gift_denied` checks across `K_COLOUR`, `K_SCULPT`, `wire/space_diplomacy.h`, `space_diplomacy.cpp`, `space_finale.cpp`, and `space_trade.cpp`.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (space_null_empire (20261210-200837); rivals_space, space_rivals_rejoin_jump (20261210-201856), 0 faults).
 - Extend `tests/fuzz_decoders.cpp` and `tests/space_tests.cpp` for badge whitelist, chunk dedup/caps, Rivals isolation, and decoder bounds; run `unit-fuzz`, `test-asan`, `test-tsan`.
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

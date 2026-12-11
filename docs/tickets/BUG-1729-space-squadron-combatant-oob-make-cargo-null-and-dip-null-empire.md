@@ -1,17 +1,17 @@
 ---
 id: BUG-1729
 title: "Space & Squadron Crashes: squadron attacker-kCombat OOB, make_cargo null AnimalMgr, and dip near null empire"
-status: open
+status: fixed
 kind: crash
 stage: Space
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, Late Stages (Civ, Space, Squadron, GA), Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 3ac8524b
+tests: make test, space_null_empire, rivals_space, space_rivals_rejoin_jump
 switch:
 signature:
 docs:
@@ -32,7 +32,11 @@ Unsafe raw offset subtraction on polymorphic `cCombatant*` in `squadron.cpp`, an
 - Add `if (!mgr) return nullptr;` in `space_trade.cpp:1223` and `if (!e) continue;` in `space_diplomacy.cpp:1551`.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (space_null_empire (20261210-200837); rivals_space, space_rivals_rejoin_jump (20261210-201856), 0 faults).
 - Unit tests + `re_lint`; live SPORE-lab `space`, `rivals_space`, `space_fleet_leader`, and planet-combat runs verifying zero crashes on orphaned tech-5 stars and turret-vs-UFO combat.
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

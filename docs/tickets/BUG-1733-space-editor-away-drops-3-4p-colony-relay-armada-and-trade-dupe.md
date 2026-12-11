@@ -1,17 +1,17 @@
 ---
 id: BUG-1733
 title: "Space Away, 3-4p Relay & Trade: tick_pending delivered item dupe, diplomacy g_ops_in Editor stall, shared colony Editor wipe, Armada delegation race/stall, CMD_SPACE_BUILD relay & empire rename"
-status: open
+status: fixed
 kind: bug
 stage: Space
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, Late Stages (Civ, Space, Squadron, GA), Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 3ac8524b
+tests: make test, space_null_empire, rivals_space, space_rivals_rejoin_jump
 switch:
 signature:
 docs:
@@ -38,8 +38,12 @@ Missing `!o.delivered` guard in `tick_pending`, incomplete away-queue wakeup/per
 - Relay `space_send(sb, from)` in `host_space_build` when Host is away (avoiding double-relay on drain), and make `kCmdNameAnthem` sub 2 bidirectional in Space Together.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (space_null_empire (20261210-200837); rivals_space, space_rivals_rejoin_jump (20261210-201856), 0 faults).
 - Unit tests in `tests/space_tests.cpp` and `tests/civ_tests.cpp`.
 - Live SPORE-lab `space`, `space_editor_colonies`, and `space_contracts` runs.
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

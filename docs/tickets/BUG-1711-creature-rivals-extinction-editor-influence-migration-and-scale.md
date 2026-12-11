@@ -1,17 +1,17 @@
 ---
 id: BUG-1711
 title: "Creature Rivals: Host shared-kill extinction, Editor TurnAgainst erase & race stall, nest migration save corruption, preserved nests, family scale, and draft/tick bugs"
-status: open
+status: fixed
 kind: bug
 stage: Creature
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, Early Stages (Cell, Creature, Tribe), Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 3ac8524b
+tests: make test, creature_revive, rivals_creature, rivals_editor_drama
 switch:
 signature:
 docs:
@@ -42,8 +42,12 @@ Incomplete state restoration, Host-only native-table assumptions, and copy-paste
 - Raise `kMaxReportedParts` (e.g. 256), filter `+0xB34 == 1` and use `pack_owner_of_creature` in `creature_hp.cpp`, and delete duplicate lines `2847-2851, 2859-2863` in `creature_rivals.cpp`.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (creature_revive, rivals_creature, rivals_editor_drama (20261210-200837), 0 faults).
 - Unit tests in `tests/creature_rivals_tests.cpp` and `tests/creature_hp_tests.cpp`.
 - SPORE-lab: `rivals_creature`, `rivals_creature_editor`.
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

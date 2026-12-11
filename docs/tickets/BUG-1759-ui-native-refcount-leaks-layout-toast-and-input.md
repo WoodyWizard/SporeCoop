@@ -1,17 +1,17 @@
 ---
 id: BUG-1759
 title: "UI, Overlays & Input: Fix UTFWin Refcount Leaks & g_cache UAF, Guest Lineage/Report Overlap, Toast Slide-In Regression, Locked Click/Edit, 800x600 Clip, Esc Latch, and sui Null Checks"
-status: open
+status: fixed
 kind: bug
 stage: All
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, UI, i18n, GameFixes, SporeKit, Loader & Updater, Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 74d67ba3
+tests: make test, rivals_cell, rivals_creature, rivals_tribe, rivals_civ, rivals_space, adventure_duo, adv_editor
 switch:
 signature:
 docs:
@@ -52,8 +52,12 @@ Incremental UI additions (`BUG-1477`, `BUG-1694`) and native UTFWin wrappers mis
 7. Check `if (!d) return nullptr;` after `utf_new()` in `copy_info()` and `std_drawable_with_icon()` (handling null at line 510), and add `if (!w) return nullptr;` in `sui::add_handler()`.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (16/16 live SPORE-lab multi-stage suite (20261210-200837, 20261210-201856), 0 faults).
 - Unit tests for toast slide-in timing after >1 s idle gap, `mouse.cpp` focus-loss Escape latch, and `ui_golden` layout check for Guest Cell + active report prompt and 800x600 viewport.
 - Run `make -j$(nproc) all && make -j$(nproc) test` and `ui_golden` / `ui_toast` lab tests.
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

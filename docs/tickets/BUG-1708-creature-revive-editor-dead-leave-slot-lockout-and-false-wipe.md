@@ -1,17 +1,17 @@
 ---
 id: BUG-1708
 title: "Creature Revive: BUG-1651 Host-in-Editor guest revive dead, leave slot-reuse lockout, and false 2s party wipe"
-status: open
+status: fixed
 kind: bug
 stage: Creature
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, Early Stages (Cell, Creature, Tribe), Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 3ac8524b, 74d67ba3
+tests: make test, creature_revive, rivals_creature, rivals_editor_drama
 switch:
 signature:
 docs:
@@ -32,8 +32,12 @@ related: BUG-1651, BUG-1685
 - In `revive.cpp:505-518`: treat `is_host() && in_editor()` (and brief Host respawn grace) as `standing_any = true` so `wipe_due()` does not kill a downed Guest; in `down_now()` (`:321`), require `standing(p)`.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (creature_revive, rivals_creature, rivals_editor_drama (20261210-200837), 0 faults).
 - Unit tests in `tests/revive_tests.cpp` covering Host-in-Editor peer matching, leave+rejoin `w.id` reset, Editor/respawn non-wipe, and `down_now()` with dead peer.
 - SPORE-lab: `creature_revive`, `creature_editor` (3p).
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

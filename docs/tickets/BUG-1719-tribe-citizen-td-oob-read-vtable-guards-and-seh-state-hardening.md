@@ -1,17 +1,17 @@
 ---
 id: BUG-1719
 title: "Tribe pointer & SEH safety: h_CitizenTD non-citizen +0x1014 OOB read & dead chief rescue, attacker/heal vtable guards, and social/birth/conquer SEH guards"
-status: open
+status: fixed
 kind: crash
 stage: Tribe
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, Early Stages (Cell, Creature, Tribe), Wave 1 + Wave 2 Verified)
 role: host
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 3ac8524b
+tests: make test, rivals_tribe, rivals_tribe_abilities_pets, rivals_tribe_wipe
 switch:
 signature:
 docs:
@@ -36,7 +36,11 @@ Missed type/vtable/liveness checks and non-RAII state swaps in Tribe Host hooks.
 - Zero `ui+0x68`/`+0x7C` when `soc_swap_ui && it == g_social_snaps.end()`, and wrap `ui+0x68`/`+0x7C`, `g_birth_*`, and `g_conquer_hint_owner` in RAII + lend-ledger / top-of-tick safety resets.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (rivals_tribe, rivals_tribe_abilities_pets, rivals_tribe_wipe (20261210-200837), 0 faults).
 - Unit tests + SPORE-lab: `tribe`, `rivals_tribe` (wild animal/Epic attacks on citizens, concurrent social sessions, births, NPC conquests).
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

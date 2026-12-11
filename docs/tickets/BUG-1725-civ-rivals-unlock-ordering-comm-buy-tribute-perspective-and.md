@@ -1,17 +1,17 @@
 ---
 id: BUG-1725
 title: "Civ Rivals Parity: guest superweapon unlock ordering, comm City-Buy & Tribute/War-Gift divisors, newly captured city h_CityIsPlayer, SetOrder type 8 attack gate"
-status: open
+status: fixed
 kind: bug
 stage: Civ
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, Late Stages (Civ, Space, Squadron, GA), Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 3ac8524b
+tests: make test, rivals_civ, rivals_civ_spec_sw
 switch:
 signature:
 docs:
@@ -37,8 +37,12 @@ Initialization ordering mistake in `BUG-1688`, incomplete native reverse enginee
 - Include `type == 8` (and any non-move/non-trade hostile order) in `block_attack_order` checks at `civ.cpp:801, 819` and `civ_host.cpp:1500`.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (rivals_civ, rivals_civ_spec_sw (20261210-200837), 0 faults).
 - Unit tests in `tests/civ_tests.cpp` for Tribute/Gift war divisors and order-type gating.
 - Live SPORE-lab `rivals_civ` run verifying Guest superweapon unlocks on 1-city start, City-Buy comm accept, and Neutral/Ally derrick order blocking.
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

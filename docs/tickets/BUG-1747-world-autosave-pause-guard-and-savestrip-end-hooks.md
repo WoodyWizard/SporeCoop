@@ -1,17 +1,17 @@
 ---
 id: BUG-1747
 title: "World Save Safety: Autosave Missing BUG-1577 Pause/Modal Guard, Deferred savestrip::world_save(false) Restore, and SEH Unwind Skipping g_save_game_hooks"
-status: open
+status: fixed
 kind: crash
 stage: All
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, Core, Netcode, World, Creations & Save-Strip, Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 74d67ba3
+tests: make test, rivals_cell, rivals_creature, rivals_tribe, rivals_civ, rivals_space, adventure_duo, adv_editor
 switch:
 signature:
 docs:
@@ -33,8 +33,12 @@ The `BUG-1577` pause/modal guard was placed at `world::tick()` rather than share
 - Track `static bool g_save_game_hooks_ended = true;` around `g_save_game_hooks` in `h_SaveGame()`, and in `savestrip::tick()` invoke `for (auto& h : g_save_game_hooks) if (h.second) h.second(false);` if `!g_save_game_hooks_ended && !g_world_saving`.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (16/16 live SPORE-lab multi-stage suite (20261210-200837, 20261210-201856), 0 faults).
 - Unit tests in `tests/core_tests.cpp` verifying `autosave` refusal under `share_pause_block_reason()`, synchronous `end_hooks()` ordering inside `world_save(false)` before `g_save_game_hooks.second()`, and `g_save_game_hooks` recovery in `savestrip::tick()`.
 - Live SPORE-lab runs: `rivals_civ`, `rivals_tribe`, `space`, and autosave-while-paused regression check.
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

@@ -2,6 +2,43 @@
 
 ## [Unreleased]
 
+## [0.8.7.3] - 2026-12-10
+
+Massive stabilization and security hardening release resolving **63 independently verified audit tickets (`BUG-1705` through `BUG-1767`, 257 unique bugs)** across every game stage, SporeKit, loader, netcode, world/creation transfers, game-crash guards, UI/i18n, FX, diagnostics, updater, and installer. Fully wire-compatible with `0.8.6`, `0.8.7`, `0.8.7.1`, and `0.8.7.2`.
+
+### Fixed
+- **Cell Stage (`BUG-1705`, `BUG-1706`, `BUG-1707`)**:
+  - Guarded `MSG_CELL_MATE` kind 3 (`a_EpicWeakPart`, `a_SpikeBud`, `a_SpecialGrab`) against remote NULL-deref crashes via `Cell_GetSpecialRes` (`0x00E4CC90`), part-index/resource validation, and finite hit-position clamping.
+  - Closed `MSG_CELL_EAT`/`MSG_CELL_FOOD` food duplication and negative-amount drain exploits, enforced Host-authoritative `kPvpCooldown` and Rivals PvP routing, hardened `MSG_CELL_KO` validation, and replaced raw puppet reads in `draw_overlay` with safe resolution.
+  - Fixed Cell Rivals privacy/zap-scale/diet-shift/rejoin/editor-relay edge cases, bounded `g_meals` unacked tracking, and hardened `refused_tiles` against slot ABA reuse.
+- **Creature Stage (`BUG-1708`, `BUG-1709`, `BUG-1710`, `BUG-1711`, `BUG-1712`)**:
+  - Fixed revive lockouts when dying or leaving in Editor, slot lockout on disconnect, and false wipe triggers (`creature_hp.cpp`, `revive.cpp`, `coop.cpp`).
+  - Hardened pack `can_defend` / posse cleanup, Together friendly-fire filtering, Rivals peace aggro isolation, creature species/editor sync, and Creature Rivals diplomacy/social/migration/nest edge cases.
+- **Tribe Stage (`BUG-1713` through `BUG-1719`)**:
+  - Fixed `tribe_host.cpp` and `tribe_rivals.cpp` wire validation, bounds/NaN checks, Host-authoritative cooldowns, tool/hut/pen/egg/food/gift sync, domesticated pet PvP gating, and `IsPlayerOwned` spoof safety.
+  - Hardened `tribe_mirrors.cpp`, `tribe_anims.cpp`, `tribe_species.cpp`, `tribe_graduation.cpp`, and `tribe.cpp` against dangling pointers, world-epoch races, and 3-4 player leave/rejoin edge cases.
+- **Civilization Stage (`BUG-1720` through `BUG-1727`)**:
+  - Fixed Civ Rivals and Together wire validation, city/vehicle/building/turret/superweapon/trade/diplomacy/religion sync, `civ_wallet.cpp` overflow/negative-amount checks, and `civ_editors.cpp` / `civ_own_designs.cpp` / `civ_arrival.cpp` / `civ_influence.cpp` races.
+  - Hardened `civ_host.cpp`, `civ_guest.cpp`, `civ_shots.cpp`, `civ_tables.cpp`, and `civ_species.cpp` against stale raw pointers, ABA keys, and cross-mode leaks.
+- **Space Stage & Squadron (`BUG-1728` through `BUG-1737`)**:
+  - Fixed Space Rivals emigration crash (`space_rivals.cpp`: assign `new_star+0x54 = mp` before `FillPlanetDataForTechLevel(5)` so `cEmpire_RequireHomePlanet` never receives `nullptr`, then call `AddStarOwnership` with a tech-5 planet and set `kStarFlagColonized`).
+  - Hardened `spacecoop.cpp`, `space_ext.cpp`, `space_planets.cpp`, `space_eco.cpp`, `space_diplomacy.cpp`, `space_trade.cpp`, `space_allies.cpp`, `space_badges.cpp`, `space_contracts.cpp`, `space_finale.cpp`, `space_map.cpp`, `space_rivalry.cpp`, and `squadron.cpp` against null empire/star/planet derefs, ABI mismatches, unbounded queues, wire spoofing, and epoch-crossing stale pointers.
+- **Galactic Adventures Play & Shared Editor (`BUG-1738` through `BUG-1741`)**:
+  - Added `SporeCoop::ScenarioLoader_State` (`0x015ACC34`) bake-ready guard in `adv_editor.cpp` so incoming `BLOB_RESOURCE`/`BLOB_TERRAFORM`/op jobs wait until Spore's async `ScenarioLoader` (`0x015ACC30`) finishes initial baking (`state == 4`), preventing `0xC0000005` at `0x00EF01DC` (`CreateObjectInstance+0x249C`) and stuck-paused editor sessions; gated snapshot `BLOB_TERRAFORM` sends on dirty terraform state.
+  - Added paced `PacedBlobQueue` chunk draining, `UndoRouter::on_native_commit` for Terraform history, bounded `pending_ops`, safe Save/Save-As election group migration, `callguard` SEH protection, and Play-mode leader/delta/ability/prop/captain sync hardening (`adventure.cpp`, `creations_captain.cpp`, `own_captain.cpp`).
+- **Netcode, World, Creations, Save-Strip & Transitions (`BUG-1742` through `BUG-1751`)**:
+  - Hardened `net/connection.cpp`, `net/session.cpp`, `net/udp.cpp`, `net/dbpf.cpp`, `net/discovery.cpp`, and `net/partprops.cpp` against malformed packets, integer overflows, unbounded reassembly/pending queues, and peer disconnect races.
+  - Hardened `world.cpp`, `wsync.cpp`, `wstate.cpp`, `rejoin.cpp`, `creations.cpp`, `creations_library.cpp`, `designs.cpp`, `species_line.cpp`, `savestrip.cpp`, `slotfs.cpp`, `autosave.cpp`, `modes.cpp`, `history.cpp`, `vote.cpp`, `host_busy.cpp`, `rivals.cpp`, `teamplay.cpp`, `own_progress.cpp`, and `puppets.cpp`.
+- **Native Engine Crash Guards & Game Bridge (`BUG-1752`, `BUG-1753`, `BUG-1754`)**:
+  - Added `SpaceGameUI_HandleUIMessage` (`0x01072D70`) and `SpaceGameUI_ToggleComm` (`0x01067B70`) null-empire / active-planet guards in `mods/coop/gamefixes.cpp` (verified live via `coop.speciesguard probe1752`).
+  - Hardened `game.cpp`, `worldobj.cpp`, `find.cpp`, `fields.cpp`, `npc.cpp`, `social.cpp`, `drama.cpp`, and `dna.cpp` against null/unreadable dereferences and stale object handles.
+- **SporeKit Runtime & Loader (`BUG-1755` through `BUG-1758`)**:
+  - Hardened `sdk/sporekit` hooks, D3D9 Present/Reset lifecycle, SEH crash/fault handling, command queue/IPC, symbol loading, and `loader/` DLL injection/startup error handling.
+- **UI, i18n, FX, Diagnostics, Updater & Installer (`BUG-1759` through `BUG-1767`)**:
+  - Fixed UI/HUD/overlay layout, UTF-8 truncation, streamer IP privacy masking, tooltips, and 5-language localization (`coop_ui.cpp`, `sui.cpp`, `notify.cpp`, `hud_portrait.cpp`).
+  - Hardened `effects.cpp`, `mirror_fx.cpp`, `audio.cpp`, `sreport.cpp`, `diag_stats.cpp`, `diag_sync.cpp`, `parts.cpp`, `trace.cpp`, `syncdbg.cpp`, and `debug.cpp` against UAFs, lifecycle leaks, and malformed debug/report wire inputs.
+  - Hardened `updater/` (file locking, atomic swap & rollback, SemVer/JSON/Atom parsing, HTTPS/URL validation), `autoupdate.cpp` (worker thread lifetime & shutdown safety, root path validation), and `installer/` (registry/version picker, pack & PE validation, uninstall/elevation batch safety, GUI threading).
+
 ## [0.8.7.2] - 2026-12-10
 
 Hotfix addressing two Space Stage issues reported on `0.8.7.1` (`BUG-1703`, `BUG-1704`) plus a replaced-species bundle regression caught during live `SPORE-lab` verification. Fully wire-compatible with `0.8.6`, `0.8.7`, and `0.8.7.1`.

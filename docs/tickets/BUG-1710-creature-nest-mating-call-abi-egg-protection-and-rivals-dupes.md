@@ -1,17 +1,17 @@
 ---
 id: BUG-1710
 title: "Creature Nest & Mating: h_MatingCallTick state[1] ABI bug, 3-4p mate sender, guest egg protection/restore, Rivals duplicate eggs, and fallback mate softlock"
-status: open
+status: fixed
 kind: bug
 stage: Creature
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, Early Stages (Cell, Creature, Tribe), Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 3ac8524b
+tests: make test, creature_revive, rivals_creature, rivals_editor_drama
 switch:
 signature:
 docs:
@@ -36,8 +36,12 @@ Misread `BT_MatingCallTick` state struct offset (`state[1]` vs `state[0]`), Host
 - Hook `0x00D4B2A0` (mate candidate predicate) to reject `game::is_puppet(c)` on both roles, and accept `game::is_puppet(mate)` in `guest_mating_tick()` as defense-in-depth.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (creature_revive, rivals_creature, rivals_editor_drama (20261210-200837), 0 faults).
 - Unit tests in `tests/nest_tests.cpp` and `tests/creature_rivals_tests.cpp`.
 - SPORE-lab: `creature_mating`, `rivals_creature`.
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

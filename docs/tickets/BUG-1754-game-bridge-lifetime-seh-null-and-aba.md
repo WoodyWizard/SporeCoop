@@ -1,17 +1,17 @@
 ---
 id: BUG-1754
 title: "Game Bridge Safety: CALL_GUARD_DEPTH for g_live_scope, readable() Guards in Herd/Avatar/Swap Paths, max_health Null Check, and Held-Pose/Air ABA Fixes"
-status: open
+status: fixed
 kind: crash
 stage: All
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, UI, i18n, GameFixes, SporeKit, Loader & Updater, Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 74d67ba3
+tests: make test, rivals_cell, rivals_creature, rivals_tribe, rivals_civ, rivals_space, adventure_duo, adv_editor
 switch:
 signature:
 docs:
@@ -46,8 +46,12 @@ Raw pointer caches and depth counters in `game.cpp` were not uniformly migrated 
 5. Store `{void* c, uint32_t serial}` in `g_held_poses`, register `LIFECYCLE_STATE("game.held_poses", lifecycle::kSession | lifecycle::kWorld, ...)`, and validate serial in `h_IdleRefresh`; refresh `serial = object_serial(c)` in `air_hold()` when `on == true`.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (16/16 live SPORE-lab multi-stage suite (20261210-200837, 20261210-201856), 0 faults).
 - Add unit tests in `tests/core_tests.cpp` for `max_health(nullptr)`, `g_live_scope` reset via `callguard::reset()`, `g_held_poses` lifecycle reset, and `ratchet_lint` verification.
 - Run `make -j$(nproc) all && make -j$(nproc) test` and Creature/Tribe lab suites (including multi-world reload and swap-guard tests).
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

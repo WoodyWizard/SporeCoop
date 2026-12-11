@@ -1,17 +1,17 @@
 ---
 id: BUG-1749
 title: "Transitions & Rivals: Guest Tribe/Civ Graduation Bypass, Non-English F9 Next-Stage Toggle Breakage, and OOB Read in render_rivals_event"
-status: open
+status: fixed
 kind: bug
 stage: All
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, Core, Netcode, World, Creations & Save-Strip, Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 74d67ba3
+tests: make test, rivals_cell, rivals_creature, rivals_tribe, rivals_civ, rivals_space, adventure_duo, adv_editor
 switch:
 signature:
 docs:
@@ -37,6 +37,9 @@ The guest stage-end gate in `vote.cpp:1096` was never widened from Creature-only
 - In `rivals.cpp:766`, guard `g_state.race.players[a]` with `if (st == Stage::Tribe && valid_player(a))` (and verify all other `players[...]` indexing sites in `render_rivals_event`).
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (16/16 live SPORE-lab multi-stage suite (20261210-200837, 20261210-201856), 0 faults).
 - Unit tests in `tests/core_tests.cpp` and `tests/rivals_tests.cpp`:
   1. `render_rivals_event` with `ev.a = 4` and `ev.a = 255` under ASan/UBSan (no OOB read).
   2. `vote_next_stage()` under all 5 locales (`en`, `ru`, `hu`, `es`, `zh`).
@@ -44,3 +47,4 @@ The guest stage-end gate in `vote.cpp:1096` was never widened from Creature-only
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

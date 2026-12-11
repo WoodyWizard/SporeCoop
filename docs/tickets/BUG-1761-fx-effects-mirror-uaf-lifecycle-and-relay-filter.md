@@ -1,17 +1,17 @@
 ---
 id: BUG-1761
 title: "Effects & Mirror FX: Fix UAF in effects::watch() and Stale g_q Pointers, Filter Foreign FX Before Host Relay, and Reset g_last_rx_from / g_rx_stops"
-status: open
+status: fixed
 kind: crash
 stage: All
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, UI, i18n, GameFixes, SporeKit, Loader & Updater, Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 74d67ba3
+tests: make test, rivals_cell, rivals_creature, rivals_tribe, rivals_civ, rivals_space, adventure_duo, adv_editor
 switch:
 signature:
 docs:
@@ -40,8 +40,12 @@ Effect diagnostic caches and ring buffers lacked world/session invalidation, and
 3. Clear `g_rx_stops` in `LIFECYCLE_STATE("mirror_fx.keys", ...)`, and check `take_token()` before mutating `g_keys` / `g_sent_keys` for non-stop starts.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (16/16 live SPORE-lab multi-stage suite (20261210-200837, 20261210-201856), 0 faults).
 - Unit tests covering `PLAYER_STATE` cleanup + `effects::status()`, host relay filtering of `foreign_id`/`own_only`, `g_rx_stops` reset, and rate-limited start non-mutation.
 - Run `make -j$(nproc) all && make -j$(nproc) test` and Creature/Tribe/Cell effect relay lab tests.
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

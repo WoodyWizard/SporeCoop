@@ -1,17 +1,17 @@
 ---
 id: BUG-1735
 title: "Space Thread Safety & SEH: Present-thread deferrals (escorts/colour/rename/badges/armada), off-main star-gen data races, and g_applying_place_colony SEH recovery"
-status: open
+status: fixed
 kind: bug
 stage: Space
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, Late Stages (Civ, Space, Squadron, GA), Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 3ac8524b
+tests: make test, space_null_empire, rivals_space, space_rivals_rejoin_jump
 switch:
 signature:
 docs:
@@ -34,7 +34,11 @@ Incomplete deferral coverage in `BUG-1700`, unregistered manual bool guard in `s
 - Guard `g_star_species_cache`, `g_star_species_pending`, and `g_star_gen` with a `std::mutex` and enqueue outbound `K_STAR_SPECIES`/`K_STAR_GEN` notifications for main-thread flush in `tick()`.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (space_null_empire (20261210-200837); rivals_space, space_rivals_rejoin_jump (20261210-201856), 0 faults).
 - `make test` (`test-tsan`, `test-asan`, `space_tests`); live SPORE-lab `space`, `space_fleet_leader`, `space_contracts`, and `rivals_space` runs.
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

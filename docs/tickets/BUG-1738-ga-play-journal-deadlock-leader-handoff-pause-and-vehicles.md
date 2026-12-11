@@ -1,17 +1,17 @@
 ---
 id: BUG-1738
 title: "GA Play Sync & State: GuestJournal act-transition deadlock on leader finish/pause, mid-run leader handoff RestartPlayMode reset, pause-abort stuck clock, duplicate vehicle pairing"
-status: open
+status: fixed
 kind: bug
 stage: Adventure
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, Late Stages (Civ, Space, Squadron, GA), Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 3ac8524b, 74d67ba3
+tests: make test, adventure_duo, adv_editor
 switch:
 signature:
 docs:
@@ -35,8 +35,12 @@ Overly strict `host_state != 3` / `local_completed > 0` / `state == 3` condition
 - Track a reverse `local_serial -> host_key` map in `follower_apply_vehicles` excluding already-paired vehicles, prune dead entries, and set `batch.time_ms = net::now_ms()`.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (adventure_duo (20261210-200837); adv_editor (20261210-201856), 0 faults).
 - Unit tests in `tests/adventure_tests.cpp` for `GuestJournal` finish/pause act catch-up and `should_guest_restart_for_new_run` mid-run handoff (`host_act > 0`).
 - Live SPORE-lab GA play runs (late-join win catch-up, 3p Guest-leader disconnect handoff, pause-abort).
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

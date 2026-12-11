@@ -1,17 +1,17 @@
 ---
 id: BUG-1744
 title: "32-bit OOM & Buffer Safety: Untrusted Wire Pre-Allocations, World-Share g_out Memory Retention, 0-Byte Chunk memcpy UB, and static ViaMenu Race"
-status: open
+status: fixed
 kind: crash
 stage: All
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, Core, Netcode, World, Creations & Save-Strip, Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 74d67ba3
+tests: make test, rivals_cell, rivals_creature, rivals_tribe, rivals_civ, rivals_space, adventure_duo, adv_editor
 switch:
 signature:
 docs:
@@ -41,9 +41,13 @@ Parsers pre-sized contiguous `std::vector` buffers directly from unverified wire
 - Guard `world.cpp:3276` with `if (!ch.data.empty())`, and pass a heap-allocated `new ViaMenu(std::move(v))` (freed inside the task) to `H->run_outside_frame` at L2030.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (16/16 live SPORE-lab multi-stage suite (20261210-200837, 20261210-201856), 0 faults).
 - Unit & fuzzer tests (`tests/fuzz_decoders.cpp`, `tests/validate_tests.cpp`, `tests/core_tests.cpp`) under ASan/UBSan:
   1. 6-byte RefPack header claiming 64 MiB, 1-byte `chunk_add` claiming 8 MiB, `sreport::on_answer` claiming 25 MiB, and 0-byte `MSG_WORLD_CHUNK` (zero UBSan errors, bounded initial allocation).
   2. Multi-peer `g_out` simulation where `g_out[0]` stalls while `g_out[1..N]` complete/cancel, verifying live buffer memory drops immediately.
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

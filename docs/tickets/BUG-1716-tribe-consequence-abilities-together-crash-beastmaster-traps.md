@@ -1,17 +1,17 @@
 ---
 id: BUG-1716
 title: "Tribe Consequence Abilities: Together tribe+0x11C NULL-deref crash, permanent Beastmaster animals, ghost trap lockout, and Flying Fish premature/XY spawn"
-status: open
+status: fixed
 kind: crash
 stage: Tribe
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, Early Stages (Cell, Creature, Tribe), Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 3ac8524b
+tests: make test, rivals_tribe, rivals_tribe_abilities_pets, rivals_tribe_wipe
 switch:
 signature:
 docs:
@@ -34,8 +34,12 @@ Post-cast simulation lifetimes of Tribe consequence abilities (`tribe+0x11C`, `g
 - Gate `h_BTFlyingFish` tracking on `state[1] == 3`; match `note_host_flying_fish_drop(pos)` to the nearest entry within 25 m; project the 4 bundle offsets onto an orthonormal tangent basis around `normalize(it->pos)` and `game::ground_radius(bp)`.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (rivals_tribe, rivals_tribe_abilities_pets, rivals_tribe_wipe (20261210-200837), 0 faults).
 - Unit tests in `tests/tribe_tests.cpp` and `tests/tribe_rivals_tests.cpp`.
 - SPORE-lab: `tribe`, `rivals_tribe` (casting all 6 consequence abilities as Guest in both Together and Rivals).
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

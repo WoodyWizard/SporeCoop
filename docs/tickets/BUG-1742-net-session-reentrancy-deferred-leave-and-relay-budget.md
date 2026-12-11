@@ -1,17 +1,17 @@
 ---
 id: BUG-1742
 title: "Netcode: Session Re-entrancy, Deferred-Leave Callback Leak, First-Frame Relay Budget Bypass, and 16-bit Reliable Queue Wraparound"
-status: open
+status: fixed
 kind: bug
 stage: All
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, Core, Netcode, World, Creations & Save-Strip, Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 74d67ba3
+tests: make test, rivals_cell, rivals_creature, rivals_tribe, rivals_civ, rivals_space, adventure_duo, adv_editor
 switch:
 signature:
 docs:
@@ -35,6 +35,9 @@ Session callbacks that mutate session lifetime (`leave`/`host`/`join`) were only
 - In `Connection::send_reliable()` (`mods/coop/net/connection.cpp`), enforce a hard message-count ceiling on `rel_out_` (e.g. `kMaxRelOut = 32768`, strictly `< 65536 - kRelWindow`) so `next_rel_id_` can never wrap onto an unacknowledged entry in `rel_out_`, and expose a drop/overflow counter (or trigger session kick on overflow) rather than silently corrupting `rel_id` ordering.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (16/16 live SPORE-lab multi-stage suite (20261210-200837, 20261210-201856), 0 faults).
 - Unit tests in `tests/net_tests.cpp` under ASan/UBSan:
   1. `cb.player_leave` calling `leave()` and `join()` during NAT replacement and host timeout.
   2. `cb.connected`, `cb.player_join`, and token-drop `cb.player_leave` calling `leave()` inside `handle_msg`, asserting zero subsequent callbacks or `MSG_WELCOME`/`MSG_PLAYER_JOIN` sends.
@@ -43,3 +46,4 @@ Session callbacks that mutate session lifetime (`leave`/`host`/`join`) were only
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

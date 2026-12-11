@@ -1,17 +1,17 @@
 ---
 id: BUG-1764
 title: "Updater Parsing & Versioning: Support SemVer Prerelease Ordering, Harden JSON/Atom Parsing, and Pin Asset Download URLs to Expected Repo"
-status: open
+status: fixed
 kind: bug
 stage: All
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, UI, i18n, GameFixes, SporeKit, Loader & Updater, Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 74d67ba3
+tests: make test, rivals_cell, rivals_creature, rivals_tribe, rivals_civ, rivals_space, adventure_duo, adv_editor
 switch:
 signature:
 docs:
@@ -41,8 +41,12 @@ Version comparison stopped at numeric prefixes, JSON/Atom parsing relied on naiv
 4. Restrict `parse_releases_atom()` to `<entry>` `<link ... href="..."/>` matching the expected repo prefix, and query `/releases/latest` redirect (`http_location()`) to identify the true stable default release (marking newer tags as prerelease).
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (16/16 live SPORE-lab multi-stage suite (20261210-200837, 20261210-201856), 0 faults).
 - Unit tests in `tests/updater_tests.cpp` covering SemVer prerelease ordering (`0.9.0-alpha.1 < 0.9.0-beta.1 < 0.9.0-rc1 < 0.9.0`), JSON `"body"` injection / `null` values / escaped quotes, cross-repo URL rejection, loopback-HTTP rejection on HTTPS `api_url`, and Atom `<content>` link filtering.
 - Run `make -j$(nproc) all && make -j$(nproc) test`.
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

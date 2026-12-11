@@ -1,17 +1,17 @@
 ---
 id: BUG-1765
 title: "In-Game Autoupdate: Fix g_url Data Race/UAF, Abort apply_pack After Unload/Shutdown, and Normalize Drive-Root Paths"
-status: open
+status: fixed
 kind: crash
 stage: All
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, UI, i18n, GameFixes, SporeKit, Loader & Updater, Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 74d67ba3
+tests: make test, rivals_cell, rivals_creature, rivals_tribe, rivals_civ, rivals_space, adventure_duo, adv_editor
 switch:
 signature:
 docs:
@@ -38,8 +38,12 @@ Background autoupdate threads shared `g_url` unsafely, lacked a pre-apply cancel
 3. In `game_root()`, append `L'\\'` whenever `m.size() == 2 && m[1] == L':'`, and abort `cleanup_old()` / `apply_pack()` if `game_root()` is empty.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (16/16 live SPORE-lab multi-stage suite (20261210-200837, 20261210-201856), 0 faults).
 - Unit/TSan tests for concurrent `coop.update url` + `check_work()`, `g_unloaded` abort before `apply_pack`, and `game_root()` drive-root (`D:\SporebinEP1\mods` -> `D:\`) + malformed path handling.
 - Run `make -j$(nproc) all && make -j$(nproc) test`.
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

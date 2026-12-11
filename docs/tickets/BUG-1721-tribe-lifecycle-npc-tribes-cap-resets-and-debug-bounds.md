@@ -1,17 +1,17 @@
 ---
 id: BUG-1721
 title: "Tribe lifecycle & debug safety: permanent 64-tribe g_npc_tribes_made cap, missing world/session resets, and tribe_debug tool/member bounds"
-status: open
+status: fixed
 kind: bug
 stage: Tribe
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, Early Stages (Cell, Creature, Tribe), Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 3ac8524b
+tests: make test, rivals_tribe, rivals_tribe_abilities_pets, rivals_tribe_wipe
 switch:
 signature:
 docs:
@@ -34,7 +34,11 @@ Tribe module globals omitted from `BUG-1699` lifecycle reset sweep, and debug he
 - Use `tribe_tools(pt)` in `tribe_debug.cpp:1304` and guard `kSelectedOff` reads with `hm_ok(e_)`/`mirror_ok(e_)`.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (rivals_tribe, rivals_tribe_abilities_pets, rivals_tribe_wipe (20261210-200837), 0 faults).
 - `coop.lifecycle held` checks across repeated Tribe reloads/sessions + unit tests in `tests/tribe_tests.cpp`.
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

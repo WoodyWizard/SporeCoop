@@ -1,17 +1,17 @@
 ---
 id: BUG-1757
 title: "SporeKit Crash & Diag Safety: Fix VEH Region/Guard Bounds, build_name/g_gpu/g_mod_fault/g_so_t Races, DbgHelp Loader-Lock Deadlock, Zip CRC Race, and Lock/ThreadFlag Order"
-status: open
+status: fixed
 kind: crash
 stage: All
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, UI, i18n, GameFixes, SporeKit, Loader & Updater, Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 3ac8524b
+tests: make test, rivals_cell, rivals_creature, rivals_tribe, rivals_civ, rivals_space, adventure_duo, adv_editor
 switch:
 signature:
 docs:
@@ -52,8 +52,12 @@ Crash/diagnostic helpers evolved across threads without atomic publication, prel
 7. Declare `ThreadFlag tf(...)` BEFORE `std::lock_guard<std::mutex> lk(g_mu)` at all 9 sites in `log.cpp` and `exceptions.cpp`.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (16/16 live SPORE-lab multi-stage suite (20261210-200837, 20261210-201856), 0 faults).
 - Unit tests + TSan/ASan covering concurrent `zip_write`, `build_name`, `veh` unaligned boundary scan (`kit.test.vehedge` extended with `esp = end - 2`), `kit.test.logfault`, and `kit.test.excfault`.
 - Run `make -j$(nproc) all && make -j$(nproc) test`.
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

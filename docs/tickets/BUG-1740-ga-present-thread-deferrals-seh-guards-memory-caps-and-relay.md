@@ -1,17 +1,17 @@
 ---
 id: BUG-1740
 title: "GA Hardening: Present-thread deferrals, manual SEH guard toggles, unbounded journal/editor maps & MultiBlobAssembler replay, K_RELAY/K_ED_RELAY membership & fx_mirror 16-bit serial, blob chunk pacing"
-status: open
+status: fixed
 kind: bug
 stage: Adventure
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, Late Stages (Civ, Space, Squadron, GA), Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 3ac8524b
+tests: make test, adventure_duo, adv_editor
 switch:
 signature:
 docs:
@@ -37,7 +37,11 @@ Five verified Galactic Adventures thread-safety, SEH, wire-cap, relay, and pacin
 - Drain outgoing `K_ED_BLOB_CHUNK` packets through a per-peer paced queue in `adv_editor::tick()`, superseding stale queued chunks of the same `blob_kind`.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (adventure_duo (20261210-200837); adv_editor (20261210-201856), 0 faults).
 - Unit tests in `tests/adventure_tests.cpp`, `tests/adv_editor_tests.cpp`, and `tests/fuzz_decoders.cpp` (`unit-fuzz`, `test-asan`, `test-tsan`).
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.

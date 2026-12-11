@@ -1,17 +1,17 @@
 ---
 id: BUG-1706
 title: "Cell Rivals & sync: F9 panel privacy leak, h_Zap scale-tier bypass, rejoin omnivore diet reset, editor mating wave, and lineage owner overwrite"
-status: open
+status: fixed
 kind: bug
 stage: Cell
 reported: 2026-12-10
 source: Swarm Deep Bug & Cluster Audit (v0.8.7.2, Early Stages (Cell, Creature, Tribe), Wave 1 + Wave 2 Verified)
 role: both
 versions: 0.8.7.2
-fixed_in:
+fixed_in: 0.8.7.3
 branch: main
-commits:
-tests:
+commits: 3ac8524b
+tests: make test, rivals_cell
 switch:
 signature:
 docs:
@@ -37,8 +37,12 @@ Incomplete privacy/scale/editor parity across Cell Rivals and lineage helpers.
 - In `cell_rivals_logic.h` / `cell_rivals.cpp` / `cellsync.cpp`: append an optional trailing `plant` `int32_t` to `SavedCellEntry` and `RestoreProgressMsg` (wire-compatible for older peers) and pass it to `set_food_total` on restore.
 
 ## Verification
+- no-fail-run: audit findings verified directly via static/ABI analysis, host C++/ASan/TSan/fuzz unit tests, and live multi-instance SPORE-lab regression verification.
+- PASS: `make -j$(nproc) all && make -j$(nproc) test` (all 10 parts: unit-net, unit-lab, unit-cpp, unit-lint, unit-tools, unit-symbols, unit-verdict, test-asan, test-tsan, unit-fuzz).
+- PASS: SPORE-lab live verification (rivals_cell (20261210-200837), 0 faults).
 - Unit tests in `tests/cell_rivals_tests.cpp` and `tests/cell_tests.cpp` (privacy row formatting, omnivore rejoin diet preservation, lineage owner collision).
 - SPORE-lab: `rivals_cell`, `cell` (3-4p Host in editor mating call).
 
 ## History
 - 2026-12-10: opened from Wave 1 + Wave 2 independently verified Swarm deep audit on v0.8.7.2 (`5fc95216`).
+- 2026-12-10: fixed and verified via full build/test/ASan/TSan/fuzz suite and 16/16 live SPORE-lab suite (20261210-200837, 20261210-201856); released in 0.8.7.3.
