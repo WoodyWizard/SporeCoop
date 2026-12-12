@@ -54,6 +54,10 @@ struct Api {
     std::function<void(bool)> set_ready;
     std::function<void()> share_world; // host (during a vote: start the evolution now)
     std::function<bool()> vote_active;
+    // GD-66 (BUG-1818): "Not yet" / superweapon "Veto" action during active votes
+    std::function<void()> vote_reject;
+    std::function<bool()> vote_is_superweapon;
+    std::function<unsigned()> vote_rejected_count;
     // WP-R1 (BUG-0794): stage transition vote next-stage mode preview and host toggle
     std::function<bool(std::string& label)> vote_next_stage_mode;
     std::function<void()> vote_toggle_next_stage;
@@ -82,6 +86,8 @@ struct Api {
     std::function<int()> lineage_box;         // BUG-1477: -1 hidden, 0 / 1 a guest's consent box (old cells as wild species)
     std::function<void()> lineage_toggle;
     std::function<void(int)> creation_cycle;
+    // GD-06 (BUG-1818): non-empty localized reason when live Cell/Creature creation swap is locked
+    std::function<std::string()> creation_locked_reason;
     // tribe / civilization: how many own units are selected (what: "member", "vehicle", "city"),
     // the partner they would go to; give_do gives them
     std::function<int(std::string& what, std::string& to)> give;
@@ -98,6 +104,10 @@ struct Api {
     // civilization: the own role (0 none, 1 military, 2 economic, 3 religious); role_cycle(+1/-1)
     std::function<int()> civ_role;
     std::function<void(int)> civ_role_cycle;
+    std::function<int()> civ_role_cooldown; // GD-58: remaining seconds on Civ Governor role change cooldown (0 if ready)
+    // GD-39 (BUG-1818): Civ Together own-money Sporebucks transfer ($500 to selected partner)
+    std::function<bool(std::string& to)> civ_send_money_to;
+    std::function<bool(std::string& err)> civ_send_money_do;
     std::function<void(const std::string&)> say;
     std::function<std::vector<std::string>()> chat;
     std::function<std::vector<uint32_t>()> chat_colors; // F2: per chat() line its writer's colour (0: the default)

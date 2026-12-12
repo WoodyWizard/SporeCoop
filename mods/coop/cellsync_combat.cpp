@@ -12,6 +12,9 @@ bool is_pvp_puppet_damageable(uint8_t* c);
 bool mirror_cloud_owner(uint32_t hidx, uint8_t* out_owner);
 void rivals_report_pvp_kill(uint8_t killer, const net::Vec3& pos, float scale, int victim_level);
 void rivals_hint_declare_war(int target_id);
+bool rivals_wscale_puppet_unsafe(uint8_t* pup);
+bool rivals_peer_scale_diverged(uint8_t peer_id, float peer_scale_override = 0.f);
+void note_avatar_hurt();
 extern int g_local_loot_depth;
 bool is_recent_goldie(uint8_t* c, uint32_t idx);
 void note_guest_local_break(uint8_t* c);
@@ -151,7 +154,6 @@ static void poison_step(uint8_t* cell, float dt) // custom convention: ESI = cel
 static bool g_fix_ko_no_poison = true;
 COOP_FIX("cell.ko_no_poison", "BUG-0799", g_fix_ko_no_poison, "cell: a knocked-out cell makes no poison clouds (they hurt and killed creatures for its owner while it was down)");
 bool guest_knocked_out(uint32_t from);
-extern bool rivals_wscale_puppet_unsafe(uint8_t* pup);
 void puppet_poison(float dt)
 {
     uint8_t* g = G();
@@ -272,6 +274,8 @@ bool is_pvp_puppet_damageable(uint8_t* c)
         return false;
     if (!can_pvp_hurt(owner))
         return false;
+    if (rivals_wscale_puppet_unsafe(c))
+        return false; // BUG-1807 (GD-05): symmetric scale-divergence block on both Host and Guest
     if (!rivals_active()) {
         auto ko = g_ko.find(owner);
         if (ko != g_ko.end() && ko->second.state == KO_OUT)
@@ -450,8 +454,12 @@ void SK_CDECL h_Zap(uint8_t* att, uint32_t a2, uint32_t* first)
     }
     bool track_mirrors = g_fix_electric && in_cell() && is_guest() && att && att == avatar();
     bool track_puppets = can_pvp_any() && in_cell() && att && att == avatar() && C.puppets;
+    uint8_t* av_before = (in_cell() && att && att != avatar()) ? avatar() : nullptr;
+    int av_hp_before = av_before ? F<int>(av_before, kHp) : 0;
     if (!track_mirrors && !track_puppets) {
         o_Zap(att, a2, first);
+        if (av_before && avatar() == av_before && F<int>(av_before, kHp) < av_hp_before)
+            note_avatar_hurt(); // BUG-1807 (GD-25): NPC electric attack resets proximity regen combat timer
         return;
     }
     // the mirrors near us and their hp before the attack (it reaches up to 32 cells in a chain)
@@ -482,6 +490,8 @@ void SK_CDECL h_Zap(uint8_t* att, uint32_t a2, uint32_t* first)
         }
     }
     o_Zap(att, a2, first);
+    if (av_before && avatar() == av_before && F<int>(av_before, kHp) < av_hp_before)
+        note_avatar_hurt(); // BUG-1807 (GD-25)
     for (auto& [c, hp] : around) {
         int lost = hp - F<int>(c, kHp);
         if (lost <= 0)
@@ -628,6 +638,12 @@ bool SK_CDECL h_DamageCell(uint8_t* victim, uint8_t* attacker, const float* dir,
             bool together_allow = !g_fix_partner_poison || players_hurt_each_other();
             bool allow_poison = cell_rivals_logic::allow_poison_cloud_pvp(
                 rivals_active(), my_id, has_owner, cloud_owner, war_with_owner, can_pvp_any(), together_allow);
+            // BUG-1807 (GD-05): block lingering rival poison clouds across diverged growth tiers
+            if (allow_poison && rivals_active() && has_owner && rivals::valid_player(cloud_owner) &&
+                cloud_owner != my_id && rivals_peer_scale_diverged(cloud_owner)) {
+                g_n.partner_poison_refused++;
+                return false;
+            }
             if (!allow_poison) {
                 if (has_owner && cloud_owner == my_id && g_fix_own_cloud)
                     g_own_cloud_refused++;
@@ -666,6 +682,8 @@ bool SK_CDECL h_DamageCell(uint8_t* victim, uint8_t* attacker, const float* dir,
         int death_lvl = F<int>(victim, kLevel);
         bool r = o_DamageCell(victim, attacker, dir, type, x, dt);
         int lost = before - F<int>(victim, kHp);
+        if (lost > 0)
+            note_avatar_hurt(); // BUG-1807 (GD-25): reset proximity regen combat timer
         if (lost > 0 && !g_downed) {
             g_n.bites_taken++;
             g_n.damage_taken += lost;
@@ -765,17 +783,20 @@ static void chunk(Chunk_t orig, uint32_t eater, uint32_t victim, uint32_t a, uin
     }
     int before = victim == avatar_idx() ? F<int>(v, kHp) : 0;
     orig(eater, victim, a, b, dt);
-    if (victim == avatar_idx() && F<int>(v, kHp) < before && !g_downed) {
-        g_n.bites_taken++;
-        g_n.damage_taken += before - F<int>(v, kHp);
-        if (is_guest()) { // a mirror bit a chunk off us: the host's NPC rests after it (as for a bite)
-            auto at = g_host_of.find(eater);
-            if (at != g_host_of.end()) {
-                g_n.chunks_taken++;
-                net::Writer w;
-                w.u32(at->second);
-                C.sess->send_reliable_to(0, net::MSG_CELL_BITTEN, w);
-                g_n.bitten_sent++;
+    if (victim == avatar_idx() && F<int>(v, kHp) < before) {
+        note_avatar_hurt(); // BUG-1807 (GD-25): reset proximity regen combat timer
+        if (!g_downed) {
+            g_n.bites_taken++;
+            g_n.damage_taken += before - F<int>(v, kHp);
+            if (is_guest()) { // a mirror bit a chunk off us: the host's NPC rests after it (as for a bite)
+                auto at = g_host_of.find(eater);
+                if (at != g_host_of.end()) {
+                    g_n.chunks_taken++;
+                    net::Writer w;
+                    w.u32(at->second);
+                    C.sess->send_reliable_to(0, net::MSG_CELL_BITTEN, w);
+                    g_n.bitten_sent++;
+                }
             }
         }
     }

@@ -43,6 +43,7 @@
 #include "net/validate.h"
 #include "own_world.h"
 #include "rivals.h"
+#include "settings.h"
 #include "space_logic.h"
 #include "space_ext.h"
 #include "space_map.h"
@@ -396,14 +397,32 @@ static void drop_props(const std::string& a, const std::string& b)
                         g_props_names.end());
 }
 
+// GD-16 (BUG-1815): Hide and reject legacy Space rivalry A_RIVALS/A_ALLIES switches whenever
+// unified Rivals manages Space or Space stage mode is locked mid-session.
+static bool mode_switch_locked()
+{
+    if (!rivals::enabled())
+        return false;
+    bool sp_riv = rivals::stage_is_rivals(rivals::Stage::Space);
+    bool mid_lock = rivals::stage_locked_mid_session(rivals::Stage::Space, rivals::current_stage(), settings::started());
+    return spacerivals::legacy_rivalry_mode_switch_blocked(true, sp_riv, mid_lock);
+}
+
 // one player's request (the host's own ones too); "" = done, else why not
-static std::string host_apply(uint8_t action, uint8_t origin, uint8_t target, bool defer_broadcast = false)
+static std::string host_apply(uint8_t action, uint8_t origin, uint8_t target, bool defer_broadcast = false,
+                              bool force = false)
 {
     if (!spaceext::is_host())
         return "not the host";
     if (action == A_RIVALS || action == A_ALLIES) {
         if (origin != 0)
             return "only the host switches the mode";
+        if (!g_in_rivals_sync) {
+            if (rivals::enabled() && rivals::stage_is_rivals(rivals::Stage::Space))
+                return "managed by Rivals mode";
+            if (!force && mode_switch_locked())
+                return "locked while session is running";
+        }
         if ((action == A_RIVALS) == spaceext::rivals())
             return "already in that mode";
         int* m = money_ptr();
@@ -557,7 +576,7 @@ static std::string host_apply(uint8_t action, uint8_t origin, uint8_t target, bo
 }
 
 // a button or a command: the host applies it, a guest asks the host
-static std::string request(uint8_t action, uint8_t target)
+static std::string request(uint8_t action, uint8_t target, bool force = false)
 {
     if (!spaceext::connected())
         return "not connected";
@@ -577,7 +596,7 @@ static std::string request(uint8_t action, uint8_t target)
                                                                                   : rivals::RelAction::DeclareWar);
     }
     if (spaceext::is_host())
-        return host_apply(action, 0, target);
+        return host_apply(action, 0, target, false, force);
     wire::space_rivalry::Req m;
     m.action = action;
     m.target = target;
@@ -1271,13 +1290,16 @@ static std::vector<spaceext::Row> rows()
     mode.text = riv ? spaceext::tr("Mode: Rivals (own empires and budgets)", "Режим: соперники (свои империи и бюджеты)")
                     : spaceext::tr("Mode: Allies (one empire, shared money)", "Режим: союзники (одна империя, общие деньги)");
     if (spaceext::is_host()) {
-        mode.button = riv ? spaceext::tr("Switch to allies", "Стать союзниками") : spaceext::tr("Switch to rivals", "Стать соперниками");
-        uint8_t a = riv ? A_ALLIES : A_RIVALS;
-        mode.on_click = [a] {
-            std::string e = request(a, 0);
-            if (!e.empty())
-                spaceext::notice(spaceext::tr("can't switch: ", "нельзя переключить: ") + e);
-        };
+        if (!mode_switch_locked()) {
+            mode.button = riv ? spaceext::tr("Switch to allies", "Стать союзниками")
+                              : spaceext::tr("Switch to rivals", "Стать соперниками");
+            uint8_t a = riv ? A_ALLIES : A_RIVALS;
+            mode.on_click = [a] {
+                std::string e = request(a, 0);
+                if (!e.empty())
+                    spaceext::notice(spaceext::tr("can't switch: ", "нельзя переключить: ") + e);
+            };
+        }
     } else
         mode.text += spaceext::tr(", the host decides", ", решает хозяин");
     mode.color = riv ? 0xFFFFB040 : 0;
@@ -1394,7 +1416,7 @@ static std::string debug(const std::vector<std::string>& a)
     auto id = [&](size_t i) { return (uint8_t)(a.size() > i ? atoi(a[i].c_str()) : 0); };
     std::string e;
     if (a[0] == "mode" && a.size() > 1)
-        e = request(a[1] == "rivals" ? A_RIVALS : A_ALLIES, 0);
+        e = request(a[1] == "rivals" ? A_RIVALS : A_ALLIES, 0, true);
     else if (a[0] == "ally")
         e = request(A_PROPOSE_ALLY, id(1));
     else if (a[0] == "accept")

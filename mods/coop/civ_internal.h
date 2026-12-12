@@ -220,6 +220,7 @@ struct Boost {
     float orig;
     double until;
     uint32_t pol = 0; // the vehicle's nation when it was boosted (BUG-0773: restore only on that vehicle)
+    float mult = 1.5f; // GD-60: 1.5x for teammates/shared capital, 1.25x for defending city owner's own vehicles
 };
 struct KeptCity {
     net::Vec3 pos;
@@ -696,4 +697,18 @@ void ff_host_tick(double now);
 void ff_deal_vehicle_hit(void* target_veh, void* attacker_veh, float dmg);
 void ff_deal_hall_hit(void* hall, void* attacker_veh, float dmg);
 std::string ff_status();
+// GD-39 / GD-59: internal cross-TU helpers within civ
+std::vector<net::Vec3> player_spice_positions(uint32_t pol);
+int together_reserved_slots(void* civ, int purpose, int raw_slots_left, uint8_t buyer);
+extern bool g_in_host_buy;
 } // namespace civ
+
+namespace civ_wallet {
+bool host_paying_as();
+double host_windfall(void* civ, double gain);
+} // namespace civ_wallet
+
+namespace civ_rivals {
+void note_vehicle_spawned(void* city);
+bool is_city_sw_fx_protected(void* city, uint32_t attacker_pol);
+} // namespace civ_rivals

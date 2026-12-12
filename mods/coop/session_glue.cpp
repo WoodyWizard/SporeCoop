@@ -985,6 +985,8 @@ bool has_session_password()
     return net::g_fix.session_password && !g_sess.password.empty();
 }
 
+static bool role_change_allowed(uint8_t pid, uint8_t cur_role, double now, int* rem_secs_out = nullptr);
+
 void setup_callbacks()
 {
     net::g_spawn_thread = spawn_pinned;
@@ -1241,34 +1243,80 @@ void setup_callbacks()
         }
         case net::Route::DnaAdd: {
             float d = r.f32();
+            uint8_t flags = r.ok() && r.left() >= 1 ? r.u8() : kDnaAddNormal;
             if (own_progress::active()) { // BUG-1469: a guest's DNA is its own (a stray forward is not the party's)
                 g_own_totals_ignored++;
                 return;
             }
             auto add = dna_route::host_add(game::avatar() != nullptr, g_away_dna_fix);
-            if (r.ok() && d > 0 && d < 10000 && add == dna_route::Add::Pay) {
-                dna_host_gain({dna_ledger::Cause::Earned, from, d}, game::dna());
-                game::dna_add_raw(d);
-                feed(g_sess.name_of(from) + i18n::tr(" earned ", " получил(а) ") + std::to_string((int)d) +
-                     i18n::tr(" DNA", " ДНК"));
+            if (r.ok() && flags == kDnaAddRefund && d > 0 && d <= 10000.f) {
+                // GD-51 (BUG-1817): Guest own-editor part removal/downgrade refund: spendable DNA only, no bar advance.
+                if (dna_own_wallet(from, net::Family::creature)) {
+                    dna_own_spend(from, d);
+                } else {
+                    float rem = d;
+                    if (g_dna_spend_owed < 0.f) {
+                        float offset = std::min(rem, -g_dna_spend_owed);
+                        g_dna_spend_owed += offset;
+                        rem -= offset;
+                        if (g_dna_spend_owed > -0.5f)
+                            g_dna_spend_owed = 0.f;
+                    }
+                    if (rem > 0.5f) {
+                        if (add == dna_route::Add::Pay) {
+                            dna_host_gain({dna_ledger::Cause::Earned, from, rem}, game::dna());
+                            game::dna_set_raw(std::min(std::max(0.f, game::dna()) + rem, 100000.f));
+                        } else if (add == dna_route::Add::Owe && g_dna_owed < 100000.f) {
+                            if (g_dna_owed <= 0.f)
+                                g_dna_owed_world = g_stage_world;
+                            g_dna_owed += rem;
+                        }
+                    }
+                }
+                return;
+            }
+            if (r.ok() && d > 0 && d < 10000) {
+                // GD-09 (BUG-1817): clamp per-message burst to 300 DNA and pace Host-away returns via dna_pace_gain.
+                if (d > 300.f)
+                    d = 300.f;
+                if (flags == kDnaAddSoloAway)
+                    d = dna_pace_gain(d);
+                if (add == dna_route::Add::Pay && d > 0.f) {
+                    dna_host_gain({dna_ledger::Cause::Earned, from, d}, game::dna());
+                    game::dna_add_raw(d);
+                    feed(g_sess.name_of(from) + i18n::tr(" earned ", " получил(а) ") + std::to_string((int)d) +
+                         i18n::tr(" DNA", " ДНК"));
+                } else if (add == dna_route::Add::Owe && d > 0.f && g_dna_owed < 100000) {
+                    trace::line("dna", "from %u +%.0f kept as owed (no own creature now)", from, d);
+                    if (g_dna_owed <= 0)
+                        g_dna_owed_world = g_stage_world; // BUG-0233: paid only into this world
+                    g_dna_owed += d; // in an editor or a load: paid when our creature is back
+                }
             } else if (r.ok() && d < 0 && d > -100000) { // BUG-0466: a guest's own spend
                 g_dna_spends_got++;
                 if (dna_own_wallet(from, net::Family::creature)) // WP-D (BUG-1291): its own DNA only, the host's game untouched
                     dna_own_spend(from, d);
                 else if (add == dna_route::Add::Pay) {
-                    float dd = std::max(d, -game::dna()); // the total never goes below 0
-                    dna_host_gain({dna_ledger::Cause::Earned, from, dd}, game::dna());
-                    game::dna_add_raw(dd);
+                    float avail = std::max(0.f, game::dna());
+                    float dd = std::max(d, -avail); // the total never goes below 0
+                    if (dd < 0.f) {
+                        dna_host_gain({dna_ledger::Cause::Earned, from, dd}, game::dna());
+                        game::dna_add_raw(dd);
+                    }
+                    // GD-28 (BUG-1817): carry unpaid shared-pool shortfall into g_dna_spend_owed instead of forgiving it.
+                    float shortfall = d - dd;
+                    if (shortfall < -0.5f && settings::get(settings::kSharedDna) == 1) {
+                        if (g_dna_spend_owed >= 0.f)
+                            g_dna_spend_owed_world = g_stage_world;
+                        g_dna_spend_owed += shortfall;
+                        LOG("dna: shared-pool shortfall %.0f from %s carried as debt (owed=%.0f, GD-28)", shortfall,
+                            g_sess.name_of(from).c_str(), g_dna_spend_owed);
+                    }
                 } else {
                     if (g_dna_spend_owed >= 0)
                         g_dna_spend_owed_world = g_stage_world; // BUG-1506: taken off only in this world
                     g_dna_spend_owed += d; // in an editor or a load: taken off when our creature is back
                 }
-            } else if (r.ok() && d > 0 && d < 10000 && add == dna_route::Add::Owe && g_dna_owed < 100000) {
-                trace::line("dna", "from %u +%.0f kept as owed (no own creature now)", from, d);
-                if (g_dna_owed <= 0)
-                    g_dna_owed_world = g_stage_world; // BUG-0233: paid only into this world
-                g_dna_owed += d; // in an editor or a load: paid when our creature is back
             }
             return;
         }
@@ -1353,6 +1401,8 @@ void setup_callbacks()
             g_vote.active = on;
             g_vote.left = left;
             g_vote.text = text;
+            g_vote_is_action_remote = on && (flags & kVoteAction) != 0;
+            g_vote_is_sw_remote = on && (flags & kVoteSuperweapon) != 0;
             if (started || ended)
                 trace::line("vote", "%s by the host: '%s' editor=%s%s", started ? "started" : "ended", text.c_str(),
                             trace::hex(editor).c_str(),
@@ -1383,14 +1433,26 @@ void setup_callbacks()
         case net::Route::Role: {
             uint8_t role = r.u8();
             if (r.ok() && role < 4) {
-                g_roles[from] = role;
-                g_lobby_dirty = true;
+                uint8_t cur = g_roles.count(from) ? g_roles[from] : 0;
+                if (role != cur) {
+                    int rem = 0;
+                    if (!role_change_allowed(from, cur, H ? H->time_seconds() : 0.0, &rem)) {
+                        g_lobby_dirty = true; // GD-58: enforce 120 s cooldown on Host too
+                        return;
+                    }
+                    g_roles[from] = role;
+                    g_lobby_dirty = true;
+                }
             }
             return;
         }
         case net::Route::Ready: {
             uint8_t on = r.u8();
             if (r.ok()) {
+                if (on == 2) {
+                    handle_vote_reject(from);
+                    return;
+                }
                 g_ready[from] = on != 0;
                 g_lobby_dirty = true;
                 trace::line("vote", "player %u ready=%d received (vote %s)", from, (int)on, g_vote.active ? "on" : "off");
@@ -1594,10 +1656,56 @@ void setup_callbacks()
 // ---------------- actions (commands and UI) ----------------
 uint16_t default_port() { return (uint16_t)(net::kDefaultPort + H->instance_id() - 1); }
 
+// GD-58 (BUG-1817): 120 s per-player Civ Governor role change cooldown (with free first selection
+// from role 0 + 4 s arrow-cycling grace so < > UI arrows reach economic/religious in one pick).
+struct RoleCooldownEntry {
+    bool picked = false;
+    double window_start = -1000.0;
+};
+static constexpr double kRoleCooldownSecs = 120.0;
+static constexpr double kRoleCycleGraceSecs = 4.0;
+static std::map<uint8_t, RoleCooldownEntry> g_role_cd;
+
+static bool role_change_allowed(uint8_t pid, uint8_t cur_role, double now, int* rem_secs_out)
+{
+    if (rem_secs_out)
+        *rem_secs_out = 0;
+    auto& e = g_role_cd[pid];
+    if (!e.picked && cur_role == 0) {
+        e.picked = true;
+        e.window_start = now;
+        return true;
+    }
+    double elapsed = now - e.window_start;
+    if (elapsed >= 0.0 && elapsed <= kRoleCycleGraceSecs)
+        return true;
+    if (elapsed >= 0.0 && elapsed < kRoleCooldownSecs) {
+        if (rem_secs_out)
+            *rem_secs_out = std::max(1, (int)std::ceil(kRoleCooldownSecs - elapsed));
+        return false;
+    }
+    e.picked = true;
+    e.window_start = now;
+    return true;
+}
+
+int role_cooldown_left()
+{
+    uint8_t me = g_sess.my_id();
+    auto it = g_role_cd.find(me);
+    if (it == g_role_cd.end() || !it->second.picked)
+        return 0;
+    double elapsed = (H ? H->time_seconds() : 0.0) - it->second.window_start;
+    if (elapsed <= kRoleCycleGraceSecs || elapsed >= kRoleCooldownSecs)
+        return 0;
+    return std::max(1, (int)std::ceil(kRoleCooldownSecs - elapsed));
+}
+
 void reset_lobby()
 {
     if (g_role_fix)
         g_roles.clear(); // a new session starts with no roles (BUG-0064)
+    g_role_cd.clear();
     g_ready.clear();
     g_lobby_rtt.clear();
     g_chat.clear();
@@ -1671,7 +1779,20 @@ void set_role(uint8_t role)
     // BUG-1680: Together Civ governor roles are disabled in Civ Rivals
     if (g_mode == modes::kCiv && rivals::stage_is_rivals(rivals::Stage::Civ))
         return;
-    g_roles[g_sess.my_id()] = role;
+    const uint8_t me = g_sess.my_id();
+    const uint8_t cur = g_roles.count(me) ? g_roles[me] : 0;
+    if (role == cur)
+        return;
+    // GD-58 (BUG-1817): 120 s per-player Civ Governor role change cooldown (free first selection from 0).
+    int rem = 0;
+    if (!role_change_allowed(me, cur, H ? H->time_seconds() : 0.0, &rem)) {
+        char buf[128];
+        snprintf(buf, sizeof buf, i18n::tr("Governor role change on cooldown (%d s)", "Смена роли губернатора на перезарядке (%d с)"),
+                 rem);
+        feed(buf);
+        return;
+    }
+    g_roles[me] = role;
     if (g_sess.role() == net::Role::Client) {
         net::Writer w;
         w.u8(role);

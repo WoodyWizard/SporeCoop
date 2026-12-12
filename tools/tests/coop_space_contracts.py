@@ -169,7 +169,7 @@ def main():
             ck('have' in sp(c, 'contracts tool', tool), f'{who}: the reward tool {sp(c, "contracts tool", tool)}')
     ck('Contract done' in sp(guest, 'contracts notices'), 'the guest was told')
 
-    # ---- 2. the joint survey: "Jump there" by real clicks ----
+    # ---- 2. the joint survey: GD-45 removes free "Jump there" teleport; fly via normal drive ----
     # the armada's end gives badge points: their panel ("2 badge points" + OK) takes the mouse, the
     # co-op window's buttons do not get clicks while it is up (docs/known-issues.md): Enter closes it
     for ui, c in ((uh, host), (ug, guest)):
@@ -189,8 +189,13 @@ def main():
     for k, (sid, name) in enumerate(targets):
         if k == 0:
             shot(host, 'contracts_survey.png')
-        for ui, c in ((uh, host), (ug, guest)):
-            ck(click_row(ui, c, name, 'Jump there'), f'{ui.who}: a click on "Jump there" ({name})')
+            h_rows = rows(host)
+            ck(any(name in t and '(fly there)' in t and b == '' for _, t, b in h_rows)
+               and row_with(host, name, 'Jump there') < 0,
+               f'GD-45: survey row shows "(fly there)" with no free "Jump there" teleport ({h_rows})')
+        for who, c in (('host', host), ('guest', guest)):
+            r_jmp = sp(c, 'jumpto', sid)
+            ck('jumping' in r_jmp or 'already' in r_jmp, f'{who}: flew to survey star {name} ({r_jmp.strip()})')
         ok = wait(lambda: int(st(host)['targets'].split('/')[0]) > k, 45)
         ck(ok, f'both at {name}: surveyed ({st(host)["targets"]})')
     ok = wait(lambda: st(host)['state'] == 'done' and st(guest)['state'] == 'done', 15)

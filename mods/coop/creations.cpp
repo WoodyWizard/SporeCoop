@@ -3,6 +3,7 @@
 #include "captain_logic.h"
 #include "cellsync.h"
 #include "gamefixes.h"
+#include "i18n.h"
 #include "lineage_cells.h"
 #include "savestrip.h"
 #include "share_logic.h"
@@ -5010,6 +5011,101 @@ void choose(Kind k, const Key& key)
     g_last_check = 0; // share now
 }
 
+// GD-06 (BUG-1817): prevent live F9 Sporepedia hot-swapping in active Cell/Creature gameplay to creations
+// whose part DNA cost or ability tier bypasses earned progress / starter tier.
+static bool g_live_swap_guard_fix = true;
+COOP_FIX("creations.live_swap_guard", "BUG-1817", g_live_swap_guard_fix,
+         "cell, creature: block live F9 hot-swapping to creations that bypass earned DNA or starter part tier");
+
+struct PartSummary {
+    int total_cost = 0;
+    int max_abil = 0;
+    bool has_outfit = false;
+    bool ok = false;
+};
+static std::map<std::pair<int, uint32_t>, PartSummary> g_part_summary_cache;
+
+static PartSummary creation_part_summary(Kind k, const Key& key)
+{
+    PartSummary out;
+    if (!key.instance || (k != kCell && k != kCreature))
+        return out;
+    auto ck = std::make_pair((int)k, key.instance);
+    if (auto it = g_part_summary_cache.find(ck); it != g_part_summary_cache.end())
+        return it->second;
+    if (!g_es_ok)
+        g_es_ok = load_editor_saves(g_es);
+    if (g_es_ok) {
+        if (const dbpf::Entry* be = g_es.find({key.instance, kBem, kInfo[k].group})) {
+            std::vector<uint8_t> bem;
+            if (g_es.read(*be, bem)) {
+                uint32_t grp = k == kCell ? kCellPartGroup : kPartGroup;
+                auto refs = model_part_refs(bem, grp);
+                if (k == kCreature && !model_part_refs(bem, 0x40636000u).empty())
+                    out.has_outfit = true;
+                for (const auto& ref : refs) {
+                    auto pk = std::make_pair(grp, ref.id);
+                    auto dit = g_part_desc_cache.find(pk);
+                    if (dit == g_part_desc_cache.end()) {
+                        std::vector<uint8_t> d;
+                        if (!part_prop_bytes(ref.id, grp, d) || d.size() > 16384)
+                            d.clear();
+                        while (g_part_desc_cache.size() >= kPartDescCacheMax)
+                            g_part_desc_cache.erase(g_part_desc_cache.begin());
+                        dit = g_part_desc_cache.emplace(pk, std::move(d)).first;
+                    }
+                    if (dit->second.empty())
+                        continue;
+                    partprops::Part p;
+                    if (!partprops::parse(dit->second.data(), dit->second.size(), ref.id, p))
+                        continue;
+                    out.ok = true;
+                    if (p.cost > 0 && p.cost != partprops::kNone)
+                        out.total_cost += p.cost;
+                    for (const auto& [aid, lv] : p.abil) {
+                        (void)aid;
+                        if (lv > out.max_abil)
+                            out.max_abil = lv;
+                    }
+                }
+            }
+        }
+    }
+    while (g_part_summary_cache.size() >= 512)
+        g_part_summary_cache.erase(g_part_summary_cache.begin());
+    g_part_summary_cache[ck] = out;
+    return out;
+}
+
+static bool creation_exceeds_live_tier(Kind k, const Key& key)
+{
+    if (!g_live_swap_guard_fix || !key.instance)
+        return false; // Key{} (world's own) is always allowed
+    uint32_t m = game::mode_id();
+    if (k == kCell && m == modes::kCell) {
+        PartSummary ps = creation_part_summary(k, key);
+        if (!ps.ok)
+            return false;
+        int budget_cap = std::max(100, cellsync::editor_budget() + 50);
+        int food = 0;
+        bool starter = !cellsync::food_total(food) || food <= 0;
+        return ps.total_cost > budget_cap || (starter && ps.max_abil > 2);
+    }
+    if (k == kCreature && m == modes::kCreature) {
+        PartSummary ps = creation_part_summary(k, key);
+        if (!ps.ok)
+            return false;
+        if (ps.has_outfit)
+            return true;
+        int brain = game::brain_level();
+        float cur_dna = std::isfinite(game::dna()) ? std::max(0.f, game::dna()) : 0.f;
+        float cur_bar = std::isfinite(game::evolution_bar()) ? std::max(0.f, game::evolution_bar()) : 0.f;
+        int budget_cap = std::max(150, (int)(cur_dna + cur_bar) + 100);
+        return ps.total_cost > budget_cap || (brain <= 0 && ps.max_abil > 2);
+    }
+    return false;
+}
+
 void cycle(Kind k, int dir)
 {
     if (k != kUfo && one_creature() && C.sess && C.sess->role() == net::Role::Client) {
@@ -5019,6 +5115,9 @@ void cycle(Kind k, int dir)
     }
     g_late_cycled = H->time_seconds(); // BUG-1289: the row stays a while after a click
     auto opts = options(k);
+    const uint32_t m = game::mode_id();
+    const bool check_tier = g_live_swap_guard_fix && C.sess && C.sess->connected() &&
+                            ((k == kCell && m == modes::kCell) || (k == kCreature && m == modes::kCreature));
     // BUG-0278: "the world's own" (the host's creature) is one of the choices: a guest can go back
     // to it from a creature of its own
     if (C.sess && C.sess->role() == net::Role::Client && k != kUfo && !opts.empty()) {
@@ -5031,8 +5130,17 @@ void cycle(Kind k, int dir)
         for (int j = 1; j < (int)ring.size(); j++)
             if (!world && ring[j] == cur.key)
                 i = j;
-        i = ((i + dir) % (int)ring.size() + (int)ring.size()) % (int)ring.size();
-        choose(k, ring[i]);
+        int n = (int)ring.size();
+        for (int step = 0; step < n; step++) {
+            i = ((i + dir) % n + n) % n;
+            if (!check_tier || !creation_exceeds_live_tier(k, ring[i])) {
+                choose(k, ring[i]);
+                return;
+            }
+        }
+        if (C.feed)
+            C.feed(i18n::tr("Creation locked: parts exceed your current stage tier (evolve at your nest)",
+                            "Существо заблокировано: детали превышают текущий уровень этапа (эволюционируйте у гнезда)"));
         return;
     }
     if (opts.empty())
@@ -5042,8 +5150,17 @@ void cycle(Kind k, int dir)
     for (int j = 0; j < (int)opts.size(); j++)
         if (opts[j].key == cur.key)
             i = j;
-    i = ((i + dir) % (int)opts.size() + (int)opts.size()) % (int)opts.size();
-    choose(k, opts[i].key);
+    int n = (int)opts.size();
+    for (int step = 0; step < n; step++) {
+        i = ((i + dir) % n + n) % n;
+        if (!check_tier || !creation_exceeds_live_tier(k, opts[i].key)) {
+            choose(k, opts[i].key);
+            return;
+        }
+    }
+    if (C.feed)
+        C.feed(i18n::tr("Creation locked: parts exceed your current stage tier (evolve at your nest)",
+                        "Существо заблокировано: детали превышают текущий уровень этапа (эволюционируйте у гнезда)"));
 }
 
 std::string status()

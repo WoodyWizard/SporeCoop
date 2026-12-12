@@ -178,7 +178,9 @@ struct Stray {
 };
 static constexpr double kSoloAwait = 5.0;
 constexpr double kOfferSeconds = 90.0;
-constexpr uint8_t kVoteOffer = 1; // MSG_VOTE flags: an evolve offer, not a vote (sent with active = 0: older guests ignore it)
+constexpr uint8_t kVoteOffer = 1;       // MSG_VOTE flags: an evolve offer, not a vote (sent with active = 0: older guests ignore it)
+constexpr uint8_t kVoteAction = 2;      // GD-66 (BUG-1817): action vote (stage switch / superweapon)
+constexpr uint8_t kVoteSuperweapon = 4; // GD-15 (BUG-1817): fail-closed Civ superweapon vote (veto or timeout cancels)
 using BlockingErrors_t = uint32_t*(SK_THISCALL*)(void*, uint32_t*, void*, void*, int);
 // BUG-0315: the Cell stage's switch to Creature (0xE62440: ends the cinematics, CreatureStart_FromCell, the mode
 // switch to 0x1654C01, the fade effect), reached from cCellModeStrategy::HandleMessage 0x47C1D19 (History's check)
@@ -377,6 +379,14 @@ void dna_spend_note(float d);
 void dna_spend_resync();
 void dna_spend_sample();
 void dna_spend_tick(double now);
+// GD-06 (BUG-1817): non-empty localized reason when live F9 Cell/Creature Sporepedia hot-swap is locked.
+std::string creation_pick_locked_reason();
+// GD-09 / GD-51 (BUG-1817): optional trailing flags byte on MSG_DNA_ADD (backwards-compatible with 4-byte peers).
+constexpr uint8_t kDnaAddNormal = 0;
+constexpr uint8_t kDnaAddSoloAway = 1; // Guest returning from Host-away: Host paces via dna_pace_gain and clamps <= 300
+constexpr uint8_t kDnaAddRefund = 2;   // Guest own-editor part removal refund: spendable DNA only, no bar advance
+// GD-58 (BUG-1817): remaining seconds on local Civ Governor role change cooldown (0 if ready).
+int role_cooldown_left();
 // WP-D (BUG-1291): own DNA per player (dna_own.h)
 extern bool g_own_dna_fix, g_dna_bar_set_fix, g_own_dna_store_fix, g_bar_setback_fix;
 extern dna_own::Book g_book;
@@ -476,7 +486,10 @@ extern unsigned g_switch_held;
 extern unsigned g_switch_votes;
 extern unsigned g_vote_actions_run;
 extern unsigned g_vote_actions_waited;
+extern unsigned g_vote_rejected;
 extern unsigned g_votes_dropped;
+extern bool g_vote_is_action_remote;
+extern bool g_vote_is_sw_remote;
 extern void* g_creature_game;
 extern void* g_submit_later;
 ReqImage req_image(void* req);
@@ -486,7 +499,13 @@ bool SK_THISCALL h_StageMsg(void* self, uint32_t id, void* msg);
 bool design_stage(uint32_t m);
 bool host_creature_mode();
 bool evolve_own_text(uint32_t to); // BUG-1258: the host's evolution notice names its own creature (Creature, not one creature)
-bool start_action_vote(const std::string& text, const std::string& done, std::function<void()> action);
+void set_next_vote_initiator(uint8_t pid);
+bool start_action_vote(const std::string& text, const std::string& done, std::function<void()> action, uint8_t initiator = 0);
+void broadcast_vote();
+void vote_reject();
+void handle_vote_reject(uint8_t from);
+bool vote_is_action();
+bool vote_is_superweapon();
 bool tribe_civ_editor(uint32_t id);
 std::string tribe_end_line(bool set, uint32_t archetype); // tests (BUG-1280): coop.vote tribeend
 bool tribe_graduating();

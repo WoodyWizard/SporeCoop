@@ -91,6 +91,7 @@ float scale_now(); // BUG-0606: the own game's world scale G+0x514C in Cell (syn
 extern unsigned g_partner_scaled; // tests (BUG-1512, coop.cpp partners()): partner poses converted to our world scale
 bool rivals_active(); // WP-R2 (BUG-1546): Cell stage Rivals mode is active on this connected session
 bool downed();        // BUG-1685: local player is currently Knocked Out in Cell stage
+int ko_cooldown_seconds(); // GD-69: remaining seconds on local Cell KO rescue cooldown (0 if ready)
 bool borrow_active(); // true while `coop.pool borrow <part>` has temporarily swapped/grafted the avatar cell model
 void set_special_res_sym(uintptr_t addr); // BUG-1705 (CELL-01): wire SporeCoop::Cell_GetSpecialRes (0x00E4CC90)
 

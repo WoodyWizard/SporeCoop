@@ -13,4 +13,7 @@ bool host_stands();
 // BUG-1577: current frame's classified local UI pause bits (busy_model::kWhyPauseMenu / kWhyModal / kWhySporepedia),
 // independent of core.host_busy so automatic world-share saves wait while the pause menu or an exit dialog is open.
 uint16_t local_ui_pause_why();
+// GD-03 (BUG-1817): true while Host's Civ City Planner pause is actively holding Civ gameplay
+// (on Host while City Planner is open within the Rivals pause budget; on Guest while civ_planner_wait is active).
+bool civ_planner_holding();
 } // namespace host_busy

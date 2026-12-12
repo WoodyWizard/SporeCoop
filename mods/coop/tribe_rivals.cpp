@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -462,6 +463,25 @@ static double g_last_rel_tx = 0.0;
 static double g_last_auto_form = 0.0;
 static uint32_t g_auto_form_count = 0;
 static double g_last_raid_at[rivals::kMaxPlayers] = {-100.0, -100.0, -100.0, -100.0};
+static NpcInfluenceLimiter g_npc_inf_limiter; // GD-32 (BUG-1811): anti-farming Influence cap & cooldown
+static std::set<std::pair<std::string, uint32_t>> g_chronicle_npc_awarded; // GD-43 (BUG-1811): once per (player, npc_pol)
+static uint8_t g_last_sub_count[rivals::kMaxPlayers] = {}; // GD-12: track subjugated count transitions
+static double g_sub_reached_at[rivals::kMaxPlayers] = {1e18, 1e18, 1e18, 1e18}; // GD-12: fair tie-break timestamp
+static std::map<std::pair<uint8_t, uint32_t>, double> g_last_prot_alert; // GD-57: throttled alert per (ally, npc_pol)
+struct RecentPvpTarget {
+    void* c = nullptr;
+    uint32_t serial = 0;
+    uint8_t att = 0;
+    uint8_t vic = 0;
+    double at = 0.0;
+};
+static std::vector<RecentPvpTarget> g_recent_pvp_targets; // GD-33: track recently PvP-hit villagers for kill detection
+static double g_last_pvp_kill_at[rivals::kMaxPlayers][rivals::kMaxPlayers] = {
+    {-1e9, -1e9, -1e9, -1e9},
+    {-1e9, -1e9, -1e9, -1e9},
+    {-1e9, -1e9, -1e9, -1e9},
+    {-1e9, -1e9, -1e9, -1e9},
+};
 static double g_last_peace_ai_tick = 0.0;
 static double g_chief_ko_until[rivals::kMaxPlayers] = {};
 static bool g_chief_ko_active[rivals::kMaxPlayers] = {};
@@ -583,6 +603,10 @@ static void host_send_local_hint(uint8_t pid, int32_t hint_id)
                 "Чтобы заключить союз с другим игроком в Соперниках, используйте панель дипломатии Rivals."));
         else if (hint_id == 2)
             local_notice(i18n::tr("Rival main hut is protected from destruction (attacks raid food instead)."));
+        else if (hint_id == 3)
+            local_notice(i18n::tr(
+                "Your protected NPC tribe is under attack! (50% damage reduction active)",
+                "Ваше защищённое NPC-племя атаковано! (действует снижение урона на 50%)"));
         return;
     }
     if (!is_host())
@@ -590,6 +614,70 @@ static void host_send_local_hint(uint8_t pid, int32_t hint_id)
     net::Writer w;
     write_food_sync(w, {CustomOp::LocalHint, pid, hint_id, 0});
     rivals::send_faction_to(pid, rivals::Stage::Tribe, wire::rivals_faction::SK_STAGE_CUSTOM, w);
+}
+
+// GD-43 (BUG-1811): Award Chronicle points ONCE per (player, npc_pol) when subjugating (allied/conquered) an NPC tribe.
+static void maybe_award_npc_chronicle_points(uint8_t pid, uint32_t npc_pol, bool conquered)
+{
+    if (!is_host() || !rivals::valid_player(pid) || npc_pol == 0)
+        return;
+    std::string key = player_stable_key(pid);
+    if (key.empty())
+        key = "slot:" + std::to_string((unsigned)pid);
+    if (!g_chronicle_npc_awarded.insert({key, npc_pol}).second)
+        return;
+    rivals::add_chronicle_points(pid, rivals::kPtsNpcFaction,
+                                 conquered ? "tribe conquered" : "tribe allied");
+}
+
+// GD-12 (BUG-1811): Record timestamp when a player's subjugated NPC count increases for fair tie-breaking.
+static void note_subjugation_time(uint8_t pid)
+{
+    if (!rivals::valid_player(pid))
+        return;
+    double now = H ? H->time_seconds() : 0.0;
+    g_sub_reached_at[pid] = now;
+}
+
+// GD-33 (BUG-1811): Track PvP-hit rival villagers and detect whether `att` recently killed a villager of `vic`.
+static void note_pvp_target_hit(void* victim, uint8_t att, uint8_t vic, double now)
+{
+    if (!victim || !rivals::valid_player(att) || !rivals::valid_player(vic) || att == vic)
+        return;
+    uint32_t ser = game::object_serial(victim);
+    for (auto& r : g_recent_pvp_targets) {
+        if (r.c == victim && r.serial == ser) {
+            r.att = att;
+            r.vic = vic;
+            r.at = now;
+            return;
+        }
+    }
+    if (g_recent_pvp_targets.size() >= 64)
+        g_recent_pvp_targets.erase(g_recent_pvp_targets.begin());
+    g_recent_pvp_targets.push_back({victim, ser, att, vic, now});
+}
+
+static bool has_recent_pvp_kill(uint8_t att, uint8_t vic, double now)
+{
+    if (!rivals::valid_player(att) || !rivals::valid_player(vic) || att == vic)
+        return false;
+    for (auto it = g_recent_pvp_targets.begin(); it != g_recent_pvp_targets.end();) {
+        if (now - it->at > 30.0) {
+            it = g_recent_pvp_targets.erase(it);
+            continue;
+        }
+        bool alive = game::alive(game::LiveRef{it->c, it->serial, kCitizenNoun});
+        bool dead = !alive || game::is_dead(it->c) || game::health(it->c) <= 0.0f;
+        if (dead) {
+            if (rivals::valid_player(it->att) && rivals::valid_player(it->vic))
+                g_last_pvp_kill_at[it->att][it->vic] = now;
+            it = g_recent_pvp_targets.erase(it);
+            continue;
+        }
+        ++it;
+    }
+    return (now - g_last_pvp_kill_at[att][vic]) <= 30.0;
 }
 
 bool wipe_recovery_active() { return active() && g_wipe_recovery_fix; }
@@ -891,6 +979,46 @@ static uint8_t attacker_owner_of(void* att_comb, uint32_t att_pol)
 }
 
 static void host_try_war_food_raid(uint8_t att, uint8_t vic, int32_t want_amount);
+static int host_count_live_citizens_near_hut(uint8_t att, uint8_t vic, float max_dist = kWarFoodRaidRange);
+
+// GD-57 (BUG-1811): Check if an NPC tribe is protected by another player (`ally != att_pid`); if so, send a
+// throttled alert to every protecting ally and return true so rival damage is reduced by 50%.
+static bool check_protected_npc_attack(void* npc_tribe, uint8_t att_pid, bool send_alert = true)
+{
+    if (!npc_tribe || !is_host() || !active() || !rivals::valid_player(att_pid))
+        return false;
+    if (is_player_owned_tribe(npc_tribe) || is_reserved_tribe(npc_tribe))
+        return false;
+    uint32_t np = tribe_pol(npc_tribe);
+    if (!np)
+        return false;
+    bool protected_by_other = false;
+    double now = H ? H->time_seconds() : 0.0;
+    for (int ally = 0; ally < rivals::kMaxPlayers; ally++) {
+        if ((uint8_t)ally == att_pid)
+            continue;
+        if (!rivals::is_npc_protected((uint8_t)ally, np))
+            continue;
+        protected_by_other = true;
+        if (send_alert) {
+            auto key = std::make_pair((uint8_t)ally, np);
+            double last = g_last_prot_alert.count(key) ? g_last_prot_alert[key] : -1e9;
+            if (should_alert_protected_npc_attack(now, last)) {
+                g_last_prot_alert[key] = now;
+                host_send_local_hint((uint8_t)ally, 3);
+            }
+        }
+    }
+    return protected_by_other;
+}
+
+bool is_protected_npc_hit(void* npc_tribe, void* attacker, uint32_t attacker_pol)
+{
+    if (!active() || !is_host() || !npc_tribe)
+        return false;
+    uint8_t ao = attacker_owner_of(attacker, attacker_pol);
+    return check_protected_npc_attack(npc_tribe, ao, false);
+}
 
 static int SK_THISCALL h_HutTD(void* comb, float dmg, uint32_t pol, int type, const void* pos, void* att)
 {
@@ -902,6 +1030,9 @@ static int SK_THISCALL h_HutTD(void* comb, float dmg, uint32_t pol, int type, co
             return 0; // RTS-03: protect disconnected player's reserved main hut
         }
         uint8_t ao = attacker_owner_of(att, pol);
+        // GD-57 (BUG-1811): Protected NPC tribe hut takes 50% reduced rival damage and alerts protecting ally.
+        if (vo == kNoOwner && rivals::valid_player(ao) && check_protected_npc_attack(vt, ao, true))
+            dmg = scale_protected_npc_damage(dmg, true);
         bool war = rivals::valid_player(ao) && rivals::valid_player(vo) && rivals::at_war(ao, vo);
         bool vic_imm = is_immune(vo);
         auto dec = decide_damage(true, ao, vo, war, true, vic_imm);
@@ -912,8 +1043,11 @@ static int SK_THISCALL h_HutTD(void* comb, float dmg, uint32_t pol, int type, co
             return 0;
         }
         if (dec == DamageDecision::ClampMainHut) {
-            if (war && rivals::valid_player(ao) && rivals::valid_player(vo))
+            double now = H ? H->time_seconds() : 0.0;
+            if (war && rivals::valid_player(ao) && rivals::valid_player(vo)) {
                 note_pvp_aggression(ao, vo);
+                note_pvp_hit_on(g_wipe[vo], now); // GD-10: record rival PvP damage on victim tribe
+            }
             float cur_hp = F<float>(comb, 0x38);
             float max_hp = vcall<float>(comb, 0x58 / 4);
             if (!std::isfinite(max_hp) || max_hp <= 0.0f)
@@ -922,15 +1056,16 @@ static int SK_THISCALL h_HutTD(void* comb, float dmg, uint32_t pol, int type, co
             if (clamped < dmg - 1e-4f)
                 g_hut_clamped++;
             if (war && rivals::valid_player(ao) && rivals::valid_player(vo)) {
-                double now = H ? H->time_seconds() : 0.0;
-                if (now - g_last_raid_at[ao] >= 3.0) {
+                // GD-33 (BUG-1811): 20s cooldown + require >= 2 nearby attackers or recent villager kill.
+                int nearby = host_count_live_citizens_near_hut(ao, vo, kWarFoodRaidRange);
+                bool recent_kill = has_recent_pvp_kill(ao, vo, now);
+                if (can_trigger_war_food_raid(now, g_last_raid_at[ao], nearby, recent_kill)) {
                     g_last_raid_at[ao] = now;
                     host_try_war_food_raid(ao, vo, 5);
                 }
             }
             if (clamped <= 0.0f) {
                 if (g_tribe_polish_fix && war && rivals::valid_player(ao) && rivals::valid_player(vo)) { // BUG-1644: guests too
-                    double now = H ? H->time_seconds() : 0.0;
                     if (now - g_last_hut_floor_notice[ao] >= 30.0) {
                         g_last_hut_floor_notice[ao] = now;
                         host_send_local_hint(ao, 2);
@@ -954,6 +1089,9 @@ static int SK_THISCALL h_ToolTD(void* comb, float dmg, uint32_t pol, int type, c
             return 0; // RTS-03: protect disconnected player's reserved tool huts
         }
         uint8_t ao = attacker_owner_of(att, pol);
+        // GD-57 (BUG-1811): Protected NPC tribe tool shacks take 50% reduced rival damage and alert protecting ally.
+        if (vo == kNoOwner && rivals::valid_player(ao) && check_protected_npc_attack(vt, ao, true))
+            dmg = scale_protected_npc_damage(dmg, true);
         bool war = rivals::valid_player(ao) && rivals::valid_player(vo) && rivals::at_war(ao, vo);
         bool vic_imm = is_immune(vo);
         auto dec = decide_damage(true, ao, vo, war, false, vic_imm);
@@ -965,6 +1103,7 @@ static int SK_THISCALL h_ToolTD(void* comb, float dmg, uint32_t pol, int type, c
         }
         if (dec == DamageDecision::AllowPvp) {
             note_pvp_aggression(ao, vo);
+            note_pvp_hit_on(g_wipe[vo], H ? H->time_seconds() : 0.0); // GD-10
             g_tool_pvp_hits++;
         }
     }
@@ -1230,8 +1369,24 @@ static void SK_THISCALL h_SetConquered(void* t, bool conquered)
             if (np) {
                 bool already = g_npc_rels.get(best_p, np) == NpcRel::Conquered;
                 g_npc_rels.mark_conquered(best_p, np);
-                if (!already && best_p != 0)
-                    history::record_tribe_outcome(best_p, false);
+                // GD-10 (BUG-1811): Conquering an NPC tribe while PvP-shielded breaks the shield early.
+                if (wipe_recovery_active() && rivals::valid_player(best_p)) {
+                    double now = H ? H->time_seconds() : 0.0;
+                    if (break_immunity_on_attack(g_wipe[best_p], now)) {
+                        g_immune_broken++;
+                        host_broadcast_immunity(best_p, now);
+                        if (tribe::C.notice && S)
+                            tribe::C.notice(S->name_of(best_p) +
+                                            i18n::tr(" conquered a tribe: PvP shield ended early!",
+                                                     " захватил племя: PvP-щит снят досрочно!"));
+                    }
+                }
+                if (!already) {
+                    note_subjugation_time(best_p);
+                    maybe_award_npc_chronicle_points(best_p, np, true); // GD-43
+                    if (best_p != 0)
+                        history::record_tribe_outcome(best_p, false);
+                }
                 if (g_tribe_alliance_sync_fix)
                     host_sync_npc_rels_to_guests();
             }
@@ -1276,6 +1431,7 @@ static float SK_THISCALL h_ApplyRel(void* mgr, uint32_t polA, uint32_t polB, uin
             uint8_t target_owner = owner_of_pol(polA);
             if (rivals::valid_player(actor) && rivals::valid_player(target_owner) && actor != target_owner) {
                 note_pvp_aggression(actor, target_owner);
+                note_pvp_hit_on(g_wipe[target_owner], H ? H->time_seconds() : 0.0); // GD-10
                 if (g_wipe_recovery_fix) {
                     if (void* vt = tribe_of_player(target_owner); vt) {
                         int32_t vf = tribe_food(vt);
@@ -1337,15 +1493,27 @@ static float SK_THISCALL h_ApplyRel(void* mgr, uint32_t polA, uint32_t polB, uin
                 void* npc_t = find_tribe_by_pol_or_pos(polA, 0, 0, 0);
                 bool npc_conq = (npc_t && tribe_conquered(npc_t)) || g_npc_rels.is_conquered_by_any(polA);
                 if (!npc_conq) {
-                    int32_t gain = (eventId == kRelEventSocial) ? kInfluenceMusicGain : kInfluenceGiftGain;
-                    rivals::grant_influence(actor, gain, eventId == kRelEventSocial ? "tribe music" : "tribe gift");
-                    g_inf_earned++;
-                    int lvl = rel_level_of(mgr, rel_value(mgr, polA, polB));
                     NpcRel prev = g_npc_rels.get(actor, polA);
+                    int32_t raw_gain = (eventId == kRelEventSocial) ? kInfluenceMusicGain : kInfluenceGiftGain;
+                    double now = H ? H->time_seconds() : 0.0;
+                    std::string pkey = player_stable_key(actor);
+                    if (pkey.empty())
+                        pkey = "slot:" + std::to_string((unsigned)actor);
+                    // GD-32 (BUG-1811): Grant social/gift Influence ONLY when prev != Allied, with 60s CD & 30 max per NPC.
+                    int32_t gain = g_npc_inf_limiter.try_grant(pkey, polA, prev, raw_gain, now);
+                    if (gain > 0) {
+                        rivals::grant_influence(actor, gain, eventId == kRelEventSocial ? "tribe music" : "tribe gift");
+                        g_inf_earned++;
+                    }
+                    int lvl = rel_level_of(mgr, rel_value(mgr, polA, polB));
                     NpcRel next = rel_from_game_level(lvl, false);
                     g_npc_rels.set(actor, polA, next);
-                    if (actor != 0 && prev != NpcRel::Allied && next == NpcRel::Allied)
-                        history::record_tribe_outcome(actor, true);
+                    if (prev != NpcRel::Allied && next == NpcRel::Allied) {
+                        note_subjugation_time(actor);
+                        maybe_award_npc_chronicle_points(actor, polA, false); // GD-43
+                        if (actor != 0)
+                            history::record_tribe_outcome(actor, true);
+                    }
                     if (g_tribe_alliance_sync_fix && next != prev)
                         host_sync_npc_rels_to_guests();
                 }
@@ -1380,8 +1548,12 @@ static float SK_THISCALL h_ApplyRel(void* mgr, uint32_t polA, uint32_t polB, uin
                     NpcRel next = rel_from_game_level(lvl, false);
                     if (should_sync_npc_rel_level(prev, next, false, true)) {
                         g_npc_rels.set(actor, npc_pol, next);
-                        if (actor != 0 && prev != NpcRel::Allied && next == NpcRel::Allied)
-                            history::record_tribe_outcome(actor, true);
+                        if (prev != NpcRel::Allied && next == NpcRel::Allied) {
+                            note_subjugation_time(actor);
+                            maybe_award_npc_chronicle_points(actor, npc_pol, false); // GD-43
+                            if (actor != 0)
+                                history::record_tribe_outcome(actor, true);
+                        }
                         if (g_tribe_alliance_sync_fix)
                             host_sync_npc_rels_to_guests();
                     }
@@ -1402,6 +1574,9 @@ bool filter_citizen_damage(void* victim, void* attacker, uint32_t attacker_pol)
     void* vt = skg::readable((const uint8_t*)victim + 0x1014, 4) ? F<void*>(victim, 0x1014) : nullptr;
     uint8_t vo = owner_of_tribe(vt);
     uint8_t ao = attacker_owner_of(attacker, attacker_pol);
+    // GD-57 (BUG-1811): Alert ally when a rival attacks their protected NPC tribe's villagers (50% dmg scaling in tribe.cpp).
+    if (vo == kNoOwner && vt && !is_reserved_tribe(vt) && rivals::valid_player(ao))
+        (void)check_protected_npc_attack(vt, ao, true);
     bool war = rivals::valid_player(ao) && rivals::valid_player(vo) && rivals::at_war(ao, vo);
     bool vic_imm = is_immune(vo);
     auto dec = decide_damage(true, ao, vo, war, false, vic_imm);
@@ -1412,7 +1587,10 @@ bool filter_citizen_damage(void* victim, void* attacker, uint32_t attacker_pol)
         return false;
     }
     if (dec == DamageDecision::AllowPvp) {
+        double now = H ? H->time_seconds() : 0.0;
         note_pvp_aggression(ao, vo);
+        note_pvp_hit_on(g_wipe[vo], now);          // GD-10: rival PvP damage on defender villager
+        note_pvp_target_hit(victim, ao, vo, now);  // GD-33: track villager kill for war food raid
         g_pvp_hits++;
     }
     return true;
@@ -2015,6 +2193,7 @@ static void host_try_war_food_raid(uint8_t att, uint8_t vic, int32_t want_amount
     if (steal <= 0)
         return;
     note_pvp_aggression(att, vic);
+    note_pvp_hit_on(g_wipe[vic], H ? H->time_seconds() : 0.0); // GD-10
     tribe_add_food(vt, -steal);
     tribe_add_food(at, steal);
     g_raids_done++;
@@ -2123,8 +2302,12 @@ static bool on_npc_influence(rivals::Stage stage, rivals::InfluenceAction action
         else if (action == rivals::InfluenceAction::SmoothOver) {
             NpcRel prev = g_npc_rels.get(actor, npc_id);
             ok = g_npc_rels.step_up(actor, npc_id);
-            if (ok && actor != 0 && prev != NpcRel::Allied && g_npc_rels.get(actor, npc_id) == NpcRel::Allied)
-                history::record_tribe_outcome(actor, true);
+            if (ok && prev != NpcRel::Allied && g_npc_rels.get(actor, npc_id) == NpcRel::Allied) {
+                note_subjugation_time(actor);
+                maybe_award_npc_chronicle_points(actor, npc_id, false); // GD-43
+                if (actor != 0)
+                    history::record_tribe_outcome(actor, true);
+            }
         }
         if (ok) {
             AwayOp op;
@@ -2161,8 +2344,12 @@ static bool on_npc_influence(rivals::Stage stage, rivals::InfluenceAction action
         NpcRel prev = g_npc_rels.get(actor, np);
         if (!g_npc_rels.step_up(actor, np))
             return false;
-        if (actor != 0 && prev != NpcRel::Allied && g_npc_rels.get(actor, np) == NpcRel::Allied)
-            history::record_tribe_outcome(actor, true);
+        if (prev != NpcRel::Allied && g_npc_rels.get(actor, np) == NpcRel::Allied) {
+            note_subjugation_time(actor);
+            maybe_award_npc_chronicle_points(actor, np, false); // GD-43
+            if (actor != 0)
+                history::record_tribe_outcome(actor, true);
+        }
         void* at = tribe_of_player(actor);
         if (at && mgr)
             apply_rel_internal(mgr, np, tribe_pol(at), g_npc_rels.get(actor, np));
@@ -2350,12 +2537,12 @@ static void host_apply_sell_tool(uint8_t from, int kind)
     host_send_food(from, true);
 }
 
-static bool host_has_live_citizen_near_hut(uint8_t att, uint8_t vic, float max_dist = 12.0f)
+static int host_count_live_citizens_near_hut(uint8_t att, uint8_t vic, float max_dist)
 {
     void* at = tribe_of_player(att);
     void* vt = tribe_of_player(vic);
     if (!at || !vt)
-        return false;
+        return 0;
     net::Vec3 hut_pos = tribe::tribe_pos(vt);
     // BUG-1775 (TRIBE-01): mpHut lives at cTribe+0x368 (NOT +0x268 float mRSquareSize).
     if (skg::readable((const uint8_t*)vt + 0x368, 4)) {
@@ -2364,12 +2551,13 @@ static bool host_has_live_citizen_near_hut(uint8_t att, uint8_t vic, float max_d
         if (hut && game::listed(hut, kHutNoun) && game::object_position(hut, hp))
             hut_pos = hp;
     }
+    int count = 0;
     for (void* c : tribe::members(at)) {
         if (c && game::listed(c, 0x18EB4B7u) && !game::is_dead(c) && game::health(c) > 0.0f &&
             net::dist(game::position(c), hut_pos) <= max_dist)
-            return true;
+            count++;
     }
-    return false;
+    return count;
 }
 
 static void host_apply_food_delta(uint8_t from, int32_t delta, double now, bool is_grace_window)
@@ -2455,8 +2643,12 @@ static void host_drain_away_ops(double now)
         } else if (op.kind == AwayKind::Gift) {
             (void)host_apply_gift(op.from, op.to, op.gift_kind, op.value);
         } else if (op.kind == AwayKind::RaidFood) {
-            if (host_has_live_citizen_near_hut(op.from, op.to, 12.0f))
+            int nearby = host_count_live_citizens_near_hut(op.from, op.to, kWarFoodRaidRange);
+            bool recent_kill = has_recent_pvp_kill(op.from, op.to, now);
+            if (can_trigger_war_food_raid(now, g_last_raid_at[op.from], nearby, recent_kill)) {
+                g_last_raid_at[op.from] = now;
                 host_try_war_food_raid(op.from, op.to, op.value);
+            }
         } else if (op.kind == AwayKind::DraftPick) {
             on_draft_pick(op.from, (uint32_t)op.value, 0, "");
         } else if (op.kind == AwayKind::StageRaceEnd) {
@@ -2492,7 +2684,7 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                            [](const NpcRelEntry& e) { return is_guest_assigned_tribe(e.npc_pol, e.x, e.y, e.z); }),
             g_guest_npc_rels.end());
         g_last_npc_count = (uint32_t)g_guest_npc_rels.size();
-        g_last_win_needed = g_last_npc_count > 0 ? (int)g_last_npc_count / 2 + 1 : 1;
+        g_last_win_needed = std::max<int>((int)g_last_npc_count, 2) / 2 + 1;
         return;
     }
     if (subkind == SK_NPC_RELS && is_guest() && from == 0) {
@@ -2507,7 +2699,7 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         g_guest_npc_rels = std::move(list);
         g_guest_npc_rels_rx = true;
         g_last_npc_count = (uint32_t)g_guest_npc_rels.size();
-        g_last_win_needed = g_last_npc_count > 0 ? (int)g_last_npc_count / 2 + 1 : 1;
+        g_last_win_needed = std::max<int>((int)g_last_npc_count, 2) / 2 + 1;
         int my_subjugated = 0;
         void* my_t = tribe_of_player(my_id());
         void* mgr = rel_mgr();
@@ -2561,21 +2753,21 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         if (!read_pvp_hit(r, m))
             return;
         if (is_host() && from != 0 && m.kind == PvpHitKind::RaidFood) {
-            // BUG-1717: Require a live citizen of `from` within 12 m of `victim`'s main hut (reject remote/editor raid packets).
-            if (host_in_editor_tribe_rivals() || !host_has_live_citizen_near_hut(from, m.victim_pid, 12.0f)) {
+            double now = H ? H->time_seconds() : 0.0;
+            int nearby = host_count_live_citizens_near_hut(from, m.victim_pid, kWarFoodRaidRange);
+            bool recent_kill = has_recent_pvp_kill(from, m.victim_pid, now);
+            // BUG-1717 & GD-33 (BUG-1811): Require >= 2 nearby live attackers (or recent villager kill) & 20s cooldown.
+            if (host_in_editor_tribe_rivals() ||
+                !can_trigger_war_food_raid(now, g_last_raid_at[from], nearby, recent_kill)) {
                 if (H && M)
                     H->log(M, SK_WARN,
-                           "tribe_rivals: rejected remote RaidFood SK_PVP_HIT from player %u against %u (no live citizen near hut, BUG-1717)",
-                           (unsigned)from, (unsigned)m.victim_pid);
+                           "tribe_rivals: rejected RaidFood SK_PVP_HIT from player %u against %u (nearby=%d kill=%d, BUG-1717/GD-33)",
+                           (unsigned)from, (unsigned)m.victim_pid, nearby, (int)recent_kill);
                 return;
             }
-            double now = H ? H->time_seconds() : 0.0;
-            // H13-1: enforce the same 3.0 s per-attacker raid cooldown as h_HutTD and clamp amount to [1, 10].
-            if (now - g_last_raid_at[from] >= 3.0) {
-                g_last_raid_at[from] = now;
-                int32_t want = std::max<int32_t>(1, std::min<int32_t>(10, (int32_t)std::lround(m.amount)));
-                host_try_war_food_raid(from, m.victim_pid, want);
-            }
+            g_last_raid_at[from] = now;
+            int32_t want = std::max<int32_t>(1, std::min<int32_t>(10, (int32_t)std::lround(m.amount)));
+            host_try_war_food_raid(from, m.victim_pid, want);
         } else if (is_guest() && from == 0 && m.kind == PvpHitKind::RaidFood) {
             g_raids_done++;
         }
@@ -2653,13 +2845,17 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                        (int)m.value, (unsigned)from);
             }
         } else if (is_guest() && from == 0 && m.op == CustomOp::LocalHint && m.player_id == my_id()) {
-            // BUG-1644: Per-player local hint sent by Host for PvP social/main-hut floor feedback.
+            // BUG-1644 & GD-57 (BUG-1811): Per-player local hint sent by Host for PvP social/main-hut/protected-NPC feedback.
             if (m.value == 1)
                 local_notice(i18n::tr(
                     "To ally with another player in Rivals, use the Rivals Diplomacy panel.",
                     "Чтобы заключить союз с другим игроком в Соперниках, используйте панель дипломатии Rivals."));
             else if (m.value == 2)
                 local_notice(i18n::tr("Rival main hut is protected from destruction (attacks raid food instead)."));
+            else if (m.value == 3)
+                local_notice(i18n::tr(
+                    "Your protected NPC tribe is under attack! (50% damage reduction active)",
+                    "Ваше защищённое NPC-племя атаковано! (действует снижение урона на 50%)"));
         } else if (is_guest() && from == 0 && m.op == CustomOp::ChiefRespawn && rivals::valid_player(m.player_id)) {
             double now = H ? H->time_seconds() : 0.0;
             bool now_ko = (m.tools_mask & 1u) != 0 && m.value > 0;
@@ -3157,6 +3353,12 @@ static void host_ensure_assignments(double now)
             g_chief_ko_active[pid] = false;
             g_chief_ko_until[pid] = 0.0;
             g_last_raid_at[pid] = -100.0;
+            g_last_sub_count[pid] = 0;
+            g_sub_reached_at[pid] = 1e18;
+            for (int k = 0; k < rivals::kMaxPlayers; k++) {
+                g_last_pvp_kill_at[pid][k] = -1e9;
+                g_last_pvp_kill_at[k][pid] = -1e9;
+            }
             changed = true;
         }
         if (ot.ptr && tribe_alive(ot.ptr, ot.serial) && !tribe_conquered(ot.ptr) && tribe_has_live_hut(ot.ptr)) {
@@ -3244,6 +3446,7 @@ static void host_ensure_assignments(double now)
             swap_tribe_species(ot, prof);
         // Remove taken-over tribe from NPC relations table and sync PvP diplomacy immediately
         g_npc_rels.forget_npc(ot.pol);
+        g_npc_inf_limiter.forget_npc(ot.pol);
         sync_pvp_native_relations();
         changed = true;
         if (H && M)
@@ -3294,6 +3497,16 @@ static void host_eval_tick(double now)
         if (tribe_conquered(t) && g_npc_rels.get(0, np) != NpcRel::Conquered) {
             if (!g_npc_rels.is_conquered_by_any(np)) {
                 g_npc_rels.mark_conquered(0, np);
+                note_subjugation_time(0);
+                maybe_award_npc_chronicle_points(0, np, true); // GD-43
+                if (wipe_recovery_active() && break_immunity_on_attack(g_wipe[0], now)) { // GD-10
+                    g_immune_broken++;
+                    host_broadcast_immunity(0, now);
+                    if (tribe::C.notice && S)
+                        tribe::C.notice(S->name_of(0) +
+                                        i18n::tr(" conquered a tribe: PvP shield ended early!",
+                                                 " захватил племя: PvP-щит снят досрочно!"));
+                }
                 rels_changed = true;
             }
         } else if (!tribe_conquered(t) && mgr && !g_in_internal_rel && !g_npc_rels.is_conquered_by_any(np)) {
@@ -3309,8 +3522,12 @@ static void host_eval_tick(double now)
                 // Sync both native Allied promotion and negative relation drops (BUG-1587 / BUG-1776 TRIBE-06)
                 if (should_sync_npc_rel_level(cur, live, false, false)) {
                     g_npc_rels.set((uint8_t)p, np, live);
-                    if (p != 0 && cur != NpcRel::Allied && live == NpcRel::Allied)
-                        history::record_tribe_outcome((uint8_t)p, true);
+                    if (cur != NpcRel::Allied && live == NpcRel::Allied) {
+                        note_subjugation_time((uint8_t)p);
+                        maybe_award_npc_chronicle_points((uint8_t)p, np, false); // GD-43
+                        if (p != 0)
+                            history::record_tribe_outcome((uint8_t)p, true);
+                    }
                     rels_changed = true;
                 }
             }
@@ -3323,7 +3540,28 @@ static void host_eval_tick(double now)
         if (rivals::valid_player(pl.id))
             present[pl.id] = true;
 
-    auto ev = evaluate_stage_end(npc_pols, present, g_npc_rels);
+    // GD-12 (BUG-1811): Build fair tie-break metrics (Conquests -> Food -> Population -> earliest timestamp)
+    // and prevent premature 1-NPC stage wins while replacement NPCs can still auto-form.
+    StageTieMetrics tm;
+    for (int p = 0; p < rivals::kMaxPlayers; p++) {
+        if (!present[p])
+            continue;
+        void* pt = tribe_of_player((uint8_t)p);
+        tm.food[p] = pt ? tribe_food(pt) : 0;
+        tm.pop[p] = pt ? (int32_t)tribe::members(pt).size() : 0;
+        tm.reached_at[p] = g_sub_reached_at[p];
+    }
+    int min_npcs = (g_auto_form_count >= 6) ? 1 : 2;
+    auto ev = evaluate_stage_end(npc_pols, present, g_npc_rels, &tm, min_npcs);
+    for (int p = 0; p < rivals::kMaxPlayers; p++) {
+        if (!present[p])
+            continue;
+        if (ev.subjugated[p] > g_last_sub_count[p] && g_sub_reached_at[p] >= 1e17)
+            g_sub_reached_at[p] = now;
+        else if (ev.subjugated[p] == 0)
+            g_sub_reached_at[p] = 1e18;
+        g_last_sub_count[p] = ev.subjugated[p];
+    }
     g_last_npc_count = (uint32_t)ev.total_npc;
     g_last_win_needed = ev.win_needed;
 
@@ -3421,6 +3659,20 @@ static void store_adopt(const std::string& from, const std::string& to)
             g_slot_key[i] = to;
     g_npc_rels.adopt_key(from, to);
     g_pack_pets.adopt_key(from, to);
+    g_npc_inf_limiter.adopt_key(from, to);
+    {
+        std::vector<uint32_t> moved_npcs;
+        for (auto it = g_chronicle_npc_awarded.begin(); it != g_chronicle_npc_awarded.end();) {
+            if (it->first == from) {
+                moved_npcs.push_back(it->second);
+                it = g_chronicle_npc_awarded.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (uint32_t np : moved_npcs)
+            g_chronicle_npc_awarded.insert({to, np});
+    }
 }
 
 static bool g_tr_store_reg = store::add({"tribe.rivals", store_save, store_adopt, store_load_if_opened});
@@ -3734,18 +3986,23 @@ static void host_wipe_recovery_tick(double now)
             g_wipes_detected++;
             if (H && M)
                 H->log(M, SK_INFO,
-                       "tribe_rivals: player %u tribe %p wiped (0 live members); respawn in %.1fs, PvP shield %.0fs (BUG-1571)",
-                       (unsigned)p, pt, g_wipe_respawn_delay, dec.immune_remaining);
-            if (tribe::C.notice)
-                tribe::C.notice(pl.name + i18n::tr("'s tribe was wiped out! Respawning in ") +
-                                std::to_string((int)std::round(g_wipe_respawn_delay)) + "s (" +
-                                fmt_mmss(dec.immune_remaining) + ").");
+                       "tribe_rivals: player %u tribe %p wiped (0 live members, pvp=%d); respawn in %.1fs, PvP shield %.0fs (BUG-1571/GD-10)",
+                       (unsigned)p, pt, (int)dec.pvp_wipe, g_wipe_respawn_delay, dec.immune_remaining);
+            if (tribe::C.notice) {
+                if (dec.immune_remaining > 0.0)
+                    tribe::C.notice(pl.name + i18n::tr("'s tribe was wiped out! Respawning in ") +
+                                    std::to_string((int)std::round(g_wipe_respawn_delay)) + "s (" +
+                                    fmt_mmss(dec.immune_remaining) + ").");
+                else
+                    tribe::C.notice(pl.name + i18n::tr("'s tribe was wiped out! Respawning in ") +
+                                    std::to_string((int)std::round(g_wipe_respawn_delay)) + "s.");
+            }
         }
         if (dec.do_respawn) {
-            // Clear cTribe's chieftain knockout timer (+0x2C8) before promoting a respawned adult;
-            // otherwise BT_CitizenKnockoutEnter (0xDB1A30) immediately knocks out the new chieftain on its next tick.
+            // GD-10 (BUG-1811): Only reset cTribe's chieftain knockout timer (+0x2C8) on genuine PvP wipes;
+            // non-PvP self-wipes must NOT reset the chieftain's KO timer or swap out a still-recovering chieftain.
             void* old_ch = skg::readable(pt, 0x120) ? F<void*>(pt, 0x11C) : nullptr;
-            if (skg::readable(pt, kTribeChiefKoTimerOff + 4))
+            if (dec.reset_chief_ko && skg::readable(pt, kTribeChiefKoTimerOff + 4))
                 F<float>(pt, kTribeChiefKoTimerOff) = 0.0f;
             void* first = nullptr;
             int spawned = 0;
@@ -3762,9 +4019,10 @@ static void host_wipe_recovery_tick(double now)
                     spawned++;
                 }
             }
-            if (first && a_SetChieftain) {
+            bool old_ch_still_ko = old_ch && game::listed(old_ch, kCitizenNoun) && citizen_knocked_out(old_ch);
+            if (first && a_SetChieftain && (dec.reset_chief_ko || !old_ch_still_ko)) {
                 thiscall<void>(a_SetChieftain, pt, first);
-                if (old_ch && old_ch != first && game::listed(old_ch, kCitizenNoun) && citizen_knocked_out(old_ch)) {
+                if (old_ch && old_ch != first && old_ch_still_ko) {
                     vcall<void>(pt, 0x9C / 4, old_ch, 1); // RemoveMember(old_ch, destroy) so knocked-out chief doesn't linger
                 }
             }
@@ -3778,11 +4036,15 @@ static void host_wipe_recovery_tick(double now)
                 g_wipes_recovered++;
                 if (H && M)
                     H->log(M, SK_INFO,
-                           "tribe_rivals: respawned %d adult(s) for wiped player %u tribe %p (food=%d, shield=%.0fs, BUG-1571)",
-                           spawned, (unsigned)p, pt, tribe_food(pt), dec.immune_remaining);
-                if (tribe::C.notice)
-                    tribe::C.notice(pl.name + i18n::tr("'s tribe respawned! PvP shield active for ") +
-                                    fmt_mmss(dec.immune_remaining) + ".");
+                           "tribe_rivals: respawned %d adult(s) for wiped player %u tribe %p (food=%d, shield=%.0fs, pvp=%d, BUG-1571/GD-10)",
+                           spawned, (unsigned)p, pt, tribe_food(pt), dec.immune_remaining, (int)dec.pvp_wipe);
+                if (tribe::C.notice) {
+                    if (dec.immune_remaining > 0.0)
+                        tribe::C.notice(pl.name + i18n::tr("'s tribe respawned! PvP shield active for ") +
+                                        fmt_mmss(dec.immune_remaining) + ".");
+                    else
+                        tribe::C.notice(pl.name + i18n::tr("'s tribe respawned!", ": племя возродилось!"));
+                }
             } else {
                 // Retry next tick if engine refused spawn for one frame
                 g_wipe[p].wiping = true;
@@ -3836,7 +4098,15 @@ static void reset_runtime(bool restore_game)
         g_wipe[i] = PlayerWipeState{};
         g_chief_ko_until[i] = 0.0;
         g_chief_ko_active[i] = false;
+        g_last_sub_count[i] = 0;
+        g_sub_reached_at[i] = 1e18;
+        for (int j = 0; j < rivals::kMaxPlayers; j++)
+            g_last_pvp_kill_at[i][j] = -1e9;
     }
+    g_npc_inf_limiter.clear();
+    g_chronicle_npc_awarded.clear();
+    g_last_prot_alert.clear();
+    g_recent_pvp_targets.clear();
     g_guest_npc_rels_rx = false;
     g_chief_ko_notice = ChiefKoNoticeState{};
     g_last_wipe_tick = 0.0;
@@ -3922,6 +4192,18 @@ LIFECYCLE_HOOK("tribe_rivals.leave", lifecycle::kPlayerLeave, -5,
                    g_chief_ko_active[c.player] = false;
                    g_chief_ko_until[c.player] = 0.0;
                    g_last_raid_at[c.player] = -100.0;
+                   g_last_sub_count[c.player] = 0;
+                   g_sub_reached_at[c.player] = 1e18;
+                   for (int k = 0; k < rivals::kMaxPlayers; k++) {
+                       g_last_pvp_kill_at[c.player][k] = -1e9;
+                       g_last_pvp_kill_at[k][c.player] = -1e9;
+                   }
+                   for (auto it = g_last_prot_alert.begin(); it != g_last_prot_alert.end();) {
+                       if (it->first.first == c.player)
+                           it = g_last_prot_alert.erase(it);
+                       else
+                           ++it;
+                   }
                    g_last_assign_tx = 0.0;
                    g_away_ops.erase(std::remove_if(g_away_ops.begin(), g_away_ops.end(),
                                                    [&](const AwayOp& op) { return op.from == c.player; }),
@@ -4265,11 +4547,18 @@ std::string debug_cmd(const std::vector<std::string>& a)
         NpcRel prev = g_npc_rels.get(pid, np);
         NpcRel next = (NpcRel)rv;
         g_npc_rels.set(pid, np, next);
-        if (pid != 0 && next != prev) {
-            if (next == NpcRel::Allied)
-                history::record_tribe_outcome(pid, true);
-            else if (next == NpcRel::Conquered)
-                history::record_tribe_outcome(pid, false);
+        if (next != prev) {
+            if (next == NpcRel::Allied) {
+                note_subjugation_time(pid);
+                maybe_award_npc_chronicle_points(pid, np, false); // GD-43
+                if (pid != 0)
+                    history::record_tribe_outcome(pid, true);
+            } else if (next == NpcRel::Conquered) {
+                note_subjugation_time(pid);
+                maybe_award_npc_chronicle_points(pid, np, true); // GD-43
+                if (pid != 0)
+                    history::record_tribe_outcome(pid, false);
+            }
         }
         void* pt = tribe_of_player(pid);
         if (pt && rel_mgr())

@@ -153,36 +153,27 @@ def main():
         keyframe('midgame_pick_phil1',
                  f'Guest picked {phil1} philosophy (arch={g1[3]}) while host kept arch={h1[3]}')
 
-        # 4. Switch to a second philosophy on guest and verify clean transition
+        # 4. GD-40: Mid-game history & philosophy picks are one-time locked; a second philosophy pick must be rejected
         out2 = (guest.call(f'coop.history pick philosophy {phil2}').get('out') or '').strip()
-        print(f'  [pick 2] {phil2}: {out2}', flush=True)
-        got2_cards = wait(lambda: read_history_game(guest)[0] == want2_cards, 15.0)
-        got2_arch = wait(lambda: read_history_game(guest)[3] == want2_idx, 20.0) if got2_cards else False
+        print(f'  [pick 2 locked] {phil2}: {out2}', flush=True)
         time.sleep(1.5)
-        h2, g2 = log_state(f'picked {phil2}', host, guest)
+        h2, g2 = log_state(f'locked second pick {phil2}', host, guest)
 
-        ck(got2_cards and g2[0] == want2_cards,
-           f'guest switched cleanly to {phil2} ({g2[0]} == {want2_cards})')
-        ck(got2_arch and g2[3] == want2_idx,
-           f'guest native cEmpire +0x58 switched to {phil2} ({g2[3]} == {want2_idx})')
+        ck(g2[0] == want1_cards and g2[3] == want1_idx,
+           f'GD-40: second philosophy pick {phil2} rejected; guest kept {phil1} ({g2[0]} arch={g2[3]}, out="{out2}")')
         ck(h2[0] == host_cards0 and h2[3] == host_arch0,
-           f'host stayed unchanged after second guest pick ({h2[0]} arch={h2[3]})')
+           f'host stayed unchanged after rejected second guest pick ({h2[0]} arch={h2[3]})')
 
-        # 5. Individual prior-stage card pick (e.g. Cell -> carnivore/herbivore distinct from phil2's Cell)
-        alt_cell_name, alt_cell_id = ('carnivore', CELL_CARN) if want2_cards[0] != CELL_CARN else ('herbivore', CELL_HERB)
+        # 5. GD-40: Individual prior-stage Cell pick is also locked once chosen via philosophy preset
+        alt_cell_name, alt_cell_id = ('carnivore', CELL_CARN) if want1_cards[0] != CELL_CARN else ('herbivore', CELL_HERB)
         out3 = (guest.call(f'coop.history pick cell {alt_cell_name}').get('out') or '').strip()
-        print(f'  [pick cell] {alt_cell_name}: {out3}', flush=True)
-        got3_cell = wait(lambda: (read_history_game(guest)[0] or [''])[0] == alt_cell_id, 15.0)
+        print(f'  [pick cell locked] {alt_cell_name}: {out3}', flush=True)
         time.sleep(1.5)
-        h3, g3 = log_state(f'picked cell {alt_cell_name}', host, guest)
-        ck(got3_cell and g3[0][0] == alt_cell_id and g3[0][1:4] == want2_cards[1:4],
-           f'single-stage Cell pick updated only Cell and kept Creature/Tribe/Civ ({g3[0]})')
+        h3, g3 = log_state(f'locked cell pick {alt_cell_name}', host, guest)
+        ck(g3[0] == want1_cards and g3[3] == want1_idx,
+           f'GD-40: locked Cell stage pick {alt_cell_name} rejected; guest kept {phil1} ({g3[0]}, out="{out3}")')
 
-        # 6. Switch back to phil1 before rejoin so we verify full philosophy + archetype persistence across rejoin
-        guest.call(f'coop.history pick philosophy {phil1}')
-        wait(lambda: read_history_game(guest)[0] == want1_cards and read_history_game(guest)[3] == want1_idx, 20.0)
-        time.sleep(1.0)
-
+        # 6. Leave & rejoin and verify locked phil1 philosophy + archetype persist across rejoin
         guest.call('coop.leave')
         time.sleep(3.0)
         print('  guest rejoins:', (guest.call(lane.JOIN).get('out') or '').strip()[:120], flush=True)

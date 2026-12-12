@@ -701,15 +701,26 @@ static void test_settings()
             int rv = rivals_preset_value((Id)i);
             CHECK(rv == -1 || (rv >= kDefs[i].min && rv <= kDefs[i].max));
         }
-        // Key Rivals values and preserved user/lobby settings
-        CHECK(rivals_preset_value(kFriendlyFire) == 1 && rivals_preset_value(kCivOwnMoney) == 1 &&
-              rivals_preset_value(kSpaceRivals) == 1);
-        CHECK(rivals_preset_value(kDnaPace) == 0 && rivals_preset_value(kPartyDifficulty) == 0 &&
-              rivals_preset_value(kCreatureMode) == 0 &&
-              rivals_preset_value(kSwitchVote) == 0 && rivals_preset_value(kCellRegen) == 0 &&
-              rivals_preset_value(kPackRescue) == 0 && rivals_preset_value(kTribePincer) == 0 &&
-              rivals_preset_value(kCivRoles) == 0 && rivals_preset_value(kSpaceContracts) == 0 &&
-              rivals_preset_value(kAdventureShared) == -1); // DESIGN-04: GA co-op stays enabled in Rivals
+        // GD-01, GD-02, GD-65 (BUG-1817): Key Rivals values, dynamic off_in_rivals suppression, and preserved settings
+        CHECK(rivals_preset_value(kCivOwnMoney) == 1 && rivals_preset_value(kSpaceRivals) == 1);
+        CHECK(rivals_preset_value(kFriendlyFire) == 0 && rivals_preset_value(kCreatureMode) == 0);
+        // Space allies/finale stay enabled in Rivals (GD-01), and Together-only co-op bonuses stay -1 in preset
+        // because settings::get() dynamically suppresses them per-stage via off_in_rivals (GD-65)!
+        CHECK(rivals_preset_value(kSpaceAllies) == -1 && rivals_preset_value(kSpaceFinale) == -1 &&
+              rivals_preset_value(kDnaPace) == -1 && rivals_preset_value(kPartyDifficulty) == -1 &&
+              rivals_preset_value(kSwitchVote) == -1 && rivals_preset_value(kCellRegen) == -1 &&
+              rivals_preset_value(kPackRescue) == -1 && rivals_preset_value(kTribePincer) == -1 &&
+              rivals_preset_value(kCivRoles) == -1 && rivals_preset_value(kSpaceContracts) == -1 &&
+              rivals_preset_value(kAdventureShared) == -1);
+        CHECK(is_off_in_rivals(kDnaPace) && is_off_in_rivals(kPartyDifficulty) && is_off_in_rivals(kSwitchVote) &&
+              is_off_in_rivals(kCellRegen) && is_off_in_rivals(kCellKnockout) && is_off_in_rivals(kCellRespawn) &&
+              is_off_in_rivals(kPackRescue) && is_off_in_rivals(kRevive) && is_off_in_rivals(kPackHeal) &&
+              is_off_in_rivals(kJointHunt) && is_off_in_rivals(kTribePincer) && is_off_in_rivals(kTribeAura) &&
+              is_off_in_rivals(kTribeDuet) && is_off_in_rivals(kTribeEpic) && is_off_in_rivals(kCivRoles) &&
+              is_off_in_rivals(kCivSiege) && is_off_in_rivals(kCivSwVote) && is_off_in_rivals(kSpaceDisable) &&
+              is_off_in_rivals(kSpaceContracts) && is_off_in_rivals(kSpaceDiplomacy));
+        CHECK(!is_off_in_rivals(kSpaceAllies) && !is_off_in_rivals(kSpaceFinale) && !is_off_in_rivals(kAdventureShared));
+        CHECK(suppressed_in_rivals(kTribePincer, true) && !suppressed_in_rivals(kTribePincer, false));
         CHECK(rivals_preset_value(kPlayerLimit) == -1 && rivals_preset_value(kAutosave) == -1 &&
               rivals_preset_value(kNameTags) == -1 && rivals_preset_value(kLateJoin) == -1 &&
               rivals_preset_value(kPartnerMap) == -1 && rivals_preset_value(kSharedDna) == -1 &&
@@ -721,24 +732,22 @@ static void test_settings()
         Values ini_defs;
         ini_defs.v[kDnaPace] = 0;   // custom coop.ini override
         ini_defs.v[kPackHeal] = 0;  // custom coop.ini override
-        ini_defs.v[kPartyDifficulty] = 2; // 150 % Together default -> Rivals must reset to 0 (100 %) (BUG-1680)
+        ini_defs.v[kPartyDifficulty] = 2; // 150 % Together default preserved for mixed Together stages
         Values m = ini_defs;
         m.v[kPlayerLimit] = 3;      // user-chosen lobby setting: must survive switches
         m.v[kAutosave] = 4;         // user-chosen lobby setting: must survive switches
         m.v[kNameTags] = 0;         // user-chosen general setting: must survive switches
+        m.v[kFriendlyFire] = 1;     // turned on before switching to Rivals: Rivals resets FF to 0 (GD-02)
         m.v[kSpaceRivals] = 0;      // explicitly off before switching to Rivals: Rivals must re-enable it
 
         int ch1 = apply_mode_preset_values(m, ini_defs, true);
         CHECK(ch1 > 0);
-        CHECK(m.v[kFriendlyFire] == 1 && m.v[kDnaPace] == 0 && m.v[kPartyDifficulty] == 0 &&
-              m.v[kCivOwnMoney] == 1 && m.v[kSpaceRivals] == 1);
-        CHECK(m.v[kCreatureMode] == 0 && m.v[kSwitchVote] == 0 && m.v[kCellRegen] == 0 && m.v[kPartnerArrows] == 1 &&
-              m.v[kCellKnockout] == 0 && m.v[kCellRespawn] == 0 && m.v[kPackRescue] == 0 && m.v[kRevive] == 0 &&
-              m.v[kPackHeal] == 0 && m.v[kJointHunt] == 0 && m.v[kTribePincer] == 0 && m.v[kTribeAura] == 0 &&
-              m.v[kTribeDuet] == 0 && m.v[kTribeEpic] == 0 && m.v[kCivRoles] == 0 && m.v[kCivSiege] == 0 &&
-              m.v[kCivSwVote] == 0 && m.v[kSpaceDisable] == 0 && m.v[kSpaceContracts] == 0 &&
-              m.v[kSpaceDiplomacy] == 0 && m.v[kSpaceAllies] == 0 && m.v[kSpaceFinale] == 0 &&
-              m.v[kAdventureShared] == 1); // DESIGN-04: GA co-op stays enabled in Rivals
+        CHECK(m.v[kFriendlyFire] == 0 && m.v[kCivOwnMoney] == 1 && m.v[kSpaceRivals] == 1 && m.v[kCreatureMode] == 0);
+        // Together co-op features, Space allies/finale, and GA remain preserved for mixed campaigns!
+        CHECK(m.v[kDnaPace] == 0 && m.v[kPartyDifficulty] == 2 && m.v[kSwitchVote] == 1 && m.v[kCellRegen] == 1 &&
+              m.v[kPartnerArrows] == 1 && m.v[kPackRescue] == 1 && m.v[kTribePincer] == 1 && m.v[kCivRoles] == 1 &&
+              m.v[kSpaceContracts] == 1 && m.v[kSpaceAllies] == 1 && m.v[kSpaceFinale] == 1 &&
+              m.v[kAdventureShared] == 1);
         // Preserved user settings untouched
         CHECK(m.v[kPlayerLimit] == 3 && m.v[kAutosave] == 4 && m.v[kNameTags] == 0);
         // Applying Rivals again is idempotent (0 changes)
@@ -748,7 +757,7 @@ static void test_settings()
         int ch2 = apply_mode_preset_values(m, ini_defs, false);
         CHECK(ch2 > 0);
         CHECK(m.v[kFriendlyFire] == 0 && m.v[kCivOwnMoney] == kCivOwnMoneyDefault && m.v[kSpaceRivals] == 1);
-        CHECK(m.v[kDnaPace] == 0 && m.v[kPackHeal] == 0 && m.v[kPartyDifficulty] == 2); // restored to custom ini_defs, not hardcoded 1
+        CHECK(m.v[kDnaPace] == 0 && m.v[kPackHeal] == 0 && m.v[kPartyDifficulty] == 2);
         CHECK(m.v[kCellRegen] == 1 && m.v[kPackRescue] == 1 && m.v[kTribePincer] == 1 && m.v[kCivRoles] == 1 &&
               m.v[kSpaceContracts] == 1 && m.v[kAdventureShared] == 1);
         CHECK(m.v[kPlayerLimit] == 3 && m.v[kAutosave] == 4 && m.v[kNameTags] == 0);
@@ -1327,9 +1336,10 @@ static void test_history()
     CHECK(card_diff(mine, r) == (1u << kCreature | 1u << kTribe | 1u << kCiv));
     CHECK(!progress_differs(r.social + 0.005f, r.combat, r) && progress_differs(r.social, r.combat + 1, r) &&
           progress_differs(NAN, r.combat, r));
+    // GD-40 (BUG-1817): SpaceGame_SetArchetype is invoked AT MOST ONCE per campaign (any non-zero applied blocks further calls)
     CHECK(archetype_due(kWarrior, kWarrior, 12, 0) && !archetype_due(kWarrior, kShaman, 12, 0) &&
           !archetype_due(kWarrior, kWarrior, 9, 0) && !archetype_due(kWarrior, kWarrior, 12, kWarrior) &&
-          archetype_due(kWarrior, kWarrior, 12, kShaman) && !archetype_due(0, 0, 12, 0));
+          !archetype_due(kWarrior, kWarrior, 12, kShaman) && !archetype_due(0, 0, 12, 0));
     // who plays it: the switch and creature.mode own; a peer of session 1.3
     CHECK(active(true, false) && !active(false, false) && !active(true, true));
     CHECK(peer_reads(true, true, 1, 3, 1) && peer_reads(true, true, 1, 4, 1) && !peer_reads(true, true, 1, 2, 1) &&

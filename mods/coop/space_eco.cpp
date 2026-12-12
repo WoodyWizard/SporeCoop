@@ -35,9 +35,12 @@
 #include "game.h"
 #include "lifecycle.h"
 #include "own_world.h"
+#include "rivals.h"
 #include "space_ext.h"
 #include "space_logic.h"
+#include "space_map.h"
 #include "space_rivals.h"
+#include "space_rivals_logic.h"
 #include "sporekit_game.hpp"
 #include "wire/space_eco.h"
 
@@ -925,8 +928,58 @@ static void on_eco(const we::Eco& m)
     }
 }
 
+// GD-21 (BUG-1815): Gate hostile Species Eradicator (K_ECO_MUTATE / local h_Eradicate) in Rivals mode:
+// block all non-owner mutations on protected homeworlds, and require War on rival-owned colonies.
+static bool rivals_eco_mutate_allowed(uint8_t origin, uint32_t pid)
+{
+    bool riv = spacerivals::active() || spaceext::rivals();
+    if (!riv || !pid)
+        return true;
+    bool prot = spacerivals::is_protected_homeworld_planet(pid);
+    uint8_t owner_id = 0xFF;
+    if (a_HomePlanet) {
+        void* hp = cdecl_call<void*>(a_HomePlanet);
+        if (hp && skg::readable(hp, 0x188) && F<uint32_t>(hp, 0x184) == pid)
+            owner_id = spaceext::my_id();
+    }
+    if (owner_id == 0xFF) {
+        for (uint8_t id : spacemap::roster_ids()) {
+            const spacemap::Roster* ro = spacemap::roster_of(id);
+            if (!ro)
+                continue;
+            if (ro->home_planet == pid) {
+                owner_id = id;
+                break;
+            }
+            for (const auto& c : ro->colonies) {
+                if (c.planet == pid) {
+                    owner_id = id;
+                    break;
+                }
+            }
+            if (owner_id != 0xFF)
+                break;
+        }
+    }
+    bool sender_owns = (owner_id == origin);
+    bool target_rival_owned = (owner_id != 0xFF && owner_id != origin) || (prot && !sender_owns);
+    uint8_t check_target = (owner_id != 0xFF) ? owner_id : spaceext::my_id();
+    bool at_war = spacerivals::active()
+                      ? rivals::at_war(check_target, origin)
+                      : (spaceext::relation(check_target, origin) == spaceext::Relation::War);
+    return spacerivals::allow_rivals_world_packet(riv, prot, sender_owns, target_rival_owned, at_war);
+}
+
 static void __stdcall h_Eradicate(const uint32_t* key, void* planet)
 {
+    if (!g_applying_eradicate && g_fix && spaceext::in_space() && spaceext::connected() && !own_world::space_other()) {
+        uint32_t place = my_place();
+        if (place & 0x40000000u) {
+            uint32_t pid = place & 0x3FFFFFFFu;
+            if (pid && !rivals_eco_mutate_allowed(spaceext::my_id(), pid))
+                return;
+        }
+    }
     o_Eradicate(key, planet);
     if (g_applying_eradicate || !g_fix || !spaceext::in_space() || !spaceext::connected() || own_world::space_other() ||
         !key || !skg::readable(key, 12))
@@ -1012,7 +1065,7 @@ static bool apply_offplanet_eradicate(uint32_t pid, const wire::Key3& k)
     return true;
 }
 
-static void on_message(uint8_t kind, uint8_t, net::Reader& r)
+static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
 {
     if (own_world::space_other())
         return;
@@ -1022,7 +1075,7 @@ static void on_message(uint8_t kind, uint8_t, net::Reader& r)
         // BUG-1785 (SPACE-17): accept K_ECO_MUTATE while off-Space (editor/adventure) and queue in g_pending_erad_by_planet.
         if (!r.ok() || !pid || !(key[0] | key[1] | key[2]))
             return;
-        if (spacerivals::is_protected_homeworld_planet(pid))
+        if (!rivals_eco_mutate_allowed(origin, pid))
             return;
         uint32_t place = spaceext::in_space() ? my_place() : 0;
         if (spaceext::in_space() && o_Eradicate && (place & 0x40000000u) && (place & 0x3FFFFFFFu) == pid &&

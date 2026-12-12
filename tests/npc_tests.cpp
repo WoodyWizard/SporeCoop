@@ -24,6 +24,7 @@
 #include "npc_logic.h"
 #include "npc_proxy_rules.h"
 #include "max_hp_rule.h"
+#include "party_difficulty_logic.h"
 #include "social_logic.h"
 
 static int g_fail = 0;
@@ -1103,6 +1104,17 @@ static void test_social_logic()
         CHECK(resync_rate_ok(10.0, 0.0));
         CHECK(!resync_rate_ok(10.2, 10.0));
         CHECK(resync_rate_ok(10.6, 10.0));
+    }
+    // GD-25 (BUG-1808): packmate party_difficulty scaling symmetry (outgoing player_hits_npc & incoming npc_hits_player)
+    {
+        const int pct4p = party::percent(party::kAuto, 4); // 150%
+        CHECK(pct4p == 150);
+        // Packmate outgoing hit on wild NPC divides by 1.5 (30 -> 20)
+        CHECK(std::fabs(party::scale(30.f, party::Side::Npc, party::Side::Player, pct4p) - 20.f) < 1e-4f);
+        // Wild NPC incoming hit on packmate multiplies by 1.5 (20 -> 30)
+        CHECK(std::fabs(party::scale(20.f, party::Side::Player, party::Side::Npc, pct4p) - 30.f) < 1e-4f);
+        // 2-player auto (100%) leaves damage unchanged
+        CHECK(std::fabs(party::scale(20.f, party::Side::Player, party::Side::Npc, party::percent(party::kAuto, 2)) - 20.f) < 1e-4f);
     }
 }
 

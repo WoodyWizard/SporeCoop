@@ -18,9 +18,11 @@
 #include "drama.h"
 #include "fixes.h"
 #include "game.h"
+#include "i18n.h"
 #include "modes.h"
 #include "net/compat.h"
 #include "net/validate.h"
+#include "notify.h"
 #include "npc.h"
 #include "revive.h"
 #include "rivals.h"
@@ -30,6 +32,9 @@
 
 namespace coop_core {
 extern bool g_host_away;
+}
+namespace drama {
+bool flock_active();
 }
 
 namespace player_rules {
@@ -55,7 +60,20 @@ enum Kind : uint8_t {
     K_FRUIT_STIM = 13, // guest -> host {u16 npc_id}: thrown fruit impact stimulus 0x800 on Host NPC (BUG-1658)
     K_PACK_CMD = 14,   // guest -> host {u32 lo, u32 hi, u16 target_npc, u8 target_player}: guest pack relay (BUG-1650/BUG-1659)
 };
-static unsigned g_flock_sent, g_flock_got;
+static unsigned g_flock_sent, g_flock_got, g_flock_busy;
+static double g_flock_busy_note_at = -100.0;
+
+static void notify_flock_busy()
+{
+    const double now = H ? H->time_seconds() : 0.0;
+    if (now - g_flock_busy_note_at < 2.0)
+        return;
+    g_flock_busy_note_at = now;
+    g_flock_busy++;
+    notify::show(i18n::tr("Summon Flock unavailable: another flock is already active",
+                          "Призыв стаи недоступен: другая стая уже активна"),
+                 "info");
+}
 
 static bool is_host() { return C.sess && C.sess->role() == net::Role::Host && C.sess->connected(); }
 static bool is_guest() { return C.sess && C.sess->role() == net::Role::Client && C.sess->connected(); }
@@ -526,26 +544,32 @@ static int __cdecl h_AbilityTick(void* c, int a2, int a3, int a4, int a5, uint32
 {
     if (c && c == game::avatar() && revive::down())
         return 0; // BUG-1685: block special abilities while knocked out
-    if (c && st && st[1] == 0 && is_guest() && !host_away() && c == game::avatar() && game::in_creature_stage()) {
+    if (c && st && st[1] == 0 && c == game::avatar() && game::in_creature_stage()) {
         uint8_t* ab = ability_ptr(c, (int)st[0]);
         uint32_t abt = ab ? *(uint32_t*)(ab + 8) : 0;
-        if (abt == 0x33 && drama::g_flock_relay) { // BUG-0736: the own Summon Flock
-            net::Writer w;
-            w.u8(K_FLOCK);
-            C.sess->send_reliable_to(0, net::MSG_PLAYER_RULE, w);
-            g_flock_sent++;
+        if (is_host() && abt == 0x33 && drama::flock_active()) {
+            // GD-52 (BUG-1808): inform Host when the single shared Summon Flock event is already active ("none idle").
+            notify_flock_busy();
         }
-        // BUG-0501 / BUG-1650: relay both Raging Roar (0x31) and Siren Song (0x32) to Host.
-        if (abt == kRoar || abt == kSirenSong) {
-            float range = *(float*)(ab + 0xA8) + *(float*)(ab + 0xF4), secs = *(float*)(ab + 0xA0);
-            net::Writer w;
-            w.u8(K_ROAR);
-            w.u32(abt);
-            w.f32(range);
-            w.f32(secs);
-            C.sess->send_reliable_to(0, net::MSG_PLAYER_RULE, w);
-            g_roar_sent++;
-            g_roar_last_type = abt;
+        if (is_guest() && !host_away()) {
+            if (abt == 0x33 && drama::g_flock_relay) { // BUG-0736: the own Summon Flock
+                net::Writer w;
+                w.u8(K_FLOCK);
+                C.sess->send_reliable_to(0, net::MSG_PLAYER_RULE, w);
+                g_flock_sent++;
+            }
+            // BUG-0501 / BUG-1650: relay both Raging Roar (0x31) and Siren Song (0x32) to Host.
+            if (abt == kRoar || abt == kSirenSong) {
+                float range = *(float*)(ab + 0xA8) + *(float*)(ab + 0xF4), secs = *(float*)(ab + 0xA0);
+                net::Writer w;
+                w.u8(K_ROAR);
+                w.u32(abt);
+                w.f32(range);
+                w.f32(secs);
+                C.sess->send_reliable_to(0, net::MSG_PLAYER_RULE, w);
+                g_roar_sent++;
+                g_roar_last_type = abt;
+            }
         }
     }
     return o_AbilityTick(c, a2, a3, a4, a5, st);
@@ -1547,13 +1571,26 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         uint8_t k = r.u8();
         if (r.ok() && from == 0 && is_guest() && game::in_creature_stage())
             drama::from_host(k);
-    } else if (kind == K_FLOCK) { // BUG-0736, BUG-1652
+    } else if (kind == K_FLOCK) { // BUG-0736, BUG-1652, GD-52 (BUG-1808)
+        if (from == 0 && is_guest() && game::in_creature_stage()) {
+            uint8_t ok = r.left() ? r.u8() : 0;
+            if (!ok)
+                notify_flock_busy();
+            return;
+        }
         if (from == 0 || !is_host() || !drama::g_flock_relay || !game::in_creature_stage() || !game::avatar())
             return;
         g_flock_got++;
         void* p = relay_puppet(from); // BUG-1501
-        if (p && !game::is_dead(p))
-            drama::summon_for(p, from);
+        if (p && !game::is_dead(p)) {
+            if (!drama::summon_for(p, from)) {
+                // GD-52 (BUG-1808): notify casting Guest when a_StartKind fails ("none idle") instead of silent fail.
+                net::Writer w;
+                w.u8(K_FLOCK);
+                w.u8(0);
+                C.sess->send_reliable_to(from, net::MSG_PLAYER_RULE, w);
+            }
+        }
     } else if (kind == K_ROAR) {
         uint32_t t = r.u32();
         float range = r.f32(), secs = r.f32();
@@ -1639,7 +1676,7 @@ std::string status()
     out += b;
     snprintf(b, sizeof b, "player_rules: ufo fix=%d seen=%u skipped=%u\n", (int)g_ufo_fix, g_ufo_seen, g_ufo_skipped);
     out += b;
-    snprintf(b, sizeof b, "player_rules: flock fix=%d sent=%u got=%u\n", (int)drama::g_flock_relay, g_flock_sent, g_flock_got);
+    snprintf(b, sizeof b, "player_rules: flock fix=%d sent=%u got=%u busy=%u\n", (int)drama::g_flock_relay, g_flock_sent, g_flock_got, g_flock_busy);
     out += b;
     snprintf(b, sizeof b, "player_rules: live_puppet fix=%d refused=%u\n", (int)g_live_puppet_fix, g_live_refused);
     return out + b;

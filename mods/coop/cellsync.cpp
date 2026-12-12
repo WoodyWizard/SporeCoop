@@ -328,6 +328,12 @@ std::unordered_map<int, FoodTx> g_food_tx; // host: what each guest got last
 // (it rebuilds the whole level).
 constexpr double kDownTime = 10.0, kReviveHold = 1.5;
 double g_last_regen, g_invuln_until, g_last_tick;
+static double g_last_hurt_at = -100.0; // BUG-1807 (GD-25): timestamp of last combat damage taken by avatar
+void note_avatar_hurt()
+{
+    if (H)
+        g_last_hurt_at = H->time_seconds();
+}
 bool g_downed;
 static double g_down_since, g_hold;
 static net::Vec3 g_down_pos;
@@ -482,6 +488,14 @@ std::unordered_map<int, Ko> g_ko; // remote player -> knockout state
 std::unordered_map<uint8_t, double> g_recent_ff_attacker; // BUG-1685: recent FF/PvP attackers excluded from revive
 
 bool downed() { return g_downed && in_cell(); }
+
+int ko_cooldown_seconds()
+{
+    if (!H || !in_cell() || rivals_active() || !settings::on(settings::kCellKnockout))
+        return 0;
+    double rem = cell_logic::ko_cooldown_left(H->time_seconds(), g_ko_cd_until, g_fix_ko_cooldown);
+    return rem > 0.0 ? (int)std::ceil(rem) : 0;
+}
 
 void note_ff_attacker(uint8_t attacker_id)
 {
@@ -733,8 +747,8 @@ bool go_down(uint8_t* c)
             g_ko_cd_until = 0; // actual death clears the cooldown for the fresh respawn
             return false;
         }
-        if (nearest_partner(1e9f, nullptr, nullptr, true).empty())
-            return false; // alone in the pool: the vanilla death
+        if (nearest_partner(cell_logic::kKoRescueMaxDist, nullptr, nullptr, true).empty())
+            return false; // alone or no standing partner within rescue range (GD-04): the vanilla death
         g_downed = true;
         g_down_since = now;
         g_hold = 0;
@@ -775,7 +789,7 @@ static void downed_tick(uint8_t* a, double now, double dt)
         F<float>(a, kOpacity) = 1.f;
         g_invuln_until = now + 2.0;
         if (g_fix_ko_cooldown)
-            g_ko_cd_until = now + cell_logic::kKoCooldown;
+            g_ko_cd_until = cell_logic::ko_next_cooldown_until(now, true, true);
         g_n.revives++;
         effect(a, "cell_hatch_ice");
         send_ko(KO_REVIVED, 0, 1);
@@ -808,8 +822,10 @@ static void downed_tick(uint8_t* a, double now, double dt)
         at = down_pos();
     stop_at(a, at);
     F<uint8_t>(a, 0x04) = 1; // idle
-    F<int>(a, kHp) = 6;
+    F<int>(a, kHp) = cell_logic::kKoRespawnHp; // BUG-1807 (GD-04): timeout respawn at half HP (3) instead of full 6
     g_invuln_until = now + 3.0;
+    if (g_fix_ko_cooldown)
+        g_ko_cd_until = cell_logic::ko_next_cooldown_until(now, false, true); // BUG-1807 (GD-04): 45 s cooldown
     set_body(a, kSmall);
     F<float>(a, kOpacity) = 1.f;
     g_n.respawns++;
@@ -866,15 +882,17 @@ LIFECYCLE_HOOK("cell.meals.world", lifecycle::kWorldChange, 0,
                    g_pend_plant = false;
                    g_food_sent = g_plant_sent = -1;
                    g_host_pvp_cd.clear();
+                   g_last_hurt_at = -100.0;
                },
                false);
 
 
 
 
-// BUG-1568: Cell Rivals wscale divergence collision guard and fluid grid ViewBoxes float32 overflow guard (0x00E4E384).
+// BUG-1568 / BUG-1807 (GD-05): Cell Rivals wscale divergence collision guard and fluid grid ViewBoxes overflow guard.
 extern bool g_fix_rivals_wscale_solo_safe;
 extern bool rivals_wscale_puppet_unsafe(uint8_t* pup);
+extern void rivals_hint_scale_diverged(int target_id);
 extern void rivals_note_puppet_pair_skip();
 extern void rivals_note_fluid_box_clamp();
 
@@ -884,6 +902,12 @@ static void SK_CDECL h_PairSafe(uint8_t* a, uint8_t* b, float dt)
         uint8_t* av = avatar();
         uint8_t* pup = (a == av && modes::cell_is_puppet(b)) ? b : (b == av && modes::cell_is_puppet(a)) ? a : nullptr;
         if (pup && rivals_wscale_puppet_unsafe(pup)) {
+            if (rivals_active() && av && !g_downed && C.puppet_owner) {
+                int vo = C.puppet_owner(pup);
+                float spd = std::hypot(F<float>(av, kVel), F<float>(av, kVel + 4));
+                if (vo >= 0 && std::isfinite(spd) && spd > 0.5f && can_pvp_hurt(vo))
+                    rivals_hint_scale_diverged(vo);
+            }
             g_n.pairs_skipped++;
             rivals_note_puppet_pair_skip();
             return;
@@ -1162,9 +1186,11 @@ static void symbiosis_tick(double now)
     g_last_regen = now;
     int hp = F<int>(a, kHp);
     // the session setting cell.regen (live, the host's): off = no health from a partner nearby, as in a solo game
-    // WP-R2 (BUG-1546, 11.1 / 11.3.1) / BUG-1771 (EARLY-04): Symbiosis proximity regen is Together-only and requires a helper (non-KO, non-FF) partner
+    // WP-R2 (BUG-1546, 11.1 / 11.3.1) / BUG-1771 (EARLY-04) / BUG-1807 (GD-25): Symbiosis proximity regen is
+    // Together-only, requires >= 5 s out of combat since last damage taken, and a standing helper within 8 m.
     if (!rivals_active() && (!g_regen_setting || settings::on(settings::kCellRegen)) && hp > 0 && hp < 6 &&
-        !nearest_partner(12.f, nullptr, nullptr, true).empty()) {
+        cell_logic::regen_combat_ready(now, g_last_hurt_at) &&
+        !nearest_partner(cell_logic::kRegenRadius, nullptr, nullptr, true).empty()) {
         F<int>(a, kHp) = hp + 1;
         if (a_Rollover && F<uint32_t>(a, 0x248))
             skg::cdecl_call<void>(a_Rollover, a, hp);
@@ -1177,6 +1203,7 @@ void hurt_avatar(int dmg, int type)
     uint8_t* a = avatar();
     if (!a || dmg <= 0 || F<uint8_t>(a, kInvuln) || F<uint8_t>(a, kDying))
         return;
+    note_avatar_hurt(); // BUG-1807 (GD-25): reset proximity regen combat timer
     int old = F<int>(a, kHp), hp = old - dmg;
     g_n.bites_taken++;
     g_n.damage_taken += std::min(old, dmg);
@@ -2150,6 +2177,7 @@ void on_session_end()
     g_food_ack.clear();
     g_food_tx.clear();
     g_host_pvp_cd.clear(); // BUG-1705
+    g_last_hurt_at = -100.0; // BUG-1807 (GD-25)
     pace_reset(); // BUG-1309
     spend_reset(); // BUG-1249
     mate_session_end(); // BUG-1246
@@ -2515,6 +2543,56 @@ bool set_food_and_spent(int food, int spent, int plant)
 bool set_food_total(int food, int plant)
 {
     return set_food_and_spent(food, -1, plant);
+}
+
+// BUG-1807 (GD-53): advance Cell food total (e.g. unlocking losing Host's Cell->Creature evolve bar after a Guest
+// wins Cell Rivals) while absorbing the unearned DNAForFood delta into S+0x2C (spent) so spendable DNA stays capped
+// at what Host actually earned before the unlock.
+bool set_food_preserve_dna(int food)
+{
+    if (!(in_cell() && S() && avatar()))
+        return false;
+    food_in_step([food] {
+        uint8_t* s = S();
+        if (!s)
+            return;
+        int cur_food = F<int32_t>(s, 0x1C);
+        int cur_plant = F<int32_t>(s, 0x20);
+        int cur_spent = F<int32_t>(s, 0x2C);
+        int clamped = std::clamp(food, 0, 1000);
+        using DnaFor_t = int(__fastcall*)(int);
+        int dna_before = (a_DnaFor && cur_food >= 0 && cur_food <= 1000) ? ((DnaFor_t)a_DnaFor)(cur_food) : -1;
+        bool herb_only = false;
+        if (uint8_t* av = avatar(); av && a_ModelData) {
+            auto* k = (uint32_t*)(av + kModelKey);
+            if (uint8_t* md = k[0] ? skg::cdecl_call<uint8_t*>(a_ModelData, k[0], k[1], k[2]) : nullptr)
+                herb_only = !md[0x1250] && md[0x1251];
+        }
+        int want_plant = cell_logic::preserve_plant_food(cur_food, cur_plant, clamped, herb_only);
+        int diff = clamped - cur_food;
+        if (diff != 0) {
+            bool is_plant = want_plant != cur_plant;
+            {
+                callguard::Hold food_guard(g_food_guard);
+                o_AddFood(diff, is_plant);
+            }
+        }
+        int after_food = F<int32_t>(s, 0x1C);
+        F<int32_t>(s, 0x20) = std::clamp(want_plant, 0, std::max(0, after_food));
+        int dna_after = (a_DnaFor && after_food >= 0 && after_food <= 1000) ? ((DnaFor_t)a_DnaFor)(after_food) : -1;
+        int next_spent = cell_rivals_logic::host_unlock_adjusted_spent(cur_spent, dna_before, dna_after);
+        if (g_fix_dna_nonneg && dna_after >= 0) {
+            int capped = cell_logic::clamp_spent(next_spent, dna_after, true);
+            if (capped != next_spent)
+                g_dna_clamped++;
+            next_spent = capped;
+        }
+        F<int32_t>(s, 0x2C) = next_spent;
+        H->log(M, SK_INFO,
+               "cell: unlocked food %d -> %d preserving DNA budget (spent %d -> %d, dna_for_food %d -> %d, GD-53)",
+               cur_food, after_food, cur_spent, next_spent, dna_before, dna_after);
+    });
+    return true;
 }
 
 // BUG-0351 diagnostics: what the cell editor's DNA budget is made of. The game's request (0xE59800)

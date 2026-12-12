@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
-"""BUG-0830: a survey contract with three players, one of them joining the crew late and staying home.
+"""BUG-0830 / GD-45: a survey contract with three players where Alice and Bob activate the crew before Carol tries late.
 
-Alice (host) offers a survey of one star; Alice and Bob accept (two ships needed: active). Carol accepts too while
-it runs and stays in the home system. Alice and Bob jump to the target: the survey must be done (on every machine)
-and pay its reward into the game money of every machine.
-
-Before the fix a target counted only with every crew member at the star: Carol at home kept it at 0/1 until the
-contract timed out and nobody was paid. SPORE_FIX_OFF=space.survey_needed: FAIL.
+Alice (host) offers a survey of one star; Alice and Bob accept (two ships needed: active). Under GD-45, accept()
+locks once the contract is S_ACTIVE so Carol cannot join late for free rewards. Alice and Bob jump to the target:
+the survey completes on every machine and pays its reward into the shared budget.
 
   SPORE_LANE=2 python3 tools/tests/coop_party_space_survey.py
 """
@@ -61,8 +58,13 @@ def run(p):
     for x in (alice, bob):
         print(f'  {x.name}:', sp(x, 'contracts accept'), flush=True)
     ck(wait(lambda: cst(alice).get('state') == 'active', 10), f'Alice and Bob make the crew: active ({cst(alice)})')
-    print('  Carol (late):', sp(carol, 'contracts accept'), flush=True)
-    ck(wait(lambda: len(cst(alice).get('crew', '').split(',')) == 3, 10), f'Carol is in the crew too ({cst(alice).get("crew")})')
+    # GD-45 (BUG-1814): accept() locks once a contract is S_ACTIVE so late players cannot join for free rewards.
+    r_carol = sp(carol, 'contracts accept')
+    print('  Carol (late after S_ACTIVE):', r_carol, flush=True)
+    time.sleep(1.5)
+    crew_now = [x for x in cst(alice).get('crew', '').split(',') if x]
+    ck('no contract' in r_carol and len(crew_now) == 2,
+       f'GD-45: late accept after S_ACTIVE is rejected and crew stays 2 ({r_carol!r}, crew={crew_now})')
     m0 = {x.name: cmoney(x) for x in p.all}
     for x in (alice, bob):
         print(f'  {x.name} jumpto {star}:', sp(x, 'jumpto', star), flush=True)

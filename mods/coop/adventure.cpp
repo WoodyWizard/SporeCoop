@@ -35,10 +35,12 @@
 #include "driver.h"
 #include "fixes.h"
 #include "game.h"
+#include "i18n.h"
 #include "lifecycle.h"
 #include "modes.h"
 #include "net/interp.h"
 #include "net/protocol.h"
+#include "party_difficulty.h"
 #include "settings.h"
 #include "sporekit_game.hpp"
 
@@ -231,9 +233,16 @@ static wire::Key3 g_presence_sent_mission;
 static bool g_presence_sent_active = false;
 static double g_last_presence_sent = -1e9;
 
-// Guest downed/respawn, Poison Blade DoT ticks, & GA time-pause state (BUG-1653, BUG-1670)
+// Captain downed/respawn, shared party lives, Poison Blade DoT ticks, & GA time/gather state (BUG-1653, BUG-1670, BUG-1816)
 static GuestRespawnState g_guest_respawn;
+static PartyLivesState g_party_lives;
 static bool g_remote_paused = false;
+static int g_leader_speed_idx = 0;
+static double g_speed_notice_at = -1e9;
+static double g_act_gather_until = -1e9;
+static bool g_act_gather_has_pos = false;
+static net::Vec3 g_act_gather_pos{};
+static creations::Key g_last_own_captain{};
 static double g_last_vehicle_send = -1e9;
 static std::unordered_map<uint32_t, game::LiveRef> g_paired_vehicles; // host_key -> local vehicle LiveRef
 static std::unordered_map<uint32_t, uint32_t> g_vehicle_local_to_host; // local vehicle serial -> host_key (BUG-1738)
@@ -305,6 +314,7 @@ struct AdvNativeJob {
     uint8_t outcome_state = 0;
     ext::PropEvent prop;
     ext::AbilityFx ability;
+    uint8_t ability_from = 0xFF;
     UnpairedHostActor spawn_actor;
     int32_t spawn_act = 0;
     game::LiveRef target_ref;
@@ -350,12 +360,14 @@ static HostAdvInvite g_host_adv_sent; // host: last K_HOST_ADV broadcast
 static HostAdvInvite g_host_adv;      // guest: latest K_HOST_ADV received from host
 static bool g_adv_join_queued = false;
 static uint32_t g_adv_join_key[3] = {};
+static uint32_t g_adv_join_captain[3] = {};
 
 static void clear_invite_state()
 {
     g_host_adv_sent = {};
     g_host_adv = {};
     g_adv_join_queued = false;
+    g_adv_join_captain[0] = g_adv_join_captain[1] = g_adv_join_captain[2] = 0u;
 }
 
 SESSION_STATE("adventure.invite", nullptr, clear_invite_state,
@@ -770,6 +782,152 @@ static void set_remote_time_pause(bool paused)
 }
 
 // ---------------- Reset & Lifecycle ----------------
+static std::string peer_display_name(uint8_t pid)
+{
+    if (C.sess) {
+        std::string nm = C.sess->name_of(pid);
+        if (!nm.empty())
+            return nm;
+    }
+    return pid == 0 ? "Host" : ("Player " + std::to_string((unsigned)pid));
+}
+
+static void refresh_party_active_members()
+{
+    if (!connected() || !C.sess)
+        return;
+    const uint8_t me = my_id();
+    uint8_t mask = 0;
+    if (me < PartyLivesState::kMaxPlayers)
+        mask |= (uint8_t)(1u << me);
+
+    std::unordered_set<uint8_t> session_ids;
+    for (const auto& p : C.sess->players())
+        session_ids.insert(p.id);
+
+    if (is_run_leader()) {
+        for (const auto& kv : g_host_visitors) {
+            if (kv.first < PartyLivesState::kMaxPlayers && session_ids.count(kv.first))
+                mask |= (uint8_t)(1u << kv.first);
+        }
+        if (is_host()) {
+            wire::Key3 mk = current_mission();
+            if (!PeerElection::is_empty_key(mk)) {
+                for (uint8_t pid : g_host_election.members_of(mk))
+                    if (pid < PartyLivesState::kMaxPlayers && session_ids.count(pid))
+                        mask |= (uint8_t)(1u << pid);
+            }
+        }
+    } else if (is_run_follower()) {
+        uint8_t ldr = run_leader_peer();
+        if (ldr < PartyLivesState::kMaxPlayers && session_ids.count(ldr))
+            mask |= (uint8_t)(1u << ldr);
+    }
+
+    if (C.puppet_of) {
+        for (const auto& p : C.sess->players()) {
+            if (p.id == me || p.id >= PartyLivesState::kMaxPlayers)
+                continue;
+            void* pup = C.puppet_of(p.id);
+            if (pup && game::creature_listed(pup))
+                mask |= (uint8_t)(1u << p.id);
+        }
+    }
+    g_party_lives.active_mask = mask;
+    g_party_lives.downed_mask &= mask;
+}
+
+static void leader_broadcast_party_lives(uint8_t target_peer = 0xFF)
+{
+    if (!play_full_enabled() || !is_run_leader() || !g_host_journal.active() || !connected())
+        return;
+    ext::PartyLifeMsg msg;
+    msg.hdr = {g_host_journal.mission, g_host_journal.run_id};
+    msg.op = ext::LIFE_STATE;
+    msg.actor_id = my_id();
+    msg.lives_remaining = g_party_lives.lives_remaining;
+    msg.downed_mask = g_party_lives.downed_mask;
+    if (target_peer != 0xFF)
+        send_to_peer_u8(target_peer, ext::K_PARTY_LIVES, msg, true);
+    else
+        broadcast_adv_u8(ext::K_PARTY_LIVES, msg, true);
+}
+
+static void follower_send_party_life(uint8_t op)
+{
+    if (!play_full_enabled() || !is_run_follower() || g_guest_journal.run_id == 0 || !host_reads_adv())
+        return;
+    ext::PartyLifeMsg msg;
+    msg.hdr = {g_guest_journal.mission, g_guest_journal.run_id};
+    msg.op = op;
+    msg.actor_id = my_id();
+    msg.lives_remaining = g_guest_respawn.lives_remaining;
+    msg.downed_mask = g_party_lives.downed_mask;
+    send_to_peer_u8(run_leader_peer(), ext::K_PARTY_LIVES, msg, true);
+}
+
+static void trigger_leader_mission_fail(const char* why, bool out_of_lives)
+{
+    if (!is_run_leader() || !g_host_journal.active() || g_host_journal.outcome != 0)
+        return;
+    g_guest_respawn.downed = false;
+    set_remote_time_pause(false);
+    if (const JournalEntry* e = g_host_journal.commit_outcome(6u)) {
+        g_outcomes_sent++;
+        send_journal_entry(0, *e, true);
+        if (C.feed) {
+            C.feed(out_of_lives
+                       ? i18n::tr("No shared party lives remaining - mission failed!",
+                                  "Общие жизни команды закончились - миссия провалена!")
+                       : i18n::tr("All captains downed - mission failed!",
+                                  "Все капитаны повержены - миссия провалена!"));
+        }
+        AdvNativeJob job;
+        job.kind = AdvJobKind::ApplyOutcome;
+        job.run_id = g_host_journal.run_id;
+        job.outcome_state = 6u;
+        queue_adv_job(std::move(job));
+        H->log(M, SK_INFO, "adventure: leader failing mission (%s, lives=%u downed_mask=%02X seq=%u)",
+               why, (unsigned)g_party_lives.lives_remaining, (unsigned)g_party_lives.downed_mask, e->seq);
+    }
+}
+
+static int active_adventure_players()
+{
+    refresh_party_active_members();
+    int n = (int)g_party_lives.active_count();
+    if (n < 1)
+        n = 1;
+    if (is_host()) {
+        wire::Key3 mk = current_mission();
+        if (!PeerElection::is_empty_key(mk))
+            n = std::max(n, (int)g_host_election.members_of(mk).size());
+    }
+    n = std::max(n, 1 + (int)g_host_visitors.size());
+    return n;
+}
+
+static int current_ga_party_percent()
+{
+    if (!connected() || !is_run_leader())
+        return 100;
+    int choice = settings::get(settings::kPartyDifficulty);
+    // Respect `coop.fix core.party_tuning off` on Host for explicit fixed percentages.
+    if (is_host() && choice != party::k100 && choice != party::kAuto && party::percent_now() == 100)
+        return 100;
+    return adventure_party_percent(choice, active_adventure_players());
+}
+
+static float scale_ga_player_hit_npc(float damage)
+{
+    if (!std::isfinite(damage) || damage <= 0.f || !connected() || !is_run_leader())
+        return damage;
+    int choice = settings::get(settings::kPartyDifficulty);
+    if (is_host() && choice != party::kAuto)
+        return party::player_hits_npc(damage);
+    return scale_player_hit_npc(damage, current_ga_party_percent());
+}
+
 static void reset_guest_run_state(void* pm, bool reset_journal)
 {
     if (reset_journal)
@@ -785,6 +943,10 @@ static void reset_guest_run_state(void* pm, bool reset_journal)
     g_mirrored_bldg_deaths.clear();
     g_unpaired_hosts.reset();
     g_guest_respawn.reset();
+    g_party_lives.reset();
+    g_leader_speed_idx = 0;
+    g_act_gather_until = -1e9;
+    g_act_gather_has_pos = false;
     g_active_dots.clear();
     set_remote_time_pause(false);
     g_jump_queued_act = -1;
@@ -815,6 +977,10 @@ static void reset_adventure_state(const char* why)
     g_adv_jobs.clear();
     g_unpaired_hosts.reset();
     g_guest_respawn.reset();
+    g_party_lives.reset();
+    g_leader_speed_idx = 0;
+    g_act_gather_until = -1e9;
+    g_act_gather_has_pos = false;
     g_active_dots.clear();
     g_leader_id = kNoLeader;
     g_last_playmode = nullptr;
@@ -922,6 +1088,14 @@ static void host_broadcast_fallback_invite()
 static void on_player_leave(uint8_t id)
 {
     g_host_visitors.erase(id);
+    g_party_lives.set_active(id, false);
+    if (is_run_leader() && g_host_journal.active() && g_host_journal.outcome == 0 && play_full_enabled()) {
+        refresh_party_active_members();
+        if (g_guest_respawn.downed && g_party_lives.should_fail_mission())
+            trigger_leader_mission_fail("last standing teammate left", g_party_lives.lives_remaining == 0);
+        else
+            leader_broadcast_party_lives();
+    }
     if (is_host()) {
         bool had_invite = (g_peer_invites.erase(id) > 0);
         wire::Key3 old_m;
@@ -1058,6 +1232,14 @@ static void queue_jump_to_act(int32_t act)
             int32_t cur_act = skg::field<int32_t>(pm, 0xB8);
             if (cur_act >= s_target_act)
                 return;
+            // GD-63: Capture leader puppet position before SetCurrentAct clears partner puppets.
+            if (is_run_follower() && play_full_enabled() && C.puppet_of) {
+                void* ldr_pup = C.puppet_of(run_leader_peer());
+                if (ldr_pup && game::creature_listed(ldr_pup)) {
+                    g_act_gather_pos = game::position(ldr_pup);
+                    g_act_gather_has_pos = true;
+                }
+            }
             int32_t num_acts = scenario_num_acts();
             callguard::Hold applying(g_adv_applying);
             bool advanced = false;
@@ -1081,8 +1263,11 @@ static void queue_jump_to_act(int32_t act)
                 skg::thiscall<void>(a_JumpToAct, pm, s_target_act);
                 advanced = true;
             }
-            if (advanced)
+            if (advanced) {
                 g_acts_applied++;
+                if (is_run_follower() && play_full_enabled())
+                    g_act_gather_until = (H ? H->time_seconds() : g_now) + 3.0;
+            }
         },
         nullptr);
 }
@@ -1171,6 +1356,10 @@ static void host_start_fresh_run(void* pm, int32_t act, int32_t state, const cha
     g_vehicle_local_to_host.clear();
     g_adv_jobs.clear();
     g_active_dots.clear();
+    g_guest_respawn.reset();
+    g_party_lives.reset();
+    g_leader_speed_idx = 0;
+    refresh_party_active_members();
     g_last_playmode = pm;
     if (H)
         H->log(M, SK_INFO, "adventure: host started run %08X (%s, mission=%08X/%08X act=%d state=%d)",
@@ -1288,6 +1477,10 @@ static void SK_THISCALL h_CreditGoal(void* play, void* goal, void* spatial1, voi
         o_CreditGoal(play, goal, spatial1, spatial2);
         return;
     }
+
+    // BUG-1816 (GD-18): Suppress local goal triggers while captain is downed (keep native defeat pass-through safe).
+    if (play_full_enabled() && g_guest_respawn.downed && !should_pass_credit_natively(gd.kind, spatial1 != nullptr))
+        return;
 
     if (is_run_leader()) {
         host_ensure_run(pm, act, state);
@@ -1516,8 +1709,8 @@ static void __cdecl h_ReactToPowerup(void* obj1, void* obj2, void* contact)
     wire::adventure::RunHeader hdr;
     if (!active_run_hdr(hdr))
         return;
-    if (pkind >= 1u && pkind <= 5u) {
-        // Powerup pickup consumed if destroyed/gone after ReactToPowerup
+    if (should_sync_powerup_destroy(pkind)) {
+        // Powerup pickup consumed if destroyed/gone after ReactToPowerup (MedKit=1 and EnergyKit=2 stay per-captain, GD-63)
         if (!game::live(pref) || game::is_destroyed(p_obj)) {
             ext::PropEvent ev;
             ev.hdr = hdr;
@@ -1650,6 +1843,10 @@ static bool snapshot_creature_goals(void* c, uint32_t& out_sig)
 // and Poison Blade DoT (0x00C20390 case 2 -> 0x00BCA980).
 static bool SK_THISCALL h_CreatureAbilityHit(void* attacker, void* target_combatant, uint32_t ability_idx, uint32_t arg3)
 {
+    // BUG-1816 (GD-18): Suppress outgoing captain abilities while downed.
+    if (game::on_main() && play_full_enabled() && connected() && in_scenario() && g_guest_respawn.downed && attacker &&
+        attacker == game::avatar())
+        return false;
     bool want_track = game::on_main() && !g_in_ability_mirror && play_full_enabled() && connected() && in_scenario() &&
                       attacker && target_combatant;
     void* pre_target_c = nullptr;
@@ -1732,12 +1929,15 @@ static bool SK_THISCALL h_CreatureAbilityHit(void* attacker, void* target_combat
     float zero_dir[3] = {0.f, 0.f, 0.f};
     if (ab_type == 0x1Du) {
         // Ally Heal (0x1D): Spore invokes CreatureAbilityHit once per healed ally, so debounce per cast (BUG-1737).
+        // Carry caster world position in fx.dir so receivers enforce the 35 m range cap (BUG-1816 GD-63).
         static uint32_t s_heal_run = 0;
         static double s_heal_t = -10.0;
         if (s_heal_run != hdr.run_id || (g_now - s_heal_t) >= 0.25) {
             s_heal_run = hdr.run_id;
             s_heal_t = g_now;
-            emit(ext::AB_ALLY_HEAL, duration, power > 0.f ? power : 50.f, zero_dir);
+            net::Vec3 pa = game::position(attacker);
+            float cpos[3] = {pa.x, pa.y, pa.z};
+            emit(ext::AB_ALLY_HEAL, duration, power > 0.f ? power : 50.f, cpos);
         }
     } else if (ab_type == 0x1Fu && target_c && target_hk) {
         // Knockback / Charge impulse (0x1F)
@@ -1857,9 +2057,24 @@ static void SK_THISCALL h_OnLoseAlly(void* play, void* creature)
     }
 }
 
-// BUG-1670: GA Speed 1x/2x/3x (cGameTimeManager::SetSpeed 0x00B32560).
+// BUG-1670 / BUG-1816 (GD-63): GA Speed 1x/2x/3x (cGameTimeManager::SetSpeed 0x00B32560) is Run-Leader only.
 static void SK_THISCALL h_SetSpeed(void* tm, int speed_idx)
 {
+    if (game::on_main() && !g_in_time_sync && play_full_enabled() && connected() && in_scenario() &&
+        speed_idx >= 0 && speed_idx <= 2) {
+        wire::adventure::RunHeader hdr;
+        void* pm = nullptr;
+        int32_t st = -1, act = -1, comp = -1;
+        if (is_run_follower() && active_run_hdr(hdr) && play_info(pm, st, act, comp) && st == 3 &&
+            speed_idx != g_leader_speed_idx) {
+            if (C.feed && (g_now - g_speed_notice_at) >= 2.0) {
+                g_speed_notice_at = g_now;
+                C.feed(i18n::tr("Only the Run Leader can change adventure speed",
+                                "Только лидер забега может менять скорость приключения"));
+            }
+            return;
+        }
+    }
     if (o_SetSpeed)
         o_SetSpeed(tm, speed_idx);
     if (!game::on_main() || g_in_time_sync || !play_full_enabled() || !connected() || !in_scenario())
@@ -1869,12 +2084,10 @@ static void SK_THISCALL h_SetSpeed(void* tm, int speed_idx)
     wire::adventure::RunHeader hdr;
     if (!active_run_hdr(hdr))
         return;
-    ext::TimeSync msg{hdr, ext::TIME_SPEED, speed_idx};
     if (is_run_leader()) {
+        g_leader_speed_idx = speed_idx;
+        ext::TimeSync msg{hdr, ext::TIME_SPEED, speed_idx};
         broadcast_adv_u8(ext::K_TIME_SYNC, msg, true);
-        g_time_syncs++;
-    } else if (is_run_follower() && host_reads_adv()) {
-        send_to_peer_u8(run_leader_peer(), ext::K_TIME_SYNC, msg, true);
         g_time_syncs++;
     }
 }
@@ -1960,16 +2173,53 @@ static void SK_THISCALL h_SetState(void* play, int state)
     }
 
     if (is_run_leader()) {
+        // BUG-1816 (GD-18): Symmetric downed/rescue fallback for Run Leader when a non-damage death bypassed
+        // damage_filter while standing teammates and shared lives remain (never holds Pause-menu Abort 4->6).
+        if (play_full_enabled() && prev_state == 3 && state == 6 && g_host_journal.active() &&
+            g_host_journal.outcome == 0) {
+            if (void* av = game::avatar(); av && game::is_dead(av)) {
+                refresh_party_active_members();
+                if (g_party_lives.has_standing_teammate(my_id()) && g_party_lives.lives_remaining > 0 &&
+                    skg::readable((uint8_t*)av + game::kDeadOff, 1)) {
+                    *(uint8_t*)((uint8_t*)av + game::kDeadOff) = 0;
+                    game::set_health(av, 1.f);
+                    game::stop(av);
+                    net::Vec3 p = game::position(av);
+                    net::Quat q = game::orientation(av);
+                    float pf[3] = {p.x, p.y, p.z};
+                    float rf[4] = {q.x, q.y, q.z, q.w};
+                    g_guest_respawn.lives_remaining = g_party_lives.lives_remaining;
+                    if (g_guest_respawn.on_lethal_hit(g_now, pf, rf)) {
+                        g_party_lives.set_downed(my_id(), true);
+                        leader_broadcast_party_lives();
+                        if (C.feed) {
+                            C.feed(g_guest_respawn.allow_teammate_revive
+                                       ? i18n::tr("Captain downed! A teammate can revive nearby or respawn in 5 s",
+                                                  "Капитан повержен! Напарник может поднять рядом или возрождение через 5 с")
+                                       : i18n::tr("Captain downed (revive on cooldown)! Respawning in 5 s using a shared life",
+                                                  "Капитан повержен (поднятие на перезарядке)! Возрождение через 5 с за общую жизнь"));
+                        }
+                        if (g_party_lives.should_fail_mission())
+                            trigger_leader_mission_fail("party wipe", g_party_lives.lives_remaining == 0);
+                        return;
+                    }
+                }
+            }
+        }
         o_SetState(play, state);
         if (play_full_enabled() && g_host_journal.active()) {
             if (state == 4 && prev_state != 4) {
                 ext::TimeSync ts{{g_host_journal.mission, g_host_journal.run_id}, ext::TIME_PAUSE, 1};
                 broadcast_adv_u8(ext::K_TIME_SYNC, ts, true);
                 g_time_syncs++;
+                if (C.feed && active_adventure_players() > 1)
+                    C.feed(i18n::tr("Adventure paused for all teammates", "Приключение на паузе для всех участников"));
             } else if (prev_state == 4 && state != 4) {
                 ext::TimeSync ts{{g_host_journal.mission, g_host_journal.run_id}, ext::TIME_PAUSE, 0};
                 broadcast_adv_u8(ext::K_TIME_SYNC, ts, true);
                 g_time_syncs++;
+                if (C.feed && active_adventure_players() > 1)
+                    C.feed(i18n::tr("Adventure resumed for all teammates", "Приключение продолжено для всех участников"));
             }
         }
         if (state == 3 && (prev_state == 5 || prev_state == 6)) {
@@ -1999,16 +2249,25 @@ static void SK_THISCALL h_SetState(void* play, int state)
                         : should_hold_guest_state(state, in_run, has_outcome);
         if (hold) {
             g_guest_fail_held++;
-            // BUG-1653: Fallback recovery if a lethal non-damage death bypassed damage_filter:
-            // trigger GuestRespawnState so the follower is never stranded dead.
+            // BUG-1653 / BUG-1816 (GD-18): Fallback recovery if a lethal non-damage death bypassed damage_filter:
+            // trigger shared downed/respawn state so the follower is never stranded dead.
             if (play_full_enabled()) {
                 if (void* av = game::avatar()) {
                     if (game::is_dead(av) && skg::readable((uint8_t*)av + game::kDeadOff, 1)) {
                         *(uint8_t*)((uint8_t*)av + game::kDeadOff) = 0;
                         game::set_health(av, 1.f);
+                        game::stop(av);
                         net::Vec3 p = game::position(av);
+                        net::Quat q = game::orientation(av);
                         float pf[3] = {p.x, p.y, p.z};
-                        g_guest_respawn.on_lethal_hit(g_now, pf);
+                        float rf[4] = {q.x, q.y, q.z, q.w};
+                        g_guest_respawn.lives_remaining = g_party_lives.lives_remaining;
+                        if (g_guest_respawn.on_lethal_hit(g_now, pf, rf)) {
+                            g_party_lives.set_downed(my_id(), true);
+                            follower_send_party_life(ext::LIFE_DOWNED);
+                        } else if (g_guest_respawn.lives_remaining == 0) {
+                            follower_send_party_life(ext::LIFE_OUT_OF_LIVES);
+                        }
                     }
                 }
             }
@@ -2365,6 +2624,9 @@ static void apply_prop_event_native(const ext::PropEvent& ev)
         break;
     }
     case ext::PROP_POWERUP: {
+        // BUG-1816 (GD-63): Never destroy MedKit (1) or EnergyKit (2) remotely so every captain gets their own pickup.
+        if (!should_sync_powerup_destroy(ev.extra))
+            break;
         void* obj = find_scenario_object_near(ev.obj_id, ev.class_id, ev.pos);
         if (obj) {
             mark_mirrored_object_dead(obj, ev.obj_id);
@@ -2448,7 +2710,7 @@ static void apply_prop_event_native(const ext::PropEvent& ev)
     }
 }
 
-static void apply_ability_fx_native(void* pm, const ext::AbilityFx& fx)
+static void apply_ability_fx_native(void* pm, const ext::AbilityFx& fx, uint8_t from_peer = 0xFF)
 {
     if (!std::isfinite(fx.duration) || !std::isfinite(fx.magnitude) || !wire::finite3(fx.dir))
         return;
@@ -2458,28 +2720,53 @@ static void apply_ability_fx_native(void* pm, const ext::AbilityFx& fx)
     case ext::AB_ALLY_HEAL: {
         if (fx.magnitude <= 0.f)
             return;
+        // BUG-1816 (GD-63): Enforce 35 m radius around caster (fx.dir carries caster pos; fallback to puppet pos for legacy peers).
+        float cpos[3] = {fx.dir[0], fx.dir[1], fx.dir[2]};
+        bool have_cpos = (cpos[0] * cpos[0] + cpos[1] * cpos[1] + cpos[2] * cpos[2]) > 1e-4f;
+        if (!have_cpos && from_peer != 0xFF && C.puppet_of) {
+            void* pup = C.puppet_of(from_peer);
+            if (pup && game::creature_listed(pup)) {
+                net::Vec3 pp = game::position(pup);
+                cpos[0] = pp.x; cpos[1] = pp.y; cpos[2] = pp.z;
+                have_cpos = true;
+            }
+        }
         if (void* av = game::avatar()) {
-            if (!game::is_dead(av)) {
-                float cur = game::health(av);
-                float max_hp = game::max_health(av);
-                if (max_hp > 0.f && cur < max_hp)
-                    game::set_health(av, std::min(max_hp, cur + fx.magnitude));
+            if (!game::is_dead(av) && !g_guest_respawn.downed) {
+                net::Vec3 avp = game::position(av);
+                float tp[3] = {avp.x, avp.y, avp.z};
+                if (!have_cpos || within_ally_heal_range(cpos, tp, kAllyHealMaxRange)) {
+                    float cur = game::health(av);
+                    float max_hp = game::max_health(av);
+                    if (max_hp > 0.f && cur < max_hp)
+                        game::set_health(av, std::min(max_hp, cur + fx.magnitude));
+                }
             }
         }
         if (is_run_leader()) {
-            float amt = fx.magnitude;
+            struct HealCtx {
+                float amt;
+                bool have_cpos;
+                float cpos[3];
+            } hctx{fx.magnitude, have_cpos, {cpos[0], cpos[1], cpos[2]}};
             game::for_each_object(
                 [](void* obj, uint32_t noun, void* u) {
                     if (noun != kCreatureNoun || game::is_dead(obj) || !game::pack_member(obj))
                         return true;
+                    const auto* h = static_cast<const HealCtx*>(u);
+                    if (h->have_cpos) {
+                        net::Vec3 op = game::position(obj);
+                        float tp[3] = {op.x, op.y, op.z};
+                        if (!within_ally_heal_range(h->cpos, tp, kAllyHealMaxRange))
+                            return true;
+                    }
                     float cur = game::health(obj);
                     float max_hp = game::max_health(obj);
-                    float heal = *(const float*)u;
                     if (max_hp > 0.f && cur < max_hp)
-                        game::set_health(obj, std::min(max_hp, cur + heal));
+                        game::set_health(obj, std::min(max_hp, cur + h->amt));
                     return true;
                 },
-                &amt);
+                &hctx);
         }
         break;
     }
@@ -2604,19 +2891,30 @@ static void tick_poison_dots(double now, int32_t state)
         }
         if (now >= it->next_tick) {
             it->next_tick += 1.0;
-            game::apply_damage(c, it->tick_dmg, 2, av);
+            // BUG-1816 (GD-44): Apply symmetric party difficulty scaling to Poison Blade DoT ticks.
+            float dmg = scale_ga_player_hit_npc(it->tick_dmg);
+            game::apply_damage(c, dmg, 2, av);
         }
         ++it;
     }
 }
 
-static void apply_time_sync_native(const ext::TimeSync& ts)
+static void apply_time_sync_native(const ext::TimeSync& ts, uint8_t from_peer = 0xFF)
 {
     callguard::Hold syncing(g_in_time_sync);
     g_time_syncs++;
     if (ts.op == ext::TIME_PAUSE) {
-        set_remote_time_pause(ts.value != 0);
+        bool want = (ts.value != 0);
+        bool changed = (g_remote_paused != want);
+        set_remote_time_pause(want);
+        if (changed && C.feed) {
+            uint8_t who = from_peer != 0xFF ? from_peer : run_leader_peer();
+            C.feed(peer_display_name(who) +
+                   (want ? i18n::tr(" paused the adventure", " поставил(а) приключение на паузу")
+                         : i18n::tr(" resumed the adventure", " возобновил(а) приключение")));
+        }
     } else if (ts.op == ext::TIME_SPEED && o_SetSpeed && a_TimeManagerGet && ts.value >= 0 && ts.value <= 2) {
+        g_leader_speed_idx = ts.value;
         if (void* tm = skg::cdecl_call<void*>(a_TimeManagerGet))
             o_SetSpeed(tm, ts.value);
     }
@@ -3057,7 +3355,8 @@ static void drain_adv_jobs_task(void*)
                 callguard::Hold applying_outcome(g_adv_applying_outcome);
                 o_SetState(pm, (int)job.outcome_state);
                 g_outcomes_applied++;
-                H->log(M, SK_INFO, "adventure: follower applied leader outcome=%u", job.outcome_state);
+                H->log(M, SK_INFO, "adventure: applied run outcome=%u (leader=%d)", job.outcome_state,
+                       (int)is_run_leader());
             }
             break;
         case AdvJobKind::PropEvent:
@@ -3066,7 +3365,7 @@ static void drain_adv_jobs_task(void*)
             break;
         case AdvJobKind::AbilityFx:
             if (state == 3)
-                apply_ability_fx_native(pm, job.ability);
+                apply_ability_fx_native(pm, job.ability, job.ability_from);
             break;
         case AdvJobKind::SpawnMissingActor: {
             if (state != 3 || !is_run_follower() || act != job.spawn_act)
@@ -3319,7 +3618,170 @@ static void guest_drive_actors(double now, int32_t state, int32_t act)
     }
 }
 
-// ---------------- E-A Follower Tick (Hello + Ordered Journal Replay + Respawn) ----------------
+// ---------------- Symmetric Downed / Shared Lives Recovery & Act-Jump Gather (BUG-1816 GD-18, GD-63) ----------------
+static void tick_captain_respawn(double now, int32_t state)
+{
+    if (!play_full_enabled() || state != 3 || !g_guest_respawn.downed)
+        return;
+    bool active_run = is_run_leader()
+                          ? (g_host_journal.active() && g_host_journal.outcome == 0)
+                          : (is_run_follower() && g_guest_journal.run_id != 0 && g_guest_journal.outcome_applied == 0);
+    if (!active_run)
+        return;
+
+    refresh_party_active_members();
+    if (is_run_leader() && g_party_lives.should_fail_mission()) {
+        bool ool = (g_party_lives.lives_remaining == 0);
+        leader_broadcast_party_lives();
+        trigger_leader_mission_fail(ool ? "out of shared lives" : "all captains downed", ool);
+        return;
+    }
+
+    void* av = game::avatar();
+    if (!av)
+        return;
+    if (game::is_dead(av) && skg::readable((uint8_t*)av + game::kDeadOff, 1))
+        *(uint8_t*)((uint8_t*)av + game::kDeadOff) = 0;
+    if (game::health(av) < 1.f)
+        game::set_health(av, 1.f);
+    // Immobilize downed captain in place (stops locomotion and snaps drift back to downed anchor).
+    game::stop(av);
+    net::Vec3 avp = game::position(av);
+    net::Vec3 anc{g_guest_respawn.anchor_pos[0], g_guest_respawn.anchor_pos[1], g_guest_respawn.anchor_pos[2]};
+    if (!world::cinematic_playing() && (anc.x * anc.x + anc.y * anc.y + anc.z * anc.z) > 1e-4f &&
+        net::dist(avp, anc) > GuestRespawnState::kAnchorSnapDist) {
+        net::Quat arot{g_guest_respawn.anchor_rot[0], g_guest_respawn.anchor_rot[1],
+                       g_guest_respawn.anchor_rot[2], g_guest_respawn.anchor_rot[3]};
+        game::place(av, anc, arot);
+        avp = anc;
+    }
+
+    float nearest = 1e9f;
+    void* nearest_pup = nullptr;
+    if (C.sess && C.puppet_of) {
+        uint8_t me = my_id();
+        for (const auto& pl : C.sess->players()) {
+            if (pl.id == me || g_party_lives.is_downed(pl.id))
+                continue;
+            void* pup = C.puppet_of(pl.id);
+            if (!pup || !game::creature_listed(pup) || game::is_dead(pup))
+                continue;
+            float d = net::dist(avp, game::position(pup));
+            if (d < nearest) {
+                nearest = d;
+                nearest_pup = pup;
+            }
+        }
+    }
+
+    g_guest_respawn.lives_remaining = g_party_lives.lives_remaining;
+    auto rev_ev = g_guest_respawn.tick(now, nearest);
+    if (rev_ev == GuestRespawnState::Event::None)
+        return;
+
+    const uint8_t me = my_id();
+    if (rev_ev == GuestRespawnState::Event::OutOfLives) {
+        g_party_lives.lives_remaining = 0;
+        g_party_lives.set_downed(me, true);
+        if (is_run_leader()) {
+            leader_broadcast_party_lives();
+            trigger_leader_mission_fail("out of shared lives", true);
+        } else {
+            follower_send_party_life(ext::LIFE_OUT_OF_LIVES);
+        }
+        return;
+    }
+
+    bool was_revive = (rev_ev == GuestRespawnState::Event::RevivedByTeammate);
+    float full_hp = std::max(10.f, game::max_health(av));
+    game::set_health(av, GuestRespawnState::revive_health(full_hp));
+    if (!was_revive && nearest_pup && nearest > 12.f) {
+        net::Vec3 dst = game::position(nearest_pup);
+        dst.x += 1.5f;
+        game::place(av, drive::out_of_ground(drive::on_own_ground(dst), true), game::orientation(av));
+    }
+    g_party_lives.set_downed(me, false);
+    if (!was_revive)
+        g_party_lives.lives_remaining = g_guest_respawn.lives_remaining;
+    if (is_run_leader()) {
+        leader_broadcast_party_lives();
+    } else {
+        follower_send_party_life(was_revive ? ext::LIFE_REVIVED : ext::LIFE_RESPAWNED);
+    }
+    g_respawns++;
+    if (C.feed) {
+        if (was_revive) {
+            C.feed(i18n::tr("Teammate revived your captain at 50% HP!",
+                            "Напарник поднял вашего капитана с 50% здоровья!"));
+        } else {
+            C.feed(std::string(i18n::tr("Captain respawned at 50% HP (shared lives left: ",
+                                        "Капитан возродился с 50% здоровья (осталось общих жизней: ")) +
+                   std::to_string((unsigned)g_party_lives.lives_remaining) + ")");
+        }
+    }
+    H->log(M, SK_INFO, "adventure: captain recovered (leader=%d revive=%d lives=%u count=%u)",
+           (int)is_run_leader(), (int)was_revive, (unsigned)g_party_lives.lives_remaining, g_respawns);
+}
+
+static bool gather_follower_to_leader_now(bool force)
+{
+    if (!is_run_follower() || !play_full_enabled())
+        return false;
+    void* av = game::avatar();
+    if (!av || game::is_dead(av))
+        return false;
+    net::Vec3 target{};
+    bool have = false;
+    if (C.puppet_of) {
+        void* ldr_pup = C.puppet_of(run_leader_peer());
+        if (ldr_pup && game::creature_listed(ldr_pup)) {
+            target = game::position(ldr_pup);
+            have = true;
+        }
+    }
+    if (!have && g_act_gather_has_pos) {
+        target = g_act_gather_pos;
+        have = true;
+    }
+    if (!have)
+        return false;
+    float dist = net::dist(game::position(av), target);
+    if (!force && !should_gather_on_act_jump(dist, g_guest_respawn.downed, world::cinematic_playing()))
+        return false;
+    if (force && (g_guest_respawn.downed || world::cinematic_playing()))
+        return false;
+    float ang = (float)(my_id() & 3u) * 1.5707963f;
+    net::Vec3 dst = target;
+    dst.x += std::cos(ang) * 2.5f;
+    dst.y += std::sin(ang) * 2.5f;
+    game::place(av, drive::out_of_ground(drive::on_own_ground(dst), true), game::orientation(av));
+    if (C.feed) {
+        C.feed(i18n::tr("Gathered to Run Leader for the new Act",
+                        "Перемещение к лидеру забега для нового акта"));
+    }
+    H->log(M, SK_INFO, "adventure: gathered follower near leader (dist=%.1fm force=%d)", dist, (int)force);
+    return true;
+}
+
+static void try_gather_follower_to_leader(double now)
+{
+    if (!is_run_follower() || !play_full_enabled() || g_act_gather_until <= now)
+        return;
+    if (C.puppet_of) {
+        void* ldr_pup = C.puppet_of(run_leader_peer());
+        if (ldr_pup && game::creature_listed(ldr_pup)) {
+            g_act_gather_pos = game::position(ldr_pup);
+            g_act_gather_has_pos = true;
+        }
+    }
+    if (!g_act_gather_has_pos || world::cinematic_playing())
+        return;
+    g_act_gather_until = -1e9;
+    gather_follower_to_leader_now(false);
+    g_act_gather_has_pos = false;
+}
+
+// ---------------- E-A Follower Tick (Hello + Ordered Journal Replay) ----------------
 static void guest_journal_tick(double now, void* pm, int32_t state, int32_t act)
 {
     if (!is_run_follower() || !shared_enabled() || !host_reads_adv())
@@ -3344,50 +3806,8 @@ static void guest_journal_tick(double now, void* pm, int32_t state, int32_t act)
     if (now - g_last_hello_sent >= hello_period)
         send_guest_hello(m, now);
 
-    // BUG-1653: Tick follower downed/respawn state so out-of-lives captain recovers cleanly instead of dead strand.
-    if (play_full_enabled() && state == 3 && g_guest_respawn.downed) {
-        if (void* av = game::avatar()) {
-            if (game::is_dead(av) && skg::readable((uint8_t*)av + game::kDeadOff, 1))
-                *(uint8_t*)((uint8_t*)av + game::kDeadOff) = 0;
-            if (game::health(av) < 1.f)
-                game::set_health(av, 1.f);
-            net::Vec3 avp = game::position(av);
-            float nearest = 1e9f;
-            void* nearest_pup = nullptr;
-            if (C.sess && C.puppet_of) {
-                uint8_t me = my_id();
-                for (const auto& pl : C.sess->players()) {
-                    if (pl.id == me)
-                        continue;
-                    void* pup = C.puppet_of(pl.id);
-                    if (!pup || !game::creature_listed(pup) || game::is_dead(pup))
-                        continue;
-                    float d = net::dist(avp, game::position(pup));
-                    if (d < nearest) {
-                        nearest = d;
-                        nearest_pup = pup;
-                    }
-                }
-            }
-            auto rev_ev = g_guest_respawn.tick(now, nearest);
-            if (rev_ev != GuestRespawnState::Event::None) {
-                bool was_revive = (rev_ev == GuestRespawnState::Event::RevivedByTeammate);
-                float full_hp = std::max(10.f, game::max_health(av));
-                game::set_health(av, full_hp);
-                if (!was_revive && nearest_pup && nearest > 12.f) {
-                    net::Vec3 dst = game::position(nearest_pup);
-                    dst.x += 1.5f;
-                    game::place(av, drive::out_of_ground(drive::on_own_ground(dst), true), game::orientation(av));
-                }
-                g_respawns++;
-                if (C.feed) {
-                    C.feed(was_revive ? (is_ru() ? "Напарник поднял вашего капитана!" : "Teammate revived your captain!")
-                                      : (is_ru() ? "Капитан возродился в приключении" : "Captain respawned in the adventure"));
-                }
-                H->log(M, SK_INFO, "adventure: guest captain recovered (revive=%d count=%u)", (int)was_revive, g_respawns);
-            }
-        }
-    }
+    if (state == 3)
+        try_gather_follower_to_leader(now);
 
     if (state != 3 || act < 0)
         return;
@@ -3527,6 +3947,15 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
         auto replay = g_host_journal.entries_after(since);
         for (const auto& e : replay)
             send_journal_entry(from, e, false);
+        refresh_party_active_members();
+        leader_broadcast_party_lives(from);
+        if (play_full_enabled() && g_leader_speed_idx != 0) {
+            ext::TimeSync ts;
+            ts.hdr = {g_host_journal.mission, g_host_journal.run_id};
+            ts.op = ext::TIME_SPEED;
+            ts.value = (int32_t)g_leader_speed_idx;
+            send_to_peer_u8(from, ext::K_TIME_SYNC, ts, true);
+        }
         if (!replay.empty() || new_visitor)
             H->log(M, SK_INFO, "adventure: leader(%u) welcomed peer %u (run=%08X act=%u state=%u replayed=%zu entries)",
                    me, from, g_host_journal.run_id, w.act, w.state, replay.size());
@@ -3741,12 +4170,14 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
             job.kind = AdvJobKind::AbilityFx;
             job.run_id = hdr.run_id;
             job.ability = std::move(fx);
+            job.ability_from = from;
             queue_adv_job(std::move(job));
         } else if (is_run_follower() && from == ldr) {
             AdvNativeJob job;
             job.kind = AdvJobKind::AbilityFx;
             job.run_id = hdr.run_id;
             job.ability = std::move(fx);
+            job.ability_from = from;
             queue_adv_job(std::move(job));
         }
         break;
@@ -3759,10 +4190,73 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
         if (!active_run_hdr(hdr) || ts.hdr.run_id != hdr.run_id)
             return;
         if (is_run_leader() && from != me) {
-            apply_time_sync_native(ts);
-            broadcast_adv_u8(ext::K_TIME_SYNC, ts, true, from);
+            // BUG-1816 (GD-63): Only the Run Leader controls adventure speed (1x/2x/3x) and pause/resume.
+            if (!should_accept_time_sync(false, ts.op)) {
+                if (ts.op == ext::TIME_SPEED && ts.value != g_leader_speed_idx) {
+                    ext::TimeSync snap;
+                    snap.hdr = hdr;
+                    snap.op = ext::TIME_SPEED;
+                    snap.value = (int32_t)g_leader_speed_idx;
+                    send_to_peer_u8(from, ext::K_TIME_SYNC, snap, true);
+                }
+                return;
+            }
         } else if (is_run_follower() && from == ldr) {
-            apply_time_sync_native(ts);
+            if (should_accept_time_sync(true, ts.op))
+                apply_time_sync_native(ts, from);
+        }
+        break;
+    }
+    case ext::K_PARTY_LIVES: {
+        ext::PartyLifeMsg pl;
+        if (!play_full_enabled() || !pl.read(r) || pl.hdr.mission != m)
+            return;
+        wire::adventure::RunHeader hdr;
+        if (!active_run_hdr(hdr) || pl.hdr.run_id != hdr.run_id)
+            return;
+        if (is_run_leader() && from != me && state == 3) {
+            refresh_party_active_members();
+            if (pl.op == ext::LIFE_DOWNED) {
+                g_party_lives.set_downed(from, true);
+                leader_broadcast_party_lives();
+                if (g_party_lives.should_fail_mission()) {
+                    bool ool = (g_party_lives.lives_remaining == 0);
+                    trigger_leader_mission_fail(ool ? "out of shared lives" : "all captains downed", ool);
+                } else if (C.feed) {
+                    C.feed(peer_display_name(from) +
+                           i18n::tr(" is downed! Move nearby to revive",
+                                    " повержен(а)! Подойдите ближе, чтобы поднять"));
+                }
+            } else if (pl.op == ext::LIFE_REVIVED) {
+                g_party_lives.set_downed(from, false);
+                leader_broadcast_party_lives();
+            } else if (pl.op == ext::LIFE_RESPAWNED) {
+                g_party_lives.set_downed(from, false);
+                bool alive = g_party_lives.consume_life();
+                leader_broadcast_party_lives();
+                if (!alive)
+                    trigger_leader_mission_fail("out of shared lives", true);
+            } else if (pl.op == ext::LIFE_OUT_OF_LIVES) {
+                g_party_lives.set_downed(from, true);
+                g_party_lives.lives_remaining = 0;
+                leader_broadcast_party_lives();
+                trigger_leader_mission_fail("out of shared lives", true);
+            }
+        } else if (is_run_follower() && from == ldr && pl.op == ext::LIFE_STATE) {
+            uint8_t prev_downed = g_party_lives.downed_mask;
+            g_party_lives.lives_remaining = pl.lives_remaining;
+            g_party_lives.downed_mask = pl.downed_mask;
+            g_guest_respawn.lives_remaining = pl.lives_remaining;
+            if (C.feed) {
+                uint8_t newly_downed = (uint8_t)(pl.downed_mask & (uint8_t)~prev_downed);
+                for (uint8_t pid = 0; pid < PartyLivesState::kMaxPlayers; pid++) {
+                    if (pid != me && (newly_downed & (1u << pid))) {
+                        C.feed(peer_display_name(pid) +
+                               i18n::tr(" is downed! Move nearby to revive",
+                                        " повержен(а)! Подойдите ближе, чтобы поднять"));
+                    }
+                }
+            }
         }
         break;
     }
@@ -3813,9 +4307,11 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
         void* pup = C.puppet_of ? C.puppet_of(from) : nullptr;
         if (pup && !game::creature_listed(pup))
             pup = nullptr;
+        // BUG-1816 (GD-44): Apply symmetric party difficulty scaling to Follower hits on scenario NPCs.
+        float dmg = scale_ga_player_hit_npc(msg.damage);
         float hp = game::health(find.target);
-        void* attacker = (av && hp > 0.f && hp <= msg.damage) ? av : (pup ? pup : av);
-        game::apply_damage(find.target, msg.damage, msg.dmg_type, attacker);
+        void* attacker = (av && hp > 0.f && hp <= dmg) ? av : (pup ? pup : av);
+        game::apply_damage(find.target, dmg, msg.dmg_type, attacker);
         g_hits_applied++;
         break;
     }
@@ -4117,28 +4613,87 @@ bool damage_filter(void* creature, float& damage, int type, void* attacker)
     if (g_in_damage_mirror)
         return true;
 
-    if (is_run_follower()) {
-        void* av = game::avatar();
-        // BUG-1653: Intercept lethal hit on follower's captain during an active shared run so the guest enters
-        // downed/respawn recovery instead of hitting SetState(6) permanent dead strand.
-        if (play_full_enabled() && av && creature == av && g_guest_journal.run_id != 0 &&
-            g_guest_journal.outcome_applied == 0) {
-            if (g_guest_respawn.is_protected(g_now))
-                return false;
-            if (damage > 0.f && std::isfinite(damage) && (game::health(av) - damage) <= 0.5f) {
-                game::set_health(av, 1.f);
-                net::Vec3 p = game::position(av);
-                float pf[3] = {p.x, p.y, p.z};
-                g_guest_respawn.on_lethal_hit(g_now, pf);
-                if (C.feed) {
-                    C.feed(is_ru() ? "Капитан повержен! Напарник может поднять рядом или авто-возрождение через 5 с"
-                                   : "Captain downed! A teammate can revive nearby or auto-respawn in 5 s");
+    void* av = game::avatar();
+    // BUG-1816 (GD-18): Suppress outgoing attacks while the local captain is downed.
+    if (play_full_enabled() && av && attacker == av && g_guest_respawn.downed)
+        return false;
+
+    // BUG-1816 (GD-18): Symmetric downed/rescue + finite shared lives for BOTH Run Leader and Followers.
+    bool active_run = is_run_leader()
+                          ? (g_host_journal.active() && g_host_journal.outcome == 0)
+                          : (is_run_follower() && g_guest_journal.run_id != 0 && g_guest_journal.outcome_applied == 0);
+    if (play_full_enabled() && active_run && av && creature == av) {
+        if (g_guest_respawn.is_protected(g_now))
+            return false;
+        if (damage > 0.f && std::isfinite(damage) && (game::health(av) - damage) <= 0.5f) {
+            refresh_party_active_members();
+            const uint8_t me = my_id();
+            g_guest_respawn.lives_remaining = g_party_lives.lives_remaining;
+            if (is_run_leader()) {
+                if (!g_party_lives.has_standing_teammate(me)) {
+                    g_party_lives.set_downed(me, true);
+                    leader_broadcast_party_lives();
+                    if (g_party_lives.active_count() > 1u)
+                        trigger_leader_mission_fail("all captains downed", false);
+                    return true;
                 }
+                if (g_party_lives.lives_remaining == 0) {
+                    g_party_lives.set_downed(me, true);
+                    leader_broadcast_party_lives();
+                    trigger_leader_mission_fail("out of shared lives", true);
+                    return true;
+                }
+            } else if (g_party_lives.lives_remaining == 0) {
+                g_party_lives.set_downed(me, true);
+                follower_send_party_life(ext::LIFE_OUT_OF_LIVES);
+                game::set_health(av, 1.f);
+                game::stop(av);
                 return false;
             }
-            return true;
+            game::set_health(av, 1.f);
+            game::stop(av);
+            net::Vec3 p = game::position(av);
+            net::Quat q = game::orientation(av);
+            float pf[3] = {p.x, p.y, p.z};
+            float qf[4] = {q.x, q.y, q.z, q.w};
+            if (g_guest_respawn.on_lethal_hit(g_now, pf, qf)) {
+                g_party_lives.set_downed(me, true);
+                if (is_run_leader())
+                    leader_broadcast_party_lives();
+                else
+                    follower_send_party_life(ext::LIFE_DOWNED);
+                if (C.feed) {
+                    if (g_guest_respawn.allow_teammate_revive) {
+                        C.feed(i18n::tr("Captain downed! A teammate can revive nearby or respawn in 5 s",
+                                        "Капитан повержен! Напарник может поднять рядом или возрождение через 5 с"));
+                    } else {
+                        C.feed(i18n::tr("Captain downed (revive on cooldown)! Respawning in 5 s using a shared life",
+                                        "Капитан повержен (поднятие на перезарядке)! Возрождение через 5 с за общую жизнь"));
+                    }
+                }
+            }
+            return false;
         }
+        return true;
+    }
 
+    if (is_run_leader()) {
+        // BUG-1816 (GD-44): Compensate Run Leader direct hits so Host Leader, Guest Leader, and Followers share
+        // the exact same `adventure_party_percent` multiplier without double-scaling in npc.cpp.
+        if (g_host_journal.active() && av && attacker == av && creature != av && !game::is_puppet(creature) &&
+            damage > 0.f && std::isfinite(damage)) {
+            uint32_t mh = 0;
+            int32_t cls = -1;
+            if (read_scenario_identity(creature, mh, cls)) {
+                int want_pct = current_ga_party_percent();
+                int npc_pct = is_host() ? party::percent_now() : 100;
+                damage = scale_leader_direct_hit_compensation(damage, want_pct, npc_pct);
+            }
+        }
+        return true;
+    }
+
+    if (is_run_follower()) {
         uint32_t ser = game::object_serial(creature);
         uint32_t host_key = ser ? g_pairing.host_for_local(ser) : 0;
         if (!host_key || !g_pairing.stream_active(g_now))
@@ -4228,6 +4783,48 @@ std::string own_title()
     return current_adventure_title(current_raw_key());
 }
 
+static creations::Key pick_local_captain_for_quick_join()
+{
+    constexpr uint32_t kCrtType = 0x2B978C46u;
+    constexpr uint32_t kCrtGroup = 0x40626200u;
+    constexpr uint32_t kPropType = 0x00B1B104u;
+    auto normalize = [&](const creations::Key& k) -> creations::Key {
+        return {k.instance, k.type ? k.type : kCrtType, k.group ? k.group : kCrtGroup};
+    };
+    auto usable = [&](const creations::Key& k) -> bool {
+        if (!is_local_own_captain_key(k.instance))
+            return false;
+        creations::Key n = normalize(k);
+        return n.type == kCrtType && creations::key_known(n);
+    };
+    auto has_captain_prop = [&](const creations::Key& k) -> bool {
+        creations::Key n = normalize(k);
+        creations::Key pk{n.instance, kPropType, (n.group & 0xFFFFE5FFu) | 0xE500u};
+        return creations::key_known(pk);
+    };
+    if (usable(g_last_own_captain))
+        return normalize(g_last_own_captain);
+    if (!creations::one_creature()) {
+        creations::Key oh = creations::own_here(creations::kCreature);
+        if (usable(oh) && has_captain_prop(oh))
+            return normalize(oh);
+        creations::Option opt = creations::mine(creations::kCreature);
+        if (!opt.from_host && usable(opt.key) && has_captain_prop(opt.key))
+            return normalize(opt.key);
+        if (!creations::premades_listed(creations::kCreature)) {
+            for (const auto& o : creations::options(creations::kCreature)) {
+                if (!o.from_host && usable(o.key) && has_captain_prop(o.key))
+                    return normalize(o.key);
+            }
+        }
+        if (usable(oh))
+            return normalize(oh);
+        if (!opt.from_host && usable(opt.key))
+            return normalize(opt.key);
+    }
+    return {};
+}
+
 bool join_host_adventure(std::string& err)
 {
     err.clear();
@@ -4258,9 +4855,15 @@ bool join_host_adventure(std::string& err)
     g_adv_join_key[0] = g_host_adv.raw_key.v[0];
     g_adv_join_key[1] = g_host_adv.raw_key.v[1] ? g_host_adv.raw_key.v[1] : kAdventureResourceType;
     g_adv_join_key[2] = g_host_adv.raw_key.v[2] ? g_host_adv.raw_key.v[2] : kAdventureGroup;
+    // BUG-1816 (GD-63): Fill req[6..8] with joiner's own local captain key when available instead of zeroing it.
+    creations::Key cap = pick_local_captain_for_quick_join();
+    g_adv_join_captain[0] = cap.instance;
+    g_adv_join_captain[1] = cap.type;
+    g_adv_join_captain[2] = cap.group;
     g_adv_join_queued = true;
-    H->log(M, SK_INFO, "adventure: guest launching adventure raw=%08X/%08X/%08X title='%s' (BUG-1607)",
-           g_adv_join_key[0], g_adv_join_key[1], g_adv_join_key[2], g_host_adv.title.c_str());
+    H->log(M, SK_INFO, "adventure: guest launching adventure raw=%08X/%08X/%08X captain=%08X/%08X/%08X title='%s' (BUG-1607 BUG-1816)",
+           g_adv_join_key[0], g_adv_join_key[1], g_adv_join_key[2],
+           g_adv_join_captain[0], g_adv_join_captain[1], g_adv_join_captain[2], g_host_adv.title.c_str());
     H->run_outside_frame(
         [](void*) {
             g_adv_join_queued = false;
@@ -4273,9 +4876,13 @@ bool join_host_adventure(std::string& err)
             req[0] = g_adv_join_key[0];
             req[1] = g_adv_join_key[1];
             req[2] = g_adv_join_key[2];
+            if (g_adv_join_captain[0] != 0) {
+                req[6] = g_adv_join_captain[0];
+                req[7] = g_adv_join_captain[1];
+                req[8] = g_adv_join_captain[2];
+            }
             req[0x24 / 4] = 2u; // subMode = 2 (Play Mode, verified in GAMenu_Play 0xDFBDE9)
             req[0x28 / 4] = 1u; // entryKind = 1 (Play-only entry from Galaxy Menu, 0xDFBDF0)
-            // Leave req[6..8] (+0x18 captain key) zero so cScenarioMode::OnEnter (0xEF1F22) uses the adventure's captain.
             void* stm = skg::cdecl_call<void*>(a_StateManagerGet);
             if (!stm || !skg::readable(stm, 4))
                 return;
@@ -4384,6 +4991,16 @@ void tick(double now)
         }
     }
 
+    if (void* av = game::avatar()) {
+        game::Key sk = game::species_key(av);
+        if (is_local_own_captain_key(sk.instance) && sk.type == 0x2B978C46u) {
+            creations::Key ck{sk.instance, sk.type, sk.group ? sk.group : 0x40626200u};
+            if (creations::key_known(ck))
+                g_last_own_captain = ck;
+        }
+    }
+    refresh_party_active_members();
+
     if (is_run_leader() && shared_enabled()) {
         bool state_ok = (state >= 0 && state <= 3);
         bool from_end = (g_last_play_state == 5 || g_last_play_state == 6);
@@ -4398,12 +5015,15 @@ void tick(double now)
         bool entered_play = (g_last_play_state != 3 && state == 3);
         if (state == 3)
             host_ensure_run(pm, act, state);
-        if (entered_play && g_host_journal.active())
+        if (entered_play && g_host_journal.active()) {
             host_broadcast_welcome(state);
+            leader_broadcast_party_lives();
+        }
         if (completed >= 0 && (state_ok || completed > g_last_completed))
             g_last_completed = completed;
         g_last_play_state = state;
 
+        tick_captain_respawn(now, state);
         host_sync_body_sides();
         host_stream_actors(now, state);
         host_flush_actor_anims(state);
@@ -4412,6 +5032,7 @@ void tick(double now)
         poll_building_deaths(now, state);
     } else if (is_run_follower() && shared_enabled()) {
         guest_journal_tick(now, pm, state, act);
+        tick_captain_respawn(now, state);
         guest_drive_actors(now, state, act);
         poll_building_deaths(now, state);
     }
@@ -4574,7 +5195,7 @@ std::string command(const std::vector<std::string>& args)
                  "role=%s leader=%u run=%08X seq=%u completed=%d goals=%u paired=%zu stream=%d tx=%u rx=%u "
                  "gsent=%u gapp=%u unsent=%u unapp=%u asent=%u aapp=%u osent=%u oapp=%u "
                  "hit_fwd=%u hit_app=%u died=%u extra_rm=%u spawned=%u unp_host=%zu fail_held=%u "
-                 "props=%u/%u abfx=%u/%u veh=%u time=%u resp=%u\n",
+                 "props=%u/%u abfx=%u/%u veh=%u time=%u resp=%u lives=%u down_mask=%02X spd=%d\n",
                  head, (int)shared_enabled(), (int)play_full_enabled(), (int)g_guest_leader_fix,
                  (int)g_host_actors_fix, (int)g_hit_forward_fix, (int)g_guest_extras_fix, (int)g_body_side_fix,
                  is_run_leader() ? (is_host() ? "host-leader" : "guest-leader")
@@ -4584,8 +5205,15 @@ std::string command(const std::vector<std::string>& args)
                  g_goals_applied, g_uncredits_sent, g_uncredits_applied, g_acts_sent, g_acts_applied,
                  g_outcomes_sent, g_outcomes_applied, g_hits_forwarded, g_hits_applied, g_deaths_mirrored,
                  g_extras_removed, g_missing_spawned, g_unpaired_hosts.size(), g_guest_fail_held, g_props_tx,
-                 g_props_rx, g_abilities_tx, g_abilities_rx, g_vehicle_batches, g_time_syncs, g_respawns);
+                 g_props_rx, g_abilities_tx, g_abilities_rx, g_vehicle_batches, g_time_syncs, g_respawns,
+                 (unsigned)g_party_lives.lives_remaining, (unsigned)g_party_lives.downed_mask, g_leader_speed_idx);
         return buf;
+    }
+
+    if (args[0] == "gather") {
+        if (!is_run_follower())
+            return std::string(head) + "gather is only for followers\n";
+        return std::string(head) + (gather_follower_to_leader_now(true) ? "gathered to run leader\n" : "leader position unavailable or cannot gather now\n");
     }
 
     if (args[0] == "act" && args.size() >= 2 && a_JumpToAct) {

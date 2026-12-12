@@ -337,7 +337,14 @@ static void host_assign_cities(const std::vector<uint8_t>& players)
     };
     std::vector<uint8_t> first; // capture_keeps: the players without a city get the free ones first
     if (g_fix_capture_keeps) {
-        std::unordered_set<uint8_t> has{0}; // the host: the capital
+        // GD-59: if capital was explicitly gifted or claimed by another present player, credit that holder
+        // instead of assuming host owns cities[0] unconditionally.
+        uint8_t cap_holder = 0;
+        if (int cl0 = claimed(cities[0]); cl0 >= 0 && present((uint8_t)cl0))
+            cap_holder = (uint8_t)cl0;
+        else if (kept(cities[0]) && g_city_gifted.count(cities[0]))
+            cap_holder = g_city_owner[cities[0]];
+        std::unordered_set<uint8_t> has{cap_holder};
         size_t free = 0;
         for (size_t i = 1; i < cities.size(); i++)
             if (int cl = claimed(cities[i]); cl >= 0)
@@ -373,7 +380,8 @@ static void host_assign_cities(const std::vector<uint8_t>& players)
     for (size_t i = 0; i < cities.size(); i++) {
         if (!resplit && g_city_owner.count(cities[i]))
             continue;
-        if (int cl = i > 0 ? claimed(cities[i]) : -1; cl >= 0) { // E1: its player's, or the host's while it is away
+        // GD-59: honor persisted claim on cities[0] too once !shared so a gifted capital is not reclaimed on reload.
+        if (int cl = (i > 0 || !shared) ? claimed(cities[i]) : -1; cl >= 0) { // E1: its player's, or the host's while it is away
             if (g_city_owner.count(cities[i]) && g_city_owner[cities[i]] != cl)
                 (cl == C.sess->my_id() ? g_n.claims_held : g_n.claims_back)++;
             g_city_owner[cities[i]] = (uint8_t)cl;
@@ -397,30 +405,57 @@ static void trade_tick(double now)
     if (now - g_last_trade < kTradePeriod)
         return;
     g_last_trade = now;
-    std::vector<std::pair<void*, uint8_t>> owned;
-    for (auto& [city, o] : g_city_owner)
-        if (city && o != kShared && o != 0xFF && game::listed(city))
-            owned.push_back({city, o});
-    int pairs = 0, gain = 0;
+    bool riv = civ_rivals::active();
+    void* pc = !riv ? player_civ() : nullptr;
+    uint32_t pc_pol = pc ? pol_of(pc) : 0u;
+    struct OwnedCity {
+        void* city;
+        uint8_t owner;
+        int idx;
+    };
+    std::vector<OwnedCity> owned;
+    for (auto& [city, o] : g_city_owner) {
+        if (!city || o == kShared || o == 0xFF || !game::listed(city))
+            continue;
+        if (!riv && pc && pol_of(city) != pc_pol)
+            continue;
+        owned.push_back({city, o, host_index_of_city(city)});
+    }
+    // GD-58: deterministic sorted order (never arbitrary unordered_map hash order).
+    std::sort(owned.begin(), owned.end(), [](const OwnedCity& a, const OwnedCity& b) {
+        if (a.owner != b.owner)
+            return a.owner < b.owner;
+        if (a.idx != b.idx)
+            return a.idx < b.idx;
+        return (uintptr_t)a.city < (uintptr_t)b.city;
+    });
+    std::vector<civlogic::TradePairCand> cands;
+    for (size_t i = 0; i < owned.size(); i++) {
+        for (size_t j = i + 1; j < owned.size(); j++) {
+            if (owned[i].owner == owned[j].owner)
+                continue;
+            bool linked = has_route(owned[i].city, owned[j].city) || has_route(owned[j].city, owned[i].city);
+            if (riv) {
+                if (!rivals::allied(owned[i].owner, owned[j].owner))
+                    continue; // Rivals: only allied players earn cross-player trade payouts
+                // BUG-1781 (CIV-05): require a real live trade route (city+0x55C) in Civ Rivals
+                if (!linked)
+                    continue;
+            }
+            cands.push_back({owned[i].owner, owned[j].owner, owned[i].idx, owned[j].idx, linked});
+        }
+    }
+    // GD-58: prioritize live trade routes and distribute fairly round-robin across all eligible player pairs.
+    auto chosen = civlogic::select_fair_trade_pairs(std::move(cands), 8);
+    int pairs = (int)chosen.size(), gain = 0;
     auto economic = [](uint8_t p) { return role(p) == 2; };
     std::vector<std::array<int, 3>> paid; // BUG-1468: (owner a, owner b, gain) of every pair
-    bool riv = civ_rivals::active();
-    for (size_t i = 0; i < owned.size(); i++)
-        for (size_t j = i + 1; j < owned.size() && pairs < 8; j++)
-            if (owned[i].second != owned[j].second) {
-                if (riv) {
-                    if (!rivals::allied(owned[i].second, owned[j].second))
-                        continue; // Rivals: only allied players earn cross-player trade payouts
-                    // BUG-1781 (CIV-05): require a real live trade route (city+0x55C) in Civ Rivals
-                    if (!has_route(owned[i].first, owned[j].first) && !has_route(owned[j].first, owned[i].first))
-                        continue;
-                }
-                pairs++;
-                // an economic governor at either end doubles the pair (both: triple)
-                int g = kTradePerPair * (1 + economic(owned[i].second) + economic(owned[j].second));
-                gain += g;
-                paid.push_back({owned[i].second, owned[j].second, g});
-            }
+    for (const auto& c : chosen) {
+        // an economic governor at either end doubles the pair (both: triple)
+        int g = kTradePerPair * (1 + economic(c.owner_a) + economic(c.owner_b));
+        gain += g;
+        paid.push_back({c.owner_a, c.owner_b, g});
+    }
     g_trade_pairs = pairs;
     if (!pairs)
         return;
@@ -460,6 +495,53 @@ static std::vector<std::pair<net::Vec3, uint32_t>> spice_nodes()
         },
         &r);
     return r;
+}
+
+std::vector<net::Vec3> player_spice_positions(uint32_t pol)
+{
+    std::vector<net::Vec3> out;
+    if (!pol || pol == 0xFFFFFFFFu)
+        return out;
+    for (const auto& [p, npol] : spice_nodes())
+        if (npol == pol)
+            out.push_back(p);
+    return out;
+}
+
+bool g_in_host_buy = false;
+CALL_GUARD("civ.host_buy", g_in_host_buy);
+
+// GD-59: compute how many remaining vehicle slots for `purpose` are reserved for other present players
+// under floor(total_slots / players) in Together mode.
+int together_reserved_slots(void* civ, int purpose, int raw_slots_left, uint8_t buyer)
+{
+    if (!civ || raw_slots_left <= 0 || !C.sess || civ_rivals::active())
+        return 0;
+    auto pls = C.sess->players();
+    if (pls.size() <= 1)
+        return 0;
+    uint32_t pc_pol = pol_of(civ);
+    int used_purpose = 0;
+    std::array<int, net::kMaxPlayers> owned{};
+    hv_each([&](const HvRef& x) {
+        void* v = x.v;
+        if (!exists(v) || pol_of(v) != pc_pol)
+            return;
+        if (skg::readable(v, kVPurpose + 4) && F<int>(v, kVPurpose) != purpose)
+            return;
+        used_purpose++;
+        if (x.h->owner < net::kMaxPlayers)
+            owned[x.h->owner]++;
+    });
+    int total_slots = used_purpose + raw_slots_left;
+    int buyer_owned = buyer < net::kMaxPlayers ? owned[buyer] : 0;
+    std::vector<int> other_owned;
+    other_owned.reserve(pls.size());
+    for (const auto& pl : pls) {
+        if (pl.id != buyer && pl.id < net::kMaxPlayers)
+            other_owned.push_back(owned[pl.id]);
+    }
+    return civlogic::reserved_vehicle_slots_for_others(total_slots, (int)pls.size(), buyer_owned, other_owned);
 }
 
 
@@ -1255,8 +1337,23 @@ void* host_buy(void* city, int loco)
     }
     int purpose = F<int>(city, kCitySpecialty);
     g_buy_fail = i18n::tr("no vehicle slot left", "нет свободных слотов техники");
-    if (thiscall<int>(a_SlotsLeft, civ, purpose) <= 0)
+    int raw_slots = 0;
+    {
+        callguard::Hold buy_hold(g_in_host_buy);
+        raw_slots = thiscall<int>(a_SlotsLeft, civ, purpose);
+    }
+    if (raw_slots <= 0)
         return nullptr;
+    // GD-59: enforce per-player vehicle slot floor floor(total_slots / players) in Together mode.
+    if (!riv && C.sess && C.sess->players().size() > 1) {
+        uint8_t buyer = g_pending_owner >= 0 ? (uint8_t)g_pending_owner : C.sess->my_id();
+        int reserved = together_reserved_slots(civ, purpose, raw_slots, buyer);
+        if (reserved > 0 && raw_slots <= reserved) {
+            g_buy_fail = i18n::tr("vehicle slot reserved for another player",
+                                  "слот техники зарезервирован для другого игрока");
+            return nullptr;
+        }
+    }
     float cost = thiscall<float>(a_VehicleCost, civ, purpose, loco);
     civ_wallet::PayAs pay(riv ? -1 : g_pending_owner); // BUG-1468: Together own-money; Rivals uses the player's own cCivilization
     g_buy_fail = (riv || pay.paying()) ? i18n::tr("not enough money of your own", "недостаточно спорлингов")

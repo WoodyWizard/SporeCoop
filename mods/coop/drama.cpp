@@ -506,6 +506,13 @@ bool summon_for(void* puppet, uint8_t owner)
     return ok;
 }
 
+// GD-52 (BUG-1808): true when the shared cSummonCreatureEvent (kind 8) is currently active (+0xC != 0).
+bool flock_active()
+{
+    void* ev = g_last_event[8];
+    return ev && skg::readable(ev, 0x10) && ((const uint8_t*)ev)[0xC] != 0;
+}
+
 // WP-K (BUG-1305 tests): the mate the drama manager picked (mgr +0x38, a creature in the object list), else null
 void* mate()
 {

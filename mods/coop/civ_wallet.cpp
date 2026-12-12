@@ -4,6 +4,7 @@
 #include "civ_rivals.h"
 #include "civ_wallet.h"
 #include "civ_wallet_logic.h"
+#include "i18n.h"
 #include "net/compat.h"
 #include "own_world.h"
 
@@ -16,7 +17,7 @@ using civ::C;
 using civ::H;
 using civ::M;
 
-enum Kind : uint8_t { K_ASK = 1, K_SET = 2, K_ADD = 3, K_REPORT = 4 };
+enum Kind : uint8_t { K_ASK = 1, K_SET = 2, K_ADD = 3, K_REPORT = 4, K_TRANSFER = 5 };
 constexpr uintptr_t kWealth = 0x98; // cCivilization mWealth (float; GetMoney returns it for the player civilization)
 constexpr double kReportEvery = 2.0, kAskEvery = 5.0;
 
@@ -50,7 +51,7 @@ static double g_pending;      // host changes that came while the game had no pl
 // ---- counters (coop.wallet) ----
 static struct {
     uint32_t asks, asks_early, asks_refused, sets, adds, reports, reports_bad, charges, refunds, newcomers, kept_back,
-        merged, ended, dropped_elsewhere, trades, refused;
+        merged, ended, dropped_elsewhere, trades, refused, transfers;
     double income, shared_out, charged, merged_money, traded;
 } g_n;
 
@@ -154,16 +155,156 @@ bool host_has_wallet(uint8_t player)
     return active() && host() && it != g_guests.end() && it->second.have;
 }
 
+bool can_transfer_ui()
+{
+    if (!active() || !in_civ_world())
+        return false;
+    if (host())
+        return !g_guests.empty();
+    return guest_runs() && g_have;
+}
+
+static bool host_apply_transfer(uint8_t from, uint8_t to, double amount, std::string* err)
+{
+    void* civ = civ::player_civ();
+    if (!active() || !host() || !civ || game::mode_id() != modes::kCiv) {
+        if (err)
+            *err = i18n::tr("Own-money transfer is only available in Civilization stage",
+                            "Перевод денег доступен только на этапе Цивилизации");
+        return false;
+    }
+    if (from == to || !net::is_player(*C.sess, to) || !(amount >= 1.0) || !civwallet::amount_ok(amount)) {
+        if (err)
+            *err = i18n::tr("Invalid transfer target or amount", "Неверный получатель или сумма перевода");
+        return false;
+    }
+    const uint8_t my = C.sess->my_id();
+    if (from != my && !host_has_wallet(from)) {
+        if (err)
+            *err = i18n::tr("Wallet not ready yet", "Кошелёк ещё не готов");
+        return false;
+    }
+    if (to != my && !host_has_wallet(to)) {
+        if (err)
+            *err = i18n::tr("Partner has no wallet yet", "У напарника ещё нет кошелька");
+        return false;
+    }
+    double bal = from == my ? money_of(civ) : g_guests[from].led.value();
+    if (bal + 0.5 < amount) {
+        if (err)
+            *err = i18n::tr("Not enough Sporebucks", "Недостаточно спорлингов");
+        return false;
+    }
+    if (from == my)
+        set_money(civ, money_of(civ) - amount);
+    else
+        host_op(from, -amount);
+    if (to == my)
+        set_money(civ, money_of(civ) + amount);
+    else
+        host_op(to, amount);
+    g_n.transfers++;
+    H->log(M, SK_INFO, "civ wallet: player %u transferred $%.0f to player %u", (unsigned)from, amount, (unsigned)to);
+    if (C.notice) {
+        char b[160];
+        snprintf(b, sizeof b, i18n::tr("%s sent $%.0f to %s", "%s отправил(а) $%.0f игроку %s"),
+                 C.sess->name_of(from).c_str(), amount, C.sess->name_of(to).c_str());
+        C.notice(b);
+    }
+    return true;
+}
+
+bool transfer(uint8_t to, double amount, std::string* err)
+{
+    if (!active() || !in_civ_world()) {
+        if (err)
+            *err = i18n::tr("Own-money transfer is only available in Civilization stage",
+                            "Перевод денег доступен только на этапе Цивилизации");
+        return false;
+    }
+    if (host())
+        return host_apply_transfer(C.sess->my_id(), to, amount, err);
+    if (!guest_runs() || !g_have) {
+        if (err)
+            *err = i18n::tr("Wallet not ready yet", "Кошелёк ещё не готов");
+        return false;
+    }
+    if (to == C.sess->my_id() || !net::is_player(*C.sess, to) || !(amount >= 1.0) || !civwallet::amount_ok(amount)) {
+        if (err)
+            *err = i18n::tr("Invalid transfer target or amount", "Неверный получатель или сумма перевода");
+        return false;
+    }
+    void* civ = civ::player_civ();
+    if (!civ || money_of(civ) + 0.5 < amount) {
+        if (err)
+            *err = i18n::tr("Not enough Sporebucks", "Недостаточно спорлингов");
+        return false;
+    }
+    net::Writer w;
+    w.u8(K_TRANSFER);
+    w.u8(to);
+    w.f64(amount);
+    C.sess->send_reliable_to(0, net::MSG_CIV_WALLET, w);
+    g_n.transfers++;
+    return true;
+}
+
+bool host_paying_as() { return g_paying_as; }
+
 double host_income(void* civ, double gain)
 {
     if (!active() || !host() || g_paying_as || !civ || civ != civ::player_civ() || !(gain > 0) || g_guests.empty())
         return 0;
     g_n.income += gain;
-    std::multiset<uint8_t> owners;
+    uint32_t pc_pol = civ::pol_of(civ);
+    std::vector<std::pair<void*, uint8_t>> pcities;
     for (auto& [city, owner] : civ::g_city_owner)
-        if (city && game::listed(city) && skg::readable(city, 0x34) && civ::pol_of(city) == civ::pol_of(civ))
-            owners.insert(owner);
-    auto parts = civwallet::split_income(gain, owners, C.sess->my_id(), wallets());
+        if (city && game::listed(city) && skg::readable(city, 0x34) && civ::pol_of(city) == pc_pol)
+            pcities.push_back({city, owner});
+    // GD-39: weight each player city by economic yield (1 + alive factories + nearest claimed spice derricks).
+    std::vector<civwallet::CityYield> yields;
+    yields.reserve(pcities.size());
+    for (const auto& [city, owner] : pcities) {
+        int factories = 0;
+        for (void* bl : civ::vec_of((uint8_t*)city + civ::kCityBuildings)) {
+            if (bl && game::noun_id(bl) == 0x018EA2CCu &&
+                (!skg::readable(bl, civ::kBuildingState + 4) || civ::F<int>(bl, civ::kBuildingState) != 2))
+                factories++;
+        }
+        yields.push_back({owner, factories, 0});
+    }
+    if (!pcities.empty()) {
+        for (const net::Vec3& sp : civ::player_spice_positions(pc_pol)) {
+            size_t best = 0;
+            float bd = 1e30f;
+            for (size_t i = 0; i < pcities.size(); i++) {
+                float d = net::dist(civ::city_pos(pcities[i].first), sp);
+                if (d < bd) {
+                    bd = d;
+                    best = i;
+                }
+            }
+            yields[best].spice++;
+        }
+    }
+    auto parts = civwallet::split_income_weighted(gain, yields, C.sess->my_id(), wallets());
+    double out = 0;
+    for (auto& [p, v] : parts) {
+        host_op(p, v);
+        out += v;
+    }
+    if (out > 0) {
+        set_money(civ, money_of(civ) - out);
+        g_n.shared_out += out;
+    }
+    return out;
+}
+
+double host_windfall(void* civ, double gain)
+{
+    if (!active() || !host() || g_paying_as || !civ || civ != civ::player_civ() || !(gain > 0) || g_guests.empty())
+        return 0;
+    auto parts = civwallet::split_windfall(gain, C.sess->my_id(), wallets());
     double out = 0;
     for (auto& [p, v] : parts) {
         host_op(p, v);
@@ -368,10 +509,17 @@ static void host_ask(uint8_t from)
         v = it->second;
         g_n.kept_back++;
         how = "kept";
-    } else { // a newcomer: an equal part of the host's money (money moves, none is made)
-        int holders = 2 + (int)wallets().size();
-        v = civwallet::newcomer_share(money_of(civ), holders);
-        set_money(civ, money_of(civ) - v);
+    } else { // GD-39: newcomer funded proportionally from host + all active guest wallets (money moves, none is made)
+        std::map<uint8_t, double> existing;
+        for (auto& [p, eg] : g_guests)
+            if (p != from && eg.have)
+                existing[p] = eg.led.value();
+        auto sp = civwallet::proportional_newcomer_shares(money_of(civ), existing);
+        if (sp.host_deduct > 0)
+            set_money(civ, money_of(civ) - sp.host_deduct);
+        for (auto& [p, d] : sp.guest_deducts)
+            host_op(p, -d);
+        v = sp.newcomer_amount;
         g_n.newcomers++;
         how = "a new part";
     }
@@ -406,6 +554,11 @@ void on_message(uint8_t from, net::Reader& r)
             }
             g_n.reports++;
             keep(it->second);
+        } else if (kind == K_TRANSFER) {
+            uint8_t to = r.u8();
+            double amount = r.f64();
+            if (!r.ok() || own_world::peer_elsewhere(from) || !host_apply_transfer(from, to, amount, nullptr))
+                g_n.refused++;
         }
         return;
     }
@@ -533,12 +686,12 @@ std::string status()
     snprintf(b, sizeof b,
              "civ wallet: setting=%s active=%d role=%s own=%d have=%d applied=%u asks=%u early=%u refused_asks=%u sets=%u "
              "adds=%u reports=%u bad=%u charges=%u charged=%.0f refunds=%u newcomers=%u kept_back=%u income=%.0f "
-             "shared_out=%.0f trades=%u traded=%.0f merged=%u/%.0f ended=%u dropped_elsewhere=%u row_fix=%d\n",
+             "shared_out=%.0f trades=%u traded=%.0f transfers=%u merged=%u/%.0f ended=%u dropped_elsewhere=%u row_fix=%d\n",
              setting() ? "on" : "off", (int)active(), host() ? "host" : guest() ? "guest" : "none", (int)guest_own_money(),
              (int)g_have, g_applied, g_n.asks, g_n.asks_early, g_n.asks_refused, g_n.sets, g_n.adds, g_n.reports,
              g_n.reports_bad, g_n.charges, g_n.charged, g_n.refunds, g_n.newcomers, g_n.kept_back, g_n.income,
-             g_n.shared_out, g_n.trades, g_n.traded, g_n.merged, g_n.merged_money, g_n.ended, g_n.dropped_elsewhere,
-             (int)g_row_fix);
+             g_n.shared_out, g_n.trades, g_n.traded, g_n.transfers, g_n.merged, g_n.merged_money, g_n.ended,
+             g_n.dropped_elsewhere, (int)g_row_fix);
     std::string s = b;
     if (void* civ = civ::player_civ(); civ && game::mode_id() == modes::kCiv) {
         snprintf(b, sizeof b, "money=%.0f\n", money_of(civ));
@@ -572,6 +725,17 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
         double parts = host_income(civ, gain);
         shared::note_passive(2, gain - parts);
         H->out_printf(out, "income %.0f paid, %.0f to the guests\n", gain, parts);
+        return 0;
+    }
+    if (sub == "send" && argc > 3) {
+        int to = atoi(argv[2]);
+        double v = atof(argv[3]);
+        std::string err;
+        if (to < 0 || to > 254 || !transfer((uint8_t)to, v, &err)) {
+            H->out_printf(out, "transfer refused: %s\n", err.empty() ? "invalid args" : err.c_str());
+            return 1;
+        }
+        H->out_printf(out, "sent $%.0f to player %d\n", v, to);
         return 0;
     }
     H->out_printf(out, "%s", status().c_str());

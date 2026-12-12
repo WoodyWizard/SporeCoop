@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 namespace party {
 
@@ -63,6 +64,16 @@ inline int hits_to_kill(float health, float damage, int pct)
     if (!(health > 0) || !(d > 0))
         return 0;
     return (int)std::ceil(health / d - 1e-4f);
+}
+
+// GD-65 (BUG-1817): Host scales Creature/Tribe/Civ/Space/GA, and Guests also scale Space and GA runs
+// whenever party_players > 1 (so Guest-led Space/GA sessions obey all.party_difficulty).
+inline bool active_for_role(bool is_host, bool is_guest, int players, uint32_t mode,
+                            uint32_t mode_space, uint32_t mode_scenario)
+{
+    if (is_host)
+        return true;
+    return is_guest && players > 1 && (mode == mode_space || mode == mode_scenario);
 }
 
 } // namespace party

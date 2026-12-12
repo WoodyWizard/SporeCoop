@@ -350,14 +350,45 @@ static void test_midgame_pick_rules_and_update()
     CHECK(update(r, host_space, decide_space, false, false, kSpace, true) == 0);
     CHECK(update(r, host_space, decide_space, true, true, kSpace, true) == 0);
 
-    // Pick Wanderer (all zero) in Space: clears cards[0..3] to 0, recomputes kSpaceWanderer, stays protected
+    // GD-40 (BUG-1817): once picked, re-picking already-locked stages (including Wanderer) is rejected!
     const PhilosophyPreset* wanderer = find_philosophy("wanderer");
     CHECK(wanderer != nullptr);
-    unsigned ch_w = apply_midgame_pick(r, host_space, wanderer->cards, kSpace, &acc);
-    CHECK(acc && ch_w == 0x1Fu && r.cards[0] == 0 && r.cards[1] == 0 && r.cards[2] == 0 && r.cards[3] == 0 && r.cards[4] == 0);
-    CHECK(update(r, host_space, decide_space, false, false, kSpace, true) == (1u << kSpace));
-    CHECK(r.cards[kSpace] == kSpaceWanderer && r.cards[0] == 0 && r.cards[3] == 0);
-    CHECK(update(r, host_space, decide_space, false, false, kSpace, true) == 0);
+    CHECK(apply_midgame_pick(r, host_space, wanderer->cards, kSpace, &acc) == 0 && !acc);
+    CHECK(r.cards[kSpace] == kSpaceZealot && r.cards[kTribe] == kTribeFriendly && r.cards[kCiv] == kCivReligious);
+
+    // Pick Wanderer (all zero) on a fresh unpicked Space record: clears cards[0..3] to 0, recomputes kSpaceWanderer, locks once
+    Record rw = seed(host_space, 0.f, 0.f);
+    unsigned ch_w = apply_midgame_pick(rw, host_space, wanderer->cards, kSpace, &acc);
+    CHECK(acc && ch_w == 0x1Fu && rw.cards[0] == 0 && rw.cards[1] == 0 && rw.cards[2] == 0 && rw.cards[3] == 0 && rw.cards[4] == 0);
+    CHECK(update(rw, host_space, decide_space, false, false, kSpace, true) == (1u << kSpace));
+    CHECK(rw.cards[kSpace] == kSpaceWanderer && rw.cards[0] == 0 && rw.cards[3] == 0);
+    CHECK(update(rw, host_space, decide_space, false, false, kSpace, true) == 0);
+    // Second pick after Wanderer lock is rejected
+    CHECK(apply_midgame_pick(rw, host_space, zealot->cards, kSpace, &acc) == 0 && !acc);
+
+    // GD-40: genuinely earned prior stages (cell_own, Creature progress, Tribe/Civ tallies) cannot be overwritten!
+    Record rearn = seed(host_space, 0.f, 0.f);
+    rearn.cell_own = kCellHerbivore;
+    rearn.cards[kCell] = kCellHerbivore;
+    rearn.social = 25.0f; // played Creature
+    rearn.tribe_allied = 2; // played Tribe
+    // Only Civ was missed -> only Civ is pickable!
+    CHECK(!stage_pickable(rearn, host_space, kCell, kSpace));
+    CHECK(!stage_pickable(rearn, host_space, kCreature, kSpace));
+    CHECK(!stage_pickable(rearn, host_space, kTribe, kSpace));
+    CHECK(stage_pickable(rearn, host_space, kCiv, kSpace));
+    const uint32_t mixed_try[4] = {kCellCarnivore, kCreatureAggressive, kTribeAggressive, kCivEconomic};
+    unsigned ch_e = apply_midgame_pick(rearn, host_space, mixed_try, kSpace, &acc);
+    CHECK(acc && ch_e == ((1u << kCiv) | (1u << kSpace)));
+    CHECK(rearn.cards[kCell] == kCellHerbivore && rearn.cards[kCiv] == kCivEconomic && rearn.picked_mask == (1u << kCiv));
+    // Re-picking Civ is now locked too
+    CHECK(!stage_pickable(rearn, host_space, kCiv, kSpace));
+    CHECK(apply_midgame_pick(rearn, host_space, mixed_try, kSpace, &acc) == 0 && !acc);
+
+    // GD-40: SpaceGame_SetArchetype runs AT MOST ONCE per campaign (any non-zero applied blocks further calls)
+    CHECK(archetype_due(kSpaceZealot, kSpaceZealot, 9, 0));
+    CHECK(!archetype_due(kSpaceZealot, kSpaceZealot, 9, kSpaceShaman));
+    CHECK(!archetype_due(kSpaceZealot, kSpaceZealot, 9, kSpaceZealot));
 
     // Fresh Space start where host has {0, 0, 0, 0, kSpaceWanderer}: guest can still pick Shaman!
     const uint32_t host_fresh_space[kStages] = {0, 0, 0, 0, kSpaceWanderer};

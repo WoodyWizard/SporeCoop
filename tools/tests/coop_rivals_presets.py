@@ -6,7 +6,8 @@ Cell fixture, two players:
      cell.regen=1, creature.pack_rescue=1, tribe.pincer=1, civ.roles=1, space.contracts=1, core.switch_vote=1).
   2. Host sets a user/lobby setting (all.max_players=3) and forces space.rivals=0.
   3. Host runs `coop.rivals preset all_rivals`: host and guest automatically receive the Rivals Settings preset
-     (all.friendly_fire=1, all.dna_pace=0, civ.own_money=1, space.rivals=1, co-op bonuses 0 in raw settings list),
+     (all.friendly_fire=0, civ.own_money=1, space.rivals=1, creature.mode=0; Together-only off_in_rivals settings
+     stay preserved in raw `coop.settings list` while dynamically suppressed via `settings::get()` in active Rivals),
      while preserving all.max_players=3.
   4. Host runs `coop.rivals preset all_together`: host and guest automatically restore Together defaults
      (all.friendly_fire=0, all.dna_pace=1, civ.own_money=0, co-op bonuses 1), still preserving all.max_players=3.
@@ -53,33 +54,33 @@ def has_values(con, expected):
 
 
 RIVALS_EXPECTED = {
-    'all.friendly_fire': 1,
-    'all.dna_pace': 0,
+    'all.friendly_fire': 0,      # GD-02: friendly fire stays off by default; Rivals PvP is War-gated
+    'all.dna_pace': 1,           # GD-65: off_in_rivals preserved raw, dynamically suppressed in Rivals
     'civ.own_money': 1,
     'space.rivals': 1,
-    'core.switch_vote': 0,
+    'core.switch_vote': 1,       # GD-65: preserved raw, dynamically suppressed in Rivals
     'creature.mode': 0,
-    'cell.regen': 0,
+    'cell.regen': 1,
     'all.partner_arrows': 1,
-    'cell.knockout': 0,
-    'cell.respawn_small': 0,
-    'creature.pack_rescue': 0,
-    'creature.revive': 0,
-    'creature.pack_heal': 0,
-    'creature.joint_hunt': 0,
-    'tribe.pincer': 0,
-    'tribe.chief_aura': 0,
-    'tribe.duet': 0,
-    'tribe.epic': 0,
-    'civ.roles': 0,
-    'civ.joint_siege': 0,
-    'civ.superweapon_vote': 0,
-    'space.disable': 0,
-    'space.contracts': 0,
-    'space.diplomacy': 0,
-    'space.allies': 0,
-    'space.finale': 0,
-    'adventure.shared': 1,  # DESIGN-04: GA co-op stays enabled in Rivals
+    'cell.knockout': 1,
+    'cell.respawn_small': 1,
+    'creature.pack_rescue': 1,
+    'creature.revive': 1,
+    'creature.pack_heal': 1,
+    'creature.joint_hunt': 1,
+    'tribe.pincer': 1,
+    'tribe.chief_aura': 1,
+    'tribe.duet': 1,
+    'tribe.epic': 1,
+    'civ.roles': 1,
+    'civ.joint_siege': 1,
+    'civ.superweapon_vote': 1,
+    'space.disable': 1,
+    'space.contracts': 1,
+    'space.diplomacy': 1,
+    'space.allies': 1,           # GD-01: kept on for mixed campaigns
+    'space.finale': 1,           # GD-01: kept on for mixed campaigns
+    'adventure.shared': 1,       # DESIGN-04: GA co-op stays enabled in Rivals
     'all.max_players': 3,
 }
 
@@ -158,6 +159,10 @@ def main():
            f'host applied Rivals Settings preset (diff={diff_expected(host, RIVALS_EXPECTED)})')
         ck(bool(wait_for(lambda: has_values(guest, RIVALS_EXPECTED), 8.0)),
            f'guest synced Rivals Settings preset (diff={diff_expected(guest, RIVALS_EXPECTED)})')
+        # GD-65: off_in_rivals settings stay 1 in raw session list while dynamically suppressed via settings::get()
+        ck(sl.get(host, 'cell.regen') == 0 and sl.get(host, 'all.dna_pace') == 0,
+           f'host dynamically suppresses off_in_rivals settings during Cell Rivals '
+           f'(cell.regen={sl.get(host, "cell.regen")}, all.dna_pace={sl.get(host, "all.dna_pace")})')
 
         # 4. Switch back to All together -> host & guest restore Together defaults, preserving all.max_players=3
         r_at = host.call('coop.rivals preset all_together').get('out') or ''

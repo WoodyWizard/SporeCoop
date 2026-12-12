@@ -271,23 +271,24 @@ static void test_stage_tagged_payout_non_theft()
     using namespace cell_rivals_logic;
     rivals::State st;
     st.config.draft_picks = 2;
-    uint8_t ranks[rivals::kMaxPlayers] = {1, 0, 0, 0};
+    uint8_t ranks[rivals::kMaxPlayers] = {1, 2, 0, 0};
     bool present[rivals::kMaxPlayers] = {true, true, false, false};
 
     // Creature stage draft finishes while host is in Creature stage: Cell Rivals must NOT steal it!
+    // GD-42 (BUG-1817): Creature->Tribe winner payout is capped at 150 Food (100 + 50 = 150).
     std::vector<rivals::Draft::Item> c_items = {{101, 1, "Bite L3"}, {102, 1, "Spit L3"}};
     CHECK(st.draft.start(rivals::Stage::Creature, 0, c_items, 2, ranks, present, 10.0), "Creature draft starts");
     int32_t pay = 0;
     CHECK(st.draft.pick(1, 101, &pay).empty() && pay == 100, "Creature draft pick 1 pays 100");
-    CHECK(st.draft.pick(1, 102, &pay).empty() && pay == 150, "Creature draft pick 2 pays 150");
-    CHECK(!st.draft.active && st.draft.pending_payout[0] == 250 &&
+    CHECK(st.draft.pick(1, 102, &pay).empty() && pay == 50, "Creature draft pick 2 capped at 50 (150 total)");
+    CHECK(!st.draft.active && st.draft.pending_payout[0] == 150 &&
               st.draft.pending_payout_stage[0] == rivals::Stage::Creature,
           "Creature payout tagged with Stage::Creature");
     CHECK(st.draft.take_pending_payout_for(rivals::Stage::Cell, 0) == 0,
           "Cell Rivals take_pending_payout_for(Stage::Cell) refuses Creature payout");
-    CHECK(st.draft.pending_payout[0] == 250 && st.draft.pending_payout_stage[0] == rivals::Stage::Creature,
+    CHECK(st.draft.pending_payout[0] == 150 && st.draft.pending_payout_stage[0] == rivals::Stage::Creature,
           "Creature payout remains intact for Tribe stage");
-    CHECK(st.draft.take_pending_payout_for(rivals::Stage::Creature, 0) == 250,
+    CHECK(st.draft.take_pending_payout_for(rivals::Stage::Creature, 0) == 150,
           "Tribe stage claims Creature payout cleanly");
     CHECK(st.draft.take_pending_payout_for(rivals::Stage::Creature, 0) == 0, "Creature payout cleared once claimed");
 
@@ -448,8 +449,10 @@ static void test_wscale_solo_safety_and_fluid_viewbox()
           "1-tier-apart (3x > 2.2x) host puppet collision blocked as diverged (BUG-1686)");
     CHECK(puppet_scale_collision_unsafe(true, true, false, true, 0.82f, 3.2f, 2.0f, 0.5f),
           "diverged (4x > 2.2x) host puppet collision blocked (BUG-1686)");
-    CHECK(!puppet_scale_collision_unsafe(true, true, false, false, 0.82f, 0.273f, 0.5f, 1.5f),
-          "1-level-apart (0.33x) non-host guest puppet within size ratio allowed");
+    CHECK(puppet_scale_collision_unsafe(true, true, false, false, 0.82f, 0.273f, 0.5f, 1.5f),
+          "1-tier-apart (0.33x < 0.45x) non-host guest puppet symmetrically blocked (BUG-1807 GD-05)");
+    CHECK(!puppet_scale_collision_unsafe(true, true, false, false, 0.82f, 0.55f, 0.5f, 0.75f),
+          "same-tier (0.67x) non-host guest puppet within size ratio allowed");
 
     // Fix OFF or Together mode never blocks
     CHECK(!puppet_scale_collision_unsafe(false, true, true, true, 0.55f, 500.0f, 15000.0f, 0.5f),
@@ -703,6 +706,114 @@ static void test_pvp_hit_dmg_cap_and_warm_resume_tier()
     }
 }
 
+static void test_bug1807_rivals_gameplay()
+{
+    printf("cell_rivals: symmetric PvP scale guard (GD-05), meat kill-trade limiter & dedup (GD-24), Host unlock DNA cap (GD-53)\n");
+    using namespace cell_rivals_logic;
+
+    // GD-05: symmetric scale-divergence guard across Host<->Guest and Guest<->Guest
+    CHECK(puppet_scale_collision_unsafe(true, true, false, false, 0.82f, 0.82f, 0.5f, 1.5f),
+          "GD-05: Host at tier 2 (1.5) blocked from colliding with tier-1 Guest (0.5)");
+    CHECK(puppet_scale_collision_unsafe(true, true, false, true, 0.82f, 0.82f, 1.5f, 0.5f),
+          "GD-05: Guest at tier 1 (0.5) blocked from colliding with tier-2 Host (1.5)");
+    CHECK(puppet_scale_collision_unsafe(true, true, false, false, 0.82f, 0.82f, 1.5f, 0.5f),
+          "GD-05: Guest at tier 1 (0.5) blocked from colliding with tier-2 Guest (1.5)");
+    CHECK(!puppet_scale_collision_unsafe(true, true, false, false, 0.82f, 0.82f, 0.8f, 0.5f),
+          "GD-05: same-tier (1.6x) non-host rival collision allowed");
+    CHECK(!puppet_scale_collision_unsafe(true, true, false, true, 0.82f, 0.82f, 0.5f, 0.8f),
+          "GD-05: same-tier (0.625x) host rival collision allowed");
+
+    CHECK(!pvp_scales_diverged(false, true, 1.5f, 0.5f), "GD-05: Together mode never triggers Rivals scale guard");
+    CHECK(pvp_scales_diverged(true, true, 0.5f, 0.5f), "GD-05: active scale_solo pair blocks PvP");
+    CHECK(pvp_scales_diverged(true, false, 1.5f, 0.5f), "GD-05: 3x scale gap blocks PvP");
+    CHECK(pvp_scales_diverged(true, false, 0.5f, 1.5f), "GD-05: 0.33x scale gap symmetrically blocks PvP");
+    CHECK(!pvp_scales_diverged(true, false, 0.8f, 0.5f), "GD-05: same-tier 1.6x allows PvP");
+
+    CHECK(std::fabs(approx_scale_for_food(0) - 0.5f) < 1e-5f, "GD-05: food 0 -> 0.5");
+    CHECK(std::fabs(approx_scale_for_food(99) - 0.5f) < 1e-5f, "GD-05: food 99 -> 0.5");
+    CHECK(std::fabs(approx_scale_for_food(100) - 1.5f) < 1e-5f, "GD-05: food 100 -> 1.5");
+    CHECK(std::fabs(approx_scale_for_food(199) - 1.5f) < 1e-5f, "GD-05: food 199 -> 1.5");
+    CHECK(std::fabs(approx_scale_for_food(200) - 4.5f) < 1e-4f, "GD-05: food 200 -> 4.5");
+    CHECK(std::fabs(approx_scale_for_food(-50) - 0.5f) < 1e-5f, "GD-05: negative food clamps to tier 0");
+    CHECK(scale_diverged(approx_scale_for_food(150), approx_scale_for_food(60)),
+          "GD-05: fallback food tier 2 (150) vs tier 1 (60) detects divergence");
+
+    CHECK(kPvpScaleHintCooldown == 15.0, "GD-05: scale hint cooldown is 15 s");
+    CHECK(pvp_scale_hint_ready(10.0, 0.0), "GD-05: first scale hint fires immediately");
+    CHECK(!pvp_scale_hint_ready(20.0, 10.0), "GD-05: scale hint throttled within 15 s");
+    CHECK(!pvp_scale_hint_ready(24.9, 10.0), "GD-05: scale hint still throttled at 14.9 s");
+    CHECK(pvp_scale_hint_ready(25.0, 10.0), "GD-05: scale hint fires again at 15 s");
+    CHECK(!pvp_scale_hint_ready(std::numeric_limits<double>::quiet_NaN(), 10.0), "GD-05: NaN time suppresses hint");
+
+    // GD-24: per-(killer, victim) PvP meat diminishing returns (3 -> 1 -> 0 within 60 s)
+    {
+        PvpMeatLimiter lim;
+        CHECK(lim.chunks_for_kill(0, 1, 10.0) == 3, "GD-24: 1st kill drops 3 chunks");
+        CHECK(lim.chunks_for_kill(0, 1, 25.0) == 1, "GD-24: 2nd kill within 60 s drops 1 chunk");
+        CHECK(lim.chunks_for_kill(0, 1, 40.0) == 0, "GD-24: 3rd kill within 60 s drops 0 chunks");
+        CHECK(lim.chunks_for_kill(0, 1, 55.0) == 0, "GD-24: 4th kill within 60 s drops 0 chunks");
+        CHECK(lim.chunks_for_kill(0, 2, 40.0) == 3, "GD-24: different victim has independent counter");
+        CHECK(lim.chunks_for_kill(1, 0, 40.0) == 3, "GD-24: reverse pair (victim->killer) is independent");
+        // At t=70.0, t=10.0 expired (age=60) but 25, 40, 55 remain active -> still 0
+        CHECK(lim.chunks_for_kill(0, 1, 70.0) == 0, "GD-24: still saturated while >=2 recent kills in window");
+        // After full 60 s quiet window (t=135.0, all prior kills >= 65 s old) -> resets to 3 -> 1
+        CHECK(lim.chunks_for_kill(0, 1, 135.0) == 3, "GD-24: full 60 s expiry resets back to 3 chunks");
+        CHECK(lim.chunks_for_kill(0, 1, 150.0) == 1, "GD-24: 2nd kill in fresh window drops 1 chunk");
+        // Invalid inputs
+        CHECK(lim.chunks_for_kill(1, 1, 160.0) == 0, "GD-24: self-kill rejected");
+        CHECK(lim.chunks_for_kill(4, 1, 160.0) == 0, "GD-24: out-of-range killer rejected");
+        CHECK(lim.chunks_for_kill(0, 1, std::numeric_limits<double>::quiet_NaN()) == 0, "GD-24: NaN time rejected");
+        lim.clear();
+        CHECK(lim.chunks_for_kill(0, 1, 160.0) == 3, "GD-24: clear() resets limiter");
+    }
+
+    // GD-24: shared-pool dedup for kSubPvpMeat relay
+    CHECK(!should_relay_pvp_meat(3, 3, 1, 2, true, 0.5f, 0.5f, 0.5f),
+          "GD-24: no relay when Host already spawned chunks in shared pool");
+    CHECK(!should_relay_pvp_meat(3, 0, 2, 2, false, 0.5f, 0.5f, 0.5f),
+          "GD-24: never relay meat to victim");
+    CHECK(!should_relay_pvp_meat(3, 0, 0, 2, false, 0.5f, 0.5f, 0.5f),
+          "GD-24: never relay meat to host slot 0");
+    CHECK(!should_relay_pvp_meat(0, 0, 1, 2, false, 0.5f, 0.5f, 0.5f),
+          "GD-24: 0 chunks never relayed");
+    CHECK(should_relay_pvp_meat(3, 0, 1, 2, false, 0.5f, 0.5f, 0.5f),
+          "GD-24: relay when Host is away/editor and guest scale matches kill");
+    CHECK(!should_relay_pvp_meat(3, 0, 1, 2, false, 0.5f, 1.5f, 0.5f),
+          "GD-24: no relay to scale-diverged guest when Host is away");
+    CHECK(should_relay_pvp_meat(1, 0, 1, 2, true, 1.5f, 0.5f, 0.5f),
+          "GD-24: relay when Host was scale-diverged from kill and spawned 0");
+    CHECK(should_relay_pvp_meat(3, 3, 1, 2, true, 0.5f, 1.5f, 1.5f),
+          "GD-24: relay to guest in diverged solo pool whose scale matches kill");
+    CHECK(!should_relay_pvp_meat(3, 3, 1, 2, true, 0.5f, 1.5f, 0.5f),
+          "GD-24: no relay to diverged guest whose scale does not match kill");
+
+    // GD-53: losing-Host unlock to food=1000 absorbs unearned DNAForFood delta into spent ledger
+    {
+        int32_t sp = host_unlock_adjusted_spent(40, 100, 300);
+        CHECK(sp == 240 && (300 - sp) == (100 - 40),
+              "GD-53: normal Host unlock preserves exact spendable DNA budget (60)");
+
+        int32_t sp_zero = host_unlock_adjusted_spent(0, 0, 300);
+        CHECK(sp_zero == 300 && (300 - sp_zero) == 0,
+              "GD-53: 0-food Host unlock grants 0 unearned spendable DNA");
+
+        int32_t sp_sold = host_unlock_adjusted_spent(-15, 25, 300);
+        CHECK(sp_sold == 260 && (300 - sp_sold) == (25 - (-15)),
+              "GD-53: negative spent from sold starting parts preserves exact earned budget (40)");
+
+        int32_t sp_over = host_unlock_adjusted_spent(120, 100, 300);
+        CHECK(sp_over == 300 && (300 - sp_over) == 0,
+              "GD-53: overspent Host caps adjusted spent at dna_after (budget 0, never negative)");
+
+        CHECK(host_unlock_adjusted_spent(150, 300, 300) == 150,
+              "GD-53: already-full Host spent is unchanged");
+        CHECK(host_unlock_adjusted_spent(40, -1, 300) == 40,
+              "GD-53: invalid dna_before leaves spent unchanged");
+        CHECK(host_unlock_adjusted_spent(40, 300, 200) == 40,
+              "GD-53: non-increasing DNA leaves spent unchanged");
+    }
+}
+
 int main()
 {
     test_progress_and_parts();
@@ -720,6 +831,7 @@ int main()
     test_rejoin_progress_persistence();
     test_draft_payout_ledger_and_ack();
     test_pvp_hit_dmg_cap_and_warm_resume_tier();
+    test_bug1807_rivals_gameplay();
     // BUG-1706 (CELL-04, CELL-09): F9 privacy gate & omnivore rejoin plant food wire/memory preservation
     {
         using namespace cell_rivals_logic;

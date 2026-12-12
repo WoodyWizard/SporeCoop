@@ -321,6 +321,11 @@ int get(Id id)
     return v;
 }
 
+bool suppressed_in_rivals(Id id)
+{
+    return is_off_in_rivals(id) && C.rivals && C.rivals();
+}
+
 bool started()
 {
     if (is_client())

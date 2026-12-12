@@ -925,6 +925,143 @@ static void bug1775_to_1779_tribe_wave1b_fixes()
     CHECK(!allow_rivals_party_audio(1, 0xFE, true)); // NPC filtered
 }
 
+static void bug1810_tribe_together_design()
+{
+    printf("tribe: BUG-1810 Together design (GD-11, GD-13, GD-30, GD-31, GD-34, GD-56)\n");
+
+    // GD-11: Healer food bonus requires >= 25% max HP healed, excludes FF taint, 35s patient CD, +20 food / 60s cap
+    {
+        HealerFoodLimiter hl;
+        // Micro-chip heal (90 -> 100 on 100 max HP = 10% < 25%): 0 food
+        CHECK(hl.on_cross_player_heal_tick(10, 90.f, 100.f, 100.f, 100.0) == 0);
+        // Multi-tick heal totaling 50% max HP (50 -> 70 -> 90 -> 100): +5 food on completion
+        CHECK(hl.on_cross_player_heal_tick(10, 50.f, 70.f, 100.f, 105.0) == 0);
+        CHECK(hl.on_cross_player_heal_tick(10, 70.f, 90.f, 100.f, 106.0) == 0);
+        CHECK(hl.on_cross_player_heal_tick(10, 90.f, 100.f, 100.f, 107.0) == 5);
+        // Same patient within 35s cooldown: 0 food even on 50% heal
+        CHECK(hl.on_cross_player_heal_tick(10, 50.f, 100.f, 100.f, 130.0) == 0);
+        // After 35s cooldown: pays +5 food again
+        CHECK(hl.on_cross_player_heal_tick(10, 50.f, 100.f, 100.f, 143.0) == 5);
+        // Friendly Fire tainted patient: 0 food for 60s
+        hl.note_ff_damage(11, 145.0);
+        CHECK(hl.on_cross_player_heal_tick(11, 40.f, 100.f, 100.f, 150.0) == 0);
+        // Party-wide +20 food / 60s cap (already earned 10 at t=107 and t=143; 2 more distinct patients -> 20 total)
+        CHECK(hl.on_cross_player_heal_tick(12, 40.f, 100.f, 100.f, 151.0) == 5);
+        CHECK(hl.on_cross_player_heal_tick(13, 40.f, 100.f, 100.f, 152.0) == 5);
+        // 5th distinct patient within rolling 60s window hits +20 cap -> 0 food
+        CHECK(hl.on_cross_player_heal_tick(14, 40.f, 100.f, 100.f, 153.0) == 0);
+        // Once t=107 expires (>= 167s), room opens for +5 again
+        CHECK(hl.on_cross_player_heal_tick(14, 40.f, 100.f, 100.f, 168.0) == 5);
+        // FF taint cleared after 60s (>= 205s)
+        CHECK(hl.on_cross_player_heal_tick(11, 40.f, 100.f, 100.f, 210.0) == 5);
+    }
+
+    // GD-13: Persistent key cooldown survives player leave/rejoin & Together party-scaled shared cooldown
+    {
+        ConsCooldowns cd;
+        cd.mark_used_key("guest_alice", kConsAbilityFireBombs, 100.0, 60.0);
+        cd.clear_player(1); // disconnecting slot 1 must NOT wipe persistent key cooldown
+        CHECK(cd.on_cooldown_key("guest_alice", kConsAbilityFireBombs, 120.0));
+        CHECK(std::fabs(cd.remaining_key("guest_alice", kConsAbilityFireBombs, 120.0) - 40.0) < 1e-6);
+        CHECK(!cd.on_cooldown_key("guest_bob", kConsAbilityFireBombs, 120.0));
+        CHECK(!cd.on_cooldown_key("guest_alice", kConsAbilityFireBombs, 161.0));
+
+        CHECK(std::fabs(together_shared_cd_factor(2) - 1.0) < 1e-6);
+        CHECK(std::fabs(together_shared_cd_factor(3) - 0.85) < 1e-6);
+        CHECK(std::fabs(together_shared_cd_factor(4) - 0.75) < 1e-6);
+        cd.mark_shared_used(kConsAbilityFlyingFish, 200.0, 60.0 * together_shared_cd_factor(4));
+        CHECK(cd.shared_on_cooldown(kConsAbilityFlyingFish, 240.0));
+        CHECK(!cd.shared_on_cooldown(kConsAbilityFlyingFish, 246.0));
+        cd.clear(); // session/world reset clears everything
+        CHECK(!cd.on_cooldown_key("guest_alice", kConsAbilityFireBombs, 110.0));
+        CHECK(!cd.shared_on_cooldown(kConsAbilityFlyingFish, 210.0));
+    }
+
+    // GD-30: Duet multiplier (+35% ONLY on real positive progress, never passive auto-fill)
+    {
+        auto idle = step_duet_progress(0.0f, 0.0f, true);
+        CHECK(!idle.boosted && idle.bonus_added == 0.0f && idle.new_progress == 0.0f);
+        auto first = step_duet_progress(0.40f, 0.40f, false);
+        CHECK(!first.boosted && first.new_progress == 0.40f);
+        auto drop = step_duet_progress(0.10f, 0.40f, true);
+        CHECK(!drop.boosted && drop.new_progress == 0.10f);
+        auto real_note = step_duet_progress(0.30f, 0.20f, true);
+        CHECK(real_note.boosted && std::fabs(real_note.bonus_added - 0.035f) < 1e-4f);
+        CHECK(std::fabs(real_note.new_progress - 0.335f) < 1e-4f);
+        // Large jump capped at kDuetMaxBonusPerTick (0.12) and kDuetCapProgress (0.97)
+        auto big = step_duet_progress(0.60f, 0.00f, true);
+        CHECK(big.boosted && std::fabs(big.bonus_added - kDuetMaxBonusPerTick) < 1e-4f);
+        auto cap = step_duet_progress(0.95f, 0.80f, true);
+        CHECK(cap.boosted && std::fabs(cap.new_progress - kDuetCapProgress) < 1e-4f);
+    }
+
+    // GD-31: Chief rescue explicit heal when hp < 30% max, 1.5s invuln, owner CD, and gift guard
+    {
+        // High HP lethal hit: reduce dmg to leave 30% max HP
+        auto r1 = decide_chief_rescue(false, 100.f, 100.f, 120.f, 100.0, -1e9, true);
+        CHECK(r1.triggered && !r1.block_hit && std::fabs(r1.new_dmg - 70.f) < 1e-4f && r1.set_hp == 0.f);
+        // Low HP (< 30% max) lethal hit: explicitly heal up to 30% max HP & block lethal blow
+        auto r2 = decide_chief_rescue(false, 10.f, 100.f, 15.f, 100.0, -1e9, true);
+        CHECK(r2.triggered && r2.block_hit && r2.new_dmg == 0.f && std::fabs(r2.set_hp - 30.f) < 1e-4f);
+        // During 1.5s post-rescue invulnerability: block follow-up hit
+        auto r3 = decide_chief_rescue(true, 30.f, 100.f, 50.f, 101.0, 100.0, true);
+        CHECK(!r3.triggered && r3.block_hit && r3.new_dmg == 0.f);
+        // Owner CD active within 60s: cannot rescue again even on a swapped chief
+        auto r4 = decide_chief_rescue(false, 100.f, 100.f, 120.f, 140.0, 100.0, true);
+        CHECK(!r4.triggered && !r4.block_hit && r4.new_dmg == 120.f);
+        // After 60s CD: rescues again
+        auto r5 = decide_chief_rescue(false, 100.f, 100.f, 120.f, 161.0, 100.0, true);
+        CHECK(r5.triggered);
+
+        // Gift guard: blocks recently damaged (< 15s) members or chiefs on active owner rescue CD
+        CHECK(!can_give_member(false, 100.0, 90.0, -1e9)); // damaged 10s ago
+        CHECK(can_give_member(false, 100.0, 84.0, -1e9));  // damaged 16s ago -> ok
+        CHECK(!can_give_member(true, 120.0, -1e9, 100.0)); // chief on owner rescue CD
+        CHECK(can_give_member(false, 120.0, -1e9, 100.0)); // healthy non-chief while owner rescue CD active -> ok
+        CHECK(can_give_member(true, 165.0, -1e9, 100.0));  // healthy chief after rescue CD expired -> ok
+    }
+
+    // GD-34: Co-op Epic real damage thresholds and 1.25x party_difficulty cap
+    {
+        std::map<uint8_t, float> empty;
+        CHECK(epic_reward_food(empty, 1000.f, true) == 0);          // NPC kill -> 0 food
+        CHECK(epic_reward_food({{0, 500.f}}, 1000.f, false) == 0);  // despawn/save-strip -> 0 food
+        CHECK(epic_reward_food({{0, 150.f}}, 1000.f, true) == 0);   // < 20% total -> 0 food
+        CHECK(epic_reward_food({{0, 200.f}}, 1000.f, true) == 30);  // >= 20% solo -> +30 food
+        CHECK(epic_reward_food({{0, 800.f}, {1, 50.f}}, 1000.f, true) == 30);  // P1 < 10% -> +30, not +80
+        CHECK(epic_reward_food({{0, 100.f}, {1, 100.f}}, 1000.f, true) == 80); // 2 players >= 10%, total >= 20% -> +80
+        CHECK(epic_reward_food({{0, 600.f}, {1, 400.f}}, 1000.f, true) == 80);
+        // 200% party_difficulty amplification capped at 1.25x on epic hits only
+        CHECK(std::fabs(cap_epic_party_damage(30.f, 60.f, true) - 37.5f) < 1e-4f);
+        CHECK(std::fabs(cap_epic_party_damage(30.f, 30.f, true) - 30.f) < 1e-4f);
+        CHECK(std::fabs(cap_epic_party_damage(30.f, 60.f, false) - 60.f) < 1e-4f);
+    }
+
+    // GD-56: Pop cap quota reservation & tool shack ownership
+    {
+        std::vector<uint8_t> p2 = {0, 1};
+        // 2p cap 6 -> quota 3 each
+        CHECK(allow_together_baby_quota(0, {{0, 2}, {1, 1}}, p2, 3, 6));  // below own quota -> ok
+        CHECK(!allow_together_baby_quota(0, {{0, 3}, {1, 1}}, p2, 4, 6)); // 2 free slots reserved for P1
+        CHECK(allow_together_baby_quota(1, {{0, 3}, {1, 1}}, p2, 4, 6));  // P1 below quota -> ok
+        // 2p cap 9 -> quota 4 each + 1 flex slot
+        CHECK(allow_together_baby_quota(0, {{0, 4}, {1, 3}}, p2, 7, 9));  // 2 free > 1 reserved -> ok
+        CHECK(!allow_together_baby_quota(0, {{0, 5}, {1, 3}}, p2, 8, 9)); // 1 free == 1 reserved -> blocked
+        CHECK(allow_together_baby_quota(1, {{0, 5}, {1, 3}}, p2, 8, 9));  // P1 below quota -> ok
+        // 4p cap 12 -> quota 3 each
+        std::vector<uint8_t> p4 = {0, 1, 2, 3};
+        CHECK(!allow_together_baby_quota(0, {{0, 3}, {1, 3}, {2, 3}, {3, 0}}, p4, 9, 12));
+        CHECK(allow_together_baby_quota(3, {{0, 3}, {1, 3}, {2, 3}, {3, 0}}, p4, 9, 12));
+
+        // Tool shack ownership
+        CHECK(can_modify_together_tool_shack(0, "host", 1, "guest1", true));  // Host always allowed
+        CHECK(can_modify_together_tool_shack(1, "guest1", 1, "guest1", true)); // Owner Guest allowed
+        CHECK(!can_modify_together_tool_shack(1, "guest1", 0, "host", true)); // Guest cannot touch Host shack
+        CHECK(!can_modify_together_tool_shack(2, "guest2", 1, "guest1", true)); // Guest 2 cannot touch Guest 1 shack
+        CHECK(can_modify_together_tool_shack(2, "guest2", 1, "guest1", false)); // Departed owner shack unlocked
+    }
+}
+
 int main(int argc, char** argv)
 {
     g_nofix = argc > 1 && !strcmp(argv[1], "--nofix");
@@ -950,6 +1087,7 @@ int main(int argc, char** argv)
     v087_tribe_wave1_logic();
     bug1716_to_1721_tribe_audit_fixes();
     bug1775_to_1779_tribe_wave1b_fixes();
+    bug1810_tribe_together_design();
     if (g_fail) {
         printf("tribe_tests: %d FAILED\n", g_fail);
         return 1;

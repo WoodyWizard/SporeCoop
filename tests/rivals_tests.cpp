@@ -85,15 +85,17 @@ static void test_symmetric_relations_and_break_countdown()
     CHECK(!rel.has_proposal(0, 1, rivals::ProposalKind::Ally), "declined proposal cleared");
     CHECK(rel.get(0, 1) == rivals::Relation::Neutral, "still neutral after decline");
 
-    // Propose alliance 0 -> 1, then 1 accepts -> symmetric Ally
-    CHECK(rel.apply_action(0, 1, rivals::RelAction::ProposeAlly, 12.0, &ev).empty(), "re-propose ally");
-    CHECK(rel.apply_action(1, 0, rivals::RelAction::AcceptAlly, 13.0, &ev).empty() && ev == "allied",
+    // GD-35: 30 s per-target cooldown blocks immediate re-propose after decline; allowed at t=41+
+    CHECK(!rel.apply_action(0, 1, rivals::RelAction::ProposeAlly, 12.0, &ev).empty(),
+          "re-propose blocked during 30 s decline cooldown");
+    CHECK(rel.apply_action(0, 1, rivals::RelAction::ProposeAlly, 42.0, &ev).empty(), "re-propose ally after cooldown");
+    CHECK(rel.apply_action(1, 0, rivals::RelAction::AcceptAlly, 43.0, &ev).empty() && ev == "allied",
           "1 accepts ally");
     CHECK(rel.get(0, 1) == rivals::Relation::Ally && rel.get(1, 0) == rivals::Relation::Ally,
           "symmetric Ally");
 
     // Direct DeclareWar while allied is rejected (must break alliance with 60 s notice)
-    CHECK(!rel.apply_action(0, 1, rivals::RelAction::DeclareWar, 14.0).empty(),
+    CHECK(!rel.apply_action(0, 1, rivals::RelAction::DeclareWar, 44.0).empty(),
           "cannot skip break notice when allied");
     CHECK(rel.get(0, 1) == rivals::Relation::Ally, "still allied");
 
@@ -233,31 +235,34 @@ static void test_draft_and_escalating_payouts()
     uint8_t ranks[4] = {1, 2, 0, 0}; // P0 winner, P1 2nd (in time), P2 unfinished, P3 absent
     bool present[4] = {true, true, true, false};
 
-    CHECK(d.start(rivals::Stage::Creature, 0, items, 3, ranks, present, 500.0), "draft started");
+    CHECK(d.start(rivals::Stage::Tribe, 0, items, 3, ranks, present, 500.0), "draft started");
     CHECK(d.active && d.winner == 0, "draft active with winner 0");
     CHECK(d.players[0].picks_left == 0 && d.players[0].done, "winner has 0 picks");
-    CHECK(d.players[1].picks_left == 2 && !d.players[1].done, "2nd place gets picks-1 = 2");
-    CHECK(d.players[2].picks_left == 3 && !d.players[2].done, "unfinished player gets full 3 picks");
+    // GD-42 (BUG-1817): finishers (2nd/3rd/4th) receive >= picks vs non-finishers (no AFK catch-up incentive).
+    CHECK(d.players[1].picks_left == 3 && !d.players[1].done, "2nd place gets full base_picks = 3");
+    CHECK(d.players[2].picks_left == 2 && !d.players[2].done, "unfinished player gets picks-1 = 2");
     CHECK(d.players[3].done, "absent player marked done");
 
-    // Edge case: base_picks = 1 -> 2nd place still gets min 1!
-    CHECK(rivals::Draft::compute_picks(1, 2) == 1, "rank penalty min 1 when base_picks=1");
+    // Edge case: base_picks = 1 -> both finisher and non-finisher get min 1; base_picks = 0 -> 0
+    CHECK(rivals::Draft::compute_picks(1, 2) == 1 && rivals::Draft::compute_picks(1, 0) == 1,
+          "min 1 pick when base_picks=1");
     CHECK(rivals::Draft::compute_picks(0, 2) == 0, "0 picks when base_picks=0");
 
-    // Picks pay 100, 150, 200...
+    // Tribe draft cap is 400 raw ($4,000 in Civ): picks pay 100, 150, 150 (capped at 400!), then 0
     int32_t pay = 0;
     CHECK(d.pick(1, 101, &pay).empty() && pay == 100, "1st pick pays 100");
     CHECK(!d.pick(1, 101, &pay).empty(), "duplicate pick by same player rejected");
     CHECK(d.pick(2, 101, &pay).empty() && pay == 150, "2nd pick (by P2) pays 150");
-    CHECK(d.pick(1, 102, &pay).empty() && pay == 200, "3rd pick pays 200");
-    CHECK(d.players[1].done && d.players[1].picks_left == 0, "P1 done after 2 picks");
-    CHECK(!d.pick(1, 103, &pay).empty(), "P1 cannot pick more");
-    CHECK(d.winner_payout == 450 && d.pending_payout[0] == 450, "total winner payout 100+150+200=450");
+    CHECK(d.pick(1, 102, &pay).empty() && pay == 150, "3rd pick capped at remaining 150 (total 400 = $4,000)");
+    CHECK(d.pick(1, 103, &pay).empty() && pay == 0, "4th pick pays 0 after stage cap reached");
+    CHECK(d.players[1].done && d.players[1].picks_left == 0, "P1 done after 3 picks");
+    CHECK(!d.pick(1, 104, &pay).empty(), "P1 cannot pick more");
+    CHECK(d.winner_payout == 400 && d.pending_payout[0] == 400, "total Tribe winner payout capped at 400 ($4,000)");
 
     // P2 skips remaining picks -> draft completes immediately
     CHECK(d.skip(2).empty() && !d.active, "skip ends draft when all done");
-    CHECK(d.take_pending_payout(0) == 450 && d.take_pending_payout(0) == 0,
-          "take_pending_payout returns 450 once then 0");
+    CHECK(d.take_pending_payout(0) == 400 && d.take_pending_payout(0) == 0,
+          "take_pending_payout returns 400 once then 0");
 
     // Timeout test (60 s)
     rivals::Draft d2;
@@ -277,7 +282,8 @@ static void test_chronicle_and_store_roundtrip()
     CHECK(ch.leader() == 1, "P1 leads");
 
     ch.add_points(0, rivals::Stage::Space, rivals::kPtsGalaxyCore, "galaxy core finale");
-    CHECK(ch.totals[0] == 310 && ch.leader() == 0, "galaxy core finale flips leader to P0");
+    CHECK(rivals::kPtsGalaxyCore == 150 && ch.totals[0] == 210 && ch.leader() == 0,
+          "galaxy core finale (150 pts) flips leader to P0");
 
     // History cap (32)
     for (int i = 0; i < 40; i++)
@@ -347,7 +353,7 @@ static void test_wire_roundtrip_and_fuzz_rejection()
     st.race.set_progress(0, pp);
     st.race.report_complete(0, 2, 180.0, 100.0);
 
-    uint8_t ranks[4] = {1, 0, 0, 0};
+    uint8_t ranks[4] = {1, 2, 0, 0};
     bool pres[4] = {true, true, false, false};
     st.draft.start(rivals::Stage::Tribe, 0, {{7, 2, "Healer Staff"}, {8, 1, "Axe"}}, 2, ranks, pres, 100.0);
     st.draft.pick(1, 7);
@@ -655,16 +661,16 @@ static void test_draft_payout_stage_isolation()
           "Cell claims Cell draft payout once");
     CHECK(d.take_pending_payout_for(rivals::Stage::Cell, 0) == 0, "second Cell claim returns 0");
 
-    // Creature draft payout isolated from Cell and Tribe
-    uint8_t ranks2[4] = {0, 1, 0, 0};
+    // Creature draft payout isolated from Cell and Tribe (GD-42: Creature->Tribe payout capped at 150 Food)
+    uint8_t ranks2[4] = {2, 1, 0, 0};
     CHECK(d.start(rivals::Stage::Creature, 1, items, 2, ranks2, pres, 200.0), "Creature draft starts");
-    CHECK(d.pick(0, 1).empty() && d.pick(0, 2).empty(), "P0 picks 2 items -> 100+150=250");
-    CHECK(d.pending_payout[1] == 250 && d.pending_payout_stage[1] == rivals::Stage::Creature,
+    CHECK(d.pick(0, 1).empty() && d.pick(0, 2).empty(), "P0 picks 2 items -> capped at 150");
+    CHECK(d.pending_payout[1] == 150 && d.pending_payout_stage[1] == rivals::Stage::Creature,
           "Creature draft sets Creature-scoped payout");
     CHECK(d.take_pending_payout_for(rivals::Stage::Cell, 1) == 0, "Cell cannot steal Creature draft payout");
     CHECK(d.take_pending_payout_for(rivals::Stage::None, 1) == 0, "Stage::None rejected");
     CHECK(d.take_pending_payout_for(rivals::Stage::Creature, 9) == 0, "invalid player rejected");
-    CHECK(d.take_pending_payout_for(rivals::Stage::Creature, 1) == 250 && d.pending_payout[1] == 0,
+    CHECK(d.take_pending_payout_for(rivals::Stage::Creature, 1) == 150 && d.pending_payout[1] == 0,
           "Creature claims Creature draft payout cleanly");
 }
 
@@ -710,8 +716,8 @@ static void test_bug1579_rivals_fixes()
     CHECK(rivals::stage_influence_buy_price(rivals::Stage::Tribe, 100) == 100, "Tribe buy price 100 food");
     CHECK(rivals::stage_influence_buy_price(rivals::Stage::Civ, 50) == 500, "Civ buy price 500 $");
     CHECK(rivals::stage_influence_buy_price(rivals::Stage::Civ, 100) == 1000, "Civ 2nd buy price 1000 $");
-    CHECK(rivals::stage_influence_buy_price(rivals::Stage::Space, 50) == 10000, "Space buy price 10000 $");
-    CHECK(rivals::stage_influence_buy_price(rivals::Stage::Space, 100) == 20000, "Space 2nd buy price 20000 $");
+    CHECK(rivals::stage_influence_buy_price(rivals::Stage::Space, 50) == 50000, "Space buy price 50000 $ (GD-41 1000x)");
+    CHECK(rivals::stage_influence_buy_price(rivals::Stage::Space, 100) == 100000, "Space 2nd buy price 100000 $ (GD-41)");
 
     // 3. Alliance 2.5 s break-debounce (prevents double-click race on Accept Ally -> Break Ally)
     {
@@ -1237,6 +1243,191 @@ static void test_bug1797_1798_1799_design_fixes()
     }
 }
 
+static void test_bug1817_rivals_meta_and_design()
+{
+    printf("rivals: BUG-1817 (GD-03, GD-17, GD-35, GD-41, GD-42, GD-43)\n");
+
+    // GD-03: State::shift_timers pauses catch-up, break notices, protections, and draft (clamped to 0..1.0 s)
+    {
+        rivals::State st;
+        st.race.reset(rivals::Stage::Civ);
+        st.race.report_complete(0, 2, 300.0, 100.0);
+        st.rel.set(0, 1, rivals::Relation::Ally);
+        st.rel.ally_break_grace_secs = 0.0;
+        st.rel.apply_action(0, 1, rivals::RelAction::BreakAlly, 100.0);
+        st.inf.earn(0, 100);
+        st.inf.spend_protect(0, 0xABC1u, 100.0);
+        uint8_t ranks[4] = {1, 0, 0, 0};
+        bool pres[4] = {true, true, false, false};
+        st.draft.start(rivals::Stage::Civ, 0, {{1, 1, "Tank"}}, 3, ranks, pres, 100.0);
+
+        double cu0 = st.race.catchup_ends_at;
+        double bn0 = st.rel.break_notices[0].expires_at;
+        double pr0 = st.inf.protections[0].expires_at;
+        double dr0 = st.draft.ends_at;
+        st.shift_timers(0.5);
+        CHECK(std::fabs(st.race.catchup_ends_at - (cu0 + 0.5)) < 1e-6, "GD-03: catchup shifted +0.5 s");
+        CHECK(std::fabs(st.rel.break_notices[0].expires_at - (bn0 + 0.5)) < 1e-6, "GD-03: break notice shifted +0.5 s");
+        CHECK(std::fabs(st.inf.protections[0].expires_at - (pr0 + 0.5)) < 1e-6, "GD-03: protection shifted +0.5 s");
+        CHECK(std::fabs(st.draft.ends_at - (dr0 + 0.5)) < 1e-6, "GD-03: draft shifted +0.5 s");
+        st.shift_timers(5.0); // clamped to 1.0 s
+        CHECK(std::fabs(st.race.catchup_ends_at - (cu0 + 1.5)) < 1e-6, "GD-03: shift clamped to 1.0 s max");
+    }
+
+    // GD-17: PersistedWorld round-trip of Influence, Protections, BreakNotices, FinishRanks, Payouts + offline ticks
+    {
+        rivals::PersistedWorld pw;
+        pw.config.apply_preset(rivals::Preset::AllRivals);
+        pw.rel_by_key[rivals::PersistedWorld::norm_pair("host", "s:g1")] = rivals::Relation::Ally;
+        pw.inf_by_key["s:g1"] = {45, 3, rivals::Stage::Civ};
+        pw.protections_by_key.push_back({"s:g1", 0xCAFEu, 120.5});
+        pw.break_notices_by_key.push_back({"host", "s:g1", "host", 25.0});
+        pw.finish_rank_by_key["s:g1"] = {rivals::Stage::Civ, 1};
+        pw.payout_by_key["s:g1"] = {rivals::Stage::Tribe, 250};
+
+        auto blob = pw.encode();
+        rivals::PersistedWorld pw2;
+        CHECK(pw2.decode(blob), "GD-17: extended PersistedWorld decodes cleanly");
+        CHECK(pw2.inf_by_key["s:g1"].balance == 45 && pw2.inf_by_key["s:g1"].buys == 3 &&
+                  pw2.inf_by_key["s:g1"].stage == rivals::Stage::Civ,
+              "GD-17: Influence balance/buys/stage persisted");
+        CHECK(pw2.protections_by_key.size() == 1 && pw2.protections_by_key[0].npc_id == 0xCAFEu &&
+                  std::fabs(pw2.protections_by_key[0].remaining_secs - 120.5) < 0.2,
+              "GD-17: protection persisted");
+        CHECK(pw2.break_notices_by_key.size() == 1 && pw2.break_notices_by_key[0].initiator_key == "host" &&
+                  std::fabs(pw2.break_notices_by_key[0].remaining_secs - 25.0) < 0.2,
+              "GD-17: break notice persisted");
+        CHECK(pw2.finish_rank_by_key["s:g1"].stage == rivals::Stage::Civ && pw2.finish_rank_by_key["s:g1"].rank == 1,
+              "GD-17: #1 finish rank persisted");
+        CHECK(pw2.payout_by_key["s:g1"].amount == 250 && pw2.payout_by_key["s:g1"].stage == rivals::Stage::Tribe,
+              "GD-17: draft payout persisted");
+
+        // Offline timer ticking while s:g1 is disconnected (only host is online)
+        std::map<std::string, uint8_t> online = {{"host", 0}};
+        CHECK(!pw2.tick_offline_timers(10.0, online), "GD-17: offline break notice ticks 25 -> 15");
+        CHECK(pw2.break_notices_by_key.size() == 1 && std::fabs(pw2.break_notices_by_key[0].remaining_secs - 15.0) < 0.2,
+              "GD-17: offline break notice remaining_secs decreased");
+        CHECK(pw2.tick_offline_timers(20.0, online), "GD-17: offline break notice expires while player offline");
+        CHECK(pw2.break_notices_by_key.empty() &&
+                  pw2.rel_by_key[rivals::PersistedWorld::norm_pair("host", "s:g1")] == rivals::Relation::War,
+              "GD-17: expired offline break notice transitions persisted relation to War");
+        CHECK(pw2.tick_offline_timers(100.0, online) && pw2.protections_by_key.empty(),
+              "GD-17: offline protection expires while owner offline");
+
+        // adopt_key moves all GD-17 keyed maps
+        pw2.adopt_key("s:g1", "s:g1_adopted");
+        CHECK(pw2.inf_by_key.count("s:g1_adopted") && !pw2.inf_by_key.count("s:g1"), "GD-17: adopt_key moves inf");
+        CHECK(pw2.finish_rank_by_key["s:g1_adopted"].rank == 1, "GD-17: adopt_key moves finish rank");
+        CHECK(pw2.payout_by_key["s:g1_adopted"].amount == 250, "GD-17: adopt_key moves payout");
+    }
+
+    // GD-35: 60 s peace truce, 30 s decline cooldown, effective_allied_intel, victim immediate War, initiator cancel
+    {
+        rivals::Relations rel;
+        rel.ally_break_grace_secs = 0.0;
+        std::string ev;
+        rel.set(0, 1, rivals::Relation::Ally);
+        CHECK(rel.effective_allied_intel(0, 1), "GD-35: allied intel active when Ally");
+        CHECK(rel.apply_action(0, 1, rivals::RelAction::BreakAlly, 100.0, &ev).empty(), "GD-35: 0 starts break");
+        CHECK(!rel.effective_allied_intel(0, 1) && !rel.effective_allied_intel(1, 0),
+              "GD-35: allied intel cut immediately on pending BreakAlly");
+        // Initiator cancels break before expiry
+        CHECK(rel.apply_action(0, 1, rivals::RelAction::ProposeAlly, 110.0, &ev).empty() && ev == "break_cancelled",
+              "GD-35: initiator cancels own BreakAlly");
+        CHECK(rel.effective_allied_intel(0, 1) && rel.find_break_notice(0, 1) == nullptr,
+              "GD-35: cancelling break restores allied intel");
+        // Start break again; betrayed victim (1) waives 60 s timer and immediately escalates to War
+        CHECK(rel.apply_action(0, 1, rivals::RelAction::BreakAlly, 120.0, &ev).empty(), "GD-35: 0 starts break again");
+        CHECK(!rel.apply_action(0, 1, rivals::RelAction::DeclareWar, 125.0, &ev).empty(),
+              "GD-35: betrayer still cannot skip own 60 s break notice");
+        CHECK(rel.apply_action(1, 0, rivals::RelAction::DeclareWar, 125.0, &ev).empty() && ev == "war" &&
+                  rel.get(0, 1) == rivals::Relation::War,
+              "GD-35: betrayed victim waives 60 s timer and escalates to War immediately");
+        // Peace triggers 60 s truce blocking immediate DeclareWar
+        CHECK(rel.apply_action(0, 1, rivals::RelAction::ProposePeace, 200.0, &ev).empty(), "GD-35: 0 proposes peace");
+        CHECK(rel.apply_action(1, 0, rivals::RelAction::AcceptPeace, 201.0, &ev).empty() && ev == "peace",
+              "GD-35: 1 accepts peace");
+        CHECK(!rel.apply_action(0, 1, rivals::RelAction::DeclareWar, 230.0, &ev).empty(),
+              "GD-35: DeclareWar blocked during 60 s post-peace truce");
+        CHECK(rel.apply_action(0, 1, rivals::RelAction::DeclareWar, 261.0, &ev).empty() && ev == "war",
+              "GD-35: DeclareWar allowed after 60 s post-peace truce");
+        // Peace decline triggers 30 s per-target cooldown
+        CHECK(rel.apply_action(0, 1, rivals::RelAction::ProposePeace, 270.0, &ev).empty(), "GD-35: propose peace");
+        CHECK(rel.apply_action(1, 0, rivals::RelAction::DeclinePeace, 271.0, &ev).empty(), "GD-35: decline peace");
+        CHECK(!rel.apply_action(0, 1, rivals::RelAction::ProposePeace, 290.0, &ev).empty(),
+              "GD-35: re-propose peace blocked during 30 s cooldown");
+        CHECK(rel.apply_action(0, 1, rivals::RelAction::ProposePeace, 301.0, &ev).empty(),
+              "GD-35: re-propose peace allowed after 30 s cooldown");
+    }
+
+    // GD-41: Influence carryover cap (<= 50) and 60 s per-(actor, action, npc) cooldown
+    {
+        rivals::Influence inf;
+        inf.earn(0, 200);
+        inf.earn(1, 35);
+        inf.reset_stage();
+        CHECK(inf.balance[0] == rivals::kMaxInfluenceCarryover && inf.balance[0] == 50,
+              "GD-41: Influence carryover capped at 50");
+        CHECK(inf.balance[1] == 35, "GD-41: Influence below cap preserved");
+
+        inf.earn(0, 100);
+        CHECK(inf.spend_turn_against(0, 0x10u, 1, 500.0).empty(), "GD-41: 1st TurnAgainst succeeds");
+        CHECK(!inf.spend_turn_against(0, 0x10u, 1, 530.0).empty(), "GD-41: repeat TurnAgainst on same NPC blocked (60 s CD)");
+        CHECK(inf.spend_turn_against(0, 0x20u, 1, 530.0).empty(), "GD-41: TurnAgainst on different NPC allowed");
+        CHECK(inf.spend_smooth_over(0, 0x10u, 530.0).empty(), "GD-41: SmoothOver has separate CD from TurnAgainst");
+        CHECK(!inf.spend_smooth_over(0, 0x10u, 550.0).empty(), "GD-41: repeat SmoothOver on same NPC blocked (60 s CD)");
+        CHECK(inf.spend_turn_against(0, 0x10u, 1, 560.0).empty(), "GD-41: TurnAgainst allowed after 60 s CD");
+    }
+
+    // GD-42: Creature->Tribe <= 150 Food, Tribe->Civ <= $4,000, Civ->Space <= $40,000
+    {
+        rivals::Draft dc;
+        uint8_t ranks[4] = {1, 2, 3, 0};
+        bool pres[4] = {true, true, true, true};
+        std::vector<rivals::Draft::Item> items = {{1, 1, "A"}, {2, 1, "B"}, {3, 1, "C"}};
+        CHECK(dc.start(rivals::Stage::Creature, 0, items, 3, ranks, pres, 10.0), "GD-42: Creature draft started");
+        int32_t p = 0;
+        CHECK(dc.pick(1, 1, &p).empty() && p == 100, "GD-42: Creature pick 1 pays 100 food");
+        CHECK(dc.pick(2, 1, &p).empty() && p == 50, "GD-42: Creature pick 2 capped at 50 food (total 150)");
+        CHECK(dc.pick(3, 1, &p).empty() && p == 0 && dc.winner_payout == 150,
+              "GD-42: Creature->Tribe total payout <= 150 food");
+        CHECK(rivals::draft_display_payout(rivals::Stage::Tribe, 400) == 4000, "GD-42: Tribe->Civ cap = $4,000");
+        CHECK(rivals::draft_display_payout(rivals::Stage::Civ, 400) == 40000, "GD-42: Civ->Space cap = $40,000");
+    }
+
+    // GD-43: 4 prior stage wins (400) beats solo Core rush + 4x 2nd (390), and fair tie-break
+    {
+        rivals::Chronicle c;
+        // P0 wins all 4 prior stages (400); P1 gets 4x 2nd (240) + Galaxy Core (150) = 390 -> P0 wins!
+        for (int s = 0; s < 4; s++) {
+            uint8_t rk[4] = {1, 2, 0, 0};
+            c.award_stage_placements((rivals::Stage)s, rk);
+        }
+        c.add_points(1, rivals::Stage::Space, rivals::kPtsGalaxyCore, "galaxy core finale");
+        CHECK(c.totals[0] == 400 && c.totals[1] == 390 && c.leader() == 0,
+              "GD-43: 4 stage wins (400) beats solo Core rush + 4x 2nd (390)");
+
+        // Equal totals: Core finisher wins tie-break
+        rivals::Chronicle ct1;
+        ct1.add_points(0, rivals::Stage::Cell, 150, "stage win");
+        ct1.add_points(1, rivals::Stage::Space, 150, "galaxy core finale");
+        CHECK(ct1.leader_id() == 1 && ct1.leader() == 1, "GD-43: Core finisher breaks equal-points tie");
+
+        // Equal totals, no Core: more stage wins breaks tie
+        rivals::Chronicle ct2;
+        ct2.add_points(0, rivals::Stage::Cell, 60, "2nd place");
+        ct2.add_points(0, rivals::Stage::Creature, 40, "war won");
+        ct2.add_points(1, rivals::Stage::Cell, 100, "stage win");
+        CHECK(ct2.leader_id() == 1 && ct2.leader() == 1, "GD-43: stage wins count breaks tie (never Host slot bias)");
+
+        // Identical tie on all criteria -> shared tie (-1 / 255), NOT slot 0!
+        rivals::Chronicle ct3;
+        ct3.add_points(0, rivals::Stage::Cell, 100, "stage win");
+        ct3.add_points(1, rivals::Stage::Creature, 100, "stage win");
+        CHECK(ct3.leader_id() == -1 && ct3.leader() == 255, "GD-43: exact tie returns -1 / 255 instead of Host slot 0");
+    }
+}
+
 int main()
 {
     test_stage_modes_and_config();
@@ -1256,6 +1447,7 @@ int main()
     test_wave_de_h2_and_i18n();
     test_v087_rivals_ui_privacy_and_ranks();
     test_bug1797_1798_1799_design_fixes();
+    test_bug1817_rivals_meta_and_design();
     printf("rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

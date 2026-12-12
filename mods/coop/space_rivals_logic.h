@@ -33,12 +33,14 @@ constexpr int32_t kInfTradeGain = 10;
 constexpr int32_t kInfGiftGain = 10;
 constexpr int32_t kInfAllyTrickle = 2;
 constexpr double kInfAllyTrickleSecs = 60.0;
-constexpr int32_t kSpaceMoneyPerInfluenceUnit = 200; // 50 base -> 10,000, 100 -> 20,000, 150 -> 30,000 Sporebucks
+constexpr double kInfTradeGiftCooldownSecs = 60.0;   // GD-23: per-NPC trade/gift Influence earn cooldown
+constexpr int32_t kSpaceMoneyPerInfluenceUnit = 1000; // GD-23: 50 base -> 50,000, 100 -> 100,000, 150 -> 150,000 Sporebucks
 constexpr int32_t kSpaceDraftPayoutScale = 100;      // Civ->Space draft pick: 100 -> 10,000, 150 -> 15,000, 200 -> 20,000
 constexpr float kSpaceNpcAllyRel = 70.0f;
 constexpr float kSpaceNpcHostileRel = -25.0f;
 constexpr float kSpaceNpcMaxRel = 95.0f;
 constexpr size_t kMaxSpaceNpcUiEntries = 16;
+constexpr uint32_t kSpiceRed = 0x1CA01562u; // Red Spice (default homeworld spice for emigration parity, GD-48)
 
 // MSG_RIVALS_FACTION (Stage::Space) subkind payload ops.
 enum EmigKind : uint8_t {
@@ -48,9 +50,10 @@ enum EmigKind : uint8_t {
 };
 
 enum NpcRelOp : uint8_t {
-    NPCREL_TURN_AGAINST = 1, // host -> target guest: apply hostile shift from rival influence
-    NPCREL_SMOOTH_OVER = 2,  // host -> actor guest: apply friendly shift from own influence
-    NPCREL_EARN_INF = 3,     // guest -> host: report earned influence from mission/trade/gift
+    NPCREL_TURN_AGAINST = 1,   // host -> target guest: apply hostile shift from rival influence
+    NPCREL_SMOOTH_OVER = 2,    // host -> actor guest: apply friendly shift from own influence
+    NPCREL_EARN_INF = 3,       // guest -> host: report earned influence from mission/trade/gift
+    NPCREL_ALLY_CHRONICLE = 4, // guest -> host: report newly allied NPC empire for Chronicle scoring (GD-43)
 };
 
 enum CustomOp : uint8_t {
@@ -60,6 +63,8 @@ enum CustomOp : uint8_t {
     OP_CORE_ENTERED = 4,    // guest -> host: report entering the galactic core
     OP_GRANT_MONEY = 5,     // host -> guest: grant Space sporebucks (Civ->Space draft payout)
     OP_GRANT_MONEY_ACK = 6, // guest -> host: confirm Civ->Space draft payout applied locally
+    OP_COLONY_CAPTURED = 7, // winner -> host -> loser: War capture of rival non-homeworld colony (GD-22 / GD-43)
+    OP_INF_DEBT = 8,        // guest -> host: report remaining unpaid Space Influence debt (GD-23)
 };
 
 // ---------------- R5: Emigration planet similarity & selection ----------------
@@ -72,6 +77,8 @@ struct HomeRef {
     float temp = 0.5f;
     float water = 0.5f;
     uint16_t cities = kDefaultEmigCities;
+    uint32_t spice_id = 0;    // GD-48: host homeworld spice instance ID (default Red 0x1CA01562)
+    float dist_to_core = 0.0f; // GD-48: host homeworld radial distance to Galactic Core (0 = unspecified)
 };
 
 struct CandidatePlanet {
@@ -87,6 +94,8 @@ struct CandidatePlanet {
     float atmo = 0.0f;
     float temp = 0.0f;
     float water = 0.0f;
+    uint32_t spice_id = 0;     // GD-48: cPlanetRecord +0x198 spice instance ID
+    float dist_to_core = 0.0f; // GD-48: radial distance from this star to Galactic Core
     std::string star_name;
     std::string planet_name;
 };
@@ -161,6 +170,21 @@ inline float score_emigration_planet(const CandidatePlanet& c, const HomeRef& re
     // Distance relative to the lobby's BaseDistance setting (Near / Middle / Far).
     float target_d = preferred_emigration_distance(dist_pref);
     score += std::fabs(c.dist_from_host - target_d) * 1.5f;
+    // GD-48: Prefer matching Red spice (matching Host's homeworld) so guests do not get high-value Purple/Pink free.
+    if (c.spice_id != 0u) {
+        uint32_t want_spice = ref.spice_id != 0u ? ref.spice_id : kSpiceRed;
+        if (c.spice_id != want_spice)
+            score += 120.0f;
+    }
+    // GD-48: Match radial distance to the Galactic Core within tight tolerance (~5 pc) for fair Core race parity.
+    if (std::isfinite(ref.dist_to_core) && std::isfinite(c.dist_to_core) &&
+        ref.dist_to_core > 0.01f && c.dist_to_core > 0.01f) {
+        float dcore = std::fabs(c.dist_to_core - ref.dist_to_core);
+        if (dcore <= 5.0f)
+            score += dcore * 4.0f;
+        else
+            score += 20.0f + (dcore - 5.0f) * 25.0f;
+    }
     return score;
 }
 
@@ -204,6 +228,7 @@ struct EmigrationRecord {
     std::string old_planet_name;
     std::string new_planet_name;
     bool applied = false;
+    bool colony_pack_granted = false; // GD-48: persisted so rejoins/reloads never re-grant $150k Colony Packs
 
     bool valid() const { return new_home_star != 0 && new_home_planet != 0 && new_home_planet != orig_home_planet; }
 };
@@ -240,6 +265,8 @@ struct EmigrationStore {
             out += sanitize(r.old_planet_name, 48);
             out += "|";
             out += sanitize(r.new_planet_name, 48);
+            out += "|";
+            out += r.colony_pack_granted ? "1" : "0";
             out += "\n";
         }
         return std::vector<uint8_t>(out.begin(), out.end());
@@ -275,7 +302,14 @@ struct EmigrationStore {
                 r.new_home_planet = np;
                 r.target_cities = clamp_emig_cities((int)tc);
                 r.old_planet_name = line.substr(p1 + 1, p2 - p1 - 1);
-                r.new_planet_name = line.substr(p2 + 1);
+                size_t p3 = line.find('|', p2 + 1);
+                if (p3 != std::string::npos) {
+                    r.new_planet_name = line.substr(p2 + 1, p3 - p2 - 1);
+                    r.colony_pack_granted = (atoi(line.substr(p3 + 1).c_str()) != 0);
+                } else {
+                    r.new_planet_name = line.substr(p2 + 1);
+                    r.colony_pack_granted = false;
+                }
                 by_key[key] = std::move(r);
                 any = true;
             }
@@ -616,11 +650,12 @@ inline float r7_city_hp_floor(float max_hp)
 }
 
 // Decide whether h_CaptureSystem / h_TransferStar should block a star transfer on a protected homeworld.
-// Allows idempotent ownership refreshes (cur_owner_pol == new_pol) and Space intro cinematic setup.
+// Allows idempotent ownership refreshes (cur_owner_pol == new_pol), Space intro cinematic setup,
+// and PvE Grox/NPC empire/pirate attackers (GD-21: immunity scoped strictly to rival player attackers).
 inline bool r7_should_block_star_transfer(bool protected_star, bool emigrating_guard, bool cinematic_playing,
-                                          uint32_t cur_owner_pol, uint32_t new_pol)
+                                          uint32_t cur_owner_pol, uint32_t new_pol, bool is_rival_attacker = true)
 {
-    if (!protected_star || emigrating_guard || cinematic_playing)
+    if (!protected_star || emigrating_guard || cinematic_playing || !is_rival_attacker)
         return false;
     if (new_pol != 0xFFFFFFFFu && cur_owner_pol == new_pol)
         return false;
@@ -628,15 +663,73 @@ inline bool r7_should_block_star_transfer(bool protected_star, bool emigrating_g
 }
 
 // Decide whether h_SetCaptureProgress should block city capture progress on a protected homeworld.
-// Ignores intro cinematic transitions and self-pol updates.
+// Ignores intro cinematic transitions, self-pol updates, and PvE non-rival attackers (GD-21).
 inline bool r7_should_block_city_capture(bool protected_planet, bool cinematic_playing, uint32_t city_pol,
-                                         uint32_t attacker_pol, float pct)
+                                         uint32_t attacker_pol, float pct, bool is_rival_attacker = true)
 {
-    if (!protected_planet || cinematic_playing || pct <= 0.0f || attacker_pol == 0xFFFFFFFFu)
+    if (!protected_planet || cinematic_playing || pct <= 0.0f || attacker_pol == 0xFFFFFFFFu || !is_rival_attacker)
         return false;
     if (city_pol != 0 && city_pol != 0xFFFFFFFFu && attacker_pol == city_pol)
         return false;
     return true;
+}
+
+// GD-21 (BUG-1815): Scope h_DestroyCity homeworld immunity strictly to rival player attackers so PvE Grox/NPCs/pirates work.
+inline constexpr bool r7_should_block_destroy_city(bool protected_planet, bool is_rival_attacker)
+{
+    return protected_planet && is_rival_attacker;
+}
+
+// GD-21: Identify whether an attacker on a protected homeworld is a rival player (vs PvE Grox / NPC empire / pirate).
+// - On another player's homeworld (home_owner != my_id): local player (attacker_pol == my_pol), any rival mirror,
+//   or a relayed remote action counts as a rival attacker; NPC/Grox/pirate pols do not.
+// - On our own homeworld (home_owner == my_id): only a rival mirror pol or relayed remote action counts as rival.
+inline constexpr bool is_rival_homeworld_attacker(uint8_t home_owner, uint8_t my_id, uint32_t attacker_pol,
+                                                  uint32_t my_pol, bool attacker_is_mirror, bool remote_action)
+{
+    if (remote_action || attacker_is_mirror)
+        return true;
+    if (home_owner != my_id && my_pol != 0u && my_pol != 0xFFFFFFFFu && attacker_pol == my_pol)
+        return true;
+    return false;
+}
+
+// GD-16 (BUG-1815): Hide and reject legacy Space rivalry mode switches whenever unified Rivals manages Space
+// or Space stage mode is locked mid-session.
+inline constexpr bool legacy_rivalry_mode_switch_blocked(bool rivals_enabled, bool space_is_rivals,
+                                                         bool stage_locked_mid_session)
+{
+    return rivals_enabled && (space_is_rivals || stage_locked_mid_session);
+}
+
+// GD-21 (BUG-1815): Gate hostile Space world packets in Rivals mode:
+// - Protected homeworld planets block ALL non-owner mutations (even at War).
+// - Rival-owned non-homeworld planets require War between owner/receiver and origin.
+// - Unowned planets and sender's own planets are allowed.
+inline constexpr bool allow_rivals_world_packet(bool rivals_mode, bool protected_homeworld, bool sender_owns_planet,
+                                                bool target_owned_by_rival, bool at_war_with_sender)
+{
+    if (!rivals_mode)
+        return true;
+    if (protected_homeworld && !sender_owns_planet)
+        return false;
+    if (target_owned_by_rival && !sender_owns_planet && !at_war_with_sender)
+        return false;
+    return true;
+}
+
+inline constexpr bool should_block_non_owner_homeworld_action(bool rivals_active, bool protected_homeworld,
+                                                              bool local_owns_planet)
+{
+    return rivals_active && protected_homeworld && !local_owns_planet;
+}
+
+// GD-22 (BUG-1815): Relay War capture of a rival's non-homeworld colony so the loser loses the colony too.
+inline constexpr bool should_relay_war_colony_capture(bool rivals_active, bool is_protected_home, bool at_war,
+                                                      bool captured_by_me, uint8_t loser_id, uint8_t winner_id)
+{
+    return rivals_active && !is_protected_home && at_war && captured_by_me &&
+           ::rivals::valid_player(loser_id) && ::rivals::valid_player(winner_id) && loser_id != winner_id;
 }
 
 // Suppress R7 protection notices during Space intro cinematics or self-inflicted/non-rival events.
@@ -991,7 +1084,110 @@ inline std::vector<SpaceNpcUiItem> build_space_npc_ui_list(std::vector<SpaceNpcS
 // ---------------- Space Race Progress & Chronicle Galaxy Core Finale ----------------
 constexpr int32_t kMaxSpaceMoney = 99999999;
 constexpr float kMaxDistToCore = 1e6f;
-constexpr double kPeerInfEarnCooldownSecs = 2.0;
+constexpr double kPeerInfEarnCooldownSecs = 60.0; // GD-23: 60s per-(peer, npc) trade/gift Influence cooldown
+
+// GD-23 (BUG-1815): Deduct Influence purchase charge and carry any unpaid shortfall into debt_inout
+// so Guests cannot buy Influence on credit and have the unpaid balance silently forgiven.
+inline int32_t apply_money_charge_with_debt(int32_t cur_money, int32_t charge, int32_t& debt_inout)
+{
+    int64_t owed = (int64_t)std::max(0, debt_inout) + (int64_t)std::max(0, charge);
+    if (owed > kMaxSpaceMoney)
+        owed = kMaxSpaceMoney;
+    int32_t avail = std::max(0, cur_money);
+    int32_t deduct = (int32_t)std::min<int64_t>(avail, owed);
+    debt_inout = (int32_t)(owed - deduct);
+    return deduct;
+}
+
+inline constexpr bool can_buy_influence_with_debt(int32_t cur_money, int32_t cost, int32_t debt)
+{
+    return debt <= 0 && cur_money >= cost;
+}
+
+// GD-43 (BUG-1815): Deduplicated, capped Space Chronicle point tracker (Host authoritative).
+struct SpaceChronicleTracker {
+    static constexpr size_t kMaxColonyAwardsPerPlayer = 10; // 10 * 10 = 100 pts max
+    static constexpr size_t kMaxAllyAwardsPerPlayer = 16;   // 16 * 20 = 320 pts max
+    static constexpr size_t kMaxWarAwardsPerPlayer = 16;    // 16 * 40 = 640 pts max
+
+    std::set<uint32_t> colonies[::rivals::kMaxPlayers];
+    std::set<uint32_t> baseline_colonies[::rivals::kMaxPlayers];
+    bool baseline_set[::rivals::kMaxPlayers] = {};
+    std::set<uint32_t> allies[::rivals::kMaxPlayers];
+    std::set<uint32_t> baseline_allies[::rivals::kMaxPlayers];
+    bool ally_baseline_set[::rivals::kMaxPlayers] = {};
+    std::set<uint32_t> wars_won[::rivals::kMaxPlayers];
+
+    void reset()
+    {
+        for (int i = 0; i < ::rivals::kMaxPlayers; i++) {
+            colonies[i].clear();
+            baseline_colonies[i].clear();
+            baseline_set[i] = false;
+            allies[i].clear();
+            baseline_allies[i].clear();
+            ally_baseline_set[i] = false;
+            wars_won[i].clear();
+        }
+    }
+
+    void seed_colonies(uint8_t pid, const std::vector<uint32_t>& initial_planets)
+    {
+        if (!::rivals::valid_player(pid) || baseline_set[pid])
+            return;
+        baseline_set[pid] = true;
+        for (uint32_t pl : initial_planets)
+            if (pl)
+                baseline_colonies[pid].insert(pl);
+    }
+
+    int32_t note_colony(uint8_t pid, uint32_t planet_id, bool is_homeworld)
+    {
+        if (!::rivals::valid_player(pid) || !planet_id || is_homeworld)
+            return 0;
+        if (baseline_colonies[pid].count(planet_id))
+            return 0;
+        if (colonies[pid].size() >= kMaxColonyAwardsPerPlayer)
+            return 0;
+        if (!colonies[pid].insert(planet_id).second)
+            return 0;
+        return ::rivals::kPtsSpaceColony;
+    }
+
+    void seed_allies(uint8_t pid, const std::vector<uint32_t>& initial_npcs)
+    {
+        if (!::rivals::valid_player(pid) || ally_baseline_set[pid])
+            return;
+        ally_baseline_set[pid] = true;
+        for (uint32_t npc : initial_npcs)
+            if (npc)
+                baseline_allies[pid].insert(npc);
+    }
+
+    int32_t note_ally(uint8_t pid, uint32_t npc_pol)
+    {
+        if (!::rivals::valid_player(pid) || !npc_pol)
+            return 0;
+        if (baseline_allies[pid].count(npc_pol))
+            return 0;
+        if (allies[pid].size() >= kMaxAllyAwardsPerPlayer)
+            return 0;
+        if (!allies[pid].insert(npc_pol).second)
+            return 0;
+        return ::rivals::kPtsSpaceAlly;
+    }
+
+    int32_t note_war_capture(uint8_t winner_id, uint32_t star_id, bool is_homeworld)
+    {
+        if (!::rivals::valid_player(winner_id) || !star_id || is_homeworld)
+            return 0;
+        if (wars_won[winner_id].size() >= kMaxWarAwardsPerPlayer)
+            return 0;
+        if (!wars_won[winner_id].insert(star_id).second)
+            return 0;
+        return ::rivals::kPtsWarWon;
+    }
+};
 
 struct SpaceRaceStats {
     int32_t money = 0;

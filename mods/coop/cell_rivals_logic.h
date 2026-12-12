@@ -143,6 +143,19 @@ inline bool should_unlock_host_stage_end(bool is_host, bool rivals_active, bool 
     return host_food < kCellFullFood;
 }
 
+// BUG-1807 (GD-53): when unlocking a losing Host's Cell->Creature evolve bar (food -> 1000) after a Guest win,
+// add the unearned DNAForFood windfall to Host's spent ledger (S+0x2C) so Host's spendable Cell DNA budget does
+// not jump above other losing Guests (while preserving legitimate part-sell refunds when cur_spent < 0).
+inline int32_t host_unlock_adjusted_spent(int32_t cur_spent, int32_t dna_before, int32_t dna_after)
+{
+    if (dna_before < 0 || dna_after <= dna_before)
+        return cur_spent;
+    int64_t next = (int64_t)cur_spent + (int64_t)(dna_after - dna_before);
+    if (next > (int64_t)dna_after)
+        next = dna_after;
+    return (int32_t)std::clamp<int64_t>(next, -kMaxDna, kMaxDna);
+}
+
 // BUG-1552: bits 4..6 of MSG_CELL_STATE cell flags carry the player owner ID (0..3) of a player's poison cloud
 // (bit 4 = owner present, bits 5..6 = owner ID 0..3). Older guests ignore bits 4..7; older hosts leave bit 4 clear.
 constexpr uint8_t kCloudFlagHasOwner = 0x10u;
@@ -226,12 +239,14 @@ constexpr float kFluidInvCols = 0.05000000074505806f; // 1/20 at 0x01483AE8
 constexpr float kFluidInvRows = 0.06666667014360428f; // 1/15 at 0x01483AEC
 constexpr float kFluidEps = 1.52587890625e-5f;        // 2^-16 at 0x01483AF4
 
+// BUG-1568 / BUG-1807 (GD-05): symmetric scale divergence guard on BOTH Host and Guest so neither side has
+// one-way PvP invulnerability when separated by >= 1 growth tier (>2.2x or <0.45x world_scale).
 inline bool puppet_scale_collision_unsafe(bool fix_on, bool cell_rivals_active, bool scale_solo, bool puppet_is_host,
-                                          float own_size, float puppet_size, float host_scale, float own_scale)
+                                          float own_size, float puppet_size, float peer_scale, float own_scale)
 {
     if (!fix_on || !cell_rivals_active)
         return false;
-    if (puppet_is_host && (scale_solo || scale_diverged(host_scale, own_scale)))
+    if ((puppet_is_host && scale_solo) || scale_diverged(peer_scale, own_scale))
         return true;
     if (!std::isfinite(own_size) || !std::isfinite(puppet_size) || own_size <= 1e-4f || puppet_size <= 1e-4f)
         return true;
@@ -239,6 +254,25 @@ inline bool puppet_scale_collision_unsafe(bool fix_on, bool cell_rivals_active, 
         return true;
     float r = puppet_size / own_size;
     return !std::isfinite(r) || r > kPuppetCollisionMaxRatio || r < kPuppetCollisionMinRatio;
+}
+
+// BUG-1807 (GD-05): reject Cell Rivals PvP (including SK_PVP_HIT and poison clouds) across diverged growth tiers.
+inline bool pvp_scales_diverged(bool cell_rivals_active, bool scale_solo_pair, float scale_a, float scale_b)
+{
+    if (!cell_rivals_active)
+        return false;
+    return scale_solo_pair || scale_diverged(scale_a, scale_b);
+}
+
+// BUG-1807 (GD-05): fallback scale estimate from Cell food total when an older peer or 3-4p sibling guest has
+// not reported its exact live world_scale yet (~3x per 100-food growth tier: 0..99 -> 0.5, 100..199 -> 1.5, ...).
+inline float approx_scale_for_food(int32_t food)
+{
+    int tier = std::clamp(food / 100, 0, 10);
+    float sc = 0.5f;
+    for (int i = 0; i < tier; i++)
+        sc *= 3.0f;
+    return sc;
 }
 
 inline float clamp_puppet_size_for_scale(float own_size, float puppet_size)
@@ -289,12 +323,19 @@ inline bool can_pvp_damage(bool cell_rivals_active, bool war_between_pair, bool 
 
 // B10.2: rate-limit the localized "declare war in F9 -> Rivals" hint when biting a neutral/allied rival.
 constexpr double kPvpWarHintCooldown = 20.0;
+// BUG-1807 (GD-05): rate-limit the localized "different growth tiers" PvP block hint.
+constexpr double kPvpScaleHintCooldown = 15.0;
 
 inline bool pvp_war_hint_ready(double now, double last_hint_at, double cooldown = kPvpWarHintCooldown)
 {
     if (!std::isfinite(now) || !std::isfinite(last_hint_at))
         return false;
     return last_hint_at <= 0.0 || (now - last_hint_at) >= cooldown;
+}
+
+inline bool pvp_scale_hint_ready(double now, double last_hint_at, double cooldown = kPvpScaleHintCooldown)
+{
+    return pvp_war_hint_ready(now, last_hint_at, cooldown);
 }
 
 // B10.7: in multiplayer Cell Rivals, advancing from Cell to Creature is blocked until the race/catch-up timer and
@@ -391,6 +432,68 @@ inline void meat_drop_spots(int count, float radius, MeatSpot* out, float speed 
 inline int meat_drop_level(int victim_level)
 {
     return std::clamp(victim_level - 1, 0, 15);
+}
+
+// BUG-1807 (GD-24): Per-(killer, victim) PvP meat-drop diminishing returns within a 60 s rolling window
+// to prevent kill-trading farms: 1st kill = 3 chunks, 2nd kill within 60 s = 1 chunk, 3rd+ = 0 chunks.
+constexpr double kPvpMeatWindowSec = 60.0;
+
+struct PvpMeatLimiter {
+    static constexpr int kMaxRecent = 4;
+    struct Pair {
+        double times[kMaxRecent] = {};
+        int count = 0;
+    };
+    Pair pairs[rivals::kMaxPlayers][rivals::kMaxPlayers];
+
+    void clear()
+    {
+        for (int i = 0; i < rivals::kMaxPlayers; i++)
+            for (int j = 0; j < rivals::kMaxPlayers; j++)
+                pairs[i][j] = Pair{};
+    }
+
+    int chunks_for_kill(uint8_t killer, uint8_t victim, double now)
+    {
+        if (!rivals::valid_player(killer) || !rivals::valid_player(victim) || killer == victim || !std::isfinite(now))
+            return 0;
+        Pair& p = pairs[killer][victim];
+        int kept = 0;
+        for (int i = 0; i < p.count; i++) {
+            double age = now - p.times[i];
+            if (age >= 0.0 && age < kPvpMeatWindowSec)
+                p.times[kept++] = p.times[i];
+        }
+        p.count = kept;
+        int prior = p.count;
+        if (p.count < kMaxRecent) {
+            p.times[p.count++] = now;
+        } else {
+            for (int i = 1; i < kMaxRecent; i++)
+                p.times[i - 1] = p.times[i];
+            p.times[kMaxRecent - 1] = now;
+        }
+        if (prior == 0)
+            return kPvpMeatChunks;
+        if (prior == 1)
+            return 1;
+        return 0;
+    }
+};
+
+// BUG-1807 (GD-24): Relay kSubPvpMeat ONLY when chunks > 0, target is a non-victim guest whose scale matches
+// the kill, and either Host did not already spawn chunks in the shared pool (Host away/editor or scale-diverged
+// from the kill) OR that guest is in a diverged local solo pool instead of mirroring Host's shared pool.
+inline bool should_relay_pvp_meat(int want_chunks, int host_spawned_chunks, uint8_t guest_id, uint8_t victim_id,
+                                  bool host_in_cell, float host_scale, float guest_scale, float kill_scale)
+{
+    if (want_chunks <= 0 || !rivals::valid_player(guest_id) || guest_id == 0 || guest_id == victim_id)
+        return false;
+    if (scale_diverged(kill_scale, guest_scale))
+        return false;
+    if (!host_in_cell || host_spawned_chunks <= 0)
+        return true;
+    return scale_diverged(host_scale, guest_scale);
 }
 
 inline float convert_scale_coord(float v, float from_scale, float to_scale)

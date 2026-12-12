@@ -63,6 +63,7 @@ def main():
         ck(sl.wait(lambda: not host_sees_ko(host), 3), 'respawn on: the host no longer shows it knocked out')
         time.sleep(5)  # the 3 s of invulnerability after the respawn
         # 2. respawn off: the game's death after the 10 s
+        guest.call('coop.pool ko_cd 0')  # GD-04: clear post-respawn KO cooldown for immediate 2nd KO check
         ck(sl.force(host, [guest], 'cell.respawn_small', 'off'), 'the running guest got cell.respawn_small off')
         guest.call('coop.pool tp 30 0')
         time.sleep(1.5)

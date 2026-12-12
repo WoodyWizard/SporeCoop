@@ -26,7 +26,9 @@
 #include "space_allies.h"
 #include "space_ext.h"
 #include "space_logic.h"
+#include "space_map.h"
 #include "space_rivals.h"
+#include "space_rivals_logic.h"
 #include "squadron.h"
 #include "sporekit_game.hpp"
 #include "fixes.h"
@@ -48,10 +50,10 @@ static bool g_ok;
 template <typename T>
 static T& F(void* p, uintptr_t off) { return *(T*)((uint8_t*)p + off); }
 
-// cGameDataUFO (docs/re/space.md): combatant +0x508, max hp +0x534, state +0x53C, hp +0x540,
-// invincible +0x588, death cinematic handle +0x7F0
-constexpr uintptr_t kCombat = 0x508, kMaxHp = 0x534, kState = 0x53C, kHp = 0x540, kInvincible = 0x588,
-                    kCinematic = 0x7F0, kPos = 0x38;
+// cGameDataUFO (docs/re/space.md): locomotion +0x34, pos +0x38, combatant +0x508, max hp +0x534, state +0x53C,
+// hp +0x540, invincible +0x588, next vel +0x724, at dest +0x74C, dest +0x750, death cinematic handle +0x7F0
+constexpr uintptr_t kLoco = 0x34, kCombat = 0x508, kMaxHp = 0x534, kState = 0x53C, kHp = 0x540, kInvincible = 0x588,
+                    kNextVel = 0x724, kAtDest = 0x74C, kDest = 0x750, kCinematic = 0x7F0, kPos = 0x38;
 constexpr double kDownTime = 20.0, kRepairHold = 2.0;
 static float g_repair_dist = 60.f; // coop.space repairdist <m> (tests: 0 = nobody can repair)
 
@@ -115,6 +117,8 @@ struct DownShip {
     uint32_t serial = 0, epoch = 0;
 };
 static DownShip g_down_ship;
+static net::Vec3 g_down_pos{};
+static bool g_down_has_pos = false;
 static bool g_invincible_owed;
 static bool g_down_clear_fix = true; // off: clear only when in Space at the moment the state ends (0.7.3.0)
 static bool g_down_world_fix = true; // off: the 20 s run on outside Space, the first Space frame decides
@@ -252,12 +256,21 @@ static uint32_t star_of(uint32_t place)
     return 0;
 }
 
-// the partners in our place; `friends`: in Space Rivals only allied partners (Relation::Ally, SP-12),
-// outside Rivals all partners (an enemy or neutral rival does not rescue our ship, terraform with us,
-// or earn us a "together" bonus)
+// GD-20 (BUG-1815): Co-op Space bonuses (rescue, raid/mission cash bonuses, mission tool cloning,
+// synced AOE Repair/Rally Call) are strictly Space Together only (never leaked to Space Rivals Allies).
+static bool coop_bonuses_allowed()
+{
+    return spacelogic::coop_space_bonus_allowed(spacerivals::active(), spacerivals::stage_rivals_wanted(),
+                                                spaceext::rivals());
+}
+
+// the partners in our place; `friends`: in Space Together all partners, in Space Rivals NONE (GD-20)
+// so rivals/allies in Rivals mode do not get co-op rescue or Together cash bonuses.
 static std::vector<Partner> partners_here(bool friends = true)
 {
     std::vector<Partner> r;
+    if (friends && !coop_bonuses_allowed())
+        return r;
     uint32_t mine = C.my_place ? C.my_place() : 0;
     if (!mine || !C.partners)
         return r;
@@ -332,6 +345,18 @@ static void* my_combatant() { void* u = my_ufo(); return u ? (uint8_t*)u + kComb
 
 bool disabled() { return g_down; }
 
+int disable_cooldown_seconds()
+{
+    if (!H || !in_space() || g_down || !coop_bonuses_allowed() || !settings::on(settings::kSpaceDisable))
+        return 0;
+    if (g_last_down <= 0.0)
+        return 0;
+    if (g_down_epoch_fix && g_last_down_epoch != spaceext::world_epoch())
+        return 0;
+    double rem = 60.0 - (H->time_seconds() - g_last_down);
+    return rem > 0.0 ? (int)std::ceil(rem) : 0;
+}
+
 // BUG-0228: the recorded disabled ship is the player's live ship of this Space world
 static bool down_ship_here()
 {
@@ -360,6 +385,8 @@ float filter_own_damage(void* ufo, float dmg, int type)
     bool cooling = now - g_last_down < 60 && (!g_down_epoch_fix || g_last_down_epoch == spaceext::world_epoch());
     if (hp - dmg >= 1.f || F<int>(ufo, kState) == 2 || cooling)
         return dmg;
+    if (!coop_bonuses_allowed())
+        return dmg; // GD-20: no co-op rescue in Space Rivals
     auto here = helpers_here();
     if (here.empty())
         return dmg; // nobody can help: the native death
@@ -368,10 +395,11 @@ float filter_own_damage(void* ufo, float dmg, int type)
         return dmg;
     }
     // disabled instead of destroyed: HP stays at 1, no more damage, no shooting
+    // GD-46: 60s cooldown starts on end_down(true) (rescue completion), not start of down.
     g_down = true;
     g_down_until = now + kDownTime;
-    g_last_down = now;
-    g_last_down_epoch = spaceext::world_epoch();
+    g_down_pos = ufo_pos(ufo);
+    g_down_has_pos = true;
     note_down_ship(ufo);
     g_repair_t = 0; // invincible from the next frame on (down_tick): this hit still shows
     g_down_fresh = g_repair_fix;
@@ -387,11 +415,16 @@ static void end_down(bool rescued)
 {
     void* u = my_ufo();
     g_down = false;
+    g_down_has_pos = false;
     net::Writer w;
     wire::space_core::Down{(uint8_t)(rescued ? 2 : 3), 0}.write(w);
     send(K_DOWN, w);
     g_invincible_owed = false;
     g_down_ship = {};
+    if (rescued && H) {
+        g_last_down = H->time_seconds(); // GD-46: start 60s cooldown when rescue completes
+        g_last_down_epoch = spaceext::world_epoch();
+    }
     if (!u)
         return;
     F<uint8_t>(u, kInvincible) = 0;
@@ -468,6 +501,7 @@ static void down_world_tick(double now)
         return;
     if (g_down_ship.epoch != spaceext::world_epoch()) {
         g_down = false;
+        g_down_has_pos = false;
         g_down_world_ends++;
         H->log(M, SK_INFO, "space: the disabled state ended without a death: another Space world (epoch %u -> %u)",
                g_down_ship.epoch, spaceext::world_epoch());
@@ -485,6 +519,7 @@ static void down_tick(double now)
     void* u = my_ufo();
     if (!u || !in_space() || !connected()) {
         g_down = false;
+        g_down_has_pos = false;
         clear_down_invincible();
         return;
     }
@@ -492,6 +527,34 @@ static void down_tick(double now)
         F<uint8_t>(u, kInvincible) = 1;
     else
         g_down_other_ship++; // BUG-0836: another ship than the disabled one: not made invincible
+    // GD-46 (BUG-1814): Slow/damp disabled ship velocity so disabled ships are not mobile invincible aggro sponges.
+    if (down_ship_here() && !cinematic_playing()) {
+        if (skg::readable(u, kDest + 12)) {
+            auto& nv = F<float[3]>(u, kNextVel);
+            nv[0] = nv[1] = nv[2] = 0.0f;
+            F<uint8_t>(u, kAtDest) = 1;
+        }
+        if (g_down_has_pos) {
+            net::Vec3 cur = ufo_pos(u);
+            if (net::finite3(&cur.x) && net::finite3(&g_down_pos.x)) {
+                float prev_a[3] = {g_down_pos.x, g_down_pos.y, g_down_pos.z};
+                float cur_a[3] = {cur.x, cur.y, cur.z};
+                float dp[3] = {};
+                spacelogic::damp_disabled_ship_pos(prev_a, cur_a, dp);
+                g_down_pos = {dp[0], dp[1], dp[2]};
+                if (skg::readable(u, kDest + 12)) {
+                    F<float>(u, kDest) = dp[0];
+                    F<float>(u, kDest + 4) = dp[1];
+                    F<float>(u, kDest + 8) = dp[2];
+                }
+                if (skg::readable(u, kLoco + 4)) {
+                    void* vt = *(void**)((uint8_t*)u + kLoco);
+                    if (vt && skg::readable(vt, 0x40))
+                        vcall<void>((uint8_t*)u + kLoco, 0x38 / 4, (const float*)dp);
+                }
+            }
+        }
+    }
     bool close_by = false;
     for (auto& p : helpers_here())
         if (repair_distance(p.pos, ufo_pos(u)) < g_repair_dist)
@@ -1936,7 +1999,7 @@ static void SK_THISCALL h_SetState(void* m, int s)
     int old = m ? F<int>(m, 0x84) : -1;
     std::vector<Key> tools_before;
     const bool track_accept_tools = g_mission_starter_tools_fix && m && old != 2 && s == 2 && !g_in_mission_sync &&
-                                    in_space() && connected() && !space_rivals_active() && !is_raid(m) &&
+                                    in_space() && connected() && coop_bonuses_allowed() && !is_raid(m) &&
                                     !is_adventure_mission(m);
     if (track_accept_tools)
         tools_before = snapshot_inventory_tools(inventory());
@@ -1968,8 +2031,9 @@ static void SK_THISCALL h_SetState(void* m, int s)
         } else if (s == 5 || s == 6) {
             g_raid_since.erase(m);
             bool helped = false;
-            for (auto& p : partners_here())
-                (void)p, helped = true;
+            if (coop_bonuses_allowed())
+                for (auto& p : partners_here())
+                    (void)p, helped = true;
             if (s == 5 && helped) {
                 add_money(2000); // money is shared: added once, here
                 g_raid_bonus++;
@@ -2090,6 +2154,8 @@ static void SK_THISCALL h_SetState(void* m, int s)
         }
     }
     if (s == 5 && !(F<uint32_t>(m, 0x130) & 1)) { // a mission (not an event) is completed
+        if (!coop_bonuses_allowed())
+            return; // GD-20: never clone mission tools or award +25% co-op bonus in Space Rivals
         uint32_t chk_pol = skg::readable(m, 0x90) ? F<uint32_t>(m, 0x8C) : 0;
         if (spaceext::allies_mirror_pol(chk_pol))
             return; // BUG-1646: never broadcast synthetic mirror empire mission completion
@@ -2473,9 +2539,84 @@ static void note_terra(int which, void* planet, float d)
     g_terra_rec_place = place; // BUG-0883
     g_terra_rec_until = H->time_seconds() + 30;
 }
-static void SK_THISCALL h_TerraA(void* tm, void* p, float d) { note_terra(0, p, d); o_Terra[0](tm, p, d); }
-static void SK_THISCALL h_TerraW(void* tm, void* p, float d) { note_terra(1, p, d); o_Terra[1](tm, p, d); }
-static void SK_THISCALL h_TerraT(void* tm, void* p, float d) { note_terra(2, p, d); o_Terra[2](tm, p, d); }
+static uint32_t active_planet_id_now();
+
+// GD-21 (BUG-1815): Determine planet ownership & enforce Rivals War + protected homeworld gates.
+static bool local_owns_planet(uint32_t pid)
+{
+    if (!pid)
+        return false;
+    void* sr = star_record(pid & 0xFFFFFFu);
+    uint32_t sp = (sr && skg::readable(sr, 0x58)) ? F<uint32_t>(sr, 0x54) : 0xFFFFFFFFu;
+    uint32_t mp = player_pol();
+    return mp != 0xFFFFFFFFu && sp == mp && !spaceext::allies_own_mirror(pid);
+}
+
+static bool block_non_owner_homeworld(uint32_t pid)
+{
+    bool riv = space_rivals_active() || spaceext::rivals();
+    return pid && spacerivals::should_block_non_owner_homeworld_action(
+                      riv, spacerivals::is_protected_homeworld_planet(pid), local_owns_planet(pid));
+}
+
+static bool rivals_world_packet_allowed(uint8_t origin, uint32_t pid)
+{
+    bool riv = space_rivals_active() || spaceext::rivals();
+    if (!riv || !pid)
+        return true;
+    bool prot = spacerivals::is_protected_homeworld_planet(pid);
+    uint8_t owner_id = 0xFF;
+    if (local_owns_planet(pid)) {
+        owner_id = C.sess ? C.sess->my_id() : 0;
+    } else {
+        for (uint8_t id : spacemap::roster_ids()) {
+            const spacemap::Roster* ro = spacemap::roster_of(id);
+            if (!ro)
+                continue;
+            if (ro->home_planet == pid) {
+                owner_id = id;
+                break;
+            }
+            for (const auto& c : ro->colonies) {
+                if (c.planet == pid) {
+                    owner_id = id;
+                    break;
+                }
+            }
+            if (owner_id != 0xFF)
+                break;
+        }
+    }
+    bool sender_owns = (owner_id == origin);
+    bool target_rival_owned = (owner_id != 0xFF && owner_id != origin) || (prot && !sender_owns);
+    uint8_t check_target = (owner_id != 0xFF) ? owner_id : (C.sess ? C.sess->my_id() : 0);
+    bool at_war = space_rivals_active()
+                      ? rivals::at_war(check_target, origin)
+                      : (spaceext::relation(check_target, origin) == spaceext::Relation::War);
+    return spacerivals::allow_rivals_world_packet(riv, prot, sender_owns, target_rival_owned, at_war);
+}
+
+static void SK_THISCALL h_TerraA(void* tm, void* p, float d)
+{
+    if (!g_applying && in_space() && connected() && block_non_owner_homeworld(active_planet_id_now()))
+        return;
+    note_terra(0, p, d);
+    o_Terra[0](tm, p, d);
+}
+static void SK_THISCALL h_TerraW(void* tm, void* p, float d)
+{
+    if (!g_applying && in_space() && connected() && block_non_owner_homeworld(active_planet_id_now()))
+        return;
+    note_terra(1, p, d);
+    o_Terra[1](tm, p, d);
+}
+static void SK_THISCALL h_TerraT(void* tm, void* p, float d)
+{
+    if (!g_applying && in_space() && connected() && block_non_owner_homeworld(active_planet_id_now()))
+        return;
+    note_terra(2, p, d);
+    o_Terra[2](tm, p, d);
+}
 
 // BUG-0883: the record of the planet the player terraformed, sent while it changes
 static void* active_planet_record()
@@ -3027,6 +3168,7 @@ static float g_sculpt_last[3];
 enum PlaceObjOp : uint8_t { PO_BUILDING = 1, PO_UBER_TURRET = 2, PO_TERRAIN_STAMP = 3, PO_SANCTUARY = 4 };
 
 struct QueuedPlaceObj {
+    uint8_t origin = 0;
     uint8_t op = 0;
     uint32_t planet = 0;
     uint32_t prop_id = 0;
@@ -3036,6 +3178,17 @@ struct QueuedPlaceObj {
 };
 static std::unordered_map<uint32_t, std::vector<QueuedPlaceObj>> g_pending_place_objs;
 static std::unordered_map<uint32_t, std::array<float, 3>> g_pending_monoliths;
+// GD-22 (BUG-1815): Off-planet WC_DESTROY_CITY queue (applied on next planet visit if still at War & non-homeworld).
+struct QueuedDestroyCity {
+    uint32_t epoch = 0;
+    uint32_t pid = 0;
+    uint32_t apol = 0;
+    uint8_t origin = 0;
+    uint8_t is_pl = 0;
+    net::Vec3 pos{};
+};
+static std::vector<QueuedDestroyCity> g_pending_destroy_cities;
+static std::unordered_map<uint8_t, double> g_aoe_repair_rx_at; // GD-46: receiver-side AOE Repair 1.0s throttle per sender
 static spacelogic::EpochQueue<std::function<void()>> g_deferred_world_ops;
 static bool g_deferred_world_ops_queued = false;
 constexpr size_t kDeferredWorldOpsMax = 128;
@@ -3396,11 +3549,11 @@ static uint8_t SK_THISCALL h_DropCargoFire(void* strat, void* tool, const float*
 static uint8_t SK_THISCALL h_RepairAOEFire(void* strat, void* tool, const float* aim, int dt)
 {
     uint8_t ok = o_RepairAOEFire(strat, tool, aim, dt);
-    if (ok && !g_applying_tool_fx && g_tools_sync_fix && in_space() && connected()) {
+    if (ok && !g_applying_tool_fx && g_tools_sync_fix && in_space() && connected() && coop_bonuses_allowed()) {
         double now = H->time_seconds();
         uint32_t place = C.my_place ? C.my_place() : 0u;
         void* u = my_ufo();
-        if (place && u && skg::readable(u, kPos + 12) && now - g_last_aoe_repair_at >= 0.25) {
+        if (place && u && skg::readable(u, kPos + 12) && spacelogic::aoe_repair_ready(g_last_aoe_repair_at, now)) {
             g_last_aoe_repair_at = now;
             net::Writer w;
             w.u8(TFX_AOE_REPAIR);
@@ -3416,7 +3569,7 @@ static uint8_t SK_THISCALL h_RepairAOEFire(void* strat, void* tool, const float*
 static uint8_t SK_THISCALL h_RallyCallFire(void* strat, void* tool, const float* aim, int dt)
 {
     uint8_t ok = o_RallyCallFire(strat, tool, aim, dt);
-    if (ok && !g_applying_tool_fx && g_tools_sync_fix && in_space() && connected()) {
+    if (ok && !g_applying_tool_fx && g_tools_sync_fix && in_space() && connected() && coop_bonuses_allowed()) {
         double now = H->time_seconds();
         uint32_t place = C.my_place ? C.my_place() : 0u;
         void* u = my_ufo();
@@ -3629,6 +3782,8 @@ static void SK_THISCALL h_GenesisUpdate(void* highLOD, uint32_t dtLo, uint32_t d
 
 static void __cdecl h_PlaceBldg(uint32_t prop_id, const float* pos, float scale)
 {
+    if (!g_applying_world_tool && in_space() && connected() && block_non_owner_homeworld(active_planet_id_now()))
+        return;
     o_PlaceBldg(prop_id, pos, scale);
     if (g_applying_world_tool || !in_space() || !connected() || !pos || !skg::readable(pos, 12))
         return;
@@ -3647,6 +3802,8 @@ static void __cdecl h_PlaceBldg(uint32_t prop_id, const float* pos, float scale)
 
 static void __cdecl h_PlaceUber(uint32_t prop_id, const float* pos)
 {
+    if (!g_applying_world_tool && in_space() && connected() && block_non_owner_homeworld(active_planet_id_now()))
+        return;
     o_PlaceUber(prop_id, pos);
     if (g_applying_world_tool || !in_space() || !connected() || !pos || !skg::readable(pos, 12))
         return;
@@ -3832,11 +3989,48 @@ static void world_tools_tick()
         auto list = std::move(pit->second);
         g_pending_place_objs.erase(pit);
         for (const auto& q : list) {
+            if (!rivals_world_packet_allowed(q.origin, q.planet))
+                continue;
             defer_world_op([q]() {
-                if (a_Context && cdecl_call<int>(a_Context) == 0 && active_planet_id_now() == q.planet)
+                if (a_Context && cdecl_call<int>(a_Context) == 0 && active_planet_id_now() == q.planet &&
+                    rivals_world_packet_allowed(q.origin, q.planet))
                     apply_place_obj_now(q);
             });
         }
+    }
+    // GD-22 (BUG-1815): Drain queued off-planet WC_DESTROY_CITY actions upon landing on that planet.
+    if (!g_pending_destroy_cities.empty() && a_DestroyCity) {
+        std::vector<QueuedDestroyCity> keep;
+        for (const auto& dc : g_pending_destroy_cities) {
+            if (dc.epoch && ep && dc.epoch != ep)
+                continue;
+            if (dc.pid != pid) {
+                keep.push_back(dc);
+                continue;
+            }
+            if (spacerivals::is_protected_homeworld_planet(pid) || !rivals_world_packet_allowed(dc.origin, pid))
+                continue;
+            defer_world_op([dc]() {
+                if (!g_world_combat_fix || !a_DestroyCity || !a_Context || cdecl_call<int>(a_Context) != 0 ||
+                    active_planet_id_now() != dc.pid || spacerivals::is_protected_homeworld_planet(dc.pid) ||
+                    !rivals_world_packet_allowed(dc.origin, dc.pid))
+                    return;
+                void* hl = active_high_lod();
+                void* city = game::find_object(spacelogic::kCityNoun, dc.pos, 25.f);
+                if (hl && city) {
+                    uint32_t cpol = skg::readable(city, 0x34) ? F<uint32_t>(city, 0x30) : 0xFFFFFFFFu;
+                    uint32_t eff_pol =
+                        dc.is_pl ? spacelogic::remote_attack_pol(space_rivals_active(), player_pol(),
+                                                                 spaceallies::mirror_pol_of(dc.origin), cpol)
+                                 : dc.apol;
+                    g_wc_rx++;
+                    callguard::Depth ra(spaceext::remote_action_depth());
+                    callguard::Hold cg(g_applying_combat);
+                    thiscall<void>(a_DestroyCity, hl, city, eff_pol);
+                }
+            });
+        }
+        g_pending_destroy_cities = std::move(keep);
     }
     auto mit = g_pending_monoliths.find(pid);
     if (mit != g_pending_monoliths.end()) {
@@ -3867,6 +4061,22 @@ static bool SK_THISCALL h_ToolMsg(void* self, uint32_t msg, uint32_t* m)
     g_tool_listener = self;
     if (g_probing_tool_listener)
         return false; // BUG-1731: proactive SpaceToolListener discovery without running o_ToolMsg
+    // GD-21 (BUG-1815): Block non-owner hostile sculpt, terrain stamps, sanctuary, and eco-mutate on protected homeworlds.
+    if ((msg == kMsgSculpt || msg == kMsgTerrainStamp || msg == kMsgSanctuary || msg == kMsgEcoMutate) &&
+        !g_applying && !g_applying_world_tool && in_space() && connected() &&
+        block_non_owner_homeworld(active_planet_id_now()))
+        return false;
+    // GD-47 (BUG-1814): Defense-in-depth block on Guest Planet Buster detonation/finish in Space Together on other empires' planets.
+    if ((msg == kMsgBusterDetonate || msg == kMsgBusterFinish) && !g_applying && !g_applying_world_tool &&
+        in_space() && connected()) {
+        uint32_t pid = active_planet_id_now();
+        void* sr = pid ? star_record(pid & 0xFFFFFFu) : nullptr;
+        uint32_t so = (sr && skg::readable(sr, 0x58)) ? F<uint32_t>(sr, 0x54) : 0xFFFFFFFFu;
+        bool riv = space_rivals_active() || spacerivals::stage_rivals_wanted() || spaceext::rivals();
+        if (spacelogic::guest_together_superweapon_blocked(true, true, spaceext::is_host(), riv,
+                                                           spacelogic::kToolPlanetBuster, so, player_pol()))
+            return false;
+    }
     if (msg == kMsgSculpt && !g_applying && m && !IsBadReadPtr(m, 0x2C)) {
         const uint8_t* xf = (const uint8_t*)(uintptr_t)m[10];
         if (xf && !IsBadReadPtr(xf, 0x38)) {
@@ -3990,6 +4200,9 @@ static bool SK_THISCALL h_ToolHit(void* self, void* tool, const float* pos, int 
 
 static void SK_THISCALL h_SetColors(void* terrain, int ramp, uint32_t a, uint32_t b)
 {
+    if (g_tool_hit_depth > 0 && !g_applying && in_space() && connected() &&
+        block_non_owner_homeworld(active_planet_id_now()))
+        return;
     if (g_tool_hit_depth > 0 && !g_applying) {
         g_colour_seen++;
         uint32_t place = sculpt_place();
@@ -4353,7 +4566,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         wire::space_core::Down msg;
         if (!msg.read(r))
             break;
-        bool ally = spacerivals::can_jump_to_partner(origin);
+        bool ally = coop_bonuses_allowed() && spacerivals::can_jump_to_partner(origin);
         uint8_t st = msg.state, secs = msg.secs;
         if (st == 1) {
             if (!ally)
@@ -4402,8 +4615,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             }
             break;
         }
-        if (spaceext::relation(C.sess->my_id(), origin) != spaceext::Relation::Ally)
-            break; // rivals mode: mission rewards are shared between allies only
+        if (!coop_bonuses_allowed() || spaceext::relation(C.sess->my_id(), origin) != spaceext::Relation::Ally)
+            break; // GD-20: mission tool cloning and cleanup are Space Together only
         if (msg.mission_id == spacelogic::kColonizeTutorialId && !spaceext::rivals())
             g_partner_colonize_tut_epoch = spaceext::world_epoch(); // BUG-1539
         if (g_mission_sync_fix && !space_rivals_active() && msg.owner_pol != 0 &&
@@ -4502,25 +4715,27 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     }
     case K_TERRA: {
         wire::space_core::Terra msg;
-        if (msg.read(r))
+        if (msg.read(r) && rivals_world_packet_allowed(origin, msg.place & 0x3FFFFFFFu))
             apply_terra(msg.place, msg.v);
         break;
     }
     case K_TERRA_REC: { // BUG-0883
         wire::space_core::TerraRec msg;
-        if (msg.read(r))
+        if (msg.read(r) && rivals_world_packet_allowed(origin, msg.place & 0x3FFFFFFFu))
             on_terra_rec(msg.place, msg.v);
         break;
     }
     case K_SCULPT: { // BUG-0763 / BUG-1734
         wire::space_core::Sculpt msg;
-        if (msg.read(r) && spacelogic::finite_transform(msg.xf))
+        if (msg.read(r) && spacelogic::finite_transform(msg.xf) &&
+            rivals_world_packet_allowed(origin, msg.place & 0x3FFFFFFFu))
             apply_sculpt(msg.place, msg.effect, msg.xf);
         break;
     }
     case K_COLOUR: { // BUG-0763 / BUG-1734
         wire::space_core::Colour msg;
-        if (msg.read(r) && spacelogic::is_valid_planet_colour(msg.ramp, msg.a, msg.b))
+        if (msg.read(r) && spacelogic::is_valid_planet_colour(msg.ramp, msg.a, msg.b) &&
+            rivals_world_packet_allowed(origin, msg.place & 0x3FFFFFFFu))
             apply_colour(msg.place, (int)msg.ramp, msg.a, msg.b);
         break;
     }
@@ -4570,7 +4785,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         uint8_t op = r.u8();
         uint32_t pid = r.u32();
         float pos[3] = {r.f32(), r.f32(), r.f32()};
-        if (!r.ok() || !pid || !net::finite3(pos) || spacerivals::is_protected_homeworld_planet(pid))
+        if (!r.ok() || !pid || !net::finite3(pos) || spacerivals::is_protected_homeworld_planet(pid) ||
+            !rivals_world_packet_allowed(origin, pid))
             break;
         g_sw_rx++;
         uint32_t cur_pid = (in_space() && a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
@@ -4631,10 +4847,11 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     }
     case K_PLACE_OBJECT: {
         QueuedPlaceObj q;
+        q.origin = origin;
         q.op = r.u8();
         q.planet = r.u32();
         q.prop_id = r.u32();
-        if (!r.ok() || !q.planet)
+        if (!r.ok() || !q.planet || !rivals_world_packet_allowed(origin, q.planet))
             break;
         if (q.op == PO_BUILDING || q.op == PO_UBER_TURRET) {
             q.pos[0] = r.f32(); q.pos[1] = r.f32(); q.pos[2] = r.f32();
@@ -4687,7 +4904,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             if (!r.ok() || !pid || !spacelogic::is_valid_world_combat_target(noun, off) || !net::finite3(&pos.x) ||
                 !(dmg > 0.f) || !std::isfinite(dmg) || !net::finite3(dir.data()))
                 break;
-            if (spacerivals::is_protected_homeworld_planet(pid))
+            if (spacerivals::is_protected_homeworld_planet(pid) || !rivals_world_packet_allowed(origin, pid))
                 break;
             uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
             if (cur_pid != pid)
@@ -4695,7 +4912,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             dmg = net::sane_damage(dmg, 100000.f);
             defer_world_op([origin, pid, noun, off, pos, dmg, type, dir]() {
                 if (!g_world_combat_fix || !a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid ||
-                    spacerivals::is_protected_homeworld_planet(pid))
+                    spacerivals::is_protected_homeworld_planet(pid) || !rivals_world_packet_allowed(origin, pid))
                     return;
                 void* target = game::find_object(noun, pos, 12.f);
                 if (!target)
@@ -4723,14 +4940,20 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             uint32_t apol = r.u32();
             uint8_t is_pl = r.u8();
             if (!r.ok() || !pid || !spacelogic::is_valid_destroy_city_noun(noun) || !net::finite3(&pos.x) ||
-                !a_DestroyCity || spacerivals::is_protected_homeworld_planet(pid))
+                !a_DestroyCity || spacerivals::is_protected_homeworld_planet(pid) ||
+                !rivals_world_packet_allowed(origin, pid))
                 break;
             uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
-            if (cur_pid != pid)
+            if (cur_pid != pid) {
+                // GD-22 (BUG-1815): Queue off-planet WC_DESTROY_CITY so War city destructions apply on next visit.
+                if (g_pending_destroy_cities.size() < 64)
+                    g_pending_destroy_cities.push_back({spaceext::world_epoch(), pid, apol, origin, is_pl, pos});
                 break;
+            }
             defer_world_op([origin, pid, pos, apol, is_pl]() {
                 if (!g_world_combat_fix || !a_DestroyCity || !a_Context || cdecl_call<int>(a_Context) != 0 ||
-                    active_planet_id_now() != pid || spacerivals::is_protected_homeworld_planet(pid))
+                    active_planet_id_now() != pid || spacerivals::is_protected_homeworld_planet(pid) ||
+                    !rivals_world_packet_allowed(origin, pid))
                     return;
                 void* hl = active_high_lod();
                 void* city = game::find_object(spacelogic::kCityNoun, pos, 25.f);
@@ -4943,14 +5166,19 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         } else if (op == TFX_AOE_REPAIR || op == TFX_RALLY_CALL) {
             uint32_t place = r.u32();
             net::Vec3 pos{r.f32(), r.f32(), r.f32()};
-            if (!r.ok() || !net::finite3(&pos.x) || !C.my_place || C.my_place() != place)
+            if (!r.ok() || !net::finite3(&pos.x) || !C.my_place || C.my_place() != place || !coop_bonuses_allowed())
                 break;
-            defer_world_op([origin, op, place, pos]() {
-                if (!g_tools_sync_fix || !C.my_place || C.my_place() != place)
+            if (op == TFX_AOE_REPAIR) {
+                double& last_rx = g_aoe_repair_rx_at.emplace(origin, -100.0).first->second;
+                if (!spacelogic::aoe_repair_ready(last_rx, now))
+                    break; // GD-46: 1.0s receiver throttle (~7% Max HP/s)
+                last_rx = now;
+            }
+            defer_world_op([op, place, pos]() {
+                if (!g_tools_sync_fix || !C.my_place || C.my_place() != place || !coop_bonuses_allowed())
                     return;
-                bool ally = !space_rivals_active() || spaceext::relation(C.sess->my_id(), origin) == spaceext::Relation::Ally;
                 void* u = my_ufo();
-                if (ally && u && skg::readable(u, kPos + 12)) {
+                if (u && skg::readable(u, kPos + 12)) {
                     net::Vec3 myp{F<float>(u, kPos), F<float>(u, kPos + 4), F<float>(u, kPos + 8)};
                     // BUG-1785 (SPACE-16): ignore planet zoom altitude via repair_distance on planets, and auto-expire Rally Call bit 3.
                     float dist = (place & 0x40000000u) ? repair_distance(myp, pos) : net::dist(myp, pos);
@@ -4960,7 +5188,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                         if (op == TFX_AOE_REPAIR && a_AddHealth && skg::readable(u, kMaxHp + 4)) {
                             float mhp = F<float>(u, kMaxHp);
                             if (mhp > 0.f && std::isfinite(mhp))
-                                thiscall<void>(a_AddHealth, (uint8_t*)u + kCombat, mhp * 0.15f);
+                                thiscall<void>(a_AddHealth, (uint8_t*)u + kCombat,
+                                               mhp * spacelogic::kAoeRepairHealFrac);
                         } else if (op == TFX_RALLY_CALL && o_UFOSetFlag) {
                             o_UFOSetFlag(u, 3, 1);
                             if (H) {
@@ -5297,8 +5526,12 @@ void on_session_end()
 {
     if (g_down) {
         g_down = false;
+        g_down_has_pos = false;
         clear_down_invincible();
     }
+    g_down_has_pos = false;
+    g_aoe_repair_rx_at.clear();
+    g_pending_destroy_cities.clear();
     g_partner_down.clear();
     g_last_star.clear();
     g_raid_since.clear();
@@ -5352,6 +5585,7 @@ LIFECYCLE_HOOK("spacecoop.mission_world", lifecycle::kWorldChange, -38,
                    reset_mission_sync_state();
                    g_pending_place_objs.clear();
                    g_pending_monoliths.clear();
+                   g_pending_destroy_cities.clear();
                    g_pending_busters.clear();
                    g_destroyed_planets.clear();
                    g_custom_renames.clear();
@@ -5382,6 +5616,7 @@ LIFECYCLE_HOOK("spacecoop.ufo_flags_leave", lifecycle::kPlayerLeave, 10,
                [](const lifecycle::Ctx& c) {
                    g_partner_ufo_flags.erase(c.player);
                    g_partner_ufo_flags_applied.erase(c.player);
+                   g_aoe_repair_rx_at.erase(c.player);
                }, false);
 
 bool init(const SkHost* host, SkMod* mod, Ctx ctx)

@@ -7,6 +7,7 @@ namespace tribe_rivals {
 void request_away_baby_buy();
 void note_local_baby_click();
 void note_local_baby_born();
+bool is_protected_npc_hit(void* npc_tribe, void* attacker, uint32_t attacker_pol); // BUG-1811 (GD-57)
 }
 #include "party_difficulty.h"
 #include "tribe_logic.h"
@@ -2438,10 +2439,73 @@ int has_tool_type(int tribe, int type)
     return 0;
 }
 
+// GD-56 (BUG-1810): Track Tribe Together tool shack buyer/owner on Host so non-owner Guests cannot sell/move others' shacks.
+struct TogetherToolOwner {
+    uint32_t serial = 0;
+    std::string owner_key;
+    uint8_t owner_id = 0;
+};
+static std::unordered_map<void*, TogetherToolOwner> g_together_tool_owner;
+static std::unordered_map<uint8_t, double> g_tool_owner_notice_at;
+LIFECYCLE_STATE(
+    "tribe.tool_owner", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] {
+        g_together_tool_owner.clear();
+        g_tool_owner_notice_at.clear();
+    },
+    []() -> size_t { return g_together_tool_owner.size(); });
+
+static std::string stable_player_key(uint8_t pid)
+{
+    std::string k = store::key_of(pid);
+    if (!k.empty())
+        return k;
+    return pid == 0 ? std::string("host") : ("slot:" + std::to_string((unsigned)pid));
+}
+
+static bool together_tool_can_modify(uint8_t from, void* tool)
+{
+    if (!tool || from == 0)
+        return true;
+    std::string actor_key = stable_player_key(from);
+    auto it = g_together_tool_owner.find(tool);
+    if (it != g_together_tool_owner.end() && it->second.serial == game::object_serial(tool)) {
+        bool owner_present = false;
+        if (C.sess) {
+            for (const auto& pl : C.sess->players()) {
+                if (stable_player_key(pl.id) == it->second.owner_key ||
+                    (it->second.owner_key.empty() && pl.id == it->second.owner_id)) {
+                    owner_present = true;
+                    break;
+                }
+            }
+        }
+        return tribe_logic::can_modify_together_tool_shack(from, actor_key, it->second.owner_id, it->second.owner_key,
+                                                           owner_present);
+    }
+    // Untracked shack in player_tribe() was placed by Host (or came from Host's save): Host is present.
+    return tribe_logic::can_modify_together_tool_shack(from, actor_key, 0, stable_player_key(0), true);
+}
+
+static void notify_tool_shack_denied(uint8_t from)
+{
+    if (!C.notice || !C.sess)
+        return;
+    double now = H ? H->time_seconds() : 0.0;
+    double last = g_tool_owner_notice_at.count(from) ? g_tool_owner_notice_at[from] : -1e9;
+    if (now - last < 4.0)
+        return;
+    g_tool_owner_notice_at[from] = now;
+    C.notice(C.sess->name_of(from) + ": " +
+             i18n::tr("you can only sell or move your own tool shacks",
+                      "вы можете продавать или перемещать только свои хижины инструментов"));
+}
+
 bool remove_tool(void* tool)
 {
     if (!g_ok || !tool)
         return false;
+    g_together_tool_owner.erase(tool);
     int kind = tool_type(tool);
     for (void* t : all_tribes())
         for (void* x : tribe_tools(t))
@@ -2472,6 +2536,10 @@ bool buy_player_tool_for(uint8_t from, int type, const net::Vec3& pos)
                 return false; // there already
             if (tool_dragged(tool))
                 return false; // this game's player is placing one of the type now
+            if (!rivals_on && !together_tool_can_modify(from, tool)) {
+                notify_tool_shack_denied(from);
+                return false; // GD-56: non-owner Guest cannot replace/move another player's shack
+            }
             replacing = true;
         }
     }
@@ -2484,10 +2552,14 @@ bool buy_player_tool_for(uint8_t from, int type, const net::Vec3& pos)
     }
     // the palette's placement of a type the tribe has: the old one goes (0xD13C05: RemoveObject, RemoveTool)
     for (void* tool : tribe_tools(pt))
-        if (tool_type(tool) == type)
+        if (tool_type(tool) == type) {
+            g_together_tool_owner.erase(tool);
             vcall<void>(pt, 0xB8 / 4, tool);
+        }
     void* tool = make_tool_in(pt, type, pos);
     if (tool) {
+        if (!rivals_on)
+            g_together_tool_owner[tool] = {game::object_serial(tool), stable_player_key(from), from};
         if (plan.food_cost > 0)
             tribe_rivals::spend_player_food(from, plan.food_cost);
         g_tools_bought++;
@@ -3402,6 +3474,48 @@ static bool baby_near(const net::Vec3& a, const net::Vec3& b)
     return dx * dx + dy * dy + dz * dz < kBabyNear * kBabyNear;
 }
 void member_claim(void* c, uint8_t owner, uint8_t flag);
+static void bonus_food(int n);
+static std::unordered_map<uint8_t, double> g_baby_quota_refund_at; // GD-56: deduplicate 10-food refund per refused click
+
+static bool together_baby_quota_allows(uint8_t buyer, double now)
+{
+    if (!is_host() || !active() || tribe_rivals::active() || !C.sess)
+        return true;
+    void* pt = player_tribe();
+    if (!pt)
+        return true;
+    std::vector<uint8_t> players;
+    for (const auto& pl : C.sess->players())
+        players.push_back(pl.id);
+    if (players.size() <= 1)
+        return true;
+    int pop_cap = a_MaxPop ? thiscall<int>(a_MaxPop, pt) : 6;
+    if (pop_cap <= 0)
+        pop_cap = 6;
+    std::map<uint8_t, int> owned;
+    int total_live = 0;
+    for (void* c : members(pt)) {
+        if (!c || game::is_dead(c))
+            continue;
+        total_live++;
+        uint8_t o = owner_of(c);
+        if (o < tribe_logic::kNobody)
+            owned[o]++;
+    }
+    if (tribe_logic::allow_together_baby_quota(buyer, owned, players, total_live, pop_cap))
+        return true;
+    double last = g_baby_quota_refund_at.count(buyer) ? g_baby_quota_refund_at[buyer] : -1e9;
+    if (now - last > 4.0) {
+        g_baby_quota_refund_at[buyer] = now;
+        bonus_food(10);
+        if (C.notice)
+            C.notice(C.sess->name_of(buyer) + ": " +
+                     i18n::tr("population slot reserved for a teammate (min quota reached)",
+                              "место в племени зарезервировано для союзника (достигнута квота)"));
+    }
+    return false;
+}
+
 static void baby_give(void* c, uint8_t from)
 {
     if (HEntry* it = hm_of(c))
@@ -3563,6 +3677,8 @@ static void SK_THISCALL h_BabyBorn(void* stage, float x, float y, float z)
     net::Vec3 p{x, y, z};
     double now = H->time_seconds();
     if (bought && buyer == C.sess->my_id()) { // BUG-0824: the host's own purchase is the host's
+        if (!tribe_rivals::active() && !together_baby_quota_allows(buyer, now)) // GD-56
+            return;
         for (void* c : baby_call(stage, p, buyer))
             baby_give(c, buyer);
         g_buys_own++;
@@ -3571,6 +3687,12 @@ static void SK_THISCALL h_BabyBorn(void* stage, float x, float y, float z)
     if (bought) { // BUG-0824: the relayed effect of guest `buyer`: its member; its ask (before or after) pairs with it
         if (tribe_rivals::active())
             return; // RTS-02: guest babies in Tribe Rivals come strictly via CMD_BABY -> tribe_rivals::handle_guest_baby
+        if (!together_baby_quota_allows(buyer, now)) { // GD-56
+            g_baby_asks.erase(
+                std::remove_if(g_baby_asks.begin(), g_baby_asks.end(), [&](const BabyAsk& k) { return k.from == buyer; }),
+                g_baby_asks.end());
+            return;
+        }
         g_buys_other++;
         for (void* c : baby_call(stage, p, buyer)) {
             baby_give(c, buyer);
@@ -3584,6 +3706,10 @@ static void SK_THISCALL h_BabyBorn(void* stage, float x, float y, float z)
         return;
     }
     auto asked = std::find_if(g_baby_asks.begin(), g_baby_asks.end(), [&](const BabyAsk& k) { return baby_near(k.pos, p); });
+    if (!tribe_rivals::active() && asked != g_baby_asks.end() && !together_baby_quota_allows(asked->from, now)) { // GD-56
+        g_baby_asks.erase(asked);
+        return;
+    }
     for (void* c : baby_call(stage, p, asked != g_baby_asks.end() ? asked->from : (uint8_t)0xFF)) {
         auto a = std::find_if(g_baby_asks.begin(), g_baby_asks.end(), [&](const BabyAsk& k) { return baby_near(k.pos, p); });
         if (a != g_baby_asks.end()) { // the guest's baby, made here by its relayed effect
@@ -3614,6 +3740,8 @@ void baby_on_host(uint8_t from, const net::Vec3& pos)
         g_babies_paired++;
         return;
     }
+    if (!tribe_rivals::active() && !together_baby_quota_allows(from, H ? H->time_seconds() : 0.0)) // GD-56
+        return;
     g_baby_asks.push_back({from, pos, H->time_seconds()});
 }
 void baby_tick(double now)
@@ -3631,6 +3759,8 @@ void baby_tick(double now)
         void* stage = a_Stage ? skg::cdecl_call<void*>(a_Stage) : nullptr;
         if (!stage || !player_tribe() || !net::is_player(*C.sess, k.from))
             continue;
+        if (!tribe_rivals::active() && !together_baby_quota_allows(k.from, now)) // GD-56
+            continue;
         // none came: the host's game makes it (null at the cap: none). BUG-1345: born for the guest that asked (its line
         // species, tribe.birth_species), not named its owner only afterwards
         for (void* c : baby_call(stage, k.pos, g_ask_baby_species_fix ? k.from : (uint8_t)0xFF)) {
@@ -3645,6 +3775,7 @@ static void baby_forget()
     g_host.born_for.clear();
     g_baby_asks.clear();
     g_baby_made.clear();
+    g_baby_quota_refund_at.clear();
 }
 
 void conquer_on_host(uint8_t from, const net::Vec3& p); // BUG-0879 (below)
@@ -4548,15 +4679,45 @@ static std::unordered_map<void*, std::unordered_map<uint8_t, double>> g_pincer; 
 static std::unordered_map<void*, double> g_pincer_told;
 std::unordered_map<uint8_t, void*> g_chief;                              // owner -> chief citizen
 std::unordered_map<void*, float> g_chief_scale;                          // chief -> its own scale
+static std::unordered_map<uint8_t, double> g_cons_unequip_notice_at; // GD-13: throttle unequip tool notice
 // BUG-0422: the departed player's chief (a pointer into this game) and its pincer hits stayed under its id
-PLAYER_STATE("tribe", [](uint8_t id) { g_chief.erase(id); for (auto& [t, m] : g_pincer) m.erase(id); },
-             [](uint8_t id) -> size_t {
-                 size_t n = g_chief.count(id);
-                 for (auto& [t, m] : g_pincer)
-                     n += m.count(id);
-                 return n;
-             });
-static std::unordered_map<void*, double> g_chief_saved;                         // chief -> last rescue
+PLAYER_STATE(
+    "tribe",
+    [](uint8_t id) {
+        g_chief.erase(id);
+        for (auto& [t, m] : g_pincer)
+            m.erase(id);
+        g_tool_owner_notice_at.erase(id);
+        g_baby_quota_refund_at.erase(id);
+        g_cons_unequip_notice_at.erase(id);
+    },
+    [](uint8_t id) -> size_t {
+        size_t n = g_chief.count(id) + g_tool_owner_notice_at.count(id) + g_baby_quota_refund_at.count(id) +
+                   g_cons_unequip_notice_at.count(id);
+        for (auto& [t, m] : g_pincer)
+            n += m.count(id);
+        return n;
+    });
+static std::unordered_map<std::string, double> g_chief_saved;   // GD-31: owner stable key -> last rescue timestamp
+static std::unordered_map<uint16_t, double> g_chief_invuln_until; // GD-31: rescued chief id -> 1.5s invuln expiry
+static std::unordered_map<uint16_t, double> g_member_last_dmg;    // GD-31: member id -> last damage timestamp
+static tribe_logic::HealerFoodLimiter g_healer_limiter;           // GD-11: anti-infinite-food healer guard
+static std::unordered_map<void*, float> g_duet_prev_prog;         // GD-30: target tribe -> last observed social progress
+static int g_host_cons_bypass_type = 0;                              // GD-13: avoid self-blocking Host click in h_BarStatus
+static double g_host_cons_bypass_until = -1e9;
+
+void note_healer_ff_damage(uint16_t victim_id, double now) { g_healer_limiter.note_ff_damage(victim_id, now); }
+double member_last_damaged_at(uint16_t id)
+{
+    auto it = g_member_last_dmg.find(id);
+    return it == g_member_last_dmg.end() ? -1e9 : it->second;
+}
+double chief_last_saved_at(uint8_t owner)
+{
+    auto it = g_chief_saved.find(stable_player_key(owner));
+    return it == g_chief_saved.end() ? -1e9 : it->second;
+}
+
 // BUG-1052: the chief aura's rescue left the saved chief 30 % of +0x5D4 (combatant +0x2C, 1.0: BUG-0745), i.e. 0.3 hit
 // points, so it fell at the next blow. Now 30 % of cCombatant::GetMaxHitPoints (game::max_health).
 // `coop.fix tribe.rescue_max off`: the field +0x5D4 (0.7.13)
@@ -4567,6 +4728,10 @@ void* g_epic;
 static uint32_t g_epic_serial; // BUG-0951
 void* g_epic_herd; // the herd g_epic lives in (ours: quieted when the epic is gone)
 static std::unordered_set<uint8_t> g_epic_hitters;
+static std::map<uint8_t, float> g_epic_player_dmg; // GD-34: player id -> real damage dealt to g_epic
+static float g_epic_max_hp = 0.0f;
+static float g_epic_last_hp = 0.0f;
+static uint8_t g_epic_last_hitter = 0xFF;
 // BUG-0146: only the players' members count as hitters (an NPC tribe's member is owner 0xFE).
 // BUG-0121: the epic's herd is reused and quieted, a live epic never goes into a save.
 // BUG-1542: co-op epic skips domesticated pets and friendly/allied species and is explicitly hostile to the player tribe.
@@ -4877,6 +5042,10 @@ static int SK_THISCALL h_CitizenTD(void* comb, float dmg, uint32_t pol, int type
         // WP-R4 (BUG-1548) & BUG-1776 (TRIBE-03): Tribe Rivals war/neutral/shield damage gate (pass pol for traps/bombs/pets)
         if (tribe_rivals::active() && !tribe_rivals::filter_citizen_damage(victim, ac, pol))
             return 0;
+        // GD-57 (BUG-1811): Protected NPC tribe villagers take 50% reduced damage from rival players.
+        if (tribe_rivals::active() && vt && !tribe_rivals::is_player_owned_tribe(vt) &&
+            tribe_rivals::is_protected_npc_hit(vt, ac, pol))
+            dmg = tribe_rivals::scale_protected_npc_damage(dmg, true);
         // BUG-0899 / BUG-1719: friendly fire between two different players' members inside the shared player tribe
         bool is_ff_hit = false;
         if (vt == pt && pt && ac && is_citizen(ac) && skg::readable((const uint8_t*)ac + kOwnerTribeOff, 4) &&
@@ -4891,10 +5060,11 @@ static int SK_THISCALL h_CitizenTD(void* comb, float dmg, uint32_t pol, int type
                 pol = 0xFFFFFFFFu;
                 g_ff_hits++;
                 is_ff_hit = true;
+                g_healer_limiter.note_ff_damage(member_id(victim), now); // GD-11: exclude FF damage from healer food
             }
         }
-        // WP-D1 (BUG-1473): all.party_difficulty: a hit between the players' tribe and an NPC (another tribe's member, an
-        // animal, an epic). The attacker is ours when it is a member of the player tribe (members are citizens: ah)
+        // WP-D1 (BUG-1473) & GD-34 (BUG-1810): all.party_difficulty scales fights between players and NPCs;
+        // cap epic attacker amplification at 1.25x so 200% party_difficulty cannot cause 30x one-shots.
         if (!is_ff_hit) {
             using party::Side;
             const bool rivals_on = tribe_rivals::active();
@@ -4904,7 +5074,10 @@ static int SK_THISCALL h_CitizenTD(void* comb, float dmg, uint32_t pol, int type
                                                   : (ah && pt && act == pt));
             Side vs = vic_is_player ? Side::Player : vt ? Side::Npc : Side::Other;
             Side as = !ac ? Side::Other : att_is_player ? Side::Player : Side::Npc;
+            float raw_dmg = dmg;
             dmg = party::hit(dmg, vs, as);
+            bool epic_att = ac && (ac == g_epic || (!ah && is_epic_animal(ac)));
+            dmg = tribe_logic::cap_epic_party_damage(raw_dmg, dmg, epic_att && vs == Side::Player && as == Side::Npc);
         }
         if (!tribe_rivals::active() && ao < 0xFE && vt && vt != pt) { // our member hits another tribe
             auto& hits = g_pincer[vt];
@@ -4926,27 +5099,58 @@ static int SK_THISCALL h_CitizenTD(void* comb, float dmg, uint32_t pol, int type
                 g_aura_hits++;
             }
         }
+        uint16_t vid = member_id(victim);
+        // GD-31: Post-rescue 1.5s invulnerability window on a recently saved chief.
+        if (!is_ff_hit && !tribe_rivals::active() && vt == pt && vid) {
+            auto inv = g_chief_invuln_until.find(vid);
+            if (inv != g_chief_invuln_until.end()) {
+                if (now < inv->second)
+                    return 0;
+                g_chief_invuln_until.erase(inv);
+            }
+        }
         // a chief about to fall next to a partner's member: the tribe protects it (not from a partner's FF hit)
         if (!is_ff_hit && !tribe_rivals::active() && vt == pt && is_chief(victim) && settings::on(settings::kTribeAura)) {
-            // BUG-1052 (tribe.rescue_max): 30 % of its real maximum (game::max_health), as the heal hook (BUG-0745)
+            // BUG-1052 & GD-31 (BUG-1810): keyed by owner player (not void* victim), explicit heal to 30% HP + 1.5s invuln.
             float hp = F<float>(victim, 0x5E0), mx = g_fix_rescue_max ? game::max_health(victim) : F<float>(victim, 0x5D4);
             uint8_t o = owner_of(victim);
-            if (dmg >= hp && mx > 0 && now - g_chief_saved[victim] > 60) {
+            std::string okey = stable_player_key(o);
+            double last_saved = g_chief_saved.count(okey) ? g_chief_saved[okey] : -1e9;
+            uint8_t rescuer = 0xFF;
+            if (dmg >= hp && mx > 0.f && (now - last_saved > tribe_logic::kChiefRescueCooldownSec)) {
                 for (void* m : members(pt)) {
                     uint8_t mo = owner_of(m);
                     // BUG-1719: Dead or KO partner members cannot rescue chiefs.
                     if (tribe_logic::can_rescue_chief(mo, o, game::is_dead(m), game::health(m),
                                                       net::dist(game::position(m), game::position(victim)))) {
-                        dmg = std::max(0.f, hp - mx * 0.3f);
-                        g_chief_saved[victim] = now;
-                        g_chief_rescues++;
-                        if (C.notice)
-                            C.notice(C.sess->name_of(mo) + " saved " + C.sess->name_of(o) + "'s chief");
+                        rescuer = mo;
                         break;
                     }
                 }
             }
+            auto rd = tribe_logic::decide_chief_rescue(false, hp, mx, dmg, now, last_saved, rescuer != 0xFF);
+            if (rd.triggered) {
+                g_chief_saved[okey] = now;
+                if (vid)
+                    g_chief_invuln_until[vid] = now + tribe_logic::kChiefRescueInvulnSec;
+                g_chief_rescues++;
+                // GD-69: rescue CD visibility in feed notice
+                if (C.notice)
+                    C.notice(C.sess->name_of(rescuer) + " " + i18n::tr("saved", "спас вождя") + " " +
+                             C.sess->name_of(o) +
+                             i18n::tr("'s chief (60s cooldown)", " (перезарядка 60 с)"));
+                if (rd.set_hp > 0.f)
+                    game::set_health(victim, rd.set_hp);
+                if (rd.block_hit) {
+                    if (vid)
+                        g_member_last_dmg[vid] = now;
+                    return 0;
+                }
+                dmg = rd.new_dmg;
+            }
         }
+        if (!tribe_rivals::active() && vt == pt && dmg > 0.f && vid)
+            g_member_last_dmg[vid] = now; // GD-31: track damage timestamp to block mid-combat member gifting
     }
     return o_CitizenTD(comb, dmg, pol, type, pos, att);
 }
@@ -5009,13 +5213,18 @@ static bool SK_CDECL h_HealTick(void* healer, void* a2, void* a3, void* a4, void
         }
     }
     bool r = o_HealTick(healer, a2, a3, a4, a5, target, a7, a8, a9, a10, a11, a12);
-    if (!tribe_rivals::active() && pat && game::alive(pat_ref) && skg::readable(pat, 0x5E4) && mx > 0 && hp0 < mx &&
-        F<float>(pat, 0x5E0) >= mx) {
+    if (!tribe_rivals::active() && pat && game::alive(pat_ref) && skg::readable(pat, 0x5E4) && mx > 0) {
         uint8_t ho = owner_of(healer), po = owner_of(pat);
         if (ho < 0xFE && po < 0xFE && ho != po) {
-            bonus_food(5);
-            if (g_heals++ % 4 == 0 && C.notice)
-                C.notice(C.sess->name_of(ho) + " healed " + C.sess->name_of(po) + "'s tribe member: +5 food");
+            float hp1 = F<float>(pat, 0x5E0);
+            double now = H ? H->time_seconds() : 0.0;
+            // GD-11 (BUG-1810): Require >= 25% max HP healed, exclude FF taint, 35s patient CD, +20 food / 60s party cap.
+            int award = g_healer_limiter.on_cross_player_heal_tick(member_id(pat), hp0, hp1, mx, now);
+            if (award > 0) {
+                bonus_food(award);
+                if (g_heals++ % 4 == 0 && C.notice)
+                    C.notice(C.sess->name_of(ho) + " healed " + C.sess->name_of(po) + "'s tribe member: +5 food");
+            }
         }
     }
     return r;
@@ -5049,7 +5258,7 @@ std::vector<Performer> performers()
 }
 static void duet_tick(double now)
 {
-    if (tribe_rivals::active() || !g_duet_fix || now - g_last_duet < 0.5 || !a_SessionGet || !settings::on(settings::kTribeDuet)) // F3: tribe.duet
+    if (tribe_rivals::active() || !g_duet_fix || now - g_last_duet < 0.25 || !a_SessionGet || !settings::on(settings::kTribeDuet)) // F3: tribe.duet
         return;
     g_last_duet = now;
     void* pt = player_tribe();
@@ -5074,20 +5283,30 @@ static void duet_tick(double now)
         perf[target].insert(o);
         ui_of[target] = F<void*>(ss, 0xE8);
     }
+    // Prune targets whose social performance has ended so a later performance starts cleanly from 0.
+    for (auto it = g_duet_prev_prog.begin(); it != g_duet_prev_prog.end();)
+        it = perf.count(it->first) ? std::next(it) : g_duet_prev_prog.erase(it);
     for (auto& [target, owners] : perf) {
-        if (owners.size() < 2)
-            continue;
         void* ui = ui_of[target];
-        if (ui && !IsBadReadPtr(ui, 0x6C)) {
-            float& p = F<float>(ui, 0x68);
-            if (p < 0.97f)
-                p = std::min(0.97f, p + 0.04f); // +8% a second on top of the performance
-            g_duet_ticks++;
+        if (!ui || IsBadReadPtr(ui, 0x6C))
+            continue;
+        float& p = F<float>(ui, 0x68);
+        auto pit = g_duet_prev_prog.find(target);
+        bool has_prev = pit != g_duet_prev_prog.end();
+        float prev = has_prev ? pit->second : p;
+        // GD-30 (BUG-1810): Apply +35% duet bonus ONLY on real positive progress (cur > prev), never passive auto-fill.
+        if (owners.size() >= 2) {
+            auto step = tribe_logic::step_duet_progress(p, prev, has_prev);
+            if (step.boosted) {
+                p = step.new_progress;
+                g_duet_ticks++;
+                if (now - g_duet_told > 60 && C.notice) {
+                    g_duet_told = now;
+                    C.notice("duet: friendship grows faster");
+                }
+            }
         }
-        if (now - g_duet_told > 60 && C.notice) {
-            g_duet_told = now;
-            C.notice("duet: friendship grows faster");
-        }
+        g_duet_prev_prog[target] = p;
     }
 }
 
@@ -5113,25 +5332,18 @@ COOP_FIX("tribe.guest_consequence", "BUG-1564", g_guest_cons_fix,
 static uint32_t g_cons_ab_tx = 0, g_cons_ab_rx = 0, g_cons_ab_ran = 0, g_cons_ab_denied = 0;
 static tribe_logic::ConsCooldowns g_cons_cd;       // host per-player guard cooldown
 static tribe_logic::ConsCooldowns g_guest_cons_cd; // guest local HUD feedback cooldown
-// BUG-1674: Clear per-player consequence cooldowns and active spoof slots on session/world reset and player leave.
+// BUG-1674 & GD-13 (BUG-1810): Clear persistent consequence cooldowns ONLY on session/world reset (never on kPlayerLeave);
+// clear slot-indexed active spoof pointers and local guest HUD cooldowns on kPlayerLeave.
 LIFECYCLE_STATE(
     "tribe.cons_cd", lifecycle::kSession | lifecycle::kWorld, nullptr,
     [] {
         g_cons_cd.clear();
         g_guest_cons_cd.clear();
     },
-    []() -> size_t {
-        size_t n = 0;
-        for (size_t p = 0; p < tribe_logic::ConsCooldowns::kPlayers; p++)
-            for (int s = 0; s < tribe_logic::kConsAbilitySlots; s++)
-                if (g_cons_cd.ready_at[p][s] > 0.0 || g_guest_cons_cd.ready_at[p][s] > 0.0)
-                    n++;
-        return n;
-    });
+    []() -> size_t { return g_cons_cd.active_entries() + g_guest_cons_cd.active_entries(); });
 PLAYER_STATE(
     "tribe.cons_cd",
     [](uint8_t id) {
-        g_cons_cd.clear_player(id);
         g_guest_cons_cd.clear_player(id);
         if (id < 8)
             g_cons_active[id] = ActiveConsAbility{};
@@ -5141,7 +5353,7 @@ PLAYER_STATE(
             return 0;
         size_t n = (g_cons_active[id].chief || g_cons_active[id].tribe) ? 1 : 0;
         for (int s = 0; s < tribe_logic::kConsAbilitySlots; s++)
-            if (g_cons_cd.ready_at[id][s] > 0.0)
+            if (g_guest_cons_cd.ready_at[id][s] > 0.0)
                 n++;
         return n;
     });
@@ -5300,20 +5512,23 @@ bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& /*pos*
     void* chief = nullptr;
     void* orig_tribe_chief = nullptr;
     bool temp_swap_chief = false;
+    bool any_held_tool = false;
     int ab_idx = -1;
     if (target_tribe && skg::readable(target_tribe, 0x120)) {
         orig_tribe_chief = F<void*>(target_tribe, 0x11C);
         if (!rivals_on) {
             // BUG-1643 / BUG-1661 / BUG-1716 / BUG-1775 (TRIBE-02): In Tribe Together, only point tribe+0x11C at a
             // non-leader citizen if it is NOT holding tool 1..6 (Citizen_GetAbility NULL+8) AND its +0xC28 cooldown
-            // vector already contains ab_idx (avoids OOB write in PlayAbility); otherwise safely use orig_tribe_chief.
+            // vector already contains ab_idx (avoids OOB write in PlayAbility); GD-13 never hijacks orig_tribe_chief.
             auto try_together_cand = [&](void* cand) -> bool {
                 if (!cand || !game::listed(cand, kMemberNoun) || citizen_knocked_out(cand) ||
                     F<void*>(cand, kOwnerTribeOff) != target_tribe)
                     return false;
                 int held = citizen_held_tool_safe(cand);
-                if (held >= 1 && held <= 6)
+                if (held >= 1 && held <= 6) {
+                    any_held_tool = true;
                     return false;
+                }
                 if (cand == orig_tribe_chief) {
                     int idx = chieftain_ability_index_for_type(cand, ab_type);
                     if (!tribe_logic::can_temp_lead_for_consequence(held, idx, citizen_cd_count(cand)))
@@ -5345,8 +5560,6 @@ bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& /*pos*
                         break;
                 }
             }
-            if (!chief)
-                try_together_cand(orig_tribe_chief);
         } else {
             chief = orig_tribe_chief;
             if (!chief || !game::listed(chief, kMemberNoun) || game::is_dead(chief)) {
@@ -5383,14 +5596,28 @@ bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& /*pos*
     ScopedTribePtr chief_swap_guard(tribe_chief_slot, chief, temp_swap_chief && target_tribe != nullptr,
                                     "tribe.cons_chief");
     double now = H ? H->time_seconds() : 0.0;
-    // In Together mode, gate strictly by Guest's own g_cons_cd (independent from Host's native cooldown).
-    bool on_cd = g_cons_cd.on_cooldown(from, ab_type, now) ||
+    // GD-13 (BUG-1810): Key host cooldowns by persistent store::key_of(from) (survives DC-rejoin) and apply
+    // a shared party-scaled cooldown across the shared tribe in Together mode to prevent 4x stacking.
+    std::string pkey = stable_player_key(from);
+    bool on_cd = g_cons_cd.on_cooldown_key(pkey, ab_type, now) ||
+                 (!rivals_on && g_cons_cd.shared_on_cooldown(ab_type, now)) ||
                  (rivals_on && ab_idx >= 0 && chieftain_ability_on_native_cd(chief, ab_idx));
     auto res = tribe_logic::validate_consequence_ability(g_guest_cons_fix, ab_type, cell_card, creat_card,
                                                          target_tribe != nullptr, chief != nullptr && ab_idx >= 0,
                                                          on_cd);
     if (res != tribe_logic::ConsAbilityResult::Allow || !a_AbilityUse) {
         g_cons_ab_denied++;
+        // GD-13 (BUG-1810): Never hijack Host's orig_tribe_chief when Guest's own members are all holding tools;
+        // show a throttled localized hint only when the denial was specifically due to lacking an unarmed member.
+        if (res == tribe_logic::ConsAbilityResult::NoChieftain && !rivals_on && !chief && any_held_tool) {
+            double last_hint = g_cons_unequip_notice_at.count(from) ? g_cons_unequip_notice_at[from] : -1e9;
+            if (C.notice && C.sess && now - last_hint >= 5.0) {
+                g_cons_unequip_notice_at[from] = now;
+                C.notice(C.sess->name_of(from) + ": " +
+                         i18n::tr("unequip a tool from one of your tribe members to use this ability",
+                                  "снимите инструмент с одного из ваших соплеменников, чтобы использовать способность"));
+            }
+        }
         H->log(M, SK_INFO,
                "tribe: denied guest %u consequence ability %d (%s): reason=%u cards=(%08X,%08X) tribe=%p chief=%p idx=%d (BUG-1564)",
                (unsigned)from, ab_type, tribe_logic::consequence_ability_name(ab_type), (unsigned)res, cell_card,
@@ -5408,9 +5635,19 @@ bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& /*pos*
         skg::cdecl_call<void>(a_AbilityUse, chief, ab_idx);
     }
     double cd_sec = tribe_logic::consequence_guard_cooldown(chieftain_ability_recharge_sec(chief, ab_idx));
-    g_cons_cd.mark_used(from, ab_type, now, cd_sec);
+    g_cons_cd.mark_used_key(pkey, ab_type, now, cd_sec);
     g_cons_ab_ran++;
-    host_send_combat_and_cd(from, now); // BUG-1643 / BUG-1683: sync real cooldown immediately to Guest HUD
+    if (!rivals_on) {
+        size_t n_players = C.sess ? C.sess->players().size() : 2;
+        double shared_cd = cd_sec * tribe_logic::together_shared_cd_factor(n_players);
+        g_cons_cd.mark_shared_used(ab_type, now, shared_cd);
+        if (C.sess)
+            for (const auto& pl : C.sess->players())
+                if (pl.id != 0 && pl.id < 8)
+                    host_send_combat_and_cd(pl.id, now);
+    } else {
+        host_send_combat_and_cd(from, now); // BUG-1643 / BUG-1683: sync real cooldown immediately to Guest HUD
+    }
     H->log(M, SK_INFO,
            "tribe: ran guest %u consequence ability %d (%s) on tribe %p chief %p ab_idx=%d cd=%.1fs (BUG-1564/BUG-1643)",
            (unsigned)from, ab_type, tribe_logic::consequence_ability_name(ab_type), target_tribe, chief, ab_idx, cd_sec);
@@ -6009,9 +6246,12 @@ static void host_send_combat_and_cd(uint8_t pid, double now)
     void* chief = (rivals_on && pt && skg::readable(pt, 0x120)) ? F<void*>(pt, 0x11C) : nullptr;
     net::Writer w;
     w.u8(tribe_logic::kAnimTribeCombat);
+    std::string pkey = stable_player_key(pid);
     for (int s = 0; s < tribe_logic::kConsAbilitySlots; s++) {
         int ab_type = tribe_logic::kConsAbilityMin + s;
-        float rem = (float)g_cons_cd.remaining(pid, ab_type, now);
+        float rem = (float)g_cons_cd.remaining_key(pkey, ab_type, now);
+        if (!rivals_on)
+            rem = std::max(rem, (float)g_cons_cd.shared_remaining(ab_type, now));
         if (rivals_on && chief)
             rem = std::max(rem, chieftain_native_remaining_cd(chief, ab_type));
         w.f32(rem);
@@ -6158,6 +6398,17 @@ static int SK_CDECL h_BarStatus(int idx)
 {
     if (local_play())
         return o_BarStatus(idx);
+    if (g_guest_cons_fix && is_host() && active() && !tribe_rivals::active()) {
+        int cons_type = tribe_consequence_ability_type(idx);
+        if (cons_type) {
+            int st = o_BarStatus(idx);
+            double now = H ? H->time_seconds() : 0.0;
+            bool in_host_click = (cons_type == g_host_cons_bypass_type && now <= g_host_cons_bypass_until);
+            if (st == 0 && !in_host_click && g_cons_cd.shared_on_cooldown(cons_type, now))
+                return 0xF; // GD-13: cooling down under shared Together party cooldown
+            return st;
+        }
+    }
     if (g_guest_cons_fix && is_guest() && active()) {
         int cons_type = tribe_consequence_ability_type(idx);
         if (cons_type) {
@@ -6217,6 +6468,31 @@ static bool on_tribe_bar_use(int idx)
 {
     if (local_play())
         return false; // while host is away/in editor, execute Consequence abilities and instruments locally
+    if (g_guest_cons_fix && is_host() && active() && !tribe_rivals::active()) {
+        int cons_type = tribe_consequence_ability_type(idx);
+        if (cons_type) {
+            double now = H ? H->time_seconds() : 0.0;
+            if (g_cons_cd.shared_on_cooldown(cons_type, now))
+                return true; // GD-13: block Host activation while shared Together party cooldown is active
+            if (o_BarStatus && o_BarStatus(idx) == 0) {
+                void* pt = player_tribe();
+                void* ch = (pt && skg::readable(pt, 0x120)) ? F<void*>(pt, 0x11C) : nullptr;
+                int ab_idx = ch ? chieftain_ability_index_for_type(ch, cons_type) : -1;
+                double cd_sec = tribe_logic::consequence_guard_cooldown(chieftain_ability_recharge_sec(ch, ab_idx));
+                size_t n_players = C.sess ? C.sess->players().size() : 1;
+                double shared_cd = cd_sec * tribe_logic::together_shared_cd_factor(n_players);
+                g_cons_cd.mark_used_key(stable_player_key(0), cons_type, now, cd_sec);
+                g_cons_cd.mark_shared_used(cons_type, now, shared_cd);
+                g_host_cons_bypass_type = cons_type;
+                g_host_cons_bypass_until = now + 0.05;
+                if (C.sess)
+                    for (const auto& pl : C.sess->players())
+                        if (pl.id != 0 && pl.id < 8)
+                            host_send_combat_and_cd(pl.id, now);
+            }
+            return false; // allow native Host activation to proceed
+        }
+    }
     if (g_guest_cons_fix && is_guest() && active()) {
         int cons_type = tribe_consequence_ability_type(idx);
         if (cons_type) {
@@ -6566,12 +6842,39 @@ bool spawn_epic()
     g_epic_serial = game::object_serial(c); // BUG-0951
     g_epic_herd = herd;
     g_epic_hitters.clear();
+    g_epic_player_dmg.clear();
+    float cur_hp = std::max(0.0f, game::health(c));
+    g_epic_max_hp = std::max(game::max_health(c), cur_hp);
+    g_epic_last_hp = cur_hp;
+    g_epic_last_hitter = 0xFF;
     g_epics++;
     H->log(M, SK_INFO, "tribe: co-op epic spawned %p species=%08X tier=%d rel=%d skipped_friendly=%u (tribe.epic_hostile=%d)",
            c, game::species_key(c).instance, best_tier, best_rel, skipped_friendly, (int)g_fix_epic_hostile);
     if (C.notice)
         C.notice("an epic creature comes! together: 80 food");
     return true;
+}
+
+// GD-34 (BUG-1810): Settle HP drop since last check into g_epic_player_dmg for the last valid player attacker.
+static void flush_epic_damage(bool dead_now)
+{
+    if (!g_epic)
+        return;
+    float cur_hp = dead_now ? 0.0f : std::max(0.0f, game::health(g_epic));
+    if (!dead_now) {
+        float mh = game::max_health(g_epic);
+        if (std::isfinite(mh) && mh > g_epic_max_hp)
+            g_epic_max_hp = mh;
+        if (std::isfinite(cur_hp) && cur_hp > g_epic_max_hp)
+            g_epic_max_hp = cur_hp;
+    }
+    if (std::isfinite(cur_hp) && std::isfinite(g_epic_last_hp) && cur_hp < g_epic_last_hp) {
+        float delta = g_epic_last_hp - cur_hp;
+        if (delta > 0.0f && g_epic_last_hitter < tribe_logic::kNobody)
+            g_epic_player_dmg[g_epic_last_hitter] += delta;
+    }
+    if (std::isfinite(cur_hp))
+        g_epic_last_hp = cur_hp;
 }
 
 // the epic is still an animal of the game's object list (BUG-0171: object_alive reads the
@@ -6599,18 +6902,35 @@ static void epic_tick(double now)
 {
     if (tribe_rivals::active()) // BUG-1554: co-op epic spawning is Together-only
         return;
-    if (g_epic && ((g_kept_refs_fix ? !kept_alive(g_epic, g_epic_serial, 0x18EB45Eu) // (BUG-0951: listed, the same object)
-                                    : (!epic_listed() || !game::object_alive(g_epic))) ||
-                   game::is_dead(g_epic))) {
-        int food = g_epic_hitters.size() >= 2 ? 80 : 30;
-        bonus_food(food);
-        g_epic_kills++;
-        autosave::milestone("an epic killed"); // E2 (BUG-0864)
-        if (C.notice)
-            C.notice(std::string("epic creature down: +") + std::to_string(food) + " food");
-        g_epic = nullptr;
-        epic_herd_release();
-        g_epic_next = now + 600;
+    if (g_epic) {
+        bool listed_now = g_kept_refs_fix ? kept_alive(g_epic, g_epic_serial, 0x18EB45Eu) // (BUG-0951: listed, same object)
+                                          : (epic_listed() && game::object_alive(g_epic));
+        bool dead_now = listed_now && game::is_dead(g_epic);
+        if (listed_now && !dead_now) {
+            flush_epic_damage(false);
+            g_epic_last_hitter = 0xFF; // HP settled after last TakeDamage
+        } else {
+            if (dead_now)
+                flush_epic_damage(true);
+            bool died_in_world = dead_now || g_epic_last_hp <= 0.0f;
+            int food = g_fix_epic_players ? tribe_logic::epic_reward_food(g_epic_player_dmg, g_epic_max_hp, died_in_world)
+                                          : (g_epic_hitters.size() >= 2 ? 80 : 30);
+            if (food > 0) {
+                bonus_food(food);
+                g_epic_kills++;
+                autosave::milestone("an epic killed"); // E2 (BUG-0864)
+                if (C.notice)
+                    C.notice(std::string("epic creature down: +") + std::to_string(food) + " food");
+            }
+            g_epic = nullptr;
+            g_epic_hitters.clear();
+            g_epic_player_dmg.clear();
+            g_epic_max_hp = 0.0f;
+            g_epic_last_hp = 0.0f;
+            g_epic_last_hitter = 0xFF;
+            epic_herd_release();
+            g_epic_next = now + 600;
+        }
     }
     if (!g_epic_next)
         g_epic_next = now + 480; // the first one after 8 minutes together
@@ -6623,12 +6943,19 @@ static void epic_tick(double now)
 // the epic's hitters (animals go through the game's creature damage filter)
 void note_animal_hit(void* animal, void* attacker_creature)
 {
-    HEntry* ah = animal && animal == g_epic ? hm_of(attacker_creature) : nullptr;
+    if (!animal || animal != g_epic)
+        return;
+    flush_epic_damage(false);
+    HEntry* ah = hm_of(attacker_creature);
     if (ah) {
         uint8_t o = ah->data.owner;
-        if (!g_fix_epic_players || (o < 0xFE && net::is_player(*C.sess, o)))
+        if (!g_fix_epic_players || (o < 0xFE && net::is_player(*C.sess, o))) {
             g_epic_hitters.insert(o);
+            g_epic_last_hitter = o;
+            return;
+        }
     }
+    g_epic_last_hitter = 0xFE; // NPC/non-player damage: never credit a player
 }
 
 // BUG-0340: every player's chief (the player's character in Tribe) could stand on another's: the
@@ -7328,10 +7655,16 @@ bool host_sell_together_tool(uint8_t from, int kind)
     if (!pt)
         return false;
     for (void* tool : tribe_tools(pt)) {
-        if (tool_type(tool) == kind && remove_tool(tool)) {
-            H->log(M, SK_INFO, "tribe: removed Together tool shack kind=%d sold by guest %u (BUG-1642)", kind,
-                   (unsigned)from);
-            return true;
+        if (tool_type(tool) == kind) {
+            if (!together_tool_can_modify(from, tool)) {
+                notify_tool_shack_denied(from); // GD-56: refuse non-owner Guest selling another player's shack
+                return false;
+            }
+            if (remove_tool(tool)) {
+                H->log(M, SK_INFO, "tribe: removed Together tool shack kind=%d sold by guest %u (BUG-1642)", kind,
+                       (unsigned)from);
+                return true;
+            }
         }
     }
     return false;
@@ -7348,7 +7681,8 @@ bool host_move_tool_ex(uint8_t from, int kind, const net::Vec3& old_pos, const n
         return false;
     if (!is_final)
         g_move_tool_rx_at[from] = now;
-    void* owner_tribe = tribe_rivals::active() ? tribe_rivals::tribe_of_player(from) : player_tribe();
+    const bool rivals_on = tribe_rivals::active();
+    void* owner_tribe = rivals_on ? tribe_rivals::tribe_of_player(from) : player_tribe();
     if (!owner_tribe)
         return false;
     net::Vec3 tp = tribe_pos(owner_tribe);
@@ -7370,6 +7704,17 @@ bool host_move_tool_ex(uint8_t from, int kind, const net::Vec3& old_pos, const n
     }
     if (!best)
         return false;
+    if (!rivals_on && !together_tool_can_modify(from, best)) {
+        // GD-56: refuse non-owner Guest moving another player's shack; snap visual pose back on final drop.
+        if (is_final) {
+            net::Vec3 cp{};
+            net::Quat cq{};
+            if (tool_get_pose(best, cp, cq))
+                host_broadcast_tool_pose(owner_tribe, kind, new_pos, cp, cq, 0, true);
+            notify_tool_shack_denied(from);
+        }
+        return false;
+    }
     if (!tool_set_pose(best, new_pos, rot))
         return false;
     host_broadcast_tool_pose(owner_tribe, kind, old_pos, new_pos, rot, from, is_final);
@@ -8001,6 +8346,13 @@ static void forget_world_tables()
 {
     ff_clear_orders(); // BUG-0899
     g_epic_blows.clear(); // BUG-0515 diagnostics: keys are animals of the world left
+    g_healer_limiter.clear(); // GD-11
+    g_duet_prev_prog.clear(); // GD-30
+    g_chief_invuln_until.clear(); // GD-31
+    g_member_last_dmg.clear();    // GD-31
+    g_cons_unequip_notice_at.clear(); // GD-13
+    g_host_cons_bypass_type = 0;
+    g_host_cons_bypass_until = -1e9;
     if (g_fix_chiefs) {
         g_chief_scale.clear();
         g_chief.clear();
@@ -8011,6 +8363,10 @@ static void forget_world_tables()
     g_epic = nullptr;
     g_epic_herd = nullptr;
     g_epic_hitters.clear();
+    g_epic_player_dmg.clear();
+    g_epic_max_hp = 0.0f;
+    g_epic_last_hp = 0.0f;
+    g_epic_last_hitter = 0xFF;
     if (g_fix_epic_herd)
         g_epic_next = 0; // BUG-0067: the first epic of the next session comes after 8 minutes again
 }
@@ -8030,9 +8386,9 @@ static void clear_coop_tables(bool restore)
     forget_world_tables();
 }
 
-// BUG-0121: the host saves (pause menu, quit, the world sent to a joining guest): a live co-op epic
+// BUG-0121 & GD-34 (BUG-1810): the host saves (pause menu, quit, the world sent to a joining guest): a live co-op epic
 // and its herd's spawning must not go into the save, where a load brought it back as an untracked
-// epic. The epic leaves without a reward; the next one comes a minute later.
+// epic. The epic leaves without a reward; damage tracking zeroes and the next one waits 5 min (300s).
 void before_save()
 {
     if (!g_ok || !g_fix_epic_herd || !g_epic || game::mode_id() != modes::kTribe)
@@ -8041,11 +8397,15 @@ void before_save()
         game::destroy_creature(g_epic);
     g_epic = nullptr;
     g_epic_hitters.clear();
+    g_epic_player_dmg.clear();
+    g_epic_max_hp = 0.0f;
+    g_epic_last_hp = 0.0f;
+    g_epic_last_hitter = 0xFF;
     epic_herd_release();
     g_epic_saved_out++;
     double now = H->time_seconds();
-    if (g_epic_next < now + 60)
-        g_epic_next = now + 60;
+    if (g_epic_next < now + tribe_logic::kEpicSaveStripCooldownSec)
+        g_epic_next = now + tribe_logic::kEpicSaveStripCooldownSec;
     if (C.notice && is_host())
         C.notice("the epic creature went away");
 }

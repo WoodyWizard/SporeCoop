@@ -893,8 +893,9 @@ static void test_guest_pause_abort_and_respawn()
     // Leader outcome received -> never held
     CHECK(!should_hold_guest_state_ex(3, 6, true, true));
 
-    // Teammate revive within 4 m after 0.5 s + 3 s grace window
+    // Teammate revive within 4 m after 0.5 s + 3 s grace window + 45 s revive cooldown (BUG-1816 GD-18)
     GuestRespawnState rs;
+    CHECK(rs.lives_remaining == GuestRespawnState::kDefaultLives);
     float p[3] = {10.f, 20.f, 30.f};
     CHECK(!rs.is_protected(10.0));
     CHECK(rs.on_lethal_hit(10.0, p));
@@ -904,13 +905,17 @@ static void test_guest_pause_abort_and_respawn()
     CHECK(rs.tick(10.6, 5.0f) == GuestRespawnState::Event::None); // > 4 m away
     CHECK(rs.tick(10.7, 3.5f) == GuestRespawnState::Event::RevivedByTeammate);
     CHECK(!rs.downed);
+    CHECK(rs.lives_remaining == GuestRespawnState::kDefaultLives); // teammate revive preserves shared lives
+    CHECK(rs.on_revive_cooldown(20.0));
     CHECK(rs.is_protected(12.5));  // inside 3 s grace
     CHECK(!rs.is_protected(14.0)); // grace expired
 
-    // Auto-respawn after 5 s when no teammate is near
+    // Auto-respawn after 5 s when no teammate is near (consumes 1 shared life)
     CHECK(rs.on_lethal_hit(20.0, p));
+    CHECK(!rs.allow_teammate_revive); // inside 45 s revive cooldown
     CHECK(rs.tick(24.9, 50.f) == GuestRespawnState::Event::None);
     CHECK(rs.tick(25.0, 50.f) == GuestRespawnState::Event::RespawnAtSpawn);
+    CHECK(rs.lives_remaining == GuestRespawnState::kDefaultLives - 1);
     CHECK(!rs.downed && rs.is_protected(27.0) && !rs.is_protected(28.5));
 }
 
@@ -1284,6 +1289,203 @@ static void test_v0875_bug1789_1790_ga_and_editor_ext()
     }
 }
 
+static void test_v0882_bug1816_ga_play_design()
+{
+    printf("adventure: BUG-1816 GD-18/GD-44/GD-63 shared lives, revive CD, symmetric scaling, pickups, heal, time, gather\n");
+    using namespace adventure;
+    wire::Key3 mission = {{0xBB22CC33u, 0x030BDEE3u, 0x408A0000u}};
+    wire::adventure::RunHeader hdr{mission, 0x55AAu};
+
+    // 1. GD-18: Finite shared lives, 50% revive HP, 45 s revive cooldown, anchor pose, OutOfLives
+    {
+        GuestRespawnState rs;
+        CHECK(GuestRespawnState::kDefaultLives == 4u);
+        CHECK(GuestRespawnState::kReviveCooldownSec == 45.0);
+        CHECK(std::fabs(GuestRespawnState::revive_health(200.f) - 100.f) < 1e-4f);
+        CHECK(std::fabs(GuestRespawnState::revive_health(1.f) - 1.f) < 1e-4f);
+        CHECK(std::fabs(GuestRespawnState::revive_health(0.f) - 1.f) < 1e-4f);
+
+        float pos[3] = {5.f, 6.f, 7.f};
+        float rot[4] = {0.f, 0.7071f, 0.f, 0.7071f};
+        CHECK(rs.on_lethal_hit(10.0, pos, rot));
+        CHECK(rs.downed && rs.allow_teammate_revive);
+        CHECK(std::fabs(rs.anchor_rot[1] - 0.7071f) < 1e-4f);
+        CHECK(rs.tick(10.6, 2.0f) == GuestRespawnState::Event::RevivedByTeammate);
+        CHECK(!rs.downed && rs.lives_remaining == 4u);
+        CHECK(rs.on_revive_cooldown(55.0) && rs.revive_cooldown_left(55.0) > 0.5);
+        CHECK(!rs.on_revive_cooldown(56.0));
+
+        // Second down during 45 s revive CD blocks teammate revive even at 1 m; forces 5 s auto-respawn costing 1 life
+        CHECK(rs.on_lethal_hit(20.0, pos, rot));
+        CHECK(!rs.allow_teammate_revive);
+        CHECK(rs.tick(21.0, 1.0f) == GuestRespawnState::Event::None);
+        CHECK(rs.tick(25.0, 1.0f) == GuestRespawnState::Event::RespawnAtSpawn);
+        CHECK(rs.lives_remaining == 3u); // 4 -> 3; revive CD reset to 25 + 45 = 70 s
+
+        // After 45 s cooldown expires (t=70.5), teammate revive works again
+        CHECK(!rs.on_revive_cooldown(70.5));
+        CHECK(rs.on_lethal_hit(70.5, pos));
+        CHECK(rs.allow_teammate_revive);
+        CHECK(rs.tick(71.1, 2.5f) == GuestRespawnState::Event::RevivedByTeammate);
+        CHECK(rs.lives_remaining == 3u);
+
+        // Exhausting remaining shared lives triggers OutOfLives when pool reaches 0
+        rs.reset(2u);
+        CHECK(rs.on_lethal_hit(100.0, pos));
+        CHECK(rs.tick(105.0, 50.f) == GuestRespawnState::Event::RespawnAtSpawn);
+        CHECK(rs.lives_remaining == 1u);
+        CHECK(rs.on_lethal_hit(110.0, pos));
+        CHECK(rs.tick(115.0, 50.f) == GuestRespawnState::Event::OutOfLives);
+        CHECK(rs.lives_remaining == 0u);
+        CHECK(!rs.on_lethal_hit(120.0, pos)); // cannot enter downed state at 0 lives
+        rs.reset();
+        CHECK(rs.lives_remaining == GuestRespawnState::kDefaultLives);
+    }
+
+    // 2. GD-18: PartyLivesState symmetric Leader & Follower rescue / wipe / out-of-lives rules
+    {
+        PartyLivesState pl;
+        pl.set_active(0, true);
+        pl.set_active(1, true);
+        CHECK(pl.active_count() == 2u);
+        CHECK(pl.has_standing_teammate(0) && pl.has_standing_teammate(1));
+        CHECK(!pl.should_fail_mission());
+
+        // Leader (0) goes down while Follower (1) is standing -> rescueable, NOT mission fail
+        pl.set_downed(0, true);
+        CHECK(pl.is_downed(0) && !pl.is_downed(1));
+        CHECK(!pl.all_downed() && !pl.should_fail_mission());
+        CHECK(!pl.has_standing_teammate(1)); // Follower has no standing teammate left
+        CHECK(pl.has_standing_teammate(0));  // Leader still has standing Follower
+
+        // Follower (1) also goes down -> all players downed -> fail mission!
+        pl.set_downed(1, true);
+        CHECK(pl.all_downed() && pl.should_fail_mission());
+
+        // Reviving Leader clears wipe
+        pl.set_downed(0, false);
+        CHECK(!pl.all_downed() && !pl.should_fail_mission());
+
+        // Consuming all 4 shared lives triggers mission fail even when standing
+        CHECK(pl.consume_life()); // 3
+        CHECK(pl.consume_life()); // 2
+        CHECK(pl.consume_life()); // 1
+        CHECK(!pl.consume_life()); // 0
+        CHECK(pl.should_fail_mission());
+
+        // Leaving peer clears active + downed bits
+        pl.reset();
+        pl.set_active(0, true);
+        pl.set_active(1, true);
+        pl.set_downed(0, true);
+        pl.set_active(1, false);
+        CHECK(pl.active_count() == 1u && pl.all_downed() && pl.should_fail_mission());
+    }
+
+    // 3. GD-18: PartyLifeMsg wire roundtrip, prefixes, and validation
+    {
+        ext::PartyLifeMsg m{hdr, ext::LIFE_STATE, 0u, 3u, 0x05u};
+        check_roundtrip_and_prefixes(m);
+        for (uint8_t bad_op : {uint8_t(0), uint8_t(6)}) {
+            ext::PartyLifeMsg bad = m;
+            bad.op = bad_op;
+            auto b = encode_msg(bad);
+            net::Reader r(b.data(), b.size());
+            ext::PartyLifeMsg out;
+            CHECK(!out.read(r));
+        }
+        {
+            ext::PartyLifeMsg bad = m;
+            bad.lives_remaining = 33u;
+            auto b = encode_msg(bad);
+            net::Reader r(b.data(), b.size());
+            ext::PartyLifeMsg out;
+            CHECK(!out.read(r));
+        }
+    }
+
+    // 4. GD-44: Symmetric GA Play party difficulty scaling across Host Leader, Guest Leader, and Followers
+    {
+        // Solo always 100%
+        for (int c = 0; c <= 4; c++)
+            CHECK(adventure_party_percent(c, 1) == 100);
+        // Fixed choices for 2..4p
+        CHECK(adventure_party_percent(0, 2) == 100);
+        CHECK(adventure_party_percent(1, 2) == 125);
+        CHECK(adventure_party_percent(2, 3) == 150);
+        CHECK(adventure_party_percent(3, 4) == 200);
+        // Auto (4): mild scaling +15% per extra captain (capped at 200%)
+        CHECK(adventure_party_percent(4, 2) == 115);
+        CHECK(adventure_party_percent(4, 3) == 130);
+        CHECK(adventure_party_percent(4, 4) == 145);
+        CHECK(adventure_party_percent(4, 10) == 200);
+
+        // Verify exact damage symmetry: Host Leader direct hit + npc.cpp == Guest Leader direct hit == Follower K_HIT
+        const float raw_dmg = 40.0f;
+        // 2p auto: want_pct = 115, Host npc_pct = 100, Guest Leader npc_pct = 100
+        float follower_2p_auto = scale_player_hit_npc(raw_dmg, 115);
+        float host_ldr_2p_auto = scale_player_hit_npc(scale_leader_direct_hit_compensation(raw_dmg, 115, 100), 100);
+        float guest_ldr_2p_auto = scale_leader_direct_hit_compensation(raw_dmg, 115, 100);
+        CHECK(std::fabs(follower_2p_auto - host_ldr_2p_auto) < 1e-4f);
+        CHECK(std::fabs(follower_2p_auto - guest_ldr_2p_auto) < 1e-4f);
+
+        // 3p auto: want_pct = 130, Host npc_pct = 125
+        float follower_3p_auto = scale_player_hit_npc(raw_dmg, 130);
+        float host_ldr_3p_auto = scale_player_hit_npc(scale_leader_direct_hit_compensation(raw_dmg, 130, 125), 125);
+        float guest_ldr_3p_auto = scale_leader_direct_hit_compensation(raw_dmg, 130, 100);
+        CHECK(std::fabs(follower_3p_auto - host_ldr_3p_auto) < 1e-4f);
+        CHECK(std::fabs(follower_3p_auto - guest_ldr_3p_auto) < 1e-4f);
+
+        // 2p fixed 150%: Host npc_pct = 150 (no double-scaling!), Guest Leader npc_pct = 100
+        float follower_150 = scale_player_hit_npc(raw_dmg, 150);
+        float host_ldr_150 = scale_player_hit_npc(scale_leader_direct_hit_compensation(raw_dmg, 150, 150), 150);
+        float guest_ldr_150 = scale_leader_direct_hit_compensation(raw_dmg, 150, 100);
+        CHECK(std::fabs(follower_150 - host_ldr_150) < 1e-4f);
+        CHECK(std::fabs(follower_150 - guest_ldr_150) < 1e-4f);
+    }
+
+    // 5. GD-63: Per-captain pickups, bounded Ally Heal (35 m), Leader-only time sync, Act-jump gather, Quick Join captain key
+    {
+        // MedKit(1) & EnergyKit(2) stay per-captain; buff pads (3..5) sync
+        CHECK(!should_sync_powerup_destroy(0u));
+        CHECK(!should_sync_powerup_destroy(1u));
+        CHECK(!should_sync_powerup_destroy(2u));
+        CHECK(should_sync_powerup_destroy(3u));
+        CHECK(should_sync_powerup_destroy(4u));
+        CHECK(should_sync_powerup_destroy(5u));
+        CHECK(!should_sync_powerup_destroy(6u));
+
+        // Ally Heal bounded to <= 35.0 m
+        float cpos[3] = {10.f, 0.f, 0.f};
+        float near_p[3] = {45.f, 0.f, 0.f}; // exactly 35 m
+        float far_p[3] = {45.1f, 0.f, 0.f}; // > 35 m
+        float nan_p[3] = {std::numeric_limits<float>::quiet_NaN(), 0.f, 0.f};
+        CHECK(within_ally_heal_range(cpos, near_p));
+        CHECK(!within_ally_heal_range(cpos, far_p));
+        CHECK(!within_ally_heal_range(cpos, nan_p));
+
+        // Time sync restricted to Run Leader
+        CHECK(should_accept_time_sync(true, ext::TIME_PAUSE));
+        CHECK(should_accept_time_sync(true, ext::TIME_SPEED));
+        CHECK(!should_accept_time_sync(true, 99u));
+        CHECK(!should_accept_time_sync(false, ext::TIME_PAUSE));
+        CHECK(!should_accept_time_sync(false, ext::TIME_SPEED));
+
+        // Act-jump gather threshold (> 50 m, standing, not cinematic)
+        CHECK(!should_gather_on_act_jump(49.9f, false, false));
+        CHECK(!should_gather_on_act_jump(50.0f, false, false));
+        CHECK(should_gather_on_act_jump(50.1f, false, false));
+        CHECK(!should_gather_on_act_jump(120.0f, true, false));
+        CHECK(!should_gather_on_act_jump(120.0f, false, true));
+
+        // Quick Join local own captain key filter
+        CHECK(!is_local_own_captain_key(0u));
+        CHECK(!is_local_own_captain_key(0x7A001234u)); // partner captain copy
+        CHECK(!is_local_own_captain_key(0x7D005678u)); // host world remap
+        CHECK(is_local_own_captain_key(0x06543210u));
+    }
+}
+
 int main()
 {
     test_marker_sig();
@@ -1305,6 +1507,7 @@ int main()
     test_v0871_pause_compat_echo_and_finiteness();
     test_v0873_bug1737_1738_1740_ga_play();
     test_v0875_bug1789_1790_ga_and_editor_ext();
+    test_v0882_bug1816_ga_play_design();
     printf(g_fail ? "adventure_tests: FAILED (%d)\n" : "adventure_tests: ALL OK\n", g_fail);
     return g_fail ? 1 : 0;
 }

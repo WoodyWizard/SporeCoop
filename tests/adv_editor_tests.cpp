@@ -192,9 +192,12 @@ static void test_host_ops_and_per_player_undo_redo()
     OpData set_cap;
     set_cap.kind = OP_SET_CAPTAIN;
     set_cap.key = mk_key(0x9999u);
-    CHECK(host.apply_op(1, 14, set_cap, 12.0, a, r));
+    // BUG-1816 (GD-50): OP_SET_CAPTAIN is Editor-Leader only; Guest rejected, Leader succeeds & can Undo.
+    CHECK(!host.apply_op(1, 14, set_cap, 12.0, a, r));
+    CHECK(r.reason == REJECT_INVALID && host.state.captain_key == mk_key(0x1111u));
+    CHECK(host.apply_op(0, 8, set_cap, 12.0, a, r));
     CHECK(host.state.captain_key == mk_key(0x9999u));
-    CHECK(host.apply_op(1, 15, undo_op, 12.5, a, r));
+    CHECK(host.apply_op(0, 9, undo_op, 12.5, a, r));
     CHECK(host.state.captain_key == mk_key(0x1111u));
 }
 
@@ -1118,6 +1121,202 @@ static void test_v0875_bug1790_ops_since_contiguity_and_testplay_flush()
     }
 }
 
+static void test_v0882_bug1816_editor_design()
+{
+    using namespace adv_editor;
+    using namespace wire::adv_editor;
+    using namespace adv_editor_ext;
+
+    wire::Key3 dk = mk_key(0x88112233u, 0x030BDEE3u, 0x408A0000u);
+
+    // 1. GD-49: DeferredBlobQueue defers incoming remote blobs while local drag is active and flushes after release
+    {
+        DeferredBlobQueue dq;
+        CHECK(dq.empty());
+        dq.enqueue(0x10u, BLOB_RESOURCE, 1u, {1, 2, 3});
+        dq.enqueue(0x10u, BLOB_TERRAFORM, 1u, {9, 8});
+        // Newer BLOB_RESOURCE supersedes older queued BLOB_RESOURCE
+        dq.enqueue(0x10u, BLOB_RESOURCE, 2u, {4, 5, 6, 7});
+        CHECK(dq.size() == 2u);
+
+        // Held while local drag is active
+        auto during = dq.take_ready(true);
+        CHECK(during.empty() && dq.size() == 2u);
+
+        // Flushed right after drag release
+        auto after = dq.take_ready(false);
+        CHECK(after.size() == 2u && dq.empty());
+        bool saw_res = false, saw_tf = false;
+        for (const auto& b : after) {
+            if (b.blob_kind == BLOB_RESOURCE) {
+                saw_res = true;
+                CHECK(b.actor_id == 2u && b.bytes == std::vector<uint8_t>({4, 5, 6, 7}));
+            } else if (b.blob_kind == BLOB_TERRAFORM) {
+                saw_tf = true;
+                CHECK(b.actor_id == 1u && b.bytes == std::vector<uint8_t>({9, 8}));
+            }
+        }
+        CHECK(saw_res && saw_tf);
+    }
+
+    // 2. GD-50: UndoRouter remote commit barrier blocks stale Native Ctrl+Z / Ctrl+Y while preserving Synced Undo
+    {
+        UndoRouter ur;
+        // Local Synced op then local Native op at remote_rev == 0
+        ur.mark_synced_gesture();
+        CHECK(ur.on_commit_history(0) == UndoRoute::Synced);
+        CHECK(ur.on_commit_history(0) == UndoRoute::Native);
+        CHECK(!ur.is_native_undo_blocked());
+
+        // Teammate commits remotely -> stale Native Ctrl+Z must be blocked!
+        ur.note_remote_commit(1);
+        CHECK(ur.peek_undo(1, true) == UndoRoute::Native);
+        CHECK(ur.is_native_undo_blocked());
+        // Discarding blocked Native entry exposes our Synced Undo safely underneath
+        CHECK(ur.discard_blocked_native_undo());
+        CHECK(ur.peek_undo(1, true) == UndoRoute::Synced);
+
+        // New local Native edit AFTER remote rev 1 is safe to Undo
+        ur.on_native_commit(1);
+        CHECK(ur.peek_undo(1, true) == UndoRoute::Native);
+        CHECK(!ur.is_native_undo_blocked());
+        ur.consume_undo(UndoRoute::Native);
+        CHECK(ur.peek_redo(0, true) == UndoRoute::Native);
+        CHECK(!ur.is_native_redo_blocked());
+
+        // Another teammate commit (rev 2) blocks stale Native Redo too
+        ur.note_remote_commit(2);
+        CHECK(ur.is_native_redo_blocked());
+        CHECK(ur.discard_blocked_native_redo());
+        CHECK(ur.redo_stack.empty());
+    }
+
+    // 3. GD-50: Leader-only OP_DELETE_ACT & OP_SET_CAPTAIN + lossless OP_DELETE_ACT Undo
+    {
+        HostEditor h;
+        std::vector<MarkerRec> init;
+        MarkerRec m0 = mk_marker(1, 0, 1.f, 0.f, 0.f);
+        m0.act = 0;
+        MarkerRec m1 = mk_marker(2, 0, 2.f, 0.f, 0.f);
+        m1.act = 1;
+        MarkerRec m2 = mk_marker(3, 0, 3.f, 0.f, 0.f);
+        m2.act = 2;
+        init = {m0, m1, m2};
+        // Test with elected Guest Leader (leader_id = 1)
+        h.start_session(dk, 0x77u, 3, 2, mk_key(0x1111u), init, 1u);
+
+        OpApplied a;
+        OpReject r;
+        OpData del_act;
+        del_act.kind = OP_DELETE_ACT;
+        del_act.act = 2;
+        // Peer 2 (non-leader) rejected on OP_DELETE_ACT and OP_SET_CAPTAIN
+        CHECK(!h.apply_op(2u, 1u, del_act, 1.0, a, r));
+        CHECK(r.reason == REJECT_INVALID && h.state.num_acts == 3u);
+        OpData set_cap;
+        set_cap.kind = OP_SET_CAPTAIN;
+        set_cap.key = mk_key(0x2222u);
+        CHECK(!h.apply_op(2u, 2u, set_cap, 1.5, a, r));
+        CHECK(r.reason == REJECT_INVALID && h.state.captain_key == mk_key(0x1111u));
+
+        // Elected Leader (1) deletes Act 2 with pre-delete cScenarioResource metadata blob
+        std::vector<uint8_t> pre_blob = {0x53, 0x43, 0x45, 0x4E, 0xAA, 0xBB, 0xCC, 0xDD};
+        CHECK(h.apply_op(1u, 3u, del_act, 2.0, a, r, &pre_blob));
+        CHECK(h.state.num_acts == 2u && h.state.current_act == 1u);
+        CHECK(h.state.markers[3].act == 1u); // clamped by OP_DELETE_ACT
+
+        // Undo OP_DELETE_ACT restores act count, current_act, marker act bindings, AND exact pre_blob!
+        OpData undo_op;
+        undo_op.kind = OP_UNDO;
+        std::vector<uint8_t> restore_blob;
+        CHECK(h.apply_op(1u, 4u, undo_op, 3.0, a, r, nullptr, &restore_blob));
+        CHECK(h.state.num_acts == 3u && h.state.current_act == 2u);
+        CHECK(h.state.markers[1].act == 0u && h.state.markers[2].act == 1u && h.state.markers[3].act == 2u);
+        CHECK(restore_blob == pre_blob);
+    }
+
+    // 4. GD-50: LeaseTable per-player cap (kMaxLeasesPerPlayer = 16) and Editor Leader preemption
+    {
+        LeaseTable lt;
+        uint8_t holder = kNoOwner, preempted = kNoOwner;
+        CHECK(kMaxLeasesPerPlayer == 16u);
+        for (uint32_t i = 1; i <= kMaxLeasesPerPlayer; i++)
+            CHECK(lt.acquire_or_renew(i, 1u, 10.0, kLeaseTtlSec, &holder));
+        CHECK(lt.count_for_player(1u, 10.0) == 16u);
+        // Renewing an already-held marker is allowed at the cap
+        CHECK(lt.acquire_or_renew(5u, 1u, 11.0, kLeaseTtlSec, &holder));
+        // Acquiring a 17th distinct marker fails with holder == kNoOwner (cap reached)
+        holder = 99u;
+        CHECK(!lt.acquire_or_renew(17u, 1u, 11.0, kLeaseTtlSec, &holder));
+        CHECK(holder == kNoOwner);
+        // Releasing one frees a slot for the 17th marker
+        CHECK(lt.release(1u, 1u));
+        CHECK(lt.acquire_or_renew(17u, 1u, 11.0, kLeaseTtlSec, &holder));
+
+        // Non-leader cannot preempt peer 1's lease on marker 2
+        CHECK(!lt.acquire_or_renew(2u, 2u, 11.0, kLeaseTtlSec, &holder, false, &preempted));
+        CHECK(holder == 1u && preempted == kNoOwner);
+        // Editor Leader (0) preempts peer 1's lease on marker 2 cleanly
+        CHECK(lt.acquire_or_renew(2u, 0u, 11.0, kLeaseTtlSec, &holder, true, &preempted));
+        CHECK(holder == 0u && preempted == 1u && lt.holder_of(2u, 11.0) == 0u);
+        // Leader at 16-lease cap cannot preempt a 17th lease (Guest's lease on marker 3 stays intact)
+        for (uint32_t i = 100; i < 115; i++)
+            CHECK(lt.acquire_or_renew(i, 0u, 11.0, kLeaseTtlSec));
+        CHECK(lt.count_for_player(0u, 11.0) == 16u);
+        preempted = 99u;
+        CHECK(!lt.acquire_or_renew(3u, 0u, 11.0, kLeaseTtlSec, &holder, true, &preempted));
+        CHECK(holder == kNoOwner && preempted == kNoOwner && lt.holder_of(3u, 11.0) == 1u);
+    }
+
+    // 5. GD-64: Leader-gated Test Play & Soft Selection Leases
+    {
+        CHECK(decide_test_play_local(true) == TestPlayAction::LeaderBroadcastAndEnter);
+        CHECK(decide_test_play_local(false) == TestPlayAction::GuestNotifyLeader);
+        CHECK(decide_test_play_remote(true, false) == TestPlayAction::LeaderShowGuestRequest);
+        CHECK(decide_test_play_remote(true, true) == TestPlayAction::Ignore);
+        CHECK(decide_test_play_remote(false, true) == TestPlayAction::FollowerEnterFromLeader);
+        CHECK(decide_test_play_remote(false, false) == TestPlayAction::Ignore);
+
+        LeaseTable lt;
+        DragLeaseTracker drags;
+        SelectionLeaseTracker sel;
+
+        // Selecting an unleased marker acquires a soft lease
+        auto s1 = sel.update(10u, 0u, lt, drags, 100.0);
+        CHECK(s1.acquire_uid == 10u && s1.release_uid == 0u && !s1.notify_conflict);
+        lt.force_grant(10u, 0u, 100.0);
+
+        // Steady selection within renew window does not re-acquire
+        auto s2 = sel.update(10u, 0u, lt, drags, 101.0);
+        CHECK(s2.acquire_uid == 0u && s2.release_uid == 0u && !s2.notify_conflict);
+
+        // Renews after kSelectionLeaseRenewSec (2.0 s)
+        auto s3 = sel.update(10u, 0u, lt, drags, 102.1);
+        CHECK(s3.acquire_uid == 10u && s3.release_uid == 0u);
+
+        // Deselecting releases soft lease when not actively dragged
+        auto s4 = sel.update(0u, 0u, lt, drags, 102.5);
+        CHECK(s4.release_uid == 10u && s4.acquire_uid == 0u);
+        lt.force_clear(10u);
+
+        // If marker IS actively dragged, deselecting does NOT release the drag lease
+        lt.force_grant(11u, 0u, 103.0);
+        drags.on_drag_acquire(11u, 103.0);
+        CHECK(sel.update(11u, 0u, lt, drags, 103.0).acquire_uid == 11u);
+        auto s5 = sel.update(0u, 0u, lt, drags, 103.2);
+        CHECK(s5.release_uid == 0u);
+
+        // Selecting a marker leased by peer 1 triggers throttled conflict notice (no acquire/preempt)
+        lt.force_grant(20u, 1u, 104.0);
+        auto c1 = sel.update(20u, 0u, lt, drags, 104.0);
+        CHECK(c1.notify_conflict && c1.conflict_holder == 1u && c1.acquire_uid == 0u);
+        auto c2 = sel.update(20u, 0u, lt, drags, 105.0);
+        CHECK(!c2.notify_conflict); // throttled inside 2.5 s window
+        auto c3 = sel.update(20u, 0u, lt, drags, 106.6);
+        CHECK(c3.notify_conflict && c3.conflict_holder == 1u);
+    }
+}
+
 int main()
 {
     test_family_gating();
@@ -1135,6 +1334,7 @@ int main()
     test_multi_blob_assembler_echo_and_hardening();
     test_v0873_bug1739_1740_editor_hardening();
     test_v0875_bug1790_ops_since_contiguity_and_testplay_flush();
+    test_v0882_bug1816_editor_design();
     printf("adv_editor_tests: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

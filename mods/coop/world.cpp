@@ -2189,8 +2189,89 @@ static struct SlotWatch {
 } g_sw;
 static unsigned g_own_marks; // tests: copies marked as the player's own this run
 static std::wstring g_mode_warned_slot; // H1: slot already warned about Rivals/Own-Progress host state reset on role swap
-SESSION_STATE("world.copy_mode_warn", nullptr, [] { g_mode_warned_slot.clear(); },
+static uint32_t g_handoff_rivals_rev = 0; // GD-67: last Rivals rev persisted to Guest's co-op slot sidecar
+static std::string g_handoff_own_prog_sig; // GD-67: last Own-Progress snapshot written to Guest's co-op slot sidecar
+static double g_handoff_next_write = 0.0;
+SESSION_STATE("world.copy_mode_warn", nullptr,
+              [] {
+                  g_mode_warned_slot.clear();
+                  g_handoff_rivals_rev = 0;
+                  g_handoff_own_prog_sig.clear();
+                  g_handoff_next_write = 0.0;
+              },
               []() -> size_t { return g_mode_warned_slot.empty() ? 0 : 1; });
+
+static bool write_slot_sidecar(const std::wstring& path, const uint8_t* data, size_t len)
+{
+    if (path.empty() || !data || len == 0)
+        return false;
+    std::wstring tmp = path + L".tmp";
+    HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return false;
+    DWORD written = 0;
+    bool ok = WriteFile(f, data, (DWORD)len, &written, nullptr) != 0 && written == (DWORD)len;
+    CloseHandle(f);
+    if (!ok || !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+static bool read_slot_sidecar(const std::wstring& path, std::vector<uint8_t>& out)
+{
+    out.clear();
+    if (path.empty())
+        return false;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return false;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(f, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 65536) {
+        CloseHandle(f);
+        return false;
+    }
+    out.resize((size_t)sz.QuadPart);
+    DWORD rd = 0;
+    bool ok = ReadFile(f, out.data(), (DWORD)out.size(), &rd, nullptr) != 0 && rd == (DWORD)out.size();
+    CloseHandle(f);
+    if (!ok)
+        out.clear();
+    return ok;
+}
+
+// GD-67 (BUG-1817): persist Guest's latest Rivals snapshot (and Own-Progress snapshot if active)
+// alongside the Guest's co-op world copy so clicking Continue later to become Host keeps campaign state.
+static void persist_guest_handoff_state(const std::wstring& slot, bool force)
+{
+    if (slot.empty())
+        return;
+    if (rivals::enabled() &&
+        (rivals::config().any_rivals() || rivals::active_in_stage() || rivals::lobby_any_rivals())) {
+        uint32_t rev = rivals::handoff_rev();
+        if (force || rev != g_handoff_rivals_rev) {
+            std::vector<uint8_t> blob = rivals::export_handoff_blob();
+            if (!blob.empty() && write_slot_sidecar(slot + L"\\sporecoop_rivals.txt", blob.data(), blob.size()))
+                g_handoff_rivals_rev = rev;
+        }
+    }
+    if (own_progress::active()) {
+        own_progress::Values v;
+        if (own_progress::local_values(v)) {
+            char buf[192];
+            snprintf(buf, sizeof buf, "mode=%08X\ndna=%.2f\nbar=%.2f\nlevel=%u\nfood=%d\nspent=%d\n",
+                     (unsigned)v.mode, v.dna, v.bar, (unsigned)v.level, (int)v.food, (int)v.spent);
+            std::string sig(buf);
+            if (force || sig != g_handoff_own_prog_sig) {
+                if (write_slot_sidecar(slot + L"\\sporecoop_own_progress.txt",
+                                       reinterpret_cast<const uint8_t*>(sig.data()), sig.size()))
+                    g_handoff_own_prog_sig = std::move(sig);
+            }
+        }
+    }
+}
 
 static void append_coop_mode_marker(const std::wstring& slot)
 {
@@ -2233,17 +2314,30 @@ static void read_coop_mode_marker(const std::wstring& slot, bool& has_rivals, bo
     has_own_progress = txt.find("own_progress=1") != std::string::npos;
 }
 
-static void warn_role_swap_copy_state(const std::wstring& slot_dir, const std::string& orig_host)
+static void warn_role_swap_copy_state(const std::wstring& slot_dir, const std::string& orig_host,
+                                      bool restored_rivals = false, bool has_own_prog_snap = false)
 {
     if (slot_dir.empty() || slot_dir == g_mode_warned_slot)
         return;
     bool has_rivals = false, has_own_prog = false;
     read_coop_mode_marker(slot_dir, has_rivals, has_own_prog);
-    if (!has_rivals && !has_own_prog)
+    if (!has_rivals && !has_own_prog && !restored_rivals)
         return;
     g_mode_warned_slot = slot_dir;
     const char* msg = nullptr;
-    if (has_rivals && has_own_prog) {
+    if (restored_rivals && !has_own_prog) {
+        msg = i18n::tr(
+            "Restored Rivals state (config, Chronicle, relations) from this co-op copy for host handoff.",
+            "Состояние Соперников (настройки, Хроника, отношения) восстановлено из копии мира для передачи хоста.");
+    } else if (restored_rivals && has_own_prog) {
+        msg = has_own_prog_snap
+                  ? i18n::tr(
+                        "Restored Rivals state from co-op copy; other players' Own-Progress records still live on the original host's PC.",
+                        "Состояние Соперников восстановлено из копии мира; записи Своего прогресса других игроков остаются на ПК исходного хоста.")
+                  : i18n::tr(
+                        "Restored Rivals state from co-op copy; Own-Progress host records reset when hosting from a co-op copy.",
+                        "Состояние Соперников восстановлено из копии мира; записи Своего прогресса сбрасываются при запуске с копии мира.");
+    } else if (has_rivals && has_own_prog) {
         msg = i18n::tr(
             "Warning: Rivals and Own-Progress host state lives on the original host's PC and resets when hosting from a co-op copy.",
             "Внимание: состояние хоста (Соперники и Свой прогресс) хранится на ПК исходного хоста и сбрасывается при запуске с копии мира.");
@@ -2257,8 +2351,10 @@ static void warn_role_swap_copy_state(const std::wstring& slot_dir, const std::s
             "Внимание: записи Своего прогресса хранятся на ПК исходного хоста и сбрасываются при запуске с копии мира.");
     }
     if (H && M)
-        H->log(M, SK_WARN, "world: hosting co-op copy of %s's world (%s, rivals=%d own_progress=%d): %s",
-               orig_host.c_str(), narrow(slot_dir).c_str(), (int)has_rivals, (int)has_own_prog, msg);
+        H->log(M, restored_rivals ? SK_INFO : SK_WARN,
+               "world: hosting co-op copy of %s's world (%s, rivals=%d restored_rivals=%d own_progress=%d own_snap=%d): %s",
+               orig_host.c_str(), narrow(slot_dir).c_str(), (int)has_rivals, (int)restored_rivals,
+               (int)has_own_prog, (int)has_own_prog_snap, msg);
     if (g_feed)
         g_feed(msg);
 }
@@ -2363,6 +2459,10 @@ void slot_tick(bool guest)
             queue_slot_cache_sync(slotfs::Marker{});
         }
         return;
+    }
+    if (guest && g_sw.m.coop && !g_sw.slot.empty() && now >= g_handoff_next_write) {
+        g_handoff_next_write = now + 3.0;
+        persist_guest_handoff_state(g_sw.slot, false);
     }
     if (!g_sw.m.coop || g_sw.m.own || !slotfs::g_own_fix)
         return;
@@ -2522,8 +2622,15 @@ bool continue_coop_pick(const std::string& slot_name, const std::string& planet,
     std::wstring slot_dir = games_dir() + L"\\" + widen(slot_name);
     slotfs::Marker m = slotfs::marker(slot_dir);
     g_continues++;
-    if (m.coop)
-        warn_role_swap_copy_state(slot_dir, m.host);
+    if (m.coop) {
+        // GD-67 (BUG-1817): restore Guest's persisted Rivals handoff snapshot when continuing as new Host.
+        std::vector<uint8_t> rblob;
+        bool restored_rivals = read_slot_sidecar(slot_dir + L"\\sporecoop_rivals.txt", rblob) &&
+                               rivals::import_handoff_blob(rblob);
+        bool has_own_snap = GetFileAttributesW((slot_dir + L"\\sporecoop_own_progress.txt").c_str()) !=
+                            INVALID_FILE_ATTRIBUTES;
+        warn_role_swap_copy_state(slot_dir, m.host, restored_rivals, has_own_snap);
+    }
     H->log(M, SK_INFO, "world: continuing the co-op world %s (%s) from %s (BUG-1434)", planet.c_str(),
            m.coop ? (m.host + "'s world").c_str() : "local slot", slot_name.c_str());
     said = "continuing " + planet + " from " + slot_name + (m.coop ? " (" + m.host + "'s world)" : "");
@@ -3220,6 +3327,7 @@ static void finish(const std::string& host_name, const std::string& host_addr, u
         return;
     }
     append_coop_mode_marker(slot);
+    persist_guest_handoff_state(slot, true);
     creations::flush_slot_cache(host_name, g_in.offer.planet);
     if (g_slot_replaced) { // BUG-0225: refunds owed to the game that was in this slot are void
         std::wstring low = slot;

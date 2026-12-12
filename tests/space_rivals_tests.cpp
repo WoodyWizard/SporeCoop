@@ -320,9 +320,9 @@ static void test_space_influence_scaling_and_draft_payout()
 
     CHECK(influence_buy_space_cost(0) == 0, "0 base price -> 0");
     CHECK(influence_buy_space_cost(-10) == 0, "negative base price -> 0");
-    CHECK(influence_buy_space_cost(50) == 10000, "base 50 -> 10,000 Space Sporebucks");
-    CHECK(influence_buy_space_cost(100) == 20000, "2nd buy 100 -> 20,000 Space Sporebucks");
-    CHECK(influence_buy_space_cost(150) == 30000, "3rd buy 150 -> 30,000 Space Sporebucks");
+    CHECK(influence_buy_space_cost(50) == 50000, "base 50 -> 50,000 Space Sporebucks (GD-23)");
+    CHECK(influence_buy_space_cost(100) == 100000, "2nd buy 100 -> 100,000 Space Sporebucks (GD-23)");
+    CHECK(influence_buy_space_cost(150) == 150000, "3rd buy 150 -> 150,000 Space Sporebucks (GD-23)");
     CHECK(influence_buy_space_cost(10000000) == 99999999, "overflow clamped safely");
 
     CHECK(space_draft_payout_money(0) == 0, "0 draft payout -> 0");
@@ -796,6 +796,147 @@ static void test_wave_de_fixes()
     }
 }
 
+static void test_bug1815_space_rivals_gameplay()
+{
+    printf("space_rivals: BUG-1815 gameplay design (GD-16, GD-21, GD-22, GD-23, GD-43, GD-48)\n");
+    using namespace spacerivals;
+
+    // GD-16: Legacy Space rivalry mode switch blocked whenever unified Rivals manages Space or locked mid-session
+    CHECK(!legacy_rivalry_mode_switch_blocked(false, false, false), "standalone Space allows legacy switch");
+    CHECK(legacy_rivalry_mode_switch_blocked(true, true, false), "Space Rivals blocks legacy mode switch");
+    CHECK(legacy_rivalry_mode_switch_blocked(true, false, true), "mid-session lock blocks legacy mode switch");
+    CHECK(!legacy_rivalry_mode_switch_blocked(true, false, false), "pre-start Together allows switch");
+
+    // GD-21: War/homeworld gates on hostile Space world packets + PvE Grox/NPC/pirate scoping
+    CHECK(allow_rivals_world_packet(false, true, false, true, false), "Together mode allows world packets");
+    CHECK(!allow_rivals_world_packet(true, true, false, true, true),
+          "Rivals blocks non-owner mutation on protected homeworld even at War");
+    CHECK(allow_rivals_world_packet(true, true, true, false, false),
+          "Rivals allows homeworld owner to mutate their own homeworld");
+    CHECK(!allow_rivals_world_packet(true, false, false, true, false),
+          "Rivals blocks hostile world packet on rival colony at peace/ally");
+    CHECK(allow_rivals_world_packet(true, false, false, true, true),
+          "Rivals allows hostile world packet on rival non-homeworld colony at War");
+    CHECK(allow_rivals_world_packet(true, false, false, false, false),
+          "Rivals allows world packet on unowned planet");
+    CHECK(should_block_non_owner_homeworld_action(true, true, false), "non-owner blocked on protected homeworld");
+    CHECK(!should_block_non_owner_homeworld_action(true, true, true), "owner allowed on own protected homeworld");
+
+    // PvE Grox/NPC/pirate scoping on protected homeworlds
+    constexpr uint32_t kMyPol = 0x80000001u;
+    constexpr uint32_t kRivalMirrorPol = 0x80000099u;
+    constexpr uint32_t kGroxPol = 0x80000042u;
+    CHECK(!is_rival_homeworld_attacker(0, 0, kGroxPol, kMyPol, false, false),
+          "Grox attacking our own homeworld is PvE (not rival)");
+    CHECK(!is_rival_homeworld_attacker(0, 0, 0xFFFFFFFFu, kMyPol, false, false),
+          "pirates attacking our own homeworld are PvE (not rival)");
+    CHECK(is_rival_homeworld_attacker(0, 0, kRivalMirrorPol, kMyPol, true, false),
+          "rival mirror attacking our own homeworld is blocked as rival");
+    CHECK(is_rival_homeworld_attacker(0, 0, kGroxPol, kMyPol, false, true),
+          "remote relayed action on our homeworld is blocked as rival");
+    CHECK(is_rival_homeworld_attacker(1, 0, kMyPol, kMyPol, false, false),
+          "local player attacking rival homeworld is blocked as rival");
+    CHECK(!is_rival_homeworld_attacker(1, 0, kGroxPol, kMyPol, false, false),
+          "NPC attacking rival homeworld is PvE");
+    CHECK(!r7_should_block_star_transfer(true, false, false, kMyPol, kGroxPol, false),
+          "PvE star transfer not blocked by R7");
+    CHECK(!r7_should_block_city_capture(true, false, kMyPol, kGroxPol, 0.5f, false),
+          "PvE city capture not blocked by R7");
+    CHECK(!r7_should_block_destroy_city(true, false), "PvE DestroyCity not blocked by R7");
+    CHECK(r7_should_block_destroy_city(true, true), "rival DestroyCity blocked on protected homeworld");
+
+    // GD-22: War colony capture relay predicate
+    CHECK(should_relay_war_colony_capture(true, false, true, true, 1, 0),
+          "War capture of rival non-homeworld colony relays loss");
+    CHECK(!should_relay_war_colony_capture(true, true, true, true, 1, 0),
+          "protected homeworld never relays capture loss");
+    CHECK(!should_relay_war_colony_capture(true, false, false, true, 1, 0),
+          "peacetime transfer does not relay capture loss");
+    CHECK(!should_relay_war_colony_capture(true, false, true, true, 0, 0),
+          "self-capture never relays");
+
+    // GD-23: Guest Influence buy debt tracking + 60s trade/gift cooldown
+    int32_t debt = 0;
+    CHECK(apply_money_charge_with_debt(20000, 50000, debt) == 20000 && debt == 30000,
+          "partial payment leaves 30,000 unpaid debt");
+    CHECK(!can_buy_influence_with_debt(100000, 50000, debt), "cannot buy more Influence while debt > 0");
+    CHECK(apply_money_charge_with_debt(15000, 0, debt) == 15000 && debt == 15000,
+          "subsequent tick deducts 15,000 toward remaining debt");
+    CHECK(apply_money_charge_with_debt(40000, 0, debt) == 15000 && debt == 0,
+          "final tick clears remaining 15,000 debt");
+    CHECK(can_buy_influence_with_debt(60000, 50000, debt), "buying re-enabled once debt == 0");
+    CHECK(kInfTradeGiftCooldownSecs == 60.0 && kPeerInfEarnCooldownSecs == 60.0,
+          "trade/gift Influence cooldown raised to 60s");
+
+    // GD-43: Space Chronicle scoring tracker (deduplicated, baseline-aware, capped)
+    SpaceChronicleTracker tr;
+    tr.seed_colonies(0, {1001u}); // starting homeworld
+    CHECK(tr.note_colony(0, 1001u, false) == 0, "baseline colony awards 0");
+    CHECK(tr.note_colony(0, 2001u, true) == 0, "homeworld colony awards 0");
+    int32_t col_total = 0;
+    for (uint32_t i = 1; i <= 15; i++)
+        col_total += tr.note_colony(0, 3000u + i, false);
+    CHECK(col_total == 100, "colonies award +10 each capped at 10 colonies (100 pts)");
+    CHECK(tr.note_colony(0, 3001u, false) == 0, "duplicate colony awards 0");
+
+    tr.seed_allies(1, {0x80000010u});
+    CHECK(tr.note_ally(1, 0x80000010u) == 0, "baseline ally awards 0");
+    CHECK(tr.note_ally(1, 0x80000020u) == ::rivals::kPtsSpaceAlly, "new NPC ally awards +20");
+    CHECK(tr.note_ally(1, 0x80000020u) == 0, "duplicate NPC ally awards 0");
+
+    CHECK(tr.note_war_capture(0, 555u, true) == 0, "homeworld star never awards war capture points");
+    CHECK(tr.note_war_capture(0, 555u, false) == ::rivals::kPtsWarWon, "war capture awards +40");
+    CHECK(tr.note_war_capture(0, 555u, false) == 0, "duplicate star war capture awards 0");
+
+    // GD-48: Emigration Red spice & Galactic Core distance parity + persisted colony_pack_granted
+    HomeRef ref;
+    ref.star_id = 100;
+    ref.planet_id = 1001;
+    ref.type = 5;
+    ref.spice_id = kSpiceRed;
+    ref.dist_to_core = 350.0f;
+
+    auto c_purple_close = make_cand(401, 4011, 28.0f, 5, false);
+    c_purple_close.spice_id = 0x1CA01565u; // Purple Spice
+    c_purple_close.dist_to_core = 350.0f;
+
+    auto c_red_far_core = make_cand(402, 4021, 28.0f, 5, false);
+    c_red_far_core.spice_id = kSpiceRed;
+    c_red_far_core.dist_to_core = 250.0f; // 100 pc closer to core (unfair advantage!)
+
+    auto c_red_equal_core = make_cand(403, 4031, 29.0f, 5, false);
+    c_red_equal_core.spice_id = kSpiceRed;
+    c_red_equal_core.dist_to_core = 352.0f; // within 5 pc tolerance + Red spice
+
+    std::vector<CandidatePlanet> eq_cands = {c_purple_close, c_red_far_core, c_red_equal_core};
+    CHECK(pick_emigration_planet(eq_cands, ref, ::rivals::BaseDistance::Middle, {}) == 2,
+          "emigration picks Red spice planet with matching Galactic Core radial distance");
+
+    // EmigrationStore persists colony_pack_granted and stays backwards-compatible with legacy 3-field blobs
+    EmigrationStore st;
+    EmigrationRecord er;
+    er.orig_home_star = 100;
+    er.orig_home_planet = 1001;
+    er.new_home_star = 403;
+    er.new_home_planet = 4031;
+    er.target_cities = 3;
+    er.old_planet_name = "Terra";
+    er.new_planet_name = "Nova";
+    er.colony_pack_granted = true;
+    st.by_key["guest_a"] = er;
+    auto enc = st.encode();
+    EmigrationStore dec;
+    CHECK(dec.decode(enc) && dec.by_key["guest_a"].colony_pack_granted,
+          "EmigrationStore roundtrips colony_pack_granted=true");
+
+    std::string legacy_blob = "emig guest_old 100 1001 500 5001 3|Terra|OldNova\n";
+    EmigrationStore dec_leg;
+    CHECK(dec_leg.decode(std::vector<uint8_t>(legacy_blob.begin(), legacy_blob.end())) &&
+              dec_leg.by_key["guest_old"].new_planet_name == "OldNova" &&
+              !dec_leg.by_key["guest_old"].colony_pack_granted,
+          "legacy 3-field EmigrationStore blob decodes cleanly with colony_pack_granted=false");
+}
+
 int main()
 {
     test_r5_emigration_filtering_and_scoring();
@@ -811,6 +952,7 @@ int main()
     test_emigration_starter_and_colony_unlock();
     test_wp4_space_fixes();
     test_wave_de_fixes();
+    test_bug1815_space_rivals_gameplay();
     printf("space_rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

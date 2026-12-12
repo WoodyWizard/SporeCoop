@@ -300,8 +300,8 @@ def main():
             f'guest_money={g_money_post})',
         )
 
-        # ---- Scenario 3: Guest starting specialty picker (BUG-1590, rivals.civ_spec_pick) ----
-        # Guest starts as Economic (2) above and still owns only 1 city (its capital): switch to Military (0), then Religious (1).
+        # ---- Scenario 3: Starting specialty picker one-time lock + Host pick (BUG-1590 / GD-37) ----
+        # Guest starts as Economic (2) above and owns 1 city: 1st pick (Eco -> Mil) succeeds, 2nd pick (Mil -> Rel) is locked.
         r_mil = (guest.call('coop.civ rivals spec mil').get('out') or '').strip()
         mil_ok = wait_for(
             lambda: (
@@ -314,32 +314,48 @@ def main():
             6.0,
         )
         r_rel = (guest.call('coop.civ rivals spec rel').get('out') or '').strip()
-        rel_ok = wait_for(
-            lambda: (
-                parse_cr(cr_out(host))[1].get(1, {}).get('spec') == 1
-                and any(
-                    r['pol'] == guest_pol and r['spec'] == 1
-                    for r in parse_city_ptrs(guest.call('coop.civ').get('out') or '')
-                )
-            ),
-            6.0,
-        )
+        time.sleep(1.0)
         h_hdr_sp, h_nat_sp = parse_cr(cr_out(host))
         hist_sp = host.call('coop.history status').get('out') or ''
         print(
             f'  guest spec pick: mil="{r_mil}" rel="{r_rel}" spec_picked={h_hdr_sp.get("spec_picked")} '
-            f'host_spec={h_nat_sp.get(1, {}).get("spec")}',
+            f'guest_spec={h_nat_sp.get(1, {}).get("spec")}',
             flush=True,
         )
         ck(
             r_mil == 'ok'
             and bool(mil_ok)
-            and r_rel == 'ok'
-            and bool(rel_ok)
-            and int(h_hdr_sp.get('spec_picked', '0')) >= 2
-            and 'start=3' in hist_sp,
-            f'guest switched starting specialty Eco -> Mil -> Rel on host & guest (BUG-1590: '
-            f'mil={mil_ok}, rel={rel_ok}, spec_picked={h_hdr_sp.get("spec_picked")})',
+            and r_rel != 'ok'
+            and h_nat_sp.get(1, {}).get('spec') == 0
+            and int(h_hdr_sp.get('spec_picked', '0')) == 1
+            and 'start=1' in hist_sp,
+            f'GD-37: guest 1st specialty pick Eco -> Mil succeeded and 2nd pick was rejected '
+            f'(mil="{r_mil}"/{mil_ok}, rel="{r_rel}", spec={h_nat_sp.get(1, {}).get("spec")}, '
+            f'spec_picked={h_hdr_sp.get("spec_picked")})',
+        )
+
+        # Host can also pick starting specialty once (GD-37 parity), then 2nd pick is locked.
+        host_spec0 = h_nat_sp.get(0, {}).get('spec')
+        h_want_name, h_want_code = ('rel', 1) if host_spec0 != 1 else ('mil', 0)
+        h_alt_name = 'eco' if h_want_code != 2 else 'mil'
+        r_h1 = (host.call(f'coop.civ rivals spec {h_want_name}').get('out') or '').strip()
+        h1_ok = wait_for(lambda: parse_cr(cr_out(host))[1].get(0, {}).get('spec') == h_want_code, 6.0)
+        r_h2 = (host.call(f'coop.civ rivals spec {h_alt_name}').get('out') or '').strip()
+        time.sleep(0.5)
+        h_hdr_h, h_nat_h = parse_cr(cr_out(host))
+        print(
+            f'  host spec pick: first={h_want_name} "{r_h1}" second={h_alt_name} "{r_h2}" '
+            f'spec={h_nat_h.get(0, {}).get("spec")} spec_picked={h_hdr_h.get("spec_picked")}',
+            flush=True,
+        )
+        ck(
+            r_h1 == 'ok'
+            and bool(h1_ok)
+            and r_h2 != 'ok'
+            and h_nat_h.get(0, {}).get('spec') == h_want_code
+            and int(h_hdr_h.get('spec_picked', '0')) == 2,
+            f'GD-37: host 1st specialty pick ({host_spec0} -> {h_want_code}) succeeded and 2nd pick was rejected '
+            f'(r1="{r_h1}", r2="{r_h2}", spec_picked={h_hdr_h.get("spec_picked")})',
         )
     finally:
         twoinst.forget_settings()

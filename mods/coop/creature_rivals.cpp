@@ -21,6 +21,7 @@
 #include "history.h"
 #include "lifecycle.h"
 #include "modes.h"
+#include "net/partprops.h"
 #include "npc.h"
 #include "own_progress.h"
 #include "parts.h"
@@ -33,6 +34,14 @@
 #include "sporekit_game.hpp"
 #include "store.h"
 #include "wire/rivals_faction.h"
+
+namespace creations {
+bool part_prop_bytes(uint32_t id, uint32_t group, std::vector<uint8_t>& out);
+}
+namespace coop_core {
+extern int g_home_kill_suppress_count;
+extern double g_home_kill_suppress_until;
+}
 
 namespace creature_rivals {
 
@@ -865,6 +874,25 @@ static void ensure_herd_populated(void* herd, void* sp, uint8_t pid)
     net::Vec3 np{};
     if (!herd_nest_pos(herd, np))
         return;
+    // GD-29 (BUG-1809): pause home-nest family respawns while any War rival is camping within 30 m of the nest.
+    if (C.sess) {
+        for (const auto& p : C.sess->players()) {
+            if (p.id == pid || !rivals::valid_player(p.id) || !rivals::at_war(pid, p.id))
+                continue;
+            void* body = (p.id == 0) ? av : (C.puppet_of ? C.puppet_of(p.id) : nullptr);
+            if (!body || game::is_dead(body))
+                continue;
+            float d = net::dist(game::position(body), np);
+            if (should_pause_nest_respawn(d)) {
+                g_nests[pid].last_spawn_at = now;
+                if (H && M)
+                    H->log(M, SK_INFO,
+                           "creature_rivals: paused player %u nest respawn while War rival %u is %.1f m away (GD-29)",
+                           (unsigned)pid, (unsigned)p.id, d);
+                return;
+            }
+        }
+    }
     float rlen = std::sqrt(np.x * np.x + np.y * np.y + np.z * np.z);
     if (rlen <= 10.0f)
         return;
@@ -896,8 +924,8 @@ static void ensure_herd_populated(void* herd, void* sp, uint8_t pid)
         }
     }
     if (spawned > 0 && H && M)
-        H->log(M, SK_INFO, "creature_rivals: populated empty guest herd %p (player %u) with %d family member(s) (BUG-1583)",
-               herd, (unsigned)pid, spawned);
+        H->log(M, SK_INFO, "creature_rivals: populated empty player %u herd %p with %d family member(s) (BUG-1583/GD-29)",
+               (unsigned)pid, herd, spawned);
 }
 
 // ---------------- R2: Host Nest & Family Herd Takeover ----------------
@@ -1030,6 +1058,31 @@ static bool host_has_unassigned_player()
     return false;
 }
 
+// GD-54 (BUG-1809): true if a nest at `pos` (or its herd) belongs to an assigned or preserved Guest home nest.
+// Used by nest.cpp h_JoinNestHerd to symmetrically block Host from migrating onto a Guest's home nest.
+bool host_nest_occupied_by_rival(const net::Vec3& pos)
+{
+    if (!is_host() || !active() || !finite3(pos.x, pos.y, pos.z))
+        return false;
+    void* nh = find_herd_near(pos, 12.0f);
+    for (uint8_t pid = 1; pid < rivals::kMaxPlayers; pid++) {
+        if (!g_nests[pid].assigned)
+            continue;
+        void* gh = game::live(g_nests[pid].herd);
+        if ((nh && gh && gh == nh) || net::dist(g_nests[pid].nest_pos, pos) < 10.0f)
+            return true;
+    }
+    for (const auto& [pkey, sp] : g_saved_players) {
+        (void)pkey;
+        if (!sp.nest.assigned)
+            continue;
+        void* gh = game::live(sp.nest.herd);
+        if ((nh && gh && gh == nh) || net::dist(sp.nest.nest_pos, pos) < 10.0f)
+            return true;
+    }
+    return false;
+}
+
 static void host_assign_nests(bool force_reassign = false)
 {
     if (!is_host() || !active())
@@ -1039,12 +1092,56 @@ static void host_assign_nests(bool force_reassign = false)
     if (!av || !ah)
         return;
 
-    // 1. Record host's home nest (player 0), including species/nest updates after host Creature Editor or migration
+    // 1. Record host's home nest (player 0), including species/nest updates after host Creature Editor or migration.
+    // GD-54 (BUG-1809): symmetrically block Host from evicting an assigned or preserved Guest home nest.
     net::Vec3 hpos{};
     if (!herd_nest_pos(ah, hpos))
         return;
-    game::Key hk = game::species_key(av);
     bool changed = false;
+    if (!force_reassign && g_nests[0].assigned) {
+        bool collides_guest = false;
+        uint8_t collided_pid = 255;
+        for (uint8_t pid = 1; pid < rivals::kMaxPlayers; pid++) {
+            if (!g_nests[pid].assigned)
+                continue;
+            void* gh = game::live(g_nests[pid].herd);
+            if (gh == ah || net::dist(g_nests[pid].nest_pos, hpos) < 10.0f) {
+                collides_guest = true;
+                collided_pid = pid;
+                break;
+            }
+        }
+        if (!collides_guest) {
+            for (const auto& [pkey, sp] : g_saved_players) {
+                (void)pkey;
+                if (!sp.nest.assigned)
+                    continue;
+                void* gh = game::live(sp.nest.herd);
+                if (gh == ah || net::dist(sp.nest.nest_pos, hpos) < 10.0f) {
+                    collides_guest = true;
+                    break;
+                }
+            }
+        }
+        if (collides_guest) {
+            void* prev_ah = game::live(g_nests[0].herd);
+            if (!prev_ah && finite3(g_nests[0].nest_pos.x, g_nests[0].nest_pos.y, g_nests[0].nest_pos.z))
+                prev_ah = find_herd_near(g_nests[0].nest_pos, 10.0f);
+            void* prev_nest = prev_ah && prev_ah != ah ? game::herd_nest(prev_ah) : nullptr;
+            if (prev_nest && a_JoinNestHerd) {
+                cdecl_call<bool>(a_JoinNestHerd, prev_nest);
+                if (H && M)
+                    H->log(M, SK_INFO,
+                           "creature_rivals: blocked Host eviction of %s home nest; reverted Host to previous nest herd %p (GD-54)",
+                           collided_pid != 255 ? ("player " + std::to_string(collided_pid)).c_str() : "preserved player",
+                           prev_ah);
+                ah = game::avatar_herd();
+                if (!ah || !herd_nest_pos(ah, hpos))
+                    return;
+            }
+        }
+    }
+    game::Key hk = game::species_key(av);
     bool host_updated = !g_nests[0].assigned || force_reassign || game::live(g_nests[0].herd) != ah ||
                         (hk.instance != 0 && g_nests[0].species_key[0] != hk.instance) ||
                         net::dist(g_nests[0].nest_pos, hpos) > 5.0f;
@@ -1061,8 +1158,7 @@ static void host_assign_nests(bool force_reassign = false)
         changed = true;
     }
 
-    // 1a. Collision guard: if Host migrated onto a herd assigned to a guest (or preserved for a disconnected guest),
-    // clear that guest's nest so Step 2 immediately reassigns it to a free herd instead of overwriting Host's nest.
+    // 1a. Fallback collision guard (only if Host had no previous nest to revert to, e.g. initial spawn/force_reassign)
     for (uint8_t pid = 1; pid < rivals::kMaxPlayers; pid++) {
         if (!g_nests[pid].assigned)
             continue;
@@ -1070,7 +1166,7 @@ static void host_assign_nests(bool force_reassign = false)
         if (gh == ah || net::dist(g_nests[pid].nest_pos, hpos) < 10.0f) {
             if (H && M)
                 H->log(M, SK_INFO,
-                       "creature_rivals: host avatar herd %p collided with player %u nest; reassigning player %u to a free nest",
+                       "creature_rivals: host avatar herd %p collided with player %u nest (no prior host nest); reassigning player %u",
                        ah, (unsigned)pid, (unsigned)pid);
             g_nests[pid] = PlayerNest{};
             changed = true;
@@ -1083,7 +1179,7 @@ static void host_assign_nests(bool force_reassign = false)
         if (gh == ah || net::dist(sp.nest.nest_pos, hpos) < 10.0f) {
             if (H && M)
                 H->log(M, SK_INFO,
-                       "creature_rivals: host avatar herd %p collided with saved player %s nest; clearing for rejoin reassign",
+                       "creature_rivals: host avatar herd %p collided with saved player %s nest (no prior host nest); clearing for rejoin reassign",
                        ah, pkey.c_str());
             sp.nest = PlayerNest{};
         }
@@ -1340,7 +1436,19 @@ static void host_assign_nests(bool force_reassign = false)
         }
     }
 
-    // 3. Lightweight species swap & R7 non-extinction invariant on already-assigned guest herds
+    // 3. Lightweight species swap & R7 non-extinction invariant on Host (pid 0, GD-29) and assigned guest herds
+    if (ah && readable(ah, 0x220)) {
+        if (field<uint8_t>(ah, 0x85) != 0)
+            field<uint8_t>(ah, 0x85) = 0;
+        if (field<uint8_t>(ah, 0x190) != 0)
+            field<uint8_t>(ah, 0x190) = 0;
+        if (void* ns = game::herd_nest(ah); ns && readable(ns, 0x124) && field<uint8_t>(ns, 0x120) != 0)
+            field<uint8_t>(ns, 0x120) = 0;
+        if (field<int32_t>(ah, 0xF4) < 3)
+            field<int32_t>(ah, 0xF4) = 3;
+        if (void* hsp = game::herd_species(ah))
+            ensure_herd_populated(ah, hsp, 0);
+    }
     for (const auto& p : C.sess->players()) {
         uint8_t pid = p.id;
         if (pid == 0 || !rivals::valid_player(pid) || !g_nests[pid].assigned)
@@ -1880,14 +1988,33 @@ static void mark_species_herds_extinct(uint32_t species_inst, void* creature)
         skg::thiscall<void>(a_HerdSetExtinct, h);
 }
 
+// GD-08 (BUG-1809): grant symmetric predator extinction Influence (+35) and Chronicle (+15) ONCE per wild species.
+static void award_extinct_once(uint8_t killer, uint32_t species_inst)
+{
+    if (!is_host() || !active() || !rivals::valid_player(killer) || species_inst == 0)
+        return;
+    if (!g_tables.claim_extinct_reward(species_inst))
+        return;
+    rivals::grant_influence(killer, kInfPerExtinct, "species extinct");
+    g_inf_earned += (uint32_t)kInfPerExtinct;
+    rivals::add_chronicle_points(killer, rivals::kPtsNpcFaction, "species extinct");
+    if (H && M)
+        H->log(M, SK_INFO, "creature_rivals: player %u extinguished wild species %08X (+%d inf, +%d chronicle, GD-08)",
+               (unsigned)killer, species_inst, (int)kInfPerExtinct, (int)rivals::kPtsNpcFaction);
+}
+
 // Hooked from social.cpp h_RelEvent on host when creature_rivals::active().
 // Returns true if creature_rivals handled/swallowed the event (do NOT call o_RelEvent on host's native table).
 bool handle_host_rel_event(int event, const uint32_t key[3], void* creature, uint8_t actor)
 {
     if (!is_host() || !active() || !key || key[0] == 0)
         return false;
-    // R7: home species of ANY player can NEVER go extinct or suffer wild-table kill events
+    // R7 / GD-29: home species of ANY player can NEVER go extinct or pay kill DNA / wild-table kill events
     if (is_player_home_species(key[0]) && (event == 0 || event == 5 || event == 2)) {
+        if ((event == 0 || event == 5) && H && coop_core::g_home_kill_suppress_count == 0) {
+            coop_core::g_home_kill_suppress_count = 1;
+            coop_core::g_home_kill_suppress_until = H->time_seconds() + 0.5;
+        }
         g_home_extinct_blocked++;
         return true;
     }
@@ -1909,6 +2036,7 @@ bool handle_host_rel_event(int event, const uint32_t key[3], void* creature, uin
             // BUG-1711 (CRE-05): on shared-kill extinction (where Guest dealt earlier kills swallowed from Host's
             // native table and Host dealt the final kill), explicitly update Host's native table and mark herds extinct.
             if (ko.became_extinct) {
+                award_extinct_once(0, key[0]);
                 host_write_player0_entry(key[0]);
                 mark_species_herds_extinct(key[0], creature);
                 for (const auto& p : C.sess->players())
@@ -1941,6 +2069,7 @@ bool handle_host_rel_event(int event, const uint32_t key[3], void* creature, uin
         }
         host_send_rels_to(actor);
         if (ko.became_extinct) {
+            award_extinct_once(actor, key[0]);
             for (const auto& p : C.sess->players())
                 if (p.id != 0)
                     host_send_rels_to(p.id);
@@ -1987,10 +2116,13 @@ bool on_guest_impress(uint8_t player, const uint32_t key[3], void* npc, float dn
     }
     auto res = g_tables.record_impress(player, key, ally_need, friendly_need);
     if (res.changed) {
-        int32_t inf = kInfPerImpress + (res.became_allied ? kInfPerAlly : 0);
-        rivals::grant_influence(player, inf, res.became_allied ? "species allied" : "species impressed");
-        g_inf_earned += (uint32_t)inf;
-        if (res.became_allied) {
+        // GD-08 (BUG-1809): award impress & Ally Influence/Chronicle ONCE per (player, species).
+        int32_t inf = (res.award_impress ? kInfPerImpress : 0) + (res.award_ally ? kInfPerAlly : 0);
+        if (inf > 0) {
+            rivals::grant_influence(player, inf, res.award_ally ? "species allied" : "species impressed");
+            g_inf_earned += (uint32_t)inf;
+        }
+        if (res.award_ally) {
             rivals::add_chronicle_points(player, rivals::kPtsNpcFaction, "species allied");
             // BUG-1557: social.cpp skips a_RelEvent(3) in Creature Rivals so credit the species-ally social bonus here
             history::social_win(player, 25.0f);
@@ -2006,10 +2138,22 @@ void on_host_impress(const uint32_t key[3], bool became_allied)
 {
     if (!is_host() || !active() || !key || key[0] == 0 || is_player_home_species(key[0]))
         return;
-    int32_t inf = kInfPerImpress + (became_allied ? kInfPerAlly : 0);
-    rivals::grant_influence(0, inf, became_allied ? "species allied" : "species impressed");
-    g_inf_earned += (uint32_t)inf;
-    if (became_allied)
+    // GD-08 (BUG-1809): enforce one-time Ally Influence/Chronicle and high-water impress guard on Host too.
+    if (g_tables.has_ever_allied(0, key[0]))
+        return;
+    uint32_t cur_imp = 1;
+    if (auto it = g_tables.by_player[0].find(key[0]); it != g_tables.by_player[0].end() && it->second.impressed > 0)
+        cur_imp = it->second.impressed;
+    else
+        cur_imp = g_tables.max_impressed[0][key[0]] + 1;
+    bool award_imp = g_tables.claim_impress_step(0, key[0], cur_imp);
+    bool award_ally = became_allied && g_tables.claim_ally_reward(0, key[0]);
+    int32_t inf = (award_imp ? kInfPerImpress : 0) + (award_ally ? kInfPerAlly : 0);
+    if (inf > 0) {
+        rivals::grant_influence(0, inf, award_ally ? "species allied" : "species impressed");
+        g_inf_earned += (uint32_t)inf;
+    }
+    if (award_ally)
         rivals::add_chronicle_points(0, rivals::kPtsNpcFaction, "species allied");
 }
 
@@ -2019,8 +2163,8 @@ bool allow_pvp_damage(uint8_t attacker, uint8_t victim, bool is_family)
     if (!active())
         return false;
     TargetKind tk = is_family ? TargetKind::PlayerFamily : TargetKind::PlayerAvatar;
-    bool ff = g_pvp_symmetry_fix ? settings::on(settings::kFriendlyFire) : false;
-    bool ok = allow_creature_damage(true, ff, attacker, victim, tk, rivals::at_war(attacker, victim));
+    // GD-02 (BUG-1808): Creature Rivals PvP is strictly War-gated (ignore friendly_fire).
+    bool ok = allow_creature_damage(true, false, attacker, victim, tk, rivals::at_war(attacker, victim));
     if (ok)
         g_pvp_allowed++;
     else
@@ -2271,13 +2415,13 @@ static void sync_rival_hostility()
     if (!g_pvp_symmetry_fix || !active() || !C.sess)
         return;
     uint8_t me = my_id();
-    bool ff = settings::on(settings::kFriendlyFire);
     uint32_t my_sp = player_species_id(me);
 
     for (uint8_t p = 0; p < rivals::kMaxPlayers; p++) {
         if (p == me || !g_nests[p].assigned)
             continue;
-        int32_t want_rel = resolve_player_pair_relation(me, p, rivals::at_war(me, p), rivals::allied(me, p), ff);
+        // GD-02 (BUG-1808): Creature Rivals pair hostility is strictly War-gated.
+        int32_t want_rel = resolve_player_pair_relation(me, p, rivals::at_war(me, p), rivals::allied(me, p), false);
         bool hostile = is_hostile_rel(want_rel);
         bool allied = is_allied_rel(want_rel);
 
@@ -2398,7 +2542,8 @@ static int SK_CDECL h_CursorKind(void* obj)
         return native;
 
     bool combat_stance = a_AbilityMode && cdecl_call<int>(a_AbilityMode) == 1;
-    bool ff = settings::on(settings::kFriendlyFire);
+    // GD-02 (BUG-1808): ignore friendly_fire in Creature Rivals (strictly War-gated).
+    bool ff = crivals ? false : settings::on(settings::kFriendlyFire);
     bool at_war = crivals && rivals::at_war(me, target_owner);
     int ov = evaluate_pvp_cursor_override(crivals, ff, me, target_owner, kind, at_war, combat_stance, native);
     if (ov >= 0 && ov != native) {
@@ -2421,8 +2566,8 @@ static int SK_THISCALL h_SocialMode(void* c)
             return own_family_social_mode(alive, in_pack, npc::local_posse_count(), npc::local_posse_max());
         }
         if (owner != 255 && owner != me) {
-            if (rivals::at_war(me, owner) || settings::on(settings::kFriendlyFire))
-                return 0; // No social game with a hostile rival or rival's family
+            if (rivals::at_war(me, owner))
+                return 0; // No social game with a War rival or War rival's family (GD-02)
         }
     }
     return o_SocialMode(c);
@@ -2455,8 +2600,8 @@ bool override_relationship(void* a, void* b, int& rel_out)
                 rel_out = 6; // Own family / own species is always allied (BUG-1606)
                 return true;
             }
-            bool ff = g_pvp_symmetry_fix && settings::on(settings::kFriendlyFire);
-            rel_out = resolve_player_pair_relation(pa, pb, rivals::at_war(pa, pb), rivals::allied(pa, pb), ff);
+            // GD-02 (BUG-1808): Creature Rivals player/family relation is strictly War-gated (ignore friendly_fire).
+            rel_out = resolve_player_pair_relation(pa, pb, rivals::at_war(pa, pb), rivals::allied(pa, pb), false);
             return true;
         }
         // Host AI: wild NPC evaluating relation against a guest's puppet uses that guest's own species table!
@@ -2508,7 +2653,9 @@ static void SK_CDECL h_MakeExtinct(void* creature)
     }
     o_MakeExtinct(creature);
     if (is_host() && active() && have_key && !is_player_home_species(key[0]) && !g_tables.is_extinct(key[0])) {
+        uint8_t killer = (actor::current() != actor::kNone && rivals::valid_player(actor::current())) ? actor::current() : 0;
         g_tables.mark_extinct(key);
+        award_extinct_once(killer, key[0]);
         for (const auto& p : C.sess->players())
             if (p.id != 0)
                 host_send_rels_to(p.id);
@@ -2601,41 +2748,90 @@ static bool on_buy_influence(uint8_t actor, int32_t price, int32_t /*gain*/)
     return true;
 }
 
+// GD-53 (BUG-1809): resolve real Creature part role/tier/cost metadata from game DBPF packages for Draft labels.
+static std::map<PartKey, PartLabelMeta> resolve_draft_part_meta(const std::vector<PartKey>& keys)
+{
+    std::map<PartKey, PartLabelMeta> out;
+    std::vector<uint8_t> raw;
+    for (const auto& k : keys) {
+        if ((k.first == 0 && k.second == 0) || out.count(k))
+            continue;
+        uint32_t inst = k.first;
+        uint32_t grp = k.second;
+        if (inst == 0x40626000u && grp != 0x40626000u)
+            std::swap(inst, grp);
+        if (grp == 0)
+            grp = 0x40626000u;
+        raw.clear();
+        partprops::Part pp;
+        if (creations::part_prop_bytes(inst, grp, raw) && partprops::parse(raw.data(), raw.size(), inst, pp)) {
+            PartLabelMeta m{};
+            m.roles = std::move(pp.roles);
+            m.cost = (pp.cost != partprops::kNone && pp.cost > 0) ? pp.cost : -1;
+            for (const auto& [aid, lv] : pp.abil) {
+                (void)aid;
+                if (lv > m.max_ability && lv <= 5)
+                    m.max_ability = lv;
+            }
+            out.emplace(k, std::move(m));
+        }
+    }
+    return out;
+}
+
 static void on_stage_race_end(uint8_t winner)
 {
     if (!is_host() || !active() || !rivals::valid_player(winner))
         return;
     g_race_end_handled = true;
     std::vector<PartKey> winner_parts;
-    std::set<PartKey> baseline;
+    std::vector<std::set<PartKey>> picker_owned;
     if (winner == 0) {
         int u = 0, a = 0;
         uint32_t h = 0;
         parts::census(u, h, a, nullptr, &winner_parts);
-        // Baseline = union of guests' known parts (prefer parts guests lack)
-        for (int p = 1; p < rivals::kMaxPlayers; p++)
-            for (const auto& k : g_guest_prog[p].parts)
-                baseline.insert(k);
+        for (const auto& pl : C.sess->players()) {
+            if (pl.id == 0 || !rivals::valid_player(pl.id))
+                continue;
+            picker_owned.emplace_back(g_guest_prog[pl.id].parts.begin(), g_guest_prog[pl.id].parts.end());
+        }
     } else {
         winner_parts = g_guest_prog[winner].parts;
         std::vector<PartKey> host_parts;
         int u = 0, a = 0;
         uint32_t h = 0;
         if (parts::census(u, h, a, nullptr, &host_parts))
-            baseline.insert(host_parts.begin(), host_parts.end());
-        // BUG-1652: include other guests' (Guest 2/3) parts in the draft baseline when Guest 1 wins.
-        for (int p = 1; p < rivals::kMaxPlayers; p++)
-            if (p != winner)
-                for (const auto& k : g_guest_prog[p].parts)
-                    baseline.insert(k);
+            picker_owned.emplace_back(host_parts.begin(), host_parts.end());
+        for (const auto& pl : C.sess->players()) {
+            if (pl.id == 0 || pl.id == winner || !rivals::valid_player(pl.id))
+                continue;
+            picker_owned.emplace_back(g_guest_prog[pl.id].parts.begin(), g_guest_prog[pl.id].parts.end());
+        }
     }
+    // GD-53 (BUG-1809): exclude parts already owned by ALL pickers; prioritize parts owned by NO picker first.
+    std::set<PartKey> any_picker_owned;
+    std::set<PartKey> all_pickers_owned;
+    bool first_picker = true;
+    for (const auto& s : picker_owned) {
+        any_picker_owned.insert(s.begin(), s.end());
+        if (first_picker) {
+            all_pickers_owned = s;
+            first_picker = false;
+        } else {
+            for (auto it = all_pickers_owned.begin(); it != all_pickers_owned.end();)
+                it = s.count(*it) ? std::next(it) : all_pickers_owned.erase(it);
+        }
+    }
+    auto meta = resolve_draft_part_meta(winner_parts);
     std::vector<rivals::Draft::Item> items;
-    build_creature_draft_items(winner_parts, baseline, items, g_draft_keys);
+    build_creature_draft_items(winner_parts, any_picker_owned, items, g_draft_keys, &meta, ru(), &all_pickers_owned);
     if (items.empty()) {
-        // Fallback placeholder if winner had 0 queryable parts
-        items.push_back({1, 1, "Creature Part Bonus"});
+        // GD-53: skip Draft gracefully instead of offering an empty {0,0} "Creature Part Bonus" placeholder.
         g_draft_keys.clear();
-        g_draft_keys.push_back({0, 0});
+        if (H && M)
+            H->log(M, SK_INFO, "creature_rivals: winner %u has no unowned parts for draft; skipping draft (GD-53)",
+                   (unsigned)winner);
+        return;
     }
     if (rivals::start_draft(winner, items)) {
         if (H && M)
@@ -2655,6 +2851,15 @@ static void on_draft_pick(uint8_t actor, uint32_t item_id, uint8_t /*kind*/, con
         if (parts::unlock_key(pk))
             g_draft_unlocked++;
     } else if (rivals::valid_player(actor)) {
+        // GD-53: skip redundant unlock if picker already owns this part; record unlocked part to prevent duplicates.
+        auto& gp = g_guest_prog[actor].parts;
+        if (std::find(gp.begin(), gp.end(), pk) != gp.end()) {
+            if (H && M)
+                H->log(M, SK_INFO, "creature_rivals: player %u already owns drafted part %08X:%08X (GD-53)",
+                       (unsigned)actor, pk.first, pk.second);
+            return;
+        }
+        gp.push_back(pk);
         DraftApplyMsg dm{kDraftOpUnlockPart, pk.first, pk.second, 0};
         net::Writer w;
         write_draft_apply(w, dm);
@@ -3322,6 +3527,7 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
         else
             host_send_rels_to(pid);
         if (ko.became_extinct) {
+            award_extinct_once(pid, k[0]);
             host_write_player0_entry(k[0]);
             for (const auto& p : C.sess->players())
                 if (p.id != 0)

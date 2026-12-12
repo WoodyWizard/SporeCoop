@@ -1050,4 +1050,200 @@ inline bool is_valid_dip_event_scale(float scale) { return std::isfinite(scale);
 
 inline bool is_valid_dip_snap_counts(size_t rec_count, size_t max_recs = 512) { return rec_count <= max_recs; }
 
+// ---------------- BUG-1814 / BUG-1815 Space Stage Gameplay Design Helpers ----------------
+
+// GD-01 (BUG-1815): Allow "allies" (rival colony mirrors) and "finale" (Core Chronicle hook)
+// whenever Space Rivals is active/wanted, even when the Rivals preset turns space.allies/finale off.
+inline constexpr bool feature_allowed_for_space(bool setting_on, bool is_allies_or_finale, bool space_rivals_wanted)
+{
+    return setting_on || (is_allies_or_finale && space_rivals_wanted);
+}
+
+// GD-20 (BUG-1815): Co-op Space bonuses (disabled-ship rescue, +$2,000 raid bonus, +25% mission cash,
+// free mission/starter tool cloning, synced AOE Repair/Rally Call, and Core fly_to) are Space Together only.
+inline constexpr bool coop_space_bonus_allowed(bool space_rivals_active, bool space_rivals_wanted, bool legacy_rivals)
+{
+    return !space_rivals_active && !space_rivals_wanted && !legacy_rivals;
+}
+
+// GD-19 (BUG-1814): Global per-colony spice demand tracker (prevents per-seller cap bypass and money printing).
+struct ColonyDemandTracker {
+    static constexpr int kDefaultCap = 30;
+    static constexpr double kDefaultWindow = 600.0;
+
+    struct Window {
+        double start = -1e9;
+        int sold = 0;
+    };
+
+    std::map<uint32_t, Window> by_planet;
+
+    void clear() { by_planet.clear(); }
+
+    int left(uint32_t planet, double now, int cap = kDefaultCap, double window = kDefaultWindow) const
+    {
+        if (!planet || cap <= 0)
+            return 0;
+        auto it = by_planet.find(planet);
+        if (it == by_planet.end() || now - it->second.start > window)
+            return cap;
+        return std::max(0, cap - it->second.sold);
+    }
+
+    int take(uint32_t planet, int want, double now, int cap = kDefaultCap, double window = kDefaultWindow)
+    {
+        if (!planet || want <= 0 || cap <= 0)
+            return 0;
+        auto& d = by_planet[planet];
+        if (now - d.start > window)
+            d = {now, 0};
+        int avail = std::max(0, cap - d.sold);
+        int got = std::min(want, avail);
+        d.sold += got;
+        return got;
+    }
+
+    void note(uint32_t planet, int n, double now, double window = kDefaultWindow)
+    {
+        if (!planet || n <= 0)
+            return;
+        auto& d = by_planet[planet];
+        if (now - d.start > window)
+            d = {now, 0};
+        d.sold += n;
+    }
+
+    void undo(uint32_t planet, int n)
+    {
+        if (!planet || n <= 0)
+            return;
+        auto it = by_planet.find(planet);
+        if (it != by_planet.end())
+            it->second.sold = std::max(0, it->second.sold - n);
+    }
+};
+
+// GD-45 (BUG-1814): Empire Rank gates for Space co-op contract tool rewards (BadgeManager_GetRank is 0..10).
+inline constexpr int contract_tool_min_rank(uint32_t hash)
+{
+    switch (hash) {
+    case 0x6DB0189Au: // Laser 2
+    case 0x7B76E38Cu: // Pulse 2
+        return 2;
+    case 0xFC22027Bu: // Proton missile 2
+    case 0x4542380Au: // Shield
+        return 3;
+    case 0x6DB0189Bu: // Laser 3
+    case 0x7B76E38Du: // Pulse 3
+    case 0x44808DE7u: // Cloak
+    case 0x931426A0u: // Atmosphere generator
+        return 4;
+    case 0xFC22027Au: // Proton missile 3
+        return 5;
+    default:
+        return 0;
+    }
+}
+
+inline constexpr bool contract_tool_allowed_for_rank(uint32_t hash, int empire_rank)
+{
+    if (!hash || empire_rank < 0)
+        return false;
+    return empire_rank >= contract_tool_min_rank(hash);
+}
+
+inline constexpr bool contract_accept_allowed(uint8_t state, uint8_t offered_state)
+{
+    return state == offered_state;
+}
+
+// GD-46 (BUG-1814): AOE Repair sync throttle (~7% Max HP/s) and disabled-ship velocity damping.
+constexpr double kAoeRepairCooldownSecs = 1.0;
+constexpr float kAoeRepairHealFrac = 0.07f;
+
+inline constexpr bool aoe_repair_ready(double last_at, double now)
+{
+    return (now - last_at) >= kAoeRepairCooldownSecs;
+}
+
+inline void damp_disabled_ship_pos(const float prev[3], const float cur[3], float out[3], float blend = 0.12f,
+                                   float max_jump = 150.0f)
+{
+    float dx = cur[0] - prev[0];
+    float dy = cur[1] - prev[1];
+    float dz = cur[2] - prev[2];
+    float d2 = dx * dx + dy * dy + dz * dz;
+    if (!std::isfinite(d2) || d2 > max_jump * max_jump) {
+        out[0] = cur[0];
+        out[1] = cur[1];
+        out[2] = cur[2];
+        return;
+    }
+    float b = std::clamp(blend, 0.0f, 1.0f);
+    out[0] = prev[0] + dx * b;
+    out[1] = prev[1] + dy * b;
+    out[2] = prev[2] + dz * b;
+}
+
+// GD-47 & GD-62 (BUG-1814): Galactic Code superweapons & tool gift rank/mode restrictions.
+constexpr uint32_t kToolPlanetBuster = 0x05475298u;    // Planet Buster
+constexpr uint32_t kToolFanaticalFrenzy = 0x1CC65FA3u; // Fanatical Frenzy
+constexpr uint32_t kToolGravitationWave = 0xA43B6F38u; // Gravitation Wave
+constexpr uint32_t kToolStaffOfLife = 0x72E076A7u;     // Staff of Life (genesisdevice)
+constexpr uint32_t kToolMonolith = 0x14A7D231u;        // Monolith
+constexpr uint32_t kToolUberTurret = 0xE4EC3F34u;      // Uber Turret
+constexpr int kSuperweaponGiftMinRank = 5;
+
+inline constexpr bool is_galactic_code_superweapon(uint32_t inst)
+{
+    return inst == kToolPlanetBuster || inst == kToolFanaticalFrenzy || inst == kToolGravitationWave;
+}
+
+inline constexpr bool guest_together_diplo_blocked(bool in_space, bool connected, bool is_host, bool rivals_mode)
+{
+    return in_space && connected && !is_host && !rivals_mode;
+}
+
+inline constexpr bool guest_together_superweapon_blocked(bool in_space, bool connected, bool is_host, bool rivals_mode,
+                                                         uint32_t tool_inst, uint32_t star_owner_pol, uint32_t my_pol)
+{
+    if (!guest_together_diplo_blocked(in_space, connected, is_host, rivals_mode))
+        return false;
+    if (!is_galactic_code_superweapon(tool_inst))
+        return false;
+    return star_owner_pol != 0u && star_owner_pol != 0xFFFFFFFFu && star_owner_pol != my_pol;
+}
+
+inline constexpr bool is_tier3_superweapon_gift(uint32_t inst)
+{
+    return inst == kToolPlanetBuster || inst == kToolMonolith || inst == kToolUberTurret ||
+           inst == kToolFanaticalFrenzy || inst == kToolGravitationWave;
+}
+
+inline bool is_gift_denied_tool(uint32_t inst, bool rivals_mode, int receiver_rank)
+{
+    static constexpr uint32_t kAlwaysDeny[] = {
+        0x957260CEu, // Create Creature (adventures)
+        0x6A913B86u, // Edit Creature (adventures)
+        0xE463F2FCu, 0xBDE7AB7Eu, // Energy Potion (adventures)
+        0xF5B4B113u, 0xB1C81165u, // Repair Potion (adventures)
+        0x1E180798u, // Epicize (adventures)
+        0x45C3D5E9u, // Eradicate (adventures)
+        0x4E71BFA6u, // AOE Repair (adventures)
+        0xF06A8152u, // Defense Missile (NPC ships)
+        0x3AAB4C0Eu, // Place Embassy (archetype ability)
+        0x405DC1DFu, // Zoo Planet (archetype ability)
+        0xCACA744Au, // Global Happiness (archetype ability)
+        0x39D77A0Cu, // Planet Scan (archetype ability)
+    };
+    for (uint32_t d : kAlwaysDeny)
+        if (d == inst)
+            return true;
+    if (inst == kToolStaffOfLife && rivals_mode)
+        return true;
+    if (is_tier3_superweapon_gift(inst) && (rivals_mode || receiver_rank < kSuperweaponGiftMinRank))
+        return true;
+    return false;
+}
+
 } // namespace spacelogic

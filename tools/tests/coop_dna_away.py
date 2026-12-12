@@ -21,6 +21,7 @@ when the host is back.
   SPORE_LANE=7 python3 tools/tests/coop_dna_away.py [--nofix] [--shared]
 """
 import argparse
+import re
 import time
 
 import dna_mode
@@ -75,10 +76,16 @@ def run(host, guest, ck, a):
         time.sleep(1)
     time.sleep(8)
     d1, g1 = dna(host), dna(guest)
-    hs = [ln for ln in host.call('coop.status')['out'].splitlines() if ln.startswith('dna=')]
-    print(f'  dna host {d0} -> {d1}, guest {g0} -> {g1}; host: {hs[0] if hs else ""}')
-    ck(d1 is not None and d0 is not None and abs((d1 - d0) - 18) < 0.6,
-       f'the host\'s game DNA grew by both gains (7 + 11): {d0} -> {d1}')
+    hst = host.call('coop.status')['out']
+    hs = [ln for ln in hst.splitlines() if ln.startswith('dna=')]
+    pm = re.search(r'dna pace: div=(\d+)', hst)
+    div = max(1, int(pm.group(1))) if pm else 1
+    # GD-09 (BUG-1817): returning Host-away solo DNA (11) passes through Host dna_pace_gain (11 / div),
+    # while the earlier away=0 gain (7) was sent unpaced via coop.dna add (g_bypass).
+    want = 7.0 + 11.0 / div
+    print(f'  dna host {d0} -> {d1}, guest {g0} -> {g1} (pace div={div}, want +{want:.1f}); host: {hs[0] if hs else ""}')
+    ck(d1 is not None and d0 is not None and abs((d1 - d0) - want) < 0.6,
+       f'the host\'s game DNA grew by both gains (7 + 11/{div} = {want:.1f}): {d0} -> {d1}')
     dna_mode.party_gain(ck, shared, lambda: dna(guest), d0, d1, g0, 'both gains')
     ck.faults(host=host, guest=guest)
     return ck.result()

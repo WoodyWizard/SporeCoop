@@ -5,6 +5,7 @@
 // busy for a share (game_busy, save_blocker) and the editor-pending flag (BUG-0920). The MSG_VOTE handler is in the
 // session callbacks.
 #include "tribe_editors.h"
+#include "busy_model.h"
 #include "coop_state.h"
 #include "lifecycle.h"
 #include "own_progress.h"
@@ -57,7 +58,6 @@ uint8_t vote_next_stage()
 // species: the vote and the notices say so (until 2026-10-23 a house design "evolved the species")
 bool design_stage(uint32_t m) { return m == modes::kCiv || m == modes::kSpace; }
 void add_beacon(const net::Vec3& p, const std::string& text, double seconds, uint32_t argb);
-bool start_action_vote(const std::string& text, const std::string& done, std::function<void()> action);
 
 // Phase events of the host. The species is shared: when the host comes back from an editor
 // (evolution inside a stage) or starts a new stage, every guest gets the new world at once.
@@ -80,7 +80,11 @@ COOP_FIX("core.vote_drop_editor", "BUG-0234", g_vote_drop_editor_fix, "core: a c
 bool g_own_editor_end_fix = true;
 COOP_FIX("core.own_editor_end", "BUG-0234", g_own_editor_end_fix, "core: a guest's pending own editor ends with the session");
 unsigned g_vote_actions_run; // tests: action votes whose action ran
+unsigned g_vote_rejected;    // GD-66 (BUG-1817): "No / Not yet" or superweapon vetoes received
 unsigned g_votes_dropped;    // tests: votes ended without running their result
+bool g_vote_is_action_remote = false;
+bool g_vote_is_sw_remote = false;
+static uint8_t g_next_vote_initiator = 0; // GD-15 (BUG-1817): initiator pid for next start_action_vote
 bool g_vote_bypass = false;
 CALL_GUARD("coop.vote_bypass", g_vote_bypass); // BUG-1047
 bool g_vote_opened_ui = false; // the vote opened the co-op window: it closes again afterwards
@@ -311,9 +315,16 @@ extern double g_own_editor_due_at, g_own_editor_due_first;
 void broadcast_offer(uint32_t editor, const std::string& text);
 void offer_end(const char* why);
 
-// a vote whose result runs `action` (outside the frame) when everybody is ready or time is up
-bool start_action_vote(const std::string& text, const std::string& done, std::function<void()> action)
+void set_next_vote_initiator(uint8_t pid) { g_next_vote_initiator = pid; }
+bool vote_is_action() { return g_vote.active && (g_vote_action != nullptr || g_vote_is_action_remote); }
+bool vote_is_superweapon() { return g_vote.active && (g_vote_skip_editors || g_vote_is_sw_remote); }
+
+// a vote whose result runs `action` (outside the frame) when everybody is ready (or time is up for non-superweapon votes)
+bool start_action_vote(const std::string& text, const std::string& done, std::function<void()> action, uint8_t initiator)
 {
+    if (initiator == 0 && g_next_vote_initiator != 0)
+        initiator = g_next_vote_initiator;
+    g_next_vote_initiator = 0;
     if (g_vote.active)
         return false;
     g_vote = Vote{true, nullptr, H->time_seconds(), text, 60, 0u, game::mode_id(), modes::current_world()};
@@ -321,9 +332,11 @@ bool start_action_vote(const std::string& text, const std::string& done, std::fu
     g_vote_skip_editors = is_superweapon_vote_text(g_vote.mode, text, done);
     g_vote_action = std::move(action);
     g_vote_done = done;
-    trace::line("vote", "start (action) '%s' players=%d", text.c_str(), (int)g_sess.players().size());
+    trace::line("vote", "start (action) '%s' players=%d initiator=%u sw=%d", text.c_str(), (int)g_sess.players().size(),
+                (unsigned)initiator, (int)g_vote_skip_editors);
+    // GD-15 (BUG-1817): ONLY the initiating player starts Ready (prevents 1-second solo Guest superweapon launch in 2p).
     for (auto& p : g_sess.players())
-        g_ready[p.id] = p.id == 0;
+        g_ready[p.id] = p.id == initiator;
     g_lobby_dirty = true;
     broadcast_vote();
     notice(text + i18n::tr(": press I'm ready (F9)"), -1);
@@ -597,6 +610,10 @@ static bool guest_plays_own_creation();
 // the creature editor for the own creature (EditorRequest + Submit, like ModAPI mods do)
 bool open_own_editor(uint32_t editor_id)
 {
+    if (g_sess.connected() && game::mode_id() == modes::kCreature && revive::down()) {
+        feed(i18n::tr("Cannot enter editor while downed", "Нельзя войти в редактор, пока вы без сознания"));
+        return false;
+    }
     uintptr_t submit = H->sym("Editors::EditorRequest::Submit");
     void* av = game::avatar();
     if (!submit || !av)
@@ -924,11 +941,34 @@ bool SK_THISCALL h_CreatureGameMsg(void* self, uint32_t id, void* data)
             g_own_editor_dna_before = -1.f;
             float delta = (float)left - base;
             if (!cancelled && left >= 0 && delta < -0.5f) {
-                float charge = std::max(delta, -now);
-                game::dna_add_raw(charge); // charge only the actual part cost relative to pre-editor DNA
-                dna_spend_note(charge); // a spend of ours: to the host (BUG-0466)
-                feed(std::string(i18n::tr("your new parts cost ")) + std::to_string((int)std::lround(-charge)) +
+                float avail = std::max(0.f, now);
+                float charge = std::max(delta, -avail);
+                if (charge < 0.f)
+                    game::dna_add_raw(charge); // charge only what is available locally so DNA never goes negative
+                // GD-28 (BUG-1817): in shared-pool mode send the FULL part cost delta (not clamped charge) so any
+                // shortfall from simultaneous editors is carried as g_dna_spend_owed on Host instead of forgiven.
+                if (settings::get(settings::kSharedDna) == 1 && !own_progress::active()) {
+                    dna_spend_note(delta);
+                    dna_spend_resync();
+                } else {
+                    dna_spend_note(charge); // a spend of ours: to the host (BUG-0466)
+                }
+                feed(std::string(i18n::tr("your new parts cost ")) + std::to_string((int)std::lround(-delta)) +
                      i18n::tr(" DNA"));
+            } else if (!cancelled && left >= 0 && delta > 0.5f) {
+                // GD-51 (BUG-1817): part removal/downgrade refund credits spendable DNA without advancing evolution bar.
+                float refund = std::min(delta, 10000.f);
+                game::dna_set_raw(std::min(std::max(0.f, now) + refund, 100000.f));
+                dna_spend_resync();
+                if (g_sess.role() == net::Role::Client && g_sess.connected() && !own_progress::active()) {
+                    net::Writer w;
+                    w.f32(refund);
+                    w.u8(kDnaAddRefund);
+                    g_sess.send_reliable_to(0, net::MSG_DNA_ADD, w);
+                }
+                LOG("own editor refund: +%.0f spendable DNA (now %.0f, GD-51)", refund, game::dna());
+                feed(std::string(i18n::tr("Parts refunded +", "Возврат за детали: +")) +
+                     std::to_string((int)std::lround(refund)) + i18n::tr(" DNA", " ДНК"));
             }
         }
     }
@@ -1063,6 +1103,14 @@ bool SK_CDECL h_Submit(void* req)
         // Each rival opens Outfitter, mating evolution, and design editors independently; stage-advance editors
         // (`req_stage_end`) still go through the normal stage-transition path.
         bool rivals_stage = g_rivals_no_outfitter_vote_fix && rivals::stage_is_rivals(rivals::stage_from_mode(mode));
+        if (mode == modes::kCreature && revive::down()) {
+            // GD-07 (BUG-1817): block downed players from escaping bleed-out by opening an evolution editor.
+            g_evo_flag_refused = true;
+            if (req_stage_end)
+                clear_stage_end_flag(mode, "downed player editor request refused");
+            feed(i18n::tr("Cannot enter editor while downed", "Нельзя войти в редактор, пока вы без сознания"));
+            return false;
+        }
         if (rivals_stage && !req_stage_end) {
             if (g_sess.role() == net::Role::Host) {
                 LOG("evolution: Rivals stage (%s): host in-stage editor %08X opens locally without a vote (BUG-1579)",
@@ -1605,8 +1653,50 @@ void broadcast_vote()
     w.u8((uint8_t)std::max(0, g_vote.left));
     w.str8(g_vote.text);
     w.u32(g_vote.editor);
-    w.u8(0); // flags (BUG-0516)
+    uint8_t flags = 0; // BUG-0516 / GD-15 / GD-66 (older guests ignore unknown flag bits)
+    if (g_vote.active && g_vote_action)
+        flags |= kVoteAction;
+    if (g_vote.active && g_vote_skip_editors)
+        flags |= kVoteSuperweapon;
+    w.u8(flags);
     g_sess.broadcast_reliable(net::MSG_VOTE, w);
+}
+
+// GD-15 & GD-66 (BUG-1817): "No / Not yet" vote response (wire-compatible MSG_READY u8=2).
+// For Civ superweapon action votes, any rejection vetoes and cancels immediately; for normal votes, notifies the lobby.
+void handle_vote_reject(uint8_t from)
+{
+    if (!g_vote.active || g_sess.role() != net::Role::Host)
+        return;
+    g_vote_rejected++;
+    g_ready[from] = false;
+    g_lobby_dirty = true;
+    std::string nm = g_sess.name_of(from);
+    if (nm.empty())
+        nm = "P" + std::to_string(from);
+    if (g_vote_skip_editors) {
+        trace::line("vote", "player %u (%s) vetoed superweapon vote '%s'", (unsigned)from, nm.c_str(), g_vote.text.c_str());
+        notice(nm + i18n::tr(" vetoed the superweapon: cancelled", " наложил(а) вето на супероружие: отменено"), -1);
+        drop_vote("vetoed");
+    } else {
+        trace::line("vote", "player %u (%s) voted Not yet on '%s'", (unsigned)from, nm.c_str(), g_vote.text.c_str());
+        notice(nm + i18n::tr(" voted Not yet", " проголосовал(а) «Не сейчас»"), -1);
+    }
+}
+
+void vote_reject()
+{
+    if (!g_vote.active || !g_sess.connected())
+        return;
+    if (g_sess.role() == net::Role::Client) {
+        g_ready[g_sess.my_id()] = false;
+        net::Writer w;
+        w.u8(2); // GD-66: reject / veto (older hosts treat non-zero as ready, 0.8.8.2+ hosts call handle_vote_reject)
+        g_sess.send_reliable_to(0, net::MSG_READY, w);
+        g_lobby_dirty = true;
+    } else {
+        handle_vote_reject(0);
+    }
 }
 
 // BUG-0516: the host evolves now; every guest may open its own editor of the same id
@@ -1642,6 +1732,10 @@ void offer_take()
     uint32_t id = g_offer_editor;
     if (!id)
         return;
+    if (revive::down()) {
+        feed(i18n::tr("Cannot enter editor while downed", "Нельзя войти в редактор, пока вы без сознания"));
+        return;
+    }
     g_offers_taken++;
     offer_end("taken");
     g_own_editor_due = id;
@@ -1753,13 +1847,17 @@ static bool vote_kick_stuck(uint8_t id, double now)
     if (it == g_remotes.end() || it->second.echo || it->second.buf.empty())
         return false;
     double age = it->second.buf.age(now);
-    if (age < kStuckS)
+    uint32_t m = it->second.buf.latest().mode;
+    // GD-66 (BUG-1817): slow-loading or editing Guests get 120 s grace (matching host_busy::kLongWaitMs)
+    // before stuck-kick fires so they are never kicked and stripped of Rivals Influence during load screens.
+    const double limit =
+        (m == modes::kLoad || m == modes::kEditor || m == modes::kEdit) ? (busy_model::kLongWaitMs / 1000.0) : kStuckS;
+    if (age < limit)
         return false;
     static uint8_t asked_id = 0xFF;
     static double asked_at = -100;
     if (asked_id == id && now - asked_at < 5.0)
         return true; // asked already: the session removes it at its next update
-    uint32_t m = it->second.buf.latest().mode;
     std::string name = g_sess.name_of(id);
     char text[200];
     snprintf(text, sizeof text,
@@ -1867,9 +1965,15 @@ void vote_tick(double now)
     }
     if (all)
         finish_vote("everybody is ready");
-    else if (g_vote.left <= 0)
-        finish_vote("time is up");
-    else if (g_sess.players().size() <= 1)
+    else if (g_vote.left <= 0) {
+        // GD-15 (BUG-1817): Civ superweapon votes fail closed on timeout instead of auto-firing.
+        if (g_vote_skip_editors) {
+            notice(g_vote.text + i18n::tr(": cancelled (time is up)", ": отменено (время вышло)"), -1);
+            drop_vote("time is up");
+        } else {
+            finish_vote("time is up");
+        }
+    } else if (g_sess.players().size() <= 1)
         finish_vote("alone");
     else if (now - g_vote_last_send > 1.0) {
         g_vote_last_send = now;
@@ -2028,6 +2132,13 @@ void own_editor_tick(double now)
         g_own_editor_due = 0;
         return;
     }
+    if (revive::down()) {
+        // GD-07 (BUG-1817): never open the own editor while downed (wait until revived or respawned).
+        if (dt > 0 && dt < 5.0)
+            g_own_editor_due_at += dt;
+        g_own_editor_waits++;
+        return;
+    }
     if (!av || !g_local || now - g_settle_since < 15.0 || now < g_own_editor_hold_until ||
         creations::avatar_swap_settling(now) || // BUG-0318
         world::cinematic_playing() || b || mode_switch_pending() || world::load_queued()) { // a received world loads first (BUG-0157)
@@ -2065,6 +2176,9 @@ SESSION_STATE("core.vote_switch", nullptr,
                   coop_core::g_switch_passed_at = -1000;
                   coop_core::g_switch_go = false;
                   coop_core::g_end_go = false;
+                  coop_core::g_next_vote_initiator = 0;
+                  coop_core::g_vote_is_action_remote = false;
+                  coop_core::g_vote_is_sw_remote = false;
               },
               []() -> size_t {
                   return (coop_core::g_switch_go || coop_core::g_end_go || coop_core::g_switch_passed_at > 0) ? 1 : 0;

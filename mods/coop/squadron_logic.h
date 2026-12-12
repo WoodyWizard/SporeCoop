@@ -265,4 +265,13 @@ inline const char* role_name(FleetRole r)
     }
 }
 
+// GD-46 (BUG-1814): Cap per-player posse escort count in Space Together (3 for 2p, 2 for 3-4p).
+// Returns 0 when uncapped (solo or Space Rivals).
+inline constexpr int max_posse_per_player(bool space_rivals, int player_count)
+{
+    if (space_rivals || player_count < 2)
+        return 0;
+    return player_count == 2 ? 3 : 2;
+}
+
 } // namespace squadron_logic

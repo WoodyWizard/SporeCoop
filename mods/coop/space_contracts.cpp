@@ -50,7 +50,7 @@ enum Reason : uint8_t { R_NONE = 0, R_TIMEOUT = 1, R_EXPIRED = 2, R_LEFT = 3, R_
 const SkHost* H;
 SkMod* M;
 uintptr_t a_SetState, a_PlayerUFOGet, a_GetAllUFOs, a_StartRaid, a_StarMgr, a_PlayerEmpire, a_AddMoney,
-    a_SpaceGame, a_AddItemByKey, a_Context;
+    a_SpaceGame, a_AddItemByKey, a_Context, a_BadgeRank;
 
 template <typename T>
 T& F(void* p, uintptr_t off) { return *(T*)((uint8_t*)p + off); }
@@ -394,11 +394,23 @@ std::string tool_name(uint32_t hash)
     return b;
 }
 
+// GD-45 (BUG-1814): Read local Empire Rank (0..10) from cBadgeManager for rank-gated contract tool rewards.
+int my_empire_rank()
+{
+    if (!spaceext::in_space() || spaceext::away() || !a_SpaceGame || !a_BadgeRank)
+        return -1;
+    void* sg = skg::readable((void*)a_SpaceGame, 4) ? *(void**)a_SpaceGame : nullptr;
+    void* bm = (sg && skg::readable(sg, 0x74)) ? F<void*>(sg, 0x70) : nullptr;
+    if (!bm || !skg::readable(bm, 0xC0))
+        return -1;
+    return thiscall<int>(a_BadgeRank, bm);
+}
+
 template <size_t N>
-uint32_t first_missing(const ToolInfo (&list)[N])
+uint32_t first_missing_for_rank(const ToolInfo (&list)[N], int rank)
 {
     for (auto& t : list)
-        if (!has_tool(t.hash))
+        if (spacelogic::contract_tool_allowed_for_rank(t.hash, rank) && !has_tool(t.hash))
             return t.hash;
     return 0;
 }
@@ -651,21 +663,34 @@ static void on_result_now(uint32_t id, bool ok, uint8_t reason, uint32_t money_,
         say(tr("Contract failed: ", "Контракт провален: ") + reason_text(reason));
         return;
     }
-    (void)type;
     if (g_rewarded == id)
         return;
     g_rewarded = id;
+    // GD-45 (BUG-1814): Compute first_missing per crew member gated by each member's Empire Rank
+    // so Guests still receive missing rank-appropriate tools even if Host already owns them.
+    uint32_t my_tool = tool;
+    if (mine && spaceext::in_space() && inventory() && !spaceext::hold_grants()) {
+        int rank = my_empire_rank();
+        if (tool && spacelogic::contract_tool_allowed_for_rank(tool, rank) && !has_tool(tool))
+            my_tool = tool;
+        else if (type == T_ARMADA)
+            my_tool = first_missing_for_rank(kArmadaTools, rank);
+        else if (type == T_SURVEY)
+            my_tool = first_missing_for_rank(kSurveyTools, rank);
+        else
+            my_tool = 0;
+    }
     // money: one shared budget (the host adds it once, shared.cpp gives it to everybody), in rivals
     // mode every member of the crew gets it
     bool pay = spaceext::rivals() ? mine : host();
     // BUG-0694: outside Space (no empire / no inventory) the reward is owed, paid back in the same Space world
     bool owe_money = g_owed_fix && pay && money_ && (!spaceext::in_space() || !empire());
     // BUG-1415: also while a rejoined guest's own hold is still to come (the restore would take the tool out again)
-    bool owe_tool = g_owed_fix && mine && tool && (!spaceext::in_space() || !inventory() || spaceext::hold_grants());
+    bool owe_tool = g_owed_fix && mine && my_tool && (!spaceext::in_space() || !inventory() || spaceext::hold_grants());
     if (owe_money || owe_tool) {
         OwedReward o;
         o.money = owe_money ? (int)money_ : 0;
-        o.hash = owe_tool ? tool : 0;
+        o.hash = owe_tool ? my_tool : 0;
         o.epoch = spaceext::world_epoch();
         o.what = tr("Contract", "Контракт");
         g_owed.push_back(o);
@@ -676,7 +701,7 @@ static void on_result_now(uint32_t id, bool ok, uint8_t reason, uint32_t money_,
         g_money_got += (int)money_;
     } else if (owe_money)
         g_money_got += (int)money_;
-    bool got_tool = mine && tool && !owe_tool && give_tool(tool);
+    bool got_tool = mine && my_tool && !owe_tool && give_tool(my_tool);
     if (got_tool)
         n_tools++;
     n_rewards++;
@@ -684,9 +709,9 @@ static void on_result_now(uint32_t id, bool ok, uint8_t reason, uint32_t money_,
     if (!spaceext::rivals())
         s += tr(" to the shared budget", " в общий бюджет");
     if (got_tool)
-        s += " + " + tool_name(tool);
+        s += " + " + tool_name(my_tool);
     else if (owe_tool)
-        s += " + " + tool_name(tool) + tr(" (when you are back in space)", " (когда вернётесь в космос)");
+        s += " + " + tool_name(my_tool) + tr(" (when you are back in space)", " (когда вернётесь в космос)");
     else if (mine && tool)
         s += tr(" (the tool is already in your cargo)", " (инструмент у вас уже есть)");
     if (!mine)
@@ -847,13 +872,14 @@ std::string offer(uint8_t type, const std::string& arg)
     c.type = type;
     c.state = S_OFFERED;
     c.deadline = now() + kOfferTime;
+    int rank = my_empire_rank();
     if (type == T_ARMADA) {
         uint32_t pl = armada_planet(arg);
         if (!pl)
             return "no colony of the host for the armada";
         c.targets.push_back({pl & 0xFFFFFF, 0, pl});
         c.money = 25000;
-        c.tool = first_missing(kArmadaTools);
+        c.tool = first_missing_for_rank(kArmadaTools, rank);
         c.waves = 2;
     } else {
         uint32_t from = star_of(my_place());
@@ -863,7 +889,7 @@ std::string offer(uint8_t type, const std::string& arg)
         if (c.targets.empty())
             return "no stars near the host (in the galaxy view?)";
         c.money = 15000;
-        c.tool = first_missing(kSurveyTools);
+        c.tool = first_missing_for_rank(kSurveyTools, rank);
     }
     if (!c.tool)
         c.money *= 2; // every tool of the list is in the cargo already
@@ -890,7 +916,8 @@ double limit_of(uint8_t type)
 
 void accept(uint8_t who)
 {
-    if (!host() || (g.state != S_OFFERED && g.state != S_ACTIVE) || g.has(who))
+    // GD-45 (BUG-1814): Lock accept() once a contract is S_ACTIVE so players cannot join late for free rewards.
+    if (!host() || !spacelogic::contract_accept_allowed(g.state, S_OFFERED) || g.has(who))
         return;
     g.crew.push_back(who);
     if (g.state == S_OFFERED && g.crew.size() >= g.needed) {
@@ -905,7 +932,7 @@ void accept(uint8_t who)
 // the button / `coop.space contracts accept`
 std::string accept_mine()
 {
-    if (g.state != S_OFFERED && g.state != S_ACTIVE)
+    if (!spacelogic::contract_accept_allowed(g.state, S_OFFERED))
         return "no contract to accept";
     if (g.has(spaceext::my_id()))
         return "already in the crew";
@@ -1575,6 +1602,7 @@ bool init(const SkHost* h, SkMod* m)
     a_SpaceGame = S("Simulator::cSimulatorSpaceGame::ptr");
     a_AddItemByKey = S("Simulator::cPlayerInventory::AddItemByKey");
     a_Context = S("SporeCoop::Space_GetCurrentContext");
+    a_BadgeRank = S("SporeCoop::BadgeManager_GetRank"); // GD-45
     g_rng.seed((uint32_t)(h->time_seconds() * 1000) ^ 0xC0B0u);
     spacecoop::set_raid_listener([](void* mission, uint32_t place, int state) {
         if (g_hide_ships)
@@ -1756,7 +1784,7 @@ std::vector<spaceext::Row> rows()
         }
     };
     auto accept_row = [&](spaceext::Row& r) {
-        if (!in && (g.state == S_OFFERED || g.state == S_ACTIVE)) {
+        if (!in && spacelogic::contract_accept_allowed(g.state, S_OFFERED)) {
             r.button = tr("Accept", "Принять");
             r.on_click = [] { accept_mine(); };
         }
@@ -1780,8 +1808,10 @@ std::vector<spaceext::Row> rows()
             snprintf(b, sizeof b, tr(" (accepted, %d more)", " (принят, ещё %d)"), (int)(g.needed - g.crew.size()));
             r1.text += b;
         }
-        r2.text = tr("Reward each: ", "Награда каждому: ") + reward_text(g) + ", " + mmss(g.deadline - t) +
-                  tr(" to accept", " на ответ");
+        const char* rew_lbl = spaceext::rivals()
+                                  ? tr("Reward each: ", "Награда каждому: ")
+                                  : tr("Reward (shared budget): ", "Награда (общий бюджет): ");
+        r2.text = rew_lbl + reward_text(g) + ", " + mmss(g.deadline - t) + tr(" to accept", " на ответ");
         if (g.type == T_ARMADA && !g.targets.empty())
             jump_row(r2, g.targets[0].star);
         v.push_back(std::move(r1));
@@ -1829,7 +1859,9 @@ std::vector<spaceext::Row> rows()
                     n += star_of_player(id) == tg.star;
                 snprintf(b, sizeof b, tr(": crew here %d/%d", ": экипаж здесь %d/%d"), n, (int)g.crew.size());
                 r.text = "  " + star_name(tg.star) + b;
-                jump_row(r, tg.star);
+                // GD-45 (BUG-1814): Remove free instant "Jump there" teleport on Survey contracts; fly under normal drive/fuel.
+                if (tg.star && tg.star != here)
+                    r.text += tr(" (fly there)", " (летите туда)");
             }
             v.push_back(std::move(r));
         }

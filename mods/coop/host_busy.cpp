@@ -76,6 +76,8 @@ constexpr uint32_t kWaitReason = busy_model::kReasonModal; // (counted: balanced
 enum class Hold : uint8_t { None, Time, Cell };
 static Hold g_hold = Hold::None;
 static double g_hold_since; // (coop.status: how long this game waits)
+static bool g_civ_planner_holding = false; // GD-03 (BUG-1817): Host or Guest actively paused for Civ City Planner
+static busy_model::RivalsPlannerBudget g_rivals_planner_budget; // GD-03: 60 s max hold / 30 s cooldown in Civ Rivals
 
 static bool stage_on(int stage)
 {
@@ -199,6 +201,20 @@ static void host_tick(double now)
     }
     g_ann_session = true;
     g_host_now = busy_model::classify(reading(now));
+    // GD-03 (BUG-1817): track whether Host's Civ City Planner is actively holding gameplay
+    // (capped at 60 s / 30 s cooldown in Civ Rivals so Host's competitive Rivals clocks stay synced with Guests).
+    bool host_civ_planner = g_space_planner_fix && g_civ_fix && game::mode_id() == modes::kCiv &&
+                            g_host_now.state == busy_model::State::Editor &&
+                            (g_host_now.why & busy_model::kWhyPlanner) != 0;
+    if (host_civ_planner && rivals::active_in_mode(modes::kCiv))
+        g_civ_planner_holding = g_rivals_planner_budget.step(true, now);
+    else {
+        if (rivals::active_in_mode(modes::kCiv))
+            g_rivals_planner_budget.step(false, now);
+        else
+            g_rivals_planner_budget.reset();
+        g_civ_planner_holding = host_civ_planner;
+    }
     busy_model::Msg m;
     if (g_ann.step(now, g_host_now, game::mode_id(), host_world_crc(), &m)) {
         LOG("host busy: %s (why %04X, mode %08X) told the guests (seq %u, BUG-1142)",
@@ -293,6 +309,10 @@ static void guest_tick(double now)
         if (g_view.heard || g_view.taken)
             g_view.reset();
         g_edge = {};
+        if (!is_host_role) {
+            g_civ_planner_holding = false;
+            g_rivals_planner_budget.reset();
+        }
         return;
     }
     busy_model::Fallback fb;
@@ -312,6 +332,19 @@ static void guest_tick(double now)
     bool civ_planner_wait = g_space_planner_fix && g_civ_fix && g_mode == modes::kCiv && g_view.heard &&
                             g_view.last.mode == modes::kCiv && g_view.last.state == busy_model::State::Editor &&
                             !g_host_away && host_live_civ && in_host_world() && !game::leaving_stage();
+    // GD-03 (BUG-1817): in Civ Rivals, cap Host City Planner pause at 60 s with a 30 s cooldown
+    // so Host cannot freeze Civ Rivals Guests indefinitely.
+    bool planner_capped = false;
+    if (rivals_on && g_mode == modes::kCiv) {
+        civ_planner_wait = g_rivals_planner_budget.step(civ_planner_wait, now, &planner_capped);
+    } else {
+        g_rivals_planner_budget.reset();
+    }
+    g_civ_planner_holding = civ_planner_wait;
+    if (planner_capped) {
+        feed(i18n::tr("Rivals: host City Planner pause limit (60 s) reached; resuming your game",
+                      "Соперники: достигнут лимит паузы Планировщика хоста (60 с); игра продолжается"));
+    }
     // BUG-1670 / BUG-1789 (GAW-03): in Galactic Adventures Play Mode (kScenario), stage_epoch::index_of
     // returns -1; mirror Host's explicit Pause menu / P pause only when both peers are in the same active
     // co-op Play-mode adventure (not Edit Mode, not solo/unmatched GA, and GA co-op play_full enabled).
@@ -430,6 +463,7 @@ uint16_t local_ui_pause_why()
         return 0;
     return busy_model::classify(reading(H->time_seconds())).why;
 }
+bool civ_planner_holding() { return coop_core::g_civ_planner_holding; }
 } // namespace host_busy
 
 // the session's end: what the host told and the guest heard was that session's;
@@ -442,7 +476,10 @@ SESSION_STATE(
         coop_core::g_view.reset();
         coop_core::g_ann.reset();
         coop_core::g_edge = {};
+        coop_core::g_civ_planner_holding = false;
+        coop_core::g_rivals_planner_budget.reset();
     },
     []() -> size_t {
-        return (coop_core::g_view.heard ? 1 : 0) + (coop_core::g_hold != coop_core::Hold::None ? 1 : 0);
+        return (coop_core::g_view.heard ? 1 : 0) + (coop_core::g_hold != coop_core::Hold::None ? 1 : 0) +
+               (coop_core::g_civ_planner_holding ? 1 : 0);
     });

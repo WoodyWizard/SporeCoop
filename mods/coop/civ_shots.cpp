@@ -164,6 +164,9 @@ void guest_sw_fx(net::Reader& r)
         for (void* fc : all_cities()) {
             if (!fc || fc == city || pol_of(fc) == src_pol)
                 continue;
+            // GD-36: skip exempt player capitals & non-War rival cities in global superweapon visual FX replay.
+            if (civ_rivals::is_city_sw_fx_protected(fc, src_pol))
+                continue;
             net::Vec3 fp = city_pos(fc);
             float aim[3] = {fp.x, fp.y, fp.z};
             thiscall<int>(a_FireTool, mgr, tool, (uint8_t*)city + 0x120, (const float*)aim, -1, 0,
@@ -938,12 +941,13 @@ int SK_THISCALL h_VTakeDamage(void* s, float d, uint32_t pol, int t, const void*
                     pol = 0xFFFFFFFFu;
                     g_n.ff_hits++;
                     is_ff_hit = true;
-                    if (role(ap) == 1) {
-                        d *= 1.25f;
-                        g_n.military_hits++;
-                    }
                 }
             }
+        }
+        // GD-58: apply Military Governor +25% vehicle damage bonus to both PvE and FF hits in Together mode.
+        if (!civ_rivals::active() && ap < net::kMaxPlayers && role(ap) == 1 && d > 0.0f) {
+            d = civlogic::vehicle_military_damage(d, false, ap, 1, (uint8_t)net::kMaxPlayers);
+            g_n.military_hits++;
         }
         // WP-D1 (BUG-1473) / BUG-1680: all.party_difficulty applies in Together only, never in Civ Rivals
         if (!is_ff_hit && !civ_rivals::active()) {

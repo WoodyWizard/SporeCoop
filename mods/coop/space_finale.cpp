@@ -401,10 +401,15 @@ COOP_FIX("finale.gift_own_save", "BUG-1415", g_own_save_fix,
 static bool g_reward_held;        // give_reward waited for the hold's restore: given when it is done ...
 static uint32_t g_reward_held_world; // ... in the same Space world (also after the session ended: it was earned)
 static uint32_t g_reward_waits, g_reward_other_save;
+static bool is_rivals_mode()
+{
+    return spacerivals::active() || spacerivals::stage_rivals_wanted() || spaceext::rivals();
+}
+
 static void give_reward(void*)
 {
     g_reward_pending = false;
-    if (!spaceext::in_space() || !player())
+    if (!spaceext::in_space() || !player() || is_rivals_mode())
         return;
     if (spaceext::hold_grants()) { // BUG-1415: not into the hold the restore replaces
         if (!g_reward_held)
@@ -576,6 +581,9 @@ static std::string fly_to_star(uint32_t star, bool enter, uint32_t sys = 0)
 {
     if (!spaceext::in_space())
         return "not in space";
+    if (is_rivals_mode())
+        return spaceext::tr("Core fly-to is disabled in Rivals mode",
+                            "Перелёт к ядру отключён в режиме соперников");
     if (!spacecoop::star_record(star))
         return "no such star";
     if (!has_drive())
@@ -595,6 +603,9 @@ static std::string fly_to_star(uint32_t star, bool enter, uint32_t sys = 0)
 
 static std::string fly_to(uint8_t id)
 {
+    if (is_rivals_mode())
+        return spaceext::tr("Core fly-to is disabled in Rivals mode",
+                            "Перелёт к ядру отключён в режиме соперников");
     if (!spacerivals::can_jump_to_partner(id))
         return spaceext::tr("cannot fly to a rival (allies only in Rivals mode)",
                             "нельзя лететь к сопернику (в режиме соперников только к союзникам)");
@@ -655,7 +666,8 @@ static void on_message(uint8_t kind, uint8_t from, net::Reader& r)
         p.prev = prev;
         p.dist = dist;
         p.t = H->time_seconds();
-        bool can_alert = spacerivals::can_jump_to_partner(from);
+        bool rivals_mode = is_rivals_mode();
+        bool can_alert = !rivals_mode && spacerivals::can_jump_to_partner(from);
         if (zone >= Z_NEAR && !p.told_near && zone != Z_GATE) {
             p.told_near = true;
             if (can_alert)
@@ -672,7 +684,6 @@ static void on_message(uint8_t kind, uint8_t from, net::Reader& r)
         // a partner who entered the core before we joined (or we missed K_REACHED). A guest joins
         // with a copy of the host's save and inherits the host's flag: the host does not count a
         // guest with the flag while it has the flag itself (except in Rivals, where each empire races).
-        bool rivals_mode = spacerivals::stage_rivals_wanted() || spaceext::rivals();
         if ((flags & F_ENTERED) && !p.told_entered && (!has_flag(kFlagEnteredCore) || rivals_mode)) {
             p.told_entered = true;
             g_reached_by[from] = who;
@@ -687,6 +698,8 @@ static void on_message(uint8_t kind, uint8_t from, net::Reader& r)
         return;
     }
     if (kind == K_WAIT) {
+        if (is_rivals_mode())
+            return; // GD-01: no Core wait gate in Space Rivals
         g_peer[from].flags |= F_WAITING;
         if (!has_flag(kFlagEnteredCore) && spacerivals::can_jump_to_partner(from))
             spaceext::notice(who + spaceext::tr(" waits for you at the galactic core: \"Fly to\" on the Space page (F9).",
@@ -775,6 +788,7 @@ static std::vector<spaceext::Row> rows()
         return v;
     using spaceext::tr;
     spaceext::Row head;
+    bool rivals_mode = is_rivals_mode();
     if (g_flags & F_ENTERED || !g_reached_by.empty()) {
         std::vector<std::string> who;
         for (auto& [id, n] : g_reached_by)
@@ -789,7 +803,7 @@ static std::vector<spaceext::Row> rows()
         head.text = tr("Galactic core: close, in Grox space", "Ядро галактики: близко, космос гроксов");
     else {
         // far from the core and nobody near it: no row (the page stays short in normal play)
-        bool close_by = std::any_of(g_peer.begin(), g_peer.end(), [](auto& kv) {
+        bool close_by = !rivals_mode && std::any_of(g_peer.begin(), g_peer.end(), [](auto& kv) {
             return kv.second.zone >= Z_NEAR && spacerivals::can_jump_to_partner(kv.first);
         });
         if (!close_by)
@@ -797,6 +811,8 @@ static std::vector<spaceext::Row> rows()
         head.text = tr("Galactic core: not reached yet", "Ядро галактики: ещё не достигнуто");
     }
     v.push_back(head);
+    if (rivals_mode)
+        return v; // GD-01 / GD-20: no Core wait gate or Core fly-to teleport rows in Space Rivals
     if (g_waiting) {
         spaceext::Row w;
         w.text = std::string(tr("The core waits for: ", "Ядро ждёт: ")) + join(missing());

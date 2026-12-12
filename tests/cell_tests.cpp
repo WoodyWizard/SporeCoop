@@ -780,6 +780,48 @@ int main(int argc, char** argv)
         CHECK(!can_partner_revive(true, false, false, 100.0, 95.0, true));
         CHECK(can_partner_revive(true, false, false, 100.0, 50.0, true));
     }
+    // BUG-1807 (GD-04, GD-25): Cell Together KO timeout cooldown/HP/rescue-range and out-of-combat regen gate
+    {
+        // GD-04: KO timeout respawn cooldown (45 s), respawn HP (3), rescue radius (80 m)
+        CHECK(kKoTimeoutCooldown == 45.0);
+        CHECK(kKoRespawnHp == 3);
+        CHECK(kKoRescueMaxDist == 80.f);
+        CHECK(ko_partner_in_rescue_range(0.f));
+        CHECK(ko_partner_in_rescue_range(30.f));
+        CHECK(ko_partner_in_rescue_range(70.f));
+        CHECK(ko_partner_in_rescue_range(80.f));
+        CHECK(!ko_partner_in_rescue_range(80.1f));
+        CHECK(!ko_partner_in_rescue_range(300.f));
+        CHECK(!ko_partner_in_rescue_range(-1.f));
+        CHECK(!ko_partner_in_rescue_range(NAN));
+        CHECK(!ko_partner_in_rescue_range(INFINITY));
+
+        double rev_cd = ko_next_cooldown_until(100.0, true, true);
+        double to_cd = ko_next_cooldown_until(100.0, false, true);
+        CHECK(std::fabs(rev_cd - 130.0) < 1e-6);
+        CHECK(std::fabs(to_cd - 145.0) < 1e-6);
+        CHECK(ko_on_cooldown(130.0, to_cd, true));
+        CHECK(std::fabs(ko_cooldown_left(130.0, to_cd, true) - 15.0) < 1e-6);
+        CHECK(ko_on_cooldown(144.9, to_cd, true));
+        CHECK(!ko_on_cooldown(145.0, to_cd, true));
+        CHECK(ko_next_cooldown_until(100.0, false, false) == 0.0);
+        CHECK(ko_next_cooldown_until(100.0, true, false) == 0.0);
+        CHECK(ko_next_cooldown_until(NAN, false, true) == 0.0);
+
+        // GD-25: proximity regen requires >= 5 s out of combat since last damage taken and partner within 8 m
+        CHECK(kRegenCombatCooldown == 5.0);
+        CHECK(kRegenRadius == 8.f);
+        CHECK(regen_combat_ready(10.0, -100.0));
+        CHECK(regen_combat_ready(10.0, 0.0));
+        CHECK(!regen_combat_ready(10.0, 10.0));
+        CHECK(!regen_combat_ready(12.5, 10.0));
+        CHECK(!regen_combat_ready(14.99, 10.0));
+        CHECK(regen_combat_ready(15.0, 10.0));
+        CHECK(regen_combat_ready(25.0, 10.0));
+        CHECK(regen_combat_ready(8.0, 10.0));    // clock jump backwards does not lock regen
+        CHECK(!regen_combat_ready(NAN, 10.0));
+        CHECK(regen_combat_ready(10.0, NAN));
+    }
     if (g_fail) {
         printf("cell_tests: %d FAILED\n", g_fail);
         return 1;

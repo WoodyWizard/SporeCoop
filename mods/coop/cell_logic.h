@@ -168,9 +168,14 @@ inline bool ko_victim_swallow_block(bool fix, bool in_cell, uint32_t kind, bool 
     return fix && in_cell && (kind == 9u || kind == 10u) && victim_is_avatar && !att_is_puppet;
 }
 
-// BUG-1631: per-player knockout cooldown after being revived in Cell Together mode so players standing
-// side by side cannot chain infinite revives while face-tanking predators.
+// BUG-1631 / BUG-1807 (GD-04): per-player knockout cooldown after being revived (30 s) or timing out
+// into a small respawn (45 s) in Cell Together mode so players cannot chain infinite revives or free
+// timeout respawns; timeout respawns at half HP (3) and triggering KO requires a standing partner
+// within kKoRescueMaxDist (80 m) to prevent cross-pool rescue teleports.
 constexpr double kKoCooldown = 30.0;
+constexpr double kKoTimeoutCooldown = 45.0;
+constexpr int kKoRespawnHp = 3;
+constexpr float kKoRescueMaxDist = 80.f;
 inline bool ko_on_cooldown(double now, double cd_until, bool fix)
 {
     return fix && std::isfinite(now) && std::isfinite(cd_until) && cd_until > 0.0 && now < cd_until;
@@ -178,6 +183,30 @@ inline bool ko_on_cooldown(double now, double cd_until, bool fix)
 inline double ko_cooldown_left(double now, double cd_until, bool fix)
 {
     return ko_on_cooldown(now, cd_until, fix) ? (cd_until - now) : 0.0;
+}
+inline bool ko_partner_in_rescue_range(float dist)
+{
+    return std::isfinite(dist) && dist >= 0.f && dist <= kKoRescueMaxDist;
+}
+inline double ko_next_cooldown_until(double now, bool revived, bool fix)
+{
+    if (!fix || !std::isfinite(now))
+        return 0.0;
+    return now + (revived ? kKoCooldown : kKoTimeoutCooldown);
+}
+
+// BUG-1807 (GD-25): Cell proximity regeneration requires being out of combat for at least 5 s
+// since the last damage taken and a standing helper partner within 8 m (tightened from 12 m).
+constexpr double kRegenCombatCooldown = 5.0;
+constexpr float kRegenRadius = 8.f;
+inline bool regen_combat_ready(double now, double last_hurt_at)
+{
+    if (!std::isfinite(now))
+        return false;
+    if (!std::isfinite(last_hurt_at) || last_hurt_at <= 0.0)
+        return true;
+    double since = now - last_hurt_at;
+    return since < 0.0 || since >= kRegenCombatCooldown;
 }
 
 // BUG-1685: exclude knocked-out partners, War enemies, and recent friendly-fire attackers from acting

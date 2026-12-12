@@ -25,6 +25,7 @@
 #include "own_world.h"
 #include "player_life.h"
 #include "rivals.h"
+#include "space_allies.h"
 #include "space_ext.h"
 #include "space_logic.h"
 #include "space_map.h"
@@ -84,7 +85,7 @@ static bool readable(const void* p, size_t n) { return p && !IsBadReadPtr(p, n);
 static uintptr_t a_StarMgr, a_GetEmpire, a_RequirePlanets, a_GetPlanets, a_PlayerEmpire, a_PlayerEmpireID,
     a_ActivePlanetRec, a_ActiveStarRec, a_AddMoney, a_AddStar, a_AddPlanet, a_SetHomePlanet, a_PlanetTech,
     a_FillPlanet, a_GameAlloc, a_CityName, a_CityCtor, a_AddCityData, a_Context, a_SpacePlayerData, a_SpaceGame,
-    a_PlayerUFOGet, a_RelMgr, a_ApplyRel, a_CalcRel, a_MakeContact, a_ToolMgr, a_GetTool, a_AddItemByKey,
+    a_PlayerUFOGet, a_RelMgr, a_ApplyRel, a_CalcRel, a_ToolMgr, a_GetTool, a_AddItemByKey,
     a_OnUseTool, a_DestroyPlanet, a_CaptureSystem, a_TransferStar, a_SetCaptureProgress, a_DestroyCity, a_NounMgr,
     a_NearRebuild, a_NearVt, a_GetAllCities, a_GetAllVehicles, a_DestroyInstance, a_VehicleRemove,
     a_CityChangeOwner, a_CitySetPlayerOwned, a_CivByPol, a_CombatantSetHealth, a_MissionMgr, a_SetFlightSchool,
@@ -158,10 +159,29 @@ static std::set<uint32_t> g_applied_draft_seqs;
 static DraftPayoutTracker g_draft_payout_tracker;
 static bool g_draft_money_pending = false;
 static std::map<uint32_t, double> g_inf_earn_cd;
-static std::map<uint8_t, double> g_inf_earn_peer_cd;
+static std::map<uint64_t, double> g_inf_earn_peer_cd; // (peer << 32) | npc_pol (GD-23: 60s per peer+npc)
 static std::map<uint8_t, uint32_t> g_peer_share_serial;
 static std::map<uint8_t, int32_t> g_guest_money;
+static std::map<uint8_t, int32_t> g_guest_inf_debt; // host: remaining unpaid Space Influence debt per guest (GD-23)
+static int32_t g_inf_money_debt = 0;                // guest: unpaid local Space Influence debt (GD-23)
+static uint32_t g_inf_money_debt_epoch = 0;
 static double g_last_trickle = 0.0;
+
+// GD-22: Queued off-planet War colony losses (applied safely when not landed on that star).
+struct PendingColonyLoss {
+    uint32_t star_id = 0;
+    uint32_t planet_id = 0;
+    uint8_t winner_id = 0;
+    uint32_t epoch = 0;
+};
+static std::vector<PendingColonyLoss> g_pending_colony_losses;
+static bool g_colony_loss_pending = false;
+
+// GD-43: Space Chronicle scoring hooks (colonies +10 capped at 10, allies +20 once/NPC, war capture +40).
+static SpaceChronicleTracker g_chronicle_tracker;
+static std::set<uint32_t> g_seen_allied_npcs;
+static bool g_allied_npcs_seeded = false;
+static double g_next_chronicle_scan = 0.0;
 
 // Race stats & Chronicle Finale
 static std::map<uint8_t, SpaceRaceStats> g_race_stats;
@@ -181,15 +201,21 @@ PLAYER_STATE(
         g_emig_by_id.erase(id);
         g_guest_civ_cities.erase(id);
         g_guest_money.erase(id);
+        g_guest_inf_debt.erase(id);
         g_race_stats.erase(id);
         g_peer_share_serial.erase(id);
-        g_inf_earn_peer_cd.erase(id);
+        for (auto it = g_inf_earn_peer_cd.begin(); it != g_inf_earn_peer_cd.end();)
+            it = ((it->first >> 32) == id) ? g_inf_earn_peer_cd.erase(it) : std::next(it);
         g_draft_payout_tracker.on_leave(id);
         g_homes.mark_offline(id);
     },
     [](uint8_t id) -> size_t {
+        size_t cd_cnt = 0;
+        for (const auto& [k, _] : g_inf_earn_peer_cd)
+            if ((k >> 32) == id)
+                cd_cnt++;
         return g_emig_by_id.count(id) + g_guest_civ_cities.count(id) + g_guest_money.count(id) +
-               g_race_stats.count(id) + g_peer_share_serial.count(id) + g_inf_earn_peer_cd.count(id) +
+               g_guest_inf_debt.count(id) + g_race_stats.count(id) + g_peer_share_serial.count(id) + cd_cnt +
                g_draft_payout_tracker.inflight.count(id);
     });
 
@@ -455,31 +481,82 @@ static void walk_map(void* map, Fn fn)
     }
 }
 
-static uint16_t count_allied_npcs()
+static uint8_t find_mirror_owner_id(uint32_t pol)
 {
+    if (!pol || pol == 0xFFFFFFFFu)
+        return 0xFF;
+    for (uint8_t pid = 0; pid < rivals::kMaxPlayers; pid++)
+        if (spaceallies::mirror_pol_of(pid) == pol)
+            return pid;
+    return 0xFF;
+}
+
+// GD-23: True when this player has already met/contacted npc_pol (has a relationship record or cPlayer+0x11D8 met/contacted flag).
+static bool is_npc_met(uint32_t npc_pol)
+{
+    if (!is_npc_empire_pol(npc_pol))
+        return false;
+    uint32_t me = my_pol();
+    if (me == 0xFFFFFFFFu)
+        return false;
+    bool met = false;
+    if (void* rm = rel_mgr()) {
+        walk_map((uint8_t*)rm + 0x24, [&](void* node) {
+            if (met)
+                return;
+            uint32_t a = F<uint32_t>(node, 0x10);
+            uint32_t b = F<uint32_t>(node, 0x14);
+            if ((a == me && b == npc_pol) || (b == me && a == npc_pol))
+                met = true;
+        });
+    }
+    if (met)
+        return true;
+    if (void* nm = a_NounMgr ? cdecl_call<void*>(a_NounMgr) : nullptr) {
+        void* pl = readable(nm, 0x78) ? F<void*>(nm, 0x74) : nullptr;
+        if (pl && readable((uint8_t*)pl + 0x11D8, 8)) {
+            uint32_t* b = F<uint32_t*>(pl, 0x11D8);
+            uint32_t* e = F<uint32_t*>(pl, 0x11DC);
+            if (b && e > b && e - b <= 40000 && readable(b, (size_t)(e - b) * 4)) {
+                for (uint32_t* q = b; q + 1 < e; q += 2) {
+                    if (q[0] == npc_pol && (q[1] & 0x22u))
+                        return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static std::vector<uint32_t> allied_npc_pols()
+{
+    std::vector<uint32_t> out;
     void* rm = rel_mgr();
     uint32_t me = my_pol();
     if (!rm || me == 0xFFFFFFFFu)
-        return 0;
-    uint16_t allies = 0;
+        return out;
     walk_map((uint8_t*)rm + 0x24, [&](void* node) {
         uint32_t a = F<uint32_t>(node, 0x10);
         uint32_t b = F<uint32_t>(node, 0x14);
         uint32_t npc = a == me ? b : (b == me ? a : 0);
         if (!npc || !is_npc_empire_pol(npc))
             return;
-        uint32_t flags = F<uint32_t>(node, 0x1C);
-        if (flags & 2u) // bit 1 = alliance
-            allies++;
+        if (F<uint32_t>(node, 0x1C) & 2u)
+            out.push_back(npc);
     });
-    return allies;
+    return out;
 }
 
-static float calc_dist_to_core()
+static uint16_t count_allied_npcs()
+{
+    return (uint16_t)allied_npc_pols().size();
+}
+
+static bool find_core_star_pos(float& cx, float& cy)
 {
     void* sm = star_mgr();
     if (!sm)
-        return 0.0f;
+        return false;
     void* core = g_core_star_id ? spacecoop::star_record(g_core_star_id) : nullptr;
     double now = now_s();
     if (!core && now >= g_core_scan_next) {
@@ -504,8 +581,17 @@ static float calc_dist_to_core()
             }
         }
     }
-    float cx = core && readable(core, 0x48) ? F<float>(core, 0x3C) : 0.0f;
-    float cy = core && readable(core, 0x48) ? F<float>(core, 0x40) : 0.0f;
+    if (!core || !readable(core, 0x48))
+        return false;
+    cx = F<float>(core, 0x3C);
+    cy = F<float>(core, 0x40);
+    return std::isfinite(cx) && std::isfinite(cy);
+}
+
+static float calc_dist_to_core()
+{
+    float cx = 0.0f, cy = 0.0f;
+    find_core_star_pos(cx, cy);
     float px = 0.0f, py = 0.0f;
     bool have_pos = false;
     if (context() == 2 && a_PlayerUFOGet) {
@@ -644,6 +730,23 @@ static bool SK_THISCALL h_OnUseTool(void* mgr, void* tool, const float* aim_pos,
             emit_prot_notice(inst, inst == kToolFanaticalFrenzy);
             return false;
         }
+    } else if (!active() && !stage_rivals_wanted() && !spaceext::rivals() && inst) {
+        // GD-47 (BUG-1814): In Space Together, block Guest Galactic Code superweapons on other empires' planets.
+        uint32_t ap = active_planet_id();
+        void* sr = ap ? spacecoop::star_record(ap & 0xFFFFFFu) : nullptr;
+        uint32_t star_owner = (sr && readable(sr, 0x58)) ? F<uint32_t>(sr, 0x54) : 0xFFFFFFFFu;
+        if (spacelogic::guest_together_superweapon_blocked(spaceext::in_space(), spaceext::connected(),
+                                                           spaceext::is_host(), false, inst, star_owner, my_pol())) {
+            static double last_gc_notice = -100.0;
+            double now = now_s();
+            if (now - last_gc_notice > 2.0) {
+                last_gc_notice = now;
+                spaceext::notice(spaceext::tr(
+                    "Only the host can declare war, break alliances, or use Galactic Code superweapons in Together mode",
+                    "Только хозяин может объявлять войну, разрывать союзы и применять супероружие Галактического кодекса в режиме «Вместе»"));
+            }
+            return false;
+        }
     }
     int spice_before = -1;
     void* inv_for_hint = nullptr;
@@ -680,15 +783,37 @@ static void SK_THISCALL h_DestroyPlanet(void* self)
     o_DestroyPlanet(self);
 }
 
+static void queue_lost_colony(uint32_t star_id, uint32_t planet_id, uint8_t winner_id);
+static void relay_war_colony_capture(uint32_t star_id, uint32_t planet_id, uint8_t loser_id, uint8_t winner_id);
+
+static uint32_t first_tech5_planet_on(void* star)
+{
+    for (void* pr : planets_of(star)) {
+        if (readable(pr, 0x198) && F<uint32_t>(pr, 0x194) == 5u)
+            return F<uint32_t>(pr, 0x184);
+    }
+    return 0u;
+}
+
 static void __cdecl h_CaptureSystem(void* star, uint32_t new_pol)
 {
     uint32_t cur_owner = readable(star, 0x74) ? F<uint32_t>(star, 0x54) : 0u;
+    uint32_t sid = readable(star, 0x74) ? F<uint32_t>(star, 0x70) : 0u;
+    uint8_t loser_id = active() ? find_mirror_owner_id(cur_owner) : 0xFF;
+    uint32_t cap_planet = (loser_id != 0xFF && star) ? first_tech5_planet_on(star) : 0u;
     if (g_space_rivals_fix && rivals::stage_is_rivals(rivals::Stage::Space) && readable(star, 0x74)) {
-        uint32_t sid = F<uint32_t>(star, 0x70);
+        uint8_t home_owner = 0xFF;
+        bool prot_star = g_homes.is_protected_star(sid, &home_owner);
+        // GD-21: Scope homeworld immunity strictly to rival player attackers so PvE Grox/NPCs/pirates work.
+        bool is_rival_att = is_rival_homeworld_attacker(
+            home_owner, spaceext::my_id(), new_pol, my_pol(), spaceext::allies_mirror_pol(new_pol),
+            spaceext::applying_remote_action());
+        if (new_pol == 0xFFFFFFFFu && home_owner != spaceext::my_id() && !g_emigrating_guard)
+            is_rival_att = true;
         bool block = g_r7_guard_fix
-                         ? r7_should_block_star_transfer(g_homes.is_protected_star(sid), g_emigrating_guard,
-                                                         world::cinematic_playing(), cur_owner, new_pol)
-                         : g_homes.should_block_capture(sid, 0, g_emigrating_guard);
+                         ? r7_should_block_star_transfer(prot_star, g_emigrating_guard,
+                                                         world::cinematic_playing(), cur_owner, new_pol, is_rival_att)
+                         : (is_rival_att && g_homes.should_block_capture(sid, 0, g_emigrating_guard));
         if (block) {
             g_capture_blocked++;
             emit_prot_notice(0, true);
@@ -701,17 +826,33 @@ static void __cdecl h_CaptureSystem(void* star, uint32_t new_pol)
     o_CaptureSystem(star, new_pol);
     spaceext::star_transfer_internal_push(false);
     spaceext::star_transfer_post(star, cur_owner, new_pol, 1);
+    if (active() && readable(star, 0x74) && loser_id != 0xFF) {
+        uint32_t after = F<uint32_t>(star, 0x54);
+        uint8_t me = spaceext::my_id();
+        if (should_relay_war_colony_capture(true, g_homes.is_protected_star(sid), rivals::at_war(me, loser_id),
+                                            after == my_pol() && cur_owner != my_pol(), loser_id, me))
+            relay_war_colony_capture(sid, cap_planet, loser_id, me);
+    }
 }
 
 static void __cdecl h_TransferStar(void* star, uint32_t new_pol)
 {
     uint32_t cur_owner = readable(star, 0x74) ? F<uint32_t>(star, 0x54) : 0u;
+    uint32_t sid = readable(star, 0x74) ? F<uint32_t>(star, 0x70) : 0u;
+    uint8_t loser_id = active() ? find_mirror_owner_id(cur_owner) : 0xFF;
+    uint32_t cap_planet = (loser_id != 0xFF && star) ? first_tech5_planet_on(star) : 0u;
     if (g_space_rivals_fix && rivals::stage_is_rivals(rivals::Stage::Space) && readable(star, 0x74)) {
-        uint32_t sid = F<uint32_t>(star, 0x70);
+        uint8_t home_owner = 0xFF;
+        bool prot_star = g_homes.is_protected_star(sid, &home_owner);
+        bool is_rival_att = is_rival_homeworld_attacker(
+            home_owner, spaceext::my_id(), new_pol, my_pol(), spaceext::allies_mirror_pol(new_pol),
+            spaceext::applying_remote_action());
+        if (new_pol == 0xFFFFFFFFu && home_owner != spaceext::my_id() && !g_emigrating_guard)
+            is_rival_att = true;
         bool block = g_r7_guard_fix
-                         ? r7_should_block_star_transfer(g_homes.is_protected_star(sid), g_emigrating_guard,
-                                                         world::cinematic_playing(), cur_owner, new_pol)
-                         : g_homes.should_block_capture(sid, 0, g_emigrating_guard);
+                         ? r7_should_block_star_transfer(prot_star, g_emigrating_guard,
+                                                         world::cinematic_playing(), cur_owner, new_pol, is_rival_att)
+                         : (is_rival_att && g_homes.should_block_capture(sid, 0, g_emigrating_guard));
         if (block) {
             g_capture_blocked++;
             emit_prot_notice(0, true);
@@ -722,6 +863,13 @@ static void __cdecl h_TransferStar(void* star, uint32_t new_pol)
         return;
     o_TransferStar(star, new_pol);
     spaceext::star_transfer_post(star, cur_owner, new_pol, 0);
+    if (active() && readable(star, 0x74) && loser_id != 0xFF) {
+        uint32_t after = F<uint32_t>(star, 0x54);
+        uint8_t me = spaceext::my_id();
+        if (should_relay_war_colony_capture(true, g_homes.is_protected_star(sid), rivals::at_war(me, loser_id),
+                                            after == my_pol() && cur_owner != my_pol(), loser_id, me))
+            relay_war_colony_capture(sid, cap_planet, loser_id, me);
+    }
 }
 
 static void SK_THISCALL h_SetCaptureProgress(void* city, uint32_t pol, float pct)
@@ -729,10 +877,15 @@ static void SK_THISCALL h_SetCaptureProgress(void* city, uint32_t pol, float pct
     if (active() && pct > 0.0f && pol != 0xFFFFFFFFu) {
         uint32_t ap = active_planet_id();
         uint32_t city_pol = readable(city, 0x34) ? F<uint32_t>(city, 0x30) : 0;
+        uint8_t home_owner = 0xFF;
+        bool prot_pl = g_homes.is_protected_planet(ap, &home_owner);
+        bool is_rival_att = is_rival_homeworld_attacker(
+            home_owner, spaceext::my_id(), pol, my_pol(), spaceext::allies_mirror_pol(pol),
+            spaceext::applying_remote_action());
         bool block = g_r7_guard_fix
-                         ? r7_should_block_city_capture(g_homes.is_protected_planet(ap), world::cinematic_playing(),
-                                                        city_pol, pol, pct)
-                         : g_homes.is_protected_planet(ap);
+                         ? r7_should_block_city_capture(prot_pl, world::cinematic_playing(),
+                                                        city_pol, pol, pct, is_rival_att)
+                         : (prot_pl && is_rival_att);
         if (block) {
             g_capture_blocked++;
             emit_prot_notice(0, true);
@@ -747,7 +900,12 @@ static void SK_THISCALL h_DestroyCity(void* self, void* city, uint32_t attacker_
 {
     if (active()) {
         uint32_t ap = active_planet_id();
-        if (g_homes.is_protected_planet(ap)) {
+        uint8_t home_owner = 0xFF;
+        bool prot_pl = g_homes.is_protected_planet(ap, &home_owner);
+        bool is_rival_att = is_rival_homeworld_attacker(
+            home_owner, spaceext::my_id(), attacker_pol, my_pol(), spaceext::allies_mirror_pol(attacker_pol),
+            spaceext::applying_remote_action());
+        if (r7_should_block_destroy_city(prot_pl, is_rival_att)) {
             if (g_r7_guard_fix)
                 restore_protected_city_hp(city);
             g_capture_blocked++;
@@ -787,6 +945,7 @@ static void send_emig_msg(uint8_t target, EmigKind kind, const EmigrationRecord&
     w.u16(r.target_cities);
     write_str64(w, r.old_planet_name);
     write_str64(w, r.new_planet_name);
+    w.u8(r.colony_pack_granted ? 1u : 0u); // GD-48: optional trailing byte (0.8.6..0.8.8.1 wire compatible)
     if (target == 255)
         rivals::broadcast_faction(rivals::Stage::Space, wire::rivals_faction::SK_EMIGRATE, w);
     else
@@ -858,6 +1017,14 @@ static bool host_pick_emigration_for(uint8_t guest_id, EmigrationRecord& out)
     ref.atmo = F<float>(orig_rec, 0xB0);
     ref.temp = F<float>(orig_rec, 0xB4);
     ref.water = F<float>(orig_rec, 0xB8);
+    ref.spice_id = readable(orig_rec, 0x19C) ? F<uint32_t>(orig_rec, 0x198) : kSpiceRed;
+    if (ref.spice_id == 0u)
+        ref.spice_id = kSpiceRed;
+    float cx = 0.0f, cy = 0.0f;
+    bool have_core = find_core_star_pos(cx, cy);
+    float* hp = &F<float>(orig_star, 0x3C);
+    if (have_core)
+        ref.dist_to_core = std::sqrt((hp[0] - cx) * (hp[0] - cx) + (hp[1] - cy) * (hp[1] - cy));
     uint16_t orig_cities = count_cities_on(orig_rec, my_pol());
     ref.cities = orig_cities > 0 ? clamp_emig_cities(orig_cities) : kDefaultEmigCities;
     if (auto it = g_guest_civ_cities.find(guest_id); it != g_guest_civ_cities.end())
@@ -872,12 +1039,12 @@ static bool host_pick_emigration_for(uint8_t guest_id, EmigrationRecord& out)
         if (r.valid())
             reserved.insert(r.new_home_star);
 
-    // Collect nearby unowned normal stars sorted by proximity to preferred distance band
-    float* hp = &F<float>(orig_star, 0x3C);
+    // Collect nearby unowned normal stars sorted by preferred distance band + Galactic Core radial parity (GD-48)
     float pref_d = preferred_emigration_distance(rivals::base_distance());
     struct StarCand {
         float sort_key;
         float dist;
+        float dist_to_core;
         void* star;
     };
     std::vector<StarCand> stars;
@@ -910,7 +1077,10 @@ static bool host_pick_emigration_for(uint8_t guest_id, EmigrationRecord& out)
                     float d = std::sqrt(dx * dx + dy * dy + dz * dz);
                     if (d < 0.5f || d > 180.0f)
                         continue;
-                    stars.push_back({std::fabs(d - pref_d), d, st});
+                    float sc_core = have_core ? std::sqrt((p[0] - cx) * (p[0] - cx) + (p[1] - cy) * (p[1] - cy)) : 0.0f;
+                    float sort_k = std::fabs(d - pref_d) +
+                                   (have_core ? std::fabs(sc_core - ref.dist_to_core) * 2.0f : 0.0f);
+                    stars.push_back({sort_k, d, sc_core, st});
                 }
             }
         }
@@ -938,6 +1108,8 @@ static bool host_pick_emigration_for(uint8_t guest_id, EmigrationRecord& out)
             cp.star_owned = F<uint32_t>(st, 0x54) != 0xFFFFFFFFu;
             cp.star_is_home = (F<uint32_t>(st, 0x5C) & 7u) != 0;
             cp.dist_from_host = stars[i].dist;
+            cp.dist_to_core = stars[i].dist_to_core;
+            cp.spice_id = F<uint32_t>(pr, 0x198);
             cp.atmo = F<float>(pr, 0xB0);
             cp.temp = F<float>(pr, 0xB4);
             cp.water = F<float>(pr, 0xB8);
@@ -1270,7 +1442,7 @@ static void apply_emig_unlocks()
         g_emig_unlock_fix, active(), spaceext::is_host(), g_emig_sm.home_created, spaceext::hold_grants(),
         mm != nullptr, inv != nullptr, first_comm, flight_school, mission201, has_interplanetary, has_interstellar,
         has_scan, has_laser, has_abduct, has_drop_cargo, has_health, has_energy, has_colony,
-        g_emig_colony_pack_epoch == epoch);
+        g_my_emig.colony_pack_granted || g_emig_colony_pack_epoch == epoch);
     if (!plan.any()) {
         if (mm && inv && !spaceext::hold_grants())
             g_emig_unlock_epoch = epoch;
@@ -1317,9 +1489,17 @@ static void apply_emig_unlocks()
             applied++;
         if (plan.grant_place_colony && sr_grant_tool(inv, kToolPlaceColony)) {
             g_emig_colony_pack_epoch = epoch;
+            if (!g_my_emig.colony_pack_granted) {
+                g_my_emig.colony_pack_granted = true;
+                send_emig_msg(0, EMIG_ACK, g_my_emig);
+            }
             applied++;
         } else if (has_colony) {
             g_emig_colony_pack_epoch = epoch;
+            if (!g_my_emig.colony_pack_granted) {
+                g_my_emig.colony_pack_granted = true;
+                send_emig_msg(0, EMIG_ACK, g_my_emig);
+            }
         }
         if (mm)
             g_emig_unlock_epoch = epoch;
@@ -1827,6 +2007,111 @@ static void apply_guest_emigration_task(void*)
         teleport_to_new_home_now();
 }
 
+// ---- GD-22: War Colony Capture Relay & Off-Planet Colony Loss ----
+static void drain_pending_colony_losses_task(void*)
+{
+    g_colony_loss_pending = false;
+    if (!active() || !spaceext::in_space() || g_pending_colony_losses.empty())
+        return;
+    void* emp = player_empire();
+    if (!emp)
+        return;
+    uint32_t cur_epoch = spaceext::world_epoch();
+    uint32_t act_pl = (context() == 0) ? active_planet_id() : 0;
+    uint32_t act_st = act_pl ? (act_pl & 0xFFFFFFu) : 0;
+    bool removed_any = false;
+    std::vector<PendingColonyLoss> deferred;
+    for (const auto& loss : g_pending_colony_losses) {
+        if (loss.epoch && cur_epoch && loss.epoch != cur_epoch)
+            continue;
+        if (!loss.star_id || g_homes.is_protected_star(loss.star_id) ||
+            (loss.planet_id && g_homes.is_protected_planet(loss.planet_id)))
+            continue;
+        if (act_st && act_st == loss.star_id) {
+            deferred.push_back(loss); // wait until liftoff off the captured star's planet surface
+            continue;
+        }
+        void* st = spacecoop::star_record(loss.star_id);
+        if (!readable(st, 0x74))
+            continue;
+        uint32_t mp = my_pol();
+        if (F<uint32_t>(st, 0x54) != mp)
+            continue;
+        std::string sname = str16((uint8_t*)st + 0x60);
+        callguard::Hold guard(g_emigrating_guard);
+        erase_from_vec((uint8_t*)emp + 0x88, st);
+        F<uint32_t>(st, 0x54) = 0xFFFFFFFFu;
+        F<uint32_t>(st, 0x5C) &= ~0x7u;
+        for (void* pr : planets_of(st)) {
+            if (!readable(pr, 0x198))
+                continue;
+            if (F<uint32_t>(pr, 0x194) == 5u) {
+                remove_colony_from_spd(pr);
+                F<uint32_t>(pr, 0x194) = kRelinquishedTechLevel;
+                sanitize_planet_city_poses(pr);
+            }
+        }
+        if (F<uint32_t>(st, 0x4C) == 5u)
+            F<uint32_t>(st, 0x4C) = kRelinquishedTechLevel;
+        removed_any = true;
+        spaceext::notice(spaceext::name_of(loss.winner_id) +
+                         spaceext::tr(" captured your colony in ", " захватил(а) вашу колонию в системе ") +
+                         (sname.empty() ? std::to_string(loss.star_id) : sname));
+        if (H && M)
+            H->log(M, SK_INFO, "space_rivals: removed War-captured colony star %u planet %08X (winner=%u)",
+                   loss.star_id, loss.planet_id, (unsigned)loss.winner_id);
+    }
+    g_pending_colony_losses = std::move(deferred);
+    if (removed_any)
+        rebuild_near_stars();
+}
+
+static void queue_lost_colony(uint32_t star_id, uint32_t planet_id, uint8_t winner_id)
+{
+    if (!star_id || g_homes.is_protected_star(star_id) ||
+        (planet_id && g_homes.is_protected_planet(planet_id)))
+        return;
+    for (const auto& x : g_pending_colony_losses)
+        if (x.star_id == star_id)
+            return;
+    if (g_pending_colony_losses.size() < 32)
+        g_pending_colony_losses.push_back({star_id, planet_id, winner_id, spaceext::world_epoch()});
+    if (spaceext::in_space() && !g_colony_loss_pending && H) {
+        g_colony_loss_pending = true;
+        H->run_outside_frame(drain_pending_colony_losses_task, nullptr);
+    }
+}
+
+static void relay_war_colony_capture(uint32_t star_id, uint32_t planet_id, uint8_t loser_id, uint8_t winner_id)
+{
+    if (!star_id || !rivals::valid_player(loser_id) || !rivals::valid_player(winner_id) || loser_id == winner_id)
+        return;
+    if (spaceext::is_host()) {
+        int32_t pts = g_chronicle_tracker.note_war_capture(winner_id, star_id, g_homes.is_protected_star(star_id));
+        if (pts > 0)
+            rivals::add_chronicle_points(winner_id, pts, "space war colony captured");
+        if (loser_id == 0) {
+            queue_lost_colony(star_id, planet_id, winner_id);
+        } else {
+            net::Writer w;
+            w.u8((uint8_t)OP_COLONY_CAPTURED);
+            w.u32(star_id);
+            w.u32(planet_id);
+            w.u8(loser_id);
+            w.u8(winner_id);
+            rivals::send_faction_to(loser_id, rivals::Stage::Space, wire::rivals_faction::SK_STAGE_CUSTOM, w);
+        }
+    } else {
+        net::Writer w;
+        w.u8((uint8_t)OP_COLONY_CAPTURED);
+        w.u32(star_id);
+        w.u32(planet_id);
+        w.u8(loser_id);
+        w.u8(winner_id);
+        rivals::send_faction_to(0, rivals::Stage::Space, wire::rivals_faction::SK_STAGE_CUSTOM, w);
+    }
+}
+
 // ---- Space NPC Empire Influence (TurnAgainst / Protect / SmoothOver) ----
 static bool apply_local_npc_shift(uint32_t npc_pol, bool hostile, const std::string& who_notice)
 {
@@ -1835,9 +2120,13 @@ static bool apply_local_npc_shift(uint32_t npc_pol, bool hostile, const std::str
     void* emp = empire_of(npc_pol);
     if (!emp)
         return false;
+    // GD-23 (BUG-1815): Disallow TurnAgainst on unmet NPC empires instead of forcing MakeContact.
+    if (hostile && !is_npc_met(npc_pol)) {
+        if (H && M)
+            H->log(M, SK_INFO, "space_rivals: TurnAgainst rejected for unmet NPC %08X", npc_pol);
+        return false;
+    }
     callguard::Hold hold(g_applying_influence);
-    if (a_MakeContact)
-        thiscall<void>(a_MakeContact, emp, 0);
     uint32_t mp = my_pol();
     float before = a_CalcRel ? thiscall<float>(a_CalcRel, rel_mgr(), npc_pol, mp, 0) : 0.0f;
     uint32_t ev = hostile ? hostile_influence_event(g_inf_seq++) : friendly_influence_event(g_inf_seq++);
@@ -1955,7 +2244,8 @@ static bool on_buy_influence_space(uint8_t actor, int32_t price, int32_t /*gain*
         cur = it->second;
     else if (const spacemap::Roster* r = spacemap::roster_of(actor))
         cur = r->money;
-    if (cur < cost)
+    int32_t debt = g_guest_inf_debt.count(actor) ? g_guest_inf_debt[actor] : 0;
+    if (!can_buy_influence_with_debt(cur, cost, debt))
         return false;
     g_guest_money[actor] = cur - cost;
     net::Writer w;
@@ -1973,8 +2263,9 @@ void on_npc_diplomacy_event(uint32_t npc_pol, uint32_t ev_id, float scale)
     if (gain <= 0)
         return;
     double now = now_s();
+    double cd = (reason == "trade" || reason == "gift") ? kInfTradeGiftCooldownSecs : 5.0;
     auto it = g_inf_earn_cd.find(npc_pol);
-    if (it != g_inf_earn_cd.end() && now - it->second < 5.0)
+    if (it != g_inf_earn_cd.end() && now - it->second < cd)
         return;
     g_inf_earn_cd[npc_pol] = now;
     if (spaceext::is_host()) {
@@ -2035,16 +2326,33 @@ static void drain_away_ops_task(void*)
     if (!readable(emp, 0xD4))
         return;
     uint32_t cur_epoch = spaceext::world_epoch();
-    if (g_queued_charge_money > 0) {
+    if (g_inf_money_debt > 0 && g_inf_money_debt_epoch && cur_epoch && g_inf_money_debt_epoch != cur_epoch) {
+        g_inf_money_debt = 0;
+        g_inf_money_debt_epoch = 0;
+    }
+    if (g_queued_charge_money > 0 || g_inf_money_debt > 0) {
         int32_t pr = g_queued_charge_money;
         uint32_t ep = g_queued_charge_epoch;
         g_queued_charge_money = 0;
         g_queued_charge_epoch = 0;
-        if ((!ep || !cur_epoch || ep == cur_epoch) && a_AddMoney) {
+        if (pr > 0 && ep && cur_epoch && ep != cur_epoch)
+            pr = 0;
+        if (a_AddMoney && (pr > 0 || g_inf_money_debt > 0)) {
+            int32_t prev_debt = g_inf_money_debt;
             int32_t cur = F<int32_t>(emp, 0xD0);
-            int32_t deduct = std::min(cur > 0 ? cur : 0, pr);
+            int32_t deduct = apply_money_charge_with_debt(cur, pr, g_inf_money_debt);
             if (deduct > 0)
                 thiscall<void>(a_AddMoney, emp, -deduct);
+            if (g_inf_money_debt > 0)
+                g_inf_money_debt_epoch = cur_epoch;
+            else
+                g_inf_money_debt_epoch = 0;
+            if (g_inf_money_debt != prev_debt && !spaceext::is_host()) {
+                net::Writer w;
+                w.u8((uint8_t)OP_INF_DEBT);
+                write_i32(w, g_inf_money_debt);
+                rivals::send_faction_to(0, rivals::Stage::Space, wire::rivals_faction::SK_STAGE_CUSTOM, w);
+            }
         }
     }
     if (!g_queued_npc_shifts.empty()) {
@@ -2173,6 +2481,8 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         rec.new_planet_name = read_str64(r);
         if (!r.ok())
             return;
+        if (r.left() >= 1)
+            rec.colony_pack_granted = (r.u8() != 0);
 
         if (kind == EMIG_ASSIGN && from == 0 && !spaceext::is_host()) {
             // SP-17: if host sent an emigration for a different campaign homeworld, drop stale home/relinquish state.
@@ -2189,15 +2499,27 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
             if (rec.valid())
                 g_homes.set(pid, rec.new_home_star, rec.new_home_planet);
             if (pid == spaceext::my_id() && rec.valid()) {
+                bool was_granted = g_my_emig.valid() && g_my_emig.new_home_planet == rec.new_home_planet &&
+                                   g_my_emig.colony_pack_granted;
                 g_my_emig = rec;
+                g_my_emig.colony_pack_granted = rec.colony_pack_granted || was_granted;
                 if (!g_my_emig_pending) {
                     g_my_emig_pending = true;
                     H->run_outside_frame(apply_guest_emigration_task, nullptr);
                 }
             }
         } else if (kind == EMIG_ACK && spaceext::is_host() && from == pid) {
-            if (auto it = g_emig_by_id.find(from); it != g_emig_by_id.end())
+            if (auto it = g_emig_by_id.find(from); it != g_emig_by_id.end()) {
                 it->second.applied = true;
+                if (rec.colony_pack_granted)
+                    it->second.colony_pack_granted = true;
+            }
+            if (rec.colony_pack_granted) {
+                std::string k = spaceext::kept_key(from);
+                if (!k.empty())
+                    if (auto sit = g_emig_store.by_key.find(k); sit != g_emig_store.by_key.end())
+                        sit->second.colony_pack_granted = true;
+            }
             if (rec.valid())
                 g_homes.set(from, rec.new_home_star, rec.new_home_planet);
             send_homes_sync();
@@ -2226,11 +2548,19 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         } else if (op == NPCREL_EARN_INF && spaceext::is_host() && rivals::valid_player(from) && from > 0 && val > 0 &&
                    val <= 100) {
             double now = now_s();
-            auto it = g_inf_earn_peer_cd.find(from);
-            if (it != g_inf_earn_peer_cd.end() && now - it->second < kPeerInfEarnCooldownSecs)
+            uint64_t cd_key = ((uint64_t)from << 32) | npc_pol;
+            double cd = (txt == "trade" || txt == "gift") ? kPeerInfEarnCooldownSecs
+                        : (npc_pol == 0u ? 50.0 : 5.0);
+            auto it = g_inf_earn_peer_cd.find(cd_key);
+            if (it != g_inf_earn_peer_cd.end() && now - it->second < cd)
                 return;
-            g_inf_earn_peer_cd[from] = now;
+            g_inf_earn_peer_cd[cd_key] = now;
             rivals::grant_influence(from, val, txt.empty() ? "space" : txt);
+        } else if (op == NPCREL_ALLY_CHRONICLE && spaceext::is_host() && rivals::valid_player(from) && from > 0 &&
+                   is_valid_space_npc_pol_id(npc_pol)) {
+            int32_t pts = g_chronicle_tracker.note_ally(from, npc_pol);
+            if (pts > 0)
+                rivals::add_chronicle_points(from, pts, "space npc ally");
         }
         return;
     }
@@ -2357,6 +2687,29 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
             if (!r.ok() || pid != from)
                 return;
             on_core_entered(from);
+        } else if (op == OP_COLONY_CAPTURED) {
+            uint32_t star_id = r.u32();
+            uint32_t planet_id = r.u32();
+            uint8_t loser_id = r.u8();
+            uint8_t winner_id = r.u8();
+            if (!r.ok() || !star_id || !rivals::valid_player(loser_id) || !rivals::valid_player(winner_id) ||
+                loser_id == winner_id)
+                return;
+            if (spaceext::is_host()) {
+                if (winner_id != from || !rivals::at_war(winner_id, loser_id))
+                    return;
+                if (g_homes.is_protected_star(star_id) ||
+                    (planet_id && g_homes.is_protected_planet(planet_id)))
+                    return;
+                relay_war_colony_capture(star_id, planet_id, loser_id, winner_id);
+            } else if (from == 0 && loser_id == spaceext::my_id()) {
+                queue_lost_colony(star_id, planet_id, winner_id);
+            }
+        } else if (op == OP_INF_DEBT && spaceext::is_host() && rivals::valid_player(from) && from > 0) {
+            int32_t debt = read_i32(r);
+            if (!r.ok())
+                return;
+            g_guest_inf_debt[from] = std::clamp(debt, 0, kMaxSpaceMoney);
         }
     }
 }
@@ -2637,11 +2990,77 @@ static void tick(double now)
         }
     }
 
-    // BUG-1681: drain Guest-in-Editor queued Space Rivals money charges and NPC shifts once back in Space.
-    if (!spaceext::is_host() && !g_away_ops_pending &&
-        (g_queued_charge_money > 0 || !g_queued_npc_shifts.empty()) && player_empire()) {
-        g_away_ops_pending = true;
-        H->run_outside_frame(drain_away_ops_task, nullptr);
+    // BUG-1681 / GD-23: drain Guest-in-Editor queued Space Rivals money charges, unpaid Influence debt, and NPC shifts.
+    if (!spaceext::is_host() && !g_away_ops_pending && player_empire()) {
+        bool has_debt_to_pay = (g_inf_money_debt > 0 && readable(player_empire(), 0xD4) &&
+                                F<int32_t>(player_empire(), 0xD0) > 0);
+        if (g_queued_charge_money > 0 || !g_queued_npc_shifts.empty() || has_debt_to_pay) {
+            g_away_ops_pending = true;
+            H->run_outside_frame(drain_away_ops_task, nullptr);
+        }
+    }
+
+    // GD-22: drain queued off-planet War colony losses once safe (not landed on the captured star).
+    if (!g_pending_colony_losses.empty() && !g_colony_loss_pending && player_empire()) {
+        g_colony_loss_pending = true;
+        H->run_outside_frame(drain_pending_colony_losses_task, nullptr);
+    }
+
+    // GD-43: Space Chronicle scoring hooks (new non-homeworld colonies +10 capped at 10, new NPC allies +20 once/NPC).
+    if (now >= g_next_chronicle_scan) {
+        g_next_chronicle_scan = now + 2.0;
+        auto cur_allies = allied_npc_pols();
+        if (!g_allied_npcs_seeded) {
+            g_allied_npcs_seeded = true;
+            g_seen_allied_npcs.insert(cur_allies.begin(), cur_allies.end());
+            if (spaceext::is_host())
+                g_chronicle_tracker.seed_allies(0, cur_allies);
+        } else {
+            for (uint32_t npc : cur_allies) {
+                if (g_seen_allied_npcs.insert(npc).second) {
+                    if (spaceext::is_host()) {
+                        int32_t pts = g_chronicle_tracker.note_ally(0, npc);
+                        if (pts > 0)
+                            rivals::add_chronicle_points(0, pts, "space npc ally");
+                    } else {
+                        net::Writer w;
+                        w.u8((uint8_t)NPCREL_ALLY_CHRONICLE);
+                        w.u8(spaceext::my_id());
+                        w.u32(npc);
+                        write_i32(w, 1);
+                        write_str64(w, "");
+                        rivals::send_faction_to(0, rivals::Stage::Space, wire::rivals_faction::SK_NPC_RELS, w);
+                    }
+                }
+            }
+        }
+        if (spaceext::is_host()) {
+            for (uint8_t id : spacemap::roster_ids()) {
+                if (!rivals::valid_player(id))
+                    continue;
+                const spacemap::Roster* r = spacemap::roster_of(id);
+                if (!r)
+                    continue;
+                if (id > 0 && (!g_emig_by_id.count(id) || !g_emig_by_id[id].applied))
+                    continue; // wait until guest emigration applies before seeding colony baseline
+                if (!g_chronicle_tracker.baseline_set[id]) {
+                    std::vector<uint32_t> init_pls;
+                    if (r->home_planet)
+                        init_pls.push_back(r->home_planet);
+                    for (const auto& c : r->colonies)
+                        if (c.planet)
+                            init_pls.push_back(c.planet);
+                    g_chronicle_tracker.seed_colonies(id, init_pls);
+                } else {
+                    for (const auto& c : r->colonies) {
+                        bool is_home = (c.planet == r->home_planet) || g_homes.is_protected_planet(c.planet);
+                        int32_t pts = g_chronicle_tracker.note_colony(id, c.planet, is_home);
+                        if (pts > 0)
+                            rivals::add_chronicle_points(id, pts, "space colony");
+                    }
+                }
+            }
+        }
     }
 
     // Passive influence trickle from allied NPC empires (11.4: small amount over time while allied).
@@ -2698,6 +3117,14 @@ static void reset_world_state(const lifecycle::Ctx* ctx = nullptr)
             g_queued_npc_shifts.clear();
             g_queued_charge_money = 0;
             g_queued_charge_epoch = 0;
+            g_inf_money_debt = 0;
+            g_inf_money_debt_epoch = 0;
+            g_guest_inf_debt.clear();
+            g_pending_colony_losses.clear();
+            g_colony_loss_pending = false;
+            g_chronicle_tracker.reset();
+            g_seen_allied_npcs.clear();
+            g_allied_npcs_seeded = false;
             g_away_ops_pending = false;
         }
     }
@@ -2736,6 +3163,15 @@ static void on_session_end()
     g_queued_npc_shifts.clear();
     g_queued_charge_money = 0;
     g_queued_charge_epoch = 0;
+    g_inf_money_debt = 0;
+    g_inf_money_debt_epoch = 0;
+    g_guest_inf_debt.clear();
+    g_pending_colony_losses.clear();
+    g_colony_loss_pending = false;
+    g_chronicle_tracker.reset();
+    g_seen_allied_npcs.clear();
+    g_allied_npcs_seeded = false;
+    g_next_chronicle_scan = 0.0;
     g_away_ops_pending = false;
     g_race_stats.clear();
     g_have_sent_stats = false;
@@ -3111,7 +3547,6 @@ static bool init(const SkHost* h, SkMod* m)
     a_RelMgr = S("Simulator::cRelationshipManager::Get");
     a_ApplyRel = S("Simulator::cRelationshipManager::ApplyRelationship");
     a_CalcRel = S("Simulator::cRelationshipManager::CalculateRelationship");
-    a_MakeContact = S("SporeCoop::cEmpire_MakeContact");
     a_ToolMgr = S("Simulator::cToolManager::Get");
     a_GetTool = S("Simulator::cPlayerInventory::GetTool");
     a_AddItemByKey = S("Simulator::cPlayerInventory::AddItemByKey");

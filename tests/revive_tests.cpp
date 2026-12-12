@@ -98,15 +98,20 @@ static void prices()
     in.own_wallet = true;
     Price p = price_for(in);
     CHECK(p.kind == kPriceWallet && near(p.amount, 20));
-    // own wallet, but no wallet (host creature mode, creature.own_dna off): the shared pool
+    // own wallet, but no wallet (host creature mode, creature.own_dna off): the shared pool (capped at 25 DNA, GD-26)
     in.own_wallet = false;
     p = price_for(in);
-    CHECK(p.kind == kPricePool && near(p.amount, 50));
-    // shared: the pool
+    CHECK(p.kind == kPricePool && near(p.amount, 25));
+    // shared: the pool (min(10% of pool, 25 DNA), GD-26)
     in.dna_mode = 1;
     in.own_wallet = true;
     p = price_for(in);
-    CHECK(p.kind == kPricePool && near(p.amount, 50));
+    CHECK(p.kind == kPricePool && near(p.amount, 25));
+    // shared pool under 250 DNA pays exact 10% (uncapped)
+    in.pool_dna = 150;
+    p = price_for(in);
+    CHECK(p.kind == kPricePool && near(p.amount, 15));
+    in.pool_dna = 500;
     // own progress: a debt of its own DNA's share
     in.dna_mode = 2;
     p = price_for(in);
@@ -245,6 +250,40 @@ int main()
         CHECK(!wipe_due(since, true, host_counts_standing(false, true, false), 10.0));
         CHECK(!wipe_due(since, true, host_counts_standing(false, true, false), 15.0));
         CHECK(since < 0.0);
+    }
+    // GD-07 / GD-25 / GD-26 (BUG-1808): cooldown > window, down-time pause, pack_rescue bump, rescue range cap, OOC heal
+    {
+        CHECK(kCooldownS > kWindowS);
+        double cd = 200.0;
+        pause_cooldown_while_down(cd, 0.5, 150.0);
+        CHECK(std::abs(cd - 200.5) < 1e-6);
+        pause_cooldown_while_down(cd, 0.5, 250.0); // expired CD not extended
+        CHECK(std::abs(cd - 200.5) < 1e-6);
+
+        double last_rescue = 100.0;
+        pause_last_time_while_down(last_rescue, 60.0, 58.0, 105.0); // 58 s down pauses pack_rescue cooldown
+        CHECK(std::abs(last_rescue - 158.0) < 1e-6);
+        double ready_rescue = -1000.0;
+        pause_last_time_while_down(ready_rescue, 60.0, 58.0, 105.0); // already ready: untouched
+        CHECK(std::abs(ready_rescue - (-1000.0)) < 1e-6);
+
+        double fresh_cd = 0.0;
+        bump_survival_cd_on_pack_rescue(fresh_cd, 100.0, true); // fresh player: first pack_rescue does not block down
+        CHECK(fresh_cd == 0.0);
+        double active_cd = 120.0;
+        bump_survival_cd_on_pack_rescue(active_cd, 100.0, true); // active survival CD refreshed to full kCooldownS
+        CHECK(std::abs(active_cd - (100.0 + kCooldownS)) < 1e-6);
+
+        CHECK(partner_in_rescue_range(0.f));
+        CHECK(partner_in_rescue_range(40.f));
+        CHECK(partner_in_rescue_range(60.f));
+        CHECK(!partner_in_rescue_range(60.1f));
+        CHECK(!partner_in_rescue_range(-1.f));
+        CHECK(!partner_in_rescue_range(NAN));
+
+        CHECK(regen_allowed_out_of_combat(10.0, -1000.0, 5.0));
+        CHECK(!regen_allowed_out_of_combat(104.9, 100.0, 5.0));
+        CHECK(regen_allowed_out_of_combat(105.0, 100.0, 5.0));
     }
     printf("revive_tests: %s\n", g_fail ? "FAIL" : "ok");
     return g_fail ? 1 : 0;

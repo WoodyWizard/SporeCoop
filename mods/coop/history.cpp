@@ -91,7 +91,9 @@ static double g_guest_next, g_cell_next, g_space_since;
 static uint32_t g_cell_sent, g_last_cell_card, g_prev_guest_mode;
 static uint32_t g_last_stage_mode, g_last_host_cards[kStages];
 static uint32_t g_rx, g_card_writes, g_progress_writes, g_cell_tx, g_local_calls, g_arch_calls, g_pick_tx;
-static uint32_t g_arch_applied; // the Space card whose archetype this world got (0: none yet)
+static uint32_t g_arch_applied;             // the Space card whose archetype this campaign got (0: none yet)
+static bool g_space_archetype_applied_once; // GD-40 (BUG-1817): SpaceGame_SetArchetype runs AT MOST ONCE per campaign
+static uint8_t g_guest_picked_mask;         // GD-40 (BUG-1817): local bitmask of prior stages already picked once
 
 SESSION_STATE("history.session", nullptr, [] {
     g_have = false;
@@ -100,14 +102,19 @@ SESSION_STATE("history.session", nullptr, [] {
     g_last_cell_card = 0;
     g_prev_guest_mode = 0;
     g_last_stage_mode = 0;
+    g_guest_picked_mask = 0;
+    g_space_archetype_applied_once = false;
+    g_arch_applied = 0;
     memset(g_last_host_cards, 0, sizeof g_last_host_cards);
     g_sent.clear();
     g_sent_at.clear();
 }, []() -> size_t { return (g_have ? 1 : 0) + g_sent.size(); });
 WORLD_STATE("history.archetype", nullptr, [] {
     g_arch_applied = 0;
+    g_space_archetype_applied_once = false;
+    g_guest_picked_mask = 0;
     g_space_since = 0;
-}, []() -> size_t { return g_arch_applied ? 1 : 0; });
+}, []() -> size_t { return (g_arch_applied || g_space_archetype_applied_once) ? 1 : 0; });
 
 static bool is_host() { return S && S->role() == net::Role::Host; }
 static bool is_guest() { return S && S->connected() && S->role() == net::Role::Client; }
@@ -518,6 +525,22 @@ bool guest_owns()
 
 bool midgame_pick_enabled() { return g_midgame_pick_fix && own_on(); }
 
+bool stage_pick_locked(int stage)
+{
+    if (stage < 0 || stage >= 4)
+        return true;
+    const int cur = stage_index_of(game::mode_id());
+    if (cur <= stage)
+        return true;
+    if ((g_guest_picked_mask & (1u << stage)) != 0)
+        return true;
+    if (stage == kCell && g_cell_sent != 0)
+        return true;
+    if (stage == kCreature && g_have && (g_mine.social > 0.f || g_mine.combat > 0.f))
+        return true;
+    return false;
+}
+
 bool can_pick_ui()
 {
     if (!g_midgame_pick_fix || !guest_owns())
@@ -525,7 +548,13 @@ bool can_pick_ui()
     const uint32_t m = game::mode_id();
     if (!guest_here(m) || !host_reads_history())
         return false;
-    return stage_index_of(m) > kCell;
+    const int cur = stage_index_of(m);
+    if (cur <= kCell)
+        return false;
+    for (int i = 0; i < std::min(cur, 4); i++)
+        if (!stage_pick_locked(i))
+            return true;
+    return false;
 }
 
 uint32_t guest_card(int stage)
@@ -555,9 +584,22 @@ bool pick_cards(const uint32_t cards[4])
     pk.write(w);
     if (!S->send_reliable_to(0, net::MSG_PLAYER_HISTORY, w))
         return false;
+    const int cur = stage_index_of(game::mode_id());
+    bool all_zero = true;
+    for (int i = 0; i < 4; i++) {
+        if (cards[i] != 0) {
+            all_zero = false;
+            if (i < cur)
+                g_guest_picked_mask |= (uint8_t)(1u << i);
+        }
+    }
+    if (all_zero && cur == kSpace) {
+        for (int i = 0; i < 4; i++)
+            g_guest_picked_mask |= (uint8_t)(1u << i);
+    }
     g_pick_tx++;
-    LOG("history: sent mid-game path pick %08X %08X %08X %08X to host", pk.cards[0], pk.cards[1], pk.cards[2],
-        pk.cards[3]);
+    LOG("history: sent mid-game path pick %08X %08X %08X %08X to host (mask=%X)", pk.cards[0], pk.cards[1],
+        pk.cards[2], pk.cards[3], (unsigned)g_guest_picked_mask);
     return true;
 }
 
@@ -611,6 +653,8 @@ static void guest_space(void* p, double now)
         g_space_since = now;
     if (!g_arch_fix || !a_SetArchetype || !a_SpaceGame || now - g_space_since < 5)
         return; // the world's own Space start first
+    if (g_space_archetype_applied_once || g_arch_applied != 0)
+        return; // GD-40 (BUG-1817): SpaceGame_SetArchetype is invoked AT MOST ONCE per campaign
     if (spacerivals::emigration_in_progress() && now - g_space_since < 20)
         return; // BUG-1557: wait for Space Rivals guest homeworld emigration before applying archetype
     const uint32_t own = g_mine.cards[kSpace];
@@ -620,10 +664,12 @@ static void guest_space(void* p, double now)
     void* game = skg::cdecl_call<void*>(a_SpaceGame);
     if (!game)
         return;
-    g_arch_applied = own; // once per world and card, whatever the call does
+    g_arch_applied = own; // once per campaign, whatever the call does
+    g_space_archetype_applied_once = true;
     skg::thiscall<void>(a_SetArchetype, game, false, false); // the cPlayer's Space card: index +0x58 and its tools
     g_arch_calls++;
-    LOG("history: our empire takes its own archetype %08X (index %d -> %d)", own, idx, empire_archetype());
+    LOG("history: our empire takes its own archetype %08X (index %d -> %d, once per campaign, GD-40)", own, idx,
+        empire_archetype());
 }
 
 static void send_cell_card_if_changed(uint32_t v)

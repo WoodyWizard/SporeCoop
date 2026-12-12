@@ -343,6 +343,39 @@ static void credit_queue()
     CHECK(exp.cause == dna_ledger::Cause::Host && exp.player == 0 && c.pending() == 0);
 }
 
+static void away_dna_cap_and_late_join_floor()
+{
+    using namespace dna_own;
+    // GD-09 (BUG-1809): Host-away Guest DNA rate cap (<= 75 DNA/min with 75 DNA initial burst, max 300 DNA/visit)
+    AwayDnaCap cap;
+    CHECK(near(cap.take(11.f, 10.0), 11.f));  // short normal gain passes in full
+    CHECK(near(cap.take(40.f, 11.0), 40.f));  // 51 earned <= 75 burst
+    CHECK(near(cap.take(100.f, 12.0), 26.5f)); // at +2 s, cap = 75 + 2.5 = 77.5, remaining = 26.5
+    CHECK(near(cap.take(50.f, 12.0), 0.f));   // capped immediately after exhausting burst
+    // 60 s later (+60 s from start at t=10 -> t=70): budget = 75 + 75 = 150, earned = 77.5 -> 72.5 room
+    CHECK(near(cap.take(100.f, 70.0), 72.5f));
+    // Long away visit (20 min -> t=1210): hard max 300 DNA per visit (150 earned -> 150 remaining)
+    CHECK(near(cap.take(500.f, 1210.0), 150.f));
+    CHECK(near(cap.take(10.f, 1800.0), 0.f));
+    cap.reset();
+    CHECK(near(cap.take(20.f, 2000.0), 20.f)); // new away visit starts fresh
+
+    // GD-55 (BUG-1809): late-join own-wallet floor by Host brain level
+    CHECK(near(floor_for_brain_level(0), 0.f));
+    CHECK(near(floor_for_brain_level(1), 50.f));
+    CHECK(near(floor_for_brain_level(2), 100.f));
+    CHECK(near(floor_for_brain_level(3), 175.f));
+    CHECK(near(floor_for_brain_level(4), 250.f));
+    CHECK(near(late_join_budget(0.f, 0), 0.f));
+    CHECK(near(late_join_budget(0.f, 2), 100.f));   // Host spent to 0 at brain 2 -> late-joiner gets 100
+    CHECK(near(late_join_budget(180.f, 2), 180.f)); // Host above floor -> late-joiner matches Host
+    Book b;
+    bool made = false;
+    CHECK(near(b.budget("newcomer", 0xBEEFu, 0.f, &made, 3), 175.f) && made);
+    CHECK(near(b.budget("newcomer", 0xBEEFu, 0.f, &made, 4), 175.f) && !made); // existing wallet untouched
+    CHECK(near(b.add("newcomer", 0xBEEFu, -50.f, 0.f, 3), 125.f));
+}
+
 int main()
 {
     who();
@@ -356,6 +389,7 @@ int main()
     progress_levels();
     progress_wire();
     credit_queue();
+    away_dna_cap_and_late_join_floor();
     if (g_fail) {
         printf("dna_tests: %d FAILED\n", g_fail);
         return 1;

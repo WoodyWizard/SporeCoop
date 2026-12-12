@@ -24,6 +24,7 @@
 #include "driver.h"
 #include "effects.h"
 #include "game.h"
+#include "i18n.h"
 #include "modes.h"
 #include "npc.h"
 #include "savestrip.h"
@@ -782,5 +783,10 @@ void ff_host_tick(double now);
 void ff_deal_hit(void* victim, void* attacker, float dmg);
 void ff_note_counts(uint32_t set_n, uint32_t active_n);
 std::string ff_status();
+// BUG-1810 (GD-11, GD-31): shared helpers between tribe.cpp and tribe_host.cpp
+void note_healer_ff_damage(uint16_t victim_id, double now);
+double member_last_damaged_at(uint16_t id);
+double chief_last_saved_at(uint8_t owner);
+bool is_chief(void* c);
 
 } // namespace tribe

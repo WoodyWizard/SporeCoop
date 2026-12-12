@@ -347,6 +347,14 @@ static void test_i18n_integrity_and_privacy()
             CHECK(std::string(i18n::tr_lang(l, "Launch and join the host's active Galactic Adventure")) !=
                   "Launch and join the host's active Galactic Adventure");
             CHECK(std::string(i18n::tr_lang(l, "Warrior")) != "Warrior");
+            // BUG-1818 (Wave 2B): newly added UI & gameplay strings localized across all 5 languages
+            CHECK(std::string(i18n::tr_lang(l, " (off in Rivals)")) != " (off in Rivals)");
+            CHECK(std::string(i18n::tr_lang(l, "Not yet")) != "Not yet");
+            CHECK(std::string(i18n::tr_lang(l, "Veto")) != "Veto");
+            CHECK(std::string(i18n::tr_lang(l, "Send $500 to ")) != "Send $500 to ");
+            CHECK(std::string(i18n::tr_lang(l, "Revive CD: ")) != "Revive CD: ");
+            CHECK(std::string(i18n::tr_lang(l, "Copy this reward from the winner's draft pool (pays winner +%s).")) !=
+                  "Copy this reward from the winner's draft pool (pays winner +%s).");
         }
     }
 
@@ -436,11 +444,13 @@ static void test_bug1797_1799_settings_and_notify_kind()
               cur.v[kPackRescue] == 1 && cur.v[kSpaceContracts] == 1);
 
         // Opening a brand-new world (!has_stored) applies sticky lobby_rivals + kPlayerLimit=3 cleanly!
+        // GD-02/GD-65 (BUG-1817): Rivals preset keeps kFriendlyFire=0 and preserves off_in_rivals keys (e.g. kSwitchVote=1)
+        // while setting kCivOwnMoney=1, kSpaceRivals=1, kCreatureMode=0.
         cur = defs;
         o = on_world_open_selective(pending_key, pending_vals, false, stored_together, defs, true, lobby_rivals, cur);
         CHECK(o == Opened::Pending);
-        CHECK(cur.v[kPlayerLimit] == 3 && cur.v[kFriendlyFire] == 1 && cur.v[kCivOwnMoney] == 1 &&
-              cur.v[kSwitchVote] == 0 && cur.v[kAdventureShared] == 1);
+        CHECK(cur.v[kPlayerLimit] == 3 && cur.v[kFriendlyFire] == 0 && cur.v[kCivOwnMoney] == 1 &&
+              cur.v[kSpaceRivals] == 1 && cur.v[kSwitchVote] == 1 && cur.v[kAdventureShared] == 1);
     }
 
     // DESIGN-14: 5-language notify_text::kind_of() classifies danger/good/leave/join/vote in EN/RU/HU/ES/ZH

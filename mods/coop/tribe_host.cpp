@@ -559,6 +559,7 @@ void ff_host_tick(double now)
                 thiscall<void>(a_SetValueVector3, (uint8_t*)rec + 0x39, (const float*)p);
             it->second.next_walk = now + 0.5;
         } else if (step == tribe_logic::FfStep::Hit) {
+            note_healer_ff_damage(it->second.victim_id, now); // GD-11: exclude FF damage from healer food bonus
             ff_deal_hit(vc, ac, 8.f);
             it->second.next_hit = now + 1.2;
         }
@@ -588,13 +589,20 @@ void give_on_host(uint8_t from, uint8_t to, const std::vector<uint16_t>& ids)
     if (tribe_rivals::active()) // BUG-1680: no unit transfers in Tribe Rivals
         return;
     void* pt = player_tribe();
+    double now = H ? H->time_seconds() : 0.0;
     int n = 0;
+    int blocked = 0;
     for (uint16_t id : ids) {
         HEntry* hm = g_host.members.find(id);
         void* c = hm ? hm->ref.p : nullptr;
         if (!c || hm->data.owner != from || (g_cmd_listed_fix && !hm_live(c)) || // (BUG-1053)
             F<void*>(c, kOwnerTribeOff) != pt)
             continue;
+        // GD-31 (BUG-1810): Block gifting recently damaged (< 15s) members or a chief while owner rescue CD is active.
+        if (!tribe_logic::can_give_member(is_chief(c), now, member_last_damaged_at(id), chief_last_saved_at(from))) {
+            blocked++;
+            continue;
+        }
         hm->data.owner = to;
         member_claim(c, to, 2); // E1 (BUG-1154): the receiver's from now on
         n++;
@@ -603,6 +611,10 @@ void give_on_host(uint8_t from, uint8_t to, const std::vector<uint16_t>& ids)
     if (n && C.notice)
         C.notice(C.sess->name_of(from) + " gave " + std::to_string(n) + (n == 1 ? " tribe member to " : " tribe members to ") +
                  C.sess->name_of(to));
+    else if (!n && blocked && C.notice)
+        C.notice(C.sess->name_of(from) + ": " +
+                 i18n::tr("cannot gift a recently damaged member or a chief on rescue cooldown",
+                          "нельзя передать недавно раненого соплеменника или вождя на перезарядке спасения"));
 }
 // BUG-1068: "a village only guests raided falls without counting for the stage's goal". The goal bar counts a village
 // when its cTribeToTribeMission ends (TribeToTribeMission_Update 0xC2F750 sees the conquered flag +0x556 or the

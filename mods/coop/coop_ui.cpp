@@ -441,7 +441,9 @@ struct Dialog {
     // lobby page
     std::vector<Win> page_lobby;
     Win session = nullptr, address = nullptr, world = nullptr, chat_edit = nullptr, send_btn = nullptr;
-    Win ready_btn = nullptr, share_btn = nullptr, share_more = nullptr, leave_btn = nullptr, ask_btn = nullptr, settings_btn = nullptr;
+    Win ready_btn = nullptr, vote_reject_btn = nullptr, share_btn = nullptr, share_more = nullptr, leave_btn = nullptr,
+        ask_btn = nullptr, settings_btn = nullptr;
+    Win civ_send_btn = nullptr, civ_send_next = nullptr; // GD-39: Civ Together own-money $500 transfer
     Win rask = nullptr, rsend = nullptr, rnosend = nullptr; // a guest asked for its report (F4, BUG-0767)
     Win rline = nullptr;                                     // the host: the answers while a round runs
     Win row_name[4] = {}, row_color[4] = {}, row_stage[4] = {}, row_ping[4] = {}, row_ready[4] = {};
@@ -520,10 +522,13 @@ static void apply_footer_layout()
     set_box_y(D.status, c ? 535.f : 548.f, c ? 563.f : 576.f);
     set_box_y(D.update_btn, c ? 533.f : 544.f, c ? 565.f : 580.f);
     set_box_y(D.ready_btn, c ? 504.f : 510.f, c ? 534.f : 550.f);
+    set_box_y(D.vote_reject_btn, c ? 504.f : 510.f, c ? 534.f : 550.f);
     set_box_y(D.share_btn, c ? 504.f : 510.f, c ? 534.f : 550.f);
     set_box_y(D.share_more, c ? 504.f : 510.f, c ? 534.f : 550.f);
     set_box_y(D.leave_btn, c ? 504.f : 510.f, c ? 534.f : 550.f);
     set_box_y(D.ask_btn, c ? 537.f : 558.f, c ? 565.f : 592.f);
+    set_box_y(D.civ_send_btn, c ? 537.f : 558.f, c ? 565.f : 592.f);
+    set_box_y(D.civ_send_next, c ? 537.f : 558.f, c ? 565.f : 592.f);
     set_box_y(D.rask, c ? 539.f : 562.f, c ? 563.f : 590.f);
     set_box_y(D.rline, c ? 539.f : 562.f, c ? 563.f : 590.f);
     set_box_y(D.rsend, c ? 537.f : 558.f, c ? 565.f : 592.f);
@@ -1206,13 +1211,37 @@ static std::string format_footer_version(std::string s)
     return s;
 }
 
-// BUG-1797 (DESIGN-12): off_in_rivals settings (e.g. creature.pack_heal) are forced Off during an active Rivals stage.
+// BUG-1797 (DESIGN-12) / GD-65 / GD-69 (BUG-1818): off_in_rivals settings (e.g. creature.pack_heal) are forced Off during an active Rivals stage.
 static bool setting_masked_by_rivals(int id)
 {
     if (id < 0 || id >= settings::kCount || !settings::kDefs[id].off_in_rivals)
         return false;
+    if (settings::suppressed_in_rivals((settings::Id)id))
+        return true;
     bool sp_riv = A.mode && A.mode() == modes::kSpace && spaceext::rivals();
     return sp_riv || rivals::active_in_stage();
+}
+
+// GD-69 (BUG-1818): in Galaxy Menu / another stage, detect when this off_in_rivals setting's stage is configured as Rivals
+// so the Settings row displays "(off in Rivals)" instead of a misleading plain "On".
+static bool setting_stage_is_rivals(int id)
+{
+    if (id < 0 || id >= settings::kCount || !settings::kDefs[id].off_in_rivals || !rivals::enabled())
+        return false;
+    const char* g = settings::kDefs[id].group;
+    if (!strcmp(g, "Cell"))
+        return rivals::stage_is_rivals(rivals::Stage::Cell);
+    if (!strcmp(g, "Creature"))
+        return rivals::stage_is_rivals(rivals::Stage::Creature);
+    if (!strcmp(g, "Tribe"))
+        return rivals::stage_is_rivals(rivals::Stage::Tribe);
+    if (!strcmp(g, "Civilization"))
+        return rivals::stage_is_rivals(rivals::Stage::Civ);
+    if (!strcmp(g, "Space"))
+        return rivals::stage_is_rivals(rivals::Stage::Space);
+    if (!strcmp(g, "All stages"))
+        return rivals::config().preset() == rivals::Preset::AllRivals;
+    return false;
 }
 
 // BUG-1797 (DESIGN-15): Determine whether the active Settings baseline is Rivals or Together.
@@ -1589,6 +1618,14 @@ static void build_dialog()
         A.set_ready(!A.ready());
         g_dirty = true;
     });
+    // GD-66 (BUG-1818): "Not yet" / superweapon "Veto" button shown next to "I'm ready" only while a vote is active
+    D.vote_reject_btn = add_button(L, "votereject", {260, 510, 480, 550}, T("Not yet", "Не сейчас"), [] {
+        if (A.vote_reject)
+            A.vote_reject();
+        g_dirty = true;
+    });
+    if (D.vote_reject_btn)
+        show(D.vote_reject_btn, false);
     D.share_btn = add_button(L, "share", {260, 510, 480, 550}, T("Send my world", "Отправить мир"), [] {
         if (A.role() != 1) { // BUG-1607: guest 1-click Join Adventure in Galaxy Menu
             std::string err;
@@ -1646,6 +1683,24 @@ static void build_dialog()
                                if (!line.empty())
                                    set_status(line, kYellow, 10);
                            });
+    // GD-39 (BUG-1818): Civ Together own-money transfer ($500 to partner; hidden outside Civ Together with civ.own_money)
+    D.civ_send_btn = add_button(L, "civsend", {450, 558, 676, 592}, "", [] {
+        std::string err;
+        bool ok = A.civ_send_money_do && A.civ_send_money_do(err);
+        set_status(ok ? T("Sent $500", "Отправлено $500")
+                      : (err.empty() ? T("Transfer failed", "Перевод не выполнен") : err),
+                   ok ? kGreen : kRed, 5);
+        g_dirty = true;
+    });
+    D.civ_send_next = add_button(L, "civsendnext", {680, 558, 720, 592}, ">", [] {
+        if (A.give_cycle)
+            A.give_cycle();
+        g_dirty = true;
+    });
+    if (D.civ_send_btn)
+        show(D.civ_send_btn, false);
+    if (D.civ_send_next)
+        show(D.civ_send_next, false);
     // a guest asked by the host for its report (F4, BUG-0767): the question in the row of the host's button, what is
     // sent in the status line
     D.rask = add_label(L, {40, 562, 400, 590}, "", kGold);
@@ -2196,6 +2251,7 @@ static void refresh_lobby()
                 : T("Select your units to give them to a partner", "Выделите свои юниты, чтобы отдать напарнику");
     }
     bool roles = giving && gn == 0 && A.civ_role && A.mode && A.mode() == 0x1654C04 && !civ_rivals_on; // Civ Together only
+    int role_cd = (roles && A.civ_role_cooldown) ? A.civ_role_cooldown() : 0;
     if (roles) {
         int r = A.civ_role();
         const char* rn[4] = {T("none (governor role - pick)", "нет (выберите)"),
@@ -2203,6 +2259,8 @@ static void refresh_lobby()
                              T("economic (trade earns more)", "торговая (выгоднее торговля)"),
                              T("religious (faster conversion)", "религия (быстрее обращение)")};
         cl = std::string(T("My role: ", "Роль губернатора: ")) + rn[r & 3];
+        if (role_cd > 0)
+            cl += std::string(" (") + std::to_string(role_cd) + T(" s)", " с)");
     }
     if (!up_row.empty() && !roles) { // no role row here (no partner to give to): the creature row keeps its place
         cl.swap(up_row);
@@ -2264,8 +2322,15 @@ static void refresh_lobby()
     text(D.jump_btn, jump_cap);
     bool can = (!cl.empty() && !giving && ck != 2 && cown > 0) || roles;
     g_row_creation = !cl.empty() && !giving && !roles && ck != 2 && cown > 0; // BUG-1289: the arrows pick a creature
+    std::string clock_why = A.creation_locked_reason ? A.creation_locked_reason() : "";
+    bool creation_locked = !clock_why.empty();
+    bool arrows_enabled = roles ? (role_cd <= 0) : (g_row_creation ? !creation_locked : true);
     show(D.creation_prev, can);
     show(D.creation_next, can);
+    enable(D.creation_prev, arrows_enabled);
+    enable(D.creation_next, arrows_enabled);
+    enable(D.cup_prev, !creation_locked);
+    enable(D.cup_next, !creation_locked);
     // the chat history (50 lines kept): long lines wrapped by measured glyph width, scrolled with the arrows (BUG-0129, BUG-1623)
     std::vector<std::string> chat;
     std::vector<uint32_t> chat_col; // F2: the writer's colour of each wrapped line
@@ -2315,19 +2380,41 @@ static void refresh_lobby()
         bool non_def = A.non_default_slot && A.non_default_slot(cur_slot);
         show_more = worlds.size() > 1 || non_def;
     }
-    if (D.share_btn) {
-        const float sy1 = g_compact_footer ? 504.f : 510.f, sy2 = g_compact_footer ? 534.f : 550.f;
-        Rect want = show_more ? Rect{260, sy1, 442, sy2} : Rect{260, sy1, 480, sy2};
-        Rect cur = sui::area(D.share_btn);
-        if (std::abs(cur.x2 - want.x2) > 0.5f || std::abs(cur.y1 - want.y1) > 0.5f || std::abs(cur.y2 - want.y2) > 0.5f)
-            sui::set_area(D.share_btn, want);
+    auto set_btn_rect = [](Win w, const Rect& want) {
+        if (!w)
+            return;
+        Rect cur = sui::area(w);
+        if (std::abs(cur.x1 - want.x1) > 0.5f || std::abs(cur.x2 - want.x2) > 0.5f ||
+            std::abs(cur.y1 - want.y1) > 0.5f || std::abs(cur.y2 - want.y2) > 0.5f)
+            sui::set_area(w, want);
+    };
+    const float sy1 = g_compact_footer ? 504.f : 510.f, sy2 = g_compact_footer ? 534.f : 550.f;
+    bool vote_now = A.vote_active && A.vote_active();
+    bool sw_vote = vote_now && A.vote_is_superweapon && A.vote_is_superweapon();
+    if (vote_now) {
+        if (host) {
+            set_btn_rect(D.ready_btn, {40, sy1, 185, sy2});
+            set_btn_rect(D.vote_reject_btn, {193, sy1, 333, sy2});
+            set_btn_rect(D.share_btn, {341, sy1, 515, sy2});
+            set_btn_rect(D.leave_btn, {523, sy1, 720, sy2});
+        } else {
+            set_btn_rect(D.ready_btn, {40, sy1, 240, sy2});
+            set_btn_rect(D.vote_reject_btn, {260, sy1, 480, sy2});
+            set_btn_rect(D.leave_btn, {500, sy1, 720, sy2});
+        }
+        text(D.vote_reject_btn, sw_vote ? T("Veto", "Вето") : T("Not yet", "Не сейчас"));
+        show(D.vote_reject_btn, true);
+    } else {
+        set_btn_rect(D.ready_btn, {40, sy1, 240, sy2});
+        set_btn_rect(D.share_btn, show_more ? Rect{260, sy1, 442, sy2} : Rect{260, sy1, 480, sy2});
+        set_btn_rect(D.leave_btn, {500, sy1, 720, sy2});
+        show(D.vote_reject_btn, false);
     }
     if (D.share_more)
-        show(D.share_more, show_more);
+        show(D.share_more, show_more && !vote_now);
     if (can_resume && utf8::count(resume) > 14)
         resume = utf8::head(resume, 13) + ".";
     enable(D.share_btn, guest_join_adv || !share_why || can_resume);
-    bool vote_now = A.vote_active && A.vote_active();
     g_share_mode = guest_join_adv ? ShareBtnMode::JoinAdventure
                    : vote_now     ? ShareBtnMode::StartNow
                    : can_resume   ? ShareBtnMode::ContinueWorld
@@ -2368,6 +2455,26 @@ static void refresh_lobby()
         const float vy1 = g_compact_footer ? 537.f : 558.f, vy2 = g_compact_footer ? 565.f : 592.f;
         sui::set_area(D.vote_mode_btn, round ? Rect{40, vy1, 440, vy2} : Rect{450, vy1, 720, vy2});
         text(D.vote_mode_btn, vm_label);
+    }
+    { // GD-39 (BUG-1818): Civ Together own-money transfer button in the unused right slot of the bottom lobby row
+        std::string send_to;
+        bool show_civ_send = !round && !show_vm && !asked && A.civ_send_money_to && A.civ_send_money_to(send_to);
+        bool show_civ_next = show_civ_send && multi_choices;
+        show(D.civ_send_btn, show_civ_send);
+        show(D.civ_send_next, show_civ_next);
+        if (show_civ_send) {
+            const float vy1 = g_compact_footer ? 537.f : 558.f, vy2 = g_compact_footer ? 565.f : 592.f;
+            float sx2 = show_civ_next ? 676.f : 720.f;
+            set_btn_rect(D.civ_send_btn, {450, vy1, sx2, vy2});
+            if (show_civ_next)
+                set_btn_rect(D.civ_send_next, {680, vy1, 720, vy2});
+            std::string pfx = T("Send $500 to ", "Отпр. $500: ");
+            std::string scap = pfx + send_to;
+            float max_w = sx2 - 450.f;
+            if (caption_width(scap) + 48.f > max_w)
+                scap = cut_caption(pfx, send_to, max_w);
+            text(D.civ_send_btn, scap);
+        }
     }
     std::string rl = host ? (A.report_line ? A.report_line() : "")
                    : asked ? T("Sent: zip with logs, summary, screenshots, crash files (paths masked)",
@@ -2949,21 +3056,35 @@ static void refresh_settings()
         const auto& d = settings::kDefs[id];
         int v = settings::get((settings::Id)id);
         bool masked = setting_masked_by_rivals(id);
-        bool differs = !masked && v != active_setting_default(id, rivals_base);
-        text(D.set_label[i], std::string(i18n::setting_label(d.key, d.label)) + (differs ? " *" : ""));
-        color(D.set_label[i], masked ? kDim : (differs ? kYellow : kWhite));
-        std::string bcap = value_label(id, v);
+        bool riv_stage = !masked && setting_stage_is_rivals(id);
+        bool off_riv = masked || riv_stage;
+        bool differs = !off_riv && v != active_setting_default(id, rivals_base);
+        std::string bcap = value_label(id, masked ? 0 : v);
         text(D.set_btn[i], bcap);
         fit_set_btn(i, bcap);
+        std::string lbl = i18n::setting_label(d.key, d.label);
+        if (off_riv) {
+            std::string suf = T(" (off in Rivals)", " (выкл. в Соперниках)");
+            float avail = g_cache[D.set_label[i]].box.x2 - g_cache[D.set_label[i]].box.x1;
+            if (avail > 120.f && text_width(lbl + suf) > avail) {
+                float base_room = std::max(60.f, avail - text_width(suf) - 8.f);
+                lbl = cut_caption("", lbl, base_room + 18.f);
+            }
+            lbl += suf;
+        } else if (differs) {
+            lbl += " *";
+        }
+        text(D.set_label[i], lbl);
+        color(D.set_label[i], off_riv ? kDim : (differs ? kYellow : kWhite));
         auto r = set_refusal(id);
         enable(D.set_btn[i], !masked && r == settings::Refusal::None);
         bool live = settings::is_live((settings::Id)id);
         bool locked = !live && started; // (a guest too: the host's started flag)
-        text(D.set_tag[i], masked ? T("rivals", "соперники")
+        text(D.set_tag[i], off_riv ? T("rivals", "соперники")
                            : locked ? T("locked", "закрыто")
                            : live   ? T("live", "на лету")
                                     : T("session", "до старта"));
-        color(D.set_tag[i], masked ? kDim : locked ? kRed : live ? kGreen : kDim);
+        color(D.set_tag[i], off_riv ? kDim : locked ? kRed : live ? kGreen : kDim);
     }
     text(D.set_line, !g_set_line.empty() ? g_set_line
                      : T("* differs from the default. Live: the host can change it in play.",
@@ -3081,7 +3202,7 @@ static void refresh_rivals()
         }
         rows.insert(rows.begin(), std::make_move_iterator(top.begin()), std::make_move_iterator(top.end()));
     }
-    // BUG-1565: compact guest starting-path / Space philosophy picker on the Rivals page (no lobby/Together impact)
+    // BUG-1565 / GD-40 (BUG-1818): compact guest starting-path / Space philosophy picker on the Rivals page (no lobby/Together impact)
     if (A.role() == 2 && history::can_pick_ui()) {
         const uint32_t m = A.mode ? A.mode() : 0;
         const int cur_st = m == modes::kSpace ? history::kSpace
@@ -3092,19 +3213,40 @@ static void refresh_rivals()
         if (cur_st > history::kCell) {
             rows.push_back({T("Starting Path (Mid-Game)", "Начальный путь (с середины игры)"), "", nullptr, kGold});
             if (cur_st == history::kSpace) {
+                bool any_unlocked = false;
+                for (int st = 0; st < 4; st++)
+                    any_unlocked |= !history::stage_pick_locked(st);
                 const uint32_t sp = history::guest_card(history::kSpace);
                 std::string label = std::string(T("Space Philosophy: ", "Философия в Космосе: ")) +
                                     T(history::card_label(history::kSpace, sp, false),
-                                      history::card_label(history::kSpace, sp, true));
-                rows.push_back({label, T("Next >", "Далее >"), [] { history::cycle_philosophy(); }, kWhite});
+                                      history::card_label(history::kSpace, sp, true)) +
+                                    (any_unlocked ? "" : T(" (locked)", " (закрыто)"));
+                rows.push_back({label, any_unlocked ? T("Next >", "Далее >") : "",
+                                any_unlocked ? std::function<void()>([] { history::cycle_philosophy(); }) : nullptr,
+                                any_unlocked ? kWhite : kDim,
+                                any_unlocked
+                                    ? T("One-time Space philosophy preset for missed prior stages (locks once chosen).",
+                                        "Одноразовый выбор философии Космоса за пропущенные этапы (фиксируется после выбора).")
+                                    : T("Locked: your Space philosophy has already been chosen or earned.",
+                                        "Закрыто: ваша философия в Космосе уже выбрана или заработана.")});
             }
             static const char* const kStageEn[4] = {"Cell", "Creature", "Tribe", "Civ"};
             static const char* const kStageRu[4] = {"Клетка", "Существо", "Племя", "Цивилизация"};
             for (int st = 0; st < cur_st && st < 4; st++) {
+                const bool locked = history::stage_pick_locked(st);
                 const uint32_t c = history::guest_card(st);
                 std::string label = std::string(T(kStageEn[st], kStageRu[st])) + ": " +
-                                    T(history::card_label(st, c, false), history::card_label(st, c, true));
-                rows.push_back({label, T("Change", "Сменить"), [st] { history::cycle_stage_card(st); }, kDim});
+                                    T(history::card_label(st, c, false), history::card_label(st, c, true)) +
+                                    (locked ? T(" (locked)", " (закрыто)") : "");
+                rows.push_back({label, locked ? "" : T("Change", "Сменить"),
+                                locked ? std::function<void()>(nullptr)
+                                       : std::function<void()>([st] { history::cycle_stage_card(st); }),
+                                kDim,
+                                locked
+                                    ? T("Locked: this stage's consequence card was already earned or picked once.",
+                                        "Закрыто: карточка последствий этого этапа уже получена или выбрана.")
+                                    : T("Pick this missed stage's consequence card (one-time choice).",
+                                        "Выберите карточку последствий за пропущенный этап (одноразовый выбор).")});
             }
         }
     }
@@ -3379,12 +3521,46 @@ static std::string tooltip_for(const std::string& name)
     if (name == "votemode")
         return T("Toggle Together or Rivals mode for the next stage",
                  "Переключить режим Вместе или Соперники для следующего этапа");
+    if (name == "votereject") {
+        bool sw_vote = A.vote_is_superweapon && A.vote_is_superweapon();
+        return sw_vote ? T("Veto and cancel this superweapon vote immediately",
+                           "Наложить вето и немедленно отменить запуск супероружия")
+                       : T("Vote Not yet (marks you not ready and notifies the lobby)",
+                           "Проголосовать «Не сейчас» (снимает готовность и уведомляет лобби)");
+    }
+    if (name == "civsend")
+        return T("Send $500 from your own Civilization wallet to this partner",
+                 "Отправить $500 из вашего кошелька Цивилизации этому напарнику");
+    if (name == "civsendnext")
+        return T("Pick another partner to send $500 to", "Выбрать другого напарника для отправки $500");
     if (name == "colour")
         return T("Pick your next player colour", "Выбрать следующий цвет игрока");
-    if (name == "cprev" || name == "cnext")
+    if (name == "cprev" || name == "cnext") {
+        if (g_row_creation && A.creation_locked_reason) {
+            std::string why = A.creation_locked_reason();
+            if (!why.empty())
+                return why;
+        } else if (!g_row_creation && A.mode && A.mode() == modes::kCiv && A.civ_role_cooldown) {
+            int rcd = A.civ_role_cooldown();
+            if (rcd > 0) {
+                char tb[128];
+                snprintf(tb, sizeof tb,
+                         T("Governor role change on cooldown (%d s remaining)",
+                           "Смена роли губернатора на перезарядке (осталось %d с)"),
+                         rcd);
+                return tb;
+            }
+        }
         return T("Choose a different creation or role", "Выбрать другое творение или роль");
-    if (name == "cupprev" || name == "cupnext")
+    }
+    if (name == "cupprev" || name == "cupnext") {
+        if (A.creation_locked_reason) {
+            std::string why = A.creation_locked_reason();
+            if (!why.empty())
+                return why;
+        }
         return T("Choose a different creature from My Creations", "Выбрать другое существо из Моих творений");
+    }
     if (name == "give")
         return T("Transfer the selected units or spice to this partner", "Передать выбранные юниты или специю напарнику");
     if (name == "givenext")
@@ -3434,8 +3610,9 @@ static std::string tooltip_for(const std::string& name)
             bool live = settings::is_live((settings::Id)id);
             bool locked = !live && settings::started();
             bool masked = setting_masked_by_rivals(id);
+            bool riv_stage = !masked && setting_stage_is_rivals(id);
             title = i18n::setting_label(d.key, d.label);
-            scope = masked ? T("off in Rivals", "выкл. в Соперниках")
+            scope = (masked || riv_stage) ? T("off in Rivals", "выкл. в Соперниках")
                     : locked ? T("locked", "закрыто")
                     : live   ? T("live", "на лету")
                              : T("session", "до старта");
@@ -3450,6 +3627,11 @@ static std::string tooltip_for(const std::string& name)
                     help += "\n";
                 help += T("Disabled in Rivals mode (always Off during an active Rivals stage).",
                           "Отключено в режиме Соперников (всегда Выкл на активном этапе Соперников).");
+            } else if (riv_stage) {
+                if (!help.empty())
+                    help += "\n";
+                help += T("Off in Rivals stages (your value is kept if switched back to Together).",
+                          "Выкл. на этапах Соперников (значение сохранится при возврате в режим Вместе).");
             }
         }
         if (help.empty())
@@ -4167,6 +4349,7 @@ std::string debug_state()
                     " locked_native=" + std::to_string(g_locked_native) +
                     " locked_typed=" + std::to_string(g_locked_typed) +
                     " share_enabled=" + (D.share_btn && (sui::flags(D.share_btn) & sui::kFlagEnabled) ? "1" : "0") +
+                    " vote_rejected=" + std::to_string(A.vote_rejected_count ? A.vote_rejected_count() : 0u) +
                     " tooltip_btn=" + (g_tip_shown_btn.empty() ? std::string("none") : g_tip_shown_btn) + "\n";
     char b[256];
     int sw = 0, sh = 0;

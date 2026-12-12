@@ -9,6 +9,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <map>
 
 #include "creature_rivals.h"
 #include "fixes.h"
@@ -26,6 +27,8 @@
 #define NOMINMAX
 #endif
 #include "sporekit_game.hpp"
+#include "store.h"
+#include "teamplay.h"
 #include "world.h"
 
 namespace revive {
@@ -55,6 +58,16 @@ static uint32_t g_local_id;     // the knockout of g_body (kept after a death un
 static net::Vec3 g_anchor;      // where it fell
 static net::Quat g_facing;
 static double g_local_start, g_last_request, g_protect_until, g_revive_cd_until, g_cd_note_at, g_test_give_up, g_give_up_sent;
+// GD-07 (BUG-1808): cooldown persistence across disconnect/rejoin, down-time CD pause, and deferred Editor death fees.
+static double g_prev_tick_at = -1.0;
+static double g_seen_rescue_at = -1000.0;
+static uint32_t g_revive_cd_world = 0;
+static bool g_was_host = false;
+static std::map<std::string, double> g_host_cd_until;
+static float g_host_last_creature_dna = 0.f;
+static uint32_t g_host_last_dna_world = 0;
+static float g_deferred_pool_charge = 0.f;
+static uint32_t g_deferred_world = 0;
 // PR #214's kill_retries: a verdict "not revived" while the game takes no damage (a caption that pauses the game, the
 // brain upgrade's: the lethal hit did nothing on its lane D, 2026-11-20): held still, the hit again every second
 static void* g_kill_body;
@@ -133,12 +146,35 @@ static void send(uint8_t to, Kind kind, uint32_t id)
     C.sess->send_reliable_to(to, net::MSG_RESCUE, w);
 }
 
-static void forget()
+static Price charge(uint8_t v);
+
+static std::string player_cd_key(uint8_t id)
+{
+    std::string k = store::key_of(id);
+    if (!k.empty())
+        return k;
+    if (C.sess) {
+        std::string nm = C.sess->name_of(id);
+        if (!nm.empty())
+            return "name:" + nm;
+    }
+    return "id:" + std::to_string(id);
+}
+
+static void sync_pack_rescue_bump(double now)
+{
+    const double rt = teamplay::last_rescue_time();
+    if (rt > g_seen_rescue_at) {
+        g_seen_rescue_at = rt;
+        bump_survival_cd_on_pack_rescue(g_revive_cd_until, now, g_cooldown_fix);
+    }
+}
+
+static void forget(bool clear_cooldowns = true)
 {
     g_body = nullptr;
     g_local_id = 0;
     g_protect_until = 0;
-    g_revive_cd_until = 0;
     g_cd_note_at = 0;
     g_test_give_up = 0;
     g_kill_body = nullptr;
@@ -150,8 +186,33 @@ static void forget()
     g_host_no_avatar_since = -1;
     g_lines_open = false;
     g_remote.clear();
+    g_prev_tick_at = -1.0;
+    if (clear_cooldowns) {
+        g_revive_cd_until = 0;
+        g_revive_cd_world = 0;
+        g_seen_rescue_at = -1000.0;
+        g_host_cd_until.clear();
+        g_host_last_creature_dna = 0.f;
+        g_host_last_dna_world = 0;
+        g_deferred_pool_charge = 0.f;
+        g_deferred_world = 0;
+    }
 }
-LIFECYCLE_HOOK("revive", lifecycle::kSessionEnd | lifecycle::kWorldChange, -46, [](const lifecycle::Ctx&) { forget(); }, false);
+// GD-07 (BUG-1808): preserve local revive cooldown across Guest disconnect/rejoin on the same world;
+// Host session end or any world change clears all cooldowns and deferred charges cleanly.
+LIFECYCLE_HOOK("revive.session", lifecycle::kSessionEnd, -46,
+               [](const lifecycle::Ctx&) {
+                   bool was_h = g_was_host;
+                   g_was_host = false;
+                   forget(was_h);
+               },
+               false);
+LIFECYCLE_HOOK("revive.world", lifecycle::kWorldChange, -46,
+               [](const lifecycle::Ctx&) {
+                   g_was_host = false;
+                   forget(true);
+               },
+               false);
 
 // registered below (kPlayerLeave, BUG-1533); with core.player_events off session_glue.cpp's leave callback calls it
 void on_player_leave(uint8_t id)
@@ -166,7 +227,19 @@ void on_player_leave(uint8_t id)
         const bool was_active = g_watch[id].active;
         g_watch[id] = {};
         if (was_active) {
-            H->log(M, SK_INFO, "revive: player %u left: its window ends without a price", id);
+            // GD-07 (BUG-1808): disconnecting while downed cannot escape death DNA fee or revive cooldown.
+            const double now = H ? H->time_seconds() : 0.0;
+            const std::string key = player_cd_key(id);
+            if (now > 0.0)
+                g_host_cd_until[key] = std::max(g_host_cd_until[key], now + kCooldownS);
+            if (is_host() && id != me() && on()) {
+                Price p = charge(id);
+                H->log(M, SK_INFO,
+                       "revive: player %u left while down: charged price kind %u (%.0f DNA) and kept cooldown (GD-07)",
+                       id, (unsigned)p.kind, p.amount);
+            } else {
+                H->log(M, SK_INFO, "revive: player %u left while down: kept cooldown (GD-07)", id);
+            }
             g_lines_next = 0;
         }
     }
@@ -228,6 +301,21 @@ bool partner_can_help_name(const std::string& name)
 LIFECYCLE_HOOK("revive.player", lifecycle::kPlayerLeave, 10, [](const lifecycle::Ctx& c) { on_player_leave(c.player); }, false);
 
 bool down() { return g_body != nullptr || g_kill_body != nullptr; }
+
+int local_cooldown_seconds()
+{
+    if (!H || !on() || down())
+        return 0;
+    const double now = H->time_seconds();
+    double eff_cd = g_revive_cd_until;
+    if (is_host()) {
+        auto it = g_host_cd_until.find(player_cd_key(me()));
+        if (it != g_host_cd_until.end() && it->second > eff_cd)
+            eff_cd = it->second;
+    }
+    double rem = cooldown_left(now, eff_cd, g_cooldown_fix);
+    return rem > 0.0 ? (int)std::ceil(rem) : 0;
+}
 
 bool pending()
 {
@@ -291,13 +379,19 @@ static void resolve(const Verdict& v)
         const double now = H->time_seconds();
         game::set_health(body, std::max(1.f, game::max_health(body) * kUpHealth));
         g_protect_until = now + kProtectS;
-        if (g_cooldown_fix)
+        if (g_cooldown_fix) {
             g_revive_cd_until = now + kCooldownS;
+            g_revive_cd_world = modes::current_world();
+        }
+        // GD-07 (BUG-1808): cross-trigger shared survival lockout so pack_rescue cannot chain right after revive.
+        teamplay::on_revived(now);
+        g_seen_rescue_at = teamplay::last_rescue_time();
         if (C.feed)
             C.feed(i18n::tr("You are back on your feet."));
         return;
     }
     g_revive_cd_until = 0; // actual death clears the cooldown for the fresh respawn
+    g_revive_cd_world = 0;
     game::apply_damage(body, 1e6f, 0, nullptr); // the game's own death: the caption, the respawn at the nest
     if (alive(body)) { // the game takes no damage now (a pausing caption): again until it does
         g_kill_body = body;
@@ -357,31 +451,52 @@ bool down_now(void* avatar, float& damage)
     if (!in.lethal || !in_creature() || avatar != game::avatar()) // (the common case: no partner list below)
         return false;
     const double now = H->time_seconds();
+    sync_pack_rescue_bump(now);
+    const uint32_t cur_world = modes::current_world();
+    if (g_revive_cd_world != 0 && cur_world != 0 && g_revive_cd_world != cur_world) {
+        g_revive_cd_until = 0;
+        g_revive_cd_world = 0;
+    }
     in.revive = true;
     in.partner_here = false;
     if (C.peers) {
         const uint8_t my = me();
+        const net::Vec3 my_pos = game::position(avatar);
+        const bool my_pos_ok = std::isfinite(my_pos.x) && std::isfinite(my_pos.y) && std::isfinite(my_pos.z);
         for (const auto& p : C.peers()) {
-            // BUG-1708 (CRE-13) / BUG-1773 (EARLY-11): require a standing, non-downed partner so a lethal hit does not enter a doomed 2 s wipe
+            // BUG-1708 (CRE-13) / BUG-1773 (EARLY-11) / GD-26 (BUG-1808): require a standing, non-downed partner
+            // within <= 60 m rescue range so a lethal hit far from partners does not stall death for 60 s.
             if (p.id != my && standing(p) && !is_down(p.id) && can_revive_pair(p.id, my, now)) {
-                in.partner_here = true;
-                break;
+                const float d = my_pos_ok ? net::dist(my_pos, p.pos) : 0.f;
+                if (partner_in_rescue_range(d)) {
+                    in.partner_here = true;
+                    break;
+                }
             }
         }
     }
     in.host_reads = is_host() || host_reads();
-    in.on_cooldown = on_cooldown(now, g_revive_cd_until, g_cooldown_fix);
+    double eff_cd = g_revive_cd_until;
+    if (is_host()) {
+        auto it = g_host_cd_until.find(player_cd_key(me()));
+        if (it != g_host_cd_until.end() && it->second > eff_cd)
+            eff_cd = it->second;
+    }
+    in.on_cooldown = on_cooldown(now, eff_cd, g_cooldown_fix);
     if (catch_hit(in) != Catch::Down) {
         if (in.partner_here && !in.host_reads)
             g_old_refused++; // an older host: the game's death, as before
         else if (in.partner_here && in.host_reads && in.on_cooldown) {
             g_cd_skips++;
-            int left = std::max(1, (int)std::ceil(cooldown_left(now, g_revive_cd_until, g_cooldown_fix)));
+            int left = std::max(1, (int)std::ceil(cooldown_left(now, eff_cd, g_cooldown_fix)));
             if (C.feed && now - g_cd_note_at > 1.5) {
                 g_cd_note_at = now;
                 C.feed(i18n::tr("Revive is on cooldown (") + std::to_string(left) + i18n::tr(" s left)"));
             }
             g_revive_cd_until = 0; // actual death clears the cooldown for the fresh respawn
+            g_revive_cd_world = 0;
+            if (is_host())
+                g_host_cd_until.erase(player_cd_key(me()));
         }
         return false;
     }
@@ -421,10 +536,19 @@ static Price charge(uint8_t v)
     PriceIn in;
     in.own_price = g_own_price_fix;
     in.dna_mode = C.dna_mode ? C.dna_mode() : 0;
-    in.pool_dna = game::dna();
+    const bool editor = in_editor();
+    const uint32_t cur_world = modes::current_world();
+    // GD-07 (BUG-1808): while Host is in Editor, game::dna() is the editor budget, not world DNA;
+    // compute price from the last real Creature world DNA (minus queued deferred fees) and defer deduction.
+    const float real_pool = editor
+                                ? ((g_host_last_dna_world == cur_world)
+                                       ? std::max(0.f, g_host_last_creature_dna - g_deferred_pool_charge)
+                                       : 0.f)
+                                : game::dna();
+    in.pool_dna = real_pool;
     in.own_wallet = C.has_wallet && C.has_wallet(v);
     if (v == me())
-        in.player_dna = game::dna();
+        in.player_dna = real_pool;
     else if (in.dna_mode == 2) {
         float d = 0;
         in.player_dna = own_progress::live_dna(v, d) ? d : 0.f;
@@ -433,17 +557,24 @@ static Price charge(uint8_t v)
     Price p = price_for(in);
     switch (p.kind) {
     case kPricePool:
-        // BUG-1651: while host is in Creature Editor, game::dna() is the editor budget, not world DNA.
-        if (in_editor()) {
-            p = {};
+        if (editor) {
+            g_deferred_pool_charge += p.amount;
+            g_deferred_world = cur_world;
+            H->log(M, SK_INFO,
+                   "revive: deferred %.0f DNA shared-pool death charge until host leaves editor (total %.0f, GD-07)",
+                   p.amount, g_deferred_pool_charge);
             break;
         }
         game::dna_set_raw(game::dna() - p.amount); // the host's total (shared: every game follows it)
         break;
     case kPriceWallet:
         if (v == me()) {
-            if (in_editor()) {
-                p = {};
+            if (editor) {
+                g_deferred_pool_charge += p.amount;
+                g_deferred_world = cur_world;
+                H->log(M, SK_INFO,
+                       "revive: deferred %.0f DNA host-wallet death charge until host leaves editor (total %.0f, GD-07)",
+                       p.amount, g_deferred_pool_charge);
                 break;
             }
             game::dna_set_raw(game::dna() - p.amount); // the host's own DNA (own wallet: nobody else's)
@@ -513,7 +644,7 @@ static void send_free_expire(uint8_t v, uint32_t id)
 }
 
 static void host_tick(double now, void* avatar, const std::vector<net::PlayerState>& peers,
-                      bool host_in_editor = false, bool host_respawn_grace = false)
+                      bool host_in_editor = false, bool host_respawn_grace = false, double dt = 0.0)
 {
     // H10-C: when revive is disabled (setting off or Rivals active), close every active watch and clear remote tags
     if (!on()) {
@@ -566,6 +697,12 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
         Watch& w = g_watch[v];
         if (!w.active)
             continue;
+        // GD-07 (BUG-1808): pause persistent per-player revive CD while player is downed.
+        if (dt > 0.0) {
+            auto it = g_host_cd_until.find(player_cd_key(v));
+            if (it != g_host_cd_until.end())
+                pause_cooldown_while_down(it->second, dt, now);
+        }
         if (v == my && !w.gave_up && (give_up::held(H, now) || now < g_test_give_up)) {
             w.gave_up = true;
             g_test_give_up = 0;
@@ -591,10 +728,13 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
         if (st == Step::Revived) {
             g_revives++;
             vd.result = R_REVIVED;
+            if (g_cooldown_fix)
+                g_host_cd_until[player_cd_key(v)] = now + kCooldownS;
             note(who + " was revived.", true);
         } else {
             (gave_up ? g_gave_up : g_expired)++;
             vd.result = R_EXPIRED;
+            g_host_cd_until.erase(player_cd_key(v));
             vd.price = charge(v);
             note(who + (gave_up ? " gave up" : " was not revived") + ": back at the nest. The price: " +
                      price_text(vd.price) + ".",
@@ -664,8 +804,19 @@ void tick(double now)
         return;
     if (!C.sess->connected()) {
         if (g_body || g_lines_open || !g_remote.empty())
-            forget();
+            forget(false);
+        g_prev_tick_at = -1.0;
         return;
+    }
+    g_was_host = is_host();
+    const double dt = (g_prev_tick_at > 0.0 && now > g_prev_tick_at) ? std::min(now - g_prev_tick_at, 1.0) : 0.0;
+    g_prev_tick_at = now;
+    sync_pack_rescue_bump(now);
+    if (down() && dt > 0.0) {
+        // GD-07 (BUG-1808): pause both revive and pack_rescue cooldowns while downed so 58 s down recharges nothing.
+        pause_cooldown_while_down(g_revive_cd_until, dt, now);
+        teamplay::pause_rescue_cooldown(dt, now);
+        g_seen_rescue_at = teamplay::last_rescue_time();
     }
     void* avatar = game::avatar();
     // BUG-1651: host in Creature Editor: clear host's own body and keep host_tick running with avatar=nullptr so
@@ -681,7 +832,7 @@ void tick(double now)
         g_kill_serial = 0;
         g_kill_was_baby = false;
         const std::vector<net::PlayerState> peers = C.peers ? C.peers() : std::vector<net::PlayerState>{};
-        host_tick(now, nullptr, peers, true, false); // BUG-1708 (CRE-13): host alive in Editor does not trigger party wipe
+        host_tick(now, nullptr, peers, true, false, dt); // BUG-1708 (CRE-13): host alive in Editor does not trigger party wipe
         return;
     }
     // Host momentarily without an avatar in Creature stage (e.g. nest respawn): keep host_tick running for guests.
@@ -699,7 +850,7 @@ void tick(double now)
             g_host_no_avatar_since = now;
         const bool respawn_grace = (now - g_host_no_avatar_since) < kHostRespawnGraceS;
         const std::vector<net::PlayerState> peers = C.peers ? C.peers() : std::vector<net::PlayerState>{};
-        host_tick(now, nullptr, peers, false, respawn_grace); // BUG-1708 (CRE-13): brief nest-respawn grace
+        host_tick(now, nullptr, peers, false, respawn_grace, dt); // BUG-1708 (CRE-13): brief nest-respawn grace
         return;
     }
     g_host_no_avatar_since = -1;
@@ -719,8 +870,24 @@ void tick(double now)
             send(0, K_CANCEL, g_local_id);
         }
         if (g_body || g_lines_open || !g_remote.empty())
-            forget();
+            forget(false);
         return;
+    }
+    // GD-07 (BUG-1808): flush deferred Editor death DNA fees once Host returns to Creature stage, and track real DNA.
+    if (is_host()) {
+        const uint32_t cur_world = modes::current_world();
+        if (g_deferred_pool_charge > 0.f) {
+            if (g_deferred_world == 0 || g_deferred_world == cur_world) {
+                const float take = std::min(game::dna(), g_deferred_pool_charge);
+                if (take > 0.f)
+                    game::dna_set_raw(game::dna() - take);
+                H->log(M, SK_INFO, "revive: applied deferred %.0f DNA death charge on editor return (GD-07)", take);
+            }
+            g_deferred_pool_charge = 0.f;
+            g_deferred_world = 0;
+        }
+        g_host_last_creature_dna = game::dna();
+        g_host_last_dna_world = cur_world;
     }
     if (g_body && g_body != avatar) { // another body (an editor, a load): the knockout is over (H10-A)
         const uint32_t old_id = g_local_id;
@@ -747,7 +914,7 @@ void tick(double now)
     }
     const std::vector<net::PlayerState> peers = C.peers ? C.peers() : std::vector<net::PlayerState>{};
     if (is_host())
-        host_tick(now, avatar, peers);
+        host_tick(now, avatar, peers, false, false, dt);
     else if (is_guest())
         guest_tick(now);
 }
@@ -791,6 +958,26 @@ void on_message(uint8_t from, net::Reader& r)
             return;
         if (!on() || !peer_reads_id(from)) { // (never from an older peer: it does not know the type)
             g_old_refused++;
+            return;
+        }
+        // GD-07 (BUG-1808): Host-authoritative persistent cooldown check prevents disconnect/rejoin CD reset.
+        const std::string pkey = player_cd_key(from);
+        auto cdit = g_host_cd_until.find(pkey);
+        if (cdit != g_host_cd_until.end() && on_cooldown(now, cdit->second, g_cooldown_fix)) {
+            g_cd_skips++;
+            w.id = id;
+            w.active = false;
+            g_host_cd_until.erase(cdit);
+            Verdict vd;
+            vd.id = id;
+            vd.result = R_EXPIRED;
+            vd.price = charge(from);
+            net::Writer o;
+            o.u8(K_RESULT);
+            o.u32(modes::current_world());
+            write_verdict(o, vd);
+            C.sess->send_reliable_to(from, net::MSG_RESCUE, o);
+            H->log(M, SK_INFO, "revive: player %u knockout %u expired on persistent cooldown (GD-07)", from, id);
             return;
         }
         if (w.active)
@@ -857,6 +1044,13 @@ std::string command(const std::vector<std::string>& a)
     if (a.size() >= 3 && a[1] == "cd") { // tests (BUG-1632): set/clear revive cooldown remaining (seconds)
         double s = std::clamp(atof(a[2].c_str()), 0.0, 300.0);
         g_revive_cd_until = s > 0 ? H->time_seconds() + s : 0;
+        g_revive_cd_world = s > 0 ? modes::current_world() : 0;
+        if (is_host()) {
+            if (s > 0)
+                g_host_cd_until[player_cd_key(me())] = g_revive_cd_until;
+            else
+                g_host_cd_until.clear();
+        }
         return "revive cd set\n";
     }
     if (a.size() >= 2 && a[1] == "down") { // tests: a lethal hit on the own creature through the game's damage path

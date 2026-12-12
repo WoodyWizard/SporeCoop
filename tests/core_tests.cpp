@@ -1210,9 +1210,14 @@ int main()
         using namespace settings;
         Values defaults;
         Values lobby_rivals = defaults;
+        // GD-01, GD-02, GD-65 (BUG-1817): All rivals sets kCivOwnMoney=1, kSpaceRivals=1, kFriendlyFire=0,
+        // keeps kSpaceAllies=1 and kSpaceFinale=1, and keeps Together co-op bonuses intact (suppressed per-stage via off_in_rivals).
         CHECK(apply_mode_preset_values(lobby_rivals, defaults, true) > 0);
-        CHECK(lobby_rivals.v[kFriendlyFire] == 1 && lobby_rivals.v[kSwitchVote] == 0 &&
-              lobby_rivals.v[kCivOwnMoney] == 1 && lobby_rivals.v[kSpaceContracts] == 0);
+        CHECK(lobby_rivals.v[kFriendlyFire] == 0 && lobby_rivals.v[kSwitchVote] == 1 &&
+              lobby_rivals.v[kCivOwnMoney] == 1 && lobby_rivals.v[kSpaceContracts] == 1 &&
+              lobby_rivals.v[kSpaceAllies] == 1 && lobby_rivals.v[kSpaceFinale] == 1);
+        CHECK(suppressed_in_rivals(kSwitchVote, true) && suppressed_in_rivals(kSpaceContracts, true) &&
+              !suppressed_in_rivals(kSpaceAllies, true) && !suppressed_in_rivals(kSpaceFinale, true));
 
         Values stored_together = defaults;
         stored_together.v[kFriendlyFire] = 0;
@@ -1394,6 +1399,33 @@ int main()
         CHECK(civ_pkts.size() == 2);
         for (size_t sz : civ_pkts)
             CHECK(sz <= 1150 && sz <= 1165);
+    }
+    // GD-03 & GD-68 (BUG-1817): Civ Rivals City Planner 60 s pause budget + 30 s cooldown, and Tribe/Civ editor notice
+    {
+        using namespace busy_model;
+        RivalsPlannerBudget b;
+        bool capped = false;
+        CHECK(b.step(true, 100.0, &capped) && !capped);
+        CHECK(b.step(true, 159.0, &capped) && !capped);
+        CHECK(!b.step(true, 160.0, &capped) && capped);  // hits 60 s max hold -> forced cooldown
+        CHECK(!b.step(true, 161.0, &capped) && !capped); // stays released while still open
+        CHECK(!b.step(false, 170.0, &capped));           // Host closes planner
+        CHECK(!b.step(true, 185.0, &capped));            // blocked during 30 s cooldown (160..190)
+        CHECK(b.step(true, 190.0, &capped) && !capped);  // allowed again once 30 s cooldown ends
+
+        // Rapid open/close spam cannot reset 60 s limit (55 s open, 1 s close drains 2 s -> 53 s, caps after 7 s)
+        RivalsPlannerBudget spam;
+        CHECK(spam.step(true, 100.0, &capped));
+        CHECK(spam.step(true, 155.0, &capped));
+        CHECK(!spam.step(false, 156.0, &capped));
+        CHECK(spam.step(true, 157.0, &capped));
+        CHECK(!spam.step(true, 165.0, &capped) && capped);
+
+        // GD-68: Tribe/Civ editor note clarifies what carries over
+        Edge ed{State::None, State::Editor, 0};
+        CHECK(note(ed, "Host", Act::Local, 2).find("village/city captures") != std::string::npos);
+        CHECK(note(ed, "Host", Act::Local, 3).find("village/city captures") != std::string::npos);
+        CHECK(note(ed, "Host", Act::Local, 1).find("play on alone until Host is back") != std::string::npos);
     }
     if (g_fail) {
         printf("core_tests: %d FAILED\n", g_fail);

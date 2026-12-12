@@ -13,6 +13,8 @@
 #include "game.h"
 #include "modes.h"
 #include "rejoin.h"
+#include "space_logic.h"
+#include "space_rivals.h"
 #include "sporekit_game.hpp"
 #include "world.h"
 
@@ -265,7 +267,10 @@ static int setting_of(const std::string& name)
 bool feature_allowed(const std::string& name)
 {
     int id = setting_of(name);
-    return id < 0 || settings::on((settings::Id)id);
+    bool setting_on = id < 0 || settings::on((settings::Id)id);
+    bool is_af = (name == "allies" || name == "finale");
+    return spacelogic::feature_allowed_for_space(setting_on, is_af,
+                                                 spacerivals::stage_rivals_wanted() || spacerivals::active());
 }
 static bool live(size_t i) { return g_on[i] && feature_allowed(all()[i].name); }
 

@@ -349,7 +349,19 @@ static std::unordered_map<uint32_t, PendingTradePrompt> g_pending_trade_prompts;
 static std::unordered_map<uint32_t, PendingNpcOffer> g_pending_npc_offers;       // speaker_pol -> pending NPC offer
 static std::map<std::pair<uint8_t, uint32_t>, double> g_npc_offer_cooldown;      // BUG-1780 (CIV-01): (actor, npc_pol) -> last offer time
 static double g_last_gift_inf_at[kMaxPlayers] = {-100.0, -100.0, -100.0, -100.0};
+static double g_last_gift_pair_at[kMaxPlayers][kMaxPlayers] = {
+    {-1000.0, -1000.0, -1000.0, -1000.0},
+    {-1000.0, -1000.0, -1000.0, -1000.0},
+    {-1000.0, -1000.0, -1000.0, -1000.0},
+    {-1000.0, -1000.0, -1000.0, -1000.0},
+}; // GD-38: reciprocal Ally gift suppression window (180 s)
 static double g_last_allied_trade_inf_at[kMaxPlayers] = {-100.0, -100.0, -100.0, -100.0}; // BUG-1781 (CIV-05)
+static double g_last_trade_delivery_inf_at[kMaxPlayers] = {-100.0, -100.0, -100.0, -100.0}; // GD-38: TradeDelivery cap
+static bool g_spec_picked_once[kMaxPlayers] = {}; // GD-37: one-time starting specialty pick per Civ match
+static double g_takeover_at[kMaxPlayers] = {-1.0, -1.0, -1.0, -1.0}; // GD-37: nation assignment timestamp
+static int g_extra_spec_vehs[kMaxPlayers] = {}; // GD-37: extra specialty vehicles spawned after takeover
+static bool g_in_global_sw_launch = false; // GD-36: suppress 0x05776D99 auto-war during Tier-3 global superweapon
+CALL_GUARD("civ_rivals.global_sw", g_in_global_sw_launch);
 static double g_last_together_comm_notice = -100.0;                                       // BUG-1781 (CIV-06)
 struct PendingDraftApply {
     DraftApplyMsg msg{};
@@ -573,6 +585,8 @@ bool is_reserved_nation(void* civ)
     if (!pol || pol == 0xFFFFFFFFu)
         return false;
     int pid = player_of_pol(pol);
+    if (pid == 0)
+        return false; // GD-37: host entry in g_saved_nations (for spec_picked persistence) is never an offline reserved nation
     if (pid >= 1 && pid < kMaxPlayers)
         return true;
     return is_host() && g_saved_nations.is_reserved_pol(pol);
@@ -1719,6 +1733,12 @@ static void reset_state()
     for (int i = 0; i < kMaxPlayers; i++) {
         g_last_gift_inf_at[i] = -100.0;
         g_last_allied_trade_inf_at[i] = -100.0;
+        g_last_trade_delivery_inf_at[i] = -100.0;
+        g_spec_picked_once[i] = false;
+        g_takeover_at[i] = -1.0;
+        g_extra_spec_vehs[i] = 0;
+        for (int j = 0; j < kMaxPlayers; j++)
+            g_last_gift_pair_at[i][j] = -1000.0;
     }
     g_last_together_comm_notice = -100.0;
     g_designs_dirty = true;
@@ -1786,7 +1806,8 @@ static void on_lifecycle_event(const lifecycle::Ctx& c)
                 if (g_fix_civ_rejoin_nation) {
                     std::string pkey = !g_slot_key[pid].empty() ? g_slot_key[pid] : player_stable_key(pid);
                     if (!pkey.empty() && pol) {
-                        g_saved_nations.remember(pkey, pol, g_nations[pid].cap_pos, g_nations[pid].cap_specialty);
+                        g_saved_nations.remember(pkey, pol, g_nations[pid].cap_pos, g_nations[pid].cap_specialty,
+                                                 g_spec_picked_once[pid]);
                         if (H && M)
                             H->log(M, SK_INFO,
                                    "civ_rivals: preserved nation pol=0x%08X for disconnected player %u (key=%s, BUG-1581)",
@@ -1796,6 +1817,14 @@ static void on_lifecycle_event(const lifecycle::Ctx& c)
                 g_nations[pid] = PlayerNation{pid, 0, {}, 0.0f, false};
                 g_slot_key[pid].clear();
                 g_species_applied[pid] = creations::Key{};
+                g_last_trade_delivery_inf_at[pid] = -100.0;
+                g_spec_picked_once[pid] = false;
+                g_takeover_at[pid] = -1.0;
+                g_extra_spec_vehs[pid] = 0;
+                for (int j = 0; j < kMaxPlayers; j++) {
+                    g_last_gift_pair_at[pid][j] = -1000.0;
+                    g_last_gift_pair_at[j][pid] = -1000.0;
+                }
                 g_assign_dirty = true;
             }
         }
@@ -1968,6 +1997,10 @@ void on_rel_apply(uint32_t polA, uint32_t polB, uint32_t event_id, float /*value
     // Bridge native Civ comm-screen war/hostility actions into Rivals War so players declaring war
     // through Spore's diplomacy screen do not stay stuck in Neutral with blocked PvP damage.
     if (is_native_civ_war_event(event_id)) {
+        // GD-36: Tier-3 global superweapons broadcast 0x05776D99 planet-wide; do not auto-declare War on Neutral
+        // rivals during a global launch so non-War rivals stay exempt.
+        if (g_in_global_sw_launch && event_id == 0x05776D99u)
+            return;
         int pa = player_of_pol(polA);
         int pb = player_of_pol(polB);
         uint8_t me = my_id();
@@ -2037,45 +2070,37 @@ void on_rel_apply(uint32_t polA, uint32_t polB, uint32_t event_id, float /*value
     }
 }
 
-static bool block_global_sw_launch(void* city, int sw_type)
-{
-    if (!active() || !city)
-        return false;
-    uint32_t att_pol = civ::pol_of(city);
-    int attacker_pid = player_of_pol(att_pol);
-    uint8_t att = attacker_pid >= 0 ? (uint8_t)attacker_pid : 0xFF;
-    bool blocked = superweapon_blocked_by_capital(att, sw_type, false, {}, g_nations);
-    if (!blocked && is_host() && g_fix_civ_rejoin_nation)
-        blocked = superweapon_blocked_by_reserved_capital(att_pol, sw_type, false, {}, g_saved_nations);
-    if (blocked) {
-        g_st.sw_blocked++;
-        if (H && M)
-            H->log(M, SK_INFO,
-                   "civ_rivals: blocked global superweapon type=%d from city %p (rival capital inviolable, BUG-1549/1664)",
-                   sw_type, city);
-        return true;
-    }
-    return false;
-}
-
+// GD-36: Tier-3 global superweapons (2=ICBM, 5=Fanatical Frenzy, 8=Global Merger) are allowed to launch in
+// Civ Rivals; player capitals, reserved offline capitals, and non-War rival cities are exempt inside
+// damage_gate, block_capture, block_convert, and h_CityChangeOwner, while g_in_global_sw_launch prevents
+// planet-wide 0x05776D99 hostility from auto-declaring Rivals War on Neutral players.
 static void SK_THISCALL h_LaunchGlobalSW(void* city)
 {
-    if (block_global_sw_launch(city, 2))
+    if (active()) {
+        callguard::Hold global_sw(g_in_global_sw_launch);
+        o_LaunchGlobalSW(city);
         return;
+    }
     o_LaunchGlobalSW(city);
 }
 
 static void SK_THISCALL h_LaunchFanaticalFrenzy(void* city)
 {
-    if (block_global_sw_launch(city, 5))
+    if (active()) {
+        callguard::Hold global_sw(g_in_global_sw_launch);
+        o_LaunchFanaticalFrenzy(city);
         return;
+    }
     o_LaunchFanaticalFrenzy(city);
 }
 
 static void SK_THISCALL h_LaunchGlobalMerger(void* city)
 {
-    if (block_global_sw_launch(city, 8))
+    if (active()) {
+        callguard::Hold global_sw(g_in_global_sw_launch);
+        o_LaunchGlobalMerger(city);
         return;
+    }
     o_LaunchGlobalMerger(city);
 }
 
@@ -2085,6 +2110,10 @@ static void SK_THISCALL h_CityChangeOwner(void* city, uint32_t new_pol, bool a3,
     // city+0x33C (mbIsPlayerCity) == 0, which is true for Guests on Host! Preserve pre-capture specialty when
     // change_spec==false so the Keep/Convert specialty dialog works identically for Guests.
     uint32_t old_pol = (active() && is_host() && city) ? civ::pol_of(city) : 0u;
+    // GD-36: protect player capitals, reserved offline capitals, and non-War rival cities against any direct
+    // ChangeOwner call (including Tier-3 Fanatical Frenzy / Global Merger).
+    if (active() && is_host() && city && old_pol && old_pol != new_pol && block_capture(city, new_pol))
+        return;
     int prev_spec = -1;
     bool preserve = false;
     if (active() && is_host() && city && !change_spec && player_of_pol(new_pol) >= 1 &&
@@ -2702,13 +2731,24 @@ static float SK_THISCALL h_TradeDelivery(void* city, uint32_t trader_pol, float 
         int trader_pid = player_of_pol(trader_pol);
         int city_pid = player_of_pol(civ::pol_of(city));
         if (trader_pid >= 0 && trader_pid < kMaxPlayers && trader_pid != city_pid) {
-            rivals::grant_influence((uint8_t)trader_pid, kTradeInfluenceGain, "trade route");
-            g_st.inf_trade++;
-            if (city_pid >= 0 && city_pid < kMaxPlayers && rivals::allied((uint8_t)trader_pid, (uint8_t)city_pid)) {
+            // GD-38: rate-cap TradeDelivery Influence to at most +5 per 30.0 s per player.
+            double now = now_s();
+            bool granted = false;
+            if (trade_delivery_grants_influence(now, g_last_trade_delivery_inf_at[trader_pid])) {
+                g_last_trade_delivery_inf_at[trader_pid] = now;
+                rivals::grant_influence((uint8_t)trader_pid, kTradeInfluenceGain, "trade route");
+                g_st.inf_trade++;
+                granted = true;
+            }
+            if (city_pid >= 0 && city_pid < kMaxPlayers && rivals::allied((uint8_t)trader_pid, (uint8_t)city_pid) &&
+                trade_delivery_grants_influence(now, g_last_trade_delivery_inf_at[city_pid])) {
+                g_last_trade_delivery_inf_at[city_pid] = now;
                 rivals::grant_influence((uint8_t)city_pid, kTradeInfluenceGain, "allied trade");
                 g_st.inf_trade++;
+                granted = true;
             }
-            g_assign_dirty = true;
+            if (granted)
+                g_assign_dirty = true;
         }
     }
     return ret;
@@ -2877,6 +2917,10 @@ static void host_ensure_assignments(double now)
     if (!g_nations[0].assigned || g_nations[0].pol_id != host_pol) {
         g_nations[0] = {0, host_pol, host_cap, F<float>(host_civ, kCivWealth), true, host_spec8};
         g_slot_key[0] = "host";
+        g_takeover_at[0] = now;
+        g_extra_spec_vehs[0] = 0;
+        if (g_fix_civ_rejoin_nation && g_saved_nations.specialty_picked("host"))
+            g_spec_picked_once[0] = true;
         g_assign_dirty = true;
     } else {
         g_nations[0].wealth = F<float>(host_civ, kCivWealth);
@@ -3035,12 +3079,16 @@ static void host_ensure_assignments(double now)
             F<uint8_t>(gc, kCivIsSmall) = 0; // BUG-1690: +3 VehicleSlotsMax parity on Host
         int8_t cap_spec8 = valid_native_specialty(cap_native) ? (int8_t)cap_native : (int8_t)-1;
         g_nations[pl.id] = {pl.id, pick, cap, w, true, cap_spec8};
+        g_takeover_at[pl.id] = now;
+        g_extra_spec_vehs[pl.id] = 0;
+        g_spec_picked_once[pl.id] =
+            g_fix_civ_rejoin_nation && !pkey.empty() && g_saved_nations.specialty_picked(pkey);
         // BUG-1688 / BUG-1725: populate superweapon unlock flags (+0x484..+0x48F) AFTER g_nations[pl.id] is set
         if (a_CivRefreshUnlocks)
             thiscall<void>(a_CivRefreshUnlocks, gc);
         F<uint8_t>(gc, kCivIsPlayer) = 0;
         if (g_fix_civ_rejoin_nation && !pkey.empty())
-            g_saved_nations.remember(pkey, pick, cap, cap_spec8);
+            g_saved_nations.remember(pkey, pick, cap, cap_spec8, g_spec_picked_once[pl.id]);
         taken.push_back(pick);
         g_npc_rels.remove_npc(pick); // no longer an NPC nation
         host_apply_guest_species(pl.id, gc);
@@ -3289,7 +3337,15 @@ static void host_eval_stage_progress(double now)
     int assigned_count = 0;
     for (int i = 0; i < kMaxPlayers; i++)
         assigned_count += cc.present[i] ? 1 : 0;
-    if (assigned_count >= 2 || !g_saved_nations.by_key.empty())
+    bool has_saved_peer = false;
+    for (const auto& [k, sv] : g_saved_nations.by_key) {
+        (void)sv;
+        if (k != "host") {
+            has_saved_peer = true;
+            break;
+        }
+    }
+    if (assigned_count >= 2 || has_saved_peer)
         g_had_rivals_peer = true;
     // H12-C2: allow 2p->1p evaluation once a rival peer has played or is reserved so sole remaining player cannot softlock.
     if (assigned_count == 0 || (assigned_count < 2 && !g_had_rivals_peer))
@@ -3333,7 +3389,8 @@ static void host_eval_stage_progress(double now)
         spacerivals::set_guest_civ_cities(pid, clamped);
     }
 
-    int need = cities_needed_to_win(cc.total_contestable);
+    int remaining = cc.expansion_sites_left > 0 ? cc.expansion_sites_left : 0;
+    int need = cities_needed_to_win(cc.total_contestable + remaining);
     for (int i = 0; i < kMaxPlayers; i++) {
         if (!cc.present[i])
             continue;
@@ -3727,6 +3784,29 @@ bool block_convert(void* city, uint32_t converter_pol)
     return false;
 }
 
+bool is_city_sw_fx_protected(void* city, uint32_t attacker_pol)
+{
+    if (!active() || !city)
+        return false;
+    int ap = player_of_pol(attacker_pol);
+    int dp = player_of_pol(civ::pol_of(city));
+    bool is_cap = is_player_capital(city);
+    bool reserved_offline = (dp < 0) && is_reserved_city(city);
+    bool war = (ap >= 0 && dp >= 0) ? rivals::at_war((uint8_t)ap, (uint8_t)dp) : false;
+    uint8_t a = ap >= 0 ? (uint8_t)ap : 0xFF;
+    uint8_t d = dp >= 0 ? (uint8_t)dp : 0xFF;
+    return reserved_offline || city_capture_blocked(a, d, war, is_cap);
+}
+
+void note_vehicle_spawned(void* city)
+{
+    if (!active() || !is_host() || !city)
+        return;
+    int pid = player_of_pol(civ::pol_of(city));
+    if (pid >= 0 && pid < kMaxPlayers && g_nations[pid].assigned)
+        g_extra_spec_vehs[pid]++;
+}
+
 bool block_superweapon(uint8_t attacker_pid, int sw_type, const float* target)
 {
     if (!active())
@@ -3880,11 +3960,15 @@ static std::string host_apply_gift(uint8_t from, const GiftMsg& g)
     g_st.gifts_done++;
     if (g.kind == GiftKind::Spice)
         g_st.spice_gifts++;
-    // BUG-1723: enforce minimum gift size (>= 500) and per-sender cooldown (30 s) before granting Influence.
+    // BUG-1723 / GD-38: enforce minimum gift size (>= 500), per-sender 30 s cooldown, and 180 s reciprocal suppression.
     double now = now_s();
-    if (from < kMaxPlayers && gift_grants_influence(g.amount, now, g_last_gift_inf_at[from])) {
-        g_last_gift_inf_at[from] = now;
-        rivals::grant_influence(from, 5, "alliance gift");
+    if (from < kMaxPlayers && g.target_pid < kMaxPlayers) {
+        if (gift_grants_influence(g.amount, now, g_last_gift_inf_at[from],
+                                  g_last_gift_pair_at[g.target_pid][from])) {
+            g_last_gift_inf_at[from] = now;
+            rivals::grant_influence(from, 5, "alliance gift");
+        }
+        g_last_gift_pair_at[from][g.target_pid] = now;
     }
     host_broadcast_assign(now);
     if (C.sess) {
@@ -3918,26 +4002,30 @@ static std::string request_gift(uint8_t target_pid, GiftKind kind, float amount)
     return "not connected";
 }
 
-// ---- BUG-1590: Guest Civ Rivals starting specialty choice (Military / Religious / Economic) ----
+// ---- BUG-1590 / GD-37: One-time Civ Rivals starting specialty choice (Host & Guest, 1 city, <=120 s, 0 extra vehs) ----
 bool can_pick_my_specialty()
 {
-    if (!g_fix_civ_spec_pick || !active() || !is_guest())
+    if (!g_fix_civ_spec_pick || !active())
         return false;
     uint8_t me = my_id();
-    if (me == 0 || me >= kMaxPlayers || !g_nations[me].assigned)
+    if (me >= kMaxPlayers || !g_nations[me].assigned)
         return false;
     void* mc = civ_by_pol(g_nations[me].pol_id);
     if (!mc)
         return false;
     int cities = (int)civ::vec_of((uint8_t*)mc + civ::kCivCities).size();
-    return can_pick_starting_specialty(true, cities, kCitySpecMilitary);
+    std::string pkey = !g_slot_key[me].empty() ? g_slot_key[me] : (me == 0 ? std::string("host") : player_stable_key(me));
+    bool already = g_spec_picked_once[me] ||
+                   (is_host() && g_fix_civ_rejoin_nation && !pkey.empty() && g_saved_nations.specialty_picked(pkey));
+    double elapsed = (g_takeover_at[me] >= 0.0) ? std::max(0.0, now_s() - g_takeover_at[me]) : 0.0;
+    return can_pick_starting_specialty(true, cities, kCitySpecMilitary, already, elapsed, g_extra_spec_vehs[me]);
 }
 
 static std::string host_apply_spec_pick(uint8_t pid, int target_spec)
 {
     if (!g_fix_civ_spec_pick || !active() || !is_host())
         return "not host in Civ Rivals";
-    if (pid == 0 || pid >= kMaxPlayers || !g_nations[pid].assigned)
+    if (pid >= kMaxPlayers || !g_nations[pid].assigned)
         return "player nation not assigned";
     if (!valid_native_specialty(target_spec))
         return "invalid specialty";
@@ -3945,16 +4033,30 @@ static std::string host_apply_spec_pick(uint8_t pid, int target_spec)
     if (!gc)
         return "player nation not found";
     auto cs = civ::vec_of((uint8_t*)gc + civ::kCivCities);
-    if (!can_pick_starting_specialty(true, (int)cs.size(), target_spec))
-        return i18n::tr("Cannot change starting specialty after capturing another city",
-                        "Нельзя сменить стартовую специализацию после захвата второго города");
+    std::string pkey = !g_slot_key[pid].empty() ? g_slot_key[pid] : (pid == 0 ? std::string("host") : player_stable_key(pid));
+    bool already = g_spec_picked_once[pid] ||
+                   (g_fix_civ_rejoin_nation && !pkey.empty() && g_saved_nations.specialty_picked(pkey));
+    double elapsed = (g_takeover_at[pid] >= 0.0) ? std::max(0.0, now_s() - g_takeover_at[pid]) : 0.0;
+    if (!can_pick_starting_specialty(true, (int)cs.size(), target_spec, already, elapsed, g_extra_spec_vehs[pid])) {
+        if (already)
+            return i18n::tr("Starting specialty can only be changed once per Civ match",
+                            "Стартовую специализацию можно сменить только один раз за этап Цивилизации");
+        if (cs.size() != 1)
+            return i18n::tr("Cannot change starting specialty after capturing another city",
+                            "Нельзя сменить стартовую специализацию после захвата второго города");
+        if (elapsed > kStartingSpecPickWindow)
+            return i18n::tr("Starting specialty window (120 s) has expired",
+                            "Окно смены стартовой специализации (120 с) истекло");
+        return i18n::tr("Cannot change starting specialty after buying extra vehicles",
+                        "Нельзя сменить стартовую специализацию после покупки техники");
+    }
     int old_spec = skg::readable(cs[0], civ::kCitySpecialty + 4) ? F<int>(cs[0], civ::kCitySpecialty) : -1;
     apply_city_specialty(cs[0], gc, target_spec);
     ensure_civ_vehicle_designs(gc, pid, target_spec);
     g_nations[pid].cap_specialty = (int8_t)target_spec;
-    std::string pkey = !g_slot_key[pid].empty() ? g_slot_key[pid] : player_stable_key(pid);
+    g_spec_picked_once[pid] = true;
     if (g_fix_civ_rejoin_nation && !pkey.empty())
-        g_saved_nations.remember(pkey, g_nations[pid].pol_id, g_nations[pid].cap_pos, (int8_t)target_spec);
+        g_saved_nations.remember(pkey, g_nations[pid].pol_id, g_nations[pid].cap_pos, (int8_t)target_spec, true);
     uint8_t hist_spec = history::native_city_spec_to_history(target_spec);
     if (hist_spec != history::kCivSpecNone)
         history::set_civ_start_specialty(pid, hist_spec);
@@ -3964,7 +4066,7 @@ static std::string host_apply_spec_pick(uint8_t pid, int target_spec)
     g_designs_dirty = true;
     host_broadcast_assign(now_s());
     if (H && M)
-        H->log(M, SK_INFO, "civ_rivals: player %u (%s) picked starting specialty %d -> %d (%s, BUG-1590)",
+        H->log(M, SK_INFO, "civ_rivals: player %u (%s) picked starting specialty %d -> %d (%s, BUG-1590/GD-37)",
                (unsigned)pid, C.sess ? C.sess->name_of(pid).c_str() : "?", old_spec, target_spec,
                civ_specialty_name(target_spec));
     if (C.notice && C.sess) {
@@ -3985,15 +4087,25 @@ std::string request_spec_pick(int target_spec)
         return "Civ Rivals not active";
     if (!valid_native_specialty(target_spec))
         return "invalid specialty";
+    if (is_host())
+        return host_apply_spec_pick(0, target_spec);
     if (!is_guest())
-        return "guest only";
-    if (!can_pick_my_specialty())
+        return "not connected";
+    if (!can_pick_my_specialty()) {
+        uint8_t me = my_id();
+        if (me < kMaxPlayers && g_spec_picked_once[me])
+            return i18n::tr("Starting specialty can only be changed once per Civ match",
+                            "Стартовую специализацию можно сменить только один раз за этап Цивилизации");
         return i18n::tr("Cannot change starting specialty after capturing another city",
                         "Нельзя сменить стартовую специализацию после захвата второго города");
+    }
     net::Writer w;
     write_spec_pick(w, {(uint8_t)target_spec});
     if (!rivals::send_faction_to(0, rivals::Stage::Civ, kSkSpecPick, w))
         return "host does not support MSG_RIVALS_FACTION";
+    uint8_t me = my_id();
+    if (me < kMaxPlayers)
+        g_spec_picked_once[me] = true;
     return "";
 }
 
@@ -4022,6 +4134,9 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         std::array<PlayerNation, kMaxPlayers> parsed{};
         if (!read_assign(r, parsed))
             return;
+        uint8_t me = my_id();
+        if (me < kMaxPlayers && parsed[me].assigned && g_takeover_at[me] < 0.0)
+            g_takeover_at[me] = now_s();
         g_nations = parsed;
         g_st.assign_rx++;
         apply_guest_perspective(true);
@@ -4412,6 +4527,38 @@ static std::vector<rivals::UiRow> hook_extra_ui_rows()
         return rows;
     uint32_t kGold = 0xFFF2D479, kGreen = 0xFF7BE882;
     char buf[192];
+    // GD-37: symmetric 1-click starting specialty picker for Host (coop_ui.cpp shows it for Guests only).
+    if (is_host() && can_pick_my_specialty()) {
+        int cur = my_capital_specialty();
+        const char* cur_en = civ_specialty_name(cur);
+        const char* cur_ru = civ_specialty_name_ru(cur);
+        const char* cur_lbl = cur_en[0] ? i18n::tr(cur_en, cur_ru) : i18n::tr("None", "Нет");
+        std::string hdr = std::string(i18n::tr("Starting Specialty (one-time, before 2nd city): ",
+                                               "Стартовая специализация (1 раз, до 2-го города): ")) +
+                          cur_lbl;
+        rows.push_back({hdr, "", nullptr, kGold});
+        static const char* const kSpecEn[3] = {
+            "  Military (tanks / conquer)",
+            "  Religious (convert cities)",
+            "  Economic (trade / buy cities)",
+        };
+        static const char* const kSpecRu[3] = {
+            "  Военная (танки / захват)",
+            "  Религиозная (обращение городов)",
+            "  Торговая (торговля / выкуп)",
+        };
+        for (int sp = 0; sp <= 2; sp++) {
+            bool active_sp = (cur == sp);
+            rows.push_back({i18n::tr(kSpecEn[sp], kSpecRu[sp]),
+                            active_sp ? "" : i18n::tr("Choose", "Выбрать"),
+                            active_sp ? std::function<void()>(nullptr) : std::function<void()>([sp] {
+                                std::string err = request_spec_pick(sp);
+                                if (!err.empty() && C.feed)
+                                    C.feed(err);
+                            }),
+                            active_sp ? kGreen : 0u});
+        }
+    }
     rows.push_back({i18n::tr("Civ Rivals: Nations & Capitals", "Цивилизация Rivals: Нации и столицы"), "", nullptr, kGold});
     uint8_t me = my_id();
     for (int i = 0; i < kMaxPlayers; i++) {
@@ -4873,6 +5020,13 @@ std::string debug(const std::vector<std::string>& a)
             if (!valid_native_specialty(sp))
                 return "usage: coop.civ rivals spec <mil|rel|eco>\n";
             std::string err = request_spec_pick(sp);
+            return err.empty() ? "ok\n" : ("error: " + err + "\n");
+        }
+        if (is_host() && a.size() == 2) {
+            int sp = parse_civ_specialty_arg(a[1].c_str());
+            if (!valid_native_specialty(sp))
+                return "usage: coop.civ rivals spec [pid] <mil|rel|eco>\n";
+            std::string err = host_apply_spec_pick(0, sp);
             return err.empty() ? "ok\n" : ("error: " + err + "\n");
         }
         if (is_host() && a.size() >= 3) {

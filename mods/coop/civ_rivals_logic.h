@@ -170,6 +170,7 @@ struct SavedNation {
     uint32_t pol_id = 0;
     Vec3 cap_pos{};
     int8_t cap_specialty = -1;
+    bool starting_specialty_picked = false; // GD-37: one-time starting specialty pick persisted across rejoin/reload
 };
 
 struct NationMemory {
@@ -177,11 +178,21 @@ struct NationMemory {
 
     void clear() { by_key.clear(); }
 
-    void remember(const std::string& key, uint32_t pol_id, const Vec3& cap_pos, int8_t cap_specialty)
+    void remember(const std::string& key, uint32_t pol_id, const Vec3& cap_pos, int8_t cap_specialty,
+                  bool spec_picked = false)
     {
         if (key.empty() || !pol_id)
             return;
-        by_key[key] = {pol_id, cap_pos, cap_specialty};
+        bool picked = spec_picked;
+        if (auto it = by_key.find(key); it != by_key.end() && it->second.starting_specialty_picked)
+            picked = true;
+        by_key[key] = {pol_id, cap_pos, cap_specialty, picked};
+    }
+
+    bool specialty_picked(const std::string& key) const
+    {
+        auto it = by_key.find(key);
+        return it != by_key.end() && it->second.starting_specialty_picked;
     }
 
     bool has(const std::string& key) const { return !key.empty() && by_key.count(key) != 0; }
@@ -330,7 +341,9 @@ inline CapitalDamageAction capital_siege_gate(bool is_capital, bool is_hall, boo
             return CapitalDamageAction::ClampHp;
         return CapitalDamageAction::Allow;
     }
-    if (attacker_is_npc && alive_buildings <= kCapitalMinProtectedBuildings)
+    // GD-61: extend kCapitalMinProtectedBuildings to PvP capital sieges too so War rivals cannot raze 100%
+    // of a rival's inviolable capital to 0 income and 0 vehicle slots (NPC attackers still get repelled by caller).
+    if (dmg > 0.0f && alive_buildings <= kCapitalMinProtectedBuildings)
         return CapitalDamageAction::BlockAndRepel;
     return CapitalDamageAction::Allow;
 }
@@ -377,8 +390,10 @@ constexpr float kBuildingSellRefundRatio = 0.5f; // BUG-1724: native Spore 50% s
 constexpr float kMinGiftAmount = 100.0f;         // BUG-1723: minimum alliance gift amount
 constexpr float kMinGiftInfluenceAmount = 500.0f; // BUG-1723: minimum gift amount to earn Influence
 constexpr double kGiftInfluenceCooldown = 30.0;  // BUG-1723: per-sender Influence cooldown (seconds)
+constexpr double kReciprocalGiftWindow = 180.0;  // GD-38: suppress Ally gift Influence on reciprocal transfers
 constexpr double kNpcOfferCooldown = 60.0;       // BUG-1780 (CIV-01): per-(actor, npc) comm offer cooldown
 constexpr double kAlliedTradeInfluenceCooldown = 30.0; // BUG-1781 (CIV-05): per-player allied trade Influence cap window
+constexpr double kTradeDeliveryInfluenceCooldown = 30.0; // GD-38: per-player TradeDelivery Influence cap window
 constexpr float kMinHireAttackCost = 2000.0f;    // BUG-1723: minimum authoritative Hire Attack cost
 
 struct Quat4 {
@@ -442,10 +457,21 @@ inline float authoritative_hire_attack_cost(float wire_amount, int target_cities
     return std::min(kMaxGiftAmount, std::max(floor_cost, w));
 }
 
-inline bool gift_grants_influence(float amount, double now, double last_grant_at)
+inline bool trade_delivery_grants_influence(double now, double last_grant_at)
 {
-    return std::isfinite(amount) && amount >= kMinGiftInfluenceAmount &&
-           (last_grant_at < 0.0 || now - last_grant_at >= kGiftInfluenceCooldown);
+    return std::isfinite(now) && (last_grant_at < 0.0 || now - last_grant_at >= kTradeDeliveryInfluenceCooldown);
+}
+
+inline bool gift_grants_influence(float amount, double now, double last_grant_at,
+                                  double last_received_from_target_at = -1000.0)
+{
+    if (!std::isfinite(amount) || amount < kMinGiftInfluenceAmount)
+        return false;
+    if (last_grant_at >= 0.0 && now - last_grant_at < kGiftInfluenceCooldown)
+        return false;
+    if (last_received_from_target_at >= 0.0 && now - last_received_from_target_at < kReciprocalGiftWindow)
+        return false;
+    return true;
 }
 
 // BUG-1723 / BUG-1780 (CIV-01): verify NPC nation surrender eligibility on Host before annexing.
@@ -939,8 +965,16 @@ struct PlayerNation {
 
 inline bool is_global_superweapon(int sw_type)
 {
-    // Spore Civ global superweapons (docs/re/civ.md section F): 2, 5, 8
+    // Spore Civ global superweapons (docs/re/civ.md section F): 2=ICBM, 5=Fanatical Frenzy, 8=Global Merger
     return sw_type == 2 || sw_type == 5 || sw_type == 8;
+}
+
+// GD-36: hostile targeted Civ superweapons that must stay blocked within kCapitalSwProtectRadius of a rival capital.
+// Utility / buff / friendly superweapons (3=Healing Aura, 9=Static Bomb, 10=Invulnerability, 11=Diplo Dervish)
+// remain usable everywhere.
+inline bool is_hostile_targeted_superweapon(int sw_type)
+{
+    return sw_type == 0 || sw_type == 1 || sw_type == 4 || sw_type == 6 || sw_type == 7;
 }
 
 // BUG-1780 (CIV-03): Reject targeted superweapons (not 2/5/8) with near-zero target vectors (< 1.0f len^2)
@@ -998,25 +1032,25 @@ inline bool city_capture_blocked(uint8_t attacker_pid, uint8_t defender_pid, boo
     return false;
 }
 
-// Superweapon targeting gate:
-// - Global superweapons (2, 5, 8) hit every foreign city including rival capitals, so block when any rival has a capital.
-// - Targeted superweapons targeting within `kCapitalSwProtectRadius` of any rival player's capital are blocked.
+// Superweapon targeting gate (GD-36):
+// - Global superweapons (2=ICBM, 5=Fanatical Frenzy, 8=Global Merger) are allowed to launch globally
+//   (!has_target or zero target vector); player capitals and non-War rival cities are exempt inside
+//   capture/convert/damage hooks instead of blocking the entire button.
+// - The 120m rival-capital proximity guard applies strictly to HOSTILE targeted superweapons
+//   (or an explicit non-zero target point placed directly onto a rival capital).
 inline bool superweapon_blocked_by_capital(uint8_t attacker_pid, int sw_type, bool has_target, const Vec3& target,
                                            const std::array<PlayerNation, kMaxPlayers>& nations,
                                            uint8_t* protected_owner = nullptr)
 {
     if (is_global_superweapon(sw_type)) {
-        for (int i = 0; i < kMaxPlayers; i++) {
-            if (nations[i].assigned && nations[i].player_id != attacker_pid) {
-                if (protected_owner)
-                    *protected_owner = nations[i].player_id;
-                return true;
-            }
-        }
+        if (!has_target)
+            return false;
+        float len2 = target.x * target.x + target.y * target.y + target.z * target.z;
+        if (!std::isfinite(len2) || len2 < 1.0f)
+            return false;
+    } else if (!is_hostile_targeted_superweapon(sw_type) || !has_target) {
         return false;
     }
-    if (!has_target)
-        return false;
     for (int i = 0; i < kMaxPlayers; i++) {
         if (!nations[i].assigned || nations[i].player_id == attacker_pid)
             continue;
@@ -1029,17 +1063,25 @@ inline bool superweapon_blocked_by_capital(uint8_t attacker_pid, int sw_type, bo
     return false;
 }
 
-// RTS-06: Protect disconnected players' reserved capitals in NationMemory against both global and targeted superweapons.
+// RTS-06 / GD-36: Protect disconnected players' reserved capitals in NationMemory against hostile targeted superweapons
+// (global superweapons launch freely and exempt reserved capitals inside capture/convert/damage hooks).
 inline bool superweapon_blocked_by_reserved_capital(uint32_t attacker_pol, int sw_type, bool has_target,
                                                     const Vec3& target, const NationMemory& saved)
 {
+    if (is_global_superweapon(sw_type)) {
+        if (!has_target)
+            return false;
+        float len2 = target.x * target.x + target.y * target.y + target.z * target.z;
+        if (!std::isfinite(len2) || len2 < 1.0f)
+            return false;
+    } else if (!is_hostile_targeted_superweapon(sw_type) || !has_target) {
+        return false;
+    }
     for (const auto& [k, sv] : saved.by_key) {
         (void)k;
         if (!sv.pol_id || (attacker_pol != 0 && sv.pol_id == attacker_pol))
             continue;
-        if (is_global_superweapon(sw_type))
-            return true;
-        if (has_target && dist3(target, sv.cap_pos) <= kCapitalSwProtectRadius)
+        if (dist3(target, sv.cap_pos) <= kCapitalSwProtectRadius)
             return true;
     }
     return false;
@@ -1089,6 +1131,8 @@ struct NpcRelationTable {
     std::map<uint32_t, std::array<float, kMaxPlayers>> last_native;
     std::map<uint32_t, std::array<bool, kMaxPlayers>> has_native;
     std::map<uint32_t, std::array<bool, kMaxPlayers>> dirty_native;
+    // GD-38: per-(npc_pol, pid) peak relation high-water mark so insult/compliment bouncing yields 0 Influence.
+    std::map<uint32_t, std::array<float, kMaxPlayers>> peak_rel;
 
     void clear()
     {
@@ -1096,6 +1140,7 @@ struct NpcRelationTable {
         last_native.clear();
         has_native.clear();
         dirty_native.clear();
+        peak_rel.clear();
     }
 
     void ensure_npc(uint32_t npc_pol, float initial = 0.0f)
@@ -1107,6 +1152,7 @@ struct NpcRelationTable {
         last_native[npc_pol] = {v, v, v, v};
         has_native[npc_pol] = {false, false, false, false};
         dirty_native[npc_pol] = {false, false, false, false};
+        peak_rel[npc_pol] = {v, v, v, v};
     }
 
     void remove_npc(uint32_t npc_pol)
@@ -1115,6 +1161,7 @@ struct NpcRelationTable {
         last_native.erase(npc_pol);
         has_native.erase(npc_pol);
         dirty_native.erase(npc_pol);
+        peak_rel.erase(npc_pol);
     }
 
     bool has_npc(uint32_t npc_pol) const { return scores.count(npc_pol) != 0; }
@@ -1146,9 +1193,11 @@ struct NpcRelationTable {
         if (mark_dirty) {
             dirty_native[npc_pol][pid] = true;
         } else {
+            bool had = has_native[npc_pol][pid];
             last_native[npc_pol][pid] = v;
             has_native[npc_pol][pid] = true;
             dirty_native[npc_pol][pid] = false;
+            peak_rel[npc_pol][pid] = had ? std::max(peak_rel[npc_pol][pid], v) : v;
         }
         return true;
     }
@@ -1190,21 +1239,27 @@ struct NpcRelationTable {
             sc[pid] = nv;
             ln[pid] = nv;
             hn[pid] = true;
+            peak_rel[npc_pol][pid] = nv;
             out.action = NativeSyncAction::ReadInit;
             return out;
         }
         float delta = nv - ln[pid];
         if (std::fabs(delta) >= kNativeSyncEps) {
-            float prev = sc[pid];
+            auto& pk = peak_rel[npc_pol];
+            float prev_peak = pk[pid];
             sc[pid] = nv;
             ln[pid] = nv;
             out.action = NativeSyncAction::ReadBack;
             out.delta = delta;
-            if (prev < kNpcAllyThreshold && nv >= kNpcAllyThreshold) {
-                out.newly_allied = true;
-                out.influence_award = kDiplomacyAllyInfluenceGain;
-            } else if (delta >= kDiplomacyImproveMinDelta) {
-                out.influence_award = kDiplomacyImproveInfluenceGain;
+            // GD-38: only award Influence when surpassing the player's all-time peak relation with this NPC.
+            if (nv > prev_peak) {
+                pk[pid] = nv;
+                if (prev_peak < kNpcAllyThreshold && nv >= kNpcAllyThreshold) {
+                    out.newly_allied = true;
+                    out.influence_award = kDiplomacyAllyInfluenceGain;
+                } else if (nv - prev_peak >= kDiplomacyImproveMinDelta) {
+                    out.influence_award = kDiplomacyImproveInfluenceGain;
+                }
             }
         }
         return out;
@@ -1444,11 +1499,24 @@ inline int parse_civ_specialty_arg(const char* s)
     return -1;
 }
 
-// BUG-1590: a Civ Rivals guest may choose/switch their starting nation specialty while they still own only their
-// starting capital (1 city). Once a second city is captured/converted, starting specialty is locked.
-inline bool can_pick_starting_specialty(bool assigned, int owned_cities, int target_spec)
+constexpr double kStartingSpecPickWindow = 120.0; // GD-37: 120 s window after nation assignment/takeover
+
+// BUG-1590 / GD-37: each player (Host or Guest) may change starting specialty AT MOST ONCE per Civ match,
+// only while owning 1 city (their capital), within 120 s of takeover, and with 0 extra purchased specialty vehicles.
+inline bool can_pick_starting_specialty(bool assigned, int owned_cities, int target_spec,
+                                        bool already_picked = false, double elapsed_since_takeover = 0.0,
+                                        int extra_specialty_vehicles = 0)
 {
-    return assigned && owned_cities == 1 && valid_native_specialty(target_spec);
+    if (!assigned || owned_cities != 1 || !valid_native_specialty(target_spec))
+        return false;
+    if (already_picked)
+        return false;
+    if (!std::isfinite(elapsed_since_takeover) || elapsed_since_takeover < 0.0 ||
+        elapsed_since_takeover > kStartingSpecPickWindow)
+        return false;
+    if (extra_specialty_vehicles > 0)
+        return false;
+    return true;
 }
 
 struct CivNpcSnapshot {
@@ -1604,13 +1672,16 @@ inline StageWinEval evaluate_stage_win(const CityCounts& c)
 {
     StageWinEval out;
     int remaining = c.expansion_sites_left > 0 ? c.expansion_sites_left : 0;
+    int effective_contestable = c.total_contestable + remaining;
     // While cCivExpansion still has unspawned city sites, never declare a phantom winner on a fresh planet
     // (0 contestable cities after 45 s, or a single newly spawned NPC city before rivals can contest).
     if (remaining > 0 && c.total_contestable < 2)
         return out;
-    if (c.total_contestable <= 0 && !(c.free_npc_cities == 0 && remaining == 0 && c.allow_zero_contestable))
+    if (effective_contestable <= 0 && !(c.free_npc_cities == 0 && remaining == 0 && c.allow_zero_contestable))
         return out;
-    int need = cities_needed_to_win(c.total_contestable);
+    // GD-14: count unspawned expansion sites in total contestable cities so >50% majority is computed against
+    // the full planet (prevents winning at 2/2 while 6 NPC cities have not spawned yet).
+    int need = cities_needed_to_win(effective_contestable);
     int best_non_cap = -1;
     int best_total = -1;
     float best_wealth = -1.0f;
@@ -1619,7 +1690,7 @@ inline StageWinEval evaluate_stage_win(const CityCounts& c)
     for (int i = 0; i < kMaxPlayers; i++) {
         if (!c.present[i])
             continue;
-        if (c.total_contestable > 0 && c.non_cap_cities[i] >= need) {
+        if (effective_contestable > 0 && c.non_cap_cities[i] >= need) {
             out.qualified[i] = true;
             if (!out.has_winner || c.non_cap_cities[i] > c.non_cap_cities[out.winner]) {
                 out.has_winner = true;
@@ -1643,7 +1714,8 @@ inline StageWinEval evaluate_stage_win(const CityCounts& c)
         }
     }
 
-    if (!out.has_winner && c.free_npc_cities == 0 && best_pid != 255) {
+    // GD-14: require remaining == 0 before falling back to the free_npc_cities == 0 tiebreaker.
+    if (!out.has_winner && c.free_npc_cities == 0 && remaining == 0 && best_pid != 255) {
         out.has_winner = true;
         out.winner = best_pid;
         out.all_npc_taken = true;
@@ -2101,12 +2173,14 @@ inline bool city_catchup_stalled(int founded, size_t have, size_t host_total, do
     return founded >= 0 && (size_t)founded >= host_total && have < host_total && short_elapsed_s >= 15.0;
 }
 
-// Persisted store codec for NationMemory (world record "civ.rivals_nations" v1, BUG-1581)
+// Persisted store codec for NationMemory (world record "civ.rivals_nations" v1, BUG-1581 / GD-37)
+// Backward-compatible optional 5-byte tail (0x53 + u32 bitmask) persists starting_specialty_picked flags.
 inline void write_saved_nations(net::Writer& w, const NationMemory& mem)
 {
     uint8_t n = (uint8_t)std::min<size_t>(mem.by_key.size(), 32);
     w.u8(n);
     uint8_t written = 0;
+    uint32_t spec_picked_mask = 0;
     for (const auto& [k, sv] : mem.by_key) {
         if (written >= n)
             break;
@@ -2116,7 +2190,13 @@ inline void write_saved_nations(net::Writer& w, const NationMemory& mem)
         w.f32(sv.cap_pos.y);
         w.f32(sv.cap_pos.z);
         w.u8(valid_native_specialty(sv.cap_specialty) ? (uint8_t)sv.cap_specialty : 0xFFu);
+        if (sv.starting_specialty_picked)
+            spec_picked_mask |= (1u << written);
         written++;
+    }
+    if (spec_picked_mask != 0) {
+        w.u8(0x53u);
+        w.u32(spec_picked_mask);
     }
 }
 
@@ -2134,7 +2214,20 @@ inline bool read_saved_nations(net::Reader& r, NationMemory& out)
         if (!r.ok() || k.empty() || !pol || !finite_vec3(pos))
             return false;
         int8_t sp8 = sp <= (uint8_t)kCitySpecEconomic ? (int8_t)sp : (int8_t)-1;
-        tmp.by_key[k] = {pol, pos, sp8};
+        tmp.by_key[k] = {pol, pos, sp8, false};
+    }
+    if (r.left() >= 5) {
+        uint8_t tag = r.u8();
+        uint32_t mask = r.u32();
+        if (r.ok() && tag == 0x53u) {
+            uint8_t idx = 0;
+            for (auto& [k, sv] : tmp.by_key) {
+                (void)k;
+                if (idx < 32 && (mask & (1u << idx)))
+                    sv.starting_specialty_picked = true;
+                idx++;
+            }
+        }
     }
     out = std::move(tmp);
     return true;

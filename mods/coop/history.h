@@ -42,9 +42,10 @@ uint32_t player_card(uint8_t player, int stage);                    // player 0:
 bool player_has_own_tribe(uint8_t player);
 void host_sync_now();
 
-// BUG-1565: per-player starting evolutionary path / Space philosophy picker for worlds started past Cell
+// BUG-1565 / GD-40 (BUG-1817): per-player one-time starting evolutionary path / Space philosophy picker for missed prior stages
 bool midgame_pick_enabled();
 bool can_pick_ui();
+bool stage_pick_locked(int stage);
 uint32_t guest_card(int stage);
 bool pick_cards(const uint32_t cards[4]);
 bool pick_philosophy(const std::string& name);

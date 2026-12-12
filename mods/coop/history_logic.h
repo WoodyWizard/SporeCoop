@@ -453,12 +453,41 @@ inline bool stage_completed_for_pick(int stage, const uint32_t host_cards[kStage
     return current_stage > stage;
 }
 
-// BUG-1565: apply a guest's starting-path pick (`picked[0..3]`).
+// GD-40 (BUG-1817): true if the player genuinely played and earned their own progress in prior stage `stage`.
+inline bool has_own_stage(const Record& r, int stage)
+{
+    if (stage == kCell)
+        return valid_card(kCell, r.cell_own);
+    if (stage == kCreature)
+        return r.social > 0.f || r.combat > 0.f;
+    if (stage == kTribe)
+        return r.has_tribe_own();
+    if (stage == kCiv)
+        return r.has_civ_own();
+    return false;
+}
+
+// GD-40 (BUG-1817): mid-game picking is restricted strictly to genuinely missed prior stages (!has_own_stage)
+// and locked permanently after first choice ((picked_mask & (1u << stage)) == 0).
+inline bool stage_pickable(const Record& r, const uint32_t host_cards[kStages], int stage, int current_stage = -1)
+{
+    if (stage < 0 || stage >= 4)
+        return false;
+    if (!stage_completed_for_pick(stage, host_cards, current_stage))
+        return false;
+    if (has_own_stage(r, stage))
+        return false;
+    if ((r.picked_mask & (1u << stage)) != 0)
+        return false;
+    return true;
+}
+
+// BUG-1565 / GD-40 (BUG-1817): apply a guest's one-time starting-path pick (`picked[0..3]`).
 // - Validates every non-zero entry with valid_card(i, picked[i]); an invalid entry rejects the entire pick.
-// - An all-zero pick selects Wanderer (blank prior path) when Space is active.
+// - Restricts picking strictly to genuinely missed prior stages (!has_own_stage) and locks each stage on first pick.
+// - An all-zero pick selects Wanderer (blank prior path) for pickable stages when Space is active.
 // - Never overwrites stages not yet completed/past in the world (no forging future cards).
 // - Clears r.cards[kSpace] whenever any prior card (0..3) changed and Space is active, so host recomputes Space.
-// - Marks applied stages in r.picked_mask so update() preserves them across ticks and reloads.
 // Returns the bitmask of changed stages (0..4). Optional `*accepted` reports whether at least one stage was eligible.
 inline unsigned apply_midgame_pick(Record& r, const uint32_t host_cards[kStages], const uint32_t picked[4],
                                    int current_stage = -1, bool* accepted = nullptr)
@@ -478,16 +507,20 @@ inline unsigned apply_midgame_pick(Record& r, const uint32_t host_cards[kStages]
     if (all_zero) {
         if (!space_done)
             return 0;
-        if (accepted)
-            *accepted = true;
+        bool any_eligible = false;
         for (int i = 0; i < 4; i++) {
+            if (!stage_pickable(r, host_cards, i, current_stage))
+                continue;
+            any_eligible = true;
             if (r.cards[i] != 0) {
                 r.cards[i] = 0;
                 changed |= 1u << i;
             }
             r.picked_mask |= (uint8_t)(1u << i);
         }
-        if (r.cards[kSpace] != kSpaceWanderer) {
+        if (accepted)
+            *accepted = any_eligible;
+        if (any_eligible && r.cards[kSpace] != kSpaceWanderer) {
             r.cards[kSpace] = 0;
             changed |= 1u << kSpace;
         }
@@ -497,7 +530,7 @@ inline unsigned apply_midgame_pick(Record& r, const uint32_t host_cards[kStages]
     for (int i = 0; i < 4; i++) {
         if (picked[i] == 0)
             continue;
-        if (!stage_completed_for_pick(i, host_cards, current_stage))
+        if (!stage_pickable(r, host_cards, i, current_stage))
             continue;
         any_eligible = true;
         r.picked_mask |= (uint8_t)(1u << i);
@@ -616,13 +649,13 @@ inline bool progress_differs(float social, float combat, const Record& r)
 }
 
 // guest, Space: give the empire its own archetype (SpaceGame_SetArchetype(game, false, false): the archetype of the
-// cPlayer's Space card, its index and its tools)? Only once the card is in the cPlayer, never twice for one card in a
-// world (twice duplicates tools, PR #217's note) and not when the empire has that archetype already (the host's is
-// the same, or this world's save has it)
+// cPlayer's Space card, its index and its tools)? Only once the card is in the cPlayer, AT MOST ONCE per campaign
+// (GD-40 / BUG-1817: calling SetArchetype a second time for another philosophy duplicates archetype tools!) and not
+// when the empire has that archetype already (the host's is the same, or this world's save has it).
 inline bool archetype_due(uint32_t own, uint32_t cplayer_space, int empire_index, uint32_t applied)
 {
     int want = archetype_index(own);
-    return want >= 0 && cplayer_space == own && empire_index != want && applied != own;
+    return want >= 0 && cplayer_space == own && empire_index != want && applied == 0;
 }
 
 // own history is in play: the switch on and every player its own creature (creature.mode own); host mode: one history

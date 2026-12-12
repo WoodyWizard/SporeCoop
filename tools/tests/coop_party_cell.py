@@ -49,7 +49,8 @@ def main():
         ck(wait(lambda: (num(pool(carol), 'mirrors') or 0) > 5, 30), 'Carol mirrors the host pool')
         # Wait for Carol's post-load snap-to-host and intro cinematic to finish so her tp away from Alice sticks
         wait(lambda: (num(carol.call('coop.status'), 'joins_after_load') or 0) >= 1, 15)
-        print('  Bob:', bob.call('coop.pool tp 300 0 0'), '| Carol:', carol.call(f'coop.pool tp 300 4 0'), flush=True)
+        # Keep Bob & Carol beyond revive radius (~6 m) from Alice yet within GD-04's 80 m rescue range so Alice can still help
+        print('  Bob:', bob.call('coop.pool tp 50 0 0'), '| Carol:', carol.call(f'coop.pool tp 50 4 0'), flush=True)
         time.sleep(1.5)
         print('  Carol:', carol.call(f'coop.pool tp 2 0 {bid}'), flush=True)
         time.sleep(1.5)

@@ -1574,6 +1574,9 @@ static Mirror* mirror_of_planet(uint32_t planet)
 // owner: my raided colonies -> everybody
 static void raids_tick(double now)
 {
+    // GD-01 (BUG-1815): In Space Rivals, rival empires are independent; suppress Together colony raid sharing.
+    if (spacerivals::stage_rivals_wanted() || spacerivals::active())
+        return;
     std::vector<std::pair<uint32_t, uint8_t>> mine;
     uint32_t pol = my_pol();
     for (auto& [rec, m] : active_raids()) {
@@ -1709,7 +1712,8 @@ static void helper_raids()
         if (id)
             raided.insert(id);
         Mirror* m = mirror_of_planet(id);
-        bool allied = m && spacerivals::can_jump_to_partner(m->id);
+        bool allied = m && !spacerivals::stage_rivals_wanted() && !spacerivals::active() &&
+                      spacerivals::can_jump_to_partner(m->id);
         bool keep_live_fight = allied && id == here && ships.count(mi) && ships[mi] > 0 && spaceext::is_host();
         if (m && (!allied || id != here || (!m->raids.count(id) && !keep_live_fight)) && a_SetState) {
             thiscall<void>(a_SetState, mi, 7); // aborted
@@ -1718,7 +1722,7 @@ static void helper_raids()
                      std::to_string(m->raids.count(id)) + ")";
         }
     }
-    if (!ap)
+    if (!ap || spacerivals::stage_rivals_wanted() || spacerivals::active())
         return;
     for (auto& [n, m] : g_m) {
         if (!m.applied || !spacerivals::can_jump_to_partner(m.id) || !m.planets.count(here) || !m.planets[here].on ||
@@ -2027,8 +2031,8 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         wire::space_allies::Raids msg;
         if (!msg.read(r))
             return; // a cut list: keep the raids we know
-        // BUG-1786 (SPACE-05): ignore raid lists/alerts from Neutral/War rivals.
-        if (!spacerivals::can_jump_to_partner(origin)) {
+        // BUG-1786 (SPACE-05) / GD-01: ignore raid lists/alerts in Space Rivals or from Neutral/War rivals.
+        if (spacerivals::stage_rivals_wanted() || spacerivals::active() || !spacerivals::can_jump_to_partner(origin)) {
             for (auto& [nm, m] : g_m)
                 if (m.online && m.id == origin)
                     m.raids.clear();
@@ -2047,7 +2051,8 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
             }
     } else if (kind == K_DEFENDED) {
         wire::space_allies::Defended msg;
-        if (!msg.read(r) || msg.owner != spaceext::my_id() || !spacerivals::can_jump_to_partner(origin))
+        if (!msg.read(r) || msg.owner != spaceext::my_id() || spacerivals::stage_rivals_wanted() ||
+            spacerivals::active() || !spacerivals::can_jump_to_partner(origin))
             return;
         uint32_t planet = msg.planet;
         uint32_t ep = spaceext::world_epoch();

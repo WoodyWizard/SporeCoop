@@ -37,7 +37,9 @@ constexpr float kReachM = 6.f;      // a reviving partner's distance
 constexpr double kHoldS = 1.5;      // how long the partner stays that close
 constexpr float kUpHealth = 0.4f;   // a revived creature gets up with 40 % of its maximum health
 constexpr double kProtectS = 2.0;   // after a revive: no hit for this long (the attacker is usually still there)
-constexpr double kCooldownS = 60.0; // BUG-1632: after being revived, no second knockout for this long (prevents infinite chain-reviving)
+constexpr double kCooldownS = 90.0; // BUG-1632 / GD-07 (BUG-1808): > kWindowS so alternating 2p revive+rescue loops cannot cycle
+constexpr float kRescuePartnerMaxM = 60.f; // GD-26 (BUG-1808): require a standing partner within 60 m to enter downed state
+constexpr float kPoolPriceCap = 25.f;      // GD-26 (BUG-1808): cap shared-pool death DNA fee to min(10% of pool, 25 DNA)
 constexpr double kHostileBlockS = 15.0; // BUG-1685: recent PvP/friendly-fire attacker cannot auto-revive their victim
 constexpr double kWipeAfterS = 2.0; // everybody down this long: the party wipe (not one frame between two states)
 constexpr double kNoHostS = 10.0;   // a guest whose host never answered ends its own window this long after its end
@@ -77,6 +79,33 @@ inline bool on_cooldown(double now, double cd_until, bool fix)
 inline double cooldown_left(double now, double cd_until, bool fix)
 {
     return on_cooldown(now, cd_until, fix) ? (cd_until - now) : 0.0;
+}
+// GD-07 (BUG-1808): pause/shift survival cooldowns while downed so lying down 58 s never recharges them.
+inline void pause_cooldown_while_down(double& cd_until, double dt, double now)
+{
+    if (std::isfinite(dt) && dt > 0.0 && std::isfinite(cd_until) && std::isfinite(now) && cd_until > now)
+        cd_until += dt;
+}
+inline void pause_last_time_while_down(double& last_at, double cooldown_s, double dt, double now)
+{
+    if (std::isfinite(dt) && dt > 0.0 && std::isfinite(last_at) && std::isfinite(now) && now - last_at < cooldown_s)
+        last_at += dt;
+}
+// GD-07 (BUG-1808): when a player already on survival CD triggers pack_rescue, extend survival lockout to kCooldownS.
+inline void bump_survival_cd_on_pack_rescue(double& revive_cd_until, double now, bool fix)
+{
+    if (on_cooldown(now, revive_cd_until, fix))
+        revive_cd_until = std::max(revive_cd_until, now + kCooldownS);
+}
+// GD-26 (BUG-1808): downed state requires a standing partner within kRescuePartnerMaxM (60 m).
+inline bool partner_in_rescue_range(float dist_m)
+{
+    return std::isfinite(dist_m) && dist_m >= 0.f && dist_m <= kRescuePartnerMaxM;
+}
+// GD-25 (BUG-1808): pack_heal requires >= delay_s out of combat since last real damage.
+inline bool regen_allowed_out_of_combat(double now, double last_hurt_at, double delay_s = 5.0)
+{
+    return std::isfinite(now) && (!std::isfinite(last_hurt_at) || last_hurt_at < 0.0 || now - last_hurt_at >= delay_s);
 }
 inline Catch catch_hit(const HitIn& in)
 {
@@ -208,7 +237,8 @@ inline Price price_for(const PriceIn& in)
         p.amount = dna_cost(in.player_dna);
     } else {
         p.kind = kPricePool;
-        p.amount = dna_cost(in.pool_dna);
+        // GD-26 (BUG-1808): cap shared-pool fee to min(10% of pool, 25 DNA) so one player cannot drain a shared pool.
+        p.amount = std::min(dna_cost(in.pool_dna), kPoolPriceCap);
     }
     if (p.amount <= 0)
         p.kind = kPriceNone;

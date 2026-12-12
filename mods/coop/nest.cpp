@@ -19,11 +19,17 @@
 
 #include "fixes.h"
 #include "game.h"
+#include "i18n.h"
 #include "modes.h"
 #include "net/interp.h"
 #include "net/protocol.h"
+#include "notify.h"
 #include "savestrip.h"
 #include "sporekit_game.hpp"
+
+namespace creature_rivals {
+bool host_nest_occupied_by_rival(const net::Vec3& pos);
+}
 
 namespace nest {
 
@@ -178,6 +184,19 @@ static void send_migrate(const net::Vec3& pos, int except = -1)
 
 static bool SK_CDECL h_JoinNestHerd(void* nestObj)
 {
+    // GD-54 (BUG-1809): symmetrically block Host from migrating onto an assigned or preserved Guest home nest in Rivals.
+    if (is_host() && !g_in_join_nest && creature_rivals::active() && nestObj && game::in_creature_stage()) {
+        net::Vec3 npos{};
+        if (game::object_position(nestObj, npos) && creature_rivals::host_nest_occupied_by_rival(npos)) {
+            if (H && M)
+                H->log(M, SK_INFO,
+                       "nest: blocked Host migrating onto rival Guest's home nest at (%.1f %.1f %.1f) (GD-54)",
+                       npos.x, npos.y, npos.z);
+            notify::show(i18n::tr("That nest belongs to another player", "Это гнездо принадлежит другому игроку"),
+                         "info");
+            return false;
+        }
+    }
     // BUG-1713 (CRE-14): scope Host's own nest migration (+50 DNA) with actor::Scope(0) so it is never
     // misattributed to a pending Guest hunt credit.
     bool ok = false;
@@ -750,7 +769,7 @@ static void on_eat(uint8_t from, net::Reader& r)
                     owner = 0; // Host avatar's home nest egg
                 if (owner != 255 && (owner == from || !creature_rivals::allow_pvp_damage(from, owner, true))) {
                     H->log(M, SK_INFO,
-                           "nest: player %u cannot eat player %u's home nest egg %u (not hostile in Rivals, EARLY-11)",
+                           "nest: player %u cannot eat player %u's home nest egg %u (not at War in Rivals, EARLY-11/GD-02)",
                            from, (unsigned)owner, id);
                     if (g_hatch_now_fix)
                         g_last_snap_tx = 0;

@@ -21,7 +21,9 @@ namespace creature_rivals_logic {
 constexpr int kMaxBrainLevel = 4; // Spore Creature stage max brain level (Tribe threshold, SporeCoop::g_BrainLevel)
 constexpr int32_t kInfPerImpress = 10;
 constexpr int32_t kInfPerAlly = 25;
-constexpr float kMinNestSeparation = 25.0f; // m: avoid overlapping host home nest when farther nests exist
+constexpr int32_t kInfPerExtinct = 35;       // GD-08 (BUG-1809): symmetric predator reward on wild species extinction
+constexpr float kNestCampRadiusM = 30.0f;    // GD-29 (BUG-1809): pause home-nest respawns while a War rival camps nearby
+constexpr float kMinNestSeparation = 25.0f;  // m: avoid overlapping host home nest when farther nests exist
 constexpr size_t kMaxSpeciesRecords = 512;
 constexpr size_t kMaxReportedParts = 255; // BUG-1711 (CRE-35): raised from 64 to max u8 (255) so Guest Draft part lists are not truncated
 constexpr uint8_t kPreservedNestOwner = 254; // BUG-1711 (CRE-22): disconnected player's preserved nest sentinel
@@ -350,6 +352,8 @@ inline bool step_toward_friendly(int32_t rel, int32_t& out)
 struct ImpressOutcome {
     bool changed = false;
     bool became_allied = false;
+    bool award_impress = false; // GD-08: true only on new high-water impress progress before ever allying
+    bool award_ally = false;    // GD-08: true only on the first time this player allies this species
 };
 
 struct KillOutcome {
@@ -363,15 +367,58 @@ struct PerPlayerSpeciesTables {
     std::set<uint32_t> extinct_species;
     std::map<uint32_t, uint32_t> shared_kills;
     uint32_t home_species[rivals::kMaxPlayers] = {};
+    // GD-08 (BUG-1809): one-time Ally & Extinction reward tracking + high-water impress guard against 1-hit reset farming.
+    std::set<uint32_t> ever_allied[rivals::kMaxPlayers];
+    std::map<uint32_t, uint32_t> max_impressed[rivals::kMaxPlayers];
+    std::set<uint32_t> extinct_rewarded;
 
     void reset()
     {
         for (int i = 0; i < rivals::kMaxPlayers; i++) {
             by_player[i].clear();
             home_species[i] = 0;
+            ever_allied[i].clear();
+            max_impressed[i].clear();
         }
         extinct_species.clear();
         shared_kills.clear();
+        extinct_rewarded.clear();
+    }
+
+    bool has_ever_allied(uint8_t player, uint32_t species_inst) const
+    {
+        return rivals::valid_player(player) && species_inst != 0 && ever_allied[player].count(species_inst) != 0;
+    }
+
+    bool claim_ally_reward(uint8_t player, uint32_t species_inst)
+    {
+        if (!rivals::valid_player(player) || species_inst == 0 || is_home_species(species_inst))
+            return false;
+        return ever_allied[player].insert(species_inst).second;
+    }
+
+    bool claim_impress_step(uint8_t player, uint32_t species_inst, uint32_t cur_impressed)
+    {
+        if (!rivals::valid_player(player) || species_inst == 0 || is_home_species(species_inst))
+            return false;
+        uint32_t& hi = max_impressed[player][species_inst];
+        if (cur_impressed > hi) {
+            hi = cur_impressed;
+            return true;
+        }
+        return false;
+    }
+
+    bool has_extinct_reward(uint32_t species_inst) const
+    {
+        return species_inst != 0 && extinct_rewarded.count(species_inst) != 0;
+    }
+
+    bool claim_extinct_reward(uint32_t species_inst)
+    {
+        if (species_inst == 0 || is_home_species(species_inst))
+            return false;
+        return extinct_rewarded.insert(species_inst).second;
     }
 
     void set_home_species(uint8_t player, uint32_t species_inst)
@@ -466,6 +513,7 @@ struct PerPlayerSpeciesTables {
         if (!rivals::valid_player(player) || key[0] == 0 || is_extinct(key[0]) || is_home_species(key[0]))
             return out;
         auto& e = ensure_entry(player, key);
+        const bool was_ever_allied = has_ever_allied(player, key[0]);
         int32_t prev = e.relation;
         e.impressed++;
         if (ally_need > 0 && e.impressed >= ally_need)
@@ -477,11 +525,14 @@ struct PerPlayerSpeciesTables {
             e.relation = kRelNeutral;
         out.changed = true;
         out.became_allied = (prev != kRelAllied && e.relation == kRelAllied);
+        out.award_impress = !was_ever_allied && claim_impress_step(player, key[0], e.impressed);
+        out.award_ally = out.became_allied && claim_ally_reward(player, key[0]);
         return out;
     }
 
     // Lower a player's relation to a wild species on attack (ApplyEvent event == 2).
     // Does not affect other players or mark the species extinct.
+    // GD-08 (BUG-1809): unconditionally reset e.impressed to 0 so 1 bite + 1 impress cannot loop Allied.
     bool record_attack(uint8_t player, const uint32_t key[3])
     {
         if (!rivals::valid_player(player) || key[0] == 0 || is_extinct(key[0]) || is_home_species(key[0]))
@@ -491,8 +542,7 @@ struct PerPlayerSpeciesTables {
         if (!step_toward_hostile(e.relation, nxt))
             return false;
         e.relation = nxt;
-        if (nxt < kRelFriendly || is_hostile_rel(nxt))
-            e.impressed = 0;
+        e.impressed = 0;
         return true;
     }
 
@@ -601,9 +651,9 @@ inline bool allow_creature_damage(bool rivals_active, bool friendly_fire_setting
         // Together mode: own family cannot be hit by own party
         return false;
     }
-    // Creature Rivals (BUG-1583): symmetric PvP when at War OR Friendly Fire is ON;
-    // symmetrically blocked for both Host -> Guest and Guest -> Host when Neutral/Allied with FF OFF.
-    return at_war || friendly_fire_setting;
+    // Creature Rivals (GD-02, BUG-1808): PvP and rival family damage are strictly War-gated
+    // (ignoring all.friendly_fire, matching Cell/Tribe/Civ Rivals).
+    return at_war;
 }
 
 inline bool block_extinction(bool rivals_active, bool is_player_home_species)
@@ -611,24 +661,31 @@ inline bool block_extinction(bool rivals_active, bool is_player_home_species)
     return rivals_active && is_player_home_species;
 }
 
-// Symmetric relationship value between two players' creatures/families in Creature Rivals (BUG-1583):
-// Same player -> Allied (6); War or Friendly Fire ON -> Hostile (2); Allied -> Allied (6); else Neutral (3).
-inline int32_t resolve_player_pair_relation(uint8_t pa, uint8_t pb, bool at_war, bool allied, bool friendly_fire_setting)
+// GD-29 (BUG-1809): pause home-nest family respawns while any War rival is camping within kNestCampRadiusM.
+inline bool should_pause_nest_respawn(float nearest_war_rival_dist_m)
+{
+    return std::isfinite(nearest_war_rival_dist_m) && nearest_war_rival_dist_m >= 0.0f &&
+           nearest_war_rival_dist_m <= kNestCampRadiusM;
+}
+
+// Symmetric relationship value between two players' creatures/families in Creature Rivals (GD-02, BUG-1808):
+// Same player -> Allied (6); War -> Hostile (2); Allied -> Allied (6); else Neutral (3). Ignores friendly_fire_setting.
+inline int32_t resolve_player_pair_relation(uint8_t pa, uint8_t pb, bool at_war, bool allied,
+                                            bool /*friendly_fire_setting*/)
 {
     if (pa == pb)
         return kRelAllied;
-    if (at_war || friendly_fire_setting)
+    if (at_war)
         return kRelHostile;
     return allied ? kRelAllied : kRelNeutral;
 }
 
-// Partner puppet pass-through / combat-hover filter policy (BUG-1553, BUG-1583):
-// When players can damage each other (War or Friendly Fire ON in Rivals, or Friendly Fire ON in Together),
-// puppets MUST NOT be passed through or skipped by combat hover; otherwise pass through symmetrically.
+// Partner puppet pass-through / combat-hover filter policy (GD-02, BUG-1808):
+// In Creature Rivals: strictly War-gated (ignore friendly_fire_setting). In Together: gated on friendly_fire_setting.
 inline bool should_pass_through_puppet(bool rivals_active, bool friendly_fire_setting, bool at_war)
 {
     if (rivals_active)
-        return !(at_war || friendly_fire_setting);
+        return !at_war;
     return !friendly_fire_setting;
 }
 
@@ -961,42 +1018,139 @@ inline bool reached_tribe_threshold(int brain_level)
 // ---------------- R6: Creature Part Draft Builder ----------------
 using PartKey = std::pair<uint32_t, uint32_t>;
 
+// GD-53 (BUG-1809): portable part metadata (parsed from rigblock prop via partprops::parse) for readable Draft labels.
+struct PartLabelMeta {
+    std::vector<uint32_t> roles; // 0xB00F0FXX role ids
+    int cost = -1;               // 0x02166464 DNA cost (10/25/75/150/250)
+    int max_ability = 0;         // highest 0x??C3E5XX ability level (1..5)
+};
+
+inline int infer_part_tier(int max_ability, int cost)
+{
+    if (max_ability >= 1 && max_ability <= 5)
+        return max_ability;
+    if (cost <= 0)
+        return 0;
+    if (cost <= 15)
+        return 1;
+    if (cost <= 40)
+        return 2;
+    if (cost <= 100)
+        return 3;
+    if (cost <= 175)
+        return 4;
+    return 5;
+}
+
+inline const char* part_role_category(const std::vector<uint32_t>& roles, bool ru)
+{
+    auto has = [&](uint32_t r) {
+        return std::find(roles.begin(), roles.end(), r) != roles.end();
+    };
+    if (has(0xB00F0FECu))
+        return ru ? "Рот" : "Mouth";
+    if (has(0xB00F0FE9u))
+        return ru ? "Глаз" : "Eye";
+    if (has(0xB00F0FE2u))
+        return ru ? "Кисть" : "Hand";
+    if (has(0xB00F0FEFu))
+        return ru ? "Стопа" : "Foot";
+    if (has(0xB00F0FDFu))
+        return ru ? "Конечность" : "Limb";
+    if (has(0xB00F0FE5u))
+        return ru ? "Ухо" : "Ear";
+    if (has(0xB00F0FF4u))
+        return ru ? "Рог" : "Horn";
+    if (has(0xB00F0FF7u))
+        return ru ? "Ударный шип" : "Weapon";
+    if (has(0xB00F0FF2u))
+        return ru ? "Шип" : "Spike";
+    return ru ? "Деталь" : "Detail";
+}
+
+inline std::string format_creature_part_label(PartKey key, const PartLabelMeta* meta, bool ru)
+{
+    char buf[96];
+    if (meta) {
+        const char* cat = part_role_category(meta->roles, ru);
+        int tier = infer_part_tier(meta->max_ability, meta->cost);
+        if (tier > 0 && meta->cost > 0) {
+            snprintf(buf, sizeof buf, ru ? "%s (ур. %d, %d ДНК)" : "%s (Tier %d, %d DNA)", cat, tier, meta->cost);
+            return buf;
+        }
+        if (tier > 0) {
+            snprintf(buf, sizeof buf, ru ? "%s (ур. %d)" : "%s (Tier %d)", cat, tier);
+            return buf;
+        }
+        if (meta->cost > 0) {
+            snprintf(buf, sizeof buf, ru ? "%s (%d ДНК)" : "%s (%d DNA)", cat, meta->cost);
+            return buf;
+        }
+        return cat;
+    }
+    snprintf(buf, sizeof buf, ru ? "Деталь %04X" : "Detail %04X", (unsigned)(key.first & 0xFFFFu));
+    return buf;
+}
+
+// GD-53 (BUG-1809): build Creature Draft items using readable category/tier labels and strictly excluding
+// parts already owned by all eligible pickers (`all_pickers_owned`; if null, `shared_baseline` is excluded).
+// Parts missing from EVERY picker (`!shared_baseline.count(k)`) are prioritized ahead of partially-owned parts.
 inline void build_creature_draft_items(const std::vector<PartKey>& winner_parts,
                                        const std::set<PartKey>& shared_baseline,
                                        std::vector<rivals::Draft::Item>& out_items,
-                                       std::vector<PartKey>& out_keys)
+                                       std::vector<PartKey>& out_keys,
+                                       const std::map<PartKey, PartLabelMeta>* meta = nullptr,
+                                       bool ru = false,
+                                       const std::set<PartKey>* all_pickers_owned = nullptr)
 {
     out_items.clear();
     out_keys.clear();
+    const std::set<PartKey>& excluded = all_pickers_owned ? *all_pickers_owned : shared_baseline;
     std::vector<PartKey> sorted = winner_parts;
     std::sort(sorted.begin(), sorted.end());
     sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
 
-    // Prefer parts the winner has that are not in the shared baseline first
+    // Priority 1: parts no picker owns yet; Priority 2: parts at least one picker lacks (never parts all pickers own).
     std::vector<PartKey> picked;
     for (const auto& k : sorted) {
+        if (k.first == 0 && k.second == 0)
+            continue;
+        if (excluded.count(k))
+            continue;
         if (!shared_baseline.count(k)) {
             picked.push_back(k);
             if ((int)picked.size() >= rivals::kMaxDraftItems)
                 break;
         }
     }
-    if ((int)picked.size() < rivals::kMaxDraftItems) {
+    if ((int)picked.size() < rivals::kMaxDraftItems && all_pickers_owned) {
         for (const auto& k : sorted) {
-            if (shared_baseline.count(k)) {
-                picked.push_back(k);
-                if ((int)picked.size() >= rivals::kMaxDraftItems)
-                    break;
-            }
+            if (k.first == 0 && k.second == 0)
+                continue;
+            if (excluded.count(k) || !shared_baseline.count(k))
+                continue;
+            picked.push_back(k);
+            if ((int)picked.size() >= rivals::kMaxDraftItems)
+                break;
         }
     }
+    std::map<std::string, int> label_seen;
     for (size_t i = 0; i < picked.size(); i++) {
-        char lbl[40];
-        snprintf(lbl, sizeof lbl, "Creature Part #%u", (unsigned)(i + 1));
+        const PartLabelMeta* pm = nullptr;
+        if (meta) {
+            auto it = meta->find(picked[i]);
+            if (it != meta->end())
+                pm = &it->second;
+        }
+        std::string lbl = format_creature_part_label(picked[i], pm, ru);
+        int& cnt = label_seen[lbl];
+        cnt++;
+        if (cnt > 1)
+            lbl += " #" + std::to_string(cnt);
         rivals::Draft::Item it{};
         it.id = (uint32_t)(i + 1);
         it.kind = 1; // Creature part
-        it.label = lbl;
+        it.label = std::move(lbl);
         out_items.push_back(std::move(it));
         out_keys.push_back(picked[i]);
     }

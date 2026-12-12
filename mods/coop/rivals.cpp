@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "fixes.h"
+#include "host_busy.h"
 #include "i18n.h"
 #include "lifecycle.h"
 #include "modes.h"
@@ -55,6 +56,7 @@ static bool g_fast_timers = false;
 static double g_fast_catchup_secs = 0.0;
 static double g_last_broadcast = 0.0;
 static double g_last_tick_sync = 0.0;
+static double g_last_tick_now = 0.0; // GD-03 / GD-17: frame dt for planner clock pause & offline timer ticks
 static uint32_t g_tx = 0, g_rx = 0, g_bad = 0, g_store_reads = 0, g_store_writes = 0;
 static NpcInfluenceCallback g_npc_cb;
 static NpcInfluenceCallback g_npc_stage_cb[kStages];
@@ -80,11 +82,8 @@ static PersistedWorld g_persisted;
 static std::string g_persisted_world;
 static uint32_t g_store_serial = 0;
 static std::string g_slot_keys[kMaxPlayers]; // CORE-03: last stable store key per slot (survives peer erase before kPlayerLeave)
-struct SavedPayout {
-    int32_t amount = 0;
-    Stage stage = Stage::None;
-};
-static std::map<std::string, SavedPayout> g_saved_payout_by_key;        // H2-2: pending draft payouts preserved across disconnects
+static PersistedWorld g_pending_handoff;     // GD-67 (BUG-1817): Guest handoff snapshot awaiting Continue host load
+static bool g_has_pending_handoff = false;
 static std::set<std::pair<Stage, std::string>> g_stage_rewarded_keys;   // H3: prevent duplicate stage-completion Chronicle points on rejoin
 static uint32_t g_race_world = 0;            // EARLY-04: last active planet/world id for race reset on world switch
 static std::string g_race_store_world;       // EARLY-04: last opened store world name (persists across Galaxy Menu)
@@ -235,6 +234,8 @@ static void sync_persisted_from_state()
     if (!is_host())
         return;
     g_persisted.config = g_state.config;
+    const double now = now_s();
+    const Stage cur_st = g_state.race.stage != Stage::None ? g_state.race.stage : current_stage();
     if (C.sess) {
         for (auto& e : g_state.chronicle.history) {
             if (e.player_key.empty() && valid_player(e.player_id)) {
@@ -251,6 +252,29 @@ static void sync_persisted_from_state()
                 g_slot_keys[id_a] = ka;
                 if (g_state.chronicle.totals[id_a] != 0 || g_persisted.chronicle_by_key.count(ka))
                     g_persisted.chronicle_by_key[ka] = g_state.chronicle.totals[id_a];
+                // GD-17: persist Influence balance & buys (with stage), protections, finish rank, and draft payout.
+                if (g_state.inf.balance[id_a] != 0 || g_state.inf.buys[id_a] != 0)
+                    g_persisted.inf_by_key[ka] = {g_state.inf.balance[id_a], g_state.inf.buys[id_a], cur_st};
+                else
+                    g_persisted.inf_by_key.erase(ka);
+                g_persisted.protections_by_key.erase(
+                    std::remove_if(g_persisted.protections_by_key.begin(), g_persisted.protections_by_key.end(),
+                                   [&](const PersistedWorld::SavedProtection& pr) { return pr.owner_key == ka; }),
+                    g_persisted.protections_by_key.end());
+                for (const auto& pr : g_state.inf.protections) {
+                    if (pr.owner == id_a) {
+                        double rem = pr.expires_at > now ? (pr.expires_at - now) : pr.remaining_secs;
+                        if (rem > 0.0 && (int)g_persisted.protections_by_key.size() < kMaxProtections)
+                            g_persisted.protections_by_key.push_back({ka, pr.npc_id, rem});
+                    }
+                }
+                if (valid_stage(g_state.race.stage) && g_state.race.players[id_a].finish_rank > 0)
+                    g_persisted.finish_rank_by_key[ka] = {g_state.race.stage, g_state.race.players[id_a].finish_rank};
+                if (g_state.draft.pending_payout[id_a] > 0)
+                    g_persisted.payout_by_key[ka] = {g_state.draft.pending_payout_stage[id_a],
+                                                     g_state.draft.pending_payout[id_a]};
+                else
+                    g_persisted.payout_by_key.erase(ka);
             }
             for (size_t j = i + 1; j < ps.size(); j++) {
                 uint8_t id_b = ps[j].id;
@@ -263,6 +287,18 @@ static void sync_persisted_from_state()
                     g_persisted.rel_by_key.erase(kp);
                 else
                     g_persisted.rel_by_key[kp] = r;
+                g_persisted.break_notices_by_key.erase(
+                    std::remove_if(g_persisted.break_notices_by_key.begin(), g_persisted.break_notices_by_key.end(),
+                                   [&](const PersistedWorld::SavedBreakNotice& bn) {
+                                       return PersistedWorld::norm_pair(bn.key_a, bn.key_b) == kp;
+                                   }),
+                    g_persisted.break_notices_by_key.end());
+                if (const BreakNotice* bn = g_state.rel.find_break_notice(id_a, id_b)) {
+                    double rem = bn->expires_at > now ? (bn->expires_at - now) : bn->remaining_secs;
+                    std::string ki = bn->initiator == id_a ? ka : (bn->initiator == id_b ? kb : std::string());
+                    if (rem > 0.0 && !ki.empty() && (int)g_persisted.break_notices_by_key.size() < kMaxBreakNotices)
+                        g_persisted.break_notices_by_key.push_back({kp.first, kp.second, ki, rem});
+                }
             }
         }
     }
@@ -273,6 +309,8 @@ static void persist_slot_before_leave(uint8_t id)
 {
     if (!is_host() || !valid_player(id))
         return;
+    const double now = now_s();
+    const Stage cur_st = g_state.race.stage != Stage::None ? g_state.race.stage : current_stage();
     std::string ka = g_slot_keys[id];
     if (ka.empty())
         ka = store::key_of(id);
@@ -283,8 +321,25 @@ static void persist_slot_before_leave(uint8_t id)
         }
         if (g_state.chronicle.totals[id] != 0 || g_persisted.chronicle_by_key.count(ka))
             g_persisted.chronicle_by_key[ka] = g_state.chronicle.totals[id];
+        if (g_state.inf.balance[id] != 0 || g_state.inf.buys[id] != 0)
+            g_persisted.inf_by_key[ka] = {g_state.inf.balance[id], g_state.inf.buys[id], cur_st};
+        else
+            g_persisted.inf_by_key.erase(ka);
+        g_persisted.protections_by_key.erase(
+            std::remove_if(g_persisted.protections_by_key.begin(), g_persisted.protections_by_key.end(),
+                           [&](const PersistedWorld::SavedProtection& pr) { return pr.owner_key == ka; }),
+            g_persisted.protections_by_key.end());
+        for (const auto& pr : g_state.inf.protections) {
+            if (pr.owner == id) {
+                double rem = pr.expires_at > now ? (pr.expires_at - now) : pr.remaining_secs;
+                if (rem > 0.0 && (int)g_persisted.protections_by_key.size() < kMaxProtections)
+                    g_persisted.protections_by_key.push_back({ka, pr.npc_id, rem});
+            }
+        }
+        if (valid_stage(g_state.race.stage) && g_state.race.players[id].finish_rank > 0)
+            g_persisted.finish_rank_by_key[ka] = {g_state.race.stage, g_state.race.players[id].finish_rank};
         if (g_state.draft.pending_payout[id] > 0) {
-            auto& sp = g_saved_payout_by_key[ka];
+            auto& sp = g_persisted.payout_by_key[ka];
             if (sp.stage != g_state.draft.pending_payout_stage[id])
                 sp.amount = 0;
             sp.amount += g_state.draft.pending_payout[id];
@@ -296,6 +351,8 @@ static void persist_slot_before_leave(uint8_t id)
                 if (id_b == id || !valid_player(id_b))
                     continue;
                 std::string kb = store::key_of(id_b);
+                if (kb.empty())
+                    kb = g_slot_keys[id_b];
                 if (kb.empty() || kb == ka)
                     continue;
                 Relation r = g_state.rel.get(id, id_b);
@@ -304,6 +361,18 @@ static void persist_slot_before_leave(uint8_t id)
                     g_persisted.rel_by_key.erase(kp);
                 else
                     g_persisted.rel_by_key[kp] = r;
+                g_persisted.break_notices_by_key.erase(
+                    std::remove_if(g_persisted.break_notices_by_key.begin(), g_persisted.break_notices_by_key.end(),
+                                   [&](const PersistedWorld::SavedBreakNotice& bn) {
+                                       return PersistedWorld::norm_pair(bn.key_a, bn.key_b) == kp;
+                                   }),
+                    g_persisted.break_notices_by_key.end());
+                if (const BreakNotice* bn = g_state.rel.find_break_notice(id, id_b)) {
+                    double rem = bn->expires_at > now ? (bn->expires_at - now) : bn->remaining_secs;
+                    std::string ki = bn->initiator == id ? ka : (bn->initiator == id_b ? kb : std::string());
+                    if (rem > 0.0 && !ki.empty() && (int)g_persisted.break_notices_by_key.size() < kMaxBreakNotices)
+                        g_persisted.break_notices_by_key.push_back({kp.first, kp.second, ki, rem});
+                }
             }
         }
     }
@@ -314,7 +383,18 @@ static void apply_persisted_for_present_players()
 {
     if (!is_host() || !C.sess)
         return;
+    const double now = now_s();
+    const Stage cur_st = g_state.race.stage != Stage::None ? g_state.race.stage : current_stage();
     auto ps = C.sess->players();
+    // GD-67: adopt fallback "name:<player>" keys from Guest handoff snapshots into live store keys on join.
+    for (const auto& p : ps) {
+        if (!valid_player(p.id))
+            continue;
+        std::string k = store::key_of(p.id);
+        std::string nk = "name:" + PersistedWorld::sanitize_key(p.name, 32);
+        if (!k.empty() && nk.size() > 5 && nk != k)
+            g_persisted.adopt_key(nk, k);
+    }
     std::map<std::string, uint8_t> key_to_id;
     for (size_t i = 0; i < ps.size(); i++) {
         uint8_t id_a = ps[i].id;
@@ -326,14 +406,55 @@ static void apply_persisted_for_present_players()
                 g_state.chronicle.totals[id_a] = it->second;
             else
                 g_state.chronicle.totals[id_a] = 0; // CORE-03: reset newcomers absent from g_persisted
-            if (auto pit = g_saved_payout_by_key.find(ka); pit != g_saved_payout_by_key.end()) {
-                if (pit->second.amount > 0) {
-                    if (g_state.draft.pending_payout_stage[id_a] != pit->second.stage)
-                        g_state.draft.pending_payout[id_a] = 0;
-                    g_state.draft.pending_payout[id_a] += pit->second.amount;
+            // GD-17: restore Influence balance & buys (resetting buys & capping carryover if stage advanced).
+            if (auto iit = g_persisted.inf_by_key.find(ka); iit != g_persisted.inf_by_key.end()) {
+                int32_t bal = iit->second.balance;
+                uint16_t buys = iit->second.buys;
+                if (valid_stage(cur_st) && valid_stage(iit->second.stage) && iit->second.stage != cur_st) {
+                    if (bal > kMaxInfluenceCarryover)
+                        bal = kMaxInfluenceCarryover;
+                    buys = 0;
+                }
+                g_state.inf.balance[id_a] = bal;
+                g_state.inf.buys[id_a] = buys;
+            }
+            // GD-17: restore active NPC protections owned by this player.
+            for (const auto& pr : g_persisted.protections_by_key) {
+                if (pr.owner_key == ka && pr.remaining_secs > 0.0) {
+                    bool exists = false;
+                    for (auto& lp : g_state.inf.protections) {
+                        if (lp.owner == id_a && lp.npc_id == pr.npc_id) {
+                            lp.expires_at = std::max(lp.expires_at, now + pr.remaining_secs);
+                            lp.remaining_secs = lp.expires_at - now;
+                            exists = true;
+                            break;
+                        }
+                    }
+                    if (!exists && (int)g_state.inf.protections.size() < kMaxProtections)
+                        g_state.inf.protections.push_back({id_a, pr.npc_id, now + pr.remaining_secs, pr.remaining_secs});
+                }
+            }
+            // GD-17: restore finished race rank for this stage (never strip #1 rank on brief DC/rejoin).
+            if (auto rit = g_persisted.finish_rank_by_key.find(ka);
+                rit != g_persisted.finish_rank_by_key.end() && valid_stage(g_state.race.stage) &&
+                rit->second.stage == g_state.race.stage && rit->second.rank > 0 &&
+                g_state.race.players[id_a].finish_rank == 0) {
+                g_state.race.players[id_a].finish_rank = rit->second.rank;
+                if (rit->second.rank == 1) {
+                    g_state.race.rank1_claimed = true;
+                    g_state.race.winner = id_a;
+                }
+                uint8_t fc = 0;
+                for (int r = 0; r < kMaxPlayers; r++)
+                    if (g_state.race.players[r].finish_rank > 0)
+                        fc++;
+                g_state.race.finished_count = fc;
+            }
+            if (auto pit = g_persisted.payout_by_key.find(ka); pit != g_persisted.payout_by_key.end()) {
+                if (pit->second.amount > 0 && g_state.draft.pending_payout[id_a] == 0) {
+                    g_state.draft.pending_payout[id_a] = pit->second.amount;
                     g_state.draft.pending_payout_stage[id_a] = pit->second.stage;
                 }
-                g_saved_payout_by_key.erase(pit);
             }
         }
         for (size_t j = i + 1; j < ps.size(); j++) {
@@ -347,6 +468,20 @@ static void apply_persisted_for_present_players()
                 want = it->second;
             if (g_state.rel.get(id_a, id_b) != want)
                 g_state.rel.set(id_a, id_b, want);
+            // GD-17: restore pending BreakAlly timer across DC/rejoin so disconnecting cannot dodge break countdown.
+            if (want == Relation::Ally && !g_state.rel.find_break_notice(id_a, id_b)) {
+                for (const auto& bn : g_persisted.break_notices_by_key) {
+                    if (PersistedWorld::norm_pair(bn.key_a, bn.key_b) == kp && bn.remaining_secs > 0.0) {
+                        uint8_t lo = id_a < id_b ? id_a : id_b;
+                        uint8_t hi = id_a < id_b ? id_b : id_a;
+                        uint8_t init_id = bn.initiator_key == ka ? id_a : (bn.initiator_key == kb ? id_b : lo);
+                        if ((int)g_state.rel.break_notices.size() < kMaxBreakNotices)
+                            g_state.rel.break_notices.push_back(
+                                {lo, hi, init_id, now + bn.remaining_secs, bn.remaining_secs});
+                        break;
+                    }
+                }
+            }
         }
     }
     PersistedWorld::remap_history_ids(g_state.chronicle.history, key_to_id);
@@ -375,11 +510,14 @@ static void host_broadcast(bool bump_rev = true, int only_peer = -1)
         wire::rivals::Snapshot peer_sn = base_sn;
         if (valid_player(p.id)) {
             for (int i = 0; i < kMaxPlayers; i++) {
+                // GD-35: break-notice pending immediately cuts allied economy/protection intel.
+                Relation eff_rel = g_state.rel.effective_allied_intel(p.id, (uint8_t)i) ? Relation::Ally : Relation::Neutral;
                 peer_sn.progress[i].secondary = mask_rival_progress_secondary(
-                    race_rivals, p.id, (uint8_t)i, g_state.rel.get(p.id, (uint8_t)i), peer_sn.progress[i].secondary);
+                    race_rivals, p.id, (uint8_t)i, eff_rel, peer_sn.progress[i].secondary);
             }
             for (auto& pr : peer_sn.protections) {
-                if (!should_show_protection_timer(p.id, pr.owner, g_state.rel.get(p.id, pr.owner)))
+                Relation eff_rel = g_state.rel.effective_allied_intel(p.id, pr.owner) ? Relation::Ally : Relation::Neutral;
+                if (!should_show_protection_timer(p.id, pr.owner, eff_rel))
                     pr.remaining_tenths = 100; // constant 10.0 s sentinel (> 5 s broadcast cadence)
             }
         }
@@ -405,7 +543,6 @@ static void disk_load_if_opened()
             g_together_save_suppressed = false;
             g_persisted_world.clear();
             g_store_serial = 0;
-            g_saved_payout_by_key.clear();
             g_stage_rewarded_keys.clear();
             if (g_state.config != g_lobby_config) {
                 g_state.config = g_lobby_config;
@@ -424,6 +561,30 @@ static void disk_load_if_opened()
     g_store_serial = ser;
     const pstore::Record* rec = w->get_world(kStoreFeature);
     bool has_valid_rec = rec && rec->ver == kStoreVer;
+    // GD-67 (BUG-1817): when a former Guest continues a co-op copy as Host, seed the new world store
+    // from the Guest handoff snapshot if no local rivals.state record exists yet.
+    if (!has_valid_rec && g_has_pending_handoff) {
+        g_has_pending_handoff = false;
+        g_together_save_suppressed = false;
+        g_persisted = std::move(g_pending_handoff);
+        g_pending_handoff = PersistedWorld{};
+        g_persisted_world = w->world;
+        g_race_store_world = w->world;
+        g_race_world = modes::current_world();
+        g_state.config = g_persisted.config;
+        g_lobby_config = g_persisted.config;
+        g_state.chronicle.history = g_persisted.history;
+        apply_persisted_for_present_players();
+        if (H && M)
+            H->log(M, SK_INFO, "rivals: restored Continue host-handoff state for %s (preset=%s, rels=%u, chronicle=%u, GD-67)",
+                   w->world.c_str(), preset_name(g_state.config.preset()), (unsigned)g_persisted.rel_by_key.size(),
+                   (unsigned)g_persisted.chronicle_by_key.size());
+        if (is_host()) {
+            host_broadcast();
+            sync_space_rivalry();
+        }
+        return;
+    }
     WorldOpenAction act = g_protect_together_fix
                               ? classify_world_open(has_valid_rec, w->records(), w->players.size(), w->saved)
                               : (has_valid_rec ? WorldOpenAction::LoadStored : WorldOpenAction::ApplyLobbyConfig);
@@ -440,7 +601,6 @@ static void disk_load_if_opened()
         g_state.race.reset(current_stage());
         g_state.inf.reset_stage();
         g_state.draft.reset_active();
-        g_saved_payout_by_key.clear();
         g_stage_rewarded_keys.clear();
         if (H && M && had_rivals)
             H->log(M, SK_INFO,
@@ -471,7 +631,6 @@ static void disk_load_if_opened()
                 g_state.draft.reset_active();
                 g_state.rel.reset();
                 g_state.chronicle.reset();
-                g_saved_payout_by_key.clear();
                 g_stage_rewarded_keys.clear();
                 g_race_world = modes::current_world();
                 changed = true;
@@ -502,7 +661,6 @@ static void disk_load_if_opened()
                 g_state.race.players[i].present = pres[i];
             g_state.inf.reset_stage();
             g_state.draft.reset_active();
-            g_saved_payout_by_key.clear();
             g_stage_rewarded_keys.clear();
             g_race_world = modes::current_world();
         }
@@ -562,14 +720,6 @@ static void disk_adopt(const std::string& from, const std::string& to)
         if (e.player_key == from)
             e.player_key = to;
     }
-    if (auto it = g_saved_payout_by_key.find(from); it != g_saved_payout_by_key.end()) {
-        auto& dst = g_saved_payout_by_key[to];
-        if (dst.stage != it->second.stage)
-            dst.amount = 0;
-        dst.amount += it->second.amount;
-        dst.stage = it->second.stage;
-        g_saved_payout_by_key.erase(it);
-    }
     std::vector<std::pair<Stage, std::string>> adopt_rewards;
     for (const auto& rk : g_stage_rewarded_keys) {
         if (rk.second == from)
@@ -605,7 +755,8 @@ SESSION_STATE(
         g_store_serial = 0;
         for (int i = 0; i < kMaxPlayers; i++)
             g_slot_keys[i].clear();
-        g_saved_payout_by_key.clear();
+        g_pending_handoff = PersistedWorld{};
+        g_has_pending_handoff = false;
         g_stage_rewarded_keys.clear();
         g_race_world = 0;
         g_race_store_world.clear();
@@ -615,15 +766,19 @@ SESSION_STATE(
         g_fast_catchup_secs = 0.0;
         g_state.rel.break_delay_secs = kDefaultBreakNoticeSecs;
         g_state.rel.ally_break_grace_secs = kDefaultAllyBreakGraceSecs;
+        g_state.rel.peace_truce_secs = kDefaultPeaceTruceSecs;
+        g_state.rel.decline_cooldown_secs = kDefaultDeclineCooldownSecs;
         g_state.inf.protect_duration_secs = kDefaultProtectSecs;
+        g_state.inf.npc_action_cooldown_secs = kDefaultNpcActionCooldownSecs;
         g_state.draft.timeout_secs = kDefaultDraftTimeoutSecs;
         g_last_broadcast = 0.0;
         g_last_tick_sync = 0.0;
+        g_last_tick_now = 0.0;
     },
     []() -> size_t {
         return (g_have_snapshot ? 1 : 0) + (g_state.draft.active ? 1 : 0) + (g_state.race.catchup_active ? 1 : 0) +
                g_state.rel.proposals.size() + g_state.rel.break_notices.size() +
-               g_saved_payout_by_key.size() + g_stage_rewarded_keys.size();
+               g_persisted.payout_by_key.size() + g_stage_rewarded_keys.size();
     });
 
 // ---- Space rivalry sync helper ----
@@ -716,6 +871,12 @@ static std::string render_rivals_event(uint8_t viewer, uint8_t code, uint8_t a, 
         if (value == 100) {
             snprintf(buf, sizeof buf, tr("%s and %s: alliance ended, now at war!",
                                          "%s и %s: союз истёк, началась война!"),
+                     na.c_str(), nb.c_str());
+            return buf;
+        }
+        if (value == 101) {
+            snprintf(buf, sizeof buf, tr("%s cancelled the alliance break with %s",
+                                         "%s отменил(а) разрыв союза с %s"),
                      na.c_str(), nb.c_str());
             return buf;
         }
@@ -892,6 +1053,8 @@ static std::string host_apply_relation(uint8_t actor, uint8_t target, RelAction 
         ev_val = (int32_t)RelAction::AcceptPeace;
     else if (ev == "war")
         ev_val = (int32_t)RelAction::DeclareWar;
+    else if (ev == "break_cancelled")
+        ev_val = 101;
     std::string msg = render_rivals_event(0, wire::rivals::E_REL, actor, target, ev_val, "");
 
     host_broadcast();
@@ -926,6 +1089,10 @@ static std::string host_apply_influence(uint8_t actor, InfluenceAction action, u
         // BUG-1579 / RTS-11: require an active Rivals non-Cell stage with a registered resource-charging hook.
         if (!can_buy_influence_in_stage(st, hk && hk->on_buy_influence, stage_is_rivals(st)))
             return "Influence can only be bought during an active stage";
+        // GD-41 (BUG-1817): block buying Influence once Catch-up or Draft has started so players cannot dump
+        // leftover stage currency into Influence after the race is over.
+        if (g_state.race.catchup_active || g_state.race.stage_finished || g_state.draft.active)
+            return "Cannot buy influence after stage race ended";
         int32_t next_price = g_state.inf.buy_cost(actor);
         if (!hk->on_buy_influence(actor, next_price, kInfluenceBuyGain))
             return "insufficient resources to buy influence";
@@ -945,6 +1112,7 @@ static std::string host_apply_influence(uint8_t actor, InfluenceAction action, u
             return err;
         if (!(*cb)(st, action, actor, npc_id, rival_id)) {
             g_state.inf.earn(actor, kCostTurnAgainst);
+            g_state.inf.clear_npc_action_cooldown(actor, InfluenceAction::TurnAgainst, npc_id);
             return "npc rejected turn against";
         }
         ev_b = rival_id;
@@ -988,11 +1156,23 @@ static std::string host_apply_influence(uint8_t actor, InfluenceAction action, u
         auto* cb = active_npc_cb(st);
         if (!cb || !stage_is_rivals(st))
             return "influence actions require an active rivals stage";
+        // GD-41 (BUG-1817): SmoothOver is strictly for hostile NPC factions (never spam-befriending Neutral NPCs).
+        if (auto* hk = active_stage_hooks(st); hk && hk->on_npc_ui_list) {
+            auto entries = hk->on_npc_ui_list(actor);
+            for (const auto& e : entries) {
+                if (e.npc_id == npc_id) {
+                    if (!e.hostile)
+                        return "target faction is not hostile";
+                    break;
+                }
+            }
+        }
         err = g_state.inf.spend_smooth_over(actor, npc_id, now);
         if (!err.empty())
             return err;
         if (!(*cb)(st, action, actor, npc_id, 255)) {
             g_state.inf.earn(actor, kCostSmoothOver);
+            g_state.inf.clear_npc_action_cooldown(actor, InfluenceAction::SmoothOver, npc_id);
             return "npc rejected smooth over";
         }
         ev_b = 253;
@@ -1066,14 +1246,19 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     g_fast_timers = false;
     g_fast_catchup_secs = 0.0;
     g_state.rel.ally_break_grace_secs = kDefaultAllyBreakGraceSecs;
+    g_state.rel.peace_truce_secs = kDefaultPeaceTruceSecs;
+    g_state.rel.decline_cooldown_secs = kDefaultDeclineCooldownSecs;
+    g_state.inf.npc_action_cooldown_secs = kDefaultNpcActionCooldownSecs;
     g_store_serial = 0;
     for (int i = 0; i < kMaxPlayers; i++)
         g_slot_keys[i].clear();
-    g_saved_payout_by_key.clear();
+    g_pending_handoff = PersistedWorld{};
+    g_has_pending_handoff = false;
     g_stage_rewarded_keys.clear();
     g_race_world = 0;
     g_race_store_world.clear();
     g_last_active_stage = Stage::None;
+    g_last_tick_now = 0.0;
     if (H && M)
         H->log(M, SK_INFO, "rivals: initialized (rivals.core=%d)", (int)g_rivals_core_fix);
 }
@@ -1083,11 +1268,34 @@ void tick(double now)
     if (!g_rivals_core_fix)
         return;
     disk_load_if_opened();
-    if (!connected())
+    if (!connected()) {
+        g_last_tick_now = now;
         return;
+    }
+
+    double dt = (g_last_tick_now > 0.0 && now > g_last_tick_now) ? std::min(1.0, now - g_last_tick_now) : 0.0;
+    g_last_tick_now = now;
+
+    // GD-03 (BUG-1817): pause competitive Civ Rivals timers while Host's City Planner pause is actively holding Civ.
+    const bool planner_frozen = C.mode && C.mode() == modes::kCiv && active_in_mode(modes::kCiv) &&
+                                host_busy::civ_planner_holding();
+    if (planner_frozen && dt > 0.0)
+        g_state.shift_timers(dt);
 
     if (is_host()) {
         bool dirty = false;
+        if (!planner_frozen && dt > 0.0 && C.sess) {
+            // GD-17 (BUG-1817): keep offline break notices and NPC protections ticking while a player is disconnected.
+            std::map<std::string, uint8_t> online_keys;
+            for (const auto& p : C.sess->players()) {
+                if (!valid_player(p.id))
+                    continue;
+                std::string k = store::key_of(p.id);
+                if (!k.empty())
+                    online_keys[k] = p.id;
+            }
+            g_persisted.tick_offline_timers(dt, online_keys);
+        }
         auto expired_breaks = g_state.rel.tick(now);
         for (const auto& bn : expired_breaks) {
             dirty = true;
@@ -1232,7 +1440,13 @@ void on_player_leave(uint8_t id)
     uint8_t draft_winner = g_state.draft.winner;
     int32_t draft_payout = g_state.draft.winner_payout;
     if (valid_player(id)) {
-        // CORE-03: persist departing player's state under their stable key before clearing their slot.
+        // CORE-03 / GD-17 (BUG-1817): persist departing player's full Rivals state (relations, break notices,
+        // Influence, protections, finish rank, draft payout, Chronicle) under their stable key before clearing slot.
+        const bool had_stable_key = !g_slot_keys[id].empty() || !store::key_of(id).empty();
+        const uint8_t left_rank = g_state.race.players[id].finish_rank;
+        const bool kept_catchup = g_state.race.catchup_active;
+        const double kept_cu_ends = g_state.race.catchup_ends_at;
+        const double kept_cu_rem = g_state.race.catchup_remaining_secs;
         persist_slot_before_leave(id);
         sync_persisted_from_state();
         bool pres[kMaxPlayers];
@@ -1258,10 +1472,29 @@ void on_player_leave(uint8_t id)
                 draft_payout = g_state.draft.winner_payout;
             }
         }
-        g_state.clear_player_slot(id);
-        // BUG-1798 (DESIGN-11): if departing player was the race winner, promote race_winner to the newly promoted #1.
-        if (race_winner == id)
-            race_winner = g_state.race.winner;
+        if (had_stable_key && left_rank > 0) {
+            // GD-17: do not strip/demote a disconnected finisher's #1 rank (saved in finish_rank_by_key for rejoin);
+            // still clear the slot arrays so a DIFFERENT newcomer reusing this slot never inherits them.
+            g_state.rel.clear_player(id);
+            g_state.chronicle.totals[id] = 0;
+            g_state.inf.clear_player(id);
+            g_state.draft.pending_payout[id] = 0;
+            g_state.draft.pending_payout_stage[id] = Stage::None;
+            g_state.race.players[id] = PlayerProgress{};
+            g_state.race.players[id].player_id = id;
+            if (left_rank == 1)
+                g_state.race.rank1_claimed = true;
+            if (!race_ended && kept_catchup) {
+                g_state.race.catchup_active = true;
+                g_state.race.catchup_ends_at = kept_cu_ends;
+                g_state.race.catchup_remaining_secs = kept_cu_rem;
+            }
+        } else {
+            g_state.clear_player_slot(id);
+            // BUG-1798 (DESIGN-11): if departing player was the race winner without a stable key, promote race_winner.
+            if (race_winner == id)
+                race_winner = g_state.race.winner;
+        }
     }
     host_broadcast(true);
     if (race_ended && valid_player(race_winner)) {
@@ -1303,7 +1536,9 @@ void on_stage_change(uint32_t from_mode, uint32_t to_mode)
                                     (from_mode == modes::kLoad && (same_store_world || cur_world == g_race_world)));
         bool world_changed = !from_editor_or_load && cur_world != 0 && g_race_world != 0 && cur_world != g_race_world;
         if (world_changed) {
-            g_saved_payout_by_key.clear();
+            g_persisted.payout_by_key.clear();
+            g_persisted.finish_rank_by_key.clear();
+            g_persisted.protections_by_key.clear();
             g_stage_rewarded_keys.clear();
         }
         if (cur_world != 0)
@@ -1313,8 +1548,17 @@ void on_stage_change(uint32_t from_mode, uint32_t to_mode)
         if (is_host()) {
             bool pres[kMaxPlayers];
             fill_present(pres);
-            if (g_state.on_stage_enter(to_s, pres, world_changed))
+            if (g_state.on_stage_enter(to_s, pres, world_changed)) {
+                g_persisted.finish_rank_by_key.clear();
+                g_persisted.protections_by_key.clear();
+                for (auto& [k, si] : g_persisted.inf_by_key) {
+                    if (si.balance > kMaxInfluenceCarryover)
+                        si.balance = kMaxInfluenceCarryover;
+                    si.buys = 0;
+                    si.stage = to_s;
+                }
                 host_broadcast(true);
+            }
         }
         if (to_s == Stage::Space)
             sync_space_rivalry();
@@ -1460,6 +1704,7 @@ Relation relation(uint8_t p1, uint8_t p2)
 
 bool at_war(uint8_t p1, uint8_t p2) { return relation(p1, p2) == Relation::War; }
 bool allied(uint8_t p1, uint8_t p2) { return relation(p1, p2) == Relation::Ally; }
+bool allied_intel(uint8_t p1, uint8_t p2) { return g_rivals_core_fix && g_state.rel.effective_allied_intel(p1, p2); }
 
 std::string request_relation(uint8_t target, RelAction action)
 {
@@ -1773,6 +2018,120 @@ int32_t take_pending_draft_payout_for(Stage expected_stage, uint8_t player_id)
 
 const Draft& draft_state() { return g_state.draft; }
 
+int32_t draft_next_payout_display(Stage st)
+{
+    Stage s = valid_stage(st) ? st : g_state.draft.stage;
+    return draft_display_payout(s, g_state.draft.next_pick_payout());
+}
+
+std::string draft_payout_label(Stage draft_stage, int32_t raw_payout)
+{
+    int32_t disp = draft_display_payout(draft_stage, raw_payout);
+    char b[48];
+    if (draft_stage == Stage::Tribe || draft_stage == Stage::Civ) {
+        snprintf(b, sizeof b, "$%d", (int)disp);
+        return b;
+    }
+    if (draft_stage == Stage::Creature) {
+        snprintf(b, sizeof b, "%d %s", (int)disp, tr("food", "еды"));
+        return b;
+    }
+    snprintf(b, sizeof b, "%d %s", (int)disp, tr("DNA", "ДНК"));
+    return b;
+}
+
+uint32_t handoff_rev() { return g_state.rev; }
+
+std::vector<uint8_t> export_handoff_blob()
+{
+    if (!g_rivals_core_fix)
+        return {};
+    if (is_host()) {
+        sync_persisted_from_state();
+        return g_persisted.encode();
+    }
+    PersistedWorld pw;
+    pw.config = g_state.config;
+    const double now = now_s();
+    const Stage cur_st = g_state.race.stage != Stage::None ? g_state.race.stage : current_stage();
+    auto key_for = [&](uint8_t pid) -> std::string {
+        std::string k = store::key_of(pid);
+        if (!k.empty())
+            return k;
+        std::string nm = name_of(pid);
+        std::string sk = PersistedWorld::sanitize_key(nm, 32);
+        return sk.empty() ? ("p:" + std::to_string(pid)) : ("name:" + sk);
+    };
+    if (C.sess) {
+        auto ps = C.sess->players();
+        for (size_t i = 0; i < ps.size(); i++) {
+            uint8_t id_a = ps[i].id;
+            if (!valid_player(id_a))
+                continue;
+            std::string ka = key_for(id_a);
+            if (g_state.chronicle.totals[id_a] != 0)
+                pw.chronicle_by_key[ka] = g_state.chronicle.totals[id_a];
+            if (g_state.inf.balance[id_a] != 0 || g_state.inf.buys[id_a] != 0)
+                pw.inf_by_key[ka] = {g_state.inf.balance[id_a], g_state.inf.buys[id_a], cur_st};
+            if (valid_stage(g_state.race.stage) && g_state.race.players[id_a].finish_rank > 0)
+                pw.finish_rank_by_key[ka] = {g_state.race.stage, g_state.race.players[id_a].finish_rank};
+            if (g_state.draft.pending_payout[id_a] > 0)
+                pw.payout_by_key[ka] = {g_state.draft.pending_payout_stage[id_a], g_state.draft.pending_payout[id_a]};
+            for (const auto& pr : g_state.inf.protections) {
+                if (pr.owner == id_a) {
+                    double rem = pr.expires_at > now ? (pr.expires_at - now) : pr.remaining_secs;
+                    if (rem > 0.0 && (int)pw.protections_by_key.size() < kMaxProtections)
+                        pw.protections_by_key.push_back({ka, pr.npc_id, rem});
+                }
+            }
+            for (size_t j = i + 1; j < ps.size(); j++) {
+                uint8_t id_b = ps[j].id;
+                if (!valid_player(id_b))
+                    continue;
+                std::string kb = key_for(id_b);
+                if (ka == kb)
+                    continue;
+                Relation r = g_state.rel.get(id_a, id_b);
+                auto kp = PersistedWorld::norm_pair(ka, kb);
+                if (r != Relation::Neutral)
+                    pw.rel_by_key[kp] = r;
+                if (const BreakNotice* bn = g_state.rel.find_break_notice(id_a, id_b)) {
+                    double rem = bn->expires_at > now ? (bn->expires_at - now) : bn->remaining_secs;
+                    std::string ki = bn->initiator == id_a ? ka : kb;
+                    if (rem > 0.0 && (int)pw.break_notices_by_key.size() < kMaxBreakNotices)
+                        pw.break_notices_by_key.push_back({kp.first, kp.second, ki, rem});
+                }
+            }
+        }
+    }
+    pw.history = g_state.chronicle.history;
+    for (auto& e : pw.history) {
+        if (e.player_key.empty() && valid_player(e.player_id))
+            e.player_key = key_for(e.player_id);
+    }
+    return pw.encode();
+}
+
+bool import_handoff_blob(const std::vector<uint8_t>& blob)
+{
+    if (!g_rivals_core_fix || blob.empty())
+        return false;
+    PersistedWorld pw;
+    if (!pw.decode(blob))
+        return false;
+    g_pending_handoff = pw;
+    g_has_pending_handoff = true;
+    g_together_save_suppressed = false;
+    g_state.config = pw.config;
+    g_lobby_config = pw.config;
+    g_state.chronicle.history = pw.history;
+    if (is_host()) {
+        apply_persisted_for_present_players();
+        host_broadcast(true);
+    }
+    return true;
+}
+
 void add_chronicle_points(uint8_t player_id, int32_t pts, const std::string& reason)
 {
     if (!g_rivals_core_fix || !valid_player(player_id) || pts == 0)
@@ -1904,12 +2263,14 @@ std::vector<UiRow> ui_rows()
                 emit_notice(std::string(tr("Rivals: ", "Соперники: ")) + localize_error_text(err));
         };
 
-        // Section A (BUG-1694): Active Draft first so players see urgent picks immediately on Page 1
+        // Section A (BUG-1694, GD-69): Active Draft first so players see urgent picks and next payout immediately on Page 1
         if (g_state.draft.active && valid_player(me)) {
-            snprintf(buf, sizeof buf, "%s: %s (%.0f %s, %s=%u, %s=%d)", tr("DRAFT", "ДРАФТ"),
+            std::string pay_str = draft_payout_label(g_state.draft.stage, g_state.draft.winner_payout);
+            std::string next_pay_str = draft_payout_label(g_state.draft.stage, g_state.draft.next_pick_payout());
+            snprintf(buf, sizeof buf, "%s: %s (%.0f %s, %s=%u, %s=%s)", tr("DRAFT", "ДРАФТ"),
                      name_of(g_state.draft.winner).c_str(), g_state.draft.remaining_secs, tr("s", "с"),
                      tr("picks", "выб."), (unsigned)g_state.draft.players[me].picks_left, tr("pay", "нагр."),
-                     (int)g_state.draft.winner_payout);
+                     pay_str.c_str());
             bool can_skip = me != g_state.draft.winner && !g_state.draft.players[me].done;
             rows.push_back({buf, can_skip ? tr("Skip", "Пропустить") : "",
                             can_skip ? std::function<void()>([report_ui_err] { report_ui_err(request_draft_skip()); })
@@ -1928,14 +2289,18 @@ std::vector<UiRow> ui_rows()
                 snprintf(buf, sizeof buf, "  #%u %s%s", (unsigned)it.id, it.label.c_str(),
                          picked ? tr(" [copied]", " [взято]") : "");
                 uint32_t iid = it.id;
-                rows.push_back({buf, can_pick ? tr("Copy", "Взять") : "",
+                std::string copy_btn = can_pick ? (std::string(tr("Copy", "Взять")) + " (+" + next_pay_str + ")") : "";
+                char tip_buf[256];
+                snprintf(tip_buf, sizeof tip_buf,
+                         tr("Copy this reward from the winner's draft pool (pays winner +%s).",
+                            "Скопировать эту награду из пула победителя (победитель получит +%s)."),
+                         next_pay_str.c_str());
+                rows.push_back({buf, copy_btn,
                                 can_pick ? std::function<void()>([iid, report_ui_err] {
                                     report_ui_err(request_draft_pick(iid));
                                 })
                                          : nullptr,
-                                picked ? kGreen : 0,
-                                tr("Copy this reward from the winner's draft pool (winner receives an escalating payout).",
-                                   "Скопировать эту награду из пула победителя (победитель получит растущую награду).")});
+                                picked ? kGreen : 0, tip_buf});
             }
         }
 
@@ -2014,7 +2379,7 @@ std::vector<UiRow> ui_rows()
                     continue;
                 const auto& pr = g_state.race.players[p.id];
                 const bool show_econ =
-                    !valid_player(me) || should_show_rival_stats(true, me, p.id, g_state.rel.get(me, p.id));
+                    !valid_player(me) || me == p.id || g_state.rel.effective_allied_intel(me, p.id);
                 char rnk[24] = "";
                 if (pr.finish_rank > 0)
                     snprintf(rnk, sizeof rnk, " [#%u]", (unsigned)pr.finish_rank);
@@ -2106,8 +2471,17 @@ std::vector<UiRow> ui_rows()
                     if (bn) {
                         snprintf(buf, sizeof buf, "  %s: %s (%s %.0f %s)", p.name.c_str(), tr_rel(rel),
                                  tr("war in", "война через"), bn->remaining_secs, tr("s", "с"));
-                        rtip = tr("Alliance is ending: PvP war begins automatically when the 60 s countdown finishes.",
-                                  "Союз разрывается: война с PvP начнётся автоматически по окончании 60-секундного отсчёта.");
+                        if (bn->initiator == me) {
+                            btn = tr("Cancel break", "Отменить разрыв");
+                            act = RelAction::ProposeAlly;
+                            rtip = tr("You initiated an alliance break: allied intel is already hidden. Click to cancel before war starts.",
+                                      "Вы начали разрыв союза: союзные данные уже скрыты. Нажмите, чтобы отменить до начала войны.");
+                        } else {
+                            btn = tr("War now", "В бой сейчас");
+                            act = RelAction::DeclareWar;
+                            rtip = tr("This ally is breaking the alliance! Click to waive the countdown and escalate to war immediately.",
+                                      "Союзник разрывает союз! Нажмите, чтобы отменить отсчёт и немедленно начать войну.");
+                        }
                     } else if (in_ally) {
                         snprintf(buf, sizeof buf, "  %s: %s (%s)", p.name.c_str(), tr_rel(rel),
                                  tr("ally offered", "предложен союз"));
@@ -2215,12 +2589,17 @@ std::vector<UiRow> ui_rows()
                         tr("Cumulative Rivals campaign score across all stages (wins, milestones, and bonuses).",
                            "Суммарный счёт кампании Соперников за все этапы (победы, достижения и бонусы).")});
         uint8_t ldr = g_state.chronicle.leader();
+        int32_t max_pts = 0;
+        for (const auto& p : C.sess->players())
+            if (valid_player(p.id) && g_state.chronicle.totals[p.id] > max_pts)
+                max_pts = g_state.chronicle.totals[p.id];
         for (const auto& p : C.sess->players()) {
             if (!valid_player(p.id))
                 continue;
+            bool is_tied_top = (ldr == 255 && max_pts > 0 && g_state.chronicle.totals[p.id] == max_pts);
             snprintf(buf, sizeof buf, "  %s: %d %s%s", p.name.c_str(), (int)g_state.chronicle.totals[p.id],
-                     tr("pts", "очк."), p.id == ldr ? " *" : "");
-            rows.push_back({buf, "", nullptr, p.id == ldr ? kGreen : 0,
+                     tr("pts", "очк."), p.id == ldr ? " *" : (is_tied_top ? tr(" (tied)", " (ничья)") : ""));
+            rows.push_back({buf, "", nullptr, (p.id == ldr || is_tied_top) ? kGreen : 0,
                             tr("Total Chronicle points earned in this world (* marks the current campaign leader).",
                                "Всего очков Хроники в этом мире (* отмечает текущего лидера кампании).")});
         }
@@ -2277,7 +2656,7 @@ std::vector<UiRow> ui_rows()
                     }
                     snprintf(buf, sizeof buf, "  %s [%s]", lbl.c_str(), status.c_str());
                     bool offer_protect = e.can_protect && my_prot <= 0.0;
-                    bool offer_smooth = e.can_smooth;
+                    bool offer_smooth = e.can_smooth && e.hostile;
                     uint32_t col = e.allied ? kGreen : (e.hostile ? kRed : 0);
                     if (offer_protect) {
                         rows.push_back({buf, tr("Protect (20)", "Защита (20)"),
@@ -2315,8 +2694,8 @@ std::vector<UiRow> ui_rows()
                             double rprot = prot_rem(rid, nid);
                             std::string rname = name_of(rid);
                             if (rprot > 0.0) {
-                                // BUG-1798 (DESIGN-07): hide exact protection countdown seconds for non-allied rivals.
-                                bool show_secs = should_show_protection_timer(me, rid, g_state.rel.get(me, rid));
+                                // BUG-1798 (DESIGN-07) / GD-35: hide exact protection countdown seconds unless self or active allied intel.
+                                bool show_secs = (me == rid) || g_state.rel.effective_allied_intel(me, rid);
                                 if (show_secs)
                                     snprintf(buf, sizeof buf, "    %s %s (%s %.0f %s)", tr("Turn vs", "Ссора с"),
                                              rname.c_str(), tr("Protected", "Защита"), rprot, tr("s", "с"));
@@ -2639,6 +3018,9 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
         g_fast_timers = atoi(argv[2]) != 0;
         g_state.rel.break_delay_secs = g_fast_timers ? 2.0 : kDefaultBreakNoticeSecs;
         g_state.rel.ally_break_grace_secs = g_fast_timers ? 0.0 : kDefaultAllyBreakGraceSecs;
+        g_state.rel.peace_truce_secs = g_fast_timers ? 2.0 : kDefaultPeaceTruceSecs;
+        g_state.rel.decline_cooldown_secs = g_fast_timers ? 2.0 : kDefaultDeclineCooldownSecs;
+        g_state.inf.npc_action_cooldown_secs = g_fast_timers ? 2.0 : kDefaultNpcActionCooldownSecs;
         g_fast_catchup_secs = g_fast_timers ? 3.0 : 0.0;
         g_state.draft.timeout_secs = g_fast_timers ? 5.0 : kDefaultDraftTimeoutSecs;
         say(std::string("fasttimers = ") + (g_fast_timers ? "1 (break=2s catchup=3s draft=5s)" : "0 (defaults)") + "\n");

@@ -33,6 +33,8 @@ COOP_FIX("rivals.cell_rejoin_progress", "BUG-1603", g_fix_cell_rejoin_progress,
 
 extern bool scale_solo_active();
 extern float last_host_scale();
+extern void note_avatar_hurt();
+extern bool set_food_preserve_dna(int food);
 
 struct RivalPlayer {
     int32_t food = 0;
@@ -41,6 +43,7 @@ struct RivalPlayer {
     uint16_t kills = 0;
     int32_t plant = -1; // BUG-1706: saved plant food for omnivore rejoin diet preservation
     int32_t spent = -1; // BUG-1771 (EARLY-02): saved spent Cell DNA so rejoin does not refund spent DNA
+    float scale = 0.f;  // BUG-1807 (GD-05): live world_scale reported by peer for symmetric scale guard
     bool reported = false;
 };
 
@@ -75,6 +78,7 @@ static double g_last_restore_tx[rivals::kMaxPlayers] = {};
 static cell_rivals_logic::CellProgressMemory g_saved_prog;
 static std::map<std::string, int32_t> g_saved_spent; // BUG-1771 (EARLY-02): persisted spent DNA per player key
 static int32_t g_last_sent_spent = -1;               // BUG-1771 (EARLY-02): guest last reported spent DNA
+static float g_last_sent_scale = 0.f;                // BUG-1807 (GD-05): guest last reported world_scale
 static RivalsStats g_rv;
 static uint8_t g_overscaled_puppets_mask = 0;
 static double g_last_prog_send = -100.0;
@@ -95,7 +99,9 @@ static int32_t g_paid_creature_dna = 0;
 static cell_rivals_logic::DraftPayoutLedger g_payout_ledger;
 static double g_war_pvp_last_hit[rivals::kMaxPlayers] = {};
 static cell_logic::HostPvpCooldown g_rivals_host_pvp_cd; // BUG-1705 (CELL-03): Host per-(from, victim) cooldown
+static cell_rivals_logic::PvpMeatLimiter g_pvp_meat_limiter; // BUG-1807 (GD-24): per-(killer, victim) meat drop diminishing returns
 static double g_last_war_hint_at = 0.0;
+static double g_last_scale_hint_at = 0.0; // BUG-1807 (GD-05): throttled scale-divergence PvP HUD hint
 
 static void rivals_reset_world(bool clear_payouts)
 {
@@ -108,9 +114,11 @@ static void rivals_reset_world(bool clear_payouts)
         g_war_pvp_last_hit[i] = 0.0;
     }
     g_rivals_host_pvp_cd.clear();
+    g_pvp_meat_limiter.clear();
     g_saved_prog.clear();
     g_saved_spent.clear();
     g_last_sent_spent = -1;
+    g_last_sent_scale = 0.f;
     g_last_prog_send = -100.0;
     g_last_sent_prog = {};
     g_sent_prog_once = false;
@@ -124,6 +132,7 @@ static void rivals_reset_world(bool clear_payouts)
     g_unlock_scheduled = false;
     g_overscaled_puppets_mask = 0;
     g_last_war_hint_at = 0.0;
+    g_last_scale_hint_at = 0.0;
     if (clear_payouts) {
         g_queued_creature_dna = 0;
         g_paid_creature_dna = 0;
@@ -165,8 +174,98 @@ int rivals_reported_food(uint8_t id)
     return g_rp[id].food;
 }
 
-// BUG-1568: detect over-scaled rival puppets whose physical collision with our avatar would apply massive separation
-// impulses when players diverge in Cell world_scale (e.g. host surging to wscale=15000 while guest is at 0.5).
+// BUG-1807 (GD-05): resolve a peer's Cell world_scale symmetrically on both Host and Guest.
+// Prefers exact live world_scale (last_host_scale on Guest for Host, trailing SK_PROGRESS / SK_PVP_HIT float
+// for other peers), and falls back to relative food-tier scale for 0.8.6..0.8.8.1 peers and 3-4p sibling guests.
+static float peer_scale_for(int pid, float own_sc)
+{
+    if (pid < 0 || pid >= rivals::kMaxPlayers)
+        return 0.f;
+    if (C.sess && C.sess->connected() && pid == (int)C.sess->my_id())
+        return own_sc;
+    if (pid == 0 && is_guest()) {
+        float hs = last_host_scale();
+        if (std::isfinite(hs) && hs > 1e-6f)
+            return hs;
+    }
+    if (std::isfinite(g_rp[pid].scale) && g_rp[pid].scale > 1e-6f)
+        return g_rp[pid].scale;
+    int peer_food = -1;
+    if (is_host() && g_rp[pid].reported) {
+        peer_food = g_rp[pid].food;
+    } else {
+        const auto& pr = rivals::race_state().players[pid];
+        if (pr.present && std::isfinite(pr.extra) && pr.extra >= 0.f)
+            peer_food = (int)std::lround(pr.extra);
+    }
+    int own_food = -1;
+    if (peer_food >= 0 && food_total(own_food) && std::isfinite(own_sc) && own_sc > 1e-6f) {
+        float pf = cell_rivals_logic::approx_scale_for_food(peer_food);
+        float of = cell_rivals_logic::approx_scale_for_food(own_food);
+        if (of > 1e-6f)
+            return own_sc * (pf / of);
+    }
+    return 0.f;
+}
+
+static bool rivals_pair_scale_diverged(uint8_t a, uint8_t b, float a_scale_override = 0.f)
+{
+    if (!rivals_active() || !rivals::valid_player(a) || !rivals::valid_player(b) || a == b)
+        return false;
+    uint8_t me = (C.sess && C.sess->connected()) ? C.sess->my_id() : 0;
+    float own_sc = world_scale();
+    bool solo_pair = is_guest() && scale_solo_active() && ((a == 0 && b == me) || (b == 0 && a == me));
+    float sa = (std::isfinite(a_scale_override) && a_scale_override > 1e-6f) ? a_scale_override
+                                                                             : peer_scale_for(a, own_sc);
+    float sb = peer_scale_for(b, own_sc);
+    if (!(sa > 1e-6f && sb > 1e-6f)) {
+        auto food_of = [&](uint8_t pid) -> int {
+            int f = -1;
+            if (pid == me) {
+                if (food_total(f))
+                    return f;
+            }
+            if (is_host() && g_rp[pid].reported)
+                return g_rp[pid].food;
+            const auto& pr = rivals::race_state().players[pid];
+            if (pr.present && std::isfinite(pr.extra) && pr.extra >= 0.f)
+                return (int)std::lround(pr.extra);
+            return -1;
+        };
+        int fa = food_of(a), fb = food_of(b);
+        if (fa >= 0 && fb >= 0) {
+            sa = cell_rivals_logic::approx_scale_for_food(fa);
+            sb = cell_rivals_logic::approx_scale_for_food(fb);
+        }
+    }
+    return cell_rivals_logic::pvp_scales_diverged(true, solo_pair, sa, sb);
+}
+
+bool rivals_peer_scale_diverged(uint8_t peer_id, float peer_scale_override = 0.f)
+{
+    if (!rivals_active() || !C.sess || !C.sess->connected())
+        return false;
+    return rivals_pair_scale_diverged(peer_id, C.sess->my_id(), peer_scale_override);
+}
+
+// BUG-1807 (GD-05): rate-limited localized HUD hint when PvP is disabled across diverged growth tiers.
+void rivals_hint_scale_diverged(int target_id)
+{
+    if (!rivals_active() || !in_cell() || !C.sess || !C.sess->connected() || !H)
+        return;
+    uint8_t me = C.sess->my_id();
+    if (target_id < 0 || target_id >= rivals::kMaxPlayers || target_id == (int)me)
+        return;
+    double now = H->time_seconds();
+    if (!cell_rivals_logic::pvp_scale_hint_ready(now, g_last_scale_hint_at))
+        return;
+    g_last_scale_hint_at = now;
+    notify::show(i18n::tr("Cell Rivals: rivals are at different growth tiers - PvP is disabled until scales match",
+                          "Соперники (Клетка): соперники на разных стадиях роста - PvP отключено до выравнивания размера"),
+                 "info");
+}
+
+// BUG-1568 / BUG-1807 (GD-05): detect scale-diverged or over-scaled rival puppets symmetrically on both Host and Guest.
 bool rivals_wscale_puppet_unsafe(uint8_t* pup)
 {
     if (!g_fix_rivals_wscale_solo_safe || !rivals_active() || !in_cell() || !pup || !modes::cell_is_puppet(pup))
@@ -177,8 +276,10 @@ bool rivals_wscale_puppet_unsafe(uint8_t* pup)
     uint8_t* av = avatar();
     float own_sz = av ? F<float>(av, kSize) : 0.55f;
     float pup_sz = std::max(F<float>(pup, kSize), F<float>(pup, kTargetSize));
+    float own_sc = world_scale();
+    float peer_sc = peer_scale_for(owner, own_sc);
     return cell_rivals_logic::puppet_scale_collision_unsafe(true, true, scale_solo_active(), owner == 0, own_sz, pup_sz,
-                                                            last_host_scale(), world_scale());
+                                                            peer_sc, own_sc);
 }
 
 void rivals_clamp_overscaled_puppets()
@@ -191,7 +292,6 @@ void rivals_clamp_overscaled_puppets()
         return;
     float own_sz = F<float>(av, kSize);
     float own_sc = world_scale();
-    float host_sc = last_host_scale();
     bool solo = scale_solo_active();
     for (auto& p : C.puppets()) {
         if (p.id < 0 || p.id >= 8 || !p.cell)
@@ -202,7 +302,8 @@ void rivals_clamp_overscaled_puppets()
         float raw_sz = F<float>(pup, kSize);
         float raw_tsz = F<float>(pup, kTargetSize);
         float max_sz = std::max(raw_sz, raw_tsz);
-        if (!cell_rivals_logic::puppet_scale_collision_unsafe(true, true, solo, p.id == 0, own_sz, max_sz, host_sc,
+        float peer_sc = peer_scale_for(p.id, own_sc);
+        if (!cell_rivals_logic::puppet_scale_collision_unsafe(true, true, solo, p.id == 0, own_sz, max_sz, peer_sc,
                                                               own_sc))
             continue;
         g_overscaled_puppets_mask |= (uint8_t)(1u << p.id);
@@ -316,9 +417,11 @@ static void cache_meat_resource()
     });
 }
 
-static int drop_rival_meat_pool(const net::Vec3& pos, int victim_level, bool guest_local)
+static int drop_rival_meat_pool(const net::Vec3& pos, int victim_level, bool guest_local,
+                                int max_chunks = cell_rivals_logic::kPvpMeatChunks)
 {
-    if (!in_cell() || !avatar() || !fg_query())
+    int count = std::clamp(max_chunks, 0, cell_rivals_logic::kPvpMeatChunks);
+    if (count <= 0 || !in_cell() || !avatar() || !fg_query())
         return 0;
     if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
         return 0;
@@ -330,8 +433,8 @@ static int drop_rival_meat_pool(const net::Vec3& pos, int victim_level, bool gue
 
     if (g_meat_res_inst != 0 && a_RefCreate && a_Serializer) {
         cell_rivals_logic::MeatSpot spots[cell_rivals_logic::kPvpMeatChunks];
-        cell_rivals_logic::meat_drop_spots(cell_rivals_logic::kPvpMeatChunks, cell_rivals_logic::kMeatDropRadius, spots);
-        for (int i = 0; i < cell_rivals_logic::kPvpMeatChunks; i++) {
+        cell_rivals_logic::meat_drop_spots(count, cell_rivals_logic::kMeatDropRadius, spots);
+        for (int i = 0; i < count; i++) {
             void* ref = skg::cdecl_call<void*>(a_RefCreate, g_meat_res_inst, (void*)a_Serializer);
             if (!ref)
                 continue;
@@ -367,8 +470,13 @@ static int drop_rival_meat_pool(const net::Vec3& pos, int victim_level, bool gue
                 int n = 0;
                 o_SpawnLoot(F<void*>(donor, kRes), donor + kModelKey, fg_query(), p3,
                             std::max(0.5f, F<float>(donor, kSize)), lvl, loot_ref, 1.f / 30.f, buf, &n);
-                spawned = n;
-                for (int i = 0; i < n && i < 256; i++) {
+                // BUG-1807 (GD-24): trim fallback loot to the diminishing-returns chunk cap
+                int keep = std::min(n, count);
+                for (int i = keep; i < n && i < 256; i++)
+                    if (buf[i])
+                        modes::cell_destroy(buf[i]);
+                spawned = keep;
+                for (int i = 0; i < keep && i < 256; i++) {
                     g_loot_recent.push_back({buf[i], now});
                     g_n.loot_cells++;
                     if (i < 16)
@@ -385,18 +493,21 @@ static int drop_rival_meat_pool(const net::Vec3& pos, int victim_level, bool gue
     if (guest_local && spawned > 0)
         note_rivals_local_loot(spawned_ids, std::min(spawned, 16), 30.0);
 
-    g_rv.meat_drops++;
-    g_rv.meat_chunks += (uint32_t)spawned;
-    H->log(M, SK_INFO, "cell_rivals: dropped %d physical meat chunk(s)%s at (%.1f %.1f) lvl=%d", spawned,
-           guest_local ? " (guest local)" : "", pos.x, pos.y, lvl);
+    if (spawned > 0) {
+        g_rv.meat_drops++;
+        g_rv.meat_chunks += (uint32_t)spawned;
+    }
+    H->log(M, SK_INFO, "cell_rivals: dropped %d physical meat chunk(s)%s at (%.1f %.1f) lvl=%d (cap=%d)", spawned,
+           guest_local ? " (guest local)" : "", pos.x, pos.y, lvl, count);
     return spawned;
 }
 
-static int drop_rival_meat(const net::Vec3& pos, int victim_level)
+static int drop_rival_meat(const net::Vec3& pos, int victim_level,
+                           int max_chunks = cell_rivals_logic::kPvpMeatChunks)
 {
     if (!is_host())
         return 0;
-    return drop_rival_meat_pool(pos, victim_level, false);
+    return drop_rival_meat_pool(pos, victim_level, false, max_chunks);
 }
 
 static void push_player_progress_host(uint8_t pid)
@@ -426,26 +537,38 @@ static void on_rival_killed_host(uint8_t killer, uint8_t victim, const net::Vec3
         g_host_prog_dirty[killer] = true;
         push_player_progress_host(killer);
     }
-    // Always drop physical meat chunks on Host when in Cell (drop_pos is already converted to Host's world_scale).
-    int chunks = in_cell() ? drop_rival_meat(drop_pos, victim_level) : 0;
-    // BUG-1649: relay meat drop to guests playing in g_solo (e.g. Host in Cell Editor or 2+ tiers behind)
+    double now = H ? H->time_seconds() : 0.0;
+    // BUG-1807 (GD-24): per-(killer, victim) diminishing returns (3 -> 1 -> 0 chunks within 60 s)
+    int want_chunks = g_pvp_meat_limiter.chunks_for_kill(killer, victim, now);
+    float host_sc = world_scale();
+    float kill_sc = (relay_km && std::isfinite(relay_km->scale) && relay_km->scale > 1e-6f)
+                        ? relay_km->scale
+                        : (host_sc > 0.f ? host_sc : 1.f);
+    // Drop physical meat chunks in Host's shared pool only when Host is in Cell, chunks > 0, and scales match.
+    bool host_can_spawn = in_cell() && want_chunks > 0 && !cell_rivals_logic::scale_diverged(kill_sc, host_sc);
+    int chunks = host_can_spawn ? drop_rival_meat(drop_pos, victim_level, want_chunks) : 0;
+    // BUG-1649 / BUG-1807 (GD-24): relay kSubPvpMeat ONLY when Host did not spawn chunks in the shared pool
+    // or to guests playing in diverged local pools, never duplicating shared-pool chunks.
     bool relayed_solo = false;
-    if (C.sess) {
+    if (C.sess && want_chunks > 0) {
         cell_rivals_logic::PvpKillMsg km = relay_km
             ? *relay_km
             : cell_rivals_logic::PvpKillMsg{killer, drop_pos.x, drop_pos.y, drop_pos.z,
-                                            world_scale() > 0.f ? world_scale() : 1.f,
+                                            host_sc > 0.f ? host_sc : 1.f,
                                             (uint8_t)std::clamp(victim_level, 0, 16)};
         for (const auto& pl : C.sess->players()) {
-            if (pl.id == 0 || pl.id == victim)
+            float guest_sc = peer_scale_for(pl.id, host_sc);
+            if (!cell_rivals_logic::should_relay_pvp_meat(want_chunks, chunks, pl.id, victim, in_cell(), host_sc,
+                                                          guest_sc, kill_sc))
                 continue;
             net::Writer mw;
             cell_rivals_logic::write_pvp_kill(mw, km);
+            mw.u8((uint8_t)want_chunks); // BUG-1807 (GD-24): optional trailing chunk count (0.8.6..0.8.8.1 ignore)
             if (rivals::send_faction_to(pl.id, rivals::Stage::Cell, cell_rivals_logic::kSubPvpMeat, mw))
                 relayed_solo = true;
         }
     }
-    int shown_chunks = chunks > 0 ? chunks : (relayed_solo ? cell_rivals_logic::kPvpMeatChunks : 0);
+    int shown_chunks = chunks > 0 ? chunks : (relayed_solo ? want_chunks : 0);
     if (C.notice) {
         char b[160];
         snprintf(b, sizeof b, "%s killed %s's cell (%d meat dropped)!", player_name(killer).c_str(),
@@ -482,6 +605,7 @@ static void apply_rivals_pvp_damage(uint8_t attacker, int dmg, int type)
     uint8_t* a = in_cell() ? avatar() : nullptr;
     if (!a || dmg <= 0 || F<uint8_t>(a, kInvuln) || F<uint8_t>(a, kDying) || F<uint8_t>(a, kDead))
         return;
+    note_avatar_hurt(); // BUG-1807 (GD-25)
     int old = F<int>(a, kHp);
     int hp = old - dmg;
     g_n.bites_taken++;
@@ -536,6 +660,14 @@ bool rivals_send_pvp_hit(int target_id, int dmg, int type, bool bypass_cooldown)
         rivals_hint_declare_war(target_id);
         return false;
     }
+    // BUG-1807 (GD-05): symmetric PvP scale-divergence guard on outbound hits
+    if (rivals_peer_scale_diverged((uint8_t)target_id)) {
+        g_rv.pvp_blocked++;
+        g_n.pvp_refused++;
+        rivals_hint_scale_diverged(target_id);
+        trace::ev("pvp", "rivals blocked", "war cell hit %u -> %d scale diverged", (unsigned)me, target_id);
+        return false;
+    }
     double now = H->time_seconds();
     if (!bypass_cooldown && !cell_logic::pvp_hit_ready(now, g_war_pvp_last_hit[target_id]))
         return false;
@@ -543,6 +675,9 @@ bool rivals_send_pvp_hit(int target_id, int dmg, int type, bool bypass_cooldown)
     int d = (int)cell_rivals_logic::clamp_pvp_hit_dmg(cell_logic::pvp_damage(dmg));
     net::Writer w;
     cell_rivals_logic::write_pvp_hit(w, {me, (uint8_t)target_id, (uint8_t)d, (uint8_t)type});
+    float ws = world_scale();
+    if (std::isfinite(ws) && ws > 1e-6f && ws < 1e9f)
+        w.f32(ws); // BUG-1807 (GD-05): optional trailing attacker world_scale (0.8.6..0.8.8.1 peers ignore)
     uint8_t dest = is_host() ? (uint8_t)target_id : (uint8_t)0;
     if (!rivals::send_faction_to(dest, rivals::Stage::Cell, wire::rivals_faction::SK_PVP_HIT, w))
         return false;
@@ -643,18 +778,26 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         ProgressMsg pm{};
         if (!read_progress(r, pm))
             return;
-        // BUG-1771 (EARLY-02): optional trailing spent DNA (backwards-compat with older peers)
+        // BUG-1771 (EARLY-02) / BUG-1807 (GD-05): optional trailing spent DNA and live world_scale
         int32_t pm_spent = -1;
+        float pm_scale = 0.f;
         if (r.left() >= 4) {
             int32_t sp = (int32_t)r.u32();
             if (r.ok() && sp >= 0 && sp <= kMaxDna)
                 pm_spent = sp;
+            if (r.left() >= 4) {
+                float sc = r.f32();
+                if (r.ok() && std::isfinite(sc) && sc > 1e-6f && sc < 1e9f)
+                    pm_scale = sc;
+            }
         }
         g_rv.progress_rx++;
         std::string pkey = cell_player_key(from);
         if (!pkey.empty())
             g_slot_key[from] = pkey;
         auto& rp = g_rp[from];
+        if (pm_scale > 0.f)
+            rp.scale = pm_scale;
         double now = H ? H->time_seconds() : 0.0;
         // BUG-1603: keep a 45 s post-join restore window so a rejoining guest that reports its old local food BEFORE
         // finishing the host save reload still gets its saved food & parts restored right after the save loads.
@@ -728,16 +871,41 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         PvpHitMsg hm{};
         if (!read_pvp_hit(r, hm))
             return;
+        // BUG-1807 (GD-05): optional trailing attacker world_scale (0.8.6..0.8.8.1 peers omit it)
+        float att_scale = 0.f;
+        if (r.left() >= 4) {
+            float sc = r.f32();
+            if (r.ok() && std::isfinite(sc) && sc > 1e-6f && sc < 1e9f)
+                att_scale = sc;
+        }
         if (is_host()) {
             bool vic_present = hm.victim > 0 && net::is_player(*C.sess, hm.victim);
             bool war = rivals::at_war(from, hm.victim);
             auto act = route_war_pvp_hit(rivals_active(), war, from, hm.attacker, hm.victim, vic_present);
             double now = H ? H->time_seconds() : 0.0;
-            if (act == WarHitAction::Refuse || !g_rivals_host_pvp_cd.ready_and_stamp(from, hm.victim, now)) {
+            if (act == WarHitAction::Refuse) {
                 g_rv.pvp_blocked++;
                 g_n.pvp_refused++;
                 trace::ev("pvp", "rivals refused", "from %u -> %u dmg=%u (war=%d)", (unsigned)from, (unsigned)hm.victim,
                           (unsigned)hm.dmg, (int)war);
+                return;
+            }
+            if (att_scale > 0.f)
+                g_rp[from].scale = att_scale;
+            if (rivals_pair_scale_diverged(from, hm.victim, att_scale)) {
+                g_rv.pvp_blocked++;
+                g_n.pvp_refused++;
+                if (act == WarHitAction::HurtHost)
+                    rivals_hint_scale_diverged(from);
+                trace::ev("pvp", "rivals refused", "from %u -> %u dmg=%u (scale diverged)", (unsigned)from,
+                          (unsigned)hm.victim, (unsigned)hm.dmg);
+                return;
+            }
+            if (!g_rivals_host_pvp_cd.ready_and_stamp(from, hm.victim, now)) {
+                g_rv.pvp_blocked++;
+                g_n.pvp_refused++;
+                trace::ev("pvp", "rivals refused", "from %u -> %u dmg=%u (cooldown)", (unsigned)from,
+                          (unsigned)hm.victim, (unsigned)hm.dmg);
                 return;
             }
             if (act == WarHitAction::HurtHost) {
@@ -747,6 +915,9 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             } else {
                 net::Writer w;
                 write_pvp_hit(w, {from, hm.victim, hm.dmg, hm.type});
+                float relay_sc = att_scale > 0.f ? att_scale : peer_scale_for(from, world_scale());
+                if (std::isfinite(relay_sc) && relay_sc > 1e-6f && relay_sc < 1e9f)
+                    w.f32(relay_sc);
                 if (rivals::send_faction_to(hm.victim, rivals::Stage::Cell, wire::rivals_faction::SK_PVP_HIT, w)) {
                     g_rv.pvp_relayed++;
                     g_n.pvp_relayed++;
@@ -758,6 +929,16 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             if (!rivals::at_war(hm.attacker, hm.victim)) {
                 g_rv.pvp_blocked++;
                 g_n.pvp_refused++;
+                return;
+            }
+            if (att_scale > 0.f && rivals::valid_player(hm.attacker))
+                g_rp[hm.attacker].scale = att_scale;
+            if (rivals_peer_scale_diverged(hm.attacker, att_scale)) {
+                g_rv.pvp_blocked++;
+                g_n.pvp_refused++;
+                rivals_hint_scale_diverged(hm.attacker);
+                trace::ev("pvp", "rivals refused", "incoming %u -> %u dmg=%u (scale diverged)", (unsigned)hm.attacker,
+                          (unsigned)hm.victim, (unsigned)hm.dmg);
                 return;
             }
             g_rv.pvp_in++;
@@ -776,6 +957,8 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             g_rv.pvp_blocked++;
             return;
         }
+        if (km.scale > 1e-6f)
+            g_rp[from].scale = km.scale;
         net::Vec3 drop_pos{km.x, km.y, km.z};
         if (uint8_t* pc = puppet_cell(from)) {
             net::Vec3 pp = pos_of(pc);
@@ -791,11 +974,19 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         return;
     }
     if (subkind == kSubPvpMeat) {
-        // BUG-1649: guest running its own local pool (Host in Editor or scale-diverged) spawns rival PvP kill meat locally
+        // BUG-1649 / BUG-1807 (GD-24): guest running its own local pool spawns rival PvP kill meat locally
         if (!is_guest() || from != 0 || !rivals_active() || !g_solo || !in_cell() || !avatar())
             return;
         PvpKillMsg km{};
         if (!read_pvp_kill(r, km))
+            return;
+        int want_chunks = cell_rivals_logic::kPvpMeatChunks;
+        if (r.left() >= 1) {
+            uint8_t c = r.u8();
+            if (r.ok())
+                want_chunks = std::clamp((int)c, 0, cell_rivals_logic::kPvpMeatChunks);
+        }
+        if (want_chunks <= 0)
             return;
         float own_sc = world_scale();
         if (cell_rivals_logic::scale_diverged(km.scale, own_sc))
@@ -805,7 +996,7 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             convert_scale_coord(km.y, km.scale, own_sc),
             convert_scale_coord(km.z, km.scale, own_sc),
         };
-        drop_rival_meat_pool(drop_pos, (int)km.level, true);
+        drop_rival_meat_pool(drop_pos, (int)km.level, true, want_chunks);
         return;
     }
     if (subkind == wire::rivals_faction::SK_DRAFT_APPLY) {
@@ -1158,6 +1349,7 @@ void rivals_tick(double now)
         cell_rivals_logic::ProgressMsg pm{};
         if (read_local_progress(pm)) {
             auto& rp0 = g_rp[0];
+            rp0.scale = world_scale();
             if (!rp0.reported || rp0.food != pm.food || rp0.dna != pm.dna || rp0.parts_mask != pm.parts_mask) {
                 rp0.food = pm.food;
                 rp0.dna = pm.dna;
@@ -1167,17 +1359,17 @@ void rivals_tick(double now)
             }
         }
 
-        // BUG-1552: if a guest won Cell first and both catch-up AND draft have completely finished while host is still
-        // below 1000 food, unlock the host's local evolution bar to 1000 so Spore's Cell->Creature evolve button opens
-        // and the party is never stranded in Cell.
+        // BUG-1552 / BUG-1807 (GD-53): if a guest won Cell first and both catch-up AND draft have completely finished
+        // while host is still below 1000 food, unlock the host's local evolution bar to 1000 while preserving Host's
+        // earned spendable DNA budget (absorbing the DNAForFood delta into S+0x2C spent) so losing Host gets no free DNA.
         if (g_rp[0].reported &&
             cell_rivals_logic::should_unlock_host_stage_end(true, true, g_race_end_handled, race.stage_finished,
                                                             race.catchup_active, draft.active, race.winner,
                                                             g_rp[0].food, g_host_stage_end_unlocked)) {
             g_host_stage_end_unlocked = true;
-            set_food_total(cell_rivals_logic::kCellFullFood);
+            set_food_preserve_dna(cell_rivals_logic::kCellFullFood);
             H->log(M, SK_INFO,
-                   "cell_rivals: guest %u won Cell and catch-up/draft finished (host food=%d) -> unlocked host Cell->Creature bar (1000)",
+                   "cell_rivals: guest %u won Cell and catch-up/draft finished (host food=%d) -> unlocked host Cell->Creature bar (1000, DNA preserved)",
                    (unsigned)race.winner, (int)g_rp[0].food);
             if (C.notice)
                 C.notice("Cell Rivals race & draft finished! Evolve button unlocked to advance to Creature stage.");
@@ -1211,16 +1403,24 @@ void rivals_tick(double now)
             return;
         int cur_sp = -1;
         spent_dna(cur_sp);
+        float cur_sc = world_scale();
+        bool scale_changed =
+            (cur_sc > 1e-6f) && (g_last_sent_scale <= 1e-6f || std::fabs(cur_sc - g_last_sent_scale) > g_last_sent_scale * 0.05f);
         bool changed = !g_sent_prog_once || pm.food != g_last_sent_prog.food || pm.dna != g_last_sent_prog.dna ||
-                       pm.parts_mask != g_last_sent_prog.parts_mask || cur_sp != g_last_sent_spent;
+                       pm.parts_mask != g_last_sent_prog.parts_mask || cur_sp != g_last_sent_spent || scale_changed;
         if ((changed && now - g_last_prog_send >= 0.25) || now - g_last_prog_send >= 1.0) {
             net::Writer w;
             cell_rivals_logic::write_progress(w, pm);
-            if (pm.plant >= 0 && cur_sp >= 0)
-                w.u32((uint32_t)std::clamp(cur_sp, 0, cell_rivals_logic::kMaxDna));
+            bool have_sc = std::isfinite(cur_sc) && cur_sc > 1e-6f && cur_sc < 1e9f;
+            if (pm.plant >= 0 && (cur_sp >= 0 || have_sc)) {
+                w.u32(cur_sp >= 0 ? (uint32_t)std::clamp(cur_sp, 0, cell_rivals_logic::kMaxDna) : 0xFFFFFFFFu);
+                if (have_sc)
+                    w.f32(cur_sc); // BUG-1807 (GD-05): optional trailing live world_scale (0.8.6..0.8.8.1 ignore)
+            }
             if (rivals::send_faction_to(0, rivals::Stage::Cell, wire::rivals_faction::SK_PROGRESS, w)) {
                 g_last_sent_prog = pm;
                 g_last_sent_spent = cur_sp;
+                g_last_sent_scale = cur_sc;
                 g_sent_prog_once = true;
                 g_last_prog_send = now;
                 g_rv.progress_tx++;

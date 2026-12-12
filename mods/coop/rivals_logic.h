@@ -10,6 +10,7 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -35,7 +36,10 @@ constexpr uint8_t kDefaultDraftPicks = 3;
 
 constexpr double kDefaultBreakNoticeSecs = 60.0;
 constexpr double kDefaultAllyBreakGraceSecs = 2.5; // BUG-1579: prevent double-click on Accept Ally from immediately firing BreakAlly
+constexpr double kDefaultPeaceTruceSecs = 60.0;    // GD-35 (BUG-1817): post-peace truce blocking immediate DeclareWar
+constexpr double kDefaultDeclineCooldownSecs = 30.0; // GD-35 (BUG-1817): per-target cooldown after declined proposal
 constexpr double kDefaultProtectSecs = 600.0;
+constexpr double kDefaultNpcActionCooldownSecs = 60.0; // GD-41 (BUG-1817): per-(actor, action, npc) Influence cooldown
 constexpr double kDefaultDraftTimeoutSecs = 60.0;
 
 constexpr int32_t kDraftBasePayout = 100;
@@ -43,11 +47,12 @@ constexpr int32_t kDraftPayoutStep = 50;
 
 constexpr int32_t kDefaultInfluenceBuyBase = 50;
 constexpr int32_t kInfluenceBuyGain = 25;
+constexpr int32_t kMaxInfluenceCarryover = 50; // GD-41 (BUG-1817): cap Influence carried across stages
 constexpr int32_t kCostTurnAgainst = 30;
 constexpr int32_t kCostProtect = 20;
 constexpr int32_t kCostSmoothOver = 25;
 
-// Chronicle point defaults (11.7)
+// Chronicle point defaults (11.7 / GD-43 BUG-1817)
 constexpr int32_t kPtsStageWin = 100;
 constexpr int32_t kPtsSecond = 60;
 constexpr int32_t kPtsThird = 35;
@@ -55,7 +60,7 @@ constexpr int32_t kPtsNpcFaction = 15;
 constexpr int32_t kPtsWarWon = 40;
 constexpr int32_t kPtsSpaceColony = 10;
 constexpr int32_t kPtsSpaceAlly = 20;
-constexpr int32_t kPtsGalaxyCore = 250;
+constexpr int32_t kPtsGalaxyCore = 150;
 
 // Game mode IDs (matching modes.h)
 constexpr uint32_t kModeCell = 0x1654C00;
@@ -122,8 +127,8 @@ enum class InfluenceAction : uint8_t {
 inline bool valid_stage(Stage s) { return (uint8_t)s < kStages; }
 inline bool valid_player(uint8_t id) { return id < kMaxPlayers; }
 
-// BUG-1579 / RTS-11: Influence purchase gate and per-stage display price scaling (Creature DNA 1x, Tribe food 1x,
-// Civ Sporebucks 10x, Space Sporebucks 200x).
+// BUG-1579 / RTS-11 / GD-41 (BUG-1817): Influence purchase gate and per-stage display price scaling
+// (Creature DNA 1x, Tribe food 1x, Civ Sporebucks 10x, Space Sporebucks 1000x = $50,000 base).
 inline bool can_buy_influence_in_stage(Stage st, bool has_hook, bool is_rivals = true)
 {
     return valid_stage(st) && st != Stage::Cell && has_hook && is_rivals;
@@ -148,11 +153,46 @@ inline int32_t stage_influence_buy_price(Stage st, int32_t base_price)
     if (st == Stage::Civ)
         mult = 10;
     else if (st == Stage::Space)
-        mult = 200;
+        mult = 1000;
     int64_t res = (int64_t)base_price * mult;
     if (res > 99999999LL)
         res = 99999999LL;
     return (int32_t)res;
+}
+
+// GD-42 (BUG-1817): Winner Draft payout scale (delivered in the NEXT stage) and per-stage total raw caps:
+// - Cell draft -> Creature DNA (1x, <= 300 DNA)
+// - Creature draft -> Tribe Food (1x, <= 150 Food)
+// - Tribe draft -> Civ Sporebucks (10x, <= $4,000 -> raw <= 400)
+// - Civ draft -> Space Sporebucks (100x, <= $40,000 -> raw <= 400)
+inline int32_t draft_payout_scale(Stage draft_stage)
+{
+    if (draft_stage == Stage::Tribe)
+        return 10;
+    if (draft_stage == Stage::Civ)
+        return 100;
+    return 1;
+}
+
+inline int32_t draft_raw_payout_cap(Stage draft_stage)
+{
+    switch (draft_stage) {
+    case Stage::Cell: return 300;
+    case Stage::Creature: return 150;
+    case Stage::Tribe: return 400;
+    case Stage::Civ: return 400;
+    default: return 400;
+    }
+}
+
+inline int32_t draft_display_payout(Stage draft_stage, int32_t raw_payout)
+{
+    if (raw_payout <= 0)
+        return 0;
+    int64_t v = (int64_t)raw_payout * (int64_t)draft_payout_scale(draft_stage);
+    if (v > 99999999LL)
+        v = 99999999LL;
+    return (int32_t)v;
 }
 
 // BUG-1579: Decide how opening a world store affects the active Rivals config so a lobby Rivals preset
@@ -427,8 +467,12 @@ struct Relations {
     std::vector<BreakNotice> break_notices;
     double break_delay_secs = kDefaultBreakNoticeSecs;
     double ally_break_grace_secs = kDefaultAllyBreakGraceSecs; // BUG-1579: 2.5 s debounce after forming alliance
+    double peace_truce_secs = kDefaultPeaceTruceSecs;          // GD-35: 60 s post-peace truce
+    double decline_cooldown_secs = kDefaultDeclineCooldownSecs; // GD-35: 30 s per-target decline cooldown
     double allied_since[kMaxPlayers][kMaxPlayers] = {};
     bool has_allied_since[kMaxPlayers][kMaxPlayers] = {};
+    double peace_truce_until[kMaxPlayers][kMaxPlayers] = {};
+    double decline_cd_until[kMaxPlayers][kMaxPlayers] = {}; // [proposer][target]
 
     void reset()
     {
@@ -437,6 +481,8 @@ struct Relations {
                 matrix[i][j] = Relation::Neutral;
                 allied_since[i][j] = 0.0;
                 has_allied_since[i][j] = false;
+                peace_truce_until[i][j] = 0.0;
+                decline_cd_until[i][j] = 0.0;
             }
         proposals.clear();
         break_notices.clear();
@@ -454,6 +500,10 @@ struct Relations {
             allied_since[j][id] = 0.0;
             has_allied_since[id][j] = false;
             has_allied_since[j][id] = false;
+            peace_truce_until[id][j] = 0.0;
+            peace_truce_until[j][id] = 0.0;
+            decline_cd_until[id][j] = 0.0;
+            decline_cd_until[j][id] = 0.0;
         }
         proposals.erase(std::remove_if(proposals.begin(), proposals.end(),
                                        [id](const Proposal& p) { return p.from == id || p.to == id; }),
@@ -469,6 +519,13 @@ struct Relations {
         if (!valid_player(a) || !valid_player(b) || a == b)
             return Relation::Neutral;
         return matrix[a][b];
+    }
+
+    // GD-35 (BUG-1817): Allied intel (locator arrows, minimap, economy/HP visibility) ends immediately
+    // once a BreakAlly notice is pending so a betrayer cannot track an ally during the 60 s countdown.
+    bool effective_allied_intel(uint8_t a, uint8_t b) const
+    {
+        return get(a, b) == Relation::Ally && find_break_notice(a, b) == nullptr;
     }
 
     void drop_proposals(uint8_t a, uint8_t b)
@@ -537,6 +594,15 @@ struct Relations {
         };
         switch (action) {
         case RelAction::ProposeAlly:
+            // GD-35 (BUG-1817): initiator may cancel their own pending alliance break before it expires.
+            if (cur == Relation::Ally) {
+                if (const BreakNotice* bn = find_break_notice(actor, target); bn && bn->initiator == actor) {
+                    drop_break_notice(actor, target);
+                    set_ev("break_cancelled");
+                    return "";
+                }
+                return "can only propose alliance when neutral";
+            }
             if (cur != Relation::Neutral)
                 return "can only propose alliance when neutral";
             if (has_proposal(target, actor, ProposalKind::Ally)) {
@@ -548,6 +614,8 @@ struct Relations {
             }
             if (has_proposal(actor, target, ProposalKind::Ally))
                 return "alliance proposal already pending";
+            if (decline_cooldown_secs > 0.0 && now < decline_cd_until[actor][target])
+                return "proposal recently declined; wait before asking again";
             if ((int)proposals.size() < kMaxProposals)
                 proposals.push_back({actor, target, ProposalKind::Ally});
             set_ev("proposed_ally");
@@ -570,13 +638,24 @@ struct Relations {
                                                return p.from == target && p.to == actor && p.kind == ProposalKind::Ally;
                                            }),
                             proposals.end());
+            if (decline_cooldown_secs > 0.0)
+                decline_cd_until[target][actor] = now + decline_cooldown_secs;
             set_ev("declined_ally");
             return "";
         case RelAction::DeclareWar:
             if (cur == Relation::War)
                 return "already at war";
-            if (cur == Relation::Ally)
+            if (cur == Relation::Ally) {
+                // GD-35 (BUG-1817): betrayed victim may waive the 60 s break notice and escalate to War in self-defense.
+                if (const BreakNotice* bn = find_break_notice(actor, target); bn && bn->initiator != actor) {
+                    set(actor, target, Relation::War);
+                    set_ev("war");
+                    return "";
+                }
                 return "allied: must break alliance first (60 s notice)";
+            }
+            if (peace_truce_secs > 0.0 && now < peace_truce_until[actor][target])
+                return "peace truce active (60 s); cannot declare war yet";
             set(actor, target, Relation::War);
             set_ev("war");
             return "";
@@ -610,11 +689,15 @@ struct Relations {
                 return "not at war";
             if (has_proposal(target, actor, ProposalKind::Peace)) {
                 set(actor, target, Relation::Neutral);
+                if (peace_truce_secs > 0.0)
+                    peace_truce_until[actor][target] = peace_truce_until[target][actor] = now + peace_truce_secs;
                 set_ev("peace");
                 return "";
             }
             if (has_proposal(actor, target, ProposalKind::Peace))
                 return "peace proposal already pending";
+            if (decline_cooldown_secs > 0.0 && now < decline_cd_until[actor][target])
+                return "proposal recently declined; wait before asking again";
             if ((int)proposals.size() < kMaxProposals)
                 proposals.push_back({actor, target, ProposalKind::Peace});
             set_ev("proposed_peace");
@@ -625,6 +708,8 @@ struct Relations {
             if (!has_proposal(target, actor, ProposalKind::Peace))
                 return "no peace proposal";
             set(actor, target, Relation::Neutral);
+            if (peace_truce_secs > 0.0)
+                peace_truce_until[actor][target] = peace_truce_until[target][actor] = now + peace_truce_secs;
             set_ev("peace");
             return "";
         case RelAction::DeclinePeace:
@@ -635,6 +720,8 @@ struct Relations {
                                                return p.from == target && p.to == actor && p.kind == ProposalKind::Peace;
                                            }),
                             proposals.end());
+            if (decline_cooldown_secs > 0.0)
+                decline_cd_until[target][actor] = now + decline_cooldown_secs;
             set_ev("declined_peace");
             return "";
         }
@@ -681,6 +768,8 @@ struct Influence {
     uint16_t buys[kMaxPlayers] = {};
     std::vector<Protection> protections;
     double protect_duration_secs = kDefaultProtectSecs;
+    double npc_action_cooldown_secs = kDefaultNpcActionCooldownSecs; // GD-41: 60 s per-(actor, action, npc) cooldown
+    std::map<std::tuple<uint8_t, uint8_t, uint32_t>, double> npc_action_cd_until;
 
     void reset_all()
     {
@@ -689,13 +778,19 @@ struct Influence {
             buys[i] = 0;
         }
         protections.clear();
+        npc_action_cd_until.clear();
     }
 
     void reset_stage()
     {
-        for (int i = 0; i < kMaxPlayers; i++)
+        for (int i = 0; i < kMaxPlayers; i++) {
+            // GD-41 (BUG-1817): cap carried-over Influence across stage transitions to prevent snowballing.
+            if (balance[i] > kMaxInfluenceCarryover)
+                balance[i] = kMaxInfluenceCarryover;
             buys[i] = 0;
+        }
         protections.clear();
+        npc_action_cd_until.clear();
     }
 
     // CORE-03: clear balance, buy counter, and NPC protections for a departed slot.
@@ -708,6 +803,38 @@ struct Influence {
         protections.erase(std::remove_if(protections.begin(), protections.end(),
                                          [id](const Protection& p) { return p.owner == id; }),
                           protections.end());
+        for (auto it = npc_action_cd_until.begin(); it != npc_action_cd_until.end();) {
+            if (std::get<0>(it->first) == id)
+                it = npc_action_cd_until.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    bool npc_action_on_cooldown(uint8_t actor, InfluenceAction action, uint32_t npc_id, double now,
+                                double* rem_out = nullptr) const
+    {
+        if (rem_out)
+            *rem_out = 0.0;
+        if (npc_action_cooldown_secs <= 0.0)
+            return false;
+        auto it = npc_action_cd_until.find({actor, (uint8_t)action, npc_id});
+        if (it == npc_action_cd_until.end() || now >= it->second)
+            return false;
+        if (rem_out)
+            *rem_out = it->second - now;
+        return true;
+    }
+
+    void mark_npc_action_cooldown(uint8_t actor, InfluenceAction action, uint32_t npc_id, double now)
+    {
+        if (npc_action_cooldown_secs > 0.0)
+            npc_action_cd_until[{actor, (uint8_t)action, npc_id}] = now + npc_action_cooldown_secs;
+    }
+
+    void clear_npc_action_cooldown(uint8_t actor, InfluenceAction action, uint32_t npc_id)
+    {
+        npc_action_cd_until.erase({actor, (uint8_t)action, npc_id});
     }
 
     int32_t buy_cost(uint8_t player, int32_t base = kDefaultInfluenceBuyBase) const
@@ -758,9 +885,12 @@ struct Influence {
             return "invalid player";
         if (is_protected(rival_id, npc_id, now))
             return "rival bond is protected";
+        if (npc_action_on_cooldown(actor, InfluenceAction::TurnAgainst, npc_id, now))
+            return "npc action on cooldown (60 s)";
         if (balance[actor] < cost)
             return "not enough influence";
         balance[actor] -= cost;
+        mark_npc_action_cooldown(actor, InfluenceAction::TurnAgainst, npc_id, now);
         return "";
     }
 
@@ -805,14 +935,16 @@ struct Influence {
         return spend_protect(actor, npc_id, now, cost);
     }
 
-    std::string spend_smooth_over(uint8_t actor, uint32_t npc_id, double /*now*/, int32_t cost = kCostSmoothOver)
+    std::string spend_smooth_over(uint8_t actor, uint32_t npc_id, double now, int32_t cost = kCostSmoothOver)
     {
-        (void)npc_id;
         if (!valid_player(actor))
             return "invalid player";
+        if (npc_action_on_cooldown(actor, InfluenceAction::SmoothOver, npc_id, now))
+            return "npc action on cooldown (60 s)";
         if (balance[actor] < cost)
             return "not enough influence";
         balance[actor] -= cost;
+        mark_npc_action_cooldown(actor, InfluenceAction::SmoothOver, npc_id, now);
         return "";
     }
 
@@ -1093,13 +1225,14 @@ struct Draft {
         }
     }
 
+    // GD-42 (BUG-1817): finishers (2nd/3rd/4th) receive >= picks vs non-finishers (eliminating AFK catch-up incentive).
     static uint8_t compute_picks(uint8_t base_picks, uint8_t finish_rank)
     {
         if (base_picks == 0 || finish_rank == 1)
             return 0;
         if (finish_rank >= 2)
-            return base_picks > 1 ? (uint8_t)(base_picks - 1) : (uint8_t)1;
-        return base_picks;
+            return base_picks;
+        return base_picks > 1 ? (uint8_t)(base_picks - 1) : (uint8_t)1;
     }
 
     bool start(Stage s, uint8_t winner_id, const std::vector<Item>& offered, uint8_t base_picks,
@@ -1138,9 +1271,13 @@ struct Draft {
         return true;
     }
 
+    // GD-42 (BUG-1817): cap cumulative winner draft payout per stage so 4p drafts cannot flood the next stage.
     int32_t next_pick_payout() const
     {
-        return kDraftBasePayout + kDraftPayoutStep * (int32_t)total_picks;
+        int32_t raw = kDraftBasePayout + kDraftPayoutStep * (int32_t)total_picks;
+        int32_t cap = draft_raw_payout_cap(stage);
+        int32_t room = cap > winner_payout ? (cap - winner_payout) : 0;
+        return std::min(raw, room);
     }
 
     bool all_done() const
@@ -1301,17 +1438,55 @@ struct Chronicle {
         }
     }
 
-    uint8_t leader() const
+    // GD-43 (BUG-1817): fair Chronicle tie-break: total points -> Galaxy Core finisher -> stage wins -> -1 (shared tie).
+    int leader_id() const
     {
-        uint8_t best = 255;
         int32_t best_pts = 0;
-        for (int i = 0; i < kMaxPlayers; i++) {
-            if (totals[i] > best_pts) {
+        for (int i = 0; i < kMaxPlayers; i++)
+            if (totals[i] > best_pts)
                 best_pts = totals[i];
-                best = (uint8_t)i;
+        if (best_pts <= 0)
+            return -1;
+        auto is_core_finisher = [&](uint8_t pid) -> bool {
+            for (const auto& e : history) {
+                if (e.player_id == pid && e.stage == Stage::Space &&
+                    (e.reason.find("core") != std::string::npos || e.reason.find("Core") != std::string::npos))
+                    return true;
+            }
+            return false;
+        };
+        auto stage_wins = [&](uint8_t pid) -> int {
+            int n = 0;
+            for (const auto& e : history)
+                if (e.player_id == pid && e.reason == "stage win")
+                    n++;
+            return n;
+        };
+        int best = -1;
+        int best_core = -1;
+        int best_wins = -1;
+        int tied_count = 0;
+        for (int i = 0; i < kMaxPlayers; i++) {
+            if (totals[i] != best_pts)
+                continue;
+            int c = is_core_finisher((uint8_t)i) ? 1 : 0;
+            int w = stage_wins((uint8_t)i);
+            if (best < 0 || c > best_core || (c == best_core && w > best_wins)) {
+                best = i;
+                best_core = c;
+                best_wins = w;
+                tied_count = 1;
+            } else if (c == best_core && w == best_wins) {
+                tied_count++;
             }
         }
-        return best;
+        return tied_count == 1 ? best : -1;
+    }
+
+    uint8_t leader() const
+    {
+        int id = leader_id();
+        return id >= 0 ? (uint8_t)id : 255;
     }
 };
 
@@ -1366,15 +1541,64 @@ struct State {
         }
         return true;
     }
+
+    // GD-03 (BUG-1817): shift/pause active competitive Rivals timers forward by dt (clamped to 0..1.0 s)
+    // while Host's Civ City Planner pause is actively holding Civ Rivals gameplay.
+    void shift_timers(double dt)
+    {
+        if (!(dt > 0.0))
+            return;
+        if (dt > 1.0)
+            dt = 1.0;
+        if (race.catchup_active)
+            race.catchup_ends_at += dt;
+        for (auto& bn : rel.break_notices)
+            bn.expires_at += dt;
+        for (auto& pr : inf.protections)
+            pr.expires_at += dt;
+        if (draft.active)
+            draft.ends_at += dt;
+    }
 };
 
 // ---------------- Persistent Store Format (for store.cpp) ----------------
 // Simple line-oriented text stored in pstore::Store world record "rivals.state" v1.
 struct PersistedWorld {
+    struct SavedInfluence {
+        int32_t balance = 0;
+        uint16_t buys = 0;
+        Stage stage = Stage::None;
+    };
+    struct SavedProtection {
+        std::string owner_key;
+        uint32_t npc_id = 0;
+        double remaining_secs = 0.0;
+    };
+    struct SavedBreakNotice {
+        std::string key_a;
+        std::string key_b;
+        std::string initiator_key;
+        double remaining_secs = 0.0;
+    };
+    struct SavedFinishRank {
+        Stage stage = Stage::None;
+        uint8_t rank = 0;
+    };
+    struct SavedPayout {
+        Stage stage = Stage::None;
+        int32_t amount = 0;
+    };
+
     Config config;
     std::map<std::pair<std::string, std::string>, Relation> rel_by_key; // sorted stable key pair -> relation
     std::map<std::string, int32_t> chronicle_by_key;                    // stable key -> cumulative points
     std::vector<Chronicle::Entry> history;
+    // GD-17 (BUG-1817): keyed runtime state persisted across DC/rejoin and save/load (optional tail lines)
+    std::map<std::string, SavedInfluence> inf_by_key;
+    std::vector<SavedProtection> protections_by_key;
+    std::vector<SavedBreakNotice> break_notices_by_key;
+    std::map<std::string, SavedFinishRank> finish_rank_by_key;
+    std::map<std::string, SavedPayout> payout_by_key;
 
     static std::pair<std::string, std::string> norm_pair(const std::string& a, const std::string& b)
     {
@@ -1414,7 +1638,9 @@ struct PersistedWorld {
     {
         return config.any_rivals() || config.catchup_secs != kDefaultCatchupSecs ||
                config.draft_picks != kDefaultDraftPicks || config.base_distance != BaseDistance::Middle ||
-               !rel_by_key.empty() || !chronicle_by_key.empty() || !history.empty();
+               !rel_by_key.empty() || !chronicle_by_key.empty() || !history.empty() ||
+               !inf_by_key.empty() || !protections_by_key.empty() || !break_notices_by_key.empty() ||
+               !finish_rank_by_key.empty() || !payout_by_key.empty();
     }
 
     // Write whenever non-default data exists OR a record was previously stored on disk
@@ -1422,6 +1648,45 @@ struct PersistedWorld {
     bool should_write(bool had_existing_record) const
     {
         return has_non_default_data() || had_existing_record;
+    }
+
+    // GD-17 (BUG-1817): keep offline break notices and NPC protections ticking while a participant is disconnected.
+    // Entries whose participants are currently online in g_state are skipped here (they tick live in g_state).
+    // Returns true if any offline timer expired.
+    bool tick_offline_timers(double dt, const std::map<std::string, uint8_t>& online_keys)
+    {
+        if (!(dt > 0.0))
+            return false;
+        bool expired_any = false;
+        std::vector<SavedBreakNotice> kept_bn;
+        for (auto bn : break_notices_by_key) {
+            bool both_online = online_keys.count(bn.key_a) && online_keys.count(bn.key_b);
+            if (!both_online) {
+                bn.remaining_secs -= dt;
+                if (bn.remaining_secs <= 0.0) {
+                    rel_by_key[norm_pair(bn.key_a, bn.key_b)] = Relation::War;
+                    expired_any = true;
+                    continue;
+                }
+            }
+            kept_bn.push_back(std::move(bn));
+        }
+        break_notices_by_key = std::move(kept_bn);
+
+        std::vector<SavedProtection> kept_pr;
+        for (auto pr : protections_by_key) {
+            bool owner_online = online_keys.count(pr.owner_key) != 0;
+            if (!owner_online) {
+                pr.remaining_secs -= dt;
+                if (pr.remaining_secs <= 0.0) {
+                    expired_any = true;
+                    continue;
+                }
+            }
+            kept_pr.push_back(std::move(pr));
+        }
+        protections_by_key = std::move(kept_pr);
+        return expired_any;
     }
 
     std::vector<uint8_t> encode() const
@@ -1458,6 +1723,47 @@ struct PersistedWorld {
                 snprintf(buf, sizeof buf, "his %u %u %d %s\n", (unsigned)e.stage, (unsigned)pid,
                          (int)e.points, sanitize_token(e.reason, kMaxReasonLen).c_str());
             }
+            out += buf;
+        }
+        // GD-17 (BUG-1817): optional backwards-compatible tail lines (older decoders skip unknown prefixes).
+        for (const auto& [k, si] : inf_by_key) {
+            std::string sk = sanitize_key(k, 40);
+            if (sk.empty() || (si.balance == 0 && si.buys == 0))
+                continue;
+            snprintf(buf, sizeof buf, "inf %s %d %u %u\n", sk.c_str(), (int)si.balance, (unsigned)si.buys,
+                     (unsigned)si.stage);
+            out += buf;
+        }
+        for (const auto& pr : protections_by_key) {
+            std::string sk = sanitize_key(pr.owner_key, 40);
+            int rem10 = (int)std::lround(std::max(0.0, pr.remaining_secs) * 10.0);
+            if (sk.empty() || rem10 <= 0)
+                continue;
+            snprintf(buf, sizeof buf, "prot %s %X %d\n", sk.c_str(), (unsigned)pr.npc_id, rem10);
+            out += buf;
+        }
+        for (const auto& bn : break_notices_by_key) {
+            std::string ka = sanitize_key(bn.key_a, 40);
+            std::string kb = sanitize_key(bn.key_b, 40);
+            std::string ki = sanitize_key(bn.initiator_key, 40);
+            int rem10 = (int)std::lround(std::max(0.0, bn.remaining_secs) * 10.0);
+            if (ka.empty() || kb.empty() || ki.empty() || ka == kb || rem10 <= 0)
+                continue;
+            snprintf(buf, sizeof buf, "brk %s %s %s %d\n", ka.c_str(), kb.c_str(), ki.c_str(), rem10);
+            out += buf;
+        }
+        for (const auto& [k, fr] : finish_rank_by_key) {
+            std::string sk = sanitize_key(k, 40);
+            if (sk.empty() || !valid_stage(fr.stage) || fr.rank == 0 || fr.rank > kMaxPlayers)
+                continue;
+            snprintf(buf, sizeof buf, "rnk %s %u %u\n", sk.c_str(), (unsigned)fr.stage, (unsigned)fr.rank);
+            out += buf;
+        }
+        for (const auto& [k, sp] : payout_by_key) {
+            std::string sk = sanitize_key(k, 40);
+            if (sk.empty() || sp.amount <= 0)
+                continue;
+            snprintf(buf, sizeof buf, "pay %s %u %d\n", sk.c_str(), (unsigned)sp.stage, (int)sp.amount);
             out += buf;
         }
         return std::vector<uint8_t>(out.begin(), out.end());
@@ -1531,6 +1837,49 @@ struct PersistedWorld {
                     if ((int)history.size() < kMaxChronicleHistory)
                         history.push_back(std::move(e));
                 }
+            } else if (line.rfind("inf ", 0) == 0) {
+                char k[64] = {};
+                int bal = 0;
+                unsigned buys = 0, st = 255;
+                if (sscanf(line.c_str(), "inf %63s %d %u %u", k, &bal, &buys, &st) == 4 &&
+                    (st < kStages || st == 255)) {
+                    SavedInfluence si;
+                    si.balance = std::clamp(bal, 0, 1000000000);
+                    si.buys = (uint16_t)std::min(buys, 65000u);
+                    si.stage = (Stage)st;
+                    inf_by_key[sanitize_key(k, 40)] = si;
+                }
+            } else if (line.rfind("prot ", 0) == 0) {
+                char k[64] = {};
+                unsigned npc = 0;
+                int rem10 = 0;
+                if (sscanf(line.c_str(), "prot %63s %X %d", k, &npc, &rem10) == 3 && rem10 > 0 &&
+                    (int)protections_by_key.size() < kMaxProtections) {
+                    protections_by_key.push_back({sanitize_key(k, 40), (uint32_t)npc, rem10 / 10.0});
+                }
+            } else if (line.rfind("brk ", 0) == 0) {
+                char ka[64] = {}, kb[64] = {}, ki[64] = {};
+                int rem10 = 0;
+                if (sscanf(line.c_str(), "brk %63s %63s %63s %d", ka, kb, ki, &rem10) == 4 && rem10 > 0 &&
+                    strcmp(ka, kb) != 0 && (int)break_notices_by_key.size() < kMaxBreakNotices) {
+                    auto np = norm_pair(sanitize_key(ka, 40), sanitize_key(kb, 40));
+                    break_notices_by_key.push_back({np.first, np.second, sanitize_key(ki, 40), rem10 / 10.0});
+                }
+            } else if (line.rfind("rnk ", 0) == 0) {
+                char k[64] = {};
+                unsigned st = 255, rnk = 0;
+                if (sscanf(line.c_str(), "rnk %63s %u %u", k, &st, &rnk) == 3 && st < kStages && rnk >= 1 &&
+                    rnk <= kMaxPlayers) {
+                    finish_rank_by_key[sanitize_key(k, 40)] = {(Stage)st, (uint8_t)rnk};
+                }
+            } else if (line.rfind("pay ", 0) == 0) {
+                char k[64] = {};
+                unsigned st = 255;
+                int amt = 0;
+                if (sscanf(line.c_str(), "pay %63s %u %d", k, &st, &amt) == 3 && amt > 0 &&
+                    (st < kStages || st == 255)) {
+                    payout_by_key[sanitize_key(k, 40)] = {(Stage)st, amt};
+                }
             }
         }
         return saw_cfg;
@@ -1555,6 +1904,37 @@ struct PersistedWorld {
         for (auto& e : history) {
             if (e.player_key == from)
                 e.player_key = to;
+        }
+        if (auto it = inf_by_key.find(from); it != inf_by_key.end()) {
+            inf_by_key[to] = it->second;
+            inf_by_key.erase(it);
+        }
+        for (auto& pr : protections_by_key) {
+            if (pr.owner_key == from)
+                pr.owner_key = to;
+        }
+        for (auto& bn : break_notices_by_key) {
+            if (bn.key_a == from)
+                bn.key_a = to;
+            if (bn.key_b == from)
+                bn.key_b = to;
+            if (bn.initiator_key == from)
+                bn.initiator_key = to;
+            auto np = norm_pair(bn.key_a, bn.key_b);
+            bn.key_a = np.first;
+            bn.key_b = np.second;
+        }
+        if (auto it = finish_rank_by_key.find(from); it != finish_rank_by_key.end()) {
+            finish_rank_by_key[to] = it->second;
+            finish_rank_by_key.erase(it);
+        }
+        if (auto it = payout_by_key.find(from); it != payout_by_key.end()) {
+            auto& dst = payout_by_key[to];
+            if (dst.stage != it->second.stage)
+                dst.amount = 0;
+            dst.amount += it->second.amount;
+            dst.stage = it->second.stage;
+            payout_by_key.erase(it);
         }
     }
 

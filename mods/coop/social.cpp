@@ -552,10 +552,38 @@ struct OwedGoal {
     ResourceKey k;
     int outcome;
     float dna;
+    uint8_t from = 0;
 };
 static std::vector<OwedGoal> g_goal_owed;
 static uint32_t g_goal_owed_paid = 0;
 static std::map<std::pair<uint64_t, int>, bool> g_goal_paid; // host: (species, outcome) paid
+
+// GD-27 (BUG-1809): in Creature Together + own_progress, credit species ally/extinct Goal Card bonuses
+// to all same-world teammates so trailing players are not starved out of the stage-end evolution gate.
+static void share_own_progress_goal(int outcome, float dna, uint8_t include_guest = 0)
+{
+    if (!is_host() || !C.sess || !own_progress::active() || creature_rivals::active() ||
+        (outcome != 5 && outcome != 6) || !std::isfinite(dna) || dna <= 0.f || dna >= 10000.f)
+        return;
+    const uint8_t cause = (outcome == 6) ? own_progress::kGainFriend : own_progress::kGainHunt;
+    for (const auto& p : C.sess->players()) {
+        if (p.id == 0)
+            continue;
+        float live_d = 0.f;
+        const bool same_world = (p.id == include_guest) || own_progress::live_dna(p.id, live_d);
+        if (same_world)
+            own_progress::give_gain(p.id, dna, cause);
+    }
+}
+
+static void pay_host_own_progress_goal(float dna)
+{
+    const float left = own_progress::pay_debt(dna);
+    if (left < dna)
+        game::dna_set_and_bar(std::max(0.f, game::dna() + left), dna);
+    else
+        game::dna_add_raw(dna);
+}
 
 static void SK_THISCALL h_GoalUpdate(void* goal, uint32_t* a, uint32_t* b)
 {
@@ -588,10 +616,36 @@ bool goal_dna(float delta)
 {
     if (!g_goal || !C.sess || !C.sess->connected())
         return false;
-    if (own_progress::active())
-        return false; // BUG-1469 (own progress): every game pays its own card into its own DNA
+    if (creature_rivals::active())
+        return false; // Creature Rivals: every rival keeps its own Goal Card reward
     ResourceKey k = field<ResourceKey>(g_goal, 0x80); // the card's species (init 0xC30300)
     int outcome = goal_outcome(k);
+    if (own_progress::active()) {
+        // GD-27 (BUG-1809): share species ally (6) / extinct (5) Goal Card bonuses across all same-world
+        // teammates in Creature Together + own_progress, deduplicated on Host via g_goal_paid.
+        if (outcome != 5 && outcome != 6)
+            return false;
+        if (C.sess->role() == net::Role::Host) {
+            if (host_goal_pay(k, outcome)) {
+                share_own_progress_goal(outcome, delta);
+                return false; // Host's own game pays Host's card once
+            }
+            g_goal_dna_dropped++;
+            return true;
+        }
+        if (host_away() || (C.elsewhere && C.elsewhere()))
+            return false; // playing alone while Host is away or in another world: keep locally
+        net::Writer w;
+        w.u8(K_GOAL);
+        w.u16(0);
+        creations::Key hk = creations::host_species({k.instance, k.type, k.group});
+        w.u32(hk.instance); w.u32(hk.type); w.u32(hk.group);
+        w.u8((uint8_t)outcome);
+        w.f32(delta);
+        C.sess->send_reliable_to(0, net::MSG_SOCIAL, w);
+        g_goal_dna_dropped++;
+        return true; // Host pays Host + all same-world Guests (including this Guest) once
+    }
     if (C.sess->role() == net::Role::Host) {
         if (host_goal_pay(k, outcome))
             return false; // the host's game pays it (and the total goes to everybody)
@@ -1746,7 +1800,12 @@ void tick(double now)
         g_goal_owed.clear();
         for (auto& o : owed)
             if (goal_outcome(o.k) == o.outcome && host_goal_pay(o.k, o.outcome)) {
-                game::dna_add_raw(o.dna);
+                if (own_progress::active() && !creature_rivals::active()) {
+                    pay_host_own_progress_goal(o.dna);
+                    share_own_progress_goal(o.outcome, o.dna, o.from);
+                } else {
+                    game::dna_add_raw(o.dna);
+                }
                 g_goal_owed_paid++;
                 if (C.feed)
                     C.feed(std::string(o.outcome == 6 ? "A species became our ally" : "A goal was reached") +
@@ -2130,19 +2189,25 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         k.instance = r.u32(); k.type = r.u32(); k.group = r.u32();
         int outcome = r.u8();
         float dna = r.f32();
-        // EARLY-20: defense-in-depth gate: shared goal DNA pool is Together + shared-progress only.
-        if (own_progress::active() || creature_rivals::active())
+        // EARLY-20 / GD-27: Creature Rivals never shares Goal Card DNA; Together shares in all DNA modes
+        // (shared pool / own wallet into Host pool, or own_progress to Host + all same-world teammates once).
+        if (creature_rivals::active())
             return;
         // a card pays when its species became allied (6) or extinct (5): the host's own table (the
         // one every guest follows) must say so too
         bool sane = r.ok() && std::isfinite(dna) && dna > 0 && dna < 10000 && (outcome == 5 || outcome == 6);
         if (sane && !game::avatar() && g_goal_owe_fix) {
             if (g_goal_owed.size() < 64)
-                g_goal_owed.push_back({k, outcome, dna});
+                g_goal_owed.push_back({k, outcome, dna, from});
             return;
         }
         if (sane && goal_outcome(k) == outcome && game::avatar() && host_goal_pay(k, outcome)) {
-            game::dna_add_raw(dna);
+            if (own_progress::active()) {
+                pay_host_own_progress_goal(dna);
+                share_own_progress_goal(outcome, dna, from);
+            } else {
+                game::dna_add_raw(dna);
+            }
             if (C.feed)
                 C.feed(std::string(outcome == 6 ? "A species became our ally" : "A goal was reached") + ": +" +
                        std::to_string((int)(dna + 0.5f)) + " DNA");

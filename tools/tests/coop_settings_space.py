@@ -53,6 +53,10 @@ def main():
     host, guest = start('space')
     ck = Checks()
     try:
+        # GD-16: standalone legacy Space "Switch to rivals" row is hidden while unified rivals.core manages Space;
+        # disable rivals.core here so this test verifies the legacy space.rivals session setting toggle directly.
+        for c in (host, guest):
+            c.call('coop.fix rivals.core off')
         # 1. the Space features
         ck('(the session setting)' not in feature(guest, 'trade') + feature(guest, 'rivalry'),
            f'features on: trade and rivalry run on the guest ({feature(guest, "trade")!r}, {feature(guest, "rivalry")!r})')
@@ -97,6 +101,11 @@ def main():
         while time.time() - t1 < 60 and (field(sp(guest, 'hp'), 'state') == 2 or field(sp(guest, 'hp'), 'movie') == 1):
             pg.captions()  # the game's death captions: the ship respawns at home
     finally:
+        for c in (host, guest):
+            try:
+                c.call('coop.fix rivals.core on')
+            except Exception:
+                pass
         sl.reset([host], KEYS)
         twoinst.forget_settings()
     ck.faults(host=host, guest=guest)

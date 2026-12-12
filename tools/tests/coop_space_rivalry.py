@@ -119,6 +119,21 @@ def real_fire(ph, host, guest, secs=25):
 def main():
     host, guest = start('space')
     ck = Checks()
+    # GD-16: standalone legacy Space rivalry F9 buttons are hidden when unified rivals.core manages Space;
+    # disable rivals.core for this standalone legacy rivalry test and restore it in finally.
+    for c in (host, guest):
+        c.call('coop.fix rivals.core off')
+    try:
+        return run_rivalry(host, guest, ck)
+    finally:
+        for c in (host, guest):
+            try:
+                c.call('coop.fix rivals.core on')
+            except Exception:
+                pass
+
+
+def run_rivalry(host, guest, ck):
     time.sleep(5)
     ph = Player('host', lane.HOST, 0, 1, time.time() + 1800, {})
     pg = Player('guest', lane.GUEST, 1, 2, time.time() + 1800, {})

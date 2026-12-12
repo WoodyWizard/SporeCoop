@@ -13,6 +13,10 @@
 #include "space_rivals.h"
 #include "species_line.h"
 
+namespace coop_core {
+void set_next_vote_initiator(uint8_t pid);
+}
+
 namespace civ {
 
 const SkHost* H;
@@ -1938,6 +1942,9 @@ static bool is_passive_income_ret(uintptr_t ret)
             return true;
     return false;
 }
+// GD-39: guard host's own personal refunds (vehicle sell, world-UI building sell) from being split as team windfalls.
+static bool g_in_host_personal_refund = false;
+CALL_GUARD("civ.host_refund", g_in_host_personal_refund);
 AddMoney_t o_AddMoney;
 static void SK_THISCALL h_AddMoney(void* civ, float amount, int difficulty)
 {
@@ -1972,7 +1979,17 @@ static void SK_THISCALL h_AddMoney(void* civ, float amount, int difficulty)
         // difficulty scaling to diplomatic gifts / tribute / trade deliveries. Pass difficulty=0 for guest nations so
         // they receive the exact player amount (same as host's mIsPlayer == 1 path).
         bool rivals_guest = in_civ && is_host() && civ_rivals::active() && civ_rivals::is_guest_nation(civ);
+        bool personal_refund = g_in_host_personal_refund || (a_PlannerMoneyAddRet && ret == a_PlannerMoneyAddRet);
+        bool windfall = !g_applying && in_civ && is_host() && !civ_rivals::active() && civ_wallet::active() &&
+                        !civ_wallet::host_paying_as() && !personal_refund && civ && civ == player_civ() &&
+                        amount > 0.0f && skg::readable(civ, kCivWealth + sizeof(float));
+        double before_wf = windfall ? (double)F<float>(civ, kCivWealth) : 0.0;
         o_AddMoney(civ, amount, rivals_guest ? 0 : difficulty);
+        if (windfall) {
+            double gain_wf = (double)F<float>(civ, kCivWealth) - before_wf;
+            if (std::isfinite(gain_wf) && gain_wf > 0.0)
+                civ_wallet::host_windfall(civ, gain_wf);
+        }
         if (rivals_guest) {
             if (amount > 0.0f && !is_passive_income_ret(ret))
                 civ_rivals::host_broadcast_assign_now();
@@ -2050,7 +2067,15 @@ static int SK_THISCALL h_SlotsLeft(void* civ, int purpose)
             }
         }
     }
-    return o_SlotsLeft(civ, purpose);
+    int raw = o_SlotsLeft(civ, purpose);
+    // GD-59: in Together mode, reserve floor(total_slots / players) for teammates when Host queries slots natively.
+    if (!g_in_host_buy && g_pending_owner < 0 && !civ_rivals::active() && is_host() && active() &&
+        civ == player_civ() && raw > 0 && C.sess) {
+        int reserved = together_reserved_slots(civ, purpose, raw, C.sess->my_id());
+        if (reserved > 0)
+            return std::max(0, raw - reserved);
+    }
+    return raw;
 }
 
 // BUG-1581 / BUG-1690: relay guest vehicle sell/disband (Vehicle_Remove 0xCAA7B0) ONLY from explicit UI sell
@@ -2078,6 +2103,11 @@ static void SK_THISCALL h_VehicleRemove(void* v, int refund)
                    (unsigned)it.id, from_planner_drop ? "planner" : "world-ui");
             return;
         }
+    }
+    if (is_host() && refund != 0 && !civ_rivals::active()) {
+        callguard::Hold rf(g_in_host_personal_refund);
+        o_VehicleRemove(v, refund);
+        return;
     }
     o_VehicleRemove(v, refund);
 }
@@ -2180,6 +2210,10 @@ static uint32_t SK_THISCALL h_CivPieCmd(void* ui, uint32_t cmd_id)
             }
         }
     }
+    if (is_host() && cmd_id == 0x037EAF27u && !civ_rivals::active()) {
+        callguard::Hold rf(g_in_host_personal_refund);
+        return o_CivPieCmd(ui, cmd_id);
+    }
     return o_CivPieCmd(ui, cmd_id);
 }
 
@@ -2248,7 +2282,10 @@ static void* SK_THISCALL h_SpawnVehicle(void* city, int purpose, int loco, uint3
     }
     if (!g_applying && is_guest() && civ_rivals::active())
         civ_rivals::suppress_local_spend();
-    return o_SpawnVehicle(city, purpose, loco, k0, k1, k2, space);
+    void* v = o_SpawnVehicle(city, purpose, loco, k0, k1, k2, space);
+    if (v && !g_applying && is_host() && civ_rivals::active())
+        civ_rivals::note_vehicle_spawned(city);
+    return v;
 }
 
 void caption_arm(); // BUG-0224 (below)
@@ -3071,7 +3108,7 @@ COOP_FIX("civ.boost_players", "BUG-0876", g_fix_boost_players,
 // vehicle at a reused address)
 static bool boost_ours(void* v, const Boost& b)
 {
-    return exists(v) && pol_of(v) == b.pol && F<float>(v, 0x218) == b.orig * 1.5f;
+    return exists(v) && pol_of(v) == b.pol && F<float>(v, 0x218) == b.orig * b.mult;
 }
 
 static void show_alarm(void* city, uint8_t kind, uint8_t owner)
@@ -3095,7 +3132,8 @@ void SK_THISCALL h_OnAttacked(void* city, int kind, uint32_t att)
     if (owner == 0xFF || (pc && att == pol_of(pc)))
         return;
     double now = H->time_seconds();
-    if (now - g_alarm_at[city] < 20.0)
+    // GD-60: 60 s per-city alarm cooldown (keeping 20 s boost duration); check find() so first alarm never skips early in boot.
+    if (auto ait = g_alarm_at.find(city); ait != g_alarm_at.end() && now - ait->second < civlogic::kAlarmCooldown)
         return;
     g_alarm_at[city] = now;
     g_n.alarms++;
@@ -3107,23 +3145,29 @@ void SK_THISCALL h_OnAttacked(void* city, int kind, uint32_t att)
     if (C.notice)
         C.notice(std::string(owner == kShared ? "the capital" : C.sess->name_of(owner) + "'s city") +
                  (kind ? " is being converted: help!" : " is under attack: help!"));
-    // the defenders: vehicles of the other players within reach go 50% faster for 20 s
+    // GD-60: combat/armed vehicles (not economic traders) within 600 m rush faster for 20 s:
+    // +50% (1.5x) for teammates / shared capital, +25% (1.25x) for defending city owner's own vehicles.
     net::Vec3 cp = city_pos(city);
     hv_each([&](const HvRef& x) {
         void* v = x.v;
         if (!exists(v)) // the table is rebuilt every 0.1 s: a vehicle freed meanwhile
             return;
-        if (x.h->owner == owner || net::dist(veh_pos(v), cp) > 600.f)
+        if (net::dist(veh_pos(v), cp) > 600.f)
             return;
-        if (g_fix_boost_players && x.h->owner >= 0xFE) // BUG-0876: an NPC nation's vehicle (the attackers)
+        int purpose = skg::readable(v, kVPurpose + 4) ? F<int>(v, kVPurpose) : 0;
+        float mult = civlogic::alarm_speed_multiplier(x.h->owner, owner, purpose, g_fix_boost_players);
+        if (mult <= 0.0f)
             return;
         auto [bi, fresh] = g_boost.try_emplace(v);
         Boost& b = bi->second;
         if (g_fix_boost_base ? fresh : b.until < now) { // BUG-0771: the own speed once per entry
             b.orig = F<float>(v, 0x218);
             b.pol = pol_of(v);
+            b.mult = mult;
+        } else if (mult > b.mult) {
+            b.mult = mult;
         }
-        b.until = now + 20.0;
+        b.until = now + civlogic::kAlarmBoostDuration;
     });
 }
 
@@ -3147,7 +3191,7 @@ void boost_tick(double now)
             it = g_boost.erase(it);
             continue;
         }
-        float want = it->second.orig * 1.5f; // RecalcStats rewrites it: keep it up every tick
+        float want = it->second.orig * it->second.mult; // RecalcStats rewrites it: keep it up every tick
         if (F<float>(v, 0x218) != want)
             F<float>(v, 0x218) = want;
         ++it;
@@ -3401,6 +3445,7 @@ void host_superweapon_request(uint8_t from, net::Reader& r)
     }
     std::array<float, 3> p{pos[0], pos[1], pos[2]};
     uint32_t epoch = game::stage_epoch(modes::kCiv);
+    coop_core::set_next_vote_initiator(from); // GD-15 (BUG-1817): only initiator starts ready
     if (C.vote(C.sess->name_of(from) + i18n::tr(" wants to fire a superweapon"), i18n::tr("the superweapon fires"),
                [epoch, type, p, from] {
                    if (!is_host() || game::mode_id() != modes::kCiv || game::stage_epoch(modes::kCiv) != epoch)

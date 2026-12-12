@@ -104,6 +104,8 @@ bool set_base_distance(BaseDistance d);
 Relation relation(uint8_t p1, uint8_t p2);
 bool at_war(uint8_t p1, uint8_t p2);
 bool allied(uint8_t p1, uint8_t p2);
+// GD-35 (BUG-1817): false while a BreakAlly notice is pending so betrayer loses allied intel immediately.
+bool allied_intel(uint8_t p1, uint8_t p2);
 std::string request_relation(uint8_t target, RelAction action);
 void sync_space_rivalry();
 
@@ -128,6 +130,14 @@ std::string request_draft_skip();
 int32_t take_pending_draft_payout(uint8_t player_id);
 int32_t take_pending_draft_payout_for(Stage expected_stage, uint8_t player_id);
 const Draft& draft_state();
+// GD-42 (BUG-1817): stage-scaled payout for the next draft pick (for Wave 2B F9 UI labels).
+int32_t draft_next_payout_display(Stage st = Stage::None);
+std::string draft_payout_label(Stage draft_stage, int32_t raw_payout);
+
+// ---- GD-67 (BUG-1817): Guest host-handoff persistence (Continue from co-op copy) ----
+uint32_t handoff_rev();
+std::vector<uint8_t> export_handoff_blob();
+bool import_handoff_blob(const std::vector<uint8_t>& blob);
 
 // ---- 11.7 Chronicle (Wave 2 API) ----
 void add_chronicle_points(uint8_t player_id, int32_t pts, const std::string& reason);

@@ -46,6 +46,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r);
 void on_session_end();
 // the own ship is disabled (no shooting)
 bool disabled();
+int disable_cooldown_seconds(); // GD-69: remaining seconds on local Space ship disable rescue cooldown (0 if ready)
 // a hit on the own ship (squadron's TakeDamage hook): the damage to apply
 float filter_own_damage(void* ufo, float dmg, int type);
 // co-op window: spice in the cargo and the partner a gift / jump would go to

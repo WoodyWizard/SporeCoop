@@ -675,10 +675,20 @@ void host_away_tick(double now)
                                        g_dna_spend_owed_world, modes::kCreature)
                      : (g_mode == modes::kCreature && game::avatar() ? dna_route::Owed::Pay : dna_route::Owed::Keep);
         if (o == dna_route::Owed::Pay) {
-            float d = std::max(g_dna_spend_owed, -game::dna()); // BUG-0466: never below 0
-            dna_host_gain({dna_ledger::Cause::Earned, 0, d}, game::dna());
-            game::dna_add_raw(d);
-            g_dna_spend_owed = 0;
+            float avail = std::max(0.f, game::dna());
+            if (avail > 0.5f) {
+                float d = std::max(g_dna_spend_owed, -avail); // BUG-0466: never below 0
+                dna_host_gain({dna_ledger::Cause::Earned, 0, d}, game::dna());
+                game::dna_add_raw(d);
+                // GD-28 (BUG-1817): retain any unpaid shared-pool shortfall for future DNA gains instead of forgiving it.
+                if (settings::get(settings::kSharedDna) == 1) {
+                    g_dna_spend_owed -= d;
+                    if (g_dna_spend_owed > -0.5f)
+                        g_dna_spend_owed = 0.f;
+                } else {
+                    g_dna_spend_owed = 0.f;
+                }
+            }
         } else if (o == dna_route::Owed::Clear) {
             LOG("owed spend %.1f dropped: owed in world %08X, now mode %08X world %08X (BUG-1506)", g_dna_spend_owed,
                 g_dna_spend_owed_world, g_mode, g_world);
@@ -735,6 +745,13 @@ void host_away_tick(double now)
                                  " (хост) один раз перезагружает мир для синхронизации рельефа (~10 с)"));
             return;
         }
+        // GD-68 (BUG-1817): in Tribe/Civ when Host enters an editor, state clearly what carries over on return.
+        if (why == 'e' && (g_mode == modes::kTribe || g_mode == modes::kCiv)) {
+            feed(host +
+                 i18n::tr(" (host) is in an editor: you play on alone (only village/city captures carry over when host returns)",
+                          " (хост) в редакторе: вы играете отдельно (при возвращении хоста сохраняются только захваты деревень/городов)"));
+            return;
+        }
         const char* where = why == 'e' ? i18n::tr("is in an editor", "в редакторе")
                             : why == 'l' ? i18n::tr("is loading", "на загрузке")
                                          : i18n::tr("left for the main menu", "вышел в меню галактики");
@@ -748,12 +765,14 @@ void host_away_tick(double now)
     auto end = dna_route::solo_end(g_away_dna_stage_fix, host_here(), hs && (hs->flags & net::PF_IN_WORLD),
                                    hs ? hs->mode : 0, g_solo_mode);
     if (end != dna_route::SoloEnd::Drop && g_solo_dna > 0 && g_sess.connected()) {
+        float send_solo = std::min(g_solo_dna, 300.f);
         net::Writer w;
-        w.f32(g_solo_dna);
+        w.f32(send_solo);
+        w.u8(kDnaAddSoloAway); // GD-09 (BUG-1817): Host applies all.dna_pace + 300 DNA burst clamp
         g_sess.send_reliable_to(0, net::MSG_DNA_ADD, w);
         g_dna_fwd++;
         if (g_solo_await_fix) { // BUG-0829: the host's totals until the one that pays it are older than it
-            g_solo_await = g_solo_dna;
+            g_solo_await = dna_pace_gain(send_solo);
             g_solo_await_until = now + kSoloAwait;
         }
     }
@@ -1206,6 +1225,36 @@ static void frame_send_totals(double now)
     }
 }
 
+static double g_stage_play_since = 0.0;
+static uint32_t g_stage_play_mode = 0;
+static uint32_t g_stage_play_world = 0;
+
+// GD-06 (BUG-1817): allow free creation picking in Galaxy Menu / Lobby / late-species rows and during the
+// initial 20 s spawn grace window (while no progress is earned yet), then lock live F9 hot-swapping in active
+// Cell and Creature gameplay (and Rivals) so players cannot hot-swap past earned DNA / starter tier.
+std::string creation_pick_locked_reason()
+{
+    if (!g_sess.connected() || (g_mode != modes::kCell && g_mode != modes::kCreature) || !g_local)
+        return {};
+    bool progressed = false;
+    if (g_mode == modes::kCell) {
+        int food = 0, spent = 0;
+        if (cellsync::food_total(food) && cellsync::spent_dna(spent))
+            progressed = (food > 0 || spent > 0);
+    } else if (g_mode == modes::kCreature) {
+        progressed = game::brain_level() > 0 || (std::isfinite(game::evolution_bar()) && game::evolution_bar() >= 1.0f);
+    }
+    const double now = H ? H->time_seconds() : 0.0;
+    const bool in_grace = g_stage_play_since > 0.0 && (now - g_stage_play_since) < 20.0 && !progressed;
+    if (in_grace)
+        return {};
+    if (rivals::active_in_mode(g_mode))
+        return i18n::tr("Species swap locked during Rivals gameplay (choose in galaxy menu or evolve in-stage)",
+                        "Смена вида заблокирована во время игры Соперников (выбирайте в меню галактики или эволюционируйте на этапе)");
+    return i18n::tr("Species swap locked during play (choose in galaxy menu or evolve at your nest)",
+                    "Смена вида заблокирована во время игры (выбирайте в меню галактики или эволюционируйте у гнезда)");
+}
+
 // on_frame, phase: this frame's g_mode (on_mode_change), g_adapter, g_world, g_local; settings, HUD helpers, the second avatar check
 static void frame_local_update(double now)
 {
@@ -1228,6 +1277,17 @@ static void frame_local_update(double now)
         g_guest_seen_space = false;
     g_world = modes::current_place(g_adapter);
     g_local = g_adapter ? g_adapter->local() : nullptr;
+    if ((g_mode == modes::kCell || g_mode == modes::kCreature) && g_local) {
+        if (g_stage_play_since <= 0.0 || g_stage_play_mode != g_mode || g_stage_play_world != g_world) {
+            g_stage_play_since = now;
+            g_stage_play_mode = g_mode;
+            g_stage_play_world = g_world;
+        }
+    } else {
+        g_stage_play_since = 0.0;
+        g_stage_play_mode = 0;
+        g_stage_play_world = 0;
+    }
     g_local_flags = 0;
     if (g_local) {
         g_local_flags |= net::PF_IN_WORLD;
@@ -1752,7 +1812,7 @@ static bool rivals_partner_visible(uint8_t peer_id)
     if (peer_id == me)
         return true;
     if (rivals::active_in_stage() || pfind::g_test_rivals)
-        return rivals::should_show_partner_locator(true, rivals::relation(me, peer_id));
+        return rivals::allied_intel(me, peer_id);
     if (g_mode == modes::kSpace && spaceext::rivals())
         return spaceext::relation(me, peer_id) == spaceext::Relation::Ally;
     return true;
@@ -2048,6 +2108,32 @@ void on_overlay(void*, int, void*)
                     wmax = std::max(wmax, utf8::overlay_width(l));
                 y += 20;
             }
+        }
+        if (int rcd = revive::local_cooldown_seconds(); rcd > 0) {
+            std::string cdline = std::string(i18n::tr("Revive CD: ", "Перезарядка спасения: ")) +
+                                 std::to_string(rcd) + i18n::tr(" s", " с");
+            hud_lines.push_back({y, 0xFFF2C85B, cdline});
+            wmax = std::max(wmax, utf8::overlay_width(cdline));
+            g_status_drawn_right = std::max(g_status_drawn_right, x + utf8::overlay_width(cdline));
+            y += 20;
+        }
+    } else if (g_sess.connected() && g_mode == modes::kCell) {
+        if (int kcd = cellsync::ko_cooldown_seconds(); kcd > 0) {
+            std::string cdline = std::string(i18n::tr("Revive CD: ", "Перезарядка спасения: ")) +
+                                 std::to_string(kcd) + i18n::tr(" s", " с");
+            hud_lines.push_back({y, 0xFFF2C85B, cdline});
+            wmax = std::max(wmax, utf8::overlay_width(cdline));
+            g_status_drawn_right = std::max(g_status_drawn_right, x + utf8::overlay_width(cdline));
+            y += 20;
+        }
+    } else if (g_sess.connected() && g_mode == modes::kSpace) {
+        if (int scd = spacecoop::disable_cooldown_seconds(); scd > 0) {
+            std::string cdline = std::string(i18n::tr("Repair CD: ", "Перезарядка ремонта: ")) +
+                                 std::to_string(scd) + i18n::tr(" s", " с");
+            hud_lines.push_back({y, 0xFFF2C85B, cdline});
+            wmax = std::max(wmax, utf8::overlay_width(cdline));
+            g_status_drawn_right = std::max(g_status_drawn_right, x + utf8::overlay_width(cdline));
+            y += 20;
         }
     }
     for (auto& p : g_sess.players()) {
@@ -2638,6 +2724,26 @@ void init_ui()
     a.give_pick_space = [] { return g_space_give_pick_fix; };
     a.civ_role = [] { return (int)g_roles[g_sess.my_id()]; };
     a.civ_role_cycle = [](int d) { set_role((uint8_t)(((int)g_roles[g_sess.my_id()] + d + 4) % 4)); };
+    a.civ_role_cooldown = role_cooldown_left;
+    a.civ_send_money_to = [](std::string& to) {
+        if (!g_sess.connected() || g_mode != modes::kCiv || rivals::active_in_mode(modes::kCiv) || !civ_wallet::can_transfer_ui())
+            return false;
+        uint8_t tgt = give_target();
+        if (tgt == 0xFF || tgt == g_sess.my_id())
+            return false;
+        if (g_sess.role() == net::Role::Host && !civ_wallet::host_has_wallet(tgt))
+            return false;
+        to = g_sess.name_of(tgt);
+        return !to.empty();
+    };
+    a.civ_send_money_do = [](std::string& err) {
+        uint8_t tgt = give_target();
+        if (tgt == 0xFF || tgt == g_sess.my_id()) {
+            err = i18n::tr("No partner available", "Нет доступного напарника");
+            return false;
+        }
+        return civ_wallet::transfer(tgt, 500.0, &err);
+    };
     a.creation = [](int& kind, std::string& name, int& own) {
         if (!g_sess.connected() || !(g_mode == modes::kCreature || g_mode == modes::kCell || g_mode == modes::kSpace ||
                                      creations::late_row(H->time_seconds()))) // BUG-1289: Tribe, Civ, the galaxy menu
@@ -2657,8 +2763,13 @@ void init_ui()
         creations::Kind k = g_mode == modes::kCell ? creations::kCell : creations::kCreature;
         if (g_mode == modes::kSpace)
             return; // the ship is the one of the own empire
+        if (std::string why = creation_pick_locked_reason(); !why.empty()) {
+            feed(why);
+            return;
+        }
         creations::cycle(k, dir);
     };
+    a.creation_locked_reason = creation_pick_locked_reason;
     a.players = ui_players;
     a.color_next = [](std::string& line) { // F2: the lobby's ">": the next colour of the palette after the last one tried
         static int s_try = -1;
@@ -2690,6 +2801,9 @@ void init_ui()
             share_all();
     };
     a.vote_active = [] { return g_vote.active; };
+    a.vote_reject = vote_reject;
+    a.vote_is_superweapon = vote_is_superweapon;
+    a.vote_rejected_count = [] { return g_vote_rejected; };
     a.vote_next_stage_mode = [](std::string& label) {
         uint8_t ns = vote_next_stage();
         if (!rivals::enabled() || ns >= rivals::kStages)
@@ -2705,7 +2819,25 @@ void init_ui()
         if (!rivals::enabled() || ns >= rivals::kStages || g_sess.role() != net::Role::Host)
             return;
         rivals::Stage s = (rivals::Stage)ns;
-        rivals::set_stage_mode(s, rivals::stage_is_rivals(s) ? rivals::StageMode::Together : rivals::StageMode::Rivals);
+        rivals::StageMode next_m = rivals::stage_is_rivals(s) ? rivals::StageMode::Together : rivals::StageMode::Rivals;
+        if (!rivals::set_stage_mode(s, next_m))
+            return;
+        // GD-66 (BUG-1817): prevent Host bait-and-switch at t=1s by resetting Guest ready checks and adding +15 s.
+        if (g_vote.active) {
+            for (const auto& p : g_sess.players())
+                g_ready[p.id] = (p.id == 0);
+            double now = H->time_seconds();
+            double rem = std::max(0.0, 60.0 - (now - g_vote.t0));
+            double new_rem = std::min(60.0, rem + 15.0);
+            g_vote.t0 = now - (60.0 - new_rem);
+            g_vote.left = (int)std::ceil(new_rem);
+            g_lobby_dirty = true;
+            broadcast_vote();
+            notice(std::string(i18n::tr("Next stage mode changed to ", "Режим следующего этапа изменён на ")) +
+                       i18n::tr(rivals::mode_name(next_m, false), rivals::mode_name(next_m, true)) +
+                       i18n::tr(": ready checks reset (+15 s)", ": готовность сброшена (+15 с)"),
+                   -1);
+        }
     };
     a.one_creature = [] { return g_sess.role() == net::Role::Client && host_creature_mode(); };
     a.evolve_offer = [] { // BUG-0516
@@ -2872,10 +3004,10 @@ void support_init()
         for (auto& [id, r] : g_remotes) {
             if (r.echo)
                 continue;
-            // BUG-1804: non-allied rival RTS cursors are hidden for fog-of-war privacy (puppets.cpp BUG-1692),
+            // BUG-1804 / GD-35: non-allied (or breaking-alliance) rival RTS cursors are hidden for fog-of-war privacy,
             // so exclude them from sync-check player comparisons too (allied rivals are still compared).
             bool rival_cursor_hidden = (g_mode == modes::kCiv || g_mode == modes::kTribe) &&
-                                       rivals::active_in_mode(g_mode) && !rivals::allied(g_sess.my_id(), id);
+                                       rivals::active_in_mode(g_mode) && !rivals::allied_intel(g_sess.my_id(), id);
             if (r.buf.empty() || r.buf.age(now) >= 5.0 || (r.buf.latest().flags & net::PF_DEAD) ||
                 !(r.buf.latest().flags & net::PF_IN_WORLD) ||
                 modes::rts_marker_moving(r.puppet_adapter, puppet_now(r), kCursorStill) ||

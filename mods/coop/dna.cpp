@@ -27,6 +27,18 @@ uint32_t g_dna_rx = 0, g_dna_fwd = 0;
 extern bool g_host_away;
 extern float g_solo_dna;
 extern uint32_t g_solo_mode, g_mode;
+// GD-09 (BUG-1809): cap Guest local DNA earned while Host is away in Creature Together (<= 75 DNA/min, max 300/visit).
+static dna_own::AwayDnaCap g_away_cap;
+// GD-29 (BUG-1809): suppress kill DNA/evolution gains from killing player home-family species in Creature Rivals.
+int g_home_kill_suppress_count = 0;
+double g_home_kill_suppress_until = 0.0;
+LIFECYCLE_STATE("dna.gd_caps", lifecycle::kSession | lifecycle::kWorld, nullptr,
+                [] {
+                    g_away_cap.reset();
+                    g_home_kill_suppress_count = 0;
+                    g_home_kill_suppress_until = 0.0;
+                },
+                []() -> size_t { return (g_away_cap.active ? 1u : 0u) + (g_home_kill_suppress_count > 0 ? 1u : 0u); });
 // BUG-0151: a goal card's reward a guest earns while the host is away is kept like any other DNA
 // (social::goal_dna sent it to a host that drops it); the host keeps a guest's MSG_DNA_ADD that
 // arrives while it has no creature (editor, load) and pays it when it has one again.
@@ -160,13 +172,29 @@ void dna_pace_heard(int div) { g_pace_heard = std::clamp(div, 1, 255); }
 
 bool on_dna(float& delta)
 {
-    // BUG-1772 (EARLY-06): drop duplicate +50 migration DNA when applying a relayed Together nest migration.
-    if (nest::in_relayed_migrate() && delta > 0.f) {
+    if (!g_host_away && g_away_cap.active)
+        g_away_cap.reset();
+    // BUG-1772 (EARLY-06) / GD-27 (BUG-1809): drop duplicate +50 migration DNA on relayed Together migrations
+    // in shared/own-wallet modes, but keep it in own_progress::active() where every player earns independently.
+    if (!own_progress::active() && nest::in_relayed_migrate() && delta > 0.f) {
         LOG("dna: dropped duplicate relayed migration DNA +%.0f (EARLY-06)", delta);
         return false;
     }
+    // GD-29 (BUG-1809): suppress kill DNA/evolution gains from killing player home-family species in Creature Rivals.
+    if (creature_rivals::active() && delta > 0.f && g_home_kill_suppress_count > 0) {
+        const double now = H ? H->time_seconds() : 0.0;
+        if (now <= g_home_kill_suppress_until) {
+            g_home_kill_suppress_count--;
+            LOG("dna: suppressed +%.0f kill DNA from player home-family species in Rivals (GD-29)", delta);
+            return false;
+        }
+        g_home_kill_suppress_count = 0;
+    }
     bool guest = g_sess.role() == net::Role::Client && g_sess.connected();
-    if (own_progress::active()) { // BUG-1469: this game's own DNA and bar (each game pays its own goal card too)
+    if (own_progress::active()) { // BUG-1469: this game's own DNA and bar
+        // GD-27 (BUG-1809): share species ally/extinct Goal Card bonuses to all same-world teammates in Together.
+        if (!creature_rivals::active() && delta > 0.f && social::goal_dna(delta))
+            return false;
         if (g_sess.role() == net::Role::Host && delta > 0 && g_mode == modes::kCreature) {
             // the game paid our avatar for a guest's deed: inside an Actor scope (WP-H1: a guest's hit landing as ours, a
             // guest's social win) or within the per-kill consuming hunt credit of a guest's kill (npc.cpp, BUG-1713).
@@ -191,10 +219,17 @@ bool on_dna(float& delta)
         }
         if (delta > 0) {
             g_own_gains_kept++;
-            // WP-R1 (BUG-1472): a revive's progress debt is paid from this game's own next gains (DNA and bar)
-            delta = own_progress::pay_debt(delta);
-            if (!(delta > 0))
+            // WP-R1 (BUG-1472) / GD-26 (BUG-1808): revive progress debt reduces spendable DNA only;
+            // never block AddEvolutionPoints so the evolution bar and brain upgrades still advance by the full gain.
+            const float orig = delta;
+            const float left = own_progress::pay_debt(orig);
+            if (left < orig) {
+                if (g_sess.role() == net::Role::Host && g_mode == modes::kCreature)
+                    LOG("dna: %.0f -> %.0f (bar +%.0f, debt paid %.0f) cause=own", game::dna(), game::dna() + left,
+                        orig, orig - left);
+                game::dna_set_and_bar(std::max(0.f, game::dna() + left), orig);
                 return false;
+            }
         }
         if (g_sess.role() == net::Role::Host && delta != 0 && g_mode == modes::kCreature)
             LOG("dna: %.0f -> %.0f cause=own", game::dna(), game::dna() + delta);
@@ -207,8 +242,20 @@ bool on_dna(float& delta)
         return true;
     }
     if (g == dna_route::Gain::Solo) {
-        if (g_solo_dna <= 0)
+        if (g_solo_dna <= 0) {
             g_solo_mode = g_mode; // the stage it is earned in (BUG-0233)
+            if (g_away_cap.earned > 0.f)
+                g_away_cap.reset();
+        }
+        // GD-09 (BUG-1809): cap Guest Host-away DNA accumulation to <= 75 DNA/min, max 300 DNA per away visit.
+        const double now = H ? H->time_seconds() : 0.0;
+        const float allow = g_away_cap.take(delta, now);
+        if (!(allow > 0.f)) {
+            LOG("dna: capped Host-away gain +%.0f (earned %.0f / cap %.0f, GD-09)", delta, g_away_cap.earned,
+                g_away_cap.budget_at(now));
+            return false;
+        }
+        delta = allow;
         g_solo_dna += delta; // nobody to send it to: kept here, given to the pack on the host's return
         g_dna_seen += delta;  // BUG-0466: applied here now, not a spend
         return true;
@@ -234,6 +281,13 @@ bool on_dna(float& delta)
         return true;
     }
     if (g_host_away) { // core.away_dna off: the old order (a goal card's reward went to the host)
+        if (g_solo_dna <= 0 && g_away_cap.earned > 0.f)
+            g_away_cap.reset();
+        const double now = H ? H->time_seconds() : 0.0;
+        const float allow = g_away_cap.take(delta, now);
+        if (!(allow > 0.f))
+            return false;
+        delta = allow;
         g_solo_dna += delta;
         return true;
     }
@@ -407,15 +461,21 @@ LIFECYCLE_HOOK("dna.ephemeral_wallet_session", lifecycle::kSessionEnd, 0,
                false);
 // host: the world of the stage played (an editor keeps it)
 static uint32_t wallet_world() { return g_stage_world ? g_stage_world : g_world; }
+static int host_brain_level()
+{
+    return (game::mode_id() == modes::kCreature && game::avatar()) ? std::max(0, game::brain_level()) : 0;
+}
 
-// host: guest `id`'s own Creature budget (first sight: the host's DNA now)
+// host: guest `id`'s own Creature budget (first sight: max(host_now, stage-progress floor), GD-55)
 float dna_own_budget(uint8_t id)
 {
     bool made = false;
-    float b = g_book.budget(dna_wallet_key(id), wallet_world(), game::dna(), &made);
+    const int lv = host_brain_level();
+    float b = g_book.budget(dna_wallet_key(id), wallet_world(), game::dna(), &made, lv);
     if (made) {
         g_own_firsts++;
-        LOG("dna: %s's own DNA starts at %.0f (the host's now, world %08X)", g_sess.name_of(id).c_str(), b, wallet_world());
+        LOG("dna: %s's own DNA starts at %.0f (host %.0f, brain %d, world %08X, GD-55)", g_sess.name_of(id).c_str(), b,
+            game::dna(), lv, wallet_world());
     }
     return b;
 }
@@ -430,7 +490,7 @@ void dna_credit_guest_bonus(uint8_t pid, float amt)
         return;
     if (dna_own_wallet(pid, net::Family::creature)) {
         float before = dna_own_budget(pid);
-        float after = g_book.add(dna_wallet_key(pid), wallet_world(), amt, game::dna());
+        float after = g_book.add(dna_wallet_key(pid), wallet_world(), amt, game::dna(), host_brain_level());
         LOG("dna: credited +%.0f bonus to %s's own Creature wallet: %.0f -> %.0f (EARLY-01)", amt,
             g_sess.name_of(pid).c_str(), before, after);
     } else if (game::mode_id() == modes::kCreature && game::avatar()) {
@@ -448,7 +508,7 @@ void dna_credit_guest_bonus(uint8_t pid, float amt)
 void dna_own_spend(uint8_t id, float d)
 {
     float before = dna_own_budget(id);
-    float after = g_book.add(dna_wallet_key(id), wallet_world(), d, game::dna());
+    float after = g_book.add(dna_wallet_key(id), wallet_world(), d, game::dna(), host_brain_level());
     g_own_spends++;
     LOG("dna: %s spent %.0f of its own DNA: %.0f -> %.0f (the host's stays %.0f)", g_sess.name_of(id).c_str(), -d, before,
         after, game::dna());
@@ -607,7 +667,8 @@ bool dna_own_expect(uint8_t id, float& v)
     if (!g_own_dna_gates_fix || g_sess.role() != net::Role::Host || !dna_own_wallet(id, net::Family::creature))
         return false;
     std::string k = dna_wallet_key(id);
-    v = g_book.has_budget(k, wallet_world()) ? g_book.w[k].creature.value : std::max(0.f, game::dna());
+    v = g_book.has_budget(k, wallet_world()) ? g_book.w[k].creature.value
+                                             : dna_own::late_join_budget(game::dna(), host_brain_level());
     return true;
 }
 bool dna_own_expect_cell(uint8_t id, int host_spent, int& v)

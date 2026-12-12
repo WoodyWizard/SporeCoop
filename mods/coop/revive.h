@@ -55,6 +55,7 @@ struct PvpDamageScope {
     ~PvpDamageScope() { set_pvp_damage_now(prev); }
 };
 bool down();                                // this game's own creature is down
+int local_cooldown_seconds();               // GD-69: remaining seconds on local revive cooldown (0 if ready)
 bool pending();                             // a window is open (no world save then)
 // a partner's creature is down here: the seconds it has left (0: not down)
 float seconds_left_of(uint8_t player);

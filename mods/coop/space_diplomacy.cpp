@@ -27,6 +27,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "rivals.h"
+#include "space_allies.h"
 #include "space_ext.h"
 #include "space_logic.h"
 #include "space_rivals.h"
@@ -719,8 +721,28 @@ static void SK_THISCALL h_TrEstablish(void* tr_mgr, void* s1, uint32_t pol1, voi
     }
 }
 
+// GD-47 (BUG-1814): In Space Together, only the Host may declare war, break alliances, or cancel trade routes.
+static bool block_guest_together_diplo()
+{
+    bool riv = spaceext::rivals() || spacerivals::active() || spacerivals::stage_rivals_wanted();
+    if (!spacelogic::guest_together_diplo_blocked(spaceext::in_space(), spaceext::connected(),
+                                                  spaceext::is_host(), riv))
+        return false;
+    static double last_notice = -100.0;
+    double now = now_s();
+    if (now - last_notice > 2.0) {
+        last_notice = now;
+        spaceext::notice(spaceext::tr(
+            "Only the host can declare war, break alliances, or use Galactic Code superweapons in Together mode",
+            "Только хозяин может объявлять войну, разрывать союзы и применять супероружие Галактического кодекса в режиме «Вместе»"));
+    }
+    return true;
+}
+
 static int SK_THISCALL h_TrCancel(void* tr_mgr, void* star)
 {
+    if (!g_applying_tr && g_depth == 0 && block_guest_together_diplo())
+        return 0;
     int removed = o_TrCancel(tr_mgr, star);
     if (removed > 0 && !g_applying_tr && g_npc_actions_sync_fix && sharing() && spaceext::in_space() && star &&
         skg::readable(star, 0x74)) {
@@ -764,6 +786,8 @@ static void SK_THISCALL h_TrSetProgress(void* tr_mgr, uint32_t star_id, uint32_t
 
 static void __cdecl h_HireAttack(uint32_t attacker_pol, void* target_planet)
 {
+    if (!g_applying_raid && g_depth == 0 && block_guest_together_diplo())
+        return;
     uint32_t pid = (target_planet && skg::readable(target_planet, 0x188)) ? F<uint32_t>(target_planet, 0x184) : 0u;
     void* target_star = pid ? star_of(pid & 0xFFFFFFu) : nullptr;
     uint32_t target_pol = target_star ? F<uint32_t>(target_star, 0x54) : 0u;
@@ -797,6 +821,13 @@ static void state_hook(State_t orig, uint8_t what, void* mgr, void* e1, void* e2
         if (local_mirror(npc)) {
             g_mirror_comm_blocked++;
             return;
+        }
+    }
+    // GD-47 (BUG-1814): In Space Together, block unilateral Guest War declarations (e1 == me) and breaking alliances.
+    if (!g_applying && g_depth == 0 && me && mgr == rel_mgr() && (e1 == me) != (other == me)) {
+        if ((what == W_WAR && e1 == me) || what == W_BREAK) {
+            if (block_guest_together_diplo())
+                return;
         }
     }
     bool watch = !g_applying && g_depth == 0 && sharing() && spaceext::in_space() && me && mgr == rel_mgr() &&
@@ -1761,9 +1792,35 @@ bool star_transfer_pre(void* star, uint32_t new_pol)
     if (!diplo::g_mirror_comm_guard_fix || !connected() || !in_space() || !star || !skg::readable(star, 0x74))
         return true;
     uint32_t cur_owner = diplo::F<uint32_t>(star, 0x54);
-    if (!spacerivals::active() && (diplo::local_mirror(cur_owner) || diplo::local_mirror(new_pol))) {
-        diplo::g_mirror_comm_blocked++;
-        return false;
+    if (!spacerivals::active()) {
+        if (diplo::local_mirror(cur_owner) || diplo::local_mirror(new_pol)) {
+            diplo::g_mirror_comm_blocked++;
+            return false;
+        }
+    } else {
+        // GD-22 (BUG-1815): In Space Rivals, capturing a rival's mirror star strictly requires War.
+        auto mirror_owner = [](uint32_t pol) -> uint8_t {
+            for (uint8_t pid = 0; pid < rivals::kMaxPlayers; pid++)
+                if (spaceallies::mirror_pol_of(pid) == pol)
+                    return pid;
+            return 0xFF;
+        };
+        uint8_t me = my_id();
+        uint32_t myp = diplo::my_pol();
+        if (diplo::local_mirror(cur_owner)) {
+            uint8_t owner = mirror_owner(cur_owner);
+            if (new_pol == myp && (owner == 0xFF || !rivals::at_war(me, owner))) {
+                diplo::g_mirror_comm_blocked++;
+                return false;
+            }
+        }
+        if (diplo::local_mirror(new_pol)) {
+            uint8_t attacker = mirror_owner(new_pol);
+            if (cur_owner == myp && (attacker == 0xFF || !rivals::at_war(me, attacker))) {
+                diplo::g_mirror_comm_blocked++;
+                return false;
+            }
+        }
     }
     return true;
 }

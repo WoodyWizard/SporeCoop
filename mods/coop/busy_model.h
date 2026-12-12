@@ -33,6 +33,7 @@
 // Portable (no Windows, no SporeKit): tests/core_tests.cpp checks every stage row, Rivals, the codec and the pump.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -432,6 +433,58 @@ inline bool space_hold_allowed(uint16_t why, bool fix)
     return (why & (kWhyKeyP | kWhyPauseMenu)) != 0;
 }
 
+// GD-03 (BUG-1817): Civ Rivals City Planner pause budget.
+// Caps Host City Planner freeze on Civ Rivals Guests at kMaxHoldSecs (60 s) followed by kCooldownSecs (30 s)
+// cooldown, draining accumulated hold time while closed so rapid open/close toggling cannot hold forever.
+struct RivalsPlannerBudget {
+    static constexpr double kMaxHoldSecs = 60.0;
+    static constexpr double kCooldownSecs = 30.0;
+    bool holding = false;
+    bool has_last = false;
+    double last_now = 0.0;
+    double used_secs = 0.0;
+    double cooldown_until = 0.0;
+    bool capped_this_open = false;
+
+    bool step(bool want_hold, double now, bool* just_capped = nullptr)
+    {
+        if (just_capped)
+            *just_capped = false;
+        double dt = 0.0;
+        if (has_last && now > last_now)
+            dt = std::min(3600.0, now - last_now);
+        last_now = now;
+        has_last = true;
+        if (!want_hold) {
+            holding = false;
+            capped_this_open = false;
+            if (now >= cooldown_until && used_secs > 0.0 && dt > 0.0)
+                used_secs = std::max(0.0, used_secs - dt * (kMaxHoldSecs / kCooldownSecs));
+            return false;
+        }
+        if (capped_this_open || now < cooldown_until) {
+            holding = false;
+            return false;
+        }
+        if (holding)
+            used_secs += dt;
+        else
+            holding = true;
+        if (used_secs >= kMaxHoldSecs - 1e-6) {
+            holding = false;
+            used_secs = 0.0;
+            capped_this_open = true;
+            cooldown_until = now + kCooldownSecs;
+            if (just_capped)
+                *just_capped = true;
+            return false;
+        }
+        return true;
+    }
+
+    void reset() { *this = RivalsPlannerBudget{}; }
+};
+
 // the guest's note on an edge ("" none). The away texts are coop.cpp host_away_tick's.
 inline std::string note(const Edge& e, const std::string& host, Act now)
 {
@@ -449,6 +502,14 @@ inline std::string note(const Edge& e, const std::string& host, Act now)
     if ((e.from == State::Editor || e.from == State::Away) && e.to == State::None)
         return host + " (host) is back";
     return "";
+}
+
+// GD-68 (BUG-1817): stage-aware variant that clarifies Tribe/Civ local-play persistence while Host is in an editor.
+inline std::string note(const Edge& e, const std::string& host, Act now, int stage)
+{
+    if (e.changed() && e.to == State::Editor && (stage == 2 || stage == 3))
+        return host + " (host) is in an editor: you play on alone (only village/city captures carry over when host returns)";
+    return note(e, host, now);
 }
 
 // ---------------------------------------------------------------- 5. the held commands

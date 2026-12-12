@@ -628,4 +628,121 @@ inline FfStep ff_combat_step(float dist, float range, double now, double next_mo
         return now >= next_move ? FfStep::Move : FfStep::Wait;
     return now >= next_fire ? FfStep::Fire : FfStep::Wait;
 }
+
+// ---------------- GD-58: Together trade pair fairness & Military Governor PvE vehicle bonus ----------------
+struct TradePairCand {
+    uint8_t owner_a = 0;
+    uint8_t owner_b = 0;
+    int city_a = 0;
+    int city_b = 0;
+    bool has_route = false;
+};
+
+// Select up to `max_pairs` cross-player city trade pairs deterministically, prioritizing pairs with active
+// live trade routes and distributing round-robin across distinct (owner_a, owner_b) pairs so a city-rich
+// player cannot starve other player pairs out of the cap.
+inline std::vector<TradePairCand> select_fair_trade_pairs(std::vector<TradePairCand> cands, size_t max_pairs = 8)
+{
+    std::vector<TradePairCand> out;
+    if (cands.empty() || max_pairs == 0)
+        return out;
+    for (auto& c : cands) {
+        if (c.owner_a > c.owner_b) {
+            std::swap(c.owner_a, c.owner_b);
+            std::swap(c.city_a, c.city_b);
+        }
+    }
+    std::sort(cands.begin(), cands.end(), [](const TradePairCand& x, const TradePairCand& y) {
+        if (x.owner_a != y.owner_a)
+            return x.owner_a < y.owner_a;
+        if (x.owner_b != y.owner_b)
+            return x.owner_b < y.owner_b;
+        if (x.has_route != y.has_route)
+            return x.has_route > y.has_route; // active route pairs first within each player pair
+        if (x.city_a != y.city_a)
+            return x.city_a < y.city_a;
+        return x.city_b < y.city_b;
+    });
+    // Group sorted candidates into contiguous buckets per distinct (owner_a, owner_b) pair
+    struct Bucket {
+        size_t pos = 0;
+        size_t end = 0;
+    };
+    std::vector<Bucket> buckets;
+    for (size_t i = 0; i < cands.size();) {
+        size_t j = i + 1;
+        while (j < cands.size() && cands[j].owner_a == cands[i].owner_a && cands[j].owner_b == cands[i].owner_b)
+            j++;
+        buckets.push_back({i, j});
+        i = j;
+    }
+    // Round-robin across buckets until max_pairs reached or all buckets exhausted
+    bool progress = true;
+    while (out.size() < max_pairs && progress) {
+        progress = false;
+        for (auto& b : buckets) {
+            if (b.pos < b.end && out.size() < max_pairs) {
+                out.push_back(cands[b.pos++]);
+                progress = true;
+            }
+        }
+    }
+    return out;
+}
+
+// GD-58: apply Military Governor +25% vehicle damage bonus to both PvE and FF hits in Together mode.
+inline float vehicle_military_damage(float dmg, bool rivals_active, uint8_t attacker_pid, int attacker_role,
+                                     uint8_t max_players = 4)
+{
+    if (!rivals_active && attacker_pid < max_players && attacker_role == 1 && std::isfinite(dmg) && dmg > 0.0f)
+        return dmg * 1.25f;
+    return dmg;
+}
+
+// ---------------- GD-59: Together mode vehicle slot floor per present player ----------------
+// Reserves floor(total_slots / num_players) slots for every present player when num_players > 1 so one
+// player cannot buy 100% of the shared cap and lock teammates out.
+inline int reserved_vehicle_slots_for_others(int total_slots, int num_players, int buyer_owned,
+                                             const std::vector<int>& other_owned)
+{
+    if (num_players <= 1 || total_slots < num_players)
+        return 0;
+    int floor_per_player = total_slots / num_players;
+    if (floor_per_player <= 0 || buyer_owned < floor_per_player)
+        return 0;
+    int reserved = 0;
+    for (int o : other_owned)
+        if (o < floor_per_player)
+            reserved += (floor_per_player - o);
+    return reserved;
+}
+
+inline bool vehicle_cap_floor_blocked(int total_slots, int slots_left, int num_players, int buyer_owned,
+                                      const std::vector<int>& other_owned)
+{
+    if (slots_left <= 0)
+        return true;
+    int reserved = reserved_vehicle_slots_for_others(total_slots, num_players, buyer_owned, other_owned);
+    return reserved > 0 && slots_left <= reserved;
+}
+
+// ---------------- GD-60: Together mode City Alarm cooldown & speed boost rules ----------------
+constexpr double kAlarmCooldown = 60.0;      // GD-60: 60 s per-city alarm cooldown
+constexpr double kAlarmBoostDuration = 20.0; // boost duration stays 20 s
+
+// Returns the alarm speed multiplier for a vehicle within 600 m of the attacked city (0.0f = no boost):
+// - NPC vehicles (when fix_players is on): 0.0f
+// - Economic traders (purpose == 2): 0.0f (combat/armed vehicles only)
+// - Defending city owner's own combat vehicles (owner != kShared && veh_owner == city_owner): 1.25f (+25%)
+// - Teammates rushing to defend (or any player's combat vehicle when city_owner == kShared): 1.5f (+50%)
+inline float alarm_speed_multiplier(uint8_t veh_owner, uint8_t city_owner, int purpose, bool fix_players)
+{
+    if (fix_players && veh_owner >= kNpc)
+        return 0.0f;
+    if (purpose == 2)
+        return 0.0f;
+    if (city_owner != kShared && veh_owner == city_owner)
+        return 1.25f;
+    return 1.5f;
+}
 } // namespace civlogic

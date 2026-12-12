@@ -180,7 +180,9 @@ def main():
         ck(wait(lambda: money(host) == h0 + total), f'the host money grew by {total} ({money(host) - h0})')
         ck(wait(lambda: money(guest) == g0 + total, 15), f'the shared money reached the guest: +{money(guest) - g0}')
         ck(cargo(host, inst) == c0 - n, f'the spice left the host\'s cargo ({cargo(host, inst)})')
-        ck(wait(lambda: cargo(guest, inst) == gc0 + n), f'the spice is in the guest\'s cargo ({cargo(guest, inst)})')
+        # GD-19: sold spice is consumed by the buying colony in Together mode (no duplicate spice loop into receiver hold)
+        time.sleep(2.0)
+        ck(cargo(guest, inst) == gc0, f'GD-19: sold spice was consumed (guest cargo stayed {cargo(guest, inst)} == {gc0})')
 
     # ---- 4. rivals mode ----
     if 'rivalry: ' in sp(host, 'features'):

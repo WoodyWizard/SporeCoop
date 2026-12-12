@@ -15,10 +15,12 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -102,6 +104,35 @@ std::vector<std::pair<M, uint8_t>> balance(std::map<uint8_t, std::vector<M>>& by
                                            size_t total, Plain plain)
 {
     return balance(by, players, total, plain, [](const M&) { return false; });
+}
+
+// GD-56 (BUG-1810): Tribe Together minimum population quota per player: floor(pop_cap / players).
+// When `buyer` already owns >= quota living members, allow spawning another baby only if enough free slots
+// remain above the sum of deficits for all other present players currently below quota.
+inline bool allow_together_baby_quota(uint8_t buyer, const std::map<uint8_t, int>& owned_counts,
+                                      const std::vector<uint8_t>& players, int total_members, int pop_cap)
+{
+    if (players.size() <= 1 || pop_cap <= 0)
+        return true;
+    int free_slots = pop_cap - std::max(0, total_members);
+    if (free_slots <= 0)
+        return false;
+    int quota = pop_cap / (int)players.size();
+    if (quota <= 0)
+        return true;
+    int buyer_owned = 0;
+    int reserved_others = 0;
+    for (uint8_t p : players) {
+        auto it = owned_counts.find(p);
+        int cnt = (it != owned_counts.end() && it->second > 0) ? it->second : 0;
+        if (p == buyer)
+            buyer_owned = cnt;
+        else if (cnt < quota)
+            reserved_others += (quota - cnt);
+    }
+    if (buyer_owned < quota)
+        return true;
+    return free_slots > reserved_others;
 }
 
 // ---------------- member hold (host) ----------------
@@ -732,20 +763,37 @@ inline ConsAbilityResult validate_consequence_ability(bool fix_on, int ab_type, 
     return ConsAbilityResult::Allow;
 }
 
-// Per-player short cooldown guard on host (bridges the gap between DoAction(22) and the BT setting native cooldown).
+// GD-13 (BUG-1810): Shared party cooldown scale in Tribe Together so 3-4 players cannot stack 4x abilities.
+inline double together_shared_cd_factor(size_t player_count)
+{
+    if (player_count <= 2)
+        return 1.0;
+    if (player_count == 3)
+        return 0.85;
+    return 0.75;
+}
+
+// Per-player and persistent-key cooldown guard on host (bridges DoAction(22) to native cooldown, survives DC-rejoin,
+// and enforces shared party-scaled cooldown in Tribe Together).
 struct ConsCooldowns {
     static constexpr size_t kPlayers = 8;
     static constexpr double kMinGuardSec = 1.5;
     double ready_at[kPlayers][kConsAbilitySlots] = {};
+    // GD-13 (BUG-1810): Persistent per-player-key cooldowns (never wiped on kPlayerLeave) and shared Together cooldown.
+    std::map<std::string, std::array<double, kConsAbilitySlots>> ready_by_key;
+    double shared_ready_at[kConsAbilitySlots] = {};
 
     void clear()
     {
         for (size_t p = 0; p < kPlayers; p++)
             for (int s = 0; s < kConsAbilitySlots; s++)
                 ready_at[p][s] = 0.0;
+        ready_by_key.clear();
+        for (int s = 0; s < kConsAbilitySlots; s++)
+            shared_ready_at[s] = 0.0;
     }
 
-    // BUG-1674: Clear a disconnecting player's cooldown slots so a later rejoiner on the same ID starts clean.
+    // BUG-1674: Clear a disconnecting player's slot-indexed cooldowns (used by Guest local HUD; Host uses ready_by_key).
     void clear_player(uint8_t player)
     {
         if (player >= kPlayers)
@@ -776,6 +824,76 @@ struct ConsCooldowns {
         if (player >= kPlayers || s < 0)
             return;
         ready_at[player][s] = now + std::max(0.0, cooldown_sec);
+    }
+
+    double remaining_key(const std::string& key, int ab_type, double now) const
+    {
+        int s = consequence_ability_slot(ab_type);
+        if (key.empty() || s < 0)
+            return 0.0;
+        auto it = ready_by_key.find(key);
+        if (it == ready_by_key.end() || now >= it->second[s])
+            return 0.0;
+        return it->second[s] - now;
+    }
+
+    bool on_cooldown_key(const std::string& key, int ab_type, double now) const
+    {
+        int s = consequence_ability_slot(ab_type);
+        if (s < 0)
+            return true;
+        return remaining_key(key, ab_type, now) > 0.0;
+    }
+
+    void mark_used_key(const std::string& key, int ab_type, double now, double cooldown_sec = kMinGuardSec)
+    {
+        int s = consequence_ability_slot(ab_type);
+        if (key.empty() || s < 0)
+            return;
+        auto& arr = ready_by_key[key];
+        double want = now + std::max(0.0, cooldown_sec);
+        if (want > arr[s])
+            arr[s] = want;
+    }
+
+    double shared_remaining(int ab_type, double now) const
+    {
+        int s = consequence_ability_slot(ab_type);
+        if (s < 0 || now >= shared_ready_at[s])
+            return 0.0;
+        return shared_ready_at[s] - now;
+    }
+
+    bool shared_on_cooldown(int ab_type, double now) const
+    {
+        int s = consequence_ability_slot(ab_type);
+        if (s < 0)
+            return true;
+        return now < shared_ready_at[s];
+    }
+
+    void mark_shared_used(int ab_type, double now, double cooldown_sec)
+    {
+        int s = consequence_ability_slot(ab_type);
+        if (s < 0)
+            return;
+        double want = now + std::max(0.0, cooldown_sec);
+        if (want > shared_ready_at[s])
+            shared_ready_at[s] = want;
+    }
+
+    size_t active_entries() const
+    {
+        size_t n = 0;
+        for (size_t p = 0; p < kPlayers; p++)
+            for (int s = 0; s < kConsAbilitySlots; s++)
+                if (ready_at[p][s] > 0.0)
+                    n++;
+        n += ready_by_key.size();
+        for (int s = 0; s < kConsAbilitySlots; s++)
+            if (shared_ready_at[s] > 0.0)
+                n++;
+        return n;
     }
 };
 
@@ -1068,6 +1186,212 @@ inline bool should_send_rotate_pose(double now, double last_sent, float pos_delt
     if (now - last_sent < min_gap)
         return false;
     return pos_delta > pos_eps || abs_rot_dot < rot_dot_eps;
+}
+
+// ---------------- BUG-1810: Tribe Together Gameplay Design (GD-11, GD-30, GD-31, GD-34, GD-56) ----------------
+
+// GD-11: Prevent Tribe Together healer infinite food printer.
+// Requires >= 25% max HP actually healed across cross-player ticks, excludes recent Friendly Fire damage,
+// enforces a 35s per-patient cooldown, and caps party-wide bonus food at +20 per rolling 60s window.
+struct HealerFoodLimiter {
+    static constexpr float kMinHealFraction = 0.25f;
+    static constexpr double kPatientCooldownSec = 35.0;
+    static constexpr double kFfTaintSec = 60.0;
+    static constexpr double kPartyWindowSec = 60.0;
+    static constexpr int kBonusFood = 5;
+    static constexpr int kPartyMaxFoodPerWindow = 20;
+    static constexpr double kAccumResetSec = 15.0;
+
+    struct PatientState {
+        float healed_accum = 0.0f;
+        double last_tick_at = -1e9;
+        double last_payout_at = -1e9;
+        double last_ff_at = -1e9;
+    };
+
+    std::map<uint16_t, PatientState> patients;
+    std::vector<double> party_payout_times;
+
+    void clear()
+    {
+        patients.clear();
+        party_payout_times.clear();
+    }
+
+    void note_ff_damage(uint16_t patient_id, double now)
+    {
+        if (!patient_id || !std::isfinite(now))
+            return;
+        auto& st = patients[patient_id];
+        st.last_ff_at = now;
+        st.healed_accum = 0.0f;
+    }
+
+    int on_cross_player_heal_tick(uint16_t patient_id, float hp_before, float hp_after, float max_hp, double now)
+    {
+        if (!patient_id || !std::isfinite(hp_before) || !std::isfinite(hp_after) ||
+            !std::isfinite(max_hp) || max_hp <= 0.0f || !std::isfinite(now))
+            return 0;
+        auto& st = patients[patient_id];
+        if (now - st.last_tick_at > kAccumResetSec)
+            st.healed_accum = 0.0f;
+        st.last_tick_at = now;
+        if (hp_after > hp_before) {
+            float clamped_before = std::max(0.0f, std::min(hp_before, max_hp));
+            float clamped_after = std::min(hp_after, max_hp);
+            if (clamped_after > clamped_before)
+                st.healed_accum += (clamped_after - clamped_before);
+        }
+        if (!(hp_before < max_hp && hp_after >= max_hp))
+            return 0;
+        float total_healed = st.healed_accum;
+        st.healed_accum = 0.0f;
+        if (total_healed + 1e-4f < max_hp * kMinHealFraction)
+            return 0;
+        if (now - st.last_ff_at < kFfTaintSec)
+            return 0;
+        if (now - st.last_payout_at < kPatientCooldownSec)
+            return 0;
+        party_payout_times.erase(
+            std::remove_if(party_payout_times.begin(), party_payout_times.end(),
+                           [&](double t) { return (now - t) >= kPartyWindowSec; }),
+            party_payout_times.end());
+        if ((int)party_payout_times.size() * kBonusFood + kBonusFood > kPartyMaxFoodPerWindow)
+            return 0;
+        st.last_payout_at = now;
+        party_payout_times.push_back(now);
+        return kBonusFood;
+    }
+};
+
+// GD-30: Tribe Together duet bonus (+35% of real positive progress delta only, capped per tick; 0 with no notes).
+constexpr float kDuetBonusMult = 0.35f;
+constexpr float kDuetMaxBonusPerTick = 0.12f;
+constexpr float kDuetCapProgress = 0.97f;
+
+struct DuetStepResult {
+    float new_progress = 0.0f;
+    float bonus_added = 0.0f;
+    bool boosted = false;
+};
+
+inline DuetStepResult step_duet_progress(float cur, float prev, bool has_prev, float mult = kDuetBonusMult,
+                                         float max_bonus = kDuetMaxBonusPerTick, float cap = kDuetCapProgress)
+{
+    DuetStepResult r{cur, 0.0f, false};
+    if (!std::isfinite(cur) || cur < 0.0f)
+        return r;
+    if (!has_prev || !std::isfinite(prev) || cur <= prev + 1e-4f || cur >= cap)
+        return r;
+    float delta = cur - prev;
+    float bonus = std::min(max_bonus, delta * mult);
+    if (bonus <= 0.0f)
+        return r;
+    float next = std::min(cap, cur + bonus);
+    if (next > cur + 1e-5f) {
+        r.new_progress = next;
+        r.bonus_added = next - cur;
+        r.boosted = true;
+    }
+    return r;
+}
+
+// GD-31: Together chief cheat-death rescue (keyed by owner, explicit heal to 30% HP floor + 1.5s invulnerability,
+// and gift lockout for recently damaged members or chiefs on active rescue cooldown).
+constexpr double kChiefRescueCooldownSec = 60.0;
+constexpr double kChiefRescueInvulnSec = 1.5;
+constexpr double kGiveDamageLockoutSec = 15.0;
+
+struct ChiefRescueDecision {
+    bool triggered = false;
+    bool block_hit = false; // true during post-rescue invulnerability or when explicitly healing up to 30% floor
+    float new_dmg = 0.0f;
+    float set_hp = 0.0f;    // > 0 when victim HP must be explicitly set/healed to floor
+};
+
+inline ChiefRescueDecision decide_chief_rescue(bool already_invuln, float hp, float max_hp, float dmg, double now,
+                                               double last_owner_rescue_at, bool partner_near)
+{
+    ChiefRescueDecision d;
+    d.new_dmg = dmg;
+    if (already_invuln) {
+        d.block_hit = true;
+        d.new_dmg = 0.0f;
+        return d;
+    }
+    if (!partner_near || !(max_hp > 0.0f) || !(dmg >= hp))
+        return d;
+    if (now - last_owner_rescue_at <= kChiefRescueCooldownSec)
+        return d;
+    float floor_hp = max_hp * 0.3f;
+    d.triggered = true;
+    if (hp < floor_hp) {
+        d.block_hit = true;
+        d.new_dmg = 0.0f;
+        d.set_hp = floor_hp;
+    } else {
+        d.block_hit = false;
+        d.new_dmg = std::max(0.0f, hp - floor_hp);
+    }
+    return d;
+}
+
+inline bool can_give_member(bool is_chief_member, double now, double last_damaged_at, double owner_rescue_at,
+                            double damage_lockout = kGiveDamageLockoutSec,
+                            double rescue_cd = kChiefRescueCooldownSec)
+{
+    if (std::isfinite(last_damaged_at) && (now - last_damaged_at) < damage_lockout)
+        return false;
+    if (is_chief_member && std::isfinite(owner_rescue_at) && (now - owner_rescue_at) < rescue_cd)
+        return false;
+    return true;
+}
+
+// GD-34: Co-op Epic fairness (real player damage thresholds + 1.25x party_difficulty amp cap + 5-min save cooldown).
+constexpr float kEpicSoloMinFrac = 0.20f;
+constexpr float kEpicCoopPerPlayerMinFrac = 0.10f;
+constexpr int kEpicSoloFood = 30;
+constexpr int kEpicCoopFood = 80;
+constexpr float kEpicPartyAmpCap = 1.25f;
+constexpr double kEpicSaveStripCooldownSec = 300.0;
+
+inline int epic_reward_food(const std::map<uint8_t, float>& player_damage, float max_hp, bool died_in_world)
+{
+    if (!died_in_world || !std::isfinite(max_hp) || max_hp <= 0.0f)
+        return 0;
+    float total = 0.0f;
+    int qualified = 0;
+    const float per_min = max_hp * kEpicCoopPerPlayerMinFrac;
+    for (const auto& [pid, dmg] : player_damage) {
+        if (pid >= kNobody || !std::isfinite(dmg) || dmg <= 0.0f)
+            continue;
+        total += dmg;
+        if (dmg + 1e-3f >= per_min)
+            qualified++;
+    }
+    if (total + 1e-3f < max_hp * kEpicSoloMinFrac)
+        return 0;
+    return qualified >= 2 ? kEpicCoopFood : kEpicSoloFood;
+}
+
+inline float cap_epic_party_damage(float raw_dmg, float scaled_dmg, bool is_epic_attacker)
+{
+    if (!is_epic_attacker || !std::isfinite(raw_dmg) || !std::isfinite(scaled_dmg) || raw_dmg <= 0.0f)
+        return scaled_dmg;
+    return std::min(scaled_dmg, raw_dmg * kEpicPartyAmpCap);
+}
+
+// GD-56: Tool shack ownership in Tribe Together (Host always allowed; Guests only own shacks or departed owner's).
+inline bool can_modify_together_tool_shack(uint8_t actor_id, const std::string& actor_key, uint8_t owner_id,
+                                           const std::string& owner_key, bool owner_present)
+{
+    if (actor_id == 0)
+        return true;
+    if (!owner_present)
+        return true;
+    if (!owner_key.empty() && !actor_key.empty())
+        return actor_key == owner_key;
+    return actor_id == owner_id;
 }
 
 } // namespace tribe_logic

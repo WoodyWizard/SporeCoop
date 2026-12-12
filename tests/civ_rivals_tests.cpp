@@ -68,16 +68,29 @@ static void test_combat_capture_and_capital_inviolability()
     nations[1] = {1, 0x2001, {500, 0, 0}, 3500.0f, true};
 
     uint8_t prot = 255;
-    // Targeted superweapon near rival's capital -> blocked
+    // Targeted hostile superweapon near rival's capital -> blocked
     assert(superweapon_blocked_by_capital(0, 4, true, {480, 0, 10}, nations, &prot) == true);
     assert(prot == 1);
-    // Targeted superweapon far from rival's capital (e.g. on an ordinary NPC city) -> allowed
+    assert(superweapon_blocked_by_capital(0, 0, true, {500, 0, 0}, nations, &prot) == true);
+    assert(superweapon_blocked_by_capital(0, 1, true, {500, 0, 0}, nations, &prot) == true);
+    assert(superweapon_blocked_by_capital(0, 6, true, {500, 0, 0}, nations, &prot) == true);
+    assert(superweapon_blocked_by_capital(0, 7, true, {500, 0, 0}, nations, &prot) == true);
+    // GD-36: Utility / buff / friendly superweapons (3=Healing, 9=Static, 10=Invuln, 11=Diplo Dervish) NOT blocked
+    assert(superweapon_blocked_by_capital(0, 3, true, {500, 0, 0}, nations, &prot) == false);
+    assert(superweapon_blocked_by_capital(0, 9, true, {500, 0, 0}, nations, &prot) == false);
+    assert(superweapon_blocked_by_capital(0, 10, true, {500, 0, 0}, nations, &prot) == false);
+    assert(superweapon_blocked_by_capital(0, 11, true, {500, 0, 0}, nations, &prot) == false);
+    // Targeted hostile superweapon far from rival's capital (e.g. on an ordinary NPC city) -> allowed
     assert(superweapon_blocked_by_capital(0, 4, true, {0, 500, 0}, nations, &prot) == false);
-    // Global superweapons (2, 5, 8) blocked while rival has a capital
-    assert(superweapon_blocked_by_capital(0, 2, false, {0, 0, 0}, nations, &prot) == true);
-    assert(superweapon_blocked_by_capital(1, 5, false, {0, 0, 0}, nations, &prot) == true);
-    assert(prot == 0);
-    assert(superweapon_blocked_by_capital(0, 8, false, {0, 0, 0}, nations, &prot) == true);
+    // GD-36: Global superweapons (2=ICBM, 5=Fanatical Frenzy, 8=Global Merger) allowed to launch globally
+    // (no target or zero vector), while capitals & non-War rivals are protected in capture/convert/damage hooks
+    assert(superweapon_blocked_by_capital(0, 2, false, {0, 0, 0}, nations, &prot) == false);
+    assert(superweapon_blocked_by_capital(0, 2, true, {0, 0, 0}, nations, &prot) == false);
+    assert(superweapon_blocked_by_capital(1, 5, false, {0, 0, 0}, nations, &prot) == false);
+    assert(superweapon_blocked_by_capital(0, 8, false, {0, 0, 0}, nations, &prot) == false);
+    // Explicitly targeting a rival capital point still reports blocked (preserves sw_test contract)
+    assert(superweapon_blocked_by_capital(0, 2, true, {500, 0, 0}, nations, &prot) == true);
+    assert(prot == 1);
     // Capital position matcher
     uint8_t cap_owner = 255;
     assert(is_capital_city_pos({505, 2, -3}, nations, &cap_owner) == true && cap_owner == 1);
@@ -612,9 +625,13 @@ static void test_diplo_gift_capital_softlock_and_clean_notice()
     assert(capital_siege_gate(true, true, false, 5, 300.0f, 1000.0f, 100.0f) == CapitalDamageAction::ClampHp);
     assert(std::fabs(clamped_hall_damage(300.0f, 1000.0f, 100.0f) - 50.0f) < 1e-3f);
     assert(clamped_hall_damage(250.0f, 1000.0f, 100.0f) == 0.0f);
-    // Capital ordinary building attacked by NPC: allowed while >2 alive, BlockAndRepel at <=2
+    // Capital ordinary building attacked by NPC or PvP rival (GD-61): allowed while >2 alive, BlockAndRepel at <=2
     assert(capital_siege_gate(true, false, true, 4, 200.0f, 200.0f, 50.0f) == CapitalDamageAction::Allow);
     assert(capital_siege_gate(true, false, true, 2, 200.0f, 200.0f, 50.0f) == CapitalDamageAction::BlockAndRepel);
+    assert(capital_siege_gate(true, false, false, 3, 200.0f, 200.0f, 50.0f) == CapitalDamageAction::Allow);
+    assert(capital_siege_gate(true, false, false, 2, 200.0f, 200.0f, 50.0f) == CapitalDamageAction::BlockAndRepel);
+    assert(capital_siege_gate(true, false, false, 1, 200.0f, 200.0f, 50.0f) == CapitalDamageAction::BlockAndRepel);
+    assert(capital_siege_gate(true, false, false, 2, 100.0f, 200.0f, -50.0f) == CapitalDamageAction::Allow); // healing passes
 
     // BUG-1581: player-facing rival takeover notice never exposes raw hex IDs
     std::string n1 = format_rival_takeover_notice("DERMOGEN", "Brown", kCitySpecMilitary, false);
@@ -630,7 +647,7 @@ static void test_diplo_gift_capital_softlock_and_clean_notice()
 
 static void test_guest_starting_specialty_pick()
 {
-    // BUG-1590: eligibility rule (only while owning starting capital = 1 city)
+    // BUG-1590 / GD-37: one-time eligibility rule (1 city, !already_picked, <= 120 s window, 0 extra vehs)
     assert(can_pick_starting_specialty(true, 1, kCitySpecMilitary));
     assert(can_pick_starting_specialty(true, 1, kCitySpecReligious));
     assert(can_pick_starting_specialty(true, 1, kCitySpecEconomic));
@@ -639,6 +656,28 @@ static void test_guest_starting_specialty_pick()
     assert(!can_pick_starting_specialty(true, 2, kCitySpecMilitary));  // already expanded past capital
     assert(!can_pick_starting_specialty(true, 1, 3));                  // invalid specialty
     assert(!can_pick_starting_specialty(true, 1, -1));
+    assert(!can_pick_starting_specialty(true, 1, kCitySpecReligious, true, 10.0, 0));   // already picked once
+    assert(can_pick_starting_specialty(true, 1, kCitySpecReligious, false, 120.0, 0));  // at 120 s boundary
+    assert(!can_pick_starting_specialty(true, 1, kCitySpecReligious, false, 120.1, 0)); // past 120 s window
+    assert(!can_pick_starting_specialty(true, 1, kCitySpecReligious, false, 10.0, 1));  // extra specialty vehicle bought
+
+    // GD-37: starting_specialty_picked persistence in NationMemory & backward-compatible store codec
+    NationMemory sm;
+    sm.remember("host", 0x1001u, {10.f, 0.f, 0.f}, kCitySpecMilitary, true);
+    sm.remember("bob", 0x2002u, {200.f, 0.f, 0.f}, kCitySpecEconomic, false);
+    // Subsequent remember without spec_picked=true never clears the sticky picked lock
+    sm.remember("host", 0x1001u, {10.f, 0.f, 0.f}, kCitySpecMilitary, false);
+    assert(sm.specialty_picked("host"));
+    assert(!sm.specialty_picked("bob"));
+    net::Writer sw;
+    write_saved_nations(sw, sm);
+    net::Reader sr(sw.data.data(), sw.data.size());
+    NationMemory sm_out;
+    assert(read_saved_nations(sr, sm_out));
+    assert(sm_out.specialty_picked("host"));
+    assert(!sm_out.specialty_picked("bob"));
+    assert(sm_out.by_key["host"].cap_specialty == kCitySpecMilitary);
+    assert(sm_out.by_key["bob"].cap_specialty == kCitySpecEconomic);
 
     // CLI / arg parsing + RU names
     assert(parse_civ_specialty_arg("mil") == kCitySpecMilitary);
@@ -708,11 +747,13 @@ static void test_wp3_rts_and_exp_fixes()
     mem.remember("bob", 0x21CDu, {200.f, 0.f, 0.f}, kCitySpecMilitary);
     assert(mem.is_reserved_capital_pos({205.f, 0.f, 0.f}));
     assert(!mem.is_reserved_capital_pos({400.f, 0.f, 0.f}));
-    // Global superweapon (type 2/5/8) blocked by another player's reserved capital, not by own pol
-    assert(superweapon_blocked_by_reserved_capital(0x21CAu, 2, false, {}, mem));
+    // GD-36: Global superweapon launches freely globally (reserved capitals exempt inside capture/convert/damage hooks);
+    // hostile targeted superweapon blocked within kCapitalSwProtectRadius, utility targeted allowed
+    assert(!superweapon_blocked_by_reserved_capital(0x21CAu, 2, false, {}, mem));
     assert(!superweapon_blocked_by_reserved_capital(0x21CDu, 2, false, {}, mem));
-    // Targeted superweapon blocked within kCapitalSwProtectRadius of reserved capital
+    assert(superweapon_blocked_by_reserved_capital(0x21CAu, 2, true, {250.f, 0.f, 0.f}, mem));
     assert(superweapon_blocked_by_reserved_capital(0x21CAu, 0, true, {250.f, 0.f, 0.f}, mem));
+    assert(!superweapon_blocked_by_reserved_capital(0x21CAu, 3, true, {250.f, 0.f, 0.f}, mem)); // utility Healing Aura allowed
     assert(!superweapon_blocked_by_reserved_capital(0x21CAu, 0, true, {500.f, 0.f, 0.f}, mem));
 
     // RTS-10: read_planner_sync rejects out-of-range removed[i].price
@@ -866,7 +907,8 @@ static void test_expansion_sites_and_draft_defer_and_player_rel()
         assert(!ev.has_winner);
     }
 
-    // 3. Once at least 2 contestable cities exist and a player captures >50% (e.g. 2/2 or 5/8), they win cleanly.
+    // 3. GD-14: While 6 expansion sites remain (2 spawned + 6 unspawned = 8 -> need 5), owning 2/2 MUST NOT
+    // trigger a phantom early victory (neither via majority nor via free_npc_cities == 0 fallback).
     {
         CityCounts cc{};
         cc.present[0] = cc.present[1] = true;
@@ -878,7 +920,36 @@ static void test_expansion_sites_and_draft_defer_and_player_rel()
         cc.total_contestable = 2;
         cc.expansion_sites_left = 6;
         auto ev = evaluate_stage_win(cc);
-        assert(ev.has_winner && ev.winner == 0 && ev.qualified[0] && !ev.qualified[1]);
+        assert(!ev.has_winner);
+
+        // Once 5/8 are held (unassailable majority even with 2 sites still unspawned), player 0 wins cleanly.
+        cc.total_cities[0] = 6;
+        cc.non_cap_cities[0] = 5;
+        cc.total_contestable = 6;
+        cc.expansion_sites_left = 2;
+        auto ev_maj = evaluate_stage_win(cc);
+        assert(ev_maj.has_winner && ev_maj.winner == 0 && ev_maj.qualified[0] && !ev_maj.qualified[1]);
+
+        // Once expansion_sites_left == 0, owning 2/2 wins cleanly.
+        cc.total_cities[0] = 3;
+        cc.non_cap_cities[0] = 2;
+        cc.total_contestable = 2;
+        cc.expansion_sites_left = 0;
+        auto ev_done = evaluate_stage_win(cc);
+        assert(ev_done.has_winner && ev_done.winner == 0 && ev_done.qualified[0] && !ev_done.qualified[1]);
+
+        // Tiebreaker fallback (1-1, free_npc_cities == 0) must NOT fire while expansion_sites_left > 0
+        CityCounts tie{};
+        tie.present[0] = tie.present[1] = true;
+        tie.total_cities[0] = 2; tie.non_cap_cities[0] = 1; tie.wealth[0] = 5000.f;
+        tie.total_cities[1] = 2; tie.non_cap_cities[1] = 1; tie.wealth[1] = 2000.f;
+        tie.free_npc_cities = 0;
+        tie.total_contestable = 2;
+        tie.expansion_sites_left = 4;
+        assert(!evaluate_stage_win(tie).has_winner);
+        tie.expansion_sites_left = 0;
+        auto ev_tie = evaluate_stage_win(tie);
+        assert(ev_tie.has_winner && ev_tie.all_npc_taken && ev_tie.winner == 0);
     }
 
     // 4. GameCiv_ShowPlanetWon deferral during active winner draft (prevents double cinematic / stuck input_lock).
@@ -1068,6 +1139,30 @@ static void test_comm_actions_pie_and_host_away()
     assert(gift_grants_influence(500.0f, 100.0, -100.0));   // >= 500 and off cooldown
     assert(!gift_grants_influence(500.0f, 110.0, 100.0));   // still on 30 s cooldown
     assert(gift_grants_influence(500.0f, 130.0, 100.0));    // cooldown expired
+    // GD-38: reciprocal Ally gift Influence suppression (180 s window), TradeDelivery 30 s cap, NPC peak relation HWM
+    assert(!gift_grants_influence(500.0f, 150.0, -100.0, 100.0));  // target gifted us 50 s ago (< 180 s): 0 inf
+    assert(!gift_grants_influence(500.0f, 279.9, -100.0, 100.0));  // 179.9 s ago: still suppressed
+    assert(gift_grants_influence(500.0f, 280.0, -100.0, 100.0));   // >= 180 s ago: allowed again
+    assert(trade_delivery_grants_influence(10.0, -100.0));
+    assert(!trade_delivery_grants_influence(39.9, 10.0));
+    assert(trade_delivery_grants_influence(40.0, 10.0));
+    {
+        NpcRelationTable hwm;
+        uint32_t npc = 0x7777u;
+        hwm.ensure_npc(npc, 0.0f);
+        assert(hwm.sync_native_slot(npc, 0, 0.0f).action == NativeSyncAction::ReadInit);
+        auto a1 = hwm.sync_native_slot(npc, 0, 4.0f);
+        assert(a1.action == NativeSyncAction::ReadBack && a1.newly_allied && a1.influence_award == kDiplomacyAllyInfluenceGain);
+        // Insult below +3.0, then compliment back above +3.0: must grant 0 Influence on re-cross
+        auto d1 = hwm.sync_native_slot(npc, 0, 1.0f);
+        assert(d1.action == NativeSyncAction::ReadBack && d1.influence_award == 0);
+        auto r1 = hwm.sync_native_slot(npc, 0, 4.0f);
+        assert(r1.action == NativeSyncAction::ReadBack && !r1.newly_allied && r1.influence_award == 0);
+        // Surpassing all-time peak (+4.0 -> +5.5) earns normal improvement Influence
+        auto r2 = hwm.sync_native_slot(npc, 0, 5.5f);
+        assert(r2.action == NativeSyncAction::ReadBack && !r2.newly_allied &&
+               r2.influence_award == kDiplomacyImproveInfluenceGain);
+    }
     assert(std::fabs(authoritative_hire_attack_cost(0.01f, 1) - 2000.0f) < 1e-3f);
     assert(std::fabs(authoritative_hire_attack_cost(0.01f, 3) - 3000.0f) < 1e-3f);
     assert(!npc_surrender_eligible(1, 1, 6, false)); // minute-1 annexation rejected

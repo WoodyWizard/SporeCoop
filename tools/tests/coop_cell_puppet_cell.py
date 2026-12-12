@@ -51,6 +51,7 @@ def main():
     gid = gm.group(1) if gm else '1'
     looks, rebuilds, at_puppet = [], 0, 0
     for k in range(a.rounds):
+        guest.call('coop.pool ko_cd 0')  # GD-04: clear post-respawn KO cooldown before each round
         for _ in range(3):
             guest.call('coop.pool tp 30 0')
             time.sleep(1.0)

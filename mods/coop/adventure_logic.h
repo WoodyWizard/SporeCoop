@@ -289,45 +289,87 @@ inline bool should_hold_guest_state_ex(int32_t prev_state, int32_t state, bool c
     return should_hold_guest_state(state, connected_in_run, host_outcome_received);
 }
 
-// Guest out-of-lives downed / respawn state machine in Galactic Adventures (BUG-1653):
-// Intercepts lethal damage on a follower captain while a shared run is active, holds the captain at 1 HP instead of
-// letting SetState(6) strand them dead, and either revives immediately when a teammate comes within 4 m or respawns
-// at full HP after 5 s with 3 s post-respawn invulnerability.
+// Captain downed / respawn state machine in Galactic Adventures (BUG-1653, BUG-1816 GD-18):
+// Symmetric for both Run Leader (when teammates are standing) and Followers: intercepts lethal damage while shared
+// party lives remain, clamps to 1 HP and immobilizes at anchor_pos (suppressing movement, attacks, and goal triggers),
+// restores 50% HP on recovery, enforces a 45.0 s revive cooldown, and consumes a shared life on auto-respawn (or fails
+// with OutOfLives when 0 lives remain).
 struct GuestRespawnState {
+    static constexpr uint8_t kDefaultLives = 4;
     static constexpr double kRespawnDelaySec = 5.0;
     static constexpr double kProtectSec = 3.0;
+    static constexpr double kReviveCooldownSec = 45.0;
     static constexpr float kTeammateReviveDist = 4.0f;
+    static constexpr float kReviveHealthFrac = 0.5f;
+    static constexpr float kAnchorSnapDist = 0.5f;
 
     bool downed = false;
+    bool allow_teammate_revive = true;
     double downed_at = -1e9;
     double protect_until = -1e9;
+    double revive_cooldown_until = -1e9;
     float anchor_pos[3] = {};
+    float anchor_rot[4] = {0.f, 0.f, 0.f, 1.f};
+    uint8_t lives_remaining = kDefaultLives;
 
     enum class Event : uint8_t {
         None = 0,
         RevivedByTeammate = 1,
         RespawnAtSpawn = 2,
+        OutOfLives = 3,
     };
 
-    void reset()
+    void reset(uint8_t initial_lives = kDefaultLives)
     {
         downed = false;
+        allow_teammate_revive = true;
         downed_at = -1e9;
         protect_until = -1e9;
+        revive_cooldown_until = -1e9;
         anchor_pos[0] = anchor_pos[1] = anchor_pos[2] = 0.f;
+        anchor_rot[0] = anchor_rot[1] = anchor_rot[2] = 0.f;
+        anchor_rot[3] = 1.f;
+        lives_remaining = initial_lives;
     }
 
     bool is_protected(double now) const { return downed || now < protect_until; }
 
-    bool on_lethal_hit(double now, const float pos[3])
+    bool on_revive_cooldown(double now) const
     {
-        if (downed)
+        return std::isfinite(now) && revive_cooldown_until > -1e8 && now < revive_cooldown_until;
+    }
+
+    double revive_cooldown_left(double now) const
+    {
+        return on_revive_cooldown(now) ? (revive_cooldown_until - now) : 0.0;
+    }
+
+    static float revive_health(float max_hp)
+    {
+        if (!std::isfinite(max_hp) || max_hp <= 0.f)
+            return 1.f;
+        return std::max(1.f, max_hp * kReviveHealthFrac);
+    }
+
+    bool on_lethal_hit(double now, const float pos[3], const float rot[4] = nullptr)
+    {
+        if (downed || lives_remaining == 0)
             return false;
         downed = true;
         downed_at = now;
+        allow_teammate_revive = !on_revive_cooldown(now);
         anchor_pos[0] = pos[0];
         anchor_pos[1] = pos[1];
         anchor_pos[2] = pos[2];
+        if (rot && wire::adventure::finite4(rot)) {
+            anchor_rot[0] = rot[0];
+            anchor_rot[1] = rot[1];
+            anchor_rot[2] = rot[2];
+            anchor_rot[3] = rot[3];
+        } else {
+            anchor_rot[0] = anchor_rot[1] = anchor_rot[2] = 0.f;
+            anchor_rot[3] = 1.f;
+        }
         return true;
     }
 
@@ -335,20 +377,177 @@ struct GuestRespawnState {
     {
         if (!downed)
             return Event::None;
-        if (std::isfinite(nearest_teammate_dist) && nearest_teammate_dist >= 0.f &&
+        if (allow_teammate_revive && std::isfinite(nearest_teammate_dist) && nearest_teammate_dist >= 0.f &&
             nearest_teammate_dist <= kTeammateReviveDist && (now - downed_at) >= 0.5) {
             downed = false;
             protect_until = now + kProtectSec;
+            revive_cooldown_until = now + kReviveCooldownSec;
             return Event::RevivedByTeammate;
         }
         if ((now - downed_at) >= kRespawnDelaySec) {
             downed = false;
+            if (lives_remaining > 0)
+                lives_remaining--;
+            if (lives_remaining == 0)
+                return Event::OutOfLives;
             protect_until = now + kProtectSec;
+            revive_cooldown_until = now + kReviveCooldownSec;
             return Event::RespawnAtSpawn;
         }
         return Event::None;
     }
 };
+
+// Shared party lives pool and downed-player tracking across Leader and Followers (BUG-1816 GD-18).
+// Mission fails only when all active players are downed/dead OR 0 shared lives remain.
+struct PartyLivesState {
+    static constexpr uint8_t kDefaultLives = GuestRespawnState::kDefaultLives;
+    static constexpr uint8_t kMaxPlayers = 8;
+
+    uint8_t lives_remaining = kDefaultLives;
+    uint8_t active_mask = 0; // bit (1 << pid): active participant in this run
+    uint8_t downed_mask = 0; // bit (1 << pid): currently downed/dead captain
+
+    void reset(uint8_t initial_lives = kDefaultLives)
+    {
+        lives_remaining = initial_lives;
+        active_mask = 0;
+        downed_mask = 0;
+    }
+
+    void set_active(uint8_t pid, bool on)
+    {
+        if (pid >= kMaxPlayers)
+            return;
+        uint8_t bit = (uint8_t)(1u << pid);
+        if (on) {
+            active_mask |= bit;
+        } else {
+            active_mask &= (uint8_t)~bit;
+            downed_mask &= (uint8_t)~bit;
+        }
+    }
+
+    void set_downed(uint8_t pid, bool down)
+    {
+        if (pid >= kMaxPlayers)
+            return;
+        uint8_t bit = (uint8_t)(1u << pid);
+        if (down) {
+            active_mask |= bit;
+            downed_mask |= bit;
+        } else {
+            downed_mask &= (uint8_t)~bit;
+        }
+    }
+
+    bool is_downed(uint8_t pid) const { return pid < kMaxPlayers && ((downed_mask & (1u << pid)) != 0); }
+
+    uint8_t active_count() const
+    {
+        uint8_t c = 0;
+        for (uint8_t i = 0; i < kMaxPlayers; i++)
+            if (active_mask & (1u << i))
+                c++;
+        return c;
+    }
+
+    bool has_standing_teammate(uint8_t self_pid) const
+    {
+        uint8_t standing = (uint8_t)(active_mask & (uint8_t)~downed_mask);
+        if (self_pid < kMaxPlayers)
+            standing &= (uint8_t)~(1u << self_pid);
+        return standing != 0;
+    }
+
+    bool all_downed() const { return active_mask != 0 && (active_mask & (uint8_t)~downed_mask) == 0; }
+
+    // Consumes one shared life; returns true if lives still remain (> 0), false if 0 lives remain.
+    bool consume_life()
+    {
+        if (lives_remaining > 0)
+            lives_remaining--;
+        return lives_remaining > 0;
+    }
+
+    bool should_fail_mission() const { return lives_remaining == 0 || all_downed(); }
+};
+
+// Symmetric GA Play party difficulty scaling (BUG-1816 GD-44):
+// Computes the scaling percentage from `all.party_difficulty` and active adventure participant count so Host and
+// Guests (including when a Guest is elected Run Leader) scale identically. Under `auto` (choice == 4), applies mild
+// scaling starting at 2 players (+15% per extra captain: 1p=100%, 2p=115%, 3p=130%, 4p=145%, max 200%).
+inline int adventure_party_percent(int choice, int active_players)
+{
+    if (active_players <= 1)
+        return 100;
+    switch (choice) {
+    case 0: return 100; // party::k100
+    case 1: return 125; // party::k125
+    case 2: return 150; // party::k150
+    case 3: return 200; // party::k200
+    case 4: return std::min(200, 100 + 15 * (active_players - 1)); // party::kAuto mild scaling
+    default: return 100;
+    }
+}
+
+inline float scale_player_hit_npc(float damage, int pct)
+{
+    if (!std::isfinite(damage) || damage <= 0.f || pct <= 0 || pct == 100)
+        return damage;
+    return damage * 100.f / (float)pct;
+}
+
+// Adjusts a Run Leader's direct hit in adventure::damage_filter before npc.cpp applies `npc_pct`
+// so the combined multiplier equals `100 / want_pct` without double-scaling (BUG-1816 GD-44).
+inline float scale_leader_direct_hit_compensation(float damage, int want_pct, int npc_pct)
+{
+    if (!std::isfinite(damage) || damage <= 0.f || want_pct <= 0 || npc_pct <= 0 || want_pct == npc_pct)
+        return damage;
+    return damage * (float)npc_pct / (float)want_pct;
+}
+
+// Per-captain powerups: MedKit (1) and EnergyKit (2) are never broadcast as destructive deletions so every captain
+// can collect their own health/energy pickup; buff pads (3..5) still sync normally (BUG-1816 GD-63).
+inline bool should_sync_powerup_destroy(uint32_t pkind) { return pkind >= 3u && pkind <= 5u; }
+
+// Bounded Ally Heal radius (m) so AB_ALLY_HEAL only heals nearby teammates/posse instead of map-wide (BUG-1816 GD-63).
+constexpr float kAllyHealMaxRange = 35.0f;
+inline bool within_ally_heal_range(const float caster_pos[3], const float target_pos[3],
+                                   float max_range = kAllyHealMaxRange)
+{
+    if (!wire::finite3(caster_pos) || !wire::finite3(target_pos) || !std::isfinite(max_range) || max_range <= 0.f)
+        return false;
+    float dx = target_pos[0] - caster_pos[0];
+    float dy = target_pos[1] - caster_pos[1];
+    float dz = target_pos[2] - caster_pos[2];
+    return (dx * dx + dy * dy + dz * dz) <= max_range * max_range;
+}
+
+// Only the Run Leader may change adventure speed (1x/2x/3x) or pause/resume the shared run (BUG-1816 GD-63).
+inline bool should_accept_time_sync(bool sender_is_leader, uint8_t op)
+{
+    if (!sender_is_leader)
+        return false;
+    return op == 1u || op == 2u; // TIME_PAUSE or TIME_SPEED
+}
+
+// Gather threshold (m) when advancing to a new Act so far-away Followers are not stranded across the planet (BUG-1816 GD-63).
+constexpr float kActJumpGatherDist = 50.0f;
+inline bool should_gather_on_act_jump(float dist_to_leader, bool downed, bool cinematic)
+{
+    return !downed && !cinematic && std::isfinite(dist_to_leader) && dist_to_leader > kActJumpGatherDist;
+}
+
+// Filters out zero and remapped remote-copy instance keys (0x7A...... partner captain, 0x7D...... host world remap)
+// when selecting a joiner's own captain key for Quick Join (BUG-1816 GD-63).
+inline bool is_local_own_captain_key(uint32_t instance)
+{
+    if (instance == 0)
+        return false;
+    uint32_t hi = instance & 0xFF000000u;
+    return hi != 0x7A000000u && hi != 0x7D000000u;
+}
 
 // ---------------------------------------------------------------- Deterministic Leader Election (BUG-1653, BUG-1671)
 // Elects one authoritative leader per mission / draft among participating peers.
@@ -1283,8 +1482,9 @@ enum ExtKind : uint8_t {
     K_DEATH_DELTA = 16,   // follower -> leader (R): delta-based non-creature object death
     K_PROP_EVENT = 17,    // any -> leader / leader -> followers (R): partial damage, explosion, powerup, gate, collect, item, pad FX
     K_ABILITY_FX = 18,    // follower -> leader / leader -> followers (R): stun, knockback, charm, fear, heal, poison DoT, social, posse
-    K_TIME_SYNC = 19,     // any -> leader / leader -> followers (R): GA Pause (SetState 4/3) and Speed 1x/2x/3x (SetSpeed)
+    K_TIME_SYNC = 19,     // leader -> followers (R): GA Pause (SetState 4/3) and Speed 1x/2x/3x (SetSpeed)
     K_VEHICLES = 20,      // leader -> followers (U, 10 Hz): GA vehicle (0x018C6DE8) positions, rotations, HP
+    K_PARTY_LIVES = 21,   // any -> leader / leader -> followers (R): shared party lives pool & downed bitmask (BUG-1816)
 };
 
 constexpr uint16_t kMaxRelayPayload = 1080;
@@ -1316,6 +1516,14 @@ enum AbilityOp : uint8_t {
 enum TimeOp : uint8_t {
     TIME_PAUSE = 1, // value: 1 = paused (SetState 4), 0 = resumed (SetState 3)
     TIME_SPEED = 2, // value: 0 = 1x, 1 = 2x, 2 = 3x (cGameTimeManager::SetSpeed)
+};
+
+enum PartyLifeOp : uint8_t {
+    LIFE_STATE = 1,        // leader -> followers: authoritative lives_remaining + downed_mask
+    LIFE_DOWNED = 2,       // follower -> leader: peer entered downed state
+    LIFE_REVIVED = 3,      // follower -> leader: peer revived by teammate
+    LIFE_RESPAWNED = 4,    // follower -> leader: peer auto-respawned (consumes 1 shared life)
+    LIFE_OUT_OF_LIVES = 5, // follower -> leader: peer hit lethal damage with 0 lives remaining
 };
 
 struct Presence {
@@ -1651,6 +1859,33 @@ struct VehicleBatch {
             vehicles.push_back(s);
         }
         return true;
+    }
+};
+
+struct PartyLifeMsg {
+    wire::adventure::RunHeader hdr;
+    uint8_t op = 0; // PartyLifeOp
+    uint8_t actor_id = 0;
+    uint8_t lives_remaining = GuestRespawnState::kDefaultLives;
+    uint8_t downed_mask = 0;
+
+    void write(net::Writer& w) const
+    {
+        hdr.write(w);
+        w.u8(op);
+        w.u8(actor_id);
+        w.u8(lives_remaining);
+        w.u8(downed_mask);
+    }
+    bool read(net::Reader& r)
+    {
+        if (!hdr.read(r))
+            return false;
+        op = r.u8();
+        actor_id = r.u8();
+        lives_remaining = r.u8();
+        downed_mask = r.u8();
+        return r.ok() && hdr.run_id != 0 && op >= LIFE_STATE && op <= LIFE_OUT_OF_LIVES && lives_remaining <= 32u;
     }
 };
 

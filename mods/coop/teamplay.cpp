@@ -18,7 +18,7 @@ namespace teamplay {
 static const SkHost* H;
 static Ctx C;
 static bool g_on = true;
-static double g_last_rescue = -1000, g_last_regen = 0;
+static double g_last_rescue = -1000, g_last_regen = 0, g_last_hurt_at = -1000;
 static uint32_t g_joint_hits = 0, g_rescues = 0;
 static uint32_t g_hits_host = 0, g_hits_partners = 0; // diagnostics: hits counted by on_player_hit (play_creature)
 
@@ -47,24 +47,49 @@ void forget_target(void* target)
 // `coop.fix team.rescue_reset off`: the cooldown runs on (0.7.3.x).
 static bool g_rescue_reset = true;
 COOP_FIX("team.rescue_reset", "BUG-0330", g_rescue_reset, "creature: a new session or world starts with the pack's rescue ready");
-void reset()
+void reset(bool clear_cooldown)
 {
     if (g_hits.fix)
         g_hits.clear();
-    if (g_rescue_reset)
+    if (clear_cooldown && g_rescue_reset)
         g_last_rescue = -1000;
+    g_last_hurt_at = -1000;
     g_hits_host = 0;
     g_hits_partners = 0;
     g_joint_hits = 0;
     g_rescues = 0;
 }
 
+void on_revived(double now)
+{
+    if (!std::isfinite(now))
+        return;
+    // GD-07 (BUG-1808): revive recovery locks pack_rescue for a full cooldown and resets combat regen delay.
+    if (now > g_last_rescue)
+        g_last_rescue = now;
+    if (now > g_last_hurt_at)
+        g_last_hurt_at = now;
+}
+
+void pause_rescue_cooldown(double dt, double now)
+{
+    if (!std::isfinite(dt) || dt <= 0.0 || !std::isfinite(now))
+        return;
+    // GD-07 (BUG-1808): lying down never ticks down pack_rescue cooldown.
+    if (now - g_last_rescue < kRescueCooldown)
+        g_last_rescue += dt;
+}
+
+double last_rescue_time() { return g_last_rescue; }
+
 size_t hit_targets() { return g_hits.size(); }
 void set_enabled(bool on) { g_on = on; }
 
 float on_player_hit(void* target, uint8_t player, float damage)
 {
-    if (!g_on || !target || !settings::on(settings::kJointHunt) || creature_rivals::active())
+    // GD-25 / GD-18 / GD-44: strictly guard Creature teamplay mechanics to Creature stage only.
+    if (!g_on || !target || !game::in_creature_stage() || !settings::on(settings::kJointHunt) ||
+        creature_rivals::active())
         return damage;
     bool joint = g_hits.hit(target, player, H->time_seconds());
     (player ? g_hits_partners : g_hits_host)++;
@@ -103,10 +128,12 @@ static std::string nearest_partner(void* avatar, float max_dist, float* out_dist
 // the order of revive_logic.h catch_hit)
 float on_own_damage(void* avatar, float damage)
 {
-    if (!avatar || damage <= 0)
+    if (!avatar || damage <= 0 || !game::in_creature_stage())
         return damage;
     if (revive::guard(avatar, damage)) // down, or just revived: no hit lands (creature.revive_hold)
         return damage;
+    if (H)
+        g_last_hurt_at = H->time_seconds(); // GD-25: real combat damage resets out-of-combat pack_heal timer
     if (pack_rescue(avatar, damage))
         return damage;
     revive::down_now(avatar, damage); // a lethal hit the pack did not take, a partner in the world: down (creature.revive)
@@ -116,8 +143,8 @@ float on_own_damage(void* avatar, float damage)
 // BUG-0099: a lethal hit next to a partner leaves 40 % health, once a minute; true: it saved us (damage changed)
 bool pack_rescue(void* avatar, float& damage)
 {
-    if (!g_on || !avatar || damage <= 0 || !settings::on(settings::kPackRescue) || creature_rivals::active() ||
-        revive::pvp_damage_now())
+    if (!g_on || !avatar || damage <= 0 || !game::in_creature_stage() || !settings::on(settings::kPackRescue) ||
+        creature_rivals::active() || revive::pvp_damage_now())
         return false;
     float hp = game::health(avatar);
     if (hp <= 0 || hp - damage > 0)
@@ -142,9 +169,12 @@ bool pack_rescue(void* avatar, float& damage)
 
 void tick(void* avatar, double now)
 {
-    if (!g_on || !avatar || now - g_last_regen < 1.0 || !settings::on(settings::kPackHeal) || revive::down() ||
-        creature_rivals::active())
+    if (!g_on || !avatar || !game::in_creature_stage() || now - g_last_regen < 1.0 ||
+        !settings::on(settings::kPackHeal) || revive::down() || creature_rivals::active())
         return; // (a downed creature stays at 1 health: revive.cpp holds it)
+    // GD-25 (BUG-1808): gate pack_heal on >= 5.0 s out of combat since last real damage.
+    if (now - g_last_hurt_at < kRegenCombatDelay)
+        return;
     g_last_regen = now;
     float hp = game::health(avatar), mx = game::max_health(avatar);
     if (hp <= 0 || hp >= mx || nearest_partner(avatar, kRegenDist).empty())

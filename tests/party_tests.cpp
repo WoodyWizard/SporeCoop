@@ -72,7 +72,9 @@ static void setting_row()
     using namespace settings;
     const Def& d = kDefs[kPartyDifficulty];
     CHECK(std::string(d.key) == "all.party_difficulty" && std::string(d.group) == "All stages");
-    CHECK(d.scope == Scope::Session && d.min == 0 && d.max == kAuto && !d.ini && !d.off_in_rivals);
+    // GD-65 (BUG-1817): party_difficulty is suppressed in Rivals stages via off_in_rivals so mixed campaigns keep it in Together.
+    CHECK(d.scope == Scope::Session && d.min == 0 && d.max == kAuto && !d.ini && d.off_in_rivals);
+    CHECK(suppressed_in_rivals(kPartyDifficulty, true) && !suppressed_in_rivals(kPartyDifficulty, false));
     CHECK(d.def == kPartyDifficultyDefault && kPartyDifficultyDefault == kDefaultChoice);
     CHECK(kDefaultChoice == k100); // provisional (owner question 5): flipping it to kAuto is the one-line change
     CHECK(value_text(kPartyDifficulty, k100) == "100 %" && value_text(kPartyDifficulty, k150) == "150 %" &&
@@ -85,6 +87,13 @@ static void setting_row()
     CHECK(parse_value(kPartyDifficulty, "default", v) && v == kPartyDifficultyDefault);
     // both possible defaults give today's balance with two players
     CHECK(percent(k100, 2) == 100 && percent(kAuto, 2) == 100);
+    // GD-65 (BUG-1817): Host scales all stages; Guest also scales Space & GA runs when players > 1.
+    constexpr uint32_t kSpace = 0x1654C05u, kScenario = 0x1654C06u, kCreature = 0x1654C01u;
+    CHECK(active_for_role(true, false, 2, kCreature, kSpace, kScenario));
+    CHECK(!active_for_role(false, true, 2, kCreature, kSpace, kScenario));
+    CHECK(active_for_role(false, true, 2, kSpace, kSpace, kScenario));
+    CHECK(active_for_role(false, true, 3, kScenario, kSpace, kScenario));
+    CHECK(!active_for_role(false, true, 1, kSpace, kSpace, kScenario));
 }
 
 int main()

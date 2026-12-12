@@ -103,7 +103,7 @@ constexpr int kLineageCellsDefault = 0;
 inline const Def kDefs[kCount] = {
     {"cell.regen", "Cell", "Regeneration near a partner",
      "on: a player's cell regains health while a partner swims close by; off: health comes back as in a solo game",
-     1, 0, 1, Scope::Live, nullptr, false},
+     1, 0, 1, Scope::Live, nullptr, true},
     {"all.partner_arrows", "All stages", "Partner arrows",
      "on: an arrow at the screen edge points to every partner off screen (in Rivals mode, shown for allied partners only); off: no arrows",
      1, 0, 1, Scope::Live, nullptr, false},
@@ -112,7 +112,7 @@ inline const Def kDefs[kCount] = {
      1, 0, 1, Scope::Live, nullptr, false},
     {"all.dna_pace", "All stages", "Split DNA and food between players",
      "on: DNA and food gains are split evenly across all players to keep a solo-game pace in Together mode; off: each player gets 100% of every gain",
-     1, 0, 1, Scope::Session, "dna_pace", false},
+     1, 0, 1, Scope::Session, "dna_pace", true},
     {"all.shared_dna", "All stages", "DNA and progress",
      "own wallet: every gain counts for everybody, a player's editor spends only its own DNA; shared: one DNA pool for the party, every player's editor spends from it; own progress: in Cell and Creature every player earns its own DNA and fills its own evolution bar, the stage moves on when every bar is full and the vote agrees (always own wallet in Rivals mode)",
      kSharedDnaDefault, 0, 2, Scope::Session, nullptr, true, "own wallet|shared|own progress"},
@@ -135,29 +135,29 @@ inline const Def kDefs[kCount] = {
      "on: every partner's name shows over its creature, tribe chief, vehicle or ship; off: no name tags",
      1, 0, 1, Scope::Live, nullptr, false},
     {"all.friendly_fire", "All stages", "Friendly fire",
-     "on: players can hurt each other in Together stages (Cell, Creature, Tribe, Civilization; enabled by default in the Rivals preset); in Rivals stages PvP is governed by War status (F9 -> Rivals -> Declare war); off: no friendly fire in Together stages",
+     "on: players can hurt each other in Together stages (Cell, Creature, Tribe, Civilization); in Rivals stages PvP is governed by War status (F9 -> Rivals -> Declare war); off: no friendly fire in Together stages",
      0, 0, 1, Scope::Live, nullptr, false},
     {"all.max_players", "All stages", "Players who can join",
      "how many players the session takes, the host counted (2 to 4); a player over it is told the session is full",
      4, 2, 4, Scope::Live, nullptr, false},
-    {"all.party_difficulty", "All stages", "Difficulty for 3-4 players",
-     "how hard the NPCs fight: at 150 % an NPC takes 1.5 times the hits to fall and its hits on players deal 1.5 times the damage; auto: +25 % per player over two (3 players 125 %, 4 players 150 %); 100 %: as in a solo game",
-     kPartyDifficultyDefault, 0, 4, Scope::Session, nullptr, false, party::kChoiceNames},
+    {"all.party_difficulty", "All stages", "Party difficulty (Creature-Space & GA)",
+     "scales NPC fights in Together Creature, Tribe, Civilization, Space & Galactic Adventures (off in Cell and Rivals): at 150 % an NPC takes 1.5 times the hits to fall and its hits on players deal 1.5 times the damage; auto: +25 % per player over two (3 players 125 %, 4 players 150 %); 100 %: as in a solo game",
+     kPartyDifficultyDefault, 0, 4, Scope::Session, nullptr, true, party::kChoiceNames},
     {"all.late_join", "All stages", "Joining after the start",
      "on: a player can join while the host plays its world; off: only in the galaxy menu (a player who lost the connection may come back)",
      1, 0, 1, Scope::Live, nullptr, false},
     {"cell.knockout", "Cell", "Knock-out instead of death",
      "on: a lethal hit next to a partner knocks the cell out, a partner revives it within 10 s; off: the cell dies as in a solo game",
-     1, 0, 1, Scope::Session, nullptr, false},
+     1, 0, 1, Scope::Session, nullptr, true},
     {"cell.respawn_small", "Cell", "Respawn next to the partner",
      "on: a knocked-out cell nobody revived respawns next to the partner as a small cell; off: it dies as in a solo game",
-     1, 0, 1, Scope::Session, nullptr, false},
+     1, 0, 1, Scope::Session, nullptr, true},
     {"cell.lineage_cells", "Cell", "Old cells as wild species",
      "on: about one in six wild creatures of a fitting diet takes the look of a player's old cell (the host's own, and a guest's only when it ticks its box in the co-op window); off: only the game's own species",
      kLineageCellsDefault, 0, 1, Scope::Session, nullptr, false},
     {"core.switch_vote", "Cell", "Vote before the Creature stage",
      "on: the host's switch from Cell to Creature waits for a vote of everybody; off: the stage starts at once",
-     1, 0, 1, Scope::Session, nullptr, false},
+     1, 0, 1, Scope::Session, nullptr, true},
     {"creature.mode", "Creature", "Creature",
      "own: every player plays its own creature and evolves it; host: everybody plays the host's creature, only the host evolves it (the partners get no editor)",
      0, 0, 1, Scope::Session, nullptr, false, "own|host"},
@@ -166,40 +166,40 @@ inline const Def kDefs[kCount] = {
      1, 0, 1, Scope::Session, nullptr, false},
     {"tribe.pincer", "Tribe", "Pincer bonus",
      "on: members of two players hitting the same tribe within 10 s deal +50 % damage; off: no bonus",
-     1, 0, 1, Scope::Session, nullptr, false},
+     1, 0, 1, Scope::Session, nullptr, true},
     {"tribe.chief_aura", "Tribe", "Chief aura",
      "on: members near their own chief hit +20 %, a chief about to fall next to a partner's member keeps 30 % health; off: no aura",
-     1, 0, 1, Scope::Session, nullptr, false},
+     1, 0, 1, Scope::Session, nullptr, true},
     {"tribe.duet", "Tribe", "Duet",
      "on: performances of two players' members for the same village fill its mini-game faster; off: as in a solo game",
-     1, 0, 1, Scope::Session, nullptr, false},
+     1, 0, 1, Scope::Session, nullptr, true},
     {"tribe.epic", "Tribe", "Epic creature event",
      "on: now and then an epic creature comes to the village (80 food when killed together); off: no co-op epic",
-     1, 0, 1, Scope::Session, nullptr, false},
+     1, 0, 1, Scope::Session, nullptr, true},
     {"civ.roles", "Civilization", "Roles",
      "on: every player governs with a role (military, economic, religious) and its bonus; off: no roles, no bonuses",
-     1, 0, 1, Scope::Session, nullptr, false},
+     1, 0, 1, Scope::Session, nullptr, true},
     {"civ.joint_siege", "Civilization", "Joint siege bonus",
      "on: a city attacked by two players' vehicles is captured 50 % faster; off: no bonus",
-     1, 0, 1, Scope::Session, nullptr, false},
+     1, 0, 1, Scope::Session, nullptr, true},
     {"civ.superweapon_vote", "Civilization", "Superweapons need a vote",
      "on: in Together mode firing a superweapon requires a vote of everybody; off: it fires at once (never requires a vote in Rivals mode)",
-     1, 0, 1, Scope::Session, nullptr, false},
+     1, 0, 1, Scope::Session, nullptr, true},
     {"civ.own_money", "Civilization", "Own money",
      "on: every player has its own money: each pays its own purchases, the cities' income goes to their owners, and a player new to the world gets an equal part of the host's money; off: one shared treasury",
      kCivOwnMoneyDefault, 0, 1, Scope::Session, nullptr, false},
     {"space.disable", "Space", "Disabled, not destroyed",
      "on: a destroyed ship next to a partner is only disabled for 20 s and the partner repairs it; off: it is destroyed as in a solo game",
-     1, 0, 1, Scope::Session, nullptr, false},
+     1, 0, 1, Scope::Session, nullptr, true},
     {"space.trade", "Space", "Trade and gifts",
      "on: players can give each other ship tools and trade spice via F9 -> Space; off: no trade between players",
      1, 0, 1, Scope::Session, nullptr, false},
     {"space.contracts", "Space", "Co-op contracts",
      "on: periodic co-op contracts appear in Space (pirate armadas, joint star exploration; disabled in Rivals mode); off: no co-op contracts",
-     1, 0, 1, Scope::Session, nullptr, false},
+     1, 0, 1, Scope::Session, nullptr, true},
     {"space.diplomacy", "Space", "Shared diplomacy",
      "on: wars, alliances, and relations with NPC empires are shared across all players; off: every player has its own independent diplomacy",
-     1, 0, 1, Scope::Session, nullptr, false},
+     1, 0, 1, Scope::Session, nullptr, true},
     {"space.allies", "Space", "Partners as allies",
      "on: partners' colonies appear in your galaxy as an allied empire you can visit and trade with; off: partner colonies are not mirrored as an empire",
      1, 0, 1, Scope::Session, nullptr, false},
@@ -492,43 +492,39 @@ inline std::string diff_text(const Values& v, const Values& defaults)
     return s;
 }
 
-// BUG-1558: Mode preset value for Rivals mode. Returns >= 0 for settings managed by the Rivals vs Together preset,
-// or -1 for user/lobby settings preserved across mode switches (max players, autosave, name tags, etc.).
+// BUG-1558 / BUG-1817 (GD-01, GD-02, GD-65): Mode preset value for Rivals mode. Returns >= 0 for settings managed
+// by the Rivals vs Together preset, or -1 for settings preserved across mode switches.
+// - kSpaceAllies and kSpaceFinale stay enabled in Rivals (rival colony mirrors + Galactic Core victory, GD-01).
+// - kFriendlyFire stays 0: Rivals PvP obeys War status, never forcing FF=ON in mixed Together stages (GD-02).
+// - Together-only co-op bonus keys marked off_in_rivals are suppressed dynamically per stage by settings::get(),
+//   so switching to All rivals and customizing 1-2 stages to Together preserves all Together co-op features (GD-65).
 inline int rivals_preset_value(Id id)
 {
     switch (id) {
-    case kFriendlyFire:
     case kCivOwnMoney:
     case kSpaceRivals:
         return 1;
-    case kDnaPace:
-    case kPartyDifficulty:
+    case kFriendlyFire:
     case kCreatureMode:
-    case kSwitchVote:
-    case kCellRegen:
-    case kCellKnockout:
-    case kCellRespawn:
-    case kPackRescue:
-    case kRevive:
-    case kPackHeal:
-    case kJointHunt:
-    case kTribePincer:
-    case kTribeAura:
-    case kTribeDuet:
-    case kTribeEpic:
-    case kCivRoles:
-    case kCivSiege:
-    case kCivSwVote:
-    case kSpaceDisable:
-    case kSpaceContracts:
-    case kSpaceDiplomacy:
-    case kSpaceAllies:
-    case kSpaceFinale:
         return 0;
     default:
         return -1;
     }
 }
+
+// GD-65 (BUG-1817): query whether a setting is dynamically suppressed while a Rivals stage is active
+// (so F9 Settings can display "(off in Rivals)" badges without permanently zeroing Together stages).
+inline bool is_off_in_rivals(Id id)
+{
+    return id >= 0 && id < kCount && kDefs[id].off_in_rivals;
+}
+
+inline bool suppressed_in_rivals(Id id, bool rivals_active)
+{
+    return rivals_active && is_off_in_rivals(id);
+}
+
+bool suppressed_in_rivals(Id id);
 
 // BUG-1558: Apply the Rivals (rivals_mode == true) or Together (rivals_mode == false) default preset to `cur`.
 // Together restores preset-managed keys to `together_defaults` (built-in + coop.ini overrides).

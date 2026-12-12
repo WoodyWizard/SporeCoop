@@ -21,6 +21,9 @@ namespace adv_editor {
 constexpr double kLeaseTtlSec = 5.0;               // s: automatic lease expiry after inactivity
 constexpr double kDragLeaseReleaseSettleSec = 0.25; // s: release drag lease shortly after final flushed transform
 constexpr double kDragPreviewPeriodSec = 0.1;    // s: 10 Hz unreliable live drag preview rate
+constexpr double kSelectionLeaseRenewSec = 2.0;  // s: soft selection lease renew interval
+constexpr double kSelectionConflictNoticeSec = 2.5; // s: throttle peer-leased selection notice
+constexpr size_t kMaxLeasesPerPlayer = 16;       // max concurrent active leases per player (BUG-1816 GD-50)
 constexpr size_t kMaxUndoPerPlayer = 128;        // gestures per player
 constexpr size_t kMaxOpHistory = 512;            // recent applied ops retained for delta catch-up
 constexpr uint8_t kNoOwner = 0xFF;
@@ -158,19 +161,45 @@ struct LeaseTable {
         return (uint32_t)std::clamp(rem, 250.0, (double)wire::adv_editor::kMaxLeaseTtlMs);
     }
 
-    // Attempts to acquire or renew lease on `uid` for `actor`. On conflict, writes current holder to `out_holder`.
-    bool acquire_or_renew(uint32_t uid, uint8_t actor, double now, double ttl_sec = kLeaseTtlSec,
-                          uint8_t* out_holder = nullptr)
+    size_t count_for_player(uint8_t actor, double now) const
     {
+        size_t n = 0;
+        for (const auto& [uid, e] : leases)
+            if (e.owner == actor && e.expires_at > now)
+                n++;
+        return n;
+    }
+
+    // Attempts to acquire or renew lease on `uid` for `actor` (BUG-1816 GD-50: enforces kMaxLeasesPerPlayer
+    // and supports Editor Leader preemption when `allow_preempt == true`).
+    // On failure: `out_holder` receives the conflicting owner (or kNoOwner when per-player cap is reached).
+    bool acquire_or_renew(uint32_t uid, uint8_t actor, double now, double ttl_sec = kLeaseTtlSec,
+                          uint8_t* out_holder = nullptr, bool allow_preempt = false,
+                          uint8_t* out_preempted = nullptr)
+    {
+        if (out_preempted)
+            *out_preempted = kNoOwner;
         if (uid == 0 || actor == kNoOwner)
             return false;
         double clamped_ttl = std::clamp(ttl_sec, 0.25, (double)wire::adv_editor::kMaxLeaseTtlMs / 1000.0);
         auto it = leases.find(uid);
+        bool already_held_by_actor = (it != leases.end() && it->second.expires_at > now && it->second.owner == actor);
+        uint8_t existing_other = kNoOwner;
         if (it != leases.end() && it->second.expires_at > now && it->second.owner != actor) {
+            if (!allow_preempt) {
+                if (out_holder)
+                    *out_holder = it->second.owner;
+                return false;
+            }
+            existing_other = it->second.owner;
+        }
+        if (!already_held_by_actor && count_for_player(actor, now) >= kMaxLeasesPerPlayer) {
             if (out_holder)
-                *out_holder = it->second.owner;
+                *out_holder = kNoOwner;
             return false;
         }
+        if (out_preempted)
+            *out_preempted = existing_other;
         leases[uid] = {actor, now + clamped_ttl};
         if (out_holder)
             *out_holder = actor;
@@ -295,6 +324,127 @@ struct DragLeaseTracker {
     }
 };
 
+struct DeferredRemoteBlob {
+    uint32_t session_id = 0;
+    uint8_t blob_kind = 0;
+    uint8_t actor_id = kNoOwner;
+    std::vector<uint8_t> bytes;
+};
+
+// Defers incoming remote BLOB_RESOURCE / BLOB_TERRAFORM reloads while the local player holds an active drag lease
+// (keeping only the latest blob per kind) and flushes them right after drag release (BUG-1816 GD-49).
+struct DeferredBlobQueue {
+    std::map<uint8_t, DeferredRemoteBlob> by_kind;
+
+    void clear() { by_kind.clear(); }
+    bool empty() const { return by_kind.empty(); }
+    size_t size() const { return by_kind.size(); }
+
+    void enqueue(uint32_t session_id, uint8_t blob_kind, uint8_t actor_id, std::vector<uint8_t> bytes)
+    {
+        if (bytes.empty() || blob_kind == 0)
+            return;
+        DeferredRemoteBlob b;
+        b.session_id = session_id;
+        b.blob_kind = blob_kind;
+        b.actor_id = actor_id;
+        b.bytes = std::move(bytes);
+        by_kind[blob_kind] = std::move(b);
+    }
+
+    std::vector<DeferredRemoteBlob> take_ready(bool has_active_drag)
+    {
+        std::vector<DeferredRemoteBlob> out;
+        if (has_active_drag || by_kind.empty())
+            return out;
+        out.reserve(by_kind.size());
+        for (auto& [k, b] : by_kind)
+            out.push_back(std::move(b));
+        by_kind.clear();
+        return out;
+    }
+};
+
+// Leader-gated Test Play policy (BUG-1816 GD-64): only the Editor Leader transitions the group to Test Play;
+// Guests clicking Test Play notify the Leader instead of yanking teammates out of active edits.
+enum class TestPlayAction : uint8_t {
+    Ignore = 0,
+    LeaderBroadcastAndEnter = 1,
+    GuestNotifyLeader = 2,
+    LeaderShowGuestRequest = 3,
+    FollowerEnterFromLeader = 4,
+};
+
+inline TestPlayAction decide_test_play_local(bool is_leader)
+{
+    return is_leader ? TestPlayAction::LeaderBroadcastAndEnter : TestPlayAction::GuestNotifyLeader;
+}
+
+inline TestPlayAction decide_test_play_remote(bool local_is_leader, bool from_leader)
+{
+    if (local_is_leader)
+        return from_leader ? TestPlayAction::Ignore : TestPlayAction::LeaderShowGuestRequest;
+    return from_leader ? TestPlayAction::FollowerEnterFromLeader : TestPlayAction::Ignore;
+}
+
+struct SelectionLeaseStep {
+    uint32_t release_uid = 0;
+    uint32_t acquire_uid = 0;
+    bool notify_conflict = false;
+    uint8_t conflict_holder = kNoOwner;
+};
+
+// Tracks local marker/inspector selection to acquire soft leases on selection, release on deselect
+// (without dropping active drag leases), and throttle conflict notices on peer-leased markers (BUG-1816 GD-64).
+struct SelectionLeaseTracker {
+    uint32_t selected_uid = 0;
+    double last_renew_at = -1e9;
+    uint32_t last_conflict_uid = 0;
+    double last_conflict_notice_at = -1e9;
+
+    void clear()
+    {
+        selected_uid = 0;
+        last_renew_at = -1e9;
+        last_conflict_uid = 0;
+        last_conflict_notice_at = -1e9;
+    }
+
+    SelectionLeaseStep update(uint32_t cur_uid, uint8_t me, const LeaseTable& lt, const DragLeaseTracker& drags,
+                              double now, double renew_sec = kSelectionLeaseRenewSec,
+                              double notice_throttle_sec = kSelectionConflictNoticeSec)
+    {
+        SelectionLeaseStep step;
+        if (cur_uid != selected_uid) {
+            if (selected_uid != 0 && !drags.contains(selected_uid) && lt.holder_of(selected_uid, now) == me)
+                step.release_uid = selected_uid;
+            selected_uid = cur_uid;
+            last_renew_at = -1e9;
+            if (cur_uid == 0)
+                last_conflict_uid = 0;
+        }
+        if (cur_uid == 0)
+            return step;
+
+        uint8_t holder = lt.holder_of(cur_uid, now);
+        if (holder != kNoOwner && holder != me) {
+            if (cur_uid != last_conflict_uid || (now - last_conflict_notice_at) >= notice_throttle_sec) {
+                step.notify_conflict = true;
+                step.conflict_holder = holder;
+                last_conflict_uid = cur_uid;
+                last_conflict_notice_at = now;
+            }
+            return step;
+        }
+
+        if (holder != me || (now - last_renew_at) >= renew_sec) {
+            step.acquire_uid = cur_uid;
+            last_renew_at = now;
+        }
+        return step;
+    }
+};
+
 enum class UndoRoute : uint8_t {
     None = 0,
     Native = 1,
@@ -302,21 +452,35 @@ enum class UndoRoute : uint8_t {
 };
 
 // Routes Ctrl+Z / Ctrl+Y between the shared Adventure Editor op log and Spore's native ScenarioEditHistory
-// so native-only edits (terrain, atmosphere, goals, cast/marker properties) remain undoable with Ctrl+Z.
+// so native-only edits (terrain, atmosphere, goals, cast/marker properties) remain undoable with Ctrl+Z,
+// while blocking stale native Ctrl+Z / Ctrl+Y that would silently overwrite newer remote commits (BUG-1816 GD-50).
 struct UndoRouter {
     static constexpr size_t kMaxEntries = 256;
 
     std::vector<UndoRoute> undo_stack;
     std::vector<UndoRoute> redo_stack;
+    std::vector<uint32_t> undo_revs;
+    std::vector<uint32_t> redo_revs;
     bool pending_synced_gesture = false;
     bool had_synced_commit = false;
+    uint32_t last_remote_rev = 0;
 
     void clear()
     {
         undo_stack.clear();
         redo_stack.clear();
+        undo_revs.clear();
+        redo_revs.clear();
         pending_synced_gesture = false;
         had_synced_commit = false;
+        last_remote_rev = 0;
+    }
+
+    // Records a remote teammate commit revision so older Native Undo/Redo snapshots are refused safely.
+    void note_remote_commit(uint32_t rev)
+    {
+        if (rev > last_remote_rev)
+            last_remote_rev = rev;
     }
 
     // Called when any synced edit hook fires (Create/Clone/Delete/Transform marker, Add/Delete Act, SetCaptain).
@@ -324,32 +488,90 @@ struct UndoRouter {
 
     // Called from h_CommitHistory after flushing dirty transforms.
     // Records whether this history commit belonged to a synced op or a native-only edit.
-    UndoRoute on_commit_history()
+    UndoRoute on_commit_history(uint32_t cur_remote_rev = 0)
     {
         UndoRoute kind = pending_synced_gesture ? UndoRoute::Synced : UndoRoute::Native;
         pending_synced_gesture = false;
         if (kind == UndoRoute::Synced)
             had_synced_commit = true;
-        push_undo(kind);
+        push_undo(kind, std::max(cur_remote_rev, last_remote_rev));
         return kind;
     }
 
     // Called when a native-only history commit happens outside ScenarioData_CommitHistory
     // (e.g. ScenarioTerraform_CommitHistory 0x00F34400 writes directly to cScenarioEditHistory, BUG-1739).
-    void on_native_commit()
+    void on_native_commit(uint32_t cur_remote_rev = 0)
     {
         pending_synced_gesture = false;
-        push_undo(UndoRoute::Native);
+        push_undo(UndoRoute::Native, std::max(cur_remote_rev, last_remote_rev));
     }
 
     // Called when a synced op is submitted outside CommitHistory (e.g. console command)
     // so top-of-stack reflects the synced op without misclassifying a subsequent native CommitHistory.
-    void on_synced_op_committed_directly()
+    void on_synced_op_committed_directly(uint32_t cur_remote_rev = 0)
     {
         had_synced_commit = true;
         if (pending_synced_gesture)
             return;
-        push_undo(UndoRoute::Synced);
+        push_undo(UndoRoute::Synced, std::max(cur_remote_rev, last_remote_rev));
+    }
+
+    // True when executing UndoRoute::Native would revert past a newer remote teammate commit.
+    bool is_native_undo_blocked() const
+    {
+        for (size_t i = undo_stack.size(); i-- > 0;) {
+            if (undo_stack[i] == UndoRoute::Native) {
+                uint32_t rev = i < undo_revs.size() ? undo_revs[i] : 0u;
+                return rev < last_remote_rev;
+            }
+        }
+        return last_remote_rev > 0;
+    }
+
+    bool is_native_redo_blocked() const
+    {
+        for (size_t i = redo_stack.size(); i-- > 0;) {
+            if (redo_stack[i] == UndoRoute::Native) {
+                uint32_t rev = i < redo_revs.size() ? redo_revs[i] : 0u;
+                return rev < last_remote_rev;
+            }
+        }
+        return last_remote_rev > 0;
+    }
+
+    // Discards the blocked top Native Undo entry without pushing to Redo so underlying Synced Undos stay reachable.
+    bool discard_blocked_native_undo()
+    {
+        for (size_t i = undo_stack.size(); i-- > 0;) {
+            if (undo_stack[i] == UndoRoute::Native) {
+                uint32_t rev = i < undo_revs.size() ? undo_revs[i] : 0u;
+                if (rev < last_remote_rev) {
+                    undo_stack.erase(undo_stack.begin() + (ptrdiff_t)i);
+                    if (i < undo_revs.size())
+                        undo_revs.erase(undo_revs.begin() + (ptrdiff_t)i);
+                    return true;
+                }
+                return false;
+            }
+        }
+        return false;
+    }
+
+    bool discard_blocked_native_redo()
+    {
+        for (size_t i = redo_stack.size(); i-- > 0;) {
+            if (redo_stack[i] == UndoRoute::Native) {
+                uint32_t rev = i < redo_revs.size() ? redo_revs[i] : 0u;
+                if (rev < last_remote_rev) {
+                    redo_stack.erase(redo_stack.begin() + (ptrdiff_t)i);
+                    if (i < redo_revs.size())
+                        redo_revs.erase(redo_revs.begin() + (ptrdiff_t)i);
+                    return true;
+                }
+                return false;
+            }
+        }
+        return false;
     }
 
     // Decides which backend should handle CanUndo / Undo without mutating the stacks.
@@ -401,14 +623,17 @@ struct UndoRouter {
             return;
         if (route == UndoRoute::Synced && pending_synced_gesture) {
             pending_synced_gesture = false;
-            push_redo(UndoRoute::Synced);
+            push_redo(UndoRoute::Synced, last_remote_rev);
             return;
         }
         while (!undo_stack.empty() && undo_stack.back() != route)
-            undo_stack.pop_back();
-        if (!undo_stack.empty())
-            undo_stack.pop_back();
-        push_redo(route);
+            pop_undo_back();
+        uint32_t rev = last_remote_rev;
+        if (!undo_stack.empty()) {
+            rev = !undo_revs.empty() ? undo_revs.back() : last_remote_rev;
+            pop_undo_back();
+        }
+        push_redo(route, rev);
     }
 
     // Commits a Redo transition on the router stack after deciding the route.
@@ -417,55 +642,104 @@ struct UndoRouter {
         if (route == UndoRoute::None)
             return;
         while (!redo_stack.empty() && redo_stack.back() != route)
-            redo_stack.pop_back();
-        if (!redo_stack.empty())
-            redo_stack.pop_back();
-        if (undo_stack.size() >= kMaxEntries)
+            pop_redo_back();
+        uint32_t rev = last_remote_rev;
+        if (!redo_stack.empty()) {
+            rev = !redo_revs.empty() ? redo_revs.back() : last_remote_rev;
+            pop_redo_back();
+        }
+        if (undo_stack.size() >= kMaxEntries) {
             undo_stack.erase(undo_stack.begin());
+            if (!undo_revs.empty())
+                undo_revs.erase(undo_revs.begin());
+        }
         undo_stack.push_back(route);
+        undo_revs.push_back(rev);
     }
 
     // Reverts a consumed Synced Undo/Redo if the host rejected the guest's OP_UNDO / OP_REDO.
     void rollback_undo()
     {
         if (!redo_stack.empty() && redo_stack.back() == UndoRoute::Synced) {
-            redo_stack.pop_back();
-            if (undo_stack.size() >= kMaxEntries)
+            uint32_t rev = !redo_revs.empty() ? redo_revs.back() : last_remote_rev;
+            pop_redo_back();
+            if (undo_stack.size() >= kMaxEntries) {
                 undo_stack.erase(undo_stack.begin());
+                if (!undo_revs.empty())
+                    undo_revs.erase(undo_revs.begin());
+            }
             undo_stack.push_back(UndoRoute::Synced);
+            undo_revs.push_back(rev);
         }
     }
 
     void rollback_redo()
     {
         if (!undo_stack.empty() && undo_stack.back() == UndoRoute::Synced) {
-            undo_stack.pop_back();
-            push_redo(UndoRoute::Synced);
+            uint32_t rev = !undo_revs.empty() ? undo_revs.back() : last_remote_rev;
+            pop_undo_back();
+            push_redo(UndoRoute::Synced, rev);
         }
     }
 
   private:
-    void push_undo(UndoRoute r)
+    void pop_undo_back()
     {
-        if (undo_stack.size() >= kMaxEntries)
-            undo_stack.erase(undo_stack.begin());
-        undo_stack.push_back(r);
-        redo_stack.clear();
+        if (!undo_stack.empty())
+            undo_stack.pop_back();
+        if (!undo_revs.empty())
+            undo_revs.pop_back();
     }
 
-    void push_redo(UndoRoute r)
+    void pop_redo_back()
     {
-        if (redo_stack.size() >= kMaxEntries)
+        if (!redo_stack.empty())
+            redo_stack.pop_back();
+        if (!redo_revs.empty())
+            redo_revs.pop_back();
+    }
+
+    void push_undo(UndoRoute r, uint32_t rev)
+    {
+        if (undo_stack.size() >= kMaxEntries) {
+            undo_stack.erase(undo_stack.begin());
+            if (!undo_revs.empty())
+                undo_revs.erase(undo_revs.begin());
+        }
+        undo_stack.push_back(r);
+        undo_revs.push_back(rev);
+        redo_stack.clear();
+        redo_revs.clear();
+    }
+
+    void push_redo(UndoRoute r, uint32_t rev)
+    {
+        if (redo_stack.size() >= kMaxEntries) {
             redo_stack.erase(redo_stack.begin());
+            if (!redo_revs.empty())
+                redo_revs.erase(redo_revs.begin());
+        }
         redo_stack.push_back(r);
+        redo_revs.push_back(rev);
     }
 };
 
 // ---------------------------------------------------------------- Per-Player Undo/Redo & Host Authority
 
+// Preserves marker act assignments, current_act, and optional pre-delete cScenarioResource blob
+// so Undoing OP_DELETE_ACT restores act metadata, goals, and marker act bindings losslessly (BUG-1816 GD-50).
+struct DeletedActSnapshot {
+    bool valid = false;
+    uint8_t act_index = 0;
+    uint8_t prev_current_act = 0;
+    std::vector<std::pair<uint32_t, uint8_t>> marker_acts;
+    std::vector<uint8_t> resource_blob;
+};
+
 struct GestureEntry {
     wire::adv_editor::OpData forward;
     wire::adv_editor::OpData inverse;
+    DeletedActSnapshot deleted_act;
 };
 
 struct PlayerHistory {
@@ -487,6 +761,12 @@ struct HostEditor {
     std::unordered_map<uint8_t, PlayerHistory> history;
     std::vector<wire::adv_editor::OpApplied> op_log;
     uint32_t next_uid = 1;
+    uint8_t leader_id = 0;
+
+    static bool is_leader_only_op(uint8_t kind)
+    {
+        return kind == wire::adv_editor::OP_DELETE_ACT || kind == wire::adv_editor::OP_SET_CAPTAIN;
+    }
 
     void reset()
     {
@@ -495,12 +775,15 @@ struct HostEditor {
         history.clear();
         op_log.clear();
         next_uid = 1;
+        leader_id = 0;
     }
 
     void start_session(const wire::Key3& draft_key, uint32_t session_id, uint8_t num_acts, uint8_t current_act,
-                       const wire::Key3& captain_key, const std::vector<wire::adv_editor::MarkerRec>& initial_markers)
+                       const wire::Key3& captain_key, const std::vector<wire::adv_editor::MarkerRec>& initial_markers,
+                       uint8_t leader = 0)
     {
         reset();
+        leader_id = leader;
         state.draft_key = draft_key;
         state.session_id = session_id ? session_id : 1u;
         state.rev = 0;
@@ -612,12 +895,18 @@ struct HostEditor {
     }
 
     // Validates and applies `req` on behalf of `actor`. Handles normal ops and per-player OP_UNDO/OP_REDO.
+    // BUG-1816 (GD-50): Restricts OP_DELETE_ACT & OP_SET_CAPTAIN to `leader_id` and preserves deleted-act
+    // metadata + optional pre-delete cScenarioResource blob for lossless Undo.
     bool apply_op(uint8_t actor, uint32_t client_op_id, const wire::adv_editor::OpData& req, double now,
-                  wire::adv_editor::OpApplied& out_applied, wire::adv_editor::OpReject& out_reject)
+                  wire::adv_editor::OpApplied& out_applied, wire::adv_editor::OpReject& out_reject,
+                  const std::vector<uint8_t>* pre_delete_blob = nullptr,
+                  std::vector<uint8_t>* out_restore_blob = nullptr)
     {
         using namespace wire::adv_editor;
         out_applied = {};
         out_reject = {{state.draft_key, state.session_id}, client_op_id, REJECT_NONE, kNoOwner, req.uid};
+        if (out_restore_blob)
+            out_restore_blob->clear();
         if (!active()) {
             out_reject.reason = REJECT_INVALID;
             return false;
@@ -625,10 +914,12 @@ struct HostEditor {
         leases.expire(now);
 
         if (req.kind == OP_UNDO || req.kind == OP_REDO)
-            return apply_undo_redo(actor, client_op_id, req.kind == OP_UNDO, now, out_applied, out_reject);
+            return apply_undo_redo(actor, client_op_id, req.kind == OP_UNDO, now, out_applied, out_reject,
+                                   out_restore_blob);
 
         OpData concrete = req;
         OpData inverse = {};
+        DeletedActSnapshot del_snap;
         switch (req.kind) {
         case OP_CREATE_MARKER: {
             if (state.markers.size() >= kMaxMarkers) {
@@ -703,15 +994,27 @@ struct HostEditor {
             break;
         }
         case OP_DELETE_ACT: {
-            if (state.num_acts <= 1 || req.act >= state.num_acts) {
+            if (actor != leader_id || state.num_acts <= 1 || req.act >= state.num_acts) {
                 out_reject.reason = REJECT_INVALID;
                 return false;
             }
+            del_snap.valid = true;
+            del_snap.act_index = req.act;
+            del_snap.prev_current_act = state.current_act;
+            del_snap.marker_acts.reserve(state.markers.size());
+            for (const auto& [uid, m] : state.markers)
+                del_snap.marker_acts.push_back({uid, m.act});
+            if (pre_delete_blob && !pre_delete_blob->empty())
+                del_snap.resource_blob = *pre_delete_blob;
             inverse.kind = OP_ADD_ACT;
             inverse.act = req.act == 0 ? 1 : req.act;
             break;
         }
         case OP_SET_CAPTAIN: {
+            if (actor != leader_id) {
+                out_reject.reason = REJECT_INVALID;
+                return false;
+            }
             inverse.kind = OP_SET_CAPTAIN;
             inverse.key = state.captain_key;
             break;
@@ -725,14 +1028,15 @@ struct HostEditor {
             out_reject.reason = REJECT_INVALID;
             return false;
         }
-        history[actor].push_gesture({concrete, inverse});
+        history[actor].push_gesture({concrete, inverse, std::move(del_snap)});
         record_applied(actor, client_op_id, 0, concrete, out_applied);
         return true;
     }
 
   private:
     bool apply_undo_redo(uint8_t actor, uint32_t client_op_id, bool is_undo, double now,
-                         wire::adv_editor::OpApplied& out_applied, wire::adv_editor::OpReject& out_reject)
+                         wire::adv_editor::OpApplied& out_applied, wire::adv_editor::OpReject& out_reject,
+                         std::vector<uint8_t>* out_restore_blob = nullptr)
     {
         using namespace wire::adv_editor;
         auto& ph = history[actor];
@@ -773,10 +1077,22 @@ struct HostEditor {
             out_reject.reason = REJECT_INVALID;
             return false;
         }
+        if (is_undo && g.forward.kind == OP_DELETE_ACT && g.deleted_act.valid) {
+            if (state.num_acts > 0) {
+                state.current_act = std::min<uint8_t>(g.deleted_act.prev_current_act, (uint8_t)(state.num_acts - 1));
+                for (const auto& [uid, orig_act] : g.deleted_act.marker_acts) {
+                    auto mit = state.markers.find(uid);
+                    if (mit != state.markers.end() && orig_act < state.num_acts)
+                        mit->second.act = orig_act;
+                }
+            }
+            if (out_restore_blob && !g.deleted_act.resource_blob.empty())
+                *out_restore_blob = g.deleted_act.resource_blob;
+        }
         src.pop_back();
         if (dst.size() >= kMaxUndoPerPlayer)
             dst.erase(dst.begin());
-        dst.push_back(g);
+        dst.push_back(std::move(g));
         record_applied(actor, client_op_id, is_undo ? kAppliedFlagFromUndo : kAppliedFlagFromRedo, target, out_applied);
         return true;
     }

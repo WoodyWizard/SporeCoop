@@ -29,6 +29,7 @@
 #include "savestrip.h"
 #include "space_allies.h"
 #include "space_ext.h"
+#include "space_rivals.h"
 #include "wire/space_ufo.h"
 
 using skg::thiscall;
@@ -2003,6 +2004,72 @@ static void apply_pending_escorts(void*)
     }
 }
 
+// GD-46 (BUG-1814): Cap per-player posse escort count in Space Together (3 for 2p, 2 for 3-4p).
+static double g_posse_cap_last = -100.0;
+static double g_posse_cap_notice_at = -100.0;
+static bool g_posse_cap_queued = false;
+static uint32_t g_posse_cap_epoch = 0;
+
+static int current_posse_cap()
+{
+    if (!C.sess || !C.sess->connected())
+        return 0;
+    bool riv = spaceext::rivals() || spacerivals::active() || spacerivals::stage_rivals_wanted();
+    return squadron_logic::max_posse_per_player(riv, (int)C.sess->players().size());
+}
+
+static void enforce_posse_cap_task(void*)
+{
+    g_posse_cap_queued = false;
+    if (!g_ok || !in_space() || !C.sess || !C.sess->connected() || spaceext::world_epoch() != g_posse_cap_epoch)
+        return;
+    int cap = current_posse_cap();
+    if (cap <= 0)
+        return;
+    std::vector<void*> own;
+    for (void* u : all_ufos())
+        if (is_own_posse(u) && F<int>(u, kState) != 2)
+            own.push_back(u);
+    if ((int)own.size() <= cap)
+        return;
+    std::sort(own.begin(), own.end(),
+              [](void* a, void* b) { return game::object_serial(a) < game::object_serial(b); });
+    int removed = 0;
+    for (size_t i = (size_t)cap; i < own.size(); i++) {
+        destroy_mirror(own[i], false);
+        removed++;
+    }
+    if (removed > 0 && H) {
+        double now = H->time_seconds();
+        if (now - g_posse_cap_notice_at >= 30.0) {
+            g_posse_cap_notice_at = now;
+            spaceext::notice(spaceext::tr("Co-op fleet limit: max ", "Лимит флота co-op: максимум ") +
+                             std::to_string(cap) +
+                             spaceext::tr(" ally ships per player", " кораблей союзников на игрока"));
+        }
+    }
+}
+
+static void posse_cap_tick(double now)
+{
+    if (now - g_posse_cap_last < 1.0 || g_posse_cap_queued || !H)
+        return;
+    g_posse_cap_last = now;
+    int cap = current_posse_cap();
+    if (cap <= 0)
+        return;
+    int count = 0;
+    for (void* u : all_ufos())
+        if (is_own_posse(u) && F<int>(u, kState) != 2)
+            if (++count > cap)
+                break;
+    if (count > cap) {
+        g_posse_cap_epoch = spaceext::world_epoch();
+        g_posse_cap_queued = true;
+        H->run_outside_frame(enforce_posse_cap_task, nullptr);
+    }
+}
+
 static void escort_tick(double now)
 {
     if (!g_escort_sync_fix || !in_space() || !C.sess || !C.sess->connected())
@@ -2063,9 +2130,11 @@ static void escort_tick(double now)
         g_escort_sent_nonempty = false;
         return;
     }
+    int cap = current_posse_cap();
+    size_t max_esc = cap > 0 ? (size_t)cap : 8u;
     std::vector<void*> escorts;
     for (void* u : all_ufos())
-        if (is_own_posse(u) && F<int>(u, kState) != 2 && escorts.size() < 8)
+        if (is_own_posse(u) && F<int>(u, kState) != 2 && escorts.size() < max_esc)
             escorts.push_back(u);
     std::unordered_set<uint32_t> alive_serials;
     for (void* u : escorts)
@@ -2215,6 +2284,7 @@ void tick(double now)
             g_ship_shots_in.clear();
     }
     escort_tick(now); // BUG-1645: guest allied escort fleet sync
+    posse_cap_tick(now); // GD-46: Space Together per-player posse cap
 }
 
 // a partner's hit on one of this game's (the leader's) NPC ships: MSG_UFO_HIT on the host, K_HIT on a guest leader
@@ -2438,6 +2508,8 @@ void on_session_end()
     g_stale_puppet = nullptr;
     modes::space_retired_clear("session end");
     g_cycle_ids.clear();
+    g_posse_cap_queued = false;
+    g_posse_cap_epoch = 0;
     g_rx.reset(); // (its counters stay)
     g_drop_left = 0;
     // BUG-1288: the mirrors of a guest leader went above with the host's, wherever this game is (an editor too: the
@@ -2468,6 +2540,8 @@ static void on_world_change()
     g_stale_puppet = nullptr;
     modes::space_retired_clear("world change");
     g_cycle_ids.clear();
+    g_posse_cap_queued = false;
+    g_posse_cap_epoch = 0;
     g_rx.reset();
     g_drop_left = 0;
     g_role = squadron_logic::FleetRole::None;

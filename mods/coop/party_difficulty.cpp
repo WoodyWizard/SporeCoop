@@ -29,17 +29,23 @@ static double g_dealt_player = 0, g_game_player = 0;
 
 int percent_now()
 {
-    if (!g_fix || !S || S->role() != net::Role::Host || !S->connected())
+    if (!g_fix || !S || !S->connected())
+        return 100;
+    const uint32_t m = game::mode_id();
+    const int players = (int)S->players().size();
+    const bool is_host = S->role() == net::Role::Host;
+    const bool is_guest = S->role() == net::Role::Client;
+    // GD-65 (BUG-1817): allow party_difficulty scaling on Guest-led Space/GA runs too when players > 1.
+    if (!active_for_role(is_host, is_guest, players, m, modes::kSpace, modes::kScenario))
         return 100;
     // BUG-1680 (#2): no co-op party HP/damage scaling in Rivals stages.
-    const uint32_t m = game::mode_id();
     if (rivals::active_in_mode(m) || (m == modes::kSpace && spaceext::rivals()))
         return 100;
-    int pct = percent(settings::get(settings::kPartyDifficulty), (int)S->players().size());
+    int pct = percent(settings::get(settings::kPartyDifficulty), players);
     if (pct != g_logged && H) {
-        H->log(M, SK_INFO, "party difficulty: %d %% now (%s, %d players)", pct,
+        H->log(M, SK_INFO, "party difficulty: %d %% now (%s, %d players, %s)", pct,
                settings::value_text(settings::kPartyDifficulty, settings::get(settings::kPartyDifficulty)).c_str(),
-               (int)S->players().size());
+               players, is_host ? "host" : "guest");
         g_logged = pct;
     }
     return pct;

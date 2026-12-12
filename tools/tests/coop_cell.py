@@ -156,7 +156,12 @@ def main():
             break
         time.sleep(0.25)
     print(' ', go7.splitlines()[0])
-    ck(g7['downed'] == 0 and (g7['respawns'] or 0) - rs0 == 1 and g7['hp'] == 6, f'respawn after 10 s (respawns +{(g7["respawns"] or 0) - rs0}, hp {g7["hp"]})')
+    # GD-04 (BUG-1807): KO timeout respawn restores half HP (3) instead of full 6; a floating plant eaten
+    # immediately after respawn can bump HP up to 6, and partner proximity regen can add +1.
+    ate2 = (g7['own_eats'] or 0) - (g6['own_eats'] or 0)
+    hp_max2 = 6 if ate2 > 0 else 4
+    ck(g7['downed'] == 0 and (g7['respawns'] or 0) - rs0 == 1 and 3 <= (g7['hp'] or 0) <= hp_max2,
+       f'respawn after 10 s at half HP (respawns +{(g7["respawns"] or 0) - rs0}, hp {g7["hp"]}, meals {ate2})')
     ck(g7['partner_dist'] is not None and 0 <= g7['partner_dist'] < 6, f'next to the partner (distance {g7["partner_dist"]})')
     # BUG-0628: a meal of the respawned cell before that first sample (a slow console under load: lab 20261106-130235
     # #2 sampled 1.7 s after the respawn, the cell had eaten +20 meat at 1.7 s) grows the target by 0.01 per point;

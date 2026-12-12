@@ -93,21 +93,29 @@ static void test_stage_end_condition()
 
     rels.set(1, 0xB1, NpcRel::Allied);
     auto e1 = evaluate_stage_end(npcs, present, rels);
-    CHECK(e1.subjugated[1] == 1 && e1.free_npc == 2 && e1.winner == 255);
+    // GD-12: Reversible Allied NPC does NOT exhaust free_npc (only Conquered does).
+    CHECK(e1.subjugated[1] == 1 && e1.free_npc == 3 && e1.winner == 255);
 
     // Guest 1 conquers a second NPC tribe -> 2/3 (>50%) -> Guest 1 wins!
     rels.mark_conquered(1, 0xB2);
     auto e2 = evaluate_stage_end(npcs, present, rels);
-    CHECK(e2.subjugated[1] == 2 && e2.allied[1] == 1 && e2.conquered[1] == 1 && e2.winner == 1);
+    CHECK(e2.subjugated[1] == 2 && e2.allied[1] == 1 && e2.conquered[1] == 1 && e2.free_npc == 2 && e2.winner == 1);
 
-    // 4 NPC tribes, 3 players: win_needed = 3, but no free NPC tribes left with split 2 / 1 / 1 -> leader wins
+    // GD-12: 4 NPC tribes, 3 players: reversible Allied split 2 / 1 / 1 must NOT end stage early
     bool pres3[rivals::kMaxPlayers] = {true, true, true, false};
     std::vector<uint32_t> npcs4 = {0xC1, 0xC2, 0xC3, 0xC4};
     NpcRelations rels4;
     rels4.set(0, 0xC1, NpcRel::Allied);
     rels4.set(1, 0xC2, NpcRel::Allied);
-    rels4.set(1, 0xC3, NpcRel::Conquered);
+    rels4.mark_conquered(1, 0xC3);
     rels4.set(2, 0xC4, NpcRel::Allied);
+    auto e4_ally = evaluate_stage_end(npcs4, pres3, rels4);
+    CHECK(e4_ally.win_needed == 3 && e4_ally.free_npc == 3 && e4_ally.winner == 255);
+
+    // Only when all 4 NPCs are permanently Conquered (irreversible 2 / 1 / 1) does exhaustion end stage -> leader wins
+    rels4.mark_conquered(0, 0xC1);
+    rels4.mark_conquered(1, 0xC2);
+    rels4.mark_conquered(2, 0xC4);
     auto e4 = evaluate_stage_end(npcs4, pres3, rels4);
     CHECK(e4.win_needed == 3 && e4.free_npc == 0 && e4.winner == 1);
 
@@ -487,9 +495,10 @@ static void test_wipe_recovery_and_immunity()
     auto d_off = step_wipe_recovery(st, false, true, true, 0, 101.0, 15.0, 300.0);
     CHECK(!d_off.started_wipe && !d_off.do_respawn && !d_off.immune_now);
 
-    // Full tribe wipe (0 live members): immediately starts wipe timer + 5-min (300s) PvP immunity
+    // Full tribe wipe caused by recent rival PvP damage (<= 30s): immediately starts wipe timer + 5-min PvP immunity
+    note_pvp_hit_on(st, 105.0);
     auto d1 = step_wipe_recovery(st, true, true, true, 0, 110.0, 15.0, 300.0);
-    CHECK(d1.started_wipe && !d1.do_respawn && d1.immunity_changed && d1.immune_now);
+    CHECK(d1.started_wipe && !d1.do_respawn && d1.immunity_changed && d1.immune_now && d1.pvp_wipe);
     CHECK(std::fabs(d1.immune_remaining - 300.0) < 1e-6 && st.wipes_count == 1);
 
     // Mid-countdown (10s later): still wiping, still immune, no respawn yet
@@ -497,9 +506,9 @@ static void test_wipe_recovery_and_immunity()
     CHECK(!d2.started_wipe && !d2.do_respawn && d2.immune_now);
     CHECK(std::fabs(d2.immune_remaining - 290.0) < 1e-6);
 
-    // At 15s delay: respawn triggers and refreshes full 5-min (300s) PvP shield from respawn time
+    // At 15s delay: respawn triggers, resets chieftain KO timer (PvP wipe), and refreshes full 5-min PvP shield
     auto d3 = step_wipe_recovery(st, true, true, true, 0, 125.0, 15.0, 300.0);
-    CHECK(!d3.started_wipe && d3.do_respawn && d3.immunity_changed && d3.immune_now);
+    CHECK(!d3.started_wipe && d3.do_respawn && d3.immunity_changed && d3.immune_now && d3.reset_chief_ko);
     CHECK(std::fabs(d3.immune_remaining - 300.0) < 1e-6 && !st.wiping);
 
     // Damage, hostile orders, and food raids are blocked while victim is immune even at War
@@ -525,6 +534,7 @@ static void test_wipe_recovery_and_immunity()
 
     // Immunity expiration after 300s reports immunity_changed
     PlayerWipeState st2;
+    note_pvp_hit_on(st2, 95.0);
     (void)step_wipe_recovery(st2, true, true, true, 0, 100.0, 15.0, 300.0);
     auto d_rec = step_wipe_recovery(st2, true, true, true, 1, 105.0, 15.0, 300.0);
     CHECK(d_rec.cancelled_wipe && !st2.wiping && d_rec.immune_now); // self-recovered early, keeps shield
@@ -903,7 +913,8 @@ static void test_wp_d3_softlock_slot_reuse_away_baby_and_wire_bounds()
 {
     printf("tribe_rivals: WP-D3 offline ruins, slot reuse stash, away baby food, and PvpHit bounds\n");
 
-    // H12-C1: NPC tribes conquered by a disconnected (!present) player are dead ruins, not free_npc
+    // H12-C1 + GD-12: NPC tribes conquered by a disconnected (!present) player are dead ruins, not free_npc;
+    // reversible Allied surviving NPC remains free_npc until conquered.
     {
         bool present[rivals::kMaxPlayers] = {true, false, false, false};
         std::vector<uint32_t> npcs = {0xD1, 0xD2, 0xD3};
@@ -911,13 +922,16 @@ static void test_wp_d3_softlock_slot_reuse_away_baby_and_wire_bounds()
         rels.set(0, 0xD1, NpcRel::Allied);
         rels.mark_conquered(1, 0xD2);
         rels.mark_conquered(1, 0xD3);
+        auto ev_ally = evaluate_stage_end(npcs, present, rels);
+        CHECK(ev_ally.win_needed == 2 && ev_ally.free_npc == 1 && ev_ally.subjugated[0] == 1 && ev_ally.winner == 255);
+        rels.mark_conquered(0, 0xD1);
         auto ev = evaluate_stage_end(npcs, present, rels);
         CHECK(ev.win_needed == 2);
         CHECK(ev.free_npc == 0);
         CHECK(ev.subjugated[0] == 1);
-        CHECK(ev.winner == 0); // tie-breaker fires instead of permanent deadlock
+        CHECK(ev.winner == 0); // all NPCs permanently conquered -> sole present player wins
     }
-    // H12-C1 + H2-3: stashed offline player's conquered ruins also excluded from free_npc,
+    // H12-C1 + H2-3 + GD-12: stashed offline player's conquered ruins also excluded from free_npc,
     // while newcomer reusing slot 1 does NOT inherit conquered tribes or pack pets
     {
         NpcRelations rels;
@@ -936,6 +950,9 @@ static void test_wp_d3_softlock_slot_reuse_away_baby_and_wire_bounds()
 
         bool present[rivals::kMaxPlayers] = {true, true, false, false};
         std::vector<uint32_t> npcs = {0xE1, 0xE2, 0xE3};
+        auto ev_ally = evaluate_stage_end(npcs, present, rels);
+        CHECK(ev_ally.free_npc == 1 && ev_ally.winner == 255); // 0xE3 is still alive/contestable
+        rels.mark_conquered(0, 0xE3);
         auto ev = evaluate_stage_end(npcs, present, rels);
         CHECK(ev.free_npc == 0);
         CHECK(ev.subjugated[0] == 1 && ev.subjugated[1] == 0);
@@ -1116,12 +1133,13 @@ int main()
         CHECK(d2.started_wipe && ws.wiping);
 
         // BUG-1698: Once a tribe is confirmed populated (live_members > 0), clear grace_until so a genuine
-        // live-combat wipe immediately grants the 5-minute PvP immunity shield without waiting for grace_until.
+        // live-combat PvP wipe immediately grants the 5-minute PvP immunity shield without waiting for grace_until.
         PlayerWipeState live_ws;
         arm_wipe_grace(live_ws, 200.0);
         CHECK(live_ws.grace_until == 210.0);
         auto d_pop = step_wipe_recovery(live_ws, true, true, true, 3, 201.0);
         CHECK(!d_pop.started_wipe && !live_ws.wiping && live_ws.grace_until == 0.0);
+        note_pvp_hit_on(live_ws, 201.5);
         auto d_wipe = step_wipe_recovery(live_ws, true, true, true, 0, 202.0);
         CHECK(d_wipe.started_wipe && live_ws.wiping && d_wipe.immunity_changed && d_wipe.immune_now);
         CHECK(std::fabs(d_wipe.immune_remaining - kDefaultWipeImmunityDuration) < 1e-6);
@@ -1184,6 +1202,134 @@ int main()
             b.end_visit();
             b.begin_visit();
             CHECK(b.consume(1, 40, 30.0, false) == 40);
+        }
+    }
+    // BUG-1811: Tribe Rivals Gameplay Design (GD-10, GD-12, GD-32, GD-33, GD-57)
+    {
+        printf("BUG-1811: Tribe Rivals design (GD-10, GD-12, GD-32, GD-33, GD-57)\n");
+
+        // GD-10: Self-wipe (no rival PvP damage within 30s) gets 0s shield and does NOT reset chieftain KO timer
+        {
+            PlayerWipeState sw;
+            auto s1 = step_wipe_recovery(sw, true, true, true, 0, 100.0, 15.0, 300.0);
+            CHECK(s1.started_wipe && !s1.pvp_wipe && !s1.immune_now && s1.immune_remaining == 0.0);
+            auto s2 = step_wipe_recovery(sw, true, true, true, 0, 115.0, 15.0, 300.0);
+            CHECK(s2.do_respawn && !s2.pvp_wipe && !s2.reset_chief_ko && !s2.immune_now);
+
+            // Stale PvP hit (> 30s old) also earns 0s shield
+            PlayerWipeState stale;
+            note_pvp_hit_on(stale, 50.0);
+            auto st1 = step_wipe_recovery(stale, true, true, true, 0, 81.0, 15.0, 300.0);
+            CHECK(st1.started_wipe && !st1.pvp_wipe && !st1.immune_now);
+
+            // Repeat PvP wipes within 15 min diminish: 300s -> 120s -> 60s -> 0s
+            PlayerWipeState rw;
+            note_pvp_hit_on(rw, 100.0);
+            auto w1 = step_wipe_recovery(rw, true, true, true, 0, 105.0, 15.0, 300.0);
+            CHECK(w1.pvp_wipe && std::fabs(w1.immune_remaining - 300.0) < 1e-6);
+            (void)step_wipe_recovery(rw, true, true, true, 2, 110.0, 15.0, 300.0);
+            CHECK(break_immunity_on_attack(rw, 120.0)); // e.g., broke shield on NPC conquest
+
+            note_pvp_hit_on(rw, 200.0);
+            auto w2 = step_wipe_recovery(rw, true, true, true, 0, 205.0, 15.0, 300.0);
+            CHECK(w2.pvp_wipe && std::fabs(w2.immune_remaining - 120.0) < 1e-6);
+            (void)step_wipe_recovery(rw, true, true, true, 2, 210.0, 15.0, 300.0);
+            CHECK(break_immunity_on_attack(rw, 220.0));
+
+            note_pvp_hit_on(rw, 300.0);
+            auto w3 = step_wipe_recovery(rw, true, true, true, 0, 305.0, 15.0, 300.0);
+            CHECK(w3.pvp_wipe && std::fabs(w3.immune_remaining - 60.0) < 1e-6);
+            (void)step_wipe_recovery(rw, true, true, true, 2, 310.0, 15.0, 300.0);
+            CHECK(break_immunity_on_attack(rw, 320.0));
+
+            note_pvp_hit_on(rw, 400.0);
+            auto w4 = step_wipe_recovery(rw, true, true, true, 0, 405.0, 15.0, 300.0);
+            CHECK(w4.pvp_wipe && !w4.immune_now && w4.immune_remaining == 0.0);
+            (void)step_wipe_recovery(rw, true, true, true, 2, 410.0, 15.0, 300.0);
+
+            // After 15 min (> 900s since last PvP wipe), full 300s shield restores
+            note_pvp_hit_on(rw, 1400.0);
+            auto w5 = step_wipe_recovery(rw, true, true, true, 0, 1405.0, 15.0, 300.0);
+            CHECK(w5.pvp_wipe && std::fabs(w5.immune_remaining - 300.0) < 1e-6);
+        }
+
+        // GD-12: No premature 1-NPC win, reversible alliance does not end stage, fair tie-break never defaults to slot 0
+        {
+            bool p2[rivals::kMaxPlayers] = {true, true, false, false};
+            NpcRelations r1;
+            r1.set(0, 0x901, NpcRel::Allied);
+            auto e1 = evaluate_stage_end({0x901}, p2, r1, nullptr, 2);
+            CHECK(e1.win_needed == 2 && e1.winner == 255); // 1 NPC < min_npcs(2): no premature win
+
+            // 2 NPCs both permanently conquered 1-1: fair tie-break order (Food -> Pop -> Timestamp, never slot 0 default)
+            NpcRelations rt;
+            rt.mark_conquered(0, 0x901);
+            rt.mark_conquered(1, 0x902);
+            // Exact tie with no tie metrics -> undecided (255), NEVER defaults to slot 0!
+            auto et0 = evaluate_stage_end({0x901, 0x902}, p2, rt, nullptr, 2);
+            CHECK(et0.free_npc == 0 && et0.winner == 255);
+
+            // Food tie-breaker favors Guest 1
+            StageTieMetrics tm_food;
+            tm_food.food[0] = 40;
+            tm_food.food[1] = 65;
+            CHECK(evaluate_stage_end({0x901, 0x902}, p2, rt, &tm_food, 2).winner == 1);
+
+            // Equal food -> Population tie-breaker favors Guest 1
+            StageTieMetrics tm_pop;
+            tm_pop.food[0] = 50; tm_pop.food[1] = 50;
+            tm_pop.pop[0] = 6; tm_pop.pop[1] = 8;
+            CHECK(evaluate_stage_end({0x901, 0x902}, p2, rt, &tm_pop, 2).winner == 1);
+
+            // Equal food & pop -> Earliest timestamp favors Guest 1
+            StageTieMetrics tm_time;
+            tm_time.food[0] = 50; tm_time.food[1] = 50;
+            tm_time.pop[0] = 6; tm_time.pop[1] = 6;
+            tm_time.reached_at[0] = 200.0; tm_time.reached_at[1] = 150.0;
+            CHECK(evaluate_stage_end({0x901, 0x902}, p2, rt, &tm_time, 2).winner == 1);
+
+            // Simultaneous >= win_needed tie broken by Conquests over Allies
+            NpcRelations r_maj;
+            r_maj.set(0, 0x901, NpcRel::Allied);
+            r_maj.set(0, 0x902, NpcRel::Allied);
+            r_maj.mark_conquered(1, 0x903);
+            r_maj.set(1, 0x901, NpcRel::Allied);
+            // Wait: 0x903 conquered by P1, 0x901 allied by both, 0x902 allied by P0 -> both at 2/3, P1 has 1 conquest > 0
+            CHECK(evaluate_stage_end({0x901, 0x902, 0x903}, p2, r_maj, nullptr, 2).winner == 1);
+        }
+
+        // GD-32: Allied NPC Influence farming cap (prev != Allied, 60s CD, 30 max per NPC)
+        {
+            NpcInfluenceLimiter lim;
+            CHECK(lim.try_grant("host", 0xA1, NpcRel::Allied, 15, 100.0) == 0);
+            CHECK(lim.try_grant("host", 0xA1, NpcRel::Conquered, 15, 100.0) == 0);
+            CHECK(lim.try_grant("host", 0xA1, NpcRel::Neutral, 15, 100.0) == 15);
+            CHECK(lim.try_grant("host", 0xA1, NpcRel::Friendly, 10, 130.0) == 0);   // < 60s CD
+            CHECK(lim.try_grant("guest1", 0xA1, NpcRel::Neutral, 10, 130.0) == 10); // different player ok
+            CHECK(lim.try_grant("host", 0xA1, NpcRel::Friendly, 10, 160.0) == 10);  // total 25
+            CHECK(lim.try_grant("host", 0xA1, NpcRel::Friendly, 15, 225.0) == 5);   // clamped to 30 max
+            CHECK(lim.try_grant("host", 0xA1, NpcRel::Friendly, 15, 300.0) == 0);   // exhausted for 0xA1
+            CHECK(lim.try_grant("host", 0xA2, NpcRel::Neutral, 15, 300.0) == 15);   // another NPC ok
+            lim.adopt_key("host", "host_new");
+            CHECK(lim.try_grant("host_new", 0xA1, NpcRel::Friendly, 15, 400.0) == 0); // preserved cap
+        }
+
+        // GD-33: War food raid 20s cooldown & >= 2 nearby attackers or recent villager kill
+        {
+            CHECK(!can_trigger_war_food_raid(100.0, 50.0, 1, false));  // 1 attacker, no kill -> blocked
+            CHECK(can_trigger_war_food_raid(100.0, 50.0, 2, false));   // >= 2 attackers, >= 20s CD -> allowed
+            CHECK(!can_trigger_war_food_raid(119.5, 100.0, 3, false)); // < 20s CD -> blocked
+            CHECK(can_trigger_war_food_raid(120.0, 100.0, 2, false));  // >= 20s CD -> allowed
+            CHECK(can_trigger_war_food_raid(120.0, 100.0, 0, true));   // recent villager kill -> allowed
+            CHECK(!can_trigger_war_food_raid(110.0, 100.0, 0, true));  // recent kill still respects 20s CD
+        }
+
+        // GD-57: Protected NPC tribe 50% damage reduction & throttled alert
+        {
+            CHECK(std::fabs(scale_protected_npc_damage(40.f, true) - 20.f) < 1e-4f);
+            CHECK(std::fabs(scale_protected_npc_damage(40.f, false) - 40.f) < 1e-4f);
+            CHECK(!should_alert_protected_npc_attack(114.9, 100.0));
+            CHECK(should_alert_protected_npc_attack(115.0, 100.0));
         }
     }
     if (g_fail) {

@@ -109,10 +109,10 @@ def main():
         ck(h_init.get('fix') == '1' and g_init.get('fix') == '1',
            f'rivals.space feature enabled on both games (host={h_init.get("fix")} guest={g_init.get("fix")})')
 
-        # Ensure host has enough sporebucks for influence buy test later
+        # Ensure host has enough sporebucks for $50,000 Space Influence buy after Rivals 50/50 split (GD-23/GD-43)
         m0 = money_of(host)
-        if m0 is not None and m0 < 50000:
-            host.call('coop.res add money 50000')
+        if m0 is not None and m0 < 120000:
+            host.call(f'coop.res add money {120000 - m0}')
             time.sleep(1.5)
 
         # ---- 1. Enable Space Rivals -> R5 Guest Homeworld Emigration ----
@@ -338,13 +338,17 @@ def main():
             wait(lambda: int(re.search(r'bal=\[(\d+),(\d+),', rivals_out(guest)).group(2)) >= 100
                  if re.search(r'bal=\[(\d+),(\d+),', rivals_out(guest)) else False, 10, 0.3)
 
-            # 4c. SmoothOver raises actor's real CalculateRelationship with npc2
+            # 4c. SmoothOver raises actor's real CalculateRelationship with hostile npc2 (GD-41)
+            # Ensure npc2 is met and Hostile on host before SmoothOver (diplomacy war + hostile event).
+            sp(host, f'diplomacy war 0x{npc2}')
+            sp(host, f'diplomacy apply 0x{npc2} 0x0526E4FE')
+            time.sleep(1.0)
             h_rel2_before = npc_rel_of(host, npc2)
             sm_out = host.call(f'coop.rivals influence smooth 0x{npc2}').get('out') or ''
             time.sleep(1.5)
             h_rel2_after = npc_rel_of(host, npc2)
             ck('ok' in sm_out and h_rel2_after is not None and h_rel2_before is not None and h_rel2_after > h_rel2_before,
-               f'Influence SmoothOver: raised host relation with {npc2} ({h_rel2_before:.2f} -> {h_rel2_after:.2f})')
+               f'Influence SmoothOver: raised host relation with hostile {npc2} ({h_rel2_before:.2f} -> {h_rel2_after:.2f})')
 
             # 4d. Protect by guest blocks host's TurnAgainst on npc1
             guest.call(f'coop.rivals influence protect 0x{npc1}')
@@ -353,7 +357,10 @@ def main():
             ck('error:' in turn_blk and 'protected' in turn_blk,
                f'Influence Protect: blocked rival TurnAgainst on {npc1} ({turn_blk.strip()})')
 
-            # 4e. TurnAgainst on unprotected npc2 lowers guest's real CalculateRelationship with npc2
+            # 4e. TurnAgainst on met unprotected npc2 lowers guest's real CalculateRelationship with npc2 (GD-23)
+            # Ensure guest has met npc2 first so TurnAgainst is allowed (unmet NPCs are blocked by GD-23).
+            sp(guest, f'diplomacy apply 0x{npc2} 0x0526E519')
+            time.sleep(1.0)
             g_rel2_before = npc_rel_of(guest, npc2)
             turn_ok = host.call(f'coop.rivals influence turn 0x{npc2} 1').get('out') or ''
             g_rel2_dropped = wait(
@@ -364,7 +371,7 @@ def main():
             )
             g_rel2_after = npc_rel_of(guest, npc2)
             ck('ok' in turn_ok and bool(g_rel2_dropped),
-               f'Influence TurnAgainst: lowered guest relation with {npc2} ({g_rel2_before:.2f} -> {g_rel2_after})')
+               f'Influence TurnAgainst: lowered guest relation with met {npc2} ({g_rel2_before:.2f} -> {g_rel2_after})')
 
         # ---- 5. Race progress stats (money, colonies, stars, allied NPCs, dist_to_core) + F9 Rivals UI ----
         prog_ok = wait(
@@ -395,7 +402,7 @@ def main():
            'F9 Rivals UI displays Space Rivals homeworld protection & progress rows')
 
         # ---- 6. Chronicle Galaxy Core Finale & Winner Summary ----
-        # Give host 100 prior points so guest's +250 Galaxy Core bonus makes guest win (250 > 100)
+        # GD-43: Galaxy Core finale awards +150 pts; give host 100 prior points so guest wins (150 > 100)
         host.call('coop.rivals chronicle add 0 100 prior_stage')
         time.sleep(0.5)
         sp(guest, 'rivals test_core 1')
@@ -403,19 +410,19 @@ def main():
             lambda: (
                 sr_status(host).get('finale_awarded') == '1'
                 and sr_status(guest).get('finale_awarded') == '1'
-                and 'totals=[100,250,0,0] leader=1' in rivals_out(host)
-                and 'totals=[100,250,0,0] leader=1' in rivals_out(guest)
+                and 'totals=[100,150,0,0] leader=1' in rivals_out(host)
+                and 'totals=[100,150,0,0] leader=1' in rivals_out(guest)
             ),
             15,
             0.5,
         )
         ck(bool(fin_synced),
-           f'Chronicle Galaxy Core finale: first player (guest) awarded +250 and synced ({rivals_out(host).splitlines()[-1] if rivals_out(host) else ""})')
+           f'Chronicle Galaxy Core finale: first player (guest) awarded +150 and synced ({rivals_out(host).splitlines()[-1] if rivals_out(host) else ""})')
 
         # Second player entering core does NOT receive a duplicate bonus
         sp(host, 'rivals test_core 0')
         time.sleep(1.0)
-        ck('totals=[100,250,0,0] leader=1' in rivals_out(host),
+        ck('totals=[100,150,0,0] leader=1' in rivals_out(host),
            'Chronicle Galaxy Core finale: second core entry does not duplicate bonus')
 
         hs_fin = sr_status(host)['text']

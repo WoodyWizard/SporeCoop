@@ -38,6 +38,9 @@ bool host_refund(uint8_t player, double amount);
 void host_note_local_credit(uint8_t player, double amount);
 // host: guest `player` has a wallet now
 bool host_has_wallet(uint8_t player);
+// GD-39 (BUG-1818): Together-mode own-money player-to-player Sporebucks transfer (MSG_CIV_WALLET kind 5)
+bool can_transfer_ui();
+bool transfer(uint8_t to, double amount, std::string* err = nullptr);
 
 // host: the game's own purchase code runs with guest `player`'s wallet as the civilization's money while this lives
 // (its own "enough money?" check and the spend use it); what it spent is charged to the guest and the host's own money

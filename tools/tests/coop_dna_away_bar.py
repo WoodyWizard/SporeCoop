@@ -65,7 +65,10 @@ def main():
         adds += 1
         time.sleep(0.1)
         if not away(guest) and time.time() - t0 > 3:
-            for _ in range(15):
+            # GD-09: returning away DNA (40) is paced on Host (40 / 2 = 20 with all.dna_pace=1), so ensure at least
+            # 25 unpaced host adds so Host's final bar (20 + adds >= 45) overtakes Guest's unpaced local +40 bar.
+            extra = max(15, 25 - adds)
+            for _ in range(extra):
                 host.call('coop.dna add 1')
                 adds += 1
                 time.sleep(0.1)

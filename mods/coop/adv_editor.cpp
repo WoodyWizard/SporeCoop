@@ -15,6 +15,7 @@
 #include "call_guard.h"
 #include "fixes.h"
 #include "game.h"
+#include "i18n.h"
 #include "lifecycle.h"
 #include "modes.h"
 #include "net/protocol.h"
@@ -118,6 +119,7 @@ static uintptr_t a_RebuildScene;
 static uintptr_t a_PostReload;
 static uintptr_t a_RefreshUI;
 static uintptr_t a_SelectionPtr;
+static uintptr_t a_EditStatePtr;
 static uintptr_t a_PropertyListCtor;
 static uintptr_t a_PropertyListWrite;
 static uintptr_t a_PropertyListRead;
@@ -151,7 +153,10 @@ static double g_last_notice_at = -1e9;
 static HostEditor g_host;
 static GuestEditor g_guest;
 static DragLeaseTracker g_drag_leases;
+static SelectionLeaseTracker g_sel_leases;
 static UndoRouter g_undo_router;
+static uint32_t g_last_remote_blob_rev = 0;
+static DeferredBlobQueue g_deferred_blobs;
 
 // Local native binding between authoritative marker uid and native pool placementIndex (+0x228)
 static std::unordered_map<uint32_t, uint32_t> g_uid_to_slot;
@@ -189,6 +194,10 @@ struct NativeJob {
     wire::adv_editor::OpApplied applied;
     wire::adv_editor::DragPreview preview;
     uint32_t slot_idx = 0;
+    uint8_t actor_id = kNoOwner;
+    uint32_t session_id = 0;
+    bool rebroadcast_merged = false;
+    bool preserve_markers = true;
     std::vector<uint8_t> blob;
 };
 static std::deque<NativeJob> g_native_jobs;
@@ -588,6 +597,86 @@ static void write_marker_transform_native(void* data, void* marker, const float 
     o_SyncMarkerTransform(data, marker, snap);
 }
 
+static bool local_drag_active() { return !g_drag_leases.empty() || !g_dirty_xforms.empty(); }
+
+static void note_remote_editor_commit()
+{
+    g_last_remote_blob_rev++;
+    g_undo_router.note_remote_commit(g_last_remote_blob_rev);
+}
+
+// Safely validates whether `ptr` is a live cScenarioMarker* inside cScenarioResource's marker pool (or a cGameData*
+// whose +0x18 mpScenarioMarker points inside that pool) and maps it to its authoritative marker UID (BUG-1816 GD-64).
+static uint32_t marker_ptr_to_uid(void* data, void* ptr)
+{
+    if (!data || !ptr)
+        return 0;
+    void* res = scenario_resource(data);
+    if (!res)
+        return 0;
+    uint8_t* b = skg::field<uint8_t*>(res, kResMarkerPoolBeginOff);
+    uint8_t* e = skg::field<uint8_t*>(res, kResMarkerPoolEndOff);
+    if (!b || !e || e <= b)
+        return 0;
+    auto check_marker = [&](void* mp) -> uint32_t {
+        if (!mp)
+            return 0;
+        uintptr_t p = (uintptr_t)mp;
+        uintptr_t beg = (uintptr_t)b;
+        uintptr_t end = (uintptr_t)e;
+        if (p < beg + kMarkerSlotBodyOff || p >= end)
+            return 0;
+        uintptr_t off = p - beg - kMarkerSlotBodyOff;
+        if ((off % kMarkerSlotStride) != 0)
+            return 0;
+        uint8_t* slot = b + off;
+        if (slot + kMarkerSlotStride > e || !skg::readable(slot, kMarkerSlotStride))
+            return 0;
+        if ((*(uint32_t*)slot & kMarkerSlotFreeBit) != 0)
+            return 0;
+        if (skg::field<int32_t>(mp, kMarkerClassOff) < 0)
+            return 0;
+        uint32_t slot_idx = skg::field<uint32_t>(mp, kMarkerSlotIdxOff);
+        auto it = g_slot_to_uid.find(slot_idx);
+        return it == g_slot_to_uid.end() ? 0u : it->second;
+    };
+    if (uint32_t u = check_marker(ptr))
+        return u;
+    if (skg::readable(ptr, 0x1C)) {
+        void* mp = skg::field<void*>(ptr, 0x18); // cGameData::mpScenarioMarker
+        if (uint32_t u = check_marker(mp))
+            return u;
+    }
+    return 0;
+}
+
+static uint32_t native_selected_marker_uid(void* data)
+{
+    if (!data || !a_EditStatePtr || !skg::readable((void*)a_EditStatePtr, 4))
+        return 0;
+    void* st = *(void**)a_EditStatePtr;
+    if (!st || !skg::readable(st, 0x10))
+        return 0;
+    if (uint32_t u = marker_ptr_to_uid(data, skg::field<void*>(st, 0x08)))
+        return u;
+    return marker_ptr_to_uid(data, skg::field<void*>(st, 0x0C));
+}
+
+// Re-applies Leader's authoritative marker transforms to native markers before serializing BLOB_RESOURCE (BUG-1816 GD-49).
+static void reapply_authoritative_markers_native(void* data)
+{
+    if (!data || !is_ed_leader() || !g_host.active())
+        return;
+    callguard::Hold applying(g_applying);
+    for (const auto& [uid, rec] : g_host.state.markers) {
+        auto sit = g_uid_to_slot.find(uid);
+        if (sit == g_uid_to_slot.end())
+            continue;
+        if (void* m = find_native_marker_by_slot(data, sit->second))
+            write_marker_transform_native(data, m, rec.pos, rec.rot, rec.scale, true);
+    }
+}
+
 // ---------------- Wire Senders & Full Blob Sync (BUG-1653 / BUG-1671) ----------------
 static void send_direct_u8(uint8_t peer, uint8_t kind, const auto& payload, bool reliable = true)
 {
@@ -867,7 +956,15 @@ static void rebind_markers_after_reload(void* data)
         g_host.next_uid = std::max(g_host.next_uid, next_id);
 }
 
-static void apply_scenario_resource_blob(void* data, const std::vector<uint8_t>& bytes)
+static bool serialize_authoritative_resource_for_broadcast(void* data, std::vector<uint8_t>& out)
+{
+    if (is_ed_leader() && g_host.active())
+        reapply_authoritative_markers_native(data);
+    return serialize_scenario_resource(data, out);
+}
+
+static void apply_scenario_resource_blob(void* data, const std::vector<uint8_t>& bytes, uint8_t actor_id = kNoOwner,
+                                         bool rebroadcast_merged = false, bool preserve_markers = true)
 {
     if (!data || bytes.empty() || !a_ResourceRead || !a_FixedMemoryStreamCtor || !a_ClearScene ||
         !a_PrepareReload || !a_RebuildScene)
@@ -879,6 +976,12 @@ static void apply_scenario_resource_blob(void* data, const std::vector<uint8_t>&
     void* sm = scenario_mode();
     if (!res || !sm || !skg::readable(sm, 0xD0))
         return;
+
+    // BUG-1816 (GD-49): Snapshot authoritative marker transforms on Leader before reloading a remote blob
+    // so concurrent marker edits are never silently clobbered by a Follower's stale BLOB_RESOURCE.
+    std::map<uint32_t, wire::adv_editor::MarkerRec> prev_markers;
+    if (is_ed_leader() && g_host.active() && preserve_markers)
+        prev_markers = g_host.state.markers;
 
     // Backup current resource before ClearScene so a mid-stream ResourceRead failure can recover cleanly (BUG-1696).
     std::vector<uint8_t> backup;
@@ -930,10 +1033,38 @@ static void apply_scenario_resource_blob(void* data, const std::vector<uint8_t>&
     }
     rebind_markers_after_reload(data);
     if (ok) {
+        if (is_ed_leader() && g_host.active() && preserve_markers && !prev_markers.empty()) {
+            for (auto& [uid, cur] : g_host.state.markers) {
+                auto pit = prev_markers.find(uid);
+                if (pit == prev_markers.end() || pit->second.class_id != cur.class_id)
+                    continue;
+                for (int i = 0; i < 3; i++)
+                    cur.pos[i] = pit->second.pos[i];
+                for (int i = 0; i < 4; i++)
+                    cur.rot[i] = pit->second.rot[i];
+                cur.scale = pit->second.scale;
+                auto sit = g_uid_to_slot.find(uid);
+                if (sit != g_uid_to_slot.end()) {
+                    if (void* m = find_native_marker_by_slot(data, sit->second))
+                        write_marker_transform_native(data, m, cur.pos, cur.rot, cur.scale, true);
+                }
+            }
+        }
         g_blobs_rx++;
-        // Broadcast authoritative K_SNAPSHOT from leader so followers converge on exact marker UIDs & acts (BUG-1739).
-        // BUG-1790 (GAW-10): Clear op_log on out-of-band rev bump so ops_since never returns non-contiguous deltas.
+        if (actor_id != kNoOwner && actor_id != my_id()) {
+            throttled_feed(player_label(actor_id) +
+                           i18n::tr(" edited Acts / Adventure settings", " изменил(а) акты / настройки приключения"));
+        }
+        // Broadcast merged BLOB_RESOURCE + authoritative K_SNAPSHOT from leader so peers converge (BUG-1739, BUG-1816).
         if (is_ed_leader() && g_host.active() && connected()) {
+            if (rebroadcast_merged) {
+                std::vector<uint8_t> merged;
+                if (serialize_scenario_resource(data, merged)) {
+                    uint8_t except_peer = (actor_id != kNoOwner && actor_id != my_id()) ? actor_id : 0xFF;
+                    uint8_t origin = (actor_id != kNoOwner) ? actor_id : my_id();
+                    send_editor_blob(adv_editor_ext::BLOB_RESOURCE, merged, 0xFF, except_peer, origin);
+                }
+            }
             g_host.bump_rev_snapshot_only();
             auto snap_chunks = g_host.build_snapshot_chunks();
             for (const auto& c : snap_chunks)
@@ -951,7 +1082,7 @@ static bool scenario_loader_ready()
     return *(const uint32_t*)a_ScenarioLoaderState == 4u;
 }
 
-static void apply_terraform_props_blob(const std::vector<uint8_t>& bytes)
+static void apply_terraform_props_blob(const std::vector<uint8_t>& bytes, uint8_t actor_id = kNoOwner)
 {
     if (bytes.empty() || !a_PropertyListCtor || !a_PropertyListRead || !a_FixedMemoryStreamCtor ||
         !a_TerraformLoadProps || !a_TerraformApplyChanges)
@@ -988,6 +1119,10 @@ static void apply_terraform_props_blob(const std::vector<uint8_t>& bytes)
         g_terraform_dirty = true;
         g_last_terraform_data = scenario_data();
         g_blobs_rx++;
+        if (actor_id != kNoOwner && actor_id != my_id()) {
+            throttled_feed(player_label(actor_id) +
+                           i18n::tr(" edited Terrain / Planet settings", " изменил(а) ландшафт / настройки планеты"));
+        }
     }
     skg::vcall<void>(pl, 0x08 / 4, 0u);
 }
@@ -1004,7 +1139,7 @@ static void send_snapshot_to_peer(uint8_t peer, bool force_terraform = false)
     if (g_editor_full_fix) {
         if (void* data = scenario_data()) {
             std::vector<uint8_t> blob;
-            if (serialize_scenario_resource(data, blob))
+            if (serialize_authoritative_resource_for_broadcast(data, blob))
                 send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob, peer);
         }
         if (scenario_loader_ready()) {
@@ -1107,6 +1242,8 @@ static void apply_op_native_now(void* data, const wire::adv_editor::OpApplied& a
         if (cur < (int)kMaxActs) {
             int idx = std::clamp((int)op.act, 1, cur);
             o_AddAct(data, idx);
+            if (a.actor_id != my_id() && a.actor_id != kNoOwner)
+                throttled_feed(player_label(a.actor_id) + i18n::tr(" added an Act", " добавил(а) акт"));
         }
         break;
     }
@@ -1118,6 +1255,8 @@ static void apply_op_native_now(void* data, const wire::adv_editor::OpApplied& a
             if (a_SetEditAct && native_current_act() >= cur - 1)
                 skg::cdecl_call<void>(a_SetEditAct, cur - 2);
             o_DeleteAct(data, (int)op.act);
+            if (a.actor_id != my_id() && a.actor_id != kNoOwner)
+                throttled_feed(player_label(a.actor_id) + i18n::tr(" deleted an Act", " удалил(а) акт"));
         }
         break;
     }
@@ -1297,12 +1436,37 @@ static void drain_native_jobs_task(void*)
                     o_DeleteMarker(data, m);
             break;
         }
-        case NativeJobKind::ApplyResourceBlob:
-            apply_scenario_resource_blob(data, job.blob);
+        case NativeJobKind::ApplyResourceBlob: {
+            // BUG-1816 (GD-49): Never reload the scene out from under an active local drag; defer until release.
+            bool tp_waiting = false;
+            for (const auto& j : g_native_jobs)
+                if (j.kind == NativeJobKind::EnterTestPlay) {
+                    tp_waiting = true;
+                    break;
+                }
+            if (!tp_waiting && job.actor_id != my_id() && local_drag_active() && job.session_id != 0) {
+                g_deferred_blobs.enqueue(job.session_id, adv_editor_ext::BLOB_RESOURCE, job.actor_id,
+                                         std::move(job.blob));
+                break;
+            }
+            apply_scenario_resource_blob(data, job.blob, job.actor_id, job.rebroadcast_merged, job.preserve_markers);
             break;
-        case NativeJobKind::ApplyTerraformBlob:
-            apply_terraform_props_blob(job.blob);
+        }
+        case NativeJobKind::ApplyTerraformBlob: {
+            bool tp_waiting = false;
+            for (const auto& j : g_native_jobs)
+                if (j.kind == NativeJobKind::EnterTestPlay) {
+                    tp_waiting = true;
+                    break;
+                }
+            if (!tp_waiting && job.actor_id != my_id() && local_drag_active() && job.session_id != 0) {
+                g_deferred_blobs.enqueue(job.session_id, adv_editor_ext::BLOB_TERRAFORM, job.actor_id,
+                                         std::move(job.blob));
+                break;
+            }
+            apply_terraform_props_blob(job.blob, job.actor_id);
             break;
+        }
         case NativeJobKind::EnterTestPlay: {
             drain_outgoing_blobs(true);
             if (o_SwitchToPlayMode) {
@@ -1384,7 +1548,10 @@ static void clear_local_editor_bindings(bool preserve_test_play_jobs = false, bo
     g_pending_undo_ops.clear();
     g_dirty_xforms.clear();
     g_drag_leases.clear();
+    g_sel_leases.clear();
     g_undo_router.clear();
+    g_last_remote_blob_rev = 0;
+    g_deferred_blobs.clear();
     g_blob_assembler.reset();
     // BUG-1790 (GAW-07): Keep pending blob-apply + EnterTestPlay jobs intact across a session_id==0 reset
     // when Test Play is already queued so followers still apply the final resource blob and enter Play Mode.
@@ -1451,7 +1618,10 @@ static void host_ensure_session(void* data, uint8_t skip_reset_peer = 0xFF)
     g_pending_undo_ops.clear();
     g_dirty_xforms.clear();
     g_drag_leases.clear();
+    g_sel_leases.clear();
     g_undo_router.clear();
+    g_last_remote_blob_rev = 0;
+    g_deferred_blobs.clear();
 
     auto native_markers = scan_native_markers(data);
     std::vector<wire::adv_editor::MarkerRec> recs;
@@ -1476,7 +1646,7 @@ static void host_ensure_session(void* data, uint8_t skip_reset_peer = 0xFF)
         sid = next_nonzero(g_session_nonce);
     } while (sid == prev_sid);
     g_host.start_session(dk, sid, (uint8_t)native_num_acts(data), (uint8_t)native_current_act(),
-                         native_captain_key(data), recs);
+                         native_captain_key(data), recs, my_id());
     g_last_data = data;
     // On Host Save / Save-As, migrate all election peers from prev_k -> ek together so no guest splits off (BUG-1739).
     if (is_host() && g_editor_full_fix && same_draft_save) {
@@ -1517,11 +1687,13 @@ static void host_ensure_session(void* data, uint8_t skip_reset_peer = 0xFF)
 // ---------------- Local Op Submission (Leader direct / Follower K_OP_REQ) ----------------
 static bool host_commit_and_broadcast(uint8_t actor, uint32_t client_op_id, const wire::adv_editor::OpData& req,
                                       bool apply_native_on_host, wire::adv_editor::OpApplied* out_applied = nullptr,
-                                      wire::adv_editor::OpReject* out_reject = nullptr)
+                                      wire::adv_editor::OpReject* out_reject = nullptr,
+                                      const std::vector<uint8_t>* pre_delete_blob = nullptr)
 {
     wire::adv_editor::OpApplied applied;
     wire::adv_editor::OpReject reject;
-    if (!g_host.apply_op(actor, client_op_id, req, g_now, applied, reject)) {
+    std::vector<uint8_t> restore_blob;
+    if (!g_host.apply_op(actor, client_op_id, req, g_now, applied, reject, pre_delete_blob, &restore_blob)) {
         if (out_reject)
             *out_reject = reject;
         if (actor != my_id())
@@ -1530,7 +1702,20 @@ static bool host_commit_and_broadcast(uint8_t actor, uint32_t client_op_id, cons
             throttled_feed(std::string("Adventure Editor: ") + reject_name(reject.reason));
         return false;
     }
-    if (apply_native_on_host) {
+    if (actor != my_id())
+        note_remote_editor_commit();
+    if (!restore_blob.empty()) {
+        // BUG-1816 (GD-50): Lossless OP_DELETE_ACT Undo restores full pre-delete act metadata/goals/cast blob
+        // while preserving newer authoritative marker transforms, then rebroadcasts to Followers.
+        NativeJob job;
+        job.kind = NativeJobKind::ApplyResourceBlob;
+        job.actor_id = actor;
+        job.session_id = g_host.state.session_id;
+        job.rebroadcast_merged = true;
+        job.preserve_markers = true;
+        job.blob = std::move(restore_blob);
+        queue_native_job(std::move(job));
+    } else if (apply_native_on_host) {
         NativeJob job;
         job.kind = NativeJobKind::ApplyOp;
         job.applied = applied;
@@ -1559,7 +1744,7 @@ static uint32_t guest_send_op_req(const wire::adv_editor::OpData& op)
     return cid;
 }
 
-static void request_lease_local(uint32_t uid, uint8_t action)
+static void request_lease_local(uint32_t uid, uint8_t action, bool allow_preempt = false)
 {
     using namespace wire::adv_editor;
     if (uid == 0 || !connected())
@@ -1567,6 +1752,7 @@ static void request_lease_local(uint32_t uid, uint8_t action)
     const uint8_t me = my_id();
     if (is_ed_leader() && g_host.active()) {
         uint8_t holder = kNoOwner;
+        uint8_t preempted = kNoOwner;
         if (action == LEASE_RELEASE) {
             if (g_host.leases.release(uid, me)) {
                 LeaseMsg lm{{g_host.state.draft_key, g_host.state.session_id}, LEASE_RELEASE, uid, me, 0};
@@ -1574,11 +1760,22 @@ static void request_lease_local(uint32_t uid, uint8_t action)
                 g_leases_tx++;
             }
         } else {
-            if (g_host.leases.acquire_or_renew(uid, me, g_now, kLeaseTtlSec, &holder)) {
+            if (g_host.leases.acquire_or_renew(uid, me, g_now, kLeaseTtlSec, &holder, allow_preempt, &preempted)) {
+                if (preempted != kNoOwner && preempted != me) {
+                    LeaseMsg deny{{g_host.state.draft_key, g_host.state.session_id}, LEASE_DENY, uid, me,
+                                  (uint32_t)(kLeaseTtlSec * 1000.0)};
+                    send_to_peer(preempted, K_LEASE, deny, true);
+                    throttled_feed(std::string(i18n::tr("Adventure Editor: overrode lease held by ",
+                                                        "Редактор приключений: перехвачена блокировка игрока ")) +
+                                   player_label(preempted));
+                }
                 LeaseMsg lm{{g_host.state.draft_key, g_host.state.session_id}, LEASE_GRANT, uid, me,
                             (uint32_t)(kLeaseTtlSec * 1000.0)};
                 broadcast_editor(K_LEASE, lm, true);
                 g_leases_tx++;
+            } else if (holder == kNoOwner) {
+                throttled_feed(i18n::tr("Adventure Editor: lease limit reached (max 16 markers)",
+                                        "Редактор приключений: достигнут лимит блокировок (макс. 16 маркеров)"));
             }
         }
     } else if (is_ed_follower() && g_guest.synced) {
@@ -1589,16 +1786,40 @@ static void request_lease_local(uint32_t uid, uint8_t action)
     }
 }
 
+static void flush_deferred_blobs()
+{
+    if (!in_edit_mode() || local_drag_active() || g_deferred_blobs.empty())
+        return;
+    uint32_t cur_sid = is_ed_leader() ? (g_host.active() ? g_host.state.session_id : 0u)
+                                      : (g_guest.synced ? g_guest.state.session_id : 0u);
+    auto ready = g_deferred_blobs.take_ready(false);
+    for (auto& b : ready) {
+        if (cur_sid == 0 || b.session_id != cur_sid)
+            continue;
+        NativeJob job;
+        job.kind = (b.blob_kind == adv_editor_ext::BLOB_TERRAFORM) ? NativeJobKind::ApplyTerraformBlob
+                                                                   : NativeJobKind::ApplyResourceBlob;
+        job.actor_id = b.actor_id;
+        job.session_id = b.session_id;
+        job.rebroadcast_merged = (is_ed_leader() && b.blob_kind == adv_editor_ext::BLOB_RESOURCE);
+        job.preserve_markers = true;
+        job.blob = std::move(b.bytes);
+        queue_native_job(std::move(job));
+    }
+}
+
 static void release_all_drag_leases()
 {
     for (uint32_t uid : g_drag_leases.take_all())
         request_lease_local(uid, wire::adv_editor::LEASE_RELEASE);
+    flush_deferred_blobs();
 }
 
 static void release_settled_drag_leases(double now)
 {
     for (uint32_t uid : g_drag_leases.take_settled(now))
         request_lease_local(uid, wire::adv_editor::LEASE_RELEASE);
+    flush_deferred_blobs();
 }
 
 static bool flush_dirty_transforms(bool force_all)
@@ -1788,12 +2009,17 @@ static void SK_THISCALL h_SyncMarkerTransform(void* data, void* marker, bool sna
     const LeaseTable& lt = is_ed_leader() ? g_host.leases : g_guest.leases;
 
     if (!lt.can_edit(my_id(), uid, g_now)) {
-        if (auto mit = st.markers.find(uid); mit != st.markers.end()) {
-            callguard::Hold applying(g_applying);
-            write_marker_transform_native(data, marker, mit->second.pos, mit->second.rot, mit->second.scale, true);
+        // BUG-1816 (GD-50): Editor Leader dragging a Guest-leased marker preempts the Guest's lease cleanly.
+        if (is_ed_leader())
+            request_lease_local(uid, wire::adv_editor::LEASE_ACQUIRE, true);
+        if (!lt.can_edit(my_id(), uid, g_now)) {
+            if (auto mit = st.markers.find(uid); mit != st.markers.end()) {
+                callguard::Hold applying(g_applying);
+                write_marker_transform_native(data, marker, mit->second.pos, mit->second.rot, mit->second.scale, true);
+            }
+            throttled_feed("Adventure Editor: marker is locked by " + player_label(lt.holder_of(uid, g_now)));
+            return;
         }
-        throttled_feed("Adventure Editor: marker is locked by " + player_label(lt.holder_of(uid, g_now)));
-        return;
     }
 
     o_SyncMarkerTransform(data, marker, snap);
@@ -1878,17 +2104,21 @@ static void SK_THISCALL h_DeleteAct(void* data, int act_index)
         o_DeleteAct(data, act_index);
         return;
     }
+    if (!is_ed_leader()) {
+        // BUG-1816 (GD-50): Restrict destructive act deletion to the Editor Leader.
+        throttled_feed(i18n::tr("Adventure Editor: only the Editor Leader can delete acts",
+                                "Редактор приключений: удалять акты может только лидер редактора"));
+        return;
+    }
     wire::adv_editor::OpData op;
     op.kind = wire::adv_editor::OP_DELETE_ACT;
     op.act = (uint8_t)std::clamp(act_index, 0, (int)wire::adv_editor::kMaxActs - 1);
-    if (is_ed_leader()) {
-        o_DeleteAct(data, act_index);
-        if (host_commit_and_broadcast(my_id(), 0, op, false))
-            g_undo_router.mark_synced_gesture();
-    } else {
-        if (guest_send_op_req(op) != 0)
-            g_undo_router.mark_synced_gesture();
-    }
+    std::vector<uint8_t> pre_blob;
+    if (g_editor_full_fix)
+        serialize_authoritative_resource_for_broadcast(data, pre_blob);
+    o_DeleteAct(data, act_index);
+    if (host_commit_and_broadcast(my_id(), 0, op, false, nullptr, nullptr, pre_blob.empty() ? nullptr : &pre_blob))
+        g_undo_router.mark_synced_gesture();
 }
 
 static void SK_THISCALL h_SetCaptainAsset(void* data, const uint32_t* key)
@@ -1897,19 +2127,20 @@ static void SK_THISCALL h_SetCaptainAsset(void* data, const uint32_t* key)
         o_SetCaptainAsset(data, key);
         return;
     }
+    if (!is_ed_leader()) {
+        // BUG-1816 (GD-50): Restrict adventure captain override to the Editor Leader.
+        throttled_feed(i18n::tr("Adventure Editor: only the Editor Leader can change the adventure captain",
+                                "Редактор приключений: менять капитана приключения может только лидер редактора"));
+        return;
+    }
     wire::adv_editor::OpData op;
     op.kind = wire::adv_editor::OP_SET_CAPTAIN;
     op.key.v[0] = key[0];
     op.key.v[1] = key[1];
     op.key.v[2] = key[2];
-    if (is_ed_leader()) {
-        o_SetCaptainAsset(data, key);
-        if (host_commit_and_broadcast(my_id(), 0, op, false))
-            g_undo_router.mark_synced_gesture();
-    } else {
-        if (guest_send_op_req(op) != 0)
-            g_undo_router.mark_synced_gesture();
-    }
+    o_SetCaptainAsset(data, key);
+    if (host_commit_and_broadcast(my_id(), 0, op, false))
+        g_undo_router.mark_synced_gesture();
 }
 
 static void SK_THISCALL h_CommitHistory(void* data)
@@ -1921,14 +2152,13 @@ static void SK_THISCALL h_CommitHistory(void* data)
     if (!g_dirty_xforms.empty())
         flush_dirty_transforms(true);
     release_all_drag_leases();
-    UndoRoute route = g_undo_router.on_commit_history();
+    UndoRoute route = g_undo_router.on_commit_history(g_last_remote_blob_rev);
     if (route == UndoRoute::Native) {
         o_CommitHistory(data);
-        // BUG-1671: Sync all non-marker scenario edits (act properties, goals, cast stats/behaviors/renames/
-        // disguises/palettes/dialogues, patrol waypoints, captain lock/HP/crew, metadata) via cScenarioResource blob.
+        // BUG-1671 / BUG-1816 (GD-49): Re-apply authoritative marker transforms on Leader before broadcasting BLOB_RESOURCE.
         if (g_editor_full_fix) {
             std::vector<uint8_t> blob;
-            if (serialize_scenario_resource(data, blob))
+            if (serialize_authoritative_resource_for_broadcast(data, blob))
                 send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob);
         }
     }
@@ -1943,7 +2173,7 @@ static void SK_THISCALL h_TerraformCommitHistory(void* tf)
         o_TerraformCommitHistory(tf);
     if (!game::on_main() || !hooks_active() || !tf)
         return;
-    g_undo_router.on_native_commit();
+    g_undo_router.on_native_commit(g_last_remote_blob_rev);
     g_terraform_dirty = true;
     g_last_terraform_data = scenario_data();
     if (!g_editor_full_fix)
@@ -1953,28 +2183,31 @@ static void SK_THISCALL h_TerraformCommitHistory(void* tf)
         send_editor_blob(adv_editor_ext::BLOB_TERRAFORM, blob);
 }
 
-// BUG-1671 / BUG-1790 (GAW-07): Sync Test Play transition (SwitchToPlayMode 0x00EF12D0) so both editors enter
-// Play test together without truncating >15 KB resource blobs in g_blob_out_queues.
+// BUG-1671 / BUG-1790 (GAW-07) / BUG-1816 (GD-64): Only the Editor Leader transitions the group into Test Play;
+// Guests clicking Test Play notify the Leader instead of yanking teammates out of active edits and wiping Undo.
 static void SK_THISCALL h_SwitchToPlayMode(void* sm, uint32_t arg1)
 {
     if (game::on_main() && hooks_active() && g_editor_full_fix) {
-        if (void* data = scenario_data()) {
-            if (is_ed_leader()) {
+        TestPlayAction act = decide_test_play_local(is_ed_leader());
+        if (act == TestPlayAction::GuestNotifyLeader) {
+            wire::adv_editor::DraftHeader hdr{g_guest.state.draft_key, g_guest.state.session_id};
+            adv_editor_ext::TestPlayMsg tp{hdr.draft_key, hdr.session_id, 1u};
+            send_to_peer_u8(ed_leader_peer(), adv_editor_ext::K_ED_TEST_PLAY, tp, true);
+            throttled_feed(i18n::tr("Adventure Editor: requested Test Play from the Editor Leader",
+                                    "Редактор приключений: отправлен запрос тестового запуска лидеру редактора"));
+            return;
+        }
+        if (act == TestPlayAction::LeaderBroadcastAndEnter) {
+            if (void* data = scenario_data()) {
                 std::vector<uint8_t> blob;
-                if (serialize_scenario_resource(data, blob))
+                if (serialize_authoritative_resource_for_broadcast(data, blob))
                     send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob);
             }
-        }
-        drain_outgoing_blobs(true);
-        wire::adv_editor::DraftHeader hdr =
-            is_ed_leader() ? wire::adv_editor::DraftHeader{g_host.state.draft_key, g_host.state.session_id}
-                           : wire::adv_editor::DraftHeader{g_guest.state.draft_key, g_guest.state.session_id};
-        adv_editor_ext::TestPlayMsg tp{hdr.draft_key, hdr.session_id, 1u};
-        if (is_ed_leader())
+            drain_outgoing_blobs(true);
+            adv_editor_ext::TestPlayMsg tp{g_host.state.draft_key, g_host.state.session_id, 1u};
             broadcast_editor_u8(adv_editor_ext::K_ED_TEST_PLAY, tp, true);
-        else
-            send_to_peer_u8(ed_leader_peer(), adv_editor_ext::K_ED_TEST_PLAY, tp, true);
-        g_test_plays++;
+            g_test_plays++;
+        }
     }
     if (o_SwitchToPlayMode)
         o_SwitchToPlayMode(sm, arg1);
@@ -2013,6 +2246,14 @@ static void SK_THISCALL h_Undo(void* hist)
     if (route == UndoRoute::None)
         return;
     if (route == UndoRoute::Native) {
+        // BUG-1816 (GD-50): Refuse stale native Ctrl+Z that would silently overwrite newer teammate commits.
+        if (g_undo_router.is_native_undo_blocked()) {
+            g_undo_router.discard_blocked_native_undo();
+            throttled_feed(i18n::tr(
+                "Undo blocked: a teammate committed newer changes (undoing locally would overwrite their work)",
+                "Отмена заблокирована: напарник внёс более новые правки (локальная отмена перезаписала бы их)"));
+            return;
+        }
         g_undo_router.consume_undo(UndoRoute::Native);
         void* sm = scenario_mode();
         void* tf = (g_editor_full_fix && sm && skg::readable(sm, 0x20)) ? skg::field<void*>(sm, 0x18) : nullptr;
@@ -2050,7 +2291,7 @@ static void SK_THISCALL h_Undo(void* hist)
             // BUG-1790 (GAW-12): Only send BLOB_RESOURCE when scenario resource bytes actually changed
             // (so pure Terraform undo does not trigger a needless full scene reload on peers).
             std::vector<uint8_t> blob;
-            if (serialize_scenario_resource(data, blob)) {
+            if (serialize_authoritative_resource_for_broadcast(data, blob)) {
                 uint32_t res_crc_after = adv_editor_ext::crc32_bytes(blob.data(), blob.size());
                 if (!had_res_before || blob.size() != res_size_before || res_crc_after != res_crc_before)
                     send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob);
@@ -2096,6 +2337,13 @@ static void SK_THISCALL h_Redo(void* hist)
     if (route == UndoRoute::None)
         return;
     if (route == UndoRoute::Native) {
+        // BUG-1816 (GD-50): Refuse stale native Ctrl+Y that would silently overwrite newer teammate commits.
+        if (g_undo_router.is_native_redo_blocked()) {
+            g_undo_router.discard_blocked_native_redo();
+            throttled_feed(i18n::tr("Redo blocked: a teammate committed newer changes",
+                                    "Повтор заблокирован: напарник внёс более новые правки"));
+            return;
+        }
         g_undo_router.consume_redo(UndoRoute::Native);
         void* sm = scenario_mode();
         void* tf = (g_editor_full_fix && sm && skg::readable(sm, 0x20)) ? skg::field<void*>(sm, 0x18) : nullptr;
@@ -2132,7 +2380,7 @@ static void SK_THISCALL h_Redo(void* hist)
         if (g_editor_full_fix && data) {
             // BUG-1790 (GAW-12): Only send BLOB_RESOURCE when scenario resource bytes actually changed.
             std::vector<uint8_t> blob;
-            if (serialize_scenario_resource(data, blob)) {
+            if (serialize_authoritative_resource_for_broadcast(data, blob)) {
                 uint32_t res_crc_after = adv_editor_ext::crc32_bytes(blob.data(), blob.size());
                 if (!had_res_before || blob.size() != res_size_before || res_crc_after != res_crc_before)
                     send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob);
@@ -2178,11 +2426,21 @@ static void SK_THISCALL h_Save(void* data, bool save_as)
         }
         if (hooks_active()) {
             uint32_t rev = is_ed_leader() ? g_host.state.rev : g_guest.state.rev;
-            H->log(M, SK_INFO, "adv_editor: local save triggered (save_as=%d rev=%u)", (int)save_as, rev);
+            H->log(M, SK_INFO, "adv_editor: local save triggered (save_as=%d rev=%u leader=%d)", (int)save_as, rev,
+                   (int)is_ed_leader());
             if (C.feed) {
-                char buf[96];
-                snprintf(buf, sizeof buf, "Adventure Editor: saved draft at rev %u", rev);
-                C.feed(buf);
+                if (is_ed_leader()) {
+                    C.feed(std::string(i18n::tr("Adventure Editor: saved draft at rev ",
+                                                "Редактор приключений: черновик сохранён на ревизии ")) +
+                           std::to_string(rev));
+                } else {
+                    // BUG-1816 (GD-64): Clarify that a Guest save only writes a local backup copy.
+                    C.feed(std::string(i18n::tr("Adventure Editor: saved local backup at rev ",
+                                                "Редактор приключений: сохранена локальная копия на ревизии ")) +
+                           std::to_string(rev) +
+                           i18n::tr(" (only the Host saves the canonical adventure)",
+                                    " (основное приключение сохраняет только хост)"));
+                }
             }
         }
     }
@@ -2274,6 +2532,8 @@ static void dispatch_editor_message(uint8_t from, uint8_t kind, net::Reader& r)
         for (auto& a : ready) {
             if (a.actor_id == me && a.client_op_id != 0)
                 g_pending_undo_ops.erase(a.client_op_id);
+            else if (a.actor_id != me)
+                note_remote_editor_commit();
             NativeJob job;
             job.kind = NativeJobKind::ApplyOp;
             job.applied = std::move(a);
@@ -2318,7 +2578,12 @@ static void dispatch_editor_message(uint8_t from, uint8_t kind, net::Reader& r)
                 g_drag_leases.forget(lm.uid);
                 if (const MarkerRec* m = g_guest.find_marker(lm.uid))
                     queue_snap_back_marker(*m);
-                throttled_feed("Adventure Editor: marker locked by " + player_label(lm.owner_id));
+                if (lm.owner_id == kNoOwner) {
+                    throttled_feed(i18n::tr("Adventure Editor: lease limit reached (max 16 markers)",
+                                            "Редактор приключений: достигнут лимит блокировок (макс. 16 маркеров)"));
+                } else {
+                    throttled_feed("Adventure Editor: marker locked by " + player_label(lm.owner_id));
+                }
             } else if (lm.action == LEASE_EXPIRED && lm.owner_id == me) {
                 g_drag_leases.forget(lm.uid);
             }
@@ -2410,11 +2675,23 @@ static void dispatch_editor_message(uint8_t from, uint8_t kind, net::Reader& r)
         if (!g_blob_assembler.push(stream_owner, chunk, assembled))
             return;
         uint8_t bkind = chunk.blob_kind;
-        if (is_ed_leader())
+        if (stream_owner != me)
+            note_remote_editor_commit();
+        // BUG-1816 (GD-49): On Leader, BLOB_TERRAFORM relays immediately; BLOB_RESOURCE merges authoritative
+        // markers locally first inside apply_scenario_resource_blob before rebroadcasting.
+        if (is_ed_leader() && bkind == adv_editor_ext::BLOB_TERRAFORM)
             send_editor_blob(bkind, assembled, 0xFF, from, from);
+        if (stream_owner != me && local_drag_active() && !has_pending_test_play_job()) {
+            g_deferred_blobs.enqueue(chunk.session_id, bkind, stream_owner, std::move(assembled));
+            break;
+        }
         NativeJob job;
         job.kind = (bkind == adv_editor_ext::BLOB_TERRAFORM) ? NativeJobKind::ApplyTerraformBlob
                                                              : NativeJobKind::ApplyResourceBlob;
+        job.actor_id = stream_owner;
+        job.session_id = chunk.session_id;
+        job.rebroadcast_merged = (is_ed_leader() && bkind == adv_editor_ext::BLOB_RESOURCE);
+        job.preserve_markers = true;
         job.blob = std::move(assembled);
         queue_native_job(std::move(job));
         break;
@@ -2423,20 +2700,15 @@ static void dispatch_editor_message(uint8_t from, uint8_t kind, net::Reader& r)
         adv_editor_ext::TestPlayMsg tp;
         if (!g_editor_full_fix || !tp.read(r) || !tp.entering_play)
             return;
-        if (is_ed_leader() && from != me && g_host.active() && tp.session_id == g_host.state.session_id) {
-            // BUG-1790 (GAW-07): On follower-initiated Test Play, Leader serializes and flushes the
-            // authoritative BLOB_RESOURCE to peers before relaying K_ED_TEST_PLAY and entering Play Mode.
-            if (data) {
-                std::vector<uint8_t> blob;
-                if (serialize_scenario_resource(data, blob))
-                    send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob);
-            }
-            drain_outgoing_blobs(true);
-            broadcast_editor_u8(adv_editor_ext::K_ED_TEST_PLAY, tp, true, from);
-            NativeJob job;
-            job.kind = NativeJobKind::EnterTestPlay;
-            queue_native_job(std::move(job));
-        } else if (is_ed_follower() && from == ldr && g_guest.synced && tp.session_id == g_guest.state.session_id) {
+        TestPlayAction act = decide_test_play_remote(is_ed_leader(), from == ldr);
+        if (act == TestPlayAction::LeaderShowGuestRequest && from != me && g_host.active() &&
+            tp.session_id == g_host.state.session_id) {
+            // BUG-1816 (GD-64): Guest Test Play click notifies Leader instead of forcibly entering Test Play.
+            if (C.feed)
+                C.feed(player_label(from) + i18n::tr(" wants to Test Play", " хочет запустить тестовую игру"));
+            H->log(M, SK_INFO, "adv_editor: guest %u requested Test Play (leader stays in Edit Mode)", (unsigned)from);
+        } else if (act == TestPlayAction::FollowerEnterFromLeader && g_guest.synced &&
+                   tp.session_id == g_guest.state.session_id) {
             NativeJob job;
             job.kind = NativeJobKind::EnterTestPlay;
             queue_native_job(std::move(job));
@@ -2587,6 +2859,24 @@ static void on_player_leave(uint8_t id)
 LIFECYCLE_HOOK("adv_editor.leave", lifecycle::kPlayerLeave, 0,
                [](const lifecycle::Ctx& c) { on_player_leave(c.player); }, false);
 
+static void tick_selection_lease(void* data, double now)
+{
+    if (!hooks_active() || !data)
+        return;
+    uint32_t sel_uid = native_selected_marker_uid(data);
+    const LeaseTable& lt = is_ed_leader() ? g_host.leases : g_guest.leases;
+    auto step = g_sel_leases.update(sel_uid, my_id(), lt, g_drag_leases, now);
+    if (step.release_uid != 0)
+        request_lease_local(step.release_uid, wire::adv_editor::LEASE_RELEASE);
+    if (step.notify_conflict && step.conflict_holder != kNoOwner) {
+        throttled_feed(std::string(i18n::tr("Adventure Editor: selected marker is currently leased by ",
+                                            "Редактор приключений: выбранный маркер сейчас занят игроком ")) +
+                       player_label(step.conflict_holder));
+    } else if (step.acquire_uid != 0) {
+        request_lease_local(step.acquire_uid, wire::adv_editor::LEASE_ACQUIRE, false);
+    }
+}
+
 // ---------------- Frame Tick & Init ----------------
 void tick(double now)
 {
@@ -2680,6 +2970,8 @@ void tick(double now)
         }
         flush_dirty_transforms(false);
         release_settled_drag_leases(now);
+        flush_deferred_blobs();
+        tick_selection_lease(data, now);
     } else if (is_ed_follower()) {
         if (!host_reads_editor())
             return;
@@ -2706,6 +2998,8 @@ void tick(double now)
         if (g_guest.synced) {
             flush_dirty_transforms(false);
             release_settled_drag_leases(now);
+            flush_deferred_blobs();
+            tick_selection_lease(data, now);
         }
     }
 }
@@ -2740,6 +3034,7 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_PostReload = H->sym("SporeCoop::ScenarioData_PostReload");
     a_RefreshUI = H->sym("SporeCoop::ScenarioEdit_RefreshUI");
     a_SelectionPtr = H->sym("SporeCoop::ScenarioEdit_SelectionPtr");
+    a_EditStatePtr = H->sym("SporeCoop::ScenarioEdit_StatePtr");
     a_PropertyListCtor = H->sym("SporeCoop::PropertyList_Ctor");
     a_PropertyListWrite = H->sym("SporeCoop::PropertyList_Write");
     a_PropertyListRead = H->sym("SporeCoop::PropertyList_Read");
@@ -2804,7 +3099,7 @@ std::string command(const std::vector<std::string>& args)
         snprintf(buf, sizeof buf,
                  "adveditor fix=%d full=%d mode=%s sub=%d(%s) role=%s leader=%u synced=%d session=%08X rev=%u "
                  "native_markers=%zu draft_markers=%zu acts=%d act=%d can_save=%d(%d) leases=%zu undo=%u redo=%u "
-                 "tx=%u rx=%u snaps=%u/%u prev=%u/%u ltx=%u rejects=%u blobs=%u/%u testplay=%u\n",
+                 "tx=%u rx=%u snaps=%u/%u prev=%u/%u ltx=%u rejects=%u blobs=%u/%u testplay=%u rem_rev=%u def_blobs=%zu sel=%u\n",
                  (int)g_shared_editor_fix, (int)g_editor_full_fix, modes::mode_name(game::mode_id()), sub,
                  sub == 1 ? "edit" : (sub == 2 ? "play" : "none"),
                  is_ed_leader() ? (is_host() ? "host-leader" : "guest-leader")
@@ -2812,7 +3107,8 @@ std::string command(const std::vector<std::string>& args)
                  (unsigned)ed_leader_peer(), (int)(st != nullptr), st ? st->session_id : 0u, st ? st->rev : 0u,
                  native_cnt, st ? st->markers.size() : 0u, acts, active ? native_current_act() : -1, (int)can_save,
                  can_save_reason, lt ? lt->leases.size() : 0u, ud, rd, g_ops_tx, g_ops_rx, g_snaps_tx, g_snaps_rx,
-                 g_previews_tx, g_previews_rx, g_leases_tx, g_rejects_rx, g_blobs_tx, g_blobs_rx, g_test_plays);
+                 g_previews_tx, g_previews_rx, g_leases_tx, g_rejects_rx, g_blobs_tx, g_blobs_rx, g_test_plays,
+                 g_last_remote_blob_rev, g_deferred_blobs.size(), g_sel_leases.selected_uid);
         return buf;
     };
 
@@ -2877,7 +3173,7 @@ std::string command(const std::vector<std::string>& args)
                 if (!chunks.empty())
                     g_snaps_tx++;
                 std::vector<uint8_t> blob;
-                if (serialize_scenario_resource(data, blob))
+                if (serialize_authoritative_resource_for_broadcast(data, blob))
                     send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob);
                 if (g_terraform_dirty && scenario_loader_ready()) {
                     if (void* sm = scenario_mode(); sm && skg::readable(sm, 0x20)) {
@@ -3157,23 +3453,24 @@ std::string command(const std::vector<std::string>& args)
                     o_DeleteAct(data, idx);
                 return status_line() + "local act deleted\n";
             }
+            if (!is_ed_leader())
+                return status_line() + "act delete rejected: only the Editor Leader can delete acts\n";
             wire::adv_editor::OpData op;
             op.kind = wire::adv_editor::OP_DELETE_ACT;
             op.act = (uint8_t)std::clamp(idx, 0, (int)wire::adv_editor::kMaxActs - 1);
-            if (is_ed_leader()) {
-                wire::adv_editor::OpApplied applied;
-                if (!host_commit_and_broadcast(my_id(), 0, op, false, &applied))
-                    return status_line() + "act delete rejected\n";
-                g_undo_router.on_synced_op_committed_directly();
-                {
-                    callguard::Hold applying(g_applying);
-                    apply_op_native_now(data, applied);
-                }
-                return status_line() + "act deleted\n";
+            std::vector<uint8_t> pre_blob;
+            if (g_editor_full_fix)
+                serialize_authoritative_resource_for_broadcast(data, pre_blob);
+            wire::adv_editor::OpApplied applied;
+            if (!host_commit_and_broadcast(my_id(), 0, op, false, &applied, nullptr,
+                                           pre_blob.empty() ? nullptr : &pre_blob))
+                return status_line() + "act delete rejected\n";
+            g_undo_router.on_synced_op_committed_directly(g_last_remote_blob_rev);
+            {
+                callguard::Hold applying(g_applying);
+                apply_op_native_now(data, applied);
             }
-            if (guest_send_op_req(op) != 0)
-                g_undo_router.on_synced_op_committed_directly();
-            return status_line() + "act delete requested\n";
+            return status_line() + "act deleted\n";
         }
     }
 
@@ -3187,31 +3484,30 @@ std::string command(const std::vector<std::string>& args)
                 o_SetCaptainAsset(data, k.v);
             return status_line() + "local captain set\n";
         }
+        if (!is_ed_leader())
+            return status_line() + "captain set rejected: only the Editor Leader can change the captain\n";
         wire::adv_editor::OpData op;
         op.kind = wire::adv_editor::OP_SET_CAPTAIN;
         op.key = k;
-        if (is_ed_leader()) {
-            wire::adv_editor::OpApplied applied;
-            if (!host_commit_and_broadcast(my_id(), 0, op, false, &applied))
-                return status_line() + "captain set rejected\n";
-            g_undo_router.on_synced_op_committed_directly();
-            {
-                callguard::Hold applying(g_applying);
-                apply_op_native_now(data, applied);
-            }
-            return status_line() + "captain updated\n";
+        wire::adv_editor::OpApplied applied;
+        if (!host_commit_and_broadcast(my_id(), 0, op, false, &applied))
+            return status_line() + "captain set rejected\n";
+        g_undo_router.on_synced_op_committed_directly(g_last_remote_blob_rev);
+        {
+            callguard::Hold applying(g_applying);
+            apply_op_native_now(data, applied);
         }
-        if (guest_send_op_req(op) != 0)
-            g_undo_router.on_synced_op_committed_directly();
-        return status_line() + "captain update requested\n";
+        return status_line() + "captain updated\n";
     }
 
     if (args[0] == "lease" && args.size() >= 2) {
         uint32_t uid = (uint32_t)strtoul(args[1].c_str(), nullptr, 10);
         bool rel = (args.size() >= 3 && args[2] == "release");
-        request_lease_local(uid, rel ? wire::adv_editor::LEASE_RELEASE : wire::adv_editor::LEASE_ACQUIRE);
+        bool take = (args.size() >= 3 && args[2] == "take");
+        request_lease_local(uid, rel ? wire::adv_editor::LEASE_RELEASE : wire::adv_editor::LEASE_ACQUIRE,
+                            take && is_ed_leader());
         char ln[96];
-        snprintf(ln, sizeof ln, "lease %s uid=%u\n", rel ? "release" : "acquire", uid);
+        snprintf(ln, sizeof ln, "lease %s uid=%u\n", rel ? "release" : (take ? "take" : "acquire"), uid);
         return status_line() + ln;
     }
 

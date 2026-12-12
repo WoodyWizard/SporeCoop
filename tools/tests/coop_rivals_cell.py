@@ -211,13 +211,32 @@ def main():
         ck('blocked' in blocked_out and h_pvp1 == h_pvp0 and g_dmg1 == g_dmg0,
            f'Neutral blocks Cell PvP (pvp_out +{h_pvp1 - h_pvp0}, guest dmg +{g_dmg1 - g_dmg0})')
 
-        # 4b. War: real spike contact lands war PvP hit and deals real damage to guest
-        h_w0 = cell_rivals_stats(host)
-        g_w0 = cell_rivals_stats(guest)
-        g_dmg_w0 = pool_nums(guest)['dmg'] or 0
+        # 4b. War: verify GD-05 diverged-tier block first, then equalize growth tiers for real spike contact PvP
         host.call('coop.rivals war 1')
         war_ok = wait_for(lambda: '0-1=War' in rivals_out(host) and '0-1=War' in rivals_out(guest), 8.0)
         ck(bool(war_ok), 'War declared and synced (0-1=War)')
+
+        hf_cur = pool_nums(host)['food'] or 0
+        gf_cur = pool_nums(guest)['food'] or 0
+        if (hf_cur // 100) != (gf_cur // 100):
+            tier_blk = host.call('coop.pool rivals hit 1 2').get('out') or ''
+            ck('blocked' in tier_blk,
+               f'GD-05: diverged growth tiers block Cell Rivals PvP (host={hf_cur}, guest={gf_cur}, out={tier_blk.strip()})')
+            if hf_cur > gf_cur:
+                guest.call(f'coop.pool foodlocal {hf_cur - gf_cur}')
+            else:
+                host.call(f'coop.pool foodlocal {gf_cur - hf_cur}')
+            wait_for(
+                lambda: ((pool_nums(host)['food'] or 0) // 100) == ((pool_nums(guest)['food'] or 0) // 100),
+                6.0,
+            )
+            time.sleep(2.5)  # allow growth-tier scale sync & progress packets to converge
+            guest.call('coop.pool swimto partner tp')
+            time.sleep(1.0)
+
+        h_w0 = cell_rivals_stats(host)
+        g_w0 = cell_rivals_stats(guest)
+        g_dmg_w0 = pool_nums(guest)['dmg'] or 0
 
         t0 = time.time()
         step = 0

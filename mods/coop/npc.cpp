@@ -50,6 +50,11 @@
 #include "dna_ledger.h"
 #include "trace.h"
 
+namespace coop_core {
+extern int g_home_kill_suppress_count;
+extern double g_home_kill_suppress_until;
+}
+
 namespace npc {
 
 static const SkHost* H;
@@ -1487,23 +1492,28 @@ struct AiPartnerSnap {
     bool live = false;
     bool sneaking = false;
     bool dead = false;
+    bool downed = false; // GD-07 (BUG-1808): exclude downed puppets from enemy AI targeting
 };
 static AiPartnerSnap g_ai_partners[8];
 static bool g_ai_host_sneaking = false;
+static bool g_ai_host_downed = false;
 
 static void clear_ai_partners()
 {
     for (auto& s : g_ai_partners)
         s = AiPartnerSnap{};
     g_ai_host_sneaking = false;
+    g_ai_host_downed = false;
 }
 
 static void refresh_ai_partners()
 {
     clear_ai_partners();
     void* av = game::avatar();
-    if (av && !game::is_dead(av))
+    if (av && !game::is_dead(av)) {
         g_ai_host_sneaking = game::sneaking(av);
+        g_ai_host_downed = revive::down();
+    }
     if (!C.sess)
         return;
     for (auto& p : C.sess->players()) {
@@ -1513,7 +1523,9 @@ static void refresh_ai_partners()
         net::Vec3 gp{};
         bool dead = (C.player_dead && C.player_dead(p.id)) || !pup || game::is_dead(pup);
         bool live = pup && game::is_puppet(pup) && !dead && (!C.player_pos || C.player_pos(p.id, gp));
-        g_ai_partners[p.id] = {pup, live ? game::position(pup) : net::Vec3{}, live, live && game::sneaking(pup), dead};
+        bool downed = live && revive::is_down(p.id);
+        g_ai_partners[p.id] = {pup, live ? game::position(pup) : net::Vec3{}, live, live && game::sneaking(pup), dead,
+                               downed};
     }
 }
 
@@ -1569,7 +1581,7 @@ static void* ai_target(void* c)
     if (creature_rivals::active() && game::in_creature_stage()) {
         uint8_t fam = creature_rivals::creature_family_owner(c);
         if (fam == 0) {
-            // BUG-1652: Host's home family proactively defends against approaching War Guests (or Neutral+FF attackers) within 45 m.
+            // BUG-1652 / GD-02 (BUG-1808): Host's home family defends strictly against War Guests within 45 m.
             net::Vec3 np = game::position(c);
             void* hostile_pup = nullptr;
             float best_d = 45.f;
@@ -1578,10 +1590,9 @@ static void* ai_target(void* c)
                     continue;
                 const auto& ps = g_ai_partners[p.id];
                 void* cur = C.puppet_of ? C.puppet_of(p.id) : nullptr;
-                if (!ps.live || !ps.pup || ps.pup != cur || ps.sneaking)
+                if (!ps.live || !ps.pup || ps.pup != cur || ps.sneaking || ps.downed)
                     continue;
-                bool hostile = rivals::at_war(0, p.id) || has_stim_from(c, ps.pup);
-                if (!hostile)
+                if (!rivals::at_war(0, p.id))
                     continue;
                 float d = net::dist(np, ps.pos);
                 if (d < best_d) {
@@ -1595,21 +1606,20 @@ static void* ai_target(void* c)
             }
         } else if (fam >= 1 && fam < rivals::kMaxPlayers) {
             void* av = game::avatar();
-            if (av && !game::is_dead(av)) {
+            if (av && !game::is_dead(av) && !g_ai_host_downed && rivals::at_war(0, fam)) {
                 bool targeting_host = false;
                 if (skg::readable(c, 0xE7C + 4)) {
                     void* tgt = skg::field<void*>(c, 0xE7C);
                     targeting_host = (tgt == av || tgt == (uint8_t*)av + game::kCombatOff);
                 }
                 float d_host = net::dist(game::position(c), game::position(av));
-                bool war_near = rivals::at_war(0, fam) && d_host <= 45.f && !g_ai_host_sneaking;
-                bool hit_by_host = d_host <= 45.f && has_stim_from(c, av);
-                if (war_near || targeting_host || hit_by_host) {
+                bool war_near = d_host <= 45.f && !g_ai_host_sneaking;
+                if (war_near || targeting_host) {
                     g_ai_target.erase(c);
                     return nullptr;
                 }
             }
-            // BUG-1652: Guest home family defends against another rival player at War within 45 m OR who hit it (Neutral+FF).
+            // BUG-1652 / GD-02 (BUG-1808): Guest home family defends strictly against War rivals within 45 m.
             net::Vec3 np = game::position(c);
             void* war_pup = nullptr;
             float best_war = 45.f;
@@ -1618,9 +1628,9 @@ static void* ai_target(void* c)
                     continue;
                 const auto& ps = g_ai_partners[p.id];
                 void* cur = C.puppet_of ? C.puppet_of(p.id) : nullptr;
-                if (!ps.live || !ps.pup || ps.pup != cur || ps.sneaking)
+                if (!ps.live || !ps.pup || ps.pup != cur || ps.sneaking || ps.downed)
                     continue;
-                if (!rivals::at_war(p.id, fam) && !has_stim_from(c, ps.pup))
+                if (!rivals::at_war(p.id, fam))
                     continue;
                 float d = net::dist(np, ps.pos);
                 if (d < best_war) {
@@ -1650,8 +1660,9 @@ static void* ai_target(void* c)
     // the pack and the avatar's family follow and defend the host's avatar
     if (av && !game::is_dead(c) && game::herd_of(c) != game::avatar_herd()) {
         net::Vec3 np = game::position(c);
-        // BUG-1709 (CRE-27): dead or sneaking Host must not keep wild predators locked away from visible nearby Guests
-        float best = (game::is_dead(av) || g_ai_host_sneaking)
+        // BUG-1709 (CRE-27) / GD-07 (BUG-1808): dead, sneaking, or downed Host must not hold wild predator aggro
+        // away from standing nearby Guests (prevents invincible downed decoy exploit).
+        float best = (game::is_dead(av) || g_ai_host_sneaking || g_ai_host_downed)
                          ? kPartnerAiRange
                          : std::min(net::dist(np, game::position(av)), kPartnerAiRange);
         for (auto& p : C.sess->players()) {
@@ -1659,7 +1670,7 @@ static void* ai_target(void* c)
                 continue;
             const auto& ps = g_ai_partners[p.id];
             void* cur = C.puppet_of ? C.puppet_of(p.id) : nullptr;
-            if (!ps.live || !ps.pup || ps.pup != cur || ps.sneaking)
+            if (!ps.live || !ps.pup || ps.pup != cur || ps.sneaking || ps.downed)
                 continue;
             // 3 m either way: an NPC between the two players does not switch every frame
             float d = net::dist(np, ps.pos) + (ps.pup == was ? -3.f : 3.f);
@@ -2931,6 +2942,42 @@ static void pack_spares_partners(const std::vector<void*>& creatures)
     }
 }
 
+// GD-07 (BUG-1808): clear wild enemy targets & combat stimuli aimed at downed player bodies so bosses/epics
+// cannot be tanked indefinitely by an invincible 1 HP downed decoy.
+static void clear_downed_targets(const std::vector<void*>& creatures)
+{
+    if (!game::in_creature_stage() || !C.sess || !revive::pending())
+        return;
+    std::vector<void*> downed_bodies;
+    if (revive::down()) {
+        if (void* av = game::avatar())
+            downed_bodies.push_back(av);
+    }
+    for (const auto& p : C.sess->players()) {
+        if (p.id == 0 || p.id >= 8 || !revive::is_down(p.id))
+            continue;
+        void* pup = C.puppet_live ? C.puppet_live(p.id) : (C.puppet_of ? C.puppet_of(p.id) : nullptr);
+        if (pup && game::is_puppet(pup))
+            downed_bodies.push_back(pup);
+    }
+    if (downed_bodies.empty())
+        return;
+    for (void* c : creatures) {
+        if (!c || game::is_puppet(c) || c == game::avatar() || !skg::readable(c, kTargetOff + 4) || game::is_dead(c))
+            continue;
+        if (game::pack_member(c) || pack_owner_of_creature(c) < 8)
+            continue;
+        void* tgt = skg::field<void*>(c, kTargetOff);
+        for (void* db : downed_bodies) {
+            if (tgt && tgt >= db && (const uint8_t*)tgt < (const uint8_t*)db + kCreatureSpan) {
+                skg::vcall<void>(c, 0x84 / 4, (void*)nullptr, 1, 0);
+                tgt = nullptr;
+            }
+            gamefixes::clear_stimuli_from(c, db);
+        }
+    }
+}
+
 // BUG-0413: while the host's game stands still (its death caption, a cinematic, the pause menu) no
 // creature is updated and host_tick used to send nothing at all: the guests kept the proxies they had,
 // but a guest that moved meanwhile (respawned at its nest while the host lay dead, walked off) never
@@ -3227,6 +3274,7 @@ static void host_tick(double now, const std::vector<void*>& creatures)
         }
     }
     pack_spares_partners(creatures); // BUG-0512
+    clear_downed_targets(creatures); // GD-07 (BUG-1808): stop enemies attacking invincible downed player decoys
     // BUG-1770 (EARLY-18): clear any active Guest pack sneak/sprint stance when the owner dies, enters Editor, or leaves stage
     if (C.sess && game::in_creature_stage()) {
         for (uint8_t pid = 1; pid < 8; pid++) {
@@ -4546,7 +4594,7 @@ void on_world_change()
     g_guest_my_pack.clear();
     g_guest_pack_ptr.clear();
     clear_away_pack_locals(false);
-    teamplay::reset();
+    teamplay::reset(true); // genuine world change resets pack_rescue cooldown (BUG-0330)
     for (auto& [g, ks] : g_known)
         ks.clear(); // host re-sends spawns
 }
@@ -4619,7 +4667,7 @@ void on_session_end()
     g_ai_target.clear();
     clear_ai_partners();
     g_unknown_ids.clear();
-    teamplay::reset();
+    teamplay::reset(false); // GD-07 (BUG-1808): preserve pack_rescue cooldown across same-world disconnect/rejoin
 }
 LIFECYCLE_HOOK("npc.session", lifecycle::kSessionEnd, -90, [](const lifecycle::Ctx&) { on_session_end(); }, true); // C2 (BUG-1141): end_session
 
@@ -4891,7 +4939,9 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             }
         } else if (creature_hp::drop_partner_hit(npc)) // BUG-0374: the host's pack / family (npc.party_peace)
             break;
-        float dmg = teamplay::on_player_hit(npc, from, net::sane_damage(q.damage, kMaxHit));
+        float dmg = net::sane_damage(q.damage, kMaxHit);
+        if (game::in_creature_stage())
+            dmg = teamplay::on_player_hit(npc, from, dmg);
         if (!(dmg > 0.f))
             break;
         if (!rival_owned)
@@ -4901,10 +4951,20 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         // A guest's puppet is not it, so a guest's kill paid nothing. The pack shares its progress:
         // the lethal hit lands as the host avatar's (one hit, the target dies, no aggro to move).
         void* av = game::avatar();
+        const bool home_fam_kill =
+            creature_rivals::active() && game::in_creature_stage() &&
+            (creature_rivals::creature_family_owner(npc) < rivals::kMaxPlayers ||
+             creature_rivals::is_player_home_species(game::species_instance(npc)));
         if (av && !game::is_dead(npc) && game::health(npc) > 0 && game::health(npc) <= dmg) {
-            attacker = av;
-            g_kills_credited++;
-            dna_ledger::g_credit.kill(from, H->time_seconds()); // the DNA it pays is that guest's hunt
+            if (home_fam_kill) {
+                // GD-29 (BUG-1809): suppress kill DNA/evolution gains from killing player home-family species.
+                coop_core::g_home_kill_suppress_count = std::min(coop_core::g_home_kill_suppress_count + 1, 8);
+                coop_core::g_home_kill_suppress_until = H->time_seconds() + 0.5;
+            } else {
+                attacker = av;
+                g_kills_credited++;
+                dna_ledger::g_credit.kill(from, H->time_seconds()); // the DNA it pays is that guest's hunt
+            }
         }
         {
             // WP-H1 (BUG-1471): the game's kill credit inside (cPlayer::AddTraitProgress, the DNA) is this guest's act
@@ -4946,7 +5006,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 revive::note_pvp_damage(from, 0);
                 relay_guest_pack_cmd(from, 0x10u, 0u, 0xFFFFu, 0);
                 float dmg = d.damage;
-                {
+                if (game::in_creature_stage()) {
                     revive::PvpDamageScope pvp_scope(true); // BUG-1773 (EARLY-10): skip pack_rescue on lethal PvP
                     dmg = teamplay::on_own_damage(av, d.damage);
                 }
@@ -5039,7 +5099,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             }
         }
         float dmg = d.damage;
-        {
+        if (game::in_creature_stage()) {
             revive::PvpDamageScope pvp_scope(pvp_src); // BUG-1773 (EARLY-10): skip pack_rescue on lethal PvP
             dmg = teamplay::on_own_damage(av, d.damage);
         }
@@ -5107,7 +5167,8 @@ bool damage_filter(void* c, float& damage, int type, void* attacker)
             return false; // the puppet mirrors that player's own health
         }
         if (c == av) {
-            damage = teamplay::on_own_damage(av, damage);
+            if (game::in_creature_stage())
+                damage = teamplay::on_own_damage(av, damage);
             log_hit(C.sess->my_id(), attacker, damage, "");
         }
         return true;
@@ -5167,7 +5228,9 @@ bool damage_filter(void* c, float& damage, int type, void* attacker)
             }
             if (npc_attacker && !rival_owned)
                 damage = party::npc_hits_player(damage); // (before the pack rescue and the revive: they see the real hit)
-            damage = teamplay::on_own_damage(av, damage);
+            // GD-25 / GD-18 / GD-44: strictly guard Creature teamplay/revive hooks to Creature stage only.
+            if (game::in_creature_stage())
+                damage = teamplay::on_own_damage(av, damage);
             log_hit(0, attacker, damage, "");
             if (creature_rivals::active() && attacker && attacker != av &&
                 (!game::attacker_owner_fix() || game::creature_listed(attacker)))
@@ -5195,26 +5258,58 @@ bool damage_filter(void* c, float& damage, int type, void* attacker)
                     (creature_hp::host_party(attacker) || pack_owner_of_creature(attacker) < 8))
                     return false; // BUG-1709 (CRE-08): block Together pack/family-vs-pack/family friendly fire
             }
+            // GD-25 (BUG-1808): scale player-owned AI packmates' incoming and outgoing wild-NPC damage
+            // via party::npc_hits_player / party::player_hits_npc so packmates follow all.party_difficulty.
+            const bool in_cr = game::in_creature_stage();
+            const bool vic_is_pack = in_cr && (game::pack_member(c) || pack_owner_of_creature(c) < 8);
+            const bool att_listed_npc = npc_attacker && (!game::attacker_owner_fix() || game::creature_listed(attacker));
+            const bool att_is_pack =
+                in_cr && att_listed_npc && (game::pack_member(attacker) || pack_owner_of_creature(attacker) < 8);
+            if (vic_is_pack && npc_attacker && !att_is_pack) {
+                bool att_rival_owned =
+                    creature_rivals::active() && att_listed_npc && rivals_creature_owner_host(attacker) != 255;
+                if (!att_rival_owned)
+                    damage = party::npc_hits_player(damage);
+            } else if (att_is_pack && !vic_is_pack && !g_in_pack_kill_credit) {
+                bool vic_rival_owned = creature_rivals::active() && rivals_creature_owner_host(c) != 255;
+                if (!vic_rival_owned)
+                    damage = party::player_hits_npc(damage);
+            }
+            const bool home_fam_kill =
+                creature_rivals::active() && in_cr &&
+                (creature_rivals::creature_family_owner(c) < rivals::kMaxPlayers ||
+                 creature_rivals::is_player_home_species(game::species_instance(c)));
             // BUG-1678: when a Guest-owned pack member deals a lethal hit to a wild NPC on Host, redirect
             // the lethal TakeDamage inside actor::Scope(pack_owner) so kill DNA, Predator trait, and species
             // extinction credit go to that Guest instead of being stolen by Host.
-            if (!g_in_pack_kill_credit && av && attacker && attacker != av && !game::is_puppet(attacker) &&
-                game::in_creature_stage() && !game::is_dead(c) && game::health(c) > 0 && game::health(c) <= damage) {
-                uint8_t po = pack_owner_of_creature(attacker);
-                if (po >= 1 && po < 8) {
-                    callguard::Hold credit_guard(g_in_pack_kill_credit);
-                    dna_ledger::g_credit.kill(po, H->time_seconds());
-                    actor::Scope act(po);
-                    game::apply_damage(c, damage, type, av);
-                    g_kills_credited++;
-                    return false;
+            if (!g_in_pack_kill_credit && av && attacker && attacker != av && !game::is_puppet(attacker) && in_cr &&
+                !game::is_dead(c) && game::health(c) > 0 && game::health(c) <= damage) {
+                if (home_fam_kill) {
+                    // GD-29 (BUG-1809): suppress kill DNA/evolution gains from killing player home-family species.
+                    coop_core::g_home_kill_suppress_count = std::min(coop_core::g_home_kill_suppress_count + 1, 8);
+                    coop_core::g_home_kill_suppress_until = H->time_seconds() + 0.5;
+                } else {
+                    uint8_t po = pack_owner_of_creature(attacker);
+                    if (po >= 1 && po < 8) {
+                        callguard::Hold credit_guard(g_in_pack_kill_credit);
+                        dna_ledger::g_credit.kill(po, H->time_seconds());
+                        actor::Scope act(po);
+                        game::apply_damage(c, damage, type, av);
+                        g_kills_credited++;
+                        return false;
+                    }
                 }
             }
             if ((attacker == av || host_throw_hit) && !g_in_pack_kill_credit) {
                 bool rival_owned = creature_rivals::active() && rivals_creature_owner_host(c) != 255;
-                damage = teamplay::on_player_hit(c, 0, damage);
+                if (in_cr)
+                    damage = teamplay::on_player_hit(c, 0, damage);
                 if (!rival_owned)
                     damage = party::player_hits_npc(damage);
+                if (home_fam_kill && !game::is_dead(c) && game::health(c) > 0 && game::health(c) <= damage) {
+                    coop_core::g_home_kill_suppress_count = std::min(coop_core::g_home_kill_suppress_count + 1, 8);
+                    coop_core::g_home_kill_suppress_until = H->time_seconds() + 0.5;
+                }
             }
             return true;
         }

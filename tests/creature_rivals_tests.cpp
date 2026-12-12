@@ -271,27 +271,25 @@ static void test_war_pvp_hover_collision_and_settings()
     // Wild NPC always damageable
     assert(allow_creature_damage(true, false, 0, 255, TargetKind::WildNpc, false));
 
-    // Creature Rivals (BUG-1583): Neutral/Allied with Friendly Fire OFF is blocked symmetrically for BOTH Host->Guest and Guest->Host
+    // Creature Rivals (GD-02, BUG-1808): Neutral/Allied is ALWAYS blocked symmetrically, even if friendly_fire is ON
     assert(!allow_creature_damage(true, false, 0, 1, TargetKind::PlayerAvatar, false));
     assert(!allow_creature_damage(true, false, 0, 1, TargetKind::PlayerFamily, false));
     assert(!allow_creature_damage(true, false, 1, 0, TargetKind::PlayerAvatar, false));
     assert(!allow_creature_damage(true, false, 1, 0, TargetKind::PlayerFamily, false));
+    assert(!allow_creature_damage(true, true, 0, 1, TargetKind::PlayerAvatar, false));
+    assert(!allow_creature_damage(true, true, 0, 1, TargetKind::PlayerFamily, false));
+    assert(!allow_creature_damage(true, true, 1, 0, TargetKind::PlayerAvatar, false));
+    assert(!allow_creature_damage(true, true, 1, 0, TargetKind::PlayerFamily, false));
 
-    // Creature Rivals (BUG-1583): Friendly Fire ON allows PvP symmetrically for BOTH Host->Guest and Guest->Host (avatar & family)
-    assert(allow_creature_damage(true, true, 0, 1, TargetKind::PlayerAvatar, false));
-    assert(allow_creature_damage(true, true, 0, 1, TargetKind::PlayerFamily, false));
-    assert(allow_creature_damage(true, true, 1, 0, TargetKind::PlayerAvatar, false));
-    assert(allow_creature_damage(true, true, 1, 0, TargetKind::PlayerFamily, false));
-
-    // Creature Rivals: At War CAN damage rival avatar and rival family symmetrically (even if friendly_fire is off)
+    // Creature Rivals: At War CAN damage rival avatar and rival family symmetrically (regardless of friendly_fire)
     assert(allow_creature_damage(true, false, 0, 1, TargetKind::PlayerAvatar, true));
     assert(allow_creature_damage(true, false, 0, 1, TargetKind::PlayerFamily, true));
     assert(allow_creature_damage(true, false, 1, 0, TargetKind::PlayerAvatar, true));
     assert(allow_creature_damage(true, false, 1, 0, TargetKind::PlayerFamily, true));
 
-    // 3-4p: guest 1 at War with guest 2 can hit guest 2's family; cannot hit host 0's family when Neutral & FF off
+    // 3-4p: guest 1 at War with guest 2 can hit guest 2's family; cannot hit host 0's family when Neutral (even with FF on)
     assert(allow_creature_damage(true, false, 1, 2, TargetKind::PlayerFamily, true));
-    assert(!allow_creature_damage(true, false, 1, 0, TargetKind::PlayerFamily, false));
+    assert(!allow_creature_damage(true, true, 1, 0, TargetKind::PlayerFamily, false));
 
     // Never hurt own avatar or own family
     assert(!allow_creature_damage(true, true, 0, 0, TargetKind::PlayerFamily, true));
@@ -304,32 +302,35 @@ static void test_war_pvp_hover_collision_and_settings()
     assert(allow_creature_damage(false, true, 1, 0, TargetKind::PlayerAvatar, false));
     assert(!allow_creature_damage(false, true, 0, 1, TargetKind::PlayerFamily, true));
 
-    // Symmetric pair relation policy (BUG-1583)
+    // Symmetric pair relation policy (GD-02, BUG-1808): strictly War-gated in Rivals (ignores friendly_fire_setting)
     assert(resolve_player_pair_relation(0, 0, false, false, true) == kRelAllied);
     assert(resolve_player_pair_relation(1, 0, true, false, false) == kRelHostile);
     assert(resolve_player_pair_relation(0, 1, true, false, false) == kRelHostile);
-    assert(resolve_player_pair_relation(1, 0, false, false, true) == kRelHostile);
-    assert(resolve_player_pair_relation(0, 1, false, false, true) == kRelHostile);
+    assert(resolve_player_pair_relation(1, 0, false, false, true) == kRelNeutral);
+    assert(resolve_player_pair_relation(0, 1, false, false, true) == kRelNeutral);
+    assert(resolve_player_pair_relation(1, 0, false, true, true) == kRelAllied);
     assert(resolve_player_pair_relation(1, 0, false, true, false) == kRelAllied);
     assert(resolve_player_pair_relation(1, 0, false, false, false) == kRelNeutral);
 
-    // Puppet hover/collision pass-through policy (BUG-1553, BUG-1583):
-    // In Creature Rivals: War OR FF ON allows hover & collision (false); Neutral/Allied with FF OFF passes through (true)
+    // Puppet hover/collision pass-through policy (GD-02, BUG-1808):
+    // In Creature Rivals: strictly War-gated (ignore friendly_fire_setting).
     assert(!should_pass_through_puppet(true, false, true));
     assert(!should_pass_through_puppet(true, true, true));
-    assert(!should_pass_through_puppet(true, true, false));
+    assert(should_pass_through_puppet(true, true, false));
     assert(should_pass_through_puppet(true, false, false));
     // Outside Creature Rivals: follows friendly_fire setting
     assert(should_pass_through_puppet(false, false, false));
     assert(should_pass_through_puppet(false, false, true));
     assert(!should_pass_through_puppet(false, true, false));
 
-    // Cursor targeting symmetry (BUG-1583):
-    // Guest hovering Host's family in combat stance while at War (even if native returned friendly cursor 0x10!) -> Attack (7)
+    // Cursor targeting symmetry (GD-02, BUG-1808):
+    // Guest or Host hovering War rival family in combat stance -> Attack (7)
     assert(evaluate_pvp_cursor_override(true, false, 1, 0, TargetKind::PlayerFamily, true, true, 0x10) == 7);
     assert(evaluate_pvp_cursor_override(true, false, 0, 1, TargetKind::PlayerFamily, true, true, 0x10) == 7);
-    // Guest or Host hovering rival with FF ON in combat stance -> Attack (7)
-    assert(evaluate_pvp_cursor_override(true, true, 1, 0, TargetKind::PlayerAvatar, false, true, 0x10) == 7);
+    // In Creature Rivals, Neutral rival with FF ON must NOT show Attack cursor (7 -> 0x1C walk, 0x10 unchanged)
+    assert(evaluate_pvp_cursor_override(true, true, 1, 0, TargetKind::PlayerAvatar, false, true, 7) == 0x1C);
+    assert(evaluate_pvp_cursor_override(true, true, 1, 0, TargetKind::PlayerAvatar, false, true, 0x10) == -1);
+    // In Together mode, FF ON still allows Attack (7)
     assert(evaluate_pvp_cursor_override(false, true, 1, 0, TargetKind::PlayerAvatar, false, true, 0x10) == 7);
     // Host or Guest hovering partner with FF OFF (and not at War) when native tried Attack (7) -> Walk (0x1C) symmetrically!
     assert(evaluate_pvp_cursor_override(false, false, 0, 1, TargetKind::PlayerAvatar, false, true, 7) == 0x1C);
@@ -494,17 +495,36 @@ static void test_auto_tribe_transition_and_draft_items()
     // Never fires a second time
     assert(!should_auto_trigger_tribe_transition(true, true, true, false, false, 1, true, true, false, 10.0, 15.0));
 
-    std::vector<PartKey> winner = {{0x100, 0x1}, {0x200, 0x2}, {0x300, 0x3}, {0x100, 0x1}};
-    std::set<PartKey> baseline = {{0x100, 0x1}};
+    // GD-53 (BUG-1809): exclude already-owned baseline parts, format readable category/tier labels, skip empty draft
+    std::vector<PartKey> winner = {{0x100, 0x40626000u}, {0x200, 0x40626000u}, {0x300, 0x40626000u}, {0x100, 0x40626000u}};
+    std::set<PartKey> baseline = {{0x100, 0x40626000u}};
+    std::map<PartKey, PartLabelMeta> meta = {
+        {{0x200, 0x40626000u}, {{0xB00F0FECu}, 75, 3}},
+        {{0x300, 0x40626000u}, {{0xB00F0FE9u}, 25, 2}},
+    };
     std::vector<rivals::Draft::Item> items;
     std::vector<PartKey> keys;
-    build_creature_draft_items(winner, baseline, items, keys);
+    build_creature_draft_items(winner, baseline, items, keys, &meta, false);
 
-    assert(items.size() == 3 && keys.size() == 3);
-    // Unique winner-only parts come first, with human-readable labels (no raw hex)
-    assert(keys[0].first == 0x200 && keys[1].first == 0x300 && keys[2].first == 0x100);
-    assert(items[0].id == 1 && items[1].id == 2 && items[2].id == 3);
-    assert(items[0].kind == 1 && items[0].label == "Creature Part #1");
+    assert(items.size() == 2 && keys.size() == 2);
+    assert(keys[0].first == 0x200 && keys[1].first == 0x300); // 0x100 already owned -> excluded!
+    assert(items[0].id == 1 && items[1].id == 2);
+    assert(items[0].kind == 1 && items[0].label == "Mouth (Tier 3, 75 DNA)");
+    assert(items[1].label == "Eye (Tier 2, 25 DNA)");
+    assert(items[0].label.find("Creature Part #") == std::string::npos);
+
+    // 3p/4p: parts owned by ALL pickers excluded; parts owned by NO picker come before partially-owned parts
+    std::set<PartKey> any_owned = {{0x100, 0x40626000u}, {0x200, 0x40626000u}};
+    std::set<PartKey> all_owned = {{0x100, 0x40626000u}};
+    build_creature_draft_items(winner, any_owned, items, keys, &meta, true, &all_owned);
+    assert(items.size() == 2 && keys[0].first == 0x300 && keys[1].first == 0x200);
+    assert(items[0].label.find("Глаз") != std::string::npos);
+    assert(items[1].label.find("Рот") != std::string::npos);
+
+    // Winner has only parts every picker already owns -> empty draft (no fake {0,0} placeholder)
+    std::set<PartKey> all_winner(winner.begin(), winner.end());
+    build_creature_draft_items(winner, all_winner, items, keys, &meta, false);
+    assert(items.empty() && keys.empty());
 }
 
 static void test_wire_codecs()
@@ -911,6 +931,39 @@ int main()
         net::Reader r(w.data.data(), w.data.size());
         ProgressMsg out{};
         assert(read_progress(r, out) && out.parts.size() == 120);
+    }
+    // GD-08 (BUG-1809): 1-hit Ally reset farm blocked + symmetric one-time predator extinction rewards
+    {
+        PerPlayerSpeciesTables t;
+        uint32_t wild[3] = {0x99887766u, 0x2B978C46u, 0x40626200u};
+        auto i1 = t.record_impress(1, wild, 3, 2);
+        auto i2 = t.record_impress(1, wild, 3, 2);
+        auto i3 = t.record_impress(1, wild, 3, 2);
+        assert(i1.award_impress && !i1.award_ally);
+        assert(i2.award_impress && !i2.award_ally);
+        assert(i3.became_allied && i3.award_impress && i3.award_ally);
+        // Single attack lowers Allied -> Friendly AND resets impressed to 0 (cannot 1-hit + 1-impress loop)
+        assert(t.record_attack(1, wild));
+        assert(t.get_relation(1, wild[0]) == kRelFriendly);
+        assert(t.by_player[1][wild[0]].impressed == 0);
+        auto r1 = t.record_impress(1, wild, 3, 2);
+        assert(!r1.became_allied && !r1.award_impress && !r1.award_ally);
+        auto r2 = t.record_impress(1, wild, 3, 2);
+        auto r3 = t.record_impress(1, wild, 3, 2);
+        assert(r3.became_allied && !r2.award_impress && !r3.award_impress && !r3.award_ally);
+        // Symmetric extinction reward granted ONCE per wild species
+        assert(kInfPerExtinct == 35);
+        assert(t.claim_extinct_reward(wild[0]));
+        assert(!t.claim_extinct_reward(wild[0]));
+    }
+    // GD-29 (BUG-1809): pause home-nest family respawns while War rival is within 30 m
+    {
+        assert(should_pause_nest_respawn(0.0f));
+        assert(should_pause_nest_respawn(15.0f));
+        assert(should_pause_nest_respawn(30.0f));
+        assert(!should_pause_nest_respawn(30.1f));
+        assert(!should_pause_nest_respawn(-1.0f));
+        assert(!should_pause_nest_respawn(NAN));
     }
     std::printf("creature_rivals_tests: all passed\n");
     return 0;

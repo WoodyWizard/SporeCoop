@@ -33,12 +33,16 @@ void tick(void* avatar, double now); // own avatar regen
 std::string status();                // overlay line, "" if nothing
 // the target's object was freed or is another creature now: its hits do not count any more
 void forget_target(void* target);
-void reset(); // a world change or the session end: no target of before is hit again
+void reset(bool clear_cooldown = true); // a world change clears cooldowns; same-world disconnect keeps rescue CD (GD-07)
+void on_revived(double now);            // GD-07: revive recovery cross-triggers pack_rescue cooldown & combat delay
+void pause_rescue_cooldown(double dt, double now); // GD-07: freeze pack_rescue CD while downed
+double last_rescue_time();              // GD-07: timestamp of most recent pack_rescue or revive lockout
 size_t hit_targets();
 bool enabled();
 void set_enabled(bool on);
 
 constexpr float kHuntWindow = 6.f, kHuntBonus = 1.25f, kRescueDist = 15.f, kRescueCooldown = 60.f,
                 kRegenDist = 10.f, kRegenPerSec = 0.02f;
+constexpr double kRegenCombatDelay = 5.0; // GD-25 (BUG-1808): pack_heal requires >= 5 s out of combat
 
 } // namespace teamplay

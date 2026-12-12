@@ -77,7 +77,7 @@ constexpr double kOfferLife = 120.0;           // an unanswered offer is decline
 static const SkHost* H;
 static SkMod* M;
 static uintptr_t a_SpaceGame, a_AddItemByKey, a_AddAmmo, a_ConsumeAmmo, a_Trading, a_CreateTrading, a_AddMoney,
-    a_PlayerEmpire, a_PropMgr, a_GetFloat, a_Tune, a_MessageMgr;
+    a_PlayerEmpire, a_PropMgr, a_GetFloat, a_Tune, a_MessageMgr, a_BadgeRank;
 
 template <typename T>
 static T& F(void* p, uintptr_t off) { return *(T*)((uint8_t*)p + off); }
@@ -200,7 +200,7 @@ static std::vector<Offer> g_offers;
 static uint32_t g_next_id;
 static uint32_t g_sel_tool;        // instance of the selected tool on the page
 static uint8_t g_sel_to = 0xFF;    // the partner gifts go to
-static std::map<uint32_t, std::pair<double, int>> g_demand; // colony PlanetID -> (window start, units bought)
+static spacelogic::ColonyDemandTracker g_demand; // colony PlanetID -> global per-planet demand window (GD-19)
 static uint32_t g_gifts_sent, g_gifts_got, g_charges_sent, g_charges_got, g_charges_back, g_sales, g_sold,
     g_bought, g_offers_sent, g_offers_got, g_refunds;
 static int64_t g_earned, g_paid;
@@ -285,26 +285,23 @@ constexpr uintptr_t kAmmo = 0x7C, kMaxAmmo = 0x1A0, kFlags = 0x174;
 // and belong to one empire's play style). Every other ammo tool (bombs, terraforming charges,
 // colony and city tools, monoliths, fireworks, tools of mods) is giftable; tools without charges
 // (weapons, drives, scan, abduct, ...) are permanent unlocks and never are.
-static bool gift_denied(uint32_t inst)
+// GD-62 (BUG-1814): Read local Empire Rank (0..10) from cBadgeManager for superweapon gifting gate.
+static int my_empire_rank()
 {
-    static const uint32_t deny[] = {
-        0x957260CE, // Create Creature (adventures)
-        0x6A913B86, // Edit Creature (adventures)
-        0xE463F2FC, 0xBDE7AB7E, // Energy Potion (adventures)
-        0xF5B4B113, 0xB1C81165, // Repair Potion (adventures)
-        0x1E180798, // Epicize (adventures)
-        0x45C3D5E9, // Eradicate (adventures)
-        0x4E71BFA6, // AOE Repair (adventures)
-        0xF06A8152, // Defense Missile (NPC ships)
-        0x3AAB4C0E, // Place Embassy (archetype ability)
-        0x405DC1DF, // Zoo Planet (archetype ability)
-        0xCACA744A, // Global Happiness (archetype ability)
-        0x39D77A0C, // Planet Scan (archetype ability)
-    };
-    for (uint32_t d : deny)
-        if (d == inst)
-            return true;
-    return false;
+    if (!spaceext::in_space() || !a_SpaceGame || !a_BadgeRank)
+        return -1;
+    void* sg = skg::readable((void*)a_SpaceGame, 4) ? *(void**)a_SpaceGame : nullptr;
+    void* bm = (sg && skg::readable(sg, 0x74)) ? F<void*>(sg, 0x70) : nullptr;
+    if (!bm || !skg::readable(bm, 0xC0))
+        return -1;
+    return thiscall<int>(a_BadgeRank, bm);
+}
+
+static bool gift_denied(uint32_t inst, bool check_receiver_rank = false)
+{
+    bool riv = spaceext::rivals() || spacerivals::active() || spacerivals::stage_rivals_wanted();
+    int rank = check_receiver_rank ? my_empire_rank() : spacelogic::kSuperweaponGiftMinRank;
+    return spacelogic::is_gift_denied_tool(inst, riv, rank);
 }
 
 struct ToolInfo {
@@ -493,7 +490,7 @@ static int add_charges(const Key& key, int n, bool& is_new)
 {
     is_new = false;
     void* inv = inventory();
-    if (!inv || n <= 0 || !a_AddAmmo || gift_denied(key.v[0]))
+    if (!inv || n <= 0 || !a_AddAmmo || gift_denied(key.v[0], true))
         return 0;
     void* t = as_tool(vcall<void*>(inv, 0x68 / 4, key.v)); // GetTool
     if (t) {
@@ -578,18 +575,12 @@ static std::vector<Col> colonies_at(uint32_t star)
 
 static int demand_left(uint32_t planet, double now)
 {
-    auto it = g_demand.find(planet);
-    if (it == g_demand.end() || now - it->second.first > kDemandWindow)
-        return kDemand;
-    return std::max(0, kDemand - it->second.second);
+    return g_demand.left(planet, now, kDemand, kDemandWindow);
 }
 
 static void note_demand(uint32_t planet, int n, double now)
 {
-    auto& d = g_demand[planet];
-    if (now - d.first > kDemandWindow)
-        d = {now, 0};
-    d.second += n;
+    g_demand.note(planet, n, now, kDemandWindow);
 }
 
 struct Deal {
@@ -966,7 +957,18 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
 {
     net::Reader peek = r; // the header first: the rest is read by the kind's struct (wire/space_trade.h)
     tw::Head h;
-    if (!h.read(peek) || h.to != spaceext::my_id())
+    if (!h.read(peek))
+        return;
+    // GD-19 (BUG-1814): Track per-colony K_SELL demand globally across all players so multiple sellers
+    // cannot bypass kDemand on the same colony planet.
+    if (kind == K_SELL && h.to != spaceext::my_id() && !spaceext::rivals()) {
+        net::Reader sp = r;
+        tw::Sell sm;
+        if (sm.read(sp) && sm.n > 0 && H)
+            note_demand(sm.planet, sm.n, H->time_seconds());
+        return;
+    }
+    if (h.to != spaceext::my_id())
         return;
     // BUG-1034 / BUG-1788 (SPACE-12): not into the hold the restore is about to replace
     if ((kind == K_TOOL || kind == K_SELL) && hold_incoming_trade() &&
@@ -1019,8 +1021,9 @@ static void handle(uint8_t kind, uint8_t origin, net::Reader& r)
             spaceext::send(K_TOOL_ACK, w);
             break;
         }
+        bool denied_rank = gift_denied(k.v[0], true);
         bool is_new = false;
-        int got = spaceext::in_space() ? add_charges(k, n, is_new) : 0;
+        int got = (!denied_rank && spaceext::in_space()) ? add_charges(k, n, is_new) : 0;
         g_gifts_got++;
         g_charges_got += got;
         if (g_hold == 2)
@@ -1036,6 +1039,10 @@ static void handle(uint8_t kind, uint8_t origin, net::Reader& r)
         if (got)
             spaceext::notice(from + spaceext::tr(" gave you ", " дарит вам ") + std::to_string(got) + " x " + nm +
                              (got < n ? spaceext::tr(" (the rest did not fit)", " (остальное не поместилось)") : ""));
+        else if (denied_rank)
+            spaceext::notice(from + spaceext::tr("'s gift (", ": подарок (") + nm +
+                             spaceext::tr(") requires higher Empire Rank or is restricted: it goes back",
+                                          ") требует более высокого ранга империи или ограничен и вернётся"));
         else
             spaceext::notice(from + spaceext::tr("'s gift (", ": подарок (") + nm +
                              spaceext::tr(") did not fit: it goes back", ") не поместился и вернётся"));
@@ -1077,7 +1084,10 @@ static void handle(uint8_t kind, uint8_t origin, net::Reader& r)
         }
         int n = m.n, price = m.price;
         const std::string& nm = m.name;
-        int got = spaceext::in_space() && add_spice(m.key, n) ? n : 0;
+        // GD-19 (BUG-1814): Export-bonus spice sales CONSUME the sold spice (do NOT duplicate into receiver's hold)
+        // and enforce kDemand globally per colony planet on the colony owner.
+        double now = H ? H->time_seconds() : 0.0;
+        int got = spaceext::in_space() ? g_demand.take(m.planet, n, now, kDemand, kDemandWindow) : 0;
         g_bought += got;
         if (g_hold == 2)
             return; // tests: kept, the answer is lost
@@ -1088,12 +1098,12 @@ static void handle(uint8_t kind, uint8_t origin, net::Reader& r)
         net::Writer w;
         a.write(w);
         spaceext::send(K_SELL_ACK, w);
-        spaceext::notice(got ? from + spaceext::tr(" sold ", " продал(а) вашей колонии ") + std::to_string(n) + " " + nm +
-                                   spaceext::tr(" to your colony: it is in your cargo hold (the galaxy paid $",
-                                                ": они в вашем трюме (галактика заплатила $") +
-                                   std::to_string((long long)n * price) + ")"
-                             : from + spaceext::tr(" wanted to sell you spice: no free cargo slot",
-                                                   " хотел(а) продать вам специи: в трюме нет места"));
+        spaceext::notice(got ? from + spaceext::tr(" sold ", " продал(а) вашей колонии ") + std::to_string(got) + " " + nm +
+                                   spaceext::tr(" to your colony: the galaxy paid $",
+                                                ": галактика заплатила $") +
+                                   std::to_string((long long)got * price)
+                             : from + spaceext::tr(" wanted to sell spice to your colony: demand is full for now",
+                                                   " хотел(а) продать специи вашей колонии: спрос пока исчерпан"));
         break;
     }
     case K_SELL_ACK: {
@@ -1120,10 +1130,8 @@ static void handle(uint8_t kind, uint8_t origin, net::Reader& r)
                              spaceext::tr(" (twice the market value)", " (вдвое дороже рынка)"));
         }
         if (got < copy.n) {
-            auto it = g_demand.find(copy.planet);
-            if (it != g_demand.end())
-                it->second.second = std::max(0, it->second.second - (copy.n - got));
-            refund(copy, copy.n - got, from + spaceext::tr(" had no free cargo slot", ": нет места в трюме"));
+            g_demand.undo(copy.planet, copy.n - got);
+            refund(copy, copy.n - got, from + spaceext::tr("'s colony demand is full", ": спрос колонии исчерпан"));
         }
         break;
     }
@@ -2385,6 +2393,7 @@ static bool init(const SkHost* h, SkMod* m)
     a_GetFloat = S("App::Property::GetFloat");
     a_Tune = S("SporeCoop::DifficultyTuning_GetFloat");
     a_MessageMgr = S("App::IMessageManager::Get");
+    a_BadgeRank = S("SporeCoop::BadgeManager_GetRank");     // GD-62
     a_AnimalCargo = S("SporeCoop::AnimalCargo_Create");     // BUG-0679
     a_AnimalMgr = S("SporeCoop::AnimalCargo_Manager");
     a_PlantMgr = S("SporeCoop::PlantCargo_Manager");

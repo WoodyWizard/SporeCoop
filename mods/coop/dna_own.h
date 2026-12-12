@@ -64,6 +64,66 @@ struct Wallet {
 constexpr float kMaxStep = 100000.f; // a bar step bigger than this is no gain (a broken read)
 constexpr float kMaxValue = 1.0e7f;
 
+// GD-55 (BUG-1809): minimum starting DNA floor for a first-sight late-joiner in own-wallet Creature mode,
+// keyed by Host's brain level (0..4) so joining right after Host spends to 0 never leaves a newcomer broke.
+inline float floor_for_brain_level(int brain_level)
+{
+    switch (brain_level) {
+    case 1: return 50.f;
+    case 2: return 100.f;
+    case 3: return 175.f;
+    default: return brain_level >= 4 ? 250.f : 0.f;
+    }
+}
+inline float late_join_budget(float host_now, int brain_level)
+{
+    const float base = (std::isfinite(host_now) && host_now > 0.f) ? host_now : 0.f;
+    return std::min(kMaxValue, std::max(base, floor_for_brain_level(brain_level)));
+}
+
+// GD-09 (BUG-1809): cap Guest local DNA accumulated while Host is away (Editor/load) to <= 75 DNA/min
+// (with a 75 DNA initial burst budget for normal short visits) and <= 300 DNA per away visit.
+struct AwayDnaCap {
+    static constexpr float kRatePerMin = 75.f;
+    static constexpr float kBurstDna = 75.f;
+    static constexpr float kMaxPerVisit = 300.f;
+
+    bool active = false;
+    double start_at = 0.0;
+    float earned = 0.f;
+
+    void reset()
+    {
+        active = false;
+        start_at = 0.0;
+        earned = 0.f;
+    }
+
+    float budget_at(double now) const
+    {
+        if (!active || !std::isfinite(now))
+            return kBurstDna;
+        const double elapsed_s = std::max(0.0, now - start_at);
+        const double allowed = (double)kBurstDna + (double)kRatePerMin * (elapsed_s / 60.0);
+        return (float)std::min((double)kMaxPerVisit, allowed);
+    }
+
+    float take(float delta, double now)
+    {
+        if (!(delta > 0.f) || !std::isfinite(delta))
+            return 0.f;
+        if (!active) {
+            active = true;
+            start_at = std::isfinite(now) ? now : 0.0;
+            earned = 0.f;
+        }
+        const float room = std::max(0.f, budget_at(now) - earned);
+        const float grant = std::min(delta, room);
+        earned += grant;
+        return grant;
+    }
+};
+
 class Book {
 public:
     std::map<std::string, Wallet> w; // stable key -> wallet
@@ -106,14 +166,14 @@ public:
         return g;
     }
 
-    // the Creature budget of `key` in `world`; first sight (no purse of this world): the host's DNA now
-    float budget(const std::string& key, uint32_t world, float host_now, bool* made = nullptr)
+    // the Creature budget of `key` in `world`; first sight (no purse of this world): max(host_now, floor_for_brain_level)
+    float budget(const std::string& key, uint32_t world, float host_now, bool* made = nullptr, int brain_level = 0)
     {
         Purse& p = w[key].creature;
         bool m = p.world != world;
         if (m) {
             p.world = world;
-            p.value = std::max(0.f, host_now);
+            p.value = late_join_budget(host_now, brain_level);
         }
         if (made)
             *made = m;
@@ -125,9 +185,9 @@ public:
         return it != w.end() && it->second.creature.world == world;
     }
     // a guest's own spend (s < 0) or a correction: never below 0; the new budget
-    float add(const std::string& key, uint32_t world, float d, float host_now)
+    float add(const std::string& key, uint32_t world, float d, float host_now, int brain_level = 0)
     {
-        budget(key, world, host_now);
+        budget(key, world, host_now, nullptr, brain_level);
         Purse& p = w[key].creature;
         p.value = std::clamp(p.value + d, 0.f, kMaxValue);
         return p.value;

@@ -63,6 +63,72 @@ inline std::map<uint8_t, double> split_income(double gain, const std::multiset<u
     return out;
 }
 
+// GD-39: weighted income split by each city's economic yield (1 + factories + claimed spice).
+// Falls back to equal per-city weight when all cities have 0 factories and 0 spice (single-city tests stay identical).
+struct CityYield {
+    uint8_t owner = 0;
+    int factories = 0;
+    int spice = 0;
+};
+
+inline double city_income_weight(const CityYield& c)
+{
+    int f = c.factories > 0 ? c.factories : 0;
+    int s = c.spice > 0 ? c.spice : 0;
+    return 1.0 + (double)f + (double)s;
+}
+
+inline std::map<uint8_t, double> split_income_weighted(double gain, const std::vector<CityYield>& cities, uint8_t host,
+                                                       const std::set<uint8_t>& wallets)
+{
+    std::map<uint8_t, double> out;
+    if (!(gain > 0) || !std::isfinite(gain) || cities.empty())
+        return out;
+    bool any_yield = false;
+    double total_w = 0.0;
+    for (const auto& c : cities) {
+        if (c.factories > 0 || c.spice > 0)
+            any_yield = true;
+        total_w += city_income_weight(c);
+    }
+    if (!any_yield || !(total_w > 0.0))
+        total_w = (double)cities.size();
+    size_t guests = 0;
+    for (uint8_t g : wallets)
+        guests += g != host;
+    const double holders = 1.0 + (double)guests;
+    for (const auto& c : cities) {
+        double w = any_yield ? city_income_weight(c) : 1.0;
+        double share = gain * (w / total_w);
+        if (c.owner == kSharedCity) {
+            for (uint8_t g : wallets)
+                if (g != host)
+                    out[g] += share / holders;
+        } else if (c.owner != host && wallets.count(c.owner)) {
+            out[c.owner] += share;
+        }
+    }
+    return out;
+}
+
+// GD-39: non-passive unattributed windfalls (tribe hut loot, NPC gifts) split equally across host and active guest wallets.
+inline std::map<uint8_t, double> split_windfall(double gain, uint8_t host, const std::set<uint8_t>& wallets)
+{
+    std::map<uint8_t, double> out;
+    if (!(gain > 0) || !std::isfinite(gain))
+        return out;
+    size_t guests = 0;
+    for (uint8_t g : wallets)
+        guests += g != host;
+    if (!guests)
+        return out;
+    const double share = gain / (1.0 + (double)guests);
+    for (uint8_t g : wallets)
+        if (g != host)
+            out[g] = share;
+    return out;
+}
+
 // the trade between the players' cities (civ_host.cpp trade_tick): a pair's `gain` goes half to each end; an end
 // without a wallet (the host, or a guest without one) is the host's part. Returns the guests' parts.
 inline std::map<uint8_t, double> split_pair(double gain, uint8_t a, uint8_t b, uint8_t host, const std::set<uint8_t>& wallets)
@@ -83,6 +149,34 @@ inline double newcomer_share(double host_money, int holders)
     if (!(host_money > 0) || !std::isfinite(host_money) || holders < 2)
         return 0;
     return std::floor(clamp_money(host_money) / (double)holders);
+}
+
+// GD-39: fund a mid-stage newcomer proportionally from all existing wallet holders (host + active guests)
+// so the host does not bear 100% of the newcomer funding cost alone.
+struct NewcomerSplit {
+    double host_deduct = 0;
+    std::map<uint8_t, double> guest_deducts;
+    double newcomer_amount = 0;
+};
+
+inline NewcomerSplit proportional_newcomer_shares(double host_money, const std::map<uint8_t, double>& guest_wallets)
+{
+    NewcomerSplit out;
+    int holders = 2 + (int)guest_wallets.size(); // host + existing guests + newcomer
+    if (holders < 2)
+        return out;
+    double h = newcomer_share(host_money, holders);
+    out.host_deduct = h;
+    out.newcomer_amount = h;
+    for (const auto& [pid, bal] : guest_wallets) {
+        double g = newcomer_share(bal, holders);
+        if (g > 0) {
+            out.guest_deducts[pid] = g;
+            out.newcomer_amount += g;
+        }
+    }
+    out.newcomer_amount = clamp_money(out.newcomer_amount);
+    return out;
 }
 
 // the kept wallets go back into the host's money (a session with the setting off on a world that has them): the new

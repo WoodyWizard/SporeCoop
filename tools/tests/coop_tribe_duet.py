@@ -197,6 +197,8 @@ def run(host, guest, ck, off):
     ck(act_h == 26, f'the host\'s right-click on a member of the village gave CitizenAction 26 ({act_h})')
     ck(act_g == 26, f'the guest\'s order on a member of the village is CitizenAction 26 ({act_g})')
     both, best, ticks, t0, seen = None, 0.0, 0, time.time(), set()
+    # GD-30 (BUG-1810): Duet adds +35% bonus on real instrument progress (never passive auto-fill).
+    # Host holds Didgeridoo (tool 4 -> key 1, req_inst 2); guest holds Maracas (tool 5 -> key 2, req_inst 0).
     while time.time() - t0 < 25:
         ps, ticks = performers(host)
         owners = {}
@@ -206,6 +208,18 @@ def run(host, guest, ck, off):
         if same:
             both = both or same[0]
             best = max([best] + [p['progress'] for p in ps if p['target'] == same[0]])
+            gs_out = guest.call('coop.tribe guest_social')['out'] or ''
+            m_can = re.search(r'can_play=(\d+)', gs_out)
+            m_req = re.search(r'req_inst=(-?\d+)', gs_out)
+            if m_can and m_can.group(1) == '1':
+                req = int(m_req.group(1)) if m_req else -1
+                if req == 2:
+                    host.call('key 1')
+                elif req == 0:
+                    guest.call('key 2')
+                else:
+                    host.call('key 1')
+                    guest.call('key 2')
         print(f'  {time.time() - t0:4.1f} s: ' + '; '.join(f'#{p["id"]} o{p["owner"]} {p["target"]} s{p["state"]} '
                                                          f'{p["progress"]:.2f}' for p in ps) + f' ticks={ticks}', flush=True)
         ha, ga = anims(host), anims(guest)
@@ -218,9 +232,9 @@ def run(host, guest, ck, off):
         if time.time() - t0 < 3 or not both:  # BUG-1188: where each instrument member's tree is in the host's game
             for mid in [hid, gid] + [t for t in (th, tg) if t is not None]:
                 print(f'    #{mid}: ' + host.call(f'coop.tribe ai {mid}')['out'].strip()[:150], flush=True)
-        if both and best > 0.5 and seen >= {hid, gid} and not off:
+        if both and best > 0.5 and seen >= {hid, gid} and (off or ticks > 0):
             break
-        time.sleep(1)
+        time.sleep(0.5)
     shot(host, 'duet_host.png')
     print('  host: ' + ' | '.join(l.strip() for l in host.call('coop.drama')['out'].splitlines() if 'hold' in l or 'creature_attack' in l),
           flush=True)
@@ -228,9 +242,10 @@ def run(host, guest, ck, off):
     ck(seen >= {hid, gid}, f'the guest\'s game shows both performers playing the host\'s performance animation '
                            f'({sorted(seen)} of #{hid}, #{gid})')
     if off:
-        ck(best < 0.05, f'duet off: the mini-game\'s progress did not rise by itself ({best:.2f}, duet ticks {ticks})')
+        ck(ticks == 0, f'duet off: duet bonus did not fire while playing ({best:.2f}, duet ticks {ticks})')
     else:
-        ck(best > 0.2, f'the mini-game\'s progress rose with nobody playing ({best:.2f}, duet ticks {ticks})')
+        ck(best > 0.2 and ticks > 0,
+           f'duet on: real notes advanced performance with +35% duet bonus ({best:.2f}, duet ticks {ticks})')
     ck.faults(host=host, guest=guest)
     return ck.result()
 

@@ -1458,6 +1458,96 @@ int main()
         rw.none = 2;
         CHECK(!rw.pending(2, 12.0, 20.0));
     }
+    // BUG-1814 / BUG-1815: Space Stage Gameplay Design tests (GD-01, GD-19, GD-20, GD-45, GD-46, GD-47, GD-62)
+    {
+        printf("BUG-1814 / BUG-1815 Space Stage Gameplay Design\n");
+
+        // GD-01: feature_allowed_for_space allows allies/finale in Space Rivals even if Rivals preset turns them off
+        CHECK(spacelogic::feature_allowed_for_space(false, true, true));
+        CHECK(!spacelogic::feature_allowed_for_space(false, true, false));
+        CHECK(!spacelogic::feature_allowed_for_space(false, false, true));
+        CHECK(spacelogic::feature_allowed_for_space(true, false, false));
+
+        // GD-19: Global per-colony spice demand tracker enforces kDemand across all sellers and window expiry
+        spacelogic::ColonyDemandTracker dem;
+        CHECK(dem.left(0x01000010u, 100.0) == 30);
+        CHECK(dem.take(0x01000010u, 10, 100.0) == 10);
+        dem.note(0x01000010u, 15, 110.0); // peer seller's sale tracked globally
+        CHECK(dem.left(0x01000010u, 120.0) == 5);
+        CHECK(dem.take(0x01000010u, 10, 120.0) == 5); // clamped to remaining global demand
+        CHECK(dem.take(0x01000010u, 10, 125.0) == 0); // full demand blocks further sales
+        dem.undo(0x01000010u, 5);
+        CHECK(dem.left(0x01000010u, 130.0) == 5);
+        CHECK(dem.left(0x01000010u, 701.0) == 30); // window expires after 600s
+
+        // GD-20: Co-op Space bonuses strictly Space Together only (blocked in Rivals even for Allies)
+        CHECK(spacelogic::coop_space_bonus_allowed(false, false, false));
+        CHECK(!spacelogic::coop_space_bonus_allowed(true, false, false));
+        CHECK(!spacelogic::coop_space_bonus_allowed(false, true, false));
+        CHECK(!spacelogic::coop_space_bonus_allowed(false, false, true));
+
+        // GD-45: Rank-gated contract tool rewards & accept lock after S_ACTIVE
+        CHECK(!spacelogic::contract_tool_allowed_for_rank(0x4542380Au, 0)); // Shield blocked at Rank 0
+        CHECK(!spacelogic::contract_tool_allowed_for_rank(0x4542380Au, 2)); // Shield blocked at Rank 2
+        CHECK(spacelogic::contract_tool_allowed_for_rank(0x4542380Au, 3));  // Shield allowed at Rank 3
+        CHECK(!spacelogic::contract_tool_allowed_for_rank(0x44808DE7u, 3)); // Cloak blocked at Rank 3
+        CHECK(spacelogic::contract_tool_allowed_for_rank(0x44808DE7u, 4));  // Cloak allowed at Rank 4
+        CHECK(!spacelogic::contract_tool_allowed_for_rank(0x931426A0u, 3)); // Atmo Gen blocked at Rank 3
+        CHECK(spacelogic::contract_tool_allowed_for_rank(0x931426A0u, 4));  // Atmo Gen allowed at Rank 4
+        CHECK(!spacelogic::contract_tool_allowed_for_rank(0x6DB0189Au, 1)); // Laser 2 blocked at Rank 1
+        CHECK(spacelogic::contract_tool_allowed_for_rank(0x6DB0189Au, 2));  // Laser 2 allowed at Rank 2
+        CHECK(!spacelogic::contract_tool_allowed_for_rank(0xFC22027Au, 4)); // Proton Missile 3 blocked at Rank 4
+        CHECK(spacelogic::contract_tool_allowed_for_rank(0xFC22027Au, 5));  // Proton Missile 3 allowed at Rank 5
+        CHECK(!spacelogic::contract_tool_allowed_for_rank(0x4542380Au, -1)); // uninitialized rank rejected
+        CHECK(spacelogic::contract_accept_allowed(1, 1));  // S_OFFERED allowed
+        CHECK(!spacelogic::contract_accept_allowed(2, 1)); // S_ACTIVE locked
+
+        // GD-46: AOE Repair 1.0s / 7% throttle, disabled-ship damping, and Space Together posse cap
+        CHECK(std::fabs(spacelogic::kAoeRepairCooldownSecs - 1.0) < 1e-6);
+        CHECK(std::fabs(spacelogic::kAoeRepairHealFrac - 0.07f) < 1e-6f);
+        CHECK(!spacelogic::aoe_repair_ready(10.0, 10.5));
+        CHECK(spacelogic::aoe_repair_ready(10.0, 11.0));
+        float prev_p[3] = {100.f, 0.f, 0.f};
+        float cur_p[3] = {110.f, 0.f, 0.f};
+        float out_p[3] = {};
+        spacelogic::damp_disabled_ship_pos(prev_p, cur_p, out_p);
+        CHECK(out_p[0] > 100.f && out_p[0] < 102.f); // damped heavily from +10 step
+        float far_p[3] = {500.f, 0.f, 0.f};
+        spacelogic::damp_disabled_ship_pos(prev_p, far_p, out_p);
+        CHECK(std::fabs(out_p[0] - 500.f) < 1e-3f); // large transition snaps cleanly
+        CHECK(squadron_logic::max_posse_per_player(false, 1) == 0);
+        CHECK(squadron_logic::max_posse_per_player(false, 2) == 3);
+        CHECK(squadron_logic::max_posse_per_player(false, 3) == 2);
+        CHECK(squadron_logic::max_posse_per_player(false, 4) == 2);
+        CHECK(squadron_logic::max_posse_per_player(true, 4) == 0); // Rivals uncapped
+
+        // GD-47: Space Together Guest diplomacy & Galactic Code superweapon gate
+        CHECK(spacelogic::guest_together_diplo_blocked(true, true, false, false));
+        CHECK(!spacelogic::guest_together_diplo_blocked(true, true, true, false));  // Host allowed
+        CHECK(!spacelogic::guest_together_diplo_blocked(true, true, false, true));  // Rivals independent
+        CHECK(spacelogic::guest_together_superweapon_blocked(true, true, false, false, spacelogic::kToolPlanetBuster,
+                                                             0x80000002u, 0x80000001u));
+        CHECK(spacelogic::guest_together_superweapon_blocked(true, true, false, false, spacelogic::kToolFanaticalFrenzy,
+                                                             0x80000002u, 0x80000001u));
+        CHECK(!spacelogic::guest_together_superweapon_blocked(true, true, false, false, spacelogic::kToolPlanetBuster,
+                                                              0xFFFFFFFFu, 0x80000001u)); // unowned planet allowed
+        CHECK(!spacelogic::guest_together_superweapon_blocked(true, true, true, false, spacelogic::kToolPlanetBuster,
+                                                              0x80000002u, 0x80000001u)); // Host allowed
+        CHECK(!spacelogic::guest_together_superweapon_blocked(true, true, false, true, spacelogic::kToolPlanetBuster,
+                                                              0x80000002u, 0x80000001u)); // Rivals allowed
+
+        // GD-62: Tool gift deny list (Staff of Life in Rivals, tier-3 superweapons in Rivals or Rank < 5)
+        CHECK(spacelogic::is_gift_denied_tool(spacelogic::kToolStaffOfLife, true, 10));
+        CHECK(!spacelogic::is_gift_denied_tool(spacelogic::kToolStaffOfLife, false, 1));
+        CHECK(spacelogic::is_gift_denied_tool(spacelogic::kToolPlanetBuster, false, 4));
+        CHECK(!spacelogic::is_gift_denied_tool(spacelogic::kToolPlanetBuster, false, 5));
+        CHECK(spacelogic::is_gift_denied_tool(spacelogic::kToolPlanetBuster, true, 10));
+        CHECK(spacelogic::is_gift_denied_tool(spacelogic::kToolMonolith, false, 2));
+        CHECK(!spacelogic::is_gift_denied_tool(spacelogic::kToolMonolith, false, 5));
+        CHECK(spacelogic::is_gift_denied_tool(spacelogic::kToolUberTurret, false, 3));
+        CHECK(spacelogic::is_gift_denied_tool(spacelogic::kToolFanaticalFrenzy, false, 0));
+        CHECK(!spacelogic::is_gift_denied_tool(0x144DF50Au, false, 0)); // Antimatter Bomb remains giftable
+    }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

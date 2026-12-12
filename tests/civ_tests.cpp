@@ -894,6 +894,102 @@ int main()
         PlannerSyncMsg tm_bad_out;
         CHECK(!read_planner_sync(tbr, tm_bad_out));
     }
+    // BUG-1812 (GD-39, GD-58, GD-59, GD-60): Civ Together gameplay design rules
+    {
+        using namespace civwallet;
+        auto near = [](double a, double b) { return std::fabs(a - b) < 1e-6; };
+        // GD-39: weighted income split by city economic yield (1 + factories + spice), fallback equal when all 0
+        std::vector<CityYield> equal_zero = {{0, 0, 0}, {1, 0, 0}};
+        auto eq_parts = split_income_weighted(400.0, equal_zero, 0, {1});
+        CHECK(near(eq_parts[1], 200.0));
+
+        // Single shared capital matches equal split regardless of factories
+        std::vector<CityYield> shared_one = {{kSharedCity, 3, 2}};
+        auto sh_parts = split_income_weighted(300.0, shared_one, 0, {1, 2});
+        CHECK(near(sh_parts[1], 100.0) && near(sh_parts[2], 100.0));
+
+        // Host city (0 fac, 0 spice -> weight 1) vs Guest city (3 fac, 2 spice -> weight 6): total 7 -> guest gets 6/7
+        std::vector<CityYield> weighted = {{0, 0, 0}, {1, 3, 2}};
+        auto w_parts = split_income_weighted(700.0, weighted, 0, {1});
+        CHECK(near(w_parts[1], 600.0));
+
+        // GD-39: non-passive windfalls split equally across host + active guest wallets
+        auto wf_parts = split_windfall(900.0, 0, {1, 2});
+        CHECK(near(wf_parts[1], 300.0) && near(wf_parts[2], 300.0));
+        CHECK(split_windfall(500.0, 0, {}).empty());
+        CHECK(split_windfall(0.0, 0, {1}).empty());
+
+        // GD-39: proportional mid-stage newcomer funding across host + existing guest wallets
+        auto nc0 = proportional_newcomer_shares(2000.0, {});
+        CHECK(near(nc0.host_deduct, 1000.0) && nc0.guest_deducts.empty() && near(nc0.newcomer_amount, 1000.0));
+        auto nc1 = proportional_newcomer_shares(3000.0, {{1, 3000.0}});
+        CHECK(near(nc1.host_deduct, 1000.0) && near(nc1.guest_deducts[1], 1000.0) &&
+              near(nc1.newcomer_amount, 2000.0));
+        auto nc_broke = proportional_newcomer_shares(0.0, {{1, 3000.0}});
+        CHECK(near(nc_broke.host_deduct, 0.0) && near(nc_broke.guest_deducts[1], 1000.0) &&
+              near(nc_broke.newcomer_amount, 1000.0));
+    }
+    {
+        using namespace civlogic;
+        // GD-58: deterministic fair round-robin trade pair selection + route priority
+        std::vector<TradePairCand> cands;
+        // P0 has 5 cities, P1 has 2 cities, P2 has 2 cities (24 pairs total; cap 8)
+        for (int a = 0; a < 5; a++) {
+            for (int b = 5; b < 7; b++)
+                cands.push_back({0, 1, a, b, (a == 4 && b == 6)});
+            for (int c = 7; c < 9; c++)
+                cands.push_back({0, 2, a, c, false});
+        }
+        for (int b = 5; b < 7; b++)
+            for (int c = 7; c < 9; c++)
+                cands.push_back({1, 2, b, c, false});
+        auto chosen = select_fair_trade_pairs(cands, 8);
+        CHECK(chosen.size() == 8);
+        int cnt01 = 0, cnt02 = 0, cnt12 = 0;
+        for (const auto& p : chosen) {
+            if (p.owner_a == 0 && p.owner_b == 1) cnt01++;
+            if (p.owner_a == 0 && p.owner_b == 2) cnt02++;
+            if (p.owner_a == 1 && p.owner_b == 2) cnt12++;
+        }
+        // Every player pair represented fairly (3, 3, 2) instead of P0 hogging all 8 slots
+        CHECK(cnt01 == 3 && cnt02 == 3 && cnt12 == 2);
+        // Active live route pair (city 4 <-> city 6) prioritized first for (0, 1)
+        CHECK(chosen[0].owner_a == 0 && chosen[0].owner_b == 1 && chosen[0].has_route &&
+              chosen[0].city_a == 4 && chosen[0].city_b == 6);
+        // Reversed input order produces identical deterministic result
+        std::reverse(cands.begin(), cands.end());
+        auto chosen_rev = select_fair_trade_pairs(cands, 8);
+        CHECK(chosen_rev.size() == chosen.size());
+        for (size_t i = 0; i < chosen.size(); i++)
+            CHECK(chosen_rev[i].owner_a == chosen[i].owner_a && chosen_rev[i].owner_b == chosen[i].owner_b &&
+                  chosen_rev[i].city_a == chosen[i].city_a && chosen_rev[i].city_b == chosen[i].city_b);
+
+        // GD-58: Military Governor +25% vehicle damage applies to PvE hits in Together mode
+        CHECK(std::fabs(vehicle_military_damage(100.0f, false, 1, 1) - 125.0f) < 1e-4f);
+        CHECK(std::fabs(vehicle_military_damage(100.0f, false, 1, 2) - 100.0f) < 1e-4f);
+        CHECK(std::fabs(vehicle_military_damage(100.0f, true, 1, 1) - 100.0f) < 1e-4f);
+        CHECK(std::fabs(vehicle_military_damage(100.0f, false, kNpc, 1) - 100.0f) < 1e-4f);
+        CHECK(std::fabs(vehicle_military_damage(-20.0f, false, 1, 1) - (-20.0f)) < 1e-4f);
+
+        // GD-59: Together mode vehicle cap floor floor(total_slots / players)
+        CHECK(!vehicle_cap_floor_blocked(4, 3, 2, 1, {0})); // below floor (1 < 2): allowed
+        CHECK(vehicle_cap_floor_blocked(4, 2, 2, 2, {0}));  // at floor (2 >= 2), other needs 2, left=2: blocked
+        CHECK(!vehicle_cap_floor_blocked(5, 3, 2, 2, {0})); // odd surplus slot: left=3 > reserved=2: allowed
+        CHECK(vehicle_cap_floor_blocked(5, 2, 2, 3, {0}));  // surplus used, left=2 == reserved=2: blocked
+        CHECK(!vehicle_cap_floor_blocked(4, 1, 2, 0, {3})); // under-floor player buying: allowed
+        CHECK(vehicle_cap_floor_blocked(6, 4, 3, 2, {0, 0})); // 3 players, floor=2, 4 reserved for P1+P2: blocked
+        CHECK(!vehicle_cap_floor_blocked(6, 4, 1, 2, {}));    // solo player: never blocked
+
+        // GD-60: City Alarm 60 s cooldown, 20 s boost, combat-only, defending owner +25%
+        CHECK(kAlarmCooldown == 60.0 && kAlarmBoostDuration == 20.0);
+        CHECK(alarm_speed_multiplier(kNpc, 0, 0, true) == 0.0f);   // NPC blocked
+        CHECK(alarm_speed_multiplier(1, 0, 2, true) == 0.0f);      // Economic trader excluded
+        CHECK(alarm_speed_multiplier(0, 0, 2, true) == 0.0f);      // Owner's economic trader excluded
+        CHECK(alarm_speed_multiplier(0, 0, 0, true) == 1.25f);     // Defending owner's combat vehicle: +25%
+        CHECK(alarm_speed_multiplier(0, 0, 1, true) == 1.25f);     // Defending owner's religious vehicle: +25%
+        CHECK(alarm_speed_multiplier(1, 0, 0, true) == 1.5f);      // Teammate rushing to help: +50%
+        CHECK(alarm_speed_multiplier(0, kShared, 0, true) == 1.5f); // Shared capital: +50%
+    }
     printf(g_fail ? "civ_tests: %d FAILED\n" : "civ_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

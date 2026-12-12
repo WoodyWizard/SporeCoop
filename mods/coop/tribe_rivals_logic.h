@@ -357,6 +357,13 @@ inline bool should_sync_npc_rel_level(NpcRel cur, NpcRel live, bool tribe_is_con
 }
 
 // ---------------- 11.3.3 & 11.5: Stage end (>50% NPC tribes) ----------------
+struct StageTieMetrics {
+    int32_t food[rivals::kMaxPlayers] = {};
+    int32_t pop[rivals::kMaxPlayers] = {};
+    // Earliest timestamp at which player reached their current subjugated count (smaller wins; >= 1e17 = none).
+    double reached_at[rivals::kMaxPlayers] = {1e18, 1e18, 1e18, 1e18};
+};
+
 struct SubjugationEval {
     uint8_t subjugated[rivals::kMaxPlayers] = {};
     uint8_t allied[rivals::kMaxPlayers] = {};
@@ -368,79 +375,105 @@ struct SubjugationEval {
 };
 
 inline SubjugationEval evaluate_stage_end(const std::vector<uint32_t>& npc_pols,
-                                          const bool present[rivals::kMaxPlayers], const NpcRelations& rels)
+                                          const bool present[rivals::kMaxPlayers], const NpcRelations& rels,
+                                          const StageTieMetrics* tie = nullptr, int min_npcs = 2)
 {
     SubjugationEval ev;
     ev.total_npc = (int)npc_pols.size();
+    const int eff_min = std::max(1, min_npcs);
+    const int eff_total = std::max(ev.total_npc, eff_min);
+    ev.win_needed = eff_total / 2 + 1;
     if (ev.total_npc <= 0)
         return ev;
-    ev.win_needed = ev.total_npc / 2 + 1;
     ev.free_npc = 0;
     for (uint32_t npc : npc_pols) {
-        // H12-C1 & BUG-1776 (TRIBE-04): Dead ruins conquered by any player (online or offline)
-        // can never be subjugated again and must never simultaneously count as Allied for another player.
+        // H12-C1, BUG-1776 (TRIBE-04) & BUG-1811 (GD-12): Dead ruins conquered by any player (online or offline)
+        // can never be subjugated again and never count as Allied for another player.
+        // Only permanently Conquered NPCs exhaust free_npc; reversible Allied NPCs remain contestable.
         bool conquered_by_any = rels.is_conquered_by_any(npc);
-        bool any_sub = conquered_by_any;
-        for (int p = 0; p < rivals::kMaxPlayers; p++) {
-            NpcRel r = rels.get((uint8_t)p, npc);
-            if (!present[p]) {
-                if (r == NpcRel::Conquered)
-                    any_sub = true;
-                continue;
-            }
-            if (r == NpcRel::Allied && !conquered_by_any) {
-                ev.allied[p]++;
-                ev.subjugated[p]++;
-                any_sub = true;
-            } else if (r == NpcRel::Conquered) {
-                ev.conquered[p]++;
-                ev.subjugated[p]++;
-                any_sub = true;
-            }
-        }
-        if (!any_sub)
-            ev.free_npc++;
-    }
-    // First check strictly >50% subjugated
-    uint8_t best_p = 255;
-    int best_cnt = 0;
-    for (int p = 0; p < rivals::kMaxPlayers; p++) {
-        if (!present[p])
-            continue;
-        if (ev.subjugated[p] >= ev.win_needed && ev.subjugated[p] > best_cnt) {
-            best_cnt = ev.subjugated[p];
-            best_p = (uint8_t)p;
-        }
-    }
-    if (best_p != 255) {
-        ev.winner = best_p;
-        return ev;
-    }
-    // Tie-breaker when no free NPC tribe remains: player with most subjugated wins
-    if (ev.free_npc == 0) {
-        uint8_t first_present = 255;
         for (int p = 0; p < rivals::kMaxPlayers; p++) {
             if (!present[p])
                 continue;
-            if (first_present == 255)
-                first_present = (uint8_t)p;
-            if (ev.subjugated[p] > best_cnt) {
-                best_cnt = ev.subjugated[p];
-                best_p = (uint8_t)p;
+            NpcRel r = rels.get((uint8_t)p, npc);
+            if (r == NpcRel::Allied && !conquered_by_any) {
+                ev.allied[p]++;
+                ev.subjugated[p]++;
+            } else if (r == NpcRel::Conquered) {
+                ev.conquered[p]++;
+                ev.subjugated[p]++;
             }
         }
-        if (best_cnt > 0)
-            ev.winner = best_p;
-        else if (first_present != 255)
-            ev.winner = first_present;
+        if (!conquered_by_any)
+            ev.free_npc++;
+    }
+    // GD-12: Never declare a premature stage winner while fewer than min_npcs exist on the planet.
+    if (ev.total_npc < eff_min)
+        return ev;
+
+    // Fair tie-break: Subjugated -> Conquests -> Food -> Population -> earliest timestamp (NEVER slot 0 by default).
+    auto cmp_cand = [&](int a, int b) -> int {
+        if (ev.subjugated[a] != ev.subjugated[b])
+            return ev.subjugated[a] > ev.subjugated[b] ? 1 : -1;
+        if (ev.conquered[a] != ev.conquered[b])
+            return ev.conquered[a] > ev.conquered[b] ? 1 : -1;
+        if (tie) {
+            if (tie->food[a] != tie->food[b])
+                return tie->food[a] > tie->food[b] ? 1 : -1;
+            if (tie->pop[a] != tie->pop[b])
+                return tie->pop[a] > tie->pop[b] ? 1 : -1;
+            double ta = tie->reached_at[a], tb = tie->reached_at[b];
+            if (std::isfinite(ta) && std::isfinite(tb) && std::fabs(ta - tb) > 1e-6)
+                return ta < tb ? 1 : -1;
+        }
+        return 0;
+    };
+    auto pick_unique = [&](const std::vector<int>& cands) -> uint8_t {
+        int best = -1;
+        bool tied = false;
+        for (int p : cands) {
+            if (best < 0) {
+                best = p;
+                tied = false;
+                continue;
+            }
+            int c = cmp_cand(p, best);
+            if (c > 0) {
+                best = p;
+                tied = false;
+            } else if (c == 0) {
+                tied = true;
+            }
+        }
+        return (best >= 0 && !tied) ? (uint8_t)best : 255u;
+    };
+
+    // First check strictly >50% subjugated
+    std::vector<int> maj;
+    for (int p = 0; p < rivals::kMaxPlayers; p++)
+        if (present[p] && ev.subjugated[p] >= ev.win_needed)
+            maj.push_back(p);
+    if (!maj.empty()) {
+        ev.winner = pick_unique(maj);
+        return ev;
+    }
+    // Irreversible exhaustion: all NPC tribes permanently conquered -> fair tie-break among present players
+    if (ev.free_npc == 0) {
+        std::vector<int> all_p;
+        for (int p = 0; p < rivals::kMaxPlayers; p++)
+            if (present[p])
+                all_p.push_back(p);
+        if (!all_p.empty())
+            ev.winner = pick_unique(all_p);
     }
     return ev;
 }
 
-// ---------------- R7: War PvP, Main Village Inviolability & BUG-1571 Wipe Recovery / Immunity ----------------
+// ---------------- R7: War PvP, Main Village Inviolability & BUG-1571 / BUG-1811 (GD-10) Wipe Recovery ----------------
 constexpr double kDefaultWipeRespawnDelay = 15.0;      // s: respawn delay after full tribe wipe
 constexpr double kDefaultWipeImmunityDuration = 300.0; // s: 5-minute PvP shield after wipe / respawn
 constexpr double kDefaultWipeAssignGraceSec = 10.0;    // BUG-1684: post-assignment / editor-return grace window
+constexpr double kWipePvpHitWindowSec = 30.0;          // GD-10: rival damage required within 30s to earn PvP wipe shield
+constexpr double kWipeDiminishWindowSec = 900.0;       // GD-10: 15-min window for diminishing repeat wipe shields
 constexpr int32_t kWipeRecoveryMinFood = 15;           // food floor on respawn so babies can be bought right away
 constexpr int32_t kRaidFoodFloor = 10;                 // war raids leave >= 10 food so defender cannot softlock
 constexpr int kWipeRespawnAdults = 2;                  // chieftain + 1 villager on wipe recovery
@@ -449,9 +482,40 @@ struct PlayerWipeState {
     bool wiping = false;
     double wipe_at = 0.0;
     double immune_until = 0.0;
-    double grace_until = 0.0; // BUG-1684: suppress false wipe detection right after assignment / mode switch / editor return
+    double grace_until = 0.0;          // BUG-1684: suppress false wipe detection right after assignment / editor return
+    double last_pvp_hit_at = -1e9;     // GD-10: last rival player damage timestamp on this tribe/villagers
+    double last_shield_wipe_at = -1e9; // GD-10: last PvP wipe timestamp for 15-min diminishing window
     uint32_t wipes_count = 0;
+    uint32_t recent_pvp_wipes = 0;     // GD-10: PvP wipes within 15 min (1 -> 300s, 2 -> 120s, 3 -> 60s, 4+ -> 0s)
+    bool wipe_was_pvp = false;         // GD-10: whether active wipe qualified for PvP shield & KO timer reset
+    double active_shield_dur = 0.0;    // GD-10: diminished shield duration computed for active wipe
 };
+
+inline void note_pvp_hit_on(PlayerWipeState& st, double now)
+{
+    if (std::isfinite(now) && now > st.last_pvp_hit_at)
+        st.last_pvp_hit_at = now;
+}
+
+inline bool has_recent_pvp_hit(const PlayerWipeState& st, double now, double window_sec = kWipePvpHitWindowSec)
+{
+    return std::isfinite(now) && std::isfinite(st.last_pvp_hit_at) &&
+           now >= st.last_pvp_hit_at && (now - st.last_pvp_hit_at) <= window_sec;
+}
+
+// GD-10: Diminishing wipe shield duration on repeat PvP wipes within 15 min: 300s -> 120s -> 60s -> 0s.
+inline double diminished_wipe_shield(uint32_t recent_pvp_wipes, double base_duration = kDefaultWipeImmunityDuration)
+{
+    if (!std::isfinite(base_duration) || base_duration <= 0.0)
+        return 0.0;
+    if (recent_pvp_wipes <= 1)
+        return base_duration;
+    if (recent_pvp_wipes == 2)
+        return base_duration * (120.0 / 300.0);
+    if (recent_pvp_wipes == 3)
+        return base_duration * (60.0 / 300.0);
+    return 0.0;
+}
 
 // BUG-1684: Arm post-assignment / post-editor wipe grace window without shrinking an existing longer grace window.
 inline void arm_wipe_grace(PlayerWipeState& st, double now, double grace_sec = kDefaultWipeAssignGraceSec)
@@ -492,6 +556,8 @@ struct WipeRecoveryDecision {
     bool cancelled_wipe = false;
     bool immunity_changed = false;
     bool immune_now = false;
+    bool pvp_wipe = false;       // GD-10: true only when rival dealt PvP damage within last 30s
+    bool reset_chief_ko = false; // GD-10: reset kTribeChiefKoTimerOff on respawn ONLY for PvP wipes
     double immune_remaining = 0.0;
 };
 
@@ -505,7 +571,7 @@ inline double player_immune_remaining(const PlayerWipeState& st, double now)
     return is_player_immune(st, now) ? (st.immune_until - now) : 0.0;
 }
 
-// Clear a player's own PvP shield early if they intentionally attack a rival player while shielded.
+// Clear a player's own PvP shield early if they intentionally attack a rival player or conquer an NPC while shielded.
 inline bool break_immunity_on_attack(PlayerWipeState& st, double now)
 {
     if (!is_player_immune(st, now))
@@ -514,7 +580,7 @@ inline bool break_immunity_on_attack(PlayerWipeState& st, double now)
     return true;
 }
 
-// Pure host tick decision for a single player's tribe wipe recovery & 5-minute PvP immunity (BUG-1571).
+// Pure host tick decision for a single player's tribe wipe recovery & PvP-only diminishing shield (BUG-1571 / GD-10).
 inline WipeRecoveryDecision step_wipe_recovery(PlayerWipeState& st, bool fix_on, bool rivals_active, bool tribe_assigned,
                                                int live_members, double now,
                                                double respawn_delay = kDefaultWipeRespawnDelay,
@@ -538,18 +604,34 @@ inline WipeRecoveryDecision step_wipe_recovery(PlayerWipeState& st, bool fix_on,
             st.wiping = true;
             st.wipe_at = now;
             st.wipes_count++;
-            if (immune_duration > 0.0) {
-                double want = now + immune_duration;
-                if (want > st.immune_until) {
-                    st.immune_until = want;
-                    d.immunity_changed = true;
+            // GD-10: Only grant PvP wipe shield when a rival dealt damage within the last 30s,
+            // with diminishing duration on repeat wipes within 15 min (300s -> 120s -> 60s -> 0s).
+            bool pvp = has_recent_pvp_hit(st, now);
+            st.wipe_was_pvp = pvp;
+            if (pvp) {
+                if (now - st.last_shield_wipe_at > kWipeDiminishWindowSec)
+                    st.recent_pvp_wipes = 0;
+                st.recent_pvp_wipes++;
+                st.last_shield_wipe_at = now;
+                st.active_shield_dur = diminished_wipe_shield(st.recent_pvp_wipes, immune_duration);
+                if (st.active_shield_dur > 0.0) {
+                    double want = now + st.active_shield_dur;
+                    if (want > st.immune_until) {
+                        st.immune_until = want;
+                        d.immunity_changed = true;
+                    }
                 }
+            } else {
+                st.active_shield_dur = 0.0;
             }
             d.started_wipe = true;
+            d.pvp_wipe = pvp;
         } else if (now - st.wipe_at >= std::max(0.0, respawn_delay)) {
             st.wiping = false;
-            if (immune_duration > 0.0) {
-                double want = now + immune_duration;
+            d.pvp_wipe = st.wipe_was_pvp;
+            d.reset_chief_ko = st.wipe_was_pvp;
+            if (st.wipe_was_pvp && st.active_shield_dur > 0.0) {
+                double want = now + st.active_shield_dur;
                 if (want > st.immune_until) {
                     st.immune_until = want;
                     d.immunity_changed = true;
@@ -559,7 +641,7 @@ inline WipeRecoveryDecision step_wipe_recovery(PlayerWipeState& st, bool fix_on,
         }
     } else {
         // BUG-1698: Tribe is confirmed populated; clear post-assignment / editor-return grace so a
-        // subsequent live-combat wipe immediately grants the 5-minute PvP shield.
+        // subsequent live-combat wipe immediately evaluates PvP shield eligibility.
         st.grace_until = 0.0;
         if (st.wiping) {
             // Player recovered on their own (e.g., bought a baby or knocked-out chieftain stood up)
@@ -1706,5 +1788,104 @@ struct AwayFoodBudget {
         return allowed;
     }
 };
+
+// ---------------- BUG-1811: Tribe Rivals Gameplay Design (GD-32, GD-33, GD-57) ----------------
+
+// GD-32: Prevent infinite Influence farming on allied or repeatedly spammed NPC tribes.
+// Grants social/gift Influence ONLY when prev != Allied/Conquered, with 60s per-(player, npc) cooldown
+// and max 30 total Influence per NPC tribe per player (keyed by persistent player key).
+constexpr double kNpcInfluenceCooldownSec = 60.0;
+constexpr int32_t kNpcInfluenceMaxPerTribe = 30;
+
+struct NpcInfluenceLimiter {
+    struct Rec {
+        double last_at = -1e9;
+        int32_t total_earned = 0;
+    };
+    std::map<std::pair<std::string, uint32_t>, Rec> by_key_npc;
+
+    void clear() { by_key_npc.clear(); }
+
+    void forget_npc(uint32_t npc_pol)
+    {
+        for (auto it = by_key_npc.begin(); it != by_key_npc.end();)
+            it = (it->first.second == npc_pol) ? by_key_npc.erase(it) : std::next(it);
+    }
+
+    void adopt_key(const std::string& from, const std::string& to)
+    {
+        if (from.empty() || to.empty() || from == to)
+            return;
+        std::vector<std::pair<uint32_t, Rec>> moved;
+        for (auto it = by_key_npc.begin(); it != by_key_npc.end();) {
+            if (it->first.first == from) {
+                moved.push_back({it->first.second, it->second});
+                it = by_key_npc.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto& [np, rec] : moved) {
+            auto& dst = by_key_npc[{to, np}];
+            dst.last_at = std::max(dst.last_at, rec.last_at);
+            dst.total_earned = std::min(kNpcInfluenceMaxPerTribe, dst.total_earned + rec.total_earned);
+        }
+    }
+
+    int32_t try_grant(const std::string& pkey, uint32_t npc_pol, NpcRel prev_rel, int32_t raw_gain, double now)
+    {
+        if (pkey.empty() || npc_pol == 0 || raw_gain <= 0 || !std::isfinite(now))
+            return 0;
+        if (prev_rel == NpcRel::Allied || prev_rel == NpcRel::Conquered)
+            return 0;
+        auto& rec = by_key_npc[{pkey, npc_pol}];
+        if (rec.total_earned >= kNpcInfluenceMaxPerTribe)
+            return 0;
+        if (now - rec.last_at < kNpcInfluenceCooldownSec)
+            return 0;
+        int32_t grant = std::min(raw_gain, kNpcInfluenceMaxPerTribe - rec.total_earned);
+        if (grant <= 0)
+            return 0;
+        rec.last_at = now;
+        rec.total_earned += grant;
+        return grant;
+    }
+};
+
+// GD-33: War hut food raid cooldown (20s) + require >= 2 nearby live attackers OR a recent villager kill.
+constexpr double kWarFoodRaidCooldownSec = 20.0;
+constexpr int kWarFoodRaidMinAttackers = 2;
+constexpr float kWarFoodRaidRange = 16.0f;
+
+inline bool can_trigger_war_food_raid(double now, double last_raid_at, int nearby_attackers,
+                                      bool has_recent_kill = false,
+                                      double cooldown_sec = kWarFoodRaidCooldownSec,
+                                      int min_attackers = kWarFoodRaidMinAttackers)
+{
+    if (!std::isfinite(now) || !std::isfinite(last_raid_at))
+        return false;
+    if (now - last_raid_at < cooldown_sec)
+        return false;
+    return nearby_attackers >= min_attackers || has_recent_kill;
+}
+
+// GD-57: Protected NPC tribe conquest defense: 50% rival damage reduction + throttled ally alert.
+constexpr float kProtectedNpcDamageMult = 0.5f;
+constexpr double kProtectedNpcAlertCooldownSec = 15.0;
+
+inline float scale_protected_npc_damage(float dmg, bool protected_by_other)
+{
+    if (!protected_by_other || !std::isfinite(dmg) || dmg <= 0.0f)
+        return dmg;
+    return dmg * kProtectedNpcDamageMult;
+}
+
+inline bool should_alert_protected_npc_attack(double now, double last_alert_at,
+                                              double cooldown_sec = kProtectedNpcAlertCooldownSec)
+{
+    if (!std::isfinite(now) || !std::isfinite(last_alert_at))
+        return false;
+    return (now - last_alert_at) >= cooldown_sec;
+}
 
 } // namespace tribe_rivals
