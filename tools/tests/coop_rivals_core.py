@@ -203,14 +203,14 @@ def main():
         payout_out = host.call('coop.rivals draft payout 0').get('out') or ''
         ck('payout=250' in payout_out, f'winner claimed pending draft payout ({payout_out.strip()})')
 
-        # Chronicle points synced across host & guest
+        # Chronicle points synced across host & guest (+15 tribe allied from GD-43 + 40 war_won = 55)
         host.call('coop.rivals chronicle add 1 40 war_won')
         chr_synced = wait_for(
-            lambda: 'totals=[100,40,0,0] leader=0' in rivals_out(host)
-            and 'totals=[100,40,0,0] leader=0' in rivals_out(guest),
+            lambda: 'totals=[100,55,0,0] leader=0' in rivals_out(host)
+            and 'totals=[100,55,0,0] leader=0' in rivals_out(guest),
             8.0,
         )
-        ck(bool(chr_synced), 'Chronicle totals=[100,40,0,0] leader=0 synced on both host and guest')
+        ck(bool(chr_synced), 'Chronicle totals=[100,55,0,0] leader=0 synced on both host and guest (GD-43 +15 tribe allied + 40 war_won)')
 
         # 6. Read-only faction diagnostics: coop.tribe factions and coop.civ factions
         tf_h = host.call('coop.tribe factions').get('out') or ''

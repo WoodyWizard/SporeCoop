@@ -285,24 +285,33 @@ def main():
             f'guest synced={g_npcs_t[npc_b]["synced"]:.2f} live={g_npcs_t[npc_b]["live"]:.2f})',
         )
 
-        # Guest SmoothOver on npc_b raises guest rel back on both host and guest
+        # GD-41: SmoothOver rejects Neutral (0.50); set npc_b Hostile (-3.00) and verify SmoothOver raises it back
         p1_after_turn = h_npcs_t[npc_b][1]
+        guest.call(f'coop.rivals influence smooth 0x{npc_b:08X}')
+        time.sleep(1.5)
+        _, _, h_npcs_neu, _ = parse_cr(cr_out(host))
+        ck(abs(h_npcs_neu[npc_b][1] - p1_after_turn) < 0.05,
+           f'GD-41: SmoothOver rejected on non-hostile Neutral 0x{npc_b:08X} (stayed {h_npcs_neu[npc_b][1]:.2f})')
+
+        host.call(f'coop.civ rivals setrel 1 0x{npc_b:08X} -3.0')
+        wait_for(lambda: npc_b in parse_cr(cr_out(guest))[2] and parse_cr(cr_out(guest))[2][npc_b]['synced'] < -2.0, 8.0)
+        p1_hostile = parse_cr(cr_out(host))[2][npc_b][1]
         guest.call(f'coop.rivals influence smooth 0x{npc_b:08X}')
         smooth_synced = wait_for(
             lambda: (
                 npc_b in parse_cr(cr_out(host))[2]
-                and parse_cr(cr_out(host))[2][npc_b][1] > p1_after_turn + 1.5
+                and parse_cr(cr_out(host))[2][npc_b][1] > p1_hostile + 1.5
                 and npc_b in parse_cr(cr_out(guest))[2]
-                and parse_cr(cr_out(guest))[2][npc_b]['synced'] > p1_after_turn + 1.5
+                and parse_cr(cr_out(guest))[2][npc_b]['synced'] > p1_hostile + 1.5
             ),
             8.0,
         )
         _, _, h_npcs_s, _ = parse_cr(cr_out(host))
         _, _, g_npcs_s, _ = parse_cr(cr_out(guest))
         ck(
-            bool(smooth_synced) and g_npcs_s[npc_b]['live'] > p1_after_turn + 1.5,
-            f'R4 SmoothOver raised guest rel with 0x{npc_b:08X} '
-            f'(host p1 {p1_after_turn:.2f}->{h_npcs_s[npc_b][1]:.2f}, '
+            bool(smooth_synced) and g_npcs_s[npc_b]['live'] > p1_hostile + 1.5,
+            f'R4 SmoothOver raised Hostile guest rel with 0x{npc_b:08X} '
+            f'(host p1 {p1_hostile:.2f}->{h_npcs_s[npc_b][1]:.2f}, '
             f'guest synced={g_npcs_s[npc_b]["synced"]:.2f} live={g_npcs_s[npc_b]["live"]:.2f})',
         )
 
@@ -458,12 +467,21 @@ def main():
             f'50% (1/2) non-capital cities does not trigger win yet ({r_pre.splitlines()[3] if len(r_pre.splitlines()) > 3 else ""})',
         )
 
-        # Host captures 2nd NPC city (2/2 > 50%) -> triggers stage win & catch-up timer
+        # Host captures 2nd NPC city (2/2)
         cap_win = host.call(f'coop.civ rivals capture_test {npc_ci_b} 0').get('out') or ''
         ck(
             f'-> 0x{host_pol:08x}' in cap_win.lower(),
             f'Host captured 2nd NPC city {npc_ci_b} ({cap_win.strip()})',
         )
+
+        # GD-14: if unspawned cCivExpansion sites remain on the planet, 2/2 spawned cities must NOT prematurely win yet;
+        # once remaining expansion sites reach 0, 2/2 (>50%) triggers stage win & catch-up timer.
+        exp_left_now = int(parse_cr(cr_out(host))[0].get('exp_left', '0'))
+        if exp_left_now > 0:
+            time.sleep(2.0)
+            ck('winner=255' in rivals_out(host),
+               f'GD-14: {exp_left_now} unspawned expansion sites prevent premature win at 2/2 cities')
+            print('  exp_done:', host.call('coop.civ rivals exp_done').get('out', '').strip(), flush=True)
 
         won_sync = wait_for(
             lambda: (

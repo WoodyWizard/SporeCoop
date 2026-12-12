@@ -5162,6 +5162,34 @@ std::string debug(const std::vector<std::string>& a)
                  before, after, g_st.pvp_allowed, g_st.pvp_blocked);
         return b;
     }
+    if (!a.empty() && a[0] == "setrel" && a.size() >= 4 && is_host()) {
+        int pid = atoi(a[1].c_str());
+        uint32_t npc_pol = (uint32_t)strtoul(a[2].c_str(), nullptr, 16);
+        float val = (float)atof(a[3].c_str());
+        if (pid < 0 || pid >= kMaxPlayers || !g_nations[pid].assigned || !g_npc_rels.scores.count(npc_pol))
+            return "error: invalid player or npc pol\n";
+        val = clamp_rel(val);
+        g_npc_rels.scores[npc_pol][pid] = val;
+        g_npc_rels.dirty_native[npc_pol][pid] = true;
+        rel_set(npc_pol, g_nations[pid].pol_id, val);
+        g_npc_rels.confirm_native_push(npc_pol, (uint8_t)pid, rel_get(npc_pol, g_nations[pid].pol_id));
+        g_npcrel_dirty = true;
+        host_send_npc_rels(now_s());
+        snprintf(b, sizeof b, "setrel p=%d pol=0x%08X val=%.2f\n", pid, (unsigned)npc_pol, val);
+        return b;
+    }
+    if (!a.empty() && a[0] == "exp_done" && is_host()) {
+        int32_t before = -1;
+        if (civ::a_ExpansionGet) {
+            if (void* ex = skg::cdecl_call<void*>(civ::a_ExpansionGet); ex && skg::readable(ex, 0xB4)) {
+                before = F<int32_t>(ex, 0xB0);
+                F<int32_t>(ex, 0xB0) = 0;
+            }
+        }
+        g_last_win_eval = 0.0;
+        snprintf(b, sizeof b, "exp_done before=%d now=0\n", (int)before);
+        return b;
+    }
 
     // Default: comprehensive status summary
     void* cur_pc = civ::nm() ? civ::player_civ() : nullptr;
@@ -5171,6 +5199,14 @@ std::string debug(const std::vector<std::string>& a)
     int assigned_n = 0;
     for (int i = 0; i < kMaxPlayers; i++)
         assigned_n += g_nations[i].assigned ? 1 : 0;
+    int exp_left = 0;
+    if (civ::a_ExpansionGet) {
+        if (void* ex = skg::cdecl_call<void*>(civ::a_ExpansionGet); ex && skg::readable(ex, 0xB4)) {
+            int32_t left = F<int32_t>(ex, 0xB0);
+            if (left > 0 && left <= 64)
+                exp_left = (int)left;
+        }
+    }
 
     snprintf(b, sizeof b,
              "civ_rivals: fix=%d active=%d assigned=%d saved=%u swap=%d player_pol=0x%08X api_pol=0x%08X player_money=%.0f "
@@ -5179,7 +5215,7 @@ std::string debug(const std::vector<std::string>& a)
              "inf_buy=%u inf_turn=%u inf_prot=%u inf_smooth=%u inf_trade=%u inf_diplo=%u rel_readbacks=%u "
              "assign_tx=%u assign_rx=%u npcrel_tx=%u npcrel_rx=%u "
              "race_ended=%d draft_started=%d draft_applied=%u draft_payouts=%u transition_ready=%d "
-             "spec_converted=%u spec_picked=%u sw_spent=%u sw_refused_funds=%u designs_synced=%u\n",
+             "spec_converted=%u spec_picked=%u sw_spent=%u sw_refused_funds=%u designs_synced=%u exp_left=%d\n",
              (int)g_fix_rivals_civ, (int)active(), assigned_n, (unsigned)g_saved_nations.by_key.size(), (int)g_swap_applied,
              (unsigned)cur_pol, (unsigned)api_pol, cur_money, g_st.takeovers, g_st.reclaimed, g_st.ai_blocked,
              g_st.swap_hits, g_st.cap_blocked, g_st.conv_blocked, g_st.sw_blocked, g_st.sw_guest_borrows,
@@ -5188,7 +5224,7 @@ std::string debug(const std::vector<std::string>& a)
              g_st.inf_trade, g_st.inf_diplomacy, g_st.rel_readbacks, g_st.assign_tx, g_st.assign_rx, g_st.npcrel_tx,
              g_st.npcrel_rx, (int)g_race_ended, (int)g_draft_started, g_st.draft_applied, g_st.draft_payouts,
              (int)g_transition_ready, g_st.spec_converted, g_st.spec_picked, g_st.sw_spent, g_st.sw_refused_funds,
-             g_st.designs_synced);
+             g_st.designs_synced, exp_left);
     std::string out = b;
 
     for (int i = 0; i < kMaxPlayers; i++) {

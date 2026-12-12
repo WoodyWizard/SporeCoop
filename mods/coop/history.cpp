@@ -93,6 +93,8 @@ static uint32_t g_last_stage_mode, g_last_host_cards[kStages];
 static uint32_t g_rx, g_card_writes, g_progress_writes, g_cell_tx, g_local_calls, g_arch_calls, g_pick_tx;
 static uint32_t g_arch_applied;             // the Space card whose archetype this campaign got (0: none yet)
 static bool g_space_archetype_applied_once; // GD-40 (BUG-1817): SpaceGame_SetArchetype runs AT MOST ONCE per campaign
+static bool g_pick_arch_pending;            // GD-40: guest sent its one-time mid-game pick in Space; apply once on K_RECORD
+static bool g_picked_arch_applied;          // GD-40: one-time post-pick SpaceGame_SetArchetype already consumed
 static uint8_t g_guest_picked_mask;         // GD-40 (BUG-1817): local bitmask of prior stages already picked once
 
 SESSION_STATE("history.session", nullptr, [] {
@@ -104,7 +106,10 @@ SESSION_STATE("history.session", nullptr, [] {
     g_last_stage_mode = 0;
     g_guest_picked_mask = 0;
     g_space_archetype_applied_once = false;
+    g_pick_arch_pending = false;
+    g_picked_arch_applied = false;
     g_arch_applied = 0;
+    g_space_since = 0;
     memset(g_last_host_cards, 0, sizeof g_last_host_cards);
     g_sent.clear();
     g_sent_at.clear();
@@ -112,6 +117,8 @@ SESSION_STATE("history.session", nullptr, [] {
 WORLD_STATE("history.archetype", nullptr, [] {
     g_arch_applied = 0;
     g_space_archetype_applied_once = false;
+    g_pick_arch_pending = false;
+    g_picked_arch_applied = false;
     g_guest_picked_mask = 0;
     g_space_since = 0;
 }, []() -> size_t { return (g_arch_applied || g_space_archetype_applied_once) ? 1 : 0; });
@@ -492,7 +499,7 @@ static void host_tick(double now)
             LOG("history: %s's cards now %08X %08X %08X %08X %08X (changed %X)", pl.name.c_str(), r->cards[0], r->cards[1],
                 r->cards[2], r->cards[3], r->cards[4], ch);
         wire::history::Record rec;
-        rec.flags = wire::history::kFlagOwn;
+        rec.flags = (uint8_t)(wire::history::kFlagOwn | ((r->picked_mask & 0x0Fu) << 4));
         memcpy(rec.cards, r->cards, sizeof rec.cards);
         rec.social = r->social;
         rec.combat = r->combat;
@@ -574,9 +581,32 @@ bool pick_cards(const uint32_t cards[4])
         return false;
     if (!guest_here(game::mode_id()))
         return false;
-    for (int i = 0; i < 4; i++)
-        if (cards[i] != 0 && !valid_card(i, cards[i]))
-            return false;
+    const int cur = stage_index_of(game::mode_id());
+    if (cur <= kCell)
+        return false;
+    bool all_zero = true;
+    for (int i = 0; i < 4; i++) {
+        if (cards[i] != 0) {
+            all_zero = false;
+            if (!valid_card(i, cards[i]))
+                return false;
+        }
+    }
+    // GD-40 (BUG-1817): reject locally if every requested prior stage is already one-time locked.
+    bool any_unlocked = false;
+    if (all_zero) {
+        if (cur == kSpace) {
+            for (int i = 0; i < 4; i++)
+                if (!stage_pick_locked(i))
+                    any_unlocked = true;
+        }
+    } else {
+        for (int i = 0; i < 4; i++)
+            if (cards[i] != 0 && i < cur && !stage_pick_locked(i))
+                any_unlocked = true;
+    }
+    if (!any_unlocked)
+        return false;
     net::Writer w;
     w.u8(wire::history::K_PICK);
     wire::history::Pick pk;
@@ -584,11 +614,8 @@ bool pick_cards(const uint32_t cards[4])
     pk.write(w);
     if (!S->send_reliable_to(0, net::MSG_PLAYER_HISTORY, w))
         return false;
-    const int cur = stage_index_of(game::mode_id());
-    bool all_zero = true;
     for (int i = 0; i < 4; i++) {
         if (cards[i] != 0) {
-            all_zero = false;
             if (i < cur)
                 g_guest_picked_mask |= (uint8_t)(1u << i);
         }
@@ -597,6 +624,8 @@ bool pick_cards(const uint32_t cards[4])
         for (int i = 0; i < 4; i++)
             g_guest_picked_mask |= (uint8_t)(1u << i);
     }
+    if (cur == kSpace && !g_picked_arch_applied)
+        g_pick_arch_pending = true;
     g_pick_tx++;
     LOG("history: sent mid-game path pick %08X %08X %08X %08X to host (mask=%X)", pk.cards[0], pk.cards[1],
         pk.cards[2], pk.cards[3], (unsigned)g_guest_picked_mask);
@@ -653,19 +682,25 @@ static void guest_space(void* p, double now)
         g_space_since = now;
     if (!g_arch_fix || !a_SetArchetype || !a_SpaceGame || now - g_space_since < 5)
         return; // the world's own Space start first
-    if (g_space_archetype_applied_once || g_arch_applied != 0)
-        return; // GD-40 (BUG-1817): SpaceGame_SetArchetype is invoked AT MOST ONCE per campaign
     if (spacerivals::emigration_in_progress() && now - g_space_since < 20)
         return; // BUG-1557: wait for Space Rivals guest homeworld emigration before applying archetype
     const uint32_t own = g_mine.cards[kSpace];
     const int idx = empire_archetype();
-    if (idx < 0 || !archetype_due(own, skg::field<uint32_t>(p, kCardsOff + 4 * kSpace), idx, g_arch_applied))
+    const bool allow_picked = g_pick_arch_pending && !g_picked_arch_applied && own != g_arch_applied;
+    if ((g_space_archetype_applied_once || g_arch_applied != 0) && !allow_picked)
+        return; // GD-40 (BUG-1817): SpaceGame_SetArchetype runs at most once (+ once after the one-time mid-game pick)
+    const uint32_t eff_applied = allow_picked ? 0u : g_arch_applied;
+    if (idx < 0 || !archetype_due(own, skg::field<uint32_t>(p, kCardsOff + 4 * kSpace), idx, eff_applied))
         return;
     void* game = skg::cdecl_call<void*>(a_SpaceGame);
     if (!game)
         return;
     g_arch_applied = own; // once per campaign, whatever the call does
     g_space_archetype_applied_once = true;
+    if (allow_picked || g_guest_picked_mask != 0) {
+        g_picked_arch_applied = true;
+        g_pick_arch_pending = false;
+    }
     skg::thiscall<void>(a_SetArchetype, game, false, false); // the cPlayer's Space card: index +0x58 and its tools
     g_arch_calls++;
     LOG("history: our empire takes its own archetype %08X (index %d -> %d, once per campaign, GD-40)", own, idx,
@@ -762,6 +797,7 @@ void on_message(uint8_t from, net::Reader& r)
                 return;
         bool was = g_have && (g_mine.flags & wire::history::kFlagOwn);
         g_mine = v;
+        g_guest_picked_mask |= (uint8_t)((v.flags >> 4) & 0x0Fu);
         g_have = true;
         g_rx++;
         g_guest_next = 0;
@@ -832,7 +868,7 @@ void on_message(uint8_t from, net::Reader& r)
             civ_rivals::on_tribe_card_picked(from, x->cards[kTribe]);
         if (peer_reads_history(from)) {
             wire::history::Record rec;
-            rec.flags = wire::history::kFlagOwn;
+            rec.flags = (uint8_t)(wire::history::kFlagOwn | ((x->picked_mask & 0x0Fu) << 4));
             memcpy(rec.cards, x->cards, sizeof rec.cards);
             rec.social = x->social;
             rec.combat = x->combat;
@@ -1058,7 +1094,9 @@ static int command(int argc, const char* const* argv, std::string& out)
                 return 0;
             }
             if (!pick_cards(p->cards)) {
-                out = "not picked (guest must be connected in host world with own history active)\n";
+                out = (guest_owns() && guest_here(game::mode_id()))
+                          ? "not picked (already locked for this campaign)\n"
+                          : "not picked (guest must be connected in host world with own history active)\n";
                 return 0;
             }
             snprintf(b, sizeof b, "picked philosophy %s (%08X %08X %08X %08X -> space %08X)\n", p->key, p->cards[0],
@@ -1075,7 +1113,9 @@ static int command(int argc, const char* const* argv, std::string& out)
         uint32_t cards[4] = {};
         cards[st] = card;
         if (!pick_cards(cards)) {
-            out = "not picked (guest must be connected in host world with own history active)\n";
+            out = (guest_owns() && guest_here(game::mode_id()))
+                      ? "not picked (already locked for this campaign)\n"
+                      : "not picked (guest must be connected in host world with own history active)\n";
             return 0;
         }
         snprintf(b, sizeof b, "picked stage %d card %08X (%s)\n", st, card, card_label(st, card, false));

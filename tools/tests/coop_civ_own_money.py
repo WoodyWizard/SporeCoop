@@ -161,8 +161,12 @@ def case_main(ck, host, guest, setting_on):
     ck(wait(lambda: money(guest) > g0 + 20, 15), f"the guest's game got its part of an income ({g0} -> {money(guest)})")
     ck(counter(host, 'shared_out') > out0, "the host's game gave a part of the income away")
     # 3. a land vehicle the guest buys in its city (the host's game makes it)
-    write_money(guest, 3000)  # its own money (as a sale in its own game would): a vehicle fits
-    time.sleep(3)  # its report reaches the host (every 2 s)
+    # Fund guest legitimately via Host->Guest transfer (GD-39 K_TRANSFER; BUG-1724 rejects unauthorized upward guest mem.write)
+    write_money(host, 6000)
+    time.sleep(0.5)
+    print('  host transfer:', host.call('coop.wallet send 1 2500')['out'].strip(), flush=True)
+    wait(lambda: (money(guest) or 0) >= 2400, 15, 0.5)
+    time.sleep(2.5)  # let guest report settle with host
     hc, hv = civ(host)
     mine = [k for k, v in hc.items() if v['player'] and v['owner'] in (1, 253)]
     ck(mine, f"a city the guest may buy in ({ {k: v['owner'] for k, v in hc.items() if v['player']} })")
@@ -194,11 +198,14 @@ def case_main(ck, host, guest, setting_on):
         ck(abs(money(host) - h0) < 400, f"the host's money did not pay it ({h0} -> {money(host)})")
         keyframe('refused', "the guest's screen shows the notice 'no vehicle: not enough money of your own'")
     # 5. a superweapon of the guest, paid from its money (type 3 costs 2000, docs/re/civ.md)
-    write_money(guest, 5000)
+    write_money(host, 8000)
+    time.sleep(0.5)
+    print('  host transfer (sw):', host.call('coop.wallet send 1 4500')['out'].strip(), flush=True)
+    wait(lambda: (money(guest) or 0) >= 4000, 15, 0.5)
     c = civ_ptr(host)
     if c:
         host.call(f'mem.write 0x{c + 0x484 + 3:08X} 01')
-    time.sleep(3)
+    time.sleep(2.5)
     g0, h0 = money(guest), money(host)
     print('  guest superweapon:', guest.call('coop.civ super 3')['out'].strip(), flush=True)
     time.sleep(2)

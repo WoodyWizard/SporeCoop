@@ -141,17 +141,22 @@ def run(host, guest, ck, off):
     if not ck(gown and hown, f'both players have members (host {hown}, guest {gown})'):
         return ck.result()
     hid, gid = hown[-1], gown[0]
-    out = host.call('coop.tribe npc_tribe 3 40')['out'].strip()
-    print('  host: ' + out, flush=True)
-    m = re.search(r'at \(([-\d.]+) ([-\d.]+) ([-\d.]+)\)', out)
-    if not ck(m, 'the host formed an NPC tribe'):
+    # Use the fixture's real native neutral NPC village so Spore's social mini-game actually prompts notes
+    # (synthetic `coop.tribe npc_tribe` keeps can_play=0 / req_inst=-1; GD-30 requires real notes for the +35% duet bonus).
+    st0 = pt.tribe_state(guest)
+    npc_tribes = sorted({v['tribe'] for v in st0.values() if v['tribe'] != 'p'}, key=str)
+    npc = npc_tribes[0] if npc_tribes else None
+    npc_members = sorted(i for i, v in st0.items() if v['tribe'] == npc) if npc is not None else []
+    if not ck(bool(npc_members), f'found native neutral NPC village {npc} ({npc_members})'):
         return ck.result()
-    at = tuple(float(m.group(i)) for i in (1, 2, 3))
-    time.sleep(3)
+    npc_pos = st0[npc_members[0]]['pos']
+    print(f'  target native NPC village {npc}: villager #{npc_members[0]} at {npc_pos}', flush=True)
     for t, deg in (('4', 60), ('5', 300)):
         print('  host: ' + host.call(f'coop.tribe buy {t} 9 {deg}')['out'].strip() + '; ' +
               host.call('coop.tribe buy_end')['out'].strip(), flush=True)
         time.sleep(1)
+    # Wait for guest HUD ability bar to rebuild for the synced instrument racks (BUG-1561)
+    sl.wait(lambda: 'bar_rebuilds=0' not in (guest.call('coop.tribe')['out'] or 'bar_rebuilds=0'), 6)
     tools = re.findall(r'tool (\d+) \S+ serial=\d+ type=(\d+)', host.call('coop.tribe tools')['out'])
     idx = {ty: int(i) for i, ty in tools}
     for mid, ty in ((hid, '4'), (gid, '5')):
@@ -166,17 +171,17 @@ def run(host, guest, ck, off):
     if not ck(h.get(hid) == 4 and h.get(gid) == 5, f'the host\'s #{hid} holds instrument 4, the guest\'s #{gid} 5 ({h})'):
         return ck.result()
     centres = pt.tribe_centres(host)
-    npc = min((k for k in centres if k != 'p'), key=lambda k: math.dist(centres[k], at))
+    if npc not in centres:
+        npc = min((k for k in centres if k != 'p'), key=lambda k: math.dist(centres[k], npc_pos))
     log = []
     hp = pt.Player('host', host, 0, random.Random(1), log, 1440, 1080)
     gp = pt.Player('guest', guest, 1, random.Random(2), log, 1440, 1080)
-    # the host's chief goes with its band (with the instrument member alone selected the host's right-clicks on the
-    # village's members gave no order; with the chief in the box they gave CitizenAction 26, lab 20261108-161904)
+    # Place host's chief + musician and guest's musician near the native NPC village (~16 m away) so both arrive together
     chief = [i for i in hown if i != hid][0]
-    p = pt.tribe_state(host)[hid]['pos']
-    print('  host: ' + host.call('coop.tribe put %d %.2f %.2f %.2f' % ((chief,) + tuple(v + 1.5 for v in p)))['out'].strip(),
-          flush=True)
-    time.sleep(1)
+    for k, mid in enumerate((chief, hid, gid)):
+        print('  host: ' + host.call(f'coop.tribe put {mid} {npc_pos[0] + 15.0 + k * 2.5:.2f} {npc_pos[1] + 8.0:.2f} {npc_pos[2]:.2f}')['out'].strip(),
+              flush=True)
+    time.sleep(1.5)
     ok_h, ok_g = prepare(hp, [chief, hid], centres[npc]), prepare(gp, [gid], centres[npc])
     ck(ok_h and ok_g, f'each player selected its instrument member (host {ok_h}, guest {ok_g})')
     if OWN_DRAMA:
@@ -199,7 +204,8 @@ def run(host, guest, ck, off):
     both, best, ticks, t0, seen = None, 0.0, 0, time.time(), set()
     # GD-30 (BUG-1810): Duet adds +35% bonus on real instrument progress (never passive auto-fill).
     # Host holds Didgeridoo (tool 4 -> key 1, req_inst 2); guest holds Maracas (tool 5 -> key 2, req_inst 0).
-    while time.time() - t0 < 25:
+    last_gs = ''
+    while time.time() - t0 < 40:
         ps, ticks = performers(host)
         owners = {}
         for p in ps:
@@ -208,9 +214,13 @@ def run(host, guest, ck, off):
         if same:
             both = both or same[0]
             best = max([best] + [p['progress'] for p in ps if p['target'] == same[0]])
-            gs_out = guest.call('coop.tribe guest_social')['out'] or ''
-            m_can = re.search(r'can_play=(\d+)', gs_out)
-            m_req = re.search(r'req_inst=(-?\d+)', gs_out)
+            gs_out = guest.call('coop.tribe')['out'] or ''
+            gs_line = next((ln.strip() for ln in gs_out.splitlines() if 'tribe guest social:' in ln), '')
+            if gs_line != last_gs:
+                print('    ' + gs_line, flush=True)
+                last_gs = gs_line
+            m_can = re.search(r'can_play=(\d+)', gs_line)
+            m_req = re.search(r'req_inst=(-?\d+)', gs_line)
             if m_can and m_can.group(1) == '1':
                 req = int(m_req.group(1)) if m_req else -1
                 if req == 2:
@@ -219,6 +229,7 @@ def run(host, guest, ck, off):
                     guest.call('key 2')
                 else:
                     host.call('key 1')
+                    time.sleep(0.15)
                     guest.call('key 2')
         print(f'  {time.time() - t0:4.1f} s: ' + '; '.join(f'#{p["id"]} o{p["owner"]} {p["target"]} s{p["state"]} '
                                                          f'{p["progress"]:.2f}' for p in ps) + f' ticks={ticks}', flush=True)

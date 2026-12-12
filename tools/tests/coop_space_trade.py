@@ -94,7 +94,14 @@ def rivals(ck, host, guest, ui):
     accepts on its own page by a real click and pays from its own budget"""
     print('  rivals:', sp(host, 'rivalry mode rivals'))
     ck(wait(lambda: 'rivals=1' in sp(guest, 'rivalry'), 20), 'rivals mode is on for the guest')
-    print('  spice:', sp(guest, 'trade spice 0 10'), sp(guest, 'trade spice 1 10'))
+    # Give 20 of each spice (GD-19 no longer copies step 3's 10 sold spice into guest's cargo hold, so guest needs 20 for 2 offers).
+    print('  spice:', sp(guest, 'trade spice 0 20'), sp(guest, 'trade spice 1 20'))
+    # BUG-1786 (SPACE-04): Neutral rivals cannot trade with partner colonies; must form an alliance first.
+    neu_deal = sp(guest, 'trade deal')
+    ck('no deal' in neu_deal, f'rivals: neutral rival cannot offer spice before alliance ({neu_deal.strip()})')
+    print('  ally:', sp(host, 'rivalry ally 1'), '|', sp(guest, 'rivalry accept 0'))
+    ck(wait(lambda: 'ally' in sp(guest, 'rivalry'), 15), 'rivals: host and guest allied for trade')
+    wait(lambda: 'deal ' in sp(guest, 'trade deal'), 10)
     deal = sp(guest, 'trade deal')
     print('  guest deal:', deal)
     dm = re.search(r'spice (\S+) .* x(\d+) price (\d+)', deal)

@@ -293,10 +293,13 @@ def main():
               f'kills={h_k1["pvp_kills"]} meat_drops={h_k1["meat_drops"]} meat_chunks={h_k1["meat_chunks"]}', flush=True)
         ck(died and not seen_down and not seen_ko,
            f'War kill killed rival without KO/revive (died={died}, downed={seen_down}, ko={seen_ko})')
-        ck((h_k1['pvp_kills'] or 0) > (h_k0['pvp_kills'] or 0)
+        # GD-24 diminishing returns: 1st kill within 60 s drops 3 chunks, 2nd kill drops 1 chunk (total >= 4).
+        prior_kills = h_k0['pvp_kills'] or 0
+        want_add = 3 if prior_kills == 0 else 1
+        ck((h_k1['pvp_kills'] or 0) > prior_kills
            and (h_k1['meat_drops'] or 0) > (h_k0['meat_drops'] or 0)
-           and (h_k1['meat_chunks'] or 0) >= (h_k0['meat_chunks'] or 0) + 3,
-           f'War kill dropped physical meat chunks on host (drops={h_k1["meat_drops"]}, chunks={h_k1["meat_chunks"]})')
+           and (h_k1['meat_chunks'] or 0) >= (h_k0['meat_chunks'] or 0) + want_add,
+           f'War kill dropped physical meat chunks on host (prior_kills={prior_kills}, want_add>={want_add}, drops={h_k1["meat_drops"]}, chunks={h_k1["meat_chunks"]})')
         ck((num(meat_out, 'meat_count') or 0) >= 3, 'Host pool holds live physical meat chunks')
 
         # Wait for guest vanilla respawn

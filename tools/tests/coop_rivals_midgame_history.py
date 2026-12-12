@@ -159,7 +159,7 @@ def main():
         time.sleep(1.5)
         h2, g2 = log_state(f'locked second pick {phil2}', host, guest)
 
-        ck(g2[0] == want1_cards and g2[3] == want1_idx,
+        ck('not picked' in out2 and g2[0] == want1_cards and g2[3] == want1_idx,
            f'GD-40: second philosophy pick {phil2} rejected; guest kept {phil1} ({g2[0]} arch={g2[3]}, out="{out2}")')
         ck(h2[0] == host_cards0 and h2[3] == host_arch0,
            f'host stayed unchanged after rejected second guest pick ({h2[0]} arch={h2[3]})')
@@ -170,14 +170,14 @@ def main():
         print(f'  [pick cell locked] {alt_cell_name}: {out3}', flush=True)
         time.sleep(1.5)
         h3, g3 = log_state(f'locked cell pick {alt_cell_name}', host, guest)
-        ck(g3[0] == want1_cards and g3[3] == want1_idx,
+        ck('not picked' in out3 and g3[0] == want1_cards and g3[3] == want1_idx,
            f'GD-40: locked Cell stage pick {alt_cell_name} rejected; guest kept {phil1} ({g3[0]}, out="{out3}")')
 
         # 6. Leave & rejoin and verify locked phil1 philosophy + archetype persist across rejoin
         guest.call('coop.leave')
         time.sleep(3.0)
         print('  guest rejoins:', (guest.call(lane.JOIN).get('out') or '').strip()[:120], flush=True)
-        rejoined = wait(
+        rejoined = twoinst.wait_guest_in(host, guest, timeout=60) and wait(
             lambda: 'client id=' in (guest.call('coop.status').get('out') or '')
             and guest_owns_history(guest),
             30.0,

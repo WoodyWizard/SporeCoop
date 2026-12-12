@@ -216,15 +216,32 @@ def main():
         ck('ok' in turn_ok and g_after_turn is not None and g_after_turn[0] == 4,
            f'TurnAgainst shifted rival guest {sp2} from 6 -> 4 ({turn_ok.strip()}, guest={g_after_turn})')
 
+        # GD-41: SmoothOver is restricted to Hostile NPCs (refuses Friendly 4 -> Allied 6).
         guest.call(f'coop.rivals influence smooth 0x{sp2}')
-        g_after_smooth = wait_for(
+        time.sleep(1.5)
+        g_stay_friendly = parse_rel(crivals_out(guest, 'rels'), sp2)
+        ck(g_stay_friendly is not None and g_stay_friendly[0] == 4,
+           f'GD-41: SmoothOver rejected on non-hostile Friendly {sp2} (stayed 4, guest={g_stay_friendly})')
+
+        # Make sp2 Hostile (2) for guest (1 kill sets Hostile without extinction), then SmoothOver raises 2 -> 3 (Neutral)
+        host.call(f'coop.crivals kill 1 {sp2}')
+        g_hostile = wait_for(
             lambda: parse_rel(crivals_out(guest, 'rels'), sp2)
-            if (parse_rel(crivals_out(guest, 'rels'), sp2) or (0,))[0] == 6
+            if (parse_rel(crivals_out(guest, 'rels'), sp2) or (0,))[0] == 2
             else None,
             8.0,
         )
-        ck(g_after_smooth is not None and g_after_smooth[0] == 6,
-           f'SmoothOver shifted guest {sp2} back up 4 -> 6 (guest={g_after_smooth})')
+        ck(g_hostile is not None and g_hostile[0] == 2,
+           f'guest kill made {sp2} Hostile (guest={g_hostile})')
+        guest.call(f'coop.rivals influence smooth 0x{sp2}')
+        g_after_smooth = wait_for(
+            lambda: parse_rel(crivals_out(guest, 'rels'), sp2)
+            if (parse_rel(crivals_out(guest, 'rels'), sp2) or (0,))[0] == 3
+            else None,
+            8.0,
+        )
+        ck(g_after_smooth is not None and g_after_smooth[0] == 3,
+           f'SmoothOver shifted Hostile guest {sp2} up 2 -> 3 Neutral (guest={g_after_smooth})')
 
         # Shared wild extinction across players: 2 kills by host + 1 kill by guest -> rel=5 on BOTH
         host.call(f'coop.crivals kill 0 {sp3}')
