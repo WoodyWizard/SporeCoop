@@ -1,7 +1,7 @@
 // SporeCoop mod: creature-stage co-op ("pack" mode). See docs/03-gameplay.md.
 // the release version (tools/package.sh names the zip after it)
 #ifndef COOP_VERSION
-#define COOP_VERSION "0.8.8.1"
+#define COOP_VERSION "0.8.8.2"
 #endif
 
 #include "revive_logic.h" // before <windows.h> (minwindef.h defines `near`)

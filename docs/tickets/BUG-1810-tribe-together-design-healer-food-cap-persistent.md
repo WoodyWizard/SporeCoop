@@ -8,7 +8,7 @@ reported: 2026-12-11
 source: Gameplay & Game-Design Swarm Audit v0.8.8.1 (GD-11, GD-13, GD-30, GD-31, GD-34, GD-56)
 role: both
 versions: 0.8.8.1
-fixed_in: unreleased
+fixed_in: 0.8.8.2
 branch: main
 commits: e2c10d53, cc1b730f
 tests: make test, tribe, tribe_duet, tribe_epic, guest_befriend_tribe

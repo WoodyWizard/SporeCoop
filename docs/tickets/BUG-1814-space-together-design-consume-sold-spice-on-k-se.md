@@ -8,7 +8,7 @@ reported: 2026-12-11
 source: Gameplay & Game-Design Swarm Audit v0.8.8.1 (GD-19, GD-45, GD-46, GD-47, GD-62)
 role: both
 versions: 0.8.8.1
-fixed_in: unreleased
+fixed_in: 0.8.8.2
 branch: main
 commits: e2c10d53, cc1b730f
 tests: make test, space_coop, space_trade, space_contracts

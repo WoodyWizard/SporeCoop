@@ -8,7 +8,7 @@ reported: 2026-12-11
 source: Gameplay & Game-Design Swarm Audit v0.8.8.1 (GD-04, GD-05, GD-24, GD-25, GD-53)
 role: both
 versions: 0.8.8.1
-fixed_in: unreleased
+fixed_in: 0.8.8.2
 branch: main
 commits: e2c10d53, cc1b730f
 tests: make test, cell_coop, rivals_cell

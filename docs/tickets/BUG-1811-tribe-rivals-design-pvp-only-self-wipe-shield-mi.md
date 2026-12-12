@@ -8,7 +8,7 @@ reported: 2026-12-11
 source: Gameplay & Game-Design Swarm Audit v0.8.8.1 (GD-10, GD-12, GD-32, GD-33, GD-57)
 role: both
 versions: 0.8.8.1
-fixed_in: unreleased
+fixed_in: 0.8.8.2
 branch: main
 commits: e2c10d53, cc1b730f
 tests: make test, rivals_tribe, rivals_tribe_wipe, rivals_core

@@ -8,7 +8,7 @@ reported: 2026-12-11
 source: Gameplay & Game-Design Swarm Audit v0.8.8.1 (GD-02, GD-07, GD-25, GD-26, GD-52)
 role: both
 versions: 0.8.8.1
-fixed_in: unreleased
+fixed_in: 0.8.8.2
 branch: main
 commits: e2c10d53
 tests: make test, creature, creature_revive, rivals_creature
