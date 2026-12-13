@@ -33,6 +33,7 @@
 #include "creations.h"
 #include "fixes.h"
 #include "game.h"
+#include "gamefixes.h"
 #include "lifecycle.h"
 #include "own_world.h"
 #include "rivals.h"
@@ -263,6 +264,7 @@ static bool plant_known(const wire::Key3& k, uint32_t* out_class = nullptr)
     if (!mgr)
         return false;
     uint32_t kk[3] = {k.v[0], k.v[1], k.v[2]};
+    gamefixes::PlantProbeGuard pg; // BUG-1820: explicit existence check must observe true nullptr
     void* tpl = thiscall<void*>(a_PlantFind, mgr, kk);
     if (!tpl)
         return false;
@@ -1462,6 +1464,7 @@ static std::string kind_of(bool animal, const wire::Key3& k)
     }
     void* mgr = a_PlantMgr ? cdecl_call<void*>(a_PlantMgr) : nullptr;
     uint32_t kk[3] = {k.v[0], k.v[1], k.v[2]};
+    gamefixes::PlantProbeGuard pg; // BUG-1820: diagnostic lookup observes true local presence
     void* item = mgr && a_PlantFind ? thiscall<void*>(a_PlantFind, mgr, kk) : nullptr;
     snprintf(b, sizeof b, "/%08X", item && a_PlantClass ? thiscall<uint32_t>(a_PlantClass, item) : 0u);
     return b;

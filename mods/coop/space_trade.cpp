@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "game.h"
+#include "gamefixes.h"
 #include "modes.h"
 #include "net/protocol.h"
 #include "net/validate.h"
@@ -1321,6 +1322,7 @@ static void* make_cargo(uint8_t type, const Key& k, int n)
         thiscall<void>(a_AnimalCargo, mgr, &out, k.v, n, type == 6);
     } else if (type == 0 && a_PlantMgr && a_PlantFind) {
         void* mgr = cdecl_call<void*>(a_PlantMgr);
+        gamefixes::PlantProbeGuard pg; // BUG-1820: kept-hold factory skips missing plants instead of cloning fallback
         void* tpl = mgr ? thiscall<void*>(a_PlantFind, mgr, k.v) : nullptr;
         if (tpl)
             vcall<void>(tpl, 0x24 / 4, &out); // Clone

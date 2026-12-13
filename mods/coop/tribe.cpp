@@ -35,6 +35,7 @@ bool is_protected_npc_hit(void* npc_tribe, void* attacker, uint32_t attacker_pol
 #include "driver.h"
 #include "effects.h"
 #include "game.h"
+#include "gamefixes.h"
 #include "history.h"
 #include "history_logic.h"
 #include "modes.h"
@@ -1278,6 +1279,7 @@ static uintptr_t a_SessionGet = 0;
 static int SK_CDECL h_BTTick(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t self, uint32_t a5, uint32_t a6,
                              uint32_t a7, uint32_t a8)
 {
+    skg::ReadRegionScope readable_scope(gamefixes::readable_cache_enabled()); // BUG-1821: cheap nested cache reuse
     g_bt_calls++;
     if (g_detached.count((void*)self)) { // BUG-0667: a detached body's tree stays ended
         g_bt_skipped++;
@@ -4746,6 +4748,7 @@ using SpecRelGet_t = int(SK_THISCALL*)(void*, const void*, void*, void*);
 static SpecRelGet_t o_SpecRelGet;
 static int SK_THISCALL h_SpecRelGet(void* mgr, const void* key, void* a, void* b)
 {
+    skg::ReadRegionScope readable_scope(gamefixes::readable_cache_enabled()); // BUG-1821: cheap nested cache reuse
     if (g_fix_epic_hostile && g_epic && game::mode_id() == modes::kTribe && (a == g_epic || b == g_epic))
         return 5; // hostile: the co-op epic is always hostile to the player tribe (BUG-1542)
     int cr_rel = 0;

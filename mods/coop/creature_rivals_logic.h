@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -287,6 +288,103 @@ inline uint32_t select_nest_for_guest(const NestCandidate& host_nest, const std:
         pick_idx = n - 1;
     }
     return pool[pick_idx].id;
+}
+
+// BUG-1824: Deterministic destination nest picker for Guest Creature Rivals nest migration.
+// Spore's CreatureGame_NestHerdFor (0x00D40AF0) only matches herds with [+0xA4] == PlayerSpecies, which never
+// matches any other herd on Host's world for a Guest playing a distinct species, causing AfterEditor (0x00D412CD)
+// to delete migration goal 0x514A219 immediately. Pick a reachable, unoccupied, non-epic, non-extinct wild nest
+// on the same landmass, preferring brain-tier matching nests at practical travel distance (60-260 m).
+struct MigrationCandidate {
+    uint32_t id = 0;
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    int32_t min_brain = 0;
+    int32_t max_brain = kMaxBrainLevel;
+    bool has_nest = false;
+    bool is_epic = false;
+    bool is_extinct = false;
+    bool water_between_cur = false;
+};
+
+inline uint32_t select_migration_nest(const std::vector<MigrationCandidate>& candidates, float cur_x, float cur_y,
+                                      float cur_z, int brain_level, const std::vector<uint32_t>& excluded_ids,
+                                      const std::vector<std::array<float, 3>>& occupied_positions)
+{
+    constexpr float kIdealMinDist = 60.0f;
+    constexpr float kIdealMaxDist = 260.0f;
+    constexpr float kOccupiedClearance = 35.0f;
+
+    std::set<uint32_t> excl(excluded_ids.begin(), excluded_ids.end());
+    struct Entry {
+        uint32_t id;
+        int tier;
+        int brain_dist;
+        float dist_score;
+        float raw_dist;
+    };
+    std::vector<Entry> scored;
+    for (const auto& c : candidates) {
+        if (!c.id || !c.has_nest || c.is_epic || c.is_extinct || excl.count(c.id))
+            continue;
+        float d = dist3(cur_x, cur_y, cur_z, c.x, c.y, c.z);
+        if (d < kMinNestSeparation)
+            continue;
+        bool too_close_occupied = false;
+        for (const auto& op : occupied_positions) {
+            if (dist3(op[0], op[1], op[2], c.x, c.y, c.z) < kOccupiedClearance) {
+                too_close_occupied = true;
+                break;
+            }
+        }
+        if (too_close_occupied)
+            continue;
+
+        bool range_valid = (c.min_brain >= 0 && c.max_brain >= c.min_brain);
+        bool brain_match = range_valid && (brain_level >= c.min_brain && brain_level <= c.max_brain);
+        bool exact_tier = brain_match && (c.min_brain == brain_level);
+        int bdist = 0;
+        if (!range_valid)
+            bdist = 10;
+        else if (brain_level < c.min_brain)
+            bdist = c.min_brain - brain_level;
+        else if (brain_level > c.max_brain)
+            bdist = brain_level - c.max_brain;
+
+        bool in_ideal_band = (d >= kIdealMinDist && d <= kIdealMaxDist);
+        int tier = 0;
+        if (!c.water_between_cur && exact_tier && in_ideal_band)
+            tier = 0;
+        else if (!c.water_between_cur && brain_match && in_ideal_band)
+            tier = 1;
+        else if (!c.water_between_cur && brain_match)
+            tier = 2;
+        else if (!c.water_between_cur && in_ideal_band)
+            tier = 3;
+        else if (!c.water_between_cur)
+            tier = 4;
+        else if (brain_match)
+            tier = 5;
+        else
+            tier = 6;
+
+        // Within the same tier, prefer distance close to ~140m (neither right next door nor opposite side of planet).
+        float dist_score = std::fabs(d - 140.0f);
+        scored.push_back({c.id, tier, bdist, dist_score, d});
+    }
+    if (scored.empty())
+        return 0;
+    std::sort(scored.begin(), scored.end(), [](const Entry& a, const Entry& b) {
+        if (a.tier != b.tier)
+            return a.tier < b.tier;
+        if (a.brain_dist != b.brain_dist)
+            return a.brain_dist < b.brain_dist;
+        if (std::fabs(a.dist_score - b.dist_score) > 1e-3f)
+            return a.dist_score < b.dist_score;
+        if (std::fabs(a.raw_dist - b.raw_dist) > 1e-3f)
+            return a.raw_dist < b.raw_dist;
+        return a.id < b.id;
+    });
+    return scored[0].id;
 }
 
 // ---------------- R4: Per-Player Wild Species Relations ----------------

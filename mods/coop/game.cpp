@@ -1448,6 +1448,7 @@ uint32_t ai_swaps() { return g_ai_swaps; }
 
 static void SK_THISCALL h_NPCTickAI(void* self, float dt)
 {
+    skg::ReadRegionScope readable_scope(gamefixes::readable_cache_enabled()); // BUG-1821: cheap nested cache reuse
     if (is_puppet(self))
         return; // remote players drive their puppets, no local AI
     if (g_ai_skip && g_ai_skip(self))

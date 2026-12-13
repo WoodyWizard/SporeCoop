@@ -102,4 +102,26 @@ inline float mound_lift(float r, float sr, float g)
     return (sr - kMoundSink) / r;
 }
 
+// BUG-1821 / BUG-0512: whether pack_spares_partners should clear a creature's mpTarget (+0xE7C) when it points
+// to a partner puppet (`target_peer`). Never clear when the target puppet is the creature's own owner (`c_owner`)
+// or pack owner (`c_pack_owner`), because Guest packmates and family members legitimately target their own owner
+// to follow and socialize; clearing it caused 60+ clears/sec (20,500+/session) and broke follow behavior.
+inline constexpr bool should_clear_partner_target(uint8_t c_owner, uint8_t c_pack_owner, uint8_t target_peer,
+                                                  bool war_with_peer, bool target_sneaking)
+{
+    if (target_peer == 255)
+        return false;
+    if (target_peer == c_owner || (c_pack_owner >= 1 && target_peer == c_pack_owner))
+        return false;
+    return !war_with_peer || target_sneaking;
+}
+
+// BUG-1823: deferred away_locals() callback stays valid only while the away generation counter matches and the
+// guest is still in Creature stage with the host still away.
+inline constexpr bool away_locals_generation_valid(uint32_t scheduled_gen, uint32_t current_gen, bool host_away,
+                                                   bool is_guest, bool in_creature_stage)
+{
+    return scheduled_gen != 0 && scheduled_gen == current_gen && host_away && is_guest && in_creature_stage;
+}
+
 } // namespace npc_rules

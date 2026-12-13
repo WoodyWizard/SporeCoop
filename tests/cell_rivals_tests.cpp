@@ -869,6 +869,29 @@ int main()
         CHECK(read_restore_progress(rr, rout) && rout.food == 375 && rout.plant == 175,
               "RestoreProgressMsg round-trips plant");
     }
+    // BUG-1822: peer-needed Cell Rivals part fragments stay unmasked while any connected Guest still lacks them
+    {
+        uint16_t host_mask = (uint16_t)((1u << 3) | (1u << 6) | (1u << 7)); // Flagella + Spike + Poison
+        uint16_t gmasks[4] = {0, (uint16_t)(1u << 3), (uint16_t)((1u << 3) | (1u << 6)), 0};
+        bool present[4] = {false, true, true, false};
+        bool reported[4] = {false, true, true, false};
+        // Guest 1 lacks Spike (6) & Poison (7); Guest 2 lacks Poison (7); both have Flagella (3).
+        uint16_t need = cell_rivals_logic::peer_needed_parts_mask(host_mask, gmasks, present, reported, 4);
+        CHECK(need == (uint16_t)((1u << 6) | (1u << 7)), "BUG-1822: mask includes only Host parts missing on at least one Guest");
+        // Once both Guests unlock Spike + Poison too, mask drops to 0.
+        gmasks[1] = host_mask;
+        gmasks[2] = host_mask;
+        CHECK(cell_rivals_logic::peer_needed_parts_mask(host_mask, gmasks, present, reported, 4) == 0,
+              "BUG-1822: mask becomes 0 once all connected Guests match Host parts");
+        // Unreported connected Guest conservatively needs all parts Host has unlocked.
+        reported[2] = false;
+        CHECK(cell_rivals_logic::peer_needed_parts_mask(host_mask, gmasks, present, reported, 4) == host_mask,
+              "BUG-1822: unreported Guest conservatively preserves all Host-unlocked part fragments");
+        // No connected Guests -> 0.
+        bool none_present[4] = {false, false, false, false};
+        CHECK(cell_rivals_logic::peer_needed_parts_mask(host_mask, gmasks, none_present, reported, 4) == 0,
+              "BUG-1822: no connected Guests -> 0");
+    }
     printf("cell_rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

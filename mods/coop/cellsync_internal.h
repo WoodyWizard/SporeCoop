@@ -529,6 +529,10 @@ extern int g_nan_vel_frames;
 extern bool g_fix_mirror_nan_heal;
 extern Soft_t o_Soft;
 void SK_CDECL h_Soft(uint8_t* c, void* res, float dt);
+using SoftLod_t = int(SK_CDECL*)(uint8_t*, void*);
+extern SoftLod_t o_SoftLod;
+extern uintptr_t a_SoftLod;
+int SK_CDECL h_SoftLod(uint8_t* c, void* res);
 extern uintptr_t a_UpdatePairs;
 extern uintptr_t a_MergeAxis;
 extern uintptr_t a_Overlap;
@@ -637,6 +641,7 @@ std::string cell_ff_status();
 
 // WP-R2 (BUG-1546, cell_rivals.cpp): Cell stage Rivals mode
 extern bool g_fix_cell_rivals;
+extern bool g_fix_rivals_peer_parts;
 void reset_knockout();
 void rivals_init();
 void rivals_tick(double now);
@@ -644,6 +649,49 @@ void rivals_on_player_leave(int id);
 bool rivals_send_pvp_hit(int target_id, int dmg, int type, bool bypass_cooldown = false);
 void rivals_on_late_food(uint8_t from, int food, bool plant = false);
 void note_rivals_local_loot(const uint32_t* cells, int n, double ttl = 30.0); // BUG-1686: protect guest local Rivals loot from stray purge
+bool res_part_unlock(uint8_t* c, int* out_unlock); // BUG-1822: read type-6 part token unlockType (+0xB8)
+uint16_t rivals_peer_needed_parts_mask();          // BUG-1822: parts Host has unlocked that a connected Guest still needs
+void rivals_note_peer_part_masked();
+void rivals_note_peer_part_vacuum_blocked();
+// BUG-1822: RAII guard that temporarily zeroes S->unlockedParts[k] for parts a Guest still needs
+// around Host's SpawnLoot (0xE771D0) and SoftBodyLod (0xE78C00) calls.
+struct PeerPartsUnlockMaskScope {
+    int* st = nullptr;
+    uint16_t masked = 0;
+    int saved[13] = {};
+
+    explicit PeerPartsUnlockMaskScope(bool enable)
+    {
+        if (!enable)
+            return;
+        uint16_t mask = rivals_peer_needed_parts_mask();
+        if (!mask)
+            return;
+        st = part_states();
+        if (!st)
+            return;
+        for (int i = 0; i < 13; i++) {
+            if ((mask & (1u << i)) != 0 && st[i] != 0) {
+                saved[i] = st[i];
+                st[i] = 0;
+                masked |= (uint16_t)(1u << i);
+            }
+        }
+        if (masked)
+            rivals_note_peer_part_masked();
+    }
+    ~PeerPartsUnlockMaskScope()
+    {
+        if (!st || !masked)
+            return;
+        for (int i = 0; i < 13; i++) {
+            if ((masked & (1u << i)) != 0)
+                st[i] = saved[i];
+        }
+    }
+    PeerPartsUnlockMaskScope(const PeerPartsUnlockMaskScope&) = delete;
+    PeerPartsUnlockMaskScope& operator=(const PeerPartsUnlockMaskScope&) = delete;
+};
 std::string rivals_status_line();
 std::string rivals_debug(const std::vector<std::string>& args);
 

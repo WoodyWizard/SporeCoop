@@ -352,6 +352,17 @@ extern net::Quat mirror_smooth_rot(uint32_t hidx, const net::Quat& fallback);
 bool g_fix_mirror_nan_heal = true;
 COOP_FIX("cell.mirror_nan_heal", "BUG-1006", g_fix_mirror_nan_heal, "cell: a guest's mirror whose soft body went NaN is rebuilt at the host's pose, and the mirror turn skips a NaN angle");
 Soft_t o_Soft;
+SoftLod_t o_SoftLod;
+uintptr_t a_SoftLod;
+
+int SK_CDECL h_SoftLod(uint8_t* c, void* res)
+{
+    // BUG-1822: in Cell Rivals on Host, preserve type-6 part tokens whose unlockType a connected Guest still lacks.
+    bool is_part = in_cell() && is_host() && res && skg::readable(res, 0xBC) && F<int>(res, 0xB4) == 6;
+    PeerPartsUnlockMaskScope peer_parts_scope(is_part);
+    return o_SoftLod(c, res);
+}
+
 void SK_CDECL h_Soft(uint8_t* c, void* res, float dt)
 {
     bool own = c && c == avatar();

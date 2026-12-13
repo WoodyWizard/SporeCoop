@@ -1246,4 +1246,12 @@ inline bool is_gift_denied_tool(uint32_t inst, bool rivals_mode, int receiver_ra
     return false;
 }
 
+// BUG-1825: Spore calls cEmpire::ClearTributeDemand every tick/frame on empires whose tribute timer is not running
+// ([emp + 0x140] == 0). Only send K_TRIBUTE when this call actually cleared an active tribute demand (timer running
+// or tracked active) or came from the explicit tribute payment handler (kPaid).
+inline constexpr bool should_send_tribute_clear(bool is_paid, bool timer_was_running, bool tracked_active)
+{
+    return is_paid || timer_was_running || tracked_active;
+}
+
 } // namespace spacelogic

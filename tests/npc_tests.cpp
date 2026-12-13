@@ -1144,6 +1144,21 @@ int main(int argc, char** argv)
     test_share_fresh();
     test_walk_gait();
     test_standing_replace();
+    // BUG-1821: pack_spares_partners must never clear mpTarget when a creature targets its own owner/pack owner
+    CHECK(!npc_rules::should_clear_partner_target(1, 0, 1, false, false)); // Guest 1 family targeting Guest 1 puppet -> keep
+    CHECK(!npc_rules::should_clear_partner_target(0, 1, 1, false, false)); // Guest 1 packmate targeting Guest 1 puppet -> keep
+    CHECK(!npc_rules::should_clear_partner_target(1, 1, 1, false, true));  // Own owner even if sneaking -> keep
+    CHECK(npc_rules::should_clear_partner_target(0, 0, 1, false, false));  // Host creature targeting non-war Guest 1 -> clear
+    CHECK(!npc_rules::should_clear_partner_target(0, 0, 1, true, false));  // Host creature targeting war Guest 1 -> keep
+    CHECK(npc_rules::should_clear_partner_target(0, 0, 1, true, true));    // Host creature targeting sneaking war Guest 1 -> clear
+    CHECK(!npc_rules::should_clear_partner_target(0, 0, 255, false, false));
+    // BUG-1823: deferred away_locals generation gate cancels stale callbacks on Host return or stage exit
+    CHECK(npc_rules::away_locals_generation_valid(3, 3, true, true, true));
+    CHECK(!npc_rules::away_locals_generation_valid(0, 0, true, true, true));
+    CHECK(!npc_rules::away_locals_generation_valid(3, 4, true, true, true));   // Host returned & bumped gen
+    CHECK(!npc_rules::away_locals_generation_valid(3, 3, false, true, true));  // Host no longer away
+    CHECK(!npc_rules::away_locals_generation_valid(3, 3, true, false, true));  // No longer guest
+    CHECK(!npc_rules::away_locals_generation_valid(3, 3, true, true, false));  // Left Creature stage
     printf(g_fail ? "npc tests: %d FAILED\n" : "npc tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

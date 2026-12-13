@@ -965,6 +965,42 @@ int main()
         assert(!should_pause_nest_respawn(-1.0f));
         assert(!should_pause_nest_respawn(NAN));
     }
+    // BUG-1824: deterministic Guest migration nest selection
+    {
+        std::vector<MigrationCandidate> cands = {
+            // Current Guest nest (id 10): excluded
+            {10, 0.f, 0.f, 0.f, 0, 4, true, false, false, false},
+            // Host nest (id 11): occupied at (110, 0, 0)
+            {11, 110.f, 0.f, 0.f, 0, 4, true, false, false, false},
+            // Too close to Host nest (id 12 at 120, 0, 0 -> 10m from Host)
+            {12, 120.f, 0.f, 0.f, 1, 4, true, false, false, false},
+            // Epic nest (id 13): rejected
+            {13, 140.f, 0.f, 0.f, 1, 4, true, true, false, false},
+            // Extinct nest (id 14): rejected
+            {14, 150.f, 0.f, 0.f, 1, 4, true, false, true, false},
+            // Across ocean (id 15): lower tier than same-landmass
+            {15, 140.f, 10.f, 0.f, 1, 4, true, false, false, true},
+            // Same landmass, wrong brain tier [0..0] (id 16)
+            {16, 130.f, 50.f, 0.f, 0, 0, true, false, false, false},
+            // Same landmass, exact brain tier [1..4] in ideal 60-260m band (id 17)
+            {17, 0.f, 150.f, 0.f, 1, 4, true, false, false, false},
+            // Same landmass, broad range [0..4] (covers brain 1, not exact tier) (id 18)
+            {18, 0.f, 140.f, 0.f, 0, 4, true, false, false, false},
+        };
+        std::vector<uint32_t> excl = {10, 11};
+        std::vector<std::array<float, 3>> occ = {{110.f, 0.f, 0.f}};
+        assert(select_migration_nest(cands, 0.f, 0.f, 0.f, 1, excl, occ) == 17);
+        // After migrating to 17, brain=2 should pick broad matching 18 (not excluded 10/11/17, not epic/extinct/too-close)
+        excl.push_back(17);
+        assert(select_migration_nest(cands, 0.f, 0.f, 0.f, 2, excl, occ) == 18);
+        // If no same-landmass brain-matching nest exists, fall back to same-landmass non-matching (16) before ocean (15)
+        excl.push_back(18);
+        assert(select_migration_nest(cands, 0.f, 0.f, 0.f, 2, excl, occ) == 16);
+        // If no valid candidates remain, return 0 cleanly
+        excl.push_back(16);
+        excl.push_back(15);
+        assert(select_migration_nest(cands, 0.f, 0.f, 0.f, 2, excl, occ) == 0);
+    }
     std::printf("creature_rivals_tests: all passed\n");
     return 0;
 }

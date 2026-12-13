@@ -31,6 +31,12 @@ static bool g_fix_cell_rejoin_progress = true;
 COOP_FIX("rivals.cell_rejoin_progress", "BUG-1603", g_fix_cell_rejoin_progress,
          "cell: remember each player's Cell Rivals food and unlocked parts across disconnects and restore on rejoin");
 
+// BUG-1822: in Cell Rivals on Host, keep spawning/preserving type-6 part fragments that any connected Guest
+// still lacks even after Host unlocks those parts, and prevent Host from vacuuming Guest-needed fragments.
+bool g_fix_rivals_peer_parts = true;
+COOP_FIX("cell.rivals_peer_parts", "BUG-1822", g_fix_rivals_peer_parts,
+         "cell: keep spawning and preserving Cell Rivals part fragments needed by connected Guests after Host unlocks them");
+
 extern bool scale_solo_active();
 extern float last_host_scale();
 extern void note_avatar_hurt();
@@ -69,6 +75,8 @@ struct RivalsStats {
     uint32_t fluid_box_clamps = 0;
     uint32_t rejoin_restores_sent = 0;
     uint32_t rejoin_restores_applied = 0;
+    uint32_t peer_part_masks = 0;
+    uint32_t peer_part_vacuums_blocked = 0;
 };
 
 static RivalPlayer g_rp[rivals::kMaxPlayers];
@@ -319,6 +327,32 @@ void rivals_clamp_overscaled_puppets()
 
 void rivals_note_puppet_pair_skip() { g_rv.wscale_puppet_pairs_skipped++; }
 void rivals_note_fluid_box_clamp() { g_rv.fluid_box_clamps++; }
+void rivals_note_peer_part_masked() { g_rv.peer_part_masks++; }
+void rivals_note_peer_part_vacuum_blocked() { g_rv.peer_part_vacuums_blocked++; }
+
+uint16_t rivals_peer_needed_parts_mask()
+{
+    if (!g_fix_rivals_peer_parts || !rivals_active() || !is_host() || !in_cell() || !C.sess || !C.sess->connected())
+        return 0;
+    int* st = part_states();
+    if (!st)
+        return 0;
+    uint16_t host_mask = cell_rivals_logic::mask_from_states(st);
+    if (!host_mask)
+        return 0;
+    uint16_t guest_masks[rivals::kMaxPlayers] = {};
+    bool guest_present[rivals::kMaxPlayers] = {};
+    bool guest_reported[rivals::kMaxPlayers] = {};
+    for (const auto& p : C.sess->players()) {
+        if (p.id == 0 || p.id >= rivals::kMaxPlayers)
+            continue;
+        guest_present[p.id] = true;
+        guest_reported[p.id] = g_rp[p.id].reported;
+        guest_masks[p.id] = g_rp[p.id].parts_mask;
+    }
+    return cell_rivals_logic::peer_needed_parts_mask(host_mask, guest_masks, guest_present, guest_reported,
+                                                     rivals::kMaxPlayers);
+}
 
 static std::string player_name(uint8_t id)
 {
@@ -1437,14 +1471,16 @@ std::string rivals_status_line()
     snprintf(b, sizeof b,
              "cell_rivals: fix=%d active=%d food=%d bar=%.2f dna=%d parts=%04X pvp_out=%u pvp_in=%u pvp_blocked=%u "
              "pvp_kills=%u meat_drops=%u meat_chunks=%u rollbacks=%u/%u draft_starts=%u draft_unlocks=%u/%u "
-             "queued_dna=%d paid_dna=%d wscale_safe=%d puppet_skips=%u puppets_clamped=%u fluid_clamps=%u\n",
+             "queued_dna=%d paid_dna=%d wscale_safe=%d puppet_skips=%u puppets_clamped=%u fluid_clamps=%u "
+             "peer_parts=%d masks=%u vac_blk=%u\n",
              (int)g_fix_cell_rivals, (int)rivals_active(), has ? pm.food : -1,
              has ? cell_rivals_logic::bar_fraction(pm.food) : 0.0f, has ? pm.dna : -1,
              has ? (unsigned)pm.parts_mask : 0u, g_rv.pvp_out, g_rv.pvp_in, g_rv.pvp_blocked, g_rv.pvp_kills,
              g_rv.meat_drops, g_rv.meat_chunks, g_rv.rollbacks_out, g_rv.rollbacks_in, g_rv.draft_starts,
              g_rv.draft_unlocks_sent, g_rv.draft_unlocks_applied, (int)g_queued_creature_dna, (int)g_paid_creature_dna,
              (int)g_fix_rivals_wscale_solo_safe, g_rv.wscale_puppet_pairs_skipped, g_rv.wscale_puppets_clamped,
-             g_rv.fluid_box_clamps);
+             g_rv.fluid_box_clamps, (int)g_fix_rivals_peer_parts, g_rv.peer_part_masks,
+             g_rv.peer_part_vacuums_blocked);
     return b;
 }
 

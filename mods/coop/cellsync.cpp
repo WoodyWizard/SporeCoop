@@ -840,6 +840,20 @@ static void downed_tick(uint8_t* a, double now, double dt)
 // the first int of the AI block chosen by difficulty, as IsDamageable 0xE52940 picks it); false when
 // the resource data cannot be read. One reader for kind_of, ai_type and the guest-bite gate.
 bool res_types(uint8_t* c, int* cell_type, int* ai_type) { return ref_types(c ? F<void*>(c, kRes) : nullptr, cell_type, ai_type); }
+bool res_part_unlock(uint8_t* c, int* out_unlock)
+{
+    void* ref = c ? F<void*>(c, kRes) : nullptr;
+    if (!ref || !a_GetData || !out_unlock)
+        return false;
+    void* holder = nullptr;
+    uint8_t* res = skg::cdecl_call<uint8_t*>(a_GetData, ref, &holder);
+    if (holder)
+        --F<int>(holder, 0xC);
+    if (!res || !skg::readable(res, 0xBC) || F<int>(res, 0xB4) != 6)
+        return false;
+    *out_unlock = F<int>(res, 0xB8);
+    return true;
+}
 // the same for a resource reference (+0x108 of a cell; CreateCellObject's res argument)
 bool ref_types(void* ref, int* cell_type, int* ai_type)
 {
@@ -1017,6 +1031,7 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_React = H->sym("Simulator::Cell::ReactToAttacker");
     a_Rest = H->sym("Simulator::Cell::RestAfterBite");
     a_Soft = H->sym("Simulator::Cell::SoftBodyStep");
+    a_SoftLod = H->sym("Simulator::Cell::SoftBodyLod");
     a_ContactPass = H->sym("Simulator::Cell::ContactSolvePass");
     a_ContactSolve = H->sym("Simulator::Cell::ContactSolve");
     a_ChunkA = H->sym("Simulator::Cell::EatChunkA");
@@ -1083,6 +1098,8 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
         H->hook_create(M, (void*)a_SpawnLoot, (void*)h_SpawnLoot, (void**)&o_SpawnLoot);
     if (a_Soft)
         H->hook_create(M, (void*)a_Soft, (void*)h_Soft, (void**)&o_Soft);
+    if (a_SoftLod) // BUG-1822: preserve type-6 part tokens needed by connected Guests in Cell Rivals
+        H->hook_create(M, (void*)a_SoftLod, (void*)h_SoftLod, (void**)&o_SoftLod);
     modes::set_cell_after_step(mirrors_after_step); // BUG-1247
     kin_init(); // BUG-1257
     if (a_ContactPass && a_ContactSolve) { // GOG 2024 only (BUG-0307)

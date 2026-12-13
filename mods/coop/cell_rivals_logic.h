@@ -110,6 +110,24 @@ inline uint16_t popcount16(uint16_t mask)
     return n;
 }
 
+// BUG-1822: In Cell Rivals, Host's SpawnLoot (0xE771D0) and SoftBodyLod (0xE78C00) consult Host's own
+// S->unlockedParts[0..12] array to decide whether to drop or auto-destroy type-6 part fragments.
+// Return the bitmask of part slots that Host has already unlocked while at least one connected Guest
+// still lacks (unreported connected Guests conservatively need all parts until their first progress message).
+inline uint16_t peer_needed_parts_mask(uint16_t host_mask, const uint16_t* guest_masks, const bool* guest_present,
+                                       const bool* guest_reported, size_t n)
+{
+    constexpr uint16_t kAll = (uint16_t)((1u << kCellParts) - 1u);
+    uint16_t needed_by_any_guest = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (!guest_present || !guest_present[i])
+            continue;
+        uint16_t gmask = (guest_reported && guest_reported[i] && guest_masks) ? (uint16_t)(guest_masks[i] & kAll) : 0u;
+        needed_by_any_guest |= (uint16_t)((~gmask) & kAll);
+    }
+    return (uint16_t)((host_mask & kAll) & needed_by_any_guest);
+}
+
 // Rollback delta applied when a guest's bite arrived after someone else already ate the physical chunk.
 // Returns a negative adjustment clamped so local food never drops below 0 (0 if nothing to roll back).
 inline int32_t clamp_food_rollback(int32_t cur_food, int32_t delta)

@@ -19,6 +19,7 @@
 #include "call_guard.h"
 #include "fixes.h"
 #include "game.h"
+#include "gamefixes.h"
 #include "i18n.h"
 #include "lifecycle.h"
 #include "modes.h"
@@ -1805,6 +1806,7 @@ static bool emig_plant_known(const uint32_t k[3], uint32_t* out_class = nullptr)
     void* mgr = cdecl_call<void*>(a_PlantMgr);
     if (!mgr)
         return false;
+    gamefixes::PlantProbeGuard pg; // BUG-1820: explicit existence check must observe true nullptr
     void* tpl = thiscall<void*>(a_PlantFind, mgr, k);
     if (!tpl)
         return false;

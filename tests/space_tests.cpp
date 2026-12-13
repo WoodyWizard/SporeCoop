@@ -1547,6 +1547,13 @@ int main()
         CHECK(spacelogic::is_gift_denied_tool(spacelogic::kToolUberTurret, false, 3));
         CHECK(spacelogic::is_gift_denied_tool(spacelogic::kToolFanaticalFrenzy, false, 0));
         CHECK(!spacelogic::is_gift_denied_tool(0x144DF50Au, false, 0)); // Antimatter Bomb remains giftable
+
+        // BUG-1825: Space diplomacy tribute clear gate suppresses idle no-op ClearTributeDemand calls
+        CHECK(!spacelogic::should_send_tribute_clear(false, false, false)); // idle per-frame clear -> drop
+        CHECK(spacelogic::should_send_tribute_clear(true, false, false));   // explicit kPaid -> send
+        CHECK(spacelogic::should_send_tribute_clear(false, true, false));   // timer byte [emp+0x140] was running -> send
+        CHECK(spacelogic::should_send_tribute_clear(false, false, true));   // tracked active NPC -> send
+        CHECK(spacelogic::should_send_tribute_clear(true, true, true));     // paid active tribute -> send
     }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;

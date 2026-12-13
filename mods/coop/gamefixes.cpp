@@ -962,6 +962,8 @@ static double qpc_now()
     QueryPerformanceFrequency(&f);
     return (double)q.QuadPart / (double)f.QuadPart;
 }
+static bool ensure_spatial_event_pool_reserved(); // BUG-1819
+
 static void SK_CDECL sim_reset_guard()
 {
     if (g_in_sim_reset || !game::on_main()) { // (a nested or another thread's call: as it is)
@@ -976,6 +978,7 @@ static void SK_CDECL sim_reset_guard()
         double t0 = qpc_now();
         g_sim_reset_orig();
         skg::invalidate_readable_cache(); // BUG-0791: world teardown may free memory regions
+        ensure_spatial_event_pool_reserved(); // BUG-1819: bump empty singleton capacity after world reset
         g_reset_cur.secs = qpc_now() - t0;
         g_reset_cur.readable = skg::readable_calls - rc0;
     }
@@ -3398,6 +3401,238 @@ static int c_itemviewerguard(void*, int argc, const char* const* argv, SkOut* ou
     return 0;
 }
 
+// BUG-1819: SpatialEventPool (0x00BC8100, lazy singleton [0x0168AB6C]) reserves only 0x32 (50) 0x3C-byte
+// slots in its backing vector [pool+0..8], while AddEvent (0x00BC861A) inserts raw pointers into that vector
+// into the spatial tree [pool+0x1C]. Exceeding 50 concurrent 0xB9D14C31 events (Tribe Rivals with 39+ members)
+// reallocates and frees the backing vector without updating spatial-tree pointers, causing a deterministic UAF
+// read crash at 0x00D8B7A9 (SporeApp.exe+0x98B7A9). Pre-reserving 1024 slots prevents reallocation.
+static constexpr uint32_t kMinSpatialEventPoolCap = 1024u;
+using SpatialPoolReserveFn = void(__thiscall*)(void*, uint32_t);
+static SpatialPoolReserveFn g_spatial_pool_reserve_orig = nullptr;
+static uintptr_t g_spatial_pool_ptr_addr = 0;
+static bool g_spatial_pool_fix = true;
+COOP_FIX("game.spatial_event_pool_reserve", "BUG-1819", g_spatial_pool_fix,
+         "gamefixes: pre-reserve 1024 slots in SpatialEventPool to prevent backing-vector reallocation UAF at 0x00D8B7A9");
+static std::atomic<unsigned> g_spatial_pool_bumped{0};
+
+static void __fastcall spatial_pool_reserve_guard(void* pool, void*, uint32_t count)
+{
+    if (g_spatial_pool_fix && count > 0 && count < kMinSpatialEventPoolCap) {
+        count = kMinSpatialEventPoolCap;
+        unsigned n = ++g_spatial_pool_bumped;
+        if (n <= 4)
+            H->log(M, SK_INFO, "game fixes: SpatialEventPool::Reserve bumped to %u slots (pool=%p, BUG-1819)",
+                   (unsigned)count, pool);
+    }
+    g_spatial_pool_reserve_orig(pool, count);
+}
+
+static bool ensure_spatial_event_pool_reserved()
+{
+    if (!g_spatial_pool_fix || !g_spatial_pool_reserve_orig || !g_spatial_pool_ptr_addr)
+        return false;
+    if (!readable((const void*)g_spatial_pool_ptr_addr, 4))
+        return false;
+    void* holder = *(void**)g_spatial_pool_ptr_addr;
+    if (!holder || !readable(holder, 4))
+        return false;
+    void* pool = *(void**)holder;
+    if (!pool || !readable(pool, 0x1C))
+        return false;
+    uint8_t* beg = *(uint8_t**)((uint8_t*)pool + 0x00);
+    uint8_t* end = *(uint8_t**)((uint8_t*)pool + 0x04);
+    uint8_t* cap_p = *(uint8_t**)((uint8_t*)pool + 0x08);
+    if (beg != end)
+        return false; // live entries exist in spatial tree; never reallocate while non-empty
+    uint32_t cap = (cap_p >= beg) ? (uint32_t)((cap_p - beg) / 0x3Cu) : 0u;
+    if (cap >= kMinSpatialEventPoolCap)
+        return false;
+    g_spatial_pool_reserve_orig(pool, kMinSpatialEventPoolCap);
+    ++g_spatial_pool_bumped;
+    H->log(M, SK_INFO, "game fixes: reserved %u slots on empty existing SpatialEventPool (old_cap=%u, pool=%p, BUG-1819)",
+           (unsigned)kMinSpatialEventPoolCap, (unsigned)cap, pool);
+    return true;
+}
+
+static int c_spatialpool(void*, int argc, const char* const* argv, SkOut* out)
+{
+    void* holder = (g_spatial_pool_ptr_addr && readable((const void*)g_spatial_pool_ptr_addr, 4))
+                       ? *(void**)g_spatial_pool_ptr_addr
+                       : nullptr;
+    void* pool = (holder && readable(holder, 4)) ? *(void**)holder : nullptr;
+    uint32_t sz = 0, cap = 0;
+    if (pool && readable(pool, 0x0C)) {
+        uint8_t* beg = *(uint8_t**)((uint8_t*)pool + 0x00);
+        uint8_t* end = *(uint8_t**)((uint8_t*)pool + 0x04);
+        uint8_t* cap_p = *(uint8_t**)((uint8_t*)pool + 0x08);
+        if (end >= beg)
+            sz = (uint32_t)((end - beg) / 0x3Cu);
+        if (cap_p >= beg)
+            cap = (uint32_t)((cap_p - beg) / 0x3Cu);
+    }
+    if (argc > 1 && !strcmp(argv[1], "probe")) {
+        bool bumped_now = ensure_spatial_event_pool_reserved();
+        if (pool && readable(pool, 0x0C)) {
+            uint8_t* beg = *(uint8_t**)((uint8_t*)pool + 0x00);
+            uint8_t* end = *(uint8_t**)((uint8_t*)pool + 0x04);
+            uint8_t* cap_p = *(uint8_t**)((uint8_t*)pool + 0x08);
+            sz = (end >= beg) ? (uint32_t)((end - beg) / 0x3Cu) : 0u;
+            cap = (cap_p >= beg) ? (uint32_t)((cap_p - beg) / 0x3Cu) : 0u;
+        }
+        H->out_printf(out, "spatialpool probe: hooked=%d fix=%d pool=%p size=%u cap=%u bumped=%u bumped_now=%d\n",
+                      (int)(g_spatial_pool_reserve_orig != nullptr), (int)g_spatial_pool_fix, pool, (unsigned)sz,
+                      (unsigned)cap, g_spatial_pool_bumped.load(), (int)bumped_now);
+        return 0;
+    }
+    H->out_printf(out, "spatialpool: hooked=%d fix=%d pool=%p size=%u cap=%u bumped=%u\n",
+                  (int)(g_spatial_pool_reserve_orig != nullptr), (int)g_spatial_pool_fix, pool, (unsigned)sz,
+                  (unsigned)cap, g_spatial_pool_bumped.load());
+    return 0;
+}
+
+// BUG-1820: GalaxyGameEntry planet eco loading (0x00B2BDCA..0x00B2BE63) iterates planet->mPlantSpecies (+0xBC),
+// calls PlantCargo_Template (0x00B90560), and immediately calls PlantCargo_SizeClass (0x00B8F9B0) and reads
+// [tpl+0x7C..+0x88] without checking for null. When a joined host save references a flora key missing from the
+// guest's local DBPF, PlantCargo_Template returns nullptr and crashes at 0x00B8F9B0 reading [0xA0].
+// Substitute a valid base-game flora template for non-probe callers and guard null PlantCargo_SizeClass.
+static constexpr uint32_t kBuiltinFallbackFlora[] = {
+    0xD1B4BB56u, 0x8C9D0727u, 0xD78EBF78u, 0x8875AEC7u, 0xAB5B03F9u, 0x213B3D94u,
+    0x995AE743u, 0x9E557DD8u, 0x202082C8u, 0x829AB8F3u, 0xF68A9A20u, 0x560AD6FDu,
+    0x380AA723u, 0x122B9E41u, 0x77BE0B54u, 0xFD947988u, 0xFD05797Bu, 0xF8C6768Au,
+};
+static constexpr uint32_t kFallbackFloraType = 0x438F6347u;
+static constexpr uint32_t kFallbackFloraGroup = 0x40666200u;
+static constexpr uint32_t kDefaultPlantSizeClass = 0x6D60A1CCu;
+
+using PlantTemplateFn = void*(__thiscall*)(void*, const uint32_t*);
+using PlantSizeClassFn = uint32_t(__thiscall*)(void*);
+static PlantTemplateFn g_plant_template_orig = nullptr;
+static PlantSizeClassFn g_plant_sizeclass_orig = nullptr;
+static uintptr_t g_plant_mgr_addr = 0;
+static uintptr_t g_plant_template_addr = 0;
+static uintptr_t g_plant_sizeclass_addr = 0;
+static bool g_missing_plant_fix = true;
+COOP_FIX("game.missing_plant_guard", "BUG-1820", g_missing_plant_fix,
+         "gamefixes: substitute base-game flora template when PlantCargo_Template returns null on missing flora (crash at 0x00B8F9B0)");
+static std::atomic<unsigned> g_missing_plant_substituted{0};
+static std::atomic<unsigned> g_plant_sizeclass_null_guarded{0};
+static std::atomic<uint32_t> g_known_good_flora_inst{0};
+static thread_local int g_plant_probe_depth = 0;
+
+PlantProbeGuard::PlantProbeGuard() { ++g_plant_probe_depth; }
+PlantProbeGuard::~PlantProbeGuard()
+{
+    if (g_plant_probe_depth > 0)
+        --g_plant_probe_depth;
+}
+
+static void* __fastcall plant_template_guard(void* mgr, void*, const uint32_t* key)
+{
+    void* tpl = g_plant_template_orig(mgr, key);
+    if (tpl || !g_missing_plant_fix || g_plant_probe_depth > 0 || !mgr)
+        return tpl;
+    PlantProbeGuard reentrancy_guard;
+    uint32_t cached = g_known_good_flora_inst.load(std::memory_order_relaxed);
+    if (cached) {
+        uint32_t fb[3] = {cached, kFallbackFloraType, kFallbackFloraGroup};
+        if (void* r = g_plant_template_orig(mgr, fb)) {
+            unsigned n = ++g_missing_plant_substituted;
+            if (n <= 8 || (n & 0x3Fu) == 0) {
+                uint32_t k0 = (key && readable(key, 12)) ? key[0] : 0u;
+                uint32_t k1 = (key && readable(key, 12)) ? key[1] : 0u;
+                uint32_t k2 = (key && readable(key, 12)) ? key[2] : 0u;
+                H->log(M, SK_WARN,
+                       "game fixes: PlantCargo_Template missing flora %08X:%08X:%08X -> fallback %08X (BUG-1820, #%u)",
+                       k0, k1, k2, cached, n);
+            }
+            return r;
+        }
+    }
+    for (uint32_t inst : kBuiltinFallbackFlora) {
+        uint32_t fb[3] = {inst, kFallbackFloraType, kFallbackFloraGroup};
+        if (void* r = g_plant_template_orig(mgr, fb)) {
+            g_known_good_flora_inst.store(inst, std::memory_order_relaxed);
+            unsigned n = ++g_missing_plant_substituted;
+            if (n <= 8 || (n & 0x3Fu) == 0) {
+                uint32_t k0 = (key && readable(key, 12)) ? key[0] : 0u;
+                uint32_t k1 = (key && readable(key, 12)) ? key[1] : 0u;
+                uint32_t k2 = (key && readable(key, 12)) ? key[2] : 0u;
+                H->log(M, SK_WARN,
+                       "game fixes: PlantCargo_Template missing flora %08X:%08X:%08X -> fallback %08X (BUG-1820, #%u)",
+                       k0, k1, k2, inst, n);
+            }
+            return r;
+        }
+    }
+    return nullptr;
+}
+
+static uint32_t __fastcall plant_sizeclass_guard(void* tpl, void*)
+{
+    if ((!tpl || !readable(tpl, 0xA4)) && g_missing_plant_fix) {
+        unsigned n = ++g_plant_sizeclass_null_guarded;
+        if (n <= 8 || (n & 0x3Fu) == 0)
+            H->log(M, SK_WARN, "game fixes: guarded null PlantCargo_SizeClass(%p) -> %08X (BUG-1820, #%u)", tpl,
+                   kDefaultPlantSizeClass, n);
+        return kDefaultPlantSizeClass;
+    }
+    return g_plant_sizeclass_orig(tpl);
+}
+
+static int c_plantguard(void*, int argc, const char* const* argv, SkOut* out)
+{
+    if (argc > 1 && !strcmp(argv[1], "probe")) {
+        void* mgr = g_plant_mgr_addr ? skg::cdecl_call<void*>(g_plant_mgr_addr) : nullptr;
+        uint32_t bad[3] = {0xDEADBEEFu, kFallbackFloraType, kFallbackFloraGroup};
+        void* sub_tpl = (mgr && g_plant_template_addr) ? skg::thiscall<void*>(g_plant_template_addr, mgr, bad) : nullptr;
+        void* probe_tpl = nullptr;
+        if (mgr && g_plant_template_addr) {
+            PlantProbeGuard pg;
+            probe_tpl = skg::thiscall<void*>(g_plant_template_addr, mgr, bad);
+        }
+        uint32_t sub_cls = (sub_tpl && g_plant_sizeclass_addr) ? skg::thiscall<uint32_t>(g_plant_sizeclass_addr, sub_tpl) : 0u;
+        uint32_t null_cls = g_plant_sizeclass_addr ? skg::thiscall<uint32_t>(g_plant_sizeclass_addr, (void*)nullptr) : 0u;
+        H->out_printf(out,
+                      "plantguard probe: hooked=%d/%d fix=%d mgr=%p sub_tpl=%p sub_cls=%08X probe_tpl=%p null_cls=%08X substituted=%u sizeclass_guarded=%u\n",
+                      (int)(g_plant_template_orig != nullptr), (int)(g_plant_sizeclass_orig != nullptr),
+                      (int)g_missing_plant_fix, mgr, sub_tpl, sub_cls, probe_tpl, null_cls,
+                      g_missing_plant_substituted.load(), g_plant_sizeclass_null_guarded.load());
+        return 0;
+    }
+    H->out_printf(out, "plantguard: hooked=%d/%d fix=%d substituted=%u sizeclass_guarded=%u\n",
+                  (int)(g_plant_template_orig != nullptr), (int)(g_plant_sizeclass_orig != nullptr),
+                  (int)g_missing_plant_fix, g_missing_plant_substituted.load(), g_plant_sizeclass_null_guarded.load());
+    return 0;
+}
+
+// BUG-1821: Extend the skg::ReadRegionScope VirtualQuery cache across the entire App::cAppSystem::Update
+// simulation frame so hot Creature/Tribe hooks (h_SpecRelGet, h_BTTick, h_NPCTickAI, h_Update) share the
+// committed-region cache instead of issuing 300-600 raw Windows VirtualQuery syscalls per frame (~30-45 ms/frame).
+using AppUpdateFn = void(__thiscall*)(void*, uint32_t);
+static AppUpdateFn g_app_update_orig = nullptr;
+static bool g_sim_readable_cache_fix = true;
+COOP_FIX("core.sim_readable_cache", "BUG-1821", g_sim_readable_cache_fix,
+         "core: hold skg::ReadRegionScope across App::cAppSystem::Update so Creature/Tribe simulation hooks share the VirtualQuery cache");
+static thread_local bool g_in_sim_update = false;
+
+bool sim_readable_cache_active() { return g_in_sim_update && skg::active_readable_cache() != nullptr; }
+
+static void __fastcall app_update_guard(void* self, void*, uint32_t dt_ms)
+{
+    if (!g_sim_readable_cache_fix || !readable_cache_enabled()) {
+        g_app_update_orig(self, dt_ms);
+        return;
+    }
+    skg::reset_readable_cache_root();
+    skg::ReadRegionScope sim_scope(true);
+    struct InSimGuard {
+        bool prev;
+        InSimGuard() : prev(g_in_sim_update) { g_in_sim_update = true; }
+        ~InSimGuard() { g_in_sim_update = prev; }
+    } in_sim;
+    g_app_update_orig(self, dt_ms);
+}
+
 void frame()
 {
     fxcut_frame();
@@ -3916,6 +4151,42 @@ void init(const SkHost* host, SkMod* mod)
     H->command_add(M, "coop.itemviewerguard",
                    "coop.itemviewerguard [probe] - Palettes::AdvancedItemViewer null CreateModel guard (BUG-1622)",
                    c_itemviewerguard, nullptr, SK_CMD_MAIN_THREAD);
+    uintptr_t spr = H->sym("SporeCoop::SpatialEventPool_Reserve");
+    g_spatial_pool_ptr_addr = H->sym("SporeCoop::SpatialEventPool_Ptr");
+    bool spr_ok = spr && H->hook_create(M, (void*)spr, (void*)&spatial_pool_reserve_guard,
+                                        (void**)&g_spatial_pool_reserve_orig) == 0;
+    if (!spr_ok)
+        g_spatial_pool_reserve_orig = nullptr;
+    else
+        ensure_spatial_event_pool_reserved();
+    H->log(M, SK_INFO, "game fixes: SpatialEventPool 1024-slot reserve guard %s (BUG-1819)", spr_ok ? "on" : "off");
+    H->command_add(M, "coop.spatialpool",
+                   "coop.spatialpool [probe] - SpatialEventPool 1024-slot pre-reserve guard (BUG-1819)",
+                   c_spatialpool, nullptr, SK_CMD_MAIN_THREAD);
+    g_plant_mgr_addr = H->sym("SporeCoop::PlantCargo_Manager");
+    g_plant_template_addr = H->sym("SporeCoop::PlantCargo_Template");
+    g_plant_sizeclass_addr = H->sym("SporeCoop::PlantCargo_SizeClass");
+    bool pt_ok = g_plant_template_addr &&
+                 H->hook_create(M, (void*)g_plant_template_addr, (void*)&plant_template_guard,
+                                (void**)&g_plant_template_orig) == 0;
+    if (!pt_ok)
+        g_plant_template_orig = nullptr;
+    bool ps_ok = g_plant_sizeclass_addr &&
+                 H->hook_create(M, (void*)g_plant_sizeclass_addr, (void*)&plant_sizeclass_guard,
+                                (void**)&g_plant_sizeclass_orig) == 0;
+    if (!ps_ok)
+        g_plant_sizeclass_orig = nullptr;
+    H->log(M, SK_INFO, "game fixes: missing PlantCargo fallback guard %s (template=%d sizeclass=%d, BUG-1820)",
+           (pt_ok && ps_ok) ? "on" : "off", (int)pt_ok, (int)ps_ok);
+    H->command_add(M, "coop.plantguard",
+                   "coop.plantguard [probe] - PlantCargo_Template / SizeClass missing-flora fallback guard (BUG-1820)",
+                   c_plantguard, nullptr, SK_CMD_MAIN_THREAD);
+    uintptr_t app_upd = H->sym("App::cAppSystem::Update");
+    bool app_upd_ok = app_upd && H->hook_create(M, (void*)app_upd, (void*)&app_update_guard,
+                                                (void**)&g_app_update_orig) == 0;
+    if (!app_upd_ok)
+        g_app_update_orig = nullptr;
+    H->log(M, SK_INFO, "game fixes: frame-wide simulation ReadRegionScope %s (BUG-1821)", app_upd_ok ? "on" : "off");
 }
 
 void shutdown()
@@ -3975,7 +4246,11 @@ std::string status()
            ", space null mission/expand guarded " + std::to_string(g_mission_home_guarded.load()) + "/" +
            std::to_string(g_empire_expand_guarded.load()) + ", item viewer null models guarded " +
            std::to_string(g_item_viewer_guarded.load()) + " (remapped " +
-           std::to_string(g_item_viewer_remapped.load()) + "), " +
+           std::to_string(g_item_viewer_remapped.load()) + "), spatial event pools reserved " +
+           std::to_string(g_spatial_pool_bumped.load()) + ", missing plants substituted " +
+           std::to_string(g_missing_plant_substituted.load()) + " (null sizeclass " +
+           std::to_string(g_plant_sizeclass_null_guarded.load()) + "), sim readable cache " +
+           (g_app_update_orig ? "on" : "off") + ", " +
            reset_status() + "\n";
 }
 

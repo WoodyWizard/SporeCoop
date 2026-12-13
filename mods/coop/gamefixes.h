@@ -54,5 +54,16 @@ bool rigblock_part_guard_active();
 // BUG-1800 (CORE-18): respect core.readable_cache switch in gamefixes::destroy_guard and modes::h_SimUpdate
 void set_readable_cache_flag(const bool* enabled);
 bool readable_cache_enabled();
+// BUG-1821: true while App::cAppSystem::Update holds a frame-wide skg::ReadRegionScope on this thread
+bool sim_readable_cache_active();
+
+// BUG-1820: RAII scope for explicit PlantCargo_Template existence probes (space_eco, space_rivals, space_trade)
+// so they receive true nullptr for missing flora instead of the crash-preventing fallback template.
+struct PlantProbeGuard {
+    PlantProbeGuard();
+    ~PlantProbeGuard();
+    PlantProbeGuard(const PlantProbeGuard&) = delete;
+    PlantProbeGuard& operator=(const PlantProbeGuard&) = delete;
+};
 
 } // namespace gamefixes

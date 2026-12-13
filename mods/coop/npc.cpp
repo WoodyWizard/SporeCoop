@@ -2912,12 +2912,16 @@ static void pack_spares_partners(const std::vector<void*>& creatures)
                    creature_rivals::allow_pvp_damage(c_owner, peer_id, true);
         };
         // Clear attack target when not at war OR when target puppet is sneaking (stealth breaks aggro).
-        if (void* pup = partner_puppet_at(skg::field<void*>(c, kTargetOff));
-            pup && (!at_war_with(pup) || game::sneaking(pup))) {
-            skg::vcall<void>(c, 0x84 / 4, (void*)nullptr, 1, 0);
-            if (++g_pack_targets_cleared <= 8 || g_pack_targets_cleared % 100 == 0)
-                H->log(M, SK_INFO, "npc: the host's pack member %p had the partner's puppet %p as its target: cleared (BUG-0512, %u)",
-                       c, pup, g_pack_targets_cleared);
+        // BUG-1821: never clear a creature's target when it points to its own owner or pack owner (follow/socialize).
+        if (void* pup = partner_puppet_at(skg::field<void*>(c, kTargetOff)); pup) {
+            uint8_t peer_id = partner_puppet_peer(pup);
+            if (npc_rules::should_clear_partner_target(c_owner, c_pack_owner, peer_id, at_war_with(pup),
+                                                       game::sneaking(pup))) {
+                skg::vcall<void>(c, 0x84 / 4, (void*)nullptr, 1, 0);
+                if (++g_pack_targets_cleared <= 8 || g_pack_targets_cleared % 100 == 0)
+                    H->log(M, SK_INFO, "npc: the host's pack member %p had the partner's puppet %p as its target: cleared (BUG-0512, %u)",
+                           c, pup, g_pack_targets_cleared);
+            }
         }
         // BUG-1709 (CRE-21) / BUG-1770 (EARLY-08): also clear Host avatar targets/stimuli for Guest-owned pack & family members
         // after Peace/Alliance or Sneak; mpTarget (+0xE7C) points to the cCombatant subobject (av + 0x5A8), not raw av.
@@ -4296,22 +4300,48 @@ static uint32_t g_away_snap_epoch = 0;
 static bool g_was_guest = false;      // BUG-0412: this game mirrored the host's NPCs in its last frame
 static bool g_leave_locals_due = false; // BUG-0412: the session ended: hand the proxies over next frame
 static uint32_t g_leave_locals = 0;
+static uint32_t g_away_locals_gen = 0;  // BUG-1823: cancels stale deferred away_locals when host returns quickly
+static bool g_away_pack_order_fix = true;
+COOP_FIX("npc.away_pack_order", "BUG-1823", g_away_pack_order_fix,
+         "creature: run guest away_locals after deferred destroy_proxy posse removals so allied pack creatures survive when host enters editor");
 static void clear_away_pack_locals(bool remove_creatures)
 {
+    ++g_away_locals_gen;
     if (g_away_pack_locals.empty())
         return;
     auto list = std::move(g_away_pack_locals);
     g_away_pack_locals.clear();
     if (!remove_creatures || !game::in_creature_stage())
         return;
-    void* posse = a_PosseGet ? skg::cdecl_call<void*>(a_PosseGet) : nullptr;
+    std::vector<game::LiveRef> refs;
+    refs.reserve(list.size());
     for (const auto& m : list) {
         if (!m.c || !game::creature_listed(m.c) || game::object_serial(m.c) != m.serial)
             continue;
-        if (posse && o_PosseRemove && game::pack_member(m.c))
-            o_PosseRemove(posse, m.c, 1, 0);
-        if (!game::is_destroyed(m.c) && !game::destroy_pending(m.c))
-            game::destroy_creature(m.c);
+        if (game::LiveRef r = game::live_ref(m.c, 0x18EB45Eu))
+            refs.push_back(r);
+    }
+    if (refs.empty())
+        return;
+    auto do_clear = [refs = std::move(refs)]() {
+        if (!game::in_creature_stage())
+            return;
+        void* posse = a_PosseGet ? skg::cdecl_call<void*>(a_PosseGet) : nullptr;
+        for (const game::LiveRef& ref : refs) {
+            void* c = game::live(ref);
+            if (!c || !game::creature_listed(c))
+                continue;
+            if (posse && o_PosseRemove && game::pack_member(c))
+                o_PosseRemove(posse, c, 1, 0);
+            if (!game::is_destroyed(c) && !game::destroy_pending(c))
+                game::destroy_creature(c);
+        }
+    };
+    if (g_away_pack_order_fix && H && H->run_outside_frame) {
+        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
+                             new std::function<void()>(std::move(do_clear)));
+    } else {
+        do_clear();
     }
 }
 static void away_snapshot(double now, bool force = false)
@@ -4369,6 +4399,11 @@ static void away_locals(double now, bool track_away_pack = false)
     else
         for (auto& sn : g_away_snap) {
             void* species = game::species_by_key(sn.key);
+            if (!species && g_away_pack_order_fix) {
+                creations::Key lk = creations::local_species({sn.key.instance, sn.key.type, sn.key.group});
+                if (lk.instance && (lk.instance != sn.key.instance || lk.type != sn.key.type || lk.group != sn.key.group))
+                    species = game::species_by_key({lk.instance, lk.type, lk.group});
+            }
             void* h = species ? nest_herd_of(species) : nullptr;
             if (!h && sn.my_pack && species) {
                 h = game::own_herd_for(species);
@@ -4470,7 +4505,26 @@ static void tick_frame(double now)
             for (uint16_t id : ids)
                 destroy_proxy(id);
             g_herds.clear();
-            away_locals(now, true);
+            if (g_away_pack_order_fix && H && H->run_outside_frame) {
+                // BUG-1823: destroy_proxy defers a_UiRemovePosse + a_NmRemovePosse + destroy_creature onto
+                // run_outside_frame (FIFO deque). Schedule away_locals on the same queue so old proxies leave
+                // mPosseMembers before a_PosseAdd adds local pack replacements.
+                uint32_t gen = ++g_away_locals_gen;
+                H->run_outside_frame(
+                    [](void* ud) {
+                        auto* fn = (std::function<void()>*)ud;
+                        (*fn)();
+                        delete fn;
+                    },
+                    new std::function<void()>([gen]() {
+                        if (!npc_rules::away_locals_generation_valid(gen, g_away_locals_gen, g_host_away, is_guest(),
+                                                                     game::in_creature_stage()))
+                            return;
+                        away_locals(H ? H->time_seconds() : 0.0, true);
+                    }));
+            } else {
+                away_locals(now, true);
+            }
         } else if (!away && g_host_away) {
             clear_away_pack_locals(true);
         }

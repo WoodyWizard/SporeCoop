@@ -25,6 +25,7 @@
 #include <cstring>
 #include <map>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "rivals.h"
@@ -132,6 +133,12 @@ constexpr double kTributePaidGuardSec = 30.0;
 constexpr double kTributeRaceUndoSec = 10.0;
 static std::unordered_map<uint32_t, double> g_tribute_paid_until;
 static std::unordered_map<uint32_t, double> g_tribute_refused_at;
+static std::unordered_set<uint32_t> g_tribute_active_npcs; // BUG-1825: NPCs with an active tribute demand
+static constexpr uintptr_t kEmpireTributeTimerRunningOff = 0x140; // cEmpire +0x128 timer +0x18 running byte (objdump 0xBC32A0/0xBC32E0)
+static bool g_tribute_clear_gate_fix = true;
+COOP_FIX("space.tribute_clear_gate", "BUG-1825", g_tribute_clear_gate_fix,
+         "space diplomacy: only emit K_TRIBUTE clear when an active tribute demand was actually cleared");
+static uint32_t g_tribute_noop_clears = 0;
 static uint32_t g_tribute_tx, g_tribute_rx, g_tribute_suppressed, g_tribute_undone;
 
 struct Out {
@@ -524,21 +531,30 @@ static void SK_THISCALL h_StartTributeTimer(void* emp)
         return;
     }
     o_StartTribute(emp);
+    g_tribute_active_npcs.insert(npc);
     g_out.push_back({K_TRIBUTE, npc, 0, wire::space_diplomacy::Tribute::kStart, 0, {}});
 }
 
 static void SK_THISCALL h_ClearTributeDemand(void* emp)
 {
     uintptr_t ret_addr = (uintptr_t)__builtin_return_address(0);
+    // BUG-1825: inspect the timer running flag [emp + 0x140] BEFORE o_ClearTribute clears it.
+    bool timer_was_running =
+        emp && skg::readable((const uint8_t*)emp + kEmpireTributeTimerRunningOff, 1) &&
+        F<uint8_t>(emp, kEmpireTributeTimerRunningOff) != 0;
     o_ClearTribute(emp);
     if (g_applying_tribute || !tribute_active())
         return;
     uint32_t npc = pol_of(emp);
     if (!is_empire(npc) || npc == my_pol() || local_mirror(npc))
         return;
-    uint8_t act = (a_ClearTributePayRet && ret_addr == a_ClearTributePayRet)
-                      ? wire::space_diplomacy::Tribute::kPaid
-                      : wire::space_diplomacy::Tribute::kCleared;
+    bool is_paid = (a_ClearTributePayRet && ret_addr == a_ClearTributePayRet);
+    bool tracked_active = g_tribute_active_npcs.erase(npc) > 0;
+    if (g_tribute_clear_gate_fix && !spacelogic::should_send_tribute_clear(is_paid, timer_was_running, tracked_active)) {
+        g_tribute_noop_clears++;
+        return;
+    }
+    uint8_t act = is_paid ? wire::space_diplomacy::Tribute::kPaid : wire::space_diplomacy::Tribute::kCleared;
     if (spaceext::is_host() && act == wire::space_diplomacy::Tribute::kPaid)
         g_tribute_paid_until[npc] = now_s() + kTributePaidGuardSec;
     g_out.push_back({K_TRIBUTE, npc, 0, act, 0, {}});
@@ -577,6 +593,7 @@ static void SK_THISCALL h_OnTributeExpired(void* emp)
         return;
     }
     g_tribute_refused_at[npc] = now_s();
+    g_tribute_active_npcs.erase(npc);
     o_ExpireTribute(emp);
 }
 
@@ -991,9 +1008,11 @@ static void apply_tribute(uint8_t from, const Out& m)
                 uint32_t pid = a_GetPlanetID ? thiscall<uint32_t>(a_GetPlanetID, homePlanet) : F<uint32_t>(homePlanet, 0x184);
                 thiscall<void*>(a_CommCreate8, comm, emp_pol, homeStar, pid, kTributeFileID, kTributeDialogID, 2, 0u, 0u);
                 o_StartTribute(e);
+                g_tribute_active_npcs.insert(emp_pol);
             }
         }
     } else if (m.ev == Tr::kPaid || m.ev == Tr::kCleared) {
+        g_tribute_active_npcs.erase(emp_pol);
         {
             callguard::Hold ht(g_applying_tribute);
             if (o_ClearTribute)
@@ -1472,6 +1491,8 @@ static void on_session_end()
     g_recent.clear();
     g_tribute_paid_until.clear();
     g_tribute_refused_at.clear();
+    g_tribute_active_npcs.clear();
+    g_tribute_noop_clears = 0;
     g_was_space = false;
 }
 
@@ -1522,11 +1543,11 @@ static std::string status()
     char b[460];
     snprintf(b, sizeof b,
              "diplomacy: %s sent ev=%u state=%u contact=%u got ev=%u state=%u contact=%u snaps sent=%u got=%u fixed=%u"
-             " unknown=%u rivals_skipped=%u kept_away=%u dropped_away=%u tribute tx=%u rx=%u supp=%u undone=%u",
+             " unknown=%u rivals_skipped=%u kept_away=%u dropped_away=%u tribute tx=%u rx=%u supp=%u undone=%u noop_clr=%u",
              a_ApplyEv && o_ApplyEv ? "on" : "no hooks", g_sent_ev, g_sent_state, g_sent_contact, g_got_ev, g_got_state,
              g_got_contact, g_snaps_sent,
              g_snaps_got, g_fixed, g_unknown, g_skipped_rivals, (unsigned)(g_kept_away ? g_in.size() : 0), g_dropped_away,
-             g_tribute_tx, g_tribute_rx, g_tribute_suppressed, g_tribute_undone);
+             g_tribute_tx, g_tribute_rx, g_tribute_suppressed, g_tribute_undone, g_tribute_noop_clears);
     return b;
 }
 

@@ -1265,7 +1265,12 @@ void SK_CDECL h_SpawnLoot(void* res, void* key, void* query, void* pos, float si
         }
         g_loot_big_n = saved.empty() ? g_loot_big_n : 0;
     }
-    o_SpawnLoot(res, key, query, pos, size, level, table, dt, mine ? buf : out, mine ? &n : nout);
+    {
+        // BUG-1822: in Cell Rivals on Host, temporarily unmask parts still needed by connected Guests so
+        // SpawnLoot (0xE771D0) continues dropping type-6 part fragments after Host has already unlocked them.
+        PeerPartsUnlockMaskScope peer_parts_scope(fg && is_host());
+        o_SpawnLoot(res, key, query, pos, size, level, table, dt, mine ? buf : out, mine ? &n : nout);
+    }
     for (auto& v : saved) {
         v.e[4] = v.count;
         ((float*)v.e)[3] = v.weight;
