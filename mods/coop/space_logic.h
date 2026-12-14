@@ -1152,6 +1152,19 @@ inline constexpr bool contract_tool_allowed_for_rank(uint32_t hash, int empire_r
     return empire_rank >= contract_tool_min_rank(hash);
 }
 
+// BUG-1835: the local slot and host role can change before the main loop applies a result.
+struct ContractRecipient {
+    bool mine;
+    bool pay;
+    bool shared;
+};
+
+inline ContractRecipient contract_recipient(const std::vector<uint8_t>& crew, uint8_t me, bool host, bool rivals)
+{
+    const bool mine = std::find(crew.begin(), crew.end(), me) != crew.end();
+    return {mine, rivals ? mine : host, !rivals};
+}
+
 // BUG-1828: a deferred reward is an offer, not a grant. Resolve it against the player's restored
 // rank and cargo. Even a host with every tool (proposed == 0) can have a partner missing one.
 struct ContractToolPlan {

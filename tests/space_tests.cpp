@@ -906,6 +906,18 @@ static void test_kept_reload_in_session()
 static void test_personal_contract_rewards()
 {
     printf("contract rewards after the guest's inventory and rank settle (BUG-1828)\n");
+    // BUG-1835: a queued payment belongs to the role at completion, even if the next
+    // session starts as host with a different slot before the callback.
+    std::vector<uint8_t> crew{1};
+    const auto guest = spacelogic::contract_recipient(crew, 1, false, false);
+    const auto host = spacelogic::contract_recipient(crew, 0, true, false);
+    const auto rival = spacelogic::contract_recipient(crew, 1, false, true);
+    const auto outsider = spacelogic::contract_recipient(crew, 0, true, true);
+    crew = {0};
+    CHECK(guest.mine && !guest.pay && guest.shared);
+    CHECK(!host.mine && host.pay && host.shared);
+    CHECK(rival.mine && rival.pay && !rival.shared);
+    CHECK(!outsider.mine && !outsider.pay && !outsider.shared);
     constexpr uint32_t shield = 0x4542380A, cloak = 0x44808DE7;
     struct Tool { uint32_t hash; };
     constexpr Tool survey[] = {{shield}, {cloak}};

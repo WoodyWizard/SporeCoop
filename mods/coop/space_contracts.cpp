@@ -627,7 +627,8 @@ struct PendingContractResult {
     uint8_t reason = 0;
     uint32_t money = 0;
     uint32_t tool = 0;
-    std::vector<uint8_t> crew;
+    spacelogic::ContractRecipient recipient{};
+    std::string crew_names;
     uint8_t type = 0;
 };
 static std::vector<PendingContractResult> g_pending_results; // BUG-1785 (SPACE-03): defer reward mutations out of Present
@@ -644,8 +645,7 @@ struct PendingHostRaid {
 static PendingHostRaid g_pending_host_raid;
 static bool g_host_raid_queued = false;
 
-static void on_result_now(uint32_t id, bool ok, uint8_t reason, uint32_t money_, uint32_t tool,
-                          const std::vector<uint8_t>& crew, uint8_t type);
+static void on_result_now(const PendingContractResult& result);
 
 static void flush_pending_results(void*)
 {
@@ -656,7 +656,7 @@ static void flush_pending_results(void*)
     for (const auto& pr : list) {
         if (pr.ok && pr.epoch && cur_ep && pr.epoch != cur_ep)
             continue;
-        on_result_now(pr.id, pr.ok, pr.reason, pr.money, pr.tool, pr.crew, pr.type);
+        on_result_now(pr);
     }
 }
 
@@ -665,7 +665,9 @@ static void on_result(uint32_t id, bool ok, uint8_t reason, uint32_t money_, uin
 {
     if (g_pending_results.size() >= 16)
         return;
-    g_pending_results.push_back({spaceext::world_epoch(), id, ok, reason, money_, tool, crew, type});
+    const auto recipient = spacelogic::contract_recipient(crew, spaceext::my_id(), host(), spaceext::rivals());
+    g_pending_results.push_back({spaceext::world_epoch(), id, ok, reason, money_, tool, recipient,
+                                 ok && !recipient.mine ? names(crew) : std::string{}, type});
     if (!g_results_queued && H) {
         g_results_queued = true;
         H->run_outside_frame(flush_pending_results, nullptr);
@@ -673,10 +675,10 @@ static void on_result(uint32_t id, bool ok, uint8_t reason, uint32_t money_, uin
 }
 
 // every machine: the reward of a finished contract, once (runs outside Present via flush_pending_results)
-static void on_result_now(uint32_t id, bool ok, uint8_t reason, uint32_t money_, uint32_t tool,
-                          const std::vector<uint8_t>& crew, uint8_t type)
+static void on_result_now(const PendingContractResult& result)
 {
-    bool mine = std::find(crew.begin(), crew.end(), spaceext::my_id()) != crew.end();
+    const auto& [epoch, id, ok, reason, money_, tool, recipient, crew_names, type] = result;
+    const auto [mine, pay, shared] = recipient;
     if (!ok) {
         say(tr("Contract failed: ", "Контракт провален: ") + reason_text(reason));
         return;
@@ -688,7 +690,6 @@ static void on_result_now(uint32_t id, bool ok, uint8_t reason, uint32_t money_,
     uint32_t my_tool = plan.hash;
     // money: one shared budget (the host adds it once, shared.cpp gives it to everybody), in rivals
     // mode every member of the crew gets it
-    bool pay = spaceext::rivals() ? mine : host();
     // BUG-0694: outside Space (no empire / no inventory) the reward is owed, paid back in the same Space world
     bool owe_money = g_owed_fix && pay && money_ && (!spaceext::in_space() || !empire());
     // BUG-1415: also while a rejoined guest's own hold is still to come (the restore would take the tool out again)
@@ -713,14 +714,14 @@ static void on_result_now(uint32_t id, bool ok, uint8_t reason, uint32_t money_,
         n_tools++;
     n_rewards++;
     std::string s = tr("Contract done! Reward: $", "Контракт выполнен! Награда: $") + std::to_string(money_);
-    if (!spaceext::rivals())
+    if (shared)
         s += tr(" to the shared budget", " в общий бюджет");
     if (got_tool)
         s += " + " + tool_name(my_tool);
     else if (mine && !plan.wait && tool && has_tool(tool))
         s += tr(" (the tool is already in your cargo)", " (инструмент у вас уже есть)");
     if (!mine)
-        s = names(crew) + tr(" completed a contract: $", " выполнили контракт: $") + std::to_string(money_);
+        s = crew_names + tr(" completed a contract: $", " выполнили контракт: $") + std::to_string(money_);
     say(s);
 }
 
