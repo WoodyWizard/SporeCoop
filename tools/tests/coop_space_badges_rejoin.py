@@ -6,16 +6,17 @@ Every player flies in a copy of the host's save; the badge manager (cSimulatorSp
 the rank they give, the counters) is saved with that world, so a guest that loads the host's share save again gets
 the host's badges (docs/re/space.md#space-badges). The host keeps each guest's own (space_badges.cpp, K_BADGES).
 
-1. Both play the `space` fixture. The guest earns the rank 1 badge (0x58B78701) and another available badge by the
-   game's own GiveBadge (`coop.space badges give`), and +7 on counter 2 (stars explored, AddToBadgeProgress): its
-   rank is 1; the host's game stays at its own badges.
+1. Both play the space fixture. Raise the guest's mission counter directly (event 4).
+   Only the actual mission message shares this progress. Event 2 is shared even when
+   raised directly and cannot distinguish the two saves (BUG-1839).
+   BADGES_RANK=1 also gives the guest the first captain rank.
 2. The guest leaves, joins again and loads the host's world.
 3. In the rejoined guest's game (`coop.space badges`: the game's badge map, GetRank) the badges, the counter and the
    rank are the ones it had before it left.
 4. The host's game still has its own (rank 0, the other badge not earned).
-PASS: 1 to 4. SPORE_FIX_OFF=space.keep_badges: the rejoined guest has the host's badges and rank 0 (FAIL).
+PASS: 1 to 4. SPORE_FIX_OFF=space.keep_badges: the guest misses the personal badge (FAIL).
 With the restart (the default) the restarted game must send the token its clean leave kept on disk (BUG-1135):
-SPORE_FIX_OFF=net.rejoin_disk: a fresh token, the host keeps nothing for it, rank 0 (FAIL).
+SPORE_FIX_OFF=net.rejoin_disk: a fresh token, the host keeps nothing for it (FAIL).
 
   SPORE_LANE=5 python3 tools/tests/coop_space_badges_rejoin.py
 """
@@ -111,13 +112,13 @@ def main():
     if GIVE:
         print('  guest: ' + sp(guest, 'badges give', other), flush=True)
     if EVENTS:
-        print('  guest: ' + sp(guest, 'badges event 2 60'), flush=True)
+        print('  guest: ' + sp(guest, 'badges event 4 60'), flush=True)
     time.sleep(1)
     if not GIVE:  # the game's own Update gives the badges whose counters are met
         def got_new():
             no_movie(guest, 4)
             _, b, _ = badges(guest)
-            new = sorted(k for k, st in b.items() if st == 1 and gb0.get(k) != 1)
+            new = sorted(k for k, st in b.items() if k != RANK1 and st == 1 and gb0.get(k) != 1)
             return new or None
         new = wait(got_new, 40, 2)
         print(f'  guest earned by the game: {new}', flush=True)
@@ -127,12 +128,13 @@ def main():
         other = new[0]
     no_movie(guest)
     gr1, gb1, ge1 = badges(guest)
-    print(f'  guest before leaving: rank {gr1}, {RANK1}={gb1.get(RANK1)}, {other}={gb1.get(other)}, event 2={ge1.get(2)}',
+    print(f'  guest before leaving: rank {gr1}, {RANK1}={gb1.get(RANK1)}, {other}={gb1.get(other)}, event 4={ge1.get(4)}',
           flush=True)
-    ck(gr1 == R1 and (gb1.get(RANK1) == 1 or not WITH_RANK) and gb1.get(other) == 1 and (ge1.get(2, 0) >= 60 or not EVENTS),
-       f'the guest\'s game: rank {R1}, the badge earned, counter 2 >= 60')
-    hr1, hb1, _ = badges(host)
-    ck(hr1 == 0 and hb1.get(other) != 1, f'the host\'s game keeps its own (rank {hr1}, {other}={hb1.get(other)})')
+    ck(gr1 == R1 and (gb1.get(RANK1) == 1 or not WITH_RANK) and gb1.get(other) == 1 and (ge1.get(4, 0) >= 60 or not EVENTS),
+       f'the guest\'s game: rank {R1}, the badge earned, counter 4 >= 60')
+    hr1, hb1, he1 = badges(host)
+    ck(hr1 == 0 and other not in earned(hb1) and he1.get(4, 0) == he0.get(4, 0),
+       f'the host\'s game keeps its own (rank {hr1}, {other}={hb1.get(other)})')
     time.sleep(4)  # the guest's badges reach the host
     # the game goes on with a badge chain by itself for a few seconds (056 earned, then 055 earned and 056 state 0):
     # what the guest has when it leaves is what must come back
@@ -179,10 +181,10 @@ def main():
     # 3. its own badges again
     def own():
         r, b, e = badges(guest)
-        return (r, b, e) if r == R1 and (b.get(RANK1) == 1 or not WITH_RANK) and earned(gb1) <= earned(b) and e.get(2, 0) >= ge1.get(2, 0) else None
+        return (r, b, e) if r == R1 and (b.get(RANK1) == 1 or not WITH_RANK) and earned(gb1) <= earned(b) and e.get(4, 0) >= ge1.get(4, 0) else None
     r = wait(own, 45, 2)
     gr2, gb2, ge2 = badges(guest)
-    print(f'  rejoined guest: rank {gr2}, {RANK1}={gb2.get(RANK1)}, {other}={gb2.get(other)}, event 2={ge2.get(2)}; '
+    print(f'  rejoined guest: rank {gr2}, {RANK1}={gb2.get(RANK1)}, {other}={gb2.get(other)}, event 4={ge2.get(4)}; '
           + sp(guest, 'badges').splitlines()[0], flush=True)
     ck(r is not None, f'the rejoined guest\'s game has its own badges and rank again (rank {gr2})')
     ck(earned(gb1) <= earned(gb2), f'every badge the guest had earned is earned again (missing {sorted(earned(gb1) - earned(gb2))}; '
@@ -190,8 +192,9 @@ def main():
                    f'differ: {[(k, gb1.get(k), gb2.get(k)) for k in sorted(set(gb1) | set(gb2)) if gb1.get(k) != gb2.get(k)][:6]})')
 
     # 4. the host keeps its own
-    hr2, hb2, _ = badges(host)
-    ck(hr2 == 0 and hb2.get(other) != 1, f'the host\'s badges are still its own (rank {hr2}, {other}={hb2.get(other)})')
+    hr2, hb2, he2 = badges(host)
+    ck(hr2 == 0 and other not in earned(hb2) and he2.get(4, 0) == he0.get(4, 0),
+       f'the host\'s badges are still its own (rank {hr2}, {other}={hb2.get(other)})')
     ck.faults(host=host, guest=guest)
     return ck.result()
 
