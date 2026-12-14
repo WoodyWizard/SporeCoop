@@ -791,7 +791,7 @@ static int32_t deliver_payout_host(uint8_t pid)
     net::Writer w;
     cell_rivals_logic::write_draft_apply(w, {cell_rivals_logic::kDraftOpPayout, (uint32_t)owed});
     if (rivals::send_faction_to(pid, rivals::Stage::Cell, wire::rivals_faction::SK_DRAFT_APPLY, w)) {
-        g_payout_ledger.mark_sent(pid);
+        g_payout_ledger.mark_sent(pid, pkey, owed);
         g_rv.payouts_sent++;
         H->log(M, SK_INFO, "cell_rivals: sent +%d Creature DNA draft payout to player %u (%s)", (int)owed, (unsigned)pid,
                pkey.c_str());
@@ -1063,12 +1063,14 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         uint32_t applied = 0;
         if (!read_payout_ack(r, applied))
             return;
-        std::string pkey = !g_slot_key[from].empty() ? g_slot_key[from] : cell_player_key(from);
-        if (!pkey.empty() && g_payout_ledger.ack(pkey, (int32_t)applied)) {
+        // BUG-1829: match the current player to the exact delivery made by deliver_payout_host.
+        const std::string pkey = cell_player_key(from);
+        const int32_t credited = g_payout_ledger.ack(from, pkey, (int32_t)applied);
+        if (credited > 0) {
             // BUG-1771 (EARLY-01): credit Host's Creature Together DNA ledger / shared pool so MSG_DNA does not wipe payout.
-            coop_core::dna_credit_guest_bonus(from, (float)applied);
+            coop_core::dna_credit_guest_bonus(from, (float)credited);
             H->log(M, SK_INFO, "cell_rivals: player %u (%s) ACKed +%u Creature DNA draft payout (EARLY-03/EARLY-01)",
-                   (unsigned)from, pkey.c_str(), (unsigned)applied);
+                   (unsigned)from, pkey.c_str(), (unsigned)credited);
         }
         return;
     }

@@ -585,22 +585,42 @@ static void test_draft_payout_ledger_and_ack()
     DraftPayoutLedger ledger;
     ledger.add("key:bob", 75);
     CHECK(ledger.pending_for("key:bob") == 75, "payout stored by stable player_key");
+    // BUG-1829: a valid wire amount is insufficient without a matching delivery.
+    CHECK(!ledger.ack(1, "key:bob", 75) && ledger.pending_for("key:bob") == 75,
+          "BUG-1829: an unsent payout cannot be acknowledged");
     CHECK(ledger.peek_delivery(1, "key:bob") == 75, "first delivery to slot 1 returns 75");
-    ledger.mark_sent(1);
+    ledger.mark_sent(1, "key:bob", 75);
     CHECK(ledger.peek_delivery(1, "key:bob") == 0, "does not spam on same connection before disconnect");
+    CHECK(ledger.peek_delivery(2, "key:bob") == 0, "BUG-1829: only one delivery per winner at a time");
 
     // Bob disconnects before applying in Creature stage, then rejoins in slot 2
     ledger.on_slot_disconnect(1);
     CHECK(ledger.pending_for("key:bob") == 75, "payout preserved across disconnect without ACK");
+    CHECK(!ledger.ack(1, "key:bob", 75), "BUG-1829: disconnected slot cannot acknowledge the old delivery");
     CHECK(ledger.peek_delivery(1, "key:carol") == 0, "new player Carol in slot 1 does not steal Bob's payout");
     CHECK(ledger.peek_delivery(2, "key:bob") == 75, "Bob rejoining in slot 2 receives full payout");
-    ledger.mark_sent(2);
+    ledger.mark_sent(2, "key:bob", 75);
+    ledger.add("key:carol", 75);
+    CHECK(!ledger.ack(2, "key:carol", 75) && ledger.pending_for("key:carol") == 75,
+          "BUG-1829: another winner's equal payout cannot be claimed by the same slot");
+    CHECK(!ledger.ack(1, "key:bob", 75) && !ledger.ack(255, "key:bob", 75),
+          "BUG-1829: only the slot receiving the reissued payout can acknowledge it");
+    for (int amount : {74, 76}) {
+        CHECK(!ledger.ack(2, "key:bob", amount) && ledger.pending_for("key:bob") == 75,
+              "BUG-1829: partial and excessive ACKs leave the exact payout pending");
+    }
 
     // Bob applies in Creature stage and sends ACK
-    CHECK(ledger.ack("key:bob", 75), "ACK accepted");
+    CHECK(ledger.ack(2, "key:bob", 75) == 75, "ACK credits the exact host grant");
+    CHECK(!ledger.ack(2, "key:bob", 75), "BUG-1829: duplicate ACK credits nothing");
     CHECK(ledger.pending_for("key:bob") == 0, "ledger cleared after ACK");
     ledger.on_slot_disconnect(2);
     CHECK(ledger.peek_delivery(2, "key:bob") == 0, "no duplicate payout on subsequent rejoin");
+    ledger.mark_sent(2, "key:carol", 75);
+    ledger.clear();
+    ledger.add("key:carol", 75);
+    CHECK(!ledger.ack(2, "key:carol", 75) && ledger.peek_delivery(2, "key:carol") == 75,
+          "BUG-1829: session reset forgets deliveries even when slot and debt repeat");
 
     // Payout ACK wire codec round-trip & bounds
     net::Writer w;
@@ -728,6 +748,16 @@ static void test_bug1807_rivals_gameplay()
     CHECK(pvp_scales_diverged(true, false, 1.5f, 0.5f), "GD-05: 3x scale gap blocks PvP");
     CHECK(pvp_scales_diverged(true, false, 0.5f, 1.5f), "GD-05: 0.33x scale gap symmetrically blocks PvP");
     CHECK(!pvp_scales_diverged(true, false, 0.8f, 0.5f), "GD-05: same-tier 1.6x allows PvP");
+    // BUG-1830: both directions must use the same cutoff while the world scale changes.
+    for (float ratio : {2.2f, std::nextafter(2.2f, 3.f), 2.21f, 2.3f}) {
+        bool block = ratio > 2.2f;
+        CHECK(pvp_scales_diverged(true, false, 1.f, ratio) == block &&
+                  pvp_scales_diverged(true, false, ratio, 1.f) == block,
+              "BUG-1830: both PvP hit directions agree at the growth threshold");
+        CHECK(puppet_scale_collision_unsafe(true, true, false, false, 0.8f, 0.8f, ratio, 1.f) == block &&
+                  puppet_scale_collision_unsafe(true, true, false, false, 0.8f, 0.8f, 1.f, ratio) == block,
+              "BUG-1830: puppet collisions use the same cutoff as PvP hits");
+    }
 
     CHECK(std::fabs(approx_scale_for_food(0) - 0.5f) < 1e-5f, "GD-05: food 0 -> 0.5");
     CHECK(std::fabs(approx_scale_for_food(99) - 0.5f) < 1e-5f, "GD-05: food 99 -> 0.5");
@@ -737,6 +767,12 @@ static void test_bug1807_rivals_gameplay()
     CHECK(std::fabs(approx_scale_for_food(-50) - 0.5f) < 1e-5f, "GD-05: negative food clamps to tier 0");
     CHECK(scale_diverged(approx_scale_for_food(150), approx_scale_for_food(60)),
           "GD-05: fallback food tier 2 (150) vs tier 1 (60) detects divergence");
+    CHECK(approx_scale_for_food(900) == approx_scale_for_food(1000) &&
+              approx_scale_for_food(900) == approx_scale_for_food(kMaxFood),
+          "BUG-1830: the last growth tier spans food 900 through the full bar and beyond");
+    CHECK(!pvp_scales_diverged(true, false, approx_scale_for_food(999), approx_scale_for_food(1000)) &&
+              pvp_scales_diverged(true, false, approx_scale_for_food(899), approx_scale_for_food(1000)),
+          "BUG-1830: a finisher shares a tier with a guest at 999 food but not at 899");
 
     CHECK(kPvpScaleHintCooldown == 15.0, "GD-05: scale hint cooldown is 15 s");
     CHECK(pvp_scale_hint_ready(10.0, 0.0), "GD-05: first scale hint fires immediately");

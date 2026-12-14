@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "cell_logic.h"
 #include "net/buffer.h"
 #include "rivals_logic.h"
 
@@ -257,14 +258,24 @@ constexpr float kFluidInvCols = 0.05000000074505806f; // 1/20 at 0x01483AE8
 constexpr float kFluidInvRows = 0.06666667014360428f; // 1/15 at 0x01483AEC
 constexpr float kFluidEps = 1.52587890625e-5f;        // 2^-16 at 0x01483AF4
 
-// BUG-1568 / BUG-1807 (GD-05): symmetric scale divergence guard on BOTH Host and Guest so neither side has
-// one-way PvP invulnerability when separated by >= 1 growth tier (>2.2x or <0.45x world_scale).
+// BUG-1830: PvP has no preferred direction. Compare larger / smaller in both games, since the local pool's
+// directional 0.45 cutoff is not exactly the reciprocal of 2.2. Keep the pool's hysteresis independent.
+inline bool pvp_scales_diverged(bool cell_rivals_active, bool scale_solo_pair, float scale_a, float scale_b)
+{
+    if (!cell_rivals_active)
+        return false;
+    if (scale_a < scale_b)
+        std::swap(scale_a, scale_b);
+    return scale_solo_pair || scale_diverged(scale_a, scale_b);
+}
+
+// BUG-1568 / BUG-1807 (GD-05): use the same growth-tier guard for collisions and damage.
 inline bool puppet_scale_collision_unsafe(bool fix_on, bool cell_rivals_active, bool scale_solo, bool puppet_is_host,
                                           float own_size, float puppet_size, float peer_scale, float own_scale)
 {
     if (!fix_on || !cell_rivals_active)
         return false;
-    if ((puppet_is_host && scale_solo) || scale_diverged(peer_scale, own_scale))
+    if (pvp_scales_diverged(cell_rivals_active, puppet_is_host && scale_solo, peer_scale, own_scale))
         return true;
     if (!std::isfinite(own_size) || !std::isfinite(puppet_size) || own_size <= 1e-4f || puppet_size <= 1e-4f)
         return true;
@@ -274,19 +285,11 @@ inline bool puppet_scale_collision_unsafe(bool fix_on, bool cell_rivals_active, 
     return !std::isfinite(r) || r > kPuppetCollisionMaxRatio || r < kPuppetCollisionMinRatio;
 }
 
-// BUG-1807 (GD-05): reject Cell Rivals PvP (including SK_PVP_HIT and poison clouds) across diverged growth tiers.
-inline bool pvp_scales_diverged(bool cell_rivals_active, bool scale_solo_pair, float scale_a, float scale_b)
-{
-    if (!cell_rivals_active)
-        return false;
-    return scale_solo_pair || scale_diverged(scale_a, scale_b);
-}
-
 // BUG-1807 (GD-05): fallback scale estimate from Cell food total when an older peer or 3-4p sibling guest has
 // not reported its exact live world_scale yet (~3x per 100-food growth tier: 0..99 -> 0.5, 100..199 -> 1.5, ...).
 inline float approx_scale_for_food(int32_t food)
 {
-    int tier = std::clamp(food / 100, 0, 10);
+    int tier = cell_logic::level_of_food(food) - 1; // BUG-1830: 900 and 1000 food both use level 10.
     float sc = 0.5f;
     for (int i = 0; i < tier; i++)
         sc *= 3.0f;
@@ -900,13 +903,18 @@ inline bool show_private_ui_fields(uint8_t viewer_id, uint8_t target_id, bool al
 // ---- EARLY-03: Stable-keyed Creature DNA draft payout ledger (survives disconnect/rejoin until ACKed) ----
 struct DraftPayoutLedger {
     std::map<std::string, int32_t> by_key;
-    bool sent_this_conn[rivals::kMaxPlayers] = {};
+    // BUG-1829: only an exact receipt for this connection's delivery can credit the host's DNA wallet.
+    struct Delivery {
+        std::string key;
+        int32_t amount = 0;
+    };
+    Delivery in_flight[rivals::kMaxPlayers];
 
     void clear()
     {
         by_key.clear();
-        for (int i = 0; i < rivals::kMaxPlayers; i++)
-            sent_this_conn[i] = false;
+        for (auto& delivery : in_flight)
+            delivery = {};
     }
 
     void add(const std::string& key, int32_t amount)
@@ -928,35 +936,43 @@ struct DraftPayoutLedger {
     // Amount owed to connected guest slot `pid` that has not yet been sent on this connection.
     int32_t peek_delivery(uint8_t pid, const std::string& key) const
     {
-        if (!rivals::valid_player(pid) || pid == 0 || sent_this_conn[pid])
+        if (!rivals::valid_player(pid) || pid == 0 || in_flight[pid].amount)
             return 0;
+        for (const auto& delivery : in_flight)
+            if (delivery.amount && delivery.key == key)
+                return 0;
         return pending_for(key);
     }
 
-    void mark_sent(uint8_t pid)
+    void mark_sent(uint8_t pid, const std::string& key, int32_t amount)
     {
-        if (rivals::valid_player(pid))
-            sent_this_conn[pid] = true;
+        if (amount > 0 && peek_delivery(pid, key) == amount)
+            in_flight[pid] = {key, amount};
     }
 
     void on_slot_disconnect(uint8_t pid)
     {
         if (rivals::valid_player(pid))
-            sent_this_conn[pid] = false;
+            in_flight[pid] = {};
     }
 
-    bool ack(const std::string& key, int32_t applied_amount)
+    // Return the host's recorded amount once. A disconnect drops only the delivery, leaving the debt for rejoin.
+    int32_t ack(uint8_t pid, const std::string& key, int32_t applied_amount)
     {
-        if (key.empty() || applied_amount <= 0)
-            return false;
+        if (!rivals::valid_player(pid) || pid == 0 || key.empty() || applied_amount <= 0)
+            return 0;
+        auto& delivery = in_flight[pid];
+        if (delivery.key != key || delivery.amount != applied_amount)
+            return 0;
         auto it = by_key.find(key);
-        if (it == by_key.end())
-            return false;
-        if (applied_amount >= it->second)
+        if (it == by_key.end() || it->second < delivery.amount)
+            return 0;
+        const int32_t credited = delivery.amount;
+        delivery = {};
+        it->second -= credited;
+        if (it->second == 0)
             by_key.erase(it);
-        else
-            it->second -= applied_amount;
-        return true;
+        return credited;
     }
 };
 
