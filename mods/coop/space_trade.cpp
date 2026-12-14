@@ -34,6 +34,7 @@
 #include "modes.h"
 #include "net/protocol.h"
 #include "net/validate.h"
+#include "player_life.h"
 #include "space_ext.h"
 #include "space_map.h"
 #include "space_rivals.h"
@@ -1491,6 +1492,12 @@ static int apply_inv(const Inv& want, std::vector<InvItem>* missed = nullptr)
 
 static uint32_t g_inv_holds, g_inv_sent_back, g_inv_done;
 static spacekept::KeptStore<Inv> g_store; // host: player key (spaceext::kept_key, BUG-1107) -> its own hold (C5)
+// BUG-1833: a leave and a new join can reuse the same id before tick() sees it missing.
+// Cancel retries to that slot immediately, keeping the original player's saved state.
+PLAYER_STATE("space_inventory_kept",
+             [](uint8_t id) { g_store.leave(id); },
+             [](uint8_t id) -> size_t { return g_store.bound(id); });
+
 // guest: the Space world of its join, the fresh / restored / "nothing kept" worlds (C5: space_kept.h)
 static spacekept::RestoreWindow g_win;
 static uint32_t g_inv_sent;
@@ -1786,7 +1793,7 @@ static void inv_host(uint8_t kind, uint8_t origin, net::Reader& r)
     tw::InvMsg m;
     if (!m.read(r))
         return;
-    auto& k = g_store.bind(key, origin, spaceext::name_of(origin), false); // its first hold since it joined: bound
+    auto& k = g_store.bind(key, origin, spaceext::name_of(origin), true); // its first hold since it joined: bound
     if (m.fresh && k.have && g_keep_items_fix) { // the host's copy: its own goes back
         send_kept_inv(k);
         return;

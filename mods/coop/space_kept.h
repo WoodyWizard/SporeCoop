@@ -68,7 +68,7 @@ public:
 
     // a report of player `key` with session id `id`: its entry (made empty when new), bound to the id. *first: this is
     // its first report since it joined (the id changed, or it had left): then it is not restoring any more.
-    // exclusive: an entry of another key bound to the same id lets go of it (space_map: a newcomer that got a departed
+    // exclusive: an entry of another key bound to the same id lets go of it (a newcomer that got a departed
     // player's id must not see that player's entry as its own)
     Entry<T>& bind(const std::string& key, uint8_t id, const std::string& name, bool exclusive, bool* first = nullptr)
     {
@@ -78,8 +78,10 @@ public:
         if (f) {
             if (exclusive)
                 for (auto& [k, o] : map_)
-                    if (o.id == id && &o != &e)
+                    if (o.id == id && &o != &e) {
                         o.id = kNoId;
+                        o.restoring = false;
+                    }
             e.id = id;
             e.restoring = false;
         }

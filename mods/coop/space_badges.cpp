@@ -28,6 +28,7 @@
 #include "modes.h"
 #include "net/protocol.h"
 #include "own_world.h"
+#include "player_life.h"
 #include "space_ext.h"
 #include "space_logic.h"
 #include "sporekit_game.hpp"
@@ -173,6 +174,12 @@ static int rank()
 // ---- host: the badges kept per player (spaceext::kept_key: its rejoin token, BUG-1107), space_kept.h (C5) ----
 static uint32_t g_tables, g_sent_back, g_done;
 static spacekept::KeptStore<Badges> g_store;
+// BUG-1833: a leave and a new join can reuse the same id before tick() sees it missing.
+// Cancel retries to that slot immediately, keeping the original player's saved state.
+PLAYER_STATE("space_badges_kept",
+             [](uint8_t id) { g_store.leave(id); },
+             [](uint8_t id) -> size_t { return g_store.bound(id); });
+
 // E1 (BUG-1149): the kept badges also go into the per-player store on the host's disk (store.h, written with every
 // save of the game) and are read from it when the Space world opens: a guest's badges and rank come back the next
 // evening, not only after a rejoin. `coop.fix store.space_badges off`: memory only (a host restart loses them, 0.7.14).
@@ -336,7 +343,7 @@ static void host_message(uint8_t kind, uint8_t origin, net::Reader& r)
     bw::Table m;
     if (!m.read(r) || m.to != 0)
         return;
-    auto& k = g_store.bind(key, origin, spaceext::name_of(origin), false);
+    auto& k = g_store.bind(key, origin, spaceext::name_of(origin), true);
     if (m.fresh && k.have && g_fix) { // the host's copy: the player's own go back
         send_kept(k);
         return;

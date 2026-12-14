@@ -257,7 +257,7 @@ struct HostSim {
     // false: not kept (a restore is running or started)
     bool report(const std::string& key, uint8_t id, bool fresh, int v, double now)
     {
-        auto& e = st.bind(key, id, key, false);
+        auto& e = st.bind(key, id, key, true);
         if (fresh && e.have) {
             st.begin(e, now);
             out.push_back({id, e.value});
@@ -312,6 +312,32 @@ static void test_kept_store()
     // a rejoin into another Space world: the old world's state is not this one's
     CHECK(h.st.world(6) && h.st.size() == 0);
     CHECK(h.report("tokA", 1, true, 999, 31) && h.st.find("tokA")->value == 999);
+}
+
+// BUG-1833: no tick sees the slot empty between the leave and the new HELLO.
+static void test_kept_slot_reuse()
+{
+    for (bool leave_event : {true, false}) {
+        HostSim h;
+        CHECK(h.report("old", 1, true, 321, 0));
+        CHECK(!h.report("old", 1, true, 999, 1));
+        auto* old = h.st.find("old");
+        CHECK(old && old->restoring);
+        int resent = 0;
+        auto tick = [&] { h.st.tick(12, [](uint8_t id) { return id == 1; }, [&](auto&) { resent++; }); };
+        if (leave_event) {
+            h.st.leave(1); // PLAYER_STATE: stop retries even before the new guest sends its first report
+            tick();
+            CHECK(resent == 0);
+        }
+        CHECK(h.report("next", 1, true, 47, 12)); // exclusive bind also retires a missed leave
+        tick();
+        CHECK(resent == 0 && h.st.bound(1) == 1);
+        CHECK(old && old->id == spacekept::kNoId && !old->restoring && old->value == 321);
+        CHECK(h.st.find("next")->value == 47);
+        CHECK(!h.report("old", 2, true, 999, 15));
+        CHECK(h.out.back() == std::make_pair((uint8_t)2, 321));
+    }
 }
 
 // space_map: the roster's own colonies; the first roster after a join brings the kept ones back; a crash rejoin
@@ -1092,6 +1118,7 @@ int main()
     test_wave_return();
     test_owed_action();
     test_kept_store();
+    test_kept_slot_reuse();
     test_kept_map();
     test_kept_rivals();
     test_restore_window();

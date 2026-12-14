@@ -26,6 +26,9 @@ def main():
     before = host.call('coop.players held 1')['out'].strip()
     print('  the host holds of player 1 in the session:', before.replace('\n', ', '))
     ck(before != 'nothing held', 'the session made per-player state of the guest on the host')
+    # BUG-1833: a retry to either old binding would give the next occupant the departing guest's state.
+    for store in ('space_inventory_kept', 'space_badges_kept'):
+        ck(f'{store} 1' in before.splitlines(), f'{store} tracks the guest while connected')
     print(' ', guest.call('coop.leave')['out'].strip())
     after = ''
     t0 = time.time()
