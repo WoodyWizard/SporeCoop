@@ -7,22 +7,26 @@ again loads the host's share save, whose player inventory (cSimulatorSpaceGame +
 The host keeps each guest's own hold (space_trade.cpp, K_INV) and gives it back when it rejoins.
 
 1. Both play the `space` fixture. The two holds are made different: the guest gets spice A and an Antimatter Bomb
-   with 9 charges and the interstellar drive; the host gets spice B and the bomb with 3 charges.
+   with 9 charges and Shield; the host gets spice B and the bomb with 3 charges.
 2. The guest leaves, joins again and loads the host's world.
 3. In the rejoined guest's game (`coop.space trade inv`: the game's cPlayerInventory items) the hold is the
-   one it had before it left: its spice A, its bomb's charges, its drive, no spice B of the host.
+   one it had before it left: its spice A, its bomb's charges, its Shield, no spice B of the host.
 4. The host's game still has its own hold (spice B, its charges, no spice A).
 PASS: 1 to 4. SPORE_FIX_OFF=space.keep_items: the rejoined guest has the host's hold (FAIL).
 
   SPORE_LANE=2 python3 tools/tests/coop_space_items_rejoin.py
+  The --trade-off lab case disables local recovery to require the host's copy (BUG-1838).
 """
+import argparse
 import re
 import time
 
 import lane
+import settings_lib as sl
 from coop_space_map import no_movie, sp, wait
-from twoinst import Checks, start, wait_guest_in
+from twoinst import Checks, forget_settings, start, wait_guest_in
 
+SHIELD = '4542380A'  # BUG-1837: the tutorial drive is shared in Together, Shield is personal
 BOMB = '144DF50A'  # Antimatter Bomb (a tool with charges)
 
 
@@ -53,8 +57,24 @@ def brief(items, keys):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--trade-off', action='store_true')
+    trade_off = parser.parse_args().trade_off
+    if trade_off:
+        forget_settings()
     host, guest = start('space')
+    try:
+        return check_hold(host, guest, trade_off)
+    finally:
+        if trade_off:
+            sl.reset([host], ['space.trade'])
+            forget_settings()
+
+
+def check_hold(host, guest, trade_off):
     ck = Checks()
+    if trade_off:
+        ck(sl.force(host, [guest], 'space.trade', 'off'), 'trade is disabled before collecting cargo')
     time.sleep(3)
     no_movie(guest)
     no_movie(host)
@@ -66,7 +86,7 @@ def main():
     keys = spice_keys(guest)
     ck(len(keys) >= 2, f'the game knows at least two spices ({len(keys)})')
     tool = BOMB  # both get it, with other charges
-    print('  guest drive (the host has none): ' + sp(guest, 'tool add interstellardrive'), flush=True)
+    print('  guest Shield (the host has none): ' + sp(guest, 'tool add', '0x' + SHIELD), flush=True)
     print('  bombs: guest ' + sp(guest, 'tool add', '0x' + BOMB) + ', host ' + sp(host, 'tool add', '0x' + BOMB), flush=True)
     if len(keys) < 2:
         return ck.result()
@@ -77,12 +97,12 @@ def main():
     g1, _ = inv(guest)
     h1, _ = inv(host)
     tk = (2, tool)
-    drive = [k for k in g1 if k[0] == 2 and k not in h1]
-    watch = [sa, sb, tk] + drive
+    shield = (2, SHIELD)
+    watch = [sa, sb, tk, shield]
     print(f'  guest before leaving: {brief(g1, watch)}', flush=True)
     print(f'  host before: {brief(h1, watch)}', flush=True)
     ck(sa in g1 and sb not in g1 and g1.get(tk, (0, 0))[1] == 9, 'the guest\'s hold: its spice A, no spice B, its bomb at 9 charges')
-    ck(len(drive) == 1, f'the guest has a tool the host lacks: {drive}')
+    ck(shield in g1 and shield not in h1, 'only the guest has Shield before leaving')
     ck(sb in h1 and h1.get(tk, (0, 0))[1] == 3, 'the host\'s hold: its spice B, its bomb at 3 charges')
     time.sleep(4)  # the guest's hold reaches the host
     print('  host: ' + sp(host, 'trade kept').replace('\n', ' | '), flush=True)
@@ -97,6 +117,8 @@ def main():
     ck(wait_guest_in(host, guest, timeout=120), 'the guest is back in the host\'s world')
     no_movie(guest)
 
+    if trade_off:
+        ck('trade: off' in sp(guest, 'features'), 'trade is still off after the rejoin')
     # 3. the guest's own hold again
     def own():
         g, _ = inv(guest)
@@ -111,6 +133,9 @@ def main():
     extra = [k for k in g2 if k not in g1]
     ck(not missing and not extra, f'the rejoined guest\'s items are the ones it had (missing {missing}, extra {extra})')
 
+    if trade_off:
+        ck(wait(lambda: re.search(r'\bdone=[1-9]', sp(host, 'trade kept')), 8) is not None,
+           'the host received confirmation of the inventory restore while trading was off')
     # 4. the host's own hold is the host's
     h2, _ = inv(host)
     print(f'  host after: {brief(h2, watch)}; ' + sp(host, 'trade kept').replace('\n', ' | '), flush=True)

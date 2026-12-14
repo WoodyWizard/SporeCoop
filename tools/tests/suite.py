@@ -1067,6 +1067,7 @@ add('space_page', P + 'coop_space_page.py', ('smoke',), warm=True, minutes=4, fi
 add('space_map', P + 'coop_space_map.py', warm=True, minutes=6, fixture='space')  # partners and their colonies on the galaxy map, the roster (space_map.h)
 add('space_colony_rejoin', P + 'coop_space_colony_rejoin.py', minutes=5, fixture='space')  # a guest's own colony is a colony of its empire again after it rejoins (BUG-0195; SPORE_FIX_OFF=space.keep_colonies fails)
 add('space_colony_crash', P + 'coop_space_colony_rejoin.py --crash', minutes=6, fixture='space')  # the same after a crash rejoin that keeps the player id (BUG-0810; SPORE_FIX_OFF=space.kept_leave fails)
+add('space_items_rejoin_trade_off', 'SPORE_FIX_OFF=space.keep_items_local ' + P + 'coop_space_items_rejoin.py --trade-off', minutes=5, fixture='space')  # BUG-1838: a personal cargo restore with trading disabled
 add('space_items_rejoin', P + 'coop_space_items_rejoin.py', warm=True, minutes=5, fixture='space')  # a guest's own cargo hold is its own again after it rejoins, never the host's (BUG-0678; SPORE_FIX_OFF=space.keep_items fails)
 add('space_items_missed', P + 'coop_space_items_missed.py', minutes=5, fixture='space')  # cargo a rejoin could not put back stays in the guest's kept hold (BUG-0826; SPORE_FIX_OFF=space.keep_items_missed fails)
 add('space_badges_rejoin', P + 'coop_space_badges_rejoin.py', minutes=5, fixture='space')  # a guest's own badges and captain rank are its own again after it rejoins, never the host's (BUG-0786; SPORE_FIX_OFF=space.keep_badges fails)

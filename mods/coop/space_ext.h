@@ -56,6 +56,8 @@ struct Feature {
     // every frame while the host's session settings switch the feature off (F3): what it still owes the player (BUG-1037)
     std::function<void(double now)> tick_off;
     std::function<void(uint8_t kind, uint8_t origin, net::Reader&)> on_message; // origin != me
+    // BUG-1838: a disabled feature can still own personal save data (trade and cargo).
+    std::function<void(uint8_t kind, uint8_t origin, net::Reader&)> on_message_off;
     std::function<void()> on_session_end;
     std::function<void()> draw_overlay;                                    // inside Present: draw only
     std::function<std::vector<Row>()> rows;                                // the F9 "Space" page

@@ -252,7 +252,7 @@ void init_all(const SkHost* h, SkMod* m, const spacecoop::Ctx* c)
 }
 
 // F3 (BUG-0768): the host's session settings switch whole features (space.trade, .contracts, .diplomacy, .allies,
-// .finale, .rivals): a feature switched off gets no tick, no messages (they are dropped), no overlay and no page rows
+// .finale, .rivals). Only explicit off handlers run for disabled features, without overlay or page rows.
 static int setting_of(const std::string& name)
 {
     static const std::pair<const char*, settings::Id> m[] = {
@@ -289,8 +289,11 @@ bool dispatch(uint8_t kind, uint8_t origin, net::Reader& r)
     auto& v = all();
     for (size_t i = 0; i < v.size() && i < g_on.size(); i++)
         if (v[i].kind_lo && kind >= v[i].kind_lo && kind <= v[i].kind_hi) {
-            if (live(i) && v[i].on_message)
-                v[i].on_message(kind, origin, r);
+            if (g_on[i]) {
+                auto& handler = live(i) ? v[i].on_message : v[i].on_message_off;
+                if (handler)
+                    handler(kind, origin, r);
+            }
             return true;
         }
     return false;

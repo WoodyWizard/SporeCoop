@@ -2014,6 +2014,7 @@ static void tick(double now)
 // waiting gift deliveries, and outgoing trade timeouts (mirrors space_contracts.cpp BUG-1037).
 static void tick_off(double now)
 {
+    inv_tick(now); // BUG-1838: a guest still gets its own hold when player trading is disabled
     tick_pending(now);
     for (size_t i = 0; i < g_offers.size();) {
         if (!spaceext::connected() || !partner_here(g_offers[i].from) || now - g_offers[i].t > g_offer_life ||
@@ -2422,6 +2423,10 @@ static bool reg = spaceext::add({.name = "trade",
                                  .tick = tick,
                                  .tick_off = tick_off,
                                  .on_message = on_message,
+                                 .on_message_off = [](uint8_t kind, uint8_t origin, net::Reader& r) {
+                                     if (kind == K_INV || kind == K_INV_KEPT || kind == K_INV_DONE)
+                                         on_message(kind, origin, r);
+                                 },
                                  .on_session_end = on_session_end,
                                  .rows = rows,
                                  .status = status,
