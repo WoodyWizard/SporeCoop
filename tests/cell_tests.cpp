@@ -460,6 +460,10 @@ static void audit_0717()
     CHECK(plant_shrink(3, 2, sizes, k) && std::fabs(k - 1.f / 3.f) < 1e-6f);
     CHECK(!plant_shrink(3, 1, sizes, k) && !plant_shrink(0, -1, sizes, k) && !plant_shrink(17, 16, sizes, k));
     CHECK(!plant_shrink(3, 2, nullptr, k));
+    // BUG-1832: remote bite, skipped updates, late snapshot after a local bite, invalid levels.
+    CHECK(plant_level_decreased(2, 1) && plant_level_decreased(3, 0) && plant_level_decreased(16, 15));
+    CHECK(!plant_level_decreased(1, 2) && !plant_level_decreased(1, 1));
+    CHECK(!plant_level_decreased(0, -1) && !plant_level_decreased(17, 16));
 }
 
 // BUG-1477 (lineage_cells_logic.h): players' old cells as wild species

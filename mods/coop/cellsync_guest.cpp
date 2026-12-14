@@ -378,6 +378,13 @@ void guest_state(net::Reader& r)
             F<uint8_t>(c, kKeepAlive) = 1; // we own the lifetime, not the tile streaming
             if (m.mate)
                 F<uint8_t>(c, kInvuln) = 1; // BUG-1649: never hurt or eat another player's mate
+            // BUG-1832: EatFood chooses the next bite by level, even when the size is already correct.
+            if (g_fix_plant_shrink && !(flags & 3) && !F<uint8_t>(c, kDying) && !F<uint8_t>(c, kDead) &&
+                cell_logic::plant_level_decreased(F<int>(c, kLevel), level)) {
+                int type, ai;
+                if (res_types(c, &type, &ai) && type == 3)
+                    F<int>(c, kLevel) = level;
+            }
             F<float>(c, kSize) = size;
             F<float>(c, kTargetSize) = size;
             F<int>(c, kHp) = hp;

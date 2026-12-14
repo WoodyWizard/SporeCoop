@@ -643,6 +643,13 @@ inline bool plant_shrink(int level, int new_level, const float* sizes, float& fa
     return std::isfinite(factor) && factor > 0.f;
 }
 
+// BUG-1832: a shared plant can lose several levels between snapshots. Never grow back a
+// locally predicted bite when an older snapshot arrives. A new pool generation starts fresh.
+inline bool plant_level_decreased(int local, int host)
+{
+    return host >= 0 && host < local && local <= 16;
+}
+
 // BUG-1408: a guest's game made its tiles while its population was the host's (h_Populate refuses the gameplay
 // markers while the guest mirrors the host): a guest that starts its own pool (the host away, a Cell world of its own)
 // keeps those tile objects, and the game populates a tile only when it makes it, so they stay empty (the own pool held

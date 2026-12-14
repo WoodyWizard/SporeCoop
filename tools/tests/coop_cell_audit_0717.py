@@ -17,7 +17,7 @@ game that shows the effect; each has a twin with its switch off that must FAIL.
   own clouds (as its game shows them) for up to 40 s: its hp (+0x244) never goes down and it is never knocked out.
 --part shrink (BUG-1514, cell.plant_shrink): the guest bites a plant of the host's pool once (`coop.pool eat c<key>`:
   the game's EatFood): within 3 s the HOST's plant is one level lower and smaller (`coop.pool cell c<key>` level=,
-  size=), as the guest's mirror is.
+  size=), as the guest's mirror is. Then the host bites first and the guest takes the next level (BUG-1832).
 --part shadow (BUG-1510, cell.shadow_empty): four games; three guests together 40 m from the host (one list holds the
   shared tiles, the others shadows of them); the host's population budget is set below its live cells
   (`coop.pool budget 1 1`) while the first guest swims away, then back to normal: the two guests that stayed still see
@@ -204,6 +204,26 @@ def part_shrink(ck, host, guest):
     k, lv0, lv1, sz0, sz1, g_lv, ok = done
     ck(ok, f'the host\'s plant {k} is one level lower and smaller too ({lv0} -> {lv1}, {sz0} -> {sz1})')
     keyframe('shrink', 'the plant the guest bit is the same smaller size on both screens')
+
+    # BUG-1832: first establish the same multi-bite plant on both games. Only the host bites it.
+    # The guest must see the new level before its own bite, or it will claim the host's meal again.
+    for key in plants(guest, n=12):
+        if key == k or cell_line(host, key)[0] is None:
+            continue
+        host.call(f'coop.pool celllevel {key} 2')
+        guest.call(f'coop.pool celllevel {key} 2')
+        if cell_line(host, key)[0] != 2 or cell_line(guest, key)[0] != 2:
+            continue
+        print('  host: ' + host.call(f'coop.pool eat {key}')['out'].strip(), flush=True)
+        if cell_line(host, key)[0] != 1:
+            continue
+        seen = wait(lambda: cell_line(guest, key)[0] == 1, 3)
+        ck(seen, f'{key}: host bite 2 -> 1, guest sees level {cell_line(guest, key)[0]} (expected 1)')
+        print('  guest: ' + guest.call(f'coop.pool eat {key}')['out'].strip(), flush=True)
+        ck(wait(lambda: cell_line(host, key)[0] == 0 and cell_line(guest, key)[0] == 0, 3),
+           f'{key}: the guest takes the next bite, both games reach level 0')
+        return
+    ck(False, 'the host took the first bite of a multi-level plant')
 
 
 def part_shadow(ck):
