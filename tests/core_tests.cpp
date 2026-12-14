@@ -218,9 +218,40 @@ static void registry_save_filter()
     CHECK(!reg.ours(stranger.p, 7, true));
     CHECK(!reg.ours(made.p, 8));      // another noun at that address is not ours
     CHECK(reg.stats().stripped == 3);
+    // BUG-1826: the save can start before the next vehicle sweep. A new vehicle can have both
+    // the same address and the same noun as a bound or deferred mirror.
+    auto replacement = make_obj(20);
+    make_obj(21);
+    make_obj(22);
+    CHECK(!reg.ours(replacement.p, 7));
+    CHECK(!reg.ours(own.p, 7, true));
+    CHECK(!reg.ours(later.p, 7, true));
+    CHECK(reg.stats().stripped == 3);
+    CHECK(reg.bind(1, replacement, true));
+    CHECK(reg.ours(replacement.p, 7));
     reg.clear();
-    CHECK(reg.empty() && reg.held() == 0 && reg.stats().bound == 2); // the counters stay
+    CHECK(reg.empty() && reg.held() == 0 && reg.stats().bound == 3); // the counters stay
     CHECK(reg.status().find("save: n=0") == 0);
+}
+
+// BUG-1827: the guest's pack can outlive the proxy registry entry. Check ownership independently
+// while the game saves or retires the old member, then explicitly recruit the replacement.
+static void registry_guest_pack()
+{
+    g_world.clear();
+    Reg pack("npc.guest_pack", fake_alive);
+    auto first = make_obj(24);
+    CHECK(pack.bind(7, first, true));
+    CHECK(pack.ours(first.p, 7));
+    free_obj(24);
+    CHECK(!pack.ours(first.p, 7));
+    auto next = make_obj(24);
+    CHECK(!pack.ours(next.p, 7));
+    CHECK(pack.get_live(7) == nullptr);
+    pack.erase(7);
+    CHECK(pack.bind(8, next, true));
+    CHECK(pack.get_live(8) == next.p && pack.ours(next.p, 7));
+    CHECK(pack.consistent());
 }
 
 // ---------------------------------------------------------------- C4
@@ -1129,6 +1160,7 @@ int main()
     registry_adopt();
     registry_sweep();
     registry_save_filter();
+    registry_guest_pack();
     snapshot_tribe_civ();
     snapshot_squadron();
     snapshot_handoff();

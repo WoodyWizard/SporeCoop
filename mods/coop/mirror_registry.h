@@ -315,18 +315,27 @@ public:
     // ---- the save filter ----
     // `p` (a live noun `noun` the save writes) is ours: bound to an entry and made by the mod (all_bound: any bound
     // object, Civ's rule), or waiting in the deferred list. `noun` 0 in an entry matches any noun.
-    bool ours(const void* p, uint32_t noun, bool all_bound = false)
+    // BUG-1826: the game can reuse an address for the same noun before a sweep. Check the
+    // captured identity without detaching entries while the save walks the game's own lists.
+    bool owns_live(const void* p, uint32_t noun, bool all_bound = false) const
     {
+        auto matches = [&](const Ref& r, bool made) {
+            return r.p == p && (all_bound || made) && (!r.noun || !noun || r.noun == noun) && alive_(r);
+        };
         Id id;
-        bool hit = false;
         if (id_of(p, id)) {
             const Entry* e = find(id);
-            hit = e && (all_bound || e->made) && (!e->ref.noun || !noun || e->ref.noun == noun);
+            if (e && matches(e->ref, e->made))
+                return true;
         }
-        if (!hit)
-            for (auto& d : deferred_)
-                if (d.ref.p == p && (all_bound || d.made) && (!d.ref.noun || !noun || d.ref.noun == noun))
-                    hit = true;
+        for (const auto& d : deferred_)
+            if (matches(d.ref, d.made))
+                return true;
+        return false;
+    }
+    bool ours(const void* p, uint32_t noun, bool all_bound = false)
+    {
+        bool hit = owns_live(p, noun, all_bound);
         if (hit)
             stats_.stripped++;
         return hit;

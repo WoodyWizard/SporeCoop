@@ -682,8 +682,15 @@ static social_logic::PackOwners g_pack_owners; // host: guest-owned pack members
 static bool g_pack_dirty = false;
 static uint32_t g_guest_pack_recruited = 0, g_guest_pack_released = 0, g_guest_pack_dismissed = 0;
 static std::map<uint16_t, uint8_t> g_guest_pack_owners; // guest: host-synced pack owners
-static std::unordered_set<uint16_t> g_guest_my_pack;     // guest: proxy ids added to local mPosseMembers + CreatureUI
-static std::unordered_map<uint16_t, void*> g_guest_pack_ptr; // guest: proxy ptr registered in local posse
+// BUG-1827: the proxy registry may have detached or rebound this id before the guest retires
+// its posse card. Keep the identity captured at recruitment, including the original serial.
+static mirror::Registry<uint16_t> g_guest_my_pack("npc.guest_pack", ref_alive);
+
+static bool guest_pack_member(uint16_t id, void* c)
+{
+    const auto* e = g_guest_my_pack.find(id);
+    return e && e->ref.p == c && ref_alive(e->ref);
+}
 
 // BUG-1560: guest pack recruit followed by Creature Editor / save leaks companion to host & breaks host's 3-member cap.
 // 1. CreatureUI rebuild on editor exit (0xD2CBD6) checks herd+0x192 only, not creature+0xE68 -> block host UI cards.
@@ -822,25 +829,21 @@ static void* creature_ui()
     return ui && !IsBadReadPtr(ui, 0x80) ? ui : nullptr;
 }
 
-static bool guest_pack_untrack_id(uint16_t id, bool remove_from_game, bool destroy_after = false)
+static bool guest_pack_untrack_id(uint16_t id, const mirror::Ref* retiring = nullptr, bool destroy_after = false)
 {
-    auto it = g_guest_pack_ptr.find(id);
-    if (it == g_guest_pack_ptr.end())
+    const auto* e = g_guest_my_pack.find(id);
+    if (!e || (retiring && (e->ref.p != retiring->p || e->ref.serial != retiring->serial)))
         return false;
-    void* c = it->second;
-    g_guest_pack_ptr.erase(it);
+    const game::LiveRef ref{e->ref.p, e->ref.serial, e->ref.noun};
     g_guest_my_pack.erase(id);
-    if (!remove_from_game || !c || !game::in_creature_stage() || !game::creature_listed(c))
+    if (!game::in_creature_stage() || !game::alive(ref))
         return false;
     // BUG-1674 / BUG-1699 / BUG-1709 (CRE-04): defer UI/noun-manager posse mutations outside the frame,
     // capturing a LiveRef; when called from destroy_proxy_object (destroy_after=true), destroy the creature
     // AFTER a_UiRemovePosse and a_NmRemovePosse run so mPosseMembers COM refs & UI cards never leak.
-    game::LiveRef ref = game::live_ref(c, 0x18EB45Eu);
-    if (!ref)
-        return false;
     auto do_remove = [ref, destroy_after]() {
         void* live_c = game::live(ref);
-        if (!game::in_creature_stage() || !live_c || !game::creature_listed(live_c))
+        if (!game::in_creature_stage() || !live_c)
             return;
         if (void* ui = creature_ui(); ui && a_UiRemovePosse)
             skg::thiscall<void>(a_UiRemovePosse, ui, live_c);
@@ -863,25 +866,12 @@ static bool guest_pack_untrack_id(uint16_t id, bool remove_from_game, bool destr
     return destroy_after;
 }
 
-static bool guest_pack_untrack_ptr(void* c, bool destroy_after = false)
-{
-    if (!c || g_guest_pack_ptr.empty())
-        return false;
-    for (auto it = g_guest_pack_ptr.begin(); it != g_guest_pack_ptr.end(); ++it) {
-        if (it->second == c) {
-            uint16_t id = it->first;
-            return guest_pack_untrack_id(id, true, destroy_after);
-        }
-    }
-    return false;
-}
-
 static void SK_THISCALL h_PosseRemove(void* posse, void* c, uint32_t a, uint32_t b)
 {
     if (is_guest() && social::g_guest_recruit_fix && c && game::in_creature_stage()) {
         int id = proxy_id(c);
-        if (id >= 0 && g_guest_my_pack.count((uint16_t)id)) {
-            guest_pack_untrack_id((uint16_t)id, true);
+        if (id >= 0 && guest_pack_member((uint16_t)id, c)) {
+            guest_pack_untrack_id((uint16_t)id);
             g_guest_pack_dismissed++;
             social::send_dismiss((uint16_t)id);
             return;
@@ -1234,14 +1224,13 @@ static void pack_save_start()
     g_pack_save_suspended.clear();
     g_guest_pack_save_suspended.clear();
     if (social_logic::should_strip_guest_pack_on_save(g_pack_editor_cap_fix, is_guest(), game::in_creature_stage(),
-                                                      !g_guest_pack_ptr.empty())) {
+                                                      !g_guest_my_pack.empty())) {
         void* nm = game::noun_manager();
         if (!nm || !a_NmRemovePosse)
             return;
-        auto members = read_posse_members();
-        for (auto& [id, c] : g_guest_pack_ptr) {
-            if (!c || !game::creature_listed(c) ||
-                std::find(members.begin(), members.end(), c) == members.end())
+        for (void* c : read_posse_members()) {
+            uint16_t id;
+            if (!g_guest_my_pack.id_of(c, id) || !g_guest_my_pack.ours(c, kCreatureNoun))
                 continue;
             uint32_t serial = game::object_serial(c);
             skg::thiscall<void>(a_NmRemovePosse, nm, c);
@@ -1292,10 +1281,7 @@ static void pack_save_end()
             if (nm && a_NmAddPosse) {
                 auto members = read_posse_members();
                 for (auto& e : list) {
-                    auto pi = g_guest_pack_ptr.find(e.id);
-                    if (pi == g_guest_pack_ptr.end() || pi->second != e.c)
-                        continue;
-                    if (!e.c || !game::creature_listed(e.c) || game::object_serial(e.c) != e.serial ||
+                    if (!guest_pack_member(e.id, e.c) || game::object_serial(e.c) != e.serial ||
                         game::is_dead(e.c) ||
                         std::find(members.begin(), members.end(), e.c) != members.end())
                         continue;
@@ -1405,37 +1391,27 @@ static void guest_pack_sync()
 {
     if (!is_guest() || !C.sess || !game::in_creature_stage() || !g_guest_pack_save_suspended.empty())
         return;
-    if (!social::g_guest_recruit_fix) {
-        std::vector<uint16_t> ids(g_guest_my_pack.begin(), g_guest_my_pack.end());
-        for (uint16_t id : ids)
-            guest_pack_untrack_id(id, true);
-        return;
-    }
     uint8_t my = C.sess->my_id();
     std::vector<uint16_t> drop;
-    for (uint16_t id : g_guest_my_pack) {
-        auto ow = g_guest_pack_owners.find(id);
-        void* px = proxy(id);
-        auto pi = g_guest_pack_ptr.find(id);
-        if (ow == g_guest_pack_owners.end() || ow->second != my || !px || game::is_dead(px) ||
-            pi == g_guest_pack_ptr.end() || pi->second != px)
-            drop.push_back(id);
-    }
+    g_guest_my_pack.for_each([&](const auto& e) {
+        auto ow = g_guest_pack_owners.find(e.id);
+        if (!social::g_guest_recruit_fix || ow == g_guest_pack_owners.end() || ow->second != my ||
+            !ref_alive(e.ref) || e.ref.p != proxy(e.id) || game::is_dead(e.ref.p))
+            drop.push_back(e.id);
+    });
     for (uint16_t id : drop)
-        guest_pack_untrack_id(id, true);
+        guest_pack_untrack_id(id);
+    if (!social::g_guest_recruit_fix)
+        return;
 
     std::vector<game::LiveRef> to_add;
     for (auto& [id, owner] : g_guest_pack_owners) {
-        if (owner != my || g_guest_my_pack.count(id))
+        if (owner != my || g_guest_my_pack.has(id))
             continue;
         void* px = proxy(id);
-        if (!px || game::is_dead(px) || !game::creature_listed(px))
+        game::LiveRef ref = game::live_ref(px, kCreatureNoun);
+        if (!ref || game::is_dead(px) || !g_guest_my_pack.bind(id, {ref.p, ref.serial, ref.noun}, true))
             continue;
-        game::LiveRef ref = game::live_ref(px, 0x18EB45Eu);
-        if (!ref)
-            continue;
-        g_guest_my_pack.insert(id);
-        g_guest_pack_ptr[id] = px;
         to_add.push_back(ref);
     }
     if (!to_add.empty()) {
@@ -3605,12 +3581,12 @@ static void* handler_c(const PxE& pe)
     return pe.ref.p;
 }
 // the creature of a proxy that goes (the entry is detached already: not a proxy any more while the game destroys it)
-static void destroy_proxy_object(const mirror::Ref& r)
+static void destroy_proxy_object(uint16_t id, const mirror::Ref& r)
 {
     const bool live_obj = (!g_proxy_identity_fix || ref_alive(r)) && !game::is_destroyed(r.p);
     // BUG-1709 (CRE-04): when destroying a live guest pack proxy, remove it from CreatureUI and mPosseMembers
     // BEFORE game::destroy_creature runs (inside the deferred run_outside_frame callback) so COM refs never leak.
-    if (guest_pack_untrack_ptr(r.p, live_obj))
+    if (guest_pack_untrack_id(id, &r, live_obj))
         return;
     // BUG-0842 / BUG-1715 (CRE-26): always call creature_hp::forget_puppet on every detach path
     if (g_proxy_identity_fix && !ref_alive(r)) {
@@ -3636,7 +3612,7 @@ static void destroy_proxy(uint16_t id)
     if (it->ref.p) {
         const mirror::Ref r = it->ref;
         px_detach(*it);
-        destroy_proxy_object(r);
+        destroy_proxy_object(id, r);
     }
     px_erase(id);
 }
@@ -3804,7 +3780,7 @@ static void guest_tick(double now)
                 const mirror::Ref r = e.ref;
                 g_px.detach(e.id);
                 if (r.p)
-                    destroy_proxy_object(r);
+                    destroy_proxy_object(e.id, r);
             });
     }
     // BUG-0931: in every frame, before any proxy is driven (g_listed_now_fix); once a second before
@@ -4356,7 +4332,7 @@ static void away_snapshot(double now, bool force = false)
         if (!px_live(pe) || px.killed || !px_alive(pe) || game::is_dead(pe.ref.p) || game::destroy_pending(pe.ref.p))
             continue;
         auto ow = g_guest_pack_owners.find(id);
-        bool my_pack = (ow != g_guest_pack_owners.end() && ow->second == me) || g_guest_my_pack.count(id) != 0 ||
+        bool my_pack = (ow != g_guest_pack_owners.end() && ow->second == me) || guest_pack_member(id, pe.ref.p) ||
                        (ow == g_guest_pack_owners.end() && game::pack_member(pe.ref.p));
         void* h = game::herd_of(pe.ref.p);
         if (!my_pack && (!h || !game::herd_nest(h))) // a herd of our own: no nest of the game to go on in
@@ -4646,7 +4622,6 @@ void on_world_change()
     g_pack_dirty = false;
     g_guest_pack_owners.clear();
     g_guest_my_pack.clear();
-    g_guest_pack_ptr.clear();
     clear_away_pack_locals(false);
     teamplay::reset(true); // genuine world change resets pack_rescue cooldown (BUG-0330)
     for (auto& [g, ks] : g_known)
@@ -4706,7 +4681,6 @@ void on_session_end()
     for (uint16_t id : ids)
         destroy_proxy(id);
     g_guest_my_pack.clear();
-    g_guest_pack_ptr.clear();
     g_herds.clear();
     g_local_herds.clear();
     g_herd_serial.clear(); // BUG-1715 (CRE-26)

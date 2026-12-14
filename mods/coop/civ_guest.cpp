@@ -285,7 +285,8 @@ COOP_FIX_UNSAFE("civ.save_took_listed", "BUG-1416", g_took_check_fix,
                 "civ: a guest's save puts back only the mirror vehicles the game still has (one removed during the save stays out)");
 static bool g_debug_save_kill; // tests (coop.civ savekill): the next save_end first removes a taken mirror
 uint32_t g_took_back, g_took_gone, g_took_cleared;
-static bool is_mirror(void* v) { return gv_bound(v) || kill_waiting(v); }
+// BUG-1826: keep the vehicle and selectable vectors consistent with save_filter even after address reuse.
+static bool is_mirror(void* v) { return g_gvr.owns_live(v, kVehicleNoun, true); }
 static void host_buildings_keys(bool own);
 void save_start()
 {
