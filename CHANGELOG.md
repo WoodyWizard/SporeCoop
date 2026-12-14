@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [0.8.8.4] - 2026-12-14
+
+Regression-audit hardening release resolving **12 gameplay and state-management defects plus 2 test-fixture regressions (`BUG-1826` through `BUG-1839`)** across Cell, Creature, Adventure, Civilization, and Space: object-lifetime identity checks against recycled addresses, full-scale Cell puppet projection and plant bite sync, Cell Rivals DNA payout receipts and PvP tier parity, and Space deferred contract payout / rejoin cargo & badge restore ordering. Fully wire-compatible with `0.8.6` through `0.8.8.3`.
+
+### Fixed
+- **Object Identity & Recycled-Address Safety (`BUG-1826`, `BUG-1827`, `BUG-1831`)**:
+  - Validated mirror and pack-proxy object identities (serial + liveness) during Civilization guest save stripping (`BUG-1826`) and Creature pack cleanup / save stripping (`BUG-1827`) so recycled addresses can no longer strip or remove an unrelated live vehicle or creature.
+  - Retained puppet identity across repeated lookups and teardown in Creature and Galactic Adventures (`BUG-1831`) so puppets cannot adopt a replacement creature occupying a recycled address.
+- **Cell Stage Scale, Plant Mirrors & Rivals Fairness (`BUG-1829`, `BUG-1830`, `BUG-1832`, `BUG-1834`)**:
+  - Bound Cell Rivals Creature DNA payout receipts to the exact delivered amount, player slot, and key with single consumption (`BUG-1829`), and aligned Cell Rivals PvP growth-tier checks near scale thresholds and at full food (`BUG-1830`).
+  - Applied other players' bites to live Cell plant mirrors on guests so plant bite levels decrement consistently (`2 -> 1 -> 0`) on both host and guest (`BUG-1832`).
+  - Fixed Cell world-scale conversion on the final growth tier so remote puppets project accurately across the full scale range (`BUG-1834`, error reduced from 8-13 m to `< 0.12 m`).
+- **Space Deferred Rewards, Role Binding & Rejoin Cargo/Badge Restore (`BUG-1828`, `BUG-1833`, `BUG-1835`, `BUG-1836`, `BUG-1837`, `BUG-1838`, `BUG-1839`)**:
+  - Enforced player rank and personal cargo checks on deferred Space contract tool grants and moved owed reward inventory mutations out of `Present` (`BUG-1828`), bound deferred contract payouts to the session role captured at completion (`BUG-1835`), and kept pending rewards queued while slow cargo or badge restores are still retrying (`BUG-1836`).
+  - Retired stale delayed cargo and badge restore retries when a player slot changes on leave/rejoin (`BUG-1833`), and preserved personal guest cargo restoration on rejoin even when Space trading (`space.trade`) is disabled (`BUG-1838`).
+  - Updated Space cargo and badge rejoin regression tests to distinguish private guest items and counters from shared tutorial unlocks and shared exploration progress (`BUG-1837`, `BUG-1839`).
+
 ## [0.8.8.3] - 2026-12-13
 
 Targeted stability, native-Windows performance, and Rivals gameplay hotfix resolving two real-world crash dumps (Tribe Rivals host `SpatialEventPool` UAF and client `LoadGame` missing-flora crash), a 15x reduction in native Windows `VirtualQuery` syscalls per frame in Creature/Tribe Rivals, Cell Rivals part-fragment starvation, Creature Rivals guest pack disappearance and nest migration, and Space diplomacy tribute-clear packet floods (`BUG-1819` through `BUG-1825`). Fully wire-compatible with `0.8.6` through `0.8.8.2`.

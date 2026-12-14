@@ -8,7 +8,7 @@ reported: 2026-12-13
 source: Regression of BUG-0786 after BUG-1672 and BUG-1734
 role: both
 versions: 0.8.8.3
-fixed_in: unreleased
+fixed_in: 0.8.8.4
 branch: fix/ticket-regressions
 commits: 4aecd99e
 tests: space_badges_rejoin

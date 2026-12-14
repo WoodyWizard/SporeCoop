@@ -8,7 +8,7 @@ reported: 2026-12-13
 source: Ticket regression audit
 role: host
 versions: 0.8.8.3
-fixed_in: unreleased
+fixed_in: 0.8.8.4
 branch: fix/ticket-regressions
 commits: 626aac31
 tests: tests/cell_rivals_tests.cpp, rivals_cell

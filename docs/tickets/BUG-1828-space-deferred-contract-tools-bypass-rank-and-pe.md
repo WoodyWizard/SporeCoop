@@ -8,7 +8,7 @@ reported: 2026-12-13
 source: Ticket regression audit (BUG-0694, BUG-1037, BUG-1415, BUG-1785, BUG-1814)
 role: both
 versions: 0.8.8.3
-fixed_in: unreleased
+fixed_in: 0.8.8.4
 branch: fix/ticket-regressions
 commits: 52be01a7
 tests: tests/space_tests.cpp, tools/tests/coop_space_reward_away.py, tools/tests/coop_space_owed_contracts_off.py, tools/tests/coop_space_grant_restore.py, space_reward_away, space_owed_contracts_off

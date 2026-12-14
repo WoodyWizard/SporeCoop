@@ -8,7 +8,7 @@ reported: 2026-12-13
 source: Regression audit of BUG-0842, BUG-1709 and BUG-1823
 role: guest
 versions: 0.8.8.3
-fixed_in: unreleased
+fixed_in: 0.8.8.4
 branch: fix/ticket-regressions
 commits: 9160b99d
 tests: tests/core_tests.cpp, guest_pack_recruit

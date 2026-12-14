@@ -8,7 +8,7 @@ reported: 2026-12-13
 source: Live settings audit of BUG-0678, BUG-0768, BUG-1037 and BUG-1415
 role: guest
 versions: 0.8.8.3
-fixed_in: unreleased
+fixed_in: 0.8.8.4
 branch: fix/ticket-regressions
 commits: e5297ee6
 tests: space_items_rejoin_trade_off, space_items_rejoin

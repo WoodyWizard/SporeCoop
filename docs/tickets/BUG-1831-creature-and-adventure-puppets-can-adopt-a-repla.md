@@ -8,7 +8,7 @@ reported: 2026-12-13
 source: Lifetime audit of BUG-0426, BUG-0507 and BUG-1714
 role: both
 versions: 0.8.8.3
-fixed_in: unreleased
+fixed_in: 0.8.8.4
 branch: fix/ticket-regressions
 commits: 4d9bb5c9
 tests: puppet_freed, anim_teardown, tools/tests/coop_puppet_freed.py

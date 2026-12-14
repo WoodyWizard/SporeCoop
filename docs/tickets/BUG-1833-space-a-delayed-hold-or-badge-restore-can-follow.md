@@ -8,7 +8,7 @@ reported: 2026-12-13
 source: Ticket regression audit (BUG-0422, BUG-0810, BUG-1787)
 role: host
 versions: 0.8.8.3
-fixed_in: unreleased
+fixed_in: 0.8.8.4
 branch: fix/ticket-regressions
 commits: 07b097c7
 tests: tests/space_tests.cpp, tools/tests/coop_player_forget.py, player_forget

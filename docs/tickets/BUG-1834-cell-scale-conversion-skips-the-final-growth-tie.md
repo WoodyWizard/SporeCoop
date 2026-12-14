@@ -8,7 +8,7 @@ reported: 2026-12-13
 source: Regression audit of BUG-0519, BUG-1568, BUG-1750 and BUG-1796
 role: both
 versions: 0.8.8.3
-fixed_in: unreleased
+fixed_in: 0.8.8.4
 branch: fix/ticket-regressions
 commits: 4f454746, 15a5cb9b
 tests: cell_puppet_last_tier, cell_puppet_scale, tests/cell_tests.cpp, cell_rivals_wscale_fault

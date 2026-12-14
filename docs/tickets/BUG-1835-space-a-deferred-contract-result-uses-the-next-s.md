@@ -8,7 +8,7 @@ reported: 2026-12-13
 source: Ticket regression audit of BUG-0427, BUG-0694, BUG-1785 and BUG-1828
 role: both
 versions: 0.8.8.3
-fixed_in: unreleased
+fixed_in: 0.8.8.4
 branch: fix/ticket-regressions
 commits: 7359dc94
 tests: tests/space_tests.cpp

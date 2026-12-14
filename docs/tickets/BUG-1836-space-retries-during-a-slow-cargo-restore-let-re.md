@@ -8,7 +8,7 @@ reported: 2026-12-13
 source: Live regression test of BUG-0678, BUG-1034, BUG-1415 and BUG-1828
 role: guest
 versions: 0.8.8.3
-fixed_in: unreleased
+fixed_in: 0.8.8.4
 branch: fix/ticket-regressions
 commits: 6ced47f4
 tests: tests/space_tests.cpp, space_grant_restore

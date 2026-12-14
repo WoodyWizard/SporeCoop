@@ -8,7 +8,7 @@ reported: 2026-12-13
 source: Regression audit of BUG-1514 and BUG-1705
 role: guest
 versions: 0.8.8.3
-fixed_in: unreleased
+fixed_in: 0.8.8.4
 branch: fix/ticket-regressions
 commits: 2f650a9f
 tests: cell_plant_shrink, tests/cell_tests.cpp
