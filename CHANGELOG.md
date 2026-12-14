@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+## [0.8.8.3] - 2026-12-13
+
+Targeted stability, native-Windows performance, and Rivals gameplay hotfix resolving two real-world crash dumps (Tribe Rivals host `SpatialEventPool` UAF and client `LoadGame` missing-flora crash), a 15x reduction in native Windows `VirtualQuery` syscalls per frame in Creature/Tribe Rivals, Cell Rivals part-fragment starvation, Creature Rivals guest pack disappearance and nest migration, and Space diplomacy tribute-clear packet floods (`BUG-1819` through `BUG-1825`). Fully wire-compatible with `0.8.6` through `0.8.8.2`.
+
+### Fixed
+- **Tribe Rivals Host `SpatialEventPool` Crash (`BUG-1819`)**:
+  - Hooked `SporeCoop::SpatialEventPool_Reserve` (`0x00BC7CF0`) under `game.spatial_event_pool_reserve` to pre-reserve 1,024 slots instead of the stock 50 slots. In large Tribe Rivals sessions (`39+` active tribe members), exceeding 50 concurrent `0xB9D14C31` events previously reallocated the backing vector while raw pointers remained inside the spatial tree `[pool+0x1C]`, crashing the host at `SporeApp.exe+0x98B7A9`.
+- **Client `LoadGame` Missing-Flora Crash (`BUG-1820`)**:
+  - Hooked `SporeCoop::PlantCargo_Template` (`0x00B90560`) and `SporeCoop::PlantCargo_SizeClass` (`0x00B8F9B0`) under `game.missing_plant_guard`. When a joined host planet save references a flora `ResourceKey` absent from the guest's local DBPF, non-probe callers now receive a valid base-game flora template instead of `nullptr` (preventing the deterministic `0x000000A0` read crash at `SporeApp.exe+0x78F9B0` during `GalaxyGameEntry`), while explicit mod existence probes continue observing true `nullptr` via `gamefixes::PlantProbeGuard`.
+- **Native Windows Host FPS in Creature & Tribe Rivals (`BUG-1821`)**:
+  - Hooked `App::cAppSystem::Update` (`0x007E9E80`) under `core.sim_readable_cache` to hold a single frame-wide `skg::ReadRegionScope` across all simulation hooks (`h_SpecRelGet`, `h_BTTick`, `h_NPCTickAI`) and render callbacks, cutting live host Creature Rivals `VirtualQuery` syscalls/frame by **15x** (`396.6 -> 26.5` calls/frame, **93.3% eliminated**).
+  - Made `creature_rivals::herd_owner()` skip `herd_nest_pos()` completely for wild herds once assigned and preserved nests are cached for the frame, and stopped `pack_spares_partners` (`BUG-0512`) from clearing `mpTarget` 60 times/sec on guest packmates and family members targeting their own owner.
+- **Cell Rivals Guest Part Fragments (`BUG-1822`)**:
+  - Wrapped Host's `SpawnLoot` (`0x00E771D0`) and a new `Simulator::Cell::SoftBodyLod` (`0x00E78C00`) hook under `cell.rivals_peer_parts` with a temporary unlock-mask scope covering parts Host has already unlocked that at least one connected Guest still lacks, and prevented Host from vacuuming Guest-needed type-6 fragments in `ExecuteInteraction` (`0x12`).
+- **Creature Rivals Guest Pack Survival During Host Editor Visits (`BUG-1823`)**:
+  - Scheduled `away_locals()` via `run_outside_frame` (strict FIFO queue) after deferred `destroy_proxy()` posse removals under `npc.away_pack_order` (with generation cancellation on fast host return and `creations::local_species` fallback), and deferred `clear_away_pack_locals()` ahead of returning `guest_pack_sync()` so allied pack creatures no longer vanish when the host enters the Creature Editor.
+- **Creature Rivals Guest Nest Migration (`BUG-1824`)**:
+  - Added deterministic `creature_rivals_logic::select_migration_nest()` and `prepare_guest_migration_target()` under `rivals.creature_guest_migrate` inside `h_NestHerdFor`: when brain evolution sets `0x514A219` on a Guest playing a distinct species, SporeCoop now prepares an unoccupied, reachable same-landmass destination nest (preserving its original wild metadata for saves and cancellations) so migration activates, awards +50 DNA on arrival, and syncs back to the Host.
+- **Space Diplomacy Tribute-Clear Packet Flood (`BUG-1825`)**:
+  - Checked the empire tribute timer running byte `[emp + 0x140]` before `o_ClearTribute(emp)` plus active-tribute tracking under `space.tribute_clear_gate`, suppressing 60,000+ idle per-frame `K_TRIBUTE CLEARED` packets and ~8 MB of log spam while still relaying genuine payments and active tribute clears.
+
 ## [0.8.8.2] - 2026-12-11
 
 Comprehensive **Gameplay & Game-Design Balance Overhaul** resolving **69 independently verified gameplay, exploit, economy, and fairness flaws (`GD-01` through `GD-69`, tracked in `BUG-1807` through `BUG-1818`)** across every stage, Rivals mode, Galactic Adventures Play & Shared Editor, voting, presets, and UI/localization. Fully wire-compatible with `0.8.6` through `0.8.8.1`.
