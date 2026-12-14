@@ -451,6 +451,10 @@ static void audit_0717()
     // BUG-1512: a partner at scale 2 drawn in our scale 1 is twice as far out; bad scales leave the pose
     CHECK(partner_scale_k(2.f, 1.f) == 2.f && partner_scale_k(1.f, 1.f) == 1.f);
     CHECK(partner_scale_k(0.f, 1.f) == 1.f && partner_scale_k(NAN, 1.f) == 1.f && partner_scale_k(1.f, 0.f) == 1.f);
+    CHECK(partner_scale_k(10000.f, 5000.f) == 2.f && partner_scale_k(15000.f, 5000.f) == 3.f);
+    CHECK(partner_scale_k(5000.f, 15000.f) == 1.f / 3.f && partner_scale_k(15000.f, 0.5f) == 30000.f);
+    for (float invalid : {NAN, INFINITY, -INFINITY, 0.01f, 15001.f, 1e30f})
+        CHECK(partner_scale_k(invalid, 2.f) == 1.f && partner_scale_k(2.f, invalid) == 1.f);
     // BUG-1513: flag 8 only with a product
     CHECK(state_flags(false, false, true, true) == 12 && state_flags(false, false, true, false) == 4);
     CHECK(state_flags(true, true, false, true) == 3);

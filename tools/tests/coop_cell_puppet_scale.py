@@ -16,13 +16,15 @@ and the partner's own cell in the drawing game's metres (both points times their
 divided by the drawing game's scale). Checks: under 1.5 m in 90 % of the samples of each direction
 (host draws guest, guest draws host).
 
+  coop_cell_puppet_scale.py --last-tier   (BUG-1834: levels 10 and 9 in Cell Rivals)
   coop_cell_puppet_scale.py   (SPORE_FIX_OFF=cell.puppet_scale: tens of metres, it FAILS)"""
+import argparse
 import math
 import re
 import time
 
 from harness import waiter
-from twoinst import Checks, start
+from twoinst import Checks, forget_settings, start
 
 LIMIT = 1.5
 
@@ -67,7 +69,53 @@ def p90(v):
     return v[int(0.9 * (len(v) - 1))] if v else None
 
 
+def last_tier():
+    # BUG-1834: the two games have different, stable scales. Check actual positions after
+    # a fresh spawn and a move, far enough from the origin to distinguish a 3x error.
+    forget_settings()
+    host, guest = start('cell')
+    ck = Checks()
+    try:
+        for con in (host, guest):
+            con.call('coop.pool invulnfor 120')
+        host.call('coop.rivals mode cell rivals')
+        if not ck(wait(lambda: all('active=1' in c.call('coop.pool rivals')['out'] for c in (host, guest)), 15),
+                  'Cell Rivals active on both games'):
+            return ck.result()
+        host.call('coop.pool food 920')
+        guest.call('coop.pool food 820')
+
+        def settled():
+            h, g = scalepos(host), scalepos(guest)
+            return h and g and h[0] == 15000 and 4000 <= g[0] <= 6000
+
+        if not ck(wait(settled, 35), f'host at level 10, guest at level 9 ({scalepos(host)}, {scalepos(guest)})'):
+            return ck.result()
+        guest.call('coop.pool rivals tpabs -3 -2')
+        for phase, xy in [('spawn', '4 2'), ('move', '2 4')]:
+            host.call('coop.pool rivals tpabs ' + xy)
+            if phase == 'spawn':
+                guest.call('coop.puppet respawn')
+            time.sleep(1)
+            recent = []
+            for _ in range(8):
+                _, e, h, g = errors(host, guest)
+                if e is not None:
+                    recent.append(e)
+                time.sleep(0.25)
+            print(f'  {phase}: host={h} guest={g} distances={recent}', flush=True)
+            ck(len(recent) >= 6 and p90(recent) < LIMIT, f'{phase}: level 10 partner within {LIMIT} guest metres')
+        ck.faults(host=host, guest=guest)
+        return ck.result()
+    finally:
+        forget_settings()
+
+
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--last-tier', action='store_true')
+    if parser.parse_args().last_tier:
+        return last_tier()
     host, guest = start('cell')
     ck = Checks()
     ck(wait(lambda: playing(host) and playing(guest), 40), 'both games play (the hatch is over)')

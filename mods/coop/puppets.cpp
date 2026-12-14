@@ -5,6 +5,7 @@
 // (trace_tick). The Remote table itself (g_remotes) and the session stay in coop.cpp.
 #include "lifecycle.h"
 #include "coop_state.h"
+#include "cell_logic.h"
 #include "cocoon.h"
 #include "creature_rivals.h"
 #include "own_progress.h"
@@ -910,12 +911,9 @@ static bool g_fix_view_centre_scale = true;
 COOP_FIX("cell.view_centre_scale", "BUG-1064", g_fix_view_centre_scale, "cell: the host keeps the world round a partner at the partner's place in the host's world scale while a level change rescales either world");
 static net::Vec3 view_pos(const net::PlayerState& s)
 {
-    if (!g_fix_view_centre_scale || g_mode != modes::kCell || !(s.scale > 0))
+    if (!g_fix_view_centre_scale || g_mode != modes::kCell)
         return s.pos;
-    float own = cellsync::scale_now();
-    if (!(own > 0) || !std::isfinite(own))
-        return s.pos;
-    float k = s.scale / own;
+    const float k = cell_logic::partner_scale_k(s.scale, cellsync::scale_now());
     return {s.pos.x * k, s.pos.y * k, s.pos.z * k};
 }
 

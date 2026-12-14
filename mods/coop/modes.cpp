@@ -1624,12 +1624,7 @@ static void* cell_spawn(const net::PlayerState& s, void* local)
         return nullptr;
     // BUG-1796 (VIS-22): convert initial position/size into our world scale and pass initial
     // quaternion so a freshly spawned puppet never flashes unscaled/unrotated for 1 frame.
-    float k = 1.f;
-    if (net::SnapshotBuffer::scale_lerp && std::isfinite(s.scale) && s.scale > 0.f && s.scale < 1e4f) {
-        float own = *(float*)(g + 0x514C);
-        if (own > 0.f && std::isfinite(own))
-            k = s.scale / own;
-    }
+    const float k = net::SnapshotBuffer::scale_lerp ? cell_logic::partner_scale_k(s.scale, *(float*)(g + 0x514C)) : 1.f;
     skg::Vector3 p{s.pos.x * k, s.pos.y * k, s.pos.z * k};
     net::Quat rot = s.rot;
     float qlen2 = rot.x * rot.x + rot.y * rot.y + rot.z * rot.z + rot.w * rot.w;
@@ -1694,14 +1689,10 @@ static void cell_drive(void* cp, const net::PlayerState& s_in, drive::State&, do
     // BUG-0519: the partner's pose is in its own world scale; a level change rescales each world over
     // ~3.5 s at its own moment (docs/re/cell.md#cell-world-scale): draw it in ours (as the mirrors,
     // BUG-0511)
-    float k = 1.f;
-    // BUG-1750: reject +Inf / huge scale so pos/vel multiplication cannot produce NaN/Inf
-    if (net::SnapshotBuffer::scale_lerp && std::isfinite(s_in.scale) && s_in.scale > 0 && s_in.scale < 1e4f)
-        if (uint8_t* g0 = cell_game()) {
-            float own = *(float*)(g0 + 0x514C);
-            if (own > 0 && std::isfinite(own))
-                k = s_in.scale / own;
-        }
+    uint8_t* g = cell_game();
+    const float k = net::SnapshotBuffer::scale_lerp && g
+                        ? cell_logic::partner_scale_k(s_in.scale, *(float*)(g + 0x514C))
+                        : 1.f;
     net::PlayerState sc;
     if (k != 1.f) {
         sc = s_in;
@@ -1746,7 +1737,6 @@ static void cell_drive(void* cp, const net::PlayerState& s_in, drive::State&, do
     // The game reads the avatar's -1 as the level of the food progress (GetScaleDifference
     // 0xE57400 -> 0xE4EE50); GetCurrentAdvectInfo, which the spawn uses, does not always agree (8
     // for 7 at food 600). Ask the game: the scale difference avatar -> puppet is 2 at the same level.
-    uint8_t* g = cell_game();
     uint8_t* av = g ? cell_at(*(uint32_t*)(g + 0x411C)) : nullptr;
     // `coop.fix cell.puppet_level off`: the level of the moment the puppet was made (play_cell's hunt trial, BUG-0910)
     // Keep the local puppet's +0x358 aligned with this game's avatar level so spike/jaw PvP collisions and NPC hunting

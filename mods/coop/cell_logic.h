@@ -618,7 +618,9 @@ inline bool breaking_state(int st) { return st == 7 || st == 8 || st == 9; }
 // BUG-1512 (CELL-11): the factor that brings a partner's pose (its world scale) into ours; 1 when either is not sane
 inline float partner_scale_k(float theirs, float own)
 {
-    if (!(theirs > 0.f) || !(own > 0.f) || !std::isfinite(theirs) || !std::isfinite(own))
+    // BUG-1834: the observed range includes the entire last tier (docs/re/cell.md#cell-kin-test-units).
+    // Bounding both operands also rejects non-finite values and keeps the ratio at most 30000.
+    if (!(theirs >= 0.5f && theirs <= 15000.f && own >= 0.5f && own <= 15000.f))
         return 1.f;
     return theirs / own;
 }
