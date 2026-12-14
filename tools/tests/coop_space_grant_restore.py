@@ -24,6 +24,7 @@ import time
 
 import lane
 from coop_space_map import no_movie, sp, wait
+from coop_space_reward_away import grant_rank
 from twoinst import Checks, keyframe, start, wait_guest_in
 
 STAFF = '72E076A7'  # genesisdevice: the Staff of Life (space_finale.cpp kToolStaff)
@@ -82,6 +83,12 @@ def main():
     ck(wait(lambda: field(sp(host, 'trade kept'), 'sent_back') > sent0, 30) is not None,
        'the host sent the guest\'s kept hold back (the restore window is open)')
     ck('restore_pending=1' in sp(guest, 'trade'), 'the guest\'s restore is pending')
+
+    # BUG-1828: wait for the guest's own badge table before earning the rank needed for the tool.
+    # GiveBadge can open a modal, so give it after the reload (BUG-0956).
+    ck(wait(lambda: field(sp(guest, 'badges'), 'restored') >= 1, 15), 'the guest has its own badges back')
+    ck(grant_rank(guest, 5), 'the guest meets the rank requirement for all contract tools')
+    ck(not has(guest, t_contract), f'the rank badge did not grant the contract tool {t_contract}')
 
     # 3. the grants in the window
     print('  host gives spice: ' + sp(host, 'give', 5), flush=True)

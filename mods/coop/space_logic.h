@@ -1152,6 +1152,27 @@ inline constexpr bool contract_tool_allowed_for_rank(uint32_t hash, int empire_r
     return empire_rank >= contract_tool_min_rank(hash);
 }
 
+// BUG-1828: a deferred reward is an offer, not a grant. Resolve it against the player's restored
+// rank and cargo. Even a host with every tool (proposed == 0) can have a partner missing one.
+struct ContractToolPlan {
+    uint32_t hash = 0;
+    bool wait = false;
+};
+
+template <class Tool, size_t N, class Owns>
+inline ContractToolPlan contract_tool_plan(const Tool (&list)[N], uint32_t proposed, int rank, Owns owns)
+{
+    if (rank < 0)
+        return {0, true};
+    if (proposed && std::any_of(std::begin(list), std::end(list), [=](const auto& t) { return t.hash == proposed; }) &&
+        contract_tool_allowed_for_rank(proposed, rank) && !owns(proposed))
+        return {proposed};
+    for (const auto& t : list)
+        if (contract_tool_allowed_for_rank(t.hash, rank) && !owns(t.hash))
+            return {t.hash};
+    return {};
+}
+
 inline constexpr bool contract_accept_allowed(uint8_t state, uint8_t offered_state)
 {
     return state == offered_state;

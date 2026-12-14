@@ -582,3 +582,8 @@ static bool reg = spaceext::add({.name = "badges",
                                  .debug = debug});
 
 } // namespace spacebadges
+
+bool spaceext::badge_restore_pending()
+{
+    return spacebadges::g_win.join_seen && spacebadges::badge_restore_pending();
+}

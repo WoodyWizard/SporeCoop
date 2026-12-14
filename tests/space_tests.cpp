@@ -903,6 +903,32 @@ static void test_kept_reload_in_session()
     CHECK(!e_re.restoring && e_re.value.size() == 2);
 }
 
+static void test_personal_contract_rewards()
+{
+    printf("contract rewards after the guest's inventory and rank settle (BUG-1828)\n");
+    constexpr uint32_t shield = 0x4542380A, cloak = 0x44808DE7;
+    struct Tool { uint32_t hash; };
+    constexpr Tool survey[] = {{shield}, {cloak}};
+    std::set<uint32_t> cargo;
+    int reads = 0;
+    auto choose = [&](uint32_t proposed, int rank) {
+        return spacelogic::contract_tool_plan(survey, proposed, rank, [&](uint32_t h) {
+            reads++;
+            return cargo.count(h);
+        });
+    };
+    CHECK(choose(0, -1).wait && choose(shield, -1).wait && reads == 0);
+    CHECK(!choose(shield, 0).wait && !choose(shield, 0).hash && reads == 0);
+    CHECK(choose(0, 3).hash == shield); // the host already has every tool
+    CHECK(choose(cloak, 3).hash == shield); // the guest has a lower rank
+    CHECK(choose(cloak, 4).hash == cloak); // prefer the proposed reward when eligible
+    CHECK(choose(spacelogic::kToolLaser2, 4).hash == shield); // outside this contract's tool list
+    cargo.insert(shield);
+    CHECK(choose(shield, 4).hash == cloak); // the restored hold already contains the offered tool
+    cargo.insert(cloak);
+    CHECK(!choose(0, 4).hash && !choose(0, 4).wait);
+}
+
 static void test_contracts_rivals_world_and_puppet_pol()
 {
     printf("space contracts rivals suppression, world reset, and rival puppet pol (BUG-1582)\n");
@@ -1131,6 +1157,7 @@ int main()
     test_tutorial_drive_sync();
     test_kept_reload_in_session();
     test_contracts_rivals_world_and_puppet_pol();
+    test_personal_contract_rewards();
     test_star_gen_sync();
     test_spice_and_name_seed();
     test_partner_city_broadcast_and_restore_rules();

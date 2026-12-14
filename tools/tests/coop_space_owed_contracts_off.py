@@ -16,6 +16,7 @@ SPORE_FIX_OFF=space.owed_always: the owed list is not paid while contracts are o
 import re
 import time
 
+from coop_space_reward_away import grant_rank
 from harness import sp
 import settings_lib as sl
 import twoinst
@@ -37,6 +38,7 @@ def main():
         ck(sl.force(host, [guest], 'space.contracts', 'off'), 'the guest plays with space.contracts off')
         f = [ln for ln in sp(guest, 'features').splitlines() if ln.startswith('contracts')]
         print(f'  guest feature: {f}', flush=True)
+        ck(grant_rank(guest, 2), 'the guest has the rank needed for Laser 2 (BUG-1828)')
         if not ck(not has(guest), f'the guest has no Laser 2 yet ({sp(guest, "contracts tool", LASER2)})'):
             return ck.result()
         print(' ', sp(guest, 'away 1'))

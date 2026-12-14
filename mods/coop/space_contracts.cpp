@@ -318,7 +318,8 @@ bool g_owed_fix = true;
 COOP_FIX("space.reward_owed", "BUG-0694", g_owed_fix, "space: a contract or mission reward earned while outside Space is paid when back in Space");
 struct OwedReward {
     int money = 0;
-    uint32_t hash = 0;       // a contract's tool (file name hash), 0 none
+    uint32_t hash = 0;       // host's proposed tool, possibly zero
+    uint8_t type = T_NONE;   // BUG-1828: select a personal reward after restoring rank and cargo
     uint32_t key[3] = {};    // a mission's tool key, key[0] 0 none
     uint32_t epoch = 0;
     std::string what;
@@ -333,8 +334,12 @@ COOP_FIX("space.owed_always", "BUG-1037", g_owed_always_fix,
          "space: an owed mission reward tool is given also while the session has Space contracts off");
 uint32_t g_owed_paid_off; // paid while the feature was off
 void say(const std::string& t);
-void owed_tick()
+spacelogic::ContractToolPlan personal_tool(uint8_t type, uint32_t proposed);
+bool g_owed_queued;
+// BUG-1828: tick and tick_off both run inside Present. Recheck the world and inventory on the main loop.
+void flush_owed(void*)
 {
+    g_owed_queued = false;
     if (g_owed.empty() || !spaceext::in_space())
         return;
     auto owed = std::move(g_owed);
@@ -345,14 +350,18 @@ void owed_tick()
             H->log(M, SK_INFO, "contracts: an owed reward (%s) dropped: another Space world", o.what.c_str());
             continue;
         }
-        bool need_inv = o.hash || o.key[0];
-        if ((o.money && !empire()) || (need_inv && (!inventory() || spaceext::hold_grants()))) {
-            g_owed.push_back(o); // not yet (the inventory comes a moment after the Space frames start; BUG-1415: the restore)
+        if (o.money && empire()) {
+            add_money(o.money);
+            o.money = 0; // the badge or cargo restore can still be pending on the next tick
+        }
+        auto plan = personal_tool(o.type, o.hash);
+        if (o.money || plan.wait || (o.key[0] && (!inventory() || spaceext::hold_grants()))) {
+            g_owed.push_back(std::move(o));
             continue;
         }
-        if (o.money)
-            add_money(o.money);
-        bool tool = o.hash ? give_tool(o.hash) : false;
+        bool tool = plan.hash && give_tool(plan.hash);
+        if (tool)
+            n_tools++;
         if (o.key[0] && a_AddItemByKey && !vcall<bool>(inventory(), 0x74 / 4, (const uint32_t*)o.key)) {
             thiscall<void>(a_AddItemByKey, inventory(), (const uint32_t*)o.key);
             tool = true;
@@ -360,9 +369,18 @@ void owed_tick()
         g_owed_paid++;
         if (!spaceext::feature_allowed("contracts"))
             g_owed_paid_off++;
-        H->log(M, SK_INFO, "contracts: an owed reward paid (%s): money %d, tool %d", o.what.c_str(), o.money, (int)tool);
-        say(o.what + tr(": the reward you earned while away is yours now", ": награда, заработанная вне космоса, получена"));
+        H->log(M, SK_INFO, "contracts: an owed reward settled (%s): tool %d", o.what.c_str(), (int)tool);
+        if (tool || o.type == T_NONE)
+            say(o.what + tr(": the reward you earned while away is yours now", ": награда, заработанная вне космоса, получена"));
     }
+}
+
+void owed_tick()
+{
+    if (g_owed.empty() || g_owed_queued || !spaceext::in_space())
+        return;
+    g_owed_queued = true;
+    H->run_outside_frame(flush_owed, nullptr);
 }
 
 struct ToolInfo {
@@ -406,13 +424,13 @@ int my_empire_rank()
     return thiscall<int>(a_BadgeRank, bm);
 }
 
-template <size_t N>
-uint32_t first_missing_for_rank(const ToolInfo (&list)[N], int rank)
+spacelogic::ContractToolPlan personal_tool(uint8_t type, uint32_t proposed)
 {
-    for (auto& t : list)
-        if (spacelogic::contract_tool_allowed_for_rank(t.hash, rank) && !has_tool(t.hash))
-            return t.hash;
-    return 0;
+    if (type != T_ARMADA && type != T_SURVEY)
+        return {};
+    const int rank = !inventory() || spaceext::hold_grants() || spaceext::badge_restore_pending() ? -1 : my_empire_rank();
+    return type == T_ARMADA ? spacelogic::contract_tool_plan(kArmadaTools, proposed, rank, has_tool)
+                            : spacelogic::contract_tool_plan(kSurveyTools, proposed, rank, has_tool);
 }
 
 // ---- texts ----
@@ -666,31 +684,20 @@ static void on_result_now(uint32_t id, bool ok, uint8_t reason, uint32_t money_,
     if (g_rewarded == id)
         return;
     g_rewarded = id;
-    // GD-45 (BUG-1814): Compute first_missing per crew member gated by each member's Empire Rank
-    // so Guests still receive missing rank-appropriate tools even if Host already owns them.
-    uint32_t my_tool = tool;
-    if (mine && spaceext::in_space() && inventory() && !spaceext::hold_grants()) {
-        int rank = my_empire_rank();
-        if (tool && spacelogic::contract_tool_allowed_for_rank(tool, rank) && !has_tool(tool))
-            my_tool = tool;
-        else if (type == T_ARMADA)
-            my_tool = first_missing_for_rank(kArmadaTools, rank);
-        else if (type == T_SURVEY)
-            my_tool = first_missing_for_rank(kSurveyTools, rank);
-        else
-            my_tool = 0;
-    }
+    auto plan = mine ? personal_tool(type, tool) : spacelogic::ContractToolPlan{};
+    uint32_t my_tool = plan.hash;
     // money: one shared budget (the host adds it once, shared.cpp gives it to everybody), in rivals
     // mode every member of the crew gets it
     bool pay = spaceext::rivals() ? mine : host();
     // BUG-0694: outside Space (no empire / no inventory) the reward is owed, paid back in the same Space world
     bool owe_money = g_owed_fix && pay && money_ && (!spaceext::in_space() || !empire());
     // BUG-1415: also while a rejoined guest's own hold is still to come (the restore would take the tool out again)
-    bool owe_tool = g_owed_fix && mine && my_tool && (!spaceext::in_space() || !inventory() || spaceext::hold_grants());
+    bool owe_tool = g_owed_fix && plan.wait;
     if (owe_money || owe_tool) {
         OwedReward o;
         o.money = owe_money ? (int)money_ : 0;
-        o.hash = owe_tool ? my_tool : 0;
+        o.type = owe_tool ? type : T_NONE;
+        o.hash = owe_tool ? tool : 0;
         o.epoch = spaceext::world_epoch();
         o.what = tr("Contract", "Контракт");
         g_owed.push_back(o);
@@ -710,9 +717,7 @@ static void on_result_now(uint32_t id, bool ok, uint8_t reason, uint32_t money_,
         s += tr(" to the shared budget", " в общий бюджет");
     if (got_tool)
         s += " + " + tool_name(my_tool);
-    else if (owe_tool)
-        s += " + " + tool_name(my_tool) + tr(" (when you are back in space)", " (когда вернётесь в космос)");
-    else if (mine && tool)
+    else if (mine && !plan.wait && tool && has_tool(tool))
         s += tr(" (the tool is already in your cargo)", " (инструмент у вас уже есть)");
     if (!mine)
         s = names(crew) + tr(" completed a contract: $", " выполнили контракт: $") + std::to_string(money_);
@@ -879,7 +884,7 @@ std::string offer(uint8_t type, const std::string& arg)
             return "no colony of the host for the armada";
         c.targets.push_back({pl & 0xFFFFFF, 0, pl});
         c.money = 25000;
-        c.tool = first_missing_for_rank(kArmadaTools, rank);
+        c.tool = spacelogic::contract_tool_plan(kArmadaTools, 0, rank, has_tool).hash;
         c.waves = 2;
     } else {
         uint32_t from = star_of(my_place());
@@ -889,7 +894,7 @@ std::string offer(uint8_t type, const std::string& arg)
         if (c.targets.empty())
             return "no stars near the host (in the galaxy view?)";
         c.money = 15000;
-        c.tool = first_missing_for_rank(kSurveyTools, rank);
+        c.tool = spacelogic::contract_tool_plan(kSurveyTools, 0, rank, has_tool).hash;
     }
     if (!c.tool)
         c.money *= 2; // every tool of the list is in the cargo already
@@ -1999,8 +2004,10 @@ std::string debug(const std::vector<std::string>& a)
     }
     if (a[0] == "result" && a.size() > 2) { // tests (BUG-0694): a won contract's result for this game: result <money> <tool hex>
         std::vector<uint8_t> crew{spaceext::my_id()};
-        on_result(0xFFFF0000u + (g_owed_paid + g_owed_dropped + (uint32_t)g_owed.size()), true, 0, (uint32_t)atoi(a[1].c_str()),
-                  (uint32_t)strtoul(a[2].c_str(), nullptr, 16), crew, T_SURVEY);
+        static uint32_t next_id = 0xFFFF0000u;
+        uint32_t tool = (uint32_t)strtoul(a[2].c_str(), nullptr, 16);
+        bool armada = std::any_of(std::begin(kArmadaTools), std::end(kArmadaTools), [=](const auto& t) { return t.hash == tool; });
+        on_result(next_id++, true, 0, (uint32_t)atoi(a[1].c_str()), tool, crew, armada ? T_ARMADA : T_SURVEY);
         snprintf(b, sizeof b, "result given; owed %u paid %u dropped %u\n", (unsigned)g_owed.size(), g_owed_paid, g_owed_dropped);
         return b;
     }
