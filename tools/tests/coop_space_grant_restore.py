@@ -99,10 +99,16 @@ def main():
     time.sleep(6)  # all of them reach the guest inside the window
     print('  guest in the window: ' + sp(guest, 'gift') + ' | ' + sp(guest, 'contracts owed').strip(), flush=True)
 
+    # BUG-1836: cross the original 20 s timeout while the host keeps retrying. The guest
+    # must not grant the items between releasing the hold and the next restore packet.
+    ck(wait(lambda: field(sp(host, 'trade kept'), 'sent_back') >= sent0 + 3, 35) is not None,
+       'the host sent the initial restore and two retries')
+    time.sleep(1)
     # 4. the restore
     print('  ' + sp(guest, 'trade restorehold 0'), flush=True)
     ck(wait(lambda: 'restore_pending=0' in sp(guest, 'trade') and field(sp(guest, 'trade kept'), 'restored') >= 1, 30)
        is not None, f'the guest\'s own hold came back ({sp(guest, "trade kept").splitlines()[0]})')
+    no_movie(guest)  # a rank promotion can still be waiting for confirmation (Steve's gift waits)
     got_spice = wait(lambda: spice_total(guest) == own + 5, 15)
     got_mission = wait(lambda: has(guest, t_mission), 15)
     got_contract = wait(lambda: has(guest, t_contract), 10)

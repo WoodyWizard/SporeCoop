@@ -416,6 +416,19 @@ static void test_restore_window()
     CHECK(w.open(4) && w.pending(4, 0, 20) && w.is_fresh(4));
     w.sent(4, true, 100);
     CHECK(!w.is_fresh(4) && w.pending(4, 119.9, 20) && !w.pending(4, 120.1, 20));
+    // BUG-1836: the 10 s resend is evidence that an actual restore is still coming.
+    RestoreWindow retry = w;
+    retry.received(3, 109);
+    CHECK(!retry.pending(4, 120.1, 20)); // wrong world
+    retry.received(4, 110);
+    CHECK(retry.pending(4, 120.1, 20));
+    retry.sent(4, false, 126); // routine reports cannot extend the timeout
+    CHECK(!retry.pending(4, 130, 20));
+    retry.received(4, 130);
+    CHECK(retry.pending(4, 131, 20));
+    retry.applied = 4;
+    retry.received(4, 132);
+    CHECK(!retry.pending(4, 132, 20));
     // gifts and sales inside the window wait, in order, at most 64
     spacekept::HeldQueue q;
     uint8_t body[3] = {1, 2, 3};

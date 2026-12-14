@@ -1673,9 +1673,8 @@ static void rec_own(uint32_t e)
     g_rec_next = 0;
 }
 
-// guest: a world loaded from the host whose hold may still be replaced by the kept one (no answer yet to its
-// fresh hold); at most 20 s after it went (a host without the fix never answers). In a guest's own Space save
-// (inv_own_save(), BUG-0816 / BUG-1415) inv_tick never sends a fresh hold and K_INV_KEPT is never applied, so no
+// Guest: the kept hold can replace this one for 20 s after a fresh report or a retry (BUG-1836).
+// In a guest's own Space save (BUG-0816 / BUG-1415) inv_tick never sends a fresh hold and K_INV_KEPT is never applied, so no
 // restore is pending (without this check g_win.pending saw world != fresh forever and hold_grants blocked every grant).
 static bool inv_restore_pending()
 {
@@ -1832,6 +1831,7 @@ static void inv_message(uint8_t kind, uint8_t origin, net::Reader& r)
         }
         return;
     }
+    g_win.received(e, H->time_seconds());
     if (g_restore_hold)
         return; // tests (BUG-1034): not taken now, the host sends it again after 10 s
     const Inv& v = m.inv;

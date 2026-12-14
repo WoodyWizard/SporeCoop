@@ -474,6 +474,7 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         return;
     }
     // BUG-1735: defer write_badges / o_Progress out of Present onto the main loop with world_epoch check.
+    g_win.received(spaceext::world_epoch(), H->time_seconds());
     g_pending_kept.valid = true;
     g_pending_kept.epoch = spaceext::world_epoch();
     g_pending_kept.serial = m.serial;

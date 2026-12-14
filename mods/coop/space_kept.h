@@ -234,7 +234,7 @@ struct RestoreWindow {
     bool join_seen = false;
     uint32_t join = 0;    // the Space world when it joined (its own world, before the host's arrived); 0: not in Space
     uint32_t fresh = 0;   // the world whose first report went to the host (marked fresh)
-    double fresh_t = 0;   // when it went
+    double last_contact = 0; // first report or most recent positive restore reply
     uint32_t applied = 0; // the world the kept copy (or the guest's own record) was written into
     uint32_t none = 0;    // the world the host said it keeps nothing for
     bool known = false;   // Rivals: the budget of `applied` is known (the host's answer, or kept from before)
@@ -254,18 +254,24 @@ struct RestoreWindow {
     void sent(uint32_t world, bool was_fresh, double now)
     {
         if (was_fresh)
-            fresh_t = now;
+            last_contact = now;
         fresh = world;
     }
     // the kept copy may be written into this world (not twice, not into the guest's own world of the join)
     bool may_apply(uint32_t world) const { return world != applied && world != join; }
     // a world loaded from the host whose state is not settled: neither restored nor answered with "nothing kept"
     bool open(uint32_t world) const { return world && world != join && world != applied && world != none; }
-    // ... and may still be replaced by the kept copy: no answer yet to its fresh report (and at most `max_wait` s
-    // after it went: a host without the store never answers)
+    // BUG-1836: a reply can arrive while the inventory or badge manager is still unavailable.
+    // A retry means the host still plans to replace this state. Keep grants queued while it retries.
+    void received(uint32_t world, double now)
+    {
+        if (world == fresh && open(world))
+            last_contact = now;
+    }
+    // A host without the store never answers. Bound the wait since the last contact.
     bool pending(uint32_t world, double now, double max_wait) const
     {
-        return open(world) && (world != fresh || now - fresh_t < max_wait);
+        return open(world) && (world != fresh || now - last_contact < max_wait);
     }
     // the session ended: the next join is a new one (what was applied stays: it was this game's own state)
     void session_end()
