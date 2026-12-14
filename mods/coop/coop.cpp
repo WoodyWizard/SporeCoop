@@ -1902,7 +1902,7 @@ static std::vector<pfind::Target> find_targets(float me[3], bool& has_me)
             if (ls.mode == modes::kEdit || ls.mode == modes::kEditor || !(ls.flags & net::PF_IN_WORLD))
                 continue;
         }
-        bool here = r.puppet && r.puppet_adapter;
+        bool here = r.puppet && r.puppet_adapter && (!creature_puppet(r.puppet_adapter) || puppet_now(r));
         if (fix && !here)
             continue;
         pfind::Target t{};
@@ -2012,7 +2012,7 @@ void on_overlay(void*, int, void*)
             H->overlay_text((int)sc[0] - 4, (int)sc[1] - 10, 0xFFFF4040, "+");
     }
     for (auto& [id, r] : g_remotes) {
-        if (!r.puppet || !av)
+        if (!r.puppet || !av || !r.puppet_adapter || (creature_puppet(r.puppet_adapter) && !puppet_now(r)))
             continue;
         if (cocoon::active(id))
             continue;
@@ -2244,11 +2244,10 @@ static void join_apart_tick(double now)
     }
     if (!av || decided || !g_join_apart_fix || now - av_since > 30.0)
         return;
-    auto it = g_remotes.find(0);
-    if (it == g_remotes.end() || !it->second.puppet || !creature_puppet(it->second.puppet_adapter) ||
-        !game::creature_listed(it->second.puppet))
+    void* partner = creature_puppet_live(0);
+    if (!partner)
         return;
-    net::Vec3 a = game::position(av), b = game::position(it->second.puppet);
+    net::Vec3 a = game::position(av), b = game::position(partner);
     float rb = drive::speed(b);
     if (rb < 1.f)
         return;

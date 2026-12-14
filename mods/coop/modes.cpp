@@ -85,51 +85,9 @@ static void creature_fill(void* av, net::PlayerState& st)
         st.body = game::scale(av); // BUG-0733; BUG-1254: the captain's size in an adventure
 }
 
-// BUG-0507: a guest crashed in drive_puppet -> creature_drive -> walk_place -> set_speed on a puppet whose
-// memory was another object's (a cModelObject vtable at +0xC0): the game had freed the partner's puppet and
-// the Creature adapter had no liveness check (Cell and Space have one), so coop.cpp's puppet_now() and
-// drive_puppet() kept driving the raw pointer. Now a puppet is alive only while the
-// game's object list still holds it as a live creature (noun 0x18EB45E, +0x21 not set) with the serial
-// (cGameData::mID +0x24) it had when we made it: a freed puppet, or its memory reused by a new creature,
-// is dropped and the partner is shown again with a new puppet. The list walk runs once per frame and
-// puppet (a cache by frame index).
-struct AliveNote {
-    uint32_t serial = 0;
-    uint64_t frame = ~0ull; // the frame of the last check that found it alive
-};
-static std::unordered_map<void*, AliveNote> g_puppet_serials;
+// BUG-0507 / BUG-1831: the adapter checks the creature list. The Remote keeps the
+// serial captured at spawn, so a later occupant of the same address never inherits it.
 uint32_t g_puppets_gone_alive = 0; // tests: creature puppets found freed by the game (coop.status)
-
-static void puppet_alive_note(void* p)
-{
-    if (g_puppet_serials.size() > 64) // (forgotten puppets of old worlds)
-        g_puppet_serials.clear();
-    g_puppet_serials[p] = AliveNote{game::object_serial(p), ~0ull};
-}
-
-static bool creature_alive(void* p)
-{
-    if (!p)
-        return true;
-    uint64_t f = g_host_for_modes ? g_host_for_modes->frame_index() : 0;
-    auto it = g_puppet_serials.find(p);
-    // checked this frame (BUG-0795: not when game::listed answers, which sees a destroy inside the frame too)
-    if (it != g_puppet_serials.end() && it->second.frame == f && f && !game::listed_exact())
-        return true;
-    bool ok = game::creature_listed(p) && (it == g_puppet_serials.end() || !it->second.serial ||
-                                           game::object_serial(p) == it->second.serial);
-    if (!ok) {
-        if (it != g_puppet_serials.end())
-            g_puppet_serials.erase(it);
-        g_puppets_gone_alive++;
-        game::puppet_unregister(p); // (a new creature at this address is no puppet of ours)
-        creature_hp::forget_puppet(p);
-        return false;
-    }
-    if (it != g_puppet_serials.end())
-        it->second.frame = f;
-    return true;
-}
 
 static void* creature_spawn(const net::PlayerState& s, void* av)
 {
@@ -155,7 +113,6 @@ static void* creature_spawn(const net::PlayerState& s, void* av)
     game::puppet_register(p);
     game::teleport(p, s.pos, s.rot);
     game::set_scale(p, game::scale(p) * 1.15f);
-    puppet_alive_note(p);
     return p;
 }
 
@@ -453,7 +410,6 @@ static void creature_drive(void* p, const net::PlayerState& s_in, drive::State& 
 static void creature_despawn(void* p)
 {
     game::air_hold(p, false);
-    g_puppet_serials.erase(p);
     creature_hp::forget_puppet(p);
     game::destroy_creature(p);
 }
@@ -520,7 +476,6 @@ static void* scenario_spawn(const net::PlayerState& s, void* av)
     game::teleport(p, s.pos, s.rot);
     float want = adventure::captain_puppet_scale(s.body, game::scale(av), g_captain_scale_fix);
     game::set_scale(p, want);
-    puppet_alive_note(p);
     if (g_host_for_modes)
         g_host_for_modes->log(g_mod_for_modes, SK_INFO, "adventure: the partner (its captain %08X there) shown as %s, in the avatar's herd, "
                               "size %.2f (%s)", s.species, cap ? "its own captain" : "this game's captain",
@@ -2072,9 +2027,9 @@ static const Adapter kAdapters[] = {
     {"Tribe", kTribe, nullptr, false, rts_local, rts_fill, rts_spawn, rts_drive, rts_despawn, rts_tag},
     {"Civilization", kCiv, nullptr, false, rts_local, rts_fill, rts_spawn, rts_drive, rts_despawn, rts_tag},
     {"Cell", kCell, nullptr, false, cell_local, cell_fill, cell_spawn, cell_drive, cell_despawn, cell_tag, cell_alive, true},
-    {"Creature", kCreature, nullptr, false, creature_local, creature_fill, creature_spawn, creature_drive, creature_despawn, creature_tag, creature_alive},
+    {"Creature", kCreature, nullptr, false, creature_local, creature_fill, creature_spawn, creature_drive, creature_despawn, creature_tag, game::creature_listed},
     // adventures are not saves: every player starts the same adventure, puppets meet inside it
-    {"Adventure", kScenario, adventure_place, true, scenario_local, creature_fill, scenario_spawn, scenario_drive, creature_despawn, creature_tag, creature_alive},
+    {"Adventure", kScenario, adventure_place, true, scenario_local, creature_fill, scenario_spawn, scenario_drive, creature_despawn, creature_tag, game::creature_listed},
     {"Space", kSpace, space_place, false, space_local, space_fill, space_spawn, space_drive, space_despawn, space_tag, space_alive},
 };
 

@@ -488,7 +488,7 @@ int c_npc(void*, int argc, const char* const* argv, SkOut* out)
             t = npc::debug_proxy_creature((uint16_t)atoi(argv[2] + 1));
         else if (!strcmp(argv[2], "puppet")) {
             for (auto& [id, r] : g_remotes)
-                if (r.puppet && creature_puppet(r.puppet_adapter))
+                if (creature_puppet(r.puppet_adapter) && puppet_now(r))
                     t = r.puppet;
         } else
             t = (void*)strtoul(argv[2], nullptr, 16);
@@ -1325,11 +1325,30 @@ void register_commands_core()
                    nullptr, MT);
     H->command_add(M, "coop.framefix", "coop.framefix [0|1] - forget a torn-down world's puppets before the frame's messages (tests: 0 = the old order, BUG-0091)",
                    c_framefix, nullptr, MT);
-    H->command_add(M, "coop.puppet", "coop.puppet hold on|off | respawn [s] | gamekill | hunger [v] | ownhunger <v> - tests: the remote players' puppets are not moved (a seeded failure for coop_mode.py, BUG-0251); respawn: removed now, shown again next frame or after s seconds (BUG-0453); gamekill: the game destroys the Creature puppets behind the mod's back (BUG-0507)",
+    H->command_add(M, "coop.puppet", "coop.puppet hold on|off | respawn [s] | identity | gamekill | hunger [v] | ownhunger <v> - tests: the remote players' puppets are not moved (a seeded failure for coop_mode.py, BUG-0251); respawn: removed now, shown again next frame or after s seconds (BUG-0453); gamekill: the game destroys the Creature puppets behind the mod's back (BUG-0507)",
                    [](void*, int argc, const char* const* argv, SkOut* out) {
+                       if (argc > 1 && !strcmp(argv[1], "identity")) {
+                           // BUG-1831: simulate address reuse in a copy of the binding. The avatar is another
+                           // live creature with a different serial. Never modify or destroy either game object.
+                           void* av = game::avatar();
+                           if (av && game::creature_listed(av))
+                               for (auto& [id, r] : g_remotes) {
+                                   if (!creature_puppet(r.puppet_adapter) || !puppet_now(r) ||
+                                       game::object_serial(av) == game::object_serial(r.puppet))
+                                       continue;
+                                   Remote stale = r;
+                                   stale.puppet = av;
+                                   bool first = puppet_now(stale) != nullptr;
+                                   bool second = puppet_now(stale) != nullptr;
+                                   SAY("puppet %u replacement=%d repeat=%d original=%d\n", id, (int)first, (int)second,
+                                       (int)(puppet_now(r) == r.puppet));
+                                   return 0;
+                               }
+                           return 1;
+                       }
                        if (argc > 2 && !strcmp(argv[1], "speedset")) { // tests (BUG-0788): SetDesiredSpeed on each Creature
                            for (auto& [id, r] : g_remotes) { // puppet now, and +0x1E0 read right after it (same frame)
-                               if (!r.puppet || !creature_puppet(r.puppet_adapter) || !game::creature_listed(r.puppet))
+                               if (!creature_puppet(r.puppet_adapter) || !puppet_now(r))
                                    continue;
                                uint8_t* sp = (uint8_t*)r.puppet + game::kSpatialOff;
                                float before = *(float*)(sp + 0x1E0);
@@ -1341,7 +1360,7 @@ void register_commands_core()
                        }
                        if (argc > 1 && !strcmp(argv[1], "speed")) { // tests (BUG-0788): the game's speeds of each Creature puppet
                            for (auto& [id, r] : g_remotes) {
-                               if (!r.puppet || !creature_puppet(r.puppet_adapter) || !game::creature_listed(r.puppet))
+                               if (!creature_puppet(r.puppet_adapter) || !puppet_now(r))
                                    continue;
                                uint8_t* sp = (uint8_t*)r.puppet + game::kSpatialOff; // cLocomotiveObject
                                net::Vec3 v = game::velocity(r.puppet);
@@ -1365,7 +1384,7 @@ void register_commands_core()
                        // tests (BUG-1252): hunger [v]: each Creature puppet's food meter; with v set through the game's setter
                        if (argc > 1 && !strcmp(argv[1], "hunger")) {
                            for (auto& [id, r] : g_remotes) {
-                               if (!r.puppet || !creature_puppet(r.puppet_adapter) || !game::creature_listed(r.puppet))
+                               if (!creature_puppet(r.puppet_adapter) || !puppet_now(r))
                                    continue;
                                float before = game::hunger(r.puppet);
                                if (argc > 2)
@@ -1395,7 +1414,7 @@ void register_commands_core()
                        if (argc > 4 && !strcmp(argv[1], "gamekillfx")) {
                            int n = argc > 5 ? std::max(1, atoi(argv[5])) : 1, k = 0;
                            for (auto& [id, r] : g_remotes)
-                               if (r.puppet && creature_puppet(r.puppet_adapter) && game::creature_listed(r.puppet)) {
+                               if (creature_puppet(r.puppet_adapter) && puppet_now(r)) {
                                    net::Vec3 p = game::position(r.puppet);
                                    game::destroy_untracked(r.puppet);
                                    for (int i = 0; i < n; i++)
@@ -1410,7 +1429,7 @@ void register_commands_core()
                        if (argc > 1 && !strcmp(argv[1], "gamekill")) { // tests (BUG-0507): the game destroys
                            int n = 0; // every partner's Creature puppet behind the mod's back (as it did on a
                            for (auto& [id, r] : g_remotes) // player's PC): the mod must notice and show it again
-                               if (r.puppet && creature_puppet(r.puppet_adapter)) {
+                               if (creature_puppet(r.puppet_adapter) && puppet_now(r)) {
                                    game::destroy_untracked(r.puppet);
                                    n++;
                                }
@@ -1424,7 +1443,7 @@ void register_commands_core()
                            bool sink = !strcmp(argv[1], "sink") && argc > 2;
                            float depth = sink ? (float)atof(argv[2]) : 0, side = sink && argc > 3 ? (float)atof(argv[3]) : 0;
                            for (auto& [id, r] : g_remotes) {
-                               if (!r.puppet || !creature_puppet(r.puppet_adapter) || !game::creature_listed(r.puppet))
+                               if (!creature_puppet(r.puppet_adapter) || !puppet_now(r))
                                    continue;
                                net::Vec3 q = game::position(r.puppet);
                                float rr = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z);

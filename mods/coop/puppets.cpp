@@ -25,6 +25,30 @@ bool creature_puppet(const modes::Adapter* a)
     return a && (a == modes::for_mode(modes::kCreature) || a == modes::for_mode(modes::kScenario));
 }
 
+// BUG-1831: queries never erase the serial. A second reader must reject the same stale
+// binding, even if another partner has already spawned a new puppet at that address.
+static bool puppet_alive(const Remote& r)
+{
+    const auto* a = r.puppet_adapter;
+    if (!r.puppet || !a || (a->alive && !a->alive(r.puppet)))
+        return false;
+    return !creature_puppet(a) || game::object_serial(r.puppet) == r.puppet_serial;
+}
+
+static void forget_dead_creature(const Remote& r)
+{
+    modes::g_puppets_gone_alive++;
+    // A new puppet or proxy can already own the registration. Do not release its AI or HP.
+    for (const auto& [id, other] : g_remotes)
+        if (&other != &r && other.puppet == r.puppet && creature_puppet(other.puppet_adapter) && puppet_alive(other))
+            return;
+    int proxy = npc::proxy_id(r.puppet);
+    if (proxy >= 0 && npc::proxy((uint16_t)proxy) == r.puppet)
+        return;
+    game::puppet_unregister(r.puppet);
+    creature_hp::forget_puppet(r.puppet);
+}
+
 struct PuppetModel {
     void* puppet = nullptr;
     uint32_t mode = 0;
@@ -193,12 +217,12 @@ void despawn(Remote& r)
         clear_pass_puppet(r.puppet); // BUG-1715 (CRE-36): clear dangling pass/social hover pointers immediately
     cocoon::puppet_gone(r.id, r.puppet, r.relook); // WP-K: its cocoon ends with it (a new look: the new body goes in)
     if (r.puppet && r.puppet_adapter) {
-        if (creature_puppet(r.puppet_adapter) && !game::creature_listed(r.puppet)) {
+        if (creature_puppet(r.puppet_adapter) && !puppet_alive(r)) {
             (g_frame_fix ? g_despawns_dropped : g_despawns_unlisted)++;
             LOG("puppet of %s is gone already (%p): forgotten%s", r.name.c_str(), r.puppet,
                 g_frame_fix ? "" : ", destroyed anyway (framefix 0)");
             if (g_frame_fix)
-                game::puppet_unregister(r.puppet);
+                forget_dead_creature(r);
             else
                 r.puppet_adapter->despawn(r.puppet);
         } else
@@ -242,10 +266,10 @@ void forget_puppets() // world changed or the local player left it (editor, load
             game::puppet_unregister(r.puppet);
             if (g_lifecycle_fix)
                 creature_hp::forget_puppet(r.puppet); // BUG-1055: no reported health kept for this address
-            if (r.puppet_adapter == creature && game::creature_listed(r.puppet)) {
+            if (r.puppet_adapter == creature && puppet_alive(r)) {
                 g_strays.push_back({r.puppet, game::herd_of(r.puppet), game::species_instance(r.puppet), r.puppet_world,
                                     H->time_seconds()});
-                g_stray_serials.push_back(game::object_serial(r.puppet)); // BUG-1714 (CRE-32)
+                g_stray_serials.push_back(r.puppet_serial); // BUG-1714 (CRE-32)
             }
         }
         r.puppet = nullptr;
@@ -316,8 +340,7 @@ void* creature_puppet_live(uint8_t id)
     auto it = g_remotes.find(id);
     if (it == g_remotes.end() || !it->second.puppet || !creature_puppet(it->second.puppet_adapter))
         return nullptr;
-    void* p = puppet_now(it->second);
-    return p && game::creature_listed(p) ? p : nullptr;
+    return puppet_now(it->second);
 }
 
 // ---- BUG-0913: a partner's creature does not block the way nor take the attack click while friendly fire is off ----
@@ -490,9 +513,9 @@ bool SK_CDECL h_HoverFilter(void** hit)
 
 void* puppet_now(const Remote& r)
 {
-    if (!r.puppet || !r.puppet_adapter)
-        return r.puppet;
-    if (!frame_world_now() || (r.puppet_adapter->alive && !r.puppet_adapter->alive(r.puppet))) {
+    if (!r.puppet)
+        return nullptr;
+    if (!frame_world_now() || !puppet_alive(r)) {
         g_puppet_refused++;
         return nullptr;
     }
@@ -908,7 +931,7 @@ static bool cocoon_held(Remote& r, const net::PlayerState& s, double now)
         r.puppet_adapter != g_adapter || !creature_puppet(r.puppet_adapter) || r.puppet_world != g_world || !g_world ||
         s.world != g_world || (s.flags & net::PF_DEAD) || r.buf.age(now) >= 5.0)
         return false;
-    if (!game::creature_listed(r.puppet))
+    if (!puppet_alive(r))
         return false; // (freed behind our back: the usual path below shows it again)
     if (!cocoon::editing(r.id, r.puppet, now))
         return false;
@@ -946,7 +969,9 @@ void drive_puppet(Remote& r, double now)
     if (r.puppet && !visible) // why a partner disappears (docs/stability/cell.md)
         LOG("%s hidden: flags=0x%X age=%.1f same_place=%d", r.name.c_str(), (unsigned)s.flags, r.buf.age(now),
             (int)same_place(s));
-    if (r.puppet && r.puppet_adapter && r.puppet_adapter->alive && !r.puppet_adapter->alive(r.puppet)) {
+    if (r.puppet && !puppet_alive(r)) {
+        if (creature_puppet(r.puppet_adapter))
+            forget_dead_creature(r);
         LOG("puppet of %s removed by the game itself (mode %08X, place %08X): shown again", r.name.c_str(), g_mode,
             g_world);
         // BUG-1714 (CRE-20) & BUG-1715 (CRE-36): notify cocoon (releasing hold_pose) and clear pass arrays BEFORE nulling r.puppet
@@ -987,6 +1012,7 @@ void drive_puppet(Remote& r, double now)
         }
         g_fail_feed_at.erase(r.id);
         r.puppet_adapter = g_adapter;
+        r.puppet_serial = creature_puppet(g_adapter) ? game::object_serial(r.puppet) : 0;
         r.puppet_world = g_world;
         record_puppet_model(r);
         r.drv = drive::State{};
@@ -1111,7 +1137,7 @@ void monitor_frame_start(double now)
     for (auto& [id, r] : g_remotes) {
         r.drawn_at = -1;
         void* p = r.echo ? nullptr : puppet_now(r);
-        if (!p || (creature_puppet(r.puppet_adapter) && !game::creature_listed(p)))
+        if (!p)
             continue;
         r.drawn_st = net::PlayerState{};
         r.puppet_adapter->fill(p, r.drawn_st);
@@ -1380,7 +1406,7 @@ static std::string monitor_partner_fields(uint8_t id, const Remote& r, double no
         out += b;
     }
     bool creature = drawn && creature_puppet(r.puppet_adapter) && g_mode == modes::kCreature;
-    out += agl_field(id, creature ? r.puppet : nullptr, creature ? &r.drawn_st.pos : nullptr);
+    out += agl_field(id, creature ? puppet_now(r) : nullptr, creature ? &r.drawn_st.pos : nullptr);
     if (creature && r.drawn_st.max_health > 0) { // read from the puppet (BUG-0373: the partner's health)
         snprintf(b, sizeof b, " puppet_hp=%.0f/%.0f", r.drawn_st.health, r.drawn_st.max_health);
         out += b;
@@ -1563,10 +1589,8 @@ void on_anim(void* creature, uint32_t anim, int block, bool disable_blend, bool 
         g_sess.send_event(net::MSG_ANIM, w);
     }
     if (g_echo && frame_world_now()) { // loopback test: replay on the echo puppet
-        auto it = g_remotes.find(200);
-        if (it != g_remotes.end() && it->second.puppet && creature_puppet(it->second.puppet_adapter) &&
-            game::creature_listed(it->second.puppet))
-            game::play_animation(it->second.puppet, anim, block, disable_blend);
+        if (void* echo = creature_puppet_live(200))
+            game::play_animation(echo, anim, block, disable_blend);
     }
 }
 
@@ -1620,7 +1644,9 @@ void on_remote_anim(const net::AnimEvent& ev)
     auto it = g_remotes.find(ev.id);
     if (it == g_remotes.end() || !it->second.puppet)
         return;
-    if (g_frame_fix && (it->second.puppet_world != g_world || game::is_destroyed(it->second.puppet))) {
+    // Do not read the destroyed byte through a raw pointer. The creature list check below
+    // verifies both liveness and type before the serial or animation data is read.
+    if (g_frame_fix && it->second.puppet_world != g_world) {
         g_anims_dropped++;
         return;
     }
@@ -1632,7 +1658,7 @@ void on_remote_anim(const net::AnimEvent& ev)
         g_anims_not_creature++;
         return;
     }
-    if (creature_puppet(it->second.puppet_adapter) && !game::creature_listed(it->second.puppet)) {
+    if (creature_puppet(it->second.puppet_adapter) && !puppet_alive(it->second)) {
         if (g_frame_fix) { // freed by a teardown the mod has not seen yet (BUG-0091)
             g_anims_dropped++;
             return;

@@ -64,6 +64,10 @@ def main():
     ck(ok, f'the host\'s creature is shown on the guest ({txt})')
     if not ok:
         return ck.result()
+    # BUG-1831: a stale binding pointing at another live creature must fail every lookup.
+    identity = guest.call('coop.puppet identity')['out'].strip()
+    ck('replacement=0 repeat=0 original=1' in identity,
+       f'two lookups reject a different creature and keep the original puppet ({identity})')
     # 1. device Resets on the guest (fullscreen on and off)
     for i in range(2):
         keys(guest, False)

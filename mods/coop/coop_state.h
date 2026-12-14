@@ -125,6 +125,7 @@ struct Remote {
     void* puppet = nullptr;
     drive::State drv;
     const modes::Adapter* puppet_adapter = nullptr; // adapter that created `puppet`
+    uint32_t puppet_serial = 0; // BUG-1831: Creature/Adventure identity belongs to this remote, not its address
     uint32_t puppet_world = 0; // the place `puppet` was made in
     bool echo = false; // local loopback test remote
     bool silent_said = false; // BUG-0513: "is not responding" was told
