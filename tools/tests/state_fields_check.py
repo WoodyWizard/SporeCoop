@@ -30,7 +30,7 @@ FIELDS = {
         'species': (A, 'session_glue.cpp', r'\.species'),  # the host's evolution in place reads the guest's species
         'mode': (A, 'coop.cpp', r'\.mode\b'),
         'world': (A, 'coop.cpp', r'\.world\b'),
-        'scale': (A, 'modes.cpp', r's_in\.scale / own'),  # Cell: the sender's world scale (BUG-0519)
+        'scale': (A, 'modes.cpp', r'cell_logic::partner_scale_k\(s_in\.scale,'),  # Cell: the sender's world scale (BUG-0519)
         'agl': (A, 'modes.cpp', r'agl'),
         'body': (A, 'modes.cpp', r'puppet_body\(p, s_in\)'),  # BUG-0733: the puppet's size (Creature)
     },
