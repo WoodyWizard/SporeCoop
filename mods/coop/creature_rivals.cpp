@@ -34,6 +34,7 @@
 #include "sporekit_game.hpp"
 #include "store.h"
 #include "wire/rivals_faction.h"
+#include "world.h"
 
 namespace creations {
 bool part_prop_bytes(uint32_t id, uint32_t group, std::vector<uint8_t>& out);
@@ -215,6 +216,8 @@ static uint32_t g_save_strips = 0;
 static std::map<uint32_t, std::string> g_species_names;
 static bool g_race_end_handled = false;
 static bool g_auto_transition_sent = false;
+static bool g_transition_pending = false;
+static double g_transition_retry_at = 0.0;
 static bool g_stage_ready_notified = false;
 static game::LiveRef g_notified_nest_herd;
 static uint32_t g_notified_nest_epoch = 0;
@@ -318,6 +321,8 @@ static void reset_state()
     g_next_assign_scan = g_next_assign_tx = g_next_rel_sync = g_next_prog_tx = g_next_map_sync = g_next_hostility_sync = 0.0;
     g_race_end_handled = false;
     g_auto_transition_sent = false;
+    g_transition_pending = false;
+    g_transition_retry_at = 0.0;
     g_stage_ready_notified = false;
     g_notified_nest_herd = {};
     g_notified_nest_epoch = 0;
@@ -2459,6 +2464,10 @@ static void guest_guard_starter_species(double now)
     void* av = game::avatar();
     if (!av)
         return;
+    // BUG-1848: Wait until own_progress has synced Guest's real brain level from Host before
+    // treating the loaded world as a Brain 0 starter state.
+    if (!own_progress::guest_synced())
+        return;
     if (game::brain_level() > 0) {
         g_starter_checked_epoch = epoch; // Already evolved past brain level 0: never interfere
         return;
@@ -2476,9 +2485,12 @@ static void guest_guard_starter_species(double now)
         return;
 
     // Never overwrite a creature the player explicitly chose in F9 / coop.creations choose,
+    // a creature already recorded for this world in worlds.ini (BUG-1848),
     // nor a guest already playing the host/world species.
     creations::Option cur_opt = creations::mine(creations::kCreature);
-    if (creations::explicitly_chosen(creations::kCreature) || cur_opt.from_host) {
+    uint32_t cur_w = modes::current_world();
+    if (creations::explicitly_chosen(creations::kCreature) || cur_opt.from_host ||
+        (cur_w != 0 && creations::world_record(creations::kCreature, cur_w) != 0)) {
         g_starter_checked_epoch = epoch;
         return;
     }
@@ -2508,8 +2520,8 @@ static void guest_guard_starter_species(double now)
         return;
 
     // Auto-inherited creation exceeds starting Creature-stage tier (e.g. Civ-armored 20-26 HP outfit).
-    // Fall back to the world's starting species without calling species_by_key() on EditorSaves.package.
-    creations::choose(creations::kCreature, creations::Key{});
+    // Fall back to the world's starting species for this session only (BUG-1848: never overwrite global choices.ini).
+    creations::reset_session_choice(creations::kCreature);
     g_starter_guards++;
     if (H && M)
         H->log(M, SK_INFO,
@@ -3402,8 +3414,23 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
 // ---------------- R3 Native Creature -> Tribe Transition ----------------
 static void native_transition_task(void*)
 {
-    if (!game::in_creature_stage() || !game::avatar()) {
+    double now = H ? H->time_seconds() : 0.0;
+    void* av = game::in_creature_stage() ? game::avatar() : nullptr;
+    if (!av) {
         g_auto_transition_sent = false; // EARLY-14: allow retry once host returns from editor / has avatar
+        return;
+    }
+    // BUG-1851: Never force native Tribe transition while saving, playing a cinematic, swapping avatar, or dead.
+    if (world::save_busy() || world::cinematic_playing() || creations::avatar_swap_settling(now) ||
+        game::is_dead(av)) {
+        g_auto_transition_sent = false;
+        g_transition_pending = true; // clean re-arming from tick() once clear
+        g_transition_retry_at = now + 0.5;
+        if (H && M)
+            H->log(M, SK_INFO,
+                   "creature_rivals: deferred native Creature -> Tribe transition (save=%d cine=%d swap=%d dead=%d, BUG-1851)",
+                   (int)world::save_busy(), (int)world::cinematic_playing(),
+                   (int)creations::avatar_swap_settling(now), (int)game::is_dead(av));
         return;
     }
     void* st = a_StrategyGet ? cdecl_call<void*>(a_StrategyGet) : nullptr;
@@ -3411,11 +3438,30 @@ static void native_transition_task(void*)
         g_auto_transition_sent = false;
         return;
     }
+    // BUG-1851: If Guest won the Creature race while Host is still at Brain 0-3, bump Host's brain level
+    // and evolution bar cleanly to Brain 4 before calling a_StageEndAdvance so cCreatureGame/cPlayer are prepared.
+    if (game::brain_level() < kMaxBrainLevel) {
+        float target_bar = 500.0f;
+        if (void* nm = game::noun_manager(); nm && readable((uint8_t*)nm + 0x74, 4)) {
+            void* pl = field<void*>(nm, 0x74);
+            if (pl && readable((uint8_t*)pl + 0x10F4, 4)) {
+                float need = field<float>(pl, 0x10F4);
+                if (std::isfinite(need) && need >= 100.0f && need <= 100000.0f)
+                    target_bar = need;
+            }
+        }
+        float cur_bar = game::evolution_bar();
+        if (!std::isfinite(cur_bar) || cur_bar < target_bar)
+            game::set_evolution_bar(target_bar);
+        game::set_brain_level(kMaxBrainLevel);
+        if (H && M)
+            H->log(M, SK_INFO,
+                   "creature_rivals: bumped Host brain level to %d (bar %.0f) before native Tribe transition (BUG-1851)",
+                   kMaxBrainLevel, target_bar);
+    }
     // Verified sequence from Timeline Advance button (0x00D2C703, button 0x06455B55)
     field<uint8_t>(st, 0xDE) = 1;
-    void* av = game::avatar();
-    if (av)
-        game::set_health(av, game::max_health(av));
+    game::set_health(av, game::max_health(av));
     if (a_ConsequenceTrait) {
         uint32_t trait = cdecl_call<uint32_t>(a_ConsequenceTrait);
         if (void* nm = game::noun_manager(); nm && readable((uint8_t*)nm + 0x74, 4)) {
@@ -3440,8 +3486,11 @@ static void native_transition_task(void*)
     }
     if (!msg_sent) {
         g_auto_transition_sent = false;
+        g_transition_pending = true;
+        g_transition_retry_at = now + 0.5;
         return;
     }
+    g_transition_pending = false;
     g_auto_transition_sent = true;
     g_transitions_triggered++;
     if (H && M)
@@ -3452,6 +3501,8 @@ bool trigger_native_tribe_transition()
 {
     if (!g_creature_rivals_fix || !is_host() || !game::in_creature_stage() || !game::avatar())
         return false;
+    g_transition_pending = true;
+    g_transition_retry_at = 0.0;
     H->run_outside_frame(native_transition_task, nullptr);
     return true;
 }
@@ -3621,6 +3672,7 @@ void tick(double now)
         if (race.winner == 255 || race.stage != rivals::Stage::Creature) {
             g_race_end_handled = false;
             g_auto_transition_sent = false;
+            g_transition_pending = false;
             g_stage_ready_notified = false;
         } else if (g_race_end_handled && race.stage_finished && !race.catchup_active && !draft.active &&
                    !g_stage_ready_notified) {
@@ -3628,6 +3680,15 @@ void tick(double now)
             if (C.feed)
                 C.feed(ru() ? "Гонка и драфт завершены! Перейдите в этап Племя (F9 -> Соперники), когда будете готовы."
                             : "Race and draft finished! Advance to Tribal Stage (F9 -> Rivals) when ready.");
+        }
+        // BUG-1851: Cleanly re-arm a deferred native Tribe transition once save/cinematic/swap/death settles.
+        if (g_transition_pending && !g_auto_transition_sent && now >= g_transition_retry_at) {
+            void* av = game::avatar();
+            if (av && !world::save_busy() && !world::cinematic_playing() &&
+                !creations::avatar_swap_settling(now) && !game::is_dead(av)) {
+                g_transition_retry_at = now + 0.5;
+                H->run_outside_frame(native_transition_task, nullptr);
+            }
         }
     } else if (is_guest()) {
         // Guard against auto-spawning as a Civ-armored / outfitted creature at brain level 0 (BUG-1583)

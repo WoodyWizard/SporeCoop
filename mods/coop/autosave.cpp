@@ -8,9 +8,11 @@
 #include "i18n.h"
 #include "fixes.h"
 #include "game.h"
+#include "net/protocol.h"
 #include "settings.h"
 #include "stage_epoch.h"
 #include "store.h"
+#include "tribe.h"
 #include "world.h"
 
 namespace autosave {
@@ -33,6 +35,9 @@ static double g_test_interval;  // tests (coop.autosave interval <s>): instead o
 static bool g_task;             // a try runs outside the frame
 static std::string g_last_why;
 static uint32_t g_by_why[3];    // timer, milestone, (unused)
+static constexpr double kCrisisDeferSec = 45.0; // BUG-1854: defer autosave during Tribal crisis
+static double g_crisis_defer_until = 0.0;
+static std::string g_crisis_reason;
 
 static bool hosting() { return S && S->role() == net::Role::Host && S->connected(); }
 
@@ -55,6 +60,18 @@ static void try_task(void*)
         g_clock.tried(now, false, pwhy);
         return;
     }
+    // BUG-1854: never overwrite the host's save mid-crisis in Tribe stage (defer 45 s)
+    if (now < g_crisis_defer_until) {
+        g_clock.tried(now, false, g_crisis_reason.empty() ? "tribal crisis defer" : g_crisis_reason.c_str());
+        return;
+    }
+    if (const char* crisis = tribe::autosave_crisis_reason()) {
+        g_crisis_defer_until = now + kCrisisDeferSec;
+        g_crisis_reason = crisis;
+        g_clock.tried(now, false, crisis);
+        H->log(M, SK_INFO, "autosave: deferred %.0f s (%s): %s (BUG-1854)", kCrisisDeferSec, why.c_str(), crisis);
+        return;
+    }
     std::string err;
     bool ok = world::save_game(err);
     g_clock.tried(now, ok, err);
@@ -62,6 +79,14 @@ static void try_task(void*)
         g_last_why = why;
         g_by_why[why == "timer" ? 0 : 1]++;
         H->log(M, SK_INFO, "autosave: the host's game saves (%s)", why.c_str());
+        std::string msg = i18n::tr("Autosave completed", "Автосохранение выполнено");
+        if (g_feed)
+            g_feed(msg);
+        if (S && S->connected() && S->role() == net::Role::Host) {
+            net::Writer w;
+            w.str8(msg);
+            S->broadcast_reliable(net::MSG_NOTICE, w);
+        }
     } else if (g_clock.refused % 12 == 1)
         H->log(M, SK_INFO, "autosave: not now (%s): %s", why.c_str(), err.c_str());
 }
@@ -83,12 +108,16 @@ void tick()
             g_clock.stop();
         g_world.clear();
         g_stage = -1;
+        g_crisis_defer_until = 0.0;
+        g_crisis_reason.clear();
         return;
     }
     if (g_clock.started < 0 || w != g_world) { // hosting this world from now on
         g_world = w;
         g_clock.start(now);
         g_stage = -1;
+        g_crisis_defer_until = 0.0;
+        g_crisis_reason.clear();
     }
     int st = stage_epoch::index_of(game::mode_id());
     if (st >= 0) {
@@ -106,6 +135,18 @@ void tick()
                        : world::share_pause_block_reason();
     if (wait) {
         g_clock.tried(now, false, wait);
+        return;
+    }
+    // BUG-1854: defer autosave by 45 s during Tribal crises (gameover, active combat, recent damage, low hut/pop)
+    if (now < g_crisis_defer_until) {
+        g_clock.tried(now, false, g_crisis_reason.empty() ? "tribal crisis defer" : g_crisis_reason.c_str());
+        return;
+    }
+    if (const char* crisis = tribe::autosave_crisis_reason()) {
+        g_crisis_defer_until = now + kCrisisDeferSec;
+        g_crisis_reason = crisis;
+        g_clock.tried(now, false, crisis);
+        H->log(M, SK_INFO, "autosave: deferred %.0f s (%s) (BUG-1854)", kCrisisDeferSec, crisis);
         return;
     }
     g_task = true;

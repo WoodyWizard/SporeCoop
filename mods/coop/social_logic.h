@@ -246,8 +246,8 @@ inline const char* social_kind_name(uint32_t key)
 {
     switch (key) {
     case 1: return "Sing";
-    case 2: return "Charm";
-    case 3: return "Dance";
+    case 2: return "Dance";
+    case 3: return "Charm";
     case 4: return "Pose";
     default: return "";
     }
@@ -277,6 +277,31 @@ inline void encode_progress_bytes(float score, float needed, bool won, uint8_t& 
 inline bool sane_result_dna(float dna)
 {
     return std::isfinite(dna) && dna >= 0.f && dna < 10000.f;
+}
+
+// BUG-1841: Effective open social meter NPC after pending queue tasks execute (op 0 = open, op 3 = close).
+template <typename Task>
+inline int meter_effective_npc(int current_npc, const std::vector<Task>& tasks)
+{
+    int cur = current_npc;
+    for (const auto& t : tasks) {
+        if (t.op == 0)
+            cur = t.npc;
+        else if (t.op == 3)
+            cur = -1;
+    }
+    return cur;
+}
+
+// BUG-1845: In Together mode, a Guest playing a different species from Host must not recruit Host's own
+// avatar_herd / species family members (even though GetRelationship returns 6 for Host's own species).
+inline bool together_guest_can_recruit_target(bool guest_same_species_as_host, bool target_is_host_herd,
+                                              bool target_is_host_species, bool target_is_guest_species,
+                                              int target_rel)
+{
+    if (!guest_same_species_as_host && (target_is_host_herd || target_is_host_species))
+        return false;
+    return (target_rel == 6) || (guest_same_species_as_host && target_is_host_species) || target_is_guest_species;
 }
 
 } // namespace social_logic

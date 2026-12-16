@@ -37,6 +37,8 @@ void on_world_change();
 // C2 (BUG-1141): the stage's root object for world_id.h (null outside the stage)
 const void* world_anchor();
 void before_save(); // host: the co-op epic leaves before the game saves (BUG-0121)
+// BUG-1854: non-null reason if Tribal stage is mid-crisis (defeat/combat/recent damage/low hut HP/low pop+food)
+const char* autosave_crisis_reason();
 std::string status();
 std::vector<syncdbg::Entry> sync_entries(); // coop.sync (tests)
 std::string list();

@@ -737,14 +737,22 @@ bool g_editor_own_pause_fix = true;
 COOP_FIX("core.editor_own_pause", "BUG-0576", g_editor_own_pause_fix,
          "core: a vote's editor the game requested from a paused game (end of Tribe) does not wait for that pause");
 constexpr uint32_t kEditorPauseReason = 0x4BF38A6u;
-unsigned g_req_own_busy = 0;     // busy::kPaused / kInputLock the game had when it submitted the held request
+constexpr uint32_t kCine1PauseReason  = 0x4BF38A5u;
+constexpr uint32_t kCine2PauseReason  = 0x0600C4AEu;
+constexpr uint32_t kModalPauseReason  = 0x4BF38A7u;
+unsigned g_req_own_busy = 0;     // busy::kPaused / kInputLock (/ kCinematic for stage-end) at held request submit
+bool g_req_own_stage_end = false; // BUG-1851: held request is a stage-end transition editor
 unsigned g_submits_own_pause;    // tests: held editor requests that went on under the game's own pause
 bool g_own_told = false;         // the held request's own pause was logged
-int editor_pause_count()
+int pause_reason_count(uint32_t reason)
 {
     uintptr_t get = H->sym("Simulator::cGameTimeManager::Get"), cnt = H->sym("Simulator::cGameTimeManager::GetPauseCount");
     void* tm = get ? skg::cdecl_call<void*>(get) : nullptr;
-    return tm && cnt ? skg::thiscall<int>(cnt, tm, kEditorPauseReason) : -1;
+    return tm && cnt ? skg::thiscall<int>(cnt, tm, reason) : -1;
+}
+int editor_pause_count()
+{
+    return pause_reason_count(kEditorPauseReason);
 }
 // the busy bits that are the held request's own (masked out at the gate)
 unsigned req_own_bits()
@@ -752,8 +760,20 @@ unsigned req_own_bits()
     if (!g_editor_own_pause_fix)
         return 0;
     unsigned own = g_req_own_busy & busy::kInputLock;
-    if ((g_req_own_busy & busy::kPaused) && editor_pause_count() != 0) // -1: no symbol, trust the snapshot
-        own |= busy::kPaused;
+    if (g_req_own_stage_end)
+        own |= g_req_own_busy & busy::kCinematic;
+    if (g_req_own_busy & busy::kPaused) {
+        int ed = editor_pause_count();
+        if (ed != 0) { // -1: no symbol, trust the snapshot
+            own |= busy::kPaused;
+        } else if (g_req_own_stage_end) {
+            // BUG-1851: stage-end transitions submit after fading to black under cinematic/modal pause reasons.
+            if (pause_reason_count(kCine1PauseReason) != 0 ||
+                pause_reason_count(kCine2PauseReason) != 0 ||
+                pause_reason_count(kModalPauseReason) != 0)
+                own |= busy::kPaused;
+        }
+    }
     return own;
 }
 double g_editor_left_at = -100;  // the game came back from an editor into a stage
@@ -818,6 +838,7 @@ void submit_tick(double now)
     void* req = g_submit_later;
     if (req_own_bits() & (game_busy() & busy::kEditorGate))
         g_submits_own_pause++;
+    g_req_own_stage_end = false;
     g_submit_later = nullptr;
     g_submit_wait = {};
     g_submit_busy_told = false;
@@ -1059,8 +1080,11 @@ bool SK_CDECL h_Submit(void* req)
         g_submits_repeated++;
         return false;
     }
-    if (!g_vote_bypass && req) // BUG-0576: what the game itself had paused or locked when it asked for the editor
-        g_req_own_busy = game_busy() & (busy::kPaused | busy::kInputLock);
+    if (!g_vote_bypass && req) { // BUG-0576 / BUG-1851: what the game itself had active when it asked for the editor
+        g_req_own_stage_end = req_stage_end;
+        unsigned own_mask = busy::kPaused | busy::kInputLock | (req_stage_end ? busy::kCinematic : 0u);
+        g_req_own_busy = game_busy() & own_mask;
+    }
     if (req && mode == modes::kCell && g_sess.connected())
         cellsync::dna_note(g_vote_bypass ? "at the editor request (after the vote)" : "at the editor request");
     if (!g_vote_bypass && req && g_sess.connected() &&
@@ -1148,6 +1172,13 @@ bool SK_CDECL h_Submit(void* req)
                               "Соперники: дождитесь окончания таймера догоняния перед переходом на следующий этап"));
             }
             return false;
+        } else if (rivals_stage && req_stage_end && mode == modes::kCreature && g_sess.role() == net::Role::Host &&
+                   !g_vote.active && rivals::race_state().stage_finished &&
+                   !rivals::is_catchup_active() && !rivals::draft_state().active) {
+            // BUG-1851: Creature Rivals race/catch-up/draft already finished; skip the redundant 60 s
+            // post-fade-to-black stage-end vote so the Tribe editor opens immediately.
+            LOG("evolution: Creature Rivals stage_finished (no catch-up/draft): host stage-end editor %08X opens immediately (BUG-1851)",
+                editor);
         } else if (one_host && g_sess.role() == net::Role::Host) {
             LOG("evolution: creature.mode host: the host's editor opens at once, every player gets the result");
             notice(g_name + i18n::tr(" evolves the creature of everybody"), -1);

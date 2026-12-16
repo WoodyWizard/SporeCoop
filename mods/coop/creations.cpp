@@ -10,6 +10,7 @@
 #include "space_ext.h"
 #include "space_rivals.h"
 #include "species_line_core.h"
+#include "world_name.h"
 
 namespace creations {
 
@@ -67,6 +68,7 @@ Key g_choice[kKinds];  // explicit choice ({} = default)
 // creature, and the shared save then named it: BUG-0341), and an editor's result is the host's own
 constexpr uint32_t kNoEpoch = 0xFFFFFFFFu;
 static uint32_t g_choice_epoch[kKinds] = {kNoEpoch, kNoEpoch, kNoEpoch}; // stage world of the choice (host)
+static uint32_t g_session_host_epoch[kKinds] = {kNoEpoch, kNoEpoch, kNoEpoch}; // BUG-1848: session-only starter reset epoch
 static uint32_t choice_epoch_now(int k)
 {
     return game::stage_epoch(k == 1 ? modes::kCell : k == 2 ? modes::kSpace : modes::kCreature);
@@ -1629,6 +1631,21 @@ Option mine(Kind k)
     if (g_choice_world_fix && chosen && guest && k != kUfo && g_choice[k].instance && !choice_here(k))
         chosen = false; // BUG-0638: chosen in another world: this world's default
     if (chosen && guest && k != kUfo && !g_choice[k].instance) {
+        // BUG-1848: consult per-world worlds.ini record BEFORE falling back to global choices.ini 00000000;
+        // only apply global 00000000 ("the world's own") when this world has no recorded choice (or a session-only reset is active).
+        const bool session_reset = g_session_host_epoch[k] != kNoEpoch &&
+                                   g_session_host_epoch[k] == choice_epoch_now(k);
+        if (!session_reset && g_guest_world_fix) {
+            if (uint32_t rec = world_record(k, modes::current_world())) {
+                for (auto& o : g_opts[k])
+                    if (o.key.instance == rec)
+                        return o;
+                if (const char* pn = g_diet_premades_fix
+                                         ? diet_premade_name({rec, kInfo[k].type, kInfo[k].group})
+                                         : nullptr)
+                    return {{rec, kInfo[k].type, kInfo[k].group}, pn};
+            }
+        }
         auto h = g_applied.find({0, (uint8_t)k});
         Key a = h != g_applied.end() && h->second.orig.instance ? h->second.orig
                 : k == kCreature                                ? avatar_species_key()
@@ -3925,6 +3942,8 @@ static void prebake_tick(const Key& k, double now, double seen_for, uint32_t rep
     H->run_outside_frame(prebake_task, nullptr);
 }
 
+static bool creation_exceeds_live_tier(Kind k, const Key& key, void* live_prof = nullptr);
+
 static void apply_own_avatar()
 {
     uint32_t m = game::mode_id();
@@ -3990,6 +4009,26 @@ static void apply_own_avatar()
             trace::ev("body", "own unresolved", "own creature %08X is not resolvable here (yet): the avatar stays %08X",
                       k.instance, cur.instance);
             return; // not resolvable (yet)
+        }
+        // BUG-1849: enforce Brain 0 starter tier guard on entering a fresh Creature world even when
+        // picked in Galaxy Menu or outside local EditorSaves.package.
+        if (C.sess && C.sess->role() == net::Role::Client && game::brain_level() == 0 &&
+            !g_replace_pending[kCreature]) {
+            Option mo = mine(kCreature);
+            Key check_key = mo.key.instance ? mo.key : k;
+            if (!mo.from_host && creation_exceeds_live_tier(kCreature, check_key, prof)) {
+                H->log(M, SK_INFO,
+                       "creations: blocked Brain 0 swap to high-tier creature %08X (here %08X) -> session reset (BUG-1849)",
+                       check_key.instance, k.instance);
+                reset_session_choice(kCreature);
+                if (C.feed)
+                    C.feed(i18n::tr("Creation locked: parts exceed your current stage tier (evolve at your nest)",
+                                    "Существо заблокировано: детали превышают текущий уровень этапа (эволюционируйте у гнезда)"));
+                g_swapped_avatar = av;
+                g_swapped_epoch = epoch;
+                g_swapped_key = cur;
+                return;
+            }
         }
         if (k == g_pre_key && captain::swap_waits(g_prebake_fix, g_pre_bake, now - g_pre_since)) {
             g_pre_waits++; // BUG-1237: not baked yet
@@ -4575,11 +4614,30 @@ static void late_tick(double now)
         return;
     uint32_t m = game::mode_id();
     bool stage = m == modes::kCell || m == modes::kCreature || m == modes::kTribe || m == modes::kCiv;
-    uint32_t w = stage ? modes::current_world() : 0;
+    // BUG-1849: require a real planet name (<Planet>.spo) so transient "SaveGame" / "snapshot.spo" never burns the lobby choice.
+    std::string wname = stage ? modes::current_world_name() : std::string();
+    uint32_t w = stage && world_name::is_planet(wname) ? modes::current_world() : 0;
     if (!w)
         return;
     for (int k : {(int)kCreature, (int)kCell})
         if (g_choice_unbound[k]) {
+            if (k == kCreature && m == modes::kCreature) {
+                int brain = game::brain_level();
+                if (brain < 0)
+                    continue; // BUG-1849: wait until avatar exists before evaluating Brain 0 tier guard
+                if (g_chosen[k] && g_choice[k].instance && brain == 0 &&
+                    creation_exceeds_live_tier(kCreature, g_choice[k])) {
+                    g_choice_unbound[k] = false;
+                    H->log(M, SK_INFO,
+                           "creations: lobby creature %08X blocked at Brain 0 for world %08X -> session reset (BUG-1849)",
+                           g_choice[k].instance, w);
+                    reset_session_choice(kCreature);
+                    if (C.feed)
+                        C.feed(i18n::tr("Creation locked: parts exceed your current stage tier (evolve at your nest)",
+                                        "Существо заблокировано: детали превышают текущий уровень этапа (эволюционируйте у гнезда)"));
+                    continue;
+                }
+            }
             g_choice_unbound[k] = false;
             if (g_chosen[k] && g_choice[k].instance) {
                 world_record_set(k, w, g_choice[k].instance);
@@ -4900,6 +4958,7 @@ void on_session_end()
         g_follow[k] = g_seen_own[k] = Key{};
         g_replace_inst[k] = 0;
         g_replace_pending[k] = false;
+        g_session_host_epoch[k] = kNoEpoch;
     }
     g_ps_from = g_ps_to = Key{};
     for (auto& s : g_sent_id)
@@ -4990,17 +5049,18 @@ void choose(Kind k, const Key& key)
     g_chosen[k] = true;
     g_choice[k] = key;
     g_choice_epoch[k] = choice_epoch_now(k);
+    g_session_host_epoch[k] = kNoEpoch;
     if (k == kUfo) {
         g_ufo_adopt_after_editor = false;
         g_opts_read = -100; // re-read EditorSaves immediately in case the chosen ship was just saved
     }
-    // BUG-1289: outside a world (no world name, or the galaxy menu, whose name is still the planet played before) a
-    // choice records no world: it holds for the next stage world of this session and is recorded there (late_tick)
-    g_choice_unbound[k] = g_late_fix && k != kUfo && key.instance &&
-                          (!modes::current_world() || game::mode_id() == modes::kMenu);
-    if (g_choice_world_fix && k != kUfo && key.instance && C.sess && C.sess->role() == net::Role::Client &&
-        !g_choice_unbound[k])
-        world_record_set(k, modes::current_world(), key.instance); // BUG-0638: the world it is chosen in
+    // BUG-1289 / BUG-1849: outside a real planet world (menu, load, or transient "SaveGame" / "snapshot.spo"),
+    // record no world yet; hold the choice for the next planet stage world in late_tick.
+    const bool in_planet = game::mode_id() != modes::kMenu && world_name::is_planet(modes::current_world_name());
+    g_choice_unbound[k] = g_late_fix && k != kUfo && key.instance && !in_planet;
+    if (g_choice_world_fix && k != kUfo && C.sess && C.sess->role() == net::Role::Client &&
+        !g_choice_unbound[k] && in_planet)
+        world_record_set(k, modes::current_world(), key.instance); // BUG-0638 / BUG-1848: update or clear this world's record
     if (find_paths()) {
         std::wstring v = key.instance ? std::wstring(L"0x") + std::to_wstring(0) : L"0";
         wchar_t hx[16];
@@ -5009,6 +5069,56 @@ void choose(Kind k, const Key& key)
                                    hx, (g_dir + L"\\choices.ini").c_str());
     }
     g_last_check = 0; // share now
+}
+
+void reset_session_choice(Kind k)
+{
+    if (k >= kKinds)
+        return;
+    find_paths();
+    g_replace_inst[k] = 0;
+    g_replace_pending[k] = false;
+    g_chosen[k] = true;
+    g_choice[k] = Key{};
+    g_choice_unbound[k] = false;
+    g_choice_epoch[k] = choice_epoch_now(k);
+    g_session_host_epoch[k] = choice_epoch_now(k);
+    g_last_check = 0; // share host/world species for this session only; never overwrite choices.ini
+}
+
+bool restore_world_creature(uint32_t inst)
+{
+    if (!inst || !C.sess || C.sess->role() != net::Role::Client || one_creature())
+        return false;
+    if (!world_name::is_planet(modes::current_world_name()))
+        return false;
+    uint32_t w = modes::current_world();
+    if (!w)
+        return false;
+    if (world_record(kCreature, w) != 0)
+        return false; // local worlds.ini already records a creature for this planet
+    Option cur = mine(kCreature);
+    if (!cur.from_host && cur.key.instance != 0)
+        return false; // guest already plays an own creature here
+    double now = H ? H->time_seconds() : 0.0;
+    refresh_options(now);
+    Key target{inst, kInfo[kCreature].type, kInfo[kCreature].group};
+    if (!own_option(kCreature, target)) {
+        g_opts_read = -100;
+        refresh_options(now);
+        if (!own_option(kCreature, target))
+            return false;
+    }
+    world_record_set(kCreature, w, inst);
+    g_session_host_epoch[kCreature] = kNoEpoch;
+    g_chosen[kCreature] = true;
+    g_choice[kCreature] = target;
+    g_choice_unbound[kCreature] = false;
+    g_choice_epoch[kCreature] = choice_epoch_now(kCreature);
+    g_last_check = 0;
+    if (H && M)
+        H->log(M, SK_INFO, "creations: restored host-stored creature %08X for world %08X (BUG-1848)", inst, w);
+    return true;
 }
 
 // GD-06 (BUG-1817): prevent live F9 Sporepedia hot-swapping in active Cell/Creature gameplay to creations
@@ -5033,41 +5143,53 @@ static PartSummary creation_part_summary(Kind k, const Key& key)
     auto ck = std::make_pair((int)k, key.instance);
     if (auto it = g_part_summary_cache.find(ck); it != g_part_summary_cache.end())
         return it->second;
+    std::vector<uint8_t> bem;
     if (!g_es_ok)
         g_es_ok = load_editor_saves(g_es);
     if (g_es_ok) {
-        if (const dbpf::Entry* be = g_es.find({key.instance, kBem, kInfo[k].group})) {
-            std::vector<uint8_t> bem;
-            if (g_es.read(*be, bem)) {
-                uint32_t grp = k == kCell ? kCellPartGroup : kPartGroup;
-                auto refs = model_part_refs(bem, grp);
-                if (k == kCreature && !model_part_refs(bem, 0x40636000u).empty())
-                    out.has_outfit = true;
-                for (const auto& ref : refs) {
-                    auto pk = std::make_pair(grp, ref.id);
-                    auto dit = g_part_desc_cache.find(pk);
-                    if (dit == g_part_desc_cache.end()) {
-                        std::vector<uint8_t> d;
-                        if (!part_prop_bytes(ref.id, grp, d) || d.size() > 16384)
-                            d.clear();
-                        while (g_part_desc_cache.size() >= kPartDescCacheMax)
-                            g_part_desc_cache.erase(g_part_desc_cache.begin());
-                        dit = g_part_desc_cache.emplace(pk, std::move(d)).first;
-                    }
-                    if (dit->second.empty())
-                        continue;
-                    partprops::Part p;
-                    if (!partprops::parse(dit->second.data(), dit->second.size(), ref.id, p))
-                        continue;
-                    out.ok = true;
-                    if (p.cost > 0 && p.cost != partprops::kNone)
-                        out.total_cost += p.cost;
-                    for (const auto& [aid, lv] : p.abil) {
-                        (void)aid;
-                        if (lv > out.max_abil)
-                            out.max_abil = lv;
-                    }
+        if (const dbpf::Entry* be = g_es.find({key.instance, kBem, kInfo[k].group}))
+            g_es.read(*be, bem);
+    }
+    // BUG-1849: also read .bem from any mounted game/Sporepedia package when creation lives outside EditorSaves.package.
+    if (bem.empty()) {
+        std::vector<dbpf::Record> recs;
+        if (records_from_game({key.instance, kBem, kInfo[k].group}, recs)) {
+            for (auto& r : recs) {
+                if (r.key.type == kBem && !r.data.empty()) {
+                    bem = std::move(r.data);
+                    break;
                 }
+            }
+        }
+    }
+    if (!bem.empty()) {
+        uint32_t grp = k == kCell ? kCellPartGroup : kPartGroup;
+        auto refs = model_part_refs(bem, grp);
+        if (k == kCreature && !model_part_refs(bem, 0x40636000u).empty())
+            out.has_outfit = true;
+        for (const auto& ref : refs) {
+            auto pk = std::make_pair(grp, ref.id);
+            auto dit = g_part_desc_cache.find(pk);
+            if (dit == g_part_desc_cache.end()) {
+                std::vector<uint8_t> d;
+                if (!part_prop_bytes(ref.id, grp, d) || d.size() > 16384)
+                    d.clear();
+                while (g_part_desc_cache.size() >= kPartDescCacheMax)
+                    g_part_desc_cache.erase(g_part_desc_cache.begin());
+                dit = g_part_desc_cache.emplace(pk, std::move(d)).first;
+            }
+            if (dit->second.empty())
+                continue;
+            partprops::Part p;
+            if (!partprops::parse(dit->second.data(), dit->second.size(), ref.id, p))
+                continue;
+            out.ok = true;
+            if (p.cost > 0 && p.cost != partprops::kNone)
+                out.total_cost += p.cost;
+            for (const auto& [aid, lv] : p.abil) {
+                (void)aid;
+                if (lv > out.max_abil)
+                    out.max_abil = lv;
             }
         }
     }
@@ -5077,7 +5199,39 @@ static PartSummary creation_part_summary(Kind k, const Key& key)
     return out;
 }
 
-static bool creation_exceeds_live_tier(Kind k, const Key& key)
+// BUG-1849: fallback Creature starter-tier check directly on live cSpeciesProfile when .bem part summary is unavailable.
+static bool species_profile_exceeds_tier(void* sp, int brain)
+{
+    if (!sp || brain > 0)
+        return false;
+    if (skg::readable((uint8_t*)sp + 0x56C, 4)) {
+        float bhp = skg::field<float>(sp, 0x56C);
+        if (std::isfinite(bhp) && bhp > species::kMaxStarterBonusHp && bhp <= 500.0f)
+            return true;
+    }
+    if (skg::readable((uint8_t*)sp + 0x6D4, 8)) {
+        void** a0 = skg::field<void**>(sp, 0x6D4);
+        void** a1 = skg::field<void**>(sp, 0x6D8);
+        int na = (a0 && a1 > a0 && (a1 - a0) <= 64) ? (int)(a1 - a0) : 0;
+        if (na > 0 && skg::readable(a0, (size_t)na * sizeof(void*))) {
+            for (int i = 0; i < na; i++) {
+                uint8_t* ab = (uint8_t*)a0[i];
+                if (!ab || !skg::readable(ab, 0x40))
+                    continue;
+                uint32_t ab_type = *(uint32_t*)(ab + 8);
+                // Combat (Bite 0x1E..Spit 0x21) and Social (Sing 0x31..Pose 0x34) ability tier levels at +0x3C.
+                if ((ab_type >= 0x1Eu && ab_type <= 0x21u) || (ab_type >= 0x31u && ab_type <= 0x34u)) {
+                    float lvl = *(float*)(ab + 0x3C);
+                    if (std::isfinite(lvl) && lvl > species::kMaxStarterCombatLevel && lvl <= 10.0f)
+                        return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static bool creation_exceeds_live_tier(Kind k, const Key& key, void* live_prof)
 {
     if (!g_live_swap_guard_fix || !key.instance)
         return false; // Key{} (world's own) is always allowed
@@ -5092,16 +5246,22 @@ static bool creation_exceeds_live_tier(Kind k, const Key& key)
         return ps.total_cost > budget_cap || (starter && ps.max_abil > 2);
     }
     if (k == kCreature && m == modes::kCreature) {
+        int brain = game::brain_level();
         PartSummary ps = creation_part_summary(k, key);
-        if (!ps.ok)
-            return false;
+        if (!ps.ok) {
+            void* prof = live_prof ? live_prof : game::species_by_key({key.instance, key.type, key.group});
+            return species_profile_exceeds_tier(prof, brain);
+        }
         if (ps.has_outfit)
             return true;
-        int brain = game::brain_level();
         float cur_dna = std::isfinite(game::dna()) ? std::max(0.f, game::dna()) : 0.f;
         float cur_bar = std::isfinite(game::evolution_bar()) ? std::max(0.f, game::evolution_bar()) : 0.f;
         int budget_cap = std::max(150, (int)(cur_dna + cur_bar) + 100);
-        return ps.total_cost > budget_cap || (brain <= 0 && ps.max_abil > 2);
+        if (ps.total_cost > budget_cap || (brain <= 0 && ps.max_abil > 2))
+            return true;
+        if (brain <= 0 && live_prof && species_profile_exceeds_tier(live_prof, brain))
+            return true;
+        return false;
     }
     return false;
 }

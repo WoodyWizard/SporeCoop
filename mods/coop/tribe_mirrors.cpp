@@ -45,7 +45,33 @@
 using skg::thiscall;
 using skg::vcall;
 
+// BUG-1856: defined in fields.cpp (keeps fields.h untouched)
+namespace fields {
+void forget_id(uint8_t kind, uint16_t id);
+}
+
 namespace tribe {
+
+// BUG-1856: Guard allowing Simulator::cCreatureCitizen::GrowUp only when invoked by flush_mirror_grows_task.
+bool g_allow_mirror_grow = false;
+CALL_GUARD("tribe.allow_mirror_grow", g_allow_mirror_grow);
+
+static std::unordered_map<uint16_t, float> g_host_max_hp;
+LIFECYCLE_STATE(
+    "tribe.host_max_hp", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] { g_host_max_hp.clear(); },
+    []() -> size_t { return g_host_max_hp.size(); });
+
+void on_tribe_max_hp_msg(net::Reader& r)
+{
+    uint8_t n = r.u8();
+    for (int i = 0; i < n && r.ok(); i++) {
+        uint16_t id = r.u16();
+        float mh = r.f32();
+        if (r.ok() && std::isfinite(mh) && mh > 0.f)
+            g_host_max_hp[id] = mh;
+    }
+}
 
 // ---------------- guest: mirrors ----------------
 // The game-over caption ("Alas! Your population has fallen below the minimum...") comes when no
@@ -124,7 +150,12 @@ static void flush_mirror_grows_task(void*)
             continue;
         if (F<uint8_t>(ref.p, kAgeOff) != 0)
             continue;
-        vcall<void>(ref.p, 0x78 / 4); // BUG-0857 / BUG-1720: GrowUp outside SK_EV_FRAME
+        {
+            callguard::Hold hold(g_allow_mirror_grow);
+            vcall<void>(ref.p, 0x78 / 4); // BUG-0857 / BUG-1720 / BUG-1856: GrowUp outside SK_EV_FRAME
+        }
+        fields::forget_id(fields::K_TRIBE_MEMBER, id);
+        fields::forget_id(fields::K_TRIBE_ITEM_SCALE, id);
         g_mirrors_grown++;
         MIRROR_LOG("tribe: mirror #%u grew up with the host's member (BUG-0857)", id);
     }
@@ -317,6 +348,14 @@ void guest_state(net::Reader& r)
             g.air = false;
             c = nullptr;
         }
+        if (c && !m.body && m.age == 0 && skg::readable((const uint8_t*)c + kAgeOff, 1) && F<uint8_t>(c, kAgeOff) == 1) {
+            // BUG-1856: An adult mirror cannot shrink back to a host baby; detach and respawn as a baby.
+            MIRROR_LOG("tribe: mirror #%u is adult while host is baby: respawning as baby (BUG-1856)", id);
+            g_guest.mirrors.detach(id);
+            remove_member(c);
+            g_guest.removed++;
+            c = nullptr;
+        }
         if (c && tribe_logic::grow_up(g_mirror_grow_fix, m.age, m.body, F<uint8_t>(c, kAgeOff), game::is_dead(c)) && H) {
             // BUG-1720: Defer cCreatureCitizen::GrowUp outside SK_EV_FRAME with LiveRef validation.
             game::LiveRef ref = game::live_ref(c, kMemberNoun);
@@ -347,15 +386,16 @@ void guest_state(net::Reader& r)
             not_made("its tribe has no tribe of this game");
             continue;
         }
-        // bind to the nearest unbound local member of that tribe, else spawn one
+        // bind to the nearest unbound local member of that tribe (preferring matching age, BUG-1856), else spawn one
         {
             auto ms = members(t);
             std::vector<tribe_logic::Candidate> cand;
             for (void* lc : ms) {
                 net::Vec3 q = game::position(lc);
-                cand.push_back({q.x, q.y, q.z, g_guest.mirrors.bound(lc)});
+                uint8_t lc_age = skg::readable((const uint8_t*)lc + kAgeOff, 1) ? F<uint8_t>(lc, kAgeOff) : 1;
+                cand.push_back({q.x, q.y, q.z, g_guest.mirrors.bound(lc), lc_age});
             }
-            int k = tribe_logic::pick_bind(cand, m.pos.x, m.pos.y, m.pos.z); // (D3)
+            int k = tribe_logic::pick_bind(cand, m.pos.x, m.pos.y, m.pos.z, tribe_logic::kBindMax, (int)m.age); // (D3, BUG-1856)
             if (k >= 0)
                 c = ms[k];
         }
@@ -711,14 +751,21 @@ void guest_tick(double now)
                 game::play_death(c);
                 g_ko_shown++;
             }
-            if (g.body)
+            void* mt = skg::readable((const uint8_t*)c + kOwnerTribeOff, 4) ? F<void*>(c, kOwnerTribeOff) : nullptr;
+            void* pt_cur = player_tribe();
+            // BUG-1858: When a conquered enemy tribe still holds a KO'd member/leader (g.hp <= 0, !g.body),
+            // detach it from +0x340/+0x354 and clear +0x11C so the conquered village count drops to 0/9.
+            bool enemy_conquered_ko = mt && mt != pt_cur &&
+                                      (!tribe_rivals::active() || !tribe_rivals::is_player_owned_tribe(mt)) &&
+                                      skg::readable(mt, 0x557) && F<uint8_t>(mt, 0x556) != 0;
+            if (g.body || enemy_conquered_ko)
                 detach_body(c);
             // BUG-1460 (tribe.body_still): a body out of its tribe is not walked: mirror_step's MoveTo left it steering
             // with +0x1014 null, and a blocked one made the game's make-way step (Creature_AskGroupToMakeWay 0xC28530)
             // read its null tribe (0x00C8F6D3, 38 caught faults, campaign_tribe_noclick 20261123-023643). Its walk is
             // ended once; it is put where the host's body lies when it is over 1 m off (StopMovement can put a
             // creature back up to 3 m, driver.h)
-            if (tribe_logic::body_still(g_body_still_fix, g.body, g_detached.count(c) > 0)) {
+            if (tribe_logic::body_still(g_body_still_fix, g.body || enemy_conquered_ko, g_detached.count(c) > 0)) {
                 if (!g.body_stopped) {
                     game::stop(c);
                     g.body_stopped = true;
@@ -760,9 +807,14 @@ void guest_tick(double now)
             }
             mirror_drive(e_, now);
         }
+        float host_max = 0.f;
+        if (auto mh_it = g_host_max_hp.find(id); mh_it != g_host_max_hp.end())
+            host_max = mh_it->second;
+        uint8_t mirror_age = skg::readable((const uint8_t*)c + kAgeOff, 1) ? F<uint8_t>(c, kAgeOff) : g.age;
+        float want_hp = tribe_logic::mirror_sync_hp(g.hp, host_max, game::max_health(c), g.age, mirror_age);
         float hp = game::health(c);
-        if (std::fabs(hp - g.hp) > 0.01f && g.hp > 0)
-            game::set_health(c, g.hp);
+        if (want_hp > 0.f && std::fabs(hp - want_hp) > 0.01f)
+            game::set_health(c, want_hp);
     });
 }
 

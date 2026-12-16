@@ -1068,10 +1068,41 @@ static void test_social_logic()
         CHECK(!should_suppress_proxy_anim(true, true, 42, 42, 200.0, 100.0, 100.0)); // expired
 
         CHECK(std::string(social_kind_name(1)) == "Sing");
-        CHECK(std::string(social_kind_name(2)) == "Charm");
-        CHECK(std::string(social_kind_name(3)) == "Dance");
+        CHECK(std::string(social_kind_name(2)) == "Dance");
+        CHECK(std::string(social_kind_name(3)) == "Charm");
         CHECK(std::string(social_kind_name(4)) == "Pose");
         CHECK(std::string(social_kind_name(0)).empty());
+    }
+    // BUG-1841 / BUG-1845: pending social meter target NPC and Together cross-species host-family recruit guard
+    {
+        struct FakeTask {
+            int op;
+            int npc;
+        };
+        std::vector<FakeTask> q;
+        CHECK(meter_effective_npc(-1, q) == -1);
+        CHECK(meter_effective_npc(7, q) == 7);
+        q.push_back({3, 7});
+        CHECK(meter_effective_npc(7, q) == -1); // queued close frees meter for immediate reopen
+        q.push_back({0, 9});
+        CHECK(meter_effective_npc(7, q) == 9);  // queued open after close targets new NPC
+        q.push_back({1, 9});
+        CHECK(meter_effective_npc(7, q) == 9);  // bar update keeps target NPC
+        q.push_back({3, 9});
+        CHECK(meter_effective_npc(7, q) == -1); // subsequent close clears target NPC
+
+        // Same-species Guest in Together mode can recruit Host family and allied wild species
+        CHECK(together_guest_can_recruit_target(true, true, true, true, 6));
+        CHECK(together_guest_can_recruit_target(true, false, false, false, 6));
+        CHECK(!together_guest_can_recruit_target(true, false, false, false, 3));
+        // Different-species Guest in Together mode cannot recruit Host's avatar_herd or Host species (even with rel == 6)
+        CHECK(!together_guest_can_recruit_target(false, true, true, false, 6));
+        CHECK(!together_guest_can_recruit_target(false, true, false, false, 6));
+        CHECK(!together_guest_can_recruit_target(false, false, true, false, 6));
+        // Different-species Guest can still recruit own kin and wild allied species
+        CHECK(together_guest_can_recruit_target(false, false, false, true, 3));
+        CHECK(together_guest_can_recruit_target(false, false, false, false, 6));
+        CHECK(!together_guest_can_recruit_target(false, false, false, false, 3));
     }
     // BUG-1712 (CRE-28, CRE-30): Alpha social meter proportional scaling & K_RESULT DNA finite bounds
     {

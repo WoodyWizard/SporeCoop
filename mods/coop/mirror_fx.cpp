@@ -142,33 +142,95 @@ static void send(Kind k, const net::Writer& w, bool reliable, bool end = false, 
 // start overwrote slot 0, whose stop was then never sent (a looped effect stayed on the guest's mirror). On: cleared
 // with the session and the world (lifecycle.h), and when full the oldest entry goes with its stop sent.
 // Off (`coop.fix mirror.fx_keys off`): 0.7.13.
-struct KeyOn { uint8_t space; uint16_t id; uint32_t key; uint32_t seq; };
+struct KeyOn { uint8_t space; uint16_t id; uint32_t key; uint32_t seq; uint8_t pool; };
 static constexpr size_t kKeys = 256;
 static KeyOn g_keys[kKeys];
 static size_t g_keys_n;
 static uint32_t g_keys_seq, g_keys_evicted, g_keys_lost;
+// BUG-1846: guest-side safety TTL for keyed pool-3 attached effects on mirrors so a missed stop never loops forever.
+struct LiveAttached {
+    uint8_t space = 0;
+    uint16_t id = 0;
+    uint32_t key = 0;
+    double at = 0.0;
+};
+static constexpr size_t kLiveAttachedMax = 64;
+static constexpr double kLiveAttachedSec = 8.0;
+static LiveAttached g_live_attached[kLiveAttachedMax];
+static size_t g_live_attached_n = 0;
 static bool g_keys_fix = true;
 COOP_FIX("mirror.fx_keys", "BUG-1049", g_keys_fix, "tribe / creature: the host's keyed effect table ends with the session and the world, and a full table stops its oldest effect on the guest instead of losing it");
 LIFECYCLE_STATE("mirror_fx.keys", lifecycle::kSession | lifecycle::kWorld, &g_keys_fix,
                 [] {
                     g_keys_n = 0;
+                    g_live_attached_n = 0;
                     g_rx_stops.clear();
                 },
-                []() -> size_t { return g_keys_n + g_rx_stops.size(); });
-static bool key_take(uint8_t s, uint16_t id, uint32_t key)
+                []() -> size_t { return g_keys_n + g_live_attached_n + g_rx_stops.size(); });
+static void live_attached_add(uint8_t s, uint16_t id, uint32_t key, double now)
+{
+    if (!key)
+        return;
+    for (size_t i = 0; i < g_live_attached_n; i++) {
+        if (g_live_attached[i].space == s && g_live_attached[i].id == id && g_live_attached[i].key == key) {
+            g_live_attached[i].at = now;
+            return;
+        }
+    }
+    if (g_live_attached_n >= kLiveAttachedMax) {
+        if (void* c = mirror(g_live_attached[0].space, g_live_attached[0].id, true))
+            game::stop_creature_effect(c, g_live_attached[0].key, false);
+        memmove(g_live_attached, g_live_attached + 1, (g_live_attached_n - 1) * sizeof g_live_attached[0]);
+        g_live_attached_n--;
+    }
+    g_live_attached[g_live_attached_n++] = {s, id, key, now};
+}
+static void live_attached_erase(uint8_t s, uint16_t id, uint32_t key)
+{
+    size_t w = 0;
+    for (size_t i = 0; i < g_live_attached_n; i++) {
+        if (g_live_attached[i].space == s && g_live_attached[i].id == id && g_live_attached[i].key == key)
+            continue;
+        g_live_attached[w++] = g_live_attached[i];
+    }
+    g_live_attached_n = w;
+}
+void tick_live(double now)
+{
+    if (!g_live_attached_n)
+        return;
+    if (!is_guest() || !stage_ok()) {
+        g_live_attached_n = 0;
+        return;
+    }
+    size_t w = 0;
+    for (size_t i = 0; i < g_live_attached_n; i++) {
+        LiveAttached e = g_live_attached[i];
+        void* c = mirror(e.space, e.id, true);
+        if (!c)
+            continue;
+        if (now - e.at >= kLiveAttachedSec) {
+            game::stop_creature_effect(c, e.key, false);
+            continue;
+        }
+        g_live_attached[w++] = e;
+    }
+    g_live_attached_n = w;
+}
+static bool key_take(uint8_t s, uint16_t id, uint32_t key, uint8_t pool = 0)
 {
     for (size_t i = 0; i < g_keys_n; i++)
-        if (g_keys[i].space == s && g_keys[i].id == id && g_keys[i].key == key) {
+        if (g_keys[i].space == s && g_keys[i].id == id && g_keys[i].key == key && g_keys[i].pool == pool) {
             g_keys[i] = g_keys[--g_keys_n];
             return true;
         }
     return false;
 }
 // true with *out the entry that had to go (its stop must be sent)
-static bool key_put(uint8_t s, uint16_t id, uint32_t key, KeyOn* out)
+static bool key_put(uint8_t s, uint16_t id, uint32_t key, uint8_t pool, KeyOn* out)
 {
     for (size_t i = 0; i < g_keys_n; i++)
-        if (g_keys[i].space == s && g_keys[i].id == id && g_keys[i].key == key)
+        if (g_keys[i].space == s && g_keys[i].id == id && g_keys[i].key == key && g_keys[i].pool == pool)
             return false;
     bool evicted = false;
     if (g_keys_n == kKeys) {
@@ -183,26 +245,29 @@ static bool key_put(uint8_t s, uint16_t id, uint32_t key, KeyOn* out)
             g_keys_lost++;
         g_keys[old] = g_keys[--g_keys_n]; // (off: slot 0 goes, its stop is not sent)
     }
-    g_keys[g_keys_n++] = {s, id, key, ++g_keys_seq};
+    g_keys[g_keys_n++] = {s, id, key, ++g_keys_seq, pool};
     return evicted;
 }
 static void send_effect(uint8_t s, uint16_t id, bool stop, uint8_t pool, uint32_t eid, uint32_t key,
-                        bool token_paid = false);
+                        uint32_t extra = 0, bool token_paid = false);
 // a keyed start the host relays: remembered, and the oldest one's stop sent when the table is full
-static void key_start(uint8_t s, uint16_t id, uint32_t key)
+static void key_start(uint8_t s, uint16_t id, uint32_t key, uint8_t pool = 0)
 {
     KeyOn gone{};
-    if (key_put(s, id, key, &gone)) {
+    if (key_put(s, id, key, pool, &gone)) {
         g_keys_evicted++;
-        send_effect(gone.space, gone.id, true, 0, 0, gone.key);
+        send_effect(gone.space, gone.id, true, gone.pool, 0, gone.key);
     }
 }
 
-static void send_effect(uint8_t s, uint16_t id, bool stop, uint8_t pool, uint32_t eid, uint32_t key, bool token_paid)
+static void send_effect(uint8_t s, uint16_t id, bool stop, uint8_t pool, uint32_t eid, uint32_t key, uint32_t extra,
+                        bool token_paid)
 {
     net::Writer w;
     w.u8(K_EFFECT); w.u8(s); w.u16(id); w.u8(stop ? 1 : 0); w.u8(pool); w.u32(eid); w.u32(key);
-    send(K_EFFECT, w, pool != 3, stop, token_paid); // a one-shot is worth nothing late; starts and stops are a pair
+    if (!stop && pool == 3 && extra != 0)
+        w.u32(extra); // BUG-1846: optional attached-effect stop key
+    send(K_EFFECT, w, pool != 3 || stop || extra != 0, stop, token_paid);
 }
 
 void on_creature_effect(void* c, const game::EffectEvent& ev)
@@ -214,9 +279,10 @@ void on_creature_effect(void* c, const game::EffectEvent& ev)
     if (!ident(c, s, id))
         return;
     if (ev.stop) {
-        if (!ev.key || !key_take(s, id, ev.key))
+        const uint8_t kpool = (ev.pool == 3) ? 3u : 0u;
+        if (!ev.key || !key_take(s, id, ev.key, kpool))
             return;
-        send_effect(s, id, true, 0, ev.id, ev.key, false);
+        send_effect(s, id, true, kpool, ev.id, ev.key, 0, false);
         return;
     }
     if (!ev.id || (ev.pool != 1 && ev.pool != 2 && ev.pool != 3))
@@ -227,8 +293,10 @@ void on_creature_effect(void* c, const game::EffectEvent& ev)
         return;
     }
     if (ev.pool != 3)
-        key_start(s, id, ev.key);
-    send_effect(s, id, false, ev.pool, ev.id, ev.key, true);
+        key_start(s, id, ev.key, 0);
+    else if (ev.extra != 0)
+        key_start(s, id, ev.extra, 3); // BUG-1846: track keyed pool-3 attached effects (e.g. Mating Reply 0x4EC6CD85)
+    send_effect(s, id, false, ev.pool, ev.id, ev.key, ev.extra, true);
 }
 
 // SporeCoop::CreatureSetSneaking 0xC1B030: thiscall(creature, bool on, bool force) ret 8; its byte +0xBB1 says whether
@@ -297,7 +365,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     if (k == K_EFFECT) {
         uint8_t stop = r.u8(), pool = r.u8();
         uint32_t eid = r.u32(), key = r.u32();
-        if (!r.ok() || (!stop && (!eid || pool < 1 || pool > 3)) || (stop && !key)) {
+        uint32_t extra = (r.ok() && !stop && pool == 3 && r.left() >= 4) ? r.u32() : 0u;
+        if (!r.ok() || (!stop && (!eid || pool < 1 || pool > 3)) || (stop && (!key || (pool != 0 && pool != 3)))) {
             g_bad++;
             return;
         }
@@ -309,12 +378,18 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             return;
         }
         bool ok;
-        if (stop)
-            ok = game::stop_effect(c, key);
-        else if (pool == 3) // the bone index: the game indexes the model's bones with it unchecked
-            ok = game::creature_bone_ok(c, (int32_t)key) && game::create_creature_effect(c, (int)key, eid);
-        else
+        if (stop) {
+            ok = (pool == 3) ? game::stop_creature_effect(c, key, false) : game::stop_effect(c, key);
+            if (pool == 3)
+                live_attached_erase(s, id, key);
+        } else if (pool == 3) { // bone index: checked against model's bone array; preserve attached stop key (BUG-1846)
+            const uint32_t akey = extra ? extra : eid;
+            ok = game::creature_bone_ok(c, (int32_t)key) && game::create_creature_effect(c, (int)key, eid, akey);
+            if (ok && (extra != 0 || eid == 0xE1B24DDBu || eid == 0x4EC6CD85u))
+                live_attached_add(s, id, akey, H ? H->time_seconds() : 0.0);
+        } else {
             ok = game::start_effect(c, {eid, key, pool, false}) != nullptr;
+        }
         if (ok)
             g_played[k]++;
         return;

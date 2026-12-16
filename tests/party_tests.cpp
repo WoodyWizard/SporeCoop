@@ -94,6 +94,19 @@ static void setting_row()
     CHECK(active_for_role(false, true, 2, kSpace, kSpace, kScenario));
     CHECK(active_for_role(false, true, 3, kScenario, kSpace, kScenario));
     CHECK(!active_for_role(false, true, 1, kSpace, kSpace, kScenario));
+    // BUG-1850: Guests also scale Creature/Tribe/Civ during away_local_play.
+    CHECK(active_for_role(false, true, 2, kCreature, kSpace, kScenario, true));
+    // BUG-1850: all.dna_pace is Scope::Live; all.shared_dna allows live Host toggles between 0 and 1
+    // while keeping transitions into/out of 2 (own progress) session-scoped.
+    CHECK(kDefs[kDnaPace].scope == Scope::Live);
+    CHECK(kDefs[kSharedDna].scope == Scope::Live);
+    CHECK(can_set(kDnaPace, true, true) == Refusal::None);
+    CHECK(can_set(kDnaPace, false, true) == Refusal::Guest);
+    CHECK(can_set(kSharedDna, true, true, 0, 1) == Refusal::None);
+    CHECK(can_set(kSharedDna, true, true, 1, 0) == Refusal::None);
+    CHECK(can_set(kSharedDna, true, true, 0, 2) == Refusal::SessionStarted);
+    CHECK(can_set(kSharedDna, true, true, 2, 0) == Refusal::SessionStarted);
+    CHECK(can_set(kSharedDna, true, false, 0, 2) == Refusal::None);
 }
 
 int main()

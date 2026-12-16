@@ -22,6 +22,7 @@
 #include "tribe.h"
 #include "tribe_logic.h"
 #include "tribe_rivals.h"
+#include "world.h"
 
 namespace tribe {
 extern bool g_cycle_order_fix; // net.cycle_order (BUG-0612, BUG-0886)
@@ -150,7 +151,8 @@ static std::vector<Local> collect(uint8_t sb)
                     l.o.fl = (field<void*>(o, 0x230) == u->pt && u->pt ? kFlPlayer : 0) | // the hut's tribe (docs/re/tribe.md)
                              (field<int>(o, 0x120 + 0x34) == 2 ? kFlDown : 0);
                 else if (k == kTool && skg::readable(o, 0x1FC))
-                    l.o.fl = field<void*>(o, 0x1F8) == u->pt && u->pt ? kFlPlayer : 0;
+                    l.o.fl = (field<void*>(o, 0x1F8) == u->pt && u->pt ? kFlPlayer : 0) |
+                             (field<int>(o, 0x120 + 0x34) == 2 ? kFlDown : 0); // BUG-1858: carry broken tool rack state
                 if (kDefs[k].health)
                     l.o.st = health_of(o);
                 if (u->out.size() < 448)
@@ -363,6 +365,40 @@ static void compare(double now)
                 if (l[li].fl & kFlDown)
                     continue;
             }
+            if (k == kTool) {
+                // BUG-1858: Broken tool racks must reach 0 HP and combatant state 2 on Guest (never clamped to 1 HP),
+                // and restore combatant state 0 + scaled HP when repaired on Host.
+                void* o = lp[li]->p;
+                if (!skg::readable(o, kHp + 4))
+                    continue;
+                float mx = field<float>(o, kMaxHp);
+                if (!(mx > 0))
+                    continue;
+                bool host_down = (h[hi].st == 0) || ((h[hi].fl & kFlDown) != 0);
+                bool local_down = (l[li].st == 0) || ((l[li].fl & kFlDown) != 0);
+                if (host_down) {
+                    if (!local_down || field<float>(o, kHp) > 0.f || field<int>(o, 0x120 + 0x34) != 2) {
+                        rw.state_off++;
+                        field<float>(o, kHp) = 0.f;
+                        field<int>(o, 0x120 + 0x34) = 2;
+                        g_state_fixed[k]++;
+                        if (g_state_fixed[k] <= 8)
+                            H->log(M, SK_INFO,
+                                   "realign: tool at (%.0f %.0f %.0f): broken on host, set 0 hp / state 2 (BUG-1858)",
+                                   l[li].x, l[li].y, l[li].z);
+                    }
+                } else if (local_down || state_off(h[hi].st, l[li].st)) {
+                    rw.state_off++;
+                    field<int>(o, 0x120 + 0x34) = 0;
+                    field<float>(o, kHp) = std::max(1.f, mx * h[hi].st / 1000.f);
+                    g_state_fixed[k]++;
+                    if (g_state_fixed[k] <= 8)
+                        H->log(M, SK_INFO,
+                               "realign: tool at (%.0f %.0f %.0f): health %u/1000 here, the host's %u: repaired/synced (BUG-1858)",
+                               l[li].x, l[li].y, l[li].z, l[li].st, h[hi].st);
+                }
+                continue;
+            }
             if (!kDefs[k].health || !state_off(h[hi].st, l[li].st))
                 continue;
             rw.state_off++;
@@ -372,7 +408,8 @@ static void compare(double now)
             float mx = field<float>(o, kMaxHp);
             if (!(mx > 0))
                 continue;
-            field<float>(o, kHp) = std::max(1.f, mx * h[hi].st / 1000.f); // never 0: the guest's game runs no defeat
+            // kHut only: never 0 here so the guest's game runs no defeat of its own (kTool handled above)
+            field<float>(o, kHp) = std::max(1.f, mx * h[hi].st / 1000.f);
             g_state_fixed[k]++;
             if (g_state_fixed[k] <= 8)
                 H->log(M, SK_INFO, "realign: %s at (%.0f %.0f %.0f): health %u/1000 here, the host's %u: the host's now", kDefs[k].name,
@@ -395,6 +432,26 @@ static void compare(double now)
                             done++;
                             g_removed[k]++;
                             H->log(M, SK_INFO, "realign: the village at (%.0f %.0f %.0f) is not in the host's world: removed here (BUG-0564)",
+                                   l[li].x, l[li].y, l[li].z);
+                        }
+                        break;
+                    }
+            }
+        } else if (k == kNest && sb == kStTribe && !world::cinematic_playing()) {
+            // BUG-1858: Remove excess leftover Creature-stage nests on Guest in Tribe stage that Host does not have.
+            int done = 0;
+            for (uint64_t key : due) {
+                if (done >= 4)
+                    break;
+                for (int li : m.extra)
+                    if ((uint64_t)(uintptr_t)lp[li]->p == key) {
+                        void* no = lp[li]->p;
+                        if (no && game::listed(no, kDefs[kNest].noun)) {
+                            game::destroy_instance(no);
+                            done++;
+                            g_removed[k]++;
+                            H->log(M, SK_INFO,
+                                   "realign: excess nest at (%.0f %.0f %.0f) is not in the host's Tribe world: removed here (BUG-1858)",
                                    l[li].x, l[li].y, l[li].z);
                         }
                         break;

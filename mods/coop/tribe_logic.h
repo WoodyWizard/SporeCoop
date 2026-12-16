@@ -37,11 +37,34 @@ constexpr uint8_t kNobody = 0xFE; // a member no player owns (an NPC tribe's, th
 //   turn           the dealing counter: the player tribe's members without a claim go to the players in turns
 //   born_for       the guest it was bought for (BUG-0671), -1 none; born_for_player: that guest is still a player
 inline uint8_t new_owner(bool player_tribe, int claim, const std::vector<uint8_t>& players, uint32_t& turn, int born_for,
-                         bool born_for_player)
+                         bool born_for_player, const std::map<uint8_t, size_t>* living_counts = nullptr)
 {
-    uint8_t owner = claim >= 0                            ? (uint8_t)claim
-                    : player_tribe && !players.empty() ? players[turn++ % players.size()]
-                                                       : kNobody;
+    uint8_t owner = kNobody;
+    if (claim >= 0) {
+        owner = (uint8_t)claim;
+    } else if (player_tribe && !players.empty()) {
+        if (living_counts) {
+            // BUG-1854: Assign fresh members to the player with the lowest current living member count
+            // (preferring 0-member players), breaking ties by round-robin `turn`.
+            size_t n = players.size();
+            size_t start = (size_t)(turn % n);
+            size_t best_cnt = (size_t)-1;
+            uint8_t best_p = players[start];
+            for (size_t k = 0; k < n; k++) {
+                uint8_t p = players[(start + k) % n];
+                auto it = living_counts->find(p);
+                size_t cnt = it != living_counts->end() ? it->second : 0;
+                if (cnt < best_cnt) {
+                    best_cnt = cnt;
+                    best_p = p;
+                }
+            }
+            turn++;
+            owner = best_p;
+        } else {
+            owner = players[turn++ % players.size()];
+        }
+    }
     if (born_for >= 0 && player_tribe && born_for_player)
         owner = (uint8_t)born_for;
     return owner;
@@ -104,6 +127,84 @@ std::vector<std::pair<M, uint8_t>> balance(std::map<uint8_t, std::vector<M>>& by
                                            size_t total, Plain plain)
 {
     return balance(by, players, total, plain, [](const M&) { return false; });
+}
+
+// BUG-1854: When living member counts change (births/deaths), if any player has 0 living members and another player
+// has >= 2 living members (including >= 1 non-fixed/non-leader member), transfer 1 non-fixed member to the 0-member player.
+template <class M, class Plain, class Fixed>
+std::vector<std::pair<M, uint8_t>> rebalance_zero_member_players(std::map<uint8_t, std::vector<M>>& living_by,
+                                                                 const std::vector<uint8_t>& players, Plain plain,
+                                                                 Fixed fixed)
+{
+    std::vector<std::pair<M, uint8_t>> moves;
+    if (players.size() <= 1)
+        return moves;
+    for (uint8_t p : players) {
+        if (!living_by[p].empty())
+            continue;
+        uint8_t rich = p;
+        size_t best_sz = 1;
+        for (uint8_t q : players) {
+            if (q == p || living_by[q].size() <= best_sz)
+                continue;
+            bool has_movable = false;
+            for (const auto& m : living_by[q])
+                if (!fixed(m)) {
+                    has_movable = true;
+                    break;
+                }
+            if (has_movable) {
+                rich = q;
+                best_sz = living_by[q].size();
+            }
+        }
+        if (rich == p)
+            continue;
+        auto& v = living_by[rich];
+        auto pick = v.end();
+        for (auto it = v.begin(); it != v.end(); ++it)
+            if (!fixed(*it) && plain(*it)) {
+                pick = it;
+                break;
+            }
+        for (auto it = v.begin(); pick == v.end() && it != v.end(); ++it)
+            if (!fixed(*it))
+                pick = it;
+        if (pick == v.end())
+            continue;
+        M m = *pick;
+        v.erase(pick);
+        living_by[p].push_back(m);
+        moves.push_back({m, p});
+    }
+    return moves;
+}
+
+// BUG-1854: When total living tribe members < players.size(), allow a player with 0 living members of their own
+// to share control of owner 0 (the Chieftain / shared pool) until new tribe members are born.
+inline bool allow_shared_chieftain(bool rivals, size_t total_living, size_t player_count, size_t own_living,
+                                   uint8_t target_owner)
+{
+    return !rivals && player_count > 1 && total_living > 0 && total_living < player_count && own_living == 0 &&
+           target_owner == 0;
+}
+
+// BUG-1854: Defer Host autosave during Tribal stage crises so a save is never overwritten mid-wipe.
+inline const char* autosave_crisis_reason(bool gameover, bool in_combat, bool recent_damage, float hut_hp,
+                                          float hut_max_hp, size_t living_members, size_t player_count, float food)
+{
+    if (gameover)
+        return "tribe game over";
+    if (in_combat)
+        return "tribe in active combat";
+    if (recent_damage)
+        return "tribe took recent damage";
+    if (std::isfinite(hut_hp) && std::isfinite(hut_max_hp) && hut_max_hp > 0.f && hut_hp < hut_max_hp * 0.40f)
+        return "tribal hut below 40% HP";
+    size_t min_pop = std::max<size_t>(1, player_count);
+    if (living_members <= min_pop && std::isfinite(food) && food < 10.f)
+        return "low tribe population and food";
+    return nullptr;
 }
 
 // GD-56 (BUG-1810): Tribe Together minimum population quota per player: floor(pop_cap / players).
@@ -175,23 +276,53 @@ inline bool make_mirror(bool has_mirror, bool body, bool join_body_fix)
 struct Candidate {
     float x = 0, y = 0, z = 0;
     bool bound = false; // a mirror of another host member already
+    uint8_t age = 1;    // BUG-1856: 0 baby, 1 adult
 };
 constexpr float kBindMax = 6.f;
-inline int pick_bind(const std::vector<Candidate>& v, float x, float y, float z, float max_d = kBindMax)
+inline int pick_bind(const std::vector<Candidate>& v, float x, float y, float z, float max_d = kBindMax,
+                     int want_age = -1)
 {
-    int best = -1;
-    float bd = max_d;
-    for (size_t i = 0; i < v.size(); i++) {
-        if (v[i].bound)
-            continue;
-        float dx = v[i].x - x, dy = v[i].y - y, dz = v[i].z - z;
-        float d = std::sqrt(dx * dx + dy * dy + dz * dz);
-        if (d < bd) {
-            bd = d;
-            best = (int)i;
+    auto scan = [&](bool match_age) {
+        int best = -1;
+        float bd = max_d;
+        for (size_t i = 0; i < v.size(); i++) {
+            if (v[i].bound)
+                continue;
+            if (match_age && v[i].age != (uint8_t)want_age)
+                continue;
+            float dx = v[i].x - x, dy = v[i].y - y, dz = v[i].z - z;
+            float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (d < bd) {
+                bd = d;
+                best = (int)i;
+            }
         }
+        return best;
+    };
+    if (want_age >= 0) {
+        int matched = scan(true);
+        if (matched >= 0)
+            return matched;
+        // BUG-1856: Never bind an adult mirror (age 1) to a host baby (want_age == 0), since adults cannot shrink back.
+        if (want_age == 0)
+            return -1;
     }
-    return best;
+    return scan(false);
+}
+
+// BUG-1856: Sync guest mirror HP by ratio against host/mirror max HP, refusing to overwrite when baby/adult ages
+// disagree (prevents baby 58 HP from overwriting an adult mirror). Returns < 0 when HP should not be overwritten.
+inline float mirror_sync_hp(float host_hp, float host_max_hp, float mirror_max_hp, uint8_t host_age, uint8_t mirror_age)
+{
+    if (!std::isfinite(host_hp) || host_hp <= 0.f)
+        return -1.f;
+    if (host_age != mirror_age)
+        return -1.f;
+    if (std::isfinite(host_max_hp) && host_max_hp > 0.f && std::isfinite(mirror_max_hp) && mirror_max_hp > 0.f) {
+        float ratio = std::clamp(host_hp / host_max_hp, 0.f, 1.f);
+        return std::max(1.f, ratio * mirror_max_hp);
+    }
+    return host_hp;
 }
 
 // BUG-0173 (tribe.ko): a mirror whose host member has no health plays the death (and stays a body); a mirror dead
@@ -548,8 +679,41 @@ constexpr uint8_t kCmdSocialPlay = 5;   // MSG_TRIBE_CMD sub-kind: guest plays i
 constexpr uint8_t kAnimTribeSocial = 22; // MSG_TRIBE_ANIM sub-kind: host -> guest Tribal social session state sync
 constexpr uint8_t kAnimPenEggs = 23;     // MSG_TRIBE_ANIM sub-kind: host -> guest domesticated pen + egg basket food (BUG-1660)
 constexpr uint8_t kAnimToolPose = 24;    // MSG_TRIBE_ANIM sub-kind: host -> guest tool shack move/rotate pose (BUG-1662)
-constexpr uint8_t kAnimTribeCombat = 25; // MSG_TRIBE_ANIM sub-kind: host -> guest combat weapon status & real cooldowns (BUG-1683, BUG-1643)
-constexpr uint8_t kAnimTribeTraps = 26;  // MSG_TRIBE_ANIM sub-kind: host -> guest visual trap positions (BUG-1643)
+constexpr uint8_t kAnimTribeCombat = 25;     // MSG_TRIBE_ANIM sub-kind: host -> guest combat weapon status & real cooldowns (BUG-1683, BUG-1643)
+constexpr uint8_t kAnimTribeTraps = 26;      // MSG_TRIBE_ANIM sub-kind: host -> guest visual trap positions (BUG-1643)
+constexpr uint8_t kAnimTribeProjectile = 27; // MSG_TRIBE_ANIM sub-kind: host -> guest cosmetic spear/torch projectile (BUG-1855)
+constexpr uint8_t kAnimTribeEvent = 28;      // MSG_TRIBE_ANIM sub-kind: host -> guest whitelisted Tribal event log alert (BUG-1855)
+constexpr uint8_t kAnimTribeMaxHp = 29;      // MSG_TRIBE_ANIM sub-kind: host -> guest member max HP for ratio sync (BUG-1856)
+
+// BUG-1855: Combat/ability animation starts (PlayAnimation how=1, PlayAnimTo how=2, or spear throw anim 0x02C39370)
+// must be sent reliably and never suppressed by the 0.5 s hold_play_at / hold_at guards on Guest.
+inline bool is_combat_anim_start(uint8_t how, uint32_t anim)
+{
+    return how == 1 || how == 2 || anim == 0x02C39370u;
+}
+
+// BUG-1855: Tribal stage cUIEventLog::ShowEvent (group 0x182CD6CE) raid, food-steal, death, and village alerts.
+constexpr uint32_t kTribeEventGroup = 0x182CD6CEu;
+inline bool is_relayed_tribe_event(uint32_t group_id, uint32_t instance_id)
+{
+    if (group_id != kTribeEventGroup)
+        return false;
+    switch (instance_id) {
+    case 0x166B09F6u: // NPC raid start
+    case 0xB87901DEu: // food raid
+    case 0xA52DEB66u: // food stolen
+    case 0xAF9432ABu: // member death
+    case 0x7C5B1068u: // member death (variant)
+    case 0x507C1213u: // village/relationship alert (0x00CDF552..0x00CDF5DE)
+    case 0x507C1214u:
+    case 0x507C1215u:
+    case 0x507C1216u:
+    case 0x507C1217u:
+        return true;
+    default:
+        return false;
+    }
+}
 
 // ChooseInputActionID (0xCCF130) returns 0x2B ("Select your Chieftain to socialize!") when clicking a neutral/friendly
 // NPC villager in Social Mode if playerTribe->mpLeader (+0x11C) is not selected. In Together co-op, the host owns the
@@ -606,11 +770,11 @@ inline uint32_t tribe_social_ability_status(bool fix, bool session_active, bool 
     return any_ready ? 0u : 0xFu;
 }
 
-// BUG-1068 / BUG-1561: guest CitizenActions that should register the village's goal mission on the host
-// (15 = raid, 9 = food gift, 26 = social performance).
+// BUG-1068 / BUG-1561 / BUG-1856: guest CitizenActions that should register the village's goal mission on the host
+// (15 = raid, 7 = attack citizen, 9 = food gift, 26 = social performance).
 inline bool guest_mission_action(int action, bool social_fix)
 {
-    return action == 15 || action == 9 || (social_fix && action == 26);
+    return action == 15 || action == 7 || action == 9 || (social_fix && action == 26);
 }
 
 // ---------------- Tribe guest consequence abilities (BUG-1564) ----------------

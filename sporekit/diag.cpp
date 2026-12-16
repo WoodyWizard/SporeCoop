@@ -881,6 +881,85 @@ static std::string bundle_for_problem(const char* why, const std::string& report
     return diag_write_bundle_with(why, report);
 }
 
+// BUG-1853 (GitHub #230): detect crashes inside RivaTuner Statistics Server (RTSSHooks.dll / MSI Afterburner)
+// by checking both faulting EIP and top frame-pointer / stack return addresses, and inform the user once.
+static bool is_rtss_where(const std::string& w)
+{
+    return lower(w).find("rtsshooks") != std::string::npos;
+}
+
+static bool is_rtss_fault(EXCEPTION_POINTERS* ep)
+{
+    if (!ep || !ep->ContextRecord)
+        return false;
+    CONTEXT* c = ep->ContextRecord;
+    if (is_rtss_where(where(c->Eip)))
+        return true;
+    uintptr_t fp = c->Ebp;
+    for (int i = 0; i < 24 && readable((void*)fp, 8); i++) {
+        uintptr_t ret = ((uintptr_t*)fp)[1], next = ((uintptr_t*)fp)[0];
+        if (!ret)
+            break;
+        if (is_rtss_where(where(ret)))
+            return true;
+        if (next <= fp)
+            break;
+        fp = next;
+    }
+    const uint32_t* sp = (const uint32_t*)(uintptr_t)c->Esp;
+    int n = 0;
+    for (int i = 0; i < 2048 && n < 40 && readable(sp + i, 4); i++) {
+        if (code_return(sp[i])) {
+            if (is_rtss_where(where(sp[i])))
+                return true;
+            n++;
+        }
+    }
+    return false;
+}
+
+static std::atomic<int> g_rtss_dialog_shown{0};
+static std::atomic<int> g_rtss_dialog_open{0};
+static constexpr DWORD kRtssDialogWaitMs = 300000u;
+
+static void maybe_show_rtss_crash_dialog(EXCEPTION_POINTERS* ep)
+{
+    if (!ep || !is_rtss_fault(ep))
+        return;
+    if (instance_id() > 1 || GetEnvironmentVariableW(L"SPOREKIT_NO_DIALOGS", nullptr, 0) != 0)
+        return;
+    if (g_rtss_dialog_shown.exchange(1, std::memory_order_acq_rel) != 0)
+        return;
+    g_rtss_dialog_open.store(1, std::memory_order_release);
+    bool ru = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_RUSSIAN;
+    if (ru) {
+        MessageBoxW(
+            nullptr,
+            L"Spore аварийно завершилась из-за RivaTuner Statistics Server (RTSSHooks.dll / MSI Afterburner).\n\n"
+            L"RivaTuner перехватывает Direct3D Spore и конфликтует со SporeKit / SporeCoop.\n\n"
+            L"Как исправить:\n"
+            L"  1. Откройте RivaTuner Statistics Server (RTSS).\n"
+            L"  2. Нажмите Add и выберите SporeApp.exe (в папке SporebinEP1).\n"
+            L"  3. Установите для SporeApp.exe \"Application detection level\" = None.\n"
+            L"  4. Или закройте RivaTuner / MSI Afterburner перед запуском Spore.\n\n"
+            L"Отчёт о сбое сохранён в папке SporebinEP1\\mods\\logs.",
+            L"SporeCoop: конфликт с RivaTuner (RTSSHooks.dll)", MB_OK | MB_ICONERROR | MB_TOPMOST);
+    } else {
+        MessageBoxW(
+            nullptr,
+            L"Spore crashed inside RivaTuner Statistics Server (RTSSHooks.dll / MSI Afterburner).\n\n"
+            L"RivaTuner hooks Spore's Direct3D pipeline and conflicts with SporeKit / SporeCoop.\n\n"
+            L"How to fix:\n"
+            L"  1. Open RivaTuner Statistics Server (RTSS).\n"
+            L"  2. Click Add and select SporeApp.exe (in your SporebinEP1 folder).\n"
+            L"  3. Set \"Application detection level\" to None for SporeApp.exe.\n"
+            L"  4. Or close RivaTuner / MSI Afterburner before starting Spore.\n\n"
+            L"A crash report was saved in SporebinEP1\\mods\\logs.",
+            L"SporeCoop: RivaTuner (RTSSHooks.dll) crash detected", MB_OK | MB_ICONERROR | MB_TOPMOST);
+    }
+    g_rtss_dialog_open.store(0, std::memory_order_release);
+}
+
 // the game ends: after a fault of the last kFaultExitSec (its own handler caught it and closes the
 // game, the unhandled filter never runs) or with an error code, a crash report of that fault
 static constexpr double kFaultExitSec = 15.0;
@@ -909,6 +988,8 @@ static void exit_report(UINT code, const char* how)
     report_step("the mark", [&] { mark_problem(p, what); });
     report_step("the archive", [&] { mark_problem(bundle_for_problem(why, p), what); });
     report_step("the log line", [&] { logf(&g_kit_mod, SK_ERROR, "%s; crash report: %s", why, p.c_str()); });
+    if (fault)
+        report_step("the RTSS dialog", [&] { maybe_show_rtss_crash_dialog(&ep); });
 }
 
 // the full report is written by a thread of its own: if the crashed thread holds a lock the report
@@ -957,6 +1038,7 @@ static DWORD WINAPI crash_report_thread_old(void* p)
         }
     } else
         logf(&g_kit_mod, SK_ERROR, "crash report: no minidump (MiniDumpWriteDump failed)");
+    maybe_show_rtss_crash_dialog(j->ep);
     return 0;
 }
 
@@ -981,16 +1063,17 @@ static DWORD WINAPI crash_report_thread(void* p)
     report_step("the minidump", [&] { dumped = write_minidump(logs_dir() + L"\\" + widen(j->base) + L".dmp", j->ep, j->tid); });
     if (!dumped) {
         report_step("the log line", [&] { logf(&g_kit_mod, SK_ERROR, "crash report: no minidump (MiniDumpWriteDump failed)"); });
-        return 0;
+    } else {
+        report_step("the archive with the minidump", [&] {
+            std::string zip2 = bundle_for_problem("the game crashed", path);
+            if (zip2 != path && zip2 != zip) {
+                mark_problem(zip2, "crashed");
+                if (!zip.empty() && zip != path)
+                    DeleteFileW(widen(zip).c_str());
+            }
+        });
     }
-    report_step("the archive with the minidump", [&] {
-        std::string zip2 = bundle_for_problem("the game crashed", path);
-        if (zip2 != path && zip2 != zip) {
-            mark_problem(zip2, "crashed");
-            if (!zip.empty() && zip != path)
-                DeleteFileW(widen(zip).c_str());
-        }
-    });
+    report_step("the RTSS dialog", [&] { maybe_show_rtss_crash_dialog(j->ep); });
     return 0;
 }
 
@@ -1038,7 +1121,9 @@ void diag_offstack_report(EXCEPTION_POINTERS* ep)
     job_take(g_so_job, ep); // BUG-1020
     g_so_job.tid = GetCurrentThreadId();
     SetEvent(g_so_go);
-    WaitForSingleObject(g_so_done, kReportWaitMs);
+    if (WaitForSingleObject(g_so_done, kReportWaitMs) == WAIT_TIMEOUT &&
+        g_rtss_dialog_open.load(std::memory_order_acquire) != 0)
+        WaitForSingleObject(g_so_done, kRtssDialogWaitMs);
 }
 
 static LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep)
@@ -1050,7 +1135,9 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep)
             job_take(g_so_job, ep); // BUG-1020 (two memcpy, no stack of note)
             g_so_job.tid = GetCurrentThreadId();
             SetEvent(g_so_go);
-            WaitForSingleObject(g_so_done, kReportWaitMs);
+            if (WaitForSingleObject(g_so_done, kReportWaitMs) == WAIT_TIMEOUT &&
+                g_rtss_dialog_open.load(std::memory_order_acquire) != 0)
+                WaitForSingleObject(g_so_done, kRtssDialogWaitMs);
         }
         return g_next_filter ? g_next_filter(ep) : EXCEPTION_CONTINUE_SEARCH;
     }
@@ -1064,6 +1151,8 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep)
         job.base = report_base(true);
         job_take(job, ep); // BUG-1020
         job.tid = GetCurrentThreadId();
+        bool rtss_ui = is_rtss_fault(job.ep) && instance_id() <= 1 &&
+                       GetEnvironmentVariableW(L"SPOREKIT_NO_DIALOGS", nullptr, 0) == 0;
         char b[512];
         std::string bname = build_name_str();
         snprintf(b, sizeof b,
@@ -1075,9 +1164,13 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep)
         logf(&g_kit_mod, SK_ERROR, "the game crashed: exception 0x%08lX at 0x%08X %s", code, (unsigned)eip, w.c_str());
         HANDLE t = CreateThread(nullptr, 0, crash_report_thread, &job, 0, nullptr);
         if (t) {
-            if (WaitForSingleObject(t, kReportWaitMs) != WAIT_OBJECT_0)
+            DWORD first_wait = rtss_ui ? 30000u : kReportWaitMs;
+            DWORD wr = WaitForSingleObject(t, first_wait);
+            if (wr == WAIT_TIMEOUT && g_rtss_dialog_open.load(std::memory_order_acquire) != 0)
+                wr = WaitForSingleObject(t, kRtssDialogWaitMs);
+            if (wr != WAIT_OBJECT_0)
                 logf(&g_kit_mod, SK_ERROR, "the full crash report did not finish in %lu s (the short one stays)",
-                     kReportWaitMs / 1000);
+                     first_wait / 1000);
             CloseHandle(t);
         }
     }

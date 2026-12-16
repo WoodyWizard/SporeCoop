@@ -7,7 +7,9 @@
 #include <windows.h>
 #include <iphlpapi.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -53,25 +55,154 @@ static char g_fault_text[200];
 static std::vector<Addr> g_old_cache;
 static DWORD g_old_at;
 
+static bool parse_ipv4_octets(const std::string& ip, uint8_t b[4])
+{
+    unsigned o0 = 0, o1 = 0, o2 = 0, o3 = 0;
+    char extra = 0;
+    if (sscanf(ip.c_str(), "%u.%u.%u.%u%c", &o0, &o1, &o2, &o3, &extra) != 4)
+        return false;
+    if (o0 > 255 || o1 > 255 || o2 > 255 || o3 > 255)
+        return false;
+    b[0] = (uint8_t)o0;
+    b[1] = (uint8_t)o1;
+    b[2] = (uint8_t)o2;
+    b[3] = (uint8_t)o3;
+    return true;
+}
+
+static bool is_vpn_octets(const uint8_t b[4])
+{
+    // Radmin VPN (26.0.0.0/8), Tailscale/CGNAT (100.64.0.0/10), Hamachi (25.0.0.0/8).
+    return b[0] == 26 || (b[0] == 100 && (b[1] & 0xC0u) == 64u) || b[0] == 25;
+}
+
+static bool is_private_lan_octets(const uint8_t b[4])
+{
+    return b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31) || (b[0] == 192 && b[1] == 168);
+}
+
+static std::string lower_ascii_w(const wchar_t* w)
+{
+    std::string out;
+    if (!w)
+        return out;
+    for (size_t i = 0; w[i] && i < 256; i++) {
+        wchar_t ch = w[i];
+        if (ch >= L'A' && ch <= L'Z')
+            out.push_back((char)(ch - L'A' + 'a'));
+        else if (ch >= 0x20 && ch < 0x7F)
+            out.push_back((char)ch);
+        else
+            out.push_back(' ');
+    }
+    return out;
+}
+
+static bool has_token(const std::string& text, const char* const* toks, size_t n)
+{
+    if (text.empty())
+        return false;
+    for (size_t i = 0; i < n; i++)
+        if (text.find(toks[i]) != std::string::npos)
+            return true;
+    return false;
+}
+
+static bool is_vpn_adapter_name(const std::string& desc, const std::string& friendly)
+{
+    static const char* const kVpnTokens[] = {"radmin",   "tailscale", "zerotier", "wireguard",
+                                             "hamachi",  "openvpn",   "nordlynx", "playit"};
+    constexpr size_t kN = sizeof(kVpnTokens) / sizeof(kVpnTokens[0]);
+    return has_token(desc, kVpnTokens, kN) || has_token(friendly, kVpnTokens, kN);
+}
+
+static bool is_virtual_bridge_name(const std::string& desc, const std::string& friendly)
+{
+    static const char* const kVirtTokens[] = {"vethernet", "hyper-v",   "wsl",       "docker",  "virtualbox",
+                                              "vmware",    "loopback",  "npcap",     "bluetooth", "km-test",
+                                              "host-only", "teredo",    "isatap"};
+    constexpr size_t kN = sizeof(kVirtTokens) / sizeof(kVirtTokens[0]);
+    return has_token(desc, kVirtTokens, kN) || has_token(friendly, kVirtTokens, kN);
+}
+
+bool is_vpn_ip(const std::string& ip)
+{
+    uint8_t b[4];
+    return parse_ipv4_octets(ip, b) && is_vpn_octets(b);
+}
+
+bool is_private_lan_ip(const std::string& ip)
+{
+    uint8_t b[4];
+    return parse_ipv4_octets(ip, b) && is_private_lan_octets(b);
+}
+
+bool only_private_lan(const std::vector<Addr>& addrs)
+{
+    if (addrs.empty())
+        return false;
+    for (const auto& a : addrs) {
+        if (a.is_vpn || is_vpn_ip(a.ip) || !is_private_lan_ip(a.ip))
+            return false;
+    }
+    return true;
+}
+
+bool only_private_lan()
+{
+    return only_private_lan(list());
+}
+
+// BUG-1853: Rank IPv4 addresses: (0) gaming VPNs first, (1) public/non-RFC1918 physical interfaces,
+// (2) physical LAN (Ethernet/Wi-Fi RFC1918), and skip/demote virtual host-only bridges (WSL/Docker/Hyper-V/VMware/VBox).
 static void parse(const IP_ADAPTER_ADDRESSES* aa, std::vector<Addr>& out)
 {
+    struct Ranked {
+        Addr addr;
+        int tier;
+    };
+    std::vector<Ranked> cand;
+    bool have_non_virtual = false;
     for (auto* a = aa; a; a = a->Next) {
         if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK)
             continue;
+        std::string desc = lower_ascii_w(a->Description);
+        std::string friendly = lower_ascii_w(a->FriendlyName);
+        bool vpn_name = is_vpn_adapter_name(desc, friendly);
+        bool virt_name = !vpn_name && is_virtual_bridge_name(desc, friendly);
         for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
             auto* sin = (sockaddr_in*)u->Address.lpSockaddr;
             if (!sin || sin->sin_family != AF_INET)
                 continue;
             uint32_t ip = sin->sin_addr.s_addr;
             const uint8_t* b = (const uint8_t*)&ip;
-            if (b[0] == 127 || (b[0] == 169 && b[1] == 254))
+            if (!ip || b[0] == 127 || (b[0] == 169 && b[1] == 254) || b[0] >= 224)
                 continue;
             int plen = u->OnLinkPrefixLength;
             uint32_t mask = plen <= 0 ? 0 : htonl(plen >= 32 ? 0xFFFFFFFFu : ~(0xFFFFFFFFu >> plen));
             char s[32];
             snprintf(s, sizeof s, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
-            out.push_back({s, (ip & mask) | ~mask});
+            bool dup = false;
+            for (const auto& c : cand) {
+                if (c.addr.ip == s) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup)
+                continue;
+            bool vpn = vpn_name || is_vpn_octets(b);
+            int tier = vpn ? 0 : virt_name ? 3 : is_private_lan_octets(b) ? 2 : 1;
+            if (tier < 3)
+                have_non_virtual = true;
+            cand.push_back({{s, (ip & mask) | ~mask, vpn}, tier});
         }
+    }
+    std::stable_sort(cand.begin(), cand.end(), [](const Ranked& a, const Ranked& b) { return a.tier < b.tier; });
+    for (auto& c : cand) {
+        if (have_non_virtual && c.tier >= 3)
+            continue; // skip virtual host-only bridges when real VPN/LAN adapters are present
+        out.push_back(std::move(c.addr));
     }
 }
 
@@ -163,11 +294,12 @@ static void add_ip(std::vector<Addr>& out, uint32_t ip)
     for (auto& a : out)
         if (inet_addr(a.ip.c_str()) == ip)
             return;
-    bool priv = b[0] == 10 || (b[0] == 172 && (b[1] & 0xF0) == 16) || (b[0] == 192 && b[1] == 168);
+    bool priv = is_private_lan_octets(b);
+    bool vpn = is_vpn_octets(b);
     uint32_t mask = priv ? htonl(0xFFFFFF00u) : 0xFFFFFFFFu;
     char s[32];
     snprintf(s, sizeof s, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
-    out.push_back({s, priv ? (ip & mask) | ~mask : 0xFFFFFFFFu});
+    out.push_back({s, priv ? (ip & mask) | ~mask : 0xFFFFFFFFu, vpn});
 }
 
 static DWORD socket_lookup(std::vector<Addr>& out)
@@ -197,6 +329,8 @@ static DWORD socket_lookup(std::vector<Addr>& out)
                 add_ip(out, ((sockaddr_in*)r->ai_addr)->sin_addr.s_addr);
         freeaddrinfo(res);
     }
+    auto rank = [](const Addr& a) { return a.is_vpn ? 0 : is_private_lan_ip(a.ip) ? 2 : 1; };
+    std::stable_sort(out.begin(), out.end(), [&](const Addr& a, const Addr& b) { return rank(a) < rank(b); });
     return NO_ERROR;
 }
 
@@ -409,7 +543,7 @@ int command(int argc, const char* const* argv, SkOut* out)
         g_faults ? " last_fault=" : "", g_faults ? g_fault_text : "");
     for (auto& x : v) {
         const uint8_t* b = (const uint8_t*)&x.broadcast;
-        SAY("  %s broadcast %u.%u.%u.%u\n", x.ip.c_str(), b[0], b[1], b[2], b[3]);
+        SAY("  %s broadcast %u.%u.%u.%u%s\n", x.ip.c_str(), b[0], b[1], b[2], b[3], x.is_vpn ? " [vpn]" : "");
     }
     return 0;
 }

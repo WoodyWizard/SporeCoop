@@ -282,7 +282,7 @@ static void recs_load()
         }
     }
     g_loaded += n;
-    if (n)
+    if (n && H && M)
         H->log(M, SK_INFO, "own progress: %d player record(s) read from the store of %s", n, store::world_name().c_str());
 }
 static void recs_save(pstore::Store& s, int64_t now)
@@ -308,7 +308,7 @@ static void recs_adopt(const std::string& from, const std::string& to)
     g_recs[to] = it->second;
     g_recs.erase(it);
 }
-static bool g_store_reg = store::add({pstore::kRecProgress, recs_save, recs_adopt});
+static bool g_store_reg = store::add({pstore::kRecProgress, recs_save, recs_adopt, recs_load});
 
 static void host_record(uint8_t player, const Values& v)
 {
@@ -874,8 +874,19 @@ void on_message(uint8_t from, net::Reader& r)
         if (mode != game::mode_id() || g_synced)
             return; // an answer for another stage (asked again), or a second answer
         g_sets++;
-        if (has)
+        if (has) {
             apply_values(v);
+        } else if (g_restore_fix && mode == modes::kCreature &&
+                   (rivals::active_in_stage() || (active() && game::brain_level() > 0))) {
+            // BUG-1848: do not inherit Host's progressed Brain/bar/DNA from the saved world copy when Guest has
+            // no stored record for this world (prevents instant false #2 finish + 300s countdown in Rivals).
+            Values starter;
+            starter.mode = modes::kCreature;
+            starter.dna = 0.f;
+            starter.bar = 0.f;
+            starter.level = 0;
+            apply_values(starter);
+        }
         g_synced = true;
         g_synced_mode = mode;
         g_synced_epoch = game::stage_epoch(mode);

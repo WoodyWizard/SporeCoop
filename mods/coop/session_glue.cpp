@@ -37,6 +37,7 @@ void on_peer_menu_or_share(uint8_t peer);
 }
 
 namespace coop_core {
+void dna_apply_own_wallet_gain(float raw, float bar_step); // defined in dna.cpp (BUG-1850)
 
 // BUG-0019: the world sent after an evolution was saved while the host's game played the
 // cinematic of the evolution (CRG_SpeciesMigrate, a caption waiting for OK): the creature in it is
@@ -560,13 +561,12 @@ void follow_phase(double now)
             if (r.evo_inplace) { // BUG-0508: the evolution in place, unless it needs the world after all
                 r.evo_inplace = false;
                 // (every Creature evolution plays a cinematic after the editor, ~10 s, and the host's avatar
-                // takes the new species only after it: lab 20261103-173315; the migration is what the
-                // guest's game cannot get without the world, BUG-0019)
+                // takes the new species only after it: lab 20261103-173315; BUG-1847: do not abort evo_inplace
+                // when a migration starts because wsync s_nest + nest kKindMigrate sync migrations in place)
                 int age = host_avatar_age(), mig = g_mode == modes::kCreature ? host_migration() : -1;
-                const char* why = !evolve_inplace_ok(id, r, g_mode)                      ? "left the world or stage"
-                                  : g_mode == modes::kCreature && mig < 0                  ? "the migration state is unknown"
-                                  : mig > 0 && mig != g_evo_migration_before              ? "a migration started"
-                                                                                         : nullptr;
+                const char* why = !evolve_inplace_ok(id, r, g_mode)     ? "left the world or stage"
+                                  : g_mode == modes::kCreature && mig < 0 ? "the migration state is unknown"
+                                                                          : nullptr;
                 // (the age is no sign: the evolved avatar is a hatchling, age 0, for a few seconds after the
                 // cinematic of every evolution, lab 20261103-173652)
                 if (!why) {
@@ -1276,21 +1276,31 @@ void setup_callbacks()
                 return;
             }
             if (r.ok() && d > 0 && d < 10000) {
-                // GD-09 (BUG-1817): clamp per-message burst to 300 DNA and pace Host-away returns via dna_pace_gain.
+                // GD-09 (BUG-1817) / BUG-1850: clamp per-message burst to 300 DNA; in Own Wallet mode
+                // (all.shared_dna == 0), pace ONLY evolution_bar by 1/N and keep full spendable wallet DNA.
+                constexpr uint8_t kDnaAddUnpaced = 3; // matches dna.cpp
                 if (d > 300.f)
                     d = 300.f;
-                if (flags == kDnaAddSoloAway)
-                    d = dna_pace_gain(d);
-                if (add == dna_route::Add::Pay && d > 0.f) {
-                    dna_host_gain({dna_ledger::Cause::Earned, from, d}, game::dna());
-                    game::dna_add_raw(d);
-                    feed(g_sess.name_of(from) + i18n::tr(" earned ", " получил(а) ") + std::to_string((int)d) +
-                         i18n::tr(" DNA", " ДНК"));
-                } else if (add == dna_route::Add::Owe && d > 0.f && g_dna_owed < 100000) {
-                    trace::line("dna", "from %u +%.0f kept as owed (no own creature now)", from, d);
+                const bool unpaced_own_wallet =
+                    own_dna_on() && g_mode == modes::kCreature &&
+                    (flags == kDnaAddUnpaced || flags == kDnaAddSoloAway);
+                const float bar_step = unpaced_own_wallet
+                                           ? dna_pace_gain(d)
+                                           : (flags == kDnaAddSoloAway ? dna_pace_gain(d) : d);
+                const float wallet_gain = unpaced_own_wallet ? d : bar_step;
+                if (add == dna_route::Add::Pay && wallet_gain > 0.f) {
+                    dna_host_gain({dna_ledger::Cause::Earned, from, wallet_gain}, game::dna());
+                    if (unpaced_own_wallet && bar_step < wallet_gain - 0.001f)
+                        dna_apply_own_wallet_gain(wallet_gain, bar_step);
+                    else
+                        game::dna_add_raw(wallet_gain);
+                    feed(g_sess.name_of(from) + i18n::tr(" earned ", " получил(а) ") +
+                         std::to_string((int)wallet_gain) + i18n::tr(" DNA", " ДНК"));
+                } else if (add == dna_route::Add::Owe && wallet_gain > 0.f && g_dna_owed < 100000) {
+                    trace::line("dna", "from %u +%.0f kept as owed (no own creature now)", from, wallet_gain);
                     if (g_dna_owed <= 0)
                         g_dna_owed_world = g_stage_world; // BUG-0233: paid only into this world
-                    g_dna_owed += d; // in an editor or a load: paid when our creature is back
+                    g_dna_owed += wallet_gain; // in an editor or a load: paid when our creature is back
                 }
             } else if (r.ok() && d < 0 && d > -100000) { // BUG-0466: a guest's own spend
                 g_dna_spends_got++;

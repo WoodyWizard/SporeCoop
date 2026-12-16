@@ -189,9 +189,10 @@ void behaviour_anim_counts(uint32_t* seen, uint32_t* idle);
 // creators and the one stop (docs/re/creature.md#creature-effects-relay).
 struct EffectEvent {
     uint32_t id = 0;    // the effect id (FNV hash of its name)
-    uint32_t key = 0;   // the key it is kept under in the pool (the effect id unless the game renames it)
-    uint8_t pool = 0;   // 1 or 2 for a start, 0 for a stop
+    uint32_t key = 0;   // pool 1/2: pool key; pool 3 start: bone index; stop: key to stop
+    uint8_t pool = 0;   // 1, 2, 3 for a start; 0 (pools 1/2) or 3 (attached effect) for a stop
     bool stop = false;
+    uint32_t extra = 0; // pool 3 start: attached-effect stop key (CreateEffect 3rd arg, e.g. 0xE1B24DDB)
 };
 using EffectListener = void (*)(void* creature, const EffectEvent& ev);
 void set_effect_listener(EffectListener fn);
@@ -248,8 +249,9 @@ void effect_hook_cost(double& sum, double& max, uint64_t& calls);
 void set_effect_log(bool on); // support logging of every effect the game creates (coop.effects log on)
 // the game's own pool calls, for a relayed effect (start: the same create+start as StartOrStop...)
 void* start_effect(void* c, const EffectEvent& ev);
-// the game's one-shot creature effect (pool 3 in EffectEvent: key = the bone index)
-void* create_creature_effect(void* c, int bone, uint32_t effect_id);
+// the game's attached/one-shot creature effect (pool 3 in EffectEvent: key = bone index, extra = stop key)
+void* create_creature_effect(void* c, int bone, uint32_t effect_id, uint32_t extra = 0);
+bool stop_creature_effect(void* c, uint32_t key, bool hard = false);
 bool stop_effect(void* c, uint32_t key);
 // the game's state: the effect object of `key` in the creature's pools, and whether it is active (vt 0x10)
 void* effect_from_pools(void* c, uint32_t key);
@@ -406,6 +408,8 @@ void* find_object(uint32_t noun, const net::Vec3& pos, float max_dist);
 // tick (a puppet), or null for the avatar; NPCTickAI then runs with mpAvatar swapped to it.
 // During the swap avatar() still returns the real avatar.
 using AiTargetPicker = void* (*)(void* npc);
+// Sentinel returned by AiTargetPicker to skip o_NPCTickAI for this tick (BUG-1845: hold Guest packmate when owner puppet is absent).
+inline void* ai_skip_sentinel() { return reinterpret_cast<void*>(static_cast<uintptr_t>(1)); }
 void set_ai_target_picker(AiTargetPicker fn);
 // Extra AI suppression predicate for NPCTickAI (adventure.cpp: paired guest scenario creatures only)
 using AiSkipFn = bool (*)(void* creature);

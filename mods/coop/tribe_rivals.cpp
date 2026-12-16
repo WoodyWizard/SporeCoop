@@ -1918,6 +1918,27 @@ static bool g_minimap_rebuild_queued = false;
 static game::LiveRef g_persp_old_tribe;
 static game::LiveRef g_persp_new_tribe;
 static bool g_persp_ui_queued = false;
+// BUG-1851: Gate Tribe Rivals world/D3D9 mutations on !cinematic_playing + stage settle and run outside Present().
+static constexpr double kTribeStageSettleSec = 2.0;
+static double g_stage_entered_at = -1.0;
+static uint32_t g_stage_epoch = 0;
+static bool g_host_assign_queued = false;
+static double g_last_assign_q = 0.0;
+static bool g_pack_pets_queued = false;
+static double g_last_pack_pet_q = 0.0;
+static bool g_guest_persp_queued = false;
+static bool g_guest_sp_sync_queued = false;
+static bool g_guest_hut_sync_queued = false;
+
+static bool stage_settled(double now)
+{
+    if (world::cinematic_playing())
+        return false;
+    if (g_stage_entered_at < 0.0 || now - g_stage_entered_at < kTribeStageSettleSec)
+        return false;
+    return true;
+}
+
 LIFECYCLE_STATE(
     "tribe_rivals.minimap_q", lifecycle::kSession | lifecycle::kWorld, nullptr,
     [] {
@@ -1925,8 +1946,20 @@ LIFECYCLE_STATE(
         g_persp_ui_queued = false;
         g_persp_old_tribe = {};
         g_persp_new_tribe = {};
+        g_host_assign_queued = false;
+        g_last_assign_q = 0.0;
+        g_pack_pets_queued = false;
+        g_last_pack_pet_q = 0.0;
+        g_guest_persp_queued = false;
+        g_guest_sp_sync_queued = false;
+        g_guest_hut_sync_queued = false;
     },
-    []() -> size_t { return (g_minimap_rebuild_queued ? 1 : 0) + (g_persp_ui_queued ? 1 : 0); });
+    []() -> size_t {
+        return (g_minimap_rebuild_queued ? 1 : 0) + (g_persp_ui_queued ? 1 : 0) +
+               (g_host_assign_queued ? 1 : 0) + (g_pack_pets_queued ? 1 : 0) +
+               (g_guest_persp_queued ? 1 : 0) + (g_guest_sp_sync_queued ? 1 : 0) +
+               (g_guest_hut_sync_queued ? 1 : 0);
+    });
 
 static void clear_tribe_selection(void* t)
 {
@@ -2088,6 +2121,55 @@ static void apply_guest_perspective(bool ui_refresh = true)
     guest_sync_species();
     // BUG-1620 / EXP-02: Sync guest own tribe hut tier (+0x38) and Tribe HUD cap (+0x10) right after swap.
     sync_tribe_hut_tier(target, me, g_guest_subjugated, true, g_guest_npc_rels_rx);
+}
+
+static void guest_perspective_task(void*)
+{
+    g_guest_persp_queued = false;
+    if (!active() || !is_guest() || world::cinematic_playing() || world::save_busy())
+        return;
+    apply_guest_perspective(true);
+}
+
+static void queue_guest_perspective()
+{
+    if (!H || g_guest_persp_queued || !active() || !is_guest())
+        return;
+    g_guest_persp_queued = true;
+    H->run_outside_frame(guest_perspective_task, nullptr);
+}
+
+static void guest_sync_species_task(void*)
+{
+    g_guest_sp_sync_queued = false;
+    if (!g_tribe_082_fix || !active() || !is_guest() || world::cinematic_playing() || world::save_busy())
+        return;
+    guest_sync_species();
+}
+
+static void queue_guest_sync_species()
+{
+    if (!H || g_guest_sp_sync_queued || !g_tribe_082_fix || !active() || !is_guest())
+        return;
+    g_guest_sp_sync_queued = true;
+    H->run_outside_frame(guest_sync_species_task, nullptr);
+}
+
+static void guest_hut_sync_task(void*)
+{
+    g_guest_hut_sync_queued = false;
+    if (!active() || !is_guest() || world::cinematic_playing())
+        return;
+    if (void* mt = tribe_of_player(my_id()))
+        sync_tribe_hut_tier(mt, my_id(), g_guest_subjugated, true, g_guest_npc_rels_rx);
+}
+
+static void queue_guest_hut_sync()
+{
+    if (!H || g_guest_hut_sync_queued || !active() || !is_guest())
+        return;
+    g_guest_hut_sync_queued = true;
+    H->run_outside_frame(guest_hut_sync_task, nullptr);
 }
 
 // ---- Wire send helpers (MSG_RIVALS_FACTION = 81, Stage::Tribe) ----
@@ -2677,7 +2759,8 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             return;
         g_assign_rev = rev;
         g_guest_assign = std::move(list);
-        apply_guest_perspective();
+        if (stage_settled(H ? H->time_seconds() : 0.0))
+            queue_guest_perspective(); // BUG-1851: never call SetPlayerTribe/SimCamGoTo inside Present/net poll
         // EXP-01: prune any stale NPC relation entry that now matches an assigned player tribe (by pol, pos, or ptr).
         g_guest_npc_rels.erase(
             std::remove_if(g_guest_npc_rels.begin(), g_guest_npc_rels.end(),
@@ -2726,9 +2809,9 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                 *(float*)((uint8_t*)cp + 0x10F4) = (float)std::max(1, g_last_win_needed);
             }
         }
-        // BUG-1620 / EXP-02: Sync guest's own tribe hut tier (+0x38) and HUD pop cap (+0x10) from authoritative count.
+        // BUG-1620 / EXP-02 / BUG-1851: Sync guest's own tribe hut tier (+0x38) and HUD cap (+0x10) outside Present().
         if (my_t)
-            sync_tribe_hut_tier(my_t, my_id(), my_subjugated, true, true);
+            queue_guest_hut_sync();
         return;
     }
     if (subkind == SK_GIFT && is_host() && from != 0) {
@@ -3219,6 +3302,34 @@ static void host_spawn_pack_pets()
             host_spawn_pack_pets_for(pl.id);
 }
 
+static void host_spawn_pack_pets_task(void*)
+{
+    g_pack_pets_queued = false;
+    if (!g_pack_pets_fix || !is_host() || !active() || !S || world::cinematic_playing() || world::save_busy())
+        return;
+    host_spawn_pack_pets();
+}
+
+static void queue_host_spawn_pack_pets(double now)
+{
+    if (!H || g_pack_pets_queued || !g_pack_pets_fix || !is_host() || !active() || !S)
+        return;
+    if (now - g_last_pack_pet_q < 0.5)
+        return;
+    bool any_pending = false;
+    for (const auto& pl : S->players()) {
+        if (rivals::valid_player(pl.id) && !g_pack_pets.spawned[pl.id] && tribe_of_player(pl.id)) {
+            any_pending = true;
+            break;
+        }
+    }
+    if (!any_pending)
+        return;
+    g_last_pack_pet_q = now;
+    g_pack_pets_queued = true;
+    H->run_outside_frame(host_spawn_pack_pets_task, nullptr);
+}
+
 static void host_deliver_creature_payouts()
 {
     // H16-3: Deliver pending Creature-stage draft payouts whenever Host is in Tribe stage,
@@ -3472,6 +3583,37 @@ static void host_ensure_assignments(double now)
         if (changed)
             host_sync_npc_rels_to_guests(); // EXP-01: immediately refresh guest NPC lists after assignment change
     }
+}
+
+static void host_ensure_assignments_task(void*)
+{
+    g_host_assign_queued = false;
+    if (!H || !is_host() || !active() || world::cinematic_playing() || world::save_busy())
+        return;
+    host_ensure_assignments(H->time_seconds());
+}
+
+static void queue_host_ensure_assignments(double now)
+{
+    if (!H || g_host_assign_queued || !is_host() || !active() || !S)
+        return;
+    bool urgent = !g_owned[0].ptr || !tribe_alive(g_owned[0].ptr, g_owned[0].serial);
+    if (!urgent) {
+        for (const auto& pl : S->players()) {
+            if (pl.id != 0 && rivals::valid_player(pl.id)) {
+                const auto& ot = g_owned[pl.id];
+                if (!ot.ptr || !tribe_alive(ot.ptr, ot.serial)) {
+                    urgent = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!urgent && now - g_last_assign_q < 0.25)
+        return;
+    g_last_assign_q = now;
+    g_host_assign_queued = true;
+    H->run_outside_frame(host_ensure_assignments_task, nullptr);
 }
 
 static void host_eval_tick(double now)
@@ -4079,6 +4221,8 @@ static void reset_live_pointers_for_editor()
     g_last_assign_tx = 0.0;
     g_last_food_tx = 0.0;
     g_last_rel_tx = 0.0;
+    g_stage_entered_at = -1.0;
+    g_stage_epoch = 0;
 }
 
 static void reset_runtime(bool restore_game)
@@ -4138,6 +4282,8 @@ static void reset_runtime(bool restore_game)
     g_last_win_needed = 1;
     g_guest_away_food.reset();
     g_guest_away_food_hold_until = -100.0;
+    g_stage_entered_at = -1.0;
+    g_stage_epoch = 0;
     if (!in_editor_or_load_mode())
         g_away_ops.clear();
 }
@@ -4256,16 +4402,26 @@ void tick(double now)
     g_was_active = true;
     if (uint32_t w = modes::current_world())
         g_rivals_world = w;
+    uint32_t ep = game::stage_epoch(modes::kTribe);
+    if (ep != g_stage_epoch || g_stage_entered_at < 0.0) {
+        g_stage_epoch = ep;
+        g_stage_entered_at = now;
+    }
     store_load_if_opened();
+    const bool settled = stage_settled(now);
 
     if (is_host()) {
         // BUG-1719 / BUG-1717: Top-of-tick safety reset for conquer hint and away food visit budget.
         g_conquer_hint_owner = kNoOwner;
         if (now > g_host_away_food_until)
             g_away_food_budget.end_visit();
-        host_ensure_assignments(now);
+        // BUG-1851: Gate tribe formation, species swaps, and pack-pet spawns on !cinematic + stage settle,
+        // and dispatch all D3D9/Simulator mutations outside Present() via H->run_outside_frame().
+        if (settled) {
+            queue_host_ensure_assignments(now);
+            queue_host_spawn_pack_pets(now);
+        }
         host_drain_away_ops(now);
-        host_spawn_pack_pets();
         host_deliver_creature_payouts();
         host_tribe_ai_and_peace_tick(now); // BUG-1580
         host_wipe_recovery_tick(now); // BUG-1571
@@ -4280,7 +4436,10 @@ void tick(double now)
             host_sync_npc_rels_to_guests();
         }
     } else if (is_guest()) {
-        apply_guest_perspective();
+        // BUG-1851: Gate guest perspective swap, species sync, and hut sync on !cinematic + stage settle,
+        // dispatching all world/camera/D3D9 mutations outside Present().
+        if (settled && (!g_swapped || !g_camera_centered || tribe::player_tribe() != tribe_of_player(my_id())))
+            queue_guest_perspective();
         // Preserve guest's own tribe food delta accumulated while host was temporarily away/in editor (H5-1).
         bool away_now = tribe::local_play();
         if (void* mt = tribe_of_player(my_id())) {
@@ -4301,17 +4460,16 @@ void tick(double now)
                 }
             }
         }
-        if (g_tribe_082_fix && now - g_last_guest_sp_sync >= 0.5) {
+        if (settled && g_tribe_082_fix && now - g_last_guest_sp_sync >= 0.5) {
             g_last_guest_sp_sync = now;
-            guest_sync_species();
+            queue_guest_sync_species();
         }
         if (wipe_recovery_active())
             ensure_baby_button_unlocked();
-        if (g_swapped && now - g_last_guest_pvp_rel >= 1.0) {
+        if (settled && g_swapped && now - g_last_guest_pvp_rel >= 1.0) {
             g_last_guest_pvp_rel = now;
             sync_pvp_native_relations();
-            if (void* mt = tribe_of_player(my_id()))
-                sync_tribe_hut_tier(mt, my_id(), g_guest_subjugated, true);
+            queue_guest_hut_sync();
         }
     }
 }

@@ -21,7 +21,7 @@
 #include "fixes.h"
 #include "gamefixes.h"
 #include "bone_rules.h"
-#include <unordered_map>
+#include "social.h"
 
 using namespace skg;
 
@@ -653,15 +653,16 @@ static PlayAnim_t o_PlayAnim;
 static PlayAnimTo_t o_PlayAnimTo;
 
 static void bhv_report(void* self, uint32_t id, int how, int a, int b);
+static thread_local bool t_in_play_anim_to = false; // BUG-1855: prevent double K_START when PlayAnimTo calls PlayAnimation
 
 static int SK_THISCALL h_PlayAnim(void* self, uint32_t id, int block, int disable)
 {
-    if (g_anim_listener && !g_in_puppet_anim)
+    if (g_anim_listener && !g_in_puppet_anim && !t_in_play_anim_to)
         g_anim_listener(self, id, block, (disable & 0xFF) != 0, false);
     int r = o_PlayAnim(self, id, block, disable);
     if (!g_air.empty())
         air_reassert(self, 1);
-    if (r)
+    if (r && !t_in_play_anim_to)
         bhv_report(self, id, 1, disable & 0xFF, block);
     return r;
 }
@@ -670,7 +671,10 @@ static int SK_THISCALL h_PlayAnimTo(void* self, uint32_t id, void* other, int a,
 {
     if (g_anim_listener && !g_in_puppet_anim)
         g_anim_listener(self, id, block, false, true);
+    bool prev = t_in_play_anim_to;
+    t_in_play_anim_to = true;
     int r = o_PlayAnimTo(self, id, other, a, block);
+    t_in_play_anim_to = prev;
     if (!g_air.empty())
         air_reassert(self, 1);
     if (r)
@@ -1249,13 +1253,22 @@ static void* SK_THISCALL h_CreateCreatureFx(void* self, int bone, uint32_t id, u
     if (!on_main()) // the UI skinner's render thread: the original only
         return fx;
     if (g_fx_log)
-        { FxFrom f = fx_from(); H->log(M, SK_INFO, "fxcr: self %p avatar %p id %08X bone %d fx %p from %X,%X,%X,%X", self, avatar(), id, bone, fx, f.a[0], f.a[1], f.a[2], f.a[3]); }
-    if (fx && g_fx_relay_on.load(std::memory_order_relaxed)) {
+        { FxFrom f = fx_from(); H->log(M, SK_INFO, "fxcr: self %p avatar %p id %08X bone %d extra %08X fx %p from %X,%X,%X,%X", self, avatar(), id, bone, extra, fx, f.a[0], f.a[1], f.a[2], f.a[3]); }
+    if (fx && !g_in_relay && g_fx_relay_on.load(std::memory_order_relaxed)) {
         if (FxCreated* e = fx_find(fx))
             e->relayed = true;
-        report_effect(self, {id, (uint32_t)bone, 3, false});
+        report_effect(self, {id, (uint32_t)bone, 3, false, extra});
     }
     return fx;
+}
+typedef bool(SK_THISCALL* StopAttachedFx_t)(void*, uint32_t, bool);
+static StopAttachedFx_t o_StopAttachedFx;
+static bool SK_THISCALL h_StopAttachedFx(void* self, uint32_t key, bool hard)
+{
+    bool r = o_StopAttachedFx ? o_StopAttachedFx(self, key, hard) : false;
+    if (r && on_main() && !g_in_relay && g_fx_relay_on.load(std::memory_order_relaxed))
+        report_effect(self, {0, key, 3, true});
+    return r;
 }
 static CreateFx1_t o_CreateFx1;
 static CreateFx1Keyed_t o_CreateFx1Keyed;
@@ -1351,12 +1364,20 @@ void* create_world_effect(uint32_t id, const void* xform) { return create_effect
 // player, but one of ours; the relay hooks see it like a game effect and send it to the partners
 void* create_local_effect(uint32_t id, const void* xform) { return create_effect_at(id, xform, false); }
 
-void* create_creature_effect(void* c, int bone, uint32_t effect_id)
+void* create_creature_effect(void* c, int bone, uint32_t effect_id, uint32_t extra)
 {
     if (!c || !o_CreateCreatureFx)
         return nullptr;
     callguard::Hold relay(g_in_relay); // relayed: the hooks must not send it back
-    return o_CreateCreatureFx(c, bone, effect_id, 0);
+    return o_CreateCreatureFx(c, bone, effect_id, extra ? extra : effect_id);
+}
+
+bool stop_creature_effect(void* c, uint32_t key, bool hard)
+{
+    if (!c || !key || !o_StopAttachedFx)
+        return false;
+    callguard::Hold relay(g_in_relay); // relayed: the hooks must not send it back
+    return o_StopAttachedFx(c, key, hard);
 }
 
 void* start_effect(void* c, const EffectEvent& ev)
@@ -1438,6 +1459,7 @@ static AiSkipFn g_ai_skip;
 static void* g_swap_real; // the real avatar while an NPC ticks with a puppet as mpAvatar
 static void* g_swap_puppet; // ... the puppet written into mpAvatar, and the tuning lent to it
 static void* g_swap_lent;
+static bool g_swap_av_bit; // BUG-1842: true when kAvatarBit (0x200) was temporarily set on g_swap_puppet
 static uint32_t g_ai_swaps, g_swaps_restored;
 static bool g_swap_guard = true;      // coop.npc swapguard off: no restore after an unwind (BUG-0110)
 COOP_FIX("npc.swapguard", "BUG-0110", g_swap_guard, "creature: a fault in the NPC AI tick does not leave the puppet as the avatar");
@@ -1453,7 +1475,11 @@ static void SK_THISCALL h_NPCTickAI(void* self, float dt)
         return; // remote players drive their puppets, no local AI
     if (g_ai_skip && g_ai_skip(self))
         return; // adventure host-authoritative creatures (paired guest creatures only)
+    if (social::is_guest_social_npc(self))
+        return; // BUG-1842/1843: pause native AI while NPC is engaged in a Guest social game
     void* t = g_ai_picker && !g_swap_real ? g_ai_picker(self) : nullptr;
+    if (t == ai_skip_sentinel())
+        return; // BUG-1845: hold Guest-owned packmate in place while owner puppet is transiently absent
     void* nm = t ? cdecl_call<void*>(a_NounGet) : nullptr;
     void* real = nm ? field<void*>(nm, kNounAvatarOff) : nullptr;
     if (!real || t == real || t == self) {
@@ -1473,16 +1499,30 @@ static void SK_THISCALL h_NPCTickAI(void* self, float dt)
     if (lent)
         tun = lent;
     g_swap_lent = lent;
+    // BUG-1842: temporarily set kAvatarBit (0x200 at +0xB58) on t so GetRelationship (0xBA4358)
+    // skips the puppet's lent avatar tuning and reads the wild NPC's own default relation (+0xE84->+0x390).
+    bool set_av_bit = false;
+    if (skg::readable(t, kFlagsOff + 4)) {
+        uint32_t& fl = field<uint32_t>(t, kFlagsOff);
+        if ((fl & 0x200u) == 0) {
+            fl |= 0x200u;
+            set_av_bit = true;
+        }
+    }
+    g_swap_av_bit = set_av_bit;
     g_ai_swaps++;
     o_NPCTickAI(self, dt);
     if (g_swap_fault_test) { // tests: as if the game faulted in the tick and its handler unwound past us
         g_swap_fault_test = false;
         return;
     }
+    if (set_av_bit && skg::readable(t, kFlagsOff + 4))
+        field<uint32_t>(t, kFlagsOff) &= ~0x200u;
     if (lent && tun == lent)
         tun = nullptr;
     field<void*>(nm, kNounAvatarOff) = real;
     g_swap_real = g_swap_puppet = g_swap_lent = nullptr;
+    g_swap_av_bit = false;
 }
 
 // A fault inside o_NPCTickAI that the game's own handler catches unwinds past h_NPCTickAI: the
@@ -1520,9 +1560,9 @@ static void reset_call_guards()
         return;
     // BUG-1134: g_in_puppet_anim and g_in_relay are registered call guards now (callguard::reset above clears them,
     // core.call_guard_reset); the two thread_local ones cannot be registered (call_guard.h) and stay here
-    if (t_in_anim_fx || t_in_evt)
+    if (t_in_anim_fx || t_in_evt || t_in_play_anim_to)
         g_guards_reset++;
-    t_in_anim_fx = t_in_evt = false;
+    t_in_anim_fx = t_in_evt = t_in_play_anim_to = false;
 }
 uint32_t call_guards_reset() { return g_guards_reset; }
 void swap_guard_tick()
@@ -1535,6 +1575,8 @@ void swap_guard_tick()
     void* real = g_swap_real;
     if (nm && field<void*>(nm, kNounAvatarOff) == g_swap_puppet)
         field<void*>(nm, kNounAvatarOff) = real;
+    if (g_swap_av_bit && g_swap_puppet && creature_listed(g_swap_puppet) && skg::readable(g_swap_puppet, kFlagsOff + 4))
+        field<uint32_t>(g_swap_puppet, kFlagsOff) &= ~0x200u;
     if (g_swap_lent && g_swap_puppet && creature_listed(g_swap_puppet) && skg::readable(g_swap_puppet, 0xE88) &&
         field<void*>(g_swap_puppet, 0xE84) == g_swap_lent)
         field<void*>(g_swap_puppet, 0xE84) = nullptr;
@@ -1542,6 +1584,7 @@ void swap_guard_tick()
     H->log(M, SK_WARN, "creature AI: an NPC tick with a partner as the player did not return (a fault?): "
            "the avatar %p is the game's player again (puppet %p)", real, g_swap_puppet);
     g_swap_real = g_swap_puppet = g_swap_lent = nullptr;
+    g_swap_av_bit = false;
 }
 
 static swapledger::Ledger<512> g_ledger;
@@ -1705,6 +1748,10 @@ bool init(const SkHost* host, SkMod* mod)
     if (uintptr_t a = H->sym("Simulator::cCreatureBase::CreateEffect")) {
         int r = H->hook_create(M, (void*)a, (void*)h_CreateCreatureFx, (void**)&o_CreateCreatureFx);
         H->log(M, r ? SK_WARN : SK_INFO, "fxcr hook at %p: %d", (void*)a, r);
+    }
+    if (uintptr_t a = H->sym("SporeCoop::cCreatureBase_StopAttachedEffect")) { // BUG-1846
+        int r = H->hook_create(M, (void*)a, (void*)h_StopAttachedFx, (void**)&o_StopAttachedFx);
+        H->log(M, r ? SK_WARN : SK_INFO, "fxcr_stop hook at %p: %d", (void*)a, r);
     }
     if (uintptr_t a = H->sym("SporeCoop::CellGfx_Update")) { // BUG-1266
         int r = H->hook_create(M, (void*)a, (void*)h_CellGfxUpdate, (void**)&o_CellGfxUpdate);

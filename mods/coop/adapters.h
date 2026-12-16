@@ -21,12 +21,18 @@ namespace adapters {
 struct Addr {
     std::string ip;
     uint32_t broadcast; // network byte order
+    bool is_vpn = false; // BUG-1853: known gaming/tunnel VPN (Radmin, Tailscale, Hamachi, ZeroTier, WireGuard, ...)
 };
 
 void init(const SkHost* host, SkMod* mod); // no lookup yet: the first list() starts one
 // the last known addresses (main thread). With the fix: never calls GetAdaptersAddresses here,
 // starts a background lookup when the list is older than kMaxAgeMs.
 std::vector<Addr> list();
+// BUG-1853: IPv4 classification helpers so UI can show a concise LAN-only VPN hint when no VPN/public IP is present.
+bool is_vpn_ip(const std::string& ip);
+bool is_private_lan_ip(const std::string& ip);
+bool only_private_lan(const std::vector<Addr>& addrs);
+bool only_private_lan();
 uint32_t generation(); // changes when a lookup brought a new list (fix on; 0 with the fix off)
 int command(int argc, const char* const* argv, SkOut* out); // coop.adapters
 int shutdown();                                              // unload: lookups still running

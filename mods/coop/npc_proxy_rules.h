@@ -83,12 +83,14 @@ inline bool editor_hold(bool away, bool host_editor, bool held, bool host_menu_o
     return away && !host_menu_or_load && (host_editor || held);
 }
 
-// Guest local play while the host is in an editor (BUG-1630): when `editor_away_play` is true,
-// do not freeze proxies on the guest during the host's editor visit; hand NPCs over to local AI
-// via away_locals() so combat, hunting, and solo social play stay live while the host edits.
-inline bool guest_editor_hold(bool away, bool host_editor, bool held, bool host_menu_or_load, bool editor_away_play)
+// Guest local play while the host is in an editor (BUG-1630 / BUG-1858): when `editor_away_play` is true
+// in Creature stage, hand NPCs over to local AI via away_locals() instead of freezing proxies.
+// Outside Creature stage (Tribe/Civ, where away_locals() does not run), hold proxies across the host's
+// editor visit (e.g. Tribal Outfitter) so domesticated pets and Epic proxies are never wiped.
+inline bool guest_editor_hold(bool away, bool host_editor, bool held, bool host_menu_or_load, bool editor_away_play,
+                              bool in_creature_stage = true)
 {
-    return !editor_away_play && editor_hold(away, host_editor, held, host_menu_or_load);
+    return (!editor_away_play || !in_creature_stage) && editor_hold(away, host_editor, held, host_menu_or_load);
 }
 
 // BUG-0562: a standing proxy's target at radius `r` under this game's surface radius `sr` (the nest mound) by more

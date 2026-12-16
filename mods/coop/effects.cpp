@@ -25,6 +25,10 @@
 #include "tribe.h"
 #include "tribe_rivals.h"
 
+namespace mirror_fx {
+void tick_live(double now); // BUG-1846: safety TTL expiry for keyed pool-3 attached effects on mirrors
+}
+
 namespace effects {
 
 static const SkHost* H;
@@ -139,8 +143,8 @@ COOP_FIX("effects.scale_check", "BUG-1048", g_scale_fix, "effects: a partner's w
 // review item 3); false = dropped and counted.
 static bool valid_message(uint8_t player, uint8_t stop, uint8_t pool, uint32_t id, uint32_t key, const uint8_t* xf)
 {
-    if (stop) { // the sender stops a pool key: pool 0, the key in `key`
-        if (pool != 0) {
+    if (stop) { // the sender stops a pool key: pool 0 (pools 1/2) or pool 3 (attached effect), key in `key`
+        if (pool != 0 && pool != 3) {
             g_bad_pool++;
             return false;
         }
@@ -204,7 +208,11 @@ PLAYER_STATE("effects",
              });
 // the pool keys we sent a start for: a stop is sent once, not on every frame the game stops a key.
 // A fixed array: this is filled from inside the game's effect creation (no allocation there).
-static uint32_t g_sent_keys[64];
+struct SentKey {
+    uint32_t key = 0;
+    uint8_t pool = 0; // 0 = pools 1/2, 3 = pool 3 attached effect (BUG-1846)
+};
+static SentKey g_sent_keys[64];
 static size_t g_sent_n;
 // tests (BUG-1243): the last world effects sent and played here, with where the local player was then
 struct Recent {
@@ -292,6 +300,7 @@ struct Live {
     uint8_t player = 0xFF;
     uint32_t id = 0;
     net::Vec3 pos{};
+    uint32_t attach_key = 0; // BUG-1846: non-zero => keyed pool-3 attached effect on partner_puppet(player)
 };
 static constexpr size_t kLiveMax = 64;
 static constexpr double kLiveSec = 8.0;
@@ -675,8 +684,9 @@ static void process_local(void* creature, const game::EffectEvent& ev)
     }
     double t = now();
     if (ev.stop) { // a stop only for a start the partner got: the game stops some keys every frame
+        const uint8_t sp = (ev.pool == 3) ? 3u : 0u;
         size_t i = 0;
-        while (i < g_sent_n && g_sent_keys[i] != ev.key)
+        while (i < g_sent_n && !(g_sent_keys[i].key == ev.key && g_sent_keys[i].pool == sp))
             i++;
         if (i == g_sent_n)
             return;
@@ -702,12 +712,15 @@ static void process_local(void* creature, const game::EffectEvent& ev)
                        ev.id, ev.key, ev.pool);
             return;
         }
-        if (ev.pool == 1 || ev.pool == 2) {
+        // BUG-1846: also track keyed pool-3 attached effects (ev.extra != 0, e.g. Mating Call 0xE1B24DDB)
+        const uint32_t track_key = (ev.pool == 3) ? ev.extra : ev.key;
+        const uint8_t track_pool = (ev.pool == 3) ? 3u : 0u;
+        if ((ev.pool == 1 || ev.pool == 2 || (ev.pool == 3 && ev.extra != 0)) && track_key != 0) {
             bool have = false;
             for (size_t i = 0; i < g_sent_n; i++)
-                have |= g_sent_keys[i] == ev.key;
+                have |= (g_sent_keys[i].key == track_key && g_sent_keys[i].pool == track_pool);
             if (!have && g_sent_n < 64)
-                g_sent_keys[g_sent_n++] = ev.key;
+                g_sent_keys[g_sent_n++] = {track_key, track_pool};
         }
     }
 
@@ -726,6 +739,8 @@ static void process_local(void* creature, const game::EffectEvent& ev)
     w.u8(ev.pool);
     w.u32(ev.id);
     w.u32(ev.key);
+    if (!ev.stop && ev.pool == 3 && ev.extra != 0)
+        w.u32(ev.extra); // BUG-1846: optional attached-effect stop key
     C.sess->send_event(net::MSG_EFFECT, w);
 }
 
@@ -883,19 +898,63 @@ static bool set_world_effect_transform(void* fx, const void* xf)
     return true;
 }
 
+static void live_evict_oldest()
+{
+    if (g_live_n == 0)
+        return;
+    if (g_live[0].attach_key != 0) {
+        if (void* pup = partner_puppet(g_live[0].player))
+            if (game::stop_creature_effect(pup, g_live[0].attach_key, false))
+                g_live_stopped++;
+    } else {
+        if (game::effect_active(g_live[0].fx) && game::stop_world_effect(g_live[0].fx))
+            g_live_stopped++;
+        live_forget(g_live[0].fx, true);
+    }
+    memmove(g_live, g_live + 1, (g_live_n - 1) * sizeof g_live[0]);
+    g_live_n--;
+}
+
 static void live_add(void* fx, double t, uint8_t player = 0xFF, uint32_t id = 0, const net::Vec3& pos = {})
 {
     if (!fx)
         return;
     live_sync_world(game::mode_id(), C.world ? C.world() : 0);
-    if (g_live_n >= kLiveMax) { // more than 64 live: stop and forget the oldest
-        if (game::effect_active(g_live[0].fx) && game::stop_world_effect(g_live[0].fx))
-            g_live_stopped++;
-        live_forget(g_live[0].fx, true);
-        memmove(g_live, g_live + 1, (g_live_n - 1) * sizeof g_live[0]);
-        g_live_n--;
+    if (g_live_n >= kLiveMax) // more than 64 live: stop and forget the oldest
+        live_evict_oldest();
+    g_live[g_live_n++] = {fx, t, player, id, pos, 0u};
+}
+
+// BUG-1846: track keyed pool-3 attached effects (e.g. Mating Call 0xE1B24DDB) with a safety TTL
+// so a missed stop packet can never leave an attached effect looping forever.
+static void live_add_attached(uint8_t player, uint32_t id, uint32_t attach_key, double t)
+{
+    if (!attach_key)
+        return;
+    live_sync_world(game::mode_id(), C.world ? C.world() : 0);
+    for (size_t i = 0; i < g_live_n; i++) {
+        if (g_live[i].attach_key == attach_key && g_live[i].player == player) {
+            g_live[i].at = t;
+            g_live[i].id = id;
+            return;
+        }
     }
-    g_live[g_live_n++] = {fx, t, player, id, pos};
+    if (g_live_n >= kLiveMax)
+        live_evict_oldest();
+    g_live[g_live_n++] = {nullptr, t, player, id, {}, attach_key};
+}
+
+static void live_erase_attached(uint8_t player, uint32_t attach_key)
+{
+    if (!attach_key)
+        return;
+    size_t w = 0;
+    for (size_t i = 0; i < g_live_n; i++) {
+        if (g_live[i].attach_key == attach_key && g_live[i].player == player)
+            continue;
+        g_live[w++] = g_live[i];
+    }
+    g_live_n = w;
 }
 
 // VIS-15: only dedup continuous / high-rate Space loops (re-emitted within 0.25s and within 8 m of the
@@ -908,7 +967,7 @@ static Live* live_find_space_dedup(uint8_t player, uint32_t id, const net::Vec3&
         return nullptr;
     for (size_t i = g_live_n; i > 0; i--) {
         Live& e = g_live[i - 1];
-        if (e.player == player && e.id == id && (t - e.at) < kSpaceDedupWindowSec &&
+        if (e.attach_key == 0 && e.player == player && e.id == id && (t - e.at) < kSpaceDedupWindowSec &&
             net::dist(e.pos, pos) <= kSpaceDedupMaxDist && game::effect_active(e.fx))
             return &e;
     }
@@ -1006,6 +1065,19 @@ static void live_tick(double t, uint32_t mode, uint32_t world)
     size_t w = 0;
     for (size_t i = 0; i < g_live_n; i++) {
         Live e = g_live[i];
+        if (e.attach_key != 0) {
+            void* pup = partner_puppet(e.player);
+            if (!pup)
+                continue;
+            if (t - e.at >= max_sec) {
+                if (game::stop_creature_effect(pup, e.attach_key, false))
+                    g_live_stopped++;
+                g_live_expired++;
+                continue;
+            }
+            g_live[w++] = e;
+            continue;
+        }
         bool active = game::effect_active(e.fx);
         if (!active) { // it ended by itself: forget it and drop our reference
             live_forget(e.fx, true);
@@ -1179,6 +1251,7 @@ void tick(double)
     }
     double t2 = H ? H->time_seconds() : 0;
     live_tick(t0, cur_mode, cur_world);
+    mirror_fx::tick_live(t0);
     double t3 = H ? H->time_seconds() : 0;
     world_sent_clear();
     game::clear_effect_table();
@@ -1239,6 +1312,9 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     uint8_t xf[0x44];
     float agl = net::kNoAgl;
     float cell_scale = 0.f;
+    uint32_t extra = 0;
+    if (r.ok() && !stop && pool == 3 && r.left() >= 4)
+        extra = r.u32(); // BUG-1846: optional attached-effect stop key
     if (r.ok() && pool == 5) {
         if (r.left() < sizeof xf) {
             g_bad_short++;
@@ -1306,6 +1382,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         w.u8(pool);
         w.u32(id);
         w.u32(key);
+        if (!stop && pool == 3 && extra != 0)
+            w.u32(extra); // BUG-1846: forward attached-effect stop key
         if (pool == 5) {
             w.raw(xf, sizeof xf); // the world effect's transform, or guest 3+ never gets the position
             w.f32(agl);           // BUG-0608
@@ -1395,7 +1473,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             }
         }
     }
-    game::EffectEvent ev{id, key, pool, stop != 0};
+    game::EffectEvent ev{id, key, pool, stop != 0, extra};
     Last last;
     last.id = id;
     last.key = key;
@@ -1403,7 +1481,10 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     last.stop = ev.stop;
     last.at = now();
     if (ev.stop) {
-        if (game::stop_effect(puppet, key)) {
+        bool ok = (pool == 3) ? game::stop_creature_effect(puppet, key, false) : game::stop_effect(puppet, key);
+        if (pool == 3)
+            live_erase_attached(player, key);
+        if (ok) {
             g_stopped++;
         } else {
             g_failed++; // the partner's game had no such effect (yet): nothing to stop
@@ -1430,9 +1511,10 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 }
             }
         }
+        const uint32_t attach_key = (pool == 3) ? (extra ? extra : id) : 0u;
         if (!fx) {
             fx = pool == 5 ? game::create_world_effect(id, xf)
-               : pool == 3 ? game::create_creature_effect(puppet, (int)key, id)
+               : pool == 3 ? game::create_creature_effect(puppet, (int)key, id, attach_key)
                            : game::start_effect(puppet, ev);
         }
         if (fx) {
@@ -1457,7 +1539,9 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                         g_world_start(player, id, fx, net::Vec3{p[0], p[1], p[2]});
                     note_recent('p', player, id, net::Vec3{p[0], p[1], p[2]}, fx_scale(fx));
                 }
-            } else if (pool == 3) { // a one-shot effect has no pool entry: the game created it on the puppet
+            } else if (pool == 3) { // attached creature effect (BUG-1846: safety TTL for keyed/mating effects)
+                if (extra != 0 || id == 0xE1B24DDBu || id == 0x4EC6CD85u)
+                    live_add_attached(player, id, attach_key, t_now);
                 net::Vec3 p = game::position(puppet);
                 last.has_pos = true;
                 last.x = p.x;
@@ -1562,6 +1646,12 @@ void on_session_end()
     // is dropped like on a stage change, never called into)
     bool same_world = g_live_init && game::mode_id() == g_live_mode && (C.world ? C.world() : 0) == g_live_world;
     for (size_t i = 0; i < g_live_n && same_world; i++) {
+        if (g_live[i].attach_key != 0) {
+            if (void* pup = partner_puppet(g_live[i].player))
+                if (game::stop_creature_effect(pup, g_live[i].attach_key, false))
+                    g_live_stopped++;
+            continue;
+        }
         if (game::effect_active(g_live[i].fx) && game::stop_world_effect(g_live[i].fx))
             g_live_stopped++;
         live_forget(g_live[i].fx, true);

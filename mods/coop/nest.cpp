@@ -20,10 +20,12 @@
 #include "fixes.h"
 #include "game.h"
 #include "i18n.h"
+#include "mirror_fx.h"
 #include "modes.h"
 #include "net/interp.h"
 #include "net/protocol.h"
 #include "notify.h"
+#include "own_progress.h"
 #include "savestrip.h"
 #include "sporekit_game.hpp"
 
@@ -157,14 +159,17 @@ static void SK_THISCALL h_SetState(void* egg, int state)
     o_SetState(egg, state);
 }
 
-// BUG-1659: Together-mode nest migration sync via CreatureGame_JoinNestHerd (0x00D40C70).
+// BUG-1659 / BUG-1847: Together-mode nest migration sync via CreatureGame_JoinNestHerd (0x00D40C70).
 typedef bool(SK_CDECL* JoinNestHerd_t)(void*);
 static JoinNestHerd_t o_JoinNestHerd;
 static bool g_in_join_nest = false;
 CALL_GUARD("nest.join_nest", g_in_join_nest);
+static bool g_in_local_migrate = false;
+CALL_GUARD("nest.local_migrate", g_in_local_migrate);
 bool in_relayed_migrate() { return g_in_join_nest; }
+bool in_local_migrate() { return g_in_local_migrate; }
 
-static void send_migrate(const net::Vec3& pos, int except = -1)
+static void send_migrate(const net::Vec3& pos, int except = -1, float dna_awarded = 0.f)
 {
     if (!C.sess)
         return;
@@ -173,6 +178,8 @@ static void send_migrate(const net::Vec3& pos, int except = -1)
     w.f32(pos.x);
     w.f32(pos.y);
     w.f32(pos.z);
+    if (dna_awarded > 0.f && std::isfinite(dna_awarded))
+        w.f32(dna_awarded); // BUG-1847: optional trailing awarded migration DNA (backward-compatible)
     if (is_host()) {
         for (const auto& p : C.sess->players())
             if (p.id != 0 && (int)p.id != except)
@@ -197,23 +204,36 @@ static bool SK_CDECL h_JoinNestHerd(void* nestObj)
             return false;
         }
     }
-    // BUG-1713 (CRE-14): scope Host's own nest migration (+50 DNA) with actor::Scope(0) so it is never
-    // misattributed to a pending Guest hunt credit.
+    // BUG-1713 (CRE-14) / BUG-1847: scope Host's own nest migration (+25/+50 DNA) with actor::Scope(0)
+    // and nest::in_local_migrate() so dna.cpp skips 1/N dna_pace_gain and reports actual awarded DNA.
+    const float dna_before = game::in_creature_stage() ? game::dna() : 0.f;
     bool ok = false;
-    if (is_host() && !g_in_join_nest) {
-        actor::Scope act(0);
-        ok = o_JoinNestHerd(nestObj);
+    if (!g_in_join_nest) {
+        callguard::Hold local_mig(g_in_local_migrate);
+        if (is_host()) {
+            actor::Scope act(0);
+            ok = o_JoinNestHerd(nestObj);
+        } else {
+            ok = o_JoinNestHerd(nestObj);
+        }
     } else {
         ok = o_JoinNestHerd(nestObj);
     }
+    const float dna_after = game::in_creature_stage() ? game::dna() : dna_before;
+    const float dna_awarded =
+        (ok && !g_in_join_nest && std::isfinite(dna_after) && std::isfinite(dna_before) &&
+         dna_after > dna_before + 0.5f && dna_after - dna_before <= 500.f)
+            ? (dna_after - dna_before)
+            : 0.f;
     if (ok && !g_in_join_nest && nestObj && game::in_creature_stage() && !creature_rivals::active() &&
         (is_host() || is_guest())) {
         net::Vec3 pos{};
         if (game::object_position(nestObj, pos)) {
-            send_migrate(pos);
+            send_migrate(pos, -1, dna_awarded);
             if (H && M)
-                H->log(M, SK_INFO, "nest: Together nest migration at (%.1f %.1f %.1f) synced (BUG-1659)", pos.x, pos.y,
-                       pos.z);
+                H->log(M, SK_INFO,
+                       "nest: Together nest migration at (%.1f %.1f %.1f) synced (dna=%.0f, BUG-1659/BUG-1847)",
+                       pos.x, pos.y, pos.z, dna_awarded);
         }
     }
     return ok;
@@ -292,6 +312,9 @@ static std::vector<std::pair<void*, HostEgg>> host_eggs()
             if (!herd || IsBadReadPtr(herd, 0x220))
                 return true;
             bool family = field<uint8_t>(herd, 0x84) != 0; // avatar-owned: the family's eggs (BUG-0660)
+            // BUG-1858: in Tribe stage never mirror Creature family eggs or eggs without a live nest herd
+            if (game::mode_id() == modes::kTribe && (family || !game::herd_nest(herd)))
+                return true;
             if (family && !g_family_fix)
                 return true;
             HostEgg e{};
@@ -332,8 +355,48 @@ static std::map<uint32_t, OwnEgg> g_own; // host egg id -> this game's own famil
 // old host's ids; object_alive + serial guarded the use)
 SESSION_STATE("nest.own", nullptr, [] { g_own.clear(); }, []() -> size_t { return g_own.size(); });
 static uint32_t g_epoch = 0;
+static uint32_t g_last_mode = 0;
 static double g_last_snap_tx = 0, g_last_snap_rx = -100;
 static uint32_t g_made = 0, g_removed = 0, g_eats_sent = 0, g_eats_applied = 0, g_snaps_rx = 0, g_snaps_tx = 0;
+// BUG-1846: 10 s fallback stop timer for answering-mate 0x4EC6CD85 attached VFX started by kKindMateCall
+struct MateReplyFx {
+    game::LiveRef ref;
+    double stop_at = 0.0;
+};
+static std::vector<MateReplyFx> g_mate_reply_fx;
+static void mate_reply_fx_note(void* c, double stop_at)
+{
+    game::LiveRef r = game::live_ref(c, 0x18EB45Eu);
+    if (!r)
+        return;
+    for (auto& e : g_mate_reply_fx) {
+        if (e.ref.p == r.p && e.ref.serial == r.serial) {
+            e.stop_at = stop_at;
+            return;
+        }
+    }
+    if (g_mate_reply_fx.size() < 32)
+        g_mate_reply_fx.push_back({r, stop_at});
+}
+static void mate_reply_fx_tick(double now)
+{
+    if (g_mate_reply_fx.empty())
+        return;
+    for (auto it = g_mate_reply_fx.begin(); it != g_mate_reply_fx.end();) {
+        void* c = game::live(it->ref);
+        if (!c || game::is_dead(c)) {
+            it = g_mate_reply_fx.erase(it);
+            continue;
+        }
+        if (now >= it->stop_at) {
+            if (game::stop_creature_effect(c, 0x4EC6CD85u, false))
+                mirror_fx::on_creature_effect(c, {0u, 0x4EC6CD85u, 3, true});
+            it = g_mate_reply_fx.erase(it);
+            continue;
+        }
+        ++it;
+    }
+}
 
 static bool is_host() { return C.sess && C.sess->role() == net::Role::Host; }
 static bool is_guest() { return C.sess && C.sess->role() == net::Role::Client && C.sess->connected(); }
@@ -569,8 +632,54 @@ static void host_tick(double now)
     }
 }
 
+// BUG-1858: sweep orphaned Creature cEgg mirrors / family eggs left over when entering Tribe stage on Guest.
+static void cleanup_tribe_orphan_eggs()
+{
+    std::vector<void*> orphans;
+    game::for_each_object(
+        [](void* o, uint32_t noun, void* u) {
+            if (noun != kEggNoun || !game::object_alive(o) || IsBadReadPtr(o, 0x228))
+                return true;
+            void* herd = field<void*>(o, kEggHerd);
+            bool bad_herd = !herd || IsBadReadPtr(herd, 0x220) || !game::listed(herd, game::kHerdNoun) ||
+                            !game::herd_nest(herd) || field<uint8_t>(herd, 0x84) != 0;
+            bool mirror_egg = field<int>(o, kEggHatch) == 0;
+            if (bad_herd || mirror_egg)
+                ((std::vector<void*>*)u)->push_back(o);
+            return true;
+        },
+        &orphans);
+    if (orphans.empty())
+        return;
+    void* nm = noun_mgr();
+    for (void* o : orphans) {
+        if (!game::listed(o, kEggNoun))
+            continue;
+        void* herd = !IsBadReadPtr(o, kEggHerd + 4) ? field<void*>(o, kEggHerd) : nullptr;
+        if (herd && !IsBadReadPtr(o, kEggHerd + 4)) {
+            field<void*>(o, kEggHerd) = nullptr;
+            if (game::listed(herd, game::kHerdNoun))
+                vcall<void>(herd, 1);
+        }
+        if (nm && a_DestroyInstance)
+            thiscall<void>(a_DestroyInstance, nm, o);
+    }
+    if (H && M)
+        H->log(M, SK_INFO, "nest: cleaned up %zu orphan Creature cEgg object(s) on Tribe entry (BUG-1858)",
+               orphans.size());
+}
+
 static void guest_tick(double now)
 {
+    const uint32_t cur_mode = game::mode_id();
+    if (cur_mode != g_last_mode) {
+        if (!g_mirrors.empty())
+            clear_mirrors();
+        g_own.clear();
+        if (cur_mode == modes::kTribe)
+            cleanup_tribe_orphan_eggs(); // BUG-1858
+        g_last_mode = cur_mode;
+    }
     if (g_epoch != game::world_epoch()) { // another world (or another avatar in this one, BUG-0833)
         for (auto& [id, m] : g_mirrors)
             drop_old_mirror(m);
@@ -698,9 +807,10 @@ static void on_snapshot(net::Reader& r, double now)
     if (g_epoch != game::world_epoch())
         return; // guest_tick takes the new world first
     std::set<uint32_t> ids;
+    const bool in_tribe = (game::mode_id() == modes::kTribe);
     for (const HostEgg& e : v) {
         ids.insert(e.id);
-        if (e.family && !g_family_fix)
+        if (e.family && (in_tribe || !g_family_fix)) // BUG-1858: never mirror Creature family eggs in Tribe
             continue;
         if (e.family && g_mirrors.find(e.id) == g_mirrors.end() && own_family_egg(e)) // BUG-0660: this game's own copy
             continue;
@@ -880,6 +990,7 @@ void tick(double now)
     if (!a_SetState || !a_Snap || !a_CreateInstance || !a_DestroyInstance || !a_NounGet)
         return;
     if (is_host()) {
+        mate_reply_fx_tick(now);
         if (g_eggs_fix && egg_stage())
             host_tick(now);
         if (a_Surface && a_PlanetGet && game::in_creature_stage())
@@ -905,6 +1016,12 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         net::Vec3 pos{r.f32(), r.f32(), r.f32()};
         if (!r.ok() || !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
             return;
+        float dna_awarded = 0.f;
+        if (r.left() >= 4) { // BUG-1847: optional trailing awarded migration DNA (backward-compatible)
+            float d = r.f32();
+            if (r.ok() && std::isfinite(d) && d > 0.f && d <= 500.f)
+                dna_awarded = d;
+        }
         if (!is_host() && from != 0)
             return;
         // BUG-1713 (CRE-11): verify a real nest exists at `pos` BEFORE relaying kKindMigrate to other Guests
@@ -915,20 +1032,30 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         if (!nh)
             return;
         if (is_host() && from != 0)
-            send_migrate(pos, from); // relay to other Guests only after validating nestObj
+            send_migrate(pos, from, dna_awarded); // relay to other Guests only after validating nestObj
         if (nh != game::avatar_herd()) {
             callguard::Hold guard(g_in_join_nest);
-            // BUG-1772 (EARLY-06): wrap Host relayed migration in actor::Scope(0) so side effects stay Host-owned
-            // while dna.cpp drops duplicate migration DNA via nest::in_relayed_migrate().
+            // BUG-1772 (EARLY-06) / BUG-1847: wrap Host relayed migration in actor::Scope(0) so side effects stay Host-owned;
+            // on Guest in own_progress::active(), if local o_JoinNestHerd awards 0 DNA (goal not yet registered), credit dna_awarded once.
+            const float dna_before = game::dna();
             if (is_host()) {
                 actor::Scope act(0);
                 o_JoinNestHerd(nestObj);
             } else {
                 o_JoinNestHerd(nestObj);
             }
+            const float dna_after = game::dna();
+            if (is_guest() && own_progress::active() && dna_awarded > 0.f &&
+                std::isfinite(dna_before) && std::isfinite(dna_after) && dna_after <= dna_before + 0.5f) {
+                game::dna_add_raw(dna_awarded);
+                if (H && M)
+                    H->log(M, SK_INFO, "nest: credited missing +%.0f migration goal DNA in own_progress mode (BUG-1847)",
+                           dna_awarded);
+            }
             if (H && M)
-                H->log(M, SK_INFO, "nest: applied Together nest migration from player %u at (%.1f %.1f %.1f) (BUG-1659)",
-                       (unsigned)from, pos.x, pos.y, pos.z);
+                H->log(M, SK_INFO,
+                       "nest: applied Together nest migration from player %u at (%.1f %.1f %.1f) (dna=%.0f, BUG-1659/BUG-1847)",
+                       (unsigned)from, pos.x, pos.y, pos.z, dna_awarded);
         }
     } else if (kind == kKindMateCall && is_host() && from != 0 && from < 8 && game::in_creature_stage()) {
         net::Vec3 pos{r.f32(), r.f32(), r.f32()};
@@ -993,7 +1120,13 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             uint8_t* ai = field<uint8_t*>(best, 0xB4C);
             if (ai && a_PostStim)
                 skg::thiscall<void>(a_PostStim, ai + 8, 0x800u, 0u, 10.0f, sender);
-            game::start_effect(best, {0x4EC6CD85u, 0x4EC6CD85u, 2, false}); // answering mate hearts VFX
+            // BUG-1846: start 0x4EC6CD85 as keyed pool-3 attached effect (matching BT_MatingReply)
+            // so native BT_MatingReplyExit (StopAttachedEffect) stops it cleanly, with a 10 s fallback timer.
+            int bone = game::creature_bone_ok(best, 1) ? 1 : (game::creature_bone_ok(best, 0) ? 0 : -1);
+            if (bone >= 0 && game::create_creature_effect(best, bone, 0x4EC6CD85u, 0x4EC6CD85u)) {
+                mirror_fx::on_creature_effect(best, {0x4EC6CD85u, (uint32_t)bone, 3, false, 0x4EC6CD85u});
+                mate_reply_fx_note(best, now + 10.0);
+            }
         }
     }
 }
@@ -1002,6 +1135,7 @@ static void reset_nest_caches()
 {
     g_still.clear();
     g_sent_eggs.clear();
+    g_mate_reply_fx.clear();
     g_last_mate_call_tx = -100.0;
     for (double& t : g_mate_call_rx)
         t = 0.0;
@@ -1011,15 +1145,19 @@ void on_session_end()
 {
     reset_nest_caches();
     clear_mirrors();
+    g_own.clear();
+    g_last_snap_rx = -100;
+    g_last_mode = 0;
 }
 LIFECYCLE_HOOK("nest.session", lifecycle::kSessionEnd, -88, [](const lifecycle::Ctx&) { on_session_end(); }, true); // C2 (BUG-1141): end_session
 
 void on_world_change()
 {
     reset_nest_caches();
-    for (auto& [id, m] : g_mirrors)
-        drop_old_mirror(m); // BUG-0833 (off: forgotten, "freed with the world")
-    g_mirrors.clear();
+    clear_mirrors(); // BUG-0833 / BUG-1858: destroy/release all live egg mirrors before clearing
+    g_own.clear();
+    g_last_snap_rx = -100;
+    g_last_mode = 0;
 }
 // C2 (BUG-1141): a world that was open changed or closed (world_id.h; not an editor visit, decision 2)
 LIFECYCLE_HOOK("nest.world", lifecycle::kWorldChange, -88, [](const lifecycle::Ctx& c) { if (c.from_stage >= 0) on_world_change(); }, true);

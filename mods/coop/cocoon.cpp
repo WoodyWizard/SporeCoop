@@ -324,6 +324,7 @@ void reset_all()
 }
 size_t held_n() { return g_c.size() + g_once.size(); }
 LIFECYCLE_HOOK("cocoon.session_end_fx", lifecycle::kSessionEnd, -50, [](const lifecycle::Ctx&) { release_session_fx(); }, true);
+LIFECYCLE_HOOK("cocoon.world_change_fx", lifecycle::kWorldChange, -50, [](const lifecycle::Ctx&) { release_session_fx(); }, true); // BUG-1858
 LIFECYCLE_HOOK("cocoon.player_leave", lifecycle::kPlayerLeave, 0, [](const lifecycle::Ctx& c) { on_player_leave_hook(c.player); }, true);
 LIFECYCLE_STATE("cocoon.partners", lifecycle::kSession | lifecycle::kWorld, nullptr, reset_all, held_n);
 
@@ -479,6 +480,12 @@ void puppet_gone(uint8_t id, void* p, bool keep_state)
 
 void tick(double)
 {
+    // BUG-1858: release live cocoon shell/glow COM effects right as the stage starts leaving
+    // (before mode/world change invalidates fx_here() or transitions into Tribe).
+    if (game::leaving_stage() && (!g_c.empty() || !g_once.empty())) {
+        release_session_fx();
+        return;
+    }
     size_t w = 0;
     for (size_t i = 0; i < g_once.size(); i++) {
         Fx f = g_once[i];

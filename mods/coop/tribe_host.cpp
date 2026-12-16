@@ -253,9 +253,46 @@ static bool g_mclaims_reg = store::add({"tribe.owners", member_claims_save, [](c
                                                 g_host.split_for.clear(); // TR-1: the renamed claims go to their player
                                         }, member_claims_opened});
 
+// BUG-1854: Rebalance living members whenever living counts change (births/deaths) so no player is stranded at 0 units
+// while another player holds >= 2 living members (including >= 1 non-leader).
+static bool member_balance_living_zeros(void* pt, const std::vector<uint8_t>& players)
+{
+    if (!pt || players.size() <= 1)
+        return false;
+    auto ms = members(pt);
+    std::map<uint8_t, std::vector<void*>> living_by;
+    for (uint8_t p : players)
+        living_by[p];
+    for (void* c : ms)
+        if (c && !game::is_dead(c))
+            if (HEntry* hm = hm_of(c); hm && hm->data.owner < tribe_logic::kNobody)
+                living_by[hm->data.owner].push_back(c);
+    auto plain = [](void* m) { return !g_member_flags.count(m); };
+    auto moves = tribe_logic::rebalance_zero_member_players(living_by, players, plain, [](void* m) { return is_leader(m); });
+    for (auto& [c, p] : moves) {
+        if (HEntry* hm = hm_of(c))
+            hm->data.owner = p;
+        member_claim(c, p, 0);
+        g_mclaims_moved++;
+    }
+    return !moves.empty();
+}
+
+static size_t g_last_pt_living = 0;
+LIFECYCLE_STATE(
+    "tribe.host_living", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] { g_last_pt_living = 0; },
+    []() -> size_t { return 0; });
+
+// BUG-1855 / BUG-1856: defined in tribe_anims.cpp (keeps tribe_internal.h untouched)
+void flush_member_anims(double now, bool force);
+void send_member_max_hp(double now);
+
 void host_tick(double now)
 {
     test_vel_tick(now);
+    // BUG-1855: Flush K_START combat/behaviour animations at 50 ms cadence without waiting for the 120 ms snapshot tick.
+    flush_member_anims(now, false);
     if (now - g_last_send < 0.12)
         return;
     g_last_send = now;
@@ -304,9 +341,37 @@ void host_tick(double now)
     };
     std::vector<Entry> entries;
     std::unordered_set<uint16_t> seen; // the ids of this pass (C1: the sweep's "seen")
+    // BUG-1854: Precompute current living member counts per player in player_tribe() for lowest-count fresh assignment.
+    std::map<uint8_t, size_t> living_counts;
+    for (uint8_t p : players)
+        living_counts[p] = 0;
+    if (!rivals_on && pt) {
+        for (void* c : members(pt))
+            if (c && !game::is_dead(c))
+                if (HEntry* cur = hm_of(c); cur && cur->data.owner < tribe_logic::kNobody)
+                    living_counts[cur->data.owner]++;
+    }
     for (size_t ti = 0; ti < tribes.size() && ti < 32; ti++) {
-        bool player = tribes[ti] == pt;
-        for (void* c : members(tribes[ti])) {
+        void* tr = tribes[ti];
+        bool player = tr == pt;
+        // BUG-1858: Conquered enemy tribes leave KO'd members (especially mpLeader) stuck in +0x340/+0x354 -> 1/9 pop.
+        bool enemy_conquered = !player && (!rivals_on || !tribe_rivals::is_player_owned_tribe(tr)) &&
+                               skg::readable(tr, 0x557) && F<uint8_t>(tr, 0x556) != 0;
+        if (enemy_conquered && skg::readable(tr, 4)) {
+            uintptr_t vt = *(const uintptr_t*)tr;
+            if (vt >= 0x10000u && skg::readable((const void*)vt, 0xA0)) {
+                std::vector<void*> dead_to_remove;
+                for (void* c : members(tr))
+                    if (c && game::is_dead(c))
+                        dead_to_remove.push_back(c);
+                for (void* c : dead_to_remove) {
+                    if (skg::readable(tr, 0x120) && F<void*>(tr, 0x11C) == c)
+                        F<void*>(tr, 0x11C) = nullptr;
+                    vcall<void>(tr, 0x9C / 4, c, 1); // cTribe::RemoveMember(c, destroy=1)
+                }
+            }
+        }
+        for (void* c : members(tr)) {
             const mirror::Ref ref{c, game::object_serial(c), kMemberNoun};
             uint16_t id = 0;
             bool fresh = false;
@@ -320,22 +385,25 @@ void host_tick(double now)
                 continue;
             seen.insert(id);
             if (rivals_on) {
-                it->data.owner = tribe_rivals::owner_of_tribe(tribes[ti]);
-            } else if (fresh) { // the owner (D3: tribe_logic::new_owner): E1's claim, else the players in turns; BUG-0671's purchase
+                it->data.owner = tribe_rivals::owner_of_tribe(tr);
+            } else if (fresh) { // the owner (D3: tribe_logic::new_owner): E1's claim, else lowest living count (BUG-1854); BUG-0671's purchase
                 auto bf = g_host.born_for.find(c);
                 bool bought = bf != g_host.born_for.end();
                 it->data.owner = tribe_logic::new_owner(player, player ? claim_holder(c) : -1, players, g_host.dealt,
                                                         bought ? (int)bf->second : -1,
-                                                        bought && net::is_player(*C.sess, bf->second));
+                                                        bought && net::is_player(*C.sess, bf->second),
+                                                        player ? &living_counts : nullptr);
+                if (player && !game::is_dead(c) && it->data.owner < tribe_logic::kNobody)
+                    living_counts[it->data.owner]++;
                 if (bought)
                     g_host.born_for.erase(bf);
             }
-            if (it->data.tribe && it->data.tribe != tribes[ti]) { // BUG-0841: a known member in another tribe now
+            if (it->data.tribe && it->data.tribe != tr) { // BUG-0841: a known member in another tribe now
                 g_member_moves++;
                 if (player && it->data.owner == 0xFE)
                     g_member_moves_unowned++;
             }
-            it->data.tribe = tribes[ti];
+            it->data.tribe = tr;
             it->data.body_since = 0;
             entries.push_back({id, (uint8_t)ti, it->data.owner, F<uint8_t>(c, kAgeOff), c});
         }
@@ -357,8 +425,23 @@ void host_tick(double now)
     g_host.members.sweep([&](uint16_t id) { return seen.count(id) != 0; },
                [&](HEntry& e, bool alive_obj) { return body(e, alive_obj) ? mirror::Unseen::Keep : mirror::Unseen::Remove; },
                [](HEntry&, bool) {}); // (no game call: the game removed the member)
+    bool owners_changed = false;
     if (resplit && g_claims_balance_fix) { // TR-6 (BUG-1430): with this tick's new entries (a world change has only them)
         member_balance(pt, players);
+        owners_changed = true;
+    }
+    if (!rivals_on && pt) {
+        size_t cur_living = 0;
+        for (void* c : members(pt))
+            if (c && !game::is_dead(c))
+                cur_living++;
+        if (resplit || cur_living != g_last_pt_living) {
+            g_last_pt_living = cur_living;
+            if (member_balance_living_zeros(pt, players))
+                owners_changed = true;
+        }
+    }
+    if (owners_changed) {
         for (Entry& e : entries) // (this tick's snapshot with the owners the balance gave)
             if (HEntry* it = g_host.members.find(e.id))
                 e.owner = it->data.owner;
@@ -419,6 +502,7 @@ void host_tick(double now)
             }
     }
     send_member_anims(now); // BUG-0569
+    send_member_max_hp(now); // BUG-1856
     send_member_air();      // BUG-0946
 }
 
@@ -576,8 +660,16 @@ static void* resolve_target(const Target& t)
             return nullptr;
         return !g_cmd_listed_fix || hm_live(c) ? c : nullptr; // (BUG-1053)
     }
-    if (t.kind == 2 && t.noun)
-        return game::find_object(t.noun, t.pos, 8.f);
+    if (t.kind == 2 && t.noun) {
+        void* o = game::find_object(t.noun, t.pos, 8.f);
+        // BUG-1856: Older guests send cHitSphere (0x02E72CAE) when targeting an enemy baby; unwrap to cCreatureCitizen*.
+        if (o && t.noun == 0x02E72CAEu && skg::readable((const uint8_t*)o + 0x24C, 4)) {
+            void* owner = F<void*>(o, 0x24C);
+            if (owner && game::listed(owner, kMemberNoun))
+                return owner;
+        }
+        return o;
+    }
     if (t.kind == 3)
         return find_tree(t.pos, 1.f);
     return nullptr;
@@ -796,6 +888,19 @@ void host_command(uint8_t from, net::Reader& r)
         action_prop = fish_prop;
     }
 
+    // BUG-1854: Shared Chieftain fallback when total living members < players.size() and `from` has 0 living members.
+    size_t sender_total_living = 0, sender_own_living = 0;
+    if (!rivals_on && sender_tribe) {
+        for (void* m : members(sender_tribe)) {
+            if (!m || game::is_dead(m))
+                continue;
+            sender_total_living++;
+            if (HEntry* mh = hm_of(m); mh && mh->data.owner == from)
+                sender_own_living++;
+        }
+    }
+    const size_t player_count = C.sess ? C.sess->players().size() : 1;
+
     // BUG-1718: Validate owned live citizens BEFORE running Action 25 DomesticateAnimal.
     struct ValidOrderMember {
         uint16_t id;
@@ -811,7 +916,10 @@ void host_command(uint8_t from, net::Reader& r)
             g_cmds_rejected++;
             continue;
         }
-        if (hm->data.owner != from ||
+        bool owner_ok = (hm->data.owner == from) ||
+                        tribe_logic::allow_shared_chieftain(rivals_on, sender_total_living, player_count,
+                                                            sender_own_living, hm->data.owner);
+        if (!owner_ok ||
             (g_cmd_listed_fix ? !hm_live(c) : !game::object_alive(c)) || F<void*>(c, kOwnerTribeOff) != sender_tribe) { // (BUG-1053)
             g_cmds_rejected++;
             continue;

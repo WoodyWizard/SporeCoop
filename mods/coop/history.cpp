@@ -72,7 +72,7 @@ COOP_FIX("history.midgame_pick", "BUG-1565", g_midgame_pick_fix,
 
 // ---- symbols
 static uintptr_t a_AddTrait, a_SetCard, a_GetCard, a_CreatureCard, a_CellCard, a_SpaceFromTraits, a_SetArchetype,
-    a_SpaceGame, a_PlayerEmpire, a_NounGet, a_CellGame;
+    a_SpaceGame, a_PlayerEmpire, a_NounGet, a_CellGame, a_RemoveProp, a_SpeciesGoalUpdate;
 using AddTrait_t = void(SK_THISCALL*)(void*, float, bool);
 static AddTrait_t o_AddTrait;
 
@@ -297,6 +297,23 @@ static void SK_THISCALL h_AddTrait(void* self, float amount, bool social)
     const uint8_t who = actor::current();
     if (who != actor::kNone && g_credit_fix && redirect(who, self, social, amount))
         return; // a guest's act: its own progress, not the host's
+    // BUG-1850: in Together mode, when SpeciesGoal_Update fires on Host with actor::current() == kNone,
+    // share the species-goal trait delta with all active co-op guests so their timeline does not diverge/jump.
+    if (who == actor::kNone && g_credit_fix && is_host() && own_on() && !rivals::active_in_stage() && S &&
+        a_SpeciesGoalUpdate) {
+        uintptr_t ret = (uintptr_t)__builtin_return_address(0);
+        if (ret >= a_SpeciesGoalUpdate && ret < a_SpeciesGoalUpdate + 0x400u) {
+            for (const auto& pl : S->players()) {
+                if (pl.id == S->my_id() || own_world::peer_elsewhere(pl.id) || !peer_reads_history(pl.id))
+                    continue;
+                if (Record* r = record_of(pl.id, self); r && credit(*r, social, amount)) {
+                    g_redirected[social ? 0 : 1]++;
+                    LOG("history: shared SpeciesGoal %s +%.2f with %s (social=%.1f combat=%.1f, BUG-1850)",
+                        social ? "social" : "combat", amount, pl.name.c_str(), r->social, r->combat);
+                }
+            }
+        }
+    }
     o_AddTrait(self, amount, social);
 }
 
@@ -396,24 +413,32 @@ bool player_has_own_tribe(uint8_t player)
 }
 
 // the Creature card the game's rule gives this progress now (Creature_GetConsequenceTrait 0xD38780 reads cPlayer
-// +0x1278 / +0x127C and the History timeline's Cell value): run with it lent into the host's cPlayer (the swap
-// ledger undoes it should the call not return, BUG-0110), put back right after
-static uint32_t creature_card_for(float social, float combat)
+// +0x1278 / +0x127C and the History timeline's Cell value +0x10FC): run with it lent into the host's cPlayer (the swap
+// ledger undoes it should the call not return, BUG-0110, BUG-1850), put back right after
+static uint32_t creature_card_for(float social, float combat, uint32_t cell_card = 0)
 {
     void* p = cplayer();
     if (!p || !a_CreatureCard || !sane(social) || !sane(combat))
         return 0;
     uint32_t& s = skg::field<uint32_t>(p, kSocialOff);
     uint32_t& c = skg::field<uint32_t>(p, kCombatOff);
-    const uint32_t s0 = s, c0 = c;
+    uint32_t& cell = skg::field<uint32_t>(p, kCardsOff);
+    const uint32_t s0 = s, c0 = c, cell0 = cell;
+    const bool swap_cell = valid_card(kCell, cell_card) && cell_card != cell0;
     size_t mark = game::swap_open(game::swap_undo_u32, &s, s0, "history: trait progress (social)");
     game::swap_open(game::swap_undo_u32, &c, c0, "history: trait progress (combat)");
+    if (swap_cell)
+        game::swap_open(game::swap_undo_u32, &cell, cell0, "history: trait progress (cell card)");
     memcpy(&s, &social, 4);
     memcpy(&c, &combat, 4);
+    if (swap_cell)
+        cell = cell_card;
     uint32_t v = skg::cdecl_call<uint32_t>(a_CreatureCard);
+    if (swap_cell)
+        cell = cell0;
     s = s0;
     c = c0;
-    game::swap_close(mark, 2);
+    game::swap_close(mark, swap_cell ? 3 : 2);
     return valid_card(kCreature, v) ? v : 0;
 }
 // the Space archetype of four cards (SpaceArchetype_FromTraits 0x556440, cdecl, 4 args; 0 = none, all 0 -> Wanderer)
@@ -482,7 +507,7 @@ static void host_tick(double now)
             if (st == kCell)
                 v = x.cell_own;
             else if (st == kCreature)
-                v = creature_card_for(x.social, x.combat);
+                v = creature_card_for(x.social, x.combat, valid_card(kCell, x.cards[kCell]) ? x.cards[kCell] : x.cell_own);
             else if (st == kTribe)
                 v = tribe_card_for(x.tribe_allied, x.tribe_conquered);
             else if (st == kCiv)
@@ -758,6 +783,12 @@ static void guest_tick(double now)
         for (int i = 0; i < kStages; i++)
             if (d & (1u << i)) // the game's setter (in Space it also gives the empire the new cards, 0xC75B40)
                 skg::thiscall<void>(a_SetCard, p, kStageId[i], r.cards[i]);
+        if ((d & ((1u << kCell) | (1u << kCreature))) && a_RemoveProp) {
+            // BUG-1857: erase cached Tribal consequence bitmask keys from cPlayer+0x698 so Tribal consequence
+            // abilities recompute cleanly from the newly written Cell/Creature cards.
+            skg::thiscall<void>(a_RemoveProp, p, 0x05FF7BAFu);
+            skg::thiscall<void>(a_RemoveProp, p, 0x05FF7BB6u);
+        }
         g_card_writes++;
         LOG("history: our own cards %08X %08X %08X %08X %08X written (were %08X %08X %08X %08X %08X)", r.cards[0],
             r.cards[1], r.cards[2], r.cards[3], r.cards[4], mine[0], mine[1], mine[2], mine[3], mine[4]);
@@ -1157,6 +1188,8 @@ void init(const SkHost* host, SkMod* mod, net::Session* sess)
     a_SpaceGame = H->sym("Simulator::cSimulatorSpaceGame::Get");
     a_PlayerEmpire = H->sym("Simulator::GetPlayerEmpire");
     a_CellGame = H->sym("Simulator::Cell::cCellGame::_ptr");
+    a_RemoveProp = H->sym("SporeCoop::Player_RemoveProperty");
+    a_SpeciesGoalUpdate = H->sym("SporeCoop::SpeciesGoal_Update");
     if (a_AddTrait)
         H->hook_create(M, (void*)a_AddTrait, (void*)h_AddTrait, (void**)&o_AddTrait);
     H->command_add(M, "coop.history",

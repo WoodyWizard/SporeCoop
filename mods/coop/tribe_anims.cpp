@@ -65,6 +65,9 @@ struct MemberAnim {
 };
 static std::vector<MemberAnim> g_member_anim_out;
 static double g_member_snap_at;
+static double g_anim_flush_at; // BUG-1855: 50 ms K_START flush cadence
+static std::unordered_map<uint16_t, float> g_sent_max_hp; // BUG-1856: host -> guest member max HP cache
+static double g_max_hp_refresh_at;
 
 void on_behaviour_anim(void* c, uint32_t anim, int how, int a, int b)
 {
@@ -416,25 +419,96 @@ void hold_try(GEntry& e, double now)
     g_anim.hold_bound++;
 }
 
-void send_member_anims(double now)
+// BUG-1855: Flush queued K_START animations every 50 ms (or immediately when `force` is true), BEFORE K_HOLD_ITEM,
+// and send any batch containing a combat/ability start reliably so melee/spear strikes are never dropped on UDP.
+void flush_member_anims(double now, bool force)
 {
-    send_member_holds(); // BUG-0914
+    if (g_member_anim_out.empty())
+        return;
+    if (!force && now - g_anim_flush_at < 0.05 && now >= g_anim_flush_at)
+        return;
+    g_anim_flush_at = now;
     const size_t per = (net::kMaxPacket - 64) / 12;
     for (size_t i = 0; i < g_member_anim_out.size(); i += per) {
         size_t n = std::min(per, g_member_anim_out.size() - i);
+        bool reliable = false;
         net::Writer w;
         w.u8(2); // started now
         w.u8((uint8_t)n);
         for (size_t j = 0; j < n; j++) {
             const MemberAnim& e = g_member_anim_out[i + j];
+            if (tribe_logic::is_combat_anim_start(e.how, e.anim))
+                reliable = true;
             w.u16(e.id); w.u32(e.anim); w.u8(e.how); w.u8(e.a); w.u32((uint32_t)e.b);
         }
         for (auto& p : C.sess->players())
             if (p.id != 0)
-                anim_send(p.id, w, false);
+                anim_send(p.id, w, reliable);
         g_anim.anim_relay_sent += (uint32_t)n;
     }
     g_member_anim_out.clear();
+}
+
+// BUG-1856: Replicate each host member's max HP to guests via MSG_TRIBE_ANIM sub-kind kAnimTribeMaxHp (29)
+// so guests can scale HP by ratio (host_hp / host_max_hp * mirror_max_hp) without changing MSG_TRIBE_STATE layout.
+void send_member_max_hp(double now)
+{
+    bool refresh = (now - g_max_hp_refresh_at >= 1.0) || (now < g_max_hp_refresh_at);
+    if (refresh)
+        g_max_hp_refresh_at = now;
+    std::vector<std::pair<uint16_t, float>> deltas, full;
+    std::unordered_set<uint16_t> live_ids;
+    g_host.members.for_each([&](HEntry& e_) {
+        void* const c = e_.ref.p;
+        if (!hm_ok(e_) || game::is_dead(c))
+            return;
+        float mh = game::max_health(c);
+        if (!std::isfinite(mh) || mh <= 0.f)
+            return;
+        live_ids.insert(e_.id);
+        auto it = g_sent_max_hp.find(e_.id);
+        if (it == g_sent_max_hp.end() || std::fabs(it->second - mh) > 0.5f) {
+            g_sent_max_hp[e_.id] = mh;
+            deltas.push_back({e_.id, mh});
+        } else if (refresh) {
+            full.push_back({e_.id, mh});
+        }
+    });
+    if (refresh) {
+        for (auto it = g_sent_max_hp.begin(); it != g_sent_max_hp.end();)
+            it = live_ids.count(it->first) ? std::next(it) : g_sent_max_hp.erase(it);
+    }
+    auto send_vec = [&](const std::vector<std::pair<uint16_t, float>>& v, bool reliable) {
+        const size_t per = 120; // 120 * 6 + 2 = 722 B
+        for (size_t i = 0; i < v.size(); i += per) {
+            size_t n = std::min(per, v.size() - i);
+            net::Writer w;
+            w.u8(tribe_logic::kAnimTribeMaxHp);
+            w.u8((uint8_t)n);
+            for (size_t j = 0; j < n; j++) {
+                w.u16(v[i + j].first);
+                w.f32(v[i + j].second);
+            }
+            for (auto& p : C.sess->players())
+                if (p.id != 0) {
+                    if (reliable)
+                        C.sess->send_reliable_to(p.id, net::MSG_TRIBE_ANIM, w);
+                    else
+                        C.sess->send_unreliable_to(p.id, net::MSG_TRIBE_ANIM, w);
+                }
+        }
+    };
+    if (!deltas.empty())
+        send_vec(deltas, true);
+    if (!full.empty())
+        send_vec(full, false);
+}
+
+void send_member_anims(double now)
+{
+    // BUG-1855: Send K_START BEFORE K_HOLD_ITEM so Guest starts the combat/tool animation first.
+    flush_member_anims(now, true);
+    send_member_holds(); // BUG-0914
     if (now - g_member_snap_at < 1.0)
         return;
     g_member_snap_at = now;
@@ -836,13 +910,17 @@ LIFECYCLE_STATE(
     [] {
         g_air_last.clear();
         g_member_anim_out.clear();
+        g_anim_flush_at = 0;
+        g_sent_max_hp.clear();
+        g_max_hp_refresh_at = 0;
         host_emit_theme_stops();
         host_emit_party_stops();
         party_stop_local();
         g_party_own = 0;
     },
     []() -> size_t {
-        return g_air_last.size() + g_member_anim_out.size() + g_party_host_tracks.size() + g_party_local_tracks.size();
+        return g_air_last.size() + g_member_anim_out.size() + g_sent_max_hp.size() + g_party_host_tracks.size() +
+               g_party_local_tracks.size();
     });
 
 static bool party_host() { return g_ok && g_party_fix && C.sess && is_host() && game::mode_id() == modes::kTribe; }

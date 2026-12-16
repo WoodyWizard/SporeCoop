@@ -32,11 +32,18 @@ static dna_own::AwayDnaCap g_away_cap;
 // GD-29 (BUG-1809): suppress kill DNA/evolution gains from killing player home-family species in Creature Rivals.
 int g_home_kill_suppress_count = 0;
 double g_home_kill_suppress_until = 0.0;
+static int g_last_dna_mode = -1; // BUG-1850: detect live all.shared_dna flips (0 <-> 1)
+static constexpr uint8_t kDnaAddUnpaced = 3; // BUG-1850: Guest Own Wallet unpaced gain (Host paces bar only)
+bool own_dna_on();
+bool host_creature_mode();
+extern bool g_own_dna_fix;
+void dna_apply_own_wallet_gain(float raw, float bar_step);
 LIFECYCLE_STATE("dna.gd_caps", lifecycle::kSession | lifecycle::kWorld, nullptr,
                 [] {
                     g_away_cap.reset();
                     g_home_kill_suppress_count = 0;
                     g_home_kill_suppress_until = 0.0;
+                    g_last_dna_mode = -1;
                 },
                 []() -> size_t { return (g_away_cap.active ? 1u : 0u) + (g_home_kill_suppress_count > 0 ? 1u : 0u); });
 // BUG-0151: a goal card's reward a guest earns while the host is away is kept like any other DNA
@@ -262,9 +269,33 @@ bool on_dna(float& delta)
     }
     if (social::goal_dna(delta))
         return false; // a goal card's reward: the host pays it into the shared pool once
+    const bool local_migrate = nest::in_local_migrate(); // BUG-1847: never cut +25/+50 migration milestone by 1/N
     if (g == dna_route::Gain::Local) {
-        if (g_sess.role() == net::Role::Host && delta > 0 && g_mode == modes::kCreature)
-            delta = dna_pace_gain(delta); // BUG-0510: the host's own gain (after the goal card: those stay whole)
+        if (g_sess.role() == net::Role::Host && delta > 0 && g_mode == modes::kCreature && !local_migrate) {
+            if (own_dna_on()) {
+                // BUG-1850: in Own Wallet mode (all.shared_dna == 0), pace ONLY evolution_bar by 1/N;
+                // never divide personal spendable editor wallet DNA for Host or Guests.
+                const float raw = delta;
+                const float bar_step = dna_pace_gain(raw);
+                const double now = H->time_seconds();
+                uint8_t who = actor::current();
+                dna_ledger::Part part;
+                if (who != actor::kNone) {
+                    if (who != 0)
+                        dna_ledger::g_credit.consume_for(who, now);
+                    part = {who == 0 ? dna_ledger::Cause::Host : dna_ledger::Cause::Hunt, who, raw};
+                } else {
+                    part = dna_ledger::g_credit.consume_gain(raw, now);
+                }
+                dna_host_gain(part, game::dna());
+                if (bar_step < raw - 0.001f) {
+                    dna_apply_own_wallet_gain(raw, bar_step);
+                    return false;
+                }
+                return true;
+            }
+            delta = dna_pace_gain(delta); // BUG-0510: Shared Pool mode paces the single shared pool
+        }
         if (g_sess.role() == net::Role::Host && delta != 0 && g_mode == modes::kCreature) {
             const double now = H->time_seconds();
             uint8_t who = actor::current();
@@ -292,7 +323,17 @@ bool on_dna(float& delta)
         return true;
     }
     net::Writer w;
-    w.f32(dna_pace_gain(delta)); // BUG-0510: its share, with the host's divisor (the host adds it whole)
+    const bool guest_own_wallet =
+        !local_migrate && g_mode == modes::kCreature && own_progress::dna_mode() == own_progress::kOwnWallet &&
+        g_own_dna_fix && !host_creature_mode();
+    if (local_migrate) {
+        w.f32(delta); // BUG-1847: full migration milestone unpaced
+    } else if (guest_own_wallet) {
+        w.f32(delta); // BUG-1850: send full spendable gain; Host paces evolution_bar only
+        w.u8(kDnaAddUnpaced);
+    } else {
+        w.f32(dna_pace_gain(delta)); // BUG-0510: its share, with the host's divisor (the host adds it whole)
+    }
     g_sess.send_reliable_to(0, net::MSG_DNA_ADD, w);
     g_dna_fwd++;
     return false; // applied when the host's total comes back
@@ -581,7 +622,32 @@ static void book_save(pstore::Store& s, int64_t now)
     }
 }
 static bool g_book_reg = store::add({dna_own::kStoreFeature, book_save,
-                                     [](const std::string& from, const std::string& to) { g_book.adopt(from, to); }});
+                                     [](const std::string& from, const std::string& to) { g_book.adopt(from, to); },
+                                     book_load}); // BUG-1850: wire Feature::opened so reloaded saves populate ledger
+
+// BUG-1850: in Own Wallet mode (all.shared_dna == 0), advance evolution_bar by `bar_step` (1/N paced when
+// all.dna_pace is on) while crediting full spendable `raw` DNA to Host and every Guest wallet.
+void dna_apply_own_wallet_gain(float raw, float bar_step)
+{
+    if (!(raw > 0.f) || !std::isfinite(raw))
+        return;
+    const float step = (std::isfinite(bar_step) && bar_step > 0.f) ? std::min(bar_step, raw) : raw;
+    if (g_mode == modes::kCreature && game::avatar() && store::serial() == g_book_serial)
+        g_book.observe(game::evolution_bar(), wallet_world(), store::serial());
+    const float before = game::dna();
+    game::dna_set_and_bar(std::min(dna_own::kMaxValue, std::max(0.f, before) + raw), step);
+    if (g_mode == modes::kCreature && game::avatar() && store::serial() == g_book_serial)
+        g_book.observe(game::evolution_bar(), wallet_world(), store::serial());
+    const float extra = raw - step;
+    if (extra > 0.001f) {
+        const uint32_t ww = wallet_world();
+        if (ww) {
+            for (auto& [k, x] : g_book.w)
+                if (x.creature.world == ww)
+                    x.creature.value = std::min(dna_own::kMaxValue, x.creature.value + extra);
+        }
+    }
+}
 
 // every frame (before the away state, so a payment of owed DNA in this frame is seen in the next): the host's
 // world store and the party's income
@@ -590,6 +656,31 @@ void own_dna_tick()
     if (g_sess.role() != net::Role::Host)
         return;
     book_load();
+    // BUG-1850: handle live flips of all.shared_dna (0 <-> 1) cleanly by resyncing wallets and forcing fresh MSG_DNA.
+    if (g_sess.connected()) {
+        const int cur_mode = own_progress::dna_mode();
+        if (g_last_dna_mode >= 0 && cur_mode != g_last_dna_mode) {
+            LOG("dna: live all.shared_dna switch %d -> %d (host dna=%.0f, BUG-1850)", g_last_dna_mode, cur_mode,
+                game::dna());
+            g_book.restart();
+            if (cur_mode == own_progress::kOwnWallet && g_last_dna_mode == own_progress::kShared) {
+                const uint32_t ww = wallet_world();
+                const float host_now =
+                    (g_mode == modes::kCreature && game::avatar() && std::isfinite(game::dna())) ? std::max(0.f, game::dna())
+                                                                                                 : 0.f;
+                if (ww) {
+                    for (const auto& p : g_sess.players())
+                        if (p.id != 0)
+                            g_book.w[dna_wallet_key(p.id)].creature = {ww, host_now};
+                }
+            }
+            g_dna_sent_to.clear();
+            g_dna_sent = -1.f;
+        }
+        g_last_dna_mode = cur_mode;
+    } else {
+        g_last_dna_mode = -1;
+    }
     if (!own_dna_on() || !g_sess.connected()) {
         g_book.restart();
         return;

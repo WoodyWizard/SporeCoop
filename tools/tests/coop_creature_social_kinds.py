@@ -2,7 +2,7 @@
 """A guest befriends an animal whose social game asks for charm, dance or pose, as a player does it (BUG-1242).
 
 Players' video (before 0.7.15): the second player could not befriend the creatures. A creature ability's +0x10 is its
-social KIND (1 sing, 2 charm, 3 dance, 4 pose, 0 not social; docs/re/creature.md#creature-social-kinds); the guest's game
+social KIND (1 sing, 2 dance, 3 charm, 4 pose, 0 not social; docs/re/creature.md#creature-social-kinds); the guest's game
 took only kind 1 as a social ability (the bar's hook, the keys 1-4), so a prompt to charm, dance or pose could only be
 answered by singing (a tenth of its points) and the game failed. The `creature` fixture's nests prompt only to sing:
 every older social test passed.
@@ -28,7 +28,7 @@ from harness import avatar_pos as pos
 from twoinst import Checks, keyframe, shot, start
 
 KEYS = '--keys' in sys.argv
-KIND_NAME = {1: 'sing', 2: 'charm', 3: 'dance', 4: 'pose'}
+KIND_NAME = {1: 'sing', 2: 'dance', 3: 'charm', 4: 'pose'}
 
 
 def herds(host):

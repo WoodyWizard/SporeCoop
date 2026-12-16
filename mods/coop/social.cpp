@@ -38,7 +38,7 @@ static Ctx C;
 
 static uintptr_t a_AbilityMode;
 static uintptr_t a_RelMgrGet, a_RelGet, a_RelEvent, a_RelRecord, a_SocialMode, a_DnaWorth, a_PlayAbility,
-    a_PlayReaction;
+    a_PlayReaction, a_BarPtr, a_StimClear, a_GoalFind;
 
 static constexpr uint32_t kSocialStimulus = 0x10000; // the avatar engages an NPC socially
 static constexpr float kActRange = 12.f;             // m between the guest and the NPC for an action
@@ -47,7 +47,8 @@ static constexpr double kEngageTime = 60.0;          // an engagement without ac
 // K_SOLO (BUG-1527, creature 1.3): {u8 n, n x {u8 event, u32 key[3], u16 count}} a guest's own species events of an away
 // time; an older host ignores the kind (it is never sent to one)
 // K_PACK / K_DISMISS (BUG-1256, creature 1.4): guest pack recruitment owners broadcast & guest dismiss request
-enum Kind : uint8_t { K_ACT = 0, K_PROGRESS = 1, K_RESULT = 2, K_GOAL = 3, K_ENGAGE = 4, K_PROMPT = 5, K_SOLO = 6, K_PACK = 7, K_DISMISS = 8, K_INTERACT = 9 };
+// K_PRE_ENGAGE (BUG-1842): soft 4 s hold while guest walks up & greets (ignored cleanly by older hosts)
+enum Kind : uint8_t { K_ACT = 0, K_PROGRESS = 1, K_RESULT = 2, K_GOAL = 3, K_ENGAGE = 4, K_PROMPT = 5, K_SOLO = 6, K_PACK = 7, K_DISMISS = 8, K_INTERACT = 9, K_PRE_ENGAGE = 10 };
 
 bool g_guest_recruit_fix = true;
 COOP_FIX("social.guest_recruit", "BUG-1256", g_guest_recruit_fix,
@@ -356,6 +357,14 @@ static int g_engaged = -1;            // proxy id the avatar engaged socially
 static double g_engaged_at = 0;
 static bool g_keys[4];
 static uint32_t g_engages = 0, g_acts_sent = 0, g_results_in = 0;
+static int g_retry_idx = -1;          // BUG-1842: single short retry if previous social ability was finishing
+static int g_retry_npc = -1;
+static double g_retry_until = -100;
+static double g_range_social_note_at = -100;
+static int g_pre_engage_npc = -1;     // BUG-1842: rate-limit K_PRE_ENGAGE per target
+static double g_pre_engage_at = -100;
+static double g_host_busy_note_at = -100; // BUG-1843: rate-limit host conflict toast
+static uint8_t guest_social_player_of(void* c);
 
 typedef void*(SK_THISCALL* Post_t)(void*, uint32_t, uint32_t, float, void*);
 static Post_t o_Post;
@@ -370,6 +379,31 @@ static void send_engage(uint16_t id) // BUG-0525: the host starts the NPC's prom
     w.u16(id);
     if (g_guest_recruit_fix)
         w.u8((uint8_t)std::clamp(npc::local_posse_max(), 0, social_logic::kMaxPackSize));
+    C.sess->send_reliable_to(0, net::MSG_SOCIAL, w);
+}
+
+// BUG-1842: send early soft pre-engage hold to Host when Guest clicks a wild proxy in social stance,
+// so neutral/cautious creatures pause for ~4 s while Guest finishes walking up and playing 0xB4212A07.
+void send_pre_engage(uint16_t proxy_id)
+{
+    if (!is_guest() || !C.sess || !game::in_creature_stage() || host_away() || revive::down())
+        return;
+    void* av = game::avatar();
+    void* px = npc::proxy(proxy_id);
+    if (!av || !px || game::is_dead(px))
+        return;
+    if (net::dist(game::position(av), game::position(px)) > kActRange + 6.f)
+        return;
+    double now = H ? H->time_seconds() : 0.0;
+    if (g_engaged == (int)proxy_id && now - g_engaged_at < 5.0)
+        return;
+    if (g_pre_engage_npc == (int)proxy_id && now - g_pre_engage_at < 1.0)
+        return;
+    g_pre_engage_npc = (int)proxy_id;
+    g_pre_engage_at = now;
+    net::Writer w;
+    w.u8(K_PRE_ENGAGE);
+    w.u16(proxy_id);
     C.sess->send_reliable_to(0, net::MSG_SOCIAL, w);
 }
 
@@ -438,9 +472,24 @@ static void* SK_THISCALL h_Post(void* stimuli, uint32_t lo, uint32_t hi, float v
             g_posts_logged++;
             H->log(M, SK_INFO, "social: avatar posts %08X/%08X v=%.2f to ai %p", lo, hi, value, ai);
         }
-        // BUG-1712 (CRE-18): record Host's active native SocialPropose NPC so Guests cannot hijack it
+        // BUG-1712 (CRE-18) / BUG-1843: record Host's active native SocialPropose NPC, unless a Guest already holds it
         if ((lo & kSocialStimulus) && is_host() && game::in_creature_stage()) {
             if (void* hc = find_creature_by_ai(ai)) {
+                if (is_guest_social_npc(hc)) {
+                    double now = H->time_seconds();
+                    if (C.feed && now - g_host_busy_note_at > 3.0) {
+                        g_host_busy_note_at = now;
+                        uint8_t gp = guest_social_player_of(hc);
+                        std::string who = (gp != 0 && C.sess) ? C.sess->name_of(gp) : std::string("A teammate");
+                        C.feed(who + " is already socializing with this creature");
+                    }
+                    // Let o_Post return a valid slot pointer (callers like CreatureCommandStimulus dereference it),
+                    // then immediately clear kSocialStimulus so Host SocialPropose does not collide with Guest.
+                    void* slot = o_Post(stimuli, lo, hi, value, sender);
+                    if (a_StimClear)
+                        thiscall<void>(a_StimClear, stimuli, kSocialStimulus, 0u);
+                    return slot;
+                }
                 g_host_social_npc = game::live_ref(hc, 0x18EB45Eu);
                 g_host_social_at = H->time_seconds();
             }
@@ -452,6 +501,11 @@ static void* SK_THISCALL h_Post(void* stimuli, uint32_t lo, uint32_t hi, float v
                 double now = H->time_seconds();
                 bool stale_same = g_guest_befriend_fix && id == g_engaged && now - g_engage_sent_at >= 1.5 &&
                                   (g_prompt_npc != id || now - g_prompt_at > kPromptWait);
+                if (id != g_engaged) {
+                    g_retry_idx = -1;
+                    g_retry_npc = -1;
+                    g_retry_until = -100;
+                }
                 if (id != g_engaged || stale_same) {
                     if (stale_same)
                         g_reengages++;
@@ -669,19 +723,19 @@ bool goal_dna(float delta)
 static int ability_count(void* c) { return c ? vcall<int>(c, 0xB0 / 4) : 0; }
 static void* ability(void* c, int i) { return vcall<void*>(c, 0xB4 / 4, i); }
 
-// BUG-1242 (players' video: "the second player cannot befriend the creatures"): an ability's +0x10 (property 0x0743BDD6,
-// cCreatureAbility::Parse 0x4D9310) is the social KIND, not a "social" flag: 1 sing (type 0x25), 2 charm (0x22), 3 dance
-// (0x24), 4 pose (0x23), 0 every other ability (docs/re/creature.md#creature-social-kinds). The guest's game took only kind
-// 1 as a social ability (the bar's hook and the keys 1-4): a click on charm or pose, or the keys 2-4, next to an engaged
-// animal did nothing, so a prompt of those kinds (the NPC's species profile picks them, any later nest has them) could
-// only be answered by singing (a tenth of the points) and the social game failed. The fixtures' nests prompt only to
-// sing, so every test passed. Now every social kind is taken, and the key k is the bar's social slot k (the ability of
-// kind k). `coop.fix social.kinds off`: only kind 1 (0.7.15)
+// BUG-1242 / BUG-1840: an ability's +0x10 (property 0x0743BDD6, cCreatureAbility::Parse 0x4D9310) is the social KIND,
+// not a "social" flag: 1 sing (type 0x25), 2 dance (0x22), 3 charm (0x24), 4 pose (0x23), 0 every other ability
+// (docs/re/creature.md#creature-social-kinds). The guest's game took only kind 1 as a social ability (the bar's hook and
+// the keys 1-4): a click on dance, charm or pose, or the keys 2-4, next to an engaged animal did nothing, so a prompt of
+// those kinds (the NPC's species profile picks them, any later nest has them) could only be answered by singing (a tenth
+// of the points) and the social game failed. The fixtures' nests prompt only to sing, so every test passed. Now every
+// social kind is taken, and the key k is the bar's social slot k (the ability of kind k). `coop.fix social.kinds off`:
+// only kind 1 (0.7.15)
 static bool g_kinds_fix = true;
 COOP_FIX("social.kinds", "BUG-1242", g_kinds_fix, "creature: a guest answers a social game with every social ability (charm, dance, pose, not only sing)");
 static uint32_t g_kind_acts[5]; // guest: actions sent per social kind 0..4 (tests)
 
-static bool is_social(void* a) // a social ability of the creature (sing, charm, dance, pose)
+static bool is_social(void* a) // a social ability of the creature (sing, dance, charm, pose)
 {
     uint32_t k = a ? field<uint32_t>(a, 0x10) : 0;
     return g_kinds_fix ? k >= 1 && k <= 4 : k == 1;
@@ -690,6 +744,23 @@ static bool is_social(void* a) // a social ability of the creature (sing, charm,
 static int social_ability(void* c, int slot) // the ability of the key slot+1 in the social stance, -1
 {
     int n = ability_count(c);
+    if (g_kinds_fix && c && c == game::avatar() && slot >= 0 && slot < 4 && a_BarPtr &&
+        skg::readable((void*)a_BarPtr, 4)) {
+        // BUG-1842: prefer authoritative AbilityBar_ptr row 0 column `slot` index
+        uint8_t* bar = *(uint8_t**)a_BarPtr;
+        if (bar && skg::readable(bar, 0xD8)) {
+            int rows = field<int>(bar, 0xC8);
+            int cols = field<int>(bar, 0xCC);
+            if (rows > 0 && slot < cols && slot < 5) {
+                int idx = field<int>(bar, (uintptr_t)slot * 8u);
+                if (idx >= 0 && idx < n && idx < 64) {
+                    void* a = ability(c, idx);
+                    if (a && is_social(a))
+                        return idx;
+                }
+            }
+        }
+    }
     for (int i = 0, k = 0; i < n && i < 64; i++) {
         void* a = ability(c, i);
         if (!a)
@@ -714,6 +785,31 @@ static bool play_ability(void* c, int idx)
     return a_PlayAbility && c && idx >= 0 && thiscall<int>(a_PlayAbility, c, idx, (void*)nullptr) != -1;
 }
 
+// BUG-1842: top up guest's social ability cooldown entries [av + 0xC28][idx].+4 = 1.0f
+// (strictly bounds-checked against [av+0xC28]..[av+0xC2C]) so a 2.0 s Sing cooldown never drops an answer keypress.
+static void top_up_social_cooldowns(void* av)
+{
+    if (!av || !skg::readable((uint8_t*)av + 0xC28, 8))
+        return;
+    uint8_t* cd = field<uint8_t*>(av, 0xC28);
+    uint8_t* cd_end = field<uint8_t*>(av, 0xC2C);
+    if (!cd || !cd_end || cd_end <= cd)
+        return;
+    size_t count = (size_t)(cd_end - cd) / 0x10u;
+    int n = std::min(ability_count(av), 64);
+    for (int i = 0; i < n && (size_t)i < count; i++) {
+        void* a = ability(av, i);
+        if (!a || !is_social(a))
+            continue;
+        uint8_t* entry = cd + (size_t)i * 0x10u;
+        if (skg::readable(entry, 8)) {
+            float& pct = *(float*)(entry + 4);
+            if (!std::isfinite(pct) || pct < 1.0f)
+                pct = 1.0f;
+        }
+    }
+}
+
 static void send_act(uint16_t id, uint32_t type, uint32_t key = 0xFFFFFFFFu, float pts = 0.f)
 {
     net::Writer w;
@@ -732,12 +828,21 @@ static void send_act(uint16_t id, uint32_t type, uint32_t key = 0xFFFFFFFFu, flo
 // without an NPC session) and the host counts it as a round of the NPC's social game
 static double g_last_act = -100; // when an action was last sent (the key poll and the bar's hook)
 static double g_away_social_note_at = -100;
-static bool act_index(int idx)
+static bool act_index(int idx, bool allow_retry = true)
 {
     void* av = game::avatar();
     void* px = g_engaged >= 0 ? npc::proxy((uint16_t)g_engaged) : nullptr;
-    if (!av || !px || net::dist(game::position(av), game::position(px)) > kActRange)
+    if (!av || !px)
         return false;
+    // BUG-1842: align guest range with host_act (kActRange + 4.f = 16 m) and inform the player when out of range
+    if (net::dist(game::position(av), game::position(px)) > kActRange + 4.f) {
+        double now = H->time_seconds();
+        if (C.feed && now - g_range_social_note_at > 3.0) {
+            g_range_social_note_at = now;
+            C.feed(i18n::tr("Move closer to socialize"));
+        }
+        return false;
+    }
     if (host_away()) {
         double now = H->time_seconds();
         if (C.feed && now - g_away_social_note_at > 4.0) {
@@ -746,8 +851,24 @@ static bool act_index(int idx)
         }
         return false;
     }
-    if (idx < 0 || !play_ability(av, idx))
+    if (idx < 0)
+        return false;
+    if (!play_ability(av, idx)) {
+        // BUG-1842: if PlayAbility failed only because a previous social ability animation is still finishing,
+        // queue a single short retry (~1.2 s) in guest_tick instead of silently dropping the keypress.
+        if (allow_retry && skg::readable((uint8_t*)av + 0xE8C, 4)) {
+            int active = game::ability_in_use(av);
+            if (active >= 0 && active < ability_count(av) && is_social(ability(av, active))) {
+                g_retry_idx = idx;
+                g_retry_npc = g_engaged;
+                g_retry_until = H->time_seconds() + 1.2;
+            }
+        }
         return false; // no such ability, cooling down or no energy
+    }
+    g_retry_idx = -1;
+    g_retry_npc = -1;
+    g_retry_until = -100;
     void* a = ability(av, idx);
     uint32_t key = field<uint32_t>(a, 0x10);
     float pts = std::max(1.f, field<float>(a, 0x3C));
@@ -879,6 +1000,8 @@ struct MeterTask {
     bool post_win_msg = true; // BUG-1712 (CRE-16): false on pack recruitment (CreatureSocialMode == 4 skips 0x60B4123)
 };
 static std::vector<MeterTask> g_meter_tasks;
+// BUG-1841: effective open NPC after all pending g_meter_tasks execute
+static int meter_target_npc() { return social_logic::meter_effective_npc(g_meter_npc, g_meter_tasks); }
 // BUG-1055: meter steps of an ended session are not shown after it; the close (op 3, BUG-0808) stays queued
 SESSION_STATE("social.meter_tasks", nullptr, [] {
     g_meter_tasks.erase(std::remove_if(g_meter_tasks.begin(), g_meter_tasks.end(), [](const MeterTask& t) { return t.op != 3; }),
@@ -911,6 +1034,28 @@ static void meter_redraw_bars(void* m)
         vcall<void>(bar_win, 0x90 / 4);
 }
 
+// BUG-1841: SocialMeter::Paint (0xE333B2-0xE333C6) skips arc drawing and blits a stale cached render target
+// whenever bar.pos == bar.hi and *(void**)(bar + 0xA0) != nullptr (+0x144 bar 0, +0x1E8 bar 1). Release and
+// zero both cached RTs before meter_redraw_bars so Rounds 2+ visibly redraw the new segments.
+static void meter_clear_bar_cache(void* m)
+{
+    if (!m)
+        return;
+    for (uintptr_t off : {uintptr_t(0x144), uintptr_t(0x1E8)}) {
+        if (skg::readable((uint8_t*)m + off, 4)) {
+            void*& rt = *(void**)((uint8_t*)m + off);
+            if (rt && skg::readable(rt, 4)) {
+                void** vt = *(void***)rt;
+                if (vt && skg::readable(vt, 8) && vt[1]) {
+                    void* p = rt;
+                    rt = nullptr;
+                    vcall<uint32_t>(p, 1); // Release (vt+0x04)
+                }
+            }
+        }
+    }
+}
+
 static void meter_push_arc(void* m, float target_frac)
 {
     float clamped = std::clamp(target_frac, 0.0f, 1.0f);
@@ -926,6 +1071,7 @@ static void meter_push_arc(void* m, float target_frac)
             }
             g_meter_drawn_frac = clamped;
             g_meter_segs++;
+            meter_clear_bar_cache(m);
             meter_redraw_bars(m);
         }
         return;
@@ -976,6 +1122,7 @@ static void meter_run(void*) // outside the frame: the meter is UI
                 thiscall<void>(a_MeterFinish, m);
             if (px && a_MeterFace)
                 thiscall<void>(a_MeterFace, m, relation_to(px));
+            meter_clear_bar_cache(m);
             meter_redraw_bars(m);
             // the win's message, as CreatureSocialSuccess posts it ({avatar, the creature, 0}): the
             // handler rolls the species' part reward (coop.cpp h_StageMsg gives a proxy a blank +0xE84).
@@ -1020,7 +1167,7 @@ static void meter_tick()
             g_meter_vis_after_win = meter_visible(m);
         g_meter_sample_at = -1;
     }
-    if (g_engaged >= 0 && g_engaged != g_meter_npc && g_meter_tasks.empty()) {
+    if (g_engaged >= 0 && g_engaged != meter_target_npc()) {
         void* px = npc::proxy((uint16_t)g_engaged);
         if (g_meter_retry_fix && H->time_seconds() - g_meter_missed_at < kMeterRetry)
             return; // (BUG-1058: a missed open, tried again shortly)
@@ -1090,8 +1237,12 @@ bool suppress_proxy_anim(uint16_t proxy_id, double now)
 static void guest_tick(double now)
 {
     // BUG-1712 (CRE-17): clear g_engaged immediately if Host enters Editor (host_away) so dead meter closes
-    if (g_engaged >= 0 && (host_away() || now - g_engaged_at > kEngageTime || !npc::proxy((uint16_t)g_engaged)))
+    if (g_engaged >= 0 && (host_away() || now - g_engaged_at > kEngageTime || !npc::proxy((uint16_t)g_engaged))) {
         g_engaged = -1;
+        g_retry_idx = -1;
+        g_retry_npc = -1;
+        g_retry_until = -100;
+    }
     meter_tick();
     // the stance: GetAbilityMode 0 social, 1 combat
     bool social_stance = a_AbilityMode && cdecl_call<int>(a_AbilityMode) == 0;
@@ -1122,6 +1273,25 @@ static void guest_tick(double now)
             act(k);
         g_keys[k] = down;
     }
+    // BUG-1842: execute queued single short retry once the finishing social ability clears ([av+0xE8C] == -1)
+    if (g_retry_idx >= 0) {
+        if (g_engaged < 0 || g_engaged != g_retry_npc || now > g_retry_until) {
+            g_retry_idx = -1;
+            g_retry_npc = -1;
+            g_retry_until = -100;
+        } else if (social_stance && !revive::down() && !(C.blocked && C.blocked()) && now - g_last_act >= 0.5) {
+            void* av = game::avatar();
+            if (av && skg::readable((uint8_t*)av + 0xE8C, 4) && game::ability_in_use(av) == -1) {
+                int ridx = g_retry_idx;
+                g_retry_idx = -1;
+                g_retry_npc = -1;
+                g_retry_until = -100;
+                if (g_prompt_npc == g_engaged && now - g_prompt_at < kPromptWait)
+                    top_up_social_cooldowns(av);
+                act_index(ridx, false);
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------------ host: the guests' games
@@ -1138,12 +1308,25 @@ struct Game {
     int idx = -1;          // the prompt open now (-1: before the first)
     bool answered = true;  // the open prompt got its answer (or none is open)
     double prompt_at = 0, next_at = 0;
+    double next_max_at = 0;   // BUG-1842: upper bound when waiting for puppet [pup+0xE8C] == -1
+    bool wait_pup_idle = false;
     float score = 0, needed = 0;
     bool recruit = false; // BUG-1256
     net::Vec3 anchor{};   // BUG-1561: NPC position at engagement so it stays in range
     bool has_anchor = false;
+    float start_hp = 0.f;     // BUG-1843: abort social game immediately if NPC takes damage
+    game::LiveRef ref{};      // BUG-1842/1843: live creature ref for fast AI-pause matching
+    bool finishing = false;   // BUG-1843: won; keep AI paused until pending_task finishes ApplyEvent(3)
+    double finish_until = 0;
+};
+struct PreHold {
+    double until = 0;
+    net::Vec3 anchor{};
+    float start_hp = 0.f;
+    game::LiveRef ref{};
 };
 static std::map<std::pair<uint8_t, uint16_t>, Game> g_games;
+static std::map<uint8_t, std::pair<uint16_t, PreHold>> g_pre_holds; // BUG-1842: host per-guest 4 s soft pre-engage hold
 static uint32_t g_acts_in = 0, g_impressed = 0, g_refused = 0;
 // BUG-0831 (class BUG-0422): a guest that left in the middle of a social game left the host's NPC performing its prompts
 // and, after the prompt list, the fail reaction (up to 60 s); a newcomer under the same id got that game's lines and
@@ -1165,6 +1348,7 @@ static creature_rivals_logic::PerPlayerImpressed g_rivals_impressed;
 PLAYER_STATE("social.games", [](uint8_t id) {
     g_guest_pack_cap.erase(id);
     g_rivals_impressed.forget_player(id);
+    g_pre_holds.erase(id);
     if (!g_forget_leaver)
         return;
     for (auto it = g_games.begin(); it != g_games.end();)
@@ -1175,11 +1359,41 @@ PLAYER_STATE("social.games", [](uint8_t id) {
             ++it;
 }, [](uint8_t id) -> size_t { return games_of(id); });
 
+static uint8_t guest_social_player_of(void* c)
+{
+    if (!c || !is_host() || !C.sess || !C.sess->connected() || !game::in_creature_stage())
+        return 0;
+    if (g_games.empty() && g_pre_holds.empty())
+        return 0;
+    const uint32_t ser = game::object_serial(c);
+    if (!ser)
+        return 0;
+    const double now = H ? H->time_seconds() : 0.0;
+    for (const auto& [k, g] : g_games) {
+        if (g.ref.p != c || g.ref.serial != ser)
+            continue;
+        if (g.finishing ? (now < g.finish_until) : (now - g.last <= kEngageTime))
+            return k.first;
+    }
+    for (const auto& [from, entry] : g_pre_holds) {
+        const PreHold& ph = entry.second;
+        if (ph.ref.p == c && ph.ref.serial == ser && now < ph.until)
+            return from;
+    }
+    return 0;
+}
+
+bool is_guest_social_npc(void* c) { return guest_social_player_of(c) != 0; }
+
 std::string games_dump()
 {
     std::string out;
     char b[96];
+    unsigned active_n = 0;
     for (auto& [k, g] : g_games) {
+        if (g.finishing)
+            continue;
+        active_n++;
         snprintf(b, sizeof b, "game player=%u npc=%u idx=%d prompts=", k.first, k.second, g.idx);
         out += b;
         for (auto& p : g.prompts) {
@@ -1188,7 +1402,7 @@ std::string games_dump()
         }
         out += "\n";
     }
-    snprintf(b, sizeof b, "fail_anim=%08X games=%u forgotten=%u\n", kFailAnim, (unsigned)g_games.size(), g_games_forgotten);
+    snprintf(b, sizeof b, "fail_anim=%08X games=%u forgotten=%u\n", kFailAnim, active_n, g_games_forgotten);
     return out + b;
 }
 
@@ -1283,6 +1497,76 @@ static bool can_impress_in_rivals(uint8_t player, void* c)
     return !creature_rivals_logic::is_hostile_rel(rel) && !creature_rivals_logic::is_allied_rel(rel);
 }
 
+static int host_npc_relation(void* c, uint8_t from)
+{
+    if (!c)
+        return 0;
+    if (creature_rivals::active())
+        return creature_rivals::player_species_relation(from, game::species_instance(c));
+    void* mgr = rel_mgr();
+    void* av = game::avatar();
+    return (mgr && a_RelGet && av) ? thiscall<int>(a_RelGet, mgr, (uint8_t*)c + game::kSpeciesKeyOff, c, av) : 0;
+}
+
+// BUG-1843: true when c currently has Siren Song active (BT goal slot 2, 1; 0x00BCA230).
+static bool has_siren_song(void* c)
+{
+    if (!c || !a_GoalFind || !skg::readable((uint8_t*)c + 0xB48, 4))
+        return false;
+    void* goals = field<void*>(c, 0xB48);
+    if (!goals || !skg::readable(goals, 4))
+        return false;
+    return thiscall<uint32_t>(a_GoalFind, goals, 2, 1, 0, 0) != 0xFFFFFFFFu;
+}
+
+// BUG-1843: clear residual combat/aggro stimuli and combatant target after befriending/recruiting an NPC
+// (e.g. an Aggressive Rogue) so it cannot execute a queued attack right after AI resumes.
+static void clear_combat_aggro(void* c)
+{
+    if (!c || game::is_dead(c))
+        return;
+    if (a_StimClear && skg::readable((uint8_t*)c + 0xB4C, 4)) {
+        uint8_t* ai = field<uint8_t*>(c, 0xB4C);
+        if (ai && skg::readable(ai + 8, 4))
+            thiscall<void>(a_StimClear, ai + 8, 0x00080610u, 0u); // 0x10 | 0x200 | 0x400 | 0x80000
+    }
+    if (skg::readable((uint8_t*)c + 0xE7C, 4) && field<void*>(c, 0xE7C) != nullptr) {
+        if (skg::readable(c, 4)) {
+            void** vt = *(void***)c;
+            if (vt && skg::readable(vt, 0x88) && vt[0x84 / 4])
+                vcall<void>(c, 0x84 / 4, (void*)nullptr, 1, 0); // cCreatureBase::SetTarget(nullptr, 1, 0)
+        }
+    }
+    game::stop(c);
+}
+
+static void release_finishing_game(uint8_t player, uint16_t id, bool succeeded)
+{
+    auto gi = g_games.find({player, id});
+    if (gi == g_games.end() || !gi->second.finishing)
+        return;
+    if (succeeded)
+        gi->second.finish_until = (H ? H->time_seconds() : 0.0) + 0.25;
+    else
+        g_games.erase(gi);
+}
+
+// BUG-1845: in Together mode, a Guest playing a different species from Host must not recruit or socialize as kin
+// with Host's own avatar_herd / species family members.
+static bool is_host_family_blocked(void* c, uint8_t from)
+{
+    if (creature_rivals::active() || !c || from == 0)
+        return false;
+    void* av = game::avatar();
+    void* pup = C.puppet_of ? C.puppet_of(from) : nullptr;
+    if (pup && !game::creature_listed(pup))
+        pup = nullptr; // BUG-1674
+    if (same_species_key(av, pup))
+        return false;
+    void* av_herd = game::avatar_herd();
+    return (av_herd && game::herd_of(c) == av_herd) || (av && same_species_key(c, av));
+}
+
 static bool is_recruit_candidate(void* c, uint8_t from)
 {
     if (!g_guest_recruit_fix || !c || game::is_dead(c) || from == 0)
@@ -1301,7 +1585,10 @@ static bool is_recruit_candidate(void* c, uint8_t from)
         if (pup && !game::creature_listed(pup))
             pup = nullptr; // BUG-1674
         int rel = (mgr && a_RelGet && av) ? thiscall<int>(a_RelGet, mgr, (uint8_t*)c + game::kSpeciesKeyOff, c, av) : 0;
-        allied_or_kin = (rel == 6) || same_species_key(c, av) || same_species_key(c, pup);
+        void* av_herd = game::avatar_herd();
+        allied_or_kin = social_logic::together_guest_can_recruit_target(
+            same_species_key(av, pup), av_herd && game::herd_of(c) == av_herd, same_species_key(c, av),
+            same_species_key(c, pup), rel);
     }
     return social_logic::can_recruit(g_guest_recruit_fix, allied_or_kin, game::pack_member(c),
                                      npc::pack_count_of(from), guest_pack_cap_of(from)) ==
@@ -1318,22 +1605,26 @@ static void apply_success(uint8_t player, uint16_t id, bool recruit)
     if (recruit) {
         if (!c || !g_guest_recruit_fix || game::is_dead(c) || game::pack_member(c) ||
             !npc::recruit_for_player(id, player, guest_pack_cap_of(player))) {
+            release_finishing_game(player, id, false);
             g_refused++;
             send_result(id, player, false, 0, 0);
             return;
         }
+        clear_combat_aggro(c);
         uint32_t anim = reaction_anim(6);
         if (a_PlayReaction)
             thiscall<int>(a_PlayReaction, c, anim, 1, -1);
         g_recruited++;
         broadcast_pack();
         send_result(id, player, true, anim, 0.f);
+        release_finishing_game(player, id, true);
         // BUG-1712 (CRE-29): do not leak rival Guest pack recruitments across fog-of-war in Creature Rivals
         if (C.feed && (!creature_rivals::active() || rivals::allied(0, player)))
             C.feed(C.sess->name_of(player) + " recruited a pack member");
         return;
     }
     if (!c || !mgr || !a_RelEvent || game::is_dead(c) || npc_impressed_for(player, id, c)) {
+        release_finishing_game(player, id, false);
         g_refused++; // gone, died or impressed already meanwhile
         send_result(id, player, false, 0, 0);
         return;
@@ -1343,6 +1634,14 @@ static void apply_success(uint8_t player, uint16_t id, bool recruit)
     const bool crivals = creature_rivals::active();
     int rel = crivals ? creature_rivals::player_species_relation(player, game::species_instance(c))
                       : ((a_RelGet && av) ? thiscall<int>(a_RelGet, mgr, key, c, av) : 0); // BUG-1673: null av guard
+    // BUG-1843: ApplyEvent(3) (0xBA4B44) silently no-ops when old_rel == 5 (hostile) without Siren Song;
+    // refuse instead of falsely claiming "Impressed!" while releasing a still-hostile creature.
+    if (!crivals && rel == 5 && !has_siren_song(c)) {
+        release_finishing_game(player, id, false);
+        g_refused++;
+        send_result(id, player, false, 0, 0);
+        return;
+    }
     int mode = crivals ? 1 : social_mode(c);
     uint32_t anim = reaction_anim(rel);
     bool rivals_handled = crivals && creature_rivals::on_guest_impress(player, (const uint32_t*)key, c, 0.f);
@@ -1351,6 +1650,8 @@ static void apply_success(uint8_t player, uint16_t id, bool recruit)
         actor::Scope act(player);
         thiscall<void>(a_RelEvent, mgr, 3, key, c);
     }
+    // BUG-1843: clear residual combat/aggro stimuli and target after ApplyEvent(3) succeeds
+    clear_combat_aggro(c);
     float dna = 0;
     if (mode != 4 && a_DnaWorth) {
         dna = thiscall<float>(a_DnaWorth, c, 1);
@@ -1373,6 +1674,7 @@ static void apply_success(uint8_t player, uint16_t id, bool recruit)
         thiscall<int>(a_PlayReaction, c, anim, 1, -1);
     g_impressed++;
     send_result(id, player, true, anim, dna);
+    release_finishing_game(player, id, true);
     // BUG-1712 (CRE-29): do not leak rival Guest DNA impression gains across fog-of-war in Creature Rivals
     if (C.feed && (!creature_rivals::active() || rivals::allied(0, player)))
         C.feed(C.sess->name_of(player) + " impressed a creature (+" + std::to_string((int)(dna + 0.5f)) + " DNA)");
@@ -1496,16 +1798,54 @@ static float guest_pack_bonus(uint8_t from, uint32_t key)
     return std::min(bonus, 5.f);
 }
 
-static bool host_is_socializing_with(void* c, double now)
+bool host_is_socializing_with(void* c, double now)
 {
     if (!c || !is_host() || !game::in_creature_stage())
         return false;
     void* cur = game::live(g_host_social_npc);
     if (!cur || cur != c)
         return false;
-    if (void* m = meter_ui(); m && meter_visible(m) != 0)
+    if (void* m = meter_ui(); m && meter_visible(m) > 0)
         return true;
     return (now - g_host_social_at) >= 0.0 && (now - g_host_social_at) < 3.0;
+}
+
+// BUG-1842: host soft pre-engage hold (~4 s) when Guest clicks a wild creature in social stance,
+// pausing neutral/cautious wilds while Guest finishes walking up and playing 0xB4212A07.
+static void host_pre_engage(uint8_t from, uint16_t id)
+{
+    if (!game::in_creature_stage() || !game::avatar() || from == 0 || from >= 8)
+        return;
+    void* c = npc::host_npc(id);
+    if (!c || game::is_dead(c))
+        return;
+    void* pup = C.puppet_of ? C.puppet_of(from) : nullptr;
+    if (!pup || !game::creature_listed(pup) || game::is_dead(pup) ||
+        net::dist(game::position(pup), game::position(c)) > kActRange + 6.f)
+        return;
+    double now = H->time_seconds();
+    if (host_is_socializing_with(c, now))
+        return;
+    if (g_games.count({from, id}))
+        return; // already in full social game
+    for (const auto& [k, og] : g_games)
+        if (k.second == id && k.first != from && (og.finishing || now - og.last < kEngageTime))
+            return;
+    bool recruit = is_recruit_candidate(c, from);
+    bool can_social = creature_rivals::active()
+                          ? can_impress_in_rivals(from, c)
+                          : (!is_host_family_blocked(c, from) && social_mode(c) != 0);
+    int rel = host_npc_relation(c, from);
+    bool hostile_blocked = !creature_rivals::active() && rel == 5 && !has_siren_song(c);
+    if (!recruit && (npc_impressed_for(from, id, c) || !can_social || hostile_blocked))
+        return;
+    net::Vec3 pos = game::position(c);
+    g_pre_holds[from] = {id, PreHold{now + 4.0, pos, game::health(c), game::live_ref(c, 0x18EB45Eu)}};
+    if (g_guest_befriend_fix) {
+        game::stop(c);
+        game::set_orientation(c, facing_quat(pos, game::position(pup), game::orientation(c)));
+        g_npc_holds++;
+    }
 }
 
 // host: the guest engaged NPC #id (K_ENGAGE): a new game with its prompt list
@@ -1513,6 +1853,7 @@ static void host_engage(uint8_t from, uint16_t id, int pack_limit)
 {
     if (!game::in_creature_stage() || !game::avatar())
         return; // Host in editor: never accept K_ENGAGE while host_prompt_tick is stopped
+    g_pre_holds.erase(from);
     if (pack_limit >= 0)
         g_guest_pack_cap[from] = std::clamp(pack_limit, 0, social_logic::kMaxPackSize);
     void* c = npc::host_npc(id);
@@ -1526,8 +1867,11 @@ static void host_engage(uint8_t from, uint16_t id, int pack_limit)
         return;
     }
     bool recruit = is_recruit_candidate(c, from);
-    bool can_social = creature_rivals::active() ? can_impress_in_rivals(from, c) : (social_mode(c) != 0);
-    if (!recruit && (npc_impressed_for(from, id, c) || !can_social))
+    bool can_social = creature_rivals::active()
+                          ? can_impress_in_rivals(from, c)
+                          : (!is_host_family_blocked(c, from) && social_mode(c) != 0);
+    bool hostile_blocked = !creature_rivals::active() && host_npc_relation(c, from) == 5 && !has_siren_song(c);
+    if (!recruit && (npc_impressed_for(from, id, c) || !can_social || hostile_blocked))
         return;
     double now = H->time_seconds();
     // BUG-1712 (CRE-18): reject NPCs currently in Host's active native SocialPropose session
@@ -1538,16 +1882,19 @@ static void host_engage(uint8_t from, uint16_t id, int pack_limit)
     if (g_guest_befriend_fix) {
         // Release any previous unfinished social game held for this guest on a different NPC
         for (auto it = g_games.begin(); it != g_games.end();)
-            it = (it->first.first == from && it->first.second != id) ? g_games.erase(it) : std::next(it);
+            it = (it->first.first == from && it->first.second != id && !it->second.finishing) ? g_games.erase(it)
+                                                                                                : std::next(it);
     }
     // BUG-1652 / BUG-1772 (EARLY-05): prevent two players socializing on the same NPC from fighting over animations/prompts or softlocking.
     for (const auto& [k, og] : g_games) {
-        if (k.second == id && k.first != from && now - og.last < kEngageTime) {
+        if (k.second == id && k.first != from && (og.finishing || now - og.last < kEngageTime)) {
             send_result(id, from, false, 0, 0);
             return;
         }
     }
     Game& g = g_games[{from, id}];
+    if (g.finishing)
+        return; // previous win is still settling through pending_task
     if (!g.prompts.empty() && now - g.last < kEngageTime && g.idx < (int)g.prompts.size())
         return; // a game with it is on
     g = Game{};
@@ -1555,17 +1902,18 @@ static void host_engage(uint8_t from, uint16_t id, int pack_limit)
     g.prompts = pick_prompts(c);
     g.last = now;
     g.next_at = now + (g_social_sync_fix ? 1.4 : kPromptGreet); // BUG-1624: snappier 1.4 s greet while keeping early-click guard
+    g.next_max_at = g.next_at;
     g.anchor = game::position(c);
     g.has_anchor = true;
+    g.start_hp = game::health(c);
+    g.ref = game::live_ref(c, 0x18EB45Eu);
     for (auto& p : g.prompts)
         g.needed += p.points;
     if (g.prompts.empty())
         g_games.erase({from, id}); // no candidates: the old way (any social ability is a round)
     else if (g_guest_befriend_fix) {
         game::stop(c);
-        void* pup = C.puppet_of ? C.puppet_of(from) : nullptr;
-        if (pup && game::creature_listed(pup))
-            game::set_orientation(c, facing_quat(g.anchor, game::position(pup), game::orientation(c)));
+        game::set_orientation(c, facing_quat(g.anchor, game::position(pup), game::orientation(c)));
         g_npc_holds++;
     }
 }
@@ -1573,12 +1921,54 @@ static void host_engage(uint8_t from, uint16_t id, int pack_limit)
 // host, every frame: the guests' games with prompts go on (next prompt, a prompt that waited too long, the end)
 static void host_prompt_tick(double now)
 {
+    // BUG-1842: maintain/expire soft pre-engage holds while guests walk up to wild creatures
+    for (auto it = g_pre_holds.begin(); it != g_pre_holds.end();) {
+        uint8_t from = it->first;
+        uint16_t id = it->second.first;
+        PreHold& ph = it->second.second;
+        void* c = npc::host_npc(id);
+        void* pup = C.puppet_of ? C.puppet_of(from) : nullptr;
+        if (pup && !game::creature_listed(pup))
+            pup = nullptr;
+        bool hostile = c && ((!creature_rivals::active() && host_npc_relation(c, from) == 5 && !has_siren_song(c)) ||
+                             (creature_rivals::active() && host_npc_relation(c, from) == 5));
+        if (now >= ph.until || !c || c != game::live(ph.ref) || game::is_dead(c) ||
+            game::health(c) < ph.start_hp - 0.01f || hostile || host_is_socializing_with(c, now) || !pup ||
+            game::is_dead(pup) || net::dist(game::position(pup), game::position(c)) > kActRange + 8.f) {
+            it = g_pre_holds.erase(it);
+            continue;
+        }
+        if (g_guest_befriend_fix) {
+            net::Vec3 cur = game::position(c);
+            game::stop(c);
+            if (skg::readable(c, game::kVelOff + 12))
+                *(net::Vec3*)((uint8_t*)c + game::kVelOff) = net::Vec3{};
+            if (net::dist(cur, ph.anchor) > 0.35f) {
+                game::set_position(c, ph.anchor);
+                cur = ph.anchor;
+                g_npc_holds++;
+            }
+            game::set_orientation(c, facing_quat(cur, game::position(pup), game::orientation(c)));
+        }
+        ++it;
+    }
+
     for (auto it = g_games.begin(); it != g_games.end();) {
         Game& g = it->second;
         uint8_t from = it->first.first;
         uint16_t id = it->first.second;
         void* c = npc::host_npc(id);
-        if (g.prompts.empty()) {
+        // BUG-1843: keep AI paused & NPC held until pending_task finishes ApplyEvent(3) + 0.25 s settle
+        if (g.finishing) {
+            if (!c || game::is_dead(c) || now >= g.finish_until) {
+                it = g_games.erase(it);
+                continue;
+            }
+            if (g_guest_befriend_fix && g.has_anchor) {
+                game::stop(c);
+                if (skg::readable(c, game::kVelOff + 12))
+                    *(net::Vec3*)((uint8_t*)c + game::kVelOff) = net::Vec3{};
+            }
             ++it;
             continue;
         }
@@ -1588,6 +1978,22 @@ static void host_prompt_tick(double now)
                 send_result(id, from, false, 0, 0);
                 g_expired_told++;
             }
+            it = g_games.erase(it);
+            continue;
+        }
+        // BUG-1843: if Host started native SocialPropose on c, cleanly end Guest's session and erase g_games
+        if (host_is_socializing_with(c, now)) {
+            send_result(id, from, false, 0, 0);
+            g_expired_told++;
+            it = g_games.erase(it);
+            continue;
+        }
+        // BUG-1843: abort immediately if NPC took damage or turned hostile so AI resumes and fights back
+        int rel = host_npc_relation(c, from);
+        bool turned_hostile = (rel == 5) && (creature_rivals::active() || !has_siren_song(c));
+        if (game::health(c) < g.start_hp - 0.01f || turned_hostile) {
+            send_result(id, from, false, kFailAnim, 0);
+            g_expired_told++;
             it = g_games.erase(it);
             continue;
         }
@@ -1617,13 +2023,35 @@ static void host_prompt_tick(double now)
             if (pup && game::creature_listed(pup))
                 game::set_orientation(c, facing_quat(cur, game::position(pup), game::orientation(c)));
         }
+        if (g.prompts.empty()) {
+            ++it;
+            continue;
+        }
         bool open = g.idx >= 0 && !g.answered;
         if (open && now - g.prompt_at > kPromptWait) { // not answered in time: the prompt is lost
             g.answered = true;
             g.next_at = now;
+            g.next_max_at = now;
+            g.wait_pup_idle = false;
             open = false;
         }
-        if (!open && now >= g.next_at) {
+        bool ready_next = !open && now >= g.next_at;
+        if (ready_next && g.wait_pup_idle && now < g.next_max_at) {
+            // BUG-1842: wait for puppet's previous social ability ([pup+0xE8C] == -1) bounded in [1.2, 2.6] s
+            void* pup = C.puppet_of ? C.puppet_of(from) : nullptr;
+            if (pup && game::creature_listed(pup) && skg::readable((uint8_t*)pup + 0xE8C, 4)) {
+                if (game::ability_in_use(pup) != -1)
+                    ready_next = false;
+                else
+                    g.wait_pup_idle = false;
+            } else if (now < g.next_at + 1.0) {
+                ready_next = false; // anim state unreadable: fall back to 2.2 s pause (1.2 + 1.0)
+            } else {
+                g.wait_pup_idle = false;
+            }
+        }
+        if (ready_next) {
+            g.wait_pup_idle = false;
             if (g.idx + 1 >= (int)g.prompts.size()) { // the list is through and the meter not full
                 fail_game(from, id);
                 it = g_games.erase(it);
@@ -1649,40 +2077,52 @@ static void host_act(uint8_t from, uint16_t id, uint32_t type, uint32_t guest_ke
     void* c = npc::host_npc(id);
     // BUG-1673: guard !c and game::is_dead(c) BEFORE calling is_recruit_candidate/social_mode/npc_impressed_for.
     if (!c || game::is_dead(c)) {
+        g_games.erase({from, id});
         g_refused++;
         send_result(id, from, false, 0, 0);
         return;
     }
+    auto gi_pre = g_games.find({from, id});
+    if (gi_pre != g_games.end() && gi_pre->second.finishing)
+        return; // already won; waiting for pending_task
     void* pup = C.puppet_of ? C.puppet_of(from) : nullptr;
     if (pup && !game::creature_listed(pup))
         pup = nullptr; // BUG-1674
     bool recruit = is_recruit_candidate(c, from);
-    bool can_social = creature_rivals::active() ? can_impress_in_rivals(from, c) : (social_mode(c) != 0);
-    bool valid_normal = !npc_impressed_for(from, id, c) && can_social;
+    bool can_social = creature_rivals::active()
+                          ? can_impress_in_rivals(from, c)
+                          : (!is_host_family_blocked(c, from) && social_mode(c) != 0);
+    // BUG-1843: if an active non-recruit game sees the species become allied (relation == 6) mid-game
+    // (e.g. Host befriended another nestmate), allow it to finish cleanly instead of failing mid-round.
+    bool active_non_recruit = (gi_pre != g_games.end() && !gi_pre->second.recruit && !gi_pre->second.prompts.empty());
+    bool allied_mid_game = active_non_recruit && !creature_rivals::active() && !is_host_family_blocked(c, from) &&
+                           !npc_impressed_for(from, id, c) && host_npc_relation(c, from) == 6;
+    bool valid_normal = !npc_impressed_for(from, id, c) && (can_social || allied_mid_game);
     // BUG-1712 (CRE-18): require live non-dead sender puppet within range (do not bypass check when pup == nullptr)
     if ((!recruit && !valid_normal) || !pup || game::is_dead(pup) ||
         net::dist(game::position(pup), game::position(c)) > kActRange + 4) {
+        g_games.erase({from, id});
         g_refused++;
         send_result(id, from, false, 0, 0);
         return;
     }
     double now = H->time_seconds();
-    // BUG-1772 (EARLY-05): enforce Host native social lock and 3-4p Guest mutex in host_act too.
+    // BUG-1772 (EARLY-05) / BUG-1843: enforce Host native social lock (erasing g_games too) and 3-4p Guest mutex.
     if (host_is_socializing_with(c, now)) {
+        g_games.erase({from, id});
         g_refused++;
         send_result(id, from, false, 0, 0);
         return;
     }
     for (const auto& [k, og] : g_games) {
-        if (k.second == id && k.first != from && now - og.last < kEngageTime) {
+        if (k.second == id && k.first != from && (og.finishing || now - og.last < kEngageTime)) {
             g_refused++;
             send_result(id, from, false, 0, 0);
             return;
         }
     }
     int pi = pup ? ability_by_type(pup, type) : -1;
-    if (pup) // the host sees the guest perform it
-        play_ability(pup, pi);
+    bool pup_played = pup && play_ability(pup, pi); // the host sees the guest perform it
     auto gi = g_games.find({from, id});
     if (gi != g_games.end() && !gi->second.prompts.empty()) { // BUG-0525: an answer to a prompt
         Game& g = gi->second;
@@ -1707,7 +2147,23 @@ static void host_act(uint8_t from, uint16_t id, uint32_t type, uint32_t guest_ke
             pts += guest_pack_bonus(from, key);
         g.score += match ? pts : 0.1f * pts; // 0xD9B070: another ability gives 0.1 (0x1582F1C) of its points
         g.answered = true;
-        g.next_at = now + (g_social_sync_fix ? 0.9 : kPromptNext); // BUG-1624: snappier next-prompt transition
+        // BUG-1842: wait until puppet finishes its social ability ([pup+0xE8C] == -1), bounded in [1.2, 2.6] s
+        // (or 2.2 s when anim state is unreadable / puppet did not play the ability), so Sing's cooldown & anim lock finish.
+        if (g_social_sync_fix) {
+            if (pup_played && skg::readable((uint8_t*)pup + 0xE8C, 4)) {
+                g.next_at = now + 1.2;
+                g.next_max_at = now + 2.6;
+                g.wait_pup_idle = true;
+            } else {
+                g.next_at = now + 2.2;
+                g.next_max_at = g.next_at;
+                g.wait_pup_idle = false;
+            }
+        } else {
+            g.next_at = now + kPromptNext;
+            g.next_max_at = g.next_at;
+            g.wait_pup_idle = false;
+        }
         g_answers++;
         if (!match)
             g_answers_wrong++;
@@ -1718,8 +2174,10 @@ static void host_act(uint8_t from, uint16_t id, uint32_t type, uint32_t guest_ke
         send_progress(from, id, done_b, needed_b);
         if (!won)
             return;
-        bool won_recruit = g.recruit || recruit;
-        g_games.erase(gi);
+        // BUG-1843: keep g_games hold (finishing) until pending_task runs ApplyEvent(3) + clears combat aggro
+        bool won_recruit = g.recruit;
+        g.finishing = true;
+        g.finish_until = now + 0.5;
         if (g_pending.empty())
             H->run_outside_frame(pending_task, nullptr);
         g_pending.push_back({from, id, won_recruit});
@@ -1734,6 +2192,12 @@ static void host_act(uint8_t from, uint16_t id, uint32_t type, uint32_t guest_ke
     Game& g = g_games[{from, id}];
     if (now - g.last > kEngageTime)
         g.rounds = 0;
+    if (g.rounds == 0) {
+        g.start_hp = game::health(c);
+        g.anchor = game::position(c);
+        g.has_anchor = true;
+    }
+    g.ref = game::live_ref(c, 0x18EB45Eu);
     g.last = now;
     g.recruit = recruit;
     g.rounds++;
@@ -1742,7 +2206,8 @@ static void host_act(uint8_t from, uint16_t id, uint32_t type, uint32_t guest_ke
     if (g.rounds < needed)
         return;
     bool won_recruit = g.recruit;
-    g_games.erase({from, id});
+    g.finishing = true;
+    g.finish_until = now + 0.5;
     if (g_pending.empty())
         H->run_outside_frame(pending_task, nullptr);
     g_pending.push_back({from, id, won_recruit});
@@ -1762,6 +2227,9 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
     a_DnaWorth = H->sym("SporeCoop::CreatureDnaWorth");
     a_PlayAbility = H->sym("Simulator::cCreatureBase::PlayAbility");
     a_PlayReaction = H->sym("SporeCoop::CreaturePlayAnim");
+    a_BarPtr = H->sym("SporeCoop::AbilityBar_ptr");      // BUG-1842
+    a_StimClear = H->sym("SporeCoop::BT_ClearStimulus"); // BUG-1843
+    a_GoalFind = H->sym("SporeCoop::BT_GoalSlotFind");   // BUG-1843
     a_GoalUI = H->sym("SporeCoop::CreatureGoalUI_Get");
     a_GoalRefresh = H->sym("SporeCoop::SpeciesGoal_Refresh");
     a_AbilityMode = H->sym("Simulator::cCreatureGameData::GetAbilityMode");
@@ -2090,6 +2558,11 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             host_engage(from, id, pack_limit);
         return;
     }
+    if (kind == K_PRE_ENGAGE && is_host() && from != 0) { // BUG-1842
+        if (r.ok())
+            host_pre_engage(from, id);
+        return;
+    }
     if (kind == K_DISMISS && is_host() && from != 0) { // BUG-1256
         if (r.ok() && npc::dismiss_for_player(id, from))
             broadcast_pack();
@@ -2168,8 +2641,9 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         g_prompt_at = H->time_seconds();
         if (id == g_engaged) {
             g_engaged_at = g_prompt_at;
-            if (g_meter_arc_fix && g_meter_npc != id && g_meter_tasks.empty())
-                meter_task(0, id, 0, std::clamp(n, 1, 6)); // BUG-1611: open meter even if local social_mode() lagged in Rivals
+            top_up_social_cooldowns(game::avatar()); // BUG-1842
+            if (g_meter_arc_fix && meter_target_npc() != id)
+                meter_task(0, id, 0, std::clamp(n, 1, 6)); // BUG-1611 / BUG-1841: open meter even if local social_mode() lagged in Rivals
         }
         if (C.feed && id == g_engaged) {
             const char* kname = g_social_sync_fix ? social_logic::social_kind_name(key) : "";
@@ -2217,14 +2691,14 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     if (kind == K_PROGRESS && is_guest() && from == 0) {
         int done = r.u8(), needed = r.u8();
         if (r.ok() && needed > 0 && id == g_engaged) {
-            if (g_meter_arc_fix && g_meter_npc != id && g_meter_tasks.empty()) {
+            if (g_meter_arc_fix && meter_target_npc() != id) {
                 void* px = npc::proxy(id);
                 meter_task(0, id, 0, px ? rounds_needed(px) : 3);
             }
             meter_task(1, id, std::min(1.f, (float)done / needed));
+            if (done < needed && C.feed)
+                C.feed("Impressing: " + std::to_string(100 * done / needed) + "%");
         }
-        if (r.ok() && done < needed && C.feed)
-            C.feed("Impressing: " + std::to_string(100 * done / needed) + "%");
         return;
     }
     if (kind == K_RESULT && is_guest() && from == 0) {
@@ -2254,10 +2728,14 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                    : ok ? i18n::tr("Impressed! +") + std::to_string((int)(dna + 0.5f)) +
                               i18n::tr(own ? " DNA" : " DNA for the pack")
                         : i18n::tr("It does not want to socialize now"));
-        if (mine && id == g_meter_npc)
-            meter_task(ok ? 2 : 3, id, 0, 1, !recruited_mine); // BUG-1652 / BUG-1712 (CRE-16)
-        if (mine && g_engaged == id)
+        if (mine && id == meter_target_npc())
+            meter_task(ok ? 2 : 3, id, 0, 1, !recruited_mine); // BUG-1652 / BUG-1712 (CRE-16) / BUG-1841
+        if (mine && g_engaged == id) {
             g_engaged = -1;
+            g_retry_idx = -1;
+            g_retry_npc = -1;
+            g_retry_until = -100;
+        }
     }
 }
 
@@ -2268,6 +2746,13 @@ void on_session_end()
         meter_task(3, g_meter_npc);
     g_engaged = -1;
     g_engage_sent_at = -100;
+    g_retry_idx = -1;
+    g_retry_npc = -1;
+    g_retry_until = -100;
+    g_pre_engage_npc = -1;
+    g_pre_engage_at = -100;
+    g_range_social_note_at = -100;
+    g_host_busy_note_at = -100;
     g_meter_npc = -1;
     g_meter_frac = 0; // BUG-1715 (CRE-36): reset residual prompt/meter/host-session state on world & session end
     g_meter_drawn_frac = 0;
@@ -2286,6 +2771,7 @@ void on_session_end()
     g_goal_paid.clear();
     g_goal_owed.clear();
     g_games.clear();
+    g_pre_holds.clear();
     g_rivals_impressed.clear(); // BUG-1553
     g_guest_pack_cap.clear(); // BUG-1256
     g_pack_sent_at = 0;

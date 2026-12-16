@@ -276,6 +276,17 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     g_stats[k->id].received += (uint32_t)b.ids.size();
 }
 
+void forget_id(uint8_t kind, uint16_t id)
+{
+    // BUG-1856: Drop cached wanted values for a mirror object (e.g. after GrowUp) so stale values are not reapplied.
+    for (auto it = g_want.begin(); it != g_want.end();) {
+        if ((it->first >> 24) == kind && (it->first & 0xFFFFu) == id)
+            it = g_want.erase(it);
+        else
+            ++it;
+    }
+}
+
 void on_world_change()
 {
     g_want.clear();

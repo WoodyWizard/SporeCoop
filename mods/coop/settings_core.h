@@ -112,10 +112,10 @@ inline const Def kDefs[kCount] = {
      1, 0, 1, Scope::Live, nullptr, false},
     {"all.dna_pace", "All stages", "Split DNA and food between players",
      "on: DNA and food gains are split evenly across all players to keep a solo-game pace in Together mode; off: each player gets 100% of every gain",
-     1, 0, 1, Scope::Session, "dna_pace", true},
+     1, 0, 1, Scope::Live, "dna_pace", true},
     {"all.shared_dna", "All stages", "DNA and progress",
      "own wallet: every gain counts for everybody, a player's editor spends only its own DNA; shared: one DNA pool for the party, every player's editor spends from it; own progress: in Cell and Creature every player earns its own DNA and fills its own evolution bar, the stage moves on when every bar is full and the vote agrees (always own wallet in Rivals mode)",
-     kSharedDnaDefault, 0, 2, Scope::Session, nullptr, true, "own wallet|shared|own progress"},
+     kSharedDnaDefault, 0, 2, Scope::Live, nullptr, true, "own wallet|shared|own progress"},
     {"creature.npcs_target_partners", "Creature", "NPC animals treat partners like the host",
      "on: the host's animals notice, chase and attack every player's creature; off: only the host's own",
      1, 0, 1, Scope::Session, "npcs_target_partners", false},
@@ -302,14 +302,20 @@ struct Values {
 };
 
 // who may change a setting now. host_or_alone: this game hosts or plays without a session (a guest never sets
-// one); started: this game plays a world (the host's world is open: the session is under way)
+// one); started: this game plays a world (the host's world is open: the session is under way).
+// BUG-1850: all.dna_pace is Scope::Live; all.shared_dna allows live Host toggles between 0 (own wallet) and 1
+// (shared pool), while transitions into or out of 2 (own progress) remain session-scoped.
 enum class Refusal { None, Guest, SessionStarted };
-inline Refusal can_set(int id, bool host_or_alone, bool started)
+inline Refusal can_set(int id, bool host_or_alone, bool started, int cur_val = -1, int new_val = -1)
 {
     if (!host_or_alone)
         return Refusal::Guest;
-    if (kDefs[id].scope == Scope::Session && started)
-        return Refusal::SessionStarted;
+    if (started) {
+        if (kDefs[id].scope == Scope::Session)
+            return Refusal::SessionStarted;
+        if (id == kSharedDna && (cur_val == 2 || new_val == 2) && cur_val != new_val)
+            return Refusal::SessionStarted;
+    }
     return Refusal::None;
 }
 

@@ -1062,6 +1062,110 @@ static void bug1810_tribe_together_design()
     }
 }
 
+static void bug1854_to_1858_wave1c_tribe_fixes()
+{
+    using namespace tribe_logic;
+
+    // BUG-1854: new_owner lowest-living-count assignment (preferring 0-member players, round-robin tie-break)
+    {
+        std::vector<uint8_t> p2 = {0, 1};
+        uint32_t turn = 0;
+        std::map<uint8_t, size_t> counts = {{0, 2}, {1, 0}};
+        // Even with turn=0 (which would pick 0 under round-robin), player 1 has 0 living members and gets the new unit
+        CHECK(new_owner(true, -1, p2, turn, -1, false, &counts) == 1);
+        counts[1]++;
+        CHECK(new_owner(true, -1, p2, turn, -1, false, &counts) == 1); // 1 < 2 -> still goes to player 1
+        counts[1]++;
+        // Tied at 2 vs 2: round-robin tie-break uses `turn` (currently 2 -> index 0 -> player 0, then player 1)
+        CHECK(new_owner(true, -1, p2, turn, -1, false, &counts) == 0);
+        CHECK(new_owner(true, -1, p2, turn, -1, false, &counts) == 1);
+        // Bought baby overrides living_counts; claim overrides living_counts
+        CHECK(new_owner(true, 0, p2, turn, -1, false, &counts) == 0);
+        CHECK(new_owner(true, -1, p2, turn, 1, true, &counts) == 1);
+        CHECK(new_owner(false, -1, p2, turn, -1, false, &counts) == kNobody);
+    }
+
+    // BUG-1854: rebalance_zero_member_players transfers 1 non-leader from richest >= 2 player to 0-member player
+    {
+        std::vector<uint8_t> p2 = {0, 1};
+        std::map<uint8_t, std::vector<int>> by;
+        by[0] = {10, 11, 12}; // 10 is leader (fixed)
+        by[1] = {};
+        auto moves = rebalance_zero_member_players(
+            by, p2, [](int m) { return m != 11; }, [](int m) { return m == 10; });
+        CHECK(moves.size() == 1);
+        CHECK(moves[0].first == 12 && moves[0].second == 1); // plain non-leader moved first
+        CHECK(by[0].size() == 2 && by[1].size() == 1);
+        // No transfer if donor has only 1 living member (or only fixed leader)
+        std::map<uint8_t, std::vector<int>> single;
+        single[0] = {10};
+        single[1] = {};
+        CHECK(rebalance_zero_member_players(single, p2, [](int) { return true; }, [](int m) { return m == 10; }).empty());
+    }
+
+    // BUG-1854: Shared Chieftain fallback & autosave_crisis_reason
+    {
+        CHECK(allow_shared_chieftain(false, 1, 2, 0, 0));   // 1 living < 2 players, guest owns 0 -> share owner 0
+        CHECK(!allow_shared_chieftain(true, 1, 2, 0, 0));   // never in Tribe Rivals
+        CHECK(!allow_shared_chieftain(false, 2, 2, 0, 0));  // total_living >= players -> rebalance handles it
+        CHECK(!allow_shared_chieftain(false, 1, 2, 1, 0));  // player already owns a living member
+        CHECK(!allow_shared_chieftain(false, 1, 2, 0, 1));  // only owner 0 (Chieftain) is shared
+
+        CHECK(autosave_crisis_reason(true, false, false, 100.f, 100.f, 6, 2, 50.f) != nullptr);
+        CHECK(autosave_crisis_reason(false, true, false, 100.f, 100.f, 6, 2, 50.f) != nullptr);
+        CHECK(autosave_crisis_reason(false, false, true, 100.f, 100.f, 6, 2, 50.f) != nullptr);
+        CHECK(autosave_crisis_reason(false, false, false, 39.f, 100.f, 6, 2, 50.f) != nullptr);
+        CHECK(autosave_crisis_reason(false, false, false, 100.f, 100.f, 2, 2, 9.f) != nullptr);
+        CHECK(autosave_crisis_reason(false, false, false, 40.f, 100.f, 2, 2, 10.f) == nullptr);
+        CHECK(autosave_crisis_reason(false, false, false, 100.f, 100.f, 5, 2, 5.f) == nullptr);
+    }
+
+    // BUG-1855: combat anim starts and whitelisted Tribal UI event alerts
+    {
+        CHECK(is_combat_anim_start(1, 0x12345678u));
+        CHECK(is_combat_anim_start(2, 0x12345678u));
+        CHECK(is_combat_anim_start(0, 0x02C39370u));
+        CHECK(!is_combat_anim_start(0, 0x02C39200u));
+
+        CHECK(is_relayed_tribe_event(kTribeEventGroup, 0x166B09F6u));
+        CHECK(is_relayed_tribe_event(kTribeEventGroup, 0xB87901DEu));
+        CHECK(is_relayed_tribe_event(kTribeEventGroup, 0xA52DEB66u));
+        CHECK(is_relayed_tribe_event(kTribeEventGroup, 0xAF9432ABu));
+        CHECK(is_relayed_tribe_event(kTribeEventGroup, 0x7C5B1068u));
+        CHECK(is_relayed_tribe_event(kTribeEventGroup, 0x507C1213u));
+        CHECK(is_relayed_tribe_event(kTribeEventGroup, 0x507C1217u));
+        CHECK(!is_relayed_tribe_event(0x11111111u, 0x166B09F6u));
+        CHECK(!is_relayed_tribe_event(kTribeEventGroup, 0xDEADBEEFu));
+    }
+
+    // BUG-1856: age-filtered pick_bind, mirror_sync_hp ratio & mismatch guard, guest_mission_action(7)
+    {
+        std::vector<Candidate> cs = {
+            {0.f, 0.f, 0.f, false, 1}, // closer adult
+            {3.f, 0.f, 0.f, false, 0}, // farther baby
+        };
+        CHECK(pick_bind(cs, 0.f, 0.f, 0.f, kBindMax, 0) == 1); // baby prefers baby over closer adult
+        CHECK(pick_bind(cs, 3.f, 0.f, 0.f, kBindMax, 1) == 0); // adult prefers adult over closer baby
+        // Host baby must never bind to an adult-only pool (returns -1 to respawn as baby)
+        std::vector<Candidate> adults_only = {{0.f, 0.f, 0.f, false, 1}};
+        CHECK(pick_bind(adults_only, 0.f, 0.f, 0.f, kBindMax, 0) == -1);
+        // Host adult may fall back to a local baby (which immediately calls GrowUp)
+        std::vector<Candidate> babies_only = {{0.f, 0.f, 0.f, false, 0}};
+        CHECK(pick_bind(babies_only, 0.f, 0.f, 0.f, kBindMax, 1) == 0);
+
+        // Ratio HP sync & never putting baby 58 HP onto an adult
+        CHECK(mirror_sync_hp(58.f, 58.f, 150.f, 0, 1) < 0.f); // age mismatch -> do not overwrite!
+        CHECK(mirror_sync_hp(150.f, 150.f, 58.f, 1, 0) < 0.f);
+        CHECK(std::fabs(mirror_sync_hp(75.f, 150.f, 200.f, 1, 1) - 100.f) < 1e-4f);
+        CHECK(std::fabs(mirror_sync_hp(58.f, 58.f, 58.f, 0, 0) - 58.f) < 1e-4f);
+        CHECK(std::fabs(mirror_sync_hp(100.f, 0.f, 150.f, 1, 1) - 100.f) < 1e-4f); // fallback without host_max_hp
+
+        // Attack Citizen (action == 7) counts as guest mission action
+        CHECK(guest_mission_action(7, false));
+        CHECK(guest_mission_action(7, true));
+    }
+}
+
 int main(int argc, char** argv)
 {
     g_nofix = argc > 1 && !strcmp(argv[1], "--nofix");
@@ -1088,6 +1192,7 @@ int main(int argc, char** argv)
     bug1716_to_1721_tribe_audit_fixes();
     bug1775_to_1779_tribe_wave1b_fixes();
     bug1810_tribe_together_design();
+    bug1854_to_1858_wave1c_tribe_fixes();
     if (g_fail) {
         printf("tribe_tests: %d FAILED\n", g_fail);
         return 1;

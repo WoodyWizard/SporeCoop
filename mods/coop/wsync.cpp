@@ -981,13 +981,32 @@ static int s_nest(const Table& want, bool apply)
         if (now - g_nest_pending_since < 15)
             return 0;
         if (apply) {
+            // BUG-1847: register the active migration goal in GoalManager before writing property 2,
+            // matching CreatureGame_NestTick (0x00D418A3..0x00D418F6) so JoinNestHerd awards +25/+50 DNA.
+            uintptr_t gm_get = S("SporeCoop::CreatureGoalManager_Get");
+            uintptr_t gm_find = S("SporeCoop::GoalManager_FindGoal");
+            uintptr_t gm_add = S("SporeCoop::GoalManager_AddGoal");
+            if (gm_get && gm_find && gm_add) {
+                if (void* gm = skg::cdecl_call<void*>(gm_get)) {
+                    const uint32_t goals[2] = {0x3A5E2B34u, 0x051BC3D0u};
+                    for (uint32_t gid : goals) {
+                        void* goal = skg::thiscall<void*>(gm_find, gm, gid);
+                        if (!goal) {
+                            skg::thiscall<void*>(gm_add, gm, gid);
+                            break;
+                        }
+                        if (!R(goal, 4) || !R(*(void**)goal, 0x64) || skg::vcall<int>(goal, 0x60 / 4) != 5)
+                            break;
+                    }
+                }
+            }
             uintptr_t set = S("SporeCoop::Player_SetProperty");
             if (set)
                 skg::thiscall<void>(set, p, kMigrationProp, 2u);
             g_nest_pending_since = -1;
             g_mig_started++;
             H->log(M, SK_INFO, "wsync: this game's migration stayed pending while the host's went on (state %u): goal state "
-                   "set (BUG-0640)", hst);
+                   "set (BUG-0640/BUG-1847)", hst);
         }
         return 1;
     }

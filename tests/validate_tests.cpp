@@ -585,8 +585,8 @@ static void test_settings()
     CHECK(kDefs[kCellRegen].scope == Scope::Live && kDefs[kCellRegen].def == 1);
     CHECK(kDefs[kPartnerArrows].scope == Scope::Live && !kDefs[kPartnerArrows].off_in_rivals);
     CHECK(std::string(kDefs[kDnaPace].ini) == "dna_pace" && std::string(kDefs[kNpcTargets].ini) == "npcs_target_partners");
-    // WP-D (BUG-1291): own DNA by default; Rivals reads it as off (own); a session setting
-    CHECK(kDefs[kSharedDna].def == 0 && kDefs[kSharedDna].off_in_rivals && kDefs[kSharedDna].scope == Scope::Session);
+    // WP-D (BUG-1291) + BUG-1850: own DNA by default; Rivals reads it as off (own); live between 0 (own wallet) and 1 (shared)
+    CHECK(kDefs[kSharedDna].def == 0 && kDefs[kSharedDna].off_in_rivals && kDefs[kSharedDna].scope == Scope::Live);
     // WP-P1 / P2 of 0.7.17 (BUG-1469): three values, the key and ini key of 0.7.16; on / off stay shared / own wallet
     {
         int x = -1;
@@ -598,9 +598,14 @@ static void test_settings()
         CHECK(parse_value(kSharedDna, "2", x) && x == 2 && parse_value(kSharedDna, "own_progress", x) && x == 2 &&
               parse_value(kSharedDna, "own progress", x) && x == 2 && !parse_value(kSharedDna, "3", x));
     }
-    // who sets: a guest never; a session setting only before the start; a live one any time
+    // who sets: a guest never; a session setting only before the start; a live one any time; shared_dna 2 is session-scoped
     CHECK(can_set(kCellRegen, false, false) == Refusal::Guest && can_set(kDnaPace, false, true) == Refusal::Guest);
-    CHECK(can_set(kDnaPace, true, true) == Refusal::SessionStarted && can_set(kDnaPace, true, false) == Refusal::None);
+    CHECK(can_set(kDnaPace, true, true) == Refusal::None && can_set(kDnaPace, true, false) == Refusal::None);
+    CHECK(can_set(kSharedDna, true, true, 0, 1) == Refusal::None && can_set(kSharedDna, true, true, 1, 0) == Refusal::None);
+    CHECK(can_set(kSharedDna, true, true, 0, 2) == Refusal::SessionStarted &&
+          can_set(kSharedDna, true, true, 2, 0) == Refusal::SessionStarted);
+    CHECK(can_set(kCreatureMode, true, true) == Refusal::SessionStarted &&
+          can_set(kCreatureMode, true, false) == Refusal::None);
     CHECK(can_set(kCellRegen, true, true) == Refusal::None);
     int v = -1;
     CHECK(parse_value(kCellRegen, "off", v) && v == 0 && parse_value(kCellRegen, "default", v) && v == 1);

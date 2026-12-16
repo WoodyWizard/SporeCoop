@@ -25,6 +25,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r);
 void on_session_end();
 void on_world_change();
 bool in_relayed_migrate(); // BUG-1772 (EARLY-06): true while applying relayed Together nest migration
+bool in_local_migrate();   // BUG-1847: true while running local JoinNestHerd (skip 1/N dna_pace cut on +25/+50 milestone)
 std::string status();
 
 } // namespace nest

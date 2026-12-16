@@ -35,6 +35,7 @@
 #include "rivals.h"
 #include "store.h"
 #include "trace.h"
+#include "world_name.h"
 
 namespace species {
 
@@ -61,6 +62,7 @@ static std::set<uint32_t> g_reg_failed; // refused here (parts this game lacks):
 static Row g_own;                                       // by the keys of this game
 static std::map<uint32_t, std::vector<uint8_t>> g_own_bundles; // shared -> our bundle
 static bool g_stored_seen = false;                      // the host answered kStored in this session
+static uint32_t g_stored_creature = 0;                  // BUG-1848: pending host-stored creature to restore once planet loads
 static std::vector<uint8_t> g_own_sent;                 // the row last sent
 static bool g_own_sent_any = false;
 static std::set<uint32_t> g_own_bundles_sent;           // shared keys sent to the host in this session
@@ -586,6 +588,12 @@ static void own_tick(double now)
 {
     if (!is_guest() || !g_stored_seen || now < g_own_next)
         return;
+    if (g_stored_creature != 0) {
+        if (!world_name::is_planet(modes::current_world_name()))
+            return; // BUG-1848: wait until planet loads before restoring stored creature and sending g_own
+        creations::restore_world_creature(g_stored_creature);
+        g_stored_creature = 0;
+    }
     g_own_next = now + 1.0;
     g_own.creature = own_creature();
     auto ensure = [&](Ref& f) {
@@ -853,6 +861,16 @@ static void take_row(uint8_t kind, uint8_t from, net::Reader& r)
             return;
         g_stored_seen = true;
         g_own_next = 0;
+        // BUG-1848: restore host-stored creature species for this world when the guest has no local worlds.ini record
+        // (or is currently on the host's species), deferring until the planet finishes loading if needed.
+        if (n && row.creature != 0) {
+            if (world_name::is_planet(modes::current_world_name())) {
+                creations::restore_world_creature(row.creature);
+                g_stored_creature = 0;
+            } else {
+                g_stored_creature = row.creature;
+            }
+        }
         bool refs = g_own.tribe.set() || g_own.civ.set() || !g_own.designs.empty();
         if (!refs && n) { // nothing set in this session: the stored line is ours again (packed again in own_tick)
             g_own.tribe = row.tribe;
@@ -862,8 +880,8 @@ static void take_row(uint8_t kind, uint8_t from, net::Reader& r)
             g_own_bundles_sent.clear();
             g_own_sent_any = false;
             g_stored_taken++;
-            H->log(M, SK_INFO, "species: the host kept our line: taken (tribe %08X, civ %08X, %u designs)", row.tribe.own,
-                   row.civ.own, (unsigned)row.designs.size());
+            H->log(M, SK_INFO, "species: the host kept our line: taken (creature %08X, tribe %08X, civ %08X, %u designs)",
+                   row.creature, row.tribe.own, row.civ.own, (unsigned)row.designs.size());
         }
         return;
     }
@@ -966,6 +984,7 @@ static void session_reset()
     g_own = Row{};
     g_own_bundles.clear();
     g_stored_seen = false;
+    g_stored_creature = 0;
     g_own_sent.clear();
     g_own_sent_any = false;
     g_own_bundles_sent.clear();
@@ -983,7 +1002,7 @@ static void session_reset()
 }
 SESSION_STATE("species.line", nullptr, session_reset, []() -> size_t {
     return g_rows.size() + g_own_bundles.size() + g_bundles.size() + g_offered.size() + g_rx.size() +
-           g_out_q.size() + (g_own.empty() ? 0 : 1);
+           g_out_q.size() + (g_own.empty() ? 0 : 1) + (g_stored_creature ? 1 : 0);
 });
 PLAYER_STATE("species.line", [](uint8_t id) {
         g_rows.erase(id);
