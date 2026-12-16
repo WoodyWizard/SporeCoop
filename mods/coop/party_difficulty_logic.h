@@ -66,14 +66,15 @@ inline int hits_to_kill(float health, float damage, int pct)
     return (int)std::ceil(health / d - 1e-4f);
 }
 
-// GD-65 (BUG-1817): Host scales Creature/Tribe/Civ/Space/GA, and Guests also scale Space and GA runs
-// whenever party_players > 1 (so Guest-led Space/GA sessions obey all.party_difficulty).
+// GD-65 (BUG-1817) + BUG-1850: Host scales Creature/Tribe/Civ/Space/GA, and Guests also scale Space, GA,
+// and away-local-play combat whenever party_players > 1.
 inline bool active_for_role(bool is_host, bool is_guest, int players, uint32_t mode,
-                            uint32_t mode_space, uint32_t mode_scenario)
+                            uint32_t mode_space, uint32_t mode_scenario,
+                            bool away_local_play = false)
 {
     if (is_host)
         return true;
-    return is_guest && players > 1 && (mode == mode_space || mode == mode_scenario);
+    return is_guest && players > 1 && (mode == mode_space || mode == mode_scenario || away_local_play);
 }
 
 } // namespace party

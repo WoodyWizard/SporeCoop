@@ -45,6 +45,12 @@ std::string status();
 bool drop_social_hit(uint16_t proxy_id);
 // guest (BUG-1624): true when MSG_NPC_ANIM should not overwrite the prompt animation on the engaged social proxy
 bool suppress_proxy_anim(uint16_t proxy_id, double now);
+// host (BUG-1842/1843): true when c is actively engaged in a guest social game (pause native AI)
+bool is_guest_social_npc(void* c);
+// host (BUG-1843): true when host avatar is currently socializing with c (keep mpAvatar on host)
+bool host_is_socializing_with(void* c, double now);
+// guest (BUG-1842): send early pre-engage hold to host when clicking a wild proxy in social stance
+void send_pre_engage(uint16_t proxy_id);
 std::string species_dump(); // coop.social species (tests)
 std::string solo_dump();    // coop.social solo (tests, BUG-1527): the guest's own species events kept while the host is away
 extern unsigned g_stage_msg_win; // 0x60B4123 (a social win) seen by the creature-stage handler (tests)
