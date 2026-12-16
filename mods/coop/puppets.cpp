@@ -3,11 +3,14 @@
 // sent, walking and clicking through the partners (BUG-0913), their animations (on_anim / on_remote_anim), and the
 // recorders that look at them: coop.track, coop.bodyrec, the invariant monitor's fields and the support trace
 // (trace_tick). The Remote table itself (g_remotes) and the session stay in coop.cpp.
+#include <cstdio>
+
 #include "lifecycle.h"
 #include "coop_state.h"
 #include "cell_logic.h"
 #include "cocoon.h"
 #include "creature_rivals.h"
+#include "i18n.h"
 #include "own_progress.h"
 #include "rivals.h"
 
@@ -894,10 +897,10 @@ static void silent_tick(Remote& r, double now)
     double age = r.buf.age(now);
     if (!r.silent_said && age > 5.0 && g_sess.connected()) {
         r.silent_said = true;
-        feed(r.name + " is not responding (game minimized or frozen?)");
+        feed(r.name + i18n::tr(" is not responding (game minimized or frozen?)"));
     } else if (r.silent_said && age < 1.0) {
         r.silent_said = false;
-        feed(r.name + " is responding again");
+        feed(r.name + i18n::tr(" is responding again"));
     }
 }
 
@@ -1004,7 +1007,9 @@ void drive_puppet(Remote& r, double now)
             auto ft = g_fail_feed_at.find(r.id);
             if (ft == g_fail_feed_at.end() || now - ft->second >= 5.0) {
                 g_fail_feed_at[r.id] = now;
-                feed("failed to show " + r.name);
+                char b[160];
+                snprintf(b, sizeof b, i18n::tr("failed to show %s"), r.name.c_str());
+                feed(b);
             }
             return;
         }
@@ -1038,7 +1043,7 @@ void drive_puppet(Remote& r, double now)
             LOG("puppet of %s reappeared quietly (mode %08X, place %08X)", r.name.c_str(), g_mode, g_world);
         } else {
             g_appeared_told++;
-            feed(r.name + " appeared in the world");
+            feed(r.name + i18n::tr(" appeared in the world"));
         }
         if (g_mode == modes::kCreature || g_mode == modes::kScenario) // which body the partner got here and why (support trace)
             trace::line("body", "puppet of %u '%s': species %08X here; its creation here %s, its own game reports %08X%s",

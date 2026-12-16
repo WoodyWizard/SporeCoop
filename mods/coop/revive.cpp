@@ -349,19 +349,19 @@ static void hold(void* body, bool keep_health = true)
 
 static std::string price_text(const Price& p)
 {
-    char b[120];
+    char b[160];
     switch (p.kind) {
     case kPriceWallet:
-        snprintf(b, sizeof b, "%.0f DNA of their own", p.amount);
+        snprintf(b, sizeof b, i18n::tr("%.0f DNA of their own"), p.amount);
         break;
     case kPricePool:
-        snprintf(b, sizeof b, "%.0f DNA of the shared pool", p.amount);
+        snprintf(b, sizeof b, i18n::tr("%.0f DNA of the shared pool"), p.amount);
         break;
     case kPriceDebt:
-        snprintf(b, sizeof b, "a debt of %.0f DNA on their next gains", p.amount);
+        snprintf(b, sizeof b, i18n::tr("a debt of %.0f DNA on their next gains"), p.amount);
         break;
     default:
-        snprintf(b, sizeof b, "nothing (no DNA)");
+        snprintf(b, sizeof b, "%s", i18n::tr("nothing (no DNA)"));
     }
     return b;
 }
@@ -513,8 +513,8 @@ bool down_now(void* avatar, float& damage)
     game::stop(avatar);
     damage = 0;
     g_downs++;
-    char b[200];
-    snprintf(b, sizeof b, "%s is down! Stand next to them within %d s to revive them.",
+    char b[240];
+    snprintf(b, sizeof b, i18n::tr("%s is down! Stand next to them within %d s to revive them."),
              C.sess->name_of(me()).c_str(), (int)kWindowS);
     note(b, true);
     if (C.feed)
@@ -691,7 +691,7 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
             if (w.active)
                 w.begin = now - kWindowS;
         g_wipes++;
-        note("The whole party is down: everyone dies and respawns at the nest.", true);
+        note(i18n::tr("The whole party is down: everyone dies and respawns at the nest."), true);
     }
     for (uint8_t v = 0; v < kMaxPlayers; ++v) {
         Watch& w = g_watch[v];
@@ -730,15 +730,18 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
             vd.result = R_REVIVED;
             if (g_cooldown_fix)
                 g_host_cd_until[player_cd_key(v)] = now + kCooldownS;
-            note(who + " was revived.", true);
+            note(who + i18n::tr(" was revived."), true);
         } else {
             (gave_up ? g_gave_up : g_expired)++;
             vd.result = R_EXPIRED;
             g_host_cd_until.erase(player_cd_key(v));
             vd.price = charge(v);
-            note(who + (gave_up ? " gave up" : " was not revived") + ": back at the nest. The price: " +
-                     price_text(vd.price) + ".",
-                 true);
+            char b[256];
+            snprintf(b, sizeof b,
+                     gave_up ? i18n::tr("%s gave up: back at the nest. The price: %s.")
+                             : i18n::tr("%s was not revived: back at the nest. The price: %s."),
+                     who.c_str(), price_text(vd.price).c_str());
+            note(b, true);
         }
         if (v == my)
             resolve(vd);
@@ -778,7 +781,7 @@ static void guest_tick(double now)
     }
     if (now - g_local_start >= kWindowS + kNoHostS) { // the host never answered (it left this world)
         g_self_ended++;
-        note("Nobody revived you: back at the nest.", false);
+        note(i18n::tr("Nobody revived you: back at the nest."), false);
         Verdict v;
         v.id = g_local_id;
         v.result = R_EXPIRED;
@@ -944,8 +947,12 @@ void on_message(uint8_t from, net::Reader& r)
         if (!read_verdict(r, v) || v.id != g_local_id)
             return;
         g_results_rx++;
-        if (v.result == R_EXPIRED && C.feed)
-            C.feed("Nobody revived you: back at the nest. Your price: " + price_text(v.price) + ".");
+        if (v.result == R_EXPIRED && C.feed) {
+            char b[256];
+            snprintf(b, sizeof b, i18n::tr("Nobody revived you: back at the nest. Your price: %s."),
+                     price_text(v.price).c_str());
+            C.feed(b);
+        }
         resolve(v);
         return;
     }

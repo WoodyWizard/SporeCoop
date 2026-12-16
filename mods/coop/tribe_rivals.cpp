@@ -3350,7 +3350,9 @@ static void host_deliver_creature_payouts()
         g_draft_payouts_applied++;
         if (riv) {
             if (pid == 0) {
-                local_notice("Creature draft payout: +" + std::to_string(food) + " food!");
+                char b[160];
+                snprintf(b, sizeof b, i18n::tr("Creature draft payout: +%d food!"), (int)food);
+                local_notice(b);
             } else {
                 host_send_food(pid, true);
                 net::Writer w;
@@ -3359,7 +3361,9 @@ static void host_deliver_creature_payouts()
             }
         } else if (tribe::C.notice) {
             std::string who = S->name_of(pid);
-            tribe::C.notice("Creature draft payout (" + who + "): +" + std::to_string(food) + " food!");
+            char b[200];
+            snprintf(b, sizeof b, i18n::tr("Creature draft payout (%s): +%d food!"), who.c_str(), (int)food);
+            tribe::C.notice(b);
         }
         if (H && M)
             H->log(M, SK_INFO,

@@ -6,6 +6,8 @@
 // COOP_VERSION is defined in coop.cpp (tools/package.sh, release_check.sh and the Makefile read it there); this file
 // takes the same text from build/version.h, which the Makefile makes from it. A -DCOOP_VERSION on the command line wins
 // here as in coop.cpp (tools/tests/update_check.py builds the next version so, BUG-1189).
+#include <cstdio>
+
 #include "version.h"
 #ifndef COOP_VERSION
 #define COOP_VERSION SC_VER_STR
@@ -501,23 +503,32 @@ void copy_notice_tick()
     if (key == told)
         return;
     told = key;
-    std::string text;
+    char b[512];
     std::string cs, ch, cp;
-    if (!stage && world::copy_old_planets() == 0) // BUG-1434 (0.7.17): a share of one planet, no old games in it
-        text = "This galaxy (" + slot + ") is your copy of " + host + "'s world: " + planet + " is the world you played together" +
-               (world::last_coop_world(cs, ch, cp) ? " (Continue in the co-op window loads it); " : "; ") + host +
-               "'s own save is on " + host + "'s PC";
-    else if (!stage)
-        text = "This galaxy (" + slot + ") is your copy of " + host + "'s world, made for the planet " + planet +
-               ". Its other planets are " + host + "'s older games; " + host + "'s own save is on " + host + "'s PC";
-    else if (cur == planet)
-        text = "You host " + planet + " from your copy of " + host + "'s world (" + slot + "). " + host +
-               "'s own save of " + planet + " is on " + host + "'s PC" +
-               (own ? ": this copy is your own save now" : ": your progress here is saved in this copy");
-    else
-        text = "You host " + cur + " from your copy of " + host + "'s world (" + slot + "): the copy was made for " +
-               planet + ", " + cur + " is one of " + host + "'s older games, not the world you played together";
-    feed_kind(text, "info");
+    if (!stage && world::copy_old_planets() == 0) { // BUG-1434 (0.7.17): a share of one planet, no old games in it
+        if (world::last_coop_world(cs, ch, cp))
+            snprintf(b, sizeof b,
+                     i18n::tr("This galaxy (%s) is your copy of %s's world: %s is the world you played together (Continue in the co-op window loads it); %s's own save is on %s's PC"),
+                     slot.c_str(), host.c_str(), planet.c_str(), host.c_str(), host.c_str());
+        else
+            snprintf(b, sizeof b,
+                     i18n::tr("This galaxy (%s) is your copy of %s's world: %s is the world you played together; %s's own save is on %s's PC"),
+                     slot.c_str(), host.c_str(), planet.c_str(), host.c_str(), host.c_str());
+    } else if (!stage) {
+        snprintf(b, sizeof b,
+                 i18n::tr("This galaxy (%s) is your copy of %s's world, made for the planet %s. Its other planets are %s's older games; %s's own save is on %s's PC"),
+                 slot.c_str(), host.c_str(), planet.c_str(), host.c_str(), host.c_str(), host.c_str());
+    } else if (cur == planet) {
+        snprintf(b, sizeof b,
+                 own ? i18n::tr("You host %s from your copy of %s's world (%s). %s's own save of %s is on %s's PC: this copy is your own save now")
+                     : i18n::tr("You host %s from your copy of %s's world (%s). %s's own save of %s is on %s's PC: your progress here is saved in this copy"),
+                 planet.c_str(), host.c_str(), slot.c_str(), host.c_str(), planet.c_str(), host.c_str());
+    } else {
+        snprintf(b, sizeof b,
+                 i18n::tr("You host %s from your copy of %s's world (%s): the copy was made for %s, %s is one of %s's older games, not the world you played together"),
+                 cur.c_str(), host.c_str(), slot.c_str(), planet.c_str(), cur.c_str(), host.c_str());
+    }
+    feed_kind(b, "info");
 }
 
 // The host decides when a phase ends: when the host plays a stage and a guest stays in another

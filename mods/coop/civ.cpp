@@ -1,3 +1,5 @@
+#include <cstdio>
+
 #include "civ.h"
 #include "civ_editors.h"
 #include "civ_internal.h"
@@ -910,11 +912,15 @@ static void say_host_away(const char* what)
     if (!g_fix_cmd_hold || !C.feed || !g_held.say_due(held_row(), t))
         return;
     if (!local_play() && host_busy::waiting())
-        C.feed(std::string(what) + i18n::tr(" waits: ", " ждёт: ") + C.sess->name_of(0) +
+        C.feed(std::string(i18n::tr(what)) + i18n::tr(" waits: ", " ждёт: ") + C.sess->name_of(0) +
                i18n::tr(" (host) is in City Planner, it is done when the host closes it",
                         " (хост) в Планировщике города, действие выполнится после закрытия"));
-    else
-        C.feed(std::string(what) + " waits: " + C.sess->name_of(0) + " (host) is away, it is done when the host is back");
+    else {
+        char b[256];
+        snprintf(b, sizeof b, i18n::tr("%s waits: %s (host) is away, it is done when the host is back"),
+                 i18n::tr(what), C.sess->name_of(0).c_str());
+        C.feed(b);
+    }
 }
 
 void request_buy(void* city, int loco)
@@ -2463,7 +2469,7 @@ int SK_THISCALL h_Capture(void* city, uint32_t pol, int type, int a3, int a4, in
             if (tit == g_capture_toast_at.end() || now - tit->second >= 15.0) {
                 g_capture_toast_at[tkey] = now;
                 if (C.feed)
-                    C.feed(C.sess->name_of(owner) + " captured a city");
+                    C.feed(C.sess->name_of(owner) + i18n::tr(" captured a city"));
             }
         }
     }
@@ -3034,7 +3040,7 @@ void SK_CDECL h_AddCapture(void* ctx, void* city, void* meter, uint32_t owner, f
             g_n.joint_hits++;
             if (!g_joint_told.count(city) && C.notice) {
                 g_joint_told.insert(city);
-                C.notice("joint siege: the city falls 50% faster");
+                C.notice(i18n::tr("joint siege: the city falls 50% faster"));
             }
         }
     }
@@ -3142,9 +3148,19 @@ void SK_THISCALL h_OnAttacked(void* city, int kind, uint32_t att)
     w.u8((uint8_t)ci); w.u8((uint8_t)kind); w.u8(owner);
     C.sess->broadcast_reliable(net::MSG_CIV_ALARM, w);
     show_alarm(city, (uint8_t)kind, owner);
-    if (C.notice)
-        C.notice(std::string(owner == kShared ? "the capital" : C.sess->name_of(owner) + "'s city") +
-                 (kind ? " is being converted: help!" : " is under attack: help!"));
+    if (C.notice) {
+        if (owner == kShared) {
+            C.notice(kind ? i18n::tr("the capital is being converted: help!")
+                          : i18n::tr("the capital is under attack: help!"));
+        } else {
+            char b[200];
+            snprintf(b, sizeof b,
+                     kind ? i18n::tr("%s's city is being converted: help!")
+                          : i18n::tr("%s's city is under attack: help!"),
+                     C.sess->name_of(owner).c_str());
+            C.notice(b);
+        }
+    }
     // GD-60: combat/armed vehicles (not economic traders) within 600 m rush faster for 20 s:
     // +50% (1.5x) for teammates / shared capital, +25% (1.25x) for defending city owner's own vehicles.
     net::Vec3 cp = city_pos(city);
@@ -3332,7 +3348,7 @@ static bool fire_sw_impl(void* civ, int type, const float* target)
     else {
         g_n.sw_refused++;
         if (C.feed)
-            C.feed("superweapon: another vote is running, ask again when it is over");
+            C.feed(i18n::tr("superweapon: another vote is running, ask again when it is over"));
     }
     return false;
 }

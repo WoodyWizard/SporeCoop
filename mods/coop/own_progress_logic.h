@@ -30,9 +30,11 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <vector>
 
+#include "i18n.h"
 #include "net/buffer.h"
 #include "net/compat.h"
 
@@ -365,22 +367,33 @@ inline const Values* restore_for(const Record* r, uint32_t world, uint32_t mode)
 // ---- the notices
 inline std::string full_text(bool cell, const std::string& waiting)
 {
-    return std::string("Your evolution bar is full. Nobody evolves alone: keep playing; ") +
-           (cell ? "click History's check" : "use the evolve button") +
-           " once every partner's bar is full too (you will be told). Waiting for: " + waiting;
+    char b[384];
+    snprintf(b, sizeof b,
+             cell ? i18n::tr("Your evolution bar is full. Nobody evolves alone: keep playing; click History's check once every partner's bar is full too (you will be told). Waiting for: %s")
+                  : i18n::tr("Your evolution bar is full. Nobody evolves alone: keep playing; use the evolve button once every partner's bar is full too (you will be told). Waiting for: %s"),
+             waiting.c_str());
+    return b;
 }
-inline std::string remind_text(const std::string& waiting) { return "Your bar is full: still waiting for " + waiting; }
+inline std::string remind_text(const std::string& waiting)
+{
+    char b[256];
+    snprintf(b, sizeof b, i18n::tr("Your bar is full: still waiting for %s"), waiting.c_str());
+    return b;
+}
 inline std::string hold_text(bool cell, const std::string& waiting)
 {
-    return std::string("Not yet: you move on to the ") + (cell ? "Creature" : "Tribe") +
-           " stage together once every player's bar is full (waiting for: " + waiting + "). " +
-           (cell ? "Your click is kept: the vote starts by itself then. Click again within 10 s to move on without them "
-                   "(the vote decides)"
-                 : "Use the evolve button again then, or within 10 s to move on without them (the vote decides)");
+    char b[512];
+    snprintf(b, sizeof b,
+             cell ? i18n::tr("Not yet: you move on to the Creature stage together once every player's bar is full (waiting for: %s). Your click is kept: the vote starts by itself then. Click again within 10 s to move on without them (the vote decides)")
+                  : i18n::tr("Not yet: you move on to the Tribe stage together once every player's bar is full (waiting for: %s). Use the evolve button again then, or within 10 s to move on without them (the vote decides)"),
+             waiting.c_str());
+    return b;
 }
 inline std::string force_text(const std::string& waiting)
 {
-    return "Moving on without " + waiting + ": the vote decides";
+    char b[256];
+    snprintf(b, sizeof b, i18n::tr("Moving on without %s: the vote decides"), waiting.c_str());
+    return b;
 }
 
 } // namespace own_progress

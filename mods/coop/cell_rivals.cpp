@@ -1,6 +1,8 @@
 // Cell stage Rivals mode (WP-R2 of 0.8.0, BUG-1546, docs/11-rivals.md 11.3.1, 11.5, 11.6).
 // Per-player evolution bar & DNA, war-gated PvP bites with physical meat drops, Together-only KO/revive,
 // no NPC diplomacy or influence, stage-end catch-up timer, and Cell part draft + escalating Creature DNA payout.
+#include <cstdio>
+
 #include "cellsync_internal.h"
 #include "cell_rivals_logic.h"
 #include "i18n.h"
@@ -1048,7 +1050,9 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                 g_queued_creature_dna += add;
                 H->log(M, SK_INFO, "cell_rivals: received +%d Creature DNA draft payout (queued=%d)", (int)add,
                        (int)g_queued_creature_dna);
-                coop_core::feed("Draft payout: +" + std::to_string(add) + " Creature DNA at Creature stage start");
+                char b[200];
+                snprintf(b, sizeof b, i18n::tr("Draft payout: +%d Creature DNA at Creature stage start"), (int)add);
+                coop_core::feed(b);
             } else if (g_paid_creature_dna >= (int32_t)dm.value && dm.value > 0) {
                 net::Writer aw;
                 write_payout_ack(aw, dm.value);
@@ -1353,7 +1357,9 @@ void rivals_tick(double now)
                 cell_rivals_logic::write_payout_ack(aw, (uint32_t)amt);
                 rivals::send_faction_to(0, rivals::Stage::Cell, cell_rivals_logic::kSubPayoutAck, aw);
             }
-            coop_core::feed("Cell draft payout: +" + std::to_string(amt) + " Creature DNA!");
+            char b[160];
+            snprintf(b, sizeof b, i18n::tr("Cell draft payout: +%d Creature DNA!"), (int)amt);
+            coop_core::feed(b);
         }
     }
 
@@ -1408,7 +1414,7 @@ void rivals_tick(double now)
                    "cell_rivals: guest %u won Cell and catch-up/draft finished (host food=%d) -> unlocked host Cell->Creature bar (1000, DNA preserved)",
                    (unsigned)race.winner, (int)g_rp[0].food);
             if (C.notice)
-                C.notice("Cell Rivals race & draft finished! Evolve button unlocked to advance to Creature stage.");
+                C.notice(i18n::tr("Cell Rivals race & draft finished! Evolve button unlocked to advance to Creature stage."));
         }
 
         // Check every player's Cell bar every second (and immediately if anyone just reached 1000)

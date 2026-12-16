@@ -163,7 +163,21 @@ std::string saved_line()
 {
     if (!H || !S || S->role() != net::Role::Host)
         return "";
-    std::string t = ago_text(store::since_save(), coop_ui::russian());
+    double s = store::since_save();
+    std::string t;
+    if (s < 0)
+        t = i18n::tr("not saved yet", "ещё не сохранялась");
+    else if (s < 60)
+        t = i18n::tr("saved just now", "сохранена только что");
+    else {
+        int m = (int)(s / 60);
+        char b[64];
+        if (m < 120)
+            snprintf(b, sizeof b, i18n::tr("saved %d min ago", "сохранена %d мин назад"), m);
+        else
+            snprintf(b, sizeof b, i18n::tr("saved %d h ago", "сохранена %d ч назад"), m / 60);
+        t = b;
+    }
     if (!g_clock.running())
         return t;
     return t + i18n::tr(" (autosave on)", " (автосохранение)");

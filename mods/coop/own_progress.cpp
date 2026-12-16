@@ -13,6 +13,7 @@
 #include "creature_rivals.h"
 #include "fixes.h"
 #include "game.h"
+#include "i18n.h"
 #include "lifecycle.h"
 #include "modes.h"
 #include "net/protocol.h"
@@ -375,7 +376,7 @@ float pay_debt(float gain)
     H->log(M, SK_INFO, "own progress: %.0f of a gain of %.0f pays the revive's debt (%.0f -> %.0f)", before - *d, gain,
            before, *d);
     if (*d <= 0)
-        feed("Your revive debt is paid: your gains count in full again");
+        feed(i18n::tr("Your revive debt is paid: your gains count in full again"));
     return left;
 }
 void charge_debt(uint8_t player, float amount)
@@ -468,7 +469,7 @@ static void host_join_tick()
         std::string n = name_of(id);
         if (C.sess->kick(id, update_text())) {
             g_kicked++;
-            feed(n + " was not let in: its SporeCoop is older and does not play own progress (it was told to update)");
+            feed(n + i18n::tr(" was not let in: its SporeCoop is older and does not play own progress (it was told to update)"));
             H->log(M, SK_WARN, "own progress: %s (an older mod) was not let in", n.c_str());
         }
     }
@@ -606,11 +607,16 @@ static void notice_tick(double now)
     if (all && !g_was_all && C.sess->players().size() > 1) {
         g_all_notices++;
         if (is_host())
-            feed(m == modes::kCell ? (g_switch_due ? "Every player's bar is full: the vote to move on to the Creature stage starts"
-                                                   : "Every player's bar is full: click History's check to move on to the Creature stage together")
-                                   : "Every player's bar is full: use the evolve button to move on to the Tribe stage together (a vote follows)");
-        else
-            feed("Every player's bar is full: " + name_of(0) + " (host) moves everybody on together (a vote follows)");
+            feed(m == modes::kCell ? (g_switch_due ? i18n::tr("Every player's bar is full: the vote to move on to the Creature stage starts")
+                                                   : i18n::tr("Every player's bar is full: click History's check to move on to the Creature stage together"))
+                                   : i18n::tr("Every player's bar is full: use the evolve button to move on to the Tribe stage together (a vote follows)"));
+        else {
+            char b[256];
+            snprintf(b, sizeof b,
+                     i18n::tr("Every player's bar is full: %s (host) moves everybody on together (a vote follows)"),
+                     name_of(0).c_str());
+            feed(b);
+        }
     }
     g_was_full = me_full;
     g_was_all = all;
@@ -638,7 +644,7 @@ static int cap_now(int* low_level = nullptr, std::string* who = nullptr)
             }
             if (!g_live.count(it->first)) {
                 foods.push_back(it->second.food);
-                names.push_back("your partner (away)");
+                names.push_back(i18n::tr("your partner (away)"));
             }
             ++it;
         }
@@ -670,8 +676,11 @@ int clip_meal(int amount, int cur)
     if (g_level_told != lv || now - g_level_told_at > 30) {
         g_level_told = lv;
         g_level_told_at = now;
-        feed("Nobody grows alone: your cell waits at level " + std::to_string(lv) + " until " + who +
-             " gets there too (your meals are kept: +" + std::to_string(g_bank) + ")");
+        char b[256];
+        snprintf(b, sizeof b,
+                 i18n::tr("Nobody grows alone: your cell waits at level %d until %s gets there too (your meals are kept: +%d)"),
+                 lv, who.c_str(), g_bank);
+        feed(b);
     }
     H->log(M, SK_INFO, "own progress: meal +%d over the level line (food %d, limit %d while %s is on level %d): +%d now, %d kept",
            amount, cur, cap, who.c_str(), lv, give, g_bank);
@@ -695,8 +704,11 @@ static void bank_tick(double now)
     g_bank -= n;
     g_released++;
     H->log(M, SK_INFO, "own progress: %d kept meal point(s) added (food %d -> %d, %d still kept)", n, cur, cur + n, g_bank);
-    if (!g_bank)
-        feed("Your kept meals are in: +" + std::to_string(n) + " food");
+    if (!g_bank) {
+        char b[160];
+        snprintf(b, sizeof b, i18n::tr("Your kept meals are in: +%d food"), n);
+        feed(b);
+    }
 }
 
 void tick(double now)
@@ -753,11 +765,19 @@ void tell_wait(bool cell)
         return;
     g_wait_told_at = now;
     std::string waiting;
-    if (all_full(&waiting))
-        feed("Every player's bar is full: " + name_of(0) + " (host) moves everybody on together (a vote follows)");
-    else
-        feed(std::string("Nobody evolves alone: you move on to the ") + (cell ? "Creature" : "Tribe") +
-             " stage together once every player's bar is full (waiting for: " + waiting + ")");
+    char b[320];
+    if (all_full(&waiting)) {
+        snprintf(b, sizeof b,
+                 i18n::tr("Every player's bar is full: %s (host) moves everybody on together (a vote follows)"),
+                 name_of(0).c_str());
+        feed(b);
+    } else {
+        snprintf(b, sizeof b,
+                 cell ? i18n::tr("Nobody evolves alone: you move on to the Creature stage together once every player's bar is full (waiting for: %s)")
+                      : i18n::tr("Nobody evolves alone: you move on to the Tribe stage together once every player's bar is full (waiting for: %s)"),
+                 waiting.c_str());
+        feed(b);
+    }
 }
 
 void give_gain(uint8_t player, float dna, uint8_t cause)
@@ -893,8 +913,11 @@ void on_message(uint8_t from, net::Reader& r)
         g_synced_world = modes::current_world();
         g_report_at = -100;
         g_last_report = {};
-        if (has && !(mode == modes::kCell && cellsync::rivals_active()))
-            feed("Your own DNA and evolution bar are back (" + std::to_string(percent(v)) + " % of this stage)");
+        if (has && !(mode == modes::kCell && cellsync::rivals_active())) {
+            char b[200];
+            snprintf(b, sizeof b, i18n::tr("Your own DNA and evolution bar are back (%d %% of this stage)"), percent(v));
+            feed(b);
+        }
     } else if (kind == kDebt) { // WP-R1 (BUG-1472): the host's word on our revive debt
         const uint8_t op = r.u8();
         const float d = r.f32();
@@ -903,9 +926,13 @@ void on_message(uint8_t from, net::Reader& r)
         g_debt_in++;
         g_debt = op == kDebtAdd ? std::min(revive::kMaxDebt, g_debt + d) : d;
         g_debt_reported = g_debt; // (the host knows it)
-        if (op == kDebtAdd)
-            feed("Your revive debt: your next " + std::to_string((int)std::ceil(g_debt)) +
-                 " DNA pay it first (your evolution bar waits for them)");
+        if (op == kDebtAdd) {
+            char b[256];
+            snprintf(b, sizeof b,
+                     i18n::tr("Your revive debt: your next %d DNA pay it first (your evolution bar waits for them)"),
+                     (int)std::ceil(g_debt));
+            feed(b);
+        }
     } else if (kind == kGain) {
         float d = r.f32();
         uint8_t cause = r.left() >= 1 ? r.u8() : 0;

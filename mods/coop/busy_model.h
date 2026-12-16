@@ -36,10 +36,12 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <vector>
 
 #include "busy.h"
+#include "i18n.h"
 #include "net/held_cmds.h"
 #include "stage_epoch.h"
 
@@ -490,25 +492,42 @@ inline std::string note(const Edge& e, const std::string& host, Act now)
 {
     if (!e.changed())
         return "";
-    if (e.to == State::Paused && now == Act::Wait)
-        return host + " paused the game: yours waits until " + host + " goes on";
+    char b[256];
+    if (e.to == State::Paused && now == Act::Wait) {
+        snprintf(b, sizeof b, i18n::tr("%s paused the game: yours waits until %s goes on"), host.c_str(), host.c_str());
+        return b;
+    }
     if (e.from == State::Paused && e.to == State::None)
-        return host + " (host) goes on: so does your game";
-    if (e.to == State::Editor)
-        return host + " (host) is in an editor: you play on alone until " + host + " is back";
-    if (e.to == State::Away)
-        return host + " (host) " + ((e.why & kWhyLoad) ? "is loading" : "left for the main menu") + ": you play on alone until " +
-               host + " is back";
+        return host + i18n::tr(" (host) goes on: so does your game");
+    if (e.to == State::Editor) {
+        snprintf(b, sizeof b, i18n::tr("%s (host) is in an editor: you play on alone until %s is back"), host.c_str(),
+                 host.c_str());
+        return b;
+    }
+    if (e.to == State::Away) {
+        snprintf(b, sizeof b,
+                 (e.why & kWhyLoad) ? i18n::tr("%s (host) is loading: you play on alone until %s is back")
+                                    : i18n::tr("%s (host) left for the main menu: you play on alone until %s is back"),
+                 host.c_str(), host.c_str());
+        return b;
+    }
     if ((e.from == State::Editor || e.from == State::Away) && e.to == State::None)
-        return host + " (host) is back";
+        return host + i18n::tr(" (host) is back");
     return "";
 }
 
-// GD-68 (BUG-1817): stage-aware variant that clarifies Tribe/Civ local-play persistence while Host is in an editor.
+// GD-68 (BUG-1817) & BUG-1858: stage-aware variant for Tribe (Tribal Outfitter) and Civ (local-play persistence).
 inline std::string note(const Edge& e, const std::string& host, Act now, int stage)
 {
-    if (e.changed() && e.to == State::Editor && (stage == 2 || stage == 3))
-        return host + " (host) is in an editor: you play on alone (only village/city captures carry over when host returns)";
+    if (e.changed() && e.to == State::Editor && stage == 2) {
+        char b[256];
+        snprintf(b, sizeof b, i18n::tr("%s (host) is in the Tribal Outfitter: you keep playing until %s is back"),
+                 host.c_str(), host.c_str());
+        return b;
+    }
+    if (e.changed() && e.to == State::Editor && stage == 3)
+        return host +
+               i18n::tr(" (host) is in an editor: you play on alone (only village/city captures carry over when host returns)");
     return note(e, host, now);
 }
 

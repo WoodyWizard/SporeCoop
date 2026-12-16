@@ -1406,9 +1406,18 @@ static void foreign_note_tick(double now)
         g_foreign_n = 0;
         return;
     }
-    std::string who = g_foreign_owner < 0xFE ? C.sess->name_of(g_foreign_owner) + "'s" : std::string("not yours");
-    C.feed(g_foreign_n == 1 ? "That member is " + who + ": you lead only your own members"
-                            : "Those members are " + who + ": you lead only your own members");
+    if (g_foreign_owner < 0xFE) {
+        char b[256];
+        std::string nm = C.sess->name_of(g_foreign_owner);
+        snprintf(b, sizeof b,
+                 g_foreign_n == 1 ? i18n::tr("That member is %s's: you lead only your own members")
+                                  : i18n::tr("Those members are %s's: you lead only your own members"),
+                 nm.c_str());
+        C.feed(b);
+    } else {
+        C.feed(g_foreign_n == 1 ? i18n::tr("That member is not yours: you lead only your own members")
+                                : i18n::tr("Those members are not yours: you lead only your own members"));
+    }
     g_foreign_told++;
     g_foreign_told_at = now;
     g_foreign_n = 0;
@@ -3298,11 +3307,19 @@ static void* time_manager()
 // the guest's note while its game stands for the host's (by the host's last reason)
 static std::string gameover_note()
 {
-    std::string host = C.sess ? C.sess->name_of(0) : std::string("the host");
-    if (g_go_why == kGoHostPaused)
-        return host + " paused the game: yours waits, your orders run when " + host + " goes on";
-    return std::string(g_go_why == kGoHutDown ? "The tribal hut is destroyed" : "The tribe is out") + ": waiting for " + host +
-           " (host) to answer the caption";
+    std::string host = C.sess ? C.sess->name_of(0) : std::string(i18n::tr("the host"));
+    char b[256];
+    if (g_go_why == kGoHostPaused) {
+        snprintf(b, sizeof b, i18n::tr("%s paused the game: yours waits, your orders run when %s goes on"),
+                 host.c_str(), host.c_str());
+        return b;
+    }
+    snprintf(b, sizeof b,
+             g_go_why == kGoHutDown
+                 ? i18n::tr("The tribal hut is destroyed: waiting for %s (host) to answer the caption")
+                 : i18n::tr("The tribe is out: waiting for %s (host) to answer the caption"),
+             host.c_str());
+    return b;
 }
 
 static void gameover_pause(bool on, const char* why)
@@ -3323,13 +3340,13 @@ static void gameover_pause(bool on, const char* why)
         if (on)
             g_hp_note_at = H->time_seconds() + 1.5;
         else if (!g_hp_note_at) // (told: so is the end)
-            C.feed(C.sess->name_of(0) + " (host) goes on: so does your game");
+            C.feed(C.sess->name_of(0) + i18n::tr(" (host) goes on: so does your game"));
         if (!on)
             g_hp_note_at = 0;
         return;
     }
     g_hp_note_at = 0;
-    C.feed(on ? gameover_note() : C.sess->name_of(0) + " (host) answered: the game goes on");
+    C.feed(on ? gameover_note() : C.sess->name_of(0) + i18n::tr(" (host) answered: the game goes on"));
 }
 
 // host, every send cycle: its caption is up (the input lock and the stood time in Tribe, entered with the player
@@ -4969,8 +4986,13 @@ static void away_conquest_tick(double now)
             g_conquests_sent++;
             H->log(M, SK_INFO, "tribe: this game conquered the village at (%.0f %.0f %.0f) while the host is away: sent to the host (BUG-0879)",
                    p.x, p.y, p.z);
-            if (C.feed)
-                C.feed("your conquest waits: " + C.sess->name_of(0) + " (host) is away, it is made when the host is back");
+            if (C.feed) {
+                char b[256];
+                snprintf(b, sizeof b,
+                         i18n::tr("your conquest waits: %s (host) is away, it is made when the host is back"),
+                         C.sess->name_of(0).c_str());
+                C.feed(b);
+            }
         }
         seen[t] = f;
     }
@@ -5500,7 +5522,7 @@ static int SK_THISCALL h_CitizenTD(void* comb, float dmg, uint32_t pol, int type
                 g_pincer_hits++;
                 if (now - g_pincer_told[vt] > 60 && C.notice) {
                     g_pincer_told[vt] = now;
-                    C.notice("pincer attack: +50% damage");
+                    C.notice(i18n::tr("pincer attack: +50% damage"));
                 }
             }
             if (settings::on(settings::kTribeAura) && near_own_chief(ac, ao)) { // tribe.chief_aura
@@ -5635,8 +5657,12 @@ static bool SK_CDECL h_HealTick(void* healer, void* a2, void* a3, void* a4, void
             int award = g_healer_limiter.on_cross_player_heal_tick(member_id(pat), hp0, hp1, mx, now);
             if (award > 0) {
                 bonus_food(award);
-                if (g_heals++ % 4 == 0 && C.notice)
-                    C.notice(C.sess->name_of(ho) + " healed " + C.sess->name_of(po) + "'s tribe member: +5 food");
+                if (g_heals++ % 4 == 0 && C.notice) {
+                    char b[200];
+                    snprintf(b, sizeof b, i18n::tr("%s healed %s's tribe member: +5 food"),
+                             C.sess->name_of(ho).c_str(), C.sess->name_of(po).c_str());
+                    C.notice(b);
+                }
             }
         }
     }
@@ -5715,7 +5741,7 @@ static void duet_tick(double now)
                 g_duet_ticks++;
                 if (now - g_duet_told > 60 && C.notice) {
                     g_duet_told = now;
-                    C.notice("duet: friendship grows faster");
+                    C.notice(i18n::tr("duet: friendship grows faster"));
                 }
             }
         }
@@ -7288,7 +7314,7 @@ bool spawn_epic()
     H->log(M, SK_INFO, "tribe: co-op epic spawned %p species=%08X tier=%d rel=%d skipped_friendly=%u (tribe.epic_hostile=%d)",
            c, game::species_key(c).instance, best_tier, best_rel, skipped_friendly, (int)g_fix_epic_hostile);
     if (C.notice)
-        C.notice("an epic creature comes! together: 80 food");
+        C.notice(i18n::tr("an epic creature comes! together: 80 food"));
     return true;
 }
 
@@ -7356,8 +7382,11 @@ static void epic_tick(double now)
                 bonus_food(food);
                 g_epic_kills++;
                 autosave::milestone("an epic killed"); // E2 (BUG-0864)
-                if (C.notice)
-                    C.notice(std::string("epic creature down: +") + std::to_string(food) + " food");
+                if (C.notice) {
+                    char b[160];
+                    snprintf(b, sizeof b, i18n::tr("epic creature down: +%d food"), food);
+                    C.notice(b);
+                }
             }
             g_epic = nullptr;
             g_epic_hitters.clear();
@@ -7497,13 +7526,13 @@ static void epic_stash_tick(double now)
         StashedEpic st = std::move(g_epic_stash);
         g_epic_stash = StashedEpic{};
         if (!restore_stashed_epic(st) && C.notice)
-            C.notice("the epic creature went away");
+            C.notice(i18n::tr("the epic creature went away"));
         return;
     }
     if (now - g_epic_stash.stashed_at >= 2.0) {
         g_epic_stash = StashedEpic{};
         if (C.notice)
-            C.notice("the epic creature went away");
+            C.notice(i18n::tr("the epic creature went away"));
     }
 }
 
@@ -7845,9 +7874,16 @@ static void village_caption_tick(double now)
         g_village_cine_since = now;
         g_village_cine_ending = false;
         H->log(M, SK_INFO, "tribe: the village cinematic %08X plays on the %s (BUG-0531)", id, host ? "host" : "guest");
-        if (host && guests && C.notice && !chained && !tribe_rivals::active()) // BUG-1691
-            C.notice(C.sess->name_of(C.sess->my_id()) + " watches a cinematic: the tribe waits for the OK" +
-                     (g_conquer_caption_fix ? " (or " + std::to_string((int)kVillageCaptionWait) + " s)" : ""));
+        if (host && guests && C.notice && !chained && !tribe_rivals::active()) { // BUG-1691
+            char b[256];
+            std::string who = C.sess->name_of(C.sess->my_id());
+            if (g_conquer_caption_fix)
+                snprintf(b, sizeof b, i18n::tr("%s watches a cinematic: the tribe waits for the OK (or %d s)"),
+                         who.c_str(), (int)kVillageCaptionWait);
+            else
+                snprintf(b, sizeof b, i18n::tr("%s watches a cinematic: the tribe waits for the OK"), who.c_str());
+            C.notice(b);
+        }
     }
     if (!(host ? g_conquer_caption_fix : g_guest_caption_fix) || !guests || g_village_cine_ending ||
         now - g_village_cine_since < kVillageCaptionWait)
@@ -7861,7 +7897,7 @@ static void village_caption_tick(double now)
                 return;
             g_village_captions_closed++;
             if (C.notice && !tribe_rivals::active()) // BUG-1691
-                C.notice("the caption closed by itself: the tribe goes on");
+                C.notice(i18n::tr("the caption closed by itself: the tribe goes on"));
         }
              : +[](void*) { // BUG-0983: the guest's own game only (no notice: the host's tribe did not wait)
                    if (!village_cine(world::cinematic_id()) || game::mode_id() != modes::kTribe)
@@ -9071,7 +9107,7 @@ void before_save()
     if (g_epic_next < now + tribe_logic::kEpicSaveStripCooldownSec)
         g_epic_next = now + tribe_logic::kEpicSaveStripCooldownSec;
     if (!g_epic_stash.valid && C.notice && is_host())
-        C.notice("the epic creature went away");
+        C.notice(i18n::tr("the epic creature went away"));
 }
 
 void on_session_end()

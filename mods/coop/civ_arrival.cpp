@@ -34,6 +34,7 @@
 #include "civ_rivals.h"
 #include "designs.h"
 #include "host_busy.h"
+#include "i18n.h"
 #include "ship_editor_logic.h"
 #include "space_ext.h"
 #include "space_rivals.h"
@@ -306,7 +307,7 @@ void civ_arrival_vote(uint32_t editor, uint32_t mode)
     g_dues++;
     LOG("civ arrival: the host's end-of-Tribe editor %08X: this guest's own City Hall and vehicle editors open after "
         "its arrival in Civ (BUG-1276)", editor);
-    feed("Civilization: your own City Hall and vehicle editors open when you have arrived in the Civilization stage");
+    feed(i18n::tr("Civilization: your own City Hall and vehicle editors open when you have arrived in the Civilization stage"));
 }
 
 // the vehicle editor the game's end of Tribe would open here (the consequence archetype, cPlayer +0x1104;
@@ -399,11 +400,11 @@ static void open_task(void*)
     g_editor_seen = false;
     set_phase(kOpen, now);
     if (!g_step) {
-        notice(g_name + " makes its own City Hall and vehicle", -1);
-        feed("your own City Hall: your cities show it on every game (the shared capital keeps the host's); the red "
-             "cross keeps the civilization's");
+        notice(g_name + i18n::tr(" makes its own City Hall and vehicle"), -1);
+        feed(i18n::tr("your own City Hall: your cities show it on every game (the shared capital keeps the host's); the red "
+                      "cross keeps the civilization's"));
     } else
-        feed("your own vehicle: the vehicles you buy show it on every game");
+        feed(i18n::tr("your own vehicle: the vehicles you buy show it on every game"));
 }
 
 static void take(int step, const char* from)
@@ -509,7 +510,7 @@ static void late_check(double now, uint32_t m)
     set_phase(kSettling, now);
     LOG("civ arrival: this guest missed the end of Tribe of world %08X: its own City Hall and vehicle editors open when "
         "the stage has settled (BUG-1290)", w);
-    feed("Civilization: your own City Hall and vehicle editors open in a moment (you came after the end of Tribe)");
+    feed(i18n::tr("Civilization: your own City Hall and vehicle editors open in a moment (you came after the end of Tribe)"));
 }
 
 static void civ_ship_editor_tick(double now);
@@ -612,7 +613,7 @@ void civ_arrival_tick(double now)
         LOG("civ arrival: our own Civ editors are done (%s; City Hall %08X, vehicle %08X, BUG-1276)", g_why.c_str(),
             g_res[0].key[0], g_res[1].key[0]);
         if (r.cancelled && !g_step)
-            feed("you kept the civilization's City Hall and vehicle; your city's planner makes your own later");
+            feed(i18n::tr("you kept the civilization's City Hall and vehicle; your city's planner makes your own later"));
     }
 }
 
@@ -974,7 +975,7 @@ static void ship_open_task(void*)
     LOG("civ ship editor: guest spaceship editor %08X %s (BUG-1531)", ship_editor::kShipEditor,
         ok ? "requested" : "refused by the game");
     if (ok)
-        feed("Space: design your spaceship (or close the editor to wait for the host's Space stage)");
+        feed(i18n::tr("Space: design your spaceship (or close the editor to wait for the host's Space stage)"));
 }
 
 void civ_ship_editor_vote(uint32_t editor, uint32_t mode)
@@ -985,7 +986,7 @@ void civ_ship_editor_vote(uint32_t editor, uint32_t mode)
         return;
     LOG("civ ship editor: Civ -> Space vote passed (editor %08X, mode %08X): guest spaceship editor queued (BUG-1531/1784)",
         editor, mode);
-    feed("Space: your spaceship editor opens in a moment");
+    feed(i18n::tr("Space: your spaceship editor opens in a moment"));
 }
 
 void civ_ship_editor_result(const void* data)

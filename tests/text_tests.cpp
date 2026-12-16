@@ -6,10 +6,13 @@
 #include <string>
 #include <unordered_set>
 
+#include "busy_model.h"
+#include "dna_ledger.h"
 #include "i18n.h"
 #include "net/buffer.h"
 #include "net/utf8.h"
 #include "notify_text.h"
+#include "own_progress_logic.h"
 #include "settings_core.h"
 #include "tooltip_wrap.h"
 #include "trace_rate.h"
@@ -476,6 +479,80 @@ static void test_bug1797_1799_settings_and_notify_kind()
     }
 }
 
+static void test_wave2_i18n_and_ui()
+{
+    printf("Wave 2: 5-language sweep, party_difficulty 200%%/4x tooltip, LAN hint, Tribal Outfitter toast (BUG-1852/1853/1858)\n");
+    const i18n::Lang langs[5] = {i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh};
+    const i18n::Lang non_en[4] = {i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh};
+
+    // Group difficulty label (no untranslated "GA" in RU) and 200%/4x + Auto tooltip across all 5 languages
+    {
+        std::string ru_lbl = i18n::setting_label("all.party_difficulty", settings::kDefs[settings::kPartyDifficulty].label, i18n::Lang::Ru);
+        CHECK(ru_lbl.find("GA") == std::string::npos);
+        for (i18n::Lang l : langs) {
+            std::string h = i18n::setting_help("all.party_difficulty", settings::kDefs[settings::kPartyDifficulty].help, l);
+            CHECK(h.find("200%") != std::string::npos);
+            CHECK(h.find("125%") != std::string::npos && h.find("150%") != std::string::npos);
+            CHECK(h.find("4") != std::string::npos);
+        }
+    }
+
+    // Core Wave 2 localized keys exist and are translated in all 4 non-EN languages
+    const char* const kWave2Keys[] = {
+        " (LAN only - VPN/port-forward)",
+        " (LAN: VPN/port)",
+        "ready %d/%d",
+        "%s (host) is in the Tribal Outfitter: you keep playing until %s is back",
+        "Autosave completed",
+        "Move closer to socialize",
+        "Shared Chieftain control until new tribe members are born",
+        "Answer it: ",
+        "Sing",
+        "Dance",
+        "Charm",
+        "Pose",
+        "Impressing: %d%%",
+        "Pack: %s  |  rescue %s  |  joint hits %u, rescues %u  |  hits host %u, partners %u",
+        "an editor is open (the world is sent when the host is back in the stage)",
+        "the pause menu is open",
+        "Sporepedia is open",
+        "+%d DNA from %s's hunt",
+        "pincer attack: +50% damage",
+        "duet: friendship grows faster",
+        "failed to show %s",
+        " appeared in the world",
+    };
+    for (const char* k : kWave2Keys) {
+        CHECK(i18n::string_map().count(k) == 1);
+        for (i18n::Lang l : non_en) {
+            std::string tr = i18n::tr_lang(l, k);
+            CHECK(!tr.empty() && utf8::valid(tr) && tr != k);
+        }
+    }
+
+    // Pure headers (busy_model, dna_ledger, own_progress_logic) localize dynamically when i18n::g_lang switches
+    {
+        busy_model::Edge ed{busy_model::State::None, busy_model::State::Editor, 0};
+        i18n::set_lang(i18n::Lang::En);
+        std::string en_outfitter = busy_model::note(ed, "Host", busy_model::Act::Local, 2);
+        std::string en_dna = dna_ledger::notice_text({dna_ledger::Cause::Hunt, 2, 12}, "Bob", false);
+        std::string en_prog = own_progress::remind_text("Bob");
+        CHECK(en_outfitter.find("Tribal Outfitter") != std::string::npos);
+        CHECK(en_dna == "+12 DNA from Bob's hunt");
+        CHECK(en_prog == "Your bar is full: still waiting for Bob");
+        for (i18n::Lang l : non_en) {
+            i18n::set_lang(l);
+            std::string lo = busy_model::note(ed, "Host", busy_model::Act::Local, 2);
+            std::string ld = dna_ledger::notice_text({dna_ledger::Cause::Hunt, 2, 12}, "Bob", false);
+            std::string lp = own_progress::remind_text("Bob");
+            CHECK(utf8::valid(lo) && lo != en_outfitter && lo.find("Host") != std::string::npos);
+            CHECK(utf8::valid(ld) && ld != en_dna && ld.find("12") != std::string::npos && ld.find("Bob") != std::string::npos);
+            CHECK(utf8::valid(lp) && lp != en_prog && lp.find("Bob") != std::string::npos);
+        }
+        i18n::set_lang(i18n::Lang::En);
+    }
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--old")) {
@@ -496,6 +573,7 @@ int main(int argc, char** argv)
         test_v087_toast_and_ellipsis();
         test_i18n_integrity_and_privacy();
         test_bug1797_1799_settings_and_notify_kind();
+        test_wave2_i18n_and_ui();
     }
     printf(g_fail ? "FAILED (%d)\n" : "ALL OK\n", g_fail);
     return g_fail ? 1 : 0;

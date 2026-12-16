@@ -8,6 +8,7 @@
 #include "fixes.h"
 #include "game.h"
 #include "hunt_hits.h"
+#include "i18n.h"
 #include "net/interp.h"
 #include "revive.h"
 #include "settings.h"
@@ -161,8 +162,11 @@ bool pack_rescue(void* avatar, float& damage)
     float mx = game::max_health(avatar), keep = 0.4f * mx;
     float before = std::fmin(mx, keep + damage);
     game::set_health(avatar, before);
-    if (C.notice)
-        C.notice(partner + " saved " + C.my_name() + " from death");
+    if (C.notice) {
+        char b[200];
+        snprintf(b, sizeof b, i18n::tr("%s saved %s from death"), partner.c_str(), C.my_name().c_str());
+        C.notice(b);
+    }
     damage = before - keep;
     return true;
 }
@@ -191,11 +195,14 @@ std::string status()
     float d = 0;
     std::string p = av ? nearest_partner(av, kRescueDist, &d) : std::string();
     double now = H->time_seconds();
-    char b[200];
+    char b[320];
     int cd = (int)(kRescueCooldown - (now - g_last_rescue));
-    snprintf(b, sizeof b, "Pack: %s  |  rescue %s  |  joint hits %u, rescues %u  |  hits host %u, partners %u",
-             p.empty() ? "alone" : (p + (d <= kRegenDist ? " close (regen)" : " near")).c_str(),
-             cd > 0 ? (std::to_string(cd) + "s").c_str() : "ready", g_joint_hits, g_rescues, g_hits_host, g_hits_partners);
+    std::string who_s = p.empty() ? std::string(i18n::tr("alone"))
+                                  : (p + (d <= kRegenDist ? i18n::tr(" close (regen)") : i18n::tr(" near")));
+    std::string rsc_s = cd > 0 ? (std::to_string(cd) + i18n::tr("s")) : std::string(i18n::tr("ready"));
+    snprintf(b, sizeof b,
+             i18n::tr("Pack: %s  |  rescue %s  |  joint hits %u, rescues %u  |  hits host %u, partners %u"),
+             who_s.c_str(), rsc_s.c_str(), g_joint_hits, g_rescues, g_hits_host, g_hits_partners);
     return b;
 }
 

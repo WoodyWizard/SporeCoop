@@ -700,9 +700,13 @@ void give_on_host(uint8_t from, uint8_t to, const std::vector<uint16_t>& ids)
         n++;
     }
     g_gifts += n;
-    if (n && C.notice)
-        C.notice(C.sess->name_of(from) + " gave " + std::to_string(n) + (n == 1 ? " tribe member to " : " tribe members to ") +
-                 C.sess->name_of(to));
+    if (n && C.notice) {
+        char b[200];
+        snprintf(b, sizeof b,
+                 n == 1 ? i18n::tr("%s gave %d tribe member to %s") : i18n::tr("%s gave %d tribe members to %s"),
+                 C.sess->name_of(from).c_str(), n, C.sess->name_of(to).c_str());
+        C.notice(b);
+    }
     else if (!n && blocked && C.notice)
         C.notice(C.sess->name_of(from) + ": " +
                  i18n::tr("cannot gift a recently damaged member or a chief on rescue cooldown",

@@ -488,7 +488,7 @@ void tick(double now)
     if (!guest_own()) {
         if (keep) { // BUG-1298: no session: kept for the next one
             if (!g_held_told++)
-                coop_core::feed("your new design is kept: it reaches the others when you join again");
+                coop_core::feed(i18n::tr("your new design is kept: it reaches the others when you join again"));
             return;
         }
         g_takes.clear();
@@ -519,9 +519,10 @@ void tick(double now)
                                 : i18n::tr("Your new design is saved to your nation and synced to all players.",
                                            "Ваш новый дизайн сохранен для вашей нации и отправлен всем игрокам."));
         } else {
-            coop_core::feed(t.outfit ? "your Civ outfit is yours: your cities' citizens wear it on every game"
-                                     : "your new design is yours: your cities and vehicles show it on every game "
-                                       "(the civilization's designs stay the host's)");
+            coop_core::feed(t.outfit
+                                ? i18n::tr("your Civ outfit is yours: your cities' citizens wear it on every game")
+                                : i18n::tr("your new design is yours: your cities and vehicles show it on every game "
+                                           "(the civilization's designs stay the host's)"));
         }
     } else
         coop_core::feed(i18n::tr("Your design could not be shared with the other players.",

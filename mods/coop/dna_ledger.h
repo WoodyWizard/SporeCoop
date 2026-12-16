@@ -13,6 +13,8 @@
 #include <string>
 #include <vector>
 
+#include "i18n.h"
+
 namespace dna_ledger {
 
 enum class Cause : uint8_t {
@@ -206,17 +208,32 @@ private:
 inline std::string notice_text(const Part& p, const std::string& who, bool mine)
 {
     int n = (int)(p.amount + 0.5f);
-    std::string amt = "+" + std::to_string(n) + " DNA";
+    char b[256];
     switch (p.cause) {
-    case Cause::Hunt: return amt + (mine ? " from your hunt (paid by the pack)" : " from " + who + "'s hunt");
-    case Cause::Earned: return amt + " earned by " + who;
-    case Cause::Owed: return amt + " your partners earned meanwhile";
-    case Cause::Host: return amt + " shared by " + who + "'s pack"; // its hunts, meals, friends
+    case Cause::Hunt:
+        if (mine)
+            snprintf(b, sizeof b, i18n::tr("+%d DNA from your hunt (paid by the pack)"), n);
+        else
+            snprintf(b, sizeof b, i18n::tr("+%d DNA from %s's hunt"), n, who.c_str());
+        return b;
+    case Cause::Earned:
+        snprintf(b, sizeof b, i18n::tr("+%d DNA earned by %s"), n, who.c_str());
+        return b;
+    case Cause::Owed:
+        snprintf(b, sizeof b, i18n::tr("+%d DNA your partners earned meanwhile"), n);
+        return b;
+    case Cause::Host:
+        snprintf(b, sizeof b, i18n::tr("+%d DNA shared by %s's pack"), n, who.c_str());
+        return b;
     case Cause::Meal:
-        return "+" + std::to_string(n) + " food (DNA) from " + (p.player == kPartners ? std::string("your partners'") : who + "'s") +
-               " meals";
+        if (p.player == kPartners)
+            snprintf(b, sizeof b, i18n::tr("+%d food (DNA) from your partners' meals"), n);
+        else
+            snprintf(b, sizeof b, i18n::tr("+%d food (DNA) from %s's meals"), n, who.c_str());
+        return b;
     }
-    return amt;
+    snprintf(b, sizeof b, i18n::tr("+%d DNA"), n);
+    return b;
 }
 
 // whether this machine shows a notice for a part. The host: a guest's hunt (a guest's own gain and

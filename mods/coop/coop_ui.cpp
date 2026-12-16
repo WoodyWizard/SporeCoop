@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <map>
 
+#include "adapters.h"
 #include "modes.h"
 #include "mouse.h"
 #include "net/fixes.h"
@@ -919,9 +920,30 @@ static std::string format_address_line(bool host, const std::string& raw)
     if (raw.empty())
         return {};
     std::string addr = mask_addr_text(raw);
-    return std::string(host ? T("Friends connect to: ", "Друзья подключаются к: ")
-                            : T("Host address: ", "Адрес хоста: ")) +
-           addr;
+    std::string pfx = host ? T("Friends connect to: ", "Друзья подключаются к: ")
+                           : T("Host address: ", "Адрес хоста: ");
+    std::string line = pfx + addr;
+    // BUG-1853: when hosting on private RFC1918 LAN IPs only (no VPN/public IP), append a concise LAN-only hint.
+    if (host && !mask_ip_now() && g_demo_addr.empty() && adapters::only_private_lan()) {
+        std::string hint = T(" (LAN only - VPN/port-forward)", " (LAN: VPN/проброс порта)");
+        if (text_width(line + hint) <= 680.f) {
+            line += hint;
+        } else {
+            size_t comma = addr.find(',');
+            std::string first = comma == std::string::npos ? addr : addr.substr(0, comma);
+            std::string one = pfx + first + hint;
+            if (text_width(one) <= 680.f) {
+                line = one;
+            } else {
+                std::string shint = T(" (LAN: VPN/port)", " (LAN: VPN/порт)");
+                line = text_width(pfx + first + shint) <= 680.f ? (pfx + first + shint) : (pfx + first);
+            }
+        }
+    }
+    // BUG-1852: clamp to 680 px so WinButton never wraps onto 2 lines and overlaps D.world.
+    if (text_width(line) > 680.f)
+        line = cut_caption("", line, 680.f + 18.f);
+    return line;
 }
 
 static void do_join(const std::string& address)
@@ -2194,7 +2216,11 @@ static void refresh_lobby()
              : share_why == 2 ? T("Nobody has joined yet: friends who join get your world by themselves",
                                   "Пока никто не вошёл: друзья получат ваш мир сами")
                               : "";
-    text(D.world, wl.empty() ? g_status : wl);
+    // BUG-1852: clamp D.world to 680 px so vote banners never wrap onto 2 lines and overlap D.address or chat.
+    std::string wtxt = wl.empty() ? g_status : wl;
+    if (text_width(wtxt) > 680.f)
+        wtxt = cut_caption("", wtxt, 680.f + 18.f);
+    text(D.world, wtxt);
     int ck = 0, cown = 0;
     bool hint = false; // the creation row says how to get a choice: it may take the arrows' room
     std::string cname, cl;
@@ -2575,10 +2601,11 @@ static std::string value_label(int id, int v)
 }
 
 // who may change setting `id` from this window now (settings_core.h can_set: a guest never, a session setting
-// only before the start)
-static settings::Refusal set_refusal(int id)
+// only before the start; BUG-1850: all.shared_dna allows live 0 <-> 1 toggles while locking value 2 once started)
+static settings::Refusal set_refusal(int id, int candidate = -1)
 {
-    auto rf = settings::can_set(id, A.role() != 2, settings::started());
+    int cur = (id >= 0 && id < settings::kCount) ? settings::get((settings::Id)id) : -1;
+    auto rf = settings::can_set(id, A.role() != 2, settings::started(), cur, candidate);
     if (rf == settings::Refusal::None && !settings::is_live((settings::Id)id) && settings::started())
         rf = settings::Refusal::SessionStarted;
     return rf;
@@ -2706,7 +2733,7 @@ static void apply_set_value(int id, int nv)
     }
     const auto& d = settings::kDefs[id];
     std::string why;
-    auto r = set_refusal(id);
+    auto r = set_refusal(id, nv);
     if (r != settings::Refusal::None || !settings::set((settings::Id)id, nv, false, &why)) {
         g_set_line = r == settings::Refusal::Guest ? T("Only the host changes the settings", "Настройки меняет только хост")
                      : r == settings::Refusal::SessionStarted
@@ -2775,7 +2802,8 @@ static void open_dropdown(int row, int id)
             float iy1 = py1 + 6.f + (float)i * kStepH;
             sui::set_area(D.dd_opt[i], {px1 + 6.f, iy1, px1 + 6.f + bw, iy1 + kItemH});
             text(D.dd_opt[i], (opts[i].selected ? "* " : "") + opts[i].label);
-            enable(D.dd_opt[i], true);
+            bool opt_ok = is_local_setting(id) || set_refusal(id, opts[i].val) == settings::Refusal::None;
+            enable(D.dd_opt[i], opt_ok);
             sui::bring_to_front(D.root, D.dd_opt[i]);
             show(D.dd_opt[i], true);
         } else {
@@ -3079,7 +3107,7 @@ static void refresh_settings()
         auto r = set_refusal(id);
         enable(D.set_btn[i], !masked && r == settings::Refusal::None);
         bool live = settings::is_live((settings::Id)id);
-        bool locked = !live && started; // (a guest too: the host's started flag)
+        bool locked = (!live || (id == settings::kSharedDna && settings::get(settings::kSharedDna) == 2)) && started; // (a guest too: the host's started flag)
         text(D.set_tag[i], off_riv ? T("rivals", "соперники")
                            : locked ? T("locked", "закрыто")
                            : live   ? T("live", "на лету")
@@ -3608,7 +3636,7 @@ static std::string tooltip_for(const std::string& name)
         } else if (id >= 0 && id < settings::kCount) {
             const auto& d = settings::kDefs[id];
             bool live = settings::is_live((settings::Id)id);
-            bool locked = !live && settings::started();
+            bool locked = (!live || (id == settings::kSharedDna && settings::get(settings::kSharedDna) == 2)) && settings::started();
             bool masked = setting_masked_by_rivals(id);
             bool riv_stage = !masked && setting_stage_is_rivals(id);
             title = i18n::setting_label(d.key, d.label);

@@ -2897,7 +2897,8 @@ void tick(net::Session& s)
                     // BUG-1607: do not alarm players with "a player is waiting for the world: finish or quit the
                     // adventure..." while hosting a Galactic Adventure (adventure.cpp posts the Quick Play join hint).
                     if (!p.told && !(g_adventure_fix && game::mode_id() == modes::kScenario))
-                        g_feed(std::string(i18n::tr("a player is waiting for the world: ", "Игрок ждёт мир: ")) + why);
+                        g_feed(std::string(i18n::tr("a player is waiting for the world: ", "Игрок ждёт мир: ")) +
+                               i18n::tr(why.c_str()));
                     p.told = true;
                 }
             }
@@ -2971,7 +2972,8 @@ void tick(net::Session& s)
             continue;
         }
         if (!err.empty())
-            g_feed(std::string(i18n::tr("cannot share the world: ", "Не удалось отправить мир: ")) + err);
+            g_feed(std::string(i18n::tr("cannot share the world: ", "Не удалось отправить мир: ")) +
+                   i18n::tr(err.c_str()));
         uint8_t fpeer = p.peer;
         uint32_t ftag = p.tag;
         bool failed = !err.empty(), missing = g_planet_missing;

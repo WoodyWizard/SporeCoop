@@ -1,3 +1,5 @@
+#include <cstdio>
+
 #include "creations_internal.h"
 #include "creations_library.h"
 #include "captain_logic.h"
@@ -1304,7 +1306,7 @@ static void told_substituted(unsigned n, unsigned fallbacks, const std::string& 
                      : " (similar base game parts, BUG-0341)");
     if (!g_subst_told && C.feed) {
         g_subst_told = true;
-        C.feed("Some parts a player uses are shown as similar base game parts (this game does not have that pack)");
+        C.feed(i18n::tr("Some parts a player uses are shown as similar base game parts (this game does not have that pack)"));
     }
 }
 
@@ -2441,9 +2443,15 @@ static void apply(uint8_t owner, Kind k, uint32_t id, const std::vector<uint8_t>
             g_parts_refused += miss;
             H->log(M, SK_WARN, "creations: player %u's %s '%s' has %u part(s) this game does not have: "
                    "not built here (BUG-0452)", owner, noun, name.c_str(), miss);
-            if (C.feed)
-                C.feed((C.name_of ? C.name_of(owner) : "a player") + std::string("'s ") + noun + " uses parts this game does "
-                       "not have: shown as another " + noun + " here");
+            if (C.feed) {
+                std::string owner_nm = C.name_of ? C.name_of(owner) : std::string(i18n::tr("a player"));
+                const char* noun_tr = i18n::tr(noun);
+                char b[256];
+                snprintf(b, sizeof b,
+                         i18n::tr("%s's %s uses parts this game does not have: shown as another %s here"),
+                         owner_nm.c_str(), noun_tr, noun_tr);
+                C.feed(b);
+            }
         }
     } else if (!b.recs.empty()) {
         if (!find_paths()) {
@@ -4572,8 +4580,14 @@ static void own_world_tick()
         return; // not (yet) applied
     world_record_set(k, world, o.key.instance);
     if (g_own_told.insert({(int)k, world, o.key.instance}).second && C.notice) {
-        std::string who = C.name_of ? C.name_of(C.sess->my_id()) : std::string("A guest");
-        C.notice(who + " plays its own " + kInfo[k].name + (o.name.empty() ? "" : " '" + o.name + "'"));
+        std::string who = C.name_of ? C.name_of(C.sess->my_id()) : std::string(i18n::tr("A guest"));
+        const char* kind_tr = i18n::tr(kInfo[k].name);
+        char b[256];
+        if (o.name.empty())
+            snprintf(b, sizeof b, i18n::tr("%s plays its own %s"), who.c_str(), kind_tr);
+        else
+            snprintf(b, sizeof b, i18n::tr("%s plays its own %s '%s'"), who.c_str(), kind_tr, o.name.c_str());
+        C.notice(b);
     }
 }
 
@@ -4663,7 +4677,7 @@ static void late_tick(double now)
     H->log(M, SK_INFO, "creations: we play the host's species here and have %u creature(s) of our own: the co-op "
                        "window offers them (BUG-1289)", (unsigned)g_opts[kCreature].size());
     if (C.feed)
-        C.feed("you play the host's species here: pick your own creature with < > in the co-op window");
+        C.feed(i18n::tr("you play the host's species here: pick your own creature with < > in the co-op window"));
 }
 
 static void retry_transient_applied()
@@ -5270,7 +5284,7 @@ void cycle(Kind k, int dir)
 {
     if (k != kUfo && one_creature() && C.sess && C.sess->role() == net::Role::Client) {
         if (C.feed) // F5 (BUG-0769): the guest's creation arrows are hidden; a click that comes anyway changes nothing
-            C.feed("everybody plays the host's creature (session setting)");
+            C.feed(i18n::tr("everybody plays the host's creature (session setting)"));
         return;
     }
     g_late_cycled = H->time_seconds(); // BUG-1289: the row stays a while after a click

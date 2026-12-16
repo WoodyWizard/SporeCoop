@@ -407,7 +407,7 @@ float filter_own_damage(void* ufo, float dmg, int type)
     wire::space_core::Down{1, (uint8_t)kDownTime}.write(w);
     send(K_DOWN, w);
     if (C.notice)
-        C.notice("your ship is disabled: a partner can repair it by flying close (20 s)");
+        C.notice(i18n::tr("your ship is disabled: a partner can repair it by flying close (20 s)"));
     return std::max(0.f, hp - 1.f);
 }
 
@@ -433,7 +433,7 @@ static void end_down(bool rescued)
         if (a_AddHealth)
             thiscall<void>(a_AddHealth, (uint8_t*)u + kCombat, F<float>(u, kMaxHp) * 0.5f);
         if (C.notice)
-            C.notice("your ship is repaired");
+            C.notice(i18n::tr("your ship is repaired"));
         return;
     }
     // nobody came: the native death (cinematic, respawn at the nearest colony)
@@ -705,8 +705,12 @@ std::string jump(uint8_t to)
     if (star == star_of(C.my_place ? C.my_place() : 0))
         return "already in the partner's system";
     std::string e = travel_to(star);
-    if (e.empty() && C.notice)
-        C.notice("jumped to " + name(g_jump_fix ? id : (to == 0xFF ? 0 : to)) + "'s star system");
+    if (e.empty() && C.notice) {
+        char b[200];
+        snprintf(b, sizeof b, i18n::tr("jumped to %s's star system"),
+                 name(g_jump_fix ? id : (to == 0xFF ? 0 : to)).c_str());
+        C.notice(b);
+    }
     return e;
 }
 
@@ -2038,7 +2042,7 @@ static void SK_THISCALL h_SetState(void* m, int s)
                 add_money(2000); // money is shared: added once, here
                 g_raid_bonus++;
                 if (C.notice)
-                    C.notice("colony defended together: +2000");
+                    C.notice(i18n::tr("colony defended together: +2000"));
             }
             net::Writer w;
             wire::space_core::Raid{place, (uint8_t)s}.write(w);
@@ -2195,8 +2199,11 @@ static void SK_THISCALL h_SetState(void* m, int s)
             int bonus = (int)(F<float>(m, 0xA0) * 0.25f);
             if (bonus > 0) {
                 add_money(bonus);
-                if (C.notice)
-                    C.notice("mission done with a partner nearby: +" + std::to_string(bonus));
+                if (C.notice) {
+                    char b[160];
+                    snprintf(b, sizeof b, i18n::tr("mission done with a partner nearby: +%d"), bonus);
+                    C.notice(b);
+                }
             }
         }
     }
@@ -2242,7 +2249,7 @@ static int SK_THISCALL h_ColonizeUpdate(void* m, float dt)
         H->log(M, SK_INFO, "space: colonize mission %08X (target %08X) objective completed by partner (BUG-1539, #%u)",
                mid, pid, g_colonize_missions_partner);
         if (C.notice)
-            C.notice("colonize mission objective completed with your partner");
+            C.notice(i18n::tr("colonize mission objective completed with your partner"));
     }
     return st;
 }
@@ -2426,11 +2433,11 @@ static void tut_sync_apply_guest()
                (unsigned)g_tut_host_mask, flags_now, drives_now, starters_now);
         if (C.notice) {
             if (a.grant_interstellar && drives_now)
-                C.notice("Host unlocked the Space tutorial: interstellar drive granted");
+                C.notice(i18n::tr("Host unlocked the Space tutorial: interstellar drive granted"));
             else if (starters_now)
-                C.notice("Host unlocked the Space tutorial: basic ship tools granted");
+                C.notice(i18n::tr("Host unlocked the Space tutorial: basic ship tools granted"));
             else if (a.set_mission201)
-                C.notice("Host unlocked the Space tutorial: galaxy travel unlocked");
+                C.notice(i18n::tr("Host unlocked the Space tutorial: galaxy travel unlocked"));
         }
     }
 }
@@ -4521,8 +4528,11 @@ int give_spice(int n, uint8_t to)
         if (g_gifts_out.size() > 16)
             g_gifts_out.erase(g_gifts_out.begin());
     }
-    if (C.notice)
-        C.notice(std::to_string(n) + " spice sent to " + name(to));
+    if (C.notice) {
+        char b[160];
+        snprintf(b, sizeof b, i18n::tr("%d spice sent to %s"), n, name(to).c_str());
+        C.notice(b);
+    }
     return n;
 }
 
@@ -4572,12 +4582,20 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             if (!ally)
                 break; // SP-12: do not alert non-ally rivals in Space Rivals
             g_partner_down[origin] = now + secs;
-            if (C.notice)
-                C.notice(name(origin) + "'s ship is disabled: fly close to repair it");
+            if (C.notice) {
+                char b[200];
+                snprintf(b, sizeof b, i18n::tr("%s's ship is disabled: fly close to repair it"), name(origin).c_str());
+                C.notice(b);
+            }
         } else {
             bool was = g_partner_down.erase(origin) > 0;
-            if ((ally || was) && C.notice)
-                C.notice(st == 2 ? name(origin) + "'s ship is repaired" : name(origin) + "'s ship was destroyed");
+            if ((ally || was) && C.notice) {
+                char b[200];
+                snprintf(b, sizeof b,
+                         st == 2 ? i18n::tr("%s's ship is repaired") : i18n::tr("%s's ship was destroyed"),
+                         name(origin).c_str());
+                C.notice(b);
+            }
         }
         break;
     }
@@ -4593,11 +4611,18 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             g_raids_told++;
             if (star_of(place))
                 g_last_star[origin] = star_of(place);
-            g_last_raid_text = name(origin) + "'s colony is raided";
+            char rb[200];
+            snprintf(rb, sizeof rb, i18n::tr("%s's colony is raided"), name(origin).c_str());
+            g_last_raid_text = rb;
             if (C.notice)
-                C.notice(g_last_raid_text + ": jump there from the co-op window (coop.space jump)");
-        } else if (C.notice)
-            C.notice(st == 5 ? name(origin) + "'s colony is safe" : name(origin) + "'s colony was plundered");
+                C.notice(g_last_raid_text + i18n::tr(": jump there from the co-op window (coop.space jump)"));
+        } else if (C.notice) {
+            char b[200];
+            snprintf(b, sizeof b,
+                     st == 5 ? i18n::tr("%s's colony is safe") : i18n::tr("%s's colony was plundered"),
+                     name(origin).c_str());
+            C.notice(b);
+        }
         break;
     }
     case K_MISSION: {
@@ -4702,14 +4727,25 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         g_tools_got += got;
         const bool accept_tools_only = (msg.mission_id == 0 && msg.reward == 0.f && msg.owner_pol == 0);
         if (C.notice && (!accept_tools_only || got > 0 || owed > 0)) {
-            if (accept_tools_only)
-                C.notice(name(origin) + " accepted a mission" +
-                         (got ? ": you get its starter tools too (" + std::to_string(got) + ")" : "") +
-                         (owed ? ": its starter tools (" + std::to_string(owed) + ") are yours when you are back in space" : ""));
-            else
-                C.notice(name(origin) + " completed a mission" +
-                         (got ? ": you get its reward tools too (" + std::to_string(got) + ")" : "") +
-                         (owed ? ": its reward tools (" + std::to_string(owed) + ") are yours when you are back in space" : ""));
+            std::string msg = name(origin) + (accept_tools_only ? i18n::tr(" accepted a mission")
+                                                                : i18n::tr(" completed a mission"));
+            if (got) {
+                char tb[160];
+                snprintf(tb, sizeof tb,
+                         accept_tools_only ? i18n::tr(": you get its starter tools too (%d)")
+                                           : i18n::tr(": you get its reward tools too (%d)"),
+                         got);
+                msg += tb;
+            }
+            if (owed) {
+                char tb[200];
+                snprintf(tb, sizeof tb,
+                         accept_tools_only ? i18n::tr(": its starter tools (%d) are yours when you are back in space")
+                                           : i18n::tr(": its reward tools (%d) are yours when you are back in space"),
+                         owed);
+                msg += tb;
+            }
+            C.notice(msg);
         }
         break;
     }
@@ -5385,31 +5421,45 @@ static void on_gift(uint8_t kind, uint8_t origin, const Key& k, int n)
         if (other_world || spaceext::hold_grants() || !add_spice(k, n)) { // BUG-1415: not into the replaced hold
             g_gifts_owed.push_back({k, n, g.epoch, g.tag});
             g_gift_back_owed++;
-            if (C.notice)
-                C.notice(name(origin) + " had no room: " + std::to_string(n) +
-                         " spice comes back to your cargo hold in Space");
+            if (C.notice) {
+                char b[220];
+                snprintf(b, sizeof b, i18n::tr("%s had no room: %d spice comes back to your cargo hold in Space"),
+                         name(origin).c_str(), n);
+                C.notice(b);
+            }
             return;
         }
         g_gift_back_paid++;
-        if (C.notice)
-            C.notice(name(origin) + " had no room: " + std::to_string(n) + " spice came back");
+        if (C.notice) {
+            char b[200];
+            snprintf(b, sizeof b, i18n::tr("%s had no room: %d spice came back"), name(origin).c_str(), n);
+            C.notice(b);
+        }
         return;
     }
     {
         if (!(kind == K_GIFT && g_gift_noroom) && add_spice(k, n)) {
             if (kind == K_GIFT)
                 g_gifts_got++;
-            if (C.notice)
-                C.notice(kind == K_GIFT ? name(origin) + " gave you " + std::to_string(n) + " spice"
-                                        : name(origin) + " had no room: " + std::to_string(n) + " spice came back");
+            if (C.notice) {
+                char b[200];
+                snprintf(b, sizeof b,
+                         kind == K_GIFT ? i18n::tr("%s gave you %d spice")
+                                        : i18n::tr("%s had no room: %d spice came back"),
+                         name(origin).c_str(), n);
+                C.notice(b);
+            }
         } else if (kind == K_GIFT) { // no free cargo slot: send it back
             net::Writer w;
             wire::space_core::Gift gm{origin, {}, n};
             memcpy(gm.key.v, k.v, sizeof gm.key.v);
             gm.write(w);
             send(K_GIFT_BACK, w);
-            if (C.notice)
-                C.notice("no free cargo slot for " + name(origin) + "'s spice");
+            if (C.notice) {
+                char b[200];
+                snprintf(b, sizeof b, i18n::tr("no free cargo slot for %s's spice"), name(origin).c_str());
+                C.notice(b);
+            }
         }
     }
 }
@@ -5452,12 +5502,18 @@ static void gift_owed_tick()
         }
         if (add_spice(o.key, o.n)) {
             g_gift_back_paid++;
-            if (C.notice)
-                C.notice(std::to_string(o.n) + " spice came back to your cargo hold");
+            if (C.notice) {
+                char b[160];
+                snprintf(b, sizeof b, i18n::tr("%d spice came back to your cargo hold"), o.n);
+                C.notice(b);
+            }
         } else {
             g_gift_back_dropped++;
-            if (C.notice)
-                C.notice(std::to_string(o.n) + " spice came back: no room, lost");
+            if (C.notice) {
+                char b[160];
+                snprintf(b, sizeof b, i18n::tr("%d spice came back: no room, lost"), o.n);
+                C.notice(b);
+            }
         }
     }
     while (g_gifts_owed.size() > spacelogic::kOwedKeepMax) {
@@ -6752,7 +6808,7 @@ static std::vector<spaceext::Row> squad_rows()
             r.on_click = [id] {
                 std::string e = jump(id);
                 if (!e.empty() && C.notice)
-                    C.notice("can't jump: " + e);
+                    C.notice(std::string(i18n::tr("can't jump: ")) + i18n::tr(e.c_str()));
             };
         }
         v.push_back(std::move(r));

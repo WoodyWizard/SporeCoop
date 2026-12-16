@@ -2,6 +2,7 @@
 // PR #211 by IltonBJSilva, ported onto our creations stream (line bundles), our kin filter's chain and the old-peer
 // guard of creations 1.2.
 #include "creations_internal.h"
+#include "i18n.h"
 #include "lineage_cells.h"
 #include "lineage_cells_logic.h"
 #include "net/compat.h"
@@ -326,8 +327,8 @@ void toggle()
     g_offer_at = -100;
     H->log(M, SK_INFO, "lineage cells: our old cells as wild species: %s (BUG-1477)", g_consent ? "yes" : "no");
     if (C.feed)
-        C.feed(g_consent ? "your old cells may appear as wild species in this session"
-                         : "your old cells do not appear as wild species");
+        C.feed(g_consent ? i18n::tr("your old cells may appear as wild species in this session")
+                         : i18n::tr("your old cells do not appear as wild species"));
 }
 
 bool active()

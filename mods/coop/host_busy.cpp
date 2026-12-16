@@ -14,6 +14,8 @@
 // cell step (SimUpdate) does not run while it holds (modes.cpp, as the game's own pause menu stops it).
 // Switches: `core.host_busy` (the host's message and the guest's view), per stage `cell.busy_model`,
 // `npc.busy_model` (Creature), `tribe.busy_model`, `civ.busy_model`, `space.busy_model` (the wait in that stage).
+#include <cstdio>
+
 #include "lifecycle.h"
 #include "coop_state.h"
 #include "busy_model.h"
@@ -363,15 +365,21 @@ static void guest_tick(double now)
                 feed(host + i18n::tr(" opened City Planner: your game waits until ",
                                      " открыл Планировщик города: ваша игра ждёт, пока ") +
                      host + i18n::tr(" closes it", " его не закроет"));
-            else
-                feed(e.to == busy_model::State::Paused ? host + " paused the game: yours waits until " + host + " goes on"
-                                                       : host + "'s game stands: yours waits until it goes on");
+            else {
+                char b[256];
+                if (e.to == busy_model::State::Paused)
+                    snprintf(b, sizeof b, i18n::tr("%s paused the game: yours waits until %s goes on"), host.c_str(),
+                             host.c_str());
+                else
+                    snprintf(b, sizeof b, i18n::tr("%s's game stands: yours waits until it goes on"), host.c_str());
+                feed(b);
+            }
         }
     } else if (!want && g_hold != Hold::None) {
         hold(false, stage, busy_model::state_name(e.to));
         if (e.to == busy_model::State::None ||
             (g_mode == modes::kCiv && g_view.heard && g_view.last.state == busy_model::State::None))
-            feed(host + " (host) goes on: so does your game");
+            feed(host + i18n::tr(" (host) goes on: so does your game"));
     }
 }
 

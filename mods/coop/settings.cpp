@@ -352,7 +352,8 @@ bool set(Id id, int value, bool force, std::string* why)
 {
     if (id < 0 || id >= kCount)
         return false;
-    Refusal rf = can_set(id, !is_client(), started());
+    int clamped = clamp_value(id, value);
+    Refusal rf = can_set(id, !is_client(), started(), g_cur.v[id], clamped);
     if (rf == Refusal::None && !is_live(id) && started())
         rf = Refusal::SessionStarted;
     if (rf == Refusal::Guest || (rf != Refusal::None && !force)) {
@@ -360,7 +361,7 @@ bool set(Id id, int value, bool force, std::string* why)
             *why = refusal_text(rf);
         return false;
     }
-    value = clamp_value(id, value);
+    value = clamped;
     int old = g_cur.v[id];
     g_cur.v[id] = value;
     if (g_open.empty()) {

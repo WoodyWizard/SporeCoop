@@ -745,8 +745,18 @@ void host_away_tick(double now)
                                  " (хост) один раз перезагружает мир для синхронизации рельефа (~10 с)"));
             return;
         }
-        // GD-68 (BUG-1817): in Tribe/Civ when Host enters an editor, state clearly what carries over on return.
-        if (why == 'e' && (g_mode == modes::kTribe || g_mode == modes::kCiv)) {
+        // BUG-1858: in Tribe, Host's editor is the Tribal Outfitter (not village-capture-only local play).
+        if (why == 'e' && g_mode == modes::kTribe) {
+            char b[256];
+            snprintf(b, sizeof b,
+                     i18n::tr("%s (host) is in the Tribal Outfitter: you keep playing until %s is back",
+                              "%s (хост) в редакторе снаряжения племени: вы играете дальше, пока %s не вернётся"),
+                     host.c_str(), host.c_str());
+            feed(b);
+            return;
+        }
+        // GD-68 (BUG-1817): in Civ when Host enters an editor, state clearly what carries over on return.
+        if (why == 'e' && g_mode == modes::kCiv) {
             feed(host +
                  i18n::tr(" (host) is in an editor: you play on alone (only village/city captures carry over when host returns)",
                           " (хост) в редакторе: вы играете отдельно (при возвращении хоста сохраняются только захваты деревень/городов)"));
@@ -934,9 +944,13 @@ static void last_problem_tick(double now)
         return;
     std::string what = p.substr(0, p.find('\n')), zip = p.substr(p.find('\n') + 1);
     zip = zip.substr(zip.find_last_of("\\/") + 1);
-    feed("SporeCoop: the last game " + what + ". A report to send is ready: mods\\logs\\" + zip +
-         " (F9, \"Report a problem\" opens the folder)");
-    chat_log("* the last game " + what + ": mods\\logs\\" + zip);
+    char b[320];
+    snprintf(b, sizeof b,
+             i18n::tr("SporeCoop: the last game %s. A report to send is ready: mods\\logs\\%s (F9, \"Report a problem\" opens the folder)"),
+             what.c_str(), zip.c_str());
+    feed(b);
+    snprintf(b, sizeof b, i18n::tr("* the last game %s: mods\\logs\\%s"), what.c_str(), zip.c_str());
+    chat_log(b);
 }
 
 static void diag_tick(double now)
@@ -980,7 +994,7 @@ static void on_fault(void*, int, void* arg)
     if (g_fault_told)
         return;
     g_fault_told = true;
-    feed("SporeCoop caught an error in its own code (logged). If something goes wrong: F9, \"Report a problem\"");
+    feed(i18n::tr("SporeCoop caught an error in its own code (logged). If something goes wrong: F9, \"Report a problem\""));
 }
 
 std::string make_report(const char* reason)
@@ -2304,14 +2318,14 @@ std::vector<coop_ui::PlayerRow> ui_players()
         r.ready = g_ready.count(p.id) && g_ready[p.id];
         r.color = pfind::color_index(p.id) >= 0 ? pfind::color_of(p.id) : 0; // F2
         if (r.me)
-            r.stage = modes::mode_name(g_mode);
+            r.stage = hud_mode_name(g_mode);
         else {
             auto it = g_remotes.find(p.id);
             if (it != g_remotes.end() && !it->second.buf.empty()) {
                 const auto& ls = it->second.buf.latest();
-                r.stage = modes::mode_name(ls.mode);
+                r.stage = hud_mode_name(ls.mode);
                 if (other_world_label(p.id, ls) && g_adapter)
-                    r.stage += ", other world";
+                    r.stage += i18n::tr(", other world");
             } else
                 r.stage = "...";
         }
@@ -2351,23 +2365,34 @@ std::string ui_world_line()
             ready += g_ready.count(p.id) && g_ready[p.id];
         }
         char b[256];
+        char rdy[48];
+        snprintf(rdy, sizeof rdy, i18n::tr("ready %d/%d", "готовы %d/%d"), ready, n);
+        const char* sec = i18n::tr("s", "с");
         uint8_t ns = vote_next_stage();
-        if (rivals::enabled() && ns < rivals::kStages) {
+        // BUG-1852: keep stage vote banners concise & localized so they fit within 680 px without wrapping.
+        if (ns < rivals::kStages) {
             rivals::Stage s = (rivals::Stage)ns;
-            snprintf(b, sizeof b, "%s [%s: %s] - ready %d/%d - %d s", g_vote.text.c_str(),
-                     i18n::tr(rivals::stage_name(s, false), rivals::stage_name(s, true)),
-                     i18n::tr(rivals::mode_name(rivals::config().stage_mode(s), false),
-                              rivals::mode_name(rivals::config().stage_mode(s), true)),
-                     ready, n, g_vote.left);
+            std::string who = g_sess.name_of(0);
+            if (who.empty())
+                who = g_name;
+            const char* stg = i18n::tr(rivals::stage_name(s, false), rivals::stage_name(s, true));
+            if (rivals::enabled()) {
+                snprintf(b, sizeof b, "%s -> %s [%s] - %s - %d %s", who.c_str(), stg,
+                         i18n::tr(rivals::mode_name(rivals::config().stage_mode(s), false),
+                                  rivals::mode_name(rivals::config().stage_mode(s), true)),
+                         rdy, g_vote.left, sec);
+            } else {
+                snprintf(b, sizeof b, "%s -> %s - %s - %d %s", who.c_str(), stg, rdy, g_vote.left, sec);
+            }
         } else {
-            snprintf(b, sizeof b, "%s - ready %d/%d - %d s", g_vote.text.c_str(), ready, n, g_vote.left);
+            snprintf(b, sizeof b, "%s - %s - %d %s", g_vote.text.c_str(), rdy, g_vote.left, sec);
         }
         return b;
     }
     uint32_t got = 0, total = 0;
     if (g_sess.role() == net::Role::Client && world::progress(got, total) && total > 0) {
         char b[160];
-        snprintf(b, sizeof b, "Receiving %s's world: %u%%", g_sess.name_of(0).c_str(),
+        snprintf(b, sizeof b, i18n::tr("Receiving %s's world: %u%%"), g_sess.name_of(0).c_str(),
                  (unsigned)((uint64_t)got * 100 / total));
         return b;
     }
@@ -2375,8 +2400,8 @@ std::string ui_world_line()
     uint32_t host_mode = g_sess.role() == net::Role::Host ? g_mode
                          : (g_remotes.count(0) && !g_remotes[0].buf.empty() ? g_remotes[0].buf.latest().mode : 0);
     if (host_mode == modes::kEdit || host_mode == modes::kEditor) // BUG-1258: in Creature each its own creature
-        return evolve_own_text(g_mode) ? g_sess.name_of(0) + " is in the editor"
-                                       : g_sess.name_of(0) + " is evolving the species in the editor: everybody gets the new body";
+        return evolve_own_text(g_mode) ? g_sess.name_of(0) + i18n::tr(" is in the editor")
+                                       : g_sess.name_of(0) + i18n::tr(" is evolving the species in the editor: everybody gets the new body");
     // BUG-1607, BUG-1789 (GAW-04): clear Galactic Adventures Quick Play guidance for both Guest and Host outside kScenario
     if (g_sess.connected() && g_mode != modes::kScenario) {
         std::string adv_title;
@@ -2426,7 +2451,7 @@ std::string ui_world_line()
         return b;
     }
     if (g_sess.role() == net::Role::Host && g_sess.players().size() > 1 && !(g_adapter && g_local))
-        return "Load or start a game: the guests get your world automatically";
+        return i18n::tr("Load or start a game: the guests get your world automatically");
     if (g_sess.role() == net::Role::Client && g_sess.connected() && !g_adapter) {
         if (g_mode == modes::kMenu && host_mode == modes::kSpace && g_guest_seen_space)
             return i18n::tr("Left Space to the galaxy menu - load a Space save or ask the host to click Send my world",

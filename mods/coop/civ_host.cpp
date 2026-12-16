@@ -1,6 +1,8 @@
 // The host's side of the Civ stage: E1's owner claims (BUG-1153), dealing the cities, the vehicle table pass and
 // the snapshot it sends (host_tick), the buildings' hit points, the guests' commands (host_command); moved out of
 // civ.cpp (C8 of 0.7.15, BUG-1164).
+#include <cstdio>
+
 #include "civ_internal.h"
 #include "civ_rivals.h"
 #include "civ_wallet.h"
@@ -477,9 +479,12 @@ static void trade_tick(double now)
     if (g_income_cause_fix) // BUG-1236: the trade between the players' cities has its own notice below
         shared::note_passive(2, gain - out);
     g_trade_total += gain;
-    if (g_trade_payouts++ % 6 == 0 && C.notice) // now and then, not every payout
-        C.notice("trade between the players' cities: +" + std::to_string(gain) + " every 30 s (" +
-                 std::to_string(g_trade_total) + " so far)");
+    if (g_trade_payouts++ % 6 == 0 && C.notice) { // now and then, not every payout
+        char b[200];
+        snprintf(b, sizeof b, i18n::tr("trade between the players' cities: +%d every 30 s (%d so far)"),
+                 (int)gain, (int)g_trade_total);
+        C.notice(b);
+    }
 }
 
 // spice nodes (cCommodityNode, noun 0x403DF5C): position and owner political id (-1 free)
@@ -678,7 +683,7 @@ static void movie_tick()
                 thiscall<void>(end, cm);
                 g_n.captions_closed++;
                 if (C.notice && !civ_rivals::active())
-                    C.notice("the caption closed by itself: the world goes on");
+                    C.notice(i18n::tr("the caption closed by itself: the world goes on"));
             },
             nullptr);
     }
@@ -686,9 +691,16 @@ static void movie_tick()
         return;
     g_movie = on;
     g_movie_since = on ? now : 0;
-    if (on && C.notice && !civ_rivals::active())
-        C.notice(C.sess->name_of(C.sess->my_id()) + " watches a cinematic: the world waits for the OK" +
-                 (g_fix_caption && g_caption_armed > 0 && C.sess->players().size() >= 2 ? " (or " + std::to_string((int)g_caption_wait) + " s)" : ""));
+    if (on && C.notice && !civ_rivals::active()) {
+        char b[256];
+        std::string who = C.sess->name_of(C.sess->my_id());
+        if (g_fix_caption && g_caption_armed > 0 && C.sess->players().size() >= 2)
+            snprintf(b, sizeof b, i18n::tr("%s watches a cinematic: the world waits for the OK (or %d s)"),
+                     who.c_str(), (int)g_caption_wait);
+        else
+            snprintf(b, sizeof b, i18n::tr("%s watches a cinematic: the world waits for the OK"), who.c_str());
+        C.notice(b);
+    }
 }
 
 // BUG-0493 / BUG-1783 (CIV-14): a guest's building for the city the host's own planner edits (a shared capital)
@@ -1654,10 +1666,17 @@ void host_command(uint8_t from, net::Reader& r)
             }
         }
         g_n.gifts += given;
-        if (given && C.notice)
-            C.notice(C.sess->name_of(from) + " gave " +
-                     (what == 0 ? std::to_string(given) + (given == 1 ? " vehicle" : " vehicles") : std::string("a city")) +
-                     " to " + C.sess->name_of(to));
+        if (given && C.notice) {
+            char b[200];
+            std::string f = C.sess->name_of(from), t = C.sess->name_of(to);
+            if (what == 0)
+                snprintf(b, sizeof b,
+                         given == 1 ? i18n::tr("%s gave %d vehicle to %s") : i18n::tr("%s gave %d vehicles to %s"),
+                         f.c_str(), given, t.c_str());
+            else
+                snprintf(b, sizeof b, i18n::tr("%s gave a city to %s"), f.c_str(), t.c_str());
+            C.notice(b);
+        }
         if (!given)
             return reject();
         if (from != C.sess->my_id()) // the host's own gifts are not guest commands

@@ -480,8 +480,8 @@ static void* SK_THISCALL h_Post(void* stimuli, uint32_t lo, uint32_t hi, float v
                     if (C.feed && now - g_host_busy_note_at > 3.0) {
                         g_host_busy_note_at = now;
                         uint8_t gp = guest_social_player_of(hc);
-                        std::string who = (gp != 0 && C.sess) ? C.sess->name_of(gp) : std::string("A teammate");
-                        C.feed(who + " is already socializing with this creature");
+                        std::string who = (gp != 0 && C.sess) ? C.sess->name_of(gp) : std::string(i18n::tr("A teammate"));
+                        C.feed(who + i18n::tr(" is already socializing with this creature"));
                     }
                     // Let o_Post return a valid slot pointer (callers like CreatureCommandStimulus dereference it),
                     // then immediately clear kSocialStimulus so Host SocialPropose does not collide with Guest.
@@ -1620,7 +1620,7 @@ static void apply_success(uint8_t player, uint16_t id, bool recruit)
         release_finishing_game(player, id, true);
         // BUG-1712 (CRE-29): do not leak rival Guest pack recruitments across fog-of-war in Creature Rivals
         if (C.feed && (!creature_rivals::active() || rivals::allied(0, player)))
-            C.feed(C.sess->name_of(player) + " recruited a pack member");
+            C.feed(C.sess->name_of(player) + i18n::tr(" recruited a pack member"));
         return;
     }
     if (!c || !mgr || !a_RelEvent || game::is_dead(c) || npc_impressed_for(player, id, c)) {
@@ -1676,8 +1676,12 @@ static void apply_success(uint8_t player, uint16_t id, bool recruit)
     send_result(id, player, true, anim, dna);
     release_finishing_game(player, id, true);
     // BUG-1712 (CRE-29): do not leak rival Guest DNA impression gains across fog-of-war in Creature Rivals
-    if (C.feed && (!creature_rivals::active() || rivals::allied(0, player)))
-        C.feed(C.sess->name_of(player) + " impressed a creature (+" + std::to_string((int)(dna + 0.5f)) + " DNA)");
+    if (C.feed && (!creature_rivals::active() || rivals::allied(0, player))) {
+        char b[200];
+        snprintf(b, sizeof b, i18n::tr("%s impressed a creature (+%d DNA)"), C.sess->name_of(player).c_str(),
+                 (int)(dna + 0.5f));
+        C.feed(b);
+    }
 }
 
 static void pending_task(void*)
@@ -2275,9 +2279,14 @@ void tick(double now)
                     game::dna_add_raw(o.dna);
                 }
                 g_goal_owed_paid++;
-                if (C.feed)
-                    C.feed(std::string(o.outcome == 6 ? "A species became our ally" : "A goal was reached") +
-                           ": +" + std::to_string((int)(o.dna + 0.5f)) + " DNA");
+                if (C.feed) {
+                    char b[200];
+                    snprintf(b, sizeof b,
+                             o.outcome == 6 ? i18n::tr("A species became our ally: +%d DNA")
+                                            : i18n::tr("A goal was reached: +%d DNA"),
+                             (int)(o.dna + 0.5f));
+                    C.feed(b);
+                }
             }
     }
     if (in_creature && is_host()) {
@@ -2648,12 +2657,12 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         if (C.feed && id == g_engaged) {
             const char* kname = g_social_sync_fix ? social_logic::social_kind_name(key) : "";
             if (g_social_sync_fix && *kname) {
-                std::string msg = std::string("Answer it: ") + kname;
+                std::string msg = std::string(i18n::tr("Answer it: ")) + i18n::tr(kname);
                 if (n > 1)
                     msg += " (" + std::to_string(i + 1) + "/" + std::to_string(n) + ")";
                 C.feed(msg);
             } else if (n > 1) {
-                C.feed("Answer it: " + std::to_string(i + 1) + "/" + std::to_string(n));
+                C.feed(std::string(i18n::tr("Answer it: ")) + std::to_string(i + 1) + "/" + std::to_string(n));
             }
         }
         return;
@@ -2682,9 +2691,14 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             } else {
                 game::dna_add_raw(dna);
             }
-            if (C.feed)
-                C.feed(std::string(outcome == 6 ? "A species became our ally" : "A goal was reached") + ": +" +
-                       std::to_string((int)(dna + 0.5f)) + " DNA");
+            if (C.feed) {
+                char b[200];
+                snprintf(b, sizeof b,
+                         outcome == 6 ? i18n::tr("A species became our ally: +%d DNA")
+                                      : i18n::tr("A goal was reached: +%d DNA"),
+                         (int)(dna + 0.5f));
+                C.feed(b);
+            }
         }
         return;
     }
@@ -2696,8 +2710,11 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 meter_task(0, id, 0, px ? rounds_needed(px) : 3);
             }
             meter_task(1, id, std::min(1.f, (float)done / needed));
-            if (done < needed && C.feed)
-                C.feed("Impressing: " + std::to_string(100 * done / needed) + "%");
+            if (done < needed && C.feed) {
+                char b[128];
+                snprintf(b, sizeof b, i18n::tr("Impressing: %d%%"), 100 * done / needed);
+                C.feed(b);
+            }
         }
         return;
     }

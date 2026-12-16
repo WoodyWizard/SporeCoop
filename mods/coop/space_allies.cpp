@@ -28,6 +28,7 @@
 #include <set>
 
 #include "call_guard.h"
+#include "i18n.h"
 #include "creations.h"
 #include "designs.h"
 #include "game.h"
@@ -2201,7 +2202,7 @@ static std::vector<spaceext::Row> rows()
                 }
                 std::string e = spacecoop::travel(star);
                 if (!e.empty())
-                    spaceext::notice("can't fly: " + e);
+                    spaceext::notice(std::string(i18n::tr("can't fly: ")) + i18n::tr(e.c_str()));
             };
         }
         v.push_back(std::move(r));
@@ -2222,7 +2223,7 @@ static std::vector<spaceext::Row> rows()
                         }
                         std::string e = spacecoop::travel(star);
                         if (!e.empty())
-                            spaceext::notice("can't fly: " + e);
+                            spaceext::notice(std::string(i18n::tr("can't fly: ")) + i18n::tr(e.c_str()));
                     };
                     v.push_back(std::move(q));
                 }

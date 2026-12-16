@@ -15,6 +15,7 @@
 #include "creations.h"
 #include "fixes.h"
 #include "game.h"
+#include "i18n.h"
 #include "lifecycle.h"
 #include "modes.h"
 #include "rivals.h"
@@ -270,8 +271,12 @@ static void apply_outfit(void*)
     g_out_applied++;
     H->log(M, SK_INFO, "designs: the tribe wears the host's outfit %08X (here %08X), %u members rebuilt (BUG-1156)",
            g_out.host.instance, k.instance, n);
-    coop_core::feed(tribe_rivals_on() ? (host_name() + "'s tribe wears a new outfit")
-                                      : ("your tribe wears " + host_name() + "'s new outfit"));
+    char ob[200];
+    snprintf(ob, sizeof ob,
+             tribe_rivals_on() ? i18n::tr("%s's tribe wears a new outfit")
+                               : i18n::tr("your tribe wears %s's new outfit"),
+             host_name().c_str());
+    coop_core::feed(ob);
 }
 
 int outfit_sync(const std::vector<Val>& want, bool apply)
@@ -763,12 +768,19 @@ int civ_sync(const std::vector<Val>& want, bool apply)
             g_civ_own_back++;
             if (now - g_own_told_at > 10.0) {
                 g_own_told_at = now;
-                coop_core::feed("the civilization's designs are shared: yours went back to " + host_name() + "'s");
+                char b[220];
+                snprintf(b, sizeof b, i18n::tr("the civilization's designs are shared: yours went back to %s's"),
+                         host_name().c_str());
+                coop_core::feed(b);
             }
         } else if (!own && !line && now - g_told_at > 20.0) {
             g_told_at = now;
-            coop_core::feed(riv ? (host_name() + "'s nation has new designs")
-                                : ("your civilization has " + host_name() + "'s new designs"));
+            char b[200];
+            snprintf(b, sizeof b,
+                     riv ? i18n::tr("%s's nation has new designs")
+                         : i18n::tr("your civilization has %s's new designs"),
+                     host_name().c_str());
+            coop_core::feed(b);
         }
     }
     return n;
@@ -931,7 +943,7 @@ void tick(double now)
     if (g_own_offline_fix && (!is_guest() || species::own_waiting())) { // BUG-1298: no session (or no answer yet)
         if (!g_oo_held && !is_guest()) {
             H->log(M, SK_INFO, "designs: our outfit %08X is kept for the next session (BUG-1298)", g_oo_result.instance);
-            coop_core::feed("your new outfit is kept: your members wear it when you join again");
+            coop_core::feed(i18n::tr("your new outfit is kept: your members wear it when you join again"));
         }
         g_oo_held = true;
         g_oo_result_at = now; // (its 30 s count from the session's answer)
@@ -942,14 +954,14 @@ void tick(double now)
         g_oo_set++;
         H->log(M, SK_INFO, "designs: our tribe outfit is %08X: every game dresses our members in it (BUG-1272)",
                g_oo_result.instance);
-        coop_core::feed("your tribe members wear your new outfit (on every game)");
+        coop_core::feed(i18n::tr("your tribe members wear your new outfit (on every game)"));
         if (g_own_offline_fix)
             g_oo_sent = g_oo_result;
         g_oo_result = {};
     } else if (now - g_oo_result_at > 30.0 || !is_guest()) { // (its records not readable here: the editor's file)
         g_oo_set_failed++;
         H->log(M, SK_WARN, "designs: our outfit %08X could not be shared (BUG-1272)", g_oo_result.instance);
-        coop_core::feed("your new outfit could not be shared: your members keep their look");
+        coop_core::feed(i18n::tr("your new outfit could not be shared: your members keep their look"));
         g_oo_result = {};
     }
 }

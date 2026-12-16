@@ -1453,9 +1453,9 @@ int main()
         CHECK(spam.step(true, 157.0, &capped));
         CHECK(!spam.step(true, 165.0, &capped) && capped);
 
-        // GD-68: Tribe/Civ editor note clarifies what carries over
+        // GD-68 & BUG-1858: Tribe uses Tribal Outfitter note, Civ clarifies city captures
         Edge ed{State::None, State::Editor, 0};
-        CHECK(note(ed, "Host", Act::Local, 2).find("village/city captures") != std::string::npos);
+        CHECK(note(ed, "Host", Act::Local, 2).find("Tribal Outfitter") != std::string::npos);
         CHECK(note(ed, "Host", Act::Local, 3).find("village/city captures") != std::string::npos);
         CHECK(note(ed, "Host", Act::Local, 1).find("play on alone until Host is back") != std::string::npos);
     }
