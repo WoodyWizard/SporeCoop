@@ -107,7 +107,7 @@ constexpr float kEggRelevanceTribe = 400.f;
 constexpr double kSnapInterval = 1.0, kStale = 3.5;
 
 static uintptr_t a_NounGet, a_CreateInstance, a_DestroyInstance, a_SetState, a_Snap, a_Surface, a_PlanetGet, a_PostStim,
-    a_RelMgrGet, a_RelEvent;
+    a_RelMgrGet, a_RelEvent, a_GoalMgrGet, a_GoalFind;
 
 // BUG-1652 / BUG-1685: cEgg::SetState hook blocks Host from eating Neutral/Allied Guest home-nest eggs in Rivals
 // and blocks eating eggs while knocked out.
@@ -166,8 +166,56 @@ static bool g_in_join_nest = false;
 CALL_GUARD("nest.join_nest", g_in_join_nest);
 static bool g_in_local_migrate = false;
 CALL_GUARD("nest.local_migrate", g_in_local_migrate);
+static float g_pending_migrate_dna = 0.f;
+static double g_pending_migrate_dna_until = 0.0;
 bool in_relayed_migrate() { return g_in_join_nest; }
 bool in_local_migrate() { return g_in_local_migrate; }
+bool consume_migrate_dna(float delta)
+{
+    if (!(g_pending_migrate_dna > 0.f) || !std::isfinite(delta))
+        return false;
+    double now = H ? H->time_seconds() : 0.0;
+    if (now > g_pending_migrate_dna_until) {
+        g_pending_migrate_dna = 0.f;
+        return false;
+    }
+    if (std::fabs(delta - g_pending_migrate_dna) < 0.5f) {
+        g_pending_migrate_dna = 0.f;
+        return true;
+    }
+    return false;
+}
+
+static float active_migration_goal_dna()
+{
+    if (!a_GoalMgrGet || !a_GoalFind)
+        return 0.f;
+    void* gm = cdecl_call<void*>(a_GoalMgrGet);
+    if (!gm)
+        return 0.f;
+    constexpr struct {
+        uint32_t id;
+        float fallback;
+    } kMigGoals[] = {{0x3A5E2B34u, 25.f}, {0x051BC3D0u, 50.f}};
+    for (const auto& mg : kMigGoals) {
+        void* goal = thiscall<void*>(a_GoalFind, gm, mg.id);
+        if (!goal || !skg::readable(goal, 4))
+            continue;
+        void* vt = *(void**)goal;
+        if (!vt || !skg::readable((const uint8_t*)vt + 0x60, 4))
+            continue;
+        int state = vcall<int>(goal, 0x60 / 4);
+        if (state == 5) // already completed
+            continue;
+        if (skg::readable((const uint8_t*)goal + 0x84, 4)) {
+            float d = field<float>(goal, 0x84);
+            if (std::isfinite(d) && d > 0.f && d <= 500.f)
+                return d;
+        }
+        return mg.fallback;
+    }
+    return 0.f;
+}
 
 static void send_migrate(const net::Vec3& pos, int except = -1, float dna_awarded = 0.f)
 {
@@ -207,6 +255,7 @@ static bool SK_CDECL h_JoinNestHerd(void* nestObj)
     // BUG-1713 (CRE-14) / BUG-1847: scope Host's own nest migration (+25/+50 DNA) with actor::Scope(0)
     // and nest::in_local_migrate() so dna.cpp skips 1/N dna_pace_gain and reports actual awarded DNA.
     const float dna_before = game::in_creature_stage() ? game::dna() : 0.f;
+    const float goal_dna = (!g_in_join_nest && game::in_creature_stage()) ? active_migration_goal_dna() : 0.f;
     bool ok = false;
     if (!g_in_join_nest) {
         callguard::Hold local_mig(g_in_local_migrate);
@@ -220,11 +269,17 @@ static bool SK_CDECL h_JoinNestHerd(void* nestObj)
         ok = o_JoinNestHerd(nestObj);
     }
     const float dna_after = game::in_creature_stage() ? game::dna() : dna_before;
-    const float dna_awarded =
+    const float dna_delta =
         (ok && !g_in_join_nest && std::isfinite(dna_after) && std::isfinite(dna_before) &&
          dna_after > dna_before + 0.5f && dna_after - dna_before <= 500.f)
             ? (dna_after - dna_before)
             : 0.f;
+    const float dna_awarded = (ok && !g_in_join_nest) ? std::max(dna_delta, goal_dna) : 0.f;
+    if (dna_awarded > 0.f && dna_delta <= 0.5f && H) {
+        // cGoal::GrantDna fires asynchronously after CRG_ClaimNest ends (~10-25 s later).
+        g_pending_migrate_dna = dna_awarded;
+        g_pending_migrate_dna_until = H->time_seconds() + 45.0;
+    }
     if (ok && !g_in_join_nest && nestObj && game::in_creature_stage() && !creature_rivals::active() &&
         (is_host() || is_guest())) {
         net::Vec3 pos{};
@@ -1038,6 +1093,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             // BUG-1772 (EARLY-06) / BUG-1847: wrap Host relayed migration in actor::Scope(0) so side effects stay Host-owned;
             // on Guest in own_progress::active(), if local o_JoinNestHerd awards 0 DNA (goal not yet registered), credit dna_awarded once.
             const float dna_before = game::dna();
+            const float host_goal_dna = is_host() ? active_migration_goal_dna() : 0.f;
             if (is_host()) {
                 actor::Scope act(0);
                 o_JoinNestHerd(nestObj);
@@ -1045,6 +1101,13 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 o_JoinNestHerd(nestObj);
             }
             const float dna_after = game::dna();
+            if (is_host() && H) {
+                const float mig_dna = std::max(dna_awarded, host_goal_dna);
+                if (mig_dna > 0.f && dna_after <= dna_before + 0.5f) {
+                    g_pending_migrate_dna = mig_dna;
+                    g_pending_migrate_dna_until = H->time_seconds() + 45.0;
+                }
+            }
             if (is_guest() && own_progress::active() && dna_awarded > 0.f &&
                 std::isfinite(dna_before) && std::isfinite(dna_after) && dna_after <= dna_before + 0.5f) {
                 game::dna_add_raw(dna_awarded);
@@ -1136,6 +1199,8 @@ static void reset_nest_caches()
     g_still.clear();
     g_sent_eggs.clear();
     g_mate_reply_fx.clear();
+    g_pending_migrate_dna = 0.f;
+    g_pending_migrate_dna_until = 0.0;
     g_last_mate_call_tx = -100.0;
     for (double& t : g_mate_call_rx)
         t = 0.0;
@@ -1455,6 +1520,8 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
     a_PostStim = H->sym("SporeCoop::BT_PostStimulus");
     a_RelMgrGet = H->sym("Simulator::cSpeciesRelationshipManager::Get");
     a_RelEvent = H->sym("Simulator::cSpeciesRelationshipManager::ApplyEvent");
+    a_GoalMgrGet = H->sym("SporeCoop::CreatureGoalManager_Get");
+    a_GoalFind = H->sym("SporeCoop::GoalManager_FindGoal");
     if (a_SetState)
         H->hook_create(M, (void*)a_SetState, (void*)h_SetState, (void**)&o_SetState);
     if (uintptr_t a = H->sym("SporeCoop::CreatureGame_JoinNestHerd"))

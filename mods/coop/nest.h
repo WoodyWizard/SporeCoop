@@ -26,6 +26,7 @@ void on_session_end();
 void on_world_change();
 bool in_relayed_migrate(); // BUG-1772 (EARLY-06): true while applying relayed Together nest migration
 bool in_local_migrate();   // BUG-1847: true while running local JoinNestHerd (skip 1/N dna_pace cut on +25/+50 milestone)
+bool consume_migrate_dna(float delta); // BUG-1847: matches deferred cGoal::GrantDna (+25/+50) arriving after CRG_ClaimNest
 std::string status();
 
 } // namespace nest

@@ -177,20 +177,17 @@ def main():
     time.sleep(5)
     ck(wait(lambda: migration(guest) == 2, 30), f'the guest\'s game has the same migration (state {migration(guest)})')
 
-    # 3. the host claims the new nest, then the guest arrives there
+    # 3. the guest arrives at the new nest first so its own game claims it and plays CRG_ClaimNest
+    # (BUG-0256: tests npc.cinedefer on the guest's cinematic; BUG-1659: kKindMigrate syncs the herd to the host too;
+    # BUG-1847: full +25/+50 migration DNA milestone without 1/N pace cut).
     hh, hpos = new_nest(host)
     gh, gpos = new_nest(guest)
     ck(hpos and gpos and max(abs(a - b) for a, b in zip(hpos, gpos)) < 1, f'the same new nest on both {hpos} {gpos}')
     if not (hpos and gpos):
         return ck.result()
-    print('  ', host.call('coop.npc gopos %.2f %.2f %.2f' % (hpos[0] + 2, hpos[1], hpos[2] + 2))['out'])
-    ck(wait(lambda: cinematic(host) == CINE_CLAIM, 15, 0.5), 'the host claims the new nest (CRG_ClaimNest)')
-    ck(confirm_captions(host, CINE_CLAIM), 'the host confirmed "You have claimed this nest"')
-    ck(wait(lambda: avatar_herd(host) == hh, 10), 'the host\'s creature lives in the new nest\'s herd')
-    time.sleep(3)
     print('  ', guest.call('coop.npc gopos %.2f %.2f %.2f' % (gpos[0] - 2, gpos[1], gpos[2] + 2))['out'])
     claimed = wait(lambda: cinematic(guest) == CINE_CLAIM, 15, 0.25)
-    ck(claimed, 'the guest\'s game claims the nest too (CRG_ClaimNest)')
+    ck(claimed, 'the guest\'s game claims the nest (CRG_ClaimNest)')
     time.sleep(4)  # its actors are placed right after the start
     exc = guest.call('exc')['out'].splitlines()
     ck('total faults: 0' in exc[0], f'no fault on the guest while its cinematic places the family ({exc[0]}: '
@@ -201,6 +198,7 @@ def main():
         ck(st and int(st.group(1)) >= 1, 'creatures the guest removed during the cinematic waited for its end')
     confirm_captions(guest, CINE_CLAIM)
     ck(wait(lambda: avatar_herd(guest) == gh, 10), 'the guest\'s creature lives in the new nest\'s herd')
+    ck(wait(lambda: avatar_herd(host) == hh, 15), 'the host\'s creature lives in the new nest\'s herd (synced)')
     if not without_fix:
         st = wait(lambda: re.search(r'pending=0\b', guest.call('coop.npc')['out']), 10)
         ck(st, 'after the cinematic they are gone (' + guest.call('coop.npc')['out'].splitlines()[-1].strip() + ')')

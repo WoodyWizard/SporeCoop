@@ -269,7 +269,8 @@ bool on_dna(float& delta)
     }
     if (social::goal_dna(delta))
         return false; // a goal card's reward: the host pays it into the shared pool once
-    const bool local_migrate = nest::in_local_migrate(); // BUG-1847: never cut +25/+50 migration milestone by 1/N
+    const bool local_migrate =
+        nest::in_local_migrate() || nest::consume_migrate_dna(delta); // BUG-1847: never cut +25/+50 migration milestone by 1/N
     if (g == dna_route::Gain::Local) {
         if (g_sess.role() == net::Role::Host && delta > 0 && g_mode == modes::kCreature && !local_migrate) {
             if (own_dna_on()) {
