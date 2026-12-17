@@ -66,6 +66,12 @@
 > Need step-by-step screenshots, Linux instructions, or help finding Steam's `Spore 24720` folder?
 > See **[docs/INSTALL.md](docs/INSTALL.md)**.
 
+> [!IMPORTANT]
+> **Windows Defender / Antivirus / VirusTotal warnings are false positives.**
+> SporeCoop is an unsigned, 100% open-source game mod that uses a `steam_api.dll` proxy loader, runtime function hooks (MinHook), and UDP networking - the exact patterns generic antivirus heuristics flag.
+> Every release is compiled automatically from this repository by [GitHub Actions](https://github.com/WoodyWizard/SporeCoop/actions) (never uploaded by hand) with `SHA256SUMS.txt` and signed build provenance (`gh attestation verify <file> --repo WoodyWizard/SporeCoop`). You can inspect the code, build from source yourself, or install via the `.zip` + plain-text `install.bat`.
+> Full explanation & verification guide: **[docs/INSTALL.md#install-antivirus](docs/INSTALL.md#install-antivirus)** · **[SECURITY.md](SECURITY.md)**.
+
 ---
 
 ## What's new in 0.8.8

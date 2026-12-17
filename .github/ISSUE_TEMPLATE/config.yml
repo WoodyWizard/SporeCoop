@@ -1,5 +1,8 @@
 blank_issues_enabled: true
 contact_links:
+  - name: Antivirus / Windows Defender / VirusTotal warning (False Positive)
+    url: https://github.com/WoodyWizard/SporeCoop/blob/main/docs/INSTALL.md#install-antivirus
+    about: Why antiviruses flag unsigned mods (steam_api.dll proxy, MinHook, UDP) and how to verify GitHub Actions builds or build from source.
   - name: SporeCoop Discord
     url: https://discord.gg/7Yre7u4b8x
     about: Questions, finding players, help with the setup, ideas.
