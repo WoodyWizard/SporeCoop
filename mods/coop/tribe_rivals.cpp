@@ -1929,11 +1929,16 @@ static double g_last_pack_pet_q = 0.0;
 static bool g_guest_persp_queued = false;
 static bool g_guest_sp_sync_queued = false;
 static bool g_guest_hut_sync_queued = false;
+static bool g_guest_hut_sync_dirty = false;
 
 static bool stage_settled(double now)
 {
-    if (world::cinematic_playing())
+    // BUG-1867: Hold g_stage_entered_at at `now` while the intro cinematic is playing so the 2.0 s settle window
+    // runs AFTER the cinematic finishes instead of expiring during the ~10-15 s intro.
+    if (world::cinematic_playing()) {
+        g_stage_entered_at = now;
         return false;
+    }
     if (g_stage_entered_at < 0.0 || now - g_stage_entered_at < kTribeStageSettleSec)
         return false;
     return true;
@@ -1953,12 +1958,13 @@ LIFECYCLE_STATE(
         g_guest_persp_queued = false;
         g_guest_sp_sync_queued = false;
         g_guest_hut_sync_queued = false;
+        g_guest_hut_sync_dirty = false;
     },
     []() -> size_t {
         return (g_minimap_rebuild_queued ? 1 : 0) + (g_persp_ui_queued ? 1 : 0) +
                (g_host_assign_queued ? 1 : 0) + (g_pack_pets_queued ? 1 : 0) +
                (g_guest_persp_queued ? 1 : 0) + (g_guest_sp_sync_queued ? 1 : 0) +
-               (g_guest_hut_sync_queued ? 1 : 0);
+               (g_guest_hut_sync_queued ? 1 : 0) + (g_guest_hut_sync_dirty ? 1 : 0);
     });
 
 static void clear_tribe_selection(void* t)
@@ -2158,8 +2164,13 @@ static void queue_guest_sync_species()
 static void guest_hut_sync_task(void*)
 {
     g_guest_hut_sync_queued = false;
-    if (!active() || !is_guest() || world::cinematic_playing())
+    if (!active() || !is_guest())
         return;
+    if (world::cinematic_playing() || world::save_busy()) {
+        g_guest_hut_sync_dirty = true; // BUG-1867: retry from tick() once settled and not saving
+        return;
+    }
+    g_guest_hut_sync_dirty = false;
     if (void* mt = tribe_of_player(my_id()))
         sync_tribe_hut_tier(mt, my_id(), g_guest_subjugated, true, g_guest_npc_rels_rx);
 }
@@ -2809,9 +2820,13 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                 *(float*)((uint8_t*)cp + 0x10F4) = (float)std::max(1, g_last_win_needed);
             }
         }
-        // BUG-1620 / EXP-02 / BUG-1851: Sync guest's own tribe hut tier (+0x38) and HUD cap (+0x10) outside Present().
-        if (my_t)
-            queue_guest_hut_sync();
+        // BUG-1620 / EXP-02 / BUG-1851 / BUG-1867: Gate guest hut tier sync on stage_settled() + !save_busy().
+        if (my_t) {
+            if (stage_settled(H ? H->time_seconds() : 0.0) && !world::save_busy())
+                queue_guest_hut_sync();
+            else
+                g_guest_hut_sync_dirty = true;
+        }
         return;
     }
     if (subkind == SK_GIFT && is_host() && from != 0) {
@@ -4407,12 +4422,10 @@ void tick(double now)
     if (uint32_t w = modes::current_world())
         g_rivals_world = w;
     uint32_t ep = game::stage_epoch(modes::kTribe);
-    if (ep != g_stage_epoch || g_stage_entered_at < 0.0) {
-        g_stage_epoch = ep;
-        g_stage_entered_at = now;
-    }
+    const bool settled =
+        update_tribe_stage_settle(now, world::cinematic_playing(), ep, g_stage_epoch, g_stage_entered_at,
+                                  kTribeStageSettleSec);
     store_load_if_opened();
-    const bool settled = stage_settled(now);
 
     if (is_host()) {
         // BUG-1719 / BUG-1717: Top-of-tick safety reset for conquer hint and away food visit budget.
@@ -4470,6 +4483,10 @@ void tick(double now)
         }
         if (wipe_recovery_active())
             ensure_baby_button_unlocked();
+        if (settled && g_guest_hut_sync_dirty && !world::save_busy()) {
+            g_guest_hut_sync_dirty = false;
+            queue_guest_hut_sync();
+        }
         if (settled && g_swapped && now - g_last_guest_pvp_rel >= 1.0) {
             g_last_guest_pvp_rel = now;
             sync_pvp_native_relations();

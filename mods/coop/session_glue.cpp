@@ -1292,9 +1292,10 @@ void setup_callbacks()
                 constexpr uint8_t kDnaAddUnpaced = 3; // matches dna.cpp
                 if (d > 300.f)
                     d = 300.f;
+                // BUG-1868: also keep full wallet DNA in Own Wallet mode while Host is in Editor/Load (Add::Owe);
+                // host_away_tick paces only the shared evolution_bar via dna_apply_own_wallet_gain when paying g_dna_owed.
                 const bool unpaced_own_wallet =
-                    own_dna_on() && g_mode == modes::kCreature &&
-                    (flags == kDnaAddUnpaced || flags == kDnaAddSoloAway);
+                    own_dna_on() && (flags == kDnaAddUnpaced || flags == kDnaAddSoloAway);
                 const float bar_step = unpaced_own_wallet
                                            ? dna_pace_gain(d)
                                            : (flags == kDnaAddSoloAway ? dna_pace_gain(d) : d);

@@ -351,13 +351,13 @@ static void SK_THISCALL h_SummonUpdate(void* ev, uint32_t a)
     g_flock_updates++;
 }
 
-// BUG-1710 (CRE-15): DramaManager_IsMateCandidate (0x00D4B2A0) must never pick a partner's puppet as mpMate
-// (prevents mating softlock if avatar_herd fallback ever places a puppet in avatar_herd).
+// BUG-1710 (CRE-15) / BUG-1860: DramaManager_IsMateCandidate (0x00D4B2A0) must never pick a partner's
+// player puppet as mpMate, while still allowing NPC nestmate proxies on Guest (which also have is_puppet == true).
 using IsMateCand_t = bool(SK_THISCALL*)(void*, void*);
 static IsMateCand_t o_IsMateCand;
 static bool SK_THISCALL h_IsMateCand(void* mgr, void* c)
 {
-    if (c && game::is_puppet(c))
+    if (c && game::is_puppet(c) && !npc::is_proxy(c))
         return false;
     return o_IsMateCand(mgr, c);
 }
@@ -421,7 +421,9 @@ bool summon_for(void* puppet, uint8_t owner)
     if (!real)
         return false;
     std::set<void*> prev_pack;
-    if (isolate_flock) {
+    // BUG-1861: track newly spawned flock members in BOTH Together and Rivals so they get transient follower
+    // ownership (separate from permanent g_pack_owners) and never leak onto Host's HUD or follow Host's avatar.
+    if (owner >= 1 && owner < 8) {
         game::for_each_object(
             [](void* o, uint32_t noun, void* u) {
                 if (noun == 0x18EB45Eu && game::pack_member(o))
@@ -452,10 +454,10 @@ bool summon_for(void* puppet, uint8_t owner)
     av = puppet;
     {
         callguard::Hold in_summon_for(g_in_summon_for);
-        if (isolate_flock && owner >= 1 && owner < 8)
+        if (owner >= 1 && owner < 8)
             npc::set_summon_flock_owner(owner);
         skg::thiscall<void>(a_StartKind, mgr, 8, 0);
-        if (isolate_flock && owner >= 1 && owner < 8)
+        if (owner >= 1 && owner < 8)
             npc::set_summon_flock_owner(0);
     }
     av = real;
@@ -464,35 +466,36 @@ bool summon_for(void* puppet, uint8_t owner)
     if (game::lend_ledger_on() && own > 0)
         game::swap_close(mark, own);
     bool ok = g_started[8] != before;
+    int detached = 0, assigned = 0;
+    if (ok && owner >= 1 && owner < 8) {
+        struct FlockAddedCtx {
+            const std::set<void*>* prev;
+            std::vector<void*> added;
+        } dctx{&prev_pack, {}};
+        game::for_each_object(
+            [](void* o, uint32_t noun, void* u) {
+                auto* ctx = (FlockAddedCtx*)u;
+                if (noun == 0x18EB45Eu && game::pack_member(o) && !ctx->prev->count(o))
+                    ctx->added.push_back(o);
+                return true;
+            },
+            &dctx);
+        void* posse = (isolate_flock && a_PosseGet) ? skg::cdecl_call<void*>(a_PosseGet) : nullptr;
+        for (void* c : dctx.added) {
+            if (npc::register_guest_flock_member(c, owner))
+                assigned++;
+            // BUG-1698 / BUG-1861: in Creature Rivals, detach from Host's native mPosseMembers while keeping
+            // transient Summon Flock follower ownership in npc.cpp so the flock still follows & defends Guest.
+            if (isolate_flock && posse && a_PosseRemove) {
+                skg::thiscall<void>(a_PosseRemove, posse, c, (uint32_t)0, (uint32_t)0);
+                detached++;
+            }
+        }
+    }
     if (isolate_flock) {
         g_rivals_flock_isolated++;
-        int detached = 0, assigned = 0;
-        if (ok) {
-            void* posse = skg::cdecl_call<void*>(a_PosseGet);
-            if (posse) {
-                struct DetachCtx {
-                    const std::set<void*>* prev;
-                    std::vector<void*> added;
-                } dctx{&prev_pack, {}};
-                game::for_each_object(
-                    [](void* o, uint32_t noun, void* u) {
-                        auto* ctx = (DetachCtx*)u;
-                        if (noun == 0x18EB45Eu && game::pack_member(o) && !ctx->prev->count(o))
-                            ctx->added.push_back(o);
-                        return true;
-                    },
-                    &dctx);
-                // BUG-1698: Always detach rival guest Summon Flock members from Host's native mPosseMembers
-                // so a rival Guest's Summon Flock never steals Host's own pack slots. Keep g_flock_owners
-                // so the drama event still targets Guest's puppet.
-                for (void* c : dctx.added) {
-                    skg::thiscall<void>(a_PosseRemove, posse, c, (uint32_t)0, (uint32_t)0);
-                    detached++;
-                }
-            }
-            if (g_last_event[8])
-                g_flock_owners[g_last_event[8]] = {game::live_ref(puppet, 0x18EB45Eu), owner};
-        }
+        if (ok && g_last_event[8])
+            g_flock_owners[g_last_event[8]] = {game::live_ref(puppet, 0x18EB45Eu), owner};
         H->log(M, SK_INFO,
                "drama: rival guest %u Summon Flock for puppet %p: %s (assigned=%d detached=%d, rivals.drama_isolate)",
                (unsigned)owner, puppet, ok ? "started" : "none idle", assigned, detached);
@@ -502,7 +505,8 @@ bool summon_for(void* puppet, uint8_t owner)
     if (ok && g_last_event[8]) {
         g_flock_owners[g_last_event[8]] = {game::live_ref(puppet, 0x18EB45Eu), owner};
     }
-    H->log(M, SK_INFO, "drama: summon event for a partner's creature: %s", ok ? "started" : "none idle");
+    H->log(M, SK_INFO, "drama: summon event for a partner's creature: %s (assigned=%d)", ok ? "started" : "none idle",
+           assigned);
     return ok;
 }
 

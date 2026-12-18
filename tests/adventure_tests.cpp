@@ -1329,15 +1329,23 @@ static void test_v0882_bug1816_ga_play_design()
         CHECK(rs.tick(71.1, 2.5f) == GuestRespawnState::Event::RevivedByTeammate);
         CHECK(rs.lives_remaining == 3u);
 
-        // Exhausting remaining shared lives triggers OutOfLives when pool reaches 0
-        rs.reset(2u);
-        CHECK(rs.on_lethal_hit(100.0, pos));
-        CHECK(rs.tick(105.0, 50.f) == GuestRespawnState::Event::RespawnAtSpawn);
-        CHECK(rs.lives_remaining == 1u);
-        CHECK(rs.on_lethal_hit(110.0, pos));
-        CHECK(rs.tick(115.0, 50.f) == GuestRespawnState::Event::OutOfLives);
+        // BUG-1871: All 4 default shared lives are usable (4->3, 3->2, 2->1, 1->0 all respawn; 5th fails).
+        rs.reset(GuestRespawnState::kDefaultLives);
+        for (int i = 0; i < 4; i++) {
+            double t0 = 100.0 + i * 20.0;
+            CHECK(rs.on_lethal_hit(t0, pos));
+            CHECK(rs.tick(t0 + GuestRespawnState::kRespawnDelaySec, 50.f) == GuestRespawnState::Event::RespawnAtSpawn);
+            CHECK(rs.lives_remaining == (uint8_t)(3 - i));
+        }
         CHECK(rs.lives_remaining == 0u);
-        CHECK(!rs.on_lethal_hit(120.0, pos)); // cannot enter downed state at 0 lives
+        CHECK(!rs.on_lethal_hit(200.0, pos)); // 5th death cannot enter downed state at 0 lives
+
+        // If lives drop to 0 externally while downed (teammate took last life), auto-respawn fires OutOfLives.
+        rs.reset(1u);
+        CHECK(rs.on_lethal_hit(300.0, pos));
+        rs.lives_remaining = 0u;
+        CHECK(rs.tick(305.0, 50.f) == GuestRespawnState::Event::OutOfLives);
+        CHECK(rs.lives_remaining == 0u);
         rs.reset();
         CHECK(rs.lives_remaining == GuestRespawnState::kDefaultLives);
     }
@@ -1366,12 +1374,23 @@ static void test_v0882_bug1816_ga_play_design()
         pl.set_downed(0, false);
         CHECK(!pl.all_downed() && !pl.should_fail_mission());
 
-        // Consuming all 4 shared lives triggers mission fail even when standing
-        CHECK(pl.consume_life()); // 3
-        CHECK(pl.consume_life()); // 2
-        CHECK(pl.consume_life()); // 1
-        CHECK(!pl.consume_life()); // 0
-        CHECK(pl.should_fail_mission());
+        // BUG-1871: All 4 shared lives (4->3->2->1->0) succeed; standing captains at 0 lives do NOT fail!
+        // Only a 5th consume_life() attempt at 0 lives (or all_downed() at 0 lives) fails the mission.
+        CHECK(pl.consume_life() && pl.lives_remaining == 3u && !pl.should_fail_mission()); // 4 -> 3
+        CHECK(pl.consume_life() && pl.lives_remaining == 2u && !pl.should_fail_mission()); // 3 -> 2
+        CHECK(pl.consume_life() && pl.lives_remaining == 1u && !pl.should_fail_mission()); // 2 -> 1
+        CHECK(pl.consume_life() && pl.lives_remaining == 0u && !pl.should_fail_mission()); // 1 -> 0 (still standing!)
+        CHECK(!pl.consume_life() && pl.lives_remaining == 0u && pl.should_fail_mission()); // 5th attempt fails!
+
+        // Standing alive at 0 lives fails only when all captains go down
+        pl.reset(0u);
+        pl.set_active(0, true);
+        pl.set_active(1, true);
+        CHECK(!pl.should_fail_mission());
+        pl.set_downed(0, true);
+        CHECK(!pl.should_fail_mission());
+        pl.set_downed(1, true);
+        CHECK(pl.all_downed() && pl.should_fail_mission());
 
         // Leaving peer clears active + downed bits
         pl.reset();

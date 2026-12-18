@@ -961,13 +961,21 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
     tw::Head h;
     if (!h.read(peek))
         return;
-    // GD-19 (BUG-1814): Track per-colony K_SELL demand globally across all players so multiple sellers
-    // cannot bypass kDemand on the same colony planet.
+    // GD-19 (BUG-1814 / BUG-1869): Track per-colony K_SELL demand globally across all players so multiple
+    // sellers cannot bypass kDemand, and reconcile K_SELL_ACK on third-party observers so failed/partial
+    // sales undo the unfilled demand (n - got) rather than locking third parties out of selling spice.
     if (kind == K_SELL && h.to != spaceext::my_id() && !spaceext::rivals()) {
         net::Reader sp = r;
         tw::Sell sm;
         if (sm.read(sp) && sm.n > 0 && H)
-            note_demand(sm.planet, sm.n, H->time_seconds());
+            g_demand.note_observed_sell(origin, sm.to, sm.id, sm.planet, sm.n, H->time_seconds(), kDemandWindow);
+        return;
+    }
+    if (kind == K_SELL_ACK && h.to != spaceext::my_id() && !spaceext::rivals()) {
+        net::Reader sp = r;
+        tw::SellAck sa;
+        if (sa.read(sp))
+            g_demand.reconcile_observed_ack(origin, sa.to, sa.id, sa.got);
         return;
     }
     if (h.to != spaceext::my_id())
@@ -2057,6 +2065,7 @@ static void on_session_end()
     }
     g_offers.clear();
     g_pending_trade.clear();
+    g_demand.clear_observed();
     g_sel_to = 0xFF;
     inv_session_end();
 }

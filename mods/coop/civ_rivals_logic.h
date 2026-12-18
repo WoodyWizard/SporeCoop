@@ -965,16 +965,17 @@ struct PlayerNation {
 
 inline bool is_global_superweapon(int sw_type)
 {
-    // Spore Civ global superweapons (docs/re/civ.md section F): 2=ICBM, 5=Fanatical Frenzy, 8=Global Merger
+    // Spore Civ global superweapons (docs/re/civ.md section F): 2=ICBM, 5=Fanatical Uprising, 8=Global Merger
     return sw_type == 2 || sw_type == 5 || sw_type == 8;
 }
 
-// GD-36: hostile targeted Civ superweapons that must stay blocked within kCapitalSwProtectRadius of a rival capital.
-// Utility / buff / friendly superweapons (3=Healing Aura, 9=Static Bomb, 10=Invulnerability, 11=Diplo Dervish)
-// remain usable everywhere.
+// GD-36 / BUG-1870: hostile targeted Civ superweapons that must stay blocked within kCapitalSwProtectRadius of a
+// rival capital (including 9=Static Bomb, 0x01469290, an offensive disable weapon immobilizing enemy turrets,
+// buildings, and vehicles). Friendly utility/buff superweapons (3=Healing Aura, 10=Invulnerability,
+// 11=Diplo Dervish) remain usable everywhere.
 inline bool is_hostile_targeted_superweapon(int sw_type)
 {
-    return sw_type == 0 || sw_type == 1 || sw_type == 4 || sw_type == 6 || sw_type == 7;
+    return sw_type == 0 || sw_type == 1 || sw_type == 4 || sw_type == 6 || sw_type == 7 || sw_type == 9;
 }
 
 // BUG-1780 (CIV-03): Reject targeted superweapons (not 2/5/8) with near-zero target vectors (< 1.0f len^2)
@@ -1033,7 +1034,7 @@ inline bool city_capture_blocked(uint8_t attacker_pid, uint8_t defender_pid, boo
 }
 
 // Superweapon targeting gate (GD-36):
-// - Global superweapons (2=ICBM, 5=Fanatical Frenzy, 8=Global Merger) are allowed to launch globally
+// - Global superweapons (2=ICBM, 5=Fanatical Uprising, 8=Global Merger) are allowed to launch globally
 //   (!has_target or zero target vector); player capitals and non-War rival cities are exempt inside
 //   capture/convert/damage hooks instead of blocking the entire button.
 // - The 120m rival-capital proximity guard applies strictly to HOSTILE targeted superweapons

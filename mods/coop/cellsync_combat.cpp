@@ -1170,20 +1170,26 @@ void SK_CDECL h_ExecInter(uint32_t* in, float dt)
         in[2] = k;
         return;
     }
-    // BUG-1822: in Cell Rivals on Host, if Host swims into a type-6 part fragment for a part Host has already
-    // unlocked while a connected Guest still lacks it, downgrade kind 0x12 (CollectPart) to contact push (1) so
-    // Host does not vacuum and destroy the fragment before the Guest can collect it.
-    if (is_host() && rivals_active() && in && in_cell() && avatar() && in[0] == avatar_idx() && in[2] == 0x12u) {
+    // BUG-1822 / BUG-1865: in Cell Rivals (on both Host and Guests), if our local avatar swims into a type-6 part
+    // fragment for a part it already owns (on Host: while a connected Guest still lacks it; on Guest: whenever Guest
+    // already owns it, since destroying a shared fragment yields zero benefit and denies it to peers), downgrade
+    // kind 0x12 (CollectPart) to contact push (1) so the fragment stays intact for players who still need it.
+    if (g_fix_rivals_peer_parts && rivals_active() && in && in_cell() && avatar() && in[0] == avatar_idx() &&
+        in[2] == 0x12u) {
         int unlock_type = -1;
         uint8_t* tok = modes::cell_at(in[1]);
-        if (tok && res_part_unlock(tok, &unlock_type) && unlock_type >= 0 && unlock_type < 13 &&
-            (rivals_peer_needed_parts_mask() & (1u << unlock_type)) != 0) {
-            rivals_note_peer_part_vacuum_blocked();
-            uint32_t k = in[2];
-            in[2] = 1;
-            o_ExecInter(in, dt);
-            in[2] = k;
-            return;
+        if (tok && res_part_unlock(tok, &unlock_type) && unlock_type >= 0 && unlock_type < 13) {
+            uint16_t peer_need = is_host() ? rivals_peer_needed_parts_mask() : 0u;
+            uint16_t local_owned = is_guest() ? cell_rivals_logic::mask_from_states(part_states()) : 0u;
+            if (cell_rivals_logic::should_preserve_part_fragment(g_fix_rivals_peer_parts, true, is_host(),
+                                                                 unlock_type, peer_need, local_owned)) {
+                rivals_note_peer_part_vacuum_blocked();
+                uint32_t k = in[2];
+                in[2] = 1;
+                o_ExecInter(in, dt);
+                in[2] = k;
+                return;
+            }
         }
     }
     // BUG-1656: relay guest ExecuteInteraction kinds 0x06 (spike bud), 0x14 (epic weak part), 0x15 (special grab)

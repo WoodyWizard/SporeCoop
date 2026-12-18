@@ -293,6 +293,62 @@ inline int meter_effective_npc(int current_npc, const std::vector<Task>& tasks)
     return cur;
 }
 
+// BUG-1859 (P0-3): True when g_meter_tasks already has an uncancelled open (op 0) queued for `npc`.
+template <typename Task>
+inline bool meter_has_pending_open(const std::vector<Task>& tasks, int npc)
+{
+    bool opened = false;
+    for (const auto& t : tasks) {
+        if (t.op == 0 && t.npc == npc)
+            opened = true;
+        else if (t.op == 3 && (t.npc == npc || t.npc < 0))
+            opened = false;
+    }
+    return opened;
+}
+
+// BUG-1859 (P2-7): Native SocialPropose (0x00DA44EC..0x00DA4539) reads tuning+0x424 rounds,
+// adds +1 for adult alphas (age != 0 && alpha), and reduces by 1 for babies (age == 0, clamped >= 1).
+inline int social_rounds_needed(int base_rounds, bool is_adult, bool is_alpha)
+{
+    int n = std::clamp(base_rounds, 1, 6);
+    if (!is_adult)
+        return std::max(1, n - 1);
+    if (is_alpha)
+        n++;
+    return n;
+}
+
+// BUG-1859 (P0-2): Unblock status 5 (avatar BT 0x941BD4BF SocialResponse vs AI-less proxy) in Creature_SocialAbilityStatus.
+inline bool unblock_guest_social_status(int native_status, bool is_guest, bool in_creature, bool host_away, bool downed,
+                                        int proxy_id, bool proxy_dead, int engaged_id, int proxy_social_mode,
+                                        bool prompt_received)
+{
+    if (native_status != 5 || !is_guest || !in_creature || host_away || downed || proxy_id < 0 || proxy_dead)
+        return false;
+    if (engaged_id >= 0)
+        return proxy_id == engaged_id && (proxy_social_mode != 0 || prompt_received);
+    return proxy_social_mode != 0;
+}
+
+// BUG-1859 (P1-6): Suppress world target re-click auto-Sing during an active Dance/Charm/Pose prompt,
+// while always allowing explicit HUD button clicks and keyboard presses.
+inline bool block_reclick_sing(bool from_hud_bar_or_key, bool same_engaged_target, bool prompt_received,
+                               uint32_t prompt_kind, uint32_t ability_kind)
+{
+    if (from_hud_bar_or_key || !same_engaged_target || !prompt_received)
+        return false;
+    return prompt_kind >= 2 && prompt_kind <= 4 && ability_kind == 1;
+}
+
+// BUG-1861: Keep a live Guest-owned packmate in g_hreg even if its Host AI did not tick for > 2.0 s,
+// unless it is dead, unlisted/reused, or pooled at planet origin.
+inline bool keep_idle_guest_packmate(bool recruit_fix, bool in_creature, bool ref_alive, bool dead, bool guest_owned,
+                                     bool at_origin)
+{
+    return recruit_fix && in_creature && ref_alive && !dead && guest_owned && !at_origin;
+}
+
 // BUG-1845: In Together mode, a Guest playing a different species from Host must not recruit Host's own
 // avatar_herd / species family members (even though GetRelationship returns 6 for Host's own species).
 inline bool together_guest_can_recruit_target(bool guest_same_species_as_host, bool target_is_host_herd,

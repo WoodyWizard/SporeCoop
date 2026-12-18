@@ -400,7 +400,7 @@ static void unlock_cell_parts_task(void*)
     int unlocked = 0;
     std::string last_name;
     for (int i = 0; i < cell_rivals_logic::kCellParts; i++) {
-        if ((q & (1u << i)) == 0)
+        if ((q & (1u << i)) == 0 || !cell_rivals_logic::is_valid_part_slot(i))
             continue;
         if (st[i] == 0) {
             skg::cdecl_call<void>(a_CellCollect_rivals, i);
@@ -421,7 +421,7 @@ static void unlock_cell_parts_task(void*)
 
 static void queue_local_part_unlock(int part_idx)
 {
-    if (part_idx < 0 || part_idx >= cell_rivals_logic::kCellParts)
+    if (!cell_rivals_logic::is_valid_part_slot(part_idx))
         return;
     g_unlock_queue |= (1u << part_idx);
     if (!g_unlock_scheduled && in_cell() && H) {
@@ -555,7 +555,7 @@ static void push_player_progress_host(uint8_t pid)
     prog.present = true;
     prog.primary = cell_rivals_logic::bar_fraction(g_rp[pid].food);
     prog.secondary = (float)g_rp[pid].dna;
-    prog.stat_a = cell_rivals_logic::popcount16(g_rp[pid].parts_mask);
+    prog.stat_a = cell_rivals_logic::popcount16((uint16_t)(g_rp[pid].parts_mask & cell_rivals_logic::kValidPartsMask));
     prog.stat_b = g_rp[pid].kills;
     prog.extra = (float)g_rp[pid].food;
     rivals::set_player_progress(pid, prog);
@@ -1204,7 +1204,7 @@ static void on_cell_draft_pick(uint8_t actor, uint32_t item_id, uint8_t /*kind*/
     if (!is_host() || !g_fix_cell_rivals || !rivals::valid_player(actor))
         return;
     int part_idx = cell_rivals_logic::item_id_to_part_index(item_id);
-    if (part_idx < 0)
+    if (!cell_rivals_logic::is_valid_part_slot(part_idx))
         return;
     // BUG-1552: in 3-4p drafts a picker may pick a part they already own (offered because another picker lacked it);
     // resolve against the picker's known parts mask so picks are never wasted no-ops.

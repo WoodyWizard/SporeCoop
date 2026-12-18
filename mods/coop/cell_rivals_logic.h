@@ -35,6 +35,7 @@ constexpr uint8_t kDraftOpUnlockPart = 1; // u32 part_idx (0..12)
 constexpr uint8_t kDraftOpPayout = 2;     // u32 creature DNA payout amount
 
 enum PartKind : uint8_t {
+    kPartNone = 0,
     kPartMouth = 1,
     kPartMovement = 2,
     kPartWeapon = 3,
@@ -47,23 +48,32 @@ struct PartDesc {
     const char* name;
 };
 
-// The 13 Cell part slots at cCellSerializableData +0x34 (docs/re/cell.md#cell-parts-shared, docs/re/creations.md).
+// SporeApp.exe table 0x01483DD8 (Simulator::Cell::CollectPart 0x00E5D7B0):
+// Slots 0, 1, and 12 are unused in Spore; slots 2..11 are the 10 real unlockable Cell parts.
+constexpr uint16_t kValidPartsMask = 0x0FFCu; // bits 2..11
+
+inline constexpr bool is_valid_part_slot(int index)
+{
+    return index >= 2 && index <= 11;
+}
+
+// The 13 Cell part slots at cCellSerializableData +0x34 (SporeApp.exe table 0x01483DD8, CollectPart 0x00E5D7B0).
 inline const PartDesc& part_desc(int index)
 {
     static constexpr PartDesc kParts[kCellParts] = {
-        {0, kPartMouth, "Filter Mouth"},
-        {1, kPartMouth, "Jaw"},
-        {2, kPartMouth, "Proboscis"},
-        {3, kPartMovement, "Flagella"},
-        {4, kPartMovement, "Jet"},
-        {5, kPartMovement, "Cilia"},
-        {6, kPartWeapon, "Spike"},
-        {7, kPartWeapon, "Poison"},
-        {8, kPartWeapon, "Electric"},
-        {9, kPartSensory, "Eyespot"},
-        {10, kPartSensory, "Button Eye"},
-        {11, kPartSensory, "Beady Eye"},
-        {12, kPartSensory, "Cell Part #12"},
+        {0, kPartNone, ""},
+        {1, kPartNone, ""},
+        {2, kPartMouth, "Jaw"},
+        {3, kPartMouth, "Filter Mouth"},
+        {4, kPartMouth, "Proboscis"},
+        {5, kPartWeapon, "Poison"},
+        {6, kPartWeapon, "Electric"},
+        {7, kPartWeapon, "Spike"},
+        {8, kPartMovement, "Cilia"},
+        {9, kPartMovement, "Flagella"},
+        {10, kPartMovement, "Jet"},
+        {11, kPartSensory, "Eyes"},
+        {12, kPartNone, ""},
     };
     if (index < 0 || index >= kCellParts)
         return kParts[0];
@@ -127,6 +137,21 @@ inline uint16_t peer_needed_parts_mask(uint16_t host_mask, const uint16_t* guest
         needed_by_any_guest |= (uint16_t)((~gmask) & kAll);
     }
     return (uint16_t)((host_mask & kAll) & needed_by_any_guest);
+}
+
+// BUG-1822 / BUG-1865: In Cell Rivals, decide whether a local avatar's kind 0x12 (CollectPart) interaction on a
+// type-6 part fragment should be downgraded to contact push (1) so the shared fragment is preserved for peers.
+// On Host: downgrade when Host already owns the part while at least one connected Guest still lacks it.
+// On Guest: downgrade whenever the Guest already owns the part (zero benefit from destroying a shared fragment).
+inline bool should_preserve_part_fragment(bool fix_on, bool rivals_active, bool is_host, int unlock_type,
+                                          uint16_t peer_needed_mask, uint16_t local_owned_mask)
+{
+    if (!fix_on || !rivals_active || unlock_type < 0 || unlock_type >= kCellParts)
+        return false;
+    uint16_t bit = (uint16_t)(1u << unlock_type);
+    if (is_host)
+        return (peer_needed_mask & bit) != 0;
+    return (local_owned_mask & bit) != 0;
 }
 
 // Rollback delta applied when a guest's bite arrived after someone else already ate the physical chunk.
@@ -541,16 +566,17 @@ inline int item_id_to_part_index(uint32_t item_id)
 
 inline bool picker_needs_part(uint16_t picker_mask, int part_idx)
 {
-    if (part_idx < 0 || part_idx >= kCellParts)
+    if (!is_valid_part_slot(part_idx))
         return false;
     return (picker_mask & (uint16_t)(1u << part_idx)) == 0;
 }
 
-// BUG-1552: union of winner parts missing from at least one non-winner picker.
-// Returns `winner_mask` only when no picker masks were supplied (`picker_count == 0`); if every picker already owns
-// every winner part, returns 0 so no pointless no-op draft is started.
+// BUG-1552 / BUG-1865: union of valid winner parts (slots 2..11; slots 0, 1, 12 unused in Spore) missing from at
+// least one non-winner picker. Returns `winner_mask & kValidPartsMask` only when no picker masks were supplied
+// (`picker_count == 0`); if every picker already owns every valid winner part, returns 0 so no no-op draft starts.
 inline uint16_t draft_missing_union_mask(uint16_t winner_mask, const uint16_t* picker_masks, size_t picker_count)
 {
+    winner_mask &= kValidPartsMask;
     if (!picker_masks || picker_count == 0)
         return winner_mask;
     uint16_t missing_union = 0;
@@ -560,8 +586,8 @@ inline uint16_t draft_missing_union_mask(uint16_t winner_mask, const uint16_t* p
 }
 
 // Builds the Cell part draft list for a 2-4 player race from the winner's unlocked part mask and each non-winner
-// picker's owned mask. Only parts missing from at least one picker are offered, ordered with parts lacking on the most
-// pickers first (tie-breaking on unlockable slots 2..11 before starting slots 0, 1, 12).
+// picker's owned mask. Unused Spore slots (0, 1, 12) are skipped; only valid parts (2..11) missing from at least one
+// picker are offered, ordered with parts lacking on the most pickers first (tie-breaking in slot order 2..11).
 inline std::vector<rivals::Draft::Item> build_draft_items_for_pickers(uint16_t winner_mask,
                                                                       const uint16_t* picker_masks,
                                                                       size_t picker_count)
@@ -570,15 +596,16 @@ inline std::vector<rivals::Draft::Item> build_draft_items_for_pickers(uint16_t w
     uint16_t offer = draft_missing_union_mask(winner_mask, picker_masks, picker_count);
     if (offer == 0)
         return items;
-    static constexpr int kOrder[kCellParts] = {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 12};
+    static constexpr int kOrder[] = {2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    constexpr int kOrderCount = (int)(sizeof(kOrder) / sizeof(kOrder[0]));
     struct Cand {
         int idx;
         size_t missing_by;
         int order_pos;
     };
     std::vector<Cand> cands;
-    cands.reserve(kCellParts);
-    for (int i = 0; i < kCellParts; i++) {
+    cands.reserve(kOrderCount);
+    for (int i = 0; i < kOrderCount; i++) {
         int idx = kOrder[i];
         if ((offer & (uint16_t)(1u << idx)) == 0)
             continue;
@@ -598,6 +625,8 @@ inline std::vector<rivals::Draft::Item> build_draft_items_for_pickers(uint16_t w
     items.reserve(cands.size());
     for (const auto& c : cands) {
         const PartDesc& pd = part_desc(c.idx);
+        if (pd.kind == kPartNone || !pd.name || !pd.name[0])
+            continue;
         rivals::Draft::Item it;
         it.id = part_index_to_item_id(c.idx);
         it.kind = (uint8_t)pd.kind;
@@ -608,7 +637,7 @@ inline std::vector<rivals::Draft::Item> build_draft_items_for_pickers(uint16_t w
 }
 
 // Builds the Cell part draft list from the winner's 13-bit unlocked Cell part mask.
-// Unlockable parts (indices 2..11) are listed first, followed by remaining unlocked slots (0, 1, 12).
+// Only real unlockable Spore part slots (2..11) are offered; unused slots (0, 1, 12) are skipped.
 // `common_mask` optionally excludes parts already owned by every picker (if all winner parts are excluded, returns empty).
 inline std::vector<rivals::Draft::Item> build_draft_items(uint16_t winner_mask, uint16_t common_mask = 0)
 {
@@ -617,12 +646,13 @@ inline std::vector<rivals::Draft::Item> build_draft_items(uint16_t winner_mask, 
     return build_draft_items_for_pickers(winner_mask, &common_mask, 1);
 }
 
-// BUG-1552: resolves a picker's draft pick against the winner's parts and the picker's own owned parts so a 3-4p draft
-// never wastes a pick on a part the picker already owns (substitutes the first winner part the picker still lacks, or
-// returns -1 if the picker already owns every winner part).
+// BUG-1552 / BUG-1865: resolves a picker's draft pick against the winner's valid parts (slots 2..11) and the picker's
+// own owned parts so a 3-4p draft never wastes a pick on an already-owned or unused slot (substitutes the first valid
+// winner part the picker still lacks, or returns -1 if the picker already owns every valid winner part).
 inline int resolve_draft_pick(uint16_t winner_mask, uint16_t picker_mask, int requested_part)
 {
-    if (requested_part >= 0 && requested_part < kCellParts &&
+    winner_mask &= kValidPartsMask;
+    if (is_valid_part_slot(requested_part) &&
         (winner_mask & (uint16_t)(1u << requested_part)) != 0 &&
         picker_needs_part(picker_mask, requested_part)) {
         return requested_part;
@@ -630,9 +660,7 @@ inline int resolve_draft_pick(uint16_t winner_mask, uint16_t picker_mask, int re
     uint16_t missing = (uint16_t)(winner_mask & (uint16_t)(~picker_mask));
     if (missing == 0)
         return -1;
-    static constexpr int kOrder[kCellParts] = {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 12};
-    for (int i = 0; i < kCellParts; i++) {
-        int idx = kOrder[i];
+    for (int idx = 2; idx <= 11; idx++) {
         if ((missing & (uint16_t)(1u << idx)) != 0)
             return idx;
     }
@@ -771,7 +799,7 @@ inline bool read_draft_apply(net::Reader& r, DraftApplyMsg& out)
     if (!r.ok())
         return false;
     if (op == kDraftOpUnlockPart) {
-        if (val >= (uint32_t)kCellParts)
+        if (!is_valid_part_slot((int)val))
             return false;
     } else if (op == kDraftOpPayout) {
         if (val == 0 || val > (uint32_t)kMaxDna)

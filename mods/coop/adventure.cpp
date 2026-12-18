@@ -1839,8 +1839,8 @@ static bool snapshot_creature_goals(void* c, uint32_t& out_sig)
     return true;
 }
 
-// BUG-1653, BUG-1670, BUG-1737: Non-damage captain abilities (Stun, Knockback 0x1F, Charm 0x49, Fear, Ally Heal 0x1D)
-// and Poison Blade DoT (0x00C20390 case 2 -> 0x00BCA980).
+// BUG-1653, BUG-1670, BUG-1737, BUG-1871: Non-damage captain abilities (Stun, Knockback 0x1F, Mind Meld 0x49,
+// Raging Roar 0x31, GA Freeze 0x4B, Stunning Dance 0x55) and Poison Blade DoT (0x00C20390 case 2 -> 0x00BCA980).
 static bool SK_THISCALL h_CreatureAbilityHit(void* attacker, void* target_combatant, uint32_t ability_idx, uint32_t arg3)
 {
     // BUG-1816 (GD-18): Suppress outgoing captain abilities while downed.
@@ -1927,19 +1927,8 @@ static bool SK_THISCALL h_CreatureAbilityHit(void* attacker, void* target_combat
     };
 
     float zero_dir[3] = {0.f, 0.f, 0.f};
-    if (ab_type == 0x1Du) {
-        // Ally Heal (0x1D): Spore invokes CreatureAbilityHit once per healed ally, so debounce per cast (BUG-1737).
-        // Carry caster world position in fx.dir so receivers enforce the 35 m range cap (BUG-1816 GD-63).
-        static uint32_t s_heal_run = 0;
-        static double s_heal_t = -10.0;
-        if (s_heal_run != hdr.run_id || (g_now - s_heal_t) >= 0.25) {
-            s_heal_run = hdr.run_id;
-            s_heal_t = g_now;
-            net::Vec3 pa = game::position(attacker);
-            float cpos[3] = {pa.x, pa.y, pa.z};
-            emit(ext::AB_ALLY_HEAL, duration, power > 0.f ? power : 50.f, cpos);
-        }
-    } else if (ab_type == 0x1Fu && target_c && target_hk) {
+    bool emitted_stun = false;
+    if (ab_type == 0x1Fu && target_c && target_hk) {
         // Knockback / Charge impulse (0x1F)
         net::Vec3 pa = game::position(attacker);
         net::Vec3 pt = game::position(target_c);
@@ -1949,11 +1938,15 @@ static bool SK_THISCALL h_CreatureAbilityHit(void* attacker, void* target_combat
         float strength = std::clamp(power * 0.01f, 0.1f, 1.0f) * 15.f;
         emit(ext::AB_KNOCKBACK, 0.f, strength, dir);
     } else if (ab_type == 0x49u && target_c && target_hk) {
-        // Charm (0x49)
+        // Mind Meld / Charm (0x49)
         emit(ext::AB_CHARM, 15.f, 0.f, zero_dir);
-    } else if ((ab_type == 0x31u || ab_type == 0x3Bu) && target_c && target_hk) {
-        // Fear / Roar
+    } else if (ab_type == 0x31u && target_c && target_hk) {
+        // Raging Roar / Fear (0x31; note 0x3B is Tribal Stone Axes, NOT Fear; BUG-1871)
         emit(ext::AB_FEAR, duration > 0.f ? duration : 6.f, 0.f, zero_dir);
+    } else if ((ab_type == 0x4Bu || ab_type == 0x55u) && target_c && target_hk) {
+        // GA Freeze (0x4B) and Stunning Dance (0x55) crowd-control stun (BUG-1871)
+        emit(ext::AB_STUN, duration > 0.f ? duration : 6.f, 0.f, zero_dir);
+        emitted_stun = true;
     }
 
     // Inspect ability effect table [+0xB8..+0xBC] and proc probabilities [+0xCC..+0xD0] for Stun (1) and Poison DoT (2).
@@ -1975,10 +1968,11 @@ static bool SK_THISCALL h_CreatureAbilityHit(void* attacker, void* target_combat
                         continue;
                 }
                 uint32_t kind = eff_beg[i];
-                if (kind == 1u && duration > 0.f) {
+                if (kind == 1u && duration > 0.f && !emitted_stun) {
                     if (has_stun_after && stun_after == stun_before)
                         continue;
                     emit(ext::AB_STUN, duration, 0.f, zero_dir);
+                    emitted_stun = true;
                 } else if (kind == 2u) {
                     if (has_goals_after && goals_after == goals_before)
                         continue;
@@ -3631,7 +3625,7 @@ static void tick_captain_respawn(double now, int32_t state)
 
     refresh_party_active_members();
     if (is_run_leader() && g_party_lives.should_fail_mission()) {
-        bool ool = (g_party_lives.lives_remaining == 0);
+        bool ool = g_party_lives.exhausted || (g_party_lives.lives_remaining == 0 && g_party_lives.all_downed());
         leader_broadcast_party_lives();
         trigger_leader_mission_fail(ool ? "out of shared lives" : "all captains downed", ool);
         return;
@@ -3682,6 +3676,7 @@ static void tick_captain_respawn(double now, int32_t state)
     const uint8_t me = my_id();
     if (rev_ev == GuestRespawnState::Event::OutOfLives) {
         g_party_lives.lives_remaining = 0;
+        g_party_lives.exhausted = true;
         g_party_lives.set_downed(me, true);
         if (is_run_leader()) {
             leader_broadcast_party_lives();
@@ -4220,7 +4215,7 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
                 g_party_lives.set_downed(from, true);
                 leader_broadcast_party_lives();
                 if (g_party_lives.should_fail_mission()) {
-                    bool ool = (g_party_lives.lives_remaining == 0);
+                    bool ool = g_party_lives.exhausted || (g_party_lives.lives_remaining == 0 && g_party_lives.all_downed());
                     trigger_leader_mission_fail(ool ? "out of shared lives" : "all captains downed", ool);
                 } else if (C.feed) {
                     C.feed(peer_display_name(from) +
@@ -4232,13 +4227,14 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
                 leader_broadcast_party_lives();
             } else if (pl.op == ext::LIFE_RESPAWNED) {
                 g_party_lives.set_downed(from, false);
-                bool alive = g_party_lives.consume_life();
+                bool ok = g_party_lives.consume_life();
                 leader_broadcast_party_lives();
-                if (!alive)
+                if (!ok)
                     trigger_leader_mission_fail("out of shared lives", true);
             } else if (pl.op == ext::LIFE_OUT_OF_LIVES) {
                 g_party_lives.set_downed(from, true);
                 g_party_lives.lives_remaining = 0;
+                g_party_lives.exhausted = true;
                 leader_broadcast_party_lives();
                 trigger_leader_mission_fail("out of shared lives", true);
             }
@@ -4639,6 +4635,7 @@ bool damage_filter(void* creature, float& damage, int type, void* attacker)
                 }
                 if (g_party_lives.lives_remaining == 0) {
                     g_party_lives.set_downed(me, true);
+                    g_party_lives.exhausted = true;
                     leader_broadcast_party_lives();
                     trigger_leader_mission_fail("out of shared lives", true);
                     return true;

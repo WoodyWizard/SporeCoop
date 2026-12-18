@@ -166,7 +166,9 @@ static void test_gifts_and_draft()
     auto items = build_tribe_draft_items(tools);
     CHECK(items.size() == 3 && items[0].id == 1 && items[1].id == 4 && items[2].id == 9);
     auto fallback = build_tribe_draft_items(0);
-    CHECK(fallback.size() == 2 && fallback[0].id == 1 && fallback[1].id == 5);
+    // BUG-1870: Default fallback tools are 2=Stone Axes and 5=Maracas (1 is Flaming Torches).
+    CHECK(fallback.size() == 2 && fallback[0].id == 2 && fallback[1].id == 5);
+    CHECK(fallback[0].label == "Stone Axes" && fallback[1].label == "Maracas");
 }
 
 static void test_wire_roundtrip_and_bounds()
@@ -1330,6 +1332,26 @@ int main()
             CHECK(std::fabs(scale_protected_npc_damage(40.f, false) - 40.f) < 1e-4f);
             CHECK(!should_alert_protected_npc_attack(114.9, 100.0));
             CHECK(should_alert_protected_npc_attack(115.0, 100.0));
+        }
+
+        // BUG-1867: Post-cinematic 2.0 s settle window must not expire during a 15 s intro cinematic
+        {
+            uint32_t ep = 0;
+            double entered = -1.0;
+            // Stage entered at t=10.0 while intro cinematic is playing for 15 s (t=10..25)
+            CHECK(!update_tribe_stage_settle(10.0, true, 1, ep, entered, 2.0));
+            CHECK(ep == 1 && std::fabs(entered - 10.0) < 1e-6);
+            CHECK(!update_tribe_stage_settle(24.9, true, 1, ep, entered, 2.0));
+            CHECK(std::fabs(entered - 24.9) < 1e-6);
+            // Cinematic ends at t=25.0: must still wait a FULL 2.0 s after cinematic ends
+            CHECK(!update_tribe_stage_settle(25.0, false, 1, ep, entered, 2.0));
+            CHECK(!update_tribe_stage_settle(26.8, false, 1, ep, entered, 2.0));
+            CHECK(update_tribe_stage_settle(26.9, false, 1, ep, entered, 2.0));
+            // Epoch bump (re-enter Tribe stage) resets settle cleanly
+            CHECK(!update_tribe_stage_settle(30.0, false, 2, ep, entered, 2.0));
+            CHECK(ep == 2 && std::fabs(entered - 30.0) < 1e-6);
+            CHECK(!update_tribe_stage_settle(31.9, false, 2, ep, entered, 2.0));
+            CHECK(update_tribe_stage_settle(32.0, false, 2, ep, entered, 2.0));
         }
     }
     if (g_fail) {

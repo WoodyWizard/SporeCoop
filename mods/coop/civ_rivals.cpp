@@ -88,7 +88,7 @@ static bool g_fix_civ_large_start = true;
 COOP_FIX("rivals.civ_large_start", "BUG-1581", g_fix_civ_large_start,
          "civ: prefer large starting cities for guests in Civ Rivals instead of small coastal cities");
 
-// BUG-1581: credit vanilla diplomatic Sporebucks gifts (event 0x0526E4FB) to the recipient rival player's mWealth.
+// BUG-1581: credit vanilla diplomatic Sporebucks gifts (event 0x0526E4F2; note 0x0526E4FB is "Took over our Spice derrick") to the recipient rival player's mWealth.
 static bool g_fix_civ_diplo_gift = true;
 COOP_FIX("rivals.civ_diplo_gift", "BUG-1581", g_fix_civ_diplo_gift,
          "civ: credit vanilla diplomatic gifts of Sporebucks to the recipient player's wealth in Civ Rivals");
@@ -300,7 +300,7 @@ struct IsolatedSwTimers {
 static std::unordered_map<void*, std::unique_ptr<IsolatedSwTimers>> g_isolated_sw_timers;
 static std::vector<std::pair<SwToolsBorrow*, void*>> g_active_sw_borrows; // (guard, source_civ)
 
-// Recent SpendMoney observation for pairing with vanilla diplomacy gift ApplyRelationship (0x0526E4FB, BUG-1581)
+// Recent SpendMoney observation for pairing with vanilla diplomacy gift ApplyRelationship (0x0526E4F2, BUG-1581; 0x0526E4FB is "Took over our Spice derrick")
 // and relaying unmatched vanilla diplomacy spends (mercenary hires, tribute, peace, NPC gifts) to host (BUG-1612).
 struct LocalSpend {
     void* civ = nullptr;
@@ -1987,9 +1987,9 @@ static bool SK_CDECL h_CanTargetSW(int sw_type, const float* target)
 
 static void host_broadcast_assign(double now, int only_peer);
 
-// BUG-1581: vanilla Civ diplomacy gift (0x00DCA95C -> SpendMoney + ApplyRelationship(target, sender, 0x0526E4FB, 1.0f))
-// never called AddMoney on the target civilization. Called from tribe_rivals.cpp's shared ApplyRelationship hook
-// to credit the recipient rival player's mWealth directly (or relay to host if initiated by guest).
+// BUG-1581: vanilla Civ diplomacy gift (FUN_00CFF010 -> SpendMoney + ApplyRelationship(target, sender, 0x0526E4F2, scale);
+// note 0x0526E4FB is "Took over our Spice derrick", not a diplomatic gift) synced to host/peers. Called from
+// tribe_rivals.cpp's shared ApplyRelationship hook to sync recipient wealth across host and guests.
 void on_rel_apply(uint32_t polA, uint32_t polB, uint32_t event_id, float /*value*/)
 {
     if (!active())
@@ -2070,7 +2070,7 @@ void on_rel_apply(uint32_t polA, uint32_t polB, uint32_t event_id, float /*value
     }
 }
 
-// GD-36: Tier-3 global superweapons (2=ICBM, 5=Fanatical Frenzy, 8=Global Merger) are allowed to launch in
+// GD-36: Tier-3 global superweapons (2=ICBM, 5=Fanatical Uprising, 8=Global Merger) are allowed to launch in
 // Civ Rivals; player capitals, reserved offline capitals, and non-War rival cities are exempt inside
 // damage_gate, block_capture, block_convert, and h_CityChangeOwner, while g_in_global_sw_launch prevents
 // planet-wide 0x05776D99 hostility from auto-declaring Rivals War on Neutral players.
@@ -2111,7 +2111,7 @@ static void SK_THISCALL h_CityChangeOwner(void* city, uint32_t new_pol, bool a3,
     // change_spec==false so the Keep/Convert specialty dialog works identically for Guests.
     uint32_t old_pol = (active() && is_host() && city) ? civ::pol_of(city) : 0u;
     // GD-36: protect player capitals, reserved offline capitals, and non-War rival cities against any direct
-    // ChangeOwner call (including Tier-3 Fanatical Frenzy / Global Merger).
+    // ChangeOwner call (including Tier-3 Fanatical Uprising / Global Merger).
     if (active() && is_host() && city && old_pol && old_pol != new_pol && block_capture(city, new_pol))
         return;
     int prev_spec = -1;

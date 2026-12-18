@@ -31,6 +31,7 @@
 #include "share_logic.h"
 #include "net/protocol.h"
 #include "net/validate.h"
+#include "own_world.h"
 #include "player_life.h"
 #include "rivals.h"
 #include "store.h"
@@ -583,14 +584,23 @@ static void broadcast_row_ordered(uint8_t kind, uint8_t pid, const std::vector<u
             queue_row(p.id, kind, pid, bytes);
 }
 
+// BUG-1867: true only when Guest is actively playing inside Host's planet stage (never Guest's own Planet B on hot-join).
+static bool in_host_planet_stage()
+{
+    const uint32_t m = game::mode_id();
+    const bool stage = (m == modes::kCell || m == modes::kCreature || m == modes::kTribe || m == modes::kCiv);
+    return stage && world_name::is_planet(modes::current_world_name()) &&
+           !own_world::elsewhere() && !own_world::host_left();
+}
+
 // the owner: its bundles, then its row (after the host's kStored answer)
 static void own_tick(double now)
 {
     if (!is_guest() || !g_stored_seen || now < g_own_next)
         return;
     if (g_stored_creature != 0) {
-        if (!world_name::is_planet(modes::current_world_name()))
-            return; // BUG-1848: wait until planet loads before restoring stored creature and sending g_own
+        if (!in_host_planet_stage())
+            return; // BUG-1848 / BUG-1867: wait until Host's planet loads before restoring stored creature and sending g_own
         creations::restore_world_creature(g_stored_creature);
         g_stored_creature = 0;
     }
@@ -861,15 +871,17 @@ static void take_row(uint8_t kind, uint8_t from, net::Reader& r)
             return;
         g_stored_seen = true;
         g_own_next = 0;
-        // BUG-1848: restore host-stored creature species for this world when the guest has no local worlds.ini record
-        // (or is currently on the host's species), deferring until the planet finishes loading if needed.
+        // BUG-1848 / BUG-1867: restore host-stored creature species ONLY when Guest is actually in Host's world
+        // (never overwriting Guest's own Planet B on hot-join), and clear stale deferred creature when n == 0 or creature == 0.
         if (n && row.creature != 0) {
-            if (world_name::is_planet(modes::current_world_name())) {
+            if (in_host_planet_stage()) {
                 creations::restore_world_creature(row.creature);
                 g_stored_creature = 0;
             } else {
                 g_stored_creature = row.creature;
             }
+        } else {
+            g_stored_creature = 0;
         }
         bool refs = g_own.tribe.set() || g_own.civ.set() || !g_own.designs.empty();
         if (!refs && n) { // nothing set in this session: the stored line is ours again (packed again in own_tick)

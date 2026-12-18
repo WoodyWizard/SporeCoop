@@ -2442,10 +2442,10 @@ static bool inspect_species_profile_stats(void* sp, uint32_t inst, species::Crea
                 if (!ab || !readable(ab, 0x40))
                     continue;
                 uint32_t ab_type = *(uint32_t*)(ab + 8);
-                // Bite (0x1E), Charge (0x1F), Strike (0x20), Spit (0x21)
+                // Bite (0x1E), Charge (0x1F), Spit (0x20), Strike (0x21): map +0x3C magnitude to discrete level 1..5 (BUG-1866).
                 if (ab_type == 0x1Eu || ab_type == 0x1Fu || ab_type == 0x20u || ab_type == 0x21u) {
-                    float lvl = *(float*)(ab + 0x3C);
-                    if (std::isfinite(lvl) && lvl > out.max_combat_level && lvl <= 10.0f)
+                    float lvl = (float)species::species_ability_level_from_mag(ab_type, *(float*)(ab + 0x3C));
+                    if (lvl > out.max_combat_level)
                         out.max_combat_level = lvl;
                 }
             }

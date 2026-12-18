@@ -719,6 +719,11 @@ struct GuestPackSaveEntry {
     uint32_t serial = 0;
 };
 static std::unordered_map<void*, PackRebind> g_pack_rebind; // host: live guest pack members awaiting re-ID after species evolution
+struct FlockMember {
+    uint32_t serial = 0;
+    uint8_t owner = 0;
+};
+static std::unordered_map<void*, FlockMember> g_flock_members; // BUG-1861: transient Summon Flock members (separate from g_pack_owners)
 static std::vector<PackSaveEntry> g_pack_save_suspended;    // host: guest pack members temporarily stripped during save
 static std::vector<GuestPackSaveEntry> g_guest_pack_save_suspended; // guest: proxy packmates temporarily stripped during save
 static uint32_t g_pack_ui_blocked = 0, g_pack_ui_leaked = 0;
@@ -727,11 +732,13 @@ static uint32_t g_pack_save_strips = 0, g_pack_rebound = 0, g_pack_orphans_remov
 LIFECYCLE_STATE("npc.pack_rebind", lifecycle::kSession | lifecycle::kWorld, &g_pack_editor_cap_fix,
                 [] {
                     g_pack_rebind.clear();
+                    g_flock_members.clear();
                     g_pack_save_suspended.clear();
                     g_guest_pack_save_suspended.clear();
                 },
                 []() -> size_t {
-                    return g_pack_rebind.size() + g_pack_save_suspended.size() + g_guest_pack_save_suspended.size();
+                    return g_pack_rebind.size() + g_flock_members.size() + g_pack_save_suspended.size() +
+                           g_guest_pack_save_suspended.size();
                 });
 
 static uintptr_t a_PosseGet, a_PosseAdd, a_PosseRemove, a_PosseRelay, a_PosseCount, a_PosseMax;
@@ -801,11 +808,25 @@ static int* posse_temp_count_ptr(void* posse)
     return (int*)((uint8_t*)posse + 0x1C);
 }
 
+static uint8_t flock_owner_of(void* c)
+{
+    if (!c || g_flock_members.empty())
+        return social_logic::kNoOwner;
+    auto it = g_flock_members.find(c);
+    if (it == g_flock_members.end())
+        return social_logic::kNoOwner;
+    if (!game::creature_listed(c) || game::object_serial(c) != it->second.serial || game::is_dead(c)) {
+        g_flock_members.erase(it);
+        return social_logic::kNoOwner;
+    }
+    return it->second.owner;
+}
+
 static bool is_guest_pack_creature(void* c)
 {
     if (!c)
         return false;
-    if (g_pack_rebind.count(c))
+    if (g_pack_rebind.count(c) || flock_owner_of(c) != social_logic::kNoOwner)
         return true;
     int hid = host_id(c);
     return hid >= 0 && g_pack_owners.owner_of((uint16_t)hid) != social_logic::kNoOwner;
@@ -910,7 +931,7 @@ void with_host_posse_only(const std::function<void()>& fn)
 {
     if (!fn)
         return;
-    if (is_host() && (!g_pack_owners.owners.empty() || !g_pack_rebind.empty())) {
+    if (is_host() && (!g_pack_owners.owners.empty() || !g_pack_rebind.empty() || !g_flock_members.empty())) {
         void* nm = game::noun_manager();
         if (nm && !IsBadWritePtr((uint8_t*)nm + 0x5C, 8)) {
             void** b = *(void***)((uint8_t*)nm + 0x5C);
@@ -1011,7 +1032,7 @@ static void SK_THISCALL h_PosseGrowMembers(void* posse, int age)
 
 static void SK_THISCALL h_CreatureReturnSM(void* self, uint32_t a1)
 {
-    if (is_host() && (!g_pack_owners.owners.empty() || !g_pack_rebind.empty())) {
+    if (is_host() && (!g_pack_owners.owners.empty() || !g_pack_rebind.empty() || !g_flock_members.empty())) {
         // Hide Guest packmates from both mPosseMembers and the +0xB58 bit 0x100 ResetHealth pass (0x00D446FC).
         std::vector<void*> cleared;
         auto clear_one = [&](void* c) {
@@ -1026,6 +1047,8 @@ static void SK_THISCALL h_CreatureReturnSM(void* self, uint32_t a1)
         for (auto& [id, ow] : g_pack_owners.owners)
             clear_one(hn_obj(id));
         for (auto& [c, rb] : g_pack_rebind)
+            clear_one(c);
+        for (auto& [c, fm] : g_flock_members)
             clear_one(c);
         with_host_posse_only([&] { o_CreatureReturnSM(self, a1); });
         for (void* c : cleared) {
@@ -1090,18 +1113,42 @@ void set_summon_flock_owner(uint8_t owner)
 
 bool register_guest_flock_member(void* c, uint8_t owner)
 {
-    if (!is_host() || !c || owner == 0 || owner >= 8 || !game::creature_listed(c) || !game::pack_member(c))
+    // BUG-1861: track transient Summon Flock creatures separately from permanent g_pack_owners so they
+    // never collide with kMaxPackSize = 3, never get booted by host_pack_try_rebind, and work in Rivals
+    // even after being detached from Host's native mPosseMembers.
+    if (!is_host() || !c || owner == 0 || owner >= 8 || !game::creature_listed(c) || game::is_dead(c))
         return false;
-    int hid = host_id(c);
-    if (hid >= 0) {
-        g_pack_owners.owners[(uint16_t)hid] = owner;
-        g_pack_dirty = true;
-        return true;
-    }
-    // Newly spawned flock creature not yet assigned a HostNpc ID: queue for immediate rebind on next host_tick.
-    g_pack_rebind[c] = {game::object_serial(c), owner};
-    g_pack_dirty = true;
+    g_flock_members[c] = {game::object_serial(c), owner};
     return true;
+}
+
+std::vector<void*> guest_pack_creatures(uint8_t owner)
+{
+    std::vector<void*> out;
+    if (!is_host() || owner == 0 || owner >= 8 || !game::in_creature_stage())
+        return out;
+    auto push_unique = [&](void* c) {
+        if (!c || !game::creature_listed(c) || game::is_dead(c))
+            return;
+        if (std::find(out.begin(), out.end(), c) == out.end())
+            out.push_back(c);
+    };
+    for (const auto& [id, ow] : g_pack_owners.owners) {
+        if (ow != owner)
+            continue;
+        auto* e = g_hreg.find(id);
+        if (e && ref_alive(e->ref))
+            push_unique(e->ref.p);
+    }
+    for (const auto& [c, rb] : g_pack_rebind) {
+        if (rb.owner == owner && c && game::creature_listed(c) && game::object_serial(c) == rb.serial)
+            push_unique(c);
+    }
+    for (const auto& [c, fm] : g_flock_members) {
+        if (fm.owner == owner && c && game::creature_listed(c) && game::object_serial(c) == fm.serial)
+            push_unique(c);
+    }
+    return out;
 }
 
 uint8_t pack_owner_of_creature(void* c)
@@ -1109,6 +1156,9 @@ uint8_t pack_owner_of_creature(void* c)
     if (!c)
         return 255;
     if (is_host()) {
+        uint8_t fo = flock_owner_of(c);
+        if (fo != social_logic::kNoOwner)
+            return fo;
         auto rb = g_pack_rebind.find(c);
         if (rb != g_pack_rebind.end())
             return rb->second.owner;
@@ -1162,6 +1212,9 @@ void set_guest_pack_stance(uint8_t owner, bool sprint, bool on)
     for (auto& [c, rb] : g_pack_rebind)
         if (rb.owner == owner)
             apply_one(c);
+    for (auto& [c, fm] : g_flock_members)
+        if (fm.owner == owner && game::creature_listed(c) && game::object_serial(c) == fm.serial)
+            apply_one(c);
 }
 
 void on_player_state(const net::PlayerState& s)
@@ -1214,6 +1267,14 @@ void relay_guest_pack_cmd(uint8_t owner, uint32_t lo, uint32_t hi, uint16_t targ
         }
     }
     void* owner_pup = C.puppet_live ? C.puppet_live(owner) : (C.puppet_of ? C.puppet_of(owner) : nullptr);
+    // BUG-1861: when Guest engages socially, set Guest puppet's target on Host so Guest's packmates
+    // stay in SocialResponse (0x00D9C129) instead of dropping out on null mpAvatar->mpTarget.
+    if (lo == 0x10000 && target && owner_pup && game::creature_listed(owner_pup) && !game::is_dead(owner_pup) &&
+        skg::readable(owner_pup, 4)) {
+        void** vt = *(void***)owner_pup;
+        if (vt && skg::readable(vt, 0x88) && vt[0x84 / 4])
+            skg::vcall<void>(owner_pup, 0x84 / 4, (void*)((uint8_t*)target + game::kCombatOff), 0, 0);
+    }
     void* nm = game::noun_manager();
     auto apply_one = [&](void* c) {
         if (!c || c == target || !game::creature_listed(c) || game::is_dead(c))
@@ -1265,6 +1326,9 @@ void relay_guest_pack_cmd(uint8_t owner, uint32_t lo, uint32_t hi, uint16_t targ
             apply_one(host_npc(id));
     for (auto& [c, rb] : g_pack_rebind)
         if (rb.owner == owner)
+            apply_one(c);
+    for (auto& [c, fm] : g_flock_members)
+        if (fm.owner == owner && game::creature_listed(c) && game::object_serial(c) == fm.serial)
             apply_one(c);
 }
 
@@ -1369,6 +1433,18 @@ static void host_pack_prune()
         g_pack_owners.remove(id);
         g_pack_dirty = true;
     }
+    // BUG-1861: prune expired/dead/unlisted transient Summon Flock members
+    for (auto it = g_flock_members.begin(); it != g_flock_members.end();) {
+        void* c = it->first;
+        bool alive = c && game::creature_listed(c) && game::object_serial(c) == it->second.serial && !game::is_dead(c);
+        bool active_flock = alive && (game::pack_member(c) || posse_is_summoned(c));
+        if (active_flock) {
+            net::Vec3 p = game::position(c);
+            if (p.x * p.x + p.y * p.y + p.z * p.z < 2500.f)
+                active_flock = false;
+        }
+        it = active_flock ? std::next(it) : g_flock_members.erase(it);
+    }
 }
 
 static void host_pack_try_rebind(void* c, uint16_t new_id, uint32_t serial)
@@ -1423,7 +1499,7 @@ static void pack_save_start()
         }
         return;
     }
-    bool has_guest = !g_pack_owners.owners.empty() || !g_pack_rebind.empty();
+    bool has_guest = !g_pack_owners.owners.empty() || !g_pack_rebind.empty() || !g_flock_members.empty();
     if (!social_logic::should_strip_pack_on_save(g_pack_editor_cap_fix, is_host(), game::in_creature_stage(), has_guest))
         return;
     void* nm = game::noun_manager();
@@ -1486,7 +1562,7 @@ static void pack_save_end()
             game::is_dead(e.c) || game::pack_member(e.c) || !is_guest_pack_creature(e.c))
             continue;
         if (!IsBadWritePtr((uint8_t*)e.c + 0xE68, 1))
-            *(uint8_t*)((uint8_t*)e.c + 0xE68) = 0;
+            *(uint8_t*)((uint8_t*)e.c + 0xE68) = posse_is_summoned(e.c) ? e.prev_temp : 0;
         skg::thiscall<void>(a_NmAddPosse, nm, e.c);
         (*temp_ptr)++;
     }
@@ -1691,8 +1767,9 @@ static void refresh_ai_partners()
     if (!C.sess)
         return;
     const double now = H ? H->time_seconds() : 0.0;
+    const uint8_t my_id = is_host() ? 0u : C.sess->my_id();
     for (auto& p : C.sess->players()) {
-        if (p.id == 0 || p.id >= 8)
+        if (p.id == my_id || p.id >= 8)
             continue;
         void* pup = C.puppet_live ? C.puppet_live(p.id) : (C.puppet_of ? C.puppet_of(p.id) : nullptr);
         net::Vec3 gp{};
@@ -1725,12 +1802,32 @@ static void refresh_ai_partners()
 
 static void* ai_target(void* c)
 {
-    const bool adv = adventure::host_ai_targets_partners();
-    if (!g_enabled || !is_host() || (!game::in_creature_stage() && !adv))
+    // BUG-1871: allow Guest Run Leader in Galactic Adventures to swap mpAvatar to Follower puppets (including Host!)
+    const bool adv = game::mode_id() == modes::kScenario && adventure::host_ai_targets_partners();
+    if (!g_enabled || (!is_host() && !adv) || (!game::in_creature_stage() && !adv))
         return nullptr;
+    // BUG-1861: transient Summon Flock creatures (both Together and Rivals) always follow their summoner's puppet.
+    if (is_host() && game::in_creature_stage()) {
+        uint8_t flock_ow = flock_owner_of(c);
+        if (flock_ow >= 1 && flock_ow < 8) {
+            const auto& ps = g_ai_partners[flock_ow];
+            void* cur = C.puppet_live ? C.puppet_live(flock_ow) : (C.puppet_of ? C.puppet_of(flock_ow) : nullptr);
+            if (ps.live && ps.pup && ps.pup == cur) {
+                g_ai_target[c] = ps.pup;
+                return ps.pup;
+            }
+            if (cur && game::is_puppet(cur)) {
+                g_ai_target[c] = cur;
+                return cur;
+            }
+            game::stop(c);
+            g_ai_target.erase(c);
+            return game::ai_skip_sentinel();
+        }
+    }
     // BUG-1256: guest-recruited pack members follow their owner guest's live puppet even if
     // creature.npcs_target_partners is off; host's own pack members keep following the host's avatar.
-    if (game::in_creature_stage() && game::pack_member(c)) {
+    if (is_host() && game::in_creature_stage() && game::pack_member(c)) {
         int hid = host_id(c);
         uint8_t owner = hid >= 0 ? g_pack_owners.owner_of((uint16_t)hid) : social_logic::kNoOwner;
         if (owner == social_logic::kNoOwner && g_pack_editor_cap_fix) {
@@ -1861,7 +1958,7 @@ static void* ai_target(void* c)
             g_ai_target.erase(prev);
         return nullptr;
     }
-    if (av && !game::is_dead(c) && game::herd_of(c) != game::avatar_herd()) {
+    if (av && !game::is_dead(c) && (adv || !game::avatar_herd() || game::herd_of(c) != game::avatar_herd())) {
         net::Vec3 np = game::position(c);
         // BUG-1709 (CRE-27) / GD-07 (BUG-1808): dead, sneaking, or downed Host must not hold wild predator aggro
         // away from standing nearby Guests (prevents invincible downed decoy exploit).
@@ -1870,8 +1967,9 @@ static void* ai_target(void* c)
                          : std::min(net::dist(np, game::position(av)), kPartnerAiRange);
         int cached_rel = -1;
         void* c_tgt = skg::readable(c, 0xE80) ? skg::field<void*>(c, 0xE7C) : nullptr;
+        const uint8_t my_id = is_host() ? 0u : (C.sess ? C.sess->my_id() : 0xFFu);
         for (auto& p : C.sess->players()) {
-            if (p.id == 0 || p.id >= 8)
+            if (p.id == my_id || p.id >= 8)
                 continue;
             const auto& ps = g_ai_partners[p.id];
             void* cur = C.puppet_of ? C.puppet_of(p.id) : nullptr;
@@ -2467,7 +2565,7 @@ static void retire_pooled()
             // cPosseSimulator::AddMember detaches recruited pack members from their herd (herd == nullptr),
             // so never retire a live pack member just because it has no herd.
             bool in_pack = game::pack_member(c) || g_pack_owners.owner_of(e.id) != social_logic::kNoOwner ||
-                           g_pack_rebind.count(c) != 0;
+                           g_pack_rebind.count(c) != 0 || flock_owner_of(c) != social_logic::kNoOwner;
             net::Vec3 p = game::position(c);
             g = (!in_pack && !game::herd_of(c)) || (p.x == 0.f && p.y == 0.f && p.z == 0.f);
         }
@@ -3072,6 +3170,9 @@ static uint8_t rivals_creature_owner_host(void* c, uint16_t net_id_hint = 0xFFFF
 {
     if (!c)
         return 255;
+    uint8_t fo = flock_owner_of(c);
+    if (fo >= 1 && fo < rivals::kMaxPlayers)
+        return fo;
     auto rb = g_pack_rebind.find(c);
     if (rb != g_pack_rebind.end() && rb->second.owner >= 1 && rb->second.owner < rivals::kMaxPlayers)
         return rb->second.owner;
@@ -3557,9 +3658,43 @@ static void host_tick(double now, const std::vector<void*>& creatures)
     for (auto [c, hn] : hn_walk())
         if (now - hn.last_seen > 2.0) {
             const uint16_t id = hn.id;
+            // BUG-1861: never retire/despawn a live Guest-owned packmate (or transient flock member) just because
+            // Host suspended its AI for > 2.0 s when far from Host's camera; keep it alive in g_hreg for tethering.
+            auto* e = g_hreg.find(id);
+            bool alive_ref = e && ref_alive(e->ref);
+            bool dead = alive_ref && game::is_dead(c);
+            bool guest_owned = alive_ref && (g_pack_owners.owner_of(id) != social_logic::kNoOwner ||
+                                             flock_owner_of(c) != social_logic::kNoOwner);
+            bool at_origin = false;
+            if (alive_ref) {
+                net::Vec3 p = game::position(c);
+                at_origin = (p.x == 0.f && p.y == 0.f && p.z == 0.f);
+            }
+            if (social_logic::keep_idle_guest_packmate(social::g_guest_recruit_fix, game::in_creature_stage(),
+                                                       alive_ref, dead, guest_owned, at_origin)) {
+                hn.last_seen = now;
+                continue;
+            }
             retire(id, c);
             hn_forget(id);
         }
+    // BUG-1861: collect live Guest-owned packmates whose Host AI skipped ticking this frame so they still
+    // receive 90 m tether catch-up toward their live owner puppet and stay synced on Guest.
+    std::vector<void*> extra_pack;
+    if (!civ && !rts && social::g_guest_recruit_fix && game::in_creature_stage()) {
+        for (const auto& [pid_npc, ow] : g_pack_owners.owners) {
+            auto* e = g_hreg.find(pid_npc);
+            if (!e || !ref_alive(e->ref))
+                continue;
+            void* c = e->ref.p;
+            if (!c || game::is_dead(c) || g_seen_now.count(c))
+                continue;
+            net::Vec3 p = game::position(c);
+            if (p.x == 0.f && p.y == 0.f && p.z == 0.f)
+                continue;
+            extra_pack.push_back(c);
+        }
+    }
     bool send_states = now - g_last_state >= kStateInterval;
     if (send_states)
         g_last_state = now;
@@ -3603,16 +3738,16 @@ static void host_tick(double now, const std::vector<void*>& creatures)
             continue;
         }
         std::vector<net::NpcState> batch;
-        for (void* c : g_seen_now) {
+        auto sync_npc_for_player = [&](void* c) {
             const HostNpc* h = hn_of(c);
             if (!h)
-                continue;
+                return;
             uint16_t id = h->id;
             net::Vec3 cp = game::position(c);
             float d = net::dist(cp, gp);
             float dv = has_view ? net::dist(cp, view) : 1e9f;
-            // BUG-1845: never despawn a Guest's own recruited packmates past the 130 m relevance cutoff,
-            // and gently tether/catch them up if stuck > 90 m behind a live owner puppet.
+            // BUG-1845 / BUG-1861: never despawn a Guest's own recruited packmates past the 130 m relevance cutoff,
+            // and gently tether/catch them up if stuck > 90 m behind a live owner puppet (even if Host AI suspended).
             bool my_pack = !civ && !rts && social::g_guest_recruit_fix && g_pack_owners.owner_of(id) == p.id;
             if (my_pack && game::in_creature_stage() && !game::is_dead(c) && p.id < 8 && d > 90.f) {
                 const auto& ps = g_ai_partners[p.id];
@@ -3656,7 +3791,7 @@ static void host_tick(double now, const std::vector<void*>& creatures)
                                 std::fabs(st.health - q.health) < 0.01f;
                     if (same && now - q.at < 1.0) {
                         g_civ_quiet_skipped++;
-                        continue;
+                        return;
                     }
                     q = {st.pos, st.flags, st.health, now};
                 }
@@ -3668,7 +3803,11 @@ static void host_tick(double now, const std::vector<void*>& creatures)
                     g_nanvel_sent++;
                 }
             }
-        }
+        };
+        for (void* c : g_seen_now)
+            sync_npc_for_player(c);
+        for (void* c : extra_pack)
+            sync_npc_for_player(c);
         // unreliable batches that fit in one packet
         // BUG-0550 trailer: n x i16, each NPC's height over the host's terrain in cm (older guests ignore it)
         size_t per = (net::kMaxPacket - 64) / (net::NpcState::kSize + 2);
@@ -4354,11 +4493,17 @@ static void guest_tick(double now)
         }
         else { // a corpse lies where the host has it: the guest's dead proxy shot off into the sky
                // (~2.5 km/s away from the planet; driven, it stayed ~80 m up: play_tribe.py)
+               // BUG-1861: snap corpses onto local terrain and nest mounds so edible bodies never sink underground.
             slope_release(pe.ref.p, px); // (BUG-1228)
             *(net::Vec3*)((uint8_t*)pe.ref.p + game::kVelOff) = {0, 0, 0};
-            game::teleport(pe.ref.p, s.pos, s.rot);
+            net::Vec3 dst = s.pos;
+            if ((rts_stage() || (g_proxy_ground_creature && game::in_creature_stage())) &&
+                drive::g_out_of_ground_fix)
+                dst = drive::out_of_ground(dst);
+            dst = proxy_on_mound(dst);
+            game::teleport(pe.ref.p, dst, s.rot);
         }
-        if (!px.killed && !px.air && pe.ref.p) { // BUG-0562: drawn inside this game's nest mound: onto it
+        if (!px.air && pe.ref.p) { // BUG-0562 / BUG-1861: drawn inside this game's nest mound: onto it (corpses too)
             const net::Vec3 now_at = game::position(pe.ref.p), up = proxy_on_mound(now_at);
             if (up.x != now_at.x || up.y != now_at.y || up.z != now_at.z) {
                 game::teleport(pe.ref.p, up, game::orientation(pe.ref.p));
@@ -4948,7 +5093,8 @@ static void reuse_tick();
 void tick(double now)
 {
     reuse_tick();
-    if (is_host())
+    // BUG-1871: also refresh partner puppet snapshots on a Guest Run Leader in Galactic Adventures
+    if (is_host() || (game::mode_id() == modes::kScenario && adventure::host_ai_targets_partners()))
         refresh_ai_partners();
     tick_frame(now);
     puppet_tuning_tick(now);
@@ -5109,6 +5255,7 @@ void on_world_change()
     clear_ai_partners();
     g_pack_owners.clear(); // BUG-1256: old world's creatures are already unloaded
     g_pack_rebind.clear();
+    g_flock_members.clear();
     g_pack_save_suspended.clear();
     g_guest_pack_save_suspended.clear();
     g_pack_dirty = false;
@@ -5153,12 +5300,13 @@ void on_session_end()
     // BUG-1256 / H7-a2: release every guest's recruited pack members on the host before clearing host NPCs.
     // g_sess.leave() has already reset role() to Role::None before kSessionEnd fires, so do not gate on is_host()
     // (g_pack_owners and g_pack_rebind are populated on the host only).
-    if (!g_pack_owners.owners.empty() || !g_pack_rebind.empty()) {
+    if (!g_pack_owners.owners.empty() || !g_pack_rebind.empty() || !g_flock_members.empty()) {
         for (uint8_t p = 1; p < 8; p++)
             release_player_pack(p);
     }
     g_pack_owners.clear();
     g_pack_rebind.clear();
+    g_flock_members.clear();
     memset(g_guest_stance_mask, 0, sizeof g_guest_stance_mask);
     g_pack_save_suspended.clear();
     g_guest_pack_save_suspended.clear();
@@ -5517,11 +5665,33 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     case net::MSG_DAMAGE: { // guest: the host says we were hit
         net::Damage d;
         if (is_host()) {
-            // BUG-1713 (CRE-11) / BUG-1770 (LIVE-02, EARLY-15, EARLY-17): strict Host-side PvP MSG_DAMAGE validation
+            // BUG-1713 (CRE-11) / BUG-1770 (LIVE-02, EARLY-15, EARLY-17) / BUG-1871: Host MSG_DAMAGE validation
             if (from == 0 || from >= 8 || !d.read(r) || !npc_logic::sane_wire_damage(d.damage, kMaxWireHit))
                 return;
             if (d.player == from || d.player >= 8 || (d.player != 0 && !net::is_player(*C.sess, d.player)))
                 return;
+            // BUG-1871: Guest Run Leader in Galactic Adventures forwards enemy NPC hits on Followers (d.attacker == 0xFFFE)
+            if (d.attacker == 0xFFFEu) {
+                d.damage = net::sane_damage(d.damage, kMaxHit);
+                if (d.player == 0) {
+                    if (game::mode_id() != modes::kScenario || adventure::host_ai_targets_partners())
+                        return;
+                    void* av = game::avatar();
+                    if (!av || game::is_dead(av))
+                        return;
+                    float dmg = d.damage;
+                    if (!adventure::damage_filter(av, dmg, d.type, nullptr))
+                        return;
+                    log_hit(0, nullptr, dmg, "ga enemy from leader", true);
+                    game::apply_damage(av, dmg, d.type, nullptr);
+                    g_damage_in++;
+                } else {
+                    net::Writer w;
+                    d.write(w);
+                    C.sess->send_reliable_to(d.player, net::MSG_DAMAGE, w);
+                }
+                return;
+            }
             if (!pvp_allowed(from, d.player))
                 return;
             void* att_pup = g_handler_live_fix && C.puppet_live ? C.puppet_live(from)
@@ -5595,7 +5765,10 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         if (!av)
             return;
         void* attacker = nullptr;
-        bool pvp_src = (d.attacker != 0xFFFFu && (d.attacker & 0xFF00u) == 0xFF00u);
+        bool ga_npc_src = (d.attacker == 0xFFFEu);
+        bool pvp_src = (d.attacker != 0xFFFFu && !ga_npc_src && (d.attacker & 0xFF00u) == 0xFF00u);
+        if (ga_npc_src && (game::mode_id() != modes::kScenario || adventure::host_ai_targets_partners()))
+            break; // BUG-1871: accept GA leader NPC hits only while acting as a GA Follower
         if (pvp_src) {
             uint8_t att_pid = (uint8_t)(d.attacker & 0xFFu);
             revive::note_pvp_damage(att_pid, C.sess->my_id()); // BUG-1685
@@ -5640,6 +5813,10 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         if (game::in_creature_stage()) {
             revive::PvpDamageScope pvp_scope(pvp_src); // BUG-1773 (EARLY-10): skip pack_rescue on lethal PvP
             dmg = teamplay::on_own_damage(av, d.damage);
+        } else if (game::mode_id() == modes::kScenario) {
+            // BUG-1871: let adventure::damage_filter handle GA downed/rescue/shared-lives on Follower MSG_DAMAGE
+            if (!adventure::damage_filter(av, dmg, d.type, attacker))
+                break;
         }
         // (the host's family flag is all a guest knows of the host's party; the host's line has the pack)
         log_hit(C.sess->my_id(), attacker, dmg, "from the host", true);
@@ -5654,9 +5831,20 @@ bool damage_filter(void* c, float& damage, int type, void* attacker)
 {
     if (!g_enabled || !C.sess || !C.sess->connected())
         return true;
-    if (game::mode_id() == modes::kScenario && !adventure::damage_filter(c, damage, type, attacker))
-        return false;
     void* av = game::avatar();
+    bool ga_scaled_npc_hit_av = false;
+    if (game::mode_id() == modes::kScenario) {
+        // BUG-1871: apply party::npc_hits_player scaling BEFORE adventure::damage_filter so lethal hits
+        // under party_difficulty > 100% enter GA downed/rescue/shared-lives instead of triggering native death.
+        if (c == av && av && attacker && attacker != av && !game::is_puppet(attacker)) {
+            const float raw_dmg = damage;
+            damage = party::npc_hits_player(damage);
+            damage = tribe_logic::cap_epic_party_damage(raw_dmg, damage, is_epic_creature(attacker));
+            ga_scaled_npc_hit_av = true;
+        }
+        if (!adventure::damage_filter(c, damage, type, attacker))
+            return false;
+    }
     if (is_guest()) {
         // BUG-1658: thrown rock impacts call TakeDamage(type=6, attacker=NULL) inside CreatureStage_CreatureObjContact.
         const bool throw_hit = (type == 6 && attacker == nullptr && player_rules::in_throw_contact());
@@ -5687,26 +5875,45 @@ bool damage_filter(void* c, float& damage, int type, void* attacker)
             return false;
         }
         if (game::is_puppet(c)) {
-            if (by_me) // F3 (BUG-0768) / WP-R3 (BUG-1547) / BUG-1650 / BUG-1658: PvP hit goes to that player via host
-                for (auto& p : C.sess->players())
-                    if (p.id != C.sess->my_id() && C.puppet_of(p.id) == c && pvp_allowed(C.sess->my_id(), p.id)) {
-                        net::Damage d;
-                        d.player = p.id;
-                        d.damage = net::sane_damage(damage, kMaxHit);
-                        d.type = type;
-                        d.attacker = 0xFFFF;
-                        d.ability = throw_hit ? 0u : player_rules::hit_ability_type(); // BUG-1650: air-immunity check
-                        net::Writer w;
-                        d.write(w);
-                        C.sess->send_reliable_to(0, net::MSG_DAMAGE, w);
-                        g_pvp_out++;
-                        log_hit(p.id, attacker, damage, "friendly fire, sent");
-                    }
+            const bool adv_leader = (game::mode_id() == modes::kScenario && adventure::host_ai_targets_partners());
+            for (auto& p : C.sess->players()) {
+                if (p.id == C.sess->my_id() || C.puppet_of(p.id) != c)
+                    continue;
+                if (by_me) { // F3 (BUG-0768) / WP-R3 (BUG-1547) / BUG-1650 / BUG-1658: PvP hit goes to that player via host
+                    if (!pvp_allowed(C.sess->my_id(), p.id))
+                        continue;
+                    net::Damage d;
+                    d.player = p.id;
+                    d.damage = net::sane_damage(damage, kMaxHit);
+                    d.type = type;
+                    d.attacker = 0xFFFF;
+                    d.ability = throw_hit ? 0u : player_rules::hit_ability_type(); // BUG-1650: air-immunity check
+                    net::Writer w;
+                    d.write(w);
+                    C.sess->send_reliable_to(0, net::MSG_DAMAGE, w);
+                    g_pvp_out++;
+                    log_hit(p.id, attacker, damage, "friendly fire, sent");
+                } else if (adv_leader && attacker && attacker != av && !game::is_puppet(attacker)) {
+                    // BUG-1871: Guest Run Leader forwards enemy GA NPC hits on Follower puppets (including Host!).
+                    net::Damage d;
+                    d.player = p.id;
+                    float scaled = party::npc_hits_player(damage);
+                    scaled = tribe_logic::cap_epic_party_damage(damage, scaled, is_epic_creature(attacker));
+                    d.damage = net::sane_damage(scaled, kMaxHit);
+                    d.type = type;
+                    d.attacker = 0xFFFEu;
+                    d.ability = player_rules::hit_ability_type();
+                    net::Writer w;
+                    d.write(w);
+                    C.sess->send_reliable_to(0, net::MSG_DAMAGE, w);
+                    log_hit(p.id, attacker, d.damage, "ga leader forwarded");
+                }
+            }
             return false; // the puppet mirrors that player's own health
         }
         if (c == av) {
             // BUG-1850: scale Guest local combat during away local play via party::active_for_role(..., g_host_away)
-            if (g_host_away && attacker && attacker != av && !game::is_puppet(attacker)) {
+            if (g_host_away && !ga_scaled_npc_hit_av && attacker && attacker != av && !game::is_puppet(attacker)) {
                 const int pct = creature_party_percent();
                 if (pct != 100) {
                     const float raw_dmg = damage;
@@ -5717,7 +5924,7 @@ bool damage_filter(void* c, float& damage, int type, void* attacker)
             if (game::in_creature_stage())
                 damage = teamplay::on_own_damage(av, damage);
             log_hit(C.sess->my_id(), attacker, damage, "");
-        } else if (g_host_away && by_me && !game::is_puppet(c)) {
+        } else if (g_host_away && game::in_creature_stage() && by_me && !game::is_puppet(c)) {
             const int pct = creature_party_percent();
             if (pct != 100)
                 damage = party::scale(damage, party::Side::Npc, party::Side::Player, pct);
@@ -5784,9 +5991,11 @@ bool damage_filter(void* c, float& damage, int type, void* attacker)
                 const uint32_t ab = player_rules::hit_ability_type();
                 HostNpc* hn = hn_of(attacker);
                 note_last_npc_hit(av, attacker, hn ? hn->id : 0xFFFFu, epic_att, ab == 0x20u, dmg_now);
-                const float raw_dmg = damage;
-                damage = party::npc_hits_player(damage); // (before the pack rescue and the revive: they see the real hit)
-                damage = tribe_logic::cap_epic_party_damage(raw_dmg, damage, epic_att);
+                if (!ga_scaled_npc_hit_av) { // BUG-1871: avoid double-scaling GA hits already scaled before adventure::damage_filter
+                    const float raw_dmg = damage;
+                    damage = party::npc_hits_player(damage); // (before the pack rescue and the revive: they see the real hit)
+                    damage = tribe_logic::cap_epic_party_damage(raw_dmg, damage, epic_att);
+                }
             } else if (!attacker && !host_throw_hit && game::in_creature_stage()) {
                 if (const RecentNpcDot* dot = find_recent_npc_dot(av, type, damage, dmg_now)) {
                     const float raw_dmg = damage;
@@ -6511,6 +6720,18 @@ void release_player_pack(uint8_t player)
                 host_pack_remove_creature(c);
             g_guest_pack_released++;
             released++;
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = g_flock_members.begin(); it != g_flock_members.end();) {
+        if (it->second.owner == player) {
+            void* c = it->first;
+            uint32_t ser = it->second.serial;
+            it = g_flock_members.erase(it);
+            if (game::in_creature_stage() && c && game::creature_listed(c) && game::object_serial(c) == ser &&
+                game::pack_member(c))
+                host_pack_remove_creature(c);
         } else {
             ++it;
         }

@@ -4,9 +4,11 @@
 #include "creations_library.h"
 #include "captain_logic.h"
 #include "cellsync.h"
+#include "creature_rivals.h"
 #include "gamefixes.h"
 #include "i18n.h"
 #include "lineage_cells.h"
+#include "own_progress.h"
 #include "savestrip.h"
 #include "share_logic.h"
 #include "space_ext.h"
@@ -110,7 +112,8 @@ COOP_FIX("creations.choice_world", "BUG-0638", g_choice_world_fix,
 static bool g_late_fix = true;
 COOP_FIX("creations.late_species", "BUG-1289", g_late_fix,
          "creations: a guest without an own creature in this world picks one in Tribe and Civ (the co-op window's row); a choice made outside a world holds for the next world it joins");
-static bool g_choice_unbound[kKinds]; // chosen outside a world in this session: recorded at the first stage world
+static bool g_choice_unbound[kKinds];     // chosen outside a world in this session: recorded at the first stage world
+static bool g_tier_check_pending[kKinds]; // BUG-1866: new unbound/manual pick awaiting Brain-0 tier check (never worlds.ini reloads)
 static double g_late_cycled = -1000;  // the guest's last click on the creature row
 static unsigned g_late_bound, g_late_told;
 static uint32_t g_late_told_world, g_late_seen_world;
@@ -4018,25 +4021,35 @@ static void apply_own_avatar()
                       k.instance, cur.instance);
             return; // not resolvable (yet)
         }
-        // BUG-1849: enforce Brain 0 starter tier guard on entering a fresh Creature world even when
-        // picked in Galaxy Menu or outside local EditorSaves.package.
-        if (C.sess && C.sess->role() == net::Role::Client && game::brain_level() == 0 &&
-            !g_replace_pending[kCreature]) {
-            Option mo = mine(kCreature);
-            Key check_key = mo.key.instance ? mo.key : k;
-            if (!mo.from_host && creation_exceeds_live_tier(kCreature, check_key, prof)) {
-                H->log(M, SK_INFO,
-                       "creations: blocked Brain 0 swap to high-tier creature %08X (here %08X) -> session reset (BUG-1849)",
-                       check_key.instance, k.instance);
-                reset_session_choice(kCreature);
-                if (C.feed)
-                    C.feed(i18n::tr("Creation locked: parts exceed your current stage tier (evolve at your nest)",
-                                    "Существо заблокировано: детали превышают текущий уровень этапа (эволюционируйте у гнезда)"));
-                g_swapped_avatar = av;
-                g_swapped_epoch = epoch;
-                g_swapped_key = cur;
+        // BUG-1849 / BUG-1866: enforce Brain 0 starter tier guard ONLY for new unbound/manual picks (never retroactively
+        // wiping an existing worlds.ini world_record creature on reload/rejoin), and wait until own_progress::guest_synced()
+        // so progressed Guests in Own Progress or Creature Rivals are never checked at stale Brain 0.
+        const bool pending_pick = g_choice_unbound[kCreature] || g_tier_check_pending[kCreature];
+        if (C.sess && C.sess->role() == net::Role::Client && pending_pick && !g_replace_pending[kCreature]) {
+            if ((own_progress::active() || creature_rivals::active()) && !own_progress::guest_synced())
                 return;
+            if (game::brain_level() == 0) {
+                Option mo = mine(kCreature);
+                Key check_key = mo.key.instance ? mo.key : k;
+                if (!mo.from_host && creation_exceeds_live_tier(kCreature, check_key, prof)) {
+                    H->log(M, SK_INFO,
+                           "creations: blocked Brain 0 swap to high-tier creature %08X (here %08X) -> session reset (BUG-1849)",
+                           check_key.instance, k.instance);
+                    uint32_t w = modes::current_world();
+                    if (w && world_record(kCreature, w) == check_key.instance)
+                        world_record_set(kCreature, w, 0);
+                    g_tier_check_pending[kCreature] = false;
+                    reset_session_choice(kCreature);
+                    if (C.feed)
+                        C.feed(i18n::tr("Creation locked: parts exceed your current stage tier (evolve at your nest)",
+                                        "Существо заблокировано: детали превышают текущий уровень этапа (эволюционируйте у гнезда)"));
+                    g_swapped_avatar = av;
+                    g_swapped_epoch = epoch;
+                    g_swapped_key = cur;
+                    return;
+                }
             }
+            g_tier_check_pending[kCreature] = false;
         }
         if (k == g_pre_key && captain::swap_waits(g_prebake_fix, g_pre_bake, now - g_pre_since)) {
             g_pre_waits++; // BUG-1237: not baked yet
@@ -4514,6 +4527,7 @@ static bool adopt_after_editor(double now)
         Option cur_opt = mine(g_adopt_kind);
         if (!(pick == cur_opt.key) || cur_opt.from_host || !g_chosen[g_adopt_kind]) {
             choose(g_adopt_kind, pick);
+            g_tier_check_pending[g_adopt_kind] = false; // BUG-1866: legitimately evolved in nest editor
             H->log(M, SK_INFO, "creations: back from the editor, own %s %08X", kInfo[g_adopt_kind].name, pick.instance);
         }
         if (replaced) {
@@ -4556,6 +4570,7 @@ static bool adopt_after_editor(double now)
         g_opts_read = -100;
         refresh_options(now);
         choose(g_adopt_kind, a);
+        g_tier_check_pending[g_adopt_kind] = false; // BUG-1866: legitimately evolved in editor
         H->log(M, SK_INFO, "creations: back from the editor, own %s %08X", kInfo[g_adopt_kind].name, a.instance);
     }
     return false;
@@ -4636,12 +4651,15 @@ static void late_tick(double now)
     for (int k : {(int)kCreature, (int)kCell})
         if (g_choice_unbound[k]) {
             if (k == kCreature && m == modes::kCreature) {
+                if ((own_progress::active() || creature_rivals::active()) && !own_progress::guest_synced())
+                    continue; // BUG-1866: wait until Guest's real brain level syncs from Host before Brain-0 check
                 int brain = game::brain_level();
                 if (brain < 0)
                     continue; // BUG-1849: wait until avatar exists before evaluating Brain 0 tier guard
                 if (g_chosen[k] && g_choice[k].instance && brain == 0 &&
                     creation_exceeds_live_tier(kCreature, g_choice[k])) {
                     g_choice_unbound[k] = false;
+                    g_tier_check_pending[k] = false;
                     H->log(M, SK_INFO,
                            "creations: lobby creature %08X blocked at Brain 0 for world %08X -> session reset (BUG-1849)",
                            g_choice[k].instance, w);
@@ -5017,6 +5035,8 @@ static void late_reset()
 {
     for (bool& u : g_choice_unbound)
         u = false;
+    for (bool& t : g_tier_check_pending)
+        t = false;
     g_late_told_world = g_late_seen_world = 0;
     g_late_cycled = -1000;
 }
@@ -5072,6 +5092,7 @@ void choose(Kind k, const Key& key)
     // record no world yet; hold the choice for the next planet stage world in late_tick.
     const bool in_planet = game::mode_id() != modes::kMenu && world_name::is_planet(modes::current_world_name());
     g_choice_unbound[k] = g_late_fix && k != kUfo && key.instance && !in_planet;
+    g_tier_check_pending[k] = (k == kCreature && key.instance != 0);
     if (g_choice_world_fix && k != kUfo && C.sess && C.sess->role() == net::Role::Client &&
         !g_choice_unbound[k] && in_planet)
         world_record_set(k, modes::current_world(), key.instance); // BUG-0638 / BUG-1848: update or clear this world's record
@@ -5095,6 +5116,7 @@ void reset_session_choice(Kind k)
     g_chosen[k] = true;
     g_choice[k] = Key{};
     g_choice_unbound[k] = false;
+    g_tier_check_pending[k] = false;
     g_choice_epoch[k] = choice_epoch_now(k);
     g_session_host_epoch[k] = choice_epoch_now(k);
     g_last_check = 0; // share host/world species for this session only; never overwrite choices.ini
@@ -5128,6 +5150,7 @@ bool restore_world_creature(uint32_t inst)
     g_chosen[kCreature] = true;
     g_choice[kCreature] = target;
     g_choice_unbound[kCreature] = false;
+    g_tier_check_pending[kCreature] = false;
     g_choice_epoch[kCreature] = choice_epoch_now(kCreature);
     g_last_check = 0;
     if (H && M)
@@ -5233,10 +5256,11 @@ static bool species_profile_exceeds_tier(void* sp, int brain)
                 if (!ab || !skg::readable(ab, 0x40))
                     continue;
                 uint32_t ab_type = *(uint32_t*)(ab + 8);
-                // Combat (Bite 0x1E..Spit 0x21) and Social (Sing 0x31..Pose 0x34) ability tier levels at +0x3C.
-                if ((ab_type >= 0x1Eu && ab_type <= 0x21u) || (ab_type >= 0x31u && ab_type <= 0x34u)) {
-                    float lvl = *(float*)(ab + 0x3C);
-                    if (std::isfinite(lvl) && lvl > species::kMaxStarterCombatLevel && lvl <= 10.0f)
+                // Combat (Bite 0x1E, Charge 0x1F, Spit 0x20, Strike 0x21) and Social (Dance 0x22, Pose 0x23, Charm 0x24, Sing 0x25).
+                // +0x3C holds prop 0x01B8346A damage/effect magnitude, mapped to discrete level 1..5 via PatchData binary truth (BUG-1866).
+                if ((ab_type >= 0x1Eu && ab_type <= 0x21u) || (ab_type >= 0x22u && ab_type <= 0x25u)) {
+                    int lvl = species::species_ability_level_from_mag(ab_type, *(float*)(ab + 0x3C));
+                    if (lvl > (int)species::kMaxStarterCombatLevel)
                         return true;
                 }
             }

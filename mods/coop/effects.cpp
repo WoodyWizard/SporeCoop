@@ -196,15 +196,19 @@ static Last g_last_tx;
 static std::map<uint8_t, Last> g_last_rx;
 static std::map<uint8_t, Last> g_last_rx_start; // the last start per player (a stop may follow)
 static uint8_t g_last_rx_from = 0xFF;
+static void cell_elec_erase_player(uint8_t id);
+static size_t cell_elec_count_player(uint8_t id);
 PLAYER_STATE("effects",
              [](uint8_t id) {
                  g_last_rx.erase(id);
                  g_last_rx_start.erase(id);
                  if (g_last_rx_from == id)
                      g_last_rx_from = 0xFF;
-             }, // BUG-0422, BUG-1761
+                 cell_elec_erase_player(id);
+             }, // BUG-0422, BUG-1761, BUG-1865
              [](uint8_t id) -> size_t {
-                 return g_last_rx.count(id) + g_last_rx_start.count(id) + (g_last_rx_from == id ? 1 : 0);
+                 return g_last_rx.count(id) + g_last_rx_start.count(id) + (g_last_rx_from == id ? 1 : 0) +
+                        cell_elec_count_player(id);
              });
 // the pool keys we sent a start for: a stop is sent once, not on every frame the game stops a key.
 // A fixed array: this is filled from inside the game's effect creation (no allocation there).
@@ -585,10 +589,290 @@ static uint32_t g_own_only_made, g_own_only_held_tx, g_own_only_held_rx; // test
 static bool g_held_fix = true;
 COOP_FIX("effects.cell_held", "BUG-1266", g_held_fix,
          "cell: a partner's electric zap no longer leaves a trail of giant white rings on your screen (a cell's own glows and charge are drawn by your game)");
-static uint32_t g_held_tx, g_held_rx; // tests: not sent (made by the cell graphics update), not played (an older sender's)
-static bool held_id(uint32_t id) // the electric part's effects (an older partner still sends them)
+static uint32_t g_held_tx, g_held_rx; // tests: not sent (made by the cell graphics update), not played as detached world fx
+static bool held_electric_field(uint32_t id) { return id == 0x17AAB61Fu || id == 0x5CA636DCu; }
+static bool held_zap_bolt(uint32_t id) { return id == 0x7D84966Fu || id == 0xA1FB7133u; }
+static bool held_id(uint32_t id) // the electric part's effects (CellGfx_ElectricField / CellGfx_ZapBolt)
 {
-    return id == 0x17AAB61Fu || id == 0x5CA636DCu || id == 0x7D84966Fu || id == 0xA1FB7133u;
+    return held_electric_field(id) || held_zap_bolt(id);
+}
+
+// BUG-1865: Cell_Step skips Cell_ElectricStep on partner puppets, so partner puppets never ran
+// CellGfx_ElectricField (0x17AAB61F/0x5CA636DC) or CellGfx_ZapBolt (0x7D84966F/0xA1FB7133) locally.
+// Relay rate-limited local-avatar electric charge/bolt events and drive Spore's native CellGfx fields
+// (puppet +0x18A / +0x160 and zapped target +0x190 / +0x174) with strict TTL expiry so partner glow and
+// 21-point animated lightning render smoothly with zero BUG-1266 static-ring trails or leaks.
+struct CellElecCharge {
+    uint8_t player = 0xFF;
+    uint32_t pup_idx = 0;
+    double expires_at = 0.0;
+};
+struct CellElecBolt {
+    uint32_t target_idx = 0;
+    uint32_t attacker_idx = 0;
+    double expires_at = 0.0;
+};
+struct CellZapSent {
+    uint32_t target_idx = 0;
+    double at = 0.0;
+};
+static constexpr size_t kMaxCellElecCharges = 8;
+static constexpr size_t kMaxCellElecBolts = 32;
+static constexpr size_t kMaxCellZapSent = 16;
+static constexpr double kCellElecSendCooldown = 0.25;
+static constexpr double kCellElecChargeTtl = 1.10;
+static constexpr double kCellElecBoltTtl = 0.65;
+static CellElecCharge g_cell_elec_charges[kMaxCellElecCharges];
+static size_t g_cell_elec_charge_n;
+static CellElecBolt g_cell_elec_bolts[kMaxCellElecBolts];
+static size_t g_cell_elec_bolt_n;
+static CellZapSent g_cell_zap_sent[kMaxCellZapSent];
+static size_t g_cell_zap_sent_n;
+static double g_cell_elec_field_tx_at;
+static uint32_t g_cell_elec_tx, g_cell_elec_rx;
+
+static bool cell_pool_info(uint8_t*& data, uint32_t& count, uint32_t& av_idx)
+{
+    data = nullptr;
+    count = 0;
+    av_idx = 0;
+    if (game::mode_id() != modes::kCell || modes::cell_leaving())
+        return false;
+    uint8_t* g = modes::cell_game();
+    if (!g || !skg::readable(g, 0x4120))
+        return false;
+    uint8_t* d = *(uint8_t**)(g + 0x1C);
+    uint32_t high = *(uint32_t*)(g + 0x1C + 0x10);
+    uint32_t stride = *(uint32_t*)(g + 0x1C + 0x14);
+    uint32_t cap = *(uint32_t*)(g + 0x1C + 0x18);
+    if (!d || stride != 0x398u || !cap)
+        return false;
+    uint32_t n = std::min(high, std::min(cap, 4096u));
+    if (!n || !skg::readable(d, (size_t)n * 0x398u))
+        return false;
+    data = d;
+    count = n;
+    av_idx = *(uint32_t*)(g + 0x411C);
+    return true;
+}
+
+static bool cell_zap_sent_ready(uint32_t target_idx, double t)
+{
+    for (size_t i = 0; i < g_cell_zap_sent_n; i++) {
+        if (g_cell_zap_sent[i].target_idx == target_idx)
+            return (t - g_cell_zap_sent[i].at) >= kCellElecSendCooldown;
+    }
+    return true;
+}
+
+static void cell_zap_sent_note(uint32_t target_idx, double t)
+{
+    for (size_t i = 0; i < g_cell_zap_sent_n; i++) {
+        if (g_cell_zap_sent[i].target_idx == target_idx) {
+            g_cell_zap_sent[i].at = t;
+            return;
+        }
+    }
+    if (g_cell_zap_sent_n >= kMaxCellZapSent) {
+        size_t old = 0;
+        for (size_t i = 1; i < g_cell_zap_sent_n; i++)
+            if (g_cell_zap_sent[i].at < g_cell_zap_sent[old].at)
+                old = i;
+        g_cell_zap_sent[old] = {target_idx, t};
+        return;
+    }
+    g_cell_zap_sent[g_cell_zap_sent_n++] = {target_idx, t};
+}
+
+static void cell_elec_set_charge(uint8_t player, uint8_t* pup, uint32_t pup_idx, float zap_range, double expires_at)
+{
+    *(float*)(pup + 0x160) = zap_range;
+    *(uint8_t*)(pup + 0x18A) = 1;
+    for (size_t i = 0; i < g_cell_elec_charge_n; i++) {
+        if (g_cell_elec_charges[i].player == player) {
+            if (g_cell_elec_charges[i].pup_idx != pup_idx) {
+                uint8_t* old = modes::cell_at(g_cell_elec_charges[i].pup_idx);
+                if (old && modes::cell_is_puppet(old) && skg::readable(old, 0x194))
+                    *(uint8_t*)(old + 0x18A) = 0;
+            }
+            g_cell_elec_charges[i].pup_idx = pup_idx;
+            g_cell_elec_charges[i].expires_at = std::max(g_cell_elec_charges[i].expires_at, expires_at);
+            return;
+        }
+    }
+    if (g_cell_elec_charge_n >= kMaxCellElecCharges) {
+        uint8_t* old = modes::cell_at(g_cell_elec_charges[0].pup_idx);
+        if (old && modes::cell_is_puppet(old) && skg::readable(old, 0x194))
+            *(uint8_t*)(old + 0x18A) = 0;
+        memmove(g_cell_elec_charges, g_cell_elec_charges + 1,
+                (g_cell_elec_charge_n - 1) * sizeof g_cell_elec_charges[0]);
+        g_cell_elec_charge_n--;
+    }
+    g_cell_elec_charges[g_cell_elec_charge_n++] = {player, pup_idx, expires_at};
+}
+
+static void cell_elec_set_bolt(uint8_t* target, uint32_t tidx, uint32_t attacker_idx, double expires_at)
+{
+    *(uint32_t*)(target + 0x190) = attacker_idx;
+    *(uint32_t*)(target + 0x174) = 0xFFFFFFFFu;
+    for (size_t i = 0; i < g_cell_elec_bolt_n; i++) {
+        if (g_cell_elec_bolts[i].target_idx == tidx) {
+            g_cell_elec_bolts[i].attacker_idx = attacker_idx;
+            g_cell_elec_bolts[i].expires_at = expires_at;
+            return;
+        }
+    }
+    if (g_cell_elec_bolt_n >= kMaxCellElecBolts) {
+        uint8_t* old = modes::cell_at(g_cell_elec_bolts[0].target_idx);
+        if (old && skg::readable(old, 0x194) && *(uint32_t*)(old + 0x190) == g_cell_elec_bolts[0].attacker_idx)
+            *(uint32_t*)(old + 0x190) = 0;
+        memmove(g_cell_elec_bolts, g_cell_elec_bolts + 1, (g_cell_elec_bolt_n - 1) * sizeof g_cell_elec_bolts[0]);
+        g_cell_elec_bolt_n--;
+    }
+    g_cell_elec_bolts[g_cell_elec_bolt_n++] = {tidx, attacker_idx, expires_at};
+}
+
+static void cell_elec_clear(bool touch_cells)
+{
+    if (touch_cells && game::mode_id() == modes::kCell && !modes::cell_leaving()) {
+        for (size_t i = 0; i < g_cell_elec_charge_n; i++) {
+            uint8_t* pup = modes::cell_at(g_cell_elec_charges[i].pup_idx);
+            if (pup && modes::cell_is_puppet(pup) && skg::readable(pup, 0x194))
+                *(uint8_t*)(pup + 0x18A) = 0;
+        }
+        for (size_t i = 0; i < g_cell_elec_bolt_n; i++) {
+            uint8_t* tc = modes::cell_at(g_cell_elec_bolts[i].target_idx);
+            if (tc && skg::readable(tc, 0x194) && *(uint32_t*)(tc + 0x190) == g_cell_elec_bolts[i].attacker_idx)
+                *(uint32_t*)(tc + 0x190) = 0;
+        }
+    }
+    g_cell_elec_charge_n = 0;
+    g_cell_elec_bolt_n = 0;
+    g_cell_zap_sent_n = 0;
+    g_cell_elec_field_tx_at = 0.0;
+}
+
+static void cell_elec_erase_player(uint8_t id)
+{
+    bool live_cell = game::mode_id() == modes::kCell && !modes::cell_leaving();
+    size_t w = 0;
+    for (size_t i = 0; i < g_cell_elec_charge_n; i++) {
+        if (g_cell_elec_charges[i].player == id) {
+            if (live_cell) {
+                uint8_t* pup = modes::cell_at(g_cell_elec_charges[i].pup_idx);
+                if (pup && modes::cell_is_puppet(pup) && skg::readable(pup, 0x194))
+                    *(uint8_t*)(pup + 0x18A) = 0;
+            }
+            continue;
+        }
+        g_cell_elec_charges[w++] = g_cell_elec_charges[i];
+    }
+    g_cell_elec_charge_n = w;
+}
+
+static size_t cell_elec_count_player(uint8_t id)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < g_cell_elec_charge_n; i++)
+        if (g_cell_elec_charges[i].player == id)
+            n++;
+    return n;
+}
+
+static void cell_elec_tick(double t_now)
+{
+    if (game::mode_id() != modes::kCell || modes::cell_leaving()) {
+        cell_elec_clear(false);
+        return;
+    }
+    size_t wc = 0;
+    for (size_t i = 0; i < g_cell_elec_charge_n; i++) {
+        CellElecCharge e = g_cell_elec_charges[i];
+        uint8_t* pup = modes::cell_at(e.pup_idx);
+        if (!pup || !modes::cell_is_puppet(pup) || !skg::readable(pup, 0x194))
+            continue;
+        if (t_now >= e.expires_at || *(uint8_t*)(pup + 0x112) != 0 || *(uint8_t*)(pup + 0x113) != 0) {
+            *(uint8_t*)(pup + 0x18A) = 0;
+            continue;
+        }
+        g_cell_elec_charges[wc++] = e;
+    }
+    g_cell_elec_charge_n = wc;
+
+    size_t wb = 0;
+    for (size_t i = 0; i < g_cell_elec_bolt_n; i++) {
+        CellElecBolt b = g_cell_elec_bolts[i];
+        uint8_t* tc = modes::cell_at(b.target_idx);
+        if (!tc || !skg::readable(tc, 0x194))
+            continue;
+        uint8_t* ac = modes::cell_at(b.attacker_idx);
+        if (t_now >= b.expires_at || !ac || !skg::readable(ac, 0x114) || *(uint8_t*)(ac + 0x112) != 0) {
+            if (*(uint32_t*)(tc + 0x190) == b.attacker_idx)
+                *(uint32_t*)(tc + 0x190) = 0;
+            continue;
+        }
+        g_cell_elec_bolts[wb++] = b;
+    }
+    g_cell_elec_bolt_n = wb;
+}
+
+static void apply_cell_electric_rx(uint8_t player, uint32_t id, const uint8_t* xf, double t_now)
+{
+    if (game::mode_id() != modes::kCell || modes::cell_leaving() || !C.puppet_of)
+        return;
+    uint8_t* pup = (uint8_t*)C.puppet_of(player);
+    if (!pup || !modes::cell_usable(pup) || !modes::cell_is_puppet(pup) || !skg::readable(pup, 0x250))
+        return;
+    if (*(uint8_t*)(pup + 0x112) != 0 || *(uint8_t*)(pup + 0x113) != 0)
+        return;
+    uint32_t pup_idx = *(uint32_t*)pup;
+    if (!pup_idx)
+        return;
+    float pup_sz = *(float*)(pup + 0x58);
+    if (!std::isfinite(pup_sz) || pup_sz <= 0.05f || pup_sz > 50.f)
+        pup_sz = 1.0f;
+    if (held_electric_field(id)) {
+        float sc = *(const float*)(xf + 0x10);
+        float zap_range = (std::isfinite(sc) && sc > 0.1f) ? std::clamp(sc * 0.5f, 0.4f, 25.0f)
+                                                           : std::clamp(pup_sz * 3.0f, 0.5f, 15.0f);
+        cell_elec_set_charge(player, pup, pup_idx, zap_range, t_now + kCellElecChargeTtl);
+        g_cell_elec_rx++;
+        return;
+    }
+    if (held_zap_bolt(id)) {
+        const float* fp = (const float*)(xf + 4);
+        net::Vec3 tpos{fp[0], fp[1], fp[2]};
+        uint8_t* data = nullptr;
+        uint32_t count = 0, av_idx = 0;
+        if (cell_pool_info(data, count, av_idx)) {
+            uint8_t* best_c = nullptr;
+            uint32_t best_idx = 0;
+            float best_d = std::max(3.5f, pup_sz * 3.0f);
+            for (uint32_t i = 0; i < count; i++) {
+                uint8_t* c = data + (size_t)i * 0x398u;
+                uint32_t idx = *(uint32_t*)c;
+                if (!idx || (idx & 0xFFFFu) != i || idx == pup_idx)
+                    continue;
+                if (*(uint8_t*)(c + 0x112) != 0)
+                    continue;
+                net::Vec3 cp{*(float*)(c + 0x4C), *(float*)(c + 0x50), *(float*)(c + 0x54)};
+                if (!net::finite3(&cp.x))
+                    continue;
+                float d = net::dist(cp, tpos);
+                if (d < best_d) {
+                    best_d = d;
+                    best_c = c;
+                    best_idx = idx;
+                }
+            }
+            if (best_c && best_idx)
+                cell_elec_set_bolt(best_c, best_idx, pup_idx, t_now + kCellElecBoltTtl);
+        }
+        float def_range = std::clamp(pup_sz * 3.0f, 0.5f, 15.0f);
+        if (*(uint8_t*)(pup + 0x18A) == 0)
+            cell_elec_set_charge(player, pup, pup_idx, def_range, t_now + kCellElecBoltTtl);
+        g_cell_elec_rx++;
+    }
 }
 static float fx_scale(void* fx) // the effect's uniform scale: its transform (effect +0x9C) +0x10
 {
@@ -773,9 +1057,55 @@ static void process_world(void* fx, uint32_t id)
     }
     bool held = game::effect_cell_held(fx);
     note_recent('m', C.sess->my_id(), id, p, fx_scale(fx), held); // tests (BUG-1243): every world effect this game made
-    if (g_held_fix && held) { // BUG-1266: the partner's game draws the cell's own effects itself
-        g_held_tx++;
-        return;
+    bool cell_elec_override = false;
+    uint32_t cell_zap_target = 0;
+    double t = now();
+    if (g_held_fix && held) { // BUG-1266 / BUG-1865: block non-electric held gfx; relay rate-limited avatar electric VFX
+        if (game::mode_id() == modes::kCell && held_id(id)) {
+            uint8_t* data = nullptr;
+            uint32_t count = 0, av_idx = 0;
+            if (cell_pool_info(data, count, av_idx) && av_idx) {
+                uint8_t* av = modes::cell_at(av_idx);
+                if (av && modes::cell_usable(av) && skg::readable(av, 0x194)) {
+                    if (held_electric_field(id)) {
+                        net::Vec3 ap{*(float*)(av + 0x4C), *(float*)(av + 0x50), *(float*)(av + 0x54)};
+                        float av_sz = *(float*)(av + 0x58);
+                        float max_r = std::max(3.5f, (std::isfinite(av_sz) && av_sz > 0.f ? av_sz : 1.f) * 3.0f);
+                        if (*(uint8_t*)(av + 0x18A) != 0 && net::finite3(&ap.x) && net::dist(ap, p) <= max_r &&
+                            (t - g_cell_elec_field_tx_at) >= kCellElecSendCooldown) {
+                            cell_elec_override = true;
+                        }
+                    } else if (held_zap_bolt(id)) {
+                        uint32_t best_idx = 0;
+                        float best_d = 1e9f;
+                        for (uint32_t i = 0; i < count; i++) {
+                            uint8_t* c = data + (size_t)i * 0x398u;
+                            uint32_t idx = *(uint32_t*)c;
+                            if (!idx || (idx & 0xFFFFu) != i || *(uint32_t*)(c + 0x190) != av_idx)
+                                continue;
+                            net::Vec3 cp{*(float*)(c + 0x4C), *(float*)(c + 0x50), *(float*)(c + 0x54)};
+                            if (!net::finite3(&cp.x))
+                                continue;
+                            float csz = *(float*)(c + 0x58);
+                            float tol = std::max(1.5f, (std::isfinite(csz) && csz > 0.f ? csz : 1.f) * 1.5f);
+                            float d = net::dist(cp, p);
+                            if (d <= tol && d < best_d) {
+                                best_d = d;
+                                best_idx = idx;
+                            }
+                        }
+                        if (best_idx && cell_zap_sent_ready(best_idx, t)) {
+                            cell_elec_override = true;
+                            cell_zap_target = best_idx;
+                        }
+                    }
+                }
+            }
+        }
+        if (!cell_elec_override) {
+            g_held_tx++;
+            return;
+        }
     }
     if (g_own_only_fix && own_only(id)) { // BUG-1243: the own cell's hatch is no picture for a partner
         g_own_only_held_tx++;
@@ -794,7 +1124,7 @@ static void process_world(void* fx, uint32_t id)
     constexpr uint32_t kTribeHutBuyFx = 0xDB6F2233u;
     if (id == kTribeHutBuyFx && tribe_rivals::active())
         return;
-    if (!C.near_local || !C.near_local(p)) {
+    if (!cell_elec_override && (!C.near_local || !C.near_local(p))) {
         g_w_far++;
         if (g_log)
             H->log(M, SK_INFO, "effect: world id %08X at %.2f %.2f %.2f is not on the local player", id, p.x, p.y, p.z);
@@ -810,11 +1140,17 @@ static void process_world(void* fx, uint32_t id)
         g_w_seen++;
         return;
     }
-    double t = now();
     if (!take_token(t)) {
         g_dropped++;
         g_w_rate++;
         return;
+    }
+    if (cell_elec_override) {
+        if (cell_zap_target)
+            cell_zap_sent_note(cell_zap_target, t);
+        else
+            g_cell_elec_field_tx_at = t;
+        g_cell_elec_tx++;
     }
     world_sent_add(fx, id);
     g_world++;
@@ -874,6 +1210,7 @@ static bool live_sync_world(uint32_t mode, uint32_t world)
             q_clear();
             world_sent_clear();
             g_sent_n = 0;
+            cell_elec_clear(false);
         }
         g_live_dropped += (uint32_t)g_live_n;
         g_live_n = 0;
@@ -1251,6 +1588,7 @@ void tick(double)
     }
     double t2 = H ? H->time_seconds() : 0;
     live_tick(t0, cur_mode, cur_world);
+    cell_elec_tick(t0);
     mirror_fx::tick_live(t0);
     double t3 = H ? H->time_seconds() : 0;
     world_sent_clear();
@@ -1365,10 +1703,6 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     }
     if (!stop && pool == 5 && id == 0xDB6F2233u && tribe_rivals::active())
         return; // RTS-02: never relay or play foreign kHutBuyFx in Tribe Rivals
-    if (!stop && pool == 5 && g_held_fix && held_id(id) && game::mode_id() == modes::kCell) { // BUG-1266: an older partner's
-        g_held_rx++;
-        return;
-    }
     if (!stop && pool == 5 && foreign_id(id)) {
         g_rx_foreign++;
         if (g_log)
@@ -1449,6 +1783,13 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         g_rivals_fow_rx++;
         if (g_log)
             H->log(M, SK_INFO, "effect: from %u skipped, Rivals fog-of-war (id %08X pool %u)", player, id, pool);
+        return;
+    }
+    if (!stop && pool == 5 && g_held_fix && held_id(id) && game::mode_id() == modes::kCell) {
+        // BUG-1266 / BUG-1865: drive Spore's native CellGfx_ElectricField / CellGfx_ZapBolt on the partner's
+        // puppet and zapped target instead of spawning a detached 8 s world effect (no giant white rings trail).
+        apply_cell_electric_rx(player, id, xf, now());
+        g_held_rx++;
         return;
     }
     if (!stop && game::mode_id() == modes::kCreature) {
@@ -1625,6 +1966,8 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
     g_live_stopped = g_live_expired = g_live_released = g_live_dropped = 0;
     g_live_mode = g_live_world = 0;
     g_live_init = false;
+    g_cell_elec_tx = g_cell_elec_rx = 0;
+    cell_elec_clear(false);
     game::set_effect_relay_enabled(g_fix);
     game::set_effect_listener(on_local_effect);
     game::set_world_effect_listener(on_world_effect);
@@ -1645,6 +1988,7 @@ void on_session_end()
     // live in is still the one being played (a session can end during a world teardown: then the list
     // is dropped like on a stage change, never called into)
     bool same_world = g_live_init && game::mode_id() == g_live_mode && (C.world ? C.world() : 0) == g_live_world;
+    cell_elec_clear(same_world);
     for (size_t i = 0; i < g_live_n && same_world; i++) {
         if (g_live[i].attach_key != 0) {
             if (void* pup = partner_puppet(g_live[i].player))
@@ -1667,6 +2011,7 @@ static void on_world_change(const lifecycle::Ctx&)
     q_clear();
     world_sent_clear();
     g_sent_n = 0;
+    cell_elec_clear(false);
     g_live_dropped += (uint32_t)g_live_n;
     g_live_n = 0;
     g_watch_own_snap = WatchSnap{};
@@ -1870,8 +2215,9 @@ std::string status()
     snprintf(b, sizeof b, "effects cell own only: fix=%d made=%u held_tx=%u held_rx=%u\n", (int)g_own_only_fix, g_own_only_made,
              g_own_only_held_tx, g_own_only_held_rx); // BUG-1243
     s += b;
-    snprintf(b, sizeof b, "effects cell held: fix=%d made=%u not_sent=%u not_played=%u\n", (int)g_held_fix, game::cell_held_effects(),
-             g_held_tx, g_held_rx); // BUG-1266
+    snprintf(b, sizeof b, "effects cell held: fix=%d made=%u not_sent=%u not_played=%u elec_tx=%u elec_rx=%u\n",
+             (int)g_held_fix, game::cell_held_effects(), g_held_tx, g_held_rx, g_cell_elec_tx,
+             g_cell_elec_rx); // BUG-1266 / BUG-1865
     s += b;
     snprintf(b, sizeof b, "effects elsewhere: not sent=%u not played=%u other_stages=%d space=%d stage_skipped=%u\n",
              g_elsewhere_tx, g_elsewhere_rx, (int)g_other_stages, (int)g_space, g_stage_skipped);

@@ -1096,6 +1096,8 @@ static void kept_tick(double now)
         const Roster* host = roster_of(0);
         bool keep_rival_home = g_keep_reload_fix && spacerivals::active();
         bool shared_mode = !spaceext::rivals() && !spacerivals::active();
+        uint32_t my_place = spaceext::ctx().my_place ? spaceext::ctx().my_place() : 0u;
+        uint32_t landed_planet = (my_place & 0x40000000u) ? (my_place & 0x3FFFFFFFu) : 0u;
         if (me && host)
             for (auto& c : me->colonies) {
                 if (g_restore_cities.count(c.planet))
@@ -1107,12 +1109,12 @@ static void kept_tick(double now)
                     continue;
                 std::vector<uint8_t> blob = spaceext::colony_cities(c.planet);
                 uint32_t h = blob_hash(blob);
-                if (blob.empty() || g_cities_sent_hash[c.planet] == h)
-                    continue;
-                g_cities_sent_hash[c.planet] = h;
-                send_cities(K_COLONY, 0, c.planet, blob);
-                g_cities_sent++;
-                if (edited_shared)
+                if (!blob.empty() && g_cities_sent_hash[c.planet] != h) {
+                    g_cities_sent_hash[c.planet] = h;
+                    send_cities(K_COLONY, 0, c.planet, blob);
+                    g_cities_sent++;
+                }
+                if (spacelogic::should_clear_edited_shared_planet(edited_shared, c.planet, landed_planet))
                     g_edited_shared_planets.erase(c.planet);
             }
     }

@@ -82,8 +82,8 @@ constexpr uint8_t kCivSpecMilitary  = 1;
 constexpr uint8_t kCivSpecEconomic  = 2;
 constexpr uint8_t kCivSpecReligious = 3;
 
-// BUG-1565: canonical Space philosophy presets. Each 4-card (Cell, Creature, Tribe, Civ) tuple matches
-// Spore's native 4x4x4x4 SpaceArchetype_FromTraits lookup table (.rdata 0x013F3E00 in GOG 2024 SporeApp.exe).
+// BUG-1565 / BUG-1873: canonical Space philosophy presets. Each 4-card (Cell, Creature, Tribe, Civ) tuple matches
+// Spore's native 4x4x4x4 SpaceArchetype_FromTraits lookup table (.rdata 0x013F3DF0 in GOG 2024 SporeApp.exe).
 // Wanderer is the unique blank-history entry (0, 0, 0, 0) -> 0xA5656E84.
 struct PhilosophyPreset {
     const char* key;      // lowercase CLI name

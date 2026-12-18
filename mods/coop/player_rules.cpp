@@ -517,6 +517,154 @@ static uint32_t g_roar_sent, g_roar_got, g_roar_played, g_roar_hit, g_roar_bad, 
 static constexpr uint32_t kRoar = 0x31, kSirenSong = 0x32;
 static constexpr uint32_t kCreatureNoun = 0x18EB45Eu;
 
+// BUG-1860: Guest proxies have NPCTickAI suppressed, so BT goal slot (2, 1) started with FLT_MAX during
+// Siren Song (both Guest-cast and Host-relayed) never expires natively. Track each pacified proxy's deadline
+// and explicitly end goal slot (2, 1) via BT_GoalSlotEnd once `secs` elapses.
+struct ProxySirenGoal {
+    game::LiveRef ref;
+    double expires_at = 0.0;
+};
+static std::vector<ProxySirenGoal> g_proxy_siren;
+LIFECYCLE_STATE("player_rules.proxy_siren", lifecycle::kSession | lifecycle::kWorld, nullptr,
+                [] { g_proxy_siren.clear(); }, []() -> size_t { return g_proxy_siren.size(); });
+
+static void track_proxy_siren(void* px, double expires_at)
+{
+    game::LiveRef ref = game::live_ref(px, kCreatureNoun);
+    if (!ref)
+        return;
+    for (auto& e : g_proxy_siren) {
+        if (e.ref.p == ref.p && e.ref.serial == ref.serial) {
+            e.expires_at = std::max(e.expires_at, expires_at);
+            return;
+        }
+    }
+    g_proxy_siren.push_back({ref, expires_at});
+}
+
+static void clear_siren_goal(void* px)
+{
+    if (!px || !a_GoalFind || !a_GoalEnd || !skg::readable((uint8_t*)px + 0xB48, 4))
+        return;
+    void* goals = *(void**)((uint8_t*)px + 0xB48);
+    if (!goals || !skg::readable(goals, 4))
+        return;
+    for (int k = 0; k < 8; k++) {
+        uint32_t h = skg::thiscall<uint32_t>(a_GoalFind, goals, 2, 1, 0, 0);
+        if (h == 0xFFFFFFFFu)
+            break;
+        skg::thiscall<void>(a_GoalEnd, goals, h);
+    }
+}
+
+static void proxy_siren_tick(double now)
+{
+    if (g_proxy_siren.empty())
+        return;
+    if (!is_guest() || !game::in_creature_stage()) {
+        g_proxy_siren.clear();
+        return;
+    }
+    for (auto it = g_proxy_siren.begin(); it != g_proxy_siren.end();) {
+        void* px = game::live(it->ref);
+        if (!px) {
+            it = g_proxy_siren.erase(it);
+            continue;
+        }
+        if (now >= it->expires_at || game::is_dead(px)) {
+            clear_siren_goal(px);
+            it = g_proxy_siren.erase(it);
+            continue;
+        }
+        ++it;
+    }
+}
+
+static void track_local_guest_siren_proxies(const net::Vec3& at, float range, float secs)
+{
+    if (!is_guest() || !a_GoalFind || !H || !std::isfinite(range) || !std::isfinite(secs) || secs <= 0.f)
+        return;
+    struct Q {
+        net::Vec3 at;
+        float range;
+        double expires_at;
+    } q{at, std::clamp(range, 1.f, 100.f) + 4.f, H->time_seconds() + std::clamp(secs, 1.f, 120.f)};
+    game::for_each_object(
+        [](void* o, uint32_t noun, void* u) {
+            auto* q = (Q*)u;
+            if (noun != kCreatureNoun || !npc::is_proxy(o) || !game::creature_listed(o) || game::is_dead(o) ||
+                !skg::readable((uint8_t*)o + 0xB48, 4))
+                return true;
+            if (net::dist(game::position(o), q->at) > q->range)
+                return true;
+            void* goals = *(void**)((uint8_t*)o + 0xB48);
+            if (goals && skg::readable(goals, 4) &&
+                skg::thiscall<uint32_t>(a_GoalFind, goals, 2, 1, 0, 0) != 0xFFFFFFFFu)
+                track_proxy_siren(o, q->expires_at);
+            return true;
+        },
+        &q);
+}
+
+static void siren_on_guest(uint8_t caster, float range, float secs, const net::Vec3* wire_pos)
+{
+    if (!is_guest() || !game::in_creature_stage() || !game::avatar() || !H || !a_GoalStart || !a_GoalFind ||
+        !a_GoalEnd || !a_IsEpic)
+        return;
+    void* roarer = (caster == own_id_early()) ? game::avatar() : relay_puppet(caster);
+    if (!roarer && !wire_pos)
+        return;
+    net::Vec3 at = (wire_pos && net::finite3(&wire_pos->x)) ? *wire_pos : game::position(roarer);
+    uint32_t roarer_sp =
+        (roarer && skg::readable((uint8_t*)roarer + 0xB20, 4)) ? *(uint32_t*)((uint8_t*)roarer + 0xB20) : 0u;
+    struct Q {
+        net::Vec3 at;
+        float range, secs;
+        uint32_t roarer_sp;
+        double expires_at;
+        uint32_t hit;
+    } q{at, range, secs, roarer_sp, H->time_seconds() + std::clamp(secs, 1.f, 120.f), 0};
+    game::for_each_object(
+        [](void* o, uint32_t noun, void* u) {
+            auto* q = (Q*)u;
+            uint8_t* t = (uint8_t*)o;
+            if (noun != kCreatureNoun || !npc::is_proxy(o) || !game::creature_listed(o) || !skg::readable(t, 0xB60))
+                return true;
+            if (t[0xB5E] || skg::thiscall<bool>(a_IsEpic, t))
+                return true;
+            if (q->roarer_sp && *(uint32_t*)(t + 0xB20) == q->roarer_sp)
+                return true;
+            if (net::dist(game::position(o), q->at) > q->range)
+                return true;
+            uint8_t* ai = *(uint8_t**)(t + 0xB4C);
+            void* goals = *(void**)(t + 0xB48);
+            if (!ai || !goals || !skg::readable(goals, 4))
+                return true;
+            if (a_SirenClearAggro && q->roarer_sp)
+                skg::cdecl_call<void>(a_SirenClearAggro, (void*)t, q->roarer_sp);
+            if (a_StimClear)
+                skg::thiscall<void>(a_StimClear, ai + 8, 0x400u, 0u);
+            if (skg::thiscall<uint32_t>(a_GoalFind, goals, 2, 1, 0, 0) == 0xFFFFFFFFu) {
+                uint32_t data32[8]{};
+                float dur = q->secs;
+                memcpy(data32, &dur, sizeof(dur));
+                skg::thiscall<uint32_t>(a_GoalStart, goals, 2, 1, (void*)nullptr, 3.4028235e38f, (void*)data32, (void*)t);
+            }
+            uint32_t fh = skg::thiscall<uint32_t>(a_GoalFind, goals, 1, 1, 0, 0);
+            if (fh != 0xFFFFFFFFu)
+                skg::thiscall<void>(a_GoalEnd, goals, fh);
+            track_proxy_siren(o, q->expires_at);
+            q->hit++;
+            return true;
+        },
+        &q);
+    g_roar_played++;
+    g_roar_hit += q.hit;
+    g_roar_last_type = kSirenSong;
+    H->log(M, SK_INFO, "rules: host-relayed siren song of player %u (%.0f m, %.1f s): %u proxies pacified (BUG-1860)",
+           (unsigned)caster, range, secs, q.hit);
+}
+
 static uint8_t* ability_ptr(void* c, int idx)
 {
     if (!c || idx < 0 || idx >= skg::vcall<int>(c, 0xB0 / 4))
@@ -544,12 +692,35 @@ static int __cdecl h_AbilityTick(void* c, int a2, int a3, int a4, int a5, uint32
 {
     if (c && c == game::avatar() && revive::down())
         return 0; // BUG-1685: block special abilities while knocked out
+    bool track_guest_siren = false;
+    float guest_siren_range = 0.f, guest_siren_secs = 0.f;
+    net::Vec3 guest_siren_at{};
     if (c && st && st[1] == 0 && c == game::avatar() && game::in_creature_stage()) {
         uint8_t* ab = ability_ptr(c, (int)st[0]);
         uint32_t abt = ab ? *(uint32_t*)(ab + 8) : 0;
         if (is_host() && abt == 0x33 && drama::flock_active()) {
             // GD-52 (BUG-1808): inform Host when the single shared Summon Flock event is already active ("none idle").
             notify_flock_busy();
+        }
+        // BUG-1860: relay Host Siren Song (0x32) to Guests so Guests apply timed BT goal (2, 1) on nearby proxies.
+        if (is_host() && abt == kSirenSong && C.sess) {
+            float range = *(float*)(ab + 0xA8) + *(float*)(ab + 0xF4), secs = *(float*)(ab + 0xA0);
+            if (std::isfinite(range) && range > 0.f && range <= 100.f &&
+                std::isfinite(secs) && secs > 0.f && secs <= 120.f) {
+                net::Vec3 at = game::position(c);
+                net::Writer w;
+                w.u8(K_ROAR);
+                w.u32(kSirenSong);
+                w.f32(range);
+                w.f32(secs);
+                w.u8(0u);
+                w.f32(at.x);
+                w.f32(at.y);
+                w.f32(at.z);
+                C.sess->broadcast_reliable(net::MSG_PLAYER_RULE, w);
+                g_roar_sent++;
+                g_roar_last_type = abt;
+            }
         }
         if (is_guest() && !host_away()) {
             if (abt == 0x33 && drama::g_flock_relay) { // BUG-0736: the own Summon Flock
@@ -569,10 +740,21 @@ static int __cdecl h_AbilityTick(void* c, int a2, int a3, int a4, int a5, uint32
                 C.sess->send_reliable_to(0, net::MSG_PLAYER_RULE, w);
                 g_roar_sent++;
                 g_roar_last_type = abt;
+                if (abt == kSirenSong) {
+                    track_guest_siren = true;
+                    guest_siren_range = range;
+                    guest_siren_secs = secs;
+                    guest_siren_at = game::position(c);
+                }
             }
         }
     }
-    return o_AbilityTick(c, a2, a3, a4, a5, st);
+    int r = o_AbilityTick(c, a2, a3, a4, a5, st);
+    // BUG-1860: record any AI-less proxies that just received BT goal (2, 1) from local Guest Siren Song
+    // so proxy_siren_tick clears the FLT_MAX goal after `secs` expires.
+    if (track_guest_siren)
+        track_local_guest_siren_proxies(guest_siren_at, guest_siren_range, guest_siren_secs);
+    return r;
 }
 
 struct RoarQ {
@@ -658,6 +840,21 @@ static void roar_on_host(uint8_t from, uint32_t type, float range, float secs)
     g_roar_played++;
     g_roar_hit += q.hit;
     g_roar_last_type = type;
+    // BUG-1860: in 3p/4p, forward Guest Siren Song to other Guests too so their proxies get timed BT goal (2, 1)
+    if (type == kSirenSong && C.sess) {
+        net::Writer w;
+        w.u8(K_ROAR);
+        w.u32(kSirenSong);
+        w.f32(range);
+        w.f32(secs);
+        w.u8(from);
+        w.f32(q.at.x);
+        w.f32(q.at.y);
+        w.f32(q.at.z);
+        for (const auto& pl : C.sess->players())
+            if (pl.id != 0 && pl.id != from)
+                C.sess->send_reliable_to(pl.id, net::MSG_PLAYER_RULE, w);
+    }
     H->log(M, SK_INFO, "rules: %s of player %u (%.0f m, %.1f s): %u creatures of the host's game heard it",
            type == kSirenSong ? "siren song" : "roar", from, range, secs, q.hit);
 }
@@ -1312,6 +1509,7 @@ static bool ufo_save_filter(void* o, uint32_t noun)
 
 void tick(double now)
 {
+    proxy_siren_tick(now); // BUG-1860: expire timed Siren Song BT goals (2, 1) on AI-less Guest proxies
     if (!g_thrown.empty() || !g_puts.empty() || !g_carried.empty() || !g_synced.empty())
         carry_tick(now);
     // BUG-1770 (EARLY-18): sync Guest Sneak/Sprint transitions (including natural exit on energy/combat/death/editor)
@@ -1594,14 +1792,31 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     } else if (kind == K_ROAR) {
         uint32_t t = r.u32();
         float range = r.f32(), secs = r.f32();
-        if (!r.ok() || from == 0 || !is_host())
+        if (!r.ok())
             return;
-        g_roar_got++;
         if ((t != kRoar && t != kSirenSong) || !std::isfinite(range) || range <= 0 || range > 100 ||
             !std::isfinite(secs) || secs <= 0 || secs > 120) {
             g_roar_bad++;
             return;
         }
+        if (from == 0 && is_guest()) {
+            // BUG-1860: Host -> Guest Siren Song relay with timed BT goal (2, 1) expiry on Guest proxies
+            if (t != kSirenSong)
+                return;
+            g_roar_got++;
+            uint8_t caster = r.left() >= 1 ? r.u8() : 0u;
+            net::Vec3 wp{};
+            bool has_pos = false;
+            if (r.left() >= 12) {
+                wp = {r.f32(), r.f32(), r.f32()};
+                has_pos = r.ok() && net::finite3(&wp.x);
+            }
+            siren_on_guest(caster, range, secs, has_pos ? &wp : nullptr);
+            return;
+        }
+        if (from == 0 || !is_host())
+            return;
+        g_roar_got++;
         roar_on_host(from, t, range, secs);
     } else if (kind == K_PACK_STANCE) { // BUG-1657: Guest Sneak/Sprint applied to Guest's own pack on Host
         uint8_t sprint = r.u8();

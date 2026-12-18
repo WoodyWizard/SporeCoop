@@ -33,11 +33,14 @@ static dna_own::AwayDnaCap g_away_cap;
 int g_home_kill_suppress_count = 0;
 double g_home_kill_suppress_until = 0.0;
 static int g_last_dna_mode = -1; // BUG-1850: detect live all.shared_dna flips (0 <-> 1)
+static bool g_pending_wallet_seed = false; // BUG-1868: defer 1->0 wallet seed until Creature avatar is live & !save_busy()
 static constexpr uint8_t kDnaAddUnpaced = 3; // BUG-1850: Guest Own Wallet unpaced gain (Host paces bar only)
 bool own_dna_on();
 bool host_creature_mode();
 extern bool g_own_dna_fix;
 void dna_apply_own_wallet_gain(float raw, float bar_step);
+LIFECYCLE_HOOK("dna.pending_seed", lifecycle::kSessionEnd, 0,
+               [](const lifecycle::Ctx&) { g_pending_wallet_seed = false; }, false);
 LIFECYCLE_STATE("dna.gd_caps", lifecycle::kSession | lifecycle::kWorld, nullptr,
                 [] {
                     g_away_cap.reset();
@@ -632,6 +635,8 @@ void dna_apply_own_wallet_gain(float raw, float bar_step)
 {
     if (!(raw > 0.f) || !std::isfinite(raw))
         return;
+    if (store::serial() != g_book_serial)
+        book_load(); // BUG-1868: ensure ledger matches current world store so bar_step is never dropped after load
     const float step = (std::isfinite(bar_step) && bar_step > 0.f) ? std::min(bar_step, raw) : raw;
     if (g_mode == modes::kCreature && game::avatar() && store::serial() == g_book_serial)
         g_book.observe(game::evolution_bar(), wallet_world(), store::serial());
@@ -657,7 +662,8 @@ void own_dna_tick()
     if (g_sess.role() != net::Role::Host)
         return;
     book_load();
-    // BUG-1850: handle live flips of all.shared_dna (0 <-> 1) cleanly by resyncing wallets and forcing fresh MSG_DNA.
+    // BUG-1850 / BUG-1868: handle live flips of all.shared_dna (0 <-> 1) cleanly without zeroing Guest wallets
+    // in Editor, Load, or Cell stage; defer Creature seeding until avatar is live and !world::save_busy().
     if (g_sess.connected()) {
         const int cur_mode = own_progress::dna_mode();
         if (g_last_dna_mode >= 0 && cur_mode != g_last_dna_mode) {
@@ -665,22 +671,52 @@ void own_dna_tick()
                 game::dna());
             g_book.restart();
             if (cur_mode == own_progress::kOwnWallet && g_last_dna_mode == own_progress::kShared) {
-                const uint32_t ww = wallet_world();
-                const float host_now =
-                    (g_mode == modes::kCreature && game::avatar() && std::isfinite(game::dna())) ? std::max(0.f, game::dna())
-                                                                                                 : 0.f;
-                if (ww) {
-                    for (const auto& p : g_sess.players())
-                        if (p.id != 0)
-                            g_book.w[dna_wallet_key(p.id)].creature = {ww, host_now};
+                if (g_mode == modes::kCell) {
+                    int host_spent = 0;
+                    bool have_spent = cellsync::spent_dna(host_spent);
+                    const uint32_t ww = wallet_world();
+                    for (auto& [k, x] : g_book.w)
+                        x.cell = (ww && have_spent) ? dna_own::Purse{ww, (float)std::max(0, host_spent)}
+                                                    : dna_own::Purse{};
+                    g_pending_wallet_seed = false;
+                } else {
+                    g_pending_wallet_seed = true;
                 }
+            } else {
+                g_pending_wallet_seed = false;
             }
             g_dna_sent_to.clear();
             g_dna_sent = -1.f;
         }
         g_last_dna_mode = cur_mode;
+        if (g_pending_wallet_seed && cur_mode == own_progress::kOwnWallet) {
+            if (g_mode == modes::kCell) {
+                int host_spent = 0;
+                bool have_spent = cellsync::spent_dna(host_spent);
+                const uint32_t ww = wallet_world();
+                for (auto& [k, x] : g_book.w)
+                    x.cell = (ww && have_spent) ? dna_own::Purse{ww, (float)std::max(0, host_spent)}
+                                                : dna_own::Purse{};
+                g_pending_wallet_seed = false;
+                g_dna_sent_to.clear();
+                g_dna_sent = -1.f;
+            } else if (g_mode == modes::kCreature && game::avatar() && !world::save_busy() &&
+                       std::isfinite(game::dna())) {
+                const uint32_t ww = wallet_world();
+                const float host_now = std::max(0.f, game::dna());
+                if (ww) {
+                    for (const auto& p : g_sess.players())
+                        if (p.id != 0)
+                            g_book.w[dna_wallet_key(p.id)].creature = {ww, host_now};
+                    g_pending_wallet_seed = false;
+                    g_dna_sent_to.clear();
+                    g_dna_sent = -1.f;
+                }
+            }
+        }
     } else {
         g_last_dna_mode = -1;
+        g_pending_wallet_seed = false;
     }
     if (!own_dna_on() || !g_sess.connected()) {
         g_book.restart();

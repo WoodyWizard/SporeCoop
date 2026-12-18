@@ -1411,22 +1411,33 @@ int main()
         CHECK(should_refund_on_peer_leave(true, false, false));  // undelivered -> refund
         CHECK(should_refund_on_peer_leave(false, true, false));  // fix off -> legacy refund
 
-        // BUG-1734: K_BADGE_PROGRESS whitelist excludes Joker (0x1D), BadgePoints (0x0C), OOB, and synced side-effects
+        // BUG-1734 / BUG-1869: K_BADGE_PROGRESS whitelist verified against SporeApp.exe BadgeManager_GetEventCount
+        // (0x00FE5440..0x00FE58A8): excludes Joker (0x1D), BadgePoints (0x0C), OOB, and state-synced events
+        // (0x00 Colonist, 0x01 Diplomat, 0x03 Terra-Wrangler, 0x04 Traveler, 0x05 Warmonger, 0x0E Missionista,
+        // 0x19 Trader, 0x1A Economist, 0x1B Conqueror), while allowing 0x07 Gopher, 0x08 Cleaner, 0x09 Eco Hero,
+        // 0x0A Zoologist, and combat/exploration/discovery events.
         CHECK(!is_syncable_badge_event(0x1Du)); // Joker cheat flag!
-        CHECK(!is_syncable_badge_event(0x0Cu)); // BadgePoints
-        CHECK(!is_syncable_badge_event(0x00u)); // Colonize (synced)
-        CHECK(!is_syncable_badge_event(0x01u)); // Terraform (synced)
-        CHECK(!is_syncable_badge_event(0x03u)); // EmpiresMet (synced)
-        CHECK(!is_syncable_badge_event(0x04u)); // MissionsCompleted (synced)
-        CHECK(!is_syncable_badge_event(0x05u)); // TradeRoutes (synced)
-        CHECK(!is_syncable_badge_event(0x07u)); // Alliances (synced)
-        CHECK(!is_syncable_badge_event(0x08u)); // Wars (synced)
-        CHECK(!is_syncable_badge_event(0x09u)); // Conquered (synced)
-        CHECK(!is_syncable_badge_event(0x0Au)); // SystemsBought (synced)
+        CHECK(!is_syncable_badge_event(0x0Cu)); // BadgePoints aggregate
+        CHECK(!is_syncable_badge_event(0x00u)); // Colonist - Planets Colonized
+        CHECK(!is_syncable_badge_event(0x01u)); // Diplomat - Alliances Formed
+        CHECK(!is_syncable_badge_event(0x03u)); // Terra-Wrangler - Planets Terraformed
+        CHECK(!is_syncable_badge_event(0x04u)); // Traveler - Empires Met
+        CHECK(!is_syncable_badge_event(0x05u)); // Warmonger - Wars Started
+        CHECK(!is_syncable_badge_event(0x0Eu)); // Missionista - Missions Completed (K_MISSION)
+        CHECK(!is_syncable_badge_event(0x19u)); // Trader - Trade Routes Established (K_TRADE_ROUTE)
+        CHECK(!is_syncable_badge_event(0x1Au)); // Economist - Systems Bought (K_STAR_OWNER)
+        CHECK(!is_syncable_badge_event(0x1Bu)); // Conqueror - Planets Conquered (K_STAR_OWNER)
         CHECK(!is_syncable_badge_event(0x28u)); // out of range
         CHECK(!is_syncable_badge_event(0xFFFFFFFFu));
-        CHECK(is_syncable_badge_event(0x02u));  // StarsExplored
+        CHECK(is_syncable_badge_event(0x02u));  // Exploration / Stars
+        CHECK(is_syncable_badge_event(0x06u));  // Combat / Exploration
+        CHECK(is_syncable_badge_event(0x07u));  // Gopher - Delivery Missions
+        CHECK(is_syncable_badge_event(0x08u));  // Cleaner - Eradication Missions
+        CHECK(is_syncable_badge_event(0x09u));  // Eco Hero - Eco Disasters Averted
+        CHECK(is_syncable_badge_event(0x0Au));  // Zoologist - Ecosystems Filled
         CHECK(is_syncable_badge_event(0x0Bu));  // RaresFound
+        CHECK(is_syncable_badge_event(0x0Du));  // valid combat/exploration event
+        CHECK(is_syncable_badge_event(0x0Fu));  // valid combat/exploration event
         CHECK(is_syncable_badge_event(0x10u));  // valid combat/exploration event
 
         // BUG-1734: CityAsmTable cap (64), TTL (30s), duplicate chunk dedup, and hash check
@@ -1547,7 +1558,8 @@ int main()
         CHECK(!spacelogic::feature_allowed_for_space(false, false, true));
         CHECK(spacelogic::feature_allowed_for_space(true, false, false));
 
-        // GD-19: Global per-colony spice demand tracker enforces kDemand across all sellers and window expiry
+        // GD-19 / BUG-1869: Global per-colony spice demand tracker enforces kDemand across all sellers, window expiry,
+        // and 3p/4p third-party K_SELL_ACK reconciliation for failed/partial sales.
         spacelogic::ColonyDemandTracker dem;
         CHECK(dem.left(0x01000010u, 100.0) == 30);
         CHECK(dem.take(0x01000010u, 10, 100.0) == 10);
@@ -1558,6 +1570,18 @@ int main()
         dem.undo(0x01000010u, 5);
         CHECK(dem.left(0x01000010u, 130.0) == 5);
         CHECK(dem.left(0x01000010u, 701.0) == 30); // window expires after 600s
+
+        // BUG-1869: 3p/4p third-party observer reconciles K_SELL_ACK unfilled portion (n - got)
+        spacelogic::ColonyDemandTracker obs;
+        obs.note_observed_sell(1, 0, 42, 0x01000020u, 25, 200.0); // Guest 1 tries to sell 25 to Host
+        CHECK(obs.left(0x01000020u, 201.0) == 5);
+        CHECK(obs.reconcile_observed_ack(0, 1, 42, 10) == 15);    // Host only accepted 10 -> undo 15
+        CHECK(obs.left(0x01000020u, 202.0) == 20);
+        CHECK(obs.reconcile_observed_ack(0, 1, 42, 0) == 0);      // duplicate ACK is a no-op
+        obs.note_observed_sell(2, 1, 43, 0x01000020u, 20, 205.0); // Guest 2 tries to sell 20 to Guest 1
+        CHECK(obs.left(0x01000020u, 206.0) == 0);
+        CHECK(obs.reconcile_observed_ack(1, 2, 43, 0) == 20);     // Fully rejected -> undo all 20
+        CHECK(obs.left(0x01000020u, 207.0) == 20);
 
         // GD-20: Co-op Space bonuses strictly Space Together only (blocked in Rivals even for Allies)
         CHECK(spacelogic::coop_space_bonus_allowed(false, false, false));
@@ -1615,7 +1639,8 @@ int main()
         CHECK(!spacelogic::guest_together_superweapon_blocked(true, true, false, true, spacelogic::kToolPlanetBuster,
                                                               0x80000002u, 0x80000001u)); // Rivals allowed
 
-        // GD-62: Tool gift deny list (Staff of Life in Rivals, tier-3 superweapons in Rivals or Rank < 5)
+        // GD-62 / BUG-1869: Tool gift deny list (Staff of Life in Rivals, tier-3 superweapons in Rivals or Rank < 5;
+        // all 14 normal buyable Space ammo consumables remain giftable)
         CHECK(spacelogic::is_gift_denied_tool(spacelogic::kToolStaffOfLife, true, 10));
         CHECK(!spacelogic::is_gift_denied_tool(spacelogic::kToolStaffOfLife, false, 1));
         CHECK(spacelogic::is_gift_denied_tool(spacelogic::kToolPlanetBuster, false, 4));
@@ -1626,6 +1651,31 @@ int main()
         CHECK(spacelogic::is_gift_denied_tool(spacelogic::kToolUberTurret, false, 3));
         CHECK(spacelogic::is_gift_denied_tool(spacelogic::kToolFanaticalFrenzy, false, 0));
         CHECK(!spacelogic::is_gift_denied_tool(0x144DF50Au, false, 0)); // Antimatter Bomb remains giftable
+        for (uint32_t normal_consumable : {
+                 0xF06A8152u, // Anti-Matter Missile
+                 0xE463F2FCu, // Energy Pack
+                 0xBDE7AB7Eu, // Energy Mega Pack
+                 0xF5B4B113u, // Repair Pack
+                 0xB1C81165u, // Repair Mega Pack
+                 0x4E71BFA6u, // AOE Repair
+                 0x3AAB4C0Eu, // Embassy
+                 0x405DC1DFu, // Wildlife Sanctuary
+                 0xCACA744Au, // Global Mind Erase
+                 0x39D77A0Cu, // Planet Scan
+                 0x957260CEu, // Create Creature
+                 0x6A913B86u, // Creature Tweaker
+                 0x1E180798u, // Supersizer
+                 0x45C3D5E9u, // Species Eradicator
+             }) {
+            CHECK(!spacelogic::is_gift_denied_tool(normal_consumable, false, 0));
+            CHECK(!spacelogic::is_gift_denied_tool(normal_consumable, true, 0));
+        }
+
+        // BUG-1869: Shared edited planet dirty flag clears only after leaving the edited planet
+        CHECK(!spacelogic::should_clear_edited_shared_planet(true, 0x01000010u, 0x01000010u));
+        CHECK(spacelogic::should_clear_edited_shared_planet(true, 0x01000010u, 0u));
+        CHECK(spacelogic::should_clear_edited_shared_planet(true, 0x01000010u, 0x02000010u));
+        CHECK(!spacelogic::should_clear_edited_shared_planet(false, 0x01000010u, 0u));
 
         // BUG-1825: Space diplomacy tribute clear gate suppresses idle no-op ClearTributeDemand calls
         CHECK(!spacelogic::should_send_tribute_clear(false, false, false)); // idle per-frame clear -> drop

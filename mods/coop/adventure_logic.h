@@ -386,10 +386,9 @@ struct GuestRespawnState {
         }
         if ((now - downed_at) >= kRespawnDelaySec) {
             downed = false;
-            if (lives_remaining > 0)
-                lives_remaining--;
             if (lives_remaining == 0)
                 return Event::OutOfLives;
+            lives_remaining--;
             protect_until = now + kProtectSec;
             revive_cooldown_until = now + kReviveCooldownSec;
             return Event::RespawnAtSpawn;
@@ -398,8 +397,8 @@ struct GuestRespawnState {
     }
 };
 
-// Shared party lives pool and downed-player tracking across Leader and Followers (BUG-1816 GD-18).
-// Mission fails only when all active players are downed/dead OR 0 shared lives remain.
+// Shared party lives pool and downed-player tracking across Leader and Followers (BUG-1816 GD-18, BUG-1871).
+// Mission fails when all active players are downed/dead OR a respawn attempt fails with 0 shared lives left.
 struct PartyLivesState {
     static constexpr uint8_t kDefaultLives = GuestRespawnState::kDefaultLives;
     static constexpr uint8_t kMaxPlayers = 8;
@@ -407,12 +406,14 @@ struct PartyLivesState {
     uint8_t lives_remaining = kDefaultLives;
     uint8_t active_mask = 0; // bit (1 << pid): active participant in this run
     uint8_t downed_mask = 0; // bit (1 << pid): currently downed/dead captain
+    bool exhausted = false;  // true only after a respawn/death failed with 0 lives remaining
 
     void reset(uint8_t initial_lives = kDefaultLives)
     {
         lives_remaining = initial_lives;
         active_mask = 0;
         downed_mask = 0;
+        exhausted = false;
     }
 
     void set_active(uint8_t pid, bool on)
@@ -462,15 +463,21 @@ struct PartyLivesState {
 
     bool all_downed() const { return active_mask != 0 && (active_mask & (uint8_t)~downed_mask) == 0; }
 
-    // Consumes one shared life; returns true if lives still remain (> 0), false if 0 lives remain.
+    // Consumes one shared life; returns true if a life was available (4->3, 3->2, 2->1, 1->0),
+    // false if 0 lives remained before the attempt (BUG-1871).
     bool consume_life()
     {
-        if (lives_remaining > 0)
-            lives_remaining--;
-        return lives_remaining > 0;
+        if (lives_remaining == 0) {
+            exhausted = true;
+            return false;
+        }
+        lives_remaining--;
+        return true;
     }
 
-    bool should_fail_mission() const { return lives_remaining == 0 || all_downed(); }
+    // Never fail while captains are standing alive at lives_remaining == 0; fail only on party wipe
+    // (all_downed(), including lives_remaining == 0 && all_downed()) or after an out-of-lives respawn attempt.
+    bool should_fail_mission() const { return exhausted || all_downed(); }
 };
 
 // Symmetric GA Play party difficulty scaling (BUG-1816 GD-44):
@@ -1505,8 +1512,8 @@ enum AbilityOp : uint8_t {
     AB_STUN = 1,           // Stun (vt+0x94)
     AB_KNOCKBACK = 2,      // Knockback (ApplyImpulse 0x00C44830)
     AB_CHARM = 3,          // Charm (0x49 -> PosseRecruit + charm flag)
-    AB_FEAR = 4,           // Fear / Roar stimulus
-    AB_ALLY_HEAL = 5,      // Ally Heal (0x1D)
+    AB_FEAR = 4,           // Fear / Raging Roar (0x31) stimulus
+    AB_ALLY_HEAL = 5,      // Legacy ally heal wire op (0x1D is Scan, NOT heal; BUG-1871)
     AB_POISON_DOT = 6,     // Poison Blade DoT (0x00C20390 case 2 -> 0x00BCA980)
     AB_SOCIAL_SUCCESS = 7, // Captain social abilities -> OnBefriend (0x00F1D310)
     AB_POSSE_RECRUIT = 8,  // GA Posse recruitment (0x00D542E0 / OnAlly 0x00F1D3E0)

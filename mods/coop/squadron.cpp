@@ -479,17 +479,19 @@ static void send_lead_damage(uint8_t victim, float dmg, int type, const float* d
 // ---------------- hooks ----------------
 using TakeDamage_t = int(SK_THISCALL*)(void*, float, uint32_t, int, const float*, void*);
 static TakeDamage_t o_TakeDamage;
-// WP-D1 (BUG-1473): all.party_difficulty on the host (party::hit is the game's damage on any other game): a hit between a
-// player's ship (the host's own, a guest's puppet) and an NPC ship. The partners' hits on the NPC ships come through
-// apply_hit (MSG_UFO_HIT), which calls the game directly; a guest leader's place (BUG-1288) keeps the game's damage
+// WP-D1 (BUG-1473) / GD-65 (BUG-1869): all.party_difficulty on the simulating peer (Host, Guest Leader,
+// or solo Guest in its own star system). Never re-scale when applying already-scaled leader damage
+// (`g_applying`) or on a follower hitting/hit-by a mirrored NPC (`g_mirror_of`, scaled on the leader).
 static float party_hit(void* u, void* att, float dmg)
 {
-    if (!C.sess || !C.sess->connected() || !is_host())
+    if (!C.sess || !C.sess->connected() || g_applying || party::percent_now() == 100)
+        return dmg;
+    if (is_guest() && (g_mirror_of.count(u) != 0 || (u == player_ufo() && att && g_mirror_of.count(att) != 0)))
         return dmg;
     void* me = player_ufo();
     auto side = [&](void* x) {
         return !x ? party::Side::Other
-                  : (x == me || (C.puppet_owner && C.puppet_owner(x) > 0) || friendly(x)) ? party::Side::Player
+                  : (x == me || (C.puppet_owner && C.puppet_owner(x) >= 0) || friendly(x)) ? party::Side::Player
                                                                                            : party::Side::Npc;
     };
     return party::hit(dmg, side(u), side(att));
@@ -2301,10 +2303,10 @@ static void apply_hit(uint8_t from, uint16_t id, float dmg, int t, float dir[3])
     if (war && friendly(it->second))
         g_war_hits_in++;
     dmg = net::sane_damage(dmg, 100000.f); // a guest's report: finite and not negative
-    // BUG-1769 (SPACE-14): match party_hit() by scaling only on Host so Guest 1 and Guest 2/3 deal
-    // symmetric damage in Guest-led systems.
-    if (is_host() && !friendly(it->second))
-        dmg = party::player_hits_npc(dmg); // WP-D1 (BUG-1473) / H9-B: a partner's hit on our NPC ship (skip friendly escorts)
+    // GD-65 (BUG-1869): scale incoming partner hits on our simulated NPC ships on both Host and Guest Leaders
+    // (`leads_fleet()`), matching `party_hit()` so all players deal symmetric damage in Guest-led systems.
+    if (leads_fleet() && party::percent_now() != 100 && !friendly(it->second))
+        dmg = party::player_hits_npc(dmg); // WP-D1 (BUG-1473) / GD-65: a partner's hit on our NPC ship (skip friendly escorts)
     if (!net::finite3(dir))
         dir[0] = dir[1] = dir[2] = 0;
     void* puppet = hit_puppet(from);

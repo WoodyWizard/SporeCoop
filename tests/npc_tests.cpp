@@ -1103,6 +1103,59 @@ static void test_social_logic()
         CHECK(together_guest_can_recruit_target(false, false, false, true, 3));
         CHECK(together_guest_can_recruit_target(false, false, false, false, 6));
         CHECK(!together_guest_can_recruit_target(false, false, false, false, 3));
+
+        // BUG-1859 (P0-3): meter_has_pending_open tracks uncancelled op 0 for target NPC
+        std::vector<FakeTask> q2;
+        CHECK(!meter_has_pending_open(q2, 7));
+        q2.push_back({0, 7});
+        CHECK(meter_has_pending_open(q2, 7) && !meter_has_pending_open(q2, 9));
+        q2.push_back({3, 7});
+        CHECK(!meter_has_pending_open(q2, 7));
+        q2.push_back({0, 7});
+        q2.push_back({1, 7});
+        CHECK(meter_has_pending_open(q2, 7));
+
+        // BUG-1859 (P2-7): social_rounds_needed matches 0x00DA44EC..0x00DA4539 (adult alpha +1, baby -1 clamped >= 1)
+        CHECK(social_rounds_needed(1, true, false) == 1);
+        CHECK(social_rounds_needed(1, true, true) == 2);
+        CHECK(social_rounds_needed(3, true, false) == 3);
+        CHECK(social_rounds_needed(3, true, true) == 4);
+        CHECK(social_rounds_needed(1, false, false) == 1); // baby clamped >= 1
+        CHECK(social_rounds_needed(3, false, false) == 2); // baby reduces by 1
+        CHECK(social_rounds_needed(3, false, true) == 2);  // baby skips +1 alpha bonus and reduces by 1
+        CHECK(social_rounds_needed(9, true, true) == 7);   // base clamped to 6, then +1 adult alpha
+
+        // BUG-1859 (P0-2): unblock_guest_social_status overrides status 5 -> 0 on live sociable/engaged proxies only
+        CHECK(unblock_guest_social_status(5, true, true, false, false, 12, false, 12, 1, false));
+        CHECK(unblock_guest_social_status(5, true, true, false, false, 12, false, 12, 0, true));  // prompt confirmed
+        CHECK(!unblock_guest_social_status(5, true, true, false, false, 12, false, 12, 0, false)); // unsociable & no prompt
+        CHECK(unblock_guest_social_status(5, true, true, false, false, 12, false, -1, 1, false));  // fresh sociable target
+        CHECK(!unblock_guest_social_status(5, true, true, false, false, 12, false, -1, 0, false)); // fresh unsociable target
+        CHECK(!unblock_guest_social_status(5, true, true, false, false, 12, false, 99, 1, false)); // different engaged proxy
+        CHECK(!unblock_guest_social_status(5, true, true, false, false, 12, true, 12, 1, true));   // dead proxy
+        CHECK(!unblock_guest_social_status(1, true, true, false, false, 12, false, 12, 1, true));  // hostile status 1 stays blocked
+        CHECK(!unblock_guest_social_status(5, false, true, false, false, 12, false, 12, 1, true)); // host untouched
+        CHECK(!unblock_guest_social_status(5, true, true, true, false, 12, false, 12, 1, true));   // host away
+        CHECK(!unblock_guest_social_status(5, true, true, false, true, 12, false, 12, 1, true));   // downed
+
+        // BUG-1859 (P1-6): block world target re-click auto-Sing during Dance/Charm/Pose, allow HUD bar & keys
+        CHECK(block_reclick_sing(false, true, true, 2, 1));   // world re-click Sing during Dance prompt -> block
+        CHECK(block_reclick_sing(false, true, true, 3, 1));   // world re-click Sing during Charm prompt -> block
+        CHECK(block_reclick_sing(false, true, true, 4, 1));   // world re-click Sing during Pose prompt -> block
+        CHECK(!block_reclick_sing(true, true, true, 2, 1));   // explicit HUD bar click / key 1 -> allow
+        CHECK(!block_reclick_sing(false, true, true, 1, 1));  // Sing prompt -> allow
+        CHECK(!block_reclick_sing(false, true, true, 2, 2));  // Dance ability -> allow
+        CHECK(!block_reclick_sing(false, false, true, 2, 1)); // different target -> allow
+        CHECK(!block_reclick_sing(false, true, false, 2, 1)); // no prompt received -> allow
+
+        // BUG-1861: keep_idle_guest_packmate keeps live Guest packmates in g_hreg even when AI suspended > 2 s
+        CHECK(keep_idle_guest_packmate(true, true, true, false, true, false));
+        CHECK(!keep_idle_guest_packmate(false, true, true, false, true, false)); // fix off
+        CHECK(!keep_idle_guest_packmate(true, false, true, false, true, false)); // not Creature stage
+        CHECK(!keep_idle_guest_packmate(true, true, false, false, true, false)); // unloaded/reused
+        CHECK(!keep_idle_guest_packmate(true, true, true, true, true, false));   // dead
+        CHECK(!keep_idle_guest_packmate(true, true, true, false, false, false)); // not guest-owned
+        CHECK(!keep_idle_guest_packmate(true, true, true, false, true, true));   // pooled at origin
     }
     // BUG-1712 (CRE-28, CRE-30): Alpha social meter proportional scaling & K_RESULT DNA finite bounds
     {

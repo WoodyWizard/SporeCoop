@@ -125,14 +125,39 @@ static void test_cell_part_draft_and_race_flow()
 {
     printf("cell_rivals: Cell part draft items + full race -> catchup -> draft -> payout\n");
     using namespace cell_rivals_logic;
-    // Winner has parts 0 (starting), 4 (Jet), 6 (Spike), 8 (Electric); guest has part 0 only
+    // BUG-1865: Verify exact SporeApp.exe 0x01483DD8 (CollectPart 0x00E5D7B0) 13-slot table
+    CHECK(!is_valid_part_slot(0) && part_desc(0).kind == kPartNone && part_desc(0).name[0] == '\0', "slot 0 unused");
+    CHECK(!is_valid_part_slot(1) && part_desc(1).kind == kPartNone && part_desc(1).name[0] == '\0', "slot 1 unused");
+    CHECK(is_valid_part_slot(2) && part_desc(2).kind == kPartMouth && std::string(part_desc(2).name) == "Jaw", "slot 2 Jaw");
+    CHECK(is_valid_part_slot(3) && part_desc(3).kind == kPartMouth && std::string(part_desc(3).name) == "Filter Mouth", "slot 3 Filter Mouth");
+    CHECK(is_valid_part_slot(4) && part_desc(4).kind == kPartMouth && std::string(part_desc(4).name) == "Proboscis", "slot 4 Proboscis");
+    CHECK(is_valid_part_slot(5) && part_desc(5).kind == kPartWeapon && std::string(part_desc(5).name) == "Poison", "slot 5 Poison");
+    CHECK(is_valid_part_slot(6) && part_desc(6).kind == kPartWeapon && std::string(part_desc(6).name) == "Electric", "slot 6 Electric");
+    CHECK(is_valid_part_slot(7) && part_desc(7).kind == kPartWeapon && std::string(part_desc(7).name) == "Spike", "slot 7 Spike");
+    CHECK(is_valid_part_slot(8) && part_desc(8).kind == kPartMovement && std::string(part_desc(8).name) == "Cilia", "slot 8 Cilia");
+    CHECK(is_valid_part_slot(9) && part_desc(9).kind == kPartMovement && std::string(part_desc(9).name) == "Flagella", "slot 9 Flagella");
+    CHECK(is_valid_part_slot(10) && part_desc(10).kind == kPartMovement && std::string(part_desc(10).name) == "Jet", "slot 10 Jet");
+    CHECK(is_valid_part_slot(11) && part_desc(11).kind == kPartSensory && std::string(part_desc(11).name) == "Eyes", "slot 11 Eyes");
+    CHECK(!is_valid_part_slot(12) && part_desc(12).kind == kPartNone && part_desc(12).name[0] == '\0', "slot 12 unused");
+
+    // Unused slots (0, 1, 12) must never be offered by build_draft_items or picked by resolve_draft_pick
+    uint16_t unused_only = (uint16_t)((1u << 0) | (1u << 1) | (1u << 12));
+    CHECK(build_draft_items(unused_only, 0).empty(), "unused slots 0, 1, 12 never offered in draft");
+    CHECK(resolve_draft_pick(unused_only, 0, 0) == -1, "resolve_draft_pick rejects unused-only mask");
+
+    // Winner has unused bit 0 + 4 (Proboscis), 6 (Electric), 8 (Cilia); guest has bit 0 only
     uint16_t winner_mask = (uint16_t)((1u << 0) | (1u << 4) | (1u << 6) | (1u << 8));
     uint16_t common_mask = (uint16_t)(1u << 0);
     auto items = build_draft_items(winner_mask, common_mask);
-    CHECK(items.size() == 3, "draft offers the 3 winner parts the picker lacks");
-    CHECK(item_id_to_part_index(items[0].id) == 4 && items[0].kind == kPartMovement, "part 4 offered first");
-    CHECK(item_id_to_part_index(items[1].id) == 6 && items[1].kind == kPartWeapon, "part 6 offered second");
-    CHECK(item_id_to_part_index(items[2].id) == 8 && items[2].kind == kPartWeapon, "part 8 offered third");
+    CHECK(items.size() == 3, "draft offers the 3 valid winner parts the picker lacks");
+    CHECK(item_id_to_part_index(items[0].id) == 4 && items[0].kind == kPartMouth && items[0].label == "Proboscis",
+          "part 4 (Proboscis / Mouth) offered first");
+    CHECK(item_id_to_part_index(items[1].id) == 6 && items[1].kind == kPartWeapon && items[1].label == "Electric",
+          "part 6 (Electric / Weapon) offered second");
+    CHECK(item_id_to_part_index(items[2].id) == 8 && items[2].kind == kPartMovement && items[2].label == "Cilia",
+          "part 8 (Cilia / Movement) offered third");
+    CHECK(build_draft_items((uint16_t)(winner_mask | (1u << 1) | (1u << 12)), 0).size() == 3,
+          "unused slots 0, 1, 12 skipped even when common_mask is 0");
     CHECK(item_id_to_part_index(0) == -1 && item_id_to_part_index(14) == -1, "invalid item IDs return -1");
 
     // End-to-end integration with rivals::State
@@ -230,6 +255,13 @@ static void test_wire_codecs()
         bad.u8(kDraftOpUnlockPart); bad.u32(99);
         net::Reader rb(bad.data.data(), bad.data.size());
         CHECK(!read_draft_apply(rb, out), "draft unlock out-of-range part rejected");
+
+        for (uint32_t unused_slot : {0u, 1u, 12u}) {
+            net::Writer bu;
+            bu.u8(kDraftOpUnlockPart); bu.u32(unused_slot);
+            net::Reader rbu(bu.data.data(), bu.data.size());
+            CHECK(!read_draft_apply(rbu, out), "draft unlock unused Spore slot rejected");
+        }
     }
     // Food rollback
     {
@@ -905,15 +937,30 @@ int main()
         CHECK(read_restore_progress(rr, rout) && rout.food == 375 && rout.plant == 175,
               "RestoreProgressMsg round-trips plant");
     }
-    // BUG-1822: peer-needed Cell Rivals part fragments stay unmasked while any connected Guest still lacks them
+    // BUG-1822 / BUG-1865: peer-needed Cell Rivals part fragments stay unmasked on Host & preserved on Guests
     {
-        uint16_t host_mask = (uint16_t)((1u << 3) | (1u << 6) | (1u << 7)); // Flagella + Spike + Poison
-        uint16_t gmasks[4] = {0, (uint16_t)(1u << 3), (uint16_t)((1u << 3) | (1u << 6)), 0};
+        // True SporeApp.exe 0x01483DD8 slots: 9=Flagella, 7=Spike, 5=Poison
+        uint16_t host_mask = (uint16_t)((1u << 9) | (1u << 7) | (1u << 5)); // Flagella + Spike + Poison
+        uint16_t gmasks[4] = {0, (uint16_t)(1u << 9), (uint16_t)((1u << 9) | (1u << 7)), 0};
         bool present[4] = {false, true, true, false};
         bool reported[4] = {false, true, true, false};
-        // Guest 1 lacks Spike (6) & Poison (7); Guest 2 lacks Poison (7); both have Flagella (3).
+        // Guest 1 lacks Spike (7) & Poison (5); Guest 2 lacks Poison (5); both have Flagella (9).
         uint16_t need = cell_rivals_logic::peer_needed_parts_mask(host_mask, gmasks, present, reported, 4);
-        CHECK(need == (uint16_t)((1u << 6) | (1u << 7)), "BUG-1822: mask includes only Host parts missing on at least one Guest");
+        CHECK(need == (uint16_t)((1u << 7) | (1u << 5)), "BUG-1822: mask includes only Host parts missing on at least one Guest");
+        // Host preserves Spike (7) & Poison (5) because Guests need them, not Flagella (9).
+        CHECK(cell_rivals_logic::should_preserve_part_fragment(true, true, true, 7, need, host_mask),
+              "BUG-1822: Host preserves Spike (7) needed by Guest 1");
+        CHECK(!cell_rivals_logic::should_preserve_part_fragment(true, true, true, 9, need, host_mask),
+              "BUG-1822: Host need not preserve Flagella (9) owned by all Guests");
+        // BUG-1865: Guest with already-unlocked part (e.g. Flagella=9 or Spike=7) preserves shared fragment!
+        CHECK(cell_rivals_logic::should_preserve_part_fragment(true, true, false, 9, 0, gmasks[1]),
+              "BUG-1865: Guest owning Flagella (9) downgrades CollectPart to push");
+        CHECK(!cell_rivals_logic::should_preserve_part_fragment(true, true, false, 7, 0, gmasks[1]),
+              "BUG-1865: Guest lacking Spike (7) still collects fragment normally");
+        CHECK(!cell_rivals_logic::should_preserve_part_fragment(true, false, false, 9, 0, gmasks[1]),
+              "BUG-1865: Together mode does not block Guest CollectPart");
+        CHECK(!cell_rivals_logic::should_preserve_part_fragment(false, true, false, 9, 0, gmasks[1]),
+              "BUG-1865: cell.rivals_peer_parts off disables fragment preservation");
         // Once both Guests unlock Spike + Poison too, mask drops to 0.
         gmasks[1] = host_mask;
         gmasks[2] = host_mask;

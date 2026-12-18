@@ -161,6 +161,8 @@ void on_player_state(const net::PlayerState& s); // BUG-1770 (EARLY-18): drive G
 void relay_guest_pack_cmd(uint8_t owner, uint32_t lo, uint32_t hi, uint16_t target_npc, uint8_t target_player);
 void set_summon_flock_owner(uint8_t owner);
 bool register_guest_flock_member(void* c, uint8_t owner);
+// BUG-1861: live listed packmates (permanent + pending rebind + transient Summon Flock) owned by Guest `owner` on Host.
+std::vector<void*> guest_pack_creatures(uint8_t owner);
 uint8_t pack_owner_of_creature(void* c); // host: 0 = host pack/unowned, 1..7 = guest owner; guest: proxy's pack owner (255 = not pack)
 
 } // namespace npc

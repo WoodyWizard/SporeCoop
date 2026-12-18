@@ -1468,6 +1468,21 @@ static void drain_native_jobs_task(void*)
             break;
         }
         case NativeJobKind::EnterTestPlay: {
+            // BUG-1871: Flush any deferred BLOB_RESOURCE / BLOB_TERRAFORM right before entering Test Play
+            // (even if local_drag_active() was just clearing) so Follower Test Play never starts with stale terrain/props.
+            if (!g_deferred_blobs.empty()) {
+                uint32_t cur_sid = is_ed_leader() ? (g_host.active() ? g_host.state.session_id : 0u)
+                                                  : (g_guest.synced ? g_guest.state.session_id : 0u);
+                auto ready = g_deferred_blobs.take_ready(false);
+                for (auto& b : ready) {
+                    if (cur_sid == 0 || b.session_id != cur_sid)
+                        continue;
+                    if (b.blob_kind == adv_editor_ext::BLOB_TERRAFORM)
+                        apply_terraform_props_blob(b.bytes, b.actor_id);
+                    else
+                        apply_scenario_resource_blob(data, b.bytes, b.actor_id, is_ed_leader(), true);
+                }
+            }
             drain_outgoing_blobs(true);
             if (o_SwitchToPlayMode) {
                 if (void* sm = scenario_mode()) {

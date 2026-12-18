@@ -75,14 +75,19 @@ static void test_combat_capture_and_capital_inviolability()
     assert(superweapon_blocked_by_capital(0, 1, true, {500, 0, 0}, nations, &prot) == true);
     assert(superweapon_blocked_by_capital(0, 6, true, {500, 0, 0}, nations, &prot) == true);
     assert(superweapon_blocked_by_capital(0, 7, true, {500, 0, 0}, nations, &prot) == true);
-    // GD-36: Utility / buff / friendly superweapons (3=Healing, 9=Static, 10=Invuln, 11=Diplo Dervish) NOT blocked
+    // BUG-1870: 9=Static Bomb (0x01469290) is an offensive disable weapon and MUST be blocked near rival capitals
+    prot = 255;
+    assert(is_hostile_targeted_superweapon(9) == true);
+    assert(superweapon_blocked_by_capital(0, 9, true, {500, 0, 0}, nations, &prot) == true);
+    assert(prot == 1);
+    assert(superweapon_blocked_by_capital(0, 9, true, {0, 500, 0}, nations, &prot) == false);
+    // GD-36: Friendly utility / buff superweapons (3=Healing Aura, 10=Invulnerability, 11=Diplo Dervish) NOT blocked
     assert(superweapon_blocked_by_capital(0, 3, true, {500, 0, 0}, nations, &prot) == false);
-    assert(superweapon_blocked_by_capital(0, 9, true, {500, 0, 0}, nations, &prot) == false);
     assert(superweapon_blocked_by_capital(0, 10, true, {500, 0, 0}, nations, &prot) == false);
     assert(superweapon_blocked_by_capital(0, 11, true, {500, 0, 0}, nations, &prot) == false);
     // Targeted hostile superweapon far from rival's capital (e.g. on an ordinary NPC city) -> allowed
     assert(superweapon_blocked_by_capital(0, 4, true, {0, 500, 0}, nations, &prot) == false);
-    // GD-36: Global superweapons (2=ICBM, 5=Fanatical Frenzy, 8=Global Merger) allowed to launch globally
+    // GD-36: Global superweapons (2=ICBM, 5=Fanatical Uprising, 8=Global Merger) allowed to launch globally
     // (no target or zero vector), while capitals & non-War rivals are protected in capture/convert/damage hooks
     assert(superweapon_blocked_by_capital(0, 2, false, {0, 0, 0}, nations, &prot) == false);
     assert(superweapon_blocked_by_capital(0, 2, true, {0, 0, 0}, nations, &prot) == false);

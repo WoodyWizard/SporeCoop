@@ -2020,7 +2020,7 @@ static void SK_THISCALL h_AddMoney(void* civ, float amount, int difficulty)
     }
 }
 
-// BUG-1581: observe SpendMoney so civ_rivals can pair vanilla diplomacy SpendMoney + ApplyRelationship(0x0526E4FB).
+// BUG-1581: observe SpendMoney so civ_rivals can pair vanilla diplomacy SpendMoney + ApplyRelationship(0x0526E4F2; 0x0526E4FB is "Took over our Spice derrick").
 using SpendMoney_t = void(SK_THISCALL*)(void*, float);
 static SpendMoney_t o_SpendMoney;
 static void SK_THISCALL h_SpendMoney(void* civ, float amount)

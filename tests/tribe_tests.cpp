@@ -1103,13 +1103,16 @@ static void bug1854_to_1858_wave1c_tribe_fixes()
         CHECK(rebalance_zero_member_players(single, p2, [](int) { return true; }, [](int m) { return m == 10; }).empty());
     }
 
-    // BUG-1854: Shared Chieftain fallback & autosave_crisis_reason
+    // BUG-1854 / BUG-1864: Shared Chieftain fallback (any player-owned survivor) & autosave_crisis_reason
     {
-        CHECK(allow_shared_chieftain(false, 1, 2, 0, 0));   // 1 living < 2 players, guest owns 0 -> share owner 0
-        CHECK(!allow_shared_chieftain(true, 1, 2, 0, 0));   // never in Tribe Rivals
-        CHECK(!allow_shared_chieftain(false, 2, 2, 0, 0));  // total_living >= players -> rebalance handles it
-        CHECK(!allow_shared_chieftain(false, 1, 2, 1, 0));  // player already owns a living member
-        CHECK(!allow_shared_chieftain(false, 1, 2, 0, 1));  // only owner 0 (Chieftain) is shared
+        CHECK(allow_shared_chieftain(false, 1, 2, 0, 0));       // 1 living < 2 players, guest owns 0 -> share owner 0
+        CHECK(allow_shared_chieftain(false, 1, 2, 0, 1));       // BUG-1864: Host owns 0, sole survivor is Guest-owned
+        CHECK(allow_shared_chieftain(false, 2, 3, 0, 2));       // 3p: 2 living < 3, player with 0 shares owner 2
+        CHECK(!allow_shared_chieftain(false, 1, 2, 0, kNobody)); // unowned / NPC never shared
+        CHECK(!allow_shared_chieftain(false, 1, 2, 0, 0xFF));   // invalid owner never shared
+        CHECK(!allow_shared_chieftain(true, 1, 2, 0, 0));       // never in Tribe Rivals
+        CHECK(!allow_shared_chieftain(false, 2, 2, 0, 0));      // total_living >= players -> rebalance handles it
+        CHECK(!allow_shared_chieftain(false, 1, 2, 1, 0));      // player already owns a living member
 
         CHECK(autosave_crisis_reason(true, false, false, 100.f, 100.f, 6, 2, 50.f) != nullptr);
         CHECK(autosave_crisis_reason(false, true, false, 100.f, 100.f, 6, 2, 50.f) != nullptr);
@@ -1130,10 +1133,15 @@ static void bug1854_to_1858_wave1c_tribe_fixes()
         CHECK(is_relayed_tribe_event(kTribeEventGroup, 0x166B09F6u));
         CHECK(is_relayed_tribe_event(kTribeEventGroup, 0xB87901DEu));
         CHECK(is_relayed_tribe_event(kTribeEventGroup, 0xA52DEB66u));
-        CHECK(is_relayed_tribe_event(kTribeEventGroup, 0xAF9432ABu));
-        CHECK(is_relayed_tribe_event(kTribeEventGroup, 0x7C5B1068u));
-        CHECK(is_relayed_tribe_event(kTribeEventGroup, 0x507C1213u));
-        CHECK(is_relayed_tribe_event(kTribeEventGroup, 0x507C1217u));
+        // BUG-1864: Timeline IDs (0xAF9432AB, 0x7C5B1068) and locally-fired relationship alerts (0x507C1213..17)
+        // must NOT be relayed to Guests.
+        CHECK(!is_relayed_tribe_event(kTribeEventGroup, 0xAF9432ABu));
+        CHECK(!is_relayed_tribe_event(kTribeEventGroup, 0x7C5B1068u));
+        CHECK(!is_relayed_tribe_event(kTribeEventGroup, 0x507C1213u));
+        CHECK(!is_relayed_tribe_event(kTribeEventGroup, 0x507C1214u));
+        CHECK(!is_relayed_tribe_event(kTribeEventGroup, 0x507C1215u));
+        CHECK(!is_relayed_tribe_event(kTribeEventGroup, 0x507C1216u));
+        CHECK(!is_relayed_tribe_event(kTribeEventGroup, 0x507C1217u));
         CHECK(!is_relayed_tribe_event(0x11111111u, 0x166B09F6u));
         CHECK(!is_relayed_tribe_event(kTribeEventGroup, 0xDEADBEEFu));
     }
@@ -1163,6 +1171,40 @@ static void bug1854_to_1858_wave1c_tribe_fixes()
         // Attack Citizen (action == 7) counts as guest mission action
         CHECK(guest_mission_action(7, false));
         CHECK(guest_mission_action(7, true));
+    }
+
+    // BUG-1863 & BUG-1864: SocialMeterUI pending queue drain, Together/Rivals isolation, Beastmaster staff slot, Outfitter grace
+    {
+        // Pending delta summation & progress accumulation clamped to [0, 1]
+        float deltas[3] = {0.25f, 0.35f, 0.15f};
+        CHECK(std::fabs(sum_social_progress_deltas(deltas, 3) - 0.75f) < 1e-5f);
+        CHECK(std::fabs(accumulate_social_progress(0.0f, 0.35f) - 0.35f) < 1e-5f);
+        CHECK(std::fabs(accumulate_social_progress(0.75f, 0.40f) - 1.0f) < 1e-5f);
+        CHECK(std::fabs(accumulate_social_progress(0.10f, -0.50f) - 0.0f) < 1e-5f);
+        CHECK(std::fabs(accumulate_social_progress(NAN, 0.30f) - 0.30f) < 1e-5f);
+        CHECK(std::fabs(accumulate_social_progress(0.40f, INFINITY) - 0.40f) < 1e-5f);
+        CHECK(std::fabs(sum_social_progress_deltas(nullptr, 5) - 0.0f) < 1e-5f);
+
+        // Rivals: isolate every non-Host tribe session, never Host's own tribe
+        CHECK(!should_isolate_social_session(true, true, false, false));
+        CHECK(should_isolate_social_session(true, false, false, false));
+        // Together: single/live session uses live UI, simultaneous 2nd village session is isolated
+        CHECK(!should_isolate_social_session(false, true, false, false));
+        CHECK(!should_isolate_social_session(false, true, true, true));
+        CHECK(should_isolate_social_session(false, true, true, false));
+
+        // Beastmaster (type 57) temporary staff slot helper (0x00C24DB0: tool_slots == 0 for {0, 7, 8, 10})
+        CHECK(needs_staff_slot_for_consequence(0));    // unarmed
+        CHECK(needs_staff_slot_for_consequence(7));    // Gathering Cane
+        CHECK(needs_staff_slot_for_consequence(8));    // Fishing Spear
+        CHECK(needs_staff_slot_for_consequence(10));   // carried food/egg
+        CHECK(!needs_staff_slot_for_consequence(1));   // Flaming Torches (weapon, forbidden)
+        CHECK(!needs_staff_slot_for_consequence(6));   // Didgeridoos (instrument, forbidden)
+        CHECK(!needs_staff_slot_for_consequence(9));   // Healing Rod already has 1 tool slot
+        CHECK(!needs_staff_slot_for_consequence(0xB)); // Chieftain's Staff already has 1 tool slot
+
+        // Outfitter Epic save-to-editor grace window increased from 2.0 s to 10.0 s
+        CHECK(kEpicOutfitterGraceSec >= 10.0);
     }
 }
 

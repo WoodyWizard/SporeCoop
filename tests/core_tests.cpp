@@ -22,6 +22,7 @@
 #include "net/snapshot_rx.h"
 #include "settings_core.h"
 #include "share_logic.h"
+#include "species_line_core.h"
 #define SPORECOOP_WORLD_PORTABLE_ONLY
 #include "world.h"
 #undef SPORECOOP_WORLD_PORTABLE_ONLY
@@ -1458,6 +1459,50 @@ int main()
         CHECK(note(ed, "Host", Act::Local, 2).find("Tribal Outfitter") != std::string::npos);
         CHECK(note(ed, "Host", Act::Local, 3).find("village/city captures") != std::string::npos);
         CHECK(note(ed, "Host", Act::Local, 1).find("play on alone until Host is back") != std::string::npos);
+    }
+    // BUG-1866: species_ability_level_from_mag matches Data/PatchData.package 0x01B8346A magnitudes
+    {
+        using species::kMaxStarterCombatLevel;
+        using species::species_ability_level_from_mag;
+        // Strike (0x21): Lv1=3.0, Lv2=4.5 (starter allowed!), Lv3=6.0, Lv4=8.0, Lv5=9.0
+        CHECK(species_ability_level_from_mag(0x21u, 3.0f) == 1);
+        CHECK(species_ability_level_from_mag(0x21u, 4.5f) == 2);
+        CHECK(species_ability_level_from_mag(0x21u, 6.0f) == 3);
+        CHECK(species_ability_level_from_mag(0x21u, 8.0f) == 4);
+        CHECK(species_ability_level_from_mag(0x21u, 9.0f) == 5);
+        CHECK(species_ability_level_from_mag(0x21u, 3.0f) <= (int)kMaxStarterCombatLevel);
+        CHECK(species_ability_level_from_mag(0x21u, 6.0f) > (int)kMaxStarterCombatLevel);
+        // Bite (0x1E) & Charge (0x1F): Lv1=1.0, Lv2=1.5, Lv3=2.0 (caught!), Lv4=2.5, Lv5=3.0
+        for (uint32_t t : {0x1Eu, 0x1Fu}) {
+            CHECK(species_ability_level_from_mag(t, 1.0f) == 1);
+            CHECK(species_ability_level_from_mag(t, 1.5f) == 2);
+            CHECK(species_ability_level_from_mag(t, 2.0f) == 3);
+            CHECK(species_ability_level_from_mag(t, 2.5f) == 4);
+            CHECK(species_ability_level_from_mag(t, 3.0f) == 5);
+            CHECK(species_ability_level_from_mag(t, 2.0f) > (int)kMaxStarterCombatLevel);
+        }
+        // Spit (0x20): Lv1=0.5, Lv2=1.0, Lv3=1.5 (caught!), Lv4=2.0 (caught!), Lv5=2.5
+        CHECK(species_ability_level_from_mag(0x20u, 0.5f) == 1);
+        CHECK(species_ability_level_from_mag(0x20u, 1.0f) == 2);
+        CHECK(species_ability_level_from_mag(0x20u, 1.5f) == 3);
+        CHECK(species_ability_level_from_mag(0x20u, 2.0f) == 4);
+        CHECK(species_ability_level_from_mag(0x20u, 2.5f) == 5);
+        CHECK(species_ability_level_from_mag(0x20u, 1.5f) > (int)kMaxStarterCombatLevel);
+        // Social (0x22=Dance, 0x23=Pose, 0x24=Charm, 0x25=Sing): Lv1..5 = 1.0..5.0
+        for (uint32_t t : {0x22u, 0x23u, 0x24u, 0x25u}) {
+            CHECK(species_ability_level_from_mag(t, 1.0f) == 1);
+            CHECK(species_ability_level_from_mag(t, 2.0f) == 2);
+            CHECK(species_ability_level_from_mag(t, 3.0f) == 3);
+            CHECK(species_ability_level_from_mag(t, 4.0f) == 4);
+            CHECK(species_ability_level_from_mag(t, 5.0f) == 5);
+        }
+        // Wrongly assumed 0x31..0x34 (Roar/Siren/Flock/Traps) and invalid magnitudes return 0
+        for (uint32_t t : {0x1Du, 0x31u, 0x32u, 0x33u, 0x34u, 0x3Bu})
+            CHECK(species_ability_level_from_mag(t, 5.0f) == 0);
+        CHECK(species_ability_level_from_mag(0x1Eu, 0.0f) == 0);
+        CHECK(species_ability_level_from_mag(0x1Eu, -1.0f) == 0);
+        CHECK(species_ability_level_from_mag(0x1Eu, 1e9f) == 0);
+        CHECK(species_ability_level_from_mag(0x1Eu, std::numeric_limits<float>::quiet_NaN()) == 0);
     }
     if (g_fail) {
         printf("core_tests: %d FAILED\n", g_fail);

@@ -1138,16 +1138,32 @@ inline const char* tribe_tool_name(int kind)
 
 inline std::vector<rivals::Draft::Item> build_tribe_draft_items(uint32_t winner_tools_mask)
 {
-    // Always include at least the base starting tools (1=Axe, 5=Maracas) if mask is empty.
+    // Always include at least the base starting tools (2=Stone Axes, 5=Maracas; BUG-1870) if mask is empty.
     uint32_t mask = winner_tools_mask & 0x3FEu; // bits 1..9
     if (mask == 0)
-        mask = (1u << 1) | (1u << 5);
+        mask = (1u << 2) | (1u << 5);
     std::vector<rivals::Draft::Item> out;
     for (int k = kMinToolKind; k <= kMaxToolKind; k++) {
         if (mask & (1u << k))
             out.push_back({(uint32_t)k, (uint8_t)k, tribe_tool_name(k)});
     }
     return out;
+}
+
+// BUG-1867: Track Tribe Rivals post-cinematic settle window. Holding `stage_entered_at = now` while
+// `cinematic_playing` is true ensures a full `settle_sec` (2.0 s) wait AFTER the intro cinematic ends.
+inline bool update_tribe_stage_settle(double now, bool cinematic_playing, uint32_t ep, uint32_t& stage_epoch,
+                                      double& stage_entered_at, double settle_sec = 2.0)
+{
+    if (ep != stage_epoch || stage_entered_at < 0.0) {
+        stage_epoch = ep;
+        stage_entered_at = now;
+    }
+    if (cinematic_playing) {
+        stage_entered_at = now;
+        return false;
+    }
+    return (now - stage_entered_at) >= settle_sec;
 }
 
 // ---------------- Wire payloads (MSG_RIVALS_FACTION = 81, Stage::Tribe) ----------------

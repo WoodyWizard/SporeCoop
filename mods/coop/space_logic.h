@@ -893,26 +893,28 @@ struct EpochSet {
     }
 };
 
-// BUG-1734: Whitelist of valid, non-cheat, non-duplicated Space cBadgeManager event IDs safe to sync
-// across Space Together co-op partners over K_BADGE_PROGRESS.
-// Strictly excludes 0x1D (Joker cheat flag), 0x0C (BadgePoints derived from GiveBadge), out-of-range
-// keys that would corrupt mEventCounts, and side-effect events already fired locally when synced
-// colonies, terraforming, diplomacy, missions, trade routes, or star transfers apply.
+// BUG-1734 / BUG-1869: Whitelist of valid, non-cheat, non-duplicated Space cBadgeManager event IDs safe to sync
+// across Space Together co-op partners over K_BADGE_PROGRESS, verified against SporeApp.exe
+// BadgeManager_GetEventCount (0x00FE5440..0x00FE58A8).
+// Excludes 0x1D (Joker cheat lock), 0x0C (BadgePoints derived aggregate), out-of-range keys (> 0x27),
+// and side-effect events already driven locally when synced colonies, diplomacy, terraforming, missions,
+// trade routes, or star ownership transfers apply. Allows 0x07 (Gopher), 0x08 (Cleaner), 0x09 (Eco Hero),
+// 0x0A (Zoologist), and combat/exploration/discovery events.
 inline bool is_syncable_badge_event(uint32_t event_id)
 {
     if (event_id > 0x27u)
         return false;
     switch (event_id) {
-    case 0x00u: // PlanetsColonized (synced via colony placement/star owner)
-    case 0x01u: // PlanetsTerraformed (synced via K_TERRA/K_TERRA_REC)
-    case 0x03u: // EmpiresMet (synced via K_REL_EVENT/K_REL_SNAP)
-    case 0x04u: // MissionsCompleted (synced via K_MISSION)
-    case 0x05u: // TradeRoutesEstablished (synced via K_TRADE_ROUTE)
-    case 0x07u: // AlliancesFormed (synced via K_REL_EVENT)
-    case 0x08u: // WarsStarted (synced via K_REL_EVENT)
-    case 0x09u: // PlanetsConquered (synced via K_STAR_OWNER)
-    case 0x0Au: // SystemsBought (synced via K_STAR_OWNER)
-    case 0x0Cu: // BadgePoints (derived from GiveBadge)
+    case 0x00u: // Colonist - Planets Colonized (driven by colony sync)
+    case 0x01u: // Diplomat - Alliances Formed (driven by diplomacy sync)
+    case 0x03u: // Terra-Wrangler - Planets Terraformed (driven by terraforming sync)
+    case 0x04u: // Traveler - Empires Met (driven by diplomacy sync)
+    case 0x05u: // Warmonger - Wars Started (driven by diplomacy sync)
+    case 0x0Cu: // BadgePoints (derived aggregate from GiveBadge)
+    case 0x0Eu: // Missionista - Missions Completed (driven by K_MISSION)
+    case 0x19u: // Trader - Trade Routes Established (driven by K_TRADE_ROUTE)
+    case 0x1Au: // Economist - Systems Bought (driven by K_STAR_OWNER)
+    case 0x1Bu: // Conqueror - Planets Conquered (driven by K_STAR_OWNER)
     case 0x1Du: // Joker cheat lock (NEVER sync!)
         return false;
     default:
@@ -1076,9 +1078,38 @@ struct ColonyDemandTracker {
         int sold = 0;
     };
 
-    std::map<uint32_t, Window> by_planet;
+    struct ObservedSellKey {
+        uint8_t seller = 0;
+        uint8_t owner = 0;
+        uint32_t id = 0;
+        bool operator<(const ObservedSellKey& o) const
+        {
+            if (seller != o.seller)
+                return seller < o.seller;
+            if (owner != o.owner)
+                return owner < o.owner;
+            return id < o.id;
+        }
+    };
 
-    void clear() { by_planet.clear(); }
+    struct ObservedSell {
+        uint32_t planet = 0;
+        int n = 0;
+        double at = 0.0;
+    };
+
+    static constexpr size_t kMaxObservedSells = 64;
+
+    std::map<uint32_t, Window> by_planet;
+    std::map<ObservedSellKey, ObservedSell> observed_sells;
+
+    void clear()
+    {
+        by_planet.clear();
+        observed_sells.clear();
+    }
+
+    void clear_observed() { observed_sells.clear(); }
 
     int left(uint32_t planet, double now, int cap = kDefaultCap, double window = kDefaultWindow) const
     {
@@ -1120,6 +1151,49 @@ struct ColonyDemandTracker {
         auto it = by_planet.find(planet);
         if (it != by_planet.end())
             it->second.sold = std::max(0, it->second.sold - n);
+    }
+
+    // BUG-1869: Track in-flight 3p/4p third-party K_SELL deals so a matching K_SELL_ACK undoes any
+    // unfilled portion (n - got) in g_demand instead of leaking phantom demand on failed/partial sales.
+    void note_observed_sell(uint8_t seller, uint8_t owner, uint32_t id, uint32_t planet, int n, double now,
+                            double window = kDefaultWindow)
+    {
+        if (!planet || n <= 0)
+            return;
+        for (auto it = observed_sells.begin(); it != observed_sells.end();) {
+            if (now - it->second.at > window)
+                it = observed_sells.erase(it);
+            else
+                ++it;
+        }
+        ObservedSellKey k{seller, owner, id};
+        auto prev = observed_sells.find(k);
+        if (prev != observed_sells.end()) {
+            undo(prev->second.planet, prev->second.n);
+            observed_sells.erase(prev);
+        }
+        while (observed_sells.size() >= kMaxObservedSells) {
+            auto old = std::min_element(observed_sells.begin(), observed_sells.end(),
+                                        [](const auto& a, const auto& b) { return a.second.at < b.second.at; });
+            observed_sells.erase(old);
+        }
+        observed_sells[k] = {planet, n, now};
+        note(planet, n, now, window);
+    }
+
+    int reconcile_observed_ack(uint8_t owner, uint8_t seller, uint32_t id, int got)
+    {
+        ObservedSellKey k{seller, owner, id};
+        auto it = observed_sells.find(k);
+        if (it == observed_sells.end())
+            return 0;
+        ObservedSell s = it->second;
+        observed_sells.erase(it);
+        int clamped = std::clamp(got, 0, s.n);
+        int unfilled = s.n - clamped;
+        if (unfilled > 0)
+            undo(s.planet, unfilled);
+        return unfilled;
     }
 };
 
@@ -1254,30 +1328,25 @@ inline constexpr bool is_tier3_superweapon_gift(uint32_t inst)
            inst == kToolFanaticalFrenzy || inst == kToolGravitationWave;
 }
 
+// BUG-1869: Normal buyable Space ammo consumables (Anti-Matter Missile, Energy/Repair Packs, AOE Repair,
+// Embassy, Wildlife Sanctuary, Global Mind Erase, Planet Scan, Create Creature, Creature Tweaker, Supersizer,
+// Species Eradicator) are all giftable in Space Together; only Staff of Life (in Rivals) and Tier-3 superweapons
+// (in Rivals or below kSuperweaponGiftMinRank) are restricted.
 inline bool is_gift_denied_tool(uint32_t inst, bool rivals_mode, int receiver_rank)
 {
-    static constexpr uint32_t kAlwaysDeny[] = {
-        0x957260CEu, // Create Creature (adventures)
-        0x6A913B86u, // Edit Creature (adventures)
-        0xE463F2FCu, 0xBDE7AB7Eu, // Energy Potion (adventures)
-        0xF5B4B113u, 0xB1C81165u, // Repair Potion (adventures)
-        0x1E180798u, // Epicize (adventures)
-        0x45C3D5E9u, // Eradicate (adventures)
-        0x4E71BFA6u, // AOE Repair (adventures)
-        0xF06A8152u, // Defense Missile (NPC ships)
-        0x3AAB4C0Eu, // Place Embassy (archetype ability)
-        0x405DC1DFu, // Zoo Planet (archetype ability)
-        0xCACA744Au, // Global Happiness (archetype ability)
-        0x39D77A0Cu, // Planet Scan (archetype ability)
-    };
-    for (uint32_t d : kAlwaysDeny)
-        if (d == inst)
-            return true;
     if (inst == kToolStaffOfLife && rivals_mode)
         return true;
     if (is_tier3_superweapon_gift(inst) && (rivals_mode || receiver_rank < kSuperweaponGiftMinRank))
         return true;
     return false;
+}
+
+// BUG-1869: Keep a locally edited Space Together shared planet marked dirty until Guest leaves that planet
+// and uploads the final post-departure cCityData blob (prevents dropping world-view Sell/Demolish/DestroyHall
+// edits when Host is off-planet).
+inline constexpr bool should_clear_edited_shared_planet(bool edited_shared, uint32_t planet, uint32_t landed_planet)
+{
+    return edited_shared && planet != 0u && planet != landed_planet;
 }
 
 // BUG-1825: Spore calls cEmpire::ClearTributeDemand every tick/frame on empires whose tribute timer is not running

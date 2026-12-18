@@ -754,6 +754,13 @@ int editor_pause_count()
 {
     return pause_reason_count(kEditorPauseReason);
 }
+// Snapshot the game's own active busy flags when a request is actually accepted into a vote or hold (BUG-0576 / BUG-1867).
+static void capture_req_own_busy(bool req_stage_end)
+{
+    g_req_own_stage_end = req_stage_end;
+    unsigned own_mask = busy::kPaused | busy::kInputLock | (req_stage_end ? busy::kCinematic : 0u);
+    g_req_own_busy = game_busy() & own_mask;
+}
 // the busy bits that are the held request's own (masked out at the gate)
 unsigned req_own_bits()
 {
@@ -768,9 +775,9 @@ unsigned req_own_bits()
             own |= busy::kPaused;
         } else if (g_req_own_stage_end) {
             // BUG-1851: stage-end transitions submit after fading to black under cinematic/modal pause reasons.
-            if (pause_reason_count(kCine1PauseReason) != 0 ||
-                pause_reason_count(kCine2PauseReason) != 0 ||
-                pause_reason_count(kModalPauseReason) != 0)
+            if (pause_reason_count(kCine1PauseReason) > 0 ||
+                pause_reason_count(kCine2PauseReason) > 0 ||
+                pause_reason_count(kModalPauseReason) > 0)
                 own |= busy::kPaused;
         }
     }
@@ -809,13 +816,13 @@ void submit_tick(double now)
         return;
     bool end_cine = false;
     if (stage_mode(game::mode_id())) { // BUG-0404: the busy gate
-        unsigned all = game_busy() & busy::kEditorGate;
-        unsigned b = all & ~req_own_bits();
-        if (b != all && !g_own_told) {
+        unsigned raw_b = game_busy() & busy::kEditorGate;
+        unsigned b = raw_b & ~req_own_bits();
+        if (b != raw_b && !g_own_told) {
             g_own_told = true;
             {
                 LOG("the editor does not wait for the game's own %s (it requested the editor from it, BUG-0576; editor "
-                    "pause count %d)", busy::names(all & ~b).c_str(), editor_pause_count());
+                    "pause count %d)", busy::names(raw_b & ~b).c_str(), editor_pause_count());
             }
         }
         bool expired = false;
@@ -832,13 +839,15 @@ void submit_tick(double now)
             g_submit_busy_told = true;
             return;
         }
-        end_cine = expired && (b & busy::kCinematic);
+        // BUG-1867: inspect raw_b (unmasked) for end_cine so a stalled stage-end cinematic can still be ended on timeout.
+        end_cine = expired && (raw_b & busy::kCinematic);
         g_submit_busy_told = false;
     }
     void* req = g_submit_later;
     if (req_own_bits() & (game_busy() & busy::kEditorGate))
         g_submits_own_pause++;
     g_req_own_stage_end = false;
+    g_req_own_busy = 0;
     g_submit_later = nullptr;
     g_submit_wait = {};
     g_submit_busy_told = false;
@@ -1080,11 +1089,6 @@ bool SK_CDECL h_Submit(void* req)
         g_submits_repeated++;
         return false;
     }
-    if (!g_vote_bypass && req) { // BUG-0576 / BUG-1851: what the game itself had active when it asked for the editor
-        g_req_own_stage_end = req_stage_end;
-        unsigned own_mask = busy::kPaused | busy::kInputLock | (req_stage_end ? busy::kCinematic : 0u);
-        g_req_own_busy = game_busy() & own_mask;
-    }
     if (req && mode == modes::kCell && g_sess.connected())
         cellsync::dna_note(g_vote_bypass ? "at the editor request (after the vote)" : "at the editor request");
     if (!g_vote_bypass && req && g_sess.connected() &&
@@ -1172,13 +1176,15 @@ bool SK_CDECL h_Submit(void* req)
                               "Соперники: дождитесь окончания таймера догоняния перед переходом на следующий этап"));
             }
             return false;
-        } else if (rivals_stage && req_stage_end && mode == modes::kCreature && g_sess.role() == net::Role::Host &&
-                   !g_vote.active && rivals::race_state().stage_finished &&
+        } else if (rivals_stage && rivals::active_in_stage() && req_stage_end &&
+                   (mode == modes::kCreature || mode == modes::kTribe || mode == modes::kCiv) &&
+                   g_sess.role() == net::Role::Host && !g_vote.active &&
+                   rivals::race_state().stage_finished &&
                    !rivals::is_catchup_active() && !rivals::draft_state().active) {
-            // BUG-1851: Creature Rivals race/catch-up/draft already finished; skip the redundant 60 s
-            // post-fade-to-black stage-end vote so the Tribe editor opens immediately.
-            LOG("evolution: Creature Rivals stage_finished (no catch-up/draft): host stage-end editor %08X opens immediately (BUG-1851)",
-                editor);
+            // BUG-1851 / BUG-1867: Rivals race/catch-up/draft already finished (Creature, Tribe City Hall, Civ Spaceship);
+            // skip the redundant 60 s post-fade-to-black stage-end vote so the stage-end editor opens immediately.
+            LOG("evolution: Rivals stage (%s) stage_finished (no catch-up/draft): host stage-end editor %08X opens immediately (BUG-1867)",
+                modes::mode_name(mode), editor);
         } else if (one_host && g_sess.role() == net::Role::Host) {
             LOG("evolution: creature.mode host: the host's editor opens at once, every player gets the result");
             notice(g_name + i18n::tr(" evolves the creature of everybody"), -1);
@@ -1207,6 +1213,7 @@ bool SK_CDECL h_Submit(void* req)
                     clear_stage_end_flag(mode, "own progress held Creature stage end");
                     return false;
                 }
+                capture_req_own_busy(req_stage_end); // BUG-1867: capture only once !g_vote.active and request is accepted
                 if (stage_end) { // BUG-1085: a stage start keeps the vote
                     g_stage_end_votes++;
                     LOG("evolution: the end of the Creature stage waits for the vote (BUG-1085)");
@@ -1303,12 +1310,16 @@ bool SK_CDECL h_Submit(void* req)
         }
     }
     if (!g_vote_bypass && req && creations::avatar_swap_settling(H->time_seconds())) {
+        if (!g_vote.active)
+            capture_req_own_busy(req_stage_end);
         hold_submit(req); // BUG-0318: after the new body is built (submit_tick)
         LOG("the editor waits until the avatar's new body is built");
         feed(i18n::tr("your editor opens in a moment (your creature is still being built)"));
         return false;
     }
     if (!g_vote_bypass && req && g_sess.role() == net::Role::Host && share_save_due()) {
+        if (!g_vote.active)
+            capture_req_own_busy(req_stage_end);
         hold_submit(req); // the game's own request (alone in the session): after the save
         return false;
     }

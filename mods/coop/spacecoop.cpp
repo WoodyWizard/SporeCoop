@@ -3330,6 +3330,8 @@ static int SK_THISCALL h_CombatantDamage(void* combat, float dmg, uint32_t pol, 
     return ret;
 }
 
+static void flush_active_planet_city_data(uint32_t pid);
+
 static uint32_t SK_THISCALL h_SpaceGameMsg(void* sg, uint32_t msg, int* data)
 {
     bool is_col_op = (msg == spacelogic::kColonyOpSell || msg == spacelogic::kColonyOpDemolish ||
@@ -3365,6 +3367,18 @@ static uint32_t SK_THISCALL h_SpaceGameMsg(void* sg, uint32_t msg, int* data)
         w.f32(pos.x); w.f32(pos.y); w.f32(pos.z);
         send(K_WORLD_COMBAT, w);
         g_wc_tx++;
+        // BUG-1869: persist Space Together world-view Sell Building, Demolish Colony, and Destroy Hall edits
+        // into cCityData and trigger K_COLONY city-blob sync so Host persists them even while off-planet.
+        if (!space_rivals_active() && (msg == spacelogic::kColonyOpSell || msg == spacelogic::kColonyOpDemolish ||
+                                       msg == spacelogic::kColonyOpDestroyHall)) {
+            spacemap::sync_colony_cities_now(pid);
+            defer_world_op([pid]() {
+                if (!space_rivals_active()) {
+                    flush_active_planet_city_data(pid);
+                    spacemap::sync_colony_cities_now(pid);
+                }
+            });
+        }
     }
     return res;
 }
@@ -3409,8 +3423,40 @@ static StrategyHit_t o_MindEraseHit, o_AbductHit, o_HologramHit, o_CropCircleHit
 static StrategyFire_t o_GlobalMindEraseFire, o_DropCargoFire, o_RepairAOEFire, o_RallyCallFire;
 static StoreCommit_t o_StoreCommit;
 static RecordSetName_t o_PlanetSetName, o_StarSetName;
-static uintptr_t a_NounMgrSpace;
+static uintptr_t a_NounMgrSpace, a_AllCitiesSpace, a_WriteCityDataSpace;
 static double g_last_aoe_repair_at = -100.0, g_last_rally_at = -100.0, g_last_drop_at = -100.0;
+
+// BUG-1869: flush live player cCity objects on active planet `pid` into their cCityData records so
+// spacemap::sync_colony_cities_now(pid) uploads post-Sell/Demolish/DestroyHall layouts immediately.
+static void flush_active_planet_city_data(uint32_t pid)
+{
+    if (!pid || !in_space() || !a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid)
+        return;
+    if (!a_NounMgrSpace || !a_AllCitiesSpace || !a_WriteCityDataSpace)
+        return;
+    uint32_t mp = player_pol();
+    if (mp == 0 || mp == 0xFFFFFFFFu)
+        return;
+    void* nm = cdecl_call<void*>(a_NounMgrSpace);
+    void* vec = nm ? thiscall<void*>(a_AllCitiesSpace, nm) : nullptr;
+    if (!vec || !skg::readable(vec, 8))
+        return;
+    void** b = F<void**>(vec, 0);
+    void** e = F<void**>(vec, 4);
+    if (!b || !e || e <= b)
+        return;
+    size_t n = std::min<size_t>((size_t)(e - b), 256);
+    if (!skg::readable(b, n * sizeof(void*)))
+        return;
+    for (size_t i = 0; i < n; i++) {
+        void* city = b[i];
+        if (!city || !skg::readable(city, 0x348) || F<uint32_t>(city, 0x30) != mp)
+            continue;
+        void* cd = F<void*>(city, 0x2F0);
+        if (cd && skg::readable(cd, 0xC4))
+            thiscall<void>(a_WriteCityDataSpace, city);
+    }
+}
 
 static void SK_THISCALL h_UFOSetFlag(void* ufo, uint32_t bit, uint8_t on)
 {
@@ -5041,6 +5087,10 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                         callguard::Depth ra(spaceext::remote_action_depth());
                         callguard::Hold cg(g_applying_combat);
                         game::destroy_instance(city);
+                        if (spaceext::is_host()) {
+                            flush_active_planet_city_data(pid);
+                            spacemap::sync_colony_cities_now(pid);
+                        }
                     }
                     return;
                 }
@@ -5060,6 +5110,10 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                     }
                 } else if (msg == spacelogic::kColonyOpSell || msg == spacelogic::kColonyOpDestroyHall) {
                     game::destroy_instance(target);
+                    if (spaceext::is_host()) {
+                        flush_active_planet_city_data(pid);
+                        spacemap::sync_colony_cities_now(pid);
+                    }
                 }
             });
         } else if (op == WC_PLAYER_FX) {
@@ -5788,6 +5842,8 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     if (uintptr_t sgm = S("SporeCoop::cSimulatorSpaceGame_HandleMessage"))
         H->hook_create(M, (void*)sgm, (void*)h_SpaceGameMsg, (void**)&o_SpaceGameMsg);
     a_NounMgrSpace = S("Simulator::cGameNounManager::Get");
+    a_AllCitiesSpace = S("Simulator::cGameNounManager::GetAllCities");
+    a_WriteCityDataSpace = S("SporeCoop::City_WriteCityData");
     if (uintptr_t uf = S("SporeCoop::cGameDataUFO_SetFlag"))
         H->hook_create(M, (void*)uf, (void*)h_UFOSetFlag, (void**)&o_UFOSetFlag);
     if (uintptr_t ss = S("SporeCoop::cPlayer_StartSoothingSong"))

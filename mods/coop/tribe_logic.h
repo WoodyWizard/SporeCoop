@@ -180,13 +180,13 @@ std::vector<std::pair<M, uint8_t>> rebalance_zero_member_players(std::map<uint8_
     return moves;
 }
 
-// BUG-1854: When total living tribe members < players.size(), allow a player with 0 living members of their own
-// to share control of owner 0 (the Chieftain / shared pool) until new tribe members are born.
+// BUG-1854 / BUG-1864: When total living tribe members < players.size(), allow a player with 0 living members of
+// their own to share control of any player-owned living survivor (not just owner 0) until new tribe members are born.
 inline bool allow_shared_chieftain(bool rivals, size_t total_living, size_t player_count, size_t own_living,
                                    uint8_t target_owner)
 {
     return !rivals && player_count > 1 && total_living > 0 && total_living < player_count && own_living == 0 &&
-           target_owner == 0;
+           target_owner < kNobody;
 }
 
 // BUG-1854: Defer Host autosave during Tribal stage crises so a save is never overwritten mid-wipe.
@@ -692,7 +692,9 @@ inline bool is_combat_anim_start(uint8_t how, uint32_t anim)
     return how == 1 || how == 2 || anim == 0x02C39370u;
 }
 
-// BUG-1855: Tribal stage cUIEventLog::ShowEvent (group 0x182CD6CE) raid, food-steal, death, and village alerts.
+// BUG-1855 / BUG-1864: Tribal stage cUIEventLog::ShowEvent (group 0x182CD6CE) raid and food-steal alerts.
+// Relationship alerts (0x507C1213..0x507C1217) already fire locally via 0x00CDF4D0 on Guests, and 0xAF9432AB /
+// 0x7C5B1068 are Timeline IDs never passed to ShowEvent.
 constexpr uint32_t kTribeEventGroup = 0x182CD6CEu;
 inline bool is_relayed_tribe_event(uint32_t group_id, uint32_t instance_id)
 {
@@ -702,13 +704,6 @@ inline bool is_relayed_tribe_event(uint32_t group_id, uint32_t instance_id)
     case 0x166B09F6u: // NPC raid start
     case 0xB87901DEu: // food raid
     case 0xA52DEB66u: // food stolen
-    case 0xAF9432ABu: // member death
-    case 0x7C5B1068u: // member death (variant)
-    case 0x507C1213u: // village/relationship alert (0x00CDF552..0x00CDF5DE)
-    case 0x507C1214u:
-    case 0x507C1215u:
-    case 0x507C1216u:
-    case 0x507C1217u:
         return true;
     default:
         return false;
@@ -728,8 +723,8 @@ inline int choose_social_override(bool fix, bool active, bool rivals, int raw_ac
 }
 
 // TribeAbilities (0x0169DE64) slots 0..5 -> cTribeTool specialized tool types 1..6:
-//   0..2 = weapons (Axe 1, Spear 2, Torch 3, BUG-1683)
-//   3..5 = instruments (Didgeridoo 4, Maracas 5, Horn 6, BUG-1561)
+//   0..2 = weapons (1=Flaming Torches, 2=Stone Axes, 3=Throwing Spears, BUG-1683, BUG-1873)
+//   3..5 = instruments (4=Wooden Horns, 5=Maracas, 6=Didgeridoos, BUG-1561, BUG-1873)
 inline int tribe_tool_for_ability_slot(uint32_t slot)
 {
     return slot <= 5u ? (int)(slot + 1u) : 0;
@@ -770,6 +765,37 @@ inline uint32_t tribe_social_ability_status(bool fix, bool session_active, bool 
     return any_ready ? 0u : 0xFu;
 }
 
+// BUG-1863: Accumulate SocialMeterUI pending progress queue deltas ([ui+0x10..0x14], {float delta, float rate})
+// into an isolated session's progress float clamped to [0, 1].
+inline float accumulate_social_progress(float current, float added_delta)
+{
+    float base = std::isfinite(current) ? current : 0.0f;
+    float delta = std::isfinite(added_delta) ? added_delta : 0.0f;
+    return std::clamp(base + delta, 0.0f, 1.0f);
+}
+
+inline float sum_social_progress_deltas(const float* deltas, size_t count)
+{
+    if (!deltas)
+        return 0.0f;
+    float sum = 0.0f;
+    for (size_t i = 0; i < count; i++) {
+        if (std::isfinite(deltas[i]))
+            sum += deltas[i];
+    }
+    return sum;
+}
+
+// BUG-1863: Whether a Tribal SocialSession must use ScopedSocialUi + g_social_snaps instead of Host's live
+// [TribeGameUI+0x50] meter (Rivals: any non-Host tribe; Together: any concurrent session != live HUD session).
+inline bool should_isolate_social_session(bool rivals, bool is_host_tribe, bool has_live_together_session,
+                                          bool is_live_together_session)
+{
+    if (rivals)
+        return !is_host_tribe;
+    return has_live_together_session && !is_live_together_session;
+}
+
 // BUG-1068 / BUG-1561 / BUG-1856: guest CitizenActions that should register the village's goal mission on the host
 // (15 = raid, 7 = attack citizen, 9 = food gift, 26 = social performance).
 inline bool guest_mission_action(int action, bool social_fix)
@@ -784,7 +810,8 @@ constexpr uint8_t kCmdSellTool = 7;           // MSG_TRIBE_CMD sub-kind: Togethe
 constexpr uint8_t kCmdMoveTool = 8;           // MSG_TRIBE_CMD sub-kind: guest moves/rotates tool shack in Planner (BUG-1662)
 constexpr uint8_t kCmdStanceEmote = 9;        // MSG_TRIBE_CMD sub-kind: guest toggles stance cheer/threaten emote (BUG-1662)
 
-// BUG-1642 / BUG-1662: Valid Tribe tool shack kinds (1..9: Axe, Spear, Torch, Didgeridoo, Maracas, Horn, Healing, Fishing, Gathering).
+// BUG-1642 / BUG-1662 / BUG-1873: Valid Tribe tool shack kinds (1..9: 1=Flaming Torches, 2=Stone Axes,
+// 3=Throwing Spears, 4=Wooden Horns, 5=Maracas, 6=Didgeridoos, 7=Gathering Canes, 8=Fishing Spears, 9=Healing Rods).
 inline bool valid_tribe_tool_kind(int kind) { return kind >= 1 && kind <= 9; }
 
 // BUG-1662: Validate a tool shack move/rotate target position relative to its owning village center.
@@ -1307,6 +1334,17 @@ inline bool can_temp_lead_for_consequence(int held_tool, int ab_idx, size_t cd_v
     return true;
 }
 
+// BUG-1864: cCreatureCitizen::GetAbilityCount (0x00C24DB0) returns species_count + tool_slots + (IsLeader ? 6 : 0),
+// where tool_slots == 0 for held tools {0, 7, 8, 10} (1..6 give 2, and 9/0xB give 1). Since GetAbility (0x00C24E40)
+// places consequence abilities 52..57 at species_count + 1 .. species_count + 6, index species_count + 6
+// (Beastmaster 57) is out of range unless tool_slots >= 1 (temporarily holding staff 0xB while non-1..6).
+inline bool needs_staff_slot_for_consequence(int held_tool)
+{
+    if (held_tool >= 1 && held_tool <= 6)
+        return false;
+    return held_tool != 9 && held_tool != 0xB;
+}
+
 // BUG-1778 (TRIBE-14): kCmdMoveTool rate gate: bypass 50ms intermediate Rotate throttle on final Drop (`is_final`).
 inline bool allow_move_tool_rx(double now, double last_rx, bool is_final, double min_gap = 0.05)
 {
@@ -1518,6 +1556,7 @@ constexpr int kEpicSoloFood = 30;
 constexpr int kEpicCoopFood = 80;
 constexpr float kEpicPartyAmpCap = 1.25f;
 constexpr double kEpicSaveStripCooldownSec = 300.0;
+constexpr double kEpicOutfitterGraceSec = 10.0; // BUG-1864: allow slow saves / confirmation dialogs before Outfitter
 
 inline int epic_reward_food(const std::map<uint8_t, float>& player_damage, float max_hp, bool died_in_world)
 {

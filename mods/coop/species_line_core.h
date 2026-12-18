@@ -17,6 +17,7 @@
 // Portable (no Windows, no game): tests/species_tests.cpp runs it natively.
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -233,13 +234,58 @@ constexpr size_t kChunk = 900;
 // (e.g. armored 20-26 HP, Strike lvl 5) against a starting 10 HP Creature-stage host.
 constexpr float kMaxStarterBonusHp = 6.0f;       // clean starting Creature profile bonus HP (+0x56C) ceiling
 constexpr float kMaxStarterTotalHp = 16.0f;      // clean starting Creature brain-0 total HP ceiling
-constexpr float kMaxStarterCombatLevel = 2.0f;   // Strike/Bite/Charge/Spit level > 2 indicates mid/late or Civ-armored tier
+constexpr float kMaxStarterCombatLevel = 2.0f;   // Bite/Charge/Spit/Strike/Social level > 2 indicates mid/late or Civ-armored tier
+
+// BUG-1866: Maps a live cCreatureAbility type (+0x08) and damage/effect magnitude (+0x3C, prop 0x01B8346A)
+// to its discrete 1..5 tier level (0 for non-Creature abilities or out-of-range magnitudes).
+// Verified directly against Data/PatchData.package (group 0xD2FCB262 / child group 0xDD91AC58):
+//   0x1E Bite / 0x1F Charge: Lv1..5 = 1.0, 1.5, 2.0, 2.5, 3.0
+//   0x20 Spit:               Lv1..5 = 0.5, 1.0, 1.5, 2.0, 2.5
+//   0x21 Strike:             Lv1..5 = 3.0, 4.5, 6.0, 8.0, 9.0
+//   0x22 Dance / 0x23 Pose / 0x24 Charm / 0x25 Sing: Lv1..5 = 1.0, 2.0, 3.0, 4.0, 5.0
+inline int species_ability_level_from_mag(uint32_t ab_type, float mag)
+{
+    if (!std::isfinite(mag) || mag <= 0.0f || mag > 100.0f)
+        return 0;
+    switch (ab_type) {
+    case 0x1Eu: // Bite
+    case 0x1Fu: // Charge
+        if (mag <= 1.1f) return 1;
+        if (mag <= 1.6f) return 2;
+        if (mag <= 2.1f) return 3;
+        if (mag <= 2.6f) return 4;
+        return 5;
+    case 0x20u: // Spit
+        if (mag <= 0.6f) return 1;
+        if (mag <= 1.1f) return 2;
+        if (mag <= 1.6f) return 3;
+        if (mag <= 2.1f) return 4;
+        return 5;
+    case 0x21u: // Strike
+        if (mag <= 3.1f) return 1;
+        if (mag <= 4.6f) return 2;
+        if (mag <= 6.5f) return 3;
+        if (mag <= 8.5f) return 4;
+        return 5;
+    case 0x22u: // Dance
+    case 0x23u: // Pose
+    case 0x24u: // Charm
+    case 0x25u: // Sing
+        if (mag <= 1.1f) return 1;
+        if (mag <= 2.1f) return 2;
+        if (mag <= 3.1f) return 3;
+        if (mag <= 4.1f) return 4;
+        return 5;
+    default:
+        return 0;
+    }
+}
 
 struct CreatureStageStats {
     uint32_t instance = 0;
     float bonus_hp = 0.0f;         // cSpeciesProfile +0x56C
     float total_hp = 10.0f;        // measured or estimated brain-0 max HP
-    float max_combat_level = 0.0f; // highest combat ability level (+0x3C for Bite/Charge/Strike/Spit)
+    float max_combat_level = 0.0f; // highest combat ability level (1..5 from +0x3C for Bite/Charge/Spit/Strike)
     bool is_known_outfit = false;  // matches Row::tribe.own or Row::civ.own
     bool has_outfitter_parts = false;
 };

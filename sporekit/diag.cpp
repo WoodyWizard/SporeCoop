@@ -920,17 +920,31 @@ static bool is_rtss_fault(EXCEPTION_POINTERS* ep)
 
 static std::atomic<int> g_rtss_dialog_shown{0};
 static std::atomic<int> g_rtss_dialog_open{0};
-static constexpr DWORD kRtssDialogWaitMs = 300000u;
+static constexpr DWORD kRtssDialogWaitMs = 45000u; // BUG-1872: bounded 45 s wait (never 5 min or infinite)
 
-static void maybe_show_rtss_crash_dialog(EXCEPTION_POINTERS* ep)
+static bool rtss_dialogs_allowed()
 {
-    if (!ep || !is_rtss_fault(ep))
-        return;
-    if (instance_id() > 1 || GetEnvironmentVariableW(L"SPOREKIT_NO_DIALOGS", nullptr, 0) != 0)
-        return;
-    if (g_rtss_dialog_shown.exchange(1, std::memory_order_acq_rel) != 0)
-        return;
-    g_rtss_dialog_open.store(1, std::memory_order_release);
+    return instance_id() <= 1 && GetEnvironmentVariableW(L"SPOREKIT_NO_DIALOGS", nullptr, 0) == 0;
+}
+
+static void hide_game_window_for_dialog()
+{
+    // BUG-1872: release exclusive D3D9 fullscreen before MessageBoxW so the dialog is never hidden behind a black screen.
+    if (HWND gw = (HWND)game_window(); gw && IsWindow(gw)) {
+        if (GetWindowThreadProcessId(gw, nullptr) == GetCurrentThreadId()) {
+            ShowWindow(gw, SW_MINIMIZE);
+            ShowWindow(gw, SW_HIDE);
+        } else {
+            ShowWindow(gw, SW_FORCEMINIMIZE);
+            ShowWindowAsync(gw, SW_MINIMIZE);
+            ShowWindowAsync(gw, SW_HIDE);
+        }
+    }
+}
+
+static void show_rtss_message_box()
+{
+    hide_game_window_for_dialog();
     bool ru = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_RUSSIAN;
     if (ru) {
         MessageBoxW(
@@ -958,6 +972,34 @@ static void maybe_show_rtss_crash_dialog(EXCEPTION_POINTERS* ep)
             L"SporeCoop: RivaTuner (RTSSHooks.dll) crash detected", MB_OK | MB_ICONERROR | MB_TOPMOST);
     }
     g_rtss_dialog_open.store(0, std::memory_order_release);
+}
+
+static DWORD WINAPI rtss_dialog_thread(void*)
+{
+    show_rtss_message_box();
+    return 0;
+}
+
+static void maybe_show_rtss_crash_dialog(EXCEPTION_POINTERS* ep, bool already_detected = false, bool bounded_thread = false)
+{
+    if (!already_detected && (!ep || !is_rtss_fault(ep)))
+        return;
+    if (!rtss_dialogs_allowed())
+        return;
+    if (g_rtss_dialog_shown.exchange(1, std::memory_order_acq_rel) != 0)
+        return;
+    g_rtss_dialog_open.store(1, std::memory_order_release);
+    if (bounded_thread) {
+        hide_game_window_for_dialog();
+        HANDLE t = CreateThread(nullptr, 0, rtss_dialog_thread, nullptr, 0, nullptr);
+        if (t) {
+            WaitForSingleObject(t, kRtssDialogWaitMs);
+            CloseHandle(t);
+        }
+        g_rtss_dialog_open.store(0, std::memory_order_release);
+        return;
+    }
+    show_rtss_message_box();
 }
 
 // the game ends: after a fault of the last kFaultExitSec (its own handler caught it and closes the
@@ -989,7 +1031,7 @@ static void exit_report(UINT code, const char* how)
     report_step("the archive", [&] { mark_problem(bundle_for_problem(why, p), what); });
     report_step("the log line", [&] { logf(&g_kit_mod, SK_ERROR, "%s; crash report: %s", why, p.c_str()); });
     if (fault)
-        report_step("the RTSS dialog", [&] { maybe_show_rtss_crash_dialog(&ep); });
+        report_step("the RTSS dialog", [&] { maybe_show_rtss_crash_dialog(&ep, false, true); });
 }
 
 // the full report is written by a thread of its own: if the crashed thread holds a lock the report
@@ -1030,6 +1072,10 @@ static DWORD WINAPI crash_report_thread_old(void* p)
     logf(&g_kit_mod, SK_ERROR, "crash report: %s", path.c_str());
     std::string zip = bundle_for_problem("the game crashed", path); // one file to send
     mark_problem(zip, "crashed");
+    // BUG-1872: run is_rtss_fault() strictly on the worker thread AFTER report/archive is written, and flag open early.
+    bool rtss = is_rtss_fault(j->ep);
+    if (rtss && rtss_dialogs_allowed())
+        g_rtss_dialog_open.store(1, std::memory_order_release);
     if (write_minidump(logs_dir() + L"\\" + widen(j->base) + L".dmp", j->ep, j->tid)) {
         std::string zip2 = diag_write_bundle_with("the game crashed", path);
         if (zip2 != path && zip2 != zip) {
@@ -1038,7 +1084,9 @@ static DWORD WINAPI crash_report_thread_old(void* p)
         }
     } else
         logf(&g_kit_mod, SK_ERROR, "crash report: no minidump (MiniDumpWriteDump failed)");
-    maybe_show_rtss_crash_dialog(j->ep);
+    if (rtss)
+        maybe_show_rtss_crash_dialog(j->ep, true, false);
+    g_rtss_dialog_open.store(0, std::memory_order_release);
     return 0;
 }
 
@@ -1059,6 +1107,11 @@ static DWORD WINAPI crash_report_thread(void* p)
         if (zip != path)
             mark_problem(zip, "crashed");
     });
+    // BUG-1872: detect RTSS strictly on this worker thread after report/archive and flag g_rtss_dialog_open early.
+    bool rtss = false;
+    report_step("RTSS check", [&] { rtss = is_rtss_fault(j->ep); });
+    if (rtss && rtss_dialogs_allowed())
+        g_rtss_dialog_open.store(1, std::memory_order_release);
     bool dumped = false;
     report_step("the minidump", [&] { dumped = write_minidump(logs_dir() + L"\\" + widen(j->base) + L".dmp", j->ep, j->tid); });
     if (!dumped) {
@@ -1073,7 +1126,9 @@ static DWORD WINAPI crash_report_thread(void* p)
             }
         });
     }
-    report_step("the RTSS dialog", [&] { maybe_show_rtss_crash_dialog(j->ep); });
+    if (rtss)
+        report_step("the RTSS dialog", [&] { maybe_show_rtss_crash_dialog(j->ep, true, false); });
+    g_rtss_dialog_open.store(0, std::memory_order_release);
     return 0;
 }
 
@@ -1151,8 +1206,6 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep)
         job.base = report_base(true);
         job_take(job, ep); // BUG-1020
         job.tid = GetCurrentThreadId();
-        bool rtss_ui = is_rtss_fault(job.ep) && instance_id() <= 1 &&
-                       GetEnvironmentVariableW(L"SPOREKIT_NO_DIALOGS", nullptr, 0) == 0;
         char b[512];
         std::string bname = build_name_str();
         snprintf(b, sizeof b,
@@ -1164,13 +1217,12 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep)
         logf(&g_kit_mod, SK_ERROR, "the game crashed: exception 0x%08lX at 0x%08X %s", code, (unsigned)eip, w.c_str());
         HANDLE t = CreateThread(nullptr, 0, crash_report_thread, &job, 0, nullptr);
         if (t) {
-            DWORD first_wait = rtss_ui ? 30000u : kReportWaitMs;
-            DWORD wr = WaitForSingleObject(t, first_wait);
+            DWORD wr = WaitForSingleObject(t, kReportWaitMs);
             if (wr == WAIT_TIMEOUT && g_rtss_dialog_open.load(std::memory_order_acquire) != 0)
                 wr = WaitForSingleObject(t, kRtssDialogWaitMs);
             if (wr != WAIT_OBJECT_0)
                 logf(&g_kit_mod, SK_ERROR, "the full crash report did not finish in %lu s (the short one stays)",
-                     first_wait / 1000);
+                     (unsigned long)(kReportWaitMs / 1000));
             CloseHandle(t);
         }
     }

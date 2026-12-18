@@ -647,6 +647,7 @@ static bool g_away_editor_fix = true;
 COOP_FIX("core.away_through_editor", "BUG-1422", g_away_editor_fix,
          "creature: the DNA a guest earned while the host was away is kept through the guest's own editor (it went lost when the guest evolved before the host was back)");
 uint32_t g_away_kept_in_editor = 0; // tests (coop.dna): frames the away state was kept through the guest's own editor
+void dna_apply_own_wallet_gain(float raw, float bar_step); // defined in dna.cpp (BUG-1850 / BUG-1868)
 void host_away_tick(double now)
 {
     if (stage_mode(g_mode) && g_world)
@@ -656,7 +657,16 @@ void host_away_tick(double now)
                                  g_dna_owed_world, modes::kCreature);
         if (o == dna_route::Owed::Pay) {
             dna_host_gain({dna_ledger::Cause::Owed, 0, g_dna_owed}, game::dna());
-            game::dna_add_raw(g_dna_owed);
+            if (own_dna_on() && g_mode == modes::kCreature) {
+                // BUG-1868: in Own Wallet mode with all.dna_pace, pace shared evolution_bar while crediting full wallet DNA.
+                const float bar_step = dna_pace_gain(g_dna_owed);
+                if (bar_step < g_dna_owed - 0.001f)
+                    dna_apply_own_wallet_gain(g_dna_owed, bar_step);
+                else
+                    game::dna_add_raw(g_dna_owed);
+            } else {
+                game::dna_add_raw(g_dna_owed);
+            }
             feed(std::string(i18n::tr("DNA your partners earned meanwhile: +", "ДНК, заработанные напарниками: +")) +
                  std::to_string((int)g_dna_owed));
             g_dna_owed = 0;
