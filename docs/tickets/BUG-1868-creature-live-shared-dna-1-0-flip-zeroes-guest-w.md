@@ -1,0 +1,33 @@
+---
+id: BUG-1868
+title: Creature: live shared_dna 1->0 flip zeroes guest wallets, away DNA unpaced on bar, own_progress has==0 wipes fresh Rivals DNA and revive debt still stalls bar
+status: open
+kind: bug
+stage: Creature
+reported: 2026-12-17
+source: Deep binary-truth & UX audit on v0.8.8.5 (9901af49, regressions of BUG-1848/BUG-1850)
+role: both
+versions: 0.8.8.5
+fixed_in:
+branch:
+commits:
+tests:
+signature:
+docs:
+related:
+---
+
+## Report
+Flipping all.shared_dna from Shared to Own Wallet during Editor/Load/Cell zeroed guest Creature wallets; guest away DNA advanced evolution bar unpaced; fresh Creature Rivals guests lost starter/early DNA on has==0 while Together own_progress newcomers inherited Brain-0 host progress; revive debt in own_progress::take_gain still froze evolution bar.
+
+## Root cause
+(1) dna.cpp:667-677 wrote host_now=0 into guest wallets outside active Creature avatar; (2) coop.cpp:659 paid g_dna_owed with dna_add_raw instead of dna_apply_own_wallet_gain and dna.cpp:636 skipped book_load() before observe(); (3) own_progress.cpp:897-909 reset unconditionally on rivals::active_in_stage() and only on brain_level>0 in Together; (4) own_progress.cpp:802-808 still dropped bar progress under revive debt instead of calling dna_set_and_bar.
+
+## Fix
+Planned for v0.8.8.6.
+
+## Verification
+Pending implementation and test runs.
+
+## History
+- 2026-12-17: filed from v0.8.8.5 binary-truth and UX deep audit.
