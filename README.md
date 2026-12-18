@@ -78,11 +78,22 @@
 
 The **0.8 line** brings full **Rivals mode** across all five stages, **co-op Galactic Adventures** with a **Shared
 Adventure Editor**, independent per-player evolution, native Windows performance optimizations, and 5-language UI. The
-latest releases (**`v0.8.6` through `v0.8.8.5`**) deliver **full stage action & Guest-to-Guest parity**, **Rivals
+latest releases (**`v0.8.6` through `v0.8.8.6`**) deliver **full stage action & Guest-to-Guest parity**, **Rivals
 Fog-of-War privacy**, **100% 5-language UI coverage**, a **69-item gameplay & game-design balance overhaul**, and
-**510+ independently verified stability, ABI, gameplay, and performance fixes**.
+**525+ independently verified stability, ABI, binary-truth, gameplay, and performance fixes**.
 
-### Latest highlights (`0.8.6` - `0.8.8.5`)
+### Latest highlights (`0.8.6` - `0.8.8.6`)
+- **🔬 Binary-Truth Verification, Tribal Crash Fix & Social Bar Overhaul (`0.8.8.6`):** resolved 15 P0/P1 defects and
+  binary-truth table mismatches across every stage (`BUG-1859` - `BUG-1873`): fixed the `v0.8.8.5` Tribal guest
+  thrown-spear crash (`cThrownSpear`), Tribe Rivals stuck-at-0% musical socializing (`ScopedSocialUi` delta queue),
+  guest `Beastmaster`, alert de-duplication, `Shared Chieftain` HUD access, and deferred Outfitter Epic restore;
+  resolved all 6 causes of missing/greyed-out guest Creature social bars (`0x941BD4BF` status-5 hook, silent drops,
+  hidden meter reopen, `kWinHold` reset, clean cancellation), guest mating (`h_IsMateCand`), bidirectional `Siren Song`,
+  `Summon Flock`, packmate social echoes, and corpse snapping; fixed all 13 Cell Rivals part slots (`0x01483DD8`) and
+  partner electric VFX; fixed Creature starter-tier ability levels, live `shared_dna` wallet flips, and Tribe/Civ
+  Rivals stage-end vote stalls; fixed Space badge sync (`0x00FE5440`), 14 giftable Space consumables, off-planet colony
+  ops, Civ Rivals `Static Bomb` capital protection, Galactic Adventures Scan/Stone Axes/shared-lives/guest-led play,
+  safe fullscreen RTSS crash dialogs, and added `tools/tests/binary_truth_check.py` to `make test`.
 - **🛠️ Live Co-op Stream Polish, Tribal & Creature Overhaul (`0.8.8.5`):** resolved 19 real-world multiplayer bug
   clusters (`BUG-1840` - `BUG-1858`): fixed the swapped Creature Dance/Charm social prompt names, stuck Round-1 social
   meter arc, dropped Sing replies, walking-away wilds, and befriended Rogue aggro; kept guest packmates visible and
