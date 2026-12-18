@@ -1267,14 +1267,6 @@ void relay_guest_pack_cmd(uint8_t owner, uint32_t lo, uint32_t hi, uint16_t targ
         }
     }
     void* owner_pup = C.puppet_live ? C.puppet_live(owner) : (C.puppet_of ? C.puppet_of(owner) : nullptr);
-    // BUG-1861: when Guest engages socially, set Guest puppet's target on Host so Guest's packmates
-    // stay in SocialResponse (0x00D9C129) instead of dropping out on null mpAvatar->mpTarget.
-    if (lo == 0x10000 && target && owner_pup && game::creature_listed(owner_pup) && !game::is_dead(owner_pup) &&
-        skg::readable(owner_pup, 4)) {
-        void** vt = *(void***)owner_pup;
-        if (vt && skg::readable(vt, 0x88) && vt[0x84 / 4])
-            skg::vcall<void>(owner_pup, 0x84 / 4, (void*)((uint8_t*)target + game::kCombatOff), 0, 0);
-    }
     void* nm = game::noun_manager();
     auto apply_one = [&](void* c) {
         if (!c || c == target || !game::creature_listed(c) || game::is_dead(c))
