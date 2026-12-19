@@ -284,6 +284,21 @@ constexpr uint8_t kTableActive = 1;
 constexpr uint8_t kRowKnown = 1, kRowFull = 2;
 constexpr size_t kMaxRows = 16;
 
+// BUG-1892: a mode change is immediate in either direction. Only regular progress updates are throttled.
+struct TableThrottle {
+    double sent_at = -100;
+    bool enabled = false;
+
+    bool send(double now, bool active, bool unchanged)
+    {
+        if (enabled == active && now >= sent_at && now - sent_at < (unchanged ? 1.0 : 0.25))
+            return false;
+        sent_at = now;
+        enabled = active;
+        return true;
+    }
+};
+
 inline void write_table(net::Writer& w, bool active, const std::vector<Player>& ps)
 {
     w.u8(kTable);

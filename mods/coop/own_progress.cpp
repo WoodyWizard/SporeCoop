@@ -152,7 +152,7 @@ static std::map<uint8_t, LeftFood> g_left_food; // Cell: guests that left this s
 static uint32_t g_store_serial;
 static bool g_switch_due, g_due_at_end; // host, Cell: a click kept until every bar is full
 static EndGate g_gate;
-static double g_table_at = -100;
+static TableThrottle g_table_throttle;
 static std::vector<uint8_t> g_table_last;
 
 // ---- guest
@@ -415,12 +415,9 @@ static void send_table(double now)
 {
     net::Writer w;
     write_table(w, g_effective, players_now());
-    if (w.data == g_table_last && now - g_table_at < 1.0)
-        return;
-    if (now - g_table_at < 0.25)
+    if (!g_table_throttle.send(now, g_effective, w.data == g_table_last))
         return;
     g_table_last = w.data;
-    g_table_at = now;
     for (const auto& p : C.sess->players())
         if (p.id != C.sess->my_id())
             C.sess->send_reliable_to(p.id, net::MSG_PROGRESS, w);
@@ -433,7 +430,7 @@ static void host_start_tick()
         const bool was = g_decided && g_effective;
         g_decided = g_effective = false;
         if (was && C.sess->connected())
-            send_table(H->time_seconds() + 100); // the guests hear "not played" at once (the setting or the world changed)
+            send_table(H->time_seconds()); // the guests hear "not played" at once (the setting or the world changed)
         g_switch_due = false;
         return;
     }
@@ -972,7 +969,7 @@ static void on_session_end()
     g_table.clear();
     g_table_got = -100;
     g_table_last.clear();
-    g_table_at = -100;
+    g_table_throttle = {};
     g_gain_owed = 0;
     g_gain_bar_owed = 0;
     g_debt = g_debt_reported = 0; // (the host keeps it in its record and gives it back after our kAsk)
