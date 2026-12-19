@@ -1566,8 +1566,13 @@ struct ViaMenu {
     bool share = false; // a received world (not the player's own coop.load)
     std::string host;
     bool dev_wait_told = false; // BUG-1537: logged once per queued load while device is inactive
+    uint64_t dispatch = 0;      // BUG-1980: reserved for the callback outside Present
 };
 static ViaMenu g_via_menu;
+static share_logic::LoadDispatch g_dispatched_load;
+static bool g_load_dispatch_fix = true;
+COOP_FIX("world.load_dispatch", "BUG-1980", g_load_dispatch_fix,
+         "world: a queued campaign load still belongs to its session until it starts");
 
 // A load waits through an editor or an adventure (host: "" for the player's own coop.load).
 struct Deferred {
@@ -2072,6 +2077,8 @@ static void via_menu_tick()
         // frame (this tick runs inside Present). Heap-own the payload so a second queued load
         // never overwrites an in-flight static ViaMenu (BUG-1744).
         auto* vp = new ViaMenu(g_via_menu);
+        if (g_load_dispatch_fix)
+            vp->dispatch = g_dispatched_load.post(vp->share);
         g_via_menu = ViaMenu{};
         g_menu_since = 0; // a newer request settles again (the mode switches to the load later)
         H->log(M, SK_INFO, "world: loading from %s %.1f s after the request", other ? modes::mode_name(mode) : "the galaxy menu",
@@ -2079,6 +2086,8 @@ static void via_menu_tick()
         H->run_outside_frame(
             [](void* ctx) {
                 std::unique_ptr<ViaMenu> v(static_cast<ViaMenu*>(ctx));
+                if (v->dispatch && !g_dispatched_load.take(v->dispatch))
+                    return; // Leave or a newer request won while this callback waited
                 // The mode can change between Present and this callback. Recheck before
                 // switching the save database and keep any newer request ahead of this one.
                 if (g_editor_load_fix && defer_campaign_load(game::mode_id())) {
@@ -2178,6 +2187,8 @@ bool recent_share_out(double now)
 static void drop_share_loads()
 {
     unsigned n = 0;
+    if (g_dispatched_load.cancel_share())
+        n++;
     if (g_deferred.on && !g_deferred.host.empty()) {
         g_deferred = Deferred{};
         n++;
@@ -2199,7 +2210,7 @@ static void drop_share_loads()
     }
 }
 
-bool load_queued() { return g_editor_load_fix && (g_via_menu.on || g_deferred.on); }
+bool load_queued() { return g_editor_load_fix && (g_via_menu.on || g_deferred.on || g_dispatched_load.pending()); }
 
 // BUG-1434: a guest's copy of the host's world is the host's whole galaxy (old planets too) with the marker
 // sporecoop.txt naming the host and the planet. After a role swap a player hosted from that copy (a player report: an old
@@ -3251,6 +3262,10 @@ bool load_slot(const std::wstring& slot, const std::string& planet_file, std::st
     // until the menu has settled and loads outside the frame; the newest request wins
     double since = g_via_menu.on ? g_via_menu.since : H->time_seconds();
     double posted = g_via_menu.on ? g_via_menu.posted : 0;
+    if (g_load_dispatch_fix) {
+        g_dispatched_load.supersede();
+        g_deferred = Deferred{};
+    }
     g_via_menu = ViaMenu{true, slot, planet_file, since, posted, !share_host.empty(), share_host};
     via_menu_tick();
     return true;
@@ -3446,6 +3461,10 @@ static void finish(const std::string& host_name, const std::string& host_addr, u
     // loading a world under an open editor crashed the game
     uint32_t mode = game::mode_id();
     if (g_auto_load && !planet.empty() && defer_campaign_load(mode)) {
+        if (g_load_dispatch_fix) {
+            g_dispatched_load.supersede();
+            g_via_menu = ViaMenu{};
+        }
         g_deferred = Deferred{true, slot, planet, host_name, 0};
         arm_receipt();
         g_feed(std::string(i18n::tr("the world of ", "Мир ")) + host_name +

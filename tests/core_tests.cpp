@@ -857,6 +857,24 @@ static void arrival_wait()
     printf("  arrival_wait ok\n");
 }
 
+static void world_load_dispatch()
+{
+    share_logic::LoadDispatch loads;
+    CHECK(!loads.pending() && !loads.cancel_share() && !loads.take(0));
+    auto host = loads.post(true);
+    CHECK(loads.pending() && loads.cancel_share() && !loads.pending());
+    CHECK(!loads.take(host)); // Leave before the outside-frame callback
+    auto local = loads.post(false);
+    CHECK(!loads.cancel_share() && loads.pending()); // the player's own load survives Leave
+    CHECK(!loads.take(host) && loads.take(local) && !loads.take(local));
+    auto older = loads.post(true);
+    auto newer = loads.post(true);
+    CHECK(!loads.take(older) && loads.pending() && loads.take(newer));
+    auto before_editor = loads.post(false);
+    loads.supersede(); // another request must settle after the editor first
+    CHECK(!loads.pending() && !loads.take(before_editor));
+}
+
 // ---------------------------------------------------------------- BUG-1434: the files of a share of one planet
 struct ShareFile {
     std::string rel;
@@ -1174,6 +1192,7 @@ int main()
     busy_host_view();
     busy_rows();
     busy_pump();
+    world_load_dispatch();
     share_one_planet();
     captain_rules();
     // BUG-1577: pause-menu / modal-dialog automatic share blocker

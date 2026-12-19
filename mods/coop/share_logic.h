@@ -21,6 +21,37 @@
 
 namespace share_logic {
 
+// BUG-1980: a load has left the menu queue but has not yet switched the save
+// database. Only its own callback can consume it, and Leave cancels shares only.
+class LoadDispatch {
+    uint64_t generation_ = 0;
+    bool pending_ = false, share_ = false;
+
+public:
+    uint64_t post(bool share)
+    {
+        pending_ = true;
+        share_ = share;
+        return ++generation_;
+    }
+    bool pending() const { return pending_; }
+    void supersede() { pending_ = false; }
+    bool cancel_share()
+    {
+        if (!pending_ || !share_)
+            return false;
+        pending_ = false;
+        return true;
+    }
+    bool take(uint64_t ticket)
+    {
+        if (!pending_ || ticket != generation_)
+            return false;
+        pending_ = false;
+        return true;
+    }
+};
+
 // the world family's minor from which a guest takes a share of one planet (messages.def world 1.1, 0.7.17)
 constexpr uint16_t kMinor = 1;
 
