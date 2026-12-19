@@ -160,6 +160,7 @@ void tick();     // every frame (inside Present): only schedules UI work outside
 void open(bool on);
 // BUG-1572: auto-open for a vote (superweapon / stage transition); masks host/peer IP addresses while auto-opened
 void open_for_vote();
+void vote_changed(); // cancel deferred input for the previous vote or set of rules
 // tests (BUG-1139, the warm reset): the window closed and back on the lobby page, as at a cold start (a closed
 // window keeps its page for the next F9)
 void test_reset();

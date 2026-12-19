@@ -1463,6 +1463,8 @@ void setup_callbacks()
                 g_vote_opened_ui = !coop_ui::is_open();
                 coop_ui::open_for_vote();
             }
+            if (ended || (on && (flags & kVoteResetReady)))
+                coop_ui::vote_changed();
             if (ended && g_vote_opened_ui) {
                 coop_ui::open(false);
                 g_vote_opened_ui = false;

@@ -598,6 +598,23 @@ static Win g_locked_btn;                              // a click under the lock 
 static double g_locked_at;
 static unsigned g_locked_clicks, g_locked_native;     // tests: clicks given / the game delivered itself
 constexpr double kLockedClickWait = 0.5;
+static bool g_vote_click_fix = true;
+COOP_FIX("core.ui_vote_click", "BUG-1962", g_vote_click_fix, "ui: drop a delayed vote click when its question changes");
+static unsigned g_vote_generation;
+
+static bool vote_button(Win w)
+{
+    return w && (w == D.ready_btn || w == D.vote_reject_btn || w == D.share_btn || w == D.vote_mode_btn);
+}
+
+void vote_changed()
+{
+    if (!g_vote_click_fix)
+        return;
+    ++g_vote_generation;
+    if (vote_button(g_locked_btn))
+        g_locked_btn = nullptr;
+}
 
 static int input_lock()
 {
@@ -694,7 +711,11 @@ static void locked_click_tick(bool clicked)
             H->log(M, SK_INFO, "ui: a click on the co-op window while the game's input is locked (a caption): pressed %s",
                    nm.c_str());
             static std::function<void()> s_fn;
-            s_fn = f->second;
+            // The question can also change while the click waits for the next frame.
+            s_fn = [fn = f->second, voting = vote_button(w), generation = g_vote_generation] {
+                if (!voting || generation == g_vote_generation)
+                    fn();
+            };
             H->run_outside_frame([](void*) { if (s_fn) s_fn(); }, nullptr);
         }
     }
@@ -4176,6 +4197,7 @@ void open(bool on)
 
 void open_for_vote()
 {
+    vote_changed();
     if (!g_want_open)
         g_vote_auto_open = true; // BUG-1572: mask IP whenever F9 pops up automatically for a vote
     g_settings_page = false;

@@ -1713,6 +1713,8 @@ void broadcast_vote(bool reset_ready)
 {
     if (g_sess.role() != net::Role::Host)
         return;
+    if (!g_vote.active || reset_ready)
+        coop_ui::vote_changed();
     net::Writer w;
     w.u8(g_vote.active ? 1 : 0);
     w.u8((uint8_t)std::max(0, g_vote.left));

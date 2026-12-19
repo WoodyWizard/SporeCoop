@@ -57,6 +57,22 @@ def main():
     lock = int(gu.state().get('input_lock', '0'))
     ck(lock > 0, f'the caption holds the game\'s input lock on the guest (cGameInputManager +0x110 = {lock})')
 
+    # BUG-1962: the caption delays dispatch by 500 ms. A new vote can reuse the same Ready widget.
+    host.call('coop.vote test')
+    st = gu.wait(lambda s: s['votereject']['vis'] and s['ready']['text'] == "I'm ready", 8, 'Ready under a caption')
+    if ck(st, 'the guest is asked to evolve'):
+        time.sleep(0.5)
+        x1, y1, x2, y2 = st['ready']['rect']
+        guest.call(f'click {(x1 + x2) // 2} {(y1 + y2) // 2}')
+        host.call('coop.vote go')
+        host.call('coop.vote action')
+        time.sleep(2)
+        line = host.call('coop.vote')['out'].splitlines()[0]
+        ck(line.startswith('vote active') and 'test an action' in line,
+           f'the earlier Ready click did not approve the next action ({line})')
+        host.call('coop.vote go')
+        time.sleep(1)
+
     vote(host, gu, ck, 'vote 1 during a caption')
     ck(cinematic(guest) == CLAIM, 'the caption still plays on the guest after vote 1')
     vote(host, gu, ck, 'vote 2 right after vote 1, during the caption')
