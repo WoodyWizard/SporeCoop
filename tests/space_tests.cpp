@@ -141,6 +141,18 @@ static void test_aborted()
     watched[&a] = 1;
     spacelogic::prune_aborted(aborted, watched);
     CHECK(aborted.size() == 1 && aborted.count(&a));
+
+    // BUG-1977: the old planet-only lookup completed a later raid, even after expiry.
+    using spacelogic::ColonyRaid;
+    ColonyRaid announced{12, &a, 51};
+    CHECK(announced.accepts_defense(announced, 0, true));
+    CHECK(announced.accepts_defense(announced, 300, true));
+    CHECK(!announced.accepts_defense(announced, 301, true));
+    CHECK(!announced.accepts_defense(announced, 1, false)); // switched to Rivals
+    CHECK(!announced.accepts_defense({13, &a, 51}, 1, true)); // another galaxy
+    CHECK(!announced.accepts_defense({12, &b, 51}, 1, true)); // new mission
+    CHECK(!announced.accepts_defense({12, &a, 52}, 1, true)); // recycled address
+    CHECK(!ColonyRaid{}.accepts_defense({}, 1, true));
 }
 
 // BUG-0227: the armada wave on the host's return

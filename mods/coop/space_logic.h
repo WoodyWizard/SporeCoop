@@ -64,6 +64,20 @@ inline void prune_aborted(std::set<void*>& aborted, const Watched& watched)
         it = watched.count(*it) ? std::next(it) : aborted.erase(it);
 }
 
+// BUG-1977: a delayed victory applies only to the raid the colony owner advertised.
+// The mission pointer is an identity only and is never dereferenced after capture.
+struct ColonyRaid {
+    uint32_t epoch = 0;
+    const void* mission = nullptr;
+    uint32_t serial = 0;
+
+    bool operator==(const ColonyRaid&) const = default;
+    bool accepts_defense(const ColonyRaid& active, double age, bool permitted) const
+    {
+        return permitted && epoch && mission && age >= 0.0 && age <= 300.0 && *this == active;
+    }
+};
+
 // ---------------- an armada wave on the host's return to the colony (BUG-0227) ----------------
 enum class WaveReturn { Fail, Won, Resume, NewRaid };
 // away_result: the end state of the wave's raid seen while the host was away (0 none, 5 defended,

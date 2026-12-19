@@ -132,8 +132,10 @@ static double g_reapply_at, g_next_sync, g_next_raid_scan, g_last_raids_sent, g_
 static bool g_line_reg = species::on_change("space.allies", [](uint8_t) { g_next_sync = 0; });
 static uint32_t g_roster_seen = ~0u;
 static uint32_t g_saves, g_unmirrors, g_applies, g_raids_started, g_raids_won, g_raids_completed, g_growth_blocked;
-static std::vector<uint32_t> g_my_raids_sent;
-static std::set<uint32_t> g_my_raids_seen;
+static std::map<uint32_t, spacelogic::ColonyRaid> g_my_raids_sent;
+static bool g_defended_raid_fix = true;
+COOP_FIX("allies.defended_raid", "BUG-1977", g_defended_raid_fix,
+         "space: a delayed defense can complete only the original raid on a colony");
 static std::string g_last;
 static std::string hex(uint32_t v);
 static uint32_t g_npc_stars_taken, g_npc_stars_refused; // BUG-1151 (colonize)
@@ -1579,6 +1581,7 @@ static void raids_tick(double now)
     if (spacerivals::stage_rivals_wanted() || spacerivals::active())
         return;
     std::vector<std::pair<uint32_t, uint8_t>> mine;
+    std::map<uint32_t, spacelogic::ColonyRaid> announced;
     uint32_t pol = my_pol();
     for (auto& [rec, m] : active_raids()) {
         if (!readable(rec, 0x1A4))
@@ -1590,12 +1593,10 @@ static void raids_tick(double now)
         if (!star || F<uint32_t>(star, 0x54) != pol)
             continue;
         mine.push_back({id, (uint8_t)std::min<uint32_t>(F<uint32_t>(m, 0x1F8), 30)});
+        announced[id] = {spaceext::world_epoch(), m, game::object_serial(m)};
     }
-    std::vector<uint32_t> ids;
-    for (auto& p : mine)
-        ids.push_back(p.first);
-    if (ids != g_my_raids_sent || now - g_last_raids_sent > 10.0) {
-        g_my_raids_sent = ids;
+    if (announced != g_my_raids_sent || now - g_last_raids_sent > 10.0) {
+        g_my_raids_sent = std::move(announced);
         g_last_raids_sent = now;
         net::Writer w;
         wire::space_allies::Raids msg;
@@ -1822,8 +1823,9 @@ static void watch_raids()
 // Queued K_DEFENDED completions that arrived while this game was temporarily outside Space
 // (e.g. in an editor) or before active_raids() exposed the raid mission; tagged with world_epoch (BUG-1736).
 struct PendingDefended {
-    uint32_t epoch = 0;
+    spacelogic::ColonyRaid raid;
     double at = 0.0;
+    uint8_t helper = 0xFF;
 };
 static std::map<uint32_t, PendingDefended> g_pending_defended;
 static void flush_pending_defended()
@@ -1834,16 +1836,23 @@ static void flush_pending_defended()
     uint32_t cur_ep = spaceext::world_epoch();
     auto raids = active_raids();
     for (auto it = g_pending_defended.begin(); it != g_pending_defended.end();) {
-        if (!it->second.epoch || it->second.epoch != cur_ep) {
+        const PendingDefended& win = it->second;
+        if (!win.raid.epoch || win.raid.epoch != cur_ep) {
             it = g_pending_defended.erase(it);
             continue;
         }
         bool matched = false;
         for (auto& [rec, mi] : raids)
-            if (F<uint32_t>(rec, 0x184) == it->first) {
-                thiscall<void>(a_SetState, mi, 5); // completed: the native "defended" path
-                g_raids_completed++;
+            if (readable(rec, 0x188) && F<uint32_t>(rec, 0x184) == it->first) {
                 matched = true;
+                bool permitted = !spacerivals::stage_rivals_wanted() && !spacerivals::active() &&
+                                 spacerivals::can_jump_to_partner(win.helper);
+                spacelogic::ColonyRaid active{cur_ep, mi, game::object_serial(mi)};
+                if (!g_defended_raid_fix || win.raid.accepts_defense(active, now - win.at, permitted)) {
+                    thiscall<void>(a_SetState, mi, 5); // completed: the native "defended" path
+                    g_raids_completed++;
+                }
+                break;
             }
         if (matched || now - it->second.at > 300.0)
             it = g_pending_defended.erase(it);
@@ -2058,8 +2067,11 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         uint32_t planet = msg.planet;
         uint32_t ep = spaceext::world_epoch();
         // BUG-1736: always tag with world_epoch and recheck in_space()/epoch inside flush_pending_defended().
-        if (ep)
-            g_pending_defended[planet] = {ep, H->time_seconds()};
+        auto sent = g_my_raids_sent.find(planet);
+        if (!ep || (g_defended_raid_fix && (sent == g_my_raids_sent.end() || sent->second.epoch != ep)))
+            return;
+        auto raid = sent != g_my_raids_sent.end() ? sent->second : spacelogic::ColonyRaid{ep};
+        g_pending_defended[planet] = {raid, H->time_seconds(), origin};
         if (spaceext::in_space() && H)
             H->run_outside_frame([](void*) { flush_pending_defended(); }, nullptr);
         spaceext::notice(spaceext::name_of(origin) +
