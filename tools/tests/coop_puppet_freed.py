@@ -68,6 +68,8 @@ def main():
     identity = guest.call('coop.puppet identity')['out'].strip()
     ck('replacement=0 repeat=0 original=1' in identity,
        f'two lookups reject a different creature and keep the original puppet ({identity})')
+    ck('registry_rejected=1' in identity,
+       'the AI hook and the global puppet list reject a different live creature at the saved address')
     # 1. device Resets on the guest (fullscreen on and off)
     for i in range(2):
         keys(guest, False)

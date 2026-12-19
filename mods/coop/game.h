@@ -444,7 +444,8 @@ void play_death(void* c);
 void puppet_register(void* c);
 void puppet_unregister(void* c);
 bool is_puppet(void* c);
-const std::vector<void*>& puppets(); // puppets and NPC proxies (creatures), UFO puppets in space
+std::vector<void*> puppets(); // snapshot of listed puppet and NPC proxy registrations
+bool debug_puppet_identity(void* puppet, void* other); // tests: a copied binding must reject another live creature
 
 // `c` is still a live cCreatureAnimal of the world (compares pointers only: safe on a freed one)
 bool creature_listed(void* c);

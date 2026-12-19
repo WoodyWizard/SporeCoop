@@ -158,7 +158,27 @@ std::string herd_nulls_status()
     return b;
 }
 
-static std::vector<void*> g_puppets;
+// BUG-1978: this list also drives the native AI hook and the save filter. A live
+// replacement at an old puppet's address must keep its own AI and save entry.
+static bool g_puppet_identity_fix = true;
+COOP_FIX("game.puppet_identity", "BUG-1978", g_puppet_identity_fix,
+         "creature: a reused puppet or proxy address does not suppress another animal's AI");
+static std::vector<LiveRef> g_puppets;
+
+static bool puppet_matches(const LiveRef& r, bool ticking)
+{
+    // The game's NPCTickAI self is live by construction. Avoid walking the noun list
+    // for every AI update. Held references must still be listed before reading mID.
+    return !g_puppet_identity_fix || (ticking ? object_serial(r.p) == r.serial : alive(r));
+}
+
+static bool registered_puppet(void* c, bool ticking)
+{
+    for (const LiveRef& r : g_puppets)
+        if (r.p == c)
+            return puppet_matches(r, ticking);
+    return false;
+}
 
 // BUG-0532: a partner's puppet in the air (BUG-0376) was drawn on its terrain for 1-3 frames when the
 // game started another animation on it (fall -> idle, the walk start): something in that update grounds it. The
@@ -1471,7 +1491,7 @@ uint32_t ai_swaps() { return g_ai_swaps; }
 static void SK_THISCALL h_NPCTickAI(void* self, float dt)
 {
     skg::ReadRegionScope readable_scope(gamefixes::readable_cache_enabled()); // BUG-1821: cheap nested cache reuse
-    if (is_puppet(self))
+    if (registered_puppet(self, true))
         return; // remote players drive their puppets, no local AI
     if (g_ai_skip && g_ai_skip(self))
         return; // adventure host-authoritative creatures (paired guest creatures only)
@@ -2910,8 +2930,15 @@ void set_time_of_day(const net::Quat& q)
 
 void puppet_register(void* c)
 {
-    if (!is_puppet(c))
-        g_puppets.push_back(c);
+    if (!c)
+        return;
+    // Registration comes straight from spawn. Replace a stale binding in place.
+    auto found = std::find_if(g_puppets.begin(), g_puppets.end(), [c](const LiveRef& r) { return r.p == c; });
+    LiveRef spawned{c, object_serial(c)};
+    if (found == g_puppets.end())
+        g_puppets.push_back(spawned);
+    else
+        *found = spawned;
     // a new puppet in an object that still waited for its deferred destroy: that one is gone
     // (freed and reused by the game), the new one must not be destroyed or unregistered with it
     for (auto it = g_destroy_later.begin(); it != g_destroy_later.end();)
@@ -2922,11 +2949,35 @@ void puppet_unregister(void* c)
 {
     air_hold(c, false); // BUG-0550: a proxy or puppet held in the air is released with it (no hold on a freed creature)
     hold_pose(c, false); // WP-K: no held pose on a freed creature (its address may be reused)
-    g_puppets.erase(std::remove(g_puppets.begin(), g_puppets.end(), c), g_puppets.end());
+    std::erase_if(g_puppets, [c](const LiveRef& r) { return r.p == c; });
 }
 
-bool is_puppet(void* c) { return std::find(g_puppets.begin(), g_puppets.end(), c) != g_puppets.end(); }
-const std::vector<void*>& puppets() { return g_puppets; }
+bool is_puppet(void* c) { return registered_puppet(c, false); }
+std::vector<void*> puppets()
+{
+    std::vector<void*> current;
+    if (g_puppets.empty())
+        return current;
+    LiveScope scope; // one list walk even when a game hook requests several puppets
+    current.reserve(g_puppets.size());
+    for (const LiveRef& r : g_puppets)
+        if (puppet_matches(r, false))
+            current.push_back(r.p);
+    return current;
+}
+
+bool debug_puppet_identity(void* puppet, void* other)
+{
+    if (!creature_listed(other))
+        return false;
+    for (LiveRef r : g_puppets) {
+        if (r.p != puppet || !puppet_matches(r, false) || r.serial == object_serial(other))
+            continue;
+        r.p = other; // a copy only, as in the Remote identity probe
+        return !puppet_matches(r, true) && !puppet_matches(r, false);
+    }
+    return false;
+}
 
 // ---- the object list of this frame (BUG-0426 class, L1 of 0.7.13; game.h listed / LiveRef) ----
 // `coop.fix game.listed_frame off`: every listed() walks the whole list (the 0.7.12 creature_listed), nothing kept.

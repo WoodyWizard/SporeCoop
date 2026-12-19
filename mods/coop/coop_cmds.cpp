@@ -1344,8 +1344,9 @@ void register_commands_core()
                                    stale.puppet = av;
                                    bool first = puppet_now(stale) != nullptr;
                                    bool second = puppet_now(stale) != nullptr;
-                                   SAY("puppet %u replacement=%d repeat=%d original=%d\n", id, (int)first, (int)second,
-                                       (int)(puppet_now(r) == r.puppet));
+                                   SAY("puppet %u replacement=%d repeat=%d original=%d registry_rejected=%d\n", id,
+                                       (int)first, (int)second, (int)(puppet_now(r) == r.puppet),
+                                       (int)game::debug_puppet_identity(r.puppet, av));
                                    return 0;
                                }
                            return 1;
