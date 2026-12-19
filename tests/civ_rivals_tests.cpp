@@ -154,6 +154,14 @@ static void test_gifts_and_stage_win()
     assert(nations[1].wealth == 800.f);
     cancel_away_gifts(gifts, diplo, nations, 2);
     assert(nations[1].wealth == 800.f);
+    // BUG-1958: full credit or no debit, including after an editor queues a gift.
+    assert(gift_credit_fits(999499.0f, 500.0f));
+    assert(!gift_credit_fits(999499.0625f, 500.0f));
+    assert(!gift_credit_fits(999999.0f, 100.0f));
+    assert(!gift_credit_fits(1000000.0f, 100.0f));
+    assert(!gift_credit_fits(std::nanf(""), 100.0f));
+    assert(!gift_credit_fits(100.0f, std::nanf("")));
+    assert(!gift_credit_fits(-1.0f, 500.0f));
     assert(can_send_gift(0, 1, true, GiftKind::Money, 500.0f, 1000.0f) == true);
     assert(can_send_gift(0, 1, true, GiftKind::Spice, 250.0f, 1000.0f) == true);
     assert(can_send_gift(0, 1, false, GiftKind::Money, 500.0f, 1000.0f) == false); // not allied

@@ -358,6 +358,15 @@ inline float clamped_hall_damage(float cur_hp, float max_hp, float dmg)
     return std::min(dmg, cur_hp - floor_hp);
 }
 
+// BUG-1958: Rivals transfers clamp credits at 999999. Never debit the sender
+// for a gift that would be truncated or lower the recipient's balance.
+constexpr float kGiftWealthLimit = 999999.0f;
+inline bool gift_credit_fits(float recipient, float amount)
+{
+    return std::isfinite(recipient) && recipient >= 0.0f && std::isfinite(amount) && amount > 0.0f &&
+           (double)recipient + amount <= kGiftWealthLimit;
+}
+
 inline bool can_apply_diplo_gift(uint8_t from, uint8_t to, float amount, float sender_wealth)
 {
     if (from >= kMaxPlayers || to >= kMaxPlayers || from == to)

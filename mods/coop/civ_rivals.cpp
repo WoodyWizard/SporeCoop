@@ -3481,7 +3481,7 @@ void host_credit_player(uint8_t pid, float amount)
     if (!c || !skg::readable(c, kCivWealth + 4))
         return;
     float& w = F<float>(c, kCivWealth);
-    w = std::min(999999.0f, w + amount);
+    w = std::min(kGiftWealthLimit, w + amount);
     g_nations[pid].wealth = w;
     g_assign_dirty = true;
 }
@@ -3939,6 +3939,9 @@ std::vector<void*> all_player_vehicles()
 }
 
 // ---- Alliance gift transfer (SK_GIFT) ----
+static bool g_gift_limit_fix = true;
+COOP_FIX("rivals.civ_gift_limit", "BUG-1958", g_gift_limit_fix,
+         "civ: refuse a gift that cannot be credited to the other nation in full");
 static std::string host_apply_gift(uint8_t from, const GiftMsg& g)
 {
     if (!active() || !is_host())
@@ -3954,8 +3957,12 @@ static std::string host_apply_gift(uint8_t from, const GiftMsg& g)
         g_st.gifts_rejected++;
         return !rivals::allied(from, g.target_pid) ? "not allied" : "insufficient funds or invalid amount";
     }
+    if (g_gift_limit_fix && !gift_credit_fits(F<float>(dst, kCivWealth), g.amount)) {
+        g_st.gifts_rejected++;
+        return "gift exceeds recipient balance limit";
+    }
     F<float>(src, kCivWealth) = sw - g.amount;
-    F<float>(dst, kCivWealth) = std::min(999999.0f, F<float>(dst, kCivWealth) + g.amount);
+    F<float>(dst, kCivWealth) = std::min(kGiftWealthLimit, F<float>(dst, kCivWealth) + g.amount);
     g_nations[from].wealth = F<float>(src, kCivWealth);
     g_nations[g.target_pid].wealth = F<float>(dst, kCivWealth);
     g_st.gifts_done++;
@@ -4191,7 +4198,8 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         }
         void* src = civ_of_player(from);
         void* dst = civ_of_player(dg.target_pid);
-        if (!src || !dst || !can_apply_diplo_gift(from, dg.target_pid, dg.amount, civ_money(src))) {
+        if (!src || !dst || !can_apply_diplo_gift(from, dg.target_pid, dg.amount, civ_money(src)) ||
+            (g_gift_limit_fix && !gift_credit_fits(F<float>(dst, kCivWealth), dg.amount))) {
             g_st.gifts_rejected++;
             return;
         }
@@ -4586,8 +4594,10 @@ static std::vector<rivals::UiRow> hook_extra_ui_rows()
                          i18n::tr("capital protected", "столица защищена"));
         }
         uint8_t tid = (uint8_t)i;
-        rows.push_back({buf, is_ally ? i18n::tr("Gift $500", "Дар $500") : "",
-                        is_ally ? std::function<void()>([tid] { request_gift(tid, GiftKind::Money, 500.0f); }) : nullptr,
+        bool offer_gift = is_ally && (!g_gift_limit_fix ||
+            (me < kMaxPlayers && g_nations[me].wealth >= 500.0f && gift_credit_fits(g_nations[i].wealth, 500.0f)));
+        rows.push_back({buf, offer_gift ? i18n::tr("Gift $500", "Дар $500") : "",
+                        offer_gift ? std::function<void()>([tid] { request_gift(tid, GiftKind::Money, 500.0f); }) : nullptr,
                         i == me ? kGreen : 0});
     }
     return rows;
@@ -4816,6 +4826,7 @@ static void host_drain_away_ops()
             void* src = civ_of_player(dg.from);
             void* dst = civ_of_player(dg.dg.target_pid);
             if (src && dst && can_apply_diplo_gift(dg.from, dg.dg.target_pid, dg.dg.amount, civ_money(src)) &&
+                (!g_gift_limit_fix || gift_credit_fits(F<float>(dst, kCivWealth), dg.dg.amount)) &&
                 host_charge_player(dg.from, dg.dg.amount)) {
                 host_credit_player(dg.dg.target_pid, dg.dg.amount);
                 g_st.diplo_gifts++;
