@@ -138,6 +138,11 @@ static uint8_t g_local_flags = 0; // C1: live PF_* flags of the local avatar (PF
 static bool g_guest_seen_space = false; // H8-b2: guest already entered Space in this session before returning to kMenu
 SESSION_STATE("core.guest_seen_space", nullptr, [] { g_guest_seen_space = false; },
               []() -> size_t { return g_guest_seen_space ? 1 : 0; });
+static bool g_reset_color_try = true;
+COOP_FIX("find.color_try_reset", "BUG-1914", g_reset_color_try, "lobby: forget a refused colour when the session ends");
+static int g_refused_color = -1;
+SESSION_STATE("core.refused_color", &g_reset_color_try, [] { g_refused_color = -1; },
+              []() -> size_t { return g_refused_color >= 0 ? 1 : 0; });
 void* g_last_avatar = nullptr;
 std::deque<std::pair<double, std::string>> g_feed;
 bool g_overlay = true;
@@ -2829,20 +2834,19 @@ void init_ui()
     a.creation_locked_reason = creation_pick_locked_reason;
     a.players = ui_players;
     a.color_next = [](std::string& line) { // F2: the lobby's ">": the next colour of the palette after the last one tried
-        static int s_try = -1;
         int cur = pfind::color_index(g_sess.my_id());
-        int idx = ((s_try >= 0 ? s_try : cur >= 0 ? cur : 0) + 1) % findx::kColors;
+        int idx = ((g_refused_color >= 0 ? g_refused_color : cur >= 0 ? cur : 0) + 1) % findx::kColors;
         if (idx == cur)
             idx = (idx + 1) % findx::kColors;
-        s_try = idx;
         const auto& c = findx::kPalette[idx];
         const char* cname = i18n::tr(c.en, c.ru);
         std::string why;
         if (!pfind::request_color(idx, &why)) {
+            g_refused_color = idx;
             line = std::string(cname) + i18n::tr(": another player has this colour", ": этот цвет у другого игрока");
             return false;
         }
-        s_try = -1;
+        g_refused_color = -1;
         line = g_sess.role() == net::Role::Client
                    ? std::string(i18n::tr("Asked the host for ", "Цвет запрошен у хоста: ")) + cname
                    : std::string(i18n::tr("Your colour: ", "Ваш цвет: ")) + cname;

@@ -631,9 +631,18 @@ def run(restart):
     host.wait(lambda s: s['open'] == '1' and s['page'] == 'lobby', 10, 'the host lobby')
 
     # ---- 9. leave, the Join step again, join by a typed host name ----
+    # Leave with a refused colour. The next session must start from the guest's actual colour.
+    ORANGE = 'FFFF9030'
+    hc.call('coop.find color orange')
+    st = guest.wait(lambda s: s.get('colors') == {0: ORANGE, 1: GREEN}, 10, 'green guest and orange host')
+    check(st is not None, 'guest: orange is occupied before leaving')
+    guest.click('colour')
+    st = guest.wait(lambda s: 'Orange: another player' in s.get('status', ''), 5, 'orange refused')
+    check(st is not None, 'guest: orange is refused just before leaving')
     guest.click('leave')
     st = host.wait(lambda s: len(s['rows']) == 1, 20, 'guest left')
     check(st is not None or 'players=1' in hc.call('coop.status')['out'], 'host: the guest left the session')
+    hc.call('coop.find color pink')
     st = guest.wait(lambda s: s['page'] == 'connect' and s.get('step') == 'join' and s['address']['vis'], 10,
                     'guest Join step')
     check(st is not None, 'guest: back on the Join step')
@@ -653,6 +662,15 @@ def run(restart):
     t0 = time.time()
     while time.time() - t0 < 240 and not (gc.call('coop.avatar')['ok'] and 'players=2' in hc.call('coop.status')['out']):
         time.sleep(2)
+
+    if guest.state().get('open') != '1':
+        gc.call(f'key {VK_F9}')
+    st = guest.wait(lambda s: s.get('colors') == {0: PINK, 1: GREEN}, 10, 'restored guest colour')
+    check(st is not None, 'guest: rejoined in green with orange available')
+    guest.click('colour')
+    for ui in (guest, host):
+        st = ui.wait(lambda s: s.get('colors', {}).get(1) == ORANGE, 5, 'orange after rejoin')
+        check(st is not None, f"{ui.who}: first click after rejoin picks orange ({ui.state().get('colors')})")
 
     for name, con in (('host', hc), ('guest', gc)):
         f = con.call('exc')['out'].splitlines()[0]
