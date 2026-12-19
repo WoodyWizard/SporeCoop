@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <map>
+#include <utility>
 
 #include "call_guard.h"
 #include "coop_ui.h"
@@ -299,8 +300,13 @@ bool dispatch(uint8_t kind, uint8_t origin, net::Reader& r)
     return false;
 }
 
+// Tests: keep one button action across a state update, just like the F9 outside-frame queue.
+static std::function<void()> g_deferred_click;
+static uint32_t g_deferred_epoch;
+
 void session_end_all()
 {
+    g_deferred_click = {};
     g_away = false;
     auto& v = all();
     for (size_t i = 0; i < v.size() && i < g_on.size(); i++)
@@ -387,10 +393,26 @@ bool debug(const std::vector<std::string>& args, std::string& out)
         return true;
     }
     if (args[0] == "press" && args.size() > 1) { // tests: press the button of row n (outside the frame)
+        if (args[1] == "replay") {
+            auto click = std::exchange(g_deferred_click, {});
+            if (!click || !in_space() || !connected() || world_epoch() != g_deferred_epoch) {
+                out = "no deferred button in this world\n";
+                return true;
+            }
+            click();
+            out = "replayed\n";
+            return true;
+        }
         auto rows = rows_all();
         size_t n = (size_t)atoi(args[1].c_str());
         if (n >= rows.size() || !rows[n].on_click) {
             out = "no button in row " + args[1] + "\n";
+            return true;
+        }
+        if (args.size() > 2 && args[2] == "defer") {
+            g_deferred_click = std::move(rows[n].on_click);
+            g_deferred_epoch = world_epoch();
+            out = "deferred '" + rows[n].button + "'\n";
             return true;
         }
         rows[n].on_click();
