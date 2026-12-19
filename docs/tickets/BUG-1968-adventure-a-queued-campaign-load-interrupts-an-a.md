@@ -2,7 +2,7 @@
 id: BUG-1968
 title: Adventure: a queued campaign load interrupts an active mission
 status: open
-kind: bug
+kind: crash
 stage: Adventure
 reported: 2026-12-19
 source: BUG-0427 follow-up audit of world.cpp
@@ -10,9 +10,9 @@ role: both
 versions: 0.8.8.7
 fixed_in:
 branch: fix/stability-dec19
-commits:
+commits: ab1ee51d
 tests: adventure_save, world_queue
-signature:
+signature: 0xC0000005 at 0x004D8F7C (SporeApp.exe+0xD8F7C), data 0x17C
 docs:
 related: BUG-0427, BUG-0854, BUG-0157, BUG-1793
 ---
@@ -38,6 +38,11 @@ restores the previous Scenario submode check.
 `adventure_save` checks the game mode and playable captain eight seconds after the
 accepted request, plus the pending load in `coop.status`. `world_queue` checks that a
 host world held for an editor is still cancelled when leaving the session.
+
+- FAIL in out/lab/20261219-144606, GOG 2024, lane 9, `SPORE_FIX_OFF=world.adventure_load`.
+  The save and quit guards passed. The accepted Scalinus load changed Scenario to Creature
+  within eight seconds. The game then logged 364 access violations at 0x004D8F7C and
+  produced a crash report.
 
 ## History
 - 2026-12-19: opened.
