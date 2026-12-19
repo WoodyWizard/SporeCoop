@@ -12,9 +12,8 @@ called through freed memory.
    game's RemoveMember(c, destroy) as guest_state does for a mirror); the guest's next full
    snapshot removes its mirror the same way.
 3. Both games keep running without a fault, neither called into a citizen that is no longer a
-   member (`chief_bad_calls=0`), and that player has a new chief with 1.3x its size in the host's game
-   (spatial GetScale / its own scale) and, on the guest's screen, the size it has in the host's game (BUG-0911:
-   the guest's own ratio is no measure, its base is its own game's pick while the size comes from the host).
+   member (`chief_bad_calls=0`). Both games display the same new chief at 1.3x its own stored
+   base. Each mirror has a local base scale since BUG-1856.
 4. Forced address reuse: another tribe's member is put where a former chief was (`coop.tribe
    stale_chief <id>`); it keeps its own size in the game (before the fix: the old chief's size).
 
@@ -93,26 +92,19 @@ def main():
     _, scales, _ = lifetime(host)
     s = scales.get(who, 0)
     ck(abs(s - 1.3) < 0.05, f'host: the new chief is 1.3x its size in the game ({s:.2f})')
-    # BUG-0911: on the guest the chief's size is the HOST's member's (the members' scale field, BUG-0475), not 1.3x
-    # of the size the guest's own game would give its mirror: the guest's ratio against its own base read 1.58 / 1.20
-    # while the size on its screen was right. What the guest shows is compared with the host's game.
-
-    def size(c, i):
-        m = re.search(r'scale ([\d.]+)', c.call(f'coop.tribe scale {i}')['out'])
-        return float(m.group(1)) if m else -1.0
-
-    for what, i in (('the new chief', hc2.get(who)), ('the other player\'s chief', hc2.get('0' if who == '1' else '1'))):
-        if i is None:
-            continue
-        hs = gs = -1.0
-        t1 = time.time()
-        while time.time() - t1 < 10:
-            hs, gs = size(host, i), size(guest, i)
-            if hs > 0 and abs(gs - hs) <= 0.03 * hs:
+    # BUG-1934: BUG-1856 removed raw scale replication. The game can pick different
+    # sizes for the same adult. Compare each guest chief with its saved local base.
+    for what, owner in (('the new chief', who), ("the other player's chief", '0' if who == '1' else '1')):
+        expected = hc2.get(owner)
+        t1 = time.monotonic()
+        while True:
+            _, ratios, _ = lifetime(guest)
+            ratio = ratios.get(owner, 0)
+            matches = expected is not None and chiefs(guest).get(owner) == expected and abs(ratio - 1.3) < 0.05
+            if matches or time.monotonic() - t1 >= 10:
                 break
             time.sleep(1)
-        ck(hs > 0 and abs(gs - hs) <= 0.03 * hs,
-           f'guest: {what} #{i} has the size it has in the host\'s game (guest {gs:.3f}, host {hs:.3f})')
+        ck(matches, f'guest: {what} #{expected} is 1.3x its local base size ({ratio:.2f})')
     # the freed block of a former chief reused by another citizen (forced: `coop.tribe stale_chief`
     # puts another tribe's member where the old chief was): it must keep its own size
     other = next(iter(adults.get('254', [])), None)
@@ -121,7 +113,8 @@ def main():
             m = re.search(r'scale ([\d.]+)', host.call(f'coop.tribe scale {other}')['out'])
             return float(m.group(1)) if m else -1
         s0 = scale()
-        print(' ', host.call(f'coop.tribe stale_chief {other}')['out'].strip())
+        stale = host.call(f'coop.tribe stale_chief {other}')['out'].strip()
+        ck(f'stale chief entry for #{other}' in stale, f'address reuse injected ({stale})')
         time.sleep(2)
         s1 = scale()
         vals, _, out = lifetime(host)
