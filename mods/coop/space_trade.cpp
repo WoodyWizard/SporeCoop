@@ -223,7 +223,13 @@ static void* inventory()
     return skg::readable(inv, 0x10) ? inv : nullptr;
 }
 
-static void* empire() { return a_PlayerEmpire ? cdecl_call<void*>(a_PlayerEmpire) : nullptr; }
+static void* empire()
+{
+    if (!a_PlayerEmpire || !spaceext::in_space())
+        return nullptr;
+    void* e = cdecl_call<void*>(a_PlayerEmpire);
+    return skg::readable(e, 0xD4) ? e : nullptr;
+}
 static int money()
 {
     void* e = empire();
@@ -360,14 +366,15 @@ struct SpiceInfo {
 static std::vector<Key> spice_keys()
 {
     std::vector<Key> v;
-    void* tr = a_Trading ? cdecl_call<void*>(a_Trading) : nullptr;
-    if (!tr)
+    void* tr = a_Trading && spaceext::in_space() ? cdecl_call<void*>(a_Trading) : nullptr;
+    if (!skg::readable(tr, 0x28))
         return v;
     uint8_t* b = F<uint8_t*>(tr, 0x20);
     uint8_t* e = F<uint8_t*>(tr, 0x24);
-    if (!b || e < b || e - b > 12 * 64)
+    size_t bytes = (uintptr_t)e - (uintptr_t)b;
+    if (!bytes || bytes > 12 * 64 || bytes % 12 || !skg::readable(b, bytes))
         return v;
-    for (uint8_t* p = b; p + 12 <= e; p += 12) {
+    for (uint8_t* p = b; p != e; p += 12) {
         Key k;
         memcpy(k.v, p, 12);
         v.push_back(k);
@@ -429,7 +436,7 @@ static int unit_price(const Key& k) { return (int)std::lround(spice_value(k) * (
 static bool add_spice(const Key& key, int n)
 {
     void* inv = inventory();
-    void* tr = a_Trading ? cdecl_call<void*>(a_Trading) : nullptr;
+    void* tr = inv && a_Trading ? cdecl_call<void*>(a_Trading) : nullptr;
     if (!inv || !tr || !a_CreateTrading || n <= 0)
         return false;
     void* item = nullptr;
@@ -598,6 +605,8 @@ struct Deal {
 // not buy the spice it makes itself)
 static bool best_deal(Deal& d, std::string* why = nullptr)
 {
+    if (!spaceext::in_space())
+        return false;
     auto cols = colonies_at(my_star());
     if (cols.empty())
         return false;
@@ -2263,6 +2272,10 @@ static std::string debug(const std::vector<std::string>& a)
 {
     if (a.empty())
         return status();
+    // BUG-1932: an open Space save may be suspended by an editor or adventure.
+    if ((a[0] == "money" || a[0] == "spices" || a[0] == "spice" || a[0] == "deal" || a[0] == "give") &&
+        !spaceext::in_space())
+        return "not in Space\n";
     char b[300];
     std::string s;
     if (a[0] == "tools" || a[0] == "all") {

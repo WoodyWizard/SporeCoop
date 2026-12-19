@@ -46,7 +46,7 @@ def main():
     # getters against an actual unloaded world can crash, so probe their gate with the away flag.
     try:
         sp(guest, 'away 1')
-        for query in ('star', 'planet', 'planets', 'landcheck'):
+        for query in ('star', 'planet', 'planets', 'landcheck', 'trade money', 'trade spices', 'trade deal'):
             result = sp(guest, query)
             ck(result == 'not in Space', f'{query} skipped while outside Space ({result[:80]})')
     finally:
