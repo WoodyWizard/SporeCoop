@@ -286,17 +286,18 @@ struct RestoreWindow {
 // once the restore is done (or the session ended). At most kMax: beyond that a message is handled at once (as before
 // the queue existed).
 struct HeldMsg {
+    uint32_t epoch = 0;
     uint8_t kind = 0, origin = 0;
     std::vector<uint8_t> payload;
 };
 class HeldQueue {
 public:
     static constexpr size_t kMax = 64;
-    bool hold(uint8_t kind, uint8_t origin, const uint8_t* p, size_t n)
+    bool hold(uint32_t epoch, uint8_t kind, uint8_t origin, const uint8_t* p, size_t n)
     {
         if (q_.size() >= kMax)
             return false;
-        q_.push_back({kind, origin, std::vector<uint8_t>(p, p + n)});
+        q_.push_back({epoch, kind, origin, std::vector<uint8_t>(p, p + n)});
         held_++;
         return true;
     }

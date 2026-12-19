@@ -10,10 +10,9 @@ host's copy, which the restore then replaced: the item was in neither game (the 
 2. The guest's restore is held (`coop.space trade restorehold 1`: as a slow host, the kept hold is not taken and the
    guest's own record is not used), the guest leaves and joins again.
 3. In that window the host gives 5 bomb charges to the guest and sells spice to the guest's colony.
-4. The hold is released: the restore comes (the host resends every 10 s).
-PASS: the guest's game (`coop.space trade all` / `trade spices`: the game's inventory) has 9 + 5 charges and the
-sold spice on top of its own hold; the host's game has 12 - 5 charges. SPORE_FIX_OFF=space.trade_wait_restore: the
-gift and the sale went into the replaced hold (FAIL: 9 charges, no spice).
+4. The guest visits an editor with both deliveries pending, returns, then releases the restore.
+PASS: the guest has 9 + 5 charges and the host has 12 - 5. The colony consumes the spice once (GD-19).
+Only the seller earns the export bonus. The buyer's cargo does not increase.
 
   SPORE_LANE=2 python3 tools/tests/coop_space_trade_restore.py
 """
@@ -95,10 +94,23 @@ def main():
     if inst:
         n = min(n, 10)
         gc0 = cargo(guest, inst)
+        hc0 = cargo(host, inst)
+        bought = field(sp(guest, 'trade'), 'bought')
+        earned = field(sp(host, 'trade'), 'earned')
         print(f'  sell: ' + sp(host, 'trade sell', n) + f' (guest cargo of {inst} now {gc0})', flush=True)
     ck(wait(lambda: ammo(host) == 7, 5) is not None, f'the host\'s 5 charges left its game ({ammo(host)})')
     time.sleep(4)  # both reach the guest inside the window
     print('  guest trade: ' + sp(guest, 'trade').strip(), flush=True)
+
+    # BUG-1909: opening an editor must not look like a completed restore.
+    ck(field(sp(guest, 'trade'), 'waiting') == 2, 'both the gift and the sale are pending')
+    try:
+        sp(guest, 'away 1')
+        time.sleep(2)
+        ck(field(sp(guest, 'trade'), 'waiting') == 2, 'both deliveries wait throughout the editor visit')
+    finally:
+        sp(guest, 'away 0')
+    ck(epoch(guest) > e0 and field(sp(guest, 'trade'), 'waiting') == 2, 'both are still queued on return')
 
     # 4. the restore
     print('  ' + sp(guest, 'trade restorehold 0'), flush=True)
@@ -112,10 +124,12 @@ def main():
     ck(got is not None, f'the guest\'s game has its own 9 charges plus the 5 given in the window ({g_after})')
     ck(h_after == 7, f'the host\'s game gave 5 and got none back ({h_after})')
     if inst:
-        want = own.get(inst, 0) + n
-        gc1 = wait(lambda: (lambda c: c if c == want else None)(cargo(guest, inst)), 15) or cargo(guest, inst)
-        ck(gc1 == want, f'the sold spice ({n} x {inst}) is in the guest\'s cargo on top of its own '
-           f'{own.get(inst, 0)}: {gc1} ({want})')
+        total = n * int(dm.group(3))
+        ck(wait(lambda: field(sp(host, 'trade'), 'earned') == earned + total, 10),
+           f'host earned the export bonus of {total}')
+        ck(field(sp(guest, 'trade'), 'bought') == bought + n, f'colony bought {n} units once')
+        ck(cargo(host, inst) == hc0 - n, 'the spice left the seller')
+        ck(cargo(guest, inst) == own.get(inst, 0), 'the colony consumed the spice without duplicating it into cargo')
     print('  guest trade: ' + sp(guest, 'trade').strip(), flush=True)
     ck.faults(host=host, guest=guest)
     return ck.result()

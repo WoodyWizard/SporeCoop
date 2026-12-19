@@ -909,7 +909,11 @@ static std::vector<PendingTradeMsg> g_pending_trade; // BUG-1785 (SPACE-03): def
 static bool g_pending_trade_scheduled = false;
 
 static void inv_message(uint8_t kind, uint8_t origin, net::Reader& r);
-static void handle(uint8_t kind, uint8_t origin, net::Reader& r);
+static void handle(uint8_t kind, uint8_t origin, net::Reader& r, bool stale_delivery = false);
+
+// BUG-1909: an editor makes inv_restore_pending() false without completing the restore.
+static bool suspended_hold() { return spaceext::space_open() && !spaceext::in_space(); }
+
 static bool hold_incoming_trade()
 {
     return g_wait_restore_fix && (inv_restore_pending() || spaceext::hold_grants());
@@ -927,26 +931,29 @@ static void flush_pending_trade(void*)
             continue;
         if (pm.kind == K_INV_KEPT && pm.epoch != cur_ep)
             continue;
-        if ((pm.kind == K_TOOL || pm.kind == K_SELL) && hold_incoming_trade() &&
-            g_waiting.hold(pm.kind, pm.origin, pm.payload.data(), pm.payload.size())) {
+        // The editor can also open between handle_waiting() and this main-loop callback.
+        const bool delivery = pm.kind == K_TOOL || pm.kind == K_SELL;
+        const bool stale = delivery && pm.epoch != cur_ep;
+        if (delivery && !stale && (hold_incoming_trade() || (pm.from_waiting && suspended_hold())) &&
+            g_waiting.hold(pm.epoch, pm.kind, pm.origin, pm.payload.data(), pm.payload.size())) {
             H->log(M, SK_INFO, "trade: deferred %s from %s waits for the own hold's restore (BUG-1788)",
                    pm.kind == K_TOOL ? "gift" : "sale", spaceext::name_of(pm.origin).c_str());
             continue;
         }
         net::Reader r(pm.payload.data(), pm.payload.size());
-        handle(pm.kind, pm.origin, r);
+        handle(pm.kind, pm.origin, r, stale);
     }
 }
 
-static void defer_trade_msg(uint8_t kind, uint8_t origin, const uint8_t* data, size_t n, bool from_waiting = false)
+static void defer_trade_msg(uint8_t kind, uint8_t origin, const uint8_t* data, size_t n, uint32_t held_epoch = 0)
 {
     if (g_pending_trade.size() >= 128)
         return;
     PendingTradeMsg pm;
-    pm.epoch = spaceext::world_epoch();
+    pm.epoch = held_epoch ? held_epoch : spaceext::world_epoch();
     pm.kind = kind;
     pm.origin = origin;
-    pm.from_waiting = from_waiting;
+    pm.from_waiting = held_epoch != 0;
     pm.payload.assign(data, data + n);
     g_pending_trade.push_back(std::move(pm));
     if (!g_pending_trade_scheduled && H) {
@@ -982,7 +989,7 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         return;
     // BUG-1034 / BUG-1788 (SPACE-12): not into the hold the restore is about to replace
     if ((kind == K_TOOL || kind == K_SELL) && hold_incoming_trade() &&
-        g_waiting.hold(kind, origin, r.cur(), r.left())) {
+        g_waiting.hold(spaceext::world_epoch(), kind, origin, r.cur(), r.left())) {
         H->log(M, SK_INFO, "trade: %s from %s waits for the own hold's restore (BUG-1034)", kind == K_TOOL ? "a gift" : "a sale",
                spaceext::name_of(origin).c_str());
         return;
@@ -999,14 +1006,14 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
 // BUG-1034 / BUG-1788 (SPACE-12): the gifts and sales that waited for the restore, once it is done (or the session ended)
 static void handle_waiting()
 {
-    if (g_waiting.empty() || inv_restore_pending() || spaceext::hold_grants())
+    if (g_waiting.empty() || suspended_hold() || inv_restore_pending() || spaceext::hold_grants())
         return;
     for (auto& w : g_waiting.take())
-        defer_trade_msg(w.kind, w.origin, w.payload.data(), w.payload.size(), true);
+        defer_trade_msg(w.kind, w.origin, w.payload.data(), w.payload.size(), w.epoch);
 }
 
 // decode -> check -> apply: every kind's payload is its struct of wire/space_trade.h
-static void handle(uint8_t kind, uint8_t origin, net::Reader& r)
+static void handle(uint8_t kind, uint8_t origin, net::Reader& r, bool stale_delivery)
 {
     std::string from = spaceext::name_of(origin);
     switch (kind) {
@@ -1020,7 +1027,7 @@ static void handle(uint8_t kind, uint8_t origin, net::Reader& r)
         uint32_t id = m.id;
         if (g_hold == 1)
             return; // tests: the answer is still on its way
-        if (!spacerivals::can_jump_to_partner(origin)) { // BUG-1786 (SPACE-04): refund unauthorized rival tool gifts
+        if (stale_delivery || !spacerivals::can_jump_to_partner(origin)) { // BUG-1786 (SPACE-04): refund unauthorized rival tool gifts
             tw::ToolAck a;
             a.to = origin;
             a.id = id;
@@ -1081,7 +1088,7 @@ static void handle(uint8_t kind, uint8_t origin, net::Reader& r)
         tw::Sell m;
         if (!m.read(r))
             return;
-        if (spaceext::rivals() || !spacerivals::can_jump_to_partner(origin)) {
+        if (stale_delivery || spaceext::rivals() || !spacerivals::can_jump_to_partner(origin)) {
             // SP-17 / BUG-1786 (SPACE-04): in Space Rivals players have separate budgets and non-allies cannot trade.
             tw::SellAck a;
             a.to = origin;

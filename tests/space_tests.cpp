@@ -433,7 +433,7 @@ static void test_restore_window()
     spacekept::HeldQueue q;
     uint8_t body[3] = {1, 2, 3};
     for (int i = 0; i < 70; i++)
-        if (w.pending(4, 105, 20) && q.hold(70, (uint8_t)i, body, 3)) {
+        if (w.pending(4, 105, 20) && q.hold(4, 70, (uint8_t)i, body, 3)) {
         }
     CHECK(q.size() == spacekept::HeldQueue::kMax && q.held() == spacekept::HeldQueue::kMax);
     // the kept copy written: settled; what waited is handled now, in order
@@ -441,7 +441,7 @@ static void test_restore_window()
     w.applied = 4;
     CHECK(!w.open(4) && !w.pending(4, 105, 20) && !w.may_apply(4));
     auto held = q.take();
-    CHECK(held.size() == 64 && held[0].origin == 0 && held[63].origin == 63 && held[5].payload.size() == 3 && q.empty());
+    CHECK(held.size() == 64 && held[0].epoch == 4 && held[0].origin == 0 && held[63].origin == 63 && held[5].payload.size() == 3 && q.empty());
     // "nothing kept for you": settled too
     w.sent(5, true, 200);
     CHECK(w.pending(5, 201, 20));
