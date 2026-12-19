@@ -8,7 +8,7 @@
    - Verify guest's `coop.tribe rivals check_foodmat 0` returns `action=-1` and `blocked >= 1` (food-mat steal blocked).
    - Verify F9 `give` button is hidden (`vis=False`) on both host and guest in Tribe Rivals.
 4. Transition to War (`coop.rivals war 1`):
-   - Verify guest's `coop.tribe rivals check_foodmat 0` returns `action=33` (`0x21`, RaidFood allowed at War).
+   - Verify War with no selection returns `action=0`, then select a guest citizen and check `action=33` (`0x21`, RaidFood allowed at War).
    - Run `coop.tribe rivals swap_species 1` (rebuilds held staff/tool after species swap) with zero faults.
    - Hit rival main hut twice (`hit_hut 0 1 9999`): stays protected at 10% floor (`conquered=0`, `clamped >= 1`).
 PASS: 1..4 with zero faults.
@@ -50,6 +50,13 @@ def main():
     ck(a0 is not None and a1 is not None and a1['food'] <= max(35, a0['food'] + 15) and a1['food'] >= 15,
        f'guest starting food matches host ({a1["food"] if a1 else -1} vs host {a0["food"] if a0 else -1})')
 
+    # BUG-1887: Test both relations with a selected attacker (BUG-1776).
+    for n in range(12):
+        if 'no such member' in guest.call(f'coop.tribe select_own {n} 0')['out']:
+            break
+    selected = guest.call('coop.tribe select_own 0 1')['out']
+    ck('selected=1' in selected, f'guest selects a member before targeting the food mat ({selected})')
+
     # 3. Neutral: food-mat steal (0x21 RaidFood) MUST be blocked on guest targeting host food mat
     fm_neutral = (guest.call('coop.tribe rivals check_foodmat 0').get('out') or '').strip()
     print(f'  neutral check_foodmat 0: {fm_neutral}', flush=True)
@@ -76,6 +83,11 @@ def main():
     war_ok = wait_for(lambda: '0-1=War' in rv_out(host) and '0-1=War' in rv_out(guest), 8.0)
     ck(bool(war_ok), 'players transitioned to War')
     if war_ok:
+        guest.call('coop.tribe select_own 0 0')
+        empty = guest.call('coop.tribe rivals check_foodmat 0')['out'].strip()
+        ck(parse_int(empty, 'action') == 0, f'War has no RaidFood override without a selection ({empty})')
+        selected = guest.call('coop.tribe select_own 0 1')['out']
+        ck('selected=1' in selected, f'guest selects a member at War ({selected})')
         fm_war = (guest.call('coop.tribe rivals check_foodmat 0').get('out') or '').strip()
         print(f'  war check_foodmat 0: {fm_war}', flush=True)
         m_wact = re.search(r'action=(-?\d+)', fm_war)

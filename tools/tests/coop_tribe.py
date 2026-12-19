@@ -199,10 +199,21 @@ def main():
     if mine:
         for i in gm:
             guest.call(f'coop.tribe select {i} 0')
-        guest.call(f'coop.tribe select {mine[0]} 1')
-        print(' ', guest.call('coop.give')['out'])
-        time.sleep(2)
-        hm = members(host)
+        # BUG-1887: The hunt can wound the giver's only citizen. Retry only a confirmed
+        # combat refusal (15 s for damage, 60 s for a rescued chief, BUG-1810).
+        for attempt in range(5):
+            selected = guest.call(f'coop.tribe select {mine[0]} 1')['out']
+            ck('selected=1' in selected, f'guest selects member #{mine[0]} for the gift ({selected})')
+            print(' ', guest.call('coop.give')['out'])
+            time.sleep(2)
+            hm = members(host)
+            if hm.get(mine[0], (None,))[0] != 1 or attempt == 4:
+                break
+            if 'cannot gift a recently damaged member or a chief on rescue cooldown' not in host.call('coop.status')['out']:
+                break
+            ck(members(guest).get(mine[0], (None,))[0] == 1, 'the giver keeps the member during combat cooldown')
+            print('  waiting for the combat gift cooldown', flush=True)
+            time.sleep(15)
         ck(hm.get(mine[0], (None,))[0] == 0, f'the host owns the gifted member #{mine[0]} now')
         time.sleep(1)
         ck(members(guest).get(mine[0], (None,))[0] == 0, 'the guest sees the new owner')
