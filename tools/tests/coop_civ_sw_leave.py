@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """BUG-1961: a guest's superweapon request must not be paid from the host's wallet after leave."""
+import argparse
 import time
 
 import lane
 from coop_civ_own_money import has_wallet, money, setting, wait, wallet, write_money
 from coop_civ_sw_vote import approve, sw, unlock
-from twoinst import Checks, start, wait_guest_in
+from twoinst import Checks, game_runs, start, wait_guest_in
 
 
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--paused', action='store_true', help='the guest leaves after consent but before execution')
+    paused = ap.parse_args().paused
     host, guest = start('civ')
     ck = Checks()
     guest.call('coop.leave')
@@ -29,11 +33,28 @@ def main():
 
     if not ck(wait(active, 8), 'the guest opens a vote'):
         return ck.result()
-    guest.call('coop.leave')
-    ck(wait(lambda: 'player 1: wallet=' not in wallet(host), 10), 'the requester left with its wallet')
-    ck(wait(lambda: not active(), 3), 'the pending vote is cancelled')
-    if active():
-        print('  host approves remaining vote:', approve(host), flush=True)
+
+    def due():
+        return 'action due 1' in host.call('coop.vote')['out']
+
+    try:
+        if paused:
+            # Count one native P-key pause without changing the foreground F9 dialog.
+            host.call('coop.pauses add 4BF38A8')
+            ck(wait(lambda: 'paused=1' in host.call('coop.pauses')['out'], 5), 'the host game is paused')
+            ck(approve(host), 'the host approves the guest weapon during the pause')
+            ck(wait(due, 5), 'the approved shot waits for the game to resume')
+        guest.call('coop.leave')
+        ck(wait(lambda: 'player 1: wallet=' not in wallet(host), 10), 'the requester left with its wallet')
+        if not paused:
+            ck(wait(lambda: not active(), 3), 'the pending vote is cancelled')
+            if active():
+                print('  host approves remaining vote:', approve(host), flush=True)
+    finally:
+        if paused:
+            host.call('coop.pauses sub 4BF38A8')
+    if paused:
+        ck(game_runs(host, 10) is not None and wait(lambda: not due(), 5), 'the game resumed and drained the queue')
     time.sleep(3)
     h1 = money(host)
     ck(sw(host)[0].get('fired') != 3, 'the departed player cannot fire')
