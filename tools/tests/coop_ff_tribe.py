@@ -43,9 +43,13 @@ def choose_action(con, mid):
 def set_tribe_mode(con, mode):
     """Click the game's stance button and verify the game actually switched modes."""
     x, y = ATTACK_BTN if mode == 1 else SOCIAL_BTN
-    for _ in range(3):
+    # Entry bakes and the fading co-op window can still consume real clicks (BUG-0944).
+    if twoinst.game_runs(con) is None:
+        return False
+    for _ in range(10):
         if f'tribe ui mode={mode}' in con.call('coop.tribe')['out']:
             return True
+        con.call(f'move {x} {y}')
         con.call(f'click {x} {y}')
         time.sleep(0.45)
     return f'tribe ui mode={mode}' in con.call('coop.tribe')['out']

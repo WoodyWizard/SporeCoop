@@ -20,6 +20,8 @@ SPORE_FIX_OFF=rivals.tribe_polish (`rivals_tribe_polish_off`): Neutral food-mat 
 import re
 import time
 
+from coop_ff_tribe import choose_action, set_tribe_mode
+from play_tribe import tribe_state
 from coop_rivals_tribe import parse_assign, parse_int, rv_out, tr_out, wait_for
 from coop_ui import Ui
 import twoinst
@@ -83,11 +85,23 @@ def main():
     war_ok = wait_for(lambda: '0-1=War' in rv_out(host) and '0-1=War' in rv_out(guest), 8.0)
     ck(bool(war_ok), 'players transitioned to War')
     if war_ok:
+        ck(set_tribe_mode(guest, 1), 'guest selects Attack mode at War')
         guest.call('coop.tribe select_own 0 0')
         empty = guest.call('coop.tribe rivals check_foodmat 0')['out'].strip()
         ck(parse_int(empty, 'action') == 0, f'War has no RaidFood override without a selection ({empty})')
         selected = guest.call('coop.tribe select_own 0 1')['out']
         ck('selected=1' in selected, f'guest selects a member at War ({selected})')
+        # BUG-1949: hover over the rival after clicking each stance button.
+        victim = next((mid for mid, m in tribe_state(guest).items() if m['owner'] == 0 and m['hp'] > 0), None)
+        ck(victim is not None, f'guest sees a living host citizen ({victim})')
+        ck(set_tribe_mode(guest, 0), 'guest selects Social mode')
+        social = choose_action(guest, victim) if victim else None
+        ck(social is not None and social not in (10, 12, 33), f'Social mode does not offer Attack on a rival ({social})')
+        food = guest.call('coop.tribe rivals check_foodmat 0')['out'].strip()
+        ck(parse_int(food, 'action') == -1, f'Social mode blocks the food raid cursor ({food})')
+        ck(set_tribe_mode(guest, 1), 'guest returns to Attack mode')
+        attack = choose_action(guest, victim) if victim else None
+        ck(attack == 10, f'Attack mode offers Attack on the same rival ({attack})')
         fm_war = (guest.call('coop.tribe rivals check_foodmat 0').get('out') or '').strip()
         print(f'  war check_foodmat 0: {fm_war}', flush=True)
         m_wact = re.search(r'action=(-?\d+)', fm_war)

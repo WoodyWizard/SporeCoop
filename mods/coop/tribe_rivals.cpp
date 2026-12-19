@@ -51,6 +51,10 @@ COOP_FIX("rivals.tribe", "BUG-1548", g_rivals_tribe_fix,
          "tribe: Tribe Rivals mode (NPC tribe takeover, guest perspective swap, per-player NPC relations & influence, "
          "war PvP with inviolable main village, alliance gifts, >50% stage end & Tribe draft)");
 
+static bool g_war_stance_fix = true;
+COOP_FIX("rivals.tribe_war_stance", "BUG-1949", g_war_stance_fix,
+         "tribe: preserve Social mode actions on rival players at war");
+
 static bool g_pack_pets_fix = true;
 COOP_FIX("rivals.tribe_pack_pets", "BUG-1564", g_pack_pets_fix,
          "tribe: carry over each player's Creature-stage pack species as domesticated village pets in Tribe Rivals");
@@ -1650,15 +1654,20 @@ int override_choose_action(void* target_obj, int vanilla_action)
     }
     if (to == me)
         return 0;
+    const bool hostile = vanilla_action == 0x0A || vanilla_action == 0x0C || vanilla_action == 0x21;
     if (!rivals::at_war(me, to) || is_immune(to)) {
         // Block hostile actions (0x0A attack, 0x0C raid, 0x21 raid food) on Neutral / Allied / immune rival tribes
-        if (vanilla_action == 0x0A || vanilla_action == 0x0C || vanilla_action == 0x21) {
+        if (hostile) {
             if (noun == kFoodMatNoun || noun == kGameBundleNoun)
                 g_foodmat_blocked++;
             return -1;
         }
         return 0;
     }
+    // BUG-1949: War permits combat but the player still picks the stance.
+    // Keep native social choices, including gifts, without forcing a raid.
+    if (g_war_stance_fix && tribe_ui_mode() != 1)
+        return hostile ? -1 : 0;
     // At War and target not immune: allow attack on rival citizen, raid on rival hut/tool/food mat/bundle
     // BUG-1776 (TRIBE-17): Gate War hover cursors on having at least one local living selected unit.
     if (!local_has_selected())
