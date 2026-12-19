@@ -2266,7 +2266,9 @@ static void refresh_lobby()
     // BUG-0909: give() names what is given only in Tribe, Civilization and Space; elsewhere (the galaxy menu, Cell,
     // Creature) the row showed the Tribe / Civ hint "Select your units to give them to a partner"
     bool giving = A.give && !gto.empty() && (cl.empty() || space) && (!gwhat.empty() || !g_give_hint_fix);
-    if (space) // the ship can't be changed in flight: the row is for the cargo
+    if (space && gn < 0) // BUG-1943: an unavailable gift is different from an empty cargo hold.
+        cl = std::string(T("Partner", "Партнёр")) + ": " + gto;
+    else if (space) // the ship can't be changed in flight: the row is for the cargo
         cl = gn ? std::string(T("Spice in cargo: ", "Специи в трюме: ")) + std::to_string(gn)
                 : T("No spice in cargo to give", "В трюме нет специи");
     else if (giving) {
@@ -2314,8 +2316,8 @@ static void refresh_lobby()
     // BUG-1050 / BUG-1654: in 3-4p Space show ">" target picker for Jump even when cargo spice == 0.
     bool multi_choices = A.give_choices && A.give_choices() > 1;
     bool pick_give = giving && gn > 0 && multi_choices;
-    bool pick_space = multi_choices && A.give_pick_space && A.give_pick_space() &&
-                      ((giving && gn > 0 && space) || jump);
+    // BUG-1945: keep cycling possible when the current target has neither action.
+    bool pick_space = multi_choices && A.give_pick_space && A.give_pick_space() && (space || jump);
     bool show_next = (pick_give && !space) || pick_space;
     auto place = [](Win w, const Rect& r) {
         if (w && (std::abs(sui::area(w).x1 - r.x1) > 0.5f || std::abs(sui::area(w).x2 - r.x2) > 0.5f))

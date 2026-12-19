@@ -2712,23 +2712,13 @@ void init_ui()
             what = city ? "city" : "vehicle";
         } else if (g_mode == modes::kSpace) {
             std::string sto;
-            n = spacecoop::spice(sto);
-            if (n < 0)
-                return 0;
-            what = "spice";
+            n = spacecoop::spice(sto, g_space_give_pick_fix ? t : 0xFF);
+            what = "spice"; // Keep the picker available even if this target cannot receive gifts.
         }
         return n;
     };
     a.jump = [](std::string& to) {
-        if (!g_sess.connected() || !spacecoop::can_jump(to))
-            return false;
-        // BUG-1654: in 3-4p Space, honour the F9 target picker (give_target) so players can jump to any eligible peer.
-        if (g_space_give_pick_fix) {
-            uint8_t t = give_target();
-            if (t != 0xFF && rivals_partner_visible(t))
-                to = g_sess.name_of(t);
-        }
-        return true;
+        return g_sess.connected() && spacecoop::can_jump(to, g_space_give_pick_fix ? give_target() : 0xFF);
     };
     a.update = autoupdate::ui;
     a.version_line = [] {
@@ -2766,8 +2756,8 @@ void init_ui()
     };
     a.jump_do = [] {
         uint8_t target = g_space_give_pick_fix ? give_target() : 0xFF;
-        if (target != 0xFF && !rivals_partner_visible(target))
-            target = 0xFF;
+        if (g_space_give_pick_fix && (target == 0xFF || !rivals_partner_visible(target)))
+            return; // Never redirect a jump to a different player.
         H->run_outside_frame(
             [](void* u) {
                 uint8_t dst = (uint8_t)(uintptr_t)u;
