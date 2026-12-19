@@ -11,7 +11,7 @@ versions: 0.8.8.7
 fixed_in: unreleased
 branch: fix/stability-dec19
 commits: f68c2c84
-tests: tests/core_tests.cpp (world_load_dispatch), world_queue, adventure_save
+tests: tests/core_tests.cpp (world_load_dispatch)
 signature:
 docs:
 related: BUG-0427, BUG-0074, BUG-1744, BUG-1968
@@ -43,6 +43,9 @@ deterministically in `tests/core_tests.cpp`. No claim of a naturally timed in-ga
 - FAIL for each independent mutation of `LoadDispatch` in a temporary header copy.
   Ignoring Leave, accepting the wrong generation and dropping local requests each
   failed two assertions. Keeping work after supersession failed one.
+- The changed `world.cpp` compiled to an i686 Windows object with the project toolchain.
+  The DLL used by the 20261219-145505 game run predates this change. Repeat
+  `world_queue` and `adventure_save` on a fresh DLL to cover integration.
 
 ## History
 - 2026-12-19: opened.
