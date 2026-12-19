@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """BUG-0058: tool charges that come back while the sender is not in Space are owed, not lost.
 
-The host gives 5 Antimatter Bomb charges to the guest, which does not answer yet (`trade hold 1`:
-the answer is still on its way). The host is then "outside Space" (`trade away 1`: the feature
+The host gives 5 of 17 charges to the guest, who takes them without replying (hold 2).
+The next 5 are held before transport (hold 3). The host is then "outside Space" (`trade away 1`: the feature
 acts as outside Space, no inventory, which is what an editor or the menu gives it) when the guest
 leaves the session, so the gift comes back while the host cannot take it. Back in Space
 (`away 0`) the host's tool must have its 12 charges again (the game's cSpaceToolData ammo).
@@ -38,12 +38,20 @@ def main():
     time.sleep(5)
     if without:
         print(' ', sp(host, 'trade refundfix 0'))
-    print('  host bomb:', sp(host, 'tool add', '0x' + BOMB), '|', sp(host, 'trade ammo', BOMB, 12))
-    ck(ammo(host) == 12, f'the host has 12 Antimatter Bomb charges ({ammo(host)})')
-    print(' ', sp(guest, 'trade hold 1'))
-    print('  give:', sp(host, 'trade give', BOMB, 5))
-    ck(wait(lambda: ammo(host) == 7, 5), f'the 5 charges left the host\'s hold: 7 ({ammo(host)})')
-    ck('pending=1' in sp(host, 'trade'), 'the gift is on its way (no answer yet)')
+    print('  host bomb:', sp(host, 'tool add', '0x' + BOMB), '|', sp(host, 'trade ammo', BOMB, 17))
+    print('  guest bomb:', sp(guest, 'tool add', '0x' + BOMB), '|', sp(guest, 'trade ammo', BOMB, 10))
+    ck(ammo(host) == 17 and ammo(guest) == 10, 'the two holds start with 27 charges')
+    print(' ', sp(guest, 'trade hold 2'))
+    print('  first gift:', sp(host, 'trade give', BOMB, 5))
+    ck(wait(lambda: ammo(host) == 12 and ammo(guest) == 15 and 'delivered=1' in sp(host, 'trade'), 10),
+       'five charges arrived at the guest without an application reply')
+    print(' ', sp(guest, 'trade hold 0'))
+    print(' ', sp(host, 'trade hold 3'))
+    print('  second gift:', sp(host, 'trade give', BOMB, 5))
+    ck(wait(lambda: ammo(host) == 7, 5), f'the second five left the host ({ammo(host)})')
+    status = sp(host, 'trade')
+    ck('pending=2' in status and 'delivered=1' in status and ammo(guest) == 15,
+       'one gift was delivered, the other is still in flight')
     print(' ', sp(host, 'trade away 1'))
     print('  guest leaves:', guest.call('coop.leave')['out'].strip())
     ck(wait(lambda: 'pending=0' in sp(host, 'trade'), 20), 'the host saw the partner leave with the gift open')
@@ -54,7 +62,7 @@ def main():
     print('  host trade (back):', sp(host, 'trade'))
     ck(ok, f'back in Space the host\'s bomb has its 12 charges again ({ammo(host)})')
     time.sleep(2)
-    ck(ammo(host) == 12, f'and only once ({ammo(host)})')
+    ck(ammo(host) == 12 and ammo(guest) == 15, f'27 charges conserved ({ammo(host)} + {ammo(guest)})')
 
     sp(host, 'trade refundfix 1')
     sp(guest, 'trade hold 0')

@@ -2,8 +2,8 @@
 """BUG-0225 (GitHub #159): a trade refund that comes back after a galaxy reload is paid only into
 the game it was taken from, and only when that game's file lacks it.
 
-The host has an Antimatter Bomb with 12 charges and gives 5 to the guest, which does not answer
-(`trade hold 1`: the answer is still on its way). The host leaves for the galaxy menu (the game's
+The host has an Antimatter Bomb with 12 charges and gives 5 to the guest, which has not received them yet
+(`trade hold 3` on the host stops this gift before transport). The host leaves for the galaxy menu (the game's
 quit saves the game: its file now has 7) and loads a game; then the guest leaves, so the 5 charges
 come back to the host while another Space world is in memory.
 
@@ -76,7 +76,7 @@ def run(same, slot_a, name, games, made):
         print(f'  game B: {slot_b}/{name} (a copy of {slot_a})')
     print('  host bomb:', sp(host, 'tool add', '0x' + BOMB), '|', sp(host, 'trade ammo', BOMB, 12))
     ck(ammo(host) == 12, f'the host has 12 Antimatter Bomb charges ({ammo(host)})')
-    print(' ', sp(guest, 'trade hold 1'))
+    print(' ', sp(host, 'trade hold 3'))
     print('  give:', sp(host, 'trade give', BOMB, 5))
     ck(wait(lambda: ammo(host) == 7, 5), f'the 5 charges left the host\'s hold: 7 ({ammo(host)})')
     ck('pending=1' in sp(host, 'trade'), 'the gift is on its way (no answer yet)')
@@ -87,7 +87,7 @@ def run(same, slot_a, name, games, made):
     else:
         load(host, ck, slot_b, name, 'game B')
         ck(ammo(host) is None, f'game B has no bomb ({ammo(host)})')
-    ck('pending=1' in sp(host, 'trade'), f'the gift is still on its way ({sp(host, "trade")})')
+    ck('pending=1' in sp(host, 'trade') and 'delivered=0' in sp(host, 'trade'), f'the gift is still on its way ({sp(host, "trade")})')
 
     print('  guest leaves:', guest.call('coop.leave')['out'].strip())
     ck(wait(lambda: 'pending=0' in sp(host, 'trade'), 30), 'the host saw the partner leave with the gift open')
@@ -103,7 +103,6 @@ def run(same, slot_a, name, games, made):
     ck(ammo(host) == 12, f'and only once: 12 ({ammo(host)})')
     print('  host trade:', sp(host, 'trade'))
 
-    sp(guest, 'trade hold 0')
     ck.faults(host=host, guest=guest)
     return ck.result()
 

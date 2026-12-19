@@ -142,7 +142,7 @@ static uint32_t g_offer_waits;
 static bool inv_restore_pending();
 static bool g_restore_hold; // tests (BUG-1034): the guest's restore waits (no own record, K_INV_KEPT not taken)
 static int g_hold;         // tests: 1 do not answer gifts (the answer is still on its way); 2 add
-                           // gifts and sales but do not answer (the answer is lost, BUG-0542)
+                           // gifts and sales but do not answer (BUG-0542), 3 hold the next gift before transport (BUG-1925)
 // BUG-0542: the own session ends with a gift or a sale on its way: what the partner's side had
 // acknowledged arrived (the receiver keeps it) and does not come back, which doubled it. Off: all
 // of it comes back (before).
@@ -639,6 +639,12 @@ static net::Connection* conn_for(uint8_t to)
 // send `o`'s message and mark it (BUG-0542), then keep it until the answer
 static void send_out(Out& o, const net::Writer& w)
 {
+    // BUG-1925: a receiver-side hold still generates a transport ACK. Model loss before delivery.
+    if (g_hold == 3 && o.kind == K_TOOL) {
+        g_hold = 0;
+        g_out.push_back(o);
+        return;
+    }
     // BUG-1648: only mark reliable transport delivery for direct 1-hop links (Host <-> Guest).
     // For 2-hop Guest 1 -> Host -> Guest 2 transfers, wait for Guest 2's end-to-end ACK instead of Host's hop-1 ACK.
     bool direct_hop = spaceext::is_host() || o.to == 0;
@@ -2085,6 +2091,8 @@ static void on_session_end()
     g_pending_trade.clear();
     g_demand.clear_observed();
     g_sel_to = 0xFF;
+    if (g_hold == 3)
+        g_hold = 0;
     inv_session_end();
 }
 
@@ -2340,7 +2348,7 @@ static std::string debug(const std::vector<std::string>& a)
         // Space (no inventory); hold 1: leave gifts unanswered (tests)
         bool on = a[1] != "0";
         if (a[0] == "hold") { // 2: add, but do not answer (BUG-0542)
-            g_hold = std::clamp(atoi(a[1].c_str()), 0, 2);
+            g_hold = std::clamp(atoi(a[1].c_str()), 0, 3);
             return "hold " + std::to_string(g_hold) + "\n";
         }
         (a[0] == "refundfix" ? g_refund_fix : g_away) = on;
