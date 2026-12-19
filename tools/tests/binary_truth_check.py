@@ -5,7 +5,7 @@ Verifies C++ enum/table mappings in:
   - mods/coop/social_logic.h        (Creature social kinds 1..4: Sing/Dance/Charm/Pose)
   - mods/coop/cell_rivals_logic.h   (Cell part slots 0..12 vs SporeApp.exe .rdata 0x01483DD8)
   - mods/coop/space_logic.h         (Space badge events vs 0x00FE5440 & tool gifting kAlwaysDeny)
-  - mods/coop/tribe_rivals_logic.h  (Tribe tool names & draft fallback: 1=Torches, 2=Stone Axes)
+  - mods/coop/tribe_rivals_logic.h  (Tribe rack labels, linked abilities and draft fallback)
   - mods/coop/civ_rivals_logic.h    (Civ superweapons vs SporeApp.exe .rdata 0x01469290, incl. Static Bomb = 9)
   - mods/coop/creations.cpp, mods/coop/creature_rivals.cpp, mods/coop/species_line_core.h
                                     (Creature combat/social types 0x1E..0x25 & +0x3C magnitude -> level 1..5)
@@ -286,29 +286,34 @@ def _parse_prop(d):
 
 # BUG-1969: specialized tool -> (English name, ability type, internal name).
 # Do not infer this from the display order, old tickets or the PROP fallback text (e.g. "Aerophone").
-TRIBE_INSTRUMENTS = {
+TRIBE_TOOL_ABILITIES = {
+    1: ('Flaming Torches', 0x3A, 'Tribe Hunt'),
+    2: ('Stone Axes', 0x3B, 'Tribe Hunt'),
+    3: ('Throwing Spears', 0x2B, 'Tribe Hunt'),
     4: ('Wooden Horns', 5, 'Tribe Social Horn'),
     5: ('Maracas', 6, 'Tribe Social Maraca'),
     6: ('Didgeridoos', 7, 'Tribe Social Didgeridoo'),
 }
 
 
-def _check_tribe_instruments(spore_dir, racks, abilities, errors):
+def _check_tribe_tool_abilities(spore_dir, racks, abilities, errors):
     path = os.path.join(spore_dir, 'Data', 'Locale', 'en-us', 'Text.package')
     strings = {}
-    if os.path.isfile(path):
+    has_locale = os.path.isfile(path)
+    if has_locale:
         for _, table, data in _dbpf_iter(path, {0x02FABF01}, 0x02FAC0B6, {0x5D770F10, 0x7153BBB1}):
             text = data.decode('utf-16' if data.startswith(b'\xff\xfe') else 'utf-8-sig')
             for key, name in re.findall(r'^0x([a-fA-F0-9]+)[\t ]+(.+)$', text, re.M):
                 strings[table, int(key, 16)] = name.strip()
-    for tool, (label, kind, internal) in TRIBE_INSTRUMENTS.items():
+    for tool, (label, kind, internal) in TRIBE_TOOL_ABILITIES.items():
         rack = racks.get(tool, {})
         key = rack.get(0x051CDDBC)
-        ability = abilities.get(key[0], {}) if key and key[2] == 0xC85C1F8B else {}
+        linked = isinstance(key, tuple) and len(key) == 3 and key[2] == 0xC85C1F8B
+        ability = abilities.get(key[0], {}) if linked else {}
         actual = ability.get(0x01BA8C38), ability.get(0x00B2CCCA)
         if actual != (kind, internal):
             errors.append(f'PatchData tool {tool}: linked ability {actual}, expected {(kind, internal)}')
-        if os.path.isfile(path):
+        if has_locale:
             labels = strings.get(rack.get(0x8F6FC401)), strings.get(ability.get(0x01B7C544))
             if labels != (label, label):
                 errors.append(f'Text.package tool {tool}: rack and ability {labels}, expected {label!r}')
@@ -386,7 +391,7 @@ def verify_live_spore_install(spore_dir, errors):
             elif grp == 0x04292F52 and 0x04294750 in pr:
                 racks[pr[0x04294750]] = pr
 
-    _check_tribe_instruments(spore_dir, racks, abilities, errors)
+    _check_tribe_tool_abilities(spore_dir, racks, abilities, errors)
 
     for kind, (ab_type, exp_name) in PINNED_SOCIAL_KINDS.items():
         got = base_by_type.get(ab_type)
@@ -547,11 +552,7 @@ def check_tribe_rivals_logic(errors):
     else:
         clean = _strip_comments(name_body)
         names = {int(m.group(1)): m.group(2) for m in re.finditer(r'case\s+(\d+)\s*:\s*return\s+"([^"]+)"', clean)}
-        if 'torch' not in names.get(1, '').lower():
-            errors.append(f'tribe_rivals_logic.h: tool 1 expected Flaming Torches, got {names.get(1)!r}')
-        if 'axe' not in names.get(2, '').lower():
-            errors.append(f'tribe_rivals_logic.h: tool 2 expected Stone Axes, got {names.get(2)!r}')
-        for tool, (label, _, _) in TRIBE_INSTRUMENTS.items():
+        for tool, (label, _, _) in TRIBE_TOOL_ABILITIES.items():
             if names.get(tool) != label:
                 errors.append(f'tribe_rivals_logic.h: tool {tool} expected {label}, got {names.get(tool)!r}')
 
