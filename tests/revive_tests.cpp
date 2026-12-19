@@ -193,8 +193,43 @@ static void old_peers()
     CHECK(kMinor == 3);
 }
 
+static void downed_departures()
+{
+    Watch live{1, true, 10, -1, false, {"s:guest", 7, true}};
+    const Watch left = live;
+    live = {}; // The same slot may already be empty when the leave event runs.
+    CHECK(live.guest.key.empty() && left.guest.key == "s:guest");
+    float purse = 120, debt = 5, pool = 500;
+    auto wallet = [&](const std::string& key, uint32_t world) {
+        CHECK(key == "s:guest" && world == 7);
+        float fee = dna_cost(purse);
+        purse -= fee;
+        return fee;
+    };
+    auto progress = [&](const std::string& key, uint32_t world) {
+        CHECK(key == "s:guest" && world == 7);
+        debt += dna_cost(120);
+        return dna_cost(120);
+    };
+    auto shared = [&] {
+        pool -= 25;
+        return Price{kPricePool, 25};
+    };
+    auto charge = [&](const GuestAccount& guest, int mode, uint32_t world = 7) {
+        return departure_price(guest, world, mode, true, wallet, progress, shared);
+    };
+    CHECK(charge(left.guest, 0).kind == kPriceWallet && purse == 108 && pool == 500);
+    CHECK(charge(left.guest, 2).kind == kPriceDebt && debt == 17 && pool == 500);
+    CHECK(charge(left.guest, 1).kind == kPricePool && pool == 475);
+    CHECK(charge(left.guest, 1, 9).kind == kPriceNone);
+    CHECK(charge({"name:guest", 7, true}, 0).kind == kPriceNone);
+    CHECK(charge({"id:1", 7, false}, 2).kind == kPriceNone);
+    CHECK(purse == 108 && debt == 17 && pool == 475);
+}
+
 int main()
 {
+    downed_departures();
     catching();
     window_and_revive();
     wipe();

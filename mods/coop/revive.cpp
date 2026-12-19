@@ -12,6 +12,7 @@
 #include <map>
 
 #include "creature_rivals.h"
+#include "dna_own.h"
 #include "fixes.h"
 #include "game.h"
 #include "give_up.h"
@@ -224,16 +225,20 @@ void on_player_leave(uint8_t id)
         }
         // BUG-1708 (CRE-12): unconditionally reset g_watch[id] (including inactive w.id) so a newcomer
         // reusing slot id starting at g_serial=0 is never locked out by the departed player's old w.id.
-        const bool was_active = g_watch[id].active;
+        const Watch departed = g_watch[id];
         g_watch[id] = {};
-        if (was_active) {
+        if (departed.active) {
             // GD-07 (BUG-1808): disconnecting while downed cannot escape death DNA fee or revive cooldown.
             const double now = H ? H->time_seconds() : 0.0;
-            const std::string key = player_cd_key(id);
-            if (now > 0.0)
+            const std::string& key = departed.guest.key; // BUG-1923: the slot no longer identifies its owner.
+            if (now > 0.0 && !key.empty())
                 g_host_cd_until[key] = std::max(g_host_cd_until[key], now + kCooldownS);
             if (is_host() && id != me() && on()) {
-                Price p = charge(id);
+                const int mode = C.dna_mode ? C.dna_mode() : 0;
+                const Price p = departure_price(departed.guest, modes::current_world(), mode, g_own_price_fix,
+                                                dna_own::charge_departed_wallet, own_progress::charge_departed_debt,
+                                                [id] { return charge(id); });
+                g_last_charge = p;
                 H->log(M, SK_INFO,
                        "revive: player %u left while down: charged price kind %u (%.0f DNA) and kept cooldown (GD-07)",
                        id, (unsigned)p.kind, p.amount);
@@ -989,7 +994,7 @@ void on_message(uint8_t from, net::Reader& r)
         }
         if (w.active)
             H->log(M, SK_INFO, "revive: player %u knockout %u replaced orphaned knockout %u (H10-A)", from, id, w.id);
-        w = {id, true, now, -1, false};
+        w = {id, true, now, -1, false, {pkey, world, C.has_wallet && C.has_wallet(from)}};
         g_lines_next = 0;
         H->log(M, SK_INFO, "revive: player %u down (knockout %u)", from, id);
     } else if (kind == K_GIVE_UP && g_watch[from].active && g_watch[from].id == id) {

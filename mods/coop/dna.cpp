@@ -10,6 +10,7 @@
 #include "nest.h"
 #include "net/validate.h"
 #include "own_progress.h"
+#include "revive_logic.h"
 #include "store.h"
 
 namespace coop_core {
@@ -861,3 +862,18 @@ std::string own_dna_status()
 }
 
 } // namespace coop_core
+
+// BUG-1921: never initialize a purse or look up a reused slot during the leave callback.
+float dna_own::charge_departed_wallet(const std::string& key, uint32_t world)
+{
+    auto& book = coop_core::g_book;
+    if (!book.has_budget(key, world))
+        return 0;
+    float& value = book.w.at(key).creature.value;
+    const float fee = revive::dna_cost(value);
+    if (fee > 0) {
+        value -= fee;
+        coop_core::g_own_spends++;
+    }
+    return fee;
+}

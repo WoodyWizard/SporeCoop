@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "net/buffer.h"
@@ -130,12 +131,20 @@ inline bool helper_allowed(uint8_t helper, uint8_t victim, bool war, double now,
 }
 
 // ---- one knockout, as the host watches it
+// The transport removes the peer before firing the leave callback. Capture the identity while it is live.
+struct GuestAccount {
+    std::string key;
+    uint32_t world = 0;
+    bool own_wallet = false;
+};
+
 struct Watch {
     uint32_t id = 0;        // the downed game's knockout number (it counts up)
     bool active = false;
     double begin = 0;       // the window's start (host time)
     double near_since = -1; // a standing partner is within reach since then (-1: none)
     bool gave_up = false;   // its player gave up (hold G, coop.revive giveup) or its game killed it another way
+    GuestAccount guest{};
 };
 // a new knockout of that player starts (a repeated or older request does not; a strictly newer id replaces an orphaned active watch)
 inline bool begin_ok(const Watch& w, uint32_t id) { return id && (!w.id || int32_t(id - w.id) > 0); }
@@ -243,6 +252,22 @@ inline Price price_for(const PriceIn& in)
     if (p.amount <= 0)
         p.kind = kPriceNone;
     return p;
+}
+
+// BUG-1921 / BUG-1922: after a disconnect, private fees must use the existing record of the
+// original player. A missing private record must never turn into a charge against the shared pool.
+template <typename Wallet, typename Debt, typename Pool>
+inline Price departure_price(const GuestAccount& guest, uint32_t world, int mode, bool own_price, Wallet wallet,
+                             Debt debt, Pool pool)
+{
+    if (world != guest.world)
+        return {};
+    if (!own_price || (mode != 2 && !(mode == 0 && guest.own_wallet)))
+        return pool();
+    if (!world || guest.key.rfind("s:", 0) != 0)
+        return {};
+    const float amount = mode == 2 ? debt(guest.key, world) : wallet(guest.key, world);
+    return amount > 0 ? Price{mode == 2 ? kPriceDebt : kPriceWallet, amount} : Price{};
 }
 
 // ---- the debt (own progress): a gain pays it first; returns what is left of the gain for the game (DNA and bar)

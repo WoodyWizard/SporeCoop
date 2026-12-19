@@ -390,6 +390,18 @@ void charge_debt(uint8_t player, float amount)
     H->log(M, SK_INFO, "own progress: %s owes %.0f DNA of its next gains (the revive's price; %.0f in all)",
            name_of(player).c_str(), amount, r.debt);
 }
+// BUG-1922: the live report is gone on leave, but the world record still owns both DNA and debt.
+float charge_departed_debt(const std::string& key, uint32_t world)
+{
+    auto it = g_recs.find(key);
+    if (it == g_recs.end() || it->second.world != world || it->second.v.mode != kCreature)
+        return 0;
+    Record& r = it->second;
+    const float fee = revive::dna_cost(r.v.dna);
+    r.debt = std::min(revive::kMaxDebt, r.debt + fee);
+    return fee;
+}
+
 bool live_dna(uint8_t player, float& dna)
 {
     auto it = g_live.find(player);

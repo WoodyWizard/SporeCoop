@@ -38,7 +38,7 @@ bool guard(void* avatar, float& damage);
 bool down_now(void* avatar, float& damage);
 void tick(double now);                      // every frame
 void on_message(uint8_t from, net::Reader& r); // MSG_RESCUE
-void on_player_leave(uint8_t id);           // a player left (session_glue: its window ends without a price)
+void on_player_leave(uint8_t id);           // a downed leaver retains the price and cooldown
 void note_pvp_damage(uint8_t attacker, uint8_t victim); // BUG-1685: recent PvP attacker cannot proximity-revive victim
 bool is_down(uint8_t player);                          // BUG-1773 (EARLY-10/11): true if player is currently downed
 bool recent_pvp_attacker(uint8_t attacker, uint8_t victim); // BUG-1773 (EARLY-10): true if attacker recently PvP-damaged victim

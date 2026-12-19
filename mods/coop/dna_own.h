@@ -304,4 +304,7 @@ inline Apply apply_own(float total, float bar, float my_dna, float my_bar, bool 
     return a;
 }
 
+// Host only. The downed player has already left, so only a known wallet may be debited.
+float charge_departed_wallet(const std::string& key, uint32_t world);
+
 } // namespace dna_own

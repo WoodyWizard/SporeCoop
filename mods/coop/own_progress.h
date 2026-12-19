@@ -64,6 +64,7 @@ int clip_meal(int amount, int cur);
 float local_debt();             // this game's own debt (the host: its record "host"; a guest: the host's word)
 float pay_debt(float gain);     // an own gain of this game (on_dna, take_gain): what is left of it for the game
 void charge_debt(uint8_t player, float amount); // host: that player's debt grows (a guest is told: kDebt add)
+float charge_departed_debt(const std::string& key, uint32_t world); // Host only, after removal of the live slot.
 bool live_dna(uint8_t player, float& dna);      // host: a guest's own DNA of its last report (false: none)
 
 std::string status(); // coop.progress
