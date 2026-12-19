@@ -49,6 +49,8 @@ void dna_apply_own_wallet_gain(float raw, float bar_step); // defined in dna.cpp
 bool g_share_cine_fix = true;
 COOP_FIX("npc.sharecine", "BUG-0019", g_share_cine_fix, "world: a share waits for the evolution cinematic to end");
 double g_share_cine_since = 0, g_share_due_at = 0;
+static bool g_vote_ready_fix = true;
+COOP_FIX("core.vote_ready", "BUG-1957", g_vote_ready_fix, "core: show the guest who asked for a superweapon as ready");
 // BUG-0232: the cinematic wait counts per guest (Remote::cine_wait_since), restarted whenever the
 // guest is marked as needing the world, and the timers end with the session. Off: one global timer
 // reset only when a world goes out (0.7.3.0).
@@ -1451,6 +1453,7 @@ void setup_callbacks()
                             trace::hex(editor).c_str(),
                             ended && g_own_editor_due ? ": the own editor opens when the stage has settled" : "");
             if (started) {
+                g_vote.sync_initial_ready = g_vote_ready_fix && g_vote_is_sw_remote;
                 g_ready[g_sess.my_id()] = false;
                 g_vote_opened_ui = !coop_ui::is_open();
                 coop_ui::open_for_vote();
@@ -1514,7 +1517,10 @@ void setup_callbacks()
                 }
                 bool mine = g_ready[g_sess.my_id()];
                 g_ready = ready;
-                g_ready[g_sess.my_id()] = mine; // our own flag is ours until the host confirms it
+                // BUG-1957: a guest requesting a superweapon starts ready on the host. Accept that initial
+                // lobby state, but never let a delayed update overwrite a subsequent local button press.
+                if (!(g_vote.active && g_vote.sync_initial_ready))
+                    g_ready[g_sess.my_id()] = mine;
                 g_lobby_rtt = rtt;
                 if (has_roles) {
                     uint8_t my_role = g_roles[g_sess.my_id()];
@@ -1856,6 +1862,7 @@ void set_ready(bool on)
         return;
     }
     trace::line("vote", "own ready=%d set (vote %s)", (int)on, g_vote.active ? "on" : "off");
+    g_vote.sync_initial_ready = false;
     g_ready[g_sess.my_id()] = on;
     if (g_sess.role() == net::Role::Client) {
         net::Writer w;

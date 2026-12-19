@@ -229,6 +229,7 @@ struct Vote {
     uint32_t mode = 0;   // host: the stage and world the vote belongs to (BUG-0043)
     uint32_t world = 0;
     bool arrival = false; // host (BUG-0315): the first Creature editor after a passed switch vote: a guest that arrived is ready
+    bool sync_initial_ready = false; // guest: take the host's opening Ready flag until the first local response
 };
 
 // ---- defined in coop.cpp ----

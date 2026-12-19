@@ -1727,6 +1727,7 @@ void vote_reject()
     if (!g_vote.active || !g_sess.connected())
         return;
     if (g_sess.role() == net::Role::Client) {
+        g_vote.sync_initial_ready = false;
         g_ready[g_sess.my_id()] = false;
         net::Writer w;
         w.u8(2); // GD-66: reject / veto (older hosts treat non-zero as ready, 0.8.8.2+ hosts call handle_vote_reject)

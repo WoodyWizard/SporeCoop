@@ -11,12 +11,12 @@ Case guest (the BUG-0117 path, host_superweapon_request):
 1. The guest asks for type 3 (`coop.civ super 3`: the game's FireSuperweapon, hooked on the guest:
    the request goes to the host, the host opens a vote).
 2. While that vote runs, the guest asks for type 1.
-3. The host passes the vote (`coop.vote go`).
+3. The other player approves the vote in F9.
 4. The game's money on the host (+0x98) went down by about 2000 (type 3), not 16000 (type 1), and
    the guest's own game shows the same money (the shared total); the guest was told its second
    request was not taken.
 Case host (the host's own request, h_FireSW): the host asks for type 9, then for type 1 during the
-vote, the host passes the vote: again 2000, not 16000.
+vote, the guest approves the vote: again 2000, not 16000.
 
 Before the fix the second request overwrote the statics the vote read: type 1 fired under the
 first vote (16000 taken). Spice income during the few seconds is small (tolerance 600).
@@ -31,6 +31,7 @@ import re
 import struct
 import time
 
+from coop_ui import Ui
 from twoinst import Checks, start
 
 # (cheap, dear) per case: each case its own cheap type (a fired weapon's cooldown blocks it for minutes).
@@ -93,6 +94,12 @@ def settle(host, guest, before, secs=8):
     return h, g
 
 
+def approve(con):
+    ui = Ui(con, 'other voter')
+    st = ui.wait(lambda s: s['votereject']['vis'] and s['ready']['text'] == "I'm ready", 8, 'vote awaiting approval')
+    return bool(st and ui.click('ready'))
+
+
 def run_case(ck, host, guest, case):
     asker = guest if case == 'guest' else host
     cheap, dear = PAIR[case]
@@ -114,7 +121,21 @@ def run_case(ck, host, guest, case):
     if case == 'guest':
         ck(s.get('last_request') == dear, f'{tag} the host got the second request')
     ck(abs(money(host) - h0) < TOL, f'{tag} nothing fired before the vote passed')
-    host.call('coop.vote go')
+    # BUG-1957: both games start with only the initiating player marked ready.
+    for con, name in [(host, 'host'), (guest, 'guest')]:
+        st = Ui(con, name).state()
+        cap = st.get('ready', {}).get('text')
+        banner = st.get('world', '')
+        ck(cap == ('Not ready' if con == asker else "I'm ready") and 'ready 1/2' in banner,
+           f'{tag} {name} sees the right action and count ({cap!r}, {banner!r})')
+    if case == 'guest':
+        gu, hu = Ui(guest, 'guest'), Ui(host, 'host')
+        for count in (0, 1):
+            ck(gu.click('ready'), f'guest toggles Ready to {count}')
+            for ui in (gu, hu):
+                ck(ui.wait(lambda s: f'ready {count}/2' in s['world'], 5, 'updated vote count'),
+                   f'{ui.who} shows {count}/2 after the guest click')
+    ck(approve(host if case == 'guest' else guest), f'{tag} the other player clicked Ready')
     h1, g1 = settle(host, guest, h0)
     print(f'  {tag} after the vote: host {h0} -> {h1}, guest {g0} -> {g1}')
     spent = h0 - (h1 or h0)
