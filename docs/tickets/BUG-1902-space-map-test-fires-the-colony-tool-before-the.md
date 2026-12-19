@@ -2,7 +2,7 @@
 id: BUG-1902
 title: Space map test fires the colony tool before the ship can land
 status: fixed
-kind: bug
+kind: test
 stage: Space
 reported: 2026-12-19
 source: Regression audit of BUG-1881 and BUG-0195
@@ -10,7 +10,7 @@ role: guest
 versions: 0.8.8.7
 fixed_in: unreleased
 branch: fix/stability-dec19
-commits: 223beecc
+commits: 223beecc, 7c5d171a
 tests: space_map
 switch: none (test preconditions only)
 signature:

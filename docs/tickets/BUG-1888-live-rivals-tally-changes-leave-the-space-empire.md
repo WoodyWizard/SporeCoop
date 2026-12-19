@@ -10,7 +10,7 @@ role: guest
 versions: 0.8.8.7
 fixed_in: unreleased
 branch: fix/stability-dec19
-commits: f75ea2e6
+commits: f75ea2e6, 7c5d171a
 tests: tests/history_rivals_tests.cpp, rivals_history, rivals_midgame_history
 switch: space.own_archetype
 signature:

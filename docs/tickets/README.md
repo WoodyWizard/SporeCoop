@@ -1892,7 +1892,7 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-1899](BUG-1899-civ-pending-wallet-operations-disagree-with-part.md) | fixed | desync | Civ | 2026-12-19 | unreleased | Civ pending wallet operations disagree with partial acknowledgements at balance limits |
 | [BUG-1900](BUG-1900-civ-wallet-rejects-legitimate-float-balances-but.md) | fixed | bug | Civ | 2026-12-19 | unreleased | Civ wallet rejects legitimate float balances but accepts repeated rounding credits |
 | [BUG-1901](BUG-1901-a-stage-end-click-can-resume-or-force-evolution.md) | fixed | bug | Cell, Creature | 2026-12-19 | unreleased | A stage-end click can resume or force evolution in the next world |
-| [BUG-1902](BUG-1902-space-map-test-fires-the-colony-tool-before-the.md) | fixed | bug | Space | 2026-12-19 | unreleased | Space map test fires the colony tool before the ship can land |
+| [BUG-1902](BUG-1902-space-map-test-fires-the-colony-tool-before-the.md) | fixed | test | Space | 2026-12-19 | unreleased | Space map test fires the colony tool before the ship can land |
 | [BUG-1903](BUG-1903-cell-rejoin-drops-editor-refunds-in-own-progress.md) | fixed | bug | Cell | 2026-12-19 | unreleased | Cell rejoin drops editor refunds in Own Progress and Rivals |
 | [BUG-1904](BUG-1904-civ-wallet-transfers-can-create-or-lose-money-at.md) | fixed | bug | Civ | 2026-12-19 | unreleased | Civ wallet transfers can create or lose money at the float and balance limits |
 | [BUG-1905](BUG-1905-armada-and-planet-commands-query-a-suspended-spa.md) | fixed | bug | Space | 2026-12-19 | unreleased | Armada and planet commands query a suspended Space world |
@@ -1900,3 +1900,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-1907](BUG-1907-cell-rivals-restores-rejected-meals-and-can-awar.md) | fixed | bug | Cell | 2026-12-19 | unreleased | Cell Rivals restores rejected meals and can award a false finish |
 | [BUG-1908](BUG-1908-together-badge-events-disappear-while-a-partner.md) | fixed | bug | Space | 2026-12-19 | unreleased | Together badge events disappear while a partner is in an editor |
 | [BUG-1909](BUG-1909-opening-an-editor-drains-pending-trade-while-the.md) | fixed | bug | Space | 2026-12-19 | unreleased | Opening an editor drains pending trade while the guest cargo hold is unavailable |
+| [BUG-1910](BUG-1910-cell-rivals-overwrites-a-returning-diet-or-dna-r.md) | fixed | bug | Cell | 2026-12-19 | unreleased | Cell Rivals overwrites a returning diet or DNA refund when food and parts match |
