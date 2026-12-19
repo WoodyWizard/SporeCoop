@@ -40,6 +40,8 @@ the first one keep their usual meaning. The full behavior requires both peers to
 - PASS in out/dec19/cell/equal-after.log. All 59 checks passed, including three equal-total
   round trips and replays after the guest edited its diet and DNA. The permanent native
   suite passed 381 checks under ASan and UBSan in out/dec19/cell/final-unit.log.
+- PASS in out/lab/20261219-123811 for the two-instance rivals_cell regression. The native
+  replay above covers the specific equal-total case.
 
 ## History
 - 2026-12-19: opened, corrected in 2c78567f and verified.

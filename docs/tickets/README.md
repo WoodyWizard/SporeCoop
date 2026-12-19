@@ -1901,3 +1901,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-1908](BUG-1908-together-badge-events-disappear-while-a-partner.md) | fixed | bug | Space | 2026-12-19 | unreleased | Together badge events disappear while a partner is in an editor |
 | [BUG-1909](BUG-1909-opening-an-editor-drains-pending-trade-while-the.md) | fixed | bug | Space | 2026-12-19 | unreleased | Opening an editor drains pending trade while the guest cargo hold is unavailable |
 | [BUG-1910](BUG-1910-cell-rivals-overwrites-a-returning-diet-or-dna-r.md) | fixed | bug | Cell | 2026-12-19 | unreleased | Cell Rivals overwrites a returning diet or DNA refund when food and parts match |
+| [BUG-1911](BUG-1911-dbpf-test-rejects-small-creature-models-saved-af.md) | fixed | test | Tools | 2026-12-19 | unreleased | DBPF test rejects small creature models saved after the Cell stage |
