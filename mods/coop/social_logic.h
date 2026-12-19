@@ -331,6 +331,24 @@ inline bool unblock_guest_social_status(int native_status, bool is_guest, bool i
     return proxy_social_mode != 0;
 }
 
+// BUG-1941: the single animation retry belongs to one target, prompt and ability. A greeting
+// (round -1) cannot carry a key into the first prompt. Re-sending the same prompt is harmless.
+struct ReplyRetry {
+    int index = -1, npc = -1, round = -1;
+    uint32_t type = 0, kind = 0;
+    double until = -100;
+
+    bool pending(int engaged, int current_round, double now) const
+    {
+        return index >= 0 && engaged >= 0 && engaged == npc && current_round == round && now <= until;
+    }
+
+    bool matches(uint32_t current_type, uint32_t current_kind) const
+    {
+        return current_type == type && current_kind == kind;
+    }
+};
+
 // BUG-1859 (P1-6): Suppress world target re-click auto-Sing during an active Dance/Charm/Pose prompt,
 // while always allowing explicit HUD button clicks and keyboard presses.
 inline bool block_reclick_sing(bool from_hud_bar_or_key, bool same_engaged_target, bool prompt_received,

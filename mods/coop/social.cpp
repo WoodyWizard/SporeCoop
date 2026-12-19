@@ -364,9 +364,8 @@ static bool g_meter_force_reset = false;           // BUG-1859 (P1-4): force op 
 static double g_meter_reopen_at = -100;            // BUG-1859 (P0-3): rate-limit hidden-meter reopen in meter_tick
 static bool g_keys[4];
 static uint32_t g_engages = 0, g_acts_sent = 0, g_results_in = 0;
-static int g_retry_idx = -1;          // BUG-1842: single short retry if previous social ability was finishing
-static int g_retry_npc = -1;
-static double g_retry_until = -100;
+static social_logic::ReplyRetry g_retry; // BUG-1842 / BUG-1941
+static int g_prompt_round = -1;
 static double g_range_social_note_at = -100;
 static int g_pre_engage_npc = -1;     // BUG-1842: rate-limit K_PRE_ENGAGE per target
 static double g_pre_engage_at = -100;
@@ -459,9 +458,8 @@ static void clear_guest_engaged(bool clear_target = true, bool notify_host = fal
 {
     int prev = g_engaged;
     g_engaged = -1;
-    g_retry_idx = -1;
-    g_retry_npc = -1;
-    g_retry_until = -100;
+    g_retry = {};
+    g_prompt_round = -1;
     g_engaged_from_game = false;
     g_engaged_saw_social_stance = false;
     g_prompt_received_for_engaged = false;
@@ -489,12 +487,9 @@ static void send_engage(uint16_t id);
 
 static void begin_guest_engage(int id, double now, bool from_game, bool send_now)
 {
-    if (id != g_engaged) {
-        g_retry_idx = -1;
-        g_retry_npc = -1;
-        g_retry_until = -100;
-    }
     if (id != g_engaged || send_now) {
+        g_retry = {};
+        g_prompt_round = -1;
         g_prompt_received_for_engaged = false;
         g_meter_reopen_at = -100;
         g_engaged_from_game = from_game;
@@ -975,7 +970,7 @@ static void send_act(uint16_t id, uint32_t type, uint32_t key = 0xFFFFFFFFu, flo
 // without an NPC session) and the host counts it as a round of the NPC's social game
 static double g_last_act = -100; // when an action was last sent (the key poll and the bar's hook)
 static double g_away_social_note_at = -100;
-static bool act_index(int idx, bool allow_retry = true)
+static bool act_index(int idx, const social_logic::ReplyRetry* retry = nullptr)
 {
     void* av = game::avatar();
     void* px = g_engaged >= 0 ? npc::proxy((uint16_t)g_engaged) : nullptr;
@@ -999,28 +994,34 @@ static bool act_index(int idx, bool allow_retry = true)
         }
         return false;
     }
-    if (idx < 0)
+    // BUG-1941: the bar can be rebuilt while a previous move finishes. Check the current slot and
+    // snapshot the reply before entering the game, which can also change the ability list.
+    if (idx < 0 || idx >= ability_count(av))
         return false;
+    void* a = ability(av, idx);
+    if (!is_social(a))
+        return false;
+    uint32_t type = field<uint32_t>(a, 8), key = field<uint32_t>(a, 0x10);
+    float pts = std::max(1.f, field<float>(a, 0x3C));
+    if (retry) {
+        if (!retry->matches(type, key))
+            return false;
+        if (g_prompt_received_for_engaged && H->time_seconds() - g_prompt_at < kPromptWait)
+            top_up_social_cooldowns(av);
+    }
     if (!play_ability(av, idx)) {
         // BUG-1842: if PlayAbility failed only because a previous social ability animation is still finishing,
         // queue a single short retry (~1.2 s) in guest_tick instead of silently dropping the keypress.
-        if (allow_retry && skg::readable((uint8_t*)av + 0xE8C, 4)) {
+        if (!retry && skg::readable((uint8_t*)av + 0xE8C, 4)) {
             int active = game::ability_in_use(av);
             if (active >= 0 && active < ability_count(av) && is_social(ability(av, active))) {
-                g_retry_idx = idx;
-                g_retry_npc = g_engaged;
-                g_retry_until = H->time_seconds() + 1.2;
+                g_retry = {idx, g_engaged, g_prompt_round, type, key, H->time_seconds() + 1.2};
             }
         }
         return false; // no such ability, cooling down or no energy
     }
-    g_retry_idx = -1;
-    g_retry_npc = -1;
-    g_retry_until = -100;
-    void* a = ability(av, idx);
-    uint32_t key = field<uint32_t>(a, 0x10);
-    float pts = std::max(1.f, field<float>(a, 0x3C));
-    send_act((uint16_t)g_engaged, field<uint32_t>(a, 8), key, pts);
+    g_retry = {};
+    send_act((uint16_t)g_engaged, type, key, pts);
     g_kind_acts[std::min<uint32_t>(key, 4)]++;
     g_engaged_at = g_last_act = H->time_seconds();
     return true;
@@ -1514,21 +1515,15 @@ static void guest_tick(double now)
         g_keys[k] = down;
     }
     // BUG-1842: execute queued single short retry once the finishing social ability clears ([av+0xE8C] == -1)
-    if (g_retry_idx >= 0) {
-        if (g_engaged < 0 || g_engaged != g_retry_npc || now > g_retry_until) {
-            g_retry_idx = -1;
-            g_retry_npc = -1;
-            g_retry_until = -100;
+    if (g_retry.index >= 0) {
+        if (!g_retry.pending(g_engaged, g_prompt_round, now)) {
+            g_retry = {};
         } else if (social_stance && !revive::down() && !(C.blocked && C.blocked()) && now - g_last_act >= 0.5) {
             void* av = game::avatar();
             if (av && skg::readable((uint8_t*)av + 0xE8C, 4) && game::ability_in_use(av) == -1) {
-                int ridx = g_retry_idx;
-                g_retry_idx = -1;
-                g_retry_npc = -1;
-                g_retry_until = -100;
-                if (g_prompt_npc == g_engaged && now - g_prompt_at < kPromptWait)
-                    top_up_social_cooldowns(av);
-                act_index(ridx, false);
+                auto retry = g_retry;
+                g_retry = {};
+                act_index(retry.index, &retry);
             }
         }
     }
@@ -2972,6 +2967,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         g_prompt_at = H->time_seconds();
         if (id == g_engaged) {
             g_prompt_received_for_engaged = true;
+            g_prompt_round = i;
             g_engaged_at = g_prompt_at;
             top_up_social_cooldowns(game::avatar()); // BUG-1842
             void* m = meter_ui();
@@ -3123,9 +3119,8 @@ void on_session_end()
     g_meter_force_reset = false;
     g_meter_reopen_at = -100;
     g_engage_sent_at = -100;
-    g_retry_idx = -1;
-    g_retry_npc = -1;
-    g_retry_until = -100;
+    g_retry = {};
+    g_prompt_round = -1;
     g_pre_engage_npc = -1;
     g_pre_engage_at = -100;
     g_range_social_note_at = -100;
