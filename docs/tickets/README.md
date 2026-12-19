@@ -1926,8 +1926,8 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-1933](BUG-1933-tribe-chief-cleanup-restores-the-old-scale-on-a.md) | fixed | bug | Tribe | 2026-12-19 | unreleased | Tribe chief cleanup restores the old scale on a replacement citizen at the same address |
 | [BUG-1934](BUG-1934-tribe-chief-removal-test-compares-absolute-sizes.md) | fixed | test | Tribe | 2026-12-19 | unreleased | Tribe chief removal test compares absolute sizes across independent guest and host models |
 | [BUG-1935](BUG-1935-co-op-chief-size-bonuses-remain-in-solo-saves-an.md) | fixed | bug | Tribe | 2026-12-19 | unreleased | Co-op chief size bonuses remain in solo saves and shared Tribe worlds |
-| [BUG-1936](BUG-1936-cell-pause-rejoin-test-skips-pool-teardown-when.md) | fixed | bug | Cell | 2026-12-19 | unreleased | Cell pause rejoin test skips pool teardown when warm reconnect succeeds |
+| [BUG-1936](BUG-1936-cell-pause-rejoin-test-skips-pool-teardown-when.md) | fixed | test | Cell | 2026-12-19 | unreleased | Cell pause rejoin test skips pool teardown when warm reconnect succeeds |
 | [BUG-1937](BUG-1937-rejoining-guests-can-trade-tools-and-spice-from.md) | fixed | bug | Space | 2026-12-19 | unreleased | Rejoining guests can trade tools and spice from the temporary host cargo hold |
 | [BUG-1938](BUG-1938-a-full-trade-restore-queue-consumes-the-next-gif.md) | fixed | bug | Space | 2026-12-19 | unreleased | A full trade restore queue consumes the next gift without delivering it |
 | [BUG-1939](BUG-1939-a-direct-spice-gift-over-the-restore-queue-limit.md) | fixed | bug | Space | 2026-12-19 | unreleased | A direct spice gift over the restore queue limit vanishes on rejoin |
-| [BUG-1940](BUG-1940-switching-the-native-tribe-leader-leaves-the-old.md) | open | bug | Tribe | 2026-12-19 |  | Switching the native Tribe leader leaves the old size on both guest citizens |
+| [BUG-1940](BUG-1940-switching-the-native-tribe-leader-leaves-the-old.md) | fixed | bug | Tribe | 2026-12-19 | unreleased | Switching the native Tribe leader leaves the old size on both guest citizens |

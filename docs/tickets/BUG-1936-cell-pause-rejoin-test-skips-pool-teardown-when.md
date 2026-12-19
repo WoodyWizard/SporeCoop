@@ -2,7 +2,7 @@
 id: BUG-1936
 title: Cell pause rejoin test skips pool teardown when warm reconnect succeeds
 status: fixed
-kind: bug
+kind: test
 stage: Cell
 reported: 2026-12-19
 source: Lab 20261219-131258 on lane 3, Cell pause rejoin
