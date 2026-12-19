@@ -597,7 +597,31 @@ static void test_rejoin_progress_persistence()
     CHECK(!late.needs_spent_restore(260, 5, 20), "BUG-1890: delayed restore cannot rewrite newer diet and spend");
     CHECK(late.needs_spent_restore(220, 5, 20), "BUG-1890: equal food still allows restoring lost spend");
     CHECK(!late.needs_spent_restore(220, 25, 20), "BUG-1890: preserve higher spend on an equal food total");
-    CHECK(!late.needs_spent_restore(220, -20, -1), "BUG-1890: absent spend preserves editor refunds");
+    CHECK(!late.needs_spent_restore(220, -20, std::nullopt), "BUG-1890: absent spend preserves editor refunds");
+
+    for (int32_t value : {-kMaxDna, -40, -1, 0, 1, kMaxDna}) {
+        net::Writer w;
+        write_progress_spent(w, value);
+        w.f32(1.5f);
+        net::Reader r(w.data.data(), w.data.size());
+        CHECK(read_progress_spent(r) == value && r.f32() == 1.5f && !r.left(),
+              "BUG-1903: signed editor results round-trip without shifting the following scale");
+        net::Reader legacy(w.data.data(), w.data.size());
+        int32_t sp = (int32_t)legacy.u32();
+        CHECK((value < 0 ? sp < 0 : sp == value) && legacy.f32() == 1.5f,
+              "BUG-1903: old clients ignore refunds and read positive spends and scale unchanged");
+    }
+    for (uint32_t invalid : {0xFFFFFFFFu, 0x80000000u, 0x80000001u + kMaxDna, (uint32_t)kMaxDna + 1}) {
+        net::Writer w;
+        w.u32(invalid);
+        net::Reader r(w.data.data(), w.data.size());
+        CHECK(!read_progress_spent(r) && r.ok(), "BUG-1903: missing and out-of-range spends are ignored");
+    }
+    net::Writer omitted;
+    write_progress_spent(omitted, std::nullopt);
+    net::Reader old(omitted.data.data(), omitted.data.size());
+    CHECK(old.u32() == 0xFFFFFFFFu && !read_progress_spent(old) && old.ok(),
+          "BUG-1903: an omitted spend keeps the legacy sentinel and absent trailing data is safe");
 
     // Higher progress updates cleanly and clamps to kCellFullFood (1000)
     mem.remember("s:dave", 1250, (uint16_t)(1u << 8), 3);

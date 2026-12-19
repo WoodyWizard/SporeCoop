@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -675,6 +676,30 @@ inline int resolve_draft_pick(uint16_t winner_mask, uint16_t picker_mask, int re
 }
 
 // ---- Wire codecs (carried inside MSG_RIVALS_FACTION = 81, Stage::Cell) ----
+// BUG-1903: keep the optional spent field four bytes wide and 0xFFFFFFFF as the legacy missing value.
+// A refund carries its magnitude with the high bit set. Older peers skip it and still read world_scale.
+inline void write_progress_spent(net::Writer& w, std::optional<int32_t> spent)
+{
+    if (!spent || *spent < -kMaxDna || *spent > kMaxDna)
+        w.u32(0xFFFFFFFFu);
+    else if (*spent < 0)
+        w.u32(0x80000000u | (uint32_t)-*spent);
+    else
+        w.u32((uint32_t)*spent);
+}
+
+inline std::optional<int32_t> read_progress_spent(net::Reader& r)
+{
+    if (r.left() < 4)
+        return std::nullopt;
+    uint32_t raw = r.u32();
+    if (raw <= kMaxDna)
+        return (int32_t)raw;
+    if (raw > 0x80000000u && raw <= 0x80000000u + kMaxDna)
+        return -(int32_t)(raw & 0x7FFFFFFFu);
+    return std::nullopt;
+}
+
 struct ProgressMsg {
     int32_t food = 0;
     int32_t dna = 0;
@@ -911,9 +936,9 @@ struct RestoreProgressMsg {
     int32_t plant = -1; // BUG-1706: optional trailing plant count (-1 if omitted by older host)
 
     // BUG-1890: an older food total also dates the accompanying spent DNA and plant count.
-    bool needs_spent_restore(int32_t current_food, int32_t current_spent, int32_t saved_spent) const
+    bool needs_spent_restore(int32_t current_food, int32_t current_spent, std::optional<int32_t> saved_spent) const
     {
-        return food == current_food && saved_spent >= 0 && saved_spent > current_spent;
+        return food == current_food && saved_spent && *saved_spent > current_spent;
     }
 };
 

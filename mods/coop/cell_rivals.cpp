@@ -50,7 +50,7 @@ struct RivalPlayer {
     uint16_t parts_mask = 0;
     uint16_t kills = 0;
     int32_t plant = -1; // BUG-1706: saved plant food for omnivore rejoin diet preservation
-    int32_t spent = -1; // BUG-1771 (EARLY-02): saved spent Cell DNA so rejoin does not refund spent DNA
+    std::optional<int32_t> spent; // BUG-1771 (EARLY-02): saved spent Cell DNA so rejoin does not refund spent DNA
     float scale = 0.f;  // BUG-1807 (GD-05): live world_scale reported by peer for symmetric scale guard
     bool reported = false;
 };
@@ -87,7 +87,7 @@ static double g_rejoin_window_until[rivals::kMaxPlayers] = {};
 static double g_last_restore_tx[rivals::kMaxPlayers] = {};
 static cell_rivals_logic::CellProgressMemory g_saved_prog;
 static std::map<std::string, int32_t> g_saved_spent; // BUG-1771 (EARLY-02): persisted spent DNA per player key
-static int32_t g_last_sent_spent = -1;               // BUG-1771 (EARLY-02): guest last reported spent DNA
+static std::optional<int32_t> g_last_sent_spent;               // BUG-1771 (EARLY-02): guest last reported spent DNA
 static float g_last_sent_scale = 0.f;                // BUG-1807 (GD-05): guest last reported world_scale
 static RivalsStats g_rv;
 static uint8_t g_overscaled_puppets_mask = 0;
@@ -127,7 +127,7 @@ static void rivals_reset_world(bool clear_payouts)
     g_pvp_meat_limiter.clear();
     g_saved_prog.clear();
     g_saved_spent.clear();
-    g_last_sent_spent = -1;
+    g_last_sent_spent.reset();
     g_last_sent_scale = 0.f;
     g_last_prog_send = -100.0;
     g_last_sent_prog = {};
@@ -816,17 +816,12 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         if (!read_progress(r, pm))
             return;
         // BUG-1771 (EARLY-02) / BUG-1807 (GD-05): optional trailing spent DNA and live world_scale
-        int32_t pm_spent = -1;
+        auto pm_spent = read_progress_spent(r);
         float pm_scale = 0.f;
         if (r.left() >= 4) {
-            int32_t sp = (int32_t)r.u32();
-            if (r.ok() && sp >= 0 && sp <= kMaxDna)
-                pm_spent = sp;
-            if (r.left() >= 4) {
-                float sc = r.f32();
-                if (r.ok() && std::isfinite(sc) && sc > 1e-6f && sc < 1e9f)
-                    pm_scale = sc;
-            }
+            float sc = r.f32();
+            if (r.ok() && std::isfinite(sc) && sc > 1e-6f && sc < 1e9f)
+                pm_scale = sc;
         }
         g_rv.progress_rx++;
         std::string pkey = cell_player_key(from);
@@ -844,17 +839,18 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                     g_rejoin_window_until[from] = now + 45.0;
                 uint16_t missing_parts = (uint16_t)(saved->parts_mask & ~pm.parts_mask);
                 auto sp_it = g_saved_spent.find(pkey);
-                int32_t saved_sp = sp_it != g_saved_spent.end() ? sp_it->second : -1;
                 if (now <= g_rejoin_window_until[from] && (saved->food > pm.food || missing_parts != 0)) {
                     int32_t target_food = std::max(saved->food, pm.food);
                     uint16_t target_parts = (uint16_t)(saved->parts_mask | pm.parts_mask);
                     int32_t target_plant = (saved->food >= pm.food) ? saved->plant : pm.plant;
-                    int32_t target_spent = (saved->food >= pm.food && saved_sp >= 0) ? saved_sp : pm_spent;
+                    auto target_spent = pm_spent;
+                    if (saved->food >= pm.food && sp_it != g_saved_spent.end())
+                        target_spent = sp_it->second;
                     rp.food = target_food;
                     rp.dna = pm.dna;
                     rp.parts_mask = target_parts;
                     rp.plant = target_plant;
-                    if (target_spent >= 0)
+                    if (target_spent)
                         rp.spent = target_spent;
                     rp.reported = true;
                     g_host_prog_dirty[from] = true;
@@ -863,14 +859,14 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                         g_last_restore_tx[from] = now;
                         net::Writer rw;
                         write_restore_progress(rw, {target_food, target_parts, target_plant});
-                        if (target_plant >= 0 && target_spent >= 0)
-                            rw.u32((uint32_t)std::clamp(target_spent, 0, kMaxDna));
+                        if (target_plant >= 0 && target_spent)
+                            write_progress_spent(rw, target_spent);
                         if (rivals::send_faction_to(from, rivals::Stage::Cell, kSubRestoreProgress, rw)) {
                             g_rv.rejoin_restores_sent++;
                             H->log(M, SK_INFO,
                                    "cell_rivals: restoring rejoined guest %u (%s) progress food %d -> %d plant=%d spent=%d parts=0x%04X (BUG-1603/BUG-1706/BUG-1771)",
                                    (unsigned)from, pkey.c_str(), (int)pm.food, (int)target_food, (int)target_plant,
-                                   (int)target_spent, (unsigned)target_parts);
+                                   target_spent.value_or(-1), (unsigned)target_parts);
                         }
                     }
                     if (!rivals::race_state().stage_finished && bar_is_full(rp.food) &&
@@ -886,13 +882,13 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         rp.parts_mask = pm.parts_mask;
         if (pm.plant >= 0)
             rp.plant = pm.plant;
-        if (pm_spent >= 0)
+        if (pm_spent)
             rp.spent = pm_spent;
         rp.reported = true;
         if (g_fix_cell_rejoin_progress && !pkey.empty()) {
             g_saved_prog.remember(pkey, rp.food, rp.parts_mask, rp.kills, rp.plant);
-            if (rp.spent >= 0)
-                g_saved_spent[pkey] = rp.spent;
+            if (rp.spent)
+                g_saved_spent[pkey] = *rp.spent;
         }
         if (changed) {
             g_host_prog_dirty[from] = true;
@@ -1118,19 +1114,14 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         if (!read_restore_progress(r, rm))
             return;
         // BUG-1771 (EARLY-02): optional trailing spent DNA (backwards-compat with older Host)
-        int32_t rm_spent = -1;
-        if (r.left() >= 4) {
-            int32_t sp = (int32_t)r.u32();
-            if (r.ok() && sp >= 0 && sp <= kMaxDna)
-                rm_spent = sp;
-        }
+        auto rm_spent = read_progress_spent(r);
         ProgressMsg cur{};
         if (!read_local_progress(cur))
             return;
         bool restored = false;
         if (rm.food > cur.food) {
             restored = set_food_and_spent(rm.food, rm_spent, rm.plant);
-        } else if (rm_spent >= 0) {
+        } else if (rm_spent) {
             int cur_sp = 0;
             if (spent_dna(cur_sp) && rm.needs_spent_restore(cur.food, cur_sp, rm_spent))
                 restored = set_food_and_spent(cur.food, rm_spent, rm.plant);
@@ -1306,12 +1297,12 @@ void rivals_on_player_leave(int id)
             std::string pkey = !g_slot_key[id].empty() ? g_slot_key[id] : cell_player_key((uint8_t)id);
             if (!pkey.empty()) {
                 g_saved_prog.remember(pkey, g_rp[id].food, g_rp[id].parts_mask, g_rp[id].kills, g_rp[id].plant);
-                if (g_rp[id].spent >= 0)
-                    g_saved_spent[pkey] = g_rp[id].spent;
+                if (g_rp[id].spent)
+                    g_saved_spent[pkey] = *g_rp[id].spent;
                 if (H && M)
                     H->log(M, SK_INFO,
                            "cell_rivals: saved leaving player %d (%s) progress food=%d plant=%d spent=%d parts=0x%04X for rejoin (BUG-1603/BUG-1706/BUG-1771)",
-                           id, pkey.c_str(), (int)g_rp[id].food, (int)g_rp[id].plant, (int)g_rp[id].spent,
+                           id, pkey.c_str(), (int)g_rp[id].food, (int)g_rp[id].plant, g_rp[id].spent.value_or(-1),
                            (unsigned)g_rp[id].parts_mask);
             }
         }
@@ -1440,8 +1431,10 @@ void rivals_tick(double now)
         cell_rivals_logic::ProgressMsg pm{};
         if (!read_local_progress(pm))
             return;
-        int cur_sp = -1;
-        spent_dna(cur_sp);
+        int value = 0;
+        std::optional<int32_t> cur_sp;
+        if (spent_dna(value))
+            cur_sp = value;
         float cur_sc = world_scale();
         bool scale_changed =
             (cur_sc > 1e-6f) && (g_last_sent_scale <= 1e-6f || std::fabs(cur_sc - g_last_sent_scale) > g_last_sent_scale * 0.05f);
@@ -1451,8 +1444,8 @@ void rivals_tick(double now)
             net::Writer w;
             cell_rivals_logic::write_progress(w, pm);
             bool have_sc = std::isfinite(cur_sc) && cur_sc > 1e-6f && cur_sc < 1e9f;
-            if (pm.plant >= 0 && (cur_sp >= 0 || have_sc)) {
-                w.u32(cur_sp >= 0 ? (uint32_t)std::clamp(cur_sp, 0, cell_rivals_logic::kMaxDna) : 0xFFFFFFFFu);
+            if (pm.plant >= 0 && (cur_sp || have_sc)) {
+                cell_rivals_logic::write_progress_spent(w, cur_sp);
                 if (have_sc)
                     w.f32(cur_sc); // BUG-1807 (GD-05): optional trailing live world_scale (0.8.6..0.8.8.1 ignore)
             }

@@ -2527,7 +2527,7 @@ int remote_level_for(uint8_t id)
 
 // BUG-1469 / BUG-1771 (EARLY-02): restore Cell food total and optional spent DNA atomically inside food_in_step
 // right after o_AddFood so DNAForFood(food) matches the restored food when clamping spent (no 0-food clamp dupe).
-bool set_food_and_spent(int food, int spent, int plant)
+bool set_food_and_spent(int food, std::optional<int> spent, int plant)
 {
     if (!(in_cell() && S() && avatar()))
         return false;
@@ -2560,13 +2560,14 @@ bool set_food_and_spent(int food, int spent, int plant)
             }
         }
         F<int32_t>(s, 0x20) = std::clamp(want_plant, 0, std::max(0, F<int32_t>(s, 0x1C)));
-        if (spent >= 0) {
-            int next = cell_logic::clamp_spent(spent, dna_for_food_now(), g_fix_dna_nonneg);
-            if (next != spent)
+        // BUG-1903: a negative editor result is a refund, including -1. Only a missing value preserves local spent.
+        if (spent) {
+            int next = cell_logic::clamp_spent(*spent, dna_for_food_now(), g_fix_dna_nonneg);
+            if (next != *spent)
                 g_dna_clamped++;
             F<int32_t>(s, 0x2C) = next;
         }
-        if (diff != 0 || F<int32_t>(s, 0x20) != cur_plant || spent >= 0)
+        if (diff != 0 || F<int32_t>(s, 0x20) != cur_plant || spent)
             H->log(M, SK_INFO, "cell: own food set to %d plant=%d spent=%d (%+d, BUG-1469/BUG-1706/BUG-1771)",
                    F<int32_t>(s, 0x1C), F<int32_t>(s, 0x20), F<int32_t>(s, 0x2C), diff);
     });
@@ -2575,7 +2576,7 @@ bool set_food_and_spent(int food, int spent, int plant)
 
 bool set_food_total(int food, int plant)
 {
-    return set_food_and_spent(food, -1, plant);
+    return set_food_and_spent(food, std::nullopt, plant);
 }
 
 // BUG-1807 (GD-53): advance Cell food total (e.g. unlocking losing Host's Cell->Creature evolve bar after a Guest
