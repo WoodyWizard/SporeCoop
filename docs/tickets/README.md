@@ -1923,5 +1923,11 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-1930](BUG-1930-a-declined-rank-gated-tool-gift-destroys-the-ori.md) | fixed | bug | Space | 2026-12-19 | unreleased | A declined rank-gated tool gift costs the original owner charges |
 | [BUG-1931](BUG-1931-a-late-spice-refusal-erases-purchases-from-the-n.md) | fixed | desync | Space | 2026-12-19 | unreleased | A late spice refusal erases purchases from the next demand window |
 | [BUG-1932](BUG-1932-trade-queries-still-read-the-empire-and-spice-ta.md) | fixed | bug | Space | 2026-12-19 | unreleased | Trade queries still read the empire and spice tables while Space is suspended |
-| [BUG-1933](BUG-1933-tribe-chief-cleanup-restores-the-old-scale-on-a.md) | open | bug | Tribe | 2026-12-19 |  | Tribe chief cleanup restores the old scale on a replacement citizen at the same address |
-| [BUG-1934](BUG-1934-tribe-chief-removal-test-compares-absolute-sizes.md) | open | test | Tribe | 2026-12-19 |  | Tribe chief removal test compares absolute sizes across independent guest and host models |
+| [BUG-1933](BUG-1933-tribe-chief-cleanup-restores-the-old-scale-on-a.md) | fixed | bug | Tribe | 2026-12-19 | unreleased | Tribe chief cleanup restores the old scale on a replacement citizen at the same address |
+| [BUG-1934](BUG-1934-tribe-chief-removal-test-compares-absolute-sizes.md) | fixed | test | Tribe | 2026-12-19 | unreleased | Tribe chief removal test compares absolute sizes across independent guest and host models |
+| [BUG-1935](BUG-1935-co-op-chief-size-bonuses-remain-in-solo-saves-an.md) | fixed | bug | Tribe | 2026-12-19 | unreleased | Co-op chief size bonuses remain in solo saves and shared Tribe worlds |
+| [BUG-1936](BUG-1936-cell-pause-rejoin-test-skips-pool-teardown-when.md) | fixed | bug | Cell | 2026-12-19 | unreleased | Cell pause rejoin test skips pool teardown when warm reconnect succeeds |
+| [BUG-1937](BUG-1937-rejoining-guests-can-trade-tools-and-spice-from.md) | fixed | bug | Space | 2026-12-19 | unreleased | Rejoining guests can trade tools and spice from the temporary host cargo hold |
+| [BUG-1938](BUG-1938-a-full-trade-restore-queue-consumes-the-next-gif.md) | fixed | bug | Space | 2026-12-19 | unreleased | A full trade restore queue consumes the next gift without delivering it |
+| [BUG-1939](BUG-1939-a-direct-spice-gift-over-the-restore-queue-limit.md) | fixed | bug | Space | 2026-12-19 | unreleased | A direct spice gift over the restore queue limit vanishes on rejoin |
+| [BUG-1940](BUG-1940-switching-the-native-tribe-leader-leaves-the-old.md) | open | bug | Tribe | 2026-12-19 |  | Switching the native Tribe leader leaves the old size on both guest citizens |

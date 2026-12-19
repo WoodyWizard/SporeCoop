@@ -31,5 +31,7 @@ Keep the original citizen serial with the local base. Verify current membership,
 - FAIL in `out/lab/20261219-131134/tribe_chief_removed.log`. The forced replacement changed citizen 4 from 2.54 to 2.00. The standalone native probe at ef54c285 also failed three of six checks in `out/dec19b/tribe/chief-before.log`.
 - PASS in `out/dec19b/tribe/chief-after.log`. The same restoration function passed six simulated membership and serial cases under ASan and UBSan, including a newly selected chief at a recycled address. Both translation units passed the MinGW syntax check.
 
+- PASS in out/lab/20261219-131616. Both guest chiefs measured 1.30 against their local bases. The replacement stayed at 2.54, with zero invalid calls and zero game faults.
+
 ## History
 - 2026-12-19 Reproduced and fixed.

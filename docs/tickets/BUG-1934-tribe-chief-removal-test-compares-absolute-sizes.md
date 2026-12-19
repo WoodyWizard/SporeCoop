@@ -31,5 +31,7 @@ Compare both guest chief IDs and the ratios to their saved local bases. Keep the
 - FAIL in `out/lab/20261219-131134/tribe_chief_removed.log`. Chief 1 measured 2.188 on the guest and 2.844 on the host. The two guest ratios were 1.30 and 1.33.
 - PASS in `out/dec19b/tribe/chief-guest-replay.log` replaying the recorded ratios through the new assertions. The replay also confirmed rejection of a missing marker, a mismatched citizen ID and a missing base. The script passed Python compilation.
 
+- PASS in out/lab/20261219-131616. Both guest chiefs measured 1.30 against their local bases. The replacement stayed at 2.54, with zero invalid calls and zero game faults.
+
 ## History
 - 2026-12-19 Reproduced and fixed.
