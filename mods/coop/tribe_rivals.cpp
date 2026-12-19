@@ -1435,10 +1435,9 @@ static float SK_THISCALL h_ApplyRel(void* mgr, uint32_t polA, uint32_t polB, uin
                 if (g_wipe_recovery_fix) {
                     if (void* vt = tribe_of_player(target_owner); vt) {
                         int32_t vf = tribe_food(vt);
-                        if (vf < kRaidFoodFloor) {
+                        if (a_AddFood && vf >= 0 && vf < kRaidFoodFloor) {
                             void* at = tribe_of_player(actor);
                             void* best_bundle = nullptr;
-                            int32_t best_bundle_food = 0;
                             if (at) {
                                 net::Vec3 vpos = tribe::tribe_pos(vt);
                                 float best_d = 35.0f;
@@ -1457,29 +1456,34 @@ static float SK_THISCALL h_ApplyRel(void* mgr, uint32_t polA, uint32_t polB, uin
                                         void* b = *it;
                                         if (b && skg::readable((const uint8_t*)b + 0x134, 4)) {
                                             float amt = F<float>(b, 0x134);
-                                            if (std::isfinite(amt) && amt > 0.0f) {
+                                            if (std::isfinite(amt) && amt >= 1.0f) {
                                                 best_d = d;
                                                 best_bundle = b;
-                                                best_bundle_food = (int32_t)std::lround(amt);
                                             }
                                         }
                                     }
                                 }
                             }
                             int32_t raider_food = at ? tribe_food(at) : 0;
-                            auto cons = conserve_raid_floor_food(vf, best_bundle_food, raider_food);
-                            tribe_set_food(vt, vf + cons.victim_restore);
-                            if (target_owner != 0)
-                                host_send_food(target_owner, true);
-                            if (cons.bundle_deduct > 0 && best_bundle &&
-                                skg::readable((const uint8_t*)best_bundle + 0x134, 4)) {
-                                float cur_b = F<float>(best_bundle, 0x134);
-                                F<float>(best_bundle, 0x134) = std::max(0.0f, cur_b - (float)cons.bundle_deduct);
-                            }
+                            // BUG-1897: Only whole units still available at debit time can fund a refund.
+                            float held = best_bundle && skg::readable((const uint8_t*)best_bundle + 0x134, 4)
+                                             ? F<float>(best_bundle, 0x134)
+                                             : 0.f;
+                            int32_t units = std::isfinite(held) && held >= 1.f
+                                                ? (int32_t)std::min(held, (float)kRaidFoodFloor)
+                                                : 0;
+                            auto cons = conserve_raid_floor_food(vf, units, raider_food);
+                            if (cons.bundle_deduct > 0)
+                                F<float>(best_bundle, 0x134) = held - (float)cons.bundle_deduct;
                             if (cons.raider_tribe_deduct > 0 && at) {
                                 tribe_add_food(at, -cons.raider_tribe_deduct);
                                 if (actor != 0)
                                     host_send_food(actor, true);
+                            }
+                            if (cons.victim_restore > 0) {
+                                tribe_set_food(vt, vf + cons.victim_restore);
+                                if (target_owner != 0)
+                                    host_send_food(target_owner, true);
                             }
                         }
                     }

@@ -1182,6 +1182,21 @@ int main()
             auto c2 = conserve_raid_floor_food(0, 4, 20);
             CHECK(c2.victim_restore == 10 && c2.bundle_deduct == 4 && c2.raider_tribe_deduct == 6);
             CHECK((0 + c2.victim_restore) + (4 - c2.bundle_deduct) + (20 - c2.raider_tribe_deduct) == 0 + 4 + 20);
+
+            // A poor village may have had less than the floor even before the theft.
+            auto low = conserve_raid_floor_food(0, 2, 1);
+            CHECK(low.victim_restore == 3 && low.bundle_deduct == 2 && low.raider_tribe_deduct == 1);
+            CHECK(conserve_raid_floor_food(4, 0, 0).victim_restore == 0);
+            bool conserved = true;
+            for (int victim = 0; victim <= 12; ++victim)
+                for (int bundle = 0; bundle <= 12; ++bundle)
+                    for (int stock = 0; stock <= 12; ++stock) {
+                        auto r = conserve_raid_floor_food(victim, bundle, stock);
+                        conserved &= r.victim_restore == r.bundle_deduct + r.raider_tribe_deduct &&
+                                     r.victim_restore == std::min(std::max(0, kRaidFoodFloor - victim), bundle + stock) &&
+                                     r.bundle_deduct <= bundle && r.raider_tribe_deduct <= stock;
+                    }
+            CHECK(conserved);
         }
 
         // TRIBE-12: AwayFoodBudget caps positive deltas per editor visit (150) and per 5 s grace window (50)
@@ -1200,10 +1215,17 @@ int main()
             CHECK(b.consume(2, 30, 12.0, true) == 0);
             // Next 5 s window allows another 50 (up to visit cap 150)
             CHECK(b.consume(2, 60, 16.0, true) == 50);
-            // New visit resets visit cap
+            // A short visit may get its first positive delta only after the editor closed.
+            b.end_visit();
+            CHECK(b.consume(1, 40, 30.0, true) == 40);
+            CHECK(b.consume(1, 40, 30.1, true) == 10);
+            // A new visit resets both caps even if the previous last delta was recent.
             b.end_visit();
             b.begin_visit();
-            CHECK(b.consume(1, 40, 30.0, false) == 40);
+            CHECK(b.consume(1, 40, 32.0, true) == 40);
+            b.begin_visit(); // editor ticks in the same visit must never refill the cap
+            CHECK(b.consume(1, 40, 32.1, true) == 10);
+            CHECK(b.consume(1, 150, 32.2, false) == 100);
         }
     }
     // BUG-1811: Tribe Rivals Gameplay Design (GD-10, GD-12, GD-32, GD-33, GD-57)

@@ -1728,18 +1728,13 @@ inline RaidFloorConservation conserve_raid_floor_food(int32_t victim_food_after,
                                                       int32_t raider_tribe_food, int32_t floor = kRaidFoodFloor)
 {
     RaidFloorConservation r{};
-    if (victim_food_after >= floor)
+    if (victim_food_after < 0 || victim_food_after >= floor)
         return r;
-    r.victim_restore = floor - victim_food_after;
-    int32_t rem = r.victim_restore;
-    if (bundle_food > 0) {
-        r.bundle_deduct = std::min(bundle_food, rem);
-        rem -= r.bundle_deduct;
-    }
-    if (rem > 0 && raider_tribe_food > 0) {
-        r.raider_tribe_deduct = std::min(raider_tribe_food, rem);
-        rem -= r.raider_tribe_deduct;
-    }
+    // BUG-1897: The floor is a target. A raid cannot refund more than it can collect.
+    const int32_t deficit = floor - victim_food_after;
+    r.bundle_deduct = std::clamp(bundle_food, 0, deficit);
+    r.raider_tribe_deduct = std::clamp(raider_tribe_food, 0, deficit - r.bundle_deduct);
+    r.victim_restore = r.bundle_deduct + r.raider_tribe_deduct;
     return r;
 }
 
@@ -1774,8 +1769,7 @@ struct AwayFoodBudget {
     void begin_visit()
     {
         if (!in_visit) {
-            for (size_t i = 0; i < rivals::kMaxPlayers; i++)
-                visit_used[i] = 0;
+            clear();
             in_visit = true;
         }
     }
@@ -1789,6 +1783,8 @@ struct AwayFoodBudget {
             return 0;
         if (delta <= 0)
             return delta;
+        // BUG-1898: A short editor visit can receive its first food update in the grace period.
+        begin_visit();
         int32_t rem_visit = std::max<int32_t>(0, kAwayFoodVisitCap - visit_used[pid]);
         int32_t allowed = std::min(delta, rem_visit);
         if (is_grace_window) {
