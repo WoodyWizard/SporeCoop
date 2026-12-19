@@ -11,46 +11,37 @@ versions: 0.7.2.4 (main) and earlier
 fixed_in:
 branch:
 commits:
-tests:
+tests: space_allies, space_allies_own, space_session, rivals_space, tests/space_tests.cpp
 signature:
 docs:
-related: BUG-0543
+related: BUG-0543, BUG-1036, BUG-1151, BUG-1550, BUG-1638, BUG-1645, BUG-1648, BUG-1675, BUG-1976, BUG-1977
 ---
 
 ## Report
-A list of limits and open ends of a feature, kept as one ticket.
-
-Copied from docs/known-issues.md, where the entry stays up to date:
-
-* Only stars nobody owns in my galaxy are mirrored. A partner's colony in a system that is mine or
-  an NPC empire's in my copy is not shown (`coop.space allies list`: "skipped ... a star system of
-  another empire here"); in the usual session (the guest plays a copy of the host's save) all
-  colonies both had at the join are shared and need no mirror.
-* The mirror empire has my own species (citizens, buildings, portrait): the partner's species is
-  not in my files when the saves differ. Its colour is the palette colour nearest to the partner's.
-* A mirror colony gets the game's own record-level colony: one city on landing (10 cCityData), not
-  the partner's layout, buildings or spice.
-* The relationship entry of the mirror (flags cleared) stays in a save, like the game's own entries
-  of destroyed empires (there is no erase). The political id counter is not given back.
-* Raids: only a raid while I am on that planet (the owner elsewhere) gets a raid of my own; the
-  game's alert there says "your cities". Plunder raids (0xC4956AA7) are mirrored like raids
-  (untested). A raid on a guest's colony helped by the host is untested (squadron makes the host's
-  NPCs authoritative on both sides there).
-* A partner who leaves stays mirrored ("away") until my session ends; with two players the host
-  leaving ends the session, so the frozen ally is only seen on the host (a guest left) or with 3+
-  players (untested).
-* Rivals mode (feature 10): a war between the players makes the mirror an enemy (relationship war
-  bit, enemies vectors); not tested here (feat/space-rivalry not merged).
-  ~ superseded (2026-10-27): space_rivalry.cpp is on main now; whether this path is tested was not
-  re-checked, BUG-0153.
+* A regular mirror cannot replace an unrelated local NPC empire's colony. The colony restore
+  path and synchronized ownership transfers have separate rules. A mirror can temporarily
+  use local designs until the partner's species and creations arrive.
+* The temporary empire's cleared relationship entry and the next political ID can survive
+  a save. Offline colonies can stay visible as away while their owner is absent.
+* Verify a plunder raid, the host defending a guest colony and three-player departures. A
+  locally mirrored raid can still use the game's own-colony wording.
 
 ## Root cause
-See the report (observed vs inferred as marked there).
+The partner roster describes colonies separately from each galaxy's native empire records.
+The game keeps political IDs and relation entries. Shared defense runs a local raid where
+the helper has landed and reports its outcome to the owner.
 
 ## Fix
-Not fixed yet.
+BUG-0543 covers an additional planet in a shared star. The mirror now applies partner designs
+and available city data. BUG-1151 covers saved cities and NPC-star restoration. BUG-1638 and
+BUG-1648 cover stored colonies. BUG-1550 exercised a mirror at war. BUG-1977 checks which
+raid a delayed local completion belongs to.
 
 ## Verification
+- PASS in out/lab/20261104-113000. space_allies_own exercised the shared-star case.
+- PASS in out/lab/20261125-041524. rivals_space observed a war relation on the mirror.
+- FAIL in out/lab/20261219-144213. space_allies reached the correct system and colony,
+  then requested landing too early (BUG-1976). The subsequent raid assertions depend on landing.
 
 ## History
 - 2026-10-27: first recorded in docs/known-issues.md.
@@ -61,3 +52,4 @@ Not fixed yet.
   system in my copy; the mirror's species is mine; a mirror (or own-system) colony has the game's one city, not the
   partner's cities, buildings or stored spice; raids on an own-system copy are not mirrored (untested); the frozen
   ally after a leave; rivals mode with the mirror as an enemy (not re-checked).
+- 2026-12-19: reviewed current game code and regression coverage. Narrowed the remaining scope.

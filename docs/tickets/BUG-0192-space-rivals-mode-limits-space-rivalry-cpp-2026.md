@@ -11,36 +11,34 @@ versions: 0.7.2.4 (main) and earlier
 fixed_in:
 branch:
 commits:
-tests:
+tests: space_rivalry, space_kept_key, space_trade_war, space_finale_fly
 signature:
 docs:
-related:
+related: BUG-1029, BUG-1107, BUG-1550, BUG-1769, BUG-1786, BUG-1943, BUG-1967
 ---
 
 ## Report
-A list of limits and open ends of a feature, kept as one ticket.
-
-Copied from docs/known-issues.md, where the entry stays up to date:
-
-* PvP damage is the raw damage of the shot: the shooter's damage-boost tool does not count (the base
-  TakeDamage of the shooter's game is not called for the puppet, docs/re/space.md 11.2).
-* Only hits of the own ship count: NPC ships and turrets of a player's game hit an enemy puppet only
-  on the host (squadron relays NPC hits on puppets to their owner), not on a guest's game.
-* A player who joins for the first time while rivals mode is on keeps the money of the host's save
-  it loaded (it had no budget yet); a rejoining player gets its own budget back from the host.
-* A guest that is not in space when the host switches the mode gets its share or merge when it is
-  back in space; the merge counts its last reported budget.
-* Spice gifts, tool gifts and the jump work between rivals as before (deliberate acts); mission
-  rewards are shared between allies only; raid alerts reach everybody.
+* War damage sent by the firing game is the amount received by the damage hook. A controlled
+  comparison of boosted and unboosted shots against a player ship is still missing.
+* A switch back to Allies uses the host's last known guest budgets. An absent guest cannot
+  report a later local change before the merge. Check the boundary with a guest in an editor.
 
 ## Root cause
-See the report (observed vs inferred as marked there).
+The rivalry relay consumes a shot against a war puppet before native damage processing on
+that copy. The merge uses reported or kept budgets while the guest cannot report a new one.
 
 ## Fix
-Not fixed yet.
+Newcomers to an existing Rivals game start at zero and returning players recover their own
+budget (BUG-1029, BUG-1107). BUG-1769 relays war hits by a player's defenders and turrets.
+Trade, direct gifts, jumps and raid alerts now check relations (BUG-1786, BUG-1943). The Core
+flight race on mode change has its own ticket, BUG-1967.
 
 ## Verification
+- PASS in out/lab/20261219-134721. space_trade_war rejected a late gift and a stale trade after war.
+- out/lab/20261219-144213, space_rivalry observed 47 laser hits, lethal damage, native respawn
+  and the same war after rejoin. No boost comparison was made.
 
 ## History
 - 2026-10-23: first recorded in docs/known-issues.md.
 - 2026-10-27: ticket backfilled from docs/known-issues.md (every entry carries its ticket id, CLAUDE.md 1).
+- 2026-12-19: reviewed current game code and regression coverage. Narrowed the remaining scope.

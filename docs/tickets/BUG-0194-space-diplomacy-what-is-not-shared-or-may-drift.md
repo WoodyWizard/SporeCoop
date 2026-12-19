@@ -11,43 +11,36 @@ versions: 0.7.2.4 (main) and earlier
 fixed_in:
 branch:
 commits:
-tests:
+tests: space_diplomacy, space_diplo_away, rivals_space
 signature:
 docs:
-related: BUG-0544
+related: BUG-0544, BUG-1550, BUG-1627, BUG-1667, BUG-1786, BUG-1881
 ---
 
 ## Report
-A list of limits and open ends of a feature, kept as one ticket.
-
-Copied from docs/known-issues.md, where the entry stays up to date:
-
-* **Names and species of NPC empires differ between the copies**: each copy picks them at the first
-  contact (from that player's creations). The relation, contact and war/alliance state are shared
-  by political id; notices name both ("Kirgle Empire (Alice: Judge Empire)"). Sharing names would
-  need the species too (docs/re/space.md 12.3).
-* Events the game raises on every copy by itself are not sent (personality / archetype at contact,
-  the empire AI's be nice / be nasty, embassies, super power, avoided contact). Any other event
-  between the player and an NPC empire is sent, also when the local AI caused it (for example an
-  NPC destroying the player's buildings): if both copies' AI do the same, the host counts it twice.
-  Guests converge on the host's table within 20 s; the host's own copy is the reference.
-* An empire created after the join (uplift of a civilization, ...) gets a political id on each copy
-  by itself (`NextPoliticalID`), the ids may differ: its events are dropped as "unknown empire"
-  (`coop.space diplomacy` counter `unknown`). Not seen in tests.
-* The comm screen is not driven by clicks in the test: `coop_space_diplomacy.py` calls the same
-  game functions its buttons do (ApplyRelationship with the gift event, DeclareAlliance,
-  DeclareWar, DeclarePeace); the money of a gift goes through the shared budget. Attacks on an
-  empire's ships, missions and trade use the same hook but are not played in the test.
-* Rivals mode (feature 10) turns sharing off; it is not tested here (the switch belongs to
-  space_rivalry.cpp).
+* In Together, independently generated events can still be counted twice if both simulations
+  cause the same change outside the local-only event list. Compare the host's event totals
+  before and after simultaneous AI attacks.
+* A newly created empire can have different political IDs on the two copies. Test an uplift
+  after joining and inspect the diplomacy unknown counter. First-contact names may differ
+  while local creations are being resolved.
+* The automated diplomacy path calls game functions for gifts, alliance, war and peace.
+  A full click-through of the native communication screen is still unverified.
 
 ## Root cause
-See the report (observed vs inferred as marked there).
+apply_event and apply_state look up the numeric political ID. They skip an unknown empire.
+The host's periodic table can repair a divergent guest entry but cannot remove a duplicate
+already recorded on the host.
 
 ## Fix
-Not fixed yet.
+The host sends NPC species keys and replays them on resync. BUG-0544 keeps diplomacy changes
+while away from Space. BUG-1667 covers NPC actions including star ownership and trade routes.
+Shared diplomacy is disabled for Rivals. BUG-1550 tested that separation in rivals_space.
 
 ## Verification
+- PASS in out/lab/20261219-144213. space_diplomacy exercised first contact, gifts, war, peace,
+  resync and rejoin with matching initial political IDs. Both games reported zero faults.
+- The fixture had existing NPC empires. It does not establish behavior after an uplift.
 
 ## History
 - 2026-10-27: first recorded in docs/known-issues.md.
@@ -62,3 +55,4 @@ Not fixed yet.
   the join; the comm screen is not clicked; rivals mode not tested here. Also noted: with 3+ players the host
   relays a guest's change before applying it, so a host table sent in between could undo it on the third player
   for up to 20 s (the host now sends no table while partners' changes wait; not tested with 3 players).
+- 2026-12-19: reviewed current game code and regression coverage. Narrowed the remaining scope.
