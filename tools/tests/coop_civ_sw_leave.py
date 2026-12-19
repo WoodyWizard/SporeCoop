@@ -13,10 +13,22 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--paused', action='store_true', help='the guest leaves after consent but before execution')
     ap.add_argument('--replace', action='store_true', help='try replacing the approved weapon while paused')
+    ap.add_argument('--guest-replace', action='store_true', help='try firing a test command from the galaxy menu')
     args = ap.parse_args()
     paused = args.paused or args.replace
     host, guest = start('civ')
     ck = Checks()
+    if args.guest_replace:
+        # BUG-1964: a Civ pointer can remain available in the galaxy menu after a stage exit.
+        guest.call('coop.menu')
+        if not ck(wait(lambda: 'GalaxyGameEntry' in guest.call('game.mode')['out'], 30, 0.2), 'guest is in the menu'):
+            return ck.result()
+        result = guest.call('coop.civ super 9')
+        ck('not in civ stage' in result.get('out', ''), f'menu rejects a Civ request ({result.get("out")!r})')
+        ck(not host.call('coop.vote')['out'].startswith('vote active'), 'no request entered the host vote')
+        ck.faults(host=host, guest=guest)
+        return ck.result()
+
     guest.call('coop.leave')
     # A rejoin can report the old Civ avatar as present before the replacement save arrives.
     guest.call('coop.menu')

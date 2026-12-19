@@ -395,6 +395,9 @@ std::string debug(const std::vector<std::string>& a)
         return b;
     }
     if (a.size() >= 2 && a[0] == "super") { // super <type> [x y z]: fire a superweapon (through the vote)
+        // BUG-1964: a previous civilization can survive into the menu after its mission manager is gone.
+        if (!g_ok || game::mode_id() != modes::kCiv || game::leaving_stage() || !nm())
+            return "not in civ stage";
         // BUG-0222: always a target, as the game's own callers pass one: FireSuperweapon reads it without
         // a null check (GOG 2024 0xBF8BB0: compares it with the zero vector 0x168C514 = untargeted).
         // BUG-1780 (CIV-03): targeted superweapons reject near-zero targets; when console `coop.civ super <type>`
@@ -446,6 +449,8 @@ std::string debug(const std::vector<std::string>& a)
             t[1] = cand[best_i][1];
             t[2] = cand[best_i][2];
         }
+        if (!civ_rivals_logic::valid_superweapon_target(sw_type, t))
+            return "invalid superweapon or target";
         return pc ? std::string("fired -> ") + (h_FireSW(pc, sw_type, t) ? "1" : "0") : "no civ";
     }
     if (!a.empty() && a[0] == "boosts") { // the boosted vehicles (tests read the game's +0x218 speed, BUG-0222)
