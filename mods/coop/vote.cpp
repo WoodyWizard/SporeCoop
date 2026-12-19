@@ -89,7 +89,6 @@ CALL_GUARD("coop.vote_bypass", g_vote_bypass); // BUG-1047
 bool g_vote_opened_ui = false; // the vote opened the co-op window: it closes again afterwards
 double g_vote_last_send = 0;
 Submit_t o_Submit;
-void broadcast_vote();
 void set_ready(bool on);
 
 std::function<void()> g_vote_action; // a vote for something else than an editor (a superweapon ...)
@@ -1708,7 +1707,7 @@ void finish_vote(const char* why)
     }
 }
 
-void broadcast_vote()
+void broadcast_vote(bool reset_ready)
 {
     if (g_sess.role() != net::Role::Host)
         return;
@@ -1722,6 +1721,8 @@ void broadcast_vote()
         flags |= kVoteAction;
     if (g_vote.active && g_vote_superweapon)
         flags |= kVoteSuperweapon;
+    if (g_vote.active && reset_ready)
+        flags |= kVoteResetReady;
     w.u8(flags);
     g_sess.broadcast_reliable(net::MSG_VOTE, w);
 }

@@ -49,6 +49,8 @@ void dna_apply_own_wallet_gain(float raw, float bar_step); // defined in dna.cpp
 bool g_share_cine_fix = true;
 COOP_FIX("npc.sharecine", "BUG-0019", g_share_cine_fix, "world: a share waits for the evolution cinematic to end");
 double g_share_cine_since = 0, g_share_due_at = 0;
+static bool g_vote_reset_fix = true;
+COOP_FIX("core.vote_reset", "BUG-1960", g_vote_reset_fix, "core: clear guest Ready after a stage mode change");
 static bool g_vote_ready_fix = true;
 COOP_FIX("core.vote_ready", "BUG-1957", g_vote_ready_fix, "core: show the guest who asked for a superweapon as ready");
 // BUG-0232: the cinematic wait counts per guest (Remote::cine_wait_since), restarted whenever the
@@ -1452,9 +1454,12 @@ void setup_callbacks()
                 trace::line("vote", "%s by the host: '%s' editor=%s%s", started ? "started" : "ended", text.c_str(),
                             trace::hex(editor).c_str(),
                             ended && g_own_editor_due ? ": the own editor opens when the stage has settled" : "");
-            if (started) {
+            // A one-shot reset accompanies the host's mode change. Periodic updates must preserve new clicks.
+            if (started || (g_vote_reset_fix && on && (flags & kVoteResetReady))) {
                 g_vote.sync_initial_ready = g_vote_ready_fix && g_vote_is_sw_remote;
                 g_ready[g_sess.my_id()] = false;
+            }
+            if (started) {
                 g_vote_opened_ui = !coop_ui::is_open();
                 coop_ui::open_for_vote();
             }

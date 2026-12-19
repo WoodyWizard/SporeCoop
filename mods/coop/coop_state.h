@@ -181,6 +181,7 @@ static constexpr double kSoloAwait = 5.0;
 constexpr double kOfferSeconds = 90.0;
 constexpr uint8_t kVoteOffer = 1;       // MSG_VOTE flags: an evolve offer, not a vote (sent with active = 0: older guests ignore it)
 constexpr uint8_t kVoteAction = 2;      // GD-66 (BUG-1817): action vote (stage switch / superweapon)
+constexpr uint8_t kVoteResetReady = 8;  // BUG-1960: the next stage mode changed during this vote
 constexpr uint8_t kVoteSuperweapon = 4; // GD-15 (BUG-1817): fail-closed Civ superweapon vote (veto or timeout cancels)
 using BlockingErrors_t = uint32_t*(SK_THISCALL*)(void*, uint32_t*, void*, void*, int);
 // BUG-0315: the Cell stage's switch to Creature (0xE62440: ends the cinematics, CreatureStart_FromCell, the mode
@@ -509,7 +510,7 @@ bool start_action_vote(const std::string& text, const std::string& done, std::fu
                        uint8_t superweapon_requester = 0xFF);
 bool can_start_vote_now();
 void start_vote_now();
-void broadcast_vote();
+void broadcast_vote(bool reset_ready = false);
 void vote_reject();
 void handle_vote_reject(uint8_t from);
 bool vote_is_action();

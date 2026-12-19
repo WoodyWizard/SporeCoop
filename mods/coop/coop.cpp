@@ -2883,7 +2883,7 @@ void init_ui()
             g_vote.t0 = now - (60.0 - new_rem);
             g_vote.left = (int)std::ceil(new_rem);
             g_lobby_dirty = true;
-            broadcast_vote();
+            broadcast_vote(true); // BUG-1960: revoke the guests' former approvals on their screens too.
             notice(std::string(i18n::tr("Next stage mode changed to ", "Режим следующего этапа изменён на ")) +
                        i18n::tr(rivals::mode_name(next_m, false), rivals::mode_name(next_m, true)) +
                        i18n::tr(": ready checks reset (+15 s)", ": готовность сброшена (+15 с)"),
