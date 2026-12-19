@@ -47,6 +47,20 @@ inline double apply_pending(double balance, const std::vector<double>& pending)
     return balance;
 }
 
+// BUG-1904: Verify both float writes before moving money. Keep sub-unit rounding
+// from fractional income, but a transfer must settle to the requested whole Sporebucks.
+inline bool transfer_fits(double from, double to, double amount)
+{
+    if (!amount_ok(amount) || amount < 1 || !std::isfinite(from) || !std::isfinite(to) ||
+        from < amount || to < 0 || to + amount > kMoneyMax)
+        return false;
+    const double payer = stored_money(from);
+    const double recipient = stored_money(to);
+    const double debit = payer - stored_money(payer - amount);
+    const double credit = stored_money(recipient + amount) - recipient;
+    return std::abs(debit - amount) < 0.5 && std::abs(credit - amount) < 0.5 && std::abs(debit - credit) < 0.5;
+}
+
 constexpr uint8_t kSharedCity = 0xFD; // civ_internal.h kShared
 
 // the guests' parts of an income `gain` the host's game took: `owners` has one entry per player city (its owner id,

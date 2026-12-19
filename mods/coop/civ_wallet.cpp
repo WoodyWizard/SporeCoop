@@ -190,9 +190,16 @@ static bool host_apply_transfer(uint8_t from, uint8_t to, double amount, std::st
         return false;
     }
     double bal = from == my ? money_of(civ) : g_guests[from].led.value();
-    if (bal + 0.5 < amount) {
+    if (bal < amount) {
         if (err)
             *err = i18n::tr("Not enough Sporebucks", "Недостаточно спорлингов");
+        return false;
+    }
+    double recipient = to == my ? money_of(civ) : g_guests[to].led.value();
+    if (!civwallet::transfer_fits(bal, recipient, amount)) {
+        if (err)
+            *err = i18n::tr("Wallet balance limit or rounding would change the transfer amount",
+                            "Из-за лимита кошелька или округления сумма перевода изменится");
         return false;
     }
     if (from == my)
@@ -235,7 +242,7 @@ bool transfer(uint8_t to, double amount, std::string* err)
         return false;
     }
     void* civ = civ::player_civ();
-    if (!civ || money_of(civ) + 0.5 < amount) {
+    if (!civ || money_of(civ) < amount) {
         if (err)
             *err = i18n::tr("Not enough Sporebucks", "Недостаточно спорлингов");
         return false;

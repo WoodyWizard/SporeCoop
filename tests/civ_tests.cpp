@@ -262,6 +262,18 @@ static void test_wallets()
     CHECK(l.report(1, 125) && l.value() == 125 && l.local_credit_budget == 0);
     CHECK(!l.report(1, 126) && l.value() == 125);
 
+    // BUG-1904: the F9 transfer of 500 rounds to 496 on a large wallet and 500 on a small one.
+    CHECK(transfer_fits(1000, 200, 500));
+    CHECK(transfer_fits(500, 0, 500));
+    CHECK(transfer_fits(70000000, 8, 8));
+    CHECK(!transfer_fits(0.75, 10, 1));
+    CHECK(!transfer_fits(70000000, 5, 1));
+    CHECK(!transfer_fits(15, 70000000, 1));
+    CHECK(!transfer_fits(70000000, 5, 500));
+    CHECK(!transfer_fits(1000, 70000000, 500));
+    CHECK(!transfer_fits(1000, 99999992, 100));
+    CHECK(!transfer_fits(1000, 10, std::numeric_limits<double>::quiet_NaN()));
+
     // turning it off: the kept wallets go back to the host once (sum before = sum after), bad entries are skipped
     CHECK(merge_back(1000, {500, 250}) == 1750);
     CHECK(merge_back(1000, {std::numeric_limits<double>::quiet_NaN(), -5, 2e9}) == 1000);
