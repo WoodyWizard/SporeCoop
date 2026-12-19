@@ -1945,6 +1945,27 @@ struct DiploGiftMsg {
     float amount = 0.0f;
 };
 
+struct AwayGift { uint8_t from; GiftMsg g; };
+struct AwayDiploGift { uint8_t from; DiploGiftMsg dg; };
+
+// BUG-1929: A queued gift reserves only the cached wealth. Cancel either direction
+// on slot departure and release the reservation for any surviving sender.
+inline void cancel_away_gifts(std::vector<AwayGift>& gifts, std::vector<AwayDiploGift>& diplo,
+                              std::array<PlayerNation, kMaxPlayers>& nations, uint8_t pid)
+{
+    auto cancel = [&](uint8_t from, const auto& gift) {
+        if (from == pid)
+            return true;
+        if (gift.target_pid != pid)
+            return false;
+        if (from < kMaxPlayers && nations[from].assigned)
+            nations[from].wealth += gift.amount;
+        return true;
+    };
+    std::erase_if(gifts, [&](const AwayGift& x) { return cancel(x.from, x.g); });
+    std::erase_if(diplo, [&](const AwayDiploGift& x) { return cancel(x.from, x.dg); });
+}
+
 inline void write_diplo_gift(net::Writer& w, const DiploGiftMsg& m)
 {
     w.u8(m.target_pid);

@@ -143,6 +143,17 @@ static void test_npc_relations_and_influence()
 
 static void test_gifts_and_stage_win()
 {
+    // BUG-1929: Slot 2 leaves with inbound and outbound gifts pending.
+    std::array<PlayerNation, kMaxPlayers> nations{};
+    nations[1].assigned = true;
+    nations[1].wealth = 500.f;
+    std::vector<AwayGift> gifts{{1, {2, GiftKind::Money, 100.f}}, {1, {3, GiftKind::Spice, 100.f}}};
+    std::vector<AwayDiploGift> diplo{{1, {2, 200.f}}, {2, {1, 100.f}}};
+    cancel_away_gifts(gifts, diplo, nations, 2);
+    assert(gifts.size() == 1 && gifts[0].g.target_pid == 3 && diplo.empty());
+    assert(nations[1].wealth == 800.f);
+    cancel_away_gifts(gifts, diplo, nations, 2);
+    assert(nations[1].wealth == 800.f);
     assert(can_send_gift(0, 1, true, GiftKind::Money, 500.0f, 1000.0f) == true);
     assert(can_send_gift(0, 1, true, GiftKind::Spice, 250.0f, 1000.0f) == true);
     assert(can_send_gift(0, 1, false, GiftKind::Money, 500.0f, 1000.0f) == false); // not allied

@@ -214,8 +214,6 @@ static size_t g_guest_unlock_cities = 0;
 // and stage race ends are never dropped while Host visits an editor during an active Civ Rivals session.
 static bool g_in_civ_session = false;
 static uint8_t g_pending_race_winner = 255;
-struct AwayGift { uint8_t from; GiftMsg g; };
-struct AwayDiploGift { uint8_t from; DiploGiftMsg dg; };
 struct AwaySpecPick { uint8_t from; int spec; };
 struct AwayDiploSpend { uint8_t from; float amount; };
 struct AwayCommAction { uint8_t from; CommActionMsg ca; };
@@ -1779,8 +1777,16 @@ static void on_lifecycle_event(const lifecycle::Ctx& c)
             // BUG-1701: always drop queued away operations for a departing slot so a future player reusing
             // this slot never inherits stale away ops.
             uint8_t pid = c.player;
-            std::erase_if(g_away_gifts, [pid](const AwayGift& x) { return x.from == pid; });
-            std::erase_if(g_away_diplo_gifts, [pid](const AwayDiploGift& x) { return x.from == pid; });
+            cancel_away_gifts(g_away_gifts, g_away_diplo_gifts, g_nations, pid);
+            std::erase_if(g_pending_trade_prompts, [pid](const auto& it) { return it.second.target_pid == pid; });
+            std::erase_if(g_pending_npc_offers, [pid](const auto& it) { return it.second.target_pid == pid; });
+            g_last_gift_inf_at[pid] = -100.0;
+            g_last_allied_trade_inf_at[pid] = -100.0;
+            g_last_trade_delivery_inf_at[pid] = -100.0;
+            for (int j = 0; j < kMaxPlayers; j++) {
+                g_last_gift_pair_at[pid][j] = -1000.0;
+                g_last_gift_pair_at[j][pid] = -1000.0;
+            }
             std::erase_if(g_away_spec_picks, [pid](const AwaySpecPick& x) { return x.from == pid; });
             std::erase_if(g_away_diplo_spends, [pid](const AwayDiploSpend& x) { return x.from == pid; });
             std::erase_if(g_away_comm_actions, [pid](const AwayCommAction& x) { return x.from == pid; });
@@ -1817,14 +1823,9 @@ static void on_lifecycle_event(const lifecycle::Ctx& c)
                 g_nations[pid] = PlayerNation{pid, 0, {}, 0.0f, false};
                 g_slot_key[pid].clear();
                 g_species_applied[pid] = creations::Key{};
-                g_last_trade_delivery_inf_at[pid] = -100.0;
                 g_spec_picked_once[pid] = false;
                 g_takeover_at[pid] = -1.0;
                 g_extra_spec_vehs[pid] = 0;
-                for (int j = 0; j < kMaxPlayers; j++) {
-                    g_last_gift_pair_at[pid][j] = -1000.0;
-                    g_last_gift_pair_at[j][pid] = -1000.0;
-                }
                 g_assign_dirty = true;
             }
         }
@@ -4168,8 +4169,8 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
             return;
         if (host_civ_rivals_away()) {
             // BUG-1781 (CIV-11): debit cached wealth across away-queued spends so players cannot double-spend.
-            if (g_nations[from].assigned && debit_cached_wealth(g_nations[from].wealth, g.amount) &&
-                g_away_gifts.size() < 64)
+            if (g_away_gifts.size() < 64 && g_nations[from].assigned && g_nations[g.target_pid].assigned &&
+                from != g.target_pid && debit_cached_wealth(g_nations[from].wealth, g.amount))
                 g_away_gifts.push_back({from, g});
             return;
         }
@@ -4183,8 +4184,8 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         if (!read_diplo_gift(r, dg))
             return;
         if (host_civ_rivals_away()) {
-            if (g_nations[from].assigned && debit_cached_wealth(g_nations[from].wealth, dg.amount) &&
-                g_away_diplo_gifts.size() < 64)
+            if (g_away_diplo_gifts.size() < 64 && g_nations[from].assigned && g_nations[dg.target_pid].assigned &&
+                from != dg.target_pid && debit_cached_wealth(g_nations[from].wealth, dg.amount))
                 g_away_diplo_gifts.push_back({from, dg});
             return;
         }
