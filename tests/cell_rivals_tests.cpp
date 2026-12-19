@@ -584,6 +584,32 @@ static void test_rivals_food_ack()
     tracker.sent(11, 9.0);
     CHECK(tracker.accept(9, 19.0), "BUG-1907: a discarded step cannot block future progress forever");
 
+    PendingRollbacks pending;
+    pending.push({-6, true, 12});
+    int food = 1000, plant = 106;
+    uint32_t receipt = 11;
+    auto apply = [&](const FoodRollbackMsg& meal) {
+        int adj = clamp_food_rollback(food, meal.delta);
+        food += adj;
+        if (meal.plant)
+            plant += adj;
+        receipt = meal.serial;
+    };
+    tracker.sent(12, 20.0);
+    CHECK(!pending.empty() && !tracker.accept(receipt, 20.5), "BUG-1912: cancelled step leaves the meal pending");
+    pending.drain(apply);
+    pending.drain(apply);
+    CHECK(pending.empty() && food == 994 && plant == 100 && !bar_is_full(food) && tracker.accept(receipt, 35.0),
+          "BUG-1912: resume after 15 seconds with exactly one correction before reporting");
+    pending.push({-1, true, 13});
+    pending.push({-2, false, 14});
+    pending.drain(apply);
+    CHECK(food == 991 && plant == 99 && receipt == 14, "BUG-1912: resume two corrections in order");
+    pending.push({-5, true, 15});
+    pending.clear();
+    pending.drain(apply);
+    CHECK(food == 991 && plant == 99 && receipt == 14, "BUG-1912: discard an old world's corrections");
+
     for (uint32_t serial : {0u, 42u, UINT32_MAX}) {
         net::Writer w;
         write_food_rollback(w, -6, true, serial);

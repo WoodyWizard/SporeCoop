@@ -34,7 +34,7 @@ COOP_FIX("rivals.cell_rejoin_progress", "BUG-1603", g_fix_cell_rejoin_progress,
          "cell: remember each player's Cell Rivals food and unlocked parts across disconnects and restore on rejoin");
 
 static bool g_fix_rivals_food_ack = true;
-COOP_FIX("cell.rivals_food_ack", "BUG-1907", g_fix_rivals_food_ack,
+COOP_FIX("cell.rivals_food_ack", "BUG-1907 BUG-1912", g_fix_rivals_food_ack,
          "cell: wait for rival meal rollbacks before accepting speculative race and rejoin progress");
 
 // BUG-1822: in Cell Rivals on Host, keep spawning/preserving type-6 part fragments that any connected Guest
@@ -89,6 +89,7 @@ struct RivalsStats {
 static RivalPlayer g_rp[rivals::kMaxPlayers];
 static uint32_t g_rollback_serial = 0; // never reuse an outstanding serial when a player changes slots
 static uint32_t g_applied_rollback = 0;
+static cell_rivals_logic::PendingRollbacks g_pending_rollbacks;
 static std::string g_slot_key[rivals::kMaxPlayers];
 static double g_rejoin_window_until[rivals::kMaxPlayers] = {};
 static double g_last_restore_tx[rivals::kMaxPlayers] = {};
@@ -136,6 +137,7 @@ static void rivals_reset_world(bool clear_payouts)
     g_saved_spent.clear();
     g_last_sent_spent.reset();
     g_applied_rollback = 0;
+    g_pending_rollbacks.clear();
     g_last_sent_scale = 0.f;
     g_last_prog_send = -100.0;
     g_last_sent_prog = {};
@@ -168,7 +170,7 @@ SESSION_STATE(
     []() -> size_t {
         size_t n = (g_draft_started_for_race ? 1 : 0) + (g_race_end_handled ? 1 : 0) +
                    (g_host_stage_end_unlocked ? 1 : 0) + (g_unlock_queue ? 1 : 0) + (g_queued_creature_dna > 0 ? 1 : 0) +
-                   g_saved_prog.by_key.size() + g_payout_ledger.by_key.size();
+                   g_saved_prog.by_key.size() + g_payout_ledger.by_key.size() + g_pending_rollbacks.size();
         for (int i = 0; i < rivals::kMaxPlayers; i++)
             if (g_rp[i].reported)
                 n++;
@@ -823,6 +825,43 @@ static int32_t deliver_payout_host(uint8_t pid)
     return 0;
 }
 
+// BUG-1912: the ordinary food queue is cleared in the editor and on warm resume.
+// Keep the corrections in this Cell world until a step can actually apply them.
+static void schedule_food_rollbacks()
+{
+    food_in_step([] {
+        if (!is_guest() || !rivals_active() || !in_cell())
+            return;
+        uint8_t* s = S();
+        if (!s)
+            return;
+        g_pending_rollbacks.drain([s](const cell_rivals_logic::FoodRollbackMsg& meal) {
+            // Publish the receipt inside the same step as the food correction, including a clamp to zero.
+            if (meal.serial) {
+                g_applied_rollback = meal.serial;
+                g_sent_prog_once = false;
+            }
+            int32_t cur = F<int32_t>(s, 0x1C);
+            int32_t adj = cell_rivals_logic::clamp_food_rollback(cur, meal.delta);
+            if (adj == 0)
+                return;
+            {
+                callguard::Hold food_guard(g_food_guard);
+                o_AddFood(adj, meal.plant); // BUG-1686: preserve diet axis on late food rollback
+            }
+            int32_t new_food = F<int32_t>(s, 0x1C);
+            F<int32_t>(s, 0x20) = std::clamp(F<int32_t>(s, 0x20), 0, std::max(0, new_food));
+            // BUG-1538 / BUG-1552: late food rollback cannot push Cell DNA below 0 (cap spent S+0x2C at DNAForFood)
+            int cur_sp = F<int32_t>(s, 0x2C);
+            set_spent_dna(cur_sp);
+            int next_sp = F<int32_t>(s, 0x2C);
+            if (next_sp != cur_sp)
+                H->log(M, SK_INFO, "cell_rivals: food rollback (%+d) capped spent %d -> %d (BUG-1538)", (int)adj, cur_sp, next_sp);
+            H->log(M, SK_INFO, "cell_rivals: food chunk eaten first by rival -> rolled back %+d food", (int)adj);
+        });
+    });
+}
+
 // ---- MSG_RIVALS_FACTION (81) Stage::Cell message handler ----
 static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
 {
@@ -1109,41 +1148,19 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         return;
     }
     if (subkind == kSubFoodRollback) {
-        if (!is_guest() || from != 0 || !rivals_active() || !in_cell())
+        if (!is_guest() || from != 0 || !rivals_active())
+            return;
+        bool active = in_cell();
+        if (!active && (!g_fix_rivals_food_ack || game::mode_id() != modes::kEditor))
             return;
         FoodRollbackMsg fm{};
         if (!read_food_rollback(r, fm))
             return;
         g_rv.rollbacks_in++;
-        int32_t delta = fm.delta;
-        bool is_plant = fm.plant;
-        food_in_step([delta, is_plant, serial = fm.serial] {
-            uint8_t* s = S();
-            if (!s)
-                return;
-            // Publish the receipt inside the same step as the food correction, including a clamp to zero.
-            if (serial) {
-                g_applied_rollback = serial;
-                g_sent_prog_once = false;
-            }
-            int32_t cur = F<int32_t>(s, 0x1C);
-            int32_t adj = cell_rivals_logic::clamp_food_rollback(cur, delta);
-            if (adj == 0)
-                return;
-            {
-                callguard::Hold food_guard(g_food_guard);
-                o_AddFood(adj, is_plant); // BUG-1686: preserve diet axis on late food rollback
-            }
-            int32_t new_food = F<int32_t>(s, 0x1C);
-            F<int32_t>(s, 0x20) = std::clamp(F<int32_t>(s, 0x20), 0, std::max(0, new_food));
-            // BUG-1538 / BUG-1552: late food rollback cannot push Cell DNA below 0 (cap spent S+0x2C at DNAForFood)
-            int cur_sp = F<int32_t>(s, 0x2C);
-            set_spent_dna(cur_sp);
-            int next_sp = F<int32_t>(s, 0x2C);
-            if (next_sp != cur_sp)
-                H->log(M, SK_INFO, "cell_rivals: food rollback (%+d) capped spent %d -> %d (BUG-1538)", (int)adj, cur_sp, next_sp);
-            H->log(M, SK_INFO, "cell_rivals: food chunk eaten first by rival -> rolled back %+d food", (int)adj);
-        });
+        bool first = g_pending_rollbacks.empty();
+        g_pending_rollbacks.push(fm);
+        if (active && first)
+            schedule_food_rollbacks();
         return;
     }
     if (subkind == kSubRestoreProgress) {
@@ -1472,6 +1489,12 @@ void rivals_tick(double now)
         }
     } else if (is_guest()) {
         cell_rivals_logic::ProgressMsg pm{};
+        if (!g_pending_rollbacks.empty()) {
+            // A long editor visit can outlast the host's receipt timeout.
+            if (g_food_q.empty())
+                schedule_food_rollbacks();
+            return;
+        }
         if (!read_local_progress(pm))
             return;
         int value = 0;

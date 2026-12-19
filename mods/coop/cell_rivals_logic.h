@@ -873,6 +873,32 @@ struct FoodRollbackMsg {
     uint32_t serial = 0; // optional, absent on older hosts
 };
 
+// BUG-1912: only this world's corrections survive a cancelled step. Retain order for the diet and the receipt.
+struct PendingRollbacks {
+    std::vector<FoodRollbackMsg> meals;
+
+    bool empty() const { return meals.empty(); }
+    size_t size() const { return meals.size(); }
+    void clear() { meals.clear(); }
+
+    void push(FoodRollbackMsg meal)
+    {
+        // Each correction removes at least one point. After kMaxFood only the last receipt matters.
+        if (meals.size() < kMaxFood)
+            meals.push_back(meal);
+        else
+            meals.back().serial = meal.serial;
+    }
+
+    template<class Apply> void drain(Apply apply)
+    {
+        std::vector<FoodRollbackMsg> ready;
+        ready.swap(meals);
+        for (const auto& meal : ready)
+            apply(meal);
+    }
+};
+
 inline void write_food_rollback(net::Writer& w, int32_t delta, bool plant = false, uint32_t serial = 0)
 {
     int32_t clamped = std::clamp(delta, -999, -1);
