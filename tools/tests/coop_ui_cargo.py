@@ -25,6 +25,12 @@ def main():
         st = ui.wait(lambda s: s['open'] == '1' and s['give']['vis'] and str(count) in s['creation'],
                      8, f'cargo {count}')
         ck(st and st['give']['text'] == f'Give {amount} to Bob', f"{count} left: {(st or {}).get('give')}")
+        if amount == 4:
+            for lang, cap in [('ru', 'Дать 4: Bob'), ('hu', '4 adása: Bob'), ('es', 'Dar 4 a Bob'),
+                              ('zh', '赠送4给 Bob'), ('en', 'Give 4 to Bob')]:
+                host.call(f'coop.uistate lang {lang}')
+                ck(ui.wait(lambda s: s['give']['vis'] and s['give']['text'] == cap, 4, lang),
+                   f"{lang} shows the remainder and recipient: {ui.state()['give']['text']!r}")
         ck(ui.click('give'), 'clicked the displayed amount')
         ok = wait(lambda: sum(cargos(guest).values()) == 15 - count + amount, 10)
         ck(ok and sum(cargos(host).values()) == count - amount,
