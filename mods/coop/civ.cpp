@@ -282,21 +282,37 @@ void* nm() { return game::noun_manager(); }
 std::vector<void*> vec_of(void* v)
 {
     std::vector<void*> r;
-    if (!v)
+    if (!v || !skg::readable(v, 8))
         return r;
     void** b = F<void**>(v, 0);
     void** e = F<void**>(v, 4);
-    for (void** it = b; it && it < e && r.size() < 512; ++it)
-        if (*it)
-            r.push_back(*it);
+    if (!b || !e || e <= b)
+        return r;
+    const size_t cap = std::min<size_t>((size_t)(e - b), 512u);
+    if (!skg::readable(b, cap * sizeof(void*)))
+        return r;
+    for (size_t i = 0; i < cap; ++i)
+        if (b[i])
+            r.push_back(b[i]);
     return r;
 }
-std::vector<void*> all_cities() { return vec_of(thiscall<void*>(a_GetAllCities, nm())); }
+std::vector<void*> all_cities()
+{
+    void* n = nm();
+    if (!g_ok || !n || !a_GetAllCities)
+        return {};
+    return vec_of(thiscall<void*>(a_GetAllCities, n));
+}
 std::vector<void*> all_vehicles()
 {
     std::vector<void*> r;
-    for (void* v : vec_of(thiscall<void*>(a_GetAllVehicles, nm())))
-        if (game::object_alive(v) && !F<uint8_t>(v, kVDead))
+    const uint32_t m = game::mode_id();
+    void* n = nm();
+    // BUG-1882: guard init, null noun manager/symbol, and non-vehicle stages (Civ + Space planets only)
+    if (!g_ok || !n || !a_GetAllVehicles || (m != modes::kCiv && m != modes::kSpace))
+        return r;
+    for (void* v : vec_of(thiscall<void*>(a_GetAllVehicles, n)))
+        if (game::object_alive(v) && skg::readable((const uint8_t*)v + kVDead, 1) && !F<uint8_t>(v, kVDead))
             r.push_back(v);
     return r;
 }
@@ -308,16 +324,24 @@ static std::unordered_set<void*> g_exist;
 uint64_t g_exist_frame = ~0ull;
 bool exists(void* v)
 {
+    const uint32_t m = game::mode_id();
+    if (!g_ok || !a_GetAllVehicles || (m != modes::kCiv && m != modes::kSpace))
+        return false;
     uint64_t f = H->frame_index();
     if (f != g_exist_frame) {
         g_exist.clear();
-        for (void* x : vec_of(thiscall<void*>(a_GetAllVehicles, nm())))
-            g_exist.insert(x);
+        if (void* n = nm())
+            for (void* x : vec_of(thiscall<void*>(a_GetAllVehicles, n)))
+                g_exist.insert(x);
         g_exist_frame = f;
     }
     return v && g_exist.count(v);
 }
-void* player_civ() { return thiscall<void*>(a_PlayerCiv, nm()); }
+void* player_civ()
+{
+    void* n = nm();
+    return g_ok && n && a_PlayerCiv ? thiscall<void*>(a_PlayerCiv, n) : nullptr;
+}
 
 // ---------------- the local city planner (BUG-0491, BUG-0493) ----------------
 // The city planner (cCommunityEditor, docs/re/civ.md#civ-planner-lifetime) pauses this game and keeps

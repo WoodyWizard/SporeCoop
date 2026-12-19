@@ -224,15 +224,51 @@ static std::function<void(const std::string&)> g_feed;
 static uint32_t g_causes_shown;
 static constexpr double kCauseMin = 25; // a change below it is not said (the cities' income, a single food)
 static const char* label(const Res& r) { return r.id == 1 ? "food" : "money"; }
+static void show_cause(const std::string& name, const char* what, double v)
+{
+    char b[160];
+    snprintf(b, sizeof b, "%s %s %.0f %s (shared)", name.c_str(), v > 0 ? "earned" : "spent", std::fabs(v), what);
+    g_feed(b);
+    g_causes_shown++;
+}
+// BUG-1885 (Pandize BUG-9217): rapid shared income/spending updates flooded the toast feed one per tick.
+// Batch each player's earnings and spendings per resource and emit at most once per 10 seconds.
+static bool g_cause_merge_fix = true;
+COOP_FIX("shared.cause_merge", "BUG-1885", g_cause_merge_fix,
+         "shared: batch a player's shared money/food changes into one notice every 10 s");
+static constexpr double kCauseGap = 10.0;
+struct CauseSum {
+    std::string name;
+    const char* what = "";
+    double v = 0.0;
+    double last = -1e9;
+};
+static std::map<uint32_t, CauseSum> g_cause_sums; // key: player << 16 | resource id << 1 | (spent ? 1 : 0)
+SESSION_STATE("shared.cause_sums", &g_cause_merge_fix, [] { g_cause_sums.clear(); },
+              []() -> size_t { return g_cause_sums.size(); });
 static void say_cause(net::Session& s, const Res& r, uint8_t player, double v)
 {
     if (!g_feed || std::fabs(v) < kCauseMin || player == s.my_id())
         return;
-    char b[160];
-    snprintf(b, sizeof b, "%s %s %.0f %s (shared)", s.name_of(player).c_str(), v > 0 ? "earned" : "spent", std::fabs(v),
-             label(r));
-    g_feed(b);
-    g_causes_shown++;
+    if (!g_cause_merge_fix) {
+        show_cause(s.name_of(player), label(r), v);
+        return;
+    }
+    auto& c = g_cause_sums[(uint32_t)player << 16 | (uint32_t)r.id << 1 | (v < 0 ? 1u : 0u)];
+    c.name = s.name_of(player);
+    c.what = label(r);
+    c.v += v;
+}
+static void flush_causes(double now)
+{
+    for (auto& [key, c] : g_cause_sums) {
+        if (c.v != 0.0 && now - c.last >= kCauseGap) {
+            if (g_feed)
+                show_cause(c.name, c.what, c.v);
+            c.v = 0.0;
+            c.last = now;
+        }
+    }
 }
 // BUG-1009: a guest's change the floor (0) or the money cap cut was counted in full in `applied` and in the guest's
 // cause: the next total's own part (v - synced - applied) then named the difference as the host's earning or spending
@@ -320,6 +356,7 @@ void on_session_end()
     if (!g_reset_fix)
         return;
     g_last_stage_mode = 0;
+    g_cause_sums.clear();
     for (auto& r : g_res) {
         r.have = false;
         r.led.reset();
@@ -337,6 +374,7 @@ LIFECYCLE_HOOK("shared.session", lifecycle::kSessionEnd, -14, [](const lifecycle
 WORLD_STATE("shared.world", &g_reset_fix,
             [] {
                 g_last_stage_mode = 0;
+                g_cause_sums.clear();
                 for (auto& r : g_res) {
                     r.have = false;
                     r.led.reset();
@@ -370,13 +408,16 @@ void tick(net::Session& s, uint32_t mode, double now, bool elsewhere)
         g_last_stage_mode = mode;
     g_hold = g_elsewhere_fix && elsewhere && s.role() == net::Role::Client;
     if (s.role() == net::Role::None) {
+        g_cause_sums.clear();
         on_session_end(); // nothing changed offline is ever reported to a host (BUG-0049)
         return;
     }
     if (g_reset_fix && s.role() == net::Role::Client && !s.connected()) {
+        g_cause_sums.clear();
         on_session_end(); // joining: wait for WELCOME and the host's first total
         return;
     }
+    flush_causes(now);
     for (auto& r : g_res) {
         double v;
         if (g_away_due && now >= g_away_until && r.name == g_away_name && r.mode == real_mode && r.get(v)) {

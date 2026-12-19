@@ -93,8 +93,14 @@ static bool g_rivals_isolate_fix = true;
 COOP_FIX("rivals.designs_isolate", "BUG-1562", g_rivals_isolate_fix,
          "rivals: isolate host outfit/design sync and guest editor guards in Tribe, Civ, and Space Rivals");
 
+// BUG-1883 (BUG-9304): never overwrite the cached cSpeciesProfile of a player's distinct own creature when
+// syncing the host's tribe outfit (cSpeciesManager caches one profile object per key for the whole process).
+static bool g_own_species_fix = true;
+COOP_FIX("tribe.outfit_own_species", "BUG-1883", g_own_species_fix,
+         "tribe: host outfit sync never overwrites a player's distinct own creature species profile");
+
 // ---- counters (tests)
-static unsigned g_out_applied, g_out_failed, g_out_waits, g_out_restored, g_out_saves;
+static unsigned g_out_applied, g_out_failed, g_out_waits, g_out_restored, g_out_saves, g_out_own_kept;
 static unsigned g_civ_set, g_civ_own_back, g_civ_own_line, g_veh_pending, g_space_culture_set;
 static unsigned g_refused, g_rivals_skipped;
 static double g_told_at = -100;
@@ -138,6 +144,29 @@ static uint8_t* tribe_profile(void* t)
     return R(p, kProfGen + 4) ? p : nullptr;
 }
 static creations::Key key_at(const uint8_t* p) { return {F<uint32_t>((void*)p, 0), F<uint32_t>((void*)p, 4), F<uint32_t>((void*)p, 8)}; }
+
+// BUG-1883 (BUG-9304): true if prof is the cSpeciesProfile of any session player's distinct own creature
+// (checked by profile object pointer and by species key at +0x504), skipping the host's unremapped world species.
+static bool own_creature_profile(const void* prof)
+{
+    if (!prof || !S || !R(prof, kProfKey + 4))
+        return false;
+    const uint32_t key = F<uint32_t>((void*)prof, kProfKey);
+    const creations::Key host_orig = creations::player_orig(0, creations::kCreature);
+    for (auto& pl : S->players()) {
+        const creations::Key k = creations::player_key(pl.id, creations::kCreature);
+        if (k.instance && (!host_orig.instance || k.instance != host_orig.instance)) {
+            if (k.instance == key || creations::player_species(pl.id) == prof)
+                return true;
+        }
+        if (pl.id != 0) {
+            const creations::Key orig = creations::player_orig(pl.id, creations::kCreature);
+            if (orig.instance && host_orig.instance && orig.instance != host_orig.instance && orig.instance == key)
+                return true;
+        }
+    }
+    return false;
+}
 
 // guest: what was applied (the profile, the key of ours it plays, the host's raw keys for saves)
 struct Applied {
@@ -246,6 +275,10 @@ static void apply_outfit(void*)
     uintptr_t load = sym("SporeCoop::SpeciesProfile_Load"), size = sym("SporeCoop::cTribe_SpeciesSize");
     if (!prof || !load || !size)
         return;
+    if (g_own_species_fix && own_creature_profile(prof)) { // BUG-1883 (BUG-9304): recheck before SpeciesProfile_Load
+        g_out_own_kept++;
+        return;
+    }
     creations::Key k = g_out.here;
     uint32_t key[3] = {k.instance, k.type, k.group};
     if (!thiscall<bool>(load, prof, (const uint32_t*)key)) {
@@ -291,6 +324,13 @@ int outfit_sync(const std::vector<Val>& want, bool apply)
     if (!prof)
         return 0;
     creations::Key cur = key_at(prof + kProfKey), model = key_at(prof + kProfModel);
+    if (g_own_species_fix && is_guest() && own_creature_profile(prof)) { // BUG-1883 (BUG-9304)
+        if (g_out_own_kept++ < 5)
+            H->log(M, SK_INFO,
+                   "designs: tribe profile %p belongs to a player's own creature (%08X): skipping host outfit %08X (BUG-1883)",
+                   (void*)prof, cur.instance, hk.instance);
+        return 0;
+    }
     creations::Key here = creations::local_species(hk);
     // aligned: the host's species key, and the model built from the host's creation (ours when it was remapped; the
     // save hook puts the host's model key in place while a save is written)
@@ -1010,11 +1050,12 @@ std::string status()
     char b[640];
     uint8_t* p = tribe_profile(player_tribe());
     snprintf(b, sizeof b,
-             "designs: outfit fix=%d applied=%u failed=%u waits=%u saves=%u restored=%u here=%08X host=%08X | civ fix=%d "
+             "designs: outfit fix=%d applied=%u failed=%u waits=%u saves=%u restored=%u own_kept=%u (fix %d) here=%08X host=%08X | civ fix=%d "
              "set=%u space_set=%u own_back=%u own_line=%u veh_pending=%u designs=%zu | own editors fix=%d refused=%u | rivals "
              "fix=%d rivals_skipped=%u\n"
              "tribe profile %p key=%08X/%08X/%08X model=%08X/%08X/%08X gen=%u\n",
-             (int)g_outfit_fix, g_out_applied, g_out_failed, g_out_waits, g_out_saves, g_out_restored, g_out.here.instance,
+             (int)g_outfit_fix, g_out_applied, g_out_failed, g_out_waits, g_out_saves, g_out_restored, g_out_own_kept,
+             (int)g_own_species_fix, g_out.here.instance,
              g_out.host.instance, (int)g_civ_fix, g_civ_set, g_space_culture_set, g_civ_own_back, g_civ_own_line,
              g_veh_pending, civ_culture().size(), (int)g_own_fix, g_refused, (int)g_rivals_isolate_fix,
              g_rivals_skipped, (void*)p, p ? F<uint32_t>(p, kProfKey) : 0, p ? F<uint32_t>(p, kProfKey + 4) : 0,

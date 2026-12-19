@@ -172,24 +172,49 @@ static SymHeader file_hash_header(const std::wstring& path)
 // ImageBase as written in the exe file. The header in memory cannot be used: when Windows
 // relocates the exe (ASLR, e.g. to 0x410000) it rewrites OptionalHeader.ImageBase to the actual
 // base, so every symbol would be off by the relocation. Wine does not relocate the exe.
+// BUG-1878: seek to e_lfanew and read IMAGE_NT_HEADERS32 directly instead of assuming it fits in 0x400 bytes.
 static uintptr_t file_image_base(const wchar_t* path, uintptr_t fallback)
 {
+    if (!path || !*path)
+        return fallback;
     FILE* f = _wfopen(path, L"rb");
     if (!f)
         return fallback;
-    uint8_t hdr[0x400];
-    size_t n = fread(hdr, 1, sizeof hdr, f);
+    IMAGE_DOS_HEADER dos{};
+    if (fread(&dos, 1, sizeof dos, f) != sizeof dos || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < 0) {
+        fclose(f);
+        return fallback;
+    }
+    IMAGE_NT_HEADERS32 nt{};
+    if (_fseeki64(f, (long long)dos.e_lfanew, SEEK_SET) != 0 || fread(&nt, 1, sizeof nt, f) != sizeof nt) {
+        fclose(f);
+        return fallback;
+    }
     fclose(f);
-    if (n < sizeof(IMAGE_DOS_HEADER))
+    if (nt.Signature != IMAGE_NT_SIGNATURE || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC)
         return fallback;
-    auto* dos = (const IMAGE_DOS_HEADER*)hdr;
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 ||
-        (size_t)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS32) > n)
-        return fallback;
-    auto* nt = (const IMAGE_NT_HEADERS32*)(hdr + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC)
-        return fallback;
-    return nt->OptionalHeader.ImageBase;
+    return nt.OptionalHeader.ImageBase;
+}
+
+// BUG-1878: grow buffer if GetModuleFileNameW truncates at MAX_PATH instead of using a clipped path.
+static std::wstring module_file_path(HMODULE mod)
+{
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        SetLastError(ERROR_SUCCESS);
+        DWORD n = GetModuleFileNameW(mod, buf.data(), (DWORD)buf.size());
+        if (n == 0)
+            return {};
+        if (n < buf.size() && GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+            buf.resize(n);
+            return buf;
+        }
+        if (buf.size() >= 32768) {
+            SKLOG(SK_WARN, "symbols: GetModuleFileNameW truncated at %zu chars", buf.size());
+            return {};
+        }
+        buf.resize(buf.size() * 2);
+    }
 }
 
 struct Cand {
@@ -265,9 +290,8 @@ bool symbols_load()
     HMODULE exe = GetModuleHandleW(nullptr);
     uintptr_t base = (uintptr_t)exe;
 
-    wchar_t exe_path[MAX_PATH] = L"";
-    GetModuleFileNameW(exe, exe_path, MAX_PATH);
-    uintptr_t pref_base = file_image_base(exe_path, 0x400000);
+    std::wstring exe_path = module_file_path(exe);
+    uintptr_t pref_base = file_image_base(exe_path.c_str(), 0x400000);
     g_base.store(base, std::memory_order_release);
     g_pref_base.store(pref_base, std::memory_order_release);
 

@@ -113,15 +113,24 @@ static void* player_ufo()
 static std::vector<void*> all_ufos()
 {
     std::vector<void*> r;
+    // BUG-1882: guard init, Space stage, null symbol/noun manager, and readable vector/UFO state
+    if (!in_space() || !a_GetAllUFOs)
+        return r;
     void* nm = game::noun_manager();
     void* v = nm ? thiscall<void*>(a_GetAllUFOs, nm) : nullptr;
-    if (!v)
+    if (!v || !skg::readable(v, 8))
         return r;
     void** b = F<void**>(v, 0);
     void** e = F<void**>(v, 4);
-    for (void** it = b; it && it < e && r.size() < 256; ++it)
-        if (*it && game::object_alive(*it) && F<int>(*it, kState) != 2)
-            r.push_back(*it);
+    if (!b || !e || e <= b)
+        return r;
+    const size_t cap = std::min<size_t>((size_t)(e - b), 256u);
+    if (!skg::readable(b, cap * sizeof(void*)))
+        return r;
+    for (size_t i = 0; i < cap; ++i)
+        if (b[i] && game::object_alive(b[i]) && skg::readable((const uint8_t*)b[i] + kState, 4) &&
+            F<int>(b[i], kState) != 2)
+            r.push_back(b[i]);
     return r;
 }
 

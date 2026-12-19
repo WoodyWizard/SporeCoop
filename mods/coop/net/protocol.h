@@ -247,10 +247,14 @@ inline bool read_families(Reader& r, std::vector<FamilyRev>& out)
     if (!v.ok() || n > kMaxFamilies || v.left() < n * 5u)
         return false;
     std::vector<FamilyRev> f(n);
+    bool seen[256] = {};
     for (auto& x : f) {
         x.family = v.u8();
         x.rev = v.u16();
         x.minor = v.u16();
+        if (!v.ok() || x.family == 0 || x.rev == 0 || seen[x.family])
+            return false;
+        seen[x.family] = true;
     }
     if (!v.ok())
         return false;

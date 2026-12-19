@@ -96,7 +96,31 @@ void pump_outside_tasks()
             PostMessageW(w, WM_SK_PUMP_OUT, 0, 0);
         return;
     }
-    for (int guard = 0; guard < 256; guard++) {
+    // BUG-1878: drain at most the tasks already queued on entry (so re-enqueued tasks wait for next frame)
+    // and cap total pump time at 8 ms while always running at least 1 task for forward progress.
+    size_t limit = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_task_mu);
+        limit = std::min<size_t>(g_out_tasks.size(), 256);
+    }
+    if (limit == 0)
+        return;
+    LARGE_INTEGER freq{}, t0{};
+    bool have_qpc = QueryPerformanceFrequency(&freq) && freq.QuadPart > 0 && QueryPerformanceCounter(&t0);
+    uint64_t tick0 = GetTickCount64();
+    for (size_t ran = 0; ran < limit; ran++) {
+        if (ran > 0) {
+            bool over = false;
+            if (have_qpc) {
+                LARGE_INTEGER now{};
+                if (QueryPerformanceCounter(&now))
+                    over = (double)(now.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart >= 8.0;
+            } else {
+                over = GetTickCount64() - tick0 >= 8;
+            }
+            if (over)
+                break;
+        }
         std::function<void()> fn;
         {
             std::lock_guard<std::mutex> lk(g_task_mu);
@@ -106,6 +130,17 @@ void pump_outside_tasks()
             g_out_tasks.pop_front();
         }
         fn();
+    }
+    bool more = false;
+    {
+        std::lock_guard<std::mutex> lk(g_task_mu);
+        more = !g_out_tasks.empty();
+    }
+    if (more) {
+        if (fixed(g_fix_outpump))
+            g_out_deferred = true;
+        else if (HWND w = (HWND)game_window())
+            PostMessageW(w, WM_SK_PUMP_OUT, 0, 0);
     }
 }
 

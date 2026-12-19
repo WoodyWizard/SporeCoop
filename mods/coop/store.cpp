@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "fixes.h"
+#include "game.h"
 #include "modes.h"
 #include "world.h"
 
@@ -232,6 +233,15 @@ static uint64_t salt()
 static bool is_client() { return C.sess && C.sess->role() == net::Role::Client; }
 static bool is_host() { return C.sess && C.sess->role() == net::Role::Host; }
 
+// BUG-1880: Galactic Adventures Play Mode and Adventure Editor (mode 0x1654C10 / state 0x21851EBE) are not
+// campaign planet saves: never open or flush a campaign planet's per-player store while inside them, while
+// keeping any already-open Space store intact across Space -> GA -> Space return.
+static bool in_scenario_mode()
+{
+    uint32_t m = game::mode_id();
+    return m == modes::kScenario || m == 0x21851EBEu;
+}
+
 std::string key_of(uint8_t id)
 {
     if (!C.sess || !is_host())
@@ -243,7 +253,7 @@ std::string key_of(uint8_t id)
     return k.empty() || !s ? "" : pstore::stable_key(s, k);
 }
 
-pstore::Store* world() { return g_open ? &g_cur : nullptr; }
+pstore::Store* world() { return (g_open && !in_scenario_mode()) ? &g_cur : nullptr; }
 uint32_t serial() { return g_serial; }
 std::string world_name() { return g_open ? g_cur.world : ""; }
 
@@ -289,6 +299,8 @@ static std::string world_now() { return pstore::world_of_game_key(world::current
 
 void tick()
 {
+    if (in_scenario_mode())
+        return;
     bool client = is_client();
     std::string name = modes::current_world_name();
     double now = H->time_seconds();
@@ -389,8 +401,8 @@ void after_save()
         return;
     g_saves++;
     g_saved_at = H->time_seconds();
-    if (is_client())
-        return; // a guest's save is of its copy of the host's world: the host keeps the store
+    if (is_client() || in_scenario_mode())
+        return; // a guest's save or a GA / Adventure Editor save must not open or flush a campaign planet's store (BUG-1880)
     std::string w = world_now(); // fresh: the save may have named the game just now (snapshot.spo -> the planet)
     if (w.empty())
         return;
@@ -407,7 +419,7 @@ void after_save()
 // lifecycle-exempt: no state of the player: only the host's hint (the name fallback), called from player_join
 void on_player_join(uint8_t id)
 {
-    if (!is_host() || !g_open || id == C.sess->my_id())
+    if (!is_host() || !world() || id == C.sess->my_id())
         return;
     std::string k = key_of(id), name = C.sess->name_of(id);
     if (k.empty() || g_cur.players.count(k))
@@ -460,6 +472,10 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
     if (sub == "save") { // tests: as if the game saved now (the features' records, the file)
         if (is_client()) {
             H->out_printf(out, "a guest keeps no store\n");
+            return 1;
+        }
+        if (in_scenario_mode()) {
+            H->out_printf(out, "store: skipped in Galactic Adventures / Adventure Editor\n");
             return 1;
         }
         g_test_hold = false;

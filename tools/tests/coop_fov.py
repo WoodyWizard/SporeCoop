@@ -29,7 +29,7 @@ wait = waiter(step=0.5)
 
 def parse_fov(txt):
     d = {}
-    for k in ('hooked', 'step', 'active', 'fix', 'pick_fix', 'applied', 'picked', 'wheel'):
+    for k in ('hooked', 'step', 'active', 'fix', 'pick_fix', 'update_fix', 'applied', 'picked', 'wheel'):
         m = re.search(rf'\b{k}=(-?\d+)', txt)
         if m:
             d[k] = int(m.group(1))
@@ -158,9 +158,11 @@ def main():
             ray = parse_ray(ray_txt)
             ck(ray is not None and ray[0] == 1, f'GetCameraToPoint returned a valid ray ({ray_txt})')
             if ray and ray[0] == 1:
-                wide6 = widen_vw(cam['vw'], 6)
+                wide6 = widen_vw(stock0, 6)
+                ck(abs(cam['vw'][1] - wide6[1]) < 0.015 and cam['vw'][1] > stock0[1] + 0.12,
+                   f'live camera viewWindow stayed widened outside BeginUpdate (cam.vw={cam["vw"]}, expected~{wide6})')
                 exp_wide = expected_ray_dir(cam['rows'], wide6, cam['off'], cam['vp'], sx, sy)
-                exp_stock = expected_ray_dir(cam['rows'], cam['vw'], cam['off'], cam['vp'], sx, sy)
+                exp_stock = expected_ray_dir(cam['rows'], stock0, cam['off'], cam['vp'], sx, sy)
                 err_wide = angle_deg(ray[2], exp_wide)
                 err_stock = angle_deg(ray[2], exp_stock)
                 print(f'  ray error vs wide={err_wide:.3f} deg, vs stock={err_stock:.3f} deg', flush=True)

@@ -1276,7 +1276,7 @@ uint32_t player_color(uint8_t id)
 // Drawn by the overlay (projected star positions, cStarRecord +0x3C, with the game camera), only
 // in the galaxy view, never while a comm screen or a cinematic covers it (coop.cpp already hides
 // the world labels under the pause menu and the co-op window).
-static uintptr_t a_Context, a_CommMgr, a_CommActive, a_CinematicMgr, a_TravelCost, a_ActiveStarRecord, a_AddMoney,
+static uintptr_t a_Context, a_ActivePlanet, a_CommMgr, a_CommActive, a_CinematicMgr, a_TravelCost, a_ActiveStarRecord, a_AddMoney,
     a_Teleport;
 
 struct Tag {
@@ -1311,7 +1311,12 @@ PLAYER_STATE(
         return g_rosters.count(id) + g_pending.count(id) + g_players.count(id) + g_col_pick.count(id) + pc;
     });
 
-static int context() { return a_Context ? cdecl_call<int>(a_Context) : -1; }
+static int context() { return spaceext::in_space() && a_Context ? cdecl_call<int>(a_Context) : -1; } // BUG-1881
+static void* active_planet_record()
+{
+    void* p = spaceext::in_space() && a_ActivePlanet ? cdecl_call<void*>(a_ActivePlanet) : nullptr;
+    return readable(p, 0x140) ? F<void*>(p, 0x13C) : nullptr;
+}
 
 static bool galaxy_pos_of_star(uint32_t star, net::Vec3& out)
 {
@@ -1954,6 +1959,9 @@ static std::string debug(const std::vector<std::string>& a)
                   game = H->sym("Simulator::cSimulatorSpaceGame::ptr");
         if (!onhit || !gettool || !game || context() != 0)
             return "not on a planet\n";
+        // BUG-1881: firing the colony tool on an already-colonized planet (tech 5) crashes 3 s later in GetSpeciesProfile+0x12.
+        if (void* rec = active_planet_record(); readable(rec, 0x198) && F<int>(rec, 0x194) == 5)
+            return "this planet already is a colony\n";
         void* sg = *(void**)game;
         void* inv = readable(sg, 0x44) ? F<void*>(sg, 0x40) : nullptr;
         uint32_t key[3] = {0x733B280Cu, 0, 0}; // placecolony
@@ -2005,6 +2013,7 @@ static bool init(const SkHost* h, SkMod* m)
     a_StarMgr = H->sym("Simulator::cStarManager::Get");
     a_PlayerUFOGet = H->sym("Simulator::cSimulatorPlayerUFO::Get");
     a_Context = H->sym("SporeCoop::Space_GetCurrentContext");
+    a_ActivePlanet = H->sym("SporeCoop::Space_GetActivePlanet");
     a_CommMgr = H->sym("Simulator::cCommManager::Get");
     a_CommActive = H->sym("Simulator::cCommManager::IsCommScreenActive");
     a_CinematicMgr = H->sym("Simulator::cCinematicManager::Get");

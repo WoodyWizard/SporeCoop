@@ -128,6 +128,49 @@ inline Vec3 handle_world_pos(Vec3 part_pos, Vec3 normal, float part_scale)
 inline Vec3 mirror_delta(Vec3 delta) { return {-delta.x, delta.y, delta.z}; }
 inline Vec3 mirror_pos(Vec3 pos) { return {-pos.x, pos.y, pos.z}; }
 
+// BUG-1884 (Pandize BUG-9145): short world step for screen axis projection and vertical fallback when facing camera.
+constexpr float kAxisWorldStep = 0.05f;
+constexpr float kMinAxisPx = 3.0f; // projected normal axis shorter than 3 px (denom < 9.0f) uses vertical fallback
+constexpr float kDefaultCubePpu = 300.0f;
+
+struct DragAxis {
+    float dx_px = 0.0f;
+    float dy_px = -kDefaultCubePpu;
+    float world_step = 1.0f;
+    bool fallback = false;
+};
+
+// Compute the 2D screen drag axis from part screen point (ax, ay) and step point (bx, by) at `step` world units
+// outward along the skin normal. When `b_ok` is false, coordinates are non-finite, or the projected step length
+// is < kMinAxisPx (denom < 9.0f), falls back to vertical drag (up = out, down = in) scaled by cube screen size
+// (`cube_ppu` pixels per world unit, defaulting to kDefaultCubePpu when unknown).
+inline DragAxis compute_drag_axis(float ax, float ay, float bx, float by, bool b_ok, float cube_ppu,
+                                  float step = kAxisWorldStep)
+{
+    DragAxis out{};
+    float wstep = (std::isfinite(step) && step > 0.0f) ? step : kAxisWorldStep;
+    if (b_ok && std::isfinite(ax) && std::isfinite(ay) && std::isfinite(bx) && std::isfinite(by)) {
+        float dx = bx - ax;
+        float dy = by - ay;
+        float denom = dx * dx + dy * dy;
+        if (std::isfinite(denom) && denom >= kMinAxisPx * kMinAxisPx) {
+            out.dx_px = dx;
+            out.dy_px = dy;
+            out.world_step = wstep;
+            out.fallback = false;
+            return out;
+        }
+    }
+    float ppu = (std::isfinite(cube_ppu) && cube_ppu > 1.0f) ? cube_ppu : kDefaultCubePpu;
+    if (ppu < 2.0f)
+        ppu = 2.0f;
+    out.dx_px = 0.0f;
+    out.dy_px = -ppu; // screen Y grows downward: dragging up (dy_px < 0) moves the part outward (+delta)
+    out.world_step = 1.0f;
+    out.fallback = true;
+    return out;
+}
+
 // Convert a 2D pixel drag along the projected 3D handle axis into a world-space depth delta.
 inline float drag_delta(float dx_px, float dy_px, float axis_dx_px, float axis_dy_px, float world_step)
 {

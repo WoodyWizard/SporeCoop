@@ -9,6 +9,7 @@
 #include "game.h"
 #include "hunt_hits.h"
 #include "i18n.h"
+#include "lifecycle.h"
 #include "net/interp.h"
 #include "revive.h"
 #include "settings.h"
@@ -48,6 +49,21 @@ void forget_target(void* target)
 // `coop.fix team.rescue_reset off`: the cooldown runs on (0.7.3.x).
 static bool g_rescue_reset = true;
 COOP_FIX("team.rescue_reset", "BUG-0330", g_rescue_reset, "creature: a new session or world starts with the pack's rescue ready");
+// BUG-1885 (Pandize BUG-9126): hunger drips fractional HP continuously; without hysteresis, pack_heal
+// topped off every tiny drip each second and replayed Spore's heal VFX/SFX endlessly. Start regen only
+// below 95% HP and heal up to 100%, then clear the latch until HP drops below 95% again.
+static bool g_regen_hysteresis_fix = true;
+COOP_FIX("creature.regen_hysteresis", "BUG-1885", g_regen_hysteresis_fix,
+         "creature: pack_heal starts below 95% HP and stops at full so hunger drip does not loop heal effects");
+static bool g_regen_active = false;
+static void* g_regen_avatar = nullptr;
+LIFECYCLE_STATE("teamplay.regen", lifecycle::kSession | lifecycle::kWorld, &g_regen_hysteresis_fix,
+                [] {
+                    g_regen_active = false;
+                    g_regen_avatar = nullptr;
+                },
+                []() -> size_t { return g_regen_active ? 1u : 0u; });
+
 void reset(bool clear_cooldown)
 {
     if (g_hits.fix)
@@ -55,6 +71,8 @@ void reset(bool clear_cooldown)
     if (clear_cooldown && g_rescue_reset)
         g_last_rescue = -1000;
     g_last_hurt_at = -1000;
+    g_regen_active = false;
+    g_regen_avatar = nullptr;
     g_hits_host = 0;
     g_hits_partners = 0;
     g_joint_hits = 0;
@@ -173,17 +191,35 @@ bool pack_rescue(void* avatar, float& damage)
 
 void tick(void* avatar, double now)
 {
-    if (!g_on || !avatar || !game::in_creature_stage() || now - g_last_regen < 1.0 ||
-        !settings::on(settings::kPackHeal) || revive::down() || creature_rivals::active())
+    if (avatar != g_regen_avatar) {
+        g_regen_avatar = avatar;
+        g_regen_active = false;
+    }
+    if (!g_on || !avatar || !game::in_creature_stage() ||
+        !settings::on(settings::kPackHeal) || revive::down() || creature_rivals::active()) {
+        g_regen_active = false;
         return; // (a downed creature stays at 1 health: revive.cpp holds it)
-    // GD-25 (BUG-1808): gate pack_heal on >= 5.0 s out of combat since last real damage.
-    if (now - g_last_hurt_at < kRegenCombatDelay)
+    }
+    if (now - g_last_regen < 1.0)
         return;
+    // GD-25 (BUG-1808): gate pack_heal on >= 5.0 s out of combat since last real damage.
+    if (now - g_last_hurt_at < kRegenCombatDelay) {
+        g_regen_active = false;
+        return;
+    }
     g_last_regen = now;
     float hp = game::health(avatar), mx = game::max_health(avatar);
-    if (hp <= 0 || hp >= mx || nearest_partner(avatar, kRegenDist).empty())
+    if (hp <= 0 || mx <= 0 || hp >= mx || nearest_partner(avatar, kRegenDist).empty()) {
+        g_regen_active = false;
         return;
-    game::set_health(avatar, std::fmin(mx, hp + kRegenPerSec * mx));
+    }
+    if (g_regen_hysteresis_fix && !g_regen_active && hp >= 0.95f * mx)
+        return; // BUG-1885: ignore tiny hunger drips >= 95% HP until real damage drops HP below 95%
+    g_regen_active = true;
+    float next_hp = std::fmin(mx, hp + kRegenPerSec * mx);
+    game::set_health(avatar, next_hp);
+    if (next_hp >= mx)
+        g_regen_active = false;
 }
 
 std::string status()
@@ -197,9 +233,12 @@ std::string status()
     double now = H->time_seconds();
     char b[320];
     int cd = (int)(kRescueCooldown - (now - g_last_rescue));
+    const bool heal_on = settings::on(settings::kPackHeal);
+    const bool rescue_on = settings::on(settings::kPackRescue);
     std::string who_s = p.empty() ? std::string(i18n::tr("alone"))
-                                  : (p + (d <= kRegenDist ? i18n::tr(" close (regen)") : i18n::tr(" near")));
-    std::string rsc_s = cd > 0 ? (std::to_string(cd) + i18n::tr("s")) : std::string(i18n::tr("ready"));
+                                  : (p + ((heal_on && d <= kRegenDist) ? i18n::tr(" close (regen)") : i18n::tr(" near")));
+    std::string rsc_s = !rescue_on ? std::string(i18n::tr("off"))
+                                   : (cd > 0 ? (std::to_string(cd) + i18n::tr("s")) : std::string(i18n::tr("ready")));
     snprintf(b, sizeof b,
              i18n::tr("Pack: %s  |  rescue %s  |  joint hits %u, rescues %u  |  hits host %u, partners %u"),
              who_s.c_str(), rsc_s.c_str(), g_joint_hits, g_rescues, g_hits_host, g_hits_partners);

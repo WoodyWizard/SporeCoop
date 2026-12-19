@@ -5,6 +5,8 @@
 // camera run and then puts our transform (an eye, a point it looks at, the planet's up) and a field of view on the
 // viewer, so the frame is drawn from there. Nothing of the player's game changes: the hook is made at the first
 // `coop.view set` (a test command) and passes through while the view is off.
+#include "test_view.h"
+
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -12,6 +14,7 @@
 #include <initializer_list>
 #include <windows.h>
 
+#include "fov.h"
 #include "sporekit.h"
 #include "sporekit_game.hpp"
 
@@ -137,7 +140,9 @@ static bool apply()
 
 static void SK_THISCALL h_Update(void* mgr, uint32_t dt)
 {
+    fov::before_camera_update(mgr);
     o_Update(mgr, dt);
+    fov::after_camera_update(mgr);
     if (g_on) {
         if (apply())
             g_applied++;
@@ -145,6 +150,25 @@ static void SK_THISCALL h_Update(void* mgr, uint32_t dt)
             g_failed++;
     }
 }
+
+bool ensure_camera_update_hook(const SkHost* host, SkMod* mod)
+{
+    if (g_hooked)
+        return true;
+    if (!H && host)
+        H = host;
+    if (!M && mod)
+        M = mod;
+    if (!H || !M)
+        return false;
+    uintptr_t a = H->sym("App::cCameraManager::Update");
+    if (!a || H->hook_create(M, (void*)a, (void*)&h_Update, (void**)&o_Update) != 0)
+        return false;
+    g_hooked = true;
+    return true;
+}
+
+bool overriding_fov() { return g_on && g_fov > 0.f; }
 
 static void restore()
 {
@@ -164,13 +188,9 @@ static int c_view(void*, int argc, const char* const* argv, SkOut* out)
                 SAY("view: no symbol %s in this build", n);
                 return 1;
             }
-        if (!g_hooked) {
-            uintptr_t a = H->sym("App::cCameraManager::Update");
-            if (!a || H->hook_create(M, (void*)a, (void*)&h_Update, (void**)&o_Update) != 0) {
-                SAY("view: no hook on cCameraManager::Update");
-                return 1;
-            }
-            g_hooked = true;
+        if (!ensure_camera_update_hook()) {
+            SAY("view: no hook on cCameraManager::Update");
+            return 1;
         }
         for (int i = 0; i < 3; i++) {
             g_eye[i] = (float)atof(argv[2 + i]);
@@ -180,6 +200,8 @@ static int c_view(void*, int argc, const char* const* argv, SkOut* out)
         g_up_set = argc >= 12;
         for (int i = 0; i < 3 && g_up_set; i++)
             g_up[i] = (float)atof(argv[9 + i]);
+        if (g_fov > 0.f)
+            fov::restore_now(); // BUG-1884: snapshot true stock view window before overriding FOV
         if (g_on && g_fov <= 0.f)
             restore();
         g_on = true;

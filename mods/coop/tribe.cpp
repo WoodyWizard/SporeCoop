@@ -147,10 +147,14 @@ uint32_t spoofed_player_pol_id()
 
 void* player_tribe()
 {
-    void* nm = game::noun_manager();
-    if (!nm)
+    if (!g_ok && !o_GetPlayerTribe && !a_GetPlayerTribe) // BUG-1882: guard against uninitialized symbol pointers
         return nullptr;
-    return o_GetPlayerTribe ? o_GetPlayerTribe(nm) : thiscall<void*>(a_GetPlayerTribe, nm);
+    void* nm = game::noun_manager();
+    if (!nm || !skg::readable(nm, 0x74))
+        return nullptr;
+    if (o_GetPlayerTribe)
+        return o_GetPlayerTribe(nm);
+    return a_GetPlayerTribe ? thiscall<void*>(a_GetPlayerTribe, nm) : nullptr;
 }
 
 static bool vtable_ok(const void* obj, size_t bytes)
@@ -1781,6 +1785,8 @@ static int SK_THISCALL h_DoActionForObjects(void* self, void* vec, int action, v
             void** he = vec ? F<void**>(vec, 4) : nullptr;
             bool handled_ff = false;
             for (void** it = hb; it && it < he; ++it) {
+                if (!*it) // BUG-1882: guard null spatial object before -0xC0 pointer arithmetic
+                    continue;
                 void* c = (uint8_t*)*it - 0xC0;
                 if (HEntry* hm = hm_of(c)) {
                     if (ff_try_order(hm->id, hm->data.owner, target, action))
@@ -1796,6 +1802,8 @@ static int SK_THISCALL h_DoActionForObjects(void* self, void* vec, int action, v
     void** b = vec ? F<void**>(vec, 0) : nullptr;
     void** e = vec ? F<void**>(vec, 4) : nullptr;
     for (void** it = b; it && it < e; ++it) {
+        if (!*it) // BUG-1882: guard null spatial object before -0xC0 pointer arithmetic
+            continue;
         if (GEntry* g = gm_of((uint8_t*)*it - 0xC0))
             ids.push_back(g->id);
     }
@@ -3302,6 +3310,37 @@ static uint32_t SK_THISCALL h_ShowEvent(void* self, uint32_t inst, uint32_t grp,
     return ret;
 }
 
+// BUG-1882: Totem_AddSegment (0x00C8DDA0, ret 8) writes the new segment model into slot <pieces> of the
+// totem's model vector (+0x108/+0x10C, 5 slots) without a bounds check; a 6th piece corrupts past the vector
+// and crashes in Graphics::Model::Release. Skip adding another segment once the totem is full.
+static bool g_totem_full_fix = true;
+COOP_FIX("tribe.totem_full", "BUG-1882", g_totem_full_fix,
+         "tribe: skip adding a totem segment when all model slots are already full");
+static uint32_t g_totem_guarded;
+using AddSegment_t = void(SK_THISCALL*)(void*, int, const void*);
+static AddSegment_t o_AddSegment;
+static void SK_THISCALL h_AddSegment(void* totem, int kind, const void* color)
+{
+    if (g_totem_full_fix && totem && skg::readable((const uint8_t*)totem + 0x108, 0x20)) {
+        const uintptr_t p_beg = F<uintptr_t>(totem, 0x11C);
+        const uintptr_t p_end = F<uintptr_t>(totem, 0x120);
+        const uintptr_t s_beg = F<uintptr_t>(totem, 0x108);
+        const uintptr_t s_end = F<uintptr_t>(totem, 0x10C);
+        if (p_end >= p_beg && s_end >= s_beg) {
+            const uintptr_t pieces = (p_end - p_beg) / 4;
+            const uintptr_t slots = (s_end - s_beg) / 4;
+            if (slots > 0 && slots < 64 && pieces >= slots) {
+                if (g_totem_guarded++ < 8)
+                    H->log(M, SK_WARN,
+                           "tribe: totem %p is full (%u pieces, %u slots): skipping extra segment (BUG-1882)",
+                           totem, (unsigned)pieces, (unsigned)slots);
+                return;
+            }
+        }
+    }
+    o_AddSegment(totem, kind, color);
+}
+
 bool init(const SkHost* host, SkMod* mod, Ctx ctx)
 {
     H = host;
@@ -3356,6 +3395,8 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     }
     H->hook_create(M, (void*)a_GetPlayerTribe, (void*)h_GetPlayerTribe, (void**)&o_GetPlayerTribe);
     H->hook_create(M, (void*)a_BTTick, (void*)h_BTTick, (void**)&o_BTTick);
+    if (uintptr_t a = H->sym("SporeCoop::Totem_AddSegment")) // BUG-1882
+        H->hook_create(M, (void*)a, (void*)h_AddSegment, (void**)&o_AddSegment);
     H->hook_create(M, (void*)a_SetSelected, (void*)h_SetSelected, (void**)&o_SetSelected);
     H->hook_create(M, (void*)a_DoActionForObjects, (void*)h_DoActionForObjects, (void**)&o_DoActionForObjects);
     H->hook_create(M, (void*)a_WalkSelected, (void*)h_WalkSelected, (void**)&o_WalkSelected);

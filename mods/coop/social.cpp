@@ -3092,11 +3092,16 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         if (mine && ok && own && dna > 0.f)
             own_progress::take_gain(dna, "friend");
         bool recruited_mine = mine && ok && dna == 0.f && npc::pack_owner_of(id) == C.sess->my_id();
+        if (mine && !ok)
+            H->log(M, SK_INFO, "social: host ended social game with npc %u (%s)", id,
+                   anim == kFailAnim ? "meter not full at end of prompts" : "refused");
         if (mine && C.feed)
             C.feed(recruited_mine ? i18n::tr("Recruited into your pack!")
                    : ok ? i18n::tr("Impressed! +") + std::to_string((int)(dna + 0.5f)) +
                               i18n::tr(own ? " DNA" : " DNA for the pack")
-                        : i18n::tr("It does not want to socialize now"));
+                   : anim == kFailAnim
+                       ? i18n::tr("It lost interest: copy the move it shows with the same ability")
+                       : i18n::tr("It does not want to socialize now"));
         if (mine && id == meter_target_npc())
             meter_task(ok ? 2 : 3, id, 0, 1, !recruited_mine); // BUG-1652 / BUG-1712 (CRE-16) / BUG-1841
         if (mine && g_engaged == id)

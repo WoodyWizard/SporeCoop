@@ -9,6 +9,7 @@
 #include "i18n.h"
 #include "lineage_cells.h"
 #include "own_progress.h"
+#include "rivals.h"
 #include "savestrip.h"
 #include "share_logic.h"
 #include "space_ext.h"
@@ -2419,9 +2420,11 @@ static void apply(uint8_t owner, Kind k, uint32_t id, const std::vector<uint8_t>
             dbpf::metadata_names(r.data, author, name);
         }
     // BUG-0508: a guest that played the host's previous creation as the world's species follows it
+    // BUG-1883: skip Cell in-place follow when own_progress or Cell Rivals is active (preserve shared-DNA/host mode)
     bool follow = false;
-    if (g_follow_fix && owner == 0 && k != kUfo && C.sess && C.sess->role() == net::Role::Client && ap.orig.instance &&
-        b.key.instance && !(b.key == ap.orig) && g_opts[k].empty() && !g_chosen[k]) {
+    const bool cell_own_skip = k == kCell && (own_progress::active() || rivals::active_in_mode(modes::kCell));
+    if (g_follow_fix && !cell_own_skip && owner == 0 && k != kUfo && C.sess && C.sess->role() == net::Role::Client &&
+        ap.orig.instance && b.key.instance && !(b.key == ap.orig) && g_opts[k].empty() && !g_chosen[k]) {
         Key before = mine(k).key;
         if (!before.instance)
             before = g_seen_own[k];

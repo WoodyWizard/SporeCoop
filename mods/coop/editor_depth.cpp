@@ -29,6 +29,10 @@ static bool g_depth_cube_fix = true;
 COOP_FIX("editor.depth_cube", "BUG-0871", g_depth_cube_fix,
          "editor: draw the Creature editor depth handle as a lit 3D cube on the overlay");
 
+static bool g_depth_axis_fix = true;
+COOP_FIX("editor.depth_axis", "BUG-1884", g_depth_axis_fix,
+         "editor: depth cube projects a 0.05-unit axis and falls back to vertical drag when facing the camera");
+
 // Verified EP1 SporeApp.exe (dc04aee5) offsets & constants
 constexpr uint32_t kCreatureEditorModelType = 0x9EA3031Au;
 constexpr int kEditorModeBuild = 0;
@@ -76,7 +80,8 @@ struct ActiveHandle {
     float screen_y = 0.0f;
     float axis_dx = 0.0f;
     float axis_dy = 0.0f;
-    float axis_world_step = 0.25f;
+    float axis_world_step = kAxisWorldStep;
+    bool axis_fallback = false;
     float hit_radius = 14.0f;
     bool projected = false;
 };
@@ -91,12 +96,14 @@ static float g_drag_start_my = 0.0f;
 static float g_drag_start_offset = 0.0f;
 static float g_drag_axis_dx = 0.0f;
 static float g_drag_axis_dy = 0.0f;
-static float g_drag_world_step = 0.25f;
+static float g_drag_world_step = kAxisWorldStep;
 static Vec3 g_drag_normal{};
 static DepthLimits g_drag_limits{};
 static void* g_drag_rigblock = nullptr;
+static float g_cube_ppu = 0.0f; // BUG-1884: cube screen pixels per world unit for vertical fallback scaling
 static unsigned g_commits = 0;
 static unsigned g_cube_draws = 0;
+static unsigned g_axis_fallbacks = 0;
 
 static void cancel_drag()
 {
@@ -323,28 +330,60 @@ static void refresh_handle()
     float sc_h[2] = {}, sc_p[2] = {}, sc_step[2] = {};
     float wp[3] = {pos.x, pos.y, pos.z};
     float wh[3] = {g_cur.handle_pos.x, g_cur.handle_pos.y, g_cur.handle_pos.z};
-    Vec3 step_pt = pos + norm * 0.25f;
-    float ws[3] = {step_pt.x, step_pt.y, step_pt.z};
-    if (H && H->world_to_screen(wh, sc_h) && H->world_to_screen(wp, sc_p)) {
-        g_cur.projected = true;
-        g_cur.screen_x = sc_h[0];
-        g_cur.screen_y = sc_h[1];
-        if (H->world_to_screen(ws, sc_step)) {
-            g_cur.axis_dx = sc_step[0] - sc_p[0];
-            g_cur.axis_dy = sc_step[1] - sc_p[1];
-            g_cur.axis_world_step = 0.25f;
+    if (g_depth_axis_fix) {
+        // BUG-1884 (Pandize BUG-9145): project a short 0.05-unit step along the normal and fall back to
+        // vertical drag (up = out, down = in, scaled by cube screen size) when the projected axis is < 3 px.
+        if (H && H->world_to_screen(wh, sc_h)) {
+            g_cur.projected = true;
+            g_cur.screen_x = sc_h[0];
+            g_cur.screen_y = sc_h[1];
+            Vec3 step_origin = pos;
+            bool p_ok = H->world_to_screen(wp, sc_p) && std::isfinite(sc_p[0]) && std::isfinite(sc_p[1]);
+            if (!p_ok) {
+                step_origin = g_cur.handle_pos;
+                sc_p[0] = sc_h[0];
+                sc_p[1] = sc_h[1];
+            }
+            Vec3 step_pt = step_origin + norm * kAxisWorldStep;
+            float ws[3] = {step_pt.x, step_pt.y, step_pt.z};
+            bool s_ok = H->world_to_screen(ws, sc_step) && std::isfinite(sc_step[0]) && std::isfinite(sc_step[1]);
+            DragAxis ax = compute_drag_axis(sc_p[0], sc_p[1], sc_step[0], sc_step[1], s_ok, g_cube_ppu, kAxisWorldStep);
+            g_cur.axis_dx = ax.dx_px;
+            g_cur.axis_dy = ax.dy_px;
+            g_cur.axis_world_step = ax.world_step;
+            g_cur.axis_fallback = ax.fallback;
+            float mx = *(float*)((uint8_t*)ed + 0x28);
+            float my = *(float*)((uint8_t*)ed + 0x2C);
+            float dx = mx - g_cur.screen_x;
+            float dy = my - g_cur.screen_y;
+            g_hovered = (dx * dx + dy * dy) <= (g_cur.hit_radius * g_cur.hit_radius);
         } else {
-            g_cur.axis_dx = sc_h[0] - sc_p[0];
-            g_cur.axis_dy = sc_h[1] - sc_p[1];
-            g_cur.axis_world_step = handle_world_offset(g_cur.scale);
+            g_hovered = false;
         }
-        float mx = *(float*)((uint8_t*)ed + 0x28);
-        float my = *(float*)((uint8_t*)ed + 0x2C);
-        float dx = mx - g_cur.screen_x;
-        float dy = my - g_cur.screen_y;
-        g_hovered = (dx * dx + dy * dy) <= (g_cur.hit_radius * g_cur.hit_radius);
     } else {
-        g_hovered = false;
+        Vec3 step_pt = pos + norm * 0.25f;
+        float ws[3] = {step_pt.x, step_pt.y, step_pt.z};
+        if (H && H->world_to_screen(wh, sc_h) && H->world_to_screen(wp, sc_p)) {
+            g_cur.projected = true;
+            g_cur.screen_x = sc_h[0];
+            g_cur.screen_y = sc_h[1];
+            if (H->world_to_screen(ws, sc_step)) {
+                g_cur.axis_dx = sc_step[0] - sc_p[0];
+                g_cur.axis_dy = sc_step[1] - sc_p[1];
+                g_cur.axis_world_step = 0.25f;
+            } else {
+                g_cur.axis_dx = sc_h[0] - sc_p[0];
+                g_cur.axis_dy = sc_h[1] - sc_p[1];
+                g_cur.axis_world_step = handle_world_offset(g_cur.scale);
+            }
+            float mx = *(float*)((uint8_t*)ed + 0x28);
+            float my = *(float*)((uint8_t*)ed + 0x2C);
+            float dx = mx - g_cur.screen_x;
+            float dy = my - g_cur.screen_y;
+            g_hovered = (dx * dx + dy * dy) <= (g_cur.hit_radius * g_cur.hit_radius);
+        } else {
+            g_hovered = false;
+        }
     }
 
     if (g_dragging && g_drag_rigblock != sel)
@@ -374,6 +413,8 @@ static bool SK_THISCALL h_OnMouseDown(void* ed, int button, float mx, float my, 
             g_drag_axis_dx = g_cur.axis_dx;
             g_drag_axis_dy = g_cur.axis_dy;
             g_drag_world_step = g_cur.axis_world_step;
+            if (g_cur.axis_fallback)
+                g_axis_fallbacks++;
             g_drag_normal = g_cur.normal;
             g_drag_limits = g_cur.limits;
             return true; // swallow so the part stays selected
@@ -508,6 +549,8 @@ void draw()
     }
     float span = std::max(max_x - min_x, max_y - min_y);
     g_cur.hit_radius = std::clamp(span * 0.65f + 6.0f, 12.0f, 36.0f);
+    if (std::isfinite(span) && span > 1.0f && half > 1e-4f)
+        g_cube_ppu = span / (2.0f * half);
 
     Vec3 light_dir = normalize_or({0.45f, 0.75f, 0.48f}, {0.0f, 1.0f, 0.0f});
     for (int f = 0; f < 6; ++f) {
@@ -532,6 +575,7 @@ void shutdown()
     cancel_drag();
     g_tracker.reset();
     g_cur = ActiveHandle{};
+    g_cube_ppu = 0.0f;
 }
 
 std::string debug(const std::vector<std::string>& args)
@@ -654,15 +698,16 @@ std::string debug(const std::vector<std::string>& args)
     }
     char buf[512];
     snprintf(buf, sizeof(buf),
-             "editor_depth: fix=%d cube=%d visible=%d editor=%d mode=%d model_type=0x%08X part=%08X "
+             "editor_depth: fix=%d cube=%d axis_fix=%d visible=%d editor=%d mode=%d model_type=0x%08X part=%08X "
              "pos=(%.4f,%.4f,%.4f) model_pos=(%.4f,%.4f,%.4f) normal=(%.4f,%.4f,%.4f) "
              "twin=%d twin_pos=(%.4f,%.4f,%.4f) offset=%.4f min=%.4f max=%.4f "
-             "handle_screen=%d(%.1f,%.1f) axis_screen=(%.1f,%.1f) dragging=%d commits=%u draws=%u",
-             (int)g_depth_fix, (int)g_depth_cube_fix, (int)g_cur.visible, (int)(ed != nullptr), emode, mtype,
-             g_cur.part_inst, g_cur.part_pos.x, g_cur.part_pos.y, g_cur.part_pos.z, mp.x, mp.y, mp.z, g_cur.normal.x,
-             g_cur.normal.y, g_cur.normal.z, (int)(g_cur.twin != nullptr), tp.x, tp.y, tp.z, g_tracker.offset,
-             g_cur.limits.min_offset, g_cur.limits.max_offset, (int)g_cur.projected, g_cur.screen_x, g_cur.screen_y,
-             g_cur.axis_dx, g_cur.axis_dy, (int)g_dragging, g_commits, g_cube_draws);
+             "handle_screen=%d(%.1f,%.1f) axis_screen=(%.1f,%.1f) fallback=%d/%u ppu=%.1f dragging=%d commits=%u draws=%u",
+             (int)g_depth_fix, (int)g_depth_cube_fix, (int)g_depth_axis_fix, (int)g_cur.visible, (int)(ed != nullptr),
+             emode, mtype, g_cur.part_inst, g_cur.part_pos.x, g_cur.part_pos.y, g_cur.part_pos.z, mp.x, mp.y, mp.z,
+             g_cur.normal.x, g_cur.normal.y, g_cur.normal.z, (int)(g_cur.twin != nullptr), tp.x, tp.y, tp.z,
+             g_tracker.offset, g_cur.limits.min_offset, g_cur.limits.max_offset, (int)g_cur.projected, g_cur.screen_x,
+             g_cur.screen_y, g_cur.axis_dx, g_cur.axis_dy, (int)g_cur.axis_fallback, g_axis_fallbacks, g_cube_ppu,
+             (int)g_dragging, g_commits, g_cube_draws);
     return buf;
 }
 

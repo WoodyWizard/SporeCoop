@@ -567,8 +567,11 @@ bool guest_knocked_out(uint32_t from);
 uint8_t* puppet_cell(int id);
 // where our cell goes next to the others: *at (and the anchor's distance in *dist); false: nobody to go to.
 // helper: the anchor must be able to help (a respawn: not knocked out). old_dx / old_dy: the old offset.
-bool spawn_spot(net::Vec3* at, float* dist, bool helper, float old_dx, float old_dy)
+// anchor_name (optional, BUG-1883): receives the display name of the anchor actually chosen (host or nearest partner).
+static bool spawn_spot_named(net::Vec3* at, float* dist, bool helper, float old_dx, float old_dy, std::string* anchor_name)
 {
+    if (anchor_name)
+        anchor_name->clear();
     uint8_t* a = avatar();
     uint8_t* hc = g_fix_spawn_slots && is_guest() && C.sess ? puppet_cell(0) : nullptr;
     bool host_helper_ok = true;
@@ -589,16 +592,27 @@ bool spawn_spot(net::Vec3* at, float* dist, bool helper, float old_dx, float old
         if (dist)
             *dist = net::dist(pos_of(a), h);
         g_spawn_slot = C.sess->my_id();
+        if (anchor_name) {
+            std::string hn = C.sess->name_of(0);
+            *anchor_name = hn.empty() ? std::string(i18n::tr("the host")) : hn;
+        }
         return true;
     }
     if (g_fix_spawn_slots && is_guest() && !helper)
         return false; // a load: wait for the host's cell (not to the cell of another guest)
     net::Vec3 p;
-    if (nearest_partner(1e9f, &p, dist, helper).empty())
+    std::string who = nearest_partner(1e9f, &p, dist, helper);
+    if (who.empty())
         return false;
     *at = {p.x + old_dx, p.y + old_dy, 0.f};
     g_spawn_slot = -1;
+    if (anchor_name)
+        *anchor_name = std::move(who);
     return true;
+}
+bool spawn_spot(net::Vec3* at, float* dist, bool helper, float old_dx, float old_dy)
+{
+    return spawn_spot_named(at, dist, helper, old_dx, old_dy, nullptr);
 }
 // BUG-0792: another player's cell (as we draw it) within `r` of ours
 bool crowded(uint8_t* a, float r)
@@ -817,9 +831,11 @@ static void downed_tick(uint8_t* a, double now, double dt)
     }
     // nobody came: respawn next to the partner, small again
     net::Vec3 at = down_pos();
-    std::string partner = nearest_partner(1e9f, nullptr, nullptr, true);
-    if (!spawn_spot(&at, nullptr, true, 2.f, 1.f)) // BUG-0792: our own slot around the host
+    std::string partner;
+    if (!spawn_spot_named(&at, nullptr, true, 2.f, 1.f, &partner)) { // BUG-0792 / BUG-1883: match notice to actual anchor
         at = down_pos();
+        partner.clear();
+    }
     stop_at(a, at);
     F<uint8_t>(a, 0x04) = 1; // idle
     F<int>(a, kHp) = cell_logic::kKoRespawnHp; // BUG-1807 (GD-04): timeout respawn at half HP (3) instead of full 6

@@ -1,18 +1,19 @@
-// Wider third-person FOV in Creature and Galactic Adventures (BUG-0866).
+// Wider third-person FOV in Creature and Galactic Adventures (BUG-0866, BUG-1884).
 //
-// Hooks App::cViewer::BeginUpdate, EndUpdate, and GetCameraToPoint:
-// - In BeginUpdate, when mode is Creature or Scenario, the active camera is the follow camera
-//   (0xB03AF999), and step > 0, widens camera+0x5C/+0x60 via cViewer::SetViewWindow (keeping
-//   aspect ratio) and saves the stock view window.
-// - In EndUpdate, restores the stock view window so native zoom/camera logic between draws
-//   continues to operate on the stock lens.
-// - In GetCameraToPoint, recomputes the world picking ray using the widened view window so
-//   world clicks (targeting, mating, interacting) match what was drawn on screen.
+// Primary path (`creature.fov_update` ON, BUG-1884 / Pandize BUG-9130):
+// - Shares a single App::cCameraManager::Update (0x007C6440) hook with test_view.cpp.
+// - Right before Update, restores saved base_x/base_y only when Camera+0x5C/+0x60 still equals
+//   applied_x/applied_y so Spore's native zoom and follow math never see the widened lens or compound.
+// - Right after Update, widens Camera+0x5C/+0x60 via cViewer::SetViewWindow (keeping aspect ratio)
+//   so the widened projection stays live across culling, rendering, and native GetCameraToPoint rays.
+// Legacy path (`creature.fov_update` OFF):
+// - Draw-scoped BeginUpdate/EndUpdate + manual GetCameraToPoint ray recomputation (BUG-0866).
 #include "fov.h"
 #include "fov_logic.h"
 
 #include <windows.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -20,6 +21,7 @@
 #include "i18n.h"
 #include "mouse.h"
 #include "sporekit_game.hpp"
+#include "test_view.h"
 
 namespace fov {
 
@@ -33,6 +35,9 @@ COOP_FIX("camera.fov", "BUG-0866", g_fov_fix,
 static bool g_fov_pick_fix = true;
 COOP_FIX("camera.fov_pick", "BUG-0866", g_fov_pick_fix,
          "camera: cViewer::GetCameraToPoint recomputes the picking ray for the widened third-person FOV");
+static bool g_fov_update_fix = true;
+COOP_FIX("creature.fov_update", "BUG-1884", g_fov_update_fix,
+         "creature: apply widened FOV right after cCameraManager::Update so the drawn frame actually widens");
 
 using BeginUpdate_t = bool(SK_THISCALL*)(void* viewer);
 using EndUpdate_t = int(SK_THISCALL*)(void* viewer);
@@ -52,10 +57,18 @@ static int g_step = 0;
 static int g_wheel_rem = 0;
 static uint32_t g_last_mode = 0;
 
-// Active draw-pass state (BeginUpdate -> EndUpdate)
+// Active draw-pass state (legacy BeginUpdate -> EndUpdate path when creature.fov_update is off)
 static bool g_wide_applied = false;
 static void* g_wide_viewer = nullptr;
 static fov_logic::ViewWindow g_saved_vw{};
+
+// Active Update-scoped state (BUG-1884: widened right after cCameraManager::Update, restored before next Update)
+struct UpdateApplied {
+    void* viewer = nullptr;
+    fov_logic::ViewWindow base{};
+    fov_logic::ViewWindow applied{};
+};
+static UpdateApplied g_upd_applied{};
 
 // Last observed live values (for diagnostics and lab verification)
 static fov_logic::ViewWindow g_last_draw_vw{};
@@ -87,15 +100,25 @@ static void* main_viewer()
     return skg::vcall<void*>(mm, 0x58 / 4); // GetViewer
 }
 
-static uint32_t active_camera_id()
+static void* active_camera_manager()
 {
-    if (!a_GetCamMgr || !a_GetActiveCamID)
-        return 0;
+    if (!a_GetCamMgr)
+        return nullptr;
     void* mm = game_mode_mgr();
     if (!mm)
-        return 0;
+        return nullptr;
     void* cm = skg::thiscall<void*>(a_GetCamMgr, mm);
     if (!cm || !skg::readable(cm, 4) || !skg::readable(*(void**)cm, 0x5C))
+        return nullptr;
+    return cm;
+}
+
+static uint32_t active_camera_id()
+{
+    if (!a_GetActiveCamID)
+        return 0;
+    void* cm = active_camera_manager();
+    if (!cm)
         return 0;
     return skg::thiscall<uint32_t>(a_GetActiveCamID, cm);
 }
@@ -132,8 +155,75 @@ static void restore_view_window(void* viewer, fov_logic::ViewWindow vw)
         skg::thiscall<void>(a_SetViewWindow, viewer, vw.x, vw.y);
 }
 
+static void unapply_update_lens()
+{
+    if (!g_upd_applied.viewer)
+        return;
+    void* viewer = g_upd_applied.viewer;
+    if (uint8_t* cam = perspective_camera(viewer)) {
+        float cx = *(float*)(cam + 0x5C);
+        float cy = *(float*)(cam + 0x60);
+        if (cx == g_upd_applied.applied.x && cy == g_upd_applied.applied.y)
+            restore_view_window(viewer, g_upd_applied.base);
+    }
+    g_upd_applied = {};
+}
+
+void restore_now() { unapply_update_lens(); }
+
+void before_camera_update(void* mgr)
+{
+    if (!g_hooked)
+        return;
+    if (!g_fov_update_fix) {
+        unapply_update_lens();
+        return;
+    }
+    if (!mgr || mgr != active_camera_manager())
+        return;
+    // Restore exact stock view window right before Spore updates the camera so zoom/follow math stays native.
+    unapply_update_lens();
+}
+
+void after_camera_update(void* mgr)
+{
+    if (!g_hooked || !g_fov_update_fix)
+        return;
+    if (!mgr || mgr != active_camera_manager())
+        return;
+    if (testview::overriding_fov())
+        return;
+    void* viewer = main_viewer();
+    if (!follow_camera_ready(viewer) || !a_SetViewWindow)
+        return;
+    uint8_t* cam = perspective_camera(viewer);
+    if (!cam)
+        return;
+    fov_logic::ViewWindow stock{*(float*)(cam + 0x5C), *(float*)(cam + 0x60)};
+    if (!(stock.x > 0.f) || !(stock.y > 0.f) || !std::isfinite(stock.x) || !std::isfinite(stock.y))
+        return;
+    fov_logic::ViewWindow wide = fov_logic::widen_view_window(stock, g_step);
+    if (wide.x > stock.x && wide.y > stock.y) {
+        skg::thiscall<void>(a_SetViewWindow, viewer, wide.x, wide.y);
+        fov_logic::ViewWindow actual{*(float*)(cam + 0x5C), *(float*)(cam + 0x60)};
+        g_upd_applied = {viewer, stock, actual};
+        g_last_draw_vw = actual;
+        g_applied_draws++;
+    }
+}
+
 static bool SK_THISCALL h_BeginUpdate(void* self)
 {
+    if (g_fov_update_fix) {
+        // BUG-1884: lens is applied right after cCameraManager::Update; clean up any stale draw-scoped state.
+        if (g_wide_applied) {
+            if (g_wide_viewer == self)
+                restore_view_window(g_wide_viewer, g_saved_vw);
+            g_wide_applied = false;
+            g_wide_viewer = nullptr;
+        }
+        return o_BeginUpdate(self);
+    }
     // Guard against an earlier BeginUpdate that unwound past EndUpdate
     if (g_wide_applied) {
         if (g_wide_viewer == self)
@@ -185,8 +275,9 @@ static bool SK_THISCALL h_GetCameraToPoint(void* self, float x, float y, float* 
         return ok;
     if (!g_fov_pick_fix || !follow_camera_ready(self))
         return ok;
-    // If called inside BeginUpdate..EndUpdate, the viewer already holds the wide projection
-    if (g_wide_applied && self == g_wide_viewer)
+    // If the viewer already holds the widened projection (Update-scoped BUG-1884 or legacy BeginUpdate..EndUpdate),
+    // native GetCameraToPoint already cast the ray through the widened view window.
+    if ((g_fov_update_fix && g_upd_applied.viewer == self) || (g_wide_applied && self == g_wide_viewer))
         return ok;
     uint8_t* cam = perspective_camera(self);
     if (!cam)
@@ -258,6 +349,7 @@ void init(const SkHost* host, SkMod* mod, std::function<void(const std::string&)
     g_wheel_rem = 0;
     g_wide_applied = false;
     g_wide_viewer = nullptr;
+    g_upd_applied = {};
     g_last_draw_vw = {};
     g_applied_draws = 0;
     g_picked_rays = 0;
@@ -278,8 +370,9 @@ void init(const SkHost* host, SkMod* mod, std::function<void(const std::string&)
     int r1 = H->hook_create(M, (void*)a_begin, (void*)&h_BeginUpdate, (void**)&o_BeginUpdate);
     int r2 = H->hook_create(M, (void*)a_end, (void*)&h_EndUpdate, (void**)&o_EndUpdate);
     int r3 = H->hook_create(M, (void*)a_pick, (void*)&h_GetCameraToPoint, (void**)&o_GetCameraToPoint);
-    if (r1 != 0 || r2 != 0 || r3 != 0) {
-        H->log(M, SK_WARN, "fov: hook_create failed (%d/%d/%d)", r1, r2, r3);
+    bool r4 = testview::ensure_camera_update_hook(H, M);
+    if (r1 != 0 || r2 != 0 || r3 != 0 || !r4) {
+        H->log(M, SK_WARN, "fov: hook_create failed (%d/%d/%d/cam=%d)", r1, r2, r3, (int)r4);
         return;
     }
     g_hooked = true;
@@ -297,6 +390,7 @@ void tick(uint32_t mode)
             g_step = 0;
             g_wheel_rem = 0;
             g_last_draw_vw = {};
+            unapply_update_lens();
         }
     }
 }
@@ -304,6 +398,7 @@ void tick(uint32_t mode)
 void shutdown()
 {
     mouse::set_wheel_handler(nullptr);
+    unapply_update_lens();
     if (g_wide_applied && g_wide_viewer) {
         restore_view_window(g_wide_viewer, g_saved_vw);
         g_wide_applied = false;
@@ -320,8 +415,10 @@ int set_step(int s)
     if (s != g_step) {
         g_step = s;
         g_wheel_rem = 0;
-        if (g_step == 0)
+        if (g_step == 0) {
             g_last_draw_vw = {};
+            unapply_update_lens();
+        }
         if (H && M)
             H->log(M, SK_INFO, "fov: step %d (+%.0f deg)", g_step, fov_logic::extra_deg(g_step));
         notify_step(g_step);
@@ -369,6 +466,10 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
     uint8_t* cam = perspective_camera(v);
     float stock_x = cam ? *(float*)(cam + 0x5C) : 0.f;
     float stock_y = cam ? *(float*)(cam + 0x60) : 0.f;
+    if (g_upd_applied.viewer == v && cam && stock_x == g_upd_applied.applied.x && stock_y == g_upd_applied.applied.y) {
+        stock_x = g_upd_applied.base.x;
+        stock_y = g_upd_applied.base.y;
+    }
     uint16_t vpx = cam ? *(uint16_t*)(cam + 0x78) : 0;
     uint16_t vpy = cam ? *(uint16_t*)(cam + 0x7C) : 0;
     uint16_t vpw = cam ? *(uint16_t*)(cam + 0x80) : 0;
@@ -376,12 +477,12 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
     uint32_t mode = current_mode_id();
     uint32_t cid = active_camera_id();
     H->out_printf(out,
-                  "fov hooked=%d step=%d extra=%.0fdeg active=%d mode=0x%08X cam=0x%08X fix=%d pick_fix=%d "
+                  "fov hooked=%d step=%d extra=%.0fdeg active=%d mode=0x%08X cam=0x%08X fix=%d pick_fix=%d update_fix=%d "
                   "stock=(%.4f %.4f) draw=(%.4f %.4f) vp=(%u %u %u %u) applied=%u picked=%u wheel=%u",
                   g_hooked ? 1 : 0, g_step, fov_logic::extra_deg(g_step), active_now() ? 1 : 0, mode, cid,
-                  g_fov_fix ? 1 : 0, g_fov_pick_fix ? 1 : 0, stock_x, stock_y, g_last_draw_vw.x, g_last_draw_vw.y,
-                  (unsigned)vpx, (unsigned)vpy, (unsigned)vpw, (unsigned)vph, g_applied_draws, g_picked_rays,
-                  g_wheel_steps);
+                  g_fov_fix ? 1 : 0, g_fov_pick_fix ? 1 : 0, g_fov_update_fix ? 1 : 0, stock_x, stock_y,
+                  g_last_draw_vw.x, g_last_draw_vw.y, (unsigned)vpx, (unsigned)vpy, (unsigned)vpw, (unsigned)vph,
+                  g_applied_draws, g_picked_rays, g_wheel_steps);
     return 0;
 }
 

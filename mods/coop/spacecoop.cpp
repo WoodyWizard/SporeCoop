@@ -6313,6 +6313,10 @@ std::string debug(const std::vector<std::string>& a)
         return b;
     }
     if (a[0] == "land") { // tests: land on the active planet (the landing of Respawn)
+        // BUG-1881: Space_GetCurrentContext AVs outside Space; also require ship arrival (+0x74C) and
+        // CanLandOnActivePlanet so neither coop.space land nor Armada Land crashes in GetHeight on gas giants.
+        if (!in_space())
+            return "not in Space";
         uintptr_t f = H->sym("SporeCoop::cAppModeSpace_LandOnActivePlanet");
         void* mode = a_ModeSpace ? *(void**)a_ModeSpace : nullptr;
         if (!f || !mode || cdecl_call<int>(a_Context) != 1)
@@ -6320,10 +6324,15 @@ std::string debug(const std::vector<std::string>& a)
         if (!cdecl_call<void*>(a_ActivePlanet) || !u || F<uint32_t>(u, kCinematic) || cinematic_playing() ||
             F<int>(u, kState) == 2)
             return "no active planet / the ship is not flying";
+        static uintptr_t can_land = H->sym("SporeCoop::cSimulatorPlayerUFO_CanLandOnActivePlanet");
+        if (!skg::readable(u, 0x74D) || F<uint8_t>(u, 0x74C) == 0 || (can_land && !thiscall<bool>(can_land, u)))
+            return "cannot land here now (the ship is still flying there, or the planet cannot be landed on)";
         thiscall<void>(f, mode);
         return "landing";
     }
     if (a[0] == "takeoff") { // tests: planet -> system view (the jump's first step, as a zoom out does)
+        if (!in_space()) // BUG-1881: Space_GetCurrentContext AVs outside Space
+            return "not in Space";
         void* mode = a_ModeSpace ? *(void**)a_ModeSpace : nullptr;
         if (!mode || !a_LeavePlanet || cdecl_call<int>(a_Context) != 0)
             return "not on a planet";

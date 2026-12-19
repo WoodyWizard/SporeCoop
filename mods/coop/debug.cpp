@@ -1013,7 +1013,10 @@ int c_w2s(void*, int, const char* const*, SkOut* out)
         return 1;
     }
     Vector3 o{}, d{};
-    thiscall<bool>(H->sym("App::cViewer::GetCameraToPoint"), viewer, sc[0], sc[1], &o, &d);
+    if (!thiscall<bool>(H->sym("App::cViewer::GetCameraToPoint"), viewer, sc[0], sc[1], &o, &d)) {
+        SAY("GetCameraToPoint failed\n");
+        return 1;
+    }
     float vx = p.x - o.x, vy = p.y - o.y, vz = p.z - o.z;
     float t = vx * d.x + vy * d.y + vz * d.z;
     float cx = o.x + d.x * t - p.x, cy = o.y + d.y * t - p.y, cz = o.z + d.z * t - p.z;
@@ -1025,9 +1028,14 @@ int c_w2s(void*, int, const char* const*, SkOut* out)
 namespace {
 int c_dna(void*, int argc, const char* const* argv, SkOut* out)
 {
-    if (argc > 2 && (!strcmp(argv[1], "add") || !strcmp(argv[1], "gain")) &&
-        !need_syms(out, {"Simulator::cCreatureGameData::AddEvolutionPoints"}))
-        return 1;
+    if (argc > 2 && (!strcmp(argv[1], "add") || !strcmp(argv[1], "gain"))) {
+        if (!game::in_creature_stage()) { // BUG-1878: AddEvolutionPoints AVs outside Creature stage (e.g. Cell)
+            SAY("coop.dna %s: Creature stage only (in Cell stage use coop.pool food <n>)\n", argv[1]);
+            return 1;
+        }
+        if (!need_syms(out, {"Simulator::cCreatureGameData::AddEvolutionPoints"}))
+            return 1;
+    }
     if (argc > 2 && !strcmp(argv[1], "add")) {
         // simulate a gain as the game would report it (goes through the coop hook), exactly N: test
         // setups (not scaled by the party's pace, BUG-0510; RAII guard BUG-1762)

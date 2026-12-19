@@ -79,6 +79,10 @@ static bool g_play_full_fix = true;
 COOP_FIX("adventure.play_full", "BUG-1653 BUG-1670", g_play_full_fix,
          "adventure: sync delta goals, UncreditGoal, destructible props/powerups/gates/vehicles, captain abilities/socials/posse, poison DoT, pause/speed, and guest respawn");
 
+static bool g_target_party_captains_fix = true;
+COOP_FIX("adventure.target_party_captains", "BUG-1880", g_target_party_captains_fix,
+         "adventure: match living partner captain puppets for authored player-team behavior targets on the run leader");
+
 // ---------------- Constants & Game Layout ----------------
 constexpr uint32_t kCreatureNoun = 0x018EB45Eu;
 constexpr uint32_t kBuildingNoun = 0x070703B3u;
@@ -120,6 +124,8 @@ typedef uint32_t(SK_THISCALL* CreatureSocialSuccess_t)(void* session, void* npc,
 typedef bool(SK_THISCALL* PosseAddMember_t)(void* posse, void* creature);
 typedef void(SK_THISCALL* OnLoseAlly_t)(void* play, void* creature);
 typedef void(SK_THISCALL* SetSpeed_t)(void* tm, int speed_idx);
+typedef bool(SK_CDECL* MatchesBehaviorTarget_t)(void* candidate, const void* target);
+typedef void(SK_CDECL* ExplosionDelayExpiry_t)(void* timer);
 
 static CreditGoal_t o_CreditGoal;
 static UncreditGoal_t o_UncreditGoal;
@@ -137,6 +143,9 @@ static CreatureSocialSuccess_t o_CreatureSocialSuccess;
 static PosseAddMember_t o_PosseAddMember;
 static OnLoseAlly_t o_OnLoseAlly;
 static SetSpeed_t o_SetSpeed;
+static MatchesBehaviorTarget_t o_MatchesBehaviorTarget;
+static ExplosionDelayExpiry_t o_ExplosionDelayExpiry;
+static uintptr_t g_match_ret[4] = {};
 static uintptr_t a_JumpToAct;
 static uintptr_t a_CompleteAct;
 static uintptr_t a_GetNumActs;
@@ -153,6 +162,8 @@ static uintptr_t a_OpenGate;
 static uintptr_t a_ApplyImpulse;
 static uintptr_t a_CreatureStun;
 static uintptr_t a_OnBefriend;
+static uintptr_t a_SpeciesRelMgrGet;
+static uintptr_t a_SpeciesRelApplyEvent;
 static uintptr_t a_PosseGet;
 static uintptr_t a_PosseRemove;
 static uintptr_t a_OnAlly;
@@ -161,6 +172,7 @@ static uintptr_t a_TimeManagerPause;
 static uintptr_t a_TimeManagerResume;
 static uintptr_t a_TimeManagerPauseCount;
 static uint32_t g_lose_ally_calls = 0;
+static bool g_scenario_tearing_down = false;
 
 static bool g_adv_applying = false;
 CALL_GUARD("adventure.applying", g_adv_applying);
@@ -347,6 +359,7 @@ static uint32_t g_actor_batches_tx = 0, g_actor_batches_rx = 0;
 static uint32_t g_uncredits_sent = 0, g_uncredits_applied = 0;
 static uint32_t g_props_tx = 0, g_props_rx = 0, g_abilities_tx = 0, g_abilities_rx = 0;
 static uint32_t g_respawns = 0, g_time_syncs = 0, g_vehicle_batches = 0;
+static uint32_t g_target_matches = 0, g_stale_explosions_blocked = 0;
 
 // Quick Play adventure invite state (BUG-1607)
 struct HostAdvInvite {
@@ -372,6 +385,12 @@ static void clear_invite_state()
 
 SESSION_STATE("adventure.invite", nullptr, clear_invite_state,
               []() -> size_t { return (g_host_adv.active ? 1u : 0u) + (g_host_adv_sent.active ? 1u : 0u); });
+
+static void reset_teardown_state() { g_scenario_tearing_down = false; }
+WORLD_STATE("adventure.teardown_world", nullptr, reset_teardown_state,
+            []() -> size_t { return g_scenario_tearing_down ? 1u : 0u; });
+SESSION_STATE("adventure.teardown_session", nullptr, reset_teardown_state,
+              []() -> size_t { return g_scenario_tearing_down ? 1u : 0u; });
 
 // ---------------- Role & Capability Helpers ----------------
 static bool connected() { return C.sess && C.sess->connected(); }
@@ -557,6 +576,68 @@ static bool play_info(void*& pm, int32_t& state, int32_t& act, int32_t& complete
     state = skg::field<int32_t>(pm, 0x90);
     act = skg::field<int32_t>(pm, 0xB8);
     completed = skg::field<int32_t>(pm, 0x28);
+    return true;
+}
+
+static bool scenario_active_play()
+{
+    if (!in_scenario() || g_scenario_tearing_down || g_in_restart_playmode > 0 || game::leaving_stage())
+        return false;
+    void* pm = nullptr;
+    int32_t state = -1, act = -1, completed = -1;
+    return play_info(pm, state, act, completed) && state == 3;
+}
+
+static bool peer_in_session(uint8_t pid)
+{
+    if (!C.sess)
+        return false;
+    for (const auto& p : C.sess->players())
+        if (p.id == pid)
+            return true;
+    return false;
+}
+
+static bool peer_in_our_scenario(uint8_t pid, const wire::Key3& m)
+{
+    if (!peer_in_session(pid))
+        return false;
+    if (pid == my_id())
+        return true;
+    if (is_host() && g_guest_leader_fix && g_host_election.has_member(m, pid))
+        return true;
+    if (g_host_visitors.count(pid) != 0)
+        return true;
+    if (pid < PartyLivesState::kMaxPlayers && (g_party_lives.active_mask & (1u << pid)) != 0)
+        return true;
+    if (C.puppet_of) {
+        void* pup = C.puppet_of(pid);
+        if (pup && game::creature_listed(pup))
+            return true;
+    }
+    return false;
+}
+
+static bool valid_prop_event(const ext::PropEvent& ev)
+{
+    if (ev.subtype < ext::PROP_DAMAGE || ev.subtype > ext::PROP_PAD_FX)
+        return false;
+    if (ev.obj_id == 0u || ev.class_id < 0)
+        return false;
+    if (!wire::finite3(ev.pos))
+        return false;
+    for (float c : ev.pos)
+        if (std::fabs(c) > 1e6f)
+            return false;
+    if (!std::isfinite(ev.hp) || !std::isfinite(ev.max_hp) || ev.hp < 0.f || ev.max_hp < 0.f ||
+        ev.hp > wire::adventure::kMaxHealth || ev.max_hp > wire::adventure::kMaxHealth)
+        return false;
+    if (ev.subtype == ext::PROP_DAMAGE && ev.hp <= 0.f)
+        return false;
+    if (ev.subtype == ext::PROP_POWERUP && (ev.extra < 1u || ev.extra > 8u))
+        return false;
+    if (ev.subtype == ext::PROP_PAD_FX && ev.extra != 7u && ev.extra != 8u)
+        return false;
     return true;
 }
 
@@ -991,6 +1072,7 @@ static void reset_adventure_state(const char* why)
     g_restart_queued_at = -1e9;
     g_jump_queued_act = -1;
     g_jump_queued_at = -1e9;
+    g_scenario_tearing_down = false;
 }
 
 static void send_guest_hello(const wire::Key3& m, double now)
@@ -1398,9 +1480,16 @@ static void queue_guest_restart_play_mode(uint32_t run_id)
                 return;
             if (C.clear_puppets)
                 C.clear_puppets();
-            callguard::Hold restarting(g_adv_restarting);
-            callguard::Depth in_restart(g_in_restart_playmode);
-            o_RestartPlayMode(sm);
+            g_scenario_tearing_down = true;
+            {
+                callguard::Hold restarting(g_adv_restarting);
+                callguard::Depth in_restart(g_in_restart_playmode);
+                o_RestartPlayMode(sm);
+            }
+            void* pm_after = nullptr;
+            int32_t st_after = -1, act_after = -1, comp_after = -1;
+            if (play_info(pm_after, st_after, act_after, comp_after) && st_after == 3)
+                g_scenario_tearing_down = false;
         },
         nullptr);
 }
@@ -1423,17 +1512,21 @@ static void SK_THISCALL h_RestartPlayMode(void* sm)
     if (C.clear_puppets && in_scenario())
         C.clear_puppets();
 
+    g_scenario_tearing_down = true;
     {
         callguard::Depth in_restart(g_in_restart_playmode);
         o_RestartPlayMode(sm);
     }
 
-    if (!shared_enabled() || !connected() || !in_scenario())
-        return;
-
     void* pm = nullptr;
     int32_t state = -1, act = -1, completed = -1;
-    if (!play_info(pm, state, act, completed))
+    bool have_play = play_info(pm, state, act, completed);
+    if (have_play && state == 3)
+        g_scenario_tearing_down = false;
+
+    if (!shared_enabled() || !connected() || !in_scenario())
+        return;
+    if (!have_play)
         return;
 
     if (is_run_leader()) {
@@ -1624,25 +1717,96 @@ static void __cdecl h_DestroyCollectedItem(void* obj, void* spatial)
         o_DestroyCollectedItem(obj, spatial);
 }
 
-// BUG-1670: Destructible crate/barrel/mine/grenade explosion (0x00F24730).
+// BUG-1880: Match living partner captain puppets for authored player-team behavior targets on the run leader.
+static bool SK_CDECL h_MatchesBehaviorTarget(void* candidate, const void* target)
+{
+    const uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    const bool native_res = o_MatchesBehaviorTarget ? o_MatchesBehaviorTarget(candidate, target) : false;
+    if (native_res || !g_target_party_captains_fix || !game::on_main())
+        return native_res;
+    if (!in_scenario() || !host_ai_targets_partners() || !candidate || !target)
+        return false;
+    if (caller != g_match_ret[0] && caller != g_match_ret[1] && caller != g_match_ret[2] && caller != g_match_ret[3])
+        return false;
+    if (!skg::readable(target, 8))
+        return false;
+    const auto* twords = static_cast<const uint32_t*>(target);
+    if (twords[0] != 1u)
+        return false;
+    if (!game::is_puppet(candidate) || !game::listed(candidate) || !skg::readable(candidate, game::kDeadOff + 1) ||
+        game::is_dead(candidate))
+        return false;
+    if (C.sess && C.puppet_of) {
+        const uint8_t me = my_id();
+        for (const auto& p : C.sess->players()) {
+            if (p.id != me && C.puppet_of(p.id) == candidate) {
+                if (g_party_lives.is_downed(p.id))
+                    return false;
+                break;
+            }
+        }
+    }
+    void* av = game::avatar();
+    if (!av || !skg::readable(av, 4))
+        return false;
+    uintptr_t av_vt = *(const uintptr_t*)av;
+    if (!av_vt || !skg::readable(reinterpret_cast<const void*>(av_vt + 0x4Cu), 4))
+        return false;
+    const uint32_t target_id = twords[1];
+    if (game::political_id(av) != target_id)
+        return false;
+    g_target_matches++;
+    return true;
+}
+
+// BUG-1880: Guard ExplosionDelayExpiry (0x00F24910) so FlushPowerupTimers (0x00F20310) during scenario cleanup
+// never detonates stale powerups or broadcasts phantom PROP_EXPLODE events.
+static void SK_CDECL h_ExplosionDelayExpiry(void* timer)
+{
+    if (!o_ExplosionDelayExpiry)
+        return;
+    if (!game::on_main()) {
+        o_ExplosionDelayExpiry(timer);
+        return;
+    }
+    if (!scenario_active_play() || !timer || !skg::readable(timer, 8)) {
+        g_stale_explosions_blocked++;
+        return;
+    }
+    void* obj = skg::field<void*>(timer, 0x04);
+    if (!obj || !game::listed(obj) || !skg::readable(obj, 0x28)) {
+        g_stale_explosions_blocked++;
+        return;
+    }
+    o_ExplosionDelayExpiry(timer);
+}
+
+// BUG-1670, BUG-1880: Destructible crate/barrel/mine/grenade explosion (0x00F24730).
 static void __cdecl h_PowerupExplode(void* powerup, void* attacker_combatant)
 {
-    if (game::on_main() && !g_in_prop_mirror && play_full_enabled() && connected() && in_scenario() && powerup &&
-        skg::readable(powerup, 4)) {
-        void* owner_obj = skg::vcall<void*>(powerup, 0x04 / 4);
+    if (game::on_main() && !g_in_prop_mirror && play_full_enabled() && connected() && scenario_active_play() &&
+        powerup && skg::readable(powerup, 4)) {
+        uintptr_t pvt = *(const uintptr_t*)powerup;
+        void* owner_obj = (pvt && skg::readable(reinterpret_cast<const void*>(pvt + 0x04u), 4))
+                              ? skg::vcall<void*>(powerup, 0x04 / 4)
+                              : nullptr;
         uint32_t mh = 0;
         int32_t cls = -1;
         wire::adventure::RunHeader hdr;
-        if (owner_obj && read_scenario_identity(owner_obj, mh, cls) && active_run_hdr(hdr)) {
-            net::Vec3 p = safe_object_pos(owner_obj);
-            ext::PropEvent ev;
-            ev.hdr = hdr;
-            ev.subtype = ext::PROP_EXPLODE;
-            ev.obj_id = mh;
-            ev.class_id = cls;
-            ev.pos[0] = p.x; ev.pos[1] = p.y; ev.pos[2] = p.z;
-            ev.actor_id = my_id();
-            send_run_prop_event(ev);
+        bool can_emit = is_run_leader() || is_run_follower();
+        if (can_emit && owner_obj && game::listed(owner_obj) && skg::readable(owner_obj, 0x28) &&
+            read_scenario_identity(owner_obj, mh, cls) && mh != 0 && active_run_hdr(hdr)) {
+            net::Vec3 p{};
+            if (game::object_position(owner_obj, p) && std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z)) {
+                ext::PropEvent ev;
+                ev.hdr = hdr;
+                ev.subtype = ext::PROP_EXPLODE;
+                ev.obj_id = mh;
+                ev.class_id = cls;
+                ev.pos[0] = p.x; ev.pos[1] = p.y; ev.pos[2] = p.z;
+                ev.actor_id = my_id();
+                send_run_prop_event(ev);
+            }
         }
     }
     if (o_PowerupExplode)
@@ -2148,6 +2312,15 @@ static void SK_THISCALL h_SetCurrentAct(void* play, int act, bool skip_setup)
     }
 }
 
+static void call_set_state(void* play, int state)
+{
+    if (state == 0 || state == 5 || state == 6)
+        g_scenario_tearing_down = true;
+    o_SetState(play, state);
+    if (state == 3 && g_in_restart_playmode == 0)
+        g_scenario_tearing_down = false;
+}
+
 static void SK_THISCALL h_SetState(void* play, int state)
 {
     if (!game::on_main() || !o_SetState) {
@@ -2156,13 +2329,13 @@ static void SK_THISCALL h_SetState(void* play, int state)
         return;
     }
     if (g_adv_applying_outcome || !shared_enabled() || !connected() || !in_scenario()) {
-        o_SetState(play, state);
+        call_set_state(play, state);
         return;
     }
     void* pm = nullptr;
     int32_t prev_state = -1, act = -1, completed = -1;
     if (!play_info(pm, prev_state, act, completed) || pm != play) {
-        o_SetState(play, state);
+        call_set_state(play, state);
         return;
     }
 
@@ -2200,7 +2373,7 @@ static void SK_THISCALL h_SetState(void* play, int state)
                 }
             }
         }
-        o_SetState(play, state);
+        call_set_state(play, state);
         if (play_full_enabled() && g_host_journal.active()) {
             if (state == 4 && prev_state != 4) {
                 ext::TimeSync ts{{g_host_journal.mission, g_host_journal.run_id}, ext::TIME_PAUSE, 1};
@@ -2276,7 +2449,7 @@ static void SK_THISCALL h_SetState(void* play, int state)
         }
     }
 
-    o_SetState(play, state);
+    call_set_state(play, state);
 }
 
 // ---------------- E-A Non-Creature Scenario Object Damage & Death Mirroring ----------------
@@ -2830,6 +3003,14 @@ static void apply_ability_fx_native(void* pm, const ext::AbilityFx& fx, uint8_t 
             return;
         callguard::Hold applying(g_adv_applying);
         game::set_impressed(target, true);
+        if (a_SpeciesRelMgrGet && a_SpeciesRelApplyEvent &&
+            skg::readable(target, game::kSpeciesKeyOff + sizeof(game::Key)) && game::species_profile(target)) {
+            game::Key sk = game::species_key(target);
+            if (sk.instance != 0) {
+                if (void* mgr = skg::cdecl_call<void*>(a_SpeciesRelMgrGet))
+                    skg::thiscall<void>(a_SpeciesRelApplyEvent, mgr, 3u, &sk, target);
+            }
+        }
         if (pm && a_OnBefriend)
             skg::thiscall<void>(a_OnBefriend, pm, target);
         break;
@@ -3346,6 +3527,7 @@ static void drain_adv_jobs_task(void*)
         case AdvJobKind::ApplyOutcome:
             set_remote_time_pause(false);
             if (state == 3 && o_SetState) {
+                g_scenario_tearing_down = true;
                 callguard::Hold applying_outcome(g_adv_applying_outcome);
                 o_SetState(pm, (int)job.outcome_state);
                 g_outcomes_applied++;
@@ -4126,12 +4308,15 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
     }
     case ext::K_PROP_EVENT: {
         ext::PropEvent ev;
-        if (!play_full_enabled() || !ev.read(r) || ev.hdr.mission != m || state != 3)
+        if (!play_full_enabled() || !scenario_active_play() || !ev.read(r) || ev.hdr.mission != m || state != 3 ||
+            !valid_prop_event(ev))
             return;
         wire::adventure::RunHeader hdr;
         if (!active_run_hdr(hdr) || ev.hdr.run_id != hdr.run_id)
             return;
         if (is_run_leader() && from != me) {
+            if (!peer_in_our_scenario(from, m))
+                return;
             ev.actor_id = from;
             broadcast_adv_u8(ext::K_PROP_EVENT, ev, true, from);
             AdvNativeJob job;
@@ -4140,6 +4325,10 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
             job.prop = std::move(ev);
             queue_adv_job(std::move(job));
         } else if (is_run_follower() && from == ldr) {
+            if (!peer_in_session(from))
+                return;
+            if (ev.actor_id != 0xFFu && !peer_in_session(ev.actor_id))
+                return;
             if (!is_self_echo(me, ev.actor_id)) {
                 AdvNativeJob job;
                 job.kind = AdvJobKind::PropEvent;
@@ -4908,6 +5097,18 @@ void tick(double now)
         g_in_ability_mirror = false;
         g_in_time_sync = false;
     }
+    if (!in_scenario() || game::leaving_stage()) {
+        g_scenario_tearing_down = false;
+    } else {
+        void* tpm = nullptr;
+        int32_t tst = -1, tact = -1, tcomp = -1;
+        if (play_info(tpm, tst, tact, tcomp)) {
+            if (tst == 3 && g_in_restart_playmode == 0)
+                g_scenario_tearing_down = false;
+            else if (tst == 0 || tst == 5 || tst == 6)
+                g_scenario_tearing_down = true;
+        }
+    }
     if (!connected() || !in_scenario()) {
         if (!connected() && (g_host_adv.active || g_host_adv_sent.active || g_adv_join_queued))
             clear_invite_state();
@@ -5056,6 +5257,8 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_ApplyImpulse = H->sym("SporeCoop::cCreatureBase_ApplyImpulse");
     a_CreatureStun = H->sym("SporeCoop::CreatureStun");
     a_OnBefriend = H->sym("SporeCoop::ScenarioPlay_OnBefriend");
+    a_SpeciesRelMgrGet = H->sym("Simulator::cSpeciesRelationshipManager::Get");
+    a_SpeciesRelApplyEvent = H->sym("Simulator::cSpeciesRelationshipManager::ApplyEvent");
     a_PosseGet = H->sym("SporeCoop::cPosseSimulator_Get");
     a_PosseRemove = H->sym("SporeCoop::cPosseSimulator_RemoveMember");
     a_OnAlly = H->sym("SporeCoop::ScenarioPlay_OnAlly");
@@ -5096,6 +5299,15 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
         H->hook_create(M, (void*)a, (void*)h_OnLoseAlly, (void**)&o_OnLoseAlly);
     if (uintptr_t a = H->sym("SporeCoop::GameTimeManager_SetSpeed"))
         H->hook_create(M, (void*)a, (void*)h_SetSpeed, (void**)&o_SetSpeed);
+    if (uintptr_t a = H->sym("SporeCoop::MatchesBehaviorTarget")) {
+        g_match_ret[0] = H->rebase(0x00EC0CF5u);
+        g_match_ret[1] = H->rebase(0x00EC0F70u);
+        g_match_ret[2] = H->rebase(0x00EC0F8Fu);
+        g_match_ret[3] = H->rebase(0x00EC1032u);
+        H->hook_create(M, (void*)a, (void*)h_MatchesBehaviorTarget, (void**)&o_MatchesBehaviorTarget);
+    }
+    if (uintptr_t a = H->sym("SporeCoop::ExplosionDelayExpiry"))
+        H->hook_create(M, (void*)a, (void*)h_ExplosionDelayExpiry, (void**)&o_ExplosionDelayExpiry);
     game::set_ai_skip(should_skip_ai);
 }
 
@@ -5192,7 +5404,7 @@ std::string command(const std::vector<std::string>& args)
                  "role=%s leader=%u run=%08X seq=%u completed=%d goals=%u paired=%zu stream=%d tx=%u rx=%u "
                  "gsent=%u gapp=%u unsent=%u unapp=%u asent=%u aapp=%u osent=%u oapp=%u "
                  "hit_fwd=%u hit_app=%u died=%u extra_rm=%u spawned=%u unp_host=%zu fail_held=%u "
-                 "props=%u/%u abfx=%u/%u veh=%u time=%u resp=%u lives=%u down_mask=%02X spd=%d\n",
+                 "props=%u/%u abfx=%u/%u veh=%u time=%u resp=%u lives=%u down_mask=%02X spd=%d tmatch=%u exp_blk=%u\n",
                  head, (int)shared_enabled(), (int)play_full_enabled(), (int)g_guest_leader_fix,
                  (int)g_host_actors_fix, (int)g_hit_forward_fix, (int)g_guest_extras_fix, (int)g_body_side_fix,
                  is_run_leader() ? (is_host() ? "host-leader" : "guest-leader")
@@ -5203,7 +5415,8 @@ std::string command(const std::vector<std::string>& args)
                  g_outcomes_sent, g_outcomes_applied, g_hits_forwarded, g_hits_applied, g_deaths_mirrored,
                  g_extras_removed, g_missing_spawned, g_unpaired_hosts.size(), g_guest_fail_held, g_props_tx,
                  g_props_rx, g_abilities_tx, g_abilities_rx, g_vehicle_batches, g_time_syncs, g_respawns,
-                 (unsigned)g_party_lives.lives_remaining, (unsigned)g_party_lives.downed_mask, g_leader_speed_idx);
+                 (unsigned)g_party_lives.lives_remaining, (unsigned)g_party_lives.downed_mask, g_leader_speed_idx,
+                 g_target_matches, g_stale_explosions_blocked);
         return buf;
     }
 

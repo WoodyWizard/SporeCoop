@@ -191,10 +191,10 @@ static uint32_t my_pol()
     void* e = player_empire();
     return readable(e, 0x88) ? F<uint32_t>(e, 0x84) : 0xFFFFFFFFu;
 }
-static int context() { return a_Context ? cdecl_call<int>(a_Context) : -1; }
+static int context() { return spaceext::in_space() && a_Context ? cdecl_call<int>(a_Context) : -1; } // BUG-1881
 static void* active_planet_record()
 {
-    void* p = a_ActivePlanet ? cdecl_call<void*>(a_ActivePlanet) : nullptr;
+    void* p = spaceext::in_space() && a_ActivePlanet ? cdecl_call<void*>(a_ActivePlanet) : nullptr;
     return readable(p, 0x140) ? F<void*>(p, 0x13C) : nullptr;
 }
 

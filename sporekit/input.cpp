@@ -16,7 +16,7 @@ static GetKeyState_t o_GetKeyState;
 
 static SHORT WINAPI h_GetAsyncKeyState(int vk)
 {
-    SHORT r = o_GetAsyncKeyState(vk);
+    SHORT r = o_GetAsyncKeyState ? o_GetAsyncKeyState(vk) : 0;
     if (vk >= 0 && vk < 256 && g_vkdown[vk])
         r |= (SHORT)0x8001;
     return r;
@@ -24,7 +24,7 @@ static SHORT WINAPI h_GetAsyncKeyState(int vk)
 
 static SHORT WINAPI h_GetKeyState(int vk)
 {
-    SHORT r = o_GetKeyState(vk);
+    SHORT r = o_GetKeyState ? o_GetKeyState(vk) : 0;
     if (vk >= 0 && vk < 256 && g_vkdown[vk])
         r |= (SHORT)0x8000;
     return r;
@@ -37,10 +37,21 @@ static void ensure_hooks()
 {
     std::call_once(g_hooks_once, [] {
         HMODULE u = GetModuleHandleW(L"user32.dll");
-        hook_create(&g_kit_mod, (void*)GetProcAddress(u, "GetAsyncKeyState"), (void*)h_GetAsyncKeyState,
-                    (void**)&o_GetAsyncKeyState);
-        hook_create(&g_kit_mod, (void*)GetProcAddress(u, "GetKeyState"), (void*)h_GetKeyState,
-                    (void**)&o_GetKeyState);
+        if (!u) {
+            SKLOG(SK_WARN, "input: user32.dll not loaded; key state hooks skipped");
+            return;
+        }
+        void* p_async = (void*)GetProcAddress(u, "GetAsyncKeyState");
+        if (!p_async ||
+            hook_create(&g_kit_mod, p_async, (void*)h_GetAsyncKeyState, (void**)&o_GetAsyncKeyState) != 0) {
+            o_GetAsyncKeyState = nullptr;
+            SKLOG(SK_WARN, "input: failed to hook GetAsyncKeyState");
+        }
+        void* p_key = (void*)GetProcAddress(u, "GetKeyState");
+        if (!p_key || hook_create(&g_kit_mod, p_key, (void*)h_GetKeyState, (void**)&o_GetKeyState) != 0) {
+            o_GetKeyState = nullptr;
+            SKLOG(SK_WARN, "input: failed to hook GetKeyState");
+        }
     });
 }
 

@@ -161,6 +161,18 @@ bool evolve_own_text(uint32_t to)
     return rivals::active_in_mode(to);
 }
 
+// BUG-1883: with separate lives (own_progress) or Cell Rivals, the host's return from the Cell editor changes only
+// the host's cell: skip world share / reload and evo_inplace pull onto guests (host-creature/shared-DNA mode unchanged).
+static bool g_cell_own_editor_fix = true;
+COOP_FIX("cell.own_editor", "BUG-1883", g_cell_own_editor_fix,
+         "cell: with separate lives or Cell Rivals the host's Cell editor changes only the host's cell");
+static unsigned g_cell_own_editor_kept;
+static bool cell_own_editor(uint32_t to)
+{
+    return g_cell_own_editor_fix && to == modes::kCell &&
+           (own_progress::active() || rivals::active_in_mode(modes::kCell));
+}
+
 // BUG-0941: a host that loads another Space save from the galaxy menu sent no world to its connected guests: the
 // stage is the same and in Space the state's world is the place (star, planet), so nothing told the guests the save
 // was another one; they played on in their copy of the old save. The host's save file (world::current_game_key: the
@@ -240,6 +252,15 @@ void on_mode_change(uint32_t from, uint32_t to)
         for (auto& [id, r] : g_remotes)
             if (!r.echo)
                 world::note_space_editor_skip(id, to);
+        return;
+    }
+    if (evolved && cell_own_editor(to)) { // BUG-1883: host's own cell only
+        g_cell_own_editor_kept++;
+        LOG("back from the Cell editor: host's own cell only, skipping world share and evo_inplace (%u so far, BUG-1883)",
+            g_cell_own_editor_kept);
+        notice(g_name + i18n::tr(" evolved its own cell (every player evolves their own)",
+                                 " развил(а) свою клетку (каждый развивает свою)"),
+               -1);
         return;
     }
     g_evo_cine = false;

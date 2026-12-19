@@ -1728,6 +1728,17 @@ void draw_civ_tags(int sw, int sh)
 // frame a few times a second.
 constexpr uint32_t kPauseMenuId = 0x0615B50D;
 std::atomic<bool> g_menu_up{false};
+// BUG-1885 (Pandize BUG-9319 / BUG-9322 / BUG-9365): Spore Guide frame (0x53C5B392) and History timeline
+// (container 0x8C509D6C -> body 0x54E504CD) stay inside the stage's own mode, so world overlays and toasts
+// painted over them. Detect both in menu_check_task, fold into ui_or_modal, and pause/slide out toasts.
+constexpr uint32_t kGuideFrameId = 0x53C5B392u;
+constexpr uint32_t kHistoryContainerId = 0x8C509D6Cu;
+constexpr uint32_t kHistoryBodyId = 0x54E504CDu;
+std::atomic<bool> g_guide_up{false};
+std::atomic<bool> g_history_up{false};
+static bool g_cover_ui_fix = true;
+COOP_FIX("ui.cover_guide_history", "BUG-1885", g_cover_ui_fix,
+         "ui: hide partner tags/arrows/rings and pause/slide out toasts while Spore Guide or History timeline is open");
 // BUG-0149: the cheat console (Ctrl+Shift+C) is open: keys typed there are no ability keys. Its
 // window (control id 0x014A4606, its text edit 0x014A4608) exists only while it is open.
 constexpr uint32_t kCheatConsoleId = 0x014A4606;
@@ -1756,6 +1767,8 @@ static bool cinematic_holds_labels()
 
 bool shown_chain(sui::Win w)
 {
+    if (!w)
+        return false;
     for (int i = 0; w && i < 32; i++, w = sui::parent(w))
         if (!sui::visible(w))
             return false;
@@ -1788,13 +1801,20 @@ void menu_check_task(void*)
     g_menu_check_queued = false;
     bool up = coop_ui::is_open();
     bool pm = false;
-    if (sui::Win root = sui::main_window())
+    sui::Win root = sui::main_window();
+    if (root)
         pm = shown_chain(sui::find(root, kPauseMenuId));
     host_busy_pause_menu(pm); // C3 (BUG-1142): the Cell host's only pause sign
     up = up || pm;
     g_menu_up = up;
-    sui::Win root = sui::main_window();
     g_text_up = root && shown_chain(sui::find(root, kCheatConsoleId));
+    const bool guide = g_cover_ui_fix && root && shown_chain(sui::find(root, kGuideFrameId));
+    sui::Win hcont = (g_cover_ui_fix && root) ? sui::find(root, kHistoryContainerId) : nullptr;
+    const bool history = g_cover_ui_fix && root &&
+                         shown_chain(hcont ? sui::find(hcont, kHistoryBodyId) : sui::find(root, kHistoryBodyId));
+    g_guide_up = guide;
+    g_history_up = history;
+    notify::set_covered(guide || history);
 }
 
 void menu_tick(double now)
@@ -1978,7 +1998,8 @@ void on_overlay(void*, int, void*)
     // BUG-1693: unified overlay suppression gate (menus, F9 UI, game modals, Civ planner, loading screens, cutscenes)
     const bool loading_now = g_mode == modes::kLoad || (game_busy() & busy::kLoading) != 0 ||
                              world::load_queued() || mode_switch_pending();
-    const bool ui_or_modal = g_menu_up || coop_ui::is_open() || coop_ui::game_modal_up() || civ::planner_open();
+    const bool ui_or_modal = g_menu_up || g_guide_up || g_history_up || coop_ui::is_open() ||
+                             coop_ui::game_modal_up() || civ::planner_open();
     bool labels = !ui_or_modal && !loading_now;
     if (ui_or_modal)
         g_menu_hidden++;

@@ -57,6 +57,12 @@ void set_top_min(float y) { g_top_min = y; }
 // BUG-1693: right-edge inset (e.g. 88 px in Civ to stay clear of the right-side vehicle rail)
 static std::atomic<float> g_right_inset{0.f};
 void set_right_inset(float px) { g_right_inset = px; }
+// BUG-1885 (Pandize BUG-9322 / BUG-9365): while Spore Guide or History covers the screen, shift
+// always-in-front toast panels off the right edge and freeze their lifetime timers; slide back in when uncovered.
+static std::atomic<bool> g_covered{false};
+static float g_cover_slide = 1.f;
+static unsigned g_covered_frames = 0;
+void set_covered(bool covered) { g_covered = covered; }
 
 static float right_margin_px() { return kMargin + std::max(0.f, g_right_inset.load()); }
 
@@ -234,12 +240,23 @@ static void animate(void*)
     double now = H->time_seconds();
     // BUG-1694 / BUG-1759: after a long load/freeze stall while toasts were already active, snap cards whose slide-in
     // window elapsed instead of sliding sluggishly or dying off-screen. Standalone toasts after idle reset g_last_anim_at.
-    bool after_stall = g_last_anim_at > 0.0 && (now - g_last_anim_at) > 1.0;
+    const double step = g_last_anim_at > 0.0 ? std::clamp(now - g_last_anim_at, 0.0, 1.0) : 0.0;
+    const bool covered = g_covered.load();
+    bool after_stall = !covered && g_last_anim_at > 0.0 && (now - g_last_anim_at) > 1.0;
     g_last_anim_at = now;
+    if (covered) {
+        g_covered_frames++;
+        g_cover_slide = 0.f;
+    } else if (g_cover_slide < 1.f) {
+        g_cover_slide = std::min(1.f, g_cover_slide + (float)(step / kIn));
+    }
+    const float cover_ease = covered ? 0.f : (1.f - (float)std::pow(1.f - g_cover_slide, 3));
     float card_w = card_width(sw);
     float x_in = std::max(kMargin, sw - card_w - right_margin_px()), x_out = sw + 10.f;
     for (size_t i = 0; i < g_toasts.size();) {
         Toast& t = g_toasts[i];
+        if (covered) // BUG-1885: pause toast lifetime while Spore Guide / History covers the screen
+            t.t0 += step;
         bool snapped = false;
         if (after_stall && !t.slid_in && (now - t.t0) > kIn) {
             t.t0 = now - kIn;
@@ -270,7 +287,7 @@ static void animate(void*)
             if (std::fabs(want_y - t.y) < 0.5f)
                 t.y = want_y;
         }
-        float x = x_out + (x_in - x_out) * k;
+        float x = covered ? x_out : (x_out + (x_in - x_out) * (k * cover_ease));
         sui::set_area(t.w, {x, t.y, x + card_w, t.y + t.h});
         i++;
     }
@@ -283,6 +300,9 @@ void init(const SkHost* host, SkMod*, std::function<uint32_t()> font)
     H = host;
     g_font = std::move(font);
     g_closed = false;
+    g_covered = false;
+    g_cover_slide = 1.f;
+    g_covered_frames = 0;
 }
 
 void show(const std::string& text, const char* kind)
@@ -354,12 +374,15 @@ void shutdown()
         remove(t);
     g_toasts.clear();
     g_last_anim_at = 0.0;
+    g_covered = false;
+    g_cover_slide = 1.f;
 }
 
 std::string status()
 {
     char b[160];
-    snprintf(b, sizeof b, "notify: shown=%u failed=%u visible=%u\n", g_shown, g_failed, (unsigned)g_toasts.size());
+    snprintf(b, sizeof b, "notify: shown=%u failed=%u visible=%u covered=%d covered_frames=%u\n", g_shown, g_failed,
+             (unsigned)g_toasts.size(), (int)g_covered.load(), g_covered_frames);
     std::string s = b;
     snprintf(b, sizeof b, "notify dropped=%u labels_freed=%u labels_kept=%u panel_refs=%d label_refs=%d release=%d\n",
              g_dropped, g_labels_freed, g_labels_kept, g_panel_refs, g_label_refs, (int)sui::g_release_fix);

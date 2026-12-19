@@ -80,6 +80,14 @@ static Hold g_hold = Hold::None;
 static double g_hold_since; // (coop.status: how long this game waits)
 static bool g_civ_planner_holding = false; // GD-03 (BUG-1817): Host or Guest actively paused for Civ City Planner
 static busy_model::RivalsPlannerBudget g_rivals_planner_budget; // GD-03: 60 s max hold / 30 s cooldown in Civ Rivals
+// BUG-1879: Guest -> Host pre-editor long-wait hint (wire-compatible reuse of MSG_HOST_BUSY).
+static constexpr double kGuestLongMax = 600.0;
+static std::map<uint8_t, double> g_guest_long; // host: peer id -> timestamp when guest signaled Editor/Loading
+static uint32_t g_guest_long_rx = 0, g_guest_long_tx = 0;
+static bool g_guest_editor_wait_sent = false;
+static bool g_guest_saw_editor = false;
+static uint16_t g_guest_busy_seq = 0;
+static double g_guest_editor_wait_at = 0.0;
 
 static bool stage_on(int stage)
 {
@@ -276,14 +284,62 @@ static bool any_guest_loading()
     return false;
 }
 
+static void prune_guest_long(double now)
+{
+    if (g_sess.role() != net::Role::Host) {
+        g_guest_long.clear();
+        return;
+    }
+    if (g_guest_long.empty())
+        return;
+    auto pl = g_sess.players();
+    for (auto it = g_guest_long.begin(); it != g_guest_long.end();) {
+        bool present = false;
+        for (const auto& p : pl)
+            if (p.id == it->first) {
+                present = true;
+                break;
+            }
+        double age = now - it->second;
+        if (!present || age < 0.0 || age > kGuestLongMax) {
+            LOG("host busy: pruned guest %u long-wait hint (%s, age %.0f s, BUG-1879)", (unsigned)it->first,
+                present ? "expired" : "peer left", age);
+            it = g_guest_long.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+bool host_busy_guest_long_waiting(uint8_t id) { return g_guest_long.find(id) != g_guest_long.end(); }
+
 static void guest_tick(double now)
 {
     if (!g_normal_timeout_ms)
         g_normal_timeout_ms = g_sess.timeout_ms;
     bool is_host_role = g_sess.role() == net::Role::Host;
     bool guest = g_sess.role() == net::Role::Client && g_sess.connected();
-    // BUG-1419 / BUG-1420: grant the 120 s long-wait timeout symmetrically while an editor or load
-    // transition is in progress (host loading/editing, guest in kLoad, or an editor vote coming),
+    prune_guest_long(now);
+    // BUG-1879: on Guest, track entry into the editor and clear the pre-editor long-wait hint once
+    // back in a settled stage (or after editor_coming expires if the editor did not open).
+    if (guest && g_guest_editor_wait_sent) {
+        if (g_mode == modes::kEditor || g_mode == modes::kEdit) {
+            g_guest_saw_editor = true;
+        } else {
+            bool busy_trans = g_mode == modes::kLoad || world::load_in_progress(now) ||
+                              (game_busy() & (busy::kLoading | busy::kEditor)) != 0;
+            if (!busy_trans && ((g_guest_saw_editor && stage_mode(g_mode)) ||
+                                (!editor_coming(now) && now - g_guest_editor_wait_at >= 1.0))) {
+                host_busy_guest_editor_wait(false);
+            }
+        }
+    } else if (!guest) {
+        g_guest_editor_wait_sent = false;
+        g_guest_saw_editor = false;
+        g_guest_editor_wait_at = 0.0;
+    }
+    // BUG-1419 / BUG-1420 / BUG-1879: grant the 120 s long-wait timeout symmetrically while an editor or load
+    // transition is in progress (host loading/editing, guest in kLoad or pre-editor long-wait, or an editor vote coming),
     // while keeping the normal 30 s timeout for a guest already hung inside an editor after load.
     if (g_host_busy_fix && g_long_wait_fix) {
         if (guest) {
@@ -293,7 +349,7 @@ static void guest_tick(double now)
                 t = busy_model::kLongWaitMs;
             g_sess.timeout_ms = t;
         } else if (is_host_role) {
-            bool loading = any_guest_loading() || editor_coming(now) ||
+            bool loading = any_guest_loading() || !g_guest_long.empty() || editor_coming(now) ||
                            g_host_now.state == busy_model::State::Editor ||
                            g_mode == modes::kLoad || world::load_in_progress(now) ||
                            world::recent_share_out(now);
@@ -406,6 +462,38 @@ void host_busy_long_wait(const char* what)
         m.seq);
 }
 
+// BUG-1879, guest: tell the host just before our own editor loads (and clear once back in a settled stage)
+// using MSG_HOST_BUSY (14-byte busy_model::Msg). Older hosts drop or ignore it safely.
+void host_busy_guest_editor_wait(bool on)
+{
+    if (!g_host_busy_fix || !g_long_wait_fix || g_sess.role() != net::Role::Client || !g_sess.connected())
+        return;
+    if (!on && !g_guest_editor_wait_sent)
+        return;
+    busy_model::Msg m;
+    m.version = 1;
+    m.state = on ? busy_model::State::Editor : busy_model::State::None;
+    m.why = on ? (uint16_t)busy_model::kWhyLongWait : 0u;
+    m.mode = game::mode_id();
+    m.world = host_world_crc();
+    m.seq = ++g_guest_busy_seq;
+    send_to(0, m);
+    g_sess.flush_now();
+    if (on) {
+        g_guest_editor_wait_sent = true;
+        g_guest_saw_editor = false;
+        g_guest_editor_wait_at = H->time_seconds();
+        g_guest_long_tx++;
+        LOG("host busy: guest editor opening: told host to wait up to %u s (seq %u, BUG-1879)",
+            busy_model::kLongWaitMs / 1000, m.seq);
+    } else {
+        g_guest_editor_wait_sent = false;
+        g_guest_saw_editor = false;
+        g_guest_editor_wait_at = 0.0;
+        LOG("host busy: guest settled after editor: cleared long-wait hint on host (seq %u, BUG-1879)", m.seq);
+    }
+}
+
 // the outside-frame menu check (coop.cpp menu_check_task, 5 times a second): the pause menu's window is shown
 void host_busy_pause_menu(bool shown) { g_pause_menu_seen = shown; }
 
@@ -417,10 +505,34 @@ void host_busy_join(uint8_t id)
     send_to(id, g_ann.current(game::mode_id(), host_world_crc()));
 }
 
-// guest: MSG_HOST_BUSY (Session class: taken wherever this game plays)
+// MSG_HOST_BUSY (Session class): host -> guest busy state, and (BUG-1879) guest -> host pre-editor long-wait hint
 void host_busy_message(uint8_t from, net::Reader& r)
 {
-    if (!g_host_busy_fix || g_sess.role() != net::Role::Client)
+    if (!g_host_busy_fix)
+        return;
+    if (g_sess.role() == net::Role::Host && from != 0) {
+        busy_model::Msg m;
+        if (!busy_model::decode(r.cur(), r.left(), m)) {
+            g_rx_dropped++;
+            return;
+        }
+        g_rx++;
+        const bool is_long = m.state == busy_model::State::Editor ||
+                             (m.state == busy_model::State::Away && (m.why & busy_model::kWhyLoad) != 0) ||
+                             (m.why & busy_model::kWhyLongWait) != 0;
+        if (is_long) {
+            g_guest_long[from] = H->time_seconds();
+            g_guest_long_rx++;
+            LOG("host busy: guest %u signaled long wait (%s, why %04X, mode %08X, seq %u, BUG-1879)",
+                (unsigned)from, busy_model::state_name(m.state), m.why, m.mode, m.seq);
+        } else if (m.state == busy_model::State::None) {
+            if (g_guest_long.erase(from) > 0)
+                LOG("host busy: guest %u cleared long wait (mode %08X, seq %u, BUG-1879)",
+                    (unsigned)from, m.mode, m.seq);
+        }
+        return;
+    }
+    if (g_sess.role() != net::Role::Client)
         return;
     size_t n = r.left();
     if (g_view.on_message(from, r.cur(), n)) {
@@ -433,15 +545,16 @@ void host_busy_message(uint8_t from, net::Reader& r)
 
 std::string host_busy_status()
 {
-    char b[420];
+    char b[480];
     snprintf(b, sizeof b,
              "host busy: fix=%d role=%s now=%s why=%04X told=%s sent=%u | view heard=%d host=%s why=%04X settled=%s rx=%u "
-             "dropped=%u | wait=%s waits=%u resumes=%u underflows=%u | long_wait fix=%d told=%u timeout=%u ms\n",
+             "dropped=%u | wait=%s waits=%u resumes=%u underflows=%u | long_wait fix=%d told=%u guest_long=%zu (tx=%u rx=%u) timeout=%u ms\n",
              (int)g_host_busy_fix, g_sess.role() == net::Role::Host ? "host" : "guest", busy_model::state_name(g_host_now.state),
              g_host_now.why, busy_model::state_name(g_ann.sent.state), g_sent, (int)g_view.heard,
              busy_model::state_name(g_view.last.state), g_view.last.why, busy_model::state_name(g_edge.to), g_rx, g_rx_dropped,
              g_hold == Hold::None ? "none" : g_hold == Hold::Cell ? "cell" : "time", g_waits, g_resumes,
-             g_underflows_prevented, (int)g_long_wait_fix, g_long_waits_told, g_sess.timeout_ms);
+             g_underflows_prevented, (int)g_long_wait_fix, g_long_waits_told, g_guest_long.size(), g_guest_long_tx,
+             g_guest_long_rx, g_sess.timeout_ms);
     if (g_hold != Hold::None) {
         size_t l = strlen(b);
         if (l > 0 && l + 40 < sizeof b)
@@ -486,8 +599,14 @@ SESSION_STATE(
         coop_core::g_edge = {};
         coop_core::g_civ_planner_holding = false;
         coop_core::g_rivals_planner_budget.reset();
+        coop_core::g_guest_long.clear();
+        coop_core::g_guest_editor_wait_sent = false;
+        coop_core::g_guest_saw_editor = false;
+        coop_core::g_guest_editor_wait_at = 0.0;
+        coop_core::g_guest_busy_seq = 0;
     },
     []() -> size_t {
         return (coop_core::g_view.heard ? 1 : 0) + (coop_core::g_hold != coop_core::Hold::None ? 1 : 0) +
-               (coop_core::g_civ_planner_holding ? 1 : 0);
+               (coop_core::g_civ_planner_holding ? 1 : 0) + coop_core::g_guest_long.size() +
+               (coop_core::g_guest_editor_wait_sent ? 1 : 0);
     });

@@ -1446,9 +1446,9 @@ static void test_manifest()
     // MSG_RIVALS_FACTION 81 (Wave 2, BUG-1546..1550), MSG_ADV_EDITOR 82 (WP-AE, BUG-0863)
     const std::set<int> added_types = {70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82};
     CHECK(known == (int)(sizeof golden0714::kTypes / sizeof golden0714::kTypes[0] + added_types.size()));
-    CHECK(MSG_HOST_BUSY == 70 && msg_info(70).known && msg_dir(70) == MsgDir::Host &&
+    CHECK(MSG_HOST_BUSY == 70 && msg_info(70).known && msg_dir(70) == MsgDir::Any &&
           host_world::msg_class(70) == host_world::MsgClass::Session && dispatch_route(70, false) == Route::HostBusy &&
-          dispatch_route(70, true) == Route::None);
+          dispatch_route(70, true) == Route::HostBusy);
     CHECK(MSG_TRIBE_ANIM == 71 && std::string(msg_info(71).name) == "TRIBE_ANIM" && msg_info(71).family == Family::tribe &&
           msg_dir(71) == MsgDir::Host && host_world::msg_class(71) == host_world::MsgClass::Module &&
           dispatch_route(71, false) == Route::Tribe && dispatch_route(71, true) == Route::None);
@@ -1556,7 +1556,7 @@ static void test_manifest()
     CHECK(bad == 0);
     // the direction gate: exactly the types only the host sends (the sender inventory of the B3 review), off: none
     const std::set<int> host_only = {2, 3, 4, 5, 9, 13, 14, 15, 16, 17, 19, 20, 22, 23, 25, 29, 31, 33, 37, 39, 40, 42, 43, 47,
-                                     50, 56, 59, 62, 64, 66, 69, 70, 71};
+                                     50, 56, 59, 62, 64, 66, 69, 71};
     for (int t = 0; t < 256; t++) {
         CHECK(dir_gate_drops((uint8_t)t) == (host_only.count(t) == 1));
         CHECK(!dir_gate_drops((uint8_t)t, false));
@@ -1708,6 +1708,28 @@ static void test_compat()
     CHECK(!host_relays_world_events(v07152, true));
     CHECK(!host_relays_world_events({}, false) && !host_relays_world_events(mine, false)); // before 0.7.15: no revisions
     CHECK(host_relays_world_events(mine, true)); // this build (0.7.16: npc 1.2)
+    // BUG-1878: read_families rejects family == 0, rev == 0, and duplicate family ids without advancing Reader
+    {
+        auto roundtrip_ok = [](const std::vector<FamilyRev>& in, std::vector<FamilyRev>& out) {
+            Writer w;
+            write_families(w, in);
+            Reader rd(w.data.data(), w.data.size());
+            size_t before = rd.left();
+            bool ok = read_families(rd, out);
+            if (!ok)
+                CHECK(rd.left() == before);
+            else
+                CHECK(rd.left() == 0);
+            return ok;
+        };
+        std::vector<FamilyRev> out;
+        CHECK(roundtrip_ok({{1, 1, 0}, {3, 2, 5}, {8, 1, 1}}, out) && out.size() == 3);
+        CHECK(roundtrip_ok({}, out) && out.empty());
+        CHECK(!roundtrip_ok({{0, 1, 0}}, out));             // family 0
+        CHECK(!roundtrip_ok({{1, 0, 0}}, out));             // rev 0
+        CHECK(!roundtrip_ok({{2, 1, 0}, {2, 1, 1}}, out));  // duplicate family id
+        CHECK(!roundtrip_ok({{1, 1, 0}, {5, 1, 0}, {1, 2, 0}}, out)); // non-adjacent duplicate
+    }
     auto npc2 = bump(Family::npc, 2); // another npc revision: not this wire
     CHECK(!host_relays_world_events(npc2, true));
     std::vector<FamilyRev> no_npc(v07152.begin(), v07152.begin() + 3);

@@ -25,6 +25,9 @@ void shutdown();
 void set_top_min(float y);
 // extra right-edge margin (e.g. 88 px in Civ so toasts never cover the right-side vehicle rail; BUG-1693)
 void set_right_inset(float px);
+// BUG-1885 (Pandize BUG-9322 / BUG-9365): shift active toasts off the right edge and pause their
+// lifetime timers while a full-screen game overlay (Spore Guide, History timeline) covers the screen.
+void set_covered(bool covered);
 std::string status();
 
 } // namespace notify

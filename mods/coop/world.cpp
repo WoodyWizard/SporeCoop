@@ -75,6 +75,12 @@ struct Out {
     bool done = false;
     uint64_t t0 = GetTickCount64(); // support log: how long the transfer took
     net::Session::Link l0;          // the link's counters at the offer (BUG-0405: resends of the transfer)
+    // BUG-1877: adaptive WAN window pacing (track acked chunk rate over 500 ms intervals)
+    size_t msgs_queued = 0;
+    uint64_t rate_t = 0;
+    size_t rate_acked = 0;
+    double chunks_per_sec = 0.0;
+    bool rate_sampled = false;
 };
 
 // BUG-1744: release Out::files immediately whenever a transfer completes, cancels, or is replaced
@@ -1953,11 +1959,25 @@ bool end_cinematic(const char* where)
     return true;
 }
 
+// BUG-1877: quitting directly from an editor (kEditor / kEdit) to the galaxy menu skips
+// GalaxyMenu_SimReset (0xB336E0 only runs it when leaving a simulator stage), leaving stale
+// simulator context and faulting in cPlanet_GetPlanetType on the next load.
+static bool g_no_editor_quit_fix = true;
+COOP_FIX("world.no_editor_quit", "BUG-1877", g_no_editor_quit_fix,
+         "world: refuse quit to the galaxy menu while an editor is open (avoids skipping GalaxyMenu_SimReset)");
+static unsigned g_editor_quits_refused = 0;
+
 // the game's quit message: saves and leaves any stage for the galaxy menu (in space the planet first)
 bool post_quit_to_menu(std::string& err)
 {
-    if (g_adventure_fix && game::mode_id() == modes::kScenario) { // BUG-0854
+    uint32_t m = game::mode_id();
+    if (g_adventure_fix && m == modes::kScenario) { // BUG-0854
         err = "leave the adventure through its own menu";
+        return false;
+    }
+    if (g_no_editor_quit_fix && (m == modes::kEditor || m == modes::kEdit)) { // BUG-1877
+        g_editor_quits_refused++;
+        err = "exit the editor first before returning to the galaxy menu";
         return false;
     }
     uintptr_t get = H->sym("App::IMessageManager::Get");
@@ -3016,16 +3036,47 @@ void tick(net::Session& s)
             }
             g_world_offers_sent++;
             o.header_sent = true;
+            o.msgs_queued = 1;
+            o.rate_t = GetTickCount64();
+            o.rate_acked = 0;
+            o.chunks_per_sec = 0.0;
+            o.rate_sampled = false;
             s.link_of(o.peer, o.l0);
         }
         // BUG-1704: let paced world_species_out bundles drain ahead of world chunks & MSG_WORLD_DONE
         // so guest species are registered before load without bursting >10,000 chunks into rel_out_.
         if (g_species_busy && g_species_busy(o.peer))
             continue;
-        // flow control: keep a bounded number of reliable messages in flight
-        // a LAN / local peer (short round trip) gets a much bigger window
+        // flow control: keep a bounded number of reliable messages in flight.
+        // LAN / local peers (short round trip) get 600; slower WAN or unknown-RTT links adapt
+        // within 24..160 based on observed ack throughput and RTT so bulk chunks never queue > 1 s
+        // ahead of reliable gameplay messages (BUG-1877).
         int rtt = s.rtt_of(o.peer);
-        size_t window = rtt >= 0 && rtt < 40 ? 600 : 160;
+        size_t pend = s.pending_to(o.peer);
+        uint64_t now_ms = GetTickCount64();
+        if (now_ms > o.rate_t && now_ms - o.rate_t >= 500) {
+            size_t acked_now = o.msgs_queued > pend ? (o.msgs_queued - pend) : 0;
+            double dt = (double)(now_ms - o.rate_t) / 1000.0;
+            double inst = (acked_now > o.rate_acked && dt > 0.0) ? (double)(acked_now - o.rate_acked) / dt : 0.0;
+            if (std::isfinite(inst) && inst >= 0.0)
+                o.chunks_per_sec = o.rate_sampled ? (o.chunks_per_sec * 0.6 + inst * 0.4) : inst;
+            o.rate_t = now_ms;
+            o.rate_acked = acked_now;
+            o.rate_sampled = true;
+        }
+        size_t window = 600;
+        if (rtt < 0 || rtt >= 40) {
+            constexpr size_t kWanMin = 24, kWanMax = 160;
+            if (!o.rate_sampled) {
+                size_t init_w = rtt >= 40 ? (size_t)(4800 / rtt) : (size_t)48;
+                window = std::clamp<size_t>(init_w, kWanMin, 64);
+            } else {
+                double target = (std::isfinite(o.chunks_per_sec) && o.chunks_per_sec > 0.0) ? (o.chunks_per_sec * 0.8) : 0.0;
+                size_t rate_w = target > (double)kWanMax ? kWanMax : (size_t)target;
+                size_t rtt_cap = rtt >= 40 ? std::clamp<size_t>((size_t)(24000 / rtt), kWanMin, kWanMax) : kWanMax;
+                window = std::clamp<size_t>(std::min(rate_w, rtt_cap), kWanMin, kWanMax);
+            }
+        }
         int budget = 300;
         while (budget-- > 0 && s.pending_to(o.peer) < window && !o.done) {
             if (o.fi >= o.files.size()) {
@@ -3058,6 +3109,7 @@ void tick(net::Session& s)
                 net::Writer w;
                 wf.write(w);
                 s.send_reliable_to(o.peer, net::MSG_WORLD_FILE, w);
+                o.msgs_queued++;
             }
             net::WorldChunk ch;
             ch.index = (uint16_t)o.fi;
@@ -3067,6 +3119,7 @@ void tick(net::Session& s)
             net::Writer w;
             ch.write(w);
             s.send_reliable_to(o.peer, net::MSG_WORLD_CHUNK, w);
+            o.msgs_queued++;
             o.off += n;
             if (o.off >= f.data.size()) {
                 o.fi++;
@@ -3533,7 +3586,8 @@ std::string status()
     snprintf(b, sizeof b, "shares refused (a save file unreadable) %u, staged moves tried again %u\n", g_collect_failures,
              slotfs::g_move_retries); // tests (BUG-0847, BUG-0848)
     s += b;
-    snprintf(b, sizeof b, "stale menu player cleared %u\n", g_menu_player_cleared); // tests (BUG-0284)
+    snprintf(b, sizeof b, "stale menu player cleared %u, editor quits refused %u\n", g_menu_player_cleared,
+             g_editor_quits_refused); // tests (BUG-0284, BUG-1877)
     s += b;
     snprintf(b, sizeof b, "shares of the played planet alone %u, other planets left out %u (share_planet=%d)\n", g_planet_shares,
              g_planets_left_out, (int)g_share_planet_fix); // tests (BUG-1434)

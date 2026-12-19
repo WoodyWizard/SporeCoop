@@ -1316,7 +1316,11 @@ void Session::stage_compat()
     host_mode_seen_ = mode;
     if (!g_fix.family_check)
         return;
-    for (auto& o : peers_) {
+    // BUG-1878: snapshot gen_ and iterate by index so a cb.compat callback that leaves or restarts
+    // the session cannot invalidate peers_ and cause UAF.
+    const uint64_t g0 = gen_;
+    for (size_t i = 0; i < peers_.size(); i++) {
+        Peer* o = peers_[i].get();
         if (!o->accepted || o->bye)
             continue;
         compat::Conflict c = compat::conflict(families, o->families, o->has_families, mode);
@@ -1326,11 +1330,16 @@ void Session::stage_compat()
         compat_warned_.push_back(key);
         std::string t = compat::stage_warn_text(o->name, o->version, c);
         logf(cb, "%s", t.c_str());
+        uint8_t pid = o->id;
         if (cb.compat)
-            cb.compat(o->id, t, false);
+            cb.compat(pid, t, false);
+        if (role_ != Role::Host || gen_ != g0 || leave_pending_)
+            return;
+        if (i >= peers_.size() || peers_[i]->id != pid)
+            continue;
         Writer w; // the guest (any version) sees the host's line too: a notice is shown by every 0.7.x
         w.str8(compat::stage_warn_text(my_name_, version, compat::Conflict{true, c.family, c.theirs, c.mine}));
-        o->conn.send_reliable(MSG_NOTICE, w);
+        peers_[i]->conn.send_reliable(MSG_NOTICE, w);
     }
 }
 

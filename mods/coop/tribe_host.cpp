@@ -931,6 +931,22 @@ void host_command(uint8_t from, net::Reader& r)
         valid_members.push_back({id, hm->data.owner, c});
     }
 
+    // BUG-1882: CitizenAction 25 (tame) and 13 (egg) dereference tribe animal pen (+0x19C4) and egg pen (+0x19C8)
+    // without a null check; partner/NPC tribes have no pens and crash the host.
+    if (kind == CMD_ACTION && (action == 25 || action == 13)) {
+        const uintptr_t pen_off = action == 25 ? 0x19C4 : 0x19C8;
+        const bool has_pen = sender_tribe && skg::readable((const uint8_t*)sender_tribe + 0x19C4, 8) &&
+                             F<void*>(sender_tribe, pen_off) != nullptr;
+        if (!has_pen) {
+            g_cmds_rejected++;
+            g_last_cmd += action == 25 ? " rejected: tribe has no animal pen (BUG-1882)"
+                                       : " rejected: tribe has no egg pen (BUG-1882)";
+            H->log(M, SK_WARN, "tribe: rejected player %u %s order (action %d): tribe %p has no %s pen (BUG-1882)",
+                   from, action == 25 ? "tame" : "egg", action, sender_tribe, action == 25 ? "animal" : "egg");
+            return;
+        }
+    }
+
     // BUG-1642 / BUG-1718 / BUG-1777 (TRIBE-07): DoActionGeneric (0x00CD13F2) calls DomesticateAnimal(animal, tribe)
     // BEFORE issuing Action 25; require species_rel == 4 || species_rel == 6 (never 5 = Hostile!) and !is_epic_animal.
     // When min_citizen_dist > 80 m, allow DoAction(25) walk-to-tame without prematurely calling domesticate_animal.

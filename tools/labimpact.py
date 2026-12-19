@@ -142,7 +142,7 @@ FEATURE_FILES = {
         'mods/coop/diag_coop.h', 'mods/coop/diag_stats.cpp', 'mods/coop/diag_sync.cpp',
         'mods/coop/debug.cpp', 'mods/coop/census.*', 'mods/coop/mem_census.cpp',
         'mods/coop/sreport.*', 'mods/coop/net/sreport.h', 'mods/coop/net/diagmsg.h',
-        'mods/coop/syncdbg.*', 'mods/coop/terrain_diag.*', 'mods/coop/test_view.cpp',
+        'mods/coop/syncdbg.*', 'mods/coop/terrain_diag.*', 'mods/coop/test_view.*',
         'mods/coop/trace.*', 'mods/coop/trace_rate.h', 'mods/coop/view_centres.*',
         'mods/coop/worldobj.*', 'mods/coop/worldobj_corn.h', 'mods/coop/worldobj_orn.h',
     ],

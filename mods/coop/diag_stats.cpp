@@ -577,8 +577,8 @@ static void env_minute(int avg_fps)
         g_H->frame_target_get && g_H->frame_target_get() > 0)
         return; // BUG-0865: SporeKit's own frame.target paces the frames (kFrameLimitMS == 0 is expected)
     int ms = frame_limit_ms();
-    if (ms < 0 || ms >= 10 || avg_fps < 50)
-        return; // capped (the game's own 16 ms, a limit another program set) or not fast anyway
+    if (ms != 0 || avg_fps < 50)
+        return; // BUG-1885 (Pandize BUG-9242): only 0 ms is uncapped (1..9 ms is an explicit high-FPS cap) or not fast anyway
     g_uncapped_told = true;
     SWARN("env: the game runs without Spore's frame limit: %d fps, kFrameLimitMS %d ms (Spore's own 16); a mod or "
           "program lifted it; with vsync off the picture tears (docs/INSTALL.md#install-tearing) (BUG-0779)",

@@ -825,16 +825,27 @@ std::string debug(const std::vector<std::string>& a)
     if (!a.empty() && a[0] == "civlists") {
         // civlists (tests, BUG-0470): every civilization's vehicle vector (+0xB0) and selectable vector
         // (+0xD4): entries and nulls (a stripped vehicle read back as null)
+        // BUG-1882: guard init, Civ stage, null symbol/noun manager, and readable civ/vector memory.
+        void* n_mgr = nm();
+        if (!g_ok || game::mode_id() != modes::kCiv || !a_GetAllCivs || !n_mgr)
+            return "not in Civ\n";
         std::string out;
-        for (void* civ : vec_of(thiscall<void*>(a_GetAllCivs, nm()))) {
+        for (void* civ : vec_of(thiscall<void*>(a_GetAllCivs, n_mgr))) {
+            if (!skg::readable(civ, 0xDC))
+                continue;
             int n[2] = {0, 0}, z[2] = {0, 0};
             const uintptr_t offs[2] = {0xB0, 0xD4};
             for (int k = 0; k < 2; k++) {
                 void** b = F<void**>(civ, offs[k]);
                 void** e = F<void**>(civ, offs[k] + 4);
-                for (void** it = b; it && it < e && n[k] < 512; ++it) {
+                if (!b || !e || e <= b)
+                    continue;
+                const size_t cap = std::min<size_t>((size_t)(e - b), 512u);
+                if (!skg::readable(b, cap * sizeof(void*)))
+                    continue;
+                for (size_t i = 0; i < cap; ++i) {
                     n[k]++;
-                    z[k] += *it == nullptr;
+                    z[k] += b[i] == nullptr;
                 }
             }
             // BUG-1416: entries that are no vehicle of the game's list now (pointers only: a removed, freed one)
@@ -843,9 +854,13 @@ std::string debug(const std::vector<std::string>& a)
             for (int k = 0; k < 2; k++) {
                 void** b = F<void**>(civ, offs[k]);
                 void** e = F<void**>(civ, offs[k] + 4);
-                int m = 0;
-                for (void** it = b; it && it < e && m < 512; ++it, ++m)
-                    if (*it && !exists(k == 0 ? *it : (uint8_t*)*it - kVSpatial))
+                if (!b || !e || e <= b)
+                    continue;
+                const size_t cap = std::min<size_t>((size_t)(e - b), 512u);
+                if (!skg::readable(b, cap * sizeof(void*)))
+                    continue;
+                for (size_t i = 0; i < cap; ++i)
+                    if (b[i] && !exists(k == 0 ? b[i] : (uint8_t*)b[i] - kVSpatial))
                         un++;
             }
             char line[160];

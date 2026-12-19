@@ -865,7 +865,42 @@ static void state_hook(State_t orig, uint8_t what, void* mgr, void* e1, void* e2
 static void SK_THISCALL h_War(void* m, void* a, void* b) { state_hook(o_War, W_WAR, m, a, b); }
 static void SK_THISCALL h_Ally(void* m, void* a, void* b) { state_hook(o_Ally, W_ALLY, m, a, b); }
 static void SK_THISCALL h_Peace(void* m, void* a, void* b) { state_hook(o_Peace, W_PEACE, m, a, b); }
-static void SK_THISCALL h_Break(void* m, void* a, void* b) { state_hook(o_Break, W_BREAK, m, a, b); }
+
+// BUG-1881: prevent the game's periodic Empire_AttitudeCheck (0x01013370) and native BreakAlliance from eroding
+// or severing the alliance with a partner mirror empire (event 0x4CA76FBD) while allied in non-Rivals Space.
+static bool g_mirror_attitude_fix = true;
+COOP_FIX("space.mirror_attitude", "BUG-1881", g_mirror_attitude_fix,
+         "space: prevent native attitude erosion and BreakAlliance from severing partner mirror alliances");
+static uint32_t g_mirror_attitude_skipped, g_mirror_breaks_blocked;
+using Attitude_t = void(SK_THISCALL*)(void*, void*, float);
+static Attitude_t o_Attitude;
+static void SK_THISCALL h_Attitude(void* self, void* npc, float dt)
+{
+    if (g_mirror_attitude_fix && !spaceext::rivals() && !spacerivals::active() && npc &&
+        skg::readable((const uint8_t*)npc + 0x84, 4) && spaceext::allies_mirror_pol(F<uint32_t>(npc, 0x84))) {
+        g_mirror_attitude_skipped++;
+        return;
+    }
+    o_Attitude(self, npc, dt);
+}
+static void SK_THISCALL h_Break(void* m, void* a, void* b)
+{
+    if (g_mirror_attitude_fix && !spaceext::rivals() && !spacerivals::active()) {
+        auto is_mirror = [](void* e) {
+            return e && skg::readable((const uint8_t*)e + 0x84, 4) &&
+                   spaceext::allies_mirror_pol(F<uint32_t>(e, 0x84));
+        };
+        if (is_mirror(a) || is_mirror(b)) {
+            const uint32_t pol = is_mirror(a) ? F<uint32_t>(a, 0x84) : F<uint32_t>(b, 0x84);
+            if (++g_mirror_breaks_blocked <= 3 || g_mirror_breaks_blocked % 100 == 0)
+                H->log(M, SK_INFO,
+                       "diplomacy: blocked BreakAlliance on partner mirror %08X (%u so far, BUG-1881)",
+                       pol, g_mirror_breaks_blocked);
+            return;
+        }
+    }
+    state_hook(o_Break, W_BREAK, m, a, b);
+}
 
 // first contact with an empire (arriving at its star, landing on its planet, ...)
 static void SK_THISCALL h_Contact(void* empire, int arg)
@@ -1540,14 +1575,16 @@ static std::vector<spaceext::Row> rows()
 
 static std::string status()
 {
-    char b[460];
+    char b[560];
     snprintf(b, sizeof b,
              "diplomacy: %s sent ev=%u state=%u contact=%u got ev=%u state=%u contact=%u snaps sent=%u got=%u fixed=%u"
-             " unknown=%u rivals_skipped=%u kept_away=%u dropped_away=%u tribute tx=%u rx=%u supp=%u undone=%u noop_clr=%u",
+             " unknown=%u rivals_skipped=%u kept_away=%u dropped_away=%u tribute tx=%u rx=%u supp=%u undone=%u noop_clr=%u"
+             " mirror_breaks_blocked=%u attitude_skipped=%u",
              a_ApplyEv && o_ApplyEv ? "on" : "no hooks", g_sent_ev, g_sent_state, g_sent_contact, g_got_ev, g_got_state,
              g_got_contact, g_snaps_sent,
              g_snaps_got, g_fixed, g_unknown, g_skipped_rivals, (unsigned)(g_kept_away ? g_in.size() : 0), g_dropped_away,
-             g_tribute_tx, g_tribute_rx, g_tribute_suppressed, g_tribute_undone, g_tribute_noop_clears);
+             g_tribute_tx, g_tribute_rx, g_tribute_suppressed, g_tribute_undone, g_tribute_noop_clears,
+             g_mirror_breaks_blocked, g_mirror_attitude_skipped);
     return b;
 }
 
@@ -1763,6 +1800,8 @@ static bool init(const SkHost* h, SkMod* m)
         ok = H->hook_create(M, (void*)a_TrSetProgress, (void*)h_TrSetProgress, (void**)&o_TrSetProgress) == 0 && ok;
     if (a_HireAttack)
         ok = H->hook_create(M, (void*)a_HireAttack, (void*)h_HireAttack, (void**)&o_HireAttack) == 0 && ok;
+    if (uintptr_t a_Attitude = S("SporeCoop::Empire_AttitudeCheck")) // BUG-1881 (optional: BreakAlliance guard stays active)
+        ok = H->hook_create(M, (void*)a_Attitude, (void*)h_Attitude, (void**)&o_Attitude) == 0 && ok;
     return ok && o_ApplyEv && o_War && o_Ally && o_Peace && o_Break;
 }
 

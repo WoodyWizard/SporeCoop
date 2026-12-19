@@ -3633,6 +3633,30 @@ static void __fastcall app_update_guard(void* self, void*, uint32_t dt_ms)
     g_app_update_orig(self, dt_ms);
 }
 
+// BUG-1876: in the galaxy menu Sporepedia can draw a species card with in-game "discovery" data
+// (vtable 0x147CA48, GetConsequenceTraits 0xDD1000) that passes cGameNounManager's player (+0x74)
+// to cPlayer::GetConsequenceTrait (0x00C75880). Outside an active game that player pointer is null,
+// causing an AV reading 0 + 0x10FC. Return 0 ("none") when player is null.
+using ConsequenceTraitFn = uint32_t(SK_THISCALL*)(void*, uint32_t);
+static ConsequenceTraitFn g_consequence_trait_orig = nullptr;
+static bool g_trait_without_player_fix = true;
+COOP_FIX("game.trait_without_player", "BUG-1876", g_trait_without_player_fix,
+         "gamefixes: return 0 from cPlayer::GetConsequenceTrait when player is null (Galaxy Menu Sporepedia card crash)");
+static std::atomic<unsigned> g_trait_without_player_guarded{0};
+
+static uint32_t SK_THISCALL consequence_trait_guard(void* player, uint32_t stage)
+{
+    if (!player && g_trait_without_player_fix) {
+        unsigned n = ++g_trait_without_player_guarded;
+        if (n <= 5)
+            H->log(M, SK_WARN,
+                   "game fixes: cPlayer::GetConsequenceTrait called with null player (stage %08X): returning 0 (BUG-1876, #%u)",
+                   stage, n);
+        return 0;
+    }
+    return g_consequence_trait_orig(player, stage);
+}
+
 void frame()
 {
     fxcut_frame();
@@ -4187,6 +4211,12 @@ void init(const SkHost* host, SkMod* mod)
     if (!app_upd_ok)
         g_app_update_orig = nullptr;
     H->log(M, SK_INFO, "game fixes: frame-wide simulation ReadRegionScope %s (BUG-1821)", app_upd_ok ? "on" : "off");
+    uintptr_t ct = H->sym("SporeCoop::cPlayer_GetConsequenceTrait");
+    bool ct_ok = ct && H->hook_create(M, (void*)ct, (void*)&consequence_trait_guard,
+                                      (void**)&g_consequence_trait_orig) == 0;
+    if (!ct_ok)
+        g_consequence_trait_orig = nullptr;
+    H->log(M, SK_INFO, "game fixes: null cPlayer::GetConsequenceTrait guard %s (BUG-1876)", ct_ok ? "on" : "off");
 }
 
 void shutdown()
@@ -4249,7 +4279,8 @@ std::string status()
            std::to_string(g_item_viewer_remapped.load()) + "), spatial event pools reserved " +
            std::to_string(g_spatial_pool_bumped.load()) + ", missing plants substituted " +
            std::to_string(g_missing_plant_substituted.load()) + " (null sizeclass " +
-           std::to_string(g_plant_sizeclass_null_guarded.load()) + "), sim readable cache " +
+           std::to_string(g_plant_sizeclass_null_guarded.load()) + "), null player traits guarded " +
+           std::to_string(g_trait_without_player_guarded.load()) + ", sim readable cache " +
            (g_app_update_orig ? "on" : "off") + ", " +
            reset_status() + "\n";
 }

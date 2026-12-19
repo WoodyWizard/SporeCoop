@@ -20,6 +20,7 @@
 #include "modes.h"
 #include "net/protocol.h"
 #include "sporekit_game.hpp"
+#include "world.h"
 
 namespace adv_editor {
 
@@ -43,6 +44,7 @@ constexpr uintptr_t kClassEntryStride = 0x27E8;
 constexpr uintptr_t kClassEntryBodyOff = 0x08;
 constexpr uintptr_t kResMarkerPoolBeginOff = 0x2C10;
 constexpr uintptr_t kResMarkerPoolEndOff = 0x2C14;
+constexpr uintptr_t kResMarkerPoolCapOff = 0x2C18;
 constexpr uintptr_t kMarkerSlotStride = 0x238;
 constexpr uintptr_t kMarkerSlotBodyOff = 0x04;
 constexpr uint32_t kMarkerSlotFreeBit = 0x80000000u;
@@ -544,6 +546,55 @@ static std::vector<NativeMarkerInfo> scan_native_markers(void* data)
             out.push_back(info);
     }
     return out;
+}
+
+// Counts occupied slots in cScenarioResource's native marker pool (+0x2C10..+0x2C18, 1024-slot preallocated pool).
+// Growing beyond capacity reallocates the pool and dangles existing actors' +0x18 mpScenarioMarker pointers (0x00ED8A1F AV, BUG-1880).
+static size_t native_occupied_marker_slots(void* data, size_t* out_limit = nullptr)
+{
+    const size_t default_limit = wire::adv_editor::kMaxMarkers;
+    if (out_limit)
+        *out_limit = default_limit;
+    void* res = scenario_resource(data);
+    if (!res)
+        return 0;
+    uint8_t* b = skg::field<uint8_t*>(res, kResMarkerPoolBeginOff);
+    uint8_t* e = skg::field<uint8_t*>(res, kResMarkerPoolEndOff);
+    uint8_t* cap = skg::field<uint8_t*>(res, kResMarkerPoolCapOff);
+    if (!b || !e || e < b)
+        return 0;
+    size_t nslots = (size_t)(e - b) / kMarkerSlotStride;
+    size_t cap_slots = (cap && cap >= e) ? (size_t)(cap - b) / kMarkerSlotStride : default_limit;
+    size_t limit = std::min<size_t>(cap_slots > 0 ? cap_slots : default_limit, default_limit);
+    if (out_limit)
+        *out_limit = limit;
+    if (nslots > limit)
+        return nslots;
+    size_t occupied = 0;
+    for (size_t i = 0; i < nslots; i++) {
+        uint8_t* slot = b + i * kMarkerSlotStride;
+        if (!skg::readable(slot, 4))
+            return limit;
+        if ((*(const uint32_t*)slot & kMarkerSlotFreeBit) == 0)
+            occupied++;
+    }
+    return occupied;
+}
+
+static bool marker_pool_at_limit(void* data, const char* where)
+{
+    size_t limit = wire::adv_editor::kMaxMarkers;
+    size_t occupied = native_occupied_marker_slots(data, &limit);
+    if (occupied >= limit) {
+        if (H)
+            H->log(M, SK_WARN,
+                   "adv_editor: refusing %s at native marker pool limit (%zu/%zu; BUG-1880 prevents pool reallocation AV)",
+                   where, occupied, limit);
+        throttled_feed(i18n::tr("Adventure Editor: marker limit reached (1024)",
+                                "Редактор приключений: достигнут лимит объектов (1024)"));
+        return true;
+    }
+    return false;
 }
 
 static void* find_native_marker_by_slot(void* data, uint32_t slot_idx)
@@ -1199,6 +1250,8 @@ static void apply_op_native_now(void* data, const wire::adv_editor::OpApplied& a
         }
         if (!o_CreateMarker || !valid_pos(op.pos) || !valid_rot(op.rot) || !valid_scale(op.scale))
             return;
+        if (marker_pool_at_limit(data, "apply OP_CREATE_MARKER"))
+            return;
         int32_t cid = resolve_or_create_class(data, op.class_id, op.key);
         if (cid < 0)
             return;
@@ -1372,6 +1425,8 @@ static void reconcile_snapshot_native_now(void* data)
     for (const auto& [uid, m] : st.markers) {
         if (new_uid_to_slot.count(uid) || !o_CreateMarker)
             continue;
+        if (marker_pool_at_limit(data, "reconcile snapshot"))
+            break;
         int32_t cid = resolve_or_create_class(data, m.class_id, m.class_key);
         if (cid < 0)
             continue;
@@ -1705,6 +1760,21 @@ static bool host_commit_and_broadcast(uint8_t actor, uint32_t client_op_id, cons
                                       wire::adv_editor::OpReject* out_reject = nullptr,
                                       const std::vector<uint8_t>* pre_delete_blob = nullptr)
 {
+    if (apply_native_on_host && req.kind == wire::adv_editor::OP_CREATE_MARKER) {
+        if (void* data = scenario_data(); data && marker_pool_at_limit(data, "commit OP_CREATE_MARKER")) {
+            wire::adv_editor::OpReject reject;
+            reject.hdr = {g_host.state.draft_key, g_host.state.session_id};
+            reject.client_op_id = client_op_id;
+            reject.reason = wire::adv_editor::REJECT_LIMIT;
+            reject.holder_id = kNoOwner;
+            reject.uid = req.uid;
+            if (out_reject)
+                *out_reject = reject;
+            if (actor != my_id())
+                send_to_peer(actor, wire::adv_editor::K_OP_REJECT, reject, true);
+            return false;
+        }
+    }
     wire::adv_editor::OpApplied applied;
     wire::adv_editor::OpReject reject;
     std::vector<uint8_t> restore_blob;
@@ -1876,6 +1946,8 @@ static void* SK_THISCALL h_CreateMarker(void* data, int class_id, const float* p
 {
     if (!hooks_active())
         return o_CreateMarker(data, class_id, pos, rot, scale);
+    if (marker_pool_at_limit(data, "CreateMarker"))
+        return nullptr;
 
     void* created = nullptr;
     {
@@ -1921,6 +1993,8 @@ static void* SK_THISCALL h_CloneMarker(void* data, void* src_marker)
 {
     if (!hooks_active())
         return o_CloneMarker(data, src_marker);
+    if (marker_pool_at_limit(data, "CloneMarker"))
+        return nullptr;
 
     void* created = nullptr;
     {
@@ -3146,6 +3220,9 @@ std::string command(const std::vector<std::string>& args)
         }
         if (!a_ScenarioRequestReset || !a_StateManagerGet)
             return "ScenarioRequest_Reset or IStateManager unavailable\n";
+        // BUG-1880: End any active Galaxy intro cinematic before entering Adventure Editor so its input lock
+        // does not leave the editor without controls (matches adventure.cpp / vote.cpp).
+        world::end_cinematic("before adventure editor launch");
         uint32_t* req = skg::cdecl_call<uint32_t*>(a_ScenarioRequestReset);
         if (!req || !skg::readable(req, 0x30))
             return "ScenarioRequest_Reset returned null\n";
@@ -3251,6 +3328,8 @@ std::string command(const std::vector<std::string>& args)
         float scale = args.size() >= 6 ? (float)atof(args[5].c_str()) : 1.f;
         if (!wire::adv_editor::valid_pos(pos) || !wire::adv_editor::valid_scale(scale))
             return status_line() + "invalid position or scale\n";
+        if (marker_pool_at_limit(data, "command create"))
+            return status_line() + "refused: native marker pool limit reached (1024)\n";
 
         if (!hooks_active()) {
             // Solo or fix-off: create natively without replication

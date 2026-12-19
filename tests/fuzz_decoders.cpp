@@ -346,7 +346,14 @@ static void fuzz_protocol(uint64_t seed, int iters)
         h.caps = R.below(2) ? kMyCaps : R.u32();
         h.has_token = R.below(2); h.token = ((uint64_t)R.u32() << 32) | R.u32();
         if (R.below(2)) h.version = R.str(60);
-        for (int n = (int)R.below(12), i = 0; i < n; i++) h.families.push_back({R.u8(), R.u16(), R.u16()}); // B6
+        bool seen[256]{};
+        for (int n = (int)R.below(12), i = 0; i < n; i++) {
+            uint8_t fid = (uint8_t)(1 + R.below(255));
+            while (seen[fid])
+                fid = (fid == 255) ? 1 : (uint8_t)(fid + 1);
+            seen[fid] = true;
+            h.families.push_back({fid, (uint16_t)(1 + R.below(65535)), R.u16()}); // B6, BUG-1878
+        }
         h.has_join_proof = R.below(2); if (h.has_join_proof) h.join_proof = R.str(64); // BUG-0867
         return h;
     }, [](const Hello& h) { return (size_t)(2 + 4 + 1 + std::min<size_t>(h.name.size(), 255)); });
@@ -355,7 +362,14 @@ static void fuzz_protocol(uint64_t seed, int iters)
         for (int n = (int)R.below(R.below(8) ? 5 : 256), i = 0; i < n; i++) w.players.push_back({R.u8(), R.str(40)});
         w.ext = R.below(4) != 0;
         w.caps = R.below(2) ? kMyCaps : R.u32();
-        for (int n = (int)R.below(12), i = 0; i < n; i++) w.families.push_back({R.u8(), R.u16(), R.u16()}); // B6
+        bool seen[256]{};
+        for (int n = (int)R.below(12), i = 0; i < n; i++) {
+            uint8_t fid = (uint8_t)(1 + R.below(255));
+            while (seen[fid])
+                fid = (fid == 255) ? 1 : (uint8_t)(fid + 1);
+            seen[fid] = true;
+            w.families.push_back({fid, (uint16_t)(1 + R.below(65535)), R.u16()}); // B6, BUG-1878
+        }
         return w;
     }, [](const Welcome& w) {
         size_t n = 1 + 4 + 1;

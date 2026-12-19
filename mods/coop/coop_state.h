@@ -330,6 +330,8 @@ void host_busy_join(uint8_t id);
 void host_busy_message(uint8_t from, net::Reader& r);
 std::string host_busy_status();
 void host_busy_long_wait(const char* what); // BUG-1419, host: an editor is asked for: the guests wait longer
+void host_busy_guest_editor_wait(bool on);  // BUG-1879, guest: pre-editor long-wait hint to host (MSG_HOST_BUSY)
+bool host_busy_guest_long_waiting(uint8_t id); // BUG-1879, host: guest has an active pre-editor long-wait hint
 
 // ---- defined in coop_cmds.cpp ----
 void register_commands_cell();

@@ -26,6 +26,7 @@
 #include "max_hp_rule.h"
 #include "party_difficulty_logic.h"
 #include "social_logic.h"
+#include "editor_depth_logic.h"
 
 static int g_fail = 0;
 #define CHECK(c)                                                         \
@@ -1231,6 +1232,39 @@ static void test_nest_herd_pick()
     CHECK(pick_best_nest_herd_index(c4, 3, {0.f, 0.f, 0.f}) == 2);
 }
 
+// BUG-1884 (Pandize BUG-9145): editor depth cube 0.05-unit screen axis and vertical facing-camera fallback
+static void test_editor_depth_drag_axis()
+{
+    printf("editor depth drag axis & facing-camera vertical fallback (BUG-1884)\n");
+    using namespace editor_depth;
+    // Normal projected axis across screen: 16 px for 0.05 world step to the right -> 320 px/unit
+    DragAxis a = compute_drag_axis(400.f, 300.f, 416.f, 300.f, true, 300.f);
+    CHECK(!a.fallback && std::fabs(a.dx_px - 16.f) < 1e-4f && std::fabs(a.dy_px) < 1e-4f &&
+          std::fabs(a.world_step - 0.05f) < 1e-5f);
+    CHECK(std::fabs(drag_delta(32.f, 0.f, a.dx_px, a.dy_px, a.world_step) - 0.10f) < 1e-4f);
+    CHECK(std::fabs(drag_delta(-16.f, 0.f, a.dx_px, a.dy_px, a.world_step) + 0.05f) < 1e-4f);
+    // Diagonal step (length 10 px >= 3 px)
+    a = compute_drag_axis(400.f, 300.f, 394.f, 308.f, true, 300.f);
+    CHECK(!a.fallback && std::fabs(drag_delta(-6.f, 8.f, a.dx_px, a.dy_px, a.world_step) - 0.05f) < 1e-4f);
+    // Exactly at threshold (length 3.0 px, denom == 9.0f) stays on projected axis
+    a = compute_drag_axis(0.f, 0.f, 3.f, 0.f, true, 300.f);
+    CHECK(!a.fallback && std::fabs(drag_delta(3.f, 0.f, a.dx_px, a.dy_px, a.world_step) - 0.05f) < 1e-4f);
+    // Facing camera: projected step < 3 px (denom < 9.0f) -> vertical fallback scaled by cube_ppu (up = out, down = in)
+    a = compute_drag_axis(400.f, 300.f, 401.f, 300.f, true, 280.f);
+    CHECK(a.fallback && std::fabs(a.dx_px) < 1e-4f && std::fabs(a.dy_px + 280.f) < 1e-4f);
+    CHECK(std::fabs(drag_delta(0.f, -28.f, a.dx_px, a.dy_px, a.world_step) - 0.10f) < 1e-4f);  // drag up -> out (+)
+    CHECK(std::fabs(drag_delta(0.f, 28.f, a.dx_px, a.dy_px, a.world_step) + 0.10f) < 1e-4f);   // drag down -> in (-)
+    CHECK(std::fabs(drag_delta(50.f, 0.f, a.dx_px, a.dy_px, a.world_step)) < 1e-4f);           // horizontal ignored
+    // Just below threshold (2.0, 2.0 -> denom = 8.0 < 9.0) also triggers fallback
+    a = compute_drag_axis(100.f, 100.f, 102.f, 102.f, true, 200.f);
+    CHECK(a.fallback && std::fabs(drag_delta(0.f, -20.f, a.dx_px, a.dy_px, a.world_step) - 0.10f) < 1e-4f);
+    // Step end behind camera (b_ok == false or NaN) -> vertical fallback, never 0
+    a = compute_drag_axis(400.f, 300.f, NAN, NAN, true, 0.f);
+    CHECK(a.fallback && std::fabs(drag_delta(0.f, -30.f, a.dx_px, a.dy_px, a.world_step) - 0.10f) < 1e-4f);
+    a = compute_drag_axis(400.f, 300.f, 420.f, 300.f, false, 250.f);
+    CHECK(a.fallback && std::fabs(drag_delta(0.f, -25.f, a.dx_px, a.dy_px, a.world_step) - 0.10f) < 1e-4f);
+}
+
 int main(int argc, char** argv)
 {
     g_nofix = argc > 1 && std::string(argv[1]) == "--nofix";
@@ -1258,6 +1292,7 @@ int main(int argc, char** argv)
     test_walk_gait();
     test_standing_replace();
     test_nest_herd_pick();
+    test_editor_depth_drag_axis();
     // BUG-1821: pack_spares_partners must never clear mpTarget when a creature targets its own owner/pack owner
     CHECK(!npc_rules::should_clear_partner_target(1, 0, 1, false, false)); // Guest 1 family targeting Guest 1 puppet -> keep
     CHECK(!npc_rules::should_clear_partner_target(0, 1, 1, false, false)); // Guest 1 packmate targeting Guest 1 puppet -> keep

@@ -704,10 +704,13 @@ bool submit_now(void* req)
     int budget = game::mode_id() == modes::kCell ? cellsync::editor_budget() : -1;
     bool r{};
     host_busy_long_wait("a held editor request goes to the game"); // BUG-1419: before the editor's load stands us
+    host_busy_guest_editor_wait(true);                             // BUG-1879: guest -> host pre-editor long-wait hint
     {
         callguard::Hold vote_bypass(g_vote_bypass);
         r = o_Submit(req);
     }
+    if (!r)
+        host_busy_guest_editor_wait(false);
     if (r)
         g_editor_submitted_at = H->time_seconds();
     if (r && budget >= 0)
@@ -1325,9 +1328,13 @@ bool SK_CDECL h_Submit(void* req)
     }
     if (req && !req_stage_end && (mode == modes::kCreature || mode == modes::kTribe || mode == modes::kCiv))
         clear_stage_end_flag(mode, "in-stage editor submitted");
-    if (req)
+    if (req) {
         host_busy_long_wait("an editor request goes to the game"); // BUG-1419 (the host's own, not held)
+        host_busy_guest_editor_wait(true);                         // BUG-1879 (guest's own editor about to load)
+    }
     bool r = o_Submit(req);
+    if (req && !r)
+        host_busy_guest_editor_wait(false);
     if (r)
         g_editor_submitted_at = H->time_seconds();
     return r;
@@ -1893,7 +1900,9 @@ static bool vote_kick_stuck(uint8_t id, double now)
     // GD-66 (BUG-1817): slow-loading or editing Guests get 120 s grace (matching host_busy::kLongWaitMs)
     // before stuck-kick fires so they are never kicked and stripped of Rivals Influence during load screens.
     const double limit =
-        (m == modes::kLoad || m == modes::kEditor || m == modes::kEdit) ? (busy_model::kLongWaitMs / 1000.0) : kStuckS;
+        (m == modes::kLoad || m == modes::kEditor || m == modes::kEdit || host_busy_guest_long_waiting(id))
+            ? (busy_model::kLongWaitMs / 1000.0)
+            : kStuckS;
     if (age < limit)
         return false;
     static uint8_t asked_id = 0xFF;
