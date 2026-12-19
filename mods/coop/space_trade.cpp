@@ -182,6 +182,8 @@ COOP_FIX("trade.offer_answer", "BUG-1491", g_offer_answer_fix,
 static uint32_t g_offers_declined_full, g_cancel_unknown, g_offers_unanswered;
 static size_t g_offer_limit = kMaxOffers; // tests (BUG-1491): `coop.space trade offerlimit <n>`
 static double g_offer_life = kOfferLife;  // tests (BUG-1485): `coop.space trade offerlife <s>` (both games of a test)
+static bool g_offer_alliance_fix = true;
+COOP_FIX("trade.offer_alliance", "BUG-1920", g_offer_alliance_fix, "space: end open spice offers when the alliance ends");
 static uint32_t g_kept_at_end;
 static uint32_t g_owed_paid, g_owed_dropped;
 static uint32_t g_owed_kept;        // BUG-0225: owed items kept for another game (as last decided)
@@ -758,11 +760,19 @@ static void pay_now(const Out& o, int n, const std::string& why)
                      (ok ? "" : spaceext::tr(": no room, lost", ": нет места, потеряно")));
 }
 
+static bool offer_allowed(uint8_t from)
+{
+    return spaceext::rivals() && partner_here(from) && spacerivals::can_jump_to_partner(from);
+}
+
 static void answer_offer(uint32_t id, bool accept, int from = -1)
 {
     for (size_t i = 0; i < g_offers.size(); i++) {
         if (g_offers[i].id != id || (from >= 0 && g_offers[i].from != from))
             continue;
+        // BUG-1920: a war declaration can arrive between drawing the row and clicking it.
+        if (accept && g_offer_alliance_fix && !offer_allowed(g_offers[i].from))
+            accept = false;
         if (accept && g_wait_restore_fix && inv_restore_pending()) { // BUG-1034: the hold is not ours yet
             g_offer_waits++;
             spaceext::notice(spaceext::tr("Your cargo hold is being restored: accept in a moment",
@@ -1157,7 +1167,7 @@ static void handle(uint8_t kind, uint8_t origin, net::Reader& r, bool stale_deli
         if (!m.read(r))
             return;
         uint32_t id = m.id, planet = m.planet;
-        if (!spacerivals::can_jump_to_partner(origin)) { // BUG-1786 (SPACE-04): decline & refund non-allied rival offers
+        if (g_offer_alliance_fix ? !offer_allowed(origin) : !spacerivals::can_jump_to_partner(origin)) {
             decline_offer(origin, id);
             return;
         }
@@ -2017,8 +2027,9 @@ static void tick(double now)
             continue;
         }
         // unanswered for too long, or the host ended rivals mode (one budget again: nothing to pay)
-        if (now - g_offers[i].t > g_offer_life || !spaceext::rivals()) {
-            answer_offer(g_offers[i].id, false); // erases it
+        if (now - g_offers[i].t > g_offer_life || !spaceext::rivals() ||
+            (g_offer_alliance_fix && !spacerivals::can_jump_to_partner(g_offers[i].from))) {
+            answer_offer(g_offers[i].id, false, g_offers[i].from); // erases it
             continue;
         }
         i++;
