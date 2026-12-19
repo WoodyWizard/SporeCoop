@@ -4513,20 +4513,24 @@ static bool add_spice(const Key& key, int n)
     return ok;
 }
 
-static uint8_t gift_target()
+static bool g_gift_ally_fix = true;
+COOP_FIX("space.gift_ally", "BUG-1943", g_gift_ally_fix, "space: require an alliance to send and receive direct spice gifts");
+static bool gift_ally(uint8_t id) { return !g_gift_ally_fix || spacerivals::can_jump_to_partner(id); }
+
+static uint8_t gift_target(uint8_t requested)
 {
     if (C.sess)
         for (auto& p : C.sess->players())
-            if (p.id != C.sess->my_id())
+            if (p.id != C.sess->my_id() && (requested == 0xFF || requested == p.id) && gift_ally(p.id))
                 return p.id;
     return 0xFF;
 }
 
-int spice(std::string& to)
+int spice(std::string& to, uint8_t target)
 {
     if (!in_space() || !connected() || spaceext::hold_outgoing_cargo())
         return -1;
-    uint8_t t = gift_target();
+    uint8_t t = gift_target(target);
     if (t == 0xFF)
         return -1;
     to = name(t);
@@ -4539,20 +4543,15 @@ int give_spice(int n, uint8_t to)
 {
     if (!in_space() || !connected() || spaceext::hold_outgoing_cargo())
         return 0;
-    if (to != 0xFF) { // BUG-1050: the recipient coop's give target names; it must be another player of the session
-        bool ok = false;
-        if (C.sess)
-            for (auto& p : C.sess->players())
-                ok |= p.id == to && to != C.sess->my_id();
-        if (!ok)
-            return 0;
-    } else
-        to = gift_target();
+    // Check the exact recipient again at click time. Never redirect a stale choice to a different ally.
+    to = gift_target(to);
+    if (to == 0xFF)
+        return 0;
     void* inv = inventory();
     Key k;
     int c = 0;
     int i = find_spice(inv, k, c);
-    if (to == 0xFF || i < 0 || n <= 0)
+    if (i < 0 || n <= 0)
         return 0;
     n = std::min(n, c);
     void* out = nullptr;
@@ -5455,7 +5454,9 @@ static void on_gift(uint8_t kind, uint8_t origin, const Key& k, int n)
         g_gifts_held.push_back({origin, k, n});
         return;
     }
-    const bool restoring = kind == K_GIFT && spaceext::hold_grants();
+    // A war can start while a gift is in flight or waiting for a cargo restore. A refund is still owed.
+    const bool blocked = kind == K_GIFT && !gift_ally(origin);
+    const bool restoring = kind == K_GIFT && !blocked && spaceext::hold_grants();
     if (restoring && g_gifts_wait.size() < 64) { // BUG-1415: not into the replaced hold
         g_gifts_wait.push_back({{origin, k, n}, spaceext::world_epoch()});
         g_gift_waited++;
@@ -5480,7 +5481,7 @@ static void on_gift(uint8_t kind, uint8_t origin, const Key& k, int n)
         if (other_world || spaceext::hold_grants() || !add_spice(k, n)) { // BUG-1415: not into the replaced hold
             g_gifts_owed.push_back({k, n, g.epoch, g.tag});
             g_gift_back_owed++;
-            if (C.notice) {
+            if (C.notice && gift_ally(origin)) {
                 char b[220];
                 snprintf(b, sizeof b, i18n::tr("%s had no room: %d spice comes back to your cargo hold in Space"),
                          name(origin).c_str(), n);
@@ -5491,14 +5492,17 @@ static void on_gift(uint8_t kind, uint8_t origin, const Key& k, int n)
         g_gift_back_paid++;
         if (C.notice) {
             char b[200];
-            snprintf(b, sizeof b, i18n::tr("%s had no room: %d spice came back"), name(origin).c_str(), n);
+            if (gift_ally(origin))
+                snprintf(b, sizeof b, i18n::tr("%s had no room: %d spice came back"), name(origin).c_str(), n);
+            else
+                snprintf(b, sizeof b, i18n::tr("%d spice came back to your cargo hold"), n);
             C.notice(b);
         }
         return;
     }
     {
         // A full waiting queue must take the same return path as a full inventory.
-        if (!(restoring && g_gift_full_fix) && !(kind == K_GIFT && g_gift_noroom) && add_spice(k, n)) {
+        if (!blocked && !(restoring && g_gift_full_fix) && !(kind == K_GIFT && g_gift_noroom) && add_spice(k, n)) {
             if (kind == K_GIFT)
                 g_gifts_got++;
             if (C.notice) {
@@ -5509,13 +5513,13 @@ static void on_gift(uint8_t kind, uint8_t origin, const Key& k, int n)
                          name(origin).c_str(), n);
                 C.notice(b);
             }
-        } else if (kind == K_GIFT) { // no free cargo slot: send it back
+        } else if (kind == K_GIFT) { // no alliance or no free cargo slot: send it back
             net::Writer w;
             wire::space_core::Gift gm{origin, {}, n};
             memcpy(gm.key.v, k.v, sizeof gm.key.v);
             gm.write(w);
             send(K_GIFT_BACK, w);
-            if (C.notice) {
+            if (!blocked && C.notice) {
                 char b[200];
                 snprintf(b, sizeof b, i18n::tr("no free cargo slot for %s's spice"), name(origin).c_str());
                 C.notice(b);

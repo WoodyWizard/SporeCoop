@@ -1279,6 +1279,9 @@ static void session_end()
 }
 
 // ---------------- the Space page ----------------
+static bool g_war_target_fix = true;
+COOP_FIX("space.war_target", "BUG-1944", g_war_target_fix, "space: name the target on each Declare war row");
+
 static std::vector<spaceext::Row> rows()
 {
     std::vector<spaceext::Row> v;
@@ -1354,7 +1357,9 @@ static std::vector<spaceext::Row> rows()
             }
             v.push_back(std::move(r));
             spaceext::Row w;
-            w.text = "";
+            // This row can be the first on a page, separate from the alliance row above it.
+            if (g_war_target_fix)
+                w.text = nm;
             w.button = spaceext::tr("Declare war", "Объявить войну");
             w.on_click = act(A_WAR, id);
             v.push_back(std::move(w));
