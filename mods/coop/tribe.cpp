@@ -2031,6 +2031,29 @@ void apply_held_tool(void* c, float v)
 }
 // BUG-0652 (above kMemberFields)
 static uint32_t g_leaders_set;
+static bool g_leader_scale_fix = true;
+COOP_FIX("tribe.leader_scale", "BUG-1940", g_leader_scale_fix, "tribe: update both citizen sizes when a guest changes native leader");
+
+// SetChieftain applies the new leader's native size only. The old leader
+// needs an adult size, and either member may also have a co-op marker.
+static void refresh_leader_scale(const game::LiveRef& ref, void* tribe, bool leader)
+{
+    void* c = game::live(ref);
+    if (!c || F<void*>(c, kOwnerTribeOff) != tribe || F<uint8_t>(c, kAgeOff) != 1 ||
+        game::is_dead(c) || is_leader(c) != leader)
+        return;
+    auto it = g_chief_scale.find(c);
+    const bool marked = it != g_chief_scale.end() && it->second.serial == ref.serial;
+    if (leader && !marked)
+        return;
+    const float base = vcall<float>(c, 0x80 / 4, 0);
+    if (!std::isfinite(base) || base <= 0.01f || base > 10.f)
+        return;
+    if (marked)
+        it->second.base = base;
+    vcall<void>((uint8_t*)c + 0xC0, 0x40 / 4, marked ? base * 1.3f : base);
+}
+
 static float read_leader(void* c) { return is_leader(c) ? 2.f : 1.f; }
 static void apply_leader(void* c, float v)
 {
@@ -2043,11 +2066,22 @@ static void apply_leader(void* c, float v)
         g_hand_waits++;
         return;
     }
-    void* old = F<void*>(tribe, 0x11C);
+    const auto old = game::live_ref(F<void*>(tribe, 0x11C), kMemberNoun);
+    const auto next = game::live_ref(c, kMemberNoun);
+    const auto owner = game::live_ref(tribe, kTribeNoun);
+    if (!next || !owner)
+        return;
+    const auto old_id = old ? member_id(old.p) : 0;
     thiscall<void>(a_SetChieftain, tribe, c);
+    if (!game::alive(owner) || !game::alive(next) || F<void*>(tribe, 0x11C) != c)
+        return;
+    if (g_leader_scale_fix) {
+        refresh_leader_scale(old, tribe, false);
+        refresh_leader_scale(next, tribe, true);
+    }
     if (g_leaders_set++ < 5)
         H->log(M, SK_INFO, "tribe: member #%u leads its tribe here too, as in the host's game (the leader was %s, BUG-0652)",
-               member_id(c), old ? ("#" + std::to_string(member_id(old))).c_str() : "none");
+               member_id(c), old_id ? ("#" + std::to_string(old_id)).c_str() : "none");
 }
 static const fields::Field kHeldTool{fields::F_TOOL, "tool", read_held_tool, apply_held_tool, 0.01f, 0.f, 32.f}; // (0: no tool, BUG-1043)
 static const fields::Field kToolFields[] = {kHeldTool};

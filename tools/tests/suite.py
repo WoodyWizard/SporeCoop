@@ -780,6 +780,7 @@ add('away_stages_override_off', 'SPORE_FIX_OFF=diag.override_out ' + P + 'coop_a
 add('tribe_chief_removed', P + 'coop_tribe_chief_removed.py', warm=True, minutes=3, fixture='tribe')  # a chief removed at once (BUG-0081; --nofix fails)
 add('tribe_epic_dying', P + 'coop_tribe_epic_dying.py', warm=True, minutes=6, fixture='tribe')  # BUG-0171: blows on the co-op epic at and after its death keep both games drawing (SPORE_FIX_OFF=tribe.hit_dead: the old command)
 add('tribe_epic_dying_slow', 'SPORE_FPS=20 SPORE_NET=player ' + P + 'coop_tribe_epic_dying.py', minutes=8)  # BUG-0171 at 20 fps over the player network
+add('tribe_leader_scale', P + 'coop_tribe_leader_scale.py', minutes=3, fixture='tribe')
 add('tribe_chief_save', P + 'coop_tribe_chief_save.py', minutes=5, fixture='tribe')
 add('tribe_epic', P + 'coop_tribe_epic.py', warm=True, minutes=4, fixture='tribe')  # epic hitters, herd, save, chiefs after the session (BUG-0146, BUG-0121, BUG-0067; --nofix fails)
 add('tribe_editor_world', P + 'coop_tribe_editor_world.py', warm=True, minutes=5, fixture='tribe')  # an editor visit keeps the co-op epic tracked, out of the share save (BUG-0217; --nofix fails)
