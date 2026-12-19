@@ -150,7 +150,6 @@ static std::map<uint8_t, Live> g_live;
 static std::map<std::string, Record> g_recs; // stable key (or "id:N" without one: memory only) -> record
 static std::map<uint8_t, LeftFood> g_left_food; // Cell: guests that left this session (expires after 90 s)
 static uint32_t g_store_serial;
-static bool g_switch_due, g_due_at_end; // host, Cell: a click kept until every bar is full
 static EndGate g_gate;
 static TableThrottle g_table_throttle;
 static std::vector<uint8_t> g_table_last;
@@ -292,7 +291,7 @@ static void recs_save(pstore::Store& s, int64_t now)
     if (!C.sess || C.sess->role() != net::Role::Host)
         return;
     for (auto& [k, r] : g_recs) {
-        if (k.rfind("s:", 0) != 0 && !(k == "host" && sane(r.v)))
+        if (!sane(r.v) || (k.rfind("s:", 0) != 0 && k != "host"))
             continue; // no stable key: memory only (the host's own record holds its revive debt, WP-R1)
         std::string name;
         for (auto& p : C.sess->players())
@@ -315,11 +314,10 @@ static bool g_store_reg = store::add({pstore::kRecProgress, recs_save, recs_adop
 static void host_record(uint8_t player, const Values& v)
 {
     Record& r = g_recs[key_of(player)];
-    uint32_t w = world_now();
-    // BUG-1751: zero Creature revive DNA debt when switching to a different world
-    if (r.world != 0 && w != 0 && r.world != w)
-        r.debt = 0.f;
-    r.world = w;
+    const uint32_t w = world_now();
+    if (!w && r.world)
+        return; // Keep the known record intact until the next world has an identity.
+    r.bind_world(w);
     r.v = v; // (the debt column stays within the same world: WP-R1)
 }
 
@@ -339,10 +337,10 @@ static Record& host_own_record()
     Record& r = g_recs[kHostKey];
     Values v;
     if (local_values(v) && sane(v)) { // (a record that is not a stage's own values does not decode: never written)
-        uint32_t w = world_now();
-        if (r.world != 0 && w != 0 && r.world != w)
-            r.debt = 0.f; // BUG-1751
-        r.world = w;
+        const uint32_t w = world_now();
+        if (!w && r.world)
+            return r;
+        r.bind_world(w);
         r.v = v;
     }
     return r;
@@ -351,7 +349,7 @@ float local_debt()
 {
     if (C.sess && C.sess->role() == net::Role::Host) {
         auto it = g_recs.find(kHostKey);
-        return it == g_recs.end() ? 0.f : it->second.debt;
+        return it == g_recs.end() || it->second.world != world_now() ? 0.f : it->second.debt;
     }
     return g_debt;
 }
@@ -362,7 +360,7 @@ float pay_debt(float gain)
     float* d = nullptr;
     if (C.sess->role() == net::Role::Host) {
         auto it = g_recs.find(kHostKey);
-        if (it == g_recs.end() || !(it->second.debt > 0))
+        if (it == g_recs.end() || it->second.world != world_now() || !(it->second.debt > 0))
             return gain;
         d = &host_own_record().debt;
     } else {
@@ -386,16 +384,7 @@ void charge_debt(uint8_t player, float amount)
         return;
     const uint8_t me = C.sess->my_id();
     Record& r = player == me ? host_own_record() : g_recs[key_of(player)];
-    uint32_t w = world_now();
-    if (r.world != 0 && w != 0 && r.world != w) {
-        r.debt = 0.f; // BUG-1751: never add new world's debt on top of another world's debt
-        r.world = w;
-    }
-    if (player != me && r.world == 0) { // (a guest that never reported: its record starts here)
-        r.world = w;
-        if (auto it = g_live.find(player); it != g_live.end() && it->second.reported)
-            r.v = it->second.v;
-    }
+    r.bind_world(world_now());
     r.debt = std::min(revive::kMaxDebt, r.debt + amount);
     if (player != me)
         send_debt(player, kDebtAdd, amount);
@@ -431,7 +420,7 @@ static void host_start_tick()
         g_decided = g_effective = false;
         if (was && C.sess->connected())
             send_table(H->time_seconds()); // the guests hear "not played" at once (the setting or the world changed)
-        g_switch_due = false;
+        g_gate = {};
         return;
     }
     if (g_decided)
@@ -485,15 +474,15 @@ static void host_tick(double now)
     if (!g_effective)
         return;
     // the kept click runs once every bar is full (outside the frame, as the vote's action runs it)
-    if (g_switch_due && game::mode_id() == modes::kCell && !(C.vote_active && C.vote_active()) && all_full()) {
-        g_switch_due = false;
+    if (g_gate.pending && game::mode_id() == modes::kCell && !(C.vote_active && C.vote_active()) && all_full()) {
+        g_gate.pending = false;
         g_resumes++;
         H->log(M, SK_INFO, "own progress: every player's bar is full: the kept click on History's check goes on");
         if (C.resume_end)
-            C.resume_end(g_due_at_end);
+            C.resume_end(g_gate.at_end);
     }
     if (game::mode_id() != modes::kCell)
-        g_switch_due = false;
+        g_gate.pending = false;
 }
 
 // ---- guest: our values back after a copy of the host's world opened, then the reports
@@ -612,7 +601,7 @@ static void notice_tick(double now)
     if (all && !g_was_all && C.sess->players().size() > 1) {
         g_all_notices++;
         if (is_host())
-            feed(m == modes::kCell ? (g_switch_due ? i18n::tr("Every player's bar is full: the vote to move on to the Creature stage starts")
+            feed(m == modes::kCell ? (g_gate.pending ? i18n::tr("Every player's bar is full: the vote to move on to the Creature stage starts")
                                                    : i18n::tr("Every player's bar is full: click History's check to move on to the Creature stage together"))
                                    : i18n::tr("Every player's bar is full: use the evolve button to move on to the Tribe stage together (a vote follows)"));
         else {
@@ -728,7 +717,7 @@ void tick(double now)
     if (active() && !creature_rivals::use_own_progress() && !cellsync::rivals_active())
         notice_tick(now);
     else
-        g_switch_due = false;
+        g_gate.pending = false;
 }
 
 bool hold_stage_end(bool cell, bool at_end)
@@ -739,11 +728,11 @@ bool hold_stage_end(bool cell, bool at_end)
     const bool all = all_full(&waiting);
     switch (g_gate.click(all, H->time_seconds())) {
     case End::Go:
-        g_switch_due = false;
+        g_gate.pending = false;
         return false;
     case End::Force:
         g_forced++;
-        g_switch_due = false;
+        g_gate.pending = false;
         feed(force_text(waiting));
         H->log(M, SK_INFO, "own progress: the host moves on without %s (a second click, the vote decides)", waiting.c_str());
         return false;
@@ -752,8 +741,8 @@ bool hold_stage_end(bool cell, bool at_end)
     }
     g_holds++;
     if (cell) {
-        g_switch_due = true;
-        g_due_at_end = at_end;
+        g_gate.pending = true;
+        g_gate.at_end = at_end;
     }
     feed(hold_text(cell, waiting));
     H->log(M, SK_INFO, "own progress: the stage end waits until every player's bar is full (%s; %s)", waiting.c_str(),
@@ -877,7 +866,7 @@ void on_message(uint8_t from, net::Reader& r)
                 return;
             g_debt_in++;
             auto it = g_recs.find(key_of(from));
-            if (it != g_recs.end())
+            if (it != g_recs.end() && it->second.world == world_now())
                 it->second.debt = d;
         }
         return;
@@ -960,7 +949,6 @@ static void on_session_end()
     g_store_serial = 0;  // BUG-1751: force re-hydration from per-world store on next hosted session
     g_live.clear();
     g_left_food.clear();
-    g_switch_due = false;
     g_decided = g_effective = false;
     g_join_check.clear();
     g_gate = {};
@@ -985,12 +973,16 @@ static void on_session_end()
 LIFECYCLE_HOOK("own_progress.session", lifecycle::kSessionEnd, -10, [](const lifecycle::Ctx&) { on_session_end(); }, false);
 WORLD_STATE("own_progress.world", nullptr,
             [] {
+                g_live.clear(); // BUG-1893: no revive fee or progress from a previous world.
+                g_table.clear();
+                g_table_got = -100;
+                g_gate = {}; // BUG-1901: a kept click and the second-click window belong to one world.
                 g_left_food.clear(); // BUG-1682 (#1): clear left-guest level holds and banked food on world change
                 g_bank = 0;
                 g_level_told = -1;
                 g_level_told_at = -1e9;
             },
-            []() -> size_t { return g_left_food.size() + (g_bank > 0 ? 1 : 0); });
+            []() -> size_t { return g_live.size() + g_table.size() + g_gate.pending + g_left_food.size() + (g_bank > 0); });
 // registered below (kPlayerJoin, BUG-1533); with core.player_events off session_glue.cpp's cb.player_join calls it
 void on_player_join(uint8_t id)
 {
@@ -1069,7 +1061,7 @@ std::string status()
              "  decided=%d effective=%d host_active=%d synced=%d switch_due=%d at_end=%d asks=%u sets=%u applied=%u "
              "reports_in=%u reports_out=%u gains_out=%u gains_in=%u owed=%.1f holds=%u forced=%u resumes=%u tables_in=%u "
              "full_notices=%u all_notices=%u waits_told=%u refused_starts=%u kicked=%u loaded=%u saved=%u\n",
-             (int)g_decided, (int)g_effective, (int)g_host_active, (int)g_synced, (int)g_switch_due, (int)g_due_at_end,
+             (int)g_decided, (int)g_effective, (int)g_host_active, (int)g_synced, (int)g_gate.pending, (int)g_gate.at_end,
              g_asks, g_sets, g_applied, g_reports_in, g_reports_out, g_gains_out, g_gains_in, g_gain_owed, g_holds,
              g_forced, g_resumes, g_tables_in, g_full_notices, g_all_notices, g_waits_told, g_refused_starts, g_kicked,
              g_loaded, g_saved);

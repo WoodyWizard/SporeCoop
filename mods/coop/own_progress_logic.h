@@ -167,6 +167,7 @@ constexpr double kForceWindow = 10.0;
 enum class End { Go, Hold, Force };
 struct EndGate {
     double refused_at = -1e9;
+    bool pending = false, at_end = false; // Cell holds a click until the last bar fills in this world.
     End click(bool all, double now)
     {
         if (all) {
@@ -348,6 +349,16 @@ struct Record {
     Values v;
     float debt = 0;
     bool operator==(const Record&) const = default;
+
+    // BUG-1893: the first operation in a new world can be a charge before any values have arrived.
+    void bind_world(uint32_t id)
+    {
+        if (world != id) {
+            world = id;
+            v = {};
+            debt = 0;
+        }
+    }
 };
 inline std::vector<uint8_t> encode(const Record& x)
 {
