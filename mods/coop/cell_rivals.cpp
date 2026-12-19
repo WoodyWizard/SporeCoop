@@ -31,7 +31,7 @@ COOP_FIX("cell.rivals_wscale_solo_safe", "BUG-1568", g_fix_rivals_wscale_solo_sa
 // BUG-1603: persist each guest's Cell Rivals food & unlocked parts across disconnects/rejoins so rejoining guests do
 // not lose their evolution bar progress back to the host's lower save state.
 static bool g_fix_cell_rejoin_progress = true;
-COOP_FIX("rivals.cell_rejoin_progress", "BUG-1603", g_fix_cell_rejoin_progress,
+COOP_FIX("rivals.cell_rejoin_progress", "BUG-1603 BUG-1918 BUG-1919", g_fix_cell_rejoin_progress,
          "cell: remember each player's Cell Rivals food and unlocked parts across disconnects and restore on rejoin");
 
 static bool g_fix_rivals_food_ack = true;
@@ -59,6 +59,7 @@ struct RivalPlayer {
     float scale = 0.f;  // BUG-1807 (GD-05): live world_scale reported by peer for symmetric scale guard
     bool reported = false;
     cell_rivals_logic::RollbackTracker rollback;
+    cell_rivals_logic::EqualRestore equal_restore;
 };
 
 struct RivalsStats {
@@ -891,11 +892,12 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         if (pm_scale > 0.f)
             rp.scale = pm_scale;
         double now = H ? H->time_seconds() : 0.0;
+        bool reloaded = false;
         if (g_fix_rivals_food_ack) {
             std::optional<uint32_t> applied;
             if (r.left() >= 4)
                 applied = r.u32();
-            rp.rollback.observe_world(r.left() >= 4 ? r.u32() : 0);
+            reloaded = rp.rollback.observe_world(r.left() >= 4 ? r.u32() : 0);
             if (!rp.rollback.accept(applied, now))
                 return;
         }
@@ -903,13 +905,19 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         // finishing the host save reload still gets its saved food & parts restored right after the save loads.
         if (g_fix_cell_rejoin_progress && !pkey.empty()) {
             if (const auto* saved = g_saved_prog.begin_report(pkey, !rp.reported, rp.kills)) {
-                if (!rp.reported && now + 45.0 > g_rejoin_window_until[from])
+                // BUG-1918: a guest can report before the save loads. Restart the restore window
+                // on the first report from the loaded world, without adding the saved kills again.
+                const bool first = !rp.reported || reloaded;
+                if (first) {
                     g_rejoin_window_until[from] = now + 45.0;
+                    g_last_restore_tx[from] = -100.0;
+                    rp.equal_restore = {};
+                }
                 uint16_t missing_parts = (uint16_t)(saved->parts_mask & ~pm.parts_mask);
                 auto sp_it = g_saved_spent.find(pkey);
                 // BUG-1910: the optional rollback receipt identifies a guest that reads guarded restores.
                 const bool equal = rp.rollback.supports_ack && sp_it != g_saved_spent.end() &&
-                                   saved->restore_equal(!rp.reported, pm, pm_spent, sp_it->second);
+                                   rp.equal_restore.needed(first, *saved, pm, pm_spent, sp_it->second);
                 if (now <= g_rejoin_window_until[from] && (saved->food > pm.food || missing_parts != 0 || equal)) {
                     int32_t target_food = std::max(saved->food, pm.food);
                     uint16_t target_parts = (uint16_t)(saved->parts_mask | pm.parts_mask);
@@ -930,8 +938,11 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                         g_last_restore_tx[from] = now;
                         net::Writer rw;
                         write_restore_progress(rw, {target_food, target_parts, target_plant});
-                        if (target_plant >= 0 && target_spent)
+                        if (target_plant >= 0 && target_spent) {
                             write_progress_spent(rw, target_spent);
+                            if (rp.rollback.guest_world)
+                                rw.u32(rp.rollback.guest_world);
+                        }
                         if (equal) {
                             rw.u32((uint32_t)pm.plant);
                             write_progress_spent(rw, pm_spent);
@@ -1176,6 +1187,9 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             return;
         // BUG-1771 (EARLY-02): optional trailing spent DNA (backwards-compat with older Host)
         auto rm_spent = read_progress_spent(r);
+        // Updated hosts echo the recipient's world before the optional eight-byte equal-total guard.
+        if ((r.left() == 4 || r.left() == 12) && r.u32() != world_id::tracker().cur.serial)
+            return;
         ProgressMsg cur{};
         if (!read_local_progress(cur))
             return;

@@ -682,6 +682,20 @@ static void test_rejoin_progress_persistence()
     CHECK(saved.restore_equal(true, {250, 80, 1, 100}, 15, -40), "BUG-1910: equal diet can mask a lost refund");
     CHECK(!saved.restore_equal(false, inherited, 15, -40), "BUG-1910: later editor changes are legitimate");
     CHECK(!saved.restore_equal(true, inherited, std::nullopt, -40), "BUG-1910: no guessed spend on old reports");
+    EqualRestore retry;
+    CHECK(retry.needed(true, saved, inherited, 15, -40), "BUG-1919: start restoring inherited values");
+    CHECK(retry.needed(false, saved, inherited, 15, -40), "BUG-1919: repeat until the correction arrives");
+    CHECK(!retry.needed(false, saved, {250, 80, 1, 100}, -40, -40), "BUG-1919: saved values settle the attempt");
+    CHECK(!retry.needed(false, saved, inherited, 15, -40), "BUG-1919: do not restore over later play");
+    RollbackTracker reported;
+    CHECK(!reported.observe_world(1) && !reported.observe_world(1), "BUG-1918: an editor keeps the same world");
+    CHECK(retry.needed(reported.observe_world(2), saved, inherited, 15, -40),
+          "BUG-1918: a loaded world starts a new comparison even after the first report");
+    CHECK(!retry.needed(false, saved, inherited, 20, -40) && !retry.needed(false, saved, inherited, 15, -40),
+          "BUG-1919: a new edit cancels the pending comparison");
+    CHECK(retry.needed(true, saved, inherited, 15, -40) &&
+              !retry.needed(false, saved, {256, 80, 1, 41}, 15, -40),
+          "BUG-1919: a meal cancels the pending comparison");
     net::Writer expected;
     expected.u32(35);
     write_progress_spent(expected, 15);

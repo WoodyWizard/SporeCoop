@@ -956,6 +956,26 @@ struct SavedCellEntry {
     }
 };
 
+// BUG-1919: a guest may repeat its inherited values while waiting for a restore or visiting an editor.
+// Retry only this exact input. Acknowledgement, a new edit or a meal ends the attempt.
+struct EqualRestore {
+    int32_t food = -1;
+    int32_t plant = -1;
+    std::optional<int32_t> spent;
+
+    bool needed(bool first, const SavedCellEntry& saved, const ProgressMsg& report,
+                std::optional<int32_t> current_spent, int32_t saved_spent)
+    {
+        const bool repeated = food == report.food && plant == report.plant && spent == current_spent;
+        if (!saved.restore_equal(first || repeated, report, current_spent, saved_spent)) {
+            *this = {};
+            return false;
+        }
+        *this = {report.food, report.plant, current_spent};
+        return true;
+    }
+};
+
 struct CellProgressMemory {
     std::map<std::string, SavedCellEntry> by_key;
 
