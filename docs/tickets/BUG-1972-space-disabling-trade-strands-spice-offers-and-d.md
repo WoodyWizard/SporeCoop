@@ -1,14 +1,14 @@
 ---
 id: BUG-1972
 title: Space: disabling trade strands spice offers and drops gift refunds
-status: open
+status: fixed
 kind: bug
 stage: Space
 reported: 2026-12-19
 source: Follow-up to BUG-0196, BUG-1838 and BUG-1920
 role: both
 versions: 0.8.8.7
-fixed_in:
+fixed_in: unreleased
 branch: fix/stability-dec19
 commits: c9139da2
 tests: space_trade_off
@@ -41,7 +41,9 @@ Inventory restoration and already accepted deliveries keep their normal processi
   open, refunded zero charges and queued no reply.
 - PASS in out/dec19d/space/trade_off_after.log. With simulated inventories, the updated
   handlers cleared the offer, queued its refusal and returned all five charges.
-- Pending a post-fix space_trade_off run with both games.
+- PASS in out/lab/20261219-145540. The buyer refused the pending offer, reserved spice
+  returned immediately, the old button sent no new deal and the sender recovered all five
+  charges. Neither budget changed. Both games reported zero faults.
 
 ## History
 - 2026-12-19: opened and patched in c9139da2.

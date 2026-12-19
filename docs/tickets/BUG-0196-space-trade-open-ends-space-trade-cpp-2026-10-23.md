@@ -42,6 +42,8 @@ The trade test includes Rivals and F9 uses paged rows.
 - A partial return with a lost final reply was not reproduced by these runs.
 - PASS in out/lab/20261219-144213. space_trade exercised a partial tool gift, an ordinary
   export, a paid Rivals purchase and a refund on ending the mode.
+- PASS in out/lab/20261219-145540. space_trade_off checked a pending offer, a stale
+  action and a late gift across a forced change to the trade setting.
 
 ## History
 - 2026-10-23: first recorded in docs/known-issues.md.
