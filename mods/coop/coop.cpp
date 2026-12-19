@@ -2556,7 +2556,7 @@ int give_selected_to(uint8_t to)
     if (g_mode == modes::kCiv)
         return civ::give_selected(to);
     if (g_mode == modes::kSpace)
-        return spacecoop::give_spice(10, g_space_give_pick_fix ? to : 0xFF);
+        return spacecoop::give_spice(coop_ui::kSpiceGiftLimit, g_space_give_pick_fix ? to : 0xFF);
     return 0;
 }
 

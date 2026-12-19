@@ -15,6 +15,8 @@
 
 namespace coop_ui {
 
+constexpr int kSpiceGiftLimit = 10; // F9 sends at most this many units of the first stack.
+
 struct PlayerRow {
     uint8_t id = 0;
     std::string name;

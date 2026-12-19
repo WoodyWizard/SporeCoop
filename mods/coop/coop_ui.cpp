@@ -83,6 +83,8 @@ COOP_FIX("core.ui_give_fit", "BUG-1062", g_give_fit_fix, "ui: the give and jump 
 static bool g_give_clamp_fix = true;
 COOP_FIX("core.ui_give_clamp", "BUG-1518", g_give_clamp_fix,
          "ui: the give and jump buttons keep clear of the creation label with long names (the name is cut with ...)");
+static bool g_cargo_amount_fix = true;
+COOP_FIX("core.ui_cargo_amount", "BUG-1947", g_cargo_amount_fix, "ui: show the actual amount of spice on the Give button");
 constexpr float kGiveMinX1 = 400.f, kJumpMinX1 = 240.f;
 static bool g_f9_down;
 static bool g_esc_close_fix = true;
@@ -2309,7 +2311,14 @@ static void refresh_lobby()
     }
     text(D.creation, cl);
     show(D.give_btn, giving && gn > 0);
-    std::string give_cap = space ? std::string(T("Give 10 to ", "Дать 10: ")) + gto : std::string(T("Give to ", "Отдать ")) + gto;
+    std::string give_prefix = T("Give to ", "Отдать ");
+    if (space) {
+        char prefix[96];
+        int count = g_cargo_amount_fix && gn > 0 ? std::min(gn, kSpiceGiftLimit) : kSpiceGiftLimit;
+        snprintf(prefix, sizeof prefix, T("Give %d to ", "Дать %d: "), count);
+        give_prefix = prefix;
+    }
+    std::string give_cap = give_prefix + gto;
     std::string jto;
     bool jump = A.jump && A.jump(jto);
     std::string jump_cap = std::string(T("Jump to ", "К звезде: ")) + jto;
@@ -2330,8 +2339,7 @@ static void refresh_lobby()
         // borders are 23 px left and right, IButton +0x50: docs/08-ui.md#ui-give-fit)
         auto need = [](const std::string& c, float base) { return std::max(base, std::round(caption_width(demo_text(c)) + 48)); };
         if (g_give_clamp_fix && r_give.x2 - need(give_cap, r_give.x2 - r_give.x1) < kGiveMinX1) // BUG-1518
-            give_cap = cut_caption(space ? T("Give 10 to ", "Дать 10: ") : T("Give to ", "Отдать "), gto,
-                                   r_give.x2 - kGiveMinX1);
+            give_cap = cut_caption(give_prefix, gto, r_give.x2 - kGiveMinX1);
         r_give.x1 = r_give.x2 - need(give_cap, r_give.x2 - r_give.x1);
         if (pick_give && !space) // Tribe / Civ: ">" left of the give button
             r_next = Rect{r_give.x1 - 50, 430, r_give.x1 - 10, 460};

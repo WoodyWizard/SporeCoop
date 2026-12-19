@@ -277,7 +277,7 @@ inline const Entry kStrings[] = {
     {"Fly there", "Лететь туда", "Repülés oda", "Volar allí", "飞往此处"},
     {"Ask the players for their reports", "Попросить у игроков их отчёты", "Jelentések kérése a játékosoktól", "Pedir informes a los jugadores", "向所有玩家请求诊断报告"},
     {"Give to ", "Отдать ", "Átadás: ", "Dar a ", "移交给 "},
-    {"Give 10 to ", "Дать 10: ", "10 adása: ", "Dar 10 a ", "赠送10给 "},
+    {"Give %d to ", "Дать %d: ", "%d adása: ", "Dar %d a ", "赠送%d给 "},
     {"Jump to ", "К звезде: ", "Ugrás: ", "Saltar a ", "跃迁至 "},
 
     // ---- Connect / Host / Join steps ----
