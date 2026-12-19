@@ -169,7 +169,7 @@ unit-fuzz: sanitizer-probe
 	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 $(B)/host/fuzz_decoders
 
 # Incremental, parallel C++ host unit tests: each binary compiles with -MMD -MP only when its sources/headers change.
-UNIT_CPP_SIMPLE := validate_tests cell_tests cell_rivals_tests npc_tests space_tests civ_tests store_tests \
+UNIT_CPP_SIMPLE := validate_tests cell_tests cell_rivals_tests npc_tests social_tests space_tests civ_tests store_tests \
 	species_tests core_tests dna_tests own_progress_tests revive_tests party_tests display_fov_tests adventure_tests rivals_tests \
 	adv_editor_tests creature_rivals_tests civ_rivals_tests space_rivals_tests history_rivals_tests \
 	editor_depth_tests library_tests tribe_tests tribe_rivals_tests wire_tests text_tests
