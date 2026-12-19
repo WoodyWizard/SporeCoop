@@ -734,9 +734,11 @@ static uint64_t newest_write(const std::wstring& dir, int depth = 0)
 // BUG-0854: an adventure started from the galaxy menu (Galactic Adventures) has no campaign home planet; the
 // campaign save (and the quit message, which saves first) read it as null: the fork's games faulted at
 // cStarManager::GetPlanetRecord+0x2D. The adventure has its own menu to leave it; the mod neither saves nor posts
-// the quit there (shares are not made in adventures, a load from one goes through load_now). Off: allowed (0.7.12).
+// the quit there. Off: allowed (0.7.12).
 static bool g_adventure_fix = true;
 COOP_FIX("world.adventure_saves", "BUG-0854", g_adventure_fix, "world: no campaign save and no quit message from the mod while an adventure is played");
+static bool g_adventure_load_fix = true;
+COOP_FIX("world.adventure_load", "BUG-1968", g_adventure_load_fix, "world: wait for an adventure to end before loading a campaign");
 
 // BUG-1365: the game's own conditions for taking a Save message (0xB29960: 0xB2999F..0xB299B6): its save clock is
 // stopped and SaveGame_Allowed is set. Unknown symbols: allowed (the old behaviour).
@@ -1567,7 +1569,7 @@ struct ViaMenu {
 };
 static ViaMenu g_via_menu;
 
-// a load that waits while the player is in an editor (host: "" for the player's own coop.load)
+// A load waits through an editor or an adventure (host: "" for the player's own coop.load).
 struct Deferred {
     bool on = false;
     std::wstring slot;
@@ -1993,12 +1995,12 @@ bool post_quit_to_menu(std::string& err)
     return true;
 }
 
-// BUG-1793 (GAW-13): treat Shared Adventure Editor (kScenario sub == 1) as an editor mode for
-// incoming world-load deferral so an incoming host save never destroys an open adventure draft.
-static bool in_editor_mode(uint32_t mode)
+// BUG-1968: a campaign cannot replace a running adventure. Cover the mission, its transitions
+// and the Shared Adventure Editor (BUG-1793), even when a load predates the adventure.
+static bool defer_campaign_load(uint32_t mode)
 {
     return mode == modes::kEditor || mode == modes::kEdit ||
-           (mode == modes::kScenario && modes::adventure_sub_mode() == 1);
+           (mode == modes::kScenario && (g_adventure_load_fix || modes::adventure_sub_mode() == 1));
 }
 
 static void via_menu_tick()
@@ -2033,18 +2035,18 @@ static void via_menu_tick()
     g_settle_ctx = ctx;
     if (!g_via_menu.on)
         return;
-    // other modes (an adventure, an editor, before the first menu): load from there as before, but
-    // outside the frame; a load under way (kLoad) ends in a stage, which is left first
+    // Before the first menu, load outside the frame. A load under way (kLoad) ends in a stage,
+    // which is left first.
     bool other = mode != modes::kMenu && mode != modes::kLoad && !in_stage(mode);
     // BUG-0157: an editor that opened after the load was queued (the player's own, or the own
     // editor after a vote): loading under an open editor crashed the game (see finish). The
     // received world waits like one that arrives in the editor: 2 s after the editor is left.
-    if (g_editor_load_fix && in_editor_mode(mode)) {
+    if (g_editor_load_fix && defer_campaign_load(mode)) {
         g_deferred = Deferred{true, g_via_menu.slot, g_via_menu.planet, g_via_menu.share ? g_via_menu.host : "", 0};
         g_via_menu = ViaMenu{};
         g_loads_held++;
-        H->log(M, SK_INFO, "world: an editor opened before the load of %s: it waits until the editor is left",
-               g_deferred.planet.c_str());
+        H->log(M, SK_INFO, "world: waiting for %s to end before loading %s",
+               modes::mode_name(mode), g_deferred.planet.c_str());
         return;
     }
     if (mode == modes::kMenu || other) {
@@ -2077,6 +2079,15 @@ static void via_menu_tick()
         H->run_outside_frame(
             [](void* ctx) {
                 std::unique_ptr<ViaMenu> v(static_cast<ViaMenu*>(ctx));
+                // The mode can change between Present and this callback. Recheck before
+                // switching the save database and keep any newer request ahead of this one.
+                if (g_editor_load_fix && defer_campaign_load(game::mode_id())) {
+                    if (!g_deferred.on && !g_via_menu.on) {
+                        g_deferred = Deferred{true, v->slot, v->planet, v->host, 0};
+                        g_loads_held++;
+                    }
+                    return;
+                }
                 std::string err;
                 if (!load_now(v->slot, v->planet, err))
                     g_feed(std::string(i18n::tr("the world could not be loaded: ", "Не удалось загрузить мир: ")) + err);
@@ -2122,7 +2133,7 @@ static void deferred_tick()
         return;
     uint32_t mode = game::mode_id();
     double now = H->time_seconds();
-    if (in_editor_mode(mode) || mode == modes::kLoad || g_via_menu.on ||
+    if (defer_campaign_load(mode) || mode == modes::kLoad || g_via_menu.on ||
         game::leaving_stage() || save_busy()) {
         g_deferred.back_since = 0;
         return;
@@ -3434,11 +3445,13 @@ static void finish(const std::string& host_name, const std::string& host_addr, u
     // a player in its own editor (everybody evolves its own creature) loads it when it is back:
     // loading a world under an open editor crashed the game
     uint32_t mode = game::mode_id();
-    if (g_auto_load && !planet.empty() && in_editor_mode(mode)) {
+    if (g_auto_load && !planet.empty() && defer_campaign_load(mode)) {
         g_deferred = Deferred{true, slot, planet, host_name, 0};
         arm_receipt();
         g_feed(std::string(i18n::tr("the world of ", "Мир ")) + host_name +
-               i18n::tr(" is loaded when you leave the editor", " загрузится после выхода из редактора"));
+               (mode == modes::kScenario && modes::adventure_sub_mode() != 1
+                    ? i18n::tr(" will load when you leave the adventure", " загрузится после выхода из приключения")
+                    : i18n::tr(" is loaded when you leave the editor", " загрузится после выхода из редактора")));
         return;
     }
     if (g_auto_load && !planet.empty() && load_slot(slot, planet, err, host_name)) {
@@ -3564,7 +3577,9 @@ std::string status()
     // tests (BUG-0112, BUG-0166, BUG-0074, BUG-0157)
     snprintf(b, sizeof b, "world saves posted %u, for shares %u, shares dropped %u, loads dropped %u, loads held %u%s%s\n",
              g_saves_posted, g_share_saves, g_shares_dropped, g_loads_dropped, g_loads_held,
-             g_via_menu.on ? ", load queued" : "", g_deferred.on ? ", load after the editor" : "");
+             g_via_menu.on ? ", load queued" : "",
+             !g_deferred.on ? "" : game::mode_id() == modes::kScenario && modes::adventure_sub_mode() != 1
+                                    ? ", load after the adventure" : ", load after the editor");
     s += b;
     snprintf(b, sizeof b, "share saves held while the stage settled %u, shares saved again (nothing written) %u\n",
              g_settle_waits, g_stale_saves); // tests (BUG-0276)
