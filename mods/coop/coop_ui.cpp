@@ -2161,8 +2161,17 @@ COOP_FIX("core.ui_give_hint", "BUG-0909", g_give_hint_fix, "ui: the give row sho
 static bool g_civ_rows_fix = true;
 COOP_FIX("core.ui_civ_two_rows", "BUG-1403", g_civ_rows_fix, "ui: in Civ a guest playing the host's species sees its creature row and its role row at once");
 
+// BUG-1965: tests stretch the time between a roster change and the next quarter-second lobby refresh.
+static double g_hold_lobby_until;
+void test_hold_lobby(bool hold)
+{
+    g_hold_lobby_until = hold ? H->time_seconds() + 8.0 : 0.0;
+    g_dirty = true;
+}
+
 static void refresh_lobby()
 {
+
     static bool s_layout = g_layout_fix; // the switch changed: every left-aligned label is fitted anew
     if (s_layout != g_layout_fix) {
         s_layout = g_layout_fix;
@@ -4002,7 +4011,7 @@ static void refresh_static_labels()
 static void refresh()
 {
     g_pending = false;
-    if (!g_ok)
+    if (!g_ok || (g_hold_lobby_until > 0 && H->time_seconds() < g_hold_lobby_until))
         return;
     // a session leaves the window on the step of its role (the next session of a guest is a join again), also one
     // joined or hosted from the console while the window was closed
@@ -4244,6 +4253,7 @@ bool is_open() { return g_want_open; }
 
 void test_reset()
 {
+    g_hold_lobby_until = 0;
     g_settings_page = false;
     g_space_page = false;
     g_rivals_page = false;

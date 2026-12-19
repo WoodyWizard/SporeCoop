@@ -772,6 +772,7 @@ add('civ_sw_vote', P + 'coop_civ_sw_vote.py', warm=True, minutes=3, fixture='civ
 add('civ_sw_leave', P + 'coop_civ_sw_leave.py', minutes=4, fixture='civ')
 add('civ_sw_leave_paused', P + 'coop_civ_sw_leave.py --paused', minutes=4, fixture='civ')
 add('civ_sw_replace', P + 'coop_civ_sw_leave.py --replace', minutes=4, fixture='civ')
+add('civ_sw_guest_replace', P + 'coop_civ_sw_leave.py --guest-replace', minutes=3, fixture='civ')
 add('wsync_civ', P + 'coop_wsync_civ.py', warm=True, minutes=3, fixture='civ_npc')  # BUG-0593: a captured city's buildings, the nations' relations and money are the host's in the guest's game (wsync.city_owner, wsync.civ_rel, wsync.civ_money off failed (retired in 0.7.15, BUG-1138: FAIL run 20261105-122815:wsync_civ))
 add('civ_caption', P + 'coop_civ_caption.py', warm=True, minutes=3, fixture='civ_npc')  # the host's capture caption closes by itself with guests (BUG-0187; --nofix fails)
 add('civ_away', P + 'coop_civ_away.py', warm=True, minutes=5, fixture='civ')  # the guest's vehicles drive while the host is in the menu (BUG-0151; --nofix fails)
@@ -1132,6 +1133,7 @@ add('space_eco', P + 'coop_space_eco.py', minutes=7, fixture='space_free')  # th
 add('space_eco_live', P + 'coop_space_eco.py --live', minutes=7, fixture='space_free')  # both on the T1 planet: the guest's placed species reach the host's planet through the game's placement functions, stabilized level 1, a herd of each animal species (BUG-1148; SPORE_FIX_OFF=space.eco_sync fails)
 add('space_terra_late', P + 'coop_space_terra_late.py', minutes=7, fixture='space_free')  # K_TERRA_REC to a guest outside Space and for a star the host had not generated: applied once back / generated; the host's kept record reaches a partner entering that star (BUG-1155; SPORE_FIX_OFF=space.terra_rec_late fails)
 add('space_give_pick', P + 'coop_space_give_pick.py', ('multi', 'extended'), minutes=5)  # three players in Space: ">" picks Carol, "Give 10 to Carol" puts the spice into Carol's game, not Alice's (BUG-1050; SPORE_FIX_OFF=space.give_pick fails)
+add('give_changed', P + 'coop_give_changed.py', ('multi', 'extended'), minutes=4)
 add('space_finale_death', P + 'coop_space_finale_death.py', minutes=4, fixture='space_free')  # tests (BUG-0991): the finale bot confirms the death caption of a destroyed ship and zooms out (OLD_FINALE_DEATH=1 fails)
 add('space_diplomacy', P + 'coop_space_diplomacy.py', minutes=5)  # shared relations with NPC empires
 add('call_guard', P + 'coop_call_guard.py', minutes=4)  # BUG-1047: a module's call guard left set by a caught fault (space_diplomacy's replay cut short) does not switch its relay off: the guest's first contact reaches the host (SPORE_FIX_OFF=core.call_guard_reset fails)

@@ -1208,6 +1208,10 @@ int c_uistate(void*, int argc, const char* const* argv, SkOut* out)
         SAY("ui hide_ip %d", coop_ui::hide_ip() ? 1 : 0);
         return 0;
     }
+    if (argc > 2 && !strcmp(argv[1], "holdlobby")) {
+        coop_ui::test_hold_lobby(atoi(argv[2]) != 0);
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "reset")) { // tests (BUG-1139): closed, on the lobby page, as at a cold start
         coop_ui::test_reset();
         SAY("%s", coop_ui::debug_state().c_str());
