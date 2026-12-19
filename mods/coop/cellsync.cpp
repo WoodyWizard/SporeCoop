@@ -1835,9 +1835,16 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         uint32_t idx = r.u32();
         int dmg = r.u8(), t = r.u8();
         if (r.ok() && idx == 0xFFFFFFFFu) {
-            uint8_t att_id = (r.left() >= 1) ? r.u8() : (cell_ff_on() ? 0 : 0xFF);
+            const bool tagged = r.left() >= 1;
+            const bool ff = cell_ff_on();
+            uint8_t att_id = tagged ? r.u8() : (ff ? 0 : 0xFF);
+            dmg = cell_logic::forwarded_hit_damage(dmg, tagged, ff, rivals_active());
+            if (tagged && (!dmg || att_id >= 8 || att_id == C.sess->my_id())) {
+                g_n.pvp_refused++;
+                return;
+            }
             g_n.hurt_fwd++;
-            if (cell_ff_on())
+            if (ff)
                 g_n.pvp_in++;
             if (att_id < 8)
                 note_ff_attacker(att_id); // BUG-1685: exclude FF attacker from proximity auto-revive

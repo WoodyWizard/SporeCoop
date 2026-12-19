@@ -793,6 +793,15 @@ inline int pvp_ff_damage(int raw)
     return std::clamp(raw <= 0 ? 1 : raw, 1, kMaxPvpFfDmg);
 }
 
+// BUG-1955: only tagged hits are unambiguously Together friendly fire. The older
+// untagged format also carries NPC damage, which must still work with friendly fire off.
+inline int forwarded_hit_damage(int raw, bool tagged, bool ff_on, bool rivals)
+{
+    if (!tagged)
+        return raw;
+    return ff_on && !rivals && raw > 0 ? pvp_ff_damage(raw) : 0;
+}
+
 inline bool pvp_hit_ready(double now, double last_hit)
 {
     return last_hit <= 0.0 || (now - last_hit) >= kPvpCooldown;

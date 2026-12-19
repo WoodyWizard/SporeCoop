@@ -624,6 +624,13 @@ static void friendly_fire()
         CHECK(decode_pvp_target(enc, &target) && target == p);
     }
     CHECK(pvp_damage(-5) == 1 && pvp_damage(0) == 1 && pvp_damage(3) == 3 && pvp_damage(999) == 255);
+    // BUG-1955: direct host hits and relayed hits are subject to the same live FF setting and cap.
+    CHECK(forwarded_hit_damage(48, true, true, false) == 10);
+    CHECK(forwarded_hit_damage(4, true, true, false) == 4);
+    CHECK(forwarded_hit_damage(0, true, true, false) == 0);
+    CHECK(forwarded_hit_damage(4, true, false, false) == 0);
+    CHECK(forwarded_hit_damage(4, true, true, true) == 0);
+    CHECK(forwarded_hit_damage(14, false, false, false) == 14);
     CHECK(pvp_hit_ready(10.0, 0.0));
     CHECK(!pvp_hit_ready(10.2, 10.0));
     CHECK(pvp_hit_ready(10.5, 10.0));

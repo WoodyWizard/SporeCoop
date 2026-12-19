@@ -299,7 +299,8 @@ bool send_pvp_hit(int target_id, int dmg, int type)
     if (!cell_logic::pvp_hit_ready(now, g_pvp_last_hit[target_id]))
         return false;
     g_pvp_last_hit[target_id] = now;
-    int d = cell_logic::pvp_damage(dmg);
+    // BUG-1955: host hits bypass the relay, so apply the same Together cap at the sender.
+    int d = cell_logic::pvp_ff_damage(dmg);
     net::Writer w;
     if (is_host()) {
         w.u32(0xFFFFFFFFu);
