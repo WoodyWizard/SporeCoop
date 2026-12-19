@@ -871,6 +871,16 @@ struct CellProgressMemory {
         return it == by_key.end() ? nullptr : &it->second;
     }
 
+    // BUG-1889: kills belong to the host scoreboard, even when the guest needs no food or parts restored.
+    // A kill before the first report belongs to this connection and has not been saved yet.
+    const SavedCellEntry* begin_report(const std::string& key, bool first, uint16_t& kills) const
+    {
+        const auto* saved = find(key);
+        if (saved && first)
+            kills = (uint16_t)std::min<int>(UINT16_MAX, saved->kills + kills);
+        return saved;
+    }
+
     // Legitimate host-authoritative food rollback (rival ate chunk first) lowers the saved floor too.
     void apply_rollback(const std::string& key, int32_t amount, bool is_plant = false)
     {
@@ -892,6 +902,12 @@ struct RestoreProgressMsg {
     int32_t food = 0;
     uint16_t parts_mask = 0;
     int32_t plant = -1; // BUG-1706: optional trailing plant count (-1 if omitted by older host)
+
+    // BUG-1890: an older food total also dates the accompanying spent DNA and plant count.
+    bool needs_spent_restore(int32_t current_food, int32_t current_spent, int32_t saved_spent) const
+    {
+        return food == current_food && saved_spent >= 0 && saved_spent > current_spent;
+    }
 };
 
 inline void write_restore_progress(net::Writer& w, const RestoreProgressMsg& m)

@@ -838,7 +838,7 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         // BUG-1603: keep a 45 s post-join restore window so a rejoining guest that reports its old local food BEFORE
         // finishing the host save reload still gets its saved food & parts restored right after the save loads.
         if (g_fix_cell_rejoin_progress && !pkey.empty()) {
-            if (const auto* saved = g_saved_prog.find(pkey)) {
+            if (const auto* saved = g_saved_prog.begin_report(pkey, !rp.reported, rp.kills)) {
                 if (!rp.reported && now + 45.0 > g_rejoin_window_until[from])
                     g_rejoin_window_until[from] = now + 45.0;
                 uint16_t missing_parts = (uint16_t)(saved->parts_mask & ~pm.parts_mask);
@@ -855,7 +855,6 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                     rp.plant = target_plant;
                     if (target_spent >= 0)
                         rp.spent = target_spent;
-                    rp.kills = std::max(rp.kills, saved->kills);
                     rp.reported = true;
                     g_host_prog_dirty[from] = true;
                     push_player_progress_host(from);
@@ -1129,14 +1128,11 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             return;
         bool restored = false;
         if (rm.food > cur.food) {
-            set_food_and_spent(rm.food, rm_spent, rm.plant);
-            restored = true;
+            restored = set_food_and_spent(rm.food, rm_spent, rm.plant);
         } else if (rm_spent >= 0) {
             int cur_sp = 0;
-            if (spent_dna(cur_sp) && rm_spent > cur_sp) {
-                set_food_and_spent(cur.food, rm_spent, rm.plant);
-                restored = true;
-            }
+            if (spent_dna(cur_sp) && rm.needs_spent_restore(cur.food, cur_sp, rm_spent))
+                restored = set_food_and_spent(cur.food, rm_spent, rm.plant);
         }
         uint16_t missing = (uint16_t)(rm.parts_mask & ~cur.parts_mask);
         for (int idx = 0; idx < kCellParts; idx++) {

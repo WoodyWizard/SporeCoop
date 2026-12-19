@@ -579,6 +579,26 @@ static void test_rejoin_progress_persistence()
     const auto* e = mem.find("s:dave");
     CHECK(e != nullptr && e->food == 706 && e->parts_mask == ((1u << 1) | (1u << 6)) && e->kills == 2,
           "memory preserves max food, unioned parts_mask, and max kills");
+    uint16_t kills = 0;
+    mem.begin_report("s:dave", true, kills);
+    CHECK(kills == 2, "BUG-1889: equal food and parts still restore host kill stats on first report");
+    kills++;
+    mem.begin_report("s:dave", false, kills);
+    CHECK(kills == 3, "BUG-1889: next kill stacks and repeated reports do not replay the saved score");
+    mem.remember("s:dave", 706, e->parts_mask, kills);
+    kills = 1;
+    mem.begin_report("s:dave", true, kills);
+    CHECK(kills == 4, "BUG-1889: next connection includes kills earned before its first report");
+    kills = 0;
+    mem.begin_report("s:other", true, kills);
+    CHECK(kills == 0, "BUG-1889: a different player in this slot starts at zero");
+
+    RestoreProgressMsg late{220, 3, 100};
+    CHECK(!late.needs_spent_restore(260, 5, 20), "BUG-1890: delayed restore cannot rewrite newer diet and spend");
+    CHECK(late.needs_spent_restore(220, 5, 20), "BUG-1890: equal food still allows restoring lost spend");
+    CHECK(!late.needs_spent_restore(220, 25, 20), "BUG-1890: preserve higher spend on an equal food total");
+    CHECK(!late.needs_spent_restore(220, -20, -1), "BUG-1890: absent spend preserves editor refunds");
+
     // Higher progress updates cleanly and clamps to kCellFullFood (1000)
     mem.remember("s:dave", 1250, (uint16_t)(1u << 8), 3);
     e = mem.find("s:dave");
