@@ -153,6 +153,10 @@ static uint32_t g_money_refused;
 static bool g_merge_hold_fix = true;
 COOP_FIX("space.merge_hold_totals", "BUG-1414", g_merge_hold_fix,
          "space rivals: a guest outside Space at the switch to allies gets the shared money only after its own budget merged");
+// BUG-1981: the guest can still have its private budget when a second split arrives.
+static bool g_resplit_away_fix = true;
+COOP_FIX("space.resplit_away", "BUG-1981", g_resplit_away_fix,
+         "space: keep the guest share when the host merges and splits budgets during an editor visit");
 static uint32_t g_merge_held; // shared totals held while the merge was pending
 // BUG-1482 (audit SPC-3): `coop.store adopt` gives a present guest the stored things of its name (a new rejoin token).
 // Its Rivals budget only moved key in the host's store: nobody sent it to the guest (whose budget is known, so a K_SET
@@ -710,7 +714,25 @@ static void on_state(net::Reader& r)
             uint32_t ep = spaceext::world_epoch();
             // SP-03: only arm g_split_delta if we already had the host's Space world open;
             // guests in Galaxy Menu or on their own save will receive g_split_share via K_ASK/K_SET.
-            if (ep != 0 && !own_save()) {
+            if (g_resplit_away_fix && g_merge_pending) {
+                // The last merge already counted our credit, but shared totals were held
+                // while away. Replace only that credit, preserving any unreported change
+                // and a split that also waited for this Space world.
+                bool had_split = g_split_pending && g_split_epoch == ep;
+                bool known_here = had_split || (g_win.known && g_win.applied == ep);
+                g_merge_pending = false;
+                if (ep && known_here && !own_save()) {
+                    int64_t d = (had_split ? g_split_delta : 0) + int64_t(share) - g_merge_credit;
+                    g_split_delta = (int)std::clamp<int64_t>(d, -net::kMoneyMax, net::kMoneyMax);
+                    g_split_pending = true;
+                    g_split_epoch = ep;
+                } else {
+                    // A rejoin or another save has no usable balance. Ask for the stored share.
+                    g_split_pending = false;
+                    g_split_epoch = 0;
+                    g_win.known = false;
+                }
+            } else if (ep != 0 && !own_save()) {
                 g_split_pending = true;
                 g_split_epoch = ep;
                 g_split_delta = share - total;

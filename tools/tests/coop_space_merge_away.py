@@ -80,7 +80,23 @@ def main():
     ck(money(host) == money(guest) == want, f'6 s later still {want}: host {money(host)}, guest {money(guest)}')
     keyframe('merge_away', 'after the switch to allies with the guest away: both HUDs show the same Space money, '
              'the sum of the two rival budgets', players={'host': host, 'guest': guest})
-    sp(guest, 'away 0')
+    # BUG-1981: another split before the away guest has received the merged total.
+    print('  split again:', sp(host, 'rivalry mode rivals'), flush=True)
+    share = want // 2
+    ck(wait(lambda: rivals(guest) and money(guest) == share and f'1:{share}' in sp(host, 'rivalry'), 10),
+       'the host knows the guest share before a second absence')
+    sp(guest, 'away 1')
+    try:
+        print('  merge while away:', sp(host, 'rivalry mode allies'), flush=True)
+        ck(wait(lambda: not rivals(guest) and money(host) == want, 10), 'the guest is away during the merge')
+        time.sleep(3)
+        print('  split while away:', sp(host, 'rivalry mode rivals'), flush=True)
+        ck(wait(lambda: rivals(guest) and money(host) == want - share, 10), 'the host splits again before the guest returns')
+    finally:
+        sp(guest, 'away 0')
+    ok = wait(lambda: money(guest) == share and f'1:{share}' in sp(host, 'rivalry'), 10)
+    ck(ok and money(host) == want - share,
+       f'one split after the guest returns: host={money(host)}, guest={money(guest)}, total={want}')
     ck.faults(host=host, guest=guest)
     return ck.result()
 
