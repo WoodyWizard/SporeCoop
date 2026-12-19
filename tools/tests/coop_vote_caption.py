@@ -64,6 +64,8 @@ def main():
         time.sleep(0.5)
         x1, y1, x2, y2 = st['ready']['rect']
         guest.call(f'click {(x1 + x2) // 2} {(y1 + y2) // 2}')
+        ck(wait(lambda: gu.state().get('locked_pending') == '1', 1, 0.02),
+           'the game received the click under the old question')
         host.call('coop.vote go')
         host.call('coop.vote action')
         time.sleep(2)

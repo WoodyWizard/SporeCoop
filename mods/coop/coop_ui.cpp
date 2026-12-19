@@ -600,7 +600,7 @@ static unsigned g_locked_clicks, g_locked_native;     // tests: clicks given / t
 constexpr double kLockedClickWait = 0.5;
 static bool g_vote_click_fix = true;
 COOP_FIX("core.ui_vote_click", "BUG-1962", g_vote_click_fix, "ui: drop a delayed vote click when its question changes");
-static unsigned g_vote_generation;
+static unsigned g_vote_generation, g_shown_vote_generation;
 
 static bool vote_button(Win w)
 {
@@ -612,6 +612,7 @@ void vote_changed()
     if (!g_vote_click_fix)
         return;
     ++g_vote_generation;
+    g_lb_seen = mouse::clicks(); // the previous frame may already have received a click
     if (vote_button(g_locked_btn))
         g_locked_btn = nullptr;
 }
@@ -679,6 +680,8 @@ static Win add_button(std::vector<Win>& page, const char* name, const Rect& r, c
         if (g_log_msgs && m.type != 8 && m.type != 0xC && m.type != 0xD)
             H->log(M, SK_DEBUG, "ui msg %s 0x%X src=%p %08X %08X %08X", name.c_str(), m.type, m.source, m.a, m.b, m.c);
         if (sui::is_click(m)) {
+            if (vote_button(w) && g_vote_generation != g_shown_vote_generation)
+                return true;
             trace::line("ui", "click %s", name.c_str());
             g_btn_native[w] = H->time_seconds();
             fn();
@@ -744,6 +747,8 @@ static void locked_click_tick(bool clicked)
         return;
     }
     for (auto& [w, fn] : g_btn_fn) {
+        if (vote_button(w) && g_vote_generation != g_shown_vote_generation)
+            continue;
         if (!sui::visible(w) || !(sui::flags(w) & sui::kFlagEnabled))
             continue;
         Rect r = sui::screen_rect(w);
@@ -4135,9 +4140,10 @@ static void refresh()
         refresh_rivals();
     else if (sett)
         refresh_settings();
-    else if (lobby)
+    else if (lobby) {
         refresh_lobby();
-    else
+        g_shown_vote_generation = g_vote_generation;
+    } else
         refresh_connect();
     refresh_tooltip();
     if (!g_nudges.empty())
@@ -4418,6 +4424,7 @@ std::string debug_state()
                     " menu_button=" + (g_menu_btn ? "yes" : "no") + " in_menu=" + (in_menu() ? "1" : "0") +
                     " input_lock=" + std::to_string(input_lock()) + " modal=" + (game_modal() ? "1" : "0") +
                     " modal_seen=" + std::to_string(g_modal_seen) + " locked_clicks=" + std::to_string(g_locked_clicks) +
+                    " locked_pending=" + (g_locked_btn ? "1" : "0") +
                     " locked_native=" + std::to_string(g_locked_native) +
                     " locked_typed=" + std::to_string(g_locked_typed) +
                     " share_enabled=" + (D.share_btn && (sui::flags(D.share_btn) & sui::kFlagEnabled) ? "1" : "0") +
