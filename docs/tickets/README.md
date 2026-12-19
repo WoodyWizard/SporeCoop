@@ -1902,3 +1902,7 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-1909](BUG-1909-opening-an-editor-drains-pending-trade-while-the.md) | fixed | bug | Space | 2026-12-19 | unreleased | Opening an editor drains pending trade while the guest cargo hold is unavailable |
 | [BUG-1910](BUG-1910-cell-rivals-overwrites-a-returning-diet-or-dna-r.md) | fixed | bug | Cell | 2026-12-19 | unreleased | Cell Rivals overwrites a returning diet or DNA refund when food and parts match |
 | [BUG-1911](BUG-1911-dbpf-test-rejects-small-creature-models-saved-af.md) | fixed | test | Tools | 2026-12-19 | unreleased | DBPF test rejects small creature models saved after the Cell stage |
+| [BUG-1912](BUG-1912-cell-editor-can-discard-a-denied-meal-and-turn-9.md) | fixed | bug | Cell | 2026-12-19 | unreleased | Cell editor can discard a denied meal and turn 994 food into a race finish |
+| [BUG-1913](BUG-1913-the-lobby-colour-test-depends-on-the-previous-se.md) | fixed | test | Tools | 2026-12-19 | unreleased | The lobby colour test depends on the previous session palette |
+| [BUG-1914](BUG-1914-a-refused-lobby-colour-skips-an-available-choice.md) | fixed | bug | All | 2026-12-19 | unreleased | A refused lobby colour skips an available choice after reconnect |
+| [BUG-1915](BUG-1915-rivals-accepts-a-late-disputed-finish-before-the.md) | fixed | desync | Cell | 2026-12-19 | unreleased | Rivals accepts a late disputed finish before the session timeout |
