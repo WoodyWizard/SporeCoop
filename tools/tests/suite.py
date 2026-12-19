@@ -236,6 +236,8 @@ add('leave_cleanup', P + 'coop_leave_cleanup.py', warm=True, minutes=4, fixture=
 add('space_coop', P + 'coop_space.py', ('smoke',), warm=True, minutes=2, fixture='space')
 add('stage_switch', P + 'coop_stage_switch.py', minutes=13)  # every stage pair that matters, in game
 add('vote', P + 'coop_vote.py', minutes=5)
+add('vote_buttons', P + 'coop_vote_buttons.py', minutes=4, fixture='civ')
+add('vote_mode_reset', P + 'coop_vote_mode_reset.py', ('multi', 'extended'), minutes=4)
 add('vote_caption', P + 'coop_vote_caption.py', warm=True, minutes=4, fixture='creature')  # a guest's I'm ready counts while a caption holds the input lock (BUG-0273; core.ui_locked_clicks off failed (retired in 0.7.15, BUG-1138: FAIL run 20261029-143459:vote_caption))
 add('chat_caption', P + 'coop_chat_caption.py', warm=True, minutes=4, fixture='creature')  # a chat line typed in the co-op window while a caption holds the input lock reaches both players, typed once (BUG-0482; core.ui_locked_edit off failed (retired in 0.7.15, BUG-1138: FAIL run 20261103-151853:chat_caption))
 add('chat_modal', P + 'coop_chat_modal.py', warm=True, minutes=4, fixture='creature')  # a chat line typed in the co-op window while the host's "game saved" box (a modal window of the game) is up reaches both players, typed once (BUG-0482 follow-up; core.ui_modal_edit off failed (retired in 0.7.15, BUG-1138: FAIL run 20261103-235548:chat_modal))
@@ -767,6 +769,9 @@ add('civ_pause_city', P + 'coop_civ_pause_city.py', warm=True, minutes=3, fixtur
 add('civ_specialty_runs', P + 'coop_civ_specialty_runs.py', warm=True, minutes=3, fixture='civ_npc')  # BUG-1175: while the guest's specialty question is up, the host founds a city: the guest's game shows it and its nation's vehicles under the box (SPORE_FIX_OFF=civ.specialty_runs fails)
 add('civ_leave', P + 'coop_civ_leave.py', warm=True, minutes=4, fixture='civ')  # the vehicles of a guest who left go to a present player (BUG-0031; --nofix fails)
 add('civ_sw_vote', P + 'coop_civ_sw_vote.py', warm=True, minutes=3, fixture='civ')  # a second superweapon request does not change the running vote (BUG-0117; --nofix fails)
+add('civ_sw_leave', P + 'coop_civ_sw_leave.py', minutes=4, fixture='civ')
+add('civ_sw_leave_paused', P + 'coop_civ_sw_leave.py --paused', minutes=4, fixture='civ')
+add('civ_sw_replace', P + 'coop_civ_sw_leave.py --replace', minutes=4, fixture='civ')
 add('wsync_civ', P + 'coop_wsync_civ.py', warm=True, minutes=3, fixture='civ_npc')  # BUG-0593: a captured city's buildings, the nations' relations and money are the host's in the guest's game (wsync.city_owner, wsync.civ_rel, wsync.civ_money off failed (retired in 0.7.15, BUG-1138: FAIL run 20261105-122815:wsync_civ))
 add('civ_caption', P + 'coop_civ_caption.py', warm=True, minutes=3, fixture='civ_npc')  # the host's capture caption closes by itself with guests (BUG-0187; --nofix fails)
 add('civ_away', P + 'coop_civ_away.py', warm=True, minutes=5, fixture='civ')  # the guest's vehicles drive while the host is in the menu (BUG-0151; --nofix fails)
@@ -1137,6 +1142,7 @@ add('space_diplo_mirror', P + 'coop_space_diplo_mirror.py', warm=True, minutes=3
 add('space_diplo_away', P + 'coop_space_diplo_away.py', minutes=4)  # a guest's diplomacy while the host is out of Space is kept (BUG-0544; SPORE_FIX_OFF=diplomacy.keep_away fails)
 add('space_trade', P + 'coop_space_trade.py', warm=True, minutes=4, fixture='space')  # tool gifts and spice sales by real clicks (space_trade.cpp)
 add('space_trade_war', P + 'coop_space_trade_war.py', minutes=3, fixture='space')
+add('space_buttons', P + 'coop_space_buttons.py', minutes=3, fixture='space')
 add('space_trade_rank', P + 'coop_space_trade_rank.py', minutes=3, fixture='space')
 add('space_trade_refund', P + 'coop_space_trade_refund.py', warm=True, minutes=3, fixture='space')  # gifts that come back outside Space are owed, not lost (BUG-0058)
 add('space_trade_end', P + 'coop_space_trade_end.py', warm=True, minutes=3, fixture='space')  # a gift the partner has is not given back when the session ends (BUG-0542; SPORE_FIX_OFF=trade.delivered fails)
@@ -1679,6 +1685,7 @@ add('tribe_reload_any_off', 'SPORE_FIX_OFF=world.reload_after_any ' + P + 'coop_
 add('dna_spend_owed_world', P + 'coop_dna_spend_owed_world.py', minutes=9, fixture='creature')  # BUG-1506 (CORE-14): all.shared_dna on, a guest's spend owed while the host is in the menu is not taken off the DNA of another Creature world the host loads (twin dna_spend_owed_world_off)
 add('dna_spend_owed_world_off', 'SPORE_FIX_OFF=creature.spend_owed_world ' + P + 'coop_dna_spend_owed_world.py', ('twin',), minutes=9, fixture='creature')  # BUG-1506 twin: the 30 come off the other world's DNA: must FAIL
 add('ui_give_long_name', P + 'coop_ui_give_long_name.py', minutes=5, fixture='tribe')  # BUG-1518 (UIFX-8): a partner named with 24 wide letters: the host's give button fits its (cut) caption and overlaps no label (twin ui_give_long_name_off)
+add('ui_cargo', P + 'coop_ui_cargo.py', minutes=3, fixture='space')
 add('ui_give_long_name_off', 'SPORE_FIX_OFF=core.ui_give_clamp ' + P + 'coop_ui_give_long_name.py', ('twin',), minutes=5, fixture='tribe')  # BUG-1518 twin: the give button reaches over the label: must FAIL
 add('diag_second_session', P + 'coop_diag_second_session.py', minutes=4, fixture='creature')  # BUG-1519 (UIFX-10): the host ends its session and hosts again, Bob joins: the second session's support summary names Bob, no rejoin (twin diag_second_session_off)
 add('diag_second_session_off', 'SPORE_FIX_OFF=diag.peer_names_reset ' + P + 'coop_diag_second_session.py', ('twin',), minutes=4, fixture='creature')  # BUG-1519 twin: "players none; rejoins 1": must FAIL
@@ -1772,6 +1779,7 @@ add('rivals_creature', P + 'coop_rivals_creature.py', minutes=6, fixture='creatu
 add('rivals_creature_off', 'SPORE_FIX_OFF=rivals.creature ' + P + 'coop_rivals_creature.py', ('twin',), minutes=6, fixture='creature')  # BUG-1547 twin: rivals.creature disabled: no nest takeover or guest perspective swap: must FAIL
 # 0.8.0 WP-R5 (w08/rivals-civ): BUG-1549 Civilization Rivals (R1 perspective swap, R2 NPC takeover & AI disable, R4 per-player NPC relations & influence, R7 capital inviolability & superweapon block, alliance gifts, >50% NPC cities win -> Civ draft)
 add('rivals_civ', P + 'coop_rivals_civ.py', minutes=6, fixture='civ_npc')  # BUG-1549: Civilization Rivals NPC cCivilization takeover by base distance with AI disabled, guest perspective swap & own money, per-player NPC relations & Civ influence (buy/protect/turn/smooth), alliance money/spice gifts, Neutral/Allied PvP block vs War PvP & ordinary city capture, capital inviolability & superweapon block, >50% NPC cities win -> catch-up -> Civ draft (SPORE_FIX_OFF=rivals.civ fails: rivals_civ_off)
+add('rivals_civ_gift_limit', P + 'coop_rivals_civ_gift_limit.py', minutes=4, fixture='civ_npc')
 add('rivals_civ_off', 'SPORE_FIX_OFF=rivals.civ ' + P + 'coop_rivals_civ.py', ('twin',), minutes=6, fixture='civ_npc')  # BUG-1549 twin: rivals.civ disabled, no NPC nation takeover or guest perspective swap: must FAIL
 # 0.8.0 WP-R6 (w08/rivals-space): BUG-1550 Space Rivals (guest homeworld emigration R5, homeworld inviolability R7, unified 4x4 relations, per-player NPC relations & influence, Race progress, Chronicle Galaxy Core finale)
 add('rivals_space', P + 'coop_rivals_space.py', minutes=8, fixture='space')  # BUG-1550: Space Rivals migrates guest homeworld to nearby planet with cities & notice while host keeps original homeworld, mirrors both empires, persists across rejoin, blocks Planet Buster & capture on player homeworlds, isolates NPC relations & applies influence (earn/buy/smooth/protect/turn), reports Race progress, and awards Galaxy Core Chronicle finale once (SPORE_FIX_OFF=rivals.space fails: rivals_space_off)
