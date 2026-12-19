@@ -41,6 +41,9 @@ a switch to Rivals. The original GOG 2016-only coverage note is obsolete.
   before the BUG-1967 fix.
 - PASS in out/lab/20261219-145540. space_finale_fly cancelled a queued teleport after
   the switch to Rivals and checked ordinary flights with full and empty energy.
+- PASS in out/lab/20261219-145617, GOG 2024. The two Fly to steps reached the gate.
+  Both tests retained 42 charges across rejoin. In space_finale_alone the guest changed
+  from entered=0 before rejoin to entered=1 after loading the host's world.
 
 ## History
 - 2026-10-27: first recorded in docs/known-issues.md.
