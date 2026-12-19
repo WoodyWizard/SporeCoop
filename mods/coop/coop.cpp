@@ -2541,6 +2541,27 @@ static std::vector<uint8_t> player_ids()
 uint8_t give_target() { return net::give_target(player_ids(), g_sess.my_id(), g_give_pick, g_give_pick_fix); }
 void give_target_cycle() { g_give_pick = net::give_target_next(player_ids(), g_sess.my_id(), g_give_pick); }
 
+// BUG-1965: the roster can change between a lobby refresh and the click. A replacement can reuse the id.
+static bool g_recipient_fix = true;
+COOP_FIX("give.recipient", "BUG-1965", g_recipient_fix, "ui: never redirect a displayed gift or jump when its target changes");
+static uint8_t g_displayed_recipient = net::kNoGiveTarget;
+static uint32_t g_recipient_mode;
+PLAYER_STATE(
+    "displayed_recipient",
+    [](uint8_t id) {
+        if (id == g_displayed_recipient)
+            g_displayed_recipient = net::kNoGiveTarget;
+    },
+    [](uint8_t id) -> size_t { return id == g_displayed_recipient; });
+
+static uint8_t ui_recipient()
+{
+    uint8_t id = give_target();
+    if (g_recipient_fix && (g_mode != g_recipient_mode || id != g_displayed_recipient))
+        return net::kNoGiveTarget;
+    return id;
+}
+
 // BUG-1050: in Space "Give 10 to <player>" named coop's give target, but the spice went to the first other player of the
 // session, and the ">" picker was hidden there. Now the spice goes to the player the button names, and the co-op window
 // shows ">" in Space too (coop_ui.cpp). `coop.fix space.give_pick off`: the first other player, ">" hidden (0.7.13).
@@ -2695,6 +2716,8 @@ void init_ui()
     a.session_line = ui_session_line;
     a.give = [](std::string& what, std::string& to) {
         uint8_t t = give_target();
+        g_displayed_recipient = t;
+        g_recipient_mode = g_mode;
         if (!g_sess.connected() || t == 0xFF)
             return 0;
         to = g_sess.name_of(t);
@@ -2755,12 +2778,14 @@ void init_ui()
         return s;
     };
     a.jump_do = [] {
-        uint8_t target = g_space_give_pick_fix ? give_target() : 0xFF;
+        uint8_t target = g_space_give_pick_fix ? ui_recipient() : 0xFF;
         if (g_space_give_pick_fix && (target == 0xFF || !rivals_partner_visible(target)))
             return; // Never redirect a jump to a different player.
         H->run_outside_frame(
             [](void* u) {
                 uint8_t dst = (uint8_t)(uintptr_t)u;
+                if (g_recipient_fix && dst != 0xFF && dst != ui_recipient())
+                    return;
                 std::string e = spacecoop::jump(dst);
                 if (!e.empty()) { // only here: the partner does not need to read why we can't jump
                     std::string msg = std::string(i18n::tr("Cannot jump: ", "Нельзя перелететь: ")) + i18n::tr(e.c_str());
@@ -2770,7 +2795,7 @@ void init_ui()
             },
             (void*)(uintptr_t)target);
     };
-    a.give_do = [] { give_selected_to(give_target()); };
+    a.give_do = [] { give_selected_to(ui_recipient()); };
     a.give_cycle = [] { give_target_cycle(); };
     a.give_choices = [] { return (int)g_sess.players().size() - 1; };
     a.give_pick_space = [] { return g_space_give_pick_fix; };
@@ -2789,7 +2814,7 @@ void init_ui()
         return !to.empty();
     };
     a.civ_send_money_do = [](std::string& err) {
-        uint8_t tgt = give_target();
+        uint8_t tgt = ui_recipient();
         if (tgt == 0xFF || tgt == g_sess.my_id()) {
             err = i18n::tr("No partner available", "Нет доступного напарника");
             return false;

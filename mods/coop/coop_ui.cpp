@@ -596,6 +596,7 @@ static std::map<Win, double> g_btn_native;
 static std::map<Win, int> g_edit_max;                 // every text line of the window and its length (BUG-0482)            // when the game last delivered a click to it
 static Win g_locked_btn;                              // a click under the lock waits for the game
 static double g_locked_at;
+static std::string g_locked_recipient_caption;
 static unsigned g_locked_clicks, g_locked_native;     // tests: clicks given / the game delivered itself
 constexpr double kLockedClickWait = 0.5;
 static bool g_vote_click_fix = true;
@@ -706,6 +707,9 @@ static void locked_click_tick(bool clicked)
             g_locked_native++; // the game delivered it after all: no second press
         else if (f != g_btn_fn.end() && D.root && sui::visible(D.root) && sui::visible(w) &&
                  (sui::flags(w) & sui::kFlagEnabled)) {
+            if ((w == D.give_btn || w == D.jump_btn || w == D.civ_send_btn) &&
+                g_locked_recipient_caption != g_cache[w].text)
+                return; // BUG-1965: a different recipient is now shown on the same widget.
             g_locked_clicks++;
             std::string nm;
             for (auto& [n, win] : g_named)
@@ -754,6 +758,7 @@ static void locked_click_tick(bool clicked)
         Rect r = sui::screen_rect(w);
         if (cx >= r.x1 && cx < r.x2 && cy >= r.y1 && cy < r.y2) {
             g_locked_btn = w;
+            g_locked_recipient_caption = g_cache[w].text;
             g_locked_at = now;
             return;
         }
