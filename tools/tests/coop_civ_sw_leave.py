@@ -18,6 +18,10 @@ def main():
     host, guest = start('civ')
     ck = Checks()
     guest.call('coop.leave')
+    # A rejoin can report the old Civ avatar as present before the replacement save arrives.
+    guest.call('coop.menu')
+    if not ck(wait(lambda: 'GalaxyGameEntry' in guest.call('game.mode')['out'], 30), 'guest left the old world'):
+        return ck.result()
     time.sleep(2)
     setting(host, 'on')
     write_money(host, 20000)
@@ -25,6 +29,8 @@ def main():
     if not ck(wait_guest_in(host, guest) and wait(lambda: has_wallet(guest), 30), 'guest has its own wallet'):
         return ck.result()
     time.sleep(2)
+    if not ck(game_runs(guest) is not None, 'the loaded guest world is running'):
+        return ck.result()
     unlock(host, (3, 9))
     h0, g0 = money(host), money(guest)
     ck(min(h0, g0) > 3000, f'both wallets can cover the weapon: {h0}, {g0}')
