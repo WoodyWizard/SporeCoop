@@ -22,6 +22,7 @@ import time
 from harness import sp, waiter
 import fixtures
 import lane
+from coop_space_map import land_on
 from coop_ui import VK_F9, Ui
 from twoinst import Checks, shot, start, wait_guest_in
 
@@ -207,8 +208,12 @@ def main():
     ck(place(guest)[2] == planet, f'the active planet is the colony ({place(guest)[2]})')
 
     # ---- 4. on the planet: a city of Alice's empire ----
-    print('  land:', sp(guest, 'land'), flush=True)
-    ck(wait(lambda: context(guest) == 'planet', 40), 'the guest landed on the colony')
+    # BUG-1976: the active planet can already be correct while the ship is still flying.
+    landed = land_on(guest, planet, 'guest')
+    ck(landed, f'the guest landed on the colony ({planet})')
+    if not landed:
+        ck.faults(host=host, guest=guest)
+        return ck.result()
     no_movie(guest)
     hp0 = re.search(r'hp ([\d.]+)', sp(guest, 'hp'))
     cities = wait(lambda: (lambda o: o if "owner='Alice's empire'" in o else None)(sp(guest, 'allies cities')), 20)
