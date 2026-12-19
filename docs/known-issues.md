@@ -51,6 +51,20 @@ anchor so other docs can link to it:
 
 ## Space contracts: what is not done (space_contracts.cpp, 2026-10-23)
 
+<a id="issue-space-0191"></a>
+
+* Armada requires a host-owned colony. The jump selects a star, so a guest may still have to
+  fly to the correct planet. A defended colony can beat a wave with its turrets. A native badge
+  dialog must be dismissed before using F9.
+* A running contract fails if a departure leaves fewer than the required ships. There is no rejoin
+  grace period. Only an open offer accepts players. Check leaving during a delegated wave and
+  rejoining before a new offer.
+* The available contracts are Armada and Survey. Joint terraforming was never implemented.
+* [Review and tests](tickets/BUG-0191-space-contracts-what-is-not-done-space-contracts.md) (2026-12-19).
+
+<details>
+<summary>Historical notes, superseded by the 2026-12-19 review</summary>
+
 * The armada attacks a colony of the host only: its waves are the game's raids, and a raid needs a
   planet of the raided empire in the host's save; the guests' colonies (feature 1's roster,
   `space_map.h`) are not in it. The host's NPC ships are the shared ones (squadron.cpp), so with three
@@ -75,9 +89,23 @@ anchor so other docs can link to it:
   terraforming tools to test them with.
 * The reward tool is chosen from the host's cargo (the first one of the list it lacks); a guest who
   has it already gets only the money.
+
+</details>
+
 * Ticket: BUG-0191.
 
 ## Space rivals mode: limits (space_rivalry.cpp, 2026-10-23)
+
+<a id="issue-space-0192"></a>
+
+* War damage sent by the firing game is the amount received by the damage hook. A controlled
+  comparison of boosted and unboosted shots against a player ship is still missing.
+* A switch back to Allies uses the host's last known guest budgets. An absent guest cannot
+  report a later local change before the merge. Check the boundary with a guest in an editor.
+* [Review and tests](tickets/BUG-0192-space-rivals-mode-limits-space-rivalry-cpp-2026.md) (2026-12-19).
+
+<details>
+<summary>Historical notes, superseded by the 2026-12-19 review</summary>
 
 * PvP damage is the raw damage of the shot: the shooter's damage-boost tool does not count (the base
   TakeDamage of the shooter's game is not called for the puppet, docs/re/space.md 11.2).
@@ -89,9 +117,27 @@ anchor so other docs can link to it:
   back in space; the merge counts its last reported budget.
 * Spice gifts, tool gifts and the jump work between rivals as before (deliberate acts); mission
   rewards are shared between allies only; raid alerts reach everybody.
+
+</details>
+
 * Ticket: BUG-0192.
 
 ## Space diplomacy: what is not shared or may drift (space_diplomacy.cpp)
+
+<a id="issue-space-0194"></a>
+
+* In Together, independently generated events can still be counted twice if both simulations
+  cause the same change outside the local-only event list. Compare the host's event totals
+  before and after simultaneous AI attacks.
+* A newly created empire can have different political IDs on the two copies. Test an uplift
+  after joining and inspect the diplomacy unknown counter. First-contact names may differ
+  while local creations are being resolved.
+* The automated diplomacy path calls game functions for gifts, alliance, war and peace.
+  A full click-through of the native communication screen is still unverified.
+* [Review and tests](tickets/BUG-0194-space-diplomacy-what-is-not-shared-or-may-drift.md) (2026-12-19).
+
+<details>
+<summary>Historical notes, superseded by the 2026-12-19 review</summary>
 
 * **Names and species of NPC empires differ between the copies**: each copy picks them at the first
   contact (from that player's creations). The relation, contact and war/alliance state are shared
@@ -114,9 +160,25 @@ anchor so other docs can link to it:
 * 2026-11-04 (fix/w42-space-play): partners' changes arriving while a game is out of Space (an editor) are kept
   and replayed (BUG-0544, `diplomacy.keep_away`); before, the host lost them and its next table took them from
   the guest too.
+
+</details>
+
 * Ticket: BUG-0194.
 
 ## Space trade: open ends (space_trade.cpp, 2026-10-23)
+
+<a id="issue-space-0196"></a>
+
+* If the final reply is lost after delivery, the sender knows the message reached a direct peer
+  but cannot reconstruct a partial refusal. Check a nearly full tool at disconnect and a sale
+  that only partly fits the remaining demand. A guest-to-guest transfer also depends on the
+  receiver's final reply.
+* Colony demand is shared per planet during play. Restarting the owner's process still clears
+  the ten-minute history. The 30-unit limit applies to Together exports, not Rivals offers.
+* [Review and tests](tickets/BUG-0196-space-trade-open-ends-space-trade-cpp-2026-10-23.md) (2026-12-19).
+
+<details>
+<summary>Historical notes, superseded by the 2026-12-19 review</summary>
 
 * **Rivals mode is tested only in a local merge**: space_rivalry.cpp (feature 10) is not in this
   branch; coop_space_trade.py passed its rivals part (offer, accept by a real click, both own
@@ -149,9 +211,26 @@ anchor so other docs can link to it:
 * 2026-11-04 (fix/w42-space-play): "a gift or sale on its way when the own session ends comes back" is fixed
   (BUG-0542, `trade.delivered`): what the partner's side acknowledged stays there. The leftover that did not fit
   is lost when its answer is lost.
+
+</details>
+
 * Ticket: BUG-0196.
 
 ## Space allies: what the mirror of a partner's colonies does not do (space_allies.cpp)
+
+<a id="issue-space-0197"></a>
+
+* A regular mirror cannot replace an unrelated local NPC empire's colony. The colony restore
+  path and synchronized ownership transfers have separate rules. A mirror can temporarily
+  use local designs until the partner's species and creations arrive.
+* The temporary empire's cleared relationship entry and the next political ID can survive
+  a save. Offline colonies can stay visible as away while their owner is absent.
+* Verify a plunder raid, the host defending a guest colony and three-player departures. A
+  locally mirrored raid can still use the game's own-colony wording.
+* [Review and tests](tickets/BUG-0197-space-allies-what-the-mirror-of-a-partner-s-colo.md) (2026-12-19).
+
+<details>
+<summary>Historical notes, superseded by the 2026-12-19 review</summary>
 
 * Only stars nobody owns in my galaxy are mirrored. A partner's colony in a system that is mine or
   an NPC empire's in my copy is not shown (`coop.space allies list`: "skipped ... a star system of
@@ -177,9 +256,24 @@ anchor so other docs can link to it:
 * 2026-11-04 (fix/w42-space-play): a partner's colony in a star system that is mine here (both own it since the
   join) is now a record-level colony of my empire, undone before saves (BUG-0543, `allies.own_star`). Systems of an
   NPC empire in my copy are still skipped.
+
+</details>
+
 * Ticket: BUG-0197.
 
 ## Space: the galactic core finale, open ends (space_finale.cpp)
+
+<a id="issue-space-0198"></a>
+
+* The Core tests jump near the gate. A continuous trip through Grox territory with combat
+  remains unverified. A guest joining a save after the host's entry can inherit the one-time
+  cinematic flag.
+* In Together, a player waiting for another ship can choose Enter now. There is no timeout.
+  From system view the flight may require zooming out and choosing Fly to a second time.
+* [Review and tests](tickets/BUG-0198-space-the-galactic-core-finale-open-ends-space-f.md) (2026-12-19).
+
+<details>
+<summary>Historical notes, superseded by the 2026-12-19 review</summary>
 
 * A guest joins with a copy of the host's save, so it inherits the host's core flags: after the
   host entered the core, a guest that joins later has "entered" and gets the gift, but it can no
@@ -194,6 +288,9 @@ anchor so other docs can link to it:
   the Grox fights there are squadron.cpp's normal NPC sync.
 * GOG 2024: the addresses are ported and checked statically (docs/re/space.md 16), the test ran on
   GOG 2016 only.
+
+</details>
+
 * Ticket: BUG-0198.
 
 ## GOG 2024 guest: the game time stays paused for seconds after its world load (2026-10-30, fix/w13-net)
