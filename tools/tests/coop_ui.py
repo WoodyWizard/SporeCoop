@@ -195,11 +195,19 @@ INI = os.path.join(lane.game_dir(), 'SporebinEP1', 'mods', 'coop.ini')
 
 
 def first_start_ini():
-    """the lane's coop.ini as at a first start (the default name, no name chosen); returns the old text"""
+    """Prepare the lane's first start with no saved name or colour and return the old text."""
     old = open(INI, encoding='utf-8').read() if os.path.exists(INI) else None
     if old is not None:
-        lines = [ln for ln in old.splitlines() if not ln.startswith('name_chosen=')]
-        lines = ['name=Player' if ln.startswith('name=') else ln for ln in lines]
+        lines = []
+        coop = False
+        for ln in old.splitlines():
+            if ln.strip().startswith('['):
+                coop = ln.strip().lower() == '[coop]'
+            # BUG-1913: a saved green host gives the guest yellow instead of blue.
+            key = ln.partition('=')[0].strip().lower()
+            if key == 'name_chosen' or (coop and key == 'color'):
+                continue
+            lines.append('name=Player' if coop and key == 'name' else ln)
         with open(INI, 'w', encoding='utf-8') as f:
             f.write('\n'.join(lines) + '\n')
     return old
@@ -494,15 +502,23 @@ def run(restart):
         check(not probs, f'{ui.who}: the F9 lobby in game: captions fit, nothing overlaps {probs} (BUG-0908)')
 
     # ---- 5b. colours (F2): the column, a refused pick and a taken one by real clicks ----
-    PINK, GREEN = 'FFFF5FC8', 'FF5CE05C'
+    BLUE, PINK, GREEN = 'FF4FA8FF', 'FFFF5FC8', 'FF5CE05C'
     hs = host.wait(lambda s: len(s.get('colors', {})) == 2 and all(v != '00000000' for v in s['colors'].values()), 10,
                    'host colours')
     gs = guest.state()
     check(hs and hs.get('colors') == gs.get('colors') and len(set(hs['colors'].values())) == 2,
           f"the colour column: distinct, the same on both games ({hs and hs.get('colors')} / {gs.get('colors')})")
+    if not restart and gs.get('colors', {}).get(1) == PINK:
+        tmp = 'purple' if gs['colors'].get(0) == 'FFFF9030' else 'orange'
+        gc.call('coop.find color ' + tmp)
+        host.wait(lambda s: s.get('colors', {}).get(1) not in (None, PINK), 10, 'pink available')
     print('  host:', hc.call('coop.find color pink')['out'].strip(), flush=True)
     st = guest.wait(lambda s: s.get('colors', {}).get(0) == PINK, 10, 'the host in pink on the guest')
-    check(st is not None, "the guest's colour column shows the host's new colour (pink)")
+    if not restart and st and st['colors'].get(1) != BLUE:
+        gc.call('coop.find color blue')
+    for ui in (host, guest):
+        st = ui.wait(lambda s: s.get('colors') == {0: PINK, 1: BLUE}, 10, 'pink host and blue guest')
+        check(st is not None, f"{ui.who}: the host is pink and the guest starts on blue")
     guest.click('colour')
     st = guest.wait(lambda s: 'another player' in s.get('status', ''), 5, 'the refusal')
     check(st is not None and st.get('colors', {}).get(1) != PINK,
