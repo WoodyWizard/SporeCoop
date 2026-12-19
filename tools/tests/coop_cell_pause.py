@@ -39,6 +39,7 @@ import time
 from harness import pool_num as num
 import lane
 import uifind
+from coop_cell_warm_reconnect import wait_cell_ready, warm_stats
 from coop_rejoin_net import log_times
 from twoinst import Checks, alive, lab_mark, start, wait_guest_in
 
@@ -62,10 +63,22 @@ def faults(con):
 
 def rejoin_paused(ck, host, guest):
     """BUG-0308: the paused guest leaves and joins; the host's world arrives, the guest leaves Cell to load it"""
+    before = warm_stats(guest)
+    if not ck(before is not None, '5. guest exposes world transfer counters'):
+        lab_mark('sync-force', 'off')
+        return ck.result()
     print('  guest:', guest.call('coop.leave')['out'].strip()[:100], flush=True)
     time.sleep(5)
     t = time.time()
-    guest.call(lane.JOIN)
+    # BUG-1936: do_join snapshots the resume receipt synchronously. Force a full transfer for this
+    # join only, so the game must actually free the paused pool. Keep the host and later joins unchanged.
+    try:
+        if before['enabled']:
+            guest.call('coop.fix cell.warm_reconnect off')
+        guest.call(lane.JOIN)
+    finally:
+        if before['enabled']:
+            guest.call('coop.fix cell.warm_reconnect on')
     time.sleep(1.5)
     if alive(lane.GUEST):
         s = sap(guest)
@@ -74,7 +87,9 @@ def rejoin_paused(ck, host, guest):
     while time.time() - t < 150:
         if not (alive(lane.GUEST) and alive(lane.HOST)):
             break
-        if 'loading' in log_times(lane.GUEST, t, {'loading': r'world: loading'}) and wait_guest_in(host, guest, timeout=2):
+        events = log_times(lane.GUEST, t, {'left': r'world: leaving the stage to the galaxy menu',
+                                           'loading': r'world: loading from the galaxy menu'})
+        if 'left' in events and 'loading' in events and wait_guest_in(host, guest, timeout=2):
             reloaded = time.time() - t
             break
         time.sleep(2)
@@ -82,6 +97,15 @@ def rejoin_paused(ck, host, guest):
     up = alive(lane.GUEST)
     ck(up, '5. the guest\'s game answers after it left the Cell stage for the host\'s world')
     ck(reloaded is not None, f'5. the guest came back in Cell with the host\'s world ({reloaded and round(reloaded, 1)} s)')
+    if up and alive(lane.HOST) and reloaded is not None:
+        after = warm_stats(guest)
+        ck(after and after['world_offers_recv'] > before['world_offers_recv']
+           and after['warm_resumes'] == before['warm_resumes'] and after['enabled'] == before['enabled'],
+           '5. a fresh world arrived and the original warm reconnect setting is intact')
+        ck(wait_cell_ready(host, guest, timeout=20), '5. mirrors and both partner cells returned after reload')
+        s = sap(guest)
+        ck(0 <= s.get('pending', -1) <= CAP and s.get('open_at_end') == 0 and s.get('dup_min') == 0,
+           f'5. reloaded broadphase has bounded pending entries and intact order ({s})')
     for name, con, inst in (('host', host, lane.HOST), ('guest', guest, lane.GUEST)):
         n = faults(con) if alive(inst) else None
         ck(n == 0, f'5. {name}: no caught fault ({n})')
