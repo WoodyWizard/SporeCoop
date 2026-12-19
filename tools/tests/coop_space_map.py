@@ -2,8 +2,9 @@
 """Partners and their colonies on the galaxy map (space_map.cpp, docs/re/space.md 13):
 
 * both games build the roster of their empire and get the partner's (home star, empire, colonies);
-* the guest founds a colony of its own with the game's colony tool (Colony Incredi-Pak, fired at the
-  ground of a planet of the home system): the host's roster of the guest has it at once;
+* the guest founds a shared colony with the game's colony tool (Colony Incredi-Pak, fired at the
+  ground of a planet of the home system). The host adopts it. A second, personal colony seeded
+  in the guest's local empire exercises the map markers, travel and restore separately.
 * the guest flies to a neighbouring star, the host zooms out to the galaxy view: the host draws the
   guest's name tag at the guest's star (the screen point checked against the star's projected
   position) and a ring at the colony's star; screenshots;
@@ -98,9 +99,17 @@ def land_on(con, planet_hex, who):
     else:
         print(f'  {who}: could not pick planet {planet_hex}', flush=True)
         return False
-    wait(lambda: targets(con).get(key, (1e9,))[0] < 40, 30)
-    print(f'  {who} land:', sp(con, 'land'), flush=True)
-    return wait(lambda: context(con) == 'planet', 30) is not None
+    # BUG-1902: proximity can precede the ship's arrival. Wait for the same checks as the game.
+    def ready():
+        state = sp(con, 'landcheck')
+        return 'arrived 1' in state and 'can_land 1' in state and place(con)[2] == planet_hex
+
+    if not wait(ready, 30):
+        print(f'  {who} could not land on {planet_hex}:', sp(con, 'landcheck'), flush=True)
+        return False
+    result = sp(con, 'land')
+    print(f'  {who} land:', result, flush=True)
+    return result == 'landing' and wait(lambda: context(con) == 'planet' and place(con)[2] == planet_hex, 30)
 
 
 def to_galaxy(con):
@@ -152,7 +161,7 @@ def main():
         ck(all(not own for _, _, own in h[1]['colonies']), 'at the start every colony of the guest is shared (one empire)')
     print('  host map:', sp(host, 'map status'), flush=True)
 
-    # ---- 2. the guest founds a colony of its own (the colony tool on a planet of the home system) ----
+    # ---- 2. the guest founds a shared colony (the colony tool on a planet of the home system) ----
     target = None
     for line in sp(guest, 'map planets', home).splitlines():
         m = re.match(r"\s+planet ([0-9A-F]+) '([^']*)' type (\d+) tech (\d+)", line)
@@ -164,18 +173,37 @@ def main():
     print('  colony tool:', sp(guest, 'tool add placecolony'), flush=True)
     landed = bool(target) and land_on(guest, target[0], 'guest')
     ck(landed, f'the guest landed on {target}')
+    if not landed:
+        ck.faults(host=host, guest=guest)
+        return ck.result()
     no_movie(guest)
     guest.call('move 720 680')  # the terrain cursor under the ship
     time.sleep(1.5)
-    print('  colonize:', sp(guest, 'map colonize'), flush=True)
-    def new_colony():  # (the drop plays a caption that waits for OK: the colony is founded after it)
+    result = sp(guest, 'map colonize')
+    ck('colony tool fired' in result, f'colony tool reached the ground ({result})')
+
+    # BUG-1787: the live tool is shared in Together. Require actual adoption on both rosters.
+    def shared_colony():
         if 'movie=1' in sp(guest, 'hp'):
             guest.call(f'key {VK_RETURN}')
-        return [c for c in rosters(host).get(1, {}).get('colonies', []) if c[2]]
-    t0 = time.time()
-    col = wait(new_colony, 60, 2)
-    print(f'  the colony is in the host\'s roster of the guest after {time.time() - t0:.1f} s', flush=True)
-    ck(bool(col) and col[0][0] == (target[0] if target else ''), f'the host\'s roster of the guest has the new colony: {col}')
+        for con, peer in ((host, 1), (guest, 0)):
+            if not any(pid == target[0] and not own for pid, _, own in rosters(con).get(peer, {}).get('colonies', [])):
+                return False
+        return True
+
+    ck(wait(shared_colony, 60, 2), f'both players share the new colony {target}')
+    no_movie(guest)
+    # BUG-0195: a personal record still needs a tag, a travel button and a restore on rejoin.
+    result = sp(guest, 'allies colonize')
+    m = re.match(r'colonized ([0-9A-F]+)', result)
+    ck(m and m.group(1) != target[0], f'guest added a separate local colony ({result.splitlines()[:1]})')
+    col = m and wait(lambda: [c for c in rosters(host).get(1, {}).get('colonies', [])
+                              if c[0] == m.group(1) and c[2]], 30)
+    ck(col, f'the host sees a personal colony in the guest roster ({col})')
+    if not col:
+        ck.faults(host=host, guest=guest)
+        return ck.result()
+    name = col[0][1]
     shot(guest, 'map_colony_guest.png')
 
     # ---- 3. the guest flies to a neighbouring star; the host looks at the galaxy view ----
@@ -242,7 +270,7 @@ def main():
     # ---- 5. the Space page lists the guest's colony: "Fly there" (the game's price) ----
     rows = sp(host, 'rows')
     print('  host rows:', rows.replace('\n', ' | '), flush=True)
-    ck(f"colony {target[1] if target else '?'} (" in rows and 'Fly there' in rows, 'the Space page lists Bob\'s colony')
+    ck(f"colony {name} (" in rows and 'Fly there' in rows, 'the Space page lists Bob\'s colony')
     cost = re.search(r'cost (-?\d+) money (-?\d+)', sp(host, 'map cost', home))
     m0 = int(cost.group(2)) if cost else None
     ui = Ui(host, 'host')
@@ -252,7 +280,7 @@ def main():
     ck(st is not None, 'F9: the lobby shows "Space >"')
     ui.click('space')
     lines = rows.splitlines()
-    idx = next((i for i, l in enumerate(lines) if f"colony {target[1] if target else '?'} (" in l), -1)
+    idx = next((i for i, l in enumerate(lines) if f"colony {name} (" in l), -1)
     st = ui.wait(lambda s: s['page'] == 'space' and s.get(f'sbtn{idx}', {}).get('vis'), 10, 'Space page')
     ck(st is not None and idx >= 0, f'the colony row {idx} has its button')
     shot(host, 'map_space_page.png')
@@ -298,15 +326,22 @@ def main():
             break
         time.sleep(2)
     wait(lambda: place(host)[1] == home, 30)
+    def world():
+        match = re.search(r'world=(\d+) open=1', sp(guest, 'world'))
+        return int(match.group(1)) if match else -1
+
+    before = world()
     guest.call('coop.leave')
     ck(wait(lambda: 1 not in rosters(host), 15) is not None, 'the guest left: the host dropped its roster')
     time.sleep(2)
     guest.call(lane.JOIN)
+    ck(before >= 0 and wait(lambda: world() > before, 90), 'the guest loaded a new Space world')
     ck(wait_guest_in(host, guest, timeout=120), 'the guest is back')
     no_movie(guest)
     r = wait(lambda: (lambda h, g: (h, g) if 1 in h and 0 in g else None)(rosters(host), rosters(guest)), 20)
     ck(r is not None, 'after the rejoin both games have the partner\'s roster again')
     if r:
+        ck(wait(shared_colony, 30), 'the live colony remains shared after rejoin')
         own = [c for c in r[0][1]['colonies'] if c[2]]
         if 'space.keep_colonies' in os.environ.get('SPORE_FIX_OFF', ''):  # 0.7.5: the host kept nothing
             ck(not own, 'the rejoined guest plays the host\'s world again: its own colony is gone from its roster')
