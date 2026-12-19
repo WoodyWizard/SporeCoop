@@ -1,11 +1,13 @@
 # SporeCoop regression audit, 19 December 2026
 
 The starting point was `41a9c0d7` on 0.8.8.7. Branch `fix/stability-dec19` contains
-**47 gameplay, UI, state or stability fixes and seven test corrections** across two passes.
+**71 gameplay, UI, state or stability fixes, seven test corrections and one diagnostic command fix**
+across three passes.
 The changes are unreleased. [Local tickets](../tickets/README.md) BUG-1887 through
-BUG-1940 contain the reproductions and individual fix commits. The first pass ended at
+BUG-1965 contain the reproductions and individual fix commits. The first pass ended at
 `47644c2e` with 25 fixes and four test corrections. The [follow-up](#dec19-followup)
-covers another 22 fixes and three test corrections.
+covers another 22 fixes and three test corrections. The [gameplay audit](#dec19-controls)
+adds 24 fixes and one diagnostic correction after `8154ac1d`.
 
 ## How cases were selected (2026-12-19, fix/stability-dec19)
 <a id="dec19-selection"></a>
@@ -127,6 +129,66 @@ The Windows targets built and all ten parts of `make test TEST_JOBS=4` passed,
 including the network tests under ASan, UBSan and TSan. Ticket validation reported zero
 problems. The logs are `out/dec19b/build7.log` and `out/dec19b/make-test.log`.
 
+## Gameplay and button audit (2026-12-19, fix/stability-dec19)
+<a id="dec19-controls"></a>
+
+This pass started at `8154ac1d`. It closed **24 gameplay or interface defects and one diagnostic command fault**
+(BUG-1941 through BUG-1965). The starting points were the earlier wrong-recipient reports (BUG-0075,
+BUG-1050 and BUG-1654), lost clicks during captions (BUG-0273), vote rules (BUG-1817 and BUG-1818)
+and delayed social actions (BUG-1842). The tests changed the target, mode or available resources
+between displaying an action and executing it. They checked the receiving game as well as the label.
+
+| Tickets | Reproduction and corrected result |
+|---|---|
+| 1941, 1942 | A social reply queued while an animation was finishing could use a different ability or the next prompt. A target switch now releases the old NPC and ignores its late prompts. |
+| 1943, 1944, 1945 | War stops direct spice gifts and returns cargo in transit. An isolated Declare war row now names its target. A nearby player no longer inherits a distant player's Jump button. |
+| 1946, 1957 | Start now spent 2,000 before the guest could veto. Veto now leaves 20,000 intact. Both screens show the initiating guest as ready, and a fresh approval charges exactly once. |
+| 1947, 1965 | A stack of 14 offers 10 and then 4 in all five UI languages. With a redraw delayed across a departure, a stale gift left both remaining holds at 20 instead of sending 10 to the fallback recipient. |
+| 1948, 1949 | Tribe Social mode stops offering Attack against a partner with friendly fire enabled or an opponent at war. Attack mode still works on the same target. |
+| 1950, 1958 | A move toward a missing animal clears the old friendly attack. Rivals gifts to a full treasury no longer debit the sender. A normal transfer still credits its recipient. |
+| 1951, 1952, 1953 | An old Accept cannot join a new contract. An old Declare war cannot break a newly formed alliance. The displayed colony, buyer, spice, price, quantity and sale or offer mode must match at execution. |
+| 1954, 1959 | Armada Land requires the contract's planet. Rescue disappears when the session switches to Rivals. |
+| 1955, 1956 | Host and relayed friendly hits use the same Cell damage cap. Protected or already defeated cells do not create a new attack attribution or disqualify a rescuer. |
+| 1960, 1962 | A next-stage rule change resets all three screens to one approval. A delayed click during a cinematic cannot approve a subsequent vote. |
+| 1961, 1963 | A guest leaving before authorization or while the shot waits through a pause keeps the host's own 10,000 intact. A second request cannot replace the queued type 3 with type 9. |
+| 1964 | The lab requested a weapon during a return to the galaxy menu. The game caught an access violation and kept running. The diagnostic command now refuses the request outside a live Civilization stage. |
+
+### Verification and limits
+
+The game runs used isolated GOG 2024 profiles under Wine with up to four players. Each run id completes
+`out/lab/20261219-<time>/`. Some runs deliberately exercised old behavior or found a second failure.
+Each [ticket](../tickets/README.md) records the specific failing and passing cases or the native comparison.
+The first correction to the locked click still failed in 135830. The test now observes the queued
+input before changing votes, and the fix covers the interval before the new question is displayed.
+
+**38 distinct game scenarios passed during this pass, 101 across all three passes.**
+The twelve-case run 140227 and the seven-case run 140517 passed in full.
+
+| Run | Successful cases |
+|---|---|
+| 134721 | civ_guest_creature, creature_social_kinds, creature_social_kinds_keys, creature_social_prompts, ff_civ, ff_tribe, npc_handler_live, space_give_pick, space_trade_war |
+| 135034 | ff_tribe, rivals_tribe_polish |
+| 135243 | civ_own_money, civ_play, civ_sw_vote, ff_cell, party_civ_own, rivals_cell, rivals_civ_gift_limit, settings_civ, space_buttons, space_contracts, ui_cargo, vote_buttons |
+| 135830 | civ_sw_leave, civ_sw_leave_paused, civ_sw_vote, space_give_pick, ui_explain, ui_give_long_name, vote, vote_mode_reset, vote_stale |
+| 140048 | civ_sw_guest_replace, civ_sw_replace, vote_caption |
+| 140227 | civ_sw_guest_replace, civ_sw_leave, civ_sw_leave_paused, civ_sw_replace, civ_sw_vote, give_changed, space_give_pick, ui_cargo, ui_give_long_name, vote_buttons, vote_caption, vote_mode_reset |
+| 140517 | lifecycle_player, rivals_civ, space_buttons, space_trade_restore_spice, ui_cargo, ui_privacy_i18n, vote_leaver |
+
+Windows compilation and the ten parts of `make test TEST_JOBS=4` passed. The final localization
+edit also passed a new Windows build, the native C++ suite and the five-language cargo check.
+See `out/dec19c/make-test.log`, `build8.log` and `unit-cpp-final.log` in the same directory.
+
+- The exact timing of social retries and Cell damage attribution was reproduced with native
+  handlers and simulated objects. The game runs also exercised keyboard and mouse responses,
+  friendly fire and Rivals. Old untagged Cell hits still share a format with NPC bites.
+- The Space tests replayed the actual row callbacks across state changes. The recipient test
+  stretched the redraw interval deliberately. The ordinary gift, jump and vote cases clicked
+  the visible controls. The late departure during a cash transfer was checked by code review.
+- Both peers need the new reset flag to clear a guest's displayed approval immediately after
+  a mode change. Older clients ignore it. This pass did not repeat the mixed-build matrix.
+- The Tribe references disagree on whether the horn or didgeridoo occupies slot 4 or 6.
+  The available evidence did not establish an incorrect action. Neither slot was remapped.
+
 ## Compatibility and remaining risks (2026-12-19, fix/stability-dec19)
 <a id="dec19-boundaries"></a>
 
@@ -155,6 +217,8 @@ below select a short subset of the longer run list above.
 ```sh
 make -j5 all test-win
 make test TEST_JOBS=4
+SPORE_HEADLESS=1 python3 tools/lab.py run vote_buttons,vote_caption,vote_mode_reset,civ_sw_leave_paused,civ_sw_replace --lane 2 --lane 3 --no-build
+SPORE_HEADLESS=1 python3 tools/lab.py run give_changed,ui_cargo,space_give_pick,space_buttons,ff_tribe,rivals_tribe_polish --lane 2 --lane 3 --no-build
 SPORE_HEADLESS=1 python3 tools/lab.py run rivals_cell,ui --lane 2 --no-build --in-order
 SPORE_HEADLESS=1 python3 tools/lab.py run own_progress_rejoin,tribe_coop,civ_own_money,space_badge_editor,space_trade_restore,space_reward_away --lanes 3 --no-build
 SPORE_HEADLESS=1 python3 tools/lab.py run cell_pause_rejoin,cell_warm_reconnect,tribe_chief_save,tribe_leader_scale,tribe_epic --lane 3 --lane 4 --no-build
