@@ -180,14 +180,29 @@ static void test_be_keys()
 static void test_dbpf()
 {
     printf("dbpf write/read, EditorSaves of the test profile\n");
-    std::vector<dbpf::Record> recs = {{{0x7C000001, 0x1A99B06B, 0x40626200}, {1, 2, 3, 4}},
+    // BUG-1911: a newly evolved creature has an 876-byte BEM. Check the header and declared length.
+    auto bem_header = [](const dbpf::Entry& en, const std::vector<uint8_t>& data) {
+        return data.size() >= 8 && (!en.usize || data.size() == en.usize) &&
+               memcmp(data.data(), "\xD3\x7E\x65\x48", 4) == 0;
+    };
+    std::vector<dbpf::Record> recs = {{{0x7C000001, 0x1A99B06B, 0x40626200}, {0xD3, 0x7E, 0x65, 0x48, 5, 0, 0, 0}},
                                       {{0x7C000001, 0x030BDEE3, 0x40626200}, std::vector<uint8_t>(300, 9)}};
+    recs[0].data.resize(876);
     dbpf::Package pk;
     CHECK(pk.load(dbpf::write(recs)));
     CHECK(pk.entries().size() == 2);
     std::vector<uint8_t> out;
     const dbpf::Entry* e = pk.find(recs[1].key);
     CHECK(e && pk.read(*e, out) && out == recs[1].data);
+    const dbpf::Entry* model = pk.find(recs[0].key);
+    CHECK(model && pk.read(*model, out) && out == recs[0].data && bem_header(*model, out));
+    if (model && out.size() >= 8) {
+        out[3] ^= 1;
+        CHECK(!bem_header(*model, out));
+        out[3] ^= 1;
+        out.pop_back();
+        CHECK(!bem_header(*model, out));
+    }
     // the real thing (RefPack records, pollen metadata names), when the test profile exists
     const char* home = getenv("HOME");
     const char* user = getenv("USER");
@@ -207,7 +222,7 @@ static void test_dbpf()
     for (auto& en : es.entries()) {
         std::vector<uint8_t> d;
         if (en.key.type == 0x1A99B06B && en.key.group == 0x40626200) {
-            CHECK(es.read(en, d) && d.size() > 1000 && d[0] == 0xD3 && d[1] == 0x7E);
+            CHECK(es.read(en, d) && bem_header(en, d));
             bems++;
         }
         std::string a, n;
