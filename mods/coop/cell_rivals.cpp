@@ -34,7 +34,7 @@ COOP_FIX("rivals.cell_rejoin_progress", "BUG-1603", g_fix_cell_rejoin_progress,
          "cell: remember each player's Cell Rivals food and unlocked parts across disconnects and restore on rejoin");
 
 static bool g_fix_rivals_food_ack = true;
-COOP_FIX("cell.rivals_food_ack", "BUG-1907 BUG-1912", g_fix_rivals_food_ack,
+COOP_FIX("cell.rivals_food_ack", "BUG-1907 BUG-1912 BUG-1915", g_fix_rivals_food_ack,
          "cell: wait for rival meal rollbacks before accepting speculative race and rejoin progress");
 
 // BUG-1822: in Cell Rivals on Host, keep spawning/preserving type-6 part fragments that any connected Guest
@@ -766,7 +766,7 @@ void rivals_on_late_food(uint8_t from, int food, bool plant)
     cell_rivals_logic::write_food_rollback(w, -food, plant, serial);
     if (rivals::send_faction_to(from, rivals::Stage::Cell, cell_rivals_logic::kSubFoodRollback, w)) {
         if (serial)
-            rollback.sent(serial, H ? H->time_seconds() : 0.0);
+            rollback.sent(serial, H ? H->time_seconds() : 0.0, C.sess->timeout_ms);
         g_rv.rollbacks_out++;
     }
 }

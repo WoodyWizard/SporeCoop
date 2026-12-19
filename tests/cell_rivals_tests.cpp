@@ -573,16 +573,20 @@ static void test_rivals_food_ack()
     using namespace cell_rivals_logic;
     RollbackTracker tracker;
     CHECK(tracker.accept(0, 5.0) && tracker.supports_ack, "BUG-1907: zero receipt advertises support");
-    tracker.sent(8, 6.0);
+    tracker.sent(8, 6.0, 30000);
     CHECK(!tracker.accept(0, 6.1), "BUG-1907: a crossing progress report cannot finish the race");
-    tracker.sent(9, 6.2);
+    tracker.sent(9, 6.2, 30000);
     CHECK(!tracker.accept(8, 6.3), "BUG-1907: a partial rollback cannot restore the disputed food");
     CHECK(tracker.accept(9, 6.4) && tracker.accept(9, 7.0), "BUG-1907: resume normal progress on the latest receipt");
-    tracker.sent(10, 8.0);
+    tracker.sent(10, 8.0, 30000);
     CHECK(tracker.accept(std::nullopt, 8.2) && !tracker.supports_ack,
           "BUG-1907: legacy clients can continue reporting without a receipt");
-    tracker.sent(11, 9.0);
-    CHECK(tracker.accept(9, 19.0), "BUG-1907: a discarded step cannot block future progress forever");
+    tracker.sent(11, 9.0, 30000);
+    CHECK(!tracker.accept(9, 24.0) && !tracker.accept(9, 38.0) && !tracker.accept(9, 39.0),
+          "BUG-1915: keep crossed reports out for the entire session timeout");
+    CHECK(tracker.accept(9, 39.1), "BUG-1907: a discarded step cannot block future progress forever");
+    tracker.sent(11, 40.0, 60000);
+    CHECK(!tracker.accept(9, 90.0) && tracker.accept(11, 90.1), "BUG-1915: loading can extend the timeout");
 
     PendingRollbacks pending;
     pending.push({-6, true, 12});
@@ -595,7 +599,7 @@ static void test_rivals_food_ack()
             plant += adj;
         receipt = meal.serial;
     };
-    tracker.sent(12, 20.0);
+    tracker.sent(12, 20.0, 10000);
     CHECK(!pending.empty() && !tracker.accept(receipt, 20.5), "BUG-1912: cancelled step leaves the meal pending");
     pending.drain(apply);
     pending.drain(apply);

@@ -850,17 +850,18 @@ struct RollbackTracker {
     uint32_t waiting_for = 0;
     double expires_at = 0.0;
 
-    void sent(uint32_t serial, double now)
+    void sent(uint32_t serial, double now, uint32_t timeout_ms)
     {
         waiting_for = serial;
-        // A stage switch can discard the queued food step. Never strand the scoreboard in that case.
-        expires_at = now + 10.0;
+        // BUG-1915: a save or network stall can last the full session timeout.
+        // Retain a finite fallback if the guest has already changed worlds.
+        expires_at = now + std::max(10.0, timeout_ms / 1000.0);
     }
 
     bool accept(std::optional<uint32_t> applied, double now)
     {
         supports_ack = applied.has_value();
-        if (waiting_for && applied && *applied != waiting_for && now < expires_at)
+        if (waiting_for && applied && *applied != waiting_for && now <= expires_at)
             return false;
         waiting_for = 0;
         return true;
