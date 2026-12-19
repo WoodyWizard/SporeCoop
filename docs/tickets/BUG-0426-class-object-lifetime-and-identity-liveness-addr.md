@@ -46,8 +46,11 @@ the global list used by native creature AI.
 - PASS in out/lab/20261219-144430, GOG 2024. In both `tribe_mirror_lifetime` and
   `civ_mirror_lifetime` the game reused the address once and the replacement kept
   its local ownership. `nest_mirror_epoch` retained zero of two old references.
-- `space_coop` and `puppet_freed` have separate controlled identity checks in
-  BUG-1973 and BUG-1978.
+- `space_coop` caught a 2.50 HP loss on a replacement ship in out/lab/20261219-145039.
+  Both `space_coop` and `space_stale` passed in out/lab/20261219-145540 (BUG-1973).
+  In out/lab/20261219-145505, `puppet_identity_off` accepted a controlled substitution
+  and `puppet_freed` rejected it, then recovered from all three actual destructions
+  (BUG-1978).
 - Open check for a guest save made while still connected. Record a non-pack proxy
   in a native nest herd, inspect its serialization and reload the guest's copy alone.
   Compare herd membership, NPC behavior and missing tuning. The host-only

@@ -1,16 +1,16 @@
 ---
 id: BUG-1968
 title: Adventure: a queued campaign load interrupts an active mission
-status: open
+status: fixed
 kind: crash
 stage: Adventure
 reported: 2026-12-19
 source: BUG-0427 follow-up audit of world.cpp
 role: both
 versions: 0.8.8.7
-fixed_in:
+fixed_in: unreleased
 branch: fix/stability-dec19
-commits: ab1ee51d
+commits: ab1ee51d, 5f8dc187
 tests: adventure_save, world_queue
 signature: 0xC0000005 at 0x004D8F7C (SporeApp.exe+0xD8F7C), data 0x17C
 docs:
@@ -43,6 +43,11 @@ host world held for an editor is still cancelled when leaving the session.
   The save and quit guards passed. The accepted Scalinus load changed Scenario to Creature
   within eight seconds. The game then logged 364 access violations at 0x004D8F7C and
   produced a crash report.
+- PASS in out/lab/20261219-145505, GOG 2024, lane 7, `adventure_save`. The same
+  request was accepted. Eight seconds later the captain remained playable in
+  Scenario, the world was waiting for adventure exit and the game reported zero
+  faults. This checks the hold during play. The test ends before the mission exit.
 
 ## History
 - 2026-12-19: opened.
+- 2026-12-19: verified the crash with the switch off and the active mission with it on.

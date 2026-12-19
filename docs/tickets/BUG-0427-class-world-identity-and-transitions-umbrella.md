@@ -47,7 +47,8 @@ to session cleanup.
 - PASS in out/lab/20261219-144430 for `nest_mirror_epoch`. The old references
   were released and the two eggs were present after reload.
 - FAIL in out/lab/20261219-144606 with `world.adventure_load` off. The standalone
-  tutorial was replaced by Creature and the game logged 364 faults. See BUG-1968.
+  tutorial was replaced by Creature and the game logged 364 faults. PASS in
+  out/lab/20261219-145505 with the guard on, a playable captain and zero faults.
   BUG-1980 has separate queue tests for Leave, replacement and repeated callbacks.
 - Open check for a campaign launched from a Space save with the outfitter available.
   Record `coop.lifecycle world` and `coop.space downstate` across a real outfitter
