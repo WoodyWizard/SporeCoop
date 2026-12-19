@@ -10,7 +10,7 @@ role: both
 versions: 0.8.8.7
 fixed_in: unreleased
 branch: fix/stability-dec19
-commits: 732fe970
+commits: 732fe970, 8bd38c64
 tests: space_coop, space_stale
 signature:
 docs:
@@ -47,6 +47,9 @@ retire the old network id. This is a controlled substitution, independent of all
 - PASS in out/lab/20261219-145540, `space_coop`. The guest's new mirror had serial
   7520, the host's ship retained 47.50 HP and both games switched from id 1 to 2.
   Ordinary shots in both directions still worked. Both games reported zero faults.
+- PASS in out/lab/20261219-145540, `space_stale`. Shots still reached both active
+  ships after actual game-side destruction of a guest mirror and a host puppet.
+  Neither game passed the freed attacker to TakeDamage or reported a fault.
 
 ## History
 - 2026-12-19: opened.

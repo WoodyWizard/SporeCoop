@@ -1,16 +1,16 @@
 ---
 id: BUG-1980
 title: World: a pending host load can outlive Leave or a newer campaign request
-status: open
+status: fixed
 kind: bug
 stage: All
 reported: 2026-12-19
 source: BUG-0427 follow-up on world::drop_share_loads and outside-frame callbacks
 role: guest
 versions: 0.8.8.7
-fixed_in:
+fixed_in: unreleased
 branch: fix/stability-dec19
-commits:
+commits: f68c2c84
 tests: tests/core_tests.cpp (world_load_dispatch), world_queue, adventure_save
 signature:
 docs:
@@ -39,9 +39,11 @@ no-fail-run: the interval between dispatch and the native message pump is tested
 deterministically in `tests/core_tests.cpp`. No claim of a naturally timed in-game race.
 
 - PASS with `clang++ -std=c++20 -Imods/coop tests/core_tests.cpp` and the resulting binary.
+  The same suite passed with AddressSanitizer, LeakSanitizer and UndefinedBehaviorSanitizer.
 - FAIL for each independent mutation of `LoadDispatch` in a temporary header copy.
   Ignoring Leave, accepting the wrong generation and dropping local requests each
   failed two assertions. Keeping work after supersession failed one.
 
 ## History
 - 2026-12-19: opened.
+- 2026-12-19: implemented callback ownership and verified the queue transitions and mutations.
