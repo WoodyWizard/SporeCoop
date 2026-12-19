@@ -233,6 +233,7 @@ struct Vote {
     bool sync_initial_ready = false; // guest: take the host's opening Ready flag until the first local response
     uint8_t guest_requester = 0; // BUG-1961: only guest superweapon requests are tied to a remote wallet
     uint32_t requester_join = 0;
+    uint32_t round = 0; // BUG-1975: host-assigned, stable across timer updates. Zero is idle or a legacy host.
 };
 
 // ---- defined in coop.cpp ----

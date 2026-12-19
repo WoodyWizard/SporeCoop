@@ -94,9 +94,10 @@
 // 0.8.5.6: creature 1.7 adds MSG_ADVENTURE kind 10 K_ACTOR_ANIMS and kActorFlagHoldingItem; space 1.9 appends optional
 // trailing owner_pol, source_planet, mission_flags to K_MISSION and adds MSG_SPACE kinds 84 K_SOLAR_ORBITS, 95
 // K_ADV_MISSION, and 96 K_MISSION_CLAIM; older peers ignore them.
-FAMILY(session,   1, 1, 5, STAGE_ALWAYS, "session", "net/protocol.h wire/history.h wire/rivals.h")
+// BUG-1975: optional question id on VOTE and READY. Older peers ignore the trailing field.
+FAMILY(session,   1, 1, 6, STAGE_ALWAYS, "session", "net/protocol.h wire/history.h wire/rivals.h")
 FAMILY(world,     2, 1, 2, STAGE_ALWAYS, "world transfer", "world_resume.h")
-FAMILY(creature,  3, 1, 7, STAGE_CREATURE, "Creature", "wire/adventure.h wire/adv_editor.h")
+FAMILY(creature,  3, 1, 8, STAGE_CREATURE, "Creature", "wire/adventure.h wire/adv_editor.h")
 FAMILY(npc,       4, 1, 3, STAGE_CREATURE | STAGE_TRIBE | STAGE_CIV, "mirrored creature and world state", "wire/rivals_faction.h")
 FAMILY(cell,      5, 1, 4, STAGE_CELL, "Cell", "")
 FAMILY(tribe,     6, 1, 3, STAGE_TRIBE, "Tribe", "wire/tribe_anim.h")
@@ -140,7 +141,7 @@ MSG(24, DNA_ADD,      R,  Guest, Session,   DnaAdd,      Host,   creature,  "DNA
 MSG(25, RES,          R,  Host,  Session,   Shared,      Both,   shared,    "a shared resource total (u8 id, f64)")
 MSG(26, RES_ADD,      R,  Guest, Session,   Shared,      Both,   shared,    "a guest's change of a shared resource (u8 id, f64 delta)")
 MSG(27, PING_MARK,    R,  Any,   Session,   PingMark,    Both,   session,   "a look-here marker: u8 origin, vec3, u32 mode (the host relays it)")
-MSG(28, READY,        R,  Guest, Session,   Ready,       Host,   session,   "u8 ready")
+MSG(28, READY,        R,  Guest, Session,   Ready,       Host,   session,   "u8 ready, optional u32 round")
 MSG(29, LOBBY,        R,  Host,  Session,   Lobby,       Client, session,   "u8 n, {u8 id, u8 ready, u16 rtt}, roles (lobby.h)")
 MSG(30, NOTICE,       R,  Any,   Session,   Notice,      Both,   session,   "str8 text everybody sees (the host relays it)")
 MSG(31, TRIBE_STATE,  U,  Host,  HostWorld, Tribe,       Both,   tribe,     "tribes and citizens snapshot (chunked)")
@@ -155,7 +156,7 @@ MSG(39, CIV_BUILD,    R,  Host,  HostWorld, Civ,         Both,   civ,       "a b
 MSG(40, UFO_STATE,    U,  Host,  Module,    Squadron,    Both,   space,     "NPC ships near the guest (chunked)")
 MSG(41, UFO_HIT,      R,  Guest, Module,    Squadron,    Both,   space,     "u16 ship id, f32 damage, i32 type, vec3 dir")
 MSG(42, UFO_DAMAGE,   R,  Host,  Module,    Squadron,    Both,   space,     "f32 damage, i32 type, vec3 dir, u16 attacker ship id")
-MSG(43, VOTE,         R,  Host,  Session,   Vote,        Client, creature,  "the evolution vote: u8 active, u8 seconds, str8 text, u32 editor, u8 flags")
+MSG(43, VOTE,         R,  Host,  Session,   Vote,        Client, creature,  "the evolution vote: u8 active, u8 seconds, str8 text, u32 editor, u8 flags, optional u32 round")
 MSG(44, CELL_KO,      R,  Any,   HostWorld, Cell,        Both,   cell,      "u8 player, u8 state, u8 tenths left, u8 revive progress (the host relays it)")
 MSG(45, CREATION,     R,  Any,   Session,   Creation,    Both,   creations, "reliable chunks of a player's creation")
 MSG(46, ROLE,         R,  Guest, Session,   Role,        Host,   civ,       "u8 role (Civilization: none, military, economic, religious)")

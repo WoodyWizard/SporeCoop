@@ -1715,6 +1715,14 @@ void broadcast_vote(bool reset_ready)
         return;
     if (!g_vote.active || reset_ready)
         coop_ui::vote_changed();
+    static uint32_t next_round = 0;
+    if (!g_vote.active)
+        g_vote.round = 0;
+    else if (!g_vote.round || reset_ready) {
+        if (++next_round == 0)
+            ++next_round;
+        g_vote.round = next_round;
+    }
     net::Writer w;
     w.u8(g_vote.active ? 1 : 0);
     w.u8((uint8_t)std::max(0, g_vote.left));
@@ -1728,6 +1736,7 @@ void broadcast_vote(bool reset_ready)
     if (g_vote.active && reset_ready)
         flags |= kVoteResetReady;
     w.u8(flags);
+    w.u32(g_vote.round);
     g_sess.broadcast_reliable(net::MSG_VOTE, w);
 }
 
@@ -1762,6 +1771,7 @@ void vote_reject()
         g_ready[g_sess.my_id()] = false;
         net::Writer w;
         w.u8(2); // GD-66: reject / veto (older hosts treat non-zero as ready, 0.8.8.2+ hosts call handle_vote_reject)
+        w.u32(g_vote.round);
         g_sess.send_reliable_to(0, net::MSG_READY, w);
         g_lobby_dirty = true;
     } else {

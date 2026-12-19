@@ -39,7 +39,7 @@ constexpr size_t kMaxPacket = 1200;
 //   MSG_RES (25): host -> guests: shared resource total (u8 id, f64)
 //   MSG_RES_ADD (26): guest -> host: local change of a shared resource (u8 id, f64 delta)
 //   MSG_PING_MARK (27): any: "look here" marker (vec3), relayed by the host
-//   MSG_READY (28): guest -> host: u8 ready
+//   MSG_READY (28): guest -> host: u8 ready (2 veto), optional u32 vote round (0 idle)
 //   MSG_LOBBY (29): host -> guests: u8 count, {u8 id, u8 ready, u16 rtt_ms}
 //   MSG_NOTICE (30): any: str8 text everybody sees (phase events, rescues), relayed by the host
 //   MSG_TRIBE_STATE (31): host -> guests: tribes + citizens snapshot (chunked)
@@ -56,7 +56,7 @@ constexpr size_t kMaxPacket = 1200;
 //   MSG_UFO_DAMAGE (42): host -> guest: f32 damage, i32 type, vec3 dir, u16 attacker ship id
 //   MSG_VOTE (43): host -> guests: u8 active, u8 seconds left, str8 text (evolution vote), u32 editor, u8 flags (1:
 //       an evolve offer with active 0, 2: action, 4: superweapon, 8: reset Ready on next-stage mode change,
-//       BUG-1960. Older senders stop before the flags.)
+//       BUG-1960), optional u32 round (BUG-1975). Older senders can stop before the flags or round.
 //   MSG_CREATION (45): reliable chunks of a player's creation (owner, kind, id, total, offset, data)
 //   MSG_ROLE (46): guest -> host: u8 role (civilization: 0 none, 1 military, 2 economic, 3 religious)
 //   MSG_CIV_ALARM (47): host -> guests: u8 city index, u8 kind (0 military, 1 religious), u8 owner

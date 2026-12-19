@@ -49,6 +49,9 @@ void dna_apply_own_wallet_gain(float raw, float bar_step); // defined in dna.cpp
 bool g_share_cine_fix = true;
 COOP_FIX("npc.sharecine", "BUG-0019", g_share_cine_fix, "world: a share waits for the evolution cinematic to end");
 double g_share_cine_since = 0, g_share_due_at = 0;
+static bool g_vote_round_fix = true;
+COOP_FIX("core.vote_round", "BUG-1975", g_vote_round_fix,
+         "core: ignore a delayed Ready or veto for a different question");
 static bool g_vote_reset_fix = true;
 COOP_FIX("core.vote_reset", "BUG-1960", g_vote_reset_fix, "core: clear guest Ready after a stage mode change");
 static bool g_vote_ready_fix = true;
@@ -1446,6 +1449,7 @@ void setup_callbacks()
                 civ_ship_editor_vote(g_vote.editor, g_mode); // BUG-1531: the host's Civ -> Space spaceship editor
             }
             g_vote.active = on;
+            g_vote.round = on && r.left() >= 4 ? r.u32() : 0;
             g_vote.left = left;
             g_vote.text = text;
             g_vote_is_action_remote = on && (flags & kVoteAction) != 0;
@@ -1501,6 +1505,9 @@ void setup_callbacks()
         }
         case net::Route::Ready: {
             uint8_t on = r.u8();
+            // Legacy peers only send the button byte. A tagged response must match this exact question.
+            if (g_vote_round_fix && r.left() && (r.left() < 4 || r.u32() != (g_vote.active ? g_vote.round : 0)))
+                return;
             if (r.ok()) {
                 if (on == 2) {
                     handle_vote_reject(from);
@@ -1874,6 +1881,7 @@ void set_ready(bool on)
     if (g_sess.role() == net::Role::Client) {
         net::Writer w;
         w.u8(on ? 1 : 0);
+        w.u32(g_vote.active ? g_vote.round : 0);
         g_sess.send_reliable_to(0, net::MSG_READY, w);
     } else
         g_lobby_dirty = true;

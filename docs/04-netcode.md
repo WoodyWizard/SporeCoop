@@ -87,7 +87,7 @@ payload notes above `enum MsgType`) and in the modules' wire code.
 | 25 | `RES` | R | host | Session | Shared | shared | a shared resource total (u8 id, f64) |
 | 26 | `RES_ADD` | R | guest | Session | Shared | shared | a guest's change of a shared resource (u8 id, f64 delta) |
 | 27 | `PING_MARK` | R | any | Session | PingMark | session | a look-here marker: u8 origin, vec3, u32 mode (the host relays it) |
-| 28 | `READY` | R | guest | Session | Ready (host) | session | u8 ready |
+| 28 | `READY` | R | guest | Session | Ready (host) | session | u8 ready, optional u32 round |
 | 29 | `LOBBY` | R | host | Session | Lobby (guest) | session | u8 n, {u8 id, u8 ready, u16 rtt}, roles (lobby.h) |
 | 30 | `NOTICE` | R | any | Session | Notice | session | str8 text everybody sees (the host relays it) |
 | 31 | `TRIBE_STATE` | U | host | HostWorld | Tribe | tribe | tribes and citizens snapshot (chunked) |
@@ -102,7 +102,7 @@ payload notes above `enum MsgType`) and in the modules' wire code.
 | 40 | `UFO_STATE` | U | host | Module | Squadron | space | NPC ships near the guest (chunked) |
 | 41 | `UFO_HIT` | R | guest | Module | Squadron | space | u16 ship id, f32 damage, i32 type, vec3 dir |
 | 42 | `UFO_DAMAGE` | R | host | Module | Squadron | space | f32 damage, i32 type, vec3 dir, u16 attacker ship id |
-| 43 | `VOTE` | R | host | Session | Vote (guest) | creature | the evolution vote: u8 active, u8 seconds, str8 text, u32 editor, u8 flags |
+| 43 | `VOTE` | R | host | Session | Vote (guest) | creature | the evolution vote: u8 active, u8 seconds, str8 text, u32 editor, u8 flags, optional u32 round |
 | 44 | `CELL_KO` | R | any | HostWorld | Cell | cell | u8 player, u8 state, u8 tenths left, u8 revive progress (the host relays it) |
 | 45 | `CREATION` | R | any | Session | Creation | creations | reliable chunks of a player's creation |
 | 46 | `ROLE` | R | guest | Session | Role (host) | civ | u8 role (Civilization: none, military, economic, religious) |
@@ -143,9 +143,9 @@ payload notes above `enum MsgType`) and in the modules' wire code.
 
 | Family | Id | Rev | Used in | Covers |
 |---|---|---|---|---|
-| session (session) | 1 | 1.5 | every stage and the menus | `HELLO`, `WELCOME`, `REJECT`, `PLAYER_JOIN`, `PLAYER_LEAVE`, `PLAYER_STATE`, `CHAT`, `PING`, `PONG`, `BYE`, `ABILITY`, `PING_MARK`, `READY`, `LOBBY`, `NOTICE`, `DIAG`, `SETTINGS`, `COLORS`, `REPORT`, `HOST_WORLD`, `HOST_BUSY`, `PLAYER_HISTORY`, `RIVALS` |
+| session (session) | 1 | 1.6 | every stage and the menus | `HELLO`, `WELCOME`, `REJECT`, `PLAYER_JOIN`, `PLAYER_LEAVE`, `PLAYER_STATE`, `CHAT`, `PING`, `PONG`, `BYE`, `ABILITY`, `PING_MARK`, `READY`, `LOBBY`, `NOTICE`, `DIAG`, `SETTINGS`, `COLORS`, `REPORT`, `HOST_WORLD`, `HOST_BUSY`, `PLAYER_HISTORY`, `RIVALS` |
 | world (world transfer) | 2 | 1.2 | every stage and the menus | `WORLD_OFFER`, `WORLD_FILE`, `WORLD_CHUNK`, `WORLD_DONE` |
-| creature (Creature) | 3 | 1.7 | Creature | `ANIM`, `WORLD_TIME`, `DNA`, `DNA_ADD`, `VOTE`, `SPECIES`, `SOCIAL`, `NEST`, `PARTS`, `EFFECT`, `PROGRESS`, `RESCUE`, `ADVENTURE`, `ADV_EDITOR` |
+| creature (Creature) | 3 | 1.8 | Creature | `ANIM`, `WORLD_TIME`, `DNA`, `DNA_ADD`, `VOTE`, `SPECIES`, `SOCIAL`, `NEST`, `PARTS`, `EFFECT`, `PROGRESS`, `RESCUE`, `ADVENTURE`, `ADV_EDITOR` |
 | npc (mirrored creature and world state) | 4 | 1.3 | Creature, Tribe, Civilization | `DAMAGE`, `NPC_STATE`, `NPC_SPAWN`, `NPC_DESPAWN`, `DAMAGE_REQ`, `WOBJ`, `FIELDS`, `NPC_RESYNC`, `NPC_ANIM`, `WSTATE`, `PLAYER_RULE`, `MIRROR_FX`, `NPC_MEAT`, `RIVALS_FACTION` |
 | cell (Cell) | 5 | 1.4 | Cell | `CELL_STATE`, `CELL_HIT`, `CELL_EAT`, `CELL_FOOD`, `CELL_KO`, `CELL_BITTEN`, `CELL_MATE` |
 | tribe (Tribe) | 6 | 1.3 | Tribe | `TRIBE_STATE`, `TRIBE_CMD`, `TRIBE_ANIM` |
