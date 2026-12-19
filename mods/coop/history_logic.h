@@ -38,6 +38,16 @@ constexpr int kCell = 0, kCreature = 1, kTribe = 2, kCiv = 3, kSpace = 4;
 constexpr uint32_t kStageId[kStages] = {0xA426730B, 0xAD56080C, 0xF71FA311, 0xBEB528CB, 0x2DB6DAD3};
 constexpr uint32_t kCardsOff = 0x10FC, kSocialOff = 0x1278, kCombatOff = 0x127C; // cPlayer
 constexpr uint32_t kArchetypeOff = 0x58;                                       // cEmpire: the archetype index
+// BUG-1857 / BUG-1875: cPlayer+0x698 cached 64-bit consequence ability bitmask property keys (SporeApp 0x00D1F400).
+constexpr uint32_t kPropCreatureConseqLo = 0x05FF7927u;
+constexpr uint32_t kPropCreatureConseqHi = 0x05FF7928u;
+constexpr uint32_t kPropTribeConseqLo    = 0x05FF7BAFu;
+constexpr uint32_t kPropTribeConseqHi    = 0x05FF7BB6u;
+// BUG-1875: Live Creature Stage tuning defaults verified against Creature_TraitScore (0x00D386A0) and
+// Timeline_GetStageBias (0x00E3F7A0): sum(0x01582E38..44) = 100+200+300+400 = 1000.0f; EndOfLevelDispositionClamp
+// (0x016ACE30) = 0.55f.
+constexpr float kDefaultCreatureDenom = 1000.f;
+constexpr float kDefaultCellBiasClamp = 0.55f;
 
 // session 1.3 (0.7.17) reads MSG_PLAYER_HISTORY: a peer below plays the shared history as 0.7.16.1
 constexpr uint16_t kSessionMinor = 3;
@@ -548,6 +558,37 @@ inline unsigned apply_midgame_pick(Record& r, const uint32_t host_cards[kStages]
     return changed;
 }
 
+// BUG-1875: Portable replica of Creature_TraitScore (0x00D386A0) + Creature_GetConsequenceTrait (0x00D38780)
+// parameterized by the player's own Cell consequence card so a guest's Creature card is never biased by the host's
+// cached UITimeline+0x250 Cell disposition.
+inline uint32_t creature_card_from_progress(float social, float combat, uint32_t cell_card,
+                                            float denom = kDefaultCreatureDenom,
+                                            float cell_bias_mag = kDefaultCellBiasClamp)
+{
+    if (!std::isfinite(social) || !std::isfinite(combat))
+        return 0;
+    const float d = (std::isfinite(denom) && denom > 0.f) ? denom : kDefaultCreatureDenom;
+    const float mag = (std::isfinite(cell_bias_mag) && cell_bias_mag > 0.f && cell_bias_mag <= 1.f)
+                          ? cell_bias_mag
+                          : kDefaultCellBiasClamp;
+    float bias = 0.f;
+    if (cell_card == kCellCarnivore)
+        bias = mag;
+    else if (cell_card == kCellHerbivore)
+        bias = -mag;
+    float score = (combat - social) / d + bias;
+    if (score < -1.f)
+        score = -1.f;
+    else if (score > 1.f)
+        score = 1.f;
+    constexpr float kThird = 1.f / 3.f;
+    if (score >= kThird)
+        return kCreatureAggressive;
+    if (score >= -kThird)
+        return kCreatureMixed;
+    return kCreatureSocial;
+}
+
 // first sight of a guest in a world: the history so far was the party's one (every game showed the host's)
 inline Record seed(const uint32_t host_cards[kStages], float host_social, float host_combat)
 {
@@ -557,6 +598,14 @@ inline Record seed(const uint32_t host_cards[kStages], float host_social, float 
     r.social = sane(host_social) ? host_social : 0;
     r.combat = sane(host_combat) ? host_combat : 0;
     return r;
+}
+
+// BUG-1875: In Rivals mode every player earns independent Creature trait progress, so never seed host's
+// social/combat progress into a newly seen guest (which would bias Creature cards and lock stage_pick_locked).
+inline Record seed_for_mode(const uint32_t host_cards[kStages], float host_social, float host_combat,
+                            bool rivals_active)
+{
+    return seed(host_cards, rivals_active ? 0.f : host_social, rivals_active ? 0.f : host_combat);
 }
 
 // a guest's kill (social false) or social win (true) of `amount`, as cPlayer::AddTraitProgress 0xC75840 adds it

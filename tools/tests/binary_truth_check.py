@@ -311,6 +311,17 @@ def verify_live_spore_install(spore_dir, errors):
     if live_hist != PINNED_HISTORY_HEAD:
         errors.append(f'SporeApp.exe 0x{PINNED_HISTORY_TABLE_VA:08X} mismatch: got {live_hist}')
 
+    # 3b. Consequence ability cache property keys in 0x00D1F400 (BUG-1857 / BUG-1875)
+    for va, want, label in (
+        (0x00D1F459, 0x05FF7BAF, 'Tribe consequence cache lo32'),
+        (0x00D1F461, 0x05FF7BB6, 'Tribe consequence cache hi32'),
+        (0x00D1F490, 0x05FF7927, 'Creature consequence cache lo32'),
+        (0x00D1F498, 0x05FF7928, 'Creature consequence cache hi32'),
+    ):
+        got = u32(va)
+        if got != want:
+            errors.append(f'SporeApp.exe 0x{va:08X} ({label}) mismatch: got 0x{got:08X}, expected 0x{want:08X}')
+
     # 4. PatchData.package (and Spore_EP1_Data.package if present): 0xD2FCB262 & 0xDD91AC58 & 0xC85C1F8B
     pkgs = [patch_pkg]
     if os.path.isfile(ep1_pkg):
@@ -604,6 +615,22 @@ def check_history_comment(errors):
         errors.append('history_logic.h: still cites wrong .rdata address 0x013F3E00 (true table starts at 0x013F3DF0)')
     if '0x013F3DF0' not in src:
         errors.append('history_logic.h: missing verified .rdata address 0x013F3DF0')
+    for tok, label in (
+        ('0x05FF7927u', 'kPropCreatureConseqLo'),
+        ('0x05FF7928u', 'kPropCreatureConseqHi'),
+        ('0x05FF7BAFu', 'kPropTribeConseqLo'),
+        ('0x05FF7BB6u', 'kPropTribeConseqHi'),
+    ):
+        if tok not in src:
+            errors.append(f'history_logic.h: missing {label} ({tok})')
+    hcpp = _extract_func(_read('history.cpp'), r'static\s+bool\s+invalidate_consequence_ability_cache')
+    if not hcpp:
+        errors.append('history.cpp: invalidate_consequence_ability_cache() not found')
+    else:
+        clean = _strip_comments(hcpp)
+        for tok in ('kPropCreatureConseqLo', 'kPropCreatureConseqHi', 'kPropTribeConseqLo', 'kPropTribeConseqHi', 'a_BarRebuild'):
+            if tok not in clean:
+                errors.append(f'history.cpp: invalidate_consequence_ability_cache() missing {tok}')
 
 
 def main():

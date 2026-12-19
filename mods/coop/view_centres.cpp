@@ -10,6 +10,7 @@
 #include "game.h"
 #include "sporekit.h"
 #include "sporekit_game.hpp"
+#include "tribe_rivals.h"
 
 namespace views {
 
@@ -132,7 +133,8 @@ static void* SK_THISCALL h_Relevance(void* mgr, uint32_t a, uint32_t dt_ms)
         if (b0 && b0 != *(Sphere**)((uint8_t*)mgr + 0x24) && !IsBadReadPtr(b0, sizeof(Sphere)))
             g_game_last = *b0;
     }
-    if (!g_keep || g_centres.empty() || !mgr || !stage_on(game::mode_id()))
+    const uint32_t mode = game::mode_id();
+    if (!g_keep || g_centres.empty() || !mgr || !stage_on(mode))
         return o_Relevance(mgr, a, dt_ms);
     Sphere** v = (Sphere**)((uint8_t*)mgr + 0x20);
     Sphere *b = v[0], *e = v[1], *cap = v[2];
@@ -141,12 +143,45 @@ static void* SK_THISCALL h_Relevance(void* mgr, uint32_t a, uint32_t dt_ms)
         return o_Relevance(mgr, a, dt_ms);
     double now = H->time_seconds();
     Centre c[kMaxSpheres];
-    size_t n = partners(game::mode_id(), now, c, kMaxSpheres - own);
+    size_t n = partners(mode, now, c, kMaxSpheres - own);
     if (!n)
         return o_Relevance(mgr, a, dt_ms);
+    // BUG-1874: In Tribe Stage Spore pushes two spheres: b[0] = village (75 m / 112 m) and
+    // b[1] = camera (100 m / 150 m). Copying b[0]'s smaller radii onto partner camera spheres
+    // left nests at 75..100 m from a guest's camera disabled on the host while enabled on the
+    // guest (whose update_filter destroyed local spawns). Use the widest game camera radii.
+    float partner_enter_sq = b[0].enter_sq, partner_leave_sq = b[0].leave_sq;
+    for (size_t i = 1; i < own; i++) {
+        if (b[i].enter_sq > partner_enter_sq)
+            partner_enter_sq = b[i].enter_sq;
+        if (b[i].leave_sq > partner_leave_sq)
+            partner_leave_sq = b[i].leave_sq;
+    }
     memcpy(g_buf, b, own * sizeof(Sphere));
-    for (size_t i = 0; i < n; i++)
-        g_buf[own + i] = {c[i].pos.x, c[i].pos.y, c[i].pos.z, b[0].enter_sq, b[0].leave_sq};
+    size_t total = own;
+    for (size_t i = 0; i < n && total < kMaxSpheres; i++)
+        g_buf[total++] = {c[i].pos.x, c[i].pos.y, c[i].pos.z, partner_enter_sq, partner_leave_sq};
+    // BUG-1874: In Tribe Rivals, mirror Spore's b[0] village sphere (75 m / 112 m) for each
+    // rival guest's village so nests near a guest's home village stay alive when their cursor pans away.
+    if (mode == 0x1654C02u && tribe_rivals::active()) {
+        for (size_t i = 0; i < n && total < kMaxSpheres; i++) {
+            void* tr = tribe_rivals::tribe_of_player(c[i].player);
+            net::Vec3 tp{};
+            if (!tr || !game::object_position(tr, tp) || !finite_pos(tp) || (tp.x == 0.f && tp.y == 0.f && tp.z == 0.f))
+                continue;
+            bool dup = false;
+            for (size_t j = 0; j < total; j++) {
+                float dx = g_buf[j].x - tp.x, dy = g_buf[j].y - tp.y, dz = g_buf[j].z - tp.z;
+                if (dx * dx + dy * dy + dz * dz < 400.f) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup)
+                g_buf[total++] = {tp.x, tp.y, tp.z, b[0].enter_sq, b[0].leave_sq};
+        }
+    }
+    const size_t extra = total - own;
     // BUG-0882: the game's handler catches faults inside the pass (BUG-0110); a fault unwinds past the restore below
     // and the game's sphere vector stays on our static buffer (the next pass then copies from it and "restores" it
     // for good; the game's vector code may free or grow it: heap corruption). The lend goes into the swap ledger, so
@@ -154,7 +189,7 @@ static void* SK_THISCALL h_Relevance(void* mgr, uint32_t a, uint32_t dt_ms)
     g_lent = {v, b, e, cap};
     size_t mark = g_lend_fix ? game::swap_open(undo_lend, &g_lent, 0, "relevance sphere vector (view centres)") : 0;
     v[0] = g_buf;
-    v[1] = g_buf + own + n;
+    v[1] = g_buf + total;
     v[2] = g_buf + kMaxSpheres;
     void* r = o_Relevance(mgr, a, dt_ms);
     if (g_test_unwind) { // tests (BUG-0882, `coop.views unwind`): as if a fault in the pass unwound past us
@@ -170,8 +205,8 @@ static void* SK_THISCALL h_Relevance(void* mgr, uint32_t a, uint32_t dt_ms)
         game::swap_close(mark);
     g_passes_extra++;
     g_last_extra_at = now;
-    if (n > g_extra_max)
-        g_extra_max = (uint32_t)n;
+    if (extra > g_extra_max)
+        g_extra_max = (uint32_t)extra;
     if (own > g_game_spheres_max)
         g_game_spheres_max = (uint32_t)own;
     return r;

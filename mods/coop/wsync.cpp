@@ -266,7 +266,8 @@ static bool r_stages(Table& out)
 static int s_stages(const Table& want, bool apply)
 {
     void* p = cplayer();
-    if (want.empty() || !p || history::guest_owns()) // BUG-1470: this game plays its own player's stage history
+    // BUG-1470 / BUG-1875: leave guest cPlayer consequence cards untouched whenever own history is active or pending
+    if (want.empty() || !p || history::guest_owns() || history::guest_awaits_own())
         return 0;
     int n = 0;
     for (int i = 0; i < 5; i++) {

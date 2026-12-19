@@ -2315,6 +2315,9 @@ bool handle_host_rel_event(int event, const uint32_t key[3], void* creature, uin
         host_send_rels_to(actor);
         if (ko.became_extinct) {
             award_extinct_once(actor, key[0]);
+            // BUG-1875: o_RelEvent is swallowed for guest kills in Creature Rivals, so credit the species-extinction
+            // combat bonus into the guest's own Creature trait progress (mirroring social_win(player, 25.0f) on ally).
+            history::combat_win(actor, 25.0f);
             for (const auto& p : C.sess->players())
                 if (p.id != 0)
                     host_send_rels_to(p.id);

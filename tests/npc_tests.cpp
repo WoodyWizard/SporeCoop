@@ -1202,6 +1202,35 @@ static void test_social_logic()
     }
 }
 
+// BUG-1874: nearest nest herd selection (prefers closest nest, tie-breaks by enabled +0x218 within 15 m)
+static void test_nest_herd_pick()
+{
+    printf("nearest nest herd selection (BUG-1874)\n");
+    using namespace npc_logic;
+    CHECK(pick_best_nest_herd_index(nullptr, 0, {0, 0, 0}) == -1);
+    const NestHerdCand c1[] = {
+        {{135.f, 0.f, 0.f}, false}, // distant disabled nest (legacy bug dumped proxies here)
+        {{8.f, 0.f, 0.f}, true},    // nearby enabled nest
+    };
+    CHECK(pick_best_nest_herd_index(c1, 2, {0.f, 0.f, 0.f}) == 1);
+    const NestHerdCand c2[] = {
+        {{140.f, 0.f, 0.f}, true},  // distant enabled nest (e.g. Host's nest in Tribe Rivals)
+        {{12.f, 0.f, 0.f}, false},  // nearby nest momentarily disabled before relevance pass
+    };
+    CHECK(pick_best_nest_herd_index(c2, 2, {0.f, 0.f, 0.f}) == 1);
+    const NestHerdCand c3[] = {
+        {{10.f, 0.f, 0.f}, false},  // slightly closer disabled nest
+        {{18.f, 0.f, 0.f}, true},   // within 15 m tie window and enabled
+    };
+    CHECK(pick_best_nest_herd_index(c3, 2, {0.f, 0.f, 0.f}) == 1);
+    const NestHerdCand c4[] = {
+        {{NAN, 0.f, 0.f}, true},
+        {{30.f, 0.f, 0.f}, true},
+        {{20.f, 0.f, 0.f}, true},
+    };
+    CHECK(pick_best_nest_herd_index(c4, 3, {0.f, 0.f, 0.f}) == 2);
+}
+
 int main(int argc, char** argv)
 {
     g_nofix = argc > 1 && std::string(argv[1]) == "--nofix";
@@ -1228,6 +1257,7 @@ int main(int argc, char** argv)
     test_share_fresh();
     test_walk_gait();
     test_standing_replace();
+    test_nest_herd_pick();
     // BUG-1821: pack_spares_partners must never clear mpTarget when a creature targets its own owner/pack owner
     CHECK(!npc_rules::should_clear_partner_target(1, 0, 1, false, false)); // Guest 1 family targeting Guest 1 puppet -> keep
     CHECK(!npc_rules::should_clear_partner_target(0, 1, 1, false, false)); // Guest 1 packmate targeting Guest 1 puppet -> keep

@@ -69,7 +69,8 @@ static constexpr double kStateInterval = 0.1;
 static constexpr float kMaxHit = 10000.f; // a guest's reported hit (MSG_DAMAGE_REQ) is clamped to 0..this
 static constexpr float kMaxWireHit = 1e6f; // BUG-1770 (LIVE-02): wire sanity upper bound before clamping to kMaxHit
 static constexpr float kMaxHitRange = 220.f; // BUG-1770 (LIVE-02): plausible Creature sync/ranged/pack hit radius (rejects cross-planet spoofs)
-static constexpr float kRtsRelevance = 250.f; // tribe stage: m around the player tribe
+static constexpr float kRtsRelevance = 250.f;     // tribe stage: m around the player tribe
+static constexpr float kRtsViewRelevance = 150.f; // BUG-1874: matches Spore's Tribe camera leave radius (0x1565D60)
 
 // BUG-0973: the Civilization stage's wild creatures (cCreatureAnimal, noun 0x18EB45E: herds and epics) ran in each
 // game on its own: they fled, moved and died apart, the guest's mirror vehicles never killed one, and a guest's click
@@ -1064,12 +1065,13 @@ static void SK_THISCALL h_CreatureReturnSM(void* self, uint32_t a1)
     o_CreatureReturnSM(self, a1);
 }
 
-// BUG-1845: keep Guest packmates and NPCs near partner view centres at full LOD (LOD=2, full physics, alpha=1.0)
-// even beyond 250 m from Host's camera so packmates never stall in LOD-0 simple physics and drop behind Guest.
+// BUG-1845 / BUG-1874: keep Guest packmates and wild NPCs near partner view centres at full LOD (LOD=2, full physics,
+// alpha=1.0) even beyond 250 m from Host's camera in Creature and Tribe stages.
 static void SK_THISCALL h_CreatureViewUpdate(void* view, uint32_t a, uint32_t b)
 {
     o_CreatureViewUpdate(view, a, b);
-    if (!game::on_main() || !is_host() || !g_enabled || !game::in_creature_stage() || g_lod_centres_n == 0)
+    const bool lod_stage = game::in_creature_stage() || game::mode_id() == modes::kTribe;
+    if (!game::on_main() || !is_host() || !g_enabled || !lod_stage || g_lod_centres_n == 0)
         return;
     if (!view || !skg::readable((const uint8_t*)view + 0xC, 8))
         return;
@@ -1784,11 +1786,23 @@ static void refresh_ai_partners()
         bool afk = live && g_ai_partner_has_pos[p.id] && (now - g_ai_partner_active_at[p.id] > 15.0);
         g_ai_partners[p.id] = {pup, ppos, live, live && game::sneaking(pup), dead, downed, afk};
     }
-    if (g_lod_centres_n < 8 && game::in_creature_stage()) {
+    const uint32_t lod_mode = game::mode_id();
+    if (g_lod_centres_n < 8 && (game::in_creature_stage() || lod_mode == modes::kTribe)) {
         views::Centre vc[8];
-        size_t vn = views::partners(modes::kCreature, now, vc, 8 - g_lod_centres_n);
+        size_t vn = views::partners(lod_mode, now, vc, 8 - g_lod_centres_n);
         for (size_t i = 0; i < vn && g_lod_centres_n < 8; i++)
             g_lod_centres[g_lod_centres_n++] = vc[i].pos;
+        if (lod_mode == modes::kTribe && tribe_rivals::active() && C.sess) {
+            for (const auto& p : C.sess->players()) {
+                if (p.id == 0 || g_lod_centres_n >= 8)
+                    continue;
+                if (void* gt = tribe_rivals::tribe_of_player(p.id)) {
+                    net::Vec3 tp{};
+                    if (game::object_position(gt, tp) && (tp.x != 0.f || tp.y != 0.f || tp.z != 0.f))
+                        g_lod_centres[g_lod_centres_n++] = tp;
+                }
+            }
+        }
     }
 }
 
@@ -3765,12 +3779,13 @@ static void host_tick(double now, const std::vector<void*>& creatures)
                     }
                 }
             }
+            const float view_rel = rts ? kRtsViewRelevance : kRelevance;
             bool k = known.count(id) != 0;
-            if (!k && (my_pack || d < relevance || dv < kRelevance)) {
+            if (!k && (my_pack || d < relevance || dv < view_rel)) {
                 send_spawn(p.id, id, c);
                 known.insert(id);
                 k = true;
-            } else if (k && !my_pack && d > relevance + kHysteresis && dv > kRelevance + kHysteresis) {
+            } else if (k && !my_pack && d > relevance + kHysteresis && dv > view_rel + kHysteresis) {
                 send_despawn(p.id, id);
                 known.erase(id);
                 k = false;
@@ -3884,6 +3899,46 @@ static bool herd_is(void* h, void* species)
            game::herd_species(h) == species;
 }
 
+static bool herd_home_pos(void* h, net::Vec3& out)
+{
+    if (!h || !skg::readable(h, 0x40))
+        return false;
+    const auto* home = (const float*)((const uint8_t*)h + 0x34);
+    if (!std::isfinite(home[0]) || !std::isfinite(home[1]) || !std::isfinite(home[2]))
+        return false;
+    out = {home[0], home[1], home[2]};
+    return true;
+}
+
+// BUG-1874: Find the nearest live nest herd of `species` to `pos` (preferring enabled +0x218 nests on near ties)
+// so multi-nest species in Tribe/Creature are never dumped into a distant or disabled nest.
+static void* find_best_nest_herd(void* species, const net::Vec3& pos, void* skip_herd = nullptr)
+{
+    struct Find {
+        void* species;
+        void* skip_herd;
+        std::vector<void*> ptrs;
+        std::vector<npc_logic::NestHerdCand> cands;
+    } f{species, skip_herd, {}, {}};
+    game::for_each_object(
+        [](void* o, uint32_t noun, void* u) {
+            auto* f = (Find*)u;
+            if (noun != game::kHerdNoun || o == f->skip_herd || !game::object_alive(o) || !skg::readable(o, 0x21C) ||
+                game::herd_species(o) != f->species || !game::herd_nest(o))
+                return true;
+            net::Vec3 hp{};
+            if (!herd_home_pos(o, hp))
+                return true;
+            const bool en = *(const uint8_t*)((const uint8_t*)o + 0x218) != 0;
+            f->ptrs.push_back(o);
+            f->cands.push_back({{hp.x, hp.y, hp.z}, en});
+            return true;
+        },
+        &f);
+    int idx = npc_logic::pick_best_nest_herd_index(f.cands.data(), f.cands.size(), {pos.x, pos.y, pos.z});
+    return idx >= 0 ? f.ptrs[(size_t)idx] : nullptr;
+}
+
 static void* proxy_herd(const game::Key& k, uint8_t flags, const net::Vec3& pos, void* species,
                         uint8_t fam_owner = 255)
 {
@@ -3915,34 +3970,23 @@ static void* proxy_herd(const game::Key& k, uint8_t flags, const net::Vec3& pos,
     if (lh != g_local_herds.end()) {
         if ((!crivals || lh->second != av_herd) &&
             (g_herd_identity_fix ? herd_is(lh->second, species_nest) : game::object_alive(lh->second))) {
-            g_proxies_in_nest++;
-            return lh->second;
-        }
-        if (!crivals || lh->second != av_herd)
+            net::Vec3 chome{};
+            // BUG-1874: only reuse the single cached nest herd when the proxy is actually near its nest home;
+            // multi-nest species fall through to find_best_nest_herd() so proxies land in their own nest.
+            if (herd_home_pos(lh->second, chome) && net::dist(chome, pos) <= npc_logic::kNestCacheReuseMaxM) {
+                g_proxies_in_nest++;
+                return lh->second;
+            }
+        } else if (!crivals || lh->second != av_herd) {
             g_local_herds.erase(lh);
+        }
     }
-    // not seen on a local NPC yet (proxies made before the game's NPCs ran an update): the nest
-    // herd of the species among the game objects
-    struct Find {
-        void* species;
-        void* skip_herd;
-        void* found;
-    } f{species_nest, crivals ? av_herd : nullptr, nullptr};
-    game::for_each_object(
-        [](void* o, uint32_t noun, void* u) {
-            auto* f = (Find*)u;
-            if (noun != game::kHerdNoun || o == f->skip_herd || !game::object_alive(o) ||
-                game::herd_species(o) != f->species || !game::herd_nest(o))
-                return true;
-            f->found = o;
-            return false;
-        },
-        &f);
-    if (f.found) {
-        g_local_herds[hk] = f.found;
-        note_herd(f.found);
+    // Pick the nearest live nest herd of this species (preferring enabled nests on near ties)
+    if (void* best = find_best_nest_herd(species_nest, pos, crivals ? av_herd : nullptr)) {
+        g_local_herds[hk] = best;
+        note_herd(best);
         g_proxies_in_nest++;
-        return f.found;
+        return best;
     }
     auto it = g_herds.find(hk);
     if (it != g_herds.end()) {
@@ -4190,8 +4234,9 @@ static void guest_tick(double now)
                     destroy_proxy_object(e.id, r);
             });
     }
-    // BUG-0931: in every frame, before any proxy is driven (g_listed_now_fix); once a second before
-    if ((g_listed_now_fix || now - g_listed_at >= 1.0) && game::in_creature_stage()) { // (Creature only: the case seen; Tribe untouched)
+    // BUG-0931 / BUG-1874: in every frame, before any proxy is driven (Creature and Tribe)
+    if ((g_listed_now_fix || now - g_listed_at >= 1.0) &&
+        (game::in_creature_stage() || game::mode_id() == modes::kTribe)) {
         g_listed_at = now;
         check_listed();
     }
@@ -4221,6 +4266,17 @@ static void guest_tick(double now)
             continue;
         if (!pe.ref.p) {
             void* species = game::species_by_key(px.key);
+            // BUG-1874: if a host custom/pollinated wild species bundle finished arriving after MSG_NPC_SPAWN and was
+            // remapped to a local key (creations::local_species), re-resolve px.key before giving up.
+            if (!species) {
+                creations::Key lk = creations::local_species({px.key.instance, px.key.type, px.key.group});
+                if (lk.instance && (lk.instance != px.key.instance || lk.type != px.key.type || lk.group != px.key.group)) {
+                    if (void* ls = game::species_by_key({lk.instance, lk.type, lk.group})) {
+                        px.key = {lk.instance, lk.type, lk.group};
+                        species = ls;
+                    }
+                }
+            }
             // BUG-1293 (found by the Lineages fork, its BUG-9231): our own key for a host's creation builds nothing
             // here: the host's key (registered here too when this game had nothing under it, creations.cpp)
             if (!species && g_species_fallback) {
@@ -4269,8 +4325,9 @@ static void guest_tick(double now)
         }
         proxy_tuning(pe);
         proxy_epic_steps(pe.ref.p, rv_rep > 0.3f); // BUG-0669 (the host's NPC walks)
-        // BUG-1845: guard against native editor-exit / LOD code leaving live proxies invisible (+0x80=0 or +0x135=0)
-        if (game::in_creature_stage() && !px.killed && !(s.flags & net::NF_DEAD) && pe.ref.p) {
+        // BUG-1845 / BUG-1874: guard against native editor-exit / LOD code leaving live proxies invisible (+0x80=0 or +0x135=0)
+        if ((game::in_creature_stage() || game::mode_id() == modes::kTribe) && !px.killed &&
+            !(s.flags & net::NF_DEAD) && pe.ref.p) {
             if (!IsBadWritePtr((uint8_t*)pe.ref.p + 0x135, 1) && *(uint8_t*)((uint8_t*)pe.ref.p + 0x135) == 0)
                 *(uint8_t*)((uint8_t*)pe.ref.p + 0x135) = 1;
             if (skg::readable((const uint8_t*)pe.ref.p + 0xB58, 4) &&
@@ -4835,23 +4892,9 @@ static void away_snapshot(double now, bool force = false)
     g_away_snap_at = now;
     g_away_snap_epoch = game::world_epoch();
 }
-static void* nest_herd_of(void* species)
+static void* nest_herd_of(void* species, const net::Vec3& pos)
 {
-    struct Find {
-        void* species;
-        void* found;
-    } f{species, nullptr};
-    game::for_each_object(
-        [](void* o, uint32_t noun, void* u) {
-            auto* f = (Find*)u;
-            if (noun != game::kHerdNoun || !game::object_alive(o) || game::herd_species(o) != f->species ||
-                !game::herd_nest(o))
-                return true;
-            f->found = o;
-            return false;
-        },
-        &f);
-    return f.found;
+    return find_best_nest_herd(species, pos, nullptr);
 }
 static void away_locals(double now, bool track_away_pack = false)
 {
@@ -4874,7 +4917,7 @@ static void away_locals(double now, bool track_away_pack = false)
                         species = game::species_by_key({lk.instance, lk.type, lk.group});
                 }
             }
-            void* h = species ? nest_herd_of(species) : nullptr;
+            void* h = species ? nest_herd_of(species, sn.pos) : nullptr;
             bool created_herd = false;
             if (!h && species) {
                 if (sn.my_pack)

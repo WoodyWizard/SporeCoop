@@ -28,10 +28,15 @@ void tick(double now);                       // every frame, main thread
 void on_message(uint8_t from, net::Reader& r); // MSG_PLAYER_HISTORY
 // guest: its own history is in force (the wsync row "stages" leaves this game's cPlayer alone)
 bool guest_owns();
+// BUG-1875: guest expects its own history from the host before the first K_RECORD arrives (keeps early wsync
+// "stages" packets from stamping the host's cards onto the guest's cPlayer).
+bool guest_awaits_own();
 // host: a guest's won social game (social.cpp's replica of the game's social win 0xD9BC40, which adds the creature's
 // DNA worth to the winner's social progress at 0xD9BD36): the same credit, through the game's AddTraitProgress inside
 // an actor::Scope naming the guest
 void social_win(uint8_t player, float worth);
+// BUG-1875: host: a guest's wild species extinction combat bonus in Creature Rivals (mirror of social_win)
+void combat_win(uint8_t player, float worth);
 
 // BUG-1557: Rivals per-player Tribe/Civ consequence tracking and Space philosophy (host only)
 bool rivals_own_history_enabled();

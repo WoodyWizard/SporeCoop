@@ -1336,6 +1336,25 @@ static void test_history()
     CHECK(update(c1, host0, cell) == 1u && c1.cards[kCell] == kHerb);
     Record c2 = seed(empty, 0, 0);
     CHECK(update(c2, host0, cell) == 1u && c2.cards[kCell] == kCarn);
+    // BUG-1875: portable Creature consequence card with own Cell bias (0x00D386A0 / 0x00D38780) and Rivals seeding
+    CHECK(kPropCreatureConseqLo == 0x05FF7927u && kPropCreatureConseqHi == 0x05FF7928u &&
+          kPropTribeConseqLo == 0x05FF7BAFu && kPropTribeConseqHi == 0x05FF7BB6u);
+    CHECK(creature_card_from_progress(0.f, 0.f, kCarn) == kAggr);
+    CHECK(creature_card_from_progress(0.f, 0.f, kCellOmnivore) == kCreatureMixed);
+    CHECK(creature_card_from_progress(0.f, 0.f, kHerb) == kSoc);
+    CHECK(creature_card_from_progress(0.f, 0.f, 0u) == kCreatureMixed);
+    // Overcoming Cell bias with Creature progress (denom=1000, bias=+/-0.55, thresholds +/-1/3)
+    CHECK(creature_card_from_progress(0.f, 900.f, kHerb) == kAggr);     // +0.90 - 0.55 = +0.35 >= +1/3
+    CHECK(creature_card_from_progress(0.f, 500.f, kHerb) == kCreatureMixed); // +0.50 - 0.55 = -0.05
+    CHECK(creature_card_from_progress(900.f, 0.f, kCarn) == kSoc);      // -0.90 + 0.55 = -0.35 < -1/3
+    CHECK(creature_card_from_progress(NAN, 0.f, kHerb) == 0u);
+    CHECK(creature_card_from_progress(0.f, 0.f, kHerb, 0.f, -1.f) == kSoc); // invalid denom/clamp -> defaults
+    {
+        Record rt = seed_for_mode(host0, 420.f, 180.f, false);
+        CHECK(rt.social == 420.f && rt.combat == 180.f && rt.cards[kCell] == kCarn);
+        Record rr = seed_for_mode(host0, 420.f, 180.f, true);
+        CHECK(rr.social == 0.f && rr.combat == 0.f && rr.cards[kCell] == kCarn && !has_own_stage(rr, kCreature));
+    }
     // guest: what to write, the archetype gate
     uint32_t mine[kStages] = {kCarn, kSoc, 0, 0, 0};
     CHECK(card_diff(mine, r) == (1u << kCreature | 1u << kTribe | 1u << kCiv));

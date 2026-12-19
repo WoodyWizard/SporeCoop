@@ -176,4 +176,47 @@ inline bool resync_rate_ok(double now, double last_rx_at)
     return last_rx_at <= 0.0 || (now - last_rx_at) >= kResyncMinIntervalS;
 }
 
+// BUG-1874: Pick the best nest herd for a proxy at `pos` among all live nest herds of the same species.
+// Always prefers the nearest nest; when two nests are within `kNestEnableTieM` of each other, prefers
+// an enabled (+0x218) nest so proxies are never dumped into a distant or disabled nest.
+constexpr float kNestCacheReuseMaxM = 60.f;
+constexpr float kNestEnableTieM = 15.f;
+
+struct NestHerdCand {
+    Vec3 home{};
+    bool enabled = false;
+};
+
+inline int pick_best_nest_herd_index(const NestHerdCand* cands, size_t n, const Vec3& pos)
+{
+    if (!cands || n == 0)
+        return -1;
+    int best = -1;
+    float best_d = 1e30f;
+    bool best_en = false;
+    for (size_t i = 0; i < n; i++) {
+        const float d = dist(cands[i].home, pos);
+        if (!std::isfinite(d))
+            continue;
+        const bool en = cands[i].enabled;
+        bool take = (best < 0);
+        if (!take) {
+            if (d + kNestEnableTieM < best_d)
+                take = true;
+            else if (best_d + kNestEnableTieM < d)
+                take = false;
+            else if (en != best_en)
+                take = en;
+            else
+                take = (d < best_d);
+        }
+        if (take) {
+            best = (int)i;
+            best_d = d;
+            best_en = en;
+        }
+    }
+    return best;
+}
+
 } // namespace npc_logic

@@ -72,7 +72,8 @@ COOP_FIX("history.midgame_pick", "BUG-1565", g_midgame_pick_fix,
 
 // ---- symbols
 static uintptr_t a_AddTrait, a_SetCard, a_GetCard, a_CreatureCard, a_CellCard, a_SpaceFromTraits, a_SetArchetype,
-    a_SpaceGame, a_PlayerEmpire, a_NounGet, a_CellGame, a_RemoveProp, a_SpeciesGoalUpdate;
+    a_SpaceGame, a_PlayerEmpire, a_NounGet, a_CellGame, a_RemoveProp, a_SpeciesGoalUpdate, a_BarPtr, a_BarRebuild,
+    a_CreatureDenom, a_DispClamp;
 using AddTrait_t = void(SK_THISCALL*)(void*, float, bool);
 static AddTrait_t o_AddTrait;
 
@@ -90,7 +91,9 @@ static wire::history::Record g_mine;
 static double g_guest_next, g_cell_next, g_space_since;
 static uint32_t g_cell_sent, g_last_cell_card, g_prev_guest_mode;
 static uint32_t g_last_stage_mode, g_last_host_cards[kStages];
-static uint32_t g_rx, g_card_writes, g_progress_writes, g_cell_tx, g_local_calls, g_arch_calls, g_pick_tx;
+static uint32_t g_rx, g_card_writes, g_progress_writes, g_cell_tx, g_local_calls, g_arch_calls, g_pick_tx,
+    g_conseq_cache_flushes;
+static uint32_t g_conseq_cache_epoch, g_conseq_cache_mode; // BUG-1875: once-per-(world,mode) consequence cache flush
 static uint32_t g_arch_applied;             // the Space card whose archetype this campaign got (0: none yet)
 static bool g_space_archetype_applied_once; // GD-40 (BUG-1817): SpaceGame_SetArchetype runs AT MOST ONCE per campaign
 static bool g_pick_arch_pending;            // GD-40: guest sent its one-time mid-game pick in Space; apply once on K_RECORD
@@ -105,6 +108,8 @@ SESSION_STATE("history.session", nullptr, [] {
     g_prev_guest_mode = 0;
     g_last_stage_mode = 0;
     g_guest_picked_mask = 0;
+    g_conseq_cache_epoch = 0;
+    g_conseq_cache_mode = 0;
     g_space_archetype_applied_once = false;
     g_pick_arch_pending = false;
     g_picked_arch_applied = false;
@@ -116,12 +121,14 @@ SESSION_STATE("history.session", nullptr, [] {
 }, []() -> size_t { return (g_have ? 1 : 0) + g_sent.size(); });
 WORLD_STATE("history.archetype", nullptr, [] {
     g_arch_applied = 0;
+    g_conseq_cache_epoch = 0;
+    g_conseq_cache_mode = 0;
     g_space_archetype_applied_once = false;
     g_pick_arch_pending = false;
     g_picked_arch_applied = false;
     g_guest_picked_mask = 0;
     g_space_since = 0;
-}, []() -> size_t { return (g_arch_applied || g_space_archetype_applied_once) ? 1 : 0; });
+}, []() -> size_t { return (g_arch_applied || g_space_archetype_applied_once || g_conseq_cache_mode) ? 1 : 0; });
 
 static bool is_host() { return S && S->role() == net::Role::Host; }
 static bool is_guest() { return S && S->connected() && S->role() == net::Role::Client; }
@@ -206,6 +213,10 @@ static void book_load()
     std::string w = store::world_name();
     if (ser == g_book_serial && g_book.world == w)
         return;
+    // BUG-1875: when a brand-new unsaved campaign (e.g. started in Cell Stage, g_book.world empty) first binds a
+    // named store, adopt that world name before g_book.load() so guest Cell-stage records stay intact until saved.
+    if (g_book.world.empty() && !w.empty())
+        g_book.world = w;
     g_book_serial = ser;
     std::string prev_world = g_book.world;
     int n = g_book.load(*s, w);
@@ -263,7 +274,9 @@ static Record* record_of(uint8_t id, void* p)
         return nullptr;
     uint32_t c[kStages];
     read_cards(p, c);
-    Record r = seed(c, skg::field<float>(p, kSocialOff), skg::field<float>(p, kCombatOff));
+    // BUG-1875: in Rivals mode do not seed Host's Creature social/combat progress into a newly seen guest.
+    Record r = seed_for_mode(c, skg::field<float>(p, kSocialOff), skg::field<float>(p, kCombatOff),
+                             rivals::config().any_rivals());
     g_seeded++;
     LOG("history: %s starts its own stage history from the host's: cards %08X %08X %08X %08X %08X social=%.1f "
         "combat=%.1f", S->name_of(id).c_str(), r.cards[0], r.cards[1], r.cards[2], r.cards[3], r.cards[4], r.social,
@@ -327,6 +340,17 @@ void social_win(uint8_t player, float worth)
     actor::Scope scope(player);
     skg::thiscall<void>(a_AddTrait, p, worth, true); // through the hook: the guest's own (own history) or the party's
     g_social_wins++;
+}
+
+void combat_win(uint8_t player, float worth)
+{
+    if (!g_credit_fix || !a_AddTrait || !is_host() || !(worth > 0) || worth >= 10000)
+        return;
+    void* p = cplayer();
+    if (!p)
+        return;
+    actor::Scope scope(player);
+    skg::thiscall<void>(a_AddTrait, p, worth, false);
 }
 
 bool rivals_own_history_enabled() { return g_rivals_own_history_fix && own_on(); }
@@ -412,33 +436,81 @@ bool player_has_own_tribe(uint8_t player)
     return it != g_book.recs.end() && it->second.has_tribe_own();
 }
 
+// BUG-1857 / BUG-1875: Clear Spore's cached Creature (0x05FF7927/0x05FF7928) and Tribal (0x05FF7BAF/0x05FF7BB6)
+// consequence ability bitmasks from cPlayer+0x698 and rebuild the HUD AbilityBar so consequence abilities match
+// this player's own Cell/Creature cards rather than stale host values loaded from world.spo.
+static bool invalidate_consequence_ability_cache(void* p, uint32_t mode)
+{
+    if (!p)
+        return false;
+    if (a_RemoveProp) {
+        skg::thiscall<void>(a_RemoveProp, p, kPropCreatureConseqLo);
+        skg::thiscall<void>(a_RemoveProp, p, kPropCreatureConseqHi);
+        skg::thiscall<void>(a_RemoveProp, p, kPropTribeConseqLo);
+        skg::thiscall<void>(a_RemoveProp, p, kPropTribeConseqHi);
+    }
+    if (mode != modes::kCreature && mode != modes::kTribe)
+        return true;
+    if (!a_BarPtr || !a_BarRebuild || !skg::readable((void*)a_BarPtr, 4))
+        return false;
+    uint8_t* bar = *(uint8_t**)a_BarPtr;
+    if (!bar || !skg::readable(bar, 0xD8))
+        return false;
+    if (mode == modes::kCreature && !game::avatar())
+        return false;
+    skg::cdecl_call<void>(a_BarRebuild);
+    g_conseq_cache_flushes++;
+    return true;
+}
+
+static float live_creature_denom()
+{
+    if (a_CreatureDenom && skg::readable((const void*)a_CreatureDenom, 16)) {
+        const auto* f = (const float*)a_CreatureDenom;
+        float sum = f[0] + f[1] + f[2] + f[3];
+        if (std::isfinite(sum) && sum > 0.f)
+            return sum;
+    }
+    return kDefaultCreatureDenom;
+}
+
+static float live_disp_clamp()
+{
+    if (a_DispClamp && skg::readable((const void*)a_DispClamp, 4)) {
+        float v = *(const float*)a_DispClamp;
+        if (std::isfinite(v) && v > 0.f && v <= 1.f)
+            return v;
+    }
+    return kDefaultCellBiasClamp;
+}
+
 // the Creature card the game's rule gives this progress now (Creature_GetConsequenceTrait 0xD38780 reads cPlayer
-// +0x1278 / +0x127C and the History timeline's Cell value +0x10FC): run with it lent into the host's cPlayer (the swap
-// ledger undoes it should the call not return, BUG-0110, BUG-1850), put back right after
+// +0x1278 / +0x127C and UITimeline+0x250 Cell bias): when the player's own Cell card differs from the host's
+// cPlayer+0x10FC, compute via creature_card_from_progress() using live Creature_TraitDenom & Timeline_DispositionClamp
+// so the host's cached UITimeline+0x250 Cell bias never poisons the guest's Creature card (BUG-1875).
 static uint32_t creature_card_for(float social, float combat, uint32_t cell_card = 0)
 {
     void* p = cplayer();
-    if (!p || !a_CreatureCard || !sane(social) || !sane(combat))
+    if (!p || !sane(social) || !sane(combat))
         return 0;
+    const uint32_t cell0 = skg::field<uint32_t>(p, kCardsOff);
+    if (valid_card(kCell, cell_card) && cell_card != cell0) {
+        uint32_t v = creature_card_from_progress(social, combat, cell_card, live_creature_denom(), live_disp_clamp());
+        return valid_card(kCreature, v) ? v : 0;
+    }
+    if (!a_CreatureCard)
+        return creature_card_from_progress(social, combat, cell_card, live_creature_denom(), live_disp_clamp());
     uint32_t& s = skg::field<uint32_t>(p, kSocialOff);
     uint32_t& c = skg::field<uint32_t>(p, kCombatOff);
-    uint32_t& cell = skg::field<uint32_t>(p, kCardsOff);
-    const uint32_t s0 = s, c0 = c, cell0 = cell;
-    const bool swap_cell = valid_card(kCell, cell_card) && cell_card != cell0;
+    const uint32_t s0 = s, c0 = c;
     size_t mark = game::swap_open(game::swap_undo_u32, &s, s0, "history: trait progress (social)");
     game::swap_open(game::swap_undo_u32, &c, c0, "history: trait progress (combat)");
-    if (swap_cell)
-        game::swap_open(game::swap_undo_u32, &cell, cell0, "history: trait progress (cell card)");
     memcpy(&s, &social, 4);
     memcpy(&c, &combat, 4);
-    if (swap_cell)
-        cell = cell_card;
     uint32_t v = skg::cdecl_call<uint32_t>(a_CreatureCard);
-    if (swap_cell)
-        cell = cell0;
     s = s0;
     c = c0;
-    game::swap_close(mark, swap_cell ? 3 : 2);
+    game::swap_close(mark, 2);
     return valid_card(kCreature, v) ? v : 0;
 }
 // the Space archetype of four cards (SpaceArchetype_FromTraits 0x556440, cdecl, 4 args; 0 = none, all 0 -> Wanderer)
@@ -553,6 +625,11 @@ bool guest_owns()
 {
     return g_own_fix && is_guest() && g_have && (g_mine.flags & wire::history::kFlagOwn) &&
            (!host_creature_mode() || rivals::config().any_rivals());
+}
+
+bool guest_awaits_own()
+{
+    return g_own_fix && is_guest() && !g_have && own_on() && host_reads_history();
 }
 
 bool midgame_pick_enabled() { return g_midgame_pick_fix && own_on(); }
@@ -760,6 +837,8 @@ static void guest_tick(double now)
             }
         }
     } else if (g_prev_guest_mode == modes::kCell) {
+        if (uint32_t v = own_cell_card())
+            g_last_cell_card = v;
         send_cell_card_if_changed(g_last_cell_card);
     }
     g_prev_guest_mode = m;
@@ -779,19 +858,32 @@ static void guest_tick(double now)
     memcpy(r.cards, g_mine.cards, sizeof r.cards);
     r.social = g_mine.social;
     r.combat = g_mine.combat;
+    const uint32_t cur_epoch = game::world_epoch();
     if (unsigned d = card_diff(mine, r)) {
         for (int i = 0; i < kStages; i++)
             if (d & (1u << i)) // the game's setter (in Space it also gives the empire the new cards, 0xC75B40)
                 skg::thiscall<void>(a_SetCard, p, kStageId[i], r.cards[i]);
-        if ((d & ((1u << kCell) | (1u << kCreature))) && a_RemoveProp) {
-            // BUG-1857: erase cached Tribal consequence bitmask keys from cPlayer+0x698 so Tribal consequence
-            // abilities recompute cleanly from the newly written Cell/Creature cards.
-            skg::thiscall<void>(a_RemoveProp, p, 0x05FF7BAFu);
-            skg::thiscall<void>(a_RemoveProp, p, 0x05FF7BB6u);
+        if (d & ((1u << kCell) | (1u << kCreature))) {
+            // BUG-1857 / BUG-1875: erase cached Creature & Tribal consequence bitmask keys from cPlayer+0x698
+            // and rebuild the HUD AbilityBar so consequence abilities match the newly written cards.
+            g_conseq_cache_mode = 0;
+            if (invalidate_consequence_ability_cache(p, m)) {
+                g_conseq_cache_epoch = cur_epoch;
+                g_conseq_cache_mode = m;
+            }
         }
         g_card_writes++;
         LOG("history: our own cards %08X %08X %08X %08X %08X written (were %08X %08X %08X %08X %08X)", r.cards[0],
             r.cards[1], r.cards[2], r.cards[3], r.cards[4], mine[0], mine[1], mine[2], mine[3], mine[4]);
+    }
+    // BUG-1875: flush cached Creature/Tribe consequence keys & rebuild AbilityBar once per (world_epoch, mode)
+    // after the HUD bar is ready, even when card_diff was 0 or fired before AbilityBar_ptr existed.
+    if ((m == modes::kCreature || m == modes::kTribe) &&
+        (g_conseq_cache_epoch != cur_epoch || g_conseq_cache_mode != m)) {
+        if (invalidate_consequence_ability_cache(p, m)) {
+            g_conseq_cache_epoch = cur_epoch;
+            g_conseq_cache_mode = m;
+        }
     }
     float& s = skg::field<float>(p, kSocialOff);
     float& c = skg::field<float>(p, kCombatOff);
@@ -846,7 +938,10 @@ void on_message(uint8_t from, net::Reader& r)
         }
         bool had_own = valid_card(kCell, x->cell_own);
         x->cell_own = c.card;
-        if (!valid_card(kCell, x->cards[kCell]) || !had_own || game::mode_id() == modes::kCell)
+        // BUG-1875: also accept a guest's final Cell-stage report arriving just after Host enters Editor/Creature
+        // (as long as the guest has not mid-game picked Cell or finished Creature yet).
+        const bool cell_still_open = ((x->picked_mask & (1u << kCell)) == 0) && !valid_card(kCreature, x->cards[kCreature]);
+        if (!valid_card(kCell, x->cards[kCell]) || !had_own || game::mode_id() == modes::kCell || cell_still_open)
             x->cards[kCell] = c.card;
         g_cell_rx++;
         g_host_next = 0;
@@ -924,14 +1019,14 @@ static uint8_t parse_civ_spec_arg(const char* s)
 
 static std::string status()
 {
-    char b[512];
+    char b[768];
     std::string out;
     snprintf(b, sizeof b,
              "history: own_fix=%d credit_fix=%d arch_fix=%d rivals_fix=%d midgame_pick_fix=%d role=%s active=%d\n"
              "  host: hook calls=%u redirected social=%u combat=%u fails=%u social_wins=%u seeded=%u loaded=%u "
              "decided=%u,%u,%u,%u,%u sent=%u released=%u cell_reports=%u picks_rx=%u records=%u world=%s\n"
              "  guest: have=%d own=%d owns=%d rx=%u card_writes=%u progress_writes=%u local_calls=%u cell_sent=%08X "
-             "cell_tx=%u picks_tx=%u arch_calls=%u arch_applied=%08X\n"
+             "cell_tx=%u picks_tx=%u arch_calls=%u arch_applied=%08X conseq_flushes=%u\n"
              "  mine %08X %08X %08X %08X %08X social=%.1f combat=%.1f\n",
              (int)g_own_fix, (int)g_credit_fix, (int)g_arch_fix, (int)g_rivals_own_history_fix, (int)g_midgame_pick_fix,
              is_host() ? "host" : is_guest() ? "guest" : "none",
@@ -939,8 +1034,8 @@ static std::string status()
              g_loaded, g_decided[0], g_decided[1], g_decided[2], g_decided[3], g_decided[4], g_tx, g_released, g_cell_rx,
              g_pick_rx, (unsigned)g_book.recs.size(), g_book.world.empty() ? "-" : g_book.world.c_str(), (int)g_have,
              (int)(g_mine.flags & 1), (int)guest_owns(), g_rx, g_card_writes, g_progress_writes, g_local_calls,
-             g_cell_sent, g_cell_tx, g_pick_tx, g_arch_calls, g_arch_applied, g_mine.cards[0], g_mine.cards[1],
-             g_mine.cards[2], g_mine.cards[3], g_mine.cards[4], g_mine.social, g_mine.combat);
+             g_cell_sent, g_cell_tx, g_pick_tx, g_arch_calls, g_arch_applied, g_conseq_cache_flushes, g_mine.cards[0],
+             g_mine.cards[1], g_mine.cards[2], g_mine.cards[3], g_mine.cards[4], g_mine.social, g_mine.combat);
     out = b;
     if (void* p = cplayer()) {
         // the game's own getter (cPlayer::GetConsequenceTrait 0xC75880), what the game's History and powers read
@@ -1066,6 +1161,7 @@ static int command(int argc, const char* const* argv, std::string& out)
         }
         uint32_t v = skg::cdecl_call<uint32_t>(a_CreatureCard);
         skg::thiscall<void>(a_SetCard, p, kStageId[kCreature], v);
+        invalidate_consequence_ability_cache(p, game::mode_id());
         snprintf(b, sizeof b, "the host's Creature card %08X\n", v);
         out = b;
         return 0;
@@ -1082,6 +1178,8 @@ static int command(int argc, const char* const* argv, std::string& out)
                 return 0;
             }
             skg::thiscall<void>(a_SetCard, p, kStageId[i], v);
+            if (i == kCell || i == kCreature)
+                invalidate_consequence_ability_cache(p, game::mode_id());
             out = "set\n";
             return 0;
         }
@@ -1104,8 +1202,9 @@ static int command(int argc, const char* const* argv, std::string& out)
         out = b;
         return 0;
     }
-    if (!strcmp(a, "decide") && argc >= 4) { // host: the Creature card this progress would give now
-        snprintf(b, sizeof b, "creature card %08X\n", creature_card_for((float)atof(argv[2]), (float)atof(argv[3])));
+    if (!strcmp(a, "decide") && argc >= 4) { // host: the Creature card this progress would give now (optional cell card)
+        uint32_t cell_c = argc >= 5 ? (uint32_t)strtoul(argv[4], nullptr, 16) : 0u;
+        snprintf(b, sizeof b, "creature card %08X\n", creature_card_for((float)atof(argv[2]), (float)atof(argv[3]), cell_c));
         out = b;
         return 0;
     }
@@ -1190,6 +1289,10 @@ void init(const SkHost* host, SkMod* mod, net::Session* sess)
     a_CellGame = H->sym("Simulator::Cell::cCellGame::_ptr");
     a_RemoveProp = H->sym("SporeCoop::Player_RemoveProperty");
     a_SpeciesGoalUpdate = H->sym("SporeCoop::SpeciesGoal_Update");
+    a_BarPtr = H->sym("SporeCoop::AbilityBar_ptr");
+    a_BarRebuild = H->sym("SporeCoop::AbilityBar_Rebuild");
+    a_CreatureDenom = H->sym("SporeCoop::Creature_TraitDenom");
+    a_DispClamp = H->sym("SporeCoop::Timeline_DispositionClamp");
     if (a_AddTrait)
         H->hook_create(M, (void*)a_AddTrait, (void*)h_AddTrait, (void**)&o_AddTrait);
     H->command_add(M, "coop.history",

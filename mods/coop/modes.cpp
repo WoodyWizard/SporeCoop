@@ -1890,38 +1890,10 @@ static void* rts_local()
     return rts_anchor(a) ? &g_local_marker : nullptr;
 }
 
-// planet point under the mouse (ray from the game camera against the planet sphere)
-static bool mouse_on_planet(net::Vec3& out)
+// planet point under a client-window pixel (ray from the game camera against the planet sphere)
+static bool screen_point_on_planet(HWND w, void* viewer, uintptr_t ray, float sx, float sy, float R, net::Vec3& out)
 {
-    net::Vec3 anchor;
-    if (!rts_anchor(anchor))
-        return false;
-    HWND w = (HWND)g_host_for_modes->game_window();
-    POINT pt;
-    // BUG-0713 (class BUG-0429): where the pointer last moved over the game window (mouse.h), not the screen cursor
-    // in another program (input.window off: GetCursorPos)
-    int mx = 0, my = 0;
-    if (mouse::g_window_input) {
-        mouse::install(w);
-        if (!w)
-            return false;
-        if (!mouse::last_move(mx, my)) {
-            RECT rc; // BUG-1457 (civ.pointer_view) / BUG-1796 (VIS-07): no move yet: centre of the window (Civ and Tribe)
-            if (!g_civ_pointer_view_fix || !GetClientRect(w, &rc) || rc.right <= 0 || rc.bottom <= 0)
-                return false;
-            mx = rc.right / 2;
-            my = rc.bottom / 2;
-        }
-        pt = {mx, my};
-    } else if (!w || !GetCursorPos(&pt) || !ScreenToClient(w, &pt))
-        return false;
-    uintptr_t mmget = S("App::IGameModeManager::Get"), ray = S("App::cViewer::GetCameraToPoint");
-    void* mm = mmget ? skg::cdecl_call<void*>(mmget) : nullptr;
-    void* viewer = mm ? skg::vcall<void*>(mm, 0x58 / 4) : nullptr;
-    if (!viewer || !ray)
-        return false;
     // BUG-1796 (VIS-07): scale client window coordinates to the render viewport (borderless / scaled windows).
-    float sx = (float)pt.x, sy = (float)pt.y;
     RECT rc{};
     if (GetClientRect(w, &rc) && rc.right > 0 && rc.bottom > 0) {
         float vpx = 0.f, vpy = 0.f, vpw = 0.f, vph = 0.f;
@@ -1958,7 +1930,6 @@ static bool mouse_on_planet(net::Vec3& out)
     if (dl < 1e-6f)
         return false;
     d.x /= dl; d.y /= dl; d.z /= dl;
-    float R = drive::speed(anchor);
     float b = o.x * d.x + o.y * d.y + o.z * d.z;
     float c = o.x * o.x + o.y * o.y + o.z * o.z - R * R;
     float disc = b * b - c;
@@ -1971,6 +1942,54 @@ static bool mouse_on_planet(net::Vec3& out)
         return false;
     out = {o.x + d.x * t, o.y + d.y * t, o.z + d.z * t};
     return true;
+}
+
+// planet point under the mouse (falling back to the viewport center when the cursor is off-planet / over HUD: BUG-1874)
+static bool mouse_on_planet(net::Vec3& out)
+{
+    net::Vec3 anchor;
+    if (!rts_anchor(anchor))
+        return false;
+    HWND w = (HWND)g_host_for_modes->game_window();
+    if (!w)
+        return false;
+    RECT rc{};
+    const bool has_rc = GetClientRect(w, &rc) && rc.right > 0 && rc.bottom > 0;
+    POINT pt{};
+    bool used_center = false;
+    // BUG-0713 (class BUG-0429): where the pointer last moved over the game window (mouse.h), not the screen cursor
+    // in another program (input.window off: GetCursorPos)
+    int mx = 0, my = 0;
+    if (mouse::g_window_input) {
+        mouse::install(w);
+        if (!mouse::last_move(mx, my)) {
+            // BUG-1457 (civ.pointer_view) / BUG-1796 (VIS-07): no move yet: centre of the window (Civ and Tribe)
+            if (!g_civ_pointer_view_fix || !has_rc)
+                return false;
+            mx = rc.right / 2;
+            my = rc.bottom / 2;
+            used_center = true;
+        }
+        pt = {mx, my};
+    } else if (!GetCursorPos(&pt) || !ScreenToClient(w, &pt)) {
+        if (!g_civ_pointer_view_fix || !has_rc)
+            return false;
+        pt = {rc.right / 2, rc.bottom / 2};
+        used_center = true;
+    }
+    uintptr_t mmget = S("App::IGameModeManager::Get"), ray = S("App::cViewer::GetCameraToPoint");
+    void* mm = mmget ? skg::cdecl_call<void*>(mmget) : nullptr;
+    void* viewer = mm ? skg::vcall<void*>(mm, 0x58 / 4) : nullptr;
+    if (!viewer || !ray)
+        return false;
+    const float R = drive::speed(anchor);
+    if (screen_point_on_planet(w, viewer, ray, (float)pt.x, (float)pt.y, R, out))
+        return true;
+    // BUG-1874: when the cursor sits over sky, HUD, or minimap while the player pans with WASD/minimap,
+    // keep the RTS view sphere anchored to where the camera looks rather than freezing it far away.
+    if (!used_center && g_civ_pointer_view_fix && has_rc)
+        return screen_point_on_planet(w, viewer, ray, rc.right * 0.5f, rc.bottom * 0.5f, R, out);
+    return false;
 }
 
 static void rts_fill(void* m, net::PlayerState& st)
