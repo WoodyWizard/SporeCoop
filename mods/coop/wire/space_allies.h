@@ -12,6 +12,8 @@ constexpr size_t kMaxRaids = 50; // the sender's cut (the reader takes what the 
 // K_RAIDS 60 (any): u8 n, n x {u32 PlanetID, u8 bombers}: the raids on the sender's colonies right now
 struct Raids {
     std::vector<std::pair<uint32_t, uint8_t>> raids;
+    // BUG-1977: optional suffix after the complete legacy list, one owner-assigned ID per raid.
+    std::vector<uint32_t> announcements;
     void write(net::Writer& w) const
     {
         size_t n = raids.size() < kMaxRaids ? raids.size() : kMaxRaids;
@@ -20,10 +22,14 @@ struct Raids {
             w.u32(raids[i].first);
             w.u8(raids[i].second);
         }
+        if (announcements.size() >= n)
+            for (size_t i = 0; i < n; i++)
+                w.u32(announcements[i]);
     }
     bool read(net::Reader& r)
     {
         raids.clear();
+        announcements.clear();
         uint8_t n = r.u8();
         for (uint8_t i = 0; i < n && r.ok(); i++) {
             uint32_t p = r.u32();
@@ -31,8 +37,13 @@ struct Raids {
             if (r.ok())
                 raids.push_back({p, b});
         }
-        if (!r.ok())
+        if (r.ok() && r.left())
+            for (size_t i = 0; i < n && r.ok(); i++)
+                announcements.push_back(r.u32());
+        if (!r.ok()) {
             raids.clear(); // a cut list: the receiver keeps the raids it knows
+            announcements.clear();
+        }
         return r.ok();
     }
 };
@@ -41,15 +52,22 @@ struct Raids {
 struct Defended {
     uint8_t owner = 0;
     uint32_t planet = 0;
+    uint32_t announcement = 0; // absent on legacy replies
+
+    bool answers(uint32_t current) const { return !announcement || announcement == current; }
+
     void write(net::Writer& w) const
     {
         w.u8(owner);
         w.u32(planet);
+        if (announcement)
+            w.u32(announcement);
     }
     bool read(net::Reader& r)
     {
         owner = r.u8();
         planet = r.u32();
+        announcement = r.ok() && r.left() ? r.u32() : 0;
         return r.ok();
     }
 };

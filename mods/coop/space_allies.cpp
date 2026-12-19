@@ -96,6 +96,11 @@ struct PlanetSnap {
     uint32_t city_blob_hash = 0;  // last partner city layout blob applied to this mirrored planet
 };
 
+struct RemoteRaid {
+    uint8_t bombers = 0;
+    uint32_t announcement = 0;
+};
+
 struct Mirror {
     std::string name;             // the partner's player name (the key: survives a rejoin)
     uint8_t id = 0;
@@ -114,7 +119,8 @@ struct Mirror {
     std::map<uint32_t, StarSnap> stars;
     std::map<uint32_t, PlanetSnap> planets;
     std::map<uint32_t, std::string> skipped; // PlanetID -> why not mirrored
-    std::map<uint32_t, uint8_t> raids;       // the owner's raids now: PlanetID -> bombers
+    std::map<uint32_t, RemoteRaid> raids;    // current raids by planet
+    uint32_t helper_announcement = 0;         // the owner's raid when we started fighting here
     // partner species, UFO key and culture-set designs applied to m.emp (cleared on reset_empire)
     void* species_set = nullptr;
     bool species_is_partner = false;
@@ -132,7 +138,13 @@ static double g_reapply_at, g_next_sync, g_next_raid_scan, g_last_raids_sent, g_
 static bool g_line_reg = species::on_change("space.allies", [](uint8_t) { g_next_sync = 0; });
 static uint32_t g_roster_seen = ~0u;
 static uint32_t g_saves, g_unmirrors, g_applies, g_raids_started, g_raids_won, g_raids_completed, g_growth_blocked;
-static std::map<uint32_t, spacelogic::ColonyRaid> g_my_raids_sent;
+struct AnnouncedRaid {
+    spacelogic::ColonyRaid raid;
+    uint32_t number = 0;
+    bool operator==(const AnnouncedRaid&) const = default;
+};
+static std::map<uint32_t, AnnouncedRaid> g_my_raids_sent;
+static uint32_t g_next_raid_number;
 static bool g_defended_raid_fix = true;
 COOP_FIX("allies.defended_raid", "BUG-1977", g_defended_raid_fix,
          "space: a delayed defense can complete only the original raid on a colony");
@@ -1581,7 +1593,7 @@ static void raids_tick(double now)
     if (spacerivals::stage_rivals_wanted() || spacerivals::active())
         return;
     std::vector<std::pair<uint32_t, uint8_t>> mine;
-    std::map<uint32_t, spacelogic::ColonyRaid> announced;
+    std::map<uint32_t, AnnouncedRaid> announced;
     uint32_t pol = my_pol();
     for (auto& [rec, m] : active_raids()) {
         if (!readable(rec, 0x1A4))
@@ -1593,7 +1605,17 @@ static void raids_tick(double now)
         if (!star || F<uint32_t>(star, 0x54) != pol)
             continue;
         mine.push_back({id, (uint8_t)std::min<uint32_t>(F<uint32_t>(m, 0x1F8), 30)});
-        announced[id] = {spaceext::world_epoch(), m, game::object_serial(m)};
+        // Retain the announcement across periodic refreshes. A different mission at
+        // the same colony gets a fresh number, including after address reuse.
+        spacelogic::ColonyRaid raid{spaceext::world_epoch(), m, game::object_serial(m)};
+        auto previous = g_my_raids_sent.find(id);
+        if (previous != g_my_raids_sent.end() && previous->second.raid == raid)
+            announced[id] = previous->second;
+        else {
+            if (++g_next_raid_number == 0)
+                ++g_next_raid_number;
+            announced[id] = {raid, g_next_raid_number};
+        }
     }
     if (announced != g_my_raids_sent || now - g_last_raids_sent > 10.0) {
         g_my_raids_sent = std::move(announced);
@@ -1601,6 +1623,9 @@ static void raids_tick(double now)
         net::Writer w;
         wire::space_allies::Raids msg;
         msg.raids = mine;
+        if (g_defended_raid_fix)
+            for (auto& [planet, bombers] : mine)
+                msg.announcements.push_back(g_my_raids_sent.at(planet).number);
         msg.write(w);
         spaceext::send(K_RAIDS, w);
     }
@@ -1739,7 +1764,8 @@ static void helper_raids()
         if (q != g_raid_quiet.end() && H->time_seconds() < q->second)
             continue; // one ended just now (the owner's raid ends with my win's message)
         if (!owner_leads && !raided.count(here) && a_StartRaid) {
-            int bombers = std::max(2, (int)m.raids[here]);
+            int bombers = std::max(2, (int)m.raids[here].bombers);
+            m.helper_announcement = m.raids[here].announcement;
             thiscall<int>(a_StartRaid, nullptr, 0, ap, bombers); // the `raid -start` code: owner = star's empire
             g_raids_started++;
             g_last = "raid on " + m.name + "'s colony started here";
@@ -1753,6 +1779,7 @@ static void helper_raids()
 // a failed one sends them away alive.
 struct Watch {
     uint32_t planet = 0;
+    uint32_t announcement = 0;
     uint32_t serial = 0;    // BUG-1736: cGameData::mID to detect mission pointer address reuse (ABA)
     int ships = 0;          // its living ships at the last look
     bool had_ships = false;
@@ -1778,7 +1805,8 @@ static void watch_raids()
     std::set<void*> now;
     for (auto& [rec, mi] : act) {
         uint32_t id = F<uint32_t>(rec, 0x184);
-        if (!mirror_of_planet(id))
+        Mirror* mirror = mirror_of_planet(id);
+        if (!mirror)
             continue;
         now.insert(mi);
         uint32_t ser = game::object_serial(mi);
@@ -1788,6 +1816,8 @@ static void watch_raids()
             w = Watch{};
             g_aborted.erase(mi);
         }
+        if (!w.planet)
+            w.announcement = mirror->helper_announcement;
         w.planet = id;
         w.serial = ser;
         w.ships = ships.count(mi) ? ships[mi] : 0;
@@ -1807,8 +1837,10 @@ static void watch_raids()
         if (aborted || left || !w.had_ships || !m || !spacerivals::can_jump_to_partner(m->id) ||
             !m->raids.count(w.planet))
             continue;
+        if (g_defended_raid_fix && w.announcement != m->raids.at(w.planet).announcement)
+            continue;
         net::Writer wr;
-        wire::space_allies::Defended{m->id, w.planet}.write(wr);
+        wire::space_allies::Defended{m->id, w.planet, g_defended_raid_fix ? w.announcement : 0}.write(wr);
         spaceext::send(K_DEFENDED, wr);
         g_raids_won++;
         m->raids.erase(w.planet);
@@ -2048,9 +2080,11 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
                     m.raids.clear();
             return;
         }
-        std::map<uint32_t, uint8_t> raids;
-        for (auto& [p, b] : msg.raids)
-            raids[p] = b;
+        std::map<uint32_t, RemoteRaid> raids;
+        for (size_t i = 0; i < msg.raids.size(); i++) {
+            auto [p, b] = msg.raids[i];
+            raids[p] = {b, msg.announcements.empty() ? 0 : msg.announcements[i]};
+        }
         for (auto& [nm, m] : g_m)
             if (m.online && m.id == origin) {
                 for (auto& [p, b] : raids)
@@ -2068,9 +2102,10 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         uint32_t ep = spaceext::world_epoch();
         // BUG-1736: always tag with world_epoch and recheck in_space()/epoch inside flush_pending_defended().
         auto sent = g_my_raids_sent.find(planet);
-        if (!ep || (g_defended_raid_fix && (sent == g_my_raids_sent.end() || sent->second.epoch != ep)))
+        if (!ep || (g_defended_raid_fix && (sent == g_my_raids_sent.end() || sent->second.raid.epoch != ep ||
+                                             !msg.answers(sent->second.number))))
             return;
-        auto raid = sent != g_my_raids_sent.end() ? sent->second : spacelogic::ColonyRaid{ep};
+        auto raid = sent != g_my_raids_sent.end() ? sent->second.raid : spacelogic::ColonyRaid{ep};
         g_pending_defended[planet] = {raid, H->time_seconds(), origin};
         if (spaceext::in_space() && H)
             H->run_outside_frame([](void*) { flush_pending_defended(); }, nullptr);

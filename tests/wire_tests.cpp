@@ -777,6 +777,16 @@ static void test_space_allies()
         w.u8(1);
         w.u32(0x01000005);
         golden("allies K_DEFENDED", a::Defended{1, 0x01000005}, "01 05000001", &w);
+        // BUG-1977: suffixes preserve all legacy offsets.
+        rd.announcements = {0x1234, 0x4321};
+        golden("allies numbered K_RAIDS", rd, "02 05000001 03 06000002 1e 34120000 21430000", nullptr);
+        rejects<a::Raids>("allies K_RAIDS cut suffix", cut(enc(rd), 1));
+        a::Defended reply{1, 0x01000005, 0x1234};
+        golden("allies numbered K_DEFENDED", reply, "01 05000001 34120000", nullptr);
+        rejects<a::Defended>("allies K_DEFENDED cut suffix", cut(enc(reply), 1));
+        CHECK(reply.answers(0x1234) && !reply.answers(0x4321), "a delayed reply belongs to the first raid only");
+        CHECK(accepts<a::Defended>("allies legacy K_DEFENDED", w.data).answers(0x4321),
+              "an old peer can still report a matching planet");
     }
     {
         a::PlaceColony pc{0x02000010u, {100.0f, -200.0f, 300.0f}};
