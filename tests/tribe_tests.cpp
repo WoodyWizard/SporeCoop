@@ -621,6 +621,18 @@ static void guest_social_befriend()
     CHECK(instrument_tool_for_slot(5) == 6);
     CHECK(instrument_tool_for_slot(0) == 0 && instrument_tool_for_slot(2) == 0 && instrument_tool_for_slot(6) == 0);
 
+    // BUG-1974: both weapons and instruments use only the requested, still valid actors.
+    int first = 0, second = 0;
+    auto resolve = [&](uint16_t id) -> void* {
+        if (id == 2 || id == 3)
+            return &first;
+        return id == 4 ? &second : nullptr;
+    };
+    CHECK(tool_ability_targets({}, resolve).empty());
+    CHECK(tool_ability_targets({1, 5}, resolve).empty()); // all gone, even though other actors are available
+    CHECK(tool_ability_targets({1, 2}, resolve) == std::vector<void*>{&first});
+    CHECK(tool_ability_targets({4, 1, 2, 2, 3}, resolve) == (std::vector<void*>{&second, &first}));
+
     // Guest instrument ability bar status during synced Tribal social session
     CHECK(tribe_social_ability_status(fix, true, true, true, true) == (fix ? 0u : 1u)); // FAILS with --nofix
     CHECK(tribe_social_ability_status(true, true, false, true, true) == 0xFu);          // waiting for village prompt

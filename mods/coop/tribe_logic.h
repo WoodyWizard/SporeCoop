@@ -740,6 +740,20 @@ inline int weapon_tool_for_slot(uint32_t slot)
     return slot <= 2u ? (int)(slot + 1u) : 0;
 }
 
+// BUG-1974: the guest has already chosen its fighters or musicians. If they died, left or changed owners
+// in transit, a different member must not spend the same ability. Each live actor may fire only once.
+template <class Resolve>
+inline std::vector<void*> tool_ability_targets(const std::vector<uint16_t>& ids, Resolve resolve)
+{
+    std::vector<void*> targets;
+    for (uint16_t id : ids) {
+        void* actor = resolve(id);
+        if (actor && std::find(targets.begin(), targets.end(), actor) == targets.end())
+            targets.push_back(actor);
+    }
+    return targets;
+}
+
 // AbilityBar_Status (0xD49220 -> 0xD1FB30) return code for Tribe weapon slots 0..2 on a guest (BUG-1683):
 // 0 = usable (in combat with matching weapon & ready), 0xF = in combat on cooldown, 0xE = no member in combat with weapon.
 inline uint32_t tribe_weapon_ability_status(bool fix, bool has_in_combat_match, bool any_ready)

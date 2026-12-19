@@ -6615,19 +6615,15 @@ bool host_social_play(uint8_t from, uint32_t slot, const std::vector<uint16_t>& 
     std::vector<void*> cands;
     {
         game::LiveScope live;
-        for (uint16_t id : ids) {
+        cands = tribe_logic::tool_ability_targets(ids, [&](uint16_t id) -> void* {
             HEntry* hm = g_host.members.find(id);
             void* c = hm ? hm->ref.p : nullptr;
             if (c && (hm->data.owner == from || rivals_on || can_share_chieftain(from, hm->data.owner)) &&
                 game::alive(game::LiveRef{c, hm->ref.serial, kMemberNoun}) && !game::is_dead(c) &&
                 F<void*>(c, kOwnerTribeOff) == pt)
-                cands.push_back(c);
-        }
-    }
-    if (cands.empty()) {
-        for (void* c : members(pt))
-            if ((owner_of(c) == from || rivals_on || can_share_chieftain(from, owner_of(c))) && !game::is_dead(c))
-                cands.push_back(c);
+                return c;
+            return nullptr;
+        });
     }
     int fired = 0;
     for (void* c : cands) {
@@ -6653,8 +6649,9 @@ bool host_social_play(uint8_t from, uint32_t slot, const std::vector<uint16_t>& 
         if (!member_tool_ability_ready(c, slot, &ab_idx))
             continue;
         void* stim = thiscall<void*>(a_BTPostStimulus, ai + 8, 0x10000000u, 0u, 10.0f, (void*)nullptr);
-        if (stim && skg::readable((uint8_t*)stim + 0xC, 4))
-            F<int>(stim, 0xC) = ab_idx;
+        if (!stim || !skg::readable((uint8_t*)stim + 0xC, 4))
+            continue;
+        F<int>(stim, 0xC) = ab_idx;
         fired++;
         g_guest_social_plays_host++;
     }
