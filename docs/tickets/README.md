@@ -1931,3 +1931,28 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-1938](BUG-1938-a-full-trade-restore-queue-consumes-the-next-gif.md) | fixed | bug | Space | 2026-12-19 | unreleased | A full trade restore queue consumes the next gift without delivering it |
 | [BUG-1939](BUG-1939-a-direct-spice-gift-over-the-restore-queue-limit.md) | fixed | bug | Space | 2026-12-19 | unreleased | A direct spice gift over the restore queue limit vanishes on rejoin |
 | [BUG-1940](BUG-1940-switching-the-native-tribe-leader-leaves-the-old.md) | fixed | bug | Tribe | 2026-12-19 | unreleased | Switching the native Tribe leader leaves the old size on both guest citizens |
+| [BUG-1941](BUG-1941-creature-social-retries-can-answer-the-next-prom.md) | fixed | bug | Creature | 2026-12-19 | unreleased | Creature social retries can answer the next prompt or play a replaced ability |
+| [BUG-1942](BUG-1942-switching-social-targets-can-leave-the-old-npc-f.md) | fixed | bug | Creature | 2026-12-19 | unreleased | Switching social targets can leave the old NPC frozen after a refused click |
+| [BUG-1943](BUG-1943-direct-spice-gifts-cross-space-rivals-borders-af.md) | fixed | bug | Space | 2026-12-19 | unreleased | Direct spice gifts cross Space Rivals borders after war |
+| [BUG-1944](BUG-1944-a-standalone-declare-war-button-on-the-space-pag.md) | fixed | bug | Space | 2026-12-19 | unreleased | A standalone Declare war button on the Space page omits the target player |
+| [BUG-1945](BUG-1945-space-jump-to-is-offered-for-a-nearby-player-whe.md) | fixed | bug | Space | 2026-12-19 | unreleased | Space Jump to is offered for a nearby player when another player is far away |
+| [BUG-1946](BUG-1946-host-can-fire-a-superweapon-with-start-now-befor.md) | fixed | bug | Civ | 2026-12-19 | unreleased | Host can fire a superweapon with Start now before the other player votes |
+| [BUG-1947](BUG-1947-give-button-promises-ten-spice-even-when-the-car.md) | fixed | bug | Space | 2026-12-19 | unreleased | Give button promises ten spice even when the cargo has fewer |
+| [BUG-1948](BUG-1948-tribe-social-mode-still-offers-attack-against-a.md) | fixed | bug | Tribe | 2026-12-19 | unreleased | Tribe Social mode still offers Attack against a partner with friendly fire enabled |
+| [BUG-1949](BUG-1949-tribe-rivals-war-turns-social-clicks-into-hostil.md) | fixed | bug | Tribe | 2026-12-19 | unreleased | Tribe Rivals War turns Social clicks into hostile orders |
+| [BUG-1950](BUG-1950-civ-military-vehicle-keeps-shooting-a-teammate-a.md) | fixed | bug | Civ | 2026-12-19 | unreleased | Civ military vehicle keeps shooting a teammate after a new order on a vanished creature |
+| [BUG-1951](BUG-1951-a-delayed-space-page-accept-can-join-a-replaceme.md) | fixed | bug | Space | 2026-12-19 | unreleased | A delayed Space page Accept can join a replacement contract |
+| [BUG-1952](BUG-1952-a-stale-declare-war-action-can-break-a-newly-for.md) | fixed | bug | Space | 2026-12-19 | unreleased | A stale Declare war action can break a newly formed alliance |
+| [BUG-1953](BUG-1953-the-space-page-can-sell-different-spice-than-the.md) | fixed | bug | Space | 2026-12-19 | unreleased | The Space page can sell different spice than the selected offer |
+| [BUG-1954](BUG-1954-armada-land-can-take-the-crew-to-another-planet.md) | fixed | bug | Space | 2026-12-19 | unreleased | Armada Land can take the crew to another planet of the same star |
+| [BUG-1955](BUG-1955-host-cell-friendly-fire-ignores-the-guest-damage.md) | fixed | bug | Cell | 2026-12-19 | unreleased | Host Cell friendly fire ignores the guest damage cap and can land after the setting is off |
+| [BUG-1956](BUG-1956-ignored-cell-hits-can-block-revival-or-credit-a.md) | fixed | bug | Cell | 2026-12-19 | unreleased | Ignored Cell hits can block revival or credit a kill on an already defeated avatar |
+| [BUG-1957](BUG-1957-guest-requesting-a-superweapon-sees-the-wrong-re.md) | fixed | desync | Civ | 2026-12-19 | unreleased | Guest requesting a superweapon sees the wrong Ready action and vote count |
+| [BUG-1958](BUG-1958-civ-rivals-gifts-debit-the-sender-even-when-an-a.md) | fixed | bug | Civ | 2026-12-19 | unreleased | Civ Rivals gifts debit the sender even when an ally cannot receive the money |
+| [BUG-1959](BUG-1959-space-rescue-still-shows-a-disabled-partner-afte.md) | fixed | bug | Space | 2026-12-19 | unreleased | Space rescue still shows a disabled partner after switching to Rivals |
+| [BUG-1960](BUG-1960-changing-the-next-stage-mode-leaves-the-guest-re.md) | fixed | desync | Civ | 2026-12-19 | unreleased | Changing the next stage mode leaves the guest Ready button and vote count stale |
+| [BUG-1961](BUG-1961-a-pending-superweapon-can-charge-the-host-when-t.md) | fixed | bug | Civ | 2026-12-19 | unreleased | A pending superweapon can charge the host when the guest who requested it leaves |
+| [BUG-1962](BUG-1962-a-delayed-ready-click-under-a-caption-can-approv.md) | fixed | bug | Creature | 2026-12-19 | unreleased | A delayed Ready click under a caption can approve the following vote |
+| [BUG-1963](BUG-1963-a-second-approved-superweapon-can-overwrite-a-sh.md) | fixed | bug | Civ | 2026-12-19 | unreleased | A second approved superweapon can overwrite a shot waiting for the pause to end |
+| [BUG-1964](BUG-1964-superweapon-test-command-reaches-the-native-fire.md) | fixed | crash | Civ | 2026-12-19 | unreleased | Superweapon test command reaches the native fire path while leaving Civilization |
+| [BUG-1965](BUG-1965-a-stale-give-button-redirects-the-item-when-the.md) | fixed | bug | All | 2026-12-19 | unreleased | A stale Give button redirects the item when the selected partner changes before the redraw |
