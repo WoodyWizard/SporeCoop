@@ -84,7 +84,6 @@ unsigned g_vote_rejected;    // GD-66 (BUG-1817): "No / Not yet" or superweapon 
 unsigned g_votes_dropped;    // tests: votes ended without running their result
 bool g_vote_is_action_remote = false;
 bool g_vote_is_sw_remote = false;
-static uint8_t g_next_vote_initiator = 0; // GD-15 (BUG-1817): initiator pid for next start_action_vote
 bool g_vote_bypass = false;
 CALL_GUARD("coop.vote_bypass", g_vote_bypass); // BUG-1047
 bool g_vote_opened_ui = false; // the vote opened the co-op window: it closes again afterwards
@@ -156,28 +155,20 @@ COOP_FIX("rivals.no_outfitter_vote", "BUG-1579", g_rivals_no_outfitter_vote_fix,
          "vote: never start or force a shared Outfitter or in-stage evolution vote in Rivals stages");
 unsigned g_stage_end_flags_cleared = 0;
 static bool g_vote_stage_end = false;
-// BUG-1798 (DESIGN-08): explicit per-vote flag so Civ superweapon votes skip peers in editors in ALL locales
-// (instead of checking English substring "superweapon" in localized g_vote.text during vote_tick).
-static bool g_vote_skip_editors = false;
+// BUG-1798, BUG-1946: the Civ caller identifies a superweapon explicitly, independent of names and translations.
+static bool g_vote_superweapon = false;
+static bool g_vote_start_fix = true;
+COOP_FIX("core.vote_start", "BUG-1946", g_vote_start_fix, "core: Start now cannot overrule a superweapon vote");
 
-static bool is_superweapon_vote_text(uint32_t mode, const std::string& text, const std::string& done)
+bool can_start_vote_now()
 {
-    if (mode != modes::kCiv)
-        return false;
-    if (text.find("superweapon") != std::string::npos)
-        return true;
-    static constexpr i18n::Lang kLangs[5] = {
-        i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh
-    };
-    for (i18n::Lang l : kLangs) {
-        const char* wt = i18n::tr_lang(l, " wants to fire a superweapon");
-        if (wt && *wt && text.find(wt) != std::string::npos)
-            return true;
-        const char* dt = i18n::tr_lang(l, "the superweapon fires");
-        if (dt && *dt && done == dt)
-            return true;
-    }
-    return false;
+    return g_sess.role() == net::Role::Host && g_vote.active && !(g_vote_start_fix && vote_is_superweapon());
+}
+
+void start_vote_now()
+{
+    if (can_start_vote_now())
+        finish_vote("the host started it");
 }
 
 static uint8_t* stage_end_flag_ptr(uint32_t mode)
@@ -315,25 +306,23 @@ extern double g_own_editor_due_at, g_own_editor_due_first;
 void broadcast_offer(uint32_t editor, const std::string& text);
 void offer_end(const char* why);
 
-void set_next_vote_initiator(uint8_t pid) { g_next_vote_initiator = pid; }
 bool vote_is_action() { return g_vote.active && (g_vote_action != nullptr || g_vote_is_action_remote); }
-bool vote_is_superweapon() { return g_vote.active && (g_vote_skip_editors || g_vote_is_sw_remote); }
+bool vote_is_superweapon() { return g_vote.active && (g_vote_superweapon || g_vote_is_sw_remote); }
 
 // a vote whose result runs `action` (outside the frame) when everybody is ready (or time is up for non-superweapon votes)
-bool start_action_vote(const std::string& text, const std::string& done, std::function<void()> action, uint8_t initiator)
+bool start_action_vote(const std::string& text, const std::string& done, std::function<void()> action,
+                       uint8_t superweapon_requester)
 {
-    if (initiator == 0 && g_next_vote_initiator != 0)
-        initiator = g_next_vote_initiator;
-    g_next_vote_initiator = 0;
+    const uint8_t initiator = superweapon_requester == 0xFF ? 0 : superweapon_requester;
     if (g_vote.active)
         return false;
     g_vote = Vote{true, nullptr, H->time_seconds(), text, 60, 0u, game::mode_id(), modes::current_world()};
     g_vote_next_stage = (uint8_t)rivals::Stage::None;
-    g_vote_skip_editors = is_superweapon_vote_text(g_vote.mode, text, done);
+    g_vote_superweapon = superweapon_requester != 0xFF;
     g_vote_action = std::move(action);
     g_vote_done = done;
     trace::line("vote", "start (action) '%s' players=%d initiator=%u sw=%d", text.c_str(), (int)g_sess.players().size(),
-                (unsigned)initiator, (int)g_vote_skip_editors);
+                (unsigned)initiator, (int)g_vote_superweapon);
     // GD-15 (BUG-1817): ONLY the initiating player starts Ready (prevents 1-second solo Guest superweapon launch in 2p).
     for (auto& p : g_sess.players())
         g_ready[p.id] = p.id == initiator;
@@ -355,7 +344,7 @@ void start_vote(void* req, const std::string& text)
         return;
     }
     g_vote_action = nullptr;
-    g_vote_skip_editors = false;
+    g_vote_superweapon = false;
     g_vote_done = design_stage(game::mode_id()) ? i18n::tr("the editor opens") : i18n::tr("evolution starts");
     if (req)
         skg::vcall<int>(req, 1); // AddRef: kept until the vote ends
@@ -1658,7 +1647,7 @@ void finish_vote(const char* why)
     bool was_stage_end = g_vote_stage_end || vote_next_stage() != (uint8_t)rivals::Stage::None;
     g_vote.active = false;
     g_vote_stage_end = false;
-    g_vote_skip_editors = false;
+    g_vote_superweapon = false;
     g_vote_next_stage = (uint8_t)rivals::Stage::None;
     if (was_stage_end && g_sess.role() == net::Role::Host)
         history::host_sync_now();
@@ -1705,7 +1694,7 @@ void broadcast_vote()
     uint8_t flags = 0; // BUG-0516 / GD-15 / GD-66 (older guests ignore unknown flag bits)
     if (g_vote.active && g_vote_action)
         flags |= kVoteAction;
-    if (g_vote.active && g_vote_skip_editors)
+    if (g_vote.active && g_vote_superweapon)
         flags |= kVoteSuperweapon;
     w.u8(flags);
     g_sess.broadcast_reliable(net::MSG_VOTE, w);
@@ -1723,7 +1712,7 @@ void handle_vote_reject(uint8_t from)
     std::string nm = g_sess.name_of(from);
     if (nm.empty())
         nm = "P" + std::to_string(from);
-    if (g_vote_skip_editors) {
+    if (g_vote_superweapon) {
         trace::line("vote", "player %u (%s) vetoed superweapon vote '%s'", (unsigned)from, nm.c_str(), g_vote.text.c_str());
         notice(nm + i18n::tr(" vetoed the superweapon: cancelled", " наложил(а) вето на супероружие: отменено"), -1);
         drop_vote("vetoed");
@@ -1823,7 +1812,7 @@ void drop_vote(const char* why)
     bool dropped_stage_end = g_vote_stage_end;
     g_vote = Vote{};
     g_vote_stage_end = false;
-    g_vote_skip_editors = false;
+    g_vote_superweapon = false;
     g_vote_next_stage = (uint8_t)rivals::Stage::None;
     g_vote_action = nullptr;
     if (dropped_stage_end)
@@ -1980,7 +1969,7 @@ void vote_tick(double now)
             continue;
         }
         // BUG-1798 (DESIGN-08): explicit per-vote skip-editors flag set at vote creation (works in all 5 locales).
-        if (p.id != 0 && g_vote_editor_fix && (!(g_vote_editor_evo_fix && g_vote_action) || g_vote_skip_editors) &&
+        if (p.id != 0 && g_vote_editor_fix && (!(g_vote_editor_evo_fix && g_vote_action) || g_vote_superweapon) &&
             !(g_ready.count(p.id) && g_ready[p.id]) && peer_in_editor((uint8_t)p.id)) {
             editing++; // BUG-1239: in its own editor, it cannot answer: not waited for
             continue;
@@ -2018,13 +2007,13 @@ void vote_tick(double now)
         finish_vote("everybody is ready");
     else if (g_vote.left <= 0) {
         // GD-15 (BUG-1817): Civ superweapon votes fail closed on timeout instead of auto-firing.
-        if (g_vote_skip_editors) {
+        if (g_vote_superweapon) {
             notice(g_vote.text + i18n::tr(": cancelled (time is up)", ": отменено (время вышло)"), -1);
             drop_vote("time is up");
         } else {
             finish_vote("time is up");
         }
-    } else if (g_sess.players().size() <= 1)
+    } else if (g_sess.players().size() <= 1 && !(g_vote_start_fix && g_vote_superweapon))
         finish_vote("alone");
     else if (now - g_vote_last_send > 1.0) {
         g_vote_last_send = now;
@@ -2227,7 +2216,6 @@ SESSION_STATE("core.vote_switch", nullptr,
                   coop_core::g_switch_passed_at = -1000;
                   coop_core::g_switch_go = false;
                   coop_core::g_end_go = false;
-                  coop_core::g_next_vote_initiator = 0;
                   coop_core::g_vote_is_action_remote = false;
                   coop_core::g_vote_is_sw_remote = false;
               },

@@ -39,6 +39,7 @@ import time
 
 import lane
 from coop_civ import civ
+from coop_civ_sw_vote import approve
 from twoinst import Checks, keyframe, start, wait_guest_in
 
 
@@ -209,7 +210,7 @@ def case_main(ck, host, guest, setting_on):
     g0, h0 = money(guest), money(host)
     print('  guest superweapon:', guest.call('coop.civ super 3')['out'].strip(), flush=True)
     time.sleep(2)
-    host.call('coop.vote go')
+    ck(approve(host), 'the host approves the guest weapon')
     paid = wait(lambda: money(guest) < g0 - 1000, 15)
     g1, h1 = money(guest), money(host)
     mline = next((ln for ln in host.call('coop.civ')['out'].splitlines() if ln.startswith('money:')), '')

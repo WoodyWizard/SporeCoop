@@ -107,7 +107,8 @@ def main():
         ck(p.host.call('coop.vote').startswith('vote active'), '[weapons] Bob\'s request opened a vote')
         print('  [weapons] Carol:', carol.call('coop.civ super 1'), flush=True)
         time.sleep(2)
-        p.host.call('coop.vote go')
+        for other in (p.host, carol, dave):
+            ck(p.vote_ready(other), f'[weapons] {other.name} approves the original request')
         wait(lambda: m0['Alice'] - (money(p.host.con) or m0['Alice']) > 1000, 8, 0.5)
         time.sleep(2)
         m1 = {x.name: money(x.con) for x in p.all}

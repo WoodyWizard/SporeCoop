@@ -1651,7 +1651,16 @@ static void build_dialog()
     if (D.vote_reject_btn)
         show(D.vote_reject_btn, false);
     D.share_btn = add_button(L, "share", {260, 510, 480, 550}, T("Send my world", "Отправить мир"), [] {
-        if (A.role() != 1) { // BUG-1607: guest 1-click Join Adventure in Galaxy Menu
+        // BUG-1946: never turn a vote click into a world transfer or vice versa.
+        if (g_share_mode == ShareBtnMode::StartNow) {
+            if (A.start_vote_now)
+                A.start_vote_now();
+            g_dirty = true;
+            return;
+        }
+        if (A.vote_active && A.vote_active())
+            return;
+        if (g_share_mode == ShareBtnMode::JoinAdventure && A.role() == 2) { // BUG-1607: guest 1-click Join Adventure in Galaxy Menu
             std::string err;
             if (A.join_adventure_do && A.join_adventure_do(err)) {
                 set_status(T("Joining host's adventure...", "Вход в приключение хоста..."), kYellow, 8);
@@ -1663,6 +1672,8 @@ static void build_dialog()
             g_dirty = true;
             return;
         }
+        if (A.role() != 1 || g_share_mode == ShareBtnMode::JoinAdventure)
+            return;
         int why = share_blocked();
         std::string planet, said;
         if (why == 1 && A.resume && A.resume(planet) && A.resume_do) { // BUG-1434: Continue <planet>
@@ -2405,8 +2416,10 @@ static void refresh_lobby()
     else
         text(D.ready_btn, A.ready() ? T("Not ready", "Не готов") : T("I'm ready", "Я готов"));
     std::string adv_join_title;
-    bool guest_join_adv = !host && A.join_adventure_offer && A.join_adventure_offer(adv_join_title);
-    show(D.share_btn, host || guest_join_adv);
+    bool vote_now = A.vote_active && A.vote_active();
+    bool can_start = vote_now && host && A.can_start_vote_now && A.can_start_vote_now();
+    bool guest_join_adv = !vote_now && !host && A.join_adventure_offer && A.join_adventure_offer(adv_join_title);
+    show(D.share_btn, vote_now ? can_start : host || guest_join_adv);
     std::string resume; // BUG-1434: a host in the galaxy menu continues the co-op world it played last
     bool can_resume = host && share_why == 1 && A.resume && A.resume(resume);
     bool show_more = false;
@@ -2425,10 +2438,9 @@ static void refresh_lobby()
             sui::set_area(w, want);
     };
     const float sy1 = g_compact_footer ? 504.f : 510.f, sy2 = g_compact_footer ? 534.f : 550.f;
-    bool vote_now = A.vote_active && A.vote_active();
     bool sw_vote = vote_now && A.vote_is_superweapon && A.vote_is_superweapon();
     if (vote_now) {
-        if (host) {
+        if (can_start) {
             set_btn_rect(D.ready_btn, {40, sy1, 185, sy2});
             set_btn_rect(D.vote_reject_btn, {193, sy1, 333, sy2});
             set_btn_rect(D.share_btn, {341, sy1, 515, sy2});
@@ -2450,7 +2462,7 @@ static void refresh_lobby()
         show(D.share_more, show_more && !vote_now);
     if (can_resume && utf8::count(resume) > 14)
         resume = utf8::head(resume, 13) + ".";
-    enable(D.share_btn, guest_join_adv || !share_why || can_resume);
+    enable(D.share_btn, vote_now ? can_start : guest_join_adv || !share_why || can_resume);
     g_share_mode = guest_join_adv ? ShareBtnMode::JoinAdventure
                    : vote_now     ? ShareBtnMode::StartNow
                    : can_resume   ? ShareBtnMode::ContinueWorld

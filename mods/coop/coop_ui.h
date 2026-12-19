@@ -54,7 +54,9 @@ struct Api {
     std::function<std::string()> world_line; // transfer progress / hints, "" if nothing
     std::function<bool()> ready;
     std::function<void(bool)> set_ready;
-    std::function<void()> share_world; // host (during a vote: start the evolution now)
+    std::function<void()> share_world;
+    std::function<bool()> can_start_vote_now;
+    std::function<void()> start_vote_now;
     std::function<bool()> vote_active;
     // GD-66 (BUG-1818): "Not yet" / superweapon "Veto" action during active votes
     std::function<void()> vote_reject;

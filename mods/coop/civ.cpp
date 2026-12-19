@@ -15,10 +15,6 @@
 #include "space_rivals.h"
 #include "species_line.h"
 
-namespace coop_core {
-void set_next_vote_initiator(uint8_t pid);
-}
-
 namespace civ {
 
 const SkHost* H;
@@ -3354,7 +3350,7 @@ static bool fire_sw_impl(void* civ, int type, const float* target)
     // and always pass non-null p.data() because 0x00BF8C32 dereferences target unconditionally.
     std::array<float, 3> p{pos[0], pos[1], pos[2]};
     uint32_t epoch = game::stage_epoch(modes::kCiv);
-    if (C.vote && C.vote(C.sess->name_of(C.sess->my_id()) + i18n::tr(" wants to fire a superweapon"),
+    if (C.vote && C.vote(C.sess->my_id(), C.sess->name_of(C.sess->my_id()) + i18n::tr(" wants to fire a superweapon"),
                          i18n::tr("the superweapon fires"),
                          [epoch, type, p] {
                              if (!is_host() || game::mode_id() != modes::kCiv ||
@@ -3485,8 +3481,7 @@ void host_superweapon_request(uint8_t from, net::Reader& r)
     }
     std::array<float, 3> p{pos[0], pos[1], pos[2]};
     uint32_t epoch = game::stage_epoch(modes::kCiv);
-    coop_core::set_next_vote_initiator(from); // GD-15 (BUG-1817): only initiator starts ready
-    if (C.vote(C.sess->name_of(from) + i18n::tr(" wants to fire a superweapon"), i18n::tr("the superweapon fires"),
+    if (C.vote(from, C.sess->name_of(from) + i18n::tr(" wants to fire a superweapon"), i18n::tr("the superweapon fires"),
                [epoch, type, p, from] {
                    if (!is_host() || game::mode_id() != modes::kCiv || game::stage_epoch(modes::kCiv) != epoch)
                        return;

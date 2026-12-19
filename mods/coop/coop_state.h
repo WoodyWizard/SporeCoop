@@ -502,8 +502,10 @@ bool SK_THISCALL h_StageMsg(void* self, uint32_t id, void* msg);
 bool design_stage(uint32_t m);
 bool host_creature_mode();
 bool evolve_own_text(uint32_t to); // BUG-1258: the host's evolution notice names its own creature (Creature, not one creature)
-void set_next_vote_initiator(uint8_t pid);
-bool start_action_vote(const std::string& text, const std::string& done, std::function<void()> action, uint8_t initiator = 0);
+bool start_action_vote(const std::string& text, const std::string& done, std::function<void()> action,
+                       uint8_t superweapon_requester = 0xFF);
+bool can_start_vote_now();
+void start_vote_now();
 void broadcast_vote();
 void vote_reject();
 void handle_vote_reject(uint8_t from);

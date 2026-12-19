@@ -27,7 +27,7 @@ struct Ctx {
     std::function<bool()> host_away; // guest: the host left the world (main menu): we play on locally
     std::function<uint8_t(uint8_t player)> role_of;  // 0 none, 1 military, 2 economic, 3 religious
     // host: a vote of all players; `action` runs when it passes (false: another vote is running)
-    std::function<bool(const std::string& text, const std::string& done, std::function<void()> action)> vote;
+    std::function<bool(uint8_t initiator, const std::string& text, const std::string& done, std::function<void()> action)> vote;
     // a world beacon (label + edge arrow) on this machine
     std::function<void(const net::Vec3& pos, const std::string& text, double seconds, uint32_t argb)> beacon;
     std::function<uint32_t()> space_place; // BUG-0751: in Space the place (PlanetID | 0x40000000 on a planet), else 0

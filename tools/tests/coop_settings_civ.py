@@ -22,7 +22,7 @@ import settings_lib as sl
 import twoinst
 from coop_civ import civ
 from coop_civ_role_damage import give, owners, phase
-from coop_civ_sw_vote import set_money, settle, unlock
+from coop_civ_sw_vote import approve, set_money, settle, unlock
 from play_civ import civ_state, dist
 from twoinst import Checks, start
 
@@ -75,7 +75,7 @@ def main():
         ck(sl.force(host, [guest], 'civ.superweapon_vote', 'on'), 'the running guest got civ.superweapon_vote on')
         print(' ', host.call('coop.civ super 3')['out'].strip(), flush=True)
         ck(sl.wait(lambda: 'vote active' in guest.call('coop.vote')['out'], 6), 'superweapon vote on: the guest sees the vote')
-        host.call('coop.vote go')
+        ck(approve(guest), 'the guest approves the host weapon')
         sl.wait(lambda: 'vote active' not in guest.call('coop.vote')['out'], 10)
         # 3. roles
         before = set(owners(host, range(1, 200)))

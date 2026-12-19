@@ -2098,7 +2098,7 @@ void register_commands_editor()
                            SAY("%s", tribe_end_line(argc > 2, argc > 2 ? (uint32_t)strtoul(argv[2], nullptr, 16) : 0).c_str());
                            return 0;
                        } else if (argc > 1 && !strcmp(argv[1], "go"))
-                           finish_vote("the host started it");
+                           start_vote_now();
                        else if (argc > 2 && !strcmp(argv[1], "hold")) // tests (BUG-0234): a due own editor waits
                            g_own_editor_hold_until = H->time_seconds() + atof(argv[2]);
                        else if (argc > 2 && !strcmp(argv[1], "noavatar")) // tests (BUG-1421): a vote's end sees no avatar

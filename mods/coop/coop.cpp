@@ -2846,11 +2846,11 @@ void init_ui()
     a.ready = [] { return g_ready.count(g_sess.my_id()) && g_ready[g_sess.my_id()]; };
     a.set_ready = set_ready;
     a.share_world = [] {
-        if (g_vote.active)
-            finish_vote("the host started it");
-        else
+        if (!g_vote.active)
             share_all();
     };
+    a.can_start_vote_now = can_start_vote_now;
+    a.start_vote_now = start_vote_now;
     a.vote_active = [] { return g_vote.active; };
     a.vote_reject = vote_reject;
     a.vote_is_superweapon = vote_is_superweapon;
@@ -3747,8 +3747,8 @@ static void init_civ_and_space()
     cvc.feed = feed;
     cvc.notice = [](const std::string& t) { notice(t, -1); };
     cvc.role_of = [](uint8_t id) { return g_roles.count(id) ? g_roles[id] : (uint8_t)0; };
-    cvc.vote = [](const std::string& t, const std::string& d, std::function<void()> a) {
-        return start_action_vote(t, d, std::move(a));
+    cvc.vote = [](uint8_t initiator, const std::string& t, const std::string& d, std::function<void()> a) {
+        return start_action_vote(t, d, std::move(a), initiator);
     };
     cvc.beacon = add_beacon;
     cvc.space_place = [] { return g_mode == modes::kSpace ? g_world : 0u; }; // BUG-0751
