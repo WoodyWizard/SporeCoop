@@ -1481,6 +1481,9 @@ static void* resolve_target(const Target& t)
 }
 
 // BUG-0899: Host-side friendly fire attack orders between different players' vehicles and cities.
+static bool g_ff_retarget_fix = true;
+COOP_FIX("civ.ff_retarget", "BUG-1950", g_ff_retarget_fix,
+         "civ: stop friendly fire when a guest's attack on a missing wild creature becomes a move");
 struct CivFfOrder {
     uint8_t target_kind = 0; // 1 = vehicle id, 2 = host city index
     uint16_t target_id = 0;
@@ -1702,6 +1705,9 @@ void host_command(uint8_t from, net::Reader& r)
             // kCreatureReach), else drive there (the order a right-click on the ground gives)
             target = game::find_object(t.noun, t.pos, kCreatureReach);
             if (!target) {
+                // BUG-1950: replace the last attack just as CMD_MOVE does.
+                if (g_ff_retarget_fix)
+                    ff_cancel_vehicle(id);
                 g_n.creature_moves++;
                 o_SetMoveOrder(v, t.pos.x, t.pos.y, t.pos.z, flag);
                 thiscall<void>(a_OrderStamp, v, 0);

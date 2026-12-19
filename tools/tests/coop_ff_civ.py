@@ -18,7 +18,9 @@ import time
 
 import settings_lib as sl
 import twoinst
-from play_civ import civ_state
+from coop_civ_guest_creature import creatures
+from coop_civ_wild_sync import placed
+from play_civ import civ_state, dist
 from twoinst import Checks, start
 
 KEYS = ('all.friendly_fire',)
@@ -31,6 +33,31 @@ def ff_counts(con):
         return None
     return dict(on=int(m.group(1)), fix=int(m.group(2)), orders=int(m.group(3)),
                 active=int(m.group(4)), hits=int(m.group(5)), blocked=int(m.group(6)))
+
+
+def retarget_to_missing_creature(host, guest, ck, hv_id, gv_id):
+    # BUG-1950: a new right-click on a creature that disappeared while the guest
+    # played away becomes a move, which must also replace a friendly-fire order.
+    for con in (host, guest):
+        con.call('coop.fix npc.civ_wild off')
+    time.sleep(0.6)
+    target = next((p for p in creatures(guest) if placed(p)), None)
+    if not ck(target is not None, f'guest has a live wild target ({target})'):
+        return
+    x, y, z = target
+    host.call(f'coop.civ creatureshift {x:.1f} {y:.1f} {z:.1f} 60 140')
+    nearest = min((dist(target, p) for p in creatures(host)), default=float('inf'))
+    ck(nearest > 45, f'host no longer sees that creature (closest {nearest:.1f} m)')
+    result = guest.call(f'coop.civ attack {gv_id} c{x:.1f},{y:.1f},{z:.1f}')['out']
+    ck('attack ordered' in result, f'guest issues new command ({result})')
+    moved = sl.wait(lambda: re.search(r'creature_orders=\d+/[1-9]', civ_state(host)[2]), 3.0)
+    ck(bool(moved), 'host accepts the creature click as a move')
+    hp = civ_state(host)[1][hv_id]['hp']
+    time.sleep(2.5)
+    after = civ_state(host)[1][hv_id]['hp']
+    ff = ff_counts(host)
+    ck(ff and ff['active'] == 1, f'only the other vehicle still has an attack order ({ff})')
+    ck(after >= hp - 0.1, f'guest vehicle stopped firing at its former target ({hp} -> {after})')
 
 
 def main():
@@ -109,6 +136,8 @@ def main():
         ck(gv_id in gv3 and gv3[gv_id]['hp'] < g_hp0 - 10.0 and hv_id in gv3 and gv3[hv_id]['hp'] < h_hp0 - 10.0,
            f'friendly fire on: guest mirrors reflect the vehicle HP loss '
            f'(hv={gv3.get(hv_id, {}).get("hp")}, gv={gv3.get(gv_id, {}).get("hp")})')
+        if hit_both:
+            retarget_to_missing_creature(host, guest, ck, hv_id, gv_id)
     finally:
         sl.reset([host], KEYS)
         twoinst.forget_settings()
