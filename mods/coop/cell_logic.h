@@ -615,6 +615,12 @@ inline bool tile_entry_populated(bool starved, bool shadow, bool fix) { return !
 // BUG-1511 (CELL-9): the game's break / swallow states (+0x18C, BreakOrSwallow): such a cell is dying
 inline bool breaking_state(int st) { return st == 7 || st == 8 || st == 9; }
 
+// BUG-1956: zero HP and the break animation can precede the game's dying flag.
+inline bool can_take_player_hit(int hp, bool invulnerable, bool dying, bool dead, int state)
+{
+    return hp > 0 && !invulnerable && !dying && !dead && !breaking_state(state);
+}
+
 // BUG-1512 (CELL-11): the factor that brings a partner's pose (its world scale) into ours; 1 when either is not sane
 inline float partner_scale_k(float theirs, float own)
 {

@@ -96,7 +96,6 @@ static uint32_t mirror_key(uint8_t* c)
 // ---------------- hooks ----------------
 NoAttack_t& o_NoAttack_ptr();
 DamageCell_t o_DamageCell;
-void hurt_avatar(int dmg, int type);
 
 // BUG-1008: a guest's hit that kills a host NPC (a mouth's last chunk, type 6, or a hit the game's path did not take)
 // kills it in the name of the guest's puppet (KillCell's killer: its species alert 0xE71F00 turns on the puppet, not
@@ -653,7 +652,7 @@ bool SK_CDECL h_DamageCell(uint8_t* victim, uint8_t* attacker, const float* dir,
                 return false;
             }
             g_n.partner_poison_taken++;
-            if (has_owner && cloud_owner != my_id && cloud_owner < 8)
+            if (has_owner && cloud_owner != my_id && cloud_owner < 8 && avatar_can_take_hit(victim))
                 note_ff_attacker(cloud_owner); // BUG-1685: poison FF attacker cannot auto-revive victim
             if (rivals_active() && has_owner && rivals::valid_player(cloud_owner) && cloud_owner != my_id) {
                 rivals_poison_pvp = true;

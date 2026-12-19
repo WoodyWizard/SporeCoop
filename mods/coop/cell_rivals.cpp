@@ -665,7 +665,7 @@ void rivals_report_pvp_kill(uint8_t killer, const net::Vec3& pos, float scale, i
 static void apply_rivals_pvp_damage(uint8_t attacker, int dmg, int type)
 {
     uint8_t* a = in_cell() ? avatar() : nullptr;
-    if (!a || dmg <= 0 || F<uint8_t>(a, kInvuln) || F<uint8_t>(a, kDying) || F<uint8_t>(a, kDead))
+    if (dmg <= 0 || !avatar_can_take_hit(a))
         return;
     note_avatar_hurt(); // BUG-1807 (GD-25)
     int old = F<int>(a, kHp);

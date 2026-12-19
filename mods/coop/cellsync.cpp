@@ -1230,12 +1230,22 @@ static void symbiosis_tick(double now)
     }
 }
 
-// the host forwards a bite of its NPC on our puppet: apply it to our own cell
-void hurt_avatar(int dmg, int type)
+bool avatar_can_take_hit(uint8_t* a)
+{
+    return a && cell_logic::can_take_player_hit(F<int>(a, kHp), F<uint8_t>(a, kInvuln), F<uint8_t>(a, kDying),
+                                                F<uint8_t>(a, kDead), F<int>(a, 0x18C));
+}
+
+// Apply a forwarded bite or a Together hit to our own cell.
+void hurt_avatar(int dmg, int type, uint8_t attacker_id)
 {
     uint8_t* a = avatar();
-    if (!a || dmg <= 0 || F<uint8_t>(a, kInvuln) || F<uint8_t>(a, kDying))
+    if (dmg <= 0 || !avatar_can_take_hit(a))
         return;
+    // BUG-1956: exclude a real attacker before go_down chooses helpers. An ignored hit must
+    // never disqualify the only nearby rescuer for the next 15 seconds.
+    if (attacker_id < 8)
+        note_ff_attacker(attacker_id);
     note_avatar_hurt(); // BUG-1807 (GD-25): reset proximity regen combat timer
     int old = F<int>(a, kHp), hp = old - dmg;
     g_n.bites_taken++;
@@ -1846,9 +1856,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             g_n.hurt_fwd++;
             if (ff)
                 g_n.pvp_in++;
-            if (att_id < 8)
-                note_ff_attacker(att_id); // BUG-1685: exclude FF attacker from proximity auto-revive
-            hurt_avatar(dmg, t);
+            hurt_avatar(dmg, t, att_id);
         }
         return;
     }
@@ -1896,8 +1904,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 if (!cell)
                     return; // Host in Cell Editor: skip hurting host avatar
                 g_n.pvp_in++;
-                note_ff_attacker(from); // BUG-1685: exclude FF attacker from proximity auto-revive
-                hurt_avatar(d, t);
+                hurt_avatar(d, t, from);
                 trace::ev("pvp", "applied", "from %u -> host dmg=%d type=%d", from, d, t);
             } else {
                 // Relay 3-4p Guest-to-Guest PvP even while Host is in Cell Editor

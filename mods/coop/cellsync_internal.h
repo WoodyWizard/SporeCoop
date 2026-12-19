@@ -406,7 +406,8 @@ bool go_down(uint8_t* c);
 bool res_types(uint8_t* c, int* cell_type, int* ai_type);
 bool ref_types(void* ref, int* cell_type, int* ai_type);
 int ai_type(uint8_t* c);
-void hurt_avatar(int dmg, int type);
+bool avatar_can_take_hit(uint8_t* a);
+void hurt_avatar(int dmg, int type, uint8_t attacker_id = 0xFF);
 std::string away_status();
 
 // cellsync_combat.cpp

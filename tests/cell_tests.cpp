@@ -631,6 +631,15 @@ static void friendly_fire()
     CHECK(forwarded_hit_damage(4, true, false, false) == 0);
     CHECK(forwarded_hit_damage(4, true, true, true) == 0);
     CHECK(forwarded_hit_damage(14, false, false, false) == 14);
+    // BUG-1956: ignored hits do not change helper eligibility or trigger another lethal hit.
+    CHECK(can_take_player_hit(1, false, false, false, 0));
+    CHECK(!can_take_player_hit(0, false, false, false, 0));
+    CHECK(!can_take_player_hit(-2, false, false, false, 0));
+    CHECK(!can_take_player_hit(1, true, false, false, 0));
+    CHECK(!can_take_player_hit(1, false, true, false, 0));
+    CHECK(!can_take_player_hit(1, false, false, true, 0));
+    for (int state : {7, 8, 9})
+        CHECK(!can_take_player_hit(1, false, false, false, state));
     CHECK(pvp_hit_ready(10.0, 0.0));
     CHECK(!pvp_hit_ready(10.2, 10.0));
     CHECK(pvp_hit_ready(10.5, 10.0));
