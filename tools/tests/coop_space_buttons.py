@@ -67,6 +67,14 @@ def main():
         armada = [line for line in sp(host, 'rows').splitlines() if 'Armada at ' in line]
         ck(bool(armada) and ' | Land' not in armada[0], f'no Land on the wrong planet: {armada}')
         sp(host, 'contracts cancel')
+    # Together rescue alerts are invalid as soon as the host changes the mode.
+    sp(guest, 'repairdist 0')
+    print('  hit:', sp(guest, 'hit 100000'))
+    ck(wait(lambda: 'ship disabled!' in sp(host, 'rows'), 5), 'Together shows the disabled ship')
+    print('  rivals again:', sp(host, 'rivalry mode rivals'))
+    ck(wait(lambda: 'rivals=1' in sp(guest, 'rivalry'), 5), 'the games switched while the ship was down')
+    ck('down=1' in sp(guest, 'downstate') and 'ship disabled!' not in sp(host, 'rows'),
+       'Rivals hides the old rescue row before the ship recovers')
     ck.faults(host=host, guest=guest)
     return ck.result()
 

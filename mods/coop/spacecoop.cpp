@@ -136,6 +136,8 @@ static bool g_down_ship_only_fix = true;
 COOP_FIX("space.down_ship_only", "BUG-0836", g_down_ship_only_fix,
          "space: the disabled state's invincibility is set and cleared on the ship it was set on, not on a new ship");
 static uint32_t g_down_other_ship, g_down_other_cleared;
+static bool g_rescue_button_fix = true;
+COOP_FIX("space.rescue_button", "BUG-1959", g_rescue_button_fix, "space: hide expired rescue actions and stop them in Rivals");
 static std::unordered_map<uint8_t, double> g_partner_down; // partner -> until
 static uint32_t g_rescues, g_lost, g_raids_seen, g_raids_told, g_raid_bonus, g_missions_sent, g_tools_got,
     g_terra_sent, g_terra_got, g_gifts_sent, g_gifts_got, g_jumps, g_jump_rivals_blocked, g_respawns_forced;
@@ -4639,7 +4641,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             }
         } else {
             bool was = g_partner_down.erase(origin) > 0;
-            if ((ally || was) && C.notice) {
+            if ((ally || (!g_rescue_button_fix && was)) && C.notice) {
                 char b[200];
                 snprintf(b, sizeof b,
                          st == 2 ? i18n::tr("%s's ship is repaired") : i18n::tr("%s's ship was destroyed"),
@@ -6863,7 +6865,7 @@ namespace spacecoop {
 static std::vector<spaceext::Row> squad_rows()
 {
     std::vector<spaceext::Row> v;
-    if (!in_space() || !connected() || !C.partners)
+    if (!in_space() || !connected() || !C.partners || (g_rescue_button_fix && !coop_bonuses_allowed()))
         return v;
     uint32_t here = star_of(C.my_place ? C.my_place() : 0);
     for (auto& p : C.partners()) {
@@ -6872,8 +6874,8 @@ static std::vector<spaceext::Row> squad_rows()
         if (!s && known)
             s = g_last_star[p.id];
         spaceext::Row r;
-        bool down = g_partner_down.count(p.id) != 0;
-        if (!down)
+        auto down = g_partner_down.find(p.id);
+        if (down == g_partner_down.end())
             continue; // where the partner is: the row of space_map.cpp
         if (s && s == here)
             r.text = p.name + spaceext::tr(": in your system", ": в вашей системе");
@@ -6881,14 +6883,16 @@ static std::vector<spaceext::Row> squad_rows()
             r.text = p.name + spaceext::tr(": in the galaxy view", ": на карте галактики");
         else
             r.text = p.name + spaceext::tr(": in another star system", ": в другой звёздной системе");
-        if (down) {
-            r.text += spaceext::tr(" - ship disabled!", " - корабль подбит!");
-            r.color = 0xFFFF6040;
-        }
+        r.text += spaceext::tr(" - ship disabled!", " - корабль подбит!");
+        r.color = 0xFFFF6040;
         if (s && s != here && (!g_jump_ally_fix || !space_rivals_active() || partner_is_jump_ally(C.sess->my_id(), p.id))) {
             r.button = spaceext::tr("Jump there", "Прыгнуть");
             uint8_t id = p.id;
-            r.on_click = [id] {
+            r.on_click = [id, until = down->second] {
+                auto current = g_partner_down.find(id);
+                if (g_rescue_button_fix && (!connected() || !coop_bonuses_allowed() || current == g_partner_down.end() ||
+                                            current->second != until))
+                    return;
                 std::string e = jump(id);
                 if (!e.empty() && C.notice)
                     C.notice(std::string(i18n::tr("can't jump: ")) + i18n::tr(e.c_str()));
