@@ -4466,6 +4466,8 @@ struct GiftOwed {
     spacelogic::WorldTag tag;
 };
 static std::vector<GiftOwed> g_gifts_owed;
+static bool g_gift_full_fix = true;
+COOP_FIX("space.gift_full_hold", "BUG-1939", g_gift_full_fix, "space: return spice when the cargo restore queue is full");
 static bool g_gift_refund_fix = true; // off: K_GIFT_BACK adds at once or drops; add_spice in any stage (0.7.3.0)
 COOP_FIX("space.gift_refund", "BUG-0226", g_gift_refund_fix,
          "space: spice of a gift that comes back outside Space is put back once back in Space");
@@ -5453,7 +5455,8 @@ static void on_gift(uint8_t kind, uint8_t origin, const Key& k, int n)
         g_gifts_held.push_back({origin, k, n});
         return;
     }
-    if (kind == K_GIFT && spaceext::hold_grants() && g_gifts_wait.size() < 64) { // BUG-1415: not into the replaced hold
+    const bool restoring = kind == K_GIFT && spaceext::hold_grants();
+    if (restoring && g_gifts_wait.size() < 64) { // BUG-1415: not into the replaced hold
         g_gifts_wait.push_back({{origin, k, n}, spaceext::world_epoch()});
         g_gift_waited++;
         H->log(M, SK_INFO, "space: %d spice from %s waits for the own hold's restore (BUG-1415)", n, name(origin).c_str());
@@ -5494,7 +5497,8 @@ static void on_gift(uint8_t kind, uint8_t origin, const Key& k, int n)
         return;
     }
     {
-        if (!(kind == K_GIFT && g_gift_noroom) && add_spice(k, n)) {
+        // A full waiting queue must take the same return path as a full inventory.
+        if (!(restoring && g_gift_full_fix) && !(kind == K_GIFT && g_gift_noroom) && add_spice(k, n)) {
             if (kind == K_GIFT)
                 g_gifts_got++;
             if (C.notice) {

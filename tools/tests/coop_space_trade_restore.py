@@ -17,6 +17,7 @@ Only the seller earns the export bonus. The buyer's cargo does not increase.
   SPORE_LANE=2 python3 tools/tests/coop_space_trade_restore.py
 """
 import re
+import sys
 import time
 
 import lane
@@ -85,6 +86,63 @@ def main():
     # 3. the gift and the sale in the window
     m = re.search(r'id=(\d+)', guest.call('coop.status')['out'])
     gid = int(m.group(1)) if m else None
+    if '--spice' in sys.argv:
+        # The direct spice gift has its own message and queue.
+        original = sum(cargos(host).values())
+        give = sp(guest, 'give 1')
+        time.sleep(2)
+        ck('given 0' in give and sum(cargos(host).values()) == original,
+           f'no direct spice gift from the temporary hold ({give})')
+        sp(host, 'trade spice 0 60')
+        initial = sum(cargos(host).values())
+        temp = sum(cargos(guest).values())
+        sent = sum('given 1' in sp(host, 'give 1') for _ in range(65))
+        ck(sent == 65, f'sent {sent} individual spice gifts')
+        ck(wait(lambda: field(sp(guest, 'gift'), 'wait') == 64, 10), '64 spice gifts are queued')
+        time.sleep(2)
+        ck(sum(cargos(guest).values()) == temp, 'no spice was put in temporary storage')
+        ck(sum(cargos(host).values()) == initial - 64, f'excess spice returned ({initial} -> {cargos(host)})')
+        sp(guest, 'trade restorehold 0')
+        ck(wait(lambda: sum(cargos(guest).values()) == sum(own.values()) + 64, 35),
+           f'the guest kept the first 64 gifts ({cargos(guest)})')
+        ck(sum(cargos(host).values()) + sum(cargos(guest).values()) == initial + sum(own.values()),
+           'spice totals are conserved')
+        ck.faults(host=host, guest=guest)
+        return ck.result()
+    if '--burst' in sys.argv:
+        # A 65th gift must be refused when the 64-entry restore queue is full.
+        sp(host, 'trade ammo', BOMB, 70)
+        ck(ammo(host) == 70 and gid is not None, 'the sender has 70 charges and a destination')
+        sent = sum(sp(host, 'trade give', BOMB, 1, gid).strip() == 'given' for _ in range(65))
+        ck(sent == 65, f'sent {sent} separate gifts')
+        ck(wait(lambda: field(sp(guest, 'trade'), 'waiting') == 64, 10), '64 gifts are queued')
+        time.sleep(2)
+        ck(ammo(guest) == g_before, f'no gift entered the temporary hold ({g_before} -> {ammo(guest)})')
+        ck(ammo(host) == 6, f'the overflow gift came back ({ammo(host)} charges left)')
+        sp(guest, 'trade restorehold 0')
+        ck(wait(lambda: ammo(guest) == 73 and field(sp(host, 'trade'), 'pending') == 0, 35),
+           'all 64 queued gifts were delivered and acknowledged')
+        ck((ammo(host), ammo(guest)) == (6, 73), f'conserved 79 charges ({ammo(host)} + {ammo(guest)})')
+        ck.faults(host=host, guest=guest)
+        return ck.result()
+    if '--outgoing' in sys.argv:
+        deal = sp(guest, 'trade deal')
+        print('  temporary hold deal:', deal)
+        before = cargos(guest)
+        give = sp(guest, 'trade give', BOMB, 2, 0)
+        sell = sp(guest, 'trade sell', 1)
+        time.sleep(2)
+        ck('given' not in give and ammo(guest) == g_before, f'no gift from temporary hold ({give})')
+        ck('sent' not in sell and cargos(guest) == before, f'no sale from temporary hold ({sell})')
+        sp(guest, 'trade restorehold 0')
+        ck(wait(lambda: ammo(guest) == 9 and 'restore_pending=0' in sp(guest, 'trade'), 30),
+           'the original nine charges were restored')
+        ck(ammo(host) == 12, f'no duplicate charges reached the host ({ammo(host)})')
+        ck(field(sp(guest, 'trade'), 'earned') == 0, 'no export bonus for temporary cargo')
+        ck('given' in sp(guest, 'trade give', BOMB, 2, 0), 'a gift is possible once restored')
+        ck(wait(lambda: ammo(host) == 14 and ammo(guest) == 7 and field(sp(guest, 'trade'), 'pending') == 0, 5), 'exactly two charges changed hands')
+        ck.faults(host=host, guest=guest)
+        return ck.result()
     print(f'  give: ' + sp(host, 'trade give', BOMB, 5, *([gid] if gid is not None else [])), flush=True)
     deal = wait(lambda: (lambda d: d if d.startswith('deal ') else None)(sp(host, 'trade deal')), 30)
     print(f'  host deal: {deal}', flush=True)

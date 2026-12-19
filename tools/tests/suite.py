@@ -1151,6 +1151,9 @@ add('space_allies_near', P + 'coop_space_allies_near.py', minutes=5, fixture='sp
 add('space_allies_reload', P + 'coop_space_allies_reload.py', minutes=5, fixture='space')  # after a galaxy reload the allies mirror gets a new cEmpire (BUG-0038)
 add('space_allies_reload_addr', P + 'coop_space_allies_reload.py --same-address', minutes=5, fixture='space')  # the same, with the new player cEmpire at the old address: the Space world epoch sees the reload (BUG-0225; SPORE_FIX_OFF=allies.reload_id fails)
 # 0.7.14 S2 (fix/w49-space2): Space rejoin window and contracts
+add('space_trade_restore_spice', P + 'coop_space_trade_restore.py --spice', minutes=5, fixture='space')
+add('space_trade_restore_burst', P + 'coop_space_trade_restore.py --burst', minutes=5, fixture='space')
+add('space_trade_restore_outgoing', P + 'coop_space_trade_restore.py --outgoing', minutes=5, fixture='space')
 add('space_trade_restore', P + 'coop_space_trade_restore.py', minutes=6, fixture='space')  # a gift and a sale reaching a rejoined guest before its own hold is back are in its hold after the restore (BUG-1034; SPORE_FIX_OFF=space.trade_wait_restore fails)
 add('space_grant_restore', P + 'coop_space_grant_restore.py', minutes=6, fixture='space')  # gift spice, a mission and a contract reward tool and Steve's gift reaching a rejoined guest before its own hold is back are in its hold after the restore (BUG-1415, audit SPC-8; SPORE_FIX_OFF=space.grant_wait_restore fails: space_grant_restore_off)
 add('space_grant_restore_off', 'SPORE_FIX_OFF=space.grant_wait_restore ' + P + 'coop_space_grant_restore.py', ('twin',), minutes=6, fixture='space')  # BUG-1415 twin: the grants go into the hold the restore replaces: must FAIL (spice, tools, Staff lost)
