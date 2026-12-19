@@ -53,8 +53,35 @@ static void world_changes()
     CHECK(gate.click(false, 33) == End::Force);
 }
 
+static void restore_retries()
+{
+    const Values saved{kCreature, 100, 150}, copy{kCreature, 400, 500}, cell{kCell, 0, 0, 125, 7};
+    int writes = 0;
+    Values applied;
+    auto write = [&](const Values& want, const Values&) {
+        ++writes;
+        applied = want;
+        return true;
+    };
+    CHECK(!restore_guest(kCreature, &saved, nullptr, true, false, write));
+    CHECK(!restore_guest(kCreature, nullptr, nullptr, true, false, write));
+    CHECK(!restore_guest(kCreature, &cell, &copy, true, false, write));
+    CHECK(!restore_guest(kCreature, &saved, &cell, true, false, write));
+    CHECK(writes == 0);
+    CHECK(!restore_guest(kCell, &cell, &cell, true, false, [](const Values&, const Values&) { return false; }));
+    CHECK(restore_guest(kCreature, &saved, &copy, true, false, write));
+    CHECK(writes == 1 && applied == saved);
+    CHECK(restore_guest(kCreature, nullptr, &copy, true, false, write));
+    CHECK(writes == 2 && applied == Values{kCreature});
+    const Values starter{kCreature, 25, 50};
+    CHECK(restore_guest(kCreature, nullptr, &starter, true, true, write));
+    CHECK(restore_guest(kCreature, nullptr, &copy, false, false, write));
+    CHECK(writes == 2); // Preserve Rivals starter and core.progress_restore off.
+}
+
 int main()
 {
+    restore_retries();
     world_changes();
     table_switches();
     std::printf("own_progress_tests: %d failure(s)\n", failures);

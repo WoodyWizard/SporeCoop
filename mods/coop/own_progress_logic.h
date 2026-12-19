@@ -268,6 +268,23 @@ inline CreatureApply creature_apply(float game_bar, int game_level, const Values
     return a;
 }
 
+// BUG-1894: only acknowledge a restore when the target stage is readable and accepted the write.
+// A false result leaves the guest waiting for the next kAsk, including during a missing-avatar gap.
+template <typename Apply>
+inline bool restore_guest(uint32_t mode, const Values* saved, const Values* current, bool reset_fresh, bool rivals,
+                          Apply apply)
+{
+    if (!current || !is_stage(mode) || current->mode != mode)
+        return false;
+    if (saved)
+        return saved->mode == mode && apply(*saved, *current);
+    // BUG-1848 / BUG-1868: keep the Rivals starter allowance, clear inherited progress in Together.
+    if (reset_fresh && mode == kCreature &&
+        (current->level > 0 || (rivals ? current->bar > 50.f : current->bar > 1.f || current->dna > 1.f)))
+        return apply(Values{kCreature}, *current);
+    return true;
+}
+
 // ---- MSG_PROGRESS (76, creature family): u8 kind, payload
 enum Kind : uint8_t {
     kAsk = 1,    // guest -> host: u32 mode. A copy of the host's world opened here: my values of this stage, please

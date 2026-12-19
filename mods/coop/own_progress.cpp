@@ -486,30 +486,28 @@ static void host_tick(double now)
 }
 
 // ---- guest: our values back after a copy of the host's world opened, then the reports
-static void apply_values(const Values& want)
+static bool apply_values(const Values& want, const Values& cur)
 {
-    Values cur;
-    if (!local_values(cur) || cur.mode != want.mode)
-        return;
-    g_applied++;
     if (want.mode == modes::kCell) {
         // BUG-1771 (EARLY-02): in Cell Rivals, cell_rivals::kSubRestoreProgress owns Cell rejoin restore with exact plant & spent.
         if (cellsync::rivals_active())
-            return;
-        if (want.food != cur.food || want.spent != cur.spent)
-            cellsync::set_food_and_spent(want.food, want.spent);
+            return true;
+        if ((want.food != cur.food || want.spent != cur.spent) && !cellsync::set_food_and_spent(want.food, want.spent))
+            return false;
+        g_applied++;
         H->log(M, SK_INFO, "own progress: own Cell values back: food %d -> %d, spent %d -> %d", cur.food, want.food,
                cur.spent, want.spent);
-        return;
+        return true;
     }
     CreatureApply a = creature_apply(cur.bar, cur.level, want);
     if (a.up > 0)
         game::dna_add_raw(a.up); // the game's AddEvolutionPoints: DNA and bar (brain upgrades follow)
-    if (std::isfinite(a.bar_write))
-        game::set_evolution_bar(a.bar_write);
+    if (std::isfinite(a.bar_write) && !game::set_evolution_bar(a.bar_write))
+        return false;
     game::dna_set_raw(a.dna);
     if (a.level >= 0) {
-        game::set_brain_level(a.level);
+        if (!game::set_brain_level(a.level))
+            return false;
         if (void* av = game::avatar()) {
             float mh = game::max_health(av);
             if (mh > 0.f && game::health(av) > mh)
@@ -518,6 +516,8 @@ static void apply_values(const Values& want)
     }
     H->log(M, SK_INFO, "own progress: own Creature values back: DNA %.0f -> %.0f, bar %.0f -> %.0f, brain %d -> %d",
            cur.dna, want.dna, cur.bar, want.bar, (int)cur.level, a.level >= 0 ? a.level : (int)cur.level);
+    g_applied++;
+    return true;
 }
 
 static void guest_tick(double now)
@@ -892,23 +892,12 @@ void on_message(uint8_t from, net::Reader& r)
             return;
         if (mode != game::mode_id() || g_synced)
             return; // an answer for another stage (asked again), or a second answer
+        Values current;
+        const bool rival = rivals::active_in_stage();
+        if (own_world::elsewhere() || !local_values(current) ||
+            !restore_guest(mode, has ? &v : nullptr, &current, g_restore_fix && (rival || active()), rival, apply_values))
+            return; // BUG-1894: retry instead of reporting the host copy as our own progress.
         g_sets++;
-        if (has) {
-            apply_values(v);
-        } else if (g_restore_fix && mode == modes::kCreature &&
-                   ((rivals::active_in_stage() && (game::brain_level() > 0 || game::evolution_bar() > 50.f)) ||
-                    (!rivals::active_in_stage() && active() &&
-                     (game::brain_level() > 0 || game::evolution_bar() > 1.f || game::dna() > 1.f)))) {
-            // BUG-1848 / BUG-1868: do not inherit Host's progressed Brain/bar/DNA from the saved world copy when Guest
-            // has no stored record for this world (preserving fresh Brain-0 Creature Rivals starter/early DNA while
-            // zeroing mid-Brain-0 inherited progress for newly joining Together Own Progress Guests).
-            Values starter;
-            starter.mode = modes::kCreature;
-            starter.dna = 0.f;
-            starter.bar = 0.f;
-            starter.level = 0;
-            apply_values(starter);
-        }
         g_synced = true;
         g_synced_mode = mode;
         g_synced_epoch = game::stage_epoch(mode);
