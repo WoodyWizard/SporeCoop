@@ -10,7 +10,7 @@ role: host
 versions: 0.8.8.7
 fixed_in: unreleased
 branch: fix/stability-dec19
-commits: 9767deb4
+commits: 9767deb4, da758276
 tests: tests/revive_tests.cpp
 switch: none (native regression compared directly against the handlers at 47644c2e)
 signature:
@@ -39,5 +39,6 @@ The native ASan/UBSan probe runs the knockout, leave and pricing handlers with a
 - PASS in `tests/revive_tests.cpp`, `tests/own_progress_tests.cpp` and `tests/dna_tests.cpp`.
 
 ## History
+- 2026-12-19. Renamed the helper argument to avoid the Windows near macro when DNA includes the revive header. The Windows build passed in out/dec19b/build3.log.
 
 - 2026-12-19. Reproduced and fixed locally on `fix/stability-dec19`.

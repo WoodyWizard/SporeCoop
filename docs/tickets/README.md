@@ -1906,3 +1906,22 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-1913](BUG-1913-the-lobby-colour-test-depends-on-the-previous-se.md) | fixed | test | Tools | 2026-12-19 | unreleased | The lobby colour test depends on the previous session palette |
 | [BUG-1914](BUG-1914-a-refused-lobby-colour-skips-an-available-choice.md) | fixed | bug | All | 2026-12-19 | unreleased | A refused lobby colour skips an available choice after reconnect |
 | [BUG-1915](BUG-1915-rivals-accepts-a-late-disputed-finish-before-the.md) | fixed | desync | Cell | 2026-12-19 | unreleased | Rivals accepts a late disputed finish before the session timeout |
+| [BUG-1916](BUG-1916-cell-rivals-stale-progress-can-finish-a-race-aft.md) | fixed | desync | Cell | 2026-12-19 | unreleased | Cell Rivals stale progress can finish a race after the network deadline |
+| [BUG-1917](BUG-1917-cell-rivals-late-meal-correction-can-deduct-food.md) | fixed | desync | Cell | 2026-12-19 | unreleased | Cell Rivals late meal correction can deduct food in the next world |
+| [BUG-1918](BUG-1918-cell-rivals-save-load-after-the-first-report-los.md) | fixed | bug | Cell | 2026-12-19 | unreleased | Cell Rivals save load after the first report loses returning progress |
+| [BUG-1919](BUG-1919-cell-rivals-repeated-reports-can-erase-a-pending.md) | fixed | bug | Cell | 2026-12-19 | unreleased | Cell Rivals repeated reports can erase a pending diet and DNA restore |
+| [BUG-1920](BUG-1920-rivals-can-complete-an-allied-spice-deal-after-d.md) | fixed | bug | Space | 2026-12-19 | unreleased | Rivals can complete an allied spice deal after declaring war |
+| [BUG-1921](BUG-1921-disconnecting-while-downed-charges-the-host-inst.md) | fixed | bug | Creature | 2026-12-19 | unreleased | Disconnecting while downed charges the host instead of the guest wallet |
+| [BUG-1922](BUG-1922-a-downed-disconnect-loses-the-guest-revive-debt.md) | fixed | bug | Creature | 2026-12-19 | unreleased | A downed disconnect loses the guest revive debt in Own Progress |
+| [BUG-1923](BUG-1923-a-downed-disconnect-assigns-the-revive-cooldown.md) | fixed | bug | Creature | 2026-12-19 | unreleased | A downed disconnect assigns the revive cooldown to a slot placeholder |
+| [BUG-1924](BUG-1924-a-brief-player-state-gap-blocks-every-retry-of-a.md) | fixed | bug | Creature | 2026-12-19 | unreleased | A brief player-state gap blocks every retry of a Creature knockout |
+| [BUG-1925](BUG-1925-the-trade-refund-lab-simulates-an-undelivered-gi.md) | fixed | test | Space | 2026-12-19 | unreleased | The trade refund lab simulates an undelivered gift after transport has acknowledged it |
+| [BUG-1926](BUG-1926-tribe-teardown-can-destroy-a-replacement-animal.md) | fixed | bug | Tribe | 2026-12-19 | unreleased | Tribe teardown can destroy a replacement animal or silence a reused herd |
+| [BUG-1927](BUG-1927-tribe-rivals-grants-raid-credit-for-unloaded-or.md) | fixed | bug | Tribe | 2026-12-19 | unreleased | Tribe Rivals grants raid credit for unloaded or recycled villagers |
+| [BUG-1928](BUG-1928-tribe-rivals-replays-pending-gifts-raids-and-hit.md) | fixed | bug | Tribe | 2026-12-19 | unreleased | Tribe Rivals replays pending gifts, raids and hit records against a reused slot |
+| [BUG-1929](BUG-1929-civ-rivals-retains-editor-gifts-trade-prompts-an.md) | fixed | bug | Civ | 2026-12-19 | unreleased | Civ Rivals retains editor gifts, trade prompts and Influence cooldowns for departed recipients |
+| [BUG-1930](BUG-1930-a-declined-rank-gated-tool-gift-destroys-the-ori.md) | fixed | bug | Space | 2026-12-19 | unreleased | A declined rank-gated tool gift costs the original owner charges |
+| [BUG-1931](BUG-1931-a-late-spice-refusal-erases-purchases-from-the-n.md) | fixed | desync | Space | 2026-12-19 | unreleased | A late spice refusal erases purchases from the next demand window |
+| [BUG-1932](BUG-1932-trade-queries-still-read-the-empire-and-spice-ta.md) | fixed | bug | Space | 2026-12-19 | unreleased | Trade queries still read the empire and spice tables while Space is suspended |
+| [BUG-1933](BUG-1933-tribe-chief-cleanup-restores-the-old-scale-on-a.md) | open | bug | Tribe | 2026-12-19 |  | Tribe chief cleanup restores the old scale on a replacement citizen at the same address |
+| [BUG-1934](BUG-1934-tribe-chief-removal-test-compares-absolute-sizes.md) | open | test | Tribe | 2026-12-19 |  | Tribe chief removal test compares absolute sizes across independent guest and host models |
