@@ -468,13 +468,6 @@ static std::set<std::pair<std::string, uint32_t>> g_chronicle_npc_awarded; // GD
 static uint8_t g_last_sub_count[rivals::kMaxPlayers] = {}; // GD-12: track subjugated count transitions
 static double g_sub_reached_at[rivals::kMaxPlayers] = {1e18, 1e18, 1e18, 1e18}; // GD-12: fair tie-break timestamp
 static std::map<std::pair<uint8_t, uint32_t>, double> g_last_prot_alert; // GD-57: throttled alert per (ally, npc_pol)
-struct RecentPvpTarget {
-    void* c = nullptr;
-    uint32_t serial = 0;
-    uint8_t att = 0;
-    uint8_t vic = 0;
-    double at = 0.0;
-};
 static std::vector<RecentPvpTarget> g_recent_pvp_targets; // GD-33: track recently PvP-hit villagers for kill detection
 static double g_last_pvp_kill_at[rivals::kMaxPlayers][rivals::kMaxPlayers] = {
     {-1e9, -1e9, -1e9, -1e9},
@@ -506,26 +499,6 @@ static std::vector<SavedCitizenKey> g_saved_citizen_keys;
 // Away-play preservation while host is temporarily in an editor (kEdit/kEditor/kLoad, BUG-1681):
 // queue guest SellTool / BuyMember / FoodDelta / Gift / RaidFood / DraftPick / StageRaceEnd / NpcInfluence ops on host
 // and preserve guest local food delta across host absence.
-enum class AwayKind : uint8_t {
-    Custom = 0,
-    Gift = 1,
-    RaidFood = 2,
-    DraftPick = 3,
-    StageRaceEnd = 4,
-    NpcInfluenceSync = 5,
-};
-struct AwayOp {
-    AwayKind kind = AwayKind::Custom;
-    uint8_t from = 0;
-    uint8_t to = 0;
-    CustomOp op = CustomOp::FoodDelta;
-    GiftKind gift_kind = GiftKind::Food;
-    uint8_t inf_action = 0;
-    int32_t value = 0;
-    uint32_t u32_arg = 0;
-    uint32_t world = 0;
-    double at = 0.0;
-};
 static std::vector<AwayOp> g_away_ops;
 static GuestAwayFoodState g_guest_away_food;
 static double g_guest_away_food_hold_until = -100.0;
@@ -658,25 +631,31 @@ static void note_pvp_target_hit(void* victim, uint8_t att, uint8_t vic, double n
     g_recent_pvp_targets.push_back({victim, ser, att, vic, now});
 }
 
+static void poll_pvp_kills(double now)
+{
+    settle_pvp_targets(g_recent_pvp_targets, g_last_pvp_kill_at, now,
+                       [](const RecentPvpTarget& hit) {
+                           return game::alive(game::LiveRef{hit.c, hit.serial, kCitizenNoun});
+                       },
+                       [](void* citizen) { return game::is_dead(citizen) || game::health(citizen) <= 0.0f; });
+}
+
+static void clear_slot_activity(uint8_t pid)
+{
+    drop_slot_targets(pid, g_away_ops, g_recent_pvp_targets);
+    g_away_food_budget.clear_player(pid);
+    std::erase_if(g_last_prot_alert, [pid](const auto& alert) { return alert.first.first == pid; });
+    for (int k = 0; k < rivals::kMaxPlayers; k++) {
+        g_last_pvp_kill_at[pid][k] = -1e9;
+        g_last_pvp_kill_at[k][pid] = -1e9;
+    }
+}
+
 static bool has_recent_pvp_kill(uint8_t att, uint8_t vic, double now)
 {
     if (!rivals::valid_player(att) || !rivals::valid_player(vic) || att == vic)
         return false;
-    for (auto it = g_recent_pvp_targets.begin(); it != g_recent_pvp_targets.end();) {
-        if (now - it->at > 30.0) {
-            it = g_recent_pvp_targets.erase(it);
-            continue;
-        }
-        bool alive = game::alive(game::LiveRef{it->c, it->serial, kCitizenNoun});
-        bool dead = !alive || game::is_dead(it->c) || game::health(it->c) <= 0.0f;
-        if (dead) {
-            if (rivals::valid_player(it->att) && rivals::valid_player(it->vic))
-                g_last_pvp_kill_at[it->att][it->vic] = now;
-            it = g_recent_pvp_targets.erase(it);
-            continue;
-        }
-        ++it;
-    }
+    poll_pvp_kills(now);
     return (now - g_last_pvp_kill_at[att][vic]) <= 30.0;
 }
 
@@ -3489,10 +3468,7 @@ static void host_ensure_assignments(double now)
             g_last_raid_at[pid] = -100.0;
             g_last_sub_count[pid] = 0;
             g_sub_reached_at[pid] = 1e18;
-            for (int k = 0; k < rivals::kMaxPlayers; k++) {
-                g_last_pvp_kill_at[pid][k] = -1e9;
-                g_last_pvp_kill_at[k][pid] = -1e9;
-            }
+            clear_slot_activity(pid);
             changed = true;
         }
         if (ot.ptr && tribe_alive(ot.ptr, ot.serial) && !tribe_conquered(ot.ptr) && tribe_has_live_hut(ot.ptr)) {
@@ -4363,20 +4339,8 @@ LIFECYCLE_HOOK("tribe_rivals.leave", lifecycle::kPlayerLeave, -5,
                    g_last_raid_at[c.player] = -100.0;
                    g_last_sub_count[c.player] = 0;
                    g_sub_reached_at[c.player] = 1e18;
-                   for (int k = 0; k < rivals::kMaxPlayers; k++) {
-                       g_last_pvp_kill_at[c.player][k] = -1e9;
-                       g_last_pvp_kill_at[k][c.player] = -1e9;
-                   }
-                   for (auto it = g_last_prot_alert.begin(); it != g_last_prot_alert.end();) {
-                       if (it->first.first == c.player)
-                           it = g_last_prot_alert.erase(it);
-                       else
-                           ++it;
-                   }
+                   clear_slot_activity(c.player);
                    g_last_assign_tx = 0.0;
-                   g_away_ops.erase(std::remove_if(g_away_ops.begin(), g_away_ops.end(),
-                                                   [&](const AwayOp& op) { return op.from == c.player; }),
-                                    g_away_ops.end());
                },
                false);
 
@@ -4439,6 +4403,9 @@ void tick(double now)
         // BUG-1851: Gate tribe formation, species swaps, and pack-pet spawns on !cinematic + stage settle,
         // and dispatch all D3D9/Simulator mutations outside Present() via H->run_outside_frame().
         if (settled) {
+            // Observe deaths while the body is still listed, even if nobody raids immediately.
+            if (!g_recent_pvp_targets.empty())
+                poll_pvp_kills(now);
             queue_host_ensure_assignments(now);
             queue_host_spawn_pack_pets(now);
         }

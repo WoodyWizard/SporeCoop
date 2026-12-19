@@ -1338,6 +1338,31 @@ int main()
             CHECK(lim.try_grant("host_new", 0xA1, NpcRel::Friendly, 15, 400.0) == 0); // preserved cap
         }
 
+        // BUG-1927: Despawn, serial reuse and timeout must never count as a villager kill.
+        {
+            int body = 0, living = 0, reads = 0;
+            double kills[rivals::kMaxPlayers][rivals::kMaxPlayers] = {};
+            std::vector<RecentPvpTarget> hits{{&body, 1, 0, 1, 95}, {nullptr, 2, 0, 2, 95},
+                                              {&body, 2, 1, 2, 50}, {&body, 2, 2, 1, 95},
+                                              {&living, 2, 3, 1, 95}};
+            settle_pvp_targets(hits, kills, 100,
+                               [](const RecentPvpTarget& hit) { return hit.c && hit.serial == 2; },
+                               [&](void* target) { ++reads; return target == &body; });
+            CHECK(reads == 2 && hits.size() == 1 && hits[0].c == &living);
+            CHECK(kills[0][1] == 0 && kills[0][2] == 0 && kills[1][2] == 0 && kills[2][1] == 100);
+        }
+
+        // BUG-1928: Clear pending operations on both sides of a departing player's slot.
+        {
+            std::vector<RecentPvpTarget> hits{{nullptr, 1, 0, 2}, {nullptr, 2, 2, 3}, {nullptr, 3, 1, 3}};
+            std::vector<AwayOp> ops{{AwayKind::Gift, 1, 2}, {AwayKind::Gift, 2, 3}, {AwayKind::RaidFood, 0, 2},
+                                    {AwayKind::Custom, 1, 0}, {AwayKind::NpcInfluenceSync, 1, 2}};
+            ops.back().inf_action = (uint8_t)rivals::InfluenceAction::TurnAgainst;
+            drop_slot_targets(2, ops, hits);
+            CHECK(ops.size() == 1 && ops.front().kind == AwayKind::Custom);
+            CHECK(hits.size() == 1 && hits.front().att == 1 && hits.front().vic == 3);
+        }
+
         // GD-33: War food raid 20s cooldown & >= 2 nearby attackers or recent villager kill
         {
             CHECK(!can_trigger_war_food_raid(100.0, 50.0, 1, false));  // 1 attacker, no kill -> blocked

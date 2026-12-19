@@ -1864,6 +1864,67 @@ struct NpcInfluenceLimiter {
     }
 };
 
+struct RecentPvpTarget {
+    void* c = nullptr;
+    uint32_t serial = 0;
+    uint8_t att = 0;
+    uint8_t vic = 0;
+    double at = 0.0;
+};
+
+// BUG-1927: An object disappearing from the list is not evidence of a kill.
+// Only read the original villager after its noun and serial have been checked.
+template <typename IsCurrent, typename IsDead>
+inline void settle_pvp_targets(std::vector<RecentPvpTarget>& targets,
+                               double (&kill_at)[rivals::kMaxPlayers][rivals::kMaxPlayers], double now,
+                               IsCurrent current, IsDead dead)
+{
+    std::erase_if(targets, [&](const RecentPvpTarget& hit) {
+        if (now - hit.at > 30.0 || !current(hit))
+            return true;
+        if (!dead(hit.c))
+            return false;
+        if (rivals::valid_player(hit.att) && rivals::valid_player(hit.vic))
+            kill_at[hit.att][hit.vic] = now;
+        return true;
+    });
+}
+
+enum class AwayKind : uint8_t {
+    Custom = 0,
+    Gift = 1,
+    RaidFood = 2,
+    DraftPick = 3,
+    StageRaceEnd = 4,
+    NpcInfluenceSync = 5,
+};
+struct AwayOp {
+    AwayKind kind = AwayKind::Custom;
+    uint8_t from = 0;
+    uint8_t to = 0;
+    CustomOp op = CustomOp::FoodDelta;
+    GiftKind gift_kind = GiftKind::Food;
+    uint8_t inf_action = 0;
+    int32_t value = 0;
+    uint32_t u32_arg = 0;
+    uint32_t world = 0;
+    double at = 0.0;
+};
+
+// BUG-1928: A player can be the recipient of a deferred operation as well as the sender.
+inline void drop_slot_targets(uint8_t pid, std::vector<AwayOp>& ops, std::vector<RecentPvpTarget>& targets)
+{
+    std::erase_if(ops, [pid](const AwayOp& op) {
+        if (op.from == pid)
+            return true;
+        bool targets_player = op.kind == AwayKind::Gift || op.kind == AwayKind::RaidFood ||
+                              (op.kind == AwayKind::NpcInfluenceSync &&
+                               op.inf_action == (uint8_t)rivals::InfluenceAction::TurnAgainst);
+        return targets_player && op.to == pid;
+    });
+    std::erase_if(targets, [pid](const RecentPvpTarget& hit) { return hit.att == pid || hit.vic == pid; });
+}
+
 // GD-33: War hut food raid cooldown (20s) + require >= 2 nearby live attackers OR a recent villager kill.
 constexpr double kWarFoodRaidCooldownSec = 20.0;
 constexpr int kWarFoodRaidMinAttackers = 2;
