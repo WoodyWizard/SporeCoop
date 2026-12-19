@@ -46,6 +46,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r);
 void on_session_end();
 // the own ship is disabled (no shooting)
 bool disabled();
+uint32_t active_planet_id_now(); // the active planet in system or planet view, 0 if unavailable
 int disable_cooldown_seconds(); // GD-69: remaining seconds on local Space ship disable rescue cooldown (0 if ready)
 // a hit on the own ship (squadron's TakeDamage hook): the damage to apply
 float filter_own_damage(void* ufo, float dmg, int type);

@@ -2549,7 +2549,6 @@ static void note_terra(int which, void* planet, float d)
     g_terra_rec_place = place; // BUG-0883
     g_terra_rec_until = H->time_seconds() + 30;
 }
-static uint32_t active_planet_id_now();
 
 // GD-21 (BUG-1815): Determine planet ownership & enforce Rivals War + protected homeworld gates.
 static bool local_owns_planet(uint32_t pid)
@@ -3285,7 +3284,6 @@ static uintptr_t a_DestroyCity;
 static bool g_applying_combat = false;
 CALL_GUARD("spacecoop.applying_combat", g_applying_combat);
 [[maybe_unused]] static uint32_t g_wc_tx, g_wc_rx;
-static uint32_t active_planet_id_now();
 
 static int SK_THISCALL h_CombatantDamage(void* combat, float dmg, uint32_t pol, int type, const float* dir,
                                          void* attacker)
@@ -3791,7 +3789,7 @@ static void* active_high_lod()
     return (sg && skg::readable(sg, 0x58)) ? F<void*>(sg, 0x54) : nullptr;
 }
 
-static uint32_t active_planet_id_now()
+uint32_t active_planet_id_now()
 {
     void* rec = active_planet_record();
     return (rec && skg::readable(rec, 0x188)) ? F<uint32_t>(rec, 0x184) : 0u;

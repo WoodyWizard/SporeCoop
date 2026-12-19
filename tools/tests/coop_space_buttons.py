@@ -3,6 +3,7 @@
 import re
 import time
 
+from coop_space_map import place
 from coop_space_trade import sp, wait
 from coop_space_trade_restore import cargos
 from twoinst import Checks, start
@@ -37,7 +38,10 @@ def main():
     print('  ally:', sp(host, 'rivalry ally 1'))
     time.sleep(1)
     print('  accept:', sp(guest, 'rivalry accept 0'))
-    allied = lambda: '1=ally' in sp(host, 'rivalry') and '0=ally' in sp(guest, 'rivalry')
+
+    def allied():
+        return '1=ally' in sp(host, 'rivalry') and '0=ally' in sp(guest, 'rivalry')
+
     ck(wait(allied), 'both show an alliance')
     print('  stock:', sp(guest, 'trade spice 0 10'), sp(guest, 'trade spice 1 10'))
     ck(wait(lambda: re.search(r' \| Offer \d+', sp(guest, 'rows'))), 'guest has a trade offer')
@@ -51,6 +55,18 @@ def main():
     ck('replayed' in sp(guest, 'press replay'), 'click the old Offer button')
     ck(bool(before) and cargos(guest) == before, 'an old offer cannot become an instant sale')
     ck(press(guest, ' buys ', 'Sell ') and cargos(guest) != before, 'a fresh sale takes spice')
+    # A second colony in the same system makes the ship's active planet the wrong landing target.
+    other = re.search(r'colonized ([0-9A-F]+)', sp(host, 'allies colonize'))
+    ck(other and other[1] != place(host)[2], f'the host has another colony in this system: {other}')
+    if other:
+        print('  armada:', sp(host, 'contracts offer armada 0x' + other[1]))
+        sp(host, 'contracts accept')
+        ck(wait(lambda: 'state=offered' in sp(guest, 'contracts'), 5), 'the guest sees the armada offer')
+        sp(guest, 'contracts accept')
+        ck(wait(lambda: 'state=active' in sp(host, 'contracts'), 5), 'the armada starts')
+        armada = [line for line in sp(host, 'rows').splitlines() if 'Armada at ' in line]
+        ck(bool(armada) and ' | Land' not in armada[0], f'no Land on the wrong planet: {armada}')
+        sp(host, 'contracts cancel')
     ck.faults(host=host, guest=guest)
     return ck.result()
 

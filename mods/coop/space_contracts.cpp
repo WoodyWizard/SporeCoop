@@ -1776,6 +1776,11 @@ LIFECYCLE_HOOK(
 // lifecycle-exempt: a Space feature (space_ext.h), run by spaceext::session_end_all from the spacecoop.session hook
 void on_session_end() { reset_state(); }
 
+static bool g_contract_button_fix = true;
+COOP_FIX("space.contract_button", "BUG-1951", g_contract_button_fix, "space: bind contract actions to the contract on screen");
+static bool g_armada_land_fix = true;
+COOP_FIX("space.armada_land", "BUG-1954", g_armada_land_fix, "space: offer Armada Land only at the contract colony");
+
 std::vector<spaceext::Row> rows()
 {
     std::vector<spaceext::Row> v;
@@ -1785,16 +1790,27 @@ std::vector<spaceext::Row> rows()
     uint8_t me = spaceext::my_id();
     bool in = g.has(me);
     uint32_t here = star_of(my_place());
+    // F9 sends a copy of the action outside the frame. Never apply it to a replacement offer.
+    auto current = [id = g.id, epoch = spaceext::world_epoch()] {
+        return !g_contract_button_fix || (spaceext::in_space() && connected() && spaceext::world_epoch() == epoch &&
+                                          g.id == id && (g.state == S_OFFERED || g.state == S_ACTIVE));
+    };
     auto jump_row = [&](spaceext::Row& r, uint32_t star) {
         if (star && star != here) {
             r.button = tr("Jump there", "Прыгнуть");
-            r.on_click = [star] { jump_to(star); };
+            r.on_click = [current, star] {
+                if (current())
+                    jump_to(star);
+            };
         }
     };
     auto accept_row = [&](spaceext::Row& r) {
         if (!in && spacelogic::contract_accept_allowed(g.state, S_OFFERED)) {
             r.button = tr("Accept", "Принять");
-            r.on_click = [] { accept_mine(); };
+            r.on_click = [current] {
+                if (current())
+                    accept_mine();
+            };
         }
     };
     char b[200];
@@ -1838,11 +1854,16 @@ std::vector<spaceext::Row> rows()
                      g.wave, g.waves, (int)g.needed);
         r1.text = tr("Armada at ", "Армада у ") + planet_name(g.targets[0].planet) + b + mmss(g.deadline - t);
         jump_row(r1, s);
-        // in the colony's system view: land on the active planet (the travel picks the own colony first)
+        // Native Land uses the currently selected planet, which can change after the row was drawn.
+        auto at_colony = [planet = g.targets[0].planet] {
+            return !g_armada_land_fix || (planet && spacecoop::active_planet_id_now() == planet);
+        };
         int ctx = a_Context ? cdecl_call<int>(a_Context) : -1;
-        if (in && here == s && ctx == 1) {
+        if (in && here == s && ctx == 1 && at_colony()) {
             r1.button = tr("Land", "Сесть");
-            r1.on_click = [] {
+            r1.on_click = [current, at_colony] {
+                if (!current() || !at_colony() || (g_contract_button_fix && (g.state != S_ACTIVE || !g.has(spaceext::my_id()))))
+                    return;
                 std::string e = spacecoop::debug({"land"});
                 if (e != "landing")
                     say(tr("Can't land: ", "Посадка невозможна: ") + e);
