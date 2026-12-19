@@ -182,6 +182,8 @@ COOP_FIX("trade.offer_answer", "BUG-1491", g_offer_answer_fix,
 static uint32_t g_offers_declined_full, g_cancel_unknown, g_offers_unanswered;
 static size_t g_offer_limit = kMaxOffers; // tests (BUG-1491): `coop.space trade offerlimit <n>`
 static double g_offer_life = kOfferLife;  // tests (BUG-1485): `coop.space trade offerlife <s>` (both games of a test)
+static bool g_rank_refund_fix = true;
+COOP_FIX("trade.rank_refund", "BUG-1930", g_rank_refund_fix, "space: return a declined tool to its original owner regardless of rank");
 static bool g_offer_alliance_fix = true;
 COOP_FIX("trade.offer_alliance", "BUG-1920", g_offer_alliance_fix, "space: end open spice offers when the alliance ends");
 static uint32_t g_kept_at_end;
@@ -490,11 +492,11 @@ static void set_charges(void* t, int want)
 // add n charges of the tool `key`: onto the same tool (clamped at its maximum) or a new tool
 // (AddItemByKey: as a mission reward, with the "new tool" event; then exactly n charges). Returns
 // how many were kept; a tool the game refuses (an upgrade of a tool we lack) keeps none.
-static int add_charges(const Key& key, int n, bool& is_new)
+// The caller checks eligibility for incoming gifts. A refund uses the original local Out record.
+static int add_charges(const Key& key, int n)
 {
-    is_new = false;
     void* inv = inventory();
-    if (!inv || n <= 0 || !a_AddAmmo || gift_denied(key.v[0], true))
+    if (!inv || n <= 0 || !a_AddAmmo)
         return 0;
     void* t = as_tool(vcall<void*>(inv, 0x68 / 4, key.v)); // GetTool
     if (t) {
@@ -518,7 +520,6 @@ static int add_charges(const Key& key, int n, bool& is_new)
         refresh_palettes();
         return 0;
     }
-    is_new = true;
     set_charges(t, std::min(n, std::max(1, F<int>(t, kMaxAmmo))));
     refresh_palettes();
     return F<int>(t, kAmmo);
@@ -759,7 +760,8 @@ static void refund(const Out& o, int n, const std::string& why)
 }
 static void pay_now(const Out& o, int n, const std::string& why)
 {
-    bool ok = o.kind == K_TOOL ? [&] { bool is_new; return add_charges(o.key, n, is_new) > 0; }() : add_spice(o.key, n);
+    bool ok = o.kind == K_TOOL ? (g_rank_refund_fix || !gift_denied(o.key.v[0], true)) && add_charges(o.key, n) == n
+                               : add_spice(o.key, n);
     g_refunds++;
     spaceext::notice(std::to_string(n) + " x " + o.name + spaceext::tr(" came back", " вернулось") +
                      (why.empty() ? "" : " (" + why + ")") +
@@ -1055,8 +1057,7 @@ static void handle(uint8_t kind, uint8_t origin, net::Reader& r, bool stale_deli
             break;
         }
         bool denied_rank = gift_denied(k.v[0], true);
-        bool is_new = false;
-        int got = (!denied_rank && spaceext::in_space()) ? add_charges(k, n, is_new) : 0;
+        int got = (!denied_rank && spaceext::in_space()) ? add_charges(k, n) : 0;
         g_gifts_got++;
         g_charges_got += got;
         if (g_hold == 2)

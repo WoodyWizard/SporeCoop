@@ -1135,6 +1135,7 @@ add('space_diplo_mirror', P + 'coop_space_diplo_mirror.py', warm=True, minutes=3
 add('space_diplo_away', P + 'coop_space_diplo_away.py', minutes=4)  # a guest's diplomacy while the host is out of Space is kept (BUG-0544; SPORE_FIX_OFF=diplomacy.keep_away fails)
 add('space_trade', P + 'coop_space_trade.py', warm=True, minutes=4, fixture='space')  # tool gifts and spice sales by real clicks (space_trade.cpp)
 add('space_trade_war', P + 'coop_space_trade_war.py', minutes=3, fixture='space')
+add('space_trade_rank', P + 'coop_space_trade_rank.py', minutes=3, fixture='space')
 add('space_trade_refund', P + 'coop_space_trade_refund.py', warm=True, minutes=3, fixture='space')  # gifts that come back outside Space are owed, not lost (BUG-0058)
 add('space_trade_end', P + 'coop_space_trade_end.py', warm=True, minutes=3, fixture='space')  # a gift the partner has is not given back when the session ends (BUG-0542; SPORE_FIX_OFF=trade.delivered fails)
 add('space_sale_end', P + 'coop_space_sale_end.py', warm=True, minutes=4, fixture='space')  # a sale that arrived is paid when the seller was out of Space at the session end (BUG-0832; SPORE_FIX_OFF=trade.sale_owed fails)
