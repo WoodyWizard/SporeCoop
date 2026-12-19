@@ -5424,6 +5424,7 @@ COOP_FIX("tribe.rescue_max", "BUG-1052", g_fix_rescue_max, "tribe: a chief saved
 uint32_t g_pincer_hits, g_aura_hits, g_chief_rescues, g_duet_ticks, g_heals, g_epics, g_epic_kills;
 void* g_epic;
 static uint32_t g_epic_serial; // BUG-0951
+static uint32_t g_epic_herd_serial; // BUG-1926: a herd address can be reused independently of its animal
 void* g_epic_herd; // the herd g_epic lives in (ours: quieted when the epic is gone)
 static std::unordered_set<uint8_t> g_epic_hitters;
 static std::map<uint8_t, float> g_epic_player_dmg; // GD-34: player id -> real damage dealt to g_epic
@@ -5445,7 +5446,8 @@ static SpecRelGet_t o_SpecRelGet;
 static int SK_THISCALL h_SpecRelGet(void* mgr, const void* key, void* a, void* b)
 {
     skg::ReadRegionScope readable_scope(gamefixes::readable_cache_enabled()); // BUG-1821: cheap nested cache reuse
-    if (g_fix_epic_hostile && g_epic && game::mode_id() == modes::kTribe && (a == g_epic || b == g_epic))
+    if (g_fix_epic_hostile && g_epic && game::mode_id() == modes::kTribe && (a == g_epic || b == g_epic) &&
+        epic_listed())
         return 5; // hostile: the co-op epic is always hostile to the player tribe (BUG-1542)
     int cr_rel = 0;
     if (creature_rivals::override_relationship(a, b, cr_rel))
@@ -5776,7 +5778,7 @@ static int SK_THISCALL h_CitizenTD(void* comb, float dmg, uint32_t pol, int type
             Side as = !ac ? Side::Other : att_is_player ? Side::Player : Side::Npc;
             float raw_dmg = dmg;
             dmg = party::hit(dmg, vs, as);
-            bool epic_att = ac && (ac == g_epic || (!ah && is_epic_animal(ac)));
+            bool epic_att = ac && ((ac == g_epic && epic_listed()) || (!ah && is_epic_animal(ac)));
             dmg = tribe_logic::cap_epic_party_damage(raw_dmg, dmg, epic_att && vs == Side::Player && as == Side::Npc);
         }
         if (!tribe_rivals::active() && ao < 0xFE && vt && vt != pt) { // our member hits another tribe
@@ -7368,33 +7370,15 @@ static void* epic_herd_find(void* prof)
     return q.found;
 }
 
-static bool herd_listed(void* h)
-{
-    struct Q {
-        void* want;
-        bool found = false;
-    } q{h};
-    if (!h)
-        return false;
-    game::for_each_object(
-        [](void* o, uint32_t noun, void* u) {
-            auto* q = (Q*)u;
-            if (o == q->want && noun == game::kHerdNoun)
-                q->found = true;
-            return !q->found;
-        },
-        &q);
-    return q.found;
-}
-
 // the epic is gone (killed, removed before a save, the session ended): its herd spawns nothing.
 // Target size 0 holds; the game enables the herd again after its member died (lane 7: disabled at
 // the kill, enabled again within seconds; a disable later stayed), so `enabled` is best effort.
 static void epic_herd_release()
 {
-    if (g_fix_epic_herd && g_epic_herd && herd_listed(g_epic_herd))
+    if (g_fix_epic_herd && game::alive({g_epic_herd, g_epic_herd_serial, game::kHerdNoun}))
         game::herd_quiet(g_epic_herd);
     g_epic_herd = nullptr;
+    g_epic_herd_serial = 0;
 }
 
 // epic: a giant of a species on the planet comes to the village (host)
@@ -7642,6 +7626,7 @@ bool spawn_epic()
     g_epic = c;
     g_epic_serial = game::object_serial(c); // BUG-0951
     g_epic_herd = herd;
+    g_epic_herd_serial = game::object_serial(herd);
     g_epic_hitters.clear();
     g_epic_player_dmg.clear();
     float cur_hp = std::max(0.0f, game::health(c));
@@ -7678,25 +7663,11 @@ static void flush_epic_damage(bool dead_now)
         g_epic_last_hp = cur_hp;
 }
 
-// the epic is still an animal of the game's object list (BUG-0171: object_alive reads the
-// creature's own memory and cannot tell a freed one; g_epic is a raw pointer kept for minutes)
+// BUG-1926: Save, teardown and damage callbacks can run before the next epic tick.
+// Never destroy or credit a new object that happens to occupy the same address.
 bool epic_listed()
 {
-    struct Q {
-        void* want;
-        bool found = false;
-    } q{g_epic};
-    if (!g_epic)
-        return false;
-    game::for_each_object(
-        [](void* o, uint32_t noun, void* u) {
-            auto* q = (Q*)u;
-            if (o == q->want)
-                q->found = true;
-            return !q->found;
-        },
-        &q);
-    return q.found;
+    return game::alive({g_epic, g_epic_serial, 0x18EB45Eu});
 }
 
 static void epic_tick(double now)
@@ -7841,6 +7812,7 @@ static bool restore_stashed_epic(const StashedEpic& st)
     g_epic = c;
     g_epic_serial = game::object_serial(c);
     g_epic_herd = herd;
+    g_epic_herd_serial = game::object_serial(herd);
     g_epic_hitters = st.hitters;
     g_epic_player_dmg = st.player_dmg;
     g_epic_max_hp = mh;
@@ -7909,7 +7881,7 @@ static void epic_stash_tick(double now)
 // the epic's hitters (animals go through the game's creature damage filter)
 void note_animal_hit(void* animal, void* attacker_creature)
 {
-    if (!animal || animal != g_epic)
+    if (!animal || animal != g_epic || !epic_listed())
         return;
     flush_epic_damage(false);
     HEntry* ah = hm_of(attacker_creature);
@@ -9414,6 +9386,7 @@ static void forget_world_tables()
     }
     g_epic = nullptr;
     g_epic_herd = nullptr;
+    g_epic_herd_serial = 0;
     g_epic_hitters.clear();
     g_epic_player_dmg.clear();
     g_epic_max_hp = 0.0f;
