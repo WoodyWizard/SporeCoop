@@ -4585,9 +4585,32 @@ static bool mat_of(void* o, void* t)
         }
     return false;
 }
+// BUG-1935: the spatial scale is serialized. A shared world can bind a
+// different citizen as chief, leaving the old bonus on an ordinary adult.
+static bool g_chief_save_fix = true;
+COOP_FIX("tribe.chief_save", "BUG-1935", g_chief_save_fix, "tribe: keep co-op chief size bonuses out of saves");
+struct SavedChief {
+    game::LiveRef ref;
+    float scale;
+};
+static std::vector<SavedChief> g_saved_chiefs;
+
 static void save_start()
 {
     g_strip_now.clear();
+    g_saved_chiefs.clear();
+    if (g_chief_save_fix && !g_chief_scale.empty() && game::mode_id() == modes::kTribe) {
+        for (const auto& [c, state] : g_chief_scale) {
+            game::LiveRef ref{c, state.serial, kMemberNoun};
+            if (!game::alive(ref))
+                continue;
+            const float scale = game::scale(c);
+            if (!std::isfinite(scale) || scale <= 0.f || !std::isfinite(state.base))
+                continue;
+            g_saved_chiefs.push_back({ref, scale});
+            vcall<void>((uint8_t*)c + 0xC0, 0x40 / 4, state.base);
+        }
+    }
     if (!is_guest() || game::mode_id() != modes::kTribe)
         return;
     // BUG-1625: tribe::save_start runs before tribe_rivals::save_start restores perspective, so check the
@@ -4655,6 +4678,14 @@ static void save_start()
 }
 static void save_end()
 {
+    // Never reapply a bonus after a load, demotion or address reuse.
+    for (const auto& saved : g_saved_chiefs) {
+        auto it = g_chief_scale.find(saved.ref.p);
+        if (it != g_chief_scale.end() && it->second.serial == saved.ref.serial &&
+            game::mode_id() == modes::kTribe && game::alive(saved.ref))
+            vcall<void>((uint8_t*)saved.ref.p + 0xC0, 0x40 / 4, saved.scale);
+    }
+    g_saved_chiefs.clear();
     if (g_debug_save_kill && !g_took_t.empty()) { // tests: as if this frame's host state removed a taken mirror first
         g_debug_save_kill = false;
         for (auto& t : g_took_t) {
@@ -9380,6 +9411,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
 // (tribe.epic_herd) and runs whatever tribe.chiefs says (BUG-0214: one bug per switch)
 static void forget_world_tables()
 {
+    g_saved_chiefs.clear();
     ff_clear_orders(); // BUG-0899
     g_epic_blows.clear(); // BUG-0515 diagnostics: keys are animals of the world left
     g_healer_limiter.clear(); // GD-11
