@@ -84,10 +84,11 @@ def targets(con):
 def land_on(con, planet_hex, who):
     """system view: click the planet until it is the active one, fly close, land (the respawn's
     landing, coop.space land)"""
-    key = 'P' + planet_hex
     for attempt in range(8):
         t = targets(con)
-        if key not in t:
+        # BUG-1976: tech 5 targets (including mirror colonies) use C, other planets P.
+        key = next((kind + planet_hex for kind in 'CP' if kind + planet_hex in t), None)
+        if key is None:
             con.call('wheel 720 540 -4')  # zoom out to see the system
             time.sleep(1.5)
             continue
@@ -97,7 +98,7 @@ def land_on(con, planet_hex, who):
         if place(con)[2] == planet_hex:
             break
     else:
-        print(f'  {who}: could not pick planet {planet_hex}', flush=True)
+        print(f'  {who}: could not pick planet {planet_hex}, targets {sorted(t)}', sp(con, 'landcheck'), flush=True)
         return False
     # BUG-1902: proximity can precede the ship's arrival. Wait for the same checks as the game.
     def ready():
