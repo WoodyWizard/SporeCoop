@@ -140,8 +140,27 @@ static net::Vec3 pos_of(void* u)
     return {p[0], p[1], p[2]};
 }
 
+// BUG-1973: the game can replace a UFO at the same address between snapshots.
+// An address only locates a binding. Check the listed object's serial before using its id.
+static bool g_ship_identity_fix = true;
+COOP_FIX("fleet.ship_identity", "BUG-1973", g_ship_identity_fix,
+         "space: a replacement UFO cannot inherit an NPC ship's id, hits or mirror");
+struct ShipTag {
+    uint16_t id;
+    uint32_t serial;
+};
+using ShipIndex = std::unordered_map<void*, ShipTag>;
+static uint16_t ship_id(const ShipIndex& ships, void* u)
+{
+    auto it = ships.find(u);
+    if (it == ships.end() ||
+        (g_ship_identity_fix && (!game::ufo_listed(u) || game::object_serial(u) != it->second.serial)))
+        return 0;
+    return it->second.id;
+}
+
 // ---------------- host ----------------
-static std::unordered_map<void*, uint16_t> g_hid;
+static ShipIndex g_hid;
 static std::unordered_map<uint16_t, void*> g_hid_rev;
 static uint16_t g_next_id = 1;
 static double g_last_send;
@@ -162,7 +181,18 @@ struct Mirror {
     uint32_t pol = 0xFFFFFFFFu; // the political id the host's game gives the ship
 };
 static std::unordered_map<uint16_t, Mirror> g_mirrors;
-static std::unordered_map<void*, uint16_t> g_mirror_of;
+static ShipIndex g_mirror_of;
+static uint16_t mirror_id(void* u) { return ship_id(g_mirror_of, u); }
+static uint16_t leader_id(void* u) { return ship_id(g_hid, u); }
+
+// A newer mirror may already own this address when an old snapshot is retired.
+static void forget_mirror(uint16_t id, void* u)
+{
+    auto it = g_mirror_of.find(u);
+    if (it != g_mirror_of.end() && it->second.id == id)
+        g_mirror_of.erase(it);
+}
+
 // fleet.chunk off only (BUG-0037's test twin): the cycle being received and the ids it named
 static std::unordered_set<uint16_t> g_cycle_ids;
 static uint16_t g_rx_cycle = 0xFFFF;
@@ -432,7 +462,7 @@ bool shot_is_cosmetic(void* att)
 {
     if (!in_space())
         return false;
-    if (g_shots_fix && att && is_guest() && g_mirror_of.count((uint8_t*)att - kCombat)) {
+    if (g_shots_fix && att && is_guest() && mirror_id((uint8_t*)att - kCombat)) {
         g_shot_hits_dropped++;
         return true;
     }
@@ -495,7 +525,7 @@ static float party_hit(void* u, void* att, float dmg)
 {
     if (!C.sess || !C.sess->connected() || g_applying || party::percent_now() == 100)
         return dmg;
-    if (is_guest() && (g_mirror_of.count(u) != 0 || (u == player_ufo() && att && g_mirror_of.count(att) != 0)))
+    if (is_guest() && (mirror_id(u) != 0 || (u == player_ufo() && att && mirror_id(att) != 0)))
         return dmg;
     void* me = player_ufo();
     auto side = [&](void* x) {
@@ -512,7 +542,7 @@ COOP_FIX("fleet.guest_escorts", "BUG-1645", g_escort_sync_fix,
 
 static bool is_own_posse(void* u)
 {
-    return u && g_keep_posse && skg::readable(u, kType + 4) && F<int>(u, kType) == 3 && !g_mirror_of.count(u) &&
+    return u && g_keep_posse && skg::readable(u, kType + 4) && F<int>(u, kType) == 3 && !mirror_id(u) &&
            !is_escort_mirror(u) && (!C.puppet_owner || C.puppet_owner(u) < 0) && !modes::space_retired(u);
 }
 
@@ -543,7 +573,7 @@ static int SK_THISCALL h_TakeDamage(void* combat, float dmg, uint32_t pol, int t
     }
     void* me = player_ufo();
     // BUG-1645: allow mirrored enemy shots to damage guest's local type==3 posse ships (they are simulated locally).
-    if (is_guest() && g_shots_fix && att && g_mirror_of.count(att) && !g_mirror_of.count(u) && u != me &&
+    if (is_guest() && g_shots_fix && att && mirror_id(att) && !mirror_id(u) && u != me &&
         !(g_escort_sync_fix && is_own_posse(u))) {
         g_shot_hits_dropped++; // BUG-0677: a mirror's copied shot hurts nothing here (before the rivalry relay)
         return 0;
@@ -553,21 +583,20 @@ static int SK_THISCALL h_TakeDamage(void* combat, float dmg, uint32_t pol, int t
     void* riv_att = att;
     if (!riv_att)
         riv_att = resolve_attacker_gamedata(attacker);
-    else if (g_mirror_of.count(riv_att) || (leads_fleet() && riv_att != me && g_hid.count(riv_att) && friendly(riv_att)))
+    else if (mirror_id(riv_att) || (leads_fleet() && riv_att != me && leader_id(riv_att) && friendly(riv_att)))
         riv_att = nullptr;
     if (rivalry::on_hit(u, riv_att, dmg, type, dir))
         return 0; // our hit on the ship of a player at war with us: its owner takes it (space_rivalry.cpp)
     if (is_guest()) {
-        auto it = g_mirror_of.find(u);
-        if (it != g_mirror_of.end()) { // a mirror is hit: our own shots and our escort fleet's shots count
+        if (uint16_t id = mirror_id(u)) { // a mirror is hit: our own shots and our escort fleet's shots count
             g_mirror_hits++;
             bool from_us = me && (att == me || (g_escort_sync_fix && is_own_posse(att)));
             if (from_us && type != 10) {
                 if (g_role == squadron_logic::FleetRole::Mirror && guest_led()) // BUG-1288: to the leader, through the host
-                    send_lead_hit(it->second, dmg, type, dir);
+                    send_lead_hit(id, dmg, type, dir);
                 else {
                     net::Writer w;
-                    w.u16(it->second);
+                    w.u16(id);
                     w.f32(dmg);
                     w.u32((uint32_t)type);
                     w.f32(dir ? dir[0] : 0); w.f32(dir ? dir[1] : 0); w.f32(dir ? dir[2] : 0);
@@ -577,9 +606,9 @@ static int SK_THISCALL h_TakeDamage(void* combat, float dmg, uint32_t pol, int t
             }
             return 0;
         }
-        if (u == me && att && g_mirror_of.count(att))
+        if (u == me && att && mirror_id(att))
             return 0; // the host decides when its ships hit us (MSG_UFO_DAMAGE)
-        if (g_shots_fix && att && g_mirror_of.count(att) && !(g_escort_sync_fix && is_own_posse(u))) {
+        if (g_shots_fix && att && mirror_id(att) && !(g_escort_sync_fix && is_own_posse(u))) {
             g_shot_hits_dropped++;
             return 0;
         }
@@ -597,8 +626,9 @@ static int SK_THISCALL h_TakeDamage(void* combat, float dmg, uint32_t pol, int t
             g_war_hits_out++; // BUG-1032: an escort's hit on a War player's puppet
         if (owner > 0 && att && C.puppet_owner(att) < 0 && att != me && !own) {
             // an NPC ship hit a guest's ship: the guest takes it on its own ship
-            auto it = g_hid.find(att);
-            uint16_t aid = it == g_hid.end() ? 0xFFFF : it->second;
+            uint16_t aid = leader_id(att);
+            if (!aid)
+                aid = 0xFFFF;
             if (!is_host())
                 send_lead_damage((uint8_t)owner, dmg, type, dir, aid); // BUG-1288: through the host
             else {
@@ -646,8 +676,8 @@ static void ship_fired(void* tool, void* u, const float* aim, int dp, int a5, vo
 {
     if (!g_shots_fix || !leads_fleet() || !in_space() || !aim) // BUG-1288: a guest leader's ships too
         return;
-    auto it = g_hid.find(u);
-    if (it == g_hid.end()) {
+    uint16_t id = leader_id(u);
+    if (!id) {
         g_shots_untracked++;
         return;
     }
@@ -662,11 +692,11 @@ static void ship_fired(void* tool, void* u, const float* aim, int dp, int a5, vo
     s.a5 = a5;
     if (target) {
         void* t = (uint8_t*)target - kLoco;
-        auto th = g_hid.find(t);
+        uint16_t tid = leader_id(t);
         int owner = t == player_ufo() ? (int)C.sess->my_id() : C.puppet_owner ? C.puppet_owner(t) : -1;
-        if (th != g_hid.end()) {
+        if (tid) {
             s.tkind = 1;
-            s.tid = th->second;
+            s.tid = tid;
             s.tpos = pos_of(t);
         } else if (owner >= 0) {
             s.tkind = 2;
@@ -679,8 +709,8 @@ static void ship_fired(void* tool, void* u, const float* aim, int dp, int a5, vo
             s.tkind = 4; // a target the guest cannot find: it does not fire this one (a beam needs its target, BUG-0534)
     }
     s.seen = H->time_seconds();
-    auto& e = g_ship_shots[it->second];
-    s.count = g_shot_count_fix ? ++g_shot_counts[it->second] : (uint8_t)(e.count + 1);
+    auto& e = g_ship_shots[id];
+    s.count = g_shot_count_fix ? ++g_shot_counts[id] : (uint8_t)(e.count + 1);
     e = s;
     g_shot_new = true;
     g_shots_seen++;
@@ -692,7 +722,7 @@ static FireTool_t o_FireTool;
 static int SK_THISCALL h_FireTool(void* mgr, void* tool, void* owner, const float* aim, int dp, int a5, void* target,
                                   int show)
 {
-    if (owner && is_guest() && in_space() && g_mirror_of.count((uint8_t*)owner - kLoco))
+    if (owner && is_guest() && in_space() && mirror_id((uint8_t*)owner - kLoco))
         return 0;
     if (owner && spacecoop::disabled() && (uint8_t*)owner - kLoco == player_ufo()) // a disabled ship can't shoot
         return 0;
@@ -868,7 +898,7 @@ static void ufo_save_start()
     void* me = player_ufo();
     for (void* u : ufos) {
         uint32_t ser = game::object_serial(u);
-        if (u != me && (g_mirror_of.count(u) || is_escort_mirror(u) || (ser && g_released_ufos.count(ser)) ||
+        if (u != me && (mirror_id(u) || is_escort_mirror(u) || (ser && g_released_ufos.count(ser)) ||
                         (C.puppet_owner && C.puppet_owner(u) >= 0) || modes::space_retired(u)))
             g_strip_ufos.insert(u);
     }
@@ -959,9 +989,10 @@ static void leader_tick(double now)
             ships.push_back(u);
     std::unordered_set<void*> alive(ships.begin(), ships.end());
     for (auto it = g_hid.begin(); it != g_hid.end();) {
-        if (!alive.count(it->first)) {
-            g_hid_rev.erase(it->second);
-            g_shot_counts.erase(it->second); // BUG-1046
+        if (!alive.count(it->first) ||
+            (g_ship_identity_fix && game::object_serial(it->first) != it->second.serial)) {
+            g_hid_rev.erase(it->second.id);
+            g_shot_counts.erase(it->second.id); // BUG-1046
             it = g_hid.erase(it);
         } else
             ++it;
@@ -971,7 +1002,7 @@ static void leader_tick(double now)
             uint16_t id = net::alloc_id(g_next_id, g_hid_rev); // BUG-0154: never a live id, never 0
             if (!id)
                 continue;
-            g_hid[u] = id;
+            g_hid[u] = {id, game::object_serial(u)};
             g_hid_rev[id] = u;
         }
     g_cycle++;
@@ -988,7 +1019,7 @@ static void leader_tick(double now)
             net::Vec3 p = pos_of(u);
             auto& q = F<float[4]>(u, kRot);
             auto* key = &F<uint32_t>(u, kModel);
-            w.u16(g_hid[u]);
+            w.u16(g_hid[u].id);
             w.u8((uint8_t)F<int>(u, kType));
             w.u32(F<uint32_t>(u, kPol));
             // tests (BUG-0323): `coop.fleet fakemodel 1` sends a model instance the guest has not got,
@@ -1060,6 +1091,15 @@ static bool live(void* u)
     return false;
 }
 
+static bool live_mirror(uint16_t id, void* u)
+{
+    return live(u) && (!g_ship_identity_fix || mirror_id(u) == id);
+}
+static bool live_leader_ship(uint16_t id, void* u)
+{
+    return live(u) && (!g_ship_identity_fix || leader_id(u) == id);
+}
+
 // BUG-0054: a ship handed to the game's TakeDamage as the attacker must still exist. The game frees
 // mirrors and puppets on every context switch; a hit message handled in the frame after that (the
 // messages run before squadron::tick drops the freed pointers) passed a freed object, which the
@@ -1098,7 +1138,7 @@ static bool local_model(uint32_t pol, int type, uint32_t* key)
 {
     void* best = nullptr;
     for (void* u : all_ufos()) {
-        if (u == player_ufo() || g_mirror_of.count(u) || F<uint32_t>(u, kPol) != pol)
+        if (u == player_ufo() || mirror_id(u) || F<uint32_t>(u, kPol) != pol)
             continue;
         const uint32_t* k = &F<uint32_t>(u, kModel);
         if (!(k[0] | k[1] | k[2]) || !creations::key_known({k[0], k[1], k[2]}))
@@ -1186,7 +1226,7 @@ static void release_shot(uint16_t id, const ShipShot& s)
 {
     auto m = g_mirrors.find(id);
     void* u = m == g_mirrors.end() ? nullptr : m->second.u;
-    if (!a_ToolMouseUp || !a_ToolMgrGet || !u || !live(u))
+    if (!a_ToolMouseUp || !a_ToolMgrGet || !u || !live_mirror(id, u))
         return;
     void* tool = weapon_in(u, s.slot);
     if (!tool || !F<uint8_t>(tool, 0x80)) // +0x80: firing (FireTool sets it, OnMouseUp clears it)
@@ -1202,7 +1242,7 @@ static void* shot_target(const ShipShot& s)
     if (s.tkind == 1) {
         auto m = g_mirrors.find(s.tid);
         void* t = m == g_mirrors.end() ? nullptr : m->second.u;
-        return t && live(t) && F<int>(t, kState) != 2 ? t : nullptr;
+        return t && live_mirror(s.tid, t) && F<int>(t, kState) != 2 ? t : nullptr;
     }
     if (s.tkind == 2) {
         void* t = C.sess && s.tid == C.sess->my_id() ? player_ufo() : C.puppet_of ? C.puppet_of((uint8_t)s.tid) : nullptr;
@@ -1251,7 +1291,7 @@ static void guest_fire(double now)
         s.tried = now;
         auto m = g_mirrors.find(id);
         void* u = m == g_mirrors.end() ? nullptr : m->second.u;
-        if (!u || !live(u) || F<int>(u, kState) == 2) {
+        if (!u || !live_mirror(id, u) || F<int>(u, kState) == 2) {
             g_shots_nomirror++;
             continue;
         }
@@ -1331,8 +1371,8 @@ static void guest_state(net::Reader& r, bool guest_led_body = false)
         m.est.update(p, now, sent);
         if (id == g_hold_mirror)
             continue; // tests: keep the freed pointer until the next MSG_UFO_DAMAGE
-        if (m.u && (!live(m.u) || F<int>(m.u, kState) == 2)) {
-            g_mirror_of.erase(m.u);
+        if (m.u && (!live_mirror(id, m.u) || F<int>(m.u, kState) == 2)) {
+            forget_mirror(id, m.u);
             m.u = nullptr;
         }
         if (!m.u) {
@@ -1432,7 +1472,7 @@ static void guest_state(net::Reader& r, bool guest_led_body = false)
             if (!u)
                 continue;
             m.u = u;
-            g_mirror_of[u] = id;
+            g_mirror_of[u] = {id, game::object_serial(u)};
             if (m.max_hp > 0.f)
                 F<float>(u, kMaxHp) = m.max_hp;
             float pp[3] = {p.x, p.y, p.z}, qq[4] = {q.x, q.y, q.z, q.w};
@@ -1448,10 +1488,13 @@ static void guest_state(net::Reader& r, bool guest_led_body = false)
         return;
     for (auto it = g_mirrors.begin(); it != g_mirrors.end();) {
         if (rx ? !g_rx.seen(it->first) : !g_cycle_ids.count(it->first)) {
-            if (it->second.u) {
-                g_mirror_of.erase(it->second.u);
-                destroy_mirror(it->second.u, true);
-                g_removed++;
+            if (void* u = it->second.u) {
+                bool ours = live_mirror(it->first, u);
+                forget_mirror(it->first, u);
+                if (ours) {
+                    destroy_mirror(u, true);
+                    g_removed++;
+                }
             }
             it = g_mirrors.erase(it);
         } else
@@ -1464,7 +1507,7 @@ static void guest_state(net::Reader& r, bool guest_led_body = false)
     // BUG-1645: while leader has 0 mirrored ships yet on our actively raided colony, never wipe our own raid pirates.
     bool protect_own_raid = g_mirrors.empty() && cur_planet != 0 && spaceallies::own_raid_active_on(cur_planet);
     for (void* u : all_ufos()) {
-        if (u == me || F<int>(u, kType) == 0 || g_mirror_of.count(u) || is_escort_mirror(u))
+        if (u == me || F<int>(u, kType) == 0 || mirror_id(u) || is_escort_mirror(u))
             continue;
         // the mod's player puppets (Defenders) stay; the game's own Defenders (an empire's system, a
         // colony's) go like the other NPC ships: the host's come as mirrors (BUG-0111: every type 6
@@ -1519,8 +1562,9 @@ static void release_all_mirrors_to_ai()
     g_released_ufo_epoch = spaceext::world_epoch();
     for (auto& [id, m] : g_mirrors)
         if (m.u) {
-            g_mirror_of.erase(m.u);
-            if (live(m.u)) {
+            bool ours = live_mirror(id, m.u);
+            forget_mirror(id, m.u);
+            if (ours) {
                 F<uint8_t>(m.u, kInvincible) = 0;
                 F<uint8_t>(m.u, kAtDest) = 0;
                 if (uint32_t ser = game::object_serial(m.u))
@@ -1543,8 +1587,8 @@ static void guest_tick(double now)
     for (auto& [id, m] : g_mirrors) {
         if (id == g_hold_mirror)
             continue; // tests: the one frame between the free and this tick, held open
-        if (m.u && !live(m.u)) { // freed by the game: spawned again with the next state
-            g_mirror_of.erase(m.u);
+        if (m.u && !live_mirror(id, m.u)) { // freed by the game: spawned again with the next state
+            forget_mirror(id, m.u);
             m.u = nullptr;
         }
         if (!m.u)
@@ -1583,8 +1627,10 @@ static void guest_tick(double now)
         } else { // we left the leader's place: drop the mirrors
             for (auto& [id, m] : g_mirrors)
                 if (m.u) {
-                    g_mirror_of.erase(m.u);
-                    destroy_mirror(m.u, false);
+                    bool ours = live_mirror(id, m.u);
+                    forget_mirror(id, m.u);
+                    if (ours)
+                        destroy_mirror(m.u, false);
                 }
             g_mirrors.clear();
         }
@@ -1667,7 +1713,7 @@ static void host_leads_tick(double now)
 static void drop_all_mirrors()
 {
     for (auto& [id, m] : g_mirrors)
-        if (m.u)
+        if (m.u && live_mirror(id, m.u))
             destroy_mirror(m.u, false);
     g_mirrors.clear();
     g_mirror_of.clear();
@@ -1786,7 +1832,7 @@ static void relay_escort_mirror_hit(void* u, void* att_ufo, void* attacker_comba
         return;
     void* me = player_ufo();
     uint32_t mine = a_PlayerEmpireID ? skg::cdecl_call<uint32_t>(a_PlayerEmpireID) : 0xFFFFFFFFu;
-    void* att_gd = att_ufo ? (g_mirror_of.count(att_ufo) ? nullptr : att_ufo) : resolve_attacker_gamedata(attacker_combat);
+    void* att_gd = att_ufo ? (mirror_id(att_ufo) ? nullptr : att_ufo) : resolve_attacker_gamedata(attacker_combat);
     bool from_me = att_gd && att_gd == me;
     bool from_own_emp = !from_me && att_gd && mine != 0xFFFFFFFFu && mine != 0 && skg::readable(att_gd, kPol + 4) &&
                         F<uint32_t>(att_gd, kPol) == mine;
@@ -2302,7 +2348,7 @@ void tick(double now)
 static void apply_hit(uint8_t from, uint16_t id, float dmg, int t, float dir[3])
 {
     auto it = g_hid_rev.find(id);
-    if (it == g_hid_rev.end() || !live(it->second) || F<int>(it->second, kState) == 2)
+    if (it == g_hid_rev.end() || !live_leader_ship(id, it->second) || F<int>(it->second, kState) == 2)
         return;
     bool war = war_with(from); // BUG-1032: a guest at War with the host (its shots at the escorts count)
     if (friendly(it->second) && !war) { // BUG-0420: a guest's shot at a ship of the players' own empire (an escort)
@@ -2346,6 +2392,10 @@ static void apply_damage(uint8_t leader, float dmg, int t, float dir[3], uint16_
         dir[0] = dir[1] = dir[2] = 0;
     auto it = g_mirrors.find(att);
     void* a = hit_attacker(it != g_mirrors.end() ? it->second.u : nullptr);
+    if (a && g_ship_identity_fix && mirror_id(a) != att) {
+        ++g_att_dropped;
+        a = nullptr;
+    }
     g_hold_mirror = 0xFFFF;
     // through the hook (g_applying: straight to the game after the own-ship filter): a lethal hit
     // next to a partner only disables the ship (spacecoop rescue). Calling the original here
@@ -2506,7 +2556,7 @@ static std::string status_ships();
 void on_session_end()
 {
     for (auto& [id, m] : g_mirrors)
-        if (m.u)
+        if (m.u && live_mirror(id, m.u))
             destroy_mirror(m.u, false);
     g_mirrors.clear();
     g_mirror_of.clear();
@@ -2745,10 +2795,8 @@ static void track_rows(double t, bool clock_ok)
         int owner = C.puppet_owner ? C.puppet_owner(u) : -1;
         if (owner >= 0)
             row('p', (uint16_t)owner, u);
-        else if (leads_fleet() && g_hid.count(u)) // (BUG-1288: a guest leader's ships too)
-            row('s', g_hid[u], u);
-        else if (is_guest() && g_mirror_of.count(u))
-            row('s', g_mirror_of[u], u);
+        else if (uint16_t id = leads_fleet() ? leader_id(u) : is_guest() ? mirror_id(u) : 0)
+            row('s', id, u);
     }
     while (g_track.size() > kTrackMax)
         g_track.pop_front();
@@ -2783,16 +2831,41 @@ std::string debug(const std::vector<std::string>& a)
     void* me = player_ufo();
     if (!me || !in_space())
         return "not in space";
+    // BUG-1973: simulate a recycled address by changing only the mod's cached serial.
+    // On the host, deliver a late shot before the next snapshot can retire the old id.
+    if (a.size() >= 2 && a[0] == "identity") {
+        uint16_t id = (uint16_t)atoi(a[1].c_str());
+        bool leader = leads_fleet();
+        auto& index = leader ? g_hid : g_mirror_of;
+        for (auto& [u, tag] : index) {
+            if (tag.id != id || !live(u) || ship_id(index, u) != id)
+                continue;
+            uint32_t serial = game::object_serial(u);
+            float hp = F<float>(u, kHp);
+            if (a.size() >= 3 && a[2] == "stale") {
+                tag.serial ^= 1;
+                if (leader && a.size() >= 4) {
+                    float dir[3] = {0, 0, 1};
+                    apply_hit((uint8_t)atoi(a[3].c_str()), id, 5.f, 0, dir);
+                }
+            }
+            char b[120];
+            snprintf(b, sizeof b, "serial=%u hp=%.2f after=%.2f", serial, hp,
+                     live(u) && game::object_serial(u) == serial ? F<float>(u, kHp) : -1.f);
+            return b;
+        }
+        return "no such ship";
+    }
     if (!a.empty() && a[0] == "list") {
         std::string out;
         char b[200];
         for (void* u : all_ufos()) {
             net::Vec3 p = pos_of(u);
-            int id = -1;
-            if (g_hid.count(u))
-                id = g_hid[u];
-            else if (g_mirror_of.count(u))
-                id = g_mirror_of[u];
+            int id = leader_id(u);
+            if (!id)
+                id = mirror_id(u);
+            if (!id)
+                id = -1;
             // (inv, model, puppet: BUG-0522's save test tells our ships from the game's by them)
             snprintf(b, sizeof b, "  ship #%d %p type=%d pol=%08X hp=%.0f/%.0f%s pos=(%.0f %.0f %.0f) inv=%d model=%08X%s\n",
                      id, u, F<int>(u, kType), F<uint32_t>(u, kPol), F<float>(u, kHp), F<float>(u, kMaxHp),
@@ -2812,7 +2885,7 @@ std::string debug(const std::vector<std::string>& a)
             auto it = g_hid_rev.find(id);
             t = it == g_hid_rev.end() ? nullptr : it->second;
         }
-        if (!t || !live(t))
+        if (!t || !(is_guest() && !guest_leader() ? live_mirror(id, t) : live_leader_ship(id, t)))
             return "no such ship";
         float dir[3] = {0, 0, 1};
         h_TakeDamage((uint8_t*)t + kCombat, (float)atof(a[2].c_str()), skg::cdecl_call<uint32_t>(a_PlayerEmpireID), 0,
@@ -2822,7 +2895,7 @@ std::string debug(const std::vector<std::string>& a)
     if (a.size() >= 2 && a[0] == "fire") { // tests (BUG-1046, host): ship #id fires its NPC weapon at our ship once
         auto it = g_hid_rev.find((uint16_t)atoi(a[1].c_str()));
         void* u = it == g_hid_rev.end() ? nullptr : it->second;
-        if (!leads_fleet() || !u || !live(u) || !me || !a_ToolMgrGet)
+        if (!leads_fleet() || !u || !live_leader_ship(it->first, u) || !me || !a_ToolMgrGet)
             return "no such ship (the place's leader only)";
         std::string have; // the slots with a weapon (0..5, 255: the combatant's)
         for (uint8_t sl : {(uint8_t)0, (uint8_t)1, (uint8_t)2, (uint8_t)3, (uint8_t)4, (uint8_t)5, (uint8_t)0xFF})
@@ -2861,7 +2934,7 @@ std::string debug(const std::vector<std::string>& a)
     if (a.size() >= 3 && a[0] == "hurt") { // host: ship #id hits player <p>'s puppet [with dmg]
         auto it = g_hid_rev.find((uint16_t)atoi(a[1].c_str()));
         void* pup = C.puppet_of ? C.puppet_of((uint8_t)atoi(a[2].c_str())) : nullptr;
-        if (it == g_hid_rev.end() || !pup || !live(it->second) || !live(pup))
+        if (it == g_hid_rev.end() || !pup || !live_leader_ship(it->first, it->second) || !live(pup))
             return "no such ship or puppet";
         float dir[3] = {0, 0, 1};
         h_TakeDamage((uint8_t*)pup + kCombat, a.size() > 3 ? (float)atof(a[3].c_str()) : 5.f,
@@ -2929,7 +3002,7 @@ std::string debug(const std::vector<std::string>& a)
     if (a.size() >= 2 && a[0] == "freemirror") { // tests (BUG-0054): free mirror #id as a context switch
         // does, and keep its pointer listed until the next MSG_UFO_DAMAGE (the one-frame window)
         auto it = g_mirrors.find((uint16_t)atoi(a[1].c_str()));
-        if (!is_guest() || it == g_mirrors.end() || !it->second.u || !live(it->second.u))
+        if (!is_guest() || it == g_mirrors.end() || !it->second.u || !live_mirror(it->first, it->second.u))
             return "no such mirror";
         g_hold_mirror = it->first;
         game::destroy_creature(it->second.u);
@@ -2945,7 +3018,8 @@ std::string debug(const std::vector<std::string>& a)
         return live(pup) ? "still listed" : "freed";
     }
     return "usage: coop.fleet list | spawn <type> [own] | fire <id> [slot] | shoot <id> <dmg> | hurt <ship id> <player> | hitfix 0|1 | "
-           "chunkfix 0|1 | keepposse 0|1 | drop <chunk> <n> | freemirror <id> | freepuppet <player>";
+           "chunkfix 0|1 | keepposse 0|1 | drop <chunk> <n> | freemirror <id> | freepuppet <player> | "
+           "identity <id> [stale [player]]";
 }
 
 std::vector<syncdbg::Entry> sync_entries()
@@ -2958,12 +3032,12 @@ std::vector<syncdbg::Entry> sync_entries()
     auto ufos = all_ufos();
     auto live = [&](void* x) { return std::find(ufos.begin(), ufos.end(), x) != ufos.end(); };
     if ((C.sess && C.sess->role() == net::Role::Host) || guest_leader()) { // BUG-1288: a guest leader's ships too
-        for (auto& [u, id] : g_hid)
-            if (live(u))
-                v.push_back({"s" + std::to_string(id), pos_of(u), rot(u)});
+        for (auto& [u, tag] : g_hid)
+            if (live(u) && leader_id(u) == tag.id)
+                v.push_back({"s" + std::to_string(tag.id), pos_of(u), rot(u)});
     } else {
         for (auto& [id, m] : g_mirrors)
-            if (m.u && live(m.u))
+            if (m.u && live(m.u) && mirror_id(m.u) == id)
                 v.push_back({"s" + std::to_string(id), pos_of(m.u), rot(m.u)});
     }
     return v;

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Space co-op ("Squadron") on two instances in the same star system: the host's NPC ships are
 mirrored on the guest, guest shots are applied by the host, NPC hits on the guest's ship reach
-the guest."""
+the guest. BUG-1973: address reuse must retire the old identity on both games."""
 import re
 import time
 
@@ -19,6 +19,13 @@ def ships(con):
 def num(con, key):
     m = re.search(r'space\(\w+\):.*?' + key + r'=(\d+)', con.call('coop.status')['out'])
     return int(m.group(1)) if m else -1
+
+
+def identity(con, sid, action=''):
+    out = con.call(f'coop.fleet identity {sid} {action}'.strip())['out'].strip()
+    print(f'  ship #{sid} {action}: {out}')
+    m = re.fullmatch(r'serial=(\d+) hp=([\d.]+) after=(-?[\d.]+)', out)
+    return (int(m[1]), float(m[2]), float(m[3])) if m else None
 
 
 def main():
@@ -49,6 +56,22 @@ def main():
     print(' ', host.call(f'coop.fleet hurt {sid} 1')['out'])
     time.sleep(1.5)
     ck(num(guest, 'damage_in') > d0, 'the NPC hit reached the guest ship')
+    # BUG-1973: invalidate the mod's binding only. The real game's object serial and HP
+    # distinguish the replacement mirror from the old one and a dropped hit from a hit.
+    before = identity(guest, sid, 'stale')
+    time.sleep(2)
+    after = identity(guest, sid)
+    ck(before and after and before[0] != after[0],
+       'the guest spawned a fresh mirror instead of driving the replacement ship')
+    hit = identity(host, sid, 'stale 1')
+    ck(hit and hit[1] > 0 and hit[1] == hit[2], 'a late guest shot left the replacement ship unharmed')
+    time.sleep(2)
+    hs3, _ = ships(host)
+    gs3, _ = ships(guest)
+    new = [i for i in hs3 if i != 'me' and i > 0 and i not in hs2 and i in gs3 and hs3[i][0][0] == 2]
+    ck(hit and sid not in hs3 and sid not in gs3 and
+       any((entry := identity(host, i)) and entry[0] == hit[0] for i in new),
+       f'both games retired ship #{sid} and see its replacement under a fresh id {new}')
     shot(host, 'space_host.png')
     shot(guest, 'space_guest.png')
     ck.faults(host=host, guest=guest)
