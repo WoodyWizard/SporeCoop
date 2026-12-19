@@ -1279,6 +1279,8 @@ static void session_end()
 }
 
 // ---------------- the Space page ----------------
+static bool g_relation_button_fix = true;
+COOP_FIX("space.relation_button", "BUG-1952", g_relation_button_fix, "space: diplomacy buttons require the displayed relation");
 static bool g_war_target_fix = true;
 COOP_FIX("space.war_target", "BUG-1944", g_war_target_fix, "space: name the target on each Declare war row");
 
@@ -1310,7 +1312,13 @@ static std::vector<spaceext::Row> rows()
     if (!riv)
         return v;
     auto act = [](uint8_t a, uint8_t id) {
-        return [a, id] {
+        // A_WAR and A_ACCEPT have different meanings after a relation or mode change.
+        return [a, id, rel = spaceext::relation(me(), id), unified = spacerivals::active(),
+                epoch = spaceext::world_epoch(), key = spaceext::kept_key(id)] {
+            if (g_relation_button_fix &&
+                (!spaceext::in_space() || !spaceext::connected() || !spaceext::rivals() || epoch != spaceext::world_epoch() ||
+                 unified != spacerivals::active() || rel != spaceext::relation(me(), id) || key != spaceext::kept_key(id)))
+                return;
             std::string e = request(a, id);
             if (!e.empty())
                 spaceext::notice(e);
