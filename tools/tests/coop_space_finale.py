@@ -134,7 +134,9 @@ def settle(con, who, secs=4, timeout=120):
 
 def get_drive(con, who, ck):
     r = sp(con, 'tool add interstellardrive')
-    ck('ok' in r, f'{who}: gets the interstellar drive ({r})')
+    # BUG-1966: tutorial sync can install the drive before the guest reaches this step.
+    installed = r in ('added 2569FAE8: ok', 'already there') and 'tool 2569FAE8 ' in sp(con, 'tools')
+    ck(installed, f'{who}: has the interstellar drive ({r})')
     time.sleep(3)
     settle(con, who)
 
