@@ -42,6 +42,16 @@ def main():
     ck = Checks()
     time.sleep(4)
     ck(num(sp(guest, 'badges'), 'rank') == 0 and not has(guest), 'the guest starts at rank 0 without Shield')
+    # BUG-1905: simulate an editor while the old native objects are still available. Calling these
+    # getters against an actual unloaded world can crash, so probe their gate with the away flag.
+    try:
+        sp(guest, 'away 1')
+        for query in ('star', 'planet', 'planets', 'landcheck'):
+            result = sp(guest, query)
+            ck(result == 'not in Space', f'{query} skipped while outside Space ({result[:80]})')
+    finally:
+        sp(guest, 'away 0')
+    ck('ctx 1' in sp(guest, 'landcheck'), 'the landing query works again after return')
     award_while_away(guest, ck, SHIELD)
     ck(not has(guest), 'the host cannot grant Shield to a rank-zero guest while away')
     ck(grant_rank(guest, 3) and not has(guest), 'the guest reached rank 3 and still lacks Shield')

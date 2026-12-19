@@ -1384,9 +1384,11 @@ void armada_tick(double t)
         }
     }
     // a wave comes when the host and another member of the crew are on the colony together
-    int ctx = a_Context ? cdecl_call<int>(a_Context) : -1;
-    void* me = my_ufo();
-    bool ready = !g_wave_on && place == target && ctx == 0 && me && F<int>(me, kState) != 2 &&
+    // BUG-1905: the contract keeps ticking in an editor. Only touch native Space objects on the target.
+    const bool on_target = !g_wave_on && place == target && spaceext::in_space() && a_Context &&
+                           cdecl_call<int>(a_Context) == 0;
+    void* me = on_target ? my_ufo() : nullptr;
+    bool ready = me && F<int>(me, kState) != 2 &&
                  crew_with_me() >= g.needed && t >= g_next_wave;
     if (place != g_stable_place) {
         g_stable_place = place;

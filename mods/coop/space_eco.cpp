@@ -178,7 +178,7 @@ static std::string spot_id(const we::Species& s)
 // ---- the game's records ----
 static void* active_planet()
 {
-    void* p = a_ActivePlanet ? cdecl_call<void*>(a_ActivePlanet) : nullptr;
+    void* p = spaceext::in_space() && a_ActivePlanet ? cdecl_call<void*>(a_ActivePlanet) : nullptr;
     return p && skg::readable(p, 0x158) ? p : nullptr;
 }
 static void* record_of(void* planet)

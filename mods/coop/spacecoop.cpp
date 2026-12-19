@@ -2628,7 +2628,7 @@ static void SK_THISCALL h_TerraT(void* tm, void* p, float d)
 // BUG-0883: the record of the planet the player terraformed, sent while it changes
 static void* active_planet_record()
 {
-    void* p = a_ActivePlanet ? cdecl_call<void*>(a_ActivePlanet) : nullptr;
+    void* p = in_space() && a_ActivePlanet ? cdecl_call<void*>(a_ActivePlanet) : nullptr;
     void* rec = p && !IsBadReadPtr(p, 0x140) ? F<void*>(p, 0x13C) : nullptr;
     return rec && !IsBadReadPtr(rec, 0xBC) ? rec : nullptr;
 }
@@ -6195,7 +6195,14 @@ std::string debug(const std::vector<std::string>& a)
     std::string ext;
     if (spaceext::debug(a, ext)) // coop.space features | rows | press <n> | <feature> ...
         return ext;
-    void* u = my_ufo();
+    // BUG-1905: editor transitions leave old objects visible before the Space mode is torn down.
+    // Keep mod-only commands (notably away, downstate and the test switches) usable across that gap.
+    const bool playing = in_space();
+    if (!playing && (a[0] == "star" || a[0] == "planet" || a[0] == "planets" || a[0] == "profile" ||
+                     a[0] == "landcheck" || a[0] == "empire" || a[0] == "terra" ||
+                     (a[0] == "spice" && a.size() > 1 && a[1] == "make")))
+        return "not in Space";
+    void* u = playing ? my_ufo() : nullptr;
     char b[320];
     if (a[0] == "hit" && a.size() > 1 && u) { // the game's damage path on the own ship
         float hp0 = F<float>(u, kHp);
@@ -6319,13 +6326,13 @@ std::string debug(const std::vector<std::string>& a)
             return "not in Space";
         uintptr_t f = H->sym("SporeCoop::cAppModeSpace_LandOnActivePlanet");
         void* mode = a_ModeSpace ? *(void**)a_ModeSpace : nullptr;
-        if (!f || !mode || cdecl_call<int>(a_Context) != 1)
+        if (!f || !mode || !a_Context || cdecl_call<int>(a_Context) != 1)
             return "not in a system";
-        if (!cdecl_call<void*>(a_ActivePlanet) || !u || F<uint32_t>(u, kCinematic) || cinematic_playing() ||
-            F<int>(u, kState) == 2)
+        if (!a_ActivePlanet || !cdecl_call<void*>(a_ActivePlanet) || !skg::readable(u, kCinematic + 4) ||
+            F<uint32_t>(u, kCinematic) || cinematic_playing() || F<int>(u, kState) == 2)
             return "no active planet / the ship is not flying";
         static uintptr_t can_land = H->sym("SporeCoop::cSimulatorPlayerUFO_CanLandOnActivePlanet");
-        if (!skg::readable(u, 0x74D) || F<uint8_t>(u, 0x74C) == 0 || (can_land && !thiscall<bool>(can_land, u)))
+        if (!F<uint8_t>(u, kAtDest) || !can_land || !thiscall<bool>(can_land, u))
             return "cannot land here now (the ship is still flying there, or the planet cannot be landed on)";
         thiscall<void>(f, mode);
         return "landing";
@@ -6334,7 +6341,7 @@ std::string debug(const std::vector<std::string>& a)
         if (!in_space()) // BUG-1881: Space_GetCurrentContext AVs outside Space
             return "not in Space";
         void* mode = a_ModeSpace ? *(void**)a_ModeSpace : nullptr;
-        if (!mode || !a_LeavePlanet || cdecl_call<int>(a_Context) != 0)
+        if (!mode || !a_LeavePlanet || !a_Context || cdecl_call<int>(a_Context) != 0)
             return "not on a planet";
         if ((u && F<uint32_t>(u, kCinematic)) || cinematic_playing())
             return "a cinematic is playing";
