@@ -2080,3 +2080,13 @@ were the starting point. Code: creations_captain.cpp, own_captain.cpp, creations
   key was wanted; with the switch off the state is only read. "own prebake: fix asks waits swap_bake baked unbaked".
   A change of the own creature in a running world (the co-op window) has no settle wait of its own: that is where the
   report's 2 s of plain green came from (inferred, the night run measures it).
+
+## Small Cell graduates (2026-12-19, fix/stability-dec19)
+<a id="creations-small-cell-graduates"></a>
+
+BUG-1911. The seven original creatures in the lab profile had 2,639 to 10,486 bytes
+per BEM. After the Cell to Creature transition in `out/lab/20261219-124108` there
+were eight. The new record in EditorSaves.package had 876 bytes on disk, in the
+uncompressed size field and after reading. Its first bytes were `D3 7E 65 48 05 00 00 00`.
+The original size range describes a particular fixture. Use the magic and the declared
+size to check DBPF reads. A 1,000-byte minimum rejects this new creation.
