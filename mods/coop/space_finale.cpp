@@ -364,6 +364,29 @@ static void __cdecl h_Enter()
 // camera is zoomed in; called directly the cinematic places the ship itself
 static double g_enter_at; // a partner entered: our own entry after the system view is up
 
+static bool is_rivals_mode()
+{
+    return spacerivals::active() || spacerivals::stage_rivals_wanted() || spaceext::rivals();
+}
+
+// BUG-1967: the host can enable Rivals between a Together order and its flight step
+// (up to 30 s later), or while an automatic joint entry waits for the cinematic.
+static bool g_cancel_rivals_fix = true;
+COOP_FIX("space.finale_rivals_cancel", "BUG-1967", g_cancel_rivals_fix,
+         "space: cancel a pending Core flight or joint entry when switching to Rivals");
+
+static bool cancel_together_in_rivals()
+{
+    if (!g_cancel_rivals_fix || !is_rivals_mode())
+        return false;
+    if (g_fly.star)
+        g_fly_refused++;
+    g_fly = Fly();
+    g_waiting = g_waited_all = g_alone = false;
+    g_enter_at = 0;
+    return true;
+}
+
 static bool in_core_system()
 {
     void* core = core_record();
@@ -372,6 +395,8 @@ static bool in_core_system()
 
 static void enter_now(void*)
 {
+    if (cancel_together_in_rivals())
+        return;
     if (has_flag(kFlagEnteredCore) || busy() || !in_core_system())
         return;
     g_go = true;
@@ -382,6 +407,8 @@ static void enter_now(void*)
 // at the gate in the galaxy view: into the core's system first (the native galaxy -> system)
 static void enter_system(void*)
 {
+    if (cancel_together_in_rivals())
+        return;
     void* mode = a_ModeSpace ? *(void**)a_ModeSpace : nullptr;
     void* core = core_record();
     if (mode && core && active_star_record() == core && context() == 2 && !busy())
@@ -401,11 +428,6 @@ COOP_FIX("finale.gift_own_save", "BUG-1415", g_own_save_fix,
 static bool g_reward_held;        // give_reward waited for the hold's restore: given when it is done ...
 static uint32_t g_reward_held_world; // ... in the same Space world (also after the session ended: it was earned)
 static uint32_t g_reward_waits, g_reward_other_save;
-static bool is_rivals_mode()
-{
-    return spacerivals::active() || spacerivals::stage_rivals_wanted() || spaceext::rivals();
-}
-
 static void give_reward(void*)
 {
     g_reward_pending = false;
@@ -521,6 +543,8 @@ static bool has_drive() { return tool_charges(kToolDrive) >= 0; }
 
 static void fly_step(void*)
 {
+    if (cancel_together_in_rivals())
+        return;
     if (!g_fly.star)
         return;
     if (busy()) {
@@ -720,6 +744,8 @@ static void tick(double now)
     if (now < g_next_eval)
         return;
     g_next_eval = now + 0.5;
+    if (g_fly.star || g_waiting || g_enter_at || g_alone)
+        cancel_together_in_rivals();
     evaluate();
     if (spaceext::connected() && (g_zone != g_sent_zone || g_flags != g_sent_flags || now >= g_next_send)) {
         send_state();

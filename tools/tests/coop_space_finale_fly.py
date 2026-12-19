@@ -13,6 +13,8 @@ in the finale).
   1. full energy: the jump next to the core leaves the ship's energy as it was (the game's field +0x7F4)
   2. no energy: the jump does not damage the ship (its hp in the game)
   3. the ship disabled after the order (`goto ... delay 4`, then `coop.space disable 1`): no flight
+  4. Rivals enabled after the order (BUG-1967): the queued co-op flight is cancelled
+SPORE_FIX_OFF=space.finale_rivals_cancel: the guest teleports despite the mode switch (FAIL).
 SPORE_FIX_OFF=space.finale_fly_free: energy spent / hp lost / the disabled ship flies (FAIL).
 
   SPORE_LANE=2 python3 tools/tests/coop_space_finale_fly.py
@@ -91,6 +93,15 @@ def main():
     print(f'  active {a} (home {home}, near {near}); {sp(guest, "finale")[:200]}', flush=True)
     ck(near and a == home, f'a ship disabled after the order does not fly ({a}, home {home})')
     print(' ', sp(guest, 'disable 0'), flush=True)
+    # 4. The Core shortcut is a Together feature even for allies in Rivals.
+    near, r = fly(guest, 'near', 'delay 6')
+    ck(near and near != home and f'flying={near} ' in sp(guest, 'finale'), f'flight pending in Together ({r})')
+    print('  switch to rivals:', sp(host, 'rivalry mode rivals'), flush=True)
+    ck(wait(lambda: 'rivals=1' in sp(guest, 'rivalry'), 4), 'Rivals is active before the flight step')
+    ck(wait(lambda: 'flying=0 ' in sp(guest, 'finale'), 10), 'the queued flight cleared')
+    time.sleep(1)
+    a = active(guest)
+    ck(a == home, f'no Core teleport after switching to Rivals (active {a}, home {home}, target {near})')
     ck.faults(host=host, guest=guest)
     return ck.result()
 
