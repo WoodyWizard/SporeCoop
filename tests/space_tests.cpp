@@ -1567,7 +1567,7 @@ int main()
         CHECK(dem.left(0x01000010u, 120.0) == 5);
         CHECK(dem.take(0x01000010u, 10, 120.0) == 5); // clamped to remaining global demand
         CHECK(dem.take(0x01000010u, 10, 125.0) == 0); // full demand blocks further sales
-        dem.undo(0x01000010u, 5);
+        dem.undo(0x01000010u, 5, 120.0);
         CHECK(dem.left(0x01000010u, 130.0) == 5);
         CHECK(dem.left(0x01000010u, 701.0) == 30); // window expires after 600s
 
@@ -1582,6 +1582,24 @@ int main()
         CHECK(obs.left(0x01000020u, 206.0) == 0);
         CHECK(obs.reconcile_observed_ack(1, 2, 43, 0) == 20);     // Fully rejected -> undo all 20
         CHECK(obs.left(0x01000020u, 207.0) == 20);
+
+        // A delayed refusal of an old sale must not undo purchases in the next window.
+        spacelogic::ColonyDemandTracker late;
+        late.note(10, 10, 0);
+        late.note_observed_sell(1, 0, 51, 10, 10, 599);
+        CHECK(late.take(10, 8, 601) == 8);
+        late.reconcile_observed_ack(0, 1, 51, 0);
+        CHECK(late.left(10, 602) == 22);
+        late.undo(10, 6, 598);
+        CHECK(late.left(10, 602) == 22);
+        // Reusing a seller and transaction ID must not release that stale reservation either.
+        late.note(11, 10, 0);
+        late.note_observed_sell(1, 0, 52, 11, 10, 599);
+        CHECK(late.take(11, 9, 601) == 9);
+        late.note_observed_sell(1, 0, 52, 11, 5, 602);
+        CHECK(late.left(11, 603) == 16);
+        late.reconcile_observed_ack(0, 1, 52, 2);
+        CHECK(late.left(11, 604) == 19);
 
         // GD-20: Co-op Space bonuses strictly Space Together only (blocked in Rivals even for Allies)
         CHECK(spacelogic::coop_space_bonus_allowed(false, false, false));

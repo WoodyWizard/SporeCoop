@@ -1144,12 +1144,13 @@ struct ColonyDemandTracker {
         d.sold += n;
     }
 
-    void undo(uint32_t planet, int n)
+    // BUG-1931: an answer only releases demand reserved in its original window.
+    void undo(uint32_t planet, int n, double reserved_at)
     {
         if (!planet || n <= 0)
             return;
         auto it = by_planet.find(planet);
-        if (it != by_planet.end())
+        if (it != by_planet.end() && it->second.start <= reserved_at)
             it->second.sold = std::max(0, it->second.sold - n);
     }
 
@@ -1169,7 +1170,7 @@ struct ColonyDemandTracker {
         ObservedSellKey k{seller, owner, id};
         auto prev = observed_sells.find(k);
         if (prev != observed_sells.end()) {
-            undo(prev->second.planet, prev->second.n);
+            undo(prev->second.planet, prev->second.n, prev->second.at);
             observed_sells.erase(prev);
         }
         while (observed_sells.size() >= kMaxObservedSells) {
@@ -1192,7 +1193,7 @@ struct ColonyDemandTracker {
         int clamped = std::clamp(got, 0, s.n);
         int unfilled = s.n - clamped;
         if (unfilled > 0)
-            undo(s.planet, unfilled);
+            undo(s.planet, unfilled, s.at);
         return unfilled;
     }
 };

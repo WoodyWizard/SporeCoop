@@ -1173,7 +1173,7 @@ static void handle(uint8_t kind, uint8_t origin, net::Reader& r, bool stale_deli
                              spaceext::tr(" (twice the market value)", " (вдвое дороже рынка)"));
         }
         if (got < copy.n) {
-            g_demand.undo(copy.planet, copy.n - got);
+            g_demand.undo(copy.planet, copy.n - got, copy.t);
             refund(copy, copy.n - got, from + spaceext::tr("'s colony demand is full", ": спрос колонии исчерпан"));
         }
         break;
