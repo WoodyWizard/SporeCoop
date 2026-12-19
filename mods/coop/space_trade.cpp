@@ -190,6 +190,13 @@ static bool g_rank_refund_fix = true;
 COOP_FIX("trade.rank_refund", "BUG-1930", g_rank_refund_fix, "space: return a declined tool to its original owner regardless of rank");
 static bool g_offer_alliance_fix = true;
 COOP_FIX("trade.offer_alliance", "BUG-1920", g_offer_alliance_fix, "space: end open spice offers when the alliance ends");
+// BUG-1972: a settings change can overtake a sale or its reply. The disabled
+// feature still has to refuse incoming orders and settle existing reservations.
+static bool g_off_refund_fix = true;
+COOP_FIX("trade.off_refund", "BUG-1972", g_off_refund_fix,
+         "space: disabling trade declines open offers and preserves refunds for orders already sent");
+static bool trade_disabled() { return g_off_refund_fix && !spaceext::feature_allowed("trade"); }
+
 static uint32_t g_kept_at_end;
 static uint32_t g_owed_paid, g_owed_dropped;
 static uint32_t g_owed_kept;        // BUG-0225: owed items kept for another game (as last decided)
@@ -677,6 +684,8 @@ static uint32_t new_id() { return (uint32_t)spaceext::my_id() << 24 | (++g_next_
 
 static std::string give_tool(const Key& key, int n, uint8_t to)
 {
+    if (trade_disabled())
+        return spaceext::tr("trading is disabled", "торговля отключена");
     if (!spaceext::in_space() || !spaceext::connected())
         return "not in space";
     if (spaceext::hold_outgoing_cargo())
@@ -734,6 +743,8 @@ struct SaleButton {
 
 static std::string sell(int n_max, const SaleButton* shown = nullptr)
 {
+    if (trade_disabled())
+        return spaceext::tr("trading is disabled", "торговля отключена");
     if (!spaceext::in_space() || !spaceext::connected())
         return "not in space";
     if (spaceext::hold_outgoing_cargo())
@@ -818,7 +829,7 @@ static void answer_offer(uint32_t id, bool accept, int from = -1)
         if (g_offers[i].id != id || (from >= 0 && g_offers[i].from != from))
             continue;
         // BUG-1920: a war declaration can arrive between drawing the row and clicking it.
-        if (accept && g_offer_alliance_fix && !offer_allowed(g_offers[i].from))
+        if (accept && (trade_disabled() || (g_offer_alliance_fix && !offer_allowed(g_offers[i].from))))
             accept = false;
         if (accept && g_wait_restore_fix && inv_restore_pending()) { // BUG-1034: the hold is not ours yet
             g_offer_waits++;
@@ -1050,6 +1061,10 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
     }
     if (h.to != spaceext::my_id())
         return;
+    if (trade_disabled() && (kind == K_TOOL || kind == K_SELL || kind == K_OFFER)) {
+        handle(kind, origin, r, true); // refusal only, no inventory or budget mutation in Present
+        return;
+    }
     // BUG-1034 / BUG-1788 (SPACE-12): not into the hold the restore is about to replace
     if ((kind == K_TOOL || kind == K_SELL) && hold_incoming_trade()) {
         if (g_waiting.hold(spaceext::world_epoch(), kind, origin, r.cur(), r.left())) {
@@ -1224,7 +1239,7 @@ static void handle(uint8_t kind, uint8_t origin, net::Reader& r, bool reject_del
         if (!m.read(r))
             return;
         uint32_t id = m.id, planet = m.planet;
-        if (g_offer_alliance_fix ? !offer_allowed(origin) : !spacerivals::can_jump_to_partner(origin)) {
+        if (reject_delivery || (g_offer_alliance_fix ? !offer_allowed(origin) : !spacerivals::can_jump_to_partner(origin))) {
             decline_offer(origin, id);
             return;
         }
@@ -2100,6 +2115,10 @@ static void tick_off(double now)
     inv_tick(now); // BUG-1838: a guest still gets its own hold when player trading is disabled
     tick_pending(now);
     for (size_t i = 0; i < g_offers.size();) {
+        if (g_off_refund_fix && partner_here(g_offers[i].from)) {
+            answer_offer(g_offers[i].id, false, g_offers[i].from);
+            continue;
+        }
         if (!spaceext::connected() || !partner_here(g_offers[i].from) || now - g_offers[i].t > g_offer_life ||
             !spaceext::rivals()) {
             g_offers.erase(g_offers.begin() + i);
@@ -2522,7 +2541,7 @@ static bool reg = spaceext::add({.name = "trade",
                                  .tick_off = tick_off,
                                  .on_message = on_message,
                                  .on_message_off = [](uint8_t kind, uint8_t origin, net::Reader& r) {
-                                     if (kind == K_INV || kind == K_INV_KEPT || kind == K_INV_DONE)
+                                     if (g_off_refund_fix || kind == K_INV || kind == K_INV_KEPT || kind == K_INV_DONE)
                                          on_message(kind, origin, r);
                                  },
                                  .on_session_end = on_session_end,
