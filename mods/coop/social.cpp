@@ -487,6 +487,10 @@ static void send_engage(uint16_t id);
 
 static void begin_guest_engage(int id, double now, bool from_game, bool send_now)
 {
+    // BUG-1942: the host can refuse the replacement before it reaches the old session's
+    // cleanup. Release the previous one explicitly, before sending the new engagement.
+    if (g_engaged >= 0 && g_engaged != id)
+        send_cancel((uint16_t)g_engaged);
     if (id != g_engaged || send_now) {
         g_retry = {};
         g_prompt_round = -1;
@@ -2944,7 +2948,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     if (kind == K_PROMPT && is_guest() && from == 0) { // BUG-0525 / BUG-1712 (CRE-30): host-only prompt
         int i = r.u8(), n = r.u8();
         uint32_t type = r.u32(), key = r.u32(), anim = r.u32();
-        if (!r.ok())
+        // BUG-1942: a previous NPC's prompt can cross our cancellation in flight.
+        if (!r.ok() || !social_logic::current_prompt(g_engaged, id, i, n))
             return;
         g_prompt_type = type;
         g_prompt_kind = key;

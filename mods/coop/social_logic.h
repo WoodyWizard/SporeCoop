@@ -331,6 +331,12 @@ inline bool unblock_guest_social_status(int native_status, bool is_guest, bool i
     return proxy_social_mode != 0;
 }
 
+// BUG-1942: only the engaged NPC can perform a guest prompt or change the re-click guard.
+inline bool current_prompt(int engaged, uint16_t npc, int round, int total)
+{
+    return engaged == npc && round >= 0 && round < total;
+}
+
 // BUG-1941: the single animation retry belongs to one target, prompt and ability. A greeting
 // (round -1) cannot carry a key into the first prompt. Re-sending the same prompt is harmless.
 struct ReplyRetry {
