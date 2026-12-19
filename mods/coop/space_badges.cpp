@@ -282,11 +282,11 @@ static bool badge_restore_pending()
 
 static void tick(double now)
 {
-    if (!g_fix)
-        return; // off: nothing read, sent or kept (0.7.12)
     if (!spaceext::connected())
         return;
     maybe_schedule_badge_progress();
+    if (!g_fix)
+        return; // the personal badge store can be off independently of Together credit
     if (spaceext::is_host()) {
         bool emptied = g_store.world(spaceext::world_epoch()); // another Space world: the badges kept were of the old one
         if (g_disk_fix)
@@ -377,17 +377,16 @@ constexpr size_t kPendingBadgeProgMax = 64;
 static void flush_badge_progress(void*)
 {
     g_badge_prog_queued = false;
-    // BUG-1788 (SPACE-12): hold badge progress flush until K_BADGES_KEPT restore & hold_grants settle.
-    if (badge_restore_pending() || spaceext::hold_grants())
+    // BUG-1908: the editor can open between scheduling and running this callback.
+    if (!spaceext::in_space() || badge_restore_pending() || spaceext::hold_grants())
+        return;
+    void* m = manager();
+    if (!m)
         return;
     auto todo = g_pending_badge_prog.take_if_epoch(spaceext::world_epoch());
-    if (todo.empty() || !g_coop_badges_fix || !spaceext::in_space() || spaceext::rivals() || own_world::space_other() ||
-        !o_Progress)
+    if (!g_coop_badges_fix || spaceext::rivals() || own_world::space_other() || !o_Progress)
         return;
     for (const auto& item : todo) {
-        void* m = manager();
-        if (!m)
-            break;
         g_prog_rx++;
         callguard::Hold guard(g_applying_progress);
         o_Progress(m, item.event_id, item.delta);
@@ -396,8 +395,15 @@ static void flush_badge_progress(void*)
 
 static void maybe_schedule_badge_progress()
 {
-    if (!g_pending_badge_prog.empty() && !g_badge_prog_queued && !badge_restore_pending() && !spaceext::hold_grants() &&
-        H) {
+    if (g_pending_badge_prog.empty())
+        return;
+    // An editor retains the Space world, a menu or another save does not.
+    if (!spaceext::space_open() || g_pending_badge_prog.epoch != spaceext::world_epoch() ||
+        !g_coop_badges_fix || spaceext::rivals() || own_world::space_other()) {
+        g_pending_badge_prog.clear();
+        return;
+    }
+    if (spaceext::in_space() && !g_badge_prog_queued && !badge_restore_pending() && !spaceext::hold_grants() && H) {
         g_badge_prog_queued = true;
         H->run_outside_frame(flush_badge_progress, nullptr);
     }
@@ -445,7 +451,7 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
 {
     if (kind == K_BADGE_PROGRESS) {
         int event_id = (int)r.u32(), delta = (int)r.u32();
-        if (!r.ok() || !g_coop_badges_fix || !spaceext::in_space() || spaceext::rivals() || own_world::space_other() ||
+        if (!r.ok() || !g_coop_badges_fix || !spaceext::space_open() || spaceext::rivals() || own_world::space_other() ||
             delta <= 0 || delta > 1000 || !spacelogic::is_syncable_badge_event((uint32_t)event_id) || !o_Progress)
             return;
         g_pending_badge_prog.push(spaceext::world_epoch(), {event_id, delta}, kPendingBadgeProgMax);

@@ -100,6 +100,7 @@ void set_away(bool on);
 // every feature's tick of that frame. Not seen: a reload that shows no non-Space frame and reuses
 // the old cEmpire's address.
 uint32_t world_epoch();
+bool space_open(); // includes an editor or adventure over Space, unlike the last-seen epoch
 // C2 (BUG-1141): what world_id.h (coop.cpp) reads in Space: the save file as the epoch counts it (0: not known, or
 // `space.world_file` off) and the player's cEmpire (null outside Space)
 uint32_t world_save();

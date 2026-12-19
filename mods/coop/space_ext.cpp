@@ -77,7 +77,7 @@ static uintptr_t a_GetPlayerEmpire;
 // and adventures entered from Space keep it). world_epoch is the serial of the last Space world open (another serial:
 // another Space world; 0: Space not seen yet since the mod loaded).
 static uint32_t g_space_serial;
-static bool space_open() { return world_id::tracker().cur.stage == stage_epoch::index_of(modes::kSpace); }
+bool space_open() { return world_id::tracker().cur.stage == stage_epoch::index_of(modes::kSpace); }
 uint32_t world_epoch()
 {
     if (space_open())
