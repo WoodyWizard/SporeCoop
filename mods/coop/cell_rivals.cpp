@@ -11,6 +11,7 @@
 #include "rivals.h"
 #include "store.h"
 #include "wire/rivals_faction.h"
+#include "world_id.h"
 
 namespace coop_core {
 void feed(const std::string& s);
@@ -34,7 +35,7 @@ COOP_FIX("rivals.cell_rejoin_progress", "BUG-1603", g_fix_cell_rejoin_progress,
          "cell: remember each player's Cell Rivals food and unlocked parts across disconnects and restore on rejoin");
 
 static bool g_fix_rivals_food_ack = true;
-COOP_FIX("cell.rivals_food_ack", "BUG-1907 BUG-1912 BUG-1915", g_fix_rivals_food_ack,
+COOP_FIX("cell.rivals_food_ack", "BUG-1907 BUG-1912 BUG-1915 BUG-1916 BUG-1917", g_fix_rivals_food_ack,
          "cell: wait for rival meal rollbacks before accepting speculative race and rejoin progress");
 
 // BUG-1822: in Cell Rivals on Host, keep spawning/preserving type-6 part fragments that any connected Guest
@@ -763,7 +764,7 @@ void rivals_on_late_food(uint8_t from, int food, bool plant)
         serial = g_rollback_serial;
     }
     net::Writer w;
-    cell_rivals_logic::write_food_rollback(w, -food, plant, serial);
+    cell_rivals_logic::write_food_rollback(w, -food, plant, serial, rollback.guest_world);
     if (rivals::send_faction_to(from, rivals::Stage::Cell, cell_rivals_logic::kSubFoodRollback, w)) {
         if (serial)
             rollback.sent(serial, H ? H->time_seconds() : 0.0, C.sess->timeout_ms);
@@ -894,6 +895,7 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             std::optional<uint32_t> applied;
             if (r.left() >= 4)
                 applied = r.u32();
+            rp.rollback.observe_world(r.left() >= 4 ? r.u32() : 0);
             if (!rp.rollback.accept(applied, now))
                 return;
         }
@@ -1151,10 +1153,13 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         if (!is_guest() || from != 0 || !rivals_active())
             return;
         bool active = in_cell();
-        if (!active && (!g_fix_rivals_food_ack || game::mode_id() != modes::kEditor))
-            return;
+        if (!active) {
+            const uint32_t mode = game::mode_id();
+            if (!g_fix_rivals_food_ack || (mode != modes::kCell && !stage_epoch::keeps(0, mode)))
+                return;
+        }
         FoodRollbackMsg fm{};
-        if (!read_food_rollback(r, fm))
+        if (!read_food_rollback(r, fm) || !fm.applies_to(world_id::tracker().cur.serial))
             return;
         g_rv.rollbacks_in++;
         bool first = g_pending_rollbacks.empty();
@@ -1514,8 +1519,10 @@ void rivals_tick(double now)
                 cell_rivals_logic::write_progress_spent(w, cur_sp);
                 if (have_sc || g_fix_rivals_food_ack)
                     w.f32(have_sc ? cur_sc : 0.f); // BUG-1807: reserved scale slot before the optional receipt
-                if (g_fix_rivals_food_ack)
+                if (g_fix_rivals_food_ack) {
                     w.u32(g_applied_rollback);
+                    w.u32(world_id::tracker().cur.serial); // BUG-1916: echoed by updated hosts on denied meals
+                }
             }
             if (rivals::send_faction_to(0, rivals::Stage::Cell, wire::rivals_faction::SK_PROGRESS, w)) {
                 g_last_sent_prog = pm;

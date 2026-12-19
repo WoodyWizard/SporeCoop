@@ -588,6 +588,26 @@ static void test_rivals_food_ack()
     tracker.sent(11, 40.0, 60000);
     CHECK(!tracker.accept(9, 90.0) && tracker.accept(11, 90.1), "BUG-1915: loading can extend the timeout");
 
+    RollbackTracker live;
+    CHECK(!live.observe_world(14) && live.accept(0, 1.), "BUG-1916: first report opens a guest world");
+    live.sent(10, 2., 30000);
+    CHECK(!live.observe_world(14) && !live.accept(0, 77.), "BUG-1916: timeout alone cannot award a disputed finish");
+    CHECK(live.accept(10, 78.), "BUG-1916: the late applied correction releases progress");
+    live.sent(11, 79., 30000);
+    CHECK(live.observe_world(15) && live.accept(0, 80.), "BUG-1917: a real reload releases the old wait");
+    live.sent(12, 81., 30000);
+    live = {};
+    CHECK(!live.observe_world(15) && live.accept(0, 82.), "BUG-1917: a reused slot has no old receipt debt");
+
+    net::Writer correction;
+    write_food_rollback(correction, -6, true, 10, 14);
+    net::Reader corrected(correction.data.data(), correction.data.size());
+    FoodRollbackMsg old{};
+    CHECK(read_food_rollback(corrected, old) && old.applies_to(14) && !old.applies_to(15) && old.delta == -6 &&
+              old.plant && old.serial == 10 && !corrected.left(),
+          "BUG-1917: only apply a tagged rollback in its original guest world");
+    CHECK(FoodRollbackMsg{}.applies_to(15), "BUG-1917: old hosts can still send untagged rollbacks");
+
     PendingRollbacks pending;
     pending.push({-6, true, 12});
     int food = 1000, plant = 106;

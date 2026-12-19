@@ -849,19 +849,30 @@ struct RollbackTracker {
     bool supports_ack = false;
     uint32_t waiting_for = 0;
     double expires_at = 0.0;
+    uint32_t guest_world = 0;
+
+    // BUG-1916/1917: compare successive serials from the same guest. Editors keep the world open.
+    bool observe_world(uint32_t world)
+    {
+        const bool changed = guest_world && world && guest_world != world;
+        if (changed)
+            waiting_for = 0;
+        guest_world = world;
+        return changed;
+    }
 
     void sent(uint32_t serial, double now, uint32_t timeout_ms)
     {
         waiting_for = serial;
         // BUG-1915: a save or network stall can last the full session timeout.
-        // Retain a finite fallback if the guest has already changed worlds.
+        // Retain a finite fallback only for guests that cannot report a world change.
         expires_at = now + std::max(10.0, timeout_ms / 1000.0);
     }
 
     bool accept(std::optional<uint32_t> applied, double now)
     {
         supports_ack = applied.has_value();
-        if (waiting_for && applied && *applied != waiting_for && now <= expires_at)
+        if (waiting_for && applied && *applied != waiting_for && (guest_world || now <= expires_at))
             return false;
         waiting_for = 0;
         return true;
@@ -872,6 +883,9 @@ struct FoodRollbackMsg {
     int32_t delta = 0; // negative food refund (-999..-1)
     bool plant = false; // BUG-1686: preserve diet axis on late food rollback
     uint32_t serial = 0; // optional, absent on older hosts
+    uint32_t guest_world = 0;
+
+    bool applies_to(uint32_t world) const { return !guest_world || guest_world == world; }
 };
 
 // BUG-1912: only this world's corrections survive a cancelled step. Retain order for the diet and the receipt.
@@ -900,13 +914,17 @@ struct PendingRollbacks {
     }
 };
 
-inline void write_food_rollback(net::Writer& w, int32_t delta, bool plant = false, uint32_t serial = 0)
+inline void write_food_rollback(net::Writer& w, int32_t delta, bool plant = false, uint32_t serial = 0,
+                                uint32_t guest_world = 0)
 {
     int32_t clamped = std::clamp(delta, -999, -1);
     w.u32((uint32_t)clamped);
     w.u8(plant ? 1u : 0u);
-    if (serial)
+    if (serial) {
         w.u32(serial);
+        if (guest_world)
+            w.u32(guest_world);
+    }
 }
 
 inline bool read_food_rollback(net::Reader& r, FoodRollbackMsg& out)
@@ -917,6 +935,7 @@ inline bool read_food_rollback(net::Reader& r, FoodRollbackMsg& out)
     out.delta = d;
     out.plant = (r.left() >= 1) ? (r.u8() != 0) : false;
     out.serial = r.left() >= 4 ? r.u32() : 0;
+    out.guest_world = r.left() >= 4 ? r.u32() : 0;
     return true;
 }
 
