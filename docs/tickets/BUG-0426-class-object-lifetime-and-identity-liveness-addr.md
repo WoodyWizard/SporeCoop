@@ -9,12 +9,12 @@ source: generalisation audits 2026-11-01 (docs/generalisation-plan.md)
 role: 
 versions: 
 fixed_in:
-branch:
-commits:
-tests:
+branch: fix/stability-dec19
+commits: e0f359c9, 423016ca, 40ce8d97, 4d9bb5c9, 732fe970, f3d6c121
+tests: tribe_mirror_lifetime, civ_mirror_lifetime, nest_mirror_epoch, puppet_freed, space_coop, space_stale, save_hygiene
 signature:
-docs:
-related:
+docs: docs/generalisation-plan.md G9, docs/01-architecture.md#arch-mirror-registry, docs/re/creature.md#creature-save-strip
+related: BUG-0020, BUG-0470, BUG-0522, BUG-0842, BUG-0951, BUG-1140, BUG-1675, BUG-1827, BUG-1831, BUG-1973, BUG-1978
 ---
 
 ## Report
@@ -25,17 +25,38 @@ Source: docs/generalisation-plan.md G9.
 <!-- what the player (or the test) saw, in our words; no player names, no paths from their PC -->
 
 ## Root cause
-<!-- observed (runtime, logs, disassembly) vs inferred -->
+A name in an object list only proves an object exists at that address. It can be a
+different actor. BUG-0951 and BUG-1140 resolved the Tribe, Civ and Creature proxy tables.
+Two independent lookups still used an address alone in this audit, the fleet maps and
+the global list used by native creature AI.
 
 ## Fix
-<!-- what changed and why; the switch to turn it off for tests (coop.fix <name>) -->
+- BUG-1973 adds ship serial checks to the fleet leader and mirror bindings, including
+  combat and retirement. BUG-1978 adds the original serial to the global puppet
+  registration. The per-player Remote check from BUG-1831 did not cover these lookups.
+- BUG-1675 moved the global SaveGame hook to `savestrip.cpp` and handles fallback
+  puppets sharing the avatar herd. Civ and Space register their own save hooks and
+  filters (BUG-0470, BUG-0522). BUG-1827 checks the guest pack's saved identity.
+- An ordinary guest nest herd remains a distinct case. `npc::proxy_herd` can choose
+  the game's own nest herd. `savestrip::creature_filter` returns early for such
+  a herd unless the creature was removed from the avatar herd. Simply writing null
+  would risk leaving a null member in the game's vector (BUG-0256).
 
 ## Verification
-<!-- the test: FAIL without the fix, PASS with it, each with its lab run id (out/lab/YYYYMMDD-HHMMSS);
-     or a line `no-fail-run: <reason>` (docs only, regression only, not reproducible) -->
+- PASS in out/lab/20261219-144430, GOG 2024. In both `tribe_mirror_lifetime` and
+  `civ_mirror_lifetime` the game reused the address once and the replacement kept
+  its local ownership. `nest_mirror_epoch` retained zero of two old references.
+- `space_coop` and `puppet_freed` have separate controlled identity checks in
+  BUG-1973 and BUG-1978.
+- Open check for a guest save made while still connected. Record a non-pack proxy
+  in a native nest herd, inspect its serialization and reload the guest's copy alone.
+  Compare herd membership, NPC behavior and missing tuning. The host-only
+  `save_hygiene` reload cannot establish this case. The historical guest observation
+  found a normal NPC after reload, with no demonstrated gameplay harm.
 
 ## History
 - 2026-11-01: opened.
 - 2026-11-03: fix/w40-crashes: one class piece in the game itself: every NPC stimulus naming a creature is cleared before the creature is destroyed (npc.stale_sender, BUG-0456), and the attack node ends when the destroy clears its target (BUG-0453).
 - 2026-11-10 (plan/w47-closed-fixed): fixed-ticket review of BUG-0020: also a guest's NPC proxies in the game's nest herds go into the guest's own save (savestrip.cpp:59-63, creature_filter needs own_kind_herd at 111-112); no harm seen (a loaded proxy acts as a normal NPC), noted here and not ticketed.
 - 2026-11-12 (fix/w48-freed, 0.7.13 L1): the shared check of the class: game::listed / game::LiveRef (game.h: the object list once a frame, exact inside it through the DestroyInstance hook and the serial counter 0x167BE28; identity = pointer + serial), used for NPC proxies (BUG-0842, BUG-0805), nest herds (BUG-0843), Tribe mirrors (BUG-0844), deferred destroys (BUG-0825), the partner's puppet in effects (BUG-0795); a freed block comes back to the next object of its type within 0.3-1.3 s (docs/re/creature.md#creature-freed-block-reuse). Left: BUG-0951 (Tribe and Civ tables).
+- 2026-12-19: Reviewed the registry and save paths. Added BUG-1973 and BUG-1978. Kept native nest-herd serialization separate from host save verification.
