@@ -712,7 +712,27 @@ static std::string give_tool(const Key& key, int n, uint8_t to)
     return "";
 }
 
-static std::string sell(int n_max = kSaleStep)
+static bool g_sale_button_fix = true;
+COOP_FIX("space.sale_button", "BUG-1953", g_sale_button_fix, "space: confirm the exact sale or offer shown on the Space page");
+
+struct SaleButton {
+    uint32_t epoch;
+    bool rivals;
+    uint8_t owner;
+    std::string partner;
+    uint32_t planet;
+    Key spice;
+    int price, n;
+
+    bool matches(const Deal& d) const
+    {
+        return epoch == spaceext::world_epoch() && rivals == spaceext::rivals() && owner == d.col.owner &&
+               partner == spaceext::kept_key(owner) && planet == d.col.planet && spice == d.spice.key &&
+               price == d.price && n == d.n;
+    }
+};
+
+static std::string sell(int n_max, const SaleButton* shown = nullptr)
 {
     if (!spaceext::in_space() || !spaceext::connected())
         return "not in space";
@@ -722,6 +742,8 @@ static std::string sell(int n_max = kSaleStep)
     std::string why;
     if (!best_deal(d, &why))
         return why.empty() ? "no partner colony here buys spice" : why;
+    if (g_sale_button_fix && shown && !shown->matches(d))
+        return spaceext::tr("the deal changed, try again", "условия изменились, попробуйте снова");
     if (!spacerivals::can_jump_to_partner(d.col.owner)) // BUG-1786 (SPACE-04)
         return "not allied with that colony";
     int n = std::min(d.n, n_max);
@@ -2251,8 +2273,10 @@ static std::vector<spaceext::Row> rows()
                  (rivals ? tr(" (1.5x market)", " (1,5x рынка)") : tr(" (2x market)", " (2x рынка)"));
         r.color = 0xFF80FF80;
         r.button = (rivals ? tr("Offer ", "Предложить ") : tr("Sell ", "Продать ")) + std::to_string(d.n);
-        r.on_click = [] {
-            std::string e = sell();
+        SaleButton shown{spaceext::world_epoch(), rivals, d.col.owner, spaceext::kept_key(d.col.owner),
+                         d.col.planet, d.spice.key, d.price, d.n};
+        r.on_click = [shown] {
+            std::string e = sell(kSaleStep, &shown);
             if (!e.empty())
                 spaceext::notice(spaceext::tr("Can't sell: ", "Не продать: ") + e);
         };
