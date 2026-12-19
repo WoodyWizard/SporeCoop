@@ -787,12 +787,24 @@ static void guest_space(void* p, double now)
     if (spacerivals::emigration_in_progress() && now - g_space_since < 20)
         return; // BUG-1557: wait for Space Rivals guest homeworld emigration before applying archetype
     const uint32_t own = g_mine.cards[kSpace];
-    const int idx = empire_archetype();
+    void* empire = player_empire();
+    if (!empire || !skg::readable((uint8_t*)empire + kArchetypeOff, sizeof(int)))
+        return;
+    int& idx = skg::field<int>(empire, kArchetypeOff);
+    const int before = idx;
+    const uint32_t card = skg::field<uint32_t>(p, kCardsOff + 4 * kSpace);
     const bool allow_picked = g_pick_arch_pending && !g_picked_arch_applied && own != g_arch_applied;
-    if ((g_space_archetype_applied_once || g_arch_applied != 0) && !allow_picked)
-        return; // GD-40 (BUG-1817): SpaceGame_SetArchetype runs at most once (+ once after the one-time mid-game pick)
+    if ((g_space_archetype_applied_once || g_arch_applied != 0) && !allow_picked) {
+        // BUG-1888: SetArchetype would also grant tools again (GD-40). Only advance the empire index.
+        if (follow_archetype(own, card, idx, g_arch_applied)) {
+            idx = archetype_index(own);
+            g_arch_applied = own;
+            LOG("history: followed Space card %08X (index %d -> %d, no tool grant)", own, before, idx);
+        }
+        return;
+    }
     const uint32_t eff_applied = allow_picked ? 0u : g_arch_applied;
-    if (idx < 0 || !archetype_due(own, skg::field<uint32_t>(p, kCardsOff + 4 * kSpace), idx, eff_applied))
+    if (idx < 0 || !archetype_due(own, card, idx, eff_applied))
         return;
     void* game = skg::cdecl_call<void*>(a_SpaceGame);
     if (!game)
@@ -805,7 +817,7 @@ static void guest_space(void* p, double now)
     }
     skg::thiscall<void>(a_SetArchetype, game, false, false); // the cPlayer's Space card: index +0x58 and its tools
     g_arch_calls++;
-    LOG("history: our empire takes its own archetype %08X (index %d -> %d, once per campaign, GD-40)", own, idx,
+    LOG("history: our empire takes its own archetype %08X (index %d -> %d, once per campaign, GD-40)", own, before,
         empire_archetype());
 }
 

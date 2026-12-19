@@ -29,6 +29,7 @@ import time
 
 import lane
 import twoinst
+from coop_space_items_rejoin import epoch
 from harness import sp, waiter
 from twoinst import Checks, keyframe, start
 
@@ -62,6 +63,31 @@ def guest_id(guest):
 
 def guest_owns_history(guest):
     return 'owns=1' in (guest.call('coop.history').get('out') or '')
+
+
+def arch_calls(guest):
+    m = re.search(r'arch_calls=(\d+)', guest.call('coop.history').get('out') or '')
+    return int(m.group(1)) if m else -1
+
+
+def rejoin_history(host, guest, ck, cards, arch):
+    """Require a fresh Space world before comparing the actual cPlayer and cEmpire."""
+    before = epoch(guest)
+    guest.call('coop.leave')
+    time.sleep(3.0)
+    print('  guest rejoins:', (guest.call(lane.JOIN).get('out') or '').strip()[:120], flush=True)
+    loaded = before >= 0 and wait(lambda: epoch(guest) > before and 'Space' in guest.call('game.mode')['out'], 60)
+    ck(loaded, f'guest opened a fresh Space world ({before} -> {epoch(guest)})')
+    if not loaded:
+        return
+    ck(twoinst.wait_guest_in(host, guest, timeout=60) and wait(lambda: guest_owns_history(guest), 30),
+       'guest rejoined host Space session with own history active')
+
+    def restored():
+        current, _, _, index = read_history_game(guest)
+        return current == cards and index == arch
+
+    ck(wait(restored, 30), f'reloaded world has expected guest cards {cards} and archetype {arch}')
 
 
 def sr_home_planet(con):
@@ -151,6 +177,7 @@ def main():
         gid = guest_id(guest)
         print(f'  [plan] gid={gid} want tribe={want_t} civ={want_c} -> space={want_sp} (idx={want_arch_idx})', flush=True)
 
+        grants = arch_calls(guest)
         # Record guest's own Tribe and Civ Rivals outcomes on host
         for act in t_acts:
             print('  ', (host.call(f'coop.history tribe {gid} {act}').get('out') or '').strip(), flush=True)
@@ -190,40 +217,24 @@ def main():
 
         host.call(f'coop.history civ {gid} {alt_c_arg}')
         want_sp_after, want_arch_after = query_space_card(host, guest_cards0[0], guest_cards0[1], want_t, alt_c_card)
-        flipped = wait(
-            lambda: (read_history_game(guest)[0] or [''] * 5)[3] == alt_c_card
-            and (not want_sp_after or (read_history_game(guest)[0] or [''] * 5)[4] == want_sp_after)
-            and (want_arch_after < 0 or read_history_game(guest)[3] == want_arch_after),
-            15.0,
-        )
-        _, g_flip = log_state('civ_overtake', host, guest)
-        ck(flipped and g_flip[0][3] == alt_c_card,
-           f'Civ overtake (3 vs 2) flips guest cPlayer Civ card ({g_flip[0][3]} == {alt_c_card}, space={g_flip[0][4]} arch={g_flip[3]})')
+        expected = guest_cards0[:2] + [want_t, alt_c_card, want_sp_after]
 
-        # Rejoin persistence: guest leaves and rejoins, retains its own Tribe/Civ/Space cards & archetype
-        want_sp_after = g_flip[0][4]
-        want_arch_after = g_flip[3]
-        guest.call('coop.leave')
-        time.sleep(3.0)
-        print('  guest rejoins:', (guest.call(lane.JOIN).get('out') or '').strip()[:120], flush=True)
-        rejoined = wait(
-            lambda: 'client id=' in (guest.call('coop.status').get('out') or '')
-            and guest_owns_history(guest),
-            30.0,
-        )
-        ck(rejoined, 'guest rejoined host Space session with own history active')
-        ck(wait(lambda: guest_owns_history(guest), 30.0), 'guest own history active after rejoin')
-        wait(
-            lambda: (read_history_game(guest)[0] or [''] * 5)[2:5] == [want_t, alt_c_card, want_sp_after]
-            and read_history_game(guest)[3] == want_arch_after,
-            25.0,
-        )
-        time.sleep(1.5)
+        def overtake():
+            cards, _, _, idx = read_history_game(guest)
+            return cards == expected and idx == want_arch_after
+
+        flipped = want_arch_after >= 0 and wait(overtake, 15.0)
+        _, g_flip = log_state('civ_overtake', host, guest)
+        ck(flipped, f'Civ overtake (3 vs 2) updates cards and empire ({g_flip[0]} arch={g_flip[3]})')
+        after = arch_calls(guest)
+        ck(grants >= 0 and after == max(1, grants),
+           f'tally changes did not grant a second set of archetype tools ({grants} -> {after} calls)')
+
+        # Compare with the native calculation, never a potentially stale pre-leave index.
+        rejoin_history(host, guest, ck, expected, want_arch_after)
         h2, g2 = log_state('after_rejoin', host, guest)
-        ck(g2[0][2] == want_t and g2[0][3] == alt_c_card and g2[0][4] == want_sp_after,
-           f'after rejoin guest retained its own Tribe/Civ/Space cards ({g2[0][2:5]})')
-        ck(g2[3] == want_arch_after and g2[3] != h2[3],
-           f'after rejoin guest retained its own empire archetype ({g2[3]} != host {h2[3]})')
+        ck(g2[0] == expected and g2[3] == want_arch_after and g2[3] != h2[3],
+           f'after rejoin guest retained its cards and empire archetype ({g2[0]} arch={g2[3]})')
 
         ck.faults(host=host, guest=guest)
     finally:

@@ -385,6 +385,15 @@ static void test_midgame_pick_rules_and_update()
     CHECK(!stage_pickable(rearn, host_space, kCiv, kSpace));
     CHECK(apply_midgame_pick(rearn, host_space, mixed_try, kSpace, &acc) == 0 && !acc);
 
+    // BUG-1888: live changes only advance the previously applied index, never re-grant tools.
+    CHECK(follow_archetype(kSpaceZealot, kSpaceZealot, 12, kSpaceShaman));
+    CHECK(follow_archetype(kSpaceZealot, kSpaceZealot, 14, kSpaceShaman));
+    CHECK(!follow_archetype(kSpaceZealot, kSpaceZealot, 9, kSpaceShaman));
+    CHECK(!follow_archetype(kSpaceZealot, kSpaceShaman, 12, kSpaceShaman));
+    CHECK(!follow_archetype(kSpaceZealot, kSpaceZealot, 14, kSpaceZealot));
+    CHECK(!follow_archetype(kSpaceZealot, kSpaceZealot, -1, 0));
+    CHECK(!follow_archetype(0, 0, 12, kSpaceShaman));
+
     // GD-40: SpaceGame_SetArchetype runs AT MOST ONCE per campaign (any non-zero applied blocks further calls)
     CHECK(archetype_due(kSpaceZealot, kSpaceZealot, 9, 0));
     CHECK(!archetype_due(kSpaceZealot, kSpaceZealot, 9, kSpaceShaman));

@@ -707,6 +707,15 @@ inline bool archetype_due(uint32_t own, uint32_t cplayer_space, int empire_index
     return want >= 0 && cplayer_space == own && empire_index != want && applied == 0;
 }
 
+// BUG-1888: a live tally can change the card after the one-time tool grant. Only follow the index
+// we set, or catch up if the engine already set the new one. A third index may belong to a mission.
+inline bool follow_archetype(uint32_t own, uint32_t cplayer_space, int empire_index, uint32_t applied)
+{
+    const int previous = archetype_index(applied), want = archetype_index(own);
+    return previous >= 0 && want >= 0 && own != applied && own == cplayer_space &&
+           (empire_index == previous || empire_index == want);
+}
+
 // own history is in play: the switch on and every player its own creature (creature.mode own); host mode: one history
 inline bool active(bool fix, bool host_creature_mode) { return fix && !host_creature_mode; }
 

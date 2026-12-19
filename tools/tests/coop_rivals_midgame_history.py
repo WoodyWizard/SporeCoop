@@ -11,8 +11,8 @@ Space fixture, two players:
      - Guest's `cPlayer` cards [0..4] update to the chosen philosophy's 4 prior cards + Space archetype card.
      - Guest's native `cEmpire +0x58` updates to the chosen philosophy's archetype index.
      - Host's `cPlayer` cards and native `cEmpire +0x58` remain completely unchanged.
-  5. Verify guest can switch to a second philosophy (e.g. scientist / shaman) and pick an individual prior-stage
-     card (`coop.history pick cell ...`), updating `cPlayer` and `cEmpire +0x58` cleanly without duplicating tools.
+  5. Verify the guest cannot switch to a second philosophy (e.g. scientist / shaman) or pick an individual prior-stage
+     card (`coop.history pick cell ...`), protecting the one-time grant of archetype tools.
   6. Guest leaves and rejoins (`coop.leave` / `lane.JOIN`): verify the guest's picked cards and native
      `cEmpire +0x58` archetype persist across rejoin and do not revert to the host's cards.
   7. `SPORE_FIX_OFF=history.midgame_pick` twin (`rivals_midgame_history_off`): pick is refused and guest keeps
@@ -23,8 +23,8 @@ Space fixture, two players:
 import re
 import time
 
-import lane
 import twoinst
+from coop_rivals_history import guest_owns_history, log_state, read_history_game, rejoin_history
 from harness import waiter
 from twoinst import Checks, keyframe, start
 
@@ -50,20 +50,6 @@ EXPECTED_PRESETS = {
 }
 
 
-def read_history_game(con):
-    """Read real game state via `coop.history`: ([5 hex cards], social, combat, empire_arch_idx)."""
-    out = con.call('coop.history').get('out') or ''
-    m = re.search(r'game cards ((?:[0-9A-F]{8} ?){5}) social=(-?[\d.]+) combat=(-?[\d.]+)', out)
-    a = re.search(r'empire archetype=(-?\d+)', out)
-    if not m:
-        return [], 0.0, 0.0, None
-    return m.group(1).split(), float(m.group(2)), float(m.group(3)), (int(a.group(1)) if a else None)
-
-
-def guest_owns_history(guest):
-    return 'owns=1' in (guest.call('coop.history').get('out') or '')
-
-
 def parse_presets(host):
     out = host.call('coop.history presets').get('out') or ''
     got = {}
@@ -82,12 +68,6 @@ def parse_presets(host):
                 'match': m.group(9) == '1',
             }
     return got
-
-
-def log_state(label, host, guest):
-    h, g = read_history_game(host), read_history_game(guest)
-    print(f'  [{label}] host cards={h[0]} arch={h[3]} | guest cards={g[0]} arch={g[3]}', flush=True)
-    return h, g
 
 
 def main():
@@ -174,22 +154,11 @@ def main():
            f'GD-40: locked Cell stage pick {alt_cell_name} rejected; guest kept {phil1} ({g3[0]}, out="{out3}")')
 
         # 6. Leave & rejoin and verify locked phil1 philosophy + archetype persist across rejoin
-        guest.call('coop.leave')
-        time.sleep(3.0)
-        print('  guest rejoins:', (guest.call(lane.JOIN).get('out') or '').strip()[:120], flush=True)
-        rejoined = twoinst.wait_guest_in(host, guest, timeout=60) and wait(
-            lambda: 'client id=' in (guest.call('coop.status').get('out') or '')
-            and guest_owns_history(guest),
-            30.0,
-        )
-        ck(rejoined, 'guest rejoined host Space session with own history active')
-        got_rejoin = wait(
-            lambda: read_history_game(guest)[0] == want1_cards and read_history_game(guest)[3] == want1_idx,
-            25.0,
-        )
-        time.sleep(1.5)
+        rejoin_history(host, guest, ck, want1_cards, want1_idx)
+        retry = (guest.call(f'coop.history pick philosophy {phil2}').get('out') or '').strip()
+        ck('not picked' in retry, f'guest still rejects the second philosophy after reload ({retry})')
         h4, g4 = log_state('after_rejoin', host, guest)
-        ck(got_rejoin and g4[0] == want1_cards and g4[3] == want1_idx,
+        ck(g4[0] == want1_cards and g4[3] == want1_idx,
            f'guest retained picked {phil1} cards and empire archetype across rejoin ({g4[0]} arch={g4[3]})')
         ck(h4[0] == host_cards0 and h4[3] == host_arch0,
            f'host still kept original cards and archetype after rejoin ({h4[0]} arch={h4[3]})')
