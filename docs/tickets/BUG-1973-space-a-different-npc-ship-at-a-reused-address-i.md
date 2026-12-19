@@ -1,16 +1,16 @@
 ---
 id: BUG-1973
 title: Space: a different NPC ship at a reused address inherits fleet shots and identity
-status: open
+status: fixed
 kind: bug
 stage: Space
 reported: 2026-12-19
 source: BUG-0426 follow-up on squadron.cpp and unit lifetime
 role: both
 versions: 0.8.8.7
-fixed_in:
+fixed_in: unreleased
 branch: fix/stability-dec19
-commits:
+commits: 732fe970
 tests: space_coop, space_stale
 signature:
 docs:
@@ -41,5 +41,13 @@ produce a fresh mirror with a different game serial. On the host the test applie
 delayed shot before the next snapshot and checks actual HP, then verifies both games
 retire the old network id. This is a controlled substitution, independent of allocator timing.
 
+- FAIL in out/lab/20261219-145039, GOG 2024, lane 9, `fleet.ship_identity` off on
+  both games. The guest reused serial 7518, the host's ship lost HP from 47.50 to
+  45.00 and the old network id stayed in use.
+- PASS in out/lab/20261219-145540, `space_coop`. The guest's new mirror had serial
+  7520, the host's ship retained 47.50 HP and both games switched from id 1 to 2.
+  Ordinary shots in both directions still worked. Both games reported zero faults.
+
 ## History
 - 2026-12-19: opened.
+- 2026-12-19: reproduced with a stale registration and verified the fix on two games.
