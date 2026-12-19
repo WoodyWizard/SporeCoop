@@ -8,7 +8,7 @@ reported: 2026-12-18
 source: Discord #general report (2026-12-18) + live SPORE-lab audits
 role: both
 versions: 0.8.8.6
-fixed_in: unreleased
+fixed_in: 0.8.8.7
 branch:
 commits: bd8de3df
 tests: make test, tribe_far, tribe_rejoin_npcs, rivals_tribe, rivals_tribe_abilities_pets
@@ -40,3 +40,4 @@ Live `SPORE-lab` audits in Tribe Together and Tribe Rivals plus disassembly of `
 ## History
 - 2026-12-18: filed from Discord `#general` report and live `SPORE-lab` audits in Tribe Together and Tribe Rivals.
 - 2026-12-18: fixed across `view_centres.cpp`, `modes.cpp`, `npc_logic.h`, and `npc.cpp`; verified live in `SPORE-lab` and unit tests.
+- 2026-12-18: released in 0.8.8.7.

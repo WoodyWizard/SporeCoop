@@ -8,7 +8,7 @@ reported: 2026-12-17
 source: Discord #general report (2026-12-17) + binary & live SPORE-lab audits
 role: both
 versions: 0.8.8.6
-fixed_in: unreleased
+fixed_in: 0.8.8.7
 branch:
 commits: bd8de3df
 tests: make test, own_cards, own_cards_kills, own_cards_social, own_cards_space, own_cards_shared, rivals_creature
@@ -43,3 +43,4 @@ Binary analysis of `0x00D1F400`, `0x00D386A0` (`Creature_TraitScore`), and `0x00
 ## History
 - 2026-12-17: reported in Discord `#general`.
 - 2026-12-18: reproduced live in `SPORE-lab`, fixed across `history_logic.h`, `history.h`, `history.cpp`, `creature_rivals.cpp`, `wsync.cpp`, and `overrides_dc04aee5.sym`, and verified with unit tests, binary-truth checks, and live `SPORE-lab` runs.
+- 2026-12-18: released in 0.8.8.7.

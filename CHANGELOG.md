@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [0.8.8.7] - 2026-12-18
+
+Targeted co-op stability patch fixing two community-reported multiplayer issues (`BUG-1874`, `BUG-1875`): guests missing or seeing misplaced wild creatures in nearby Tribe Stage nests (Together and Rivals), and guests still inheriting the host's consequence trait or cached consequence abilities in Creature and Tribe Stages. Fully wire-compatible with `0.8.6` through `0.8.8.6`.
+
+### Fixed
+- **Tribe Stage Wild Nest Visibility & Placement on Guests (`BUG-1874`)**:
+  - Updated `views::h_Relevance` (`view_centres.cpp`) to use Spore's full camera relevance radii (`100 m / 150 m`) instead of the smaller `75 m / 112 m` village sphere for partner view spheres, and added `75 m / 112 m` village spheres for rival guests' villages in Tribe Rivals so nearby nests stay active on the host even when a guest pans away.
+  - Replaced single-cached-herd lookup in `npc.cpp` (`proxy_herd` and `away_locals`) with nearest-nest selection (`pick_best_nest_herd_index` / `find_best_nest_herd`, preferring enabled `+0x218` nests on near ties) so multi-nest wild species are never dumped into distant or disabled nests `127-150 m` away.
+  - Widened RTS view sync relevance to `150 m` (`kRtsViewRelevance`), added viewport-center planet raycast fallback when the RTS cursor is off-planet or over HUD/minimap (`modes.cpp`), retried `creations::local_species()` in `guest_tick` for late-arriving custom wild species, and extended `check_listed()`, live proxy visibility restore, and `h_CreatureViewUpdate` LOD keep-alive to Tribe Stage (`BUG-1874`).
+- **Guest Consequence Traits & Cached Consequence Abilities (`BUG-1875`)**:
+  - Cleared all four cached `cPlayer+0x698` consequence ability bitmask keys (`0x05FF7927` / `0x05FF7928` Creature and `0x05FF7BAF` / `0x05FF7BB6` Tribe, verified against `SporeApp.exe` `0x00D1F400` in `binary_truth_check.py`) and called `AbilityBar_Rebuild()` on card changes and once per `(world_epoch, mode)` once the HUD bar and avatar are ready, so guests receive their own Raging Roar / Siren Song / Summon Flock and Tribal consequence abilities instead of stale host caches.
+  - Computed guests' Creature consequence cards using `creature_card_from_progress()` with live `Creature_TraitDenom` (`0x01582E38`) and `Timeline_DispositionClamp` (`0x016ACE30`) whenever a guest's Cell card differs from the host's, eliminating host `UITimeline+0x250` Cell bias leakage.
+  - Stopped seeding host `social`/`combat` progress into newly seen guests in Rivals mode (`seed_for_mode`), credited `history::combat_win(actor, 25.0f)` on guest wild species extinctions in Creature Rivals, guarded `wsync` `"stages"` before the first `K_RECORD` arrives (`guest_awaits_own()`), preserved in-memory Cell records on first world bind (`book_load()`), and accepted late Cell->Creature `K_CELL` updates (`BUG-1875`).
+
 ## [0.8.8.6] - 2026-12-17
 
 Deep binary-truth and multiplayer UX hardening patch resolving **15 P0/P1 defects and game-data table mismatches (`BUG-1859` through `BUG-1873`)** across every stage: urgent Tribal guest thrown-spear crash fix, full resolution of missing/greyed-out guest Creature social bars, guest mating, Siren Song, Summon Flock, packmate social echoes, and corpse snapping, Tribe Rivals stuck-at-0% musical socializing, guest Beastmaster, alert/Shared Chieftain/Outfitter fixes, all 13 Cell Rivals part slots and partner electric VFX, Creature starter-tier & live `shared_dna` wallet fixes, Space badge sync & giftable consumables, Civ Rivals Static Bomb protection, Galactic Adventures Scan/Stone Axes/shared-lives/guest-led fixes, safe fullscreen RTSS crash dialogs, and automated binary-truth verification against `SporeApp.exe` / `.package` data. Fully wire-compatible with `0.8.6` through `0.8.8.5`.

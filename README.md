@@ -78,11 +78,18 @@
 
 The **0.8 line** brings full **Rivals mode** across all five stages, **co-op Galactic Adventures** with a **Shared
 Adventure Editor**, independent per-player evolution, native Windows performance optimizations, and 5-language UI. The
-latest releases (**`v0.8.6` through `v0.8.8.6`**) deliver **full stage action & Guest-to-Guest parity**, **Rivals
+latest releases (**`v0.8.6` through `v0.8.8.7`**) deliver **full stage action & Guest-to-Guest parity**, **Rivals
 Fog-of-War privacy**, **100% 5-language UI coverage**, a **69-item gameplay & game-design balance overhaul**, and
 **525+ independently verified stability, ABI, binary-truth, gameplay, and performance fixes**.
 
-### Latest highlights (`0.8.6` - `0.8.8.6`)
+### Latest highlights (`0.8.6` - `0.8.8.7`)
+- **🏕️ Tribe Wild Nest Visibility & Guest Consequence Trait Fixes (`0.8.8.7`):** fixed guests missing or seeing
+  misplaced wild creatures in nearby Tribe Stage nests (`BUG-1874`: full `100 m / 150 m` partner camera relevance
+  spheres + Tribe Rivals guest village spheres, nearest-nest herd placement, `150 m` RTS sync radius, viewport-center
+  cursor fallback, and Tribe LOD/visibility parity) and fixed guests receiving the host's consequence trait or cached
+  consequence abilities (`BUG-1875`: invalidating all four `cPlayer+0x698` Creature/Tribe bitmask cache keys +
+  `AbilityBar_Rebuild`, independent guest Cell bias in Creature card scoring, zeroed Rivals progress seeding, Creature
+  Rivals extinction combat credit, and early `wsync` `"stages"` protection).
 - **🔬 Binary-Truth Verification, Tribal Crash Fix & Social Bar Overhaul (`0.8.8.6`):** resolved 15 P0/P1 defects and
   binary-truth table mismatches across every stage (`BUG-1859` - `BUG-1873`): fixed the `v0.8.8.5` Tribal guest
   thrown-spear crash (`cThrownSpear`), Tribe Rivals stuck-at-0% musical socializing (`ScopedSocialUi` delta queue),
