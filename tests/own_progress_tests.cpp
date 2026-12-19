@@ -2,6 +2,7 @@
 #include <cstdio>
 
 #include "own_progress_logic.h"
+#include "revive_logic.h"
 
 using namespace own_progress;
 
@@ -79,8 +80,44 @@ static void restore_retries()
     CHECK(writes == 2); // Preserve Rivals starter and core.progress_restore off.
 }
 
+static void queued_rewards()
+{
+    GuestGains gains;
+    Values game{kCreature, 100, 150}, report = game;
+    float debt = 5;
+    auto pay = [&](float gross) {
+        game.dna += revive::pay_from_gain(debt, gross);
+        game.bar += gross;
+        ++game.level; // The game may grant an upgrade during AddEvolutionPoints.
+    };
+    auto read = [&](Values& v) {
+        v = game;
+        return true;
+    };
+    gains.queue(15, 1);
+    gains.queue(5, 1);
+    gains.awaiting_debt = true;
+    CHECK(!gains.flush(1, report, pay, read));
+    CHECK(gains.owed == 20 && game.dna == 100 && debt == 5);
+    gains.awaiting_debt = false;
+    CHECK(gains.flush(1, report, pay, read));
+    CHECK(report == game && report.dna == 115 && report.bar == 170 && report.level == 1 && debt == 0);
+    CHECK(gains.flush(1, report, pay, read));
+    CHECK(report.dna == 115 && report.level == 1 && gains.owed == 0);
+
+    gains.queue(10, 1);
+    CHECK(!gains.flush(0, report, pay, read));
+    CHECK(gains.flush(2, report, pay, read));
+    CHECK(gains.owed == 0 && game.dna == 115);
+    gains.queue(10, 1);
+    gains.queue(5, 2);
+    CHECK(!gains.flush(2, report, pay, [](Values&) { return false; }));
+    CHECK(gains.owed == 0 && game.dna == 120); // Failed read suppresses this report without a second payout.
+}
+
 int main()
 {
+    queued_rewards();
     restore_retries();
     world_changes();
     table_switches();

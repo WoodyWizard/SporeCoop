@@ -285,6 +285,41 @@ inline bool restore_guest(uint32_t mode, const Values* saved, const Values* curr
     return true;
 }
 
+// BUG-1895 / BUG-1906: a reward earned while loading belongs to that save. Keep its gross value
+// until the guest has both its own wallet and its revive debt. The evolution bar gets the gross gain.
+struct GuestGains {
+    float owed = 0;
+    uint32_t world = 0;
+    bool awaiting_debt = false;
+
+    void queue(float amount, uint32_t id)
+    {
+        if (id && world && id != world)
+            owed = 0;
+        if (id)
+            world = id;
+        owed += amount;
+    }
+
+    // BUG-1896: re-read the game before publishing a report, including any brain upgrade.
+    template <typename Credit, typename Read>
+    bool flush(uint32_t id, Values& report, Credit credit, Read read)
+    {
+        if (!(owed > 0))
+            return true;
+        if (awaiting_debt || (world && !id))
+            return false;
+        const float gain = owed;
+        owed = 0;
+        const bool same_world = !world || world == id;
+        world = 0;
+        if (!same_world)
+            return true;
+        credit(gain);
+        return read(report);
+    }
+};
+
 // ---- MSG_PROGRESS (76, creature family): u8 kind, payload
 enum Kind : uint8_t {
     kAsk = 1,    // guest -> host: u32 mode. A copy of the host's world opened here: my values of this stage, please

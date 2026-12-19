@@ -159,8 +159,7 @@ static uint32_t g_synced_mode, g_synced_epoch, g_synced_world; // the copy our v
 static bool g_synced;
 static double g_ask_at = -100, g_report_at = -100, g_stage_since = -1, g_wait_told_at = -100;
 static Values g_last_report;
-static float g_gain_owed;     // spendable DNA gains that came while this game had no creature
-static float g_gain_bar_owed; // BUG-1868: full evolution-bar gains owed while this game had no creature (GD-26)
+static GuestGains g_guest_gains;
 // WP-R1 (BUG-1472): the revive's progress debt of this guest (the host's word: kDebt), reported back when gains pay it
 static float g_debt, g_debt_reported;
 static double g_debt_report_at = -100;
@@ -520,6 +519,17 @@ static bool apply_values(const Values& want, const Values& cur)
     return true;
 }
 
+static void credit_gain(float gross, const char* why)
+{
+    // BUG-1868: a revive debt reduces spendable DNA only.
+    const float left = pay_debt(gross);
+    if (left < gross)
+        game::dna_set_and_bar(std::max(0.f, game::dna() + left), gross);
+    else
+        game::dna_add_raw(gross);
+    H->log(M, SK_INFO, "own progress: +%.0f DNA (bar +%.0f) of our %s (paid on the host's game)", left, gross, why);
+}
+
 static void guest_tick(double now)
 {
     const uint32_t m = game::mode_id();
@@ -546,19 +556,12 @@ static void guest_tick(double now)
         g_asks++;
         return;
     }
-    if ((g_gain_owed > 0 || g_gain_bar_owed > 0) && !world::cinematic_playing() && m == modes::kCreature &&
-        game::avatar()) {
-        const float bar_gain = std::max(g_gain_bar_owed, g_gain_owed);
-        if (g_gain_owed < bar_gain - 0.001f)
-            game::dna_set_and_bar(std::max(0.f, game::dna() + g_gain_owed), bar_gain);
-        else
-            game::dna_add_raw(g_gain_owed);
-        H->log(M, SK_INFO, "own progress: +%.0f DNA (bar +%.0f) of our deeds paid while we had no creature",
-               g_gain_owed, bar_gain);
-        g_gain_owed = 0;
-        g_gain_bar_owed = 0;
+    if (m == modes::kCreature && g_guest_gains.owed > 0) {
+        if (world::cinematic_playing() ||
+            !g_guest_gains.flush(w, v, [](float gain) { credit_gain(gain, "queued deeds"); }, local_values))
+            return;
     }
-    if (g_debt != g_debt_reported && now - g_debt_report_at >= 1.0) { // WP-R1: our gains paid some of the debt
+    if (!g_guest_gains.awaiting_debt && g_debt != g_debt_reported && now - g_debt_report_at >= 1.0) {
         g_debt_reported = g_debt;
         g_debt_report_at = now;
         send_debt(0, kDebtSet, g_debt);
@@ -793,19 +796,10 @@ void take_gain(float dna, const char* why)
     if (!(dna > 0) || dna > 10000)
         return;
     g_gains_in++;
-    // WP-R1 (BUG-1472) / GD-26 (BUG-1868): revive debt deducts spendable DNA only; the evolution bar still advances by orig.
-    const float orig = dna;
-    const float left = pay_debt(orig);
-    if (game::mode_id() == modes::kCreature && game::avatar()) {
-        if (left < orig)
-            game::dna_set_and_bar(std::max(0.f, game::dna() + left), orig);
-        else
-            game::dna_add_raw(orig);
-    } else {
-        g_gain_owed += left;
-        g_gain_bar_owed += orig;
-    }
-    H->log(M, SK_INFO, "own progress: +%.0f DNA (bar +%.0f) of our %s (paid on the host's game)", left, orig, why);
+    if (game::mode_id() == modes::kCreature && game::avatar() && guest_synced() && !g_guest_gains.awaiting_debt)
+        credit_gain(dna, why);
+    else
+        g_guest_gains.queue(dna, game::mode_id() == modes::kCreature ? modes::current_world() : world_now());
 }
 
 void on_message(uint8_t from, net::Reader& r)
@@ -881,6 +875,8 @@ void on_message(uint8_t from, net::Reader& r)
         if (act != g_host_active)
             H->log(M, SK_INFO, "own progress: the host %s", act ? "plays own progress" : "does not play own progress");
         g_host_active = act;
+        if (!act)
+            g_guest_gains.awaiting_debt = false;
         g_table = std::move(t);
         g_table_got = H->time_seconds();
         g_tables_in++;
@@ -898,6 +894,8 @@ void on_message(uint8_t from, net::Reader& r)
             !restore_guest(mode, has ? &v : nullptr, &current, g_restore_fix && (rival || active()), rival, apply_values))
             return; // BUG-1894: retry instead of reporting the host copy as our own progress.
         g_sets++;
+        // In Together, kDebtSet follows kSet on the reliable channel. Rivals may send kSet alone.
+        g_guest_gains.awaiting_debt = mode == modes::kCreature && g_host_active && !rival;
         g_synced = true;
         g_synced_mode = mode;
         g_synced_epoch = game::stage_epoch(mode);
@@ -917,6 +915,8 @@ void on_message(uint8_t from, net::Reader& r)
         g_debt_in++;
         g_debt = op == kDebtAdd ? std::min(revive::kMaxDebt, g_debt + d) : d;
         g_debt_reported = g_debt; // (the host knows it)
+        if (op == kDebtSet)
+            g_guest_gains.awaiting_debt = false;
         if (op == kDebtAdd) {
             char b[256];
             snprintf(b, sizeof b,
@@ -947,8 +947,7 @@ static void on_session_end()
     g_table_got = -100;
     g_table_last.clear();
     g_table_throttle = {};
-    g_gain_owed = 0;
-    g_gain_bar_owed = 0;
+    g_guest_gains = {};
     g_debt = g_debt_reported = 0; // (the host keeps it in its record and gives it back after our kAsk)
     g_debt_report_at = -100;
     g_was_full = g_was_all = false;
@@ -1051,7 +1050,7 @@ std::string status()
              "reports_in=%u reports_out=%u gains_out=%u gains_in=%u owed=%.1f holds=%u forced=%u resumes=%u tables_in=%u "
              "full_notices=%u all_notices=%u waits_told=%u refused_starts=%u kicked=%u loaded=%u saved=%u\n",
              (int)g_decided, (int)g_effective, (int)g_host_active, (int)g_synced, (int)g_gate.pending, (int)g_gate.at_end,
-             g_asks, g_sets, g_applied, g_reports_in, g_reports_out, g_gains_out, g_gains_in, g_gain_owed, g_holds,
+             g_asks, g_sets, g_applied, g_reports_in, g_reports_out, g_gains_out, g_gains_in, g_guest_gains.owed, g_holds,
              g_forced, g_resumes, g_tables_in, g_full_notices, g_all_notices, g_waits_told, g_refused_starts, g_kicked,
              g_loaded, g_saved);
     out += b;
