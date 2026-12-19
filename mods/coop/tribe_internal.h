@@ -681,7 +681,11 @@ extern uint32_t g_away_trees_ended;
 void away_tree_end_tick();
 void guest_tick(double now);
 extern std::unordered_map<uint8_t, void*> g_chief;
-extern std::unordered_map<void*, float> g_chief_scale;
+struct ChiefScale {
+    float base = 1.f;
+    uint32_t serial = 0;
+};
+extern std::unordered_map<void*, ChiefScale> g_chief_scale;
 extern uint32_t g_duet_ticks;
 extern void* g_epic;
 extern void* g_epic_herd;

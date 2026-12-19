@@ -227,9 +227,9 @@ std::string debug(const std::vector<std::string>& a)
         // now held this member (another tribe's citizen): the next chiefs_tick must leave it alone
         // (BUG-0081; before the fix it got the old chief's size, 2.0 here)
         void* c = local_of((uint16_t)atoi(a[1].c_str()));
-        if (!c)
+        if (!c || !game::listed(c, kMemberNoun))
             return "no such member";
-        g_chief_scale[c] = 2.f;
+        g_chief_scale[c] = {2.f, game::object_serial(c) ^ 1u}; // BUG-1933: a different object at this address
         return "stale chief entry for #" + a[1];
     }
     if (a.size() >= 2 && a[0] == "scale") { // scale <id>: the member's size in the game (spatial GetScale)

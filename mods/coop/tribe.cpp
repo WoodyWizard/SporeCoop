@@ -5376,7 +5376,7 @@ static uintptr_t a_CitizenTD, a_HealTick, a_PatientOf, a_AddFood, a_FoodFx, a_Cr
 static std::unordered_map<void*, std::unordered_map<uint8_t, double>> g_pincer; // enemy tribe -> owner -> time
 static std::unordered_map<void*, double> g_pincer_told;
 std::unordered_map<uint8_t, void*> g_chief;                              // owner -> chief citizen
-std::unordered_map<void*, float> g_chief_scale;                          // chief -> its own scale
+std::unordered_map<void*, ChiefScale> g_chief_scale; // BUG-1933: base size belongs to one citizen incarnation
 static std::unordered_map<uint8_t, double> g_cons_unequip_notice_at; // GD-13: throttle unequip tool notice
 // BUG-0422: the departed player's chief (a pointer into this game) and its pincer hits stayed under its id
 PLAYER_STATE(
@@ -5496,11 +5496,17 @@ static int ui_mode()
     return ui && !IsBadReadPtr((uint8_t*)ui + 0x390, 4) ? F<uint8_t>(ui, 0x390) : -1;
 }
 
+static bool current_chief_ref(void* c)
+{
+    auto it = g_chief_scale.find(c);
+    return it != g_chief_scale.end() && game::alive({c, it->second.serial, kMemberNoun});
+}
+
 bool is_chief(void* c)
 {
     for (auto& [o, ch] : g_chief)
         if (ch == c)
-            return true;
+            return !g_fix_chiefs || current_chief_ref(c);
     return false;
 }
 
@@ -5547,7 +5553,9 @@ static void restore_chief_scales(const std::unordered_map<uint8_t, void*>* keep)
                 return;
             void** b = F<void**>(t, kMembersOff);
             void** e = F<void**>(t, kMembersOff + 4);
-            for (void** it = b; it && it < e && mem.size() < 512; ++it)
+            if (!b || !e || e <= b || e - b > 256 || !skg::readable(b, (size_t)(e - b) * sizeof(void*)))
+                return;
+            for (void** it = b; it < e && mem.size() < 512; ++it)
                 if (*it)
                     mem.insert(*it);
         };
@@ -5560,15 +5568,17 @@ static void restore_chief_scales(const std::unordered_map<uint8_t, void*>* keep)
             for (auto& [o, c] : *keep)
                 if (c == it->first)
                     still = true;
-        if (still) {
+        // BUG-1933: The address may already belong to a new citizen, even a new chief.
+        // Discard its predecessor's base before deciding which chiefs to keep.
+        bool member = mem.count(it->first) && game::alive({it->first, it->second.serial, kMemberNoun});
+        if (still && (!g_fix_chiefs || member)) {
             ++it;
             continue;
         }
-        bool member = mem.count(it->first) != 0;
         if (g_fix_chiefs ? member : game::object_alive(it->first)) {
             if (!member)
                 g_chief_bad_calls++; // the old check let a call into a non-member through (test)
-            vcall<void>((uint8_t*)it->first + 0xC0, 0x40 / 4, it->second);
+            vcall<void>((uint8_t*)it->first + 0xC0, 0x40 / 4, it->second.base);
             g_chief_restores++;
         } else
             g_chief_gone++; // gone from the tribe: nothing to restore
@@ -5583,6 +5593,8 @@ static void chiefs_tick()
     std::unordered_map<uint8_t, uint16_t> best;
     for (void* t : owned_tribes())
         for (void* c : members(t)) {
+            if (g_fix_chiefs && !game::listed(c, kMemberNoun))
+                continue;
             uint8_t o = owner_of(c);
             uint16_t id = member_id(c);
             // a knocked-out member (the game's chieftain waits for its respawn with 0 health) leads nobody
@@ -5600,7 +5612,7 @@ static void chiefs_tick()
             float sc = vcall<float>(c, 0x80 / 4, 0); // GetDesiredScale(int), ret 4
             if (sc <= 0.01f || sc > 10.f)
                 sc = 1.f;
-            g_chief_scale[c] = sc;
+            g_chief_scale[c] = {sc, game::object_serial(c)};
             vcall<void>((uint8_t*)c + 0xC0, 0x40 / 4, sc * 1.3f);
         }
     g_chief = want;
@@ -5613,7 +5625,7 @@ static bool near_own_chief(void* c, uint8_t owner)
         return false;
     // BUG-1053: g_chief is chiefs_tick's table; a hit in the game's update before the next tick may come after the
     // chief left (a fall, drop_chief): its position is read only while the game's list has it (walked here: a hook)
-    if (g_cmd_listed_fix && !game::listed(it->second, 0x18EB4B7u)) {
+    if (g_cmd_listed_fix && !current_chief_ref(it->second)) {
         g_cmd_gone++;
         return false;
     }
@@ -9750,9 +9762,9 @@ std::string status()
         for (auto& [o, c] : g_chief) {
             auto it = g_chief_scale.find(c);
             char sb[32];
-            bool ok = !npc::entries_listed() || game::listed(c);
+            bool ok = it != g_chief_scale.end() && game::alive({c, it->second.serial, kMemberNoun});
             snprintf(sb, sizeof sb, ok ? " %u:%.2f" : " %u:gone", o,
-                     ok && it != g_chief_scale.end() && it->second > 0 ? game::scale(c) / it->second : 0.f);
+                     ok && it->second.base > 0 ? game::scale(c) / it->second.base : 0.f);
             scales += sb;
         }
     }
