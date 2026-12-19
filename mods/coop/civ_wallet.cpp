@@ -47,7 +47,7 @@ static bool g_have;           // the host's K_SET arrived for this Civ world
 static uint32_t g_applied;    // the last host operation applied
 static uint32_t g_asked_epoch; // game::stage_epoch(kCiv) of the wallet asked for / given
 static double g_last_report = -1e9, g_last_ask = -1e9;
-static double g_pending;      // host changes that came while the game had no player civilization
+static std::vector<double> g_pending; // BUG-1899: preserve the order of changes during a missing player civilization
 // ---- counters (coop.wallet) ----
 static struct {
     uint32_t asks, asks_early, asks_refused, sets, adds, reports, reports_bad, charges, refunds, newcomers, kept_back,
@@ -364,7 +364,7 @@ PayAs::PayAs(int player)
     on_ = true;
     player_ = (uint8_t)player;
     host_money_ = (double)civ::F<float>(civ_, kWealth);
-    wallet_ = it->second.led.value();
+    wallet_ = civwallet::stored_money(it->second.led.value());
     set_money(civ_, wallet_);
     g_paying_as = true;
 }
@@ -570,7 +570,7 @@ void on_message(uint8_t from, net::Reader& r)
     if (!r.ok() || !civwallet::amount_ok(v) || own_world::elsewhere())
         return;
     if (kind == K_ADD && g_have && seq > g_applied && !civ) { // (no player civilization now: applied when it is back)
-        g_pending += v;
+        g_pending.push_back(v);
         g_applied = seq;
         return;
     }
@@ -580,7 +580,7 @@ void on_message(uint8_t from, net::Reader& r)
         set_money(civ, v);
         g_have = true;
         g_applied = seq;
-        g_pending = 0;
+        g_pending.clear();
         g_last_report = -1e9;
         g_n.sets++;
         if (C.feed) {
@@ -589,7 +589,10 @@ void on_message(uint8_t from, net::Reader& r)
             C.feed(b);
         }
     } else if (g_have && seq > g_applied) {
-        set_money(civ, money_of(civ) + v);
+        // A later operation may arrive before the first tick after the editor.
+        set_money(civ, civwallet::apply_pending(money_of(civ), g_pending) + v);
+        g_n.adds += (uint32_t)g_pending.size();
+        g_pending.clear();
         g_applied = seq;
         g_n.adds++;
     }
@@ -615,7 +618,7 @@ static void reset_session()
     g_applied = 0;
     g_asked_epoch = 0;
     g_paying_as = false;
-    g_pending = 0;
+    g_pending.clear();
     g_host_epoch = 0;
 }
 LIFECYCLE_HOOK("civ.wallet", lifecycle::kSessionEnd, -43, [](const lifecycle::Ctx&) { reset_session(); }, false);
@@ -655,15 +658,17 @@ void tick(double now)
     if (epoch != g_asked_epoch || own_world::elsewhere()) { // another Civ world: its wallet is asked for again
         g_asked_epoch = epoch;
         g_have = false;
-        g_pending = 0;
+        g_pending.clear();
         if (own_world::elsewhere())
             return;
     }
     if (!in_civ_world()) // an editor keeps the wallet (the stage's world is the same)
         return;
-    if (g_pending != 0 && g_have) {
-        set_money(civ::player_civ(), money_of(civ::player_civ()) + g_pending);
-        g_pending = 0;
+    if (!g_pending.empty() && g_have) {
+        void* civ = civ::player_civ();
+        set_money(civ, civwallet::apply_pending(money_of(civ), g_pending));
+        g_n.adds += (uint32_t)g_pending.size();
+        g_pending.clear();
     }
     if (!g_have) {
         if (now - g_last_ask >= kAskEvery) { // until the host plays its Civ world and answers

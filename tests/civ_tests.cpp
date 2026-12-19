@@ -230,6 +230,38 @@ static void test_wallets()
     CHECK(l.report(4, 990)); // it spent 10 of its own meanwhile
     CHECK(l.value() == 740 && l.sent.size() == 2);
     CHECK(l.report(6, 740) && l.value() == 740 && l.sent.empty());
+    // BUG-1899: A partial acknowledgement must not change the predicted wallet at either clamp.
+    CHECK(apply_pending(2, {-10, 20}) == 20);
+    CHECK(apply_pending(99999992, {20, -16}) == 99999984);
+    CHECK(apply_pending(70000000, {5, 5}) == 70000016);
+    l.set(1, 2);
+    l.op(2, -10);
+    l.op(3, 20);
+    CHECK(l.value() == 20);
+    CHECK(l.report(2, 0) && l.value() == 20);
+    l.set(1, 99999992);
+    l.op(2, 20);
+    l.op(3, -16);
+    CHECK(l.value() == 99999984);
+    CHECK(!l.report(2, 100000001));
+    CHECK(l.report(2, static_cast<float>(kMoneyMax)) && l.value() == 99999984);
+    CHECK(l.report(3, 99999984) && l.sent.empty());
+    // BUG-1900: The engine writes +0x98 as float after each operation. At this balance one ULP is 8.
+    l.set(1, 70000000);
+    l.op(2, 5);
+    l.op(3, 5);
+    CHECK(l.value() == 70000016);
+    CHECK(l.report(2, 70000008) && l.value() == 70000016);
+    CHECK(l.report(3, 70000016) && l.sent.empty());
+    // A sequence of reports alone cannot grow a wallet by accumulating rounding allowances.
+    l.set(1, 100);
+    for (int i = 0; i < 10; ++i)
+        l.report(1, l.value() + 1);
+    CHECK(l.value() == 100);
+    l.note_local_credit(25);
+    CHECK(l.report(1, 125) && l.value() == 125 && l.local_credit_budget == 0);
+    CHECK(!l.report(1, 126) && l.value() == 125);
+
     // turning it off: the kept wallets go back to the host once (sum before = sum after), bad entries are skipped
     CHECK(merge_back(1000, {500, 250}) == 1750);
     CHECK(merge_back(1000, {std::numeric_limits<double>::quiet_NaN(), -5, 2e9}) == 1000);

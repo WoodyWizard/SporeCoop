@@ -36,6 +36,17 @@ constexpr double kMoneyMax = 99999999.0; // the game's money clamps to 0..99 999
 inline bool amount_ok(double v) { return std::isfinite(v) && v >= -kMoneyMax && v <= kMoneyMax; }
 inline double clamp_money(double v) { return !std::isfinite(v) || v < 0 ? 0 : v > kMoneyMax ? kMoneyMax : v; }
 
+// BUG-1899 / BUG-1900: The engine writes +0x98 as a float after every change. At the
+// wallet ceiling the stored float is 100000000, while the portable balance is capped at 99999999.
+inline double stored_money(double v) { return static_cast<float>(clamp_money(v)); }
+
+inline double apply_pending(double balance, const std::vector<double>& pending)
+{
+    for (double delta : pending)
+        balance = stored_money(balance + delta);
+    return balance;
+}
+
 constexpr uint8_t kSharedCity = 0xFD; // civ_internal.h kShared
 
 // the guests' parts of an income `gain` the host's game took: `owners` has one entry per player city (its owner id,
@@ -201,7 +212,7 @@ struct Ledger {
 
     void set(uint32_t seq, double v)
     {
-        reported = clamp_money(v);
+        reported = stored_money(v);
         acked = seq;
         last_sent = seq;
         local_credit_budget = 0;
@@ -220,38 +231,38 @@ struct Ledger {
         if (amount_ok(amount) && amount > 0.0)
             local_credit_budget = clamp_money(local_credit_budget + amount);
     }
+    double predicted(uint32_t applied) const
+    {
+        double balance = reported;
+        for (const auto& s : sent) {
+            if (s.first > applied)
+                break;
+            balance = stored_money(balance + s.second);
+        }
+        return balance;
+    }
     // a report: false (ignored) when it is older than the last one, exceeds last_sent, is not a sane amount,
     // or attempts to jump above host-known expected balance + verified local credits (BUG-1724).
     bool report(uint32_t applied, double money)
     {
-        if (!amount_ok(money) || money < 0.0 || applied < acked || applied > last_sent)
+        if (!std::isfinite(money) || money < 0.0 || applied < acked || applied > last_sent)
             return false;
-        double expected = reported;
-        for (const auto& s : sent) {
-            if (s.first <= applied)
-                expected = clamp_money(expected + s.second);
-        }
-        double clamped = clamp_money(money);
-        double max_allowed = clamp_money(expected + local_credit_budget);
-        if (clamped > max_allowed + 1.0)
+        const double expected = predicted(applied);
+        // Compare against the reachable float. A fixed +1 allowance compounds on every report.
+        if (money > stored_money(expected + local_credit_budget))
             return false;
-        if (clamped > expected) {
-            double used = clamped - expected;
+        const double actual = stored_money(money);
+        if (actual > expected) {
+            double used = actual - expected;
             local_credit_budget = used >= local_credit_budget ? 0.0 : (local_credit_budget - used);
         }
         acked = applied;
-        reported = clamped;
+        reported = actual;
         while (!sent.empty() && sent.front().first <= applied)
             sent.pop_front();
         return true;
     }
-    double value() const
-    {
-        double v = reported;
-        for (auto& s : sent)
-            v += s.second;
-        return clamp_money(v);
-    }
+    double value() const { return clamp_money(predicted(last_sent)); }
 };
 
 // BUG-1724: cross-world store switch helper. Before switching g_store_serial from World A to World B,
