@@ -179,15 +179,15 @@ struct Watch {
 // a new knockout of that player starts (a repeated or older request does not; a strictly newer id replaces an orphaned active watch)
 inline bool begin_ok(const Watch& w, uint32_t id) { return id && (!w.id || int32_t(id - w.id) > 0); }
 enum class Step : uint8_t { Waiting, Revived, Expired };
-inline Step step(Watch& w, bool near, double now, double window)
+inline Step step(Watch& w, bool helper_nearby, double now, double window)
 {
     if (!w.active)
         return Step::Waiting;
-    if (!near)
+    if (!helper_nearby)
         w.near_since = -1;
     else if (w.near_since < 0)
         w.near_since = now;
-    const bool saved = !w.gave_up && near && w.near_since + kHoldS <= std::min(now, w.begin + window);
+    const bool saved = !w.gave_up && helper_nearby && w.near_since + kHoldS <= std::min(now, w.begin + window);
     if (saved)
         return Step::Revived;
     if (w.gave_up || now - w.begin >= window)
