@@ -5164,19 +5164,41 @@ Verified via Ghidra (`dc04aee5`, GOG 2024) and Wine lab runtime (`20261125-16440
   host buys an instrument rack and mirrors it via `make_tool_in`, the guest must also run `AbilityBar_Rebuild` outside
   the frame so row 0 populates and keys `1`/`2`/`3` map to instrument slots `3`/`4`/`5`.
 * ✔ `SporeCoop::AbilityBar_Status` `0x00D49220` -> `0x00D1FB30(slot)` and `SporeCoop::AbilityBar_Use` `0x00D49560` ->
-  `0x00D1FE00(slot)`: for instrument slots `3/4/5` (tools `4/5/6`: Didgeridoo, Maracas, Horn), scans selected citizens
+  `0x00D1FE00(slot)`: for instrument slots `3/4/5` (tools `4/5/6`: Wooden Horns, Maracas, Didgeridoos), scans selected citizens
   in BT node `0xB46E8803`, checks `SocialSession +0x51 != 0` (`can_play`), resolves ability index via
   `Creature_AbilityIndex` (`0x00D1E5C0`), verifies cooldown `*(float*)(*(uint8_t**)(c + 0xC28) + idx * 0x10 + 4) >= 1.0f`,
   and posts `BT_PostStimulus(c->ai + 8, 0x10000000, 0, 10.0f, nullptr)` with `*(int*)(stim + 0xC) = idx`. Status returns
   `0` usable, `0xF` wait/cooldown, `0xE` no matching musician.
 * ✔ `SocialSession` (`SporeCoop::SocialSession_Get` `0x00D9F490`): `+0x04` state (`1` walking, `4` pre-performance
   intro before `5` playing, `6` failed), `+0x0C` target `cTribe*`, `+0x51` `can_play` byte, `+0xE8` native performance
-  UI `[TribeGameUI + 0x50]`, `+0x1DC` requested instrument (`2` Didgeridoo / tool 4, `0` Maracas / tool 5, `1` Horn /
+  UI `[TribeGameUI + 0x50]`, `+0x1DC` requested instrument (`2` Wooden Horns / tool 4, `0` Maracas / tool 5, `1` Didgeridoos /
   tool 6, `-1` none). Performance UI `[TribeGameUI + 0x50]` (`TribeGameUI = vcall(cTribeUI_Get(), 0x6C/4)`): `+0x0C`
   `UILayout*` (shown/hidden via `UTFWin::UILayout::SetVisible`, reachable via `SocialMeter_SetVisible` `0x00E319D0` with
   `layout - 0xC`), `+0x68` float progress `0..1`, `+0x7C` fail drain byte, `+0x84..0x98` bar widgets, `+0x9C/+0xA0`
   relation face icons, `+0xA4` win icon. Note: `0x00DA1F20` spawns the NPC audience thought-bubble prompt effects
   (`0xC3933F3F`, `0x4EA19703`, `0x9DE794A4`) via `CreateEffectForPool2Renamed`, which `mirror_fx.cpp` already relays.
+
+## Instrument racks, social HUD keys and requests (BUG-1969, 2026-12-19)
+<a id="tribe-instrument-keys"></a>
+
+| Social key | HUD column | TribeAbilities slot | Tool | Rack PROP | Ability PROP | Type | Request | English name |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 0 | 3 | 4 | F07B79E9 | 3FB890BC | 5 | 2 | Wooden Horns |
+| 2 | 1 | 4 | 5 | F07B79EA | 6536FE1A | 6 | 0 | Maracas |
+| 3 | 2 | 5 | 6 | F07B79EB | FC871CB5 | 7 | 1 | Didgeridoos |
+
+* `python3 tools/tests/binary_truth_check.py` reads `Data/PatchData.package` group `04292F52`.
+  Each rack's `04294750` is the specialized tool ID. Follow `051CDDBC` to group `C85C1F8B`
+  for ability type `01BA8C38` and internal name `00B2CCCA`. The English rack and ability labels
+  (`8F6FC401` and `01B7C544`) independently resolve via tables `5D770F10` and `7153BBB1` in
+  `Data/Locale/en-us/Text.package`. The embedded fallback text can be obsolete.
+* `guest_befriend_tribe` places all three racks and checks both games. It compares the actual row 0
+  cells with `AbilityBar_FindByKey(0, VK_1..VK_3, false)`, then resolves each index with
+  `AbilityBar_Ability` and checks the pointer against `TribeAbilities` and the type at `+8`.
+  The lookup ignores readiness while idle. The performance then uses normal key input.
+* GOG 2024 `0xDA2134` sets EBP to 1. `0xDA21A0..0xDA21D3` maps ability types 5, 6 and 7 to
+  `SocialSession +0x1DC` values 2, 0 and 1 respectively. These request numbers are independent of
+  tool IDs and key numbers.
 
 ## Tribe Consequence Abilities & Pack Pet Domestication (BUG-1564, 2026-11-25)
 

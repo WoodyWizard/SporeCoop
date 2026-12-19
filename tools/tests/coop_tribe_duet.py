@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """Tribe: the duet, both players' members performing for one NPC tribe, fills its social mini-game (BUG-0748).
 
-tribe.cpp duet_tick (host): when members of two players are in the social performance (BT node 0xB46E8803) for the
-same village, the mini-game's progress (its UI object +0x68) rises by itself, 8 % a second, up to 97 % (the last
-notes are the player's). No test had ever started a performance (docs/re/tribe.md#tribe-duet-test).
+GD-30 (BUG-1810): when members of two players perform for the same village, the host adds a 35% bonus
+to progress earned from real notes. The players use Wooden Horns (key 1) and Maracas (key 2).
 
-1. Two games on the tribe fixture (cold). The host's game forms an NPC tribe 40 m from the village and buys two
-   instruments (types 4 and 5, `coop.tribe buy` + `buy_end`, the palette's placement); a member of the host's and one
+1. Two games on the tribe fixture. The host targets a native NPC tribe and places two
+   instruments (types 4 and 5, `coop.tribe place p`, the co-op placement path); a member of the host's and one
    of the guest's take one each (`coop.tribe grab` on the host, a GrabTool order as a click on the tool gives).
 2. Each player with real input: the view on its instrument member (the minimap), a box around it (the host's with its
    chief, put next to it), the social mode
@@ -14,9 +13,9 @@ notes are the player's). No test had ever started a performance (docs/re/tribe.m
    for them"): CitizenAction 26. A player whose clicks miss every member (its game's pick) gives the same order through
    its game's DoActionForObjects (`coop.tribe act 26 <id>`), what its click calls (printed).
 3. In the host's game both performers are in node 0xB46E8803 for the same village (`coop.tribe duet`: the session's
-   target) and the mini-game's progress rises with nobody playing a note: over 20 %.
+   target). Playing the notes must raise progress above 20% and trigger the duet bonus.
 
-SPORE_FIX_OFF=tribe.duet must FAIL (the progress stays where the players' notes leave it: 0).
+SPORE_FIX_OFF=tribe.duet must FAIL (the bonus stays at zero).
 
 BUG-1188: the host's game holds its creature attack event (`coop.drama hold 80`): its attacked village is the test's
 NPC village, and since the 0.7.15 lab start it began during the performance (one player's member stayed idle with the
@@ -24,7 +23,7 @@ order). The guest's mirrors of both performers are sampled (`coop.tribe anims` o
 the performance animation. SPORE_DUET_DRAMA=1: the game's own attack, started right before the orders (FAIL).
 
 --duet-off (BUG-0768, the session setting tribe.duet off, `coop.settings force` before the performance): the same
-performance for one village, and the progress stays under 5 % for 25 s (SPORE_FIX_OFF=settings.all: it rises: FAIL).
+performance for one village, with zero bonus ticks even while playing.
 
   SPORE_LANE=7 python3 tools/tests/coop_tribe_duet.py
 """
@@ -151,9 +150,9 @@ def run(host, guest, ck, off):
         return ck.result()
     npc_pos = st0[npc_members[0]]['pos']
     print(f'  target native NPC village {npc}: villager #{npc_members[0]} at {npc_pos}', flush=True)
+    # BUG-1969: debug buy/buy_end skips the planner close and leaves the host's own HUD empty.
     for t, deg in (('4', 60), ('5', 300)):
-        print('  host: ' + host.call(f'coop.tribe buy {t} 9 {deg}')['out'].strip() + '; ' +
-              host.call('coop.tribe buy_end')['out'].strip(), flush=True)
+        print('  host: ' + host.call(f'coop.tribe place p {t} 9 {deg}')['out'].strip(), flush=True)
         time.sleep(1)
     # Wait for guest HUD ability bar to rebuild for the synced instrument racks (BUG-1561)
     sl.wait(lambda: 'bar_rebuilds=0' not in (guest.call('coop.tribe')['out'] or 'bar_rebuilds=0'), 6)
@@ -203,7 +202,7 @@ def run(host, guest, ck, off):
     ck(act_g == 26, f'the guest\'s order on a member of the village is CitizenAction 26 ({act_g})')
     both, best, ticks, t0, seen = None, 0.0, 0, time.time(), set()
     # GD-30 (BUG-1810): Duet adds +35% bonus on real instrument progress (never passive auto-fill).
-    # Host holds Didgeridoo (tool 4 -> key 1, req_inst 2); guest holds Maracas (tool 5 -> key 2, req_inst 0).
+    # Host holds Wooden Horns (tool 4 -> key 1, req_inst 2); guest holds Maracas (tool 5 -> key 2, req_inst 0).
     last_gs = ''
     while time.time() - t0 < 40:
         ps, ticks = performers(host)

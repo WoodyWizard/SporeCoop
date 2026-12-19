@@ -2,13 +2,13 @@
 """BUG-1561: Tribal stage guest befriending of NPC villages (including when host gives all soldiers to guest).
 
 Verifies all five Tribal guest-befriending fixes behind `tribe.guest_social`:
-1. AbilityBar_Rebuild runs automatically on the guest when the host buys/syncs instrument racks (tools 4/5/6),
+1. AbilityBar_Rebuild runs automatically on the guest when the host places/syncs instrument racks (tools 4/5/6),
    populating row 0 slots so keys 1/2/3 and HUD buttons work.
 2. ChooseInputActionID (0xCCF130) returns 0x27 (perform for village -> CitizenAction 26) instead of 0x2B
    ("Select your Chieftain") when the guest selects own living members in Social Mode without the host's mpLeader.
 3. Guest starts a social performance alone (host has zero performers, duet_ticks == 0): host broadcasts live
    SocialSession state (MSG_TRIBE_ANIM kind 22) and guest shows the native [TribeGameUI+0x50] social meter UI.
-4. Guest plays matching instruments with real keyboard keys 1/2/3 (Didgeridoo/Maracas/Horn) via AbilityBar_Status
+4. Guest plays matching instruments with real keyboard keys 1/2/3 (Wooden Horns/Maracas/Didgeridoos) via AbilityBar_Status
    and AbilityBar_Use -> CMD_SOCIAL_PLAY -> host BT_PostStimulus(0x10000000), raising session progress to win and
    befriending the NPC village on both host and guest (and hiding the guest's meter cleanly afterwards).
 5. BUG-1068 mission hook registers the village goal mission on CitizenAction 26.
@@ -23,8 +23,28 @@ import time
 
 import play_tribe as pt
 import settings_lib as sl
+from coop_ability_bar import bar, sym, u32
 from coop_tribe_tools import members
+from harness import eax
 from twoinst import Checks, start
+
+
+def check_instrument_bar(ck, con, player):
+    """BUG-1969: compare each native hotkey and HUD cell to TribeAbilities, including the type from the rack PROP."""
+    tbl = sym(con, 'SporeCoop::TribeAbilities')
+    cells = bar(con) or {}
+    if not ck(tbl and cells, f'{player} TribeAbilities and HUD cells available ({cells})'):
+        return
+    for col, name in enumerate(('Wooden Horns', 'Maracas', 'Didgeridoos')):
+        idx = cells.get((0, col))
+        # Social mode 0, VK_1..3, ignore readiness while idle. The native key handler checks readiness in play.
+        key_idx = eax(con, f'SporeCoop::AbilityBar_FindByKey cdecl 0 {49 + col} 0')
+        ability = eax(con, f'SporeCoop::AbilityBar_Ability cdecl {idx}') if idx is not None else None
+        slot = u32(con, tbl + 4 * (3 + col))
+        kind = u32(con, ability + 8) if ability else None
+        ck(ability and ability == slot and key_idx == idx and kind == 5 + col,
+           f'{player} key {col + 1} / HUD column {col} -> slot {3 + col} {name} '
+           f'(key idx={key_idx}, HUD idx={idx}, ability={ability}, table={slot}, type={kind})')
 
 
 def guest_social_info(con):
@@ -112,10 +132,11 @@ def main():
         npc_pos = st0[nid]['pos']
         print(f'  target native NPC village {target_tribe}: villager #{nid} at {npc_pos}', flush=True)
 
-        # Host buys all 3 instrument racks (4=Didgeridoo, 5=Maracas, 6=Horn)
+        # Use the co-op placement path on the host. The debug drag (buy/buy_end) skips the planner
+        # close and can leave the host's own HUD empty even with all three racks placed (BUG-1969).
         for ty, deg in (('4', 60), ('5', 180), ('6', 300)):
-            host.call(f'coop.tribe buy {ty} 9 {deg}')
-            host.call('coop.tribe buy_end')
+            placed = host.call(f'coop.tribe place p {ty} 9 {deg}')['out'].strip()
+            ck(placed.startswith('placed '), f'host placed rack {ty}: {placed}')
             time.sleep(0.8)
         time.sleep(1.5)
 
@@ -124,13 +145,18 @@ def main():
         print(f'  guest after tool sync: bar_rebuilds={gs0.get("bar_rebuilds")} fix={gs0.get("fix")}', flush=True)
         ck(gs0['ok'] and gs0['bar_rebuilds'] > 0, f'guest rebuilt HUD ability bar for synced instrument racks (bar_rebuilds={gs0.get("bar_rebuilds")})')
 
+        check_instrument_bar(ck, host, 'host')
+        check_instrument_bar(ck, guest, 'guest')
+
         # Guest's musicians grab instruments 4 and 5 (and 6 if 3 members)
         tools = re.findall(r'tool (\d+) \S+ serial=\d+ type=(\d+)', host.call('coop.tribe tools')['out'])
         tidx = {ty: int(i) for i, ty in tools}
         assigned = list(zip(gown[:3], ('4', '5', '6')))
+        if not ck(bool(assigned) and {'4', '5', '6'} <= tidx.keys(),
+                  f'all instrument racks available for the guest musicians ({assigned}, {tidx})'):
+            return ck.result()
         for mid, ty in assigned:
-            if ty in tidx:
-                host.call(f'coop.tribe grab {mid} {tidx[ty]}')
+            host.call(f'coop.tribe grab {mid} {tidx[ty]}')
         t0 = time.time()
         held = {}
         while time.time() - t0 < 25:
@@ -138,11 +164,11 @@ def main():
                 int(x.group(1)): int(x.group(2))
                 for x in re.finditer(r'held (\d+) owner=\d+ tool=(\d+)', host.call('coop.tribe tools')['out'])
             }
-            if all(held.get(mid) == int(ty) for mid, ty in assigned if ty in tidx):
+            if all(held.get(mid) == int(ty) for mid, ty in assigned):
                 break
             time.sleep(0.5)
         print(f'  held tools: {held}', flush=True)
-        ck(all(held.get(mid) == int(ty) for mid, ty in assigned if ty in tidx),
+        ck(all(held.get(mid) == int(ty) for mid, ty in assigned),
            f'guest musicians grabbed instruments ({assigned} -> {held})')
 
         # Check 2: Real drag-select on guest's own member (populates cGameTerrainCursor's selection list without
@@ -198,7 +224,7 @@ def main():
            f'guest shows synced Tribal social progress meter UI (active={gs_open.get("active")}, ui_vis={gs_open.get("ui_vis")})')
 
         # Check 4: Guest plays instruments using real keys 1/2/3 matching req_inst until performance progresses/wins
-        # req_inst mapping (0xDA1F20): 2 -> Didgeridoo (key 1, tool 4), 0 -> Maracas (key 2, tool 5), 1 -> Horn (key 3, tool 6)
+        # req_inst mapping (0xDA1F20): 2 -> Wooden Horns (key 1, tool 4), 0 -> Maracas (key 2, tool 5), 1 -> Didgeridoos (key 3, tool 6)
         req_to_key = {2: '1', 0: '2', 1: '3'}
         owned_keys = [k for mid, ty in assigned for k in ({'4': '1', '5': '2', '6': '3'}[ty],) if held.get(mid) == int(ty)]
         max_prog = 0.0

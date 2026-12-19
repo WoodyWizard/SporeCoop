@@ -184,7 +184,7 @@ def _refpack(d):
     return bytes(out)
 
 
-def _dbpf_iter_props(path, groups):
+def _dbpf_iter(path, groups, resource_type=0x00B1B104, instances=None):
     with open(path, 'rb') as f:
         hdr = f.read(96)
         if hdr[:4] != b'DBPF':
@@ -214,7 +214,7 @@ def _dbpf_iter_props(path, groups):
             p += 16
             comp = struct.unpack_from('<H', ix, p)[0]
             p += 4
-            if e['type'] == 0x00B1B104 and e['group'] in groups:
+            if e['type'] == resource_type and e['group'] in groups and (instances is None or inst in instances):
                 want.append((e['group'], inst, off, csize & 0x7FFFFFFF, comp))
         for grp, inst, off, csize, comp in want:
             f.seek(off)
@@ -244,6 +244,8 @@ def _parse_prop(d):
                     p += ln * w
                 out[pid] = vals
             else:
+                if t == 0x22 and cnt == 1 and isz == 0x208:
+                    out[pid] = struct.unpack_from('<II', d, p)  # locale table and string ID
                 p += cnt * isz
         else:
             if t in (0x12, 0x13):
@@ -280,6 +282,36 @@ def _parse_prop(d):
             else:
                 break
     return out
+
+
+# BUG-1969: specialized tool -> (English name, ability type, internal name).
+# Do not infer this from the display order, old tickets or the PROP fallback text (e.g. "Aerophone").
+TRIBE_INSTRUMENTS = {
+    4: ('Wooden Horns', 5, 'Tribe Social Horn'),
+    5: ('Maracas', 6, 'Tribe Social Maraca'),
+    6: ('Didgeridoos', 7, 'Tribe Social Didgeridoo'),
+}
+
+
+def _check_tribe_instruments(spore_dir, racks, abilities, errors):
+    path = os.path.join(spore_dir, 'Data', 'Locale', 'en-us', 'Text.package')
+    strings = {}
+    if os.path.isfile(path):
+        for _, table, data in _dbpf_iter(path, {0x02FABF01}, 0x02FAC0B6, {0x5D770F10, 0x7153BBB1}):
+            text = data.decode('utf-16' if data.startswith(b'\xff\xfe') else 'utf-8-sig')
+            for key, name in re.findall(r'^0x([a-fA-F0-9]+)[\t ]+(.+)$', text, re.M):
+                strings[table, int(key, 16)] = name.strip()
+    for tool, (label, kind, internal) in TRIBE_INSTRUMENTS.items():
+        rack = racks.get(tool, {})
+        key = rack.get(0x051CDDBC)
+        ability = abilities.get(key[0], {}) if key and key[2] == 0xC85C1F8B else {}
+        actual = ability.get(0x01BA8C38), ability.get(0x00B2CCCA)
+        if actual != (kind, internal):
+            errors.append(f'PatchData tool {tool}: linked ability {actual}, expected {(kind, internal)}')
+        if os.path.isfile(path):
+            labels = strings.get(rack.get(0x8F6FC401)), strings.get(ability.get(0x01B7C544))
+            if labels != (label, label):
+                errors.append(f'Text.package tool {tool}: rack and ability {labels}, expected {label!r}')
 
 
 def verify_live_spore_install(spore_dir, errors):
@@ -331,8 +363,9 @@ def verify_live_spore_install(spore_dir, errors):
     children_by_parent = {}
     scan_name = None
     tribe_3b_names = set()
+    racks, abilities = {}, {}
     for pkg in pkgs:
-        for grp, inst, blob in _dbpf_iter_props(pkg, {0xD2FCB262, 0xDD91AC58, 0xC85C1F8B}):
+        for grp, inst, blob in _dbpf_iter(pkg, {0xD2FCB262, 0xDD91AC58, 0xC85C1F8B, 0x04292F52}):
             pr = _parse_prop(blob)
             ab_type = pr.get(0x01BA8C38)
             name = pr.get(0x00B2CCCA, '')
@@ -346,8 +379,14 @@ def verify_live_spore_install(spore_dir, errors):
                 dmg = pr.get(0x01B8346A)
                 if isinstance(par, tuple) and par and isinstance(dmg, float):
                     children_by_parent.setdefault(par[0], {})[inst] = round(dmg, 3)
-            elif grp == 0xC85C1F8B and ab_type == 0x3B and isinstance(name, str) and name:
-                tribe_3b_names.add(name)
+            elif grp == 0xC85C1F8B:
+                abilities[inst] = pr
+                if ab_type == 0x3B and isinstance(name, str) and name:
+                    tribe_3b_names.add(name)
+            elif grp == 0x04292F52 and 0x04294750 in pr:
+                racks[pr[0x04294750]] = pr
+
+    _check_tribe_instruments(spore_dir, racks, abilities, errors)
 
     for kind, (ab_type, exp_name) in PINNED_SOCIAL_KINDS.items():
         got = base_by_type.get(ab_type)
@@ -512,8 +551,9 @@ def check_tribe_rivals_logic(errors):
             errors.append(f'tribe_rivals_logic.h: tool 1 expected Flaming Torches, got {names.get(1)!r}')
         if 'axe' not in names.get(2, '').lower():
             errors.append(f'tribe_rivals_logic.h: tool 2 expected Stone Axes, got {names.get(2)!r}')
-        if 'maraca' not in names.get(5, '').lower():
-            errors.append(f'tribe_rivals_logic.h: tool 5 expected Maracas, got {names.get(5)!r}')
+        for tool, (label, _, _) in TRIBE_INSTRUMENTS.items():
+            if names.get(tool) != label:
+                errors.append(f'tribe_rivals_logic.h: tool {tool} expected {label}, got {names.get(tool)!r}')
 
     draft_body = _extract_func(src, r'inline\s+std::vector<rivals::Draft::Item>\s+build_tribe_draft_items')
     if not draft_body:
