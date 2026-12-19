@@ -309,6 +309,8 @@ bool vote_is_action() { return g_vote.active && (g_vote_action != nullptr || g_v
 bool vote_is_superweapon() { return g_vote.active && (g_vote_superweapon || g_vote_is_sw_remote); }
 
 // BUG-1961: a departed guest's wallet disappears and a new player can reuse its id.
+static bool g_vote_queue_fix = true;
+COOP_FIX("core.vote_queue", "BUG-1963", g_vote_queue_fix, "civ: keep an approved superweapon until the game can fire it");
 static bool g_vote_requester_fix = true;
 COOP_FIX("core.vote_requester", "BUG-1961", g_vote_requester_fix, "civ: drop a superweapon when its requester leaves");
 
@@ -323,7 +325,7 @@ bool start_action_vote(const std::string& text, const std::string& done, std::fu
                        uint8_t superweapon_requester)
 {
     const uint8_t initiator = superweapon_requester == 0xFF ? 0 : superweapon_requester;
-    if (g_vote.active)
+    if (g_vote.active || (g_vote_queue_fix && superweapon_requester != 0xFF && g_vote_action_due))
         return false;
     const bool guard_guest = g_vote_requester_fix && initiator != 0;
     const auto requester = guard_guest ? g_remotes.find(initiator) : g_remotes.end();
