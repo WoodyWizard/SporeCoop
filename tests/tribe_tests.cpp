@@ -621,6 +621,26 @@ static void guest_social_befriend()
     CHECK(instrument_tool_for_slot(5) == 6);
     CHECK(instrument_tool_for_slot(0) == 0 && instrument_tool_for_slot(2) == 0 && instrument_tool_for_slot(6) == 0);
 
+    // BUG-1979: selection wins over readiness regardless of the order in the snapshot.
+    struct Actor {
+        uint16_t id;
+        uint8_t owner, tool, ready;
+    };
+    std::vector<uint16_t> ids;
+    for (uint8_t tool : {1, 4}) {
+        std::vector<Actor> actors{{1, 1, tool, 0}, {2, 1, tool, 1}, {3, 2, tool, 1}};
+        auto eligible = [](uint8_t owner) { return owner == 1; };
+        auto selected = [](uint16_t id) { return id == 1; };
+        CHECK(ready_tool_users(actors, tool, eligible, selected, ids) && ids.empty());
+        std::reverse(actors.begin(), actors.end());
+        CHECK(ready_tool_users(actors, tool, eligible, selected, ids) && ids.empty());
+        actors.back().ready = 1;
+        CHECK(ready_tool_users(actors, tool, eligible, selected, ids) && ids == std::vector<uint16_t>{1});
+        actors.back().tool = 3;
+        CHECK(ready_tool_users(actors, tool, eligible, selected, ids) && ids == std::vector<uint16_t>{2});
+        CHECK(!ready_tool_users(actors, 6, eligible, selected, ids) && ids.empty());
+    }
+
     // BUG-1974: both weapons and instruments use only the requested, still valid actors.
     int first = 0, second = 0;
     auto resolve = [&](uint16_t id) -> void* {

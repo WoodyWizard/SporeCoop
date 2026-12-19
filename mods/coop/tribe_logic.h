@@ -740,6 +740,31 @@ inline int weapon_tool_for_slot(uint32_t slot)
     return slot <= 2u ? (int)(slot + 1u) : 0;
 }
 
+// BUG-1979: use unselected actors only when no selected actor has the requested tool (RTS-07).
+// A selected actor on cooldown still matches. Return whether the tool exists, even if nobody can fire.
+template <class Actor, class Eligible, class Selected>
+inline bool ready_tool_users(const std::vector<Actor>& actors, int tool, Eligible eligible, Selected selected,
+                             std::vector<uint16_t>& ready)
+{
+    ready.clear();
+    bool match = false, selected_match = false;
+    for (const auto& actor : actors) {
+        if (actor.tool != tool || !eligible(actor.owner))
+            continue;
+        match = true;
+        if (selected(actor.id)) {
+            if (!selected_match)
+                ready.clear(); // discard tentative unselected actors
+            selected_match = true;
+        } else if (selected_match) {
+            continue;
+        }
+        if (actor.ready)
+            ready.push_back(actor.id);
+    }
+    return match;
+}
+
 // BUG-1974: the guest has already chosen its fighters or musicians. If they died, left or changed owners
 // in transit, a different member must not spend the same ability. Each live actor may fire only once.
 template <class Resolve>

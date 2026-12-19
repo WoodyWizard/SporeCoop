@@ -7180,91 +7180,25 @@ static void on_tribe_combat_msg(net::Reader& r)
     g_gcomb.fighters = std::move(fighters);
 }
 
-static void guest_matching_fighters(int want_tool, std::vector<uint16_t>& out_ids, bool& has_match, bool& any_ready)
+static void guest_matching_tool_users(int want_tool, std::vector<uint16_t>& out_ids, bool& has_match, bool& any_ready)
 {
     out_ids.clear();
-    has_match = false;
-    any_ready = false;
-    if (!C.sess)
+    has_match = any_ready = false;
+    if (!C.sess || want_tool < 1 || want_tool > 6)
         return;
-    double now = H ? H->time_seconds() : 0.0;
-    if (now - g_gcomb.rx_at > 2.0)
+    const bool weapon = want_tool <= 3;
+    if (weapon && (!H || H->time_seconds() - g_gcomb.rx_at > 2.0))
         return;
-    uint8_t my = C.sess->my_id();
-    bool any_sel_own = false;
-    for (const auto& f : g_gcomb.fighters) {
-        if (f.owner != my && !can_share_chieftain(my, f.owner))
-            continue;
-        void* m = member_mirror(f.id);
-        if (m && F<uint8_t>(m, kSelectedOff))
-            any_sel_own = true;
-    }
-    for (const auto& f : g_gcomb.fighters) {
-        if ((f.owner != my && !can_share_chieftain(my, f.owner)) || (int)f.tool != want_tool)
-            continue;
-        void* m = member_mirror(f.id);
-        if (any_sel_own && (!m || !F<uint8_t>(m, kSelectedOff)))
-            continue;
-        has_match = true;
-        if (f.ready) {
-            any_ready = true;
-            out_ids.push_back(f.id);
-        }
-    }
-    if (out_ids.empty() && any_sel_own) {
-        for (const auto& f : g_gcomb.fighters) {
-            if ((f.owner != my && !can_share_chieftain(my, f.owner)) || (int)f.tool != want_tool)
-                continue;
-            has_match = true;
-            if (f.ready) {
-                any_ready = true;
-                out_ids.push_back(f.id);
-            }
-        }
-    }
-}
-
-static void guest_matching_performers(int want_tool, std::vector<uint16_t>& out_ids, bool& has_match, bool& any_ready)
-{
-    out_ids.clear();
-    has_match = false;
-    any_ready = false;
-    if (!C.sess)
-        return;
-    uint8_t my = C.sess->my_id();
-    // Prefer selected own (or shared Chieftain, BUG-1864) performers; fall back to any eligible performer
-    bool any_sel_own = false;
-    for (auto& p : g_gsoc.perfs) {
-        if (p.owner != my && !can_share_chieftain(my, p.owner))
-            continue;
-        void* m = member_mirror(p.id);
-        if (m && F<uint8_t>(m, kSelectedOff))
-            any_sel_own = true;
-    }
-    for (auto& p : g_gsoc.perfs) {
-        if ((p.owner != my && !can_share_chieftain(my, p.owner)) || (int)p.tool != want_tool)
-            continue;
-        void* m = member_mirror(p.id);
-        if (any_sel_own && (!m || !F<uint8_t>(m, kSelectedOff)))
-            continue;
-        has_match = true;
-        if (p.ready) {
-            any_ready = true;
-            out_ids.push_back(p.id);
-        }
-    }
-    if (out_ids.empty() && any_sel_own) {
-        // Fallback: if selected performer didn't match this instrument, check all eligible performers (RTS-07)
-        for (auto& p : g_gsoc.perfs) {
-            if ((p.owner != my && !can_share_chieftain(my, p.owner)) || (int)p.tool != want_tool)
-                continue;
-            has_match = true;
-            if (p.ready) {
-                any_ready = true;
-                out_ids.push_back(p.id);
-            }
-        }
-    }
+    const uint8_t my = C.sess->my_id();
+    has_match = tribe_logic::ready_tool_users(
+        weapon ? g_gcomb.fighters : g_gsoc.perfs, want_tool,
+        [my](uint8_t owner) { return owner == my || can_share_chieftain(my, owner); },
+        [](uint16_t id) {
+            void* m = member_mirror(id);
+            return m && F<uint8_t>(m, kSelectedOff);
+        },
+        out_ids);
+    any_ready = !out_ids.empty();
 }
 
 static int SK_CDECL h_BarStatus(int idx)
@@ -7331,13 +7265,13 @@ static int SK_CDECL h_BarStatus(int idx)
         if (slot >= 0 && slot <= 2) { // BUG-1683 / BUG-1873: combat weapon abilities (1=Flaming Torches, 2=Stone Axes, 3=Throwing Spears)
             std::vector<uint16_t> ids;
             bool has_match = false, any_ready = false;
-            guest_matching_fighters(tribe_logic::weapon_tool_for_slot((uint32_t)slot), ids, has_match, any_ready);
+            guest_matching_tool_users(tribe_logic::weapon_tool_for_slot((uint32_t)slot), ids, has_match, any_ready);
             return (int)tribe_logic::tribe_weapon_ability_status(true, has_match, any_ready);
         }
         if (g_gsoc.active && slot >= 3 && slot <= 5) {
             std::vector<uint16_t> ids;
             bool has_match = false, any_ready = false;
-            guest_matching_performers(tribe_logic::instrument_tool_for_slot((uint32_t)slot), ids, has_match, any_ready);
+            guest_matching_tool_users(tribe_logic::instrument_tool_for_slot((uint32_t)slot), ids, has_match, any_ready);
             return (int)tribe_logic::tribe_social_ability_status(true, true, g_gsoc.can_play != 0, has_match, any_ready);
         }
     }
@@ -7386,7 +7320,7 @@ static bool on_tribe_bar_use(int idx)
     if (slot >= 0 && slot <= 2) { // BUG-1683: Guest combat weapon ability activation
         std::vector<uint16_t> ids;
         bool has_match = false, any_ready = false;
-        guest_matching_fighters(tribe_logic::weapon_tool_for_slot((uint32_t)slot), ids, has_match, any_ready);
+        guest_matching_tool_users(tribe_logic::weapon_tool_for_slot((uint32_t)slot), ids, has_match, any_ready);
         uint32_t st = tribe_logic::tribe_weapon_ability_status(true, has_match, any_ready);
         if (st == 0 && !ids.empty()) {
             send_cmd(tribe_logic::kCmdSocialPlay, ids, slot, {}, {});
@@ -7398,7 +7332,7 @@ static bool on_tribe_bar_use(int idx)
         return false;
     std::vector<uint16_t> ids;
     bool has_match = false, any_ready = false;
-    guest_matching_performers(tribe_logic::instrument_tool_for_slot((uint32_t)slot), ids, has_match, any_ready);
+    guest_matching_tool_users(tribe_logic::instrument_tool_for_slot((uint32_t)slot), ids, has_match, any_ready);
     uint32_t st = tribe_logic::tribe_social_ability_status(true, true, g_gsoc.can_play != 0, has_match, any_ready);
     if (st == 0 && !ids.empty()) {
         send_cmd(tribe_logic::kCmdSocialPlay, ids, slot, {}, {});
