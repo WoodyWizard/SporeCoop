@@ -10,7 +10,7 @@ role: host
 versions: 0.8.8.7
 fixed_in: unreleased
 branch: fix/stability-dec19
-commits: 52dfe33d
+commits: 52dfe33d, acd205ee
 tests: tests/own_progress_tests.cpp
 switch: none (native regression against the pre-fix source at 41a9c0d7)
 signature:
