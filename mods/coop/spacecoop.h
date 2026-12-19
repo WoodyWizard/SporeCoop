@@ -52,7 +52,7 @@ float filter_own_damage(void* ufo, float dmg, int type);
 // co-op window: spice in the cargo and the partner a gift / jump would go to
 int spice(std::string& to, uint8_t target = 0xFF);
 int give_spice(int n, uint8_t to = 0xFF); // to: the recipient (BUG-1050), 0xFF: the first eligible partner
-bool can_jump(std::string& to);
+bool can_jump(std::string& to, uint8_t target = 0xFF);
 std::string jump(uint8_t to); // "" = ok, else why not
 // the same travel to any star system by StarID (space_map: a partner's colony), free
 std::string travel(uint32_t star); // "" = ok, else why not

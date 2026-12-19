@@ -668,15 +668,18 @@ static bool pick_jump_target(uint8_t to, uint8_t& id, uint32_t& star, bool skip_
                                         blocked_rival);
 }
 
-bool can_jump(std::string& to)
+static bool g_jump_selected_fix = true;
+COOP_FIX("space.jump_selected", "BUG-1945", g_jump_selected_fix, "space: offer Jump only for the selected reachable partner");
+
+bool can_jump(std::string& to, uint8_t target)
 {
-    if (!in_space() || !connected() || !C.partners)
+    if (!in_space() || !connected() || !C.partners || (g_jump_selected_fix && g_down))
         return false;
     uint8_t id = 0;
     uint32_t star = 0;
-    if (!pick_jump_target(0xFF, id, star, true))
+    if (!pick_jump_target(g_jump_selected_fix ? target : 0xFF, id, star, true))
         return false;
-    to = name(id);
+    to = name(!g_jump_selected_fix && target != 0xFF ? target : id);
     return true;
 }
 

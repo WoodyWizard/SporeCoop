@@ -20,7 +20,8 @@ borders are 23 px on each side, so a caption needs its width + 46).
 import re
 import time
 
-from harness import waiter
+from harness import sp, waiter
+from coop_space_page import star
 from coop_ui import VK_F9, Ui, layout_problems, widgets
 from party import Party
 from twoinst import Checks, keyframe, shot
@@ -90,6 +91,24 @@ def run(p):
     ck(ok and s1['Carol'] == s0['Carol'] + 10, f"Carol's game has the 10 spice ({s0['Carol']} -> {s1['Carol']})")
     ck(s1['Alice'] == s0['Alice'], f"Alice's game got nothing ({s0['Alice']} -> {s1['Alice']})")
     ck(s1['Bob'] == s0['Bob'] - 10, f"Bob gave 10 ({s0['Bob']} -> {s1['Bob']})")
+    # BUG-1945: only Alice moves. Bob has Carol selected, who is still in his own system.
+    here = star(bob.con)
+    for delta in (1, 2, 3, -1, -2, 4096, -4096):
+        if sp(alice.con, 'jumpto', here + delta) == 'jumping':
+            break
+    away = wait(lambda: star(alice.con) not in (0, here) and
+                re.search(r'Alice: .*? \| Fly there', sp(bob.con, 'rows')), 25)
+    ck(bool(away) and star(carol.con) == here, 'Alice alone has moved to another star system')
+    st = ui.state()
+    ck(not st['jump']['vis'], f'no unusable jump to nearby Carol ({st["jump"]})')
+    ck(st['givenext']['vis'], 'the picker still reaches Alice')
+    if st['givenext']['vis']:
+        ui.click('givenext')
+        switched = ui.wait(lambda s: s['jump']['vis'] and 'Alice' in s['jump']['text'], 8, 'Jump to Alice')
+        ck(bool(switched), 'the picker enables Jump to Alice')
+        if switched:
+            ui.click('jump')
+            ck(wait(lambda: star(bob.con) == star(alice.con) != 0, 25), 'Bob arrives in the selected system')
     bob.call(f'key {VK_F9}')
     for x in p.all:
         ck.faults(**{x.name: x.con})
