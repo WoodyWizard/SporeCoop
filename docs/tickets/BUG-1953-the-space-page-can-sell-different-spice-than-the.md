@@ -10,7 +10,7 @@ role: both
 versions: 0.8.8.7
 fixed_in: unreleased
 branch: fix/stability-dec19
-commits: c9cec06c, 9faecb32
+commits: c9cec06c, 9faecb32, 2e0c3ef5
 tests: space_buttons
 switch: space.sale_button
 signature:
@@ -39,6 +39,7 @@ new click.
 - Native ASan/UBSan replay of the sale row and inventory debit path with
   simulated deals in out/dec19c/space/sale_before.log and sale_after.log rejected
   all eight mutations and allowed a matching deal.
+- PASS in out/lab/20261219-140517. Repeated the stale deal and fresh sale checks after adding localized feedback for changed deals.
 
 ## History
 - 2026-12-19: reproduced, fixed and verified on fix/stability-dec19.

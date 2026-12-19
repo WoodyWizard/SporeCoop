@@ -10,7 +10,7 @@ role: both
 versions: 0.8.8.7
 fixed_in: unreleased
 branch: fix/stability-dec19
-commits: 6e6bd535
+commits: 6e6bd535, 2e0c3ef5
 tests: ui_cargo, space_give_pick
 switch: core.ui_cargo_amount
 signature:
@@ -30,6 +30,7 @@ Use the same limit for dispatch and display. Format the exact quantity once in t
 ## Verification
 - FAIL in out/lab/20261219-134500. After 14 -> 4 the label still said Give 10 to Bob. The next click sent 4.
 - PASS in out/lab/20261219-135243. The first button offered 10 and the second offered 4. The two inventories went from 14 and 1 to 0 and 15. The button disappeared on empty.
+- PASS in out/lab/20261219-140517. F9 showed four units and the same partner in Russian, Hungarian, Spanish, Chinese and English before the second click.
 
 ## History
 - 2026-12-19: opened, corrected in 6e6bd535 and verified.
