@@ -19,7 +19,7 @@ import time
 
 import settings_lib as sl
 import twoinst
-from play_tribe import tribe_state
+from play_tribe import ATTACK_BTN, SOCIAL_BTN, tribe_state
 from twoinst import Checks, start
 
 KEYS = ('all.friendly_fire',)
@@ -38,6 +38,17 @@ def choose_action(con, mid):
     out = con.call(f'coop.tribe choose {mid}')['out']
     m = re.search(r'action=(-?\d+)', out)
     return int(m.group(1)) if m else None
+
+
+def set_tribe_mode(con, mode):
+    """Click the game's stance button and verify the game actually switched modes."""
+    x, y = ATTACK_BTN if mode == 1 else SOCIAL_BTN
+    for _ in range(3):
+        if f'tribe ui mode={mode}' in con.call('coop.tribe')['out']:
+            return True
+        con.call(f'click {x} {y}')
+        time.sleep(0.45)
+    return f'tribe ui mode={mode}' in con.call('coop.tribe')['out']
 
 
 def main():
@@ -85,6 +96,11 @@ def main():
         # 2. Friendly fire ON: choose returns 10 (attack), both players damage each other's member
         ck(sl.force(host, [guest], 'all.friendly_fire', 'on'), 'guest received all.friendly_fire on')
         time.sleep(1.0)
+        # BUG-1948: enabling friendly fire does not turn Social mode into attack mode.
+        ck(set_tribe_mode(host, 0) and set_tribe_mode(guest, 0), 'both players select Social mode')
+        hs, gs = choose_action(host, gm), choose_action(guest, hm)
+        ck(hs == 0 and gs == 0, f'Social mode has no Attack cursor on partners ({hs}, {gs})')
+        ck(set_tribe_mode(host, 1) and set_tribe_mode(guest, 1), 'both players return to Attack mode')
         hc1, gc1 = choose_action(host, gm), choose_action(guest, hm)
         print(f'  FF on: choose host->{gm}={hc1} guest->{hm}={gc1}', flush=True)
         ck(hc1 == 10 and gc1 == 10, f'friendly fire on: ChooseInputActionID returns 10 (attack) ({hc1}, {gc1})')

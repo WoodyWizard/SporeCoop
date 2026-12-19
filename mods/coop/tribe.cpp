@@ -5724,6 +5724,9 @@ static uint32_t g_mirror_blows_kept;
 bool g_ff_fix = true;
 COOP_FIX("tribe.friendly_fire", "BUG-0899", g_ff_fix,
          "tribe: with all.friendly_fire on, players can attack and hurt each other's tribe members");
+static bool g_ff_stance_fix = true;
+COOP_FIX("tribe.ff_stance", "BUG-1948", g_ff_stance_fix,
+         "tribe: only offer friendly fire against a teammate in Attack mode");
 static uint32_t g_ff_hits, g_ff_blocked;
 bool ff_on() { return g_ff_fix && settings::on(settings::kFriendlyFire); }
 
@@ -5777,7 +5780,7 @@ static int SK_CDECL h_ChooseAction(void* obj, const void* pos)
         return r;
     uint8_t my = C.sess->my_id();
     uint8_t vo = owner_of(gd);
-    if (!tribe_logic::can_ff_target(true, my, vo))
+    if (!tribe_logic::can_ff_target(true, my, vo) || (g_ff_stance_fix && ui_mode() != 1))
         return r;
     bool have_sel = false;
     for (void* m : members(pt))
