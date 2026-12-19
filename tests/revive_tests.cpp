@@ -76,6 +76,26 @@ static void window_and_revive()
     CHECK(step(e, true, 0, kWindowS) == Step::Waiting); // an ended one: no verdict twice
 }
 
+static void interrupted_knockouts()
+{
+    Watch w{1, true, 100, 101, false, {"s:guest", 7, true}};
+    w.lose_state();
+    CHECK(!w.active && w.near_since < 0 && w.awaiting_retry(103));
+    CHECK(!w.resume(2, "s:guest", 7, 103));
+    CHECK(!w.resume(1, "s:other", 7, 103));
+    CHECK(!w.resume(1, "s:guest", 8, 103));
+    CHECK(w.resume(1, "s:guest", 7, 103));
+    CHECK(seconds_left(w, 103, kWindowS) == 57 && step(w, true, 103, kWindowS) == Step::Waiting);
+    CHECK(!w.resume(1, "s:guest", 7, 104)); // No second timer for a repeated packet.
+    w.lose_state();
+    CHECK(w.resume(1, "s:guest", 7, 159));
+    CHECK(step(w, true, 160, kWindowS) == Step::Expired);
+    w.lose_state();
+    CHECK(!w.awaiting_retry(170) && !w.resume(1, "s:guest", 7, 170)); // Guest has already self-resolved.
+    w.cancel();
+    CHECK(!w.awaiting_retry(105) && !w.resume(1, "s:guest", 7, 105) && !begin_ok(w, 1));
+}
+
 static void wipe()
 {
     double since = -1;
@@ -230,6 +250,7 @@ static void downed_departures()
 int main()
 {
     downed_departures();
+    interrupted_knockouts();
     catching();
     window_and_revive();
     wipe();

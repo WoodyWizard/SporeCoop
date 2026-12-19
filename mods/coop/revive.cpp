@@ -227,9 +227,10 @@ void on_player_leave(uint8_t id)
         // reusing slot id starting at g_serial=0 is never locked out by the departed player's old w.id.
         const Watch departed = g_watch[id];
         g_watch[id] = {};
-        if (departed.active) {
+        const double now = H ? H->time_seconds() : 0.0;
+        // BUG-1924: a timeout can arrive after the last position has already gone stale.
+        if (departed.active || departed.awaiting_retry(now)) {
             // GD-07 (BUG-1808): disconnecting while downed cannot escape death DNA fee or revive cooldown.
-            const double now = H ? H->time_seconds() : 0.0;
             const std::string& key = departed.guest.key; // BUG-1923: the slot no longer identifies its owner.
             if (now > 0.0 && !key.empty())
                 g_host_cd_until[key] = std::max(g_host_cd_until[key], now + kCooldownS);
@@ -655,10 +656,8 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
     if (!on()) {
         bool had_any = g_lines_open;
         for (auto& w : g_watch) {
-            if (w.active) {
-                w.active = false;
-                w.near_since = -1;
-                w.gave_up = false;
+            if (w.active || w.interrupted) {
+                w.cancel();
                 had_any = true;
             }
         }
@@ -674,15 +673,13 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
         return nullptr;
     };
     const uint8_t my = me();
-    // a watched guest who left this world (another place, its creature gone) ends its window without a price
-    // (keep w.id so a delayed K_DOWN for the same knockout cannot restart a fresh 60 s timer)
+    // a watched guest can leave this world or merely miss state updates for two seconds.
+    // Hide the tag without a price. Only a matching K_DOWN can resume the original deadline.
     for (uint8_t v = 0; v < kMaxPlayers; ++v)
         if (v != my && g_watch[v].active && !peer(v)) {
-            g_watch[v].active = false;
-            g_watch[v].near_since = -1;
-            g_watch[v].gave_up = false;
+            g_watch[v].lose_state();
             g_lines_next = 0;
-            H->log(M, SK_INFO, "revive: player %u's window ends: it is not in this world any more", v);
+            H->log(M, SK_INFO, "revive: player %u has no fresh state in this world", v);
         }
     const bool host_standing = avatar && !g_watch[my].active && alive(avatar);
     bool any = false, standing_any = host_counts_standing(host_standing, host_in_editor, host_respawn_grace);
@@ -966,7 +963,7 @@ void on_message(uint8_t from, net::Reader& r)
         return;
     if (kind == K_DOWN) {
         Watch& w = g_watch[from];
-        if (!begin_ok(w, id))
+        if (!begin_ok(w, id) && !(w.interrupted && w.id == id))
             return;
         if (!on() || !peer_reads_id(from)) { // (never from an older peer: it does not know the type)
             g_old_refused++;
@@ -974,11 +971,16 @@ void on_message(uint8_t from, net::Reader& r)
         }
         // GD-07 (BUG-1808): Host-authoritative persistent cooldown check prevents disconnect/rejoin CD reset.
         const std::string pkey = player_cd_key(from);
+        if (w.id == id) {
+            if (w.resume(id, pkey, world, now))
+                g_lines_next = 0;
+            return;
+        }
         auto cdit = g_host_cd_until.find(pkey);
         if (cdit != g_host_cd_until.end() && on_cooldown(now, cdit->second, g_cooldown_fix)) {
             g_cd_skips++;
+            w = {};
             w.id = id;
-            w.active = false;
             g_host_cd_until.erase(cdit);
             Verdict vd;
             vd.id = id;
@@ -997,12 +999,10 @@ void on_message(uint8_t from, net::Reader& r)
         w = {id, true, now, -1, false, {pkey, world, C.has_wallet && C.has_wallet(from)}};
         g_lines_next = 0;
         H->log(M, SK_INFO, "revive: player %u down (knockout %u)", from, id);
-    } else if (kind == K_GIVE_UP && g_watch[from].active && g_watch[from].id == id) {
+    } else if (kind == K_GIVE_UP && g_watch[from].id == id && (g_watch[from].active || g_watch[from].interrupted)) {
         g_watch[from].gave_up = true;
-    } else if (kind == K_CANCEL && g_watch[from].active && g_watch[from].id == id) {
-        g_watch[from].active = false;
-        g_watch[from].near_since = -1;
-        g_watch[from].gave_up = false;
+    } else if (kind == K_CANCEL && g_watch[from].id == id && (g_watch[from].active || g_watch[from].interrupted)) {
+        g_watch[from].cancel();
         g_lines_next = 0;
         H->log(M, SK_INFO, "revive: player %u cancelled knockout %u without a price (H10-A)", from, id);
     }

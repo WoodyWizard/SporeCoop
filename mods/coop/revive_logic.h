@@ -145,6 +145,36 @@ struct Watch {
     double near_since = -1; // a standing partner is within reach since then (-1: none)
     bool gave_up = false;   // its player gave up (hold G, coop.revive giveup) or its game killed it another way
     GuestAccount guest{};
+    bool interrupted = false;
+
+    // BUG-1924: a stale or missing position ends proximity credit only. A retry of this knockout
+    // may resume the original timer until the guest's own fallback deadline.
+    void lose_state()
+    {
+        active = false;
+        interrupted = true;
+        near_since = -1;
+    }
+
+    bool awaiting_retry(double now) const
+    {
+        return interrupted && now >= begin && now - begin < kWindowS + kNoHostS;
+    }
+
+    bool resume(uint32_t retry, const std::string& key, uint32_t world, double now)
+    {
+        if (!awaiting_retry(now) || retry != id || guest.key != key || guest.world != world)
+            return false;
+        interrupted = false;
+        active = true;
+        return true;
+    }
+
+    void cancel()
+    {
+        active = interrupted = gave_up = false;
+        near_since = -1;
+    }
 };
 // a new knockout of that player starts (a repeated or older request does not; a strictly newer id replaces an orphaned active watch)
 inline bool begin_ok(const Watch& w, uint32_t id) { return id && (!w.id || int32_t(id - w.id) > 0); }
