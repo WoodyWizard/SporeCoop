@@ -546,6 +546,19 @@ static int drop_rival_meat(const net::Vec3& pos, int victim_level,
     return drop_rival_meat_pool(pos, victim_level, false, max_chunks);
 }
 
+static std::string cell_player_key(uint8_t pid)
+{
+    std::string k = store::key_of(pid);
+    if (!k.empty())
+        return k;
+    if (C.sess) {
+        std::string nm = C.sess->name_of(pid);
+        if (!nm.empty())
+            return "name:" + nm;
+    }
+    return "";
+}
+
 static void push_player_progress_host(uint8_t pid)
 {
     if (!is_host() || !rivals::valid_player(pid) || !g_rp[pid].reported)
@@ -575,7 +588,8 @@ static void on_rival_killed_host(uint8_t killer, uint8_t victim, const net::Vec3
     }
     double now = H ? H->time_seconds() : 0.0;
     // BUG-1807 (GD-24): per-(killer, victim) diminishing returns (3 -> 1 -> 0 chunks within 60 s)
-    int want_chunks = g_pvp_meat_limiter.chunks_for_kill(killer, victim, now);
+    int want_chunks = g_pvp_meat_limiter.chunks_for_kill(killer, victim, now, cell_player_key(killer),
+                                                         cell_player_key(victim));
     float host_sc = world_scale();
     float kill_sc = (relay_km && std::isfinite(relay_km->scale) && relay_km->scale > 1e-6f)
                         ? relay_km->scale
@@ -733,19 +747,6 @@ void rivals_on_late_food(uint8_t from, int food, bool plant)
     cell_rivals_logic::write_food_rollback(w, -food, plant);
     if (rivals::send_faction_to(from, rivals::Stage::Cell, cell_rivals_logic::kSubFoodRollback, w))
         g_rv.rollbacks_out++;
-}
-
-static std::string cell_player_key(uint8_t pid)
-{
-    std::string k = store::key_of(pid);
-    if (!k.empty())
-        return k;
-    if (C.sess) {
-        std::string nm = C.sess->name_of(pid);
-        if (!nm.empty())
-            return "name:" + nm;
-    }
-    return "";
 }
 
 // ---- Draft payout delivery (EARLY-03: key payouts by stable player_key and keep until ACKed) ----

@@ -853,6 +853,16 @@ static void test_bug1807_rivals_gameplay()
         CHECK(lim.chunks_for_kill(0, 1, std::numeric_limits<double>::quiet_NaN()) == 0, "GD-24: NaN time rejected");
         lim.clear();
         CHECK(lim.chunks_for_kill(0, 1, 160.0) == 3, "GD-24: clear() resets limiter");
+
+        CHECK(lim.chunks_for_kill(2, 0, 165.0, "A", "H") == 3, "BUG-1891: first kill drops three");
+        CHECK(lim.chunks_for_kill(2, 0, 166.0, "B", "H") == 3, "BUG-1891: a new killer can reuse the slot");
+        CHECK(lim.chunks_for_kill(3, 0, 167.0, "A", "H") == 1, "BUG-1891: moving slots keeps the penalty");
+        CHECK(lim.chunks_for_kill(3, 1, 168.0, "A", "B") == 3, "BUG-1891: new victim gets a separate history");
+        CHECK(lim.chunks_for_kill(3, 1, 169.0, "A", "C") == 3, "BUG-1891: a new victim can reuse the slot");
+        CHECK(lim.chunks_for_kill(3, 2, 170.0, "A", "B") == 1, "BUG-1891: victim slot changes keep the penalty");
+        CHECK(lim.chunks_for_kill(2, 3, 171.0, "B", "A") == 3, "BUG-1891: reverse direction is independent");
+        CHECK(lim.chunks_for_kill(3, 2, 231.0, "A", "B") == 3 && lim.pairs.size() == 1,
+              "BUG-1891: expire all idle identities when the last pair reaches 60 seconds");
     }
 
     // GD-24: shared-pool dedup for kSubPvpMeat relay

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "cell_logic.h"
@@ -490,20 +491,26 @@ struct PvpMeatLimiter {
         double times[kMaxRecent] = {};
         int count = 0;
     };
-    Pair pairs[rivals::kMaxPlayers][rivals::kMaxPlayers];
+    // BUG-1891: keep the penalty with a player across slot changes, and expire abandoned pairs.
+    using PlayerPair = std::pair<std::string, std::string>;
+    std::map<PlayerPair, Pair> pairs;
 
-    void clear()
-    {
-        for (int i = 0; i < rivals::kMaxPlayers; i++)
-            for (int j = 0; j < rivals::kMaxPlayers; j++)
-                pairs[i][j] = Pair{};
-    }
+    void clear() { pairs.clear(); }
 
-    int chunks_for_kill(uint8_t killer, uint8_t victim, double now)
+    int chunks_for_kill(uint8_t killer, uint8_t victim, double now,
+                        const std::string& killer_key = {}, const std::string& victim_key = {})
     {
         if (!rivals::valid_player(killer) || !rivals::valid_player(victim) || killer == victim || !std::isfinite(now))
             return 0;
-        Pair& p = pairs[killer][victim];
+        for (auto it = pairs.begin(); it != pairs.end();) {
+            const Pair& history = it->second;
+            if (!history.count || now - history.times[history.count - 1] >= kPvpMeatWindowSec)
+                it = pairs.erase(it);
+            else
+                ++it;
+        }
+        Pair& p = pairs[{killer_key.empty() ? "slot:" + std::to_string(killer) : killer_key,
+                         victim_key.empty() ? "slot:" + std::to_string(victim) : victim_key}];
         int kept = 0;
         for (int i = 0; i < p.count; i++) {
             double age = now - p.times[i];
