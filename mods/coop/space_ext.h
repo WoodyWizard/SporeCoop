@@ -113,6 +113,8 @@ bool owe_tool_key(const uint32_t key[3], const std::string& what);
 // Grants (gift spice, reward tools, Steve's gift) wait (owed or queued) while it is true. False with
 // `coop.fix space.grant_wait_restore off`, on the host and outside that window.
 bool hold_grants();
+// BUG-1937: outgoing transfers must wait for the guest's own inventory.
+bool hold_outgoing_cargo();
 // BUG-1828: badges and cargo are restored independently. A guest may still have the host's rank.
 bool badge_restore_pending();
 // BUG-1570 (spacecoop.cpp / space_trade.cpp): `space.starter_tools_sync` switch: sync Flight School starter tools

@@ -125,6 +125,8 @@ static bool g_away;        // tests: the feature acts as outside Space (no inven
 // (apply_inv) then replaced: the item was lost in both games (the sender was told it was taken). Now such a message
 // waits here and is handled (added and answered) once the restore is done; an offer is not accepted in that window.
 // Off: added at once (0.7.13).
+static bool g_own_hold_fix = true;
+COOP_FIX("space.trade_own_hold", "BUG-1937", g_own_hold_fix, "space: never sell or give items from the temporary copy of another player's hold");
 static bool g_wait_restore_fix = true;
 COOP_FIX("space.trade_wait_restore", "BUG-1034", g_wait_restore_fix,
          "space: a gift or a sale reaching a rejoined guest before its own cargo hold is back waits for it");
@@ -675,6 +677,8 @@ static std::string give_tool(const Key& key, int n, uint8_t to)
 {
     if (!spaceext::in_space() || !spaceext::connected())
         return "not in space";
+    if (spaceext::hold_outgoing_cargo())
+        return spaceext::tr("your cargo hold is being restored", "ваш трюм восстанавливается");
     if (!partner_here(to))
         return "no such partner";
     if (!spacerivals::can_jump_to_partner(to)) // BUG-1786 (SPACE-04)
@@ -710,6 +714,8 @@ static std::string sell(int n_max = kSaleStep)
 {
     if (!spaceext::in_space() || !spaceext::connected())
         return "not in space";
+    if (spaceext::hold_outgoing_cargo())
+        return spaceext::tr("your cargo hold is being restored", "ваш трюм восстанавливается");
     Deal d;
     std::string why;
     if (!best_deal(d, &why))
@@ -2167,6 +2173,12 @@ static std::vector<spaceext::Row> rows()
             v.push_back(std::move(r));
             break;
         }
+    if (spaceext::hold_outgoing_cargo()) {
+        spaceext::Row r;
+        r.text = tr("Restoring your cargo hold", "Восстанавливаем ваш трюм");
+        v.push_back(std::move(r));
+        return v;
+    }
     // tool gifts
     auto ps = gift_partners();
     if (!ps.empty()) {
@@ -2432,7 +2444,7 @@ static std::string debug(const std::vector<std::string>& a)
     }
     return "usage: coop.space trade [tools | all | give <inst> <n> [to] | ammo <inst> <n> | spices | spice <i> <n> | "
            "take <inst> <n> | deal | sell [n] | offers | accept <id> | decline <id> | money | refundfix 0|1 | "
-           "away 0|1 | hold 0|1|2 | restorehold 0|1 | kept | cargo <type> <inst> [n] | slots <n>]\n";
+           "away 0|1 | hold 0|1|2|3 | restorehold 0|1 | kept | cargo <type> <inst> [n] | slots <n>]\n";
 }
 
 static bool init(const SkHost* h, SkMod* m)
@@ -2484,6 +2496,11 @@ static bool reg = spaceext::add({.name = "trade",
 } // namespace spacetrade
 
 namespace spaceext {
+bool hold_outgoing_cargo()
+{
+    return spacetrade::g_own_hold_fix && spacetrade::inv_restore_pending();
+}
+
 // BUG-1415: see space_ext.h
 bool hold_grants()
 {

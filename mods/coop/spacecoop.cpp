@@ -4522,7 +4522,7 @@ static uint8_t gift_target()
 
 int spice(std::string& to)
 {
-    if (!in_space() || !connected())
+    if (!in_space() || !connected() || spaceext::hold_outgoing_cargo())
         return -1;
     uint8_t t = gift_target();
     if (t == 0xFF)
@@ -4535,6 +4535,8 @@ int spice(std::string& to)
 
 int give_spice(int n, uint8_t to)
 {
+    if (!in_space() || !connected() || spaceext::hold_outgoing_cargo())
+        return 0;
     if (to != 0xFF) { // BUG-1050: the recipient coop's give target names; it must be another player of the session
         bool ok = false;
         if (C.sess)
