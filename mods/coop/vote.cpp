@@ -309,6 +309,16 @@ void offer_end(const char* why);
 bool vote_is_action() { return g_vote.active && (g_vote_action != nullptr || g_vote_is_action_remote); }
 bool vote_is_superweapon() { return g_vote.active && (g_vote_superweapon || g_vote_is_sw_remote); }
 
+// BUG-1961: a departed guest's wallet disappears and a new player can reuse its id.
+static bool g_vote_requester_fix = true;
+COOP_FIX("core.vote_requester", "BUG-1961", g_vote_requester_fix, "civ: drop a superweapon when its requester leaves");
+
+static bool same_requester(uint8_t id, uint32_t serial)
+{
+    auto it = g_remotes.find(id);
+    return it != g_remotes.end() && it->second.join_serial == serial;
+}
+
 // a vote whose result runs `action` (outside the frame) when everybody is ready (or time is up for non-superweapon votes)
 bool start_action_vote(const std::string& text, const std::string& done, std::function<void()> action,
                        uint8_t superweapon_requester)
@@ -316,10 +326,26 @@ bool start_action_vote(const std::string& text, const std::string& done, std::fu
     const uint8_t initiator = superweapon_requester == 0xFF ? 0 : superweapon_requester;
     if (g_vote.active)
         return false;
+    const bool guard_guest = g_vote_requester_fix && initiator != 0;
+    const auto requester = guard_guest ? g_remotes.find(initiator) : g_remotes.end();
+    if (guard_guest && requester == g_remotes.end())
+        return false;
     g_vote = Vote{true, nullptr, H->time_seconds(), text, 60, 0u, game::mode_id(), modes::current_world()};
     g_vote_next_stage = (uint8_t)rivals::Stage::None;
     g_vote_superweapon = superweapon_requester != 0xFF;
-    g_vote_action = std::move(action);
+    if (requester != g_remotes.end()) {
+        g_vote.guest_requester = initiator;
+        g_vote.requester_join = requester->second.join_serial;
+        // A passed action can wait for a pause or cinematic. Its identity must outlive g_vote.
+        g_vote_action = [initiator, serial = g_vote.requester_join, fire = std::move(action)] {
+            if (same_requester(initiator, serial))
+                fire();
+            else
+                LOG("superweapon dropped: the requester left before the action ran");
+        };
+    } else {
+        g_vote_action = std::move(action);
+    }
     g_vote_done = done;
     trace::line("vote", "start (action) '%s' players=%d initiator=%u sw=%d", text.c_str(), (int)g_sess.players().size(),
                 (unsigned)initiator, (int)g_vote_superweapon);
@@ -1920,6 +1946,11 @@ void vote_tick(double now)
 {
     if (!g_vote.active || g_sess.role() != net::Role::Host)
         return;
+    if (g_vote.guest_requester && !same_requester(g_vote.guest_requester, g_vote.requester_join)) {
+        notice(g_vote.text + i18n::tr(": cancelled (the requester left)", ": отменено (инициатор вышел)"), -1);
+        drop_vote("the superweapon requester left");
+        return;
+    }
     if (g_vote_scope_fix) {
         uint32_t w = modes::current_world();
         if (game::mode_id() != g_vote.mode || (g_vote.world && w && w != g_vote.world)) {

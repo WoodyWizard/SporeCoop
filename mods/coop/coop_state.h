@@ -230,6 +230,8 @@ struct Vote {
     uint32_t world = 0;
     bool arrival = false; // host (BUG-0315): the first Creature editor after a passed switch vote: a guest that arrived is ready
     bool sync_initial_ready = false; // guest: take the host's opening Ready flag until the first local response
+    uint8_t guest_requester = 0; // BUG-1961: only guest superweapon requests are tied to a remote wallet
+    uint32_t requester_join = 0;
 };
 
 // ---- defined in coop.cpp ----

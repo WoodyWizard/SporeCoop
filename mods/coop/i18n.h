@@ -1580,6 +1580,7 @@ inline const Entry kStrings[] = {
      ") magasabb birodalmi rangot igényel vagy korlátozott: visszakerül",
      ") requiere mayor rango imperial o está restringido: se devuelve",
      ") 需要更高的帝国等级或受限: 已退回"},
+    {": cancelled (the requester left)", ": отменено (инициатор вышел)", ": törölve (a kezdeményező kilépett)", ": cancelado (el solicitante ha salido)", ": 已取消 (发起者已离开)"},
     {": cancelled (time is up)", ": отменено (время вышло)", ": törölve (lejárt az idő)", ": cancelado (tiempo agotado)", ": 已取消 (超时)"},
     {": ready checks reset (+15 s)", ": готовность сброшена (+15 с)", ": készenlét visszaállítva (+15 mp)", ": preparación reiniciada (+15 s)", ": 就绪状态已重置 (+15 秒)"},
     {"Adventure Editor: lease limit reached (max 16 markers)",
