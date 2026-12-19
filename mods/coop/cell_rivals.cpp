@@ -33,6 +33,10 @@ static bool g_fix_cell_rejoin_progress = true;
 COOP_FIX("rivals.cell_rejoin_progress", "BUG-1603", g_fix_cell_rejoin_progress,
          "cell: remember each player's Cell Rivals food and unlocked parts across disconnects and restore on rejoin");
 
+static bool g_fix_rivals_food_ack = true;
+COOP_FIX("cell.rivals_food_ack", "BUG-1907", g_fix_rivals_food_ack,
+         "cell: wait for rival meal rollbacks before accepting speculative race and rejoin progress");
+
 // BUG-1822: in Cell Rivals on Host, keep spawning/preserving type-6 part fragments that any connected Guest
 // still lacks even after Host unlocks those parts, and prevent Host from vacuuming Guest-needed fragments.
 bool g_fix_rivals_peer_parts = true;
@@ -53,6 +57,7 @@ struct RivalPlayer {
     std::optional<int32_t> spent; // BUG-1771 (EARLY-02): saved spent Cell DNA so rejoin does not refund spent DNA
     float scale = 0.f;  // BUG-1807 (GD-05): live world_scale reported by peer for symmetric scale guard
     bool reported = false;
+    cell_rivals_logic::RollbackTracker rollback;
 };
 
 struct RivalsStats {
@@ -82,6 +87,8 @@ struct RivalsStats {
 };
 
 static RivalPlayer g_rp[rivals::kMaxPlayers];
+static uint32_t g_rollback_serial = 0; // never reuse an outstanding serial when a player changes slots
+static uint32_t g_applied_rollback = 0;
 static std::string g_slot_key[rivals::kMaxPlayers];
 static double g_rejoin_window_until[rivals::kMaxPlayers] = {};
 static double g_last_restore_tx[rivals::kMaxPlayers] = {};
@@ -128,6 +135,7 @@ static void rivals_reset_world(bool clear_payouts)
     g_saved_prog.clear();
     g_saved_spent.clear();
     g_last_sent_spent.reset();
+    g_applied_rollback = 0;
     g_last_sent_scale = 0.f;
     g_last_prog_send = -100.0;
     g_last_sent_prog = {};
@@ -739,14 +747,26 @@ bool rivals_send_pvp_hit(int target_id, int dmg, int type, bool bypass_cooldown)
 
 void rivals_on_late_food(uint8_t from, int food, bool plant)
 {
-    if (!is_host() || !rivals_active() || from == 0 || food <= 0)
+    if (!is_host() || !rivals_active() || from == 0 || !rivals::valid_player(from) || food <= 0)
         return;
-    if (g_fix_cell_rejoin_progress && from < rivals::kMaxPlayers && !g_slot_key[from].empty())
+    auto& rollback = g_rp[from].rollback;
+    // MSG_CELL_EAT precedes its SK_PROGRESS on the reliable channel. Keep the last accepted
+    // pre-meal totals for updated guests. Legacy guests still use the BUG-1603 floor adjustment.
+    if (g_fix_cell_rejoin_progress && (!g_fix_rivals_food_ack || !rollback.supports_ack))
         g_saved_prog.apply_rollback(g_slot_key[from], food, plant);
+    uint32_t serial = 0;
+    if (g_fix_rivals_food_ack) {
+        if (++g_rollback_serial == 0)
+            ++g_rollback_serial;
+        serial = g_rollback_serial;
+    }
     net::Writer w;
-    cell_rivals_logic::write_food_rollback(w, -food, plant);
-    if (rivals::send_faction_to(from, rivals::Stage::Cell, cell_rivals_logic::kSubFoodRollback, w))
+    cell_rivals_logic::write_food_rollback(w, -food, plant, serial);
+    if (rivals::send_faction_to(from, rivals::Stage::Cell, cell_rivals_logic::kSubFoodRollback, w)) {
+        if (serial)
+            rollback.sent(serial, H ? H->time_seconds() : 0.0);
         g_rv.rollbacks_out++;
+    }
 }
 
 // ---- Draft payout delivery (EARLY-03: key payouts by stable player_key and keep until ACKed) ----
@@ -831,6 +851,13 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         if (pm_scale > 0.f)
             rp.scale = pm_scale;
         double now = H ? H->time_seconds() : 0.0;
+        if (g_fix_rivals_food_ack) {
+            std::optional<uint32_t> applied;
+            if (r.left() >= 4)
+                applied = r.u32();
+            if (!rp.rollback.accept(applied, now))
+                return;
+        }
         // BUG-1603: keep a 45 s post-join restore window so a rejoining guest that reports its old local food BEFORE
         // finishing the host save reload still gets its saved food & parts restored right after the save loads.
         if (g_fix_cell_rejoin_progress && !pkey.empty()) {
@@ -1083,10 +1110,15 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         g_rv.rollbacks_in++;
         int32_t delta = fm.delta;
         bool is_plant = fm.plant;
-        food_in_step([delta, is_plant] {
+        food_in_step([delta, is_plant, serial = fm.serial] {
             uint8_t* s = S();
             if (!s)
                 return;
+            // Publish the receipt inside the same step as the food correction, including a clamp to zero.
+            if (serial) {
+                g_applied_rollback = serial;
+                g_sent_prog_once = false;
+            }
             int32_t cur = F<int32_t>(s, 0x1C);
             int32_t adj = cell_rivals_logic::clamp_food_rollback(cur, delta);
             if (adj == 0)
@@ -1444,10 +1476,12 @@ void rivals_tick(double now)
             net::Writer w;
             cell_rivals_logic::write_progress(w, pm);
             bool have_sc = std::isfinite(cur_sc) && cur_sc > 1e-6f && cur_sc < 1e9f;
-            if (pm.plant >= 0 && (cur_sp || have_sc)) {
+            if (pm.plant >= 0 && (cur_sp || have_sc || g_fix_rivals_food_ack)) {
                 cell_rivals_logic::write_progress_spent(w, cur_sp);
-                if (have_sc)
-                    w.f32(cur_sc); // BUG-1807 (GD-05): optional trailing live world_scale (0.8.6..0.8.8.1 ignore)
+                if (have_sc || g_fix_rivals_food_ack)
+                    w.f32(have_sc ? cur_sc : 0.f); // BUG-1807: reserved scale slot before the optional receipt
+                if (g_fix_rivals_food_ack)
+                    w.u32(g_applied_rollback);
             }
             if (rivals::send_faction_to(0, rivals::Stage::Cell, wire::rivals_faction::SK_PROGRESS, w)) {
                 g_last_sent_prog = pm;

@@ -568,6 +568,33 @@ static void test_wscale_solo_safety_and_fluid_viewbox()
     }
 }
 
+static void test_rivals_food_ack()
+{
+    using namespace cell_rivals_logic;
+    RollbackTracker tracker;
+    CHECK(tracker.accept(0, 5.0) && tracker.supports_ack, "BUG-1907: zero receipt advertises support");
+    tracker.sent(8, 6.0);
+    CHECK(!tracker.accept(0, 6.1), "BUG-1907: a crossing progress report cannot finish the race");
+    tracker.sent(9, 6.2);
+    CHECK(!tracker.accept(8, 6.3), "BUG-1907: a partial rollback cannot restore the disputed food");
+    CHECK(tracker.accept(9, 6.4) && tracker.accept(9, 7.0), "BUG-1907: resume normal progress on the latest receipt");
+    tracker.sent(10, 8.0);
+    CHECK(tracker.accept(std::nullopt, 8.2) && !tracker.supports_ack,
+          "BUG-1907: legacy clients can continue reporting without a receipt");
+    tracker.sent(11, 9.0);
+    CHECK(tracker.accept(9, 19.0), "BUG-1907: a discarded step cannot block future progress forever");
+
+    for (uint32_t serial : {0u, 42u, UINT32_MAX}) {
+        net::Writer w;
+        write_food_rollback(w, -6, true, serial);
+        net::Reader r(w.data.data(), w.data.size());
+        FoodRollbackMsg fm{};
+        CHECK(read_food_rollback(r, fm) && fm.serial == serial && fm.plant && fm.delta == -6 && !r.left(),
+              "BUG-1907: old and extended rollbacks retain the meal and diet");
+        CHECK(w.data.size() == (serial ? 9u : 5u), "BUG-1907: zero serial retains legacy wire layout");
+    }
+}
+
 static void test_rejoin_progress_persistence()
 {
     printf("cell_rivals: guest rejoin progress persistence & restore codec (BUG-1603)\n");
@@ -950,6 +977,7 @@ int main()
     test_poison_cloud_pvp_attribution();
     test_catchup_wscale_policy();
     test_wscale_solo_safety_and_fluid_viewbox();
+    test_rivals_food_ack();
     test_rejoin_progress_persistence();
     test_draft_payout_ledger_and_ack();
     test_pvp_hit_dmg_cap_and_warm_resume_tier();

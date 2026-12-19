@@ -843,16 +843,43 @@ inline bool read_draft_apply(net::Reader& r, DraftApplyMsg& out)
     return true;
 }
 
+// BUG-1907: a report sent before the guest applies a denied meal still contains the disputed food.
+// Only an updated guest echoes the last applied rollback after world_scale in SK_PROGRESS.
+struct RollbackTracker {
+    bool supports_ack = false;
+    uint32_t waiting_for = 0;
+    double expires_at = 0.0;
+
+    void sent(uint32_t serial, double now)
+    {
+        waiting_for = serial;
+        // A stage switch can discard the queued food step. Never strand the scoreboard in that case.
+        expires_at = now + 10.0;
+    }
+
+    bool accept(std::optional<uint32_t> applied, double now)
+    {
+        supports_ack = applied.has_value();
+        if (waiting_for && applied && *applied != waiting_for && now < expires_at)
+            return false;
+        waiting_for = 0;
+        return true;
+    }
+};
+
 struct FoodRollbackMsg {
     int32_t delta = 0; // negative food refund (-999..-1)
     bool plant = false; // BUG-1686: preserve diet axis on late food rollback
+    uint32_t serial = 0; // optional, absent on older hosts
 };
 
-inline void write_food_rollback(net::Writer& w, int32_t delta, bool plant = false)
+inline void write_food_rollback(net::Writer& w, int32_t delta, bool plant = false, uint32_t serial = 0)
 {
     int32_t clamped = std::clamp(delta, -999, -1);
     w.u32((uint32_t)clamped);
     w.u8(plant ? 1u : 0u);
+    if (serial)
+        w.u32(serial);
 }
 
 inline bool read_food_rollback(net::Reader& r, FoodRollbackMsg& out)
@@ -862,6 +889,7 @@ inline bool read_food_rollback(net::Reader& r, FoodRollbackMsg& out)
         return false;
     out.delta = d;
     out.plant = (r.left() >= 1) ? (r.u8() != 0) : false;
+    out.serial = r.left() >= 4 ? r.u32() : 0;
     return true;
 }
 
