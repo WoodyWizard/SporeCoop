@@ -10,8 +10,8 @@ role: both
 versions: 0.8.8.7
 fixed_in: unreleased
 branch: fix/stability-dec19
-commits: a00f7b8b
-tests: tests/space_tests.cpp
+commits: a00f7b8b, ffa98afe
+tests: tests/space_tests.cpp, tests/wire_tests.cpp
 switch: allies.defended_raid
 signature:
 docs:
@@ -29,8 +29,11 @@ advertised when the reply arrived. The five-minute expiry check ran after SetSta
 ## Fix
 Keep the advertised mission identity and serial alongside its world. Before marking the
 raid defended, compare the live mission with the queued identity, check the age and confirm
-that shared defense is still allowed. The wire format is unchanged. A delayed network reply
-first arriving after a newer announcement still carries only a planet ID.
+that shared defense is still allowed. K_RAIDS appends one optional announcement number
+per planet. The helper remembers that number when starting its local fight and echoes it
+in K_DEFENDED. A late reply from a newer peer cannot match a replacement raid.
+Old peers omit the number. The local checks still apply, but a reply from an old peer
+first received after another raid was advertised cannot distinguish the two raids.
 
 ## Verification
 - FAIL in out/dec19d/space/defense_before.log. A native ASan/UBSan replay of the original
@@ -39,6 +42,9 @@ first arriving after a newer announcement still carries only a planet ID.
 - PASS in out/dec19d/space/defense_after.log. Only the original raid completed.
 - PASS in out/dec19d/space/space_tests.log. Native Space tests include the time boundary
   and world change. The delayed race was simulated outside the game.
+- PASS in out/dec19d/space/wire_tests.log and raid_compat.log. The legacy and new
+  payloads decoded in both directions. A numbered reply matched only its own announcement.
 
 ## History
 - 2026-12-19: opened and patched in a00f7b8b.
+- 2026-12-19: added optional raid numbers in ffa98afe.

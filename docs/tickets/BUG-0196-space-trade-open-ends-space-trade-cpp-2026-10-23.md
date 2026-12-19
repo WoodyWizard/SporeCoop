@@ -40,6 +40,8 @@ The trade test includes Rivals and F9 uses paged rows.
   space_trade_war checked ordinary partial returns, delivery accounting and rival budgets.
 - PASS in out/lab/20261219-140517. space_buttons checked a stale offer against a new sale.
 - A partial return with a lost final reply was not reproduced by these runs.
+- PASS in out/lab/20261219-144213. space_trade exercised a partial tool gift, an ordinary
+  export, a paid Rivals purchase and a refund on ending the mode.
 
 ## History
 - 2026-10-23: first recorded in docs/known-issues.md.

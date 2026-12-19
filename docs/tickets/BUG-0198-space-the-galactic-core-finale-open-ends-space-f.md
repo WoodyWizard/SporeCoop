@@ -39,6 +39,8 @@ a switch to Rivals. The original GOG 2016-only coverage note is obsolete.
   setup assertion tracked in BUG-1966.
 - FAIL in out/lab/20261219-144430, space_finale_fly. A queued flight survived a mode change
   before the BUG-1967 fix.
+- PASS in out/lab/20261219-145540. space_finale_fly cancelled a queued teleport after
+  the switch to Rivals and checked ordinary flights with full and empty energy.
 
 ## History
 - 2026-10-27: first recorded in docs/known-issues.md.
