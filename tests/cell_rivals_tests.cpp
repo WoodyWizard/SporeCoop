@@ -626,6 +626,26 @@ static void test_rejoin_progress_persistence()
     CHECK(!late.needs_spent_restore(220, 25, 20), "BUG-1890: preserve higher spend on an equal food total");
     CHECK(!late.needs_spent_restore(220, -20, std::nullopt), "BUG-1890: absent spend preserves editor refunds");
 
+    SavedCellEntry saved{250, 1, 0, 100};
+    ProgressMsg inherited{250, 80, 1, 35};
+    CHECK(saved.restore_equal(true, inherited, -40, -40), "BUG-1910: equal food can mask a different diet");
+    CHECK(saved.restore_equal(true, {250, 80, 1, 100}, 15, -40), "BUG-1910: equal diet can mask a lost refund");
+    CHECK(!saved.restore_equal(false, inherited, 15, -40), "BUG-1910: later editor changes are legitimate");
+    CHECK(!saved.restore_equal(true, inherited, std::nullopt, -40), "BUG-1910: no guessed spend on old reports");
+    net::Writer expected;
+    expected.u32(35);
+    write_progress_spent(expected, 15);
+    auto matches = [&](int food, int plant, int spend) {
+        net::Reader r(expected.data.data(), expected.data.size());
+        RestoreProgressMsg restore{250, 1, 100};
+        return restore.matches_report(r, {food, 80, 1, plant}, spend);
+    };
+    CHECK(matches(250, 35, 15), "BUG-1910: accept the matching first report");
+    CHECK(!matches(250, 35, -55) && !matches(250, 40, 15) && !matches(256, 35, 15),
+          "BUG-1910: reject a stale reply after an edit, diet change or meal");
+    expected.data.pop_back();
+    CHECK(!matches(250, 35, 15), "BUG-1910: no restore with a truncated comparison");
+
     for (int32_t value : {-kMaxDna, -40, -1, 0, 1, kMaxDna}) {
         net::Writer w;
         write_progress_spent(w, value);

@@ -866,7 +866,10 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                     g_rejoin_window_until[from] = now + 45.0;
                 uint16_t missing_parts = (uint16_t)(saved->parts_mask & ~pm.parts_mask);
                 auto sp_it = g_saved_spent.find(pkey);
-                if (now <= g_rejoin_window_until[from] && (saved->food > pm.food || missing_parts != 0)) {
+                // BUG-1910: the optional rollback receipt identifies a guest that reads guarded restores.
+                const bool equal = rp.rollback.supports_ack && sp_it != g_saved_spent.end() &&
+                                   saved->restore_equal(!rp.reported, pm, pm_spent, sp_it->second);
+                if (now <= g_rejoin_window_until[from] && (saved->food > pm.food || missing_parts != 0 || equal)) {
                     int32_t target_food = std::max(saved->food, pm.food);
                     uint16_t target_parts = (uint16_t)(saved->parts_mask | pm.parts_mask);
                     int32_t target_plant = (saved->food >= pm.food) ? saved->plant : pm.plant;
@@ -888,6 +891,10 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                         write_restore_progress(rw, {target_food, target_parts, target_plant});
                         if (target_plant >= 0 && target_spent)
                             write_progress_spent(rw, target_spent);
+                        if (equal) {
+                            rw.u32((uint32_t)pm.plant);
+                            write_progress_spent(rw, pm_spent);
+                        }
                         if (rivals::send_faction_to(from, rivals::Stage::Cell, kSubRestoreProgress, rw)) {
                             g_rv.rejoin_restores_sent++;
                             H->log(M, SK_INFO,
@@ -1151,7 +1158,11 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         if (!read_local_progress(cur))
             return;
         bool restored = false;
-        if (rm.food > cur.food) {
+        if (r.left()) {
+            int cur_sp = 0;
+            if (rm_spent && spent_dna(cur_sp) && rm.matches_report(r, cur, cur_sp))
+                restored = set_food_and_spent(cur.food, rm_spent, rm.plant);
+        } else if (rm.food > cur.food) {
             restored = set_food_and_spent(rm.food, rm_spent, rm.plant);
         } else if (rm_spent) {
             int cur_sp = 0;

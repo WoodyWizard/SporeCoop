@@ -899,6 +899,15 @@ struct SavedCellEntry {
     uint16_t parts_mask = 0;
     uint16_t kills = 0;
     int32_t plant = -1; // BUG-1706: saved plant food (-1 if unknown from older peer)
+
+    // BUG-1910: equal totals and unlocks do not identify the guest's personal diet or editor balance.
+    // Only compare on the first report. Later spend changes at the same food total are legitimate.
+    bool restore_equal(bool first, const ProgressMsg& report, std::optional<int32_t> spent,
+                       std::optional<int32_t> saved_spent) const
+    {
+        return first && food == report.food && plant >= 0 && report.plant >= 0 && spent && saved_spent &&
+               (plant != report.plant || spent != saved_spent);
+    }
 };
 
 struct CellProgressMemory {
@@ -962,6 +971,16 @@ struct RestoreProgressMsg {
     int32_t food = 0;
     uint16_t parts_mask = 0;
     int32_t plant = -1; // BUG-1706: optional trailing plant count (-1 if omitted by older host)
+
+    // BUG-1910: optional suffix after spent on an equal-total rejoin. Only replace the exact
+    // diet and spend seen in the first report. A meal or an editor visit can overtake the reply.
+    bool matches_report(net::Reader& r, const ProgressMsg& current, int32_t spent) const
+    {
+        if (r.left() != 8 || food != current.food || current.plant < 0)
+            return false;
+        const uint32_t reported_plant = r.u32();
+        return reported_plant == (uint32_t)current.plant && read_progress_spent(r) == spent;
+    }
 
     // BUG-1890: an older food total also dates the accompanying spent DNA and plant count.
     bool needs_spent_restore(int32_t current_food, int32_t current_spent, std::optional<int32_t> saved_spent) const
