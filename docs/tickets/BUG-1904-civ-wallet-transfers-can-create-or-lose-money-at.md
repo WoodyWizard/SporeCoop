@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Regression audit of BUG-1468, BUG-1899 and BUG-1900
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 70be3049
 tests: tests/civ_tests.cpp
@@ -33,3 +33,4 @@ Require full funds and check both float writes before changing either wallet. Re
 
 ## History
 - 2026-12-19 Opened, reproduced and fixed.
+- 2026-12-19: released in 0.8.9.

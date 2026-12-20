@@ -8,7 +8,7 @@ reported: 2026-12-18
 source: PR and fork forensic audit (v0.8.8.7)
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch:
 commits: 9258f041
 tests: make test, binary_truth_check, adventure_enemies, adv_editor
@@ -44,3 +44,4 @@ Missing hooks and lifecycle checks around binary-verified GA routines `MatchesBe
 
 ## History
 - 2026-12-18: identified during full PR and fork forensic audit against v0.8.8.7, fixed in `9258f041`, and verified with unit tests and live `SPORE-lab` GA runs.
+- 2026-12-19: released in 0.8.9.

@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Lab 20261219-131258 on lane 3, Cell pause rejoin
 role: guest
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: b81b1a14
 tests: cell_pause_rejoin, cell_warm_reconnect
@@ -51,3 +51,4 @@ monitor and fault checks active. Ordinary warm reconnects have their own test.
 
 ## History
 - 2026-12-19: Reproduced, corrected the test setup and verified both reconnect paths.
+- 2026-12-19: released in 0.8.9.

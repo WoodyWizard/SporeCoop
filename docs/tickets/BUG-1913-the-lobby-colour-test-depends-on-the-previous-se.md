@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Two consecutive runs of the first-start UI regression on lane 2
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 6dd8baf3
 tests: ui
@@ -45,3 +45,4 @@ to show pink for the host and blue for the guest.
 
 ## History
 - 2026-12-19: opened, corrected in 6dd8baf3 and verified.
+- 2026-12-19: released in 0.8.9.

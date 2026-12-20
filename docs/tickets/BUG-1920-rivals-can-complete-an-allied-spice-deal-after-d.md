@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Trade and diplomacy transition test extending BUG-1786
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: c1a267e7
 tests: space_trade_war, space_trade
@@ -40,3 +40,4 @@ reserved spice back. Preserve ordinary purchases between allies.
 
 ## History
 - 2026-12-19: opened, corrected in c1a267e7 and verified.
+- 2026-12-19: released in 0.8.9.

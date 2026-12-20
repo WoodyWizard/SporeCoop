@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Revive lifecycle audit following BUG-1472, BUG-1708 and BUG-1808
 role: host
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 9767deb4, da758276
 tests: tests/revive_tests.cpp
@@ -42,3 +42,4 @@ The native ASan/UBSan probe runs the knockout, leave and pricing handlers with a
 - 2026-12-19. Renamed the helper argument to avoid the Windows near macro when DNA includes the revive header. The Windows build passed in out/dec19b/build3.log.
 
 - 2026-12-19. Reproduced and fixed locally on `fix/stability-dec19`.
+- 2026-12-19: released in 0.8.9.

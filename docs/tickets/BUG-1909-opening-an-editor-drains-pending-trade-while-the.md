@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Regression audit of BUG-1034, BUG-1788 and BUG-1814
 role: guest
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: b6c177ed
 tests: tests/space_tests.cpp, space_trade_restore
@@ -42,3 +42,4 @@ sold spice at the colony, so a second copy in guest cargo would be a regression.
 
 ## History
 - 2026-12-19: opened, corrected in b6c177ed and verified.
+- 2026-12-19: released in 0.8.9.

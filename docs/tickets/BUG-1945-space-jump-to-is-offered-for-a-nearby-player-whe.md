@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Space controls audit following BUG-0072 and BUG-1654
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 5362d3d1, 5243367e
 tests: space_give_pick
@@ -40,3 +40,4 @@ even when neither Give nor Jump applies to the selected player.
 
 ## History
 - 2026-12-19: reproduced, fixed and verified on fix/stability-dec19.
+- 2026-12-19: released in 0.8.9.

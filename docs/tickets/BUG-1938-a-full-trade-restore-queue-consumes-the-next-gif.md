@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: 65 separate deliveries while restoring the personal hold after BUG-1909
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 18d6d4e4
 tests: space_trade_restore_burst, space_trade_restore
@@ -33,3 +33,4 @@ Send the existing zero-delivery receipt for a gift or sale that cannot be queued
 
 ## History
 - 2026-12-19: opened, corrected in 18d6d4e4 and verified.
+- 2026-12-19: released in 0.8.9.

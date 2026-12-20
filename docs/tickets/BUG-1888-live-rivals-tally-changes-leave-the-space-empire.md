@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Regression audit of BUG-1557 and BUG-1817
 role: guest
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: f75ea2e6, 7c5d171a
 tests: tests/history_rivals_tests.cpp, rivals_history, rivals_midgame_history
@@ -42,3 +42,4 @@ native calculation after a fresh world opens and checks the number of setter cal
 
 ## History
 - 2026-12-19: opened, corrected in f75ea2e6 and verified.
+- 2026-12-19: released in 0.8.9.

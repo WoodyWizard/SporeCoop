@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Repeated ASan and TSan runs during the 19 December audit
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: e083abd9
 tests: tests/net_tests.cpp (test_dbpf)
@@ -42,3 +42,4 @@ The production package reader is unchanged.
 
 ## History
 - 2026-12-19: opened, corrected in e083abd9 and verified.
+- 2026-12-19: released in 0.8.9.

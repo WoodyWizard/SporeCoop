@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: F9 audit following BUG-0273 and BUG-1941
 role: guest
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: a35d48d2, a7503c19
 tests: vote_caption, vote_mode_reset
@@ -33,3 +33,4 @@ Cancel pending input on opening, closing or changing a vote. Recheck the questio
 
 ## History
 - 2026-12-19: opened, corrected in a35d48d2, a7503c19 and verified.
+- 2026-12-19: released in 0.8.9.

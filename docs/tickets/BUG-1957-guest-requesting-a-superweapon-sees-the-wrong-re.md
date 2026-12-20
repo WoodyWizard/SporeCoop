@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: F9 voting audit following BUG-1817 and BUG-1946
 role: guest
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 2a15f996
 tests: civ_sw_vote, vote_buttons
@@ -33,3 +33,4 @@ Use the host's opening ready state for this vote until the guest explicitly resp
 
 ## History
 - 2026-12-19: opened, corrected in 2a15f996 and verified.
+- 2026-12-19: released in 0.8.9.

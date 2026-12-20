@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Rejoin audit following BUG-1469, BUG-1771 and BUG-1868
 role: guest
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: fe59a669
 tests: tests/own_progress_tests.cpp
@@ -41,3 +41,4 @@ Native ASan/UBSan probe of the production progress handlers with a simulated gam
 ## History
 
 - 2026-12-19. Reproduced, fixed and verified locally on `fix/stability-dec19`.
+- 2026-12-19: released in 0.8.9.

@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Lab 20261219-131134 after BUG-1856
 role: guest
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: fce9d45b
 tests: tribe_chief_removed
@@ -35,3 +35,4 @@ Compare both guest chief IDs and the ratios to their saved local bases. Keep the
 
 ## History
 - 2026-12-19 Reproduced and fixed.
+- 2026-12-19: released in 0.8.9.

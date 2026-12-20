@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Solo reload of a multiplayer save after the guest scale mismatch in tribe_epic (BUG-0067)
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 79d26310
 tests: tribe_chief_save, tribe_editor_world
@@ -33,3 +33,4 @@ Use the original tracked base size during serialization. Restore the pre-save ap
 
 ## History
 - 2026-12-19: opened, corrected in 79d26310 and verified.
+- 2026-12-19: released in 0.8.9.

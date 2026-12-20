@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: F9 audit following BUG-1050 and BUG-1518
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 6e6bd535, 2e0c3ef5
 tests: ui_cargo, space_give_pick
@@ -34,3 +34,4 @@ Use the same limit for dispatch and display. Format the exact quantity once in t
 
 ## History
 - 2026-12-19: opened, corrected in 6e6bd535 and verified.
+- 2026-12-19: released in 0.8.9.

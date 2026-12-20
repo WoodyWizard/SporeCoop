@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Three failed refund and reload cases after the disconnect rule in BUG-1733
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 98e62e77
 tests: space_trade_reload, space_trade_reload_same, space_trade_refund, space_trade_end, space_sale_end
@@ -43,3 +43,4 @@ records pending. Check the final inventories on both machines.
 
 ## History
 - 2026-12-19: opened, corrected in 98e62e77 and verified.
+- 2026-12-19: released in 0.8.9.

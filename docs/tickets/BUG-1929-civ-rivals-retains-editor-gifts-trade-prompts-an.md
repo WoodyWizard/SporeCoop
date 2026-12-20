@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Regression audit of BUG-1701, BUG-1723 and BUG-1781
 role: host
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: a3f84246
 tests: tests/civ_rivals_tests.cpp
@@ -33,3 +33,4 @@ Cancel outgoing and incoming gifts and restore only the surviving sender’s cac
 
 ## History
 - 2026-12-19 Reproduced on a native harness with simulated game objects and fixed.
+- 2026-12-19: released in 0.8.9.

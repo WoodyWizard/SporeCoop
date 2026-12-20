@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: F9 three-player audit following BUG-1817 and BUG-1957
 role: guest
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: ab9022a8
 tests: vote_mode_reset
@@ -33,3 +33,4 @@ Mark the mode change once in the existing reliable vote flags. Clear local readi
 
 ## History
 - 2026-12-19: opened, corrected in ab9022a8 and verified.
+- 2026-12-19: released in 0.8.9.

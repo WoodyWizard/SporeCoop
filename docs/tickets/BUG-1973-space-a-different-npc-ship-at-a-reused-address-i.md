@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: BUG-0426 follow-up on squadron.cpp and unit lifetime
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 732fe970, 8bd38c64
 tests: space_coop, space_stale
@@ -54,3 +54,4 @@ retire the old network id. This is a controlled substitution, independent of all
 ## History
 - 2026-12-19: opened.
 - 2026-12-19: reproduced with a stale registration and verified the fix on two games.
+- 2026-12-19: released in 0.8.9.

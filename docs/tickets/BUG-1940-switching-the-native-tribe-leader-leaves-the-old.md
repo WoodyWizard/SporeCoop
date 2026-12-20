@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Follow-up to BUG-0067 and BUG-0652 after the separate save regression BUG-1935
 role: guest
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 2eec3e97
 tests: tribe_leader_scale, tribe_epic, tribe_leader_sync
@@ -33,3 +33,4 @@ Track both citizens and their tribe by serial across SetChieftain. Once the game
 
 ## History
 - 2026-12-19: opened, corrected in 2eec3e97 and verified.
+- 2026-12-19: released in 0.8.9.

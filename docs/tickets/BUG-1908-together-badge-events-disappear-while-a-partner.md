@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Regression audit of BUG-1672, BUG-1788 and BUG-1869
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 10a7a47b
 tests: space_badge_editor, tools/tests/coop_space_badge_editor.py
@@ -40,3 +40,4 @@ and suppression of echoed events. Keep the personal snapshot switch independent.
 
 ## History
 - 2026-12-19: opened, corrected in 10a7a47b and verified.
+- 2026-12-19: released in 0.8.9.

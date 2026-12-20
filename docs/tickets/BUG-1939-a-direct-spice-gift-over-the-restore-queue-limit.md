@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Testing the 65th K_GIFT after observing the 65th K_TOOL in BUG-1938
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 18d6d4e4
 tests: space_trade_restore_spice
@@ -33,3 +33,4 @@ Use the existing return message when the restore queue cannot hold another item.
 
 ## History
 - 2026-12-19: opened, corrected in 18d6d4e4 and verified.
+- 2026-12-19: released in 0.8.9.

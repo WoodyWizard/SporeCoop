@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Deferred Space page button audit after BUG-1814, BUG-1881 and BUG-1920
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: c9cec06c, 9faecb32, 2e0c3ef5
 tests: space_buttons
@@ -43,3 +43,4 @@ new click.
 
 ## History
 - 2026-12-19: reproduced, fixed and verified on fix/stability-dec19.
+- 2026-12-19: released in 0.8.9.

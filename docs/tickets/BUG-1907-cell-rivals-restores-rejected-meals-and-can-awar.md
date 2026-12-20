@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Native replay of crossed progress and rollback packets from BUG-1603 and BUG-1705
 role: host
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 6719bcb9
 tests: tests/cell_rivals_tests.cpp
@@ -48,3 +48,4 @@ crossing reports. The faction envelope and family revision stay unchanged.
 
 ## History
 - 2026-12-19: Reproduced offline, fixed and covered by regression tests.
+- 2026-12-19: released in 0.8.9.

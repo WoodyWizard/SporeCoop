@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Native crossed-report replay of BUG-1915 with a simulated session
 role: host
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 3663ff69
 tests: tests/cell_rivals_tests.cpp
@@ -46,3 +46,4 @@ a serial. The host only compares reports from one guest. No global clock is requ
 
 ## History
 - 2026-12-19: Reproduced offline, fixed and verified.
+- 2026-12-19: released in 0.8.9.

@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Gameplay audit following BUG-1904 and BUG-1929
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 31316de2
 tests: rivals_civ_gift_limit, tests/civ_rivals_tests.cpp
@@ -39,3 +39,4 @@ Omit the F9 gift button if the current balances rule out a gift of 500.
 
 ## History
 - 2026-12-19: reproduced, fixed in 31316de2 and verified in the lab.
+- 2026-12-19: released in 0.8.9.

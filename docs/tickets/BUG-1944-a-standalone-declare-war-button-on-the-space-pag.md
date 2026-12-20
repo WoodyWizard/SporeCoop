@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Space controls audit following BUG-1050 and BUG-1786
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 09efd363
 tests: space_trade_war
@@ -37,3 +37,4 @@ whose ID is bound to the action.
 
 ## History
 - 2026-12-19: reproduced, fixed and verified on fix/stability-dec19.
+- 2026-12-19: released in 0.8.9.

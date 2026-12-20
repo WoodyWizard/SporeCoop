@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Lab regressions following BUG-1776 and BUG-1810
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 0e4e1ba7
 tests: tribe_coop, rivals_tribe_polish
@@ -33,3 +33,4 @@ The gift test retries only while the host still shows the giver as owner and rep
 
 ## History
 - 2026-12-19 Opened, reproduced and fixed.
+- 2026-12-19: released in 0.8.9.

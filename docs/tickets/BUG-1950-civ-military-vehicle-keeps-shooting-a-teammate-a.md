@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Gameplay command audit combining BUG-0899 and BUG-0970
 role: guest
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: c06696d3
 tests: ff_civ, civ_guest_creature
@@ -38,3 +38,4 @@ of other vehicles untouched.
 
 ## History
 - 2026-12-19: reproduced, fixed in c06696d3 and verified in the lab.
+- 2026-12-19: released in 0.8.9.

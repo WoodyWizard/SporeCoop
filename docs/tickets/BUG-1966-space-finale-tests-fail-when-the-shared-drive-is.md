@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Live follow-up to BUG-0198 and BUG-1837
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 2e129ef8
 tests: space_finale, space_finale_alone
@@ -38,3 +38,4 @@ Check the two successful responses and require the actual interstellar drive key
 
 ## History
 - 2026-12-19: opened and patched in 2e129ef8.
+- 2026-12-19: released in 0.8.9.

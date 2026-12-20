@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Regression audit of BUG-1811
 role: host
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: c781e9d8
 tests: tests/tribe_rivals_tests.cpp
@@ -33,3 +33,4 @@ Drop expired and mismatched references without reading the current occupant. Che
 
 ## History
 - 2026-12-19 Reproduced on a native harness with simulated game objects and fixed.
+- 2026-12-19: released in 0.8.9.

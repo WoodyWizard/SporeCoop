@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Outgoing operations during the BUG-1034 and BUG-1909 restore window
 role: guest
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 7d467435, 18d6d4e4
 tests: space_trade_restore_outgoing, space_trade_restore_spice
@@ -33,3 +33,4 @@ Check the same restore state at each outgoing action, including the Rivals offer
 
 ## History
 - 2026-12-19: opened, corrected in 7d467435, 18d6d4e4 and verified.
+- 2026-12-19: released in 0.8.9.

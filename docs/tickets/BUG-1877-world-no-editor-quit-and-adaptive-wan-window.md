@@ -8,7 +8,7 @@ reported: 2026-12-18
 source: PR and fork forensic audit (v0.8.8.7)
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch:
 commits: 9258f041
 tests: make test, cell_coop, civ_coop, space_coop
@@ -37,3 +37,4 @@ Two world-lifecycle defects remained in `mods/coop/world.cpp`:
 
 ## History
 - 2026-12-18: identified during full PR and fork forensic audit against v0.8.8.7, fixed in `9258f041`, and verified with unit/ASan tests and live `SPORE-lab` runs.
+- 2026-12-19: released in 0.8.9.

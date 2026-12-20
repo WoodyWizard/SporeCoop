@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Native replay of BUG-1706 and BUG-1771 restore ordering
 role: guest
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 626acc96
 tests: tests/cell_rivals_tests.cpp
@@ -41,3 +41,4 @@ restore only when the setter accepts it.
 
 ## History
 - 2026-12-19: Reproduced offline, fixed and covered by regression tests.
+- 2026-12-19: released in 0.8.9.

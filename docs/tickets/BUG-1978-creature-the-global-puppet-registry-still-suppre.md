@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: BUG-0426 follow-up audit, game.cpp is_puppet and puppets
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: f3d6c121
 tests: puppet_freed, puppet_identity_off
@@ -52,3 +52,4 @@ replacement. Real game-side destruction and recreation follow in the same test.
 ## History
 - 2026-12-19: opened.
 - 2026-12-19: verified the shared registration separately from the Remote lookup.
+- 2026-12-19: released in 0.8.9.

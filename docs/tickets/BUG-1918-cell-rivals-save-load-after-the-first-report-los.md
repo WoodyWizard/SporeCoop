@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Native delayed save load replay of BUG-1603 and BUG-1910
 role: host
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 3663ff69, b74fdb14
 tests: tests/cell_rivals_tests.cpp
@@ -47,3 +47,4 @@ overwrite another load. Peers without the optional serial retain their earlier b
 
 ## History
 - 2026-12-19: Reproduced offline, fixed and verified.
+- 2026-12-19: released in 0.8.9.

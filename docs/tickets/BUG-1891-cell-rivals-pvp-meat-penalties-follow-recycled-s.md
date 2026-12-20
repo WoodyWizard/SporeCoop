@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Native replay of BUG-1807 GD-24 with player slot reuse
 role: host
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: c3affe61
 tests: tests/cell_rivals_tests.cpp
@@ -39,3 +39,4 @@ Keep active pairs across disconnects, discard expired pairs on each kill and cle
 
 ## History
 - 2026-12-19: Reproduced offline, fixed and covered by regression tests.
+- 2026-12-19: released in 0.8.9.

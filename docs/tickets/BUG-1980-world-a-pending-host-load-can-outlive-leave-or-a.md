@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: BUG-0427 follow-up on world::drop_share_loads and outside-frame callbacks
 role: guest
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: f68c2c84
 tests: tests/core_tests.cpp (world_load_dispatch)
@@ -49,3 +49,4 @@ deterministically in `tests/core_tests.cpp`. No claim of a naturally timed in-ga
 ## History
 - 2026-12-19: opened.
 - 2026-12-19: implemented callback ownership, verified queue transitions/mutations, and passed live `world_queue` and `adventure_save` (`out/lab/20261219-182653`).
+- 2026-12-19: released in 0.8.9.

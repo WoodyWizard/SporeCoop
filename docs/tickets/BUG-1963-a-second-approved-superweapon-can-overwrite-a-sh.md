@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Pending action audit following BUG-0117, BUG-0404 and BUG-1961
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 15fa84c1, 0e38be4a, 99d289bf
 tests: civ_sw_replace, civ_sw_vote
@@ -34,3 +34,4 @@ Refuse another weapon request while the approved action is waiting. Preserve the
 
 ## History
 - 2026-12-19: reproduced, fixed and verified.
+- 2026-12-19: released in 0.8.9.

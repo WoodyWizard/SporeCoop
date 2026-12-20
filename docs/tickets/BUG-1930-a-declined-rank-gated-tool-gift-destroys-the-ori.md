@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Two rank-zero empires and the Monolith gate from BUG-1814 and BUG-1869
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: ea9152f6
 tests: space_trade_rank
@@ -33,3 +33,4 @@ Check the rank for new gifts on receipt. Returning an existing reservation to it
 
 ## History
 - 2026-12-19: opened, corrected in ea9152f6 and verified.
+- 2026-12-19: released in 0.8.9.

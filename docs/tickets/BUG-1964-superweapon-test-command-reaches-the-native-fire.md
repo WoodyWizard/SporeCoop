@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Fault in civ_sw_replace lab 20261219-135717 during a rejoin
 role: guest
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 5a05d3b3
 tests: civ_sw_guest_replace, civ_sw_replace
@@ -33,3 +33,4 @@ Reject the command before looking up the civilization or iterating city objects 
 
 ## History
 - 2026-12-19: reproduced, fixed and verified.
+- 2026-12-19: released in 0.8.9.

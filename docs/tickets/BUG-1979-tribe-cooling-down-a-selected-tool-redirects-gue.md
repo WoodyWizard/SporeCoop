@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Follow-up to BUG-1974, isolated guest HUD selection replay
 role: guest
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 5dfb1cec
 tests: tests/tribe_tests.cpp
@@ -45,3 +45,4 @@ when no eligible selected member has that tool. The HUD and input use the same r
 
 ## History
 - 2026-12-19: reproduced in isolation and fixed in 5dfb1cec.
+- 2026-12-19: released in 0.8.9.

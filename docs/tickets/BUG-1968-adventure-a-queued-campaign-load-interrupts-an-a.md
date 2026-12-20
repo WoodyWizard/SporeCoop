@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: BUG-0427 follow-up audit of world.cpp
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: ab1ee51d, 5f8dc187
 tests: adventure_save, world_queue
@@ -51,3 +51,4 @@ host world held for an editor is still cancelled when leaving the session.
 ## History
 - 2026-12-19: opened.
 - 2026-12-19: verified the crash with the switch off and the active mission with it on.
+- 2026-12-19: released in 0.8.9.

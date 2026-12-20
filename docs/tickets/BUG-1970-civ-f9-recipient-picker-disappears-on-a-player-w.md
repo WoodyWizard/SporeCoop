@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: F9 multi-player audit following BUG-1945 and BUG-1965
 role: host
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: b6beca4c
 tests: civ_transfer_ui, civ_transfer_ui_off
@@ -34,3 +34,4 @@ In a 3-player Civilization session with own money enabled, if the currently sele
 
 ## History
 - 2026-12-19: opened, fixed in `b6beca4c`, and verified live on 3 instances in `SPORE-lab`.
+- 2026-12-19: released in 0.8.9.

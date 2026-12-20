@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: 15 and 29 second crossed-packet simulations after BUG-1907 and BUG-1912
 role: host
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 8232e6c7
 tests: tests/cell_rivals_tests.cpp
@@ -45,3 +45,4 @@ a limitation if other traffic keeps the connection alive.
 
 ## History
 - 2026-12-19: opened, corrected in 8232e6c7 and verified.
+- 2026-12-19: released in 0.8.9.

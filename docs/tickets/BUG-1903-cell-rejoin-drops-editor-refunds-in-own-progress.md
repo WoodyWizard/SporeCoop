@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Native replay of BUG-0351, BUG-1538 and BUG-1771 signed editor results
 role: guest
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 1d8ec057
 tests: tests/cell_rivals_tests.cpp
@@ -46,3 +46,4 @@ peers to have the fix.
 
 ## History
 - 2026-12-19: Reproduced offline, fixed and covered by regression tests.
+- 2026-12-19: released in 0.8.9.

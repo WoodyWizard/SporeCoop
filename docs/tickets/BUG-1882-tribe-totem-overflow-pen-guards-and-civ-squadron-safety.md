@@ -8,7 +8,7 @@ reported: 2026-12-18
 source: PR and fork forensic audit (v0.8.8.7)
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch:
 commits: 9258f041
 tests: make test, binary_truth_check, host_pause_tribe, civ_coop, space_coop
@@ -39,3 +39,4 @@ Unchecked native 5-slot totem vector write at `0x00C8DDA0` and missing defensive
 
 ## History
 - 2026-12-18: identified during full PR and fork forensic audit against v0.8.8.7, fixed in `9258f041`, and verified with unit tests and live `SPORE-lab` runs.
+- 2026-12-19: released in 0.8.9.

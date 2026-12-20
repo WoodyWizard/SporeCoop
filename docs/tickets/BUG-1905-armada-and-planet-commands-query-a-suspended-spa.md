@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Cross-check of BUG-1881, BUG-0695 and BUG-0227
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: cbc1b47b
 tests: space_reward_away, space_armada_return
@@ -42,3 +42,4 @@ helpers before lookup. Require the landing symbols, a readable ship and a positi
 
 ## History
 - 2026-12-19: opened, corrected in cbc1b47b and verified.
+- 2026-12-19: released in 0.8.9.

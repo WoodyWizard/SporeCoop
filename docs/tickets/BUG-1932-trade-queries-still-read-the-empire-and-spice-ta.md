@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Extending the Space away query checks from BUG-1905
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 53e714e9
 tests: space_reward_away
@@ -33,3 +33,4 @@ Require an active Space world for native empire and spice lookups and stop the a
 
 ## History
 - 2026-12-19: opened, corrected in 53e714e9 and verified.
+- 2026-12-19: released in 0.8.9.

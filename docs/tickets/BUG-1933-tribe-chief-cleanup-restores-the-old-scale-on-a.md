@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Regression audit of BUG-0081 and BUG-0951
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 84b42e85
 tests: tribe_chief_removed
@@ -35,3 +35,4 @@ Keep the original citizen serial with the local base. Verify current membership,
 
 ## History
 - 2026-12-19 Reproduced and fixed.
+- 2026-12-19: released in 0.8.9.

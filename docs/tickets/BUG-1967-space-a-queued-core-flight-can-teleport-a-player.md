@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Follow-up to BUG-0192, BUG-0198 and BUG-1815
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: d1d4865f
 tests: space_finale_fly
@@ -38,3 +38,4 @@ outside-frame flight and entry callbacks. Native solo entry and the Rivals race 
 
 ## History
 - 2026-12-19: opened and patched in d1d4865f.
+- 2026-12-19: released in 0.8.9.

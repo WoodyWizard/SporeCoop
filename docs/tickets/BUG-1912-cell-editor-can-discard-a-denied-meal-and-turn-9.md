@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Delayed step replay of BUG-1907 across an editor visit
 role: guest
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 25fce8c7
 tests: tests/cell_rivals_tests.cpp, rivals_cell, cell_coop
@@ -47,3 +47,4 @@ on a real world or session change. Preserve the normal food queue's cleanup for 
 
 ## History
 - 2026-12-19: opened, corrected in 25fce8c7 and verified.
+- 2026-12-19: released in 0.8.9.

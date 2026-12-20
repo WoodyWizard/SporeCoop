@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Follow-up to BUG-0196, BUG-1838 and BUG-1920
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: c9139da2
 tests: space_trade_off
@@ -47,3 +47,4 @@ Inventory restoration and already accepted deliveries keep their normal processi
 
 ## History
 - 2026-12-19: opened and patched in c9139da2.
+- 2026-12-19: released in 0.8.9.

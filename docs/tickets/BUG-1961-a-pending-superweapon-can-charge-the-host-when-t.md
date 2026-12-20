@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: F9 voting review following BUG-1946 and BUG-1957
 role: host
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 5465d747, f71a78d9, 99d289bf
 tests: civ_sw_leave, civ_sw_leave_paused, civ_sw_vote
@@ -33,3 +33,4 @@ Bind a guest weapon to the requester's join serial. Cancel the vote on the next 
 
 ## History
 - 2026-12-19: reproduced, fixed and verified.
+- 2026-12-19: released in 0.8.9.

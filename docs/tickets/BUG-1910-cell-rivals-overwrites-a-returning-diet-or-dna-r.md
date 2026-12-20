@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Equal-total regression audit of BUG-1603, BUG-1706, BUG-1890 and BUG-1903
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 2c78567f
 tests: tests/cell_rivals_tests.cpp, rivals_cell
@@ -45,3 +45,4 @@ the first one keep their usual meaning. The full behavior requires both peers to
 
 ## History
 - 2026-12-19: opened, corrected in 2c78567f and verified.
+- 2026-12-19: released in 0.8.9.

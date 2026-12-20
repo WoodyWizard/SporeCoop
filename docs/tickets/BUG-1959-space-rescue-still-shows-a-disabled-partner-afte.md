@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Space page action audit after BUG-1786 and BUG-1815
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 5e392884
 tests: space_buttons
@@ -43,3 +43,4 @@ before running a queued jump.
 
 ## History
 - 2026-12-19: reproduced, fixed and verified on fix/stability-dec19.
+- 2026-12-19: released in 0.8.9.

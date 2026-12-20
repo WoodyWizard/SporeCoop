@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Rejoining the lobby after the palette refusal in BUG-1913
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 54ea0f5e
 tests: ui
@@ -40,3 +40,4 @@ session end. Exercise both behaviours with the real lobby button.
 
 ## History
 - 2026-12-19: opened, corrected in 54ea0f5e and verified.
+- 2026-12-19: released in 0.8.9.

@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Follow-up to BUG-0192, BUG-0813 and BUG-1414
 role: guest
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 38a5b044
 tests: space_merge_away
@@ -34,3 +34,4 @@ When a split overtakes an outstanding merge in the same Space world, subtract on
 
 ## History
 - 2026-12-19: opened and patched in `38a5b044`; verified live in `out/lab/20261219-182653`.
+- 2026-12-19: released in 0.8.9.

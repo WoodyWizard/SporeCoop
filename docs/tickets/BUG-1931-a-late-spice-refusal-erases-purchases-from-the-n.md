@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Expiry and seller ID reuse tests extending BUG-1814 and BUG-1869
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: ef54c285
 tests: tests/space_tests.cpp
@@ -33,3 +33,4 @@ Pass the original reservation time when undoing a local sale, reconciling a remo
 
 ## History
 - 2026-12-19: opened, corrected in ef54c285 and verified.
+- 2026-12-19: released in 0.8.9.

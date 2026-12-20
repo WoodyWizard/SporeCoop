@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Regression audit of BUG-1881 and BUG-0195
 role: guest
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 223beecc, 7c5d171a
 tests: space_map
@@ -40,3 +40,4 @@ for the personal marker, travel button and restore checks. Require a fresh world
 
 ## History
 - 2026-12-19: opened, corrected in 223beecc and verified.
+- 2026-12-19: released in 0.8.9.

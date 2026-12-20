@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Tribe combat HUD audit of BUG-1683 against native 0xD1FF8D and 0x8E8230
 role: host
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: b6beca4c
 tests: tests/tribe_tests.cpp, guest_befriend_tribe, rivals_tribe_polish
@@ -35,3 +35,4 @@ Disassembly of GOG 2024 `SporeApp.exe` confirms `cCreatureBase::GetCombatTarget`
 
 ## History
 - 2026-12-19: opened from native disassembly and ASan repro, fixed in `b6beca4c`, and verified with ASan unit tests and live `SPORE-lab` Tribe runs.
+- 2026-12-19: released in 0.8.9.

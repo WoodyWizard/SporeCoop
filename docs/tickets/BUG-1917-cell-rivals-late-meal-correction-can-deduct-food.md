@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Native world reload during BUG-1912 correction delivery
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 3663ff69
 tests: tests/cell_rivals_tests.cpp
@@ -44,3 +44,4 @@ A missing world serial keeps the legacy behavior. Both peers must support the su
 
 ## History
 - 2026-12-19: Reproduced offline, fixed and verified.
+- 2026-12-19: released in 0.8.9.

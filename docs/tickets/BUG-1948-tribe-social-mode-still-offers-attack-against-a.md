@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Gameplay button audit following BUG-0899
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: ec409682
 tests: ff_tribe
@@ -36,3 +36,4 @@ and the existing friendly-fire damage rules.
 
 ## History
 - 2026-12-19: reproduced, fixed in ec409682 and verified in the lab.
+- 2026-12-19: released in 0.8.9.

@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Gameplay audit following BUG-1685 and BUG-1705
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 96a01f17
 tests: tests/cell_tests.cpp, tests/cell_rivals_tests.cpp
@@ -33,3 +33,4 @@ Use one eligibility check in Together and Rivals for positive HP, invulnerabilit
 
 ## History
 - 2026-12-19 Reproduced with simulated avatars, corrected in 96a01f17 and covered by native regressions.
+- 2026-12-19: released in 0.8.9.

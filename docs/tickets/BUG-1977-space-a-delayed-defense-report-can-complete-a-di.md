@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Follow-up to BUG-0197 and BUG-1736
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: a00f7b8b, ffa98afe, b6beca4c
 tests: tests/space_tests.cpp, tests/wire_tests.cpp, space_allies
@@ -51,3 +51,4 @@ first received after another raid was advertised cannot distinguish the two raid
 - 2026-12-19: opened and patched in a00f7b8b.
 - 2026-12-19: added optional raid numbers in ffa98afe.
 - 2026-12-19: keyed `helper_announcements` per planet, locked `space 1.12` in `messages.def`/`messages.lock`, and verified live in `out/lab/20261219-183154` (`b6beca4c`).
+- 2026-12-19: released in 0.8.9.

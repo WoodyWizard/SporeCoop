@@ -30,7 +30,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
-  <a href="#whats-new-in-088">What's new</a> ·
+  <a href="#whats-new-in-089">What's new</a> ·
   <a href="#two-ways-to-play-together-vs-rivals">Together vs Rivals</a> ·
   <a href="#every-stage-together-and-as-rivals">Every stage</a> ·
   <a href="#features-and-quality-of-life">Features</a> ·
@@ -74,15 +74,25 @@
 
 ---
 
-## What's new in 0.8.8
+## What's new in 0.8.9
 
 The **0.8 line** brings full **Rivals mode** across all five stages, **co-op Galactic Adventures** with a **Shared
 Adventure Editor**, independent per-player evolution, native Windows performance optimizations, and 5-language UI. The
-latest releases (**`v0.8.6` through `v0.8.8.7`**) deliver **full stage action & Guest-to-Guest parity**, **Rivals
+latest releases (**`v0.8.6` through `v0.8.9`**) deliver **full stage action & Guest-to-Guest parity**, **Rivals
 Fog-of-War privacy**, **100% 5-language UI coverage**, a **69-item gameplay & game-design balance overhaul**, and
-**525+ independently verified stability, ABI, binary-truth, gameplay, and performance fixes**.
+**630+ independently verified stability, ABI, binary-truth, lifetime, gameplay, and performance fixes**.
 
-### Latest highlights (`0.8.6` - `0.8.8.7`)
+### Latest highlights (`0.8.6` - `0.8.9`)
+- **🛡️ Major 107-Ticket Stability, Lifetime & Multiplayer Overhaul (`0.8.9`):** resolved **107 verified tickets
+  (`BUG-1876` - `BUG-1982`)** across every stage, Rivals mode, Galactic Adventures, votes, wallets, and F9 UI: fixed a
+  Tribe `member_in_combat` heap-OOB crash, Galaxy Menu null-`cPlayer` crash, campaign loads interrupting Galactic
+  Adventures, GA enemy AI ignoring guest captains, and recycled-address object identity across Tribe/Creature/Space;
+  hardened Cell Rivals & Own Progress reconnects, meal rollbacks, downed-disconnect debt/cooldowns, and symmetric Cell
+  friendly fire; fixed Tribe HUD weapon/instrument slot parity, Social-mode targeting, chief 1.3x scale cleanup, and
+  raid food conservation; fixed Space cargo-restore safety, war/disabled-trade refunds, exact Space page target/planet
+  checks, Galactic Core cancel on Rivals switch, and raid-ID defense matching (`space 1.12`); added vote round scoping
+  (`session 1.6` / `creature 1.8`), Civ wallet precision & superweapon consent/queueing, live `Ctrl+Scroll` FOV after
+  `cCameraManager::Update`, adaptive WAN world-transfer windows, and 5-language UI polish.
 - **🏕️ Tribe Wild Nest Visibility & Guest Consequence Trait Fixes (`0.8.8.7`):** fixed guests missing or seeing
   misplaced wild creatures in nearby Tribe Stage nests (`BUG-1874`: full `100 m / 150 m` partner camera relevance
   spheres + Tribe Rivals guest village spheres, nearest-nest herd placement, `150 m` RTS sync radius, viewport-center
@@ -360,7 +370,7 @@ SporeCoop runs Galactic Adventures (`SporebinEP1\SporeApp.exe`).
 | **EA app / Origin / Disc / GOG 2016** | ❌ | ❌ |
 
 GOG and Steam players play together seamlessly; every player should install the same SporeCoop release (`0.8.6` through
-`0.8.8.5` are wire-compatible). Older GOG 2016 and EA app/disc builds are detected safely (the game still launches
+`0.8.9` are wire-compatible). Older GOG 2016 and EA app/disc builds are detected safely (the game still launches
 normally, co-op stays off). Build hashes and full test matrix:
 [INSTALL.md, compatibility details](docs/INSTALL.md#compatibility-details).
 
@@ -401,7 +411,7 @@ normally, co-op stays off). Build hashes and full test matrix:
 **Example: two friends over the internet**
 
 ```text
-Alice (GOG) and Bob (Steam) install Tailscale and the same SporeCoop 0.8.8.5 version.
+Alice (GOG) and Bob (Steam) install Tailscale and the same SporeCoop 0.8.9 version.
 Alice: Co-op -> "Alice" -> Host a game -> picks "All rivals" (or "All together") -> Host -> loads her planet.
        The lobby shows: Friends connect to: 100.64.12.7:47810
 Bob:   Co-op -> "Bob" -> Join a game -> enters 100.64.12.7 -> Join.
@@ -433,7 +443,7 @@ Yes. Every player needs their own copy of Spore + Galactic Adventures (GOG or St
 <details>
 <summary><b>Why is my FPS low or capped at 30/60?</b></summary>
 
-Make sure every player is updated to the latest **`v0.8.8.5`** release (press **F9 -> Update**), which includes the
+Make sure every player is updated to the latest **`v0.8.9`** release (press **F9 -> Update**), which includes the
 native Windows Host & Guest CPU/FPS optimizations (`ReadRegionCache` + O(1) simulation caches). Then open **F9 ->
 Settings -> Display -> Frame rate cap** and pick a fixed limit such as **`60`**, **`120`**, or **`144 fps`** instead of
 **`Auto`** so SporeKit replaces Spore's coarse stock 16 ms frame limiter with a high-resolution timer.
@@ -492,17 +502,17 @@ per-connection SHA-256 challenge, and downloads updates exclusively from this re
 
 ## Status and roadmap
 
-**Current release: `v0.8.8.5`** ([latest release](https://github.com/WoodyWizard/SporeCoop/releases/latest)) - full
+**Current release: `v0.8.9`** ([latest release](https://github.com/WoodyWizard/SporeCoop/releases/latest)) - full
 2-4 player co-op **and** Rivals mode across Cell, Creature, Tribe, Civilization, Space, and Galactic Adventures (plus
 the Shared Adventure Editor), with 100% 5-language UI coverage, Rivals Fog-of-War privacy, and native Windows
 performance optimizations.
 
 Verified automatically on real game instances in a parallel Linux/Wine test lab:
-- **1,580+ scenario test scripts** (+ regression twins, pixel-checked `ui_golden` snapshots, bad-network proxies, and
+- **1,600+ scenario test scripts** (+ regression twins, pixel-checked `ui_golden` snapshots, bad-network proxies, and
   ASan/UBSan/TSan + wire-fuzzer unit tests) covering real UI clicks, editors, bad networks, and rejoins
 - **4-player full Cell-to-Galactic-Core bot campaigns** and **multi-hour AI-driven all-stage playtest marathons** for
   both **Together** and **Rivals** modes
-- **1,660+ resolved bug & feature tickets**, each tracked with repros and regression checks
+- **1,950+ resolved bug & feature tickets**, each tracked with repros and regression checks
   ([docs/tickets](docs/tickets/README.md))
 
 Known issues: [docs/known-issues.md](docs/known-issues.md) · Early stability methodology:
@@ -515,7 +525,7 @@ Found a bug? Type `/bug <what happened>` in co-op chat and follow [docs/REPORTIN
   in `0.8.0` - `0.8.1`)
 - [x] **5-language UI (EN / RU / HU / ES / ZH), Streamer Mode & Settings dropdowns** (shipped in `0.8.1.2` - `0.8.5`, 100% string coverage in `0.8.8`)
 - [x] **Native Windows Host & Guest FPS overhaul & seamless guest away-play** (shipped in `0.8.3` - `0.8.5`)
-- [x] **Full stage action parity, Rivals Fog-of-War privacy & deep ABI/gameplay hardening** (shipped in `0.8.6` - `0.8.8.5`)
+- [x] **Full stage action parity, Rivals Fog-of-War privacy & deep ABI/gameplay hardening** (shipped in `0.8.6` - `0.8.9`)
 - [ ] Easier internet play (built-in NAT traversal / relay without VPN or manual port forwarding)
 - [ ] Testing and support for the EA app build, plus Steam online overlay verification
 - [ ] Expanded 4-player stress tests for co-op Galactic Adventures and cross-stage mixed Together/Rivals campaigns

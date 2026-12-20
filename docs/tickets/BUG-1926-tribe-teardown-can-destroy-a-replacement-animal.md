@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Regression audit of BUG-0951, BUG-0121 and BUG-1858
 role: host
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: b9a7fa72
 tests: unit (native epic lifecycle probe), tests/tribe_tests.cpp
@@ -33,3 +33,4 @@ Check the tracked animal and herd against the live object list, expected noun an
 
 ## History
 - 2026-12-19 Reproduced on a native harness with simulated game objects and fixed.
+- 2026-12-19: released in 0.8.9.

@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Guest social and combat command audit after BUG-1561 and BUG-1683
 role: host
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 6bb6f983
 tests: tests/tribe_tests.cpp
@@ -45,3 +45,4 @@ an assigned ability index. There is no wire format change.
 
 ## History
 - 2026-12-19: reproduced with the native command handler in isolation, fixed in 6bb6f983.
+- 2026-12-19: released in 0.8.9.

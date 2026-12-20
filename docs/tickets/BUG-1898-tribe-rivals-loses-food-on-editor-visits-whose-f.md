@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Regression audit of BUG-1717
 role: host
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 2e5fe971
 tests: tests/tribe_rivals_tests.cpp
@@ -33,3 +33,4 @@ Start a visit lazily on the first eligible positive delta. Reset both sets of co
 
 ## History
 - 2026-12-19 Opened, reproduced and fixed.
+- 2026-12-19: released in 0.8.9.

@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Local instrument audit against stock game data and guest HUD
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 5ab7992a, b1bc4217, b6beca4c
 tests: binary_truth_check, guest_befriend_tribe, tribe_duet
@@ -35,3 +35,4 @@ Stock game data in `Data/PatchData.package` (`0x04292F52` -> `0x051CDDBC` -> `0x
 
 ## History
 - 2026-12-19: opened, verified against game packages and live HUD, fixed in `5ab7992a`, `b1bc4217`, and `b6beca4c`.
+- 2026-12-19: released in 0.8.9.

@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Gameplay audit following BUG-1842 and BUG-1859
 role: guest
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 6870cee1, 11a5e0f8
 tests: tests/social_tests.cpp
@@ -33,3 +33,4 @@ Tie a retry to the current round, creature, ability type and social kind. Clear 
 
 ## History
 - 2026-12-19 Reproduced on a native harness with simulated game objects, corrected in 6870cee1 and covered by the native unit suite.
+- 2026-12-19: released in 0.8.9.

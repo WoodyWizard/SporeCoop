@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Live follow-up to BUG-0197, BUG-1881 and BUG-1902
 role: guest
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 2e06ef96, 64b89bc0, b6beca4c
 tests: space_allies
@@ -37,3 +37,4 @@ Three test-navigation gaps in `coop_space_allies.py` and `coop_space_map.py`:
 
 ## History
 - 2026-12-19: opened and patched in `2e06ef96`, `64b89bc0`, and `b6beca4c`; verified live in `out/lab/20261219-183154`.
+- 2026-12-19: released in 0.8.9.

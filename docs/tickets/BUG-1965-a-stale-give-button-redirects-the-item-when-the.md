@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: F9 recipient audit following BUG-0075 and BUG-1050
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 5cf8d2f1, 2a018fa1
 tests: give_changed, space_give_pick, ui_cargo
@@ -33,3 +33,4 @@ Remember the displayed recipient and stage. Invalidate the id on departure or re
 
 ## History
 - 2026-12-19: opened, corrected in 5cf8d2f1, 2a018fa1 and verified.
+- 2026-12-19: released in 0.8.9.

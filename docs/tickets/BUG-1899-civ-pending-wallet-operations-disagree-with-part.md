@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Regression audit of BUG-1468 and BUG-1724
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: ee998d69
 tests: tests/civ_tests.cpp
@@ -33,3 +33,4 @@ Replay pending changes in order with the same precision and limits as the engine
 
 ## History
 - 2026-12-19 Opened, reproduced and fixed.
+- 2026-12-19: released in 0.8.9.

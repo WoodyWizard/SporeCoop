@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Network replay of the F9 vote following BUG-1960 and BUG-1962
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: 46e82715, b6beca4c
 tests: vote_mode_reset
@@ -35,3 +35,4 @@ Under network delay, a guest's `MSG_READY` approval or veto sent for an earlier 
 
 ## History
 - 2026-12-19: opened, fixed in `46e82715`, registered in `b6beca4c`, and verified live on 3 instances in `SPORE-lab`.
+- 2026-12-19: released in 0.8.9.

@@ -8,7 +8,7 @@ reported: 2026-12-19
 source: Gameplay button audit following BUG-1776 and BUG-1887
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch: fix/stability-dec19
 commits: f9fba303
 tests: rivals_tribe_polish, ff_tribe
@@ -38,3 +38,4 @@ entry pause to end and reads the game's stance before checking the action on the
 
 ## History
 - 2026-12-19: reproduced, fixed in f9fba303 and verified in the lab.
+- 2026-12-19: released in 0.8.9.

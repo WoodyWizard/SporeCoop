@@ -8,7 +8,7 @@ reported: 2026-12-18
 source: PR and fork forensic audit (v0.8.8.7)
 role: both
 versions: 0.8.8.7
-fixed_in: unreleased
+fixed_in: 0.8.9
 branch:
 commits: 9258f041
 tests: make test, fov_third_person, fov_update_off, editor_depth
@@ -37,3 +37,4 @@ Two Creature/Editor QoL defects remained in v0.8.8.7:
 
 ## History
 - 2026-12-18: identified during full PR and fork forensic audit against v0.8.8.7, fixed in `9258f041`, and verified with unit tests, live FAIL twin, and live `SPORE-lab` PASS runs.
+- 2026-12-19: released in 0.8.9.
