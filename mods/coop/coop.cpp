@@ -2808,10 +2808,10 @@ void init_ui()
         uint8_t tgt = give_target();
         if (tgt == 0xFF || tgt == g_sess.my_id())
             return false;
-        if (g_sess.role() == net::Role::Host && !civ_wallet::host_has_wallet(tgt))
-            return false;
+        // Keep the candidate's name for the picker even when the current target cannot accept a gift.
         to = g_sess.name_of(tgt);
-        return !to.empty();
+        return !to.empty() &&
+               (g_sess.role() != net::Role::Host || (civ_wallet::host_has_wallet(tgt) && !own_world::peer_elsewhere(tgt)));
     };
     a.civ_send_money_do = [](std::string& err) {
         uint8_t tgt = ui_recipient();

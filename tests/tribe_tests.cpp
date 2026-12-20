@@ -1240,6 +1240,29 @@ static void bug1854_to_1858_wave1c_tribe_fixes()
     }
 }
 
+static void bug1982_combatant_alive()
+{
+    using namespace tribe_logic;
+    CHECK(kCombatantStateOff == 0x34);
+    CHECK(kCombatantDeadState == 2);
+    // Simulate a compact 0x38-byte cCombatant subobject (like a hut/rack combatant, well under +0xB5E).
+    alignas(4) uint8_t comb[0x38]{};
+    auto read_alive = [&]() {
+        int st = 0;
+        memcpy(&st, comb + kCombatantStateOff, sizeof(st));
+        return combatant_state_alive(st);
+    };
+    int st0 = 0;
+    memcpy(comb + kCombatantStateOff, &st0, sizeof(st0));
+    CHECK(read_alive());
+    int st1 = 1;
+    memcpy(comb + kCombatantStateOff, &st1, sizeof(st1));
+    CHECK(read_alive());
+    int st2 = 2;
+    memcpy(comb + kCombatantStateOff, &st2, sizeof(st2));
+    CHECK(!read_alive());
+}
+
 int main(int argc, char** argv)
 {
     g_nofix = argc > 1 && !strcmp(argv[1], "--nofix");
@@ -1267,6 +1290,7 @@ int main(int argc, char** argv)
     bug1775_to_1779_tribe_wave1b_fixes();
     bug1810_tribe_together_design();
     bug1854_to_1858_wave1c_tribe_fixes();
+    bug1982_combatant_alive();
     if (g_fail) {
         printf("tribe_tests: %d FAILED\n", g_fail);
         return 1;

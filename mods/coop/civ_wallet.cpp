@@ -21,6 +21,10 @@ enum Kind : uint8_t { K_ASK = 1, K_SET = 2, K_ADD = 3, K_REPORT = 4, K_TRANSFER 
 constexpr uintptr_t kWealth = 0x98; // cCivilization mWealth (float; GetMoney returns it for the player civilization)
 constexpr double kReportEvery = 2.0, kAskEvery = 5.0;
 
+static bool g_transfer_feedback_fix = true;
+COOP_FIX("civ.wallet_feedback", "BUG-1971", g_transfer_feedback_fix,
+         "civ: acknowledge a guest transfer only after settlement and report refusals to its sender");
+
 // civ.wallet_row (BUG-1468): a guest with its own wallet does not take the host's shared Civ money total (shared.cpp
 // MSG_RES) nor send its spending there. Off: the shared total overwrites the wallet (one money on the guest's screen).
 static bool g_row_fix = true;
@@ -51,7 +55,7 @@ static std::vector<double> g_pending; // BUG-1899: preserve the order of changes
 // ---- counters (coop.wallet) ----
 static struct {
     uint32_t asks, asks_early, asks_refused, sets, adds, reports, reports_bad, charges, refunds, newcomers, kept_back,
-        merged, ended, dropped_elsewhere, trades, refused, transfers;
+        merged, ended, dropped_elsewhere, trades, refused, transfers, requested;
     double income, shared_out, charged, merged_money, traded;
 } g_n;
 
@@ -155,6 +159,8 @@ bool host_has_wallet(uint8_t player)
     return active() && host() && it != g_guests.end() && it->second.have;
 }
 
+bool sends_request() { return g_transfer_feedback_fix && guest(); }
+
 bool can_transfer_ui()
 {
     if (!active() || !in_civ_world())
@@ -166,8 +172,8 @@ bool can_transfer_ui()
 
 static bool host_apply_transfer(uint8_t from, uint8_t to, double amount, std::string* err)
 {
-    void* civ = civ::player_civ();
-    if (!active() || !host() || !civ || game::mode_id() != modes::kCiv) {
+    void* civ = game::mode_id() == modes::kCiv ? civ::player_civ() : nullptr;
+    if (!active() || !host() || !civ) {
         if (err)
             *err = i18n::tr("Own-money transfer is only available in Civilization stage",
                             "Перевод денег доступен только на этапе Цивилизации");
@@ -184,7 +190,7 @@ static bool host_apply_transfer(uint8_t from, uint8_t to, double amount, std::st
             *err = i18n::tr("Wallet not ready yet", "Кошелёк ещё не готов");
         return false;
     }
-    if (to != my && !host_has_wallet(to)) {
+    if (to != my && (!host_has_wallet(to) || own_world::peer_elsewhere(to))) {
         if (err)
             *err = i18n::tr("Partner has no wallet yet", "У напарника ещё нет кошелька");
         return false;
@@ -252,7 +258,10 @@ bool transfer(uint8_t to, double amount, std::string* err)
     w.u8(to);
     w.f64(amount);
     C.sess->send_reliable_to(0, net::MSG_CIV_WALLET, w);
-    g_n.transfers++;
+    if (sends_request())
+        g_n.requested++;
+    else
+        g_n.transfers++;
     return true;
 }
 
@@ -547,7 +556,7 @@ void on_message(uint8_t from, net::Reader& r)
         return;
     uint8_t kind = r.u8();
     if (host()) {
-        if (from == C.sess->my_id() || !active())
+        if (from == C.sess->my_id() || (!active() && (kind != K_TRANSFER || !g_transfer_feedback_fix)))
             return;
         if (kind == K_ASK && r.ok()) {
             host_ask(from);
@@ -564,8 +573,15 @@ void on_message(uint8_t from, net::Reader& r)
         } else if (kind == K_TRANSFER) {
             uint8_t to = r.u8();
             double amount = r.f64();
-            if (!r.ok() || own_world::peer_elsewhere(from) || !host_apply_transfer(from, to, amount, nullptr))
+            std::string err;
+            if (!r.ok() || own_world::peer_elsewhere(from) || !host_apply_transfer(from, to, amount, &err)) {
                 g_n.refused++;
+                if (r.ok() && g_transfer_feedback_fix) {
+                    net::Writer reply;
+                    reply.str8(err.empty() ? i18n::tr("Transfer failed", "Перевод не выполнен") : err);
+                    C.sess->send_reliable_to(from, net::MSG_NOTICE, reply);
+                }
+            }
         }
         return;
     }
@@ -698,11 +714,12 @@ std::string status()
     snprintf(b, sizeof b,
              "civ wallet: setting=%s active=%d role=%s own=%d have=%d applied=%u asks=%u early=%u refused_asks=%u sets=%u "
              "adds=%u reports=%u bad=%u charges=%u charged=%.0f refunds=%u newcomers=%u kept_back=%u income=%.0f "
-             "shared_out=%.0f trades=%u traded=%.0f transfers=%u merged=%u/%.0f ended=%u dropped_elsewhere=%u row_fix=%d\n",
+             "shared_out=%.0f trades=%u traded=%.0f transfers=%u requested=%u refused=%u merged=%u/%.0f ended=%u dropped_elsewhere=%u row_fix=%d\n",
              setting() ? "on" : "off", (int)active(), host() ? "host" : guest() ? "guest" : "none", (int)guest_own_money(),
              (int)g_have, g_applied, g_n.asks, g_n.asks_early, g_n.asks_refused, g_n.sets, g_n.adds, g_n.reports,
              g_n.reports_bad, g_n.charges, g_n.charged, g_n.refunds, g_n.newcomers, g_n.kept_back, g_n.income,
-             g_n.shared_out, g_n.trades, g_n.traded, g_n.transfers, g_n.merged, g_n.merged_money, g_n.ended,
+             g_n.shared_out, g_n.trades, g_n.traded, g_n.transfers, g_n.requested, g_n.refused,
+             g_n.merged, g_n.merged_money, g_n.ended,
              g_n.dropped_elsewhere, (int)g_row_fix);
     std::string s = b;
     if (void* civ = civ::player_civ(); civ && game::mode_id() == modes::kCiv) {
@@ -747,7 +764,7 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
             H->out_printf(out, "transfer refused: %s\n", err.empty() ? "invalid args" : err.c_str());
             return 1;
         }
-        H->out_printf(out, "sent $%.0f to player %d\n", v, to);
+        H->out_printf(out, sends_request() ? "requested $%.0f for player %d\n" : "sent $%.0f to player %d\n", v, to);
         return 0;
     }
     H->out_printf(out, "%s", status().c_str());

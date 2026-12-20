@@ -160,6 +160,7 @@ static bool g_synced;
 static double g_ask_at = -100, g_report_at = -100, g_stage_since = -1, g_wait_told_at = -100;
 static Values g_last_report;
 static GuestGains g_guest_gains;
+static double g_awaiting_debt_since = 0.0;
 // WP-R1 (BUG-1472): the revive's progress debt of this guest (the host's word: kDebt), reported back when gains pay it
 static float g_debt, g_debt_reported;
 static double g_debt_report_at = -100;
@@ -568,6 +569,11 @@ static void guest_tick(double now)
         g_asks++;
         return;
     }
+    if (g_guest_gains.awaiting_debt && g_awaiting_debt_since > 0.0 && now - g_awaiting_debt_since > 5.0) {
+        g_guest_gains.awaiting_debt = false;
+        g_awaiting_debt_since = 0.0;
+        H->log(M, SK_WARN, "own progress: cleared stale awaiting_debt after 5 s timeout");
+    }
     if (m == modes::kCreature && g_guest_gains.owed > 0) {
         if (world::cinematic_playing() ||
             !g_guest_gains.flush(w, v, [](float gain) { credit_gain(gain, "queued deeds"); }, local_values))
@@ -845,8 +851,8 @@ void on_message(uint8_t from, net::Reader& r)
                 write_values(w, *v);
             C.sess->send_reliable_to(from, net::MSG_PROGRESS, w);
             g_sets++;
-            if (g_effective) { // WP-R1 (BUG-1472): its revive debt of this world comes back with its values
-                const float debt = it != g_recs.end() && it->second.world == world_now() ? it->second.debt : 0.f;
+            if (g_effective || mode == modes::kCreature) { // WP-R1 (BUG-1472): always answer kAsk in Creature so guest awaiting_debt cannot stall
+                const float debt = (g_effective && it != g_recs.end() && it->second.world == world_now()) ? it->second.debt : 0.f;
                 send_debt(from, kDebtSet, debt);
             }
             H->log(M, SK_INFO, "own progress: %s's values of %s %s", name_of(from).c_str(), modes::mode_name(mode),
@@ -908,6 +914,7 @@ void on_message(uint8_t from, net::Reader& r)
         g_sets++;
         // In Together, kDebtSet follows kSet on the reliable channel. Rivals may send kSet alone.
         g_guest_gains.awaiting_debt = mode == modes::kCreature && g_host_active && !rival;
+        g_awaiting_debt_since = g_guest_gains.awaiting_debt ? H->time_seconds() : 0.0;
         g_synced = true;
         g_synced_mode = mode;
         g_synced_epoch = game::stage_epoch(mode);
@@ -927,8 +934,10 @@ void on_message(uint8_t from, net::Reader& r)
         g_debt_in++;
         g_debt = op == kDebtAdd ? std::min(revive::kMaxDebt, g_debt + d) : d;
         g_debt_reported = g_debt; // (the host knows it)
-        if (op == kDebtSet)
+        if (op == kDebtSet) {
             g_guest_gains.awaiting_debt = false;
+            g_awaiting_debt_since = 0.0;
+        }
         if (op == kDebtAdd) {
             char b[256];
             snprintf(b, sizeof b,
@@ -960,6 +969,7 @@ static void on_session_end()
     g_table_last.clear();
     g_table_throttle = {};
     g_guest_gains = {};
+    g_awaiting_debt_since = 0.0;
     g_debt = g_debt_reported = 0; // (the host keeps it in its record and gives it back after our kAsk)
     g_debt_report_at = -100;
     g_was_full = g_was_all = false;
@@ -977,12 +987,17 @@ WORLD_STATE("own_progress.world", nullptr,
                 g_table.clear();
                 g_table_got = -100;
                 g_gate = {}; // BUG-1901: a kept click and the second-click window belong to one world.
+                g_guest_gains.awaiting_debt = false;
+                g_awaiting_debt_since = 0.0;
                 g_left_food.clear(); // BUG-1682 (#1): clear left-guest level holds and banked food on world change
                 g_bank = 0;
                 g_level_told = -1;
                 g_level_told_at = -1e9;
             },
-            []() -> size_t { return g_live.size() + g_table.size() + g_gate.pending + g_left_food.size() + (g_bank > 0); });
+            []() -> size_t {
+                return g_live.size() + g_table.size() + g_gate.pending + g_left_food.size() + (g_bank > 0) +
+                       (g_guest_gains.awaiting_debt ? 1 : 0);
+            });
 // registered below (kPlayerJoin, BUG-1533); with core.player_events off session_glue.cpp's cb.player_join calls it
 void on_player_join(uint8_t id)
 {

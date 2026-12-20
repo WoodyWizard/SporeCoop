@@ -237,7 +237,7 @@ add('space_coop', P + 'coop_space.py', ('smoke',), warm=True, minutes=2, fixture
 add('stage_switch', P + 'coop_stage_switch.py', minutes=13)  # every stage pair that matters, in game
 add('vote', P + 'coop_vote.py', minutes=5)
 add('vote_buttons', P + 'coop_vote_buttons.py', minutes=4, fixture='civ')
-add('vote_mode_reset', P + 'coop_vote_mode_reset.py', ('multi', 'extended'), minutes=4)
+add('vote_mode_reset', 'SPORE_NET=delay=1 ' + P + 'coop_vote_mode_reset.py --players 3', ('multi', 'extended'), minutes=4)
 add('vote_caption', P + 'coop_vote_caption.py', warm=True, minutes=4, fixture='creature')  # a guest's I'm ready counts while a caption holds the input lock (BUG-0273; core.ui_locked_clicks off failed (retired in 0.7.15, BUG-1138: FAIL run 20261029-143459:vote_caption))
 add('chat_caption', P + 'coop_chat_caption.py', warm=True, minutes=4, fixture='creature')  # a chat line typed in the co-op window while a caption holds the input lock reaches both players, typed once (BUG-0482; core.ui_locked_edit off failed (retired in 0.7.15, BUG-1138: FAIL run 20261103-151853:chat_caption))
 add('chat_modal', P + 'coop_chat_modal.py', warm=True, minutes=4, fixture='creature')  # a chat line typed in the co-op window while the host's "game saved" box (a modal window of the game) is up reaches both players, typed once (BUG-0482 follow-up; core.ui_modal_edit off failed (retired in 0.7.15, BUG-1138: FAIL run 20261103-235548:chat_modal))
@@ -444,6 +444,7 @@ add('creature_far_family_host', P + 'coop_creature_far_family.py --host-off 23',
 add('stale_last_attacker', P + 'coop_stale_last_attacker.py', warm=True, minutes=4, fixture='creature', allow=[allow('monitor', 'BUG-0930', 'the test takes the partner\'s puppet away for 4 s on purpose (coop.puppet respawn 4)', kind='puppet', match='hidden: not spawned')])  # BUG-0930: the NPC the partner's puppet hit last lets go of it when the puppet is destroyed, the puppet's block is freed within 6 s (SPORE_FIX_OFF=npc.stale_last_attacker fails: the NPC keeps it, the block lives on)
 add('npc_lost_target', P + 'coop_npc_lost_target.py', minutes=5, allow=[allow('monitor', 'BUG-0453', 'the test takes the partner\'s puppet away for 3 s on purpose (coop.puppet respawn 3)', kind='puppet', match='hidden: not spawned')])  # NPCs fight the partner's puppet when it goes: no fault at 0xD65D23 in the attack node, no stimulus names the destroyed puppet (BUG-0453/0456; npc.attack_lost_target, npc.stale_sender off failed (retired in 0.7.15, BUG-1138: FAIL run 20261103-143947:npc_lost_target))
 add('avatar_stale_target', P + 'coop_avatar_stale_target.py', minutes=4, fixture='creature', allow=[allow('monitor', 'BUG-0917', 'the test takes the partner\'s puppet away for 3 s on purpose (coop.puppet respawn 3)', kind='puppet', match='hidden: not spawned'), allow('sync-check', 'BUG-1197', 'the test takes the partner\'s puppet away for 3 s on purpose (coop.puppet respawn 3): a check in that window has the guest\'s own player extra', kind='p extra', match=r'p: 1 extra on the guest \(p1\)')])  # BUG-0917: the host's avatar targets the partner's puppet (a real click), the puppet goes: coop.abilities reach never takes the removed puppet for its target, the combat key on the stale field does not fault (SPORE_FIX_OFF=test.reach_target must FAIL)
+add('puppet_identity_off', 'SPORE_FIX_OFF=game.puppet_identity ' + P + 'coop_puppet_freed.py', ('twin',), minutes=4, fixture='creature')  # BUG-1978
 add('puppet_freed', P + 'coop_puppet_freed.py', warm=True, minutes=4, fixture='creature')  # the game frees the partner's Creature puppet behind the mod's back (and two device Resets): a new live puppet at the partner (BUG-0507; creature.puppet_alive off failed (retired in 0.7.15, BUG-1138: FAIL run 20261103-171411:puppet_freed))
 add('pack_target', P + 'coop_creature_pack_target.py', warm=True, minutes=3, fixture='creature',
     allow=[allow('monitor', 'BUG-0504', 'coop.npc gonpc puts the host next to the picked NPC; on some spots of the fixture '
@@ -1142,6 +1143,7 @@ add('space_npc_model', P + 'coop_space_npc_model.py --solo', minutes=7)  # BUG-0
 add('space_npc_model_coop', P + 'coop_space_npc_model.py', ('extended',), minutes=5)  # BUG-0546: the same host in a co-op session with a guest
 add('space_diplo_mirror', P + 'coop_space_diplo_mirror.py', warm=True, minutes=3, fixture='space')  # the allies mirror's record is never shared by pol (BUG-0071)
 add('space_diplo_away', P + 'coop_space_diplo_away.py', minutes=4)  # a guest's diplomacy while the host is out of Space is kept (BUG-0544; SPORE_FIX_OFF=diplomacy.keep_away fails)
+add('space_trade_off', P + 'coop_space_trade_off.py', minutes=3, fixture='space')  # BUG-1972
 add('space_trade', P + 'coop_space_trade.py', warm=True, minutes=4, fixture='space')  # tool gifts and spice sales by real clicks (space_trade.cpp)
 add('space_trade_war', P + 'coop_space_trade_war.py', minutes=3, fixture='space')
 add('space_buttons', P + 'coop_space_buttons.py', minutes=3, fixture='space')
@@ -1635,6 +1637,8 @@ add('guest_mating_off', 'SPORE_FIX_OFF=creature.guest_mating ' + P + 'coop_guest
 # WP-M1 of 0.7.17 (feat/w68-wallet): every player's own Civ money (BUG-1468, PR #205 by IltonBJSilva), the cities'
 # passive income cause (BUG-1236), the guest hooks in a world of its own (BUG-1478, CIV-5), NPC money while the host's
 # world stands (BUG-1461), the guest's spaceship editor at Civ -> Space (BUG-1531)
+add('civ_transfer_ui_off', 'SPORE_FIX_OFF=civ.wallet_picker,civ.wallet_feedback ' + P + 'coop_civ_transfer_ui.py --players 3', ('twin',), minutes=7, fixture='civ')
+add('civ_transfer_ui', P + 'coop_civ_transfer_ui.py --players 3', ('multi', 'extended'), minutes=7, fixture='civ')  # BUG-1970, BUG-1971
 add('civ_own_money', P + 'coop_civ_own_money.py', minutes=8, fixture='civ')  # BUG-1468: the join split (2000 -> 1000 / 1000 on both games' +0x98), the cities' income by owner, a guest's vehicle / superweapon paid by its own money, a refused purchase with a notice, a rejoin keeps its wallet; key frames
 add('civ_own_money_setting_off', P + 'coop_civ_own_money.py --setting off', ('twin',), minutes=6, fixture='civ')  # BUG-1468 twin: the setting off: one money, the join split fails: must FAIL; only by name or `lab.py run twin`
 add('civ_own_money_row_off', 'SPORE_FIX_OFF=civ.wallet_row ' + P + 'coop_civ_own_money.py', ('twin',), minutes=6, fixture='civ')  # BUG-1468 twin: the guest takes the host's shared total, its wallet is overwritten: must FAIL; only by name or `lab.py run twin`

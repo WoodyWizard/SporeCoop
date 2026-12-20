@@ -6,6 +6,7 @@
 //   K_SET    host -> guest  u32 seq, f64 money: the guest's wallet (a newcomer's part or its kept one); its game's money
 //                           is set to it
 //   K_ADD    host -> guest  u32 seq, f64 change: an income part or a refund (+), a purchase the host's game made for it (-)
+//   K_TRANSFER guest -> host u8 recipient, f64 amount. The host confirms or refuses with MSG_NOTICE.
 //   K_REPORT guest -> host  u32 last seq applied, f64 money now (every 2 s while it has its wallet)
 // Only between a host and a guest of civ 1.2 or newer (net/compat.h has_minor, civwallet::kMinor): an older guest plays
 // the host's shared money (shared.cpp) as before and gets nothing of this.
@@ -40,6 +41,8 @@ void host_note_local_credit(uint8_t player, double amount);
 bool host_has_wallet(uint8_t player);
 // GD-39 (BUG-1818): Together-mode own-money player-to-player Sporebucks transfer (MSG_CIV_WALLET kind 5)
 bool can_transfer_ui();
+// A guest submission is only a request. The host announces its outcome.
+bool sends_request();
 bool transfer(uint8_t to, double amount, std::string* err = nullptr);
 
 // host: the game's own purchase code runs with guest `player`'s wallet as the civilization's money while this lives

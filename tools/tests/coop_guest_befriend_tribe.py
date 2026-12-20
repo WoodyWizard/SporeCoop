@@ -29,22 +29,28 @@ from harness import eax
 from twoinst import Checks, start
 
 
-def check_instrument_bar(ck, con, player):
-    """BUG-1969: compare each native hotkey and HUD cell to TribeAbilities, including the type from the rack PROP."""
+# BUG-1969: (TribeAbilities slot, linked ability type, rack name) in native HUD column order.
+# Combat puts Stone Axes before Flaming Torches. It does not use the rack ID as the key number.
+SOCIAL_ROW = ((3, 5, 'Wooden Horns'), (4, 6, 'Maracas'), (5, 7, 'Didgeridoos'))
+COMBAT_ROW = ((1, 0x3B, 'Stone Axes'), (0, 0x3A, 'Flaming Torches'), (2, 0x2B, 'Throwing Spears'))
+
+
+def check_tool_bar(ck, con, player, mode, row):
+    """Compare each native hotkey and HUD cell to TribeAbilities, including the type from the rack PROP."""
     tbl = sym(con, 'SporeCoop::TribeAbilities')
     cells = bar(con) or {}
     if not ck(tbl and cells, f'{player} TribeAbilities and HUD cells available ({cells})'):
         return
-    for col, name in enumerate(('Wooden Horns', 'Maracas', 'Didgeridoos')):
-        idx = cells.get((0, col))
-        # Social mode 0, VK_1..3, ignore readiness while idle. The native key handler checks readiness in play.
-        key_idx = eax(con, f'SporeCoop::AbilityBar_FindByKey cdecl 0 {49 + col} 0')
+    for col, (slot, expected, name) in enumerate(row):
+        idx = cells.get((mode, col))
+        # VK_1..3, ignore readiness while idle. The native key handler checks readiness in play.
+        key_idx = eax(con, f'SporeCoop::AbilityBar_FindByKey cdecl {mode} {49 + col} 0')
         ability = eax(con, f'SporeCoop::AbilityBar_Ability cdecl {idx}') if idx is not None else None
-        slot = u32(con, tbl + 4 * (3 + col))
+        entry = u32(con, tbl + 4 * slot)
         kind = u32(con, ability + 8) if ability else None
-        ck(ability and ability == slot and key_idx == idx and kind == 5 + col,
-           f'{player} key {col + 1} / HUD column {col} -> slot {3 + col} {name} '
-           f'(key idx={key_idx}, HUD idx={idx}, ability={ability}, table={slot}, type={kind})')
+        ck(ability and ability == entry and key_idx == idx and kind == expected,
+           f'{player} key {col + 1} / HUD {mode}.{col} -> slot {slot} {name} '
+           f'(key idx={key_idx}, HUD idx={idx}, ability={ability}, table={entry}, type={kind})')
 
 
 def guest_social_info(con):
@@ -145,8 +151,8 @@ def main():
         print(f'  guest after tool sync: bar_rebuilds={gs0.get("bar_rebuilds")} fix={gs0.get("fix")}', flush=True)
         ck(gs0['ok'] and gs0['bar_rebuilds'] > 0, f'guest rebuilt HUD ability bar for synced instrument racks (bar_rebuilds={gs0.get("bar_rebuilds")})')
 
-        check_instrument_bar(ck, host, 'host')
-        check_instrument_bar(ck, guest, 'guest')
+        check_tool_bar(ck, host, 'host', 0, SOCIAL_ROW)
+        check_tool_bar(ck, guest, 'guest', 0, SOCIAL_ROW)
 
         # Guest's musicians grab instruments 4 and 5 (and 6 if 3 members)
         tools = re.findall(r'tool (\d+) \S+ serial=\d+ type=(\d+)', host.call('coop.tribe tools')['out'])
@@ -270,6 +276,15 @@ def main():
             gs_closed = sl.wait(lambda: (lambda s: s if s.get('ui_vis') == 0 else None)(guest_social_info(guest)), 12) or guest_social_info(guest)
             print(f'  guest UI after finish: ui_vis={gs_closed.get("ui_vis")} active={gs_closed.get("active")}', flush=True)
             ck(gs_closed.get('ui_vis') == 0, f'guest social meter UI hid cleanly after performance (ui_vis={gs_closed.get("ui_vis")})')
+
+        # Verify the other row after the social performance so the extra racks cannot affect its pathing.
+        for ty, deg in ((1, 0), (2, 120), (3, 240)):
+            placed = host.call(f'coop.tribe place p {ty} 9 {deg}')['out'].strip()
+            ck(placed.startswith('placed '), f'host placed rack {ty}: {placed}')
+            time.sleep(0.8)
+        sl.wait(lambda: {(1, 0), (1, 1), (1, 2)} <= (bar(guest) or {}).keys(), 6)
+        check_tool_bar(ck, host, 'host', 1, COMBAT_ROW)
+        check_tool_bar(ck, guest, 'guest', 1, COMBAT_ROW)
 
         ck.faults(host=host, guest=guest)
         return ck.result()

@@ -1636,4 +1636,12 @@ inline bool can_modify_together_tool_shack(uint8_t actor_id, const std::string& 
     return actor_id == owner_id;
 }
 
+// BUG-1982: cCreatureBase::GetCombatTarget (0x00C0EFC0) returns cCombatant* from +0xE7C, not cCreatureBase*.
+// Native AbilityBar_Status (0x00D1FCC4..0x00D1FCD9) and AbilityBar_Use (0x00D1FF8D..0x00D1FFA6) check
+// cCombatant::GetState (0x008E8230, +0x34) != 2 (dead).
+constexpr uintptr_t kCombatantStateOff = 0x34;
+constexpr int kCombatantDeadState = 2;
+
+inline bool combatant_state_alive(int state) { return state != kCombatantDeadState; }
+
 } // namespace tribe_logic

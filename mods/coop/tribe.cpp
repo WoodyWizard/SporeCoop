@@ -6584,6 +6584,10 @@ static bool member_tool_ability_ready(void* c, uint32_t slot, int* out_ab_idx = 
     return *(float*)(cd + (size_t)ab_idx * 0x10u + 4) >= 1.0f;
 }
 
+static bool g_combatant_alive_fix = true;
+COOP_FIX("tribe.combatant_alive", "BUG-1982", g_combatant_alive_fix,
+         "tribe: check cCombatant::mState (+0x34 != 2) on combat target +0xE7C instead of creature death flag +0xB5E");
+
 static bool member_in_combat(void* c)
 {
     if (!c || game::is_dead(c) || !skg::readable((const uint8_t*)c + 0xB4C, 4) ||
@@ -6593,7 +6597,12 @@ static bool member_in_combat(void* c)
     if (!ai || !skg::readable(ai + 0x1D8, 4) || F<uint32_t>(ai, 0x1D8) != 0x05218BB3u)
         return false;
     void* tgt = F<void*>(c, 0xE7C);
-    return tgt != nullptr && !game::is_dead(tgt);
+    if (!tgt)
+        return false;
+    if (!g_combatant_alive_fix)
+        return !game::is_dead(tgt);
+    return skg::readable((const uint8_t*)tgt + tribe_logic::kCombatantStateOff, 4) &&
+           tribe_logic::combatant_state_alive(F<int>(tgt, tribe_logic::kCombatantStateOff));
 }
 
 // Host: execute a guest's weapon (slot 0..2 -> tools 1..3, BUG-1683) or instrument (slot 3..5 -> tools 4..6, BUG-1561)

@@ -100,15 +100,26 @@ def land_on(con, planet_hex, who):
     else:
         print(f'  {who}: could not pick planet {planet_hex}, targets {sorted(t)}', sp(con, 'landcheck'), flush=True)
         return False
-    # BUG-1902: proximity can precede the ship's arrival. Wait for the same checks as the game.
+    # BUG-1902 / BUG-1976: proximity can precede arrival and arrival cinematics can briefly block landing.
     def ready():
         state = sp(con, 'landcheck')
-        return 'arrived 1' in state and 'can_land 1' in state and place(con)[2] == planet_hex
+        if 'cinematic 1' in state:
+            con.call(f'key {VK_RETURN}')
+            return False
+        return ('arrived 1' in state and 'can_land 1' in state and 'cinematic 0' in state and
+                'planet 00000000' not in state and place(con)[2] == planet_hex)
 
     if not wait(ready, 30):
         print(f'  {who} could not land on {planet_hex}:', sp(con, 'landcheck'), flush=True)
         return False
-    result = sp(con, 'land')
+    result = ''
+    for _ in range(10):
+        result = sp(con, 'land')
+        if result == 'landing':
+            break
+        if 'no active planet' in result:
+            con.call(f'key {VK_RETURN}')
+        time.sleep(1.0)
     print(f'  {who} land:', result, flush=True)
     return result == 'landing' and wait(lambda: context(con) == 'planet' and place(con)[2] == planet_hex, 30)
 

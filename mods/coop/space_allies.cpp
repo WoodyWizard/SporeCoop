@@ -119,8 +119,8 @@ struct Mirror {
     std::map<uint32_t, StarSnap> stars;
     std::map<uint32_t, PlanetSnap> planets;
     std::map<uint32_t, std::string> skipped; // PlanetID -> why not mirrored
-    std::map<uint32_t, RemoteRaid> raids;    // current raids by planet
-    uint32_t helper_announcement = 0;         // the owner's raid when we started fighting here
+    std::map<uint32_t, RemoteRaid> raids;            // current raids by planet
+    std::map<uint32_t, uint32_t> helper_announcements; // planet -> owner's raid announcement when we started fighting there
     // partner species, UFO key and culture-set designs applied to m.emp (cleared on reset_empire)
     void* species_set = nullptr;
     bool species_is_partner = false;
@@ -1765,7 +1765,7 @@ static void helper_raids()
             continue; // one ended just now (the owner's raid ends with my win's message)
         if (!owner_leads && !raided.count(here) && a_StartRaid) {
             int bombers = std::max(2, (int)m.raids[here].bombers);
-            m.helper_announcement = m.raids[here].announcement;
+            m.helper_announcements[here] = m.raids[here].announcement;
             thiscall<int>(a_StartRaid, nullptr, 0, ap, bombers); // the `raid -start` code: owner = star's empire
             g_raids_started++;
             g_last = "raid on " + m.name + "'s colony started here";
@@ -1816,8 +1816,13 @@ static void watch_raids()
             w = Watch{};
             g_aborted.erase(mi);
         }
-        if (!w.planet)
-            w.announcement = mirror->helper_announcement;
+        if (!w.planet) {
+            auto ha = mirror->helper_announcements.find(id);
+            if (ha != mirror->helper_announcements.end())
+                w.announcement = ha->second;
+            else if (auto rr = mirror->raids.find(id); rr != mirror->raids.end())
+                w.announcement = rr->second.announcement;
+        }
         w.planet = id;
         w.serial = ser;
         w.ships = ships.count(mi) ? ships[mi] : 0;
@@ -1834,6 +1839,8 @@ static void watch_raids()
         bool left = ships.count(it->first) && ships[it->first] > 0;
         it = g_watch.erase(it);
         Mirror* m = mirror_of_planet(w.planet);
+        if (m)
+            m->helper_announcements.erase(w.planet);
         if (aborted || left || !w.had_ships || !m || !spacerivals::can_jump_to_partner(m->id) ||
             !m->raids.count(w.planet))
             continue;
@@ -1944,6 +1951,7 @@ static void sync_from_rosters()
                 m.rel = spaceext::rivals() ? spaceext::Relation::Neutral : spaceext::Relation::Ally;
                 m.wanted = k.planets;
                 m.raids.clear();
+                m.helper_announcements.clear();
             }
         }
     }
@@ -1951,6 +1959,7 @@ static void sync_from_rosters()
         if (!seen.count(n) && m.online && m.id != 0xFF) {
             m.online = false; // left: a frozen ally until the session ends (or the partner is back)
             m.raids.clear();
+            m.helper_announcements.clear();
         }
 }
 
@@ -2076,8 +2085,10 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         // BUG-1786 (SPACE-05) / GD-01: ignore raid lists/alerts in Space Rivals or from Neutral/War rivals.
         if (spacerivals::stage_rivals_wanted() || spacerivals::active() || !spacerivals::can_jump_to_partner(origin)) {
             for (auto& [nm, m] : g_m)
-                if (m.online && m.id == origin)
+                if (m.online && m.id == origin) {
                     m.raids.clear();
+                    m.helper_announcements.clear();
+                }
             return;
         }
         std::map<uint32_t, RemoteRaid> raids;

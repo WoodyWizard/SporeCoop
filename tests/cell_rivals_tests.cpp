@@ -596,8 +596,11 @@ static void test_rivals_food_ack()
     live.sent(11, 79., 30000);
     CHECK(live.observe_world(15) && live.accept(0, 80.), "BUG-1917: a real reload releases the old wait");
     live.sent(12, 81., 30000);
+    CHECK(!live.accept(0, 260.), "BUG-1916: world-tagged rollback still holds across long stalls");
+    CHECK(live.accept(0, 262.), "bounded ceiling prevents permanent SK_PROGRESS freeze on dropped rollback");
+    live.sent(13, 270., 30000);
     live = {};
-    CHECK(!live.observe_world(15) && live.accept(0, 82.), "BUG-1917: a reused slot has no old receipt debt");
+    CHECK(!live.observe_world(15) && live.accept(0, 271.), "BUG-1917: a reused slot has no old receipt debt");
 
     net::Writer correction;
     write_food_rollback(correction, -6, true, 10, 14);

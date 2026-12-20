@@ -849,6 +849,7 @@ struct RollbackTracker {
     bool supports_ack = false;
     uint32_t waiting_for = 0;
     double expires_at = 0.0;
+    double hard_expires_at = 0.0;
     uint32_t guest_world = 0;
 
     // BUG-1916/1917: compare successive serials from the same guest. Editors keep the world open.
@@ -865,14 +866,17 @@ struct RollbackTracker {
     {
         waiting_for = serial;
         // BUG-1915: a save or network stall can last the full session timeout.
-        // Retain a finite fallback only for guests that cannot report a world change.
-        expires_at = now + std::max(10.0, timeout_ms / 1000.0);
+        // Keep a finite ceiling even when guest_world is known so a dropped rollback cannot freeze progress forever.
+        const double base = std::max(10.0, timeout_ms / 1000.0);
+        expires_at = now + base;
+        hard_expires_at = now + std::max(180.0, base * 3.0);
     }
 
     bool accept(std::optional<uint32_t> applied, double now)
     {
         supports_ack = applied.has_value();
-        if (waiting_for && applied && *applied != waiting_for && (guest_world || now <= expires_at))
+        const double deadline = guest_world ? hard_expires_at : expires_at;
+        if (waiting_for && applied && *applied != waiting_for && now <= deadline)
             return false;
         waiting_for = 0;
         return true;

@@ -27,6 +27,7 @@
 #include "history.h"
 #include "history_logic.h"
 #include "civ_rivals.h"
+#include "civ_wallet.h"
 #include "i18n.h"
 #include "rivals.h"
 #include "settings.h"
@@ -83,6 +84,8 @@ COOP_FIX("core.ui_give_fit", "BUG-1062", g_give_fit_fix, "ui: the give and jump 
 static bool g_give_clamp_fix = true;
 COOP_FIX("core.ui_give_clamp", "BUG-1518", g_give_clamp_fix,
          "ui: the give and jump buttons keep clear of the creation label with long names (the name is cut with ...)");
+static bool g_wallet_pick_fix = true;
+COOP_FIX("civ.wallet_picker", "BUG-1970", g_wallet_pick_fix, "civ: keep the recipient picker usable on a walletless guest");
 static bool g_cargo_amount_fix = true;
 COOP_FIX("core.ui_cargo_amount", "BUG-1947", g_cargo_amount_fix, "ui: show the actual amount of spice on the Give button");
 constexpr float kGiveMinX1 = 400.f, kJumpMinX1 = 240.f;
@@ -1753,9 +1756,12 @@ static void build_dialog()
     D.civ_send_btn = add_button(L, "civsend", {450, 558, 676, 592}, "", [] {
         std::string err;
         bool ok = A.civ_send_money_do && A.civ_send_money_do(err);
-        set_status(ok ? T("Sent $500", "Отправлено $500")
-                      : (err.empty() ? T("Transfer failed", "Перевод не выполнен") : err),
-                   ok ? kGreen : kRed, 5);
+        if (!ok)
+            set_status(err.empty() ? T("Transfer failed", "Перевод не выполнен") : err, kRed, 5);
+        else if (civ_wallet::sends_request())
+            set_status(T("Transfer requested", "Запрос на перевод отправлен"), kYellow, 5);
+        else
+            set_status(T("Sent $500", "Отправлено $500"), kGreen, 5);
         g_dirty = true;
     });
     D.civ_send_next = add_button(L, "civsendnext", {680, 558, 720, 592}, ">", [] {
@@ -2547,10 +2553,11 @@ static void refresh_lobby()
     { // GD-39 (BUG-1818): Civ Together own-money transfer button in the unused right slot of the bottom lobby row
         std::string send_to;
         bool show_civ_send = !round && !show_vm && !asked && A.civ_send_money_to && A.civ_send_money_to(send_to);
-        bool show_civ_next = show_civ_send && multi_choices;
-        show(D.civ_send_btn, show_civ_send);
+        bool show_civ_next = multi_choices && (show_civ_send || (g_wallet_pick_fix && !send_to.empty()));
+        show(D.civ_send_btn, show_civ_send || show_civ_next);
+        enable(D.civ_send_btn, show_civ_send);
         show(D.civ_send_next, show_civ_next);
-        if (show_civ_send) {
+        if (show_civ_send || show_civ_next) {
             const float vy1 = g_compact_footer ? 537.f : 558.f, vy2 = g_compact_footer ? 565.f : 592.f;
             float sx2 = show_civ_next ? 676.f : 720.f;
             set_btn_rect(D.civ_send_btn, {450, vy1, sx2, vy2});
