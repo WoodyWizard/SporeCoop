@@ -188,7 +188,7 @@ heuristics: SporeCoop does what such heuristics look for, openly and for a reaso
 | `coop.dll` opens network sockets | The co-op connection to the other players (UDP 47810) and LAN discovery. |
 | The setup and the in-game update download a file from GitHub and replace DLLs | Updates come only from this repository's GitHub releases and are checked against the release's `SHA256SUMS.txt` before anything is written. |
 | The setup can restart itself as administrator | Only when Windows refuses to write into the game folder (`C:\Program Files (x86)`), and only after you say yes. |
-| The files are not code-signed | A code-signing certificate is not free; signing is planned. |
+| The files are not code-signed (for releases prior to SignPath onboarding) | A commercial certificate is not free; see our [Code signing policy](../SECURITY.md#code-signing-policy) (free code signing via SignPath.io / SignPath Foundation). |
 
 The source of every file is in this repository and every release is built by GitHub Actions from the
 tag (the [workflow](../.github/workflows/build.yml)): nobody uploads binaries by hand. What each file is

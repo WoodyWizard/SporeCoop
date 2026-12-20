@@ -36,6 +36,26 @@ provenance with `gh attestation verify <file> --repo WoodyWizard/SporeCoop`, the
 rebuilding from source) and how to install without the setup:
 [docs/INSTALL.md, Antivirus warnings and verifying a release](docs/INSTALL.md#install-antivirus).
 
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- **Team roles:**
+  - **Committers and reviewers:** [WoodyWizard](https://github.com/WoodyWizard) (repository owner and maintainer)
+  - **Approvers:** [WoodyWizard](https://github.com/WoodyWizard) (repository owner and maintainer)
+- **Access & review controls:** Multi-factor authentication (MFA) is required for GitHub and SignPath accounts with commit, review, or signing approval privileges. External pull requests are reviewed and merged exclusively by the maintainer; external contributors cannot merge code or approve signing requests.
+- **Automated verifiable builds:** All release binaries (`SporeCoopSetup.exe`, `steam_api.sporekit.dll`, `sporekit.dll`, `mods/coop.dll`) are compiled exclusively from tagged commits in this public repository by [GitHub Actions](.github/workflows/build.yml) with uniform PE metadata (`ProductName: SporeCoop`, matching `ProductVersion` across every binary in each release), `SHA256SUMS.txt`, and GitHub build provenance attestations.
+- **Prior releases:** Releases published prior to SignPath Foundation onboarding are unsigned and remain verifiable via `SHA256SUMS.txt` and `gh attestation verify <file> --repo WoodyWizard/SporeCoop`.
+
+## Privacy policy
+
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+
+- **No telemetry or analytics:** SporeCoop does not collect, store, or transmit usage analytics, telemetry, hardware identifiers, or personal data.
+- **User-initiated multiplayer networking:** When the user chooses to host or join a co-op session, SporeCoop sends peer-to-peer UDP gameplay packets (default UDP port `47810`) only to the peers in that session and optionally broadcasts LAN discovery packets on the local network.
+- **Release downloads & update checks:** Running `SporeCoopSetup.exe` or clicking **Update** in-game downloads release files directly from GitHub Releases (`github.com/WoodyWizard/SporeCoop/releases`) and verifies them against `SHA256SUMS.txt`. On game start, the mod performs one read-only HTTPS GET request to `api.github.com/repos/WoodyWizard/SporeCoop/releases/latest` solely to check whether a newer release exists (no user data is sent; set `[update] check=0` in `mods\coop.ini` to disable automatic update checks). Standard HTTP requests to GitHub are subject to the [GitHub Privacy Statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement).
+- **Local-only diagnostics:** Using **Report a problem** creates a local `.zip` file on the user's disk and never uploads anything automatically.
+
 ## Support
 
 If SporeCoop is useful to you: [Buy Me a Coffee](https://buymeacoffee.com/chamomilewoods).

@@ -70,7 +70,7 @@
 > **Windows Defender / Antivirus / VirusTotal warnings are false positives.**
 > SporeCoop is an unsigned, 100% open-source game mod that uses a `steam_api.dll` proxy loader, runtime function hooks (MinHook), and UDP networking - the exact patterns generic antivirus heuristics flag.
 > Every release is compiled automatically from this repository by [GitHub Actions](https://github.com/WoodyWizard/SporeCoop/actions) (never uploaded by hand) with `SHA256SUMS.txt` and signed build provenance (`gh attestation verify <file> --repo WoodyWizard/SporeCoop`). You can inspect the code, build from source yourself, or install via the `.zip` + plain-text `install.bat`.
-> Full explanation & verification guide: **[docs/INSTALL.md#install-antivirus](docs/INSTALL.md#install-antivirus)** · **[SECURITY.md](SECURITY.md)**.
+> Full explanation & verification guide: **[docs/INSTALL.md#install-antivirus](docs/INSTALL.md#install-antivirus)** · **[SECURITY.md](SECURITY.md)** · **[Code signing policy](#code-signing-policy)**.
 
 ---
 
@@ -570,6 +570,16 @@ Developer docs: [architecture](docs/01-architecture.md) · [netcode](docs/04-net
 [reverse engineering](docs/05-re-notes.md) & [per-stage notes](docs/re/) · [Rivals design](docs/11-rivals.md) ·
 [testing](docs/06-testing.md) · [dev pipeline](docs/10-dev-pipeline.md) · all in [docs/](docs/README.md).
 Contributions are welcome: please open an issue first for larger changes.
+
+---
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- **Committers and reviewers:** [WoodyWizard](https://github.com/WoodyWizard) (repository owner and maintainer)
+- **Approvers:** [WoodyWizard](https://github.com/WoodyWizard) (repository owner and maintainer)
+- **Privacy policy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. See the full [Code signing policy & Privacy policy](SECURITY.md#code-signing-policy) for details on peer-to-peer UDP play, optional read-only GitHub release checks (`[update] check=0` to disable), and release verification.
 
 ---
 
