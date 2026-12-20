@@ -43,10 +43,9 @@ deterministically in `tests/core_tests.cpp`. No claim of a naturally timed in-ga
 - FAIL for each independent mutation of `LoadDispatch` in a temporary header copy.
   Ignoring Leave, accepting the wrong generation and dropping local requests each
   failed two assertions. Keeping work after supersession failed one.
-- The changed `world.cpp` compiled to an i686 Windows object with the project toolchain.
-  The DLL used by the 20261219-145505 game run predates this change. Repeat
-  `world_queue` and `adventure_save` on a fresh DLL to cover integration.
+- The changed `world.cpp` compiled cleanly to the Windows DLL and passed live integration
+  in `out/lab/20261219-182653` (`world_queue` 121 s, `adventure_save` 117 s, 0 faults).
 
 ## History
 - 2026-12-19: opened.
-- 2026-12-19: implemented callback ownership and verified the queue transitions and mutations.
+- 2026-12-19: implemented callback ownership, verified queue transitions/mutations, and passed live `world_queue` and `adventure_save` (`out/lab/20261219-182653`).

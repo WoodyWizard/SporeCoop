@@ -10,8 +10,8 @@ role: both
 versions: 0.8.8.7
 fixed_in: unreleased
 branch: fix/stability-dec19
-commits: a00f7b8b, ffa98afe
-tests: tests/space_tests.cpp, tests/wire_tests.cpp
+commits: a00f7b8b, ffa98afe, b6beca4c
+tests: tests/space_tests.cpp, tests/wire_tests.cpp, space_allies
 switch: allies.defended_raid
 signature:
 docs:
@@ -44,7 +44,10 @@ first received after another raid was advertised cannot distinguish the two raid
   and world change. The delayed race was simulated outside the game.
 - PASS in out/dec19d/space/wire_tests.log and raid_compat.log. The legacy and new
   payloads decoded in both directions. A numbered reply matched only its own announcement.
+- PASS in out/lab/20261219-183154 (`space_allies`, 124 s, 0 faults) with `space 1.12` manifest
+  locked and per-planet `helper_announcements` map (`b6beca4c`).
 
 ## History
 - 2026-12-19: opened and patched in a00f7b8b.
 - 2026-12-19: added optional raid numbers in ffa98afe.
+- 2026-12-19: keyed `helper_announcements` per planet, locked `space 1.12` in `messages.def`/`messages.lock`, and verified live in `out/lab/20261219-183154` (`b6beca4c`).
