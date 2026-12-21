@@ -1993,3 +1993,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2000](BUG-2000-refactor-pure-move-flat-splits-of-monolithic-tri.md) | fixed | bug | All | 2026-12-20 | 0.8.10 | Refactor: pure-move flat splits of monolithic Tribe, NPC, and Space source files |
 | [BUG-2001](BUG-2001-cleanup-retire-first-batch-of-35-obsolete-coop-f.md) | fixed | tooling | All | 2026-12-20 | unreleased | Cleanup: retire first batch of 35 obsolete COOP_FIX switches |
 | [BUG-2002](BUG-2002-refactor-unify-chat-history-reset-safe-system-de.md) | fixed | bug | UI | 2026-12-20 | unreleased | Refactor: unify chat history, reset-safe system dedup, and cached UI wrap |
+| [BUG-2003](BUG-2003-docs-backfill-65-closed-ticket-fix-sections-enfo.md) | fixed | tooling | Tools | 2026-12-20 | unreleased | Docs: backfill 65 closed ticket Fix sections, enforce check, and organize docs index |
