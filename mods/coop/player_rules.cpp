@@ -31,7 +31,7 @@
 #include "tribe_logic.h"
 
 namespace coop_core {
-extern bool g_host_away;
+bool is_host_away();
 }
 namespace drama {
 bool flock_active();
@@ -77,7 +77,7 @@ static void notify_flock_busy()
 
 static bool is_host() { return C.sess && C.sess->role() == net::Role::Host && C.sess->connected(); }
 static bool is_guest() { return C.sess && C.sess->role() == net::Role::Client && C.sess->connected(); }
-static bool host_away() { return coop_core::g_host_away; }
+static bool host_away() { return coop_core::is_host_away(); }
 static uint8_t own_id_early() { return is_host() ? 0 : C.sess ? C.sess->my_id() : 0xFF; }
 // BUG-1685: stun relay runs in Creature, Galactic Adventures (kScenario), and Tribe (kTribe).
 static bool stun_stage_ok() { return game::in_creature_or_scenario() || game::mode_id() == modes::kTribe; }

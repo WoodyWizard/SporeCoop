@@ -79,9 +79,7 @@ COOP_FIX("core.vote_drop_editor", "BUG-0234", g_vote_drop_editor_fix, "core: a c
 // opened offline after a Leave or a lost host)
 bool g_own_editor_end_fix = true;
 COOP_FIX("core.own_editor_end", "BUG-0234", g_own_editor_end_fix, "core: a guest's pending own editor ends with the session");
-unsigned g_vote_actions_run; // tests: action votes whose action ran
-unsigned g_vote_rejected;    // GD-66 (BUG-1817): "No / Not yet" or superweapon vetoes received
-unsigned g_votes_dropped;    // tests: votes ended without running their result
+VoteStats g_vote_stats;
 bool g_vote_is_action_remote = false;
 bool g_vote_is_sw_remote = false;
 bool g_vote_bypass = false;
@@ -104,7 +102,6 @@ std::string g_vote_done = "evolution starts";
 bool g_switch_vote_fix = true;
 COOP_FIX("core.switch_vote", "BUG-0315", g_switch_vote_fix, "core: the host's Cell -> Creature switch (History's check) waits for a vote of everybody");
 double g_switch_passed_at = -1000; // host: the switch vote passed (the arrival vote follows within 300 s)
-unsigned g_switch_votes, g_switch_held, g_switch_guest_held, g_switch_arrivals; // tests
 
 // BUG-0516: the host's evolution in the Creature stage (the mating call's request, tag +0x90 0x64AA168) waited for
 // every guest's ready (the vote, at most 60 s) although no world reload follows it since BUG-0508. On: the host's
@@ -135,7 +132,6 @@ COOP_FIX("core.editor_now", "BUG-0516", g_editor_now_fix, "core: the host's Crea
 // stage-end request reaches its game).
 static bool g_editor_tag_fix = true;
 COOP_FIX("core.editor_now_tag", "BUG-1085", g_editor_tag_fix, "core: Creature: the mating evolution opens at once with offers, the stage-end editor (Creature -> Tribe) waits for the vote and a guest cannot start it alone");
-unsigned g_stage_end_votes, g_stage_end_guest_refused; // tests (coop.vote)
 // BUG-1569 (Discord Kundir, 2026-11-25): the stage-end button sets a native stage-end flag before SubmitEditorRequest:
 //   * Creature: cCreatureModeStrategy +0xDE = 1 (0x00D2C709, before tag 0x64AA168); checked on exit from ANY Creature
 //     editor at 0x00D4525C -> switches straight to Tribe even after a normal mating editor (tag 0x12191CA).
@@ -152,7 +148,6 @@ COOP_FIX("core.stage_end_flag_clear", "BUG-1569", g_stage_end_flag_fix,
 static bool g_rivals_no_outfitter_vote_fix = true;
 COOP_FIX("rivals.no_outfitter_vote", "BUG-1579", g_rivals_no_outfitter_vote_fix,
          "vote: never start or force a shared Outfitter or in-stage evolution vote in Rivals stages");
-unsigned g_stage_end_flags_cleared = 0;
 static bool g_vote_stage_end = false;
 // BUG-1798, BUG-1946: the Civ caller identifies a superweapon explicitly, independent of names and translations.
 static bool g_vote_superweapon = false;
@@ -209,9 +204,9 @@ static void clear_stage_end_flag(uint32_t mode, const char* why)
     if (!p || !*p)
         return;
     *p = 0;
-    g_stage_end_flags_cleared++;
+    g_vote_stats.stage_end_flags_cleared++;
     LOG("evolution: cleared stuck %s stage-end flag (%s, BUG-1569, %u)", modes::mode_name(mode), why,
-        g_stage_end_flags_cleared);
+        g_vote_stats.stage_end_flags_cleared);
 }
 // BUG-1245 (players' video: the host's mating call, then a black screen for 25+ s on which the mating scene and the egg
 // laying came again and again, 6 eggs): the Cell game asks for its editor after the mating scene; while the vote holds
@@ -300,7 +295,6 @@ static bool peer_takes_arrival_editor(uint8_t id)
 uint32_t g_offer_editor = 0;   // guest: the editor of the host's offer (0 = none)
 double g_offer_until = 0;
 bool g_offer_opened_ui = false;
-unsigned g_offers_sent, g_offers_got, g_offers_taken, g_offers_expired; // tests
 extern double g_own_editor_due_at, g_own_editor_due_first;
 void broadcast_offer(uint32_t editor, const std::string& text);
 void offer_end(const char* why);
@@ -352,8 +346,8 @@ bool start_action_vote(const std::string& text, const std::string& done, std::fu
                 (unsigned)initiator, (int)g_vote_superweapon);
     // GD-15 (BUG-1817): ONLY the initiating player starts Ready (prevents 1-second solo Guest superweapon launch in 2p).
     for (auto& p : g_sess.players())
-        g_ready[p.id] = p.id == initiator;
-    g_lobby_dirty = true;
+        g_lobby.set_ready(p.id, p.id == initiator);
+    g_lobby.dirty = true;
     broadcast_vote();
     notice(text + i18n::tr(": press I'm ready (F9)"), -1);
     g_vote_opened_ui = !coop_ui::is_open();
@@ -397,8 +391,8 @@ void start_vote(void* req, const std::string& text)
                 modes::mode_name(g_vote.mode), (int)g_sess.players().size(),
                 g_vote.arrival ? " (after the switch vote: a guest that arrived is ready)" : "");
     for (auto& p : g_sess.players())
-        g_ready[p.id] = p.id == 0;
-    g_lobby_dirty = true;
+        g_lobby.set_ready(p.id, p.id == 0);
+    g_lobby.dirty = true;
     broadcast_vote();
     notice(text + i18n::tr(": press I'm ready (F9)"), -1);
     g_vote_opened_ui = !coop_ui::is_open();
@@ -406,7 +400,6 @@ void start_vote(void* req, const std::string& text)
 }
 
 SelectUI_t o_SelectUI;
-unsigned g_select_guards; // selections that needed the guard (tests)
 void SK_CDECL h_SelectUI(void* sel, void* a2, void* a3, uint32_t a4, float a5)
 {
     uint32_t* flags = nullptr;
@@ -421,7 +414,7 @@ void SK_CDECL h_SelectUI(void* sel, void* a2, void* a3, uint32_t a4, float a5)
     if (flags) {
         game::swap_open(game::swap_undo_or32, flags, 1u, "selection flag"); // BUG-0110
         *flags &= ~1u;
-        g_select_guards++;
+        g_vote_stats.select_guards++;
     }
     o_SelectUI(sel, a2, a3, a4, a5);
     if (flags) {
@@ -432,8 +425,6 @@ void SK_CDECL h_SelectUI(void* sel, void* a2, void* a3, uint32_t a4, float a5)
 
 StageMsg_t o_StageMsg;
 alignas(16) uint8_t g_blank_e84[0x1000];
-unsigned g_stage_msg_guards; // handler calls that needed the blank object (tests)
-unsigned g_stage_msg_other;  // ... for a creature of the message that was none of ours (tests)
 bool SK_THISCALL h_StageMsg(void* self, uint32_t id, void* msg)
 {
     void* patched[257];
@@ -454,13 +445,13 @@ bool SK_THISCALL h_StageMsg(void* self, uint32_t id, void* msg)
             *e84 == nullptr) {
             *e84 = g_blank_e84;
             patched[n++] = c;
-            g_stage_msg_other++;
+            g_vote_stats.stage_msg_other++;
         }
     }
     if (id == 0x60B4123u)
         social::g_stage_msg_win++; // BUG-0179 (tests)
     if (n)
-        g_stage_msg_guards++;
+        g_vote_stats.stage_msg_guards++;
     size_t mark = game::swap_depth(); // BUG-0110: a fault in the handler leaves no blank +0xE84 behind
     for (int i = 0; i < n; i++)
         game::swap_open(game::swap_undo_ptr_if, (uint8_t*)patched[i] + 0xE84, (uintptr_t)g_blank_e84, "blank +0xE84");
@@ -497,16 +488,14 @@ static bool g_own_outfit_parts_fix = true;
 COOP_FIX("editors.own_outfit_parts", "BUG-1308", g_own_outfit_parts_fix,
          "tribe, civ: a guest's own outfitter for its own creation closes with Done (its Creature Creator parts are allowed, as in its own Creature editor)");
 BlockingErrors_t o_BlockingErrors;
-unsigned g_part_list_waivers; // tests: how often the part-list error was waived
-unsigned g_outfit_part_waivers; // BUG-1308: of them, in a guest's own outfitter
 uint32_t* SK_THISCALL h_BlockingErrors(void* ed, uint32_t* out, void* res, void* model, int flag)
 {
     uint32_t* r = o_BlockingErrors(ed, out, res, model, flag);
     bool outfit = !g_own_editor && g_own_outfit_parts_fix && (designs::own_outfitter_open() || civedit::own_outfit_open());
     if ((g_own_editor || outfit) && out && (out[0] & 0x20u)) {
         out[0] &= ~0x20u;
-        g_part_list_waivers++;
-        if (outfit && !g_outfit_part_waivers++)
+        g_vote_stats.part_list_waivers++;
+        if (outfit && !g_vote_stats.outfit_part_waivers++)
             LOG("editors: our own outfitter's creation has parts outside its part list: allowed (BUG-1308)");
     }
     return r;
@@ -516,7 +505,6 @@ uint32_t* SK_THISCALL h_BlockingErrors(void* ed, uint32_t* out, void* res, void*
 // species has collected (cPlayer +0x10E8, a cCollectableItems, at request +0x94); the palette shows a
 // part locked only with that object (0x5C6820: null = every part available). The guest's own editor
 // had none, so it offered every part. The guest's own request gets it too.
-unsigned g_own_editor_items_set; // tests: own editor requests that got the collected parts
 
 // the cPlayer's collected creature parts (cCollectableItems), or null
 void* collected_parts()
@@ -550,7 +538,6 @@ COOP_FIX("creations.editor_request", "BUG-0720", g_editor_request_fix, "creature
 // the evolution values (no cross). docs/re/creations.md#creations-own-editor-cancel
 static bool g_own_editor_cancel_fix = true;
 COOP_FIX("creations.own_editor_cancel", "BUG-0756", g_own_editor_cancel_fix, "creature: a guest's own editor has its red cross and the save dialog (the request's +0x39 / +0x3B / +0x3C as the constructor's)");
-unsigned g_own_keep_ctor = 0; // tests (coop.editreq keep): own-editor bytes left at the constructor's value (1 +0x39, 2 +0x3B, 4 +0x3C, 16 vec70)
 // BUG-1255 (players' video: the guest's first own creature, the evolution editor of the host's world, asked on its check
 // mark to replace the host's species): the own editor starts from the avatar's species; for a guest playing the
 // world's species (no creation of its own yet: the first Creature editor after Cell, an offer after the host's
@@ -594,7 +581,7 @@ void* build_editor_request(EditKind kind, uint32_t editor_id, const game::Key& k
         if (void* items = collected_parts(); items && assign) {
             skg::thiscall<void*>(assign, (char*)req + 0x94, items);
             if (kind == EditKind::Own)
-                g_own_editor_items_set++;
+                g_vote_stats.own_editor_items_set++;
         }
     }
     if (kind == EditKind::Evolve)
@@ -605,8 +592,8 @@ void* build_editor_request(EditKind kind, uint32_t editor_id, const game::Key& k
         skg::field<uint8_t>(req, 0x3C) = 1;
         skg::field<uint8_t>(req, 0x3D) = 1;
         if (kind == EditKind::Own) {
-            unsigned keep = g_own_keep_ctor | (g_own_editor_cancel_fix ? 7u : 0u);
-            if (g_own_no_replace_fix && g_own_from_world && g_own_editor_cancel_fix && !g_own_keep_ctor) {
+            unsigned keep = g_vote_stats.own_keep_ctor | (g_own_editor_cancel_fix ? 7u : 0u);
+            if (g_own_no_replace_fix && g_own_from_world && g_own_editor_cancel_fix && !g_vote_stats.own_keep_ctor) {
                 keep = 2u; // BUG-1255: the cross only, no dialog offering to replace the world's (the host's) species
                 g_own_no_replace++;
             }
@@ -614,7 +601,7 @@ void* build_editor_request(EditKind kind, uint32_t editor_id, const game::Key& k
             if (keep & 2) skg::field<uint8_t>(req, 0x3B) = 1;
             if (keep & 4) skg::field<uint8_t>(req, 0x3C) = 0;
         }
-        for (int o = 0x10FC; pl && push && o <= 0x1108 && !(kind == EditKind::Own && (g_own_keep_ctor & 16)); o += 4) {
+        for (int o = 0x10FC; pl && push && o <= 0x1108 && !(kind == EditKind::Own && (g_vote_stats.own_keep_ctor & 16)); o += 4) {
             uint32_t v = skg::field<uint32_t>(pl, o);
             skg::thiscall<void*>(push, (char*)req + 0x70, &v);
         }
@@ -680,8 +667,6 @@ void* g_submit_later = nullptr;
 double g_submit_held_at = 0;
 double g_editor_submitted_at = -100; // the last editor request that reached the game
 bool g_submit_queued = false;        // released, the outside-frame task has not submitted it yet
-unsigned g_submits_held; // tests: editor requests that waited for a save
-unsigned g_submits_repeated; // tests: editor requests dropped as repeats of one that is opening
 
 // a save for a world share is under way or due (a share that waits for its save: the editor lets
 // it save first; a share that cannot save now holds the editor at most 15 s, submit_tick)
@@ -759,9 +744,7 @@ constexpr uint32_t kEditorPauseReason = 0x4BF38A6u;
 constexpr uint32_t kCine1PauseReason  = 0x4BF38A5u;
 constexpr uint32_t kCine2PauseReason  = 0x0600C4AEu;
 constexpr uint32_t kModalPauseReason  = 0x4BF38A7u;
-unsigned g_req_own_busy = 0;     // busy::kPaused / kInputLock (/ kCinematic for stage-end) at held request submit
 bool g_req_own_stage_end = false; // BUG-1851: held request is a stage-end transition editor
-unsigned g_submits_own_pause;    // tests: held editor requests that went on under the game's own pause
 bool g_own_told = false;         // the held request's own pause was logged
 int pause_reason_count(uint32_t reason)
 {
@@ -778,17 +761,17 @@ static void capture_req_own_busy(bool req_stage_end)
 {
     g_req_own_stage_end = req_stage_end;
     unsigned own_mask = busy::kPaused | busy::kInputLock | (req_stage_end ? busy::kCinematic : 0u);
-    g_req_own_busy = game_busy() & own_mask;
+    g_vote_stats.req_own_busy = game_busy() & own_mask;
 }
 // the busy bits that are the held request's own (masked out at the gate)
 unsigned req_own_bits()
 {
     if (!g_editor_own_pause_fix)
         return 0;
-    unsigned own = g_req_own_busy & busy::kInputLock;
+    unsigned own = g_vote_stats.req_own_busy & busy::kInputLock;
     if (g_req_own_stage_end)
-        own |= g_req_own_busy & busy::kCinematic;
-    if (g_req_own_busy & busy::kPaused) {
+        own |= g_vote_stats.req_own_busy & busy::kCinematic;
+    if (g_vote_stats.req_own_busy & busy::kPaused) {
         int ed = editor_pause_count();
         if (ed != 0) { // -1: no symbol, trust the snapshot
             own |= busy::kPaused;
@@ -806,8 +789,6 @@ double g_editor_left_at = -100;  // the game came back from an editor into a sta
 busy::Wait g_submit_wait;        // the held request's wait at the busy gate
 bool g_submit_busy_told = false; // the held request's wait was logged
 bool g_submit_end_cine = false;  // the outside-frame submit ends the cinematic first
-unsigned g_submits_after_cine;   // tests: editor requests that waited for a cinematic
-unsigned g_submit_cines_ended;   // tests: cinematics ended because they outlasted the wait
 
 void hold_submit(void* req)
 {
@@ -820,7 +801,7 @@ void hold_submit(void* req)
     g_submit_busy_told = false;
     g_own_told = false;
     if (share_save_due()) {
-        g_submits_held++;
+        g_vote_stats.submits_held++;
         LOG("the editor waits until the world save is written");
     }
 }
@@ -849,7 +830,7 @@ void submit_tick(double now)
         bool was = g_submit_busy_told;
         if (busy::hold(g_submit_wait, b, now, kEditorCineWait, busy::kPaused, 300.0, &expired) || settling) {
             if (!was) {
-                g_submits_after_cine++;
+                g_vote_stats.submits_after_cine++;
                 LOG("the editor waits: the game is busy (%s)", busy::names(b).c_str());
                 if (b)
                     feed(b & busy::kPaused ? i18n::tr("your editor opens when the game goes on")
@@ -864,9 +845,9 @@ void submit_tick(double now)
     }
     void* req = g_submit_later;
     if (req_own_bits() & (game_busy() & busy::kEditorGate))
-        g_submits_own_pause++;
+        g_vote_stats.submits_own_pause++;
     g_req_own_stage_end = false;
-    g_req_own_busy = 0;
+    g_vote_stats.req_own_busy = 0;
     g_submit_later = nullptr;
     g_submit_wait = {};
     g_submit_busy_told = false;
@@ -882,7 +863,7 @@ void submit_tick(double now)
     H->run_outside_frame(
         [](void* r) {
             if (g_submit_end_cine && world::end_cinematic("before the held editor opens (BUG-0404)"))
-                g_submit_cines_ended++;
+                g_vote_stats.submit_cines_ended++;
             g_submit_end_cine = false;
             submit_now(r);
             g_submit_queued = false;
@@ -936,7 +917,6 @@ const char* save_blocker()
 }
 
 SimMsg_t o_SimMsg;
-unsigned g_quits_delayed; // tests: quit messages that waited for our save
 double g_quit_delay_logged = 0;
 int SK_THISCALL h_SimMsg(void* self, uint32_t id, void* data)
 {
@@ -946,7 +926,7 @@ int SK_THISCALL h_SimMsg(void* self, uint32_t id, void* data)
             double now = H->time_seconds();
             if (now - g_quit_delay_logged > 5.0) {
                 g_quit_delay_logged = now;
-                g_quits_delayed++;
+                g_vote_stats.quits_delayed++;
                 LOG("leaving the stage waits until the world save is written");
             }
             skg::vcall<void>(mm, 0x18 / 4, 0x4715068u, (void*)nullptr, (void*)nullptr, 0); // MessagePost
@@ -1105,7 +1085,7 @@ bool SK_CDECL h_Submit(void* req)
     // guest's own request reaches the game at once; its repeat only told everybody twice.
     if (!g_vote_bypass && req &&
         (g_submit_later || g_submit_queued || H->time_seconds() - g_editor_submitted_at < 5.0)) {
-        g_submits_repeated++;
+        g_vote_stats.submits_repeated++;
         return false;
     }
     if (req && mode == modes::kCell && g_sess.connected())
@@ -1234,7 +1214,7 @@ bool SK_CDECL h_Submit(void* req)
                 }
                 capture_req_own_busy(req_stage_end); // BUG-1867: capture only once !g_vote.active and request is accepted
                 if (stage_end) { // BUG-1085: a stage start keeps the vote
-                    g_stage_end_votes++;
+                    g_vote_stats.stage_end_votes++;
                     LOG("evolution: the end of the Creature stage waits for the vote (BUG-1085)");
                     start_vote(req, g_name + i18n::tr(" wants to move on to the Tribe stage"));
                 } else if (designs::outfit_texts(mode, editor)) // BUG-1156: the outfitter is no evolution
@@ -1251,7 +1231,7 @@ bool SK_CDECL h_Submit(void* req)
             return false; // runs when the vote is over
         } else if (req_stage_end && host_world_now() == host_world::HostWorld::Same) {
             // BUG-1085 / BUG-1749: a guest cannot change the stage alone (Creature->Tribe, Tribe->Civ, or Civ->Space)
-            g_stage_end_guest_refused++;
+            g_vote_stats.stage_end_guest_refused++;
             g_evo_flag_refused = true; // BUG-0920: the game sets its "editor pending" flag after this call
             clear_stage_end_flag(mode, "guest stage-end request refused");
             if (g_vote.active) {
@@ -1388,7 +1368,7 @@ static bool switch_hold(bool at_end, void* from)
         // even in Cell Rivals or when core.switch_vote is off: the host moves everyone to Creature cleanly.
         if (host_world_now() != host_world::HostWorld::Same) // the guest's own world: its own switch
             return false;
-        g_switch_guest_held++;
+        g_vote_stats.switch_guest_held++;
         if (g_vote.active) {
             LOG("the Creature stage: this guest's click on History's check is its I'm ready (BUG-0315)");
             set_ready(true);
@@ -1408,7 +1388,7 @@ static bool switch_hold(bool at_end, void* from)
     }
     if (!settings::on(settings::kSwitchVote))
         return false;
-    g_switch_held++;
+    g_vote_stats.switch_held++;
     if (at_end)
         g_switch_end_held++;
     LOG("the host's %s to the Creature stage (from %p, cinematic %d)", at_end ? "History's check" : "switch",
@@ -1419,7 +1399,7 @@ static bool switch_hold(bool at_end, void* from)
         return true;
     }
     LOG("the Creature stage waits for a vote (BUG-0315, core.switch_vote%s)", at_end ? "; before the end sequence, BUG-1269" : "");
-    g_switch_votes++;
+    g_vote_stats.switch_votes++;
     if (start_action_vote(g_name + i18n::tr(" wants to move on to the Creature stage"),
                           i18n::tr("the Creature stage starts"), [at_end] {
         if (game::mode_id() != modes::kCell) {
@@ -1524,7 +1504,7 @@ static bool own_end_hold(bool at_end)
         if (host_world_now() != host_world::HostWorld::Same || g_vote.active)
             return false; // its own world: its own switch; the vote: its I'm ready (switch_hold)
         g_own_end_held++;
-        g_switch_guest_held++;
+        g_vote_stats.switch_guest_held++;
         LOG("the Creature stage: this guest's click waits for every player's bar and the host's vote (BUG-1469%s)",
             at_end ? ", before the end sequence" : "");
         own_progress::tell_wait(true);
@@ -1637,7 +1617,6 @@ std::function<void()> g_vote_action_due;
 busy::Wait g_vote_action_wait;
 bool g_vote_action_told = false;
 uint32_t g_vote_action_mode = 0;
-unsigned g_vote_actions_waited; // tests
 
 void vote_action_tick(double now)
 {
@@ -1653,7 +1632,7 @@ void vote_action_tick(double now)
     if (busy::hold(g_vote_action_wait, b, now, 60.0, busy::kPaused)) {
         if (!g_vote_action_told) {
             g_vote_action_told = true;
-            g_vote_actions_waited++;
+            g_vote_stats.vote_actions_waited++;
             LOG("the vote's action waits: the game is busy (%s)", busy::names(b).c_str());
         }
         return;
@@ -1663,7 +1642,7 @@ void vote_action_tick(double now)
     g_vote_action_due = nullptr;
     g_vote_action_wait = {};
     g_vote_action_told = false;
-    H->run_outside_frame([](void*) { g_vote_actions_run++; if (run) run(); }, nullptr);
+    H->run_outside_frame([](void*) { g_vote_stats.vote_actions_run++; if (run) run(); }, nullptr);
 }
 
 void finish_vote(const char* why)
@@ -1683,7 +1662,7 @@ void finish_vote(const char* why)
         int ready = 0, n = 0;
         for (auto& p : g_sess.players()) {
             n++;
-            ready += g_ready.count(p.id) && g_ready[p.id];
+            ready += g_lobby.is_ready(p.id);
         }
         trace::line("vote", "end: %s, ready %d/%d after %.1f s, editor=%s", why, ready, n, H->time_seconds() - g_vote.t0,
                     trace::hex(g_vote.editor).c_str());
@@ -1746,9 +1725,9 @@ void handle_vote_reject(uint8_t from)
 {
     if (!g_vote.active || g_sess.role() != net::Role::Host)
         return;
-    g_vote_rejected++;
-    g_ready[from] = false;
-    g_lobby_dirty = true;
+    g_vote_stats.vote_rejected++;
+    g_lobby.set_ready(from, false);
+    g_lobby.dirty = true;
     std::string nm = g_sess.name_of(from);
     if (nm.empty())
         nm = "P" + std::to_string(from);
@@ -1768,12 +1747,12 @@ void vote_reject()
         return;
     if (g_sess.role() == net::Role::Client) {
         g_vote.sync_initial_ready = false;
-        g_ready[g_sess.my_id()] = false;
+        g_lobby.set_ready(g_sess.my_id(), false);
         net::Writer w;
         w.u8(2); // GD-66: reject / veto (older hosts treat non-zero as ready, 0.8.8.2+ hosts call handle_vote_reject)
         w.u32(g_vote.round);
         g_sess.send_reliable_to(0, net::MSG_READY, w);
-        g_lobby_dirty = true;
+        g_lobby.dirty = true;
     } else {
         handle_vote_reject(0);
     }
@@ -1789,7 +1768,7 @@ void broadcast_offer(uint32_t editor, const std::string& text)
     w.u32(editor);
     w.u8(kVoteOffer);
     g_sess.broadcast_reliable(net::MSG_VOTE, w);
-    g_offers_sent++;
+    g_vote_stats.offers_sent++;
     trace::line("vote", "offer sent: '%s' editor=%s", text.c_str(), trace::hex(editor).c_str());
 }
 
@@ -1803,7 +1782,7 @@ void offer_end(const char* why)
     if (g_offer_opened_ui && !g_vote.active)
         coop_ui::open(false);
     g_offer_opened_ui = false;
-    g_lobby_dirty = true;
+    g_lobby.dirty = true;
 }
 
 // guest: "Evolve now": the own editor opens when the stage has settled (own_editor_tick)
@@ -1816,7 +1795,7 @@ void offer_take()
         feed(i18n::tr("Cannot enter editor while downed", "Нельзя войти в редактор, пока вы без сознания"));
         return;
     }
-    g_offers_taken++;
+    g_vote_stats.offers_taken++;
     offer_end("taken");
     g_own_editor_due = id;
     g_own_editor_due_at = g_own_editor_due_first = H->time_seconds();
@@ -1832,7 +1811,7 @@ void offer_tick(double now)
         return;
     }
     if (now > g_offer_until) {
-        g_offers_expired++;
+        g_vote_stats.offers_expired++;
         offer_end("time is up");
         feed(i18n::tr("evolution: you can evolve your creature at your nest later"));
     }
@@ -1845,7 +1824,7 @@ void drop_vote(const char* why)
     if (!g_vote.active)
         return;
     LOG("the vote '%s' is dropped: %s", g_vote.text.c_str(), why);
-    g_votes_dropped++;
+    g_vote_stats.votes_dropped++;
     if (g_held_mate && cellsync::restore_mate(g_held_mate)) // BUG-1245: the stage goes on, its mate with it
         LOG("cell: the mate %08X is the mate again (the vote was dropped)", g_held_mate);
     g_held_mate = 0;
@@ -1983,13 +1962,13 @@ void vote_tick(double now)
         }
     if (g_vote.arrival) // BUG-0315: a guest that plays the host's Creature world now voted for it in Cell
         for (auto& [id, r] : g_remotes) {
-            if (r.echo || r.buf.empty() || (g_ready.count(id) && g_ready[id]))
+            if (r.echo || r.buf.empty() || g_lobby.is_ready(id))
                 continue;
             const auto& ls = r.buf.latest();
             if (same_place(ls) && (ls.flags & net::PF_IN_WORLD)) {
-                g_ready[id] = true;
-                g_lobby_dirty = true;
-                g_switch_arrivals++;
+                g_lobby.set_ready(id, true);
+                g_lobby.dirty = true;
+                g_vote_stats.switch_arrivals++;
                 trace::line("vote", "player %u arrived in the Creature stage: ready (BUG-0315)", (unsigned)id);
             }
         }
@@ -2000,7 +1979,7 @@ void vote_tick(double now)
             away++; // BUG-0801: plays another world, ignores the vote (BUG-0702): not waited for
             continue;
         }
-        if (p.id != 0 && g_vote.arrival && g_arrival_nowait_fix && !(g_ready.count(p.id) && g_ready[p.id]) &&
+        if (p.id != 0 && g_vote.arrival && g_arrival_nowait_fix && !g_lobby.is_ready(p.id) &&
             peer_takes_arrival_editor((uint8_t)p.id)) {
             if (g_arrival_wait_fix) { // BUG-1336: a quick arrival is waited for
                 auto rit = g_remotes.find(p.id);
@@ -2017,13 +1996,13 @@ void vote_tick(double now)
         }
         // BUG-1798 (DESIGN-08): explicit per-vote skip-editors flag set at vote creation (works in all 5 locales).
         if (p.id != 0 && g_vote_editor_fix && (!(g_vote_editor_evo_fix && g_vote_action) || g_vote_superweapon) &&
-            !(g_ready.count(p.id) && g_ready[p.id]) && peer_in_editor((uint8_t)p.id)) {
+            !g_lobby.is_ready(p.id) && peer_in_editor((uint8_t)p.id)) {
             editing++; // BUG-1239: in its own editor, it cannot answer: not waited for
             continue;
         }
-        if (p.id != 0 && !(g_ready.count(p.id) && g_ready[p.id]) && vote_kick_stuck((uint8_t)p.id, now))
+        if (p.id != 0 && !g_lobby.is_ready(p.id) && vote_kick_stuck((uint8_t)p.id, now))
             continue; // BUG-1420: its game stood 30 s: removed at the session's next update
-        all &= g_ready.count(p.id) && g_ready[p.id];
+        all &= g_lobby.is_ready(p.id);
     }
     if (editing != g_vote_editor_last) {
         g_vote_editor_last = editing;
@@ -2100,7 +2079,6 @@ unsigned g_own_editor_arrivals = 0; // tests (coop.vote): own editors kept for a
 double g_own_editor_due_at = 0;
 double g_own_editor_due_first = 0; // (BUG-0404: the 90 s may be pushed by pauses, not past 300 s)
 bool g_own_editor_queued = false;
-unsigned g_own_editor_waits; // tests: frames the own editor waited for the stage to settle
 double g_own_editor_hold_until = 0; // tests (coop.vote hold <s>): the own editor waits until then
 void* g_settle_avatar = nullptr;
 double g_settle_since = 0;
@@ -2119,7 +2097,6 @@ bool pause_ui_up();
 bool g_evo_flag_fix = true;
 COOP_FIX("core.evo_flag_clear", "BUG-0920", g_evo_flag_fix,
          "core: an editor request that is refused or dropped does not leave the stage's screen black (the game's editor-pending flag is cleared)");
-unsigned g_evo_flags_cleared = 0; // coop.status, tests
 double g_evo_flag_idle_since = 0;
 // C3 (BUG-1142): an editor is on its way on this game (a vote, a held or queued request, the own editor, a request
 // submitted in the last 15 s; as evo_flag_tick reads it): the pause reason 0x4BF38A6 is then no Sporepedia
@@ -2165,9 +2142,9 @@ void evo_flag_tick(double now)
     }
     *(uint8_t*)f = 0;
     g_evo_flag_idle_since = 0;
-    g_evo_flags_cleared++;
+    g_vote_stats.evo_flags_cleared++;
     LOG("evolution: the game's editor-pending flag was left set with no editor coming (%s): cleared, the stage is drawn again (BUG-0920, %u)",
-        refused ? "the request was refused" : "nothing pending for 1 s", g_evo_flags_cleared);
+        refused ? "the request was refused" : "nothing pending for 1 s", g_vote_stats.evo_flags_cleared);
 }
 
 // BUG-0404 (the busy gate): the guest's own editor waited for a cinematic but not for a pause: due
@@ -2205,7 +2182,7 @@ void own_editor_tick(double now)
             feed(i18n::tr("evolution: your editor did not open; evolve at your nest later"));
             return;
         } else {
-            g_own_editor_waits++;
+            g_vote_stats.own_editor_waits++;
             return;
         }
     }
@@ -2223,13 +2200,13 @@ void own_editor_tick(double now)
         // GD-07 (BUG-1817): never open the own editor while downed (wait until revived or respawned).
         if (dt > 0 && dt < 5.0)
             g_own_editor_due_at += dt;
-        g_own_editor_waits++;
+        g_vote_stats.own_editor_waits++;
         return;
     }
     if (!av || !g_local || now - g_settle_since < 15.0 || now < g_own_editor_hold_until ||
         creations::avatar_swap_settling(now) || // BUG-0318
         world::cinematic_playing() || b || mode_switch_pending() || world::load_queued()) { // a received world loads first (BUG-0157)
-        g_own_editor_waits++;
+        g_vote_stats.own_editor_waits++;
         return;
     }
     g_own_editor_queued = true;

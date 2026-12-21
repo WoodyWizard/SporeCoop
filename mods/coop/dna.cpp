@@ -25,9 +25,7 @@ double g_dna_at = 0;        // host: when it was sent
 uint32_t g_dna_rx = 0, g_dna_fwd = 0;
 
 // DNA earned locally: the host's total is authoritative
-extern bool g_host_away;
-extern float g_solo_dna;
-extern uint32_t g_solo_mode, g_mode;
+extern uint32_t g_mode;
 // GD-09 (BUG-1809): cap Guest local DNA earned while Host is away in Creature Together (<= 75 DNA/min, max 300/visit).
 static dna_own::AwayDnaCap g_away_cap;
 // GD-29 (BUG-1809): suppress kill DNA/evolution gains from killing player home-family species in Creature Rivals.
@@ -150,7 +148,7 @@ int pace_div()
         return 1;
     if (g_sess.role() == net::Role::Host)
         return dna_pace_announce();
-    if (guest_elsewhere() || g_host_away)
+    if (guest_elsewhere() || g_wstate.host_away)
         return 1; // its own world / playing alone meanwhile: not the party's total
     return std::max(1, g_pace_heard);
 }
@@ -183,7 +181,7 @@ void dna_pace_heard(int div) { g_pace_heard = std::clamp(div, 1, 255); }
 
 bool on_dna(float& delta)
 {
-    if (!g_host_away && g_away_cap.active)
+    if (!g_wstate.host_away && g_away_cap.active)
         g_away_cap.reset();
     // BUG-1772 (EARLY-06) / GD-27 (BUG-1809): drop duplicate +50 migration DNA on relayed Together migrations
     // in shared/own-wallet modes, but keep it in own_progress::active() where every player earns independently.
@@ -246,15 +244,15 @@ bool on_dna(float& delta)
             LOG("dna: %.0f -> %.0f cause=own", game::dna(), game::dna() + delta);
         return true;
     }
-    auto g = dna_route::guest_gain(guest, delta > 0, guest_elsewhere(), g_away_dna_fix && g_host_away);
+    auto g = dna_route::guest_gain(guest, delta > 0, guest_elsewhere(), g_away_dna_fix && g_wstate.host_away);
     if (g == dna_route::Gain::Own) {
         g_dna_own++;
         trace::ev("dna", "own", "+%.0f kept in this world (the host plays another one)", delta);
         return true;
     }
     if (g == dna_route::Gain::Solo) {
-        if (g_solo_dna <= 0) {
-            g_solo_mode = g_mode; // the stage it is earned in (BUG-0233)
+        if (g_wstate.solo_dna <= 0) {
+            g_wstate.solo_mode = g_mode; // the stage it is earned in (BUG-0233)
             if (g_away_cap.earned > 0.f)
                 g_away_cap.reset();
         }
@@ -267,7 +265,7 @@ bool on_dna(float& delta)
             return false;
         }
         delta = allow;
-        g_solo_dna += delta; // nobody to send it to: kept here, given to the pack on the host's return
+        g_wstate.solo_dna += delta; // nobody to send it to: kept here, given to the pack on the host's return
         g_dna_seen += delta;  // BUG-0466: applied here now, not a spend
         return true;
     }
@@ -316,15 +314,15 @@ bool on_dna(float& delta)
         }
         return true;
     }
-    if (g_host_away) { // core.away_dna off: the old order (a goal card's reward went to the host)
-        if (g_solo_dna <= 0 && g_away_cap.earned > 0.f)
+    if (g_wstate.host_away) { // core.away_dna off: the old order (a goal card's reward went to the host)
+        if (g_wstate.solo_dna <= 0 && g_away_cap.earned > 0.f)
             g_away_cap.reset();
         const double now = H ? H->time_seconds() : 0.0;
         const float allow = g_away_cap.take(delta, now);
         if (!(allow > 0.f))
             return false;
         delta = allow;
-        g_solo_dna += delta;
+        g_wstate.solo_dna += delta;
         return true;
     }
     net::Writer w;
@@ -377,7 +375,7 @@ void dna_spend_sample()
     float cur = game::dna(), d = cur - g_dna_seen;
     if (d < -0.5f) {
         if (g_dna_spend == 0)
-            g_dna_spend_world = g_stage_world; // (an editor has no world of its own)
+            g_dna_spend_world = g_wstate.stage_world; // (an editor has no world of its own)
         g_dna_spend += d;
         LOG("dna: spent %.0f here (%.0f -> %.0f): goes to the host", -d, g_dna_seen, cur);
     }
@@ -391,7 +389,7 @@ void dna_spend_note(float d)
     if (g_sess.role() != net::Role::Client || !g_sess.connected() || d >= 0 || own_progress::active()) // BUG-1469: ours
         return;
     if (g_dna_spend == 0)
-        g_dna_spend_world = g_stage_world; // (an editor has no world of its own)
+        g_dna_spend_world = g_wstate.stage_world; // (an editor has no world of its own)
     g_dna_spend += d;
     if (g_dna_seen_ok)
         g_dna_seen += d;
@@ -421,7 +419,7 @@ void dna_spend_tick(double now)
         g_dna_spend = 0; // that world is gone (another save): its DNA has no total to come off
         return;
     }
-    if (g_host_away || !host_here() || guest_elsewhere() || now - last_send < 0.25)
+    if (g_wstate.host_away || !host_here() || guest_elsewhere() || now - last_send < 0.25)
         return; // held: the host has no creature now (its own editor) or plays elsewhere
     net::Writer w;
     w.f32(g_dna_spend);
@@ -506,7 +504,7 @@ LIFECYCLE_HOOK("dna.ephemeral_wallet_session", lifecycle::kSessionEnd, 0,
                },
                false);
 // host: the world of the stage played (an editor keeps it)
-static uint32_t wallet_world() { return g_stage_world ? g_stage_world : g_world; }
+static uint32_t wallet_world() { return g_wstate.stage_world ? g_wstate.stage_world : g_world; }
 static int host_brain_level()
 {
     return (game::mode_id() == modes::kCreature && game::avatar()) ? std::max(0, game::brain_level()) : 0;

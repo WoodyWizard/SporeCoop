@@ -389,7 +389,7 @@ static void guest_tick(double now)
         host_live_civ = it->second.buf.latest().mode == modes::kCiv;
     bool civ_planner_wait = g_space_planner_fix && g_civ_fix && g_mode == modes::kCiv && g_view.heard &&
                             g_view.last.mode == modes::kCiv && g_view.last.state == busy_model::State::Editor &&
-                            !g_host_away && host_live_civ && in_host_world() && !game::leaving_stage();
+                            !g_wstate.host_away && host_live_civ && in_host_world() && !game::leaving_stage();
     // GD-03 (BUG-1817): in Civ Rivals, cap Host City Planner pause at 60 s with a 30 s cooldown
     // so Host cannot freeze Civ Rivals Guests indefinitely.
     bool planner_capped = false;

@@ -177,6 +177,7 @@ CORE_FILES = [
     'mods/coop/gamefixes.h',
     'mods/coop/give_up.h',
     'mods/coop/lifecycle.h',
+    'mods/coop/lobby_state.h',
     'mods/coop/mirror_registry.h',
     'mods/coop/modes.cpp',
     'mods/coop/modes.h',

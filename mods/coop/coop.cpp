@@ -145,18 +145,11 @@ SESSION_STATE("core.refused_color", &g_reset_color_try, [] { g_refused_color = -
               []() -> size_t { return g_refused_color >= 0 ? 1 : 0; });
 void* g_last_avatar = nullptr;
 std::deque<std::pair<double, std::string>> g_feed;
-bool g_overlay = true;
+DiagnosticsState g_diag_ui;
 bool g_share_world = true; // host sends its save to joining guests
-bool g_anim_log = false;
 double g_last_time_sync = 0;
-bool g_tag_self = false; // debug: draw a tag over our own avatar to check the projection
-float g_dbg_sc[3];
 
 // echo test: mirrors our own avatar as a fake remote player
-bool g_echo = false;
-float g_echo_offset = 6.f;
-double g_echo_delay = 0.0;
-std::deque<std::pair<double, net::PlayerState>> g_echo_q;
 
 // kind: the panel kind ("chat", "join", "leave", ...); null: guessed from a system text (BUG-0129)
 void feed_kind(const std::string& s, const char* kind)
@@ -173,28 +166,18 @@ void feed(const std::string& s) { feed_kind(s, nullptr); }
 // ---- lobby: chat log, ready flags, round trip times, LAN discovery ----
 std::deque<std::string> g_chat;
 std::deque<uint32_t> g_chat_col; // F2: the colour of each line (its writer's; 0 = the window's own)
-std::map<uint8_t, bool> g_ready;   // by player id (the host keeps the truth)
-std::map<uint8_t, uint8_t> g_roles; // civilization roles by player id (the host keeps the truth)
+LobbyState g_lobby;              // BUG-1997: ready flags, RTTs, Civ roles, dirty flag, last broadcast time
 // roles end with their player and session, the lobby table keeps them with their ids (BUG-0064,
 // BUG-0079); `coop.role fix 0` = the code before (tests)
 bool g_role_fix = true;
 COOP_FIX("role.fix", "BUG-0064 BUG-0079", g_role_fix, "civ: roles end with their player and session (coop.role fix)");
-std::map<uint8_t, int> g_lobby_rtt; // guest: host-measured rtt of every player
 // BUG-0772 (not reproduced, a guard): the ready flags and round trips are in the BUG-0422 registry, so a join and a
 // leave of an id clear them like every other per-player state. The ticket's path (a leaver without a Remote kept
 // its flag) is not reached: the host's player_join makes the Remote (lab 20261112-111316, docs/tickets/BUG-0772).
 PLAYER_STATE(
     "ready",
-    [](uint8_t id) {
-        g_ready.erase(id);
-        g_lobby_rtt.erase(id);
-    },
-    [](uint8_t id) -> size_t {
-        auto it = g_ready.find(id);
-        return it != g_ready.end() && it->second ? 1 : 0;
-    });
-bool g_lobby_dirty = false;
-double g_last_lobby = 0;
+    [](uint8_t id) { g_lobby.erase_ready_and_rtt(id); },
+    [](uint8_t id) -> size_t { return g_lobby.is_ready(id) ? 1 : 0; });
 net::Discovery g_disc;
 bool g_disc_on = false;
 int g_lan_fake_n = 0;           // coop.lanfake: games on the network that answer (tests, BUG-0183)
@@ -290,10 +273,9 @@ void notice(const std::string& text, int from); // feed + chat log on every play
 // 2026-10-23). While the host is away the guest is told, plays on alone (its own game simulates
 // its NPCs again, npc.cpp) and keeps the DNA it earns; the DNA goes to the host's pool when the
 // host is back (the host's total would otherwise undo it).
-bool g_host_away = false;
-double g_host_away_since = -1;
-float g_solo_dna = 0;
-uint32_t g_host_away_count = 0;
+WorldState g_wstate;
+bool is_host_away() { return g_wstate.host_away; }
+uint32_t current_stage_world() { return g_wstate.stage_world; }
 bool g_host_away_fix = true; // BUG-0085: the away state ends with the session, without a "host is back"
 COOP_FIX("core.host_away_reset", "BUG-0085", g_host_away_fix, "core: the away state ends with the session");
 
@@ -319,7 +301,6 @@ COOP_FIX("diag.override_out", "BUG-1338", g_override_out_fix,
 // in and dropped when that world or stage is over. Off: sent on any "back", paid into any world.
 bool g_away_dna_stage_fix = true;
 COOP_FIX("core.away_dna_stage", "BUG-0233", g_away_dna_stage_fix, "core: DNA kept while the host was away stays in its stage and world");
-uint32_t g_solo_mode = 0;      // guest: the stage mode g_solo_dna was earned in
 uint32_t g_dna_owed_world = 0; // host: the stage world g_dna_owed was owed in
 // CORE-14 (BUG-1506): a guest's spend that arrived while the host had no creature (g_dna_spend_owed, BUG-0466) was taken
 // off the host's DNA in any Creature world with an avatar: a host that loaded another Creature world meanwhile paid it
@@ -330,17 +311,14 @@ COOP_FIX("creature.spend_owed_world", "BUG-1506", g_spend_owed_world_fix,
          "creature: a guest's DNA spend owed while the host was in an editor or a load is taken off only in that world");
 uint32_t g_dna_spend_owed_world = 0; // host: the stage world g_dna_spend_owed was owed in
 uint32_t g_spend_owed_dropped = 0;   // tests
-uint32_t g_stage_world = 0;    // the world of the last stage this machine played
-uint32_t g_solo_dropped = 0, g_owed_dropped = 0; // tests
 // why the host is not playing our stage: 'm' main menu, 'e' editor, 'l' loading, 0 it is (or unknown)
 // tests (BUG-1084, `coop.awaytest 1|0`, a guest): the host counts as in an editor (its game's editor without the
 // editor: its states go on, the away rules hold them off) until it is turned off again
-bool g_away_test = false;
 char host_out_of_stage()
 {
     if (g_sess.role() != net::Role::Client || !g_sess.connected() || !stage_mode(g_mode) || !g_local)
         return 0;
-    if (g_away_test)
+    if (g_diag_ui.away_test)
         return 'e';
     auto it = g_remotes.find(0);
     if (it == g_remotes.end() || it->second.buf.empty())
@@ -372,7 +350,6 @@ bool host_here() // the host plays in our world again (not loading it any more)
 // `coop.fix core.same_place off` = the old behaviour (tests).
 bool g_place_fix = true;
 COOP_FIX("core.same_place", "BUG-0130", g_place_fix, "core: nothing of the host's world is applied to a guest in another world");
-uint32_t g_place_dropped = 0;
 float g_dna_pending = -1; // the host's DNA total that arrived while we were elsewhere
 // unknown: what to say before the host's first state arrived (just joined).
 // The 0.7.3.0 predicate: kept for the off side of core.world_gate (the gate) only; every module
@@ -408,7 +385,6 @@ COOP_FIX("core.world_gate", "BUG-0231", g_world_gate_fix, "core: a guest in anot
 // screen opened and, at the end, the evolution editor of the guest's own creature in its own world. Off: as 0.7.10.
 bool g_vote_world_fix = true;
 COOP_FIX("core.vote_world", "BUG-0420", g_vote_world_fix, "core: a guest in another world gets no vote screen and no editor from the host's vote");
-uint32_t g_vote_elsewhere;
 // BUG-0422: on a leave and a join every module registered in player_life.h forgets the id (ids are reused). Off: the
 // five modules of 0.7.10 only.
 bool g_player_forget_fix = true;
@@ -506,35 +482,32 @@ COOP_FIX("res.space_save", "BUG-0709", g_space_save_fix, "space: a guest in a Sp
 static bool g_save_follow_fix = true;
 COOP_FIX("res.space_save_follow", "BUG-0933", g_save_follow_fix,
          "space: a guest that joined before the host changed its save shares the Space money again");
-uint32_t g_host_save = 0;       // guest: the host's save heard or seen after WELCOME (0: none yet)
-uint32_t g_world_announced = 0; // host: the world id last sent as MSG_HOST_WORLD
-uint32_t g_host_save_heard = 0; // tests: MSG_HOST_WORLD taken
 uint32_t host_save_known()
 {
-    return g_save_follow_fix && g_host_save ? g_host_save : g_sess.welcome_world();
+    return g_save_follow_fix && g_wstate.host_save ? g_wstate.host_save : g_sess.welcome_world();
 }
 // once per frame, before the session's update (a WELCOME and the announcement after it come inside the update)
 static void host_save_tick()
 {
     if (g_sess.role() == net::Role::Host) {
-        g_host_save = 0;
-        if (g_save_follow_fix && host_world::announce_world(g_sess.world, g_world_announced)) {
+        g_wstate.host_save = 0;
+        if (g_save_follow_fix && host_world::announce_world(g_sess.world, g_wstate.world_announced)) {
             net::Writer w;
             w.u32(g_sess.world);
             g_sess.broadcast_reliable(net::MSG_HOST_WORLD, w);
-            g_world_announced = g_sess.world;
+            g_wstate.world_announced = g_sess.world;
         }
         return;
     }
-    g_world_announced = 0;
+    g_wstate.world_announced = 0;
     if (g_sess.role() != net::Role::Client || !g_sess.connected()) {
-        g_host_save = 0; // the next session starts with its WELCOME
+        g_wstate.host_save = 0; // the next session starts with its WELCOME
         return;
     }
     auto it = g_remotes.find(0);
     if (it != g_remotes.end() && !it->second.buf.empty()) {
         const auto& ls = it->second.buf.latest();
-        g_host_save = host_world::host_save_now(g_host_save, true, ls.mode, ls.world);
+        g_wstate.host_save = host_world::host_save_now(g_wstate.host_save, true, ls.mode, ls.world);
     }
 }
 bool guest_space_other()
@@ -572,7 +545,7 @@ enum class Absent { Npc, Tribe, Civ };
 // (BUG-0130, as before), Tribe and Civ by core.world_gate.
 bool host_absent_for(Absent who)
 {
-    bool away = g_host_away;
+    bool away = g_wstate.host_away;
     bool elsewhere = guest_elsewhere() && (who == Absent::Npc ? g_place_fix : g_world_gate_fix);
     return away || elsewhere;
 }
@@ -651,12 +624,11 @@ bool gate_drops(uint8_t type)
 static bool g_away_editor_fix = true;
 COOP_FIX("core.away_through_editor", "BUG-1422", g_away_editor_fix,
          "creature: the DNA a guest earned while the host was away is kept through the guest's own editor (it went lost when the guest evolved before the host was back)");
-uint32_t g_away_kept_in_editor = 0; // tests (coop.dna): frames the away state was kept through the guest's own editor
 void dna_apply_own_wallet_gain(float raw, float bar_step); // defined in dna.cpp (BUG-1850 / BUG-1868)
 void host_away_tick(double now)
 {
     if (stage_mode(g_mode) && g_world)
-        g_stage_world = g_world;
+        g_wstate.stage_world = g_world;
     if (g_dna_owed > 0 && g_sess.role() == net::Role::Host) {
         auto o = dna_route::owed(g_away_dna_stage_fix, g_mode, stage_mode(g_mode), game::avatar() != nullptr, g_world,
                                  g_dna_owed_world, modes::kCreature);
@@ -680,7 +652,7 @@ void host_away_tick(double now)
             LOG("owed DNA %.1f dropped: owed in world %08X, now mode %08X world %08X", g_dna_owed, g_dna_owed_world,
                 g_mode, g_world);
             g_dna_owed = 0;
-            g_owed_dropped++;
+            g_wstate.owed_dropped++;
         }
     }
     if (g_dna_spend_owed < 0 && g_sess.role() == net::Role::Host) {
@@ -711,7 +683,7 @@ void host_away_tick(double now)
             g_spend_owed_dropped++;
         }
     }
-    if (g_dna_pending >= 0 && g_sess.role() == net::Role::Client && host_here() && game::avatar() && !g_host_away) {
+    if (g_dna_pending >= 0 && g_sess.role() == net::Role::Client && host_here() && game::avatar() && !g_wstate.host_away) {
         float d = g_dna_pending - game::dna(); // the host's total, once we play its world
         if (d != 0 && g_own_heard && g_dna_bar_set_fix)
             game::dna_set_raw(g_dna_pending); // WP-D: our own DNA (the bar follows the host's next total)
@@ -722,37 +694,37 @@ void host_away_tick(double now)
     }
     // away: in the main menu for 1.5 s (not a passing state between two worlds); back: in our world
     // with its creature for 1 s (a guest gain sent while the host loads is dropped there)
-    if (g_host_away_fix && g_host_away && !g_sess.connected()) {
+    if (g_host_away_fix && g_wstate.host_away && !g_sess.connected()) {
         // BUG-0085: the session ended while the host was away: it is not back (the guest was told
         // "player0 (host) is back: your N DNA go to the pack" and nothing was sent)
-        g_host_away = false;
-        g_host_away_since = -1;
-        g_solo_dna = 0;
-        g_solo_mode = 0;
+        g_wstate.host_away = false;
+        g_wstate.host_away_since = -1;
+        g_wstate.solo_dna = 0;
+        g_wstate.solo_mode = 0;
         return;
     }
     // an editor or the main menu counts after 1.5 s; a loading screen stays at 4 s so a brief
     // load between two places does not flap away
-    char why = g_host_away ? 0 : host_out_of_stage();
+    char why = g_wstate.host_away ? 0 : host_out_of_stage();
     // BUG-1422: the guest's own editor is no end of the away state (its DNA would be dropped)
     bool own_editor = g_away_editor_fix && (g_mode == modes::kEditor || g_mode == modes::kEdit);
-    if (g_host_away && own_editor)
-        g_away_kept_in_editor++;
-    bool change = g_host_away ? (host_here() && !g_away_test) || !g_sess.connected() || (!stage_mode(g_mode) && !own_editor)
+    if (g_wstate.host_away && own_editor)
+        g_wstate.away_kept_in_editor++;
+    bool change = g_wstate.host_away ? (host_here() && !g_diag_ui.away_test) || !g_sess.connected() || (!stage_mode(g_mode) && !own_editor)
                               : why != 0;
     if (!change)
-        g_host_away_since = -1;
-    else if (g_host_away_since < 0)
-        g_host_away_since = now;
-    double wait = g_host_away ? 1.0 : (why == 'm' || why == 'e') ? 1.5 : 4.0;
-    bool away = change && now - g_host_away_since > wait ? !g_host_away : g_host_away;
-    if (away == g_host_away)
+        g_wstate.host_away_since = -1;
+    else if (g_wstate.host_away_since < 0)
+        g_wstate.host_away_since = now;
+    double wait = g_wstate.host_away ? 1.0 : (why == 'm' || why == 'e') ? 1.5 : 4.0;
+    bool away = change && now - g_wstate.host_away_since > wait ? !g_wstate.host_away : g_wstate.host_away;
+    if (away == g_wstate.host_away)
         return;
-    g_host_away_since = -1;
-    g_host_away = away;
+    g_wstate.host_away_since = -1;
+    g_wstate.host_away = away;
     std::string host = g_sess.name_of(0);
     if (away) {
-        g_host_away_count++;
+        g_wstate.host_away_count++;
         auto hi = g_remotes.find(0);
         if (hi != g_remotes.end() && !hi->second.buf.empty() && (hi->second.buf.latest().flags & net::PF_RESYNC)) {
             // BUG-0332: the host's one reload of the new Tribe world
@@ -788,9 +760,9 @@ void host_away_tick(double now)
     bool has = it != g_remotes.end() && !it->second.buf.empty();
     const net::PlayerState* hs = has ? &it->second.buf.latest() : nullptr;
     auto end = dna_route::solo_end(g_away_dna_stage_fix, host_here(), hs && (hs->flags & net::PF_IN_WORLD),
-                                   hs ? hs->mode : 0, g_solo_mode);
-    if (end != dna_route::SoloEnd::Drop && g_solo_dna > 0 && g_sess.connected()) {
-        float send_solo = std::min(g_solo_dna, 300.f);
+                                   hs ? hs->mode : 0, g_wstate.solo_mode);
+    if (end != dna_route::SoloEnd::Drop && g_wstate.solo_dna > 0 && g_sess.connected()) {
+        float send_solo = std::min(g_wstate.solo_dna, 300.f);
         net::Writer w;
         w.f32(send_solo);
         w.u8(kDnaAddSoloAway); // GD-09 (BUG-1817): Host applies all.dna_pace + 300 DNA burst clamp
@@ -801,8 +773,8 @@ void host_away_tick(double now)
             g_solo_await_until = now + kSoloAwait;
         }
     }
-    std::string dna = g_solo_dna >= 1
-                          ? std::string(i18n::tr(": synced +", ": синхронизировано +")) + std::to_string((int)g_solo_dna) +
+    std::string dna = g_wstate.solo_dna >= 1
+                          ? std::string(i18n::tr(": synced +", ": синхронизировано +")) + std::to_string((int)g_wstate.solo_dna) +
                                 i18n::tr(" DNA", " ДНК")
                           : "";
     if (end == dna_route::SoloEnd::SendBack)
@@ -811,12 +783,12 @@ void host_away_tick(double now)
         feed(host + i18n::tr(" (host) plays again", " (хост) снова в игре") + dna);
     else { // BUG-0233: the host did not come back to this stage (it moved on, or we did)
         LOG("host away ended without its return (host mode %08X): solo DNA %.1f of mode %08X dropped",
-            hs ? hs->mode : 0, g_solo_dna, g_solo_mode);
-        if (g_solo_dna > 0)
-            g_solo_dropped++;
+            hs ? hs->mode : 0, g_wstate.solo_dna, g_wstate.solo_mode);
+        if (g_wstate.solo_dna > 0)
+            g_wstate.solo_dropped++;
     }
-    g_solo_dna = 0;
-    g_solo_mode = 0;
+    g_wstate.solo_dna = 0;
+    g_wstate.solo_mode = 0;
 }
 
 // Network keepalive without frames: a modal game dialog (e.g. "game saved") can stop the frames
@@ -1407,7 +1379,7 @@ static void frame_send_state(double now)
         g_sent_speed = drive::speed(st.vel);
         if (g_sess.connected())
             g_sess.send_state(st);
-        if (g_echo && g_local) {
+        if (g_diag_ui.echo && g_local) {
             // fake remote: our own state, shifted sideways, delayed
             st.id = 200;
             st.time_ms = (uint32_t)(now * 1000.0);
@@ -1417,19 +1389,19 @@ static void frame_send_state(double now)
             // local "right" vector from the orientation quaternion (x axis)
             float rx = 1 - 2 * (q.y * q.y + q.z * q.z), ry = 2 * (q.x * q.y + q.w * q.z),
                   rz = 2 * (q.x * q.z - q.w * q.y);
-            st.pos.x += rx * g_echo_offset;
-            st.pos.y += ry * g_echo_offset;
-            st.pos.z += rz * g_echo_offset;
-            g_echo_q.emplace_back(now + g_echo_delay, st);
+            st.pos.x += rx * g_diag_ui.echo_offset;
+            st.pos.y += ry * g_diag_ui.echo_offset;
+            st.pos.z += rz * g_diag_ui.echo_offset;
+            g_diag_ui.echo_q.emplace_back(now + g_diag_ui.echo_delay, st);
         }
     }
-    while (!g_echo_q.empty() && g_echo_q.front().first <= now) {
+    while (!g_diag_ui.echo_q.empty() && g_diag_ui.echo_q.front().first <= now) {
         auto& r = g_remotes[200];
         r.id = 200;
         r.name = "Echo";
         r.echo = true;
-        r.buf.push(g_echo_q.front().second, now);
-        g_echo_q.pop_front();
+        r.buf.push(g_diag_ui.echo_q.front().second, now);
+        g_diag_ui.echo_q.pop_front();
     }
 }
 
@@ -1569,7 +1541,6 @@ void draw_marks()
     }
 }
 
-uint32_t g_tags_drawn = 0;   // name tags over partners drawn in the last overlay pass (coop.status; all.name_tags)
 // BUG-0907: in Tribe a partner's name tag was drawn at its pointer (the planet point under its mouse: the Tribe
 // adapter's "puppet" is that marker, modes.cpp), with nothing under it: a name over empty ground, on a slope or at
 // the fire pit, wherever the partner's mouse last was (same_view_tribe and play_tribe key frames, lab
@@ -1659,7 +1630,7 @@ static void emit_clustered_unit_tags(const char* kind, int prio,
         for (const auto& cl : clusters) {
             std::string label = cl.count > 1 ? (base + " x" + std::to_string(cl.count)) : base;
             pfind::tag(kind, owner, label, cl.sum_x / cl.count, cl.sum_y / cl.count, cl.at, prio);
-            g_tags_drawn++;
+            g_diag_ui.tags_drawn++;
         }
     }
 }
@@ -1684,7 +1655,7 @@ void draw_owner_tags(int sw, int sh)
                 n = "\u2605 " + n + i18n::tr("'s chief", " (вождь)");
                 float at[3] = {p.x, p.y, p.z};
                 pfind::tag("chief", owner, n, sc[0], sc[1], at, 1); // F2 colour, BUG-0949
-                g_tags_drawn++;
+                g_diag_ui.tags_drawn++;
             } else {
                 UnitTagCluster pt;
                 pt.sum_x = sc[0];
@@ -1726,7 +1697,7 @@ static void draw_downed_tags()
             std::string t = std::string(i18n::tr("DOWN ", "ПОВЕРЖЕН ")) + std::to_string((int)std::ceil(seconds)) +
                             i18n::tr("s: ", "с: ") + g_sess.name_of(player) + pct;
             H->overlay_text((int)sc[0] - text_width(t) / 2, (int)sc[1] - 24, 0xFFFF6060, t.c_str());
-            g_tags_drawn++;
+            g_diag_ui.tags_drawn++;
         },
         nullptr);
 }
@@ -1749,7 +1720,7 @@ void draw_civ_tags(int sw, int sh)
                 std::string n = "[" + (owner == g_sess.my_id() ? g_name : g_sess.name_of(owner)) + "]";
                 float at[3] = {p.x, p.y, p.z};
                 pfind::tag("city", owner, n, sc[0], sc[1], at, 3); // F2 colour, BUG-0949
-                g_tags_drawn++;
+                g_diag_ui.tags_drawn++;
             } else {
                 UnitTagCluster pt;
                 pt.sum_x = sc[0];
@@ -1789,7 +1760,6 @@ constexpr uint32_t kCheatConsoleId = 0x014A4606;
 std::atomic<bool> g_text_up{false};
 std::atomic<bool> g_menu_check_queued{false};
 double g_menu_checked = 0;
-uint32_t g_menu_hidden = 0; // frames whose labels were hidden (coop.status)
 // BUG-0985: the partners' tags and edge arrows stood over a stage's cutscene (the host in the Creature stage's
 // intro, 0.7.13 final check, campaign advance-cell): world labels stay off while a cinematic holds the game (it
 // plays with the input locked or the time stood) in Cell, Creature, Tribe and Civ. Space and the galaxy keep them
@@ -1798,7 +1768,6 @@ uint32_t g_menu_hidden = 0; // frames whose labels were hidden (coop.status)
 bool g_cine_labels_fix = true;
 COOP_FIX("find.cinematic", "BUG-0985", g_cine_labels_fix,
          "Cell, Creature, Tribe, Civ: no partner tag or arrow over a cutscene that holds the game");
-uint32_t g_cine_hidden = 0; // frames whose labels a cinematic hid (coop.status)
 static bool cinematic_holds_labels()
 {
     if (!g_cine_labels_fix || !world::cinematic_playing())
@@ -1872,8 +1841,6 @@ void menu_tick(double now)
 
 bool g_status_block_fix = true;   // BUG-0155
 COOP_FIX("core.status_block", "BUG-0155", g_status_block_fix, "ui: the status text and notifications start below the co-op window");
-std::array<int, 4> g_status_block{}; // the status block's screen rect of the last frame (coop.status)
-int g_status_drawn_right; // the right end of the block's widest drawn line (estimate, coop.status; BUG-1219)
 // BUG-1219: the Creature "Pack: ..." line of the status block ran off the screen's right edge (block at sw - 480)
 static bool g_status_wrap_fix = true;
 COOP_FIX("core.status_wrap", "BUG-1219", g_status_wrap_fix,
@@ -2035,7 +2002,7 @@ void on_overlay(void*, int, void*)
     skg::ReadRegionScope readable_scope(g_readable_cache_fix); // BUG-1800 / BUG-1821: reuse App::cAppSystem::Update cache when nested
     game::LiveScope live_scope;          // avoid duplicate for_each_object walks in draw_*_tags + find_targets
     modes::CellScope cell_scope;         // BUG-0271
-    if (!g_overlay)
+    if (!g_diag_ui.overlay)
         return;
     int sw = 0, sh = 0;
     H->screen_size(&sw, &sh);
@@ -2046,10 +2013,10 @@ void on_overlay(void*, int, void*)
                              coop_ui::game_modal_up() || civ::planner_open();
     bool labels = !ui_or_modal && !loading_now;
     if (ui_or_modal)
-        g_menu_hidden++;
+        g_diag_ui.menu_hidden++;
     else if (labels && cinematic_holds_labels()) { // BUG-0985, BUG-1693
         labels = false;
-        g_cine_hidden++;
+        g_diag_ui.cine_hidden++;
     }
     const bool covered_by_ui_or_cine = !labels;
     const bool in_editor = g_mode == modes::kEdit || g_mode == modes::kEditor ||
@@ -2066,7 +2033,7 @@ void on_overlay(void*, int, void*)
     notify::set_right_inset(g_mode == modes::kCiv ? 88.f : 0.f); // BUG-1693: clear Civ right-side vehicle rail
     // F3 (BUG-0768) / B10.1: respect all.name_tags live across all stages including Rivals.
     bool tags = labels && settings::on(settings::kNameTags);
-    g_tags_drawn = 0;
+    g_diag_ui.tags_drawn = 0;
     pfind::labels_begin(); // (tests: coop.find labels)
     if (labels) {
         draw_marks();
@@ -2092,11 +2059,11 @@ void on_overlay(void*, int, void*)
     void* av = labels ? g_local : nullptr;
     if (!tags)
         av = nullptr;
-    if (g_tag_self && av) {
+    if (g_diag_ui.tag_self && av) {
         net::Vec3 p = modes::entity_pos(g_adapter, av);
         float sc[2] = {0, 0}, w[3] = {p.x, p.y, p.z};
         int ok = H->world_to_screen(w, sc);
-        g_dbg_sc[0] = sc[0]; g_dbg_sc[1] = sc[1]; g_dbg_sc[2] = (float)ok;
+        g_diag_ui.dbg_sc[0] = sc[0]; g_diag_ui.dbg_sc[1] = sc[1]; g_diag_ui.dbg_sc[2] = (float)ok;
         if (ok)
             H->overlay_text((int)sc[0] - 4, (int)sc[1] - 10, 0xFFFF4040, "+");
     }
@@ -2143,7 +2110,7 @@ void on_overlay(void*, int, void*)
                 tag = tag_hp(tag, r.buf.latest());
             float at[3] = {p.x, p.y, p.z};
             pfind::tag("player", id, tag, sc[0], sc[1], at, 0); // F2 colour, BUG-0949
-            g_tags_drawn++;
+            g_diag_ui.tags_drawn++;
         }
     }
     if (av) // tests (BUG-0949): the made-up partners' tags, at their points
@@ -2160,7 +2127,7 @@ void on_overlay(void*, int, void*)
     else if (g_sess.role() == net::Role::Client)
         head = std::string(i18n::tr("CO-OP guest  ", "КООП гость  ")) +
                (g_sess.connected() ? i18n::tr("connected", "подключён") : i18n::tr("connecting...", "подключение..."));
-    else if (g_echo)
+    else if (g_diag_ui.echo)
         head = i18n::tr("CO-OP echo test", "КООП эхо-тест");
     // BUG-0155 / C8: the block is not drawn over the co-op window, a menu, or Editors/Sporepedia Paint Mode
     // (the lobby shows the same), and the notification panels start below it; `coop.fix core.status_block off` = the old way
@@ -2169,7 +2136,7 @@ void on_overlay(void*, int, void*)
     bool covered = coop_ui::is_open() || loading_now || civ::planner_open() || coop_ui::game_modal_up() ||
                    (covered_by_ui_or_cine && g_local) || in_editor;
     if (head.empty() || (covered && g_status_block_fix)) {
-        g_status_block = {0, 0, 0, 0};
+        g_diag_ui.status_block = {0, 0, 0, 0};
         pfind::set_status_rect(0, 0, 0, 0);
         notify::set_top_min(0);
         return;
@@ -2184,7 +2151,7 @@ void on_overlay(void*, int, void*)
     int x = sw > 0 ? std::max(8, sw - 480 - civ_inset) : 900, y = 70, wmax = utf8::overlay_width(head);
     hud_lines.push_back({y, 0xFFFFD040, head});
     y += 22;
-    g_status_drawn_right = x + wmax;
+    g_diag_ui.status_drawn_right = x + wmax;
     if (g_sess.connected() && g_mode == modes::kCreature) {
         std::string t = teamplay::status();
         if (!t.empty()) {
@@ -2194,7 +2161,7 @@ void on_overlay(void*, int, void*)
             std::vector<std::string> lines = g_status_wrap_fix ? utf8::wrap_fields(t, "  |  ", room) : std::vector<std::string>{t};
             for (auto& l : lines) {
                 hud_lines.push_back({y, 0xFF8CF08C, l});
-                g_status_drawn_right = std::max(g_status_drawn_right, x + utf8::overlay_width(l));
+                g_diag_ui.status_drawn_right = std::max(g_diag_ui.status_drawn_right, x + utf8::overlay_width(l));
                 if (g_status_wrap_fix)
                     wmax = std::max(wmax, utf8::overlay_width(l));
                 y += 20;
@@ -2205,7 +2172,7 @@ void on_overlay(void*, int, void*)
                                  std::to_string(rcd) + i18n::tr(" s", " с");
             hud_lines.push_back({y, 0xFFF2C85B, cdline});
             wmax = std::max(wmax, utf8::overlay_width(cdline));
-            g_status_drawn_right = std::max(g_status_drawn_right, x + utf8::overlay_width(cdline));
+            g_diag_ui.status_drawn_right = std::max(g_diag_ui.status_drawn_right, x + utf8::overlay_width(cdline));
             y += 20;
         }
     } else if (g_sess.connected() && g_mode == modes::kCell) {
@@ -2214,7 +2181,7 @@ void on_overlay(void*, int, void*)
                                  std::to_string(kcd) + i18n::tr(" s", " с");
             hud_lines.push_back({y, 0xFFF2C85B, cdline});
             wmax = std::max(wmax, utf8::overlay_width(cdline));
-            g_status_drawn_right = std::max(g_status_drawn_right, x + utf8::overlay_width(cdline));
+            g_diag_ui.status_drawn_right = std::max(g_diag_ui.status_drawn_right, x + utf8::overlay_width(cdline));
             y += 20;
         }
     } else if (g_sess.connected() && g_mode == modes::kSpace) {
@@ -2223,7 +2190,7 @@ void on_overlay(void*, int, void*)
                                  std::to_string(scd) + i18n::tr(" s", " с");
             hud_lines.push_back({y, 0xFFF2C85B, cdline});
             wmax = std::max(wmax, utf8::overlay_width(cdline));
-            g_status_drawn_right = std::max(g_status_drawn_right, x + utf8::overlay_width(cdline));
+            g_diag_ui.status_drawn_right = std::max(g_diag_ui.status_drawn_right, x + utf8::overlay_width(cdline));
             y += 20;
         }
     }
@@ -2241,7 +2208,7 @@ void on_overlay(void*, int, void*)
         }
         hud_lines.push_back({y, 0xFFFFFFFF, line});
         wmax = std::max(wmax, utf8::overlay_width(line));
-        g_status_drawn_right = std::max(g_status_drawn_right, x + utf8::overlay_width(line));
+        g_diag_ui.status_drawn_right = std::max(g_diag_ui.status_drawn_right, x + utf8::overlay_width(line));
         y += 20;
     }
     // C8: subtle semi-transparent dark backdrop behind the HUD block so text stays crisp on snow/sky/shallow water
@@ -2256,7 +2223,7 @@ void on_overlay(void*, int, void*)
     }
     for (const auto& hl : hud_lines)
         H->overlay_text(x, hl.y, hl.col, hl.text.c_str());
-    g_status_block = {x, 70, x + wmax, y};
+    g_diag_ui.status_block = {x, 70, x + wmax, y};
     pfind::set_status_rect(x, 70, x + wmax, y); // BUG-0949: the next pass keeps the labels off it
     notify::set_top_min(g_status_block_fix ? (float)y + 8 : 0.f);
     // notices are notification panels now (notify.cpp); the history is in the co-op window
@@ -2390,7 +2357,7 @@ std::vector<coop_ui::PlayerRow> ui_players()
         r.name = p.name;
         r.host = p.id == 0;
         r.me = p.id == g_sess.my_id();
-        r.ready = g_ready.count(p.id) && g_ready[p.id];
+        r.ready = g_lobby.is_ready(p.id);
         r.color = pfind::color_index(p.id) >= 0 ? pfind::color_of(p.id) : 0; // F2
         if (r.me)
             r.stage = hud_mode_name(g_mode);
@@ -2405,7 +2372,7 @@ std::vector<coop_ui::PlayerRow> ui_players()
                 r.stage = "...";
         }
         if (!r.me)
-            r.ping_ms = host || p.id == 0 ? g_sess.rtt_of(p.id) : (g_lobby_rtt.count(p.id) ? g_lobby_rtt[p.id] : -1);
+            r.ping_ms = host || p.id == 0 ? g_sess.rtt_of(p.id) : g_lobby.rtt_of(p.id);
         v.push_back(r);
     }
     return v;
@@ -2437,7 +2404,7 @@ std::string ui_world_line()
         int ready = 0, n = 0;
         for (auto& p : g_sess.players()) {
             n++;
-            ready += g_ready.count(p.id) && g_ready[p.id];
+            ready += g_lobby.is_ready(p.id);
         }
         char b[256];
         char rdy[48];
@@ -2838,8 +2805,8 @@ void init_ui()
     a.give_cycle = [] { give_target_cycle(); };
     a.give_choices = [] { return (int)g_sess.players().size() - 1; };
     a.give_pick_space = [] { return g_space_give_pick_fix; };
-    a.civ_role = [] { return (int)g_roles[g_sess.my_id()]; };
-    a.civ_role_cycle = [](int d) { set_role((uint8_t)(((int)g_roles[g_sess.my_id()] + d + 4) % 4)); };
+    a.civ_role = [] { return (int)g_lobby.role_of(g_sess.my_id()); };
+    a.civ_role_cycle = [](int d) { set_role((uint8_t)(((int)g_lobby.role_of(g_sess.my_id()) + d + 4) % 4)); };
     a.civ_role_cooldown = role_cooldown_left;
     a.civ_send_money_to = [](std::string& to) {
         if (!g_sess.connected() || g_mode != modes::kCiv || rivals::active_in_mode(modes::kCiv) || !civ_wallet::can_transfer_ui())
@@ -2907,7 +2874,7 @@ void init_ui()
         return true;
     };
     a.world_line = ui_world_line;
-    a.ready = [] { return g_ready.count(g_sess.my_id()) && g_ready[g_sess.my_id()]; };
+    a.ready = [] { return g_lobby.is_ready(g_sess.my_id()); };
     a.set_ready = set_ready;
     a.share_world = [] {
         if (!g_vote.active)
@@ -2918,7 +2885,7 @@ void init_ui()
     a.vote_active = [] { return g_vote.active; };
     a.vote_reject = vote_reject;
     a.vote_is_superweapon = vote_is_superweapon;
-    a.vote_rejected_count = [] { return g_vote_rejected; };
+    a.vote_rejected_count = [] { return g_vote_stats.vote_rejected; };
     a.vote_next_stage_mode = [](std::string& label) {
         uint8_t ns = vote_next_stage();
         if (!rivals::enabled() || ns >= rivals::kStages)
@@ -2940,13 +2907,13 @@ void init_ui()
         // GD-66 (BUG-1817): prevent Host bait-and-switch at t=1s by resetting Guest ready checks and adding +15 s.
         if (g_vote.active) {
             for (const auto& p : g_sess.players())
-                g_ready[p.id] = (p.id == 0);
+                g_lobby.set_ready(p.id, p.id == 0);
             double now = H->time_seconds();
             double rem = std::max(0.0, 60.0 - (now - g_vote.t0));
             double new_rem = std::min(60.0, rem + 15.0);
             g_vote.t0 = now - (60.0 - new_rem);
             g_vote.left = (int)std::ceil(new_rem);
-            g_lobby_dirty = true;
+            g_lobby.dirty = true;
             broadcast_vote(true); // BUG-1960: revoke the guests' former approvals on their screens too.
             notice(std::string(i18n::tr("Next stage mode changed to ", "Режим следующего этапа изменён на ")) +
                        i18n::tr(rivals::mode_name(next_m, false), rivals::mode_name(next_m, true)) +
@@ -3316,7 +3283,7 @@ static void init_world_share()
         oc.host_creature_mode = [] { return host_creature_mode(); };
         oc.vote_active = [] { return g_vote.active; };
         oc.resume_end = [](bool at_end) { own_progress_resume(at_end); };
-        oc.world = [] { return g_stage_world ? g_stage_world : g_world; };
+        oc.world = [] { return g_wstate.stage_world ? g_wstate.stage_world : g_world; };
         own_progress::init(H, M, oc);
     }
     shared::set_feed([](const std::string& t) { feed(t); }); // BUG-0696
@@ -3600,7 +3567,7 @@ static void init_player_modules()
     sc.blocked = [] { return g_menu_up.load() || coop_ui::is_open() || g_text_up.load(); };
     sc.pace = dna_pace_gain; // BUG-0510
     sc.elsewhere = [] { return guest_elsewhere(); }; // BUG-0420
-    sc.host_away = [] { return g_host_away; };        // BUG-1527
+    sc.host_away = [] { return g_wstate.host_away; };        // BUG-1527
     social::init(H, M, sc);
     game::set_damage_filter(npc::damage_filter);
 }
@@ -3798,7 +3765,7 @@ static void init_cell()
                 v.push_back({id, r.name, r.puppet});
         return v;
     };
-    cc.host_away = [] { return g_host_away; }; // BUG-0205
+    cc.host_away = [] { return g_wstate.host_away; }; // BUG-0205
     cellsync::init(H, M, std::move(cc));
     cellsync::set_special_res_sym(H->sym("SporeCoop::Cell_GetSpecialRes")); // BUG-1705
 }
@@ -3810,7 +3777,7 @@ static void init_civ_and_space()
     cvc.sess = &g_sess;
     cvc.feed = feed;
     cvc.notice = [](const std::string& t) { notice(t, -1); };
-    cvc.role_of = [](uint8_t id) { return g_roles.count(id) ? g_roles[id] : (uint8_t)0; };
+    cvc.role_of = [](uint8_t id) { return g_lobby.role_of(id); };
     cvc.vote = [](uint8_t initiator, const std::string& t, const std::string& d, std::function<void()> a) {
         return start_action_vote(t, d, std::move(a), initiator);
     };

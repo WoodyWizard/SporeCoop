@@ -10,6 +10,7 @@
 
 #include <winsock2.h>
 #include "lifecycle.h"
+#include "lobby_state.h"
 #include "call_guard.h"
 #include "player_life.h"
 #include <ws2tcpip.h>
@@ -236,70 +237,147 @@ struct Vote {
     uint32_t round = 0; // BUG-1975: host-assigned, stable across timer updates. Zero is idle or a legacy host.
 };
 
+// ---- Cohesive domain state structs (BUG-1997): replace scattered extern g_* declarations ----
+struct WorldState {
+    bool host_away = false;
+    double host_away_since = -1.0;
+    uint32_t host_away_count = 0;
+    uint32_t away_kept_in_editor = 0; // BUG-1422 (tests)
+    uint32_t host_save = 0;
+    uint32_t host_save_heard = 0;
+    uint32_t stage_world = 0;
+    uint32_t world_announced = 0;
+    uint32_t solo_mode = 0;
+    float solo_dna = 0.0f;
+    uint32_t solo_dropped = 0;
+    uint32_t place_dropped = 0;
+    uint32_t owed_dropped = 0;
+    uint32_t vote_elsewhere = 0;
+};
+
+struct DiagnosticsState {
+    bool overlay = true;
+    bool anim_log = false;
+    bool tag_self = false;
+    bool away_test = false;
+    float dbg_sc[3] = {};
+    bool echo = false;
+    float echo_offset = 6.0f;
+    double echo_delay = 0.0;
+    std::deque<std::pair<double, net::PlayerState>> echo_q;
+    uint32_t tags_drawn = 0;
+    uint32_t menu_hidden = 0;
+    uint32_t cine_hidden = 0;
+    std::array<int, 4> status_block{};
+    int status_drawn_right = 0;
+};
+
+struct TransferState {
+    double share_due_at = 0.0;
+    uint32_t share_retries = 0;
+    unsigned load_waits = 0;
+    unsigned load_wait_timeouts = 0;
+    uint32_t space_load_shares = 0;
+    bool evo_key_done = false;
+    double evo_key_until = 0.0;
+    uint32_t evo_keys_set = 0;
+    unsigned evo_fallback = 0;
+    unsigned evo_inplace = 0;
+    unsigned evo_saves = 0;
+};
+
+struct VoteStats {
+    unsigned evo_flags_cleared = 0;
+    unsigned offers_expired = 0;
+    unsigned offers_got = 0;
+    unsigned offers_sent = 0;
+    unsigned offers_taken = 0;
+    unsigned own_editor_items_set = 0;
+    unsigned own_editor_waits = 0;
+    unsigned own_keep_ctor = 0;
+    unsigned part_list_waivers = 0;
+    unsigned outfit_part_waivers = 0;
+    unsigned quits_delayed = 0;
+    unsigned req_own_busy = 0;
+    unsigned select_guards = 0;
+    unsigned stage_end_flags_cleared = 0;
+    unsigned stage_end_guest_refused = 0;
+    unsigned stage_end_votes = 0;
+    unsigned stage_msg_guards = 0;
+    unsigned stage_msg_other = 0;
+    unsigned submit_cines_ended = 0;
+    unsigned submits_after_cine = 0;
+    unsigned submits_held = 0;
+    unsigned submits_own_pause = 0;
+    unsigned submits_repeated = 0;
+    unsigned switch_arrivals = 0;
+    unsigned switch_guest_held = 0;
+    unsigned switch_held = 0;
+    unsigned switch_votes = 0;
+    unsigned vote_actions_run = 0;
+    unsigned vote_actions_waited = 0;
+    unsigned vote_rejected = 0;
+    unsigned votes_dropped = 0;
+};
+
+struct PuppetStats {
+    uint32_t anims_dropped = 0;
+    uint32_t anims_not_creature = 0;
+    uint32_t anims_played = 0;
+    uint32_t anims_rx = 0;
+    uint32_t anims_unlisted = 0;
+    uint32_t appeared_quiet = 0;
+    uint32_t appeared_told = 0;
+    uint32_t despawns_dropped = 0;
+    uint32_t despawns_unlisted = 0;
+    uint32_t local_refused = 0;
+    uint32_t pass_hover_skipped = 0;
+    uint32_t social_hover_skipped = 0;
+    uint32_t pass_pairs = 0;
+    uint32_t pass_phantom_own = 0;
+    uint32_t pass_phantom_pairs = 0;
+    uint32_t pass_phantom_partner = 0;
+    uint32_t pass_seen_own = 0;
+    uint32_t puppet_refused = 0;
+    uint32_t strays_removed = 0;
+    uint32_t own_bhv_anims = 0;
+    uint32_t bhv_anims_played = 0;
+};
+
 // ---- defined in coop.cpp ----
 std::string world_id_status(); // C2 (BUG-1141): coop.lifecycle world
 char host_out_of_stage(); // 'm' menu, 'e' editor, 'l' load, 0: the host plays our stage (or unknown)
-extern bool g_anim_log;
-extern bool g_away_test;
+extern LobbyState g_lobby;
+extern WorldState g_wstate;
+extern DiagnosticsState g_diag_ui;
 extern bool g_disc_on;
-extern bool g_echo;
 extern bool g_give_pick_fix;
 extern bool g_gopos_ground_fix;
-extern bool g_host_away;
 extern bool g_host_away_fix;
 extern bool g_keepalive_ptr_fix;
-extern bool g_lobby_dirty;
-extern bool g_overlay;
 extern bool g_place_fix;
 extern bool g_player_forget_fix;
 extern bool g_role_fix;
 extern bool g_share_world;
 extern bool g_status_block_fix;
-extern bool g_tag_self;
 extern bool g_vote_world_fix;
 extern bool g_world_gate_fix;
-extern double g_echo_delay;
-extern double g_host_away_since;
-extern double g_last_lobby;
 extern double g_last_send;
-extern float g_dbg_sc[3];
 extern float g_dna_pending;
-extern float g_echo_offset;
-extern float g_solo_dna;
 extern int g_lan_fake_n;
 extern net::Discovery g_disc;
 extern net::Session g_sess;
-extern std::array<int, 4> g_status_block;
-extern int g_status_drawn_right;
 extern std::atomic<bool> g_menu_up;
 extern std::atomic<bool> g_text_up;
-extern std::deque<std::pair<double, net::PlayerState>> g_echo_q;
 extern std::deque<std::string> g_chat;
 extern std::deque<uint32_t> g_chat_col;
 extern std::map<uint8_t, Remote> g_remotes;
-extern std::map<uint8_t, bool> g_ready;
-extern std::map<uint8_t, int> g_lobby_rtt;
-extern std::map<uint8_t, uint8_t> g_roles;
 extern std::string g_name;
 extern std::thread* g_keepalive;
-extern uint32_t g_cine_hidden;
 extern uint32_t g_dna_owed_world;
 extern uint32_t g_dna_spend_owed_world, g_spend_owed_dropped; // BUG-1506
 extern bool g_spend_owed_world_fix;
-extern uint32_t g_host_away_count;
-extern uint32_t g_host_save;
-extern uint32_t g_host_save_heard;
 extern uint32_t g_lan_fake_until;
-extern uint32_t g_menu_hidden;
-extern uint32_t g_owed_dropped;
-extern uint32_t g_place_dropped;
-extern uint32_t g_solo_dropped;
-extern uint32_t g_away_kept_in_editor; // BUG-1422 (tests)
-extern uint32_t g_solo_mode;
-extern uint32_t g_stage_world;
-extern uint32_t g_tags_drawn;
-extern uint32_t g_vote_elsewhere;
-extern uint32_t g_world_announced;
 bool adventure_sky_own(uint32_t mode);
 bool gate_drops(uint8_t type);
 bool guest_elsewhere();
@@ -465,37 +543,7 @@ unsigned cell_editor_now_count(); // BUG-1263 (tests)
 unsigned refused_mates_count();   // BUG-1265 (tests)
 unsigned switch_end_held_count(); // BUG-1269 (tests)
 unsigned own_no_replace_count(); // BUG-1255 (tests)
-extern unsigned g_evo_flags_cleared;
-extern unsigned g_offers_expired;
-extern unsigned g_offers_got;
-extern unsigned g_offers_sent;
-extern unsigned g_offers_taken;
-extern unsigned g_own_editor_items_set;
-extern unsigned g_own_editor_waits;
-extern unsigned g_own_keep_ctor;
-extern unsigned g_part_list_waivers;
-extern unsigned g_outfit_part_waivers; // BUG-1308
-extern unsigned g_quits_delayed;
-extern unsigned g_req_own_busy;
-extern unsigned g_select_guards;
-extern unsigned g_stage_end_flags_cleared; // BUG-1569
-extern unsigned g_stage_end_guest_refused;
-extern unsigned g_stage_end_votes;
-extern unsigned g_stage_msg_guards;
-extern unsigned g_stage_msg_other;
-extern unsigned g_submit_cines_ended;
-extern unsigned g_submits_after_cine;
-extern unsigned g_submits_held;
-extern unsigned g_submits_own_pause;
-extern unsigned g_submits_repeated;
-extern unsigned g_switch_arrivals;
-extern unsigned g_switch_guest_held;
-extern unsigned g_switch_held;
-extern unsigned g_switch_votes;
-extern unsigned g_vote_actions_run;
-extern unsigned g_vote_actions_waited;
-extern unsigned g_vote_rejected;
-extern unsigned g_votes_dropped;
+extern VoteStats g_vote_stats;
 extern bool g_vote_is_action_remote;
 extern bool g_vote_is_sw_remote;
 extern void* g_creature_game;
@@ -570,28 +618,10 @@ extern double g_trace_at;
 extern double g_trace_body_at;
 extern double g_trace_stage_at;
 extern std::vector<Stray> g_strays;
-extern uint32_t g_anims_dropped;
-extern uint32_t g_anims_not_creature;
-extern uint32_t g_anims_played;
-extern uint32_t g_anims_rx;
-extern uint32_t g_anims_unlisted;
-extern uint32_t g_appeared_quiet;
-extern uint32_t g_appeared_told;
-extern uint32_t g_despawns_dropped;
-extern uint32_t g_despawns_unlisted;
-extern uint32_t g_local_refused;
+extern PuppetStats g_puppet_stats;
 extern uint32_t g_mode;
-extern uint32_t g_pass_hover_skipped;
-extern uint32_t g_social_hover_skipped; // BUG-1250
 extern volatile bool g_social_hover_on;
-extern uint32_t g_pass_pairs;
-extern uint32_t g_pass_phantom_own;
-extern uint32_t g_pass_phantom_pairs;
-extern uint32_t g_pass_phantom_partner;
-extern uint32_t g_pass_seen_own;
-extern uint32_t g_puppet_refused;
 extern uint32_t g_state_mode_override;
-extern uint32_t g_strays_removed;
 extern uint32_t g_world;
 extern uintptr_t a_AbilityModeCore;
 extern void* g_local;
@@ -614,7 +644,6 @@ void forget_puppets();
 void monitor_frame_start(double now);
 void on_anim(void* creature, uint32_t anim, int block, bool disable_blend, bool to_target);
 void on_own_behaviour_anim(void* creature, uint32_t anim, int a, int b); // BUG-1253
-extern uint32_t g_own_bhv_anims, g_bhv_anims_played; // BUG-1253 (tests)
 void on_remote_anim(const net::AnimEvent& ev);
 void partner_pass_tick();
 void remove_strays(double now);
@@ -625,25 +654,16 @@ void* local_now();
 void* puppet_now(const Remote& r);
 
 // ---- defined in session_glue.cpp ----
-extern bool g_evo_key_done;
+extern TransferState g_transfer;
 extern bool g_evo_save_test_off;
 extern bool g_id_reuse_fix;
 extern bool g_settings_in;
 extern bool g_share_cine_fix;
-extern double g_evo_key_until;
-extern double g_share_due_at;
 extern net::LookupFn g_real_lookup;
 extern std::atomic<int> g_slow_dns_ms;
 extern std::string g_space_key;
-extern uint32_t g_evo_keys_set;
-extern uint32_t g_share_retries;
-extern unsigned g_load_waits, g_load_wait_timeouts; // BUG-1435 (session_glue.cpp)
 void copy_notice_tick(); // BUG-1434: a host playing from a co-op copy is told whose it is (session_glue.cpp)
-extern uint32_t g_space_load_shares;
 extern uint8_t g_give_pick;
-extern unsigned g_evo_fallback;
-extern unsigned g_evo_inplace;
-extern unsigned g_evo_saves;
 bool do_host(uint16_t port, std::string& err);
 bool do_join(const std::string& addr, std::string& err);
 // BUG-0867: optional session password & recent servers list

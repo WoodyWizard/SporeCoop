@@ -50,7 +50,8 @@ void dna_apply_own_wallet_gain(float raw, float bar_step); // defined in dna.cpp
 // most 120 s). `coop.npc sharecine off`: at once, as before (tests).
 bool g_share_cine_fix = true;
 COOP_FIX("npc.sharecine", "BUG-0019", g_share_cine_fix, "world: a share waits for the evolution cinematic to end");
-double g_share_cine_since = 0, g_share_due_at = 0;
+double g_share_cine_since = 0;
+TransferState g_transfer;
 static bool g_vote_round_fix = true;
 COOP_FIX("core.vote_round", "BUG-1975", g_vote_round_fix,
          "core: ignore a delayed Ready or veto for a different question");
@@ -76,7 +77,6 @@ COOP_FIX("npc.sharecine_each", "BUG-0232", g_share_cine_each_fix, "world: the wa
 static uint32_t g_evo_key_before = 0; // host: its avatar's species when its editor opened (Creature)
 static int g_evo_age_before = -1;     // host: its avatar's age (+0xB34) then
 static bool g_evo_cine = false;       // host: a cinematic held a share since the last evolution
-unsigned g_evo_inplace = 0, g_evo_fallback = 0; // tests: guests kept in place, worlds sent after all
 // the migration state of this game's player (cPlayer +0x69C property 0x514A219, docs/re/creature.md:
 // CreatureGame_AfterEditor): 1 = a migration started by this evolution (CRG_SpeciesMigrate), 2 = its goal
 static int host_migration()
@@ -90,7 +90,6 @@ static int g_evo_migration_before = -1;
 static uint32_t g_evo_seen_key = 0; // host: the avatar's species, age and migration in the Creature stage
 static int g_evo_seen_age = -1, g_evo_seen_mig = -1;
 static double g_evo_seen_at = 0;
-unsigned g_evo_saves = 0; // host: saves made for an evolution in place (tests)
 static bool g_evo_save_due = false;
 // BUG-0517: after an evolution editor the stage's return (0xD43DE0) reloads the avatar's species profile
 // in place with the new species (0x4DFBC0: the same profile object, its key +0x504 the new one, the world's
@@ -100,9 +99,6 @@ static bool g_evo_save_due = false;
 // did not save (docs/re/creations.md#creations-evolve-key). The key of every creature whose profile is
 // the avatar's and whose key is the pre-editor one is set to the profile's, once, within 60 s after the
 // editor; then the host's save of BUG-0508 is not needed. Any role, also alone.
-double g_evo_key_until = 0;   // watch after an editor (Creature)
-uint32_t g_evo_keys_set = 0;  // tests: creatures given the new key
-bool g_evo_key_done = false;  // this evolution's keys were set (the host's save is skipped)
 void evo_key_tick(double now);
 bool g_evo_save_test_off = false; // tests (BUG-0517): the host's in-place save is not made
 static int host_avatar_age()
@@ -192,7 +188,6 @@ static bool g_space_load_follow_fix = true;
 COOP_FIX("space.load_follow", "BUG-0941", g_space_load_follow_fix,
          "space: guests follow the host into another Space save it loads");
 std::string g_space_key; // the host's Space save as last seen at a mode change
-uint32_t g_space_load_shares;
 
 void on_mode_change(uint32_t from, uint32_t to)
 {
@@ -225,8 +220,8 @@ void on_mode_change(uint32_t from, uint32_t to)
     bool evolved = g_was_in_editor && !new_stage;
     g_was_in_editor = false;
     if (evolved && to == modes::kCreature) { // BUG-0517: any role, also without a session
-        g_evo_key_until = H->time_seconds() + 60.0;
-        g_evo_key_done = false;
+        g_transfer.evo_key_until = H->time_seconds() + 60.0;
+        g_transfer.evo_key_done = false;
     }
     uint32_t last = g_last_stage;
     g_last_stage = to;
@@ -246,7 +241,7 @@ void on_mode_change(uint32_t from, uint32_t to)
     if (!new_stage && !evolved && !other_save)
         return;
     if (other_save)
-        g_space_load_shares++;
+        g_transfer.space_load_shares++;
     if (evolved && tribe_graduating()) { // BUG-0849: no evolution; the Civ stage comes next and is shared then
         LOG("back from the editor %08X in the end of Tribe: no share (the Civilization stage is shared)", g_last_editor_req);
         notice(g_name + i18n::tr(" made a design for the Civilization stage: it comes next",
@@ -281,7 +276,7 @@ void on_mode_change(uint32_t from, uint32_t to)
             r.evo_inplace = evolved && evolve_inplace_ok(id, r, to); // BUG-0508: decided after the wait
             r.evo_check_until = 0;
         }
-    g_share_due_at = H->time_seconds() + (evolved ? 3.0 : 0.0); // BUG-0019: its cinematic starts first
+    g_transfer.share_due_at = H->time_seconds() + (evolved ? 3.0 : 0.0); // BUG-0019: its cinematic starts first
     if (new_stage && last == modes::kCreature && to == modes::kTribe)
         world::host_reload_after_share(); // BUG-0332: one ground for everybody (world.cpp)
     const bool stage_rivals = rivals::active_in_mode(to);
@@ -319,10 +314,10 @@ void on_mode_change(uint32_t from, uint32_t to)
 
 void evo_key_tick(double now)
 {
-    if (g_evo_key_until <= 0)
+    if (g_transfer.evo_key_until <= 0)
         return;
-    if (now > g_evo_key_until) {
-        g_evo_key_until = 0;
+    if (now > g_transfer.evo_key_until) {
+        g_transfer.evo_key_until = 0;
         return;
     }
     void* av = g_mode == modes::kCreature ? game::avatar() : nullptr;
@@ -356,9 +351,9 @@ void evo_key_tick(double now)
             return true;
         },
         &u);
-    g_evo_keys_set += u.n;
-    g_evo_key_done = true;
-    g_evo_key_until = 0;
+    g_transfer.evo_keys_set += u.n;
+    g_transfer.evo_key_done = true;
+    g_transfer.evo_key_until = 0;
     LOG("evolved: the avatar's species key %08X -> %08X (its profile's, %u creature(s), BUG-0517)", ok.instance, nk.instance,
         u.n);
 }
@@ -369,7 +364,6 @@ void evo_key_tick(double now)
 // and guest, 30 s apart; then the host is told to use coop.share. A "planet file missing" failure
 // is not retried (world.cpp already saved 3 times).
 uint32_t g_join_serial = 0;   // host: counts joins (Remote::join_serial)
-uint32_t g_share_retries = 0; // tests
 constexpr int kShareRetries = 3;
 constexpr double kShareRetryGap = 30.0;
 
@@ -414,7 +408,7 @@ void share_failed(uint8_t peer, uint32_t tag, bool planet_missing)
         return;
     }
     r.share_tries++;
-    g_share_retries++;
+    g_transfer.share_retries++;
     r.retry_at = H->time_seconds() + kShareRetryGap;
     r.world_sent = 0; // follow_phase sends it again
     if (r.share_at_join) {
@@ -464,7 +458,6 @@ void share_wait_tick()
 bool g_load_wait_fix = true;
 COOP_FIX("core.share_load_wait", "BUG-1435", g_load_wait_fix, "core: a guest passing through the galaxy menu to load the world it was just sent is not taken for one that left to the main menu (no world sent again)");
 constexpr double kLoadLeftWait = 30.0, kLoadStayWait = 120.0;
-unsigned g_load_waits, g_load_wait_timeouts; // tests (coop.status): waits that ended with the load / by a timeout
 // true while the guest has yet to load the world sent last
 static bool load_wait(uint8_t id, Remote& r, uint32_t mode, double now)
 {
@@ -497,7 +490,7 @@ static bool load_wait(uint8_t id, Remote& r, uint32_t mode, double now)
         return true;
     r.load_wait = false;
     r.joined_phase = r.load_played; // as before the share: it played the host's mode since
-    (loaded ? g_load_waits : g_load_wait_timeouts)++;
+    (loaded ? g_transfer.load_waits : g_transfer.load_wait_timeouts)++;
     LOG("share: %s %s the world sent last (%.1f s after it went out)", r.name.c_str(), end, now - r.load_acked);
     return false;
 }
@@ -587,7 +580,7 @@ void follow_phase(double now)
                 unsigned gate = game_busy() & busy::kShareGate;
                 bool cine = gate != 0;
                 bool waited = since != 0 && cine;
-                if (share_wait::hold(since, cine, now, g_share_due_at)) {
+                if (share_wait::hold(since, cine, now, g_transfer.share_due_at)) {
                     if (cine) {
                         g_share_cine_held_at = now; // BUG-0382: trace share_wait=cinematic
                         g_evo_cine = true; // BUG-0508: this evolution plays a cinematic: the world goes
@@ -622,7 +615,7 @@ void follow_phase(double now)
                         g_evo_save_due = false; // host exited editor without changing species (Cancel)
                         LOG("evolved in place: host kept species %08X (Cancel): no save or fallback needed", host_now);
                     }
-                    if (g_mode == modes::kCreature && g_evo_save_due && g_evo_key_done) {
+                    if (g_mode == modes::kCreature && g_evo_save_due && g_transfer.evo_key_done) {
                         g_evo_save_due = false; // BUG-0517: the avatar has its new species already
                         LOG("evolved in place: no save needed (the avatar's species key was set, BUG-0517)");
                     }
@@ -634,7 +627,7 @@ void follow_phase(double now)
                         g_evo_save_due = false;
                         std::string err;
                         if (world::save_game(err))
-                            g_evo_saves++;
+                            g_transfer.evo_saves++;
                         else
                             LOG("evolved in place: the save for the host's new body failed: %s", err.c_str());
                     }
@@ -642,7 +635,7 @@ void follow_phase(double now)
                     r.world_sent = key;
                     r.joined_phase = true;
                     r.evo_check_until = species_changed ? now + 30.0 : 0;
-                    g_evo_inplace++;
+                    g_transfer.evo_inplace++;
                     LOG("evolved in place: %s keeps its world (host species %08X -> %08X, age %d -> %d, migration %d -> %d, cinematic %d)",
                         r.name.c_str(), g_evo_key_before, host_now,
                         g_evo_age_before, age, g_evo_migration_before, mig, (int)g_evo_cine);
@@ -685,7 +678,7 @@ void follow_phase(double now)
                 r.evo_check_until = 0; // it follows (or plays a creature of its own)
             else if (now > r.evo_check_until && ls.mode == modes::kCreature) {
                 r.evo_check_until = 0;
-                g_evo_fallback++;
+                g_transfer.evo_fallback++;
                 LOG("evolved in place: %s still plays %08X after 30 s: sending the world", r.name.c_str(), ls.species);
                 r.needs_world = true;
                 r.cine_wait_since = 0;
@@ -768,9 +761,9 @@ void send_lobby()
     for (auto& p : pl) {
         net::LobbyEntry e;
         e.id = p.id;
-        e.ready = g_ready[p.id];
+        e.ready = g_lobby.is_ready(p.id);
         e.rtt = p.id == 0 ? 0 : g_sess.rtt_of(p.id);
-        e.role = g_roles[p.id];
+        e.role = g_lobby.role_of(p.id);
         e.role_ack = g_role_tracker.last_ack_of(p.id);
         t.push_back(e);
     }
@@ -783,9 +776,9 @@ void send_lobby()
 void lobby_tick(double now)
 {
     if (g_sess.role() == net::Role::Host) {
-        if (g_lobby_dirty || now - g_last_lobby > 1.0) {
-            g_lobby_dirty = false;
-            g_last_lobby = now;
+        if (g_lobby.dirty || now - g_lobby.last_sent > 1.0) {
+            g_lobby.dirty = false;
+            g_lobby.last_sent = now;
             send_lobby();
             const char* mode = modes::mode_name(g_mode);
             std::string world = modes::current_world_name();
@@ -883,10 +876,10 @@ static void core_state_end()
 {
     g_dna_pending = -1;
     if (g_host_away_fix) { // BUG-0085
-        g_host_away = false;
-        g_host_away_since = -1;
-        g_solo_dna = 0;
-        g_solo_mode = 0;
+        g_wstate.host_away = false;
+        g_wstate.host_away_since = -1;
+        g_wstate.solo_dna = 0;
+        g_wstate.solo_mode = 0;
     }
     g_dna_owed = 0;
     g_dna_owed_world = 0;
@@ -912,7 +905,7 @@ static void core_state_end()
         g_give_pick = net::kNoGiveTarget; // BUG-0234: a new session starts with no pick
     if (g_share_cine_each_fix) { // BUG-0232: no wait of an old session shortens a later one
         g_share_cine_since = 0;
-        g_share_due_at = 0;
+        g_transfer.share_due_at = 0;
     }
     if (g_session_state_end_fix) { // BUG-0770 (state only: safe inside g_sess.update())
         settings::on_disconnect();
@@ -1076,8 +1069,7 @@ void setup_callbacks()
         feed_kind(std::string(i18n::tr("Disconnected: ", "Отключено: ")) + wtr, "leave");
         coop_ui::session_event(false, wtr);
         chat_log(std::string("* ") + i18n::tr("disconnected: ", "отключено: ") + wtr);
-        g_ready.clear();
-        g_lobby_rtt.clear();
+        g_lobby.clear_ready_and_rtt();
         end_session(EndPath::Disconnect, true);
     };
     g_sess.cb.player_join = [](const net::PlayerInfo& p) {
@@ -1086,7 +1078,7 @@ void setup_callbacks()
         store::on_player_join(p.id);    // E1: a stored name under a new key: the host is told
         pfind::on_player_join(p.id);    // F2: the host gives the newcomer a colour, everybody gets the table
         shared::on_player_join(g_sess.role());
-        g_world_announced = 0; // BUG-0933: the newcomer's WELCOME may have named no world (the host in an editor)
+        g_wstate.world_announced = 0; // BUG-0933: the newcomer's WELCOME may have named no world (the host in an editor)
         host_busy_join(p.id); // C3 (BUG-1142): the host's busy state as last told
         wsync::on_player_join();
         creations::on_player_join(p.id);
@@ -1096,7 +1088,7 @@ void setup_callbacks()
         if (g_player_forget_fix && p.id != g_sess.my_id())
             player_life::forget_all(p.id); // BUG-0422: nothing of an earlier player of this id
         if (g_role_fix && p.id != g_sess.my_id()) {
-            g_roles.erase(p.id); // BUG-1989: fresh slot before binding the incoming player's stable key
+            g_lobby.erase_role(p.id); // BUG-1989: fresh slot before binding the incoming player's stable key
             g_role_tracker.on_join(p.id, g_sess.player_key(p.id));
         }
         // BUG-1533: the hooks of kPlayerJoin (own_progress), after the forget of an earlier player of this id
@@ -1136,7 +1128,7 @@ void setup_callbacks()
             feed_kind(p.name + i18n::tr(" joined the session", " вошёл в сессию"), "join"); // BUG-0129
             chat_log("* " + p.name + i18n::tr(" joined", " вошёл"));
         }
-        g_lobby_dirty = true;
+        g_lobby.dirty = true;
         bool own_worlds = g_adapter && g_adapter->own_worlds;
         bool playing = g_adapter && g_local && stage_mode(g_mode);
         if (g_sess.role() == net::Role::Host && g_share_world && !own_worlds && !playing) {
@@ -1188,7 +1180,7 @@ void setup_callbacks()
                 if (r.ok())
                     g_dna_pending = total;
             }
-            g_place_dropped++;
+            g_wstate.place_dropped++;
             return;
         }
         switch (net::dispatch_route(type, g_sess.role() == net::Role::Host)) {
@@ -1221,8 +1213,8 @@ void setup_callbacks()
         case net::Route::HostWorld: { // BUG-0933: the host's save now (Session class)
             uint32_t w = r.u32();
             if (from == 0 && r.ok() && w != 0 && g_sess.role() == net::Role::Client) {
-                g_host_save = w;
-                g_host_save_heard++;
+                g_wstate.host_save = w;
+                g_wstate.host_save_heard++;
             }
             return;
         }
@@ -1262,7 +1254,7 @@ void setup_callbacks()
                                     p.amount >= g_solo_await * 0.5f);
                 if (paid || H->time_seconds() > g_solo_await_until)
                     g_solo_await = 0;
-                else if (!g_host_away && dna_route::host_total(false, false, game::avatar() != nullptr) == dna_route::Total::Apply) {
+                else if (!g_wstate.host_away && dna_route::host_total(false, false, game::avatar() != nullptr) == dna_route::Total::Apply) {
                     g_solo_stale_totals++;
                     LOG("dna: host total %.0f before it added the %.0f DNA earned here while it was away: not applied (BUG-0829)",
                         total, g_solo_await);
@@ -1271,7 +1263,7 @@ void setup_callbacks()
                     return;
                 }
             }
-            if (r.ok() && dna_route::host_total(false, g_host_away, game::avatar() != nullptr) == dna_route::Total::Apply) {
+            if (r.ok() && dna_route::host_total(false, g_wstate.host_away, game::avatar() != nullptr) == dna_route::Total::Apply) {
                 dna_spend_sample(); // BUG-0466: a spend since the last tick is ours, not undone by this total
                 total = std::max(0.f, total + g_dna_spend); // a spend not sent yet stays off
                 float before = game::dna(), d = total - before;
@@ -1332,7 +1324,7 @@ void setup_callbacks()
                             game::dna_set_raw(std::min(std::max(0.f, game::dna()) + rem, 100000.f));
                         } else if (add == dna_route::Add::Owe && g_dna_owed < 100000.f) {
                             if (g_dna_owed <= 0.f)
-                                g_dna_owed_world = g_stage_world;
+                                g_dna_owed_world = g_wstate.stage_world;
                             g_dna_owed += rem;
                         }
                     }
@@ -1364,7 +1356,7 @@ void setup_callbacks()
                 } else if (add == dna_route::Add::Owe && wallet_gain > 0.f && g_dna_owed < 100000) {
                     trace::line("dna", "from %u +%.0f kept as owed (no own creature now)", from, wallet_gain);
                     if (g_dna_owed <= 0)
-                        g_dna_owed_world = g_stage_world; // BUG-0233: paid only into this world
+                        g_dna_owed_world = g_wstate.stage_world; // BUG-0233: paid only into this world
                     g_dna_owed += wallet_gain; // in an editor or a load: paid when our creature is back
                 }
             } else if (r.ok() && d < 0 && d > -100000) { // BUG-0466: a guest's own spend
@@ -1382,14 +1374,14 @@ void setup_callbacks()
                     float shortfall = d - dd;
                     if (shortfall < -0.5f && settings::get(settings::kSharedDna) == 1) {
                         if (g_dna_spend_owed >= 0.f)
-                            g_dna_spend_owed_world = g_stage_world;
+                            g_dna_spend_owed_world = g_wstate.stage_world;
                         g_dna_spend_owed += shortfall;
                         LOG("dna: shared-pool shortfall %.0f from %s carried as debt (owed=%.0f, GD-28)", shortfall,
                             g_sess.name_of(from).c_str(), g_dna_spend_owed);
                     }
                 } else {
                     if (g_dna_spend_owed >= 0)
-                        g_dna_spend_owed_world = g_stage_world; // BUG-1506: taken off only in this world
+                        g_dna_spend_owed_world = g_wstate.stage_world; // BUG-1506: taken off only in this world
                     g_dna_spend_owed += d; // in an editor or a load: taken off when our creature is back
                 }
             }
@@ -1419,7 +1411,7 @@ void setup_callbacks()
                                 g_mode != modes::kCreature || !g_local ? "not playing the Creature stage" : "another world or an editor due");
                     return;
                 }
-                g_offers_got++;
+                g_vote_stats.offers_got++;
                 g_offer_editor = editor;
                 g_offer_until = H->time_seconds() + (left > 0 ? left : kOfferSeconds);
                 trace::line("vote", "offer by the host: '%s' editor=%s", text.c_str(), trace::hex(editor).c_str());
@@ -1428,13 +1420,13 @@ void setup_callbacks()
                     g_offer_opened_ui = true;
                     coop_ui::open_for_vote();
                 }
-                g_lobby_dirty = true;
+                g_lobby.dirty = true;
                 return;
             }
             // BUG-0420: a guest that plays another world of the host's stage takes no part in the host's vote
             // (no vote screen, no evolution editor of the host's world); a vote it saw start here still ends
             if (g_vote_world_fix && !g_vote.active && guest_elsewhere()) {
-                g_vote_elsewhere++;
+                g_wstate.vote_elsewhere++;
                 if (on)
                     trace::line("vote", "by the host: '%s' not taken, this guest plays another world", text.c_str());
                 return;
@@ -1486,7 +1478,7 @@ void setup_callbacks()
             // A one-shot reset accompanies the host's mode change. Periodic updates must preserve new clicks.
             if (started || (g_vote_reset_fix && on && (flags & kVoteResetReady))) {
                 g_vote.sync_initial_ready = g_vote_ready_fix && g_vote_is_sw_remote;
-                g_ready[g_sess.my_id()] = false;
+                g_lobby.set_ready(g_sess.my_id(), false);
             }
             if (started) {
                 g_vote_opened_ui = !coop_ui::is_open();
@@ -1518,18 +1510,18 @@ void setup_callbacks()
             if (r.ok() && role < 4) {
                 if (g_mode == modes::kCiv && rivals::stage_is_rivals(rivals::Stage::Civ)) {
                     g_role_tracker.note_ack_only(from, req_seq);
-                    g_lobby_dirty = true;
+                    g_lobby.dirty = true;
                     return;
                 }
-                const uint8_t cur = g_roles.count(from) ? g_roles[from] : 0;
+                const uint8_t cur = g_lobby.role_of(from);
                 const std::string pkey = g_sess.player_key(from);
                 int rem = 0;
                 if (!g_role_tracker.try_change(from, pkey, role, H ? H->time_seconds() : 0.0, req_seq, &rem)) {
-                    g_lobby_dirty = true; // GD-58 / BUG-1989: reject with explicit ACK so client rolls back
+                    g_lobby.dirty = true; // GD-58 / BUG-1989: reject with explicit ACK so client rolls back
                     return;
                 }
-                g_roles[from] = role;
-                g_lobby_dirty = true;
+                g_lobby.set_role(from, role);
+                g_lobby.dirty = true;
                 if (role != cur && req_seq != 0)
                     notice(g_sess.name_of(from) + i18n::tr(" governs as ", ": роль губернатора - ") + role_display_name(role), -1);
             }
@@ -1545,8 +1537,8 @@ void setup_callbacks()
                     handle_vote_reject(from);
                     return;
                 }
-                g_ready[from] = on != 0;
-                g_lobby_dirty = true;
+                g_lobby.set_ready(from, on != 0);
+                g_lobby.dirty = true;
                 trace::line("vote", "player %u ready=%d received (vote %s)", from, (int)on, g_vote.active ? "on" : "off");
             }
             return;
@@ -1556,28 +1548,25 @@ void setup_callbacks()
             bool has_roles = false;
             bool has_acks = false;
             if (net::read_lobby(r, t, has_roles, g_role_fix, &has_acks)) {
-                std::map<uint8_t, bool> ready;
-                std::map<uint8_t, int> rtt;
+                bool mine = g_lobby.is_ready(g_sess.my_id());
+                g_lobby.clear_ready_and_rtt();
                 for (auto& e : t) {
-                    ready[e.id] = e.ready;
-                    rtt[e.id] = e.rtt;
+                    g_lobby.set_ready(e.id, e.ready);
+                    g_lobby.set_rtt(e.id, e.rtt);
                 }
-                bool mine = g_ready[g_sess.my_id()];
-                g_ready = ready;
                 // BUG-1957: a guest requesting a superweapon starts ready on the host. Accept that initial
                 // lobby state, but never let a delayed update overwrite a subsequent local button press.
                 if (!(g_vote.active && g_vote.sync_initial_ready))
-                    g_ready[g_sess.my_id()] = mine;
-                g_lobby_rtt = rtt;
+                    g_lobby.set_ready(g_sess.my_id(), mine);
                 if (has_roles) {
                     const uint8_t me = g_sess.my_id();
                     bool found_me = false;
                     uint8_t host_my_role = 0;
                     uint16_t host_my_ack = 0;
                     if (g_role_fix)
-                        g_roles.clear(); // players that left are gone from the table
+                        g_lobby.clear_roles(); // players that left are gone from the table
                     for (auto& e : t) {
-                        g_roles[e.id] = e.role;
+                        g_lobby.set_role(e.id, e.role);
                         if (e.id == me) {
                             found_me = true;
                             host_my_role = e.role;
@@ -1588,7 +1577,7 @@ void setup_callbacks()
                         uint8_t resolved = host_my_role;
                         auto out = g_role_client_sync.on_host_lobby(host_my_role, host_my_ack, has_acks,
                                                                     H ? H->time_seconds() : 0.0, resolved);
-                        g_roles[me] = resolved;
+                        g_lobby.set_role(me, resolved);
                         g_role_tracker.set_role_raw(me, resolved);
                         if (out == role_logic::ClientSyncOutcome::Rejected) {
                             g_role_tracker.restore_cooldown(me, g_role_client_sync.prev_cooldown());
@@ -1726,7 +1715,7 @@ void setup_callbacks()
         support::on_player_leave(id, reason); // its link statistics (diag_stats.cpp)
         sreport::on_player_leave(id);         // BUG-0767: its report will not come
         if (g_role_fix)
-            g_roles.erase(id); // ids are reused: the next newcomer starts with no role (BUG-0064)
+            g_lobby.erase_role(id); // ids are reused: the next newcomer starts with no role (BUG-0064)
         shared::on_player_leave(id);
         creations::on_player_leave(id); // BUG-0076: the next player of this id is not shown as this one
         npc::on_player_leave(id);       // BUG-0125
@@ -1740,15 +1729,14 @@ void setup_callbacks()
             revive::on_player_leave(id);
         }
         g_give_pick = net::give_pick_after_leave(g_give_pick, id, g_give_pick_reset_fix); // BUG-0234
-        if (g_ready.erase(id) | g_lobby_rtt.erase(id)) // BUG-0772 guard: also for a leaver without a Remote
-            g_lobby_dirty = true;
+        if (g_lobby.erase_ready_and_rtt(id)) // BUG-0772 guard: also for a leaver without a Remote
+            g_lobby.dirty = true;
         auto it = g_remotes.find(id);
         if (it == g_remotes.end())
             return;
         feed_kind(it->second.name + i18n::tr(" left", " вышел"), "leave");
         chat_log("* " + it->second.name + i18n::tr(" left", " вышел"));
-        g_ready.erase(id);
-        g_lobby_dirty = true;
+        g_lobby.dirty = true;
         cellsync::on_player_leave(id);
         despawn(it->second);
         g_remotes.erase(it);
@@ -1784,12 +1772,9 @@ int role_cooldown_left()
 
 void reset_lobby()
 {
-    if (g_role_fix)
-        g_roles.clear(); // a new session starts with no roles (BUG-0064)
+    g_lobby.reset(g_role_fix); // a new session starts with no roles when g_role_fix is on (BUG-0064, BUG-1997)
     g_role_tracker.reset();
     g_role_client_sync.reset();
-    g_ready.clear();
-    g_lobby_rtt.clear();
     g_chat.clear();
     g_chat_col.clear();
 }
@@ -1815,7 +1800,7 @@ bool do_host(uint16_t port, std::string& err)
     g_role_tracker.on_join(0, g_sess.player_key(0));
     feed_kind(std::string(i18n::tr("Hosting on port ", "Сервер запущен на порту ")) + std::to_string(g_sess.port()), "join");
     chat_log(std::string("* ") + i18n::tr("hosting on UDP port ", "сервер на UDP-порту ") + std::to_string(g_sess.port()));
-    g_lobby_dirty = true;
+    g_lobby.dirty = true;
     return true;
 }
 
@@ -1865,7 +1850,7 @@ void set_role(uint8_t role)
     if (role >= 4)
         return;
     const uint8_t me = g_sess.my_id();
-    const uint8_t cur = g_roles.count(me) ? g_roles[me] : 0;
+    const uint8_t cur = g_lobby.role_of(me);
     if (role == cur)
         return;
     const double now = H ? H->time_seconds() : 0.0;
@@ -1880,7 +1865,7 @@ void set_role(uint8_t role)
         feed(buf);
         return;
     }
-    g_roles[me] = role;
+    g_lobby.set_role(me, role);
     if (g_sess.role() == net::Role::Client) {
         const uint16_t req_seq = g_role_client_sync.begin_request(cur, role, prev_cd, now);
         net::Writer w;
@@ -1889,7 +1874,7 @@ void set_role(uint8_t role)
         g_sess.send_reliable_to(0, net::MSG_ROLE, w);
         return; // Host broadcasts confirmed notice and echoes authoritative role_ack in MSG_LOBBY (BUG-1989)
     }
-    g_lobby_dirty = true;
+    g_lobby.dirty = true;
     notice(g_name + i18n::tr(" governs as ", ": роль губернатора - ") + role_display_name(role), -1);
 }
 
@@ -1901,14 +1886,14 @@ void set_ready(bool on)
     }
     trace::line("vote", "own ready=%d set (vote %s)", (int)on, g_vote.active ? "on" : "off");
     g_vote.sync_initial_ready = false;
-    g_ready[g_sess.my_id()] = on;
+    g_lobby.set_ready(g_sess.my_id(), on);
     if (g_sess.role() == net::Role::Client) {
         net::Writer w;
         w.u8(on ? 1 : 0);
         w.u32(g_vote.active ? g_vote.round : 0);
         g_sess.send_reliable_to(0, net::MSG_READY, w);
     } else
-        g_lobby_dirty = true;
+        g_lobby.dirty = true;
 }
 
 int share_all()

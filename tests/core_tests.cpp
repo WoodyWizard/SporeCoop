@@ -19,6 +19,7 @@
 #include "captain_logic.h"
 #include "diag_perf.h"
 #include "lifecycle.h"
+#include "lobby_state.h"
 #include "mirror_registry.h"
 #include "net/snapshot_rx.h"
 #include "role_logic.h"
@@ -1686,6 +1687,28 @@ int main()
         CHECK(tbl.find("Networking") != std::string::npos && tbl.find("Tribe") != std::string::npos);
         pt.reset();
         CHECK(!pt.any());
+    }
+    // BUG-1997: LobbyState centralizes ready/rtt/role per player with clean remove_player and reset semantics.
+    {
+        coop_core::LobbyState ls;
+        ls.set_ready(1, true);
+        ls.set_rtt(1, 42);
+        ls.set_role(1, 2);
+        ls.set_ready(2, true);
+        ls.set_rtt(2, 85);
+        CHECK(ls.is_ready(1) && ls.rtt_of(1) == 42 && ls.role_of(1) == 2);
+        CHECK(ls.erase_ready_and_rtt(1) && !ls.is_ready(1) && ls.rtt_of(1) == -1 && ls.role_of(1) == 2);
+        ls.erase_role(1);
+        CHECK(ls.role_of(1) == 0);
+        CHECK(ls.remove_player(2) && !ls.is_ready(2) && ls.rtt_of(2) == -1);
+        ls.set_role(3, 1);
+        ls.set_ready(3, true);
+        ls.dirty = true;
+        ls.last_sent = 12.0;
+        ls.reset(false); // legacy g_role_fix=off preserves roles across reset while clearing ready/rtt
+        CHECK(!ls.is_ready(3) && ls.role_of(3) == 1 && !ls.dirty && ls.last_sent == 0.0);
+        ls.reset(true);
+        CHECK(ls.players.empty() && ls.role_of(3) == 0);
     }
     if (g_fail) {
         printf("core_tests: %d FAILED\n", g_fail);

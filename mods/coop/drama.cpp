@@ -26,7 +26,7 @@
 #include "tribe_rivals.h"
 
 namespace coop_core {
-extern bool g_host_away;
+bool is_host_away();
 }
 
 namespace drama {
@@ -74,7 +74,7 @@ WORLD_STATE("drama.last_events", nullptr, [] {
 
 static bool is_guest() { return S && S->role() == net::Role::Client && S->connected(); }
 static bool is_host() { return S && S->role() == net::Role::Host && S->connected(); }
-static bool host_away() { return coop_core::g_host_away; }
+static bool host_away() { return coop_core::is_host_away(); }
 
 // WP-081-5 (BUG-1566): in Creature Rivals and Tribe Rivals, host-centric Drama Manager relays and
 // Summon Flock ownership must not cross rival boundaries:

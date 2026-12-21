@@ -23,7 +23,7 @@ namespace coop_core {
 bool g_frame_fix = true;
 COOP_FIX_UNSAFE("core.frame", "BUG-0091", g_frame_fix, "core: animations and despawns only touch a puppet the game still lists (coop.framefix)");
 // calls that met a puppet the game no longer lists: dropped (fix on) / made anyway (framefix 0)
-uint32_t g_anims_dropped = 0, g_anims_unlisted = 0, g_despawns_dropped = 0, g_despawns_unlisted = 0;
+PuppetStats g_puppet_stats;
 bool creature_puppet(const modes::Adapter* a)
 {
     return a && (a == modes::for_mode(modes::kCreature) || a == modes::for_mode(modes::kScenario));
@@ -222,7 +222,7 @@ void despawn(Remote& r)
     cocoon::puppet_gone(r.id, r.puppet, r.relook); // WP-K: its cocoon ends with it (a new look: the new body goes in)
     if (r.puppet && r.puppet_adapter) {
         if (creature_puppet(r.puppet_adapter) && !puppet_alive(r)) {
-            (g_frame_fix ? g_despawns_dropped : g_despawns_unlisted)++;
+            (g_frame_fix ? g_puppet_stats.despawns_dropped : g_puppet_stats.despawns_unlisted)++;
             LOG("puppet of %s is gone already (%p): forgotten%s", r.name.c_str(), r.puppet,
                 g_frame_fix ? "" : ", destroyed anyway (framefix 0)");
             if (g_frame_fix)
@@ -245,7 +245,6 @@ void* g_local = nullptr; // entity the local player controls (adapter specific)
 
 std::vector<Stray> g_strays;
 static std::vector<uint32_t> g_stray_serials; // BUG-1714 (CRE-32): parallel object_serial table against pointer-reuse ABA
-uint32_t g_strays_removed = 0;
 SESSION_STATE(
     "puppets.strays", nullptr,
     [] {
@@ -302,7 +301,7 @@ void remove_strays(double now)
             game::species_instance(s.c) == s.species && !game::is_puppet(s.c) && s.c != game::avatar()) {
             LOG("a puppet left over from before (%p, herd %p) removed", s.c, s.herd);
             game::destroy_creature(s.c);
-            g_strays_removed++;
+            g_puppet_stats.strays_removed++;
         }
     }
     g_strays.clear();
@@ -325,7 +324,6 @@ static bool frame_world_now()
     return game::mode_id() == g_mode && !game::leaving_stage();
 }
 
-uint32_t g_local_refused, g_puppet_refused; // coop.cellgone (tests)
 
 void* local_now()
 {
@@ -333,7 +331,7 @@ void* local_now()
         return g_local;
     if (frame_world_now() && g_adapter->local() == g_local)
         return g_local;
-    g_local_refused++;
+    g_puppet_stats.local_refused++;
     return nullptr;
 }
 
@@ -366,7 +364,6 @@ static void* volatile g_pass_avatar;
 void* volatile g_pass_puppets[8];
 static void* volatile g_social_puppets[8];
 volatile bool g_pass_on;
-uint32_t g_pass_pairs, g_pass_hover_skipped, g_pass_seen_own; // tests (coop.status)
 uintptr_t a_AbilityModeCore;
 // BUG-1250 (players' video): in the social stance the partner's creature got the green ring and its name plate under
 // the cursor, so the players thought it could be befriended or taken into the pack; a click on it starts nothing (no
@@ -376,7 +373,6 @@ uintptr_t a_AbilityModeCore;
 static bool g_social_hover_fix = true;
 COOP_FIX("creature.partner_social_hover", "BUG-1250", g_social_hover_fix, "creature: in the social stance a partner's creature gets no green ring or name plate under the cursor (it cannot be befriended)");
 volatile bool g_social_hover_on;
-uint32_t g_social_hover_skipped; // tests (coop.partnerpass)
 static void clear_pass_puppet(void* p)
 {
     if (!p)
@@ -459,7 +455,6 @@ static void* collidable_object(uint8_t* c)
 }
 // tests (BUG-0913 on rel/0.7.13): the pairs of a non-entity collidable (broadphase type 2, a phantom: hkpWorldObject,
 // its userData at +0xC as an entity's) with the avatar or a partner's puppet, which the rule above lets through
-uint32_t g_pass_phantom_pairs, g_pass_phantom_own, g_pass_phantom_partner;
 static void* collidable_phantom(uint8_t* c)
 {
     if (!c)
@@ -478,16 +473,16 @@ uint8_t* SK_THISCALL h_CollEnabled(void* self, uint8_t* out, uint8_t* a, uint8_t
         void* av = g_pass_avatar;
         void *oa = collidable_object(a), *ob = collidable_object(b);
         bool own_a = pass_is(av, oa), own_b = pass_is(av, ob);
-        g_pass_seen_own += own_a || own_b;
+        g_puppet_stats.pass_seen_own += own_a || own_b;
         if (void* pa = !oa ? collidable_phantom(a) : nullptr; pa || (!ob && collidable_phantom(b))) {
             void* ph = pa ? pa : collidable_phantom(b);
             void* other = pa ? ob : oa;
-            g_pass_phantom_pairs++;
-            g_pass_phantom_own += (pass_is(av, ph) && pass_partner(other)) || (pass_partner(ph) && pass_is(av, other));
-            g_pass_phantom_partner += pass_partner(ph) || pass_partner(other);
+            g_puppet_stats.pass_phantom_pairs++;
+            g_puppet_stats.pass_phantom_own += (pass_is(av, ph) && pass_partner(other)) || (pass_partner(ph) && pass_is(av, other));
+            g_puppet_stats.pass_phantom_partner += pass_partner(ph) || pass_partner(other);
         }
         if ((own_a && pass_partner(ob)) || (own_b && pass_partner(oa))) {
-            g_pass_pairs++;
+            g_puppet_stats.pass_pairs++;
             *out = 0;
             return out;
         }
@@ -507,7 +502,7 @@ bool SK_CDECL h_HoverFilter(void** hit)
                             ? skg::vcall<void*>(owner, 0xC / 4, 0x17F243Bu)
                             : nullptr; // the hover filter's own cast
             if (mode == 0 ? social_partner(obj) : pass_partner(obj)) {
-                (mode == 0 ? g_social_hover_skipped : g_pass_hover_skipped)++;
+                (mode == 0 ? g_puppet_stats.social_hover_skipped : g_puppet_stats.pass_hover_skipped)++;
                 return false; // the next object along the ray (the animal behind the partner)
             }
         }
@@ -520,7 +515,7 @@ void* puppet_now(const Remote& r)
     if (!r.puppet)
         return nullptr;
     if (!frame_world_now() || !puppet_alive(r)) {
-        g_puppet_refused++;
+        g_puppet_stats.puppet_refused++;
         return nullptr;
     }
     return r.puppet;
@@ -873,7 +868,6 @@ int c_bodyrec(void*, int argc, const char* const* argv, SkOut* out)
 // the host). Off: every puppet made is told (0.7.11)
 static bool g_appeared_once_fix = true;
 COOP_FIX("notify.appeared_once", "BUG-0923", g_appeared_once_fix, "core: a partner's puppet rebuilt with its new look is not told as 'appeared in the world' again");
-uint32_t g_appeared_told = 0, g_appeared_quiet = 0; // coop.status
 
 struct AppearedState {
     uint32_t world = 0;
@@ -1039,10 +1033,10 @@ void drive_puppet(Remote& r, double now)
             ap.hidden_since = -1.0;
         }
         if (again) {
-            g_appeared_quiet++;
+            g_puppet_stats.appeared_quiet++;
             LOG("puppet of %s reappeared quietly (mode %08X, place %08X)", r.name.c_str(), g_mode, g_world);
         } else {
-            g_appeared_told++;
+            g_puppet_stats.appeared_told++;
             feed(r.name + i18n::tr(" appeared in the world"));
         }
         if (g_mode == modes::kCreature || g_mode == modes::kScenario) // which body the partner got here and why (support trace)
@@ -1484,7 +1478,7 @@ void trace_tick(double now)
              role_str(), g_sess.my_id(), (int)g_sess.players().size(), modes::mode_name(g_mode), trace::hex(g_world).c_str(),
              modes::current_world_name().c_str(), have ? "yes" : "no", st.pos.x, st.pos.y, st.pos.z, st.health,
              st.max_health, g_mode == modes::kCell ? "-" : trace::hex(st.species).c_str(), (unsigned)st.flags,
-             game::avatar() ? game::dna() : -1.f, res.empty() ? "" : " ", res.c_str(), (int)g_host_away,
+             game::avatar() ? game::dna() : -1.f, res.empty() ? "" : " ", res.c_str(), (int)g_wstate.host_away,
              g_vote.active ? "on" : "off", coop_ui::input_lock_now(), trace::hex(g_own_editor_due).c_str());
     if (const char* why = share_wait_reason()) // BUG-0382 (new fields go at the end: monitor.py)
         snprintf(b + strlen(b), sizeof b - strlen(b), " share_wait=%s", why);
@@ -1499,7 +1493,7 @@ void trace_tick(double now)
             continue;
         net::Session::Link lk;
         bool link = g_sess.link_of(id, lk);
-        int rtt = link ? lk.rtt_ms : g_lobby_rtt.count(id) ? g_lobby_rtt[id] : -1;
+        int rtt = link ? lk.rtt_ms : g_lobby.rtt_of(id);
         if (r.buf.empty()) {
             trace::line("trace", "  partner %u '%s': no state yet, rtt=%d", id, r.name.c_str(), rtt);
             continue;
@@ -1577,7 +1571,7 @@ void on_anim(void* creature, uint32_t anim, int block, bool disable_blend, bool 
     void* av = game::avatar();
     if (!av || creature != av)
         return;
-    if (g_anim_log)
+    if (g_diag_ui.anim_log)
         LOG("avatar anim 0x%08X block=%d%s%s", anim, block, disable_blend ? " noblend" : "", to_target ? " (to)" : "");
     net::AnimEvent ev;
     ev.id = g_sess.my_id();
@@ -1591,7 +1585,7 @@ void on_anim(void* creature, uint32_t anim, int block, bool disable_blend, bool 
         ev.write(w);
         g_sess.send_event(net::MSG_ANIM, w);
     }
-    if (g_echo && frame_world_now()) { // loopback test: replay on the echo puppet
+    if (g_diag_ui.echo && frame_world_now()) { // loopback test: replay on the echo puppet
         if (void* echo = creature_puppet_live(200))
             game::play_animation(echo, anim, block, disable_blend);
     }
@@ -1605,19 +1599,18 @@ void on_anim(void* creature, uint32_t anim, int block, bool disable_blend, bool 
 // not sent (0.7.15).
 static bool g_avatar_bhv_fix = true;
 COOP_FIX("creature.avatar_bhv_anims", "BUG-1253", g_avatar_bhv_fix, "creature: what a player's creature does by itself after a click (eating a body, ...) is shown on the partner's screen");
-uint32_t g_own_bhv_anims = 0, g_bhv_anims_played = 0; // tests (coop.status / coop.track)
 void on_own_behaviour_anim(void* creature, uint32_t anim, int a, int b)
 {
     if (!g_avatar_bhv_fix || !creature || creature != game::avatar() || !game::in_creature_or_scenario())
         return;
-    if (g_anim_log)
+    if (g_diag_ui.anim_log)
         LOG("avatar behaviour anim 0x%08X a=%d b=%d", anim, a, b);
     net::AnimEvent ev;
     ev.id = g_sess.my_id();
     ev.anim = anim;
     ev.block = b;
     ev.flags = 4 | ((a & 0xFF) ? 8 : 0);
-    g_own_bhv_anims++;
+    g_puppet_stats.own_bhv_anims++;
     g_own_anims++;
     g_own_anim_last = anim;
     if (g_sess.connected()) {
@@ -1627,21 +1620,19 @@ void on_own_behaviour_anim(void* creature, uint32_t anim, int a, int b)
     }
 }
 
-uint32_t g_anims_rx = 0, g_anims_played = 0;
 uint32_t g_anims_cocooned = 0; // WP-K: a partner's animations not played while its puppet is in the cocoon
 
 static bool g_anim_creature_only_fix = true;
 COOP_FIX("core.anim_creature_only", "BUG-0796", g_anim_creature_only_fix, "creature: a partner's animation is never played on its cell or its Tribe marker around a stage switch (the game read a creature's animation data there)");
-uint32_t g_anims_not_creature = 0;
 void on_remote_anim(const net::AnimEvent& ev)
 {
-    g_anims_rx++;
+    g_puppet_stats.anims_rx++;
     const bool to_target = (ev.flags & 2) != 0;
-    if (g_anim_log)
+    if (g_diag_ui.anim_log)
         LOG("remote %u anim 0x%08X%s", ev.id, ev.anim, to_target ? " (to)" : "");
     // VIS-22: reject animations arriving between frames during a mode/world teardown or stage leave
     if (g_frame_fix && !frame_world_now()) {
-        g_anims_dropped++;
+        g_puppet_stats.anims_dropped++;
         return;
     }
     auto it = g_remotes.find(ev.id);
@@ -1650,7 +1641,7 @@ void on_remote_anim(const net::AnimEvent& ev)
     // Do not read the destroyed byte through a raw pointer. The creature list check below
     // verifies both liveness and type before the serial or animation data is read.
     if (g_frame_fix && it->second.puppet_world != g_world) {
-        g_anims_dropped++;
+        g_puppet_stats.anims_dropped++;
         return;
     }
     // BUG-0796: a partner's animation is a creature's (cCreatureBase::PlayAnimation reads the animated creature at
@@ -1658,15 +1649,15 @@ void on_remote_anim(const net::AnimEvent& ev)
     // 40 bytes), and the reliable MSG_ANIM still comes. Dropped unless the puppet is a live Creature one.
     // Old (`coop.fix core.anim_creature_only off`): only a creature puppet was checked, any other one was played on.
     if (g_anim_creature_only_fix && !creature_puppet(it->second.puppet_adapter)) {
-        g_anims_not_creature++;
+        g_puppet_stats.anims_not_creature++;
         return;
     }
     if (creature_puppet(it->second.puppet_adapter) && !puppet_alive(it->second)) {
         if (g_frame_fix) { // freed by a teardown the mod has not seen yet (BUG-0091)
-            g_anims_dropped++;
+            g_puppet_stats.anims_dropped++;
             return;
         }
-        g_anims_unlisted++;
+        g_puppet_stats.anims_unlisted++;
     }
     if (cocoon::active(ev.id)) { // WP-K (BUG-1303): in the cocoon its pose is the cocoon's until it comes out
         g_anims_cocooned++;
@@ -1677,7 +1668,7 @@ void on_remote_anim(const net::AnimEvent& ev)
             static constexpr float kCreatureAnimMaxDist = 120.0f; // m: skip far Creature partner animations (planet-wide mating call)
             float d = net::dist(game::position(av), game::position(it->second.puppet));
             if (d > kCreatureAnimMaxDist) {
-                if (g_anim_log)
+                if (g_diag_ui.anim_log)
                     LOG("remote %u anim 0x%08X skipped (%.1f m away)", ev.id, ev.anim, d);
                 return;
             }
@@ -1685,7 +1676,7 @@ void on_remote_anim(const net::AnimEvent& ev)
     }
     if (ev.flags & 4) { // BUG-1253: the partner's behaviour play, the same call (CreaturePlayAnim(anim, a, b))
         game::play_behaviour_anim(it->second.puppet, ev.anim, 0, (ev.flags & 8) ? 1 : 0, ev.block);
-        g_bhv_anims_played++;
+        g_puppet_stats.bhv_anims_played++;
     } else if (to_target) {
         // VIS-22: PlayAnimationTo (targeted animation) - align puppet immediately to the partner's latest
         // facing direction so targeted attacks/socials face the target without interpolation lag, then
@@ -1700,7 +1691,7 @@ void on_remote_anim(const net::AnimEvent& ev)
     } else {
         game::play_animation(it->second.puppet, ev.anim, ev.block, ev.flags & 1);
     }
-    g_anims_played++;
+    g_puppet_stats.anims_played++;
     it->second.anims++;
     it->second.anim_last = ev.anim;
 }

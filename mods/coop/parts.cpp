@@ -21,8 +21,8 @@
 #include "sporekit_game.hpp"
 
 namespace coop_core {
-extern bool g_host_away;
-extern uint32_t g_stage_world;
+bool is_host_away();
+uint32_t current_stage_world();
 } // namespace coop_core
 
 namespace parts {
@@ -310,7 +310,7 @@ static void guest_tick(double now)
     }
     std::vector<Key> extra; // found here, not in the host's set yet: sent until the host's set has them
     // BUG-1772 (EARLY-09): pause sending and retry increments while Host is away (e.g. in Creature Editor)
-    if (coop_core::g_host_away || now - g_last_found_tx < kResend)
+    if (coop_core::is_host_away() || now - g_last_found_tx < kResend)
         return;
     for (auto& k : mine)
         if (!g_host_set.count(k) && g_found_tries[k] < kMaxTries)
@@ -591,7 +591,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         const uint32_t m = game::mode_id();
         const bool ok_mode = (m == modes::kCreature) || (m == modes::kEditor) || (m == modes::kEdit);
         const uint32_t cur_world = C.world ? C.world() : 0;
-        const uint32_t stage_world = coop_core::g_stage_world;
+        const uint32_t stage_world = coop_core::current_stage_world();
         const bool world_ok = (world != 0) && ((cur_world != 0 && world == cur_world) ||
                                                (stage_world != 0 && world == stage_world));
         if (!ok_mode || !world_ok) {
