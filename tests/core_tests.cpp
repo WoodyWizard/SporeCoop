@@ -17,6 +17,7 @@
 #include "busy_model.h"
 #include "call_guard.h"
 #include "captain_logic.h"
+#include "diag_perf.h"
 #include "lifecycle.h"
 #include "mirror_registry.h"
 #include "net/snapshot_rx.h"
@@ -1639,6 +1640,52 @@ int main()
         links.put({&s_pool[0], s_pool[0].serial, kCit}, {&s_pool[16], s_pool[16].serial, kTr}, epoch);
         links.on_world_destroy();
         CHECK(links.size() == 0);
+    }
+    // BUG-1996: Lossless full-minute frame histogram (120/240 FPS spike capture past frame 6000) & per-phase timing.
+    {
+        using namespace diag_perf;
+        // Reproduce audit scenario: 7,200 measurements (120 FPS for 1 min) with a 55.0 ms spike after frame 6,000.
+        MsHistogram h;
+        for (int i = 0; i < 7200; i++)
+            h.record(i == 6500 ? 55.0 : 1.5);
+        Summary s = h.summarize();
+        CHECK(s.count == 7200u);
+        CHECK(std::fabs(s.max_ms - 55.0) < 0.001);
+        CHECK(s.over50 == 1u && s.over200 == 0u);
+        CHECK(s.p50_ms >= 1.4 && s.p50_ms <= 1.6);
+        CHECK(s.p99_ms >= 1.4 && s.p99_ms <= 1.6);
+
+        // 240 FPS (14,400 frames) with late 250.5 ms hitch + 2% 22 ms frames -> exact max & accurate P99.
+        h.reset();
+        for (int i = 0; i < 14400; i++) {
+            double v = (i == 14200) ? 250.5 : ((i % 50 == 0) ? 22.0 : 4.16);
+            h.record(v);
+        }
+        Summary s2 = h.summarize();
+        CHECK(s2.count == 14400u);
+        CHECK(std::fabs(s2.max_ms - 250.5) < 0.001);
+        CHECK(s2.over50 == 1u && s2.over200 == 1u);
+        CHECK(s2.p50_ms >= 4.0 && s2.p50_ms <= 4.3);
+        CHECK(s2.p99_ms >= 21.0 && s2.p99_ms <= 23.0);
+
+        // Per-phase on_frame() breakdown table & log formatting.
+        PhaseTracker pt;
+        for (int i = 0; i < 200; i++) {
+            pt.record(Phase::Networking, i == 199 ? 1.2 : 0.12);
+            pt.record(Phase::NPC, i == 199 ? 4.5 : 0.42);
+            pt.record(Phase::Tribe, i == 199 ? 3.1 : 0.31);
+            pt.record(Phase::UI, i == 199 ? 0.8 : 0.10);
+        }
+        CHECK(pt.any());
+        Summary sn = pt.summary(Phase::Networking);
+        CHECK(sn.count == 200u && std::fabs(sn.max_ms - 1.2) < 0.001 && sn.avg_ms > 0.1 && sn.avg_ms < 0.2);
+        std::string line = pt.format_log_line();
+        std::string tbl = pt.format_table();
+        CHECK(line.find("net ") != std::string::npos && line.find("npc ") != std::string::npos &&
+              line.find("tribe ") != std::string::npos && line.find("ui ") != std::string::npos);
+        CHECK(tbl.find("Networking") != std::string::npos && tbl.find("Tribe") != std::string::npos);
+        pt.reset();
+        CHECK(!pt.any());
     }
     if (g_fail) {
         printf("core_tests: %d FAILED\n", g_fail);

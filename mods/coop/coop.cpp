@@ -1178,7 +1178,10 @@ static void frame_world_ticks(double now)
     world::slot_tick(g_sess.role() == net::Role::Client); // BUG-1434
     copy_notice_tick();                                     // BUG-1434
     savestrip::tick();
-    npc::tick(now);
+    {
+        support::PhaseScope sc(H, diag_perf::Phase::NPC);
+        npc::tick(now);
+    }
     player_rules::tick(now); // BUG-0558: the host's UFO on the guests
     nest::tick(now); // BUG-0384
     fields::tick(now); // BUG-0419 G2 (after the modules that make the mirrors)
@@ -1187,7 +1190,10 @@ static void frame_world_ticks(double now)
     realign::tick(now); // W2: the whole planet after transitions (BUG-0564)
     parts::tick(now); // BUG-0401
     effects::tick(now); // BUG-0451: sends the queued effects on the main thread
-    social::tick(now);
+    {
+        support::PhaseScope sc(H, diag_perf::Phase::Social);
+        social::tick(now);
+    }
     creature_rivals::tick(now); // WP-R3 (BUG-1547): Creature Rivals nests, per-player species tables, race & draft
     evo_key_tick(now);
     creature_hp::tick();
@@ -1356,7 +1362,10 @@ static void frame_stage_ticks(double now)
     own_progress::tick(now); // WP-P1 / P2 of 0.7.17 (BUG-1469): own progress (all.shared_dna 2)
     dna_spend_tick(now); // BUG-0466
     dna_notices_tick(now);
-    tribe::tick(now);
+    {
+        support::PhaseScope sc(H, diag_perf::Phase::Tribe);
+        tribe::tick(now);
+    }
     bool walk_done = !gamefixes::leave_walk_armed();
     if (!walk_done)
         tribe::for_each_owned([](void* c, uint8_t, void* done) { // BUG-0310 tests (coop.leavewalk)
@@ -1364,12 +1373,18 @@ static void frame_stage_ticks(double now)
                 *(bool*)done = gamefixes::leave_walk_tick(c);
         }, &walk_done);
     cellsync::tick(now);
-    civ::tick(now);
-    civ_wallet::tick(now); // BUG-1468: every player's own Civ money (civ.own_money)
-    civ::planner_probe_tick(); // BUG-0682 tests (off unless `coop.civ planner_probe on`)
-    squadron::tick(now);
-    autoupdate::tick();
-    spacecoop::tick(now);
+    {
+        support::PhaseScope sc(H, diag_perf::Phase::Civ);
+        civ::tick(now);
+        civ_wallet::tick(now); // BUG-1468: every player's own Civ money (civ.own_money)
+        civ::planner_probe_tick(); // BUG-0682 tests (off unless `coop.civ planner_probe on`)
+    }
+    {
+        support::PhaseScope sc(H, diag_perf::Phase::Space);
+        squadron::tick(now);
+        autoupdate::tick();
+        spacecoop::tick(now);
+    }
     if (g_sess.connected() && g_mode == modes::kCreature)
         teamplay::tick(game::avatar(), now);
     revive::tick(now); // WP-R1 of 0.7.17 (BUG-1472): a downed creature, its revive, the party wipe
@@ -1449,15 +1464,39 @@ void on_frame(void*, int, void*)
     modes::CellScope cell_scope; // BUG-0271: no game code runs in here, the pool check holds for it
     game::LiveScope live_scope;  // BUG-0426: the object list of this frame (game::listed) holds in here
     double now = H->time_seconds();
-    frame_observe(now);
-    frame_receive(now);
-    frame_votes_and_ui(now);
-    frame_world_ticks(now);
-    frame_send_totals(now);
-    frame_local_update(now);
-    frame_stage_ticks(now);
-    frame_send_state(now);
-    frame_drive(now);
+    {
+        support::PhaseScope sc(H, diag_perf::Phase::World);
+        frame_observe(now);
+    }
+    {
+        support::PhaseScope sc(H, diag_perf::Phase::Networking);
+        frame_receive(now);
+    }
+    {
+        support::PhaseScope sc(H, diag_perf::Phase::UI);
+        frame_votes_and_ui(now);
+    }
+    {
+        support::PhaseScope sc(H, diag_perf::Phase::World);
+        frame_world_ticks(now);
+    }
+    {
+        support::PhaseScope sc(H, diag_perf::Phase::Networking);
+        frame_send_totals(now);
+    }
+    {
+        support::PhaseScope sc(H, diag_perf::Phase::World);
+        frame_local_update(now);
+        frame_stage_ticks(now);
+    }
+    {
+        support::PhaseScope sc(H, diag_perf::Phase::Networking);
+        frame_send_state(now);
+    }
+    {
+        support::PhaseScope sc(H, diag_perf::Phase::World);
+        frame_drive(now);
+    }
     support::record_mod_frame_ms((H->time_seconds() - now) * 1000.0);
 }
 

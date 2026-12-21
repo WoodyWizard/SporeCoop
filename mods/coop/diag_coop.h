@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "diag_perf.h"
 #include "net/session.h"
 #include "sporekit.h"
 #include "syncdbg.h"
@@ -76,6 +77,18 @@ struct Probe {
 void init(const SkHost* host, SkMod* mod, const Probe& probe);
 void tick(double now); // every frame (first thing of the frame)
 void record_mod_frame_ms(double ms); // end of on_frame: total mod tick duration (ms) for perf_ft histogram
+void record_phase_ms(diag_perf::Phase phase, double ms); // per-phase on_frame() duration (ms) (BUG-1996)
+struct PhaseScope {
+    const SkHost* host;
+    diag_perf::Phase phase;
+    double t0;
+    PhaseScope(const SkHost* h, diag_perf::Phase p) : host(h), phase(p), t0(h ? h->time_seconds() : 0.0) {}
+    ~PhaseScope()
+    {
+        if (host)
+            record_phase_ms(phase, (host->time_seconds() - t0) * 1000.0);
+    }
+};
 void on_unload();
 
 // MSG_DIAG from player `from` (host: a guest, guest: the host)

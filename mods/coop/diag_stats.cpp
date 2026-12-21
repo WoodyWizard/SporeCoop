@@ -43,30 +43,14 @@ static double g_sec_start = -1, g_min_start = -1;
 static int g_sec_frames = 0, g_min_frames = 0;
 static double g_min_fps_min = 1e9, g_frame_max = 0;
 static int g_hitches_min = 0, g_hitch_lines_min = 0;
-// Per-minute frame-time & mod_tick percentile histogram (perf_ft:)
-static constexpr size_t kFtCap = 6000;
-static std::vector<float> g_ft_ms;
-static std::vector<float> g_mod_ms;
-static int g_ft_over50 = 0, g_ft_over200 = 0;
+// Per-minute lossless frame-time, mod_tick, and per-phase histograms (BUG-1996):
+// zero frame cap (100% coverage at 60/120/144/240+ FPS), exact unconditional absolute max, single-pass percentiles.
+static diag_perf::MsHistogram g_ft_hist;
+static diag_perf::MsHistogram g_mod_hist;
+static diag_perf::PhaseTracker g_phase_hist;
 
-static float percentile_ms(std::vector<float>& v, double q)
-{
-    if (v.empty())
-        return 0.f;
-    std::sort(v.begin(), v.end());
-    size_t idx = (size_t)(q * (double)(v.size() - 1));
-    if (idx >= v.size())
-        idx = v.size() - 1;
-    return v[idx];
-}
-
-void record_mod_frame_ms(double ms)
-{
-    if (ms < 0.0 || ms > 60000.0)
-        return;
-    if (g_mod_ms.size() < kFtCap)
-        g_mod_ms.push_back((float)ms);
-}
+void record_mod_frame_ms(double ms) { g_mod_hist.record(ms); }
+void record_phase_ms(diag_perf::Phase phase, double ms) { g_phase_hist.record(phase, ms); }
 
 // BUG-1529 (the tearing report, out/research/dc-report-tearing-20261116.md): Spore stops drawing and pauses itself while
 // its window is minimized or not in the foreground (an Alt+Tab, an overlay, Explorer over a full-screen game); every such
@@ -136,13 +120,7 @@ static void perf_frame(double now)
                      (int)(dt * 1000), g_P.activity ? g_P.activity().c_str() : "?");
         } else {
             g_frame_max = std::max(g_frame_max, dt);
-            float dt_ms = (float)(dt * 1000.0);
-            if (g_ft_ms.size() < kFtCap)
-                g_ft_ms.push_back(dt_ms);
-            if (dt_ms > 50.f)
-                g_ft_over50++;
-            if (dt_ms > 200.f)
-                g_ft_over200++;
+            g_ft_hist.record(dt * 1000.0);
             if (dt > kHitch) {
                 g_hitches_min++;
                 if (g_detail >= 1 && g_hitch_lines_min++ < 8) // the rest only counted in the minute's line
@@ -640,24 +618,19 @@ void stats_tick(double now)
                      "free, largest free block %d MB | %s",
                      avg, fps, (int)(g_frame_max * 1000), g_hitches_min, fr, (int)g_mem_total_mb, bl,
                      g_P.activity ? g_P.activity().c_str() : "?");
-            if (g_detail >= 1 && !g_ft_ms.empty()) {
-                float p50 = percentile_ms(g_ft_ms, 0.50);
-                float p95 = percentile_ms(g_ft_ms, 0.95);
-                float p99 = percentile_ms(g_ft_ms, 0.99);
-                float fmax = g_ft_ms.back();
-                double msum = 0.0;
-                for (float v : g_mod_ms)
-                    msum += v;
-                double mavg = g_mod_ms.empty() ? 0.0 : msum / (double)g_mod_ms.size();
-                float mp99 = percentile_ms(g_mod_ms, 0.99);
-                float mmax = g_mod_ms.empty() ? 0.f : g_mod_ms.back();
-                SLOG("perf_ft: p50 %.1f p95 %.1f p99 %.1f max %.1f ms (>50ms %d >200ms %d) | mod_tick avg %.2f p99 %.2f "
-                     "max %.2f ms (n=%d)",
-                     p50, p95, p99, fmax, g_ft_over50, g_ft_over200, mavg, mp99, mmax, (int)g_ft_ms.size());
+            if (g_detail >= 1 && !g_ft_hist.empty()) {
+                diag_perf::Summary fs = g_ft_hist.summarize();
+                diag_perf::Summary ms = g_mod_hist.summarize();
+                SLOG("perf_ft: p50 %.1f p95 %.1f p99 %.1f max %.1f ms (>50ms %u >200ms %u) | mod_tick avg %.2f p99 %.2f "
+                     "max %.2f ms (n=%llu)",
+                     fs.p50_ms, fs.p95_ms, fs.p99_ms, fs.max_ms, fs.over50, fs.over200, ms.avg_ms, ms.p99_ms,
+                     ms.max_ms, (unsigned long long)fs.count);
+                if (g_phase_hist.any())
+                    SLOG("perf_phases: %s ms", g_phase_hist.format_log_line().c_str());
             }
-            g_ft_ms.clear();
-            g_mod_ms.clear();
-            g_ft_over50 = g_ft_over200 = 0;
+            g_ft_hist.reset();
+            g_mod_hist.reset();
+            g_phase_hist.reset();
             if (g_detail >= 1 && g_pauses_min) // BUG-1529 (a line of its own: tools/loggates.py parses the one above)
                 SLOG("perf: pauses %d this minute (window minimized / unfocused: the game's own pause, not in min fps "
                      "and the longest frame)", g_pauses_min);
@@ -697,6 +670,8 @@ std::string stats_status()
              (int)g_mem_total_mb, (int)g_mem_block_mb, (int)g_mem_regions, g_mem_walk_us / 1000.0,
              g_cost_frames ? g_cost_sum / g_cost_frames * 1000 : 0.0, (unsigned long long)g_cost_frames, g_cost_max * 1000);
     std::string s = b;
+    if (g_phase_hist.any())
+        s += g_phase_hist.format_table();
     s += env_status();
     for (auto& [id, n] : g_net) {
         snprintf(b, sizeof b, "net: player %u rtt %d ms, usual %.0f, max loss %.1f%%, silent %u ms\n", id, n.last_rtt,
@@ -879,6 +854,17 @@ std::string command(const std::vector<std::string>& a)
 {
     if (a.size() >= 1 && a[0] == "sync")
         return sync_command(a);
+    if (a.size() >= 1 && a[0] == "perf") {
+        diag_perf::Summary fs = g_ft_hist.summarize();
+        diag_perf::Summary ms = g_mod_hist.summarize();
+        char b[256];
+        snprintf(b, sizeof b,
+                 "frame_ms (n=%llu): avg %.2f p50 %.1f p95 %.1f p99 %.1f max %.1f (>50ms %u >200ms %u)\n"
+                 "mod_tick (n=%llu): avg %.2f p99 %.2f max %.2f ms\n",
+                 (unsigned long long)fs.count, fs.avg_ms, fs.p50_ms, fs.p95_ms, fs.p99_ms, fs.max_ms, fs.over50,
+                 fs.over200, (unsigned long long)ms.count, ms.avg_ms, ms.p99_ms, ms.max_ms);
+        return std::string(b) + g_phase_hist.format_table();
+    }
     if (a.size() >= 1 && a[0] == "summary")
         return summary_line("asked") + "\n";
     if (a.size() >= 1 && a[0] == "summarysub") { // tests (BUG-1011): the summary file into mods\logs\<folder> (- = none)
