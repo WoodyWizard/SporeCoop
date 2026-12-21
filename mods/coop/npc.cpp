@@ -1342,7 +1342,8 @@ static void SK_STDCALL h_PosseRelay(uint32_t lo, uint32_t hi)
                 px_obj = (uint8_t*)tgt - game::kCombatOff;
             }
             if (pid != 0xFFFF && px_obj && game::creature_listed(px_obj) && !game::is_dead(px_obj) &&
-                !guest_pack_member(pid, px_obj) && net::dist(game::position(av), game::position(px_obj)) <= 16.0f) {
+                !guest_pack_member(pid, px_obj) && !proxy_in_host_pack(px_obj) &&
+                net::dist(game::position(av), game::position(px_obj)) <= 24.0f) {
                 social::send_pre_engage(pid);
             }
         }
@@ -1826,6 +1827,8 @@ static void* ai_target(void* c)
                 g_ai_target[c] = cur;
                 return cur;
             }
+            if (game::has_bt_node(c, 0x02D852E6u))
+                game::exit_bt(c); // BUG-1985: exit BT_Attack before pausing AI
             game::stop(c);
             g_ai_target.erase(c);
             return game::ai_skip_sentinel();
@@ -1867,6 +1870,8 @@ static void* ai_target(void* c)
                     }
                 }
             }
+            if (game::has_bt_node(c, 0x02D852E6u))
+                game::exit_bt(c); // BUG-1985: exit BT_Attack before pausing AI
             game::stop(c);
             g_ai_target.erase(c);
             return game::ai_skip_sentinel(); // BUG-1845: hold position instead of falling back to Host mpAvatar

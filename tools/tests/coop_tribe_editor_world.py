@@ -135,16 +135,20 @@ def main():
     hg, outg = herds(guest)
     print('  host after the share:', out2)
     print('  guest after the share:', outg)
-    ck(num(h2, 'live_epics', 99) == base,
-       'the host\'s game has no co-op epic left: it left before the share save (BUG-0121 guard ran)')
-    # (printed only: the guest's game lists no live epic even for the planet's own one, 0 before and after)
+    # BUG-1988: share save strips g_epic in-place from the shared .spo (saved_out > 0) while keeping g_epic live on Host!
+    ck(num(h2, 'live_epics', 0) == base + 1 and num(h2, 'saved_out', 0) > num(h1, 'saved_out', 0) and
+       h2.get('tracked') == h1.get('tracked'),
+       'the host keeps the live co-op epic across the share save while stripping it in-place from the .spo (BUG-1988)')
 
-    # 4. the session end: nothing of ours stays
+    # 4. the session end: nothing of ours stays (proves both host and guest's loaded .spo have no untracked co-op epic)
     print('  ', host.call('coop.leave')['out'].strip())
     time.sleep(3)
     h3, out3 = herds(host)
+    hg3, outg3 = herds(guest)
     print('  host after its leave:', out3)
+    print('  guest after leave:', outg3)
     ck(num(h3, 'live_epics', 99) == base, 'no co-op epic left after the session')
+    ck(num(hg3, 'live_epics', 99) <= base, 'the guest world loaded from the shared save contains no untracked co-op epic')
     ck.faults(host=host, guest=guest)
     return ck.result()
 

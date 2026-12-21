@@ -595,6 +595,16 @@ static void SK_THISCALL h_CitizenTeardown(void* c)
             // the tree's terminate (0xC0D500 -> 0xBC8850) runs the exits unless the stack's first word (ai+0x1D0) is
             // -1, its "no tree running" mark; it then fills the 0x418-byte stack with 0xFF itself
             if (ai && skg::readable(ai, 0x620) && *(int*)(ai + 0x1D0) != -1) {
+                // BUG-1985: Skipping BT_Fight (0x05218BB3) exit bypassed TribeTheme_Stop(mgr, slot), leaking
+                // Tribal combat music on Host and Guests forever. Stop any active BT_Fight theme slot first.
+                for (int k = 0; k < 6; ++k) {
+                    uint8_t* frame = ai + 0x1E0 + k * 0xAC;
+                    if (*(uint32_t*)(frame + 0x00) == 0x05218BB3u) {
+                        int slot = *(int*)(frame + 0x2C + 0x0C);
+                        if (slot > 0 && slot < 24)
+                            stop_theme_slot(slot);
+                    }
+                }
                 if (g_teardown_bt_emptied++ < 8) {
                     auto lt = g_left_tribe.find(c);
                     H->log(M, SK_WARN, "tribe: citizen %p torn down with no tribe in node %08X (depth %d): its tree's exits "
@@ -617,7 +627,7 @@ static TribeIsPlayerOwned_t o_TribeIsPlayerOwned = nullptr;
 static TribeIsPlayerOwned_t o_ToolIsPlayerOwned = nullptr;
 static TribeIsPlayerOwned_t o_FoodMatIsPlayerOwned = nullptr;
 static void* g_spoof_player_tribe = nullptr;
-static void* g_bt_current_tribe = nullptr;
+void* g_bt_current_tribe = nullptr;
 
 // BUG-1700: RAII + lend-ledger (game::swap_open) guard for tribe spoof pointers so neither C++
 // exceptions nor Win32 SEH unwinds inside native calls can leave spoof globals stuck.
@@ -1562,18 +1572,23 @@ COOP_FIX("tribe.foreign_note", "BUG-1087", g_foreign_note_fix,
          "tribe: a click on another player's member (or its roster card) says whose member it is");
 static uint32_t g_foreign_clicks, g_foreign_told; // refused selections / notes shown (coop.status)
 static uint8_t g_foreign_owner = 0xFF;            // the owner of the last refused member, not yet told
-static unsigned g_foreign_n;                       // refused members since the last note
+static unsigned g_foreign_n;                      // refused members since the last note
+static unsigned g_own_sel_n;                      // BUG-1987: own members selected in the same tick/bulk select
 static double g_foreign_told_at = -100;
 static void foreign_note_tick(double now)
 {
-    if (!g_foreign_n)
+    if (!g_foreign_n && !g_own_sel_n)
         return;
-    if (!g_foreign_note_fix || !C.sess || !C.feed) {
+    // BUG-1987: Bulk selections that include own members (Select Entire Tribe, row header, mixed marquee)
+    // select own members silently instead of spamming the foreign-ownership toast.
+    if (!tribe_logic::should_notify_foreign_selection(g_foreign_note_fix, g_own_sel_n, g_foreign_n) || !C.sess || !C.feed) {
         g_foreign_n = 0;
+        g_own_sel_n = 0;
         return;
     }
     if (now - g_foreign_told_at < 5.0) { // (the refusals of the same click spree)
         g_foreign_n = 0;
+        g_own_sel_n = 0;
         return;
     }
     if (g_foreign_owner < 0xFE) {
@@ -1591,6 +1606,7 @@ static void foreign_note_tick(double now)
     g_foreign_told++;
     g_foreign_told_at = now;
     g_foreign_n = 0;
+    g_own_sel_n = 0;
 }
 
 // BUG-1854: Shared Chieftain fallback when total living tribe members < players.size() and local player has 0 living members.
@@ -1650,15 +1666,95 @@ static int SK_THISCALL h_SetSelected(void* spatial, int sel)
         if (owner != 0xFF && owner != me) {
             if (can_share_chieftain(me, owner)) {
                 note_shared_chieftain();
+                g_own_sel_n++;
             } else {
                 sel = 0;
                 g_foreign_clicks++;
                 g_foreign_owner = owner;
                 g_foreign_n++;
             }
+        } else if (owner == me) {
+            g_own_sel_n++;
         }
     }
     return o_SetSelected(spatial, sel);
+}
+
+// BUG-1987: Fix right-side Tribe roster UI visual desync and "Select Entire Tribe" toggle in Tribe Together.
+// Layer 2: cTribeRosterUI::SyncCitizenCard (0x00CCB270) short-circuits when cached entry+0x18 == 0 == IsSelected(),
+// leaving a partner's roster card visually glowing (card+0x94 == 2) after h_SetSelected refused selection.
+// Layer 3: cTribeRosterUI::HandleMessage (0x00CCB5A0) on 0x061ED580 ("Select Entire Tribe") cleanly selects or
+// deselects ONLY the local player's living adult villagers with zero foreign-card flash and zero error toast.
+static bool g_roster_sel_fix = true;
+COOP_FIX("tribe.roster_select_own", "BUG-1987", g_roster_sel_fix,
+         "tribe: Select Entire Tribe toggles only own villagers and keeps partner roster cards visually deselected");
+static uintptr_t a_TribeRosterPostCard = 0;
+static uintptr_t a_TerrainCursorGet_sel = 0;
+using TribeRosterSyncCard_t = void(SK_THISCALL*)(void*, void*);
+static TribeRosterSyncCard_t o_TribeRosterSyncCard = nullptr;
+static void SK_THISCALL h_TribeRosterSyncCard(void* roster, void* citizen)
+{
+    o_TribeRosterSyncCard(roster, citizen);
+    if (!g_roster_sel_fix || !a_TribeRosterPostCard || !roster || !citizen || !active() || tribe_rivals::active())
+        return;
+    if (!is_citizen(citizen))
+        return;
+    uint8_t me = C.sess->my_id();
+    uint8_t owner = owner_of(citizen);
+    if (owner != 0xFF && owner != me && !can_share_chieftain(me, owner) && F<uint8_t>(citizen, kSelectedOff) == 0)
+        thiscall<void>(a_TribeRosterPostCard, roster, citizen, 0);
+}
+
+using TribeRosterHandleMsg_t = int(SK_THISCALL*)(void*, uint32_t, void*);
+static TribeRosterHandleMsg_t o_TribeRosterHandleMsg = nullptr;
+static int SK_THISCALL h_TribeRosterHandleMsg(void* self_plus_38, uint32_t msg_id, void* msg)
+{
+    if (g_roster_sel_fix && msg_id == 0x061ED580u && self_plus_38 && active() && !tribe_rivals::active() &&
+        o_TribeRosterSyncCard && a_TribeRosterPostCard) {
+        void* pt = player_tribe();
+        if (pt) {
+            void* roster = (uint8_t*)self_plus_38 - 0x38;
+            uint8_t me = C.sess->my_id();
+            std::vector<void*> own_adults, foreign_all;
+            for (void* m : members(pt)) {
+                if (!m || game::is_dead(m) || g_detached.count(m))
+                    continue;
+                uint8_t o = owner_of(m);
+                bool can_sel = (o == me) || (o != 0xFF && can_share_chieftain(me, o));
+                if (can_sel) {
+                    if (F<int>(m, kAgeOff) != 0) // rows 0..4 (0x00CC9374 skips row 5 = babies)
+                        own_adults.push_back(m);
+                } else if (o != 0xFF) {
+                    foreign_all.push_back(m);
+                }
+            }
+            bool all_sel = !own_adults.empty();
+            for (void* m : own_adults) {
+                if (F<uint8_t>(m, kSelectedOff) == 0) {
+                    all_sel = false;
+                    break;
+                }
+            }
+            int target_sel = all_sel ? 0 : 1;
+            for (void* m : own_adults) {
+                vcall<int>((uint8_t*)m + 0xC0, 0x54 / 4, target_sel);
+                o_TribeRosterSyncCard(roster, m);
+            }
+            for (void* fm : foreign_all) {
+                if (F<uint8_t>(fm, kSelectedOff) != 0)
+                    vcall<int>((uint8_t*)fm + 0xC0, 0x54 / 4, 0);
+                thiscall<void>(a_TribeRosterPostCard, roster, fm, 0);
+            }
+            if (a_TerrainCursorGet_sel) {
+                if (void* tc = skg::cdecl_call<void*>(a_TerrainCursorGet_sel)) {
+                    vcall<void>(tc, 0x74 / 4);
+                    vcall<void>(tc, 0xC8 / 4);
+                }
+            }
+            return 1;
+        }
+    }
+    return o_TribeRosterHandleMsg(self_plus_38, msg_id, msg);
 }
 
 // BUG-1856: Normalize raw DoActionGeneric target pointers (cSpatialObject* or cHitSphere 0x02E72CAE)
@@ -1775,6 +1871,11 @@ static int SK_THISCALL h_DoActionForObjects(void* self, void* vec, int action, v
                 void* ut = unwrap_target_obj(target);
                 if (ut && ut != target && is_citizen(ut))
                     target = ut;
+            }
+            if (action == 26 && target && !tribe_rivals::active()) {
+                // BUG-1986: Merge Host's Action 26 into an existing active Together SocialSession on the same enemy tribe.
+                if (void* merged = find_together_social_merge_target(target))
+                    target = merged;
             }
             char lb[96];
             snprintf(lb, sizeof lb, "action=%d n=%d obj=%p noun=%X", action,
@@ -3432,6 +3533,12 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     if (uintptr_t a = H->sym("SporeCoop::Totem_AddSegment")) // BUG-1882
         H->hook_create(M, (void*)a, (void*)h_AddSegment, (void**)&o_AddSegment);
     H->hook_create(M, (void*)a_SetSelected, (void*)h_SetSelected, (void**)&o_SetSelected);
+    a_TribeRosterPostCard = H->sym("SporeCoop::TribeRoster_PostCardState"); // BUG-1987
+    a_TerrainCursorGet_sel = H->sym("SporeCoop::TerrainCursor_Get");
+    if (uintptr_t a = H->sym("SporeCoop::TribeRoster_SyncCitizenCard")) // BUG-1987
+        H->hook_create(M, (void*)a, (void*)h_TribeRosterSyncCard, (void**)&o_TribeRosterSyncCard);
+    if (uintptr_t a = H->sym("SporeCoop::TribeRoster_HandleMessage")) // BUG-1987
+        H->hook_create(M, (void*)a, (void*)h_TribeRosterHandleMsg, (void**)&o_TribeRosterHandleMsg);
     H->hook_create(M, (void*)a_DoActionForObjects, (void*)h_DoActionForObjects, (void**)&o_DoActionForObjects);
     H->hook_create(M, (void*)a_WalkSelected, (void*)h_WalkSelected, (void**)&o_WalkSelected);
     if (uintptr_t ipo = H->sym("SporeCoop::Tribe_IsPlayerOwned")) // BUG-1580 / BUG-1677
@@ -4628,11 +4735,23 @@ struct SavedChief {
     float scale;
 };
 static std::vector<SavedChief> g_saved_chiefs;
+// BUG-1988: Strip g_epic in-place during SaveGame (Ctrl+S quicksave, Pause->Save, autosave, world-share, Outfitter)
+// via savestrip compaction instead of destroying the live co-op epic in before_save().
+struct SavedEpic {
+    game::LiveRef herd{};
+    game::LiveRef epic{};
+    uint8_t prev_enabled = 0;
+    bool valid = false;
+};
+static SavedEpic g_saved_epic;
+static bool epic_save_strip_start();
+static void epic_save_strip_end();
 
 static void save_start()
 {
     g_strip_now.clear();
     g_saved_chiefs.clear();
+    g_saved_epic = {};
     if (g_chief_save_fix && !g_chief_scale.empty() && game::mode_id() == modes::kTribe) {
         for (const auto& [c, state] : g_chief_scale) {
             game::LiveRef ref{c, state.serial, kMemberNoun};
@@ -4645,6 +4764,8 @@ static void save_start()
             vcall<void>((uint8_t*)c + 0xC0, 0x40 / 4, state.base);
         }
     }
+    if (is_host() && game::mode_id() == modes::kTribe)
+        (void)epic_save_strip_start(); // BUG-1988: strip live co-op epic from .spo in-place without destroying it
     if (!is_guest() || game::mode_id() != modes::kTribe)
         return;
     // BUG-1625: tribe::save_start runs before tribe_rivals::save_start restores perspective, so check the
@@ -4712,6 +4833,7 @@ static void save_start()
 }
 static void save_end()
 {
+    epic_save_strip_end(); // BUG-1988: restore live co-op epic back into its quiet herd immediately after o_SaveGame
     // Never reapply a bonus after a load, demotion or address reuse.
     for (const auto& saved : g_saved_chiefs) {
         auto it = g_chief_scale.find(saved.ref.p);
@@ -4762,7 +4884,7 @@ static bool save_filter(void* o, uint32_t noun)
 {
     if (g_strip_now.empty() ||
         (noun != kCitizenNoun && noun != kTribeNoun && noun != kHutNoun && noun != kToolNoun &&
-         noun != kFoodMatNoun && noun != 0x061494BEu) ||
+         noun != kFoodMatNoun && noun != 0x061494BEu && noun != 0x18EB45Eu) ||
         !g_strip_now.count(o))
         return false;
     g_save_stripped++;
@@ -5519,7 +5641,8 @@ static int SK_THISCALL h_SpecRelGet(void* mgr, const void* key, void* a, void* b
         return cr_rel;
     return o_SpecRelGet(mgr, key, a, b);
 }
-static uint32_t g_epic_herd_reused, g_epic_saved_out;
+static uint32_t g_epic_herd_reused;
+uint32_t g_epic_saved_out;
 static double g_epic_next, g_last_duet, g_duet_told;
 
 uint16_t member_id(void* c)
@@ -5754,16 +5877,22 @@ static int SK_CDECL h_ChooseAction(void* obj, const void* pos)
             void* leader = skg::readable((uint8_t*)pt + 0x11C, 4) ? F<void*>(pt, 0x11C) : nullptr;
             bool owns_leader = leader && !game::is_dead(leader) && owner_of(leader) == my;
             bool own_sel = false;
+            bool has_inst_sel = false;
             for (void* m : members(pt))
                 if (F<uint8_t>(m, kSelectedOff) && (owner_of(m) == my || can_share_chieftain(my, owner_of(m))) &&
                     !game::is_dead(m)) {
                     own_sel = true;
-                    break;
+                    int tool = skg::readable((const uint8_t*)m + kHeldToolOff, 4) ? F<int>(m, kHeldToolOff) : 0;
+                    if (tool == 4 || tool == 5 || tool == 6)
+                        has_inst_sel = true;
                 }
-            // In Rivals, override 0x2B only if the guest has no living chieftain; in Together, always allow guests.
+            // In Rivals, override 0x2B only if the guest has no living chieftain; in Together, allow guests
+            // and allow Host when holding instruments or joining an active Together performance (BUG-1986).
             bool allow_without_leader = !tribe_rivals::active() || !owns_leader;
+            bool host_joint = !tribe_rivals::active() && !is_guest() &&
+                              (has_inst_sel || (g_live_together_soc_ss != nullptr));
             int nr = tribe_logic::choose_social_override(g_guest_social_fix, true, !allow_without_leader, r, own_sel,
-                                                         owns_leader, is_guest());
+                                                         owns_leader, is_guest(), host_joint);
             if (nr != r) {
                 g_guest_social_choose_over++;
                 return nr;
@@ -6955,12 +7084,64 @@ static void collect_tribe_social_sessions(void* pt, uint8_t default_owner, bool 
     }
 }
 
+// BUG-1986: Find an existing active Together SocialSession on the target's enemy tribe and return a target
+// villager within <20 m of session->pos so Spore's 0x00D9F000 merges both players into ONE shared SocialSession.
+void* find_together_social_merge_target(void* target)
+{
+    if (!target || !is_host() || !active() || tribe_rivals::active() || !a_SessionGet)
+        return nullptr;
+    void* pt = player_tribe();
+    if (!pt)
+        return nullptr;
+    void* target_tribe = nullptr;
+    if (is_citizen(target))
+        target_tribe = F<void*>(target, kOwnerTribeOff);
+    else if (game::noun_id(target) == kTribeNoun)
+        target_tribe = target;
+    else if (game::noun_id(target) == kHutNoun && skg::readable((const uint8_t*)target + 0x164, 4))
+        target_tribe = F<void*>(target, 0x164);
+    if (!target_tribe || target_tribe == pt)
+        return nullptr;
+    std::vector<ActiveSocialSession> sessions;
+    collect_tribe_social_sessions(pt, 0, false, sessions);
+    for (const auto& sess : sessions) {
+        if (!sess.ss || sess.target_tribe != target_tribe || !skg::readable((const uint8_t*)sess.ss, 0xEC))
+            continue;
+        void* tchief = F<void*>(sess.ss, 0xE4);
+        if (tchief && is_citizen(tchief) && !game::is_dead(tchief) && F<void*>(tchief, kOwnerTribeOff) == target_tribe)
+            return tchief;
+        net::Vec3 spos{F<float>(sess.ss, 0x10), F<float>(sess.ss, 0x14), F<float>(sess.ss, 0x18)};
+        void* best = nullptr;
+        float best_d = 18.0f;
+        for (void* m : members(target_tribe)) {
+            if (!m || game::is_dead(m))
+                continue;
+            float d = net::dist(game::position(m), spos);
+            if (d < best_d) {
+                best_d = d;
+                best = m;
+            }
+        }
+        if (best)
+            return best;
+    }
+    return nullptr;
+}
+
+struct SessionAudioCounts {
+    int horns = 0;
+    int maracas = 0;
+    int didg = 0;
+};
+static std::unordered_map<void*, SessionAudioCounts> g_together_audio_counts;
+
 static void tribe_social_host_tick(double now)
 {
     if (!guest_social_allowed() || !is_host() || !C.sess || !C.sess->connected() || !a_SessionGet ||
         game::mode_id() != modes::kTribe)
         return;
     if (tribe_rivals::active()) {
+        g_together_audio_counts.clear();
         std::vector<ActiveSocialSession> sessions;
         for (const auto& pl : C.sess->players()) {
             if (pl.id == 0 || pl.id >= 8)
@@ -6977,8 +7158,45 @@ static void tribe_social_host_tick(double now)
     void* pt = player_tribe();
     std::vector<ActiveSocialSession> sessions;
     collect_tribe_social_sessions(pt, 0, false, sessions);
-    if (sessions.empty())
+    if (sessions.empty()) {
         g_live_together_soc_ss = nullptr; // BUG-1863: release primary HUD slot once all Together sessions end
+        g_together_audio_counts.clear();
+    } else {
+        // BUG-1986: If a late-joining player brings a new instrument type into an active Together session
+        // (state >= 4), re-emit updated EA Snd stem counts so the new instrument joins the mix immediately.
+        std::unordered_set<void*> seen_ss;
+        for (const auto& sess : sessions) {
+            if (!sess.ss || !skg::readable((const uint8_t*)sess.ss + 0x4C, 4))
+                continue;
+            seen_ss.insert(sess.ss);
+            int state = F<int>(sess.ss, 0x4C);
+            if (state < 4)
+                continue;
+            SessionAudioCounts cur{};
+            for (const auto& perf : sess.perfs) {
+                if (perf.tool == 4)
+                    cur.horns++;
+                else if (perf.tool == 5)
+                    cur.maracas++;
+                else if (perf.tool == 6)
+                    cur.didg++;
+            }
+            auto it = g_together_audio_counts.find(sess.ss);
+            if (it == g_together_audio_counts.end()) {
+                g_together_audio_counts[sess.ss] = cur;
+            } else {
+                if (cur.horns > it->second.horns)
+                    social_audio_emit_prop(0xE491E7A0u, (float)cur.horns);
+                if (cur.maracas > it->second.maracas)
+                    social_audio_emit_prop(0x40F3A3B0u, (float)cur.maracas);
+                if (cur.didg > it->second.didg)
+                    social_audio_emit_prop(0x71D8757Fu, (float)cur.didg);
+                it->second = cur;
+            }
+        }
+        for (auto it = g_together_audio_counts.begin(); it != g_together_audio_counts.end();)
+            it = seen_ss.count(it->first) ? std::next(it) : g_together_audio_counts.erase(it);
+    }
     for (const auto& pl : C.sess->players()) {
         if (pl.id == 0 || pl.id >= 8)
             continue;
@@ -9131,7 +9349,8 @@ static void coop_init()
         H->hook_create(M, (void*)a, (void*)h_CommunityEditorRotate, (void**)&o_CommunityEditorRotate);
     if (uintptr_t a = H->sym("SporeCoop::TribeUI_SetStance")) // BUG-1662
         H->hook_create(M, (void*)a, (void*)h_TribeUISetStance, (void**)&o_TribeUISetStance);
-    spaceext::on_save(before_save); // space_allies' save hook (the one hook on SaveGame)
+    // BUG-1988: Live co-op epic stripping now runs in-place inside savestrip's save_start/save_end/save_filter
+    // instead of destroying g_epic via spaceext::on_save(before_save).
     if (a_CitizenTD)
         H->hook_create(M, (void*)a_CitizenTD, (void*)h_CitizenTD, (void**)&o_CitizenTD);
     if (a_HealTick && a_PatientOf)
@@ -9373,6 +9592,10 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             on_tribe_max_hp_msg(r);
             return;
         }
+        if (r.ok() && kind == tribe_logic::kAnimTribeSocialAudio) { // BUG-1986: Tribal social 0x03CDD1A9 audio prop relay
+            on_tribe_social_audio_msg(r);
+            return;
+        }
         if (!r.ok() || !wire::tribe_anim::is_tribe_kind(kind)) {
             g_anim_rx_bad++;
             return;
@@ -9389,6 +9612,9 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
 static void forget_world_tables()
 {
     g_saved_chiefs.clear();
+    g_saved_epic = {};
+    g_together_audio_counts.clear();
+    g_own_sel_n = 0;
     ff_clear_orders(); // BUG-0899
     g_epic_blows.clear(); // BUG-0515 diagnostics: keys are animals of the world left
     g_healer_limiter.clear(); // GD-11
@@ -9435,35 +9661,82 @@ static void clear_coop_tables(bool restore)
     forget_world_tables();
 }
 
-// BUG-0121 & GD-34 (BUG-1810): the host saves (pause menu, quit, the world sent to a joining guest): a live co-op epic
-// and its herd's spawning must not go into the save, where a load brought it back as an untracked
-// epic. The epic leaves without a reward; damage tracking zeroes and the next one waits 5 min (300s).
+// BUG-1988: In-place savestrip compaction of the live co-op epic (g_epic) inside savestrip::h_SaveGame.
+// Removes g_epic from g_epic_herd's member vector and marks it in g_strip_now so SaveGame writes nullptr for it
+// (absent from .spo saves and shared worlds), then restores it back into g_epic_herd synchronously in save_end().
+// Keeps the live nearby epic completely uninterrupted across Ctrl+S Quicksave, Pause->Save, Autosave, Share, and Outfitter.
+static bool epic_save_strip_start()
+{
+    g_saved_epic = {};
+    if (!g_ok || !g_fix_epic_herd || !is_host() || !g_epic || !epic_listed() || game::mode_id() != modes::kTribe)
+        return false;
+    game::LiveRef epic_ref = game::live_ref(g_epic, 0x18EB45Eu);
+    game::LiveRef herd_ref{g_epic_herd, g_epic_herd_serial, game::kHerdNoun};
+    if (!game::alive(epic_ref))
+        return false;
+    uint8_t prev_enabled = 0;
+    if (game::alive(herd_ref) && skg::readable((uint8_t*)g_epic_herd + 0x40, 12)) {
+        void** b = F<void**>(g_epic_herd, 0x40);
+        void**& e = F<void**>(g_epic_herd, 0x44);
+        if (b && e > b && (size_t)(e - b) <= 64 && !IsBadWritePtr(b, (size_t)((uint8_t*)e - (uint8_t*)b))) {
+            void** w = b;
+            for (void** p = b; p != e; ++p) {
+                if (*p != g_epic)
+                    *w++ = *p;
+            }
+            for (void** p = w; p != e; ++p)
+                *p = nullptr;
+            e = w;
+        }
+        if (skg::readable((uint8_t*)g_epic_herd + 0x218, 1)) {
+            prev_enabled = F<uint8_t>(g_epic_herd, 0x218);
+            F<uint8_t>(g_epic_herd, 0x218) = 0;
+        }
+        if (skg::readable((uint8_t*)g_epic_herd + 0xF4, 4))
+            F<int32_t>(g_epic_herd, 0xF4) = 0;
+    }
+    g_strip_now.insert(g_epic);
+    g_saved_epic = {herd_ref, epic_ref, prev_enabled, true};
+    g_epic_saved_out++;
+    H->log(M, SK_INFO, "tribe: stripped live co-op epic %p in-place from save (kept live in world, BUG-1988)", g_epic);
+    return true;
+}
+
+static void epic_save_strip_end()
+{
+    if (!g_saved_epic.valid)
+        return;
+    if (game::mode_id() == modes::kTribe && game::alive(g_saved_epic.herd) && game::alive(g_saved_epic.epic)) {
+        void* herd = g_saved_epic.herd.p;
+        void* epic = g_saved_epic.epic.p;
+        if (skg::readable((uint8_t*)herd + 0x40, 12)) {
+            void** b = F<void**>(herd, 0x40);
+            void**& e = F<void**>(herd, 0x44);
+            void** cap = F<void**>(herd, 0x48);
+            bool present = false;
+            if (b && e >= b && (size_t)(e - b) <= 64) {
+                for (void** p = b; p != e; ++p)
+                    if (*p == epic) {
+                        present = true;
+                        break;
+                    }
+            }
+            if (!present && b && e >= b && cap > e && !IsBadWritePtr(e, sizeof(void*)))
+                *e++ = epic;
+        }
+        if (skg::readable((uint8_t*)herd + 0x218, 1))
+            F<uint8_t>(herd, 0x218) = g_saved_epic.prev_enabled;
+    }
+    g_saved_epic = {};
+}
+
+// Legacy debug hook (coop.tribe epic save): keep symbol for diagnostics; live saves strip g_epic in-place (BUG-1988).
 void before_save()
 {
     if (!g_ok || !g_fix_epic_herd || !g_epic || game::mode_id() != modes::kTribe)
         return;
-    double now = H->time_seconds();
-    g_epic_stash = StashedEpic{};
-    g_epic_restore_pending = StashedEpic{}; // BUG-1864
-    g_epic_restore_queued = false;
-    if (epic_listed()) {
-        if (is_host() && !game::is_dead(g_epic)) {
-            // BUG-1858: Stash live epic before stripping for save safety so entering Tribal Outfitter restores it.
-            flush_epic_damage(false);
-            float cur_hp = std::max(1.0f, game::health(g_epic));
-            g_epic_stash.valid = true;
-            g_epic_stash.saw_editor = false;
-            g_epic_stash.species = game::species_key(g_epic);
-            g_epic_stash.pos = game::position(g_epic);
-            g_epic_stash.hp = cur_hp;
-            g_epic_stash.max_hp = std::max(g_epic_max_hp, cur_hp);
-            g_epic_stash.hitters = g_epic_hitters;
-            g_epic_stash.player_dmg = g_epic_player_dmg;
-            g_epic_stash.prev_epic_next = g_epic_next;
-            g_epic_stash.stashed_at = now;
-        }
+    if (epic_listed())
         game::destroy_creature(g_epic);
-    }
     g_epic = nullptr;
     g_epic_hitters.clear();
     g_epic_player_dmg.clear();
@@ -9472,10 +9745,6 @@ void before_save()
     g_epic_last_hitter = 0xFF;
     epic_herd_release();
     g_epic_saved_out++;
-    if (g_epic_next < now + tribe_logic::kEpicSaveStripCooldownSec)
-        g_epic_next = now + tribe_logic::kEpicSaveStripCooldownSec;
-    if (!g_epic_stash.valid && C.notice && is_host())
-        C.notice(i18n::tr("the epic creature went away"));
 }
 
 void on_session_end()

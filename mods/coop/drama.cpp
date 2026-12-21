@@ -317,6 +317,12 @@ void from_host(uint8_t kind) // BUG-1282 (player_rules K_DRAMA, from the host)
            g_started[kind] != before ? "started" : "none idle (one runs already)");
 }
 
+bool meteor_active()
+{
+    void* ev = g_last_event[3];
+    return ev && skg::readable(ev, 0x10) && ((const uint8_t*)ev)[0xC] != 0;
+}
+
 // BUG-0736: the summon event's update (SporeCoop::SummonEvent_Update 0xD512A0, thiscall(event, u32) ret 4, slot of the
 // event vtable at .rdata 0x147B3D8) posts "follow" (BT_PostStimulus(0, 4, FLT_MAX, avatar)) to each member every frame
 // and releases members 50 / 100 m from the avatar (cGameNounManager +0x54). An event started for a partner's puppet

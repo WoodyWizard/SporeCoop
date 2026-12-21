@@ -792,5 +792,14 @@ void note_healer_ff_damage(uint16_t victim_id, double now);
 double member_last_damaged_at(uint16_t id);
 double chief_last_saved_at(uint8_t owner);
 bool is_chief(void* c);
+// BUG-1985 / BUG-1986: Tribe BT theme cleanup, social instrument audio relay, and joint Together session merge
+extern void* g_bt_current_tribe;
+extern uint32_t g_epic_saved_out;
+void stop_theme_slot(int slot);
+void on_tribe_social_audio_msg(net::Reader& r);
+void social_audio_session_end();
+void social_audio_forget();
+void social_audio_emit_prop(uint32_t prop_hash, float val);
+void* find_together_social_merge_target(void* target);
 
 } // namespace tribe

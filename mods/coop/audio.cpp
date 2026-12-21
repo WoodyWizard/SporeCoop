@@ -10,6 +10,7 @@
 
 #include <windows.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "call_guard.h"
 #include "game.h"
 #include "sporekit_game.hpp"
 
@@ -28,6 +30,20 @@ static SkMod* M;
 
 static constexpr uint32_t kPlay = 0x3475365, kStop = 0x347536B, kSound = 0x3475381, kTrack = 0x3475385,
                           kListener = 0x3991984;
+static constexpr uint32_t kPropCmd = 0x03CDD1A9u, kPropHashKey = 0x034753A7u, kPropValKey = 0x034753AAu;
+
+struct PropTap {
+    bool active = false;
+    bool has_key = false;
+    bool has_val = false;
+    uint32_t key = 0;
+    float val = 0.0f;
+};
+static thread_local PropTap t_prop;
+static PropObserver g_prop_obs = nullptr;
+static bool g_in_set_prop = false;
+CALL_GUARD("audio.set_prop", g_in_set_prop);
+static uintptr_t a_AudioGet = 0;
 
 struct Cmd {
     uint32_t cmd = 0, sound = 0, track = 0, n = 0;
@@ -72,6 +88,12 @@ static Submit_t o_Submit;
 
 static void SK_THISCALL h_Begin(void* self, uint32_t cmd)
 {
+    if (g_prop_obs && !g_in_set_prop) {
+        if (cmd == kPropCmd)
+            t_prop = PropTap{true, false, false, 0, 0.0f};
+        else if (t_prop.active)
+            t_prop.active = false;
+    }
     if (!g_rec)
         return o_Begin(self, cmd);
     t_cur = Cmd{};
@@ -93,6 +115,10 @@ static void SK_THISCALL h_Begin(void* self, uint32_t cmd)
 }
 static void SK_THISCALL h_SetInt(void* self, uint32_t key, uint32_t v)
 {
+    if (t_prop.active && key == kPropHashKey) {
+        t_prop.key = v;
+        t_prop.has_key = true;
+    }
     if (!g_rec)
         return o_SetInt(self, key, v);
     if (key == kSound)
@@ -108,6 +134,10 @@ static void SK_THISCALL h_SetInt(void* self, uint32_t key, uint32_t v)
 // listed as their bits (as the ints)
 static void SK_THISCALL h_SetFloat(void* self, uint32_t key, float v)
 {
+    if (t_prop.active && key == kPropValKey) {
+        t_prop.val = v;
+        t_prop.has_val = true;
+    }
     if (!g_rec)
         return o_SetFloat(self, key, v);
     if (t_cur.n < 20) {
@@ -120,8 +150,17 @@ static void SK_THISCALL h_SetFloat(void* self, uint32_t key, float v)
 }
 static void SK_THISCALL h_Submit(void* self)
 {
-    if (!g_rec)
-        return o_Submit(self);
+    PropTap tap{};
+    if (t_prop.active) {
+        tap = t_prop;
+        t_prop.active = false;
+    }
+    if (!g_rec) {
+        o_Submit(self);
+        if (tap.active && tap.has_key && tap.has_val && g_prop_obs && !g_in_set_prop)
+            g_prop_obs(tap.key, tap.val);
+        return;
+    }
     Cmd c = t_cur;
     t_cur = Cmd{};
     if (c.cmd && c.cmd != kListener) { // (the listener's moves, every frame: counted only)
@@ -150,6 +189,8 @@ static void SK_THISCALL h_Submit(void* self)
         g_submits++;
     }
     o_Submit(self);
+    if (tap.active && tap.has_key && tap.has_val && g_prop_obs && !g_in_set_prop)
+        g_prop_obs(tap.key, tap.val);
 }
 
 static bool install()
@@ -182,7 +223,28 @@ static bool install()
     if (uintptr_t f = H->sym("SporeCoop::AudioSystem_SetFloat"))
         if (H->hook_create(M, (void*)f, (void*)h_SetFloat, (void**)&o_SetFloat) != 0)
             o_SetFloat = nullptr;
+    a_AudioGet = H->sym("Audio::AudioSystem::Get");
     g_on = true;
+    return true;
+}
+
+void set_prop_observer(PropObserver cb)
+{
+    g_prop_obs = cb;
+}
+
+bool set_property(uint32_t prop_hash, float val)
+{
+    if (!g_on || !a_AudioGet || !o_Begin || !o_SetInt || !o_SetFloat || !o_Submit || !std::isfinite(val))
+        return false;
+    void* as = skg::cdecl_call<void*>(a_AudioGet);
+    if (!as)
+        return false;
+    callguard::Hold hold(g_in_set_prop);
+    h_Begin(as, kPropCmd);
+    h_SetInt(as, kPropHashKey, prop_hash);
+    h_SetFloat(as, kPropValKey, val);
+    h_Submit(as);
     return true;
 }
 
@@ -220,8 +282,9 @@ static int c_audio(void*, int argc, const char* const* argv, SkOut* out)
     for (auto& kv : g_playing)
         H->out_printf(out, "playing track=%u sound=%08X since=%.1f mode=%08X\n", kv.first, kv.second.sound, t - kv.second.t,
                       kv.second.mode);
-    H->out_printf(out, "audio: submits=%u plays=%u stops=%u events=%zu dropped=%u playing=%zu\n", g_submits, g_plays, g_stops,
-                  g_events.size(), g_dropped, g_playing.size());
+    H->out_printf(out, "audio: submits=%u plays=%u stops=%u events=%zu dropped=%u playing=%zu infight=%u heals=%u underflows=%u\n",
+                  g_submits, g_plays, g_stops, g_events.size(), g_dropped, g_playing.size(),
+                  game::combat_music_counter(), game::combat_music_heals(), game::combat_music_underflows());
     return 0;
 }
 

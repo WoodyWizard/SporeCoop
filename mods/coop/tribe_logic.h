@@ -684,6 +684,36 @@ constexpr uint8_t kAnimTribeTraps = 26;      // MSG_TRIBE_ANIM sub-kind: host ->
 constexpr uint8_t kAnimTribeProjectile = 27; // MSG_TRIBE_ANIM sub-kind: host -> guest cosmetic spear/torch projectile (BUG-1855)
 constexpr uint8_t kAnimTribeEvent = 28;      // MSG_TRIBE_ANIM sub-kind: host -> guest whitelisted Tribal event log alert (BUG-1855)
 constexpr uint8_t kAnimTribeMaxHp = 29;      // MSG_TRIBE_ANIM sub-kind: host -> guest member max HP for ratio sync (BUG-1856)
+constexpr uint8_t kAnimTribeSocialAudio = 30; // MSG_TRIBE_ANIM sub-kind: host -> guest Tribal social 0x03CDD1A9 audio prop (BUG-1986)
+
+// BUG-1986: Exact 12 EA Snd procedural audio properties written by Tribal SocialSession BT
+// (0x00DA2F30, 0x00DA0100, 0x00D9FE60) via AudioSystem command 0x03CDD1A9.
+inline bool is_tribe_social_audio_prop(uint32_t prop_hash)
+{
+    switch (prop_hash) {
+    case 0x3F9F7E1Au: // session pos.x
+    case 0x3F9F7E1Bu: // session pos.y
+    case 0x3F9F7E18u: // session pos.z
+    case 0x40F3A3B0u: // maracas performer count
+    case 0x71D8757Fu: // didgeridoo performer count
+    case 0xE491E7A0u: // wooden horns performer count
+    case 0x3415C241u: // maracas hit count
+    case 0xE3F56950u: // didgeridoo hit count
+    case 0x29E31A31u: // wooden horns hit count
+    case 0x52FB8F90u: // matched instrument hit chime
+    case 0x203E9874u: // victory stinger / win flag reset
+    case 0x1C0EA007u: // stop social performance music
+        return true;
+    default:
+        return false;
+    }
+}
+
+// BUG-1987: Only notify about refused foreign selections when NO own members were selected in the same bulk click/box.
+inline bool should_notify_foreign_selection(bool fix, unsigned own_selected_n, unsigned foreign_refused_n)
+{
+    return fix && own_selected_n == 0 && foreign_refused_n > 0;
+}
 
 // BUG-1855: Combat/ability animation starts (PlayAnimation how=1, PlayAnimTo how=2, or spear throw anim 0x02C39370)
 // must be sent reliably and never suppressed by the 0.5 s hold_play_at / hold_at guards on Guest.
@@ -713,11 +743,12 @@ inline bool is_relayed_tribe_event(uint32_t group_id, uint32_t instance_id)
 // ChooseInputActionID (0xCCF130) returns 0x2B ("Select your Chieftain to socialize!") when clicking a neutral/friendly
 // NPC villager in Social Mode if playerTribe->mpLeader (+0x11C) is not selected. In Together co-op, the host owns the
 // single native mpLeader (or may give all members/leader away): allow any player who has living own members selected
-// and either does not own mpLeader or is a guest to start a social performance (0x27 -> CitizenAction 26).
+// and either does not own mpLeader, is a guest, or (BUG-1986) has musicians / an active Together session to join.
 inline int choose_social_override(bool fix, bool active, bool rivals, int raw_action, bool own_selected,
-                                  bool owns_leader, bool is_guest)
+                                  bool owns_leader, bool is_guest, bool host_joint_musicians = false)
 {
-    if (fix && active && !rivals && raw_action == 0x2B && own_selected && (!owns_leader || is_guest))
+    if (fix && active && !rivals && raw_action == 0x2B && own_selected &&
+        (!owns_leader || is_guest || host_joint_musicians))
         return 0x27;
     return raw_action;
 }

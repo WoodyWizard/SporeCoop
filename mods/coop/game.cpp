@@ -18,6 +18,8 @@
 #include "stage_epoch.h"
 #include "swap_ledger.h"
 #include "actor_scope.h"
+#include "audio.h"
+#include "drama.h"
 #include "fixes.h"
 #include "gamefixes.h"
 #include "bone_rules.h"
@@ -1585,6 +1587,207 @@ static void reset_call_guards()
     t_in_anim_fx = t_in_evt = t_in_play_anim_to = false;
 }
 uint32_t call_guards_reset() { return g_guards_reset; }
+static bool g_combat_music_fix = true;
+COOP_FIX("creature.combat_music_sync", "BUG-1985", g_combat_music_fix,
+         "creature: prevent guest puppet kAvatarBit from corrupting CombatGroup+0x1A8 / [cCreatureModeStrategy+0x24], guard underflow, and reconcile stuck combat music");
+
+static uintptr_t a_CreatureStrategyGet = 0;
+static uintptr_t a_CitizenBTTerminate = 0;
+static uint32_t g_combat_music_heals = 0;
+static uint32_t g_combat_music_underflows = 0;
+static uint32_t g_combat_music_last_mode = 0;
+static double g_combat_music_last_check = -100.0;
+static int g_combat_music_mismatch_streak = 0;
+static bool g_combat_music_meteor_was_active = false;
+static bool g_combat_music_need_reset = false;
+
+static void reset_creature_combat_music(const char* why)
+{
+    if (!g_combat_music_fix)
+        return;
+    if (a_CreatureStrategyGet) {
+        void* strat = cdecl_call<void*>(a_CreatureStrategyGet);
+        if (strat && skg::readable((uint8_t*)strat + 0x24, 4)) {
+            uint32_t prev = field<uint32_t>(strat, 0x24);
+            if (prev != 0) {
+                field<uint32_t>(strat, 0x24) = 0;
+                g_combat_music_heals++;
+                if (H)
+                    H->log(M, SK_INFO, "audio: cleared stuck Creature infight counter %u -> 0 (%s, BUG-1985)", prev, why);
+            }
+        }
+    }
+    audio::set_property(0x8208C446u, 0.0f); // infight
+    audio::set_property(0x413DF353u, 0.0f); // crg_meteors
+    g_combat_music_mismatch_streak = 0;
+    g_combat_music_meteor_was_active = false;
+}
+
+WORLD_STATE(
+    "game.combat_music", nullptr,
+    [] {
+        g_combat_music_need_reset = true;
+        g_combat_music_mismatch_streak = 0;
+        g_combat_music_meteor_was_active = false;
+    },
+    []() -> size_t { return g_combat_music_need_reset ? 1u : 0u; });
+
+bool has_bt_node(void* c, uint32_t node_id)
+{
+    if (!c || !node_id || !skg::readable((uint8_t*)c + 0xB4C, 4))
+        return false;
+    uint8_t* ai = field<uint8_t*>(c, 0xB4C);
+    if (!ai || !skg::readable(ai + 0x1D0, 0x418))
+        return false;
+    if (*(int32_t*)(ai + 0x1D0) == -1)
+        return false;
+    for (int k = 0; k < 6; ++k) {
+        uint8_t* frame = ai + 0x1E0 + k * 0xAC;
+        if (*(uint32_t*)(frame + 0x00) == node_id)
+            return true;
+    }
+    return false;
+}
+
+void exit_bt(void* c)
+{
+    if (!c || !a_CitizenBTTerminate || !skg::readable((uint8_t*)c + 0xB4C, 4))
+        return;
+    cdecl_call<void>(a_CitizenBTTerminate, c);
+}
+
+uint32_t combat_music_counter()
+{
+    if (!a_CreatureStrategyGet)
+        return 0;
+    void* strat = cdecl_call<void*>(a_CreatureStrategyGet);
+    return (strat && skg::readable((uint8_t*)strat + 0x24, 4)) ? field<uint32_t>(strat, 0x24) : 0;
+}
+
+uint32_t combat_music_heals() { return g_combat_music_heals; }
+uint32_t combat_music_underflows() { return g_combat_music_underflows; }
+
+using AcquireCombatSlot_t = bool(SK_THISCALL*)(void*, bool);
+static AcquireCombatSlot_t o_AcquireCombatSlot = nullptr;
+static bool SK_THISCALL h_AcquireCombatSlot(void* node_data, bool force)
+{
+    // BUG-1985: BUG-1842 temporarily sets kAvatarBit (0x200) on Guest puppet `g_swap_puppet` during h_NPCTickAI
+    // so GetRelationship reads the NPC's default relation. Strip 0x200 around AcquireCombatSlot (0x00D67870) so
+    // shared CombatGroup->mbTargetingAvatar (+0x1A8) is never flipped to 1 for a Guest puppet, preventing
+    // permanent leaks, 0 -> 0xFFFFFFFF underflows, and phantom combat music on Host when Guest fights.
+    if (g_combat_music_fix && g_swap_av_bit && g_swap_puppet && in_creature_stage() &&
+        skg::readable(g_swap_puppet, kFlagsOff + 4)) {
+        uint32_t* flp = (uint32_t*)((uint8_t*)g_swap_puppet + kFlagsOff);
+        if ((*flp & 0x200u) != 0) {
+            size_t mark = swap_open(swap_undo_or32, flp, 0x200u, "game.combat_slot_avbit");
+            *flp &= ~0x200u;
+            bool r = o_AcquireCombatSlot(node_data, force);
+            if (skg::readable(flp, 4))
+                *flp |= 0x200u;
+            swap_close(mark, 1);
+            return r;
+        }
+    }
+    return o_AcquireCombatSlot(node_data, force);
+}
+
+using CreatureExecuteAction_t = void(SK_THISCALL*)(void*, uint32_t, void*);
+static CreatureExecuteAction_t o_CreatureExecuteAction = nullptr;
+static void SK_THISCALL h_CreatureExecuteAction(void* self, uint32_t msg_id, void* msg)
+{
+    // BUG-1985: Guard [cCreatureModeStrategy + 0x24] against unsigned underflow (0 -> 0xFFFFFFFF -> infight=4.29e9).
+    if (g_combat_music_fix && msg_id == 0xD3353637u && self && msg && skg::readable(msg, 12) &&
+        ((const uint32_t*)msg)[2] == 0u && skg::readable((uint8_t*)self + 0x24, 4) &&
+        field<uint32_t>(self, 0x24) == 0u) {
+        g_combat_music_underflows++;
+        return;
+    }
+    o_CreatureExecuteAction(self, msg_id, msg);
+}
+
+static void combat_music_tick()
+{
+    if (!g_combat_music_fix || !g_ready || !H)
+        return;
+    uint32_t cur_mode = mode_id();
+    if (g_combat_music_need_reset || (g_combat_music_last_mode != cur_mode &&
+                                      (g_combat_music_last_mode == 0x1654C01u || cur_mode == 0x1654C01u))) {
+        g_combat_music_need_reset = false;
+        g_combat_music_last_mode = cur_mode;
+        reset_creature_combat_music(cur_mode == 0x1654C01u ? "enter creature/world" : "leave creature");
+        return;
+    }
+    g_combat_music_last_mode = cur_mode;
+    if (cur_mode != 0x1654C01u)
+        return;
+    double now = H->time_seconds();
+    if (now - g_combat_music_last_check < 0.5 && now >= g_combat_music_last_check)
+        return;
+    g_combat_music_last_check = now;
+
+    // Reconcile crg_meteors if a meteor strike finished or was interrupted.
+    bool meteor_now = drama::meteor_active();
+    if (g_combat_music_meteor_was_active && !meteor_now)
+        audio::set_property(0x413DF353u, 0.0f);
+    g_combat_music_meteor_was_active = meteor_now;
+
+    if (!a_CreatureStrategyGet)
+        return;
+    void* strat = cdecl_call<void*>(a_CreatureStrategyGet);
+    if (!strat || !skg::readable((uint8_t*)strat + 0x24, 4))
+        return;
+    uint32_t cur_cnt = field<uint32_t>(strat, 0x24);
+    void* av = avatar();
+    if (!av)
+        return;
+    struct Q {
+        uintptr_t av_lo;
+        uintptr_t av_hi;
+        void* av;
+        uint32_t count;
+    } q{(uintptr_t)av, (uintptr_t)av + 0x1700u, av, 0};
+    for_each_object(
+        [](void* c, uint32_t noun, void* u) {
+            if (noun != 0x18EB45Eu || !c)
+                return true;
+            auto* q = (Q*)u;
+            if (c == q->av || is_puppet(c) || is_destroyed(c) || is_dead(c) || social::is_guest_social_npc(c))
+                return true;
+            if (!skg::readable((uint8_t*)c + 0xB4C, 4) || !skg::readable((uint8_t*)c + 0xE7C, 4))
+                return true;
+            uint8_t* ai = field<uint8_t*>(c, 0xB4C);
+            if (!ai || !skg::readable(ai + 0x1D0, 0x438) || *(int32_t*)(ai + 0x1D0) == -1)
+                return true;
+            uint8_t* grp = *(uint8_t**)(ai + 0x600);
+            if (!grp || !skg::readable(grp + 0x1A8, 1) || *(uint8_t*)(grp + 0x1A8) == 0)
+                return true;
+            uintptr_t tgt = (uintptr_t)field<void*>(c, 0xE7C);
+            if (tgt < q->av_lo || tgt >= q->av_hi)
+                return true;
+            for (int k = 0; k < 6; ++k) {
+                uint8_t* frame = ai + 0x1E0 + k * 0xAC;
+                if (*(uint32_t*)(frame + 0x00) == 0x02D852E6u && *(uint32_t*)(frame + 0x2C + 0x18) == 1u) {
+                    q->count++;
+                    break;
+                }
+            }
+            return true;
+        },
+        &q);
+    if (cur_cnt != q.count) {
+        if (++g_combat_music_mismatch_streak >= 2) {
+            field<uint32_t>(strat, 0x24) = q.count;
+            g_combat_music_heals++;
+            g_combat_music_mismatch_streak = 0;
+            if (q.count == 0)
+                audio::set_property(0x8208C446u, 0.0f);
+            H->log(M, SK_INFO, "audio: reconciled Creature infight counter %u -> %u (BUG-1985)", cur_cnt, q.count);
+        }
+    } else {
+        g_combat_music_mismatch_streak = 0;
+    }
+}
+
 void swap_guard_tick()
 {
     reset_call_guards();
@@ -1698,6 +1901,12 @@ bool init(const SkHost* host, SkMod* mod)
         H->hook_create(M, (void*)a, (void*)h_AddEvo, (void**)&o_AddEvo);
     if (uintptr_t a = H->sym("SporeCoop::Herd_Update"))
         H->hook_create(M, (void*)a, (void*)h_HerdUpdate, (void**)&o_HerdUpdate);
+    a_CreatureStrategyGet = H->sym("App::cCreatureModeStrategy::Get");
+    a_CitizenBTTerminate = H->sym("SporeCoop::Citizen_BTTerminate");
+    if (uintptr_t a = H->sym("SporeCoop::BT_Attack_AcquireCombatSlot")) // BUG-1985
+        H->hook_create(M, (void*)a, (void*)h_AcquireCombatSlot, (void**)&o_AcquireCombatSlot);
+    if (uintptr_t a = H->sym("App::cCreatureModeStrategy::ExecuteAction")) // BUG-1985
+        H->hook_create(M, (void*)a, (void*)h_CreatureExecuteAction, (void**)&o_CreatureExecuteAction);
     a_CinematicGet = H->sym("Simulator::cCinematicManager::Get");
     a_SpeciesMgrGet = H->sym("Editors::cSpeciesManager::Get");
     a_GetSpecies = H->sym("Editors::cSpeciesManager::GetSpeciesProfile");
@@ -1894,6 +2103,7 @@ void* avatar()
 // the game's own object list no longer has the avatar the mod uses is the bug (tests).
 void leave_probe_tick(void* used)
 {
+    combat_music_tick(); // BUG-1985: mode/world reset and periodic infight counter reconciliation
     bool leaving = leaving_stage();
     if (!leaving) {
         // outside the window, once a second: an avatar the game no longer lists while the stage

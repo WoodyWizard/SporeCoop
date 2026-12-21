@@ -23,5 +23,7 @@ extern bool g_flock_relay;
 bool summon_for(void* puppet, uint8_t owner = 0);
 // BUG-1282: guest: the host started a meteor strike or a rain storm (player_rules K_DRAMA): the same kind starts here
 void from_host(uint8_t kind);
+// BUG-1985: true while a Creature-stage meteor strike event (kind 3) is actively running
+bool meteor_active();
 
 } // namespace drama

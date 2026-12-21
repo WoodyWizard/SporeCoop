@@ -868,6 +868,12 @@ void host_command(uint8_t from, net::Reader& r)
         g_last_cmd += tgt.kind == 1 && g_host.members.has(tgt.id) ? " rejected: the target is gone (BUG-1053)" : " rejected: no such target here";
         return; // the object is gone on the host
     }
+    // BUG-1986: In Tribe Together, merge Action 26 (socialize) into an existing active SocialSession on the same
+    // enemy tribe so Host and Guest villagers always join ONE shared performance regardless of which villager they clicked.
+    if (kind == CMD_ACTION && action == 26 && target && !rivals_on) {
+        if (void* merged = find_together_social_merge_target(target))
+            target = merged;
+    }
     // BUG-1554 & BUG-1571: In Tribe Rivals, bypass ff_try_order and gate hostile rival orders on rivals::at_war()
     // and wipe PvP immunity.
     uint8_t target_owner = tribe_rivals::kNoOwner;

@@ -319,16 +319,31 @@ inline int social_rounds_needed(int base_rounds, bool is_adult, bool is_alpha)
     return n;
 }
 
-// BUG-1859 (P0-2): Unblock status 5 (avatar BT 0x941BD4BF SocialResponse vs AI-less proxy) in Creature_SocialAbilityStatus.
+// BUG-1859 (P0-2) / BUG-1984: Unblock status 5 (avatar BT 0x941BD4BF SocialResponse vs AI-less proxy) in Creature_SocialAbilityStatus.
+// Once a prompted game is active and the current prompt has already been answered (prompt_received && !prompt_open),
+// keep buttons greyed out (matching native 0x00D1E7D1) until the next prompt opens.
 inline bool unblock_guest_social_status(int native_status, bool is_guest, bool in_creature, bool host_away, bool downed,
                                         int proxy_id, bool proxy_dead, int engaged_id, int proxy_social_mode,
-                                        bool prompt_received)
+                                        bool prompt_received, bool prompt_open = true)
 {
     if (native_status != 5 || !is_guest || !in_creature || host_away || downed || proxy_id < 0 || proxy_dead)
         return false;
-    if (engaged_id >= 0)
-        return proxy_id == engaged_id && (proxy_social_mode != 0 || prompt_received);
+    if (engaged_id >= 0) {
+        if (proxy_id != engaged_id)
+            return false;
+        if (prompt_received && !prompt_open)
+            return false;
+        return proxy_social_mode != 0 || prompt_received;
+    }
     return proxy_social_mode != 0;
+}
+
+// BUG-1984: ignore a stale negative K_RESULT from a superseded engagement sequence on the same NPC.
+inline bool result_matches_engage_seq(bool mine, bool ok, uint16_t result_seq, uint16_t current_seq)
+{
+    if (!mine || ok || result_seq == 0 || current_seq == 0)
+        return true;
+    return result_seq == current_seq;
 }
 
 // BUG-1942: only the engaged NPC can perform a guest prompt or change the re-click guard.

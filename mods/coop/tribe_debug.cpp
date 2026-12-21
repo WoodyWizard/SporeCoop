@@ -299,9 +299,11 @@ std::string debug(const std::vector<std::string>& a)
                 return true;
             },
             &n);
-        char b[192];
-        snprintf(b, sizeof b, "epic herds=%d quiet_ours=%d enabled=%d live_epics=%d tracked=%p resets=%u world_changes=%u epoch=%u",
-                 n.herds, n.ours, n.enabled, n.epics, g_epic, g_resets, g_world_checks_fired, game::stage_epoch(modes::kTribe));
+        char b[224];
+        snprintf(b, sizeof b,
+                 "epic herds=%d quiet_ours=%d enabled=%d live_epics=%d tracked=%p saved_out=%u resets=%u world_changes=%u epoch=%u",
+                 n.herds, n.ours, n.enabled, n.epics, g_epic, g_epic_saved_out, g_resets, g_world_checks_fired,
+                 game::stage_epoch(modes::kTribe));
         return b;
     }
     if (!a.empty() && a[0] == "airprobe") { // BUG-1082/1088 (diagnostics): members off their ground, every live epic

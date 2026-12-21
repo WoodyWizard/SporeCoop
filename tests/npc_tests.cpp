@@ -1126,18 +1126,27 @@ static void test_social_logic()
         CHECK(social_rounds_needed(3, false, true) == 2);  // baby skips +1 alpha bonus and reduces by 1
         CHECK(social_rounds_needed(9, true, true) == 7);   // base clamped to 6, then +1 adult alpha
 
-        // BUG-1859 (P0-2): unblock_guest_social_status overrides status 5 -> 0 on live sociable/engaged proxies only
+        // BUG-1859 (P0-2) / BUG-1984: unblock_guest_social_status overrides status 5 -> 0 on live sociable/engaged proxies only,
+        // and greys out during inter-round dead windows (prompt_received && !prompt_open).
         CHECK(unblock_guest_social_status(5, true, true, false, false, 12, false, 12, 1, false));
-        CHECK(unblock_guest_social_status(5, true, true, false, false, 12, false, 12, 0, true));  // prompt confirmed
-        CHECK(!unblock_guest_social_status(5, true, true, false, false, 12, false, 12, 0, false)); // unsociable & no prompt
-        CHECK(unblock_guest_social_status(5, true, true, false, false, 12, false, -1, 1, false));  // fresh sociable target
-        CHECK(!unblock_guest_social_status(5, true, true, false, false, 12, false, -1, 0, false)); // fresh unsociable target
-        CHECK(!unblock_guest_social_status(5, true, true, false, false, 12, false, 99, 1, false)); // different engaged proxy
-        CHECK(!unblock_guest_social_status(5, true, true, false, false, 12, true, 12, 1, true));   // dead proxy
-        CHECK(!unblock_guest_social_status(1, true, true, false, false, 12, false, 12, 1, true));  // hostile status 1 stays blocked
-        CHECK(!unblock_guest_social_status(5, false, true, false, false, 12, false, 12, 1, true)); // host untouched
-        CHECK(!unblock_guest_social_status(5, true, true, true, false, 12, false, 12, 1, true));   // host away
-        CHECK(!unblock_guest_social_status(5, true, true, false, true, 12, false, 12, 1, true));   // downed
+        CHECK(unblock_guest_social_status(5, true, true, false, false, 12, false, 12, 0, true, true));   // prompt open
+        CHECK(!unblock_guest_social_status(5, true, true, false, false, 12, false, 12, 1, true, false)); // answered, waiting next prompt
+        CHECK(!unblock_guest_social_status(5, true, true, false, false, 12, false, 12, 0, false));       // unsociable & no prompt
+        CHECK(unblock_guest_social_status(5, true, true, false, false, 12, false, -1, 1, false));        // fresh sociable target
+        CHECK(!unblock_guest_social_status(5, true, true, false, false, 12, false, -1, 0, false));       // fresh unsociable target
+        CHECK(!unblock_guest_social_status(5, true, true, false, false, 12, false, 99, 1, false));       // different engaged proxy
+        CHECK(!unblock_guest_social_status(5, true, true, false, false, 12, true, 12, 1, true));         // dead proxy
+        CHECK(!unblock_guest_social_status(1, true, true, false, false, 12, false, 12, 1, true));        // hostile status 1 stays blocked
+        CHECK(!unblock_guest_social_status(5, false, true, false, false, 12, false, 12, 1, true));       // host untouched
+        CHECK(!unblock_guest_social_status(5, true, true, true, false, 12, false, 12, 1, true));         // host away
+        CHECK(!unblock_guest_social_status(5, true, true, false, true, 12, false, 12, 1, true));         // downed
+
+        // BUG-1984: result_matches_engage_seq ignores stale rejections from superseded engagements on same NPC
+        CHECK(result_matches_engage_seq(true, false, 5, 5));
+        CHECK(!result_matches_engage_seq(true, false, 4, 5));
+        CHECK(result_matches_engage_seq(true, false, 0, 5));  // legacy host without seq
+        CHECK(result_matches_engage_seq(true, true, 4, 5));   // positive wins always apply
+        CHECK(result_matches_engage_seq(false, false, 4, 5)); // other player's result untouched
 
         // BUG-1859 (P1-6): block world target re-click auto-Sing during Dance/Charm/Pose, allow HUD bar & keys
         CHECK(block_reclick_sing(false, true, true, 2, 1));   // world re-click Sing during Dance prompt -> block

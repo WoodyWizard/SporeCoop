@@ -125,11 +125,14 @@ def main():
     time.sleep(4)
     hs2, outs2 = herds(host)
     print('  after the save:', outs2)
-    ck(hs.get('live_epics', 0) == base + 1 and hs2.get('live_epics', 99) == base,
-       'a live epic is out of the world when the host saves (not in the save)')
+    # BUG-1988: SaveGame strips g_epic in-place from the .spo (saved_out grows) while keeping it live on Host!
+    ck(hs.get('live_epics', 0) == base + 1 and hs2.get('live_epics', 0) == base + 1 and
+       hs2.get('saved_out', 0) > hs.get('saved_out', 0),
+       'a live epic stays alive across quicksave while stripped in-place from the saved .spo (BUG-1988)')
 
     # 3. BUG-0067
-    print('  ', host.call('coop.tribe epic')['out'].strip())
+    if hs2.get('live_epics', 0) <= base:
+        print('  ', host.call('coop.tribe epic')['out'].strip())
     t0 = time.time()
     while time.time() - t0 < 30:
         (n, big, mx), sout = scales(host)

@@ -16,6 +16,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "audio.h"
 #include "civ.h"
 #include "coop_ui.h"
 #include "creations.h"
@@ -726,8 +727,111 @@ static void SK_THISCALL h_ThemeStop(void* mgr, int slot)
         }
     }
 }
+// BUG-1986: Relay all 12 Tribal SocialSession 0x03CDD1A9 audio properties (backing track, enemy prompts,
+// maracas/horns/didgeridoo hits, match chime, victory stinger, stop) from Host to Guests.
+static bool g_social_audio_fix = true;
+COOP_FIX("tribe.social_audio", "BUG-1986", g_social_audio_fix,
+         "tribe: relay Tribal social performance music and instrument hit audio (0x03CDD1A9) to guests");
+static bool g_host_social_audio_relayed = false;
+static bool g_guest_social_audio_active = false;
+
+static void send_social_audio_prop(uint32_t prop_hash, float val)
+{
+    if (!g_social_audio_fix || !g_ok || !C.sess || !C.sess->connected() || !is_host())
+        return;
+    if (!tribe_logic::is_tribe_social_audio_prop(prop_hash) || !std::isfinite(val))
+        return;
+    const bool is_end = (prop_hash == 0x1C0EA007u || prop_hash == 0x203E9874u);
+    if (game::mode_id() != modes::kTribe && !(is_end && g_host_social_audio_relayed))
+        return;
+    if (prop_hash == 0x1C0EA007u && val >= 0.5f)
+        g_host_social_audio_relayed = false;
+    else if (game::mode_id() == modes::kTribe)
+        g_host_social_audio_relayed = true;
+
+    net::Writer w;
+    w.u8(tribe_logic::kAnimTribeSocialAudio);
+    w.u32(prop_hash);
+    w.f32(val);
+
+    if (tribe_rivals::active()) {
+        uint8_t owner = g_bt_current_tribe ? tribe_rivals::owner_of_tribe(g_bt_current_tribe) : 0xFFu;
+        if (owner >= 8u && !is_end)
+            return;
+        for (const auto& p : C.sess->players()) {
+            if (p.id == 0)
+                continue;
+            if (is_end || p.id == owner || (owner < 8u && rivals::allied(owner, p.id)))
+                anim_send(p.id, w, true);
+        }
+    } else {
+        for (const auto& p : C.sess->players())
+            if (p.id != 0)
+                anim_send(p.id, w, true);
+    }
+}
+
+static void on_tribe_audio_prop(uint32_t prop_hash, float val)
+{
+    send_social_audio_prop(prop_hash, val);
+}
+
+void social_audio_emit_prop(uint32_t prop_hash, float val)
+{
+    if (!g_social_audio_fix || !tribe_logic::is_tribe_social_audio_prop(prop_hash) || !std::isfinite(val))
+        return;
+    audio::set_property(prop_hash, val);
+    send_social_audio_prop(prop_hash, val);
+}
+
+void on_tribe_social_audio_msg(net::Reader& r)
+{
+    uint32_t prop_hash = r.u32();
+    float val = r.f32();
+    if (!r.ok() || !g_social_audio_fix || !tribe_logic::is_tribe_social_audio_prop(prop_hash) || !std::isfinite(val))
+        return;
+    const bool is_end = (prop_hash == 0x1C0EA007u || prop_hash == 0x203E9874u);
+    if (game::mode_id() != modes::kTribe && !(is_end && g_guest_social_audio_active))
+        return;
+    if (audio::set_property(prop_hash, val)) {
+        if (prop_hash == 0x1C0EA007u && val >= 0.5f)
+            g_guest_social_audio_active = false;
+        else if (!is_end)
+            g_guest_social_audio_active = true;
+    }
+}
+
+void social_audio_session_end()
+{
+    if (g_host_social_audio_relayed && g_ok && C.sess && C.sess->connected() && is_host()) {
+        send_social_audio_prop(0x1C0EA007u, 1.0f);
+        send_social_audio_prop(0x203E9874u, 0.0f);
+    }
+    g_host_social_audio_relayed = false;
+    if (g_guest_social_audio_active) {
+        audio::set_property(0x1C0EA007u, 1.0f);
+        audio::set_property(0x203E9874u, 0.0f);
+        g_guest_social_audio_active = false;
+    }
+}
+
+void social_audio_forget()
+{
+    if (g_host_social_audio_relayed && g_ok && C.sess && C.sess->connected() && is_host()) {
+        send_social_audio_prop(0x1C0EA007u, 1.0f);
+        send_social_audio_prop(0x203E9874u, 0.0f);
+    }
+    g_host_social_audio_relayed = false;
+    if (g_guest_social_audio_active) {
+        audio::set_property(0x1C0EA007u, 1.0f);
+        audio::set_property(0x203E9874u, 0.0f);
+        g_guest_social_audio_active = false;
+    }
+}
+
 void theme_hooks_install()
 {
+    audio::set_prop_observer(on_tribe_audio_prop); // BUG-1986: observe Tribal 0x03CDD1A9 social audio
     uintptr_t p = H->sym("SporeCoop::TribeTheme_Play"), m = H->sym("SporeCoop::TribeTheme_Move"),
               st = H->sym("SporeCoop::TribeTheme_Stop");
     if (!p || !m || !st)
@@ -741,6 +845,15 @@ static void* theme_mgr()
     static uintptr_t a_Stage = H->sym("SporeCoop::cTribeUI_Get");
     void* stage = a_Stage ? skg::cdecl_call<void*>(a_Stage) : nullptr;
     return stage && skg::readable((uint8_t*)stage + 0x1C8, 4) ? F<void*>(stage, 0x1C8) : nullptr;
+}
+void stop_theme_slot(int slot)
+{
+    if (slot <= 0 || slot >= 24 || !o_ThemeStop)
+        return;
+    void* mgr = game::mode_id() == modes::kTribe ? theme_mgr() : nullptr;
+    if (!mgr)
+        return;
+    h_ThemeStop(mgr, slot); // BUG-1985: stops locally AND relays kind-6 stop to Guests
 }
 // BUG-1496 (audit TR-11): theme_forget at the session's end only forgot the slots the relay plays, the guest's game
 // stays in Tribe and played them on; and a kind 6 stop that came while the guest was not in Tribe (an editor) was lost
@@ -796,6 +909,7 @@ static void host_emit_theme_stops()
 void theme_forget() // a world change: the slots were the old theme manager's
 {
     host_emit_theme_stops();
+    social_audio_forget(); // BUG-1986
     memset(g_theme_local, 0, sizeof g_theme_local);
     memset(g_theme_later, 0, sizeof g_theme_later);
 }
@@ -803,6 +917,7 @@ void theme_session_end()
 {
     for (uint8_t slot = 1; slot < 24; slot++)
         theme_end_slot(slot, true);
+    social_audio_session_end(); // BUG-1986
     memset(g_theme_local, 0, sizeof g_theme_local);
     g_theme_host_slots = 0;
 }

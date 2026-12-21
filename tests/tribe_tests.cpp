@@ -1263,6 +1263,31 @@ static void bug1982_combatant_alive()
     CHECK(!read_alive());
 }
 
+static void bug1986_and_1987_tribe_audio_and_selection()
+{
+    using namespace tribe_logic;
+    // BUG-1986: all 12 verified Tribal SocialSession 0x03CDD1A9 audio property hashes
+    const uint32_t props[] = {0x3F9F7E1Au, 0x3F9F7E1Bu, 0x3F9F7E18u, 0x40F3A3B0u, 0x71D8757Fu, 0xE491E7A0u,
+                              0x3415C241u, 0xE3F56950u, 0x29E31A31u, 0x52FB8F90u, 0x203E9874u, 0x1C0EA007u};
+    for (uint32_t h : props)
+        CHECK(is_tribe_social_audio_prop(h));
+    CHECK(!is_tribe_social_audio_prop(0u));
+    CHECK(!is_tribe_social_audio_prop(0x8208C446u)); // Creature infight is not a Tribe social prop
+    CHECK(!is_tribe_social_audio_prop(0x413DF353u)); // Creature crg_meteors is not a Tribe social prop
+
+    // BUG-1986: Host holding instruments / joining active Together performance can socialize without Chieftain
+    CHECK(choose_social_override(true, true, false, 0x2B, true, true, false, true) == 0x27);
+    CHECK(choose_social_override(true, true, false, 0x2B, true, true, false, false) == 0x2B);
+    CHECK(choose_social_override(true, true, true, 0x2B, true, true, false, true) == 0x2B); // Rivals untouched
+
+    // BUG-1987: mixed/bulk selection suppresses foreign-ownership toast; pure foreign click still notifies
+    CHECK(should_notify_foreign_selection(true, 0, 1));
+    CHECK(should_notify_foreign_selection(true, 0, 3));
+    CHECK(!should_notify_foreign_selection(true, 2, 3));  // mixed bulk select -> silent
+    CHECK(!should_notify_foreign_selection(true, 2, 0));  // own only -> silent
+    CHECK(!should_notify_foreign_selection(false, 0, 1)); // fix disabled -> silent
+}
+
 int main(int argc, char** argv)
 {
     g_nofix = argc > 1 && !strcmp(argv[1], "--nofix");
@@ -1291,6 +1316,7 @@ int main(int argc, char** argv)
     bug1810_tribe_together_design();
     bug1854_to_1858_wave1c_tribe_fixes();
     bug1982_combatant_alive();
+    bug1986_and_1987_tribe_audio_and_selection();
     if (g_fail) {
         printf("tribe_tests: %d FAILED\n", g_fail);
         return 1;

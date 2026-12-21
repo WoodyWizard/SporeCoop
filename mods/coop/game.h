@@ -416,6 +416,12 @@ using AiSkipFn = bool (*)(void* creature);
 void set_ai_skip(AiSkipFn fn);
 uint32_t ai_swaps(); // NPC ticks run with a puppet as the player (diagnostics)
 void swap_guard_tick();          // once per frame: undo an NPC tick's avatar swap a fault left open (BUG-0110)
+// BUG-1985: BT helpers and Creature combat-music counter diagnostics
+bool has_bt_node(void* c, uint32_t node_id);
+void exit_bt(void* c);
+uint32_t combat_music_counter();
+uint32_t combat_music_heals();
+uint32_t combat_music_underflows();
 bool lend_ledger_on();           // BUG-0882 (game.lend_ledger): lent state in the ledger, call guards reset per frame
 uint32_t call_guards_reset();
 void set_swap_guard(bool on);    // tests (off: no undo)
