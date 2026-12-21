@@ -1141,12 +1141,25 @@ static void test_social_logic()
         CHECK(!unblock_guest_social_status(5, true, true, true, false, 12, false, 12, 1, true));         // host away
         CHECK(!unblock_guest_social_status(5, true, true, false, true, 12, false, 12, 1, true));         // downed
 
-        // BUG-1984: result_matches_engage_seq ignores stale rejections from superseded engagements on same NPC
+        // BUG-1984 / BUG-1990: rapid re-engagement on same NPC ignores stale packets from superseded attempt
+        // across K_RESULT, K_PROMPT, K_PROGRESS, K_ACT, and K_CANCEL while keeping seq == 0 legacy compat.
         CHECK(result_matches_engage_seq(true, false, 5, 5));
         CHECK(!result_matches_engage_seq(true, false, 4, 5));
         CHECK(result_matches_engage_seq(true, false, 0, 5));  // legacy host without seq
         CHECK(result_matches_engage_seq(true, true, 4, 5));   // positive wins always apply
         CHECK(result_matches_engage_seq(false, false, 4, 5)); // other player's result untouched
+        CHECK(prompt_matches_engage_seq(5, 5));
+        CHECK(!prompt_matches_engage_seq(4, 5));
+        CHECK(prompt_matches_engage_seq(0, 5));
+        CHECK(progress_matches_engage_seq(5, 5));
+        CHECK(!progress_matches_engage_seq(4, 5));
+        CHECK(progress_matches_engage_seq(0, 5));
+        CHECK(act_matches_game_seq(5, 5));
+        CHECK(!act_matches_game_seq(4, 5));
+        CHECK(act_matches_game_seq(0, 5));
+        CHECK(cancel_matches_game_seq(5, 5));
+        CHECK(!cancel_matches_game_seq(4, 5));
+        CHECK(cancel_matches_game_seq(0, 5));
 
         // BUG-1859 (P1-6): block world target re-click auto-Sing during Dance/Charm/Pose, allow HUD bar & keys
         CHECK(block_reclick_sing(false, true, true, 2, 1));   // world re-click Sing during Dance prompt -> block

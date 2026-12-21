@@ -338,12 +338,39 @@ inline bool unblock_guest_social_status(int native_status, bool is_guest, bool i
     return proxy_social_mode != 0;
 }
 
-// BUG-1984: ignore a stale negative K_RESULT from a superseded engagement sequence on the same NPC.
+// BUG-1984 / BUG-1990: sequence matching for Creature social messages across rapid re-engagements.
+// Either side having seq == 0 indicates a legacy peer without trailing sequence support (accepted).
+inline bool social_seq_matches(uint16_t msg_seq, uint16_t current_seq)
+{
+    if (msg_seq == 0 || current_seq == 0)
+        return true;
+    return msg_seq == current_seq;
+}
+
+// BUG-1984 / BUG-1990: ignore a stale negative K_RESULT from a superseded engagement sequence on the same NPC.
 inline bool result_matches_engage_seq(bool mine, bool ok, uint16_t result_seq, uint16_t current_seq)
 {
-    if (!mine || ok || result_seq == 0 || current_seq == 0)
+    if (!mine || ok)
         return true;
-    return result_seq == current_seq;
+    return social_seq_matches(result_seq, current_seq);
+}
+
+// BUG-1990: ignore stale K_PROMPT / K_PROGRESS / K_ACT / K_CANCEL from a superseded attempt on the same NPC.
+inline bool prompt_matches_engage_seq(uint16_t prompt_seq, uint16_t current_seq)
+{
+    return social_seq_matches(prompt_seq, current_seq);
+}
+inline bool progress_matches_engage_seq(uint16_t progress_seq, uint16_t current_seq)
+{
+    return social_seq_matches(progress_seq, current_seq);
+}
+inline bool act_matches_game_seq(uint16_t act_seq, uint16_t game_seq)
+{
+    return social_seq_matches(act_seq, game_seq);
+}
+inline bool cancel_matches_game_seq(uint16_t cancel_seq, uint16_t game_seq)
+{
+    return social_seq_matches(cancel_seq, game_seq);
 }
 
 // BUG-1942: only the engaged NPC can perform a guest prompt or change the re-click guard.

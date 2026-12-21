@@ -49,8 +49,10 @@ bool suppress_proxy_anim(uint16_t proxy_id, double now);
 bool is_guest_social_npc(void* c);
 // host (BUG-1843): true when host avatar is currently socializing with c (keep mpAvatar on host)
 bool host_is_socializing_with(void* c, double now);
-// guest (BUG-1842): send early pre-engage hold to host when clicking a wild proxy in social stance
+// guest (BUG-1842 / BUG-1990): send early pre-engage hold to host when clicking a wild proxy in social stance,
+// or remember a > 24 m click so guest_tick fires send_pre_engage once the guest walks into 24 m.
 void send_pre_engage(uint16_t proxy_id);
+void remember_pre_engage_target(uint16_t proxy_id);
 std::string species_dump(); // coop.social species (tests)
 std::string solo_dump();    // coop.social solo (tests, BUG-1527): the guest's own species events kept while the host is away
 extern unsigned g_stage_msg_win; // 0x60B4123 (a social win) seen by the creature-stage handler (tests)

@@ -1342,9 +1342,12 @@ static void SK_STDCALL h_PosseRelay(uint32_t lo, uint32_t hi)
                 px_obj = (uint8_t*)tgt - game::kCombatOff;
             }
             if (pid != 0xFFFF && px_obj && game::creature_listed(px_obj) && !game::is_dead(px_obj) &&
-                !guest_pack_member(pid, px_obj) && !proxy_in_host_pack(px_obj) &&
-                net::dist(game::position(av), game::position(px_obj)) <= 24.0f) {
-                social::send_pre_engage(pid);
+                !guest_pack_member(pid, px_obj) && !proxy_in_host_pack(px_obj)) {
+                const float d = net::dist(game::position(av), game::position(px_obj));
+                if (d <= 24.0f)
+                    social::send_pre_engage(pid);
+                else if (d <= 60.0f)
+                    social::remember_pre_engage_target(pid);
             }
         }
     }
