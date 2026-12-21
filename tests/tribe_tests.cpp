@@ -1286,6 +1286,61 @@ static void bug1986_and_1987_tribe_audio_and_selection()
     CHECK(!should_notify_foreign_selection(true, 2, 3));  // mixed bulk select -> silent
     CHECK(!should_notify_foreign_selection(true, 2, 0));  // own only -> silent
     CHECK(!should_notify_foreign_selection(false, 0, 1)); // fix disabled -> silent
+
+    // BUG-1991: Tribal social audio shutdown sends and applies BOTH stop + win-flag reset even after leaving Tribe,
+    // and repeated shutdown calls are strictly idempotent.
+    {
+        SocialAudioRelayState st;
+        auto run_end = [&](bool host_in_tribe, bool guest_in_tribe) -> std::pair<int, int> {
+            int sent = 0, applied = 0;
+            if (st.host_needs_end()) {
+                for (auto [h, v] : {std::pair{kTribeSocialAudioStop, 1.0f}, std::pair{kTribeSocialAudioWin, 0.0f}}) {
+                    if (st.host_should_send(host_in_tribe, h, /*force_end=*/true)) {
+                        st.host_note_sent(host_in_tribe, h, v, /*force_end=*/true);
+                        sent++;
+                        if (st.guest_should_apply(guest_in_tribe, h)) {
+                            st.guest_note_applied(h, v);
+                            applied++;
+                        }
+                    }
+                }
+            }
+            st.host_mark_ended();
+            return {sent, applied};
+        };
+
+        // Case 1: performance active, shutdown while still inside Tribe
+        CHECK(st.host_should_send(true, 0x40F3A3B0u));
+        st.host_note_sent(true, 0x40F3A3B0u, 2.0f);
+        CHECK(st.guest_should_apply(true, 0x40F3A3B0u));
+        st.guest_note_applied(0x40F3A3B0u, 2.0f);
+        auto [s1, a1] = run_end(true, true);
+        CHECK(s1 == 2 && a1 == 2 && !st.host_needs_end() && !st.guest_needs_end());
+
+        // Case 2: performance active, both peers leave Tribe mid-performance -> STILL sends 2/2 and applies 2/2
+        st.host_note_sent(true, 0x40F3A3B0u, 2.0f);
+        st.guest_note_applied(0x40F3A3B0u, 2.0f);
+        auto [s2, a2] = run_end(false, false);
+        CHECK(s2 == 2 && a2 == 2 && !st.host_needs_end() && !st.guest_needs_end());
+
+        // Case 3: repeated shutdown call is idempotent (0 sent, 0 applied)
+        auto [s3, a3] = run_end(false, false);
+        CHECK(s3 == 0 && a3 == 0);
+
+        // Case 4: natural stop (without force_end) after leaving Tribe STILL allows win-flag reset immediately after stop
+        st.host_note_sent(true, 0x40F3A3B0u, 1.0f);
+        st.guest_note_applied(0x40F3A3B0u, 1.0f);
+        CHECK(st.host_should_send(false, kTribeSocialAudioStop));
+        st.host_note_sent(false, kTribeSocialAudioStop, 1.0f);
+        CHECK(st.host_should_send(false, kTribeSocialAudioWin));
+        st.host_note_sent(false, kTribeSocialAudioWin, 0.0f);
+        CHECK(!st.host_needs_end());
+        CHECK(st.guest_should_apply(false, kTribeSocialAudioStop));
+        st.guest_note_applied(kTribeSocialAudioStop, 1.0f);
+        CHECK(st.guest_should_apply(false, kTribeSocialAudioWin));
+        st.guest_note_applied(kTribeSocialAudioWin, 0.0f);
+        CHECK(!st.guest_needs_end());
+    }
 }
 
 int main(int argc, char** argv)

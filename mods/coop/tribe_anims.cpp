@@ -732,22 +732,19 @@ static void SK_THISCALL h_ThemeStop(void* mgr, int slot)
 static bool g_social_audio_fix = true;
 COOP_FIX("tribe.social_audio", "BUG-1986", g_social_audio_fix,
          "tribe: relay Tribal social performance music and instrument hit audio (0x03CDD1A9) to guests");
-static bool g_host_social_audio_relayed = false;
-static bool g_guest_social_audio_active = false;
+static tribe_logic::SocialAudioRelayState g_social_audio;
 
-static void send_social_audio_prop(uint32_t prop_hash, float val)
+static void send_social_audio_prop(uint32_t prop_hash, float val, bool force_end = false)
 {
     if (!g_social_audio_fix || !g_ok || !C.sess || !C.sess->connected() || !is_host())
         return;
-    if (!tribe_logic::is_tribe_social_audio_prop(prop_hash) || !std::isfinite(val))
+    if (!std::isfinite(val))
         return;
-    const bool is_end = (prop_hash == 0x1C0EA007u || prop_hash == 0x203E9874u);
-    if (game::mode_id() != modes::kTribe && !(is_end && g_host_social_audio_relayed))
+    const bool in_tribe = (game::mode_id() == modes::kTribe);
+    if (!g_social_audio.host_should_send(in_tribe, prop_hash, force_end))
         return;
-    if (prop_hash == 0x1C0EA007u && val >= 0.5f)
-        g_host_social_audio_relayed = false;
-    else if (game::mode_id() == modes::kTribe)
-        g_host_social_audio_relayed = true;
+    const bool is_end = force_end || tribe_logic::is_tribe_social_audio_end_prop(prop_hash);
+    g_social_audio.host_note_sent(in_tribe, prop_hash, val, force_end);
 
     net::Writer w;
     w.u8(tribe_logic::kAnimTribeSocialAudio);
@@ -788,46 +785,33 @@ void on_tribe_social_audio_msg(net::Reader& r)
 {
     uint32_t prop_hash = r.u32();
     float val = r.f32();
-    if (!r.ok() || !g_social_audio_fix || !tribe_logic::is_tribe_social_audio_prop(prop_hash) || !std::isfinite(val))
+    if (!r.ok() || !g_social_audio_fix || !std::isfinite(val))
         return;
-    const bool is_end = (prop_hash == 0x1C0EA007u || prop_hash == 0x203E9874u);
-    if (game::mode_id() != modes::kTribe && !(is_end && g_guest_social_audio_active))
+    const bool in_tribe = (game::mode_id() == modes::kTribe);
+    if (!g_social_audio.guest_should_apply(in_tribe, prop_hash))
         return;
-    if (audio::set_property(prop_hash, val)) {
-        if (prop_hash == 0x1C0EA007u && val >= 0.5f)
-            g_guest_social_audio_active = false;
-        else if (!is_end)
-            g_guest_social_audio_active = true;
+    if (audio::set_property(prop_hash, val))
+        g_social_audio.guest_note_applied(prop_hash, val);
+}
+
+// BUG-1991: Unified atomic shutdown for both session end and stage/world forget.
+// Decides once for the full two-step stop + win-flag reset sequence and clears state strictly after both run.
+static void social_audio_end()
+{
+    if (g_social_audio.host_needs_end() && g_ok && C.sess && C.sess->connected() && is_host()) {
+        send_social_audio_prop(tribe_logic::kTribeSocialAudioStop, 1.0f, /*force_end=*/true);
+        send_social_audio_prop(tribe_logic::kTribeSocialAudioWin, 0.0f, /*force_end=*/true);
+    }
+    g_social_audio.host_mark_ended();
+    if (g_social_audio.guest_needs_end()) {
+        audio::set_property(tribe_logic::kTribeSocialAudioStop, 1.0f);
+        audio::set_property(tribe_logic::kTribeSocialAudioWin, 0.0f);
+        g_social_audio.guest_mark_ended();
     }
 }
 
-void social_audio_session_end()
-{
-    if (g_host_social_audio_relayed && g_ok && C.sess && C.sess->connected() && is_host()) {
-        send_social_audio_prop(0x1C0EA007u, 1.0f);
-        send_social_audio_prop(0x203E9874u, 0.0f);
-    }
-    g_host_social_audio_relayed = false;
-    if (g_guest_social_audio_active) {
-        audio::set_property(0x1C0EA007u, 1.0f);
-        audio::set_property(0x203E9874u, 0.0f);
-        g_guest_social_audio_active = false;
-    }
-}
-
-void social_audio_forget()
-{
-    if (g_host_social_audio_relayed && g_ok && C.sess && C.sess->connected() && is_host()) {
-        send_social_audio_prop(0x1C0EA007u, 1.0f);
-        send_social_audio_prop(0x203E9874u, 0.0f);
-    }
-    g_host_social_audio_relayed = false;
-    if (g_guest_social_audio_active) {
-        audio::set_property(0x1C0EA007u, 1.0f);
-        audio::set_property(0x203E9874u, 0.0f);
-        g_guest_social_audio_active = false;
-    }
-}
+void social_audio_session_end() { social_audio_end(); }
+void social_audio_forget() { social_audio_end(); }
 
 void theme_hooks_install()
 {

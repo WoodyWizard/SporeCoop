@@ -686,6 +686,9 @@ constexpr uint8_t kAnimTribeEvent = 28;      // MSG_TRIBE_ANIM sub-kind: host ->
 constexpr uint8_t kAnimTribeMaxHp = 29;      // MSG_TRIBE_ANIM sub-kind: host -> guest member max HP for ratio sync (BUG-1856)
 constexpr uint8_t kAnimTribeSocialAudio = 30; // MSG_TRIBE_ANIM sub-kind: host -> guest Tribal social 0x03CDD1A9 audio prop (BUG-1986)
 
+constexpr uint32_t kTribeSocialAudioWin = 0x203E9874u;  // victory stinger / win flag reset
+constexpr uint32_t kTribeSocialAudioStop = 0x1C0EA007u; // stop social performance music
+
 // BUG-1986: Exact 12 EA Snd procedural audio properties written by Tribal SocialSession BT
 // (0x00DA2F30, 0x00DA0100, 0x00D9FE60) via AudioSystem command 0x03CDD1A9.
 inline bool is_tribe_social_audio_prop(uint32_t prop_hash)
@@ -701,13 +704,92 @@ inline bool is_tribe_social_audio_prop(uint32_t prop_hash)
     case 0xE3F56950u: // didgeridoo hit count
     case 0x29E31A31u: // wooden horns hit count
     case 0x52FB8F90u: // matched instrument hit chime
-    case 0x203E9874u: // victory stinger / win flag reset
-    case 0x1C0EA007u: // stop social performance music
+    case kTribeSocialAudioWin:
+    case kTribeSocialAudioStop:
         return true;
     default:
         return false;
     }
 }
+
+inline bool is_tribe_social_audio_end_prop(uint32_t prop_hash)
+{
+    return prop_hash == kTribeSocialAudioStop || prop_hash == kTribeSocialAudioWin;
+}
+
+// BUG-1991: Atomic two-step shutdown state machine for Tribal social performance audio (Stop + Win-flag reset).
+// Decides once for the whole shutdown sequence and keeps the second reset step eligible even after leaving Tribe.
+struct SocialAudioRelayState {
+    bool host_active = false;
+    bool host_win_reset_pending = false;
+    bool guest_active = false;
+    bool guest_win_reset_pending = false;
+
+    bool host_should_send(bool in_tribe, uint32_t prop_hash, bool force_end = false) const
+    {
+        if (!is_tribe_social_audio_prop(prop_hash))
+            return false;
+        if (force_end)
+            return true;
+        if (in_tribe)
+            return true;
+        return is_tribe_social_audio_end_prop(prop_hash) && (host_active || host_win_reset_pending);
+    }
+
+    void host_note_sent(bool in_tribe, uint32_t prop_hash, float val, bool force_end = false)
+    {
+        if (force_end)
+            return; // unified shutdown clears state once after both stop + win-reset complete
+        if (prop_hash == kTribeSocialAudioStop && val >= 0.5f) {
+            host_active = false;
+            host_win_reset_pending = true;
+        } else if (prop_hash == kTribeSocialAudioWin && val <= 0.0f) {
+            host_win_reset_pending = false;
+        } else if (in_tribe) {
+            host_active = true;
+            if (prop_hash == kTribeSocialAudioWin && val > 0.0f)
+                host_win_reset_pending = true;
+        }
+    }
+
+    bool host_needs_end() const { return host_active || host_win_reset_pending; }
+    void host_mark_ended()
+    {
+        host_active = false;
+        host_win_reset_pending = false;
+    }
+
+    bool guest_should_apply(bool in_tribe, uint32_t prop_hash) const
+    {
+        if (!is_tribe_social_audio_prop(prop_hash))
+            return false;
+        if (in_tribe)
+            return true;
+        return is_tribe_social_audio_end_prop(prop_hash) && (guest_active || guest_win_reset_pending);
+    }
+
+    void guest_note_applied(uint32_t prop_hash, float val)
+    {
+        if (prop_hash == kTribeSocialAudioStop && val >= 0.5f) {
+            guest_active = false;
+            guest_win_reset_pending = true;
+        } else if (prop_hash == kTribeSocialAudioWin && val <= 0.0f) {
+            guest_win_reset_pending = false;
+        } else if (!is_tribe_social_audio_end_prop(prop_hash)) {
+            guest_active = true;
+        } else if (prop_hash == kTribeSocialAudioWin && val > 0.0f) {
+            guest_active = true;
+            guest_win_reset_pending = true;
+        }
+    }
+
+    bool guest_needs_end() const { return guest_active || guest_win_reset_pending; }
+    void guest_mark_ended()
+    {
+        guest_active = false;
+        guest_win_reset_pending = false;
+    }
+};
 
 // BUG-1987: Only notify about refused foreign selections when NO own members were selected in the same bulk click/box.
 inline bool should_notify_foreign_selection(bool fix, unsigned own_selected_n, unsigned foreign_refused_n)
