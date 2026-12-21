@@ -102,7 +102,7 @@ def mod_counter_keys(root):
                 km = re.search(r'(\w+)=$', fmt[:sm.start()])
                 if km:
                     a = re.sub(r'^\((?:unsigned|int|double|float|long|uint32_t|size_t)\)\s*', '', args[i])
-                    (counters if re.fullmatch(r'\(?g_(?:n\.)?\w+(?:\.size\(\))?\)?', a) else other).add(km.group(1))
+                    (counters if re.fullmatch(r'\(?g_(?:(?:n|lobby|wstate|diag_ui|transfer|vote_stats|puppet_stats)\.)?\w+(?:\.size\(\))?\)?', a) else other).add(km.group(1))
     return counters - other
 
 
