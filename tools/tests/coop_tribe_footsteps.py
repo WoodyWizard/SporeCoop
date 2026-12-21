@@ -16,7 +16,7 @@ muted: the test reads each game's own audio commands (`coop.audio`) of the foots
 2. 60 s; then each game's footstep plays with the epic flag (parameter 0x48DEF6D = 1).
 PASS: the host's game played at least 15, the guest's game from half to twice the host's count.
 
-SPORE_FIX_OFF=npc.epic_steps: the guest's game plays none (FAIL).
+npc.epic_steps off failed (retired in 0.8.10): the guest's game plays none.
 
   SPORE_LANE=9 python3 tools/tests/coop_tribe_footsteps.py
 """

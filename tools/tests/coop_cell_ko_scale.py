@@ -19,7 +19,7 @@ the world around it, far from the partner and the food, and nobody could revive 
 5. The host swims right next to the guest (`coop.pool tp 1 0 <guest id>`, next to the guest's cell as
    the host's game draws it): the guest's own game revives it (downed=0, revives +1) before its 10 s end.
 
-SPORE_FIX_OFF=cell.down_scale must FAIL at 4 (the cell held at the old metres: 2-3x the place).
+cell.down_scale off failed at 4 (retired in 0.8.10; the cell held at the old metres: 2-3x the place).
 
   SPORE_LANE=2 python3 tools/tests/coop_cell_ko_scale.py
 """

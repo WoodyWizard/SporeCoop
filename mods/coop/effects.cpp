@@ -355,9 +355,7 @@ static void make_transform(uint8_t* xf, const net::Vec3& p)
 // the games do not share) it was played metres under or over the receiver's ground. The sender now appends the
 // effect's height over its own ground (an f32 after the transform: older SporeCoop stops reading before it, as the
 // NPC states' agl trailer, BUG-0425) and the receiver puts the effect at that height over ITS ground, as every
-// remote body. `coop.fix effects.ground off`: the sender's absolute position (0.7.10).
-static bool g_ground_fix = true;
-COOP_FIX("effects.ground", "BUG-0608", g_ground_fix, "effects: an effect in the world is played on the receiver's own ground (impacts, splashes)");
+// remote body (BUG-0608).
 constexpr float kGroundAglMax = 30.f; // m: farther off the ground (a sky effect) the absolute position is kept
 static uint32_t g_ground_moved;
 static float sender_agl(const net::Vec3& p)
@@ -371,7 +369,7 @@ static float sender_agl(const net::Vec3& p)
 // the transform's position (xf + 4) at `agl` over this game's ground; false: left as sent
 static bool onto_own_ground(uint8_t* xf, float agl)
 {
-    if (!g_ground_fix || !net::agl_known(agl))
+    if (!net::agl_known(agl))
         return false;
     float* f = (float*)(xf + 4);
     float r = std::sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);

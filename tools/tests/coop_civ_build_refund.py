@@ -14,7 +14,7 @@ guest's reconcile then demolished the guest's building as an extra one and the p
    guest's build finds no plot left there.
 3. After 6 s: the city has one building more in each game (the host's), the money (each game's own) went down by the
    price of one house only, not two.
-SPORE_FIX_OFF=civ.build_refund: the money went down by two prices (FAIL).
+civ.build_refund off failed (retired in 0.8.10): the money went down by two prices.
 """
 import re
 import time

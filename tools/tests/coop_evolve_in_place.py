@@ -26,7 +26,7 @@ Checked for 60 s after the host is back in its stage, on the guest's game:
   --species-late N (Creature, BUG-1057): the guest's game takes the host's evolved species as not known for the first N
   frames it tries to write the world's player species (`coop.creations ps_null N`, as a species registered a little
   later); its world's player species must still become the host's new one.
-  SPORE_FIX_OFF=creations.species_retry with --species-late: the write is lost (FAIL).
+  creations.species_retry off with --species-late failed (retired in 0.8.10): the write is lost.
 
   --guest-creations (BUG-1196): the guest has creations of its own (creations-guest) but none chosen and no record of
   this world (BUG-0345: it plays the world's species, the host's): it follows in place all the same (most players have

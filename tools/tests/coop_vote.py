@@ -60,7 +60,7 @@ def main():
     while time.time() - t0 < 30 and mode(host) != m0:
         time.sleep(1)
     ck(mode(host) == m0, 'the host is back in its stage')
-    # the notice (BUG-1258, core.evolve_notice): in creature.mode own (the default) every player evolves its own
+    # the notice (BUG-1258, core.evolve_notice retired in 0.8.10): in creature.mode own (the default) every player evolves its own
     # creature: "Alice evolved its creature"; creature.mode host: "Alice evolved the species: everybody gets the new
     # body" (this test expected the second text in every mode until 0.7.16's final check, BUG-1342)
     told = 'evolved the species' if settings_lib.get(host, 'creature.mode') == 1 else 'Alice evolved its creature'

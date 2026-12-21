@@ -17,7 +17,7 @@ and the avatar normalizing scale are applied only to the world's player species
 PASS: the guest's own creature grows by the factor the host's grows by (within 2 %: the brain factor 1.1 and the
 normalizing scale of the level, x1.15 on the fixture), and in each game the
 partner's puppet is the partner's own size x 1.15 (the spawn's factor) after the upgrade, within 2 %.
-FAIL: SPORE_FIX_OFF=creature.own_scale (the guest's creature stays the same size), SPORE_FIX_OFF=creature.puppet_scale
+FAIL: SPORE_FIX_OFF=creature.own_scale (the guest's creature stays the same size); creature.puppet_scale off failed (retired in 0.8.10)
 (the puppets keep their spawn size).
 
   SPORE_LANE=7 python3 tools/tests/coop_creature_grow.py

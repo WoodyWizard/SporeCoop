@@ -12,7 +12,7 @@ not to the player whose vehicles took it.
 3. The guest's real attack: it selects its vehicles, clicks the city and the crosshair of the city menu.
 4. Up to 5 min: the game's own siege (the vehicles' shots, the buildings falling, the hall's capture meter) takes the
    city. Then on both games: the city's political id is the player civilization's and its owner is the guest (1).
-   SPORE_FIX_OFF=civ.capture_credit: the city is the host's (owner 0, its vehicle was nearest): FAIL.
+   civ.capture_credit off failed (retired in 0.8.10): the city is the host's (owner 0, its vehicle was nearest).
 """
 import random
 import re

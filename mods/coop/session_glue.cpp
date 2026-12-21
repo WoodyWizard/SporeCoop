@@ -151,14 +151,9 @@ static bool evolve_inplace_ok(uint8_t id, const Remote& r, uint32_t stage)
 // everybody gets the new body"): the host's return from an editor was told to everybody as the species' new body for
 // all. In Creature every player makes its own creature (the landfall editor: own editors, BUG-0315 / BUG-1240; the
 // mating evolution: offers, BUG-0516) unless the session plays one creature (creature.mode host). On: the notice says
-// the host made / evolved its creature. Off: "everybody gets the new body" (0.7.15).
-static bool g_evolve_notice_fix = true;
-COOP_FIX("core.evolve_notice", "BUG-1258", g_evolve_notice_fix,
-         "creature: the host's evolution is told as its own creature's, not as everybody's new body (each player evolves its own)");
+// the host made / evolved its creature (BUG-1258).
 bool evolve_own_text(uint32_t to)
 {
-    if (!g_evolve_notice_fix)
-        return false;
     if (to == modes::kCreature || to == modes::kCell)
         return !host_creature_mode() || rivals::active_in_mode(to);
     if (to == modes::kEdit || to == modes::kEditor)

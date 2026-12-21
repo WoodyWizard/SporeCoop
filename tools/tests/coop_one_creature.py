@@ -21,7 +21,7 @@ all was well while the screen was black. After the swaps the guest's health is a
 SPORE_FIX_OFF=settings.all (creature.mode reads its default, each player's own): step 2 must FAIL.
 SPORE_FIX_OFF=core.evo_flag_clear: steps 5 and 6 must FAIL (a black screen); ONE_CREATURE_PROBE=1 then shows whether
 the picture comes back (60 s, input, F9, the game's flag cleared by hand).
-SPORE_FIX_OFF=creations.swap_health: the health check of step 1 must FAIL (10 of 16 after the swap).
+creations.swap_health off failed at step 1 (retired in 0.8.10; 10 of 16 after the swap).
 
   SPORE_LANE=6 python3 tools/tests/coop_one_creature.py
 """

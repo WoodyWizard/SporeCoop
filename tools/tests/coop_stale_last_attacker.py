@@ -6,7 +6,7 @@ game (the NPC's last attacker, combatant +0x28 = creature +0x5D0, is then the pu
 puppet away as on the partner's death (`coop.puppet respawn`). Checked in the host's own memory, every round:
 * the NPC's +0x5D0 no longer names the destroyed puppet 1 s after the destroy;
 * the destroyed puppet's block is freed (its cCreatureAnimal vtable 0x146A080 gone) within 6 s.
-Without the fix (SPORE_FIX_OFF=npc.stale_last_attacker) the NPC keeps its reference and the block lives on with
+Without the fix (npc.stale_last_attacker off failed, retired in 0.8.10) the NPC keeps its reference and the block lives on with
 count 1 until that NPC is hit by somebody else (25 s and more). No fault on either game.
 
   SPORE_LANE=4 python3 tools/tests/coop_stale_last_attacker.py [--rounds 3]

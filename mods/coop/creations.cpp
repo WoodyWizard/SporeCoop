@@ -201,9 +201,7 @@ static uint32_t* player_species_slot()
 }
 // BUG-1057: the request was cleared before the species was looked up: a species this game did not know yet in that
 // frame (species_by_key null) lost the write for good and the world kept the host's previous species. Now the
-// request stays while the species is unknown, for kPsRetry s. `coop.fix creations.species_retry off`: one try (0.7.13)
-static bool g_ps_retry_fix = true;
-COOP_FIX("creations.species_retry", "BUG-1057", g_ps_retry_fix, "creations: the world's player species follows the host's evolved one also when that species is known a few frames later");
+// request stays while the species is unknown, for kPsRetry s (BUG-1057).
 constexpr double kPsRetry = 10.0;
 static double g_ps_since;
 unsigned g_ps_retries, g_ps_lost, g_ps_test_null; // (tests: frames species_by_key is taken as null)
@@ -226,7 +224,7 @@ static void player_species_tick()
         double now = H->time_seconds();
         if (!g_ps_since)
             g_ps_since = now;
-        if (g_ps_retry_fix && now - g_ps_since < kPsRetry) {
+        if (now - g_ps_since < kPsRetry) {
             g_ps_retries++;
             return; // (kept: tried again next frame)
         }
@@ -748,9 +746,7 @@ constexpr size_t kMaxRxDescBytes = 4u << 20;         // BUG-1746: 4 MiB total ca
 // BUG-0726: a model with a part this game lacks was refused for a caller that cannot pass another key to the game
 // (a building: cCity::SetBuildingModel reads the civ's design key itself) and the host's building was left out of
 // the guest's city. Since BUG-0469 (review) the copy with the substitutes answers the model's OWN key (above every
-// package of the game), so such a caller builds the copy too. `coop.fix content.building_copy off`: refused (0.7.10).
-static bool g_building_copy_fix = true;
-COOP_FIX("content.building_copy", "BUG-0726", g_building_copy_fix, "creations: a building whose design names a part this game lacks is built from the copy with substitutes (under the design's own key), not left out");
+// package of the game), so such a caller builds the copy too (BUG-0726).
 
 // the part prop entries (type kPartProp, the 4 part groups) of one package file of this game, read once
 struct PartFile {
@@ -2231,7 +2227,7 @@ std::map<std::pair<uint8_t, uint32_t>, Model> g_model_use; // (kind, instance) -
 static std::set<std::pair<uint64_t, uint32_t>> g_model_logged;    // (kind+model, id) already logged
 static unsigned g_models_checked, g_models_same, g_models_substituted, g_models_refused, g_models_unreadable;
 
-Model ensure_model(const Key& model, ModelKind kind, bool allow_copy)
+Model ensure_model(const Key& model, ModelKind kind, bool /*allow_copy*/)
 {
     if (!g_all_kinds_fix || !model.instance)
         return {Model::kSame, model}; // 0.7.3.5 (the key as the caller got it), or the game's own design
@@ -2293,11 +2289,6 @@ Model ensure_model(const Key& model, ModelKind kind, bool allow_copy)
         Model m{Model::kSame, model};
         g_models_same++;
         return remember(m);
-    }
-    if (!allow_copy && !g_building_copy_fix) { // the caller cannot pass another key to the game (a building)
-        H->log(M, SK_INFO, "creations: content: %s model %08X has %u id(s) this game does not have: not built here",
-               name, model.instance, (unsigned)(bad.size() + bad_paints.size()));
-        return refuse();
     }
     std::string whose = std::string("model ") + hex(model.instance);
     unsigned n = substitute_parts(recs, kind, whose, g_design_descs_fix ? &g_rx_descs : nullptr);
@@ -3244,16 +3235,13 @@ static bool alias_skip(uint32_t hi)
 // BUG-0819: the alias is the host's world's: while this guest plays a world of its own (own_world::elsewhere, or a
 // Space save of its own) its game gives its own creation for its own keys again, as at the session end (its own
 // nests showed the host's creature, and a herd member spawned meanwhile could carry our key into that save); it comes
-// back when the guest plays the host's world again. Off: aliased wherever the guest plays (0.7.12).
-static bool g_alias_own_world_fix = true;
-COOP_FIX("creations.alias_own_world", "BUG-0819", g_alias_own_world_fix,
-         "creature: a guest's own world gives the guest's own creations for its keys, not the host's");
+// back when the guest plays the host's world again (BUG-0819).
 unsigned g_alias_own_undone;
 static void alias_tick()
 {
     if (!g_host_alias_fix || !C.sess || C.sess->my_id() == 0)
         return;
-    if (g_alias_own_world_fix && (own_world::elsewhere() || own_world::space_other())) {
+    if (own_world::elsewhere() || own_world::space_other()) {
         for (auto& [hi, a] : g_alias)
             if (a.prof) {
                 alias_undo(hi, a);
@@ -3887,13 +3875,11 @@ bool avatar_swap_settling(double now)
 // BUG-0928: SetSpecies gives the avatar the new species' health maximum and leaves its health as it was: a guest
 // that went from its own creature (16 of 16) to the host's (10 at most) had 16 of 10 (a bar of "16" over a body
 // with 10, regenerating on top), and the way back left a full creature at 10 of 16. On: the avatar keeps the share
-// of its health over the swap (full stays full, half stays half). Off: the old number stays.
-static bool g_swap_health_fix = true;
-COOP_FIX("creations.swap_health", "BUG-0928", g_swap_health_fix, "creations: the avatar keeps its share of health when its creature is swapped");
+// of its health over the swap (full stays full, half stays half, BUG-0928).
 static void swap_health(void* av, float hp0, float max0)
 {
     float max1 = game::max_health(av);
-    if (!g_swap_health_fix || game::is_dead(av) || !(hp0 > 0) || !(max0 > 0) || !(max1 > 0) || max1 == max0)
+    if (game::is_dead(av) || !(hp0 > 0) || !(max0 > 0) || !(max1 > 0) || max1 == max0)
         return;
     float share = hp0 / max0 > 1.f ? 1.f : hp0 / max0;
     float hp1 = share * max1 < 1.f ? 1.f : share * max1;

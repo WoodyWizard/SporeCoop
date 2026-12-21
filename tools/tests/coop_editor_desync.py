@@ -253,7 +253,7 @@ def main():
             time.sleep(4)
         ck('Creature' in mode(host), f'the host entered the Creature stage ({mode(host)})')
         k0 = field(host.call('coop.avatar')['out'], r'key=0x([0-9A-F]{8})')  # before its first editor (BUG-1264)
-        # BUG-1264: since BUG-1245 (core.arrival_nowait) the first editor's arrival vote does not wait for a guest still
+        # BUG-1264: since BUG-1245 (core.arrival_nowait, retired in 0.8.10) the first editor's arrival vote does not wait for a guest still
         # on its way: the host's editor may open without a vote the test sees, and the guest gets its own first editor
         # when it has arrived (BUG-1240), so it may already be in that editor
         ck(wait(lambda: 'vote active' in host.call('coop.vote')['out'] or 'Editor' in mode(host), 30),

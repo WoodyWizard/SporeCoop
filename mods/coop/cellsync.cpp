@@ -341,14 +341,12 @@ static net::Vec3 g_down_pos;
 // the world (0xE6DB70: every position times old / new scale, docs/re/cell.md#cell-world-scale): the cell was held
 // 3x (level 1 -> 2) or 3.3x (2 -> 3) farther out than the world it lay in, away from the partner and the food, no
 // revive. Now the spot is kept with the world scale of that moment and drawn in today's (pos x scale stays the same).
-// Off: 0.7.12 (the spot of the knockout's metres).
-static bool g_fix_down_scale = true;
-COOP_FIX("cell.down_scale", "BUG-0798", g_fix_down_scale, "cell: a knocked-out cell stays at its place in the world while a level change rescales it (it was held 3x farther out, no revive)");
+// BUG-0798: keep a knocked-out cell at its place in the world while a level change rescales it.
 static float g_down_scale; // the world scale g_down_pos is in (0: unknown)
 static net::Vec3 down_pos()
 {
     float now = world_scale();
-    if (!g_fix_down_scale || g_down_scale <= 0 || now <= 0 || now == g_down_scale)
+    if (g_down_scale <= 0 || now <= 0 || now == g_down_scale)
         return g_down_pos;
     float k = g_down_scale / now;
     return {g_down_pos.x * k, g_down_pos.y * k, g_down_pos.z};

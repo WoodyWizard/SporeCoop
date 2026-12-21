@@ -13,7 +13,7 @@ BUG-0803).
   5. BUG-0803: the guest's DNA goes up 250 in its own world: its own game evolves NPC nests (generation +0xF0 of
      its own herds, `coop.nest evolve`) within 40 s
 
-  SPORE_FIX_OFF=creations.alias_own_world coop_own_creature.py  (step 3 FAILS)
+  creations.alias_own_world off failed at step 3 (retired in 0.8.10)
   SPORE_FIX_OFF=core.vote_present coop_own_creature.py         (step 4 FAILS)
   SPORE_FIX_OFF=wsync.herd_evo_own coop_own_creature.py        (step 5 FAILS)
 """

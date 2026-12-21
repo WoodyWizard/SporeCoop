@@ -22,7 +22,7 @@ PASS: the guest's mirror vehicle is drawn from a model (the bem record the guest
 model key) that names no lacked part and names, in its place, the part the lookalike chose for it from the host's
 description (`coop.creations looks`), not a fixed fallback; the guest's city has the host's house, drawn from a model
 without the lacked part.
-FAIL: SPORE_FIX_OFF=content.design_lookalike (the fallback part in the vehicle), SPORE_FIX_OFF=content.building_copy
+FAIL: SPORE_FIX_OFF=content.design_lookalike (the fallback part in the vehicle); content.building_copy off failed (retired in 0.8.10)
 (no house on the guest).
 
   SPORE_LANE=7 python3 tools/tests/coop_civ_design_content.py

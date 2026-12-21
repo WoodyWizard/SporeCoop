@@ -11,7 +11,7 @@ Host on the creature fixture plays CRG_ClaimNest (its caption keeps it running) 
 destroys the queued puppet itself (`coop.npc reusehunt <old> 150 x`: DestroyInstance, then once a frame a creature
 of its species next to the avatar until the game gives one the freed block). When the cinematic is over the new
 creature at that address must still live (the game's object list, its serial).
-SPORE_FIX_OFF=npc.defer_identity must FAIL.
+npc.defer_identity off failed (retired in 0.8.10).
 
 The reuse is the game's: in about 1 of 8 rounds with the misses destroyed at once the block did not come back (half of
 the runs had no reuse in 6 rounds: 20261112-031338, 20261112-041619 #2). The hunt keeps its misses alive until it

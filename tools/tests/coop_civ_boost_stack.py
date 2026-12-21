@@ -21,7 +21,7 @@ guest's player sees).
    BUG-0223 class). Each time the vehicle's +0x218 must be its own speed within 1 s (before: 1.5x for good).
 
   SPORE_FIX_OFF=civ.boost_players coop_civ_boost_stack.py   (step 1 must FAIL)
-  SPORE_FIX_OFF=civ.boost_base coop_civ_boost_stack.py      (step 2 must FAIL)
+  civ.boost_base off failed at step 2 (retired in 0.8.10)
   SPORE_FIX_OFF=civ.boost_restore coop_civ_boost_stack.py   (step 3 must FAIL)
 """
 import math

@@ -19,7 +19,7 @@ given hp 60 (`coop.pool npcflag`).
    (`puppet_clouds=`), and the creature, put onto each new one in the host's game (`coop.pool place`: the game's
    own contact decides), must lose health there (the game's hp, not the cloud counter: BUG-0892) and the guest's
    mirror must show it. (Lab 20261108-044202 saw no loss with the creature merely next to the clouds.)
-SPORE_FIX_OFF=cell.electric (--part electric) / cell.puppet_poison (--part poison) must FAIL.
+cell.electric (--part electric) / cell.puppet_poison (--part poison) off failed (retired in 0.8.10).
 
   SPORE_LANE=6 python3 tools/tests/coop_cell_parts_attack.py --part electric|poison [--seconds 40]
 """

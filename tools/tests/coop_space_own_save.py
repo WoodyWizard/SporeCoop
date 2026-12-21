@@ -10,7 +10,7 @@ save (the CRC of its name) in WELCOME also in Space, and a guest in another Spac
   2. the host earns 5000 (coop.res add money 5000): the guest's game money stays its own for 10 s
   3. the guest earns 700 in its own save: the host's game money does not change
 
-  SPORE_FIX_OFF=res.space_save coop_space_own_save.py   (step 2 or 3 FAILS)
+  res.space_save off failed at step 2 or 3 (retired in 0.8.10)
 """
 import glob
 import os

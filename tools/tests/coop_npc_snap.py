@@ -14,7 +14,7 @@ slid back to the host's animal at the catch-up speed (seconds) instead.
 3. On the guest's frames: for each shove (the host's path of that animal jumps over 3 m in one frame) the time until
    the copy as drawn by the guest's game is within 1 m of the host's path again. PASS: every shove closed within
    0.3 s (median) and none slower than 0.6 s.
-SPORE_FIX_OFF=npc.place_now_snap: the slide at the catch-up speed (FAIL).
+npc.place_now_snap off failed (retired in 0.8.10): the slide at the catch-up speed.
 
   SPORE_LANE=6 SPORE_FPS=30 python3 tools/tests/coop_npc_snap.py
 """

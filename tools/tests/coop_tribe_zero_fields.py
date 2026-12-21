@@ -20,7 +20,7 @@ guest's player id (1 = npc), counted as state of that player.
    the guest's mirror reads hunger 0 (within 0.5) within 5 s and keeps it for 1 s. Step 4 is this step when the
    mirror of its member was spawned at the join (a host member that walked more than 6 m before it: cold starts).
 6. BUG-1044: the host's `coop.fields` statistics of kind npc (id 1) before and after the guest (id 1) leaves: kept.
-SPORE_FIX_OFF=fields.zero_values: 3 and 4 FAIL. SPORE_FIX_OFF=tribe.mirror_hunger_full: 5 FAILs (4 too when its mirror
+fields.zero_values off failed at 3 and 4 (retired in 0.8.10). SPORE_FIX_OFF=tribe.mirror_hunger_full: 5 FAILs (4 too when its mirror
 was spawned). SPORE_FIX_OFF=fields.player_state: 6 FAILs.
 
   SPORE_LANE=6 python3 tools/tests/coop_tribe_zero_fields.py

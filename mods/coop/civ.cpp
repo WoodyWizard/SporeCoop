@@ -680,13 +680,10 @@ static KeepGround_t o_KeepGround;
 // BUG-1056: while the host is away (local_play, BUG-0151) the guest's own game drives its mirrors and nothing puts
 // them back where the host's vehicle is: the game's own ground check runs for them again (a mirror driven onto ground
 // its locomotion does not allow is moved off it, as in the host's game). `coop.fix civ.away_ground off`: skipped
-// also while the host is away (0.7.13).
-static bool g_away_ground_fix = true;
-COOP_FIX("civ.away_ground", "BUG-1056", g_away_ground_fix,
-         "civ: while the host is away the guest's game keeps its mirror vehicles on valid ground (its own ground check)");
+// also while the host is away (BUG-1056).
 static void SK_THISCALL h_KeepGround(void* v)
 {
-    if (g_away_ground_fix && local_play() && gv_bound(v)) {
+    if (local_play() && gv_bound(v)) {
         g_n.away_ground_checks++;
         o_KeepGround(v);
         return;
@@ -1080,18 +1077,12 @@ COOP_FIX("civ.planner_send", "BUG-0189", g_fix_planner_send,
 // is Civ only, Space cities have no host index), so a building a guest bought in its colony's planner stayed in the
 // guest's game. The guest now sends it with its planet (CMD_SPACE_BUILD); the host builds it in its city next to that
 // spot when its own ship is on the same planet (the cities of a planet exist only while it is the active planet).
-// Off: the guest's own game only (0.7.11).
-static bool g_fix_space_planner_send = true;
-COOP_FIX("civ.space_planner_send", "BUG-0751", g_fix_space_planner_send,
-         "civ: a building a guest buys in a Space colony's city planner is built in the host's game too (same planet)");
+// BUG-0751: send a building a guest buys in a Space colony's city planner to the host.
 static void send_space_build(void* city, void* b);
 // BUG-0766: a guest's colony building for a planet the host's ship is not on was dropped by the host ("not built:
 // this game is at ..."): the guest had it and had paid, the host's world (and every later share) never did. The
 // host now keeps it and builds it when its ship is on that planet (its cities exist only while it is the active
-// planet), 5 s after it came there. Off: dropped (0.7.11).
-static bool g_fix_space_build_hold = true;
-COOP_FIX("civ.space_build_hold", "BUG-0766", g_fix_space_build_hold,
-         "civ: a guest's Space colony building waits on the host until the host's ship is on that planet");
+// planet), 5 s after it came there (BUG-0766).
 // BUG-0884: in Space the host's own colony planner building, and the one it builds for a guest, went to nobody
 // (h_AddBuilding's relay is Civ only): the other guests' colony cities never had it. The host now sends it to every
 // guest but the one it came from (CMD_SPACE_BUILD, host -> guest); a guest builds it in its city there (not paid)
@@ -1709,7 +1700,7 @@ static int SK_THISCALL h_AddBuilding(void* city, void* b, int x)
     void* ret = __builtin_return_address(0);
     int r = o_AddBuilding(city, b, x);
     if (!active() && !g_applying && b && is_guest() && game::mode_id() == modes::kSpace &&
-        (uintptr_t)ret == a_PlannerAddBuildingRet && g_fix_space_planner_send && !g_fix_space_planner_sync) {
+        (uintptr_t)ret == a_PlannerAddBuildingRet && !g_fix_space_planner_sync) {
         if (g_fix_space_planner_closed)
             space_note_host_build(city, b, -1, true); // BUG-0902: sent by space_tick once the planner kept it
         else
@@ -2320,10 +2311,7 @@ static Capture_t o_Capture;
 // BUG-0775: a capture is credited to the player whose hit took the city (the capture runs inside that hit:
 // building / hall TakeDamage -> AddCaptureDamage -> CheckMilitaryCapture -> Capture), else the player who hit it
 // last within the joint-siege window; the nearest vehicle only when neither is known (a conversion, a test).
-// `coop.fix civ.capture_credit off`: always the nearest vehicle (0.7.12).
-static bool g_fix_capture_credit = true;
-COOP_FIX("civ.capture_credit", "BUG-0775", g_fix_capture_credit,
-         "civ: a captured city goes to the player whose vehicles took it, not to the one whose vehicle is nearest");
+// BUG-0775: credit a captured city to the player whose vehicles took it, not the nearest vehicle.
 int g_capture_for = -1; // host: the player a capture made for a command is credited to (BUG-0877, BUG-0878)
 bool g_capture_for_active = false; // BUG-1728: CALL_GUARD-paired SEH guard for g_capture_for
 CALL_GUARD("civ.capture_for", g_capture_for_active);
@@ -2521,8 +2509,6 @@ static uint8_t capture_credit(void* city) // 0xFF: not known (the nearest vehicl
         g_n.credit_by[0]++;
         return (uint8_t)cap_for;
     }
-    if (!g_fix_capture_credit)
-        return 0xFF;
     if (here(g_hit_by)) { // the hit that took it
         g_n.credit_by[1]++;
         return g_hit_by;
@@ -3116,10 +3102,7 @@ std::unordered_map<void*, double> g_alarm_at;
 // BUG-0771 (GitHub #199): the next alarm of a city under siege comes when the last boost has just run out (both
 // 20 s). A hit in the game's update after `until` and before this frame's boost_tick found the entry expired but not
 // yet restored and read the boosted +0x218 as the vehicle's own speed: x1.5 per 40 s of a siege ("like flash").
-// With the fix a vehicle's own speed is read once, when its entry is made; re-arming only moves `until`.
-static bool g_fix_boost_base = true;
-COOP_FIX("civ.boost_base", "BUG-0771", g_fix_boost_base,
-         "civ: the city alarm boost keeps each vehicle's own speed, a new alarm at the boost's end does not stack it");
+// With the fix a vehicle's own speed is read once, when its entry is made; re-arming only moves `until` (BUG-0771).
 // BUG-0773: a boost entry dropped while its vehicle lives (out of the host's table, a world change the stage
 // adapter saw while the vehicles were still there) put nothing back: the vehicle kept 1.5x (or more) for good
 static bool g_fix_boost_restore = true;
@@ -3196,7 +3179,7 @@ void SK_THISCALL h_OnAttacked(void* city, int kind, uint32_t att)
             return;
         auto [bi, fresh] = g_boost.try_emplace(v);
         Boost& b = bi->second;
-        if (g_fix_boost_base ? fresh : b.until < now) { // BUG-0771: the own speed once per entry
+        if (fresh) { // BUG-0771: the own speed once per entry
             b.orig = F<float>(v, 0x218);
             b.pol = pol_of(v);
             b.mult = mult;
@@ -4606,8 +4589,7 @@ static void host_space_build(uint8_t from, net::Reader& r)
             space_send(sb, from);
             sb.relayed = true;
         }
-        if (g_fix_space_build_hold) // BUG-0766
-            space_hold(sb, mine);
+        space_hold(sb, mine); // BUG-0766
         return;
     }
     void* b = space_build_here(sb);

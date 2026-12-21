@@ -12,7 +12,7 @@ Alice hosts, Bob and Carol are guests (tools/tests/party.py, space_free: spice i
    count) grows by 10, Alice's does not change, Bob's falls by 10.
 PASS with the fix; SPORE_FIX_OFF=space.give_pick: ">" hidden and the spice goes to Alice (FAIL).
 BUG-1062: the Give button is as wide as its caption needs (`coop.uistate widgets`, layout_problems); with
-SPORE_FIX_OFF=core.ui_give_fit "Give 10 to Carol" needs more than the 170 px button gives (FAIL; the button's text
+core.ui_give_fit off failed (retired in 0.8.10): "Give 10 to Carol" needed more than the 170 px button gives (the button's text
 borders are 23 px on each side, so a caption needs its width + 46).
 
   SPORE_LANE=2 python3 tools/tests/coop_space_give_pick.py

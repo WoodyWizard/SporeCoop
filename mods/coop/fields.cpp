@@ -245,9 +245,7 @@ void tick(double now)
 
 // BUG-1043: every received value under 0.001 was dropped: a host member that put its tool down (tool 0) or starved
 // (hunger 0) kept its last tool / hunger on the guests' mirrors. Now each field's own range (Field::lo / hi).
-// `coop.fix fields.zero_values off`: 0.001 .. 1000 for every field (0.7.13)
-static bool g_zero_values_fix = true;
-COOP_FIX("fields.zero_values", "BUG-1043", g_zero_values_fix, "fields: a value 0 of a field whose 0 means something (no tool, hunger 0) reaches the guests");
+// BUG-1043: validate received field values against each field's own range (0 is valid for tool type, hunger, etc.).
 void on_message(uint8_t type, uint8_t from, net::Reader& r)
 {
     if (type != net::MSG_FIELDS || !is_guest() || from != 0)
@@ -264,8 +262,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         for (size_t i = 0; i < nf; i++) {
             const Field* f = field_of(*k, b.fids[i]);
             float v = b.vals[j * nf + i];
-            // BUG-1043 (fields.zero_values): the field's own range (a tool type 0 or a hunger 0 is a value)
-            if (!f || !(g_zero_values_fix ? fields_wire::sane(v, f->lo, f->hi) : fields_wire::sane(v, 0.001f, 1000.f)))
+            // BUG-1043: the field's own range (a tool type 0 or a hunger 0 is a value)
+            if (!f || !fields_wire::sane(v, f->lo, f->hi))
                 continue;
             auto& w = g_want[key(k->id, f->id, b.ids[j])];
             if (fields_wire::differs(w.v, v, 1e-4f))

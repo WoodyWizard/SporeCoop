@@ -10,7 +10,7 @@
 2. The game without its frame limit (BUG-0779: a player's game ran at 82-138 fps and tore). kFrameLimitMS is set to
    0 on the host (as a mod that lifts the cap would). PASS: within two minutes (the minute line of the frame
    statistic) the host shows the notice "Spore runs at N fps without its frame cap"; the guest (capped) none.
-   `SPORE_FIX_OFF=core.uncapped_note`: no notice: FAIL.
+   core.uncapped_note off failed (retired in 0.8.10): no notice.
 The DLL is removed from the game folder and the frame limit put back at the end.
 
   SPORE_LANE=4 python3 tools/tests/coop_env_notes.py

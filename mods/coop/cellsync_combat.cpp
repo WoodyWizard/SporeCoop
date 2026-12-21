@@ -125,9 +125,7 @@ void send_hit(uint32_t hidx, int dmg, int type)
 // parts (the partner's creation), carry +0x110 (the player's), hurt the host's creatures through the game and are
 // mirrored to the guests like any cell. The other attackers of a mirror on a guest stay dropped: another
 // mirror (the host simulates the pair) and a partner's puppet (its owner's game sends its hits); `coop.pool`
-// counts them (`foreign_hits=<mirror>/<puppet>/<other>`). Old (`coop.fix cell.puppet_poison off`): no poison step.
-static bool g_fix_puppet_poison = true;
-COOP_FIX("cell.puppet_poison", "BUG-0716", g_fix_puppet_poison, "cell: a guest's poison part makes its clouds in the host's game, where they hurt the host's creatures (its own game destroyed them at once)");
+// counts them (`foreign_hits=<mirror>/<puppet>/<other>`, BUG-0716).
 uintptr_t a_PoisonStep;
 static void poison_step(uint8_t* cell, float dt) // custom convention: ESI = cell, stack float dt, caller pops
 {
@@ -160,7 +158,7 @@ void puppet_poison(float dt)
     // BUG-1649: in Cell Rivals (or FF) while Host is in Editor or diverged (guest in g_solo),
     // run puppet poison clouds locally for live peer puppets at compatible scale so G1 <-> G2 poison works.
     bool guest_solo = is_guest() && g_solo && (rivals_active() || cell_ff_on());
-    if (!g_fix_puppet_poison || !a_PoisonStep || (!host && !guest_solo) || !in_cell() || !g || !(dt > 0.f) || dt > 1.f)
+    if (!a_PoisonStep || (!host && !guest_solo) || !in_cell() || !g || !(dt > 0.f) || dt > 1.f)
         return;
     uint8_t my_id = (C.sess && C.sess->connected()) ? C.sess->my_id() : 0;
     for (int id = 0; id < 4; id++) {
@@ -435,9 +433,7 @@ void SK_CDECL h_Cloud(uint8_t* maker, int size, void* at)
 // back with the host's next state and the host's creatures were never hurt by a guest's electric part (nor
 // killed: the local KillIfDead was the mirror's). Now on a guest an attack of our avatar keeps the mirrors' hp
 // (no local death) and sends each mirror's loss to the host (MSG_CELL_HIT, type 1: DamageCell plays the same
-// animation 0xE); the host applies it through the game (BUG-0714). Old (`coop.fix cell.electric off`): local only.
-static bool g_fix_electric = true;
-COOP_FIX("cell.electric", "BUG-0715", g_fix_electric, "cell: a guest's electric part hurts the host's creatures (its chain attack is sent to the host, the mirrors keep the host's health)");
+// animation 0xE); the host applies it through the game (BUG-0714, BUG-0715).
 Zap_t o_Zap;
 uintptr_t a_Zap;
 // BUG-1243 (tests): zaps the game ran for a partner's puppet here (none seen: the electric step does not run for a
@@ -452,7 +448,7 @@ void SK_CDECL h_Zap(uint8_t* att, uint32_t a2, uint32_t* first)
         g_n.ko_bites_blocked++; // BUG-0509: a knocked-out cell zaps nobody
         return;
     }
-    bool track_mirrors = g_fix_electric && in_cell() && is_guest() && att && att == avatar();
+    bool track_mirrors = in_cell() && is_guest() && att && att == avatar();
     bool track_puppets = can_pvp_any() && in_cell() && att && att == avatar() && C.puppets;
     uint8_t* av_before = (in_cell() && att && att != avatar()) ? avatar() : nullptr;
     int av_hp_before = av_before ? F<int>(av_before, kHp) : 0;
@@ -944,9 +940,7 @@ std::unordered_map<uint32_t, double> g_touched;
 // cell only at the end of that animation (event 7), long after the touch that started it: h_Destroy took the
 // destroy of a mirror our avatar swallowed for the game's own (not touched within 1 s), sent no ACT_GONE and the
 // host's cell lived on (eaten again) while the meal still came. Now the swallow marks the mirror (local index ->
-// time) and its destroy in the next 10 s counts as eaten. Off: 0.7.12.
-static bool g_fix_swallow_gone = true;
-COOP_FIX("cell.swallow_gone", "BUG-0827", g_fix_swallow_gone, "cell: a host cell a guest swallows whole is gone in the host's game too (it lived on and could be eaten again)");
+// time) and its destroy in the next 10 s counts as eaten (BUG-0827).
 std::unordered_map<uint32_t, double> g_swallowed;
 const char* kind_of(uint8_t* c);
 std::unordered_map<int, void*> g_puppet_seen;
@@ -1020,7 +1014,7 @@ void SK_CDECL h_Destroy(uint32_t idx, bool loot, float f, int x)
             bool touched = t != g_touched.end() && H->time_seconds() - t->second <= 1.0;
             // BUG-0827: a mirror our avatar swallowed whole is destroyed at the end of its "eaten" animation (event 7)
             auto sw = g_swallowed.find(idx);
-            bool swallowed = g_fix_swallow_gone && sw != g_swallowed.end() && H->time_seconds() - sw->second <= 10.0;
+            bool swallowed = sw != g_swallowed.end() && H->time_seconds() - sw->second <= 10.0;
             if (sw != g_swallowed.end())
                 g_swallowed.erase(sw);
             touched = touched || swallowed;

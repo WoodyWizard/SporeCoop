@@ -12,7 +12,7 @@ vehicle (BUG-0186: it moved the mirror there 13 m away every frame).
    drive of its own game can leave it there), three times.
 3. 0.3 s after each put, the guest's game: the vehicle's own position. Its game's ground check moves it off the node
    (several metres in one frame, more than its drive makes in 0.3 s): at least one of the three puts ends over 6 m away.
-SPORE_FIX_OFF=civ.away_ground: the check stays skipped, the vehicle stays on the node (FAIL).
+civ.away_ground off failed (retired in 0.8.10): the check stays skipped, the vehicle stays on the node.
 
   SPORE_LANE=7 python3 tools/tests/coop_civ_away_ground.py
 """

@@ -12,10 +12,10 @@ position (CMD_SPACE_BUILD) and the host builds it in its city there when its shi
 3. Real input on the guest: it flies over that city (keys), clicks it (the planner opens), drags the house tile
    onto the free plot (its screen point from `coop.civ slots`), closes with the green check.
 PASS: the guest's planner took the price, the host's game has a new house in that city (the game's building list),
-the shared money fell by the same amount on both. SPORE_FIX_OFF=civ.space_planner_send must FAIL.
+the shared money fell by the same amount on both. civ.space_planner_send off failed (retired in 0.8.10).
 --away (BUG-0766): the host's ship leaves the planet before the guest buys and lands again after it; the game made the
 city again from the planet's record (the house destroyed before is back), so the test frees a plot again: the host's
-city gets the guest's house then (SPORE_FIX_OFF=civ.space_build_hold must FAIL).
+city gets the guest's house then (civ.space_build_hold off failed, retired in 0.8.10).
 --buyer host (BUG-0884): the host buys the house in its planner: the guest's city has it
 (SPORE_FIX_OFF=civ.space_planner_relay must FAIL).
 --miss (BUG-0902): the buyer drops the house tile on a taken plot: the planner adds the building and takes it away

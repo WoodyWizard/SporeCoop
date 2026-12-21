@@ -74,9 +74,7 @@ COOP_FIX("core.ui_status", "BUG-0104", g_status_fix, "ui: the co-op window shows
 // BUG-1062: "Give 10 to <player>" (Space) and "Give to <player>" kept a fixed width (150 / 170 px): a caption wraps
 // when it needs more than the width minus ~30 px (docs/08-ui.md#ui-text-width), so "Give 10 to Carol" showed on two
 // lines cut by the button's frame. Now the give button (and in Space the jump button left of it) is as wide as its
-// caption needs, growing to the left. Off: the fixed widths (0.7.13).
-static bool g_give_fit_fix = true;
-COOP_FIX("core.ui_give_fit", "BUG-1062", g_give_fit_fix, "ui: the give and jump buttons are as wide as their captions");
+// caption needs, growing to the left (BUG-1062).
 // UIFX-8 (BUG-1518): BUG-1062's fit had no lower bound: a long partner name (24 wide letters) made the give button
 // start left of the creation label's text, and a long star name pushed the jump button toward the window's left edge.
 // On: the give button starts at kGiveMinX1 at the most, the jump button at kJumpMinX1, and a caption too wide for that
@@ -2392,7 +2390,7 @@ static void refresh_lobby()
     Rect r_next = pick_space ? Rect{694, 430, 720, 460} : Rect{520, 430, 560, 460};
     Rect r_give = pick_space ? Rect{520, 430, 690, 460} : Rect{570, 430, 720, 460};
     Rect r_jump = pick_space ? Rect{400, 430, (giving && gn > 0) ? 515.f : 690.f, 460} : Rect{400, 430, 560, 460};
-    if (g_give_fit_fix) { // BUG-1062: right to left, each button as wide as its caption needs (+48: the button's text
+    { // BUG-1062: right to left, each button as wide as its caption needs (+48: the button's text
         // borders are 23 px left and right, IButton +0x50: docs/08-ui.md#ui-give-fit)
         auto need = [](const std::string& c, float base) { return std::max(base, std::round(caption_width(demo_text(c)) + 48)); };
         if (g_give_clamp_fix && r_give.x2 - need(give_cap, r_give.x2 - r_give.x1) < kGiveMinX1) // BUG-1518

@@ -5378,10 +5378,7 @@ constexpr double kVillageCaptionWait = 8.0;
 // BUG-0983: a guest's game plays the same captions when the realign conquers the village there too (BUG-0777) and
 // stood paused (input lock, game time) until the guest clicked it, while the host's tribe went on after 8 s. Now a
 // guest's village caption closes itself after the same 8 s. `coop.fix tribe.conquer_caption_guest off`: it waits for
-// the guest's click (0.7.12).
-static bool g_guest_caption_fix = true;
-COOP_FIX("tribe.conquer_caption_guest", "BUG-0983", g_guest_caption_fix,
-         "tribe: a guest's caption of a village conquered in the session closes itself after 8 s, as the host's does");
+// the guest's click (BUG-0983).
 static uint32_t g_village_cine, g_village_captions_closed;
 static double g_village_cine_since;
 static bool g_village_cine_ending;
@@ -5436,7 +5433,7 @@ static void village_caption_tick(double now)
             C.notice(b);
         }
     }
-    if (!(host ? g_conquer_caption_fix : g_guest_caption_fix) || !guests || g_village_cine_ending ||
+    if ((host && !g_conquer_caption_fix) || !guests || g_village_cine_ending ||
         now - g_village_cine_since < kVillageCaptionWait)
         return;
     g_village_cine_ending = true;

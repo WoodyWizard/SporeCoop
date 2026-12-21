@@ -4,7 +4,7 @@
 Both play the host's Space save. The guest zooms out to the galaxy view (its place is 0 there: no star, no planet).
 Both co-op windows (the lobby's player rows, the game's own captions) show the partner as "Space" without
 ", other world", at the home star and while the guest is in the galaxy view.
-SPORE_FIX_OFF=core.ui_other_world: the rows say "Space, other world" (the 0.7.13 label: another place) and it FAILs.
+core.ui_other_world off failed (retired in 0.8.10): the rows say "Space, other world" (the 0.7.13 label: another place).
 
   SPORE_LANE=4 python3 tools/tests/coop_space_other_world.py
 """

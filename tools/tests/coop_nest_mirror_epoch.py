@@ -14,7 +14,7 @@ never hatching or going away (and held by our references).
 PASS: 10 s after the load each old mirror egg (destroyed, +0x21 set, our serial) holds no more than the references
 the game itself keeps on a destroyed egg (3 in every run, with or without the fix: its view and others, not looked
 into), or its block is no egg any more, and the guest mirrors the host's eggs again. FAIL
-(SPORE_FIX_OFF=nest.mirror_epoch): 4, the mod's reference keeps the destroyed egg (and its herd) for good.
+(nest.mirror_epoch off failed, retired in 0.8.10): 4, the mod's reference keeps the destroyed egg (and its herd) for good.
 (A live mirror egg holds ~19 references, so "fell by two" from before the load proves nothing: lab 20261112-075547.)
 
   SPORE_LANE=7 python3 tools/tests/coop_nest_mirror_epoch.py

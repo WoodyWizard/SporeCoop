@@ -1649,9 +1649,7 @@ static std::map<uint8_t, std::pair<uint16_t, PreHold>> g_pre_holds; // BUG-1842:
 static uint32_t g_acts_in = 0, g_impressed = 0, g_refused = 0;
 // BUG-0831 (class BUG-0422): a guest that left in the middle of a social game left the host's NPC performing its prompts
 // and, after the prompt list, the fail reaction (up to 60 s); a newcomer under the same id got that game's lines and
-// result. The games of a player who leaves or joins are dropped (player_life). `coop.fix social.forget_leaver off`: kept.
-static bool g_forget_leaver = true;
-COOP_FIX("social.forget_leaver", "BUG-0831", g_forget_leaver, "creature: the host's NPC stops a social game whose guest left (a newcomer of that id inherits nothing)");
+// result. The games of a player who leaves or joins are dropped (player_life, BUG-0831).
 static uint32_t g_games_forgotten = 0;
 static size_t games_of(uint8_t id)
 {
@@ -1668,8 +1666,6 @@ PLAYER_STATE("social.games", [](uint8_t id) {
     g_guest_pack_cap.erase(id);
     g_rivals_impressed.forget_player(id);
     g_pre_holds.erase(id);
-    if (!g_forget_leaver)
-        return;
     for (auto it = g_games.begin(); it != g_games.end();)
         if (it->first.first == id) {
             it = g_games.erase(it);

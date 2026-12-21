@@ -716,10 +716,7 @@ static void forget_avatar_target(void* dying)
 // and more in the lab (lab lane 2, coop_stale_refs.py --watch). Vanilla never destroys a creature in a fight (corpses
 // stay 60 s). Right after a creature is destroyed, every listed creature whose last attacker it was lets go of it (the
 // reference released, the field null, as a creature never hit has it), so the block is freed with its other references.
-// Old (`coop.fix npc.stale_last_attacker off`): the reference stays until the game replaces it.
-static bool g_last_attacker_fix = true;
-COOP_FIX("npc.stale_last_attacker", "BUG-0930", g_last_attacker_fix,
-         "creature: an NPC lets go of a destroyed partner's puppet that hit it last (its block was kept alive by that NPC for 25 s and more)");
+// BUG-0930: clear NPCs' last_attacker reference when a dying puppet or creature is destroyed.
 static std::atomic<unsigned> g_last_attackers_cleared{0};
 constexpr size_t kLastAttackerOff = 0x5A8 + 0x28; // combatant (+0x5A8) +0x28
 
@@ -1028,7 +1025,7 @@ static void __fastcall destroy_guard(void* nm, void*, void* obj)
         forget_sender(obj);
     if (g_avatar_target_fix && noun == kAnimalNoun)
         forget_avatar_target(obj);
-    bool la = g_last_attacker_fix && walk;
+    bool la = walk;
     if (w0)
         g_reset_cur.walk_secs += qpc_now() - w0;
     g_destroy_orig(nm, obj);

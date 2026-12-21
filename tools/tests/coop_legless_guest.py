@@ -17,7 +17,7 @@ host's creature from before the editor (legless). The guest then does what a new
   BUG-1255, 0.7.15.2: this guest's first own editor starts from the world's species (the host's creation) and has no
   such dialog any more: done saves a new creature of its own. BUG-1361: new / replace / dontsave now check that no
   save dialog comes up after done and that the guest plays its new creature; the dialog's buttons are clicked only
-  when it is up (`SPORE_FIX_OFF=creations.own_editor_no_replace`: the old dialog, which this test then reports))
+  when it is up (creations.own_editor_no_replace off failed, retired in 0.8.10: the old dialog, which this test then reports))
 
 Checked on the guest's game (its avatar's species key) and on the host's (the species of the
 guest's puppet), after the editors, after the guest's rejoin and after the host's next editor:

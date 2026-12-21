@@ -368,9 +368,7 @@ SESSION_STATE("parts.cell_queue", &g_cell_queue_fix, [] { g_cell_queued = 0; }, 
     return n;
 });
 // BUG-0998: parts.shared (the Creature parts, BUG-0401) off also cut the Cell parts (parts.shared_cell, BUG-0467):
-// on_message returned before the Cell kinds. On: the Cell kinds answer to their own switch only. Off: 0.7.13.
-static bool g_cell_apart_fix = true;
-COOP_FIX("parts.cell_apart", "BUG-0998", g_cell_apart_fix, "cell: the Cell parts sharing does not depend on the Creature parts switch (parts.shared)");
+// on_message returned before the Cell kinds. Cell kinds answer to their own switch only (BUG-0998).
 static uint32_t g_cell_collected = 0, g_cell_tx_sets = 0, g_cell_tx_found = 0, g_cell_rx_sets = 0, g_cell_rx_found = 0;
 
 static uint32_t cell_mask(const int* st)
@@ -539,7 +537,7 @@ void tick(double now)
 
 void on_message(uint8_t type, uint8_t from, net::Reader& r)
 {
-    if (type != net::MSG_PARTS || (!g_fix && !g_cell_apart_fix))
+    if (type != net::MSG_PARTS)
         return;
     uint8_t kind = r.u8(), origin = r.u8();
     uint32_t world = r.u32();

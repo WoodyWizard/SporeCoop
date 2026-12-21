@@ -737,9 +737,7 @@ PLAYER_STATE("civ.held_builds",
 // host only counted a rejected command, the guest's reconcile then demolished the guest's building as an extra one and
 // the price stayed paid. Now the guest sends what it paid (a float after the place; an older guest sends nothing) and
 // the host gives that back to the shared money (at most kRefundMax) and tells the guest why.
-// `coop.fix civ.build_refund off`: the old rejection (no refund, no notice).
-static bool g_fix_build_refund = true;
-COOP_FIX("civ.build_refund", "BUG-0807", g_fix_build_refund, "civ: a guest's building the host's game cannot build gives its price back to the shared money, with a notice");
+// BUG-0807: refund a guest's building when the host's game cannot build it, with a notice.
 static constexpr float kRefundMax = 100000.f;
 float g_build_refunded;
 static void refund_build(uint8_t from, float paid, const char* why);
@@ -877,7 +875,7 @@ static void host_send_building_hp(size_t ci, void* city, double now)
 
 static void refund_build(uint8_t from, float paid, const char* why)
 {
-    if (!g_fix_build_refund || !C.sess || from == C.sess->my_id() || civ_rivals::active())
+    if (!C.sess || from == C.sess->my_id() || civ_rivals::active())
         return;
     void* pc = player_civ();
     float back = civlogic::refund_amount(paid, kRefundMax);

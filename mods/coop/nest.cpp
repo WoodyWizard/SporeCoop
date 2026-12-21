@@ -550,13 +550,11 @@ static void remove_mirror(Mirror& m)
 // never hatch, are never removed, hold our references and their herds'). A world load frees the world's objects but
 // not the blocks we hold a reference to. Now a mirror of an older epoch is removed the normal way while the game's list
 // still has it (same serial), and only released (our two references) when the game destroyed it with its world.
-// `coop.fix nest.mirror_epoch off`: forgotten (0.7.11).
-static bool g_mirror_epoch_fix = true;
-COOP_FIX("nest.mirror_epoch", "BUG-0833", g_mirror_epoch_fix, "creature: a guest's egg mirrors are removed (not left behind) when its avatar or world changes");
+// BUG-0833: release/destroy a guest's egg mirrors when its avatar or world changes.
 static uint32_t g_epoch_removed = 0, g_epoch_released = 0;
 static void drop_old_mirror(Mirror& m)
 {
-    if (!g_mirror_epoch_fix || !m.egg) {
+    if (!m.egg) {
         m.egg = nullptr;
         return;
     }

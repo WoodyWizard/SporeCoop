@@ -482,9 +482,7 @@ host_world::HostWorld host_world_now()
 bool guest_elsewhere() { return host_world_now() == host_world::HostWorld::Other; }
 
 // BUG-0709: this guest plays another Space save than the host's (the host's save name from WELCOME); the shared
-// Space money is held. `coop.fix res.space_save off`: applied there (0.7.10).
-static bool g_space_save_fix = true;
-COOP_FIX("res.space_save", "BUG-0709", g_space_save_fix, "space: a guest in a Space save of its own keeps its own money");
+// Space money is held when a guest is in its own Space save (BUG-0709).
 // BUG-0933: the host's save was the one named in WELCOME for the whole session: a guest that joined before the host
 // loaded another save (or advanced into a save with another name) was "in a Space save of its own" from then on and
 // never got the shared Space money (nor did its earnings reach the host). On: the guest follows the host's save
@@ -523,8 +521,6 @@ static void host_save_tick()
 }
 bool guest_space_other()
 {
-    if (!g_space_save_fix)
-        return false;
     bool guest = g_sess.role() == net::Role::Client && g_sess.connected();
     auto it = g_remotes.find(0);
     bool has = it != g_remotes.end() && !it->second.buf.empty();
@@ -535,14 +531,12 @@ bool guest_space_other()
 // BUG-1063: the player list's "other world" (co-op window rows, the status block) was !same_place(); in Space the place
 // is a star or planet (0 in the galaxy view), so every partner at another star, and all of them while the own ship was
 // in the galaxy view or respawning, "played another world". In Space it now means another Space save: known to a
-// guest about the host (guest_space_other); other rows say nothing there. Off: !same_place() in Space too (0.7.13).
-static bool g_other_world_fix = true;
-COOP_FIX("core.ui_other_world", "BUG-1063", g_other_world_fix, "ui: in Space the player list says other world only for another Space save, not another star");
+// guest about the host (guest_space_other); other rows say nothing there (BUG-1063).
 static bool other_world_label(uint8_t id, const net::PlayerState& ls)
 {
     if (ls.mode != g_mode)
         return false;
-    if (!g_other_world_fix || g_mode != modes::kSpace)
+    if (g_mode != modes::kSpace)
         return !same_place(ls);
     return id == 0 && guest_space_other();
 }

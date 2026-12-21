@@ -2125,15 +2125,12 @@ static void proxy_tuning(PxE& pe)
 // The proxy's animation flag follows its tuning now, while the host's NPC walks: a proxy that stands still turns a
 // little every frame under the mod's facing (its animation's turn +0x166C up to 1 rad/s where the host's was 0), which
 // passes the footsteps' gate with the flag (first try: 256 footsteps on the guest against the host's 38 a minute).
-// `coop.fix npc.epic_steps off`: as Create left it (0.7.9).
-static bool g_epic_steps_fix = true;
-COOP_FIX("npc.epic_steps", "BUG-0669", g_epic_steps_fix,
-         "creature: the guest hears the footsteps of the host's epic creatures (their animation's epic flag)");
+// BUG-0669: set the epic flag on epic creature proxies so the guest hears their footsteps.
 static uint32_t g_epic_steps_set = 0;
 static void proxy_epic_steps(void* c, bool moving)
 {
     static uintptr_t set = H->sym("SporeCoop::AnimatedCreature_SetEpicFlag");
-    if (!g_epic_steps_fix || !c || !set || !skg::readable((uint8_t*)c + 0xB54, 4) || !skg::readable((uint8_t*)c + 0xE84, 4))
+    if (!c || !set || !skg::readable((uint8_t*)c + 0xB54, 4) || !skg::readable((uint8_t*)c + 0xE84, 4))
         return;
     uint8_t* t = *(uint8_t**)((uint8_t*)c + 0xE84);
     uint8_t* ac = *(uint8_t**)((uint8_t*)c + 0xB54);
@@ -3753,9 +3750,7 @@ COOP_FIX("npc.place_now", "BUG-0757", g_place_now_fix, "creature, tribe: a walki
 // BUG-0997: with npc.place_now the walked proxy is aimed a frame ahead, and walk_place's snap (BUG-0361: teleported
 // when over 2.5 m off and the host's path itself jumped this frame) compared that aim with the path point, which never
 // matched for a moving proxy: a host animal thrown aside was closed at the catch-up speed (seconds) instead of at once.
-// Now the snap gets this frame's path point. `coop.fix npc.place_now_snap off`: the aim (0.7.10 .. 0.7.13)
-static bool g_place_now_snap_fix = true;
-COOP_FIX("npc.place_now_snap", "BUG-0997", g_place_now_snap_fix, "creature, tribe: a walking animal's copy jumps with the host's animal when that is thrown aside");
+// Now the snap gets this frame's path point (BUG-0997).
 // BUG-0842: a cached proxy pointer was checked by its own memory (mbIsDestroyed, BUG-0300's list check once a second,
 // BUG-0931's in every frame in Creature only) and by its address: the game frees a destroyed creature some frames
 // later (its last reference goes, 10-40 frames in the lab) and gives the block to the next creature of that species
@@ -4112,10 +4107,9 @@ static void guest_tick(double now)
             net::Vec3 aim = s.pos;
             if (g_place_now_fix)
                 aim = {aim.x + vel.x * (float)g_frame_dt, aim.y + vel.y * (float)g_frame_dt, aim.z + vel.z * (float)g_frame_dt};
-            if (g_place_now_snap_fix) { // BUG-0997: the snap compares the path point, not the aim
-                o.has_path_pos = true;
-                o.path_pos = s.pos;
-            }
+            // BUG-0997: the snap compares the path point, not the aim
+            o.has_path_pos = true;
+            o.path_pos = s.pos;
             if (now < px.push_until) { // tests (BUG-0440): the game's next update moves it back, away from its target
                 net::Vec3 cp = game::position(pe.ref.p), d{cp.x - aim.x, cp.y - aim.y, cp.z - aim.z};
                 float dl = drive::speed(d);

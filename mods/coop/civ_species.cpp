@@ -262,17 +262,14 @@ struct Stripped {
 static std::vector<Stripped> g_stripped;
 static uint32_t g_save_stripped;
 // `coop.fix civ.own_species_save off`: the citizens are saved with the guest's key (the save check of
-// coop_civ_own_species.py fails: lab 20261118-180539, before the strip existed)
-static bool g_fix_own_species_save = true;
-COOP_FIX("civ.own_species_save", "BUG-1273", g_fix_own_species_save,
-         "civ: a guest's species never reaches a save through the citizens of its city (the civilization's key while saving)");
+// BUG-1273: a guest's species never reaches a save through the citizens of its city (the civilization's key while saving).
 static uint32_t g_save_starts, g_save_seen, g_save_nociv;
 static void species_save_start()
 {
     g_stripped.clear();
     g_save_starts++;
     skg::ResourceKey world{};
-    if (g_fix_own_species_save && a_CitySpecies) {
+    if (a_CitySpecies) {
         uint32_t m = game::mode_id();
         if (m == modes::kCiv) {
             const void* pc = civ_rivals::orig_player_civ_ptr();

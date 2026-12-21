@@ -12,7 +12,7 @@ that height over its own ground. On the creature fixture both grounds agree, so 
   2. the real relay: the host's game makes the effect at its creature (coop.effects load): the guest's game creates
      it near the host's creature and the message carried the height (effects onto own ground counts it)
 
-  SPORE_FIX_OFF=effects.ground coop_effect_ground.py   (step 1: the effect 5 m over the guest's ground: must FAIL)
+  effects.ground off failed at step 1 (retired in 0.8.10; the effect 5 m over the guest's ground)
 """
 import math
 import re

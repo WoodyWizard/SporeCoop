@@ -9,7 +9,7 @@ game opens the game's social meter (BUG-0179) and the host's game starts the soc
   byte 0) within 3 s after the leave. SPORE_FIX_OFF=social.meter_end: the meter stays on its screen, FAILS.
 default (BUG-0831): checked on the host's game for 30 s after the leave: its Kook performs none of that game's prompts
   any more and no fail reaction (`coop.npc cur`, the game's current animation of the creature). SPORE_FIX_OFF=
-  social.forget_leaver: the Kook goes on with the departed guest's game, FAILS.
+  social.forget_leaver off failed (retired in 0.8.10): the Kook goes on with the departed guest's game.
 
   SPORE_LANE=7 python3 tools/tests/coop_creature_social_leave.py [--meter]
 """

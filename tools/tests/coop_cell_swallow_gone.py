@@ -11,7 +11,7 @@ host's creature lived on and could be eaten again.
 2. The guest's mouth swallows it whole: the game's interaction executor 0xE7E7F0 with kind 10
    (`coop.pool swallow c<key>`, StartEatSwallow -> event 1 -> SwallowWhole), three creatures in turn.
 3. Within 6 s of each swallow the creature is dying or gone in the HOST's game (the game's own cell).
-SPORE_FIX_OFF=cell.swallow_gone must FAIL at 3 (the creature lives on in the host's game).
+cell.swallow_gone off failed at 3 (retired in 0.8.10; the creature lives on in the host's game).
 
   SPORE_LANE=3 python3 tools/tests/coop_cell_swallow_gone.py
 """

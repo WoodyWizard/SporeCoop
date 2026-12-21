@@ -221,6 +221,42 @@ wsync.tribe_food BUG-0580 0.7.7 0.7.15 20261105-000612:tribe_npc_food
 wsync.tribe_goal BUG-0564 0.7.7 0.7.15 20261104-205239:tribe_goal
 wsync.tribe_pos BUG-0591 0.7.8 0.7.15 20261105-123323:tribe_new_villages
 wsync.tribe_rel BUG-0565 0.7.7 0.7.15 20261104-205053:tribe_rel
+# 0.8.10 (BUG-2001): first batch of 35 obsolete single-use-site switches
+cell.down_scale BUG-0798 0.7.13 0.8.10 20261112-065614:cell_ko_scale
+cell.electric BUG-0715 0.7.11 0.8.10 20261108-035148:cell_electric
+cell.puppet_poison BUG-0716 0.7.11 0.8.10 20261108-044437:cell_poison
+cell.swallow_gone BUG-0827 0.7.13 0.8.10 20261112-065805:cell_swallow_gone
+cell.vote_mate BUG-1245 0.7.15 0.8.10 20261118-122608:evo_screens_cell_eggs
+civ.away_ground BUG-1056 0.7.14 0.8.10 20261113-031244:civ_away_ground
+civ.boost_base BUG-0771 0.7.13 0.8.10 20261112-003101:civ_boost_stack
+civ.build_refund BUG-0807 0.7.13 0.8.10 20261112-085815:civ_build_refund
+civ.capture_credit BUG-0775 0.7.13 0.8.10 20261112-004556:civ_capture_credit
+civ.own_species_save BUG-1273 0.7.16 0.8.10 20261118-180539:civ_own_species
+civ.space_build_hold BUG-0766 0.7.12 0.8.10 20261110-190843:space_planner_away
+civ.space_planner_send BUG-0751 0.7.12 0.8.10 20261108-154201:space_planner_build
+content.building_copy BUG-0726 0.7.11 0.8.10 20261108-032432:civ_design_content
+core.arrival_nowait BUG-1245 0.7.15 0.8.10 20261118-123948:editor_desync
+core.evolve_notice BUG-1258 0.7.15 0.8.10 20261118-124934:vote
+core.ui_give_fit BUG-1062 0.7.14 0.8.10 20261113-023651:space_give_pick
+core.ui_other_world BUG-1063 0.7.14 0.8.10 20261113-032606:space_other_world
+core.uncapped_note BUG-0779 0.7.13 0.8.10 20261112-041025:env_notes
+core.vote_guest_editor BUG-1239 0.7.15 0.8.10 20261118-101725:evo_screens_cell_both
+creations.alias_own_world BUG-0819 0.7.13 0.8.10 20261112-031303:own_creature
+creations.own_editor_no_replace BUG-1255 0.7.15 0.8.10 20261118-124934:legless_guest
+creations.species_retry BUG-1057 0.7.14 0.8.10 20261113-032124:evolve_in_place_late
+creations.swap_health BUG-0928 0.7.12 0.8.10 20261111-064711:one_creature
+creature.puppet_scale BUG-0733 0.7.11 0.8.10 20261108-040640:creature_grow
+effects.ground BUG-0608 0.7.11 0.8.10 20261106-045914:effect_ground
+fields.zero_values BUG-1043 0.7.14 0.8.10 20261113-031231:tribe_zero_fields
+nest.mirror_epoch BUG-0833 0.7.13 0.8.10 20261112-080216:nest_mirror_epoch
+npc.defer_identity BUG-0825 0.7.13 0.8.10 20261112-011014:defer_identity
+npc.epic_steps BUG-0669 0.7.10 0.8.10 20261107-120238:tribe_footsteps
+npc.place_now_snap BUG-0997 0.7.14 0.8.10 20261113-031433:npc_snap
+npc.stale_last_attacker BUG-0930 0.7.13 0.8.10 20261112-133753:stale_last_attacker
+parts.cell_apart BUG-0998 0.7.14 0.8.10 20261113-012254:cell_parts_apart
+res.space_save BUG-0709 0.7.11 0.8.10 20261107-231604:space_own_save
+social.forget_leaver BUG-0831 0.7.13 0.8.10 20261112-073101:social_leave_host
+tribe.conquer_caption_guest BUG-0983 0.7.13 0.8.10 20261112-212337:tribe_conquest_guest
 # the old toggle commands removed with them (0.7.15, BUG-1138)
 command coop.corefix
 command coop.sessionfix

@@ -214,10 +214,7 @@ static void clear_stage_end_flag(uint32_t mode, const char* why)
 // mating, the egg laying and the request again every ~10 s (each refused by h_Submit: one vote per editor), and each
 // round faded the picture in and out. On: as soon as the vote holds the host's Cell request, the mate G+0x51D4 is no
 // longer the mate (its index forgotten, the cell stays; given back when the vote is dropped and the stage goes on), so
-// the scene plays once. Off: the meetings go on while the vote holds (0.7.15).
-static bool g_vote_mate_fix = true;
-COOP_FIX("cell.vote_mate", "BUG-1245", g_vote_mate_fix,
-         "cell: while the host's evolution vote holds its editor the mate does not meet the host's cell again (the mating scene and the eggs repeated every 10 s)");
+// the scene plays once (BUG-1245).
 static uint32_t g_held_mate = 0;     // the mate taken out while the vote holds (0: none)
 // BUG-1263 (the players' video: "a black screen for 25+ s" after the host's mating call in Cell): the host's Cell
 // evolution (the request after the egg laying, 0xE72AC0) waited for the vote while the game had already faded its picture
@@ -256,10 +253,7 @@ unsigned vote_mates_held() { return g_vote_mates_held; }
 // (core.own_editor_arrival) a guest on its way keeps its own editor due and opens it after its arrival, so the host's
 // editor need not wait for it. On: the arrival vote does not wait for a guest that is still on its way and has that
 // fix (its creature family minor >= 1, net/messages.def); it ends as soon as the guests that arrived are ready. Off, or
-// an older guest: waited for (0.7.15).
-static bool g_arrival_nowait_fix = true;
-COOP_FIX("core.arrival_nowait", "BUG-1245", g_arrival_nowait_fix,
-         "core: the host's first Creature editor does not wait for a guest still on its way (it gets its own editor when it arrives); the host's screen stayed black meanwhile");
+// an older guest: waited for (BUG-1245).
 static unsigned g_arrival_not_waited = 0; // tests (coop.vote): arrival votes that did not wait for a guest on its way
 static int g_arrival_onway_last = 0;
 unsigned arrival_not_waited() { return g_arrival_not_waited; }
@@ -544,10 +538,7 @@ COOP_FIX("creations.own_editor_cancel", "BUG-0756", g_own_editor_cancel_fix, "cr
 // evolution) that is the host's creation, and BUG-0756's edit-a-creation bytes (+0x39 = 1, +0x3C = 0) bring the game's
 // "Save as a new creation or replace <the host's species>" dialog. On: such an own editor keeps only the red cross of
 // the constructor (+0x3B = 1) and the evolution's +0x39 = 0 / +0x3C = 1 (no replace dialog: done saves a new creature);
-// a guest playing its own creation keeps BUG-0756's dialog (replacing its own creation is its choice). Off: 0.7.15.
-static bool g_own_no_replace_fix = true;
-COOP_FIX("creations.own_editor_no_replace", "BUG-1255", g_own_no_replace_fix,
-         "creature: a guest's first own creature (from the world's species) is saved as new without the dialog that offered to replace the host's species");
+// a guest playing its own creation keeps BUG-0756's dialog (replacing its own creation is its choice, BUG-1255).
 static bool g_own_from_world = false; // the own editor being built starts from the world's species (not ours)
 unsigned g_own_no_replace = 0;        // tests (coop.vote)
 unsigned own_no_replace_count() { return g_own_no_replace; }
@@ -593,7 +584,7 @@ void* build_editor_request(EditKind kind, uint32_t editor_id, const game::Key& k
         skg::field<uint8_t>(req, 0x3D) = 1;
         if (kind == EditKind::Own) {
             unsigned keep = g_vote_stats.own_keep_ctor | (g_own_editor_cancel_fix ? 7u : 0u);
-            if (g_own_no_replace_fix && g_own_from_world && g_own_editor_cancel_fix && !g_vote_stats.own_keep_ctor) {
+            if (g_own_from_world && g_own_editor_cancel_fix && !g_vote_stats.own_keep_ctor) {
                 keep = 2u; // BUG-1255: the cross only, no dialog offering to replace the world's (the host's) species
                 g_own_no_replace++;
             }
@@ -1860,10 +1851,7 @@ static int g_vote_away_last = 0;
 // for every guest's I'm ready, also for a guest that sat in its own editor at that moment (its own mating call opens it
 // without a vote, docs/09-coop-design.md 9.4.1): that guest cannot answer, so the host stared at a black screen until
 // the 60 s ran out. On: a guest whose game is in an editor is not waited for (it evolves already); the vote ends as
-// soon as the others are ready. Off: waited for (0.7.15).
-static bool g_vote_editor_fix = true;
-COOP_FIX("core.vote_guest_editor", "BUG-1239", g_vote_editor_fix,
-         "core: the host's evolution vote does not wait for a guest that is in its own editor (the host's screen stayed black meanwhile)");
+// soon as the others are ready (BUG-1239).
 // BUG-1369 (vote_net_4p, lab 20261120-133703): BUG-1239's rule was meant for the evolution vote (the game holds the
 // host's editor request behind a faded picture; the guest in its own editor evolves already) but its check ran in every
 // vote: an action vote (the Cell -> Creature switch, a superweapon, coop.vote action) passed without the ready of a guest
@@ -1954,7 +1942,7 @@ void vote_tick(double now)
         }
     }
     g_vote.left = (int)(60 - (now - g_vote.t0));
-    if (g_vote_mate_fix && g_vote.request && g_vote.mode == modes::kCell)
+    if (g_vote.request && g_vote.mode == modes::kCell)
         if (uint32_t m = cellsync::forget_mate()) {
             g_held_mate = m;
             g_vote_mates_held++;
@@ -1979,7 +1967,7 @@ void vote_tick(double now)
             away++; // BUG-0801: plays another world, ignores the vote (BUG-0702): not waited for
             continue;
         }
-        if (p.id != 0 && g_vote.arrival && g_arrival_nowait_fix && !g_lobby.is_ready(p.id) &&
+        if (p.id != 0 && g_vote.arrival && !g_lobby.is_ready(p.id) &&
             peer_takes_arrival_editor((uint8_t)p.id)) {
             if (g_arrival_wait_fix) { // BUG-1336: a quick arrival is waited for
                 auto rit = g_remotes.find(p.id);
@@ -1995,7 +1983,7 @@ void vote_tick(double now)
             continue;
         }
         // BUG-1798 (DESIGN-08): explicit per-vote skip-editors flag set at vote creation (works in all 5 locales).
-        if (p.id != 0 && g_vote_editor_fix && (!(g_vote_editor_evo_fix && g_vote_action) || g_vote_superweapon) &&
+        if (p.id != 0 && (!(g_vote_editor_evo_fix && g_vote_action) || g_vote_superweapon) &&
             !g_lobby.is_ready(p.id) && peer_in_editor((uint8_t)p.id)) {
             editing++; // BUG-1239: in its own editor, it cannot answer: not waited for
             continue;

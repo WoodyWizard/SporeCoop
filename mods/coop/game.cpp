@@ -2316,9 +2316,7 @@ static uint32_t g_destroys_deferred = 0, g_destroys_late = 0, g_destroys_not_sam
 // creature there (an NPC of the world: the block comes back within frames), which then went too, and counted as a
 // puppet (no AI, stripped from saves) while queued. Now the queue keeps the serial: an entry whose object is not the
 // one queued is dropped (and is no puppet of ours) in every frame, also during the cinematic.
-// Old (`coop.fix npc.defer_identity off`): the address.
-static bool g_defer_identity_fix = true;
-COOP_FIX("npc.defer_identity", "BUG-0825", g_defer_identity_fix, "creature: a creature that the game built where a copy waiting for the end of a cinematic was is never destroyed with it");
+// BUG-0825: verify deferred destroy identity via LiveRef before destroying.
 static bool g_destroy_defer = true; // tests: off = at once, as before (coop.npc cinedefer off)
 COOP_FIX("npc.cinedefer", "BUG-0018", g_destroy_defer, "creature: creatures removed during a cinematic go when it is over");
 void set_destroy_defer(bool on) { g_destroy_defer = on; }
@@ -2391,17 +2389,16 @@ void destroy_deferred_tick()
             it = g_destroy_later.erase(it);
         } else
             ++it;
-    if (g_defer_identity_fix) { // BUG-0825: freed meanwhile, or another creature at its address: not ours any more
-        for (auto it = g_destroy_later.begin(); it != g_destroy_later.end();) {
-            if (!alive(LiveRef{it->first, it->serial, 0x18EB45Eu})) {
-                H->log(M, SK_INFO, "deferred destroy of %p dropped: not the creature queued any more (npc.defer_identity)",
-                       it->first);
-                puppet_unregister(it->first);
-                g_destroys_not_same++;
-                it = g_destroy_later.erase(it);
-            } else {
-                ++it;
-            }
+    // BUG-0825: freed meanwhile, or another creature at its address: not ours any more
+    for (auto it = g_destroy_later.begin(); it != g_destroy_later.end();) {
+        if (!alive(LiveRef{it->first, it->serial, 0x18EB45Eu})) {
+            H->log(M, SK_INFO, "deferred destroy of %p dropped: not the creature queued any more (BUG-0825)",
+                   it->first);
+            puppet_unregister(it->first);
+            g_destroys_not_same++;
+            it = g_destroy_later.erase(it);
+        } else {
+            ++it;
         }
     }
     if (g_destroy_later.empty() || cinematic_running())

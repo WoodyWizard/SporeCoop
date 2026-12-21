@@ -497,9 +497,7 @@ COOP_FIX("core.rtss_note", "BUG-0782", g_fix_rtss_note, "core: when RivaTuner / 
 // BUG-0779: the game runs without its frame limit (kFrameLimitMS 0, or under 10 ms: its own is 16) at a high
 // frame rate: that is what a player saw tear (82-138 fps, a d3d9 wrapper and Spore ModAPI present). With
 // core.uncapped_note the player is told once per start what changed it and how to get a steady picture back.
-// Off: the log line only (0.7.12).
-static bool g_fix_uncapped_note = true;
-COOP_FIX("core.uncapped_note", "BUG-0779", g_fix_uncapped_note, "core: when the game runs without Spore's frame cap for a minute, the player is told (once per start) that another program lifted it and how to stop the tearing");
+// BUG-0779: tell the player once per start when the game runs without Spore's frame cap for a minute.
 static bool g_rtss_told = false, g_uncapped_told = false;
 static uint32_t g_env_notes = 0; // notes shown (tests)
 
@@ -561,7 +559,7 @@ static void env_minute(int avg_fps)
     SWARN("env: the game runs without Spore's frame limit: %d fps, kFrameLimitMS %d ms (Spore's own 16); a mod or "
           "program lifted it; with vsync off the picture tears (docs/INSTALL.md#install-tearing) (BUG-0779)",
           avg_fps, ms);
-    if (g_fix_uncapped_note && g_P.feed) {
+    if (g_P.feed) {
         g_env_notes++;
         char b[512];
         snprintf(b, sizeof b,

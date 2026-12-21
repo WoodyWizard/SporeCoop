@@ -38,7 +38,7 @@ SPORE_FIX_OFF=civ.own_species_bake: step 3's bake check FAILs on a game that had
 citizens white on its key frames).
 SPORE_FIX_OFF=civ.own_species: step 3 FAILs (the guest's city keeps the civilization's species).
 (SPORE_FIX_OFF=species.line: step 1 FAILs, the guest has no line.)
-SPORE_FIX_OFF=civ.own_species_save: step 4 FAILs (the host's citizen records name the guest's key; also seen before the
+civ.own_species_save off failed at step 4 (retired in 0.8.10; the host's citizen records name the guest's key; also seen before the
 strip existed, lab 20261118-180539).
 --host-mode (suite civ_own_species_hostmode): the host sets creature.mode host after step 1 (F5: everybody plays the
 host's creature): no game has a line for the guest and every city, the guest's too, keeps the civilization's species
