@@ -397,4 +397,65 @@ private:
     Stats stats_;
 };
 
+// BUG-1995: portable dual-Ref association table (e.g. detached citizen -> tribe) with identity verification on BOTH
+// endpoints and world-epoch invalidation so destroyed or same-address-reused objects never match stale links.
+struct DualLink {
+    Ref first;
+    Ref second;
+    uint32_t epoch = 0;
+};
+
+class LinkTable {
+public:
+    explicit LinkTable(AliveFn alive) : alive_(alive) {}
+
+    void put(const Ref& first, const Ref& second, uint32_t epoch)
+    {
+        if (!first.p || !second.p)
+            return;
+        links_[first.p] = {first, second, epoch};
+    }
+
+    // Returns valid target pointer only when epoch matches AND both endpoints are still alive with matching serial/noun.
+    // Automatically prunes stale or reused-address entries.
+    void* resolve(const void* key_ptr, uint32_t current_epoch)
+    {
+        auto it = links_.find(const_cast<void*>(key_ptr));
+        if (it == links_.end())
+            return nullptr;
+        const DualLink& d = it->second;
+        if (d.epoch != current_epoch || !alive_(d.first) || !alive_(d.second)) {
+            links_.erase(it);
+            stale_pruned_++;
+            return nullptr;
+        }
+        return d.second.p;
+    }
+
+    size_t sweep(uint32_t current_epoch)
+    {
+        size_t dropped = 0;
+        for (auto it = links_.begin(); it != links_.end();) {
+            const DualLink& d = it->second;
+            if (d.epoch != current_epoch || !alive_(d.first) || !alive_(d.second)) {
+                it = links_.erase(it);
+                dropped++;
+                stale_pruned_++;
+            } else {
+                ++it;
+            }
+        }
+        return dropped;
+    }
+
+    void on_world_destroy() { links_.clear(); }
+    size_t size() const { return links_.size(); }
+    uint32_t stale_pruned() const { return stale_pruned_; }
+
+private:
+    AliveFn alive_;
+    std::unordered_map<void*, DualLink> links_;
+    uint32_t stale_pruned_ = 0;
+};
+
 } // namespace mirror

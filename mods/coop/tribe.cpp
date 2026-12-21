@@ -199,9 +199,9 @@ bool stage_end()
 std::vector<void*> all_tribes()
 {
     std::vector<void*> v;
-    game::for_each_object(
+    game::for_each_live_object(
         [](void* o, uint32_t noun, void* u) {
-            if (noun == kTribeNoun && game::object_alive(o))
+            if (noun == kTribeNoun)
                 ((std::vector<void*>*)u)->push_back(o);
             return true;
         },
@@ -283,8 +283,8 @@ bool g_join_body_fix = true;
 COOP_FIX("tribe.join_body", "BUG-0665", g_join_body_fix,
          "tribe: a guest that joins while a dead member's body lies on the host gets a mirror of that body too");
 uint32_t g_join_bodies;
-// guest: mirrors taken out of their tribe as bodies (destroyed on removal) -> the tribe they were taken out of
-std::unordered_map<void*, void*> g_detached;
+// guest: mirrors taken out of their tribe as bodies -> dual LiveRef (citizen + tribe, BUG-1995)
+std::unordered_map<void*, DetachedBody> g_detached;
 uintptr_t a_BTTerminate; // BUG-0667: SporeCoop::Citizen_BTTerminate (optional)
 static uint32_t g_bodies_detached;
 // BUG-0667 (docs/re/tribe.md#tribe-body-teardown): a detached body's mirror was destroyed (DestroyInstance) with its
@@ -347,7 +347,13 @@ void detach_body(void* c)
     if (a_BTTerminate)
         skg::cdecl_call<void>(a_BTTerminate, c);
     F<void*>(c, 0x1014) = nullptr;
-    g_detached[c] = t;
+    game::LiveRef cr = game::live_ref(c, kMemberNoun);
+    if (!cr)
+        cr = {c, game::object_serial(c), kMemberNoun};
+    game::LiveRef tr = game::live_ref(t, kTribeNoun);
+    if (!tr)
+        tr = {t, game::object_serial(t), kTribeNoun};
+    g_detached[c] = {cr, tr};
     g_bodies_detached++;
 }
 bool hm_alive(const mirror::Ref& r) { return kept_alive(r.p, r.serial, r.noun); }
@@ -581,8 +587,12 @@ static void SK_THISCALL h_CitizenTeardown(void* c)
         auto listed = [&](void* t) { return t && std::find(tribes.begin(), tribes.end(), t) != tribes.end(); };
         void* t = nullptr;
         bool add_ref = false;
-        if (auto it = g_detached.find(c); it != g_detached.end() && listed(it->second))
-            t = it->second; // detach_body kept the reference
+        if (auto it = g_detached.find(c);
+            it != g_detached.end() &&
+            (!it->second.citizen.serial || it->second.citizen.serial == game::object_serial(c)) &&
+            listed(it->second.tribe.p) &&
+            (!it->second.tribe.serial || game::object_serial(it->second.tribe.p) == it->second.tribe.serial))
+            t = it->second.tribe.p; // detach_body kept the reference
         else if (auto it2 = g_left_tribe.find(c); it2 != g_left_tribe.end() && listed(it2->second))
             t = it2->second, add_ref = true; // SetTribe(null) released it
         if (t) {
@@ -4247,7 +4257,7 @@ std::unordered_map<void*, TestVel> g_test_vel;
 void test_vel_tick(double now)
 {
     for (auto it = g_test_vel.begin(); it != g_test_vel.end();) {
-        if (now > it->second.until || !game::object_alive(it->first)) {
+        if (now > it->second.until || !game::alive(it->second.ref)) {
             it = g_test_vel.erase(it);
             continue;
         }
@@ -4622,20 +4632,20 @@ void conquer_on_host(uint8_t from, const net::Vec3& p); // BUG-0879 (below)
 // tribe goes out with its hut (+0x368), its tools (+0x36C, +0x380) and its food mat. Members of the guest's
 // own game bound as mirrors stay (they came with the loaded world).
 constexpr uint32_t kCitizenNoun = 0x18EB4B7, kHutNoun = 0x1E4DAAE, kToolNoun = 0x18C8F0C, kFoodMatNoun = 0x629BAFE;
-std::unordered_map<void*, uint32_t> g_ours_c, g_ours_t; // spawned mirrors / made tribes -> serial
+std::unordered_map<void*, game::LiveRef> g_ours_c, g_ours_t; // spawned mirrors / made tribes -> LiveRef (BUG-1995)
 static std::unordered_set<void*> g_strip_now;                  // this save's objects of ours
 static uint32_t g_save_stripped, g_save_saves;
-void note_ours(std::unordered_map<void*, uint32_t>& m, void* o)
+void note_ours(std::unordered_map<void*, game::LiveRef>& m, void* o, uint32_t noun)
 {
     if (m.size() > 512) // (old worlds' pointers)
         for (auto it = m.begin(); it != m.end();)
-            it = game::object_alive(it->first) && game::object_serial(it->first) == it->second ? std::next(it) : m.erase(it);
-    m[o] = game::object_serial(o);
+            it = game::alive(it->second) ? std::next(it) : m.erase(it);
+    m[o] = game::LiveRef{o, game::object_serial(o), noun};
 }
-bool ours_in(const std::unordered_map<void*, uint32_t>& m, void* o)
+bool ours_in(const std::unordered_map<void*, game::LiveRef>& m, void* o)
 {
     auto it = m.find(o);
-    return it != m.end() && game::object_alive(o) && game::object_serial(o) == it->second;
+    return it != m.end() && game::alive(it->second);
 }
 struct TookT {
     void* t;
@@ -5008,7 +5018,7 @@ void make_npc_tribes(const uint8_t* p, size_t len, const std::vector<std::pair<n
         }
         g_npc_tribes_made++;
         g_guest.local_tribe_of[i] = t;
-        note_ours(g_ours_t, t); // BUG-0495
+        note_ours(g_ours_t, t, kTribeNoun); // BUG-0495
         g_npc_tribe_made[cell] = t;
         use_marker_at(hp); // BUG-0741
         net::Vec3 lp = tribe_pos(t);
@@ -5801,7 +5811,8 @@ static void chiefs_tick()
             uint8_t o = owner_of(c);
             uint16_t id = member_id(c);
             // a knocked-out member (the game's chieftain waits for its respawn with 0 health) leads nobody
-            if (o >= 0xFE || !id || F<uint8_t>(c, kAgeOff) != 1 || !game::object_alive(c) || host_health(c) <= 0)
+            if (o >= 0xFE || !id || F<uint8_t>(c, kAgeOff) != 1 || (!g_fix_chiefs && !game::listed(c, kMemberNoun)) ||
+                host_health(c) <= 0)
                 continue;
             if (!best.count(o) || id < best[o]) {
                 best[o] = id;
@@ -7651,10 +7662,10 @@ static float game_epic_damage_mult()
     struct U {
         float m = 0;
     } u;
-    game::for_each_object(
+    game::for_each_live_object(
         [](void* o, uint32_t noun, void* up) {
             auto* u = (U*)up;
-            if (noun != 0x18EB45E || o == g_epic || !game::object_alive(o) || !is_epic_animal(o))
+            if (noun != 0x18EB45E || o == g_epic || !is_epic_animal(o))
                 return true;
             void* h = game::herd_of(o);
             if (h && skg::readable(h, 0x21C) && !is_epic_herd_of_ours(h) && F<float>(h, 0x158) > 1.f && F<float>(h, 0x158) < 100.f) {
@@ -7774,10 +7785,10 @@ bool spawn_epic()
     for (auto& pl : C.sess->players())
         if (void* sp = creations::player_species(pl.id))
             pick.players.push_back(sp);
-    game::for_each_object(
+    game::for_each_live_object(
         [](void* a, uint32_t noun, void* u) {
             auto* pk = (Pick*)u;
-            if (noun != 0x18EB45E || !game::object_alive(a))
+            if (noun != 0x18EB45E)
                 return true;
             void* sp = game::species_profile(a);
             if (!sp)
@@ -8205,7 +8216,7 @@ static void spread_chiefs(double now)
         for (size_t j = i + 1; j < ch.size(); j++) {
             auto key = std::make_pair(ch[i].first, ch[j].first);
             void *a = ch[i].second, *b = ch[j].second;
-            bool stacked = game::object_alive(a) && game::object_alive(b) &&
+            bool stacked = current_chief_ref(a) && current_chief_ref(b) &&
                            net::dist(game::position(a), game::position(b)) < kChiefApart &&
                            drive::speed(game::velocity(a)) < 0.3f && drive::speed(game::velocity(b)) < 0.3f;
             if (!stacked) {
@@ -8238,13 +8249,13 @@ static void place_chiefs(double now)
     std::sort(ch.begin(), ch.end());
     for (size_t j = 1; j < ch.size(); j++) {
         void* b = ch[j].second;
-        if (!game::object_alive(b))
+        if (!current_chief_ref(b))
             continue;
         g_place_first.emplace(b, game::position(b)); // (the first look of this window)
         bool close = false;
         for (size_t i = 0; i < ch.size() && !close; i++) {
             void* a = ch[i].second;
-            if (i == j || !game::object_alive(a))
+            if (i == j || !current_chief_ref(a))
                 continue;
             close = net::dist(game::position(a), game::position(b)) <
                     game::bounding_radius(a) + game::bounding_radius(b) + 1.f;
@@ -8372,7 +8383,7 @@ static void grab_spot_tick(double now)
     }
     std::unordered_set<void*> seen;
     for (void* c : all_m) {
-        if (!game::object_alive(c) || game::is_dead(c) || bt_node(c) != kGrabNode)
+        if (game::is_dead(c) || bt_node(c) != kGrabNode)
             continue;
         uint32_t* m = leaf_mem(c);
         net::Vec3 goal;
@@ -9773,9 +9784,9 @@ void on_session_end()
     g_away_pending.clear(); // BUG-1492
     g_held.clear(); // BUG-0693
     g_hold_seen.clear(); // BUG-0906
-    for (auto& [c, t] : g_detached) // BUG-0667: the bodies stay in this world; the game tears them down later
-        if (game::object_alive(c))
-            restore_body_tribe(c, t);
+    for (auto& [c, d] : g_detached) // BUG-0667 / BUG-1995: restore only while both citizen and tribe live
+        if (game::alive(d.citizen) && game::alive(d.tribe))
+            restore_body_tribe(d.citizen.p, d.tribe.p);
     g_detached.clear();
     g_bt_frozen.clear();
     g_bt_freeze_at.clear();
@@ -9938,7 +9949,7 @@ void for_each_tracked(void (*fn)(const TrackMember& m, void* user), void* user)
 
 std::string member_brief(void* c)
 {
-    if (!c || !game::object_alive(c) || !skg::readable(c, 0x1040))
+    if (!c || !game::listed(c, kMemberNoun) || !skg::readable(c, 0x1040))
         return "gone";
     char b[160];
     snprintf(b, sizeof b, "bt=%08X hp=%.0f dead=%d age=%u tool=%d item=%d leader=%d", bt_node(c), game::health(c),

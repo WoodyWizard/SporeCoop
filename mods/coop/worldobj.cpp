@@ -147,10 +147,10 @@ static void collect_noun(uint32_t noun, Items& out, uint32_t (*read)(void*), boo
         bool (*take)(void*);
         uint32_t (*cls)(void*);
     } u{noun, &out, read, take, cls};
-    game::for_each_object(
+    game::for_each_live_object(
         [](void* o, uint32_t noun, void* p) {
             auto* u = (U*)p;
-            if (noun != u->noun || !game::object_alive(o) || (u->take && !u->take(o)))
+            if (noun != u->noun || (u->take && !u->take(o)))
                 return true;
             Item it{o, game::object_serial(o), {}, 0};
             if (!game::object_position(o, it.pos))
@@ -469,9 +469,9 @@ static void orn_act(const Item& o, uint32_t guest_now) { orn_apply_state(o, gues
 
 static void herd_collect(Items& out)
 {
-    game::for_each_object(
+    game::for_each_live_object(
         [](void* o, uint32_t noun, void* p) {
-            if (noun != game::kHerdNoun || !game::object_alive(o) || IsBadReadPtr(o, 0x220) || field<uint8_t>(o, 0x84))
+            if (noun != game::kHerdNoun || IsBadReadPtr(o, 0x220) || field<uint8_t>(o, 0x84))
                 return true;
             // BUG-1682 (#5): never overwrite a rival player's home nest extinction flags in Creature Rivals.
             if (creature_rivals::active() && creature_rivals::herd_owner(o) != 255)
@@ -915,9 +915,9 @@ static void bundle_collect(Items& out)
     if (all.empty())
         return;
     std::set<void*> creatures;
-    game::for_each_object(
+    game::for_each_live_object(
         [](void* o, uint32_t n, void* u) {
-            if (is_creature_noun(n) && game::object_alive(o))
+            if (is_creature_noun(n))
                 ((std::set<void*>*)u)->insert(o);
             return true;
         },
@@ -972,7 +972,7 @@ const char* bundle_holder(void* b, void** carrier)
 static uint32_t g_bundles_made, g_bundles_carried, g_bundles_removed;
 static void bundle_remove(void* b)
 {
-    if (!a_RemoveBundles || IsBadReadPtr(b, 0x138) || game::noun_id(b) != kBundleNoun || !game::object_alive(b))
+    if (!a_RemoveBundles || !game::listed(b, kBundleNoun) || IsBadReadPtr(b, 0x138))
         return;
     void* mgr = bundle_mgr();
     if (!mgr)
@@ -1086,12 +1086,12 @@ static int bundle_make(const net::Vec3& pos, uint32_t host, uint32_t cls, const 
             float best;
             void* c;
         } q{aux, kCarriedTol, nullptr}; // BUG-0617: the copy of the carrier lags
-        game::for_each_object(
+        game::for_each_live_object(
             [](void* o, uint32_t n, void* u) {
                 auto* q = (Q*)u;
                 net::Vec3 p;
                 int cnt = 0;
-                if (is_creature_noun(n) && game::object_alive(o) && game::object_position(o, p) && net::dist(p, q->at) < q->best &&
+                if (is_creature_noun(n) && game::object_position(o, p) && net::dist(p, q->at) < q->best &&
                     container_ok((uint8_t*)o + 0x34, &cnt) && cnt == 0 && field<int>((uint8_t*)o + 0x34, 0x1C) >= 1) {
                     q->best = net::dist(p, q->at);
                     q->c = o;
@@ -1180,9 +1180,9 @@ static bool corn_place(const Item& l, const net::Vec3& hp, uint32_t)
 static std::vector<void*> cities()
 {
     std::vector<void*> v;
-    game::for_each_object(
+    game::for_each_live_object(
         [](void* o, uint32_t n, void* u) {
-            if (n == kCityNounW && game::object_alive(o) && !IsBadReadPtr(o, 0x530))
+            if (n == kCityNounW && !IsBadReadPtr(o, 0x530))
                 ((std::vector<void*>*)u)->push_back(o);
             return true;
         },
@@ -2587,7 +2587,7 @@ static int c_wobj(void*, int argc, const char* const* argv, SkOut* out)
     if (!strcmp(a, "move") && argc > 5) { // move <obj> x y z: this game's object put elsewhere (tests: a fruit that rolled its own way)
         void* o = (void*)strtoul(argv[2], nullptr, 16);
         net::Vec3 p{(float)atof(argv[3]), (float)atof(argv[4]), (float)atof(argv[5])};
-        bool ok = !IsBadReadPtr(o, 0x40) && game::object_alive(o) && game::set_object_position(o, p);
+        bool ok = game::listed(o) && game::set_object_position(o, p);
         net::Vec3 now{};
         game::object_position(o, now);
         H->out_printf(out, "%s pos=(%.2f %.2f %.2f)\n", ok ? "moved" : "not moved", now.x, now.y, now.z);
@@ -2624,7 +2624,7 @@ static int c_wobj(void*, int argc, const char* const* argv, SkOut* out)
                 return 0;
             }
             bundle_remove(b);
-            H->out_printf(out, "taken alive=%d\n", !IsBadReadPtr(b, 0x30) && game::object_alive(b));
+            H->out_printf(out, "taken alive=%d\n", (int)game::listed(b, kBundleNoun));
             return 0;
         }
         net::Vec3 p{};

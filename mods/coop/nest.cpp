@@ -358,10 +358,10 @@ struct HostEgg {
 static std::vector<std::pair<void*, HostEgg>> host_eggs()
 {
     std::vector<std::pair<void*, HostEgg>> v;
-    game::for_each_object(
+    game::for_each_live_object(
         [](void* o, uint32_t noun, void* p) {
             auto* v = (std::vector<std::pair<void*, HostEgg>>*)p;
-            if (noun != kEggNoun || !game::object_alive(o) || IsBadReadPtr(o, 0x228))
+            if (noun != kEggNoun || IsBadReadPtr(o, 0x228))
                 return true;
             void* herd = field<void*>(o, kEggHerd);
             if (!herd || IsBadReadPtr(herd, 0x220))
@@ -396,12 +396,12 @@ struct Mirror {
     uint8_t state = 0; // the state we set (a change of the game's = eaten here)
     net::Vec3 pos{};
     double seen = 0;
+    game::LiveRef egg_ref() const { return {egg, serial, kEggNoun}; }
 };
 static std::map<uint32_t, Mirror> g_mirrors; // host egg id -> our egg
 // BUG-0660: guest, host family egg id -> this game's own family egg bound to it
 struct OwnEgg {
-    void* egg;
-    uint32_t serial;
+    game::LiveRef ref;
     bool placed = false;
     net::Vec3 host{}, after{}; // the host's place it was put at, where it lay after the snap
 };
@@ -458,10 +458,10 @@ static bool is_guest() { return C.sess && C.sess->role() == net::Role::Client &&
 
 static void* noun_mgr() { return a_NounGet ? cdecl_call<void*>(a_NounGet) : nullptr; }
 
-// our egg is still the object we made (same world, not destroyed by the game, same serial)
+// our egg is still the object we made (same world, listed in mNouns, not destroyed, same serial - BUG-1995)
 static bool mirror_ok(const Mirror& m)
 {
-    return m.egg && g_epoch == game::world_epoch() && game::object_alive(m.egg) && game::object_serial(m.egg) == m.serial;
+    return m.egg && g_epoch == game::world_epoch() && game::alive(m.egg_ref());
 }
 
 static void place_mirror(Mirror& m, const net::Vec3& p)
@@ -481,10 +481,10 @@ static void* local_herd(const net::Vec3& home, bool family = false)
         bool family;
         bool bypass_family;
     } f{home, nullptr, family, creature_rivals::bypass_nest_family_match()};
-    game::for_each_object(
+    game::for_each_live_object(
         [](void* o, uint32_t noun, void* p) {
             auto* f = (F*)p;
-            if (noun != game::kHerdNoun || !game::object_alive(o) || IsBadReadPtr(o, 0x220) ||
+            if (noun != game::kHerdNoun || IsBadReadPtr(o, 0x220) ||
                 (!f->bypass_family && (field<uint8_t>(o, 0x84) != 0) != f->family))
                 return true;
             const float* hp = &field<float>(o, 0x34);
@@ -691,9 +691,9 @@ static void host_tick(double now)
 static void cleanup_tribe_orphan_eggs()
 {
     std::vector<void*> orphans;
-    game::for_each_object(
+    game::for_each_live_object(
         [](void* o, uint32_t noun, void* u) {
-            if (noun != kEggNoun || !game::object_alive(o) || IsBadReadPtr(o, 0x228))
+            if (noun != kEggNoun || IsBadReadPtr(o, 0x228))
                 return true;
             void* herd = field<void*>(o, kEggHerd);
             bool bad_herd = !herd || IsBadReadPtr(herd, 0x220) || !game::listed(herd, game::kHerdNoun) ||
@@ -772,8 +772,7 @@ static bool own_family_egg(const HostEgg& e)
 {
     auto it = g_own.find(e.id);
     if (it != g_own.end()) {
-        void* o = it->second.egg;
-        if (game::object_alive(o) && game::object_serial(o) == it->second.serial && !IsBadReadPtr(o, 0x228)) {
+        if (void* o = game::live(it->second.ref); o && !IsBadReadPtr(o, 0x228)) {
             int st = field<int>(o, kEggState);
             if ((e.state == 3 || e.state == 4) && st != 3 && st != 4)
                 call_set_state(o, (int)e.state); // hatched or eaten on the host
@@ -801,11 +800,11 @@ static bool own_family_egg(const HostEgg& e)
         float best;
         void* egg;
     } f{e.pos, kOwnBind, nullptr};
-    game::for_each_object(
+    game::for_each_live_object(
         [](void* o, uint32_t noun, void* p) {
             auto* f = (F*)p;
             net::Vec3 q;
-            if (noun != kEggNoun || !game::object_alive(o) || IsBadReadPtr(o, 0x228) || !game::object_position(o, q))
+            if (noun != kEggNoun || IsBadReadPtr(o, 0x228) || !game::object_position(o, q))
                 return true;
             void* herd = field<void*>(o, kEggHerd);
             if (!herd || IsBadReadPtr(herd, 0x220) || !field<uint8_t>(herd, 0x84) || net::dist(q, f->at) >= f->best)
@@ -814,7 +813,7 @@ static bool own_family_egg(const HostEgg& e)
                 if (m.egg == o)
                     return true;
             for (auto& [id, b] : g_own)
-                if (b.egg == o)
+                if (b.ref.p == o)
                     return true;
             f->best = net::dist(q, f->at);
             f->egg = o;
@@ -823,7 +822,7 @@ static bool own_family_egg(const HostEgg& e)
         &f);
     if (!f.egg)
         return false;
-    g_own[e.id] = {f.egg, game::object_serial(f.egg)};
+    g_own[e.id] = {game::live_ref(f.egg, kEggNoun)};
     g_own_bound++;
     return own_family_egg(e); // placed at once
 }
@@ -1336,19 +1335,9 @@ static int c_nest(void*, int argc, const char* const* argv, SkOut* out)
     const char* a = argc > 1 ? argv[1] : "";
     if (!strcmp(a, "eat") && argc > 2) { // tests: egg <hex> is eaten here (what the game's eat node 0xDBD460 does to it)
         void* o = (void*)strtoul(argv[2], nullptr, 16);
-        bool ok = false;
-        game::for_each_object(
-            [](void* x, uint32_t noun, void* p) {
-                if (x == *(void**)p && noun == kEggNoun && game::object_alive(x)) {
-                    *(void**)p = nullptr;
-                    return false;
-                }
-                return true;
-            },
-            &o);
-        ok = o == nullptr;
+        bool ok = game::listed(o, kEggNoun);
         if (ok)
-            call_set_state((void*)strtoul(argv[2], nullptr, 16), 4);
+            call_set_state(o, 4);
         H->out_printf(out, ok ? "eaten\n" : "no such egg\n");
         return ok ? 0 : 1;
     }

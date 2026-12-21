@@ -1141,7 +1141,7 @@ std::string debug(const std::vector<std::string>& a)
         if (!c)
             return "no such member";
         g_test_vel[c] = {{(float)atof(a[2].c_str()), (float)atof(a[3].c_str()), (float)atof(a[4].c_str())},
-                         H->time_seconds() + atof(a[5].c_str())};
+                         H->time_seconds() + atof(a[5].c_str()), game::live_ref(c, kMemberNoun)};
         return "velocity held";
     }
     if (a.size() >= 4 && a[0] == "hang" && is_host()) { // hang <id> <m> <s>: tests (BUG-1082), above

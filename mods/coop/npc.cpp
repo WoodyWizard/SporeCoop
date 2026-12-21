@@ -3928,10 +3928,10 @@ static void* find_best_nest_herd(void* species, const net::Vec3& pos, void* skip
         std::vector<void*> ptrs;
         std::vector<npc_logic::NestHerdCand> cands;
     } f{species, skip_herd, {}, {}};
-    game::for_each_object(
+    game::for_each_live_object(
         [](void* o, uint32_t noun, void* u) {
             auto* f = (Find*)u;
-            if (noun != game::kHerdNoun || o == f->skip_herd || !game::object_alive(o) || !skg::readable(o, 0x21C) ||
+            if (noun != game::kHerdNoun || o == f->skip_herd || !skg::readable(o, 0x21C) ||
                 game::herd_species(o) != f->species || !game::herd_nest(o))
                 return true;
             net::Vec3 hp{};
@@ -4092,9 +4092,9 @@ static void check_listed()
     };
     static Acc a; // (kept: no allocation per frame once it has its buckets)
     a.listed.clear();
-    game::for_each_object(
+    game::for_each_live_object(
         [](void* o, uint32_t noun, void* u) {
-            if (noun == 0x18EB45Eu && game::object_alive(o))
+            if (noun == 0x18EB45Eu)
                 ((Acc*)u)->listed.insert(o);
             return true;
         },
@@ -4663,7 +4663,7 @@ static double g_strays_at = 0;
 
 static bool own_kind_herd(void* h)
 {
-    return h && !IsBadReadPtr(h, 0x21C) && game::object_alive(h) && game::noun_id(h) == game::kHerdNoun &&
+    return h && game::listed(h, game::kHerdNoun) && !IsBadReadPtr(h, 0x21C) &&
            *(uint32_t*)((uint8_t*)h + 0x88) == 0 && !game::herd_nest(h) && !*(uint8_t*)((uint8_t*)h + 0x84);
 }
 
@@ -4676,11 +4676,11 @@ static void remove_saved_strays(double now)
         std::vector<void*> v;
         void* av;
     } a{{}, game::avatar()};
-    game::for_each_object(
+    game::for_each_live_object(
         [](void* o, uint32_t noun, void* u) {
             auto* a = (Acc*)u;
             if (noun != 0x18EB45Eu || o == a->av || g_console_npcs.count(o) ||
-                !game::object_alive(o) || IsBadReadPtr(o, 0x1680) || game::pack_member(o) ||
+                IsBadReadPtr(o, 0x1680) || game::pack_member(o) ||
                 !stray_tuning_or_species(o) || !game::species_profile(o) || game::is_puppet(o) ||
                 is_proxy(o) || game::destroy_pending(o))
                 return true;
@@ -5123,7 +5123,7 @@ static void puppet_tuning_tick(double now)
         if (p.id == C.sess->my_id())
             continue;
         void* pup = C.puppet_live ? C.puppet_live(p.id) : C.puppet_of(p.id); // BUG-1674: live puppet validation
-        if (!pup || !game::is_puppet(pup) || !game::object_alive(pup) || !skg::readable((uint8_t*)pup + 0xE84, 4) ||
+        if (!pup || !game::is_puppet(pup) || !game::listed(pup, 0x18EB45Eu) || !skg::readable((uint8_t*)pup + 0xE84, 4) ||
             *(void**)((uint8_t*)pup + 0xE84))
             continue;
         skg::thiscall<void>(set, pup, t);
@@ -6387,10 +6387,9 @@ static uint32_t body_print(void* c)
 static std::unordered_set<void*> listed_now()
 {
     std::unordered_set<void*> s;
-    game::for_each_object(
+    game::for_each_live_object(
         [](void* o, uint32_t, void* u) {
-            if (game::object_alive(o))
-                ((std::unordered_set<void*>*)u)->insert(o);
+            ((std::unordered_set<void*>*)u)->insert(o);
             return true;
         },
         &s);
@@ -6474,10 +6473,10 @@ std::string creatures(bool untuned_only, uint32_t species)
         bool untuned_only;
         uint32_t species;
     } a{"", 0, 0, 0, 0, game::avatar(), untuned_only, species};
-    game::for_each_object(
+    game::for_each_live_object(
         [](void* o, uint32_t noun, void* u) {
             auto* a = (Acc*)u;
-            if (noun != 0x18EB45Eu || !game::object_alive(o) || IsBadReadPtr(o, 0x1680))
+            if (noun != 0x18EB45Eu || IsBadReadPtr(o, 0x1680))
                 return true;
             void* e84 = *(void**)((uint8_t*)o + 0xE84);
             if (!game::species_profile(o)) { // a creature object without a species: not in the world (pool)
@@ -6521,9 +6520,9 @@ std::string herds(bool all)
     a.every = all;
     void* av = game::avatar();
     a.at = av ? game::position(av) : net::Vec3{};
-    game::for_each_object(
+    game::for_each_live_object(
         [](void* o, uint32_t noun, void* u) {
-            if (noun != game::kHerdNoun || !game::object_alive(o) || IsBadReadPtr(o, 0x21C))
+            if (noun != game::kHerdNoun || IsBadReadPtr(o, 0x21C))
                 return true;
             auto* a = (Acc*)u;
             a->all++;

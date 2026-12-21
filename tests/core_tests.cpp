@@ -1573,6 +1573,73 @@ int main()
         CHECK(cli.on_host_lobby(0, 0, false, 120.5, out) == ClientSyncOutcome::KeepPending && out == 3);
         CHECK(cli.on_host_lobby(0, 0, false, 122.0, out) == ClientSyncOutcome::Rejected && out == 0);
     }
+    // BUG-1995: LiveRef dual-endpoint LinkTable + Registry destroy & same-address reuse stress test.
+    {
+        struct PoolObj {
+            uint32_t serial = 0;
+            uint32_t noun = 0;
+            bool live = false;
+        };
+        static PoolObj s_pool[32];
+        static auto is_live = [](const mirror::Ref& r) -> bool {
+            for (const auto& o : s_pool)
+                if (&o == r.p)
+                    return o.live && o.serial == r.serial && (r.noun == 0 || o.noun == r.noun);
+            return false;
+        };
+        constexpr uint32_t kCit = 0x18EB4B7u, kTr = 0x18EB4B8u;
+        mirror::LinkTable links(is_live);
+        mirror::Registry<uint16_t> reg("stress", is_live);
+        uint32_t next_serial = 1;
+        uint32_t epoch = 1;
+
+        for (int iter = 0; iter < 500; iter++) {
+            int ci = iter % 16;
+            int ti = 16 + (iter % 16);
+            s_pool[ci] = {next_serial++, kCit, true};
+            s_pool[ti] = {next_serial++, kTr, true};
+            mirror::Ref cref{&s_pool[ci], s_pool[ci].serial, kCit};
+            mirror::Ref tref{&s_pool[ti], s_pool[ti].serial, kTr};
+            links.put(cref, tref, epoch);
+            CHECK(links.resolve(&s_pool[ci], epoch) == &s_pool[ti]);
+
+            // Destroy citizen and immediately reallocate a NEW object at the EXACT same address!
+            s_pool[ci].live = false;
+            s_pool[ci] = {next_serial++, kCit, true};
+            CHECK(links.resolve(&s_pool[ci], epoch) == nullptr);
+
+            // Re-link, then destroy the TRIBE and reallocate a different tribe at the exact same address!
+            mirror::Ref cref2{&s_pool[ci], s_pool[ci].serial, kCit};
+            links.put(cref2, tref, epoch);
+            CHECK(links.resolve(&s_pool[ci], epoch) == &s_pool[ti]);
+            s_pool[ti] = {next_serial++, kTr, true};
+            CHECK(links.resolve(&s_pool[ci], epoch) == nullptr);
+
+            // Verify mirror::Registry adopt() mints a fresh net id when an address is reused with a new serial.
+            uint16_t id1 = 0, id2 = 0;
+            uint16_t reused_hits = 0;
+            static uint16_t next_net_id = 1;
+            auto alloc_id = [&]() { return next_net_id++; };
+            auto on_reuse = [&](uint16_t) { reused_hits++; };
+            CHECK(reg.adopt(cref2, alloc_id, on_reuse, id1));
+            s_pool[ci] = {next_serial++, kCit, true};
+            mirror::Ref cref3{&s_pool[ci], s_pool[ci].serial, kCit};
+            CHECK(reg.adopt(cref3, alloc_id, on_reuse, id2));
+            CHECK(id1 != id2 && reused_hits == (iter < 16 ? 1 : 2) && reg.consistent());
+        }
+        CHECK(links.stale_pruned() >= 1000u);
+
+        // World destroy / epoch bump invalidates every surviving link automatically.
+        s_pool[0] = {next_serial++, kCit, true};
+        s_pool[16] = {next_serial++, kTr, true};
+        links.put({&s_pool[0], s_pool[0].serial, kCit}, {&s_pool[16], s_pool[16].serial, kTr}, epoch);
+        CHECK(links.resolve(&s_pool[0], epoch) == &s_pool[16]);
+        epoch++;
+        CHECK(links.resolve(&s_pool[0], epoch) == nullptr);
+        links.put({&s_pool[0], s_pool[0].serial, kCit}, {&s_pool[16], s_pool[16].serial, kTr}, epoch);
+        links.on_world_destroy();
+        CHECK(links.size() == 0);
+    }
     if (g_fail) {
         printf("core_tests: %d FAILED\n", g_fail);
         return 1;

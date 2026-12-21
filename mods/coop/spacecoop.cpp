@@ -113,8 +113,8 @@ COOP_FIX("space.dir_table", "BUG-1041", g_dir_table, "space: every Space message
 // adventure, a session end outside Space); a trip to an editor pauses the 20 s, another world
 // (a load, the galaxy menu) ends the state without a death.
 struct DownShip {
-    void* u = nullptr;
-    uint32_t serial = 0, epoch = 0;
+    game::LiveRef ref;
+    uint32_t epoch = 0;
 };
 static DownShip g_down_ship;
 static net::Vec3 g_down_pos{};
@@ -359,18 +359,18 @@ int disable_cooldown_seconds()
     return rem > 0.0 ? (int)std::ceil(rem) : 0;
 }
 
-// BUG-0228: the recorded disabled ship is the player's live ship of this Space world
+// BUG-0228 / BUG-1995: the recorded disabled ship is the player's live ship of this Space world
 static bool down_ship_here()
 {
-    void* u = g_down_ship.u;
+    void* u = g_down_ship.ref.p;
     return u && in_space() && u == my_ufo() && g_down_ship.epoch == spaceext::world_epoch() && game::ufo_listed(u) &&
-           game::object_alive(u) && game::object_serial(u) == g_down_ship.serial;
+           game::alive(g_down_ship.ref);
 }
 
 static void note_down_ship(void* u)
 {
-    bool live = u && game::ufo_listed(u) && game::object_alive(u);
-    g_down_ship = {live ? u : nullptr, live ? game::object_serial(u) : 0u, spaceext::world_epoch()};
+    game::LiveRef ref = (u && game::ufo_listed(u)) ? game::live_ref(u, spacelogic::kUfoNoun) : game::LiveRef{};
+    g_down_ship = {ref, spaceext::world_epoch()};
     g_invincible_owed = false;
 }
 
@@ -462,12 +462,12 @@ static void clear_down_invincible()
         return;
     }
     if (down_ship_here() && !cinematic_playing()) {
-        F<uint8_t>(g_down_ship.u, kInvincible) = 0;
+        F<uint8_t>(g_down_ship.ref.p, kInvincible) = 0;
         g_invincible_owed = false;
         g_down_ship = {};
         return;
     }
-    g_invincible_owed = g_down_ship.u != nullptr;
+    g_invincible_owed = (bool)g_down_ship.ref;
 }
 
 // BUG-0228: an owed clear, at the top of the frame (also after the session ended)
@@ -475,16 +475,16 @@ static void down_owed_tick()
 {
     if (!g_invincible_owed || g_down || !in_space())
         return;
-    if (g_down_ship.epoch != spaceext::world_epoch() || !game::ufo_listed(g_down_ship.u) ||
-        !game::object_alive(g_down_ship.u) || game::object_serial(g_down_ship.u) != g_down_ship.serial) {
+    if (g_down_ship.epoch != spaceext::world_epoch() || !game::ufo_listed(g_down_ship.ref.p) ||
+        !game::alive(g_down_ship.ref)) {
         g_invincible_owed = false; // another world or the ship is gone: a new ship starts without the byte
         g_down_ship = {};
         g_down_owed_dropped++;
         return;
     }
-    if (g_down_ship.u != my_ufo() || cinematic_playing())
+    if (g_down_ship.ref.p != my_ufo() || cinematic_playing())
         return; // not the player's ship yet / a cinematic may hold the byte: next frame
-    F<uint8_t>(g_down_ship.u, kInvincible) = 0;
+    F<uint8_t>(g_down_ship.ref.p, kInvincible) = 0;
     g_invincible_owed = false;
     g_down_ship = {};
     g_down_owed_cleared++;
@@ -525,7 +525,7 @@ static void down_tick(double now)
         clear_down_invincible();
         return;
     }
-    if (!g_down_ship_only_fix || !g_down_ship.u || down_ship_here())
+    if (!g_down_ship_only_fix || !g_down_ship.ref || down_ship_here())
         F<uint8_t>(u, kInvincible) = 1;
     else
         g_down_other_ship++; // BUG-0836: another ship than the disabled one: not made invincible
@@ -572,7 +572,7 @@ static void down_tick(double now)
     if (g_repair_t >= kRepairHold)
         end_down(true);
     else if (now > g_down_until) {
-        if (g_down_world_fix && g_down_ship.u && !down_ship_here()) {
+        if (g_down_world_fix && g_down_ship.ref && !down_ship_here()) {
             // BUG-0229: not the ship the state was set on (another world, a new ship): no death
             g_down = false;
             g_down_world_ends++;
@@ -5916,7 +5916,7 @@ std::vector<syncdbg::Entry> nav_entries()
         int i = 0;
         for (void** it = b; it && it < e && v.size() < 64; ++it, ++i) {
             void* c = *it;
-            if (!c || IsBadReadPtr(c, 0x130) || !game::object_alive(c))
+            if (!c || !game::listed(c, spacelogic::kCityNoun) || IsBadReadPtr(c, 0x130))
                 continue;
             snprintf(key, sizeof key, "%c%d", F<uint32_t>(c, 0x30) == F<uint32_t>(me, 0x30) ? 'T' : 'X', i);
             auto& q = F<float[3]>(c, 0x124);
@@ -6426,8 +6426,9 @@ std::string debug(const std::vector<std::string>& a)
                  " ship=%p serial=%u down_ship=%p down_serial=%u inv=%d other_ship=%u other_cleared=%u",
                  (int)g_down, g_down ? g_down_until - H->time_seconds() : 0.0, (int)g_invincible_owed,
                  spaceext::world_epoch(), g_down_ship.epoch, g_down_world_ends, g_down_owed_cleared,
-                 g_down_owed_dropped, (int)spaceext::away(), u, u && game::object_alive(u) ? game::object_serial(u) : 0u,
-                 g_down_ship.u, g_down_ship.serial, u ? (int)F<uint8_t>(u, kInvincible) : -1, g_down_other_ship,
+                 g_down_owed_dropped, (int)spaceext::away(), u,
+                 u && game::listed(u, spacelogic::kUfoNoun) ? game::object_serial(u) : 0u,
+                 g_down_ship.ref.p, g_down_ship.ref.serial, u ? (int)F<uint8_t>(u, kInvincible) : -1, g_down_other_ship,
                  g_down_other_cleared);
         return b;
     }

@@ -557,6 +557,20 @@ void for_each_object(bool (*fn)(void* obj, uint32_t noun, void* user), void* use
     }
 }
 
+void for_each_live_object(bool (*fn)(void* obj, uint32_t noun, void* user), void* user)
+{
+    struct Ctx {
+        bool (*fn)(void*, uint32_t, void*);
+        void* user;
+    } ctx{fn, user};
+    for_each_object(
+        [](void* obj, uint32_t noun, void* u) {
+            auto* c = (Ctx*)u;
+            return object_alive(obj) ? c->fn(obj, noun, c->user) : true;
+        },
+        &ctx);
+}
+
 uint32_t noun_id(void* obj) { return obj ? vcall<uint32_t>(obj, 0x20 / 4) : 0; }
 void* cast(void* obj, uint32_t type) { return obj ? vcall<void*>(obj, 0x0C / 4, type) : nullptr; }
 bool object_alive(void* obj) { return obj && !field<bool>(obj, 0x21); }

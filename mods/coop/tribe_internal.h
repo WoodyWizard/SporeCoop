@@ -141,7 +141,11 @@ extern uint32_t g_join_bodies;
 constexpr double kBodyMax = 60.0;
 constexpr uint8_t kBodyBit = 0x80; // in a snapshot entry's age byte: a body (the guest takes it out of its tribe too)
 
-extern std::unordered_map<void*, void*> g_detached;
+struct DetachedBody {
+    game::LiveRef citizen;
+    game::LiveRef tribe;
+};
+extern std::unordered_map<void*, DetachedBody> g_detached;
 extern bool g_body_still_fix;     // BUG-1460 (tribe_mirrors.cpp)
 extern uint32_t g_bodies_stilled; // BUG-1460
 extern uint32_t g_air_released;
@@ -585,6 +589,7 @@ void gameover_host_tick(double now);
 struct TestVel {
     net::Vec3 v;
     double until;
+    game::LiveRef ref;
 };
 
 extern std::unordered_map<void*, TestVel> g_test_vel;
@@ -644,10 +649,10 @@ void* spawn_member(void* t, uint8_t age, uint8_t owner = 0xFF); // owner: BUG-12
 void restore_body_tribe(void* c, void* t);
 void* tribe_holding(void* c);
 void remove_member(void* c);
-extern std::unordered_map<void*, uint32_t> g_ours_c;
-extern std::unordered_map<void*, uint32_t> g_ours_t;
-void note_ours(std::unordered_map<void*, uint32_t>& m, void* o);
-bool ours_in(const std::unordered_map<void*, uint32_t>& m, void* o);
+extern std::unordered_map<void*, game::LiveRef> g_ours_c;
+extern std::unordered_map<void*, game::LiveRef> g_ours_t;
+void note_ours(std::unordered_map<void*, game::LiveRef>& m, void* o, uint32_t noun);
+bool ours_in(const std::unordered_map<void*, game::LiveRef>& m, void* o);
 extern uint32_t g_markers_used;
 extern uint32_t g_species_miss_test; // BUG-1375 (tests)
 

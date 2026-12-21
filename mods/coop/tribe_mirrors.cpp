@@ -226,11 +226,14 @@ void remove_member(void* c)
     void* t = F<void*>(c, kOwnerTribeOff);
     if (t)
         vcall<void>(t, 0x9C / 4, c, 1); // RemoveMember(c, destroy)
-    else if (auto it = g_detached.find(c); it != g_detached.end()) { // BUG-0620: a body out of its tribe: the object
-        void* bt = it->second;
+    else if (auto it = g_detached.find(c); it != g_detached.end()) { // BUG-0620 / BUG-1995: a body out of its tribe
+        DetachedBody d = it->second;
         g_detached.erase(it);
-        restore_body_tribe(c, bt); // BUG-0667
-        game::destroy_instance(c);
+        if (game::alive(d.citizen)) {
+            if (game::alive(d.tribe))
+                restore_body_tribe(d.citizen.p, d.tribe.p); // BUG-0667
+            game::destroy_instance(d.citizen.p);
+        }
     }
 }
 void guest_state(net::Reader& r)
@@ -407,7 +410,7 @@ void guest_state(net::Reader& r)
                 not_made(g_spawn_fail);
                 continue;
             }
-            note_ours(g_ours_c, c); // BUG-0495
+            note_ours(g_ours_c, c, kMemberNoun); // BUG-0495
             // BUG-0444: the host's position (g.pos: with the tests' lift), onto this game's ground where that lies
             // higher (BUG-0329)
             game::teleport(c, drive::out_of_ground(g.pos, true), m.rot);
