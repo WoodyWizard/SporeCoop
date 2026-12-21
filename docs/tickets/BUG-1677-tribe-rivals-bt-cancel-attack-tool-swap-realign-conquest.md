@@ -29,7 +29,10 @@ Four verified Tribe Rivals ownership asymmetries uncovered across `SporeApp.exe`
 - `cons_spoof_tribe_for_citizen()` (`tribe.cpp:601`) only spoofs `Action 22`; `FUN_00DA9450` is unhooked; `tribe.cpp:3606` uses swapped `player_tribe()`; `wsync.cpp:1064` omits Rivals `all_tribes_ref()`.
 
 ## Fix
-Pending.
+- Extended `should_spoof_rivals_citizen_bt()` (`mods/coop/tribe_logic.h`) and `h_BTTick` / `h_TribeIsPlayerOwned` / `h_ToolIsPlayerOwned` / `h_FoodMatIsPlayerOwned` (`mods/coop/tribe.cpp`) to spoof `IsPlayerOwned` during `Action 15` (`BT_AttackStructure`), `BT_Combat` (`0x05218BB3u`), `BT_Harvest`, and `BT_GiftFood` (while never spoofing chieftain knockout `0x05CA7FA7u`); shared `tribe::spoofed_player_pol_id()` with `civ_rivals.cpp`'s single hook on `0x00B1F910` (`67b50d7e`).
+- Hooked `SporeCoop::BT_NpcAutoGrabTool` (`0x00DA9450`, `h_BTNpcAutoGrabTool`) in `mods/coop/tribe.cpp` to prevent autonomous NPC archetype tool-swapping on Guest rival citizens.
+- Fixed `mods/coop/realign.cpp` (`collect()`, `compare()`, `decide_hut_realign()`) and `mods/coop/tribe.cpp` (`fell_hut_by()`) to use a neutral attacker (`nullptr`) on negative owner fallback, tag `kFlPlayer` via unswapped tribe, and support `1 -> 0` hut revert (`HutRealignAction::RevertUp`) on Host save reload; included Host's tribe in `wsync.cpp` `r_tcolor`/`s_tcolor` (`83de8e81`).
+- Verification scope: New C++ unit test `v087_tribe_wave1_logic()` in `tests/tribe_tests.cpp` (`ce416638`: BT spoof matrix & hut realign 0->1 / 1->0) + `make test` + broad live SPORE-lab PASS (`out/lab/20261209-144554` `rivals_tribe`, `rivals_tribe_pop_cap`; `145728` `rivals_tribe_abilities_pets`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -38,3 +41,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Cluster B and C Tribe Rivals expansion audits.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

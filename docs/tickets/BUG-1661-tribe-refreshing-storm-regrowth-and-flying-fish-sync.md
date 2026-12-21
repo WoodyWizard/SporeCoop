@@ -31,7 +31,9 @@ The two Tribe consequence abilities not covered by `BUG-1643` also have distinct
 - `mods/coop/effects.cpp` relays `0x3F370771` without suppressing Guest-side `0x060C7AC7` bundle spawns or ensuring Host spawns fish deterministically when off-camera.
 
 ## Fix
-Pending.
+- Updated `tree_behind()` and `tree_apply()` in `mods/coop/worldobj.cpp` (`83de8e81`) to sync both fruit removal (`1 -> 0`) and Refreshing Storm regrowth (`0 -> 1`) via `SporeCoop::Tree_RegrowFruit` (`0x00B03310`, fixed to `thiscall` on `Flora*` in `67b50d7e`).
+- Suppressed duplicate Guest-side Flying Fish (`0x060C7AC7`) bundle spawns in `h_TribeGoalListener` (`mods/coop/tribe_rivals.cpp`), and hooked `SporeCoop::BT_FlyingFish` (`0x00DB3360`, `h_BTFlyingFish`) + `flying_fish_host_tick()` in `mods/coop/tribe.cpp` (`5f9bef23`) to spawn fish bundles deterministically via `cBundleManager::CreateBundles` when off-camera Swarm particles cull on Host.
+- Verification scope: `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `tribe_coop`, `tribe_play`, `chaos_tribe`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -40,3 +42,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

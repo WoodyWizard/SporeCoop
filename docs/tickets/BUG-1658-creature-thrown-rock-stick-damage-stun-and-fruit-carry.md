@@ -31,7 +31,9 @@ related: BUG-1650, BUG-1651, BUG-0458
 - `player_rules.cpp:633` omits `0x02C9CC91` (`cFruit`) from `carry_noun`.
 
 ## Fix
-Pending.
+- Hooked `SporeCoop::CreatureStage_CreatureObjContact` (`0x00D3A0D0`, `h_ObjContact`) in `mods/coop/player_rules.cpp` setting `g_in_throw_contact` (`in_throw_contact()`) for locally thrown objects so `npc.cpp` (`damage_filter()`) relays Host and Guest thrown-rock damage (`type == 6, attacker == NULL`) and `player_rules.cpp` (`h_Stun`) relays rock/stick stun.
+- Added `kFruitNoun = 0x02C9CC91u` (`cFruit`) to `is_carry_noun()` / `carry_noun()` and relayed Guest thrown-fruit impact stimulus (`0x800`) over `K_FRUIT_STIM = 13` in `mods/coop/player_rules.cpp`.
+- Verification scope: `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `creature`; `144554` `rivals_creature`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -40,3 +42,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

@@ -587,6 +587,24 @@ def rule_tests(t, ctx):
 
 
 RUN_ID = re.compile(r'\b\d{8}-\d{6}\b|out/lab/')
+FIX_HEADING = re.compile(r'^## (?:Fix(?:es|\s*\([^)]*\))?|Root causes & Fixes)\s*\n(.*?)(?=^## |\Z)', re.M | re.S)
+FIX_STUB = re.compile(r'^(?:pending|tbd|todo)\b|^(?:none|not fixed(?: yet)?)\.?$', re.I)
+
+
+def rule_fix(t, ctx):
+    """BUG-2003: every fixed ticket documents its fix in a non-empty ## Fix section (no Pending/TBD/TODO stubs)"""
+    if not in_scope(t, ctx):
+        return []
+    m = FIX_HEADING.search(t['_text'])
+    if not m:
+        return ['a fixed ticket needs a non-empty ## Fix section']
+    body = re.sub(r'<!--.*?-->', '', m.group(1), flags=re.S).strip()
+    if not body:
+        return ['## Fix section is empty']
+    first = next((line.strip() for line in body.splitlines() if line.strip()), '')
+    if FIX_STUB.match(first):
+        return [f'## Fix section is still a placeholder ("{first[:40]}")']
+    return []
 
 
 def rule_verification(t, ctx):
@@ -606,7 +624,7 @@ def rule_verification(t, ctx):
 
 
 CHECKS = [('fields', rule_fields), ('paths', rule_paths), ('switch', rule_switch), ('twin', rule_twin),
-          ('commits', rule_commits), ('tests', rule_tests), ('verification', rule_verification)]
+          ('commits', rule_commits), ('tests', rule_tests), ('fix', rule_fix), ('verification', rule_verification)]
 
 
 def run_checks(tickets, ctx):

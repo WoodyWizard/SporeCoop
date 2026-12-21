@@ -31,7 +31,11 @@ Six unfixed save-stripping hazards uncovered across `savestrip.cpp` and stage mo
 - Re-entrant `start_hooks()` inside `h_Write`, `SaveGame` hook hosted inside `space_allies.cpp`, Host-only guard in `creature_rivals::save_start`, and save-hook ordering relative to perspective swap.
 
 ## Fix
-Pending.
+- Guarded `h_Write` against mid-`COMSerializer` double `start_hooks()` via `g_world_save_hooks_ran`, moved the global `cGamePersistenceManager_SaveGame` hook into `mods/coop/savestrip.cpp` / `savestrip.h` (`add_save_game_hooks()`), and added `avatar_herd_save_start`/`end` to strip fallback puppets cleanly around saves (`83de8e81`).
+- Registered `space_allies.cpp` `save_game_before`/`save_game_after` via `savestrip::add_save_game_hooks()` and temporarily unapplied landed mirror planet mutations during synchronous `SaveGame` (`d6efb74c`, `83de8e81`).
+- Enabled Creature Rivals herd/species save-stripping on Guests too (`mods/coop/creature_rivals.cpp`, `87a24c3f`), recorded and stripped Host/Guest Civ Rivals species (`+0x268`) and drafted designs (`mods/coop/civ_rivals.cpp`, `1c3a1842`), and read original unswapped player tribe/civ in `mods/coop/tribe_species.cpp` (`real_player_tribe()`, `40ce8d97`) and `mods/coop/civ_species.cpp` (`1c3a1842`).
+- Switch: `allies.mirror_save_strip` (`mods/coop/space_allies.cpp`, default on).
+- Verification scope: `make test` + live SPORE-lab PASS (`out/lab/20261209-144554` `save_hygiene`, `rivals_tribe`; `145728` `rivals_civ`, `rivals_space`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -40,3 +44,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Cluster A and B save-stripping expansion audits.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

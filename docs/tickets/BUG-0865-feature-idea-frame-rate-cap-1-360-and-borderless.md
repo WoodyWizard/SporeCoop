@@ -50,7 +50,13 @@ on: window rect == monitor rect, style has no caption; after a forced video rese
 ## History
 - 2026-11-10: opened from the fork review for the 0.7.13 plan (feature idea, fork evidence only).
 
+## Fix
+- Implemented 1-360 FPS high-resolution waitable-timer frame pacing (`frame.target`) and borderless windowed mode (`window.borderless`) in `sporekit/display_logic.h`, `sporekit/focus.cpp`, `sporekit/d3d9hook.cpp`, `sporekit/commands.cpp`, and `sporekit/main.cpp` (`96734623`, `284cfa3d`, `6a4270f5`), plus native Graphic Settings UI integration in `mods/coop/coop_ui.cpp`.
+- Switches: `kit.frametarget`, `kit.borderless`, `ui.display_settings`.
+- Verification scope: live SPORE-lab ON PASS & OFF-twin FAIL (`out/lab/20261124-145136`).
+
 ## Verification
 PASS: out/lab/20261124-145136 (display_settings, 0 faults).
 FAIL: out/lab/20261124-145136 (display_fps_off, display_borderless_off, display_ui_off all fail on their target checks).
 - 2026-11-24: released in 0.7.99.
+- 2026-12-20: backfilled commit-verified ## Fix section (BUG-2003).

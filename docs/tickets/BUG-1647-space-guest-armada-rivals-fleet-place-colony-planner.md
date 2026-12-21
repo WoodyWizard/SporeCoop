@@ -35,7 +35,11 @@ Four Space Stage multiplayer features work Host <-> Guest but fail or desync bet
 - `mods/coop/civ.cpp:3121-3147, 3342-3363, 3901-3930` and `space_map.cpp:589-601, 2006-2025`.
 
 ## Fix
-Pending.
+- Added Guest-to-Guest Armada wave delegation over `K_ARMADA_WAVE` (`23`) in `mods/coop/space_contracts.cpp` (`armada_crew_leader()`, `guest_armada_tick()`, `armada_tick()`).
+- Enabled Guest fleet leadership in Space Rivals in `mods/coop/squadron.cpp` (`host_leads_tick()`) and checked `war_with(ld)` against the active fleet leader in `guest_tick()`.
+- Queued Guest-founded Together colonies for Host adoption in `mods/coop/space_allies.cpp` (`g_pending_host_shared_colonies`, `flush_host_shared_colonies()`), retried `"wait"` shared city blobs off-planet and allowed off-planet shared colony layouts from any Together partner in `mods/coop/space_map.cpp`.
+- Gated `kCmdSpacePlannerSync` off in Space Rivals, preserved true Guest sender ID on Host relay (`origin`) to resolve Guest 1's custom building designs in `apply_space_building_model()`, and synced in `mods/coop/civ.cpp` (`bcf3f675`).
+- Verification scope: New C++ unit test in `tests/civ_tests.cpp` (`bcf3f675`) + `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `space_coop`; `144554` `space_editor_colonies`; `145728` `rivals_space`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -44,3 +48,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Pass 1 and Pass 2 forensic Space audits.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

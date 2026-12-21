@@ -35,7 +35,10 @@ Three Tribe Stage core interactions fail for Guests:
 - `tribe_rivals.cpp` lacks an `IsPlayerOwned` spoof for `BT_GiftFood` (`0x00DB00C0` / `0x00DBB7D0`).
 
 ## Fix
-Pending.
+- Synced `cTribe+0x2C0` egg basket food and triggered `cTribe_SetupDomesticatedHerd` (`0x00C90080`) on Guests via `kAnimPenEggs = 23` in `mods/coop/tribe.cpp` and `mods/coop/tribe_logic.h` (`f6555875`).
+- Enabled `cSpeciesRelationshipManager` (`MSG_SPECIES`) table sync in Tribe Stage alongside Creature Stage in `mods/coop/social.cpp` (`tick()`, `on_message()`, `87a24c3f`).
+- Extended `should_spoof_rivals_citizen_bt()` and `cons_spoof_tribe_for_citizen()` in `mods/coop/tribe_logic.h` and `mods/coop/tribe.cpp` (`5f9bef23`) to spoof `IsPlayerOwned` (`h_TribeIsPlayerOwned`, `h_ToolIsPlayerOwned`, `h_FoodMatIsPlayerOwned`) during `BT_GiftFood` (`0x0462855Eu` / `Action 9`) for Tribe Rivals Guests.
+- Verification scope: New C++ unit test `v087_tribe_wave1_logic()` in `tests/tribe_tests.cpp` (`ce416638`) + `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `tribe_coop`; `144554` `rivals_tribe`; `145728` `rivals_tribe_abilities_pets`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -44,3 +47,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

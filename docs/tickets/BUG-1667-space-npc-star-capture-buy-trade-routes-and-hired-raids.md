@@ -29,7 +29,11 @@ Critical Space Stage galaxy-ownership and NPC-empire actions are completely unsy
 - `cSpaceTradeRouteManager` (`0x010393B0`, `0x01038310`, `0x01037EC0`) and mission spawners `0xBE436935` / `0xBBAE6B99` are unhooked.
 
 ## Fix
-Pending.
+- Wired `h_CaptureSystem` (`0x00C8D190`) and `h_TransferStar` (`0x00C353A0`) in `mods/coop/space_rivals.cpp` (R7 capture ordering fixed in `b2d3e9d0`) plus new `SporeCoop::Space_BuyStar` (`0x0102D1C0`, `h_BuyStar`) hook in `mods/coop/space_diplomacy.cpp` to block partner mirror star transfers and broadcast star ownership changes via `K_STAR_OWNER` (`36`) (covering surrender, Buy Star, and Fanatical Frenzy `0x1CC65FA3`), while exempting internal `space_allies.cpp` mirror assignments via `star_transfer_internal_push()`.
+- Hooked `SporeCoop::SpaceTradeRoute_Establish` (`0x010393B0`), `SpaceTradeRoute_Cancel` (`0x01038310`), and `SpaceTradeRoute_SetProgress` (`0x01037EC0`) in `mods/coop/space_diplomacy.cpp` to sync NPC trade routes and Cash Infusion over `K_TRADE_ROUTE` (`37`).
+- Hooked `SporeCoop::Space_HireAttack` (`0x0102D0C0`, `h_HireAttack`) in `mods/coop/space_diplomacy.cpp` and intercepted Raider Rally (`0xD0E48980`) in `h_ToolHit` (`mods/coop/spacecoop.cpp`) to replicate over `K_HIRED_RAID` (`38`).
+- Switch: `diplomacy.npc_actions_sync` (`mods/coop/space_diplomacy.cpp`, default on).
+- Verification scope: `tests/validate_tests.cpp` manifest update (`ba7d9ab6`) + `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `space_coop`; `145728` `rivals_space`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -38,3 +42,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

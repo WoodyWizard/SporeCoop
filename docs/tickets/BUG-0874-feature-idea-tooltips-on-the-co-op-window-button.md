@@ -35,6 +35,11 @@ From the fork (PandizeLive/SporeCoop-Lineages lineages42-dev, BUG-9107, mods/coo
 UI test by real mouse moves: rest 1 s over Host, the tooltip window is visible with the text; move away, hidden;
 no tooltip before 0.8 s.
 
+## Fix
+- Implemented Spore-native 9-slice `UTFWin::StdDrawable` button tooltips (`data/ui/tooltip_bg.png`, 0.8 s hover rest timer via `mouse::last_move`/`clicks()`, EN + RU copy, `coop.ui state` inspection) in `mods/coop/coop_ui.cpp`, `mods/coop/sui.cpp`, and `data/symbols/overrides_dc04aee5.sym` (`80e954c7`, `c8149c8b`, `f61197e6`).
+- Switch: `ui.tooltips`.
+- Verification scope: live SPORE-lab ON PASS & OFF-twin FAIL (`out/lab/20261125-030621`).
+
 ## Verification
 - Switch: `ui.tooltips`
 - Symbols: `UTFWin::StdDrawable::StdDrawable=0x00988350` verified via `objdump` on GOG 2024 `dc04aee5` (`0x7C` bytes, `images[8]` at `+0x10..+0x2C`, 9-slice scale type `1` and `1/3` borders at `+0x30..+0x40`).
@@ -46,3 +51,4 @@ no tooltip before 0.8 s.
 - 2026-11-10: opened from the fork review for the 0.7.13 plan (feature idea, fork evidence only).
 - 2026-11-25: implemented in WP-Q (`w08/lobby-qol`) with native `UTFWin::StdDrawable` 9-slice `data/ui/tooltip_bg.png` overlay, `0.8 s` hover rest timer via `mouse::last_move` / `mouse::clicks()`, EN + RU button tooltips, and `coop.ui state` inspection; verified ON PASS and OFF FAIL in lab run `20261125-030621`.
 - 2026-11-25: released in 0.8.0.
+- 2026-12-20: backfilled commit-verified ## Fix section (BUG-2003).

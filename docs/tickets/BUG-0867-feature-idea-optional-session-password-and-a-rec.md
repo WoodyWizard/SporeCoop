@@ -43,6 +43,11 @@ Lab, 2 instances: host with password "x"; guest joins with none / wrong / right:
 accepted the third time; a pre-feature guest is refused with a readable text; the LAN list shows the lock; after a
 join the address is first in the recent list after a restart; the password is not in sporekit.log or the report zip.
 
+## Fix
+- Implemented optional session password verification via `CAP_JOIN_PROOF` (`sha256_hex(conn_id || password)`), `DiscoverReply` `DF_PASSWORD` lock bit, persisted `[recent]` servers list (`mods/coop/recent_servers.h`), masked UI inputs (`ITextEdit::SetTextEditFlag(0x80)`), and log/report redaction across `mods/coop/net/protocol.h`, `mods/coop/net/session.cpp`, `mods/coop/coop_ui.cpp`, and `mods/coop/session_glue.cpp` (`fe6af56e`, `80e954c7`, `c8149c8b`, `f61197e6`).
+- Switches: `session.password`, `ui.recent_servers`.
+- Verification scope: C++ unit & fuzz tests (`tests/net_tests.cpp`, `tests/fuzz_decoders.cpp`) + live SPORE-lab ON PASS & OFF-twin FAIL (`out/lab/20261125-030621`).
+
 ## Verification
 - Switches: `session.password`, `ui.recent_servers`
 - Native unit tests & fuzz: `make unit-net unit-fuzz` PASS (`test_session_password`, `test_recent_servers`, `fuzz_decoders` `Hello` / `DiscoverReply`); `./build/host/net_tests --only test_session_password --off session_password` FAIL (6 assertions).
@@ -54,3 +59,4 @@ join the address is first in the recent list after a restart; the password is no
 - 2026-11-10: opened from the fork review for the 0.7.13 plan (feature idea, fork evidence only).
 - 2026-11-25: implemented in WP-Q (`w08/lobby-qol`) with `CAP_JOIN_PROOF` (`16`), `DiscoverReply` `DF_PASSWORD` lock bit, `ITextEdit::SetTextEditFlag(0x80)` password masking + Show/Hide toggle, report redaction, and persisted `[recent]` servers list (`server0..server7`); verified ON PASS and OFF FAIL in lab run `20261125-030621`.
 - 2026-11-25: released in 0.8.0.
+- 2026-12-20: backfilled commit-verified ## Fix section (BUG-2003).

@@ -29,7 +29,10 @@ Four overlay layering and clutter bugs verified on `main` (`0.8.6`) and confirme
 - Incomplete overlay suppression gate in `coop.cpp:1752-1860`, missing screen-space tag clustering, missing Civ right-edge HUD/toast inset, and `p.id != g_sess.my_id()` exclusion at `coop.cpp:1896`.
 
 ## Fix
-Pending.
+- Added a unified overlay/HUD suppression gate in `mods/coop/coop.cpp` (`on_overlay()`, `cinematic_holds_labels()`) covering `kLoad`, `busy::kLoading`, `world::load_queued()`, `mode_switch_pending()`, `civ::planner_open()`, `coop_ui::game_modal_up()`, and non-paused 3D cutscenes.
+- Implemented 110 px screen-space unit tag clustering (`emit_clustered_unit_tags()`, max 3 clusters per owner, e.g. `"Name x6"`) for Civ vehicles and Tribe citizens in `mods/coop/coop.cpp` (`draw_civ_tags()`, `draw_owner_tags()`).
+- Added 88 px right-edge Civ inset for HUD and toasts (`notify::set_right_inset()` in `mods/coop/notify.cpp` / `notify.h`, `coop.cpp`) to clear the vanilla Civ vehicle rail, and added `[stage]` tag to the local player's HUD line.
+- Verification scope: `make test` + live SPORE-lab PASS (`out/lab/20261209-143934` `ui`, `civ_coop`; `144554` `ui_privacy_i18n`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -38,3 +41,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from YouTube VOD `-xqGYWL9n-Q` and VOD Cluster Expander 2 audit.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

@@ -27,7 +27,9 @@ related: BUG-0072, BUG-0075
 2. `mods/coop/coop.cpp:2382, 2417-2427` and `coop_ui.cpp:2048-2073`: `D.jump_btn` ignores `give_target()` and calls `spacecoop::jump(0xFF)` unconditionally.
 
 ## Fix
-Pending.
+- Fixed pass-through foreign creation relay in `mods/coop/creations_library.cpp` (`library_message()`, `g_relay_asked`): when Host has `foreign=off`, Host forwards Guest 2's `kListWant` to the holding Guest (`g_peer_have`) and relays the incoming `kKindLibPng` to `g_pending_wants` without adopting/storing it on Host.
+- Wired F9 Lobby "Jump to" button (`D.jump_btn`) in `mods/coop/coop.cpp` (`init_ui()`) and `mods/coop/coop_ui.cpp` (`refresh_lobby()`) to use `give_target()` and show the `>` target selector in 3-4p Space even when cargo spice is 0.
+- Verification scope: `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `space_coop`; `144554` `shared_library`; `145728` `rivals_designs_jump`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -36,3 +38,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Pass 1 and Pass 2 forensic Core & Lobby audits.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

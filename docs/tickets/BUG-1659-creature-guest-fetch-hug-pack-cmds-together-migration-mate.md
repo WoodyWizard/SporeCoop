@@ -31,7 +31,10 @@ Five Creature Stage interactions are unhooked or Host-only:
 - `0x00D35190` (`0x03C7560D`) has no Guest -> Host pack relay.
 
 ## Fix
-Pending.
+- Relayed Guest Play Fetch (`hi=0x40000`) and Play/Hug Packmate (`hi=0x40000000`) via `K_INTERACT = 9` in `mods/coop/social.cpp` (`h_Post`, `on_message()`).
+- Relayed non-combat Guest pack commands from `h_PosseRelay` (social `0x10000`, eat `0x20000`, follow `0x40000`/`1`, rally/drop) via `K_PACK_CMD = 14` to `npc::relay_guest_pack_cmd()` in `mods/coop/npc.cpp` and `mods/coop/player_rules.cpp` (`385318f7`).
+- Hooked `SporeCoop::CreatureGame_JoinNestHerd` (`0x00D40C70`, `h_JoinNestHerd`) and `SporeCoop::BT_MatingCallTick` (`0x00D8ECB0`, `h_MatingCallTick`) in `mods/coop/nest.cpp` to sync Together-mode nest migration (`kKindMigrate = 2`) and Guest mating call heart/stimulus reaction on Host's nest mate (`kKindMateCall = 3`).
+- Verification scope: `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `creature`; `144554` `guest_pack_recruit`, `guest_befriend_creature`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -40,3 +43,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

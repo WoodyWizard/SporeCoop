@@ -39,7 +39,10 @@ related: BUG-1653
 - `mods/coop/adv_editor.cpp:1752-1778` only installs hooks on marker lifecycle/transform, act add/delete, captain asset, Undo/Redo, and Save.
 
 ## Fix
-Pending.
+- Added 22 verified GA editor serialization/reload symbols (`ScenarioTerraform_CommitHistory`/`WriteProps`/`LoadProps`/`ApplyChanges`, `ScenarioResource_Write`/`Read`, `ScenarioData_ClearScene`/`PrepareReload`/`RebuildScene`/`PostReload`, `ScenarioEdit_RefreshUI`, `PropertyList_*`, `MemoryStream_*`, `ScenarioMode_SwitchToPlayMode`) in `data/symbols/overrides_dc04aee5.sym` and chunked CRC32-verified blob codecs (`K_ED_BLOB_CHUNK = 10`, `K_ED_TEST_PLAY = 11`, `split_blob()`, `BlobAssembler`, 2 MiB cap) in `mods/coop/adventure_logic.h`.
+- Hooked `ScenarioTerraform_CommitHistory` (`0x00F34400`), `ScenarioMode_SwitchToPlayMode` (`0x00EF12D0`), and extended `h_CommitHistory` / `h_Undo` / `send_snapshot_to_peer()` in `mods/coop/adv_editor.cpp` to serialize and reload full `cScenarioResource` and `cScenarioTerraformMode` `PropertyList` blobs across all 14 subsystems (terrain, colors, themes, sliders, flora, music/FX, act props, goals, cast stats/behaviors/renames/dialogue, patrol paths, captain settings, metadata, Undo/Redo, and synchronized Test Play).
+- Switch: `adventure.editor_full` (`mods/coop/adv_editor.cpp`, default on).
+- Verification scope: New C++ unit test `test_editor_ext_blob_sync_and_wire()` in `tests/adv_editor_tests.cpp` (`f286d85f`) + `make test` + live GA Lab PASS (`out/ga-lab/20261209-150131` `s5_editor_create_and_play`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -48,3 +51,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

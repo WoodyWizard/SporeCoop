@@ -28,7 +28,9 @@ related: BUG-1650, BUG-0463
 - `modes.cpp:66` sets `PF_RUNNING` without a consumer on puppet drive, and `mirror_fx.cpp` ignores puppets and Guests.
 
 ## Fix
-Pending.
+- Hooked `SporeCoop::Ability_Use` (`0x00D1E930`, `h_AbilityUse`) in `mods/coop/player_rules.cpp`: wrapped Host Sneak (`0x0D`/`0x52`) and Sprint (`0x27`/`0x50`) inside `npc::with_host_posse_only()` (`mods/coop/npc.cpp`) to stop leaking onto Guest packs, and relayed Guest Sneak/Sprint via `K_PACK_STANCE = 12` to `npc::set_guest_pack_stance()` (`SporeCoop::Creature_SetSprint`).
+- Updated `creature_fill()` and added `puppet_sprint()` in `mods/coop/modes.cpp` to set `PF_RUNNING` from real Sprint bit (`av+0xFA4 & 0x20u`) and drive partner puppet Sprint VFX (`0xE55DC391`) directly.
+- Verification scope: `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `creature`; `144554` `rivals_creature`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -37,3 +39,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

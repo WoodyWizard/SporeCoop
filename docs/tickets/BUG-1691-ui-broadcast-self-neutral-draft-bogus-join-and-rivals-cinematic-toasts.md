@@ -35,7 +35,9 @@ Broadcast-vs-unicast, self-target, and spurious toast cluster verified across `m
 - Subsystem `C.notice` aliases global broadcast `coop_core::notice(t, -1)`, `rivals.cpp` pre-renders single English strings over `K_EVENT`, and `session.cpp:1136` fires `player_join` on initial `MSG_WELCOME` hydration.
 
 ## Fix
-Pending.
+- Replaced broadcast `C.notice` with local `C.feed` or pair/unicast notices for personal events across `mods/coop/civ_rivals.cpp` (`notify_pair()`), `mods/coop/civ.cpp` (`1c3a1842`), `mods/coop/cell_rivals.cpp` & `mods/coop/cellsync.cpp` (`f5fb69af`), `mods/coop/creature_rivals.cpp` (`87a24c3f`), and `mods/coop/rivals.cpp` (unicast personal Influence gains/buys, per-recipient localized `render_rivals_event()` so Draft winner never sees `"Copy items from <self>"`, `c51d194c`).
+- Added `Session::in_welcome()` (`mods/coop/net/session.h` / `session.cpp`) and suppressed join toasts during `MSG_WELCOME` hydration in `mods/coop/session_glue.cpp`, deduplicated/localized Rivals-aware outfit toasts, rejected duplicate pending `ProposeAlly`/`ProposePeace` offers in `mods/coop/rivals_logic.h`, added 2.5 s `chat_log()` dedup in `mods/coop/coop.cpp` (`c51d194c`), and guarded Together cinematic-wait toasts with `!civ_rivals::active()` (`civ_host.cpp`, `1c3a1842`) / `!tribe_rivals::active()` (`tribe.cpp`, `40ce8d97`).
+- Verification scope: New C++ unit tests in `tests/net_tests.cpp` (`test_welcome_hydration_flag`) and `tests/rivals_tests.cpp` (`test_v087_rivals_ui_privacy_and_ranks`) (`c51d194c`) + `make test` + live SPORE-lab PASS (`out/lab/20261209-144554` `ui_privacy_i18n`; `150122` `rivals_core`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -44,3 +46,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from YouTube VOD `-xqGYWL9n-Q` and VOD Cluster Expander 2 audit.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

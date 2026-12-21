@@ -28,7 +28,10 @@ Confirmed live on YouTube VOD (`00:12:36` - `00:31:10`):
 - `tribe_rivals.cpp:3315` resets runtime on temporary editor entry; `1447` skips UI roster rebuild; `3091` lacks post-switch grace period; `worldobj.cpp:496-518, 1375` ignores `tribe_rivals` and enforces 150 m radius.
 
 ## Fix
-Pending.
+- Preserved Tribe Rivals assignments, species slots, and NPC relations across Tribal Outfitter visits on the same planet via `reset_live_pointers_for_editor()`, `should_reset_runtime_on_inactive()`, and `should_preserve_editor_world_change()` in `mods/coop/tribe_rivals.cpp` and `tribe_rivals_logic.h` (`9c095bb6`).
+- Added `clear_tribe_selection()` and deferred `rebuild_perspective_ui_task()` (`TribeStage_RemoveMemberCard`/`AddMemberCard` `0x00CD5190`, minimap, `AbilityBar_Rebuild`) on perspective switch, plus a 10 s post-assignment/editor-return wipe grace window (`kDefaultWipeAssignGraceSec`, `arm_wipe_grace()`) in `mods/coop/tribe_rivals.cpp` / `tribe_rivals_logic.h` (`9c095bb6`).
+- Expanded `tribe_tool` sync radius for Tribe Rivals, fixed `kToolPlayer` packing for swapped Guest perspective, and reset `g_tool_base` on perspective swap (`g_tool_prev_swapped`) in `mods/coop/worldobj.cpp` (`83de8e81`).
+- Verification scope: New C++ unit tests in `tests/tribe_rivals_tests.cpp` (`ce416638`: Outfitter preservation, same-planet `kWorldChange`, 10 s wipe grace) + `make test` + broad live SPORE-lab PASS (`out/lab/20261209-144554` `rivals_tribe`, `rivals_tribe_pop_cap`; `145728` `rivals_designs_jump`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -37,3 +40,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from YouTube VOD `-xqGYWL9n-Q` and Tribe Rivals cluster expansion.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

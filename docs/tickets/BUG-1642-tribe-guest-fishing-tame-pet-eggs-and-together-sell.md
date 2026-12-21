@@ -32,7 +32,11 @@ Four core Tribe Stage actions work natively on Host but are broken for Guests:
 4. `mods/coop/tribe_rivals.cpp:988-1010` (`h_CommunityEditorSell`) only intercepts guest tool sells when `tribe_rivals::active()` is true, leaving Together mode unhooked while `worldobj.cpp:529` (`tool_acted`) returns `false`.
 
 ## Fix
-Pending.
+- Read the `App::Property` Vector3 (`type 0x31`) fishing hotspot in `h_DoActionForObjects` (`mods/coop/tribe.cpp`) and reconstructed it via `SporeCoop::Property_InitVector3` (`0x00B198B0`) in `host_command()` (`mods/coop/tribe_host.cpp`) for Fishing (`Action 1`).
+- Called `domesticate_animal()` in `host_command()` (`mods/coop/tribe_host.cpp`) before issuing `Action 25` (Tame) on wild animals (`0x18EB45Eu`).
+- Added `pen_eggs_host_tick()` / `on_pen_eggs_msg()` / `flush_pen_setups_task()` over `kAnimPenEggs = 23` (`mods/coop/tribe.cpp`, `mods/coop/tribe_logic.h`) calling `cTribe_SetupDomesticatedHerd` (`0x00C90080`) on Guests so domesticated pen herds and egg baskets exist locally.
+- Extended `h_CommunityEditorSell` (`mods/coop/tribe_rivals.cpp`) to call `tribe::guest_relay_together_sell()` (`kCmdSellTool = 7` -> `host_sell_together_tool()` in `mods/coop/tribe.cpp` / `tribe_host.cpp`) in Tribe Together.
+- Verification scope: New C++ unit test `v087_tribe_wave1_logic()` in `tests/tribe_tests.cpp` (`ce416638`) + `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `tribe_coop`, `tribe_play`; `144554` `rivals_tribe`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -41,3 +45,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Pass 2 forensic Tribe audit.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

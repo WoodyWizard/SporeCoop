@@ -27,7 +27,9 @@ Confirmed on YouTube VOD (`00:36:37`, 720p frame `00:36:40`): while a Guest's ci
 - Guest citizen mirrors skip BT ticks without replicating an `in_combat` bit or real Host ability cooldowns, and `tribe.cpp:5003-5040` ignores weapon ability slots `0..2`.
 
 ## Fix
-Pending.
+- Replicated per-citizen combat weapon readiness (`member_in_combat()`, `member_tool_ability_ready()`) and real native chieftain consequence cooldowns (`chieftain_native_remaining_cd()`) from Host to Guests over `kAnimTribeCombat = 25` (`tribe_combat_host_tick()`, `on_tribe_combat_msg()`) in `mods/coop/tribe.cpp` and `mods/coop/tribe_logic.h`.
+- Extended `tribe_social_guest_tick()`, `h_BarStatus`, `on_tribe_bar_use()`, and `host_social_play()` (`kCmdSocialPlay = 5`) in `mods/coop/tribe.cpp` to rebuild and activate weapon ability slots `0..2` (Axe/Spear/Torch, tools `1..3`) alongside instruments (`3..5`).
+- Verification scope: New C++ unit test `v087_tribe_wave1_logic()` in `tests/tribe_tests.cpp` (`ce416638`: weapon/instrument slot mapping & `tribe_weapon_ability_status`) + `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `tribe_coop`, `tribe_play`; `144554` `rivals_tribe`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -36,3 +38,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from YouTube VOD `-xqGYWL9n-Q` and `0x00D1FB30` cluster expansion.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

@@ -74,6 +74,11 @@ coop_adventure_pickups.py. For us: two lanes, the same stock adventure (Defend t
 game the goal counter and the NPC's target set by the host's AI.
 
 ## Fix
+- Added `MSG_ADVENTURE` (79) wire codecs (`mods/coop/wire/adventure.h`), portable run/journal/pairing logic (`mods/coop/adventure_logic.h`), and symbol override (`data/symbols/overrides_dc04aee5.sym`).
+- Implemented shared Galactic Adventures runs in `mods/coop/adventure.cpp` / `adventure.h` (wired into `coop.cpp`, `coop_cmds.cpp`, `game.cpp`, `modes.cpp`, `npc.cpp`, `session_glue.cpp`, `settings_core.h`): host-authoritative goal/act/outcome journal, `CreditGoal` re-entry guard, host-authoritative enemies with hit-forward & body-side sync, and per-captain puppet scale.
+- Switches: `adventure.shared`, `adventure.captain_scale`.
+- Verification scope: C++ unit/fuzz tests (`40ef2081`) + live SPORE-lab PASS & OFF-twin FAIL runs (`out/lab/20261124-145540`, `152417`, `162401`, `162407`).
+
 ## Verification
 PASS: out/lab/20261124-145540 (adventure_shared, adventure_save, adventure_tutorial), out/lab/20261124-152417 (adventure_duo), out/lab/20261124-162401 (adventure_enemies), all 0 faults.
 FAIL: out/lab/20261124-145540 (adventure_shared_off, adventure_captain_scale_off), out/lab/20261124-162407 (adventure_hit_forward_off, adventure_body_side_off).
@@ -82,3 +87,4 @@ Note: shared Adventure Editor remains tracked separately in BUG-0863.
 ## History
 - 2026-11-10: opened.
 - 2026-11-24: released in 0.7.99.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

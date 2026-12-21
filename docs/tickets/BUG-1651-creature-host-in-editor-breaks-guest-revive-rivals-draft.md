@@ -32,7 +32,10 @@ Whenever Host opens the Creature Editor in a 3+ player session, nearly all Guest
 - `mods/coop/player_rules.cpp:797`: `carry_rx()` checks `!game::in_creature_stage()` before Host's relay to other Guests at lines 799-802.
 
 ## Fix
-Pending.
+- Kept `revive::tick()` (`host_tick()` with `avatar = nullptr`) and `K_DOWN` active while Host is in Creature Editor in `mods/coop/revive.cpp` (guarding `charge()` from touching Host's editor DNA budget), and relayed Guest carry messages (`carry_rx()`) while Host is in Editor in `mods/coop/player_rules.cpp` (`385318f7`).
+- Kept `creature_rivals::active()` true on Host during Creature Editor in `mods/coop/creature_rivals.cpp` (`87a24c3f`) so Guest-vs-Guest PvP, Draft picks/start, Buy Influence (blocking Host spending editor DNA), and NPC Influence stay live while `tick()` skips world-object work.
+- Allowed `own_progress.cpp` `kAsk` / `kReport` for Cell & Creature Rivals while Host is in Editor (`83de8e81`).
+- Verification scope: `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `creature`; `144554` `dna_own`, `rivals_creature`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -41,3 +44,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Pass 1 and Pass 2 forensic Creature audits.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

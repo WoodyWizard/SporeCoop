@@ -30,7 +30,12 @@ Cross-world, disconnect, 3-4p race, and `wsync`/`worldobj` sync defects:
 - Missing `kWorldChange` / timeout cleanups, `rem_active >= 2` gate in `rivals::on_player_leave`, absolute-value `K_SPICE_TAKEN`, and incomplete `wsync`/`worldobj` diffs.
 
 ## Fix
-Pending.
+- Added 90 s expiration (`kLeftFoodTimeout`) and `kWorldChange` / session-end cleanup for `g_left_food` and `g_bank` in `mods/coop/own_progress.cpp` (`83de8e81`), and world-scoped `r.owed` (`owed_world`) + `kWorldChange` reset of `r.led` in `mods/coop/shared.cpp` (`83de8e81`).
+- Always called `race.on_player_leave()` in `mods/coop/rivals.cpp` even when `rem_active < 2` (`c51d194c`) to prevent the 300 s Host catch-up softlock.
+- Added delta-tagged `K_SPICE_TAKEN` (`kDeltaTag = 0xD1`) with immediate Guest-to-Guest apply while Host is in Editor/GA in `mods/coop/space_planets.cpp` (`d6efb74c`).
+- Fixed `wsync.cpp` (`s_herd_evo` extinct bit `0x200`, `r_civ_money` Host rival wealth, `r_tcolor` Host rival tribe, `g_spot_asked` reset) and `worldobj.cpp` (Creature Rivals `herd_owner` exclusion + bidirectional `0 <-> 1` herd revert, partial `game_bundle` food amount diff) (`83de8e81`).
+- Switch: `space.colony_spice_delta` (`mods/coop/space_planets.cpp`, default on).
+- Verification scope: New C++ unit test in `tests/rivals_tests.cpp` (`c51d194c`: `on_player_leave` with `rem_active=1`) + `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `space_coop`; `150122` `rivals_core`, `rivals_cell`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -39,3 +44,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Cluster C/D audits and YouTube VOD `-xqGYWL9n-Q` verification.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

@@ -28,7 +28,10 @@ related: BUG-1642, BUG-1644
 - `mods/coop/designs.cpp:853` clears `g_oo_result` whenever `!species::own_mode()`, even in Tribe Rivals where Guest owns an independent tribe.
 
 ## Fix
-Pending.
+- Hooked `SporeCoop::CommunityEditor_Drop` (`0x00D10F90`) and `CommunityEditor_Rotate` (`0x00D0C1B0`) in `mods/coop/tribe.cpp` (`f6555875`) to relay tool shack move/rotate (`kCmdMoveTool = 8` -> `host_move_tool()`, broadcast via `kAnimToolPose = 24`), and encoded 12-bit quantized yaw (`kToolHasYaw`) + moved known shacks in `mods/coop/worldobj.cpp` (`83de8e81`).
+- Updated `h_EditorReturn` in `mods/coop/designs.cpp` (`83de8e81`) to preserve `g_oo_result` in Tribe Rivals even under `creature.mode host`.
+- Hooked `SporeCoop::TribeUI_SetStance` (`0x00CD7330`, `h_TribeUISetStance`) in `mods/coop/tribe.cpp` (`f6555875`) to relay Guest stance cheer/threaten emotes via `kCmdStanceEmote = 9` -> `host_stance_emote()`.
+- Verification scope: New C++ unit test `v087_tribe_wave1_logic()` in `tests/tribe_tests.cpp` (`ce416638`) + `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `tribe_coop`; `144554` `rivals_tribe`; `145728` `rivals_designs_jump`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -37,3 +40,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

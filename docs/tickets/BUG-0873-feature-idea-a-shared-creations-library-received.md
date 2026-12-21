@@ -48,7 +48,12 @@ survive a restart offline; a PNG made to fail its first decode is imported on th
 ## History
 - 2026-11-10: opened from the fork review for the 0.7.13 plan (feature idea, fork evidence only).
 
+## Fix
+- Implemented persistent shared creations library sync (`MSG_LIBRARY`), native Pollination `ImportPNG` / `DecodePNG` import with retry-on-failure, dedicated Sporepedia tab, `My Creations` exclusion filter, and receiver-side foreign-creations policy in `mods/coop/creations_library.cpp`, `mods/coop/creations_library.h`, and `mods/coop/creations.cpp` (`0bd1ccc0`, `46dab65a`, `6f2eae1b`).
+- Verification scope: live SPORE-lab ON PASS (`out/lab/20261124-160551`) & OFF-twin FAIL (`out/lab/20261124-161419`).
+
 ## Verification
 PASS: out/lab/20261124-160551 (shared_library, 0 faults: creations 1.3 sync, Pollination ImportPNG, Sporepedia tab, My Creations filter, dedup, offline persistence, failed-import retry).
 FAIL: out/lab/20261124-161419 (shared_library_off, shared_library_my_filter_off, shared_library_retry_off all fail on their target checks).
 - 2026-11-24: released in 0.7.99.
+- 2026-12-20: backfilled commit-verified ## Fix section (BUG-2003).

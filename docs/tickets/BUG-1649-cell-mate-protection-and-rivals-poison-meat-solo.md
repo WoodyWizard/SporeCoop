@@ -29,7 +29,10 @@ related: BUG-1432, BUG-1568
 3. `mods/coop/cellsync_combat.cpp:155-179` (`puppet_poison`) and `mods/coop/cell_rivals.cpp:302-331` (`drop_rival_meat`) run exclusively on Host (`if (!is_host() || !in_cell()) return;`) and distribute via `MSG_CELL_STATE`, which Guests drop while `g_solo` is active (`cellsync.cpp:1790`).
 
 ## Fix
-Pending.
+- Added `kStateFlagMate = 0x80u` in `mods/coop/cell_logic.h` and set it on Host's mate and Guest mate copies in `mods/coop/cellsync_host.cpp` (`write_cell()`); Guests mark mate mirrors `kInvuln = 1` in `mods/coop/cellsync_guest.cpp` and protect them in `cellsync_mate.cpp` (`mate_copy_cell()`); Host guards `idx == mate_idx()` on `MSG_CELL_HIT` and `MSG_CELL_EAT` in `mods/coop/cellsync.cpp`.
+- Allowed Guest-side `g_solo` puppet poison clouds and partner cloud hits in `mods/coop/cellsync_combat.cpp` (`puppet_poison()`, `h_Cloud`, `h_DamageCell`).
+- Added `kSubPvpMeat = 20` (`mods/coop/cell_rivals_logic.h`, `mods/coop/cell_rivals.cpp`) to relay PvP kill meat drops to Guests in `g_solo` (Host in Editor or scale-diverged), with `in_cell()` host guard refined in `b2d3e9d0`.
+- Verification scope: New C++ unit assertions in `tests/cell_tests.cpp` (`f5fb69af`) + `make test` + broad live SPORE-lab PASS (`out/lab/20261209-144554` `cell_coop`, `cell_rivals_wscale_fault`; `150122` `rivals_cell`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -38,3 +41,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Pass 1 and Pass 2 forensic Cell audits.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

@@ -30,7 +30,10 @@ Direct Tribe, Civ, Space, and History siblings of `BUG-1651` (Creature Host-in-E
 - Stage Rivals callbacks gate on live `game::mode_id() == kStage` instead of stage intent (`active_in_mode` / `stage_rivals_wanted`) and lack away-operation queues across editor/GA visits.
 
 ## Fix
-Pending.
+- Added `tribe_rivals::active_in_mode()` and Host-in-Editor away queues (`host_queue_away_op_ex()`, `host_drain_away_ops()` for gifts, RaidFood, NPC influence, draft picks, stage-race end) in `mods/coop/tribe_rivals.cpp` / `tribe_rivals.h` (`9c095bb6`), and `host_civ_rivals_away()` + `host_drain_away_ops()` (`g_away_*` queues for gifts, diplo gifts/spends, comm actions, spec picks, influence charges, draft picks, race end) in `mods/coop/civ_rivals.cpp` / `civ_rivals_logic.h` (`e8e76810`); kept `shared::own_budget()` active across editors (`mods/coop/shared.cpp`, `83de8e81`).
+- Used `spacerivals::stage_rivals_wanted()` in `mods/coop/space_finale.cpp` and `mods/coop/space_rivals.cpp` so Host in Editor/GA records Space Rivals Core victory, and queued Guest-in-Editor `OP_CHARGE_MONEY` and `NPCREL_TURN_AGAINST`/`SMOOTH_OVER` shifts via `drain_away_ops_task()` in `mods/coop/space_rivals.cpp` (`d6efb74c`).
+- Accepted Guest `K_PICK` starting philosophy card while Host is temporarily in an Editor in `mods/coop/history.cpp` (`83de8e81`).
+- Verification scope: New C++ unit tests in `tests/civ_rivals_tests.cpp` (`e8e76810`: `should_queue_host_away`) and `tests/tribe_rivals_tests.cpp` (`ce416638`) + `make test` + broad live SPORE-lab PASS (`out/lab/20261209-144554` `rivals_history`, `rivals_tribe`; `145728` `rivals_civ`, `rp_rivals_planners`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -39,3 +42,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Cluster D Host-in-Editor expansion audit.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

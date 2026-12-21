@@ -47,7 +47,13 @@ it, to Tribe resets it.
 ## History
 - 2026-11-10: opened from the fork review for the 0.7.13 plan (feature idea, fork evidence only).
 
+## Fix
+- Implemented wider third-person follow-camera FOV (+3 deg per Ctrl+Scroll step, 0..6) with `cViewer::BeginUpdate`/`EndUpdate` lens save/restore and wide-lens `GetCameraToPoint` pick-ray correction in `mods/coop/fov.cpp`, `mods/coop/fov.h`, `mods/coop/fov_logic.h`, and `mods/coop/mouse.cpp` (`5cb6a3e2`, `284cfa3d`, `6a4270f5`).
+- Switches: `camera.fov`, `camera.fov_pick`.
+- Verification scope: live SPORE-lab ON PASS & OFF-twin FAIL (`out/lab/20261124-145136`).
+
 ## Verification
 PASS: out/lab/20261124-145136 (fov_third_person, 0 faults).
 FAIL: out/lab/20261124-145136 (fov_third_person_off, fov_pick_ray_off both fail on their target checks).
 - 2026-11-24: released in 0.7.99.
+- 2026-12-20: backfilled commit-verified ## Fix section (BUG-2003).

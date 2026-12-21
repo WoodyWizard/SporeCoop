@@ -33,7 +33,10 @@ Verified in `SporeApp.exe` disassembly:
 - Trap trigger (`0x00BCC0A7..0x00BCC11A`) hardcodes `GetPlayerTribe()->GetChieftain()` and `GetPlayerPoliticalID()`, and `0x061494BE` is not synced in `worldobj.cpp`.
 
 ## Fix
-Pending.
+- Hooked `SporeCoop::Tribe_IsPlayerOwned`, `cTribeTool_IsPlayerOwned` (`0x00C9DB50`), `cFoodMat_IsPlayerOwned` (`0x00C9BEC0`), `GetPlayerTribe`, and `GetPlayerPoliticalID` in `mods/coop/tribe.cpp` so Fire Bombs (`55`) and other Rivals abilities respect the acting Guest's tribe instead of Host.
+- Hooked `SporeCoop::BT_FireworksReaction` (`0x00DAE910`), `BT_Beastmaster` (`0x00DB9310`), `cTribeTrap_Create` (`0x00DAED00`, fixed to `thiscall(nounMgr)` in `b2d3e9d0`), and `cTribeTrap_Trigger` (`0x00BCBDF0`) in `mods/coop/tribe.cpp`: spoofed acting tribe for Fireworks and Trap damage, synced visual trap proxies over `kAnimTribeTraps = 26`, and isolated per-player Beastmaster summon vectors (`g_beastmaster[8]`).
+- Updated `host_consequence_ability()` in `mods/coop/tribe.cpp` so Together-mode Guest casts do not hijack Host's chieftain/cooldown, and synced real native recharge timers to Guest HUD over `kAnimTribeCombat = 25` (`host_send_combat_and_cd()`).
+- Verification scope: New C++ unit test `v087_tribe_wave1_logic()` in `tests/tribe_tests.cpp` (`ce416638`) + `make test` + broad live SPORE-lab PASS (`out/lab/20261209-144554` `rivals_tribe`; `145728` `rivals_tribe_abilities_pets`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -42,3 +45,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Pass 2 forensic Tribe audit.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

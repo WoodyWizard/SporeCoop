@@ -32,7 +32,10 @@ related: BUG-1639, BUG-1640, BUG-1602
 - `PlannerSnap` (`civ.cpp:926-1132`) omits ornaments (`+0x308`), city wall styles, and anthem changes.
 
 ## Fix
-Pending.
+- Hooked `SporeCoop::City_LaunchFanaticalFrenzy` (`0x00BDC4A0`) and `City_LaunchGlobalMerger` (`0x00BE4550`) via shared `block_global_sw_launch()` in `mods/coop/civ_rivals.cpp`, and added superweapon hostility `0x05776D99u` to `is_native_civ_war_event()` in `mods/coop/civ_rivals_logic.h` (`1c3a1842`).
+- Hooked `SporeCoop::City_LaunchSuperweapon` (`0x00BE5D30`, `sw_fx_init()` / `h_LaunchSuperweapon`) in `mods/coop/civ_shots.cpp` to broadcast all 12 superweapon visual FX over `kSwFxChunk = 0xF7` (`guest_sw_fx()`), guarding `b_damage` / `h_TTakeDamage` / `h_VTakeDamage` with `g_in_guest_sw_fx` so replayed visuals deal zero local damage.
+- Added City Planner ornament (`cCity+0x308`, `City_AddOrnament`, `City_PlaceInLayout`, `cOrnament_SetModel`) and wall-style (`0x2B885DF4` in `civ_editors.cpp`, `City_RebuildWalls`) sync via `PlannerSyncMsg` optional `kPlannerOrnMagic` (`"ORN1"`) tail and periodic `kOrnamentChunk = 0xF6` in `mods/coop/civ.cpp` and `mods/coop/civ_rivals_logic.h` (Anthem sync completed in `bcf3f675` / `BUG-1672`).
+- Verification scope: New C++ unit assertions in `tests/civ_rivals_tests.cpp` (`1c3a1842`, `fe447ca2`: `test_planner_ornaments_and_stance_loco`) + `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `civ_coop`; `144554` `rivals_civ_spec_sw`; `145728` `rivals_civ`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -41,3 +44,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

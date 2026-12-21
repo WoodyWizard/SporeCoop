@@ -33,10 +33,10 @@ Verified directly from `Spore_Game.package` (`t=0x00B1B104 g=0x0568DE14 i=0x4E58
   - Meanwhile on Host, `mods/coop/civ.cpp:1503` (`h_SpendMoney`) only called `note_local_spend` for `civ == my_civ()`, and `civ_rivals.cpp:1658` required `pb == (int)me`, creating the spice-derrick bribe asymmetry.
 
 ## Fix
-Pending.
-- Remove `0x0526E4E5u` from `is_native_civ_war_event()` and add `0x0526E512u` / `0x05ADB0AAu`.
-- Match `0x0526E4F2u` for comm-screen Give Gift / Pay Tribute in `civ_rivals::on_rel_apply()`: on Guest, cancel `g_pending_diplo_spend` and relay `kSkDiploGift(target_pid, amt)` to Host; on Host, do NOT double-credit `target_pid` (native `AddMoney` already credited it), only broadcast assign + notice.
-- Stop treating hostile spice-derrick bribe (`0x0526E4FB`) as a player gift; mark `g_assign_dirty` on Host when `h_SpendMoney` charges any guest rival civilization.
+- Updated `is_native_civ_war_event()` in `mods/coop/civ_rivals_logic.h` to remove Compliment (`0x0526E4E5u`), add real war/betrayal events (`0x0526E512u`, `0x05ADB0AAu`), and define `kEventCivDiplomaticGift` (`0x0526E4F2u`) vs `kEventCivBribeDerrick` (`0x0526E4FBu`).
+- Updated `civ_rivals::on_rel_apply()` in `mods/coop/civ_rivals.cpp` to match `0x0526E4F2u` for comm-screen Give Gift / Pay Tribute (canceling `g_pending_diplo_spend` and relaying `kSkDiploGift` on Guests; avoiding double-credit on Host and notifying only the pair via `notify_pair()`), and stopped treating spice-derrick bribe (`0x0526E4FB`) as a player gift.
+- Updated `h_SpendMoney` in `mods/coop/civ.cpp` to call `civ_rivals::host_mark_assign_dirty()` when Host charges any player-owned rival civilization.
+- Verification scope: New C++ unit assertions in `tests/civ_rivals_tests.cpp` (`1c3a1842`) + `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `civ_coop`; `144554` `rivals_civ_spec_sw`; `145728` `rivals_civ`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -45,3 +45,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from player report and Pass 2 forensic audit of `FUN_00CFF010`, `FUN_00DCA740`, and `Spore_Game.package`.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

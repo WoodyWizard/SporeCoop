@@ -32,7 +32,10 @@ Seven verified Rivals <-> Together cross-contamination bugs across all stages:
 - Missing stage scoping on `spaceext::rivals()`, missing `!rivals::active_in_stage()` guards on Together features, and `roar_one` checking only exact species equality.
 
 ## Fix
-Pending.
+- Scoped `spaceext::rivals()` strictly to `kSpace` / `space_open()` (`mods/coop/space_ext.cpp`, `d6efb74c`), cleared sticky Space Rivals flags on stage exit / world change (`mods/coop/space_rivalry.cpp`, `mods/coop/rivals.cpp`), respected Together Space presets in `space_rivalry.cpp`, and scoped checks in `designs.cpp`, `host_busy.cpp`, `coop.cpp`.
+- Disabled `all.party_difficulty` scaling in Rivals stages (`mods/coop/party_difficulty.cpp`, `mods/coop/civ.cpp`, `mods/coop/civ_shots.cpp`, `mods/coop/settings_core.h` `rivals_preset_value()`).
+- Disabled Together Civ Governor roles and hid the F9 role selector in Civ Rivals (`mods/coop/civ.cpp`, `mods/coop/coop_ui.cpp`, `mods/coop/session_glue.cpp`), blocked `tribe::give_selected()` / `give_on_host()` (`mods/coop/tribe.cpp`, `tribe_host.cpp`) and `civ::give_selected()` (`mods/coop/civ.cpp`) in Rivals, bypassed `own_progress` Together level caps in Cell Rivals (`mods/coop/own_progress.cpp`), allowed Creature Rivals Guest rain/meteors (`mods/coop/drama.cpp`), aligned dual Space Rivals checks in `shared.cpp` / `space_finale.cpp`, and skipped Host family/pack on Guest Raging Roar in Together (`mods/coop/player_rules.cpp`).
+- Verification scope: New C++ unit assertions in `tests/validate_tests.cpp` (`c51d194c`: `rivals_preset_value(kPartyDifficulty) == 0`) + `make test` + live SPORE-lab PASS (`out/lab/20261209-144554` `rivals_presets`, `host_pause_space`; `150122` `rivals_core`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -41,3 +44,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Cluster C Rivals/Together cross-contamination audit.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

@@ -32,7 +32,11 @@ Several Creature Stage (Rivals and Together) state sync and cursor/AI asymmetrie
 - `mods/coop/creature_rivals.cpp:692-706, 1472-1486, 2127-2165, 2335-2360`, `nest.cpp:593-610`, `player_rules.cpp:369-377`, `npc.cpp:1262-1335, 2705, 5165`, `drama.cpp:424`, `social.cpp:1440-1448, 1998-2018`.
 
 ## Fix
-Pending.
+- Added Guest nest migration sync over `kSkNestMigrate = 18` (`mods/coop/creature_rivals_logic.h`, `mods/coop/creature_rivals.cpp`) so Host updates nest ownership/R7/species and broadcasts `kSkAssign` to all Guests, and included Guest 2/3 parts in the draft baseline in `on_stage_race_end()`.
+- Hooked `cEgg::SetState` (`h_SetState`) in `mods/coop/nest.cpp` to block Host eating Neutral/Allied Guest home-nest eggs in Creature Rivals.
+- Checked `npc::pack_owner_of_creature()` in `player_rules.cpp` (`h_Friendly`), `creature_rivals.cpp` (`creature_player_owner()`, `h_CursorKind`), kept rival Guest Summon Flock members in Guest's isolated pack (`drama.cpp`, `npc.cpp`), and added Host/Guest home-family proactive War defense and Neutral+FF retaliation (`npc.cpp`, `ai_target()`).
+- Rejected concurrent social engages on an already-engaged NPC and always sent `K_RESULT` (closing meter immediately on cancel/fail) in `mods/coop/social.cpp` (`host_engage()`, `host_prompt_tick()`, `on_message()`).
+- Verification scope: New C++ unit assertions in `tests/creature_rivals_tests.cpp` (`87a24c3f`) + `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `creature`; `144554` `guest_befriend_creature`, `rivals_creature`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -41,3 +45,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Pass 1 and Pass 2 forensic Creature audits.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

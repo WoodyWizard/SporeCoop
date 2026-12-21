@@ -32,7 +32,8 @@ Copied from docs/known-issues.md, where the entry stays up to date:
 See the report (observed vs inferred as marked there).
 
 ## Fix
-Not fixed yet.
+- Updated `tools/tests/coop_space_rescue.py` in `f8e809cb` (`fix/w42-space-play`) to fly away in 0.3 s pulses until reaching 120 m repair distance (capped at 2.5 s) instead of a fixed 2.5 s burn that overshot to ~550 m on the faster `space` fixture ship.
+- Verification scope: live SPORE-lab PASS 3/3 across repeated runs (`out/lab/20261104-114611`, `20261104-123228`, `20261108-070137`).
 
 ## Verification
 space_rescue: FAIL lane 6 2026-10-23 (the report: a 2.5 s W flight of ~550 m); fixed by the 0.3 s pulses to 120 m
@@ -56,3 +57,4 @@ another way).
 - 2026-11-04 (fix/w42-space-play): space_rescue --repeat 3 again: 3/3 (lab 20261104-123228).
 - 2026-11-04 (fix/w43-tests): G1 looked at the labs since 2026-11-03: space_death 4 of 4 and space_rescue 6 of 7 ok (the one failure is BUG-0547's gate); the 47 s dead ship not seen again. Left open, not changed.
 - 2026-11-08 (fix/w46-g4-tests): G4: closed: the rescue flake was fixed by the pulse flight (0.7.6), 3 of 3 again (out/lab/20261108-070137); the death case not seen in 13 runs since the report (3 of 3 again in the same lab run).
+- 2026-12-20: backfilled commit-verified ## Fix section (BUG-2003).

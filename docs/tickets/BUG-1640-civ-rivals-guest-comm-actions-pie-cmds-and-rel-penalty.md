@@ -34,7 +34,10 @@ Multiple native Civilization actions work natively on Host (where `SporeApp.exe`
 - `FUN_00D01040` treats any two `mIsPlayer == 0` civilizations as NPCs relative to Host's diplomacy.
 
 ## Fix
-Pending.
+- Hooked `SporeCoop::CivCommAction_Apply` (`0x00CFF010`, `h_CivCommAction`) and `SporeCoop::Civ_RequestTradeRoute` (`0x00BF0470`, `h_CivRequestTrade`) in `mods/coop/civ_rivals.cpp` (with codecs `kSkCommAction = 22`, `kSkTradePrompt = 23`, `kCmdCommSurrender = 15` in `mods/coop/civ_rivals_logic.h`), relaying Guest comm-screen diplomacy, Hire Attack (`Civ_SetHiredAttackTarget`), Accept NPC Surrender, NPC offers, and Trade Route Accept/Decline prompts (`Civ_RespondTradeRoute`, `Civ_DismissPendingComm`, `City_RemoveTradeRouteByPol`), and disabling local NPC AI on Guests in `h_CivAI`.
+- Hooked `SporeCoop::CivPie_HandleCommand` (`0x00CF3350`, `h_CivPieCmd`) in `mods/coop/civ.cpp` to relay Guest world-view pie commands (`0x037EAF27` sell, `0x037EAF2A` repair, `0x037EAF2B` demolish, `0x039A6152` turret repair via `kCmdPieAction = 14`, plus `0x037EAF29` edit guard) and handle `kCmdCommSurrender` in Together mode.
+- Hooked `SporeCoop::RelCalc_AllyWarPenalty` (`0x00D01040`, `h_RelAllyWar`) in `mods/coop/civ_rivals.cpp` to eliminate the `-10.0` penalty between two Guests.
+- Verification scope: New C++ unit test `test_comm_actions_pie_and_host_away()` in `tests/civ_rivals_tests.cpp` (`e8e76810`) + `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `civ_coop`; `145728` `rivals_civ`, `rp_rivals_planners`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -43,3 +46,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Pass 2 forensic Civilization audit.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

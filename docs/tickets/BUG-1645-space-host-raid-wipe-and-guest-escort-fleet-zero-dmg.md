@@ -29,7 +29,10 @@ related: BUG-0084, BUG-1288
 3. `mods/coop/squadron.cpp:1496` (`apply_hit`) gates `party::player_hits_npc(dmg)` on `is_host()` instead of active fleet leader.
 
 ## Fix
-Pending.
+- Updated `mods/coop/space_allies.cpp` (`own_raid_active_on()`, `helper_raids()`) and `mods/coop/squadron.cpp` (`guest_state()`, `is_mirroring_leader()`) so Host joining a Guest's actively raided colony no longer wipes the Guest's live pirate raid ships (`protect_own_raid` and `keep_live_fight`).
+- Added Guest allied escort fleet (`type == 3` posse + Mini-U) visual mirroring over `K_ESCORT_STATE` (`102`) in `mods/coop/squadron.cpp` / `squadron.h` / `spacecoop.cpp` / `net/space_kinds.def` (`escort_tick()`, `on_escort_state()`), allowed Guest escort hits in `h_TakeDamage` (`is_own_posse(att)`), allowed mirrored enemy shots against local posse ships, and applied `party::player_hits_npc()` for any active fleet leader in `apply_hit()`.
+- Switch: `fleet.guest_escorts` (`mods/coop/squadron.cpp`, default on).
+- Verification scope: `tests/validate_tests.cpp` manifest update (`d901576e`) + `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `space_coop`, `space_play`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -38,3 +41,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Pass 2 forensic Space audit.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

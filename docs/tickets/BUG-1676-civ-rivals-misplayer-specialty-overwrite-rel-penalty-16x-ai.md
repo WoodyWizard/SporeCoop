@@ -28,7 +28,10 @@ Because Guest nations on Host keep `cCivilization+0x89 (mIsPlayer) == 0` (`cCity
 - `SporeCoop` only compensated `VehicleSlotsLeft` and `AddMoney` for Guest `mIsPlayer == 0`, leaving `ChangeOwner`, relationship calculators, and AI target scoring biased against Guests.
 
 ## Fix
-Pending.
+- Hooked `Simulator::cCity::ChangeOwner` (`h_CityChangeOwner`) in `mods/coop/civ_rivals.cpp` to preserve captured city specialty for Guest captors until the Keep/Convert choice resolves.
+- Hooked `RelCalc_SizeAndNpcPenalty` (`0x00D009B0`), `RelCalc_SpecialtyCompat` (`0x00D02090`), `RelCalc_NemesisPenalty` (`0x00D00CA0`), and `RelCalc_BorderTension` (`0x00D04360`) in `mods/coop/civ_rivals.cpp` (`call_rel_calc_guest_parity()`) to temporarily spoof `civB+0x89 = 1` for Guest nations and remove the `-3.0` NPC-vs-NPC hostility penalty.
+- Hooked `CivAI_PickAttackTarget` (`0x00BFA7A0`, `h_PickAttackTarget`) and `CivAI_PickNemesis` (`0x00BF8580`, `h_PickNemesis`) in `mods/coop/civ_rivals.cpp` to temporarily spoof Guest nations `mIsPlayer (+0x89) = 1`, eliminating 16x NPC attack weighting and arch-rival bias against Guests.
+- Verification scope: `make test` + broad live SPORE-lab PASS (`out/lab/20261209-144554` `rivals_civ_spec_sw`; `145728` `rivals_civ`, `rp_rivals_planners`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -37,3 +40,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Cluster B engine ownership disassembly audit.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

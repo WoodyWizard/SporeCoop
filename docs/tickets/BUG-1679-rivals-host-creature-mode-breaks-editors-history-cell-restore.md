@@ -28,7 +28,10 @@ Running Rivals with `creature.mode host` ("One creature for all") breaks three i
 - Per-player Rivals features are gated on `species::own_mode()` instead of `(species::own_mode() || rivals::config().any_rivals())` / `cellsync::rivals_active()`.
 
 ## Fix
-Pending.
+- Added `line_allowed()` (`own_mode() || rivals::config().any_rivals()`) in `mods/coop/species_line.cpp` (`83de8e81`), enabled Civ Rivals Guest design/Sporepedia/Outfitter queueing in `mods/coop/civ_editors.cpp` (`1c3a1842`), and resolved partner Civ/Space outfits in `mods/coop/space_allies.cpp` (`resolve_partner_species()`, `d6efb74c`) under `creature.mode host`.
+- Enabled per-player consequence cards, Space philosophy, and mid-game picker in Rivals even under `creature.mode host` in `mods/coop/history.cpp` (`own_on()`, `guest_owns()`, `83de8e81`).
+- Enabled Cell Rivals `own_progress` persistence and `kAsk`/`kReport` restore via `cellsync::rivals_active()` in `mods/coop/own_progress.cpp` (`83de8e81`).
+- Verification scope: `make test` + live SPORE-lab PASS (`out/lab/20261209-144554` `rivals_history`; `145728` `rivals_designs_jump`; `150122` `rivals_cell`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -37,3 +40,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Cluster C mode-gate expansion audit.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

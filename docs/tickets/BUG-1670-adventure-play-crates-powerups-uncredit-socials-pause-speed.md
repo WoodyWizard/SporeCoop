@@ -33,7 +33,11 @@ Seven Galactic Adventures Play Mode action clusters not covered by `BUG-1653` ar
 - `mods/coop/social.cpp`, `npc.cpp`, `mirror_fx.cpp`, and `host_busy.cpp` exclude `kScenario`.
 
 ## Fix
-Pending.
+- Hooked `ScenarioPlay_UncreditGoal` (`0x00F199A0`), `ScenarioPlay_DestroyCollectedItem` (`0x00F19480`), `ScenarioPowerup_Explode` (`0x00F24730`), `ScenarioPowerup_ReactToPowerup` (`0x00F23BF0`, all 5 powerups + Jump Pads / Teleporters), `CreatureAbilityHit` (Poison Blade DoT via `tick_poison_dots()`), `CreatureSocialSuccess` (`OnBefriend`), `cPosseSimulator_AddMember` (`OnAlly`), `ScenarioPlay_OnLoseAlly`, and `GameTimeManager_SetSpeed` (`0x00B32560`, `K_TIME_SYNC` pause & 1x/2x/3x speed) in `mods/coop/adventure.cpp` and `adventure_logic.h`; extended `poll_building_deaths()` to cover destructible prop nouns `kPropNounA` (`0x018C88E4u`) / `kPropNounB` (`0x03A2511Eu`) and vehicles (`0x018C6DE8u`), and allowed Guest Abort (`4 -> 6`) in `should_hold_guest_state_ex()`.
+- Fixed prop replay casts in `de341338` (`mods/coop/adventure.cpp`: `IScenarioPowerup` `0x08367427u` for `Explode`/`OpenGate`, `cSpatialObject` for `Creature_HoldObject`).
+- Enabled `mirror_fx.cpp` in `kScenario` (`S_ADV = 2`, `adventure::fx_ident`/`fx_mirror`/`fx_is_leader`, `d2fdb736`), and supported GA Play Mode pause in `mods/coop/host_busy.cpp` (`83de8e81`).
+- Switch: `adventure.play_full` (`mods/coop/adventure.cpp`, default on).
+- Verification scope: New C++ unit tests in `tests/adventure_tests.cpp` (`ad3dea7d`) and `tests/core_tests.cpp` (`bcf3f675`) + `make test` + live GA Lab PASS (`out/ga-lab/20261209-150131` `s2_crystal_mine_combat`; `150826` `s1_quickplay_join`, `s3_mr_puzzle_gates`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -42,3 +46,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

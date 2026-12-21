@@ -282,6 +282,9 @@ docs:
 related:
 {extra}---
 
+## Fix
+{fix}
+
 ## Verification
 {verif}
 
@@ -312,6 +315,7 @@ def test_tickets_check():
     new = g('rev-parse', '--short', 'HEAD').strip()
     path = os.path.join(repo, 'docs', 'tickets', 'BUG-0001-t.md')
     good = dict(id='BUG-0001', fixed_in='unreleased', commits=new, tests='cell_x', extra='', stage='Cell',
+                fix='Fixed cell purge behavior.',
                 verif='FAIL with SPORE_FIX_OFF=pool.purge: out/lab/20261028-101010. PASS: 20261028-111111.')
 
     def check(cwd=repo, **kw):
@@ -339,6 +343,10 @@ def test_tickets_check():
          'a fixed bug that names no twin switch and no reason: fails (BUG-0430)'),
         (dict(verif='FAIL: out/lab/20261028-101010. PASS: 20261028-111111.', extra='switch: none\n'),
          'names no twin switch', 'a bare `switch: none` without a reason: fails (BUG-0430)'),
+        (dict(fix=''), '## Fix section is empty', 'a fixed ticket with an empty ## Fix fails (BUG-2003)'),
+        (dict(fix='<!-- comment only -->'), '## Fix section is empty', 'a fixed ticket with comment-only ## Fix fails (BUG-2003)'),
+        (dict(fix='Pending.'), 'placeholder', 'a fixed ticket with `Pending.` in ## Fix fails (BUG-2003)'),
+        (dict(fix='TBD: describe later'), 'placeholder', 'a fixed ticket with `TBD` in ## Fix fails (BUG-2003)'),
     ]
     for kw, want, what in cases:
         rc, out = check(**kw)
@@ -349,6 +357,8 @@ def test_tickets_check():
     globals()['check'](rc == 0, 'a known switch: name passes')
     rc, out = check(verif='FAIL: out/lab/20261028-101010. PASS: 20261028-111111.', extra='switch: none (a check only)\n')
     globals()['check'](rc == 0, f'`switch: none (<reason>)` passes (BUG-0430) {out.strip().splitlines()[:1]}')
+    rc, out = check(fix='PendingShare cleared on world change.')
+    globals()['check'](rc == 0, 'a ## Fix starting with an identifier like PendingShare passes (BUG-2003)')
     rc, out = check(fixed_in='0.7.2', commits='')
     globals()['check'](rc == 0, 'an old fix (released up to 0.7.3.0) is not failed retroactively')
     check(commits=old)

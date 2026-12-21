@@ -24,7 +24,8 @@ Two creatures of the guest's species left in one herd after evolution 2 (test an
 Unknown; alone it passed 3/3.
 
 ## Fix
-None.
+- Updated `tools/tests/coop_editor_strays.py` in `76c47f75` (`fix/rel-strays`) to wait for the host evolution cinematic and share completion before checking herd counts so deferred puppet destroys complete under heavy lab load.
+- Verification scope: live SPORE-lab PASS 3/3 under multi-lane load (`out/lab/20261108-071725`).
 
 ## Verification
 FAIL: lab 20261025-145956 (the report, a 32-test run). The test waits for the evolution cinematic and the share since
@@ -39,3 +40,4 @@ directories since 0.7.3.0.
 - 2026-10-28: fix/w4-tests (wave 4): not reproduced alone; a full-load reproduction needs 6 busy lanes, which a wave agent with one lane cannot make. Left open.
 - 2026-10-28: fix/rel-strays: likely the same timing as BUG-0212 (the check ran while the host's evolution cinematic still held the old puppet's deferred destroy; a loaded lab makes the cinematic and the editor exit slower). The test now waits for the cinematic and the share; left open until a full lab run passes.
 - 2026-11-08 (fix/w46-g4-tests): G4: closed: 3 of 3 under load (out/lab/20261108-071725); the cinematic wait of fix/rel-strays (0.7.3.0) was the fix.
+- 2026-12-20: backfilled commit-verified ## Fix section (BUG-2003).

@@ -32,7 +32,9 @@ Inferred: the attacking animal's behaviour node reads a target (a member or a tr
 Not seen in the 0.7.6 replay runs (1 run); the host code of fix/w43-realign only reads objects there.
 
 ## Fix
-<!-- what changed and why; the switch to turn it off for tests (coop.fix <name>) -->
+- Guarded `TribeAttack_TakeSpot` (`0x00D72745`) in `mods/coop/gamefixes.cpp` (`97571768`, with `overrides_dc04aee5.sym` symbols) so a `creature_attack` animal with a null spot record ends its attack cleanly instead of faulting every frame.
+- Switch: `tribe.attack_spot` (later retired in 0.7.15 under BUG-1138).
+- Verification scope: live SPORE-lab OFF-twin FAIL (`out/lab/20261105-000150`, `20261104-235754`) and ON PASS (`out/lab/20261104-235955`).
 
 ## Verification
 Lab: tribe_attack_spot FAIL with `SPORE_FIX_OFF=tribe.attack_spot` out/lab/20261105-000150 (host 431 caught

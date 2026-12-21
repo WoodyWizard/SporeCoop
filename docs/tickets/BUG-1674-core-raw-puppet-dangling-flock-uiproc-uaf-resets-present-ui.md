@@ -31,7 +31,12 @@ Cluster A and D expansion of object-lifetime and Present-thread rules found 7 un
 - Raw `void*` pointers stored across frames without `LiveRef`/list validation, missing `kWorldChange`/`kPlayerLeave` hooks, and missing `H->run_outside_frame` deferral for UTFWin UI mutations.
 
 ## Fix
-Pending.
+- Bound `creature_puppet_live()` in `mods/coop/coop.cpp` (`c51d194c`) and added live-list puppet validation in `mods/coop/creature_hp.cpp` (`live_puppet()`), `mods/coop/npc.cpp`, and `mods/coop/social.cpp` (`385318f7`, `87a24c3f`).
+- Replaced raw `g_flock_event`/`g_flock_puppet` with per-event `LiveRef` map `g_flock_owners` + lifecycle cleanup in `mods/coop/drama.cpp` (`385318f7`).
+- Locked `g_mu` and verified membership in `g_procs` inside `ui_winproc_disable()` (`sporekit/uiproc.cpp`, `83de8e81`), and checked `npc_tribes()` membership before `object_alive(t)` in `goal_task()` (`mods/coop/wsync.cpp`, `83de8e81`).
+- Added missing `kWorldChange` / `kPlayerLeave` / `kSession` lifecycle resets in `mods/coop/squadron.cpp` (`d6efb74c`), `mods/coop/social.cpp` (`87a24c3f`), `mods/coop/player_rules.cpp` (`385318f7`), `mods/coop/vote.cpp` (`83de8e81`), and `mods/coop/tribe.cpp` / `tribe_logic.h` (`ConsCooldowns::clear_player()`, `40ce8d97`).
+- Deferred Present-thread UI mutations via `run_outside_frame` tasks in `mods/coop/npc.cpp` (posse add/remove, `385318f7`), `mods/coop/tribe_rivals.cpp` (`flush_tool_ui_unlocks_task()`, `rebuild_minimap_task()`, `40ce8d97`), and `mods/coop/tribe_species.cpp` (`flush_tool_attaches_task()`, `40ce8d97`).
+- Verification scope: New C++ unit assertions in `tests/tribe_tests.cpp` (`ce416638`: `ConsCooldowns::clear_player`) + `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `creature`, `tribe_coop`, `select`; `144554` `unit`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -40,3 +45,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Cluster A and D object-lifetime expansion audits.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

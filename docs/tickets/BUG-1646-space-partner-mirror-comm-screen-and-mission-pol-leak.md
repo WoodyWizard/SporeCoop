@@ -33,7 +33,11 @@ Partner colonies are represented locally by synthetic mirror `cEmpire` objects (
 - `mods/coop/space_rivals.cpp:679-713` only blocks `CaptureSystem` / `TransferStarOwnership` for protected homeworlds in Space Rivals.
 
 ## Fix
-Pending.
+- Hooked `SporeCoop::SpaceComm_HandleAction` (`0x0102DF30`, `h_CommAction`) in `mods/coop/space_diplomacy.cpp` to block all native comm-screen actions on synthetic partner mirror empires (except dialog close `0x39A2E1BC`/`0xC049E8B5`), and blocked native `DeclareWar`/`DeclareAlliance`/`DeclarePeace`/`BreakAlliance` and `star_transfer_pre()` star captures on mirrors (`space_diplomacy.cpp`, `space_rivals.cpp`; capture order fixed in `b2d3e9d0`).
+- Blocked all non-raid mission offers and mission sync broadcasts originating from synthetic partner mirror empires in `mods/coop/space_allies.h` (`should_block_ally_mission()`) and `mods/coop/spacecoop.cpp` (`h_HasMissionsAvail`, `h_SetState`).
+- Replicated Planet Buster (`0x0668AF00`/`0x066605A6`) and Monolith (`0x0643D5CC`, `cSimulatorSpaceGame_StartMonolithUplift`) over `K_SUPERWEAPON` (`97`) in `mods/coop/spacecoop.cpp`.
+- Switch: `diplomacy.mirror_comm_guard` (`mods/coop/space_diplomacy.cpp`, default on).
+- Verification scope: New C++ unit test in `tests/space_tests.cpp` (`30ad58c3`) + `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `space_coop`; `145728` `rivals_space`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -42,3 +46,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Pass 2 forensic Space audit.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

@@ -29,7 +29,9 @@ Result: the user gets an instant T3 planet with 9 plants and 9 animals, while pa
 - `mods/coop/space_eco.cpp:451` rejects `PlanetEco_AddPlant`/`AddAnimal` calls where `player_flag == 0`.
 
 ## Fix
-Pending.
+- Hooked `Simulator::cGenesisDeviceToolStrategy::OnHit` (`0x0105BF20`, `h_GenesisHit`) and `SporeCoop::cSimPlanetHighLOD_UpdateGenesis` (`0x00FF73E0`, `h_GenesisUpdate`) in `mods/coop/spacecoop.cpp` to broadcast `SW_GENESIS` over `K_SUPERWEAPON` (`97`), stream `K_TERRA_REC` T3 terraforming immediately to off-planet partners, and replay `cSimPlanetHighLOD_StartGenesis` (`0x00FF6300`) on on-planet partners.
+- Added `spaceext::set_genesis_eco_active()` (`g_genesis_active` in `mods/coop/space_eco.cpp` / `space_ext.h`) so `PlanetEco_AddPlant` / `PlanetEco_AddAnimal` calls with `player_flag == 0` during Genesis Device are captured and synced over `K_ECO`.
+- Verification scope: `tests/validate_tests.cpp` manifest update (`7b4224cd`) + `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `space_coop`, `space_play`; `145728` `rivals_space`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -38,3 +40,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

@@ -30,7 +30,10 @@ Four Cell Stage player interactions in `SporeApp.exe` are unhooked in `mods/coop
 - `0x00E76320` / `0x00E760F0` is not hooked to mirror the call wave FX on partner puppets.
 
 ## Fix
-Pending.
+- Added symbols `Simulator::Cell::PlayAnimation` (`0x00E6D200`), `Cell_SpikeBud` (`0x00E777A0`), `Cell_EpicWeakPart` (`0x00E732D0`), `Cell_SpecialGrab` (`0x00E73140`), and `Cell_MatingCall` (`0x00E760F0`) in `data/symbols/overrides_dc04aee5.sym`.
+- Relayed Guest `ExecuteInteraction` kinds `0x06` (spike bud), `0x14` (epic weak part), and `0x15` (special grab) from `h_ExecInter` (`mods/coop/cellsync_combat.cpp`) via `send_cell_interact()` / `mate_in(kind == 3)` (`mods/coop/cellsync_mate.cpp`) to execute authoritatively on Host.
+- Hooked `Cell_MatingCall` (`h_CellMatingCall` in `mods/coop/cellsync.cpp`) and added `mate_send_call_wave()` / `play_partner_call_wave()` (`mate_in(kind == 2)` in `mods/coop/cellsync_mate.cpp`) to mirror the mating call heart wave on partner puppets.
+- Verification scope: `make test` + broad live SPORE-lab PASS (`out/lab/20261209-144554` `cell_coop`; `150122` `rivals_cell`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -39,3 +42,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

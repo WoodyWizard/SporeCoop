@@ -31,7 +31,10 @@ Several Space Stage synchronization paths work Host -> Guest only or rely on Hos
 - `mods/coop/net/space_kinds.def:87` (`KIND(83, planets, STAR_SPECIES, Host)`), `spacecoop.cpp:1058, 1169, 2238, 3045`, `space_planets.cpp:592`, `space_eco.cpp:931`, `space_allies.cpp:1723`, `space_trade.cpp:631, 1843, 1908`, `spacecoop.cpp:247`, `space_diplomacy.cpp:87`.
 
 ## Fix
-Pending.
+- Opened `K_STAR_SPECIES` (`83`) to `Any` (`mods/coop/net/space_kinds.def`, `spacecoop.cpp`, `space_planets.cpp`) and enabled initial Guest planet ecosystem broadcast in `entry_sync_tick()` (`mods/coop/space_eco.cpp`) when visiting unvisited stars/planets.
+- Made `tut_sync_tick()` and `K_MISSION` tutorial handling bidirectional in Space Together (`mods/coop/spacecoop.cpp`, guest echo mask fixed in `b2d3e9d0`), and added `K_KEPT_MIRRORS` (`63`) broadcast in `mods/coop/space_allies.cpp` so Guests mirror offline/restoring guest colonies too.
+- Restricted reliable transport ACK (`o.delivered`) in `mods/coop/space_trade.cpp` (`send_out()`, `tick_pending()`) to direct 1-hop links (`direct_hop`), allowed Neutral/War rivals on the same planet in `terra_tick()` (`mods/coop/spacecoop.cpp`), and replaced hardcoded `kTributePayRet` with symbol `SporeCoop::cEmpire_ClearTributeDemand_PayRet` (`0x0102EFCD`) in `mods/coop/space_diplomacy.cpp` and `data/symbols/overrides_dc04aee5.sym`.
+- Verification scope: `tests/validate_tests.cpp` manifest update (`d901576e`) + `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `space_coop`, `space_play`; `145728` `space_starter_tools`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -40,3 +43,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Pass 1 and Pass 2 forensic Space audits.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

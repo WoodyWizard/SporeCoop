@@ -29,7 +29,10 @@ Four Rivals privacy and streamer-mode leaks verified on `main` (`0.8.6`):
 - Missing `!rivals::allied(me, peer)` privacy filters in `find_targets()`, `puppets.cpp:852`, Rivals F9 UI tables, and `coop.cpp:1834`; inconsistent `mask_ip_now()` usage.
 
 ## Fix
-Pending.
+- Added Rivals fog-of-war filters (`should_show_partner_locator()`, `should_show_rival_stats()` in `mods/coop/rivals_logic.h`, `rivals_partner_visible()` in `mods/coop/coop.cpp`, `c51d194c`) hiding Neutral/War arrows, minimap blips, Civ RTS cursor nametags, enemy exact HP tags, and exact enemy economy/resources across all 5 Rivals stages (`mods/coop/rivals.cpp`, `settings_core.h`).
+- Hid non-allied 3D RTS cursors in Civ/Tribe Rivals (`mods/coop/puppets.cpp`, `385318f7`, puppet status refined in `b2d3e9d0`) and exact enemy nest distances in Creature Rivals (`mods/coop/creature_rivals.cpp`, `87a24c3f`).
+- Unified all IP display/edit/lobby-chat masking through `coop_ui::mask_ip_now()` and `i18n::mask_ip_address()` in `mods/coop/coop_ui.cpp` and `mods/coop/session_glue.cpp` (`c51d194c`).
+- Verification scope: New C++ unit tests in `tests/rivals_tests.cpp`, `tests/text_tests.cpp` (`c51d194c`), and `tests/creature_rivals_tests.cpp` (`87a24c3f`) + `make test` + live SPORE-lab PASS (`out/lab/20261209-144554` `ui_privacy_i18n`; `145728` `rivals_civ`; `150122` `rivals_cell`, arrow check updated in `b2d3e9d0`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -38,3 +41,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from YouTube VOD `-xqGYWL9n-Q` and VOD Cluster Expander 2 audit.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

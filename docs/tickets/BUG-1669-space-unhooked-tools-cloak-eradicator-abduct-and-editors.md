@@ -32,7 +32,11 @@ Remaining unhooked Space Stage tools and surface/editor interactions verified ac
 - None of the above `cToolStrategy` overrides (`0x0105A0D0`, `0x0105B200`, `0x01057FF0`, `0x0105BCF0`, `0x01059010`, `0x0105BDB0`, `0x0105BF80`, `0x0105B3C0`) or Swarm cases (`0x06116922`, `0x06565534`) are hooked in `spacecoop.cpp` / `space_eco.cpp` / `squadron.cpp`.
 
 ## Fix
-Pending.
+- Hooked `SporeCoop::cGameDataUFO_SetFlag` (`0x00C38B20`, `h_UFOSetFlag`) in `mods/coop/spacecoop.cpp` to sync Cloak and Rally Call flags to partner puppets, and hooked `SporeCoop::PlanetEco_EradicateSpecies` (`0x00BBCC80`, `h_Eradicate`) in `mods/coop/space_eco.cpp` over `K_ECO_MUTATE` (`91`) plus Eco Mutation (`0x06116922`) refresh via `sync_eco_active_planet_now()`.
+- Hooked `cPlayer_StartSoothingSong` (`0x00C757D0`), `cMindEraseToolStrategy::OnHit` (`0x0105BCF0`), `cGlobalMindEraseToolStrategy::WhileFiring` (`0x01059010`), `cAbductToolStrategy::OnHit` (`0x0105A0D0`), `cDropCargoToolStrategy::WhileFiring` (`0x0105AA10`), `cRepairAOEToolStrategy::WhileFiring` (`0x01057FF0`), `cRallyCallToolStrategy::WhileFiring` (`0x0105BF80`), `cGetOutOfUFOToolStrategy::OnHit` (`0x0105B200`), `cCropCirclesToolStrategy::OnHit` (`0x0105BDB0`), `cNPCStore_CommitTrade` (`0x0103F000`), Static Cling / Creature Tweaker in `h_ToolHit`, and Supersizer / Beam Down in `h_ToolMsg` over `K_TOOL_FX` (`100`) in `mods/coop/spacecoop.cpp`.
+- Synced Space Together Guest editor changes back to `species_line` in `mods/coop/designs.cpp` (`space_empire_culture_sync()`, `g_space_guest_own`) and Guest Captain edits in `mods/coop/creations_captain.cpp` (`guest_space_captain_tick()`) (`bcf3f675`).
+- Switch: `space.tools_sync` (`mods/coop/spacecoop.cpp`, default on).
+- Verification scope: `tests/validate_tests.cpp` manifest update (`25c6fee2`) + `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `space_coop`, `space_play`; `144554` `space_editor_colonies`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -41,3 +45,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

@@ -31,7 +31,10 @@ Six verified Civilization Rivals bugs from YouTube VOD `-xqGYWL9n-Q` still open 
 - `host_busy.cpp:153` missing `kCiv`; `civ_guest.cpp` slot/rekey handling; `civ.cpp:1514, 1538`; `civ_rivals.cpp:1980` & `civ_rivals_logic.h:77`.
 
 ## Fix
-Pending.
+- Extended City Planner busy/pause detection to `modes::kCiv` (including Civ Rivals) in `mods/coop/host_busy.cpp` and held Guest commands in `mods/coop/civ.cpp` while Host's City Planner is open (`83de8e81`).
+- Fixed building/turret slot scrambling via two-pass matching + `Layout_ClearObject` detach in `mods/coop/civ_guest.cpp` (`reconcile_buildings()`) and exact wall-slot placement (`find_free_turret_slot_near()` + `CivCity_PlaceTurretSlot` `0x00BE3AE0`) in `mods/coop/civ.cpp` (`3ec3e930`).
+- Restricted `h_VehicleRemove` (`mods/coop/civ.cpp`) to explicit UI sells (`VehicleSell_WorldUI_Ret` `0x00CF5BBE` or planner drop), added specialty filtering in `mods/coop/civ_editors.cpp` (`rivals_owns_vehicle_specialty()`, `1c3a1842`), spoofed both `civ+0x89 = 1` and `civ+0x8A = 0` (`kCivIsSmall`) in `h_SlotsLeft` / `civ_rivals.cpp` for `+3` `VehicleSlotsMax` parity, invalidated `g_bld_rekeyed` & `own_designs_invalidate_city()` on capture (`mods/coop/civ_guest.cpp`, `civ_own_designs.cpp`), and prioritized `!is_small -> is_coastal -> top building_slots` before specialty in `select_base_nation()` (`mods/coop/civ_rivals_logic.h`, `civ_rivals.cpp`) (`3ec3e930`).
+- Verification scope: New C++ unit tests in `tests/civ_rivals_tests.cpp` (`1c3a1842`, `3ec3e930`: `test_coastal_capital_and_air_unlock_guards`) and `tests/core_tests.cpp` (`bcf3f675`: `busy_model`) + `make test` + live SPORE-lab PASS (`out/lab/20261209-144554` `host_pause_civ`; `145728` `rivals_civ`, `rp_rivals_planners`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -40,3 +43,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from YouTube VOD `-xqGYWL9n-Q` and Civ cluster audit.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

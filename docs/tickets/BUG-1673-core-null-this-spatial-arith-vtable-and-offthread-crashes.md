@@ -30,7 +30,12 @@ Cluster A expansion of historical crash/null-deref patterns uncovered 5 unfixed 
 - Missing null guards before `thiscall`/`vcall`, unverified spatial offset subtraction, and missing `SK_CMD_OUTSIDE_FRAME` flag.
 
 ## Fix
-Pending.
+- Added null-`this` and dead-object guards before `social_mode()` / `a_RelGet` / `pack_member()` in `mods/coop/social.cpp` (`87a24c3f`).
+- Added `shot_target_listed()` (cached `in_image` + `game::listed(t)`) before spatial offset arithmetic (`target - kLoco`) in `mods/coop/squadron.cpp` (`d6efb74c`).
+- Added `vtable_ok()` readability checks on vtable pointers before `vcall<>` and null/readability guards in `tribe::members()` across `mods/coop/tribe.cpp`, `mods/coop/tribe_rivals.cpp` (`40ce8d97`), and `mods/coop/puppets.cpp` (`h_HoverFilter`, `385318f7`).
+- Changed `coop.designs` command registration in `mods/coop/designs.cpp` (`83de8e81`) from `0` to `SK_CMD_OUTSIDE_FRAME`, and fixed `ReadRegionScope` SEH TLS root cache reset in `sdk/include/sporekit_game.hpp` + `mods/coop/coop.cpp` (`67b50d7e`).
+- Switch: `fleet.shot_target_listed` (`mods/coop/squadron.cpp`, default on).
+- Verification scope: `make test` + live SPORE-lab PASS (`out/lab/20261209-143934` `chaos_tribe`, `creature`, `tribe_coop`; `144554` `unit`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -39,3 +44,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Cluster A historical crash-pattern expansion audit.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

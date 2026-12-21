@@ -35,7 +35,9 @@ Reproduce: `SPORE_DETECTOR=20 tools/lab.py run play_tribe --lane N`, then `tools
   them never matches the host's.
 
 ## Fix
-<!-- what changed and why; the switch to turn it off for tests (coop.fix <name>) -->
+- Added the `tribe_food` world-state sync row in `mods/coop/wsync.cpp` (`97006ffa`) so the host syncs NPC tribe food counts (`cGameBundleContainer+0x20C`) to guests.
+- Switch: `wsync.tribe_food` (later retired in 0.7.15 under BUG-1138).
+- Verification scope: live SPORE-lab OFF-twin FAIL (`out/lab/20261105-000612`) and ON PASS (`out/lab/20261105-000745`).
 
 ## Verification
 Lab: tribe_npc_food FAIL with `SPORE_FIX_OFF=wsync.tribe_food` out/lab/20261105-000612 (the guest stayed at 80

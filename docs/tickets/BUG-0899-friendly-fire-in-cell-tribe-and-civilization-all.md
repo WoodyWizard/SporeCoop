@@ -36,7 +36,9 @@ How players are kept from hurting each other today (read in the code, 2026-11-10
   model to follow).
 
 ## Fix
-<!-- what changed and why; the switch to turn it off for tests (coop.fix <name>) -->
+- Extended the `all.friendly_fire` session setting across Cell (`mods/coop/cell_logic.h`, `cellsync.cpp`, `cellsync_combat.cpp`, `cellsync_tiles.cpp`), Tribe (`mods/coop/tribe.cpp`), and Civ (`mods/coop/civ.cpp`, `civ_host.cpp`, `civ_logic.h`, `civ_shots.cpp`), plus `ChooseInputActionID` override in `data/symbols/overrides_dc04aee5.sym` (`75a6caea`, `b883f0fc`, `46dab65a`, `6f2eae1b`).
+- Switches: `cell.friendly_fire`, `tribe.friendly_fire`, `civ.friendly_fire`.
+- Verification scope: live SPORE-lab ON PASS (`out/lab/20261124-160551` `ff_cell`, `20261124-152417` `ff_tribe`, `20261124-155436` `ff_civ`) and OFF-twin FAIL (`out/lab/20261124-161419`).
 
 ## Verification
 PASS: out/lab/20261124-160551 (ff_cell), out/lab/20261124-152417 (ff_tribe), out/lab/20261124-155436 (ff_civ), all 0 faults.

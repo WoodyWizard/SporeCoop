@@ -33,7 +33,11 @@ related: BUG-1645, BUG-1646, BUG-1647, BUG-1667
 - `squadron.cpp:440` excludes `player_ufo()` from `h_FireTool` broadcast.
 
 ## Fix
-Pending.
+- Hooked `Simulator::cCombatant::TakeDamage` (`0x00BFCF10`, `h_CombatantDamage`) strictly in Space Stage in `mods/coop/spacecoop.cpp` to replicate player weapon damage to cities, buildings, turrets, animals, and citizens over `K_WORLD_COMBAT` (`99`, `WC_DAMAGE`), skipping UFOs and replayed cosmetic FX.
+- Wired `h_DestroyCity` (`0x00FFA7B0`) in `mods/coop/space_rivals.cpp` -> `spaceext::notify_city_destroyed()` (`WC_DESTROY_CITY`) for Gravitation Wave / lethal city destruction, and hooked `SporeCoop::cSimulatorSpaceGame_HandleMessage` (`0x0100B730`, `h_SpaceGameMsg`) in `mods/coop/spacecoop.cpp` for world-view colony sell (`0x035DA7E9`), demolish (`0x035EEE4D`), and City Hall repair/destroy (`0x03E7DE8F`/`0x03E7DE95`, `WC_COLONY_OP`).
+- Broadcast local player weapon/shield `h_FireTool` calls (`WC_PLAYER_FX`) in `mods/coop/squadron.cpp` and replayed cosmetic visuals on partner ship puppets via `Simulator::cToolManager::LoadTool` (`0x0104E350`) + `o_FireTool` under `g_replaying_player_fx`.
+- Switches: `space.world_combat` (`mods/coop/spacecoop.cpp`), `fleet.player_fx` (`mods/coop/squadron.cpp`), both default on.
+- Verification scope: `tests/validate_tests.cpp` manifest update (`699bcfcf`) + `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `space_coop`, `space_play`; `145728` `rivals_space`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -42,3 +46,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

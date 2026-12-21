@@ -31,7 +31,10 @@ Three major Civilization Guest combat & control bugs confirmed on YouTube VOD `-
 - Missing turret `hp` & `state` replication in `kTurretChunk`/`guest_building_hp`; `SetOrder` early-return & `encode_target` building-to-city fallback; `civ_shots.cpp` dropping `tkind == 2` beams.
 
 ## Fix
-Pending.
+- Added backward-compatible turret HP and ruin-state (`t+0x588+0x34 == 2`) tail to `kTurretChunk` in `mods/coop/civ.cpp` (`host_send_turrets()`, `guest_turrets()`), reconciling destroyed/repaired turrets immediately on Guests.
+- Cleared stale vehicle order queues via `SporeCoop::Vehicle_ClearOrders` (`0x00CAAAA0`) before `o_SetOrder` in `host_command()` and added building/hall/turret fallback matching in `resolve_target()` (`mods/coop/civ_host.cpp`).
+- Fixed `cCity` spatial target offset (`city + 0x120`) for `tkind == 2` preach/capture beams in `mods/coop/civ_shots.cpp` (`fire_observed()`, `guest_fire()`), sped up active conversion/buy sync to 0.35 s, and updated `+0x750` conversion meter directly in `mods/coop/civ_influence.cpp`.
+- Verification scope: `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `civ_coop`; `144554` `civ_build_refund`; `145728` `rivals_civ`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -40,3 +43,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from YouTube VOD `-xqGYWL9n-Q` and `SporeApp.exe` disassembly.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

@@ -32,7 +32,9 @@ citizen). A fix needs the host's action per citizen (a new field, a wire change 
 members' animation relay (docs/re/tribe.md) for city citizens.
 
 ## Fix
-<!-- what changed and why; the switch to turn it off for tests (coop.fix <name>) -->
+- Synced standing Civ city citizen gesture animations from host to guests in `mods/coop/civ_logic.h` and `mods/coop/worldobj.cpp` (`67bf489e`) and added unit tests in `tests/civ_tests.cpp`.
+- Switch: `civ.citizen_gesture`.
+- Verification scope: C++ unit tests (`tests/civ_tests.cpp`) + live SPORE-lab ON PASS (`out/lab/20261124-152417` `civ_citizen_trail`) and OFF-twin FAIL (`out/lab/20261124-161419` `civ_citizen_gesture_off`).
 
 ## Verification
 PASS: out/lab/20261124-152417 (civ_citizen_trail, 0 faults).

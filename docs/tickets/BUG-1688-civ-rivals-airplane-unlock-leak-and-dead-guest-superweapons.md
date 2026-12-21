@@ -33,7 +33,9 @@ Two critical Civilization Rivals unlock bugs verified by both YouTube VOD `-xqGY
 - `civ_rivals.cpp:556` populates `loco == 2` without checking `civ+0x298 >= 3`; `civ_host.cpp:1145` lacks air/sea eligibility checks; `civ_rivals.cpp` omits `RefreshUnlocks` on nation assignment/capture and never maps per-player `history` cards into `civ+0x484..+0x48F`.
 
 ## Fix
-Pending.
+- Gated Air vehicle design population (`loco == 2`) in `ensure_civ_vehicle_designs()`, `host_sync_guest_designs()`, and `guest_sync_own_species_and_designs()` (`mods/coop/civ_rivals.cpp`) plus `host_buy()` (`mods/coop/civ_host.cpp`) on `civ_air_unlocked_level(civ+0x298 >= 3)` (4+ cities) and coastal harbor check (`city_is_coastal()` / `harbor_pos_is_coastal()` in `mods/coop/civ_rivals_logic.h`).
+- Hooked `Civilization_RefreshUnlocks` (`h_CivRefreshUnlocks`) in `mods/coop/civ_rivals.cpp` to temporarily swap `cPlayer+0x10FC/+0x1100/+0x1104` to each player's own `history::player_card()` consequence cards, and called `RefreshUnlocks` on nation assignment, city capture (`on_city_captured()`), and Guest perspective sync (`apply_guest_perspective()`).
+- Verification scope: New C++ unit test `test_coastal_capital_and_air_unlock_guards()` in `tests/civ_rivals_tests.cpp` (`3ec3e930`) + `make test` + broad live SPORE-lab PASS (`out/lab/20261209-144554` `rivals_civ_spec_sw`; `145728` `rivals_civ`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -42,3 +44,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from YouTube VOD `-xqGYWL9n-Q` and `SporeApp.exe` disassembly.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

@@ -32,7 +32,10 @@ Seven verified Creature Stage Rivals bugs from YouTube VOD `-xqGYWL9n-Q`:
 - See exact locations in `history.cpp:590`, `creature_rivals.cpp:867, 1145, 1674`, `npc.cpp:1240, 1262`, `social.cpp:1450`, `world.cpp:1993, 3105`.
 
 ## Fix
-Pending.
+- Captured Guest `own_cell_card()` promptly in `kCell` and flushed immediately on `kCell` exit in `mods/coop/history.cpp` (`send_cell_card_if_changed()`, `83de8e81`).
+- Estimated unloaded distant herd HP from `cHerd+0x154` / `cSpeciesProfile+0x56C` (`CreatureLevelHealth`), evaluated starter-zone protection from Guest's own `brain_level`, registered Guest home species in `cSpeciesRelationshipManager` (stopping "Met another species" cutscenes), and closed 4/5 empty-nest extinctions (`wild_species_nests_empty()`) crediting the killing Guest in `mods/coop/creature_rivals.cpp` (`87a24c3f`).
+- Added Guest home-nestmate defense against wild predators (`mods/coop/creature_hp.cpp` `pack_defend()`, `385318f7`), anchored Guest packmates while Guest is in Editor/dead (`mods/coop/npc.cpp` `ai_target()`, `385318f7`), suppressed NPC walk-away during Guest social sessions (`mods/coop/social.cpp`, `87a24c3f`), and extended post-editor `deferred_tick()` settle window + UDP keepalive grace (`load_in_progress()`, `recent_share_out()`) for Creature -> Tribe evolution in `mods/coop/world.cpp` / `world.h` (`bcf3f675`).
+- Verification scope: New C++ unit assertions in `tests/creature_rivals_tests.cpp` (`87a24c3f`) + `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `creature`; `144554` `rivals_creature`, `dna_own`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -41,3 +44,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from YouTube VOD `-xqGYWL9n-Q` and Creature cluster audit.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

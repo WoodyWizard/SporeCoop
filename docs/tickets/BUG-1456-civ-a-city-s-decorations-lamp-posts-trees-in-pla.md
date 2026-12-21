@@ -38,7 +38,9 @@ Space only ("~ Civ cities run 0xBE6A50 too; the kind is Space only (no Civ detec
 A fix would extend the kind to stage Civ (and add a Civ detector row).
 
 ## Fix
-<!-- what changed and why; the switch to turn it off for tests (coop.fix <name>) -->
+- Extended `city_ornament` decoration sync (position and model variant) to Civilization stage in `mods/coop/worldobj.cpp`, `mods/coop/worldobj_corn.h`, and `mods/coop/census.cpp` (`9506ce24`), with unit tests in `tests/core_tests.cpp`.
+- Switch: `civ.city_ornament`.
+- Verification scope: C++ unit tests (`tests/core_tests.cpp`) + live SPORE-lab ON PASS (`out/lab/20261124-152417` `host_civ_ornament`) and OFF-twin FAIL (`out/lab/20261124-161419` `host_civ_ornament_off`).
 
 ## Verification
 PASS: out/lab/20261124-152417 (host_civ_ornament, 0 faults).

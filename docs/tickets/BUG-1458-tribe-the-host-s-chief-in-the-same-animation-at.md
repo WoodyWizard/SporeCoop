@@ -35,7 +35,9 @@ Not analysed. The phase of the tracks is right in the samples; the difference ma
 hand that holds the staff, or a blend / layer the track sync does not carry.
 
 ## Fix
-<!-- what changed and why; the switch to turn it off for tests (coop.fix <name>) -->
+- Synced Tribe member held-tool hand side and rebound hold modifiers onto the live main animation track across `mods/coop/tribe.cpp`, `mods/coop/tribe_anims.cpp`, `mods/coop/tribe_logic.h`, `mods/coop/tribe_debug.cpp`, and `mods/coop/fields.h` (`0fbe4926`), with unit tests in `tests/tribe_tests.cpp`.
+- Switch: `tribe.hand_side`.
+- Verification scope: C++ unit tests (`tests/tribe_tests.cpp`) + live SPORE-lab ON PASS (`out/lab/20261124-152417` `tribe_chief_hand`) and OFF-twin FAIL (`out/lab/20261124-161419` `tribe_chief_hand_off`).
 
 ## Verification
 PASS: out/lab/20261124-152417 (tribe_chief_hand, 0 faults).

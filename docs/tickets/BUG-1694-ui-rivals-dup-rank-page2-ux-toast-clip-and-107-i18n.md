@@ -34,7 +34,10 @@ Rivals scoreboard, F9 UX, toast rendering, and localization cluster verified on 
 - See exact locations above across `rivals*.{h,cpp}`, `coop_ui.cpp`, `vote.cpp`, `notify*.{h,cpp}`, `tooltip_wrap.h`, `civ_host.cpp`, and `i18n.h`.
 
 ## Fix
-Pending.
+- Prevented duplicate `#1` race ranks (`Race::rank1_claimed` in `mods/coop/rivals_logic.h`) and treated `kEdit -> kLoad -> Stage` returns in the same store world as non-reset in `mods/coop/rivals.cpp` (`c51d194c`).
+- Reordered active-stage Rivals UI so Draft, pending diplomacy offers, Race Progress (with Civ total-city display), and Player Diplomacy appear on Page 1 (`mods/coop/rivals.cpp`, `tools/tests/coop_rivals_core.py` updated in `5e8d584c`), replaced confusing red `"Hostility"` Neutral rows, widened buttons to 320 px, added safe pager clamping and stage-change Page 1 reset, and enabled whole-row hover tooltips for both Host and Guest (`mods/coop/coop_ui.cpp`, `mods/coop/rivals.h`, `c51d194c`).
+- Fixed Cell noun and `g_own_editor_dna_before` DNA cost reporting in `mods/coop/vote.cpp` (`bcf3f675`), implemented word-boundary `fit_ellipsis()` (`mods/coop/tooltip_wrap.h`), 3-line adaptive stall-safe toasts using `real_area()` (`mods/coop/notify.cpp`, `notify_text.h`), and localized 100+ strings across all 5 languages (`mods/coop/i18n.h`, `mods/coop/civ_rivals_logic.h` `format_civ_npc_label_loc()`, `mods/coop/settings.cpp`, `mods/coop/session_glue.cpp`, `1c3a1842` & `c51d194c`).
+- Verification scope: New C++ unit tests in `tests/rivals_tests.cpp` (rank non-recycling, 5-language key checks), `tests/text_tests.cpp` (`test_v087_toast_and_ellipsis`), and `tests/civ_rivals_tests.cpp` (RU NPC labels) + `make test` + live SPORE-lab PASS (`out/lab/20261209-144554` `ui_tooltips`, `ui_privacy_i18n`; `150122` `rivals_core`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -43,3 +46,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from YouTube VOD `-xqGYWL9n-Q` and VOD Cluster Expander 2 full audit.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

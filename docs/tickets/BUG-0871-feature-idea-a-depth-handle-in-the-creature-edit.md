@@ -51,7 +51,13 @@ twin is mirrored, Undo restores it, reopen keeps it; a partner receives the crea
 ## History
 - 2026-11-10: opened from the fork review for the 0.7.13 plan (feature idea, fork evidence only).
 
+## Fix
+- Implemented the Creature Editor depth handle along part skin normal with Undo/Redo support and verified `dc04aee5` symbols in `mods/coop/editor_depth.cpp`, `mods/coop/editor_depth.h`, and `mods/coop/editor_depth_logic.h` (`0bd1ccc0`, `46dab65a`, `6f2eae1b`, `a006bdcd`).
+- Switches: `editor.depth`, `editor.depth_cube`.
+- Verification scope: live SPORE-lab ON PASS & OFF-twin FAIL (`out/lab/20261124-161413`).
+
 ## Verification
 PASS: out/lab/20261124-161413 (editor_depth, 0 faults: handle shown on eligible part, hidden on vertebra, real mouse drag along skin normal, Undo restores, Done saves cleanly).
 FAIL: out/lab/20261124-161419 (editor_depth_off: visible=0, along=0.0000).
 - 2026-11-24: released in 0.7.99.
+- 2026-12-20: backfilled commit-verified ## Fix section (BUG-2003).

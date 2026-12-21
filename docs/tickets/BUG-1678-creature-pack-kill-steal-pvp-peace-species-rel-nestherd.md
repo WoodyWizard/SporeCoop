@@ -30,7 +30,10 @@ Five Creature Stage ownership bugs found across `SporeApp.exe` and `mods/coop/`:
 - Missing `actor::Scope` / kill redirection for Guest-owned pack attackers in `TakeDamage`; `attacker == av` guard in `npc.cpp:4630`; early `if (r)` return in `creature_hp.cpp:301`; fallthrough to Host's table in `override_relationship`; missing return-address split in `h_NestHerdFor`.
 
 ## Fix
-Pending.
+- Redirected Guest pack-member lethal hits on wild NPCs inside `actor::Scope` (`g_in_pack_kill_credit`) in `mods/coop/npc.cpp` (`damage_filter()`) so kill DNA, Predator trait progress, and species extinction credit go to the owning Guest, and enforced Creature Rivals pack/family-vs-pack/family peace even when `attacker != av` (`385318f7`).
+- Evaluated Creature Rivals `CreatureSocialMode` before `if (r)` in `h_IsPlayerSpecies` (`mods/coop/creature_hp.cpp`, `385318f7`).
+- Returned wild archetype baseline (`tun+0x390` / `kRelNeutral`) instead of falling through to Host's native table for unencountered Guests in `override_relationship()`, and split `h_NestHerdFor` by return address (`DramaManager_Update`, `BT_MatingCallTick`, `BT_MateTick`) so mate callers always get Guest's rival nest during pending migration in `mods/coop/creature_rivals.cpp` (`87a24c3f`).
+- Verification scope: `make test` + broad live SPORE-lab PASS (`out/lab/20261209-144554` `rivals_creature`, `guest_befriend_creature`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -39,3 +42,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Cluster B and C Creature ownership expansion audits.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

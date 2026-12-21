@@ -29,7 +29,11 @@ related: BUG-1630, BUG-1631, BUG-1632, BUG-1653
 - Missing hostile/FF-attacker exclusion in proximity revive, missing `g_downed` / `revive::down()` gates on mating/editor/abilities/evolve, and missing `kScenario` / `kTribe` stage checks.
 
 ## Fix
-Pending.
+- Excluded War enemies and recent FF/PvP attackers from proximity auto-revive in Cell (`can_partner_revive()`, `g_recent_ff_attacker`, `note_ff_attacker()` in `mods/coop/cell_logic.h`, `cellsync.cpp`, `cellsync_combat.cpp`, `f5fb69af`) and Creature (`helper_allowed()`, `kHostileBlockS = 15.0`, `revive::note_pvp_damage()` in `mods/coop/revive_logic.h`, `revive.cpp`, `npc.cpp`, `385318f7`).
+- Blocked Mating Call, mate contact, Editor entry, stage advance, `ExecuteInteraction` (non-push/non-incoming-poison), abilities, pickup/throw, egg eating, and social actions while Knocked Out in `cellsync.cpp` (`h_CellMatingCall`, `h_CellMateMeeting`, `h_CellOpenEditor`, `h_CellEndTrigger`), `cellsync_combat.cpp` (`ko_blocks_exec_inter()`), `vote.cpp` (`h_Submit`, `h_CellToCreature`, `h_CellStageEnd`, `bcf3f675`), `player_rules.cpp`, `nest.cpp`, `guest_mating.cpp`, and `social.cpp`.
+- Extended `partner_pass_tick()` (`mods/coop/puppets.cpp`) to `modes::kScenario` and `stun_stage_ok()` (`mods/coop/player_rules.cpp`) to `kScenario` and `kTribe` (`385318f7`).
+- Switch: `cell.ko_revive_filter` (`mods/coop/cellsync.cpp`, default on).
+- Verification scope: New C++ unit tests in `tests/cell_tests.cpp` (`f5fb69af`) and `tests/revive_tests.cpp` (`87a24c3f`) + `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `creature`; `144554` `cell_coop`; `150122` `rivals_cell`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -38,3 +42,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from YouTube VOD `-xqGYWL9n-Q` and Cluster C / VOD Cluster 1 audits.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).

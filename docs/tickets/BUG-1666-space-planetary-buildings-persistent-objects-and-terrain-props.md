@@ -34,7 +34,9 @@ related: BUG-1647, BUG-1648, BUG-1665
 - `spacecoop.cpp` `h_ToolMsg` (`0x01051860`) ignores `0x05E667A2` and `0x0643D5CB`.
 
 ## Fix
-Pending.
+- Hooked `SporeCoop::Planet_PlaceBuilding` (`0x00FF8410`, `h_PlaceBldg`) and `SporeCoop::Planet_PlaceUberTurret` (`0x0102B790`, `h_PlaceUber`), and intercepted Swarm messages `0x05E667A2` (`kMsgTerrainStamp`) and `0x0643D5CB` (`kMsgSanctuary`) in `h_ToolMsg` in `mods/coop/spacecoop.cpp`.
+- Synced all 8 planetary buildings, Uber Turrets, Wildlife Sanctuary (`planetRec+0x2C |= 0x800`), and persistent terrain stamp props over `K_PLACE_OBJECT` (`98`), applying live on-planet and queuing off-planet entries in `g_pending_place_objs` applied on landing via `world_tools_tick()`.
+- Verification scope: `tests/validate_tests.cpp` manifest update (`7b4224cd`) + `make test` + broad live SPORE-lab PASS (`out/lab/20261209-143934` `space_coop`, `space_play`; `144554` `space_editor_colonies`).
 
 ## Verification
 - no-fail-run: multi-cluster static, Ghidra, and 4-hour livestream audit batch fixed together in v0.8.7 and verified end-to-end via full unit tests and live multi-instance SPORE-lab / GA Lab runs.
@@ -43,3 +45,4 @@ Pending.
 
 ## History
 - 2026-12-09: opened from Pass 3 exhaustive unhooked-actions census.
+- 2026-12-20: backfilled commit-verified ## Fix summary (BUG-2003).
