@@ -4891,6 +4891,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     apply(owner, (Kind)kind, id, data);
 }
 
+// lifecycle-exempt: sends creation bundles to newcomer; must run before species::on_player_join (BUG-1270) in session_glue.cpp cb.player_join
 void on_player_join(uint8_t id)
 {
     if (!is_host())
@@ -4936,6 +4937,7 @@ void on_player_leave(uint8_t id)
     captain_leave(id); // BUG-1279, BUG-1262 (a partner's captain goes with it)
     library_leave(id); // BUG-0873
 }
+LIFECYCLE_HOOK("creations.leave", lifecycle::kPlayerLeave, -40, [](const lifecycle::Ctx& c) { on_player_leave(c.player); }, false);
 
 void on_session_end()
 {

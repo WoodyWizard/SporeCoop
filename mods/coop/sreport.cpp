@@ -15,6 +15,7 @@
 
 #include "fixes.h"
 #include "i18n.h"
+#include "lifecycle.h"
 #include "net/protocol.h"
 #include "net/sreport.h"
 #include "net/utf8.h"
@@ -728,7 +729,9 @@ void on_player_leave(uint8_t id)
     if (g_round && !g_writing)
         g_round->on_leave(id);
 }
+LIFECYCLE_HOOK("sreport.leave", lifecycle::kPlayerLeave, -70, [](const lifecycle::Ctx& c) { on_player_leave(c.player); }, false);
 
+// lifecycle-exempt: called by sreport::on_session_end() and session_glue.cpp cb.disconnected
 void on_disconnect()
 {
     if (g_gs != GState::Idle && g_gs != GState::Done) {
@@ -744,6 +747,7 @@ void on_disconnect()
 // state only, no sends). The guest's question or upload ends as on a disconnect; the host's round is dropped unless
 // its zip is being written (the write job owns it), and g_session_epoch increments so any in-flight WriteJob cannot
 // pollute the next session's UI or chat.
+// lifecycle-exempt: gated by core.session_state_end (BUG-0770) in session_glue.cpp core_state_end()
 void on_session_end()
 {
     g_session_epoch++;

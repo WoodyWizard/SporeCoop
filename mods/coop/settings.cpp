@@ -245,6 +245,7 @@ void on_player_join(uint8_t id)
     C.sess->send_reliable_to(id, net::MSG_SETTINGS, w);
     g_msgs_out++;
 }
+LIFECYCLE_HOOK("settings.join", lifecycle::kPlayerJoin, -80, [](const lifecycle::Ctx& c) { on_player_join(c.player); }, false);
 
 void on_message(uint8_t type, uint8_t from, net::Reader& r)
 {
@@ -286,6 +287,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     g_host_started = st;
 }
 
+// lifecycle-exempt: gated by core.session_state_end (BUG-0770) in session_glue.cpp core_state_end and cb.disconnected
 void on_disconnect()
 {
     if (g_have_host)

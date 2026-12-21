@@ -934,6 +934,12 @@ void end_session(EndPath path, bool cell)
     c.flags = cell ? lifecycle::kCellToo : 0;
     lifecycle::fanout().state_resets = g_lifecycle_fix; // BUG-1055: every SESSION_STATE (mod state only)
     lifecycle::fire(c, true);
+    if (g_lifecycle_fix) {
+        const std::string& rem = lifecycle::left(lifecycle::kSession);
+        if (!rem.empty())
+            H->log(M, SK_WARN, "lifecycle: residual session state after reset (%s): %s (BUG-1998)", end_why(c.path),
+                   rem.c_str());
+    }
 }
 
 // BUG-0204: the host name lookup of a join runs on a thread that holds a reference to coop.dll,
@@ -1074,26 +1080,27 @@ void setup_callbacks()
     };
     g_sess.cb.player_join = [](const net::PlayerInfo& p) {
         support::on_player_join(p);
-        settings::on_player_join(p.id); // F3: the host's session settings first
         store::on_player_join(p.id);    // E1: a stored name under a new key: the host is told
-        pfind::on_player_join(p.id);    // F2: the host gives the newcomer a colour, everybody gets the table
         shared::on_player_join(g_sess.role());
         g_wstate.world_announced = 0; // BUG-0933: the newcomer's WELCOME may have named no world (the host in an editor)
         host_busy_join(p.id); // C3 (BUG-1142): the host's busy state as last told
-        wsync::on_player_join();
         creations::on_player_join(p.id);
         adventure::send_invite_to(p.id);
         species::on_player_join(p.id); // WP-0 (BUG-1270): after the creations (the rows name their creatures)
-        npc::on_player_leave(p.id); // a newcomer under a reused id knows no NPCs yet (BUG-0125)
         if (g_player_forget_fix && p.id != g_sess.my_id())
             player_life::forget_all(p.id); // BUG-0422: nothing of an earlier player of this id
         if (g_role_fix && p.id != g_sess.my_id()) {
             g_lobby.erase_role(p.id); // BUG-1989: fresh slot before binding the incoming player's stable key
             g_role_tracker.on_join(p.id, g_sess.player_key(p.id));
         }
-        // BUG-1533: the hooks of kPlayerJoin (own_progress), after the forget of an earlier player of this id
-        if (!lifecycle::fire_player(g_fix_player_events, lifecycle::kPlayerJoin, p.id))
-            own_progress::on_player_join(p.id); // (switch off: the hand call of 0.7.16.1, its old place was after store's)
+        // BUG-1533 / BUG-1998: kPlayerJoin LIFECYCLE_HOOK fan-out (settings, pfind, wsync, npc, own_progress, ...)
+        if (!lifecycle::fire_player(g_fix_player_events, lifecycle::kPlayerJoin, p.id)) {
+            settings::on_player_join(p.id);
+            pfind::on_player_join(p.id);
+            wsync::on_player_join();
+            npc::on_player_leave(p.id);
+            own_progress::on_player_join(p.id);
+        }
         g_dna_sent = -1; // resend the DNA total to the newcomer
         g_dna_sent_to.erase(p.id); // WP-D: its own total too
         auto old = g_remotes.find(p.id);
@@ -1713,19 +1720,20 @@ void setup_callbacks()
         trace::line("session", "player %u '%s' left: %s", id, g_remotes.count(id) ? g_remotes[id].name.c_str() : "?",
                     reason == 1 ? "timed out (no packets)" : "left or replaced by its rejoin");
         support::on_player_leave(id, reason); // its link statistics (diag_stats.cpp)
-        sreport::on_player_leave(id);         // BUG-0767: its report will not come
         if (g_role_fix)
             g_lobby.erase_role(id); // ids are reused: the next newcomer starts with no role (BUG-0064)
-        shared::on_player_leave(id);
-        creations::on_player_leave(id); // BUG-0076: the next player of this id is not shown as this one
-        npc::on_player_leave(id);       // BUG-0125
-        views::forget(id);              // BUG-0280
-        pfind::on_player_leave(id);     // F2: its colour is free again
+        views::forget(id);          // BUG-0280
         if (g_player_forget_fix)
             player_life::forget_all(id); // BUG-0422: every module's state of this id (player_life.h)
-        // BUG-1533: the hooks of kPlayerLeave (own_progress, revive), for every leaver (also one without a Remote)
+        // BUG-1533 / BUG-1998: kPlayerLeave LIFECYCLE_HOOK fan-out (sreport, pfind, shared, creations, npc, own_progress, cellsync, revive, ...)
         if (!lifecycle::fire_player(g_fix_player_events, lifecycle::kPlayerLeave, id)) {
-            own_progress::on_player_leave(id); // (switch off: the hand calls of 0.7.16.1)
+            sreport::on_player_leave(id);
+            shared::on_player_leave(id);
+            creations::on_player_leave(id);
+            npc::on_player_leave(id);
+            pfind::on_player_leave(id);
+            own_progress::on_player_leave(id);
+            cellsync::on_player_leave(id);
             revive::on_player_leave(id);
         }
         g_give_pick = net::give_pick_after_leave(g_give_pick, id, g_give_pick_reset_fix); // BUG-0234
@@ -1737,7 +1745,6 @@ void setup_callbacks()
         feed_kind(it->second.name + i18n::tr(" left", " вышел"), "leave");
         chat_log("* " + it->second.name + i18n::tr(" left", " вышел"));
         g_lobby.dirty = true;
-        cellsync::on_player_leave(id);
         despawn(it->second);
         g_remotes.erase(it);
     };

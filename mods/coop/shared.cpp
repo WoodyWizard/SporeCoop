@@ -337,6 +337,7 @@ void init(const SkHost* host, SkMod* mod)
     M = mod;
 }
 
+// lifecycle-exempt: internal helper called only by shared::on_player_join
 void on_session_change()
 {
     for (auto& r : g_res) {
@@ -345,6 +346,7 @@ void on_session_change()
     }
 }
 
+// lifecycle-exempt: takes net::Role (shared.cpp holds no Session*); also invoked by coop_cmds.cpp joinsim test
 void on_player_join(net::Role role)
 {
     if (net::reset_on_join(role == net::Role::Host, g_join_keep_fix))
@@ -397,6 +399,7 @@ void on_player_leave(uint8_t id)
     for (auto& r : g_res)
         r.acked.erase(id); // the id is given to the next newcomer, whose sequence starts at 1
 }
+LIFECYCLE_HOOK("shared.leave", lifecycle::kPlayerLeave, -50, [](const lifecycle::Ctx& c) { on_player_leave(c.player); }, false);
 
 void tick(net::Session& s, uint32_t mode, double now, bool elsewhere)
 {

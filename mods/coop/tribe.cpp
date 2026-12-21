@@ -851,13 +851,11 @@ static void undo_bm_ui_stash(void* ui, uintptr_t)
 LIFECYCLE_STATE(
     "tribe.rivals_abilities_state", lifecycle::kSession | lifecycle::kWorld, nullptr,
     [] {
+        // BUG-1998: LIFECYCLE_STATE resets must stay pure mod state (no game calls; may run inside g_sess.update()
+        // or after world teardown). Live trap proxies are destroyed in on_session_end() (needs_game = true, order -50).
         g_social_snaps.clear();
         g_live_together_soc_ss = nullptr;
         g_trap_owners.clear();
-        for (const auto& ref : g_guest_trap_proxies) {
-            if (game::mode_id() == modes::kTribe && game::alive(ref))
-                game::destroy_instance(ref.p); // BUG-1778 (TRIBE-18): destroy live trap proxies on reset
-        }
         g_guest_trap_proxies.clear();
         g_recent_fireworks.clear();
         g_recent_gift_drops.clear();
@@ -7999,7 +7997,7 @@ static StashedEpic g_epic_stash;
 static StashedEpic g_epic_restore_pending;
 static bool g_epic_restore_queued = false;
 LIFECYCLE_STATE(
-    "tribe.epic_stash", lifecycle::kSession, nullptr,
+    "tribe.epic_stash", lifecycle::kSession | lifecycle::kWorld, nullptr,
     [] {
         g_epic_stash = StashedEpic{};
         g_epic_restore_pending = StashedEpic{};
@@ -9665,9 +9663,6 @@ static void forget_world_tables()
     g_epic_max_hp = 0.0f;
     g_epic_last_hp = 0.0f;
     g_epic_last_hitter = 0xFF;
-    g_epic_stash = StashedEpic{}; // BUG-1858
-    g_epic_restore_pending = StashedEpic{}; // BUG-1864
-    g_epic_restore_queued = false;
     if (g_fix_epic_herd)
         g_epic_next = 0; // BUG-0067: the first epic of the next session comes after 8 minutes again
 }
@@ -9775,21 +9770,21 @@ void before_save()
 
 void on_session_end()
 {
-    ff_clear_orders(); // BUG-0899
     tribe_social_clear(true); // BUG-1561
-    g_cons_cd.clear();        // BUG-1564
-    g_guest_cons_cd.clear();  // BUG-1564
     took_clear(); // BUG-1522
     g_test_gone.clear();
     g_away_pending.clear(); // BUG-1492
     g_held.clear(); // BUG-0693
-    g_hold_seen.clear(); // BUG-0906
+    // BUG-1778 / BUG-1998: destroy live trap proxies while the world still exists (never inside LIFECYCLE_STATE).
+    for (const auto& ref : g_guest_trap_proxies) {
+        if (game::mode_id() == modes::kTribe && game::alive(ref))
+            game::destroy_instance(ref.p);
+    }
+    g_guest_trap_proxies.clear();
     for (auto& [c, d] : g_detached) // BUG-0667 / BUG-1995: restore only while both citizen and tribe live
         if (game::alive(d.citizen) && game::alive(d.tribe))
             restore_body_tribe(d.citizen.p, d.tribe.p);
     g_detached.clear();
-    g_bt_frozen.clear();
-    g_bt_freeze_at.clear();
     g_bt_local.clear(); // (g_left_tribe stays until the world goes: its citizens are torn down later)
     theme_session_end(); // BUG-0568, BUG-1496: the relay's slots stop here
     party_forget(); // BUG-0646
@@ -9815,8 +9810,6 @@ LIFECYCLE_HOOK("tribe.session", lifecycle::kSessionEnd, -50, [](const lifecycle:
 // on_session_end, whose restoring clear would touch the old world if the order ever changed)
 void on_world_change()
 {
-    g_cons_cd.clear();        // BUG-1564
-    g_guest_cons_cd.clear();  // BUG-1564
     took_clear(); // BUG-1522: the taken members' tribes are freed with the world
     g_test_gone.clear();
     g_away_pending.clear(); // BUG-1492 (a conquest of the old world)

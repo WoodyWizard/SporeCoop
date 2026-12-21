@@ -1710,6 +1710,35 @@ int main()
         ls.reset(true);
         CHECK(ls.players.empty() && ls.role_of(3) == 0);
     }
+    // BUG-1998: lifecycle::residual() reports any state left non-empty after a reset and passes clean once cleared.
+    {
+        static size_t s_leaked = 0;
+        static bool s_auto_clear = false;
+        static lifecycle::Reg s_probe_reg("test.residual_probe", lifecycle::kSession, nullptr,
+                                          [] {
+                                              if (s_auto_clear)
+                                                  s_leaked = 0;
+                                          },
+                                          []() -> size_t { return s_leaked; });
+        (void)s_probe_reg;
+        s_leaked = 3;
+        s_auto_clear = false;
+        lifecycle::reset(lifecycle::kSession, true);
+        auto res1 = lifecycle::residual(lifecycle::kSession);
+        bool saw = false;
+        for (const auto& r : res1)
+            if (!strcmp(r.name, "test.residual_probe") && r.count == 3)
+                saw = true;
+        CHECK(saw);
+        s_auto_clear = true;
+        lifecycle::reset(lifecycle::kSession, true);
+        auto res2 = lifecycle::residual(lifecycle::kSession);
+        bool still = false;
+        for (const auto& r : res2)
+            if (!strcmp(r.name, "test.residual_probe"))
+                still = true;
+        CHECK(!still);
+    }
     if (g_fail) {
         printf("core_tests: %d FAILED\n", g_fail);
         return 1;

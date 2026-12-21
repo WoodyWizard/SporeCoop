@@ -159,6 +159,7 @@ bool request_color(int idx, std::string* why)
     return true;
 }
 
+// lifecycle-exempt: session start has no lifecycle::Event (host-only color pick called from session_glue.cpp do_host)
 void on_session_start()
 {
     g_tab = findx::Colors();
@@ -192,6 +193,14 @@ void on_player_leave(uint8_t id)
     changed();
     broadcast();
 }
+LIFECYCLE_HOOK("pfind.player", lifecycle::kPlayerJoin | lifecycle::kPlayerLeave, -60,
+               [](const lifecycle::Ctx& c) {
+                   if (c.event == lifecycle::kPlayerJoin)
+                       on_player_join(c.player);
+                   else
+                       on_player_leave(c.player);
+               },
+               false);
 
 void on_connected()
 {

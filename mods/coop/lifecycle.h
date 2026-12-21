@@ -87,6 +87,26 @@ inline void reset(Scope s, bool on)
 
 inline const std::string& left(Scope s) { return state().left[slot(s)]; }
 
+// BUG-1998: structured post-reset residual state inspection so callers and tests can verify every registered
+// state owner released its entries cleanly after kSession / kWorld reset.
+struct Residual {
+    const char* name = "";
+    size_t count = 0;
+};
+
+inline std::vector<Residual> residual(Scope s)
+{
+    std::vector<Residual> out;
+    for (auto& e : table()) {
+        if (!(e.scope & s))
+            continue;
+        size_t n = e.held();
+        if (n)
+            out.push_back({e.name, n});
+    }
+    return out;
+}
+
 // ---- D2 of docs/plan-0.7.15.md (audit TST-4): the warm-reset fingerprint ----
 // Every entry reports a small digest of its state (its own digest(), else what held() counts; 0 = holds nothing).
 // fingerprint() lists "<name> <digest hex>\n" for every entry whose digest is not 0 (registration order: the link

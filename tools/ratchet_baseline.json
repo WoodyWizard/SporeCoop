@@ -37,27 +37,5 @@
   }
  },
  "call_guard": {},
- "lifecycle": {
-  "cellsync::on_player_leave": 1,
-  "creations::on_player_join": 1,
-  "creations::on_player_leave": 1,
-  "npc::on_player_leave": 1,
-  "pfind::on_player_join": 1,
-  "pfind::on_player_leave": 1,
-  "pfind::on_session_start": 1,
-  "settings::on_disconnect": 1,
-  "settings::on_player_join": 1,
-  "shared::on_player_join": 1,
-  "shared::on_player_leave": 1,
-  "shared::on_session_change": 1,
-  "sreport::on_disconnect": 1,
-  "sreport::on_player_leave": 1,
-  "sreport::on_session_end": 1,
-  "support::on_disconnected": 1,
-  "support::on_player_join": 1,
-  "support::on_player_leave": 1,
-  "support::on_session_end": 1,
-  "support::on_session_start": 1,
-  "wsync::on_player_join": 1
- }
+ "lifecycle": {}
 }

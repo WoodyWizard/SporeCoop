@@ -1330,6 +1330,7 @@ void on_player_leave(int id)
     }
     g_puppet_seen.erase(id);
 }
+LIFECYCLE_HOOK("cellsync.leave", lifecycle::kPlayerLeave, 5, [](const lifecycle::Ctx& c) { on_player_leave((int)c.player); }, false);
 
 void on_warm_resume_host(uint8_t peer)
 {

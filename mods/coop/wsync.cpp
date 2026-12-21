@@ -1672,6 +1672,7 @@ LIFECYCLE_HOOK("wsync.session", lifecycle::kSessionEnd, -13, [](const lifecycle:
 LIFECYCLE_HOOK("wsync.world", lifecycle::kWorldChange, 0, [](const lifecycle::Ctx&) { reset_world_state(); }, true); // BUG-1748
 
 void on_player_join() { g_force = true; }
+LIFECYCLE_HOOK("wsync.join", lifecycle::kPlayerJoin, -40, [](const lifecycle::Ctx&) { on_player_join(); }, false);
 
 bool owns_time_of_day()
 {

@@ -5337,6 +5337,8 @@ void on_player_leave(uint8_t id)
         g_ai_partner_has_pos[id] = false;
     release_player_pack(id); // BUG-1256: release this player's recruited pack members
 }
+LIFECYCLE_HOOK("npc.player", lifecycle::kPlayerJoin | lifecycle::kPlayerLeave, -30,
+               [](const lifecycle::Ctx& c) { on_player_leave(c.player); }, false);
 
 void on_session_end()
 {

@@ -737,6 +737,7 @@ static bool g_peer_names_fix = true;
 COOP_FIX("diag.peer_names_reset", "BUG-1519", g_peer_names_fix,
          "diag: the support summary of a second session lists its players (the first session's names are forgotten)");
 
+// lifecycle-exempt: session start has no lifecycle::Event; called by session_glue.cpp cb.connected and do_host
 void on_session_start()
 {
     g_had_session = true;
@@ -770,6 +771,7 @@ void on_connected()
             }
 }
 
+// lifecycle-exempt: takes PlayerInfo (name + version string) for support summary; called by session_glue.cpp cb.player_join
 void on_player_join(const net::PlayerInfo& pi)
 {
     const std::string& name = pi.name;
@@ -786,6 +788,7 @@ void on_player_join(const net::PlayerInfo& pi)
     }
 }
 
+// lifecycle-exempt: takes leave reason (timeout vs goodbye) for link diagnostics; called by session_glue.cpp cb.player_leave
 void on_player_leave(uint8_t id, uint8_t reason)
 {
     auto it = g_net.find(id);
@@ -799,6 +802,7 @@ void on_player_leave(uint8_t id, uint8_t reason)
     g_net.erase(id);
 }
 
+// lifecycle-exempt: takes redacted disconnect reason string; diagnostics logger called by session_glue.cpp cb.disconnected
 void on_disconnected(const std::string& why)
 {
     auto it = g_net.find(0);
@@ -807,6 +811,7 @@ void on_disconnected(const std::string& why)
           it != g_net.end() ? it->second.max_loss : 0.0);
 }
 
+// lifecycle-exempt: already registered in session_glue.cpp as LIFECYCLE_HOOK("support.session", kSessionEnd, -99) with end_why(c.path)
 void on_session_end(const char* why)
 {
     if (g_session_t0 < 0)
