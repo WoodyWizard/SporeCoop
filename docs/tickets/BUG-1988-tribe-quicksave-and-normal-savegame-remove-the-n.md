@@ -8,7 +8,7 @@ reported: 2026-12-20
 source: Discord #general (2026-12-20)
 role: host
 versions: 0.8.9
-fixed_in: unreleased
+fixed_in: 0.8.9.1
 branch: main
 commits: aa0b934b
 tests: tribe_epic, tribe_editor_world, make test
@@ -37,3 +37,4 @@ In Tribe Stage, pressing quicksave (Ctrl+S) or saving the game deletes the nearb
 ## History
 - 2026-12-20: opened from Discord #general report.
 - 2026-12-20: fixed in `aa0b934b` and verified with live `SPORE-lab` runs (`out/lab/20261220-182623`, `out/lab/20261220-182758`).
+- 2026-12-20: released in 0.8.9.1.

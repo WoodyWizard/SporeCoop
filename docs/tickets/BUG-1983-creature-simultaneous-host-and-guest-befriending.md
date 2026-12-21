@@ -8,7 +8,7 @@ reported: 2026-12-20
 source: Discord #general (2026-12-20)
 role: host, guest
 versions: 0.8.9
-fixed_in: unreleased
+fixed_in: 0.8.9.1
 branch: main
 commits: aa0b934b
 tests: guest_befriend_creature, puppet_after_social, make test
@@ -38,3 +38,4 @@ The `BUG-1843` guard inside `h_Post` (`mods/coop/social.cpp`) called `BT_ClearSt
 ## History
 - 2026-12-20: opened from Discord #general report and GOG 2024 disassembly.
 - 2026-12-20: fixed in `aa0b934b` and verified with `make test` and live `SPORE-lab` runs (`out/lab/20261220-181848`).
+- 2026-12-20: released in 0.8.9.1.

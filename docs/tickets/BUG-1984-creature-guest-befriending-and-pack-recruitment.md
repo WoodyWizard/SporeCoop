@@ -8,7 +8,7 @@ reported: 2026-12-20
 source: Discord #general (2026-12-20)
 role: guest
 versions: 0.8.9
-fixed_in: unreleased
+fixed_in: 0.8.9.1
 branch: main
 commits: aa0b934b
 tests: tests/npc_tests.cpp, guest_befriend_creature, guest_pack_recruit, make test
@@ -42,3 +42,4 @@ Multiple timing and state races in `mods/coop/social.cpp` and `mods/coop/social_
 ## History
 - 2026-12-20: opened from Discord #general report.
 - 2026-12-20: fixed in `aa0b934b` and verified with unit tests and live `SPORE-lab` runs (`out/lab/20261220-181848`).
+- 2026-12-20: released in 0.8.9.1.
