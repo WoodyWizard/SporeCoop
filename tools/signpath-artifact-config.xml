@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- SignPath Artifact Configuration for SporeCoop (project slug: SporeCoop, config slug: default).
+<!-- SignPath Artifact Configuration for SporeCoop (project slug: SporeCoop, config slug: initial).
      GitHub Actions actions/upload-artifact wraps out/dist/unsigned/ in a ZIP archive containing
      these exact 4 stripped Windows PE binaries at the archive root. -->
 <artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1"

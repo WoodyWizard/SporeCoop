@@ -133,7 +133,7 @@ Free code signing is provided by [SignPath.io](https://signpath.io/), certificat
 
 How `.github/workflows/build.yml` signs every shipped PE binary:
 1. The `build` job compiles the binaries, runs `make test` and `tools/package.sh`, and uploads the exact 4 stripped Windows PE binaries (`SporeCoopSetup.exe`, `steam_api.sporekit.dll`, `sporekit.dll`, `coop.dll`) as the `sporecoop-unsigned` GitHub Actions artifact.
-2. SignPath verifies origin via the GitHub.com Trusted Build System and signs all 4 PE binaries inside that ZIP artifact using [`tools/signpath-artifact-config.xml`](../tools/signpath-artifact-config.xml) (project slug `SporeCoop`, artifact configuration slug `default`).
+2. SignPath verifies origin via the GitHub.com Trusted Build System and signs all 4 PE binaries inside that ZIP artifact using [`tools/signpath-artifact-config.xml`](../tools/signpath-artifact-config.xml) (project slug `SporeCoop`, artifact configuration slug `initial`).
 3. `tools/repack_signed.sh` verifies that every returned binary carries a valid PE Authenticode Security Directory and intact `VERSIONINFO`, then repacks `SporeCoop-<ver>.pack` and `SporeCoop-<ver>.zip` so both the standalone setup, the manual zip, and the updater pack ship signed binaries.
 4. `SHA256SUMS.txt` and `actions/attest-build-provenance` are computed over the final signed artifacts.
 
