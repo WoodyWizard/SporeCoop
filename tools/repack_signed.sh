@@ -13,8 +13,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SIGNED="${1:?usage: repack_signed.sh <signed_dir> <dist_dir>}"
-DIST="${2:?usage: repack_signed.sh <signed_dir> <dist_dir>}"
+SIGNED="$(cd "${1:?usage: repack_signed.sh <signed_dir> <dist_dir>}" && pwd)"
+DIST="$(cd "${2:?usage: repack_signed.sh <signed_dir> <dist_dir>}" && pwd)"
 VER="$(grep -oP 'define COOP_VERSION "\K[^"]+' "$ROOT/mods/coop/coop.cpp")"
 
 ZIP="$DIST/SporeCoop-$VER.zip"
