@@ -172,11 +172,30 @@ static bool request_once(const std::string& url, bool follow, std::vector<uint8_
                                 &status, &len, WINHTTP_NO_HEADER_INDEX);
             if (status >= 500 || status == 429) {
                 at_.transient = true;
-                DWORD ra = 0;
-                len = sizeof ra;
-                if (WinHttpQueryHeaders(r, WINHTTP_QUERY_RETRY_AFTER | WINHTTP_QUERY_FLAG_NUMBER,
-                                        WINHTTP_HEADER_NAME_BY_INDEX, &ra, &len, WINHTTP_NO_HEADER_INDEX))
-                    at_.retry_after_s = (int)std::min<DWORD>(ra, 1u << 20);
+                wchar_t ra_buf[64] = {};
+                len = sizeof ra_buf - sizeof(wchar_t);
+                // Native Windows WinHTTP rejects WINHTTP_QUERY_FLAG_NUMBER on Retry-After (unlike Wine);
+                // query the header string via WINHTTP_QUERY_CUSTOM and parse delta-seconds portably.
+                bool got_ra = WinHttpQueryHeaders(r, WINHTTP_QUERY_CUSTOM, L"Retry-After", ra_buf, &len,
+                                                  WINHTTP_NO_HEADER_INDEX);
+                if (!got_ra) {
+                    len = sizeof ra_buf - sizeof(wchar_t);
+                    got_ra = WinHttpQueryHeaders(r, WINHTTP_QUERY_RETRY_AFTER, WINHTTP_HEADER_NAME_BY_INDEX, ra_buf,
+                                                 &len, WINHTTP_NO_HEADER_INDEX);
+                }
+                if (got_ra) {
+                    const wchar_t* p = ra_buf;
+                    while (*p == L' ' || *p == L'\t')
+                        p++;
+                    if (*p >= L'0' && *p <= L'9') {
+                        wchar_t* end = nullptr;
+                        unsigned long ra = wcstoul(p, &end, 10);
+                        while (end && (*end == L' ' || *end == L'\t'))
+                            end++;
+                        if (end && *end == L'\0')
+                            at_.retry_after_s = (int)std::min<unsigned long>(ra, 1ul << 20);
+                    }
+                }
             }
             DWORD total = 0;
             len = sizeof total;
