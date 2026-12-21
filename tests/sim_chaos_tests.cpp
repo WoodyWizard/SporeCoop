@@ -7,11 +7,13 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
 #include "adventure_logic.h"
 #include "mirror_registry.h"
+#include "net/interp.h"
 #include "net/snapshot_rx.h"
 #include "sim_harness.h"
 #include "wire/adventure.h"
@@ -60,14 +62,19 @@ static void test_4p_shared_uplink_mtu()
     CHECK(g2.sess.join("127.0.0.1:47810", "Carol", err));
     CHECK(g3.sess.join("127.0.0.1:47810", "Dave", err));
 
-    int world_chunks_rx[3] = {0, 0, 0};
+    std::set<uint32_t> chunk_ids_rx[3];
+    int chunk_dups_rx[3] = {0, 0, 0};
     int pstate_rx[3] = {0, 0, 0};
     sim::PeerNode* guests[3] = {&g1, &g2, &g3};
     for (int i = 0; i < 3; i++) {
         guests[i]->sess.cb.custom = [&, i](uint8_t type, uint8_t, net::Reader& r) {
-            if (type == net::MSG_WORLD_CHUNK)
-                world_chunks_rx[i]++;
-            (void)r;
+            if (type == net::MSG_WORLD_CHUNK) {
+                uint32_t cid = r.u32();
+                if (r.ok()) {
+                    if (!chunk_ids_rx[i].insert(cid).second)
+                        chunk_dups_rx[i]++;
+                }
+            }
         };
         guests[i]->sess.cb.player_state = [&, i](const net::PlayerState&) {
             pstate_rx[i]++;
@@ -79,21 +86,24 @@ static void test_4p_shared_uplink_mtu()
     CHECK(host.sess.players().size() == 4, "expected 4 players, got %zu", host.sess.players().size());
 
     // Push 240 x 1024-byte reliable chunks (~240 KB per guest = 720 KB total through shared 1.5 Mbit/s uplink)
-    // while simultaneously streaming 20 Hz unreliable PLAYER_STATE!
-    net::Writer chunk_w;
-    chunk_w.data.assign(1024, 0x5A);
+    // while simultaneously streaming true 20 Hz unreliable PLAYER_STATE via real net::state_due() (BUG-1994).
     int sent_chunks = 0;
-    uint32_t next_pstate = router.now_ms;
+    int pstate_tx = 0;
+    double last_pstate_s = (double)router.now_ms / 1000.0;
     step_cluster(router, all, 20000, 16, [&](uint32_t now) {
         if (sent_chunks < 240) {
             for (int k = 0; k < 2 && sent_chunks < 240; k++, sent_chunks++) {
+                net::Writer chunk_w;
+                chunk_w.u32((uint32_t)sent_chunks);
+                chunk_w.data.resize(1024, 0x5A);
                 for (const auto& p : host.sess.players())
                     if (p.id != 0)
                         host.sess.send_reliable_to(p.id, net::MSG_WORLD_CHUNK, chunk_w);
             }
         }
-        if (now >= next_pstate) {
-            next_pstate = now + 50; // 20 Hz
+        double now_s = (double)now / 1000.0;
+        if (net::state_due(now_s, last_pstate_s)) {
+            pstate_tx++;
             net::PlayerState ps{};
             ps.id = 0;
             ps.mode = 0x01654C02u;
@@ -102,9 +112,17 @@ static void test_4p_shared_uplink_mtu()
         }
     });
 
+    // 20 s at 20 Hz with real net::state_due() produces 400 sends (previously 313 due to 16 ms + 50 ms = 64 ms drift).
+    CHECK(pstate_tx >= 398 && pstate_tx <= 402, "expected ~400 20Hz state sends in 20s, got %d", pstate_tx);
     for (int i = 0; i < 3; i++) {
-        CHECK(world_chunks_rx[i] == 240, "guest %d got %d/240 chunks", i + 1, world_chunks_rx[i]);
-        CHECK(pstate_rx[i] >= 150, "guest %d got too few player states (%d)", i + 1, pstate_rx[i]);
+        CHECK(chunk_ids_rx[i].size() == 240, "guest %d got %zu/240 unique chunks", i + 1, chunk_ids_rx[i].size());
+        CHECK(chunk_dups_rx[i] == 0, "guest %d applied %d duplicate reliable chunks", i + 1, chunk_dups_rx[i]);
+        bool all_ids_ok = true;
+        for (uint32_t cid = 0; cid < 240; cid++)
+            if (!chunk_ids_rx[i].count(cid))
+                all_ids_ok = false;
+        CHECK(all_ids_ok, "guest %d missing specific chunk IDs in 0..239", i + 1);
+        CHECK(pstate_rx[i] >= 200, "guest %d got too few player states (%d)", i + 1, pstate_rx[i]);
     }
     CHECK(router.stats.dropped_mtu == 0, "MTU violations: %llu (max=%u)",
           (unsigned long long)router.stats.dropped_mtu, router.stats.max_datagram);
@@ -113,28 +131,33 @@ static void test_4p_shared_uplink_mtu()
     CHECK(host.sess.players().size() == 4, "guest dropped during 4p bulk share");
 }
 
-// 2. Tribe/Civ SnapshotReceiver under 20% UDP chunk reordering + duplication: sweeps MUST complete!
+// 2. Tribe/Civ SnapshotReceiver under 20% UDP chunk reordering + duplication across true 4p (host + 3 guests):
+// sweeps MUST complete with exact entity IDs and zero duplicate cycle sweeps (BUG-1994).
 static void test_snapshot_rx_reordering_4p()
 {
     printf("sim: 4p Tribe/Civ SnapshotReceiver under 20%% chunk reordering + duplication\n");
     sim::VirtualRouter router(202);
-    router.host_up = {30, 20, 0.01, 0.03, 0.25, 50, 0, 0, 0.0, 0, 0, net::kMaxPacket};
+    router.host_up = {30, 20, 0.01, 0.03, 0.20, 50, 0, 0, 0.0, 0, 0, net::kMaxPacket};
     router.guest_up = {30, 10, 0.01, 0.0, 0.05, 25, 0, 0, 0.0, 0, 0, net::kMaxPacket};
 
     sim::PeerNode host(router, 16);
-    sim::PeerNode g1(router, 16), g2(router, 33);
-    std::vector<sim::PeerNode*> all = {&host, &g1, &g2};
+    sim::PeerNode g1(router, 16), g2(router, 33), g3(router, 66);
+    std::vector<sim::PeerNode*> all = {&host, &g1, &g2, &g3};
     std::string err;
     CHECK(host.sess.host(47810, "Alice", err));
     CHECK(g1.sess.join("127.0.0.1:47810", "Bob", err));
     CHECK(g2.sess.join("127.0.0.1:47810", "Carol", err));
+    CHECK(g3.sess.join("127.0.0.1:47810", "Dave", err));
     step_cluster(router, all, 2000, 16);
+    CHECK(host.sess.players().size() == 4, "expected 4 players in reorder test, got %zu", host.sess.players().size());
 
-    net::SnapshotReceiver<uint16_t> rx[2]; // default policy: complete_on_last = false (Tribe/Civ fix!)
-    std::map<uint16_t, int> live[2];
-    int sweeps[2] = {0, 0};
-    sim::PeerNode* gs[2] = {&g1, &g2};
-    for (int i = 0; i < 2; i++) {
+    net::SnapshotReceiver<uint16_t> rx[3]; // default policy: complete_on_last = false (Tribe/Civ fix!)
+    std::map<uint16_t, int> live[3];
+    std::set<uint16_t> swept_cycles[3];
+    int dup_sweeps[3] = {0, 0, 0};
+    int sweeps[3] = {0, 0, 0};
+    sim::PeerNode* gs[3] = {&g1, &g2, &g3};
+    for (int i = 0; i < 3; i++) {
         gs[i]->sess.cb.custom = [&, i](uint8_t type, uint8_t, net::Reader& r) {
             if (type != net::MSG_TRIBE_STATE)
                 return;
@@ -153,6 +176,8 @@ static void test_snapshot_rx_reordering_4p()
             }
             if (rx[i].end(r.ok())) {
                 sweeps[i]++;
+                if (!swept_cycles[i].insert(cyc).second)
+                    dup_sweeps[i]++;
                 for (auto it = live[i].begin(); it != live[i].end();) {
                     if (!rx[i].seen(it->first))
                         it = live[i].erase(it);
@@ -163,12 +188,12 @@ static void test_snapshot_rx_reordering_4p()
         };
     }
 
-    // Send 40 cycles of 4 chunks each (16 entities in cycles 1..20, then 8 entities in cycles 21..40)
+    // Send 40 cycles of 4 chunks each (16 entities IDs 1..16 in cycles 1..20, then 8 entities IDs 1..8 in cycles 21..40)
     uint16_t cycle = 0;
     uint32_t next_snap = router.now_ms;
     step_cluster(router, all, 10000, 16, [&](uint32_t now) {
         if (cycle < 40 && now >= next_snap) {
-            next_snap = now + 200;
+            next_snap += 200;
             cycle++;
             int count = cycle <= 20 ? 16 : 8;
             for (uint8_t c = 0; c < 4; c++) {
@@ -187,11 +212,21 @@ static void test_snapshot_rx_reordering_4p()
         }
     });
 
+    CHECK(cycle == 40, "expected 40 snapshot cycles sent, got %u", (unsigned)cycle);
     CHECK(router.stats.reordered > 10, "expected reordering to trigger, got %llu",
           (unsigned long long)router.stats.reordered);
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
         CHECK(sweeps[i] >= 30, "guest %d completed only %d/40 reordered cycles", i + 1, sweeps[i]);
+        CHECK(dup_sweeps[i] == 0, "guest %d swept %d duplicate cycles", i + 1, dup_sweeps[i]);
         CHECK(live[i].size() == 8, "guest %d leaked ghost entities after sweep: live=%zu", i + 1, live[i].size());
+        bool exact_ids = true;
+        for (uint16_t id = 1; id <= 8; id++)
+            if (!live[i].count(id))
+                exact_ids = false;
+        for (uint16_t id = 9; id <= 16; id++)
+            if (live[i].count(id))
+                exact_ids = false;
+        CHECK(exact_ids, "guest %d live entity set != {1..8}", i + 1);
     }
 }
 
@@ -222,6 +257,7 @@ static void test_ga_60_actors_and_late_join()
 
     adventure::GuestJournal gj;
     int actor_batches_rx = 0, actors_rx = 0;
+    std::set<uint32_t> actor_keys_rx;
     guest.sess.cb.custom = [&](uint8_t type, uint8_t, net::Reader& r) {
         if (type != net::MSG_ADVENTURE)
             return;
@@ -231,6 +267,8 @@ static void test_ga_60_actors_and_late_join()
             if (b.read(r)) {
                 actor_batches_rx++;
                 actors_rx += (int)b.actors.size();
+                for (const auto& a : b.actors)
+                    actor_keys_rx.insert(a.host_key);
             }
         } else if (kind == wire::adventure::K_WELCOME) {
             wire::adventure::Welcome w;
@@ -277,7 +315,7 @@ static void test_ga_60_actors_and_late_join()
     uint32_t next_tx = router.now_ms;
     step_cluster(router, all, 2500, 16, [&](uint32_t now) {
         if (ticks_sent < 10 && now >= next_tx) {
-            next_tx = now + 100;
+            next_tx += 100;
             ticks_sent++;
             for (int base = 0; base < 60; base += wire::adventure::kMaxActorsPerBatch) {
                 wire::adventure::ActorBatch b;
@@ -302,6 +340,12 @@ static void test_ga_60_actors_and_late_join()
 
     CHECK(router.stats.dropped_mtu == 0, "GA K_ACTORS hit MTU drop: %llu", (unsigned long long)router.stats.dropped_mtu);
     CHECK(actor_batches_rx >= 30, "expected >=30 GA actor batches, got %d (actors=%d)", actor_batches_rx, actors_rx);
+    CHECK(actor_keys_rx.size() == 60, "expected all 60 distinct GA actor keys 100..159, got %zu", actor_keys_rx.size());
+    bool ga_keys_ok = true;
+    for (uint32_t k = 100; k < 160; k++)
+        if (!actor_keys_rx.count(k))
+            ga_keys_ok = false;
+    CHECK(ga_keys_ok, "GA actor keys outside expected 100..159 set");
     auto a1 = gj.next_action(0, 3);
     CHECK(a1.kind == adventure::GuestJournal::ActionKind::ApplyGoal, "expected ApplyGoal first");
     auto a2 = gj.next_action(0, 3);
@@ -419,11 +463,13 @@ static void test_20seed_4p_chaos_sweep()
         CHECK(g2.sess.join("127.0.0.1:47810", "G2", err));
         CHECK(g3.sess.join("127.0.0.1:47810", "G3", err));
 
-        int rel_rx[3] = {0, 0, 0};
+        std::set<std::string> rel_seen[3];
+        int rel_dups[3] = {0, 0, 0};
         sim::PeerNode* gs[3] = {&g1, &g2, &g3};
         for (int i = 0; i < 3; i++) {
-            gs[i]->sess.cb.chat = [&, i](uint8_t, const std::string&) {
-                rel_rx[i]++;
+            gs[i]->sess.cb.chat = [&, i](uint8_t, const std::string& msg) {
+                if (!rel_seen[i].insert(msg).second)
+                    rel_dups[i]++;
             };
         }
         step_cluster(router, all, 1500, 16);
@@ -435,9 +481,17 @@ static void test_20seed_4p_chaos_sweep()
             step_cluster(router, all, 80, 16);
         }
         step_cluster(router, all, 2500, 16);
-        for (int i = 0; i < 3; i++)
-            CHECK(rel_rx[i] == 25, "seed %llu guest %d got %d/25 reliable msgs", (unsigned long long)seed, i + 1,
-                  rel_rx[i]);
+        for (int i = 0; i < 3; i++) {
+            CHECK(rel_seen[i].size() == 25, "seed %llu guest %d got %zu/25 unique reliable msgs",
+                  (unsigned long long)seed, i + 1, rel_seen[i].size());
+            CHECK(rel_dups[i] == 0, "seed %llu guest %d applied %d duplicate chat msgs", (unsigned long long)seed,
+                  i + 1, rel_dups[i]);
+            bool all_chat_ok = true;
+            for (int k = 0; k < 25; k++)
+                if (!rel_seen[i].count("chaos-msg-" + std::to_string(k)))
+                    all_chat_ok = false;
+            CHECK(all_chat_ok, "seed %llu guest %d missing specific chat message IDs", (unsigned long long)seed, i + 1);
+        }
         CHECK(router.stats.dropped_mtu == 0, "seed %llu MTU drop!", (unsigned long long)seed);
     }
 }

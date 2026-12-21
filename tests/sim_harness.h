@@ -288,9 +288,15 @@ struct PeerNode {
     {
         if (!online)
             return;
+        if (next_tick_ms == 0)
+            next_tick_ms = now_ms;
         if (now_ms >= next_tick_ms) {
             sess.update();
-            next_tick_ms = now_ms + tick_period_ms;
+            // BUG-1994: preserve virtual frame phase instead of drifting by (now_ms - next_tick_ms) every tick;
+            // resync to now_ms only after a stall wider than two periods.
+            next_tick_ms = (now_ms - next_tick_ms < 2u * tick_period_ms)
+                               ? (next_tick_ms + tick_period_ms)
+                               : (now_ms + tick_period_ms);
         }
     }
 };
