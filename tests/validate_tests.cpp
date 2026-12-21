@@ -244,15 +244,24 @@ static void test_space_dir()
     int listed = 0, missing = 0;
     for (const char* f : {"spacecoop", "space_map", "space_contracts", "space_diplomacy", "space_finale", "space_rivalry",
                           "space_allies", "space_trade", "space_planets", "space_badges", "space_eco"}) {
-        std::ifstream in(std::string("mods/coop/") + f + ".cpp");
-        if (!in) {
-            printf("  (no %s.cpp: run from the repository root)\n", f);
+        std::string src;
+        for (std::string cand : {std::string("mods/coop/") + f + ".cpp", std::string("mods/coop/") + f + "_internal.h"}) {
+            std::ifstream in(cand);
+            if (!in)
+                continue;
+            std::stringstream ss;
+            ss << in.rdbuf();
+            std::string s = ss.str();
+            if (s.find("enum Kind : uint8_t") != std::string::npos) {
+                src = std::move(s);
+                break;
+            }
+        }
+        if (src.empty()) {
+            printf("  %s.cpp: no enum Kind\n", f);
             missing++;
             continue;
         }
-        std::stringstream ss;
-        ss << in.rdbuf();
-        std::string src = ss.str();
         // the enum of the kinds: the first `enum ... Kind : uint8_t {` .. `}` of the file
         size_t a = src.find("enum Kind : uint8_t");
         size_t e = a == std::string::npos ? a : src.find("};", a); // (the comments hold braces)
@@ -1602,8 +1611,9 @@ static void test_manifest()
     // feature's enum, and each feature registers its FEATURE range (spaceext::add kind_lo / kind_hi)
     int missing = 0, rows_seen = 0;
     for (auto& f : feats) {
-        std::string file = std::string("mods/coop/") + (strcmp(f.name, "spacecoop") ? "space_" : "") +
-                           (strcmp(f.name, "spacecoop") ? f.name : "spacecoop") + ".cpp";
+        std::string stem = std::string("mods/coop/") + (strcmp(f.name, "spacecoop") ? "space_" : "") +
+                           (strcmp(f.name, "spacecoop") ? f.name : "spacecoop");
+        std::string file = stem + ".cpp";
         std::ifstream in(file);
         if (!in) {
             printf("  (no %s: run from the repository root)\n", file.c_str());
@@ -1613,14 +1623,24 @@ static void test_manifest()
         std::stringstream ss;
         ss << in.rdbuf();
         std::string src = ss.str();
-        size_t a = src.find("enum Kind : uint8_t");
-        size_t e = a == std::string::npos ? a : src.find("};", a);
+        std::string enum_src = src;
+        size_t a = enum_src.find("enum Kind : uint8_t");
+        if (a == std::string::npos) {
+            std::ifstream hin(stem + "_internal.h");
+            if (hin) {
+                std::stringstream hss;
+                hss << hin.rdbuf();
+                enum_src = hss.str();
+                a = enum_src.find("enum Kind : uint8_t");
+            }
+        }
+        size_t e = a == std::string::npos ? a : enum_src.find("};", a);
         if (a == std::string::npos || e == std::string::npos) {
             printf("  %s: no enum Kind\n", file.c_str());
             missing++;
             continue;
         }
-        std::string body = src.substr(a, e - a);
+        std::string body = enum_src.substr(a, e - a);
         std::regex kre("K_([A-Z0-9_]+)\\s*=\\s*([0-9]+)");
         std::set<int> in_enum;
         for (std::sregex_iterator it(body.begin(), body.end(), kre), end; it != end; ++it) {
