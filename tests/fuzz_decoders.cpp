@@ -44,7 +44,9 @@
 #include "wire/rivals.h"
 #include "wire/rivals_faction.h"
 #include "wire/shared_res.h"
+#include "wire/creature_social.h"
 #include "wire/tribe_anim.h"
+#include "wire/tribe_cmd.h"
 #include "wire/space_allies.h"
 #include "wire/space_badges.h"
 #include "wire/space_contracts.h"
@@ -1168,6 +1170,10 @@ struct RivalsFactionHdr {
     wire_dec<wire::rivals::DraftReq>, wire_dec<wire::rivals::Event>, wire_dec<RivalsFactionHdr>,
     // wire/tribe_anim.h (MSG_TRIBE_ANIM, BUG-1160)
     wire_dec<wire::tribe_anim::Wait>, wire_dec<wire::tribe_anim::Air>, wire_dec<wire::tribe_anim::Hold>,
+    // wire/creature_social.h & wire/tribe_cmd.h (BUG-1999)
+    wire_dec<wire::creature_social::Engage>, wire_dec<wire::creature_social::Cancel>, wire_dec<wire::creature_social::Act>,
+    wire_dec<wire::creature_social::Prompt>, wire_dec<wire::creature_social::Progress>, wire_dec<wire::creature_social::Result>,
+    wire_dec<wire::tribe_cmd::Command>,
     // wire/adv_editor.h (MSG_ADV_EDITOR, WP-AE of 0.8.0)
     wire_dec<wire::adv_editor::HelloSync>, wire_dec<wire::adv_editor::SnapshotChunk>, wire_dec<wire::adv_editor::OpReq>,
     wire_dec<wire::adv_editor::OpApplied>, wire_dec<wire::adv_editor::LeaseMsg>, wire_dec<wire::adv_editor::DragPreview>,
@@ -2008,6 +2014,94 @@ static void fuzz_wire(uint64_t seed, int iters)
             x.v.push_back({(uint16_t)R.below(1000), R.u32(), x.with_item ? R.u8() : (uint8_t)0});
         return x;
     });
+    // wire/creature_social.h (MSG_SOCIAL, BUG-1999)
+    namespace cs = wire::creature_social;
+    fuzz_struct<cs::Engage>(
+        "social Engage", R, iters,
+        [](Rng& R) {
+            cs::Engage x;
+            x.id = R.u16();
+            x.has_pack_limit = R.below(2) != 0;
+            x.pack_limit = (uint8_t)R.below(4);
+            x.has_seq = x.has_pack_limit && R.below(2) != 0;
+            x.seq = x.has_seq ? (uint16_t)(1 + R.below(65534)) : 0;
+            return x;
+        },
+        [](const cs::Engage&) { return 3u; });
+    fuzz_struct<cs::Cancel>(
+        "social Cancel", R, iters,
+        [](Rng& R) {
+            return cs::Cancel{R.u16(), R.below(2) ? (uint16_t)(1 + R.below(65534)) : (uint16_t)0};
+        },
+        [](const cs::Cancel&) { return 3u; });
+    fuzz_struct<cs::Act>(
+        "social Act", R, iters,
+        [](Rng& R) {
+            cs::Act x;
+            x.id = R.u16();
+            x.ability_type = R.u32();
+            x.has_details = R.below(2) != 0;
+            if (x.has_details) {
+                x.key = R.u32();
+                x.pts = (float)((int)R.below(200) - 100) / 10.f;
+                x.seq = R.below(2) ? (uint16_t)(1 + R.below(65534)) : 0;
+            }
+            return x;
+        },
+        [](const cs::Act&) { return 7u; });
+    fuzz_struct<cs::Prompt>(
+        "social Prompt", R, iters,
+        [](Rng& R) {
+            uint8_t cnt = (uint8_t)(1 + R.below(6));
+            uint8_t idx = (uint8_t)R.below(cnt);
+            return cs::Prompt{R.u16(), idx, cnt, R.u32(), R.u32(), R.u32(),
+                              R.below(2) ? (uint16_t)(1 + R.below(65534)) : (uint16_t)0};
+        },
+        [](const cs::Prompt&) { return 17u; });
+    fuzz_struct<cs::Progress>(
+        "social Progress", R, iters,
+        [](Rng& R) {
+            uint8_t needed = (uint8_t)(1 + R.below(10));
+            uint8_t done = (uint8_t)R.below(needed + 1);
+            return cs::Progress{R.u16(), done, needed, R.below(2) ? (uint16_t)(1 + R.below(65534)) : (uint16_t)0};
+        },
+        [](const cs::Progress&) { return 5u; });
+    fuzz_struct<cs::Result>(
+        "social Result", R, iters,
+        [](Rng& R) {
+            return cs::Result{R.u16(), (uint8_t)R.below(4), R.below(2) != 0, R.u32(), (float)R.below(500),
+                              R.below(2) ? (uint16_t)(1 + R.below(65534)) : (uint16_t)0};
+        },
+        [](const cs::Result&) { return 13u; });
+    // wire/tribe_cmd.h (MSG_TRIBE_CMD, BUG-1999)
+    namespace tc = wire::tribe_cmd;
+    fuzz_struct<tc::Command>(
+        "tribe_cmd Cmd", R, iters,
+        [](Rng& R) {
+            tc::Command x;
+            bool mv = R.below(3) == 0;
+            x.kind = mv ? tc::kKindMoveTool : (uint8_t)R.below(8);
+            int n = (int)R.below(12);
+            for (int i = 0; i < n; i++)
+                x.ids.push_back(R.u16());
+            x.action = (int32_t)R.below(64);
+            x.target = {(uint8_t)R.below(3), R.u16(), R.u32(),
+                        {(float)((int)R.below(200) - 100), (float)((int)R.below(200) - 100),
+                         (float)((int)R.below(200) - 100)}};
+            x.pos = {(float)((int)R.below(200) - 100), (float)((int)R.below(200) - 100),
+                     (float)((int)R.below(200) - 100)};
+            if (mv) {
+                x.has_move_ext = true;
+                x.rot = {0.f, 0.f, 0.f, 1.f};
+                x.has_final = R.below(2) != 0;
+                x.is_final = x.has_final && R.below(2) != 0;
+            }
+            return x;
+        },
+        [](const tc::Command& x) {
+            size_t base = 37u + 2u * x.ids.size();
+            return x.kind == tc::kKindMoveTool ? base + 16u : base;
+        });
 }
 
 // Generic helper for free-function write(Writer&, T) / read(Reader&, T) codecs (BUG-1702).

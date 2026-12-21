@@ -66,6 +66,7 @@ STAGE_FILES = {
         'mods/coop/nest.*', 'mods/coop/creature_hp.*', 'mods/coop/max_hp_rule.h',
         'mods/coop/creature_rivals.*', 'mods/coop/creature_rivals_logic.h',
         'mods/coop/hunt_hits.h', 'mods/coop/drama.*', 'mods/coop/social.*', 'mods/coop/social_logic.h',
+        'mods/coop/wire/creature_social.h',
         'mods/coop/teamplay.*', 'mods/coop/parts.*', 'mods/coop/hud_portrait.*',
         'mods/coop/cocoon.*', 'mods/coop/guest_mating.cpp',
         'mods/coop/dna.cpp', 'mods/coop/dna_*.h',

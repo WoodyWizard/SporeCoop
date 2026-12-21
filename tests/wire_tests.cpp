@@ -29,7 +29,9 @@
 #include "wire/space_rivalry.h"
 #include "wire/space_trade.h"
 #include "wire/space_ufo.h"
+#include "wire/creature_social.h"
 #include "wire/tribe_anim.h"
+#include "wire/tribe_cmd.h"
 
 static int g_fail = 0;
 static int g_golden = 0;
@@ -1212,6 +1214,157 @@ static void test_space_ufo()
     CHECK(!u::peek_kind(empty, k), "ufo peek_kind rejects empty reader");
 }
 
+static void test_creature_social()
+{
+    namespace cs = wire::creature_social;
+    // K_ENGAGE: legacy (no pack_limit) + modern (pack_limit + seq)
+    {
+        cs::Engage e;
+        e.id = 0x1234;
+        net::Writer l1;
+        l1.u8(cs::K_ENGAGE); l1.u16(0x1234);
+        golden("social K_ENGAGE legacy", e, "04 3412", &l1);
+        e.has_pack_limit = true;
+        e.pack_limit = 3;
+        e.has_seq = true;
+        e.seq = 7;
+        net::Writer l2;
+        l2.u8(cs::K_ENGAGE); l2.u16(0x1234); l2.u8(3); l2.u16(7);
+        golden("social K_ENGAGE seq", e, "04 3412 03 0700", &l2);
+        rejects<cs::Engage>("social K_ENGAGE cut", cut(enc(e), 4));
+        auto bad = enc(e);
+        bad[0] = cs::K_CANCEL;
+        rejects<cs::Engage>("social K_ENGAGE wrong kind", bad);
+    }
+    // K_CANCEL: legacy + seq
+    {
+        cs::Cancel c{42, 0};
+        net::Writer l1;
+        l1.u8(cs::K_CANCEL); l1.u16(42);
+        golden("social K_CANCEL legacy", c, "0b 2a00", &l1);
+        c.seq = 9;
+        net::Writer l2;
+        l2.u8(cs::K_CANCEL); l2.u16(42); l2.u16(9);
+        golden("social K_CANCEL seq", c, "0b 2a00 0900", &l2);
+        rejects<cs::Cancel>("social K_CANCEL empty", {});
+    }
+    // K_ACT: legacy, details, details+seq, NaN pts rejection
+    {
+        cs::Act a{11, 0x00000002u, false, 0xFFFFFFFFu, 0.f, 0};
+        net::Writer l1;
+        l1.u8(cs::K_ACT); l1.u16(11); l1.u32(2);
+        golden("social K_ACT legacy", a, "00 0b00 02000000", &l1);
+        a.has_details = true;
+        a.key = 3;
+        a.pts = 2.f;
+        a.seq = 5;
+        net::Writer l2;
+        l2.u8(cs::K_ACT); l2.u16(11); l2.u32(2); l2.u32(3); l2.f32(2.f); l2.u16(5);
+        golden("social K_ACT seq", a, "00 0b00 02000000 03000000 00000040 0500", &l2);
+        cs::Act bad = a;
+        bad.pts = NAN;
+        rejects<cs::Act>("social K_ACT NaN pts", enc(bad));
+    }
+    // K_PROMPT: with seq + out-of-range index rejection
+    {
+        cs::Prompt p{7, 1, 3, 0x11u, 0x22u, 0x33u, 12};
+        net::Writer l1;
+        l1.u8(cs::K_PROMPT); l1.u16(7); l1.u8(1); l1.u8(3); l1.u32(0x11u); l1.u32(0x22u); l1.u32(0x33u); l1.u16(12);
+        golden("social K_PROMPT seq", p, "05 0700 01 03 11000000 22000000 33000000 0c00", &l1);
+        cs::Prompt bad = p;
+        bad.index = 3;
+        rejects<cs::Prompt>("social K_PROMPT index >= count", enc(bad));
+        bad = p;
+        bad.count = 0;
+        rejects<cs::Prompt>("social K_PROMPT count 0", enc(bad));
+    }
+    // K_PROGRESS: with seq + needed == 0 rejection
+    {
+        cs::Progress pr{9, 2, 4, 6};
+        net::Writer l1;
+        l1.u8(cs::K_PROGRESS); l1.u16(9); l1.u8(2); l1.u8(4); l1.u16(6);
+        golden("social K_PROGRESS seq", pr, "01 0900 02 04 0600", &l1);
+        cs::Progress bad = pr;
+        bad.needed = 0;
+        rejects<cs::Progress>("social K_PROGRESS needed 0", enc(bad));
+    }
+    // K_RESULT: with seq + bad DNA rejection
+    {
+        cs::Result res{15, 2, true, 0x05A5B7A1u, 25.f, 8};
+        net::Writer l1;
+        l1.u8(cs::K_RESULT); l1.u16(15); l1.u8(2); l1.u8(1); l1.u32(0x05A5B7A1u); l1.f32(25.f); l1.u16(8);
+        golden("social K_RESULT seq", res, "02 0f00 02 01 a1b7a505 0000c841 0800", &l1);
+        cs::Result bad = res;
+        bad.dna = NAN;
+        rejects<cs::Result>("social K_RESULT NaN dna", enc(bad));
+        bad.dna = -1.f;
+        rejects<cs::Result>("social K_RESULT negative dna", enc(bad));
+        bad.dna = 10000.f;
+        rejects<cs::Result>("social K_RESULT oversize dna", enc(bad));
+    }
+}
+
+static void test_tribe_cmd()
+{
+    namespace tc = wire::tribe_cmd;
+    // Standard CMD_ACTION
+    {
+        tc::Command cmd;
+        cmd.kind = 0;
+        cmd.ids = {1, 2};
+        cmd.action = 26;
+        cmd.target = {2, 0, 0x018EB4B7u, {1.f, 2.f, 3.f}};
+        cmd.pos = {4.f, 5.f, 6.f};
+        net::Writer l1;
+        l1.u8(0); l1.u8(2); l1.u16(1); l1.u16(2); l1.u32(26);
+        l1.u8(2); l1.u16(0); l1.u32(0x018EB4B7u); l1.f32(1.f); l1.f32(2.f); l1.f32(3.f);
+        l1.f32(4.f); l1.f32(5.f); l1.f32(6.f);
+        golden("tribe_cmd action", cmd,
+               "00 02 0100 0200 1a000000 02 0000 b7b48e01 0000803f 00000040 00004040 00008040 0000a040 0000c040", &l1);
+        rejects<tc::Command>("tribe_cmd cut", cut(enc(cmd), 1));
+        tc::Command bad = cmd;
+        bad.pos.x = NAN;
+        rejects<tc::Command>("tribe_cmd NaN pos", enc(bad));
+        bad = cmd;
+        bad.target.pos.y = INFINITY;
+        rejects<tc::Command>("tribe_cmd Inf target pos", enc(bad));
+        // Over kMaxIds (64) rejected
+        net::Writer many;
+        many.u8(0);
+        many.u8((uint8_t)(tc::kMaxIds + 1));
+        for (size_t i = 0; i <= tc::kMaxIds; i++)
+            many.u16((uint16_t)i);
+        many.u32(0);
+        tc::Target{}.write(many);
+        many.f32(0); many.f32(0); many.f32(0);
+        rejects<tc::Command>("tribe_cmd n > 64", many.data);
+    }
+    // kCmdMoveTool (kind 8) with quaternion + optional trailing is_final
+    {
+        tc::Command mv;
+        mv.kind = tc::kKindMoveTool;
+        mv.action = 3;
+        mv.target = {2, 0, 0x018C8F0Cu, {1.f, 0.f, 0.f}};
+        mv.pos = {2.f, 0.f, 0.f};
+        mv.has_move_ext = true;
+        mv.rot = {0.f, 0.f, 0.f, 1.f};
+        mv.has_final = true;
+        mv.is_final = true;
+        net::Writer l1;
+        l1.u8(8); l1.u8(0); l1.u32(3);
+        l1.u8(2); l1.u16(0); l1.u32(0x018C8F0Cu); l1.f32(1.f); l1.f32(0.f); l1.f32(0.f);
+        l1.f32(2.f); l1.f32(0.f); l1.f32(0.f);
+        l1.f32(0.f); l1.f32(0.f); l1.f32(0.f); l1.f32(1.f); l1.u8(1);
+        golden("tribe_cmd move_tool final", mv,
+               "08 00 03000000 02 0000 0c8f8c01 0000803f 00000000 00000000 00000040 00000000 00000000 "
+               "00000000 00000000 00000000 0000803f 01", &l1);
+        tc::Command bad = mv;
+        bad.rot.w = NAN;
+        rejects<tc::Command>("tribe_cmd move_tool NaN rot", enc(bad));
+        rejects<tc::Command>("tribe_cmd move_tool cut rot", cut(enc(mv), 5));
+    }
+}
+
 int main()
 {
     printf("wire golden bytes\n");
@@ -1230,6 +1383,8 @@ int main()
     test_space_badges();
     test_space_rivalry();
     test_tribe_anim();
+    test_creature_social();
+    test_tribe_cmd();
     printf(g_fail ? "wire_tests: FAILED (%d)\n" : "wire_tests: %d message kinds, ALL OK\n", g_fail ? g_fail : g_golden);
     return g_fail ? 1 : 0;
 }

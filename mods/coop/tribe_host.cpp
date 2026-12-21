@@ -4,6 +4,7 @@
 #include "tribe_rivals_logic.h"
 #include "rivals.h"
 #include "tribe_logic.h"
+#include "wire/tribe_cmd.h"
 #include "call_guard.h"
 #include "lifecycle.h"
 #include "mirror_registry.h"
@@ -776,21 +777,21 @@ bool host_social_play(uint8_t from, uint32_t slot, const std::vector<uint16_t>& 
 // BUG-1564: defined in tribe.cpp (keeps tribe_internal.h untouched)
 bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& pos);
 
+static_assert(wire::tribe_cmd::kKindMoveTool == tribe_logic::kCmdMoveTool,
+              "wire::tribe_cmd::kKindMoveTool must match tribe_logic::kCmdMoveTool");
+
 void host_command(uint8_t from, net::Reader& r)
 {
-    uint8_t kind = r.u8(), n = r.u8();
-    std::vector<uint16_t> ids;
-    for (int i = 0; i < n && r.ok(); i++)
-        ids.push_back(r.u16());
-    int action = (int)r.u32();
-    Target tgt = read_target(r);
-    net::Vec3 pos;
-    pos.x = r.f32(); pos.y = r.f32(); pos.z = r.f32();
-    auto v3_ok = [](const net::Vec3& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
-    if (!r.ok() || !v3_ok(pos) || !v3_ok(tgt.pos)) { // BUG-1718: reject non-finite wire coordinates
+    wire::tribe_cmd::Command cmd;
+    if (!cmd.read(r)) { // BUG-1718 / BUG-1999: structured decode + finite coords/quat + id cap
         g_cmds_rejected++;
         return;
     }
+    const uint8_t kind = cmd.kind;
+    const std::vector<uint16_t>& ids = cmd.ids;
+    const int action = (int)cmd.action;
+    const Target tgt{cmd.target.kind, cmd.target.id, cmd.target.noun, cmd.target.pos};
+    const net::Vec3& pos = cmd.pos;
     if (kind == CMD_BABY) { // BUG-0671
         if (g_guest_baby_fix && from != 0 && game::mode_id() == modes::kTribe)
             baby_on_host(from, pos);
@@ -828,11 +829,8 @@ void host_command(uint8_t from, net::Reader& r)
         return;
     }
     if (kind == tribe_logic::kCmdMoveTool) { // BUG-1662 / BUG-1718 / BUG-1778 (TRIBE-14): guest moves/rotates a tool shack
-        net::Quat rot{r.f32(), r.f32(), r.f32(), r.f32()};
-        bool is_final = r.left() >= 1 ? (r.u8() != 0) : false;
-        bool rot_ok = std::isfinite(rot.x) && std::isfinite(rot.y) && std::isfinite(rot.z) && std::isfinite(rot.w);
         extern bool host_move_tool_ex(uint8_t, int, const net::Vec3&, const net::Vec3&, const net::Quat&, bool);
-        if (!r.ok() || !rot_ok || !host_move_tool_ex(from, action, tgt.pos, pos, rot, is_final))
+        if (!cmd.has_move_ext || !host_move_tool_ex(from, action, tgt.pos, pos, cmd.rot, cmd.is_final))
             g_cmds_rejected++;
         return;
     }

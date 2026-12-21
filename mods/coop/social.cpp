@@ -24,6 +24,7 @@
 #include "net/compat.h"
 #include "net/validate.h"
 #include "social_logic.h"
+#include "wire/creature_social.h"
 #include "npc.h"
 #include "sporekit_game.hpp"
 
@@ -452,10 +453,7 @@ static void send_cancel(uint16_t id, uint16_t seq)
     if (!is_guest() || !C.sess)
         return;
     net::Writer w;
-    w.u8(K_CANCEL);
-    w.u16(id);
-    if (seq != 0)
-        w.u16(seq); // BUG-1990: optional trailing seq so stale cancels never erase a newer engagement
+    wire::creature_social::Cancel{id, seq}.write(w); // BUG-1990 / BUG-1999
     C.sess->send_reliable_to(0, net::MSG_SOCIAL, w);
 }
 
@@ -550,15 +548,18 @@ static int SK_CDECL h_SocialAbilityStatus(void* av, void* target)
     return st;
 }
 
-static void send_engage(uint16_t id, uint16_t seq) // BUG-0525 / BUG-1256 / BUG-1984: trailing pack_limit + optional seq
+static void send_engage(uint16_t id, uint16_t seq) // BUG-0525 / BUG-1256 / BUG-1984 / BUG-1999: trailing pack_limit + optional seq
 {
     net::Writer w;
-    w.u8(K_ENGAGE);
-    w.u16(id);
+    wire::creature_social::Engage msg;
+    msg.id = id;
     if (g_guest_recruit_fix) {
-        w.u8((uint8_t)std::clamp(npc::local_posse_max(), 0, social_logic::kMaxPackSize));
-        w.u16(seq);
+        msg.has_pack_limit = true;
+        msg.pack_limit = (uint8_t)std::clamp(npc::local_posse_max(), 0, social_logic::kMaxPackSize);
+        msg.has_seq = true;
+        msg.seq = seq;
     }
+    msg.write(w);
     C.sess->send_reliable_to(0, net::MSG_SOCIAL, w);
 }
 
@@ -1007,15 +1008,16 @@ static void top_up_social_cooldowns(void* av)
 static void send_act(uint16_t id, uint32_t type, uint32_t key, float pts, uint16_t seq)
 {
     net::Writer w;
-    w.u8(K_ACT);
-    w.u16(id);
-    w.u32(type);
+    wire::creature_social::Act msg;
+    msg.id = id;
+    msg.ability_type = type;
     if (g_guest_befriend_fix && (key != 0xFFFFFFFFu || seq != 0)) {
-        w.u32(key);
-        w.f32(pts);
-        if (seq != 0)
-            w.u16(seq); // BUG-1990: optional trailing seq so stale answers never hit a newer attempt
+        msg.has_details = true;
+        msg.key = key;
+        msg.pts = pts;
+        msg.seq = seq; // BUG-1990: optional trailing seq so stale answers never hit a newer attempt
     }
+    msg.write(w);
     C.sess->send_reliable_to(0, net::MSG_SOCIAL, w);
     g_acts_sent++;
 }
@@ -1738,12 +1740,7 @@ LIFECYCLE_STATE("social.pending", lifecycle::kSession | lifecycle::kWorld, nullp
 static void send_progress(uint8_t to, uint16_t id, int done, int needed, uint16_t seq)
 {
     net::Writer w;
-    w.u8(K_PROGRESS);
-    w.u16(id);
-    w.u8((uint8_t)done);
-    w.u8((uint8_t)needed);
-    if (seq != 0)
-        w.u16(seq); // BUG-1990: optional trailing seq for stale K_PROGRESS filtering
+    wire::creature_social::Progress{id, (uint8_t)done, (uint8_t)needed, seq}.write(w); // BUG-1990 / BUG-1999
     C.sess->send_reliable_to(to, net::MSG_SOCIAL, w);
 }
 
@@ -1752,14 +1749,7 @@ static void send_result(uint16_t id, uint8_t player, bool ok, uint32_t anim, flo
     if (!C.sess)
         return;
     net::Writer w;
-    w.u8(K_RESULT);
-    w.u16(id);
-    w.u8(player);
-    w.u8(ok ? 1 : 0);
-    w.u32(anim);
-    w.f32(dna);
-    if (seq != 0)
-        w.u16(seq);
+    wire::creature_social::Result{id, player, ok, anim, dna, seq}.write(w); // BUG-1999
     C.sess->broadcast_reliable(net::MSG_SOCIAL, w);
 }
 
@@ -2062,15 +2052,7 @@ static std::vector<Prompt> pick_prompts(void* c)
 static void send_prompt(uint8_t to, uint16_t id, int i, int n, const Prompt& p, uint16_t seq)
 {
     net::Writer w;
-    w.u8(K_PROMPT);
-    w.u16(id);
-    w.u8((uint8_t)i);
-    w.u8((uint8_t)n);
-    w.u32(p.type);
-    w.u32(p.key);
-    w.u32(p.anim);
-    if (seq != 0)
-        w.u16(seq); // BUG-1990: optional trailing seq for stale K_PROMPT filtering
+    wire::creature_social::Prompt{id, (uint8_t)i, (uint8_t)n, p.type, p.key, p.anim, seq}.write(w); // BUG-1990 / BUG-1999
     C.sess->send_reliable_to(to, net::MSG_SOCIAL, w);
     g_prompts_sent++;
 }
@@ -3042,12 +3024,9 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     uint8_t kind = r.u8();
     uint16_t id = r.u16();
     if (kind == K_ACT && is_host() && from != 0) {
-        uint32_t ability_type = r.u32();
-        uint32_t guest_key = r.left() >= 8 ? r.u32() : 0xFFFFFFFFu;
-        float guest_pts = r.left() >= 4 ? r.f32() : 0.f;
-        uint16_t act_seq = r.left() >= 2 ? r.u16() : 0;
-        if (r.ok())
-            host_act(from, id, ability_type, guest_key, guest_pts, act_seq);
+        wire::creature_social::Act msg;
+        if (msg.read_body(id, r))
+            host_act(from, msg.id, msg.ability_type, msg.key, msg.pts, msg.seq);
         return;
     }
     if (kind == K_SOLO && is_host() && from != 0) { // BUG-1527
@@ -3055,10 +3034,9 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         return;
     }
     if (kind == K_ENGAGE && is_host() && from != 0) {
-        int pack_limit = r.left() >= 1 ? (int)r.u8() : -1;
-        uint16_t seq = r.left() >= 2 ? r.u16() : 0;
-        if (r.ok())
-            host_engage(from, id, pack_limit, seq);
+        wire::creature_social::Engage msg;
+        if (msg.read_body(id, r))
+            host_engage(from, msg.id, msg.has_pack_limit ? (int)msg.pack_limit : -1, msg.seq);
         return;
     }
     if (kind == K_PRE_ENGAGE && is_host() && from != 0) { // BUG-1842 / BUG-1984
@@ -3067,14 +3045,14 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             host_pre_engage(from, id, pack_limit);
         return;
     }
-    if (kind == K_CANCEL && is_host() && from != 0) { // BUG-1859 (P1-5) / BUG-1990
-        uint16_t cseq = r.left() >= 2 ? r.u16() : 0;
-        if (r.ok()) {
-            if (auto ph = g_pre_holds.find(from); ph != g_pre_holds.end() && ph->second.first == id)
+    if (kind == K_CANCEL && is_host() && from != 0) { // BUG-1859 (P1-5) / BUG-1990 / BUG-1999
+        wire::creature_social::Cancel msg;
+        if (msg.read_body(id, r)) {
+            if (auto ph = g_pre_holds.find(from); ph != g_pre_holds.end() && ph->second.first == msg.id)
                 g_pre_holds.erase(ph);
-            if (auto gi = g_games.find({from, id});
+            if (auto gi = g_games.find({from, msg.id});
                 gi != g_games.end() && !gi->second.finishing &&
-                social_logic::cancel_matches_game_seq(cseq, gi->second.seq))
+                social_logic::cancel_matches_game_seq(msg.seq, gi->second.seq))
                 g_games.erase(gi);
         }
         return;
@@ -3131,14 +3109,13 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             npc::set_guest_pack_owners(entries);
         return;
     }
-    if (kind == K_PROMPT && is_guest() && from == 0) { // BUG-0525 / BUG-1712 (CRE-30) / BUG-1990: host-only prompt
-        int i = r.u8(), n = r.u8();
-        uint32_t type = r.u32(), key = r.u32(), anim = r.u32();
-        uint16_t pseq = r.left() >= 2 ? r.u16() : 0;
-        // BUG-1942 / BUG-1990: a previous NPC's or superseded attempt's prompt can cross our cancel/re-engage in flight.
-        if (!r.ok() || !social_logic::current_prompt(g_engaged, id, i, n) ||
-            !social_logic::prompt_matches_engage_seq(pseq, g_engage_seq))
+    if (kind == K_PROMPT && is_guest() && from == 0) { // BUG-0525 / BUG-1712 (CRE-30) / BUG-1990 / BUG-1999: host-only prompt
+        wire::creature_social::Prompt msg;
+        if (!msg.read_body(id, r) || !social_logic::current_prompt(g_engaged, msg.id, msg.index, msg.count) ||
+            !social_logic::prompt_matches_engage_seq(msg.seq, g_engage_seq))
             return;
+        int i = msg.index, n = msg.count;
+        uint32_t type = msg.type, key = msg.key, anim = msg.anim;
         g_prompt_type = type;
         g_prompt_kind = key;
         g_prompts_in++;
@@ -3235,10 +3212,10 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         return;
     }
     if (kind == K_PROGRESS && is_guest() && from == 0) {
-        int done = r.u8(), needed = r.u8();
-        uint16_t pseq = r.left() >= 2 ? r.u16() : 0;
-        if (r.ok() && needed > 0 && id == g_engaged &&
-            social_logic::progress_matches_engage_seq(pseq, g_engage_seq)) {
+        wire::creature_social::Progress msg;
+        if (msg.read_body(id, r) && msg.id == g_engaged &&
+            social_logic::progress_matches_engage_seq(msg.seq, g_engage_seq)) {
+            int done = msg.done, needed = msg.needed;
             const float frac = std::min(1.f, (float)done / needed);
             g_meter_frac = std::max(g_meter_frac, frac); // BUG-1990: preserve progress if meter_ui() is transiently null
             void* m = meter_ui();
@@ -3267,14 +3244,15 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         return;
     }
     if (kind == K_RESULT && is_guest() && from == 0) {
-        uint8_t player = r.u8();
-        bool ok = r.u8() != 0;
-        uint32_t anim = r.u32();
-        float dna = r.f32();
-        uint16_t rseq = r.left() >= 2 ? r.u16() : 0;
-        // BUG-1712 (CRE-30): reject NaN/Inf/negative/oversized DNA before take_gain or (int) cast
-        if (!r.ok() || !social_logic::sane_result_dna(dna))
+        wire::creature_social::Result msg;
+        // BUG-1712 (CRE-30) / BUG-1999: reject NaN/Inf/negative/oversized DNA before take_gain or (int) cast
+        if (!msg.read_body(id, r) || !social_logic::sane_result_dna(msg.dna))
             return;
+        uint8_t player = msg.player;
+        bool ok = msg.ok;
+        uint32_t anim = msg.anim;
+        float dna = msg.dna;
+        uint16_t rseq = msg.seq;
         bool mine = player == C.sess->my_id();
         if (!social_logic::result_matches_engage_seq(mine, ok, rseq, g_engage_seq))
             return; // BUG-1984: ignore stale rejection from superseded engagement

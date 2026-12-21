@@ -11,6 +11,7 @@ bool is_protected_npc_hit(void* npc_tribe, void* attacker, uint32_t attacker_pol
 }
 #include "party_difficulty.h"
 #include "tribe_logic.h"
+#include "wire/tribe_cmd.h"
 #include "call_guard.h"
 #include "lifecycle.h"
 #include "mirror_registry.h"
@@ -1813,20 +1814,14 @@ static Target encode_target(void* t)
 
 void write_target(net::Writer& w, const Target& t)
 {
-    w.u8(t.kind);
-    w.u16(t.id);
-    w.u32(t.noun);
-    w.f32(t.pos.x); w.f32(t.pos.y); w.f32(t.pos.z);
+    wire::tribe_cmd::Target{t.kind, t.id, t.noun, t.pos}.write(w);
 }
 
 Target read_target(net::Reader& r)
 {
-    Target t;
-    t.kind = r.u8();
-    t.id = r.u16();
-    t.noun = r.u32();
-    t.pos.x = r.f32(); t.pos.y = r.f32(); t.pos.z = r.f32();
-    return t;
+    wire::tribe_cmd::Target wt;
+    wt.read(r);
+    return Target{wt.kind, wt.id, wt.noun, wt.pos};
 }
 
 // BUG-0879: while the host is away the guest's own game plays (tribe.away): a raid of its members can end an NPC
@@ -1845,13 +1840,13 @@ static void send_cmd(uint8_t kind, const std::vector<uint16_t>& ids, int action,
     if (ids.empty())
         return;
     net::Writer w;
-    w.u8(kind);
-    w.u8((uint8_t)std::min<size_t>(ids.size(), 64));
-    for (size_t i = 0; i < ids.size() && i < 64; i++)
-        w.u16(ids[i]);
-    w.u32((uint32_t)action);
-    write_target(w, tgt);
-    w.f32(pos.x); w.f32(pos.y); w.f32(pos.z);
+    wire::tribe_cmd::Command cmd;
+    cmd.kind = kind;
+    cmd.ids = ids;
+    cmd.action = action;
+    cmd.target = {tgt.kind, tgt.id, tgt.noun, tgt.pos};
+    cmd.pos = pos;
+    cmd.write(w);
     C.sess->send_reliable_to(0, net::MSG_TRIBE_CMD, w);
     g_cmds_sent++;
     char b[128];
