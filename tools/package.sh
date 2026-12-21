@@ -70,6 +70,14 @@ assert 'Name: sporekit_boot\n' in exp_kit, 'sporekit.dll missing sporekit_boot e
 print(f'loader_pe_check: OK ({len(want)} steam_api forwarders, loader marker, sporekit_boot)')
 PY
 cp "$STAGE/SporeCoop-$VER.pack" "$STAGE/SporeCoopSetup.exe" "$ROOT/out/dist/"
+# Stage the exact 4 stripped Windows PE binaries for SignPath code signing (tools/signpath-artifact-config.xml).
+UNSIGNED="$ROOT/out/dist/unsigned"
+rm -rf "$UNSIGNED"
+mkdir -p "$UNSIGNED"
+cp "$STAGE/SporeCoopSetup.exe" "$UNSIGNED/SporeCoopSetup.exe"
+cp "$STAGE/SporeCoop/steam_api.sporekit.dll" "$UNSIGNED/steam_api.sporekit.dll"
+cp "$STAGE/SporeCoop/sporekit.dll" "$UNSIGNED/sporekit.dll"
+cp "$STAGE/SporeCoop/mods/coop.dll" "$UNSIGNED/coop.dll"
 # B5 (BUG-1123): the unstripped DLLs as the release's debug-symbols asset (for tools/crash_triage.py)
 "$ROOT/tools/symbols_pack.sh" "$ROOT/build" "$VER" "$ROOT/out/dist" "$STAGE" >&2
 sed -i 's/\r*$/\r/' "$STAGE"/*.bat "$STAGE"/*.txt "$STAGE/SporeCoop/ini.exclude"  # Windows line endings for cmd.exe and Notepad

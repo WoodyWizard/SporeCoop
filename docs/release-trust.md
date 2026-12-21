@@ -127,17 +127,21 @@ What each file does: SECURITY.md.
 **#200:** the same answer, shorter, with the first paragraph and the link to docs/INSTALL.md#install-antivirus.
 Close both after posting (closing-issues template).
 
-## Later: code signing
+## Code signing (SignPath Foundation)
 
-Signed files remove most of these warnings (SmartScreen, Defender's reputation). Options, all needing the owner's
-identity and decision:
+Free code signing is provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) (organization `SporeCoop [OSS]`, ID `85e185c4-f93a-48f9-8736-be1950f5f281`).
 
-* **SignPath Foundation** (free code signing for open source projects): apply at https://signpath.org/ with the
-  repository; they sign files produced by a GitHub Actions workflow they can check (it fits: releases are built only
-  by `.github/workflows/build.yml`). The workflow then sends the setup and the DLLs to SignPath before
-  `gh release create`.
-* **Azure Artifact Signing** (Microsoft's paid service, formerly Trusted Signing): a monthly fee and an identity
-  check; check whether individual developers in the owner's country are accepted.
-* A classic OV certificate from a CA: paid yearly, a hardware key, usually needs a company or a notarised identity.
+How `.github/workflows/build.yml` signs every shipped PE binary:
+1. The `build` job compiles the binaries, runs `make test` and `tools/package.sh`, and uploads the exact 4 stripped Windows PE binaries (`SporeCoopSetup.exe`, `steam_api.sporekit.dll`, `sporekit.dll`, `coop.dll`) as the `sporecoop-unsigned` GitHub Actions artifact.
+2. SignPath verifies origin via the GitHub.com Trusted Build System and signs all 4 PE binaries inside that ZIP artifact using [`tools/signpath-artifact-config.xml`](../tools/signpath-artifact-config.xml) (project slug `SporeCoop`, artifact configuration slug `default`).
+3. `tools/repack_signed.sh` verifies that every returned binary carries a valid PE Authenticode Security Directory and intact `VERSIONINFO`, then repacks `SporeCoop-<ver>.pack` and `SporeCoop-<ver>.zip` so both the standalone setup, the manual zip, and the updater pack ship signed binaries.
+4. `SHA256SUMS.txt` and `actions/attest-build-provenance` are computed over the final signed artifacts.
 
-Until then the warnings come back with each release's new hashes; the submissions above are per file.
+Two policies are wired in `.github/workflows/build.yml`:
+* **`test-signing` (`sign-test` job):** triggered manually via GitHub Actions **Run workflow** (`workflow_dispatch`, `sign_test=true`). Produces the `sporecoop-signed-test` workflow artifact without creating a release. Used to verify the SignPath setup with the self-signed test certificate before SignPath Foundation orders the production certificate.
+* **`release-signing` (`release` job on `v*` tags):** enabled by setting the repository variable `SIGNPATH_RELEASE_SIGNING=true` in GitHub Settings > Secrets and variables > Actions > Variables once the production certificate is imported into `SporeCoop [OSS]`.
+
+Required GitHub repository configuration:
+* Install the **SignPath GitHub App** on `WoodyWizard/SporeCoop`.
+* Secret `SIGNPATH_API_TOKEN`: API token of the SignPath CI user (`CI builds`), with submitter permissions on `test-signing` and `release-signing`.
+* Variable `SIGNPATH_RELEASE_SIGNING`: leave unset while testing with the self-signed certificate; set to `true` once the production certificate is active on `release-signing`.

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SignPath Artifact Configuration for SporeCoop (project slug: SporeCoop, config slug: default).
+     GitHub Actions actions/upload-artifact wraps out/dist/unsigned/ in a ZIP archive containing
+     these exact 4 stripped Windows PE binaries at the archive root. -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1"
+                        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                        xsi:schemaLocation="http://signpath.io/artifact-configuration/v1 https://app.signpath.io/Web/artifact-configuration/v1.xsd">
+  <zip-file>
+    <pe-file path="SporeCoopSetup.exe">
+      <authenticode-sign/>
+    </pe-file>
+    <pe-file path="steam_api.sporekit.dll">
+      <authenticode-sign/>
+    </pe-file>
+    <pe-file path="sporekit.dll">
+      <authenticode-sign/>
+    </pe-file>
+    <pe-file path="coop.dll">
+      <authenticode-sign/>
+    </pe-file>
+  </zip-file>
+</artifact-configuration>

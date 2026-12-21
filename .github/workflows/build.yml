@@ -1,11 +1,18 @@
 # Build and unit tests on every push and pull request; a tag "v*" also builds the release zip and
-# publishes it as a GitHub release (notes: the tag's section of CHANGELOG.md). The game tests need
+# publishes it as a GitHub release (notes: the tag's section of CHANGELOG.md). Manual workflow_dispatch
+# can run a SignPath test-signing verification without publishing a release. The game tests need
 # Spore and run on the developer's machine (tools/lab.py, docs/10-dev-pipeline.md), never here.
 name: build
 
 on:
   push:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      sign_test:
+        description: 'Submit built binaries to SignPath test-signing policy (no release published)'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -13,6 +20,8 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-22.04
+    outputs:
+      unsigned-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
     env:
       LLVM_MINGW: ${{ github.workspace }}/llvm-mingw
     steps:
@@ -41,6 +50,12 @@ jobs:
         run: make test HOSTCXX=clang++
       - name: release zip, update pack, setup
         run: tools/package.sh
+      - name: upload unsigned binaries for SignPath
+        id: upload-unsigned
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sporecoop-unsigned
+          path: out/dist/unsigned/
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sporecoop-zip
@@ -71,12 +86,51 @@ jobs:
           python -c "import re; [open(dst, 'w', newline='').write(re.sub(r'\r*\n', '\r\n', open(src).read())) for src, dst in (('installer/install.bat', 'build/install_test.bat'), ('installer/uninstall.bat', 'build/uninstall_test.bat'), ('installer/ini.exclude', 'build/ini_test.exclude'))]"
           .\build\win_tests.exe --bat build\install_test.bat --ubat build\uninstall_test.bat --exclude build\ini_test.exclude --setup build\SporeCoopSetup.exe
 
+  sign-test:
+    if: github.event_name == 'workflow_dispatch' && inputs.sign_test
+    needs: [build, test-win]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: sporecoop-zip
+          path: dist
+      - name: submit test-signing request to SignPath
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: 85e185c4-f93a-48f9-8736-be1950f5f281
+          project-slug: SporeCoop
+          signing-policy-slug: test-signing
+          artifact-configuration-slug: default
+          github-artifact-id: ${{ needs.build.outputs.unsigned-artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+      - name: verify Authenticode signatures and repack archives
+        run: |
+          tools/repack_signed.sh signed dist
+          (cd dist && sha256sum SporeCoop-*.zip SporeCoop-*.pack SporeCoopSetup.exe SporeCoop-*-debug-symbols.tar.xz > SHA256SUMS.txt)
+      - name: upload test-signed release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sporecoop-signed-test
+          path: |
+            dist/SporeCoop-*.zip
+            dist/SporeCoop-*.pack
+            dist/SporeCoopSetup.exe
+            dist/SHA256SUMS.txt
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [build, test-win]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
+      actions: read
       # BUG-0784: build provenance attestations (free for public repositories): `gh attestation verify`
       id-token: write
       attestations: write
@@ -86,6 +140,22 @@ jobs:
         with:
           name: sporecoop-zip
           path: dist
+      - name: sign release binaries with SignPath
+        if: vars.SIGNPATH_RELEASE_SIGNING == 'true'
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: 85e185c4-f93a-48f9-8736-be1950f5f281
+          project-slug: SporeCoop
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: default
+          github-artifact-id: ${{ needs.build.outputs.unsigned-artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: signed
+      - name: verify Authenticode signatures and repack release archives
+        if: vars.SIGNPATH_RELEASE_SIGNING == 'true'
+        run: tools/repack_signed.sh signed dist
       - name: publish the release
         env:
           GH_TOKEN: ${{ github.token }}
