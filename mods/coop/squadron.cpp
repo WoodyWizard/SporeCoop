@@ -1,4 +1,5 @@
 #include "lifecycle.h"
+#include "player_life.h"
 #include "squadron.h"
 #include "party_difficulty.h"
 #include "call_guard.h"
@@ -1808,6 +1809,8 @@ struct PendingEscortHit {
 static std::unordered_map<uint32_t, EscortMirror> g_escort_mirrors; // (origin << 16 | local_id) -> mirror
 static std::unordered_map<uint32_t, uint16_t> g_own_escort_id;      // BUG-1730: object_serial -> local escort id
 static std::unordered_map<uint8_t, PendingEscortBatch> g_pending_escorts;
+PLAYER_STATE("squadron.pending_escorts", [](uint8_t id) { g_pending_escorts.erase(id); },
+             [](uint8_t id) -> size_t { return g_pending_escorts.count(id); });
 static std::vector<PendingEscortHit> g_pending_escort_hits;
 static std::unordered_map<uint32_t, double> g_escort_hit_rate;
 static bool g_escort_flush_scheduled = false;

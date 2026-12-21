@@ -20,6 +20,7 @@
 #include "lifecycle.h"
 #include "mirror_registry.h"
 #include "net/snapshot_rx.h"
+#include "role_logic.h"
 #include "settings_core.h"
 #include "share_logic.h"
 #include "species_line_core.h"
@@ -1522,6 +1523,55 @@ int main()
         CHECK(species_ability_level_from_mag(0x1Eu, -1.0f) == 0);
         CHECK(species_ability_level_from_mag(0x1Eu, 1e9f) == 0);
         CHECK(species_ability_level_from_mag(0x1Eu, std::numeric_limits<float>::quiet_NaN()) == 0);
+    }
+    // BUG-1989: Civ governor role cooldowns isolated per player_key (never inherited across reused slot IDs)
+    // and Host <-> Client confirmation rolls back rejected picks without permanent desync.
+    {
+        using namespace role_logic;
+        RoleTracker host;
+        host.on_join(1, "t:playerA");
+        int rem = 0;
+        CHECK(host.try_change(1, "t:playerA", 1, 100.0, 1, &rem) && rem == 0);
+        CHECK(host.role_of(1) == 1 && host.last_ack_of(1) == 1);
+        host.on_leave(1);
+        CHECK(host.held(1) == 0 && host.role_of(1) == 0);
+
+        // Newcomer B reuses ID 1 after 10 s: MUST NOT inherit A's 110 s cooldown.
+        host.on_join(1, "t:playerB");
+        CHECK(host.role_of(1) == 0 && host.cooldown_left(1, 110.0) == 0);
+        CHECK(host.try_change(1, "t:playerB", 2, 110.0, 1, &rem) && rem == 0);
+        CHECK(host.role_of(1) == 2 && host.last_ack_of(1) == 1);
+
+        // Returning player A on ID 2 after 15 s keeps A's own cooldown against switching roles,
+        // while freely re-claiming their own pre-disconnect role (1).
+        host.on_join(2, "t:playerA");
+        CHECK(host.role_of(2) == 0 && host.cooldown_left(2, 115.0) == 105);
+        CHECK(!host.try_change(2, "t:playerA", 2, 115.0, 7, &rem) && rem == 105);
+        CHECK(host.role_of(2) == 0 && host.last_ack_of(2) == 7); // ACK recorded even on reject
+        CHECK(host.try_change(2, "t:playerA", 1, 115.0, 8, &rem) && rem == 0);
+        CHECK(host.role_of(2) == 1 && host.last_ack_of(2) == 8);
+        // Switching again during cooldown is still blocked until t=220.
+        CHECK(!host.try_change(2, "t:playerA", 3, 210.0, 9, &rem) && rem == 10);
+        CHECK(host.try_change(2, "t:playerA", 3, 221.0, 10, &rem) && rem == 0);
+        CHECK(host.role_of(2) == 3);
+
+        // ClientRoleSync: stale lobby keeps pending, matching ACK confirms/rejects cleanly.
+        ClientRoleSync cli;
+        RoleCooldownRecord prev_cd{};
+        uint16_t s1 = cli.begin_request(0, 2, prev_cd, 110.0);
+        uint8_t out = 99;
+        CHECK(cli.on_host_lobby(0, 0, true, 110.2, out) == ClientSyncOutcome::KeepPending && out == 2);
+        CHECK(cli.on_host_lobby(0, s1, true, 110.3, out) == ClientSyncOutcome::Rejected && out == 0);
+        CHECK(!cli.is_pending());
+
+        uint16_t s2 = cli.begin_request(0, 2, prev_cd, 112.0);
+        CHECK(cli.on_host_lobby(2, s2, true, 112.1, out) == ClientSyncOutcome::Confirmed && out == 2);
+        CHECK(!cli.is_pending());
+
+        // Legacy host without ACK trailer rolls back after timeout if rejected.
+        cli.begin_request(0, 3, prev_cd, 120.0);
+        CHECK(cli.on_host_lobby(0, 0, false, 120.5, out) == ClientSyncOutcome::KeepPending && out == 3);
+        CHECK(cli.on_host_lobby(0, 0, false, 122.0, out) == ClientSyncOutcome::Rejected && out == 0);
     }
     if (g_fail) {
         printf("core_tests: %d FAILED\n", g_fail);

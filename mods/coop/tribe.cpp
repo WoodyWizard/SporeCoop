@@ -5618,6 +5618,21 @@ static std::map<uint8_t, float> g_epic_player_dmg; // GD-34: player id -> real d
 static float g_epic_max_hp = 0.0f;
 static float g_epic_last_hp = 0.0f;
 static uint8_t g_epic_last_hitter = 0xFF;
+static uint8_t g_epic_retired_hitter = 0x80; // BUG-1989: preserve departed player's credit without leaking to reused slot ID
+PLAYER_STATE(
+    "tribe.epic_dmg",
+    [](uint8_t id) {
+        if (auto it = g_epic_player_dmg.find(id); it != g_epic_player_dmg.end()) {
+            uint8_t slot = g_epic_retired_hitter;
+            g_epic_retired_hitter = (g_epic_retired_hitter >= 0xFC) ? 0x80 : (uint8_t)(g_epic_retired_hitter + 1);
+            g_epic_player_dmg[slot] += it->second;
+            g_epic_player_dmg.erase(it);
+        }
+        g_epic_hitters.erase(id);
+        if (g_epic_last_hitter == id)
+            g_epic_last_hitter = 0xFF;
+    },
+    [](uint8_t id) -> size_t { return g_epic_player_dmg.count(id) + g_epic_hitters.count(id); });
 // BUG-0146: only the players' members count as hitters (an NPC tribe's member is owner 0xFE).
 // BUG-0121: the epic's herd is reused and quieted, a live epic never goes into a save.
 // BUG-1542: co-op epic skips domesticated pets and friendly/allied species and is explicitly hostile to the player tribe.

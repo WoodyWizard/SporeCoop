@@ -222,8 +222,17 @@ static uint32_t g_mode_resumed, g_rel_resumed, g_disk_read;
 static bool g_was_host;
 // BUG-0422: a merge credited the departed player's last budget to a newcomer under its id (the name-keyed
 // budget store keeps a rejoiner's own)
-PLAYER_STATE("space_rivalry", [](uint8_t id) { g_budget.erase(id); g_merge_credit_of.erase(id); g_adopt.erase(id); },
-             [](uint8_t id) -> size_t { return g_budget.count(id) + g_merge_credit_of.count(id) + g_adopt.count(id); });
+PLAYER_STATE(
+    "space_rivalry",
+    [](uint8_t id) {
+        g_budget.erase(id);
+        g_merge_credit_of.erase(id);
+        g_adopt.erase(id);
+        g_own_emp_hit_at.erase(id);
+    },
+    [](uint8_t id) -> size_t {
+        return g_budget.count(id) + g_merge_credit_of.count(id) + g_adopt.count(id) + g_own_emp_hit_at.count(id);
+    });
 static std::vector<std::pair<uint8_t, std::string>> g_roster;
 static double g_last_state;
 static bool g_in_rivals_sync = false;

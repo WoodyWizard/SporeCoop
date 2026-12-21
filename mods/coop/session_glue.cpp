@@ -29,7 +29,9 @@
 #include "net/compat.h"
 #include "net/ipmask.h"
 #include "net/manifest.h"
+#include "player_life.h"
 #include "recent_servers.h"
+#include "role_logic.h"
 
 namespace world {
 void clear_peer_last_share(uint8_t peer);
@@ -740,6 +742,24 @@ void follow_phase(double now)
     }
 }
 
+static role_logic::RoleTracker g_role_tracker;
+static role_logic::ClientRoleSync g_role_client_sync;
+PLAYER_STATE(
+    "session.roles",
+    [](uint8_t id) {
+        if (g_role_fix)
+            g_role_tracker.on_leave(id);
+    },
+    [](uint8_t id) -> size_t { return g_role_tracker.held(id); });
+
+static const char* role_display_name(uint8_t role)
+{
+    return role == 1 ? i18n::tr("military", "военная")
+           : role == 2 ? i18n::tr("economic", "торговая")
+           : role == 3 ? i18n::tr("religious", "религиозная")
+                       : i18n::tr("none", "нет");
+}
+
 void send_lobby()
 {
     net::Writer w;
@@ -751,9 +771,10 @@ void send_lobby()
         e.ready = g_ready[p.id];
         e.rtt = p.id == 0 ? 0 : g_sess.rtt_of(p.id);
         e.role = g_roles[p.id];
+        e.role_ack = g_role_tracker.last_ack_of(p.id);
         t.push_back(e);
     }
-    net::write_lobby(w, t, g_role_fix);
+    net::write_lobby(w, t, g_role_fix, /*write_acks=*/true);
     for (auto& p : pl)
         if (p.id != 0)
             g_sess.send_reliable_to(p.id, net::MSG_LOBBY, w);
@@ -1024,8 +1045,6 @@ bool has_session_password()
     return net::g_fix.session_password && !g_sess.password.empty();
 }
 
-static bool role_change_allowed(uint8_t pid, uint8_t cur_role, double now, int* rem_secs_out = nullptr);
-
 void setup_callbacks()
 {
     net::g_spawn_thread = spawn_pinned;
@@ -1040,6 +1059,8 @@ void setup_callbacks()
         support::on_session_start();
         support::on_connected();
         pfind::on_connected(); // F2: the colour this player picked goes to the host
+        g_role_client_sync.reset();
+        g_role_tracker.on_join(g_sess.my_id(), g_sess.player_key(g_sess.my_id()));
         feed_kind(i18n::tr("Connected to host", "Подключено к хосту"), "join");
         coop_ui::session_event(true, ""); // BUG-0104: "Connecting to ..." ends here
     };
@@ -1074,6 +1095,10 @@ void setup_callbacks()
         npc::on_player_leave(p.id); // a newcomer under a reused id knows no NPCs yet (BUG-0125)
         if (g_player_forget_fix && p.id != g_sess.my_id())
             player_life::forget_all(p.id); // BUG-0422: nothing of an earlier player of this id
+        if (g_role_fix && p.id != g_sess.my_id()) {
+            g_roles.erase(p.id); // BUG-1989: fresh slot before binding the incoming player's stable key
+            g_role_tracker.on_join(p.id, g_sess.player_key(p.id));
+        }
         // BUG-1533: the hooks of kPlayerJoin (own_progress), after the forget of an earlier player of this id
         if (!lifecycle::fire_player(g_fix_player_events, lifecycle::kPlayerJoin, p.id))
             own_progress::on_player_join(p.id); // (switch off: the hand call of 0.7.16.1, its old place was after store's)
@@ -1489,17 +1514,24 @@ void setup_callbacks()
         }
         case net::Route::Role: {
             uint8_t role = r.u8();
+            uint16_t req_seq = (r.ok() && r.left() >= 2) ? r.u16() : 0;
             if (r.ok() && role < 4) {
-                uint8_t cur = g_roles.count(from) ? g_roles[from] : 0;
-                if (role != cur) {
-                    int rem = 0;
-                    if (!role_change_allowed(from, cur, H ? H->time_seconds() : 0.0, &rem)) {
-                        g_lobby_dirty = true; // GD-58: enforce 120 s cooldown on Host too
-                        return;
-                    }
-                    g_roles[from] = role;
+                if (g_mode == modes::kCiv && rivals::stage_is_rivals(rivals::Stage::Civ)) {
+                    g_role_tracker.note_ack_only(from, req_seq);
                     g_lobby_dirty = true;
+                    return;
                 }
+                const uint8_t cur = g_roles.count(from) ? g_roles[from] : 0;
+                const std::string pkey = g_sess.player_key(from);
+                int rem = 0;
+                if (!g_role_tracker.try_change(from, pkey, role, H ? H->time_seconds() : 0.0, req_seq, &rem)) {
+                    g_lobby_dirty = true; // GD-58 / BUG-1989: reject with explicit ACK so client rolls back
+                    return;
+                }
+                g_roles[from] = role;
+                g_lobby_dirty = true;
+                if (role != cur && req_seq != 0)
+                    notice(g_sess.name_of(from) + i18n::tr(" governs as ", ": роль губернатора - ") + role_display_name(role), -1);
             }
             return;
         }
@@ -1522,7 +1554,8 @@ void setup_callbacks()
         case net::Route::Lobby: {
             std::vector<net::LobbyEntry> t;
             bool has_roles = false;
-            if (net::read_lobby(r, t, has_roles, g_role_fix)) {
+            bool has_acks = false;
+            if (net::read_lobby(r, t, has_roles, g_role_fix, &has_acks)) {
                 std::map<uint8_t, bool> ready;
                 std::map<uint8_t, int> rtt;
                 for (auto& e : t) {
@@ -1537,12 +1570,36 @@ void setup_callbacks()
                     g_ready[g_sess.my_id()] = mine;
                 g_lobby_rtt = rtt;
                 if (has_roles) {
-                    uint8_t my_role = g_roles[g_sess.my_id()];
+                    const uint8_t me = g_sess.my_id();
+                    bool found_me = false;
+                    uint8_t host_my_role = 0;
+                    uint16_t host_my_ack = 0;
                     if (g_role_fix)
                         g_roles.clear(); // players that left are gone from the table
-                    for (auto& e : t)
+                    for (auto& e : t) {
                         g_roles[e.id] = e.role;
-                    g_roles[g_sess.my_id()] = my_role;
+                        if (e.id == me) {
+                            found_me = true;
+                            host_my_role = e.role;
+                            host_my_ack = e.role_ack;
+                        }
+                    }
+                    if (found_me) {
+                        uint8_t resolved = host_my_role;
+                        auto out = g_role_client_sync.on_host_lobby(host_my_role, host_my_ack, has_acks,
+                                                                    H ? H->time_seconds() : 0.0, resolved);
+                        g_roles[me] = resolved;
+                        g_role_tracker.set_role_raw(me, resolved);
+                        if (out == role_logic::ClientSyncOutcome::Rejected) {
+                            g_role_tracker.restore_cooldown(me, g_role_client_sync.prev_cooldown());
+                            feed(i18n::tr("Host rejected governor role change (cooldown or stage rule)",
+                                          "Хост отклонил смену роли губернатора (перезарядка или правило этапа)"));
+                        } else if (out == role_logic::ClientSyncOutcome::Confirmed && !has_acks) {
+                            notice(g_name + i18n::tr(" governs as ", ": роль губернатора - ") +
+                                       role_display_name(resolved),
+                                   -1);
+                        }
+                    }
                 }
             }
             return;
@@ -1719,56 +1776,18 @@ void setup_callbacks()
 // ---------------- actions (commands and UI) ----------------
 uint16_t default_port() { return (uint16_t)(net::kDefaultPort + H->instance_id() - 1); }
 
-// GD-58 (BUG-1817): 120 s per-player Civ Governor role change cooldown (with free first selection
-// from role 0 + 4 s arrow-cycling grace so < > UI arrows reach economic/religious in one pick).
-struct RoleCooldownEntry {
-    bool picked = false;
-    double window_start = -1000.0;
-};
-static constexpr double kRoleCooldownSecs = 120.0;
-static constexpr double kRoleCycleGraceSecs = 4.0;
-static std::map<uint8_t, RoleCooldownEntry> g_role_cd;
-
-static bool role_change_allowed(uint8_t pid, uint8_t cur_role, double now, int* rem_secs_out)
-{
-    if (rem_secs_out)
-        *rem_secs_out = 0;
-    auto& e = g_role_cd[pid];
-    if (!e.picked && cur_role == 0) {
-        e.picked = true;
-        e.window_start = now;
-        return true;
-    }
-    double elapsed = now - e.window_start;
-    if (elapsed >= 0.0 && elapsed <= kRoleCycleGraceSecs)
-        return true;
-    if (elapsed >= 0.0 && elapsed < kRoleCooldownSecs) {
-        if (rem_secs_out)
-            *rem_secs_out = std::max(1, (int)std::ceil(kRoleCooldownSecs - elapsed));
-        return false;
-    }
-    e.picked = true;
-    e.window_start = now;
-    return true;
-}
-
+// GD-58 (BUG-1817) / BUG-1989: per-player Civ Governor role cooldown via RoleTracker.
 int role_cooldown_left()
 {
-    uint8_t me = g_sess.my_id();
-    auto it = g_role_cd.find(me);
-    if (it == g_role_cd.end() || !it->second.picked)
-        return 0;
-    double elapsed = (H ? H->time_seconds() : 0.0) - it->second.window_start;
-    if (elapsed <= kRoleCycleGraceSecs || elapsed >= kRoleCooldownSecs)
-        return 0;
-    return std::max(1, (int)std::ceil(kRoleCooldownSecs - elapsed));
+    return g_role_tracker.cooldown_left(g_sess.my_id(), H ? H->time_seconds() : 0.0);
 }
 
 void reset_lobby()
 {
     if (g_role_fix)
         g_roles.clear(); // a new session starts with no roles (BUG-0064)
-    g_role_cd.clear();
+    g_role_tracker.reset();
+    g_role_client_sync.reset();
     g_ready.clear();
     g_lobby_rtt.clear();
     g_chat.clear();
@@ -1793,6 +1812,7 @@ bool do_host(uint16_t port, std::string& err)
         return false;
     support::on_session_start();
     pfind::on_session_start(); // F2: the host takes its colour
+    g_role_tracker.on_join(0, g_sess.player_key(0));
     feed_kind(std::string(i18n::tr("Hosting on port ", "Сервер запущен на порту ")) + std::to_string(g_sess.port()), "join");
     chat_log(std::string("* ") + i18n::tr("hosting on UDP port ", "сервер на UDP-порту ") + std::to_string(g_sess.port()));
     g_lobby_dirty = true;
@@ -1842,13 +1862,18 @@ void set_role(uint8_t role)
     // BUG-1680: Together Civ governor roles are disabled in Civ Rivals
     if (g_mode == modes::kCiv && rivals::stage_is_rivals(rivals::Stage::Civ))
         return;
+    if (role >= 4)
+        return;
     const uint8_t me = g_sess.my_id();
     const uint8_t cur = g_roles.count(me) ? g_roles[me] : 0;
     if (role == cur)
         return;
-    // GD-58 (BUG-1817): 120 s per-player Civ Governor role change cooldown (free first selection from 0).
+    const double now = H ? H->time_seconds() : 0.0;
+    const std::string pkey = g_sess.player_key(me);
+    const auto prev_cd = g_role_tracker.snapshot_cooldown(me);
+    // GD-58 (BUG-1817) / BUG-1989: 120 s per-player Civ Governor role change cooldown keyed by stable player_key.
     int rem = 0;
-    if (!role_change_allowed(me, cur, H ? H->time_seconds() : 0.0, &rem)) {
+    if (!g_role_tracker.try_change(me, pkey, role, now, 0, &rem)) {
         char buf[128];
         snprintf(buf, sizeof buf, i18n::tr("Governor role change on cooldown (%d s)", "Смена роли губернатора на перезарядке (%d с)"),
                  rem);
@@ -1857,16 +1882,15 @@ void set_role(uint8_t role)
     }
     g_roles[me] = role;
     if (g_sess.role() == net::Role::Client) {
+        const uint16_t req_seq = g_role_client_sync.begin_request(cur, role, prev_cd, now);
         net::Writer w;
         w.u8(role);
+        w.u16(req_seq);
         g_sess.send_reliable_to(0, net::MSG_ROLE, w);
-    } else
-        g_lobby_dirty = true;
-    const char* rn = role == 1 ? i18n::tr("military", "военная")
-                     : role == 2 ? i18n::tr("economic", "торговая")
-                     : role == 3 ? i18n::tr("religious", "религиозная")
-                                 : i18n::tr("none", "нет");
-    notice(g_name + i18n::tr(" governs as ", ": роль губернатора - ") + rn, -1);
+        return; // Host broadcasts confirmed notice and echoes authoritative role_ack in MSG_LOBBY (BUG-1989)
+    }
+    g_lobby_dirty = true;
+    notice(g_name + i18n::tr(" governs as ", ": роль губернатора - ") + role_display_name(role), -1);
 }
 
 void set_ready(bool on)

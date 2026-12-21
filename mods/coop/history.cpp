@@ -19,6 +19,7 @@
 #include "history_logic.h"
 #include "lifecycle.h"
 #include "modes.h"
+#include "player_life.h"
 #include "net/manifest.h"
 #include "own_world.h"
 #include "rivals.h"
@@ -82,6 +83,13 @@ static Book g_book;
 static uint32_t g_book_serial;
 static std::map<uint8_t, wire::history::Record> g_sent; // player -> the record sent last
 static std::map<uint8_t, double> g_sent_at;
+PLAYER_STATE(
+    "history.sent",
+    [](uint8_t id) {
+        g_sent.erase(id);
+        g_sent_at.erase(id);
+    },
+    [](uint8_t id) -> size_t { return g_sent.count(id) + g_sent_at.count(id); });
 static double g_host_next;
 static uint32_t g_hook_calls, g_redirected[2], g_redirect_fails, g_seeded, g_decided[kStages], g_tx, g_cell_rx,
     g_released, g_social_wins, g_loaded, g_pick_rx;

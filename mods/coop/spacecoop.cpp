@@ -2651,6 +2651,8 @@ struct TerraVals {
 };
 static std::unordered_map<uint32_t, TerraVals> g_terra_kept, g_terra_pending; // PlanetID -> record values
 static std::unordered_map<uint8_t, uint32_t> g_terra_partner_star;           // host: partner -> its star (0 galaxy)
+PLAYER_STATE("spacecoop.terra_partners", [](uint8_t id) { g_terra_partner_star.erase(id); },
+             [](uint8_t id) -> size_t { return g_terra_partner_star.count(id); });
 static uint32_t g_terra_epoch, g_terra_pended, g_terra_pend_applied, g_terra_resent;
 static double g_terra_late_last;
 constexpr size_t kTerraKeptMax = 64, kTerraPendingMax = 128;

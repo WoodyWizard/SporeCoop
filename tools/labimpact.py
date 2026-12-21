@@ -76,7 +76,7 @@ STAGE_FILES = {
         'mods/coop/tribe.*', 'mods/coop/tribe_*', 'mods/coop/wire/tribe_*',
     ],
     'Civ': [
-        'mods/coop/civ.*', 'mods/coop/civ_*',
+        'mods/coop/civ.*', 'mods/coop/civ_*', 'mods/coop/role_logic.h',
     ],
     'Space': [
         'mods/coop/space*', 'mods/coop/squadron.*', 'mods/coop/squadron_logic.h',

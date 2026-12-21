@@ -2252,7 +2252,26 @@ static void test_lobby_roles()
     Reader r(w.data.data(), w.size());
     std::vector<LobbyEntry> t;
     bool has_roles = true;
-    CHECK(read_lobby(r, t, has_roles, true) && !has_roles && t.size() == 1 && t[0].ready);
+    bool has_acks = true;
+    CHECK(read_lobby(r, t, has_roles, true, &has_acks) && !has_roles && !has_acks && t.size() == 1 && t[0].ready);
+
+    // BUG-1989: optional trailing role_ack round-trip and backward compatibility with legacy readers
+    pl[0].role_ack = 0;
+    pl[1].role_ack = 42;
+    pl[2].role_ack = 7;
+    Writer wa;
+    write_lobby(wa, pl, true, true);
+    Reader ra(wa.data.data(), wa.size());
+    t.clear();
+    has_roles = false;
+    has_acks = false;
+    CHECK(read_lobby(ra, t, has_roles, true, &has_acks) && has_roles && has_acks && t.size() == 3);
+    for (auto& e : t) {
+        if (e.id == 1)
+            CHECK(e.role == 0 && e.role_ack == 7);
+        if (e.id == 2)
+            CHECK(e.role == 1 && e.role_ack == 42);
+    }
 }
 
 static void test_shared_ledger()

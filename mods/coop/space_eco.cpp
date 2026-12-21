@@ -35,6 +35,7 @@
 #include "game.h"
 #include "gamefixes.h"
 #include "lifecycle.h"
+#include "player_life.h"
 #include "own_world.h"
 #include "rivals.h"
 #include "space_ext.h"
@@ -133,6 +134,22 @@ static uint32_t g_own, g_tx, g_rx, g_set, g_live_added, g_herds, g_pend, g_pend_
 // B9b: planet-entry eco sync (Host -> Guest) and local DB fallback for unknown/barren plants
 static uint32_t g_host_synced_planet, g_guest_checked_planet, g_guest_animals_planet;
 static std::map<uint8_t, uint32_t> g_partner_synced_planet;
+PLAYER_STATE(
+    "space_eco.partners",
+    [](uint8_t id) {
+        g_partner_star.erase(id);
+        g_partner_synced_planet.erase(id);
+        g_resend_q.erase(
+            std::remove_if(g_resend_q.begin(), g_resend_q.end(), [id](const auto& kv) { return kv.first == id; }),
+            g_resend_q.end());
+    },
+    [](uint8_t id) -> size_t {
+        size_t n = g_partner_star.count(id) + g_partner_synced_planet.count(id);
+        for (const auto& kv : g_resend_q)
+            if (kv.first == id)
+                n++;
+        return n;
+    });
 static std::vector<wire::Key3> g_known_plants;
 struct KnownAnimal {
     wire::Key3 key;

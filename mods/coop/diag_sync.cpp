@@ -18,6 +18,7 @@
 #include "fixes.h"
 #include "i18n.h"
 #include "modes.h"
+#include "player_life.h"
 #include "rivals.h"
 #include "net/diagmsg.h"
 
@@ -163,6 +164,8 @@ void report_shots_forget()
 // BUG-1762: per-sender rate limit on incoming remote dg::kMark messages to prevent chat/screenshot disk floods
 static constexpr double kMarkCooldownSec = 5.0;
 static std::map<uint8_t, double> g_mark_last;
+PLAYER_STATE("diag_sync.marks", [](uint8_t id) { g_mark_last.erase(id); },
+             [](uint8_t id) -> size_t { return g_mark_last.count(id); });
 
 static std::string clean(std::string s)
 {

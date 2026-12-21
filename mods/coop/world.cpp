@@ -1139,8 +1139,13 @@ COOP_FIX("world.share_not_paused", "BUG-1577", g_share_not_paused_fix,
          "world: automatic world-share saves wait while the host has the pause menu, Sporepedia, or an exit/modal dialog open");
 static unsigned g_pause_share_waits = 0;
 static std::map<uint8_t, double> g_pause_wait_logged;
-PLAYER_STATE("world.pause_wait_log", [](uint8_t id) { g_pause_wait_logged.erase(id); },
-             [](uint8_t id) -> size_t { return g_pause_wait_logged.count(id); });
+PLAYER_STATE(
+    "world.pause_wait_log",
+    [](uint8_t id) {
+        g_pause_wait_logged.erase(id);
+        g_share_asked.erase(id);
+    },
+    [](uint8_t id) -> size_t { return g_pause_wait_logged.count(id) + g_share_asked.count(id); });
 SESSION_STATE("world.pause_wait_log_sess", nullptr, [] { g_pause_wait_logged.clear(); },
               []() -> size_t { return g_pause_wait_logged.size(); });
 const char* share_pause_block_reason()

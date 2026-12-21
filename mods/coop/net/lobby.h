@@ -18,10 +18,12 @@ struct LobbyEntry {
     bool ready = false;
     int rtt = -1; // ms, -1 unknown
     uint8_t role = 0;
+    uint16_t role_ack = 0; // optional trailing ACK sequence for MSG_ROLE (BUG-1989)
 };
 
-// fix: the entries go out sorted by id (a guest of an older build reads the roles in id order)
-inline void write_lobby(Writer& w, std::vector<LobbyEntry> pl, bool fix)
+// fix: the entries go out sorted by id (a guest of an older build reads the roles in id order).
+// write_acks: appends optional trailing n x u16 role_ack (ignored by older guests, BUG-1989).
+inline void write_lobby(Writer& w, std::vector<LobbyEntry> pl, bool fix, bool write_acks = false)
 {
     if (fix)
         std::sort(pl.begin(), pl.end(), [](const LobbyEntry& a, const LobbyEntry& b) { return a.id < b.id; });
@@ -33,15 +35,20 @@ inline void write_lobby(Writer& w, std::vector<LobbyEntry> pl, bool fix)
     }
     for (auto& p : pl)
         w.u8(p.role);
+    if (write_acks)
+        for (auto& p : pl)
+            w.u16(p.role_ack);
 }
 
 // false when the main table is cut short; has_roles false when the roles are missing (old host).
 // fix: the roles belong to the ids in the order they were written; !fix reproduces the reading
 // before BUG-0079 (roles taken in ascending id order, wrong after an id was reused).
-inline bool read_lobby(Reader& r, std::vector<LobbyEntry>& out, bool& has_roles, bool fix)
+inline bool read_lobby(Reader& r, std::vector<LobbyEntry>& out, bool& has_roles, bool fix, bool* has_acks_out = nullptr)
 {
     out.clear();
     has_roles = false;
+    if (has_acks_out)
+        *has_acks_out = false;
     uint8_t n = r.u8();
     for (int i = 0; i < n && r.ok(); i++) {
         LobbyEntry e;
@@ -59,6 +66,12 @@ inline bool read_lobby(Reader& r, std::vector<LobbyEntry>& out, bool& has_roles,
     if (fix) {
         for (auto& e : out)
             e.role = r.u8();
+        if (r.left() >= out.size() * 2) {
+            for (auto& e : out)
+                e.role_ack = r.u16();
+            if (has_acks_out && r.ok())
+                *has_acks_out = true;
+        }
     } else {
         std::vector<LobbyEntry*> by_id;
         for (auto& e : out)
