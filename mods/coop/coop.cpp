@@ -164,8 +164,7 @@ void feed_kind(const std::string& s, const char* kind)
 void feed(const std::string& s) { feed_kind(s, nullptr); }
 
 // ---- lobby: chat log, ready flags, round trip times, LAN discovery ----
-std::deque<std::string> g_chat;
-std::deque<uint32_t> g_chat_col; // F2: the colour of each line (its writer's; 0 = the window's own)
+ChatState g_chat;                // BUG-2002: unified ChatMessage history, reset-safe system dedup, UI wrap revision
 LobbyState g_lobby;              // BUG-1997: ready flags, RTTs, Civ roles, dirty flag, last broadcast time
 // roles end with their player and session, the lobby table keeps them with their ids (BUG-0064,
 // BUG-0079); `coop.role fix 0` = the code before (tests)
@@ -183,28 +182,9 @@ bool g_disc_on = false;
 int g_lan_fake_n = 0;           // coop.lanfake: games on the network that answer (tests, BUG-0183)
 uint32_t g_lan_fake_until = 0;
 
-void chat_log(const std::string& s, uint32_t argb)
+void chat_log(const std::string& s, uint32_t argb, uint8_t sender, MessageType type)
 {
-    // BUG-1691: 2.5 s dedup window so rapid identical events do not flood lobby chat history.
-    static std::vector<std::pair<std::string, double>> s_recent;
-    double now = H ? H->time_seconds() : 0.0;
-    s_recent.erase(std::remove_if(s_recent.begin(), s_recent.end(),
-                                  [now](const auto& e) { return now - e.second >= 2.5 || now < e.second; }),
-                   s_recent.end());
-    for (const auto& e : s_recent) {
-        if (e.first == s)
-            return;
-    }
-    if (s_recent.size() >= 16)
-        s_recent.erase(s_recent.begin());
-    s_recent.emplace_back(s, now);
-
-    g_chat.push_back(s);
-    g_chat_col.push_back(argb);
-    while (g_chat.size() > 50)
-        g_chat.pop_front();
-    while (g_chat_col.size() > g_chat.size())
-        g_chat_col.pop_front();
+    g_chat.push(s, argb, sender, H ? H->time_seconds() : 0.0, type);
 }
 
 // an event everybody sees (feed + lobby chat): guests send it to the host, the host relays it
@@ -962,7 +942,7 @@ static void diag_tick(double now)
         s += "remote " + std::to_string(id) + " '" + r.name + "' puppet " + (r.puppet ? "yes" : "no") + "\n";
     size_t first = g_chat.size() > 8 ? g_chat.size() - 8 : 0;
     for (size_t i = first; i < g_chat.size(); i++)
-        s += "chat: " + g_chat[i] + "\n";
+        s += "chat: " + g_chat.messages[i].text + "\n";
     std::lock_guard<std::mutex> lk(g_diag_mu);
     int next = 1 - g_diag_cur.load();
     g_diag_buf[next] = std::move(s);
@@ -2974,8 +2954,7 @@ void init_ui()
         if (g_sess.connected())
             g_sess.send_chat(t);
     };
-    a.chat = [] { return std::vector<std::string>(g_chat.begin(), g_chat.end()); };
-    a.chat_colors = [] { return std::vector<uint32_t>(g_chat_col.begin(), g_chat_col.end()); };
+    a.chat_state = []() -> const ChatState* { return &g_chat; };
     a.lan_games = [] {
         std::vector<coop_ui::LanGame> v;
         for (auto& g : g_disc.games(net::now_ms()))

@@ -10,6 +10,7 @@
 
 #include <winsock2.h>
 #include "lifecycle.h"
+#include "chat_state.h"
 #include "lobby_state.h"
 #include "call_guard.h"
 #include "player_life.h"
@@ -369,8 +370,7 @@ extern net::Discovery g_disc;
 extern net::Session g_sess;
 extern std::atomic<bool> g_menu_up;
 extern std::atomic<bool> g_text_up;
-extern std::deque<std::string> g_chat;
-extern std::deque<uint32_t> g_chat_col;
+extern ChatState g_chat;
 extern std::map<uint8_t, Remote> g_remotes;
 extern std::string g_name;
 extern std::thread* g_keepalive;
@@ -395,7 +395,8 @@ uint32_t build_id();
 uint32_t host_save_known();
 uint8_t give_target();
 void add_mark(uint8_t from, const net::Vec3& p, uint32_t mode);
-void chat_log(const std::string& s, uint32_t argb = 0);
+void chat_log(const std::string& s, uint32_t argb = 0, uint8_t sender = 0xFF,
+              MessageType type = MessageType::System);
 void feed(const std::string& s);
 void feed_kind(const std::string& s, const char* kind);
 void give_target_cycle();

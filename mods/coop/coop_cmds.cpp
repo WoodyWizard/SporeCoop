@@ -157,7 +157,7 @@ int c_status(void*, int, const char* const*, SkOut* out)
         g_pace_heard, g_paced, g_paced_in, g_paced_out); // BUG-0510
     SAY("%s", own_dna_status().c_str()); // WP-D (BUG-1291)
     for (size_t i = g_chat.size() > 6 ? g_chat.size() - 6 : 0; i < g_chat.size(); i++)
-        SAY("chat: %s\n", g_chat[i].c_str());
+        SAY("chat: %s\n", g_chat.messages[i].text.c_str());
     void* av = g_local;
     SAY("mode=0x%08X local=%p overlay-self=(%.1f %.1f ok=%.0f)\n", game::mode_id(), av, g_diag_ui.dbg_sc[0], g_diag_ui.dbg_sc[1], g_diag_ui.dbg_sc[2]);
     SAY("host_away=%d (times %u) solo_dna=%.1f solo_stale_totals=%u solo_dropped=%u kept_in_editor=%u\n", (int)g_wstate.host_away,

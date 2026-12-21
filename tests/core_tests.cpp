@@ -17,6 +17,7 @@
 #include "busy_model.h"
 #include "call_guard.h"
 #include "captain_logic.h"
+#include "chat_state.h"
 #include "diag_perf.h"
 #include "lifecycle.h"
 #include "lobby_state.h"
@@ -1738,6 +1739,57 @@ int main()
             if (!strcmp(r.name, "test.residual_probe"))
                 still = true;
         CHECK(!still);
+    }
+    // BUG-2002 (Stage 14): unified ChatState, reset-safe system dedup, player/system separation, cached UI wrap.
+    {
+        ChatState cs;
+        // Audit repro: identical system notice 1 s after reset_lobby() MUST appear in the new lobby chat.
+        CHECK(cs.push("* hosting on UDP port 27015", 0, 0xFF, 10.0, MessageType::System));
+        CHECK(cs.size() == 1);
+        // Duplicate system event within 2.5 s in the same lobby is suppressed.
+        CHECK(!cs.push("* hosting on UDP port 27015", 0, 0xFF, 11.0, MessageType::System));
+        CHECK(cs.size() == 1);
+        // Reset clears both message history AND recent system dedup table.
+        cs.reset();
+        CHECK(cs.empty());
+        CHECK(cs.push("* hosting on UDP port 27015", 0, 0xFF, 11.0, MessageType::System));
+        CHECK(cs.size() == 1);
+        // After >= 2.5 s in the same lobby, the same system notice is allowed again.
+        CHECK(cs.push("* hosting on UDP port 27015", 0, 0xFF, 13.6, MessageType::System));
+        CHECK(cs.size() == 2);
+        // Player chat messages are never suppressed by system dedup, even when repeated immediately.
+        CHECK(cs.push("Alice: ready", 0xFF55AAFFu, 1, 13.7, MessageType::Player));
+        CHECK(cs.push("Alice: ready", 0xFF55AAFFu, 1, 13.8, MessageType::Player));
+        CHECK(cs.size() == 4);
+        CHECK(cs.messages[2].sender == 1 && cs.messages[2].color == 0xFF55AAFFu &&
+              cs.messages[2].type == MessageType::Player && cs.messages[2].timestamp == 13.7);
+        // Same text as a recent system notice sent as a Player message is not suppressed.
+        CHECK(cs.push("* hosting on UDP port 27015", 0xFF00FF00u, 2, 13.9, MessageType::Player));
+        CHECK(cs.size() == 5);
+        // ChatWrapCache rebuilds only when revision or layout_fix changes.
+        ChatWrapCache cache;
+        auto wrap_split = [](const std::string& s) {
+            std::vector<std::string> out;
+            out.push_back(s);
+            if (s.size() > 15)
+                out.push_back("cont");
+            return out;
+        };
+        const auto& v1 = cache.sync(cs.revision, true, cs.messages, 0xFFFFFFFFu, wrap_split);
+        CHECK(cache.rebuilds == 1 && v1.size() == 8);
+        CHECK(v1[0].color == 0xFFFFFFFFu); // default color for system message with color==0
+        const auto& v2 = cache.sync(cs.revision, true, cs.messages, 0xFFFFFFFFu, wrap_split);
+        CHECK(cache.rebuilds == 1 && &v2 == &v1); // zero rebuilds on unchanged revision
+        const auto& v3 = cache.sync(cs.revision, false, cs.messages, 0xFFFFFFFFu, wrap_split);
+        CHECK(cache.rebuilds == 2 && v3.size() == 8); // rebuilds when layout mode toggles
+        // Cap at kMaxMessages (50) and verify reset clears cached UI view on next sync.
+        for (int i = 0; i < 60; i++)
+            CHECK(cs.push("msg " + std::to_string(i), 0xFF112233u, 0, 20.0 + i, MessageType::Player));
+        CHECK(cs.size() == ChatState::kMaxMessages);
+        CHECK(cs.messages.front().text == "msg 10" && cs.messages.back().text == "msg 59");
+        cs.reset();
+        const auto& v4 = cache.sync(cs.revision, false, cs.messages, 0xFFFFFFFFu, wrap_split);
+        CHECK(v4.empty() && cache.rebuilds == 3);
     }
     if (g_fail) {
         printf("core_tests: %d FAILED\n", g_fail);

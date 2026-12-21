@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "chat_state.h"
 #include "sporekit.h"
 
 namespace coop_ui {
@@ -113,8 +114,7 @@ struct Api {
     std::function<bool(std::string& to)> civ_send_money_to;
     std::function<bool(std::string& err)> civ_send_money_do;
     std::function<void(const std::string&)> say;
-    std::function<std::vector<std::string>()> chat;
-    std::function<std::vector<uint32_t>()> chat_colors; // F2: per chat() line its writer's colour (0: the default)
+    std::function<const ChatState*()> chat_state; // BUG-2002: unified chat history + revision for wrap caching
     std::function<std::vector<LanGame>()> lan_games;
     std::function<void(bool)> lan_scan; // start/stop looking for games on the network
     std::function<std::vector<std::string>()> local_addresses;

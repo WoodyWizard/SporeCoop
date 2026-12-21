@@ -1702,7 +1702,7 @@ static void handle_player_state(const net::PlayerState& s)
 static void handle_chat_message(uint8_t id, const std::string& t)
 {
     feed_kind("<" + g_sess.name_of(id) + "> " + t, "chat"); // never guessed from the words (BUG-0129)
-    chat_log(g_sess.name_of(id) + ": " + t, pfind::color_of(id)); // F2: in the writer's colour
+    chat_log(g_sess.name_of(id) + ": " + t, pfind::color_of(id), id, MessageType::Player); // F2 / BUG-2002
 }
 
 void setup_callbacks()
@@ -1744,8 +1744,7 @@ void reset_lobby()
     g_lobby.reset(g_role_fix); // a new session starts with no roles when g_role_fix is on (BUG-0064, BUG-1997)
     g_role_tracker.reset();
     g_role_client_sync.reset();
-    g_chat.clear();
-    g_chat_col.clear();
+    g_chat.reset();
 }
 
 // a host/join while a session is open: Session::host/join close the old one without cleanup

@@ -87,7 +87,7 @@ STAGE_FILES = {
 
 FEATURE_FILES = {
     'ui': [
-        'mods/coop/coop_ui.*', 'mods/coop/sui.*', 'mods/coop/notify.*', 'mods/coop/notify_text.h',
+        'mods/coop/coop_ui.*', 'mods/coop/chat_state.h', 'mods/coop/sui.*', 'mods/coop/notify.*', 'mods/coop/notify_text.h',
         'mods/coop/i18n.h', 'mods/coop/tooltip_wrap.h', 'mods/coop/typed_text.h',
         'mods/coop/recent_servers.h', 'mods/coop/mouse.*', 'mods/coop/fov.*', 'mods/coop/fov_logic.h',
         'mods/coop/autoupdate.*', 'mods/coop/adapters.*',

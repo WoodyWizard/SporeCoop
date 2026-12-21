@@ -157,6 +157,7 @@ struct Cache {
 };
 static std::map<Win, Cache> g_cache;
 static int g_chat_scroll;            // chat lines scrolled up from the newest (BUG-0129)
+static ChatWrapCache g_chat_wrap;    // BUG-2002: cached wrapped lines keyed by ChatState::revision + layout_fix
 constexpr size_t kChatCols = 70;     // letter cells of a chat line (680 px)
 
 // BUG-0904, BUG-0905, BUG-0908: labels center their text in their box (docs/08-ui.md), so a left-aligned label's box
@@ -2422,29 +2423,24 @@ static void refresh_lobby()
     enable(D.creation_next, arrows_enabled);
     enable(D.cup_prev, !creation_locked);
     enable(D.cup_next, !creation_locked);
-    // the chat history (50 lines kept): long lines wrapped by measured glyph width, scrolled with the arrows (BUG-0129, BUG-1623)
-    std::vector<std::string> chat;
-    std::vector<uint32_t> chat_col; // F2: the writer's colour of each wrapped line
-    {
-        std::vector<std::string> lines = A.chat ? A.chat() : std::vector<std::string>{};
-        std::vector<uint32_t> cols = A.chat_colors ? A.chat_colors() : std::vector<uint32_t>{};
-        for (size_t i = 0; i < lines.size(); i++) {
-            auto wrapped = g_layout_fix ? tooltip_wrap::wrap(lines[i], 630.f, 16)
-                                        : notify_text::wrap(lines[i], kChatCols);
-            for (auto& w : wrapped) {
-                chat.push_back(std::move(w));
-                chat_col.push_back(i < cols.size() && cols[i] ? cols[i] : kWhite);
-            }
-        }
-    }
+    // the chat history (50 lines kept): wrapped once per history revision, scrolled with the arrows (BUG-0129, BUG-1623, BUG-2002)
+    static const std::vector<ChatWrapCache::Line> kEmptyChat;
+    const ChatState* cs = A.chat_state ? A.chat_state() : nullptr;
+    const auto& chat = cs ? g_chat_wrap.sync(
+                                cs->revision, g_layout_fix, cs->messages, kWhite,
+                                [](const std::string& line) {
+                                    return g_layout_fix ? tooltip_wrap::wrap(line, 630.f, 16)
+                                                        : notify_text::wrap(line, kChatCols);
+                                })
+                          : kEmptyChat;
     const int nchat = two_rows ? 3 : 4; // BUG-1403: the creature row above the role row takes the 4th line
     g_chat_scroll = std::max(0, std::min(g_chat_scroll, (int)chat.size() - nchat));
     size_t first = chat.size() > (size_t)nchat ? chat.size() - nchat - (size_t)g_chat_scroll : 0;
     static uint32_t s_chat_col[4] = {kWhite, kWhite, kWhite, kWhite};
     static Win s_chat_w[4] = {};
     for (int i = 0; i < 4; i++) {
-        text(D.chat_lines[i], i < nchat && first + i < chat.size() ? chat[first + i] : "");
-        uint32_t c = first + i < chat.size() ? chat_col[first + i] : kWhite;
+        text(D.chat_lines[i], i < nchat && first + i < chat.size() ? chat[first + i].text : "");
+        uint32_t c = first + i < chat.size() ? chat[first + i].color : kWhite;
         if (D.chat_lines[i] && (c != s_chat_col[i] || D.chat_lines[i] != s_chat_w[i])) {
             sui::set_label_color(D.chat_lines[i], c);
             s_chat_col[i] = c;
@@ -2823,6 +2819,8 @@ static void open_dropdown(int row, int id)
         close_dropdown();
         return;
     }
+    g_chat_wrap.reset();
+    g_chat_scroll = 0;
     tooltip_clear();
     if (D.tip_bg)
         sui::set_visible(D.tip_bg, false);
@@ -2893,6 +2891,8 @@ static void open_worlds_dropdown(Win anchor, const std::vector<SavedWorld>& worl
         close_dropdown();
         return;
     }
+    g_chat_wrap.reset();
+    g_chat_scroll = 0;
     tooltip_clear();
     if (D.tip_bg)
         sui::set_visible(D.tip_bg, false);
@@ -3751,7 +3751,9 @@ static void tooltip_clear()
 static void tooltip_tick(double now, bool clicked)
 {
     if (!g_tooltips_fix || !g_want_open || !D.root || !sui::visible(D.root)) {
-        tooltip_clear();
+        g_chat_wrap.reset();
+    g_chat_scroll = 0;
+    tooltip_clear();
         g_tip_clicked = false;
         return;
     }
@@ -4215,7 +4217,9 @@ void open(bool on)
         if (D.root)
             sui::set_edit_text(D.name_edit, A.name()); // fresh values when the dialog appears
     } else {
-        tooltip_clear();
+        g_chat_wrap.reset();
+    g_chat_scroll = 0;
+    tooltip_clear();
     }
     g_dirty = true;
 }
@@ -4272,6 +4276,8 @@ void test_reset()
     g_shot_hidden_applied = false;
     g_shot_tag.clear();
     g_shot_caption.clear();
+    g_chat_wrap.reset();
+    g_chat_scroll = 0;
     tooltip_clear();
     g_tip_clicked = false;
     if (D.host_pw_edit)
@@ -4418,6 +4424,8 @@ void shutdown()
     g_shot_hidden_applied = false;
     g_shot_tag.clear();
     g_shot_caption.clear();
+    g_chat_wrap.reset();
+    g_chat_scroll = 0;
     tooltip_clear();
     close_dropdown();
     if (D.tip_bg)
@@ -4617,6 +4625,8 @@ void set_russian(bool ru)
 {
     i18n::set_lang(ru ? i18n::Lang::Ru : i18n::Lang::En, false);
     g_lang_rev++;
+    g_chat_wrap.reset();
+    g_chat_scroll = 0;
     tooltip_clear();
     if (g_dd_open)
         g_dd_want_close = true;
@@ -4633,6 +4643,8 @@ bool set_lang(const std::string& code)
         l = i18n::lang_from_win_primary((uint16_t)PRIMARYLANGID(GetUserDefaultUILanguage()));
     i18n::set_lang(l, is_auto);
     g_lang_rev++;
+    g_chat_wrap.reset();
+    g_chat_scroll = 0;
     tooltip_clear();
     if (g_dd_open)
         g_dd_want_close = true;
