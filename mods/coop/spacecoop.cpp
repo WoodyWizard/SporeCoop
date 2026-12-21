@@ -1,5 +1,6 @@
 #include "lifecycle.h"
 #include "spacecoop.h"
+#include "spacecoop_internal.h"
 #include "call_guard.h"
 #include "player_life.h"
 
@@ -42,42 +43,15 @@ using skg::vcall;
 
 namespace spacecoop {
 
-static const SkHost* H;
-static SkMod* M;
-static Ctx C;
-static bool g_ok;
+const SkHost* H;
+SkMod* M;
+Ctx C;
+bool g_ok;
 
-template <typename T>
-static T& F(void* p, uintptr_t off) { return *(T*)((uint8_t*)p + off); }
+// F<>, offsets, Kind, Key, DownShip live in spacecoop_internal.h (BUG-2000).
+float g_repair_dist = 60.f; // coop.space repairdist <m> (tests: 0 = nobody can repair)
 
-// cGameDataUFO (docs/re/space.md): locomotion +0x34, pos +0x38, combatant +0x508, max hp +0x534, state +0x53C,
-// hp +0x540, invincible +0x588, next vel +0x724, at dest +0x74C, dest +0x750, death cinematic handle +0x7F0
-constexpr uintptr_t kLoco = 0x34, kCombat = 0x508, kMaxHp = 0x534, kState = 0x53C, kHp = 0x540, kInvincible = 0x588,
-                    kNextVel = 0x724, kAtDest = 0x74C, kDest = 0x750, kCinematic = 0x7F0, kPos = 0x38;
-constexpr double kDownTime = 20.0, kRepairHold = 2.0;
-static float g_repair_dist = 60.f; // coop.space repairdist <m> (tests: 0 = nobody can repair)
-
-enum Kind : uint8_t {
-    K_DOWN = 1,
-    K_RAID = 2,
-    K_MISSION = 3,
-    K_TERRA = 4,
-    K_GIFT = 5,
-    K_GIFT_BACK = 6,
-    K_SCULPT = 7,
-    K_COLOUR = 8,
-    K_TERRA_REC = 9,
-    K_ADV_MISSION = 95,
-    K_MISSION_CLAIM = 96,
-    K_SUPERWEAPON = 97,
-    K_PLACE_OBJECT = 98,
-    K_WORLD_COMBAT = 99,
-    K_TOOL_FX = 100,
-    K_ENTITY_RENAME = 101,
-    K_ESCORT_STATE = 102
-};
-
-static uintptr_t a_PlayerUFOGet, a_Context, a_ActivePlanet, a_StarMgr, a_GetStarRecord, a_ModeSpace, a_EnterSystem,
+uintptr_t a_PlayerUFOGet, a_Context, a_ActivePlanet, a_StarMgr, a_GetStarRecord, a_ModeSpace, a_EnterSystem,
     a_LeavePlanet, a_TravelSystem, a_PlanetCleanup, a_PlanetCleanupMgr, a_AddHealth, a_SetHealth, a_Destroyed,
     a_SetState, a_TerraA, a_TerraW, a_TerraT, a_TerraMgr, a_SpaceGame, a_AddItemByKey, a_Trading, a_CreateTrading,
     a_AddMoney, a_PlayerEmpire, a_CinematicMgr, a_MessageMgr, a_MissionMgr, a_SetFlightSchool, a_SetMission201,
@@ -85,64 +59,18 @@ static uintptr_t a_PlayerUFOGet, a_Context, a_ActivePlanet, a_StarMgr, a_GetStar
     a_RequirePlanets, a_GetPlanetRecords, a_EmpireRequireHome, a_HomePlanetRec, a_CommMgrGet, a_CommRemovePtr,
     a_MarkMissionCompleted, a_AdvanceEmpireMission, a_HasMissionsAvail, a_SetTechLevel;
 
-struct Key {
-    uint32_t v[3];
-};
+// Key struct in spacecoop_internal.h.
 
 // ---- state ----
-static unsigned g_disable_off = 0; // space.disable off: a lethal hit next to a partner destroyed the ship
-static double g_down_until, g_repair_t, g_last_down;
-static bool g_down, g_down_fresh; // fresh: disabled since the last down_tick (BUG-0147)
-static bool g_helper_fix = true;   // coop.space helperfix 0: any partner here rescues, also a disabled or frozen one (BUG-0131)
-static bool g_repair_fix = true;   // coop.space repairfix 0: the old head start of up to 0.5 s (tests)
-COOP_FIX("space.helper", "BUG-0131", g_helper_fix, "space: a disabled or frozen partner does not count as a rescuer");
-COOP_FIX("space.repair", "BUG-0147", g_repair_fix, "space: a new disable starts its repair from 0");
-// BUG-0257: the 60 s between two disables belong to the Space world they happened in: a load (a
-// warm test reset, a rejoin that loads the host's world) starts a new game where the first lethal
-// hit disables again. Off: the time of the last disable counts across loads (before).
-static uint32_t g_last_down_epoch;
-static bool g_down_epoch_fix = true;
-COOP_FIX("space.down_epoch", "BUG-0257", g_down_epoch_fix, "space: the 60 s between two disables end with a load of the Space world");
 // BUG-1041: one direction table for every MSG_SPACE kind (net/validate.h space_dir): a kind used by the wrong side is
 // dropped. Off: the list of six host-only kinds before
 static bool g_dir_table = true;
 COOP_FIX("space.dir_table", "BUG-1041", g_dir_table, "space: every Space message kind is checked against who may send it (one table)");
-// BUG-0228, BUG-0229: the ship the disabled state was set on, with its object serial and the Space
-// world it lived in (spaceext::world_epoch). The invincible byte is cleared on that ship only, at
-// once in Space or owed until the first Space frame back in the same world (an editor, an
-// adventure, a session end outside Space); a trip to an editor pauses the 20 s, another world
-// (a load, the galaxy menu) ends the state without a death.
-struct DownShip {
-    game::LiveRef ref;
-    uint32_t epoch = 0;
-};
-static DownShip g_down_ship;
-static net::Vec3 g_down_pos{};
-static bool g_down_has_pos = false;
-static bool g_invincible_owed;
-static bool g_down_clear_fix = true; // off: clear only when in Space at the moment the state ends (0.7.3.0)
-static bool g_down_world_fix = true; // off: the 20 s run on outside Space, the first Space frame decides
-COOP_FIX("space.down_clear", "BUG-0228", g_down_clear_fix,
-         "space: the disabled ship's invincibility is cleared on the first Space frame back when the state ended outside Space");
-COOP_FIX("space.down_world", "BUG-0229", g_down_world_fix,
-         "space: a disabled state pauses in an editor / adventure and ends without a death in another Space world");
-static uint32_t g_down_world_ends, g_down_owed_cleared, g_down_owed_dropped;
-// BUG-0836: down_tick set the invincible byte every frame on the current own ship, not on the one the state was set
-// on (g_down_ship): a new ship object in the same world (a trip that rebuilds the player's UFO) got the byte, and the
-// end cleared only g_down_ship's, so the new ship stayed invincible until the next load. Now the byte is written only
-// on the recorded ship (or on any while no ship was recorded), and an end of the state that is not on the recorded
-// ship clears it on the current own ship too. `coop.fix space.down_ship_only off`: as 0.7.12.
-static bool g_down_ship_only_fix = true;
-COOP_FIX("space.down_ship_only", "BUG-0836", g_down_ship_only_fix,
-         "space: the disabled state's invincibility is set and cleared on the ship it was set on, not on a new ship");
-static uint32_t g_down_other_ship, g_down_other_cleared;
-static bool g_rescue_button_fix = true;
-COOP_FIX("space.rescue_button", "BUG-1959", g_rescue_button_fix, "space: hide expired rescue actions and stop them in Rivals");
-static std::unordered_map<uint8_t, double> g_partner_down; // partner -> until
-static uint32_t g_rescues, g_lost, g_raids_seen, g_raids_told, g_raid_bonus, g_missions_sent, g_tools_got,
+std::unordered_map<uint8_t, double> g_partner_down; // partner -> until
+uint32_t g_rescues, g_lost, g_raids_seen, g_raids_told, g_raid_bonus, g_missions_sent, g_tools_got,
     g_terra_sent, g_terra_got, g_gifts_sent, g_gifts_got, g_jumps, g_jump_rivals_blocked, g_respawns_forced;
 static uint32_t g_bad_origin; // MSG_SPACE dropped: a header that does not fit its sender
-static std::unordered_map<uint8_t, uint32_t> g_last_star; // partner -> last known StarID
+std::unordered_map<uint8_t, uint32_t> g_last_star; // partner -> last known StarID
 static uint64_t g_tut_last_peers; // BUG-1559: peers in Space already sent the host's tutorial mask
 // Space Galactic Adventure mission sync & NPC empire quest completion/claim sync (0.8.5.6)
 static bool g_adv_mission_fix = true;
@@ -201,32 +129,32 @@ PLAYER_STATE("spacecoop",
                          n++;
                  return n;
              });
-static bool g_applying;
+bool g_applying;
 CALL_GUARD("spacecoop.applying", g_applying); // BUG-1047
-static float g_terra_acc[3];
-static uint32_t g_terra_planet;
-static double g_terra_last;
+float g_terra_acc[3];
+uint32_t g_terra_planet;
+double g_terra_last;
 static std::unordered_map<void*, double> g_raid_since; // raid mission -> start
 static std::string g_last_raid_text;
 
-static bool connected() { return C.sess && C.sess->connected(); }
+bool connected() { return C.sess && C.sess->connected(); }
 
 // any cinematic of the game running (cCinematicManager +0x2C: 0 none, 2 playing; docs/re/space.md 7.2):
 // the death caption, but also the respawn caption "We've built you a new ship..." (CVG2SPG_short)
-static bool cinematic_playing()
+bool cinematic_playing()
 {
     void* cm = a_CinematicMgr ? cdecl_call<void*>(a_CinematicMgr) : nullptr;
     return cm && F<uint32_t>(cm, 0x2C) != 0;
 }
-static bool in_space() { return g_ok && !spaceext::away() && game::mode_id() == modes::kSpace; }
+bool in_space() { return g_ok && !spaceext::away() && game::mode_id() == modes::kSpace; }
 
-static void* my_ufo()
+void* my_ufo()
 {
     void* mgr = a_PlayerUFOGet ? cdecl_call<void*>(a_PlayerUFOGet) : nullptr;
     return mgr ? F<void*>(mgr, 0x40) : nullptr;
 }
 
-static net::Vec3 ufo_pos(void* u)
+net::Vec3 ufo_pos(void* u)
 {
     auto& p = F<float[3]>(u, kPos);
     return {p[0], p[1], p[2]};
@@ -239,7 +167,7 @@ static net::Vec3 ufo_pos(void* u)
 // apart in 3D and never repaired, though the top-down camera showed them on top of each other
 // (coop_space_rescue.py on GOG 2024, where the retried landings left the two players at different
 // zooms). So on a planet: the distance along the lower sphere, ignoring the altitude.
-static float repair_distance(const net::Vec3& a, const net::Vec3& b)
+float repair_distance(const net::Vec3& a, const net::Vec3& b)
 {
     uint32_t place = C.my_place ? C.my_place() : 0;
     float ra = std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z), rb = std::sqrt(b.x * b.x + b.y * b.y + b.z * b.z);
@@ -249,7 +177,7 @@ static float repair_distance(const net::Vec3& a, const net::Vec3& b)
     return net::dist(ua, ub) * std::min(ra, rb);
 }
 
-static uint32_t star_of(uint32_t place)
+uint32_t star_of(uint32_t place)
 {
     if (place & 0x80000000u)
         return place & 0x7FFFFFFFu;
@@ -260,7 +188,7 @@ static uint32_t star_of(uint32_t place)
 
 // GD-20 (BUG-1815): Co-op Space bonuses (rescue, raid/mission cash bonuses, mission tool cloning,
 // synced AOE Repair/Rally Call) are strictly Space Together only (never leaked to Space Rivals Allies).
-static bool coop_bonuses_allowed()
+bool coop_bonuses_allowed()
 {
     return spacelogic::coop_space_bonus_allowed(spacerivals::active(), spacerivals::stage_rivals_wanted(),
                                                 spaceext::rivals());
@@ -268,7 +196,7 @@ static bool coop_bonuses_allowed()
 
 // the partners in our place; `friends`: in Space Together all partners, in Space Rivals NONE (GD-20)
 // so rivals/allies in Rivals mode do not get co-op rescue or Together cash bonuses.
-static std::vector<Partner> partners_here(bool friends = true)
+std::vector<Partner> partners_here(bool friends)
 {
     std::vector<Partner> r;
     if (friends && !coop_bonuses_allowed())
@@ -284,7 +212,7 @@ static std::vector<Partner> partners_here(bool friends = true)
 
 // BUG-0131: the partners who can rescue or repair us: playing (a recent state, in the world, not
 // dead) and not disabled themselves. Two disabled ships next to each other repaired each other.
-static std::vector<Partner> helpers_here()
+std::vector<Partner> helpers_here()
 {
     std::vector<Partner> r = partners_here();
     if (g_helper_fix)
@@ -293,7 +221,7 @@ static std::vector<Partner> helpers_here()
     return r;
 }
 
-static void send(uint8_t kind, const net::Writer& body)
+void send(uint8_t kind, const net::Writer& body)
 {
     if (!connected())
         return;
@@ -324,7 +252,7 @@ static void send_unreliable(uint8_t kind, const net::Writer& body)
     }
 }
 
-static void send_to(uint8_t peer, uint8_t kind, const net::Writer& body)
+void send_to(uint8_t peer, uint8_t kind, const net::Writer& body)
 {
     if (!connected())
         return;
@@ -340,570 +268,7 @@ static void send_to(uint8_t peer, uint8_t kind, const net::Writer& body)
     }
 }
 
-static std::string name(uint8_t id) { return C.sess ? C.sess->name_of(id) : "?"; }
-
-// ---------------- rescue ----------------
-static void* my_combatant() { void* u = my_ufo(); return u ? (uint8_t*)u + kCombat : nullptr; }
-
-bool disabled() { return g_down; }
-
-int disable_cooldown_seconds()
-{
-    if (!H || !in_space() || g_down || !coop_bonuses_allowed() || !settings::on(settings::kSpaceDisable))
-        return 0;
-    if (g_last_down <= 0.0)
-        return 0;
-    if (g_down_epoch_fix && g_last_down_epoch != spaceext::world_epoch())
-        return 0;
-    double rem = 60.0 - (H->time_seconds() - g_last_down);
-    return rem > 0.0 ? (int)std::ceil(rem) : 0;
-}
-
-// BUG-0228 / BUG-1995: the recorded disabled ship is the player's live ship of this Space world
-static bool down_ship_here()
-{
-    void* u = g_down_ship.ref.p;
-    return u && in_space() && u == my_ufo() && g_down_ship.epoch == spaceext::world_epoch() && game::ufo_listed(u) &&
-           game::alive(g_down_ship.ref);
-}
-
-static void note_down_ship(void* u)
-{
-    game::LiveRef ref = (u && game::ufo_listed(u)) ? game::live_ref(u, spacelogic::kUfoNoun) : game::LiveRef{};
-    g_down_ship = {ref, spaceext::world_epoch()};
-    g_invincible_owed = false;
-}
-
-float filter_own_damage(void* ufo, float dmg, int type)
-{
-    if (!in_space() || !connected() || ufo != my_ufo() || type == 10)
-        return dmg;
-    if (g_down)
-        return 0.f;
-    float hp = F<float>(ufo, kHp);
-    double now = H->time_seconds();
-    // (a ship whose HP got to 1 or less through small hits is disabled too: `hp <= 1` used to let
-    // the next hit kill it next to the partner, play_space.py 2026-10-23)
-    bool cooling = now - g_last_down < 60 && (!g_down_epoch_fix || g_last_down_epoch == spaceext::world_epoch());
-    if (hp - dmg >= 1.f || F<int>(ufo, kState) == 2 || cooling)
-        return dmg;
-    if (!coop_bonuses_allowed())
-        return dmg; // GD-20: no co-op rescue in Space Rivals
-    auto here = helpers_here();
-    if (here.empty())
-        return dmg; // nobody can help: the native death
-    if (!settings::on(settings::kSpaceDisable)) { // F3 (BUG-0768): space.disable off: destroyed as in a solo game
-        g_disable_off++;
-        return dmg;
-    }
-    // disabled instead of destroyed: HP stays at 1, no more damage, no shooting
-    // GD-46: 60s cooldown starts on end_down(true) (rescue completion), not start of down.
-    g_down = true;
-    g_down_until = now + kDownTime;
-    g_down_pos = ufo_pos(ufo);
-    g_down_has_pos = true;
-    note_down_ship(ufo);
-    g_repair_t = 0; // invincible from the next frame on (down_tick): this hit still shows
-    g_down_fresh = g_repair_fix;
-    net::Writer w;
-    wire::space_core::Down{1, (uint8_t)kDownTime}.write(w);
-    send(K_DOWN, w);
-    if (C.notice)
-        C.notice(i18n::tr("your ship is disabled: a partner can repair it by flying close (20 s)"));
-    return std::max(0.f, hp - 1.f);
-}
-
-static void end_down(bool rescued)
-{
-    void* u = my_ufo();
-    g_down = false;
-    g_down_has_pos = false;
-    net::Writer w;
-    wire::space_core::Down{(uint8_t)(rescued ? 2 : 3), 0}.write(w);
-    send(K_DOWN, w);
-    g_invincible_owed = false;
-    g_down_ship = {};
-    if (rescued && H) {
-        g_last_down = H->time_seconds(); // GD-46: start 60s cooldown when rescue completes
-        g_last_down_epoch = spaceext::world_epoch();
-    }
-    if (!u)
-        return;
-    F<uint8_t>(u, kInvincible) = 0;
-    if (rescued) {
-        g_rescues++;
-        if (a_AddHealth)
-            thiscall<void>(a_AddHealth, (uint8_t*)u + kCombat, F<float>(u, kMaxHp) * 0.5f);
-        if (C.notice)
-            C.notice(i18n::tr("your ship is repaired"));
-        return;
-    }
-    // nobody came: the native death (cinematic, respawn at the nearest colony)
-    g_lost++;
-    if (a_SetHealth)
-        thiscall<void>(a_SetHealth, (uint8_t*)u + kCombat, 0.f);
-    F<int>(u, kState) = 2;
-    if (a_Destroyed)
-        thiscall<void>(a_Destroyed, u);
-}
-
-// BUG-0098: the rescue ends outside Space too (left the stage, a load, the session ended): the
-// singleton's ship pointer may be freed then. Clear the invincible byte only on the live own ship;
-// a new ship starts without it anyway.
-// BUG-0228: and only on the ship the state was set on (same pointer, serial and Space world), at
-// once in Space, else owed until the first Space frame back (down_owed_tick): in an editor or an
-// adventure the ship lives on with the byte at 1.
-static void clear_down_invincible()
-{
-    if (!g_down_clear_fix) {
-        void* u = my_ufo();
-        if (u && in_space() && game::ufo_listed(u) && game::object_alive(u))
-            F<uint8_t>(u, kInvincible) = 0;
-        return;
-    }
-    if (down_ship_here() && !cinematic_playing()) {
-        F<uint8_t>(g_down_ship.ref.p, kInvincible) = 0;
-        g_invincible_owed = false;
-        g_down_ship = {};
-        return;
-    }
-    g_invincible_owed = (bool)g_down_ship.ref;
-}
-
-// BUG-0228: an owed clear, at the top of the frame (also after the session ended)
-static void down_owed_tick()
-{
-    if (!g_invincible_owed || g_down || !in_space())
-        return;
-    if (g_down_ship.epoch != spaceext::world_epoch() || !game::ufo_listed(g_down_ship.ref.p) ||
-        !game::alive(g_down_ship.ref)) {
-        g_invincible_owed = false; // another world or the ship is gone: a new ship starts without the byte
-        g_down_ship = {};
-        g_down_owed_dropped++;
-        return;
-    }
-    if (g_down_ship.ref.p != my_ufo() || cinematic_playing())
-        return; // not the player's ship yet / a cinematic may hold the byte: next frame
-    F<uint8_t>(g_down_ship.ref.p, kInvincible) = 0;
-    g_invincible_owed = false;
-    g_down_ship = {};
-    g_down_owed_cleared++;
-    H->log(M, SK_INFO, "space: the disabled state ended outside Space: the ship's invincibility cleared on return");
-}
-
-// BUG-0229: while disabled, every frame (before the early return of tick): another Space world
-// ends the state without a death; outside Space in the same world (an editor, an adventure) the
-// 20 s stand still
-static void down_world_tick(double now)
-{
-    static double last = now;
-    double dt = std::min(0.5, std::max(0.0, now - last));
-    last = now;
-    if (!g_down || !g_down_world_fix)
-        return;
-    if (g_down_ship.epoch != spaceext::world_epoch()) {
-        g_down = false;
-        g_down_has_pos = false;
-        g_down_world_ends++;
-        H->log(M, SK_INFO, "space: the disabled state ended without a death: another Space world (epoch %u -> %u)",
-               g_down_ship.epoch, spaceext::world_epoch());
-        clear_down_invincible();
-        return;
-    }
-    if (!in_space())
-        g_down_until += dt;
-}
-
-static void down_tick(double now)
-{
-    if (!g_down)
-        return;
-    void* u = my_ufo();
-    if (!u || !in_space() || !connected()) {
-        g_down = false;
-        g_down_has_pos = false;
-        clear_down_invincible();
-        return;
-    }
-    if (!g_down_ship_only_fix || !g_down_ship.ref || down_ship_here())
-        F<uint8_t>(u, kInvincible) = 1;
-    else
-        g_down_other_ship++; // BUG-0836: another ship than the disabled one: not made invincible
-    // GD-46 (BUG-1814): Slow/damp disabled ship velocity so disabled ships are not mobile invincible aggro sponges.
-    if (down_ship_here() && !cinematic_playing()) {
-        if (skg::readable(u, kDest + 12)) {
-            auto& nv = F<float[3]>(u, kNextVel);
-            nv[0] = nv[1] = nv[2] = 0.0f;
-            F<uint8_t>(u, kAtDest) = 1;
-        }
-        if (g_down_has_pos) {
-            net::Vec3 cur = ufo_pos(u);
-            if (net::finite3(&cur.x) && net::finite3(&g_down_pos.x)) {
-                float prev_a[3] = {g_down_pos.x, g_down_pos.y, g_down_pos.z};
-                float cur_a[3] = {cur.x, cur.y, cur.z};
-                float dp[3] = {};
-                spacelogic::damp_disabled_ship_pos(prev_a, cur_a, dp);
-                g_down_pos = {dp[0], dp[1], dp[2]};
-                if (skg::readable(u, kDest + 12)) {
-                    F<float>(u, kDest) = dp[0];
-                    F<float>(u, kDest + 4) = dp[1];
-                    F<float>(u, kDest + 8) = dp[2];
-                }
-                if (skg::readable(u, kLoco + 4)) {
-                    void* vt = *(void**)((uint8_t*)u + kLoco);
-                    if (vt && skg::readable(vt, 0x40))
-                        vcall<void>((uint8_t*)u + kLoco, 0x38 / 4, (const float*)dp);
-                }
-            }
-        }
-    }
-    bool close_by = false;
-    for (auto& p : helpers_here())
-        if (repair_distance(p.pos, ufo_pos(u)) < g_repair_dist)
-            close_by = true;
-    static double last = now;
-    if (g_down_fresh) { // BUG-0147: the first step of a new disable is 0, not up to 0.5 s from the last one
-        g_down_fresh = false;
-        last = now;
-    }
-    double dt = std::min(0.5, now - last);
-    last = now;
-    g_repair_t = close_by ? g_repair_t + dt : std::max(0.0, g_repair_t - dt);
-    if (g_repair_t >= kRepairHold)
-        end_down(true);
-    else if (now > g_down_until) {
-        if (g_down_world_fix && g_down_ship.ref && !down_ship_here()) {
-            // BUG-0229: not the ship the state was set on (another world, a new ship): no death
-            g_down = false;
-            g_down_world_ends++;
-            H->log(M, SK_INFO, "space: the disabled state ended without a death: not the ship it was set on");
-            clear_down_invincible();
-            if (g_down_ship_only_fix && F<uint8_t>(u, kInvincible) && !cinematic_playing()) { // BUG-0836
-                F<uint8_t>(u, kInvincible) = 0;
-                g_down_other_cleared++;
-            }
-            return;
-        }
-        end_down(false);
-    }
-}
-
-// A destroyed ship waits for the end of its death cinematic (UFO message handler 0xC3B6A0 ->
-// Respawn). If that cinematic is gone but the ship is still dead (the end message was lost, e.g. a
-// fault in another listener of it), post the handler's own retry message 0x67B2A95: the game
-// respawns the ship the native way (docs/re/space.md 7.2).
-// BUG-1618: also catch a ship stuck at hp <= 0 (or state == 2) when kCinematic was already cleared to 0
-// (seen in Space Rivals playtest PLAYTEST-026 where guest3 stayed dead forever at hp=0/1500).
-static bool g_dead_respawn_fix = true;
-COOP_FIX("space.dead_no_cinematic_respawn", "BUG-1618", g_dead_respawn_fix,
-         "space: force native respawn (0x67B2A95) if the ship stays dead (hp<=0 or state=2) with no cinematic playing");
-static void respawn_tick(double now)
-{
-    static double stuck_since;
-    void* u = my_ufo();
-    if (!u || cinematic_playing() || !a_MessageMgr) {
-        stuck_since = 0;
-        return;
-    }
-    int st = F<int>(u, kState);
-    uint32_t cin = F<uint32_t>(u, kCinematic);
-    float hp = F<float>(u, kHp);
-    float max_hp = F<float>(u, kMaxHp);
-    bool dead_stuck = (st == 2 && cin != 0) ||
-                      (g_dead_respawn_fix && !g_down && (st == 2 || (max_hp > 0.f && hp <= 0.f)));
-    if (!dead_stuck) {
-        stuck_since = 0;
-        return;
-    }
-    if (!stuck_since)
-        stuck_since = now;
-    if (now - stuck_since < 5)
-        return;
-    stuck_since = now; // once per 5 s until the ship is back
-    if (g_dead_respawn_fix && st != 2)
-        F<int>(u, kState) = 2;
-    H->log(M, SK_WARN, "space: the ship is destroyed (state=%d hp=%.0f/%.0f cin=%08X) with no death cinematic: respawn (msg 0x67B2A95)",
-           st, hp, max_hp, cin);
-    if (void* mm = cdecl_call<void*>(a_MessageMgr))
-        vcall<void>(mm, 0x18 / 4, 0x67B2A95u, (void*)nullptr, (void*)nullptr, 0); // MessagePost
-    g_respawns_forced++;
-}
-
-// ---------------- jump ----------------
-static std::string travel_to(uint32_t star, bool force = false);
-
-// BUG-0072: the button of the co-op window shows the partner can_jump picks and presses jump(0xFF):
-// both take the first partner with a known star that is not mine (the old jump(0xFF) took the first
-// one with any known star, so a partner in my system made every press fail with 3 players), and
-// the notice names that partner (it named player 0). `coop.space jumpfix 0`: the old pick (tests).
-static bool g_jump_fix = true;
-COOP_FIX("space.jump", "BUG-0072", g_jump_fix, "space: Jump to picks a partner whose star is not mine, the notice names it");
-// BUG-1562: in Space Rivals, Jump to only targets allied partners (Relation::Ally) and refuses Neutral/War rivals.
-static bool g_jump_ally_fix = true;
-COOP_FIX("rivals.space_jump_ally", "BUG-1562", g_jump_ally_fix,
-         "rivals: Space Jump to targets allied partners only and blocks jumping to Neutral or War rivals");
-
-static bool space_rivals_active() { return spaceext::rivals() || spacerivals::active(); }
-static bool partner_is_jump_ally(uint8_t me, uint8_t peer_id)
-{
-    if (!space_rivals_active())
-        return true;
-    if (spacerivals::active())
-        return rivals::relation(me, peer_id) == rivals::Relation::Ally;
-    return spaceext::relation(me, peer_id) == spaceext::Relation::Ally;
-}
-
-static bool pick_jump_target(uint8_t to, uint8_t& id, uint32_t& star, bool skip_mine, bool* blocked_rival = nullptr)
-{
-    std::vector<spacelogic::JumpPartner> v;
-    const bool rivals_on = g_jump_ally_fix && space_rivals_active();
-    const uint8_t me = C.sess ? C.sess->my_id() : 0;
-    if (C.partners)
-        for (auto& p : C.partners()) {
-            uint32_t s = star_of(p.place);
-            if (!s && g_last_star.count(p.id))
-                s = g_last_star[p.id];
-            bool allied = !rivals_on || partner_is_jump_ally(me, p.id);
-            v.push_back({p.id, s, allied});
-        }
-    return spacelogic::pick_jump_target(v, star_of(C.my_place ? C.my_place() : 0), to, skip_mine, id, star, rivals_on,
-                                        blocked_rival);
-}
-
-static bool g_jump_selected_fix = true;
-COOP_FIX("space.jump_selected", "BUG-1945", g_jump_selected_fix, "space: offer Jump only for the selected reachable partner");
-
-bool can_jump(std::string& to, uint8_t target)
-{
-    if (!in_space() || !connected() || !C.partners || (g_jump_selected_fix && g_down))
-        return false;
-    uint8_t id = 0;
-    uint32_t star = 0;
-    if (!pick_jump_target(g_jump_selected_fix ? target : 0xFF, id, star, true))
-        return false;
-    to = name(!g_jump_selected_fix && target != 0xFF ? target : id);
-    return true;
-}
-
-std::string jump(uint8_t to)
-{
-    if (!in_space())
-        return "not in space";
-    if (g_down)
-        return "the ship is disabled";
-    uint8_t id = to;
-    uint32_t star = 0;
-    bool blocked_rival = false;
-    // a chosen partner in my system is still found (and refused below); "any partner" skips them
-    if (!pick_jump_target(to, id, star, to == 0xFF && g_jump_fix, &blocked_rival) && to == 0xFF && g_jump_fix) {
-        bool blocked2 = false;
-        pick_jump_target(to, id, star, false, &blocked2);
-        blocked_rival = blocked_rival || blocked2;
-    }
-    if (!star) {
-        if (blocked_rival) {
-            g_jump_rivals_blocked++;
-            return "cannot jump to a rival (allies only in Rivals mode)";
-        }
-        return "the partner's star is not known (in the galaxy view?)";
-    }
-    if (star == star_of(C.my_place ? C.my_place() : 0))
-        return "already in the partner's system";
-    std::string e = travel_to(star);
-    if (e.empty() && C.notice) {
-        char b[200];
-        snprintf(b, sizeof b, i18n::tr("jumped to %s's star system"),
-                 name(g_jump_fix ? id : (to == 0xFF ? 0 : to)).c_str());
-        C.notice(b);
-    }
-    return e;
-}
-
-std::string travel(uint32_t star)
-{
-    if (!in_space())
-        return "not in space";
-    if (g_down)
-        return "the ship is disabled";
-    if (star == star_of(C.my_place ? C.my_place() : 0))
-        return "already there";
-    return travel_to(star);
-}
-// BUG-1490 (audit SPC-16): two ways to jump went past the disabled check of jump() / travel(): travel_to_star (the
-// in-system step of the finale's "Fly to", which runs up to 30 s after its own check) and `jumpto` (the "Jump there"
-// button of a co-op contract's row, space_contracts.cpp jump_to): a disabled ship escaped its rescue window by a jump.
-// Now both refuse while the ship is disabled (`jumpto ... force` still jumps: tests). `coop.fix space.down_no_jump off`:
-// 0.7.16.1.
-static bool g_down_jump_fix = true;
-COOP_FIX("space.down_no_jump", "BUG-1490", g_down_jump_fix,
-         "space: a disabled ship can not jump away by a contract's Jump there button or the finale's Fly to");
-static uint32_t g_down_jumps_refused;
-std::string travel_to_star(uint32_t star)
-{
-    if (!in_space())
-        return "not in space";
-    if (g_down && g_down_jump_fix) {
-        g_down_jumps_refused++;
-        return "the ship is disabled";
-    }
-    return travel_to(star);
-}
-
-// BUG-0063: a click on a partner flying in the galaxy view teleports the ship next to it
-// (SpaceTeleportTo); it went past the disabled check and spent energy (TravelToStar; with none
-// left it damages the ship). The same guards and energy refund as travel_to.
-std::string teleport_in_galaxy(uint32_t star)
-{
-    static uintptr_t teleport = H->sym("Simulator::SpaceTeleportTo");
-    if (!in_space())
-        return "not in space";
-    if (g_down)
-        return "the ship is disabled";
-    if (!teleport || !a_Context)
-        return "symbols missing";
-    void* u = my_ufo();
-    if ((u && F<uint32_t>(u, kCinematic)) || cinematic_playing())
-        return "a cinematic is playing";
-    if (!u || cdecl_call<int>(a_Context) != 2)
-        return "not in the galaxy view";
-    void* rec = star_record(star);
-    if (!rec)
-        return "no star record";
-    float energy = F<float>(u, 0x7F4);
-    F<float>(u, 0x7F4) = std::max(energy, F<float>(u, 0x7F8));
-    cdecl_call<void>(teleport, rec);
-    F<float>(u, 0x7F4) = energy;
-    g_jumps++;
-    return "";
-}
-
-// cStarManager::GetStarRecord faults on an id that is not a star of this galaxy (seen with id 1,
-// 2026-10-23: GetStarRecord+0x32): look the record up in its table (+0xC8, 20-byte sectors whose
-// first dword is the record array, StarID = sector << 12 | index) and check the record's own id.
-// BUG-0092: the index is checked against the sector's end (+4) before the array is read; an id from
-// the network may name an index past it (`coop.space starfix 0`: the old read, for the tests).
-static bool g_star_fix = true;
-COOP_FIX_UNSAFE("space.star", "BUG-0092", g_star_fix, "space: a star id's index is checked against its table");
-static uint32_t g_star_oob; // lookups whose index was past the sector's end (read or refused)
-static uint32_t g_star_oob_read; // ... and read anyway (the old path)
-void* star_record(uint32_t id)
-{
-    if (!id || id == 0xFFFFFFFFu || !a_StarMgr)
-        return nullptr;
-    void* sm = cdecl_call<void*>(a_StarMgr);
-    if (!sm || IsBadReadPtr((uint8_t*)sm + 0xC8, 8))
-        return nullptr;
-    uint8_t* b = F<uint8_t*>(sm, 0xC8);
-    uint8_t* e = F<uint8_t*>(sm, 0xCC);
-    uint32_t sec = id >> 12, idx = id & 0xFFF;
-    if (!b || e < b || sec >= (uint32_t)((e - b) / 20) || IsBadReadPtr(b + sec * 20, 8))
-        return nullptr;
-    void** arr = F<void**>(b + sec * 20, 0);
-    void** arr_end = F<void**>(b + sec * 20, 4);
-    if (!arr)
-        return nullptr;
-    if (arr_end <= arr || idx >= (uint32_t)(arr_end - arr)) {
-        g_star_oob++;
-        if (g_star_fix)
-            return nullptr;
-        g_star_oob_read++;
-    }
-    if (IsBadReadPtr(arr + idx, 4))
-        return nullptr;
-    void* r = arr[idx];
-    if (!r || IsBadReadPtr(r, 0x74) || F<uint32_t>(r, 0x70) != id)
-        return nullptr;
-    return r;
-}
-
-// coop.space jumpto <star> [force] [old]: "old" = the 0.6 jump (TravelToStarSystem), for comparisons
-static bool g_jump_old;
-
-// The jump passes through the galaxy view for a moment. SystemToGalaxy posts 0x5E37A3B, whose handler
-// 0xFDABE0 shows what belongs to the player's first look at the galaxy (in the tutorial the caption
-// SPG_EnteredGalaxy_201 about the beacon, which waits for OK and then blocks the next jump, also in a
-// save without the interstellar drive; hints). The player does not see that galaxy view: skip the
-// handler once, right after the jump; a later real zoom-out shows it as usual.
-using GalaxyEntered_t = void(SK_THISCALL*)(void*);
-static GalaxyEntered_t o_GalaxyEntered;
-static double g_galaxy_pass_until;
-static uint32_t g_galaxy_msgs_skipped;
-static void __fastcall h_GalaxyEntered(void* self, void*)
-{
-    if (H->time_seconds() < g_galaxy_pass_until) {
-        g_galaxy_pass_until = 0;
-        g_galaxy_msgs_skipped++;
-        return;
-    }
-    o_GalaxyEntered(self);
-}
-
-static std::string travel_to(uint32_t star, bool force)
-{
-    static uintptr_t to_galaxy = H->sym("SporeCoop::cAppModeSpace_SystemToGalaxy"),
-                     teleport = H->sym("Simulator::SpaceTeleportTo"),
-                     active_rec = H->sym("Simulator::GetActiveStarRecord");
-    if (!a_ModeSpace || !a_EnterSystem || !a_LeavePlanet || !a_Context || !a_StarMgr || !a_GetStarRecord ||
-        !to_galaxy || !teleport || !active_rec)
-        return "symbols missing";
-    void* u = my_ufo();
-    // leaving the planet while the respawn caption still plays destroys the planet object its end
-    // handler uses: the next cinematic end faults and the ship is never respawned (docs/re/space.md 7.2)
-    if (((u && F<uint32_t>(u, kCinematic)) || cinematic_playing()) && !force)
-        return "a cinematic is playing";
-    void* mode = *(void**)a_ModeSpace;
-    int ctx = cdecl_call<int>(a_Context);
-    void* rec = star_record(star);
-    if (!rec)
-        return "no such star";
-    if (!mode || ctx < 0 || !u)
-        return "can't travel now";
-    if (rec == cdecl_call<void*>(active_rec)) {
-        if (ctx != 2)
-            return "already in that system";
-        thiscall<void>(a_EnterSystem, mode); // the galaxy view at that very star: just go in
-        g_jumps++;
-        return "";
-    }
-    // the player's own way (docs/re/space.md 7.3): planet -> system -> galaxy view, a free instant
-    // flight to the star (the space -flyto cheat), then into its system
-    if (ctx == 0) {
-        void* planet = a_ActivePlanet ? cdecl_call<void*>(a_ActivePlanet) : nullptr;
-        if (planet && a_PlanetCleanup && a_PlanetCleanupMgr && *(void**)a_PlanetCleanupMgr)
-            thiscall<void>(a_PlanetCleanup, *(void**)a_PlanetCleanupMgr, planet);
-        thiscall<void>(a_LeavePlanet, mode, 0);
-        ctx = cdecl_call<int>(a_Context);
-    }
-    if (g_jump_old) {
-        if (ctx == 2)
-            thiscall<void>(a_EnterSystem, mode);
-        thiscall<void>(a_TravelSystem, mode, rec, 1);
-        g_jumps++;
-        return "";
-    }
-    if (ctx == 1) {
-        if (o_GalaxyEntered)
-            g_galaxy_pass_until = H->time_seconds() + 5;
-        thiscall<void>(to_galaxy, mode);
-        ctx = cdecl_call<int>(a_Context);
-    }
-    if (ctx != 2) {
-        g_galaxy_pass_until = 0; // BUG-0095: no galaxy pass, so no skip left for the player's own zoom-out
-        return "can't reach the galaxy view";
-    }
-    // the flight costs energy (cSimulatorPlayerUFO::TravelToStar; with none left it damages the
-    // ship): the co-op jump is free, so the energy is put back afterwards
-    float energy = F<float>(u, 0x7F4);
-    F<float>(u, 0x7F4) = std::max(energy, F<float>(u, 0x7F8));
-    cdecl_call<void>(teleport, rec); // refunds the money, TravelToStar, snaps to the star
-    F<float>(u, 0x7F4) = energy;
-    bool there = cdecl_call<void*>(active_rec) == rec;
-    thiscall<void>(a_EnterSystem, mode); // the target's system, or back into the old one
-    if (!there)
-        return "the flight was refused";
-    g_jumps++;
-    return "";
-}
+std::string name(uint8_t id) { return C.sess ? C.sess->name_of(id) : "?"; }
 
 // ---------------- missions and raids ----------------
 static bool is_raid(void* m)
@@ -1767,7 +1132,7 @@ COOP_FIX("space.own_mirror_raids", "BUG-1487", g_own_mirror_raid_fix,
          "space: a raid on a partner's colony in my own star system gives no raid notice or bonus as if it were my colony");
 static uint32_t g_own_mirror_raids;
 
-static uint32_t player_pol()
+uint32_t player_pol()
 {
     void* emp = a_PlayerEmpire ? cdecl_call<void*>(a_PlayerEmpire) : nullptr;
     return emp && skg::readable(emp, 0x88) ? F<uint32_t>(emp, 0x84) : 0;
@@ -2518,329 +1883,6 @@ static void tut_sync_tick(double now)
     }
 }
 
-// ---------------- terraforming ----------------
-using Terra_t = void(SK_THISCALL*)(void*, void*, float);
-static Terra_t o_Terra[3];
-// BUG-0883: the deltas above go only to partners on the same planet (K_TERRA), and the game does not add a delta to
-// the record as it is: the terrain tick integrates it over seconds with a decay (0xC7FC50), so a partner elsewhere
-// could not add the sum to its record either. Terraforming done alone stayed in the user's game. Now, after the
-// player's own terraforming, the planet record's values (+0xB0 atmosphere, +0xB4 temperature, +0xB8 water) go to
-// everyone while they change (K_TERRA_REC, at most once a second, until 30 s after the last change); a partner who is
-// not on that planet, or is on it without terraforming running there (flag +0x2030 off), sets its record of the
-// planet to them. Off: deltas only, to partners on the planet (0.7.12 and before).
-static bool g_terra_elsewhere_fix = true;
-COOP_FIX("space.terra_elsewhere", "BUG-0883", g_terra_elsewhere_fix,
-         "space: terraforming done with no partner on the planet reaches the partners' planet records too");
-static uint32_t g_terra_rec_place, g_terra_rec_sent, g_terra_rec_got, g_terra_rec_set;
-static double g_terra_rec_until, g_terra_rec_last_send;
-static float g_terra_rec_last[3] = {-1, -1, -1};
-static void note_terra(int which, void* planet, float d)
-{
-    if (g_applying || !in_space() || !connected() || !a_ActivePlanet || planet != cdecl_call<void*>(a_ActivePlanet))
-        return;
-    uint32_t place = C.my_place ? C.my_place() : 0;
-    if (!(place & 0x40000000u))
-        return;
-    if (g_terra_planet != place) {
-        g_terra_acc[0] = g_terra_acc[1] = g_terra_acc[2] = 0;
-        g_terra_planet = place;
-    }
-    g_terra_acc[which] += d;
-    if (g_terra_rec_place != place)
-        g_terra_rec_last[0] = g_terra_rec_last[1] = g_terra_rec_last[2] = -1;
-    g_terra_rec_place = place; // BUG-0883
-    g_terra_rec_until = H->time_seconds() + 30;
-}
-
-// GD-21 (BUG-1815): Determine planet ownership & enforce Rivals War + protected homeworld gates.
-static bool local_owns_planet(uint32_t pid)
-{
-    if (!pid)
-        return false;
-    void* sr = star_record(pid & 0xFFFFFFu);
-    uint32_t sp = (sr && skg::readable(sr, 0x58)) ? F<uint32_t>(sr, 0x54) : 0xFFFFFFFFu;
-    uint32_t mp = player_pol();
-    return mp != 0xFFFFFFFFu && sp == mp && !spaceext::allies_own_mirror(pid);
-}
-
-static bool block_non_owner_homeworld(uint32_t pid)
-{
-    bool riv = space_rivals_active() || spaceext::rivals();
-    return pid && spacerivals::should_block_non_owner_homeworld_action(
-                      riv, spacerivals::is_protected_homeworld_planet(pid), local_owns_planet(pid));
-}
-
-static bool rivals_world_packet_allowed(uint8_t origin, uint32_t pid)
-{
-    bool riv = space_rivals_active() || spaceext::rivals();
-    if (!riv || !pid)
-        return true;
-    bool prot = spacerivals::is_protected_homeworld_planet(pid);
-    uint8_t owner_id = 0xFF;
-    if (local_owns_planet(pid)) {
-        owner_id = C.sess ? C.sess->my_id() : 0;
-    } else {
-        for (uint8_t id : spacemap::roster_ids()) {
-            const spacemap::Roster* ro = spacemap::roster_of(id);
-            if (!ro)
-                continue;
-            if (ro->home_planet == pid) {
-                owner_id = id;
-                break;
-            }
-            for (const auto& c : ro->colonies) {
-                if (c.planet == pid) {
-                    owner_id = id;
-                    break;
-                }
-            }
-            if (owner_id != 0xFF)
-                break;
-        }
-    }
-    bool sender_owns = (owner_id == origin);
-    bool target_rival_owned = (owner_id != 0xFF && owner_id != origin) || (prot && !sender_owns);
-    uint8_t check_target = (owner_id != 0xFF) ? owner_id : (C.sess ? C.sess->my_id() : 0);
-    bool at_war = space_rivals_active()
-                      ? rivals::at_war(check_target, origin)
-                      : (spaceext::relation(check_target, origin) == spaceext::Relation::War);
-    return spacerivals::allow_rivals_world_packet(riv, prot, sender_owns, target_rival_owned, at_war);
-}
-
-static void SK_THISCALL h_TerraA(void* tm, void* p, float d)
-{
-    if (!g_applying && in_space() && connected() && block_non_owner_homeworld(active_planet_id_now()))
-        return;
-    note_terra(0, p, d);
-    o_Terra[0](tm, p, d);
-}
-static void SK_THISCALL h_TerraW(void* tm, void* p, float d)
-{
-    if (!g_applying && in_space() && connected() && block_non_owner_homeworld(active_planet_id_now()))
-        return;
-    note_terra(1, p, d);
-    o_Terra[1](tm, p, d);
-}
-static void SK_THISCALL h_TerraT(void* tm, void* p, float d)
-{
-    if (!g_applying && in_space() && connected() && block_non_owner_homeworld(active_planet_id_now()))
-        return;
-    note_terra(2, p, d);
-    o_Terra[2](tm, p, d);
-}
-
-// BUG-0883: the record of the planet the player terraformed, sent while it changes
-static void* active_planet_record()
-{
-    void* p = in_space() && a_ActivePlanet ? cdecl_call<void*>(a_ActivePlanet) : nullptr;
-    void* rec = p && !IsBadReadPtr(p, 0x140) ? F<void*>(p, 0x13C) : nullptr;
-    return rec && !IsBadReadPtr(rec, 0xBC) ? rec : nullptr;
-}
-// BUG-1155: a K_TERRA_REC was skipped by a player whose game had not generated that star's planets or was not in Space
-// (BUG-1042's checks), and it is sent only while the planet changes (30 s): a player who was in an editor, far away
-// or not yet in the session never got the terraforming, and a guest's terraforming never reached the host's record
-// (so not its save) when the host had not generated that star. Now a skipped record waits and is applied once the
-// planet exists here in Space; the host keeps the latest values of each planet (its own and its guests') and sends
-// the ones of a star system to a partner who enters it, all of them to a partner who joins.
-// `coop.fix space.terra_rec_late off`: skipped, sent only while it changes (0.7.14).
-static bool g_terra_late_fix = true;
-COOP_FIX("space.terra_rec_late", "BUG-1155", g_terra_late_fix,
-         "space: a partner's terraforming reaches a game that generates that planet later or was outside Space, and a player who arrives later");
-struct TerraVals {
-    float v[3];
-};
-static std::unordered_map<uint32_t, TerraVals> g_terra_kept, g_terra_pending; // PlanetID -> record values
-static std::unordered_map<uint8_t, uint32_t> g_terra_partner_star;           // host: partner -> its star (0 galaxy)
-PLAYER_STATE("spacecoop.terra_partners", [](uint8_t id) { g_terra_partner_star.erase(id); },
-             [](uint8_t id) -> size_t { return g_terra_partner_star.count(id); });
-static uint32_t g_terra_epoch, g_terra_pended, g_terra_pend_applied, g_terra_resent;
-static double g_terra_late_last;
-constexpr size_t kTerraKeptMax = 64, kTerraPendingMax = 128;
-static void terra_keep(uint32_t planet, const float v[3])
-{
-    if (!g_terra_late_fix || !spaceext::is_host() || !(planet & 0xFFFFFFu))
-        return;
-    if (g_terra_kept.size() >= kTerraKeptMax && !g_terra_kept.count(planet))
-        g_terra_kept.erase(g_terra_kept.begin());
-    g_terra_kept[planet] = {{v[0], v[1], v[2]}};
-}
-static void terra_rec_tick(double now)
-{
-    if (!g_terra_elsewhere_fix || !g_terra_rec_place || now > g_terra_rec_until || now - g_terra_rec_last_send < 1.0)
-        return;
-    uint32_t mine = C.my_place ? C.my_place() : 0;
-    void* rec = mine == g_terra_rec_place ? active_planet_record() : nullptr;
-    if (!rec)
-        return;
-    float v[3] = {F<float>(rec, 0xB0), F<float>(rec, 0xB4), F<float>(rec, 0xB8)};
-    bool changed = false;
-    for (int i = 0; i < 3; i++)
-        changed |= std::fabs(v[i] - g_terra_rec_last[i]) > 0.0005f;
-    if (!changed)
-        return;
-    net::Writer w;
-    wire::space_core::TerraRec{g_terra_rec_place, {v[0], v[1], v[2]}}.write(w);
-    send(K_TERRA_REC, w);
-    terra_keep(g_terra_rec_place & 0x3FFFFFFFu, v); // BUG-1155
-    memcpy(g_terra_rec_last, v, sizeof v);
-    g_terra_rec_last_send = now;
-    g_terra_rec_until = now + 30;
-    g_terra_rec_sent++;
-}
-
-static void terra_tick(double now)
-{
-    if (now - g_terra_last < 0.5)
-        return;
-    g_terra_last = now;
-    terra_rec_tick(now);
-    if (!g_terra_planet || (!g_terra_acc[0] && !g_terra_acc[1] && !g_terra_acc[2]))
-        return;
-    bool here = false;
-    // BUG-1648: include Neutral/War rivals on the same planet so live terraforming animations sync in Space Rivals too.
-    for (auto& p : partners_here(false))
-        (void)p, here = true;
-    if (here) {
-        net::Writer w;
-        wire::space_core::Terra{g_terra_planet, {g_terra_acc[0], g_terra_acc[1], g_terra_acc[2]}}.write(w);
-        send(K_TERRA, w);
-        g_terra_sent++;
-    }
-    g_terra_acc[0] = g_terra_acc[1] = g_terra_acc[2] = 0;
-}
-
-// BUG-0749: the planet's terrain data (planet +0x154) integrates the atmosphere / temperature deltas into the planet
-// record (+0xB0 / +0xB4) only while its terraforming flag +0x2030 is on (0xC83280 -> 0xC7FC50): the game sets it when
-// the player's own terraforming tool hits (0x1050BC0 -> 0xC7E490(data, 1)) and clears it when the change is done. A
-// partner's deltas came without it, so they waited in +0x1FD4 / +0x1FD8 and the planet never changed on the partner's
-// game (terra_got counted, the record stayed). Now the received deltas switch the flag on as a tool does.
-// Off: the deltas only (0.7.11).
-static bool g_terra_apply_fix = true;
-COOP_FIX("space.terra_apply", "BUG-0749", g_terra_apply_fix,
-         "space: a partner's terraforming switches the planet's terraforming on, so its deltas change the planet");
-static uintptr_t a_TerraSetActive;
-static uint32_t g_terra_enabled;
-
-// BUG-1489 (audit SPC-15): K_TERRA's deltas went into the game unchecked (wire/space_core.h leaves non-finite values to
-// the handler, and only apply_terra_rec checked them): a NaN from a modified peer passes `d != 0` and the terrain tick
-// integrates it into the active planet's record (atmosphere / temperature / water NaN, saved with the world). Now a
-// non-finite delta refuses the message and a finite one is clamped to +-1 (spacelogic::terra_delta). Honest games send
-// small deltas of their own tools: no change for them. `coop.fix space.terra_finite off`: 0.7.16.1.
-static bool g_terra_finite_fix = true;
-COOP_FIX("space.terra_finite", "BUG-1489", g_terra_finite_fix,
-         "space: a partner's terraforming change with a non-finite value is refused, a huge one clamped");
-static uint32_t g_terra_refused;
-static void apply_terra(uint32_t planet_place, const float d_in[3])
-{
-    const float* d = d_in;
-    uint32_t mine = C.my_place ? C.my_place() : 0;
-    if (mine != planet_place || !a_TerraMgr || !a_ActivePlanet)
-        return;
-    void* tm = cdecl_call<void*>(a_TerraMgr);
-    void* p = cdecl_call<void*>(a_ActivePlanet);
-    if (!tm || !p)
-        return;
-    float dv[3] = {d[0], d[1], d[2]};
-    if (g_terra_finite_fix) // BUG-1489: a modified peer's NaN / inf / huge value never reaches the planet
-        for (int i = 0; i < 3; i++)
-            if (!spacelogic::terra_delta(d[i], dv[i])) {
-                g_terra_refused++;
-                return;
-            }
-    d = dv;
-    {
-        callguard::Hold applying(g_applying);
-        for (int i = 0; i < 3; i++)
-            if (d[i] != 0 && o_Terra[i])
-                o_Terra[i](tm, p, d[i]);
-        if (g_terra_apply_fix && a_TerraSetActive && (d[0] != 0 || d[2] != 0)) { // BUG-0749
-            void* data = !IsBadReadPtr(p, 0x158) ? F<void*>(p, 0x154) : nullptr;
-            if (data && !IsBadReadPtr(data, 0x2034) && !F<uint8_t>(data, 0x2030)) {
-                thiscall<void>(a_TerraSetActive, data, 1);
-                g_terra_enabled++;
-            }
-        }
-    }
-    g_terra_got++;
-}
-
-// BUG-0883: a partner's planet record values after its own terraforming
-// BUG-1042: a partner's K_TERRA_REC was written through cStarManager::GetPlanetRecord with no check: it indexes the star
-// table with no bound and reads records[i] of a star whose planets this game never generated (count +0xAC = 0: the null
-// read of BUG-0284), and it ran outside Space too. Now the star comes from the bounded star_record, its planets must be
-// generated here and the planet index under their count, and the game must be in Space; else the record is skipped.
-// `coop.fix space.terra_rec_checked off`: the unchecked call (0.7.13).
-static bool g_terra_rec_checked_fix = true;
-COOP_FIX("space.terra_rec_checked", "BUG-1042", g_terra_rec_checked_fix,
-         "space: a partner's terraforming record of a star not generated here, a bad id or one outside Space is skipped");
-static uint32_t g_terra_rec_skipped;
-// the record of PlanetID `planet` (index << 24 | star) through the game, or null when the game would read past its data
-static void* planet_record_checked(uint32_t planet)
-{
-    static uintptr_t get_rec = H->sym("Simulator::cStarManager::GetPlanetRecord");
-    void* sm = a_StarMgr ? cdecl_call<void*>(a_StarMgr) : nullptr;
-    if (!sm || !get_rec)
-        return nullptr;
-    if (g_terra_rec_checked_fix) {
-        void* star = star_record(planet & 0xFFFFFFu);
-        uint32_t i = (planet >> 24) & 0x3Fu;
-        if (!in_space() || !star || IsBadReadPtr(star, 0xB0) || i >= F<uint8_t>(star, 0xAC)) {
-            g_terra_rec_skipped++;
-            return nullptr;
-        }
-    }
-    return thiscall<void*>(get_rec, sm, planet & 0x3FFFFFFFu);
-}
-static bool apply_terra_rec(uint32_t planet_place, const float v[3])
-{
-    if (!g_terra_elsewhere_fix || !(planet_place & 0x40000000u) || !a_StarMgr)
-        return true;
-    uint32_t mine = C.my_place ? C.my_place() : 0;
-    void* rec = nullptr;
-    if (mine == planet_place) {
-        void* p = a_ActivePlanet ? cdecl_call<void*>(a_ActivePlanet) : nullptr;
-        void* data = p && !IsBadReadPtr(p, 0x158) ? F<void*>(p, 0x154) : nullptr;
-        if (data && !IsBadReadPtr(data, 0x2034) && F<uint8_t>(data, 0x2030))
-            return true; // terraforming runs here: the live deltas (K_TERRA) move this record
-        rec = active_planet_record();
-    } else
-        rec = planet_record_checked(planet_place & 0x3FFFFFFFu);
-    if (!rec || IsBadWritePtr(rec, 0xBC))
-        return false; // not generated here / outside Space (BUG-1155: waits)
-    for (int i = 0; i < 3; i++)
-        if (std::isfinite(v[i]))
-            F<float>(rec, 0xB0 + 4 * i) = i < 2 ? std::min(1.f, std::max(0.f, v[i])) : v[i];
-    g_terra_rec_set++;
-    return true;
-}
-static void on_terra_rec(uint32_t planet_place, const float v[3])
-{
-    g_terra_rec_got++;
-    uint32_t id = planet_place & 0x3FFFFFFFu;
-    terra_keep(id, v); // BUG-1155
-    if (apply_terra_rec(planet_place, v)) {
-        g_terra_pending.erase(id);
-        return;
-    }
-    if (g_terra_late_fix && g_terra_rec_checked_fix && (g_terra_pending.count(id) || g_terra_pending.size() < kTerraPendingMax)) {
-        g_terra_pending[id] = {{v[0], v[1], v[2]}};
-        g_terra_pended++;
-    }
-}
-static void send_terra_rec(uint32_t planet, const TerraVals& t)
-{
-    net::Writer w;
-    wire::space_core::TerraRec{planet | 0x40000000u, {t.v[0], t.v[1], t.v[2]}}.write(w);
-    send(K_TERRA_REC, w);
-    g_terra_resent++;
-}
-static void send_terra_rec_to(uint8_t peer, uint32_t planet, const TerraVals& t)
-{
-    net::Writer w;
-    wire::space_core::TerraRec{planet | 0x40000000u, {t.v[0], t.v[1], t.v[2]}}.write(w);
-    send_to(peer, K_TERRA_REC, w);
-    g_terra_resent++;
-}
 
 enum SuperweaponOp : uint8_t { SW_GENESIS = 1, SW_BUSTER_DET = 2, SW_BUSTER_FIN = 3, SW_MONOLITH = 4 };
 static spacelogic::EpochSet g_destroyed_planets; // BUG-1785 (SPACE-02): Host ledger of Planet-Bustered planets for rejoin replay
@@ -6863,50 +5905,6 @@ std::string debug(const std::vector<std::string>& a)
 
 } // namespace spacecoop
 
-// ---------------- the Space page: a partner's disabled ship (space_map.cpp has the partners' places) ----------------
-namespace spacecoop {
-static std::vector<spaceext::Row> squad_rows()
-{
-    std::vector<spaceext::Row> v;
-    if (!in_space() || !connected() || !C.partners || (g_rescue_button_fix && !coop_bonuses_allowed()))
-        return v;
-    uint32_t here = star_of(C.my_place ? C.my_place() : 0);
-    for (auto& p : C.partners()) {
-        uint32_t s = star_of(p.place);
-        bool known = s || g_last_star.count(p.id);
-        if (!s && known)
-            s = g_last_star[p.id];
-        spaceext::Row r;
-        auto down = g_partner_down.find(p.id);
-        if (down == g_partner_down.end())
-            continue; // where the partner is: the row of space_map.cpp
-        if (s && s == here)
-            r.text = p.name + spaceext::tr(": in your system", ": в вашей системе");
-        else if (!p.place)
-            r.text = p.name + spaceext::tr(": in the galaxy view", ": на карте галактики");
-        else
-            r.text = p.name + spaceext::tr(": in another star system", ": в другой звёздной системе");
-        r.text += spaceext::tr(" - ship disabled!", " - корабль подбит!");
-        r.color = 0xFFFF6040;
-        if (s && s != here && (!g_jump_ally_fix || !space_rivals_active() || partner_is_jump_ally(C.sess->my_id(), p.id))) {
-            r.button = spaceext::tr("Jump there", "Прыгнуть");
-            uint8_t id = p.id;
-            r.on_click = [id, until = down->second] {
-                auto current = g_partner_down.find(id);
-                if (g_rescue_button_fix && (!connected() || !coop_bonuses_allowed() || current == g_partner_down.end() ||
-                                            current->second != until))
-                    return;
-                std::string e = jump(id);
-                if (!e.empty() && C.notice)
-                    C.notice(std::string(i18n::tr("can't jump: ")) + i18n::tr(e.c_str()));
-            };
-        }
-        v.push_back(std::move(r));
-    }
-    return v;
-}
-static bool squad_reg = spaceext::add({.name = "squad", .rows = squad_rows});
-} // namespace spacecoop
 
 namespace spaceext {
 bool starter_tools_sync() { return spacecoop::g_starter_tools_fix; }
