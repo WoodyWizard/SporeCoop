@@ -144,11 +144,24 @@ endif
 
 unit-parts: $(UNIT_PARTS)
 
+# Separate host test build directories per instrumentation mode + compiler/flags stamp (BUG-1993):
+# switching between SKIP_SANITIZERS=1 and normal builds, or upgrading HOSTCXX, never reuses stale binaries.
+HOST_REGULAR := $(B)/host/regular
+HOST_ASAN    := $(B)/host/asan-ubsan
+HOST_TSAN    := $(B)/host/tsan
+HOST_UNIT_DIR := $(if $(filter 1,$(SKIP_SANITIZERS)),$(HOST_REGULAR),$(HOST_ASAN))
+HOSTCXX_VER  := $(shell $(HOSTCXX) --version 2>/dev/null | head -1)
+HOST_CFG_SIG := $(subst ','\'',$(HOSTCXX)|$(HOSTCXX_VER)|$(SAN))
+HOST_CFG_STAMP := $(HOST_UNIT_DIR)/.build_cfg
+ifeq ($(filter clean,$(MAKECMDGOALS)),)
+_HOST_CFG_SYNC := $(shell mkdir -p "$(HOST_UNIT_DIR)" && printf '%s\n' '$(HOST_CFG_SIG)' > "$(HOST_CFG_STAMP).tmp" && (cmp -s "$(HOST_CFG_STAMP).tmp" "$(HOST_CFG_STAMP)" 2>/dev/null && rm -f "$(HOST_CFG_STAMP).tmp" || mv "$(HOST_CFG_STAMP).tmp" "$(HOST_CFG_STAMP)"))
+endif
+
 unit-net:
-	@mkdir -p $(B)/host
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall -Imods/coop -o $(B)/host/net_tests mods/coop/net/*.cpp updater/pack.cpp updater/sha256.cpp tests/net_tests.cpp
-	python3 tools/tests/shards.py $(NET_SHARDS) $(B)/host/net_tests
-	python3 tools/tests/fakepeer_check.py $(B)/host/net_tests
+	@mkdir -p $(HOST_REGULAR)
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall -Imods/coop -o $(HOST_REGULAR)/net_tests mods/coop/net/*.cpp updater/pack.cpp updater/sha256.cpp tests/net_tests.cpp
+	python3 tools/tests/shards.py $(NET_SHARDS) $(HOST_REGULAR)/net_tests
+	python3 tools/tests/fakepeer_check.py $(HOST_REGULAR)/net_tests
 
 unit-lab:
 	python3 tools/tests/lab_selftest.py
@@ -164,53 +177,55 @@ unit-verdict:
 	python3 tools/tests/labverdict_selftest.py
 
 unit-fuzz: sanitizer-probe
-	@mkdir -p $(B)/host
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall -fsanitize=address,undefined -fno-omit-frame-pointer -Imods/coop -o $(B)/host/fuzz_decoders mods/coop/net/*.cpp updater/pack.cpp updater/sha256.cpp tests/fuzz_decoders.cpp
-	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 $(B)/host/fuzz_decoders
+	@mkdir -p $(HOST_ASAN)
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall -fsanitize=address,undefined -fno-omit-frame-pointer -Imods/coop -o $(HOST_ASAN)/fuzz_decoders mods/coop/net/*.cpp updater/pack.cpp updater/sha256.cpp tests/fuzz_decoders.cpp
+	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 $(HOST_ASAN)/fuzz_decoders
 
-# Incremental, parallel C++ host unit tests: each binary compiles with -MMD -MP only when its sources/headers change.
+# Incremental, parallel C++ host unit tests: each binary compiles with -MMD -MP only when its sources/headers or
+# compiler/flags stamp ($(HOST_CFG_STAMP)) change, isolated into $(HOST_UNIT_DIR) (regular vs asan-ubsan).
 UNIT_CPP_SIMPLE := validate_tests cell_tests cell_rivals_tests npc_tests social_tests space_tests civ_tests store_tests \
 	species_tests core_tests dna_tests own_progress_tests revive_tests party_tests display_fov_tests adventure_tests rivals_tests \
 	adv_editor_tests creature_rivals_tests civ_rivals_tests space_rivals_tests history_rivals_tests \
 	editor_depth_tests library_tests tribe_tests tribe_rivals_tests wire_tests text_tests
-UNIT_CPP_BINS := $(addprefix $(B)/host/,$(UNIT_CPP_SIMPLE)) \
-	$(B)/host/path_mask_tests $(B)/host/jpeg_tests $(B)/host/fixes_tests $(B)/host/readable_cache_tests \
-	$(B)/host/sim_chaos_tests
+UNIT_CPP_BINS := $(addprefix $(HOST_UNIT_DIR)/,$(UNIT_CPP_SIMPLE)) \
+	$(HOST_UNIT_DIR)/path_mask_tests $(HOST_UNIT_DIR)/jpeg_tests $(HOST_UNIT_DIR)/fixes_tests $(HOST_UNIT_DIR)/readable_cache_tests \
+	$(HOST_UNIT_DIR)/sim_chaos_tests
 UNIT_CPP_DEPS := $(addsuffix .d,$(UNIT_CPP_BINS))
 
-$(addprefix $(B)/host/,$(UNIT_CPP_SIMPLE)): $(B)/host/%: tests/%.cpp | $(B)/host
+$(addprefix $(HOST_UNIT_DIR)/,$(UNIT_CPP_SIMPLE)): $(HOST_UNIT_DIR)/%: tests/%.cpp $(HOST_CFG_STAMP) | $(HOST_UNIT_DIR)
 	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -MMD -MP -MF $@.d -o $@ $<
 
-$(B)/host/path_mask_tests: tests/path_mask_tests.cpp | $(B)/host
+$(HOST_UNIT_DIR)/path_mask_tests: tests/path_mask_tests.cpp $(HOST_CFG_STAMP) | $(HOST_UNIT_DIR)
 	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -MMD -MP -MF $@.d -o $@ $<
 
-$(B)/host/jpeg_tests: tests/jpeg_tests.cpp sporekit/jpeg.cpp | $(B)/host
+$(HOST_UNIT_DIR)/jpeg_tests: tests/jpeg_tests.cpp sporekit/jpeg.cpp $(HOST_CFG_STAMP) | $(HOST_UNIT_DIR)
 	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -MMD -MP -MF $@.d -o $@ tests/jpeg_tests.cpp sporekit/jpeg.cpp
 
-$(B)/host/fixes_tests: tests/fixes_tests.cpp mods/coop/fixes.cpp | $(B)/host
+$(HOST_UNIT_DIR)/fixes_tests: tests/fixes_tests.cpp mods/coop/fixes.cpp $(HOST_CFG_STAMP) | $(HOST_UNIT_DIR)
 	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -MMD -MP -MF $@.d -o $@ tests/fixes_tests.cpp mods/coop/fixes.cpp
 
-$(B)/host/readable_cache_tests: tests/readable_cache_tests.cpp | $(B)/host
+$(HOST_UNIT_DIR)/readable_cache_tests: tests/readable_cache_tests.cpp $(HOST_CFG_STAMP) | $(HOST_UNIT_DIR)
 	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Isdk/include -MMD -MP -MF $@.d -o $@ $<
 
-$(B)/host/sim_chaos_tests: tests/sim_chaos_tests.cpp tests/sim_harness.h $(wildcard mods/coop/net/*.cpp mods/coop/net/*.h) updater/sha256.cpp | $(B)/host
+$(HOST_UNIT_DIR)/sim_chaos_tests: tests/sim_chaos_tests.cpp tests/sim_harness.h $(wildcard mods/coop/net/*.cpp mods/coop/net/*.h) updater/sha256.cpp $(HOST_CFG_STAMP) | $(HOST_UNIT_DIR)
 	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -MMD -MP -MF $@.d -o $@ mods/coop/net/*.cpp updater/sha256.cpp tests/sim_chaos_tests.cpp
 
-$(B)/host:
-	@mkdir -p $(B)/host/jpeg
+$(HOST_UNIT_DIR):
+	@mkdir -p $(HOST_UNIT_DIR)/jpeg
 
 unit-cpp: sanitizer-probe $(UNIT_CPP_BINS)
-	@mkdir -p $(B)/host/jpeg
-	@for t in $(UNIT_CPP_SIMPLE); do $(B)/host/$$t || exit 1; done
-	$(B)/host/path_mask_tests
-	@! $(B)/host/path_mask_tests --old > $(B)/host/path_mask_tests_old.txt || { echo "path_mask_tests --old must fail (BUG-1124)"; exit 1; }
-	$(B)/host/jpeg_tests $(B)/host/jpeg
-	python3 tools/tests/jpeg_check.py $(B)/host/jpeg
-	$(B)/host/fixes_tests $(wildcard mods/coop/*.cpp mods/coop/*.h mods/coop/net/*.cpp mods/coop/net/*.h updater/*.cpp updater/*.h)
-	$(B)/host/readable_cache_tests
-	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 $(B)/host/sim_chaos_tests
+	@mkdir -p $(HOST_UNIT_DIR)/jpeg
+	@for t in $(UNIT_CPP_SIMPLE); do $(HOST_UNIT_DIR)/$$t || exit 1; done
+	$(HOST_UNIT_DIR)/path_mask_tests
+	@! $(HOST_UNIT_DIR)/path_mask_tests --old > $(HOST_UNIT_DIR)/path_mask_tests_old.txt || { echo "path_mask_tests --old must fail (BUG-1124)"; exit 1; }
+	$(HOST_UNIT_DIR)/jpeg_tests $(HOST_UNIT_DIR)/jpeg
+	python3 tools/tests/jpeg_check.py $(HOST_UNIT_DIR)/jpeg
+	$(HOST_UNIT_DIR)/fixes_tests $(wildcard mods/coop/*.cpp mods/coop/*.h mods/coop/net/*.cpp mods/coop/net/*.h updater/*.cpp updater/*.h)
+	$(HOST_UNIT_DIR)/readable_cache_tests
+	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 $(HOST_UNIT_DIR)/sim_chaos_tests
 
 unit-lint:
+	@mkdir -p $(B)/host
 	python3 tools/re_lint.py
 	python3 tools/docs_lint.py
 	python3 tools/glyph_lint.py
@@ -243,32 +258,32 @@ unit-symbols: $(B)/coop.dll $(B)/sporekit.dll $(B)/steam_api.dll
 
 # the same unit tests under AddressSanitizer: a freed object used later fails here (BUG-0029)
 test-asan: sanitizer-probe
-	@mkdir -p $(B)/host
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall -fsanitize=address,undefined -fno-omit-frame-pointer -Imods/coop -o $(B)/host/net_tests_asan mods/coop/net/*.cpp updater/pack.cpp updater/sha256.cpp tests/net_tests.cpp
-	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 python3 tools/tests/shards.py $(NET_SHARDS) $(B)/host/net_tests_asan
+	@mkdir -p $(HOST_ASAN)
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall -fsanitize=address,undefined -fno-omit-frame-pointer -Imods/coop -o $(HOST_ASAN)/net_tests_asan mods/coop/net/*.cpp updater/pack.cpp updater/sha256.cpp tests/net_tests.cpp
+	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 python3 tools/tests/shards.py $(NET_SHARDS) $(HOST_ASAN)/net_tests_asan
 	@# --nofix: every fix test runs to the end and fails (BUG-0214: it used to abort at test_dbbf_wrap); every shard
 	@# must reach its end, the FAILs counted over all of them
 	@ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 python3 tools/tests/shards.py $(NET_SHARDS) \
-	  $(B)/host/net_tests_asan --nofix --expect-fail --out $(B)/host/net_tests_nofix.txt \
+	  $(HOST_ASAN)/net_tests_asan --nofix --expect-fail --out $(HOST_ASAN)/net_tests_nofix.txt \
 	  || { echo "net_tests_asan --nofix: expected FAILs to the end"; exit 1; }
 	@# the decoder bounds fixes' off side reads out of bounds: ASan must stop it (BUG-0208, BUG-0047)
-	@! ASAN_OPTIONS=detect_leaks=0 $(B)/host/net_tests_asan --old-dbbf > $(B)/host/net_tests_old_dbbf.txt 2>&1 \
-	  && grep -q 'AddressSanitizer' $(B)/host/net_tests_old_dbbf.txt || { echo "net_tests_asan --old-dbbf: ASan did not report"; exit 1; }
-	@! ASAN_OPTIONS=detect_leaks=0 $(B)/host/net_tests_asan --old-refpack > $(B)/host/net_tests_old_refpack.txt 2>&1 \
-	  && grep -q 'AddressSanitizer' $(B)/host/net_tests_old_refpack.txt || { echo "net_tests_asan --old-refpack: ASan did not report"; exit 1; }
+	@! ASAN_OPTIONS=detect_leaks=0 $(HOST_ASAN)/net_tests_asan --old-dbbf > $(HOST_ASAN)/net_tests_old_dbbf.txt 2>&1 \
+	  && grep -q 'AddressSanitizer' $(HOST_ASAN)/net_tests_old_dbbf.txt || { echo "net_tests_asan --old-dbbf: ASan did not report"; exit 1; }
+	@! ASAN_OPTIONS=detect_leaks=0 $(HOST_ASAN)/net_tests_asan --old-refpack > $(HOST_ASAN)/net_tests_old_refpack.txt 2>&1 \
+	  && grep -q 'AddressSanitizer' $(HOST_ASAN)/net_tests_old_refpack.txt || { echo "net_tests_asan --old-refpack: ASan did not report"; exit 1; }
 	@echo "net_tests_asan: --nofix ran to the end, --old-dbbf and --old-refpack died under ASan"
 
 # the setup's shared release state under ThreadSanitizer (BUG-0077; `release_tsan --old` must fail)
 test-tsan: sanitizer-probe
-	@mkdir -p $(B)/host
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall -fsanitize=thread -o $(B)/host/release_tsan tests/release_tsan.cpp updater/pack.cpp updater/sha256.cpp
-	TSAN_OPTIONS=halt_on_error=1 $(TSAN_RUN)$(B)/host/release_tsan
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall -fsanitize=thread -Imods/coop -o $(B)/host/core_tests_tsan tests/core_tests.cpp
-	TSAN_OPTIONS=halt_on_error=1 $(TSAN_RUN)$(B)/host/core_tests_tsan
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall -fsanitize=thread -Imods/coop -o $(B)/host/net_tests_tsan mods/coop/net/*.cpp updater/pack.cpp updater/sha256.cpp tests/net_tests.cpp
-	TSAN_OPTIONS=halt_on_error=1 python3 tools/tests/shards.py $(NET_SHARDS) $(TSAN_RUN)$(B)/host/net_tests_tsan
-	@! TSAN_OPTIONS=halt_on_error=1 $(TSAN_RUN)$(B)/host/release_tsan --old-merge > $(B)/host/release_tsan_old_merge.txt 2>&1 \
-	  || { cat $(B)/host/release_tsan_old_merge.txt; echo "release_tsan --old-merge must fail (BUG-0244)"; exit 1; }
+	@mkdir -p $(HOST_TSAN)
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall -fsanitize=thread -o $(HOST_TSAN)/release_tsan tests/release_tsan.cpp updater/pack.cpp updater/sha256.cpp
+	TSAN_OPTIONS=halt_on_error=1 $(TSAN_RUN)$(HOST_TSAN)/release_tsan
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall -fsanitize=thread -Imods/coop -o $(HOST_TSAN)/core_tests_tsan tests/core_tests.cpp
+	TSAN_OPTIONS=halt_on_error=1 $(TSAN_RUN)$(HOST_TSAN)/core_tests_tsan
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall -fsanitize=thread -Imods/coop -o $(HOST_TSAN)/net_tests_tsan mods/coop/net/*.cpp updater/pack.cpp updater/sha256.cpp tests/net_tests.cpp
+	TSAN_OPTIONS=halt_on_error=1 python3 tools/tests/shards.py $(NET_SHARDS) $(TSAN_RUN)$(HOST_TSAN)/net_tests_tsan
+	@! TSAN_OPTIONS=halt_on_error=1 $(TSAN_RUN)$(HOST_TSAN)/release_tsan --old-merge > $(HOST_TSAN)/release_tsan_old_merge.txt 2>&1 \
+	  || { cat $(HOST_TSAN)/release_tsan_old_merge.txt; echo "release_tsan --old-merge must fail (BUG-0244)"; exit 1; }
 
 # Windows-side unit tests (file handling of the updater and of received worlds), run under Wine in
 # a lane's bottle by tools/tests/win_unit.py (lab test win_unit)
@@ -294,9 +309,9 @@ FUZZ_CXX ?= clang++
 FUZZ_SECONDS ?= 60
 .PHONY: fuzz
 fuzz:
-	@mkdir -p $(B)/host/fuzz-corpus
-	$(FUZZ_CXX) -std=c++20 -O1 -g -Wall -Wno-unused-function -DFUZZ_LIBFUZZER -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -Imods/coop -o $(B)/host/fuzz_lib mods/coop/net/*.cpp updater/pack.cpp updater/sha256.cpp tests/fuzz_decoders.cpp
-	cd $(B)/host && ASAN_OPTIONS=detect_leaks=0 ./fuzz_lib -max_total_time=$(FUZZ_SECONDS) -max_len=4096 -timeout=10 -rss_limit_mb=2048 -print_final_stats=1 fuzz-corpus
+	@mkdir -p $(B)/host/fuzz-corpus $(HOST_ASAN)
+	$(FUZZ_CXX) -std=c++20 -O1 -g -Wall -Wno-unused-function -DFUZZ_LIBFUZZER -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -Imods/coop -o $(HOST_ASAN)/fuzz_lib mods/coop/net/*.cpp updater/pack.cpp updater/sha256.cpp tests/fuzz_decoders.cpp
+	cd $(B)/host && ASAN_OPTIONS=detect_leaks=0 ./asan-ubsan/fuzz_lib -max_total_time=$(FUZZ_SECONDS) -max_len=4096 -timeout=10 -rss_limit_mb=2048 -print_final_stats=1 fuzz-corpus
 
 # the toolchain folder this Makefile uses (tools/package.sh, tools/tests/update_check.py ask here)
 .PHONY: toolchain-path

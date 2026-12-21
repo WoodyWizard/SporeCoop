@@ -1218,12 +1218,51 @@ def test_wtgc():
             pr.wait()
 
 
+def test_build_cfg():
+    """Makefile host build isolation: SKIP_SANITIZERS=1 -> normal never reuses non-ASan binaries, and compiler/flags
+    changes in .build_cfg force a rebuild without `make clean` (BUG-1993)."""
+    print('build_cfg:')
+    bdir = os.path.join(TMP, 'b')
+    # Strip CI so the local-only SKIP_SANITIZERS=1 leg works even when tools_selftest runs under CI=true.
+    env = {k: v for k, v in os.environ.items() if k != 'CI'}
+    reg_bin = os.path.join(bdir, 'host', 'regular', 'core_tests')
+    san_bin = os.path.join(bdir, 'host', 'asan-ubsan', 'core_tests')
+    r1 = subprocess.run(['make', '-C', ROOT, '--no-print-directory', f'B={bdir}', 'SKIP_SANITIZERS=1', reg_bin],
+                        env=env, capture_output=True, text=True, timeout=120)
+    check(r1.returncode == 0 and os.path.isfile(reg_bin),
+          f'SKIP_SANITIZERS=1 built {reg_bin} ({r1.stderr[-200:]})')
+    # Switch directly to normal (ASan+UBSan) build without make clean
+    r2 = subprocess.run(['make', '-C', ROOT, '--no-print-directory', f'B={bdir}', san_bin],
+                        env=env, capture_output=True, text=True, timeout=120)
+    check(r2.returncode == 0 and os.path.isfile(san_bin),
+          f'normal build built {san_bin} without make clean ({r2.stderr[-200:]})')
+    # Check ASan runtime symbols via nm (regular lacks __asan_init, asan-ubsan has it - static or dynamic)
+    nm_reg = subprocess.run(['nm', reg_bin], capture_output=True, text=True)
+    nm_san = subprocess.run(['nm', san_bin], capture_output=True, text=True)
+    if nm_reg.returncode == 0 and nm_san.returncode == 0:
+        check('__asan_init' not in nm_reg.stdout, 'regular/core_tests has no __asan_init')
+        check('__asan_init' in nm_san.stdout, 'asan-ubsan/core_tests is instrumented with __asan_init')
+    else:
+        check(False, f'nm failed on host binaries ({nm_reg.returncode}, {nm_san.returncode})')
+    # Up-to-date check (make -q returns 0 when nothing changed)
+    q_clean = subprocess.run(['make', '-C', ROOT, '--no-print-directory', '-q', f'B={bdir}', san_bin],
+                             env=env, capture_output=True, text=True, timeout=30)
+    check(q_clean.returncode == 0, f'unchanged config is up to date (make -q rc={q_clean.returncode})')
+    # Simulate compiler upgrade by rewriting .build_cfg to an older compiler version; make -q must report stale (rc=1)
+    stamp = os.path.join(bdir, 'host', 'asan-ubsan', '.build_cfg')
+    with open(stamp, 'w', encoding='utf-8') as f:
+        f.write('clang++|clang version 0.0.0-old|-fsanitize=address,undefined\n')
+    q_stale = subprocess.run(['make', '-C', ROOT, '--no-print-directory', '-q', f'B={bdir}', san_bin],
+                             env=env, capture_output=True, text=True, timeout=30)
+    check(q_stale.returncode == 1, f'compiler version change marks binary stale (make -q rc={q_stale.returncode})')
+
+
 CHECKS = {'noenv': test_noenv, 'docslint': test_docslint, 'kill': test_kill, 'fixture': test_fixture, 'headless': test_headless, 'tickets': test_tickets,
           'tickets_check': test_tickets_check, 'relint': test_relint,
           'release': test_release, 'triage': test_triage, 'campaign': test_campaign, 'mergelogs': test_mergelogs,
           'worldstate': test_worldstate, 'testlint': test_testlint,
           'trail': test_trail, 'laa': test_laa, 'symlist': test_symlist, 'bootfault': test_bootfault,
-          'wtgc': test_wtgc}
+          'wtgc': test_wtgc, 'build_cfg': test_build_cfg}
 
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--kill-inside']:

@@ -11,7 +11,7 @@ import sys
 import threading
 
 ROOT = Path(__file__).resolve().parents[2]
-HOST = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / 'build' / 'host' / ('net_tests.exe' if sys.platform == 'win32' else 'net_tests')
+HOST = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / 'build' / 'host' / 'regular' / ('net_tests.exe' if sys.platform == 'win32' else 'net_tests')
 PEER = ROOT / 'tools' / 'fakepeer.py'
 
 

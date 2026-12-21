@@ -78,8 +78,8 @@ python3 -c "import sys; v = \"%d.%d\" % sys.version_info[:2]; print(\"python3\",
 ver="$(sed -n "s/^#define COOP_VERSION \"\(.*\)\"/\1/p" mods/coop/coop.cpp | head -1)"
 step "release_check.sh v$ver (the tag build: tag = COOP_VERSION, notes, notes-check without out/tickets)"
 tools/release_check.sh "v$ver" notes.md
-step "make -j$jobs (loader, SporeKit, coop, resources)"
-make -j"$jobs" LLVM_MINGW="$LLVM_MINGW"
+step "make -j$jobs all test-win (loader, SporeKit, coop, resources, win_tests)"
+make -j"$jobs" LLVM_MINGW="$LLVM_MINGW" all test-win
 step "make test HOSTCXX=clang++"
 make test HOSTCXX=clang++
 step "tools/package.sh"

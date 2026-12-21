@@ -49,10 +49,31 @@ jobs:
             out/dist/SporeCoop-*.pack
             out/dist/SporeCoopSetup.exe
             out/dist/SporeCoop-*-debug-symbols.tar.xz
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: win-tests
+          path: |
+            build/win_tests.exe
+            build/SporeCoopSetup.exe
+
+  test-win:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: win-tests
+          path: build
+      - name: run win_tests.exe natively on Windows (BUG-1993)
+        shell: pwsh
+        run: |
+          python -c "import re; [open(dst, 'w', newline='').write(re.sub(r'\r*\n', '\r\n', open(src).read())) for src, dst in (('installer/install.bat', 'build/install_test.bat'), ('installer/uninstall.bat', 'build/uninstall_test.bat'), ('installer/ini.exclude', 'build/ini_test.exclude'))]"
+          .\build\win_tests.exe --bat build\install_test.bat --ubat build\uninstall_test.bat --exclude build\ini_test.exclude --setup build\SporeCoopSetup.exe
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, test-win]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
