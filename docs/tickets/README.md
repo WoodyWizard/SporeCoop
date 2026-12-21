@@ -1990,3 +1990,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-1997](BUG-1997-core-group-coop-state-h-lobby-world-vote-transfe.md) | fixed | bug | All | 2026-12-20 | unreleased | Core: group coop_state.h lobby, world, vote, transfer, and diagnostics globals into cohesive state structs |
 | [BUG-1998](BUG-1998-core-unify-module-lifecycle-hooks-21-0-unregiste.md) | fixed | bug | All | 2026-12-20 | 0.8.10 | Core: unify module lifecycle hooks (21 -> 0 unregistered), remove duplicate clears, and add post-reset diagnostics |
 | [BUG-1999](BUG-1999-net-split-session-glue-setup-callbacks-and-stand.md) | fixed | bug | All | 2026-12-20 | 0.8.10 | Net: split session_glue setup_callbacks and standardize Creature social & Tribe wire codecs |
+| [BUG-2000](BUG-2000-refactor-pure-move-flat-splits-of-monolithic-tri.md) | fixed | bug | All | 2026-12-20 | 0.8.10 | Refactor: pure-move flat splits of monolithic Tribe, NPC, and Space source files |
