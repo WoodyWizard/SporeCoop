@@ -1989,3 +1989,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-1996](BUG-1996-diag-lossless-full-minute-frame-histogram-uncond.md) | fixed | bug | All | 2026-12-20 | unreleased | Diag: lossless full-minute frame histogram, unconditional absolute max, and per-phase on_frame timing |
 | [BUG-1997](BUG-1997-core-group-coop-state-h-lobby-world-vote-transfe.md) | fixed | bug | All | 2026-12-20 | unreleased | Core: group coop_state.h lobby, world, vote, transfer, and diagnostics globals into cohesive state structs |
 | [BUG-1998](BUG-1998-core-unify-module-lifecycle-hooks-21-0-unregiste.md) | fixed | bug | All | 2026-12-20 | 0.8.10 | Core: unify module lifecycle hooks (21 -> 0 unregistered), remove duplicate clears, and add post-reset diagnostics |
+| [BUG-1999](BUG-1999-net-split-session-glue-setup-callbacks-and-stand.md) | fixed | bug | All | 2026-12-20 | 0.8.10 | Net: split session_glue setup_callbacks and standardize Creature social & Tribe wire codecs |
