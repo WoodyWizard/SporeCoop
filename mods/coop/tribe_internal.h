@@ -807,4 +807,172 @@ void social_audio_forget();
 void social_audio_emit_prop(uint32_t prop_hash, float val);
 void* find_together_social_merge_target(void* target);
 
+// ---- Shared helpers & entry points for Stage 12 flat splits (BUG-2000) ----
+inline bool vtable_ok(const void* obj, size_t bytes)
+{
+    if (!obj || !skg::readable(obj, 4))
+        return false;
+    uintptr_t vt = *(const uintptr_t*)obj;
+    return vt >= 0x10000u && skg::readable((const void*)vt, bytes);
+}
+
+inline void undo_tribe_ptr_slot(void* p, uintptr_t v)
+{
+    if (p && skg::readable(p, 4))
+        *(void**)p = (void*)v;
+}
+
+struct ScopedTribePtr {
+    void** slot = nullptr;
+    void* prev = nullptr;
+    size_t mark = 0;
+    bool active = false;
+    ScopedTribePtr(void*& s, void* next, bool enable, const char* what)
+    {
+        if (!enable)
+            return;
+        slot = &s;
+        prev = s;
+        mark = game::swap_open(undo_tribe_ptr_slot, slot, (uintptr_t)prev, what);
+        s = next;
+        active = true;
+    }
+    ~ScopedTribePtr()
+    {
+        if (!active)
+            return;
+        *slot = prev;
+        game::swap_close(mark);
+    }
+    ScopedTribePtr(const ScopedTribePtr&) = delete;
+    ScopedTribePtr& operator=(const ScopedTribePtr&) = delete;
+};
+
+struct ScopedTribeInt {
+    int* slot = nullptr;
+    int prev = 0;
+    size_t mark = 0;
+    bool active = false;
+    ScopedTribeInt(int& s, int next, bool enable, const char* what)
+    {
+        if (!enable)
+            return;
+        slot = &s;
+        prev = s;
+        mark = game::swap_open(game::swap_undo_u32, slot, (uintptr_t)(uint32_t)prev, what);
+        s = next;
+        active = true;
+    }
+    ~ScopedTribeInt()
+    {
+        if (!active)
+            return;
+        *slot = prev;
+        game::swap_close(mark);
+    }
+    ScopedTribeInt(const ScopedTribeInt&) = delete;
+    ScopedTribeInt& operator=(const ScopedTribeInt&) = delete;
+};
+
+constexpr uint32_t kCitizenNoun = 0x18EB4B7, kHutNoun = 0x1E4DAAE, kToolNoun = 0x18C8F0C, kFoodMatNoun = 0x629BAFE;
+
+struct SocialUiSnap {
+    float progress = 0.0f;
+    uint8_t failed = 0;
+    void* performer_tribe = nullptr;
+    double seen_at = 0.0;
+};
+
+struct RecentTribeEvent {
+    void* tribe = nullptr;
+    uint32_t serial = 0;
+    net::Vec3 pos{};
+    double until = 0.0;
+};
+
+// Shared from tribe.cpp
+extern void* g_spoof_get_player_tribe;
+extern void* g_spoof_player_tribe;
+extern uint32_t g_cmds_sent;
+extern bool g_world_map_fix;
+extern std::unordered_map<void*, SocialUiSnap> g_social_snaps;
+extern void* g_live_together_soc_ss;
+extern std::unordered_set<void*> g_strip_now;
+extern uint32_t g_epics, g_epic_kills;
+extern uintptr_t a_SessionGet;
+extern uintptr_t a_CreateHerd, a_HerdEnable, a_CreatureCreate;
+extern std::unordered_map<uint8_t, double> g_cons_unequip_notice_at;
+extern int g_host_cons_bypass_type;
+extern double g_host_cons_bypass_until;
+void send_cmd(uint8_t kind, const std::vector<uint16_t>& ids, int action, const Target& tgt, const net::Vec3& pos);
+void bonus_food(int n);
+
+// tribe_selection.cpp
+extern uintptr_t a_SetSelected;
+void selection_init();
+void foreign_note_tick(double now);
+bool can_share_chieftain(uint8_t me, uint8_t target_owner);
+void drop_foreign_selection();
+void reset_own_sel_count();
+extern uint32_t g_foreign_clicks, g_foreign_told, g_unselected;
+
+// tribe_buildings.cpp
+void buildings_init();
+void on_tool_pose_msg(net::Reader& r);
+void frame_tool_run();
+std::string stable_player_key(uint8_t pid);
+extern std::unordered_map<uint8_t, double> g_tool_owner_notice_at;
+
+// tribe_animals.cpp
+void animals_init();
+void animals_coop_init();
+void animals_save_strip(std::unordered_set<void*>& strip_now);
+void animals_session_end();
+void pen_eggs_host_tick(double now);
+void beastmaster_host_tick(double now);
+void flying_fish_host_tick(double now);
+void traps_host_tick(double now);
+void on_pen_eggs_msg(net::Reader& r);
+void on_tribe_traps_msg(net::Reader& r);
+void note_host_flying_fish_drop(const net::Vec3& pos);
+extern std::vector<RecentTribeEvent> g_recent_fireworks;
+extern std::vector<RecentTribeEvent> g_recent_gift_drops;
+void record_recent_tribe_event(std::vector<RecentTribeEvent>& list, void* tribe, const net::Vec3& pos, double now,
+                               double ttl);
+
+// tribe_abilities.cpp
+void abilities_init();
+void* cons_spoof_tribe_for_citizen(void* c);
+bool cons_active_match(void* self, void* bt_tribe, double now, bool& out_together);
+bool citizen_knocked_out(void* c);
+bool member_in_combat(void* c);
+bool guest_social_allowed();
+extern uint32_t g_guest_social_choose_over;
+void queue_bar_rebuild();
+void tribe_social_clear(bool hide_ui);
+void tribe_social_host_tick(double now);
+void tribe_social_guest_tick(double now);
+void tribe_combat_host_tick(double now);
+void on_tribe_social_msg(net::Reader& r);
+void on_tribe_combat_msg(net::Reader& r);
+std::string guest_consequence_status();
+std::string guest_social_status();
+void* tribe_social_ui();
+int tribe_social_ui_vis(void* ui);
+void tribe_social_ui_set_visible(void* ui, bool show);
+void note_together_audio_clear();
+extern uintptr_t a_BTPostStimulus, a_TribeAbilities, a_CreatureAbilityIndex, a_BarStatus;
+extern bool g_guest_social_fix, g_rivals_social_fix;
+
+// tribe_epic.cpp
+void epic_init();
+void epic_tick(double now);
+void epic_stash_tick(double now);
+void epic_forget();
+void epic_session_end();
+bool epic_save_strip_start();
+void epic_save_strip_end();
+void note_animal_hit(void* animal, void* attacker_creature);
+extern uint32_t g_epic_herd_reused;
+
 } // namespace tribe
