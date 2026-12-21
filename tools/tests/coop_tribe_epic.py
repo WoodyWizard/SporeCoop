@@ -122,13 +122,24 @@ def main():
     hs, outs = herds(host)
     print('  epic alive:', outs)
     print('  ', save_taken(host, 30)[0])  # BUG-1398: asked again while the mod refuses it for now
-    time.sleep(4)
+    time.sleep(3)
+    host.call('key enter')
+    time.sleep(1.5)
     hs2, outs2 = herds(host)
     print('  after the save:', outs2)
-    # BUG-1988: SaveGame strips g_epic in-place from the .spo (saved_out grows) while keeping it live on Host!
+    # BUG-1988 / BUG-1992: SaveGame strips g_epic in-place from the .spo (saved_out grows) while keeping it live on Host!
     ck(hs.get('live_epics', 0) == base + 1 and hs2.get('live_epics', 0) == base + 1 and
        hs2.get('saved_out', 0) > hs.get('saved_out', 0),
        'a live epic stays alive across quicksave while stripped in-place from the saved .spo (BUG-1988)')
+    # Repeat save confirms epic_save_strip_end cleanly restored g_epic before a second save strips it again
+    print('  ', save_taken(host, 30, 'host repeat save')[0])
+    time.sleep(3)
+    host.call('key enter')
+    time.sleep(1.5)
+    hs3, outs3 = herds(host)
+    print('  after repeat save:', outs3)
+    ck(hs3.get('live_epics', 0) == base + 1 and hs3.get('saved_out', 0) > hs2.get('saved_out', 0),
+       'a repeat save keeps the live co-op epic alive and strips it cleanly again (BUG-1992)')
 
     # 3. BUG-0067
     if hs2.get('live_epics', 0) <= base:
