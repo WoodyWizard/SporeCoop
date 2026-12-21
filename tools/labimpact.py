@@ -62,7 +62,7 @@ STAGE_FILES = {
         'mods/coop/dna.cpp', 'mods/coop/dna_*.h',
     ],
     'Creature': [
-        'mods/coop/npc.*', 'mods/coop/npc_ids.h', 'mods/coop/npc_logic.h', 'mods/coop/npc_proxy_rules.h',
+        'mods/coop/npc.*', 'mods/coop/npc_*',
         'mods/coop/nest.*', 'mods/coop/creature_hp.*', 'mods/coop/max_hp_rule.h',
         'mods/coop/creature_rivals.*', 'mods/coop/creature_rivals_logic.h',
         'mods/coop/hunt_hits.h', 'mods/coop/drama.*', 'mods/coop/social.*', 'mods/coop/social_logic.h',
