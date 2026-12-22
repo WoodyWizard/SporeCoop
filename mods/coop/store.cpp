@@ -330,22 +330,43 @@ struct WriteJob {
     std::wstring file;
     std::string text, world;
 };
-static void write_job(void* p)
+static bool g_write_pending = false;
+static WriteJob g_pending_job;
+static void commit_write(const WriteJob& j)
 {
-    WriteJob* j = (WriteJob*)p;
     std::string err;
-    if (write_file(j->file, j->text, err)) {
+    if (write_file(j.file, j.text, err)) {
         g_writes++;
-        H->log(M, SK_INFO, "store: world '%s' written (%u bytes)", j->world.c_str(), (unsigned)j->text.size());
+        if (H && M)
+            H->log(M, SK_INFO, "store: world '%s' written (%u bytes)", j.world.c_str(), (unsigned)j.text.size());
     } else {
         g_write_fails++;
         g_last_error = err;
-        H->log(M, SK_WARN, "store: world '%s' NOT written: %s", j->world.c_str(), err.c_str());
+        if (H && M)
+            H->log(M, SK_WARN, "store: world '%s' NOT written: %s", j.world.c_str(), err.c_str());
     }
-    delete j;
+}
+static void write_job(void*)
+{
+    if (!g_write_pending)
+        return;
+    WriteJob j = std::move(g_pending_job);
+    g_write_pending = false;
+    g_pending_job = {};
+    commit_write(j);
 }
 
-static void write_now(bool force)
+void flush_pending()
+{
+    if (!g_write_pending)
+        return;
+    WriteJob j = std::move(g_pending_job);
+    g_write_pending = false;
+    g_pending_job = {};
+    commit_write(j);
+}
+
+static void write_now(bool force, bool sync = false)
 {
     if (!g_open || g_cur.world.empty())
         return;
@@ -356,7 +377,20 @@ static void write_now(bool force)
     if (!force && !g_cur.records() && GetFileAttributesW(f.c_str()) == INVALID_FILE_ATTRIBUTES)
         return;
     g_cur.saved = now_unix();
-    H->run_outside_frame(write_job, new WriteJob{f, g_cur.text(), g_cur.world});
+    WriteJob j{f, g_cur.text(), g_cur.world};
+    if (sync || !H) {
+        if (g_write_pending && g_pending_job.file == j.file) {
+            g_write_pending = false;
+            g_pending_job = {};
+        }
+        commit_write(j);
+        return;
+    }
+    bool already = g_write_pending;
+    g_pending_job = std::move(j);
+    g_write_pending = true;
+    if (!already)
+        H->run_outside_frame(write_job, nullptr);
 }
 
 void mark_owners(pstore::Store& s, const char* marker, const std::vector<std::string>& keys, int64_t now)
@@ -413,7 +447,8 @@ void after_save()
         opened_by_save();
     }
     collect();
-    write_now(false);
+    // BUG-2005: write synchronously inside after_save() so Save & Quit cannot discard a deferred task via drop_tasks_in().
+    write_now(false, true);
 }
 
 // lifecycle-exempt: no state of the player: only the host's hint (the name fallback), called from player_join

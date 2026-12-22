@@ -108,7 +108,7 @@ static bool guest_led() { return g_leader != squadron_logic::kHostId && g_leader
 static void* player_ufo()
 {
     void* mgr = a_PlayerUFOGet ? skg::cdecl_call<void*>(a_PlayerUFOGet) : nullptr;
-    return mgr ? F<void*>(mgr, 0x40) : nullptr;
+    return (mgr && skg::readable(mgr, 0x44)) ? F<void*>(mgr, 0x40) : nullptr;
 }
 
 static std::vector<void*> all_ufos()
@@ -859,15 +859,22 @@ static uint32_t g_ufo_stripped, g_ufo_strip_saves;
 static std::vector<void*> listed_ufos() // every listed UFO, the dying ones too (they are written as well)
 {
     std::vector<void*> r;
+    if (!a_GetAllUFOs)
+        return r;
     void* nm = game::noun_manager();
     void* v = nm ? thiscall<void*>(a_GetAllUFOs, nm) : nullptr;
-    if (!v)
+    if (!v || !skg::readable(v, 8))
         return r;
     void** b = F<void**>(v, 0);
     void** e = F<void**>(v, 4);
-    for (void** it = b; it && it < e && r.size() < 512; ++it)
-        if (*it && game::object_alive(*it))
-            r.push_back(*it);
+    if (!b || !e || e <= b)
+        return r;
+    const size_t cap = std::min<size_t>((size_t)(e - b), 512u);
+    if (!skg::readable(b, cap * sizeof(void*)))
+        return r;
+    for (size_t i = 0; i < cap; ++i)
+        if (b[i] && game::object_alive(b[i]))
+            r.push_back(b[i]);
     return r;
 }
 
@@ -892,7 +899,8 @@ static void prune_released_ufos(const std::vector<void*>& ufos)
 static void ufo_save_start()
 {
     g_strip_ufos.clear();
-    if (!g_save_strip_fix || !in_space())
+    // BUG-2013: do not skip stripping live Space UFO mirrors solely because mode_id() already left kSpace (Quit-Save).
+    if (!g_save_strip_fix || !g_ok || !a_GetAllUFOs)
         return;
     auto ufos = listed_ufos();
     prune_released_ufos(ufos);
@@ -1361,6 +1369,18 @@ static void guest_state(net::Reader& r, bool guest_led_body = false)
         if (!r.ok() || !net::finite3(&p.x) || !std::isfinite(q.x) || !std::isfinite(q.y) || !std::isfinite(q.z) ||
             !std::isfinite(q.w) || !std::isfinite(hp))
             return;
+        // BUG-2015: reject invalid UFO spawn types (valid NPC UfoType range 1..11; 0 is Player) and non-sane coords.
+        if (id == 0 || type < 1 || type > 11 || std::fabs(p.x) > 1e6f || std::fabs(p.y) > 1e6f ||
+            std::fabs(p.z) > 1e6f)
+            continue;
+        float qn2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+        if (std::isfinite(qn2) && qn2 > 1e-8f) {
+            float inv = 1.f / std::sqrt(qn2);
+            q.x *= inv; q.y *= inv; q.z *= inv; q.w *= inv;
+        } else {
+            q = {0.f, 0.f, 0.f, 1.f};
+        }
+        hp = std::clamp(hp, 0.f, 1e7f);
         if (g_chunk_fix)
             g_rx.saw(id);
         else

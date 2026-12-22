@@ -292,10 +292,16 @@ void save_start()
 {
     host_buildings_keys(true); // BUG-0670: no key of ours in the save
     own_designs_save(true);    // BUG-1274: the culture's keys
-    if (!is_guest() || game::mode_id() != modes::kCiv || !nm())
+    if (!is_guest() || !nm() || !a_GetAllCivs)
+        return;
+    // BUG-2005: Save & Quit / Editor-exit saves can run after mode_id() has already left kCiv while
+    // Civ mirrors and civilizations are still live; gate on live tracked Civ state instead of mode_id().
+    if (g_gvr.empty() && g_gvr.deferred_count() == 0 && !player_civ() && all_cities().empty())
         return;
     for (void* civ : vec_of(thiscall<void*>(a_GetAllCivs, nm())))
         for (uintptr_t off : {(uintptr_t)0xB0, (uintptr_t)0xD4}) {
+            if (!civ || !skg::readable((const uint8_t*)civ + off, 8))
+                continue;
             void**& b = F<void**>(civ, off);
             void**& e = F<void**>(civ, off + 4);
             if (!b || e < b)
@@ -598,6 +604,8 @@ static void guest_nodes_and_buildings(net::Reader& r)
         b.noun = r.u32();
         b.p.x = r.f32(); b.p.y = r.f32(); b.p.z = r.f32();
         b.ruin = r.u8() != 0;
+        if (!r.ok() || !std::isfinite(b.p.x) || !std::isfinite(b.p.y) || !std::isfinite(b.p.z))
+            return;
     }
     void* city = ci < g_host_cities.size() ? g_host_cities[ci] : nullptr;
     if (r.ok() && city)

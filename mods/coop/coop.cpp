@@ -126,6 +126,10 @@ extern SkMod* g_mod_for_modes;
 
 void coop_register_debug_commands(const SkHost* host, SkMod* self); // debug.cpp
 
+namespace store {
+void flush_pending();
+}
+
 namespace coop_core {
 
 
@@ -580,6 +584,11 @@ bool peer_elsewhere(uint8_t id)
 }
 } // namespace own_world
 namespace coop_core {
+uint32_t peer_mode(uint8_t id)
+{
+    auto it = g_remotes.find(id);
+    return (it == g_remotes.end() || it->second.echo || it->second.buf.empty()) ? 0u : it->second.buf.latest().mode;
+}
 
 // a message of the host's world state a guest elsewhere must not apply (MSG_RES is held inside
 // shared.cpp instead: res.elsewhere). BUG-0420: one class per message type (host_world.h msg_class, a
@@ -1474,20 +1483,32 @@ std::vector<Mark> g_marks;
 
 void add_mark(uint8_t from, const net::Vec3& p, uint32_t mode)
 {
-    g_marks.push_back({"[ ! ] " + g_sess.name_of(from), p, mode, H->time_seconds() + 6.0, 0xFFFFD040});
+    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+        return;
+    double now = H ? H->time_seconds() : 0.0;
+    std::erase_if(g_marks, [now](const Mark& m) { return m.until < now; });
+    if (g_marks.size() >= 64)
+        g_marks.erase(g_marks.begin());
+    g_marks.push_back({"[ ! ] " + g_sess.name_of(from), p, mode, now + 6.0, 0xFFFFD040});
     feed(g_sess.name_of(from) + i18n::tr(" pings a place", " поставил(а) метку"));
 }
 
 void add_beacon(const net::Vec3& p, const std::string& text, double seconds, uint32_t argb)
 {
+    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+        return;
+    double now = H ? H->time_seconds() : 0.0;
+    std::erase_if(g_marks, [now](const Mark& m) { return m.until < now; });
     for (auto& m : g_marks) // the same beacon again: refresh it (it may follow a moving target)
         if (m.text == text || (m.argb == argb && net::dist(m.pos, p) < 1.f && m.text.substr(0, 6) == text.substr(0, 6))) {
             m.text = text;
             m.pos = p;
-            m.until = H->time_seconds() + seconds;
+            m.until = now + seconds;
             return;
         }
-    g_marks.push_back({text, p, g_mode, H->time_seconds() + seconds, argb});
+    if (g_marks.size() >= 64)
+        g_marks.erase(g_marks.begin());
+    g_marks.push_back({text, p, g_mode, now + seconds, argb});
 }
 
 void draw_marks()
@@ -3007,6 +3028,7 @@ void init_ui()
 
 void on_unload()
 {
+    store::flush_pending(); // BUG-2005: flush any pending per-player store write synchronously before shutdown
     editor_depth::shutdown();
     creations::unmount_slot_cache();
     creations::library_shutdown();

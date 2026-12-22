@@ -672,7 +672,8 @@ void note_animal_hit(void* animal, void* attacker_creature)
 bool epic_save_strip_start()
 {
     g_saved_epic = {};
-    if (!g_ok || !g_fix_epic_herd || !is_host() || !g_epic || !epic_listed() || game::mode_id() != modes::kTribe)
+    // BUG-2005: Save & Quit / Editor-exit saves can run after mode_id() already left kTribe while g_epic is still live.
+    if (!g_ok || !g_fix_epic_herd || !is_host() || !g_epic || !epic_listed())
         return false;
     game::LiveRef epic_ref = game::live_ref(g_epic, 0x18EB45Eu);
     game::LiveRef herd_ref{g_epic_herd, g_epic_herd_serial, game::kHerdNoun};

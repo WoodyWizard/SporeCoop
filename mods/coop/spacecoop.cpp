@@ -3988,7 +3988,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         if (q.op == PO_BUILDING || q.op == PO_UBER_TURRET) {
             q.pos[0] = r.f32(); q.pos[1] = r.f32(); q.pos[2] = r.f32();
             q.scale = r.f32();
-            if (!r.ok() || !net::finite3(q.pos) || !std::isfinite(q.scale))
+            if (!r.ok() || !net::finite3(q.pos) || !std::isfinite(q.scale) || q.scale <= 0.f || q.scale > 100.f)
                 break;
             if (q.op == PO_BUILDING && q.prop_id == kPropWildlifeSanctuary) {
                 void* rec = planet_record_checked(q.planet);
@@ -4730,6 +4730,9 @@ void on_session_end()
     }
     g_pending_place_objs.clear();
     g_pending_monoliths.clear();
+    g_terrain_held.clear();
+    g_terrain_place_seen = 0;
+    g_terrain_place_since = 0;
     g_deferred_world_ops.clear();
     g_deferred_world_ops_queued = false;
     g_gifts_out.clear(); // unanswered gifts most likely arrived (only a failure is answered); g_gifts_owed stays
@@ -4752,6 +4755,9 @@ LIFECYCLE_HOOK("spacecoop.mission_world", lifecycle::kWorldChange, -38,
                    reset_mission_sync_state();
                    g_pending_place_objs.clear();
                    g_pending_monoliths.clear();
+                   g_terrain_held.clear();
+                   g_terrain_place_seen = 0;
+                   g_terrain_place_since = 0;
                    g_pending_destroy_cities.clear();
                    g_pending_busters.clear();
                    g_destroyed_planets.clear();

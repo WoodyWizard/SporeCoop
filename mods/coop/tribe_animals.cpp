@@ -149,6 +149,19 @@ LIFECYCLE_STATE(
                g_pending_fish_tasks.size() + bm_n;
     });
 
+PLAYER_STATE(
+    "tribe.beastmaster",
+    [](uint8_t id) {
+        if (id < 8)
+            g_beastmaster[id] = BeastmasterState{};
+    },
+    [](uint8_t id) -> size_t {
+        if (id >= 8)
+            return 0;
+        const auto& b = g_beastmaster[id];
+        return b.animals.size() + (b.chief || b.tribe || b.expires_at > 0.0 ? 1u : 0u);
+    });
+
 void record_recent_tribe_event(std::vector<RecentTribeEvent>& list, void* tribe, const net::Vec3& pos,
                                       double now, double ttl)
 {

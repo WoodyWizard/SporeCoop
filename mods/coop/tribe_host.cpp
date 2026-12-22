@@ -211,8 +211,10 @@ static void member_balance(void* pt, const std::vector<uint8_t>& players)
 // the game saves: the claims by position (world record tribe.owners v1)
 static void member_claims_save(pstore::Store& s, int64_t now)
 {
+    // BUG-2005: Save & Quit can flush the world store after mode_id() has already transitioned away from kTribe.
+    bool has_state = !g_member_spots.empty() || !g_member_claim.empty();
     if (!g_owners_fix || !g_mclaims_serial || g_mclaims_serial != store::serial() || &s != store::world() ||
-        game::mode_id() != modes::kTribe)
+        (game::mode_id() != modes::kTribe && !has_state))
         return;
     std::vector<claims::Spot> v = g_member_spots; // (not matched yet: as read)
     if (void* pt = player_tribe())
