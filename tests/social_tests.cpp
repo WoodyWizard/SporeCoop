@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <limits>
 #include "social_logic.h"
+#include "wire/creature_social.h"
 
 static void test_queued_reply()
 {
@@ -275,6 +276,91 @@ static void test_meter_seq_and_proxy_guards()
     assert(meter_anim_t(11.0, 10.0, kMeterFillS) == 1.0f);
     assert(meter_anim_t(10.0, 10.0, 0.0) == 1.0f);
     assert(kPromptTimeoutGapS >= 0.8);
+
+    // BUG-2036: K_PROMPT bar-0 target tail codec, K_RESULT post-win relation tail, and fail drain hold timer
+    assert(encode_prompt_bar0_byte(1.0f, 3.0f) == 85);
+    assert(encode_prompt_bar0_byte(2.0f, 3.0f) == 170);
+    assert(encode_prompt_bar0_byte(3.0f, 3.0f) == 255);
+    assert(encode_prompt_bar0_byte(5.0f, 3.0f) == 255);
+    assert(encode_prompt_bar0_byte(0.001f, 100.0f) == 1);
+    assert(encode_prompt_bar0_byte(0.0f, 3.0f) == 0);
+    assert(encode_prompt_bar0_byte(1.0f, 0.0f) == 0);
+    assert(encode_prompt_bar0_byte(std::numeric_limits<float>::quiet_NaN(), 3.0f) == 0);
+
+    assert(std::fabs(decode_prompt_bar0_frac(85, 0, 3) - (85.0f / 255.0f)) < 1e-5f);
+    assert(std::fabs(decode_prompt_bar0_frac(255, 2, 3) - 1.0f) < 1e-5f);
+    // Legacy host (no trailing byte -> 0): falls back to (round_idx + 1) / total_rounds
+    assert(std::fabs(decode_prompt_bar0_frac(0, 0, 3) - (1.0f / 3.0f)) < 1e-5f);
+    assert(std::fabs(decode_prompt_bar0_frac(0, 1, 2) - 1.0f) < 1e-5f);
+    assert(decode_prompt_bar0_frac(0, -1, 3) == 0.0f);
+    assert(decode_prompt_bar0_frac(0, 0, 0) == 0.0f);
+
+    // Backward-compatible K_PROMPT wire round-trip with trailing 1-byte bar0_pct for seq == 0 AND seq != 0
+    for (uint16_t seq : {uint16_t(0), uint16_t(42)}) {
+        net::Writer w;
+        wire::creature_social::Prompt{17, 1, 3, 0x1111u, 2u, 0x2222u, seq}.write(w);
+        w.u8(encode_prompt_bar0_byte(2.0f, 3.0f));
+        net::Reader r(w.data.data(), w.data.size());
+        uint8_t kind = r.u8();
+        uint16_t nid = r.u16();
+        wire::creature_social::Prompt decoded;
+        assert(kind == wire::creature_social::K_PROMPT && decoded.read_body(nid, r));
+        assert(decoded.id == 17 && decoded.index == 1 && decoded.count == 3 && decoded.seq == seq);
+        assert(r.left() == 1);
+        uint8_t tail_b0 = r.u8();
+        assert(r.ok() && r.left() == 0 && tail_b0 == 170);
+    }
+    // Legacy K_PROMPT (no trailing byte): new guest sees r.left() == 0 and falls back cleanly
+    {
+        net::Writer w;
+        wire::creature_social::Prompt{17, 0, 3, 0x1111u, 1u, 0x2222u, 0}.write(w);
+        net::Reader r(w.data.data(), w.data.size());
+        r.u8();
+        uint16_t nid = r.u16();
+        wire::creature_social::Prompt decoded;
+        assert(decoded.read_body(nid, r) && decoded.seq == 0 && r.left() == 0);
+    }
+
+    // Backward-compatible K_RESULT wire round-trip with trailing 1-byte new_rel (1..6) for seq == 0 AND seq != 0
+    for (uint16_t seq : {uint16_t(0), uint16_t(99)}) {
+        net::Writer w;
+        wire::creature_social::Result{19, 2, true, 0xABCDu, 25.0f, seq}.write(w);
+        w.u8(sanitize_result_relation(6));
+        net::Reader r(w.data.data(), w.data.size());
+        uint8_t kind = r.u8();
+        uint16_t nid = r.u16();
+        wire::creature_social::Result decoded;
+        assert(kind == wire::creature_social::K_RESULT && decoded.read_body(nid, r));
+        assert(decoded.id == 19 && decoded.player == 2 && decoded.ok && decoded.seq == seq);
+        assert(r.left() == 1);
+        uint8_t rel = sanitize_result_relation(r.u8());
+        assert(r.ok() && r.left() == 0 && rel == 6);
+    }
+
+    assert(sanitize_result_relation(0) == 0);
+    assert(sanitize_result_relation(1) == 1 && sanitize_result_relation(6) == 6);
+    assert(sanitize_result_relation(7) == 0 && sanitize_result_relation(-3) == 0);
+    assert(effective_win_relation(true, 6, 3) == 6);
+    assert(effective_win_relation(true, 0, 3) == 3);
+    assert(effective_win_relation(false, 6, 3) == 3);
+
+    // Fail drain hold timer (~0.85 s) and interaction with MeterTask op == 5
+    assert(std::fabs(kFailHoldS - 0.85) < 1e-6);
+    assert(meter_fail_close_due(false, 10.0, 10.1));
+    assert(meter_fail_close_due(true, -1.0, 10.1));
+    assert(!meter_fail_close_due(true, 10.0, 10.50));
+    assert(!meter_fail_close_due(true, 10.0, 10.84));
+    assert(meter_fail_close_due(true, 0.0, kFailHoldS));
+    assert(meter_fail_close_due(true, 10.0, 10.86));
+    assert(meter_fail_close_due(true, 10.0, 11.50));
+    assert(meter_fail_close_due(true, std::numeric_limits<double>::quiet_NaN(), 10.5));
+    {
+        std::vector<Task> q = {{0, 7}, {5, 7}}; // open 7 then fail drain 7 (still open until close op 3)
+        assert(meter_effective_npc(-1, q) == 7);
+        assert(meter_has_pending_open(q, 7));
+        q.push_back({3, 7});
+        assert(meter_effective_npc(-1, q) == -1);
+    }
 }
 
 int main()

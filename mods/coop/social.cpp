@@ -391,7 +391,8 @@ static double g_pre_engage_at = -100;
 static double g_host_busy_note_at = -100; // BUG-1843: rate-limit host conflict toast
 static uint8_t guest_social_player_of(void* c);
 static int meter_target_npc();
-static void meter_task(int op, int npc_id, float frac = 0, int rounds = 1, bool post_win_msg = true);
+static void meter_task(int op, int npc_id, float frac = 0, int rounds = 1, bool post_win_msg = true,
+                       uint8_t bar_mask = 0x3, uint8_t win_rel = 0);
 
 typedef void*(SK_THISCALL* Post_t)(void*, uint32_t, uint32_t, float, void*);
 static Post_t o_Post;
@@ -1214,11 +1215,19 @@ static void SK_CDECL h_BarUse(int idx)
 // the same around its game with a mirror: open at the engagement, the bar at each round the host
 // counts (K_PROGRESS), closed at the result, and the win's message posted on its own game.
 static uintptr_t a_StrategyGet, a_ExecuteAction, a_MeterReset, a_MeterVisible, a_MeterRounds, a_MeterFace, a_MeterBar,
-    a_MeterFinish, a_MeterAddSeg, a_MeterEndStep, a_LayoutFindWin;
+    a_MeterFinish, a_MeterAddSeg, a_MeterEndStep, a_MeterFailDrain, a_LayoutFindWin;
 static int g_meter_npc = -1;   // proxy id the meter is open for
 static uint32_t g_meter_opened = 0, g_meter_bars = 0, g_meter_closed = 0, g_win_msgs = 0, g_meter_segs = 0;
 static float g_meter_frac = 0, g_meter_drawn_frac = 0;
+static float g_meter_bar0_frac = 0, g_meter_drawn_bar0 = 0, g_meter_drawn_bar1 = 0; // BUG-2036: independent bar 0 / bar 1 tracking
 static int g_meter_vis_at_win = -1; // the meter layout's own visible byte when the win arrived (tests)
+
+// BUG-2036: Creature cSocialMeter polish on Guests: live NPC target arc (bar 0) on K_PROMPT,
+// immediate post-win relation smiley face from K_RESULT, and animated fail drain before hide.
+static bool g_meter_polish_fix = true;
+COOP_FIX("social.meter_polish", "BUG-2036", g_meter_polish_fix,
+         "creature: animate guest social meter bar 0 on NPC prompt, update win relation face immediately, and drain bars on failure");
+static double g_meter_fail_at = -1.0; // BUG-2036: timestamp of SocialMeter_FailDrain (-1: none)
 
 // BUG-1611: SocialMeter_SetBar alone only lerps bar.pos between bar.lo and bar.hi (both 0 on a guest with no native
 // social session) and never appends entries to the segment vectors (+0xA4/+0xA8) that 0xE332FF draws or redraws window
@@ -1274,11 +1283,13 @@ static int relation_to(void* c)
 static int rounds_needed(void* npc_c);
 
 struct MeterTask {
-    int op; // 0 open, 1 bar, 2 win, 3 close, 4 anim step (BUG-2026)
+    int op; // 0 open, 1 bar, 2 win, 3 close, 4 anim step (BUG-2026), 5 fail drain (BUG-2036)
     int npc;
     float frac;
     int rounds;
     bool post_win_msg = true; // BUG-1712 (CRE-16): false on pack recruitment (CreatureSocialMode == 4 skips 0x60B4123)
+    uint8_t bar_mask = 0x3;   // BUG-2036: bit 0 = bar 0 (NPC), bit 1 = bar 1 (player)
+    uint8_t win_rel = 0;      // BUG-2036: authoritative post-win relation 1..6 (0 = local fallback)
 };
 static std::vector<MeterTask> g_meter_tasks;
 // BUG-2026: smooth linear fill animation for social meter segments (~0.9 s) before calling a_MeterEndStep.
@@ -1288,6 +1299,8 @@ struct MeterAnim {
     int npc = -1;
     double start_at = 0.0;
     double duration = social_logic::kMeterFillS;
+    uint8_t bar_mask = 0x3; // BUG-2036: which bar(s) are currently animating
+    uint8_t win_rel = 0;    // BUG-2036: post-win relation face for deferred Finish
 };
 static MeterAnim g_meter_anim;
 // BUG-1841: effective open NPC after all pending g_meter_tasks execute
@@ -1297,6 +1310,10 @@ SESSION_STATE("social.meter_tasks", nullptr, [] {
     g_meter_tasks.erase(std::remove_if(g_meter_tasks.begin(), g_meter_tasks.end(), [](const MeterTask& t) { return t.op != 3; }),
                         g_meter_tasks.end());
     g_meter_anim = MeterAnim{};
+    g_meter_bar0_frac = 0.f;
+    g_meter_drawn_bar0 = 0.f;
+    g_meter_drawn_bar1 = 0.f;
+    g_meter_fail_at = -1.0;
 }, []() -> size_t {
     size_t n = 0;
     for (auto& t : g_meter_tasks)
@@ -1353,7 +1370,10 @@ static void meter_finish_active_anim(void* m)
         g_meter_anim = MeterAnim{};
         return;
     }
+    const uint8_t mask = g_meter_anim.bar_mask ? g_meter_anim.bar_mask : 0x3u;
     for (int bar = 0; bar < 2; bar++) {
+        if ((mask & (1u << bar)) == 0)
+            continue;
         if (a_MeterBar)
             thiscall<void>(a_MeterBar, m, bar, 1.0f);
         if (a_MeterEndStep)
@@ -1362,11 +1382,49 @@ static void meter_finish_active_anim(void* m)
     g_meter_anim = MeterAnim{};
 }
 
-static void meter_push_arc(void* m, float target_frac, bool instant = false, bool finish_on_done = false)
+static void meter_push_arc(void* m, float target_frac, bool instant = false, bool finish_on_done = false,
+                           uint8_t bar_mask = 0x3, uint8_t win_rel = 0)
 {
     float clamped = std::clamp(target_frac, 0.0f, 1.0f);
     if (g_meter_arc_fix && a_MeterAddSeg) {
         meter_finish_active_anim(m);
+        const uint8_t eff_mask = g_meter_polish_fix ? (bar_mask & 0x3u) : 0x3u;
+        if (eff_mask == 0)
+            return;
+        uint8_t anim_mask = 0;
+        bool any_pushed = false;
+        if (g_meter_polish_fix) {
+            for (int bar = 0; bar < 2; bar++) {
+                if ((eff_mask & (1u << bar)) == 0)
+                    continue;
+                float& drawn = (bar == 0) ? g_meter_drawn_bar0 : g_meter_drawn_bar1;
+                float bar_delta = social_logic::meter_bar_delta(g_social_sync_fix, drawn, clamped);
+                if (bar_delta <= 0.0f)
+                    continue;
+                thiscall<void>(a_MeterAddSeg, m, bar, 1, 0.0f, 0.0f, bar_delta, 0xFF7BCC76u, 1);
+                if (!instant && a_MeterBar && a_MeterEndStep) {
+                    thiscall<void>(a_MeterBar, m, bar, 0.0f);
+                    anim_mask |= (uint8_t)(1u << bar);
+                } else {
+                    if (a_MeterBar)
+                        thiscall<void>(a_MeterBar, m, bar, 1.0f);
+                    if (a_MeterEndStep)
+                        thiscall<void>(a_MeterEndStep, m, bar);
+                }
+                drawn = clamped;
+                any_pushed = true;
+            }
+            if (any_pushed) {
+                g_meter_drawn_frac = std::max(g_meter_drawn_bar0, g_meter_drawn_bar1);
+                if (anim_mask != 0)
+                    g_meter_anim = {true, finish_on_done, g_meter_npc, H->time_seconds(),
+                                    finish_on_done ? 0.6 : social_logic::kMeterFillS, anim_mask, win_rel};
+                g_meter_segs++;
+                meter_clear_bar_cache(m);
+                meter_redraw_bars(m);
+            }
+            return;
+        }
         float bar_delta = social_logic::meter_bar_delta(g_social_sync_fix, g_meter_drawn_frac, clamped);
         if (bar_delta > 0.0f) {
             if (!instant && a_MeterBar && a_MeterEndStep) {
@@ -1375,7 +1433,7 @@ static void meter_push_arc(void* m, float target_frac, bool instant = false, boo
                     thiscall<void>(a_MeterBar, m, bar, 0.0f);
                 }
                 g_meter_anim = {true, finish_on_done, g_meter_npc, H->time_seconds(),
-                                finish_on_done ? 0.6 : social_logic::kMeterFillS};
+                                finish_on_done ? 0.6 : social_logic::kMeterFillS, 0x3u, win_rel};
             } else {
                 for (int bar = 0; bar < 2; bar++) {
                     thiscall<void>(a_MeterAddSeg, m, bar, 1, 0.0f, 0.0f, bar_delta, 0xFF7BCC76u, 1);
@@ -1386,6 +1444,8 @@ static void meter_push_arc(void* m, float target_frac, bool instant = false, boo
                 }
             }
             g_meter_drawn_frac = clamped;
+            g_meter_drawn_bar0 = clamped;
+            g_meter_drawn_bar1 = clamped;
             g_meter_segs++;
             meter_clear_bar_cache(m);
             meter_redraw_bars(m);
@@ -1422,35 +1482,48 @@ static void meter_run(void*) // outside the frame: the meter is UI
             thiscall<void>(a_MeterVisible, m, 1);
             g_meter_npc = t.npc;
             g_meter_frac = 0;
+            g_meter_bar0_frac = 0;
             g_meter_drawn_frac = 0;
+            g_meter_drawn_bar0 = 0;
+            g_meter_drawn_bar1 = 0;
             g_meter_won_at = -1;
+            g_meter_fail_at = -1;
             g_meter_opened++;
         } else if (t.op == 1 && t.npc == g_meter_npc && (a_MeterBar || a_MeterAddSeg)) {
-            meter_push_arc(m, t.frac, false, false);
-            g_meter_frac = t.frac;
+            g_meter_fail_at = -1;
+            meter_push_arc(m, t.frac, false, false, t.bar_mask, 0);
+            if (!g_meter_polish_fix || (t.bar_mask & 0x2u))
+                g_meter_frac = std::max(g_meter_frac, t.frac);
+            if (g_meter_polish_fix && (t.bar_mask & 0x1u))
+                g_meter_bar0_frac = std::max(g_meter_bar0_frac, t.frac);
             g_meter_bars++;
         } else if (t.op == 2 && t.npc == g_meter_npc) {
             g_meter_vis_at_win = meter_visible(m);
             g_meter_won_at = g_meter_sample_at = H->time_seconds();
+            g_meter_fail_at = -1;
             g_meter_vis_after_win = -1;
             bool defer_finish = false;
-            if (g_meter_hold_fix && g_meter_anim.active && g_meter_anim.npc == g_meter_npc &&
-                g_meter_drawn_frac >= 0.999f) {
+            const bool both_full = g_meter_polish_fix ? (g_meter_drawn_bar0 >= 0.999f && g_meter_drawn_bar1 >= 0.999f)
+                                                      : (g_meter_drawn_frac >= 0.999f);
+            if (g_meter_hold_fix && g_meter_anim.active && g_meter_anim.npc == g_meter_npc && both_full) {
                 // BUG-2026: final round segment is already smoothly animating; defer Finish/Face until it reaches 1.0.
                 g_meter_anim.finish_on_done = true;
+                g_meter_anim.win_rel = t.win_rel;
                 defer_finish = true;
             } else if (g_meter_hold_fix) {
-                meter_push_arc(m, 1.0f, false, true);
+                meter_push_arc(m, 1.0f, false, true, 0x3u, t.win_rel);
                 defer_finish = g_meter_anim.active;
             } else {
-                meter_push_arc(m, 1.0f, true, false);
+                meter_push_arc(m, 1.0f, true, false, 0x3u, t.win_rel);
             }
             g_meter_frac = 1;
+            g_meter_bar0_frac = 1;
             if (!defer_finish) {
                 if (a_MeterFinish)
                     thiscall<void>(a_MeterFinish, m);
-                if (px && a_MeterFace)
-                    thiscall<void>(a_MeterFace, m, relation_to(px));
+                int face_rel = social_logic::effective_win_relation(g_meter_polish_fix, t.win_rel, px ? relation_to(px) : 0);
+                if (a_MeterFace && face_rel >= 1 && face_rel <= 6)
+                    thiscall<void>(a_MeterFace, m, face_rel);
                 meter_clear_bar_cache(m);
                 meter_redraw_bars(m);
             }
@@ -1469,40 +1542,70 @@ static void meter_run(void*) // outside the frame: the meter is UI
             thiscall<void>(a_MeterVisible, m, 0);
             if (g_meter_npc == t.npc)
                 g_meter_npc = -1;
+            g_meter_frac = 0;
+            g_meter_bar0_frac = 0;
             g_meter_drawn_frac = 0;
+            g_meter_drawn_bar0 = 0;
+            g_meter_drawn_bar1 = 0;
             g_meter_won_at = -1;
+            g_meter_fail_at = -1;
             g_meter_closed++;
         } else if (t.op == 4 && g_meter_anim.active && t.npc == g_meter_npc) {
             float prog = std::clamp(t.frac, 0.0f, 1.0f);
+            const uint8_t mask = g_meter_anim.bar_mask ? g_meter_anim.bar_mask : 0x3u;
             for (int bar = 0; bar < 2; bar++) {
+                if ((mask & (1u << bar)) == 0)
+                    continue;
                 if (a_MeterBar)
                     thiscall<void>(a_MeterBar, m, bar, prog);
             }
             if (prog >= 1.0f) {
                 for (int bar = 0; bar < 2; bar++) {
+                    if ((mask & (1u << bar)) == 0)
+                        continue;
                     if (a_MeterEndStep)
                         thiscall<void>(a_MeterEndStep, m, bar);
                 }
                 bool do_finish = g_meter_anim.finish_on_done;
+                uint8_t anim_rel = g_meter_anim.win_rel;
                 g_meter_anim = MeterAnim{};
                 if (do_finish) {
                     if (a_MeterFinish)
                         thiscall<void>(a_MeterFinish, m);
-                    if (px && a_MeterFace)
-                        thiscall<void>(a_MeterFace, m, relation_to(px));
+                    int face_rel = social_logic::effective_win_relation(g_meter_polish_fix, anim_rel, px ? relation_to(px) : 0);
+                    if (a_MeterFace && face_rel >= 1 && face_rel <= 6)
+                        thiscall<void>(a_MeterFace, m, face_rel);
                 }
             }
             meter_clear_bar_cache(m);
             meter_redraw_bars(m);
+        } else if (t.op == 5 && t.npc == g_meter_npc) {
+            // BUG-2036: animate both social meter bars draining back to 0 on failure (matching 0xD9AFC1/0xD9AFDD),
+            // then hold ~0.85 s in meter_tick() before hiding.
+            meter_finish_active_anim(m);
+            g_meter_won_at = -1;
+            g_meter_fail_at = H->time_seconds();
+            if (g_meter_polish_fix && a_MeterFailDrain) {
+                thiscall<void>(a_MeterFailDrain, m, 1, 0.5f, 0.0f);
+                thiscall<void>(a_MeterFailDrain, m, 0, 0.5f, 0.0f);
+                meter_clear_bar_cache(m);
+                meter_redraw_bars(m);
+            }
+            g_meter_frac = 0;
+            g_meter_bar0_frac = 0;
+            g_meter_drawn_frac = 0;
+            g_meter_drawn_bar0 = 0;
+            g_meter_drawn_bar1 = 0;
         }
     }
 }
 
-static void meter_task(int op, int npc_id, float frac, int rounds, bool post_win_msg)
+static void meter_task(int op, int npc_id, float frac, int rounds, bool post_win_msg, uint8_t bar_mask,
+                       uint8_t win_rel)
 {
     if (g_meter_tasks.empty())
         H->run_outside_frame(meter_run, nullptr);
-    g_meter_tasks.push_back({op, npc_id, frac, rounds, post_win_msg});
+    g_meter_tasks.push_back({op, npc_id, frac, rounds, post_win_msg, bar_mask, win_rel});
 }
 
 // BUG-0808: a guest that left (or lost the host) in the middle of a social game kept the game's meter (face and bar) on
@@ -1514,10 +1617,14 @@ COOP_FIX("social.meter_end", "BUG-0808", g_meter_end_fix, "creature: the social 
 // BUG-1859 (P1-4): clear kWinHold state and force SocialMeter_Reset on any new engagement (even same id)
 static void reset_meter_for_new_engage(int id)
 {
-    if (g_meter_won_at >= 0 || g_meter_npc == id || meter_target_npc() == id) {
+    if (g_meter_won_at >= 0 || g_meter_fail_at >= 0 || g_meter_npc == id || meter_target_npc() == id) {
         g_meter_won_at = -1;
+        g_meter_fail_at = -1;
         g_meter_frac = 0.f;
+        g_meter_bar0_frac = 0.f;
         g_meter_drawn_frac = 0.f;
+        g_meter_drawn_bar0 = 0.f;
+        g_meter_drawn_bar1 = 0.f;
         g_meter_anim = MeterAnim{};
         g_meter_force_reset = true;
     }
@@ -1547,29 +1654,40 @@ static void meter_tick()
         void* m = meter_ui();
         bool vis = m && meter_visible(m) == 1;
         bool target_diff = (g_engaged != meter_target_npc());
-        bool win_hold_same = (g_meter_npc == g_engaged && g_meter_won_at >= 0);
+        bool hold_same = (g_meter_npc == g_engaged && (g_meter_won_at >= 0 || g_meter_fail_at >= 0));
         // BUG-1859 (P0-3): reopen meter if Spore hid or recreated it while this engagement is still active
-        bool hidden_reopen = (!target_diff && !win_hold_same && g_meter_npc == g_engaged && !vis &&
+        bool hidden_reopen = (!target_diff && !hold_same && g_meter_npc == g_engaged && !vis &&
                               !social_logic::meter_has_pending_open(g_meter_tasks, g_engaged) &&
                               now - g_meter_reopen_at >= kMeterRetry);
-        if (target_diff || win_hold_same || g_meter_force_reset || hidden_reopen) {
+        if (target_diff || hold_same || g_meter_force_reset || hidden_reopen) {
             void* px = npc::proxy((uint16_t)g_engaged);
             if (g_meter_retry_fix && now - g_meter_missed_at < kMeterRetry)
                 return; // (BUG-1058: a missed open, tried again shortly)
             if (px && proxy_sociable_now(px)) {
-                bool fresh = target_diff || win_hold_same || g_meter_force_reset;
-                float prev_frac = (!fresh && g_meter_won_at < 0) ? g_meter_frac : 0.f;
+                bool fresh = target_diff || hold_same || g_meter_force_reset;
+                float prev_frac = (!fresh && g_meter_won_at < 0 && g_meter_fail_at < 0) ? g_meter_frac : 0.f;
+                float prev_b0 = (!fresh && g_meter_won_at < 0 && g_meter_fail_at < 0) ? g_meter_bar0_frac : 0.f;
                 g_meter_force_reset = false;
-                if (win_hold_same) {
+                if (hold_same) {
                     g_meter_won_at = -1;
+                    g_meter_fail_at = -1;
                     g_meter_frac = 0.f;
+                    g_meter_bar0_frac = 0.f;
                     g_meter_drawn_frac = 0.f;
+                    g_meter_drawn_bar0 = 0.f;
+                    g_meter_drawn_bar1 = 0.f;
                 }
                 if (hidden_reopen)
                     g_meter_reopen_at = now;
                 meter_task(0, g_engaged, 0, rounds_needed(px));
-                if (prev_frac > 0.005f)
+                if (g_meter_polish_fix) {
+                    if (prev_b0 > 0.005f)
+                        meter_task(1, g_engaged, prev_b0, 1, true, 0x1u);
+                    if (prev_frac > 0.005f)
+                        meter_task(1, g_engaged, prev_frac, 1, true, 0x2u);
+                } else if (prev_frac > 0.005f) {
                     meter_task(1, g_engaged, prev_frac);
+                }
             } else {
                 return;
             }
@@ -1577,8 +1695,9 @@ static void meter_tick()
                 g_meter_npc = g_engaged; // (0.7.13: marked before the task opened it)
         }
     } else if (g_engaged < 0 && g_meter_npc >= 0 && g_meter_tasks.empty()) {
-        if (!social_logic::meter_close_due(g_meter_hold_fix, g_meter_won_at, now, kWinHold))
-            return; // (BUG-1515: the finish plays)
+        if (!social_logic::meter_close_due(g_meter_hold_fix, g_meter_won_at, now, kWinHold) ||
+            !social_logic::meter_fail_close_due(g_meter_polish_fix, g_meter_fail_at, now, social_logic::kFailHoldS))
+            return; // (BUG-1515: win finish plays; BUG-2036: fail drain plays)
         meter_task(3, g_meter_npc);
     }
 }
@@ -1852,12 +1971,15 @@ static void send_progress(uint8_t to, uint16_t id, int done, int needed, uint16_
     C.sess->send_reliable_to(to, net::MSG_SOCIAL, w);
 }
 
-static void send_result(uint16_t id, uint8_t player, bool ok, uint32_t anim, float dna, uint16_t seq)
+static void send_result(uint16_t id, uint8_t player, bool ok, uint32_t anim, float dna, uint16_t seq,
+                        uint8_t new_rel = 0)
 {
     if (!C.sess)
         return;
     net::Writer w;
     wire::creature_social::Result{id, player, ok, anim, dna, seq}.write(w); // BUG-1999
+    if (g_meter_polish_fix && ok && new_rel >= 1 && new_rel <= 6)
+        w.u8(new_rel); // BUG-2036: optional 1-byte post-win relation tail (ignored by older clients)
     C.sess->broadcast_reliable(net::MSG_SOCIAL, w);
 }
 
@@ -2052,7 +2174,7 @@ static void apply_success(uint8_t player, uint16_t id, bool recruit, uint16_t se
             thiscall<int>(a_PlayReaction, c, anim, 1, -1);
         g_recruited++;
         broadcast_pack();
-        send_result(id, player, true, anim, 0.f, seq);
+        send_result(id, player, true, anim, 0.f, seq, 6u); // BUG-2036: allied/pack smiley face immediately
         release_finishing_game(player, id, true);
         // BUG-1712 (CRE-29): do not leak rival Guest pack recruitments across fog-of-war in Creature Rivals
         if (C.feed && (!creature_rivals::active() || rivals::allied(0, player)))
@@ -2113,7 +2235,8 @@ static void apply_success(uint8_t player, uint16_t id, bool recruit, uint16_t se
     // when clicking to recruit a newly allied creature without a 250-500 ms lockout.
     if (!crivals && H)
         flush_species_table_now(H->time_seconds());
-    send_result(id, player, true, anim, dna, seq);
+    const uint8_t post_rel = social_logic::sanitize_result_relation(host_npc_relation(c, player));
+    send_result(id, player, true, anim, dna, seq, post_rel); // BUG-2036: authoritative post-impress relation face
     release_finishing_game(player, id, true);
     // BUG-1712 (CRE-29): do not leak rival Guest DNA impression gains across fog-of-war in Creature Rivals
     if (C.feed && (!creature_rivals::active() || rivals::allied(0, player))) {
@@ -2164,10 +2287,20 @@ static std::vector<Prompt> pick_prompts(void* c)
     return v;
 }
 
-static void send_prompt(uint8_t to, uint16_t id, int i, int n, const Prompt& p, uint16_t seq)
+static uint8_t prompt_bar0_byte(const Game& g)
+{
+    float prefix = 0.f;
+    for (int k = 0; k <= g.idx && k < (int)g.prompts.size(); k++)
+        prefix += g.prompts[k].points;
+    return social_logic::encode_prompt_bar0_byte(prefix, g.needed);
+}
+
+static void send_prompt(uint8_t to, uint16_t id, int i, int n, const Prompt& p, uint16_t seq, uint8_t bar0_pct = 0)
 {
     net::Writer w;
     wire::creature_social::Prompt{id, (uint8_t)i, (uint8_t)n, p.type, p.key, p.anim, seq}.write(w); // BUG-1990 / BUG-1999
+    if (g_meter_polish_fix && bar0_pct > 0)
+        w.u8(bar0_pct); // BUG-2036: optional 1-byte cumulative NPC bar-0 target (ignored by older clients)
     C.sess->send_reliable_to(to, net::MSG_SOCIAL, w);
     g_prompts_sent++;
 }
@@ -2434,7 +2567,7 @@ static void host_engage(uint8_t from, uint16_t id, int pack_limit, uint16_t seq 
         if (seq != 0)
             g.seq = seq;
         if (g.idx >= 0 && !g.answered)
-            send_prompt(from, id, g.idx, (int)g.prompts.size(), g.prompts[g.idx], g.seq);
+            send_prompt(from, id, g.idx, (int)g.prompts.size(), g.prompts[g.idx], g.seq, prompt_bar0_byte(g));
         return;
     }
     if (game::has_bt_node(c, 0x02D852E6u))
@@ -2634,7 +2767,7 @@ static void host_prompt_tick(double now)
             const Prompt& p = g.prompts[g.idx];
             if (a_PlayReaction) // the NPC performs it (BUG-0464 shows it on the guest's mirror)
                 thiscall<int>(a_PlayReaction, c, p.anim, 1, -1);
-            send_prompt(from, id, g.idx, (int)g.prompts.size(), p, g.seq);
+            send_prompt(from, id, g.idx, (int)g.prompts.size(), p, g.seq, prompt_bar0_byte(g));
         }
         ++it;
     }
@@ -2840,6 +2973,7 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
     a_MeterFinish = H->sym("SporeCoop::SocialMeter_Finish");
     a_MeterAddSeg = H->sym("SporeCoop::SocialMeter_AddSegment");   // BUG-1611
     a_MeterEndStep = H->sym("SporeCoop::SocialMeter_EndStep");     // BUG-1611
+    a_MeterFailDrain = H->sym("SporeCoop::SocialMeter_FailDrain"); // BUG-2036
     a_LayoutFindWin = H->sym("UTFWin::UILayout::FindWindowByID");  // BUG-1611
     if (uintptr_t a = H->sym("SporeCoop::AbilityBar_Use")) // BUG-0179
         H->hook_create(M, (void*)a, (void*)h_BarUse, (void**)&o_BarUse);
@@ -3270,6 +3404,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         if (!msg.read_body(id, r) || !social_logic::current_prompt(g_engaged, msg.id, msg.index, msg.count) ||
             !social_logic::prompt_matches_engage_seq(msg.seq, g_engage_seq))
             return;
+        const uint8_t bar0_pct = (r.ok() && r.left() >= 1) ? r.u8() : 0; // BUG-2036: optional trailing bar-0 target
         int i = msg.index, n = msg.count;
         uint32_t type = msg.type, key = msg.key, anim = msg.anim;
         g_prompt_type = type;
@@ -3302,21 +3437,40 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             void* m = meter_ui();
             bool vis = m && meter_visible(m) == 1;
             bool target_diff = (meter_target_npc() != id);
-            bool win_hold_same = (g_meter_npc == id && g_meter_won_at >= 0);
-            bool hidden_reopen = (!target_diff && !win_hold_same && g_meter_npc == id && !vis &&
+            bool hold_same = (g_meter_npc == id && (g_meter_won_at >= 0 || g_meter_fail_at >= 0));
+            bool hidden_reopen = (!target_diff && !hold_same && g_meter_npc == id && !vis &&
                                   !social_logic::meter_has_pending_open(g_meter_tasks, id));
-            if (g_meter_arc_fix && (target_diff || win_hold_same || g_meter_force_reset || hidden_reopen)) {
-                bool fresh = target_diff || win_hold_same || g_meter_force_reset;
-                float prev_frac = (!fresh && g_meter_won_at < 0) ? g_meter_frac : 0.f;
+            if (g_meter_arc_fix && (target_diff || hold_same || g_meter_force_reset || hidden_reopen)) {
+                bool fresh = target_diff || hold_same || g_meter_force_reset;
+                float prev_frac = (!fresh && g_meter_won_at < 0 && g_meter_fail_at < 0) ? g_meter_frac : 0.f;
+                float prev_b0 = (!fresh && g_meter_won_at < 0 && g_meter_fail_at < 0) ? g_meter_bar0_frac : 0.f;
                 g_meter_force_reset = false;
-                if (win_hold_same) {
+                if (hold_same) {
                     g_meter_won_at = -1;
+                    g_meter_fail_at = -1;
                     g_meter_frac = 0.f;
+                    g_meter_bar0_frac = 0.f;
                     g_meter_drawn_frac = 0.f;
+                    g_meter_drawn_bar0 = 0.f;
+                    g_meter_drawn_bar1 = 0.f;
                 }
                 meter_task(0, id, 0, std::clamp(n, 1, 6)); // BUG-1611 / BUG-1841 / BUG-1859
-                if (prev_frac > 0.005f)
+                if (g_meter_polish_fix) {
+                    if (prev_b0 > 0.005f)
+                        meter_task(1, id, prev_b0, 1, true, 0x1u);
+                    if (prev_frac > 0.005f)
+                        meter_task(1, id, prev_frac, 1, true, 0x2u);
+                } else if (prev_frac > 0.005f) {
                     meter_task(1, id, prev_frac);
+                }
+            }
+            if (g_meter_polish_fix && g_meter_arc_fix) {
+                g_meter_fail_at = -1;
+                const float target_b0 = social_logic::decode_prompt_bar0_frac(bar0_pct, i, n);
+                if (target_b0 > 0.005f) {
+                    g_meter_bar0_frac = std::max(g_meter_bar0_frac, target_b0);
+                    meter_task(1, id, g_meter_bar0_frac, 1, true, 0x1u); // BUG-2036: animate NPC target arc (bar 0)
+                }
             }
         }
         if (C.feed && id == g_engaged) {
@@ -3377,20 +3531,27 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             void* m = meter_ui();
             bool vis = m && meter_visible(m) == 1;
             bool target_diff = (meter_target_npc() != id);
-            bool win_hold_same = (g_meter_npc == id && g_meter_won_at >= 0);
-            bool hidden_reopen = (!target_diff && !win_hold_same && g_meter_npc == id && !vis &&
+            bool hold_same = (g_meter_npc == id && (g_meter_won_at >= 0 || g_meter_fail_at >= 0));
+            bool hidden_reopen = (!target_diff && !hold_same && g_meter_npc == id && !vis &&
                                   !social_logic::meter_has_pending_open(g_meter_tasks, id));
-            if (g_meter_arc_fix && (target_diff || win_hold_same || g_meter_force_reset || hidden_reopen)) {
+            if (g_meter_arc_fix && (target_diff || hold_same || g_meter_force_reset || hidden_reopen)) {
                 void* px = npc::proxy(id);
                 g_meter_force_reset = false;
-                if (win_hold_same) {
+                if (hold_same) {
                     g_meter_won_at = -1;
+                    g_meter_fail_at = -1;
                     g_meter_frac = frac;
+                    g_meter_bar0_frac = 0.f;
                     g_meter_drawn_frac = 0.f;
+                    g_meter_drawn_bar0 = 0.f;
+                    g_meter_drawn_bar1 = 0.f;
                 }
                 meter_task(0, id, 0, px ? rounds_needed(px) : 3);
+                if (g_meter_polish_fix && g_meter_bar0_frac > 0.005f)
+                    meter_task(1, id, g_meter_bar0_frac, 1, true, 0x1u);
             }
-            meter_task(1, id, frac);
+            const uint8_t prog_mask = (g_meter_polish_fix && g_meter_arc_fix && g_prompt_received_for_engaged) ? 0x2u : 0x3u;
+            meter_task(1, id, frac, 1, true, prog_mask);
             if (done < needed && C.feed) {
                 char b[128];
                 snprintf(b, sizeof b, i18n::tr("Impressing: %d%%"), 100 * done / needed);
@@ -3404,6 +3565,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         // BUG-1712 (CRE-30) / BUG-1999: reject NaN/Inf/negative/oversized DNA before take_gain or (int) cast
         if (!msg.read_body(id, r) || !social_logic::sane_result_dna(msg.dna))
             return;
+        const uint8_t new_rel =
+            social_logic::sanitize_result_relation((r.ok() && r.left() >= 1) ? static_cast<int>(r.u8()) : 0); // BUG-2036
         uint8_t player = msg.player;
         bool ok = msg.ok;
         uint32_t anim = msg.anim;
@@ -3435,8 +3598,17 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                    : anim == kFailAnim
                        ? i18n::tr("It lost interest: copy the move it shows with the same ability")
                        : i18n::tr("It does not want to socialize now"));
-        if (mine && id == meter_target_npc())
-            meter_task(ok ? 2 : 3, id, 0, 1, !recruited_mine); // BUG-1652 / BUG-1712 (CRE-16) / BUG-1841
+        if (mine && id == meter_target_npc()) {
+            if (ok) {
+                meter_task(2, id, 0, 1, !recruited_mine, 0x3u, new_rel); // BUG-1652 / BUG-1712 / BUG-1841 / BUG-2036
+            } else if (g_meter_polish_fix && a_MeterFailDrain &&
+                       (anim == kFailAnim || g_meter_drawn_bar0 > 0.005f || g_meter_drawn_bar1 > 0.005f ||
+                        g_meter_frac > 0.005f || g_meter_bar0_frac > 0.005f)) {
+                meter_task(5, id, 0, 1, false); // BUG-2036: fail drain animation (~0.85 s) before hide
+            } else {
+                meter_task(3, id, 0, 1, false);
+            }
+        }
         if (mine && g_engaged == id)
             clear_guest_engaged(true, false); // BUG-1859: clear SetTarget(nullptr, 0, 0) so BT 0x941BD4BF exits cleanly
     }
@@ -3469,8 +3641,12 @@ void on_session_end()
     g_host_busy_note_at = -100;
     g_meter_npc = -1;
     g_meter_frac = 0; // BUG-1715 (CRE-36): reset residual prompt/meter/host-session state on world & session end
+    g_meter_bar0_frac = 0;
     g_meter_drawn_frac = 0;
+    g_meter_drawn_bar0 = 0;
+    g_meter_drawn_bar1 = 0;
     g_meter_won_at = -1;
+    g_meter_fail_at = -1;
     g_meter_sample_at = -1;
     g_prompt_npc = -1;
     g_prompt_at = -100;

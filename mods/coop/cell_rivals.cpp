@@ -676,6 +676,15 @@ static void apply_rivals_pvp_damage(uint8_t attacker, int dmg, int type)
         F<int>(a, kHp) = hp;
         if (a_Rollover && F<uint32_t>(a, 0x248))
             skg::cdecl_call<void>(a_Rollover, a, old);
+        uint32_t att_idx = 0;
+        uint32_t att_res = (uint32_t)(uintptr_t)F<void*>(a, kRes);
+        if (attacker < 8) {
+            if (uint8_t* att = puppet_cell(attacker)) {
+                att_idx = F<uint32_t>(att, 0);
+                att_res = (uint32_t)(uintptr_t)F<void*>(att, kRes);
+            }
+        }
+        play_hurt_feedback(a, att_idx, att_res, true, type); // BUG-2035
         return;
     }
     // Lethal war PvP hit: drop physical meat on host and let victim die & respawn normally as in vanilla (no KO).

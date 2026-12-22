@@ -640,7 +640,12 @@ void dna_apply_own_wallet_gain(float raw, float bar_step)
     if (g_mode == modes::kCreature && game::avatar() && store::serial() == g_book_serial)
         g_book.observe(game::evolution_bar(), wallet_world(), store::serial());
     const float before = game::dna();
+    // BUG-2037: game::dna_set_and_bar overrides AddEvolutionPoints's floating gold popup from `step` to `raw`
+    // (producing ONE clean +raw popup without advancing cPlayer+0x10F0 beyond `step`); if step <= 0, fire directly.
     game::dna_set_and_bar(std::min(dna_own::kMaxValue, std::max(0.f, before) + raw), step);
+    const float direct_popup = game::creature_dna_popup_direct(game::creature_dna_popup_full_enabled(), raw, step);
+    if (g_mode == modes::kCreature && direct_popup >= 0.5f)
+        game::show_creature_dna_popup(direct_popup);
     if (g_mode == modes::kCreature && game::avatar() && store::serial() == g_book_serial)
         g_book.observe(game::evolution_bar(), wallet_world(), store::serial());
     const float extra = raw - step;

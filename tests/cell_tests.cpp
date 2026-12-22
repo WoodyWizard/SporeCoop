@@ -7,6 +7,8 @@
 #include <algorithm>
 
 #include "cell_logic.h"
+#define CELLSYNC_PURE_HELPERS_ONLY
+#include "cellsync.h"
 #include "lineage_cells_logic.h"
 #include "view_centres.h"
 
@@ -845,6 +847,27 @@ int main(int argc, char** argv)
         CHECK(regen_combat_ready(8.0, 10.0));    // clock jump backwards does not lock regen
         CHECK(!regen_combat_ready(NAN, 10.0));
         CHECK(regen_combat_ready(10.0, NAN));
+    }
+    // BUG-2035: Cell hurt damage-type -> animation ID mapping (DamageCell jump table 0x00E7AA0C) & KO tag formatting
+    {
+        CHECK(cellsync::hurt_anim_for_dmg_type(1) == 0x0E); // electric
+        CHECK(cellsync::hurt_anim_for_dmg_type(3) == 0x0F); // poison
+        CHECK(cellsync::hurt_anim_for_dmg_type(5) == 0x11);
+        CHECK(cellsync::hurt_anim_for_dmg_type(0) == 0x10);
+        CHECK(cellsync::hurt_anim_for_dmg_type(2) == 0x10); // bite
+        CHECK(cellsync::hurt_anim_for_dmg_type(4) == 0x10); // spike
+        CHECK(cellsync::hurt_anim_for_dmg_type(6) == 0x10);
+        CHECK(cellsync::hurt_anim_for_dmg_type(-1) == 0x10);
+        CHECK(cellsync::hurt_anim_for_dmg_type(99) == 0x10);
+
+        CHECK(cellsync::format_downed_partner_tag(9.2f) == "DOWN 10s");
+        CHECK(cellsync::format_downed_partner_tag(1.0f) == "DOWN 1s");
+        CHECK(cellsync::format_downed_partner_tag(0.05f) == "DOWN 1s");
+        CHECK(cellsync::format_downed_partner_tag(4.3f, "ПОВЕРЖЕН ", "с") == "ПОВЕРЖЕН 5с");
+        CHECK(cellsync::format_downed_partner_tag(0.0f).empty());
+        CHECK(cellsync::format_downed_partner_tag(-2.0f).empty());
+        CHECK(cellsync::format_downed_partner_tag(NAN).empty());
+        CHECK(cellsync::format_downed_partner_tag(INFINITY).empty());
     }
     if (g_fail) {
         printf("cell_tests: %d FAILED\n", g_fail);

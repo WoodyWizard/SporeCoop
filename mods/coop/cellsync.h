@@ -7,14 +7,43 @@
 //    health regenerates while a partner is close
 #pragma once
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <string>
+
+namespace cellsync {
+
+// BUG-2035: exact DamageCell jump table at 0x00E7AA0C (1=electric->0x0E, 3=poison->0x0F, 5->0x11, else->0x10).
+inline int hurt_anim_for_dmg_type(int dmg_type)
+{
+    switch (dmg_type) {
+    case 1: return 0x0E;
+    case 3: return 0x0F;
+    case 5: return 0x11;
+    default: return 0x10;
+    }
+}
+
+// BUG-2035: format partner KO countdown label ("DOWN Ns" / localized RU) for pfind's single partner arrow.
+inline std::string format_downed_partner_tag(float left_s, const char* prefix = "DOWN ", const char* suffix = "s")
+{
+    if (!std::isfinite(left_s) || left_s <= 0.f)
+        return {};
+    const int secs = std::max(1, static_cast<int>(std::ceil(left_s)));
+    return std::string(prefix ? prefix : "DOWN ") + std::to_string(secs) + (suffix ? suffix : "s");
+}
+
+} // namespace cellsync
+
+#ifndef CELLSYNC_PURE_HELPERS_ONLY
+
 #include "view_centres.h"
 
 #include "syncdbg.h"
 
-#include <cstdint>
 #include <functional>
 #include <optional>
-#include <string>
 #include <vector>
 
 #include "net/session.h"
@@ -93,7 +122,13 @@ extern unsigned g_partner_scaled; // tests (BUG-1512, coop.cpp partners()): part
 bool rivals_active(); // WP-R2 (BUG-1546): Cell stage Rivals mode is active on this connected session
 bool downed();        // BUG-1685: local player is currently Knocked Out in Cell stage
 int ko_cooldown_seconds(); // GD-69: remaining seconds on local Cell KO rescue cooldown (0 if ready)
+// BUG-2035: non-lethal hurt feedback (anim/VFX/audio) and partner KO label for pfind arrow
+void play_hurt_feedback(uint8_t* victim, uint32_t attacker_idx, uint32_t attacker_res, bool is_player_att,
+                        int dmg_type);
+bool downed_partner_tag(uint8_t id, std::string& out);
 bool borrow_active(); // true while `coop.pool borrow <part>` has temporarily swapped/grafted the avatar cell model
 void set_special_res_sym(uintptr_t addr); // BUG-1705 (CELL-01): wire SporeCoop::Cell_GetSpecialRes (0x00E4CC90)
 
 } // namespace cellsync
+
+#endif // CELLSYNC_PURE_HELPERS_ONLY

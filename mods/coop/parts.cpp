@@ -53,6 +53,11 @@ COOP_FIX("parts.shared", "BUG-0401", g_fix, "creature: the parts a player finds 
 // bucket array once, reuse a scoped region cache across nodes, and run a single census pass in guest_tick().
 static bool g_census_fast_fix = true;
 COOP_FIX("parts.census_fast", "BUG-0791", g_census_fast_fix, "creature: validate parts bucket arrays once, cache regions in census, and run a single census per guest poll");
+// BUG-2037: resolve localized Creature part names from PropertyList (0x8F6FC401) for partner part-unlock notices,
+// coalescing rapid multi-part bursts cleanly while keeping initial join bulk sync (kKindSet) completely silent.
+static bool g_part_notify_fix = true;
+COOP_FIX("parts.unlock_notify", "BUG-2037", g_part_notify_fix,
+         "creature: show localized part name(s) in partner part-unlock notifications with rate-limiting");
 
 // MSG_PARTS: u8 kind, u8 origin player, u32 world (the sender's save CRC), u16 n, n x {u32 lo, u32 hi}
 constexpr uint8_t kKindSet = 0;  // host -> guests: (a chunk of) the host's whole set, silent
@@ -65,6 +70,9 @@ constexpr size_t kMaxHostSet = 2048; // BUG-1762: cap guest host-set mirror
 constexpr double kPoll = 1.0, kFullEvery = 10.0, kResend = 3.0;
 
 static uintptr_t a_IsUnlocked, a_UnlockPart, a_StrategyGet, a_ExecuteAction;
+static uintptr_t a_PropMgrGet, a_PropGetText, a_LocCtor, a_LocDtor, a_LocGetText; // BUG-2037
+static double g_last_part_notify_at = -100.0;
+static uint8_t g_last_part_notify_origin = 0xFF;
 
 static uint32_t g_tx_sets, g_tx_news, g_tx_found, g_rx_sets, g_rx_news, g_rx_found, g_applied, g_refused, g_stale;
 
@@ -224,6 +232,103 @@ static std::string count_text(size_t n)
     return i18n::parts_count_text(n, false);
 }
 
+// BUG-2037: look up a Creature part's localized display name via IPropManager::GetPropertyList(hi, lo) +
+// Property::GetText(0x8F6FC401) + LocalizedString::GetText(). Returns empty string on any missing resource.
+static std::string resolve_part_name(Key k)
+{
+    if (!g_part_notify_fix || !game::on_main() || !a_PropMgrGet || !a_PropGetText || !a_LocCtor || !a_LocDtor ||
+        !a_LocGetText || k.first == 0)
+        return {};
+    void* pm = cdecl_call<void*>(a_PropMgrGet);
+    if (!pm || !readable(pm, 4))
+        return {};
+    void* pl = nullptr;
+    const uint32_t inst = k.first; // PackPartKey (0x593980): lo (eax) = instance, hi (edx) = group
+    const uint32_t grp = k.second ? k.second : 0x40626000u;
+    if (!vcall<bool>(pm, 0x2C / 4, inst, grp, &pl) || !pl || !readable(pl, 4))
+        return {};
+    alignas(4) uint8_t ls[0x20] = {};
+    thiscall<void>(a_LocCtor, ls);
+    std::string out;
+    if (cdecl_call<bool>(a_PropGetText, pl, 0x8F6FC401u, ls)) {
+        const wchar_t* wt = thiscall<const wchar_t*>(a_LocGetText, ls);
+        if (wt && readable(wt, sizeof(wchar_t))) {
+            int wlen = 0;
+            while (wlen < 96 && readable(wt + wlen, sizeof(wchar_t)) && wt[wlen] != L'\0')
+                wlen++;
+            if (wlen > 0) {
+                char buf[384];
+                int n = WideCharToMultiByte(CP_UTF8, 0, wt, wlen, buf, (int)sizeof(buf) - 1, nullptr, nullptr);
+                if (n > 0) {
+                    buf[n] = '\0';
+                    for (int i = 0; i < n; i++) {
+                        unsigned char ch = (unsigned char)buf[i];
+                        if (ch >= 0x20 && ch != 0x7F)
+                            out.push_back((char)ch);
+                    }
+                    while (!out.empty() && out.front() == ' ')
+                        out.erase(out.begin());
+                    while (!out.empty() && out.back() == ' ')
+                        out.pop_back();
+                }
+            }
+        }
+    }
+    thiscall<void>(a_LocDtor, ls);
+    vcall<uint32_t>(pl, 1); // Release PropertyList
+    return out;
+}
+
+static void notify_partner_parts(uint8_t origin, const std::vector<Key>& keys)
+{
+    if (!C.feed || !C.sess || keys.empty())
+        return;
+    const std::string finder = C.sess->name_of(origin);
+    if (!g_part_notify_fix) {
+        C.feed(finder + i18n::tr(" found ") + count_text(keys.size()) + i18n::parts_in_editor_suffix(keys.size()));
+        return;
+    }
+    const double now = H ? H->time_seconds() : 0.0;
+    if (g_last_part_notify_origin == origin && (now - g_last_part_notify_at) < 0.75)
+        return; // rate-limit rapid multi-chunk partner unlock bursts
+    g_last_part_notify_at = now;
+    g_last_part_notify_origin = origin;
+    // Bulk unlock bursts (> 8 parts at once) stay concise with the count-only toast.
+    if (keys.size() > 8) {
+        C.feed(finder + i18n::tr(" found ") + count_text(keys.size()) + i18n::parts_in_editor_suffix(keys.size()));
+        return;
+    }
+    std::vector<std::string> names;
+    for (const auto& k : keys) {
+        if (names.size() >= 3)
+            break;
+        std::string nm = resolve_part_name(k);
+        if (!nm.empty() && std::find(names.begin(), names.end(), nm) == names.end())
+            names.push_back(std::move(nm));
+    }
+    if (names.empty()) {
+        C.feed(finder + i18n::tr(" found ") + count_text(keys.size()) + i18n::parts_in_editor_suffix(keys.size()));
+        return;
+    }
+    std::string joined;
+    for (size_t i = 0; i < names.size(); i++) {
+        if (i > 0)
+            joined += ", ";
+        joined += names[i];
+    }
+    if (keys.size() == 1 && names.size() == 1) {
+        C.feed(finder + i18n::tr(" unlocked part: ", " открыл(а) деталь: ") + joined +
+               i18n::parts_in_editor_suffix(1));
+    } else if (names.size() >= keys.size()) {
+        C.feed(finder + i18n::tr(" unlocked parts: ", " открыл(а) детали: ") + joined +
+               i18n::parts_in_editor_suffix(keys.size()));
+    } else {
+        const size_t extra = keys.size() - names.size();
+        C.feed(finder + i18n::tr(" unlocked parts: ", " открыл(а) детали: ") + joined + " (+" +
+               std::to_string(extra) + i18n::tr(" more)", " ещё)") + i18n::parts_in_editor_suffix(keys.size()));
+    }
+}
+
 static void host_tick(double now)
 {
     uint32_t world = C.world ? C.world() : 0;
@@ -265,8 +370,7 @@ static void host_tick(double now)
             H->log(M, SK_INFO, "parts: %zu new part(s) found by player %u, %zu in the party's set", keys.size(), origin,
                    g_announced.size());
             if (origin != 0 && C.feed)
-                C.feed(C.sess->name_of(origin) + i18n::tr(" found ") + count_text(keys.size()) +
-                       i18n::parts_in_editor_suffix(keys.size()));
+                notify_partner_parts(origin, keys); // BUG-2037
         }
     if (changed || now - g_last_full >= kFullEvery) {
         g_last_full = now;
@@ -614,8 +718,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             g_host_set.insert(k);
         }
         if (kind == kKindNews && origin != C.sess->my_id() && C.feed && !keys.empty())
-            C.feed(C.sess->name_of(origin) + i18n::tr(" found ") + count_text(keys.size()) +
-                   i18n::parts_in_editor_suffix(keys.size()));
+            notify_partner_parts(origin, keys); // BUG-2037
     }
 }
 
@@ -630,6 +733,8 @@ void on_session_end()
     g_have_set = false;
     g_found_tries.clear();
     g_last_full = g_last_poll = g_last_found_tx = -100;
+    g_last_part_notify_at = -100.0;
+    g_last_part_notify_origin = 0xFF;
     g_cell_announced = g_cell_announced_world = g_cell_pending = 0; // BUG-0467
     g_cell_announced_valid = false;
     g_cell_host = g_cell_host_world = 0;
@@ -722,6 +827,11 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
     a_StrategyGet = H->sym("App::cCreatureModeStrategy::Get");
     a_ExecuteAction = H->sym("App::cCreatureModeStrategy::ExecuteAction");
     a_CellCollect = H->sym("Simulator::Cell::CollectPart"); // BUG-0467
+    a_PropMgrGet = H->sym("App::IPropManager::Get");        // BUG-2037
+    a_PropGetText = H->sym("App::Property::GetText");       // BUG-2037
+    a_LocCtor = H->sym("_ZN15LocalizedStringC2Ev");         // BUG-2037
+    a_LocDtor = H->sym("_ZN15LocalizedStringD2Ev");         // BUG-2037
+    a_LocGetText = H->sym("LocalizedString::GetText");      // BUG-2037
 }
 
 } // namespace parts

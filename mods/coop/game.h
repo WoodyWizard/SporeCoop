@@ -1,7 +1,40 @@
 // Thin, offset-based access to Spore creature-stage objects (see docs/05-re-notes.md).
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+
+namespace game {
+
+// BUG-2037: in Creature Own-Wallet mode, override AddEvolutionPoints's floating "+N" gold popup from the paced
+// bar step to the actual spendable wallet gain (so ONE clean "+25" popup appears instead of "+12" or two popups).
+inline float creature_dna_popup_override(bool fix, float cur_dna, float target_total, float bar_raise)
+{
+    if (!fix || !std::isfinite(cur_dna) || !std::isfinite(target_total) || !std::isfinite(bar_raise))
+        return 0.f;
+    if (bar_raise <= 0.f)
+        return 0.f;
+    const float wallet_delta = target_total - std::max(0.f, cur_dna);
+    if (!std::isfinite(wallet_delta) || wallet_delta <= bar_raise + 0.5f || wallet_delta >= 10000.f)
+        return 0.f;
+    return wallet_delta;
+}
+
+// BUG-2037: direct popup amount when Own-Wallet gain did not advance the evolution bar (bar_step <= 0).
+inline float creature_dna_popup_direct(bool fix, float raw_gain, float bar_step)
+{
+    if (!fix || !std::isfinite(raw_gain) || raw_gain < 0.5f || raw_gain >= 10000.f)
+        return 0.f;
+    if (std::isfinite(bar_step) && bar_step > 0.f)
+        return 0.f;
+    return raw_gain;
+}
+
+} // namespace game
+
+#ifndef GAME_PURE_HELPERS_ONLY
+
 #include <string>
 #include <utility>
 #include <vector>
@@ -366,6 +399,8 @@ void dna_add_raw(float delta);              // a shared change, not reported: a 
                                             // AddEvolutionPoints (DNA + the evolution bar), a spend the DNA only (BUG-0630)
 void dna_set_raw(float total);              // SetEvolutionPoints: the DNA only, as the game's editor spends it
 void dna_set_and_bar(float total, float raise); // WP-D: AddEvolutionPoints(raise: the bar and the DNA up, or down for a setback), then SetEvolutionPoints(total)
+void show_creature_dna_popup(float gain); // BUG-2037: cCreatureUI_AddDnaGain(ui, gain) on [cCreatureModeStrategy::Get()+0x68]
+bool creature_dna_popup_full_enabled();
 float evolution_bar();                      // cPlayer +0x10F0, the stage's total earned (NAN without a player)
 bool set_evolution_bar(float v);            // BUG-1469: writes cPlayer +0x10F0 (false: no player)
 int brain_level();                          // BUG-1469: the avatar's brain level (Creature; -1: no avatar)
@@ -491,3 +526,5 @@ std::string herds_dump();
 std::string herd_nulls_status(); // BUG-0256: null herd members taken out before Herd_Update
 
 } // namespace game
+
+#endif // GAME_PURE_HELPERS_ONLY

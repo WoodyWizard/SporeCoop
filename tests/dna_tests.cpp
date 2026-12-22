@@ -5,6 +5,8 @@
 
 #include "dna_ledger.h"
 #include "dna_own.h"
+#define GAME_PURE_HELPERS_ONLY
+#include "game.h"
 #include "own_progress_logic.h"
 
 static int g_fail = 0;
@@ -376,6 +378,40 @@ static void away_dna_cap_and_late_join_floor()
     CHECK(near(b.add("newcomer", 0xBEEFu, -50.f, 0.f, 3), 125.f));
 }
 
+static void creature_dna_popup_full()
+{
+    // BUG-2037: Own Wallet paced gains override AddEvolutionPoints's floating "+N" gold popup from bar_step to full wallet delta.
+    // 2p paced: +25 raw DNA, +12.5 bar_step -> one clean +25 popup
+    CHECK(near(game::creature_dna_popup_override(true, 100.f, 125.f, 12.5f), 25.f));
+    // 3p paced: +30 raw DNA, +10 bar_step -> +30 popup
+    CHECK(near(game::creature_dna_popup_override(true, 0.f, 30.f, 10.f), 30.f));
+    // 4p paced: +10 raw DNA, +2.5 bar_step -> +10 popup
+    CHECK(near(game::creature_dna_popup_override(true, 50.f, 60.f, 2.5f), 10.f));
+    // Fix disabled -> no override
+    CHECK(near(game::creature_dna_popup_override(false, 100.f, 125.f, 12.5f), 0.f));
+    // Unpaced gain (wallet_delta == bar_raise) -> no override needed (vanilla AddEvolutionPoints already shows +25)
+    CHECK(near(game::creature_dna_popup_override(true, 100.f, 125.f, 25.f), 0.f));
+    // Debt repayment (wallet_delta < bar_raise) -> no override
+    CHECK(near(game::creature_dna_popup_override(true, 100.f, 105.f, 25.f), 0.f));
+    // Save reload / wallet drop (total < cur_dna) -> no override
+    CHECK(near(game::creature_dna_popup_override(true, 100.f, 60.f, 50.f), 0.f));
+    // Setback or zero bar raise -> no override
+    CHECK(near(game::creature_dna_popup_override(true, 100.f, 125.f, 0.f), 0.f));
+    CHECK(near(game::creature_dna_popup_override(true, 100.f, 125.f, -10.f), 0.f));
+    // Oversized / NaN / Inf guards
+    CHECK(near(game::creature_dna_popup_override(true, 0.f, 10000.f, 50.f), 0.f));
+    CHECK(near(game::creature_dna_popup_override(true, NAN, 125.f, 12.5f), 0.f));
+    CHECK(near(game::creature_dna_popup_override(true, 100.f, INFINITY, 12.5f), 0.f));
+
+    // Direct popup helper when bar_step <= 0
+    CHECK(near(game::creature_dna_popup_direct(true, 25.f, 0.f), 25.f));
+    CHECK(near(game::creature_dna_popup_direct(true, 25.f, -5.f), 25.f));
+    CHECK(near(game::creature_dna_popup_direct(true, 25.f, 12.5f), 0.f)); // bar_step > 0 uses override path instead
+    CHECK(near(game::creature_dna_popup_direct(false, 25.f, 0.f), 0.f));
+    CHECK(near(game::creature_dna_popup_direct(true, 0.4f, 0.f), 0.f));
+    CHECK(near(game::creature_dna_popup_direct(true, NAN, 0.f), 0.f));
+}
+
 int main()
 {
     who();
@@ -390,6 +426,7 @@ int main()
     progress_wire();
     credit_queue();
     away_dna_cap_and_late_join_floor();
+    creature_dna_popup_full();
     if (g_fail) {
         printf("dna_tests: %d FAILED\n", g_fail);
         return 1;

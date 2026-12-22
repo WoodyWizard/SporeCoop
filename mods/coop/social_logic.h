@@ -467,4 +467,46 @@ inline float meter_anim_t(double now, double start_at, double duration = kMeterF
     return static_cast<float>(std::clamp((now - start_at) / duration, 0.0, 1.0));
 }
 
+// BUG-2036: Creature cSocialMeter polish on Guests:
+// 1. Optional trailing bar-0 target byte in K_PROMPT (1..255 -> cumulative NPC prompt arc fraction; 0 = legacy fallback).
+// 2. Optional trailing post-win relation byte in K_RESULT (1..6 -> immediate smiley face update; 0 = local fallback).
+// 3. Animated fail drain hold (~0.85 s) before hiding cSocialMeter on K_RESULT failure.
+constexpr double kFailHoldS = 0.85;
+
+inline uint8_t encode_prompt_bar0_byte(float prefix_points, float needed)
+{
+    if (!std::isfinite(prefix_points) || !std::isfinite(needed) || needed <= 0.f || prefix_points <= 0.f)
+        return 0;
+    const double scaled = (static_cast<double>(prefix_points) / static_cast<double>(needed)) * 255.0;
+    return static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(scaled)), 1, 255));
+}
+
+inline float decode_prompt_bar0_frac(uint8_t wire_byte, int round_idx, int total_rounds)
+{
+    if (wire_byte > 0)
+        return std::clamp(static_cast<float>(wire_byte) / 255.0f, 0.0f, 1.0f);
+    if (total_rounds > 0 && round_idx >= 0)
+        return std::clamp(static_cast<float>(round_idx + 1) / static_cast<float>(total_rounds), 0.0f, 1.0f);
+    return 0.0f;
+}
+
+inline uint8_t sanitize_result_relation(int rel)
+{
+    return (rel >= 1 && rel <= 6) ? static_cast<uint8_t>(rel) : 0u;
+}
+
+inline int effective_win_relation(bool fix, uint8_t wire_rel, int local_rel)
+{
+    if (fix && wire_rel >= 1 && wire_rel <= 6)
+        return static_cast<int>(wire_rel);
+    return local_rel;
+}
+
+inline bool meter_fail_close_due(bool fix, double fail_at, double now, double hold = kFailHoldS)
+{
+    if (!fix || fail_at < 0.0 || !std::isfinite(fail_at) || !std::isfinite(now))
+        return true;
+    return (now - fail_at) >= hold;
+}
+
 } // namespace social_logic

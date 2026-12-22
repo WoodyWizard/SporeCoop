@@ -105,6 +105,29 @@ typedef void(SK_CDECL* AddEvo_t)(float);
 static AddEvo_t o_AddEvo;
 static DnaListener g_dna_listener;
 
+// BUG-2037: show full spendable "+N" DNA floating gold popup in Creature Own-Wallet mode by replacing the
+// paced bar-step argument inside AddEvolutionPoints -> cCreatureUI_AddDnaGain with one clean full popup.
+static bool g_dna_popup_full_fix = true;
+COOP_FIX("creature.dna_popup_full", "BUG-2037", g_dna_popup_full_fix,
+         "creature: show full spendable +N DNA floating popup in Own Wallet mode instead of paced bar-step amount");
+typedef void(SK_THISCALL* CreatureAddDnaGain_t)(void*, float);
+static CreatureAddDnaGain_t o_CreatureAddDnaGain;
+static uintptr_t a_CreatureAddDnaGain;
+static bool g_in_dna_popup_override = false;
+static float g_dna_popup_override_val = 0.f;
+CALL_GUARD("game.dna_popup_override", g_in_dna_popup_override);
+
+static void SK_THISCALL h_CreatureAddDnaGain(void* ui, float gain)
+{
+    if (on_main() && g_in_dna_popup_override && g_dna_popup_override_val >= 0.5f) {
+        const float v = g_dna_popup_override_val;
+        g_dna_popup_override_val = 0.f;
+        o_CreatureAddDnaGain(ui, v);
+        return;
+    }
+    o_CreatureAddDnaGain(ui, gain);
+}
+
 static void SK_CDECL h_AddEvo(float delta)
 { // (the listener may scale the gain: BUG-0510, dna_pace.h)
     if (g_dna_listener && !g_dna_listener(delta))
@@ -1925,6 +1948,9 @@ bool init(const SkHost* host, SkMod* mod)
         H->hook_create(M, (void*)a, (void*)h_TakeDamage, (void**)&o_TakeDamage);
     if (uintptr_t a = H->sym("Simulator::cCreatureGameData::AddEvolutionPoints"))
         H->hook_create(M, (void*)a, (void*)h_AddEvo, (void**)&o_AddEvo);
+    a_CreatureAddDnaGain = H->sym("SporeCoop::cCreatureUI_AddDnaGain"); // BUG-2037
+    if (a_CreatureAddDnaGain)
+        H->hook_create(M, (void*)a_CreatureAddDnaGain, (void*)h_CreatureAddDnaGain, (void**)&o_CreatureAddDnaGain);
     if (uintptr_t a = H->sym("SporeCoop::Herd_Update"))
         H->hook_create(M, (void*)a, (void*)h_HerdUpdate, (void**)&o_HerdUpdate);
     a_CreatureStrategyGet = H->sym("App::cCreatureModeStrategy::Get");
@@ -3093,13 +3119,47 @@ void dna_set_raw(float total)
         cdecl_call<void>(set, std::max(0.f, total));
 }
 
+bool creature_dna_popup_full_enabled() { return g_dna_popup_full_fix; }
+
+void show_creature_dna_popup(float gain)
+{
+    if (!g_dna_popup_full_fix || !in_creature_stage() || !std::isfinite(gain) || gain < 0.5f || gain >= 10000.f)
+        return;
+    if (!a_CreatureStrategyGet || (!o_CreatureAddDnaGain && !a_CreatureAddDnaGain))
+        return;
+    uint8_t* strat = cdecl_call<uint8_t*>(a_CreatureStrategyGet);
+    if (!strat || !readable(strat + 0x68, 4))
+        return;
+    void* ui = *(void**)(strat + 0x68);
+    if (!ui || !readable(ui, 0x160))
+        return;
+    if (o_CreatureAddDnaGain)
+        o_CreatureAddDnaGain(ui, gain);
+    else
+        thiscall<void>(a_CreatureAddDnaGain, ui, gain);
+}
+
 // WP-D (BUG-1291): a guest's own DNA from the host: the bar up to the party's first (the original AddEvolutionPoints adds
 // to the DNA and the bar), then the budget with SetEvolutionPoints (the DNA only). The order is the Lineages fork's
 // runtime note (docs/re/creature.md#creature-own-dna)
 void dna_set_and_bar(float total, float raise)
 {
-    if (raise != 0 && o_AddEvo) // (< 0: BUG-1393, the party's setback)
-        o_AddEvo(raise);
+    const float override_gain = (in_creature_stage() && (o_CreatureAddDnaGain || a_CreatureAddDnaGain))
+                                    ? creature_dna_popup_override(g_dna_popup_full_fix, dna(), total, raise)
+                                    : 0.f;
+    if (raise != 0 && o_AddEvo) { // (< 0: BUG-1393, the party's setback)
+        if (override_gain >= 0.5f && o_CreatureAddDnaGain) {
+            // BUG-2037: replace AddEvolutionPoints's internal cCreatureUI_AddDnaGain(raise) with ONE clean full popup.
+            callguard::Hold ov(g_in_dna_popup_override);
+            g_dna_popup_override_val = override_gain;
+            o_AddEvo(raise);
+            g_dna_popup_override_val = 0.f;
+        } else {
+            o_AddEvo(raise);
+            if (override_gain >= 0.5f && raise < 0.5f)
+                show_creature_dna_popup(override_gain);
+        }
+    }
     dna_set_raw(total);
 }
 

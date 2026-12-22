@@ -28,6 +28,10 @@ uintptr_t a_Wipe, a_Cine, a_Pair, a_GetData, a_DamageCell, a_KillCell, a_Break, 
     a_RefCreate, a_Serializer, a_S, a_Fnv, a_Effect, a_TargetParams, a_IsPrey, a_IsThreat, a_ScaleDiff, a_NoAttack, a_Alert, a_React, a_Rest,
     a_Soft, a_ChunkA, a_ChunkB, a_Bite, a_SpawnLoot, a_EatFood, a_ModelData, a_CellUI, a_DnaFor,
     a_CellPlayAnim, a_SpikeBud, a_EpicWeakPart, a_SpecialGrab, a_GetSpecialRes;
+static uintptr_t a_CellHurtAudio, a_CellHurtVfx;
+static bool g_fix_hurt_feedback = true;
+COOP_FIX("cell.hurt_feedback", "BUG-2035", g_fix_hurt_feedback,
+         "cell: play non-lethal hurt anim/VFX/audio on forwarded & PvP hits, refresh KO/revive health ring, and drop duplicate KO edge arrow");
 void set_special_res_sym(uintptr_t addr) { a_GetSpecialRes = addr; }
 static cell_logic::HostPvpCooldown g_host_pvp_cd; // BUG-1705: Host-authoritative per-(from, target) FF PvP cooldown
 
@@ -506,6 +510,56 @@ int ko_cooldown_seconds()
     return rem > 0.0 ? (int)std::ceil(rem) : 0;
 }
 
+bool downed_partner_tag(uint8_t id, std::string& out)
+{
+    if (!in_cell() || !C.sess || !C.sess->connected() || rivals_active())
+        return false;
+    auto it = g_ko.find((int)id);
+    if (it == g_ko.end() || it->second.state != KO_OUT)
+        return false;
+    std::string tag = format_downed_partner_tag(it->second.left, i18n::tr("DOWN ", "ПОВЕРЖЕН "), i18n::tr("s", "с"));
+    if (tag.empty())
+        return false;
+    out = std::move(tag);
+    return true;
+}
+
+void play_hurt_feedback(uint8_t* victim, uint32_t attacker_idx, uint32_t attacker_res, bool is_player_att,
+                        int dmg_type)
+{
+    if (!g_fix_hurt_feedback || !victim || !skg::readable(victim, 0x24C))
+        return;
+    if (F<int>(victim, kHp) <= 0 || F<uint32_t>(victim, 0x248) == 0)
+        return;
+    const int anim_id = hurt_anim_for_dmg_type(dmg_type);
+    const int prev_anim = skg::readable(victim + 0x1B0, 4) ? F<int>(victim, 0x1B0) : 0;
+    float dur = a_CellPlayAnim ? skg::cdecl_call<float>(a_CellPlayAnim, victim, 0, anim_id, prev_anim) : 0.f;
+    if (!std::isfinite(dur))
+        dur = 0.f;
+    dur = std::clamp(dur, 0.0f, 5.0f);
+    const uint32_t victim_idx = F<uint32_t>(victim, 0);
+    const uint32_t att_idx = attacker_idx ? attacker_idx : victim_idx;
+    // 0x00E59010 dereferences arg 6 as const float[3] knockback/recoil direction (0xE590CF..0xE590D9).
+    float dir[3] = {1.0f, 0.0f, 0.0f};
+    if (att_idx != victim_idx) {
+        if (uint8_t* att = modes::cell_at(att_idx); att && skg::readable(att, 0x58)) {
+            net::Vec3 vp = pos_of(victim), ap = pos_of(att);
+            float dx = vp.x - ap.x, dy = vp.y - ap.y, dz = vp.z - ap.z;
+            float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (std::isfinite(len) && len > 1e-4f) {
+                dir[0] = dx / len;
+                dir[1] = dy / len;
+                dir[2] = dz / len;
+            }
+        }
+    }
+    if (a_CellHurtAudio)
+        skg::cdecl_call<bool>(a_CellHurtAudio, victim_idx, att_idx, dmg_type, 1, 0.0f, (const float*)dir);
+    if (a_CellHurtVfx && F<int>(victim, kHp) > 0)
+        skg::cdecl_call<void>(a_CellHurtVfx, victim_idx, att_idx, attacker_res, (uint8_t)(is_player_att ? 1 : 0),
+                              dmg_type, dur);
+}
+
 void note_ff_attacker(uint8_t attacker_id)
 {
     if (!H || attacker_id >= 8)
@@ -782,7 +836,10 @@ bool go_down(uint8_t* c)
         if (C.notice)
             C.notice(C.my_name() + i18n::tr(" is knocked out: swim right next to them within 10 s"));
     }
+    const int prev_hp = F<int>(c, kHp);
     F<int>(c, kHp) = 1;
+    if (g_fix_hurt_feedback && prev_hp != 1 && a_Rollover && F<uint32_t>(c, 0x248))
+        skg::cdecl_call<void>(a_Rollover, c, prev_hp); // BUG-2035: refresh floating health ring immediately on KO
     F<uint8_t>(c, kDead) = 0;
     F<uint8_t>(c, kDying) = 0;
     F<uint8_t>(c, kInvuln) = 1;
@@ -808,7 +865,10 @@ static void downed_tick(uint8_t* a, double now, double dt)
         send_ko(KO_OUT, (float)std::max(0.0, kDownTime - (now - g_down_since)), (float)(g_hold / kReviveHold));
     if (!helper.empty() && g_hold >= kReviveHold) { // revived by the partner
         g_downed = false;
+        const int prev_hp = F<int>(a, kHp);
         F<int>(a, kHp) = 3;
+        if (g_fix_hurt_feedback && a_Rollover && F<uint32_t>(a, 0x248))
+            skg::cdecl_call<void>(a_Rollover, a, prev_hp); // BUG-2035: refresh floating health ring on revive
         F<float>(a, kOpacity) = 1.f;
         g_invuln_until = now + 2.0;
         if (g_fix_ko_cooldown)
@@ -847,7 +907,10 @@ static void downed_tick(uint8_t* a, double now, double dt)
     }
     stop_at(a, at);
     F<uint8_t>(a, 0x04) = 1; // idle
+    const int prev_hp = F<int>(a, kHp);
     F<int>(a, kHp) = cell_logic::kKoRespawnHp; // BUG-1807 (GD-04): timeout respawn at half HP (3) instead of full 6
+    if (g_fix_hurt_feedback && a_Rollover && F<uint32_t>(a, 0x248))
+        skg::cdecl_call<void>(a_Rollover, a, prev_hp); // BUG-2035: refresh floating health ring on timeout respawn
     g_invuln_until = now + 3.0;
     if (g_fix_ko_cooldown)
         g_ko_cd_until = cell_logic::ko_next_cooldown_until(now, false, true); // BUG-1807 (GD-04): 45 s cooldown
@@ -1076,6 +1139,8 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_WorldScale = H->sym("Simulator::Cell::WorldScaleStep");
     a_PickTargets = H->sym("Simulator::Cell::PickTargets");
     a_CellPlayAnim = H->sym("Simulator::Cell::PlayAnimation");
+    a_CellHurtAudio = H->sym("SporeCoop::Cell_PlayHurtAudio"); // BUG-2035
+    a_CellHurtVfx = H->sym("SporeCoop::Cell_PlayHurtVfx");     // BUG-2035
     a_SpikeBud = H->sym("SporeCoop::Cell_SpikeBud");
     a_EpicWeakPart = H->sym("SporeCoop::Cell_EpicWeakPart");
     a_SpecialGrab = H->sym("SporeCoop::Cell_SpecialGrab");
@@ -1264,6 +1329,17 @@ void hurt_avatar(int dmg, int type, uint8_t attacker_id)
         F<int>(a, kHp) = hp;
         if (a_Rollover && F<uint32_t>(a, 0x248))
             skg::cdecl_call<void>(a_Rollover, a, old);
+        uint32_t att_idx = 0;
+        uint32_t att_res = (uint32_t)(uintptr_t)F<void*>(a, kRes);
+        bool is_player_att = false;
+        if (attacker_id < 8) {
+            is_player_att = true;
+            if (uint8_t* att = puppet_cell(attacker_id)) {
+                att_idx = F<uint32_t>(att, 0);
+                att_res = (uint32_t)(uintptr_t)F<void*>(att, kRes);
+            }
+        }
+        play_hurt_feedback(a, att_idx, att_res, is_player_att, type); // BUG-2035
         return;
     }
     F<int>(a, kHp) = 0;
@@ -2341,6 +2417,8 @@ static void draw_ko(uint8_t* c, const std::string& name, float left, float hold,
         }
         return;
     }
+    if (g_fix_hurt_feedback)
+        return; // BUG-2035: pfind draws the single off-screen partner arrow annotated via downed_partner_tag()
     if (name.empty() || sw <= 0)
         return;
     // off screen: an arrow on the screen edge towards it
