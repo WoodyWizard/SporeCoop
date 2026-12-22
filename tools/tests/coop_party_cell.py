@@ -47,8 +47,8 @@ def main():
         ids = p.ids()
         bid, cid = ids['Bob'], ids['Carol']
         ck(wait(lambda: (num(pool(carol), 'mirrors') or 0) > 5, 30), 'Carol mirrors the host pool')
-        # Wait for Carol's post-load snap-to-host and intro cinematic to finish so her tp away from Alice sticks
-        wait(lambda: (num(carol.call('coop.status'), 'joins_after_load') or 0) >= 1, 15)
+        # Wait for BOTH guests' post-load snap-to-host and intro cinematic to finish so their tp away from Alice sticks
+        wait(lambda: all((num(g.call('coop.status'), 'joins_after_load') or 0) >= 1 for g in (bob, carol)), 20)
         # Keep Bob & Carol beyond revive radius (~6 m) from Alice yet within GD-04's 80 m rescue range so Alice can still help
         print('  Bob:', bob.call('coop.pool tp 50 0 0'), '| Carol:', carol.call(f'coop.pool tp 50 4 0'), flush=True)
         time.sleep(1.5)
@@ -76,6 +76,8 @@ def main():
         # 3. both guests knocked out side by side: nobody revives anybody
         carol.call('coop.pool ko_cd 0')  # BUG-1631: clear Carol's post-revive cooldown for the simultaneous-KO check
         rb, rc = num(pool(bob), 'revives') or 0, num(pool(carol), 'revives') or 0
+        bob.call('coop.pool tp 50 0 0')
+        time.sleep(0.5)
         carol.call(f'coop.pool tp 2 0 {bid}')
         time.sleep(1)
         alice.call(f'coop.pool hurt {cid} 50')

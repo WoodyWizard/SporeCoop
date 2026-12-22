@@ -415,6 +415,9 @@ def run_civ(ck, camp, a, host, guest, guest_p, pid, want, keys):
               f'editor {vdid:08X})', flush=True)
         buy_at = next((c for c, v in land.items() if v == vdid), None)
         if buy_at is not None and buy_at != tgt:
+            print('  host:', host.call('coop.res add money 30000')['out'].strip(), '|',
+                  host.call(f'coop.civ readybuy {buy_at}')['out'].strip(), flush=True)
+            time.sleep(1.5)
             print(f'  guest buys city {buy_at}:', guest.call(f'coop.civ buycity {buy_at} 500')['out'].strip(), flush=True)
             if not wait(lambda: all(civ(c)[0].get(buy_at, {}).get('owner') == pid for c in players.values()), 30):
                 buy_at = None

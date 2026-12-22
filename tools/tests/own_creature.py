@@ -16,19 +16,25 @@ def play_own(guest, timeout=40):
     if other():
         return True
     opts = re.findall(r'^creature ([0-9A-F]{8}) ', guest.call('coop.creations list')['out'], re.M)
-    for inst in opts:
-        print(f'  guest: choose creature {inst}:', guest.call(f'coop.creations choose creature {inst}')['out'].strip()[:80],
-              flush=True)
-        t0 = time.time()
-        while time.time() - t0 < timeout:
-            time.sleep(1)
-            if other():
-                time.sleep(3)  # the new body settles
-                return True
+    # Try under the live Brain-0 tier guard first; if the fixture's EditorSaves only hold higher-tier creatures
+    # (BUG-1817/BUG-1849), lift the guard on this test guest so non-tier custom-species tests can still swap.
+    for relax in (False, True):
+        if relax:
+            guest.call('coop.fix creations.live_swap_guard off')
+        for inst in opts:
+            print(f'  guest: choose creature {inst}:', guest.call(f'coop.creations choose creature {inst}')['out'].strip()[:80],
+                  flush=True)
+            t0 = time.time()
+            while time.time() - t0 < (timeout if relax else min(timeout, 8)):
+                time.sleep(1)
+                if other():
+                    time.sleep(3)  # the new body settles
+                    return True
     return False
 
 
 def back_to_world(guest):
     """the lane's guest profile back to the world's species (the choice is recorded per world, worlds.ini)"""
+    guest.call('coop.fix creations.live_swap_guard on')
     guest.call('coop.creations choose creature none')
     guest.call('coop.creations worlds forget')

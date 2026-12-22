@@ -359,6 +359,34 @@ std::string influence_debug(const std::vector<std::string>& a)
         snprintf(b, sizeof b, "canbuy %zu can=%d price=%.1f\n", ci, (int)can, price);
         return b;
     }
+    if (a.size() >= 2 && a[0] == "readybuy" && is_host()) { // readybuy <city> (host, tests): establish route + 100% buy meter so CanBuyCity passes
+        size_t ci = (size_t)atoi(a[1].c_str());
+        void* c = ci < g_host_cities.size() ? g_host_cities[ci] : nullptr;
+        void* pc = player_civ();
+        if (!city_ok(c) || !pc || pol_of(c) == pol_of(pc))
+            return "no such NPC city / civ\n";
+        uint32_t ppol = pol_of(pc);
+        void* home = nullptr;
+        for (void* hc : g_host_cities)
+            if (city_ok(hc) && pol_of(hc) == ppol) {
+                home = hc;
+                break;
+            }
+        if (home && a_AddTradeRoute && !has_route(c, home))
+            thiscall<void>(a_AddTradeRoute, c, home, 0);
+        if (a_PricesIndex) {
+            int k = (int)ppol;
+            float* slot = thiscall<float*>(a_PricesIndex, (uint8_t*)c + kCityPrices, &k);
+            if (slot && skg::readable(slot, 4) && *slot <= 0.f)
+                *slot = 1.f;
+        }
+        F<float>(c, kCityBuy) = 100.f;
+        F<uint32_t>(c, kCityBuyer) = ppol;
+        bool can = a_CanBuyCity ? thiscall<bool>(a_CanBuyCity, c, ppol) : false;
+        float price = a_GetBuyPrice ? thiscall<float>(a_GetBuyPrice, c, ppol) : -1.f;
+        snprintf(b, sizeof b, "readybuy %zu can=%d price=%.1f\n", ci, (int)can, price);
+        return b;
+    }
     snprintf(b, sizeof b, "influence: tx=%u rx=%u set=%u blocked=%u preach_set=%u preach_ticks=%u routes_removed=%u bad=%u "
              "relays=%d fixes=%d%d%d\n", g_in.tx, g_in.rx, g_in.cities_set, g_in.guest_converts_blocked, g_in.preach_slots_set,
              g_in.preach_ticks, g_in.routes_removed, g_in.bad, (int)g_host_relays, (int)g_religious_fix, (int)g_economic_fix,

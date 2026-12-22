@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <map>
@@ -431,7 +433,7 @@ struct Dialog {
     Win addr_edit = nullptr, port_edit = nullptr, join_btn = nullptr, host_btn = nullptr;
     Win host_pw_lbl = nullptr, host_pw_edit = nullptr, host_pw_eye = nullptr; // BUG-0867
     Win join_pw_lbl = nullptr, join_pw_edit = nullptr, join_pw_eye = nullptr; // BUG-0867
-    Win lan_hdr = nullptr, host_hint = nullptr, status = nullptr, update_btn = nullptr;
+    Win lan_hdr = nullptr, host_lan_note = nullptr, host_hint = nullptr, status = nullptr, update_btn = nullptr;
     Win lan_rows[3] = {};
     std::string lan_addr[3];
     bool lan_locked[3] = {}; // BUG-0867
@@ -950,6 +952,28 @@ static std::string mask_addr_text(const std::string& raw)
     return mask_ip_now() ? i18n::mask_ip_address(raw) : raw;
 }
 
+static bool parse_port_strict(const std::string& raw, uint16_t& out)
+{
+    size_t a = 0, b = raw.size();
+    while (a < b && std::isspace((unsigned char)raw[a]))
+        a++;
+    while (b > a && std::isspace((unsigned char)raw[b - 1]))
+        b--;
+    if (a == b)
+        return false;
+    for (size_t i = a; i < b; i++)
+        if (!std::isdigit((unsigned char)raw[i]))
+            return false;
+    std::string s = raw.substr(a, b - a);
+    char* end = nullptr;
+    errno = 0;
+    unsigned long v = std::strtoul(s.c_str(), &end, 10);
+    if (errno == ERANGE || !end || *end != '\0' || v < 1ul || v > 65535ul)
+        return false;
+    out = (uint16_t)v;
+    return true;
+}
+
 static std::string format_address_line(bool host, const std::string& raw)
 {
     if (raw.empty())
@@ -958,20 +982,33 @@ static std::string format_address_line(bool host, const std::string& raw)
     std::string pfx = host ? T("Friends connect to: ", "Друзья подключаются к: ")
                            : T("Host address: ", "Адрес хоста: ");
     std::string line = pfx + addr;
-    // BUG-1853: when hosting on private RFC1918 LAN IPs only (no VPN/public IP), append a concise LAN-only hint.
+    // BUG-1853 / BUG-2018: when hosting on private RFC1918 LAN IPs only (no VPN/public IP),
+    // avoid misleading "LAN only" wording so port-forwarded custom-port hosts see accurate public IP / VPN guidance.
     if (host && !mask_ip_now() && g_demo_addr.empty() && adapters::only_private_lan()) {
-        std::string hint = T(" (LAN only - VPN/port-forward)", " (LAN: VPN/проброс порта)");
-        if (text_width(line + hint) <= 680.f) {
-            line += hint;
+        size_t comma = addr.find(',');
+        std::string first = comma == std::string::npos ? addr : addr.substr(0, comma);
+        while (!first.empty() && std::isspace((unsigned char)first.back()))
+            first.pop_back();
+        std::string port_suf;
+        size_t colon = first.rfind(':');
+        if (colon != std::string::npos) {
+            uint16_t parsed = 0;
+            if (parse_port_strict(first.substr(colon + 1), parsed))
+                port_suf = ":" + std::to_string(parsed);
+        }
+        std::string lan_pfx = "LAN: ";
+        std::string hint = std::string(T(" (internet: public IP", " (интернет: внешний IP")) + port_suf +
+                           T(" or VPN)", " или VPN)");
+        std::string full = lan_pfx + addr + hint;
+        if (text_width(full) <= 680.f) {
+            line = full;
         } else {
-            size_t comma = addr.find(',');
-            std::string first = comma == std::string::npos ? addr : addr.substr(0, comma);
-            std::string one = pfx + first + hint;
+            std::string one = lan_pfx + first + hint;
             if (text_width(one) <= 680.f) {
                 line = one;
             } else {
-                std::string shint = T(" (LAN: VPN/port)", " (LAN: VPN/порт)");
-                line = text_width(pfx + first + shint) <= 680.f ? (pfx + first + shint) : (pfx + first);
+                std::string shint = T(" (internet: public IP/VPN)", " (интернет: внешний IP/VPN)");
+                line = text_width(lan_pfx + first + shint) <= 680.f ? (lan_pfx + first + shint) : (lan_pfx + first);
             }
         }
     }
@@ -1013,13 +1050,17 @@ static void do_join(const std::string& address)
 
 static void do_host()
 {
-    int port = atoi(sui::edit_text(D.port_edit).c_str());
-    if (port <= 0 || port > 65535)
-        port = A.default_port;
+    uint16_t port = A.default_port;
+    if (D.port_edit && !parse_port_strict(sui::edit_text(D.port_edit), port)) {
+        set_status(T("Invalid UDP port: enter a number from 1 to 65535",
+                     "Некорректный UDP-порт: введите число от 1 до 65535"),
+                   kRed);
+        return;
+    }
     if (net::g_fix.session_password && A.set_password && D.host_pw_edit)
         A.set_password(sui::edit_text(D.host_pw_edit));
     std::string err;
-    if (!A.host((uint16_t)port, err)) {
+    if (!A.host(port, err)) {
         set_status(std::string(T("Cannot host: ", "Не удалось создать игру: ")) + err, kRed);
         return;
     }
@@ -1476,8 +1517,10 @@ static void build_dialog()
         g_dirty = true;
     });
     D.host_btn = add_button(HP, "host", {540, 258, 720, 298}, T("Host", "Создать"), do_host);
-    add_static_label(HP, {40, 314, 720, 338}, "Friends on your network find your game in their list.",
-                     "Друзья в вашей сети увидят игру в списке.", kDim);
+    D.host_lan_note = add_label(HP, {40, 314, 720, 338},
+                                T("Friends on your network find your game in their list.",
+                                  "Друзья в вашей сети увидят игру в списке."),
+                                kDim);
     add_static_label(HP, {40, 340, 720, 364}, "Over the internet: forward the UDP port on your router,",
                      "Через интернет: откройте UDP-порт на роутере", kDim);
     add_static_label(HP, {40, 366, 720, 390}, "or play over a VPN (ZeroTier, Tailscale, Radmin VPN).",
@@ -1796,10 +1839,10 @@ static void build_dialog()
     for (int i = 0; i < kSetRows; i++) {
         float y = 160.f + i * 27;
         char nm[16];
-        D.set_label[i] = add_label(G, {40, y + 1, 464, y + 25}, "", kWhite);
+        D.set_label[i] = add_label(G, {40, y + 1, 436, y + 25}, "", kWhite);
         snprintf(nm, sizeof nm, "set%d", i);
-        D.set_btn[i] = add_button(G, nm, {466, y, 634, y + 25}, "", [i] { do_set_click(i); });
-        D.set_tag[i] = add_label(G, {640, y + 1, 740, y + 25}, "", kDim);
+        D.set_btn[i] = add_button(G, nm, {438, y, 606, y + 25}, "", [i] { do_set_click(i); });
+        D.set_tag[i] = add_label(G, {612, y + 1, 740, y + 25}, "", kDim);
         D.set_id[i] = -1;
     }
     D.set_line = add_label(G, {40, 514, 720, 538}, "", kDim);
@@ -2142,10 +2185,29 @@ static void refresh_connect()
         }
         show(D.rec_rows[i], have && scanning);
     }
+    std::string raw_port = D.port_edit ? sui::edit_text(D.port_edit) : "";
+    uint16_t parsed_port = A.default_port;
+    bool port_ok = !D.port_edit || parse_port_strict(raw_port, parsed_port);
+    if (D.host_lan_note) {
+        if (!port_ok) {
+            text(D.host_lan_note, T("Enter a valid UDP port (1-65535).",
+                                    "Введите корректный UDP-порт (1-65535)."));
+            color(D.host_lan_note, kRed);
+        } else if (parsed_port != net::kDefaultPort) {
+            text(D.host_lan_note,
+                 T("Custom port: friends connect via IP:port (LAN scan covers 47810-47829).",
+                   "Свой порт: вход по IP:порт (автопоиск LAN сканирует 47810-47829)."));
+            color(D.host_lan_note, kYellow);
+        } else {
+            text(D.host_lan_note, T("Friends on your network find your game in their list.",
+                                    "Друзья в вашей сети увидят игру в списке."));
+            color(D.host_lan_note, kDim);
+        }
+    }
     std::string hint;
     if (A.local_addresses) {
         auto ips = A.local_addresses();
-        std::string port = sui::edit_text(D.port_edit);
+        std::string port = std::to_string(port_ok ? parsed_port : A.default_port);
         for (size_t i = 0; i < ips.size() && i < 2; i++) // (two fit the line)
             hint += (i ? ",  " : "") + ips[i] + ":" + port;
     }
@@ -2480,17 +2542,45 @@ static void refresh_lobby()
     const float sy1 = g_compact_footer ? 504.f : 510.f, sy2 = g_compact_footer ? 534.f : 550.f;
     bool sw_vote = vote_now && A.vote_is_superweapon && A.vote_is_superweapon();
     if (vote_now) {
+        std::string reject_cap = sw_vote ? T("Veto", "Вето") : T("Not yet", "Не сейчас");
         if (can_start) {
-            set_btn_rect(D.ready_btn, {40, sy1, 185, sy2});
-            set_btn_rect(D.vote_reject_btn, {193, sy1, 333, sy2});
-            set_btn_rect(D.share_btn, {341, sy1, 515, sy2});
-            set_btn_rect(D.leave_btn, {523, sy1, 720, sy2});
+            // BUG-2018: size the 4-button vote row dynamically from measured caption widths so RU/HU/ES never clip.
+            std::string ready_cap = (offer > 0) ? std::string(T("Evolve now", "Эволюция"))
+                                                : std::string(A.ready() ? T("Not ready", "Не готов") : T("I'm ready", "Я готов"));
+            std::string start_cap = T("Start now", "Начать сейчас");
+            std::string leave_cap = host ? T("Close session", "Закрыть сессию") : T("Leave", "Выйти");
+            constexpr float kRowX1 = 40.f, kRowX2 = 720.f, kGap = 8.f;
+            constexpr float kAvail = (kRowX2 - kRowX1) - 3.f * kGap; // 656 px
+            float w[4] = {
+                std::max(100.f, std::round(caption_width(ready_cap) + 48.f)),
+                std::max(96.f, std::round(caption_width(reject_cap) + 48.f)),
+                std::max(116.f, std::round(caption_width(start_cap) + 48.f)),
+                std::max(116.f, std::round(caption_width(leave_cap) + 48.f)),
+            };
+            float sum = w[0] + w[1] + w[2] + w[3];
+            if (sum > kAvail) {
+                float scale = kAvail / sum;
+                for (int i = 0; i < 4; i++)
+                    w[i] = std::floor(w[i] * scale);
+            } else {
+                float extra = std::floor((kAvail - sum) / 4.f);
+                for (int i = 0; i < 4; i++)
+                    w[i] += extra;
+            }
+            float x = kRowX1;
+            set_btn_rect(D.ready_btn, {x, sy1, x + w[0], sy2});
+            x += w[0] + kGap;
+            set_btn_rect(D.vote_reject_btn, {x, sy1, x + w[1], sy2});
+            x += w[1] + kGap;
+            set_btn_rect(D.share_btn, {x, sy1, x + w[2], sy2});
+            x += w[2] + kGap;
+            set_btn_rect(D.leave_btn, {x, sy1, kRowX2, sy2});
         } else {
             set_btn_rect(D.ready_btn, {40, sy1, 240, sy2});
             set_btn_rect(D.vote_reject_btn, {260, sy1, 480, sy2});
             set_btn_rect(D.leave_btn, {500, sy1, 720, sy2});
         }
-        text(D.vote_reject_btn, sw_vote ? T("Veto", "Вето") : T("Not yet", "Не сейчас"));
+        text(D.vote_reject_btn, reject_cap);
         show(D.vote_reject_btn, true);
     } else {
         set_btn_rect(D.ready_btn, {40, sy1, 240, sy2});
@@ -2500,17 +2590,23 @@ static void refresh_lobby()
     }
     if (D.share_more)
         show(D.share_more, show_more && !vote_now);
-    if (can_resume && utf8::count(resume) > 14)
-        resume = utf8::head(resume, 13) + ".";
     enable(D.share_btn, vote_now ? can_start : guest_join_adv || !share_why || can_resume);
     g_share_mode = guest_join_adv ? ShareBtnMode::JoinAdventure
                    : vote_now     ? ShareBtnMode::StartNow
                    : can_resume   ? ShareBtnMode::ContinueWorld
                                   : ShareBtnMode::SendWorld;
-    text(D.share_btn, guest_join_adv ? T("Join Adventure", "В приключение")
-                      : vote_now     ? T("Start now", "Начать сейчас")
-                      : can_resume   ? std::string(T("Continue ", "Продолжить ")) + resume
-                                     : T("Send my world", "Отправить мир"));
+    std::string share_cap;
+    if (guest_join_adv) {
+        share_cap = T("Join Adventure", "В приключение");
+    } else if (vote_now) {
+        share_cap = T("Start now", "Начать сейчас");
+    } else if (can_resume) {
+        float share_room = show_more ? (442.f - 260.f) : (480.f - 260.f);
+        share_cap = cut_caption(T("Continue ", "Продолжить "), resume, share_room);
+    } else {
+        share_cap = T("Send my world", "Отправить мир");
+    }
+    text(D.share_btn, share_cap);
     text(D.leave_btn, host ? T("Close session", "Закрыть сессию") : T("Leave", "Выйти"));
     std::string vm_label;
     bool show_vm = host && rivals::enabled() && A.vote_next_stage_mode && A.vote_next_stage_mode(vm_label);
@@ -3068,11 +3164,12 @@ static void refresh_settings()
         if (!D.set_btn[row])
             return;
         float pad = i18n::lang() == i18n::Lang::En ? 66.f : 76.f;
-        float want_w = std::min(240.f, std::max(168.f, std::round(caption_width(cap) + pad)));
-        float bx1 = 634.f - want_w;
+        float want_w = std::min(228.f, std::max(156.f, std::round(caption_width(cap) + pad)));
+        float bx1 = 606.f - want_w;
         Rect br = sui::area(D.set_btn[row]);
-        if (std::abs(br.x1 - bx1) > 0.5f) {
+        if (std::abs(br.x1 - bx1) > 0.5f || std::abs(br.x2 - 606.f) > 0.5f) {
             br.x1 = bx1;
+            br.x2 = 606.f;
             sui::set_area(D.set_btn[row], br);
         }
         if (D.set_label[row]) {

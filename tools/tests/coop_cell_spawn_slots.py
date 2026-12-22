@@ -68,6 +68,8 @@ def main():
         ids = p.ids()
         bid, cid = ids['Bob'], ids['Carol']
         ck(wait(lambda: (num(carol.call('coop.pool'), 'mirrors') or 0) > 5, 30), 'Carol mirrors the host pool')
+        # Wait for BOTH guests' post-load snap-to-host to complete before teleporting them 60 m away for step 1
+        wait(lambda: all((num(g.call('coop.status'), 'joins_after_load') or 0) >= 1 for g in (bob, carol)), 20)
         # 1. both knocked out far from Alice: both respawn next to her
         bob.call('coop.pool tp 60 0 0')
         carol.call('coop.pool tp 60 3 0')
@@ -78,19 +80,21 @@ def main():
            '[respawn] both guests are knocked out')
         up = wait(lambda: num(bob.call('coop.pool'), 'downed') == 0 and num(carol.call('coop.pool'), 'downed') == 0, 16)
         ck(up, '[respawn] both respawn after the knockout time')
-        time.sleep(1.5)
+        time.sleep(1.0)
         check_apart(ck, 'respawn', alice, [bob, carol], ids)
         if 'load' not in a.skip:
             # 2. a load of the host's world
             time.sleep(3)
             loads0 = [g.call('log 400').count('world: loading ') for g in (bob, carol)]
+            joins0 = [num(g.call('coop.status'), 'joins_after_load') or 0 for g in (bob, carol)]
             out = alice.call('coop.save')
             ck('saved' in out, f'[load] the host saved ({out.strip()[:80]})')
             alice.call('coop.share')
             ck(wait(lambda: all(g.call('log 400').count('world: loading ') > n for g, n in zip((bob, carol), loads0)), 150, 1),
                '[load] both guests loaded the host\'s world')
             ck(p.wait_all(200), '[load] both guests are back in the host\'s world')
-            time.sleep(25)
+            wait(lambda: all((num(g.call('coop.status'), 'joins_after_load') or 0) > n for g, n in zip((bob, carol), joins0)), 30)
+            time.sleep(1.0)
             check_apart(ck, 'load', alice, [bob, carol], ids)
         p.faults(ck)
         return ck.result()

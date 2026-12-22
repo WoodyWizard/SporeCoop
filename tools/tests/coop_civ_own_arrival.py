@@ -267,7 +267,9 @@ def guest_city(ck, host, guest, land_did=0):
         print(f'  the guest\'s city: {gci} (land design {land_did:08X} wanted; nearest {npc[0]})', flush=True)
         if not found:
             give_specialty(ck, host, guest, gci, cap[0], land_did)
-    print('  host:', host.call('coop.res add money 30000')['out'].strip(), flush=True)
+    print('  host:', host.call('coop.res add money 30000')['out'].strip(), '|',
+          host.call(f'coop.civ readybuy {gci}')['out'].strip(), flush=True)
+    time.sleep(1.5)
     print(f'  guest buys city {gci}:', guest.call(f'coop.civ buycity {gci} 500')['out'].strip(), flush=True)
     got = wait(lambda: all((c := civ(x)[0].get(gci)) and c['player'] and c['owner'] == 1 for x in (host, guest)), 30)
     ck(got, f'city {gci} is the player civilization\'s and the guest\'s on both games')

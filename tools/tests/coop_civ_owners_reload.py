@@ -54,8 +54,12 @@ def main():
     npc.sort(key=lambda i: dist(hc[i]['pos'], hc[cap[0]]['pos']))
     buys = [(npc[0], host, 0), (npc[1], guest, 1)]
     want = {}  # position -> owner
+    print('  host:', host.call('coop.res add money 30000')['out'].strip(), flush=True)
     for city, con, who in buys:
         pos = hc[city]['pos']
+        if who != 0:
+            print(f'  host readybuy {city}:', host.call(f'coop.civ readybuy {city}')['out'].strip(), flush=True)
+            time.sleep(1.5)
         print(f'  player {who} buys city {city}:', con.call(f'coop.civ buycity {city} 500')['out'].strip(), flush=True)
         got = wait(lambda: all((c := by_pos(civ(x)[0], pos)) and c['player'] and c['owner'] == who for x in (host, guest)), 20)
         ck(got, f'city {city} is the player civilization\'s and player {who}\'s on both games')

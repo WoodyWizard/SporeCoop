@@ -40,7 +40,7 @@ std::string debug(const std::vector<std::string>& a)
     }
     if (!a.empty() && a[0] == "owndesign") // BUG-1274: owndesign [set <hex id> <hex inst> | did <city> <loco> | hpref ...]
         return own_designs_debug(std::vector<std::string>(a.begin() + 1, a.end()));
-    if (!a.empty() && (a[0] == "influence" || a[0] == "canbuy" || ((a[0] == "convert" || a[0] == "unroad") && is_host()))) // BUG-1284..1287 (tests)
+    if (!a.empty() && (a[0] == "influence" || a[0] == "canbuy" || ((a[0] == "convert" || a[0] == "unroad" || a[0] == "readybuy") && is_host()))) // BUG-1284..1287 (tests)
         return influence_debug(a);
     if (!a.empty() && a[0] == "shotprobe") // BUG-1322 (tests): the shot observer with a target that is no object
         return shot_probe();

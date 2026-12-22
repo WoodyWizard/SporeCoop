@@ -230,7 +230,9 @@ def civilization(host, guest, ck):
         return
     cap = cap[0]
     gci = min(npc, key=lambda i: dist(hc[i]['pos'], hc[cap]['pos']))
-    print('  host:', host.call('coop.res add money 30000')['out'].strip(), flush=True)
+    print('  host:', host.call('coop.res add money 30000')['out'].strip(), '|',
+          host.call(f'coop.civ readybuy {gci}')['out'].strip(), flush=True)
+    time.sleep(1.5)
     print(f'  guest buys city {gci}:', guest.call(f'coop.civ buycity {gci} 500')['out'].strip(), flush=True)
     t0 = time.time()
     while time.time() - t0 < 30 and not all((c := civ(x)[0].get(gci)) and c['owner'] == 1 for x in (host, guest)):

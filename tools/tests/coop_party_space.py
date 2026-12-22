@@ -147,7 +147,9 @@ def spice_sale(ck, p):
     ok = wait(lambda: all(tmoney(x) == m0[x.name] + total for x in p.all), 20)
     ck(ok, f'[sale] the shared money grew by {total} on every machine ({ {x.name: (tmoney(x) or 0) - (m0[x.name] or 0) for x in p.all} })')
     ck(cargo(carol, inst) == c0 - n, f'[sale] the spice left the seller\'s cargo ({c0} -> {cargo(carol, inst)})')
-    ck(wait(lambda: cargo(bob, inst) == b0 + n, 15), f'[sale] it arrived in Bob\'s cargo ({b0} -> {cargo(bob, inst)})')
+    # GD-19 (BUG-1814): export-bonus spice sales consume the spice instead of duplicating it into the partner's cargo
+    time.sleep(2)
+    ck(cargo(bob, inst) == b0, f'[sale] export-bonus spice was consumed and not duplicated into Bob\'s cargo ({b0} -> {cargo(bob, inst)})')
 
 
 def two_mirrors(ck, p, star1):

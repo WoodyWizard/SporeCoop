@@ -58,9 +58,11 @@ def main():
         npc = [k for k, v in hc.items() if not v['player']]
         ck(len(npc) >= 2, f'[owners] the planet has NPC cities to buy ({npc})')
         # BUG-1373: each guest buys one NPC city (the host's game buys it for that guest, BUG-0877); a host capture
-        # would stay the host's (BUG-0875) and leave the capital shared
+        # would stay the host's (BUG-0875) and leave the capital shared. BUG-1723 validates CanBuyCity on host.
         print('  [owners] host:', p.host.call('coop.res add money 30000').strip(), flush=True)
         for g, k in zip((bob, carol), npc):
+            print(f'  [owners] host readybuy {k}:', p.host.call(f'coop.civ readybuy {k}').strip(), flush=True)
+            time.sleep(1.5)
             print(f'  [owners] {g.name} buys city {k}:', g.call(f'coop.civ buycity {k} 500').strip(), flush=True)
             wait(lambda: owners(p.host.con).get(k) == ids[g.name], 30)
             # a city that changed hands may ask for its specialty (a modal box): answered like a player (BUG-0290)

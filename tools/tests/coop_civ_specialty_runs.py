@@ -71,6 +71,9 @@ def main():
     if not ck(cap and npc, f'a player city and an NPC city that is not Economic ({len(npc)})'):
         return ck.result()
     tgt = min(npc, key=lambda c: dist(c['pos'], cap[0]['pos']))
+    print('  host:', host.call('coop.res add money 30000')['out'].strip(), '|',
+          host.call(f"coop.civ readybuy {tgt['i']}")['out'].strip(), flush=True)
+    time.sleep(1.5)
     print(f"  guest buys city {tgt['i']} (spec {tgt['spec']}):", guest.call(f"coop.civ buycity {tgt['i']} 500")['out'].strip(),
           flush=True)
     t0 = time.time()

@@ -304,7 +304,11 @@ static void add_ip(std::vector<Addr>& out, uint32_t ip)
 
 static DWORD socket_lookup(std::vector<Addr>& out)
 {
-    static const char* const kTargets[] = {"8.8.8.8", "192.168.255.254", "10.255.255.254"};
+    // Probe default route, RFC1918 LAN, and common VPN subnets (Tailscale, Radmin, Hamachi, 172.16/12 / ZeroTier).
+    static const char* const kTargets[] = {
+        "8.8.8.8",    "192.168.255.254", "10.255.255.254",
+        "100.64.0.1", "26.0.0.1",        "25.0.0.1",       "172.16.0.1",
+    };
     for (const char* t : kTargets) {
         SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (s == INVALID_SOCKET)
