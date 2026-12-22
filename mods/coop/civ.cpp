@@ -39,7 +39,20 @@ uintptr_t a_GetAllCivs, a_GetAllCities, a_GetAllVehicles, a_CivByPol, a_PlayerCi
     a_ChangeOwner, a_Capture, a_SetOrder, a_SetMoveOrder, a_OrderStamp, a_Die,
     a_SetSelected, a_PushEvent, a_BTTick, a_CreateInstance, a_UIMessage, a_CreateBuilding,
     a_NodeClaim, a_NodeUnclaim, a_SetCapture, a_SpawnNextCity, a_ExpansionGet, a_CinematicMgr, a_DestroyBuilding,
-    a_CombatantDamage, a_AddMoney, a_CanBuyCity, a_GetBuyPrice;
+    a_CombatantDamage, a_AddMoney, a_CanBuyCity, a_GetBuyPrice,
+    a_NodeStartClaiming, a_NodeCancelClaiming, a_CivUIAddVehicle, a_CivUIUpdateOrderIcon,
+    a_CombatantShowRollover, a_ShowRolloverForDuration,
+    a_GameCivGet, a_GameCivShowPlanetWon, a_GameCivIsPlanetOwned;
+uint8_t g_roster_spawning_owner = 0xFF;
+bool g_fix_geyser_capture_ui = true;
+COOP_FIX("civ.geyser_capture_ui", "BUG-2043", g_fix_geyser_capture_ui,
+         "civ: sync spice geyser 5s capture bar, beam VFX, and hostile derrick takeover bars to guests");
+static bool g_fix_roster_owner_filter = true;
+COOP_FIX("civ.roster_owner_filter", "BUG-2044", g_fix_roster_owner_filter,
+         "civ: filter unclickable teammate tiles from Civ Together roster and rebuild Civ Rivals guest roster after swap");
+bool g_fix_roster_order_badges = true;
+COOP_FIX("civ.roster_order_badges", "BUG-2044", g_fix_roster_order_badges,
+         "civ: sync vehicle roster order status badges and under-attack amber pulse to guests");
 static uintptr_t a_CityMusicLoadState, a_GetPlayerEmpire, a_StrAssign; // BUG-1672
 static bool g_fix_name_anthem_sync = true;
 COOP_FIX("civ.name_anthem_sync", "BUG-1672", g_fix_name_anthem_sync,
@@ -764,6 +777,142 @@ static int SK_THISCALL h_SetSelected(void* spatial, int sel)
             sel = 0;
     }
     return o_SetSelected(spatial, sel);
+}
+
+// BUG-2044: cCivUI right-rail vehicle roster owner filter & Civ Rivals guest perspective swap rebuild.
+using CivUIAddVehicle_t = void(SK_THISCALL*)(void*, void*);
+static CivUIAddVehicle_t o_CivUIAddVehicle;
+
+static void skip_roster_tile_keep_radar(void* civUI, void* veh)
+{
+    if (!o_CivUIAddVehicle || !civUI || !veh)
+        return;
+    int purpose = skg::readable(veh, kVPurpose + 4) ? F<int>(veh, kVPurpose) : -1;
+    if (purpose >= 0 && purpose < 4 && skg::readable(civUI, 0x6C + (size_t)purpose * 4 + 4)) {
+        void** slot = (void**)((uint8_t*)civUI + 0x6C + (size_t)purpose * 4);
+        void* saved = *slot;
+        if (saved != nullptr) {
+            size_t mark = game::swap_open(game::swap_undo_u32, slot, (uint32_t)(uintptr_t)saved, "civ.roster_skip");
+            *slot = nullptr;
+            o_CivUIAddVehicle(civUI, veh);
+            *slot = saved;
+            game::swap_close(mark);
+            return;
+        }
+    }
+}
+
+static void SK_THISCALL h_CivUIAddVehicle(void* civUI, void* veh)
+{
+    if (g_fix_roster_owner_filter && civUI && veh && active() && C.sess) {
+        if (civ_rivals::active()) {
+            if (is_guest()) {
+                if (!civ_rivals::guest_swap_applied()) {
+                    skip_roster_tile_keep_radar(civUI, veh);
+                    return;
+                }
+                uint32_t mpol = civ_rivals::guest_my_pol();
+                if (mpol != 0 && pol_of(veh) != mpol) {
+                    skip_roster_tile_keep_radar(civUI, veh);
+                    return;
+                }
+            }
+        } else {
+            uint8_t owner = 0xFF;
+            if (g_roster_spawning_owner != 0xFF)
+                owner = g_roster_spawning_owner;
+            else if (is_host() && g_pending_owner >= 0 && g_pending_owner < (int)net::kMaxPlayers)
+                owner = (uint8_t)g_pending_owner;
+            else
+                owner = owner_of_vehicle(veh);
+            if (civlogic::roster_should_skip_tile(is_guest(), owner, C.sess->my_id())) {
+                skip_roster_tile_keep_radar(civUI, veh);
+                return;
+            }
+        }
+    }
+    o_CivUIAddVehicle(civUI, veh);
+}
+
+void add_vehicle_to_civ_ui_roster(void* veh)
+{
+    if (!g_fix_roster_owner_filter || !o_CivUIAddVehicle || !a_GameCivGet || !veh || !exists(veh))
+        return;
+    void* gc = skg::cdecl_call<void*>(a_GameCivGet);
+    if (!gc || !skg::readable(gc, 0xF0))
+        return;
+    void* civUI = F<void*>(gc, 0xEC);
+    if (!civUI || !skg::readable(civUI, 0xF4))
+        return;
+    o_CivUIAddVehicle(civUI, veh);
+}
+
+void rivals_rebuild_guest_roster(uint32_t my_pol)
+{
+    if (!g_fix_roster_owner_filter || !o_CivUIAddVehicle || !a_GameCivGet || !my_pol)
+        return;
+    uint32_t epoch = game::stage_epoch(modes::kCiv);
+    auto do_rebuild = [epoch, my_pol]() {
+        if (!g_fix_roster_owner_filter || !o_CivUIAddVehicle || !a_GameCivGet)
+            return;
+        if (!is_guest() || !active() || !civ_rivals::active() || !civ_rivals::guest_swap_applied())
+            return;
+        if (game::mode_id() != modes::kCiv || game::stage_epoch(modes::kCiv) != epoch)
+            return;
+        void* gc = skg::cdecl_call<void*>(a_GameCivGet);
+        if (!gc || !skg::readable(gc, 0xF0))
+            return;
+        void* civUI = F<void*>(gc, 0xEC);
+        if (!civUI || !skg::readable(civUI, 0xF4))
+            return;
+        int added = 0;
+        for (void* v : all_vehicles()) {
+            if (!v || !exists(v) || !skg::readable(v, kVDead + 1) || F<uint8_t>(v, kVDead))
+                continue;
+            if (pol_of(v) == my_pol) {
+                o_CivUIAddVehicle(civUI, v);
+                added++;
+            }
+        }
+        if (H && M)
+            H->log(M, SK_INFO, "civ: rebuilt Civ Rivals guest vehicle roster for pol=0x%08X (%d vehicles, BUG-2044)",
+                   (unsigned)my_pol, added);
+    };
+    if (H && H->run_outside_frame)
+        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
+                             new std::function<void()>(std::move(do_rebuild)));
+    else
+        do_rebuild();
+}
+
+// BUG-2044: Drive synced Host order status icons onto Guest vehicle roster tiles.
+using CivUIUpdateOrderIcon_t = void(SK_THISCALL*)(void*, void*, void*);
+static CivUIUpdateOrderIcon_t o_CivUIUpdateOrderIcon;
+
+static void SK_THISCALL h_CivUIUpdateOrderIcon(void* civUI, void* tile, void* veh)
+{
+    if (g_fix_roster_order_badges && is_guest() && !local_play() && active() && civUI && tile && veh) {
+        GvRef gx = gv_of(veh);
+        if (gx) {
+            bool found = false;
+            uint8_t packed = guest_veh_roster_packed(gx.id, &found);
+            if (found) {
+                int order_type = civlogic::unpack_veh_roster_order(packed);
+                int purpose = skg::readable(veh, kVPurpose + 4) ? F<int>(veh, kVPurpose) : 0;
+                uint32_t icon_id = civlogic::veh_order_icon_id(order_type, purpose);
+                if (skg::readable(tile, 4)) {
+                    if (icon_id != 0 && skg::readable(civUI, 0xF0)) {
+                        uint32_t group_id = F<uint32_t>(civUI, 0xEC);
+                        vcall<void>(tile, 0x9C / 4, icon_id, group_id, 0u);
+                    } else {
+                        vcall<void>(tile, 0xA4 / 4, 0u);
+                    }
+                }
+                return;
+            }
+        }
+    }
+    o_CivUIUpdateOrderIcon(civUI, tile, veh);
 }
 
 
@@ -4077,6 +4226,19 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_StrAssign = H->sym("wstring_copy"); // optional (BUG-1672)
     a_CanBuyCity = H->sym("Simulator::cCity::CanBuyCity"); // BUG-1723: authoritative CMD_BUYCITY validation
     a_GetBuyPrice = H->sym("Simulator::cCity::GetBuyPrice"); // BUG-1723: authoritative CMD_BUYCITY price
+    a_NodeStartClaiming = H->sym("SporeCoop::cCommodityNode_StartClaiming"); // BUG-2043
+    a_NodeCancelClaiming = H->sym("SporeCoop::cCommodityNode_CancelClaiming"); // BUG-2043
+    a_CivUIAddVehicle = H->sym("SporeCoop::cCivUI_AddVehicleToRoster"); // BUG-2044
+    a_CivUIUpdateOrderIcon = H->sym("SporeCoop::cCivUI_UpdateVehicleOrderIcon"); // BUG-2044
+    a_CombatantShowRollover = H->sym("SporeCoop::Combatant_ShowRollover"); // BUG-2045
+    a_ShowRolloverForDuration = H->sym("SporeCoop::ShowRolloverForDuration"); // BUG-2045
+    a_GameCivGet = H->sym("SporeCoop::GameCiv_Get"); // BUG-2044 / BUG-2046
+    a_GameCivShowPlanetWon = H->sym("SporeCoop::GameCiv_ShowPlanetWon"); // BUG-2046
+    a_GameCivIsPlanetOwned = H->sym("SporeCoop::GameCiv_IsPlanetOwned"); // BUG-2046
+    if (a_CivUIAddVehicle)
+        H->hook_create(M, (void*)a_CivUIAddVehicle, (void*)h_CivUIAddVehicle, (void**)&o_CivUIAddVehicle);
+    if (a_CivUIUpdateOrderIcon)
+        H->hook_create(M, (void*)a_CivUIUpdateOrderIcon, (void*)h_CivUIUpdateOrderIcon, (void**)&o_CivUIUpdateOrderIcon);
     if (a_WriteCityData)
         H->hook_create(M, (void*)a_WriteCityData, (void*)h_WriteCityData, (void**)&o_WriteCityData);
     a_PlannerMoneyAddRet = H->sym("SporeCoop::CommunityEditor_Money_AddRet"); // optional (BUG-1532, GOG 2024)
@@ -4195,6 +4357,7 @@ void tick(double now)
     // BUG-1728: top-of-frame SEH sanity reset for g_capture_for (callguard::reset clears g_capture_for_active).
     if (!g_capture_for_active)
         g_capture_for = -1;
+    g_roster_spawning_owner = 0xFF;
     veh_hunt_tick();
     if (g_fix_specialty_once) // BUG-1479: the answer's dispatch is over (every city's listener had it)
         g_spec_answer_data = nullptr;
@@ -5823,6 +5986,12 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             guest_name_anthem(peek);
         else if (peek.ok() && chunk == kSpecialtyChunk && chunks == 0) // BUG-1726: all-city specialty sync
             guest_specialty_chunk(peek);
+        else if (peek.ok() && chunk == kNodeCaptureChunk && chunks == 0) // BUG-2043: spice geyser capture & hostile bars
+            guest_node_captures(peek);
+        else if (peek.ok() && chunk == kVehRosterChunk && chunks == 0) // BUG-2044: vehicle order badges & under-attack pulse
+            guest_veh_roster_status(peek);
+        else if (peek.ok() && chunk == kTradeCashVfxChunk && chunks == 0) // BUG-2045: trade delivery +Sporebucks VFX
+            guest_trade_cash_vfx(peek);
         else if (!g_veh_hold) // (tests, BUG-0951: `coop.civ vehhold`)
             guest_state(r);
     }
@@ -5903,6 +6072,7 @@ static void clear_coop_tables(bool restore_speed)
     clear_host_offslot_seen();
     g_host_was_away_civ = false;
     g_host_away_handover_until = -100.0;
+    g_roster_spawning_owner = 0xFF;
 }
 
 void on_session_end()

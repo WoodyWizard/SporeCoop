@@ -1130,6 +1130,106 @@ int main()
         CHECK(db.step(true, 32.0) == civlogic::PlannerToastEvent::ShowPause);
         CHECK(db.step(false, 33.0, false) == civlogic::PlannerToastEvent::None);
     }
+    // BUG-2043..2046: Civ UI sync pure logic (geyser capture codec, roster filter/badges, Together SW lock, HP rollover, planet-won)
+    {
+        using namespace civlogic;
+        // BUG-2043: hostile derrick takeover clamping & geyser capture wire codec
+        CHECK(clamp_hostile_progress(-0.25f) == 0.0f);
+        CHECK(clamp_hostile_progress(0.0f) == 0.0f);
+        CHECK(std::fabs(clamp_hostile_progress(0.65f) - 0.65f) < 1e-6f);
+        CHECK(clamp_hostile_progress(1.75f) == 1.0f);
+        CHECK(clamp_hostile_progress(NAN) == 0.0f);
+        CHECK(clamp_hostile_progress(std::numeric_limits<float>::infinity()) == 0.0f);
+        CHECK(clamp_geyser_elapsed_ms(2500u) == 2500u);
+        CHECK(clamp_geyser_elapsed_ms(9999u) == kGeyserClaimDurationMs);
+
+        GeyserCaptureRow in{};
+        in.node_idx = 3;
+        in.x = 120.5f;
+        in.y = -40.25f;
+        in.z = 480.0f;
+        in.claiming_active = 1;
+        in.claiming_pol = 0x2001u;
+        in.claiming_veh_id = 42;
+        in.elapsed_ms = 6200; // clamped to 5000
+        in.hostile_pol[0] = 0x2002u;
+        in.hostile_prog[0] = 0.72f;
+        in.hostile_pol[1] = 0x2003u;
+        in.hostile_prog[1] = 1.4f; // clamped to 1.0
+        in.hostile_pol[2] = 0x2004u;
+        in.hostile_prog[2] = -0.3f; // clamped to 0.0 -> pol cleared
+        CHECK(geyser_capture_row_active(in));
+        net::Writer gw;
+        write_geyser_capture_row(gw, in);
+        net::Reader gr(gw.data.data(), gw.data.size());
+        GeyserCaptureRow out{};
+        CHECK(read_geyser_capture_row(gr, out));
+        CHECK(out.node_idx == 3 && out.claiming_active == 1 && out.claiming_pol == 0x2001u);
+        CHECK(out.claiming_veh_id == 42 && out.elapsed_ms == 5000);
+        CHECK(out.hostile_pol[0] == 0x2002u && std::fabs(out.hostile_prog[0] - 0.72f) < 1e-5f);
+        CHECK(out.hostile_pol[1] == 0x2003u && std::fabs(out.hostile_prog[1] - 1.0f) < 1e-5f);
+        CHECK(out.hostile_pol[2] == 0xFFFFFFFFu && out.hostile_prog[2] == 0.0f);
+
+        GeyserCaptureRow idle{};
+        idle.x = 10.f;
+        idle.y = 20.f;
+        idle.z = 30.f;
+        CHECK(!geyser_capture_row_active(idle));
+
+        GeyserCaptureRow bad = in;
+        bad.x = NAN;
+        net::Writer gbw;
+        write_geyser_capture_row(gbw, bad);
+        net::Reader gbr(gbw.data.data(), gbw.data.size());
+        GeyserCaptureRow bad_out{};
+        CHECK(!read_geyser_capture_row(gbr, bad_out));
+
+        // BUG-2044: roster owner filter & order-badge + under-attack bit packing
+        CHECK(!roster_should_skip_tile(false, 0, 0));         // Host own vehicle
+        CHECK(roster_should_skip_tile(false, 1, 0));          // Host skips Guest teammate vehicle
+        CHECK(!roster_should_skip_tile(false, kNoOwner, 0));  // Host local spawn before hv_add
+        CHECK(!roster_should_skip_tile(true, 1, 1));          // Guest own vehicle
+        CHECK(roster_should_skip_tile(true, 0, 1));           // Guest skips Host teammate vehicle
+        CHECK(roster_should_skip_tile(true, kNoOwner, 1));    // Guest defers unbound local vehicle until gv_bind
+        CHECK(!roster_should_skip_tile(false, kNpc, 0));      // NPC handled by native IsPlayerOwned
+
+        for (int ot = 0; ot <= 11; ot++) {
+            uint8_t p0 = pack_veh_roster_status(ot, false);
+            uint8_t p1 = pack_veh_roster_status(ot, true);
+            CHECK(unpack_veh_roster_order(p0) == ot && !unpack_veh_roster_alert(p0));
+            CHECK(unpack_veh_roster_order(p1) == ot && unpack_veh_roster_alert(p1));
+        }
+        CHECK(unpack_veh_roster_order(pack_veh_roster_status(-1, true)) == 0);
+        CHECK(unpack_veh_roster_alert(pack_veh_roster_status(99, true)));
+        CHECK(veh_order_icon_id(0, 0) == 0u);
+        CHECK(veh_order_icon_id(1, 0) == 0x05D68776u);
+        CHECK(veh_order_icon_id(1, 1) == 0x05D687F1u);
+        CHECK(veh_order_icon_id(1, 2) == 0x05D68802u);
+        CHECK(veh_order_icon_id(2, 0) == 0x05D68851u);
+        CHECK(veh_order_icon_id(5, 0) == 0x06032276u);
+        CHECK(veh_order_icon_id(8, 0) == 0x05D68F22u);
+        CHECK(veh_order_icon_id(11, 0) == 0x05D68C25u);
+        CHECK(veh_order_icon_id(12, 0) == 0u);
+
+        // BUG-2045: Together SW global-lock detection (2, 5, 8) & vehicle HP rollover threshold
+        for (int t = 0; t < 12; t++)
+            CHECK(is_global_sw_type(t) == (t == 2 || t == 5 || t == 8));
+        CHECK(veh_hp_rollover_triggered(100.0f, 99.0f));
+        CHECK(veh_hp_rollover_triggered(50.0f, 0.1f));
+        CHECK(!veh_hp_rollover_triggered(100.0f, 99.5f));   // exactly 0.5f threshold not exceeded
+        CHECK(!veh_hp_rollover_triggered(100.0f, 99.7f));   // tiny jitter
+        CHECK(!veh_hp_rollover_triggered(100.0f, 105.0f));  // healing
+        CHECK(!veh_hp_rollover_triggered(50.0f, 0.0f));     // dead vehicle
+        CHECK(!veh_hp_rollover_triggered(NAN, 50.0f));
+        CHECK(!veh_hp_rollover_triggered(100.0f, NAN));
+
+        // BUG-2046: Civ Together guest planet-won transition guard
+        CHECK(!guest_planet_won_transition(false, false, true, false)); // not initialized yet
+        CHECK(guest_planet_won_transition(true, false, true, false));   // false -> true fires once
+        CHECK(!guest_planet_won_transition(true, true, true, false));   // already owned on join
+        CHECK(!guest_planet_won_transition(true, false, true, true));   // already shown once
+        CHECK(!guest_planet_won_transition(true, false, false, false)); // still not owned
+    }
     printf(g_fail ? "civ_tests: %d FAILED\n" : "civ_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

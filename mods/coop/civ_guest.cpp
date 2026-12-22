@@ -596,7 +596,185 @@ static bool guest_cities(net::Reader& r) // false: the list does not fit the mes
             thiscall<void>(a_SetCapture, c, capture_by, capture);
         }
     }
+    check_guest_planet_won(); // BUG-2046
     return true;
+}
+
+// BUG-2043: Guest receiver for spice geyser 5s capture bar, beam VFX, and hostile derrick takeover bars.
+void guest_node_captures(net::Reader& r)
+{
+    if (!g_fix_geyser_capture_ui || !is_guest() || local_play() || game::mode_id() != modes::kCiv)
+        return;
+    uint8_t n = r.u8();
+    if (!r.ok() || n == 0 || n > 64)
+        return;
+    std::vector<civlogic::GeyserCaptureRow> rows;
+    rows.reserve(n);
+    for (int i = 0; i < n; i++) {
+        civlogic::GeyserCaptureRow row{};
+        if (!civlogic::read_geyser_capture_row(r, row))
+            return;
+        rows.push_back(row);
+    }
+    uint32_t epoch = game::stage_epoch(modes::kCiv);
+    auto do_apply = [epoch, rows = std::move(rows)]() {
+        if (!g_fix_geyser_capture_ui || !is_guest() || local_play() || game::mode_id() != modes::kCiv ||
+            game::stage_epoch(modes::kCiv) != epoch)
+            return;
+        callguard::Hold applying(g_applying);
+        for (const auto& row : rows) {
+            void* node = game::find_object(kNodeNoun, {row.x, row.y, row.z}, 5.f);
+            if (!node || !exists(node) || !skg::readable(node, 0x230))
+                continue;
+            uint32_t cur_state = F<uint32_t>(node, 0x1EC);
+            void* cur_veh = F<void*>(node, 0x1E0);
+            uint32_t cur_pol = F<uint32_t>(node, 0x214);
+            if (row.claiming_active) {
+                void* mveh = row.claiming_veh_id ? gv_live(row.claiming_veh_id) : nullptr;
+                if (mveh && exists(mveh) && a_NodeStartClaiming &&
+                    (cur_state == 0u || (cur_state == 1u && (cur_veh != mveh || cur_pol != row.claiming_pol)))) {
+                    // Verified signature of cCommodityNode_StartClaiming (0x00BFE590): (node, pol, claimingVeh) ret 8.
+                    thiscall<void>(a_NodeStartClaiming, node, row.claiming_pol, mveh);
+                }
+                if (F<uint32_t>(node, 0x1EC) == 1u && row.elapsed_ms > 0) {
+                    // Keep Guest capture progress aligned with Host without triggering premature local claim at 5000 ms.
+                    uint32_t target_ms = std::min<uint32_t>(row.elapsed_ms, 4700u);
+                    uint8_t running = F<uint8_t>(node, 0x208);
+                    uint32_t clock_fn = F<uint32_t>(node, 0x20C);
+                    if (running && clock_fn) {
+                        uint64_t now_t = skg::cdecl_call<uint64_t>((uintptr_t)clock_fn);
+                        uint64_t start_t = F<uint64_t>(node, 0x200);
+                        uint64_t accum = F<uint64_t>(node, 0x1F8);
+                        uint64_t cur_el = accum + (now_t >= start_t ? (now_t - start_t) : 0ull);
+                        uint64_t diff = cur_el > target_ms ? (cur_el - target_ms) : (target_ms - cur_el);
+                        if (diff > 400ull) {
+                            F<uint64_t>(node, 0x1F8) = target_ms;
+                            F<uint64_t>(node, 0x200) = now_t;
+                        }
+                    }
+                }
+            } else if (cur_state == 1u && a_NodeCancelClaiming) {
+                thiscall<void>(a_NodeCancelClaiming, node);
+            }
+            for (int k = 0; k < 3; k++) {
+                float prog = civlogic::clamp_hostile_progress(row.hostile_prog[k]);
+                F<uint32_t>(node, 0x218 + (size_t)k * 4) = prog > 0.0f ? row.hostile_pol[k] : 0xFFFFFFFFu;
+                F<float>(node, 0x224 + (size_t)k * 4) = prog;
+            }
+        }
+    };
+    if (H && H->run_outside_frame)
+        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
+                             new std::function<void()>(std::move(do_apply)));
+    else
+        do_apply();
+}
+
+// BUG-2044: Synced vehicle roster order status & under-attack pulse on Guest.
+static std::unordered_map<uint16_t, uint8_t> g_guest_veh_order;
+LIFECYCLE_STATE(
+    "civ.guest_veh_order", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] { g_guest_veh_order.clear(); },
+    []() -> size_t { return g_guest_veh_order.size(); });
+
+uint8_t guest_veh_roster_packed(uint16_t id, bool* found)
+{
+    auto it = g_guest_veh_order.find(id);
+    if (it == g_guest_veh_order.end()) {
+        if (found)
+            *found = false;
+        return 0;
+    }
+    if (found)
+        *found = true;
+    return it->second;
+}
+
+void guest_veh_roster_status(net::Reader& r)
+{
+    if (!g_fix_roster_order_badges || !is_guest() || local_play() || game::mode_id() != modes::kCiv)
+        return;
+    uint8_t n = r.u8();
+    if (!r.ok() || n > 240)
+        return;
+    std::unordered_map<uint16_t, uint8_t> next;
+    next.reserve(n);
+    for (int i = 0; i < n; i++) {
+        uint16_t id = r.u16();
+        uint8_t packed = r.u8();
+        if (!r.ok())
+            return;
+        next[id] = packed;
+        if (void* mv = gv_live(id); mv && exists(mv) && skg::readable(mv, kVUnderAttack + 1))
+            F<uint8_t>(mv, kVUnderAttack) = civlogic::unpack_veh_roster_alert(packed) ? 1u : 0u;
+    }
+    g_guest_veh_order = std::move(next);
+}
+
+// BUG-2045: Floating combat HP bar rollover on damaged Civ vehicles on Guest.
+static bool g_fix_veh_combat_rollover = true;
+COOP_FIX("civ.veh_combat_rollover", "BUG-2045", g_fix_veh_combat_rollover,
+         "civ: trigger Combatant_ShowRollover floating HP bars on damaged guest vehicles");
+
+// BUG-2046: Planet-owned domination celebration & Advance-to-Space button on Civ Together Guest.
+static bool g_fix_guest_planet_won_ui = true;
+COOP_FIX("civ.guest_planet_won_ui", "BUG-2046", g_fix_guest_planet_won_ui,
+         "civ: show planet-won Advance-to-Space HUD on Civ Together guests when all cities are owned");
+static bool g_guest_planet_won_inited = false;
+static bool g_guest_planet_won_prev = false;
+static bool g_guest_planet_won_shown = false;
+LIFECYCLE_STATE(
+    "civ.guest_planet_won", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] {
+        g_guest_planet_won_inited = false;
+        g_guest_planet_won_prev = false;
+        g_guest_planet_won_shown = false;
+    },
+    []() -> size_t { return g_guest_planet_won_shown ? 1u : 0u; });
+
+void check_guest_planet_won()
+{
+    if (!g_fix_guest_planet_won_ui || !is_guest() || !active() || local_play() || civ_rivals::active())
+        return;
+    if (!a_GameCivIsPlanetOwned || !a_GameCivGet || !a_GameCivShowPlanetWon || g_host_cities.empty())
+        return;
+    bool cur_owned = skg::cdecl_call<uint8_t>(a_GameCivIsPlanetOwned) != 0;
+    if (!g_guest_planet_won_inited) {
+        g_guest_planet_won_inited = true;
+        g_guest_planet_won_prev = cur_owned;
+        return;
+    }
+    if (civlogic::guest_planet_won_transition(g_guest_planet_won_inited, g_guest_planet_won_prev, cur_owned,
+                                              g_guest_planet_won_shown)) {
+        g_guest_planet_won_shown = true;
+        uint32_t epoch = game::stage_epoch(modes::kCiv);
+        auto do_show = [epoch]() {
+            if (!g_fix_guest_planet_won_ui || !is_guest() || !active() || local_play() || civ_rivals::active())
+                return;
+            if (game::mode_id() != modes::kCiv || game::stage_epoch(modes::kCiv) != epoch)
+                return;
+            if (!a_GameCivIsPlanetOwned || !a_GameCivGet || !a_GameCivShowPlanetWon)
+                return;
+            if (skg::cdecl_call<uint8_t>(a_GameCivIsPlanetOwned) == 0)
+                return;
+            void* gc = skg::cdecl_call<void*>(a_GameCivGet);
+            if (!gc || !skg::readable(gc, 0xF0))
+                return;
+            void* ui = F<void*>(gc, 0xEC);
+            if (!ui || !skg::readable(ui, 0x68) || !F<void*>(ui, 0x64))
+                return;
+            // Show Advance-to-Space HUD without calling GameCiv_PlanetWonPause (never pause multiplayer).
+            thiscall<void>(a_GameCivShowPlanetWon, gc);
+            if (H && M)
+                H->log(M, SK_INFO, "civ: showed planet-won Advance-to-Space UI on Civ Together guest (BUG-2046)");
+        };
+        if (H && H->run_outside_frame)
+            H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
+                                 new std::function<void()>(std::move(do_show)));
+        else
+            do_show();
+    }
+    g_guest_planet_won_prev = cur_owned;
 }
 
 static void guest_nodes_and_buildings(net::Reader& r)
@@ -1184,8 +1362,11 @@ void guest_state(net::Reader& r)
             uint32_t key[3] = {0, 0, 0};
             if (mirror_design(civ, (int)m.purpose, (int)m.loco, key)) { // BUG-0469
                 float p[3] = {m.pos.x, m.pos.y, m.pos.z};
+                uint8_t prev_spawn_owner = g_roster_spawning_owner;
+                g_roster_spawning_owner = m.owner;
                 v = thiscall<void*>(a_CreateVehicle, civ, (int)m.purpose, (int)m.loco, key[0], key[1], key[2],
                                     (const float*)p, 0);
+                g_roster_spawning_owner = prev_spawn_owner;
                 if (v)
                     g_n.created++;
             }
@@ -1193,6 +1374,9 @@ void guest_state(net::Reader& r)
         if (!v)
             continue;
         gv_bind(id, v, made);
+        // BUG-2044: An existing unbound local vehicle was deferred from cCivUI roster until gv_bind assigns ownership.
+        if (!made && !civ_rivals::active() && C.sess && civlogic::owns(m.owner, C.sess->my_id()))
+            add_vehicle_to_civ_ui_roster(v);
     }
     // only a complete cycle tells which vehicles are gone: with a chunk lost (or late) every
     // vehicle of it was killed and made again on the next cycle
@@ -1317,10 +1501,41 @@ void guest_tick(double now)
         float pp[3] = {p.x, p.y, p.z}, q[4] = {g.rot.x, g.rot.y, g.rot.z, g.rot.w};
         vcall<void>(sp, 0xEC / 4); // StopMovement: the locomotion does not pull it back
         vcall<void>(sp, 0x44 / 4, (const float*)pp, (const float*)q); // Teleport
+        float prev_hp = F<float>(x.v, kVHp);
         F<float>(x.v, kVHp) = g.hp;
+        if (g_fix_roster_order_badges && skg::readable(x.v, kVUnderAttack + 1)) {
+            bool found = false;
+            uint8_t packed = guest_veh_roster_packed(x.id, &found);
+            if (found)
+                F<uint8_t>(x.v, kVUnderAttack) = civlogic::unpack_veh_roster_alert(packed) ? 1u : 0u;
+        }
+        if (g_fix_veh_combat_rollover && a_CombatantShowRollover && g.has_put &&
+            civlogic::veh_hp_rollover_triggered(prev_hp, g.hp) && now - g.rollover_at >= 0.4) {
+            g.rollover_at = now;
+            game::LiveRef vref = game::live_ref(x.v, kVehicleNoun);
+            uint32_t vpol = pol_of(x.v);
+            uint32_t epoch = game::stage_epoch(modes::kCiv);
+            if (vref) {
+                auto show_ro = [vref, vpol, epoch]() {
+                    if (!g_fix_veh_combat_rollover || !a_CombatantShowRollover || !is_guest() || local_play() ||
+                        game::mode_id() != modes::kCiv || game::stage_epoch(modes::kCiv) != epoch)
+                        return;
+                    void* live_v = game::live(vref);
+                    if (!live_v || !exists(live_v) || !skg::readable(live_v, kVDead + 1) || F<uint8_t>(live_v, kVDead))
+                        return;
+                    skg::cdecl_call<void>(a_CombatantShowRollover, live_v, vpol, (uint8_t)0);
+                };
+                if (H && H->run_outside_frame)
+                    H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
+                                         new std::function<void()>(std::move(show_ro)));
+                else
+                    show_ro();
+            }
+        }
         g.put = p;
         g.has_put = true;
     });
+    check_guest_planet_won(); // BUG-2046
 }
 
 void guest_build(net::Reader& r)

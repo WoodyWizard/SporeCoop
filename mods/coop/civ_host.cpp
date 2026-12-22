@@ -1025,6 +1025,184 @@ static std::unordered_map<uint16_t, HvBirth> g_hv_born;
 LIFECYCLE_STATE("civ.hv_birth", lifecycle::kSession | lifecycle::kWorld, nullptr, [] { g_hv_born.clear(); },
                 []() -> size_t { return g_hv_born.size(); });
 
+// BUG-2043: Host -> Guest spice geyser 5s capture bar & hostile derrick takeover progress sync.
+static std::unordered_map<void*, uint32_t> g_host_node_cap_hashes;
+static double g_last_node_cap_send = -100.0;
+LIFECYCLE_STATE(
+    "civ.host_node_captures", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] {
+        g_host_node_cap_hashes.clear();
+        g_last_node_cap_send = -100.0;
+    },
+    []() -> size_t { return g_host_node_cap_hashes.size(); });
+
+static uint32_t hash_geyser_capture_row(const civlogic::GeyserCaptureRow& r)
+{
+    uint32_t h = 2166136261u;
+    auto mix = [&](uint32_t v) {
+        h ^= v;
+        h *= 16777619u;
+    };
+    mix(r.claiming_active);
+    mix(r.claiming_pol);
+    mix(r.claiming_veh_id);
+    mix((uint32_t)(r.elapsed_ms / 200u));
+    for (int k = 0; k < 3; k++) {
+        mix(r.hostile_pol[k]);
+        mix((uint32_t)(civlogic::clamp_hostile_progress(r.hostile_prog[k]) * 100.0f));
+    }
+    return h;
+}
+
+void host_send_node_captures(double now)
+{
+    if (!g_fix_geyser_capture_ui || !C.sess || !is_host() || now - g_last_node_cap_send < 0.12)
+        return;
+    struct NodeScan {
+        std::vector<std::pair<void*, net::Vec3>> nodes;
+    } scan;
+    game::for_each_live_object(
+        [](void* o, uint32_t n, void* u) {
+            net::Vec3 p{};
+            if (n == kNodeNoun && game::object_position(o, p))
+                ((NodeScan*)u)->nodes.push_back({o, p});
+            return true;
+        },
+        &scan);
+    std::vector<civlogic::GeyserCaptureRow> rows;
+    std::unordered_set<void*> live_seen;
+    uint8_t idx = 0;
+    for (const auto& [node, pos] : scan.nodes) {
+        live_seen.insert(node);
+        if (!skg::readable(node, 0x230)) {
+            idx++;
+            continue;
+        }
+        civlogic::GeyserCaptureRow row{};
+        row.node_idx = idx++;
+        row.x = pos.x;
+        row.y = pos.y;
+        row.z = pos.z;
+        uint32_t state = F<uint32_t>(node, 0x1EC);
+        if (state == 1u) {
+            row.claiming_active = 1;
+            row.claiming_pol = F<uint32_t>(node, 0x214);
+            void* cveh = F<void*>(node, 0x1E0);
+            if (cveh) {
+                HvRef hv = hv_find(cveh);
+                if (hv)
+                    row.claiming_veh_id = hv.id;
+            }
+            uint8_t running = F<uint8_t>(node, 0x208);
+            uint32_t clock_fn = F<uint32_t>(node, 0x20C);
+            uint64_t accum = F<uint64_t>(node, 0x1F8);
+            uint64_t start_t = F<uint64_t>(node, 0x200);
+            uint64_t el = accum;
+            if (running && clock_fn) {
+                uint64_t now_t = skg::cdecl_call<uint64_t>((uintptr_t)clock_fn);
+                if (now_t >= start_t)
+                    el += (now_t - start_t);
+            }
+            row.elapsed_ms = civlogic::clamp_geyser_elapsed_ms(el > 65535u ? 65535u : (uint32_t)el);
+        }
+        for (int k = 0; k < 3; k++) {
+            float prog = civlogic::clamp_hostile_progress(F<float>(node, 0x224 + (size_t)k * 4));
+            row.hostile_prog[k] = prog;
+            row.hostile_pol[k] = prog > 0.0f ? F<uint32_t>(node, 0x218 + (size_t)k * 4) : 0xFFFFFFFFu;
+        }
+        bool active_now = civlogic::geyser_capture_row_active(row);
+        auto it = g_host_node_cap_hashes.find(node);
+        if (active_now) {
+            uint32_t h = hash_geyser_capture_row(row);
+            if (it == g_host_node_cap_hashes.end() || it->second != h || now - g_last_node_cap_send >= 0.45) {
+                g_host_node_cap_hashes[node] = h;
+                if (rows.size() < 20)
+                    rows.push_back(row);
+            }
+        } else if (it != g_host_node_cap_hashes.end()) {
+            g_host_node_cap_hashes.erase(it);
+            if (rows.size() < 20)
+                rows.push_back(row); // Send final inactive row so Guest cancels beam/bar cleanly
+        }
+    }
+    for (auto it = g_host_node_cap_hashes.begin(); it != g_host_node_cap_hashes.end();) {
+        if (!live_seen.count(it->first))
+            it = g_host_node_cap_hashes.erase(it);
+        else
+            ++it;
+    }
+    if (rows.empty())
+        return;
+    g_last_node_cap_send = now;
+    net::Writer w;
+    w.u16(0);
+    w.u8(kNodeCaptureChunk);
+    w.u8(0);
+    w.u8((uint8_t)rows.size());
+    for (const auto& row : rows)
+        civlogic::write_geyser_capture_row(w, row);
+    for (auto& pl : C.sess->players())
+        if (pl.id != 0)
+            C.sess->send_unreliable_to(pl.id, net::MSG_CIV_STATE, w);
+}
+
+// BUG-2044: Host -> Guest vehicle roster order status badges & under-attack amber pulse (kVehRosterChunk 0xF2).
+static uint32_t g_host_veh_roster_hash = 0;
+static double g_last_veh_roster_send = -100.0;
+LIFECYCLE_STATE(
+    "civ.host_veh_roster", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] {
+        g_host_veh_roster_hash = 0;
+        g_last_veh_roster_send = -100.0;
+    },
+    []() -> size_t { return g_host_veh_roster_hash ? 1u : 0u; });
+
+void host_send_veh_roster_status(double now)
+{
+    if (!g_fix_roster_order_badges || !C.sess || !is_host() || now - g_last_veh_roster_send < 0.15)
+        return;
+    std::vector<std::pair<uint16_t, uint8_t>> rows;
+    auto vehicles = all_vehicles();
+    rows.reserve(vehicles.size());
+    uint32_t h = 2166136261u;
+    for (void* v : vehicles) {
+        HvRef x = hv_find(v);
+        if (!x || !skg::readable(v, kVDead + 1) || F<uint8_t>(v, kVDead))
+            continue;
+        int otype = 0;
+        if (skg::readable(v, kVOrders + 8)) {
+            uint8_t* ob = F<uint8_t*>(v, kVOrders);
+            uint8_t* oe = F<uint8_t*>(v, kVOrders + 4);
+            if (ob && oe > ob && skg::readable(ob, 0x14))
+                otype = *(int*)(ob + 0x10);
+        }
+        bool alert = F<uint8_t>(v, kVUnderAttack) != 0;
+        uint8_t packed = civlogic::pack_veh_roster_status(otype, alert);
+        rows.push_back({x.id, packed});
+        h = (h ^ ((uint32_t)x.id << 8 | packed)) * 16777619u;
+        if (rows.size() >= 240)
+            break;
+    }
+    if (rows.empty())
+        return;
+    if (h == g_host_veh_roster_hash && now - g_last_veh_roster_send < 1.5)
+        return;
+    g_host_veh_roster_hash = h;
+    g_last_veh_roster_send = now;
+    net::Writer w;
+    w.u16(0);
+    w.u8(kVehRosterChunk);
+    w.u8(0);
+    w.u8((uint8_t)rows.size());
+    for (const auto& [id, packed] : rows) {
+        w.u16(id);
+        w.u8(packed);
+    }
+    for (auto& pl : C.sess->players())
+        if (pl.id != 0)
+            C.sess->send_unreliable_to(pl.id, net::MSG_CIV_STATE, w);
+}
+
 void host_tick(double now)
 {
     if (!g_held_builds_safe.empty() && !planner_city()) {
@@ -1348,6 +1526,8 @@ void host_tick(double now)
                     C.sess->send_unreliable_to(pl.id, net::MSG_CIV_STATE, sw);
         }
     }
+    host_send_node_captures(now); // BUG-2043
+    host_send_veh_roster_status(now); // BUG-2044
 }
 
 static const char* g_buy_fail = "";

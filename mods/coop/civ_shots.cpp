@@ -160,6 +160,151 @@ static bool sw_fx_far_from_camera(bool have_cam, const net::Vec3& cam, const net
     return dot <= 0.0f || net::dist(cam, target) > 550.0f;
 }
 
+// BUG-2045: Civ Together superweapon cooldown sweeps & global-SW used lock on Guest.
+static bool g_fix_together_sw_cd = true;
+COOP_FIX("civ.together_sw_cd", "BUG-2045", g_fix_together_sw_cd,
+         "civ: start native superweapon cooldown timers and global-SW lock on Civ Together guests");
+
+// BUG-2045: Trade delivery floating +Sporebucks cash VFX (0xDBF1AE1F) on Guest.
+bool g_fix_trade_cash_vfx = true;
+COOP_FIX("civ.trade_cash_vfx", "BUG-2045", g_fix_trade_cash_vfx,
+         "civ: replicate trade delivery floating +Sporebucks cash VFX (0xDBF1AE1F) to guests");
+
+struct TradeCashFx {
+    void* fx = nullptr;
+    uint32_t world = 0;
+};
+static std::vector<TradeCashFx> g_trade_cash_fx;
+LIFECYCLE_STATE(
+    "civ.trade_cash_fx", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] { g_trade_cash_fx.clear(); },
+    []() -> size_t { return g_trade_cash_fx.size(); });
+
+static void* spawn_upright_world_effect(const net::Vec3& at, uint32_t id, float scale = 1.0f)
+{
+    float len = std::sqrt(at.x * at.x + at.y * at.y + at.z * at.z);
+    if (!(len > 1.f))
+        len = 1.f;
+    const float u[3] = {at.x / len, at.y / len, at.z / len};
+    float r[3] = {u[1], -u[0], 0.f};
+    float rl = std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+    if (rl < 1e-3f) {
+        r[0] = 1.f;
+        r[1] = 0.f;
+        r[2] = 0.f;
+        rl = 1.f;
+    }
+    for (float& v : r)
+        v /= rl;
+    const float fw[3] = {u[1] * r[2] - u[2] * r[1], u[2] * r[0] - u[0] * r[2], u[0] * r[1] - u[1] * r[0]};
+    uint8_t xf[0x44] = {};
+    *(uint16_t*)xf = 7;
+    float* f = (float*)(xf + 4);
+    f[0] = at.x;
+    f[1] = at.y;
+    f[2] = at.z;
+    f[3] = scale;
+    float* m = f + 4;
+    const float* axes[3] = {r, fw, u};
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            m[i * 3 + j] = axes[i][j];
+    return game::create_world_effect(id, xf);
+}
+
+void host_broadcast_trade_cash_vfx(const net::Vec3& pos, uint32_t trader_pol, uint32_t city_pol)
+{
+    if (!g_fix_trade_cash_vfx || !C.sess || !is_host() || !active())
+        return;
+    if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
+        return;
+    net::Writer w;
+    w.u16(0);
+    w.u8(kTradeCashVfxChunk);
+    w.u8(0);
+    w.f32(pos.x);
+    w.f32(pos.y);
+    w.f32(pos.z);
+    w.u32(trader_pol);
+    w.u32(city_pol);
+    for (auto& pl : C.sess->players())
+        if (pl.id != 0)
+            C.sess->send_unreliable_to(pl.id, net::MSG_CIV_STATE, w);
+}
+
+void guest_trade_cash_vfx(net::Reader& r)
+{
+    if (!g_fix_trade_cash_vfx || !is_guest() || local_play() || !active())
+        return;
+    net::Vec3 pos{r.f32(), r.f32(), r.f32()};
+    uint32_t trader_pol = r.u32();
+    uint32_t city_pol = r.u32();
+    if (!r.ok() || !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
+        return;
+    if (civ_rivals::active()) {
+        uint32_t mpol = civ_rivals::guest_my_pol();
+        if (mpol != 0 && trader_pol != mpol && city_pol != mpol)
+            return;
+    }
+    uint32_t epoch = game::stage_epoch(modes::kCiv);
+    uint32_t world = modes::current_world();
+    auto do_vfx = [epoch, world, pos]() {
+        if (!g_fix_trade_cash_vfx || !is_guest() || local_play() || !active())
+            return;
+        if (game::mode_id() != modes::kCiv || game::stage_epoch(modes::kCiv) != epoch ||
+            modes::current_world() != world)
+            return;
+        // Release completed one-shot effects from the current world before spawning a new one.
+        for (auto it = g_trade_cash_fx.begin(); it != g_trade_cash_fx.end();) {
+            if (it->world != world) {
+                it = g_trade_cash_fx.erase(it);
+            } else if (!it->fx || !game::effect_active(it->fx)) {
+                if (it->fx)
+                    game::release_world_effect(it->fx);
+                it = g_trade_cash_fx.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (g_trade_cash_fx.size() >= 32) {
+            if (g_trade_cash_fx.front().fx && g_trade_cash_fx.front().world == world)
+                game::release_world_effect(g_trade_cash_fx.front().fx);
+            g_trade_cash_fx.erase(g_trade_cash_fx.begin());
+        }
+        if (void* fx = spawn_upright_world_effect(pos, 0xDBF1AE1Fu, 1.0f))
+            g_trade_cash_fx.push_back({fx, world});
+    };
+    if (H && H->run_outside_frame)
+        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
+                             new std::function<void()>(std::move(do_vfx)));
+    else
+        do_vfx();
+}
+
+static void guest_start_together_sw_cooldown(void* civ, int sw_type)
+{
+    if (!g_fix_together_sw_cd || !civ || sw_type < 0 || sw_type >= 12)
+        return;
+    if (skg::readable(civ, 0x490 + 12)) {
+        uint32_t tb = F<uint32_t>(civ, 0x490);
+        uint32_t te = F<uint32_t>(civ, 0x494);
+        if (civ_rivals_logic::sw_vec_valid(tb, te, civ_rivals_logic::kSwTimersMinBytes)) {
+            uint8_t* tp = (uint8_t*)(uintptr_t)tb + (size_t)sw_type * 0x20;
+            if (skg::readable(tp, 32)) {
+                uint32_t clock_fn = F<uint32_t>(tp, 0x1C);
+                if (clock_fn) {
+                    uint64_t now_ticks = skg::cdecl_call<uint64_t>((uintptr_t)clock_fn);
+                    F<uint64_t>(tp, 0x08) = 0;
+                    F<uint64_t>(tp, 0x10) = now_ticks;
+                    F<uint8_t>(tp, 0x18) = 1;
+                }
+            }
+        }
+    }
+    if (civlogic::is_global_sw_type(sw_type) && skg::readable(civ, 0x4CD))
+        F<uint8_t>(civ, 0x4CC) = 1;
+}
+
 void guest_sw_fx(net::Reader& r)
 {
     uint8_t ci = r.u8(), sw_type = r.u8();
@@ -193,6 +338,10 @@ void guest_sw_fx(net::Reader& r)
             return;
         void* my_pc = player_civ();
         uint32_t my_pol = my_pc ? pol_of(my_pc) : 0u;
+        // BUG-2045: In Civ Together, start native SW cooldown timer & global-SW used lock on Guest's shared civ
+        // before any camera-culling early return so cooldown sweeps always match Host.
+        if (g_fix_together_sw_cd && !civ_rivals::active() && my_pc && civ == my_pc)
+            guest_start_together_sw_cooldown(my_pc, (int)sw_type);
         net::Vec3 cam{};
         bool have_cam = guest_camera_pos(cam);
         if (sw_type == 1) {

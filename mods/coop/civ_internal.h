@@ -65,8 +65,8 @@ extern bool g_ok;
 // none), the hand's "Sell For" flag (dropped so, the planner sells it back)
 constexpr uintptr_t kEdHand = 0xC0, kEdHover = 0xFC, kSpSell = 0x6E;
 constexpr uintptr_t kVSpatial = 0x34, kVPos = 0x38, kVRot = 0x44, kVSelected = 0xA0, kVVel = kVSpatial + 0x1C8,
-                    kVHp = 0x540, kVLoco = 0xB1C, kVPurpose = 0xB20, kVDead = 0xBCD, kPol = 0x30,
-                    kVOrders = 0xB68;
+                    kVHp = 0x540, kVLoco = 0xB1C, kVPurpose = 0xB20, kVUnderAttack = 0xBCC, kVDead = 0xBCD,
+                    kPol = 0x30, kVOrders = 0xB68;
 constexpr uintptr_t kCityPos = 0x124, kCitySpecialty = 0x540, kCitySlots = 0x43C, kCityCiv = 0x590,
                     kCityCapture = 0x748, // + 4: capturing political id
                     kCityBuildings = 0x340, kBuildingState = 0x120 + 0x34; // combatant state, 2 = destroyed
@@ -188,6 +188,7 @@ struct GV { // (its vehicle and the vehicle's serial are the registry entry's re
     double pushed_at = 0;
     float host_top = -1.f; // BUG-0787: the host vehicle's top speed from the last snapshot, -1 = not sent
     double kin_at = -100.0; // BUG-0438: last local time kVehKinChunk updated this vehicle's velocity
+    double rollover_at = -100.0; // BUG-2045: last local time Combatant_ShowRollover triggered for this mirror
 };
 constexpr uint32_t kCreatureNoun = 0x018EB45E; // cCreatureAnimal: the wild creatures (not synced in Civ, BUG-0970)
 constexpr uint32_t kBuildingModelType = 0x2399BE55;
@@ -551,6 +552,9 @@ constexpr uint8_t kVehKinChunk = 0xF8; // MSG_CIV_STATE chunk index of 20 Hz mov
 constexpr uint8_t kSwFxChunk = 0xF7;   // BUG-1664: host -> guests superweapon visual FX replay (chunks 0)
 constexpr uint8_t kOrnamentChunk = 0xF6; // BUG-1664: host -> guests city ornaments & wall style sync (chunks 0)
 constexpr uint8_t kSpecialtyChunk = 0xF4; // BUG-1726: host -> guests all-city specialty sync (chunks 0, backward-compat)
+constexpr uint8_t kNodeCaptureChunk = 0xF3; // BUG-2043: host -> guests spice geyser capture & hostile takeover bars (chunks 0)
+constexpr uint8_t kVehRosterChunk = 0xF2; // BUG-2044: host -> guests vehicle roster order badge & under-attack pulse (chunks 0)
+constexpr uint8_t kTradeCashVfxChunk = 0xF1; // BUG-2045: host -> guests trade delivery floating +Sporebucks VFX (chunks 0)
 extern bool g_in_guest_sw_fx;
 bool guest_sw_fx_recent(double now); // BUG-1726: delayed local SW detonation/heal/debuff suppression window
 void sw_fx_init();
@@ -605,6 +609,29 @@ extern uintptr_t a_SpendMoney;
 extern uintptr_t a_VehicleCost;
 extern uintptr_t a_CanBuyCity;
 extern uintptr_t a_GetBuyPrice;
+extern uintptr_t a_NodeStartClaiming;
+extern uintptr_t a_NodeCancelClaiming;
+extern uintptr_t a_CivUIAddVehicle;
+extern uintptr_t a_CivUIUpdateOrderIcon;
+extern uintptr_t a_CombatantShowRollover;
+extern uintptr_t a_ShowRolloverForDuration;
+extern uintptr_t a_GameCivGet;
+extern uintptr_t a_GameCivShowPlanetWon;
+extern uintptr_t a_GameCivIsPlanetOwned;
+extern uint8_t g_roster_spawning_owner;
+extern bool g_fix_geyser_capture_ui;
+extern bool g_fix_roster_order_badges;
+extern bool g_fix_trade_cash_vfx;
+void add_vehicle_to_civ_ui_roster(void* veh);
+void rivals_rebuild_guest_roster(uint32_t my_pol);
+void host_send_node_captures(double now);
+void guest_node_captures(net::Reader& r);
+void host_send_veh_roster_status(double now);
+void guest_veh_roster_status(net::Reader& r);
+uint8_t guest_veh_roster_packed(uint16_t id, bool* found = nullptr);
+void host_broadcast_trade_cash_vfx(const net::Vec3& pos, uint32_t trader_pol, uint32_t city_pol);
+void guest_trade_cash_vfx(net::Reader& r);
+void check_guest_planet_won();
 bool building_model_ok(void* city, uint32_t type, uint32_t noun, uint32_t out_key[3] = nullptr,
                        uint32_t out_orig[3] = nullptr);
 void caption_disarm();
@@ -711,4 +738,6 @@ double host_windfall(void* civ, double gain);
 namespace civ_rivals {
 void note_vehicle_spawned(void* city);
 bool is_city_sw_fx_protected(void* city, uint32_t attacker_pol);
+bool guest_swap_applied();
+uint32_t guest_my_pol();
 } // namespace civ_rivals

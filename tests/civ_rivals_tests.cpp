@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <limits>
 
+#include "civ_logic.h"
 #include "civ_rivals_logic.h"
 
 using namespace civ_rivals_logic;
@@ -1204,6 +1205,49 @@ static void test_comm_actions_pie_and_host_away()
     assert(is_relayed_civ_comm_action(0x6668560Eu)); // City-buy accept still relayed
 }
 
+static void test_rivals_npc_comm_alert_transitions_and_codec()
+{
+    // BUG-2046: NPC diplomacy transition detector for Civ Rivals Guest alerts
+    using civlogic::NpcAlertKind;
+    assert(civlogic::detect_npc_comm_alert(-4.0f, -5.5f) == NpcAlertKind::WarDeclared);
+    assert(civlogic::detect_npc_comm_alert(-6.0f, -7.0f) == NpcAlertKind::None); // already at war
+    assert(civlogic::detect_npc_comm_alert(-6.0f, -3.5f) == NpcAlertKind::Peace);
+    assert(civlogic::detect_npc_comm_alert(-6.0f, -4.5f) == NpcAlertKind::None); // still hostile/war band
+    assert(civlogic::detect_npc_comm_alert(2.5f, 3.5f) == NpcAlertKind::Allied);
+    assert(civlogic::detect_npc_comm_alert(4.0f, 5.0f) == NpcAlertKind::None); // already allied
+    assert(civlogic::detect_npc_comm_alert(-2.0f, -3.5f) == NpcAlertKind::Hostile);
+    assert(civlogic::detect_npc_comm_alert(-3.2f, -4.0f) == NpcAlertKind::None);
+    assert(civlogic::detect_npc_comm_alert(std::nanf(""), -6.0f) == NpcAlertKind::None);
+    assert(civlogic::detect_npc_comm_alert(0.0f, std::nanf("")) == NpcAlertKind::None);
+
+    assert(civlogic::npc_alert_dialog_id(NpcAlertKind::WarDeclared) == 0x92C5EBBCu);
+    assert(civlogic::npc_alert_dialog_id(NpcAlertKind::Peace) == 0x16952A08u);
+    assert(civlogic::npc_alert_dialog_id(NpcAlertKind::Allied) == 0x9C22B3AEu);
+    assert(civlogic::npc_alert_dialog_id(NpcAlertKind::Hostile) == 0x1583D650u);
+
+    civlogic::NpcCommAlertMsg in{0x2282u, (uint8_t)NpcAlertKind::WarDeclared, civlogic::kCivCommDialogFileID,
+                                 0x92C5EBBCu};
+    net::Writer w;
+    civlogic::write_npc_comm_alert(w, in);
+    net::Reader r(w.data.data(), w.data.size());
+    civlogic::NpcCommAlertMsg out{};
+    assert(civlogic::read_npc_comm_alert(r, out));
+    assert(out.npc_pol == 0x2282u && out.kind == (uint8_t)NpcAlertKind::WarDeclared);
+    assert(out.file_id == civlogic::kCivCommDialogFileID && out.dialog_id == 0x92C5EBBCu);
+
+    // Malformed payloads rejected (invalid pol or out-of-range kind)
+    for (auto bad : {civlogic::NpcCommAlertMsg{0u, 1, civlogic::kCivCommDialogFileID, 1u},
+                     civlogic::NpcCommAlertMsg{0xFFFFFFFFu, 1, civlogic::kCivCommDialogFileID, 1u},
+                     civlogic::NpcCommAlertMsg{0x2282u, 0, civlogic::kCivCommDialogFileID, 1u},
+                     civlogic::NpcCommAlertMsg{0x2282u, 6, civlogic::kCivCommDialogFileID, 1u}}) {
+        net::Writer bw;
+        civlogic::write_npc_comm_alert(bw, bad);
+        net::Reader br(bw.data.data(), bw.data.size());
+        civlogic::NpcCommAlertMsg bout{};
+        assert(!civlogic::read_npc_comm_alert(br, bout));
+    }
+}
+
 int main()
 {
     test_base_distance_selection();
@@ -1228,6 +1272,7 @@ int main()
     test_coastal_capital_and_air_unlock_guards();
     test_planner_ornaments_and_stance_loco();
     test_comm_actions_pie_and_host_away();
+    test_rivals_npc_comm_alert_transitions_and_codec();
     printf("civ_rivals_tests: all passed\n");
     return 0;
 }

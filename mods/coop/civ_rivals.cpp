@@ -113,6 +113,11 @@ static bool g_fix_civ_diplo_spend = true;
 COOP_FIX("rivals.civ_diplo_spend", "BUG-1612", g_fix_civ_diplo_spend,
          "civ: relay guest vanilla diplomacy Sporebucks spends (mercenaries, tribute, peace, NPC gifts) to host in Civ Rivals");
 
+// BUG-2046: relay incoming NPC diplomacy comm alerts (war/peace/alliance/hostile/comm events) to Civ Rivals guests.
+static bool g_fix_rivals_npc_comm_alerts = true;
+COOP_FIX("civ.rivals_npc_comm_alerts", "BUG-2046", g_fix_rivals_npc_comm_alerts,
+         "civ: relay incoming NPC diplomacy comm alerts to Civ Rivals guests via CreateCivCommEvent and feed notices");
+
 // ---- Game addresses ----
 static uintptr_t a_GetPlayerCiv = 0;
 static uintptr_t a_GetPlayerPol = 0;
@@ -157,6 +162,10 @@ static uintptr_t a_CityRemoveTradeByPol = 0;
 static uintptr_t a_CityCaptureFromTalk = 0;
 static uintptr_t a_IsAirUnlocked = 0;
 static uintptr_t a_CanBuyCity = 0;
+static uintptr_t a_CommMgrGet = 0;
+static uintptr_t a_CreateCivCommEvent = 0;
+static uintptr_t a_GetActivePlanetRec = 0;
+static uintptr_t a_GetPlanetID = 0;
 
 constexpr uint32_t kRelDelta = 0x530CF07; // raw delta relationship event (wsync.cpp)
 constexpr uintptr_t kCivWealth = 0x98;
@@ -192,6 +201,7 @@ using CivCommAction_t = void(SK_CDECL*)(const uint32_t*, void*, void*);
 using CivRequestTrade_t = void(SK_THISCALL*)(void*, void*);
 using IsAirUnlocked_t = bool(SK_THISCALL*)(void*);
 using CanBuyCity_t = bool(SK_THISCALL*)(void*, uint32_t);
+using CreateCivCommEvent_t = void*(SK_THISCALL*)(void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t);
 
 static GetPlayerCiv_t o_GetPlayerCiv = nullptr;
 static GetPlayerPol_t o_GetPlayerPol = nullptr;
@@ -217,6 +227,7 @@ static CivCommAction_t o_CivCommAction = nullptr;
 static CivRequestTrade_t o_CivRequestTrade = nullptr;
 static IsAirUnlocked_t o_IsAirUnlocked = nullptr;
 static CanBuyCity_t o_CanBuyCity = nullptr;
+static CreateCivCommEvent_t o_CreateCivCommEvent = nullptr;
 static bool g_civ_dtor_hook_tried = false;
 static uint32_t g_guest_unlock_sig[3] = {0, 0, 0};
 static size_t g_guest_unlock_cities = 0;
@@ -276,6 +287,12 @@ static uint8_t g_draft_winner = 255;
 static std::map<uint8_t, std::vector<uint32_t>> g_draft_applied_ids; // pid -> applied design_ids
 static creations::Key g_species_applied[kMaxPlayers]; // RTS-12: last applied Civ species key per player
 static constexpr uint8_t kSkHostSpecies = 21;         // host -> guests: Host's Civ Outfitter species key (mSpeciesKey +0x268)
+static constexpr uint8_t kSkNpcCommAlert = 24;        // BUG-2046: host -> guest incoming NPC diplomacy comm alert
+static std::map<uint64_t, double> g_npc_alert_sent_at;
+LIFECYCLE_STATE(
+    "civ_rivals.npc_comm_alerts", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] { g_npc_alert_sent_at.clear(); },
+    []() -> size_t { return g_npc_alert_sent_at.size(); });
 static constexpr uintptr_t kCivSpeciesKey = 0x268;
 static creations::Key g_host_species_sent;            // host: last broadcast Host Civ species key
 static double g_last_host_sp_tx = -100.0;
@@ -546,13 +563,15 @@ static void rel_set(uint32_t a, uint32_t b, float target)
     (void)thiscall<float>(a_RelCalc, mgr, a, b, 0);
 }
 
-static uint32_t guest_my_pol()
+uint32_t guest_my_pol()
 {
     uint8_t me = my_id();
     if (me < kMaxPlayers && g_nations[me].assigned)
         return g_nations[me].pol_id;
     return 0;
 }
+
+bool guest_swap_applied() { return g_swap_applied; }
 
 static bool swap_active_now()
 {
@@ -1714,6 +1733,7 @@ static void apply_guest_perspective(bool force_sweep = false)
         if (H && M)
             H->log(M, SK_INFO, "civ_rivals: guest perspective swapped to nation pol=0x%08X (civ=%p wealth=%.0f, BUG-1549)",
                    (unsigned)my_pol, my_civ, me.wealth);
+        civ::rivals_rebuild_guest_roster(my_pol); // BUG-2044: populate right-rail vehicle roster for swapped nation
         // BUG-1592: center the guest's camera on their own assigned capital city once upon entering Civ Rivals.
         if (g_fix_civ_guest_camera && !g_camera_centered && a_SimCamGet && a_SimCamGoTo) {
             float pt[3] = {me.cap_pos.x, me.cap_pos.y, me.cap_pos.z};
@@ -2974,6 +2994,46 @@ static void SK_THISCALL h_CivRequestTrade(void* sender_civ, void* target_city)
     o_CivRequestTrade(sender_civ, target_city);
 }
 
+static void host_send_npc_comm_alert(uint8_t target_pid, uint32_t npc_pol, civlogic::NpcAlertKind kind,
+                                     uint32_t file_id, uint32_t dialog_id)
+{
+    if (!g_fix_rivals_npc_comm_alerts || !active() || !is_host())
+        return;
+    if (target_pid == 0 || target_pid >= kMaxPlayers || !g_nations[target_pid].assigned)
+        return;
+    if (!npc_pol || npc_pol == 0xFFFFFFFFu || kind == civlogic::NpcAlertKind::None)
+        return;
+    double now = now_s();
+    uint64_t dedup = ((uint64_t)npc_pol << 16) | ((uint64_t)target_pid << 8) | (uint64_t)(uint8_t)kind;
+    auto it = g_npc_alert_sent_at.find(dedup);
+    if (it != g_npc_alert_sent_at.end() && now - it->second < 15.0)
+        return;
+    if (g_npc_alert_sent_at.size() >= 256)
+        g_npc_alert_sent_at.clear();
+    g_npc_alert_sent_at[dedup] = now;
+    civlogic::NpcCommAlertMsg msg;
+    msg.npc_pol = npc_pol;
+    msg.kind = (uint8_t)kind;
+    msg.file_id = file_id ? file_id : civlogic::kCivCommDialogFileID;
+    msg.dialog_id = dialog_id ? dialog_id : civlogic::npc_alert_dialog_id(kind);
+    net::Writer w;
+    civlogic::write_npc_comm_alert(w, msg);
+    rivals::send_faction_to(target_pid, rivals::Stage::Civ, kSkNpcCommAlert, w);
+}
+
+static void* SK_THISCALL h_CreateCivCommEvent(void* cm, void* src, void* target, uint32_t planet_id, uint32_t file_id,
+                                              uint32_t dialog_id, uint32_t priority)
+{
+    if (g_fix_rivals_npc_comm_alerts && active() && is_host() && src && target && target != src) {
+        uint32_t tpol = civ::pol_of(target);
+        int tpid = player_of_pol(tpol);
+        uint32_t spol = civ::pol_of(src);
+        if (tpid >= 1 && tpid < kMaxPlayers && spol && spol != 0xFFFFFFFFu && player_of_pol(spol) < 0)
+            host_send_npc_comm_alert((uint8_t)tpid, spol, civlogic::NpcAlertKind::Custom, file_id, dialog_id);
+    }
+    return o_CreateCivCommEvent(cm, src, target, planet_id, file_id, dialog_id, priority);
+}
+
 static float SK_THISCALL h_TradeDelivery(void* city, uint32_t trader_pol, float cargo, void* veh)
 {
     // BUG-2033: Block trade deliveries and trade influence between rival players at War.
@@ -2985,6 +3045,23 @@ static float SK_THISCALL h_TradeDelivery(void* city, uint32_t trader_pol, float 
             return 0.0f;
     }
     float ret = o_TradeDelivery(city, trader_pol, cargo, veh);
+    // BUG-2045: Replicate floating +Sporebucks trade cash VFX (0xDBF1AE1F) to guests (Together & Rivals).
+    if (civ::g_fix_trade_cash_vfx && civ::active() && is_host() && city && cargo > 0.0f) {
+        uint32_t cpol = civ::pol_of(city);
+        bool for_player = false;
+        if (active()) {
+            for_player = (player_of_pol(trader_pol) >= 0) || (player_of_pol(cpol) >= 0);
+        } else if (void* pc = civ::player_civ()) {
+            uint32_t ppol = civ::pol_of(pc);
+            for_player = (cpol == ppol) || (trader_pol == ppol);
+        }
+        if (for_player) {
+            net::Vec3 vfx_pos{};
+            if (!(veh && civ::exists(veh) && game::object_position(veh, vfx_pos)))
+                vfx_pos = civ::city_pos(city);
+            civ::host_broadcast_trade_cash_vfx(vfx_pos, trader_pol, cpol);
+        }
+    }
     if (active() && is_host() && city && cargo > 0.0f) {
         int trader_pid = player_of_pol(trader_pol);
         int city_pid = player_of_pol(civ::pol_of(city));
@@ -3640,11 +3717,21 @@ static void host_sync_native_diplomacy(double now)
         for (int p = 0; p < kMaxPlayers; p++) {
             if (!g_nations[p].assigned)
                 continue;
+            bool had_native = false;
+            if (auto hit = g_npc_rels.has_native.find(pol); hit != g_npc_rels.has_native.end())
+                had_native = hit->second[p];
+            float prev_rel = g_npc_rels.get(pol, (uint8_t)p);
             float native_val = rel_get(pol, g_nations[p].pol_id);
             NativeSyncResult sr = g_npc_rels.sync_native_slot(pol, (uint8_t)p, native_val);
             if (sr.action == NativeSyncAction::PushNative) {
                 rel_set(pol, g_nations[p].pol_id, sr.target_native);
                 g_npc_rels.confirm_native_push(pol, (uint8_t)p, rel_get(pol, g_nations[p].pol_id));
+                if (g_fix_rivals_npc_comm_alerts && p >= 1 && had_native) {
+                    civlogic::NpcAlertKind ak = civlogic::detect_npc_comm_alert(prev_rel, sr.target_native);
+                    if (ak != civlogic::NpcAlertKind::None)
+                        host_send_npc_comm_alert((uint8_t)p, pol, ak, civlogic::kCivCommDialogFileID,
+                                                 civlogic::npc_alert_dialog_id(ak));
+                }
             } else if (sr.action == NativeSyncAction::ReadInit) {
                 g_npcrel_dirty = true;
             } else if (sr.action == NativeSyncAction::ReadBack) {
@@ -3654,6 +3741,12 @@ static void host_sync_native_diplomacy(double now)
                     rivals::grant_influence((uint8_t)p, sr.influence_award,
                                             sr.newly_allied ? "npc alliance" : "npc diplomacy");
                     g_st.inf_diplomacy++;
+                }
+                if (g_fix_rivals_npc_comm_alerts && p >= 1 && had_native) {
+                    civlogic::NpcAlertKind ak = civlogic::detect_npc_comm_alert(prev_rel, native_val);
+                    if (ak != civlogic::NpcAlertKind::None)
+                        host_send_npc_comm_alert((uint8_t)p, pol, ak, civlogic::kCivCommDialogFileID,
+                                                 civlogic::npc_alert_dialog_id(ak));
                 }
             }
         }
@@ -4763,6 +4856,78 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
             do_trade();
         return;
     }
+    if (subkind == kSkNpcCommAlert) {
+        if (!g_fix_rivals_npc_comm_alerts || !is_guest() || from != 0 || !active())
+            return;
+        civlogic::NpcCommAlertMsg alert{};
+        if (!civlogic::read_npc_comm_alert(r, alert))
+            return;
+        uint32_t epoch = game::stage_epoch(modes::kCiv);
+        uint32_t gen = g_away_drain_gen;
+        uint8_t me = my_id();
+        std::string my_key = player_stable_key(me);
+        auto do_alert = [epoch, gen, me, my_key = std::move(my_key), alert]() {
+            if (!g_fix_rivals_npc_comm_alerts || !is_guest() || !active() || game::mode_id() != modes::kCiv ||
+                game::stage_epoch(modes::kCiv) != epoch || gen != g_away_drain_gen)
+                return;
+            if (!C.sess || my_id() != me || (!my_key.empty() && player_stable_key(me) != my_key))
+                return;
+            void* npc_civ = civ_by_pol(alert.npc_pol);
+            if (!npc_civ)
+                return;
+            // Trigger native flashing Civ Comm alert icon when cCommManager and active planet record are ready.
+            if (a_CommMgrGet && o_CreateCivCommEvent && a_GetActivePlanetRec) {
+                void* cm = skg::cdecl_call<void*>(a_CommMgrGet);
+                void* prec = skg::cdecl_call<void*>(a_GetActivePlanetRec);
+                if (cm && prec && skg::readable(prec, 0x188)) {
+                    uint32_t pid = a_GetPlanetID ? thiscall<uint32_t>(a_GetPlanetID, prec) : F<uint32_t>(prec, 0x184);
+                    if (pid != 0)
+                        o_CreateCivCommEvent(cm, npc_civ, npc_civ, pid, alert.file_id, alert.dialog_id, 0u);
+                }
+            }
+            if (C.feed) {
+                const char* col = civ_color_name(npc_civ);
+                int sp = -1;
+                auto cs = civ::vec_of((uint8_t*)npc_civ + civ::kCivCities);
+                if (!cs.empty() && cs[0] && skg::readable(cs[0], civ::kCitySpecialty + 4))
+                    sp = F<int>(cs[0], civ::kCitySpecialty);
+                const char* sp_nm = valid_native_specialty(sp)
+                                        ? i18n::tr(civ_specialty_name(sp), civ_specialty_name_ru(sp))
+                                        : i18n::tr("NPC", "ИИ");
+                char label[96];
+                if (col && col[0])
+                    snprintf(label, sizeof label, "%s %s", col, sp_nm);
+                else
+                    snprintf(label, sizeof label, "%s", sp_nm);
+                char msg[200];
+                auto kind = (civlogic::NpcAlertKind)alert.kind;
+                if (kind == civlogic::NpcAlertKind::WarDeclared)
+                    snprintf(msg, sizeof msg,
+                             i18n::tr("%s nation declared war on you!", "Нация %s объявила вам войну!"), label);
+                else if (kind == civlogic::NpcAlertKind::Peace)
+                    snprintf(msg, sizeof msg,
+                             i18n::tr("%s nation made peace with you", "Нация %s заключила с вами мир"), label);
+                else if (kind == civlogic::NpcAlertKind::Allied)
+                    snprintf(msg, sizeof msg,
+                             i18n::tr("%s nation is now your Ally!", "Нация %s стала вашим союзником!"), label);
+                else if (kind == civlogic::NpcAlertKind::Hostile)
+                    snprintf(msg, sizeof msg,
+                             i18n::tr("%s nation is hostile toward you", "Нация %s враждебно настроена к вам"), label);
+                else
+                    snprintf(msg, sizeof msg,
+                             i18n::tr("Incoming diplomatic message from %s nation",
+                                      "Входящее дипломатическое сообщение от нации %s"),
+                             label);
+                C.feed(msg);
+            }
+        };
+        if (H && H->run_outside_frame)
+            H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
+                                 new std::function<void()>(std::move(do_alert)));
+        else
+            do_alert();
+        return;
+    }
     if (subkind == kSkSwAck) {
         if (!is_guest() || from != 0)
             return;
@@ -5195,6 +5360,10 @@ void init()
         }
     }
     a_CanBuyCity = civ::a_CanBuyCity ? civ::a_CanBuyCity : H->sym("Simulator::cCity::CanBuyCity");
+    a_CommMgrGet = H->sym("Simulator::cCommManager::Get");
+    a_CreateCivCommEvent = H->sym("Simulator::cCommManager::CreateCivCommEvent");
+    a_GetActivePlanetRec = H->sym("Simulator::GetActivePlanetRecord");
+    a_GetPlanetID = H->sym("cPlanetRecord_GetPlanetID");
 
     if (a_GetPlayerCiv)
         H->hook_create(M, (void*)a_GetPlayerCiv, (void*)h_GetPlayerCiv, (void**)&o_GetPlayerCiv);
@@ -5241,6 +5410,8 @@ void init()
         H->hook_create(M, (void*)a_IsAirUnlocked, (void*)h_IsAirUnlocked, (void**)&o_IsAirUnlocked);
     if (a_CanBuyCity)
         H->hook_create(M, (void*)a_CanBuyCity, (void*)h_CanBuyCity, (void**)&o_CanBuyCity);
+    if (a_CreateCivCommEvent)
+        H->hook_create(M, (void*)a_CreateCivCommEvent, (void*)h_CreateCivCommEvent, (void**)&o_CreateCivCommEvent);
 
     savestrip::add_save_hooks(on_save_start, on_save_end);
 

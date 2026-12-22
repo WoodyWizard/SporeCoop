@@ -789,4 +789,231 @@ struct PlannerToastDebounce {
         return PlannerToastEvent::None;
     }
 };
+
+// ---------------- BUG-2043: Spice geyser capture progress & hostile derrick takeover codec ----------------
+constexpr uint16_t kGeyserClaimDurationMs = 5000;
+
+struct GeyserCaptureRow {
+    uint8_t node_idx = 0;
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    uint8_t claiming_active = 0;
+    uint32_t claiming_pol = 0xFFFFFFFFu;
+    uint16_t claiming_veh_id = 0;
+    uint16_t elapsed_ms = 0;
+    uint32_t hostile_pol[3] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    float hostile_prog[3] = {0.0f, 0.0f, 0.0f};
+};
+
+inline float clamp_hostile_progress(float p)
+{
+    if (!std::isfinite(p) || p <= 0.0f)
+        return 0.0f;
+    if (p >= 1.0f)
+        return 1.0f;
+    return p;
+}
+
+inline uint16_t clamp_geyser_elapsed_ms(uint32_t ms)
+{
+    return ms > kGeyserClaimDurationMs ? kGeyserClaimDurationMs : (uint16_t)ms;
+}
+
+inline bool geyser_capture_row_active(const GeyserCaptureRow& row)
+{
+    if (row.claiming_active != 0)
+        return true;
+    for (int k = 0; k < 3; k++)
+        if (clamp_hostile_progress(row.hostile_prog[k]) > 0.0001f)
+            return true;
+    return false;
+}
+
+inline void write_geyser_capture_row(net::Writer& w, const GeyserCaptureRow& row)
+{
+    w.u8(row.node_idx);
+    w.f32(row.x);
+    w.f32(row.y);
+    w.f32(row.z);
+    w.u8(row.claiming_active ? 1u : 0u);
+    w.u32(row.claiming_active ? row.claiming_pol : 0xFFFFFFFFu);
+    w.u16(row.claiming_active ? row.claiming_veh_id : 0u);
+    w.u16(row.claiming_active ? clamp_geyser_elapsed_ms(row.elapsed_ms) : 0u);
+    for (int k = 0; k < 3; k++) {
+        float p = clamp_hostile_progress(row.hostile_prog[k]);
+        w.u32(p > 0.0f ? row.hostile_pol[k] : 0xFFFFFFFFu);
+        w.f32(p);
+    }
+}
+
+inline bool read_geyser_capture_row(net::Reader& r, GeyserCaptureRow& out)
+{
+    out = GeyserCaptureRow{};
+    out.node_idx = r.u8();
+    out.x = r.f32();
+    out.y = r.f32();
+    out.z = r.f32();
+    uint8_t ca = r.u8();
+    out.claiming_active = ca ? 1u : 0u;
+    out.claiming_pol = r.u32();
+    out.claiming_veh_id = r.u16();
+    out.elapsed_ms = clamp_geyser_elapsed_ms(r.u16());
+    for (int k = 0; k < 3; k++) {
+        out.hostile_pol[k] = r.u32();
+        float raw = r.f32();
+        if (!r.ok())
+            return false;
+        out.hostile_prog[k] = clamp_hostile_progress(raw);
+        if (out.hostile_prog[k] <= 0.0f)
+            out.hostile_pol[k] = 0xFFFFFFFFu;
+    }
+    if (!r.ok() || !std::isfinite(out.x) || !std::isfinite(out.y) || !std::isfinite(out.z))
+        return false;
+    if (!out.claiming_active) {
+        out.claiming_pol = 0xFFFFFFFFu;
+        out.claiming_veh_id = 0;
+        out.elapsed_ms = 0;
+    }
+    return true;
+}
+
+// ---------------- BUG-2044: Civ vehicle roster owner filter & order-badge packing ----------------
+// In Civ Together, skip adding right-rail roster tiles for vehicles owned by another player
+// (and on Guest, defer unbound local vehicles with owner == kNoOwner until gv_bind assigns ownership).
+inline bool roster_should_skip_tile(bool is_guest, uint8_t owner, uint8_t my_id)
+{
+    if (owner < kNpc && !owns(owner, my_id))
+        return true;
+    if (is_guest && owner == kNoOwner)
+        return true;
+    return false;
+}
+
+inline uint8_t pack_veh_roster_status(int order_type, bool under_attack)
+{
+    uint8_t ot = (order_type >= 0 && order_type <= 15) ? (uint8_t)order_type : 0u;
+    return (uint8_t)((ot & 0x0Fu) | (under_attack ? 0x10u : 0u));
+}
+
+inline int unpack_veh_roster_order(uint8_t packed) { return (int)(packed & 0x0Fu); }
+
+inline bool unpack_veh_roster_alert(uint8_t packed) { return (packed & 0x10u) != 0u; }
+
+// Exact icon ID lookup matching cCivUI_UpdateVehicleOrderIcon (0x00CE95E0); returns 0 when idle/default.
+inline uint32_t veh_order_icon_id(int order_type, int purpose)
+{
+    switch (order_type) {
+    case 1:
+        if (purpose == 0)
+            return 0x05D68776u;
+        if (purpose == 1)
+            return 0x05D687F1u;
+        if (purpose == 2)
+            return 0x05D68802u;
+        return 0x05D68816u;
+    case 2:
+        return 0x05D68851u;
+    case 3:
+        return 0x05D688BCu;
+    case 4:
+        return 0x05D68BB2u;
+    case 5:
+        return 0x06032276u;
+    case 6:
+        return 0x05D68C7Eu;
+    case 7:
+        return 0x05D68EEDu;
+    case 8:
+        return 0x05D68F22u;
+    case 9:
+    case 10:
+    case 11:
+        return 0x05D68C25u;
+    default:
+        return 0u;
+    }
+}
+
+// ---------------- BUG-2045: Together SW global lock & floating vehicle HP rollover threshold ----------------
+inline bool is_global_sw_type(int sw_type) { return sw_type == 2 || sw_type == 5 || sw_type == 8; }
+
+inline bool veh_hp_rollover_triggered(float prev_hp, float new_hp)
+{
+    return std::isfinite(prev_hp) && std::isfinite(new_hp) && new_hp > 0.0f && (prev_hp - new_hp) > 0.5f;
+}
+
+// ---------------- BUG-2046: Civ Rivals NPC diplomacy comm alerts & Together Guest planet-won transition ----------------
+enum class NpcAlertKind : uint8_t {
+    None = 0,
+    WarDeclared = 1,
+    Peace = 2,
+    Allied = 3,
+    Hostile = 4,
+    Custom = 5,
+};
+
+constexpr uint32_t kCivCommDialogFileID = 0xDBF385BFu;
+
+inline NpcAlertKind detect_npc_comm_alert(float old_rel, float new_rel)
+{
+    if (!std::isfinite(old_rel) || !std::isfinite(new_rel))
+        return NpcAlertKind::None;
+    if (old_rel > -5.0f && new_rel <= -5.0f)
+        return NpcAlertKind::WarDeclared;
+    if (old_rel <= -5.0f && new_rel > -4.0f)
+        return NpcAlertKind::Peace;
+    if (old_rel < 3.0f && new_rel >= 3.0f)
+        return NpcAlertKind::Allied;
+    if (old_rel >= -2.5f && new_rel <= -3.0f && new_rel > -5.0f)
+        return NpcAlertKind::Hostile;
+    return NpcAlertKind::None;
+}
+
+inline uint32_t npc_alert_dialog_id(NpcAlertKind kind)
+{
+    switch (kind) {
+    case NpcAlertKind::WarDeclared:
+        return 0x92C5EBBCu;
+    case NpcAlertKind::Peace:
+        return 0x16952A08u;
+    case NpcAlertKind::Allied:
+        return 0x9C22B3AEu;
+    case NpcAlertKind::Hostile:
+        return 0x1583D650u;
+    default:
+        return 0x1583D650u;
+    }
+}
+
+struct NpcCommAlertMsg {
+    uint32_t npc_pol = 0;
+    uint8_t kind = 0;
+    uint32_t file_id = kCivCommDialogFileID;
+    uint32_t dialog_id = 0;
+};
+
+inline void write_npc_comm_alert(net::Writer& w, const NpcCommAlertMsg& m)
+{
+    w.u32(m.npc_pol);
+    w.u8(m.kind);
+    w.u32(m.file_id);
+    w.u32(m.dialog_id);
+}
+
+inline bool read_npc_comm_alert(net::Reader& r, NpcCommAlertMsg& out)
+{
+    out = NpcCommAlertMsg{};
+    out.npc_pol = r.u32();
+    out.kind = r.u8();
+    out.file_id = r.u32();
+    out.dialog_id = r.u32();
+    if (!r.ok() || !out.npc_pol || out.npc_pol == 0xFFFFFFFFu || out.kind == 0 ||
+        out.kind > (uint8_t)NpcAlertKind::Custom)
+        return false;
+    return true;
+}
+
+inline bool guest_planet_won_transition(bool inited, bool prev_owned, bool cur_owned, bool already_shown)
+{
+    return inited && !prev_owned && cur_owned && !already_shown;
+}
 } // namespace civlogic
