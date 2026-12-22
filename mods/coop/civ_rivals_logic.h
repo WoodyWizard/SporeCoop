@@ -7,10 +7,12 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <map>
 #include <string>
 #include <vector>
 
+#include "i18n.h"
 #include "net/buffer.h"
 #include "rivals_logic.h"
 
@@ -70,6 +72,7 @@ struct BaseCandidate {
     int building_slots = 0; // cCity building layout slot count (+0x43C, stride 0x18)
     bool is_small = false;  // cCity +0x519 (mbSmallCity): true = small city (fewer plots / lower cap)
     bool is_coastal = false; // cCity +0x32C harbor Vec3 non-zero (can build ships, BUG-1690)
+    int8_t native_spec = -1; // cCity +0x540 native specialty (0=Mil, 1=Rel, 2=Eco, -1=unknown; BUG-2031)
 };
 
 // Filters candidates down to the best city-quality tier (!is_small -> is_coastal -> top building_slots tier)
@@ -134,14 +137,17 @@ inline std::vector<BaseCandidate> filter_best_capital_tier(const std::vector<Bas
 
 // Picks a free NPC civilization matching `dist` (Near / Middle / Far) from `host_cap`.
 // When `prefer_large` is true (BUG-1581/BUG-1690), prefers non-small, coastal, larger-slot cities so guests are
-// not stuck in a tiny landlocked city when full-sized coastal cities exist. Returns 0 if no free candidate exists.
+// not stuck in a tiny landlocked city when full-sized coastal cities exist. When `preferred_spec` is 0..2
+// (BUG-2031), uses matching native specialty only as a tiebreaker inside the chosen distance band so specialty
+// never overrides BaseDistance. Returns 0 if no free candidate exists.
 inline uint32_t select_base_nation(const Vec3& host_cap, const std::vector<BaseCandidate>& candidates,
                                    rivals::BaseDistance dist, const std::vector<uint32_t>& already_taken = {},
-                                   bool prefer_large = true)
+                                   bool prefer_large = true, int preferred_spec = -1)
 {
     struct Ranked {
         uint32_t pol_id;
         float d;
+        int8_t native_spec;
     };
     std::vector<BaseCandidate> filtered = filter_best_capital_tier(candidates, already_taken, prefer_large);
     if (filtered.empty())
@@ -149,7 +155,7 @@ inline uint32_t select_base_nation(const Vec3& host_cap, const std::vector<BaseC
     std::vector<Ranked> pool;
     pool.reserve(filtered.size());
     for (const auto& c : filtered)
-        pool.push_back({c.pol_id, dist3(host_cap, c.cap_pos)});
+        pool.push_back({c.pol_id, dist3(host_cap, c.cap_pos), c.native_spec});
     std::sort(pool.begin(), pool.end(), [](const Ranked& a, const Ranked& b) {
         if (std::fabs(a.d - b.d) > 1e-3f)
             return a.d < b.d;
@@ -162,6 +168,26 @@ inline uint32_t select_base_nation(const Vec3& host_cap, const std::vector<BaseC
         idx = pool.size() - 1;
     else
         idx = pool.size() / 2;
+    if (preferred_spec >= 0 && preferred_spec <= 2 && pool[idx].native_spec != preferred_spec && pool.size() > 1) {
+        float span = std::max(0.0f, pool.back().d - pool.front().d);
+        float band = std::max(40.0f, span * 0.15f);
+        float target_d = pool[idx].d;
+        size_t best_idx = idx;
+        float best_diff = band + 1.0f;
+        for (size_t i = 0; i < pool.size(); i++) {
+            if (pool[i].native_spec != preferred_spec)
+                continue;
+            float diff = std::fabs(pool[i].d - target_d);
+            if (diff <= band && (diff < best_diff - 1e-3f ||
+                                 (std::fabs(diff - best_diff) <= 1e-3f &&
+                                  ((dist == rivals::BaseDistance::Far && pool[i].d > pool[best_idx].d) ||
+                                   (dist == rivals::BaseDistance::Near && pool[i].d < pool[best_idx].d))))) {
+                best_diff = diff;
+                best_idx = i;
+            }
+        }
+        idx = best_idx;
+    }
     return pool[idx].pol_id;
 }
 
@@ -171,6 +197,7 @@ struct SavedNation {
     Vec3 cap_pos{};
     int8_t cap_specialty = -1;
     bool starting_specialty_picked = false; // GD-37: one-time starting specialty pick persisted across rejoin/reload
+    bool spec_pick_locked = false;          // BUG-2031: persisted lock once starting specialty window closes
 };
 
 struct NationMemory {
@@ -179,20 +206,31 @@ struct NationMemory {
     void clear() { by_key.clear(); }
 
     void remember(const std::string& key, uint32_t pol_id, const Vec3& cap_pos, int8_t cap_specialty,
-                  bool spec_picked = false)
+                  bool spec_picked = false, bool spec_locked = false)
     {
         if (key.empty() || !pol_id)
             return;
         bool picked = spec_picked;
-        if (auto it = by_key.find(key); it != by_key.end() && it->second.starting_specialty_picked)
-            picked = true;
-        by_key[key] = {pol_id, cap_pos, cap_specialty, picked};
+        bool locked = spec_locked || spec_picked;
+        if (auto it = by_key.find(key); it != by_key.end()) {
+            if (it->second.starting_specialty_picked)
+                picked = true;
+            if (it->second.spec_pick_locked)
+                locked = true;
+        }
+        by_key[key] = {pol_id, cap_pos, cap_specialty, picked, locked};
     }
 
     bool specialty_picked(const std::string& key) const
     {
         auto it = by_key.find(key);
         return it != by_key.end() && it->second.starting_specialty_picked;
+    }
+
+    bool specialty_locked(const std::string& key) const
+    {
+        auto it = by_key.find(key);
+        return it != by_key.end() && (it->second.spec_pick_locked || it->second.starting_specialty_picked);
     }
 
     bool has(const std::string& key) const { return !key.empty() && by_key.count(key) != 0; }
@@ -880,18 +918,34 @@ inline float starting_rival_wealth(float npc_wealth, float host_wealth, bool rec
 inline std::string format_rival_takeover_notice(const std::string& player_name, const char* color_name,
                                                 int native_spec, bool reclaimed)
 {
-    if (reclaimed)
-        return player_name + " reclaimed their rival nation";
-    const char* spec = (native_spec == 0) ? "Military" : (native_spec == 1) ? "Religious" : (native_spec == 2) ? "Economic" : "";
+    char buf[256];
+    if (reclaimed) {
+        snprintf(buf, sizeof buf, i18n::tr("%s reclaimed their rival nation"), player_name.c_str());
+        return buf;
+    }
+    const char* spec_raw =
+        (native_spec == 0) ? "Military" : (native_spec == 1) ? "Religious" : (native_spec == 2) ? "Economic" : "";
     bool has_col = color_name && color_name[0] != '\0';
-    bool has_spec = spec[0] != '\0';
-    if (has_col && has_spec)
-        return player_name + " took command of the " + color_name + " " + spec + " nation";
-    if (has_spec)
-        return player_name + " took command of a " + spec + " rival nation";
-    if (has_col)
-        return player_name + " took command of the " + color_name + " rival nation";
-    return player_name + " took command of a rival nation";
+    bool has_spec = spec_raw[0] != '\0';
+    const char* col = has_col ? i18n::tr(color_name) : "";
+    const char* spec = has_spec ? i18n::tr(spec_raw) : "";
+    if (has_col && has_spec) {
+        snprintf(buf, sizeof buf, i18n::tr("%s took command of the %s %s rival nation"),
+                 player_name.c_str(), col, spec);
+        return buf;
+    }
+    if (has_spec) {
+        snprintf(buf, sizeof buf, i18n::tr("%s took command of a %s rival nation"),
+                 player_name.c_str(), spec);
+        return buf;
+    }
+    if (has_col) {
+        snprintf(buf, sizeof buf, i18n::tr("%s took command of a %s rival nation"),
+                 player_name.c_str(), col);
+        return buf;
+    }
+    snprintf(buf, sizeof buf, i18n::tr("%s took command of a rival nation"), player_name.c_str());
+    return buf;
 }
 
 // ---------------- R1 / R2: Nation assignment table ----------------
@@ -970,6 +1024,8 @@ struct PlayerNation {
     float wealth = 0.0f;
     bool assigned = false;
     int8_t cap_specialty = -1; // native cCity specialty (+0x540): 0=Mil, 1=Rel, 2=Eco, -1=unknown
+    bool can_pick_spec = true;     // BUG-2031: authoritative Host flag for starting specialty picker availability
+    bool has_can_pick_spec = false; // true when decoded from SK_ASSIGN tail 0x50 or set by Host
 };
 
 inline bool is_global_superweapon(int sw_type)
@@ -1040,6 +1096,25 @@ inline bool city_capture_blocked(uint8_t attacker_pid, uint8_t defender_pid, boo
     if (attacker_pid < kMaxPlayers && defender_pid < kMaxPlayers && attacker_pid != defender_pid)
         return !at_war;
     return false;
+}
+
+// BUG-2033: CanBuyCity gate in Civ Rivals: blocks buying any player capital, offline reserved capital,
+// or non-War rival city.
+inline bool can_buy_city_blocked(int buyer_pid, int owner_pid, bool at_war, bool is_capital, bool is_reserved)
+{
+    if (is_capital || is_reserved)
+        return true;
+    if (buyer_pid >= 0 && buyer_pid < kMaxPlayers && owner_pid >= 0 && owner_pid < kMaxPlayers &&
+        buyer_pid != owner_pid)
+        return !at_war;
+    return false;
+}
+
+// BUG-2033: Trade route requests and TradeDelivery influence between rival players are blocked while at War.
+inline bool war_blocks_trade_route(int trader_pid, int city_pid, bool at_war)
+{
+    return trader_pid >= 0 && trader_pid < kMaxPlayers && city_pid >= 0 && city_pid < kMaxPlayers &&
+           trader_pid != city_pid && at_war;
 }
 
 // Superweapon targeting gate (GD-36):
@@ -1805,13 +1880,22 @@ inline std::array<PlayerNation, kMaxPlayers> mask_assign_for_peer(
 
 // ---------------- Wire payloads inside MSG_RIVALS_FACTION (Stage::Civ) ----------------
 // SK_ASSIGN (1): u8 count, count * {u8 pid, u32 pol_id, f32 cap_x, f32 cap_y, f32 cap_z, f32 wealth},
-// followed by optional count * u8 cap_specialty (0=Mil, 1=Rel, 2=Eco, 0xFF=unknown; BUG-1563).
+// followed by optional count * u8 cap_specialty (0=Mil, 1=Rel, 2=Eco, 0xFF=unknown; BUG-1563),
+// followed by optional 2-byte tail {0x50, u8 can_pick_spec_mask} (BUG-2031; backward compatible).
 inline void write_assign(net::Writer& w, const std::array<PlayerNation, kMaxPlayers>& nations)
 {
     uint8_t n = 0;
-    for (int i = 0; i < kMaxPlayers; i++)
-        if (nations[i].assigned)
-            n++;
+    bool write_pick_mask = false;
+    uint8_t pick_mask = 0;
+    for (int i = 0; i < kMaxPlayers; i++) {
+        if (!nations[i].assigned)
+            continue;
+        n++;
+        if (nations[i].has_can_pick_spec || !nations[i].can_pick_spec)
+            write_pick_mask = true;
+        if (nations[i].can_pick_spec)
+            pick_mask |= (uint8_t)(1u << i);
+    }
     w.u8(n);
     for (int i = 0; i < kMaxPlayers; i++) {
         if (!nations[i].assigned)
@@ -1827,6 +1911,10 @@ inline void write_assign(net::Writer& w, const std::array<PlayerNation, kMaxPlay
         if (!nations[i].assigned)
             continue;
         w.u8(valid_native_specialty(nations[i].cap_specialty) ? (uint8_t)nations[i].cap_specialty : 0xFFu);
+    }
+    if (write_pick_mask) {
+        w.u8(0x50u);
+        w.u8(pick_mask);
     }
 }
 
@@ -1846,7 +1934,7 @@ inline bool read_assign(net::Reader& r, std::array<PlayerNation, kMaxPlayers>& o
         if (!r.ok() || pid >= kMaxPlayers || !pol || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
             !std::isfinite(wealth))
             return false;
-        tmp[pid] = {pid, pol, {x, y, z}, wealth, true, -1};
+        tmp[pid] = {pid, pol, {x, y, z}, wealth, true, -1, true, false};
         order[i] = pid;
     }
     if (r.left() >= n) {
@@ -1855,6 +1943,18 @@ inline bool read_assign(net::Reader& r, std::array<PlayerNation, kMaxPlayers>& o
             if (!r.ok())
                 return false;
             tmp[order[i]].cap_specialty = sp <= (uint8_t)kCitySpecEconomic ? (int8_t)sp : (int8_t)-1;
+        }
+    }
+    if (r.left() >= 2) {
+        uint8_t tag = r.u8();
+        uint8_t mask = r.u8();
+        if (r.ok() && tag == 0x50u) {
+            for (int i = 0; i < kMaxPlayers; i++) {
+                if (!tmp[i].assigned)
+                    continue;
+                tmp[i].can_pick_spec = (mask & (1u << i)) != 0;
+                tmp[i].has_can_pick_spec = true;
+            }
         }
     }
     out = tmp;
@@ -2215,14 +2315,17 @@ inline bool city_catchup_stalled(int founded, size_t have, size_t host_total, do
     return founded >= 0 && (size_t)founded >= host_total && have < host_total && short_elapsed_s >= 15.0;
 }
 
-// Persisted store codec for NationMemory (world record "civ.rivals_nations" v1, BUG-1581 / GD-37)
-// Backward-compatible optional 5-byte tail (0x53 + u32 bitmask) persists starting_specialty_picked flags.
+// Persisted store codec for NationMemory (world record "civ.rivals_nations" v1, BUG-1581 / GD-37 / BUG-2031)
+// Backward-compatible optional 5-byte tails:
+//   0x53 + u32 bitmask: starting_specialty_picked flags (GD-37)
+//   0x4C + u32 bitmask: spec_pick_locked flags (BUG-2031)
 inline void write_saved_nations(net::Writer& w, const NationMemory& mem)
 {
     uint8_t n = (uint8_t)std::min<size_t>(mem.by_key.size(), 32);
     w.u8(n);
     uint8_t written = 0;
     uint32_t spec_picked_mask = 0;
+    uint32_t spec_locked_mask = 0;
     for (const auto& [k, sv] : mem.by_key) {
         if (written >= n)
             break;
@@ -2234,11 +2337,17 @@ inline void write_saved_nations(net::Writer& w, const NationMemory& mem)
         w.u8(valid_native_specialty(sv.cap_specialty) ? (uint8_t)sv.cap_specialty : 0xFFu);
         if (sv.starting_specialty_picked)
             spec_picked_mask |= (1u << written);
+        if (sv.spec_pick_locked || sv.starting_specialty_picked)
+            spec_locked_mask |= (1u << written);
         written++;
     }
     if (spec_picked_mask != 0) {
         w.u8(0x53u);
         w.u32(spec_picked_mask);
+    }
+    if (spec_locked_mask != 0) {
+        w.u8(0x4Cu);
+        w.u32(spec_locked_mask);
     }
 }
 
@@ -2256,19 +2365,26 @@ inline bool read_saved_nations(net::Reader& r, NationMemory& out)
         if (!r.ok() || k.empty() || !pol || !finite_vec3(pos))
             return false;
         int8_t sp8 = sp <= (uint8_t)kCitySpecEconomic ? (int8_t)sp : (int8_t)-1;
-        tmp.by_key[k] = {pol, pos, sp8, false};
+        tmp.by_key[k] = {pol, pos, sp8, false, false};
     }
-    if (r.left() >= 5) {
+    while (r.left() >= 5) {
         uint8_t tag = r.u8();
         uint32_t mask = r.u32();
-        if (r.ok() && tag == 0x53u) {
+        if (!r.ok())
+            break;
+        if (tag == 0x53u || tag == 0x4Cu) {
             uint8_t idx = 0;
             for (auto& [k, sv] : tmp.by_key) {
                 (void)k;
-                if (idx < 32 && (mask & (1u << idx)))
-                    sv.starting_specialty_picked = true;
+                if (idx < 32 && (mask & (1u << idx))) {
+                    if (tag == 0x53u)
+                        sv.starting_specialty_picked = true;
+                    sv.spec_pick_locked = true;
+                }
                 idx++;
             }
+        } else {
+            break;
         }
     }
     out = std::move(tmp);

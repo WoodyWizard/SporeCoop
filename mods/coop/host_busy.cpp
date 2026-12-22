@@ -20,6 +20,7 @@
 #include "coop_state.h"
 #include "busy_model.h"
 #include "civ.h"
+#include "civ_logic.h"
 #include "host_busy.h"
 #include "i18n.h"
 #include "net/manifest.h"
@@ -65,6 +66,9 @@ COOP_FIX("core.host_busy_resume_guard", "BUG-1605", g_resume_guard_fix,
 static bool g_space_planner_fix = true;
 COOP_FIX("space.busy_planner", "BUG-1636", g_space_planner_fix,
          "space: host Colony Planner, Sporepedia, and UI modals do not freeze Space guests");
+static bool g_rivals_start_barrier_fix = true;
+COOP_FIX("civ.rivals_start_barrier", "BUG-2031", g_rivals_start_barrier_fix,
+         "civ: pause host briefly on Civ Rivals start while connected guests are still loading the planet");
 static uint32_t g_long_waits_told, g_underflows_prevented;
 static uint32_t g_normal_timeout_ms; // the session's own timeout (read once)
 
@@ -80,6 +84,14 @@ static Hold g_hold = Hold::None;
 static double g_hold_since; // (coop.status: how long this game waits)
 static bool g_civ_planner_holding = false; // GD-03 (BUG-1817): Host or Guest actively paused for Civ City Planner
 static busy_model::RivalsPlannerBudget g_rivals_planner_budget; // GD-03: 60 s max hold / 30 s cooldown in Civ Rivals
+static civlogic::PlannerToastDebounce g_planner_toast_debounce; // BUG-2033: debounce <1.5 s City Planner pause toasts
+static bool g_hold_was_planner = false;
+// BUG-2031: Civ Rivals match-start barrier on Host while connected lobby Guests load the world (capped at 35 s).
+static constexpr double kRivalsBarrierMaxSecs = 35.0;
+static bool g_rivals_barrier_holding = false;
+static uint32_t g_rivals_barrier_epoch = 0;
+static bool g_rivals_barrier_done = false;
+static double g_rivals_barrier_since = 0.0;
 // BUG-1879: Guest -> Host pre-editor long-wait hint (wire-compatible reuse of MSG_HOST_BUSY).
 static constexpr double kGuestLongMax = 600.0;
 static std::map<uint8_t, double> g_guest_long; // host: peer id -> timestamp when guest signaled Editor/Loading
@@ -200,15 +212,104 @@ static void send_to(uint8_t id, const busy_model::Msg& m)
     g_sent++;
 }
 
+static bool civ_stage_settled()
+{
+    // BUG-2031: GameCiv_Update (0x00CFE2C0) holds its own Pause(0x4BF38A7) while GameCiv+0xB4 != 10 and
+    // calls Resume(0x4BF38A7) on editor return; wait until +0xB4 == 10 so our refcount is never eaten.
+    static uintptr_t game_civ_get = H->sym("SporeCoop::GameCiv_Get");
+    void* gc = game_civ_get ? skg::cdecl_call<void*>(game_civ_get) : nullptr;
+    return gc && skg::readable(gc, 0xB8) && skg::field<int>(gc, 0xB4) == 10;
+}
+
+static void rivals_barrier_release(const char* why)
+{
+    if (!g_rivals_barrier_holding)
+        return;
+    if (void* tm = time_manager()) {
+        static uintptr_t resume = H->sym("Simulator::cGameTimeManager::Resume");
+        static uintptr_t get_cnt = H->sym("Simulator::cGameTimeManager::GetPauseCount");
+        if (resume) {
+            int cnt = (g_resume_guard_fix && get_cnt) ? skg::thiscall<int>(get_cnt, tm, kWaitReason) : 1;
+            if (cnt > 0)
+                skg::thiscall<int>(resume, tm, kWaitReason);
+            else {
+                g_underflows_prevented++;
+                LOG("host busy: Civ Rivals barrier skipped Resume(0x%08X) with pause count %d (BUG-2031)", kWaitReason,
+                    cnt);
+            }
+        }
+    }
+    g_rivals_barrier_holding = false;
+    LOG("host busy: Civ Rivals match-start barrier released (%s, BUG-2031)", why);
+}
+
+static void host_rivals_barrier_tick(double now)
+{
+    bool in_civ_rivals = g_rivals_start_barrier_fix && g_sess.role() == net::Role::Host && g_sess.connected() &&
+                         game::mode_id() == modes::kCiv && !game::leaving_stage() &&
+                         rivals::active_in_mode(modes::kCiv);
+    if (!in_civ_rivals) {
+        rivals_barrier_release("left Civ Rivals");
+        if (game::mode_id() != modes::kCiv || !g_sess.connected()) {
+            g_rivals_barrier_epoch = 0;
+            g_rivals_barrier_done = false;
+        }
+        return;
+    }
+    uint32_t ep = game::stage_epoch(modes::kCiv);
+    if (ep != g_rivals_barrier_epoch) {
+        rivals_barrier_release("new Civ epoch");
+        g_rivals_barrier_epoch = ep;
+        g_rivals_barrier_done = false;
+        g_rivals_barrier_since = now;
+    }
+    if (g_rivals_barrier_done)
+        return;
+    int guests = 0;
+    bool all_in_civ = true;
+    for (const auto& p : g_sess.players()) {
+        if (p.id == 0)
+            continue;
+        guests++;
+        auto it = g_remotes.find(p.id);
+        bool ready = it != g_remotes.end() && !it->second.buf.empty() &&
+                     it->second.buf.latest().mode == modes::kCiv && !it->second.load_wait &&
+                     !it->second.needs_world && !world::share_in_flight(p.id);
+        if (!ready)
+            all_in_civ = false;
+    }
+    if (guests == 0 || all_in_civ) {
+        rivals_barrier_release(guests == 0 ? "no guests" : "all guests in Civ");
+        g_rivals_barrier_done = true;
+        return;
+    }
+    if (now - g_rivals_barrier_since >= kRivalsBarrierMaxSecs) {
+        rivals_barrier_release("35 s cap reached");
+        g_rivals_barrier_done = true;
+        return;
+    }
+    if (!g_rivals_barrier_holding && civ_stage_settled()) {
+        static uintptr_t pause = H->sym("Simulator::cGameTimeManager::Pause");
+        if (void* tm = time_manager(); tm && pause) {
+            skg::thiscall<int>(pause, tm, kWaitReason);
+            g_rivals_barrier_holding = true;
+            feed(i18n::tr("Waiting for players to load into Civilization..."));
+            LOG("host busy: Civ Rivals match-start barrier paused host while guests load (epoch=%u, BUG-2031)", ep);
+        }
+    }
+}
+
 // host, every frame (also without guests: a guest that joins gets the state as it is)
 static void host_tick(double now)
 {
     if (!g_host_busy_fix || g_sess.role() != net::Role::Host) {
+        rivals_barrier_release("not host");
         if (g_ann_session)
             g_ann.reset();
         g_ann_session = false;
         return;
     }
+    host_rivals_barrier_tick(now);
     g_ann_session = true;
     g_host_now = busy_model::classify(reading(now));
     // GD-03 (BUG-1817): track whether Host's Civ City Planner is actively holding gameplay
@@ -364,6 +465,8 @@ static void guest_tick(double now)
     if (!guest || !g_host_busy_fix) {
         if (g_hold != Hold::None)
             hold(false, -1, guest ? "core.host_busy off" : "the session ended");
+        g_planner_toast_debounce.reset();
+        g_hold_was_planner = false;
         if (g_view.heard || g_view.taken)
             g_view.reset();
         g_edge = {};
@@ -417,11 +520,13 @@ static void guest_tick(double now)
     std::string host = g_sess.name_of(0);
     if (want && g_hold == Hold::None) {
         if (hold(true, stage, civ_planner_wait ? "host city planner" : busy_model::state_name(e.to))) {
-            if (civ_planner_wait)
-                feed(host + i18n::tr(" opened City Planner: your game waits until ",
-                                     " открыл Планировщик города: ваша игра ждёт, пока ") +
-                     host + i18n::tr(" closes it", " его не закроет"));
-            else {
+            if (civ_planner_wait) {
+                // BUG-2033: keep synchronous pause protection immediately, debounce pause/resume feed toasts (~1.5 s).
+                g_hold_was_planner = true;
+                g_planner_toast_debounce.step(true, now);
+            } else {
+                g_hold_was_planner = false;
+                g_planner_toast_debounce.reset();
                 char b[256];
                 if (e.to == busy_model::State::Paused)
                     snprintf(b, sizeof b, i18n::tr("%s paused the game: yours waits until %s goes on"), host.c_str(),
@@ -431,11 +536,31 @@ static void guest_tick(double now)
                 feed(b);
             }
         }
+    } else if (want && g_hold != Hold::None) {
+        if (civ_planner_wait) {
+            g_hold_was_planner = true;
+            if (g_planner_toast_debounce.step(true, now) == civlogic::PlannerToastEvent::ShowPause)
+                feed(host + i18n::tr(" opened City Planner: your game waits until ",
+                                     " открыл Планировщик города: ваша игра ждёт, пока ") +
+                     host + i18n::tr(" closes it", " его не закроет"));
+        } else if (g_hold_was_planner) {
+            g_planner_toast_debounce.reset();
+            g_hold_was_planner = false;
+        }
     } else if (!want && g_hold != Hold::None) {
+        bool was_planner = g_hold_was_planner;
+        g_hold_was_planner = false;
         hold(false, stage, busy_model::state_name(e.to));
-        if (e.to == busy_model::State::None ||
-            (g_mode == modes::kCiv && g_view.heard && g_view.last.state == busy_model::State::None))
-            feed(host + i18n::tr(" (host) goes on: so does your game"));
+        bool resume_ok = e.to == busy_model::State::None ||
+                         (g_mode == modes::kCiv && g_view.heard && g_view.last.state == busy_model::State::None);
+        if (was_planner) {
+            if (g_planner_toast_debounce.step(false, now, resume_ok) == civlogic::PlannerToastEvent::ShowResume)
+                feed(host + i18n::tr(" (host) goes on: so does your game"));
+        } else {
+            g_planner_toast_debounce.reset();
+            if (resume_ok)
+                feed(host + i18n::tr(" (host) goes on: so does your game"));
+        }
     }
 }
 
@@ -594,6 +719,11 @@ SESSION_STATE(
     [] {
         if (coop_core::g_hold != coop_core::Hold::None)
             coop_core::hold(false, -1, "session end");
+        coop_core::rivals_barrier_release("session end");
+        coop_core::g_rivals_barrier_epoch = 0;
+        coop_core::g_rivals_barrier_done = false;
+        coop_core::g_planner_toast_debounce.reset();
+        coop_core::g_hold_was_planner = false;
         coop_core::g_view.reset();
         coop_core::g_ann.reset();
         coop_core::g_edge = {};
@@ -607,6 +737,6 @@ SESSION_STATE(
     },
     []() -> size_t {
         return (coop_core::g_view.heard ? 1 : 0) + (coop_core::g_hold != coop_core::Hold::None ? 1 : 0) +
-               (coop_core::g_civ_planner_holding ? 1 : 0) + coop_core::g_guest_long.size() +
-               (coop_core::g_guest_editor_wait_sent ? 1 : 0);
+               (coop_core::g_rivals_barrier_holding ? 1 : 0) + (coop_core::g_civ_planner_holding ? 1 : 0) +
+               coop_core::g_guest_long.size() + (coop_core::g_guest_editor_wait_sent ? 1 : 0);
     });

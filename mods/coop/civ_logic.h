@@ -87,11 +87,12 @@ inline bool owns(uint8_t owner, uint8_t player) { return owner == player; }
 
 // BUG-0493 / BUG-0478: a removal waits while the city planner moves the vehicle or a cinematic plays
 inline bool hold_removal(bool planner_moves, bool movie) { return planner_moves || movie; }
-// a mirror the host's complete cycle did not name: its vehicle is removed only while it is the object bound and not
-// dead (BUG-0951); what the planner or a cinematic holds waits
+// a mirror the host's complete cycle did not name: its vehicle is removed while it is the object bound
+// (BUG-0951, BUG-2032: kVDead==1 vehicles must still pass to kill_local so Vehicle_Remove unlinks civ+0xB0/+0xD4);
+// what the planner or a cinematic holds waits
 enum class Unseen : uint8_t { Remove, Defer };
 inline Unseen unseen_mirror(bool alive, bool dead, bool held) { return alive && !dead && held ? Unseen::Defer : Unseen::Remove; }
-inline bool kill_unseen(bool alive, bool dead) { return alive && !dead; }
+inline bool kill_unseen(bool alive, bool /*dead*/) { return alive; }
 // BUG-1416 (audit CIV-1): a mirror a guest's save took out of a civilization's vehicle lists goes back at the save's
 // end only when that civilization is still listed and the vehicle is still in the game's list as the same object (its
 // serial): a host snapshot between the save's start and end may have removed it (freed a moment later)
@@ -151,9 +152,10 @@ inline bool any_player_cityless(const std::vector<uint8_t>& players, const std::
     }
     return false;
 }
-// the waiting removals, once a frame: one the game removed first (not in its list, dead) is dropped, a held one waits
+// the waiting removals, once a frame: one the game removed first (not listed) is dropped, a held live one waits;
+// BUG-2032: a vehicle marked kVDead==1 still listed in the game must still reach kill_local (Vehicle_Remove)
 inline bool pump_waits(bool listed, bool dead, bool held) { return listed && !dead && held; }
-inline bool pump_kills(bool listed, bool dead) { return listed && !dead; }
+inline bool pump_kills(bool listed, bool /*dead*/) { return listed; }
 // BUG-0151: while the host is away (its main menu) a guest's vehicles run their own AI and its orders go to its game
 inline bool local_play(bool fix, bool guest, bool host_away) { return fix && guest && host_away; }
 // BUG-1478 (CIV-5, civ.local_play_gate): the guest hooks that hand the player civilization's income, the NPC growth and
@@ -745,4 +747,46 @@ inline float alarm_speed_multiplier(uint8_t veh_owner, uint8_t city_owner, int p
         return 1.25f;
     return 1.5f;
 }
+
+// ---------------- BUG-2033: City Planner pause/resume toast debounce ----------------
+// Keeps synchronous pause protection intact while suppressing pause/resume toast spam for brief (<1.5 s) peeks.
+enum class PlannerToastEvent : uint8_t { None = 0, ShowPause = 1, ShowResume = 2 };
+
+struct PlannerToastDebounce {
+    static constexpr double kGraceSecs = 1.5;
+    bool holding = false;
+    bool shown = false;
+    double started_at = 0.0;
+
+    void reset()
+    {
+        holding = false;
+        shown = false;
+        started_at = 0.0;
+    }
+
+    PlannerToastEvent step(bool planner_holding, double now, bool emit_resume_allowed = true)
+    {
+        if (planner_holding) {
+            if (!holding) {
+                holding = true;
+                shown = false;
+                started_at = now;
+                return PlannerToastEvent::None;
+            }
+            if (!shown && now - started_at >= kGraceSecs) {
+                shown = true;
+                return PlannerToastEvent::ShowPause;
+            }
+            return PlannerToastEvent::None;
+        }
+        if (holding) {
+            bool was_shown = shown;
+            reset();
+            if (was_shown && emit_resume_allowed)
+                return PlannerToastEvent::ShowResume;
+        }
+        return PlannerToastEvent::None;
+    }
+};
 } // namespace civlogic

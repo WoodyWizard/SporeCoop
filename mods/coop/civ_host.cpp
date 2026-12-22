@@ -904,9 +904,12 @@ static void refund_build(uint8_t from, float paid, const char* why)
         g_n.build_refunds++;
         g_build_refunded += back;
     }
-    char t[200];
-    snprintf(t, sizeof t, "the host's game could not build your building (%s)%s", why && *why ? why : "refused",
-             back > 0 ? (own ? ": its price is back in your money" : ": its price is back in the shared money") : "");
+    char t[256];
+    snprintf(t, sizeof t, i18n::tr("the host's game could not build your building (%s)%s"),
+             why && *why ? i18n::tr(why) : i18n::tr("refused"),
+             back > 0 ? (own ? i18n::tr(": its price is back in your money")
+                             : i18n::tr(": its price is back in the shared money"))
+                      : "");
     net::Writer nw;
     nw.str8(t);
     C.sess->send_reliable_to(from, net::MSG_NOTICE, nw);
@@ -1880,8 +1883,21 @@ void host_command(uint8_t from, net::Reader& r)
         void* pc = riv ? civ_rivals::civ_of_player(from) : player_civ();
         bool on = kind == 6 ? g_fix_buy_city && o_CityBuy : g_fix_away_capture;
         if (!r.ok() || !on || !city || !pc || pol_of(city) == pol_of(pc) || !std::isfinite(wire_price) ||
-            wire_price < 0 || type < 0 || type > 2 || (riv && civ_rivals::block_capture(city, pol_of(pc)))) {
+            wire_price < 0 || type < 0 || type > 2) {
             snprintf(why, sizeof why, " (city %u: %s)", (unsigned)ci, !city ? "not in the host's game" : "refused");
+            return reject();
+        }
+        if (riv && civ_rivals::block_capture(city, pol_of(pc))) {
+            if (kind == 6 && C.sess) {
+                net::Writer nw;
+                bool is_cap = civ_rivals::is_player_capital(city) || civ_rivals::is_reserved_city(city);
+                nw.str8(is_cap ? i18n::tr("Rival capitals cannot be bought out")
+                               : i18n::tr("Cannot buy out a rival city without War",
+                                          "Нельзя выкупить город соперника без войны"));
+                C.sess->send_reliable_to(from, net::MSG_NOTICE, nw);
+                g_n.city_buys_refused++;
+            }
+            snprintf(why, sizeof why, " (city %u: blocked by Civ Rivals)", (unsigned)ci);
             return reject();
         }
         // BUG-1723: CMD_CAPTURE is strictly restricted to an active Host-away handover window or a city whose
@@ -1901,7 +1917,7 @@ void host_command(uint8_t from, net::Reader& r)
         if (kind == 6) {
             if (!a_CanBuyCity || !a_GetBuyPrice || !thiscall<bool>(a_CanBuyCity, city, pol_of(pc))) {
                 net::Writer nw;
-                nw.str8("the city was not bought: not enough money or no trade route in the host's game");
+                nw.str8(i18n::tr("the city was not bought: not enough money or no trade route in the host's game"));
                 C.sess->send_reliable_to(from, net::MSG_NOTICE, nw);
                 g_n.city_buys_refused++;
                 snprintf(why, sizeof why, " (city %u: CanBuyCity false on host)", (unsigned)ci);
@@ -1910,7 +1926,7 @@ void host_command(uint8_t from, net::Reader& r)
             real_price = thiscall<float>(a_GetBuyPrice, city, pol_of(pc));
             if (!std::isfinite(real_price) || real_price <= 0.0f) {
                 net::Writer nw;
-                nw.str8("the city was not bought: not enough money or no trade route in the host's game");
+                nw.str8(i18n::tr("the city was not bought: not enough money or no trade route in the host's game"));
                 C.sess->send_reliable_to(from, net::MSG_NOTICE, nw);
                 g_n.city_buys_refused++;
                 snprintf(why, sizeof why, " (city %u: invalid GetBuyPrice %.1f)", (unsigned)ci, real_price);
@@ -1923,7 +1939,7 @@ void host_command(uint8_t from, net::Reader& r)
                 civ_rivals::host_mark_assign_dirty();
             if (kind == 6 && C.sess) {
                 net::Writer nw;
-                nw.str8("the city was not bought: the host has that city open in the planner");
+                nw.str8(i18n::tr("the city was not bought: the host has that city open in the planner"));
                 C.sess->send_reliable_to(from, net::MSG_NOTICE, nw);
                 g_n.city_buys_refused++;
             }
@@ -1967,7 +1983,7 @@ void host_command(uint8_t from, net::Reader& r)
         }
         if (refused) {
             net::Writer nw;
-            nw.str8("the city was not bought: not enough money or no trade route in the host's game");
+            nw.str8(i18n::tr("the city was not bought: not enough money or no trade route in the host's game"));
             C.sess->send_reliable_to(from, net::MSG_NOTICE, nw);
             g_n.city_buys_refused++;
             return reject();

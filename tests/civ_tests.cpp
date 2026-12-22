@@ -86,13 +86,16 @@ static void test_holds()
 {
     printf("holds\n");
     CHECK(hold_removal(true, false) && hold_removal(false, true) && !hold_removal(false, false));
-    // BUG-0951: a dead mirror, or another vehicle at its address (not alive by the serial), is never removed by us
+    // BUG-0951 / BUG-2032: another vehicle at the same address (not alive by serial) is never removed, while a
+    // still-bound/listed vehicle marked kVDead==1 MUST still reach kill_local so Vehicle_Remove unlinks civ+0xB0/+0xD4
     CHECK(unseen_mirror(true, false, false) == Unseen::Remove && kill_unseen(true, false));
     CHECK(unseen_mirror(true, false, true) == Unseen::Defer);
     CHECK(unseen_mirror(false, false, true) == Unseen::Remove && !kill_unseen(false, false));
-    CHECK(unseen_mirror(true, true, true) == Unseen::Remove && !kill_unseen(true, true));
-    // the waiting removals: the game removed it first (not listed, dead): dropped without a call
-    CHECK(pump_waits(true, false, true) && !pump_kills(false, false) && !pump_kills(true, true));
+    CHECK(unseen_mirror(false, true, false) == Unseen::Remove && !kill_unseen(false, true));
+    CHECK(unseen_mirror(true, true, true) == Unseen::Remove && kill_unseen(true, true));
+    // the waiting removals: not listed is dropped; dead-but-still-listed is not deferred and still passed to kill_local
+    CHECK(pump_waits(true, false, true) && !pump_kills(false, false) && !pump_kills(false, true));
+    CHECK(pump_kills(true, true));
     CHECK(!pump_waits(false, false, true) && !pump_waits(true, true, true));
     CHECK(!pump_waits(true, false, false) && pump_kills(true, false));
     // BUG-1416 (CIV-1): a mirror taken out for a save goes back only while its civilization and the same vehicle live
@@ -1033,6 +1036,99 @@ int main()
         CHECK(alarm_speed_multiplier(0, 0, 1, true) == 1.25f);     // Defending owner's religious vehicle: +25%
         CHECK(alarm_speed_multiplier(1, 0, 0, true) == 1.5f);      // Teammate rushing to help: +50%
         CHECK(alarm_speed_multiplier(0, kShared, 0, true) == 1.5f); // Shared capital: +50%
+    }
+    {
+        // BUG-2031: BaseDistance::Far multi-site selection + within-band specialty tiebreaker,
+        // SavedNation spec_pick_locked persistence, and SK_ASSIGN can_pick_spec backward compatibility.
+        using namespace civ_rivals_logic;
+        Vec3 host_cap{0.0f, 0.0f, 500.0f};
+        std::vector<BaseCandidate> multi = {
+            // Near large coastal Military (matches preferred_spec=0, but near!)
+            {0x101u, {50.0f, 0.0f, 497.0f}, 1, 10, false, true, kCitySpecMilitary},
+            // Mid large coastal Economic
+            {0x102u, {350.0f, 0.0f, 350.0f}, 1, 10, false, true, kCitySpecEconomic},
+            // Far large coastal Religious (dist ~980 m)
+            {0x103u, {120.0f, 0.0f, -485.0f}, 1, 10, false, true, kCitySpecReligious},
+            // Far large coastal Military inside Far distance band (dist ~965 m)
+            {0x104u, {160.0f, 0.0f, -470.0f}, 1, 10, false, true, kCitySpecMilitary},
+            // Very far tiny landlocked city (dist ~1000 m, must NOT beat large coastal tier)
+            {0x105u, {0.0f, 0.0f, -500.0f}, 1, 5, true, false, kCitySpecMilitary},
+        };
+        // Without preferred_spec: picks farthest large coastal (0x103), not tiny landlocked 0x105
+        CHECK(select_base_nation(host_cap, multi, rivals::BaseDistance::Far, {}, true, -1) == 0x103u);
+        // With preferred_spec=Military: breaks tie inside Far band to 0x104, never pulled to near 0x101
+        CHECK(select_base_nation(host_cap, multi, rivals::BaseDistance::Far, {}, true, kCitySpecMilitary) == 0x104u);
+        // With preferred_spec=Economic (only exists at mid distance, outside Far band): stays at far 0x103!
+        CHECK(select_base_nation(host_cap, multi, rivals::BaseDistance::Far, {}, true, kCitySpecEconomic) == 0x103u);
+        // With only one Far site (no matching spec in band), specialty NEVER pulls Far back to Near
+        std::vector<BaseCandidate> no_far_match = {multi[0], multi[1], multi[2]};
+        CHECK(select_base_nation(host_cap, no_far_match, rivals::BaseDistance::Far, {}, true, kCitySpecMilitary) == 0x103u);
+
+        // SavedNation.spec_pick_locked sticky persistence & store codec roundtrip
+        NationMemory mem;
+        mem.remember("k-guest", 0x222u, {10.f, 20.f, 30.f}, kCitySpecMilitary, false, true);
+        CHECK(!mem.specialty_picked("k-guest"));
+        CHECK(mem.specialty_locked("k-guest"));
+        // Subsequent remember with spec_locked=false keeps sticky lock
+        mem.remember("k-guest", 0x222u, {10.f, 20.f, 30.f}, kCitySpecMilitary, false, false);
+        CHECK(mem.specialty_locked("k-guest"));
+        net::Writer sw;
+        write_saved_nations(sw, mem);
+        net::Reader sr(sw.data.data(), sw.data.size());
+        NationMemory mem_out;
+        CHECK(read_saved_nations(sr, mem_out));
+        CHECK(!mem_out.specialty_picked("k-guest") && mem_out.specialty_locked("k-guest"));
+
+        // SK_ASSIGN can_pick_spec (0x50 tail) roundtrip & legacy backward compatibility
+        std::array<PlayerNation, kMaxPlayers> na{};
+        na[0] = {0, 0x10u, {1.f, 2.f, 3.f}, 3000.f, true, kCitySpecMilitary, true, true};
+        na[1] = {1, 0x20u, {4.f, 5.f, 6.f}, 3000.f, true, kCitySpecEconomic, false, true};
+        net::Writer aw;
+        write_assign(aw, na);
+        net::Reader ar(aw.data.data(), aw.data.size());
+        std::array<PlayerNation, kMaxPlayers> na_out{};
+        CHECK(read_assign(ar, na_out));
+        CHECK(na_out[0].has_can_pick_spec && na_out[0].can_pick_spec);
+        CHECK(na_out[1].has_can_pick_spec && !na_out[1].can_pick_spec);
+        // Legacy SK_ASSIGN without 0x50 tail still decodes cleanly with default can_pick_spec=true
+        net::Reader ar_old(aw.data.data(), aw.data.size() - 2);
+        std::array<PlayerNation, kMaxPlayers> na_old{};
+        CHECK(read_assign(ar_old, na_old));
+        CHECK(!na_old[1].has_can_pick_spec && na_old[1].can_pick_spec);
+
+        // Takeover notice formatting in English
+        i18n::set_lang(i18n::Lang::En);
+        CHECK(format_rival_takeover_notice("P1", "Red", kCitySpecMilitary, false) ==
+              "P1 took command of the Red Military rival nation");
+        CHECK(format_rival_takeover_notice("P1", "Blue", kCitySpecEconomic, true) ==
+              "P1 reclaimed their rival nation");
+
+        // BUG-2033: War trade-route gating & CanBuyCity blocking
+        CHECK(war_blocks_trade_route(0, 1, true));
+        CHECK(!war_blocks_trade_route(0, 1, false));
+        CHECK(!war_blocks_trade_route(0, 0, true));
+        CHECK(!war_blocks_trade_route(0, -1, true));  // NPC city not blocked by player-war check
+        CHECK(can_buy_city_blocked(0, 1, true, true, false));   // rival capital blocked even at War
+        CHECK(can_buy_city_blocked(0, -1, false, false, true)); // offline reserved capital blocked
+        CHECK(can_buy_city_blocked(0, 1, false, false, false)); // Neutral/Allied rival city blocked
+        CHECK(!can_buy_city_blocked(0, 1, true, false, false)); // War non-capital rival city allowed
+        CHECK(!can_buy_city_blocked(0, -1, false, false, false)); // ordinary NPC city allowed
+
+        // BUG-2033: PlannerToastDebounce suppresses <1.5 s peeks, emits both pause & resume for >=1.5 s holds
+        civlogic::PlannerToastDebounce db;
+        CHECK(db.step(true, 10.0) == civlogic::PlannerToastEvent::None);
+        CHECK(db.step(true, 11.0) == civlogic::PlannerToastEvent::None);
+        CHECK(db.step(false, 11.4, true) == civlogic::PlannerToastEvent::None); // <1.5 s peek: no resume toast
+        CHECK(db.step(true, 20.0) == civlogic::PlannerToastEvent::None);
+        CHECK(db.step(true, 21.4) == civlogic::PlannerToastEvent::None);
+        CHECK(db.step(true, 21.5) == civlogic::PlannerToastEvent::ShowPause);
+        CHECK(db.step(true, 22.0) == civlogic::PlannerToastEvent::None);
+        CHECK(db.step(false, 22.5, true) == civlogic::PlannerToastEvent::ShowResume);
+        CHECK(db.step(false, 22.6, true) == civlogic::PlannerToastEvent::None);
+        // Suppressed resume when transitioning away from planner into non-None state
+        CHECK(db.step(true, 30.0) == civlogic::PlannerToastEvent::None);
+        CHECK(db.step(true, 32.0) == civlogic::PlannerToastEvent::ShowPause);
+        CHECK(db.step(false, 33.0, false) == civlogic::PlannerToastEvent::None);
     }
     printf(g_fail ? "civ_tests: %d FAILED\n" : "civ_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;

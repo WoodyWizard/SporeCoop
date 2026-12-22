@@ -132,6 +132,34 @@ static bool civ_has_sw_tool(void* civ, int sw_type)
     return b[sw_type] != nullptr;
 }
 
+// BUG-2032: Read Guest's active cViewer camera world position (App::IGameModeManager::Get -> vt+0x58 -> +0x30..+0x38)
+// so screen-flashing superweapon FX (SW 1/2/5/8) on distant foreign cities can be culled before whiteout flashes.
+static bool guest_camera_pos(net::Vec3& out)
+{
+    static uintptr_t a_mm = H ? H->sym("App::IGameModeManager::Get") : 0;
+    if (!a_mm)
+        return false;
+    void* mm = skg::cdecl_call<void*>(a_mm);
+    if (!mm || !skg::readable(mm, 4))
+        return false;
+    void* viewer = vcall<void*>(mm, 0x58 / 4);
+    if (!viewer || !skg::readable((const uint8_t*)viewer + 0x30, 12))
+        return false;
+    float x = F<float>(viewer, 0x30), y = F<float>(viewer, 0x34), z = F<float>(viewer, 0x38);
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || (x * x + y * y + z * z) < 1.0f)
+        return false;
+    out = {x, y, z};
+    return true;
+}
+
+static bool sw_fx_far_from_camera(bool have_cam, const net::Vec3& cam, const net::Vec3& target)
+{
+    if (!have_cam)
+        return false;
+    float dot = cam.x * target.x + cam.y * target.y + cam.z * target.z;
+    return dot <= 0.0f || net::dist(cam, target) > 550.0f;
+}
+
 void guest_sw_fx(net::Reader& r)
 {
     uint8_t ci = r.u8(), sw_type = r.u8();
@@ -143,50 +171,91 @@ void guest_sw_fx(net::Reader& r)
     void* city = ci < g_host_cities.size() ? g_host_cities[ci] : nullptr;
     if (!city || !city_listed(city) || !skg::readable(city, kCityCiv + 4))
         return;
-    void* civ = F<void*>(city, kCityCiv);
-    if (!civ)
+    // BUG-2032: Defer superweapon FX replay outside Present() with LiveRef + epoch validation, and cull
+    // screen-flashing superweapon FX (SW 1/2/5/8) on distant cities that do not belong to Guest's nation.
+    game::LiveRef city_ref = game::live_ref(city, 0x018C43E8u);
+    if (!city_ref)
         return;
-    civ_rivals::SwToolsBorrow borrow(civ);
-    if (!civ_has_sw_tool(civ, (int)sw_type))
-        return;
-    g_guest_sw_fx_until = H->time_seconds() + 15.0; // BUG-1726: cover delayed detonation/healing/conversion/debuff window
-    callguard::Hold fx_hold(g_in_guest_sw_fx);
-    callguard::Hold fire_hold(g_in_guest_fire);
-    if (sw_type == 2 || sw_type == 5 || sw_type == 8) {
-        // Global superweapons: fire the visual tool at each foreign city directly so no local capture/money/diplo runs
-        if (!a_FireTool || !a_ToolMgrGet || !a_CivGetSwTool)
+    uint32_t epoch = game::stage_epoch(modes::kCiv);
+    std::array<float, 3> pta{pt[0], pt[1], pt[2]};
+    auto do_fx = [city_ref, epoch, sw_type, pta]() {
+        if (!is_guest() || local_play() || game::mode_id() != modes::kCiv ||
+            game::stage_epoch(modes::kCiv) != epoch)
             return;
-        void* mgr = skg::cdecl_call<void*>(a_ToolMgrGet);
-        void* tool = thiscall<void*>(a_CivGetSwTool, civ, (int)sw_type);
-        if (!mgr || !tool)
+        void* live_city = game::live(city_ref);
+        if (!live_city || !city_listed(live_city) || !skg::readable(live_city, kCityCiv + 4))
             return;
-        uint32_t src_pol = pol_of(city);
-        for (void* fc : all_cities()) {
-            if (!fc || fc == city || pol_of(fc) == src_pol)
-                continue;
-            // GD-36: skip exempt player capitals & non-War rival cities in global superweapon visual FX replay.
-            if (civ_rivals::is_city_sw_fx_protected(fc, src_pol))
-                continue;
-            net::Vec3 fp = city_pos(fc);
-            float aim[3] = {fp.x, fp.y, fp.z};
-            thiscall<int>(a_FireTool, mgr, tool, (uint8_t*)city + 0x120, (const float*)aim, -1, 0,
-                          (uint8_t*)fc + 0x120, 0);
+        void* civ = F<void*>(live_city, kCityCiv);
+        if (!civ)
+            return;
+        civ_rivals::SwToolsBorrow borrow(civ);
+        if (!civ_has_sw_tool(civ, (int)sw_type))
+            return;
+        void* my_pc = player_civ();
+        uint32_t my_pol = my_pc ? pol_of(my_pc) : 0u;
+        net::Vec3 cam{};
+        bool have_cam = guest_camera_pos(cam);
+        if (sw_type == 1) {
+            net::Vec3 tgt{pta[0], pta[1], pta[2]};
+            bool hits_my_nation = false;
+            if (my_pol) {
+                for (void* c : all_cities()) {
+                    if (c && pol_of(c) == my_pol && net::dist(city_pos(c), tgt) <= 140.0f) {
+                        hits_my_nation = true;
+                        break;
+                    }
+                }
+            }
+            if (!hits_my_nation && sw_fx_far_from_camera(have_cam, cam, tgt))
+                return;
         }
-    } else if (sw_type == 1) {
-        // BUG-1726: Gadget Bomb (SW 1) inside a_LaunchTargetedSW (0x00BDC412) runs an unhooked planet-wide
-        // ApplyRelationship(other_pol, launcher_pol, 0x05776D99, 1.0f) loop. Fire its visual tool directly instead.
-        if (!a_FireTool || !a_ToolMgrGet || !a_CivGetSwTool)
-            return;
-        void* mgr = skg::cdecl_call<void*>(a_ToolMgrGet);
-        void* tool = thiscall<void*>(a_CivGetSwTool, civ, (int)sw_type);
-        if (!mgr || !tool)
-            return;
-        void* hall = skg::readable(city, 0x324) ? F<void*>(city, 0x320) : nullptr;
-        void* owner_sp = hall ? (uint8_t*)hall + kVSpatial : (uint8_t*)city + 0x120;
-        thiscall<int>(a_FireTool, mgr, tool, owner_sp, (const float*)pt, -1, 0, (void*)nullptr, 1);
-    } else if (a_LaunchTargetedSW) {
-        thiscall<void>(a_LaunchTargetedSW, city, (int)sw_type, (const float*)pt);
-    }
+        g_guest_sw_fx_until = H->time_seconds() + 15.0; // BUG-1726: cover delayed detonation/healing/conversion/debuff window
+        callguard::Hold fx_hold(g_in_guest_sw_fx);
+        callguard::Hold fire_hold(g_in_guest_fire);
+        if (sw_type == 2 || sw_type == 5 || sw_type == 8) {
+            // Global superweapons: fire the visual tool at each foreign city directly so no local capture/money/diplo runs
+            if (!a_FireTool || !a_ToolMgrGet || !a_CivGetSwTool)
+                return;
+            void* mgr = skg::cdecl_call<void*>(a_ToolMgrGet);
+            void* tool = thiscall<void*>(a_CivGetSwTool, civ, (int)sw_type);
+            if (!mgr || !tool)
+                return;
+            uint32_t src_pol = pol_of(live_city);
+            for (void* fc : all_cities()) {
+                if (!fc || fc == live_city || pol_of(fc) == src_pol)
+                    continue;
+                // GD-36: skip exempt player capitals & non-War rival cities in global superweapon visual FX replay.
+                if (civ_rivals::is_city_sw_fx_protected(fc, src_pol))
+                    continue;
+                net::Vec3 fp = city_pos(fc);
+                // BUG-2032: cull distant foreign-city whiteout flashes outside Guest's camera view.
+                if ((!my_pol || pol_of(fc) != my_pol) && sw_fx_far_from_camera(have_cam, cam, fp))
+                    continue;
+                float aim[3] = {fp.x, fp.y, fp.z};
+                thiscall<int>(a_FireTool, mgr, tool, (uint8_t*)live_city + 0x120, (const float*)aim, -1, 0,
+                              (uint8_t*)fc + 0x120, 0);
+            }
+        } else if (sw_type == 1) {
+            // BUG-1726: Gadget Bomb (SW 1) inside a_LaunchTargetedSW (0x00BDC412) runs an unhooked planet-wide
+            // ApplyRelationship(other_pol, launcher_pol, 0x05776D99, 1.0f) loop. Fire its visual tool directly instead.
+            if (!a_FireTool || !a_ToolMgrGet || !a_CivGetSwTool)
+                return;
+            void* mgr = skg::cdecl_call<void*>(a_ToolMgrGet);
+            void* tool = thiscall<void*>(a_CivGetSwTool, civ, (int)sw_type);
+            if (!mgr || !tool)
+                return;
+            void* hall = skg::readable(live_city, 0x324) ? F<void*>(live_city, 0x320) : nullptr;
+            void* owner_sp = hall ? (uint8_t*)hall + kVSpatial : (uint8_t*)live_city + 0x120;
+            thiscall<int>(a_FireTool, mgr, tool, owner_sp, (const float*)pta.data(), -1, 0, (void*)nullptr, 1);
+        } else if (a_LaunchTargetedSW) {
+            thiscall<void>(a_LaunchTargetedSW, live_city, (int)sw_type, (const float*)pta.data());
+        }
+    };
+    if (H && H->run_outside_frame)
+        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
+                             new std::function<void()>(std::move(do_fx)));
+    else
+        do_fx();
 }
 
 uint32_t pos_key(const net::Vec3& p)
@@ -907,10 +976,10 @@ int SK_THISCALL h_VTakeDamage(void* s, float d, uint32_t pol, int t, const void*
 {
     if (cosmetic_hit(a))
         return 0;
-    // BUG-1664 / BUG-1726: replayed superweapon visual FX on Guest must never deal local damage, healing, or debuffs
-    if (is_guest() && game::mode_id() == modes::kCiv && !local_play() && !g_applying &&
-        (t == 0xC || t == 0xD || g_in_guest_sw_fx ||
-         (H && guest_sw_fx_recent(H->time_seconds()) && (d < 0.0f || !a || t != 0))))
+    // BUG-1664 / BUG-1726 / BUG-2032: On Guest in Civ while synced to Host (!local_play()), Host is strictly
+    // authoritative for all vehicle HP and death; drop all non-g_applying Guest vehicle damage (including
+    // att==nullptr AoE/splash and replayed SW FX) so Guest never locally kills vehicles into ghost wrecks.
+    if (is_guest() && game::mode_id() == modes::kCiv && !local_play() && !g_applying)
         return 0;
     if (is_host() && active()) {
         HvRef v = hv_find((uint8_t*)s - kVCombatant);

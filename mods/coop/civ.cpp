@@ -6,6 +6,11 @@
 #include "civ_rivals.h"
 #include "designs.h"
 #include "i18n.h"
+
+namespace civ_rivals {
+bool my_air_unlocked();
+void notify_buy_city_blocked(void* city);
+} // namespace civ_rivals
 #include "party_difficulty.h"
 #include "civ_wallet.h"
 #include "own_world.h"
@@ -974,6 +979,12 @@ static int SK_THISCALL h_UIMessage(void* self, void* win, const uint8_t* msg)
                     C.feed(i18n::tr("This city belongs to ") + C.sess->name_of(owner) +
                            i18n::tr(" (owner can transfer it in F9)", " (владелец может передать его в F9)"));
                 }
+                return 1;
+            }
+            // BUG-2032: Locally gate Air vehicle purchases in Civ Rivals before 4 cities.
+            if (loco == 2 && civ_rivals::active() && !civ_rivals::my_air_unlocked()) {
+                if (C.feed)
+                    C.feed(i18n::tr("Air vehicles unlock at 4 cities"));
                 return 1;
             }
             if (loco >= 0 && is_guest() && host_index_of_city(city) >= 0) {
@@ -2538,8 +2549,14 @@ COOP_FIX("civ.buy_city", "BUG-0877", g_fix_buy_city,
 CityBuy_t o_CityBuy;
 static void SK_THISCALL h_CityBuy(void* city, uint32_t pol, float price)
 {
-    if (is_host() && game::mode_id() == modes::kCiv && civ_rivals::block_capture(city, pol))
-        return; // BUG-1549 R7: cannot buy a player's capital or non-war rival city
+    if (game::mode_id() == modes::kCiv && civ_rivals::active() && civ_rivals::block_capture(city, pol)) {
+        // BUG-1549 R7 / BUG-2033: cannot buy a player's capital or non-war rival city (do not null civ+0x440 here
+        // because FinishBuyCity 0xBF0693 dereferences it on return; civ_rivals::h_CivCommAction clears +0x440 earlier).
+        void* my_pc = player_civ();
+        if (my_pc && pol == pol_of(my_pc))
+            civ_rivals::notify_buy_city_blocked(city);
+        return;
+    }
     void* pc = g_fix_buy_city && game::mode_id() == modes::kCiv && !g_applying ? player_civ() : nullptr;
     if (pc && pol == pol_of(pc) &&
         civlogic::guest_holds(g_local_play_gate_fix, is_guest(), game::mode_id() == modes::kCiv,
@@ -3378,7 +3395,7 @@ static void sw_fire_for(uint8_t from, void* pc, int type, const float* pos)
     (fired ? g_sw_paid_own : g_sw_short_own)++;
     if (!fired && C.sess) {
         net::Writer nw;
-        nw.str8("superweapon: not fired (not enough money of your own, or it cannot fire now)");
+        nw.str8(i18n::tr("superweapon: not fired (not enough money of your own, or it cannot fire now)"));
         C.sess->send_reliable_to(from, net::MSG_NOTICE, nw);
     }
 }
@@ -3394,7 +3411,7 @@ void host_superweapon_request(uint8_t from, net::Reader& r)
         if (civ_rivals::block_superweapon(from, type, pos)) {
             if (C.sess) {
                 net::Writer nw;
-                nw.str8("superweapon blocked: rival capitals are inviolable");
+                nw.str8(i18n::tr("superweapon blocked: rival capitals are inviolable"));
                 C.sess->send_reliable_to(from, net::MSG_NOTICE, nw);
             }
             return;
@@ -3411,7 +3428,8 @@ void host_superweapon_request(uint8_t from, net::Reader& r)
                 civ_rivals::record_sw_refused_funds();
                 if (C.sess) {
                     char msg[128];
-                    snprintf(msg, sizeof msg, "superweapon refused: need %.0f Sporebucks (have %.0f)", cost, before);
+                    snprintf(msg, sizeof msg, i18n::tr("superweapon refused: need %.0f Sporebucks (have %.0f)"), cost,
+                             before);
                     net::Writer nw;
                     nw.str8(msg);
                     C.sess->send_reliable_to(from, net::MSG_NOTICE, nw);
@@ -3427,7 +3445,7 @@ void host_superweapon_request(uint8_t from, net::Reader& r)
             if (!fired) {
                 if (C.sess) {
                     net::Writer nw;
-                    nw.str8("superweapon: not fired (locked or cooling down)");
+                    nw.str8(i18n::tr("superweapon: not fired (locked or cooling down)"));
                     C.sess->send_reliable_to(from, net::MSG_NOTICE, nw);
                 }
                 return;
@@ -3481,7 +3499,7 @@ void host_superweapon_request(uint8_t from, net::Reader& r)
     else { // tell the sender its request was not taken
         g_n.sw_refused++;
         net::Writer nw;
-        nw.str8("superweapon: another vote is running, ask again when it is over");
+        nw.str8(i18n::tr("superweapon: another vote is running, ask again when it is over"));
         C.sess->send_reliable_to(from, net::MSG_NOTICE, nw);
     }
 }
@@ -3826,10 +3844,15 @@ static void guest_turrets(net::Reader& r)
                         int& state = F<int>(t, 0x588 + 0x34);
                         float& cur_hp = F<float>(t, 0x588 + 0x38);
                         bool want_ruin = hruin[i] != 0;
-                        if (want_ruin && state != 2 && a_CombatantDamage) {
+                        if (want_ruin && state != 2 && (o_TTakeDamage || a_CombatantDamage)) {
                             callguard::Hold applying(g_applying);
-                            thiscall<int>(a_CombatantDamage, (uint8_t*)t + 0x588, cur_hp + 10.f, 0xFFFFFFFFu, 0,
-                                          (const float*)zero, (void*)nullptr);
+                            // BUG-2032: Call cTurret::TakeDamage (o_TTakeDamage) rather than base CombatantDamage
+                            // so ruined turrets play their ruin/smoke/explosion visuals on Guest.
+                            if (o_TTakeDamage)
+                                o_TTakeDamage((uint8_t*)t + 0x588, cur_hp + 10.f, 0xFFFFFFFFu, 0, zero, nullptr);
+                            else
+                                thiscall<int>(a_CombatantDamage, (uint8_t*)t + 0x588, cur_hp + 10.f, 0xFFFFFFFFu, 0,
+                                              (const float*)zero, (void*)nullptr);
                         } else if (!want_ruin && state == 2) {
                             callguard::Hold applying(g_applying);
                             vcall<void>((uint8_t*)t + 0x588, 0x2C / 4, 0);
@@ -4200,7 +4223,7 @@ void tick(double now)
                    (unsigned)c.from, wrong_world ? "world changed" : "expired", now - c.at);
             if (!wrong_world && C.sess && expired_notified.insert(c.from).second) {
                 net::Writer nw;
-                nw.str8("your queued action expired while host was away");
+                nw.str8(i18n::tr("your queued action expired while host was away"));
                 C.sess->send_reliable_to(c.from, net::MSG_NOTICE, nw);
             }
         });
@@ -4865,9 +4888,12 @@ static void together_refund_build(uint8_t from, float paid, const char* why)
         g_n.build_refunds++;
         g_build_refunded += back;
     }
-    char t[200];
-    snprintf(t, sizeof t, "the host's game could not build your building (%s)%s", why && *why ? why : "refused",
-             back > 0.f ? (own ? ": its price is back in your money" : ": its price is back in the shared money") : "");
+    char t[256];
+    snprintf(t, sizeof t, i18n::tr("the host's game could not build your building (%s)%s"),
+             why && *why ? i18n::tr(why) : i18n::tr("refused"),
+             back > 0.f ? (own ? i18n::tr(": its price is back in your money")
+                               : i18n::tr(": its price is back in the shared money"))
+                        : "");
     net::Writer nw;
     nw.str8(t);
     C.sess->send_reliable_to(from, net::MSG_NOTICE, nw);
@@ -5106,8 +5132,8 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
             if (pc && max_refund > 0.5f)
                 o_AddMoney(pc, max_refund, 0);
             if (C.sess) {
-                char notice[128];
-                snprintf(notice, sizeof notice, "planner: not enough Sporebucks (need %.0f, have %.0f)",
+                char notice[160];
+                snprintf(notice, sizeof notice, i18n::tr("planner: not enough Sporebucks (need %.0f, have %.0f)"),
                          planned_delta, cur_w);
                 net::Writer nw;
                 nw.str8(notice);
@@ -5218,8 +5244,8 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
                 if (void* pc = civ_rivals::civ_of_player(from); pc && max_refund > 0.5f)
                     o_AddMoney(pc, max_refund, 0);
                 if (C.sess) {
-                    char notice[128];
-                    snprintf(notice, sizeof notice, "planner: not enough Sporebucks (need %.0f)", delta);
+                    char notice[160];
+                    snprintf(notice, sizeof notice, i18n::tr("planner: not enough Sporebucks (need %.0f)"), delta);
                     net::Writer nw;
                     nw.str8(notice);
                     C.sess->send_reliable_to(from, net::MSG_NOTICE, nw);

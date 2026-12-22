@@ -36,6 +36,9 @@
 namespace civ {
 extern void* g_buy_capture_city;
 } // namespace civ
+namespace coop_core {
+uint32_t peer_mode(uint8_t id);
+} // namespace coop_core
 
 namespace civ_rivals {
 
@@ -151,6 +154,8 @@ static uintptr_t a_CivSetHiredTarget = 0;
 static uintptr_t a_CivRequestTrade = 0;
 static uintptr_t a_CityRemoveTradeByPol = 0;
 static uintptr_t a_CityCaptureFromTalk = 0;
+static uintptr_t a_IsAirUnlocked = 0;
+static uintptr_t a_CanBuyCity = 0;
 
 constexpr uint32_t kRelDelta = 0x530CF07; // raw delta relationship event (wsync.cpp)
 constexpr uintptr_t kCivWealth = 0x98;
@@ -184,6 +189,8 @@ using PickAttackTarget_t = void(SK_THISCALL*)(void*, int);
 using PickNemesis_t = void(SK_THISCALL*)(void*);
 using CivCommAction_t = void(SK_CDECL*)(const uint32_t*, void*, void*);
 using CivRequestTrade_t = void(SK_THISCALL*)(void*, void*);
+using IsAirUnlocked_t = bool(SK_THISCALL*)(void*);
+using CanBuyCity_t = bool(SK_THISCALL*)(void*, uint32_t);
 
 static GetPlayerCiv_t o_GetPlayerCiv = nullptr;
 static GetPlayerPol_t o_GetPlayerPol = nullptr;
@@ -207,6 +214,8 @@ static PickAttackTarget_t o_PickAttackTarget = nullptr;
 static PickNemesis_t o_PickNemesis = nullptr;
 static CivCommAction_t o_CivCommAction = nullptr;
 static CivRequestTrade_t o_CivRequestTrade = nullptr;
+static IsAirUnlocked_t o_IsAirUnlocked = nullptr;
+static CanBuyCity_t o_CanBuyCity = nullptr;
 static bool g_civ_dtor_hook_tried = false;
 static uint32_t g_guest_unlock_sig[3] = {0, 0, 0};
 static size_t g_guest_unlock_cities = 0;
@@ -356,8 +365,22 @@ static double g_last_gift_pair_at[kMaxPlayers][kMaxPlayers] = {
 static double g_last_allied_trade_inf_at[kMaxPlayers] = {-100.0, -100.0, -100.0, -100.0}; // BUG-1781 (CIV-05)
 static double g_last_trade_delivery_inf_at[kMaxPlayers] = {-100.0, -100.0, -100.0, -100.0}; // GD-38: TradeDelivery cap
 static bool g_spec_picked_once[kMaxPlayers] = {}; // GD-37: one-time starting specialty pick per Civ match
+static bool g_spec_pick_locked[kMaxPlayers] = {}; // BUG-2031: authoritative lock persisted across rejoin/reload
 static double g_takeover_at[kMaxPlayers] = {-1.0, -1.0, -1.0, -1.0}; // GD-37: nation assignment timestamp
 static int g_extra_spec_vehs[kMaxPlayers] = {}; // GD-37: extra specialty vehicles spawned after takeover
+static std::map<std::string, double> g_key_takeover_at; // BUG-2031: preserve original takeover time across rejoin
+static std::map<std::string, int> g_key_extra_vehs;     // BUG-2031: preserve extra spec veh count across rejoin
+struct PendingTakeoverNotice {
+    std::string name;
+    uint32_t pol = 0;
+    int spec = -1;
+    bool reclaimed = false;
+    bool pending = false;
+};
+static PendingTakeoverNotice g_pending_takeover[kMaxPlayers]; // BUG-2031: defer takeover notice until guest enters kCiv
+static std::map<std::pair<uint32_t, uint32_t>, std::array<uint32_t, 3>> g_saved_air_designs; // BUG-2032: cleared NPC air keys
+static double g_last_sw_cap_notice = -100.0;   // BUG-2033: throttle superweapon capital protection toast
+static double g_last_buy_block_notice = -100.0; // BUG-2033: throttle invalid buyout toast
 static bool g_in_global_sw_launch = false; // GD-36: suppress 0x05776D99 auto-war during Tier-3 global superweapon
 CALL_GUARD("civ_rivals.global_sw", g_in_global_sw_launch);
 static double g_last_together_comm_notice = -100.0;                                       // BUG-1781 (CIV-06)
@@ -661,7 +684,51 @@ static bool civ_air_unlocked(void* civ)
 {
     if (!civ || !skg::readable(civ, kCivLevel + 4))
         return false;
-    return civ_air_unlocked_level(F<int>(civ, kCivLevel));
+    // BUG-2032: require both civ level >= 3 and >= 4 live cities so 1-3 city nations never unlock Air early.
+    return civ_air_unlocked_level(F<int>(civ, kCivLevel)) &&
+           civ::vec_of((uint8_t*)civ + civ::kCivCities).size() >= 4;
+}
+
+bool my_air_unlocked()
+{
+    void* mc = active() ? my_civ() : civ::player_civ();
+    return mc && civ_air_unlocked(mc);
+}
+
+// BUG-2032: Save and clear any pre-existing non-zero NPC Air design keys while !civ_air_unlocked(civ),
+// restoring them automatically once the nation reaches 4+ cities (civ+0x298 >= 3).
+static void enforce_civ_air_designs(void* civ)
+{
+    if (!civ || g_in_save || !civ::a_DesignKey || !a_CivSetDesign)
+        return;
+    uint32_t pol = civ::pol_of(civ);
+    if (!pol || pol == 0xFFFFFFFFu)
+        return;
+    static constexpr uint32_t kAirDesignIds[3] = {0x8F963DCBu, 0x1F2A25B6u, 0x2A5147A9u};
+    bool air_ok = civ_air_unlocked(civ);
+    if (!air_ok) {
+        static const uint32_t kZeroKey[3] = {0, 0, 0};
+        for (uint32_t did : kAirDesignIds) {
+            uint32_t* cur = thiscall<uint32_t*>(civ::a_DesignKey, civ, (int)did);
+            if (cur && skg::readable(cur, 12) && (cur[0] || cur[1] || cur[2])) {
+                auto mk = std::make_pair(pol, did);
+                if (!g_saved_air_designs.count(mk))
+                    g_saved_air_designs[mk] = {cur[0], cur[1], cur[2]};
+                thiscall<void>(a_CivSetDesign, civ, did, kZeroKey);
+            }
+        }
+    } else {
+        for (uint32_t did : kAirDesignIds) {
+            auto mk = std::make_pair(pol, did);
+            auto it = g_saved_air_designs.find(mk);
+            if (it == g_saved_air_designs.end())
+                continue;
+            uint32_t* cur = thiscall<uint32_t*>(civ::a_DesignKey, civ, (int)did);
+            if (!cur || (!cur[0] && !cur[1] && !cur[2]))
+                thiscall<void>(a_CivSetDesign, civ, did, it->second.data());
+            g_saved_air_designs.erase(it);
+        }
+    }
 }
 
 static void* cplayer_ptr()
@@ -689,6 +756,7 @@ static void ensure_civ_vehicle_designs(void* civ, uint8_t pid, int specialty)
 {
     if (!civ || !valid_native_specialty(specialty) || !civ::a_DesignKey || !civ::a_DesignId || !a_CivSetDesign)
         return;
+    enforce_civ_air_designs(civ); // BUG-2032: clear pre-existing NPC air keys before 4 cities, restore at 4+
     bool air_ok = civ_air_unlocked(civ); // BUG-1688: never pre-populate Air vehicle design before 4 cities
     for (int loco = 0; loco <= 2; loco++) {
         if (loco == 2 && !air_ok)
@@ -801,6 +869,7 @@ static void host_sync_guest_designs(double now)
         void* gc = civ_by_pol(g_nations[pid].pol_id);
         if (!gc)
             continue;
+        enforce_civ_air_designs(gc);
         bool air_ok = civ_air_unlocked(gc);
         for (uint32_t did : species::design_ids(pid)) {
             if (!air_ok && is_air_vehicle_design(did))
@@ -966,6 +1035,7 @@ static void guest_sync_own_species_and_designs(void* my_civ, uint32_t my_pol, do
         void* gc = (pid == me) ? my_civ : civ_by_pol(g_nations[pid].pol_id);
         if (!gc)
             continue;
+        enforce_civ_air_designs(gc);
         std::set<uint32_t> dids = base_dids;
         for (uint32_t d : species::design_ids(pid))
             if (d)
@@ -1052,6 +1122,23 @@ static void save_guest_designs_strip(bool start)
             memcpy(slot, rec.orig, 12);
         } else if (!start && slot[0] == rec.orig[0] && slot[1] == rec.orig[1]) {
             memcpy(slot, rec.applied, 12);
+        }
+    }
+    // BUG-2032: Temporarily restore cleared NPC air keys during save so savegames stay intact, then re-zero on end.
+    if (!g_saved_air_designs.empty() && civ::a_DesignKey) {
+        for (const auto& [pk, orig] : g_saved_air_designs) {
+            void* gc = civ_by_pol(pk.first);
+            if (!gc)
+                continue;
+            uint32_t* slot = thiscall<uint32_t*>(civ::a_DesignKey, gc, (int)pk.second);
+            if (!slot || !skg::readable(slot, 12))
+                continue;
+            if (start && !slot[0] && !slot[1] && !slot[2]) {
+                memcpy(slot, orig.data(), 12);
+            } else if (!start && !civ_air_unlocked(gc) && slot[0] == orig[0] && slot[1] == orig[1] &&
+                       slot[2] == orig[2]) {
+                memset(slot, 0, 12);
+            }
         }
     }
 }
@@ -1418,6 +1505,16 @@ static void restore_all_applied()
         void* gc = pol ? civ_by_pol(pol) : nullptr;
         restore_applied_for_player(pid, pol, gc);
     }
+    if (!g_saved_air_designs.empty() && civ::a_DesignKey) {
+        for (const auto& [pk, orig] : g_saved_air_designs) {
+            if (void* gc = civ_by_pol(pk.first)) {
+                uint32_t* slot = thiscall<uint32_t*>(civ::a_DesignKey, gc, (int)pk.second);
+                if (slot && skg::readable(slot, 12) && !slot[0] && !slot[1] && !slot[2])
+                    memcpy(slot, orig.data(), 12);
+            }
+        }
+        g_saved_air_designs.clear();
+    }
 }
 
 static void drain_deferred_restores()
@@ -1553,6 +1650,7 @@ static void apply_guest_perspective(bool force_sweep = false)
             }
         }
         // Keep Guest's own species (+0x268) and owned building/vehicle designs synced on my_civ for UI/planner/diplomacy.
+        enforce_civ_air_designs(my_civ);
         guest_sync_own_species_and_designs(my_civ, my_pol, now);
 
         // Update city mbIsPlayerCity flags & ensure vehicle designs exist for every owned city specialty (BUG-1581)
@@ -1733,11 +1831,18 @@ static void reset_state()
         g_last_allied_trade_inf_at[i] = -100.0;
         g_last_trade_delivery_inf_at[i] = -100.0;
         g_spec_picked_once[i] = false;
+        g_spec_pick_locked[i] = false;
         g_takeover_at[i] = -1.0;
         g_extra_spec_vehs[i] = 0;
+        g_pending_takeover[i] = PendingTakeoverNotice{};
         for (int j = 0; j < kMaxPlayers; j++)
             g_last_gift_pair_at[i][j] = -1000.0;
     }
+    g_key_takeover_at.clear();
+    g_key_extra_vehs.clear();
+    g_saved_air_designs.clear();
+    g_last_sw_cap_notice = -100.0;
+    g_last_buy_block_notice = -100.0;
     g_last_together_comm_notice = -100.0;
     g_designs_dirty = true;
     g_last_local_spend = LocalSpend{};
@@ -1808,24 +1913,36 @@ static void on_lifecycle_event(const lifecycle::Ctx& c)
                 // BUG-1701 / BUG-1727: restore original species and designs on BOTH Host and Guest 1,
                 // deferring into g_deferred_restores if currently in an Editor/Load mode.
                 restore_applied_for_player(pid, pol, gc);
-                // BUG-1581: persist player_key -> pol_id across disconnect/reconnect instead of forgetting the nation!
+                // BUG-1581 / BUG-2031: persist player_key -> pol_id and spec_pick_locked across disconnect/reconnect!
                 if (g_fix_civ_rejoin_nation) {
                     std::string pkey = !g_slot_key[pid].empty() ? g_slot_key[pid] : player_stable_key(pid);
                     if (!pkey.empty() && pol) {
+                        double now = now_s();
+                        if (g_takeover_at[pid] >= 0.0)
+                            g_key_takeover_at[pkey] = g_takeover_at[pid];
+                        g_key_extra_vehs[pkey] = g_extra_spec_vehs[pid];
+                        int live_cities = gc ? (int)civ::vec_of((uint8_t*)gc + civ::kCivCities).size() : 1;
+                        double elapsed = (g_takeover_at[pid] >= 0.0) ? std::max(0.0, now - g_takeover_at[pid]) : 0.0;
+                        bool locked = g_spec_pick_locked[pid] || g_spec_picked_once[pid] ||
+                                      !can_pick_starting_specialty(true, live_cities, kCitySpecMilitary,
+                                                                   g_spec_picked_once[pid], elapsed,
+                                                                   g_extra_spec_vehs[pid]);
                         g_saved_nations.remember(pkey, pol, g_nations[pid].cap_pos, g_nations[pid].cap_specialty,
-                                                 g_spec_picked_once[pid]);
+                                                 g_spec_picked_once[pid], locked);
                         if (H && M)
                             H->log(M, SK_INFO,
-                                   "civ_rivals: preserved nation pol=0x%08X for disconnected player %u (key=%s, BUG-1581)",
-                                   (unsigned)pol, (unsigned)pid, pkey.c_str());
+                                   "civ_rivals: preserved nation pol=0x%08X for disconnected player %u (key=%s, locked=%d, BUG-1581/2031)",
+                                   (unsigned)pol, (unsigned)pid, pkey.c_str(), (int)locked);
                     }
                 }
                 g_nations[pid] = PlayerNation{pid, 0, {}, 0.0f, false};
                 g_slot_key[pid].clear();
                 g_species_applied[pid] = creations::Key{};
                 g_spec_picked_once[pid] = false;
+                g_spec_pick_locked[pid] = false;
                 g_takeover_at[pid] = -1.0;
                 g_extra_spec_vehs[pid] = 0;
+                g_pending_takeover[pid] = PendingTakeoverNotice{};
                 g_assign_dirty = true;
             }
         }
@@ -1974,13 +2091,110 @@ static void SK_THISCALL h_CivAI(void* civ)
     o_CivAI(civ);
 }
 
+static bool SK_THISCALL h_IsAirUnlocked(void* self)
+{
+    // BUG-2032: In Civ Rivals (including during g_in_save or pre-SK_ASSIGN when h_GetPlayerCiv falls through
+    // to Host's orig_player_civ()), Guest must always evaluate its own assigned nation's city count (>= 4),
+    // never Host's orig_player_civ()+0x298.
+    if (g_fix_rivals_civ && is_guest() && sess_connected() && game::mode_id() == modes::kCiv &&
+        rivals::stage_is_rivals(rivals::Stage::Civ)) {
+        uint32_t mp = guest_my_pol();
+        void* mc = mp ? civ_by_pol(mp) : nullptr;
+        if (!mc)
+            return false;
+        return civ::vec_of((uint8_t*)mc + civ::kCivCities).size() >= 4;
+    }
+    return o_IsAirUnlocked ? o_IsAirUnlocked(self) : false;
+}
+
+static bool SK_THISCALL h_CanBuyCity(void* city, uint32_t buyer_pol)
+{
+    // BUG-2033: Disable native CanBuyCity for player capitals, offline reserved capitals, and non-War rival cities
+    // so the economic Buy button never enables falsely on protected cities.
+    if (active() && city) {
+        bool is_cap = is_player_capital(city);
+        bool is_res = is_reserved_city(city);
+        int bpid = player_of_pol(buyer_pol);
+        int opid = player_of_pol(civ::pol_of(city));
+        bool war = (bpid >= 0 && bpid < kMaxPlayers && opid >= 0 && opid < kMaxPlayers && bpid != opid)
+                       ? rivals::at_war((uint8_t)bpid, (uint8_t)opid)
+                       : false;
+        if (can_buy_city_blocked(bpid, opid, war, is_cap, is_res)) {
+            if (is_host() && (is_cap || is_res) && skg::readable(city, 0x760) && F<float>(city, 0x758) > 0.0f) {
+                F<float>(city, 0x758) = 0.0f;
+                F<uint32_t>(city, 0x75C) = 0xFFFFFFFFu;
+            }
+            return false;
+        }
+    }
+    return o_CanBuyCity ? o_CanBuyCity(city, buyer_pol) : false;
+}
+
+void notify_buy_city_blocked(void* city)
+{
+    if (!C.feed)
+        return;
+    double now = now_s();
+    if (now - g_last_buy_block_notice < 2.0)
+        return;
+    g_last_buy_block_notice = now;
+    if (city && (is_player_capital(city) || is_reserved_city(city)))
+        C.feed(i18n::tr("Rival capitals cannot be bought out"));
+    else
+        C.feed(i18n::tr("Cannot buy out a rival city without War", "Нельзя выкупить город соперника без войны"));
+}
+
+static void notify_sw_capital_protected(int launcher_pid = -1)
+{
+    double now = now_s();
+    if (now - g_last_sw_cap_notice < 3.5)
+        return;
+    g_last_sw_cap_notice = now;
+    const char* msg = i18n::tr("Rival capital is protected from superweapons");
+    if (launcher_pid >= 0 && launcher_pid < kMaxPlayers)
+        notify_pair((uint8_t)launcher_pid, (uint8_t)launcher_pid, msg);
+    else if (C.feed)
+        C.feed(msg);
+}
+
+static void notify_global_sw_capital_exempt(void* launcher_city)
+{
+    if (!active() || !launcher_city)
+        return;
+    uint32_t lpol = civ::pol_of(launcher_city);
+    int lpid = player_of_pol(lpol);
+    bool any_exempt_cap = false;
+    for (int i = 0; i < kMaxPlayers; i++) {
+        if (g_nations[i].assigned && i != lpid) {
+            any_exempt_cap = true;
+            break;
+        }
+    }
+    if (!any_exempt_cap && is_host() && g_fix_civ_rejoin_nation) {
+        for (const auto& [k, sv] : g_saved_nations.by_key) {
+            (void)k;
+            if (sv.pol_id && sv.pol_id != lpol) {
+                any_exempt_cap = true;
+                break;
+            }
+        }
+    }
+    if (any_exempt_cap)
+        notify_sw_capital_protected(lpid);
+}
+
 static bool SK_CDECL h_CanTargetSW(int sw_type, const float* target)
 {
     if (active() && target) {
         uint8_t me = my_id();
         Vec3 pt{target[0], target[1], target[2]};
-        if (superweapon_blocked_by_capital(me, sw_type, true, pt, g_nations))
+        uint32_t my_pol = (me < kMaxPlayers && g_nations[me].assigned) ? g_nations[me].pol_id : 0u;
+        if (superweapon_blocked_by_capital(me, sw_type, true, pt, g_nations) ||
+            (is_host() && g_fix_civ_rejoin_nation &&
+             superweapon_blocked_by_reserved_capital(my_pol, sw_type, true, pt, g_saved_nations))) {
+            notify_sw_capital_protected();
             return false;
+        }
     }
     if (active() && is_guest() && g_fix_civ_guest_sw) {
         void* mc = civ_of_player(my_id());
@@ -2082,6 +2296,7 @@ void on_rel_apply(uint32_t polA, uint32_t polB, uint32_t event_id, float /*value
 static void SK_THISCALL h_LaunchGlobalSW(void* city)
 {
     if (active()) {
+        notify_global_sw_capital_exempt(city);
         callguard::Hold global_sw(g_in_global_sw_launch);
         o_LaunchGlobalSW(city);
         return;
@@ -2092,6 +2307,7 @@ static void SK_THISCALL h_LaunchGlobalSW(void* city)
 static void SK_THISCALL h_LaunchFanaticalFrenzy(void* city)
 {
     if (active()) {
+        notify_global_sw_capital_exempt(city);
         callguard::Hold global_sw(g_in_global_sw_launch);
         o_LaunchFanaticalFrenzy(city);
         return;
@@ -2102,6 +2318,7 @@ static void SK_THISCALL h_LaunchFanaticalFrenzy(void* city)
 static void SK_THISCALL h_LaunchGlobalMerger(void* city)
 {
     if (active()) {
+        notify_global_sw_capital_exempt(city);
         callguard::Hold global_sw(g_in_global_sw_launch);
         o_LaunchGlobalMerger(city);
         return;
@@ -2631,6 +2848,22 @@ static void host_apply_comm_action(uint8_t from, const CommActionMsg& m)
 static void SK_CDECL h_CivCommAction(const uint32_t* action_id_ptr, void* speaker, void* target)
 {
     uint32_t act = (action_id_ptr && skg::readable(action_id_ptr, 4)) ? *action_id_ptr : 0u;
+    // BUG-2033: For BOTH Host and Guest in Civ Rivals, if a City-Buy Accept targets a protected capital or
+    // non-War rival city, clear civ+0x440/+0x444 BEFORE o_CivCommAction calls FinishBuyCity (0x00BF0600) so
+    // FinishBuyCity exits cleanly at 0xBF060C without running cCity_Buy or the deceptive celebration glow.
+    if (active() && (act == 0x6668560Eu || act == 0x8650BD5Bu)) {
+        void* mc = my_civ();
+        if (mc && skg::readable(mc, 0x44C)) {
+            void* bc = F<void*>(mc, 0x440);
+            if (bc && block_capture(bc, civ::pol_of(mc))) {
+                F<void*>(mc, 0x440) = nullptr;
+                F<int>(mc, 0x444) = 0;
+                notify_buy_city_blocked(bc);
+                o_CivCommAction(action_id_ptr, speaker, target);
+                return;
+            }
+        }
+    }
     bool guest_civ = is_guest() && game::mode_id() == modes::kCiv && C.sess && C.sess->connected();
     if (!guest_civ || !act || !is_relayed_civ_comm_action(act)) {
         o_CivCommAction(action_id_ptr, speaker, target);
@@ -2702,6 +2935,14 @@ static void SK_CDECL h_CivCommAction(const uint32_t* action_id_ptr, void* speake
 
 static void SK_THISCALL h_CivRequestTrade(void* sender_civ, void* target_city)
 {
+    // BUG-2033: Never allow trade route requests between rival players who are at War.
+    if (active() && sender_civ && target_city) {
+        int sp_pid = player_of_pol(civ::pol_of(sender_civ));
+        int tc_pid = player_of_pol(civ::pol_of(target_city));
+        if (sp_pid >= 0 && tc_pid >= 0 && sp_pid != tc_pid &&
+            war_blocks_trade_route(sp_pid, tc_pid, rivals::at_war((uint8_t)sp_pid, (uint8_t)tc_pid)))
+            return;
+    }
     // BUG-1640: when an economic vehicle proposes a trade route to a Guest's city on Host, set the native pending
     // request fields (+0x434=0, +0x438=target_city) and forward kSkTradePrompt to that Guest so Guest sees the
     // native Accept/Decline dialog instead of NPC auto-decision.
@@ -2732,6 +2973,14 @@ static void SK_THISCALL h_CivRequestTrade(void* sender_civ, void* target_city)
 
 static float SK_THISCALL h_TradeDelivery(void* city, uint32_t trader_pol, float cargo, void* veh)
 {
+    // BUG-2033: Block trade deliveries and trade influence between rival players at War.
+    if (active() && city) {
+        int trader_pid = player_of_pol(trader_pol);
+        int city_pid = player_of_pol(civ::pol_of(city));
+        if (trader_pid >= 0 && city_pid >= 0 && trader_pid != city_pid &&
+            war_blocks_trade_route(trader_pid, city_pid, rivals::at_war((uint8_t)trader_pid, (uint8_t)city_pid)))
+            return 0.0f;
+    }
     float ret = o_TradeDelivery(city, trader_pol, cargo, veh);
     if (active() && is_host() && city && cargo > 0.0f) {
         int trader_pid = player_of_pol(trader_pol);
@@ -2760,12 +3009,39 @@ static float SK_THISCALL h_TradeDelivery(void* city, uint32_t trader_pol, float 
     return ret;
 }
 
+// BUG-2031: Authoritative Host evaluation of whether `pid` is still allowed to pick starting specialty.
+// Locks and persists `spec_pick_locked` in NationMemory as soon as the window closes (pick/time/city/veh).
+static bool host_player_can_pick_spec(uint8_t pid, double now)
+{
+    if (!g_fix_civ_spec_pick || pid >= kMaxPlayers || !g_nations[pid].assigned)
+        return false;
+    void* gc = civ_by_pol(g_nations[pid].pol_id);
+    if (!gc)
+        return false;
+    std::string pkey = !g_slot_key[pid].empty() ? g_slot_key[pid] : (pid == 0 ? std::string("host") : player_stable_key(pid));
+    if (g_spec_pick_locked[pid] || g_spec_picked_once[pid] ||
+        (g_fix_civ_rejoin_nation && !pkey.empty() && g_saved_nations.specialty_locked(pkey))) {
+        g_spec_pick_locked[pid] = true;
+        return false;
+    }
+    int cities = (int)civ::vec_of((uint8_t*)gc + civ::kCivCities).size();
+    double elapsed = (g_takeover_at[pid] >= 0.0) ? std::max(0.0, now - g_takeover_at[pid]) : 0.0;
+    bool ok = can_pick_starting_specialty(true, cities, kCitySpecMilitary, false, elapsed, g_extra_spec_vehs[pid]);
+    if (!ok) {
+        g_spec_pick_locked[pid] = true;
+        if (g_fix_civ_rejoin_nation && !pkey.empty())
+            g_saved_nations.remember(pkey, g_nations[pid].pol_id, g_nations[pid].cap_pos, g_nations[pid].cap_specialty,
+                                     g_spec_picked_once[pid], true);
+    }
+    return ok;
+}
+
 // ---- Host R2 takeover, wealth sync, NPC relations sync & stage end ----
 static void host_broadcast_assign(double now, int only_peer = -1)
 {
     if (!is_host() || !active())
         return;
-    // Refresh live wealths and capital specialties before sending
+    // Refresh live wealths, capital specialties, and authoritative can_pick_spec before sending
     for (int i = 0; i < kMaxPlayers; i++) {
         if (!g_nations[i].assigned)
             continue;
@@ -2779,6 +3055,8 @@ static void host_broadcast_assign(double now, int only_peer = -1)
                     g_nations[i].cap_specialty = (int8_t)sp;
             }
         }
+        g_nations[i].can_pick_spec = host_player_can_pick_spec((uint8_t)i, now);
+        g_nations[i].has_can_pick_spec = true;
     }
     // BUG-1784 (CIV-12): send per-peer SK_ASSIGN with non-allied enemy wealth zeroed on the wire.
     if (C.sess) {
@@ -2927,10 +3205,36 @@ static void host_ensure_assignments(double now)
         g_extra_spec_vehs[0] = 0;
         if (g_fix_civ_rejoin_nation && g_saved_nations.specialty_picked("host"))
             g_spec_picked_once[0] = true;
+        if (g_fix_civ_rejoin_nation && g_saved_nations.specialty_locked("host"))
+            g_spec_pick_locked[0] = true;
         g_assign_dirty = true;
     } else {
         g_nations[0].wealth = F<float>(host_civ, kCivWealth);
         g_nations[0].cap_specialty = host_spec8;
+    }
+
+    // BUG-2031: Flush deferred takeover notices and start g_takeover_at once the guest actually enters modes::kCiv.
+    for (int i = 1; i < kMaxPlayers; i++) {
+        if (!g_pending_takeover[i].pending)
+            continue;
+        if (!g_nations[i].assigned) {
+            g_pending_takeover[i] = PendingTakeoverNotice{};
+            continue;
+        }
+        if (coop_core::peer_mode((uint8_t)i) == modes::kCiv) {
+            auto pt = g_pending_takeover[i];
+            g_pending_takeover[i] = PendingTakeoverNotice{};
+            if (!pt.reclaimed && g_takeover_at[i] < 0.0) {
+                g_takeover_at[i] = now;
+                if (!g_slot_key[i].empty())
+                    g_key_takeover_at[g_slot_key[i]] = now;
+            }
+            if (C.notice) {
+                void* gc = civ_by_pol(pt.pol);
+                C.notice(format_rival_takeover_notice(pt.name, civ_color_name(gc), pt.spec, pt.reclaimed));
+            }
+            g_assign_dirty = true;
+        }
     }
 
     // Collect already-taken pols
@@ -2961,26 +3265,76 @@ static void host_ensure_assignments(double now)
     if (!any_unassigned)
         return;
 
-    // Build candidate list from free NPC civilizations with at least 1 city (including city size metadata, BUG-1581)
+    // Build candidate list from free NPC civilizations with at least 1 city (including city size & native specialty, BUG-1581/2031)
     std::vector<BaseCandidate> cands;
-    std::map<uint32_t, int> cand_native_spec;
-    for (void* c : all_civs()) {
-        if (!c || c == host_civ)
+    auto rebuild_cands = [&]() {
+        cands.clear();
+        for (void* c : all_civs()) {
+            if (!c || c == host_civ)
+                continue;
+            uint32_t pol = civ::pol_of(c);
+            if (!pol || pol == 0xFFFFFFFFu)
+                continue;
+            if (std::find(taken.begin(), taken.end(), pol) != taken.end())
+                continue;
+            auto cs = civ::vec_of((uint8_t*)c + civ::kCivCities);
+            if (cs.empty())
+                continue;
+            int slots = city_building_slot_count(cs[0]);
+            bool small = city_is_small(cs[0]);
+            bool coastal = city_is_coastal(cs[0]);
+            int sp = skg::readable(cs[0], civ::kCitySpecialty + 4) ? F<int>(cs[0], civ::kCitySpecialty) : -1;
+            int8_t sp8 = valid_native_specialty(sp) ? (int8_t)sp : (int8_t)-1;
+            cands.push_back({pol, to_vec3(civ::city_pos(cs[0])), (int)cs.size(), slots, small, coastal, sp8});
+        }
+    };
+    rebuild_cands();
+
+    // BUG-2031: On fresh 2p+ planets where only 1-2 nearby/small NPC sites have spawned so far, pre-spawn remaining
+    // cCivExpansion sites (+0xB0 mSitesLeft) BEFORE running filter_best_capital_tier / select_base_nation so
+    // BaseDistance::Far and large/coastal capital selection see the full planet!
+    bool any_fresh_guest = false;
+    for (const auto& pl : C.sess->players()) {
+        if (pl.id == 0 || pl.id >= kMaxPlayers || g_nations[pl.id].assigned)
             continue;
-        uint32_t pol = civ::pol_of(c);
-        if (!pol || pol == 0xFFFFFFFFu)
-            continue;
-        if (std::find(taken.begin(), taken.end(), pol) != taken.end())
-            continue;
-        auto cs = civ::vec_of((uint8_t*)c + civ::kCivCities);
-        if (cs.empty())
-            continue;
-        int slots = city_building_slot_count(cs[0]);
-        bool small = city_is_small(cs[0]);
-        bool coastal = city_is_coastal(cs[0]);
-        cands.push_back({pol, to_vec3(civ::city_pos(cs[0])), (int)cs.size(), slots, small, coastal});
-        cand_native_spec[pol] =
-            skg::readable(cs[0], civ::kCitySpecialty + 4) ? F<int>(cs[0], civ::kCitySpecialty) : -1;
+        std::string pkey = player_stable_key(pl.id);
+        bool can_reclaim = g_fix_civ_rejoin_nation && !pkey.empty() && g_saved_nations.find_reclaim(pkey, cands, taken) != 0;
+        if (!can_reclaim) {
+            any_fresh_guest = true;
+            break;
+        }
+    }
+    if (any_fresh_guest) {
+        auto expansion_sites_left = [&]() -> int {
+            if (!civ::a_ExpansionGet)
+                return 0;
+            void* ex = skg::cdecl_call<void*>(civ::a_ExpansionGet);
+            if (!ex || !skg::readable(ex, 0xB4))
+                return 0;
+            int32_t left = F<int32_t>(ex, 0xB0);
+            return (left > 0 && left <= 64) ? (int)left : 0;
+        };
+        auto has_large_coastal_cand = [&]() -> bool {
+            for (const auto& bc : cands) {
+                if (g_fix_civ_rejoin_nation && g_saved_nations.is_reserved_pol(bc.pol_id))
+                    continue;
+                if (!bc.is_small && bc.is_coastal)
+                    return true;
+            }
+            return false;
+        };
+        int pre_spawned = 0;
+        while (pre_spawned < 10 && expansion_sites_left() > 0 &&
+               (rivals::base_distance() != rivals::BaseDistance::Near || !has_large_coastal_cand())) {
+            if (!civ::host_spawn_next_city_instant())
+                break;
+            pre_spawned++;
+            rebuild_cands();
+        }
+        if (pre_spawned > 0 && H && M)
+            H->log(M, SK_INFO,
+                   "civ_rivals: pre-spawned %d expansion site(s) before capital assignment (dist=%s, cands=%zu, left=%d, BUG-2031)",
+                   pre_spawned, rivals::distance_name(rivals::base_distance()), cands.size(), expansion_sites_left());
     }
 
     bool need_npc_spawn = false;
@@ -2997,10 +3351,9 @@ static void host_ensure_assignments(double now)
                 reclaimed = true;
         }
 
-        // BUG-1557 / BUG-1563: determine the guest's desired Civ specialty from its Tribe consequence card
-        // (Aggressive->Mil 0, Friendly->Rel 1, Industrious->Eco 2). Prefer a free NPC nation matching it when the
-        // guest has its own Rivals Tribe path; if no free NPC matches (or all players finished Tribe with the same
-        // card), convert the taken-over capital city specialty to match (rivals.civ_spec_convert).
+        // BUG-1557 / BUG-1563 / BUG-2031: determine the guest's desired Civ specialty from its Tribe consequence card
+        // (Aggressive->Mil 0, Friendly->Rel 1, Industrious->Eco 2). Select the best capital tier and BaseDistance FIRST,
+        // using native specialty only as a tiebreaker inside the chosen distance band; apply_city_specialty converts cleanly.
         int want_native = -1;
         uint32_t tcard = 0;
         if (!reclaimed) {
@@ -3025,22 +3378,8 @@ static void host_ensure_assignments(double now)
             if (pool.empty())
                 pool = cands;
 
-            // BUG-1690: filter to the best capital tier (!is_small -> is_coastal -> top building_slots) FIRST
-            // before preferring matching native specialty, so Guests are never forced into tiny landlocked towns
-            // when large coastal cities exist (apply_city_specialty converts specialty cleanly).
-            std::vector<BaseCandidate> best_tier = filter_best_capital_tier(pool, taken, g_fix_civ_large_start);
-            if (own_tribe && want_native >= 0 && !best_tier.empty()) {
-                std::vector<BaseCandidate> matched;
-                for (const auto& bc : best_tier) {
-                    auto it = cand_native_spec.find(bc.pol_id);
-                    if (it != cand_native_spec.end() && it->second == want_native)
-                        matched.push_back(bc);
-                }
-                if (!matched.empty())
-                    pick = select_base_nation(host_cap, matched, rivals::base_distance(), taken, false);
-            }
-            if (!pick)
-                pick = select_base_nation(host_cap, pool, rivals::base_distance(), taken, g_fix_civ_large_start);
+            pick = select_base_nation(host_cap, pool, rivals::base_distance(), taken, g_fix_civ_large_start,
+                                      own_tribe ? want_native : -1);
         }
         if (!pick) {
             need_npc_spawn = true;
@@ -3084,20 +3423,44 @@ static void host_ensure_assignments(double now)
         if (skg::readable(gc, kCivIsSmall + 1))
             F<uint8_t>(gc, kCivIsSmall) = 0; // BUG-1690: +3 VehicleSlotsMax parity on Host
         int8_t cap_spec8 = valid_native_specialty(cap_native) ? (int8_t)cap_native : (int8_t)-1;
-        g_nations[pl.id] = {pl.id, pick, cap, w, true, cap_spec8};
-        g_takeover_at[pl.id] = now;
-        g_extra_spec_vehs[pl.id] = 0;
+        bool guest_in_civ = coop_core::peer_mode(pl.id) == modes::kCiv;
         g_spec_picked_once[pl.id] =
             g_fix_civ_rejoin_nation && !pkey.empty() && g_saved_nations.specialty_picked(pkey);
+        if (reclaimed) {
+            // BUG-2031: Never reset takeover timer or extra vehicle count on reclaim; preserve persisted lock state!
+            if (auto it = g_key_takeover_at.find(pkey); it != g_key_takeover_at.end())
+                g_takeover_at[pl.id] = it->second;
+            if (auto it = g_key_extra_vehs.find(pkey); it != g_key_extra_vehs.end())
+                g_extra_spec_vehs[pl.id] = it->second;
+            int live_vehs = (int)civ::vec_of((uint8_t*)gc + 0xB0).size();
+            double elapsed = (g_takeover_at[pl.id] >= 0.0) ? std::max(0.0, now - g_takeover_at[pl.id]) : 0.0;
+            g_spec_pick_locked[pl.id] =
+                g_spec_picked_once[pl.id] ||
+                (g_fix_civ_rejoin_nation && !pkey.empty() && g_saved_nations.specialty_locked(pkey)) ||
+                gcities.size() != 1 || live_vehs > 1 || g_extra_spec_vehs[pl.id] > 0 ||
+                elapsed > kStartingSpecPickWindow;
+        } else {
+            g_extra_spec_vehs[pl.id] = 0;
+            g_spec_pick_locked[pl.id] = g_spec_picked_once[pl.id];
+            if (guest_in_civ) {
+                g_takeover_at[pl.id] = now;
+                if (!pkey.empty())
+                    g_key_takeover_at[pkey] = now;
+            } else {
+                g_takeover_at[pl.id] = -1.0; // starts once guest actually enters modes::kCiv
+            }
+        }
+        g_nations[pl.id] = {pl.id, pick, cap, w, true, cap_spec8, !g_spec_pick_locked[pl.id], true};
         // BUG-1688 / BUG-1725: populate superweapon unlock flags (+0x484..+0x48F) AFTER g_nations[pl.id] is set
         if (a_CivRefreshUnlocks)
             thiscall<void>(a_CivRefreshUnlocks, gc);
         F<uint8_t>(gc, kCivIsPlayer) = 0;
         if (g_fix_civ_rejoin_nation && !pkey.empty())
-            g_saved_nations.remember(pkey, pick, cap, cap_spec8, g_spec_picked_once[pl.id]);
+            g_saved_nations.remember(pkey, pick, cap, cap_spec8, g_spec_picked_once[pl.id], g_spec_pick_locked[pl.id]);
         taken.push_back(pick);
         g_npc_rels.remove_npc(pick); // no longer an NPC nation
         host_apply_guest_species(pl.id, gc);
+        enforce_civ_air_designs(gc); // BUG-2032: clear pre-existing NPC air keys before 4 cities
         ensure_civ_vehicle_designs(gc, pl.id, cap_native);
         g_designs_dirty = true;
         if (reclaimed)
@@ -3113,9 +3476,11 @@ static void host_ensure_assignments(double now)
                    (unsigned)pl.id, pl.name.c_str(), reclaimed ? "reclaimed" : "took over", (unsigned)pick,
                    rivals::distance_name(rivals::base_distance()), dist3(host_cap, cap), (int)city_is_small(gcities[0]),
                    city_building_slot_count(gcities[0]), w, reclaimed ? "BUG-1581" : "BUG-1549");
-        if (C.notice) {
-            std::string msg = format_rival_takeover_notice(pl.name, civ_color_name(gc), cap_native, reclaimed);
-            C.notice(msg);
+        if (guest_in_civ) {
+            if (C.notice)
+                C.notice(format_rival_takeover_notice(pl.name, civ_color_name(gc), cap_native, reclaimed));
+        } else {
+            g_pending_takeover[pl.id] = {pl.name, pick, cap_native, reclaimed, true};
         }
     }
 
@@ -3169,6 +3534,51 @@ static void sync_player_native_diplomacy()
                     F<int>(ci, 0x4B8) = 0;
                 if (cj && skg::readable(cj, 0x4BC) && F<int>(cj, 0x4B8) > 0)
                     F<int>(cj, 0x4B8) = 0;
+                // BUG-2033: Tear down active trade routes, zero buy meters, and cancel enemy-bound economic
+                // vehicle orders whenever rival players are at War.
+                if (is_host()) {
+                    auto teardown_war_trade = [&](void* civ_a, uint32_t enemy_pol) {
+                        if (!civ_a || !enemy_pol)
+                            return;
+                        for (void* c : civ::vec_of((uint8_t*)civ_a + civ::kCivCities)) {
+                            if (!c)
+                                continue;
+                            if (a_CityRemoveTradeByPol)
+                                thiscall<void*>(a_CityRemoveTradeByPol, c, enemy_pol);
+                            if (skg::readable(c, 0x760) && F<uint32_t>(c, 0x75C) == enemy_pol) {
+                                F<float>(c, 0x758) = 0.0f;
+                                F<uint32_t>(c, 0x75C) = 0xFFFFFFFFu;
+                            }
+                        }
+                        if (civ::a_ClearOrders) {
+                            for (void* v : civ::vec_of((uint8_t*)civ_a + 0xB0)) {
+                                if (!v || !skg::readable((const uint8_t*)v + civ::kVOrders + 8, 1))
+                                    continue;
+                                if (skg::readable((const uint8_t*)v + civ::kVDead, 1) && F<uint8_t>(v, civ::kVDead))
+                                    continue;
+                                if (F<int>(v, civ::kVPurpose) != 2)
+                                    continue;
+                                uint8_t* ob = F<uint8_t*>(v, civ::kVOrders);
+                                uint8_t* oe = F<uint8_t*>(v, civ::kVOrders + 4);
+                                if (!ob || oe <= ob || (oe - ob) > 0x18 * 32)
+                                    continue;
+                                bool heading_to_enemy = false;
+                                for (uint8_t* op = ob; op + 0x18 <= oe; op += 0x18) {
+                                    void* ot = *(void**)op;
+                                    if (ot && skg::readable((const uint8_t*)ot + civ::kPol, 4) &&
+                                        civ::pol_of(ot) == enemy_pol) {
+                                        heading_to_enemy = true;
+                                        break;
+                                    }
+                                }
+                                if (heading_to_enemy)
+                                    thiscall<void>(civ::a_ClearOrders, v);
+                            }
+                        }
+                    };
+                    teardown_war_trade(ci, pj);
+                    teardown_war_trade(cj, pi);
+                }
             }
             // CalculateRelationshipAbsolute(polA, polB) redirects to (polB, polA) whenever civ(polA)+0x89 != 0.
             // Update the non-player -> player direction first so both directions converge cleanly in one pass.
@@ -3809,8 +4219,18 @@ void note_vehicle_spawned(void* city)
     if (!active() || !is_host() || !city)
         return;
     int pid = player_of_pol(civ::pol_of(city));
-    if (pid >= 0 && pid < kMaxPlayers && g_nations[pid].assigned)
+    if (pid >= 0 && pid < kMaxPlayers && g_nations[pid].assigned) {
         g_extra_spec_vehs[pid]++;
+        g_spec_pick_locked[pid] = true;
+        std::string pkey = !g_slot_key[pid].empty() ? g_slot_key[pid] : (pid == 0 ? std::string("host") : player_stable_key((uint8_t)pid));
+        if (!pkey.empty()) {
+            g_key_extra_vehs[pkey] = g_extra_spec_vehs[pid];
+            if (g_fix_civ_rejoin_nation)
+                g_saved_nations.remember(pkey, g_nations[pid].pol_id, g_nations[pid].cap_pos,
+                                         g_nations[pid].cap_specialty, g_spec_picked_once[pid], true);
+        }
+        g_assign_dirty = true;
+    }
 }
 
 bool block_superweapon(uint8_t attacker_pid, int sw_type, const float* target)
@@ -4023,13 +4443,18 @@ bool can_pick_my_specialty()
     uint8_t me = my_id();
     if (me >= kMaxPlayers || !g_nations[me].assigned)
         return false;
+    // BUG-2031: On Guest, obey authoritative Host can_pick_spec flag synced via SK_ASSIGN tail 0x50.
+    if (is_guest() && g_nations[me].has_can_pick_spec && !g_nations[me].can_pick_spec)
+        return false;
+    if (g_spec_pick_locked[me])
+        return false;
     void* mc = civ_by_pol(g_nations[me].pol_id);
     if (!mc)
         return false;
     int cities = (int)civ::vec_of((uint8_t*)mc + civ::kCivCities).size();
     std::string pkey = !g_slot_key[me].empty() ? g_slot_key[me] : (me == 0 ? std::string("host") : player_stable_key(me));
     bool already = g_spec_picked_once[me] ||
-                   (is_host() && g_fix_civ_rejoin_nation && !pkey.empty() && g_saved_nations.specialty_picked(pkey));
+                   (is_host() && g_fix_civ_rejoin_nation && !pkey.empty() && g_saved_nations.specialty_locked(pkey));
     double elapsed = (g_takeover_at[me] >= 0.0) ? std::max(0.0, now_s() - g_takeover_at[me]) : 0.0;
     return can_pick_starting_specialty(true, cities, kCitySpecMilitary, already, elapsed, g_extra_spec_vehs[me]);
 }
@@ -4047,8 +4472,8 @@ static std::string host_apply_spec_pick(uint8_t pid, int target_spec)
         return "player nation not found";
     auto cs = civ::vec_of((uint8_t*)gc + civ::kCivCities);
     std::string pkey = !g_slot_key[pid].empty() ? g_slot_key[pid] : (pid == 0 ? std::string("host") : player_stable_key(pid));
-    bool already = g_spec_picked_once[pid] ||
-                   (g_fix_civ_rejoin_nation && !pkey.empty() && g_saved_nations.specialty_picked(pkey));
+    bool already = g_spec_picked_once[pid] || g_spec_pick_locked[pid] ||
+                   (g_fix_civ_rejoin_nation && !pkey.empty() && g_saved_nations.specialty_locked(pkey));
     double elapsed = (g_takeover_at[pid] >= 0.0) ? std::max(0.0, now_s() - g_takeover_at[pid]) : 0.0;
     if (!can_pick_starting_specialty(true, (int)cs.size(), target_spec, already, elapsed, g_extra_spec_vehs[pid])) {
         if (already)
@@ -4068,8 +4493,9 @@ static std::string host_apply_spec_pick(uint8_t pid, int target_spec)
     ensure_civ_vehicle_designs(gc, pid, target_spec);
     g_nations[pid].cap_specialty = (int8_t)target_spec;
     g_spec_picked_once[pid] = true;
+    g_spec_pick_locked[pid] = true;
     if (g_fix_civ_rejoin_nation && !pkey.empty())
-        g_saved_nations.remember(pkey, g_nations[pid].pol_id, g_nations[pid].cap_pos, (int8_t)target_spec, true);
+        g_saved_nations.remember(pkey, g_nations[pid].pol_id, g_nations[pid].cap_pos, (int8_t)target_spec, true, true);
     uint8_t hist_spec = history::native_city_spec_to_history(target_spec);
     if (hist_spec != history::kCivSpecNone)
         history::set_civ_start_specialty(pid, hist_spec);
@@ -4148,8 +4574,12 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         if (!read_assign(r, parsed))
             return;
         uint8_t me = my_id();
-        if (me < kMaxPlayers && parsed[me].assigned && g_takeover_at[me] < 0.0)
-            g_takeover_at[me] = now_s();
+        if (me < kMaxPlayers && parsed[me].assigned) {
+            if (g_takeover_at[me] < 0.0)
+                g_takeover_at[me] = now_s();
+            if (parsed[me].has_can_pick_spec && !parsed[me].can_pick_spec)
+                g_spec_pick_locked[me] = true;
+        }
         g_nations = parsed;
         g_st.assign_rx++;
         apply_guest_perspective(true);
@@ -4617,10 +5047,10 @@ static std::vector<rivals::UiRow> hook_extra_ui_rows()
                          i18n::tr("capital protected", "столица защищена"));
         } else {
             if (sp_nm[0])
-                snprintf(buf, sizeof buf, "  %s [%s]: (%s)", nm.c_str(), sp_nm,
+                snprintf(buf, sizeof buf, "  %s [%s]: %s", nm.c_str(), sp_nm,
                          i18n::tr("capital protected", "столица защищена"));
             else
-                snprintf(buf, sizeof buf, "  %s: (%s)", nm.c_str(),
+                snprintf(buf, sizeof buf, "  %s: %s", nm.c_str(),
                          i18n::tr("capital protected", "столица защищена"));
         }
         uint8_t tid = (uint8_t)i;
@@ -4749,6 +5179,19 @@ void init()
     a_CivRequestTrade = H->sym("SporeCoop::Civ_RequestTradeRoute");
     a_CityRemoveTradeByPol = H->sym("SporeCoop::City_RemoveTradeRouteByPol");
     a_CityCaptureFromTalk = H->sym("SporeCoop::cCity_CaptureFromTalk");
+    // BUG-2032: Resolve GameCiv_IsAirUnlocked (0x00CF7760) directly or via byte-verified offset from GameCiv_IsPlanetOwned (+0x30).
+    a_IsAirUnlocked = H->sym("SporeCoop::GameCiv_IsAirUnlocked");
+    if (!a_IsAirUnlocked) {
+        if (uintptr_t p = H->sym("SporeCoop::GameCiv_IsPlanetOwned")) {
+            uintptr_t cand = p + 0x30;
+            const uint8_t* b = (const uint8_t*)cand;
+            if (skg::readable(b, 26) && b[0] == 0xE8 && b[5] == 0x8B && b[6] == 0xC8 && b[7] == 0xE8 &&
+                b[12] == 0x85 && b[13] == 0xC0 && b[18] == 0x83 && b[19] == 0xB8 && b[20] == 0x98 &&
+                b[21] == 0x02 && b[24] == 0x03)
+                a_IsAirUnlocked = cand;
+        }
+    }
+    a_CanBuyCity = civ::a_CanBuyCity ? civ::a_CanBuyCity : H->sym("Simulator::cCity::CanBuyCity");
 
     if (a_GetPlayerCiv)
         H->hook_create(M, (void*)a_GetPlayerCiv, (void*)h_GetPlayerCiv, (void**)&o_GetPlayerCiv);
@@ -4791,6 +5234,10 @@ void init()
         H->hook_create(M, (void*)a_CivCommAction, (void*)h_CivCommAction, (void**)&o_CivCommAction);
     if (a_CivRequestTrade)
         H->hook_create(M, (void*)a_CivRequestTrade, (void*)h_CivRequestTrade, (void**)&o_CivRequestTrade);
+    if (a_IsAirUnlocked)
+        H->hook_create(M, (void*)a_IsAirUnlocked, (void*)h_IsAirUnlocked, (void**)&o_IsAirUnlocked);
+    if (a_CanBuyCity)
+        H->hook_create(M, (void*)a_CanBuyCity, (void*)h_CanBuyCity, (void**)&o_CanBuyCity);
 
     savestrip::add_save_hooks(on_save_start, on_save_end);
 

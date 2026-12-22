@@ -7,7 +7,36 @@
 #include "designs.h"
 
 namespace civ {
+extern uintptr_t a_GetAllVehicles;
 uint8_t space_owner_of_pol(uint32_t pol, uint32_t planet_id);
+
+// BUG-2032: Sweep any unbound kVDead!=0 vehicle wrecks still linked to Guest's civ (+0xB0/+0xD4)
+// via raw GetAllVehicles (all_vehicles() skips kVDead!=0 so lingering wrecks would otherwise occupy vehicle cap).
+static void sweep_guest_dead_wrecks()
+{
+    if (!is_guest() || local_play() || game::mode_id() != modes::kCiv || !nm() || !a_GetAllVehicles)
+        return;
+    void* pc = player_civ();
+    uint32_t my_pol = pc ? pol_of(pc) : 0u;
+    if (!my_pol)
+        return;
+    std::vector<void*> wrecks;
+    for (void* v : vec_of(thiscall<void*>(a_GetAllVehicles, nm()))) {
+        if (!v || !exists(v) || gv_bound(v) || kill_waiting(v))
+            continue;
+        if (!skg::readable((const uint8_t*)v + kVDead, 1) || !F<uint8_t>(v, kVDead))
+            continue;
+        if (pol_of(v) != my_pol)
+            continue;
+        wrecks.push_back(v);
+    }
+    for (void* v : wrecks) {
+        if (!exists(v))
+            continue;
+        kill_local(v);
+        g_n.removed++;
+    }
+}
 
 // ---------------- guest ----------------
 void* local_city_near(const net::Vec3& p)
@@ -1116,10 +1145,15 @@ void guest_state(net::Reader& r)
         // rather than overwriting it with the 10 Hz EMA chord velocity.
         if (!(g_veh_burst_fix && now - g.kin_at < 0.20))
             g.est.update(m.pos, now, sent);
-        if (v && (!gv_ok(x) || F<uint8_t>(v, kVDead))) { // (BUG-0951: also another vehicle at its address)
+        if (v && (!gv_ok(x) || F<uint8_t>(v, kVDead))) { // (BUG-0951: also another vehicle at its address; BUG-2032: purge dead wreck)
             uint16_t bid;
+            bool same_obj = gv_ok(x);
             if (g_veh_lifetime_fix && gv_id_of(v, bid) && bid == id && game::listed(v, kVehicleNoun))
                 g_n.veh_stale++; // the game lists a vehicle there: another vehicle at the address (another serial)
+            if (same_obj && exists(v) && skg::readable((const uint8_t*)v + kVDead, 1) && F<uint8_t>(v, kVDead)) {
+                kill_local(v);
+                g_n.removed++;
+            }
             gv_unbind(id);
             v = nullptr;
         }
@@ -1203,6 +1237,7 @@ void guest_state(net::Reader& r)
             g_n.removed++;
             g_n.removed_local++; // tests: a vehicle of this game's own, not a mirror the host no longer has
         }
+    sweep_guest_dead_wrecks();
 }
 
 void guest_tick(double now)
@@ -1226,6 +1261,11 @@ void guest_tick(double now)
     if (now - last_sel > 0.2) {
         last_sel = now;
         drop_foreign_selection();
+    }
+    static double last_wreck_sweep = -10.0;
+    if (now - last_wreck_sweep >= 1.0) {
+        last_wreck_sweep = now;
+        sweep_guest_dead_wrecks();
     }
     if (local_play()) {
         gv_each([](const GvRef& x) { x.g->has_put = false; });

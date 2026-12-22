@@ -459,19 +459,29 @@ def main():
         )
 
         # 7. Stage End (>50% NPC cities) -> Catch-up -> Civ Draft
-        # Host owns 1 of 2 non-capital cities (50%, NOT >50%): must NOT have won yet
+        # Host currently owns 1 non-capital city (npc_ci_a). Capture up to need - 1 (<= 50%) and assert no premature win,
+        # then capture the need-th non-capital city (> 50%) to trigger stage win. (BUG-2031 pre-spawns all expansion sites.)
+        need_win = (len(npc_city_cis) // 2) + 1
+        for extra_ci in npc_city_cis[1 : need_win - 1]:
+            cap_mid = host.call(f'coop.civ rivals capture_test {extra_ci} 0').get('out') or ''
+            ck(f'-> 0x{host_pol:08x}' in cap_mid.lower(), f'Host captured NPC city {extra_ci} ({cap_mid.strip()})')
+            time.sleep(0.3)
+
+        # Host owns (need_win - 1) of len(npc_city_cis) non-capital cities (<= 50%, NOT >50%): must NOT have won yet
         time.sleep(1.5)
         r_pre = rivals_out(host)
         ck(
             'winner=255' in r_pre and 'catchup=0' in r_pre,
-            f'50% (1/2) non-capital cities does not trigger win yet ({r_pre.splitlines()[3] if len(r_pre.splitlines()) > 3 else ""})',
+            f'<=50% ({need_win - 1}/{len(npc_city_cis)}) non-capital cities does not trigger win yet '
+            f'({r_pre.splitlines()[3] if len(r_pre.splitlines()) > 3 else ""})',
         )
 
-        # Host captures 2nd NPC city (2/2)
-        cap_win = host.call(f'coop.civ rivals capture_test {npc_ci_b} 0').get('out') or ''
+        # Host captures the majority-clinching NPC city (need_win / len(npc_city_cis) > 50%)
+        win_ci = npc_city_cis[need_win - 1]
+        cap_win = host.call(f'coop.civ rivals capture_test {win_ci} 0').get('out') or ''
         ck(
             f'-> 0x{host_pol:08x}' in cap_win.lower(),
-            f'Host captured 2nd NPC city {npc_ci_b} ({cap_win.strip()})',
+            f'Host captured winning NPC city #{need_win} (city={win_ci}) ({cap_win.strip()})',
         )
 
         # GD-14: if unspawned cCivExpansion sites remain on the planet, 2/2 spawned cities must NOT prematurely win yet;
