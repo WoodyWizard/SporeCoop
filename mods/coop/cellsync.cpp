@@ -300,6 +300,17 @@ cell_logic::Once g_chunk_killed(2.0);  // BUG-1686: tombstone mirror after letha
 std::unordered_map<uint32_t, uint32_t> g_gone_sends; // tests: ACT_GONE sends per host index (last 512)
 cell_logic::Meals g_meals;              // guest: meals sent, not yet in a host total
 std::unordered_map<int, uint32_t> g_food_ack; // host: the last meal number of each guest it applied
+static std::unordered_map<int, uint32_t> g_food_seen_meal; // host (BUG-2011): highest meal seq accepted per guest (same-frame replay guard)
+static bool meal_is_duplicate(int from, uint32_t meal)
+{
+    if (meal == 0)
+        return false;
+    if (auto it = g_food_ack.find(from); it != g_food_ack.end() && (int32_t)(meal - it->second) <= 0)
+        return true;
+    if (auto it = g_food_seen_meal.find(from); it != g_food_seen_meal.end() && (int32_t)(meal - it->second) <= 0)
+        return true;
+    return false;
+}
 // CELL-1 (BUG-1431): a guest's meal is acknowledged (g_food_ack) when its message is read, but since BUG-0633
 // (cell.food_in_step) its food is added only at the next cell step. host_tick's total of that frame (every 0.5 s) then
 // went out without the meal and with its number: the guest dropped the meal from "on the way" and its food dipped by it
@@ -905,6 +916,7 @@ LIFECYCLE_HOOK("cell.meals.world", lifecycle::kWorldChange, 0,
                [](const lifecycle::Ctx&) {
                    g_meals.reset();
                    g_food_ack.clear();
+                   g_food_seen_meal.clear();
                    g_food_tx.clear();
                    g_pend_food = 0;
                    g_pend_plant = false;
@@ -1311,6 +1323,7 @@ void reset_knockout()
 void on_player_leave(int id)
 {
     g_food_ack.erase(id);
+    g_food_seen_meal.erase(id);
     spend_forget(id); // BUG-1249
     mate_player_left(id); // BUG-1246
     rivals_on_player_leave(id); // WP-R2 (BUG-1546)
@@ -1483,6 +1496,7 @@ bool not_host_world()
 static std::unordered_map<int, Owed> g_spend_owed;        // host: spends that came while it had no Cell game
 static std::unordered_map<int, uint32_t> g_spend_acked;   // host: the last spend of each guest in its count
 static double g_cell_entered_at = -100;
+static bool g_host_in_cell_session = false; // BUG-2011: true while host is in Cell stage or its Cell Editor
 static unsigned g_spends_sent, g_spends_got, g_spends_owed_paid, g_spends_acked; // tests (coop.pool spend)
 
 // WP-D (BUG-1291, dna_own.h): own DNA per player. The host keeps every guest's own spent count (dna.cpp's wallets,
@@ -1496,8 +1510,12 @@ static unsigned g_own_spent_rows = 0;  // tests
 
 static void spend_in(int from, int spent, uint32_t meal, bool cell)
 {
-    if (!is_host() || !g_fix_guest_spend || spent == 0 || own_progress::active() || rivals_active()) // BUG-1469 / BUG-1546: guest's own DNA
+    if (!is_host() || !g_fix_guest_spend || spent <= 0 || own_progress::active() || rivals_active()) // BUG-1469 / BUG-1546 / BUG-2011: guest's own DNA or non-positive spend
         return;
+    if (meal != 0) {
+        if (auto it = g_spend_acked.find(from); it != g_spend_acked.end() && (int32_t)(meal - it->second) <= 0)
+            return;
+    }
     if (g_fix_elsewhere_spend && own_world::peer_elsewhere((uint8_t)from)) { // BUG-1507: its own world's spend
         g_elsewhere_spend_refused++;
         H->log(M, SK_INFO, "cell: player %d's own editor spent %d DNA in another world: not ours (BUG-1507)", from, spent);
@@ -1539,6 +1557,11 @@ static void spend_tick(bool cell, bool was_in_cell)
     if (!C.sess || !C.sess->connected())
         return;
     if (is_host()) {
+        const uint32_t hm = game::mode_id();
+        if (cell)
+            g_host_in_cell_session = true;
+        else if (hm != modes::kCell && hm != modes::kEditor && hm != modes::kEdit)
+            g_host_in_cell_session = false;
         if (uint8_t* hs = cell ? S() : nullptr)
             g_host_spent_last = F<int32_t>(hs, 0x2C);
         if (g_fix_elsewhere_spend && !g_spend_owed.empty()) { // BUG-1507: owed only to the Cell stage of its world
@@ -1804,7 +1827,7 @@ static FoodMsg read_food(net::Reader& r)
     m.has_meal = r.ok();
     if (m.has_meal) {
         m.spent = (int)r.u32();
-        m.has_spent = r.ok() && m.spent > -10000 && m.spent < 10000;
+        m.has_spent = r.ok() && m.spent >= 0 && m.spent < 10000; // BUG-2011: forbid negative editor spends
     }
     return m;
 }
@@ -1828,13 +1851,22 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         EatMsg e;
         FoodMsg f;
         bool got = type == net::MSG_CELL_EAT ? read_eat(r, e) && e.has_meal : (f = read_food(r)).has_meal;
-        if (got) // no game call here: outside Cell the pool can be gone, without an avatar AddFoodPoints is unsafe
-            ack_meal(from, type == net::MSG_CELL_EAT ? e.meal : f.meal); // (BUG-1431: after food still queued)
-        if (type == net::MSG_CELL_FOOD && f.has_spent)
-            spend_in(from, f.spent, f.meal, false); // BUG-1249: kept until our own editor's result is written
+        uint32_t meal = type == net::MSG_CELL_EAT ? e.meal : f.meal;
+        if (got && meal_is_duplicate(from, meal))
+            return;
+        if (got) { // no game call here: outside Cell the pool can be gone, without an avatar AddFoodPoints is unsafe
+            if (meal != 0)
+                g_food_seen_meal[from] = meal;
+            ack_meal(from, meal); // (BUG-1431: after food still queued)
+        }
+        const uint32_t m = game::mode_id();
+        const bool cell_session_active =
+            g_host_in_cell_session && (m == modes::kCell || m == modes::kEditor || m == modes::kEdit);
+        if (type == net::MSG_CELL_FOOD && f.has_spent && cell_session_active)
+            spend_in(from, f.spent, f.meal, false); // BUG-1249 / BUG-2011: only during active Cell session/world
 
         trace::ev("eat", "refused away", "from %u: meal %u refused (this game is not in the Cell stage / has no cell)",
-                  from, type == net::MSG_CELL_EAT ? e.meal : f.meal);
+                  from, meal);
         return;
     }
     if (!cell && !(type == net::MSG_CELL_KO && g_fix_kostale) && !(type == net::MSG_CELL_HIT && is_host()) &&
@@ -1951,10 +1983,23 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         // BUG-0240: and IsDamageable's resource part (GOG 2024 0xE52940): the cell type is 2 (solid) and
         // the AI type is not 0 (meat; the victim is never the avatar here). Unreadable data: not spared.
         int ct = -1, ait = -1;
-        bool not_damageable = res_types(c, &ct, &ait) && (ct != 2 || ait == 0);
-        if (g_fix_guestbite && t != 6 &&
-            (F<uint8_t>(c, kDead) == 1 || F<int>(c, kHp) == 0 || F<uint8_t>(c, 0x17C) || F<uint8_t>(c, kInvuln) ||
-             not_damageable || (pc && o_NoAttack && h_NoAttack(c, pc)))) {
+        bool have_types = res_types(c, &ct, &ait);
+        bool not_damageable = have_types && (ct != 2 || ait == 0);
+        if (t == 6) {
+            // BUG-2011: EatChunk (type 6) must verify edible resource/chunk or non-ally solid cell, reject kInvuln/locked/dead, and clamp dmg.
+            bool edible_target = have_types && (ct == 2 || ct == 3);
+            bool ally_blocked = (ct == 2 && ait != 0 && pc && o_NoAttack && h_NoAttack(c, pc));
+            if (dmg <= 0 || F<uint8_t>(c, kDead) == 1 || F<int>(c, kHp) <= 0 || F<uint8_t>(c, 0x17C) ||
+                F<uint8_t>(c, kInvuln) || !edible_target || ally_blocked) {
+                g_n.hits_spared++;
+                trace::ev("bite", "spared", "from %u c%u (%s) chunk dmg=%d spared (invalid/invuln/ally target)", from, idx,
+                          kind_of(c), dmg);
+                return;
+            }
+            dmg = std::clamp(dmg, 1, 10);
+        } else if (g_fix_guestbite &&
+                   (F<uint8_t>(c, kDead) == 1 || F<int>(c, kHp) == 0 || F<uint8_t>(c, 0x17C) || F<uint8_t>(c, kInvuln) ||
+                    not_damageable || (pc && o_NoAttack && h_NoAttack(c, pc)))) {
             g_n.hits_spared++;
             trace::ev("bite", "spared", "from %u c%u (%s) dmg=%d spared by the game's rules (dead/hp0/invulnerable/"
                       "not damageable/no-attack)", from, idx, kind_of(c), dmg);
@@ -2141,6 +2186,10 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     } else if (type == net::MSG_CELL_FOOD) {
         if (is_host()) { // a guest ate something: add it to the shared progress
             FoodMsg f = read_food(r);
+            if (f.has_meal && meal_is_duplicate(from, f.meal))
+                return; // BUG-2011: reject duplicate/replayed meal sequence
+            if (f.has_meal && f.meal != 0)
+                g_food_seen_meal[from] = f.meal;
             if (f.has_spent)
                 spend_in(from, f.spent, f.meal, true); // BUG-1249
             // BUG-1705 (CELL-02): reject negative food values on Guest-to-Host MSG_CELL_FOOD
@@ -2221,6 +2270,8 @@ void on_session_end()
     }
     g_meals.reset();
     g_food_ack.clear();
+    g_food_seen_meal.clear();
+    g_host_in_cell_session = false;
     g_food_tx.clear();
     g_host_pvp_cd.clear(); // BUG-1705
     g_last_hurt_at = -100.0; // BUG-1807 (GD-25)

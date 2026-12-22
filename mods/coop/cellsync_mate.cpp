@@ -236,7 +236,7 @@ void mate_in(int from, net::Reader& r)
         }
         return;
     }
-    if (!is_host())
+    if (!is_host() || from <= 0)
         return;
     if (kind == 1 || !g_fix_partner_mate) {
         if (auto it = g_copies.find(from); it != g_copies.end()) {

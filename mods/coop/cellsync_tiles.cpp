@@ -98,8 +98,8 @@ double g_tilecap_max;
 uintptr_t a_TileSizes;
 bool pose_finite(const net::Vec3& p, float vx, float vy, float size)
 {
-    return views::finite_pos(p) && std::isfinite(vx) && std::isfinite(vy) && std::isfinite(size) && std::fabs(vx) < 1e6f &&
-           std::fabs(vy) < 1e6f;
+    return views::finite_pos(p) && std::isfinite(vx) && std::isfinite(vy) && std::isfinite(size) && size > 0.f &&
+           size < 1e4f && std::fabs(vx) < 1e6f && std::fabs(vy) < 1e6f;
 }
 // BUG-0295: the game's cell broadphase (the sweep-and-prune step 0xBBB450 / merge 0xBBAF10, called
 // from SimUpdate) merges the endpoints in a stack buffer of 4096 entries (2 per cell): a game with

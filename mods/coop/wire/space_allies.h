@@ -1,6 +1,7 @@
 // MSG_SPACE payloads of space_allies.cpp (kinds 60..62, partner colonies as an allied empire). Rules: wire/common.h.
 #pragma once
 
+#include <cmath>
 #include <utility>
 
 #include "common.h"
@@ -89,7 +90,7 @@ struct PlaceColony {
         pos[0] = r.f32();
         pos[1] = r.f32();
         pos[2] = r.f32();
-        return r.ok();
+        return r.ok() && std::isfinite(pos[0]) && std::isfinite(pos[1]) && std::isfinite(pos[2]);
     }
 };
 

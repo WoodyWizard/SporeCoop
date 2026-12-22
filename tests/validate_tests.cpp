@@ -1462,8 +1462,8 @@ static void test_manifest()
           msg_dir(71) == MsgDir::Host && host_world::msg_class(71) == host_world::MsgClass::Module &&
           dispatch_route(71, false) == Route::Tribe && dispatch_route(71, true) == Route::None);
     CHECK(MSG_CELL_MATE == 72 && std::string(msg_info(72).name) == "CELL_MATE" && msg_info(72).family == Family::cell &&
-          msg_dir(72) == MsgDir::Guest && host_world::msg_class(72) == host_world::MsgClass::HostWorld &&
-          dispatch_route(72, true) == Route::Cell && dispatch_route(72, false) == Route::None);
+          msg_dir(72) == MsgDir::Any && host_world::msg_class(72) == host_world::MsgClass::HostWorld &&
+          dispatch_route(72, true) == Route::Cell && dispatch_route(72, false) == Route::Cell);
     CHECK(MSG_SPECIES_LINE == 73 && std::string(msg_info(73).name) == "SPECIES_LINE" &&
           msg_info(73).family == Family::creations && msg_dir(73) == MsgDir::Any &&
           host_world::msg_class(73) == host_world::MsgClass::Session && dispatch_route(73, true) == Route::SpeciesLine &&

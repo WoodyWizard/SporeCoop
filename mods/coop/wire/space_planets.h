@@ -37,8 +37,14 @@ struct Spice {
             uint32_t id = r.u32();
             uint8_t m = r.u8();
             std::vector<float> v;
-            for (int i = 0; i < m && i < (int)kMaxCities; i++)
-                v.push_back(r.f32());
+            for (int i = 0; i < m && i < (int)kMaxCities; i++) {
+                float x = r.f32();
+                if (!r.ok() || !std::isfinite(x)) {
+                    colonies.clear();
+                    return false;
+                }
+                v.push_back(x);
+            }
             colonies.push_back({id, std::move(v)});
         }
         return r.ok();
@@ -64,8 +70,14 @@ struct SpiceTaken {
         id = r.u32();
         uint8_t n = r.u8();
         left.clear();
-        for (int i = 0; i < n && i < (int)kMaxCities; i++)
-            left.push_back(r.f32());
+        for (int i = 0; i < n && i < (int)kMaxCities; i++) {
+            float x = r.f32();
+            if (!r.ok() || !std::isfinite(x)) {
+                left.clear();
+                return false;
+            }
+            left.push_back(x);
+        }
         return r.ok();
     }
 };

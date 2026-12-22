@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstring>
 #include <new>
+#include <set>
+#include <utility>
 
 #include "../fix_switch.h"
 
@@ -29,7 +31,7 @@ bool index_info(const uint8_t* f, size_t n, IndexInfo& out)
     if (n < 96)
         return false;
     out.count = le32(f + 0x24);
-    out.size = le32(f + 0x2C);
+    uint64_t sz = le32(f + 0x2C);
     if (memcmp(f, "DBPF", 4) == 0) {
         out.big = false;
         out.offset = le32(f + 0x40);
@@ -37,11 +39,15 @@ bool index_info(const uint8_t* f, size_t n, IndexInfo& out)
             out.offset = le32(f + 0x28);
     } else if (memcmp(f, "DBBF", 4) == 0) { // 64-bit offsets (Pollination.package, docs/re/creations.md 1.2)
         out.big = true;
-        out.size = (uint32_t)le64(f + 0x28); // u64 index size at 0x28, u64 index offset at 0x38
+        sz = le64(f + 0x28); // u64 index size at 0x28, u64 index offset at 0x38
         out.offset = le64(f + 0x38);
     } else
         return false;
-    return out.size >= 4;
+    // BUG-2012: reject 64-bit index size truncation or oversized index declarations before casting to u32.
+    if (sz < 4 || sz > (64u << 20))
+        return false;
+    out.size = (uint32_t)sz;
+    return true;
 }
 
 bool parse_index(const uint8_t* p, size_t n, const IndexInfo& info, std::vector<Entry>& out)
@@ -94,9 +100,9 @@ bool Package::load(const std::vector<uint8_t>& file)
     entries_.clear();
     size_t n = file_.size();
     IndexInfo info;
-    // BUG-0208: a DBBF offset is 64-bit: offset + size wrapped past 2^64 and passed the check
-    if (!index_info(file_.data(), n, info) || (g_bounds_fix ? info.offset > n || info.size > n - info.offset
-                                                            : info.offset + info.size > n))
+    // BUG-0208 / BUG-2012: a DBBF offset is 64-bit (avoid offset + size wrap) and cap entry count.
+    if (!index_info(file_.data(), n, info) || info.count > 65536u ||
+        (g_bounds_fix ? info.offset > n || info.size > n - info.offset : info.offset + info.size > n))
         return false;
     std::vector<Entry> all;
     if (!parse_index(file_.data() + info.offset, info.size, info, all))
@@ -231,7 +237,7 @@ static bool locate(const std::vector<uint8_t>& f, std::vector<Located>& out)
 {
     IndexInfo info;
     if (f.size() < 96 || memcmp(f.data(), "DBPF", 4) != 0 || !index_info(f.data(), f.size(), info) ||
-        info.offset + info.size > f.size())
+        info.count > 65536u || info.offset > f.size() || info.size > f.size() - info.offset)
         return false;
     const uint8_t* base = f.data() + info.offset;
     std::vector<Entry> all;
@@ -281,11 +287,23 @@ void find_keys(const std::vector<uint8_t>& file, uint32_t type, uint32_t group, 
     std::vector<Located> recs;
     if (!locate(file, recs))
         return;
+    // BUG-2012: deduplicate overlapping (offset, size) spans and cap total decompressed bytes per scan.
+    constexpr size_t kMaxScanBytes = 128u << 20;
+    size_t total_bytes = 0;
+    std::set<std::pair<uint64_t, uint32_t>> seen_spans;
     std::vector<uint8_t> d;
     std::vector<KeyAt> hits;
     for (auto& r : recs) {
+        if (!seen_spans.insert({r.e.offset, r.e.size}).second)
+            continue;
+        size_t est = r.e.refpack ? r.e.usize : r.e.size;
+        if (est > kMaxScanBytes - total_bytes)
+            continue;
         if (!decode(r.e, file.data() + r.e.offset, d))
             continue;
+        if (d.size() > kMaxScanBytes - total_bytes)
+            break;
+        total_bytes += d.size();
         hits.clear();
         key_hits(d, type, group, hits);
         for (auto& h : hits) {

@@ -1122,7 +1122,13 @@ struct RivalsFactionHdr {
 [[maybe_unused]] static const WireDec kWireDecoders[] = {
     // wire/space_map.h
     wire_dec<wire::space_map::Roster>, wire_dec<wire::space_map::RosterReq>, wire_dec<wire::space_map::Kept>,
-    wire_dec<wire::space_map::KeptDone>,
+    wire_dec<wire::space_map::KeptDone>, wire_dec<wire::space_map::ColonyPart>,
+    +[](Reader& r) -> bool {
+        std::vector<uint8_t> d(r.cur(), r.cur() + r.left());
+        r.skip(r.left());
+        std::vector<wire::space_map::City> v;
+        return wire::space_map::get_cities(d, v);
+    },
     // wire/space_trade.h
     wire_dec<wire::space_trade::Tool>, wire_dec<wire::space_trade::ToolAck>, wire_dec<wire::space_trade::Sell>,
     wire_dec<wire::space_trade::SellAck>, wire_dec<wire::space_trade::Offer>, wire_dec<wire::space_trade::OfferAck>,
@@ -1159,7 +1165,7 @@ struct RivalsFactionHdr {
     // wire/shared_res.h, fields_wire.h
     wire_dec<wire::shared_res::Res>, wire_dec<wire::shared_res::ResAdd>, wire_dec<FieldsPacket>,
     // wire/history.h (MSG_PLAYER_HISTORY, WP-H1)
-    wire_dec<wire::history::Record>, wire_dec<wire::history::Cell>,
+    wire_dec<wire::history::Record>, wire_dec<wire::history::Cell>, wire_dec<wire::history::Pick>,
     // wire/adventure.h (MSG_ADVENTURE, WP-A of 0.7.99 + BUG-1607)
     wire_dec<wire::adventure::Hello>, wire_dec<wire::adventure::Welcome>, wire_dec<wire::adventure::Propose>,
     wire_dec<wire::adventure::Commit>, wire_dec<wire::adventure::ActChange>, wire_dec<wire::adventure::Outcome>,
@@ -1183,6 +1189,7 @@ struct RivalsFactionHdr {
     wire_dec<adventure::ext::ProposeDelta>, wire_dec<adventure::ext::Uncredit>, wire_dec<adventure::ext::DeathDelta>,
     wire_dec<adventure::ext::PropEvent>, wire_dec<adventure::ext::AbilityFx>, wire_dec<adventure::ext::TimeSync>,
     wire_dec<adventure::ext::VehicleSample>, wire_dec<adventure::ext::VehicleBatch>,
+    wire_dec<adventure::ext::PartyLifeMsg>,
     wire_dec<adv_editor_ext::EdPresence>, wire_dec<adv_editor_ext::EdLeader>, wire_dec<adv_editor_ext::BlobChunk>,
     wire_dec<adv_editor_ext::TestPlayMsg>,
     // v0.8.7 Civ/Space planner, ornaments, comm actions & Rivals codecs (BUG-1702)
@@ -1358,22 +1365,23 @@ static void fuzz_wire_modules(Rng& R, int iters)
         return x;
     });
     fuzz_struct<a::Defended>("allies Defended", R, iters, [](Rng& R) { return a::Defended{R.u8(), R.u32()}; });
+    auto fin_f32 = [](Rng& R) { return (float)((int)R.below(20001) - 10000) / 7.f; };
     fuzz_struct<a::PlaceColony>("allies PlaceColony", R, iters,
-                                [](Rng& R) { return a::PlaceColony{R.u32(), {R.f32(), R.f32(), R.f32()}}; });
+                                [&](Rng& R) { return a::PlaceColony{R.u32(), {fin_f32(R), fin_f32(R), fin_f32(R)}}; });
 
     namespace p = wire::space_planets;
-    fuzz_struct<p::Spice>("planets Spice", R, iters, [](Rng& R) {
+    fuzz_struct<p::Spice>("planets Spice", R, iters, [&](Rng& R) {
         p::Spice s; s.pol = R.u32();
         for (int n = (int)R.below(R.below(8) ? 6 : 49), i = 0; i < n; i++) {
             std::vector<float> v;
-            for (int m = (int)R.below(17), j = 0; j < m; j++) v.push_back(R.f32());
+            for (int m = (int)R.below(17), j = 0; j < m; j++) v.push_back(fin_f32(R));
             s.colonies.push_back({R.u32(), std::move(v)});
         }
         return s;
     });
-    fuzz_struct<p::SpiceTaken>("planets Taken", R, iters, [](Rng& R) {
+    fuzz_struct<p::SpiceTaken>("planets Taken", R, iters, [&](Rng& R) {
         p::SpiceTaken t{R.u32(), R.u32(), {}};
-        for (int m = (int)R.below(17), j = 0; j < m; j++) t.left.push_back(R.f32());
+        for (int m = (int)R.below(17), j = 0; j < m; j++) t.left.push_back(fin_f32(R));
         return t;
     });
     fuzz_struct<p::StarGen>("planets StarGen", R, iters, [](Rng& R) {
@@ -1524,6 +1532,75 @@ static void fuzz_wire_space_map(Rng& R, int iters)
         m::KeptDone x;
         for (int n = (int)R.below(R.below(16) ? 12 : 201), i = 0; i < n; i++) x.failed.push_back(R.u32());
         return x;
+    });
+    fuzz_struct<m::ColonyPart>("map ColonyPart", R, iters, [](Rng& R) {
+        m::ColonyPart x;
+        x.to = R.u8();
+        x.planet = R.u32();
+        x.hash = R.u32();
+        size_t n = R.below(R.below(8) ? 64u : (uint32_t)(m::kPartBytes + 1));
+        x.offset = (uint16_t)R.below((uint32_t)(m::kBlobMax - n + 1));
+        x.total = (uint16_t)(x.offset + n + R.below((uint32_t)(m::kBlobMax - x.offset - n + 1)));
+        x.bytes.resize(n);
+        for (auto& b : x.bytes)
+            b = R.u8();
+        return x;
+    });
+    struct CitiesBlob {
+        std::vector<m::City> v;
+        void write(Writer& w) const
+        {
+            auto b = m::put_cities(v);
+            w.raw(b.data(), b.size());
+        }
+        bool read(Reader& r)
+        {
+            std::vector<uint8_t> d(r.cur(), r.cur() + r.left());
+            r.skip(r.left());
+            return m::get_cities(d, v);
+        }
+    };
+    fuzz_struct<CitiesBlob>("map Cities", R, iters / 2, [](Rng& R) {
+        CitiesBlob x;
+        int n = (int)R.below(4);
+        for (int i = 0; i < n; i++) {
+            m::City c;
+            for (float& f : c.pos)
+                f = (float)((int)R.below(20001) - 10000) / 10.f;
+            c.rot[0] = 0.f; c.rot[1] = 0.f; c.rot[2] = 0.f; c.rot[3] = 1.f;
+            c.spice = (float)R.below(500);
+            c.max_size = (int32_t)R.below(65);
+            c.size = (int32_t)R.below((uint32_t)(c.max_size + 1));
+            c.turrets = R.u8();
+            c.income = (int32_t)R.u32();
+            c.happy = (float)((int)R.below(201) - 100) / 10.f;
+            c.specialty = (int32_t)R.below(4) - 1;
+            c.wall = R.u32();
+            c.name = R.str(32);
+            int nb = (int)R.below(4);
+            for (int b = 0; b < nb; b++) {
+                std::vector<uint8_t> e(m::kBuildingBytes);
+                for (auto& by : e)
+                    by = R.u8();
+                c.buildings.push_back(std::move(e));
+            }
+            x.v.push_back(std::move(c));
+        }
+        return x;
+    });
+    namespace h = wire::history;
+    fuzz_struct<h::Record>("history Record", R, iters, [](Rng& R) {
+        h::Record x;
+        x.flags = R.u8();
+        for (uint32_t& c : x.cards)
+            c = R.u32();
+        x.social = (float)((int)R.below(2001) - 1000) / 10.f;
+        x.combat = (float)((int)R.below(2001) - 1000) / 10.f;
+        return x;
+    });
+    fuzz_struct<h::Cell>("history Cell", R, iters, [](Rng& R) { return h::Cell{R.u32()}; });
+    fuzz_struct<h::Pick>("history Pick", R, iters, [](Rng& R) {
+        return h::Pick{{R.u32(), R.u32(), R.u32(), R.u32()}};
     });
 }
 
@@ -2272,6 +2349,15 @@ static void fuzz_v087_logic(uint64_t seed, int iters)
             x.vehicles.push_back(s);
         }
         return x;
+    });
+    fuzz_struct<ae::PartyLifeMsg>("ga PartyLifeMsg", R, iters, [&](Rng& R) {
+        return ae::PartyLifeMsg{
+            mk_run_hdr(R),
+            (uint8_t)(ae::LIFE_STATE + R.below(ae::LIFE_OUT_OF_LIVES - ae::LIFE_STATE + 1)),
+            (uint8_t)R.below(8),
+            (uint8_t)R.below(33),
+            R.u8(),
+        };
     });
     fuzz_struct<ed::EdPresence>("ed EdPresence", R, iters, [&](Rng& R) {
         return ed::EdPresence{key3(R), (uint8_t)R.below(2)};
