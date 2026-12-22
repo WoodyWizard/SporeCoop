@@ -221,9 +221,13 @@ static std::vector<void*> g_our_herds; // made by create_herd (puppets, proxies)
 // empty-herd rule (BUG-0255) strips only these. Herds are never destroyed by the game; a world change frees them and a
 // new object at the same address has another serial.
 static std::unordered_map<void*, uint32_t> g_our_herd_serial;
-LIFECYCLE_STATE("game.our_herds", lifecycle::kWorld | lifecycle::kSession, nullptr,
-                [] { g_our_herd_serial.clear(); },
-                []() -> size_t { return g_our_herd_serial.size(); });
+LIFECYCLE_STATE(
+    "game.our_herds", lifecycle::kWorld | lifecycle::kSession, nullptr,
+    [] {
+        g_our_herd_serial.clear();
+        g_our_herds.clear();
+    },
+    []() -> size_t { return g_our_herd_serial.size() + g_our_herds.size(); });
 static void note_our_herd(void* h)
 {
     if (!h || !skg::readable(h, 0x28))
@@ -248,9 +252,10 @@ static Update_t o_Update;
 static std::vector<void*> g_seen, g_seen_out;
 static UpdateFilter g_update_filter;
 
-// BUG-0440: see place_hold (game.h)
+// BUG-0440 / BUG-2006: see place_hold (game.h)
 struct PlaceHold {
     void* c;
+    uint32_t serial;
     net::Vec3 pos, aim;
     net::Quat rot;
     double t;
@@ -262,6 +267,7 @@ static uint32_t g_place_holds_kept = 0;
 static uint32_t g_still_holds_kept = 0; // BUG-1228: of them, standing bodies (still)
 struct TestPush {
     void* c;
+    uint32_t serial;
     net::Vec3 dir;
     float mps;
     double t;
@@ -276,7 +282,7 @@ static void place_reassert(void* c)
     double now = H->time_seconds();
     for (size_t i = 0; i < g_place_hold.size(); i++)
         if (PlaceHold& h = g_place_hold[i]; h.c == c) {
-            if (now - h.t > 0.1) { // (not placed held this frame)
+            if (now - h.t > 0.1 || (h.serial && (!skg::readable(c, 0x28) || object_serial(c) != h.serial))) {
                 g_place_hold.erase(g_place_hold.begin() + i);
                 return;
             }
@@ -297,10 +303,13 @@ static void place_reassert(void* c)
 }
 void place_hold(void* c, const net::Vec3& pos, const net::Quat& rot, const net::Vec3& aim, float back_m, bool still)
 {
+    if (!c || !skg::readable(c, 0x28))
+        return;
+    uint32_t ser = object_serial(c);
     double now = H->time_seconds();
     for (auto& h : g_place_hold)
         if (h.c == c) {
-            h = {c, pos, aim, rot, now, back_m, still};
+            h = {c, ser, pos, aim, rot, now, back_m, still};
             return;
         }
     for (size_t i = 0; i < g_place_hold.size();) // (stale ones)
@@ -309,7 +318,7 @@ void place_hold(void* c, const net::Vec3& pos, const net::Quat& rot, const net::
         else
             i++;
     if (g_place_hold.size() < 64)
-        g_place_hold.push_back({c, pos, aim, rot, now, back_m, still});
+        g_place_hold.push_back({c, ser, pos, aim, rot, now, back_m, still});
 }
 uint32_t place_holds_kept() { return g_place_holds_kept; }
 uint32_t still_holds_kept() { return g_still_holds_kept; }
@@ -323,21 +332,24 @@ void place_release(void* c)
 }
 void test_push(void* c, const net::Vec3& dir, float mps)
 {
+    if (!c || !skg::readable(c, 0x28))
+        return;
+    uint32_t ser = object_serial(c);
     double now = H->time_seconds();
     for (auto& e : g_test_push)
         if (e.c == c) {
-            e = {c, dir, mps, now};
+            e = {c, ser, dir, mps, now};
             return;
         }
     if (g_test_push.size() < 8)
-        g_test_push.push_back({c, dir, mps, now});
+        g_test_push.push_back({c, ser, dir, mps, now});
 }
 static void test_push_apply(void* c, int dt_ms)
 {
     double now = H->time_seconds();
     for (size_t i = 0; i < g_test_push.size(); i++)
         if (TestPush& e = g_test_push[i]; e.c == c) {
-            if (now - e.t > 0.1) {
+            if (now - e.t > 0.1 || (e.serial && (!skg::readable(c, 0x28) || object_serial(c) != e.serial))) {
                 g_test_push.erase(g_test_push.begin() + i);
                 return;
             }
@@ -2323,8 +2335,11 @@ void set_destroy_defer(bool on) { g_destroy_defer = on; }
 
 bool destroy_pending(void* c)
 {
+    if (!c)
+        return false;
+    uint32_t ser = skg::readable(c, 0x28) ? object_serial(c) : 0;
     for (auto& d : g_destroy_later)
-        if (d.first == c)
+        if (d.first == c && (!d.serial || ser == d.serial))
             return true;
     return false;
 }
@@ -2452,6 +2467,7 @@ static bool pose_refused(const net::Vec3* p, const net::Quat* q)
 // 0.1 m of it is lifted back to its target's height over the ground.
 struct MoundHold {
     void* c;
+    uint32_t serial;
     net::Vec3 tgt;
     double t;
 };
@@ -2460,40 +2476,58 @@ uint32_t g_mound_lifts = 0;
 
 void mound_hold(void* c, const net::Vec3& tgt)
 {
+    if (!c || !skg::readable(c, 0x28))
+        return;
+    uint32_t ser = object_serial(c);
     double now = H->time_seconds();
     for (auto& m : g_mound)
         if (m.c == c) {
+            m.serial = ser;
             m.tgt = tgt;
             m.t = now;
             return;
         }
     if (g_mound.size() < 16)
-        g_mound.push_back({c, tgt, now});
+        g_mound.push_back({c, ser, tgt, now});
 }
 
 // tests (BUG-1082, coop.tribe hang): creatures held at a height over the terrain after every physics update
 struct TestHang {
     void* c;
+    uint32_t serial;
     float agl;
     double until;
 };
 static std::vector<TestHang> g_test_hang;
+LIFECYCLE_STATE(
+    "game.holds", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] {
+        g_place_hold.clear();
+        g_test_push.clear();
+        g_mound.clear();
+        g_test_hang.clear();
+    },
+    []() -> size_t { return g_place_hold.size() + g_test_push.size() + g_mound.size() + g_test_hang.size(); });
 void test_hang(void* c, float agl, double secs)
 {
+    if (!c || !skg::readable(c, 0x28))
+        return;
+    uint32_t ser = object_serial(c);
     for (auto& h : g_test_hang)
         if (h.c == c) {
-            h = {c, agl, H->time_seconds() + secs};
+            h = {c, ser, agl, H->time_seconds() + secs};
             return;
         }
-    g_test_hang.push_back({c, agl, H->time_seconds() + secs});
+    g_test_hang.push_back({c, ser, agl, H->time_seconds() + secs});
 }
 static void test_hang_apply()
 {
     double now = H->time_seconds();
     for (size_t i = 0; i < g_test_hang.size();) {
         auto& h = g_test_hang[i];
-        if (now > h.until || !object_alive(h.c)) {
-            if (object_alive(h.c))
+        bool live = creature_listed(h.c) && object_alive(h.c) && (!h.serial || object_serial(h.c) == h.serial);
+        if (now > h.until || !live) {
+            if (live)
                 air_hold(h.c, false);
             g_test_hang.erase(g_test_hang.begin() + i);
             continue;
@@ -2584,7 +2618,7 @@ void after_physics() // gamefixes.cpp's hook of the physics update (BUG-0449), a
     double now = H->time_seconds();
     for (size_t i = 0; i < g_mound.size();) {
         auto& m = g_mound[i];
-        if (now - m.t > 0.5 || !creature_listed(m.c)) {
+        if (now - m.t > 0.5 || !creature_listed(m.c) || (m.serial && object_serial(m.c) != m.serial)) {
             g_mound.erase(g_mound.begin() + i);
             continue;
         }
@@ -3326,6 +3360,14 @@ void note_destroyed(void* obj)
         air_hold(obj, false); // CORE-04: drop air hold immediately on DestroyInstance
     if (!g_held_poses.empty())
         hold_pose(obj, false); // BUG-1754: drop held pose immediately on DestroyInstance
+    if (!g_place_hold.empty())
+        place_release(obj); // BUG-2006: drop holds immediately on DestroyInstance
+    if (!g_test_push.empty())
+        std::erase_if(g_test_push, [obj](const TestPush& e) { return e.c == obj; });
+    if (!g_mound.empty())
+        std::erase_if(g_mound, [obj](const MoundHold& m) { return m.c == obj; });
+    if (!g_test_hang.empty())
+        std::erase_if(g_test_hang, [obj](const TestHang& h) { return h.c == obj; });
 }
 void note_created() { g_live_dirty = true; }
 LiveScope::LiveScope()

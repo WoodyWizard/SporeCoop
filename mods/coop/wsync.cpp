@@ -386,29 +386,35 @@ static bool r_goal(Table& out)
         g_goal_card = skg::thiscall<bool>(has, panel, m) ? 1 : 0;
     return true;
 }
-static void* g_goal_target; // the tribe SetTargetTribe is called with outside the frame (UI: the goal card)
+static game::LiveRef g_goal_target; // the tribe SetTargetTribe is called with outside the frame (UI: the goal card)
+LIFECYCLE_STATE("wsync.goal_target", lifecycle::kSession | lifecycle::kWorld, nullptr,
+                [] { g_goal_target = {}; },
+                []() -> size_t { return g_goal_target ? 1u : 0u; });
 static void goal_task(void*)
 {
     void* mgr = mission_mgr();
     uintptr_t set = S("SporeCoop::TribeMission_SetTargetTribe");
-    void* t = g_goal_target;
-    g_goal_target = nullptr;
+    game::LiveRef t = g_goal_target;
+    g_goal_target = {};
     if (!mgr || !set || !t || game::mode_id() != modes::kTribe)
         return;
-    // BUG-1674 (#4): check npc_tribes() membership BEFORE probing object_alive(t) so a freed pointer is never dereferenced.
+    // BUG-1674 (#4) / BUG-2006: verify npc_tribes() membership and LiveRef serial before calling SetTargetTribe.
     bool still = false;
     for (auto& x : npc_tribes())
-        still |= x.t == t;
-    if (still && game::object_alive(t))
-        skg::thiscall<void>(set, mgr, t);
+        still |= x.t == t.p;
+    if (still && game::alive(t))
+        skg::thiscall<void>(set, mgr, t.p);
 }
 bool goal_target(void* tribe)
 {
     void* mgr = mission_mgr();
     if (!mgr || !tribe || game::mode_id() != modes::kTribe || current_target(mgr, nullptr) == tribe)
         return false;
-    bool pending = g_goal_target != nullptr;
-    g_goal_target = tribe; // goal_task takes the latest one
+    game::LiveRef ref = game::live_ref(tribe, kTribeNoun);
+    if (!ref)
+        return false;
+    bool pending = (bool)g_goal_target;
+    g_goal_target = ref; // goal_task takes the latest one
     if (!pending)
         H->run_outside_frame(goal_task, nullptr);
     return true;
@@ -438,8 +444,10 @@ static int s_goal(const Table& want, bool apply)
         if (want_t && cur != want_t->t) {
             n++;
             if (apply && !g_goal_target) {
-                g_goal_target = want_t->t;
-                H->run_outside_frame(goal_task, nullptr);
+                if (game::LiveRef ref = game::live_ref(want_t->t, kTribeNoun)) {
+                    g_goal_target = ref;
+                    H->run_outside_frame(goal_task, nullptr);
+                }
             }
         }
     }
@@ -1653,7 +1661,7 @@ static void reset_world_state()
     g_marker_tries.clear();
     g_marker_mine.clear();
     g_marker_tab_was = 0;
-    g_goal_target = nullptr;
+    g_goal_target = {};
     g_gone_mission = nullptr;
     g_nest_pending_since = -1;
     for (auto& g : g_guest)
@@ -2024,8 +2032,9 @@ static int c_wsync(void*, int argc, const char* const* argv, SkOut* out)
         uint32_t np = (uint32_t)strtoul(argv[2], nullptr, 16);
         for (auto& t : npc_tribes())
             if (t.pol == np) {
-                g_goal_target = t.t;
-                H->run_outside_frame(goal_task, nullptr);
+                g_goal_target = game::live_ref(t.t, kTribeNoun);
+                if (g_goal_target)
+                    H->run_outside_frame(goal_task, nullptr);
                 H->out_printf(out, "goal %08X set\n", np);
                 return 0;
             }

@@ -574,7 +574,7 @@ void send_member_anims(double now);
 void theme_forget();
 void theme_session_end();                   // BUG-1496: the relay's slots stop (in Tribe) or wait for the return
 void theme_stop_outside(net::Reader& r);   // BUG-1496: a kind 6 stop while this game is not in Tribe
-void theme_tick();                         // BUG-1496: in Tribe, every frame
+void theme_tick();                         // BUG-1496 / BUG-2017: every frame (mode-exit audio cleanup + deferred stops)
 extern uint32_t g_theme_ended, g_theme_later_n, g_theme_lost;
 void on_theme(uint8_t kind, net::Reader& r);
 extern bool g_party_fix;

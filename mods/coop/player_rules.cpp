@@ -949,18 +949,16 @@ static Release_t o_Release;
 static uint32_t g_hold_tx, g_hold_rx, g_hold_done, g_hold_nocopy, g_drop_tx, g_drop_rx, g_put_tx, g_put_rx, g_hold_other;
 static uint32_t g_hold_last_noun, g_put_fast, g_put_near;
 struct Carried {        // the partner's copy of an object a player carries (or threw), in this game
-    void* obj = nullptr;
-    uint32_t noun = 0;
+    game::LiveRef ref{};
     bool held = false;
     bool dropped = false; // the player let go of it: released here at its first rest point
 };
 static std::map<uint8_t, Carried> g_carried; // player id -> its object here
 // BUG-0814 (not reproduced, docs/re/creature.md#creature-freed-block-reuse): the game's destroy of a holding puppet
 // releases its hold slot and the copy falls; `coop.rules carry` shows the last copy held for each player (tests)
-static std::map<uint8_t, std::pair<void*, uint32_t>> g_last_copy; // tests: player -> (object, noun) last held here
+static std::map<uint8_t, game::LiveRef> g_last_copy; // tests: player -> object LiveRef last held here
 struct Thrown {          // this game's own object after the own creature let go of it: watched until it rests
-    void* obj = nullptr;
-    uint32_t noun = 0;
+    game::LiveRef ref{};
     double t0 = 0, still_since = 0;
     net::Vec3 last{};       // where it was at still_since
     net::Vec3 sent{1e9f, 0, 0}; // the position sent last
@@ -968,8 +966,7 @@ struct Thrown {          // this game's own object after the own creature let go
 };
 static std::vector<Thrown> g_thrown;
 struct Put {             // the partner's copy put where the thrower's object rests: held there for 3 s (its own fall
-    void* obj;           // and roll after the release moved it 14-17 m in the other game: lab 20261105-234535)
-    uint32_t noun;
+    game::LiveRef ref{}; // and roll after the release moved it 14-17 m in the other game: lab 20261105-234535)
     net::Vec3 pos;
     double until;
 };
@@ -977,7 +974,11 @@ static std::vector<Put> g_puts;
 // the last position of an object both games agreed on (a rest point sent, or a put of the partner's): the identity of a
 // carried object is its noun and this position (a creature walking into the copy pushed it 6-7 m away in one game:
 // matched by its position then the other game had no object there, lab 20261106-001636)
-static std::map<void*, net::Vec3> g_synced;
+struct SyncedPos {
+    game::LiveRef ref{};
+    net::Vec3 pos{};
+};
+static std::map<uint32_t, SyncedPos> g_synced; // BUG-2006: keyed by object serial with LiveRef validation
 static bool g_in_relay = false;
 CALL_GUARD("player_rules.carry_relay", g_in_relay); // BUG-1047
 
@@ -1044,10 +1045,13 @@ typedef void(SK_CDECL* ObjContact_t)(void*, void*, uint32_t, float*, float*, uin
 static ObjContact_t o_ObjContact;
 static bool is_local_thrown_obj(void* obj, double now)
 {
-    if (!obj)
+    if (!obj || !skg::readable(obj, 0x28))
+        return false;
+    uint32_t ser = game::object_serial(obj);
+    if (!ser)
         return false;
     for (const auto& t : g_thrown)
-        if (t.obj == obj && now - t.t0 <= 12.0)
+        if (t.ref.p == obj && t.ref.serial == ser && now - t.t0 <= 12.0)
             return true;
     return false;
 }
@@ -1152,15 +1156,16 @@ static bool SK_THISCALL h_Hold(void* c, void* obj, uint32_t slot, bool replace)
                 (is_host() || is_guest()) && carry_noun(obj, &gd, &noun) && game::object_position(gd, at);
     if (!mine && c == game::avatar())
         g_hold_other++;
-    if (mine) {
-        auto sy = g_synced.find(gd);
-        if (sy != g_synced.end() && net::dist(sy->second, at) < 15.f)
-            at = sy->second;
+    uint32_t ser = (mine && gd && skg::readable(gd, 0x28)) ? game::object_serial(gd) : 0;
+    if (mine && ser) {
+        auto sy = g_synced.find(ser);
+        if (sy != g_synced.end() && sy->second.ref.p == gd && net::dist(sy->second.pos, at) < 15.f)
+            at = sy->second.pos;
     }
     bool r = o_Hold(c, obj, slot, replace);
     if (mine && r) {
         for (auto it = g_thrown.begin(); it != g_thrown.end();)
-            it = it->obj == gd ? g_thrown.erase(it) : std::next(it);
+            it = (it->ref.p == gd || (ser && it->ref.serial == ser)) ? g_thrown.erase(it) : std::next(it);
         carry_send(K_HOLD, own_id(), noun, &at);
         g_hold_tx++;
         H->log(M, SK_INFO, "rules: the own creature picked up a %s at (%.1f %.1f %.1f): sent (creature.carry_relay)",
@@ -1181,12 +1186,16 @@ static bool SK_THISCALL h_Release(void* c, void* obj, int a, int b)
     if (mine && r) {
         carry_send(K_DROP, own_id(), noun, nullptr);
         g_drop_tx++;
-        Thrown t;
-        t.obj = gd;
-        t.noun = noun;
-        t.t0 = t.still_since = t.t_moved = H->time_seconds();
-        game::object_position(gd, t.last);
-        g_thrown.push_back(t);
+        game::LiveRef ref = game::live_ref(gd, noun);
+        if (!ref && gd && skg::readable(gd, 0x28) && game::object_alive(gd))
+            ref = game::LiveRef{gd, game::object_serial(gd), noun};
+        if (ref && ref.serial) {
+            Thrown t;
+            t.ref = ref;
+            t.t0 = t.still_since = t.t_moved = H->time_seconds();
+            game::object_position(gd, t.last);
+            g_thrown.push_back(t);
+        }
     }
     return r;
 }
@@ -1195,7 +1204,7 @@ static void carry_tick(double now)
 {
     for (auto it = g_thrown.begin(); it != g_thrown.end();) { // own thrown objects: where they come to rest
         net::Vec3 p;
-        if (!obj_listed(it->obj, it->noun) || !game::object_position(it->obj, p)) {
+        if (!game::alive(it->ref) || !game::object_position(it->ref.p, p)) {
             it = g_thrown.erase(it);
             continue;
         }
@@ -1213,10 +1222,11 @@ static void carry_tick(double now)
             if (v >= 1.0f)
                 g_put_fast++;
             if (net::dist(p, it->sent) > 0.3f || (v <= 0.05f && net::dist(p, it->sent) > 0.05f)) {
-                carry_send(K_PUT, own_id(), it->noun, &p);
+                carry_send(K_PUT, own_id(), it->ref.noun, &p);
                 g_put_tx++;
                 it->sent = p;
-                g_synced[it->obj] = p;
+                if (it->ref.serial)
+                    g_synced[it->ref.serial] = {it->ref, p};
             }
         }
         if (now - it->t0 >= 60.0) // (60 s: a rock that lay still for a while may be pushed on again, by its thrower too)
@@ -1225,7 +1235,7 @@ static void carry_tick(double now)
             ++it;
     }
     for (auto it = g_puts.begin(); it != g_puts.end();) {
-        void* sp = obj_listed(it->obj, it->noun) ? game::cast(it->obj, 0x1186577) : nullptr;
+        void* sp = game::alive(it->ref) ? game::cast(it->ref.p, 0x1186577) : nullptr;
         if (!sp || now > it->until) {
             it = g_puts.erase(it);
             continue;
@@ -1256,11 +1266,9 @@ static void carry_tick(double now)
         return;
     s_prune_at = now;
     for (auto it = g_synced.begin(); it != g_synced.end();) // (a few entries: the objects carried in this session)
-        it = obj_listed(it->first, kRockNoun) || obj_listed(it->first, kOrnamentNoun) || obj_listed(it->first, kFruitNoun)
-                 ? std::next(it)
-                 : g_synced.erase(it);
+        it = game::alive(it->second.ref) ? std::next(it) : g_synced.erase(it);
     for (auto& [id, cr] : g_carried) { // a copy the game freed (a load, the stage's end)
-        if (cr.obj && !obj_listed(cr.obj, cr.noun))
+        if (cr.ref && !game::alive(cr.ref))
             cr = Carried{};
     }
 }
@@ -1291,18 +1299,21 @@ static void carry_rx(uint8_t kind, uint8_t from, net::Reader& r)
     callguard::Hold in_relay(g_in_relay);
     if (kind == K_HOLD) {
         g_hold_rx++;
-        if (cr.held && cr.obj && pup && obj_listed(cr.obj, cr.noun)) {
-            if (void* sp = game::cast(cr.obj, 0x1186577))
+        if (cr.held && game::alive(cr.ref) && pup) {
+            if (void* sp = game::cast(cr.ref.p, 0x1186577))
                 o_Release(pup, sp, 0, 0);
         }
         cr = Carried{};
         void* o = game::find_object(noun, p, 6.0f); // (the copy may have rolled a few m after its last rest point)
         void* sp = o ? game::cast(o, 0x1186577) : nullptr;
         if (sp && pup && game::is_puppet(pup) && o_Hold(pup, sp, 0, true)) {
-            cr.obj = o;
-            cr.noun = noun;
-            cr.held = true;
-            g_last_copy[player] = {o, noun};
+            game::LiveRef ref = game::live_ref(o, noun);
+            if (!ref && skg::readable(o, 0x28) && game::object_alive(o))
+                ref = game::LiveRef{o, game::object_serial(o), noun};
+            cr.ref = ref;
+            cr.held = (bool)ref;
+            if (ref)
+                g_last_copy[player] = ref;
             g_hold_done++;
         } else {
             g_hold_nocopy++;
@@ -1318,18 +1329,19 @@ static void carry_rx(uint8_t kind, uint8_t from, net::Reader& r)
         cr.dropped = true;
     } else if (kind == K_PUT) {
         g_put_rx++;
-        if (cr.held && cr.dropped && cr.obj && obj_listed(cr.obj, cr.noun)) {
+        if (cr.held && cr.dropped && game::alive(cr.ref)) {
             if (pup) {
-                if (void* sp = game::cast(cr.obj, 0x1186577))
+                if (void* sp = game::cast(cr.ref.p, 0x1186577))
                     o_Release(pup, sp, 0, 0);
             }
             cr.held = false;
         }
-        if (cr.obj && !cr.held && obj_listed(cr.obj, cr.noun)) { // (the copy stays the player's for the next rest point)
+        if (cr.ref && !cr.held && game::alive(cr.ref)) { // (the copy stays the player's for the next rest point)
             for (auto it = g_puts.begin(); it != g_puts.end();)
-                it = it->obj == cr.obj ? g_puts.erase(it) : std::next(it);
-            g_puts.push_back({cr.obj, cr.noun, p, H->time_seconds() + 3.0});
-            g_synced[cr.obj] = p;
+                it = (it->ref.p == cr.ref.p && it->ref.serial == cr.ref.serial) ? g_puts.erase(it) : std::next(it);
+            g_puts.push_back({cr.ref, p, H->time_seconds() + 3.0});
+            if (cr.ref.serial)
+                g_synced[cr.ref.serial] = {cr.ref, p};
         }
     }
 }
@@ -1361,22 +1373,22 @@ static std::string carry_dump()
         }
     for (auto& [id, cr] : g_carried) {
         net::Vec3 p{};
-        if (cr.obj && obj_listed(cr.obj, cr.noun))
-            game::object_position(cr.obj, p);
-        snprintf(b, sizeof b, "copy of player %u obj=%p held=%d pos=(%.1f %.1f %.1f)\n", id, cr.obj, (int)cr.held, p.x, p.y, p.z);
+        if (game::alive(cr.ref))
+            game::object_position(cr.ref.p, p);
+        snprintf(b, sizeof b, "copy of player %u obj=%p held=%d pos=(%.1f %.1f %.1f)\n", id, cr.ref.p, (int)cr.held, p.x, p.y, p.z);
         out += b;
     }
     // BUG-0814 (tests): the last copy held for each player, also after its carry state ended: the game's own fields
     // (the held object +0x71: 1 = held by a creature; its physics component 0x116DD1B +0x1F0: 3 = attached)
     for (auto& [id, lc] : g_last_copy) {
-        bool l = obj_listed(lc.first, lc.second);
-        void* sp = l ? game::cast(lc.first, 0x1186577) : nullptr;
-        void* ph = l ? game::cast(lc.first, 0x116DD1B) : nullptr;
+        bool l = game::alive(lc);
+        void* sp = l ? game::cast(lc.p, 0x1186577) : nullptr;
+        void* ph = l ? game::cast(lc.p, 0x116DD1B) : nullptr;
         net::Vec3 q{};
         if (l)
-            game::object_position(lc.first, q);
+            game::object_position(lc.p, q);
         snprintf(b, sizeof b, "last copy of player %u obj=%p listed=%d game_held=%d phys=%d pos=(%.1f %.1f %.1f)\n",
-                 id, lc.first, (int)l, sp && skg::readable((uint8_t*)sp + 0x71, 1) ? (int)*((uint8_t*)sp + 0x71) : -1,
+                 id, lc.p, (int)l, sp && skg::readable((uint8_t*)sp + 0x71, 1) ? (int)*((uint8_t*)sp + 0x71) : -1,
                  ph && skg::readable((uint8_t*)ph + 0x1F0, 4) ? *(int*)((uint8_t*)ph + 0x1F0) : -1, q.x, q.y, q.z);
         out += b;
     }
@@ -1399,8 +1411,9 @@ static bool g_ufo_tribe_fix = true;
 COOP_FIX("tribe.ufo_mirror", "BUG-1543", g_ufo_tribe_fix,
          "tribe: the guest sees the host's visiting drama UFO spaceship");
 static bool ufo_stage() { return tribe_logic::ufo_mirror_stage(g_ufo_tribe_fix, game::mode_id()); }
+static constexpr uint32_t kUfoNounM = 0x018EBADCu;
 struct UfoMirror {
-    void* u = nullptr;
+    game::LiveRef ref{};
     net::Vec3 pos{};
     net::Quat rot{0, 0, 0, 1};
 };
@@ -1409,6 +1422,20 @@ static double g_ufo_rx_at = -1e9, g_ufo_tx_at = 0, g_ufo_had_at = -1e9;
 static uint32_t g_ufo_tx, g_ufo_rx, g_ufo_made, g_ufo_gone, g_ufo_freed;
 static unsigned g_ufo_stripped; // BUG-0817: saves' references to a mirror written as null
 static uintptr_t a_SpawnEventUFO;
+LIFECYCLE_STATE(
+    "player_rules.ufo_mirrors", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] {
+        for (auto& m : g_ufo_mirrors) {
+            if (!game::leaving_stage() && ufo_stage() && game::alive(m.ref)) {
+                game::destroy_creature(m.ref.p);
+                g_ufo_gone++;
+            }
+        }
+        g_ufo_mirrors.clear();
+        g_ufo_rx_at = -1e9;
+        g_ufo_had_at = -1e9;
+    },
+    []() -> size_t { return g_ufo_mirrors.size(); });
 
 static std::string ufo_dump()
 {
@@ -1448,8 +1475,8 @@ static std::string ufo_dump()
 
 static void ufo_mirror_drop(size_t i)
 {
-    if (g_ufo_mirrors[i].u && game::ufo_listed(g_ufo_mirrors[i].u) && game::object_alive(g_ufo_mirrors[i].u)) {
-        game::destroy_creature(g_ufo_mirrors[i].u); // the deferred path (any cGameData)
+    if (game::alive(g_ufo_mirrors[i].ref)) {
+        game::destroy_creature(g_ufo_mirrors[i].ref.p); // the deferred path (any cGameData)
         g_ufo_gone++;
     }
     g_ufo_mirrors.erase(g_ufo_mirrors.begin() + (long)i);
@@ -1485,8 +1512,6 @@ static void ufo_place(void* u, const net::Vec3& p, const net::Quat& q)
     memcpy((uint8_t*)u + 0x750, &vp, 12);
 }
 
-static constexpr uint32_t kUfoNounM = 0x018EBADCu;
-
 // BUG-0817: the mirror ship is a real type 7 UFO of the guest's game: a save the guest made while it was over the
 // players wrote it like the game's own (only Space had a ship filter, squadron.cpp BUG-0522), and the guest's world
 // had the host's ship back after a solo load (coop_ufo_mirror_save.py). A savestrip filter writes a null reference
@@ -1498,8 +1523,9 @@ static bool ufo_save_filter(void* o, uint32_t noun)
 {
     if (!g_ufo_strip_fix || noun != kUfoNounM || g_ufo_mirrors.empty())
         return false;
+    uint32_t ser = (o && skg::readable(o, 0x28)) ? game::object_serial(o) : 0;
     for (auto& m : g_ufo_mirrors)
-        if (m.u == o) {
+        if (m.ref.p == o && m.ref.serial != 0 && ser == m.ref.serial) {
             if (!g_ufo_stripped++)
                 H->log(M, SK_INFO, "rules: the mirror of the host's UFO is kept out of this save (creature.ufo_save_strip)");
             return true;
@@ -1579,22 +1605,26 @@ void tick(double now)
         return;
     }
     for (auto& m : g_ufo_mirrors) {
-        if (m.u && (!game::ufo_listed(m.u) || !game::object_alive(m.u))) { // freed by the game (a load, a cleanup)
-            m.u = nullptr;
+        if (m.ref && !game::alive(m.ref)) { // freed by the game (a load, a cleanup)
+            m.ref = {};
             g_ufo_freed++;
         }
-        if (!m.u && a_SpawnEventUFO) {
+        if (!m.ref && a_SpawnEventUFO) {
             struct { float x, y, z; } vp{m.pos.x, m.pos.y, m.pos.z};
             using Spawn_t = void*(SK_STDCALL*)(const void*, float, bool);
-            m.u = ((Spawn_t)a_SpawnEventUFO)(&vp, 0.f, false);
-            if (m.u) {
+            void* u = ((Spawn_t)a_SpawnEventUFO)(&vp, 0.f, false);
+            if (u) {
+                game::note_created();
+                m.ref = game::live_ref(u, kUfoNounM);
+                if (!m.ref && skg::readable(u, 0x28) && game::object_alive(u))
+                    m.ref = game::LiveRef{u, game::object_serial(u), kUfoNounM};
                 g_ufo_made++;
                 H->log(M, SK_INFO, "rules: the host's UFO is shown here at (%.1f %.1f %.1f) (%s)", m.pos.x, m.pos.y,
                        m.pos.z, game::in_creature_stage() ? "creature.ufo_mirror" : "tribe.ufo_mirror");
             }
         }
-        if (m.u)
-            ufo_place(m.u, m.pos, m.rot);
+        if (m.ref)
+            ufo_place(m.ref.p, m.pos, m.rot);
     }
 }
 
@@ -1617,21 +1647,29 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             g_stun_bad++;
             return;
         }
-        // BUG-1650 / BUG-1685 / BUG-1773 (EARLY-13): Guest -> Host PvP stun validated and applied/relayed by Host.
+        // BUG-1650 / BUG-1685 / BUG-1773 (EARLY-13) / BUG-2006: Guest -> Host PvP stun validated (stage, live sender, range <= 80m) before applying/relaying.
         if (is_host() && from != 0) {
-            if (p == from || p >= 8 || !pvp_allowed(from, p))
+            if (p == from || p >= 8 || !stun_stage_ok() || !pvp_allowed(from, p))
+                return;
+            void* att_pup = relay_puppet(from);
+            if (!att_pup || game::is_dead(att_pup))
                 return;
             if (p == 0) {
                 void* av = game::avatar();
-                if (!o_Stun || !av || !stun_stage_ok() || game::is_dead(av))
+                if (!o_Stun || !av || game::is_dead(av))
                     return;
-                void* att_pup = relay_puppet(from);
-                if (melee && att_pup && guest_drops_air_hit(av, att_pup, kChargeType))
+                if (net::dist(game::position(att_pup), game::position(av)) > 80.f)
+                    return;
+                if (melee && guest_drops_air_hit(av, att_pup, kChargeType))
                     return;
                 o_Stun(av, secs);
                 g_stun_got_player++;
                 g_stun_last = secs;
             } else {
+                void* vic_pup = relay_puppet(p);
+                if (!vic_pup || game::is_dead(vic_pup) ||
+                    net::dist(game::position(att_pup), game::position(vic_pup)) > 80.f)
+                    return;
                 net::Writer w;
                 w.u8(K_STUN_PLAYER);
                 w.u8(p);
@@ -1714,12 +1752,22 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         if (!r.ok() || !std::isfinite(secs) || secs <= 0 || secs > 30)
             return;
         if (to_player && from != 0 && is_host()) {
-            if (p == from || p >= 8 || !pvp_allowed(from, p))
+            if (p == from || p >= 8 || !stun_stage_ok() || !pvp_allowed(from, p))
+                return;
+            void* att_pup = relay_puppet(from);
+            if (!att_pup || game::is_dead(att_pup))
                 return;
             if (p == 0) {
-                if (game::in_creature_stage())
-                    spit_rx(game::avatar(), secs);
+                void* av = game::avatar();
+                if (!game::in_creature_stage() || !av || game::is_dead(av) ||
+                    net::dist(game::position(att_pup), game::position(av)) > 80.f)
+                    return;
+                spit_rx(av, secs);
             } else {
+                void* vic_pup = relay_puppet(p);
+                if (!vic_pup || game::is_dead(vic_pup) ||
+                    net::dist(game::position(att_pup), game::position(vic_pup)) > 80.f)
+                    return;
                 net::Writer w;
                 w.u8(K_SPIT_PLAYER);
                 w.u8(p);

@@ -3656,7 +3656,9 @@ static void save_start()
 {
     g_strip_now.clear();
     g_saved_chiefs.clear();
-    if (g_chief_save_fix && !g_chief_scale.empty() && game::mode_id() == modes::kTribe) {
+    // BUG-2005: Save & Quit / Editor-exit saves can run after mode_id() has already left kTribe while
+    // Tribe citizens, epic, and guest mirrors/traps are still live; gate on live tracked state instead.
+    if (g_chief_save_fix && !g_chief_scale.empty()) {
         for (const auto& [c, state] : g_chief_scale) {
             game::LiveRef ref{c, state.serial, kMemberNoun};
             if (!game::alive(ref))
@@ -3668,46 +3670,48 @@ static void save_start()
             vcall<void>((uint8_t*)c + 0xC0, 0x40 / 4, state.base);
         }
     }
-    if (is_host() && game::mode_id() == modes::kTribe)
-        (void)epic_save_strip_start(); // BUG-1988: strip live co-op epic from .spo in-place without destroying it
-    if (!is_guest() || game::mode_id() != modes::kTribe)
+    if (is_host() && g_epic)
+        (void)epic_save_strip_start(); // BUG-1988 / BUG-2005: strip live co-op epic from .spo in-place without destroying it
+    if (!is_guest())
         return;
     // BUG-1625: tribe::save_start runs before tribe_rivals::save_start restores perspective, so check the
     // real world player tribe rather than the guest's swapped g_my_tribe (otherwise g_my_tribe leaks half-stripped).
     void* world_pt = tribe_rivals::perspective_swapped() ? tribe_rivals::orig_player_tribe() : player_tribe();
     std::vector<void*> made;
-    for (void* t : all_tribes()) {
-        bool whole = t != world_pt && ours_in(g_ours_t, t);
-        if (whole) {
-            made.push_back(t);
-            g_strip_now.insert(t);
-            if (void* hut = F<void*>(t, 0x368))
-                g_strip_now.insert(hut);
-            for (uintptr_t off : {(uintptr_t)0x36C, (uintptr_t)0x380}) {
-                void** b = F<void**>(t, off);
-                void** e = F<void**>(t, off + 4);
-                for (void** it = b; it && it < e && e - b < 64; ++it)
-                    if (*it)
-                        g_strip_now.insert(*it);
+    if (!g_ours_t.empty() || !g_ours_c.empty()) {
+        for (void* t : all_tribes()) {
+            bool whole = t != world_pt && ours_in(g_ours_t, t);
+            if (whole) {
+                made.push_back(t);
+                g_strip_now.insert(t);
+                if (void* hut = F<void*>(t, 0x368))
+                    g_strip_now.insert(hut);
+                for (uintptr_t off : {(uintptr_t)0x36C, (uintptr_t)0x380}) {
+                    void** b = F<void**>(t, off);
+                    void** e = F<void**>(t, off + 4);
+                    for (void** it = b; it && it < e && e - b < 64; ++it)
+                        if (*it)
+                            g_strip_now.insert(*it);
+                }
             }
-        }
-        for (uintptr_t off : {kMembersOff, (uintptr_t)0x354}) {
-            void**& b = F<void**>(t, off);
-            void**& e = F<void**>(t, off + 4);
-            if (!b || e < b || e - b > 256)
-                continue;
-            void** w = b;
-            for (void** it = b; it != e; ++it) {
-                void* c = *it ? (off == kMembersOff ? *it : (uint8_t*)*it - 0xC0) : nullptr;
-                if (c && (whole || ours_in(g_ours_c, c))) {
-                    g_took_t.push_back({t, off, *it, c, game::object_serial(c)});
-                    g_strip_now.insert(c);
-                } else
-                    *w++ = *it;
+            for (uintptr_t off : {kMembersOff, (uintptr_t)0x354}) {
+                void**& b = F<void**>(t, off);
+                void**& e = F<void**>(t, off + 4);
+                if (!b || e < b || e - b > 256)
+                    continue;
+                void** w = b;
+                for (void** it = b; it != e; ++it) {
+                    void* c = *it ? (off == kMembersOff ? *it : (uint8_t*)*it - 0xC0) : nullptr;
+                    if (c && (whole || ours_in(g_ours_c, c))) {
+                        g_took_t.push_back({t, off, *it, c, game::object_serial(c)});
+                        g_strip_now.insert(c);
+                    } else
+                        *w++ = *it;
+                }
+                for (void** it = w; it != e; ++it)
+                    *it = nullptr;
+                e = w;
             }
-            for (void** it = w; it != e; ++it)
-                *it = nullptr;
-            e = w;
         }
     }
     if (!made.empty()) {
@@ -4033,7 +4037,7 @@ bool form_species_state(void* ctrl, FormSpecies& s)
     // the tribe nouns as FormTribe counts them (0xCC6478: GetData with the same callbacks, (+8 - +4) / 4)
     void* nm = skg::cdecl_call<void*>(a_Mgr);
     void* list = nm ? skg::thiscall<void*>(a_Data, nm, a_Cb1, a_Cb2, a_Cb3, a_Cb4, kTribeNoun) : nullptr;
-    if (!skg::readable(list, 12))
+    if (!list || !skg::readable(list, 12))
         return false;
     s.tribes = (int)((F<uintptr_t>(list, 8) - F<uintptr_t>(list, 4)) / 4);
     void* props = *(void**)a_Props;
@@ -5689,11 +5693,10 @@ void tick(double now)
         frame_tool_run();
     village_stamps_tick(now); // BUG-0947
     species_tick(now);        // BUG-1271 (also after the session: the members the mod changed go back)
-    if (game::mode_id() == modes::kTribe) {
+    if (game::mode_id() == modes::kTribe)
         hand_repair_tick(now); // BUG-1335
-        if (g_ok)
-            theme_tick(); // BUG-1496
-    }
+    if (g_ok)
+        theme_tick(); // BUG-1496 / BUG-2017: also detects kTribe exit (e.g. Tribal Outfitter) for audio cleanup
     tribe_rivals::tick_any_stage(now); // RTS-05 / BUG-1564: Creature-stage pack snapshot & mode-exit cleanup
     epic_stash_tick(now); // BUG-1858: track Host Outfitter visit & restore stashed epic upon return
     if (!active())
@@ -6182,7 +6185,7 @@ std::vector<syncdbg::Entry> sync_entries()
         g_host.members.for_each([&](HEntry& e_) {
             void* const c = e_.ref.p;
             HMember& h = e_.data;
-            if ((npc::entries_listed() ? game::listed(c) : game::object_alive(c)) && h.body_since == 0)
+            if ((npc::entries_listed() ? hm_ok(e_) : game::object_alive(c)) && h.body_since == 0)
                 v.push_back({"t" + std::to_string(e_.id), game::position(c), game::orientation(c)});
         });
     } else {

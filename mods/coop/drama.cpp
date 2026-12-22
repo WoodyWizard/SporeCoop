@@ -133,7 +133,7 @@ COOP_FIX("tribe.attack_target", "BUG-1078", g_attack_target_fix,
          "tribe: a creature attack whose attacked village is gone (removed by the re-alignment) forgets it before it starts");
 static uintptr_t a_EvGetObj, a_EvSetObj;
 static unsigned g_targets_dropped;
-constexpr uint32_t kAttackTribeKey = 0x5F11333, kTribeType = 0x4F396A66;
+constexpr uint32_t kAttackTribeKey = 0x5F11333, kTribeType = 0x4F396A66, kTribeNoun = 0x018C6D19u;
 
 static void* attack_tribe(void* ev)
 {
@@ -163,7 +163,7 @@ static void drop_stale_attack_tribe(void* ev, const char* why)
     void* t = attack_tribe(ev);
     if (!t || attack_place(t) || !a_EvSetObj)
         return;
-    bool alive = game::object_alive(t);
+    bool alive = game::listed(t, kTribeNoun);
     skg::thiscall<void>(a_EvSetObj, ev, kAttackTribeKey, (void*)nullptr);
     g_targets_dropped++;
     H->log(M, SK_INFO, "drama: the creature attack's village %p is gone (no hut, %s): forgotten before %s (tribe.attack_target, BUG-1078)",
@@ -565,7 +565,7 @@ std::string debug(const std::vector<std::string>& a)
         }
         void* t = attack_tribe(ev);
         snprintf(b, sizeof b, "attack_target event=%p tribe=%p place=%p alive=%d fix=%d dropped=%u\n", ev, t,
-                 t ? attack_place(t) : nullptr, t ? (int)game::object_alive(t) : -1, (int)g_attack_target_fix,
+                 t ? attack_place(t) : nullptr, t ? (int)game::listed(t, kTribeNoun) : -1, (int)g_attack_target_fix,
                  g_targets_dropped);
         return b;
     }

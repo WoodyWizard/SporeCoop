@@ -64,11 +64,13 @@ LIFECYCLE_STATE(
 
 void on_tribe_max_hp_msg(net::Reader& r)
 {
+    if (game::mode_id() != modes::kTribe)
+        return;
     uint8_t n = r.u8();
     for (int i = 0; i < n && r.ok(); i++) {
         uint16_t id = r.u16();
         float mh = r.f32();
-        if (r.ok() && std::isfinite(mh) && mh > 0.f)
+        if (r.ok() && std::isfinite(mh) && mh > 0.f && mh <= 100000.f)
             g_host_max_hp[id] = mh;
     }
 }
@@ -344,10 +346,12 @@ void guest_state(net::Reader& r)
         }
         if (c && !mirror_ok(e)) { // (BUG-0844: also another object at its address)
             MIRROR_LOG("tribe: mirror #%u: its object is gone (not removed by the mod, BUG-0685)", id);
-            if (g_member_lifetime_fix && game::object_alive(c))
+            bool c_listed = game::listed(c);
+            if (g_member_lifetime_fix && c_listed)
                 g_guest.stale++;
             g_guest.mirrors.detach(id);
-            game::air_hold(c, false); // (BUG-0946)
+            if (!c_listed || game::object_serial(c) == e.ref.serial)
+                game::air_hold(c, false); // (BUG-0946 / BUG-2006)
             g.air = false;
             c = nullptr;
         }

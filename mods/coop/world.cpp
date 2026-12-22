@@ -1144,10 +1144,19 @@ PLAYER_STATE(
     [](uint8_t id) {
         g_pause_wait_logged.erase(id);
         g_share_asked.erase(id);
+        g_share_serial.erase(id);
     },
-    [](uint8_t id) -> size_t { return g_pause_wait_logged.count(id) + g_share_asked.count(id); });
-SESSION_STATE("world.pause_wait_log_sess", nullptr, [] { g_pause_wait_logged.clear(); },
-              []() -> size_t { return g_pause_wait_logged.size(); });
+    [](uint8_t id) -> size_t {
+        return g_pause_wait_logged.count(id) + g_share_asked.count(id) + g_share_serial.count(id);
+    });
+SESSION_STATE(
+    "world.pause_wait_log_sess", nullptr,
+    [] {
+        g_pause_wait_logged.clear();
+        g_share_asked.clear();
+        g_share_serial.clear();
+    },
+    []() -> size_t { return g_pause_wait_logged.size() + g_share_asked.size() + g_share_serial.size(); });
 const char* share_pause_block_reason()
 {
     return share_logic::share_pause_blocker(g_share_not_paused_fix, host_busy::local_ui_pause_why());
@@ -3257,8 +3266,11 @@ static bool in_stage(uint32_t m)
 // Present and the menu's planet faulted (docs/re/space.md 8.3).
 bool load_slot(const std::wstring& slot, const std::string& planet_file, std::string& err, const std::string& share_host)
 {
-    if (H)
-        g_load_started_at = H->time_seconds(); // BUG-1687 (#7): arm keepalive grace before blocking load
+    if (!H) {
+        err = "load symbols missing";
+        return false;
+    }
+    g_load_started_at = H->time_seconds(); // BUG-1687 (#7): arm keepalive grace before blocking load
     if (!H->sym("Resource::GetDatabaseByID") || !H->sym("Simulator::cGamePersistenceManager::LoadGameByName")) {
         err = "load symbols missing";
         return false;

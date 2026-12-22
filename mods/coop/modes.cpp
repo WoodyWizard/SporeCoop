@@ -1086,8 +1086,10 @@ static bool space_alive(void* u)
 
 bool space_retired(void* u)
 {
+    if (!u)
+        return false;
     for (auto& r : g_retired)
-        if (r.u == u)
+        if (r.u == u && (!r.serial || (skg::readable(u, 0x28) && game::object_serial(u) == r.serial)))
             return true;
     return false;
 }

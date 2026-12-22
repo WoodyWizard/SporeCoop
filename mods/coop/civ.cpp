@@ -1659,7 +1659,7 @@ static void planner_out_tick(double now)
             i++;
             continue;
         }
-        auto bl = city_ok ? vec_of((uint8_t*)o.city + kCityBuildings) : std::vector<void*>{};
+        auto bl = (city_ok && o.city) ? vec_of((uint8_t*)o.city + kCityBuildings) : std::vector<void*>{};
         bool in = std::find(bl.begin(), bl.end(), o.b) != bl.end(); // (pointers only: a removed one may be freed)
         bool kept = civlogic::planner_kept(city_ok, in, in && game::noun_id(o.b) == o.noun);
         if (kept) {
@@ -3942,7 +3942,7 @@ static std::unordered_set<void*> g_veh_live;
 void* veh_mirror(uint16_t id)
 {
     GvRef it = gv_find(id);
-    if (!it || !it.v || (g_veh_lifetime_fix && !gv_ok(it))) // (BUG-0951)
+    if (!it || !it.v)
         return nullptr;
     if (H->frame_index() != g_veh_live_frame) {
         g_veh_live_frame = H->frame_index();
@@ -3950,7 +3950,11 @@ void* veh_mirror(uint16_t id)
         for (void* v : all_vehicles())
             g_veh_live.insert(v);
     }
-    return g_veh_live.count(it.v) ? it.v : nullptr;
+    if (!g_veh_live.count(it.v))
+        return nullptr;
+    if (g_veh_lifetime_fix && !gv_ok(it)) // (BUG-0951 / BUG-2006)
+        return nullptr;
+    return it.v;
 }
 
 bool init(const SkHost* host, SkMod* mod, Ctx ctx)
@@ -4770,7 +4774,7 @@ static void space_tick(double now)
         for (size_t i = 0; i < g_space_out.size();) {
             SpaceOut& o = g_space_out[i];
             bool city_ok = o.place == place && std::find(cities.begin(), cities.end(), o.city) != cities.end();
-            auto bl = city_ok ? vec_of((uint8_t*)o.city + kCityBuildings) : std::vector<void*>{};
+            auto bl = (city_ok && o.city) ? vec_of((uint8_t*)o.city + kCityBuildings) : std::vector<void*>{};
             bool alive = city_ok && std::find(bl.begin(), bl.end(), o.b) != bl.end();
             net::Vec3 pos{};
             if (alive)
@@ -4840,6 +4844,8 @@ static void space_tick(double now)
 static bool g_fix_space_build_route = true;
 COOP_FIX("civ.space_build_route", "BUG-1480", g_fix_space_build_route,
          "civ: a guest's colony building that reaches the host in an editor or a load is kept until the host is on that planet");
+
+extern float g_build_fail_cost; // defined in civ_host.cpp (BUG-2015)
 
 // Together-mode build refund helper (mirrors civ_host.cpp refund_build for kCmdPlannerSync failures/rejections).
 static void together_refund_build(uint8_t from, float paid, const char* why)
@@ -5044,8 +5050,44 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
                            civ_rivals_logic::kBuildingSellRefundRatio;
     if (!riv && max_refund > 0.5f)
         civ_wallet::host_note_local_credit(from, max_refund); // BUG-1724: allow Guest's legitimate local sell refund in K_REPORT
+    auto city_bld_slots = [](void* c) -> int {
+        if (!c || !skg::readable((const uint8_t*)c + kCitySlots, 8))
+            return 0;
+        uint8_t* sb = F<uint8_t*>(c, kCitySlots);
+        uint8_t* se = F<uint8_t*>(c, kCitySlots + 4);
+        if (!sb || se <= sb || (se - sb) > 64 * 0x18)
+            return 0;
+        return std::min(32, (int)((se - sb) / 0x18));
+    };
+    auto city_turret_slots = [](void* c, int* out_free) -> int {
+        if (out_free)
+            *out_free = 0;
+        if (!c || !skg::readable((const uint8_t*)c + 0x4B4 + 0x50, 8))
+            return 0;
+        uint8_t* sb = F<uint8_t*>(c, 0x4B4 + 0x50);
+        uint8_t* se = F<uint8_t*>(c, 0x4B4 + 0x54);
+        if (!sb || se <= sb || (se - sb) > 32 * 0x18)
+            return 0;
+        int n = (int)((se - sb) / 0x18);
+        if (out_free) {
+            int f = 0;
+            for (int i = 0; i < n; i++) {
+                uint8_t* sl = sb + i * 0x18;
+                if (skg::readable(sl, 1) && sl[0] == 0)
+                    f++;
+            }
+            *out_free = f;
+        }
+        return n;
+    };
+    int total_bld_slots = city_bld_slots(city);
+    int free_turret_slots = 0;
+    int total_turret_slots = city_turret_slots(city, &free_turret_slots);
+    int max_turret_req = total_turret_slots;
+    if (!msg.added_turrets.empty())
+        max_turret_req = std::min(max_turret_req, (int)msg.added_turrets.size());
     int want_add_turrets = (a_AddTurret && a_RemoveTurret)
-                               ? std::max(0, std::min(32, (int)msg.turret_delta + turrets_removed_ok))
+                               ? std::max(0, std::min(max_turret_req, (int)msg.turret_delta + turrets_removed_ok))
                                : 0;
     float planned_add_blds = 0.0f;
     for (const auto& ab : msg.added)
@@ -5082,6 +5124,7 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
     std::vector<void*> spawned_blds;
     std::unordered_set<void*> prev_turrets;
     if (!abort_additions) {
+        int blds_refunded = 0;
         g_build_from = from;
         for (const auto& ab : msg.added) {
             if (void* b = build_in_city(city, ab.noun, {ab.pos.x, ab.pos.y, ab.pos.z}, false)) {
@@ -5094,11 +5137,16 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
                 blds_added_ok++;
                 spawned_blds.push_back(b);
             } else if (!riv && type_for_noun(ab.noun) != 0) {
-                // BUG-1724: only refund whitelisted building nouns, capped to authoritative catalog cost.
+                // BUG-1724 / BUG-2015: only refund whitelisted building nouns, capped to authoritative building
+                // cost and the city's actual building slot capacity for this single request.
                 float cap = civ_rivals_logic::catalog_max_building_cost(ab.noun);
+                if (g_build_fail_cost > 0.0f)
+                    cap = std::min(cap, g_build_fail_cost);
                 float safe_price = (std::isfinite(ab.price) && ab.price > 0.0f) ? std::min(ab.price, cap) : 0.0f;
-                if (safe_price > 0.0f)
+                if (safe_price > 0.0f && total_bld_slots > 0 && blds_added_ok + blds_refunded < total_bld_slots) {
                     together_refund_build(from, safe_price, g_build_fail);
+                    blds_refunded++;
+                }
             }
         }
         g_build_from = -1;
@@ -5127,8 +5175,21 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
                     break;
             }
             if (!riv && turrets_added_ok < want_add_turrets) {
-                float unpaid = (float)(want_add_turrets - turrets_added_ok) * civ_rivals_logic::kDefaultTurretCost;
-                together_refund_build(from, unpaid, "no free turret slot");
+                // BUG-2015: Cap Together turret refund to net-newly-purchased turrets that fit this city's
+                // turret slots and could actually have been paid for in this single request (blocking
+                // unbounded turret_delta refund minting on full cities).
+                int paid_new_turrets = std::max(0, std::min(max_turret_req, (int)msg.turret_delta));
+                int net_added_turrets = std::max(0, turrets_added_ok - turrets_removed_ok);
+                int unpaid_turrets =
+                    std::min(want_add_turrets - turrets_added_ok, std::max(0, paid_new_turrets - net_added_turrets));
+                float unpaid = (float)unpaid_turrets * civ_rivals_logic::kDefaultTurretCost;
+                if (free_turret_slots == 0 && turrets_added_ok == 0) {
+                    float gross_spend = std::max(0.0f, msg.net_spend + max_refund);
+                    float max_for_turrets = std::max(0.0f, gross_spend - applied_add_cost);
+                    unpaid = std::min(unpaid, max_for_turrets);
+                }
+                if (unpaid > 0.5f)
+                    together_refund_build(from, unpaid, "no free turret slot");
             }
         }
     }
@@ -5213,16 +5274,18 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
         g_hp_sent.erase(city); // BUG-1782 (CIV-07): push updated building orientations promptly
     if (turrets_added_ok || turrets_removed_ok) {
         g_turret_sent.erase(city);
-        host_send_turrets(msg.ci, city, H->time_seconds());
+        if (H)
+            host_send_turrets(msg.ci, city, H->time_seconds());
     }
     if (riv)
         civ_rivals::host_broadcast_assign_now();
     if (!abort_additions)
         g_n.cmds_done++;
-    H->log(M, SK_INFO,
-           "civ: planner sync applied for player %u city %u: -%d ~%d +%d blds, +%d/-%d turrets (BUG-1581)",
-           (unsigned)from, (unsigned)msg.ci, blds_removed_ok, blds_moved_ok, blds_added_ok,
-           turrets_added_ok, turrets_removed_ok);
+    if (H)
+        H->log(M, SK_INFO,
+               "civ: planner sync applied for player %u city %u: -%d ~%d +%d blds, +%d/-%d turrets (BUG-1581)",
+               (unsigned)from, (unsigned)msg.ci, blds_removed_ok, blds_moved_ok, blds_added_ok,
+               turrets_added_ok, turrets_removed_ok);
 }
 
 static void host_drain_held_planner_syncs()

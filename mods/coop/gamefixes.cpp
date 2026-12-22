@@ -40,7 +40,7 @@ static uintptr_t* g_draw_slot;
 static std::atomic<unsigned> g_skipped{0};
 static std::string g_last; // the last skipped job (main thread only)
 
-template <class T> static T at(const void* p, size_t off) { return *(const T*)((const uint8_t*)p + off); }
+template <class T> static T at(const void* p, size_t off) { return p ? *(const T*)((const uint8_t*)p + off) : T{}; }
 
 static bool sphere_ready(const void* job, const uint8_t* sphere)
 {

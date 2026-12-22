@@ -11,7 +11,7 @@ namespace civ {
 // the registry keeps (docs/01-architecture.md#arch-mirror-registry). Off (civ.mirror_lifetime): object_alive alone.
 static bool gv_alive(const mirror::Ref& r)
 {
-    if (!r.p || !game::object_alive(r.p))
+    if (!r.p || !skg::readable(r.p, 0x28) || !game::object_alive(r.p))
         return false;
     return !g_veh_lifetime_fix || game::object_serial(r.p) == r.serial;
 }

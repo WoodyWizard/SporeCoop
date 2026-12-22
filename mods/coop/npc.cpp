@@ -641,11 +641,11 @@ static std::unordered_map<uint16_t, double> g_pack_tether_at; // host: last catc
 static net::Vec3 g_lod_centres[8];
 static size_t g_lod_centres_n = 0;
 
-static std::vector<void*> read_posse_members()
+static std::vector<void*> read_posse_members(bool allow_any_mode = false)
 {
     std::vector<void*> out;
     void* nm = game::noun_manager();
-    if (!nm || !game::in_creature_stage() || IsBadReadPtr((uint8_t*)nm + 0x5C, 8))
+    if (!nm || (!allow_any_mode && !game::in_creature_stage()) || IsBadReadPtr((uint8_t*)nm + 0x5C, 8))
         return out;
     void** b = *(void***)((uint8_t*)nm + 0x5C);
     void** e = *(void***)((uint8_t*)nm + 0x60);
@@ -1058,6 +1058,25 @@ uint8_t pack_owner_of_creature(void* c)
 }
 
 static uint8_t g_guest_stance_mask[8] = {}; // BUG-1770 (EARLY-18): bit 0 = sneak, bit 1 = sprint per Guest owner
+static uint32_t g_peer_mode[8] = {};        // BUG-2015: latest peer stage mode from PlayerState (for GA 0xFFFE check)
+LIFECYCLE_STATE(
+    "npc.peer_mode", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] {
+        for (uint32_t& m : g_peer_mode)
+            m = 0;
+    },
+    []() -> size_t {
+        size_t n = 0;
+        for (uint32_t m : g_peer_mode)
+            n += (m != 0);
+        return n;
+    });
+LIFECYCLE_HOOK("npc.peer_mode_player", lifecycle::kPlayerLeave, 0,
+               [](const lifecycle::Ctx& c) {
+                   if (c.player < 8)
+                       g_peer_mode[c.player] = 0;
+               },
+               false);
 
 void set_guest_pack_stance(uint8_t owner, bool sprint, bool on)
 {
@@ -1095,6 +1114,7 @@ void on_player_state(const net::PlayerState& s)
 {
     if (!is_host() || s.id == 0 || s.id >= 8)
         return;
+    g_peer_mode[s.id] = s.mode;
     const bool active = (s.mode == modes::kCreature) && (s.flags & net::PF_IN_WORLD) && !(s.flags & net::PF_DEAD);
     const uint8_t want = (active && (s.flags & net::PF_SNEAKING) ? 1u : 0u) |
                          (active && (s.flags & net::PF_RUNNING) ? 2u : 0u);
@@ -1349,12 +1369,20 @@ static void pack_save_start()
 {
     g_pack_save_suspended.clear();
     g_guest_pack_save_suspended.clear();
-    if (social_logic::should_strip_guest_pack_on_save(g_pack_editor_cap_fix, is_guest(), game::in_creature_stage(),
-                                                      !g_guest_my_pack.empty())) {
+    bool guest_has_tracked = !g_guest_my_pack.empty();
+    bool guest_listed = game::in_creature_stage();
+    if (!guest_listed && guest_has_tracked) {
+        g_guest_my_pack.for_each([&](const auto& e) {
+            if (!guest_listed && ref_alive(e.ref))
+                guest_listed = true;
+        });
+    }
+    if (social_logic::should_strip_guest_pack_on_save(g_pack_editor_cap_fix, is_guest(), guest_listed,
+                                                      guest_has_tracked)) {
         void* nm = game::noun_manager();
         if (!nm || !a_NmRemovePosse)
             return;
-        for (void* c : read_posse_members()) {
+        for (void* c : read_posse_members(true)) {
             uint16_t id;
             if (!g_guest_my_pack.id_of(c, id) || !g_guest_my_pack.ours(c, kCreatureNoun))
                 continue;
@@ -1370,14 +1398,41 @@ static void pack_save_start()
         return;
     }
     bool has_guest = !g_pack_owners.owners.empty() || !g_pack_rebind.empty() || !g_flock_members.empty();
-    if (!social_logic::should_strip_pack_on_save(g_pack_editor_cap_fix, is_host(), game::in_creature_stage(), has_guest))
+    // BUG-2005: do not skip stripping guest pack members on Quit-Save / Editor-exit save when tracked objects are still listed.
+    bool host_listed = game::in_creature_stage();
+    if (!host_listed && has_guest) {
+        for (const auto& [id, owner] : g_pack_owners.owners) {
+            (void)owner;
+            if (auto* e = g_hreg.find(id); e && ref_alive(e->ref)) {
+                host_listed = true;
+                break;
+            }
+        }
+        if (!host_listed) {
+            for (const auto& [c, rb] : g_pack_rebind) {
+                if (c && game::creature_listed(c) && game::object_serial(c) == rb.serial) {
+                    host_listed = true;
+                    break;
+                }
+            }
+        }
+        if (!host_listed) {
+            for (const auto& [c, fm] : g_flock_members) {
+                if (c && game::creature_listed(c) && game::object_serial(c) == fm.serial) {
+                    host_listed = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!social_logic::should_strip_pack_on_save(g_pack_editor_cap_fix, is_host(), host_listed, has_guest))
         return;
     void* nm = game::noun_manager();
     void* posse = a_PosseGet ? skg::cdecl_call<void*>(a_PosseGet) : nullptr;
     int* temp_ptr = posse_temp_count_ptr(posse);
-    if (!nm || !a_NmRemovePosse || !temp_ptr)
+    if (!nm || !a_NmRemovePosse)
         return;
-    auto members = read_posse_members();
+    auto members = read_posse_members(true);
     for (void* c : members) {
         if (!c || !game::creature_listed(c) || !is_guest_pack_creature(c))
             continue;
@@ -1386,14 +1441,14 @@ static void pack_save_start()
         skg::thiscall<void>(a_NmRemovePosse, nm, c);
         if (!IsBadWritePtr((uint8_t*)c + 0xE68, 1))
             *(uint8_t*)((uint8_t*)c + 0xE68) = 0;
-        if (*temp_ptr > 0)
+        if (temp_ptr && *temp_ptr > 0)
             (*temp_ptr)--;
         g_pack_save_suspended.push_back({c, serial, prev_temp});
     }
     if (!g_pack_save_suspended.empty()) {
         g_pack_save_strips++;
         H->log(M, SK_INFO, "npc: stripped %zu guest pack member(s) from save (mTempCount=%d, BUG-1560)",
-               g_pack_save_suspended.size(), *temp_ptr);
+               g_pack_save_suspended.size(), temp_ptr ? *temp_ptr : -1);
     }
 }
 
@@ -2386,6 +2441,8 @@ static void send_despawn(uint8_t guest, uint16_t id)
 {
     if (auto it = g_meat_sent.find(guest); it != g_meat_sent.end())
         it->second.erase(id); // BUG-1715 (CRE-26): prune destroyed/despawned NPC IDs from g_meat_sent
+    if (!C.sess)
+        return;
     net::Writer w;
     w.u16(id);
     w.u8(0);
@@ -3328,6 +3385,8 @@ static void host_tick(double now, const std::vector<void*>& creatures)
     const bool send_snap = now - g_anim_snap_at >= 1.0; // BUG-0464
     if (send_snap)
         g_anim_snap_at = now;
+    if (!C.sess)
+        return;
     for (auto& p : C.sess->players()) {
         if (p.id == 0)
             continue;
@@ -4518,7 +4577,9 @@ static void away_locals(double now, bool track_away_pack = false)
 {
     unsigned made = 0, pack_made = 0, skipped = 0;
     void* posse = a_PosseGet ? skg::cdecl_call<void*>(a_PosseGet) : nullptr;
-    static uintptr_t set_tun = H->sym("SporeCoop::cCreatureBase_SetTuning");
+    static uintptr_t set_tun = 0;
+    if (!set_tun && H)
+        set_tun = H->sym("SporeCoop::cCreatureBase_SetTuning");
     if (now - g_away_snap_at > 15.0) // the host's NPCs went long ago (another world, a load)
         skipped = (unsigned)g_away_snap.size();
     else
@@ -4597,8 +4658,9 @@ static void away_locals(double now, bool track_away_pack = false)
     g_away_snap.clear();
     g_away_snap_at = -100;
     g_away_locals += made;
-    H->log(M, SK_INFO, "creature: the host left: %u of its NPCs shown here go on as NPCs of this game (%u pack, %u not)",
-           made, pack_made, skipped);
+    if (H)
+        H->log(M, SK_INFO, "creature: the host left: %u of its NPCs shown here go on as NPCs of this game (%u pack, %u not)",
+               made, pack_made, skipped);
 }
 
 static void tick_frame(double now)
@@ -5325,8 +5387,11 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 return;
             if (d.player == from || d.player >= 8 || (d.player != 0 && !net::is_player(*C.sess, d.player)))
                 return;
-            // BUG-1871: Guest Run Leader in Galactic Adventures forwards enemy NPC hits on Followers (d.attacker == 0xFFFE)
+            // BUG-1871 / BUG-2013 / BUG-2015: Guest Run Leader in Galactic Adventures forwards enemy NPC hits on Followers (d.attacker == 0xFFFE).
+            // Require `from` to be the authoritative GA run leader for `d.player` in the same mission and in kScenario.
             if (d.attacker == 0xFFFEu) {
+                if (g_peer_mode[from] != modes::kScenario || !adventure::is_leader_of(from, d.player))
+                    return;
                 d.damage = net::sane_damage(d.damage, kMaxHit);
                 if (d.player == 0) {
                     if (game::mode_id() != modes::kScenario || adventure::host_ai_targets_partners())
@@ -5341,6 +5406,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                     game::apply_damage(av, dmg, d.type, nullptr);
                     g_damage_in++;
                 } else {
+                    if (g_peer_mode[d.player] != modes::kScenario)
+                        return;
                     net::Writer w;
                     d.write(w);
                     C.sess->send_reliable_to(d.player, net::MSG_DAMAGE, w);
@@ -6273,13 +6340,15 @@ std::vector<syncdbg::Entry> sync_entries()
     std::vector<syncdbg::Entry> v;
     game::LiveScope live; // (one walk of the object list for all the questions below)
     if (C.sess && C.sess->role() == net::Role::Host) {
-        for (auto [c, h] : hn_walk()) // updated this frame: an unloaded one may be freed already
-            // BUG-0919: and in the game's object list now (a command between frames, the table of the last tick)
-            if (g_seen_now.count(c) && (g_entries_listed_fix ? game::listed(c) : game::object_alive(c)) && !game::is_dead(c))
-                v.push_back({"n" + std::to_string(h.id), game::position(c), game::orientation(c)});
+        g_hreg.for_each([&](HostReg::Entry& e) { // updated this frame: an unloaded one may be freed already
+            void* c = e.ref.p;
+            // BUG-0919 / BUG-2006: validate LiveRef (listed + serial) before reading position/orientation
+            if (g_seen_now.count(c) && (g_entries_listed_fix ? ref_alive(e.ref) : game::object_alive(c)) && !game::is_dead(c))
+                v.push_back({"n" + std::to_string(e.data.id), game::position(c), game::orientation(c)});
+        });
     } else {
         for (auto [id, pe, px] : px_walk())
-            if (px_live(pe) && (g_entries_listed_fix ? game::listed(pe.ref.p) : game::object_alive(pe.ref.p)) && !px.killed)
+            if (px_live(pe) && (g_entries_listed_fix ? ref_alive(pe.ref) : game::object_alive(pe.ref.p)) && !px.killed)
                 v.push_back({"n" + std::to_string(id), game::position(pe.ref.p), game::orientation(pe.ref.p)});
     }
     return v;

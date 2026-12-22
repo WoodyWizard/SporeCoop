@@ -911,7 +911,8 @@ static void guest_ufo_save_start()
     if (!g_ship_fix || !g_guest_ufo_applied || !g_guest_ufo_orig.i || !g_pending_guest_ufo.i ||
         spaceext::rivals() || spacerivals::active())
         return;
-    uint8_t* e = game::mode_id() == modes::kSpace ? guest_player_empire() : nullptr;
+    // BUG-2005: Save & Quit / Editor-exit saves can run after mode_id() has already left kSpace.
+    uint8_t* e = guest_player_empire();
     if (e && ufo_same(read_empire_ufo(e), g_pending_guest_ufo)) {
         write_empire_ufo_raw(e, g_guest_ufo_orig);
         g_guest_ufo_saving = true;
@@ -922,7 +923,7 @@ static void guest_ufo_save_end()
 {
     if (!g_guest_ufo_saving)
         return;
-    uint8_t* e = game::mode_id() == modes::kSpace ? guest_player_empire() : nullptr;
+    uint8_t* e = guest_player_empire();
     if (e && ufo_same(read_empire_ufo(e), g_guest_ufo_orig))
         write_empire_ufo_raw(e, g_pending_guest_ufo);
     g_guest_ufo_saving = false;

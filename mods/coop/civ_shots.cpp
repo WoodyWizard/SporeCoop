@@ -580,6 +580,8 @@ void guest_tribes(net::Reader& r)
     std::vector<net::Vec3> hp(r.u8());
     for (auto& p : hp) {
         p.x = r.f32(); p.y = r.f32(); p.z = r.f32();
+        if (!r.ok() || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+            return;
     }
     if (!r.ok())
         return;
