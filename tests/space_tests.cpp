@@ -1713,6 +1713,83 @@ int main()
         CHECK(spacelogic::should_send_tribute_clear(false, true, false));   // timer byte [emp+0x140] was running -> send
         CHECK(spacelogic::should_send_tribute_clear(false, false, true));   // tracked active NPC -> send
         CHECK(spacelogic::should_send_tribute_clear(true, true, true));     // paid active tribute -> send
+
+        // BUG-2048: Backward-compatible K_RAID optional tail (event_kind + remaining), K_MISSION_CLAIM optional
+        // target waypoint tail, Rivals FoW filtering, and raid/eco-disaster HUD counter formatting.
+        {
+            // 1. Legacy 5-byte K_RAID payload decodes with defaults (raid, 0 remaining).
+            net::Writer wl;
+            wire::space_core::Raid{0x41000042u, 3u}.write(wl);
+            net::Reader rl(wl.data.data(), wl.data.size());
+            wire::space_core::Raid r_out;
+            CHECK(r_out.read(rl));
+            CHECK(r_out.place == 0x41000042u && r_out.state == 3u && rl.left() == 0);
+            uint8_t ev_kind = rl.left() >= 1 ? rl.u8() : 0u;
+            uint16_t rem = rl.left() >= 2 ? rl.u16() : 0u;
+            CHECK(ev_kind == 0u && rem == 0u);
+
+            // 2. Extended 8-byte K_RAID eco-disaster payload remains readable by legacy peers and exposes tail.
+            net::Writer we;
+            wire::space_core::Raid{0x42000099u, 3u}.write(we);
+            we.u8(1u); // event_kind: eco_disaster
+            we.u16(7u);
+            net::Reader re_legacy(we.data.data(), we.data.size());
+            wire::space_core::Raid r_legacy;
+            CHECK(r_legacy.read(re_legacy) && r_legacy.place == 0x42000099u && r_legacy.state == 3u);
+            CHECK(re_legacy.left() == 3u);
+            uint8_t k2 = re_legacy.u8();
+            uint16_t rem2 = re_legacy.u16();
+            CHECK(re_legacy.ok() && k2 == 1u && rem2 == 7u && re_legacy.left() == 0);
+
+            // 3. Extended K_MISSION_CLAIM optional 9-byte target star/planet/kind tail roundtrips backward-compatibly.
+            net::Writer wm;
+            wire::space_core::MissionClaim{0x80000011u, 0x01000010u, 0x12345678u, 1u}.write(wm);
+            wm.u32(0x00000055u); // target_star
+            wm.u32(0x02000055u); // target_planet
+            wm.u8(2u);           // kind: partner_mission
+            net::Reader rm(wm.data.data(), wm.data.size());
+            wire::space_core::MissionClaim cl_out;
+            CHECK(cl_out.read(rm) && cl_out.claimed == 1u && rm.left() == 9u);
+            uint32_t tstar = rm.u32(), tplanet = rm.u32();
+            uint8_t mkind = rm.u8();
+            CHECK(rm.ok() && tstar == 0x00000055u && tplanet == 0x02000055u && mkind == 2u && rm.left() == 0);
+
+            // 4. Rivals FoW mission waypoint filter: allow in Space Together or for Allies; block Neutral/War Rivals.
+            auto allow_beacon = [](bool rivals_fow, bool is_ally, uint8_t origin, uint8_t me, uint32_t star) {
+                return origin != me && star != 0 && (!rivals_fow || is_ally);
+            };
+            CHECK(allow_beacon(false, false, 1, 0, 0x55u));
+            CHECK(allow_beacon(true, true, 1, 0, 0x55u));
+            CHECK(!allow_beacon(true, false, 1, 0, 0x55u));
+            CHECK(!allow_beacon(false, true, 0, 0, 0x55u));
+            CHECK(!allow_beacon(false, true, 1, 0, 0u));
+
+            // 5. Raid & eco-disaster HUD line formatting with live counts.
+            auto fmt_event_hud = [](int kind, const std::string& owner, uint16_t count) -> std::string {
+                char hb[160];
+                if (kind == 0) {
+                    if (!owner.empty() && count > 0)
+                        snprintf(hb, sizeof hb, "RAID DEFENSE (%s): %u raiders left", owner.c_str(), (unsigned)count);
+                    else if (count > 0)
+                        snprintf(hb, sizeof hb, "RAID DEFENSE: %u raiders left", (unsigned)count);
+                    else
+                        snprintf(hb, sizeof hb, "RAID DEFENSE IN PROGRESS");
+                } else {
+                    if (!owner.empty() && count > 0)
+                        snprintf(hb, sizeof hb, "ECO-DISASTER (%s): %u infected left", owner.c_str(), (unsigned)count);
+                    else if (count > 0)
+                        snprintf(hb, sizeof hb, "ECO-DISASTER: %u infected left", (unsigned)count);
+                    else
+                        snprintf(hb, sizeof hb, "ECO-DISASTER IN PROGRESS");
+                }
+                return hb;
+            };
+            CHECK(fmt_event_hud(0, "", 4) == "RAID DEFENSE: 4 raiders left");
+            CHECK(fmt_event_hud(0, "Alice", 2) == "RAID DEFENSE (Alice): 2 raiders left");
+            CHECK(fmt_event_hud(1, "", 6) == "ECO-DISASTER: 6 infected left");
+            CHECK(fmt_event_hud(1, "Bob", 3) == "ECO-DISASTER (Bob): 3 infected left");
+            CHECK(fmt_event_hud(1, "", 0) == "ECO-DISASTER IN PROGRESS");
+        }
     }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;

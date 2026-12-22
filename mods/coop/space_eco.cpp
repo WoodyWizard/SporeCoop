@@ -49,6 +49,10 @@
 using skg::cdecl_call;
 using skg::thiscall;
 
+namespace spacecoop {
+bool events_and_eco_ui_enabled();
+} // namespace spacecoop
+
 namespace spaceeco {
 
 enum Kind : uint8_t {
@@ -112,6 +116,7 @@ static std::map<uint32_t, std::vector<wire::Key3>> g_pending_erad_by_planet; // 
 constexpr size_t kSyncedPlanetsMax = 512, kResendQueueMax = 256, kPendingEradPlanetsMax = 64, kPendingEradKeysMax = 16;
 static std::map<uint32_t, we::Eco> g_pending;  // lists for a planet not generated here yet / outside Space
 static std::map<uint32_t, double> g_pending_since; // first-seen timestamp per pending planet (for animal fallback)
+static std::set<uint32_t> g_pending_bulk; // BUG-2048: pending planets that came from an off-planet / initial bulk sync
 static std::map<uint8_t, uint32_t> g_partner_star; // host: the star each partner was last seen in (0 = galaxy)
 static std::map<uint32_t, std::vector<we::Species>> g_owed; // planet -> animal species set while away: herds owed
 static double g_owed_since;
@@ -706,7 +711,7 @@ static void note_spots(const we::Eco& m)
 // placement function (player 0: no food web event here) and an animal's herd made there when this game has none of it.
 // A species no longer in the planet's lists (it died out here) is left out. Once per spot and terrain.
 // Returns false if any animal spot is still waiting on species transfer/resolution.
-static bool put_spots(uint32_t planet, void* p, void* rec, bool live)
+static bool put_spots(uint32_t planet, void* p, void* rec, bool live, bool notify_player = false)
 {
     auto it = g_spot_list.find(planet);
     void* terrain = p ? F<void*>(p, 0x154) : nullptr;
@@ -738,7 +743,8 @@ static bool put_spots(uint32_t planet, void* p, void* rec, bool live)
         }
         float pos[3];
         memcpy(pos, sp.s.pos, sizeof pos);
-        thiscall<int>(sp.animal ? a_AddAnimal : a_AddPlant, terrain, k, pos, 0);
+        int player_flag = (live && notify_player) ? 1 : 0; // BUG-2048: fire native food-web stabilization banner/chime
+        thiscall<int>(sp.animal ? a_AddAnimal : a_AddPlant, terrain, k, pos, player_flag);
         if (sp.animal)
             mark_species_discovered(p, k);
         d.ids.insert(id);
@@ -753,7 +759,7 @@ static bool put_spots(uint32_t planet, void* p, void* rec, bool live)
 
 // ---- apply ----
 // true: applied (or nothing to do); false: not possible now (pending)
-static bool try_apply(const we::Eco& m_in, double now, double pending_since)
+static bool try_apply(const we::Eco& m_in, double now, double pending_since, bool bulk_sync = false)
 {
     if (!spaceext::in_space() || own_world::space_other())
         return false;
@@ -815,6 +821,7 @@ static bool try_apply(const we::Eco& m_in, double now, double pending_since)
                 ready_spots.animals.end());
             note_spots(ready_spots);
         }
+        bool notify_player = !bulk_sync && spacecoop::events_and_eco_ui_enabled(); // BUG-2048
         callguard::Hold applying(g_applying);
         for (int animal = 0; animal < 2; animal++)
             for (auto& s : animal ? m.animals : m.plants) {
@@ -832,14 +839,14 @@ static bool try_apply(const we::Eco& m_in, double now, double pending_since)
                 }
                 float pos[3];
                 place_pos(s, pos);
-                thiscall<int>(animal ? a_AddAnimal : a_AddPlant, terrain, k, pos, 0);
+                thiscall<int>(animal ? a_AddAnimal : a_AddPlant, terrain, k, pos, notify_player ? 1 : 0);
                 if (animal)
                     mark_species_discovered(p, k);
                 g_live_added++;
                 if (animal && creatures_of(s.key) == 0)
                     spawn_herd(s);
             }
-        bool spots_ok = !g_spots || put_spots(m.planet, p, rec, true);
+        bool spots_ok = !g_spots || put_spots(m.planet, p, rec, true, notify_player);
         return !wait_animals && spots_ok;
     }
     if (wait_animals)
@@ -936,13 +943,26 @@ static void on_eco(const we::Eco& m)
     keep(m);
     double now = H ? H->time_seconds() : 0.0;
     double since = g_pending_since.count(m.planet) ? g_pending_since[m.planet] : now;
-    if (try_apply(m, now, since)) {
+    bool bulk_sync = true;
+    void* p = active_planet();
+    void* rec = record_of(p);
+    if (rec && my_place() == (m.planet | 0x40000000u) && F<uint32_t>(rec, 0x184) == m.planet) {
+        auto have_p = list_of(rec, 0xBC), have_a = list_of(rec, 0xD0);
+        size_t incoming = m.plants.size() + m.animals.size();
+        bulk_sync = have_p.empty() && have_a.empty() && incoming > 3u;
+    }
+    if (try_apply(m, now, since, bulk_sync)) {
         g_pending.erase(m.planet);
         g_pending_since.erase(m.planet);
+        g_pending_bulk.erase(m.planet);
     } else if (g_pending.count(m.planet) || g_pending.size() < kPendingMax) {
         g_pending[m.planet] = m;
         if (!g_pending_since.count(m.planet))
             g_pending_since[m.planet] = now;
+        if (bulk_sync)
+            g_pending_bulk.insert(m.planet);
+        else
+            g_pending_bulk.erase(m.planet);
         g_pend++;
     }
 }
@@ -1368,6 +1388,7 @@ static void clear_all()
     g_pending_erad_by_planet.clear();
     g_pending.clear();
     g_pending_since.clear();
+    g_pending_bulk.clear();
     g_partner_star.clear();
     g_owed.clear();
     g_owed_since = 0;
@@ -1438,9 +1459,11 @@ static void tick(double now)
     send_tick(now);
     for (auto it = g_pending.begin(); it != g_pending.end();) {
         double since = g_pending_since.count(it->first) ? g_pending_since[it->first] : now;
-        if (try_apply(it->second, now, since)) {
+        bool bulk = g_pending_bulk.count(it->first) != 0;
+        if (try_apply(it->second, now, since, bulk)) {
             g_pend_applied++;
             g_pending_since.erase(it->first);
+            g_pending_bulk.erase(it->first);
             it = g_pending.erase(it);
         } else
             ++it;
@@ -1454,8 +1477,8 @@ static void tick(double now)
 
 // a session's lists (mod state only): they belong to the session that sent them
 SESSION_STATE("space_eco", nullptr, clear_all, []() -> size_t {
-    return g_kept.size() + g_pending.size() + g_partner_star.size() + g_owed.size() + g_spot_list.size() + g_done.size() +
-           g_partner_synced_planet.size() + (g_dirty_place ? 1 : 0);
+    return g_kept.size() + g_pending.size() + g_pending_bulk.size() + g_partner_star.size() + g_owed.size() +
+           g_spot_list.size() + g_done.size() + g_partner_synced_planet.size() + (g_dirty_place ? 1 : 0);
 });
 
 static std::string status()

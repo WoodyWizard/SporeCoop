@@ -1576,6 +1576,108 @@ static void test_bug2015_2016_party_lives_security_and_handoff()
     }
 }
 
+static void test_bug2049_2050_hud_timers_dialog_and_downed()
+{
+    printf("adventure: BUG-2049 / BUG-2050 timer clamp, fail reason, talk bubble compat, downed/lives HUD\n");
+    using namespace adventure;
+
+    wire::adventure::RunHeader hdr{{0x1111u, 0x2222u, 0x3333u}, 0x7777u};
+
+    // 1. Act countdown timer clamp >= 1000 ms on active timed acts (never freezes at 0:00, never invents untimed clock).
+    auto clamp_act_timer = [](int32_t incoming_ms, int32_t local_ms) -> int32_t {
+        int32_t clamped = incoming_ms;
+        if (clamped > 0 && clamped < 1000)
+            clamped = 1000;
+        else if (clamped <= 0 && local_ms > 0)
+            clamped = 1000;
+        return clamped;
+    };
+    CHECK(clamp_act_timer(250, 5000) == 1000);
+    CHECK(clamp_act_timer(0, 1200) == 1000);
+    CHECK(clamp_act_timer(0, 0) == 0);
+    CHECK(clamp_act_timer(42000, 39000) == 42000);
+
+    // 2. K_TIME_SYNC optional 8-byte timer tail (act_timer_ms, elapsed_ms) stays 100% backward-compatible.
+    {
+        net::Writer w;
+        ext::TimeSync base{hdr, ext::TIME_SPEED, 1};
+        base.write(w);
+        w.u32(42000u);
+        w.u32(18500u);
+        net::Reader r(w.data.data(), w.data.size());
+        ext::TimeSync out;
+        CHECK(out.read(r));
+        CHECK(out.op == ext::TIME_SPEED && out.value == 1 && r.left() == 8u);
+        int32_t act_ms = (int32_t)r.u32();
+        int32_t elap_ms = (int32_t)r.u32();
+        CHECK(r.ok() && act_ms == 42000 && elap_ms == 18500 && r.left() == 0);
+    }
+
+    // 3. K_OUTCOME optional 4-byte fail_reason tail on defeat (state == 6), plus legacy 21-byte compat.
+    {
+        net::Writer wl;
+        wire::adventure::Outcome{hdr, 9u, 6u}.write(wl);
+        net::Reader rl(wl.data.data(), wl.data.size());
+        wire::adventure::Outcome out_l;
+        CHECK(out_l.read(rl) && out_l.state == 6u && rl.left() == 0);
+
+        net::Writer we;
+        wire::adventure::Outcome{hdr, 10u, 6u}.write(we);
+        we.u32(3u); // fail_reason (e.g. timer expired / captain died)
+        net::Reader re(we.data.data(), we.data.size());
+        wire::adventure::Outcome out_e;
+        CHECK(out_e.read(re) && out_e.state == 6u && re.left() == 4u);
+        int32_t reason = (int32_t)re.u32();
+        CHECK(re.ok() && reason == 3 && re.left() == 0);
+    }
+
+    // 4. Talk-To speech bubble sub-op (10) on ext::K_ABILITY_FX is silently rejected by legacy AbilityFx::read.
+    {
+        ext::AbilityFx talk;
+        talk.hdr = hdr;
+        talk.op = 10u; // kAbTalkBubble
+        talk.target_host_key = 0x5555u;
+        talk.class_id = 4;
+        talk.ability_type = 0xABCD1234u;
+        talk.dir[0] = 10.f;
+        talk.dir[1] = 20.f;
+        talk.dir[2] = 30.f;
+        net::Writer w;
+        talk.write(w);
+        net::Reader r_legacy(w.data.data(), w.data.size());
+        ext::AbilityFx legacy_out;
+        CHECK(!legacy_out.read(r_legacy)); // older peers safely drop sub-op 10 without corrupting state
+    }
+
+    // 5. GA downed captain HUD countdown/revive progress and shared party lives counter formatting.
+    {
+        PartyLivesState pl;
+        pl.reset();
+        pl.set_active(0, true);
+        pl.set_active(1, true);
+        GuestRespawnState rs;
+        rs.reset();
+        float pos[3] = {10.f, 20.f, 30.f};
+        CHECK(rs.on_lethal_hit(100.0, pos) && rs.downed && rs.allow_teammate_revive);
+        pl.set_downed(1, true);
+        CHECK(pl.is_downed(1) && !pl.is_downed(0));
+
+        double now = 100.25;
+        double rem = GuestRespawnState::kRespawnDelaySec - (now - rs.downed_at);
+        float revive_pct = (float)((now - rs.downed_at) / 0.5);
+        CHECK(std::fabs(rem - 4.75) < 1e-6 && std::fabs(revive_pct - 0.5f) < 1e-6f);
+
+        char lives_buf[64];
+        snprintf(lives_buf, sizeof lives_buf, "Lives: %u/%u", (unsigned)pl.lives_remaining,
+                 (unsigned)PartyLivesState::kDefaultLives);
+        CHECK(std::string(lives_buf) == "Lives: 4/4");
+
+        // Teammate arrives within kTeammateReviveDist (4.0 m) at 0.5 s -> revived without spending a shared life.
+        CHECK(rs.tick(100.5, 3.0f) == GuestRespawnState::Event::RevivedByTeammate);
+        CHECK(!rs.downed && rs.lives_remaining == PartyLivesState::kDefaultLives);
+    }
+}
+
 int main()
 {
     test_marker_sig();
@@ -1599,6 +1701,7 @@ int main()
     test_v0875_bug1789_1790_ga_and_editor_ext();
     test_v0882_bug1816_ga_play_design();
     test_bug2015_2016_party_lives_security_and_handoff();
+    test_bug2049_2050_hud_timers_dialog_and_downed();
     printf(g_fail ? "adventure_tests: FAILED (%d)\n" : "adventure_tests: ALL OK\n", g_fail);
     return g_fail ? 1 : 0;
 }

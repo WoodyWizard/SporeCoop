@@ -104,6 +104,9 @@ static uint32_t g_lb_seen;  // mouse::clicks() handled (BUG-0145)
 static double g_skip_since; // the Co-op item was clicked during the menu intro: open once it is over
 static double g_intro_over; // when that intro was over
 static bool g_raise = true; // move the window above all UI layers when it opens
+static bool g_f9_stage_reraise_fix = true;
+COOP_FIX("ui.f9_stage_reraise", "BUG-2051", g_f9_stage_reraise_fix,
+         "ui: re-raise open F9 co-op window to front across stage transitions");
 bool g_log_msgs; // debug: log UI messages that reach our handlers
 
 constexpr uint32_t kIdMenuButton = 0xC00F0001, kIdDialog = 0xC00F0100;
@@ -4203,6 +4206,13 @@ static void refresh()
     if (g_lang_applied_rev != g_lang_rev + 1) {
         g_lang_applied_rev = g_lang_rev + 1;
         refresh_static_labels();
+    }
+    static uint32_t s_last_mode = 0;
+    uint32_t cur_mode = A.mode ? A.mode() : 0u;
+    if (cur_mode != s_last_mode) {
+        s_last_mode = cur_mode;
+        if (g_f9_stage_reraise_fix && g_want_open)
+            g_raise = true;
     }
     if (g_want_open && g_raise) {
         // on top of every UI layer (in game the HUD layers cover the menu layer and take

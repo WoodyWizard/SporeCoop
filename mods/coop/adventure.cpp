@@ -84,6 +84,16 @@ static bool g_target_party_captains_fix = true;
 COOP_FIX("adventure.target_party_captains", "BUG-1880", g_target_party_captains_fix,
          "adventure: match living partner captain puppets for authored player-team behavior targets on the run leader");
 
+static bool g_hud_dialog_sync_fix = true;
+COOP_FIX("adventure.hud_and_dialog_sync", "BUG-2049", g_hud_dialog_sync_fix,
+         "adventure: sync follower enemy HP rollovers, act countdown/elapsed timers, defeat fail reason, and Talk-To NPC speech bubbles");
+
+static bool g_downed_hud_fix = true;
+COOP_FIX("adventure.downed_hud", "BUG-2050", g_downed_hud_fix,
+         "adventure: expose downed captain timer/revive HUD, partner DOWN tags, and shared party lives counter");
+
+constexpr uint8_t kAbTalkBubble = 10; // BUG-2049: backward-compatible ext::K_ABILITY_FX sub-op (dropped by older peers)
+
 // ---------------- Constants & Game Layout ----------------
 constexpr uint32_t kCreatureNoun = 0x018EB45Eu;
 constexpr uint32_t kBuildingNoun = 0x070703B3u;
@@ -127,6 +137,8 @@ typedef void(SK_THISCALL* OnLoseAlly_t)(void* play, void* creature);
 typedef void(SK_THISCALL* SetSpeed_t)(void* tm, int speed_idx);
 typedef bool(SK_CDECL* MatchesBehaviorTarget_t)(void* candidate, const void* target);
 typedef void(SK_CDECL* ExplosionDelayExpiry_t)(void* timer);
+typedef void(SK_THISCALL* CompleteAct_t)(void* play);
+typedef void(SK_CDECL* ShowTalkBubble_t)(void* npc);
 
 static CreditGoal_t o_CreditGoal;
 static UncreditGoal_t o_UncreditGoal;
@@ -146,6 +158,8 @@ static OnLoseAlly_t o_OnLoseAlly;
 static SetSpeed_t o_SetSpeed;
 static MatchesBehaviorTarget_t o_MatchesBehaviorTarget;
 static ExplosionDelayExpiry_t o_ExplosionDelayExpiry;
+static CompleteAct_t o_CompleteAct;
+static ShowTalkBubble_t o_ShowTalkBubble;
 static uintptr_t g_match_ret[4] = {};
 static uintptr_t a_JumpToAct;
 static uintptr_t a_CompleteAct;
@@ -172,6 +186,11 @@ static uintptr_t a_TimeManagerGet;
 static uintptr_t a_TimeManagerPause;
 static uintptr_t a_TimeManagerResume;
 static uintptr_t a_TimeManagerPauseCount;
+static uintptr_t a_RolloverParam;
+static uintptr_t a_ShowRollover;
+static uintptr_t a_SetFailReason;
+static uintptr_t a_UpdateTimer;
+static uintptr_t a_ShowTalkBubble;
 static uint32_t g_lose_ally_calls = 0;
 static bool g_scenario_tearing_down = false;
 
@@ -193,6 +212,8 @@ static bool g_in_ability_mirror = false;
 CALL_GUARD("adventure.ability_mirror", g_in_ability_mirror);
 static bool g_in_time_sync = false;
 CALL_GUARD("adventure.time_sync", g_in_time_sync);
+static bool g_applying_talk = false;
+CALL_GUARD("adventure.applying_talk", g_applying_talk);
 
 // ---------------- Module State ----------------
 static const SkHost* H;
@@ -317,6 +338,8 @@ enum class AdvJobKind : uint8_t {
     DestroyExtraCreature = 8,
     DropNpcItem = 9,
     VehicleKill = 10,
+    ShowRollover = 11,
+    SyncTimers = 12,
 };
 struct AdvNativeJob {
     AdvJobKind kind = AdvJobKind::CreditGoal;
@@ -325,6 +348,10 @@ struct AdvNativeJob {
     uint32_t obj_id = 0;
     uint8_t deaths = 0;
     uint8_t outcome_state = 0;
+    int32_t fail_reason = 0;
+    bool has_fail_reason = false;
+    int32_t act_timer_ms = 0;
+    int32_t elapsed_ms = 0;
     ext::PropEvent prop;
     ext::AbilityFx ability;
     uint8_t ability_from = 0xFF;
@@ -361,6 +388,28 @@ static uint32_t g_uncredits_sent = 0, g_uncredits_applied = 0;
 static uint32_t g_props_tx = 0, g_props_rx = 0, g_abilities_tx = 0, g_abilities_rx = 0;
 static uint32_t g_respawns = 0, g_time_syncs = 0, g_vehicle_batches = 0;
 static uint32_t g_target_matches = 0, g_stale_explosions_blocked = 0;
+[[maybe_unused]] static uint32_t g_talk_bubbles_tx = 0, g_talk_bubbles_rx = 0;
+[[maybe_unused]] static uint32_t g_timer_syncs_tx = 0, g_timer_syncs_rx = 0;
+
+// BUG-2049 / BUG-2050: act timer sync, defeat fail reason, and local downed revive progress state.
+static double g_last_timer_sync_tx = -1e9;
+static int32_t g_host_outcome_fail_reason = 0;
+static int32_t g_guest_outcome_fail_reason = 0;
+static bool g_guest_has_fail_reason = false;
+static float g_local_revive_pct = 0.f;
+
+static void reset_hud_dialog_sync_state()
+{
+    g_last_timer_sync_tx = -1e9;
+    g_host_outcome_fail_reason = 0;
+    g_guest_outcome_fail_reason = 0;
+    g_guest_has_fail_reason = false;
+    g_local_revive_pct = 0.f;
+}
+LIFECYCLE_STATE("adventure.hud_sync", lifecycle::kSession | lifecycle::kWorld, &g_hud_dialog_sync_fix,
+                reset_hud_dialog_sync_state, []() -> size_t {
+                    return (g_guest_has_fail_reason ? 1u : 0u) + (g_local_revive_pct > 0.f ? 1u : 0u);
+                });
 
 // Quick Play adventure invite state (BUG-1607)
 struct HostAdvInvite {
@@ -809,7 +858,19 @@ static void send_journal_entry(uint8_t peer, const JournalEntry& e, bool broadca
         break;
     }
     case EntryKind::Outcome: {
-        wire::adventure::Outcome msg{hdr, e.seq, e.outcome_state};
+        struct OutcomeWithReason {
+            wire::adventure::Outcome base;
+            bool include_reason = false;
+            int32_t fail_reason = 0;
+            void write(net::Writer& w) const
+            {
+                base.write(w);
+                if (include_reason)
+                    w.u32((uint32_t)fail_reason);
+            }
+        };
+        OutcomeWithReason msg{{hdr, e.seq, e.outcome_state}, g_hud_dialog_sync_fix && e.outcome_state == 6u,
+                              g_host_outcome_fail_reason};
         if (broadcast)
             broadcast_adv(wire::adventure::K_OUTCOME, msg, true);
         else
@@ -955,6 +1016,8 @@ static void trigger_leader_mission_fail(const char* why, bool out_of_lives)
     g_guest_respawn.downed = false;
     set_remote_time_pause(false);
     if (const JournalEntry* e = g_host_journal.commit_outcome(6u)) {
+        void* cur_pm = modes::adventure_play_mode();
+        g_host_outcome_fail_reason = (cur_pm && skg::readable(cur_pm, 0xB4)) ? skg::field<int32_t>(cur_pm, 0xB0) : 0;
         g_outcomes_sent++;
         send_journal_entry(0, *e, true);
         if (C.feed) {
@@ -1036,6 +1099,7 @@ static void reset_guest_run_state(void* pm, bool reset_journal, bool preserve_li
     g_jump_queued_act = -1;
     g_jump_queued_at = -1e9;
     g_last_playmode = pm;
+    reset_hud_dialog_sync_state();
 }
 
 static void reset_adventure_state(const char* why)
@@ -1076,6 +1140,7 @@ static void reset_adventure_state(const char* why)
     g_jump_queued_act = -1;
     g_jump_queued_at = -1e9;
     g_scenario_tearing_down = false;
+    reset_hud_dialog_sync_state();
 }
 
 static void send_guest_hello(const wire::Key3& m, double now)
@@ -1333,7 +1398,10 @@ static void queue_jump_to_act(int32_t act)
                 constexpr int kMaxIter = 16;
                 for (int iter = 0; iter < kMaxIter && cur_act < s_target_act && cur_act + 1 < num_acts; iter++) {
                     int32_t before = cur_act;
-                    skg::thiscall<void>(a_CompleteAct, pm);
+                    if (o_CompleteAct)
+                        o_CompleteAct(pm);
+                    else
+                        skg::thiscall<void>(a_CompleteAct, pm);
                     if (!skg::readable(pm, 0xBC))
                         break;
                     cur_act = skg::field<int32_t>(pm, 0xB8);
@@ -2254,6 +2322,125 @@ static void SK_THISCALL h_SetSpeed(void* tm, int speed_idx)
     }
 }
 
+// BUG-2049: backward-compatible reader for ext::K_ABILITY_FX that also accepts Talk-To speech bubble sub-op (10).
+static bool read_ability_fx_ext(net::Reader& r, ext::AbilityFx& fx)
+{
+    if (!fx.hdr.read(r))
+        return false;
+    fx.op = r.u8();
+    fx.target_host_key = r.u32();
+    fx.class_id = (int32_t)r.u32();
+    fx.ability_type = r.u32();
+    fx.duration = r.f32();
+    fx.magnitude = r.f32();
+    for (float& f : fx.dir)
+        f = r.f32();
+    bool op_ok = (fx.op >= ext::AB_STUN && fx.op <= ext::AB_POSSE_DISMISS) ||
+                 (g_hud_dialog_sync_fix && fx.op == kAbTalkBubble);
+    return r.ok() && fx.hdr.run_id != 0 && op_ok &&
+           std::isfinite(fx.duration) && fx.duration >= 0.f && fx.duration <= 600.f &&
+           std::isfinite(fx.magnitude) && fx.magnitude >= 0.f && fx.magnitude <= wire::adventure::kMaxHitDamage &&
+           wire::finite3(fx.dir);
+}
+
+// BUG-2049: native floating combat HP bar rollover for Follower hits and HP drops on paired GA creatures.
+static void show_creature_rollover(void* creature)
+{
+    if (!g_hud_dialog_sync_fix || !a_ShowRollover || !creature || !game::creature_listed(creature) ||
+        game::is_dead(creature))
+        return;
+    float param = a_RolloverParam ? skg::cdecl_call<float>(a_RolloverParam, creature, (uint8_t)0) : 0.0f;
+    if (!std::isfinite(param))
+        param = 0.0f;
+    skg::cdecl_call<void>(a_ShowRollover, creature, param, (uint8_t)0);
+}
+
+// BUG-2049: leader timer snapshot payload carried as an optional 8-byte tail on ext::K_TIME_SYNC (TIME_SPEED).
+static void send_leader_timer_sync(void* pm, uint8_t peer = 0xFF, bool reliable = false)
+{
+    if (!g_hud_dialog_sync_fix || !play_full_enabled() || !is_run_leader() || !pm || !skg::readable(pm, 0xC4))
+        return;
+    wire::adventure::RunHeader hdr;
+    if (!active_run_hdr(hdr))
+        return;
+    struct TimeSyncWithTimers {
+        ext::TimeSync base;
+        int32_t act_timer_ms = 0;
+        int32_t elapsed_ms = 0;
+        void write(net::Writer& w) const
+        {
+            base.write(w);
+            w.u32((uint32_t)act_timer_ms);
+            w.u32((uint32_t)elapsed_ms);
+        }
+    };
+    TimeSyncWithTimers msg{{hdr, ext::TIME_SPEED, (int32_t)g_leader_speed_idx},
+                           skg::field<int32_t>(pm, 0xBC), skg::field<int32_t>(pm, 0xC0)};
+    if (peer == 0xFF)
+        broadcast_adv_u8(ext::K_TIME_SYNC, msg, reliable);
+    else
+        send_to_peer_u8(peer, ext::K_TIME_SYNC, msg, reliable);
+    g_timer_syncs_tx++;
+}
+
+// BUG-2049: block premature local timeout-triggered CompleteAct on Follower so Leader's journal advances acts cleanly.
+static void SK_THISCALL h_CompleteAct(void* play)
+{
+    if (!game::on_main() || !o_CompleteAct) {
+        if (o_CompleteAct)
+            o_CompleteAct(play);
+        return;
+    }
+    if (g_hud_dialog_sync_fix && !g_adv_applying && is_run_follower() && play_full_enabled() && in_scenario() &&
+        g_guest_journal.run_id != 0 && g_guest_journal.outcome_applied == 0) {
+        return;
+    }
+    o_CompleteAct(play);
+}
+
+// BUG-2049: relay Talk-To story NPC speech dialog bubbles across GA teammates.
+static void SK_CDECL h_ShowTalkBubble(void* npc)
+{
+    if (o_ShowTalkBubble)
+        o_ShowTalkBubble(npc);
+    if (!game::on_main() || g_applying_talk || !g_hud_dialog_sync_fix || !play_full_enabled() || !connected() ||
+        !scenario_active_play() || !npc || !game::listed(npc, kCreatureNoun))
+        return;
+    wire::adventure::RunHeader hdr;
+    if (!active_run_hdr(hdr))
+        return;
+    uint32_t mh = 0;
+    int32_t cls = -1;
+    if (!read_scenario_identity(npc, mh, cls))
+        return;
+    uint32_t hk = 0;
+    if (is_run_leader()) {
+        hk = game::object_serial(npc);
+    } else if (is_run_follower()) {
+        uint32_t ser = game::object_serial(npc);
+        hk = ser ? g_pairing.host_for_local(ser) : 0u;
+    }
+    if (!hk)
+        hk = mh;
+    if (!hk)
+        return;
+    ext::AbilityFx ev;
+    ev.hdr = hdr;
+    ev.op = kAbTalkBubble;
+    ev.target_host_key = hk;
+    ev.class_id = cls;
+    ev.ability_type = mh;
+    net::Vec3 p = safe_object_pos(npc);
+    ev.dir[0] = p.x;
+    ev.dir[1] = p.y;
+    ev.dir[2] = p.z;
+    if (is_run_leader())
+        broadcast_adv_u8(ext::K_ABILITY_FX, ev, true);
+    else
+        send_to_peer_u8(run_leader_peer(), ext::K_ABILITY_FX, ev, true);
+    g_talk_bubbles_tx++;
+}
+
 static void SK_THISCALL h_SetCurrentAct(void* play, int act, bool skip_setup)
 {
     if (!game::on_main() || !o_SetCurrentAct) {
@@ -2407,6 +2594,8 @@ static void SK_THISCALL h_SetState(void* play, int state)
         } else if (state == 5 || state == 6) {
             host_ensure_run(pm, act, state);
             if (const JournalEntry* e = g_host_journal.commit_outcome((uint8_t)state)) {
+                g_host_outcome_fail_reason =
+                    (state == 6 && skg::readable(pm, 0xB4)) ? skg::field<int32_t>(pm, 0xB0) : 0;
                 g_outcomes_sent++;
                 send_journal_entry(0, *e, true);
                 H->log(M, SK_INFO, "adventure: leader outcome=%u (seq=%u)", e->outcome_state, e->seq);
@@ -3056,6 +3245,19 @@ static void apply_ability_fx_native(void* pm, const ext::AbilityFx& fx, uint8_t 
         }
         break;
     }
+    case kAbTalkBubble: {
+        if (!g_hud_dialog_sync_fix || !o_ShowTalkBubble)
+            break;
+        void* target = find_creature_for_fx(fx.target_host_key, fx.class_id);
+        if (!target && fx.ability_type != 0 && fx.ability_type != fx.target_host_key)
+            target = find_creature_for_fx(fx.ability_type, fx.class_id);
+        if (target && game::listed(target, kCreatureNoun) && !game::is_dead(target)) {
+            callguard::Hold talk_guard(g_applying_talk);
+            o_ShowTalkBubble(target);
+            g_talk_bubbles_rx++;
+        }
+        break;
+    }
     default:
         break;
     }
@@ -3540,6 +3742,8 @@ static void drain_adv_jobs_task(void*)
         case AdvJobKind::ApplyOutcome:
             set_remote_time_pause(false);
             if (state == 3 && o_SetState) {
+                if (g_hud_dialog_sync_fix && job.outcome_state == 6u && job.has_fail_reason && a_SetFailReason)
+                    skg::thiscall<void>(a_SetFailReason, pm, job.fail_reason);
                 g_scenario_tearing_down = true;
                 callguard::Hold applying_outcome(g_adv_applying_outcome);
                 o_SetState(pm, (int)job.outcome_state);
@@ -3658,6 +3862,42 @@ static void drain_adv_jobs_task(void*)
             }
             break;
         }
+        case AdvJobKind::ShowRollover: {
+            if (state == 3) {
+                if (void* c = game::live(job.target_ref))
+                    show_creature_rollover(c);
+            }
+            break;
+        }
+        case AdvJobKind::SyncTimers: {
+            if (!g_hud_dialog_sync_fix || state != 3 || !is_run_follower() ||
+                g_guest_journal.outcome_applied != 0 || !skg::readable(pm, 0xC4))
+                break;
+            int32_t clamped_act = job.act_timer_ms;
+            if (clamped_act > 0 && clamped_act < 1000)
+                clamped_act = 1000;
+            else if (clamped_act <= 0 && skg::field<int32_t>(pm, 0xBC) > 0)
+                clamped_act = 1000;
+            if (clamped_act >= 0)
+                skg::field<int32_t>(pm, 0xBC) = clamped_act;
+            if (job.elapsed_ms >= 0)
+                skg::field<int32_t>(pm, 0xC0) = job.elapsed_ms;
+            if (a_UpdateTimer && a_ScenarioModePtr && skg::readable((void*)a_ScenarioModePtr, 4)) {
+                void* sm = *(void**)a_ScenarioModePtr;
+                if (sm && skg::readable(sm, 0x70)) {
+                    void* sui = skg::field<void*>(sm, 0x6C);
+                    if (sui && skg::readable(sui, 0x14C)) {
+                        void* goals_ui = skg::field<void*>(sui, 0x148);
+                        if (goals_ui && skg::readable(goals_ui, 0x28)) {
+                            void* win = skg::field<void*>(goals_ui, 0x24);
+                            if (win && skg::readable(win, 4))
+                                skg::thiscall<void>(a_UpdateTimer, goals_ui, 1);
+                        }
+                    }
+                }
+            }
+            break;
+        }
         }
     }
 }
@@ -3768,8 +4008,19 @@ static void guest_drive_actors(double now, int32_t state, int32_t act)
                 drive::walk_end(c, tgt, d.ds, now);
                 drive::step(c, tgt, s.rot, vel, d.ds, now, 0, true, 4.f);
             }
-            if (d.last_hp > 0.f && std::fabs(game::health(c) - d.last_hp) > 0.05f)
-                game::set_health(c, d.last_hp);
+            if (d.last_hp > 0.f) {
+                float prev_hp = game::health(c);
+                if (std::fabs(prev_hp - d.last_hp) > 0.05f) {
+                    game::set_health(c, d.last_hp);
+                    if (g_hud_dialog_sync_fix && d.last_hp < prev_hp - 0.5f) {
+                        AdvNativeJob rjob;
+                        rjob.kind = AdvJobKind::ShowRollover;
+                        rjob.run_id = g_guest_journal.run_id;
+                        rjob.target_ref = d.ref;
+                        queue_adv_job(std::move(rjob));
+                    }
+                }
+            }
         }
         // Release held item on guest NPC only after host confirmed holding it and then released/gave it (outside Present).
         if (!game::is_dead(c) && a_DropItem && should_drop_npc_held_item(d.host_ever_held, d.last_flags) &&
@@ -3810,8 +4061,10 @@ static void guest_drive_actors(double now, int32_t state, int32_t act)
 // ---------------- Symmetric Downed / Shared Lives Recovery & Act-Jump Gather (BUG-1816 GD-18, GD-63) ----------------
 static void tick_captain_respawn(double now, int32_t state)
 {
-    if (!play_full_enabled() || state != 3 || !g_guest_respawn.downed)
+    if (!play_full_enabled() || state != 3 || !g_guest_respawn.downed) {
+        g_local_revive_pct = 0.f;
         return;
+    }
     bool active_run = is_run_leader()
                           ? (g_host_journal.active() && g_host_journal.outcome == 0)
                           : (is_run_follower() && g_guest_journal.run_id != 0 && g_guest_journal.outcome_applied == 0);
@@ -3863,10 +4116,18 @@ static void tick_captain_respawn(double now, int32_t state)
         }
     }
 
+    if (g_guest_respawn.allow_teammate_revive && std::isfinite(nearest) &&
+        nearest <= GuestRespawnState::kTeammateReviveDist) {
+        g_local_revive_pct = (float)std::clamp((now - g_guest_respawn.downed_at) / 0.5, 0.0, 1.0);
+    } else {
+        g_local_revive_pct = 0.f;
+    }
+
     g_guest_respawn.lives_remaining = g_party_lives.lives_remaining;
     auto rev_ev = g_guest_respawn.tick(now, nearest);
     if (rev_ev == GuestRespawnState::Event::None)
         return;
+    g_local_revive_pct = 0.f;
 
     const uint8_t me = my_id();
     if (rev_ev == GuestRespawnState::Event::OutOfLives) {
@@ -4003,6 +4264,14 @@ static void guest_journal_tick(double now, void* pm, int32_t state, int32_t act)
     if (state != 3 || act < 0)
         return;
 
+    // BUG-2049: clamp local Follower act countdown timer >= 1000 ms while Leader's timed act is still running.
+    if (g_hud_dialog_sync_fix && play_full_enabled() && g_guest_journal.run_id != 0 &&
+        g_guest_journal.outcome_applied == 0 && pm && skg::readable(pm, 0xC4)) {
+        int32_t cur_t = skg::field<int32_t>(pm, 0xBC);
+        if (cur_t > 0 && cur_t < 1000)
+            skg::field<int32_t>(pm, 0xBC) = 1000;
+    }
+
     for (int guard = 0; guard < 16; guard++) {
         auto a = g_guest_journal.next_action((uint32_t)act, (uint32_t)state);
         if (a.kind == GuestJournal::ActionKind::None)
@@ -4036,6 +4305,8 @@ static void guest_journal_tick(double now, void* pm, int32_t state, int32_t act)
             job.kind = AdvJobKind::ApplyOutcome;
             job.run_id = g_guest_journal.run_id;
             job.outcome_state = a.entry.outcome_state;
+            job.fail_reason = g_guest_outcome_fail_reason;
+            job.has_fail_reason = g_guest_has_fail_reason;
             queue_adv_job(std::move(job));
             break;
         }
@@ -4140,7 +4411,9 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
             send_journal_entry(from, e, false);
         refresh_party_active_members();
         leader_broadcast_party_lives(from);
-        if (play_full_enabled() && g_leader_speed_idx != 0) {
+        if (g_hud_dialog_sync_fix && play_full_enabled() && state == 3 && pm && skg::readable(pm, 0xC4)) {
+            send_leader_timer_sync(pm, from, true);
+        } else if (play_full_enabled() && g_leader_speed_idx != 0) {
             ext::TimeSync ts;
             ts.hdr = {g_host_journal.mission, g_host_journal.run_id};
             ts.op = ext::TIME_SPEED;
@@ -4274,6 +4547,13 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
             return;
         if (msg.hdr.mission != m || msg.hdr.run_id != g_guest_journal.run_id)
             return;
+        if (g_hud_dialog_sync_fix && msg.state == 6u && r.left() >= 4) {
+            g_guest_outcome_fail_reason = (int32_t)r.u32();
+            g_guest_has_fail_reason = true;
+        } else {
+            g_guest_outcome_fail_reason = 0;
+            g_guest_has_fail_reason = false;
+        }
         g_guest_journal.host_state = msg.state;
         JournalEntry e;
         e.seq = msg.seq;
@@ -4358,14 +4638,15 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
     }
     case ext::K_ABILITY_FX: {
         ext::AbilityFx fx;
-        if (!play_full_enabled() || !fx.read(r) || fx.hdr.mission != m || state != 3)
+        if (!play_full_enabled() || !read_ability_fx_ext(r, fx) || fx.hdr.mission != m || state != 3)
             return;
         wire::adventure::RunHeader hdr;
         if (!active_run_hdr(hdr) || fx.hdr.run_id != hdr.run_id)
             return;
         if (is_run_leader() && from != me) {
             if (fx.op == ext::AB_ALLY_HEAL || fx.op == ext::AB_SOCIAL_SUCCESS ||
-                fx.op == ext::AB_POSSE_RECRUIT || fx.op == ext::AB_POSSE_DISMISS || fx.op == ext::AB_CHARM)
+                fx.op == ext::AB_POSSE_RECRUIT || fx.op == ext::AB_POSSE_DISMISS || fx.op == ext::AB_CHARM ||
+                fx.op == kAbTalkBubble)
                 broadcast_adv_u8(ext::K_ABILITY_FX, fx, true, from);
             AdvNativeJob job;
             job.kind = AdvJobKind::AbilityFx;
@@ -4403,8 +4684,23 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
                 return;
             }
         } else if (is_run_follower() && from == ldr) {
+            bool has_timers = g_hud_dialog_sync_fix && ts.op == ext::TIME_SPEED && r.left() >= 8;
+            int32_t act_ms = 0, elap_ms = 0;
+            if (has_timers) {
+                act_ms = (int32_t)r.u32();
+                elap_ms = (int32_t)r.u32();
+            }
             if (should_accept_time_sync(true, ts.op))
                 apply_time_sync_native(ts, from);
+            if (has_timers && state == 3 && g_guest_journal.outcome_applied == 0) {
+                AdvNativeJob job;
+                job.kind = AdvJobKind::SyncTimers;
+                job.run_id = hdr.run_id;
+                job.act_timer_ms = act_ms;
+                job.elapsed_ms = elap_ms;
+                queue_adv_job(std::move(job));
+                g_timer_syncs_rx++;
+            }
         }
         break;
     }
@@ -4953,6 +5249,7 @@ bool damage_filter(void* creature, float& damage, int type, void* attacker)
                 msg.dmg_type = type;
                 send_to_peer(run_leader_peer(), wire::adventure::K_HIT, msg, true);
                 g_hits_forwarded++;
+                show_creature_rollover(creature);
             }
         }
         return false;
@@ -5280,6 +5577,11 @@ void tick(double now)
         leader_stream_vehicles(now, state);
         tick_poison_dots(now, state);
         poll_building_deaths(now, state);
+        if (g_hud_dialog_sync_fix && play_full_enabled() && state == 3 && g_host_journal.active() &&
+            g_host_journal.outcome == 0 && (now - g_last_timer_sync_tx) >= 1.0) {
+            g_last_timer_sync_tx = now;
+            send_leader_timer_sync(pm, 0xFF, false);
+        }
     } else if (is_run_follower() && shared_enabled()) {
         guest_journal_tick(now, pm, state, act);
         tick_captain_respawn(now, state);
@@ -5318,6 +5620,11 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_TimeManagerPause = H->sym("Simulator::cGameTimeManager::Pause");
     a_TimeManagerResume = H->sym("Simulator::cGameTimeManager::Resume");
     a_TimeManagerPauseCount = H->sym("Simulator::cGameTimeManager::GetPauseCount");
+    a_RolloverParam = H->sym("SporeCoop::Rollover_ComputeParam");
+    a_ShowRollover = H->sym("SporeCoop::ShowRolloverForDuration");
+    a_SetFailReason = H->sym("SporeCoop::ScenarioPlay_SetFailReason");
+    a_UpdateTimer = H->sym("SporeCoop::ScenarioUI_UpdateTimer");
+    a_ShowTalkBubble = H->sym("SporeCoop::Scenario_ShowTalkBubble");
 
     if (uintptr_t a = H->sym("SporeCoop::ScenarioCreditGoal"))
         H->hook_create(M, (void*)a, (void*)h_CreditGoal, (void**)&o_CreditGoal);
@@ -5360,7 +5667,61 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     }
     if (uintptr_t a = H->sym("SporeCoop::ExplosionDelayExpiry"))
         H->hook_create(M, (void*)a, (void*)h_ExplosionDelayExpiry, (void**)&o_ExplosionDelayExpiry);
+    if (a_CompleteAct)
+        H->hook_create(M, (void*)a_CompleteAct, (void*)h_CompleteAct, (void**)&o_CompleteAct);
+    if (a_ShowTalkBubble)
+        H->hook_create(M, (void*)a_ShowTalkBubble, (void*)h_ShowTalkBubble, (void**)&o_ShowTalkBubble);
     game::set_ai_skip(should_skip_ai);
+}
+
+// ---------------- Shared Overlay HUD Queries (BUG-2050, BUG-2051) ----------------
+bool local_downed_hud(float& rem_secs, float& revive_pct, bool& can_revive)
+{
+    rem_secs = 0.f;
+    revive_pct = 0.f;
+    can_revive = false;
+    if (!g_downed_hud_fix || !in_scenario() || !connected() || !play_full_enabled() || !g_guest_respawn.downed)
+        return false;
+    double now = H ? H->time_seconds() : g_now;
+    double rem = GuestRespawnState::kRespawnDelaySec - (now - g_guest_respawn.downed_at);
+    rem_secs = (float)std::clamp(rem, 0.0, GuestRespawnState::kRespawnDelaySec);
+    revive_pct = std::clamp(g_local_revive_pct, 0.f, 1.f);
+    can_revive = g_guest_respawn.allow_teammate_revive;
+    return true;
+}
+
+bool partner_downed_tag(uint8_t peer_id, std::string& out)
+{
+    out.clear();
+    if (!g_downed_hud_fix || !in_scenario() || !connected() || !play_full_enabled())
+        return false;
+    if (!g_party_lives.is_downed(peer_id))
+        return false;
+    out = i18n::tr("DOWN", "ПОВЕРЖЕН");
+    return true;
+}
+
+bool party_lives_hud(int& rem, int& max_lives)
+{
+    rem = 0;
+    max_lives = 0;
+    if (!g_downed_hud_fix || !in_scenario() || !connected() || !play_full_enabled())
+        return false;
+    bool active_run = is_run_leader()
+                          ? (g_host_journal.active() && g_host_journal.outcome == 0)
+                          : (is_run_follower() && g_guest_journal.run_id != 0 && g_guest_journal.outcome_applied == 0);
+    if (!active_run)
+        return false;
+    rem = (int)g_party_lives.lives_remaining;
+    max_lives = (int)PartyLivesState::kDefaultLives;
+    return true;
+}
+
+int play_state_now()
+{
+    void* pm = nullptr;
+    int32_t st = -1, act = -1, comp = -1;
+    return play_info(pm, st, act, comp) ? (int)st : -1;
 }
 
 // ---------------- Console Command (`coop.adventure` / `coop.adv`) ----------------

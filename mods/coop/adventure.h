@@ -55,6 +55,12 @@ bool damage_filter(void* creature, float& damage, int type, void* attacker);
 // Called by npc.cpp on_behaviour_anim: relays host scenario creature animations (e.g. attacks) to guests.
 void on_behaviour_anim(void* c, uint32_t anim, int how, int a, int b);
 
+// Read-only HUD queries for shared overlay, edge arrows, status box, and screen-clipping (BUG-2050, BUG-2051).
+bool local_downed_hud(float& rem_secs, float& revive_pct, bool& can_revive);
+bool partner_downed_tag(uint8_t peer_id, std::string& out);
+bool party_lives_hud(int& rem, int& max_lives);
+int play_state_now();
+
 // Console command handler for `coop.adventure` / `coop.adv`
 std::string command(const std::vector<std::string>& args);
 

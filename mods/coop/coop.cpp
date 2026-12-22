@@ -44,6 +44,9 @@
 #include "tribe.h"
 #include "drama.h"
 #include "cellsync.h"
+namespace cellsync {
+bool downed_partner_tag(uint8_t id, std::string& out);
+} // namespace cellsync
 #include "audio.h"
 #include "census.h"
 #include "civ.h"
@@ -1708,6 +1711,56 @@ static void draw_downed_tags()
             g_diag_ui.tags_drawn++;
         },
         nullptr);
+    // BUG-2050: GA downed captain center countdown/revive bar and overhead partner DOWN tags.
+    if (g_mode == modes::kScenario) {
+        float rem_secs = 0.f, revive_pct = 0.f;
+        bool can_revive = false;
+        if (adventure::local_downed_hud(rem_secs, revive_pct, can_revive)) {
+            int sw = 0, sh = 0;
+            H->screen_size(&sw, &sh);
+            int rem_i = (int)std::ceil(rem_secs);
+            std::string t = std::string(i18n::tr("CAPTAIN DOWN ", "КАПИТАН ПОВЕРЖЕН ")) + std::to_string(rem_i) +
+                            i18n::tr("s", "с") +
+                            (can_revive ? i18n::tr(": a teammate nearby can revive you", ": напарник рядом может поднять вас")
+                                        : i18n::tr(": respawning using a shared life", ": возрождение за общую жизнь"));
+            int tx = sw / 2 - text_width(t) / 2;
+            int ty = (int)(sh * 0.42f);
+            H->overlay_text(tx + 1, ty + 1, 0xC0000000u, t.c_str());
+            H->overlay_text(tx, ty, 0xFFFF6060u, t.c_str());
+            if (can_revive && revive_pct > 0.f) {
+                int filled = (int)std::lround(revive_pct * 10.f);
+                std::string bar = std::string(i18n::tr("Reviving ", "Поднятие "));
+                for (int i = 0; i < 10; i++)
+                    bar += i < filled ? "■" : "□";
+                bar += " " + std::to_string((int)std::lround(revive_pct * 100.f)) + "%";
+                int bx = sw / 2 - text_width(bar) / 2;
+                H->overlay_text(bx + 1, ty + 25, 0xC0000000u, bar.c_str());
+                H->overlay_text(bx, ty + 24, 0xFF60FF60u, bar.c_str());
+            }
+        }
+        for (auto& [id, r] : g_remotes) {
+            if (!r.puppet_adapter || r.puppet_adapter->mode != modes::kScenario)
+                continue;
+            void* pup = puppet_now(r);
+            if (!pup || !game::creature_listed(pup))
+                continue;
+            std::string dtag;
+            if (!adventure::partner_downed_tag(id, dtag))
+                continue;
+            net::Vec3 p = game::position(pup);
+            float len = std::sqrt(p.x * p.x + p.y * p.y + p.z * p.z);
+            float up = len > 1.f ? 3.4f / len : 0.f;
+            float w[3] = {p.x + p.x * up, p.y + p.y * up, p.z + p.z * up}, sc[2];
+            if (!H->world_to_screen(w, sc))
+                continue;
+            std::string t = dtag + ": " + r.name;
+            int tx = (int)sc[0] - text_width(t) / 2;
+            int ty = (int)sc[1] - 24;
+            H->overlay_text(tx + 1, ty + 1, 0xC0000000u, t.c_str());
+            H->overlay_text(tx, ty, 0xFFFF6060u, t.c_str());
+            g_diag_ui.tags_drawn++;
+        }
+    }
 }
 
 // civilization: owner names over the player's cities and vehicles (cities individual; vehicles clustered, BUG-1693)
@@ -1762,6 +1815,12 @@ std::atomic<bool> g_history_up{false};
 static bool g_cover_ui_fix = true;
 COOP_FIX("ui.cover_guide_history", "BUG-1885", g_cover_ui_fix,
          "ui: hide partner tags/arrows/rings and pause/slide out toasts while Spore Guide or History timeline is open");
+static bool g_overlay_clip_screens_fix = true;
+COOP_FIX("ui.overlay_clip_screens", "BUG-2051", g_overlay_clip_screens_fix,
+         "ui: hide D3D9 overlays over Comm screens and GA intro/cutscenes/outcome, and suppress UTFWin toasts behind F9, Pause, Planner, and Comm screens");
+static uintptr_t a_CommMgrGet = 0;
+static uintptr_t a_CommScreenActive = 0;
+std::atomic<bool> g_comm_active{false};
 // BUG-0149: the cheat console (Ctrl+Shift+C) is open: keys typed there are no ability keys. Its
 // window (control id 0x014A4606, its text edit 0x014A4608) exists only while it is open.
 constexpr uint32_t kCheatConsoleId = 0x014A4606;
@@ -1780,9 +1839,11 @@ static bool cinematic_holds_labels()
 {
     if (!g_cine_labels_fix || !world::cinematic_playing())
         return false;
-    if (g_mode != modes::kCell && g_mode != modes::kCreature && g_mode != modes::kTribe && g_mode != modes::kCiv)
+    bool ga_mode = g_overlay_clip_screens_fix && g_mode == modes::kScenario;
+    if (g_mode != modes::kCell && g_mode != modes::kCreature && g_mode != modes::kTribe && g_mode != modes::kCiv &&
+        !ga_mode)
         return false;
-    // BUG-1693: suppress world labels during any 3D cutscene in Cell/Creature/Tribe/Civ, even when time is not paused.
+    // BUG-1693 / BUG-2051: suppress world labels during any 3D cutscene in Cell/Creature/Tribe/Civ/GA, even when time is not paused.
     return true;
 }
 
@@ -1833,9 +1894,19 @@ void menu_check_task(void*)
     sui::Win hcont = (g_cover_ui_fix && root) ? sui::find(root, kHistoryContainerId) : nullptr;
     const bool history = g_cover_ui_fix && root &&
                          shown_chain(hcont ? sui::find(hcont, kHistoryBodyId) : sui::find(root, kHistoryBodyId));
+    bool comm_active = false;
+    if (g_overlay_clip_screens_fix && a_CommMgrGet && a_CommScreenActive) {
+        void* cm = skg::cdecl_call<void*>(a_CommMgrGet);
+        if (cm && skg::readable(cm, 4))
+            comm_active = skg::thiscall<bool>(a_CommScreenActive, cm);
+    }
     g_guide_up = guide;
     g_history_up = history;
-    notify::set_covered(guide || history);
+    g_comm_active = comm_active;
+    if (g_overlay_clip_screens_fix)
+        notify::set_covered(guide || history || coop_ui::is_open() || pm || comm_active || civ::planner_open());
+    else
+        notify::set_covered(guide || history);
 }
 
 void menu_tick(double now)
@@ -1982,10 +2053,19 @@ static std::vector<pfind::Target> find_targets(float me[3], bool& has_me)
         } else if (here && (!fix || find_placed(p, ref_r))) {
             have = true;
             t.flat = r.puppet_adapter->flat;
-            if (g_mode == modes::kCreature) // BUG-1472: a downed partner's arrow says so (where to go to revive it)
+            if (g_mode == modes::kCreature) { // BUG-1472: a downed partner's arrow says so (where to go to revive it)
                 if (float sl = revive::seconds_left_of(id); sl > 0)
                     t.what = std::string(i18n::tr("DOWN ", "ПОВЕРЖЕН ")) + std::to_string((int)std::ceil(sl)) +
                              i18n::tr("s", "с");
+            } else if (g_mode == modes::kScenario) { // BUG-2050: downed GA partner arrow annotation
+                std::string dtag;
+                if (adventure::partner_downed_tag(id, dtag))
+                    t.what = dtag;
+            } else if (g_mode == modes::kCell) { // BUG-2050: downed Cell partner arrow annotation
+                std::string dtag;
+                if (cellsync::downed_partner_tag(id, dtag))
+                    t.what = dtag;
+            }
         } else if (g_mode == modes::kCiv && pk.city.count(id)) {
             p = pk.city[id];
             have = true;
@@ -2017,7 +2097,8 @@ void on_overlay(void*, int, void*)
     // BUG-1693: unified overlay suppression gate (menus, F9 UI, game modals, Civ planner, loading screens, cutscenes)
     const bool loading_now = g_mode == modes::kLoad || (game_busy() & busy::kLoading) != 0 ||
                              world::load_queued() || mode_switch_pending();
-    const bool ui_or_modal = g_menu_up || g_guide_up || g_history_up || coop_ui::is_open() ||
+    const bool comm_now = g_overlay_clip_screens_fix && g_comm_active.load();
+    const bool ui_or_modal = g_menu_up || g_guide_up || g_history_up || comm_now || coop_ui::is_open() ||
                              coop_ui::game_modal_up() || civ::planner_open();
     bool labels = !ui_or_modal && !loading_now;
     if (ui_or_modal)
@@ -2029,7 +2110,9 @@ void on_overlay(void*, int, void*)
     const bool covered_by_ui_or_cine = !labels;
     const bool in_editor = g_mode == modes::kEdit || g_mode == modes::kEditor ||
                            (g_mode == modes::kScenario && modes::adventure_sub_mode() == 1);
-    const bool in_play_mode = stage_mode(g_mode) || (g_mode == modes::kScenario && modes::adventure_sub_mode() != 1);
+    const bool ga_play_live = g_mode == modes::kScenario && modes::adventure_sub_mode() != 1 &&
+                              (!g_overlay_clip_screens_fix || adventure::play_state_now() == 3);
+    const bool in_play_mode = stage_mode(g_mode) || ga_play_live;
     // C1 / BUG-1693: never leak world-space nameplates or partner arrows onto loading screens, menus,
     // editors, modals, City Planner, death fades, or transitions without a live local avatar.
     if (!in_play_mode || loading_now || g_mode == modes::kMenu || in_editor ||
@@ -2141,7 +2224,8 @@ void on_overlay(void*, int, void*)
     // (the lobby shows the same), and the notification panels start below it; `coop.fix core.status_block off` = the old way
     // (g_menu_up is only refreshed in a game: in the main menu the window's own flag counts)
     // BUG-0155 / C8 / BUG-1693: keep HUD off F9 UI, pause/modal dialogs, Civ planner, loading screens, cutscenes, and editors
-    bool covered = coop_ui::is_open() || loading_now || civ::planner_open() || coop_ui::game_modal_up() ||
+    bool covered = coop_ui::is_open() || loading_now || civ::planner_open() || coop_ui::game_modal_up() || comm_now ||
+                   (g_overlay_clip_screens_fix && g_mode == modes::kScenario && !ga_play_live) ||
                    (covered_by_ui_or_cine && g_local) || in_editor;
     if (head.empty() || (covered && g_status_block_fix)) {
         g_diag_ui.status_block = {0, 0, 0, 0};
@@ -2199,6 +2283,27 @@ void on_overlay(void*, int, void*)
             hud_lines.push_back({y, 0xFFF2C85B, cdline});
             wmax = std::max(wmax, utf8::overlay_width(cdline));
             g_diag_ui.status_drawn_right = std::max(g_diag_ui.status_drawn_right, x + utf8::overlay_width(cdline));
+            y += 20;
+        }
+    } else if (g_sess.connected() && g_mode == modes::kScenario) {
+        int lives_rem = 0, lives_max = 0;
+        if (adventure::party_lives_hud(lives_rem, lives_max)) {
+            std::string lline = std::string(i18n::tr("Lives: ", "Жизни: ")) + std::to_string(lives_rem) + "/" +
+                                std::to_string(lives_max);
+            float rem_s = 0.f, rev_pct = 0.f;
+            bool can_rev = false;
+            uint32_t lcol = lives_rem <= 1 ? 0xFFFF7A6Au : 0xFF8CF08Cu;
+            if (adventure::local_downed_hud(rem_s, rev_pct, can_rev)) {
+                lline += rev_pct > 0.f
+                             ? std::string(i18n::tr("  |  REVIVING ", "  |  ПОДНЯТИЕ ")) +
+                                   std::to_string((int)std::lround(rev_pct * 100.f)) + "%"
+                             : std::string(i18n::tr("  |  DOWN ", "  |  ПОВЕРЖЕН ")) +
+                                   std::to_string((int)std::ceil(rem_s)) + i18n::tr("s", "с");
+                lcol = rev_pct > 0.f ? 0xFF60FF60u : 0xFFFF6060u;
+            }
+            hud_lines.push_back({y, lcol, lline});
+            wmax = std::max(wmax, utf8::overlay_width(lline));
+            g_diag_ui.status_drawn_right = std::max(g_diag_ui.status_drawn_right, x + utf8::overlay_width(lline));
             y += 20;
         }
     }
@@ -3634,6 +3739,8 @@ static void init_creature_hooks()
     if (uintptr_t a = H->sym("Simulator::CreatureSelectionUI"))
         H->hook_create(M, (void*)a, (void*)h_SelectUI, (void**)&o_SelectUI);
     a_AbilityModeCore = H->sym("Simulator::cCreatureGameData::GetAbilityMode"); // BUG-0913
+    a_CommMgrGet = H->sym("Simulator::cCommManager::Get");                    // BUG-2051
+    a_CommScreenActive = H->sym("Simulator::cCommManager::IsCommScreenActive");
     if (uintptr_t a = H->sym("SporeCoop::Havok_GroupFilter_IsCollisionEnabled"))
         H->hook_create(M, (void*)a, (void*)h_CollEnabled, (void**)&o_CollEnabled);
     if (uintptr_t a = H->sym("SporeCoop::CreatureHoverFilter"))

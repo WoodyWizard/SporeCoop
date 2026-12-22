@@ -46,7 +46,10 @@ static const SkHost* H;
 static SkMod* M;
 static Ctx C;
 static bool g_ok;
-static uintptr_t a_GetAllUFOs, a_TakeDamage, a_FireTool, a_SpawnUFO, a_PlayerUFOGet, a_PlayerEmpireID, a_ToolLoad;
+static uintptr_t a_GetAllUFOs, a_TakeDamage, a_FireTool, a_SpawnUFO, a_PlayerUFOGet, a_PlayerEmpireID, a_ToolLoad, a_ShowRollover;
+static bool g_ufo_rollover_fix = true;
+COOP_FIX("space.ufo_combat_rollover", "BUG-2047", g_ufo_rollover_fix,
+         "space: show native floating ship combat HP bars when hitting enemy mirror UFOs, rival player ships, and escorts");
 static bool g_player_fx_fix = true;
 COOP_FIX("fleet.player_fx", "BUG-1668", g_player_fx_fix,
          "space: render partner player weapon and shield visuals on their ship puppet");
@@ -547,6 +550,17 @@ static bool is_own_posse(void* u)
            !is_escort_mirror(u) && (!C.puppet_owner || C.puppet_owner(u) < 0) && !modes::space_retired(u);
 }
 
+// BUG-2047: trigger native floating ship combat HP rollover when the local player hits an intercepted mirror/rival/escort UFO.
+static void show_ufo_combat_rollover(void* victim, void* att, void* me, float dmg)
+{
+    if (!g_ufo_rollover_fix || !a_ShowRollover || !victim || !me || att != me || victim == me)
+        return;
+    if (!std::isfinite(dmg) || dmg <= 0.f || !skg::readable(victim, kCombat + 0x40))
+        return;
+    uint32_t player_pol = a_PlayerEmpireID ? skg::cdecl_call<uint32_t>(a_PlayerEmpireID) : 0xFFFFFFFFu;
+    skg::cdecl_call<void>(a_ShowRollover, victim, player_pol, (uint8_t)0);
+}
+
 static int SK_THISCALL h_TakeDamage(void* combat, float dmg, uint32_t pol, int type, const float* dir, void* attacker)
 {
     if (g_replaying_player_fx)
@@ -559,7 +573,8 @@ static int SK_THISCALL h_TakeDamage(void* combat, float dmg, uint32_t pol, int t
     }
     if (in_space())
         dmg = party_hit(u, att, dmg);
-    if (in_space() && u == player_ufo()) // rescue: a lethal hit may only disable us
+    void* me = in_space() ? player_ufo() : nullptr;
+    if (in_space() && u == me) // rescue: a lethal hit may only disable us
         dmg = spacecoop::filter_own_damage(u, dmg, type);
     if (!in_space() || g_applying || !C.sess || !C.sess->connected()) {
         if (in_space() && (modes::space_puppet_ok(u) || modes::space_retired(u) || is_escort_mirror(u)))
@@ -570,9 +585,9 @@ static int SK_THISCALL h_TakeDamage(void* combat, float dmg, uint32_t pol, int t
         // BUG-1645 / BUG-1769 (SPACE-08): guest escort visual mirror takes damage on its owner's game;
         // relay War hits from our ship / empire back to the escort owner via K_ESCORT_STATE hit sub-packet.
         relay_escort_mirror_hit(u, att, attacker, dmg, type, dir);
+        show_ufo_combat_rollover(u, att, me, dmg);
         return 0;
     }
-    void* me = player_ufo();
     // BUG-1645: allow mirrored enemy shots to damage guest's local type==3 posse ships (they are simulated locally).
     if (is_guest() && g_shots_fix && att && mirror_id(att) && !mirror_id(u) && u != me &&
         !(g_escort_sync_fix && is_own_posse(u))) {
@@ -586,8 +601,10 @@ static int SK_THISCALL h_TakeDamage(void* combat, float dmg, uint32_t pol, int t
         riv_att = resolve_attacker_gamedata(attacker);
     else if (mirror_id(riv_att) || (leads_fleet() && riv_att != me && leader_id(riv_att) && friendly(riv_att)))
         riv_att = nullptr;
-    if (rivalry::on_hit(u, riv_att, dmg, type, dir))
+    if (rivalry::on_hit(u, riv_att, dmg, type, dir)) {
+        show_ufo_combat_rollover(u, att, me, dmg);
         return 0; // our hit on the ship of a player at war with us: its owner takes it (space_rivalry.cpp)
+    }
     if (is_guest()) {
         if (uint16_t id = mirror_id(u)) { // a mirror is hit: our own shots and our escort fleet's shots count
             g_mirror_hits++;
@@ -605,6 +622,7 @@ static int SK_THISCALL h_TakeDamage(void* combat, float dmg, uint32_t pol, int t
                 }
                 g_hits_sent++;
             }
+            show_ufo_combat_rollover(u, att, me, dmg);
             return 0;
         }
         if (u == me && att && mirror_id(att))
@@ -941,6 +959,7 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_ToolMgrGet = H->sym("Simulator::cToolManager::Get");          // BUG-0677
     a_ToolMouseUp = H->sym("Simulator::cToolManager::OnMouseUp");
     a_ToolLoad = H->sym("Simulator::cToolManager::LoadTool");       // BUG-1668
+    a_ShowRollover = H->sym("SporeCoop::Combatant_ShowRollover");   // BUG-2047
     g_ok = a_GetAllUFOs && a_TakeDamage && a_FireTool && a_SpawnUFO && a_PlayerUFOGet && a_PlayerEmpireID;
     if (!g_ok) {
         H->log(M, SK_WARN, "squadron: symbols missing, space co-op disabled");

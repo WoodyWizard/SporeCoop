@@ -58,6 +58,9 @@ COOP_FIX("find.layout", "BUG-0949", g_layout_fix, "all stages: partner arrows an
 // On: an arrow with no place along its edge tries above / below it, a tag is moved sideways into the screen first.
 static bool g_edge_fix = true;
 COOP_FIX("find.edge_labels", "BUG-1226", g_edge_fix, "all stages: a partner's arrow on the bottom bar moves above it and a name tag at the screen's side edge moves into the screen (they were hidden: neither tag nor arrow)");
+static bool g_minimap_civ_ga_fix = true;
+COOP_FIX("ui.minimap_civ_ga", "BUG-2051", g_minimap_civ_ga_fix,
+         "ui: draw partner blips on Civilization and Galactic Adventures Play minimaps");
 
 static findx::Colors g_tab;     // in force here (host: its own; guest: the host's)
 static uint32_t g_changes = 1;
@@ -577,7 +580,7 @@ static uint32_t g_map_flags = 0x4; // the icon: a small pointed mark the game ti
 static double g_map_next = 0;
 static bool g_map_queued = false;
 static uint32_t g_map_adds, g_map_moves, g_map_removes;
-static uintptr_t a_Add, a_Move, a_Find, a_Remove, a_CreaturePtr, a_TribeUI;
+static uintptr_t a_Add, a_Move, a_Find, a_Remove, a_CreaturePtr, a_TribeUI, a_GameCivGet, a_ScenarioModePtr;
 
 constexpr uint32_t kModeCreature = 0x1654C01, kModeTribe = 0x1654C02;
 
@@ -598,6 +601,27 @@ static void* minimap_now(uint32_t mode)
         if (!g || !readable(g, 0x74))
             return nullptr;
         void* m = skg::field<void*>(g, 0x70);
+        return m && readable(m, 0x9A8) ? m : nullptr;
+    }
+    if (g_minimap_civ_ga_fix && mode == modes::kCiv && a_GameCivGet) {
+        void* gc = skg::cdecl_call<void*>(a_GameCivGet);
+        if (!gc || !readable(gc, 0xF0))
+            return nullptr;
+        void* cui = skg::field<void*>(gc, 0xEC);
+        if (!cui || !readable(cui, 0xF4))
+            return nullptr;
+        void* m = skg::field<void*>(cui, 0xF0);
+        return m && readable(m, 0x9A8) ? m : nullptr;
+    }
+    if (g_minimap_civ_ga_fix && mode == modes::kScenario && modes::adventure_sub_mode() != 1 &&
+        a_ScenarioModePtr && readable((void*)a_ScenarioModePtr, 4)) {
+        void* sm = *(void**)a_ScenarioModePtr;
+        if (!sm || !readable(sm, 0x70))
+            return nullptr;
+        void* sui = skg::field<void*>(sm, 0x6C);
+        if (!sui || !readable(sui, 0x2E4))
+            return nullptr;
+        void* m = skg::field<void*>(sui, 0x2E0);
         return m && readable(m, 0x9A8) ? m : nullptr;
     }
     return nullptr;
@@ -668,7 +692,9 @@ void tick(double now)
     if (now < g_map_next || g_map_queued)
         return;
     g_map_next = now + 0.25;
-    if (g_map_mode != kModeCreature && g_map_mode != kModeTribe && !g_map)
+    bool supported_mode = g_map_mode == kModeCreature || g_map_mode == kModeTribe ||
+                          (g_minimap_civ_ga_fix && (g_map_mode == modes::kCiv || g_map_mode == modes::kScenario));
+    if (!supported_mode && !g_map)
         return;
     g_map_queued = true;
     H->run_outside_frame(map_task, nullptr);
@@ -848,6 +874,8 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_Remove = H->sym("SporeCoop::Minimap_RemoveBlip");
     a_CreaturePtr = H->sym("SporeCoop::CreatureMinimap_Ptr");
     a_TribeUI = H->sym("SporeCoop::TribeUI_ptr");
+    a_GameCivGet = H->sym("SporeCoop::GameCiv_Get");
+    a_ScenarioModePtr = H->sym("App::cScenarioMode::ptr");
 }
 
 } // namespace pfind

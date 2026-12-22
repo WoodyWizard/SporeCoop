@@ -38,6 +38,18 @@
 using skg::cdecl_call;
 using skg::thiscall;
 
+namespace spacecoop {
+struct MapEventInfo {
+    uint8_t origin = 0;
+    uint8_t kind = 0; // 0 = raid, 1 = eco_disaster, 2 = partner_mission
+    uint32_t star = 0;
+    uint32_t planet = 0;
+    uint16_t remaining = 0;
+};
+bool events_and_eco_ui_enabled();
+std::vector<MapEventInfo> active_map_events();
+} // namespace spacecoop
+
 namespace spacemap {
 
 static const SkHost* H;
@@ -1520,6 +1532,31 @@ static void draw_map()
         int tw = text_w(s);
         text(ex - tw / 2, ey - 10, col, s);
         g_tags.push_back({id, w.star, false, ex - tw / 2 - 4, ey - 12, ex + tw / 2 + 4, ey + 12, -1, -1, w.pos});
+    }
+    // BUG-2048: partner raid, eco-disaster, and mission beacons on the galaxy map (respecting Space Rivals FoW).
+    if (spacecoop::events_and_eco_ui_enabled()) {
+        for (const auto& ev : spacecoop::active_map_events()) {
+            if (ev.origin == me || !ev.star)
+                continue;
+            if (rivals_fow && !spacerivals::can_jump_to_partner(ev.origin))
+                continue;
+            net::Vec3 ep;
+            int ex = 0, ey = 0;
+            if (!galaxy_pos_of_star(ev.star, ep) || !project(ep, sw, sh, ex, ey))
+                continue;
+            uint32_t ecol = ev.kind == 0u ? 0xFFFF4838u : (ev.kind == 1u ? 0xFF78FF50u : 0xFF55E8FFu);
+            std::string nm = spaceext::name_of(ev.origin);
+            std::string label;
+            if (ev.kind == 0u)
+                label = std::string("! ") + spaceext::tr("RAID: ", "НАЛЁТ: ") + nm;
+            else if (ev.kind == 1u)
+                label = std::string("! ") + spaceext::tr("ECO: ", "ЭКО: ") + nm;
+            else
+                label = std::string("* ") + spaceext::tr("MISSION: ", "ЗАДАНИЕ: ") + nm;
+            int tw = text_w(label);
+            text(ex - tw / 2, ey + 14, ecol, label);
+            g_tags.push_back({ev.origin, ev.star, true, ex - tw / 2 - 4, ey + 12, ex + tw / 2 + 4, ey + 34, ex, ey, ep});
+        }
     }
 }
 

@@ -79,6 +79,48 @@ COOP_FIX("space.adv_mission_sync", "BUG-1630", g_adv_mission_fix,
 static bool g_mission_sync_fix = true;
 COOP_FIX("space.mission_sync", "BUG-1631", g_mission_sync_fix,
          "space: sync NPC empire quest claims, completion cleanup, and planet mission cooldowns across allied players");
+// BUG-2048: partner raid / eco-disaster / mission galaxy-map beacons, live planet defense HUD, and food-web banner.
+static bool g_events_eco_ui_fix = true;
+COOP_FIX("space.events_and_eco_ui", "BUG-2048", g_events_eco_ui_fix,
+         "space: show partner raid/eco-disaster/mission map beacons, live planet defense HUD counters, and food-web stabilization banner");
+bool events_and_eco_ui_enabled() { return g_events_eco_ui_fix; }
+struct MapEventInfo {
+    uint8_t origin = 0;
+    uint8_t kind = 0; // 0 = raid, 1 = eco_disaster, 2 = partner_mission
+    uint32_t star = 0;
+    uint32_t planet = 0;
+    uint16_t remaining = 0;
+};
+struct ActiveMapEvent {
+    MapEventInfo info;
+    uint32_t source_planet = 0;
+    double updated_at = 0.0;
+};
+static std::unordered_map<uint64_t, ActiveMapEvent> g_partner_events;
+static std::unordered_map<void*, uint32_t> g_local_eco_disasters; // local active eco-disaster mission -> place
+static uint64_t map_event_key(uint8_t origin, uint8_t kind, uint32_t planet)
+{
+    return ((uint64_t)origin << 40) | ((uint64_t)kind << 32) | (uint64_t)(planet & 0x3FFFFFFFu);
+}
+static void clear_map_events_state()
+{
+    g_partner_events.clear();
+    g_local_eco_disasters.clear();
+}
+LIFECYCLE_STATE("spacecoop.events_ui", lifecycle::kSession | lifecycle::kWorld, &g_events_eco_ui_fix,
+                clear_map_events_state, []() -> size_t {
+                    return g_partner_events.size() + g_local_eco_disasters.size();
+                });
+std::vector<MapEventInfo> active_map_events()
+{
+    std::vector<MapEventInfo> out;
+    if (!g_events_eco_ui_fix || !connected())
+        return out;
+    out.reserve(g_partner_events.size());
+    for (const auto& [k, ev] : g_partner_events)
+        out.push_back(ev.info);
+    return out;
+}
 static bool g_in_mission_sync;
 CALL_GUARD("spacecoop.in_mission_sync", g_in_mission_sync);
 struct AdvMissionKey {
@@ -121,11 +163,16 @@ PLAYER_STATE("spacecoop",
                      g_tut_last_peers &= ~(1ull << id);
                  for (auto it = g_partner_mission_claimed.begin(); it != g_partner_mission_claimed.end();)
                      it = it->second.origin == id ? g_partner_mission_claimed.erase(it) : std::next(it);
+                 for (auto it = g_partner_events.begin(); it != g_partner_events.end();)
+                     it = it->second.info.origin == id ? g_partner_events.erase(it) : std::next(it);
              },
              [](uint8_t id) -> size_t {
                  size_t n = g_partner_down.count(id) + g_last_star.count(id);
                  for (const auto& [pl, cl] : g_partner_mission_claimed)
                      if (cl.origin == id)
+                         n++;
+                 for (const auto& [k, ev] : g_partner_events)
+                     if (ev.info.origin == id)
                          n++;
                  return n;
              });
@@ -1368,6 +1415,61 @@ static std::vector<Key> snapshot_inventory_tools(void* inv)
     return out;
 }
 
+uint32_t active_planet_id_now();
+
+static uint16_t count_planet_raiders()
+{
+    if (!in_space() || !a_Context || cdecl_call<int>(a_Context) != 0)
+        return 0;
+    struct CtxCount {
+        void* me;
+        uint32_t my_pol;
+        uint16_t n;
+    } ctx{my_ufo(), player_pol(), 0};
+    game::for_each_live_object(
+        [](void* o, uint32_t noun, void* up) {
+            auto* c = (CtxCount*)up;
+            if (noun != 0x018EBADCu || !o || o == c->me)
+                return true;
+            if (modes::space_puppet_ok(o) || modes::space_retired(o))
+                return true;
+            if (!skg::readable(o, 0x718))
+                return true;
+            if (F<int>(o, kState) == 2)
+                return true;
+            int utype = F<int>(o, 0x714); // 2 Raider, 4 Bomber, 5 Abductor
+            uint32_t pol = F<uint32_t>(o, 0x30);
+            if ((utype == 2 || utype == 4 || utype == 5) && (pol == 0xFFFFFFFFu || pol != c->my_pol)) {
+                if (c->n < 999u)
+                    c->n++;
+            }
+            return true;
+        },
+        &ctx);
+    return ctx.n;
+}
+
+static uint16_t count_planet_infected(uint32_t species_inst)
+{
+    if (!species_inst || !in_space() || !a_Context || cdecl_call<int>(a_Context) != 0)
+        return 0;
+    struct CtxCount {
+        uint32_t inst;
+        uint16_t n;
+    } ctx{species_inst, 0};
+    game::for_each_live_object(
+        [](void* o, uint32_t noun, void* up) {
+            auto* c = (CtxCount*)up;
+            if (noun != 0x018EB45Eu || !o || game::is_dead(o) || game::is_puppet(o))
+                return true;
+            if (game::species_instance(o) == c->inst && c->n < 999u)
+                c->n++;
+            return true;
+        },
+        &ctx);
+    return ctx.n;
+}
+
 static void SK_THISCALL h_SetState(void* m, int s)
 {
     int old = m ? F<int>(m, 0x84) : -1;
@@ -1399,6 +1501,18 @@ static void SK_THISCALL h_SetState(void* m, int s)
             g_raid_since[m] = H->time_seconds();
             net::Writer w;
             wire::space_core::Raid{place, 3}.write(w);
+            if (g_events_eco_ui_fix) {
+                uint16_t rem = 0;
+                if (a_Context && cdecl_call<int>(a_Context) == 0 && active_planet_id_now() == (place & 0x3FFFFFFFu))
+                    rem = count_planet_raiders();
+                else if (skg::readable(m, 0x200)) {
+                    uint32_t b = F<uint32_t>(m, 0x1F8), rcnt = F<uint32_t>(m, 0x1FC);
+                    if (b <= 64u && rcnt <= 64u)
+                        rem = (uint16_t)(b + rcnt);
+                }
+                w.u8(0u); // event_kind: 0 = raid
+                w.u16(rem);
+            }
             send(K_RAID, w);
         } else if (s == 7) {
             g_raid_since.erase(m); // aborted (BUG-0227: the armada contract ends a raid that brought no ships)
@@ -1416,6 +1530,10 @@ static void SK_THISCALL h_SetState(void* m, int s)
             }
             net::Writer w;
             wire::space_core::Raid{place, (uint8_t)s}.write(w);
+            if (g_events_eco_ui_fix) {
+                w.u8(0u); // event_kind: 0 = raid
+                w.u16(0u);
+            }
             send(K_RAID, w);
         }
         return;
@@ -1456,6 +1574,44 @@ static void SK_THISCALL h_SetState(void* m, int s)
                    "space: blocked invalid mission id=%08X (event=%d giver=%08X target=%08X) involving allied partner mirror empire (BUG-1635)",
                    F<uint32_t>(m, 0x78), (int)is_event, giver_pol, target_pol);
             return;
+        }
+    }
+    // BUG-2048: relay local eco-disaster event missions on own non-mirror colonies via K_RAID optional tail (event_kind = 1).
+    if (g_events_eco_ui_fix && !g_in_mission_sync && !is_adv && skg::readable(m, 0x134) && (F<uint32_t>(m, 0x130) & 1u)) {
+        uint32_t place = mission_place(m);
+        if (!place) {
+            uint32_t opid = mission_owner_pid(m);
+            if (opid)
+                place = opid | 0x40000000u;
+        }
+        void* emp = a_PlayerEmpire ? cdecl_call<void*>(a_PlayerEmpire) : nullptr;
+        void* star = place ? star_record(place & 0xFFFFFFu) : nullptr;
+        bool own_col = emp && star && skg::readable(emp, 0x88) && skg::readable(star, 0x58) &&
+                       F<uint32_t>(star, 0x54) == F<uint32_t>(emp, 0x84) &&
+                       !(g_own_mirror_raid_fix && spaceext::allies_own_mirror(place & 0x3FFFFFFFu));
+        if (own_col && (s == 3 || s == 5 || s == 6 || s == 7)) {
+            if (s == 3) {
+                g_local_eco_disasters[m] = place;
+                uint32_t sp_inst = skg::readable(m, 0x174) ? F<uint32_t>(m, 0x170) : 0u;
+                uint16_t rem = (a_Context && cdecl_call<int>(a_Context) == 0 &&
+                                active_planet_id_now() == (place & 0x3FFFFFFFu))
+                                   ? count_planet_infected(sp_inst)
+                                   : 0u;
+                net::Writer w;
+                wire::space_core::Raid{place, 3}.write(w);
+                w.u8(1u); // event_kind: 1 = eco_disaster
+                w.u16(rem);
+                send(K_RAID, w);
+            } else {
+                g_local_eco_disasters.erase(m);
+                if (s == 5 || s == 6) {
+                    net::Writer w;
+                    wire::space_core::Raid{place, (uint8_t)s}.write(w);
+                    w.u8(1u); // event_kind: 1 = eco_disaster
+                    w.u16(0u);
+                    send(K_RAID, w);
+                }
+            }
         }
     }
     if (track_accept_tools && !(F<uint32_t>(m, 0x130) & 1u)) {
@@ -1523,6 +1679,14 @@ static void SK_THISCALL h_SetState(void* m, int s)
             net::Writer w;
             wire::space_core::MissionClaim cl{owner_pol, src_pl, F<uint32_t>(m, 0x78), (uint8_t)(s == 2 ? 1u : 0u)};
             cl.write(w);
+            if (g_events_eco_ui_fix) {
+                uint32_t target_pl = mission_target_pid(m);
+                if (!target_pl)
+                    target_pl = src_pl;
+                w.u32(target_pl & 0xFFFFFFu);
+                w.u32(target_pl);
+                w.u8(2u); // event_kind: 2 = partner_mission
+            }
             send(K_MISSION_CLAIM, w);
             g_mission_claims_tx++;
         }
@@ -3699,25 +3863,55 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         wire::space_core::Raid msg;
         if (!msg.read(r))
             break;
+        uint8_t event_kind = 0; // 0 = raid, 1 = eco_disaster
+        uint16_t remaining = 0;
+        if (g_events_eco_ui_fix && r.left() >= 1) {
+            event_kind = r.u8();
+            if (r.left() >= 2)
+                remaining = r.u16();
+        }
         if (!spacerivals::can_jump_to_partner(origin))
             break; // SP-12: never leak raid alerts or colony star coordinates to non-ally rivals
         uint32_t place = msg.place;
         uint8_t st = msg.state;
+        uint32_t pid = place & 0x3FFFFFFFu;
+        uint32_t sid = star_of(place);
+        uint8_t norm_kind = event_kind <= 1u ? event_kind : 0u;
+        uint64_t evk = map_event_key(origin, norm_kind, pid);
         if (st == 3) {
             g_raids_told++;
-            if (star_of(place))
-                g_last_star[origin] = star_of(place);
+            if (sid)
+                g_last_star[origin] = sid;
+            if (g_events_eco_ui_fix && sid) {
+                if (g_partner_events.size() < 64 || g_partner_events.count(evk))
+                    g_partner_events[evk] = {{origin, norm_kind, sid, pid, remaining}, pid, now};
+            }
             char rb[200];
-            snprintf(rb, sizeof rb, i18n::tr("%s's colony is raided"), name(origin).c_str());
+            if (g_events_eco_ui_fix && norm_kind == 1u)
+                snprintf(rb, sizeof rb, spaceext::tr("%s's colony has an eco-disaster", "На колонии %s эко-катастрофа"),
+                         name(origin).c_str());
+            else
+                snprintf(rb, sizeof rb, i18n::tr("%s's colony is raided"), name(origin).c_str());
             g_last_raid_text = rb;
             if (C.notice)
                 C.notice(g_last_raid_text + i18n::tr(": jump there from the co-op window (coop.space jump)"));
-        } else if (C.notice) {
-            char b[200];
-            snprintf(b, sizeof b,
-                     st == 5 ? i18n::tr("%s's colony is safe") : i18n::tr("%s's colony was plundered"),
-                     name(origin).c_str());
-            C.notice(b);
+        } else {
+            g_partner_events.erase(evk);
+            if (C.notice) {
+                char b[200];
+                if (g_events_eco_ui_fix && norm_kind == 1u)
+                    snprintf(b, sizeof b,
+                             st == 5 ? spaceext::tr("%s's colony eco-disaster is resolved",
+                                                    "Эко-катастрофа на колонии %s устранена")
+                                     : spaceext::tr("%s's colony eco-disaster failed",
+                                                    "Эко-катастрофа на колонии %s провалена"),
+                             name(origin).c_str());
+                else
+                    snprintf(b, sizeof b,
+                             st == 5 ? i18n::tr("%s's colony is safe") : i18n::tr("%s's colony was plundered"),
+                             name(origin).c_str());
+                C.notice(b);
+            }
         }
         break;
     }
@@ -3751,6 +3945,13 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             }
             if (msg.source_planet != 0) {
                 g_partner_mission_claimed.erase(msg.source_planet);
+                for (auto eit = g_partner_events.begin(); eit != g_partner_events.end();) {
+                    if (eit->second.info.origin == origin && eit->second.info.kind == 2u &&
+                        eit->second.source_planet == msg.source_planet)
+                        eit = g_partner_events.erase(eit);
+                    else
+                        ++eit;
+                }
                 if (g_partner_mission_cooldown.size() < 256 || g_partner_mission_cooldown.count(msg.source_planet))
                     g_partner_mission_cooldown[msg.source_planet] = now + cooldown_sec;
             }
@@ -3897,6 +4098,15 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         wire::space_core::MissionClaim msg;
         if (!msg.read(r))
             break;
+        uint32_t target_star = 0, target_planet = 0;
+        uint8_t ev_kind = 2u;
+        bool has_tail = false;
+        if (g_events_eco_ui_fix && r.left() >= 9) {
+            target_star = r.u32();
+            target_planet = r.u32();
+            ev_kind = r.u8();
+            has_tail = true;
+        }
         if (!g_mission_sync_fix || space_rivals_active() ||
             spaceext::relation(C.sess->my_id(), origin) != spaceext::Relation::Ally)
             break;
@@ -3906,10 +4116,27 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         if (msg.claimed) {
             if (g_partner_mission_claimed.size() < 256 || g_partner_mission_claimed.count(msg.source_planet))
                 g_partner_mission_claimed[msg.source_planet] = {origin, msg.owner_pol, msg.mission_id};
+            if (g_events_eco_ui_fix && spacerivals::can_jump_to_partner(origin)) {
+                uint32_t tp = (has_tail && target_planet) ? (target_planet & 0x3FFFFFFFu) : (msg.source_planet & 0x3FFFFFFFu);
+                uint32_t ts = (has_tail && target_star) ? target_star : (tp & 0xFFFFFFu);
+                uint8_t ek = (has_tail && ev_kind <= 2u) ? ev_kind : 2u;
+                if (ts) {
+                    uint64_t evk = map_event_key(origin, ek, msg.source_planet);
+                    if (g_partner_events.size() < 64 || g_partner_events.count(evk))
+                        g_partner_events[evk] = {{origin, ek, ts, tp, 0u}, msg.source_planet, now};
+                }
+            }
         } else {
             auto it = g_partner_mission_claimed.find(msg.source_planet);
             if (it != g_partner_mission_claimed.end() && it->second.origin == origin)
                 g_partner_mission_claimed.erase(it);
+            for (auto eit = g_partner_events.begin(); eit != g_partner_events.end();) {
+                if (eit->second.info.origin == origin && eit->second.info.kind == 2u &&
+                    eit->second.source_planet == msg.source_planet)
+                    eit = g_partner_events.erase(eit);
+                else
+                    ++eit;
+            }
         }
         break;
     }
@@ -4658,6 +4885,8 @@ void tick(double now)
     world_tools_tick();     // BUG-1646 / BUG-1666: apply queued off-planet buildings/monoliths on landing
     for (auto it = g_partner_down.begin(); it != g_partner_down.end();)
         it = now > it->second + 2 ? g_partner_down.erase(it) : std::next(it);
+    for (auto it = g_partner_events.begin(); it != g_partner_events.end();)
+        it = now - it->second.updated_at > 600.0 ? g_partner_events.erase(it) : std::next(it);
     // a disabled partner here: a beacon on its ship
     if (C.beacon)
         for (auto& p : partners_here())
@@ -4670,10 +4899,86 @@ void tick(double now)
 void draw_overlay()
 {
     spaceext::overlay_all();
-    if (!g_down || !in_space())
-        return;
     int sw = 0, sh = 0;
     H->screen_size(&sw, &sh);
+    // BUG-2048: compact on-planet defense HUD counter during an active local or allied-partner raid / eco-disaster.
+    if (g_events_eco_ui_fix && in_space() && connected() && !cinematic_playing() && a_Context &&
+        cdecl_call<int>(a_Context) == 0 && sw > 0) {
+        uint32_t pid = active_planet_id_now();
+        if (pid) {
+            int active_kind = -1; // 0 = raid, 1 = eco_disaster
+            uint32_t eco_species = 0;
+            std::string owner_label;
+            for (void* m : spaceext::game_missions()) {
+                if (!m || !skg::readable(m, 0x134) || F<int>(m, 0x84) != 3)
+                    continue;
+                uint32_t mp = mission_place(m) & 0x3FFFFFFFu;
+                if (!mp)
+                    mp = mission_owner_pid(m) & 0x3FFFFFFFu;
+                if (mp != pid)
+                    continue;
+                if (is_raid(m)) {
+                    active_kind = 0;
+                    break;
+                }
+                if (F<uint32_t>(m, 0x130) & 1u) {
+                    active_kind = 1;
+                    eco_species = skg::readable(m, 0x174) ? F<uint32_t>(m, 0x170) : 0u;
+                    break;
+                }
+            }
+            if (active_kind < 0) {
+                for (const auto& [k, ev] : g_partner_events) {
+                    if ((ev.info.kind == 0u || ev.info.kind == 1u) && ev.info.planet == pid &&
+                        spacerivals::can_jump_to_partner(ev.info.origin)) {
+                        active_kind = (int)ev.info.kind;
+                        owner_label = name(ev.info.origin);
+                        break;
+                    }
+                }
+            }
+            if (active_kind >= 0) {
+                char hb[160];
+                uint32_t hcol = active_kind == 0 ? 0xFFFF5840u : 0xFF78FF50u;
+                if (active_kind == 0) {
+                    uint16_t rem = count_planet_raiders();
+                    if (!owner_label.empty()) {
+                        if (rem > 0)
+                            snprintf(hb, sizeof hb, spaceext::tr("RAID DEFENSE (%s): %u raiders left", "ЗАЩИТА ОТ НАЛЁТА (%s): осталось %u"),
+                                     owner_label.c_str(), (unsigned)rem);
+                        else
+                            snprintf(hb, sizeof hb, spaceext::tr("RAID DEFENSE (%s)", "ЗАЩИТА ОТ НАЛЁТА (%s)"),
+                                     owner_label.c_str());
+                    } else if (rem > 0) {
+                        snprintf(hb, sizeof hb, spaceext::tr("RAID DEFENSE: %u raiders left", "ЗАЩИТА ОТ НАЛЁТА: осталось %u"),
+                                 (unsigned)rem);
+                    } else {
+                        snprintf(hb, sizeof hb, "%s", spaceext::tr("RAID DEFENSE IN PROGRESS", "ИДЁТ ОТРАЖЕНИЕ НАЛЁТА"));
+                    }
+                } else {
+                    uint16_t rem = count_planet_infected(eco_species);
+                    if (!owner_label.empty()) {
+                        if (rem > 0)
+                            snprintf(hb, sizeof hb, spaceext::tr("ECO-DISASTER (%s): %u infected left", "ЭКО-КАТАСТРОФА (%s): осталось %u"),
+                                     owner_label.c_str(), (unsigned)rem);
+                        else
+                            snprintf(hb, sizeof hb, spaceext::tr("ECO-DISASTER (%s)", "ЭКО-КАТАСТРОФА (%s)"),
+                                     owner_label.c_str());
+                    } else if (rem > 0) {
+                        snprintf(hb, sizeof hb, spaceext::tr("ECO-DISASTER: %u infected left", "ЭКО-КАТАСТРОФА: осталось %u"),
+                                 (unsigned)rem);
+                    } else {
+                        snprintf(hb, sizeof hb, "%s", spaceext::tr("ECO-DISASTER IN PROGRESS", "ИДЁТ ЭКО-КАТАСТРОФА"));
+                    }
+                }
+                int hx = sw / 2 - utf8::overlay_width(hb) / 2;
+                H->overlay_text(hx + 1, 49, 0xC0000000u, hb);
+                H->overlay_text(hx, 48, hcol, hb);
+            }
+        }
+    }
+    if (!g_down || !in_space())
+        return;
     double now = H->time_seconds();
     int left = (int)std::max(0.0, g_down_until - now);
     char b[160];

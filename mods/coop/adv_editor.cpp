@@ -33,6 +33,10 @@ static bool g_editor_full_fix = true;
 COOP_FIX("adventure.editor_full", "BUG-1653 BUG-1671", g_editor_full_fix,
          "adventure: sync all GA Editor subsystems (terrain/paint/colors/flora/music, acts/goals/cast/dialogue/waypoints/metadata, Test Play) and guest-to-guest editing without host");
 
+static bool g_editor_ui_refresh_fix = true;
+COOP_FIX("adv_editor.ui_refresh", "BUG-2050", g_editor_ui_refresh_fix,
+         "adventure editor: refresh top act tab strip and captain selector UI immediately after remote AddAct, DeleteAct, and SetCaptainAsset");
+
 // ---------------- Verified GOG 2024 Layout Constants ----------------
 constexpr uintptr_t kResCaptainOff = 0x130;
 constexpr uintptr_t kResActsBeginOff = 0x23C;
@@ -1295,6 +1299,15 @@ static void apply_op_native_now(void* data, const wire::adv_editor::OpApplied& a
         if (cur < (int)kMaxActs) {
             int idx = std::clamp((int)op.act, 1, cur);
             o_AddAct(data, idx);
+            if (g_editor_ui_refresh_fix) {
+                if (a_AppMessageMgrGet) {
+                    void* mm = skg::cdecl_call<void*>(a_AppMessageMgrGet);
+                    if (mm && skg::readable(mm, 4))
+                        skg::vcall<void>(mm, 0x14 / 4, 0x072BDB11u, (void*)nullptr, (void*)nullptr);
+                }
+                if (a_RefreshUI)
+                    skg::cdecl_call<void>(a_RefreshUI);
+            }
             if (a.actor_id != my_id() && a.actor_id != kNoOwner)
                 throttled_feed(player_label(a.actor_id) + i18n::tr(" added an Act", " добавил(а) акт"));
         }
@@ -1308,6 +1321,15 @@ static void apply_op_native_now(void* data, const wire::adv_editor::OpApplied& a
             if (a_SetEditAct && native_current_act() >= cur - 1)
                 skg::cdecl_call<void>(a_SetEditAct, cur - 2);
             o_DeleteAct(data, (int)op.act);
+            if (g_editor_ui_refresh_fix) {
+                if (a_AppMessageMgrGet) {
+                    void* mm = skg::cdecl_call<void*>(a_AppMessageMgrGet);
+                    if (mm && skg::readable(mm, 4))
+                        skg::vcall<void>(mm, 0x14 / 4, 0x072BDB11u, (void*)nullptr, (void*)nullptr);
+                }
+                if (a_RefreshUI)
+                    skg::cdecl_call<void>(a_RefreshUI);
+            }
             if (a.actor_id != my_id() && a.actor_id != kNoOwner)
                 throttled_feed(player_label(a.actor_id) + i18n::tr(" deleted an Act", " удалил(а) акт"));
         }
@@ -1316,8 +1338,18 @@ static void apply_op_native_now(void* data, const wire::adv_editor::OpApplied& a
     case OP_SET_CAPTAIN: {
         if (!o_SetCaptainAsset)
             return;
-        if (op.key.v[0] || op.key.v[1] || op.key.v[2])
+        if (op.key.v[0] || op.key.v[1] || op.key.v[2]) {
             o_SetCaptainAsset(data, op.key.v);
+            if (g_editor_ui_refresh_fix) {
+                if (a_AppMessageMgrGet) {
+                    void* mm = skg::cdecl_call<void*>(a_AppMessageMgrGet);
+                    if (mm && skg::readable(mm, 4))
+                        skg::vcall<void>(mm, 0x14 / 4, 0x072BDB11u, (void*)nullptr, (void*)nullptr);
+                }
+                if (a_RefreshUI)
+                    skg::cdecl_call<void>(a_RefreshUI);
+            }
+        }
         break;
     }
     default:
@@ -1336,23 +1368,37 @@ static void reconcile_snapshot_native_now(void* data)
     const DraftState& st = *stp;
 
     // 1. Reconcile act count
+    bool ui_dirty = false;
     int have_acts = native_num_acts(data);
     while (have_acts < (int)st.num_acts && o_AddAct) {
         if (o_AddAct(data, have_acts) < 0)
             break;
         have_acts++;
+        ui_dirty = true;
     }
     while (have_acts > (int)st.num_acts && have_acts > 1 && o_DeleteAct) {
         if (a_SetEditAct && native_current_act() >= have_acts - 1)
             skg::cdecl_call<void>(a_SetEditAct, have_acts - 2);
         o_DeleteAct(data, have_acts - 1);
         have_acts--;
+        ui_dirty = true;
     }
 
     // 2. Reconcile captain asset
     if (o_SetCaptainAsset && (st.captain_key.v[0] || st.captain_key.v[1] || st.captain_key.v[2])) {
-        if (native_captain_key(data) != st.captain_key)
+        if (native_captain_key(data) != st.captain_key) {
             o_SetCaptainAsset(data, st.captain_key.v);
+            ui_dirty = true;
+        }
+    }
+    if (ui_dirty && g_editor_ui_refresh_fix) {
+        if (a_AppMessageMgrGet) {
+            void* mm = skg::cdecl_call<void*>(a_AppMessageMgrGet);
+            if (mm && skg::readable(mm, 4))
+                skg::vcall<void>(mm, 0x14 / 4, 0x072BDB11u, (void*)nullptr, (void*)nullptr);
+        }
+        if (a_RefreshUI)
+            skg::cdecl_call<void>(a_RefreshUI);
     }
 
     // 3. Reconcile markers: keep matching existing markers, create missing ones, delete extras
