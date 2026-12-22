@@ -1,6 +1,8 @@
 // Native regressions for the Creature guest's social controls.
 #include <cassert>
+#include <cmath>
 #include <cstdio>
+#include <limits>
 #include "social_logic.h"
 
 static void test_queued_reply()
@@ -37,11 +39,217 @@ static void test_prompt_target()
     assert(!current_prompt(-1, 65535, 0, 1));
     assert(!current_prompt(7, 7, 0, 0));
     assert(!current_prompt(7, 7, 2, 2));
+    assert(!current_prompt(7, 7, -1, 2));
+}
+
+static void test_solo_events_and_keep_own()
+{
+    using namespace social_logic;
+
+    // solo_event: only 0 (adult killed), 3 (impressed), 5 (young killed)
+    assert(solo_event(0));
+    assert(solo_event(3));
+    assert(solo_event(5));
+    for (int ev : {-1, 1, 2, 4, 6, 99})
+        assert(!solo_event(ev));
+
+    // keep_own: true iff fix && guest && host_away && !mirror
+    assert(keep_own(true, true, true, false));
+    assert(!keep_own(false, true, true, false));
+    assert(!keep_own(true, false, true, false));
+    assert(!keep_own(true, true, false, false));
+    assert(!keep_own(true, true, true, true));
+
+    // enforce_now: host_away blocks; recent solo send holds until newer table or kSoloHoldS
+    assert(enforce_now(false, true, 10.0, 9.0, 8.0));
+    assert(!enforce_now(true, true, 10.0, -1.0, 10.0));
+    assert(!enforce_now(true, false, 11.0, 10.0, 10.0));
+    assert(enforce_now(true, false, 11.0, 10.0, 10.1));
+    assert(enforce_now(true, false, 13.0, 10.0, 9.0));
+    assert(enforce_now(true, false, 10.0, -1.0, 0.0));
+
+    // SoloEvents add, dedupe, kSoloCountMax, kSoloMax, entry_ok
+    SoloEvents se;
+    assert(se.empty());
+    uint32_t k1[3] = {0x1111u, 1u, 2u};
+    assert(!se.add(k1, 2)); // invalid event
+    assert(se.empty() && se.dropped == 0);
+    for (int i = 0; i < (int)kSoloCountMax; i++)
+        assert(se.add(k1, 3));
+    assert(!se.add(k1, 3) && se.dropped == 1);
+    assert(se.v.size() == 1 && se.v[0].count == kSoloCountMax);
+    assert(entry_ok(se.v[0]));
+
+    SoloEvent bad_zero{{0u, 1u, 2u}, 3, 1};
+    SoloEvent bad_cnt{{1u, 1u, 2u}, 3, 0};
+    SoloEvent bad_hi{{1u, 1u, 2u}, 3, (uint16_t)(kSoloCountMax + 1)};
+    SoloEvent bad_ev{{1u, 1u, 2u}, 2, 1};
+    assert(!entry_ok(bad_zero) && !entry_ok(bad_cnt) && !entry_ok(bad_hi) && !entry_ok(bad_ev));
+
+    for (uint32_t i = 1; i < (uint32_t)kSoloMax; i++) {
+        uint32_t ki[3] = {0x2000u + i, 1u, 2u};
+        assert(se.add(ki, 0));
+    }
+    assert(se.v.size() == kSoloMax);
+    uint32_t k_over[3] = {0x9999u, 1u, 2u};
+    assert(!se.add(k_over, 5) && se.dropped == 2);
+    se.clear();
+    assert(se.empty());
+}
+
+static void test_pack_owners_and_recruit()
+{
+    using namespace social_logic;
+
+    assert(pack_limit_for_brain(-1) == 0);
+    assert(pack_limit_for_brain(0) == 0);
+    assert(pack_limit_for_brain(2) == 2);
+    assert(pack_limit_for_brain(5) == kMaxPackSize);
+
+    assert(can_recruit(false, true, false, 0, 3) == RecruitFail::Disabled);
+    assert(can_recruit(true, false, false, 0, 3) == RecruitFail::NotAllied);
+    assert(can_recruit(true, true, true, 0, 3) == RecruitFail::AlreadyInPack);
+    assert(can_recruit(true, true, false, 0, 0) == RecruitFail::PackFull);
+    assert(can_recruit(true, true, false, 2, 2) == RecruitFail::PackFull);
+    assert(can_recruit(true, true, false, 1, 2) == RecruitFail::Ok);
+
+    PackOwners po;
+    assert(po.owner_of(10) == kNoOwner && po.count_of(1) == 0);
+    assert(!po.add(10, 0, 3)); // host id 0 invalid
+    assert(!po.add(10, 8, 3)); // >= 8 invalid
+    assert(!po.add(10, 1, 0)); // max_pack 0 rejected
+    assert(po.add(10, 1, 2));
+    assert(!po.add(10, 2, 2)); // duplicate npc id rejected
+    assert(po.add(11, 1, 2));
+    assert(!po.add(12, 1, 2)); // player 1 at cap 2
+    assert(po.add(12, 2, 5));  // player 2 succeeds (cap clamped to 3)
+    assert(po.owner_of(10) == 1 && po.owner_of(12) == 2 && po.count_of(1) == 2 && po.count_of(2) == 1);
+
+    assert(po.remove(10) && !po.remove(10) && po.owner_of(10) == kNoOwner && po.count_of(1) == 1);
+    auto rel1 = po.release_player(1);
+    assert(rel1.size() == 1 && rel1[0] == 11 && po.count_of(1) == 0 && po.count_of(2) == 1);
+    po.clear();
+    assert(po.count_of(2) == 0 && po.owner_of(12) == kNoOwner);
+
+    // Together cross-species recruit guard and temp posse reconciliation
+    assert(!together_guest_can_recruit_target(false, true, false, false, 6));
+    assert(!together_guest_can_recruit_target(false, false, true, false, 6));
+    assert(together_guest_can_recruit_target(false, false, false, true, 3));
+    assert(together_guest_can_recruit_target(false, false, false, false, 6));
+    assert(together_guest_can_recruit_target(true, true, true, false, 6));
+    assert(!together_guest_can_recruit_target(false, false, false, false, 3));
+
+    auto tc = reconcile_temp_count(2, 1, 5);
+    assert(tc.clamped == 2 && tc.drifted);
+    auto tc_ok = reconcile_temp_count(3, 2, 2);
+    assert(tc_ok.clamped == 2 && !tc_ok.drifted);
+    assert(should_rebind_pack_member(true, true, true, true, false));
+    assert(!should_rebind_pack_member(true, true, true, true, true));
+    assert(is_orphan_guest_temp(true, false, false, false, true, 0));
+    assert(!is_orphan_guest_temp(true, false, false, false, true, 10));
+    assert(should_block_host_posse_card(true, true, true, false, false));
+    assert(!should_block_host_posse_card(true, false, true, true, true));
+    assert(should_strip_pack_on_save(true, true, true, true));
+    assert(should_strip_guest_pack_on_save(true, true, true, true));
+    assert(keep_idle_guest_packmate(true, true, true, false, true, false));
+    assert(!keep_idle_guest_packmate(true, true, true, true, true, false));
+}
+
+static void test_meter_seq_and_proxy_guards()
+{
+    using namespace social_logic;
+
+    struct Task {
+        int op;
+        int npc;
+    };
+    std::vector<Task> tasks;
+    assert(!meter_has_pending_open(tasks, 7));
+    assert(meter_effective_npc(-1, tasks) == -1);
+
+    tasks.push_back({0, 7}); // open 7
+    assert(meter_has_pending_open(tasks, 7));
+    assert(!meter_has_pending_open(tasks, 8));
+    assert(meter_effective_npc(-1, tasks) == 7);
+
+    tasks.push_back({3, 8}); // close unrelated npc 8 leaves 7 pending
+    assert(meter_has_pending_open(tasks, 7));
+    tasks.push_back({3, 7}); // close 7 cancels pending open
+    assert(!meter_has_pending_open(tasks, 7));
+    assert(meter_effective_npc(7, tasks) == -1);
+
+    tasks.push_back({0, 7}); // re-open 7
+    assert(meter_has_pending_open(tasks, 7));
+    tasks.push_back({3, -1}); // wildcard close cancels all
+    assert(!meter_has_pending_open(tasks, 7));
+
+    assert(meter_close_due(false, 10.0, 10.1, 2.0));
+    assert(meter_close_due(true, -1.0, 10.1, 2.0));
+    assert(!meter_close_due(true, 10.0, 11.5, 2.0));
+    assert(meter_close_due(true, 10.0, 12.0, 2.0));
+
+    assert(std::fabs(meter_bar_delta(true, 0.2f, 0.8f) - 0.3f) < 1e-5f);
+    assert(std::fabs(meter_bar_delta(false, 0.2f, 0.8f) - 0.6f) < 1e-5f);
+    assert(meter_bar_delta(true, 0.5f, 0.504f) == 0.0f);
+
+    // Sequence matching across prompt / progress / act / cancel / result
+    assert(prompt_matches_engage_seq(0, 5));
+    assert(prompt_matches_engage_seq(5, 0));
+    assert(prompt_matches_engage_seq(5, 5));
+    assert(!prompt_matches_engage_seq(4, 5));
+    assert(progress_matches_engage_seq(3, 3) && !progress_matches_engage_seq(2, 3));
+    assert(act_matches_game_seq(7, 7) && !act_matches_game_seq(6, 7));
+    assert(cancel_matches_game_seq(9, 9) && !cancel_matches_game_seq(8, 9));
+    assert(result_matches_engage_seq(false, false, 1, 2)); // not mine -> pass
+    assert(result_matches_engage_seq(true, true, 1, 2));   // ok -> pass
+    assert(!result_matches_engage_seq(true, false, 1, 2)); // stale failure -> drop
+    assert(result_matches_engage_seq(true, false, 2, 2));  // current failure -> accept
+
+    // Proxy anim suppression, guest status unblock, reclick-sing block, rounds, progress bytes, DNA sanity
+    assert(should_suppress_proxy_anim(true, true, 7, 7, 20.0, 10.0, -100.0));
+    assert(!should_suppress_proxy_anim(true, true, 7, 8, 20.0, 10.0, 19.0));
+    assert(!should_suppress_proxy_anim(true, true, 7, 7, 90.0, 10.0, 70.0));
+    assert(should_suppress_proxy_anim(true, true, 7, 7, 90.0, 10.0, 80.0));
+    assert(!should_suppress_proxy_anim(false, true, 7, 7, 20.0, 10.0, 19.0));
+
+    assert(unblock_guest_social_status(5, true, true, false, false, 7, false, 7, 1, true, true));
+    assert(!unblock_guest_social_status(5, true, true, false, false, 7, false, 7, 1, true, false)); // answered prompt
+    assert(!unblock_guest_social_status(5, true, true, false, false, 8, false, 7, 1, true, true));  // other proxy
+    assert(!unblock_guest_social_status(0, true, true, false, false, 7, false, 7, 1, true, true));  // not status 5
+    assert(unblock_guest_social_status(5, true, true, false, false, 7, false, -1, 1, false, true));
+
+    assert(block_reclick_sing(false, true, true, 2, 1));
+    assert(!block_reclick_sing(true, true, true, 2, 1));  // HUD/key always allowed
+    assert(!block_reclick_sing(false, true, true, 1, 1)); // Sing prompt allows Sing
+    assert(!block_reclick_sing(false, true, true, 2, 2)); // Dance during Dance prompt allowed
+
+    assert(social_rounds_needed(3, true, false) == 3);
+    assert(social_rounds_needed(3, true, true) == 4);
+    assert(social_rounds_needed(3, false, true) == 2);
+    assert(social_rounds_needed(1, false, false) == 1);
+
+    uint8_t d = 0, n = 0;
+    encode_progress_bytes(30.f, 35.f, false, d, n);
+    assert(n == 255 && d > 0 && d < 255);
+    encode_progress_bytes(35.f, 35.f, true, d, n);
+    assert(n == 255 && d == 255);
+    encode_progress_bytes(10.f, 10.f, false, d, n);
+    assert(n == 100 && d == 99);
+
+    assert(sane_result_dna(0.f) && sane_result_dna(250.f));
+    assert(!sane_result_dna(-1.f) && !sane_result_dna(10000.f) && !sane_result_dna(std::numeric_limits<float>::quiet_NaN()));
+    assert(should_materialize_rel(true, true, true, true, 0, 5));
+    assert(!should_materialize_rel(true, true, true, true, 0, 6));
+    assert(!should_materialize_rel(true, true, true, true, 3, 5));
+    assert(social_kind_name(1)[0] == 'S' && social_kind_name(4)[0] == 'P' && social_kind_name(99)[0] == '\0');
 }
 
 int main()
 {
     test_queued_reply();
     test_prompt_target();
+    test_solo_events_and_keep_own();
+    test_pack_owners_and_recruit();
+    test_meter_seq_and_proxy_guards();
     std::puts("social_tests: OK");
 }

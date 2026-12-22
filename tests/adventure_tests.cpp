@@ -1505,6 +1505,77 @@ static void test_v0882_bug1816_ga_play_design()
     }
 }
 
+static void test_bug2015_2016_party_lives_security_and_handoff()
+{
+    printf("adventure: BUG-2015/BUG-2016 LIFE_RESPAWNED downed guard & leader handoff lives preservation\n");
+    using namespace adventure;
+
+    // 1. BUG-2015: LIFE_RESPAWNED is only valid when the sender is currently downed; duplicate/spurious respawn cannot drain lives.
+    {
+        PartyLivesState pl;
+        pl.set_active(0, true);
+        pl.set_active(1, true);
+        CHECK(!pl.is_downed(1) && pl.lives_remaining == 4u);
+        // Spurious LIFE_RESPAWNED while standing: leader gate checks is_downed(1) -> must not consume_life()
+        if (pl.is_downed(1)) {
+            pl.set_downed(1, false);
+            pl.consume_life();
+        }
+        CHECK(pl.lives_remaining == 4u && !pl.should_fail_mission());
+
+        // Legitimate LIFE_DOWNED -> LIFE_RESPAWNED consumes 1 life; duplicate LIFE_RESPAWNED is blocked by !is_downed(1)
+        pl.set_downed(1, true);
+        CHECK(pl.is_downed(1));
+        if (pl.is_downed(1)) {
+            pl.set_downed(1, false);
+            CHECK(pl.consume_life());
+        }
+        CHECK(pl.lives_remaining == 3u && !pl.is_downed(1));
+        if (pl.is_downed(1)) {
+            pl.set_downed(1, false);
+            pl.consume_life();
+        }
+        CHECK(pl.lives_remaining == 3u && !pl.should_fail_mission());
+    }
+
+    // 2. BUG-2016: On 2p leader handoff while follower 1 is downed with 2 lives left, preserving party lives
+    // and refreshing active members to {1} immediately detects all_downed() -> should_fail_mission().
+    {
+        PartyLivesState pl;
+        pl.reset(2u);
+        pl.set_active(0, true);
+        pl.set_active(1, true);
+        pl.set_downed(1, true);
+        CHECK(!pl.should_fail_mission());
+        // Leader 0 disconnects -> Guest 1 elected leader, preserves pl and refreshes active_mask to {1}
+        pl.set_active(0, false);
+        CHECK(pl.lives_remaining == 2u && pl.is_downed(1));
+        CHECK(pl.active_count() == 1u && pl.all_downed() && pl.should_fail_mission());
+    }
+
+    // 3. BUG-2016: On 3p leader handoff (0 leaves, 1 downed, 2 standing, 1 life left), preserving state keeps
+    // 1 life and downed status for new leader 1 without wiping or granting a free self-revive.
+    {
+        PartyLivesState pl;
+        pl.reset(1u);
+        pl.set_active(0, true);
+        pl.set_active(1, true);
+        pl.set_active(2, true);
+        pl.set_downed(1, true);
+        GuestRespawnState rs;
+        rs.reset(1u);
+        float p[3] = {1.f, 2.f, 3.f};
+        CHECK(rs.on_lethal_hit(50.0, p) && rs.downed);
+
+        pl.set_active(0, false);
+        rs.lives_remaining = pl.lives_remaining;
+        if (rs.downed)
+            pl.set_downed(1, true);
+        CHECK(pl.lives_remaining == 1u && pl.is_downed(1) && rs.downed);
+        CHECK(pl.active_count() == 2u && !pl.all_downed() && !pl.should_fail_mission());
+    }
+}
+
 int main()
 {
     test_marker_sig();
@@ -1527,6 +1598,7 @@ int main()
     test_v0873_bug1737_1738_1740_ga_play();
     test_v0875_bug1789_1790_ga_and_editor_ext();
     test_v0882_bug1816_ga_play_design();
+    test_bug2015_2016_party_lives_security_and_handoff();
     printf(g_fail ? "adventure_tests: FAILED (%d)\n" : "adventure_tests: ALL OK\n", g_fail);
     return g_fail ? 1 : 0;
 }

@@ -14,10 +14,14 @@
 #include <cmath>
 #include <cstdio>
 #include <map>
+#include <set>
+#include <tuple>
 #include <vector>
 
 #include "game.h"
+#include "host_busy.h"
 #include "modes.h"
+#include "own_world.h"
 #include "player_life.h"
 #include "revive.h"
 #include "rivals.h"
@@ -149,9 +153,23 @@ static social_logic::SoloEvents g_solo;      // guest: kept while the host is aw
 static double g_solo_sent_at = -1;           // guest: when it sent them (the host's next table is taken after it)
 static uint32_t g_solo_kept = 0, g_solo_sent = 0, g_solo_old_host = 0; // guest
 static uint32_t g_solo_applied = 0, g_solo_refused = 0;                 // host
+// BUG-2016: host tracks away/handover window and deduplicates (player, species, event) per away return.
+static bool g_host_was_away = false;
+static double g_host_returned_at = -1e9;
+static uint32_t g_host_away_epoch = 0;
+static std::set<std::tuple<uint8_t, uint32_t, uint8_t>> g_solo_dedup;
 // (the events of one world and session only)
-LIFECYCLE_STATE("social.solo", lifecycle::kSession | lifecycle::kWorld, &g_solo_fix, [] { g_solo.clear(); g_solo_sent_at = -1; },
-                []() -> size_t { return g_solo.v.size(); });
+LIFECYCLE_STATE(
+    "social.solo", lifecycle::kSession | lifecycle::kWorld, &g_solo_fix,
+    [] {
+        g_solo.clear();
+        g_solo_sent_at = -1;
+        g_host_was_away = false;
+        g_host_returned_at = -1e9;
+        g_host_away_epoch = 0;
+        g_solo_dedup.clear();
+    },
+    []() -> size_t { return g_solo.v.size() + g_solo_dedup.size(); });
 static bool host_away() { return C.host_away && C.host_away(); }
 static void send_solo(double now);
 static bool enforce_ok(double now)
@@ -1662,17 +1680,39 @@ static size_t games_of(uint8_t id)
 // does not block rivals from impressing that same creature.
 static creature_rivals_logic::PerPlayerImpressed g_rivals_impressed;
 
-PLAYER_STATE("social.games", [](uint8_t id) {
-    g_guest_pack_cap.erase(id);
-    g_rivals_impressed.forget_player(id);
-    g_pre_holds.erase(id);
-    for (auto it = g_games.begin(); it != g_games.end();)
-        if (it->first.first == id) {
-            it = g_games.erase(it);
-            g_games_forgotten++;
-        } else
-            ++it;
-}, [](uint8_t id) -> size_t { return games_of(id); });
+struct Pending { // applied outside the frame (the result refreshes the creature UI)
+    uint8_t player;
+    uint16_t npc;
+    bool recruit = false; // BUG-1256
+    uint16_t seq = 0;     // BUG-1984
+};
+static std::vector<Pending> g_pending;
+// BUG-1055 / BUG-1715 (CRE-36): clear pending social successes on BOTH session end and world change
+LIFECYCLE_STATE("social.pending", lifecycle::kSession | lifecycle::kWorld, nullptr, [] { g_pending.clear(); },
+                []() -> size_t { return g_pending.size(); });
+
+PLAYER_STATE(
+    "social.games",
+    [](uint8_t id) {
+        g_guest_pack_cap.erase(id);
+        g_rivals_impressed.forget_player(id);
+        g_pre_holds.erase(id);
+        std::erase_if(g_pending, [id](const Pending& p) { return p.player == id; });
+        for (auto it = g_solo_dedup.begin(); it != g_solo_dedup.end();)
+            it = (std::get<0>(*it) == id) ? g_solo_dedup.erase(it) : std::next(it);
+        for (auto it = g_games.begin(); it != g_games.end();)
+            if (it->first.first == id) {
+                it = g_games.erase(it);
+                g_games_forgotten++;
+            } else
+                ++it;
+    },
+    [](uint8_t id) -> size_t {
+        size_t n = games_of(id);
+        for (const auto& p : g_pending)
+            n += (p.player == id);
+        return n;
+    });
 
 static uint8_t guest_social_player_of(void* c)
 {
@@ -1720,18 +1760,6 @@ std::string games_dump()
     snprintf(b, sizeof b, "fail_anim=%08X games=%u forgotten=%u\n", kFailAnim, active_n, g_games_forgotten);
     return out + b;
 }
-
-
-struct Pending { // applied outside the frame (the result refreshes the creature UI)
-    uint8_t player;
-    uint16_t npc;
-    bool recruit = false; // BUG-1256
-    uint16_t seq = 0;     // BUG-1984
-};
-static std::vector<Pending> g_pending;
-// BUG-1055 / BUG-1715 (CRE-36): clear pending social successes on BOTH session end and world change
-LIFECYCLE_STATE("social.pending", lifecycle::kSession | lifecycle::kWorld, nullptr, [] { g_pending.clear(); },
-                []() -> size_t { return g_pending.size(); });
 
 static void send_progress(uint8_t to, uint16_t id, int done, int needed, uint16_t seq)
 {
@@ -1917,6 +1945,10 @@ static bool is_recruit_candidate(void* c, uint8_t from)
 // NPC's reaction animation
 static void apply_success(uint8_t player, uint16_t id, bool recruit, uint16_t seq = 0)
 {
+    if (!C.sess || !net::is_player(*C.sess, player)) {
+        release_finishing_game(player, id, false);
+        return;
+    }
     void* c = npc::host_npc(id);
     void* mgr = rel_mgr();
     if (recruit) {
@@ -2297,6 +2329,9 @@ static void host_engage(uint8_t from, uint16_t id, int pack_limit, uint16_t seq 
         send_result(id, from, false, 0, 0, seq);
         return; // previous win is still waiting for pending_task
     }
+    // BUG-2016: clear any competing pre-hold on NPC `id` across all guests so two guests never fight over anchor/facing.
+    for (auto pit = g_pre_holds.begin(); pit != g_pre_holds.end();)
+        pit = (pit->second.first == id) ? g_pre_holds.erase(pit) : std::next(pit);
     if (!g.finishing && !g.prompts.empty() && now - g.last < kEngageTime && g.idx < (int)g.prompts.size()) {
         // BUG-1859 (P0-1): this guest already owns the active game; keep it open and re-send active prompt if open
         g.last = now;
@@ -2773,8 +2808,22 @@ void tick(double now)
         g_goal = nullptr;
     const bool in_creature = game::in_creature_stage() && game::avatar() != nullptr;
     const bool in_tribe = (game::mode_id() == modes::kTribe);
+    if (!C.sess)
+        return;
+    if (is_host()) {
+        // BUG-2016: track genuine host away/pause cycles so host_solo only accepts events after a real away return.
+        bool away_now = !in_creature || host_busy::local_ui_pause_why() != 0;
+        if (away_now) {
+            g_host_was_away = true;
+        } else if (g_host_was_away) {
+            g_host_was_away = false;
+            g_host_returned_at = now;
+            g_host_away_epoch++;
+            g_solo_dedup.clear();
+        }
+    }
     // BUG-1660: enable cSpeciesRelationshipManager table sync in Tribe Stage as well as Creature Stage.
-    if (!C.sess || (!in_creature && !in_tribe))
+    if (!in_creature && !in_tribe)
         return;
     if (in_creature && is_host() && !g_goal_owed.empty()) { // BUG-0205: rewards that came while we had no creature
         auto owed = std::move(g_goal_owed);
@@ -2944,12 +2993,20 @@ static void host_solo(uint8_t from, net::Reader& r)
     }
     bool crivals = creature_rivals::active();
     void* mgr = rel_mgr();
-    if (!r.ok() || n > social_logic::kSoloMax || !game::in_creature_stage() || (!crivals && (!mgr || !a_RelEvent))) {
+    double now = H ? H->time_seconds() : 0.0;
+    // BUG-2016: require a real recent host-away / handover return window and sender in host's world, and deduplicate (player, species, event).
+    bool away_window = g_host_away_epoch > 0 && g_host_returned_at >= 0.0 && (now - g_host_returned_at) <= 25.0;
+    if (!r.ok() || n > social_logic::kSoloMax || !game::in_creature_stage() || (!crivals && (!mgr || !a_RelEvent)) ||
+        !away_window || own_world::peer_elsewhere(from)) {
         g_solo_refused++;
         return;
     }
     for (auto& e : v) {
         if (!social_logic::entry_ok(e)) {
+            g_solo_refused++;
+            continue;
+        }
+        if (!g_solo_dedup.insert({from, e.key[0], e.event}).second) {
             g_solo_refused++;
             continue;
         }
@@ -3592,7 +3649,8 @@ std::string herds_dump()
             char b[200];
             // the first member's species (a member is a creature of the same list: listed, noun cCreatureAnimal)
             snprintf(b, sizeof b, "herd %p species=%08X members=%d home=(%.1f %.1f %.1f) dist=%.0f profile=%p kinds=", o,
-                     m && game::listed(m, 0x18EB45Eu) ? game::species_key(m).instance : 0u, m1 >= m0 ? (int)(m1 - m0) : -1,
+                     m && game::listed(m, 0x18EB45Eu) ? game::species_key(m).instance : 0u,
+                     m0 && m1 >= m0 ? (int)(m1 - m0) : -1,
                      h.x, h.y, h.z, net::dist(h, u->a), (void*)sp);
             u->out += b;
             for (int* q = p0; q && q < p1 && q - p0 < 16 && !IsBadReadPtr(q, 4); q++) {

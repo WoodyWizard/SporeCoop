@@ -3767,8 +3767,13 @@ static void store_load_if_opened()
 
 static void store_save(pstore::Store& st, int64_t now)
 {
+    // BUG-2005: Save & Quit can flush the world store after mode_id() has already transitioned away from kTribe.
+    bool has_state = !g_stored_assign.empty();
+    for (int p = 1; !has_state && p < rivals::kMaxPlayers; p++)
+        has_state = (g_owned[p].ptr != nullptr);
     if (!g_rivals_tribe_fix || !g_store_serial || g_store_serial != store::serial() || &st != store::world() ||
-        game::mode_id() != modes::kTribe || !is_host() || !active())
+        !is_host() || !rivals::enabled() || !rivals::stage_is_rivals(rivals::Stage::Tribe) ||
+        (!active() && !has_state))
         return;
     // Update stored assignments from live owned tribes, while preserving offline players' persisted assignments.
     for (int p = 1; p < rivals::kMaxPlayers; p++) {

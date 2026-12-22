@@ -46,6 +46,9 @@ bool should_skip_ai(void* creature);
 // Called by npc.cpp ai_target: true allows host NPC AI to target partner captain puppets in kScenario.
 bool host_ai_targets_partners();
 
+// Called by npc.cpp on host: true when `from` is the authoritative GA run leader for `target` in the same mission.
+bool is_leader_of(uint8_t from, uint8_t target);
+
 // Called by npc.cpp damage_filter when in kScenario: returns false if damage was consumed/forwarded by adventure sync.
 bool damage_filter(void* creature, float& damage, int type, void* attacker);
 

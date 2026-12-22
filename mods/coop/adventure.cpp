@@ -1009,7 +1009,7 @@ static float scale_ga_player_hit_npc(float damage)
     return scale_player_hit_npc(damage, current_ga_party_percent());
 }
 
-static void reset_guest_run_state(void* pm, bool reset_journal)
+static void reset_guest_run_state(void* pm, bool reset_journal, bool preserve_lives = false)
 {
     if (reset_journal)
         g_guest_journal.reset();
@@ -1023,8 +1023,10 @@ static void reset_guest_run_state(void* pm, bool reset_journal)
     g_local_bldg_deaths.clear();
     g_mirrored_bldg_deaths.clear();
     g_unpaired_hosts.reset();
-    g_guest_respawn.reset();
-    g_party_lives.reset();
+    if (!preserve_lives) {
+        g_guest_respawn.reset();
+        g_party_lives.reset();
+    }
     g_leader_speed_idx = 0;
     g_act_gather_until = -1e9;
     g_act_gather_has_pos = false;
@@ -1464,7 +1466,7 @@ static void host_ensure_run(void* pm, int32_t act, int32_t state)
 
 static void queue_guest_restart_play_mode(uint32_t run_id)
 {
-    if (!o_RestartPlayMode || !a_ScenarioModePtr)
+    if (!H || !o_RestartPlayMode || !a_ScenarioModePtr)
         return;
     if (g_restart_queued_run == run_id && (g_now - g_restart_queued_at) < 3.0)
         return;
@@ -1540,8 +1542,9 @@ static void SK_THISCALL h_RestartPlayMode(void* sm)
         reset_guest_run_state(pm, true);
         next_nonzero_nonce(g_visitor_nonce);
         send_guest_hello(current_mission(), H ? H->time_seconds() : g_now);
-        H->log(M, SK_INFO, "adventure: guest native Play Again (finished_run=%08X), sent K_HELLO",
-               g_guest_finished_run);
+        if (H)
+            H->log(M, SK_INFO, "adventure: guest native Play Again (finished_run=%08X), sent K_HELLO",
+                   g_guest_finished_run);
     }
 }
 
@@ -2433,7 +2436,8 @@ static void SK_THISCALL h_SetState(void* play, int state)
                             g_party_lives.set_downed(my_id(), true);
                             follower_send_party_life(ext::LIFE_DOWNED);
                         } else if (g_guest_respawn.lives_remaining == 0) {
-                            follower_send_party_life(ext::LIFE_OUT_OF_LIVES);
+                            g_party_lives.set_downed(my_id(), true);
+                            follower_send_party_life(ext::LIFE_DOWNED);
                         }
                     }
                 }
@@ -3864,7 +3868,8 @@ static void tick_captain_respawn(double now, int32_t state)
             leader_broadcast_party_lives();
             trigger_leader_mission_fail("out of shared lives", true);
         } else {
-            follower_send_party_life(ext::LIFE_OUT_OF_LIVES);
+            // Leader decides mission wipe authoritatively via consume_life() on LIFE_RESPAWNED.
+            follower_send_party_life(ext::LIFE_RESPAWNED);
         }
         return;
     }
@@ -4148,14 +4153,17 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
         bool is_new = g_guest_journal.on_welcome(msg.hdr.mission, msg.hdr.run_id, msg.act, msg.state, msg.seq);
         if (is_new) {
             g_guest_finished_run = 0;
-            reset_guest_run_state(pm, false);
             bool av_dead = false;
             if (void* av = game::avatar())
                 av_dead = game::is_dead(av);
             bool need_restart = should_guest_restart_for_new_run(state, av_dead, act, completed, msg.act);
-            H->log(M, SK_INFO,
-                   "adventure: follower joined leader(%u) run %08X (act=%u state=%u seq=%u local_st=%d act=%d comp=%d dead=%d restart=%d)",
-                   from, msg.hdr.run_id, msg.act, msg.state, msg.seq, state, act, completed, (int)av_dead, (int)need_restart);
+            // BUG-2016: on mid-run leader handoff (no RestartPlayMode), preserve downed/lives state.
+            const bool preserve_lives = play_full_enabled() && !need_restart && (state == 3 || state == 4);
+            reset_guest_run_state(pm, false, preserve_lives);
+            if (H)
+                H->log(M, SK_INFO,
+                       "adventure: follower joined leader(%u) run %08X (act=%u state=%u seq=%u local_st=%d act=%d comp=%d dead=%d restart=%d)",
+                       from, msg.hdr.run_id, msg.act, msg.state, msg.seq, state, act, completed, (int)av_dead, (int)need_restart);
             if (need_restart)
                 queue_guest_restart_play_mode(msg.hdr.run_id);
         }
@@ -4415,17 +4423,17 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
                 g_party_lives.set_downed(from, false);
                 leader_broadcast_party_lives();
             } else if (pl.op == ext::LIFE_RESPAWNED) {
+                if (!g_party_lives.is_downed(from))
+                    return;
                 g_party_lives.set_downed(from, false);
                 bool ok = g_party_lives.consume_life();
                 leader_broadcast_party_lives();
                 if (!ok)
                     trigger_leader_mission_fail("out of shared lives", true);
             } else if (pl.op == ext::LIFE_OUT_OF_LIVES) {
-                g_party_lives.set_downed(from, true);
-                g_party_lives.lives_remaining = 0;
-                g_party_lives.exhausted = true;
-                leader_broadcast_party_lives();
-                trigger_leader_mission_fail("out of shared lives", true);
+                // BUG-2015: ignore client-sent LIFE_OUT_OF_LIVES from non-leaders; only the leader decides
+                // mission wipe authoritatively via consume_life() / should_fail_mission().
+                return;
             }
         } else if (is_run_follower() && from == ldr && pl.op == ext::LIFE_STATE) {
             uint8_t prev_downed = g_party_lives.downed_mask;
@@ -4621,21 +4629,43 @@ void on_message(uint8_t from, net::Reader& r)
         void* pm = nullptr;
         int32_t state = -1, act = -1, completed = -1;
         if (play_info(pm, state, act, completed)) {
+            const bool preserve_lives = play_full_enabled() && (state == 3 || state == 4);
             if (!was_leader && is_run_leader()) {
-                reset_guest_run_state(pm, true);
+                // BUG-2016: preserve shared party lives and local downed/respawn state across mid-run leader handoff.
+                const PartyLivesState saved_lives = g_party_lives;
+                const GuestRespawnState saved_respawn = g_guest_respawn;
+                reset_guest_run_state(pm, true, preserve_lives);
                 host_ensure_run(pm, act >= 0 ? act : 0, state >= 0 ? state : 0);
+                if (preserve_lives) {
+                    g_party_lives = saved_lives;
+                    g_guest_respawn = saved_respawn;
+                    g_guest_respawn.lives_remaining = g_party_lives.lives_remaining;
+                    refresh_party_active_members();
+                    if (g_guest_respawn.downed)
+                        g_party_lives.set_downed(my_id(), true);
+                }
                 host_broadcast_welcome(state >= 0 ? state : 0);
-                H->log(M, SK_INFO, "adventure: guest %u elected as mission leader (members=%u)",
-                       my_id(), (unsigned)info.active_count);
+                if (preserve_lives) {
+                    leader_broadcast_party_lives();
+                    if (state == 3 && g_party_lives.should_fail_mission()) {
+                        bool ool = g_party_lives.exhausted ||
+                                   (g_party_lives.lives_remaining == 0 && g_party_lives.all_downed());
+                        trigger_leader_mission_fail(ool ? "out of shared lives" : "all captains downed", ool);
+                    }
+                }
+                if (H)
+                    H->log(M, SK_INFO, "adventure: guest %u elected as mission leader (members=%u)",
+                           my_id(), (unsigned)info.active_count);
             } else if (was_leader && !is_run_leader()) {
                 g_host_journal.reset();
                 g_host_visitors.clear();
-                reset_guest_run_state(pm, true);
+                reset_guest_run_state(pm, true, preserve_lives);
                 send_guest_hello(info.mission, H ? H->time_seconds() : g_now);
             } else if (is_run_follower() && prev_ldr != g_leader_id) {
-                reset_guest_run_state(pm, true);
+                reset_guest_run_state(pm, true, preserve_lives);
                 send_guest_hello(info.mission, H ? H->time_seconds() : g_now);
-                H->log(M, SK_INFO, "adventure: follower switched to new mission leader %u", (unsigned)g_leader_id);
+                if (H)
+                    H->log(M, SK_INFO, "adventure: follower switched to new mission leader %u", (unsigned)g_leader_id);
             }
         }
         return;
@@ -4791,6 +4821,19 @@ bool host_ai_targets_partners()
            g_host_journal.active();
 }
 
+bool is_leader_of(uint8_t from, uint8_t target)
+{
+    if (!connected() || !is_host() || from == target)
+        return false;
+    auto fit = g_host_election.peer_group.find(from);
+    auto tit = g_host_election.peer_group.find(target);
+    if (fit == g_host_election.peer_group.end() || tit == g_host_election.peer_group.end())
+        return false;
+    if (!(fit->second == tit->second))
+        return false;
+    return g_host_election.leader_of(fit->second) == from;
+}
+
 bool damage_filter(void* creature, float& damage, int type, void* attacker)
 {
     if (!creature || !in_scenario() || !connected() || !host_actors_enabled())
@@ -4831,7 +4874,7 @@ bool damage_filter(void* creature, float& damage, int type, void* attacker)
                 }
             } else if (g_party_lives.lives_remaining == 0) {
                 g_party_lives.set_downed(me, true);
-                follower_send_party_life(ext::LIFE_OUT_OF_LIVES);
+                follower_send_party_life(ext::LIFE_DOWNED);
                 game::set_health(av, 1.f);
                 game::stop(av);
                 return false;
