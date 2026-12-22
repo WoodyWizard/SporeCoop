@@ -1,5 +1,6 @@
 // Civilization Rivals mode runtime implementation (WP-R5 of 0.8.0, BUG-1549, docs/11-rivals.md 11.3.4, 11.4-11.9).
 #include "civ_rivals.h"
+#include "pause_guard_rt.h"
 
 #include <algorithm>
 #include <array>
@@ -2343,6 +2344,8 @@ static void SK_THISCALL h_CityChangeOwner(void* city, uint32_t new_pol, bool a3,
         prev_spec = F<int>(city, civ::kCitySpecialty);
         preserve = valid_native_specialty(prev_spec);
     }
+    if (city)
+        pause_guard::before_city_owner_change(city); // BUG-2034: close live Planner/Comm before owner transfer
     o_CityChangeOwner(city, new_pol, a3, change_spec);
     if (preserve && skg::readable(city, civ::kCitySpecialty + 4)) {
         int after = F<int>(city, civ::kCitySpecialty);

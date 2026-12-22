@@ -16,6 +16,7 @@ bool is_protected_npc_hit(void* npc_tribe, void* attacker, uint32_t attacker_pol
 #include "lifecycle.h"
 #include "mirror_registry.h"
 #include "host_busy.h"
+#include "pause_guard_rt.h"
 #include "busy_model.h"
 #include "world_id.h"
 #include "player_life.h"
@@ -2776,7 +2777,7 @@ void gameover_host_tick(double now)
     bool over = g_go_host_up && g_go_why != kGoHostPaused;
     uint8_t why = over ? (lock ? g_go_why : 0) : lock ? gameover_why(player_tribe()) : 0;
     g_hp_since = paused ? (g_hp_since ? g_hp_since : now) : 0;
-    if (!why && g_host_pause_wait_fix && paused && now - g_hp_since >= 1.0) // BUG-1086 (not a frame's stand)
+    if (!why && !pause_guard::no_mp_pause_enabled() && g_host_pause_wait_fix && paused && now - g_hp_since >= 1.0) // BUG-1086 / BUG-2034
         why = kGoHostPaused;
     bool up = why != 0;
     if (up == g_go_host_up && why == g_go_why && (!up || now - g_go_host_sent < 3.0))
@@ -2963,9 +2964,9 @@ void on_member_anims(uint8_t kind, net::Reader& r)
         if (elsewhere_drop(kind, up)) // BUG-1495
             return;
         bool fix = kind == kGameOverKind ? g_gameover_wait_fix : g_host_pause_wait_fix;
-        // C3 (BUG-1142): a 0.7.15 host's pause comes as MSG_HOST_BUSY (host_busy.cpp waits for it): kind 21 is the
-        // 0.7.14 host's (its end still ends a wait it started)
-        if (kind == kHostPauseKind && up && host_busy::takes_tribe_pause())
+        // C3 (BUG-1142) / BUG-2034: when no_mp_pause is on, ignore legacy kHostPauseKind (kind 21) pause waits
+        // while keeping kGameOverKind (kind 20) for genuine shared-Tribe Together defeat modals.
+        if (kind == kHostPauseKind && up && (host_busy::takes_tribe_pause() || pause_guard::no_mp_pause_enabled()))
             return;
         if (!up && kind == kHostPauseKind && g_go_paused && g_go_why != kGoHostPaused)
             return; // the pause's end does not end a game over's wait

@@ -9,6 +9,7 @@
 #include "call_guard.h"
 #include "game.h"
 #include "npc.h"
+#include "pause_guard_rt.h"
 #include "savestrip_rule.h"
 #include "sporekit_game.hpp"
 #include "store.h"
@@ -348,6 +349,7 @@ static void SK_THISCALL h_SaveGame(void* mgr, const char16_t* name, int flag)
         WorldSaveScope& operator=(const WorldSaveScope&) = delete;
     };
     {
+        pause_guard::ScopedSaveGame save_pause_allow; // BUG-2034: NEVER suppress disk-write SaveGame pauses
         WorldSaveScope save_scope;
         o_SaveGame(mgr, name, flag);
     }

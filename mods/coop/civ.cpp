@@ -15,6 +15,7 @@ void notify_buy_city_blocked(void* city);
 #include "civ_wallet.h"
 #include "own_world.h"
 #include "host_busy.h"
+#include "pause_guard_rt.h"
 #include "space_allies.h"
 #include "space_ext.h"
 #include "space_rivals.h"
@@ -472,6 +473,7 @@ using EditorPickUp_t = int(SK_THISCALL*)(void*, void*);
 static EditorPickUp_t o_EditorPickUp;
 static int SK_THISCALL h_EditorPickUp(void* ed, void* sp)
 {
+    pause_guard::ScopedPlannerOp op;
     if (g_fix_planner_pick && g_ok && game::mode_id() == modes::kCiv && !planner_pick_ok(ed, sp)) {
         if (g_n.planner_picks_refused++ < 10)
             H->log(M, SK_INFO, "civ: the city planner picked up a building that is in no slot of its own: refused (BUG-0491)");
@@ -2132,6 +2134,8 @@ static void SK_THISCALL h_VehicleRemove(void* v, int refund)
             return;
         }
     }
+    if (v)
+        pause_guard::before_object_destroyed(v); // BUG-2034: close live Planner if it holds v in mMovedObjects
     if (is_host() && refund != 0 && !civ_rivals::active()) {
         callguard::Hold rf(g_in_host_personal_refund);
         o_VehicleRemove(v, refund);
@@ -2242,6 +2246,7 @@ static uint32_t SK_THISCALL h_CivPieCmd(void* ui, uint32_t cmd_id)
         callguard::Hold rf(g_in_host_personal_refund);
         return o_CivPieCmd(ui, cmd_id);
     }
+    pause_guard::ScopedGameplayUi buy_dialog(cmd_id == 0x04E52FDAu); // BUG-2034: Buy/Capture city confirmation modal
     return o_CivPieCmd(ui, cmd_id);
 }
 
@@ -2251,6 +2256,7 @@ using PlannerDropVeh_t = int(SK_THISCALL*)(void*, uint32_t, uint32_t);
 static PlannerDropVeh_t o_PlannerDropVeh;
 static int SK_THISCALL h_PlannerDropVeh(void* planner, uint32_t a1, uint32_t a2)
 {
+    pause_guard::ScopedPlannerOp op;
     if (is_guest() && active() && game::mode_id() == modes::kCiv) {
         callguard::Hold drop(g_in_planner_vehicle_drop);
         return o_PlannerDropVeh(planner, a1, a2);
@@ -2683,6 +2689,7 @@ static bool __cdecl h_NeedsSpecialty()
             }
         }
     }
+    pause_guard::ScopedGameplayUi spec_hint; // BUG-2034: first-capture specialty hint / box runs unpaused on Host too
     return o_NeedsSpecialty();
 }
 
@@ -2756,6 +2763,19 @@ static uint32_t SK_THISCALL h_CityListener(void* self, uint32_t msg, void* data)
                take ? "take the new one" : "keep");
         spec_show_next();
         return 0;
+    }
+    if (msg == kSpecialtyAnswerMsg && !is_guest() && active() && pause_guard::no_mp_pause_enabled() && self) {
+        // BUG-2034: while specialty dialog runs unpaused, verify city is still owned by local playerCiv before
+        // letting vanilla cCity_MessageListener apply SetSpecialty to a city recaptured by an enemy.
+        void* city = (uint8_t*)self - 0x20C;
+        void* pc = player_civ();
+        if (!pc || !game::listed(city) || !skg::readable(city, kPol + 4) || !skg::readable(pc, kPol + 4) ||
+            pol_of(city) != pol_of(pc)) {
+            if (a_TimeMgr && a_TimeResume)
+                if (void* tm = skg::cdecl_call<void*>(a_TimeMgr))
+                    thiscall<int>(a_TimeResume, tm, kSpecialtyPause);
+            return 0;
+        }
     }
     return o_CityListener(self, msg, data);
 }

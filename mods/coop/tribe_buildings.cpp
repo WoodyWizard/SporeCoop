@@ -28,6 +28,7 @@
 #include "fixes.h"
 #include "game.h"
 #include "gamefixes.h"
+#include "pause_guard_rt.h"
 #include "history.h"
 #include "history_logic.h"
 #include "i18n.h"
@@ -526,6 +527,7 @@ using CommunityEditorDrop_t = int(SK_THISCALL*)(void*, int, int);
 static CommunityEditorDrop_t o_CommunityEditorDrop = nullptr;
 static int SK_THISCALL h_CommunityEditorDrop(void* editor, int a1, int a2)
 {
+    pause_guard::ScopedPlannerOp op;
     void* tool = (active() && game::mode_id() == modes::kTribe) ? planner_held_tool(editor) : nullptr;
     uint32_t ser = tool ? game::object_serial(tool) : 0;
     net::Vec3 old_pos{};
@@ -541,6 +543,7 @@ using CommunityEditorRotate_t = int(SK_THISCALL*)(void*, int, int);
 static CommunityEditorRotate_t o_CommunityEditorRotate = nullptr;
 static int SK_THISCALL h_CommunityEditorRotate(void* editor, int a1, int a2)
 {
+    pause_guard::ScopedPlannerOp op;
     void* tool = (active() && game::mode_id() == modes::kTribe) ? planner_held_tool(editor) : nullptr;
     uint32_t ser = tool ? game::object_serial(tool) : 0;
     net::Vec3 old_pos{};

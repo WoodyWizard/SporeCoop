@@ -1,4 +1,5 @@
 #include "gamefixes.h"
+#include "pause_guard_rt.h"
 
 #include <windows.h>
 
@@ -1011,6 +1012,8 @@ static void __fastcall destroy_guard(void* nm, void*, void* obj)
         g_destroyed[g_destroyed_n++ % 8] = {(uint8_t*)obj, H->time_seconds(), game::is_puppet(obj), game::object_serial(obj)};
     if (obj && obj == g_count_obj)
         g_count_n++;
+    if (obj && !g_in_sim_reset)
+        pause_guard::before_object_destroyed(obj); // BUG-2034: close live Planner/Comm before dangling ptr
     game::note_destroyed(obj); // (BUG-0426: the object list of this frame, game::listed)
     if (g_destroy_listener && obj)
         g_destroy_listener(obj, (uintptr_t)__builtin_return_address(0));

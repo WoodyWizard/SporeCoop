@@ -30,6 +30,7 @@
 #include "adapters.h"
 #include "coop_ui.h"
 #include "driver.h"
+#include "pause_guard_rt.h"
 #include "game.h"
 #include "i18n.h"
 #include "modes.h"
@@ -1323,6 +1324,7 @@ static void frame_stage_ticks(double now)
     share_wait_tick();
     own_dna_tick(); // WP-D (BUG-1291): before the away state (an owed payment of this frame is seen in the next)
     host_away_tick(now);
+    pause_guard::tick(now); // BUG-2034: live overlay validity guards (Planner / Diplomacy)
     host_busy_tick(now); // C3 (BUG-1142): the host tells its pause; a guest's game waits for it
     guest_mating_tick(now); // BUG-1305: a guest's mating whose mate is a host copy ends in its editor
     own_progress::tick(now); // WP-P1 / P2 of 0.7.17 (BUG-1469): own progress (all.shared_dna 2)
@@ -3889,6 +3891,7 @@ static void init_civ_and_space()
     apply_startup_off(); // tests: switches that must be off before the game starts (fixes_off.txt)
     gamefixes::set_readable_cache_flag(&g_readable_cache_fix); // BUG-1800 (CORE-18)
     gamefixes::init(H, M);
+    pause_guard::init(H, M); // BUG-2034: multiplayer zero-pause & live overlay safety hooks
     fov::init(H, M, feed); // BUG-0866: wider third-person FOV in Creature and Galactic Adventures
     creationprops::init(H, M); // BUG-1328
     autoupdate::set_feed(feed);

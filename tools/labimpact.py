@@ -131,6 +131,7 @@ FEATURE_FILES = {
         'mods/coop/slotfs.*', 'mods/coop/rejoin.*', 'mods/coop/rejoin_kept.h',
         'mods/coop/realign.*', 'mods/coop/realign_rule.h',
         'mods/coop/host_busy.*', 'mods/coop/busy.h', 'mods/coop/busy_model.h',
+        'mods/coop/pause_guard.*', 'mods/coop/pause_guard_rt.h',
         'mods/coop/arrival_rule.h', 'mods/coop/store.*', 'mods/coop/player_store.h',
         'mods/coop/kept_disk.h',
     ],

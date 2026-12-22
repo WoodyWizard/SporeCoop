@@ -29,6 +29,7 @@
 #include <unordered_set>
 
 #include "adventure_logic.h"
+#include "pause_guard_rt.h"
 #include "world.h"
 #include "call_guard.h"
 #include "creations.h"
@@ -2376,8 +2377,11 @@ static void SK_THISCALL h_SetState(void* play, int state)
                 }
             }
         }
-        call_set_state(play, state);
-        if (play_full_enabled() && g_host_journal.active()) {
+        {
+            pause_guard::ScopedGameplayUi ga_esc(state == 4 && pause_guard::no_mp_pause_enabled());
+            call_set_state(play, state);
+        }
+        if (play_full_enabled() && g_host_journal.active() && !pause_guard::no_mp_pause_enabled()) {
             if (state == 4 && prev_state != 4) {
                 ext::TimeSync ts{{g_host_journal.mission, g_host_journal.run_id}, ext::TIME_PAUSE, 1};
                 broadcast_adv_u8(ext::K_TIME_SYNC, ts, true);
@@ -2453,7 +2457,10 @@ static void SK_THISCALL h_SetState(void* play, int state)
         }
     }
 
-    call_set_state(play, state);
+    {
+        pause_guard::ScopedGameplayUi ga_esc(state == 4 && pause_guard::no_mp_pause_enabled());
+        call_set_state(play, state);
+    }
 }
 
 // ---------------- E-A Non-Creature Scenario Object Damage & Death Mirroring ----------------
@@ -3084,6 +3091,8 @@ static void apply_time_sync_native(const ext::TimeSync& ts, uint8_t from_peer = 
     g_time_syncs++;
     if (ts.op == ext::TIME_PAUSE) {
         bool want = (ts.value != 0);
+        if (want && pause_guard::no_mp_pause_enabled())
+            return; // BUG-2034: never freeze GA teammates when leader opens pause menu
         bool changed = (g_remote_paused != want);
         set_remote_time_pause(want);
         if (changed && C.feed) {

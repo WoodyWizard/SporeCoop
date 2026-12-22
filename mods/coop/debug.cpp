@@ -24,6 +24,7 @@ void dna_send_spend(float amount); // dna.cpp (tests, BUG-1506)
 #include "game.h"
 #include "gamefixes.h"
 #include "modes.h"
+#include "pause_guard_rt.h"
 #include "world.h"
 #include "terrain_diag.h"
 #include "sporekit.h"
@@ -94,41 +95,15 @@ static void pause_walk(const uint8_t* n, const uint8_t* anchor, const uint8_t* a
         out += b;
     pause_walk(*(const uint8_t* const*)n, anchor, arr, out, depth + 1);
 }
-// `coop.pauses trace` (tests, BUG-1101): every Pause / Resume of the game's time is logged with its reason, the
-// count after it and the caller (the return address), to name who leaves a reason counted
-typedef int(SK_THISCALL* TimeReason_t)(void*, uint32_t);
-static TimeReason_t o_TimePause, o_TimeResume;
-static int SK_THISCALL h_TimePause(void* tm, uint32_t reason)
-{
-    uintptr_t ret = (uintptr_t)__builtin_return_address(0);
-    int n = o_TimePause(tm, reason);
-    H->log(g_self, SK_INFO, "pauses: Pause(%08X) -> %d from %08X (BUG-1101 trace)", reason, n, (unsigned)ret);
-    return n;
-}
-static int SK_THISCALL h_TimeResume(void* tm, uint32_t reason)
-{
-    uintptr_t ret = (uintptr_t)__builtin_return_address(0);
-    int n = o_TimeResume(tm, reason);
-    H->log(g_self, SK_INFO, "pauses: Resume(%08X) -> %d from %08X (BUG-1101 trace)", reason, n, (unsigned)ret);
-    return n;
-}
+// `coop.pauses trace` (tests, BUG-1101 / BUG-2034): routed through pause_guard's single hook owner on
+// Simulator::cGameTimeManager::{Pause,Resume,Toggle} so there is zero MinHook double-hook conflict.
 int c_pauses(void*, int argc, const char* const* argv, SkOut* out)
 {
     if (argc > 1 && !strcmp(argv[1], "trace")) {
-        if (!o_TimePause || !o_TimeResume) {
-            uintptr_t a_p = H->sym("Simulator::cGameTimeManager::Pause");
-            uintptr_t a_r = H->sym("Simulator::cGameTimeManager::Resume");
-            if (a_p && a_r) {
-                if (!o_TimePause &&
-                    H->hook_create(g_self, (void*)a_p, (void*)h_TimePause, (void**)&o_TimePause) != 0)
-                    o_TimePause = nullptr;
-                if (!o_TimeResume &&
-                    H->hook_create(g_self, (void*)a_r, (void*)h_TimeResume, (void**)&o_TimeResume) != 0)
-                    o_TimeResume = nullptr;
-            }
-        }
-        SAY("pause trace %s", o_TimePause && o_TimeResume ? "on" : "failed");
-        return o_TimePause && o_TimeResume ? 0 : 1;
+        bool on = !(argc > 2 && (!strcmp(argv[2], "off") || !strcmp(argv[2], "0")));
+        pause_guard::set_trace(on);
+        SAY("pause trace %s", pause_guard::trace_enabled() ? "on" : "off");
+        return 0;
     }
     if (argc > 2 && (!strcmp(argv[1], "add") || !strcmp(argv[1], "sub"))) { // tests (BUG-1101): one raw Pause / Resume
         uint32_t r = (uint32_t)strtoul(argv[2], nullptr, 16);
@@ -146,7 +121,11 @@ int c_pauses(void*, int argc, const char* const* argv, SkOut* out)
     const uint8_t* arr = *(const uint8_t* const*)(tm + 0x68);
     std::string r;
     pause_walk(*(const uint8_t* const*)(anchor + 8), anchor, arr, r, 0);
-    SAY("pauses: flags=%X paused=%d reasons:%s", *(const uint32_t*)(tm + 0x48), (int)(tm[0x48] & 1), r.empty() ? " none" : r.c_str());
+    std::string pg = pause_guard::status();
+    if (!pg.empty() && pg.back() == '\n')
+        pg.pop_back();
+    SAY("pauses: flags=%X paused=%d reasons:%s | %s", *(const uint32_t*)(tm + 0x48), (int)(tm[0x48] & 1),
+        r.empty() ? " none" : r.c_str(), pg.c_str());
     return 0;
 }
 

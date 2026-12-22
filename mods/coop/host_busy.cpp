@@ -24,6 +24,7 @@
 #include "host_busy.h"
 #include "i18n.h"
 #include "net/manifest.h"
+#include "pause_guard_rt.h"
 #include "rivals.h"
 #include "stage_epoch.h"
 
@@ -175,9 +176,11 @@ static busy_model::Reading reading(double now)
     unsigned b = game_busy();
     r.menu = r.mode == modes::kMenu;
     r.loading = (b & busy::kLoading) != 0;
-    // BUG-1636 / BUG-1690 / BUG-1802: treat both Space Colony Planner and Civ City Planner as an in-stage editor
-    // busy state, distinguished by kWhyPlanner so entering Building/Vehicle Editor emits a fresh MSG_HOST_BUSY.
-    bool in_planner = g_space_planner_fix && (r.mode == modes::kSpace || r.mode == modes::kCiv) && civ::planner_open();
+    // BUG-1636 / BUG-1690 / BUG-1802 / BUG-2034: treat Tribe Village Planner, Civ City Planner, and Space Colony
+    // Planner as an in-stage planner state (kWhyPlanner) so Tribe Planner is never misclassified as kWhySporepedia.
+    bool in_planner = g_space_planner_fix &&
+                      (r.mode == modes::kSpace || r.mode == modes::kCiv || r.mode == modes::kTribe) &&
+                      (civ::planner_open() || pause_guard::any_planner_open());
     r.editor = (b & busy::kEditor) != 0 || in_planner;
     r.planner = in_planner && (b & busy::kEditor) == 0;
     r.time_stands = (b & busy::kPaused) != 0;
@@ -193,7 +196,8 @@ static busy_model::Reading reading(double now)
             cell_paused = (skg::field<uint32_t>(cg, 0x515C) & 3u) != 0;
     }
     r.pause_menu_window = r.mode == modes::kCell && (g_pause_menu_seen.load() || cell_paused);
-    r.saving = g_save_fix && (world::save_busy() || world::saved_box_up());
+    // BUG-1217 / BUG-2034: cover manual Ctrl+S / Pause->Save (!world::save_may_start()) as well as mod saves.
+    r.saving = g_save_fix && (world::save_busy() || world::saved_box_up() || !world::save_may_start());
     if (r.time_stands)
         r.reasons = world::pause_reasons();
     return r;
@@ -312,10 +316,10 @@ static void host_tick(double now)
     host_rivals_barrier_tick(now);
     g_ann_session = true;
     g_host_now = busy_model::classify(reading(now));
-    // GD-03 (BUG-1817): track whether Host's Civ City Planner is actively holding gameplay
-    // (capped at 60 s / 30 s cooldown in Civ Rivals so Host's competitive Rivals clocks stay synced with Guests).
-    bool host_civ_planner = g_space_planner_fix && g_civ_fix && game::mode_id() == modes::kCiv &&
-                            g_host_now.state == busy_model::State::Editor &&
+    // GD-03 (BUG-1817) / BUG-2034: when core.no_mp_pause is enabled, Host's City Planner runs live unpaused,
+    // so neither Host nor Guests hold Rivals timers or pause for City Planner.
+    bool host_civ_planner = !pause_guard::no_mp_pause_enabled() && g_space_planner_fix && g_civ_fix &&
+                            game::mode_id() == modes::kCiv && g_host_now.state == busy_model::State::Editor &&
                             (g_host_now.why & busy_model::kWhyPlanner) != 0;
     if (host_civ_planner && rivals::active_in_mode(modes::kCiv))
         g_civ_planner_holding = g_rivals_planner_budget.step(true, now);
@@ -485,12 +489,13 @@ static void guest_tick(double now)
     // disables Host pause waiting in Cell/Creature/Tribe/Civ Together stages.
     bool rivals_on = (g_mode == modes::kSpace && spaceext::rivals()) || rivals::active_in_mode(g_mode);
     busy_model::Act a = busy_model::act(stage, e, rivals_on);
-    // BUG-1690 / BUG-1802: in Civ (including Civ Rivals), Host opening City Planner freezes the shared Civ planet
-    // simulation; pause Guests synchronously until Host closes City Planner or leaves Civ for an external Editor.
+    // BUG-2034: when core.no_mp_pause is enabled, Host overlays (Esc, P, Sporepedia, City/Tribe/Colony Planner,
+    // Diplomacy, tutorials, modals, GA Esc) run unpaused on Host and NEVER freeze Guests in any stage.
+    const bool no_mp_pause = pause_guard::no_mp_pause_enabled();
     bool host_live_civ = true;
     if (auto it = g_remotes.find(0); it != g_remotes.end() && !it->second.buf.empty() && it->second.buf.age(now) < 5.0)
         host_live_civ = it->second.buf.latest().mode == modes::kCiv;
-    bool civ_planner_wait = g_space_planner_fix && g_civ_fix && g_mode == modes::kCiv && g_view.heard &&
+    bool civ_planner_wait = !no_mp_pause && g_space_planner_fix && g_civ_fix && g_mode == modes::kCiv && g_view.heard &&
                             g_view.last.mode == modes::kCiv && g_view.last.state == busy_model::State::Editor &&
                             !g_wstate.host_away && host_live_civ && in_host_world() && !game::leaving_stage();
     // GD-03 (BUG-1817): in Civ Rivals, cap Host City Planner pause at 60 s with a 30 s cooldown
@@ -506,17 +511,16 @@ static void guest_tick(double now)
         feed(i18n::tr("Rivals: host City Planner pause limit (60 s) reached; resuming your game",
                       "Соперники: достигнут лимит паузы Планировщика хоста (60 с); игра продолжается"));
     }
-    // BUG-1670 / BUG-1789 (GAW-03): in Galactic Adventures Play Mode (kScenario), stage_epoch::index_of
-    // returns -1; mirror Host's explicit Pause menu / P pause only when both peers are in the same active
-    // co-op Play-mode adventure (not Edit Mode, not solo/unmatched GA, and GA co-op play_full enabled).
-    bool scenario_wait = g_space_fix && ga_play_coop_enabled() && g_mode == modes::kScenario &&
+    // BUG-1670 / BUG-1789 (GAW-03) / BUG-2034: in GA Play Mode, never pause/double-pause teammates when no_mp_pause is on.
+    bool scenario_wait = !no_mp_pause && g_space_fix && ga_play_coop_enabled() && g_mode == modes::kScenario &&
                          modes::adventure_sub_mode() != 1 && modes::scenario_play_ready() &&
                          e.to == busy_model::State::Paused &&
                          (e.why & (busy_model::kWhyPauseMenu | busy_model::kWhyKeyP)) != 0 &&
                          in_host_world() && !game::leaving_stage();
-    bool want = civ_planner_wait || scenario_wait ||
-                (a == busy_model::Act::Wait && stage_on(stage) && in_host_world() && !game::leaving_stage() &&
-                 (stage != 4 || busy_model::space_hold_allowed(e.why, g_space_planner_fix)));
+    bool want = !no_mp_pause &&
+                (civ_planner_wait || scenario_wait ||
+                 (a == busy_model::Act::Wait && stage_on(stage) && in_host_world() && !game::leaving_stage() &&
+                  (stage != 4 || busy_model::space_hold_allowed(e.why, g_space_planner_fix))));
     std::string host = g_sess.name_of(0);
     if (want && g_hold == Hold::None) {
         if (hold(true, stage, civ_planner_wait ? "host city planner" : busy_model::state_name(e.to))) {
@@ -685,7 +689,7 @@ std::string host_busy_status()
         if (l > 0 && l + 40 < sizeof b)
             snprintf(b + l - 1, sizeof b - l + 1, " for %.0f s\n", H->time_seconds() - g_hold_since);
     }
-    return b;
+    return std::string(b) + pause_guard::status();
 }
 
 } // namespace coop_core
@@ -707,7 +711,16 @@ uint16_t local_ui_pause_why()
     using namespace coop_core;
     if (!H)
         return 0;
-    return busy_model::classify(reading(H->time_seconds())).why;
+    uint16_t w = busy_model::classify(reading(H->time_seconds())).why;
+    // BUG-1577 / BUG-2034: even when core.no_mp_pause keeps game time running under Esc / Sporepedia / modals,
+    // still report open local UI overlays so automatic world-share saves wait until the player closes the Pause Menu.
+    if (g_pause_menu_seen.load() || pause_guard::suppressed_of(busy_model::kReasonMenu) > 0)
+        w |= busy_model::kWhyPauseMenu;
+    if (pause_guard::suppressed_of(busy_model::kReasonEditor) > 0 && !pause_guard::any_planner_open())
+        w |= busy_model::kWhySporepedia;
+    if (coop_ui::game_modal_up() || pause_guard::suppressed_of(0x04BF38A9u) > 0)
+        w |= busy_model::kWhyModal;
+    return w;
 }
 bool civ_planner_holding() { return coop_core::g_civ_planner_holding; }
 } // namespace host_busy

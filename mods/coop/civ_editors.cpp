@@ -30,6 +30,7 @@
 #include "civ_rivals.h"
 #include "civ_rivals_logic.h"
 #include "designs.h"
+#include "pause_guard_rt.h"
 #include "fixes.h"
 #include "game.h"
 #include "i18n.h"
@@ -277,6 +278,8 @@ static bool SK_THISCALL h_Tile(void* planner, uint32_t id, const uint32_t* key, 
 // ---- the planner's messages: a Sporepedia pick of creations sets culture entries itself
 static int SK_THISCALL h_PlannerMsg(void* planner, uint32_t msg, void* data)
 {
+    pause_guard::ScopedPlannerOp op;
+    pause_guard::ScopedGameplayUi hint_ui; // BUG-2034: suppress Tribe/Civ Planner hint 0x4BF38A7 pauses (0xD13755/0xD13AA1)
     // BUG-1664: observe City Planner wall-style selection (msg 0xB2E18705, btn+0x24 == 0x2B885DF4, btn+0x0C == style_id)
     if (msg == 0xB2E18705u && data && R((uint8_t*)data + 0x20, 4)) {
         void* src = F<void*>(data, 0x20);

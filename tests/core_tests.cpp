@@ -15,6 +15,7 @@
 
 #include "arrival_rule.h"
 #include "busy_model.h"
+#include "pause_guard.h"
 #include "call_guard.h"
 #include "captain_logic.h"
 #include "chat_state.h"
@@ -1790,6 +1791,97 @@ int main()
         cs.reset();
         const auto& v4 = cache.sync(cs.revision, false, cs.messages, 0xFFFFFFFFu, wrap_split);
         CHECK(v4.empty() && cache.rebuilds == 3);
+    }
+    // BUG-2034: multiplayer zero-pause policy & interleaving-safe PauseTracker.
+    {
+        namespace pg = pause_guard;
+        pg::PauseContext sp{}; // single-player (mp_active = false): NEVER suppress any pause
+        CHECK(!pg::should_suppress_pause(pg::kReasonUiToggle, sp));
+        CHECK(!pg::should_suppress_pause(pg::kReasonTutorial, sp));
+        CHECK(!pg::should_suppress_pause(pg::kReasonComm, sp));
+        CHECK(!pg::should_suppress_pause(pg::kReasonAdvDialog, sp));
+        CHECK(!pg::should_suppress_pause(pg::kReasonModalDialog, sp));
+        CHECK(!pg::should_suppress_pause(pg::kReasonUserToggle, sp));
+        CHECK(!pg::should_suppress_toggle(pg::kReasonUserToggle, 0, sp));
+        CHECK(!pg::should_suppress_cell_pause(1, true, false, false, false));
+        CHECK(!pg::should_suppress_cell_pause(2, true, false, false, false));
+
+        pg::PauseContext mp{};
+        mp.mp_active = true;
+        // All pure UI / dialog / user pause reasons suppressed in MP
+        CHECK(pg::should_suppress_pause(pg::kReasonUiToggle, mp));
+        CHECK(pg::should_suppress_pause(pg::kReasonTutorial, mp));
+        CHECK(pg::should_suppress_pause(pg::kReasonComm, mp));
+        CHECK(pg::should_suppress_pause(pg::kReasonAdvDialog, mp));
+        CHECK(pg::should_suppress_pause(pg::kReasonModalDialog, mp));
+        CHECK(pg::should_suppress_pause(pg::kReasonUserToggle, mp));
+        // Cinematics and raw kReasonEditor / kReasonGameplay NEVER blanket-suppressed
+        CHECK(!pg::should_suppress_pause(pg::kReasonCine, mp));
+        CHECK(!pg::should_suppress_pause(pg::kReasonCineAll, mp));
+        CHECK(!pg::should_suppress_pause(pg::kReasonEditor, mp));
+        CHECK(!pg::should_suppress_pause(pg::kReasonGameplay, mp));
+        // Selective whitelists: Planners, Sporepedia, whitelisted gameplay UI modals
+        pg::PauseContext mp_plan = mp;
+        mp_plan.in_planner_enter = true;
+        CHECK(pg::should_suppress_pause(pg::kReasonEditor, mp_plan));
+        pg::PauseContext mp_sp = mp;
+        mp_sp.in_sporepedia_open = true;
+        CHECK(pg::should_suppress_pause(pg::kReasonEditor, mp_sp));
+        pg::PauseContext mp_gui = mp;
+        mp_gui.in_gameplay_ui = true;
+        CHECK(pg::should_suppress_pause(pg::kReasonGameplay, mp_gui));
+        // Engine-critical gates override suppression: SaveGame, leaving stage, menu/load
+        pg::PauseContext mp_save = mp_gui;
+        mp_save.in_save_game = true;
+        CHECK(!pg::should_suppress_pause(pg::kReasonGameplay, mp_save));
+        CHECK(!pg::should_suppress_pause(pg::kReasonUiToggle, mp_save));
+        pg::PauseContext mp_leave = mp_plan;
+        mp_leave.leaving_stage = true;
+        CHECK(!pg::should_suppress_pause(pg::kReasonEditor, mp_leave));
+        CHECK(!pg::should_suppress_pause(pg::kReasonUiToggle, mp_leave));
+        pg::PauseContext mp_menu = mp;
+        mp_menu.in_menu_or_load = true;
+        CHECK(!pg::should_suppress_pause(pg::kReasonUiToggle, mp_menu));
+        // Toggle blocks 0->1 pause, ALWAYS allows 1->0 unpause
+        CHECK(pg::should_suppress_toggle(pg::kReasonUserToggle, 0, mp));
+        CHECK(!pg::should_suppress_toggle(pg::kReasonUserToggle, 1, mp));
+        // Cell pause bits: suppress set=true in MP (unless leaving/editor_coming), ALWAYS allow set=false
+        CHECK(pg::should_suppress_cell_pause(1, true, true, false, false));
+        CHECK(pg::should_suppress_cell_pause(2, true, true, false, false));
+        CHECK(!pg::should_suppress_cell_pause(1, false, true, false, false));
+        CHECK(!pg::should_suppress_cell_pause(2, false, true, false, false));
+        CHECK(!pg::should_suppress_cell_pause(2, true, true, true, false));
+        CHECK(!pg::should_suppress_cell_pause(2, true, true, false, true));
+
+        // Interleaving-safe PauseTracker verification (all 6 cases)
+        pg::PauseTracker tr;
+        // 1. Suppressed Pause + matched Resume (even after disconnect)
+        CHECK(tr.on_pause(pg::kReasonUiToggle, mp) == pg::Action::Suppress);
+        CHECK(tr.suppressed_of(pg::kReasonUiToggle) == 1);
+        CHECK(tr.on_resume(pg::kReasonUiToggle, 0, false) == pg::Action::Suppress);
+        CHECK(tr.suppressed_of(pg::kReasonUiToggle) == 0 && tr.resumes_matched == 1 && tr.underflows_prevented == 0);
+        // 2. Extra spurious Resume clamps at 0 (never underflows signed int to -1)
+        CHECK(tr.on_resume(pg::kReasonUiToggle, 0, false) == pg::Action::Suppress);
+        CHECK(tr.underflows_prevented == 1);
+        // 3. Concurrent Planner (suppressed) + real SubmitEditorRequest (real=1):
+        //    Planner Exit (from_suppressed_owner=true) consumes suppressed, preserving real=1!
+        CHECK(tr.on_pause(pg::kReasonEditor, mp_plan) == pg::Action::Suppress);
+        CHECK(tr.on_pause(pg::kReasonEditor, mp) == pg::Action::Pass); // real_count becomes 1
+        CHECK(tr.on_resume(pg::kReasonEditor, 1, true) == pg::Action::Suppress); // Planner Exit -> consumes suppressed
+        CHECK(tr.suppressed_of(pg::kReasonEditor) == 0);
+        CHECK(tr.on_resume(pg::kReasonEditor, 1, false) == pg::Action::Pass); // real Editor return -> decrements real 1->0
+        // 4. Reverse order: real Editor returns BEFORE Planner Exit (or Planner never resumes):
+        //    Real Resume (from_suppressed_owner=false) decrements real=1 FIRST so game NEVER gets stuck paused!
+        CHECK(tr.on_pause(pg::kReasonEditor, mp_plan) == pg::Action::Suppress);
+        CHECK(tr.on_pause(pg::kReasonEditor, mp) == pg::Action::Pass); // real_count becomes 1
+        CHECK(tr.on_resume(pg::kReasonEditor, 1, false) == pg::Action::Pass); // real decrements 1->0 immediately!
+        CHECK(tr.on_resume(pg::kReasonEditor, 0, true) == pg::Action::Suppress); // later Planner Exit consumes suppressed cleanly
+        CHECK(tr.suppressed_of(pg::kReasonEditor) == 0 && tr.underflows_prevented == 1);
+        // 5. ClearAllPauses resets suppressed map cleanly
+        CHECK(tr.on_pause(pg::kReasonComm, mp) == pg::Action::Suppress);
+        CHECK(tr.total_suppressed() == 1);
+        tr.clear_all();
+        CHECK(tr.total_suppressed() == 0);
     }
     if (g_fail) {
         printf("core_tests: %d FAILED\n", g_fail);

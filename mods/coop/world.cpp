@@ -25,6 +25,7 @@
 #include "game.h"
 #include "history.h"
 #include "host_busy.h"
+#include "pause_guard_rt.h"
 #include "i18n.h"
 #include "own_progress.h"
 #include "rivals.h"
@@ -780,6 +781,7 @@ static uint64_t g_own_posted_at;
 static bool g_save_allowed_fix_on();
 static bool SK_THISCALL h_SaveHandler(void* self, uint32_t msg, void* data)
 {
+    pause_guard::ScopedSaveGame save_pause_allow; // BUG-2034: NEVER suppress SaveGame_MessageHandler's 0x4BF38A7 pause
     if (msg == kSaveMsg) {
         if (g_own_unhandled && GetTickCount64() - g_own_posted_at > 2000)
             g_own_unhandled = 0;

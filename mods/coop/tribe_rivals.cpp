@@ -21,6 +21,7 @@
 #include "lifecycle.h"
 #include "modes.h"
 #include "npc.h"
+#include "pause_guard_rt.h"
 #include "rivals.h"
 #include "savestrip.h"
 #include "species_line.h"
@@ -1287,6 +1288,7 @@ using CommunityEditorSell_t = void(SK_THISCALL*)(void*, void*);
 static CommunityEditorSell_t o_CommunityEditorSell = nullptr;
 static void SK_THISCALL h_CommunityEditorSell(void* editor, void* spatial)
 {
+    pause_guard::ScopedPlannerOp op;
     if (is_guest() && vtable_ok(spatial, g_tribe_sell_cast_fix ? 0xBC : 0x10)) { // BUG-1673
         if (g_tribe_082_fix && active()) {
             void* gd = g_tribe_sell_cast_fix
