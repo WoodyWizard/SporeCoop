@@ -144,17 +144,29 @@ LIFECYCLE_STATE(
         g_guest_cons_cd.clear();
     },
     []() -> size_t { return g_cons_cd.active_entries() + g_guest_cons_cd.active_entries(); });
+struct HostSocialEdge {
+    double sent_at = -100.0;
+    bool was_active = false;
+    uint8_t last_can = 0;
+    uint8_t last_out = 0;
+    void* last_ss = nullptr;
+};
+static HostSocialEdge g_hsoc_riv[8];
 PLAYER_STATE(
     "tribe.cons_cd",
     [](uint8_t id) {
         g_guest_cons_cd.clear_player(id);
-        if (id < 8)
+        if (id < 8) {
             g_cons_active[id] = ActiveConsAbility{};
+            g_hsoc_riv[id] = HostSocialEdge{};
+        }
     },
     [](uint8_t id) -> size_t {
         if (id >= 8)
             return 0;
         size_t n = (g_cons_active[id].chief || g_cons_active[id].tribe) ? 1 : 0;
+        if (g_hsoc_riv[id].was_active || g_hsoc_riv[id].last_ss)
+            n++;
         for (int s = 0; s < tribe_logic::kConsAbilitySlots; s++)
             if (g_guest_cons_cd.ready_at[id][s] > 0.0)
                 n++;
@@ -691,14 +703,12 @@ static bool g_gsoc_ui_open = false;
 static uint8_t g_gsoc_ui_outcome = 0;
 static double g_gsoc_ui_end_at = -1.0;
 static bool g_gsoc_ui_task_queued = false;
-struct HostSocialEdge {
-    double sent_at = -100.0;
-    bool was_active = false;
-    uint8_t last_can = 0;
-    uint8_t last_out = 0;
-    void* last_ss = nullptr;
+struct SessionAudioCounts {
+    int horns = 0;
+    int maracas = 0;
+    int didg = 0;
 };
-static HostSocialEdge g_hsoc_riv[8];
+static std::unordered_map<void*, SessionAudioCounts> g_together_audio_counts;
 static void* g_guest_bar_tribe = nullptr;
 static uint32_t g_guest_bar_tool_mask = 0xFFFFFFFFu;
 static uint32_t g_guest_bar_cell_card = 0xFFFFFFFFu;  // BUG-1857: rebuild AbilityBar when Guest cards arrive
@@ -814,6 +824,7 @@ void tribe_social_clear(bool hide_ui)
     g_gsoc_ui_outcome = 0;
     for (auto& e : g_hsoc_riv)
         e = HostSocialEdge{};
+    g_together_audio_counts.clear();
     g_guest_bar_tribe = nullptr;
     g_guest_bar_tool_mask = 0xFFFFFFFFu;
     g_guest_bar_cell_card = 0xFFFFFFFFu;
@@ -824,7 +835,8 @@ void tribe_social_clear(bool hide_ui)
         g_gsoc_ui_open = false;
 }
 LIFECYCLE_STATE("tribe.guest_social", lifecycle::kSession | lifecycle::kWorld, &g_guest_social_fix,
-                [] { tribe_social_clear(true); }, []() -> size_t { return g_gsoc.active ? 1 : 0; });
+                [] { tribe_social_clear(true); },
+                []() -> size_t { return (g_gsoc.active ? 1u : 0u) + g_together_audio_counts.size(); });
 
 struct ActiveSocialSession {
     uint8_t* ss = nullptr;
@@ -970,8 +982,8 @@ void* find_together_social_merge_target(void* target)
         target_tribe = F<void*>(target, kOwnerTribeOff);
     else if (game::noun_id(target) == kTribeNoun)
         target_tribe = target;
-    else if (game::noun_id(target) == kHutNoun && skg::readable((const uint8_t*)target + 0x164, 4))
-        target_tribe = F<void*>(target, 0x164);
+    else if (game::noun_id(target) == kHutNoun && skg::readable((const uint8_t*)target + 0x230, 4))
+        target_tribe = F<void*>(target, 0x230);
     if (!target_tribe || target_tribe == pt)
         return nullptr;
     std::vector<ActiveSocialSession> sessions;
@@ -999,13 +1011,6 @@ void* find_together_social_merge_target(void* target)
     }
     return nullptr;
 }
-
-struct SessionAudioCounts {
-    int horns = 0;
-    int maracas = 0;
-    int didg = 0;
-};
-static std::unordered_map<void*, SessionAudioCounts> g_together_audio_counts;
 
 void tribe_social_host_tick(double now)
 {
@@ -1038,10 +1043,10 @@ void tribe_social_host_tick(double now)
         // (state >= 4), re-emit updated EA Snd stem counts so the new instrument joins the mix immediately.
         std::unordered_set<void*> seen_ss;
         for (const auto& sess : sessions) {
-            if (!sess.ss || !skg::readable((const uint8_t*)sess.ss + 0x4C, 4))
+            if (!sess.ss || !skg::readable((const uint8_t*)sess.ss + 0x04, 4))
                 continue;
             seen_ss.insert(sess.ss);
-            int state = F<int>(sess.ss, 0x4C);
+            int state = F<int>(sess.ss, 0x04);
             if (state < 4)
                 continue;
             SessionAudioCounts cur{};

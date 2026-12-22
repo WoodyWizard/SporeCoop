@@ -11,6 +11,8 @@ Verifies C++ enum/table mappings in:
                                     (Creature combat/social types 0x1E..0x25 & +0x3C magnitude -> level 1..5)
   - mods/coop/adventure.cpp         (GA captain abilities: no 0x1D Scan / 0x3B Stone Axes; keep 0x31, 0x4B, 0x55)
   - mods/coop/history_logic.h       (.rdata 0x013F3DF0 SpaceArchetype_FromTraits comment)
+  - mods/coop/tribe_abilities.cpp   (cTribeHut::mpTribe +0x230 and SocialSession state +0x04, BUG-2004)
+  - data/symbols/march2017_dc04aee5.sym (cScenarioData::GetMarkerForObject = 0x00F3DB10, BUG-2004)
 
 Runs in two layers:
   1. Whenever a local Spore install is present (SPORE_DIR env var or repo parent dir containing
@@ -674,6 +676,44 @@ def check_history_comment(errors):
                 errors.append(f'history.cpp: invalidate_consequence_ability_cache() missing {tok}')
 
 
+def check_tribe_abilities_offsets(errors):
+    src = _read('tribe_abilities.cpp')
+    merge_body = _extract_func(src, r'void\*\s+find_together_social_merge_target')
+    if not merge_body:
+        errors.append('tribe_abilities.cpp: find_together_social_merge_target() not found')
+    else:
+        clean = _strip_comments(merge_body)
+        if re.search(r'\b0x164u?\b', clean):
+            errors.append('tribe_abilities.cpp: find_together_social_merge_target() still uses wrong cTribeHut::mpTribe offset 0x164 (must be 0x230)')
+        if not re.search(r'kHutNoun[^\n]*0x230', clean) or not re.search(r'F<void\*>\s*\(\s*target\s*,\s*0x230\s*\)', clean):
+            errors.append('tribe_abilities.cpp: find_together_social_merge_target() must read cTribeHut::mpTribe at 0x230 for kHutNoun')
+
+    tick_body = _extract_func(src, r'void\s+tribe_social_host_tick')
+    if not tick_body:
+        errors.append('tribe_abilities.cpp: tribe_social_host_tick() not found')
+    else:
+        clean = _strip_comments(tick_body)
+        if re.search(r'sess\.ss[^\n]*0x4[Cc]\b', clean):
+            errors.append('tribe_abilities.cpp: tribe_social_host_tick() still uses float timer offset 0x4C instead of SocialSession state offset 0x04')
+        if not re.search(r'skg::readable\s*\([^;\n]*sess\.ss\s*\+\s*(?:0x0?4|4)\b', clean):
+            errors.append('tribe_abilities.cpp: tribe_social_host_tick() must check skg::readable(sess.ss + 0x04, 4)')
+        if not re.search(r'F<int>\s*\(\s*sess\.ss\s*,\s*(?:0x0?4|4)\s*\)', clean):
+            errors.append('tribe_abilities.cpp: tribe_social_host_tick() must read SocialSession state via F<int>(sess.ss, 0x04)')
+
+
+def check_march2017_symbols(errors):
+    sym_path = os.path.join(ROOT, 'data', 'symbols', 'march2017_dc04aee5.sym')
+    with open(sym_path, 'r', encoding='utf-8') as f:
+        sym_src = f.read()
+    m = re.search(r'^Simulator::cScenarioData::GetMarkerForObject=(0x[0-9A-Fa-f]+)\b', sym_src, re.M)
+    if not m:
+        errors.append('march2017_dc04aee5.sym: Simulator::cScenarioData::GetMarkerForObject entry not found')
+    elif int(m.group(1), 16) != 0x00F3DB10:
+        errors.append(
+            f'march2017_dc04aee5.sym: Simulator::cScenarioData::GetMarkerForObject={m.group(1)}, expected 0x00F3DB10'
+        )
+
+
 def main():
     errors = []
     spore_dir = os.environ.get('SPORE_DIR') or os.path.dirname(ROOT)
@@ -687,6 +727,8 @@ def main():
     check_creature_starter_tier(errors)
     check_adventure_abilities(errors)
     check_history_comment(errors)
+    check_tribe_abilities_offsets(errors)
+    check_march2017_symbols(errors)
 
     mode = f'live Spore install ({spore_dir}) + pinned ground truth' if live_ok else 'pinned ground truth (CI mode)'
     if errors:
