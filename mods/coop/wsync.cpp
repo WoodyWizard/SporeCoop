@@ -16,6 +16,7 @@
 #include "civ_rivals.h"
 #include "creature_rivals.h"
 #include "designs.h"
+#include "drama.h"
 #include "fixes.h"
 #include "history.h"
 #include "own_world.h"
@@ -200,6 +201,61 @@ static bool r_tod(Table& out)
     out.push_back(e);
     return true;
 }
+// BUG-2023: smooth time-of-day slew along shortest quaternion arc (mod 1.0) after Host returns from Editor.
+static bool g_tod_had_sync = false;
+static bool g_tod_slew_active = false;
+static net::Quat g_tod_start_q{0.f, 0.f, 0.f, 1.f};
+static net::Quat g_tod_target_q{0.f, 0.f, 0.f, 1.f};
+static double g_tod_start_at = 0.0;
+constexpr double kTodSlewDuration = 2.5;
+
+static net::Quat norm_quat(net::Quat q)
+{
+    float n = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    if (!(n > 1e-6f))
+        return {0.f, 0.f, 0.f, 1.f};
+    return {q.x / n, q.y / n, q.z / n, q.w / n};
+}
+
+static net::Quat slerp_shortest(net::Quat a, net::Quat b, float t)
+{
+    a = norm_quat(a);
+    b = norm_quat(b);
+    float dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    if (dot < 0.f) {
+        b = {-b.x, -b.y, -b.z, -b.w};
+        dot = -dot;
+    }
+    if (dot > 0.9995f)
+        return norm_quat({a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t});
+    dot = std::clamp(dot, -1.f, 1.f);
+    float th = std::acos(dot);
+    float s = std::sin(th);
+    if (!(s > 1e-6f))
+        return b;
+    float wa = std::sin((1.f - t) * th) / s;
+    float wb = std::sin(t * th) / s;
+    return norm_quat({a.x * wa + b.x * wb, a.y * wa + b.y * wb, a.z * wa + b.z * wb, a.w * wa + b.w * wb});
+}
+
+static void tod_slew_tick(double now)
+{
+    if (!g_tod_slew_active)
+        return;
+    if (!sky(game::mode_id())) {
+        g_tod_slew_active = false;
+        return;
+    }
+    double elapsed = now - g_tod_start_at;
+    if (elapsed >= kTodSlewDuration || elapsed < 0.0) {
+        game::set_time_of_day(g_tod_target_q);
+        g_tod_slew_active = false;
+        return;
+    }
+    float t = (float)(elapsed / kTodSlewDuration);
+    game::set_time_of_day(slerp_shortest(g_tod_start_q, g_tod_target_q, t));
+}
+
 static int s_tod(const Table& want, bool apply)
 {
     net::Quat q;
@@ -209,12 +265,37 @@ static int s_tod(const Table& want, bool apply)
     float wx = bitsf(w.v[0]), wy = bitsf(w.v[1]), wz = bitsf(w.v[2]), ww = bitsf(w.v[3]);
     if (!std::isfinite(wx) || !std::isfinite(wy) || !std::isfinite(wz) || !std::isfinite(ww))
         return 0;
-    float dot = std::fabs(q.x * wx + q.y * wy + q.z * wz + q.w * ww);
-    // 1e-4: about 0.03 rad of the day (30 s of a 16 min day); the host's sends are 1 s apart
-    if (1.f - dot <= 1e-4f)
+    float wn = std::sqrt(wx * wx + wy * wy + wz * wz + ww * ww);
+    if (!(wn > 1e-6f))
         return 0;
-    if (apply)
-        game::set_time_of_day(net::Quat{wx, wy, wz, ww});
+    net::Quat wq{wx / wn, wy / wn, wz / wn, ww / wn};
+    q = norm_quat(q);
+    float dot = std::fabs(q.x * wq.x + q.y * wq.y + q.z * wq.z + q.w * wq.w);
+    // 1e-4: about 0.03 rad of the day (30 s of a 16 min day); the host's sends are 1 s apart
+    if (1.f - dot <= 1e-4f) {
+        if (apply) {
+            g_tod_had_sync = true;
+            g_tod_slew_active = false;
+        }
+        return 0;
+    }
+    if (apply) {
+        // Snap immediately on initial load or tiny drift; smoothly slew large jumps (e.g. after Host Editor) over 2.5 s.
+        if (!g_tod_had_sync || 1.f - dot <= 0.005f) {
+            game::set_time_of_day(wq);
+            g_tod_had_sync = true;
+            g_tod_slew_active = false;
+        } else {
+            float tdot = std::fabs(g_tod_target_q.x * wq.x + g_tod_target_q.y * wq.y +
+                                   g_tod_target_q.z * wq.z + g_tod_target_q.w * wq.w);
+            if (!g_tod_slew_active || 1.f - tdot > 1e-4f) {
+                g_tod_start_q = q;
+                g_tod_target_q = wq;
+                g_tod_start_at = H ? H->time_seconds() : 0.0;
+                g_tod_slew_active = true;
+            }
+        }
+    }
     return 1;
 }
 static std::string f_tod(const Entry& e) { return fmt_f(e, 4); }
@@ -964,6 +1045,22 @@ static bool r_nest(Table& out)
     out.push_back(e);
     return true;
 }
+static void clear_stale_mate_near(const net::Vec3& new_nest)
+{
+    void* mate = drama::mate();
+    if (!mate || game::is_dead(mate))
+        return;
+    float d = nest_dist(game::position(mate), new_nest);
+    if (d <= 40.f)
+        return;
+    if (R(mate, game::kFlagsOff + 4) && !IsBadWritePtr((uint8_t*)mate + game::kFlagsOff, 4)) {
+        // BUG-2023: clear bit 0x10 so cDramaManager::Update cleanly releases mpMate on the next frame and picks a local mate.
+        *(uint32_t*)((uint8_t*)mate + game::kFlagsOff) &= ~0x10u;
+        if (H)
+            H->log(M, SK_INFO, "wsync: cleared stale drama mate %.1f m from new nest (BUG-2023)", d);
+    }
+}
+
 constexpr float kSameNest = 30.f; // m: one nest (nests lie hundreds of metres apart)
 static double g_nest_pending_since = -1; // BUG-1748: promoted to file scope so session/world resets clear it
 static int s_nest(const Table& want, bool apply)
@@ -1025,10 +1122,31 @@ static int s_nest(const Table& want, bool apply)
     bool same_home = nest_dist(mine, host) < kSameNest;
     // the host migrates from the nest this game still lives in, or it lives in a nest this game never claimed
     bool behind = hst != 0 ? same_home : !same_home;
-    if (!behind || !target_nest(target) || nest_dist(target, mine) < kSameNest)
+    if (!behind)
         return 0;
-    if (hst == 0 && nest_dist(target, host) >= kSameNest)
-        return 0; // this game's next nest is not the host's: nothing to follow
+    bool has_target = target_nest(target) && nest_dist(target, mine) >= kSameNest;
+    if (hst == 0 && (!has_target || nest_dist(target, host) >= kSameNest)) {
+        // BUG-2023: when Host is settled at a different home nest and local target_nest disagrees (e.g. brain-level
+        // mismatch), join Host's actual nest directly via JoinNestHerd instead of aborting forever.
+        void* nestObj = game::find_object(0x52AA6122u, host, kSameNest);
+        void* nh = (nestObj && R(nestObj, 0x12C)) ? F<void*>(nestObj, 0x128) : nullptr;
+        if (!nh || nh == game::avatar_herd() || !game::herd_of(av))
+            return 0;
+        if (!apply)
+            return 1;
+        uintptr_t join = S("SporeCoop::CreatureGame_JoinNestHerd");
+        if (!join)
+            return 0;
+        skg::cdecl_call<bool>(join, nestObj);
+        clear_stale_mate_near(host);
+        g_mig_started++;
+        H->log(M, SK_INFO,
+               "wsync: directly joined host home nest at (%.0f %.0f %.0f) to recover mismatched migration (BUG-2023)",
+               host.x, host.y, host.z);
+        return 1;
+    }
+    if (!has_target)
+        return 0;
     if (!apply)
         return 1;
     uintptr_t set = S("SporeCoop::Player_SetProperty");
@@ -1664,6 +1782,8 @@ static void reset_world_state()
     g_goal_target = {};
     g_gone_mission = nullptr;
     g_nest_pending_since = -1;
+    g_tod_had_sync = false;
+    g_tod_slew_active = false;
     for (auto& g : g_guest)
         g = GuestRow{};
     for (auto& h : g_host)
@@ -1823,8 +1943,10 @@ void tick(double now)
         return;
     if (C.sess->role() == net::Role::Host)
         host_tick(now);
-    else if (C.sess->role() == net::Role::Client)
+    else if (C.sess->role() == net::Role::Client) {
+        tod_slew_tick(now);
         guest_tick(now);
+    }
 }
 
 void on_message(uint8_t type, uint8_t from, net::Reader& rd)

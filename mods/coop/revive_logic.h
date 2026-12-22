@@ -36,8 +36,8 @@ constexpr size_t kMaxPlayers = 4;   // net::kMaxPlayers
 constexpr double kWindowS = 60.0;   // how long a downed player waits for a partner (PR #214: a minute)
 constexpr float kReachM = 6.f;      // a reviving partner's distance
 constexpr double kHoldS = 1.5;      // how long the partner stays that close
-constexpr float kUpHealth = 0.4f;   // a revived creature gets up with 40 % of its maximum health
-constexpr double kProtectS = 2.0;   // after a revive: no hit for this long (the attacker is usually still there)
+constexpr float kUpHealth = 0.55f;  // BUG-2026: revived creature gets up with 55 % of maximum health
+constexpr double kProtectS = 4.5;   // BUG-2026: post-revive invulnerability window (attacker is usually still there)
 constexpr double kCooldownS = 90.0; // BUG-1632 / GD-07 (BUG-1808): > kWindowS so alternating 2p revive+rescue loops cannot cycle
 constexpr float kRescuePartnerMaxM = 60.f; // GD-26 (BUG-1808): require a standing partner within 60 m to enter downed state
 constexpr float kPoolPriceCap = 25.f;      // GD-26 (BUG-1808): cap shared-pool death DNA fee to min(10% of pool, 25 DNA)
@@ -102,6 +102,21 @@ inline void bump_survival_cd_on_pack_rescue(double& revive_cd_until, double now,
 inline bool partner_in_rescue_range(float dist_m)
 {
     return std::isfinite(dist_m) && dist_m >= 0.f && dist_m <= kRescuePartnerMaxM;
+}
+// BUG-2026: Real rescue readiness for F9 HUD status (matches revive::down_now 60 m and editor checks).
+enum class RescueReadiness : uint8_t { Off = 0, Cooldown = 1, Ready = 2, PartnerInEditor = 3, PartnerTooFar = 4 };
+inline RescueReadiness rescue_readiness(bool rescue_on, int cooldown_s, bool has_partner, float nearest_dist_m,
+                                        bool partner_in_editor)
+{
+    if (!rescue_on)
+        return RescueReadiness::Off;
+    if (cooldown_s > 0)
+        return RescueReadiness::Cooldown;
+    if (has_partner && partner_in_rescue_range(nearest_dist_m))
+        return RescueReadiness::Ready;
+    if (partner_in_editor)
+        return RescueReadiness::PartnerInEditor;
+    return RescueReadiness::PartnerTooFar;
 }
 // GD-25 (BUG-1808): pack_heal requires >= delay_s out of combat since last real damage.
 inline bool regen_allowed_out_of_combat(double now, double last_hurt_at, double delay_s = 5.0)

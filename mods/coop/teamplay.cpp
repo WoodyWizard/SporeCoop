@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <map>
 
+#include "cocoon.h"
 #include "creature_rivals.h"
 #include "fixes.h"
 #include "game.h"
@@ -12,8 +13,13 @@
 #include "lifecycle.h"
 #include "net/interp.h"
 #include "revive.h"
+#include "revive_logic.h"
 #include "settings.h"
 #include "trace.h"
+
+namespace coop_core {
+char host_out_of_stage();
+}
 
 namespace teamplay {
 
@@ -230,6 +236,17 @@ std::string status()
     void* av = game::avatar();
     float d = 0;
     std::string p = av ? nearest_partner(av, kRescueDist, &d) : std::string();
+    float any_d = 1e9f;
+    std::string any_p = av ? nearest_partner(av, 1e9f, &any_d) : std::string();
+    bool partner_in_ed = (coop_core::host_out_of_stage() == 'e');
+    if (!partner_in_ed) {
+        for (uint8_t id = 0; id < 8; ++id) {
+            if (cocoon::active(id)) {
+                partner_in_ed = true;
+                break;
+            }
+        }
+    }
     double now = H->time_seconds();
     char b[320];
     int cd = (int)(kRescueCooldown - (now - g_last_rescue));
@@ -237,8 +254,25 @@ std::string status()
     const bool rescue_on = settings::on(settings::kPackRescue);
     std::string who_s = p.empty() ? std::string(i18n::tr("alone"))
                                   : (p + ((heal_on && d <= kRegenDist) ? i18n::tr(" close (regen)") : i18n::tr(" near")));
-    std::string rsc_s = !rescue_on ? std::string(i18n::tr("off"))
-                                   : (cd > 0 ? (std::to_string(cd) + i18n::tr("s")) : std::string(i18n::tr("ready")));
+    // BUG-2026: report actual rescue readiness (partner range <= 60 m and not in editor) instead of always saying "ready".
+    std::string rsc_s;
+    switch (revive::rescue_readiness(rescue_on, cd, !any_p.empty(), any_d, partner_in_ed)) {
+    case revive::RescueReadiness::Off:
+        rsc_s = i18n::tr("off");
+        break;
+    case revive::RescueReadiness::Cooldown:
+        rsc_s = std::to_string(cd) + i18n::tr("s");
+        break;
+    case revive::RescueReadiness::Ready:
+        rsc_s = i18n::tr("ready");
+        break;
+    case revive::RescueReadiness::PartnerInEditor:
+        rsc_s = i18n::tr("partner in editor");
+        break;
+    case revive::RescueReadiness::PartnerTooFar:
+        rsc_s = i18n::tr("partner too far");
+        break;
+    }
     snprintf(b, sizeof b,
              i18n::tr("Pack: %s  |  rescue %s  |  joint hits %u, rescues %u  |  hits host %u, partners %u"),
              who_s.c_str(), rsc_s.c_str(), g_joint_hits, g_rescues, g_hits_host, g_hits_partners);

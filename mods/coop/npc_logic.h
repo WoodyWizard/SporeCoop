@@ -219,4 +219,53 @@ inline int pick_best_nest_herd_index(const NestHerdCand* cands, size_t n, const 
     return best;
 }
 
+// BUG-2022: Wild NPC cocooned / hidden state (visible byte +0x135 == 0 or hidden bit +0xB58 & 0x800).
+// Carried in bit 7 of NpcState::flags / NpcSpawn::flags (older guests safely ignore unknown flag bits).
+constexpr uint8_t kNpcFlagCocoon = 0x80u;
+
+inline bool is_wild_cocooned(bool dead, uint8_t visible_byte, uint32_t creature_flags)
+{
+    return !dead && (visible_byte == 0 || (creature_flags & 0x800u) != 0);
+}
+
+inline bool allow_damage_to_npc(bool dead, uint8_t visible_byte, uint32_t creature_flags)
+{
+    return !is_wild_cocooned(dead, visible_byte, creature_flags);
+}
+
+inline bool proxy_should_hide_cocoon(bool killed, uint8_t state_flags)
+{
+    return !killed && !(state_flags & 1u) && (state_flags & kNpcFlagCocoon) != 0;
+}
+
+// BUG-2024: Away-play packmate death detection (only confirmed dead while listed, never culled by distance),
+// brief puppet hiccup grace in ai_target, and walk-pull / teleport tether thresholds.
+constexpr double kPackHiccupGraceS = 2.0;
+constexpr float kPackWalkPullM = 30.f;
+constexpr float kPackTeleportM = 90.f;
+
+inline bool away_packmate_confirmed_dead(bool listed, bool is_dead, float health)
+{
+    return listed && (is_dead || !std::isfinite(health) || health <= 0.f);
+}
+
+inline bool pack_should_freeze_missing_owner(double now, double last_live_at)
+{
+    return !std::isfinite(now) || !std::isfinite(last_live_at) || last_live_at <= 0.0 ||
+           (now - last_live_at) >= kPackHiccupGraceS;
+}
+
+enum class PackTether : uint8_t { None = 0, WalkPull = 1, Teleport = 2 };
+
+inline PackTether pack_tether_action(float dist_m)
+{
+    if (!std::isfinite(dist_m) || dist_m < 0.f)
+        return PackTether::None;
+    if (dist_m > kPackTeleportM)
+        return PackTether::Teleport;
+    if (dist_m > kPackWalkPullM)
+        return PackTether::WalkPull;
+    return PackTether::None;
+}
+
 } // namespace npc_logic

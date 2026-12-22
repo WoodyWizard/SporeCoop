@@ -1274,24 +1274,34 @@ static int relation_to(void* c)
 static int rounds_needed(void* npc_c);
 
 struct MeterTask {
-    int op; // 0 open, 1 bar, 2 win, 3 close
+    int op; // 0 open, 1 bar, 2 win, 3 close, 4 anim step (BUG-2026)
     int npc;
     float frac;
     int rounds;
     bool post_win_msg = true; // BUG-1712 (CRE-16): false on pack recruitment (CreatureSocialMode == 4 skips 0x60B4123)
 };
 static std::vector<MeterTask> g_meter_tasks;
+// BUG-2026: smooth linear fill animation for social meter segments (~0.9 s) before calling a_MeterEndStep.
+struct MeterAnim {
+    bool active = false;
+    bool finish_on_done = false;
+    int npc = -1;
+    double start_at = 0.0;
+    double duration = social_logic::kMeterFillS;
+};
+static MeterAnim g_meter_anim;
 // BUG-1841: effective open NPC after all pending g_meter_tasks execute
 static int meter_target_npc() { return social_logic::meter_effective_npc(g_meter_npc, g_meter_tasks); }
 // BUG-1055: meter steps of an ended session are not shown after it; the close (op 3, BUG-0808) stays queued
 SESSION_STATE("social.meter_tasks", nullptr, [] {
     g_meter_tasks.erase(std::remove_if(g_meter_tasks.begin(), g_meter_tasks.end(), [](const MeterTask& t) { return t.op != 3; }),
                         g_meter_tasks.end());
+    g_meter_anim = MeterAnim{};
 }, []() -> size_t {
     size_t n = 0;
     for (auto& t : g_meter_tasks)
         n += t.op != 3;
-    return n;
+    return n + (g_meter_anim.active ? 1u : 0u);
 });
 
 // BUG-1058: meter_tick marked the meter open for the engaged animal when it queued the open; a task that found no meter
@@ -1337,18 +1347,43 @@ static void meter_clear_bar_cache(void* m)
     }
 }
 
-static void meter_push_arc(void* m, float target_frac)
+static void meter_finish_active_anim(void* m)
+{
+    if (!g_meter_anim.active || !m) {
+        g_meter_anim = MeterAnim{};
+        return;
+    }
+    for (int bar = 0; bar < 2; bar++) {
+        if (a_MeterBar)
+            thiscall<void>(a_MeterBar, m, bar, 1.0f);
+        if (a_MeterEndStep)
+            thiscall<void>(a_MeterEndStep, m, bar);
+    }
+    g_meter_anim = MeterAnim{};
+}
+
+static void meter_push_arc(void* m, float target_frac, bool instant = false, bool finish_on_done = false)
 {
     float clamped = std::clamp(target_frac, 0.0f, 1.0f);
     if (g_meter_arc_fix && a_MeterAddSeg) {
+        meter_finish_active_anim(m);
         float bar_delta = social_logic::meter_bar_delta(g_social_sync_fix, g_meter_drawn_frac, clamped);
         if (bar_delta > 0.0f) {
-            for (int bar = 0; bar < 2; bar++) {
-                thiscall<void>(a_MeterAddSeg, m, bar, 1, 0.0f, 0.0f, bar_delta, 0xFF7BCC76u, 1);
-                if (a_MeterBar)
-                    thiscall<void>(a_MeterBar, m, bar, 1.0f);
-                if (a_MeterEndStep)
-                    thiscall<void>(a_MeterEndStep, m, bar);
+            if (!instant && a_MeterBar && a_MeterEndStep) {
+                for (int bar = 0; bar < 2; bar++) {
+                    thiscall<void>(a_MeterAddSeg, m, bar, 1, 0.0f, 0.0f, bar_delta, 0xFF7BCC76u, 1);
+                    thiscall<void>(a_MeterBar, m, bar, 0.0f);
+                }
+                g_meter_anim = {true, finish_on_done, g_meter_npc, H->time_seconds(),
+                                finish_on_done ? 0.6 : social_logic::kMeterFillS};
+            } else {
+                for (int bar = 0; bar < 2; bar++) {
+                    thiscall<void>(a_MeterAddSeg, m, bar, 1, 0.0f, 0.0f, bar_delta, 0xFF7BCC76u, 1);
+                    if (a_MeterBar)
+                        thiscall<void>(a_MeterBar, m, bar, 1.0f);
+                    if (a_MeterEndStep)
+                        thiscall<void>(a_MeterEndStep, m, bar);
+                }
             }
             g_meter_drawn_frac = clamped;
             g_meter_segs++;
@@ -1379,6 +1414,7 @@ static void meter_run(void*) // outside the frame: the meter is UI
         if (!m || !a_MeterVisible)
             break;
         if (t.op == 0 && px && a_MeterReset && a_MeterRounds && a_MeterFace) {
+            g_meter_anim = MeterAnim{};
             thiscall<void>(a_MeterReset, m);
             thiscall<void>(a_MeterVisible, m, 0);
             thiscall<void>(a_MeterRounds, m, t.rounds);
@@ -1390,21 +1426,34 @@ static void meter_run(void*) // outside the frame: the meter is UI
             g_meter_won_at = -1;
             g_meter_opened++;
         } else if (t.op == 1 && t.npc == g_meter_npc && (a_MeterBar || a_MeterAddSeg)) {
-            meter_push_arc(m, t.frac);
+            meter_push_arc(m, t.frac, false, false);
             g_meter_frac = t.frac;
             g_meter_bars++;
         } else if (t.op == 2 && t.npc == g_meter_npc) {
             g_meter_vis_at_win = meter_visible(m);
             g_meter_won_at = g_meter_sample_at = H->time_seconds();
             g_meter_vis_after_win = -1;
-            meter_push_arc(m, 1.0f);
+            bool defer_finish = false;
+            if (g_meter_hold_fix && g_meter_anim.active && g_meter_anim.npc == g_meter_npc &&
+                g_meter_drawn_frac >= 0.999f) {
+                // BUG-2026: final round segment is already smoothly animating; defer Finish/Face until it reaches 1.0.
+                g_meter_anim.finish_on_done = true;
+                defer_finish = true;
+            } else if (g_meter_hold_fix) {
+                meter_push_arc(m, 1.0f, false, true);
+                defer_finish = g_meter_anim.active;
+            } else {
+                meter_push_arc(m, 1.0f, true, false);
+            }
             g_meter_frac = 1;
-            if (a_MeterFinish)
-                thiscall<void>(a_MeterFinish, m);
-            if (px && a_MeterFace)
-                thiscall<void>(a_MeterFace, m, relation_to(px));
-            meter_clear_bar_cache(m);
-            meter_redraw_bars(m);
+            if (!defer_finish) {
+                if (a_MeterFinish)
+                    thiscall<void>(a_MeterFinish, m);
+                if (px && a_MeterFace)
+                    thiscall<void>(a_MeterFace, m, relation_to(px));
+                meter_clear_bar_cache(m);
+                meter_redraw_bars(m);
+            }
             // the win's message, as CreatureSocialSuccess posts it ({avatar, the creature, 0}): the
             // handler rolls the species' part reward (coop.cpp h_StageMsg gives a proxy a blank +0xE84).
             // BUG-1712 (CRE-16): skip 0x60B4123 on pack recruitment (CreatureSocialMode == 4) to match native 0x00D9BCA3.
@@ -1416,12 +1465,35 @@ static void meter_run(void*) // outside the frame: the meter is UI
                     g_win_msgs++;
                 }
         } else if (t.op == 3) {
+            g_meter_anim = MeterAnim{};
             thiscall<void>(a_MeterVisible, m, 0);
             if (g_meter_npc == t.npc)
                 g_meter_npc = -1;
             g_meter_drawn_frac = 0;
             g_meter_won_at = -1;
             g_meter_closed++;
+        } else if (t.op == 4 && g_meter_anim.active && t.npc == g_meter_npc) {
+            float prog = std::clamp(t.frac, 0.0f, 1.0f);
+            for (int bar = 0; bar < 2; bar++) {
+                if (a_MeterBar)
+                    thiscall<void>(a_MeterBar, m, bar, prog);
+            }
+            if (prog >= 1.0f) {
+                for (int bar = 0; bar < 2; bar++) {
+                    if (a_MeterEndStep)
+                        thiscall<void>(a_MeterEndStep, m, bar);
+                }
+                bool do_finish = g_meter_anim.finish_on_done;
+                g_meter_anim = MeterAnim{};
+                if (do_finish) {
+                    if (a_MeterFinish)
+                        thiscall<void>(a_MeterFinish, m);
+                    if (px && a_MeterFace)
+                        thiscall<void>(a_MeterFace, m, relation_to(px));
+                }
+            }
+            meter_clear_bar_cache(m);
+            meter_redraw_bars(m);
         }
     }
 }
@@ -1446,6 +1518,7 @@ static void reset_meter_for_new_engage(int id)
         g_meter_won_at = -1;
         g_meter_frac = 0.f;
         g_meter_drawn_frac = 0.f;
+        g_meter_anim = MeterAnim{};
         g_meter_force_reset = true;
     }
 }
@@ -1454,6 +1527,17 @@ static void reset_meter_for_new_engage(int id)
 static void meter_tick()
 {
     const double now = H->time_seconds();
+    if (g_meter_anim.active && g_meter_npc >= 0 && g_meter_anim.npc == g_meter_npc) {
+        float prog = social_logic::meter_anim_t(now, g_meter_anim.start_at, g_meter_anim.duration);
+        bool has_step = false;
+        for (const auto& t : g_meter_tasks)
+            if (t.op == 4 && t.npc == g_meter_npc) {
+                has_step = true;
+                break;
+            }
+        if (!has_step)
+            meter_task(4, g_meter_npc, prog);
+    }
     if (g_meter_sample_at >= 0 && now - g_meter_sample_at >= kWinSample) {
         if (void* m = meter_ui()) // (tests, BUG-1515: the game's own byte, either switch)
             g_meter_vis_after_win = meter_visible(m);
@@ -1931,9 +2015,12 @@ static bool is_recruit_candidate(void* c, uint8_t from)
             pup = nullptr; // BUG-1674
         int rel = (mgr && a_RelGet && av) ? thiscall<int>(a_RelGet, mgr, (uint8_t*)c + game::kSpeciesKeyOff, c, av) : 0;
         void* av_herd = game::avatar_herd();
+        // BUG-2025: allow Together Own-Species Guests to recruit non-player adult nestmates from the shared home nest.
+        bool target_is_adult = !skg::readable(c, 0xB38) || field<int>(c, 0xB34) != 0;
+        bool target_is_player = (c == av) || game::is_puppet(c);
         allied_or_kin = social_logic::together_guest_can_recruit_target(
             same_species_key(av, pup), av_herd && game::herd_of(c) == av_herd, same_species_key(c, av),
-            same_species_key(c, pup), rel);
+            same_species_key(c, pup), rel, target_is_adult, target_is_player);
     }
     return social_logic::can_recruit(g_guest_recruit_fix, allied_or_kin, game::pack_member(c),
                                      npc::pack_count_of(from), guest_pack_cap_of(from)) ==
@@ -2123,19 +2210,27 @@ static net::Quat facing_quat(const net::Vec3& at, const net::Vec3& to, const net
     return {(m02 + m20) / s, (m12 + m21) / s, 0.25f * s, (m10 - m01) / s};
 }
 
-// BUG-1561: host-side pack social bonus for guest `from` performing social kind `key` (native Spore adds
-// pack members' matching social abilities at a fraction; capped cleanly so pack members help without trivializing).
-static float guest_pack_bonus(uint8_t from, uint32_t key)
+// BUG-1561 / BUG-2024: host-side pack social bonus for guest `from` performing social kind `key`
+// (iterates all live Guest packmates including g_pack_rebind & g_flock_members within 28 m, 0.55x per ally, cap 10).
+static float guest_pack_bonus(uint8_t from, void* pup, void* target_c, uint32_t key)
 {
     if (!g_guest_befriend_fix || key < 1 || key > 4)
         return 0.f;
+    const bool have_p = pup && game::creature_listed(pup);
+    const bool have_t = target_c && game::creature_listed(target_c);
+    const net::Vec3 ppos = have_p ? game::position(pup) : net::Vec3{};
+    const net::Vec3 tpos = have_t ? game::position(target_c) : net::Vec3{};
     float bonus = 0.f;
-    for (auto& [nid, owner] : npc::pack_owners_snapshot()) {
-        if (owner != from)
+    for (void* mc : npc::guest_pack_creatures(from)) {
+        if (!mc || mc == target_c || !game::creature_listed(mc) || game::is_dead(mc))
             continue;
-        void* mc = npc::host_npc(nid);
-        if (!mc || game::is_dead(mc))
-            continue;
+        if (have_p || have_t) {
+            net::Vec3 mpos = game::position(mc);
+            bool near_p = have_p && net::dist(mpos, ppos) <= 28.f;
+            bool near_t = have_t && net::dist(mpos, tpos) <= 28.f;
+            if (!near_p && !near_t)
+                continue;
+        }
         int n = ability_count(mc);
         float best = 0.f;
         for (int i = 0; i < n && i < 64; i++) {
@@ -2144,9 +2239,9 @@ static float guest_pack_bonus(uint8_t from, uint32_t key)
                 best = std::max(best, std::max(1.f, field<float>(a, 0x3C)));
         }
         if (best > 0.f)
-            bonus += 0.25f * best;
+            bonus += 0.55f * best;
     }
-    return std::min(bonus, 5.f);
+    return std::min(bonus, 10.f);
 }
 
 static bool creature_has_native_social_session(void* c)
@@ -2228,8 +2323,8 @@ static void host_pre_engage(uint8_t from, uint16_t id, int pack_limit = -1)
     }
 }
 
-// BUG-1861: echo Guest's social ability onto Guest's packmates (within 20 m) on Host so packmates
-// visibly sing/dance/charm/pose alongside Guest during social games.
+// BUG-1861 / BUG-2024: echo Guest's social ability onto Guest's packmates (within 28 m) on Host so packmates
+// visibly sing/dance/charm/pose alongside Guest during all social rounds (topping up cooldowns first).
 static void echo_guest_pack_social(uint8_t from, void* pup, void* target_c, uint32_t ability_type, uint32_t social_key)
 {
     if (!is_host() || from == 0 || !pup || !target_c || !a_PlayAbility)
@@ -2240,7 +2335,7 @@ static void echo_guest_pack_social(uint8_t from, void* pup, void* target_c, uint
         if (!mc || mc == target_c || !game::creature_listed(mc) || game::is_dead(mc))
             continue;
         net::Vec3 mpos = game::position(mc);
-        if (net::dist(mpos, ppos) > 20.f && net::dist(mpos, tpos) > 20.f)
+        if (net::dist(mpos, ppos) > 28.f && net::dist(mpos, tpos) > 28.f)
             continue;
         int best = -1;
         float best_pts = -1.f;
@@ -2264,6 +2359,7 @@ static void echo_guest_pack_social(uint8_t from, void* pup, void* target_c, uint
             // Face the social target and echo the ability directly without setting combat mpTarget (+0xE7C),
             // which would otherwise trigger packmate attack BT nodes against the social target.
             game::set_orientation(mc, facing_quat(mpos, tpos, game::orientation(mc)));
+            top_up_social_cooldowns(mc); // BUG-2024: keep packmate social abilities off cooldown in rounds 2-4
             play_ability(mc, best);
         }
     }
@@ -2504,8 +2600,9 @@ static void host_prompt_tick(double now)
         bool open = g.idx >= 0 && !g.answered;
         if (open && now - g.prompt_at > kPromptWait) { // not answered in time: the prompt is lost
             g.answered = true;
-            g.next_at = now;
-            g.next_max_at = now;
+            // BUG-2026: enforce >= 0.8 s inter-round breathing room after timeout so the next prompt never overlaps.
+            g.next_at = now + social_logic::kPromptTimeoutGapS;
+            g.next_max_at = g.next_at;
             g.wait_pup_idle = false;
             open = false;
         }
@@ -2623,12 +2720,19 @@ static void host_act(uint8_t from, uint16_t id, uint32_t type, uint32_t guest_ke
             pts = std::clamp(guest_pts, 1.f, 5.f);
             g_guest_pts_used++;
         }
-        // BUG-1861: echo Guest's matching social ability onto Guest's packmates within 20 m on Host
+        // BUG-1861 / BUG-2024: echo Guest's matching social ability onto Guest's packmates within 28 m on Host
         echo_guest_pack_social(from, pup, c, type, key);
         bool match = key == p.key;
         if (match && g_guest_befriend_fix)
-            pts += guest_pack_bonus(from, key);
-        g.score += match ? pts : 0.1f * pts; // 0xD9B070: another ability gives 0.1 (0x1582F1C) of its points
+            pts += guest_pack_bonus(from, pup, c, key);
+        // BUG-2026: cap single-round score progress before the minimum required rounds (so e.g. a Lv3 player
+        // cannot one-shot a 2-round social on round 1/2, while still winning cleanly on round 2/2).
+        float prefix_points = 0.f;
+        for (int i = 0; i <= g.idx && i < (int)g.prompts.size(); i++)
+            prefix_points += g.prompts[i].points;
+        bool won = false;
+        g.score = social_logic::apply_social_round_score(
+            g.score, match ? pts : 0.1f * pts, g.needed, prefix_points, g.idx, (int)g.prompts.size(), won);
         g.answered = true;
         // BUG-1842: wait until puppet finishes its social ability ([pup+0xE8C] == -1), bounded in [1.2, 2.6] s
         // (or 2.2 s when anim state is unreadable / puppet did not play the ability), so Sing's cooldown & anim lock finish.
@@ -2650,7 +2754,6 @@ static void host_act(uint8_t from, uint16_t id, uint32_t type, uint32_t guest_ke
         g_answers++;
         if (!match)
             g_answers_wrong++;
-        const bool won = (g.score + 1e-3f >= g.needed);
         uint8_t done_b = 0, needed_b = 1;
         // BUG-1712 (CRE-28): proportionally scale Alpha meter progress when needed > 255
         social_logic::encode_progress_bytes(g.score, g.needed, won, done_b, needed_b);

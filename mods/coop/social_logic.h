@@ -415,15 +415,56 @@ inline bool keep_idle_guest_packmate(bool recruit_fix, bool in_creature, bool re
     return recruit_fix && in_creature && ref_alive && !dead && guest_owned && !at_origin;
 }
 
-// BUG-1845: In Together mode, a Guest playing a different species from Host must not recruit Host's own
-// avatar_herd / species family members (even though GetRelationship returns 6 for Host's own species).
+// BUG-2025 (updating BUG-1845): In Together mode, Host and Own-Species Guests share the single home nest
+// (avatar_herd). Allow Guests in Together (including Own-Species) to recruit non-player adult nestmates from
+// the shared home nest when they have free pack slots, while blocking babies and player avatars (and keeping
+// non-recruit befriend-for-DNA blocked via is_host_family_blocked).
 inline bool together_guest_can_recruit_target(bool guest_same_species_as_host, bool target_is_host_herd,
                                               bool target_is_host_species, bool target_is_guest_species,
-                                              int target_rel)
+                                              int target_rel, bool target_is_adult = true,
+                                              bool target_is_player = false)
 {
-    if (!guest_same_species_as_host && (target_is_host_herd || target_is_host_species))
+    if (target_is_player)
         return false;
+    if (target_is_host_herd || target_is_host_species)
+        return target_is_adult;
     return (target_rel == 6) || (guest_same_species_as_host && target_is_host_species) || target_is_guest_species;
+}
+
+// BUG-2026: Require at least max(2, n - 1) answered prompts on multi-round socials (n >= 2) so a high-level
+// player cannot one-shot a 2-round social on round 1/2, while never penalizing same-level players.
+constexpr double kMeterFillS = 0.9;
+constexpr double kPromptTimeoutGapS = 0.8;
+
+inline int min_social_rounds_to_win(int total_rounds)
+{
+    return total_rounds <= 1 ? 1 : std::max(2, total_rounds - 1);
+}
+
+inline float apply_social_round_score(float prev_score, float gain, float needed, float prefix_points,
+                                      int round_idx, int total_rounds, bool& out_won)
+{
+    float next = prev_score + gain;
+    const int min_r = min_social_rounds_to_win(total_rounds);
+    if (total_rounds >= 2 && (round_idx + 1) < min_r && needed > 0.f) {
+        const float frac_cap = needed * (static_cast<float>(round_idx + 1) / static_cast<float>(min_r));
+        const float safe_cap = std::max(prefix_points, frac_cap);
+        const float hard_ceiling = std::max(0.f, needed - 0.1f);
+        const float cap = std::min(safe_cap, hard_ceiling);
+        if (next > cap)
+            next = cap;
+        out_won = false;
+        return next;
+    }
+    out_won = (next + 1e-3f >= needed);
+    return next;
+}
+
+inline float meter_anim_t(double now, double start_at, double duration = kMeterFillS)
+{
+    if (!std::isfinite(now) || !std::isfinite(start_at) || !std::isfinite(duration) || duration <= 0.0)
+        return 1.0f;
+    return static_cast<float>(std::clamp((now - start_at) / duration, 0.0, 1.0));
 }
 
 } // namespace social_logic

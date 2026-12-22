@@ -1699,7 +1699,26 @@ static void host_assign_nests(bool force_reassign = false)
         if (!herd || herd == ah)
             continue;
         void* gsp = creations::player_species(pid);
-        if (gsp && game::herd_species(herd) != gsp) {
+        // BUG-2025: inspect EVERY live member in herd+0x40..+0x44 against gsp (not only herd+0xA4 != gsp)
+        // so neutral wild species cannot linger or mutate inside Guest's healing nest.
+        bool need_swap = (gsp != nullptr) && (game::herd_species(herd) != gsp);
+        if (gsp && !need_swap && readable(herd, 0x48)) {
+            void** mb = field<void**>(herd, 0x40);
+            void** me = field<void**>(herd, 0x44);
+            if (mb && me > mb && me - mb <= 64 && readable(mb, (size_t)((uint8_t*)me - (uint8_t*)mb))) {
+                void* av = game::avatar();
+                for (void** it = mb; it < me; ++it) {
+                    void* m = *it;
+                    if (!m || m == av || game::is_puppet(m) || !game::creature_listed(m) || game::is_dead(m))
+                        continue;
+                    if (game::species_profile(m) != gsp) {
+                        need_swap = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (need_swap) {
             swap_herd_species(herd, gsp, pid);
             changed = true;
         } else if (gsp && g_nests[pid].species_key[0] == g_nests[pid].orig_species_inst) {
@@ -1727,9 +1746,9 @@ static void host_assign_nests(bool force_reassign = false)
                 field<uint8_t>(ns, 0x120) = 0;
             if (field<int32_t>(herd, 0xF4) < 3)
                 field<int32_t>(herd, 0xF4) = 3;
-            void* eff_sp = gsp ? gsp : game::herd_species(herd);
-            if (eff_sp)
-                ensure_herd_populated(herd, eff_sp, pid);
+            // BUG-2025: skip ensure_herd_populated while creations::player_species(pid) == nullptr so wild species never spawn in Guest's home nest.
+            if (gsp)
+                ensure_herd_populated(herd, gsp, pid);
         }
     }
 

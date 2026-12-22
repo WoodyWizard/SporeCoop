@@ -173,6 +173,33 @@ static double g_pending_migrate_dna_until = 0.0;
 static double g_migrate_rx_at = -100.0;
 static std::set<uint32_t> g_migrated_herd_serials;
 static uint32_t g_migrate_dna_grants = 0;
+// BUG-2023: stash kKindMigrate if received outside Creature Stage or before the target nest streams in, and retry in tick().
+struct PendingMigrate {
+    bool active = false;
+    uint8_t from = 0;
+    net::Vec3 pos{};
+    float dna = 0.f;
+    double at = 0.0;
+    double next_try = 0.0;
+};
+static PendingMigrate g_pending_migrate;
+
+static void clear_stale_mate_near(const net::Vec3& new_nest)
+{
+    void* mate = drama::mate();
+    if (!mate || game::is_dead(mate))
+        return;
+    float d = net::dist(game::position(mate), new_nest);
+    if (d <= 40.f)
+        return;
+    if (skg::readable(mate, game::kFlagsOff + 4) && !IsBadWritePtr((uint8_t*)mate + game::kFlagsOff, 4)) {
+        // BUG-2023: clear bit 0x10 so cDramaManager::Update releases stale mpMate next frame and selects one at the new nest.
+        *(uint32_t*)((uint8_t*)mate + game::kFlagsOff) &= ~0x10u;
+        if (H && M)
+            H->log(M, SK_INFO, "nest: cleared stale drama mate %.1f m from new nest (BUG-2023)", d);
+    }
+}
+
 bool in_relayed_migrate() { return g_in_join_nest; }
 bool in_local_migrate() { return g_in_local_migrate; }
 bool consume_migrate_dna(float delta)
@@ -285,15 +312,17 @@ static bool SK_CDECL h_JoinNestHerd(void* nestObj)
         g_pending_migrate_dna = dna_awarded;
         g_pending_migrate_dna_until = H->time_seconds() + 45.0;
     }
-    if (ok && !g_in_join_nest && nestObj && game::in_creature_stage() && !creature_rivals::active() &&
-        (is_host() || is_guest())) {
+    if (ok && !g_in_join_nest && nestObj && game::in_creature_stage()) {
         net::Vec3 pos{};
         if (game::object_position(nestObj, pos)) {
-            send_migrate(pos, -1, dna_awarded);
-            if (H && M)
-                H->log(M, SK_INFO,
-                       "nest: Together nest migration at (%.1f %.1f %.1f) synced (dna=%.0f, BUG-1659/BUG-1847)",
-                       pos.x, pos.y, pos.z, dna_awarded);
+            clear_stale_mate_near(pos);
+            if (!creature_rivals::active() && (is_host() || is_guest())) {
+                send_migrate(pos, -1, dna_awarded);
+                if (H && M)
+                    H->log(M, SK_INFO,
+                           "nest: Together nest migration at (%.1f %.1f %.1f) synced (dna=%.0f, BUG-1659/BUG-1847)",
+                           pos.x, pos.y, pos.z, dna_awarded);
+            }
         }
     }
     return ok;
@@ -1042,10 +1071,102 @@ static void ground_tick(double now)
         it = now - it->second.seen > 10.0 ? g_still.erase(it) : std::next(it);
 }
 
+static bool apply_migrate(uint8_t from, const net::Vec3& pos, float dna_awarded, double now, bool from_pending)
+{
+    if (creature_rivals::active() || !o_JoinNestHerd)
+        return true;
+    if (!game::in_creature_stage() || !game::avatar()) {
+        if (!from_pending) {
+            g_pending_migrate = {true, from, pos, dna_awarded, now, now + 0.5};
+            if (H && M)
+                H->log(M, SK_INFO,
+                       "nest: stashed Together nest migration at (%.1f %.1f %.1f) until Creature Stage resumes (BUG-2023)",
+                       pos.x, pos.y, pos.z);
+        }
+        return false;
+    }
+    if (!from_pending && now - g_migrate_rx_at < 5.0)
+        return true;
+    // BUG-1713 (CRE-11) / BUG-2023: verify a real nest exists at `pos`; if not streamed in yet, stash and retry.
+    void* nestObj = game::find_object(kNestNoun, pos, 30.f);
+    if (!nestObj || !skg::readable(nestObj, 0x12C)) {
+        if (!from_pending) {
+            g_pending_migrate = {true, from, pos, dna_awarded, now, now + 0.5};
+            if (H && M)
+                H->log(M, SK_INFO,
+                       "nest: nest at (%.1f %.1f %.1f) not streamed yet: stashed migration for retry (BUG-2023)",
+                       pos.x, pos.y, pos.z);
+        }
+        return false;
+    }
+    void* nh = field<void*>(nestObj, 0x128);
+    if (!nh || !skg::readable(nh, 0x28))
+        return true;
+    void* cur_herd = game::avatar_herd();
+    if (cur_herd && skg::readable(cur_herd, 0x28)) {
+        if (uint32_t cur_ser = game::object_serial(cur_herd))
+            g_migrated_herd_serials.insert(cur_ser);
+    }
+    uint32_t target_ser = game::object_serial(nh);
+    bool already_visited = (target_ser != 0 && g_migrated_herd_serials.count(target_ser) != 0);
+    if (already_visited || g_migrate_dna_grants >= 4u)
+        dna_awarded = 0.f;
+    g_migrate_rx_at = now;
+    if (target_ser != 0)
+        g_migrated_herd_serials.insert(target_ser);
+    if (dna_awarded > 0.f)
+        g_migrate_dna_grants++;
+    if (is_host() && from != 0)
+        send_migrate(pos, from, dna_awarded); // relay to other Guests only after validating nestObj & dedup
+    if (nh != cur_herd) {
+        callguard::Hold guard(g_in_join_nest);
+        // BUG-1772 (EARLY-06) / BUG-1847: wrap Host relayed migration in actor::Scope(0) so side effects stay Host-owned;
+        // on Guest in own_progress::active(), if local o_JoinNestHerd awards 0 DNA (goal not yet registered), credit dna_awarded once.
+        const float dna_before = game::dna();
+        const float host_goal_dna = is_host() ? active_migration_goal_dna() : 0.f;
+        if (is_host()) {
+            actor::Scope act(0);
+            o_JoinNestHerd(nestObj);
+        } else {
+            o_JoinNestHerd(nestObj);
+        }
+        clear_stale_mate_near(pos);
+        const float dna_after = game::dna();
+        if (is_host() && H) {
+            const float mig_dna = std::max(dna_awarded, host_goal_dna);
+            if (mig_dna > 0.f && dna_after <= dna_before + 0.5f) {
+                g_pending_migrate_dna = mig_dna;
+                g_pending_migrate_dna_until = H->time_seconds() + 45.0;
+            }
+        }
+        if (is_guest() && own_progress::active() && dna_awarded > 0.f &&
+            std::isfinite(dna_before) && std::isfinite(dna_after) && dna_after <= dna_before + 0.5f) {
+            game::dna_add_raw(dna_awarded);
+            if (H && M)
+                H->log(M, SK_INFO, "nest: credited missing +%.0f migration goal DNA in own_progress mode (BUG-1847)",
+                       dna_awarded);
+        }
+        if (H && M)
+            H->log(M, SK_INFO,
+                   "nest: applied Together nest migration from player %u at (%.1f %.1f %.1f) (dna=%.0f, BUG-1659/BUG-1847)",
+                   (unsigned)from, pos.x, pos.y, pos.z, dna_awarded);
+    }
+    return true;
+}
+
 void tick(double now)
 {
     if (!a_SetState || !a_Snap || !a_CreateInstance || !a_DestroyInstance || !a_NounGet)
         return;
+    if (g_pending_migrate.active) {
+        if (!C.sess || creature_rivals::active() || now - g_pending_migrate.at > 60.0) {
+            g_pending_migrate.active = false;
+        } else if (game::in_creature_stage() && game::avatar() && now >= g_pending_migrate.next_try) {
+            g_pending_migrate.next_try = now + 0.5;
+            if (apply_migrate(g_pending_migrate.from, g_pending_migrate.pos, g_pending_migrate.dna, now, true))
+                g_pending_migrate.active = false;
+        }
+    }
     if (is_host()) {
         mate_reply_fx_tick(now);
         if (g_eggs_fix && egg_stage())
@@ -1069,7 +1190,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         on_snapshot(r, H->time_seconds());
     else if (kind == kKindEat && is_host())
         on_eat(from, r);
-    else if (kind == kKindMigrate && !creature_rivals::active() && game::in_creature_stage() && o_JoinNestHerd) {
+    else if (kind == kKindMigrate && !creature_rivals::active() && o_JoinNestHerd) {
         net::Vec3 pos{r.f32(), r.f32(), r.f32()};
         if (!r.ok() || !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
             return;
@@ -1083,65 +1204,9 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             return;
         if (is_host() && from != 0 && own_world::peer_elsewhere(from))
             return;
-        // BUG-2014: rate-limit kKindMigrate and deduplicate visited nest herds so alternating nests cannot farm DNA.
         double now = H ? H->time_seconds() : 0.0;
-        if (now - g_migrate_rx_at < 5.0)
-            return;
-        // BUG-1713 (CRE-11): verify a real nest exists at `pos` BEFORE relaying kKindMigrate to other Guests
-        void* nestObj = game::find_object(kNestNoun, pos, 15.f);
-        if (!nestObj || !skg::readable(nestObj, 0x12C))
-            return;
-        void* nh = field<void*>(nestObj, 0x128);
-        if (!nh || !skg::readable(nh, 0x28))
-            return;
-        void* cur_herd = game::avatar_herd();
-        if (cur_herd && skg::readable(cur_herd, 0x28)) {
-            if (uint32_t cur_ser = game::object_serial(cur_herd))
-                g_migrated_herd_serials.insert(cur_ser);
-        }
-        uint32_t target_ser = game::object_serial(nh);
-        bool already_visited = (target_ser != 0 && g_migrated_herd_serials.count(target_ser) != 0);
-        if (already_visited || g_migrate_dna_grants >= 4u)
-            dna_awarded = 0.f;
-        g_migrate_rx_at = now;
-        if (target_ser != 0)
-            g_migrated_herd_serials.insert(target_ser);
-        if (dna_awarded > 0.f)
-            g_migrate_dna_grants++;
-        if (is_host() && from != 0)
-            send_migrate(pos, from, dna_awarded); // relay to other Guests only after validating nestObj & dedup
-        if (nh != cur_herd) {
-            callguard::Hold guard(g_in_join_nest);
-            // BUG-1772 (EARLY-06) / BUG-1847: wrap Host relayed migration in actor::Scope(0) so side effects stay Host-owned;
-            // on Guest in own_progress::active(), if local o_JoinNestHerd awards 0 DNA (goal not yet registered), credit dna_awarded once.
-            const float dna_before = game::dna();
-            const float host_goal_dna = is_host() ? active_migration_goal_dna() : 0.f;
-            if (is_host()) {
-                actor::Scope act(0);
-                o_JoinNestHerd(nestObj);
-            } else {
-                o_JoinNestHerd(nestObj);
-            }
-            const float dna_after = game::dna();
-            if (is_host() && H) {
-                const float mig_dna = std::max(dna_awarded, host_goal_dna);
-                if (mig_dna > 0.f && dna_after <= dna_before + 0.5f) {
-                    g_pending_migrate_dna = mig_dna;
-                    g_pending_migrate_dna_until = H->time_seconds() + 45.0;
-                }
-            }
-            if (is_guest() && own_progress::active() && dna_awarded > 0.f &&
-                std::isfinite(dna_before) && std::isfinite(dna_after) && dna_after <= dna_before + 0.5f) {
-                game::dna_add_raw(dna_awarded);
-                if (H && M)
-                    H->log(M, SK_INFO, "nest: credited missing +%.0f migration goal DNA in own_progress mode (BUG-1847)",
-                           dna_awarded);
-            }
-            if (H && M)
-                H->log(M, SK_INFO,
-                       "nest: applied Together nest migration from player %u at (%.1f %.1f %.1f) (dna=%.0f, BUG-1659/BUG-1847)",
-                       (unsigned)from, pos.x, pos.y, pos.z, dna_awarded);
-        }
+        if (apply_migrate(from, pos, dna_awarded, now, false))
+            g_pending_migrate.active = false;
     } else if (kind == kKindMateCall && is_host() && from != 0 && from < 8 && game::in_creature_stage()) {
         net::Vec3 pos{r.f32(), r.f32(), r.f32()};
         if (!r.ok() || !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
@@ -1229,6 +1294,7 @@ static void reset_nest_caches()
     g_last_mate_call_tx = -100.0;
     for (double& t : g_mate_call_rx)
         t = 0.0;
+    g_pending_migrate = PendingMigrate{};
 }
 
 void on_session_end()

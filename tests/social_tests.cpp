@@ -131,9 +131,11 @@ static void test_pack_owners_and_recruit()
     po.clear();
     assert(po.count_of(2) == 0 && po.owner_of(12) == kNoOwner);
 
-    // Together cross-species recruit guard and temp posse reconciliation
-    assert(!together_guest_can_recruit_target(false, true, false, false, 6));
-    assert(!together_guest_can_recruit_target(false, false, true, false, 6));
+    // BUG-2025: Together Own-Species recruit allows non-player adult nestmates from shared home nest, blocks babies/players
+    assert(together_guest_can_recruit_target(false, true, false, false, 6, true, false));
+    assert(together_guest_can_recruit_target(false, false, true, false, 0, true, false));
+    assert(!together_guest_can_recruit_target(false, true, true, false, 6, false, false)); // baby blocked
+    assert(!together_guest_can_recruit_target(false, true, true, false, 6, true, true));   // player avatar/puppet blocked
     assert(together_guest_can_recruit_target(false, false, false, true, 3));
     assert(together_guest_can_recruit_target(false, false, false, false, 6));
     assert(together_guest_can_recruit_target(true, true, true, false, 6));
@@ -242,6 +244,37 @@ static void test_meter_seq_and_proxy_guards()
     assert(!should_materialize_rel(true, true, true, true, 0, 6));
     assert(!should_materialize_rel(true, true, true, true, 3, 5));
     assert(social_kind_name(1)[0] == 'S' && social_kind_name(4)[0] == 'P' && social_kind_name(99)[0] == '\0');
+
+    // BUG-2026: prevent 1/2 instant social win, smooth meter animation progress, and inter-round timeout gap
+    assert(min_social_rounds_to_win(1) == 1);
+    assert(min_social_rounds_to_win(2) == 2);
+    assert(min_social_rounds_to_win(3) == 2);
+    assert(min_social_rounds_to_win(4) == 3);
+    {
+        // Lv3 player (3 pts) vs 2-round Lv1 target (needed = 2.0, prompt[0]=1.0, prompt[1]=1.0): cannot win on round 1/2
+        bool won = false;
+        float s1 = apply_social_round_score(0.f, 3.f, 2.f, 1.f, 0, 2, won);
+        assert(!won && s1 < 2.f && s1 >= 0.99f);
+        float s2 = apply_social_round_score(s1, 3.f, 2.f, 2.f, 1, 2, won);
+        assert(won && s2 >= 2.f);
+
+        // 1-round social still wins in 1 round
+        bool won1 = false;
+        float r1 = apply_social_round_score(0.f, 2.f, 1.f, 1.f, 0, 1, won1);
+        assert(won1 && r1 >= 1.f);
+
+        // 3-round social requires at least 2 rounds even with Lv5 + pack bonus
+        bool won3 = false;
+        float t1 = apply_social_round_score(0.f, 8.f, 3.f, 1.f, 0, 3, won3);
+        assert(!won3 && t1 < 3.f);
+        float t2 = apply_social_round_score(t1, 8.f, 3.f, 2.f, 1, 3, won3);
+        assert(won3 && t2 >= 3.f);
+    }
+    assert(meter_anim_t(10.0, 10.0, kMeterFillS) == 0.0f);
+    assert(std::fabs(meter_anim_t(10.45, 10.0, kMeterFillS) - 0.5f) < 1e-4f);
+    assert(meter_anim_t(11.0, 10.0, kMeterFillS) == 1.0f);
+    assert(meter_anim_t(10.0, 10.0, 0.0) == 1.0f);
+    assert(kPromptTimeoutGapS >= 0.8);
 }
 
 int main()

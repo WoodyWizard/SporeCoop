@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <map>
 
+#include "cocoon.h"
 #include "creature_rivals.h"
 #include "dna_own.h"
 #include "fixes.h"
@@ -31,6 +32,10 @@
 #include "store.h"
 #include "teamplay.h"
 #include "world.h"
+
+namespace coop_core {
+char host_out_of_stage();
+}
 
 namespace revive {
 
@@ -58,7 +63,12 @@ static uint32_t g_serial;       // the knockout numbers of this game (counting u
 static uint32_t g_local_id;     // the knockout of g_body (kept after a death until the host's verdict)
 static net::Vec3 g_anchor;      // where it fell
 static net::Quat g_facing;
-static double g_local_start, g_last_request, g_protect_until, g_revive_cd_until, g_cd_note_at, g_test_give_up, g_give_up_sent;
+static double g_local_start, g_last_request, g_protect_until, g_revive_cd_until, g_cd_note_at, g_unavail_note_at,
+    g_test_give_up, g_give_up_sent;
+// BUG-2026: collapsed/stunned downed pose (0xF14FAA46, docs/re/creature.md) held via game::hold_pose.
+constexpr uint32_t kDownPoseAnim = 0xF14FAA46u;
+static game::LiveRef g_down_pose_ref{};
+static double g_down_pose_at = 0.0;
 // GD-07 (BUG-1808): cooldown persistence across disconnect/rejoin, down-time CD pause, and deferred Editor death fees.
 static double g_prev_tick_at = -1.0;
 static double g_seen_rescue_at = -1000.0;
@@ -171,12 +181,43 @@ static void sync_pack_rescue_bump(double now)
     }
 }
 
+static void clear_down_pose(bool refresh_idle)
+{
+    void* body = game::live(g_down_pose_ref);
+    if (!body && g_body && game::creature_listed(g_body))
+        body = g_body;
+    g_down_pose_ref = {};
+    g_down_pose_at = 0.0;
+    if (!body)
+        return;
+    game::hold_pose(body, false);
+    if (refresh_idle && !game::is_dead(body) && !world::cinematic_playing())
+        game::idle_refresh(body, true);
+}
+
+static void set_down_pose(void* body, double now, bool force = false)
+{
+    if (!body || !game::creature_listed(body) || game::is_dead(body) || world::cinematic_playing())
+        return;
+    if (force || g_down_pose_ref.p != body) {
+        g_down_pose_ref = game::live_ref(body, 0x18EB45Eu);
+        game::hold_pose(body, true);
+        game::play_animation(body, kDownPoseAnim, 0, false);
+        g_down_pose_at = now;
+    } else if (now - g_down_pose_at >= 2.5) {
+        game::play_animation(body, kDownPoseAnim, 0, false);
+        g_down_pose_at = now;
+    }
+}
+
 static void forget(bool clear_cooldowns = true)
 {
+    clear_down_pose(false);
     g_body = nullptr;
     g_local_id = 0;
     g_protect_until = 0;
     g_cd_note_at = 0;
+    g_unavail_note_at = 0;
     g_test_give_up = 0;
     g_kill_body = nullptr;
     g_kill_serial = 0;
@@ -351,6 +392,8 @@ static void hold(void* body, bool keep_health = true)
     // (not during a cinematic: the game places its actors itself, BUG-1173's class)
     if (!world::cinematic_playing() && net::dist(g_anchor, game::position(body)) > kAnchorM)
         game::teleport(body, g_anchor, g_facing);
+    if (keep_health && H)
+        set_down_pose(body, H->time_seconds(), false);
 }
 
 static std::string price_text(const Price& p)
@@ -376,6 +419,7 @@ static std::string price_text(const Price& p)
 static void resolve(const Verdict& v)
 {
     void* body = g_body;
+    clear_down_pose(v.result == R_REVIVED);
     g_body = nullptr;
     g_local_id = 0;
     g_last_verdict = v;
@@ -465,6 +509,8 @@ bool down_now(void* avatar, float& damage)
     }
     in.revive = true;
     in.partner_here = false;
+    bool partner_too_far = false;
+    bool partner_in_editor = false;
     if (C.peers) {
         const uint8_t my = me();
         const net::Vec3 my_pos = game::position(avatar);
@@ -473,9 +519,26 @@ bool down_now(void* avatar, float& damage)
             // BUG-1708 (CRE-13) / BUG-1773 (EARLY-11) / GD-26 (BUG-1808): require a standing, non-downed partner
             // within <= 60 m rescue range so a lethal hit far from partners does not stall death for 60 s.
             if (p.id != my && standing(p) && !is_down(p.id) && can_revive_pair(p.id, my, now)) {
+                const bool in_ed = cocoon::active(p.id) ||
+                                   (is_guest() && p.id == 0 && coop_core::host_out_of_stage() == 'e');
+                if (in_ed) {
+                    partner_in_editor = true;
+                    continue;
+                }
                 const float d = my_pos_ok ? net::dist(my_pos, p.pos) : 0.f;
                 if (partner_in_rescue_range(d)) {
                     in.partner_here = true;
+                    break;
+                }
+                partner_too_far = true;
+            }
+        }
+        if (!in.partner_here && !partner_in_editor && C.sess) {
+            for (const auto& pl : C.sess->players()) {
+                if (pl.id == my)
+                    continue;
+                if (cocoon::active(pl.id) || (is_guest() && pl.id == 0 && coop_core::host_out_of_stage() == 'e')) {
+                    partner_in_editor = true;
                     break;
                 }
             }
@@ -503,6 +566,12 @@ bool down_now(void* avatar, float& damage)
             g_revive_cd_world = 0;
             if (is_host())
                 g_host_cd_until.erase(player_cd_key(me()));
+        } else if (!in.partner_here && in.revive && in.host_reads && !in.on_cooldown &&
+                   (partner_in_editor || partner_too_far) && C.feed && now - g_unavail_note_at > 3.0) {
+            // BUG-2026: tell the player why knockout did not trigger instead of silently dying outright.
+            g_unavail_note_at = now;
+            C.feed(partner_in_editor ? i18n::tr("Rescue unavailable: partner in editor")
+                                     : i18n::tr("Rescue unavailable: partner too far"));
         }
         return false;
     }
@@ -517,6 +586,7 @@ bool down_now(void* avatar, float& damage)
     const float hp = game::health(avatar), hit = damage;
     game::set_health(avatar, 1);
     game::stop(avatar);
+    set_down_pose(avatar, now, true); // BUG-2026: collapse/stun animation while knocked out
     damage = 0;
     g_downs++;
     char b[240];
@@ -796,6 +866,7 @@ static void died_while_down()
 {
     g_died_other++;
     H->log(M, SK_INFO, "revive: the downed creature died another way (knockout %u)", g_local_id);
+    clear_down_pose(false);
     g_body = nullptr;
     if (is_host())
         g_watch[me()].gave_up = true; // (the verdict charges the price; resolve leaves the dead creature to the game)
@@ -828,6 +899,7 @@ void tick(double now)
     // guests can still go down, see K_LINES, and revive each other while Host designs their creature.
     if (is_host() && in_editor()) {
         if (g_body) {
+            clear_down_pose(false);
             g_body = nullptr;
             g_local_id = 0;
             g_watch[me()] = {};
@@ -843,6 +915,7 @@ void tick(double now)
     // Host momentarily without an avatar in Creature stage (e.g. nest respawn): keep host_tick running for guests.
     if (is_host() && in_creature() && !avatar) {
         if (g_body) {
+            clear_down_pose(false);
             g_body = nullptr;
             g_local_id = 0;
             g_watch[me()] = {};
@@ -896,6 +969,7 @@ void tick(double now)
     }
     if (g_body && g_body != avatar) { // another body (an editor, a load): the knockout is over (H10-A)
         const uint32_t old_id = g_local_id;
+        clear_down_pose(false);
         g_body = nullptr;
         g_local_id = 0;
         if (is_host()) {
@@ -908,6 +982,7 @@ void tick(double now)
     kill_tick(avatar, now);
     if (g_body) {
         if (!on()) { // switched off meanwhile: the creature is the game's again (H10-C)
+            clear_down_pose(true);
             g_body = nullptr;
             g_local_id = 0;
             g_watch[me()] = {};

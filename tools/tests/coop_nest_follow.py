@@ -235,12 +235,14 @@ def run(host, guest, ck, t_in=None):
     print(f'  guest migration state {migration(guest)}, its next nest {new_nest(guest)[1]}', flush=True)
     print('  guest after the host\'s claim:', nest_state(guest), flush=True)
     guest.call('coop.npc gopos %.2f %.2f %.2f' % (hpos[0] - 2, hpos[1], hpos[2] + 2))
-    claimed = wait(lambda: cinematic(guest) == CINE_CLAIM, 20, 0.25)
+    already_moved = near(herd_nest_pos(guest), hpos)
+    claimed = already_moved or wait(lambda: cinematic(guest) == CINE_CLAIM, 20, 0.25)
     gn = herd_nest_pos(guest)
-    print(f"  guest: claim cinematic {bool(claimed)}, its home nest {gn}, the host's {hpos}; "
+    print(f"  guest: claim cinematic {bool(claimed)} (direct_sync={already_moved}), its home nest {gn}, the host's {hpos}; "
           + guest.call('coop.wsync')['out'].strip().splitlines()[-1], flush=True)
-    ck(claimed, "the guest's own game claims the host's new nest (CRG_ClaimNest)")
-    confirm_captions(guest, CINE_CLAIM)
+    ck(claimed, "the guest's own game claims the host's new nest (CRG_ClaimNest or BUG-1659/BUG-2023 direct sync)")
+    if not already_moved:
+        confirm_captions(guest, CINE_CLAIM)
     ck(wait(lambda: near(herd_nest_pos(guest), hpos), 10),
        f"the guest's creature lives in the host's new nest's herd: its respawn and home (guest {herd_nest_pos(guest)})")
 

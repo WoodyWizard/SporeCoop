@@ -17,6 +17,9 @@ namespace views {
 static const SkHost* H;
 static SkMod* M;
 static std::map<uint8_t, Centre> g_centres;
+static std::map<uint8_t, net::Vec3> g_last_pass_pos; // BUG-2022: partner pos at last Creature relevance pass
+static double g_last_creature_pass_at = 0.0;
+static uint32_t g_fast_passes = 0;
 
 // BUG-0280: off = the game's own list only (the camera of the host): NPCs, nests and spawns far
 // from the host go back to the pool even next to a partner (0.7.3.x)
@@ -34,8 +37,17 @@ void note(uint8_t id, const net::Vec3& pos, uint32_t mode, double now)
     }
     g_centres[id] = {pos, id, mode, now};
 }
-void forget(uint8_t id) { g_centres.erase(id); }
-void clear() { g_centres.clear(); }
+void forget(uint8_t id)
+{
+    g_centres.erase(id);
+    g_last_pass_pos.erase(id);
+}
+void clear()
+{
+    g_centres.clear();
+    g_last_pass_pos.clear();
+    g_last_creature_pass_at = 0.0;
+}
 
 bool of(uint8_t id, uint32_t mode, double now, net::Vec3& out, double max_age)
 {
@@ -181,6 +193,34 @@ static void* SK_THISCALL h_Relevance(void* mgr, uint32_t a, uint32_t dt_ms)
                 g_buf[total++] = {tp.x, tp.y, tp.z, b[0].enter_sq, b[0].leave_sq};
         }
     }
+    // BUG-2022: In Creature stage, Relevance_Update normally gates on a 5 s accumulator (0x1565CE0),
+    // leaving nests near fast-moving Guests empty for up to 5 s. When any Guest moved > 25 m since the
+    // last pass and >= 1.5 s has elapsed, pass dt_ms = 6000 so Relevance_Update runs immediately and
+    // resets its accumulator cleanly.
+    uint32_t call_dt = dt_ms;
+    bool forced_fast = false;
+    if (mode == 0x1654C01u && n > 0) {
+        bool moved_far = false;
+        for (size_t i = 0; i < n; i++) {
+            auto it = g_last_pass_pos.find(c[i].player);
+            if (it == g_last_pass_pos.end()) {
+                moved_far = true;
+                break;
+            }
+            float dx = c[i].pos.x - it->second.x;
+            float dy = c[i].pos.y - it->second.y;
+            float dz = c[i].pos.z - it->second.z;
+            if (dx * dx + dy * dy + dz * dz > 25.f * 25.f) {
+                moved_far = true;
+                break;
+            }
+        }
+        if (moved_far && dt_ms > 0 && (g_last_creature_pass_at <= 0.0 || now - g_last_creature_pass_at >= 1.5)) {
+            call_dt = 6000u;
+            forced_fast = true;
+            g_fast_passes++;
+        }
+    }
     const size_t extra = total - own;
     // BUG-0882: the game's handler catches faults inside the pass (BUG-0110); a fault unwinds past the restore below
     // and the game's sphere vector stays on our static buffer (the next pass then copies from it and "restores" it
@@ -191,7 +231,13 @@ static void* SK_THISCALL h_Relevance(void* mgr, uint32_t a, uint32_t dt_ms)
     v[0] = g_buf;
     v[1] = g_buf + total;
     v[2] = g_buf + kMaxSpheres;
-    void* r = o_Relevance(mgr, a, dt_ms);
+    void* r = o_Relevance(mgr, a, call_dt);
+    if (mode == 0x1654C01u &&
+        (forced_fast || dt_ms == 0 || g_last_creature_pass_at <= 0.0 || now - g_last_creature_pass_at >= 5.0)) {
+        g_last_creature_pass_at = now;
+        for (size_t i = 0; i < n; i++)
+            g_last_pass_pos[c[i].player] = c[i].pos;
+    }
     if (g_test_unwind) { // tests (BUG-0882, `coop.views unwind`): as if a fault in the pass unwound past us
         g_test_unwind = false;
         g_unwound++;
@@ -216,10 +262,10 @@ std::string status()
 {
     char b[200];
     double now = H ? H->time_seconds() : 0;
-    snprintf(b, sizeof b, "views: on=%d hooked=%d partners=%u passes=%u passes_with_partners=%u max_partners=%u "
+    snprintf(b, sizeof b, "views: on=%d hooked=%d partners=%u passes=%u passes_with_partners=%u fast_passes=%u max_partners=%u "
              "game_spheres_max=%u last_extra=%.1fs ago",
              (int)g_keep, (int)(o_Relevance != nullptr), (unsigned)g_centres.size(), g_passes, g_passes_extra,
-             g_extra_max, g_game_spheres_max, g_last_extra_at > 0 ? now - g_last_extra_at : -1.0);
+             g_fast_passes, g_extra_max, g_game_spheres_max, g_last_extra_at > 0 ? now - g_last_extra_at : -1.0);
     std::string s = b;
     snprintf(b, sizeof b, "\n  game sphere (%.1f %.1f %.1f) enter %.0f m leave %.0f m", g_game_last.x, g_game_last.y,
              g_game_last.z, g_game_last.enter_sq > 0 ? sqrtf(g_game_last.enter_sq) : 0.f,

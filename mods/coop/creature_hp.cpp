@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "creations.h"
 #include "creature_rivals.h"
 #include "fixes.h"
 #include "game.h"
@@ -313,6 +314,8 @@ static IsPlayerSpecies_t o_IsPlayerSpecies;
 static void* g_party_species[8];
 static void* g_own_avatar_species = nullptr;
 static int g_party_n = 0;
+static std::vector<void*> g_party_species_hist;  // BUG-2025: Together party species profiles across evolved generations
+static std::vector<uint32_t> g_party_key_hist;   // BUG-2025: Together party species instance keys across evolved generations
 static uint32_t g_party_answers = 0;
 LIFECYCLE_STATE("creature_hp.party_species", lifecycle::kSession | lifecycle::kWorld, nullptr,
                 [] {
@@ -320,8 +323,13 @@ LIFECYCLE_STATE("creature_hp.party_species", lifecycle::kSession | lifecycle::kW
                         s = nullptr;
                     g_own_avatar_species = nullptr;
                     g_party_n = 0;
+                    g_party_species_hist.clear();
+                    g_party_key_hist.clear();
                 },
-                []() -> size_t { return (size_t)g_party_n + (g_own_avatar_species ? 1u : 0u); });
+                []() -> size_t {
+                    return (size_t)g_party_n + (g_own_avatar_species ? 1u : 0u) + g_party_species_hist.size() +
+                           g_party_key_hist.size();
+                });
 
 // BUG-1674: validate puppet pointers against the live creature list before dereferencing.
 static void* live_puppet(uint8_t id)
@@ -334,10 +342,29 @@ static void* live_puppet(uint8_t id)
 // the family / hatchling / pack / nest code reads the same predicate, and a guest's hatchling no longer stepped
 // out of its egg after a death (puppet_jump). Now only the two relation paths get the party answer: calls from
 // inside GetRelationship 0xBA40E0 (736 bytes) and CreatureSocialMode 0xC0E800 (522 bytes), which the click, the
-// cursor (0xD2FFD0) and the face reach through GetRelationship / CreatureSocialMode. Every other caller gets the
-// game's own answer (docs/re/creature.md#creature-relations-scope).
+// cursor (0xD2FFD0) and the face reach through GetRelationship / CreatureSocialMode. BUG-2025 adds the two
+// goal/discovery call sites (cCreatureGoalManager::Update and cSpeciesRelationshipManager discovery) so party
+// species (including prior evolved generations) never spawn bogus 0/6 friendship quests. Every other caller gets
+// the game's own answer (docs/re/creature.md#creature-relations-scope).
 static uintptr_t g_rel_lo, g_rel_hi, g_mode_lo, g_mode_hi;
+static uintptr_t g_goal_lo, g_goal_hi, g_disc_lo, g_disc_hi;
 static uint32_t g_party_other_callers = 0;
+
+static void note_party_hist_sp(void* sp)
+{
+    if (!sp || g_party_species_hist.size() >= 64)
+        return;
+    if (std::find(g_party_species_hist.begin(), g_party_species_hist.end(), sp) == g_party_species_hist.end())
+        g_party_species_hist.push_back(sp);
+}
+
+static void note_party_hist_key(uint32_t inst)
+{
+    if (!inst || g_party_key_hist.size() >= 64)
+        return;
+    if (std::find(g_party_key_hist.begin(), g_party_key_hist.end(), inst) == g_party_key_hist.end())
+        g_party_key_hist.push_back(inst);
+}
 
 static bool SK_THISCALL h_IsPlayerSpecies(void* c)
 {
@@ -353,6 +380,41 @@ static bool SK_THISCALL h_IsPlayerSpecies(void* c)
         if (sp == g_own_avatar_species) {
             if (!r)
                 g_party_answers++;
+            return true;
+        }
+        return false;
+    }
+    // BUG-2025: suppress bogus 0/6 species discovery & cSpeciesGoal quests for Together party species
+    // (including prior evolved generations), without hiding rival players' species in Creature Rivals.
+    bool in_goal_disc = (ret >= g_goal_lo && ret < g_goal_hi) || (ret >= g_disc_lo && ret < g_disc_hi);
+    if (in_goal_disc) {
+        if (r)
+            return true;
+        void* sp = skg::readable(c, game::kSpeciesOff + 4) ? *(void**)((uint8_t*)c + game::kSpeciesOff) : nullptr;
+        if (creature_rivals::active()) {
+            if (g_own_avatar_species && sp == g_own_avatar_species) {
+                g_party_answers++;
+                return true;
+            }
+            return false;
+        }
+        if (game::is_puppet(c) && !npc::is_proxy(c)) {
+            g_party_answers++;
+            return true;
+        }
+        for (int i = 0; i < g_party_n; i++) {
+            if (sp && sp == g_party_species[i]) {
+                g_party_answers++;
+                return true;
+            }
+        }
+        if (sp && std::find(g_party_species_hist.begin(), g_party_species_hist.end(), sp) != g_party_species_hist.end()) {
+            g_party_answers++;
+            return true;
+        }
+        uint32_t inst = game::species_instance(c);
+        if (inst && std::find(g_party_key_hist.begin(), g_party_key_hist.end(), inst) != g_party_key_hist.end()) {
+            g_party_answers++;
             return true;
         }
         return false;
@@ -379,8 +441,13 @@ void tick()
     g_own_avatar_species = nullptr;
     if (o_IsPlayerSpecies && game::in_creature_stage()) {
         void* ps = player_species();
+        const bool together = !creature_rivals::active();
         auto add = [&](void* c) {
             void* sp = c && skg::readable(c, 0xB24) ? skg::field<void*>(c, game::kSpeciesOff) : nullptr;
+            if (together && c) {
+                note_party_hist_sp(sp);
+                note_party_hist_key(game::species_instance(c));
+            }
             if (!sp || sp == ps || n >= 8)
                 return;
             for (int i = 0; i < n; i++)
@@ -396,6 +463,20 @@ void tick()
             for (uint8_t id = 0; id < 8; id++)
                 if (void* p = live_puppet(id))
                     add(p);
+        if (together) {
+            note_party_hist_sp(ps);
+            for (uint8_t id = 0; id < 8; id++) {
+                note_party_hist_sp(creations::player_species(id));
+                creations::Key k = creations::player_key(id, creations::kCreature);
+                creations::Key orig = creations::player_orig(id, creations::kCreature);
+                note_party_hist_key(k.instance);
+                note_party_hist_key(orig.instance);
+                if (orig.instance)
+                    note_party_hist_key(creations::local_species(orig).instance);
+                if (k.instance)
+                    note_party_hist_key(creations::host_species(k).instance);
+            }
+        }
     }
     g_party_n = n;
 }
@@ -997,6 +1078,14 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     g_rel_hi = g_rel_lo ? g_rel_lo + 736 : 0;
     g_mode_lo = H->sym("SporeCoop::CreatureSocialMode");
     g_mode_hi = g_mode_lo ? g_mode_lo + 522 : 0;
+    if (uintptr_t goal_base = H->sym("SporeCoop::CreatureGoalUI_Get")) {
+        g_goal_lo = goal_base + 0x4A0;
+        g_goal_hi = goal_base + 0x650;
+    }
+    if (uintptr_t disc_base = H->sym("Simulator::cSpeciesRelationshipManager::ApplyEvent")) {
+        g_disc_lo = disc_base + 0x680;
+        g_disc_hi = disc_base + 0x840;
+    }
     if (uintptr_t a = H->sym("SporeCoop::cCreatureBase_IsPlayerSpecies"))
         H->hook_create(M, (void*)a, (void*)h_IsPlayerSpecies, (void**)&o_IsPlayerSpecies);
     if (uintptr_t a = H->sym("SporeCoop::cCreatureAnimal_GetMaxHitPoints"))

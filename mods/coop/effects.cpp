@@ -24,6 +24,7 @@
 #include "sporekit_game.hpp"
 #include "tribe.h"
 #include "tribe_rivals.h"
+#include "world.h"
 
 namespace mirror_fx {
 void tick_live(double now); // BUG-1846: safety TTL expiry for keyed pool-3 attached effects on mirrors
@@ -121,6 +122,7 @@ static double g_tokens_at = 0;
 
 static uint32_t g_sent, g_rx, g_played, g_stopped, g_skipped, g_failed, g_dropped;
 static uint32_t g_far_rx, g_space_blocked_tx, g_space_blocked_rx, g_space_dedup, g_rivals_fow_rx, g_cell_scaled_rx;
+static uint32_t g_cine_world_held_tx; // BUG-2026: pool-5 world effects skipped while world::cinematic_playing()
 static constexpr float kCreatureFxMaxDist = 120.0f; // m: skip far Creature partner effects (planet-wide mating call)
 // why a world effect the hooks queued was not sent (coop.effects: the frame-time and test diagnosis)
 static uint32_t g_w_no_pos, g_w_relayed, g_w_far, g_w_seen, g_w_rate;
@@ -474,6 +476,7 @@ struct Pending {
     uint32_t id = 0;
     void* fx = nullptr;
     bool hit = false; // BUG-0603: an attack's per-target hit impact at `pos`
+    bool in_cinematic = false; // BUG-2026: pool-5 effect created while world::cinematic_playing()
     net::Vec3 pos;
 };
 static Pending g_q[256];
@@ -887,6 +890,7 @@ static void on_world_effect(void* fx, uint32_t id)
     p.world = true;
     p.fx = fx;
     p.id = id;
+    p.in_cinematic = world::cinematic_playing();
     q_push(p);
 }
 
@@ -1026,7 +1030,7 @@ static void process_local(void* creature, const game::EffectEvent& ev)
     C.sess->send_event(net::MSG_EFFECT, w);
 }
 
-static void process_world(void* fx, uint32_t id)
+static void process_world(void* fx, uint32_t id, bool in_cinematic)
 {
     if (!g_fix || !fx || !id || !C.sess || !C.sess->connected())
         return;
@@ -1111,6 +1115,15 @@ static void process_world(void* fx, uint32_t id)
     }
     if (game::mode_id() == modes::kSpace && space_loop_blocked(id)) {
         g_space_blocked_tx++;
+        return;
+    }
+    // BUG-2026: do not relay pool-5 world effects created during a cinematic (prevents partner screen-fade /
+    // blackout cinematic flashes from leaking onto the other player), preserving crg_seamonster_attack (BUG-0465).
+    constexpr uint32_t kSeaMonsterFx = 0x8A71529Cu;
+    if ((in_cinematic || world::cinematic_playing()) && id != kSeaMonsterFx) {
+        g_cine_world_held_tx++;
+        if (g_log)
+            H->log(M, SK_INFO, "effect: world id %08X dropped, created during cinematic (BUG-2026)", id);
         return;
     }
     if (g_watch_id && id == g_watch_id)
@@ -1580,7 +1593,7 @@ void tick(double)
         if (p.hit)
             process_hit(p.id, p.pos);
         else if (p.world)
-            process_world(p.fx, p.id);
+            process_world(p.fx, p.id, p.in_cinematic);
         else
             process_local(p.creature, p.ev);
     }
@@ -2220,8 +2233,10 @@ std::string status()
     snprintf(b, sizeof b, "effects elsewhere: not sent=%u not played=%u other_stages=%d space=%d stage_skipped=%u\n",
              g_elsewhere_tx, g_elsewhere_rx, (int)g_other_stages, (int)g_space, g_stage_skipped);
     s += b;
-    snprintf(b, sizeof b, "effects filters: creature_far=%u space_blocked_tx=%u space_blocked_rx=%u space_dedup=%u rivals_fow=%u cell_scaled=%u\n",
-             g_far_rx, g_space_blocked_tx, g_space_blocked_rx, g_space_dedup, g_rivals_fow_rx, g_cell_scaled_rx);
+    snprintf(b, sizeof b,
+             "effects filters: creature_far=%u space_blocked_tx=%u space_blocked_rx=%u space_dedup=%u rivals_fow=%u cell_scaled=%u cine_world_held=%u\n",
+             g_far_rx, g_space_blocked_tx, g_space_blocked_rx, g_space_dedup, g_rivals_fow_rx, g_cell_scaled_rx,
+             g_cine_world_held_tx);
     s += b;
     snprintf(b, sizeof b,
              "effects foreign world: created=%u last=%08X queued=%u near=%u not played=%u known ids=%u\n",

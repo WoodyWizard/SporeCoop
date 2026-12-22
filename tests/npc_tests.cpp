@@ -1096,10 +1096,13 @@ static void test_social_logic()
         CHECK(together_guest_can_recruit_target(true, true, true, true, 6));
         CHECK(together_guest_can_recruit_target(true, false, false, false, 6));
         CHECK(!together_guest_can_recruit_target(true, false, false, false, 3));
-        // Different-species Guest in Together mode cannot recruit Host's avatar_herd or Host species (even with rel == 6)
-        CHECK(!together_guest_can_recruit_target(false, true, true, false, 6));
-        CHECK(!together_guest_can_recruit_target(false, true, false, false, 6));
-        CHECK(!together_guest_can_recruit_target(false, false, true, false, 6));
+        // BUG-2025: Different-species (Own Species) Guest in Together mode can recruit non-player adult nestmates
+        // from the shared home nest, while babies and player avatars/puppets remain blocked.
+        CHECK(together_guest_can_recruit_target(false, true, true, false, 6, true, false));
+        CHECK(together_guest_can_recruit_target(false, true, false, false, 0, true, false));
+        CHECK(together_guest_can_recruit_target(false, false, true, false, 3, true, false));
+        CHECK(!together_guest_can_recruit_target(false, true, true, false, 6, false, false)); // baby blocked
+        CHECK(!together_guest_can_recruit_target(false, true, true, false, 6, true, true));   // player avatar/puppet blocked
         // Different-species Guest can still recruit own kin and wild allied species
         CHECK(together_guest_can_recruit_target(false, false, false, true, 3));
         CHECK(together_guest_can_recruit_target(false, false, false, false, 6));
@@ -1330,6 +1333,33 @@ int main(int argc, char** argv)
     CHECK(!npc_rules::away_locals_generation_valid(3, 3, false, true, true));  // Host no longer away
     CHECK(!npc_rules::away_locals_generation_valid(3, 3, true, false, true));  // No longer guest
     CHECK(!npc_rules::away_locals_generation_valid(3, 3, true, true, false));  // Left Creature stage
+    // BUG-2022: wild cocoon/hidden state detection, Host damage rejection, and Guest proxy hide predicate
+    CHECK(!npc_logic::is_wild_cocooned(false, 1, 0u));
+    CHECK(npc_logic::is_wild_cocooned(false, 0, 0u));
+    CHECK(npc_logic::is_wild_cocooned(false, 1, 0x800u));
+    CHECK(!npc_logic::is_wild_cocooned(true, 0, 0x800u)); // dead creature is dead, not cocooned
+    CHECK(npc_logic::allow_damage_to_npc(false, 1, 0u));
+    CHECK(!npc_logic::allow_damage_to_npc(false, 0, 0u));
+    CHECK(!npc_logic::allow_damage_to_npc(false, 1, 0x800u));
+    CHECK(npc_logic::proxy_should_hide_cocoon(false, npc_logic::kNpcFlagCocoon));
+    CHECK(!npc_logic::proxy_should_hide_cocoon(false, 0u));
+    CHECK(!npc_logic::proxy_should_hide_cocoon(true, npc_logic::kNpcFlagCocoon));
+    CHECK(!npc_logic::proxy_should_hide_cocoon(false, uint8_t(npc_logic::kNpcFlagCocoon | 1u))); // NF_DEAD clears cocoon hide
+    // BUG-2024: away-play packmate death detection, puppet hiccup grace window, and walk-pull / teleport tether thresholds
+    CHECK(!npc_logic::away_packmate_confirmed_dead(false, true, 0.f));  // distance-culled (!listed) must never dismiss
+    CHECK(!npc_logic::away_packmate_confirmed_dead(true, false, 10.f)); // alive and listed
+    CHECK(npc_logic::away_packmate_confirmed_dead(true, true, 10.f));   // explicitly dead while listed
+    CHECK(npc_logic::away_packmate_confirmed_dead(true, false, 0.f));   // zero HP while listed
+    CHECK(npc_logic::away_packmate_confirmed_dead(true, false, std::numeric_limits<float>::quiet_NaN()));
+    CHECK(!npc_logic::pack_should_freeze_missing_owner(10.5, 9.0)); // 1.5 s hiccup stays within 2.0 s grace
+    CHECK(npc_logic::pack_should_freeze_missing_owner(11.0, 9.0));  // >= 2.0 s triggers freeze
+    CHECK(npc_logic::pack_should_freeze_missing_owner(10.0, 0.0));  // never seen live -> freeze
+    CHECK(npc_logic::pack_tether_action(15.f) == npc_logic::PackTether::None);
+    CHECK(npc_logic::pack_tether_action(30.f) == npc_logic::PackTether::None);
+    CHECK(npc_logic::pack_tether_action(30.5f) == npc_logic::PackTether::WalkPull);
+    CHECK(npc_logic::pack_tether_action(90.f) == npc_logic::PackTether::WalkPull);
+    CHECK(npc_logic::pack_tether_action(91.f) == npc_logic::PackTether::Teleport);
+    CHECK(npc_logic::pack_tether_action(-5.f) == npc_logic::PackTether::None);
     printf(g_fail ? "npc tests: %d FAILED\n" : "npc tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

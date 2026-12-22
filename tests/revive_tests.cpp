@@ -341,6 +341,20 @@ int main()
         CHECK(!regen_allowed_out_of_combat(104.9, 100.0, 5.0));
         CHECK(regen_allowed_out_of_combat(105.0, 100.0, 5.0));
     }
+    // BUG-2026: revived survival buffer (4.5 s / 55% HP) and real F9 rescue readiness predicate
+    {
+        CHECK(std::abs(kUpHealth - 0.55f) < 1e-5f);
+        CHECK(std::abs(kProtectS - 4.5) < 1e-6);
+        CHECK(rescue_readiness(false, 0, true, 10.f, false) == RescueReadiness::Off);
+        CHECK(rescue_readiness(true, 12, true, 10.f, false) == RescueReadiness::Cooldown);
+        CHECK(rescue_readiness(true, 0, true, 25.f, false) == RescueReadiness::Ready);
+        CHECK(rescue_readiness(true, 0, true, 60.f, false) == RescueReadiness::Ready);
+        CHECK(rescue_readiness(true, 0, true, 65.f, false) == RescueReadiness::PartnerTooFar);
+        CHECK(rescue_readiness(true, 0, false, 1e9f, false) == RescueReadiness::PartnerTooFar);
+        CHECK(rescue_readiness(true, 0, false, 1e9f, true) == RescueReadiness::PartnerInEditor);
+        CHECK(rescue_readiness(true, 0, true, 120.f, true) == RescueReadiness::PartnerInEditor);
+        CHECK(rescue_readiness(true, 0, true, 20.f, true) == RescueReadiness::Ready); // nearby non-editor partner wins
+    }
     printf("revive_tests: %s\n", g_fail ? "FAIL" : "ok");
     return g_fail ? 1 : 0;
 }
