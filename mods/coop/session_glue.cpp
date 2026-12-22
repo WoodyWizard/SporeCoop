@@ -262,6 +262,17 @@ void on_mode_change(uint32_t from, uint32_t to)
                -1);
         return;
     }
+    if (evolved && designs::outfit_texts(to, g_last_editor_req)) {
+        // BUG-2029: Tribal Outfitter applies outfits live in place via designs::outfit_sync; no world share/reload needed.
+        const bool stage_rivals = rivals::active_in_mode(to);
+        LOG("back from the Tribal Outfitter (%08X): skipping world share, outfit syncs live in place (BUG-2029)",
+            g_last_editor_req);
+        std::string msg = g_name + (stage_rivals ? i18n::tr(" made a new outfit for its tribe", " обновил(а) наряд своего племени")
+                                                 : i18n::tr(" made a new outfit for the tribe", " обновил(а) наряд племени"));
+        feed(msg);
+        chat_log("* " + msg);
+        return;
+    }
     g_evo_cine = false;
     g_evo_save_due = evolved;
     for (auto& [id, r] : g_remotes)
@@ -1055,6 +1066,185 @@ static void handle_connected()
     coop_ui::session_event(true, ""); // BUG-0104: "Connecting to ..." ends here
 }
 
+// BUG-2019: localized formatting for version mismatch, compatibility refusal, and disconnect reasons.
+static std::string localize_version_words(const std::string& raw)
+{
+    if (raw == "an older SporeCoop (before 0.7.4)")
+        return i18n::tr("an older SporeCoop (before 0.7.4)");
+    return raw;
+}
+
+static std::string localize_version_warn(const std::string& player, const std::string& their_ver,
+                                         const std::string& my_ver)
+{
+    std::string tv = net::compat::short_version(their_ver);
+    std::string mv = net::compat::short_version(my_ver);
+    char buf[320];
+    if (!tv.empty() && !mv.empty()) {
+        snprintf(buf, sizeof buf,
+                 i18n::tr("%s plays SporeCoop %s; you have SporeCoop %s: some things may not match"),
+                 player.c_str(), tv.c_str(), mv.c_str());
+        return buf;
+    }
+    std::string tw = tv.empty() ? std::string(i18n::tr("an older SporeCoop (before 0.7.4)")) : ("SporeCoop " + tv);
+    std::string mw = mv.empty() ? std::string(i18n::tr("an older SporeCoop (before 0.7.4)")) : ("SporeCoop " + mv);
+    snprintf(buf, sizeof buf, i18n::tr("%s plays %s; you have %s: some things may not match"),
+             player.c_str(), tw.c_str(), mw.c_str());
+    return buf;
+}
+
+static std::string localize_compat_text(const std::string& text)
+{
+    if (text.empty() || i18n::lang() == i18n::Lang::En)
+        return text;
+    char buf[440];
+    // 1. compat::refuse_text
+    const std::string kMidRef = ": the ";
+    const std::string kMidMsg = " messages of these versions do not fit together (revision ";
+    const std::string kMidThere = " there, ";
+    const std::string kEndRef = " here). Update both games to the same version to play together";
+    if (size_t p_msg = text.find(kMidMsg); p_msg != std::string::npos) {
+        size_t p_plays = text.find(" plays ");
+        size_t p_have = p_plays != std::string::npos ? text.find("; you have ", p_plays + 7) : std::string::npos;
+        size_t p_the = p_have != std::string::npos ? text.find(kMidRef, p_have + 11) : std::string::npos;
+        size_t p_there = text.find(kMidThere, p_msg + kMidMsg.size());
+        size_t p_end = p_there != std::string::npos ? text.find(kEndRef, p_there + kMidThere.size()) : std::string::npos;
+        if (p_plays != std::string::npos && p_have != std::string::npos && p_the != std::string::npos &&
+            p_the < p_msg && p_there != std::string::npos && p_end != std::string::npos) {
+            std::string other = text.substr(0, p_plays);
+            std::string ov = localize_version_words(text.substr(p_plays + 7, p_have - (p_plays + 7)));
+            std::string mv = localize_version_words(text.substr(p_have + 11, p_the - (p_have + 11)));
+            std::string fam = i18n::tr(text.substr(p_the + kMidRef.size(), p_msg - (p_the + kMidRef.size())).c_str());
+            std::string r1 = text.substr(p_msg + kMidMsg.size(), p_there - (p_msg + kMidMsg.size()));
+            std::string r2 = text.substr(p_there + kMidThere.size(), p_end - (p_there + kMidThere.size()));
+            snprintf(buf, sizeof buf,
+                     i18n::tr("%s plays %s; you have %s: the %s messages of these versions do not fit together "
+                              "(revision %s there, %s here). Update both games to the same version to play together"),
+                     other.c_str(), ov.c_str(), mv.c_str(), fam.c_str(), r1.c_str(), r2.c_str());
+            return buf;
+        }
+    }
+    // 2. compat::stage_warn_text / not_let_in_text
+    const std::string kYourMsg = " messages of your versions do not fit together (revision ";
+    if (size_t p_msg = text.find(kYourMsg); p_msg != std::string::npos) {
+        size_t p_there = text.find(kMidThere, p_msg + kYourMsg.size());
+        size_t p_nli = text.find(") was not let in: the ");
+        if (p_nli != std::string::npos && p_nli < p_msg && p_there != std::string::npos) {
+            size_t p_lp = text.find(" (");
+            size_t p_yh = text.find(" here; you have ", p_there + kMidThere.size());
+            if (p_lp != std::string::npos && p_lp < p_nli && p_yh != std::string::npos && text.back() == ')') {
+                std::string pl = text.substr(0, p_lp);
+                std::string tv = localize_version_words(text.substr(p_lp + 2, p_nli - (p_lp + 2)));
+                std::string fam = i18n::tr(text.substr(p_nli + 22, p_msg - (p_nli + 22)).c_str());
+                std::string r1 = text.substr(p_msg + kYourMsg.size(), p_there - (p_msg + kYourMsg.size()));
+                std::string r2 = text.substr(p_there + kMidThere.size(), p_yh - (p_there + kMidThere.size()));
+                std::string mv = localize_version_words(text.substr(p_yh + 16, text.size() - 1 - (p_yh + 16)));
+                snprintf(buf, sizeof buf,
+                         i18n::tr("%s (%s) was not let in: the %s messages of your versions do not fit together "
+                                  "(revision %s there, %s here; you have %s)"),
+                         pl.c_str(), tv.c_str(), fam.c_str(), r1.c_str(), r2.c_str(), mv.c_str());
+                return buf;
+            }
+        }
+        size_t p_plays = text.find(" plays ");
+        size_t p_the = p_plays != std::string::npos ? text.find(kMidRef, p_plays + 7) : std::string::npos;
+        size_t p_play = p_there != std::string::npos ? text.find(" here): playing ", p_there + kMidThere.size()) : std::string::npos;
+        if (p_plays != std::string::npos && p_the != std::string::npos && p_the < p_msg && p_play != std::string::npos) {
+            std::string pl = text.substr(0, p_plays);
+            std::string tv = localize_version_words(text.substr(p_plays + 7, p_the - (p_plays + 7)));
+            std::string fam = i18n::tr(text.substr(p_the + kMidRef.size(), p_msg - (p_the + kMidRef.size())).c_str());
+            std::string r1 = text.substr(p_msg + kYourMsg.size(), p_there - (p_msg + kYourMsg.size()));
+            std::string r2 = text.substr(p_there + kMidThere.size(), p_play - (p_there + kMidThere.size()));
+            snprintf(buf, sizeof buf,
+                     i18n::tr("%s plays %s: the %s messages of your versions do not fit together "
+                              "(revision %s there, %s here): playing %s together may not work"),
+                     pl.c_str(), tv.c_str(), fam.c_str(), r1.c_str(), r2.c_str(), fam.c_str());
+            return buf;
+        }
+    }
+    // 3. compat::fork_refuse_text / fork_not_let_in_text
+    const std::string kForkEnd = ": the two use different messages and cannot play together. Play with the same SporeCoop as the host";
+    if (size_t p_end = text.find(kForkEnd); p_end != std::string::npos) {
+        const std::string kF1 = " plays the Lineages fork of SporeCoop (";
+        const std::string kF2 = "); you have ";
+        if (size_t p1 = text.find(kF1); p1 != std::string::npos) {
+            size_t p2 = text.find(kF2, p1 + kF1.size());
+            if (p2 != std::string::npos && p2 < p_end) {
+                std::string other = text.substr(0, p1);
+                std::string ov = localize_version_words(text.substr(p1 + kF1.size(), p2 - (p1 + kF1.size())));
+                std::string mv = localize_version_words(text.substr(p2 + kF2.size(), p_end - (p2 + kF2.size())));
+                snprintf(buf, sizeof buf,
+                         i18n::tr("%s plays the Lineages fork of SporeCoop (%s); you have %s: the two use different "
+                                  "messages and cannot play together. Play with the same SporeCoop as the host"),
+                         other.c_str(), ov.c_str(), mv.c_str());
+                return buf;
+            }
+        }
+        const std::string kG2 = "; you have the Lineages fork of SporeCoop (";
+        if (size_t p1 = text.find(" plays "), p2 = text.find(kG2);
+            p1 != std::string::npos && p2 != std::string::npos && p1 < p2 && p2 + kG2.size() < p_end && text[p_end - 1] == ')') {
+            std::string other = text.substr(0, p1);
+            std::string ov = localize_version_words(text.substr(p1 + 7, p2 - (p1 + 7)));
+            std::string mv = localize_version_words(text.substr(p2 + kG2.size(), p_end - 1 - (p2 + kG2.size())));
+            snprintf(buf, sizeof buf,
+                     i18n::tr("%s plays %s; you have the Lineages fork of SporeCoop (%s): the two use different "
+                              "messages and cannot play together. Play with the same SporeCoop as the host"),
+                     other.c_str(), ov.c_str(), mv.c_str());
+            return buf;
+        }
+    }
+    const std::string kFn1 = " (the Lineages fork of SporeCoop, ";
+    const std::string kFn2 = ") was not let in: the fork's messages do not fit this SporeCoop";
+    if (size_t p1 = text.find(kFn1), p2 = text.find(kFn2); p1 != std::string::npos && p2 != std::string::npos && p1 < p2) {
+        std::string pl = text.substr(0, p1);
+        std::string tv = localize_version_words(text.substr(p1 + kFn1.size(), p2 - (p1 + kFn1.size())));
+        snprintf(buf, sizeof buf,
+                 i18n::tr("%s (the Lineages fork of SporeCoop, %s) was not let in: the fork's messages do not fit this SporeCoop"),
+                 pl.c_str(), tv.c_str());
+        return buf;
+    }
+    return text;
+}
+
+static std::string localize_disconnect_reason(const std::string& raw)
+{
+    if (raw.empty() || i18n::lang() == i18n::Lang::En)
+        return raw;
+    if (i18n::string_map().count(raw) > 0)
+        return i18n::tr(raw.c_str());
+    const std::string kRej = "rejected: ";
+    if (raw.rfind(kRej, 0) == 0) {
+        std::string rest = raw.substr(kRej.size());
+        std::string tr_rest;
+        const std::string kFullPfx = "session is full (the host takes ";
+        const std::string kFullSfx = " players)";
+        if (rest.rfind(kFullPfx, 0) == 0 && rest.size() > kFullPfx.size() + kFullSfx.size() &&
+            rest.compare(rest.size() - kFullSfx.size(), kFullSfx.size(), kFullSfx) == 0) {
+            int n = std::atoi(rest.substr(kFullPfx.size(), rest.size() - kFullPfx.size() - kFullSfx.size()).c_str());
+            char b[160];
+            snprintf(b, sizeof b, i18n::tr("session is full (the host takes %d players)"), n);
+            tr_rest = b;
+        } else if (i18n::string_map().count(rest) > 0) {
+            tr_rest = i18n::tr(rest.c_str());
+        } else {
+            tr_rest = localize_compat_text(rest);
+        }
+        return std::string(i18n::tr("rejected: ")) + tr_rest;
+    }
+    const std::string kRes = "cannot resolve ";
+    if (raw.rfind(kRes, 0) == 0) {
+        std::string host = raw.substr(kRes.size());
+        std::string tail;
+        const std::string kNs = " (the name server does not answer)";
+        if (host.size() >= kNs.size() && host.compare(host.size() - kNs.size(), kNs.size(), kNs) == 0) {
+            host.resize(host.size() - kNs.size());
+            tail = i18n::tr(" (the name server does not answer)");
+        }
+        return std::string(i18n::tr("cannot resolve ")) + host + tail;
+    }
+    return i18n::tr(raw.c_str());
+}
+
 static void handle_disconnected(const std::string& why)
 {
     // BUG-1760: never leak raw host/IP in support logs or streamer-mode Hide IP feed/chat on DNS failure
@@ -1064,7 +1254,7 @@ static void handle_disconnected(const std::string& why)
     settings::on_disconnect();
     sreport::on_disconnect();
     const std::string shown = coop_ui::mask_ip_now() ? safe_why : why;
-    std::string wtr = i18n::tr(shown.c_str());
+    std::string wtr = localize_disconnect_reason(shown);
     feed_kind(std::string(i18n::tr("Disconnected: ", "Отключено: ")) + wtr, "leave");
     coop_ui::session_event(false, wtr);
     chat_log(std::string("* ") + i18n::tr("disconnected: ", "отключено: ") + wtr);
@@ -1164,7 +1354,7 @@ static void handle_player_join(const net::PlayerInfo& p)
         // B6 (BUG-1137, owner decision 7): another 0.7.x is let in with this warning on both sides (a family of
         // another revision that the stage uses was refused by net::Session already)
         if (p.version.substr(0, p.version.find(',')) != g_sess.version.substr(0, g_sess.version.find(',')))
-            feed_kind(net::compat::warn_text(p.name, p.version, g_sess.version), "info");
+            feed_kind(localize_version_warn(p.name, p.version, g_sess.version), "info");
     }
     if (!g_sess.in_welcome()) { // BUG-1691: suppress bogus join toasts during initial MSG_WELCOME roster hydration
         feed_kind(p.name + i18n::tr(" joined the session", " вошёл в сессию"), "join"); // BUG-0129
@@ -1218,7 +1408,9 @@ static void handle_dna_message(net::Reader& r)
         dna_spend_sample(); // BUG-0466: a spend since the last tick is ours, not undone by this total
         total = std::max(0.f, total + g_dna_spend); // a spend not sent yet stays off
         float before = game::dna(), d = total - before;
-        bool own = tail.own() && (!tail.world || !g_world || tail.world == g_world);
+        bool world_ok = !tail.world || !g_world || tail.world == g_world;
+        bool own = tail.own() && world_ok;
+        bool has_bar = tail.has && world_ok && std::isfinite(tail.bar);
         g_own_heard = own;
         g_own_bar_heard = tail.has ? tail.bar : NAN;
         if (own && g_dna_bar_set_fix) {
@@ -1237,11 +1429,24 @@ static void handle_dna_message(net::Reader& r)
                 for (auto& p : parts)
                     dna_note(p, g_sess.my_id());
             }
-        } else if (d != 0) {
-            LOG("dna: %.0f -> %.0f cause=%s", before, total, dna_ledger::causes_text(parts).c_str());
-            game::dna_add_raw(d); // through the game so the UI/progress updates
-            for (auto& p : parts)
-                dna_note(p, g_sess.my_id());
+        } else {
+            // BUG-2023: in Shared Pool mode (all.shared_dna == 1), also catch up the evolution bar via tail.bar so
+            // Guest's brain level / max HP / migration progress never lags behind Host after editor spends or reloads.
+            float cur_bar = has_bar ? game::evolution_bar() : NAN;
+            bool need_bar = has_bar && g_dna_bar_set_fix && std::isfinite(cur_bar) &&
+                            tail.bar > cur_bar + 0.5f && tail.bar - cur_bar < dna_own::kMaxStep;
+            if (need_bar) {
+                LOG("dna: %.0f -> %.0f, bar %.1f -> party %.1f (shared, BUG-2023) cause=%s", before, total, cur_bar,
+                    tail.bar, dna_ledger::causes_text(parts).c_str());
+                game::dna_set_and_bar(total, tail.bar - cur_bar);
+                for (auto& p : parts)
+                    dna_note(p, g_sess.my_id());
+            } else if (d != 0) {
+                LOG("dna: %.0f -> %.0f cause=%s", before, total, dna_ledger::causes_text(parts).c_str());
+                game::dna_add_raw(d); // through the game so the UI/progress updates
+                for (auto& p : parts)
+                    dna_note(p, g_sess.my_id());
+            }
         }
         dna_spend_resync();
         g_dna_rx++;
@@ -1378,6 +1583,16 @@ static void handle_dna_add_message(uint8_t from, net::Reader& r)
     }
 }
 
+static double g_world_time_slew_at = 0.0;
+static double g_offer_received_at = 0.0; // BUG-2026: 0.5 s click-through guard after kVoteOffer arrival
+LIFECYCLE_STATE(
+    "core.session_glue_guards", lifecycle::kSession, nullptr,
+    [] {
+        g_world_time_slew_at = 0.0;
+        g_offer_received_at = 0.0;
+    },
+    []() -> size_t { return 0; });
+
 static void handle_world_time_message(net::Reader& r)
 {
     net::Quat q;
@@ -1390,8 +1605,33 @@ static void handle_world_time_message(net::Reader& r)
     float inv = 1.f / std::sqrt(norm2);
     q.x *= inv; q.y *= inv; q.z *= inv; q.w *= inv;
     if (game::avatar() && !wsync::owns_time_of_day() && // BUG-0579: else the wsync row
-        !adventure_sky_own(game::mode_id()))            // BUG-0789
+        !adventure_sky_own(game::mode_id())) {          // BUG-0789
+        // BUG-2023: slew smoothly over ~2 s in Creature stage instead of snapping abruptly after editor exit.
+        net::Quat cur;
+        if (game::in_creature_stage() && game::time_of_day(cur)) {
+            double now = H ? H->time_seconds() : 0.0;
+            double dt = (g_world_time_slew_at > 0.0 && now > g_world_time_slew_at) ? (now - g_world_time_slew_at) : 0.0;
+            g_world_time_slew_at = now;
+            float dot = cur.x * q.x + cur.y * q.y + cur.z * q.z + cur.w * q.w;
+            if (dot < 0.f) {
+                q.x = -q.x; q.y = -q.y; q.z = -q.z; q.w = -q.w;
+                dot = -dot;
+            }
+            if (1.f - dot > 1e-4f) {
+                float alpha = (dt > 0.0 && dt < 2.0) ? std::clamp((float)(dt / 2.0), 0.1f, 0.5f) : 0.25f;
+                net::Quat mix{cur.x + (q.x - cur.x) * alpha, cur.y + (q.y - cur.y) * alpha,
+                              cur.z + (q.z - cur.z) * alpha, cur.w + (q.w - cur.w) * alpha};
+                float m2 = mix.x * mix.x + mix.y * mix.y + mix.z * mix.z + mix.w * mix.w;
+                if (std::isfinite(m2) && m2 > 1e-6f) {
+                    float mi = 1.f / std::sqrt(m2);
+                    mix.x *= mi; mix.y *= mi; mix.z *= mi; mix.w *= mi;
+                    game::set_time_of_day(mix);
+                    return;
+                }
+            }
+        }
         game::set_time_of_day(q);
+    }
 }
 
 static void handle_vote_message(net::Reader& r)
@@ -1413,7 +1653,9 @@ static void handle_vote_message(net::Reader& r)
         }
         g_vote_stats.offers_got++;
         g_offer_editor = editor;
-        g_offer_until = H->time_seconds() + (left > 0 ? left : kOfferSeconds);
+        g_offer_received_at = H->time_seconds();
+        g_offer_until = g_offer_received_at + (left > 0 ? left : kOfferSeconds);
+        coop_ui::vote_changed(); // BUG-2026: disarm stale Ready clicks when the button switches to Evolve now
         trace::line("vote", "offer by the host: '%s' editor=%s", text.c_str(), trace::hex(editor).c_str());
         feed(text);
         if (!coop_ui::is_open()) {
@@ -1503,8 +1745,9 @@ static void handle_notice_message(uint8_t from, net::Reader& r)
     if (g_sess.role() == net::Role::Host)
         notice(t, from); // relay to the other guests
     else {
-        feed(t);
-        chat_log("* " + t);
+        std::string shown = i18n::tr(t.c_str());
+        feed(shown);
+        chat_log("* " + shown);
     }
 }
 
@@ -1769,12 +2012,13 @@ void setup_callbacks()
     g_sess.cb.player_join = handle_player_join;
     g_sess.cb.custom = handle_custom_message;
     g_sess.cb.old_peer = [](uint8_t, const std::string& name) { // BUG-0219: once per player and join
-        feed_kind(net::compat::warn_text(name, "", g_sess.version), "info");
+        feed_kind(localize_version_warn(name, "", g_sess.version), "info");
     };
     g_sess.cb.compat = [](uint8_t, const std::string& text, bool refused) { // B6 (BUG-1137)
         H->log(M, SK_WARN, "compat: %s", text.c_str());
-        feed_kind(text, refused ? "leave" : "info");
-        chat_log("* " + text);
+        std::string shown = localize_compat_text(text);
+        feed_kind(shown, refused ? "leave" : "info");
+        chat_log("* " + shown);
     };
     g_sess.cb.player_leave = handle_player_leave;
     g_sess.cb.player_state = handle_player_state;
@@ -1900,6 +2144,10 @@ void set_role(uint8_t role)
 void set_ready(bool on)
 {
     if (g_offer_editor && !g_vote.active && g_sess.role() == net::Role::Client) { // BUG-0516: "Evolve now"
+        if (!on)
+            return; // BUG-2026: never open editor when un-readying
+        if (H && H->time_seconds() - g_offer_received_at < 0.5)
+            return; // BUG-2026: 0.5 s guard after kVoteOffer arrival against accidental click-through
         offer_take();
         return;
     }

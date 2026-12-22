@@ -553,6 +553,117 @@ static void test_wave2_i18n_and_ui()
     }
 }
 
+static void test_bug2019_2020_2021_i18n_and_layout()
+{
+    printf("BUG-2019/2020/2021: 5-lang stream audit keys, RU plurals, capitalization, F9 Settings tag width & toast wrap\n");
+    const i18n::Lang langs[5] = {i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh};
+    const i18n::Lang non_en[4] = {i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh};
+
+    const char* const kAuditKeys[] = {
+        // BUG-2019: version mismatch, Rivals reasons, shared res, disconnect, autoupdate, Civ/Tribe/Creature notices
+        "%s plays SporeCoop %s; you have SporeCoop %s: some things may not match",
+        "%s plays %s; you have %s: some things may not match",
+        "an older SporeCoop (before 0.7.4)",
+        "species impressed", "trade route", "allied trade", "npc alliance", "npc diplomacy",
+        "city subjugated", "alliance gift", "tribe music", "tribe conquered", "tribe allied",
+        "mission", "trade", "gift", "space", "allied empires", "console",
+        "%s earned %.0f food (shared)", "%s spent %.0f food (shared)",
+        "%s earned %.0f money (shared)", "%s spent %.0f money (shared)",
+        "host closed the session", "no answer from host (timeout)", "connection to host lost (timeout)",
+        "rejected: invalid player id from host",
+        "the host closed the connection: too much data was waiting for this game",
+        "the host closed the connection: this game sent more data than the host can read",
+        "rejected: ", "cannot resolve ", " (the name server does not answer)",
+        "SporeCoop %s is available: open Co-op and press Update",
+        "SporeCoop %s is installed: restart Spore to use it",
+        "The update failed: %s",
+        "Red", "Blue", "Green", "Yellow", "Purple", "Orange", "Cyan", "Pink", "Teal", "Brown",
+        "Military", "Religious", "Economic",
+        "%s reclaimed their rival nation",
+        "%s took command of a %s rival nation",
+        "%s took command of the %s %s rival nation",
+        "%s took command of the %s %s nation",
+        "superweapon: not fired (not enough money of your own, or it cannot fire now)",
+        "superweapon blocked: rival capitals are inviolable",
+        "superweapon refused: need %.0f Sporebucks (have %.0f)",
+        "superweapon: not fired (locked or cooling down)",
+        "planner: not enough Sporebucks (need %.0f, have %.0f)",
+        "planner: not enough Sporebucks (need %.0f)",
+        "the city was not bought: not enough money or no trade route in the host's game",
+        "the city was not bought: the host has that city open in the planner",
+        "Air vehicles unlock at 4 cities",
+        "Rival capitals cannot be bought out",
+        "Rival capital is protected from superweapons",
+        "Waiting for players to load into Civilization...",
+        "City Planner paused: rival waiting",
+        "Creature draft payout: +%d food!",
+        "Tribe quota: you own %d/%d, %d slot(s) reserved for teammates",
+        "Tribal Outfitter opens",
+        "Rescue unavailable: partner too far",
+        "Rescue unavailable: partner in editor",
+        "partner too far", "partner in editor",
+        // BUG-2020 & BUG-2021
+        ": they are in your editor too",
+        "Evolution starts", "The editor opens",
+        "off (Rivals)", "Kept for Together: %s",
+        " (next stage)", "Skip catch-up",
+        " [high tier: blocked at start]",
+    };
+    for (const char* k : kAuditKeys) {
+        CHECK(i18n::string_map().count(k) == 1);
+        for (i18n::Lang l : non_en) {
+            std::string tr = i18n::tr_lang(l, k);
+            CHECK(!tr.empty() && utf8::valid(tr) && tr != k);
+        }
+    }
+
+    // BUG-2020: Russian parts unlock plural forms (1 / 2-4 / 5-20 / 21 / 22-24 / 25) and plural editor suffix
+    CHECK(i18n::parts_count_text(1, false, i18n::Lang::Ru) == "новую часть существа");
+    CHECK(i18n::parts_count_text(2, false, i18n::Lang::Ru) == "2 новые части существа");
+    CHECK(i18n::parts_count_text(4, false, i18n::Lang::Ru) == "4 новые части существа");
+    CHECK(i18n::parts_count_text(5, false, i18n::Lang::Ru) == "5 новых частей существа");
+    CHECK(i18n::parts_count_text(11, false, i18n::Lang::Ru) == "11 новых частей существа");
+    CHECK(i18n::parts_count_text(14, false, i18n::Lang::Ru) == "14 новых частей существа");
+    CHECK(i18n::parts_count_text(21, false, i18n::Lang::Ru) == "21 новую часть существа");
+    CHECK(i18n::parts_count_text(23, false, i18n::Lang::Ru) == "23 новые части существа");
+    CHECK(i18n::parts_count_text(1, true, i18n::Lang::Ru) == "новую часть клетки");
+    CHECK(i18n::parts_count_text(3, true, i18n::Lang::Ru) == "3 новые части клетки");
+    CHECK(i18n::parts_count_text(5, true, i18n::Lang::Ru) == "5 новых частей клетки");
+    CHECK(std::string(i18n::parts_in_editor_suffix(1, i18n::Lang::Ru)) == ": она уже есть и в вашем редакторе");
+    CHECK(std::string(i18n::parts_in_editor_suffix(2, i18n::Lang::Ru)) == ": они уже есть и в вашем редакторе");
+    CHECK(std::string(i18n::parts_in_editor_suffix(1, i18n::Lang::En)) == ": it is in your editor too");
+    CHECK(std::string(i18n::parts_in_editor_suffix(3, i18n::Lang::En)) == ": they are in your editor too");
+
+    // BUG-2020: evolution offer RU wording completed & Civ queued-order phrases capitalized in RU/HU/ES
+    CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, " evolves now: press Evolve now (F9) to evolve yours too")) ==
+          " эволюционирует: нажмите «Эволюция» (F9), чтобы присоединиться");
+    CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, "your command")) == "Ваш приказ");
+    CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, "your purchase")) == "Ваша покупка");
+    CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, "selling your vehicle")) == "Продажа техники");
+    CHECK(std::string(i18n::tr_lang(i18n::Lang::Ru, "your purchase of the city")) == "Покупка города");
+
+    // BUG-2020: wide Cyrillic uppercase toast wraps cleanly inside label_max - 48 px (432 px on 560 px card)
+    {
+        auto ls = notify_text::lines_of("У нации DERMOGEN новые постройки и техника", 432.f);
+        CHECK(ls.size() >= 1 && ls.size() <= 2);
+        for (const auto& ln : ls) {
+            CHECK(utf8::valid(ln));
+            CHECK(tooltip_wrap::measure(ln) <= 432.f);
+        }
+    }
+
+    // BUG-2021: F9 Settings Rivals tag fits the 160 px tag box in all 5 languages, and all 38 RU labels fit 370 px untruncated
+    for (i18n::Lang l : langs) {
+        std::string tag = i18n::tr_lang(l, "off (Rivals)");
+        CHECK(tooltip_wrap::measure(tag) <= 156.f);
+    }
+    for (int id = 0; id < settings::kCount; id++) {
+        const auto& d = settings::kDefs[id];
+        std::string ru_lbl = i18n::setting_label(d.key, d.label, i18n::Lang::Ru);
+        CHECK(tooltip_wrap::measure(ru_lbl) <= 370.f);
+    }
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--old")) {
@@ -574,6 +685,7 @@ int main(int argc, char** argv)
         test_i18n_integrity_and_privacy();
         test_bug1797_1799_settings_and_notify_kind();
         test_wave2_i18n_and_ui();
+        test_bug2019_2020_2021_i18n_and_layout();
     }
     printf(g_fail ? "FAILED (%d)\n" : "ALL OK\n", g_fail);
     return g_fail ? 1 : 0;

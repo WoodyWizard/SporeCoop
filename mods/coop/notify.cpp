@@ -176,7 +176,8 @@ static void build(void*)
     screen(sw, sh, root);
     float card_w = card_width(sw);
     float label_max = std::max(120.f, card_w - 80.f);
-    float wrap_px = std::max(90.f, label_max - 34.f);
+    // BUG-2020: reserve extra wrap headroom so wide Cyrillic/uppercase lines never clip at the right edge
+    float wrap_px = std::max(90.f, label_max - 48.f);
     for (auto& [text, given] : q) {
         if (refresh_visible(text))
             continue;
@@ -204,7 +205,8 @@ static void build(void*)
         for (size_t li = 0; li < lines.size(); li++) {
             float y0 = lines.size() == 1 ? 0.f : (lines.size() == 2 ? (li == 0 ? 5.f : 27.f) : (5.f + (float)li * 23.f));
             float h = lines.size() == 1 ? card_h : (lines.size() == 2 ? 26.f : 24.f);
-            sui::Rect lr{68.f, y0, 68.f + std::min(text_w(lines[li]), label_max), y0 + h};
+            // BUG-2020: give left-aligned toast labels the full card label width instead of tight estimated text_w
+            sui::Rect lr{68.f, y0, 68.f + label_max, y0 + h};
             if (sui::Win l = sui::label(w, lr, lines[li], font, 0xFFFFFFFF, sui::kAlignLeft)) {
                 sui::set_flag(l, sui::kFlagIgnoreMouse, true);
                 labels.push_back(l);

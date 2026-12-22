@@ -51,6 +51,10 @@ COOP_FIX("rivals.together_guard", "BUG-1623", g_together_relations_guard,
 
 static State g_state;
 static Config g_lobby_config;            // BUG-1579: lobby's configured preset preserved across loaded Together saves
+static bool g_lobby_dist_edited = false; // BUG-2021: explicit lobby BaseDistance edit preserved over save load
+static bool g_catchup_skipped[kMaxPlayers] = {}; // BUG-2021: trailing players who clicked Skip catch-up
+static constexpr uint32_t kCatchupSkipItemId = 0xFFFFFFFFu;
+static constexpr double kCivCatchupWrapupSecs = 20.0;
 static bool g_together_save_suppressed = false;
 static bool g_have_snapshot = false;
 static bool g_fast_timers = false;
@@ -573,7 +577,12 @@ static void disk_load_if_opened()
         g_race_store_world = w->world;
         g_race_world = modes::current_world();
         g_state.config = g_persisted.config;
-        g_lobby_config = g_persisted.config;
+        if (g_lobby_dist_edited) {
+            g_state.config.base_distance = g_lobby_config.base_distance;
+            g_persisted.config.base_distance = g_lobby_config.base_distance;
+            g_lobby_dist_edited = false;
+        }
+        g_lobby_config = g_state.config;
         g_state.chronicle.history = g_persisted.history;
         apply_persisted_for_present_players();
         if (H && M)
@@ -667,6 +676,14 @@ static void disk_load_if_opened()
         }
         g_store_reads++;
         g_state.config = g_persisted.config;
+        // BUG-2021: respect an explicit lobby BaseDistance edit; otherwise sync lobby config to the loaded save.
+        if (g_lobby_dist_edited) {
+            g_state.config.base_distance = g_lobby_config.base_distance;
+            g_persisted.config.base_distance = g_lobby_config.base_distance;
+            g_lobby_dist_edited = false;
+        } else {
+            g_lobby_config.base_distance = g_state.config.base_distance;
+        }
         g_state.chronicle.history = g_persisted.history;
         apply_persisted_for_present_players();
         if (H && M)
@@ -748,8 +765,16 @@ static bool g_store_reg = store::add({kStoreFeature, disk_save, disk_adopt, disk
 SESSION_STATE(
     "rivals.session", nullptr,
     [] {
+        // BUG-2021: preserve the user's explicit lobby BaseDistance preference across offline -> Host startup.
+        BaseDistance keep_dist = g_lobby_config.base_distance;
+        bool keep_dist_edited = g_lobby_dist_edited;
         g_state.reset_all();
         g_lobby_config = Config{};
+        g_lobby_config.base_distance = keep_dist;
+        g_state.config.base_distance = keep_dist;
+        g_lobby_dist_edited = keep_dist_edited;
+        for (int i = 0; i < kMaxPlayers; i++)
+            g_catchup_skipped[i] = false;
         g_together_save_suppressed = false;
         g_persisted = PersistedWorld{};
         g_persisted_world.clear();
@@ -942,9 +967,9 @@ static std::string render_rivals_event(uint8_t viewer, uint8_t code, uint8_t a, 
                 if (st == Stage::Tribe && valid_player(a)) {
                     const auto& wp = g_state.race.players[a];
                     int need = wp.extra >= 1.0f ? (int)wp.extra : std::max(1, (int)wp.stat_b / 2 + 1);
-                    snprintf(buf, sizeof buf, "%s %s %s (%.0f/%d, >50%% NPC)! %d %s", name_of(a).c_str(),
-                             tr("wins the", "побеждает на этапе"), tr_stage(st), wp.primary, need, (int)value,
-                             tr("s left to catch up", "с на завершение"));
+                    snprintf(buf, sizeof buf, "%s %s %s (%s %.0f, %s %d)! %d %s", name_of(a).c_str(),
+                             tr("wins the", "побеждает на этапе"), tr_stage(st), tr("cap.", "захв."), wp.primary,
+                             tr("goal", "цель"), need, (int)value, tr("s left to catch up", "с на завершение"));
                     return buf;
                 }
                 snprintf(buf, sizeof buf, tr("%s wins the %s stage! %d s left to catch up",
@@ -1202,6 +1227,73 @@ static std::string host_apply_influence(uint8_t actor, InfluenceAction action, u
     return "";
 }
 
+static std::string host_apply_catchup_skip(uint8_t actor)
+{
+    if (!g_rivals_core_fix)
+        return "rivals.core is off";
+    if (!is_host())
+        return "not host";
+    if (!valid_player(actor))
+        return "invalid player";
+    if (!g_state.race.catchup_active || g_state.race.players[actor].finish_rank > 0)
+        return "";
+    g_catchup_skipped[actor] = true;
+    bool all_done = true;
+    for (int i = 0; i < kMaxPlayers; i++) {
+        if (g_state.race.players[i].present && g_state.race.players[i].finish_rank == 0 && !g_catchup_skipped[i]) {
+            all_done = false;
+            break;
+        }
+    }
+    if (all_done) {
+        for (int i = 0; i < kMaxPlayers; i++)
+            g_catchup_skipped[i] = false;
+        g_state.race.catchup_active = false;
+        g_state.race.catchup_remaining_secs = 0.0;
+        g_state.race.stage_finished = true;
+        host_broadcast(true);
+        std::string msg = render_rivals_event(0, wire::rivals::E_RACE, g_state.race.winner, 0, 0, "");
+        emit_notice(msg);
+        send_event_to_guests(wire::rivals::E_RACE, g_state.race.winner, 0, 0, msg);
+        if (auto* hk = active_stage_hooks(g_state.race.stage); hk && hk->on_stage_race_end)
+            hk->on_stage_race_end(g_state.race.winner);
+    } else {
+        char buf[160];
+        if (actor == 0)
+            emit_notice(tr("You skipped the catch-up timer", "Вы пропустили таймер догона"));
+        else {
+            snprintf(buf, sizeof buf, tr("%s skipped the catch-up timer", "%s пропустил(а) таймер догона"),
+                     name_of(actor).c_str());
+            emit_notice(buf);
+        }
+    }
+    return "";
+}
+
+static std::string request_catchup_skip()
+{
+    if (!g_rivals_core_fix)
+        return "rivals.core is off";
+    if (is_host())
+        return host_apply_catchup_skip(0);
+    if (is_guest()) {
+        if (!peer_reads_rivals(0))
+            return "host does not support MSG_RIVALS";
+        uint8_t me = my_id();
+        if (valid_player(me))
+            g_catchup_skipped[me] = true;
+        wire::rivals::DraftReq req{1, kCatchupSkipItemId};
+        net::Writer w;
+        w.u8(wire::rivals::K_DRAFT_REQ);
+        req.write(w);
+        C.sess->send_reliable_to(0, net::MSG_RIVALS, w);
+        g_tx++;
+        emit_notice(tr("You skipped the catch-up timer", "Вы пропустили таймер догона"));
+        return "";
+    }
+    return "not connected";
+}
+
 static std::string host_apply_draft(uint8_t actor, bool skip, uint32_t item_id)
 {
     if (!g_rivals_core_fix)
@@ -1242,6 +1334,9 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     C = std::move(ctx);
     g_state.reset_all();
     g_lobby_config = Config{};
+    g_lobby_dist_edited = false;
+    for (int i = 0; i < kMaxPlayers; i++)
+        g_catchup_skipped[i] = false;
     g_together_save_suppressed = false;
     g_have_snapshot = false;
     g_fast_timers = false;
@@ -1361,6 +1456,10 @@ void on_message(uint8_t from, net::Reader& r)
             return;
         }
         sn.apply_to(g_state, now_s());
+        if (!g_state.race.catchup_active) {
+            for (int i = 0; i < kMaxPlayers; i++)
+                g_catchup_skipped[i] = false;
+        }
         g_have_snapshot = true;
         g_rx++;
         sync_space_rivalry();
@@ -1410,7 +1509,10 @@ void on_message(uint8_t from, net::Reader& r)
             return;
         }
         g_rx++;
-        std::string err = host_apply_draft(from, req.skip != 0, req.item_id);
+        std::string err = (req.skip != 0 && req.item_id == kCatchupSkipItemId && !g_state.draft.active &&
+                           g_state.race.catchup_active)
+                              ? host_apply_catchup_skip(from)
+                              : host_apply_draft(from, req.skip != 0, req.item_id);
         if (!err.empty())
             send_event_to(from, wire::rivals::E_DRAFT, from, 0, -1, "Rivals: " + err);
     } else {
@@ -1423,6 +1525,7 @@ void on_player_join(uint8_t id)
     if (!g_rivals_core_fix || !is_host())
         return;
     if (valid_player(id)) {
+        g_catchup_skipped[id] = false;
         g_state.race.players[id].player_id = id;
         g_state.race.players[id].present = true;
     }
@@ -1441,6 +1544,7 @@ void on_player_leave(uint8_t id)
     uint8_t draft_winner = g_state.draft.winner;
     int32_t draft_payout = g_state.draft.winner_payout;
     if (valid_player(id)) {
+        g_catchup_skipped[id] = false;
         // CORE-03 / GD-17 (BUG-1817): persist departing player's full Rivals state (relations, break notices,
         // Influence, protections, finish rank, draft payout, Chronicle) under their stable key before clearing slot.
         const bool had_stable_key = !g_slot_keys[id].empty() || !store::key_of(id).empty();
@@ -1550,6 +1654,8 @@ void on_stage_change(uint32_t from_mode, uint32_t to_mode)
             bool pres[kMaxPlayers];
             fill_present(pres);
             if (g_state.on_stage_enter(to_s, pres, world_changed)) {
+                for (int i = 0; i < kMaxPlayers; i++)
+                    g_catchup_skipped[i] = false;
                 g_persisted.finish_rank_by_key.clear();
                 g_persisted.protections_by_key.clear();
                 for (auto& [k, si] : g_persisted.inf_by_key) {
@@ -1691,8 +1797,18 @@ bool set_base_distance(BaseDistance d)
     g_state.config.base_distance = d;
     g_state.config.clamp();
     g_lobby_config.base_distance = g_state.config.base_distance;
+    g_lobby_dist_edited = !settings::started();
     if (is_host())
         host_broadcast(true);
+    // BUG-2021: explain mid-stage BaseDistance edits clearly so hosts know existing bases do not teleport.
+    if (settings::started() && valid_stage(current_stage())) {
+        char msg[200];
+        snprintf(msg, sizeof msg,
+                 tr("Base distance set to %s (applies to next stage or newly arriving players)",
+                    "Дистанция баз: %s (применится на следующем этапе или для новых игроков)"),
+                 tr_dist(g_state.config.base_distance));
+        emit_notice(msg);
+    }
     return true;
 }
 
@@ -1758,6 +1874,15 @@ uint8_t report_stage_complete(uint8_t player_id)
     for (int i = 0; i < kMaxPlayers; i++)
         g_state.race.players[i].present = pres[i];
     double cu = (g_fast_timers && g_fast_catchup_secs > 0.0) ? g_fast_catchup_secs : (double)g_state.config.catchup_secs;
+    // BUG-2021: once a Civ winner holds >= need (>50% of all contestable cities), remaining non-winner cities are
+    // strictly < need so no other player can mathematically claim majority; wrap up cleanly in 20 s instead of 180-300 s.
+    if (g_state.race.stage == Stage::Civ && g_state.race.winner == 255 && cu > kCivCatchupWrapupSecs) {
+        const auto& wp = g_state.race.players[player_id];
+        int need = (int)std::lround(wp.extra);
+        int wcap = (int)std::lround(wp.primary);
+        if (need >= 1 && wcap >= need)
+            cu = kCivCatchupWrapupSecs;
+    }
     uint8_t rank = g_state.race.report_complete(player_id, active_player_count(), cu, now_s());
     if (rank > 0) {
         int32_t pts = rank == 1 ? kPtsStageWin : (rank == 2 ? kPtsSecond : (rank == 3 ? kPtsThird : 0));
@@ -2246,8 +2371,10 @@ std::vector<UiRow> ui_rows()
                         tr("How many items/parts other players may copy from the stage winner during the end-of-stage Draft.",
                            "Сколько наград или фрагментов другие игроки могут скопировать у победителя на драфте в конце этапа.")});
 
-        snprintf(buf, sizeof buf, "%s: %s", tr("Base distance", "Дистанция баз"),
-                 tr_dist(g_state.config.base_distance));
+        bool dist_next_stage = started && (cur_st == Stage::Tribe || cur_st == Stage::Civ || cur_st == Stage::Space);
+        snprintf(buf, sizeof buf, "%s: %s%s", tr("Base distance", "Дистанция баз"),
+                 tr_dist(g_state.config.base_distance),
+                 dist_next_stage ? tr(" (next stage)", " (след. этап)") : "");
         rows.push_back({buf,
                         host ? tr("Cycle", "Сменить") : "",
                         host ? std::function<void()>([] {
@@ -2356,8 +2483,9 @@ std::vector<UiRow> ui_rows()
         }
 
         // Section C: Race Progress & Catch-up Timer (11.5, all 4 players visible on Page 1!)
-        bool show_race = !g_together_relations_guard ||
-                         (!valid_stage(cur_st) ? g_state.config.any_rivals() : stage_is_rivals(cur_st));
+        // BUG-2020: omit the Race Progress section in Galaxy Menu (Stage::None) so "Race progress (None)" never appears.
+        if (valid_stage(cur_st)) {
+        bool show_race = !g_together_relations_guard || stage_is_rivals(cur_st);
         if (!show_race) {
             rows.push_back({tr("Current stage: Together (no race)", "Текущий этап: Вместе (без гонки)"), "", nullptr,
                             kDim,
@@ -2365,10 +2493,15 @@ std::vector<UiRow> ui_rows()
                                "Этот этап идёт в режиме Вместе: все игроки развиваются одной командой.")});
         } else {
             if (g_state.race.catchup_active) {
+                bool can_skip_cu = valid_player(me) && g_state.race.players[me].finish_rank == 0 && !g_catchup_skipped[me];
                 snprintf(buf, sizeof buf, "%s: %s %s (%.0f %s)", tr("RACE", "ГОНКА"),
                          name_of(g_state.race.winner).c_str(), tr("won! Catch-up", "победил! Догон"),
                          g_state.race.catchup_remaining_secs, tr("s", "с"));
-                rows.push_back({buf, "", nullptr, kYellow,
+                rows.push_back({buf,
+                                can_skip_cu ? tr("Skip catch-up", "Пропустить догон") : "",
+                                can_skip_cu ? std::function<void()>([report_ui_err] { report_ui_err(request_catchup_skip()); })
+                                            : nullptr,
+                                kYellow,
                                 tr("The leader finished the stage! Remaining players have until the catch-up timer ends to finish.",
                                    "Лидер завершил этап! У остальных есть время до конца таймера догона, чтобы финишировать.")});
             } else {
@@ -2394,10 +2527,12 @@ std::vector<UiRow> ui_rows()
                 if (cur_st == Stage::Tribe) {
                     int need = pr.extra >= 1.0f ? (int)pr.extra : std::max(1, (int)pr.stat_b / 2 + 1);
                     if (show_econ)
-                        snprintf(buf, sizeof buf, "  %s: %.0f/%d (>50%% NPC) | %s %.0f | %u%s", p.name.c_str(),
-                                 pr.primary, need, tr("Food", "Еда"), pr.secondary, (unsigned)pr.stat_a, rnk);
+                        snprintf(buf, sizeof buf, "  %s: %s %.0f, %s %d (>50%% NPC) | %s %.0f | %u%s", p.name.c_str(),
+                                 tr("cap.", "захв."), pr.primary, tr("goal", "цель"), need, tr("Food", "Еда"),
+                                 pr.secondary, (unsigned)pr.stat_a, rnk);
                     else
-                        snprintf(buf, sizeof buf, "  %s: %.0f/%d (>50%% NPC)%s", p.name.c_str(), pr.primary, need, rnk);
+                        snprintf(buf, sizeof buf, "  %s: %s %.0f, %s %d (>50%% NPC)%s", p.name.c_str(),
+                                 tr("cap.", "захв."), pr.primary, tr("goal", "цель"), need, rnk);
                     row_tip = show_econ
                                   ? tr("Tribe race: subjugated NPC tribes vs target, food stockpile, and tribe population.",
                                        "Гонка Племени: покорено племён NPC к цели, запас еды и число соплеменников.")
@@ -2407,11 +2542,12 @@ std::vector<UiRow> ui_rows()
                     int need = pr.extra >= 1.0f ? (int)pr.extra : std::max(1, (int)pr.stat_b);
                     int total_cities = pr.stat_a > 0 ? (int)pr.stat_a : ((int)pr.primary + 1);
                     if (show_econ)
-                        snprintf(buf, sizeof buf, "  %s: %d %s (%s %.0f/%d) | $%.0f%s", p.name.c_str(), total_cities,
-                                 tr("cities", "гор."), tr("cap.", "захв."), pr.primary, need, pr.secondary, rnk);
+                        snprintf(buf, sizeof buf, "  %s: %d %s (%s %.0f, %s %d) | $%.0f%s", p.name.c_str(), total_cities,
+                                 tr("cities", "гор."), tr("cap.", "захв."), pr.primary, tr("goal", "цель"), need,
+                                 pr.secondary, rnk);
                     else
-                        snprintf(buf, sizeof buf, "  %s: %d %s (%s %.0f/%d)%s", p.name.c_str(), total_cities,
-                                 tr("cities", "гор."), tr("cap.", "захв."), pr.primary, need, rnk);
+                        snprintf(buf, sizeof buf, "  %s: %d %s (%s %.0f, %s %d)%s", p.name.c_str(), total_cities,
+                                 tr("cities", "гор."), tr("cap.", "захв."), pr.primary, tr("goal", "цель"), need, rnk);
                     row_tip = show_econ
                                   ? tr("Total cities owned (captured non-capital cities / target to win) and Sporebucks.",
                                        "Всего городов (захвачено нестоличных городов / цель для победы) и спорлинги.")
@@ -2450,6 +2586,7 @@ std::vector<UiRow> ui_rows()
                 }
                 rows.push_back({buf, "", nullptr, pr.finish_rank == 1 ? kGreen : 0, row_tip});
             }
+        }
         }
 
         // Section D: Player Relations (11.4, BUG-1623: hidden in Together stages)

@@ -30,6 +30,7 @@
 #include "history_logic.h"
 #include "civ_rivals.h"
 #include "civ_wallet.h"
+#include "creations.h"
 #include "i18n.h"
 #include "rivals.h"
 #include "settings.h"
@@ -40,6 +41,10 @@
 #include "world.h"
 #include "fixes.h"
 #include "../../sporekit/display_logic.h"
+
+namespace creations {
+bool choice_starter_blocked(Kind k, int* out_cost = nullptr, int* out_max_abil = nullptr, bool* out_outfit = nullptr);
+}
 
 namespace coop_ui {
 
@@ -105,7 +110,7 @@ constexpr uint32_t kIdMenuButton = 0xC00F0001, kIdDialog = 0xC00F0100;
 constexpr uint32_t kIdMainMenu = 0x0615A5FF, kIdShare = 0x0615B616;
 constexpr uint32_t kDialogLayout = 0x34A6339E; // the game's account dialog (frame, logo, close)
 constexpr uint32_t kGold = 0xFFFFCC4D, kWhite = 0xFFFFFFFF, kDim = 0xFF9DB8CC, kGreen = 0xFF8CF08C,
-                   kRed = 0xFFFF7A6A, kYellow = 0xFFFFD866;
+                   kRed = 0xFFFF7A6A, kYellow = 0xFFFFD866, kOrange = 0xFFFF9A3C;
 constexpr float kW = 760, kH = 660; // the lobby rows, the host's "Ask the players" row, the footer (version, "Report a problem")
 constexpr int kSpaceRows = 12;
 constexpr int kRivalsRows = 12;
@@ -557,6 +562,9 @@ static int g_dd_id = -1;
 static void open_worlds_dropdown(Win anchor, const std::vector<SavedWorld>& worlds, const std::string& non_default_slot);
 static std::map<std::string, Win> g_named; // for tests (coop.uistate)
 static bool g_row_creation; // BUG-1289: the row shows the creature choice (in Civ too, where the arrows pick a role)
+static bool g_creation_starter_warn = false; // BUG-2021: Guest picked an over-tier creature/cell in Lobby
+static int g_creation_warn_cost = 0, g_creation_warn_abil = 0;
+static bool g_creation_warn_outfit = false;
 
 static Win add_label(std::vector<Win>& page, const Rect& r, const std::string& t, uint32_t argb,
                      int align = sui::kAlignLeft)
@@ -1642,6 +1650,7 @@ static void build_dialog()
     D.chat_down = add_button(arrows, "chatdown", {722, 398, 756, 428}, "v", [] { g_chat_scroll--; g_dirty = true; });
     // the own creation of this stage: "My creature: Kirgle  < >"
     D.creation = add_label(L, {40, 434, 560, 460}, "", kGold);
+    g_named["creationline"] = D.creation;
     D.creation_prev = add_button(L, "cprev", {570, 430, 640, 460}, "<", [] {
         bool civ_rivals_on = A.mode && A.mode() == modes::kCiv && rivals::stage_is_rivals(rivals::Stage::Civ);
         if (A.mode && A.mode() == 0x1654C04 && A.civ_role_cycle && !g_row_creation && !civ_rivals_on)
@@ -1839,10 +1848,11 @@ static void build_dialog()
     for (int i = 0; i < kSetRows; i++) {
         float y = 160.f + i * 27;
         char nm[16];
-        D.set_label[i] = add_label(G, {40, y + 1, 436, y + 25}, "", kWhite);
+        // BUG-2021: wider tag column (590..750 = 160 px) holds "выкл. (Соперн.)" cleanly while keeping full RU labels untruncated
+        D.set_label[i] = add_label(G, {40, y + 1, 422, y + 25}, "", kWhite);
         snprintf(nm, sizeof nm, "set%d", i);
-        D.set_btn[i] = add_button(G, nm, {438, y, 606, y + 25}, "", [i] { do_set_click(i); });
-        D.set_tag[i] = add_label(G, {612, y + 1, 740, y + 25}, "", kDim);
+        D.set_btn[i] = add_button(G, nm, {428, y, 584, y + 25}, "", [i] { do_set_click(i); });
+        D.set_tag[i] = add_label(G, {590, y + 1, 750, y + 25}, "", kDim);
         D.set_id[i] = -1;
     }
     D.set_line = add_label(G, {40, 514, 720, 538}, "", kDim);
@@ -2082,6 +2092,17 @@ static void build_dialog()
     H->log(M, SK_INFO, "ui: co-op dialog ready");
 }
 
+// BUG-2019: localize the canonical English mode prefix of wire lobby_info ("Galaxy menu", "Creature - Earth", ...)
+static std::string localize_lan_info(const std::string& info)
+{
+    if (info.empty())
+        return info;
+    size_t sep = info.find(" - ");
+    std::string mode = sep == std::string::npos ? info : info.substr(0, sep);
+    std::string tail = sep == std::string::npos ? std::string() : info.substr(sep);
+    return std::string(i18n::tr(mode.c_str())) + tail;
+}
+
 static void refresh_connect()
 {
     bool scanning = A.role() == 0 && g_step == kStepJoin;
@@ -2143,10 +2164,11 @@ static void refresh_connect()
         if (have) {
             const auto& g = games[k];
             std::string shown = mask_addr_text(g.address);
+            std::string info = localize_lan_info(g.info);
             char b[280];
             snprintf(b, sizeof b, "%s%s  -  %s  -  %d/%d  -  %s",
                      g.locked ? T("[Locked] ", "[Пароль] ") : "",
-                     g.name.c_str(), g.info.c_str(), g.players, g.max_players, shown.c_str());
+                     g.name.c_str(), info.c_str(), g.players, g.max_players, shown.c_str());
             text(D.lan_rows[i], b);
             D.lan_addr[i] = g.address;
             D.lan_locked[i] = g.locked;
@@ -2345,6 +2367,10 @@ static void refresh_lobby()
     bool hint = false; // the creation row says how to get a choice: it may take the arrows' room
     std::string cname, cl;
     bool one = A.one_creature && A.one_creature(); // F5 (BUG-0769): the host's creature for everybody
+    g_creation_starter_warn = false;
+    g_creation_warn_cost = 0;
+    g_creation_warn_abil = 0;
+    g_creation_warn_outfit = false;
     if (A.creation && A.creation(ck, cname, cown)) {
         if (one && ck != 2)
             cown = 0;
@@ -2364,6 +2390,11 @@ static void refresh_lobby()
         else if (ck != 2 && !me_host) { // no arrows: how to get a choice
             cl += T(" (make one in an editor to pick it)", " (создайте своё в редакторе)");
             hint = true;
+        }
+        // BUG-2021: warn Guest immediately in Lobby (kMenu) when their picked Cell/Creature exceeds starter-tier limits
+        if (!me_host && !one && A.mode && A.mode() == modes::kMenu && (ck == 0 || ck == 1)) {
+            g_creation_starter_warn = creations::choice_starter_blocked(
+                (creations::Kind)ck, &g_creation_warn_cost, &g_creation_warn_abil, &g_creation_warn_outfit);
         }
     }
     std::string gwhat, gto;
@@ -2414,11 +2445,25 @@ static void refresh_lobby()
         cl.swap(up_row);
         up_row.clear();
     }
+    const bool warn_up = g_creation_starter_warn && up_row.empty() && !giving && !roles;
+    if (warn_up) {
+        std::string tag = T(" [high tier: blocked at start]", " [высокий уровень: заблокируется на старте]");
+        up_row = (!tag.empty() && tag.front() == ' ') ? tag.substr(1) : tag;
+    }
     const bool two_rows = !up_row.empty();
+    if (D.creation_up) {
+        auto& cu = g_cache[D.creation_up];
+        float ux2 = warn_up ? 720.f : 560.f;
+        if (cu.box.x2 != ux2 && cu.left) {
+            cu.box.x2 = ux2;
+            fit(D.creation_up, cu);
+        }
+    }
     text(D.creation_up, up_row);
+    color(D.creation_up, warn_up ? kOrange : kGold);
     show(D.creation_up, two_rows);
-    show(D.cup_prev, two_rows);
-    show(D.cup_next, two_rows);
+    show(D.cup_prev, two_rows && !warn_up);
+    show(D.cup_next, two_rows && !warn_up);
     if (D.creation) { // the row is wider while it has no arrows and no buttons
         auto& c = g_cache[D.creation];
         float x2 = hint && !giving && !roles ? 720.f : 560.f;
@@ -2428,6 +2473,7 @@ static void refresh_lobby()
         }
     }
     text(D.creation, cl);
+    color(D.creation, (g_creation_starter_warn && !giving && !roles) ? kOrange : kGold);
     show(D.give_btn, giving && gn > 0);
     std::string give_prefix = T("Give to ", "Отдать ");
     if (space) {
@@ -2683,7 +2729,8 @@ static void refresh_lobby()
     const bool rivals_base = active_base_is_rivals();
     int changed = 0;
     for (int i = 0; i < settings::kCount; i++)
-        changed += !setting_masked_by_rivals(i) && settings::get((settings::Id)i) != active_setting_default(i, rivals_base);
+        changed += !(setting_masked_by_rivals(i) || setting_stage_is_rivals(i)) &&
+                   settings::get((settings::Id)i) != active_setting_default(i, rivals_base);
     char sb[80];
     if (changed && g_layout_fix) // BUG-0904: the long caption wrapped out of the button; the page marks them with *
         snprintf(sb, sizeof sb, T("Settings (%d)", "Настройки (%d)"), changed);
@@ -3104,10 +3151,13 @@ static void do_set_click(int row)
         return;
     }
     if (!is_local_setting(id)) {
-        // BUG-1797 (DESIGN-12): off_in_rivals settings (e.g. creature.pack_heal) are masked Off during active Rivals stages.
-        if (setting_masked_by_rivals(id)) {
+        // BUG-1797 (DESIGN-12) / BUG-2021: off_in_rivals settings are disabled both during active Rivals stages and in Lobby when Rivals applies.
+        bool masked = setting_masked_by_rivals(id);
+        bool riv_stage = !masked && setting_stage_is_rivals(id);
+        if (masked || riv_stage) {
             close_dropdown();
-            g_set_line = T("Disabled during an active Rivals stage", "Отключено на активном этапе в режиме Соперников");
+            g_set_line = masked ? T("Disabled during an active Rivals stage", "Отключено на активном этапе в режиме Соперников")
+                                : T("Disabled in Rivals mode", "Отключено в режиме Соперников");
             g_set_line_color = kDim;
             g_dirty = true;
             return;
@@ -3164,12 +3214,12 @@ static void refresh_settings()
         if (!D.set_btn[row])
             return;
         float pad = i18n::lang() == i18n::Lang::En ? 66.f : 76.f;
-        float want_w = std::min(228.f, std::max(156.f, std::round(caption_width(cap) + pad)));
-        float bx1 = 606.f - want_w;
+        float want_w = std::min(220.f, std::max(156.f, std::round(caption_width(cap) + pad)));
+        float bx1 = 584.f - want_w;
         Rect br = sui::area(D.set_btn[row]);
-        if (std::abs(br.x1 - bx1) > 0.5f || std::abs(br.x2 - 606.f) > 0.5f) {
+        if (std::abs(br.x1 - bx1) > 0.5f || std::abs(br.x2 - 584.f) > 0.5f) {
             br.x1 = bx1;
-            br.x2 = 606.f;
+            br.x2 = 584.f;
             sui::set_area(D.set_btn[row], br);
         }
         if (D.set_label[row]) {
@@ -3192,7 +3242,7 @@ static void refresh_settings()
         if (!have)
             continue;
         auto& c = g_cache[D.set_label[i]]; // a group header at the left, its settings indented
-        float x1 = id < 0 ? 40.f : 60.f;
+        float x1 = id < 0 ? 40.f : 52.f;
         bool box_changed = (c.box.x1 != x1);
         c.box.x1 = x1;
         if (id < 0 && std::abs(c.box.x2 - 464.f) > 0.5f) {
@@ -3251,28 +3301,21 @@ static void refresh_settings()
         bool riv_stage = !masked && setting_stage_is_rivals(id);
         bool off_riv = masked || riv_stage;
         bool differs = !off_riv && v != active_setting_default(id, rivals_base);
-        std::string bcap = value_label(id, masked ? 0 : v);
+        // BUG-2021: show effective Rivals value (value_label(id, 0), e.g. 100 % / Off) and disable button in BOTH
+        // active Rivals stages and Lobby when Rivals suppresses this setting (hover tooltip still shows preserved Together value).
+        std::string bcap = value_label(id, off_riv ? 0 : v);
         text(D.set_btn[i], bcap);
         fit_set_btn(i, bcap);
         std::string lbl = i18n::setting_label(d.key, d.label);
-        if (off_riv) {
-            std::string suf = T(" (off in Rivals)", " (выкл. в Соперниках)");
-            float avail = g_cache[D.set_label[i]].box.x2 - g_cache[D.set_label[i]].box.x1;
-            if (avail > 120.f && text_width(lbl + suf) > avail) {
-                float base_room = std::max(60.f, avail - text_width(suf) - 8.f);
-                lbl = cut_caption("", lbl, base_room + 18.f);
-            }
-            lbl += suf;
-        } else if (differs) {
+        if (differs)
             lbl += " *";
-        }
         text(D.set_label[i], lbl);
         color(D.set_label[i], off_riv ? kDim : (differs ? kYellow : kWhite));
         auto r = set_refusal(id);
-        enable(D.set_btn[i], !masked && r == settings::Refusal::None);
+        enable(D.set_btn[i], !off_riv && r == settings::Refusal::None);
         bool live = settings::is_live((settings::Id)id);
         bool locked = (!live || (id == settings::kSharedDna && settings::get(settings::kSharedDna) == 2)) && started; // (a guest too: the host's started flag)
-        text(D.set_tag[i], off_riv ? T("rivals", "соперники")
+        text(D.set_tag[i], off_riv ? T("off (Rivals)", "выкл. (Соперн.)")
                            : locked ? T("locked", "закрыто")
                            : live   ? T("live", "на лету")
                                     : T("session", "до старта"));
@@ -3291,7 +3334,8 @@ static void refresh_settings()
     if (g_dd_open) {
         bool still_ok = g_dd_row >= 0 && g_dd_row < kSetRows && D.set_id[g_dd_row] == g_dd_id &&
                         (is_local_setting(g_dd_id) ||
-                         (!setting_masked_by_rivals(g_dd_id) && set_refusal(g_dd_id) == settings::Refusal::None));
+                         (!setting_masked_by_rivals(g_dd_id) && !setting_stage_is_rivals(g_dd_id) &&
+                          set_refusal(g_dd_id) == settings::Refusal::None));
         if (!still_ok)
             close_dropdown();
     }
@@ -3727,6 +3771,22 @@ static std::string tooltip_for(const std::string& name)
         return T("Pick another partner to send $500 to", "Выбрать другого напарника для отправки $500");
     if (name == "colour")
         return T("Pick your next player colour", "Выбрать следующий цвет игрока");
+    auto starter_warn_tip = []() -> std::string {
+        char tb[320];
+        const char* outf = g_creation_warn_outfit ? T(", outfit parts", ", детали одежды") : "";
+        snprintf(tb, sizeof tb,
+                 T("Starter-tier warning: this creation exceeds starting limits (DNA cost %d, ability lv %d%s) "
+                   "and will be blocked when the world starts. Pick a starter creature or the host's species.",
+                   "Предупреждение уровня: существо превышает стартовый лимит (стоимость ДНК %d, ур. навыка %d%s) "
+                   "и будет заблокировано при старте мира. Выберите стартовое существо или вид хоста."),
+                 g_creation_warn_cost, g_creation_warn_abil, outf);
+        return tb;
+    };
+    if (name == "creationline" || name == "creationup") {
+        if (g_creation_starter_warn)
+            return starter_warn_tip();
+        return {};
+    }
     if (name == "cprev" || name == "cnext") {
         if (g_row_creation && A.creation_locked_reason) {
             std::string why = A.creation_locked_reason();
@@ -3743,6 +3803,8 @@ static std::string tooltip_for(const std::string& name)
                 return tb;
             }
         }
+        if (g_row_creation && g_creation_starter_warn)
+            return starter_warn_tip();
         return T("Choose a different creation or role", "Выбрать другое творение или роль");
     }
     if (name == "cupprev" || name == "cupnext") {
@@ -3814,16 +3876,18 @@ static std::string tooltip_for(const std::string& name)
                        "(in Rivals each player always has their own evolution bar and wallet)";
             else
                 help = i18n::setting_help(d.key, d.help);
-            if (masked) {
+            if (masked || riv_stage) {
                 if (!help.empty())
                     help += "\n";
-                help += T("Disabled in Rivals mode (always Off during an active Rivals stage).",
-                          "Отключено в режиме Соперников (всегда Выкл на активном этапе Соперников).");
-            } else if (riv_stage) {
-                if (!help.empty())
-                    help += "\n";
-                help += T("Off in Rivals stages (your value is kept if switched back to Together).",
-                          "Выкл. на этапах Соперников (значение сохранится при возврате в режим Вместе).");
+                help += masked ? T("Disabled in Rivals mode (always Off during an active Rivals stage).",
+                                   "Отключено в режиме Соперников (всегда Выкл на активном этапе Соперников).")
+                               : T("Off in Rivals stages (your value is kept if switched back to Together).",
+                                   "Выкл. на этапах Соперников (значение сохранится при возврате в режим Вместе).");
+                std::string kept = value_label(id, settings::get((settings::Id)id));
+                char kb[160];
+                snprintf(kb, sizeof kb, T("Kept for Together: %s", "Сохранено для Вместе: %s"), kept.c_str());
+                help += "\n";
+                help += kb;
             }
         }
         if (help.empty())

@@ -5295,6 +5295,48 @@ static bool creation_exceeds_live_tier(Kind k, const Key& key, void* live_prof)
     return false;
 }
 
+// BUG-2021: pre-check in Lobby (kMenu) whether a selected own Cell/Creature exceeds starter-tier limits
+// so Guest sees an immediate warning instead of discovering the block after world load.
+static bool creation_exceeds_starter_tier(Kind k, const Key& key, PartSummary* out_ps = nullptr)
+{
+    if (!g_live_swap_guard_fix || !key.instance || (k != kCell && k != kCreature))
+        return false;
+    PartSummary ps = creation_part_summary(k, key);
+    if (out_ps)
+        *out_ps = ps;
+    if (!ps.ok)
+        return false;
+    if (k == kCell)
+        return ps.total_cost > 100 || ps.max_abil > 2;
+    return ps.has_outfit || ps.total_cost > 150 || ps.max_abil > 2;
+}
+
+bool choice_starter_blocked(Kind k, int* out_cost, int* out_max_abil, bool* out_outfit)
+{
+    if (out_cost)
+        *out_cost = 0;
+    if (out_max_abil)
+        *out_max_abil = 0;
+    if (out_outfit)
+        *out_outfit = false;
+    if (!g_live_swap_guard_fix || (k != kCell && k != kCreature))
+        return false;
+    Option cur = mine(k);
+    if (cur.from_host || !cur.key.instance)
+        return false;
+    PartSummary ps;
+    bool blocked = creation_exceeds_starter_tier(k, cur.key, &ps);
+    if (ps.ok) {
+        if (out_cost)
+            *out_cost = ps.total_cost;
+        if (out_max_abil)
+            *out_max_abil = ps.max_abil;
+        if (out_outfit)
+            *out_outfit = ps.has_outfit;
+    }
+    return blocked;
+}
+
 void cycle(Kind k, int dir)
 {
     if (k != kUfo && one_creature() && C.sess && C.sess->role() == net::Role::Client) {

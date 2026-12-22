@@ -4,11 +4,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
 
 #include "../../updater/winupdate.h"
 #include "fixes.h"
+#include "i18n.h"
 
 namespace autoupdate {
 
@@ -252,15 +254,19 @@ void tick()
     }
     if (!g_feed)
         return;
+    char buf[256];
     if (s == Available && !g_told_available) {
         g_told_available = true;
-        g_feed("SporeCoop " + v + " is available: open Co-op and press Update");
+        snprintf(buf, sizeof buf, i18n::tr("SporeCoop %s is available: open Co-op and press Update"), v.c_str());
+        g_feed(buf);
     } else if (s == Ready && !g_told_ready) {
         g_told_ready = true;
-        g_feed("SporeCoop " + v + " is installed: restart Spore to use it");
+        snprintf(buf, sizeof buf, i18n::tr("SporeCoop %s is installed: restart Spore to use it"), v.c_str());
+        g_feed(buf);
     } else if (s == Failed && !g_told_failed) {
         g_told_failed = true;
-        g_feed("the update failed: " + err);
+        snprintf(buf, sizeof buf, i18n::tr("The update failed: %s"), err.c_str());
+        g_feed(buf);
     }
 }
 
@@ -268,27 +274,35 @@ void tick()
 static std::string download_line()
 {
     uint32_t got = g_got, total = g_total;
-    return "Downloading SporeCoop " + g_rel.version + "... " +
-           (total ? std::to_string(got * 100ull / total) + " %" : std::to_string(got / 1024) + " KB");
+    std::string prog = total ? std::to_string(got * 100ull / total) + " %" : std::to_string(got / 1024) + " KB";
+    char buf[256];
+    snprintf(buf, sizeof buf, i18n::tr("Downloading SporeCoop %s... %s"), g_rel.version.c_str(), prog.c_str());
+    return buf;
 }
 
 bool ui(std::string& line, std::string& button)
 {
     std::lock_guard<std::mutex> l(g_mu);
+    char buf[256];
     switch (g_state) {
     case Available:
-        line = "SporeCoop " + g_rel.version + " is available (you have " + g_version + ")";
-        button = "Update";
+        snprintf(buf, sizeof buf, i18n::tr("SporeCoop %s is available (you have %s)"), g_rel.version.c_str(),
+                 g_version.c_str());
+        line = buf;
+        button = i18n::tr("Update");
         return true;
     case Downloading:
         line = download_line();
         return true;
     case Ready:
-        line = "SporeCoop " + g_rel.version + " is installed: restart Spore to use it";
+        snprintf(buf, sizeof buf, i18n::tr("SporeCoop %s is installed: restart Spore to use it"),
+                 g_rel.version.c_str());
+        line = buf;
         return true;
     case Failed:
-        line = "Update failed: " + g_err;
-        button = "Try again";
+        snprintf(buf, sizeof buf, i18n::tr("Update failed: %s"), g_err.c_str());
+        line = buf;
+        button = i18n::tr("Try again");
         return true;
     default:
         return false;

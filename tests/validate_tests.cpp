@@ -1822,6 +1822,31 @@ static void test_i18n_and_privacy()
                 CHECK(std::string(s).find(em_dash) == std::string::npos);
         }
     }
+
+    // BUG-2021 (preserving BUG-1680 / GD-65): off_in_rivals settings (including party_difficulty) preserve their
+    // Together value in settings::Values when the Rivals preset is applied, while value_text(id, 0) provides the
+    // effective disabled/neutral display label shown in both Lobby and active Rivals stages.
+    {
+        using namespace settings;
+        CHECK(kDefs[kPartyDifficulty].off_in_rivals);
+        CHECK(kDefs[kDnaPace].off_in_rivals);
+        CHECK(kDefs[kSharedDna].off_in_rivals);
+        CHECK(kDefs[kPackHeal].off_in_rivals);
+        CHECK(kDefs[kCivRoles].off_in_rivals);
+        CHECK(kDefs[kSpaceContracts].off_in_rivals);
+        CHECK(value_text(kPartyDifficulty, 0) == "100 %");
+        CHECK(value_text(kPartyDifficulty, 3) == "200 %");
+        CHECK(value_text(kPackHeal, 0) == "off");
+        CHECK(value_text(kSharedDna, 0) == "own wallet");
+        Values defs;
+        Values cur = defs;
+        cur.v[kPartyDifficulty] = 3; // 200 % kept for Together
+        cur.v[kPackHeal] = 1;
+        apply_mode_preset_values(cur, defs, true);
+        CHECK(cur.v[kPartyDifficulty] == 3); // preserved for Together tooltip & switch-back
+        CHECK(cur.v[kPackHeal] == 1);
+        CHECK(cur.v[kCivOwnMoney] == 1 && cur.v[kSpaceRivals] == 1);
+    }
 }
 
 static void test_updater_security_and_semver()

@@ -208,13 +208,14 @@ def main():
         ck(bool(wait_for(lambda: sl.get(guest, 'all.friendly_fire') == 0, 8.0)),
            'guest received live all.friendly_fire=0')
 
-        # Guest still cannot toggle all.friendly_fire; Session setting (all.dna_pace) still refused when started
+        # Guest still cannot toggle all.friendly_fire; a Session-scoped setting (cell.knockout;
+        # all.dna_pace became Scope::Live in BUG-1850) is still refused when started.
         r_gff = guest.call('coop.settings set all.friendly_fire on')
         ck(not r_gff.get('ok') and 'refused' in (r_gff.get('out') or '') and sl.get(guest, 'all.friendly_fire') == 0,
            f'guest refused live all.friendly_fire set ({(r_gff.get("out") or "").strip()})')
-        r_sess = host.call('coop.settings set all.dna_pace off')
-        ck(not r_sess.get('ok') and 'refused' in (r_sess.get('out') or '') and sl.get(host, 'all.dna_pace') == 1,
-           f'session setting all.dna_pace still refused in started world ({(r_sess.get("out") or "").strip()})')
+        r_sess = host.call('coop.settings set cell.knockout off')
+        ck(not r_sess.get('ok') and 'refused' in (r_sess.get('out') or '') and sl.get(host, 'cell.knockout') == 1,
+           f'session setting cell.knockout still refused in started world ({(r_sess.get("out") or "").strip()})')
 
     finally:
         try:

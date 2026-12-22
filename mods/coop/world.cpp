@@ -54,6 +54,7 @@ bool peer_recently_active(uint8_t peer, double max_age_s);
 }
 namespace coop_core {
 bool peer_needs_world_recovery(uint8_t peer, uint32_t cur_mode, uint32_t cur_world);
+void host_busy_long_wait(const char* what);
 }
 
 namespace world {
@@ -1269,12 +1270,18 @@ static void host_reload_now()
     std::string planet, lerr;
     bool miss = false;
     std::wstring slot = game::mode_id() == modes::kTribe ? current_slot(planet, miss) : std::wstring();
-    if (!slot.empty() && !planet.empty() && !miss && load_slot(slot, planet, lerr, std::string())) {
-        g_host_reloads++;
-        g_reload_at = H->time_seconds();
-        g_reload_left = false;
-        H->log(M, SK_INFO, "world: the host loads its own share save of the new Tribe stage (%s), as the guests do: "
-               "one ground for everybody (BUG-0332)", planet.c_str());
+    if (!slot.empty() && !planet.empty() && !miss) {
+        // BUG-2029: warn guests before the slow Host Tribal reload so their timeout widens to kLongWaitMs (flushes now).
+        coop_core::host_busy_long_wait("tribe host reload");
+        if (load_slot(slot, planet, lerr, std::string())) {
+            g_host_reloads++;
+            g_reload_at = H->time_seconds();
+            g_reload_left = false;
+            H->log(M, SK_INFO, "world: the host loads its own share save of the new Tribe stage (%s), as the guests do: "
+                   "one ground for everybody (BUG-0332)", planet.c_str());
+        } else {
+            H->log(M, SK_WARN, "world: the host could not load its own Tribe share save (%s)", lerr.c_str());
+        }
     } else {
         H->log(M, SK_WARN, "world: the host could not load its own Tribe share save (%s)", lerr.c_str());
     }

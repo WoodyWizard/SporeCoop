@@ -221,8 +221,7 @@ static void host_send(uint8_t kind, uint8_t origin, const std::vector<Key>& keys
 
 static std::string count_text(size_t n)
 {
-    return n == 1 ? std::string(i18n::tr("a new creature part"))
-                  : std::to_string(n) + i18n::tr(" new creature parts");
+    return i18n::parts_count_text(n, false);
 }
 
 static void host_tick(double now)
@@ -267,7 +266,7 @@ static void host_tick(double now)
                    g_announced.size());
             if (origin != 0 && C.feed)
                 C.feed(C.sess->name_of(origin) + i18n::tr(" found ") + count_text(keys.size()) +
-                       i18n::tr(": it is in your editor too"));
+                       i18n::parts_in_editor_suffix(keys.size()));
         }
     if (changed || now - g_last_full >= kFullEvery) {
         g_last_full = now;
@@ -409,10 +408,8 @@ static void cell_collect_now(void*)
         H->log(M, SK_INFO, "parts: %d Cell part(s) of the party collected here (found by player %u)", got, from);
         if (C.feed && C.sess)
             C.feed((from && from != C.sess->my_id() ? C.sess->name_of(from) : std::string(i18n::tr("Your partner"))) +
-                   i18n::tr(" found ") +
-                   (got == 1 ? std::string(i18n::tr("a new cell part"))
-                             : std::to_string(got) + i18n::tr(" new cell parts")) +
-                   i18n::tr(": it is in your editor too"));
+                   i18n::tr(" found ") + i18n::parts_count_text((size_t)got, true) +
+                   i18n::parts_in_editor_suffix((size_t)got));
     }
 }
 
@@ -618,7 +615,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         }
         if (kind == kKindNews && origin != C.sess->my_id() && C.feed && !keys.empty())
             C.feed(C.sess->name_of(origin) + i18n::tr(" found ") + count_text(keys.size()) +
-                   i18n::tr(": it is in your editor too"));
+                   i18n::parts_in_editor_suffix(keys.size()));
     }
 }
 

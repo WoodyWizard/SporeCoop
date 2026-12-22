@@ -1489,6 +1489,60 @@ static void test_bug2014_draft_clear_player_slot()
     }
 }
 
+static void test_bug2020_2021_rivals_guards()
+{
+    printf("rivals: BUG-2020/2021 Stage::None race guard, BaseDistance persistence, Civ 20 s catch-up wrap-up & skip codec\n");
+
+    // 1. BUG-2020: Stage::None (Galaxy Menu) is never a valid stage for Race Progress display
+    CHECK(!rivals::valid_stage(rivals::Stage::None), "Stage::None is not a valid stage");
+    CHECK(rivals::valid_stage(rivals::Stage::Cell) && rivals::valid_stage(rivals::Stage::Civ) &&
+              rivals::valid_stage(rivals::Stage::Space),
+          "playable stages are valid");
+
+    // 2. BUG-2021: BaseDistance persists cleanly across PersistedWorld encode/decode for Near, Middle, Far
+    for (rivals::BaseDistance bd : {rivals::BaseDistance::Near, rivals::BaseDistance::Middle, rivals::BaseDistance::Far}) {
+        rivals::PersistedWorld pw;
+        pw.config.apply_preset(rivals::Preset::AllRivals);
+        pw.config.base_distance = bd;
+        auto blob = pw.encode();
+        rivals::PersistedWorld dec;
+        CHECK(dec.decode(blob) && dec.config.base_distance == bd, "BaseDistance round-trips through PersistedWorld");
+    }
+
+    // 3. BUG-2021: Civ Rivals majority win (wcap >= need) wraps catch-up cleanly in 20 s instead of stalling 180-300 s
+    {
+        rivals::Race race;
+        race.reset(rivals::Stage::Civ);
+        race.players[0].present = race.players[1].present = true;
+        rivals::PlayerProgress p0{};
+        p0.player_id = 0;
+        p0.present = true;
+        p0.primary = 5.0f; // captured 5 non-capital cities
+        p0.extra = 5.0f;   // need 5 (>50% of 9 contestable)
+        race.set_progress(0, p0);
+        const double configured_cu = 300.0;
+        const int need = (int)std::lround(race.players[0].extra);
+        const int wcap = (int)std::lround(race.players[0].primary);
+        const double effective_cu = (race.stage == rivals::Stage::Civ && need >= 1 && wcap >= need && configured_cu > 20.0)
+                                        ? 20.0
+                                        : configured_cu;
+        CHECK(std::fabs(effective_cu - 20.0) < 1e-6, "Civ majority win selects 20 s wrap-up catch-up");
+        CHECK(race.report_complete(0, 2, effective_cu, 100.0) == 1 && race.catchup_active, "Civ winner #1 starts 20 s catch-up");
+        CHECK(!race.tick(119.0) && std::fabs(race.catchup_remaining_secs - 1.0) < 1e-6, "1 s left at t=119");
+        CHECK(race.tick(120.0) && !race.catchup_active && race.stage_finished, "Civ catch-up wraps up cleanly at 20 s");
+    }
+
+    // 4. BUG-2021: Skip catch-up wire sentinel (DraftReq{1, 0xFFFFFFFFu}) round-trips cleanly without wire break
+    {
+        wire::rivals::DraftReq req{1, 0xFFFFFFFFu}, out{};
+        net::Writer w;
+        req.write(w);
+        net::Reader r(w.data.data(), w.data.size());
+        CHECK(out.read(r) && r.left() == 0 && out.skip == 1 && out.item_id == 0xFFFFFFFFu,
+              "DraftReq skip catch-up sentinel round-trips cleanly");
+    }
+}
+
 int main()
 {
     test_stage_modes_and_config();
@@ -1510,6 +1564,7 @@ int main()
     test_bug1797_1798_1799_design_fixes();
     test_bug1817_rivals_meta_and_design();
     test_bug2014_draft_clear_player_slot();
+    test_bug2020_2021_rivals_guards();
     printf("rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -6,9 +6,11 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <map>
 
+#include "i18n.h"
 #include "modes.h"
 #include "net/shared_ledger.h"
 #include "own_world.h"
@@ -226,8 +228,12 @@ static constexpr double kCauseMin = 25; // a change below it is not said (the ci
 static const char* label(const Res& r) { return r.id == 1 ? "food" : "money"; }
 static void show_cause(const std::string& name, const char* what, double v)
 {
-    char b[160];
-    snprintf(b, sizeof b, "%s %s %.0f %s (shared)", name.c_str(), v > 0 ? "earned" : "spent", std::fabs(v), what);
+    bool is_food = what && strcmp(what, "food") == 0;
+    const char* fmt = is_food
+        ? (v > 0 ? i18n::tr("%s earned %.0f food (shared)") : i18n::tr("%s spent %.0f food (shared)"))
+        : (v > 0 ? i18n::tr("%s earned %.0f money (shared)") : i18n::tr("%s spent %.0f money (shared)"));
+    char b[192];
+    snprintf(b, sizeof b, fmt, name.c_str(), std::fabs(v));
     g_feed(b);
     g_causes_shown++;
 }

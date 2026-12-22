@@ -90,7 +90,7 @@ Submit_t o_Submit;
 void set_ready(bool on);
 
 std::function<void()> g_vote_action; // a vote for something else than an editor (a superweapon ...)
-std::string g_vote_done = "evolution starts";
+std::string g_vote_done = "Evolution starts";
 
 // BUG-0315 (docs/09-coop-design.md 9.3): the host's click on History's check at the end of the Cell stage started the
 // Creature stage at once (0xE62440, SporeCoop::CellStage_ToCreature) and the guests were pulled after it; only the first
@@ -360,7 +360,13 @@ void start_vote(void* req, const std::string& text)
     }
     g_vote_action = nullptr;
     g_vote_superweapon = false;
-    g_vote_done = design_stage(game::mode_id()) ? i18n::tr("the editor opens") : i18n::tr("evolution starts");
+    {
+        uint32_t req_ed = req && skg::readable(req, 0x10) ? skg::field<uint32_t>(req, 0xC) : 0u;
+        uint32_t cur_mode = game::mode_id();
+        g_vote_done = designs::outfit_texts(cur_mode, req_ed) ? i18n::tr("Tribal Outfitter opens")
+                      : design_stage(cur_mode)                ? i18n::tr("The editor opens")
+                                                              : i18n::tr("Evolution starts");
+    }
     if (req)
         skg::vcall<int>(req, 1); // AddRef: kept until the vote ends
     g_vote = Vote{true, req, H->time_seconds(), text, 60, req ? skg::field<uint32_t>(req, 0xC) : 0u,
@@ -1194,8 +1200,13 @@ bool SK_CDECL h_Submit(void* req)
             uint32_t id = skg::field<uint32_t>(req, 0xC);
             LOG("evolution: the host's editor opens at once, the others get an offer (core.editor_now)");
             broadcast_offer(id, g_name + i18n::tr(" evolves now: press Evolve now (F9) to evolve yours too"));
-            notice(g_name + i18n::tr(" evolves now (the others may evolve too)"), -1);
+            // BUG-2020: keep the host's confirmation local-only so guests do not receive a duplicate toast alongside the offer
+            std::string host_msg = g_name + i18n::tr(" evolves now (the others may evolve too)");
+            feed(host_msg);
+            chat_log("* " + host_msg);
         } else if (g_sess.role() == net::Role::Host) {
+            if (g_submit_later || g_submit_queued)
+                return false; // BUG-2020: ignore repeat clicks while the voted editor is already opening
             if (!g_vote.active) {
                 if (stage_end && own_progress::hold_stage_end(false, false)) { // BUG-1469: every player's own bar first
                     LOG("evolution: the end of the Creature stage waits until every player's own bar is full (BUG-1469)");
@@ -1770,6 +1781,7 @@ void offer_end(const char* why)
         return;
     trace::line("vote", "offer of editor %s ends: %s", trace::hex(g_offer_editor).c_str(), why);
     g_offer_editor = 0;
+    coop_ui::vote_changed(); // BUG-2026: clear lobby Evolve-now button state immediately
     if (g_offer_opened_ui && !g_vote.active)
         coop_ui::open(false);
     g_offer_opened_ui = false;
